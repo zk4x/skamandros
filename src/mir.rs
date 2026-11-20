@@ -640,6 +640,15 @@ pub enum MirOp {
     /// Wait until the NoC word at `field(t5)` reads zero: `lw` then `bne` back.
     /// A spin has no trip count, so it is not a [`MirOp::Loop`].
     NiuPoll { reg: u8, field: i32 },
+    /// The mover's read barrier, tt-metal's `noc_async_read_barrier`
+    /// (`ncrisc_noc_reads_flushed`): poll this NIU's read-response counter until
+    /// it equals the number of reads the program has issued, which `issued`
+    /// holds. The counter is cumulative from reset and `issued` is seeded from
+    /// it at the program's start (`noc_local_state_init`), so neither the
+    /// simulator's zero nor another launch's leftover can satisfy or block it.
+    NiuReadsFlushed { received: i32, issued: u8 },
+    /// `ADDI reg, reg, 1`: tt-metal's `noc_reads_num_issued[noc] += 1`.
+    Increment { reg: u8 },
     /// `tt.rocc.cmdbuf_wr_reg`: write `value` into command-buffer `buffer`'s
     /// register `register` (`tt_rocc_accel_reg.h` indices, the low six bits of
     /// the RoCC `funct7`). A Quasar mover programs an overlay command buffer
@@ -1335,6 +1344,10 @@ fn write_op(f: &mut dyn fmt::Write, op: &MirOp) -> fmt::Result {
         MirOp::LoadArg { reg, arg } => write!(f, "lw {}, {arg}(a0)", rx(reg)),
         MirOp::Lw { reg, base, at } => write!(f, "lw {}, {at}({})", rx(reg), rx(base)),
         MirOp::Sw { value, base, at } => write!(f, "sw {}, {at}({})", rx(value), rx(base)),
+        MirOp::NiuReadsFlushed { received, issued } => {
+            write!(f, "readsflushed {received:#x}({}) == {}", rx(crate::riscv::reg::T5), rx(issued))
+        }
+        MirOp::Increment { reg } => write!(f, "increment {}", rx(reg)),
         MirOp::NiuPoll { reg, field } => {
             write!(
                 f,

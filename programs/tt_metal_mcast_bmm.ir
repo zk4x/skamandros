@@ -95,6 +95,9 @@
 %kmid = sub %kblocks %tile
 %kloop = sub %kmid %tile
 %klast = mul %kmid %kb
+# B is `[K, N]`, so a k tile's page is its k offset times the row's tile
+# count. `%klast` and `%k0` are k offsets; they stride by `%ncols`.
+%klastn = mul %klast %ncols
 %x = grid.x
 %y = grid.y
 %m0 = mul %y %pm
@@ -148,6 +151,7 @@ endloop
 %kk = loop %kloop
 %kn = add %kk %tile
 %k0 = mul %kn %kb
+%k0n = mul %k0 %ncols
 %ahm = loop %obh
 %ahrm = add %omr %ahm
 %aim = mul %ahrm %kt
@@ -170,7 +174,7 @@ endloop
 %biim = mul %bkm %sbw
 %bpm = add %b0m %biim
 %bnim = mul %bkm %ncols
-%bnimk = add %bnim %k0
+%bnimk = add %bnim %k0n
 %bixm = add %bnimk %bnm
 copy 32,32 %bb [%bpm] cores [.., 0] = %pw [%bixm]
 endloop
@@ -213,7 +217,7 @@ endloop
 %biil = mul %bil %sbw
 %bpl = add %b0l %biil
 %bnil = mul %bil %ncols
-%bnilk = add %bnil %klast
+%bnilk = add %bnil %klastn
 %bixl = add %bnilk %bnl
 copy 32,32 %bb [%bpl] cores [.., 0] = %pw [%bixl]
 endloop

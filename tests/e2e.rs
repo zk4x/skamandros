@@ -5850,26 +5850,35 @@ fn the_benchmark_shape_runs_on_the_card() {
     let (out, elapsed) =
         run_kernel_launches(&program, &scalars, &[&a, &b], &[2048, 2048], m * n * 2, 1);
 
+    // The output is tt-metal's tiled tensor: page = tile row times the row's
+    // tile count plus the tile column, and a page is its 32x32 tile row-major
+    // (`writer_bmm_tile_layout.cpp` writes `out_tensor` page by page). Reading
+    // the bytes as a flat row-major image would mix tiles.
+    let ncols = n / 32;
     let mut worst = 0.0f64;
-    for row in 0..m {
-        for column in 0..n {
-            let want = if (column / 32) % 2 == 0 {
+    for tr in 0..m / 32 {
+        for tc in 0..ncols {
+            let want = if tc % 2 == 0 {
                 32.0 * kt as f64
             } else {
                 64.0 * kt as f64
             };
-            let at = (row * n + column) * 2;
-            let got = f32::from_bits(
-                (u16::from_le_bytes([out[at], out[at + 1]]) as u32) << 16,
-            ) as f64;
-            let error = (got - want).abs() / want;
-            if error > worst {
-                worst = error;
+            for i in 0..1024 {
+                let row = tr * 32 + i / 32;
+                let column = tc * 32 + i % 32;
+                let at = ((tr * ncols + tc) * 1024 + i) * 2;
+                let got = f32::from_bits(
+                    (u16::from_le_bytes([out[at], out[at + 1]]) as u32) << 16,
+                ) as f64;
+                let error = (got - want).abs() / want;
+                if error > worst {
+                    worst = error;
+                }
+                assert!(
+                    error <= TOLERANCE,
+                    "({row}, {column}): {got} for {want}, relative error {error}"
+                );
             }
-            assert!(
-                error <= TOLERANCE,
-                "({row}, {column}): {got} for {want}, relative error {error}"
-            );
         }
     }
     let flops = 2.0 * (m * n * k) as f64;

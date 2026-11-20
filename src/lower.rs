@@ -7188,9 +7188,15 @@ fn emit_mcast_request(
 /// One atomic increment of a remote L1 word: a receiver's credit to its leader.
 /// This is tt-isa's `Command::AtomicIncrement` laid out by hand, as
 /// [`emit_request`] lays out a copy: `NOC_AT_LEN_BE`'s increment opcode, a
-/// full-width (`IntWidth` 31) add, and the word's place in its 16-byte unit. It
-/// waits for the transaction id to drain, so the credit has landed before the
-/// receiver goes on to wait for its page.
+/// full-width (`IntWidth` 31) add, and the word's place in its 16-byte unit.
+///
+/// The credit is not waited for here. tt-metal's receiver issues it and goes
+/// straight on to wait for its readiness flag (`mcast_pipe.inl`, `receive`:
+/// `consumer_ready_.up(...)` then `data_ready_.wait(...)`), draining the
+/// atomics once at the kernel's end; the sender's wait for credits is what
+/// orders the credit against the page. Waiting on the ID's outstanding counter
+/// here was also wrong on its own terms: that counter is write completion, not
+/// an atomic's response, and it never returns to zero once it is stale.
 fn emit_atomic_increment(
     ops: &mut Vec<MirOp>,
     pool: &mut Pool,
@@ -7199,9 +7205,7 @@ fn emit_atomic_increment(
     ret: u8,
     ofs: u32,
 ) -> Result<(), ttStatus> {
-    use tt_isa::arch::blackhole::noc::niu::{
-        RESP_MARKED, STATIC_VC_1, initiator, reqs_outstanding,
-    };
+    use tt_isa::arch::blackhole::noc::niu::{RESP_MARKED, STATIC_VC_1, initiator};
     const CMD_AT: u32 = 1;
     const AT_INCREMENT: u32 = 1 << 12;
     let word = pool.take()?;
@@ -7245,10 +7249,6 @@ fn emit_atomic_increment(
         reg: word,
         base: reg::T5,
         at: initiator::CMD_CTRL as i32,
-    });
-    ops.push(MirOp::NiuPoll {
-        reg: word,
-        field: reqs_outstanding(crate::mover::TXN) as i32,
     });
     pool.give(word);
     Ok(())
@@ -7709,6 +7709,10 @@ fn emit_request(
     }
     pool.give(lo);
     pool.give(hi);
+    if inbound {
+        // tt-metal's `noc_reads_num_issued[noc] += 1` next to the issue.
+        ops.push(MirOp::Increment { reg: reg::S5 });
+    }
     let ctrl = if inbound { CMD_RD } else { CMD_WR } | RESP_MARKED | STATIC_VC_1;
     let words = [
         (
@@ -7903,16 +7907,42 @@ fn emit_request_quasar(
 /// places the order is observable are the ring hand-off and a fan-out that
 /// sends the pages it just read.
 fn drain_niu(m: &mut MachineKernel, core: Core) {
-    m.push(core, niu_drain());
+    let op = match core {
+        // The unpacker's ring is filled by the reader's DRAM reads, so the page
+        // may only be published once those reads have answered: tt-metal's
+        // `noc.async_read_barrier()` before `push_back`
+        // (`reader_bmm_tile_layout_in0_sender_padding_metal2.cpp:352`).
+        Core::Reader => niu_drain(),
+        // The writer's pages are released only once its DRAM writes have been
+        // acknowledged, which is the write-completion counter: tt-metal's
+        // `noc_async_write_barrier`.
+        Core::Writer => MirOp::NiuPoll {
+            reg: reg::T4,
+            field: tt_isa::arch::blackhole::noc::niu::reqs_outstanding(crate::mover::TXN) as i32,
+        },
+        Core::Unpack | Core::Math | Core::Pack => {
+            unreachable!("the ring hand-offs belong to the two movers")
+        }
+    };
+    m.push(core, op);
 }
 
 /// [`drain_niu`] as a machine op, for the sites that emit into an `ops` list
 /// rather than a machine kernel: a multicast's source is the leader's own reads,
 /// so the barrier belongs between the copies and the send.
 fn niu_drain() -> MirOp {
-    MirOp::NiuPoll {
-        reg: reg::T4,
-        field: tt_isa::arch::blackhole::noc::niu::reqs_outstanding(crate::mover::TXN) as i32,
+    // A read barrier is tt-metal's `noc_async_read_barrier`: every read this
+    // NIU issued has answered (`ncrisc_noc_reads_flushed`). The per-ID
+    // `REQS_OUTSTANDING` counter is write completion -- a broadcast leaves it
+    // at `1 - recipients` -- so it is not this barrier's counter, and a launch
+    // that found it non-zero would spin on a value nothing will clear.
+    use tt_isa::arch::blackhole::noc::niu;
+    MirOp::NiuReadsFlushed {
+        received: niu::RD_RESP_RECEIVED as i32,
+        // The reader's issued count, seeded from this same counter when the
+        // program starts and stepped by every `emit_request` (`s5` is outside
+        // both the mover's loop pairs and its request pool).
+        issued: reg::S5,
     }
 }
 

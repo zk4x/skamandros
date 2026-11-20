@@ -12,7 +12,7 @@
 //! row-address modifier execute. The hand-offs between the three roles are
 //! derived here too ([`reg_sync`]), from the accesses themselves.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 use crate::mir::{Core, Dst, MachineKernel, MirOp};
 use crate::status::ttStatus;
@@ -383,6 +383,17 @@ pub fn reg_sync(m: &mut MachineKernel) -> Result<(), ttStatus> {
     // and the consumer then ran a whole section ahead of its producer.
     seams.sort_unstable();
     seams.dedup();
+    // Nested bodies that share a take are one runtime hand-off too, even when
+    // their last reads differ: the take is the body's first write, and the post
+    // that pairs with it is the one the same body performs after its own last
+    // read. An enclosing body reports the same first write but its last read is
+    // a later one (the out-block body's section is read again in its epilogue),
+    // so it adds a second post per iteration with no second take; the count then
+    // grows by one hand-off per iteration, and the four-bit semaphore stops the
+    // producer a few iterations in. Sorted by post, the innermost body's post is
+    // the first of the group, and that is the one `take_at`/`post_at` keep.
+    let mut paired: BTreeSet<(Edge, usize)> = BTreeSet::new();
+    seams.retain(|(edge, _, take)| paired.insert((*edge, *take)));
     // A pacing semaphore starts with exactly the tokens the program takes
     // before its first post: a take whose position is past the edge's first
     // post needs no credit, because at runtime it finds that post's token. A
@@ -859,6 +870,7 @@ pub fn verify(m: &MachineKernel) -> Result<(), ttStatus> {
                 }
                 MirOp::SfpEncc { .. } => {}
                 MirOp::Zerosrc { .. } => {}
+                MirOp::Increment { .. } | MirOp::NiuReadsFlushed { .. } => {}
                 MirOp::Incrwc { .. } => {}
                 MirOp::Setdst { reg } => {
                     if reg.0 >= m.dst_slots() {
@@ -1068,6 +1080,7 @@ pub fn verify(m: &MachineKernel) -> Result<(), ttStatus> {
                 | MirOp::Lw { .. }
                 | MirOp::Sw { .. }
                 | MirOp::NiuPoll { .. }
+                | MirOp::NiuReadsFlushed { .. }
                 | MirOp::CmdbufWrReg { .. }
                 | MirOp::CmdbufIssue { .. }
                 | MirOp::RoccPoll { .. }
