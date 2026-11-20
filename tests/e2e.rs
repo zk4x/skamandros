@@ -2068,6 +2068,11 @@ fn run_kernel_launches(
     let mut params: Vec<u64> = scalars.to_vec();
     params.extend_from_slice(&tensors);
     params.push(output_at);
+    // One untimed launch first: the module is installed on the card by its
+    // first launch, and the install (staging every tile's programs) would
+    // otherwise sit inside the timed loop and swamp a short kernel.
+    let code = unsafe { launch(module, params.as_ptr(), params.len(), &mut err) };
+    assert_eq!(code, TT_OK, "ttLaunch (warm-up): {}", take_error(&free, err));
     let clock = std::time::Instant::now();
     for _ in 0..launches {
         let code = unsafe { launch(module, params.as_ptr(), params.len(), &mut err) };
@@ -5932,9 +5937,19 @@ fn metalium_rs_h1_product_runs_on_the_card() {
         .and_then(|v| v.parse().ok())
         .filter(|n| *n > 0)
         .unwrap_or(20);
-    let (ob, kb, sb) = (8u32, 4u32, 4u32);
+    let knob = |name: &str, default: u32| {
+        std::env::var(name)
+            .ok()
+            .and_then(|v| v.parse().ok())
+            .unwrap_or(default)
+    };
+    let (ob, kb, sb) = (knob("SKAM_OB", 8), knob("SKAM_KB", 4), knob("SKAM_SB", 4));
+    let nobh: usize = std::env::var("SKAM_NOBH")
+        .ok()
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(1);
     let (sbh, sbw) = (2u32, sb);
-    let (nobh, obh, obw) = (1usize, ob, ob);
+    let (obh, obw) = (ob, ob);
     let m = ny * nobh * obh as usize * 32;
     let n = nx * nobw * obw as usize * 32;
     let k = kt * 32;
