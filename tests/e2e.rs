@@ -5889,6 +5889,114 @@ fn the_benchmark_shape_runs_on_the_card() {
     );
 }
 
+/// metalium-rs's H1 product, `[2048, 2048] @ [2048, 16384]` (m, k, n), run by
+/// the 2-D-multicast program.
+///
+/// This IR carries no runtime shape and no `if`, so the deal it can express is
+/// the uniform one: an `nx x ny` launch sub-grid whose every core walks the same
+/// `nobw` out blocks of `ob x ob` tiles, `kb` K tiles at a time, with a `2 x 4`
+/// subblock. Here that is an 8x8 sub-grid (64 of the card's 120 tiles), `ob = 8`
+/// and `kb = 4`: 64 block rows over 8 core rows and 64 block columns over 8 core
+/// columns -- eight rounds a core, every block full, every rectangle whole.
+///
+/// `SKAM_KT`, `SKAM_NX`, `SKAM_NY` and `SKAM_NW` shrink the shape for the
+/// simulator, whose cycle budget is far below this product's; the card run is
+/// the benchmark shape.
+///
+/// The figure is the harness's, so it is the *launch* rate: `ttLaunch` is on
+/// the clock, install and staging are not. On the card the measured time did not
+/// scale with `SKAM_NW` (one out block a core 82.7 ms, eight 94.4 ms over ten
+/// launches), so a fixed per-launch cost dominates that figure; the kernel's own
+/// rate needs the timestamper, not this loop.
+#[test]
+fn metalium_rs_h1_product_runs_on_the_card() {
+    const TOLERANCE: f64 = 0.001;
+    let kt: usize = std::env::var("SKAM_KT")
+        .ok()
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(64);
+    let nx: usize = std::env::var("SKAM_NX")
+        .ok()
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(8);
+    let ny: usize = std::env::var("SKAM_NY")
+        .ok()
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(8);
+    let nobw: usize = std::env::var("SKAM_NW")
+        .ok()
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(8);
+    let launches: usize = std::env::var("SKAM_PERF_LAUNCHES")
+        .ok()
+        .and_then(|v| v.parse().ok())
+        .filter(|n| *n > 0)
+        .unwrap_or(20);
+    let (ob, kb, sb) = (8u32, 4u32, 4u32);
+    let (sbh, sbw) = (2u32, sb);
+    let (nobh, obh, obw) = (1usize, ob, ob);
+    let m = ny * nobh * obh as usize * 32;
+    let n = nx * nobw * obw as usize * 32;
+    let k = kt * 32;
+
+    const ONE: [u8; 2] = 0x3F80u16.to_le_bytes();
+    const TWO: [u8; 2] = 0x4000u16.to_le_bytes();
+    let a: Vec<u8> = ONE.iter().cycle().take(m * k * 2).copied().collect();
+    let mut b: Vec<u8> = Vec::with_capacity(n * k * 2);
+    for _ in 0..kt {
+        for column in 0..n / 32 {
+            let value = if column % 2 == 0 { ONE } else { TWO };
+            for _ in 0..1024 {
+                b.extend_from_slice(&value);
+            }
+        }
+    }
+
+    let program = mcast_bmm_tiled(obh, obw, kb, sbh, sbw, nobh as u32, nobw as u32)
+        .replace("%pa = param bf16 16384", &format!("%pa = param bf16 {}", m * k))
+        .replace("%pw = param bf16 245760", &format!("%pw = param bf16 {}", n * k))
+        .replace("%pc = param bf16 245760", &format!("%pc = param bf16 {}", m * n));
+    let scalars = [nx as u64, ny as u64, kt as u64, (n / 32) as u64];
+    let (out, elapsed) =
+        run_kernel_launches(&program, &scalars, &[&a, &b], &[2048, 2048], m * n * 2, launches);
+
+    let ncols = n / 32;
+    let mut worst = 0.0f64;
+    for tr in 0..m / 32 {
+        for tc in 0..ncols {
+            let want = if tc % 2 == 0 {
+                32.0 * kt as f64
+            } else {
+                64.0 * kt as f64
+            };
+            for i in 0..1024 {
+                let at = ((tr * ncols + tc) * 1024 + i) * 2;
+                let got = f32::from_bits(
+                    (u16::from_le_bytes([out[at], out[at + 1]]) as u32) << 16,
+                ) as f64;
+                let error = (got - want).abs() / want;
+                if error > worst {
+                    worst = error;
+                }
+                assert!(
+                    error <= TOLERANCE,
+                    "({}, {}): {got} for {want}, relative error {error}",
+                    tr * 32 + i / 32,
+                    tc * 32 + i % 32
+                );
+            }
+        }
+    }
+    let flops = 2.0 * (m * n * k) as f64;
+    let per = elapsed.as_secs_f64() / launches as f64;
+    println!(
+        "metalium-rs H1 {m}x{n}x{k} on {nx}x{ny} cores, block {ob}x{ob} k{kb} \
+         subblock {sbh}x{sbw}: {launches} launches in {elapsed:?}, {per:?} each, \
+         worst relative error {worst}, {:.2} TFLOP/s",
+        flops / per / 1e12
+    );
+}
+
 /// The 2x2 block with `in0_block_w = 2`: the same program, smaller body.
 
 /// The blocked program's arithmetic, at a shape the simulator can run.
