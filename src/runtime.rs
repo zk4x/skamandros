@@ -1105,10 +1105,24 @@ fn launch_steps(
         device.l1_barrier()?;
         let generation = device.start(mb)?;
         device.await_launch(mb, generation)?;
+        if debug_enabled() {
+            eprintln!(
+                "libskamandros: launch {generation} acked on the dispatcher tile ({}, {})",
+                dispatcher.x(),
+                dispatcher.y()
+            );
+        }
     } else {
         for (tile, generation) in launched {
             device.select(tile);
             device.await_launch(mb, generation)?;
+            if debug_enabled() {
+                eprintln!(
+                    "libskamandros: launch {generation} acked on tile ({}, {})",
+                    tile.x(),
+                    tile.y()
+                );
+            }
         }
     }
     // A launch of this module can now be fanned out on the card: every tile has
@@ -1154,6 +1168,13 @@ fn dispatch_launch(
     let mb = mailbox::launch::Mailbox::b();
     let generation = device.start(mb)?;
     device.await_launch(mb, generation)?;
+    if debug_enabled() {
+        eprintln!(
+            "libskamandros: launch {generation} acked on the dispatcher tile ({}, {})",
+            dispatcher.x(),
+            dispatcher.y()
+        );
+    }
     // The workers' argument blocks were written by the dispatcher, behind the
     // staging cache's back, so what it claims to have staged is no longer
     // guaranteed to be in L1. The dispatcher's own tile is the exception: its

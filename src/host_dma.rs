@@ -64,8 +64,17 @@ pub(crate) struct Movers {
 }
 
 /// Whether a transfer of `len` bytes takes the mover path.
+///
+/// Only before the first launch: the movers and the program executor are two
+/// images for the same core, and a second swap in the middle of a forward pass
+/// is what left B stuck before its dispatch loop. A model's operands are
+/// uploaded before any kernel runs, which is where the movers pay for
+/// themselves; everything after the first generation goes through the window.
 pub(crate) fn admits(device: &Device, len: usize) -> bool {
     if !cfg!(feature = "firmware") || len < MOVER_MIN || device.is_simulated() {
+        return false;
+    }
+    if device.launches_started() {
         return false;
     }
     std::env::var_os("TT_HOST_DMA").as_deref() != Some(std::ffi::OsStr::new("0"))

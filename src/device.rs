@@ -684,6 +684,18 @@ impl Device {
         }
     }
 
+    /// Has any launch been started on this device?
+    ///
+    /// A data-mover upload replaces `exec_b`/`exec_nc` on its tile and relies on
+    /// the next `start_executors` to put them back, which is only sound while
+    /// nothing has launched: on a tile that is already running kernels, booting
+    /// the movers and then the executors again is the swap that hung the first
+    /// forward pass. Bulk transfers therefore belong to the load, before the
+    /// first generation, and the window carries everything after it.
+    pub(crate) fn launches_started(&self) -> bool {
+        self.launch_seq != 0
+    }
+
     /// The architecture this device was opened as.
     pub fn arch(&self) -> Architecture {
         self.arch
