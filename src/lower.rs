@@ -1977,9 +1977,14 @@ fn lower_with(k: &Kernel, data_base: u32, target: Target) -> Result<MachineKerne
                 if matches!(*op, Op::Matmul { .. })
                     || reduce_dim == Some(crate::ir::ReduceDim::Row) =>
             {
-                let (acc, a, b) = match *op {
-                    Op::Matmul { acc, a, b } => (acc, a, b),
-                    Op::Sum { acc, x, s } => (acc, x, s),
+                let (acc, a, b, b_transpose) = match *op {
+                    Op::Matmul {
+                        acc,
+                        a,
+                        b,
+                        b_transpose,
+                    } => (acc, a, b, b_transpose),
+                    Op::Sum { acc, x, s } => (acc, x, s, false),
                     _ => {
                         return Err(crate::status::internal_bug(
                             "lower: the matmul/sum-row arm matched another op",
@@ -2058,6 +2063,16 @@ fn lower_with(k: &Kernel, data_base: u32, target: Target) -> Result<MachineKerne
                     let _ = (a_m, a_k, b_k, b_n);
                     return Err(ttStatus::TT_ERROR_MATMUL_OPERAND);
                 }
+                // `matmulT` is one 32x32 page the unpacker reads transposed.
+                // A block's tile grid would have to be transposed too (its
+                // K-face and N-face tiles swapped), which neither the unpacker
+                // nor this walk does; the pass that forms `matmulT` fuses a
+                // tile `transpose`, so a hand-written block form is refused
+                // rather than lowered as a per-tile transpose.
+                if b_transpose && (b_k > 1 || b_n > 1) {
+                    let _ = (b_k, b_n);
+                    return Err(ttStatus::TT_TODO_MATMUL);
+                }
                 // A computed block operand would have to be staged once per
                 // tile; the staging path packs one page.
                 if (stage_a && (a_m > 1 || a_k > 1)) || (stage_b && (b_k > 1 || b_n > 1)) {
@@ -2100,6 +2115,7 @@ fn lower_with(k: &Kernel, data_base: u32, target: Target) -> Result<MachineKerne
                                 acc_reg,
                                 dt_a,
                                 dt_b,
+                                b_transpose,
                                 true,
                             )?;
                             continue;
@@ -2152,6 +2168,7 @@ fn lower_with(k: &Kernel, data_base: u32, target: Target) -> Result<MachineKerne
                             acc_reg,
                             dt_a,
                             dt_b,
+                            b_transpose,
                             false,
                         )?;
                         m.push(
@@ -2918,7 +2935,7 @@ const MATMUL_AM_FI: u32 = 4;
 /// One `MVMUL` group into `Dst` rows `base..base + 16`: both `SrcB` halves and
 /// every fidelity phase, all but the group's last multiply, which the caller
 /// issues with its flips.
-fn mvmul_group(role: &mut Vec<MirOp>, reg: Dst, at: u32) {
+fn mvmul_group(role: &mut Vec<MirOp>, reg: Dst, at: u32, b_transpose: bool) {
     for half in 0..2u32 {
         let phases = if half == 0 { 4 } else { 3 };
         for phase in 0..phases {
@@ -2933,6 +2950,7 @@ fn mvmul_group(role: &mut Vec<MirOp>, reg: Dst, at: u32) {
                 addr_mod,
                 flip_a: false,
                 flip_b: false,
+                b_transpose,
                 src_banks: 3,
             });
         }
@@ -3340,6 +3358,7 @@ fn quasar_matmul(
                     addr_mod,
                     flip_a: false,
                     flip_b: false,
+                    b_transpose: false,
                     src_banks: 3,
                 },
             );
@@ -3359,6 +3378,7 @@ fn quasar_matmul(
                 // (`p_setrwc::CLR_A`), letting the next unpack overwrite it.
                 flip_a: tile_done,
                 flip_b: false,
+                b_transpose: false,
                 src_banks: 3,
             },
         );
@@ -8887,6 +8907,7 @@ fn matmul_tile(
     acc_reg: Dst,
     dt_a: DType,
     dt_b: DType,
+    b_transpose: bool,
     finish: bool,
 ) -> Result<(), ttStatus> {
         // Scratch for `mvmul_group`, which emits a run of math ops: the
@@ -9005,12 +9026,20 @@ fn matmul_tile(
                         flip: true,
                     },
                 );
+                // B's first column face (`nf = 0`): with `b_transpose` the
+                // operand is read transposed, so the face at (K-face `kk`,
+                // N-face `nf`) is the untransposed page's face at (N-face
+                // `nf`, K-face `kk`) -- tt-metal's "faces 1&2 need to be
+                // swapped during read" (`llk_math_matmul.h:381-385`). The
+                // within-face half of the transpose is the unpacker's
+                // `haloize` (`_llk_unpack_AB_matmul_init_` sets
+                // `THCON_SEC0_REG2_Haloize_mode`, `llk_unpack_AB_matmul.h:261`).
                 m.push(
                     Core::Unpack,
                     MirOp::Setadczw {
                         u0: true,
                         u1: false,
-                        z0: Some(2 * kk),
+                        z0: Some(if b_transpose { kk } else { 2 * kk }),
                         z1: None,
                     },
                 );
@@ -9020,7 +9049,7 @@ fn matmul_tile(
                         unit: 0,
                         to_src: true,
                         dtype: dt_b,
-                        haloize: false,
+                        haloize: b_transpose,
                         add_dest_cntr: false,
                         ch1_z_stride: 0,
                     },
@@ -9042,7 +9071,7 @@ fn matmul_tile(
                         flip: true,
                     },
                 );
-                mvmul_group(&mut math_scratch, acc_reg, 0);
+                mvmul_group(&mut math_scratch, acc_reg, 0, b_transpose);
                 for op in math_scratch.drain(..) {
                     m.push(Core::Math, op);
                 }
@@ -9054,6 +9083,7 @@ fn matmul_tile(
                         addr_mod: MATMUL_AM_GROUP,
                         flip_a: true,
                         flip_b: false,
+                        b_transpose,
                         src_banks: 3,
                     },
                 );
@@ -9062,7 +9092,8 @@ fn matmul_tile(
                     MirOp::Setadczw {
                         u0: true,
                         u1: false,
-                        z0: Some(2 * kk + 1),
+                        // B's second column face (`nf = 1`).
+                        z0: Some(if b_transpose { 2 + kk } else { 2 * kk + 1 }),
                         z1: None,
                     },
                 );
@@ -9083,7 +9114,7 @@ fn matmul_tile(
                         flip: true,
                     },
                 );
-                mvmul_group(&mut math_scratch, acc_reg, 16);
+                mvmul_group(&mut math_scratch, acc_reg, 16, b_transpose);
                 for op in math_scratch.drain(..) {
                     m.push(Core::Math, op);
                 }
@@ -9100,6 +9131,7 @@ fn matmul_tile(
                         addr_mod: end,
                         flip_a: true,
                         flip_b: true,
+                        b_transpose,
                         src_banks: 3,
                     },
                 );

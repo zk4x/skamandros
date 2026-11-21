@@ -604,7 +604,22 @@ pub enum Op {
     /// which the op adds to rather than replaces: a K loop is one `matmul` under
     /// one `loop`, and two products in a row are two `matmul`s on one `acc`.
     /// The accumulator's dtype is the `acc`'s, so this op names no dtype.
-    Matmul { acc: OpId, a: OpId, b: OpId },
+    ///
+    /// `b_transpose` is the hardware's in1 transpose (tt-metal's
+    /// `matmul_init`/`_llk_unpack_AB_matmul_init_` `transpose`, which sets
+    /// `THCON_SEC0_REG2_Haloize_mode` and transposes each 16x16 face of the
+    /// `SrcA` operand as it is unpacked): the page named by `b` is the K x N
+    /// page the plain form reads, but the product is `a x b^T`. It is spelled
+    /// `matmulT` in the text form, and `fuse_matmul_transpose` is what turns a
+    /// `transpose` in front of a `matmul` into it. There is no matching field
+    /// for `a`: the unpacker has no SrcB transpose (tt-metal's `transpose`
+    /// reaches in1 only), so a transposed first operand stays materialised.
+    Matmul {
+        acc: OpId,
+        a: OpId,
+        b: OpId,
+        b_transpose: bool,
+    },
     /// `sum %acc %x %s`: fold `x` with an add, into `acc`, scaled by the factors
     /// in `s` (tt-metal's `PoolType::SUM`).
     ///
@@ -757,7 +772,7 @@ impl Op {
                 if_true,
                 if_false,
             } => [cond, if_true, if_false].get(idx).copied(),
-            Op::Matmul { acc, a, b } => [acc, a, b].get(idx).copied(),
+            Op::Matmul { acc, a, b, .. } => [acc, a, b].get(idx).copied(),
             Op::Sum { acc, x, s } => [acc, x, s].get(idx).copied(),
             Op::Max { acc, x, s } => [acc, x, s].get(idx).copied(),
             Op::Wait { cb, .. }
@@ -825,7 +840,7 @@ impl Op {
                 if_true,
                 if_false,
             } => ParamsMut::Three(Some(cond), Some(if_true), Some(if_false)),
-            Op::Matmul { acc, a, b } => ParamsMut::Three(Some(acc), Some(a), Some(b)),
+            Op::Matmul { acc, a, b, .. } => ParamsMut::Three(Some(acc), Some(a), Some(b)),
             Op::Sum { acc, x, s } => ParamsMut::Three(Some(acc), Some(x), Some(s)),
             Op::Max { acc, x, s } => ParamsMut::Three(Some(acc), Some(x), Some(s)),
             Op::Wait { cb, .. }
@@ -1695,7 +1710,9 @@ impl Kernel {
                         return Err(ttStatus::TT_ERROR_SELECT_BROADCAST);
                     }
                 }
-                Op::Matmul { acc, a, b } => {
+                Op::Matmul {
+                    acc, a, b, ..
+                } => {
                     let (acc_shape, a_shape, b_shape) =
                         (self.info(acc).shape, self.info(a).shape, self.info(b).shape);
                     if self.info(acc).kind != ValueKind::Acc
@@ -2179,13 +2196,19 @@ impl Parser {
                         });
                         continue;
                     }
-                    "matmul" => {
+                    "matmul" | "matmulT" => {
+                        let b_transpose = word == "matmulT";
                         t.word();
                         let acc = self.value(&mut t)?;
                         let a = self.value(&mut t)?;
                         let b = self.value(&mut t)?;
                         t.end()?;
-                        self.push(Op::Matmul { acc, a, b });
+                        self.push(Op::Matmul {
+                            acc,
+                            a,
+                            b,
+                            b_transpose,
+                        });
                         continue;
                     }
                     "sum" => {
@@ -2785,9 +2808,16 @@ impl Printer<'_, '_> {
                 self.name(if_true),
                 self.name(if_false)
             ),
-            Op::Matmul { acc, a, b } => writeln!(
+            Op::Matmul {
+                acc,
+                a,
+                b,
+                b_transpose,
+                ..
+            } => writeln!(
                 self.f,
-                "matmul {} {} {}",
+                "{} {} {} {}",
+                if b_transpose { "matmulT" } else { "matmul" },
                 self.name(acc),
                 self.name(a),
                 self.name(b)

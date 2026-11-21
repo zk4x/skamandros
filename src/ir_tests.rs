@@ -1443,6 +1443,50 @@ copy 1,32 %pout [0] = %bout [0]
     assert_eq!(err, ttStatus::TT_ERROR_TRANSPOSE_OPERAND);
 }
 
+/// `matmulT` is the fused form's text: it prints, parses to the same op, and
+/// lowers. The same program written as `transpose` + `matmul` lowers too — not
+/// through the (still stubbed) f32 transpose arm, but because
+/// `fuse_matmul_transpose` removes the transpose before the lowering.
+#[test]
+fn the_fused_matmul_transpose_is_one_op_and_one_page_less() {
+    const FUSED: &str = "\
+grid 1,1
+%pq = param f32 1024
+%pk = param f32 1024
+%pout = param f32 1024
+%bq = buffer f32 32,32
+%bk = buffer f32 32,32
+%bo = buffer f32 32,32
+%acc = acc f32 32,32
+%zero = const f32 0
+copy 32,32 %bq [0] = %pq [0]
+copy 32,32 %bk [0] = %pk [0]
+load 32,32 %q = %bq [0]
+load 32,32 %k = %bk [0]
+store 32,32 %acc = %zero
+matmulT %acc %q %k
+store 32,32 %bo [0] = %acc
+copy 32,32 %pout [0] = %bo [0]
+";
+    let fused = Kernel::parse(FUSED).expect("the fused form parses");
+    let text = fused.to_string();
+    assert!(
+        text.contains("matmulT %acc %q %k"),
+        "the op round-trips: {text}"
+    );
+    let again = Kernel::parse(FUSED).expect("the fused form parses twice");
+    assert_eq!(again, fused, "the text form is the program");
+    compile::compile(&fused).expect("the fused f32 product lowers");
+
+    let explicit_text =
+        FUSED.replace("matmulT %acc %q %k", "%kt = transpose %k\nmatmul %acc %q %kt");
+    let explicit = Kernel::parse(&explicit_text).expect("the explicit form parses");
+    assert_eq!(explicit.len(), fused.len() + 1, "one op more");
+    // The f32 transpose alone is `TT_TODO_TRANSPOSE`; this compiles because
+    // the pass has already removed it.
+    compile::compile(&explicit).expect("the explicit f32 product is fused before lowering");
+}
+
 /// A cb written under one symbolic bound and read under another: nothing
 /// proves the two loops trip the same number of times, so some launch leaves
 /// one role waiting for a page that is never published. The refusal is the

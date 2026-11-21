@@ -29,6 +29,11 @@ pub fn compile(k: &Kernel) -> Result<Module, ttStatus> {
     // the program had spelled the trips itself.
     let k = crate::unroll::unroll(k)?;
     let k = crate::unfold::unfold(&k)?;
+    // A `transpose` feeding a matmul becomes the Matrix Unit's transposed
+    // second operand here, before `add_movers` and before `lower` mints a
+    // staging page for the transposed tile: the fused operand is the page the
+    // matmul already reads.
+    let k = crate::fuse_matmul_transpose::fuse_matmul_transpose(&k)?;
     let k = &k;
     let mut k = crate::mover::add_movers(k)?;
     crate::sync_cbs::sync_cbs(&mut k)?;

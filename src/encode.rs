@@ -1866,6 +1866,10 @@ fn encode_math_op(op: &MirOp, row_delta: u32, out: &mut Stream) -> Result<(), tt
             addr_mod,
             flip_a,
             flip_b,
+            // Not an ISA field: the transposed operand is the unpacker's
+            // `Haloize_mode` plus the face order (`UnpackConfig`), so `MVMUL`'s
+            // word is the same for both forms.
+            b_transpose: _,
             src_banks: _,
         } => {
             let i = encode::Mvmul::ZERO
@@ -3626,6 +3630,7 @@ fn quasar_math_op(
             addr_mod,
             flip_a,
             flip_b,
+            b_transpose: _,
             src_banks: _,
         } => {
             let clear = u32::from(flip_a) | (u32::from(flip_b) << 1);

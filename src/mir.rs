@@ -442,6 +442,14 @@ pub enum MirOp {
         addr_mod: u32,
         flip_a: bool,
         flip_b: bool,
+        /// The `SrcA` operand reached the bank through the unpacker's
+        /// within-face transpose: tt-metal's `matmul_init` `transpose`
+        /// (`_llk_unpack_AB_matmul_init_`, which sets
+        /// `THCON_SEC0_REG2_Haloize_mode`; `llk_unpack_AB_matmul.h:225,241,261`).
+        /// `MVMUL` itself has no transpose operand — the face order and the
+        /// unpacker's `Haloize_mode` carry it, so the encoded word is the same —
+        /// and this field is the machine IR's record of the transposed product.
+        b_transpose: bool,
         /// The `Src` banks this instruction reads: bit 0 `SrcA`, bit 1 `SrcB`,
         /// the encoding `clear_dvalid` uses. The ISA names both banks as
         /// operands; a hand-off over a bank needs the same name here, or a
@@ -1153,13 +1161,15 @@ fn write_op(f: &mut dyn fmt::Write, op: &MirOp) -> fmt::Result {
             addr_mod,
             flip_a,
             flip_b,
+            b_transpose,
             ..
         } => write!(
             f,
-            "mvmul {}, am{addr_mod}{}{}",
+            "mvmul {}, am{addr_mod}{}{}{}",
             dst_addr(reg, at),
             if flip_a { " flip_a" } else { "" },
-            if flip_b { " flip_b" } else { "" }
+            if flip_b { " flip_b" } else { "" },
+            if b_transpose { " b_t" } else { "" }
         ),
         MirOp::Elw {
             op,

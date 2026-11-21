@@ -8413,6 +8413,185 @@ copy 32,32 %pout [0] = %bo [0]
     }
 }
 
+/// The fused form of the attention GEMM: `scores = q @ kᵀ` is one `matmulT`,
+/// and no transposed tile is materialised. The pass that forms it is
+/// `fuse_matmul_transpose`; this test is the value check on the simulator.
+///
+/// `q` and `k` are `f32`, so the unpacker reads them as tf32 (with or without
+/// the transpose, tt-metal's `Src`-side conversion), and the product is compared
+/// at 1e-3 relative — the same 10-bit operand precision tt-metal's own fp32
+/// GEMMs read. The integer case is exact in tf32 and must match exactly; the
+/// fractional case exercises the tf32 truncation.
+#[test]
+fn a_fused_matmul_transpose_runs_on_the_simulator() {
+    const QK_FUSED: &str = "\
+grid 1,1
+%pq = param f32 1024
+%pk = param f32 1024
+%pout = param f32 1024
+%bq = buffer f32 32,32
+%bk = buffer f32 32,32
+%bo = buffer f32 32,32
+%acc = acc f32 32,32
+%zero = const f32 0
+copy 32,32 %bq [0] = %pq [0]
+copy 32,32 %bk [0] = %pk [0]
+load 32,32 %q = %bq [0]
+load 32,32 %k = %bk [0]
+store 32,32 %acc = %zero
+matmulT %acc %q %k
+store 32,32 %bo [0] = %acc
+copy 32,32 %pout [0] = %bo [0]
+";
+    let run = |q: &[f32], k: &[f32]| -> Vec<f32> {
+        let q_bytes: Vec<u8> = q.iter().flat_map(|v| v.to_le_bytes()).collect();
+        let k_bytes: Vec<u8> = k.iter().flat_map(|v| v.to_le_bytes()).collect();
+        let out = run_kernel_tensors(QK_FUSED, &[&q_bytes, &k_bytes], 1024 * 4);
+        out.chunks_exact(4)
+            .map(|c| f32::from_le_bytes(c.try_into().unwrap()))
+            .collect()
+    };
+    let transpose = |v: &[f32]| -> Vec<f32> {
+        let mut t = vec![0.0f32; 1024];
+        for row in 0..32 {
+            for column in 0..32 {
+                t[tile_index(row, column)] = v[tile_index(column, row)];
+            }
+        }
+        t
+    };
+
+    // Integers: exact in tf32, so the whole product is exact.
+    let q: Vec<f32> = (0..1024)
+        .map(|i| {
+            let (row, column) = tile_rc(i);
+            ((row as i32 * 3 + column as i32 * 5) % 7 - 3) as f32
+        })
+        .collect();
+    let k: Vec<f32> = (0..1024)
+        .map(|i| {
+            let (row, column) = tile_rc(i);
+            ((row as i32 * 11 + column as i32 * 2) % 5 - 2) as f32
+        })
+        .collect();
+    let want = tile_matmul(&q, &transpose(&k));
+    let got = run(&q, &k);
+    for i in 0..1024 {
+        let (row, column) = tile_rc(i);
+        assert_eq!(
+            got[i], want[i],
+            "integer q @ kᵀ, datum {i} at ({row}, {column}): got {}, want {}",
+            got[i], want[i]
+        );
+    }
+
+    // A full-mantissa `k` with an all-ones `q`: every term is positive, so the
+    // sum does not cancel and the error is the tf32 operand truncation alone
+    // (at most 2^-10 relative), not an amplified near-zero result.
+    let q_ones: Vec<f32> = vec![1.0; 1024];
+    let k: Vec<f32> = (0..1024)
+        .map(|i| 1.0 + ((i * 7) % 400) as f32 / 1000.0)
+        .collect();
+    let want = tile_matmul(&q_ones, &transpose(&k));
+    let got = run(&q_ones, &k);
+    let mut worst = 0.0f32;
+    let mut worst_at = (0usize, 0usize, 0.0f32, 0.0f32);
+    for i in 0..1024 {
+        let (row, column) = tile_rc(i);
+        let scale = want[i].abs().max(1.0);
+        let rel = (got[i] - want[i]).abs() / scale;
+        if rel > worst {
+            worst = rel;
+            worst_at = (row, column, got[i], want[i]);
+        }
+    }
+    eprintln!(
+        "fused q @ kᵀ, tf32 operands: worst relative error {worst:.3e} at \
+         ({}, {}): got {}, want {}",
+        worst_at.0, worst_at.1, worst_at.2, worst_at.3
+    );
+    assert!(
+        worst <= 1e-3,
+        "tf32 operands are read at 1e-3 relative: worst {worst:.3e} at ({}, {})",
+        worst_at.0,
+        worst_at.1
+    );
+}
+
+/// The same fused product with `bf16` operands. The simulator was attempted;
+/// libttsim treats the bf16 pack's late conversion as `UndefinedBehavior` and
+/// **exits the process**, so the attempt cannot be repeated inside the suite:
+/// it would abort every test that follows. The skip reason is the exact message
+/// that attempt printed (`[pid] ERROR: UndefinedBehavior: tensix_pacr:
+/// intermediate_format=0 mismatches late_from_format=5`).
+#[test]
+fn a_fused_matmul_transpose_bf16_is_attempted() {
+    if simulator_gap(
+        "fused bf16 q @ kᵀ",
+        "its bf16 pack is refused by libttsim, and the refusal exits the \
+         process: [pid] ERROR: UndefinedBehavior: tensix_pacr: \
+         intermediate_format=0 mismatches late_from_format=5",
+    ) {
+        return;
+    }
+    const QK_FUSED_BF16: &str = "\
+grid 1,1
+%pq = param bf16 1024
+%pk = param bf16 1024
+%pout = param bf16 1024
+%bq = buffer bf16 32,32
+%bk = buffer bf16 32,32
+%bo = buffer bf16 32,32
+%acc = acc bf16 32,32
+%zero = const bf16 0
+copy 32,32 %bq [0] = %pq [0]
+copy 32,32 %bk [0] = %pk [0]
+load 32,32 %q = %bq [0]
+load 32,32 %k = %bk [0]
+store 32,32 %acc = %zero
+matmulT %acc %q %k
+store 32,32 %bo [0] = %acc
+copy 32,32 %pout [0] = %bo [0]
+";
+    let q: Vec<f32> = (0..1024)
+        .map(|i| {
+            let (row, column) = tile_rc(i);
+            ((row as i32 * 3 + column as i32 * 5) % 3 - 1) as f32
+        })
+        .collect();
+    let k: Vec<f32> = (0..1024)
+        .map(|i| {
+            let (row, column) = tile_rc(i);
+            ((row as i32 * 11 + column as i32 * 2) % 2) as f32
+        })
+        .collect();
+    let q_b: Vec<u16> = q.iter().map(|x| truncate_to_bf16(*x)).collect();
+    let k_b: Vec<u16> = k.iter().map(|x| truncate_to_bf16(*x)).collect();
+    let mut kt = vec![0.0f32; 1024];
+    for row in 0..32 {
+        for column in 0..32 {
+            kt[tile_index(row, column)] = k[tile_index(column, row)];
+        }
+    }
+    let want = tile_matmul(&q, &kt);
+    let q_bytes: Vec<u8> = q_b.iter().flat_map(|h| h.to_le_bytes()).collect();
+    let k_bytes: Vec<u8> = k_b.iter().flat_map(|h| h.to_le_bytes()).collect();
+    let out = run_kernel_tensors(QK_FUSED_BF16, &[&q_bytes, &k_bytes], 1024 * 2);
+    let got: Vec<u16> = out
+        .chunks_exact(2)
+        .map(|c| u16::from_le_bytes(c.try_into().unwrap()))
+        .collect();
+    for row in 0..32 {
+        for column in 0..32 {
+            assert_eq!(
+                got[tile_index(row, column)],
+                truncate_to_bf16(want[tile_index(row, column)]),
+                "score ({row}, {column})"
+            );
+        }
+    }
+}
+
 /// The causal mask of attention in the kernel that consumes it: a mask page
 /// added to the scores before `exp2`, `0` where a key is visible and a large
 /// negative where it is in the future. The rest is `SOFTMAX_COL`'s chain, so the
