@@ -119,7 +119,7 @@ pub struct Module {
     /// coordinate per logical `(x, y)` ([`crate::mir::COORDS_WORDS`] words),
     /// zero when the program has no collective.
     pub coords: u32,
-    /// The rings the table describes, in base-address order.
+    /// The cbs the table describes, in base-address order.
     pub cbs: Vec<crate::mir::CbInfo>,
     /// The CB interface words every tile's B installs from its own L1
     /// (`riscv::cb::interface` of `cbs`), computed once because they are the
@@ -130,7 +130,7 @@ pub struct Module {
     /// page bases).
     pub args_words: u32,
     /// A hash of everything a launch stages on a tile -- the programs, the
-    /// rings, the interface, the parameters -- without the resolved grid, which
+    /// cbs, the interface, the parameters -- without the resolved grid, which
     /// a launch adds. Two launches with the same fingerprint can reuse the
     /// installation on every tile.
     pub hash: u64,

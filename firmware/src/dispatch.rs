@@ -99,7 +99,7 @@ pub const BLOCKS: u32 = 9;
 
 /// The CB interface template each worker copies into its own interface.
 pub const IFACE_AT: u32 = 16;
-/// Words the template may hold: sixteen rings of eight words.
+/// Words the template may hold: sixteen CBs of eight words.
 pub const IFACE_CAPACITY: u32 = 128;
 /// The patched argument block the fan-out writes from, one block at a time.
 pub const SCRATCH_AT: u32 = 144;

@@ -54,6 +54,14 @@ struct Edge {
     producer: Core,
     consumer: Core,
     kind: EdgeKind,
+    /// Which resource the hand-off is over: 0 a `Dst` slot, 1 `SrcA`, 2 `SrcB`.
+    ///
+    /// A counting semaphore's tokens carry no identity, so the hand-offs it
+    /// counts must be interchangeable. A `Dst` slot's post and a `Src` bank's
+    /// post are not: a bank's take that spent a `Dst` slot's token waited for a
+    /// post the bank's producer had not made, and the launch stalled. One
+    /// semaphore per role pair per resource is what keeps them apart.
+    resource: u8,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -306,6 +314,7 @@ pub fn reg_sync(m: &mut MachineKernel) -> Result<(), ttStatus> {
     // reader and the take before the same slot's next writer.
     let mut seams: Vec<(Edge, usize, usize)> = Vec::new();
     for events in &touches {
+        let resource = 0u8;
         // One epoch per write: the data an epoch publishes is what the reads
         // that follow it (before the next write) consume.
         let mut epochs: Vec<((Core, usize), Vec<(Core, usize, usize)>)> = Vec::new();
@@ -328,6 +337,7 @@ pub fn reg_sync(m: &mut MachineKernel) -> Result<(), ttStatus> {
                         producer: *writer,
                         consumer: reader,
                         kind: EdgeKind::Seam,
+                        resource,
                     },
                     hoist_end(*write_at, first),
                     hoist_begin(*write_at, first),
@@ -346,6 +356,7 @@ pub fn reg_sync(m: &mut MachineKernel) -> Result<(), ttStatus> {
                                 producer: reader,
                                 consumer: *next_writer,
                                 kind: EdgeKind::Seam,
+                                resource,
                             },
                             last + 1,
                             *next_write,
@@ -372,6 +383,7 @@ pub fn reg_sync(m: &mut MachineKernel) -> Result<(), ttStatus> {
                 producer: r.role,
                 consumer: w.role,
                 kind: EdgeKind::Wrap,
+                resource,
             };
             seams.push((edge, r.at + 1, w.at));
         }

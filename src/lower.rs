@@ -7,12 +7,12 @@
 //! `load` configures and fills the unpacker, the register ops become
 //! load/op/store bodies on the math core, `store_to` configures and drains the
 //! packer, and the `wait`/`reserve`/`push`/`pop` the mover pass inserted become
-//! the ring hand-offs. The cores run as a ring paced by semaphores: the packer
+//! the cb hand-offs. The cores run as a cb paced by semaphores: the packer
 //! hands a `Dst` register back, the unpacker publishes each loaded unit, and
 //! the math core publishes each stored one.
 //!
 //! Lowering runs the simplest possible allocation: one `Dst` per value, one
-//! lane-register pair per value, one ring per buffer, and no hardware limit.
+//! lane-register pair per value, one cb per buffer, and no hardware limit.
 //! [`crate::alloc::alloc`] is the pass that brings those inside the limits.
 
 use std::collections::BTreeMap;
@@ -188,13 +188,11 @@ fn dst_regs(alloc: &Alloc, value: OpId) -> Result<Vec<Dst>, ttStatus> {
         })
 }
 
-/// The compiler's own rings: the 1.0 page a `max` needs, and a staging page for
-/// a computed value the Matrix Unit reads. Placement is `plan_cbs`'s.
+/// The compiler's own cbs: a staging page for a computed value the Matrix Unit
+/// reads. Placement is `plan_cbs`'s.
 struct Plan {
-    /// The ring of every buffer the program declares, by value.
+    /// The cb of every buffer the program declares, by value.
     cb: BTreeMap<OpId, Cb>,
-    /// The 1.0 page, when a reduce needs one.
-    ones: Option<OnesPage>,
     /// The staging page of each value the FPU reads that is not a `load`.
     staged: BTreeMap<OpId, Cb>,
     /// The byte offset of each parameter's launch-argument block, in program
@@ -205,15 +203,9 @@ struct Plan {
     expand: BTreeMap<OpId, usize>,
 }
 
-#[derive(Clone, Copy)]
-struct OnesPage {
-    cb: Cb,
-    dtype: DType,
-}
-
-/// Mint the registers and rings the lowering names: one `Dst` per value, one
-/// lane-register pair per value, one ring per buffer, and the compiler's own
-/// rings (a reduce's 1.0 page, a staging page per computed `Src` operand).
+/// Mint the registers and cbs the lowering names: one `Dst` per value, one
+/// lane-register pair per value, one cb per buffer, and the compiler's own
+/// cbs (a reduce's 1.0 page, a staging page per computed `Src` operand).
 ///
 /// Nothing here is limited by the hardware: the point of lowering with no reuse
 /// is that a missing register is a `plan`-time error, not a silent overlay.
@@ -223,6 +215,8 @@ fn prepare(k: &Kernel, data_base: u32) -> Result<(Plan, MachineKernel, Alloc), t
     let mut place: BTreeMap<OpId, Dst> = BTreeMap::new();
     let mut block: BTreeMap<OpId, Vec<Dst>> = BTreeMap::new();
     let mut lreg: BTreeMap<OpId, (LReg, LReg)> = BTreeMap::new();
+    // The one `Dst` region every `fill` writes, minted on the first one.
+    let mut fill_reg: Option<Dst> = None;
     for (id, op) in k.ops() {
         let homes = matches!(
             *op,
@@ -233,6 +227,7 @@ fn prepare(k: &Kernel, data_base: u32) -> Result<(Plan, MachineKernel, Alloc), t
                 | Op::Binary { .. }
                 | Op::Select { .. }
                 | Op::Transpose { .. }
+                | Op::FillCb { .. }
         );
         if !homes {
             continue;
@@ -241,10 +236,37 @@ fn prepare(k: &Kernel, data_base: u32) -> Result<(Plan, MachineKernel, Alloc), t
         // value: the movers evaluate it in RISC-V and it is packed nowhere. An
         // `acc` is the exception: a `1,1` acc still folds in a whole `Dst` tile
         // region and is packed from it.
-        if k.info(id).shape == RegShape::Scalar && !matches!(*op, Op::Acc { .. }) {
+        if k.info(id).shape == RegShape::Scalar
+            && !matches!(*op, Op::Acc { .. } | Op::FillCb { .. })
+        {
             continue;
         }
         let dtype = k.info(id).dtype;
+        // A `fill` writes a page from a constant and never overlaps another
+        // fill (the packer drains one page before the next fill's rows, in
+        // program order), so every fill shares one `Dst` region. Giving each
+        // its own would pin one slot per fill for the whole kernel: the
+        // allocator's live ranges are positions in the role-grouped op list, so
+        // the packer's read at the end makes the region look live throughout.
+        if matches!(*op, Op::FillCb { .. }) {
+            let reg = match fill_reg {
+                Some(reg) => reg,
+                None => {
+                    let reg = m.dsts.push(DstInfo {
+                        dtype,
+                        shape: [32, 32],
+                    });
+                    fill_reg = Some(reg);
+                    reg
+                }
+            };
+            place.insert(id, reg);
+            while usize::from(m.lregs.len()) < usize::from(crate::alloc::LREGS) {
+                m.lregs.push(dtype);
+            }
+            lreg.insert(id, (LReg(0), LReg(1)));
+            continue;
+        }
         // A block is `m * n` tile regions, each with its own liveness.
         let (tm, tn) = k.info(id).shape.tiles();
         let count = (tm * tn) as usize;
@@ -281,7 +303,6 @@ fn prepare(k: &Kernel, data_base: u32) -> Result<(Plan, MachineKernel, Alloc), t
 
     let mut plan = Plan {
         cb: BTreeMap::new(),
-        ones: None,
         staged: BTreeMap::new(),
         arg_block: Vec::new(),
         expand: BTreeMap::new(),
@@ -295,15 +316,9 @@ fn prepare(k: &Kernel, data_base: u32) -> Result<(Plan, MachineKernel, Alloc), t
             plan.cb.insert(id, cb);
         }
     }
-    // A `max` reduce's `SrcB` must be a row of exactly 1.0, and the caller names
-    // no scaler for it: the compiler owns one 32x32 page of ones.
-    if let Some(dtype) = k.ops().find_map(|(_, op)| match *op {
-        Op::Max { x, .. } => Some(k.dtype(x)),
-        _ => None,
-    }) {
-        let cb = m.cbs.push(CbInfo::unplaced(dtype, [32, 32], 1));
-        plan.ones = Some(OnesPage { cb, dtype });
-    }
+    // A `max` reduce's `SrcB` row of 1.0 is the program's: the parser mints the
+    // page and its `fill`, so it is an `Op::Cb` of the kernel like every other
+    // and `prepare` has nothing to add.
     // A staging page per value the FPU reads that is not a `load`: the Matrix
     // Unit's `Src` banks are filled from L1, so a computed value is packed into
     // a page of its own.
@@ -331,9 +346,9 @@ fn prepare(k: &Kernel, data_base: u32) -> Result<(Plan, MachineKernel, Alloc), t
     m.grid = crate::compile::grid_terms(k)?;
     m.params = crate::compile::parameter_kinds(k);
     plan.arg_block = crate::mover::arg_blocks(&m.params);
-    // The rings are placed *before* the walk: a mover that names a page's L1
+    // The cbs are placed *before* the walk: a mover that names a page's L1
     // address (a copy whose index is read out of a page) needs it here, and the
-    // ring set is already final — the program's rings, the ones page and the
+    // cb set is already final — the program's cbs, the ones page and the
     // staging pages are all minted above.
     m.plan_cbs(data_base)?;
     Ok((
@@ -357,7 +372,7 @@ fn page_operands(k: &Kernel, op: &Op) -> Vec<OpId> {
     match *op {
         Op::Matmul { a, b, .. } => vec![a, b],
         Op::Sum { x, s, .. } => vec![x, s],
-        Op::Max { x, .. } => vec![x],
+        Op::Max { x, s, .. } => vec![x, s],
         Op::Transpose { src } => vec![src],
         _ => Vec::new(),
     }
@@ -376,7 +391,7 @@ impl Kernel {
     /// Lower the verified SSA program to the machine IR, with one register per
     /// value and no hardware limit applied.
     ///
-    /// The rings start at the smallest data arena ([`tt_isa::arch::blackhole::l1::DATA`]);
+    /// The cbs start at the smallest data arena ([`tt_isa::arch::blackhole::l1::DATA`]);
     /// [`Kernel::lower_at`] is the form a launch uses, whose program block may
     /// be larger.
     pub fn lower(&self) -> Result<MachineKernel, ttStatus> {
@@ -506,7 +521,7 @@ fn lower_with(k: &Kernel, data_base: u32, target: Target) -> Result<MachineKerne
                 Op::Sum { x, s, .. } if v == x || v == s => {
                     matmul_use.insert(v);
                 }
-                Op::Max { x, .. } if v == x => {
+                Op::Max { x, s, .. } if v == x || v == s => {
                     matmul_use.insert(v);
                 }
                 _ => {
@@ -516,10 +531,10 @@ fn lower_with(k: &Kernel, data_base: u32, target: Target) -> Result<MachineKerne
         }
     }
     // The page of a load that a `matmul` also reads is released at the last
-    // reader, not at the load: the ring's read pointer must not move while the
+    // reader, not at the load: the cb's read pointer must not move while the
     // Matrix Unit's unpack still points at it.
     // Which segment the walk is in: the reader's copies come first, then the
-    // compute ring, then the writer's.
+    // compute cb, then the writer's.
     let mut mover: Option<Core> = Some(Core::Reader);
     for (at, op) in k.ops() {
         // An op's id *is* the value it defines, so the arms name it `value`
@@ -644,7 +659,7 @@ fn lower_with(k: &Kernel, data_base: u32, target: Target) -> Result<MachineKerne
                 m.push(Core::Pack, MirOp::EndLoop);
             }
             // The markers split the one list into the reader's segment, the
-            // compute ring and the writer's.
+            // compute cb and the writer's.
             Op::EndReader => {
                 mover = None;
                 continue;
@@ -677,21 +692,21 @@ fn lower_with(k: &Kernel, data_base: u32, target: Target) -> Result<MachineKerne
                 continue;
             }
             Op::Shape(_) => continue,
-            // The ring hand-offs `add_movers` placed: a consumer waits for a
+            // The cb hand-offs `add_movers` placed: a consumer waits for a
             // page and releases it, a producer reserves one and publishes it.
             // The core is the one that does it — the unpacker and the packer in
-            // the compute ring, the movers in their own segments.
+            // the compute cb, the movers in their own segments.
             Op::Wait { cb, n } | Op::Pop { cb, n } => {
-                let ring = cb_id(
+                let cb = cb_id(
                     *plan
                         .cb
                         .get(&cb)
                         .ok_or(ttStatus::TT_ERROR_BUFFER_NOT_PLACED)?,
                 );
                 let op = if matches!(*op, Op::Wait { .. }) {
-                    MirOp::CbWait { cb: ring, n }
+                    MirOp::CbWait { cb: cb, n }
                 } else {
-                    MirOp::CbPop { cb: ring, n }
+                    MirOp::CbPop { cb: cb, n }
                 };
                 let core = match mover {
                     Some(Core::Writer) => Core::Writer,
@@ -704,16 +719,16 @@ fn lower_with(k: &Kernel, data_base: u32, target: Target) -> Result<MachineKerne
                 continue;
             }
             Op::Reserve { cb, n } | Op::Push { cb, n } => {
-                let ring = cb_id(
+                let cb = cb_id(
                     *plan
                         .cb
                         .get(&cb)
                         .ok_or(ttStatus::TT_ERROR_BUFFER_NOT_PLACED)?,
                 );
                 let op = if matches!(*op, Op::Reserve { .. }) {
-                    MirOp::CbReserve { cb: ring, n }
+                    MirOp::CbReserve { cb: cb, n }
                 } else {
-                    MirOp::CbPush { cb: ring, n }
+                    MirOp::CbPush { cb: cb, n }
                 };
                 let core = match mover {
                     Some(Core::Reader) => Core::Reader,
@@ -857,7 +872,7 @@ fn lower_with(k: &Kernel, data_base: u32, target: Target) -> Result<MachineKerne
                     ttStatus::TT_ERROR_BUFFER_NOT_PLACED
                 })?);
                 if lands_in_dst {
-                    // The page this load names inside the ring's block: a reuse
+                    // The page this load names inside the cb's block: a reuse
                     // block keeps several pages live at once, so the unpacker
                     // cannot simply take the read pointer's page. It is
                     // tt-metal's `fifo_page_size * tile_index`, and the index
@@ -984,11 +999,11 @@ fn lower_with(k: &Kernel, data_base: u32, target: Target) -> Result<MachineKerne
                     _ => return Err(ttStatus::TT_ERROR_NOT_A_BUFFER),
                 };
                 // A block accumulator spills as its `m * n` pages: one pack
-                // per tile, the ring's hand-off stated by the buffer's `block`.
+                // per tile, the cb's hand-off stated by the buffer's `block`.
                 // tt-metal's `interm0`/`out_dfb` band is written the same way
                 // (`pack_tile` per tile of `out_subblock_num_tiles`).
-                // A ring's page is one unit; a block access names `m * n` of
-                // them, so a block stores into tile pages whatever the ring's
+                // A cb's page is one unit; a block access names `m * n` of
+                // them, so a block stores into tile pages whatever the cb's
                 // own page shape.
                 let (bm, bn) = unit_shape.tiles();
                 let block = matches!(unit_shape, RegShape::Block { .. });
@@ -1012,11 +1027,11 @@ fn lower_with(k: &Kernel, data_base: u32, target: Target) -> Result<MachineKerne
                     let _ = buffer;
                     ttStatus::TT_ERROR_BUFFER_NOT_PLACED
                 })?);
-                // The ring's `reserve`/`push` are the ops `add_movers` placed
+                // The cb's `reserve`/`push` are the ops `add_movers` placed
                 // around this store. The `Dst` hand-off is `reg_sync`'s: the
                 // math thread has published the section and the packer reads it
                 // here.
-                // The page the store names inside the ring's block: the
+                // The page the store names inside the cb's block: the
                 // packer's base is the write pointer, and a block's pages are
                 // contiguous from it, exactly as the unpacker's read side is.
                 let mut scratch = Pool::new(&SCRATCH);
@@ -1064,6 +1079,72 @@ fn lower_with(k: &Kernel, data_base: u32, target: Target) -> Result<MachineKerne
                     );
                     m.push(Core::Pack, MirOp::PackRows { rows, last: true });
                 }
+            }
+            Op::FillCb { cb, value } => {
+                let (dtype, page) = match *k.at(cb) {
+                    Op::Cb { dtype, page, .. } => (dtype, page),
+                    _ => return Err(ttStatus::TT_ERROR_NOT_A_BUFFER),
+                };
+                let bits = match *k.at(value) {
+                    Op::Const {
+                        bits: bits, dtype: from, ..
+                    } if from == dtype => bits,
+                    _ => return Err(ttStatus::TT_ERROR_FILL_VALUE),
+                };
+                // The page is one tile: the fill writes every `Dst` row and the
+                // packer drains the whole region into it.
+                let fill = cb_id(plan.cb.get(&cb).copied().ok_or_else(|| {
+                    let _ = cb;
+                    ttStatus::TT_ERROR_BUFFER_NOT_PLACED
+                })?);
+                let reg = dst_reg(alloc, at)?;
+                // The fill's `reserve`/`push` are placed by `sync_cbs` around
+                // this op, and the `Dst` hand-off by `lock_dst`.
+                m.push(
+                    Core::Math,
+                    MirOp::LaneConst {
+                        lreg: LReg(0),
+                        bits: lane_image(dtype, bits),
+                    },
+                );
+                for row in (0..DST_ROWS).step_by(2) {
+                    m.push(
+                        Core::Math,
+                        MirOp::Sfpstore {
+                            lreg: LReg(0),
+                            reg,
+                            at: row,
+                            dtype: storage(dtype),
+                        },
+                    );
+                }
+                m.push(
+                    Core::Pack,
+                    MirOp::SetPackConfig {
+                        dtype,
+                        mask: PackMask::None,
+                    },
+                );
+                m.push(
+                    Core::Pack,
+                    MirOp::SetPackBase {
+                        cb: fill,
+                        offset: 0,
+                        extra: None,
+                    },
+                );
+                m.push(
+                    Core::Pack,
+                    MirOp::SetPackOffset { reg, at: 0 },
+                );
+                m.push(
+                    Core::Pack,
+                    MirOp::PackRows {
+                        rows: DST_ROWS,
+                        last: true,
+                    },
+                );
+                let _ = page;
             }
             Op::Cast { src, dtype } => {
                 let from = types.of(src).dtype;
@@ -1982,7 +2063,7 @@ fn lower_with(k: &Kernel, data_base: u32, target: Target) -> Result<MachineKerne
             Op::Sum { .. } | Op::Max { .. } => {
                 let (acc, x, scaler, max) = match *op {
                     Op::Sum { acc, x, s } => (acc, x, Some(s), false),
-                    Op::Max { acc, x } => (acc, x, None, true),
+                    Op::Max { acc, x, s } => (acc, x, Some(s), true),
                     _ => {
                         return Err(crate::status::internal_bug(
                             "lower: the reduce arm matched another op",
@@ -2040,23 +2121,13 @@ fn lower_with(k: &Kernel, data_base: u32, target: Target) -> Result<MachineKerne
                         (cb, staged, page, extra, dt_s)
                     }
                     None => {
-                        let ones = plan.ones.ok_or_else(|| {
-                            let _ = at;
-                            ttStatus::TT_TODO_REDUCE
-                        })?;
-                        if ones.dtype != dt_x {
-                            let _ = (ones.dtype, dt_x);
-                            return Err(ttStatus::TT_ERROR_REDUCE_DTYPE);
-                        }
-                        (cb_id(ones.cb), false, 0, None, ones.dtype)
+                        // `max` names its page like `sum` does: the parser
+                        // mints a 1.0 page and its `fill`, so there is no
+                        // compiler-supplied one to fall back on.
+                        let _ = dt_x;
+                        return Err(ttStatus::TT_TODO_REDUCE);
                     }
                 };
-                // The 1.0 page is pushed once at kernel start; a `max` waits
-                // for it before the first face and never pops it, so every
-                // `max` in the program re-reads the same page.
-                if scaler.is_none() {
-                    m.push(Core::Unpack, MirOp::CbWait { cb: cb_b, n: 1 });
-                }
                 // A computed operand has no page: the compiler stages it, and
                 // the unpacker waits for that page before the first face.
                 if stage_x {
@@ -2228,6 +2299,7 @@ fn lower_with(k: &Kernel, data_base: u32, target: Target) -> Result<MachineKerne
                                     arg_max: 0,
                                     reg: base,
                                     at: dst_off,
+                                    src_banks: 3,
                                 },
                             );
                         }
@@ -2424,6 +2496,7 @@ fn lower_with(k: &Kernel, data_base: u32, target: Target) -> Result<MachineKerne
                                         accum: false,
                                         reg: base,
                                         at: dst_off,
+                                        src_banks: 3,
                                     },
                                 );
                             }
@@ -2607,6 +2680,7 @@ fn lower_with(k: &Kernel, data_base: u32, target: Target) -> Result<MachineKerne
                                         arg_max: 0,
                                         reg: base,
                                         at: dst_off,
+                                        src_banks: 3,
                                     }
                                 } else {
                                     MirOp::Gapool {
@@ -2615,6 +2689,7 @@ fn lower_with(k: &Kernel, data_base: u32, target: Target) -> Result<MachineKerne
                                         addr_mod,
                                         reg: base,
                                         at: dst_off,
+                                        src_banks: 3,
                                     }
                                 },
                             );
@@ -2687,58 +2762,6 @@ fn lower_with(k: &Kernel, data_base: u32, target: Target) -> Result<MachineKerne
             }
         }
     }
-    // The compiler's 1.0 page: written once, at the start of the kernel, into
-    // the last `Dst` slot (the allocator keeps it free), and packed into the
-    // page a `max` reduce unpacks. The fills cover the face rows the packer
-    // copies into each L1 face's row 0; the rest of the packed tile is the
-    // scratch slot's old contents, which nothing reads.
-    if let Some(ones) = plan.ones {
-        let reg = m.dsts.push(crate::mir::DstInfo {
-            dtype: ones.dtype,
-            shape: [32, 32],
-        });
-        let ones_cb = cb_id(ones.cb);
-        let mut prologue: Vec<(Core, MirOp)> = vec![(
-            Core::Math,
-            MirOp::LaneConst {
-                lreg: LReg(0),
-                bits: 1.0f32.to_bits(),
-            },
-        )];
-        for row_off in (0..DST_ROWS).step_by(2) {
-            prologue.push((
-                Core::Math,
-                MirOp::Sfpstore {
-                    lreg: LReg(0),
-                    reg,
-                    at: row_off,
-                    dtype: storage(ones.dtype),
-                },
-            ));
-        }
-        for op in [
-            MirOp::CbReserve { cb: ones_cb, n: 1 },
-            MirOp::SetPackBase {
-                cb: ones_cb,
-                offset: 0,
-                extra: None,
-            },
-            MirOp::SetPackConfig {
-                dtype: ones.dtype,
-                mask: PackMask::None,
-            },
-            MirOp::SetPackOffset { reg, at: 0 },
-            MirOp::PackRows {
-                rows: DST_ROWS,
-                last: true,
-            },
-            MirOp::CbPush { cb: ones_cb, n: 1 },
-        ] {
-            prologue.push((Core::Pack, op));
-        }
-        // The ones page goes before every op the lowering emitted.
-        m.ops.splice(0..0, prologue);
-    }
     Ok(m)
 }
 
@@ -2768,6 +2791,7 @@ fn mvmul_group(role: &mut Vec<MirOp>, reg: Dst, at: u32) {
                 addr_mod,
                 flip_a: false,
                 flip_b: false,
+                src_banks: 3,
             });
         }
     }
@@ -3174,6 +3198,7 @@ fn quasar_matmul(
                     addr_mod,
                     flip_a: false,
                     flip_b: false,
+                    src_banks: 3,
                 },
             );
         }
@@ -3192,6 +3217,7 @@ fn quasar_matmul(
                 // (`p_setrwc::CLR_A`), letting the next unpack overwrite it.
                 flip_a: tile_done,
                 flip_b: false,
+                src_banks: 3,
             },
         );
     }
@@ -3630,46 +3656,54 @@ fn fpu_broadcast(
                 );
             }
         }
-        // `SrcA`: the whole tile once, before the fold. tt-metal's MOP runs
-        // `unpack_srca_tile_inc` once per tile and has the math step `SrcA` a row
-        // band at a time (`llk_unpack_binary_broadcast_operands.h:105-118`).
-        m.push(
-            Core::Unpack,
-            MirOp::Setadczw {
-                u0: true,
-                u1: false,
-                z0: Some(0),
-                z1: Some(0),
-            },
-        );
-        m.push(
-            Core::Unpack,
-            MirOp::UnpackConfig {
-                unit: 0,
-                to_src: true,
-                dtype: dt_a,
-                haloize: false,
-                add_dest_cntr: false,
-                ch1_z_stride: 0,
-            },
-        );
-        m.push(
-            Core::Unpack,
-            MirOp::SetUnpackBase {
-                cb: cb_a,
-                unit: 0,
-                offset: page_a,
-                extra: extra_a,
-            },
-        );
-        m.push(
-            Core::Unpack,
-            MirOp::Unpacr {
-                unit: 0,
-                count: TILE_DATUMS,
-                flip: true,
-            },
-        );
+        // `SrcA`: one face per turn, inside the same face loop as `SrcB`, which
+        // is tt-metal blackhole's row-broadcast MOP: its inner-loop body is
+        // `unpack_srcb` then `srca_op`, and `srca_op` advances `SrcA`'s face
+        // (`llk_unpack_AB.h:103-110`, `unpack_srca` carries the z increment 1).
+        // Unpacking the whole tile once leaves the math waiting for the faces
+        // after the first: the unpacker's data-valid is per face.
+        for face in 0..4u32 {
+            m.push(
+                Core::Unpack,
+                MirOp::Setadczw {
+                    u0: true,
+                    u1: false,
+                    z0: Some(face),
+                    z1: Some(0),
+                },
+            );
+            m.push(
+                Core::Unpack,
+                MirOp::UnpackConfig {
+                    unit: 0,
+                    to_src: true,
+                    dtype: dt_a,
+                    haloize: false,
+                    add_dest_cntr: false,
+                    ch1_z_stride: 0,
+                },
+            );
+            m.push(
+                Core::Unpack,
+                MirOp::SetUnpackBase {
+                    cb: cb_a,
+                    unit: 0,
+                    offset: page_a,
+                    extra: extra_a,
+                },
+            );
+            m.push(
+                Core::Unpack,
+                MirOp::Unpacr {
+                    unit: 0,
+                    count: FACE_DATUMS,
+                    // `flip_src` is `SrcB`'s face order: tt-metal's AB MOP passes
+                    // it clear and lets the z field choose the face
+                    // (`llk_unpack_AB.h:82-83`).
+                    flip: false,
+                },
+            );
+        }
         // Which page face of the narrow value `SrcA`'s face reads, and how many
         // faces the unpacker posts. A row's faces 0 and 1 hold the row's two halves
         // and serve the tile's faces two at a time; a column's faces 0 and 2 hold
@@ -3707,8 +3741,14 @@ fn fpu_broadcast(
                     MirOp::Setadczw {
                         u0: false,
                         u1: true,
-                        z0: Some(b_face(face)),
-                        z1: Some(0),
+                        // Unit 1's face is `z1`: the encoder records
+                        // `state.face[1]` from it, and the `Unpacr` below emits
+                        // that as the unpacker's z. Writing it into `z0` (unit 0's
+                        // slot, disabled here) left `SrcB` reading face 0 for
+                        // every face, and the math waited for the face it never
+                        // came (`Setadczw`'s `u0`/`u1` are write enables).
+                        z0: None,
+                        z1: Some(b_face(face)),
                     },
                 );
                 m.push(
@@ -3727,6 +3767,9 @@ fn fpu_broadcast(
                     Core::Unpack,
                     MirOp::Unpacr {
                         unit: 1,
+                        // The page's faces hold the row's two halves, one per
+                        // face (`srcb_face_index`, the LLK's row-broadcast case),
+                        // so a face's unpack is a whole face's datums.
                         count: FACE_DATUMS,
                         flip: true,
                     },
@@ -3756,15 +3799,14 @@ fn fpu_broadcast(
                     } else {
                         3
                     };
-                    // `p_elwise::CLR_SRCB_VLD` after a face, `CLR_SRCAB_VLD` after
-                    // the last one (`llk_math_eltwise_binary_broadcast.h:117-126`).
+                    // tt-metal's blackhole `llk_math_eltwise_binary.h:142` chooses
+                    // one clear for the whole instruction: `CLR_AB` for a plain or
+                    // row-broadcast binary op, `CLR_A` for a column or scalar
+                    // broadcast, applied at the end of every face's MOP.
                     let clear = if last_phase && last_half {
-                        if face == 3 {
-                            3
-                        } else if face + 1 < srcb_posts {
-                            2
-                        } else {
-                            0
+                        match bcast {
+                            Bcast::Row | Bcast::None => 3,
+                            Bcast::Col | Bcast::Scalar => 1,
                         }
                     } else {
                         0
@@ -3790,6 +3832,7 @@ fn fpu_broadcast(
                             accum: matches!(op, BOp::Mul) && phase > 0,
                             reg: out,
                             at: 16 * face + 8 * half,
+                            src_banks: 3,
                         },
                     );
                 }
@@ -3821,28 +3864,53 @@ fn fpu_broadcast(
             thread_word(&[
                 (thread::ADDR_MOD_DST_SEC0_DestIncr, 0),
                 (thread::ADDR_MOD_DST_SEC0_DestCR, 0),
-                // The last phase of a multiply hands the phase counter back to 0.
-                (thread::ADDR_MOD_DST_SEC0_FidelityClear, 1),
+                // `ADDR_MOD_0` carries no fidelity move: the phase persists across
+                // the eight-row pair and is stepped by the pair's second instruction
+                // (`llk_math_eltwise_binary.h:44-48`).
+                (thread::ADDR_MOD_DST_SEC0_FidelityClear, 0),
             ])?,
         );
-        // `ADDR_MOD_1`: the next fidelity phase of the same eight rows — no
-        // counter moves, only the phase, so the instruction re-multiplies the same
-        // operands' next mantissa slice into the same `Dst` rows.
+        // `ADDR_MOD_2` (`llk_math_eltwise_binary.h:54-57`): the phase hands the
+        // banks back — both source counters clear so the phase re-reads the face
+        // from its base — the `Dst` counter reloads from the address register, and
+        // the fidelity counter steps. Without the clears, a second pass over the
+        // same bank waits on a data-valid the unpacker has already spent.
         m.push(
             Core::Math,
             thread_word(&[
                 (thread::ADDR_MOD_AB_SEC1_SrcAIncr, 0),
                 (thread::ADDR_MOD_AB_SEC1_SrcBIncr, 0),
-                (thread::ADDR_MOD_AB_SEC1_SrcBClear, 0),
-                (thread::ADDR_MOD_AB_SEC1_SrcAClear, 0),
+                (thread::ADDR_MOD_AB_SEC1_SrcBClear, 1),
+                (thread::ADDR_MOD_AB_SEC1_SrcAClear, 1),
             ])?,
         );
         m.push(
             Core::Math,
             thread_word(&[
                 (thread::ADDR_MOD_DST_SEC1_DestIncr, 0),
-                (thread::ADDR_MOD_DST_SEC1_DestCR, 0),
+                (thread::ADDR_MOD_DST_SEC1_DestCR, 1),
                 (thread::ADDR_MOD_DST_SEC1_FidelityIncr, 1),
+            ])?,
+        );
+        // `ADDR_MOD_3` (`llk_math_eltwise_binary.h:59-63`): the last phase of a
+        // face. The banks go back for the next face's unpack, `Dst` takes the next
+        // face's eight rows, and the fidelity counter clears so the next face
+        // starts at its first slice.
+        m.push(
+            Core::Math,
+            thread_word(&[
+                (thread::ADDR_MOD_AB_SEC2_SrcAIncr, 0),
+                (thread::ADDR_MOD_AB_SEC2_SrcBIncr, 0),
+                (thread::ADDR_MOD_AB_SEC2_SrcBClear, 1),
+                (thread::ADDR_MOD_AB_SEC2_SrcAClear, 1),
+            ])?,
+        );
+        m.push(
+            Core::Math,
+            thread_word(&[
+                (thread::ADDR_MOD_DST_SEC2_DestIncr, 8),
+                (thread::ADDR_MOD_DST_SEC2_DestCToCR, 1),
+                (thread::ADDR_MOD_DST_SEC2_FidelityClear, 1),
             ])?,
         );
         // The section is written, never accumulated into; `reg_sync` places the wait
@@ -3949,8 +4017,37 @@ fn fpu_broadcast(
                     flip: true,
                 },
             );
-            for half in 0..2u32 {
-                for phase in 0..phases {
+            // tt-metal's blackhole MOP is a phase loop whose body is the face's
+            // eight-row pair (`eltwise_binary_configure_mop_standard`,
+            // `llk_math_eltwise_binary.h:168-192`): the pair's first instruction
+            // steps `SrcA`/`Dst` eight rows with `ADDR_MOD_0`, and its second is the
+            // phase's end — `ADDR_MOD_2` hands the banks back and steps the fidelity
+            // counter, and the face's last phase uses `ADDR_MOD_3`, which also
+            // clears it. The clears are what let the same face be read again for the
+            // next slice: without them the bank's data-valid is spent.
+            for phase in 0..phases {
+                let last_phase = phase + 1 == phases;
+                for half in 0..2u32 {
+                    let last_half = half == 1;
+                    let addr_mod = if !last_half {
+                        0
+                    } else if last_phase {
+                        2
+                    } else {
+                        1
+                    };
+                    // tt-metal's blackhole `llk_math_eltwise_binary.h:142` chooses
+                    // one clear for the whole instruction: `CLR_AB` for a plain or
+                    // row-broadcast binary op, `CLR_A` for a column or scalar
+                    // broadcast, applied at the end of every face's MOP.
+                    let clear = if last_phase && last_half {
+                        match bcast {
+                            Bcast::Row | Bcast::None => 3,
+                            Bcast::Col | Bcast::Scalar => 1,
+                        }
+                    } else {
+                        0
+                    };
                     m.push(
                         Core::Math,
                         MirOp::Elw {
@@ -3965,11 +4062,14 @@ fn fpu_broadcast(
                                 }
                             },
                             bcast,
-                            addr_mod: if phase + 1 == phases { 0 } else { 1 },
-                            clear: 0,
-                            accum: false,
+                            addr_mod,
+                            clear,
+                            // A multiply's passes after the first add into the
+                            // rows the first one wrote.
+                            accum: matches!(op, BOp::Mul) && phase > 0,
                             reg: out,
                             at: 16 * face + 8 * half,
+                            src_banks: 3,
                         },
                     );
                 }
@@ -4271,8 +4371,8 @@ fn eval(
             Ok(())
         }
         // A value the program put in a page: the movers read it out of L1, one
-        // word. The page's address is known because the rings are placed before
-        // the walk; a ring deeper than one page moves at run time, so its page
+        // word. The page's address is known because the cbs are placed before
+        // the walk; a cb deeper than one page moves at run time, so its page
         // is refused rather than read from the wrong one.
         Op::Load { buffer, offset, .. } => {
             let (dtype, len) = match *k.at(buffer) {
@@ -4290,7 +4390,7 @@ fn eval(
                 .cb
                 .get(&buffer)
                 .ok_or(ttStatus::TT_ERROR_BUFFER_NOT_PLACED)?;
-            let ring = cbs.get(cb).ok_or(ttStatus::TT_ERROR_BUFFER_NOT_PLACED)?;
+            let cb = cbs.get(cb).ok_or(ttStatus::TT_ERROR_BUFFER_NOT_PLACED)?;
             let el = dtype.bytes();
             match k.const_i32(offset) {
                 Some(n) if n >= 0 => {
@@ -4300,7 +4400,7 @@ fn eval(
                         .ok_or(ttStatus::TT_ERROR_PARAM_OFFSET_OVERFLOW)?;
                     role.push(MirOp::Li {
                         reg: dest,
-                        value: ring
+                        value: cb
                             .base
                             .checked_add(bytes)
                             .ok_or(ttStatus::TT_ERROR_PARAM_OFFSET_OVERFLOW)?,
@@ -4310,7 +4410,7 @@ fn eval(
                     let off = scratch.take()?;
                     role.push(MirOp::Li {
                         reg: dest,
-                        value: ring.base,
+                        value: cb.base,
                     });
                     eval(
                         k, types, role, param, loops, offset, off, scratch, counters, plan, cbs,
@@ -4349,7 +4449,7 @@ fn eval(
     }
 }
 
-/// The ring's page count as a number the error messages can print.
+/// The cb's page count as a number the error messages can print.
 fn at_len(len: Dim) -> Dim {
     len
 }
@@ -5897,7 +5997,7 @@ fn dst_reg(alloc: &Alloc, value: OpId) -> Result<Dst, ttStatus> {
     }
 }
 
-/// The machine IR's id of a ring. The ring ids were minted by `prepare`, which
+/// The machine IR's id of a cb. The cb ids were minted by `prepare`, which
 /// also bounds their count by the interface table's.
 fn cb_id(cb: Cb) -> Cb {
     cb
@@ -5983,7 +6083,7 @@ fn copy_to(
         pool.give(cond);
     }
     let value = pool.take()?;
-    // The ring side's offset names a page: `copy 32,32 %ba [i]` fills page `i`
+    // The cb side's offset names a page: `copy 32,32 %ba [i]` fills page `i`
     // of the reservation, which is how eight reads land in eight pages before
     // one `push 8` publishes them (tt-metal's `reader_bmm_tile_layout.cpp:76-113`,
     // where the write offset advances by a tile within one `cb_reserve_back`).
@@ -5992,14 +6092,14 @@ fn copy_to(
     // block from: those pages are reserved and published together, so the write
     // pointer does not move between them and the index is the only thing that
     // places the page. A dynamic index names no block (its count would change
-    // per iteration), the ring keeps one page per publish, and the pointer
+    // per iteration), the cb keeps one page per publish, and the pointer
     // already places it -- adding the index there would count the page twice.
     let page_index = match k.const_i32(page_offset) {
         Some(0) => None,
         Some(_) => Some(page_offset),
         None => None,
     };
-    let ring_page = match page_index {
+    let cb_page = match page_index {
         Some(index) => match k.const_i32(index) {
             Some(n) if n > 0 => {
                 let n = u32::try_from(n)
@@ -6029,9 +6129,9 @@ fn copy_to(
             &m.cbs,
         )?;
         if unit == RegShape::Row {
-            if ring_page.is_some() {
+            if cb_page.is_some() {
                 // A row unit is gathered from two faces of the page, and its
-                // ring side is already an offset inside one; a page index on
+                // cb side is already an offset inside one; a page index on
                 // top of that has no caller yet.
                 return Err(ttStatus::TT_TODO_MULTI_LANE);
             }
@@ -6066,7 +6166,7 @@ fn copy_to(
             // tt-metal's reader walks a block exactly this way -- one
             // `noc_async_read_page` per tile of `cb_reserve_back`'s block
             // (`reader_bmm_tile_layout.cpp`).
-            let mut ring_page_reg = None;
+            let mut cb_page_reg = None;
             if k.const_i32(page_offset).is_none()
                 && matches!(*k.at(buffer), Op::Cb { block: Some(_), .. })
             {
@@ -6096,7 +6196,7 @@ fn copy_to(
                     b: scale,
                 });
                 pool.give(scale);
-                ring_page_reg = Some(off);
+                cb_page_reg = Some(off);
             }
             emit_request(
                 &mut ops,
@@ -6108,10 +6208,10 @@ fn copy_to(
                 value,
                 None,
                 m.target,
-                ring_page,
-                ring_page_reg,
+                cb_page,
+                cb_page_reg,
             )?;
-            if let Some(off) = ring_page_reg {
+            if let Some(off) = cb_page_reg {
                 pool.give(off);
             }
         }
@@ -6636,7 +6736,7 @@ fn extent_bounds(
 ///
 /// - *flow control* is a credit count in the leader's own L1, one per receiver.
 ///   A receiver deposits one when it has a page it can spare, so the leader runs
-///   ahead by the ring's depth instead of stalling on each page. The counter is
+///   ahead by the cb's depth instead of stalling on each page. The counter is
 ///   only ever incremented, so it is never re-armed and no reset can race a
 ///   deposit.
 /// - *completion* is the request's own transaction counter. A response-marked
@@ -6838,7 +6938,7 @@ fn expand_to(
     // The pages this block fans out are the leader's own reads, and they have
     // to be in L1 before the NIU reads them out: tt-metal waits here
     // (`reader_bmm_tile_layout_in0_sender_padding_metal2.cpp`: "Barrier! make
-    // sure the reads are done", then `sender->send(...)`, line 407). The ring's hand-off
+    // sure the reads are done", then `sender->send(...)`, line 407). The cb's hand-off
     // drains after the send ([`drain_niu`]), which is too late for a fan-out
     // that reads the same pages.
     ops.push(niu_drain());
@@ -7073,9 +7173,9 @@ fn expand_to(
         pool.give(rect);
     }
 
-    // The block: the ring's write pointer, which is the address every
+    // The block: the cb's write pointer, which is the address every
     // receiver's write pointer already holds — the program is uniform and the
-    // rings advance in step. A block reserves its pages in one go, so they are
+    // cbs advance in step. A block reserves its pages in one go, so they are
     // contiguous from that pointer, and the program says how many by `pages`
     // (tt-metal's `in0_block_size_bytes`, one `send` for the whole block).
     let count = k
@@ -7400,7 +7500,7 @@ fn emit_atomic_increment(
 /// reads without an unpack.
 ///
 /// `value` holds the unit's index in the access's units; it is consumed (its
-/// register comes back in the pool). The parameter side is gathered, the ring
+/// register comes back in the pool). The parameter side is gathered, the cb
 /// side is not.
 #[allow(clippy::too_many_arguments)]
 fn narrow_pair(
@@ -7544,15 +7644,15 @@ fn narrow_pair(
         a: value,
         b: second,
     });
-    // The ring side: contiguous in a row page, and the tile's own row in a tile
+    // The cb side: contiguous in a row page, and the tile's own row in a tile
     // page — the lane's row, or row 0 for a single unit.
-    let ring = pool.take()?;
+    let cb_reg = pool.take()?;
     match (page_unit, lane) {
         (RegShape::Tile, Some(counter)) => {
-            tiled(ops, pool, counter, ring, 0, 2 * face, row_bytes)?;
+            tiled(ops, pool, counter, cb_reg, 0, 2 * face, row_bytes)?;
         }
         _ => ops.push(MirOp::Li {
-            reg: ring,
+            reg: cb_reg,
             value: 0,
         }),
     }
@@ -7564,13 +7664,13 @@ fn narrow_pair(
         block,
         half,
         value,
-        Some(ring),
+        Some(cb_reg),
         target,
         None,
         None,
     )?;
     // The second half: the next face on the parameter side, and the next face's
-    // row (or the datums after the first sixteen) on the ring side.
+    // row (or the datums after the first sixteen) on the cb side.
     let step = pool.take()?;
     ops.push(MirOp::Li {
         reg: step,
@@ -7582,8 +7682,8 @@ fn narrow_pair(
     });
     ops.push(MirOp::IArith {
         op: IOp::Add,
-        d: ring,
-        a: ring,
+        d: cb_reg,
+        a: cb_reg,
         b: step,
     });
     pool.give(step);
@@ -7595,12 +7695,12 @@ fn narrow_pair(
         block,
         half,
         second,
-        Some(ring),
+        Some(cb_reg),
         target,
         None,
         None,
     )?;
-    pool.give(ring);
+    pool.give(cb_reg);
     pool.give(second);
     Ok(())
 }
@@ -7724,12 +7824,12 @@ fn interleaved_address(
 }
 
 /// One NoC request as the mover's own program: the parameter's range base plus
-/// the byte offset in `value`, the ring's page pointer, the ten initiator
+/// the byte offset in `value`, the cb's page pointer, the ten initiator
 /// registers, the trigger, and the two spins that wait for the hardware to take
 /// the request and for the transaction to complete.
 ///
 /// A lane's request is one span of the page past the one before it, so
-/// `ring_offset` is that span as a byte offset added to the page pointer: a
+/// `cb_offset` is that span as a byte offset added to the page pointer: a
 /// whole page per lane for a tile unit, and the unit's own row (or its place in
 /// the contiguous page) for a narrow one.
 #[allow(clippy::too_many_arguments)]
@@ -7741,10 +7841,10 @@ fn emit_request(
     block: i32,
     bytes: u32,
     value: u8,
-    ring_offset: Option<u8>,
+    cb_offset: Option<u8>,
     target: Target,
-    ring_page: Option<u32>,
-    ring_page_reg: Option<u8>,
+    cb_page: Option<u32>,
+    cb_page_reg: Option<u8>,
 ) -> Result<(), ttStatus> {
     if target == Target::Quasar {
         return emit_request_quasar(
@@ -7755,7 +7855,7 @@ fn emit_request(
             block,
             bytes,
             value,
-            ring_offset,
+            cb_offset,
         );
     }
     use crate::riscv::cb::{RD_PTR, STRIDE, WR_PTR};
@@ -7767,15 +7867,15 @@ fn emit_request(
     // entry per DRAM channel, always.
     let (lo, hi) = interleaved_address(ops, pool, block, value)?;
     let page = pool.take()?;
-    // A read from DRAM publishes into the ring (its write pointer); a write to
-    // DRAM drains the page the ring's read pointer names.
+    // A read from DRAM publishes into the cb (its write pointer); a write to
+    // DRAM drains the page the cb's read pointer names.
     let field = if inbound { WR_PTR } else { RD_PTR };
     ops.push(MirOp::Lw {
         reg: page,
         base: reg::A6,
         at: (u32::from(cb.0) * STRIDE) as i32 + field,
     });
-    if let Some(offset) = ring_offset {
+    if let Some(offset) = cb_offset {
         ops.push(MirOp::IArith {
             op: IOp::Add,
             d: page,
@@ -7787,7 +7887,7 @@ fn emit_request(
     // base: `copy 32,32 %ba [3]` fills page 3. It is added here rather than
     // carried as a register so it costs nothing while the request's addresses
     // are being resolved, which is where the mover's pool is tightest.
-    if let Some(bytes) = ring_page {
+    if let Some(bytes) = cb_page {
         let step = pool.take()?;
         ops.push(MirOp::Li {
             reg: step,
@@ -7806,7 +7906,7 @@ fn emit_request(
     // because the base only moves per hand-off. tt-metal's reader walks a block
     // exactly this way (`cb_reserve_back(in0_block_num_tiles)` then one
     // `noc_async_read_page` per tile, `reader_bmm_tile_layout.cpp`).
-    if let Some(offset) = ring_page_reg {
+    if let Some(offset) = cb_page_reg {
         ops.push(MirOp::IArith {
             op: IOp::Add,
             d: page,
@@ -7894,7 +7994,7 @@ fn emit_request(
         base: reg::T5,
         at: initiator::CMD_CTRL as i32,
     });
-    // The request is not waited for here: the ring's hand-off ([`drain_niu`]) is
+    // The request is not waited for here: the cb's hand-off ([`drain_niu`]) is
     // where the page changes hands, so a block's requests are in flight
     // together (tt-metal's `reader_bmm_tile_layout.cpp`: issue a block, one
     // barrier, one push).
@@ -7925,7 +8025,7 @@ fn emit_request_quasar(
     block: i32,
     bytes: u32,
     value: u8,
-    ring_offset: Option<u8>,
+    cb_offset: Option<u8>,
 ) -> Result<(), ttStatus> {
     use crate::quasar_mover::{
         MISC_WRITE, READ_BUFFER, REQ_VC, RESP_VC_READ, RESP_VC_WRITE, WRITE_BUFFER, register,
@@ -7983,7 +8083,7 @@ fn emit_request_quasar(
         base: reg::A6,
         at: (u32::from(cb.0) * STRIDE) as i32 + field,
     });
-    if let Some(offset) = ring_offset {
+    if let Some(offset) = cb_offset {
         ops.push(MirOp::IArith {
             op: IOp::Add,
             d: page,
@@ -8040,11 +8140,11 @@ fn emit_request_quasar(
 /// That is why a request is not drained when it is issued. Issuing several and
 /// waiting once is what lets the NoC hold more than one request, which is the
 /// difference between a round trip per page and a block in flight; the two
-/// places the order is observable are the ring hand-off and a fan-out that
+/// places the order is observable are the cb hand-off and a fan-out that
 /// sends the pages it just read.
 fn drain_niu(m: &mut MachineKernel, core: Core) {
     let op = match core {
-        // The unpacker's ring is filled by the reader's DRAM reads, so the page
+        // The unpacker's cb is filled by the reader's DRAM reads, so the page
         // may only be published once those reads have answered: tt-metal's
         // `noc.async_read_barrier()` before `push_back`
         // (`reader_bmm_tile_layout_in0_sender_padding_metal2.cpp:352`).
@@ -8057,7 +8157,7 @@ fn drain_niu(m: &mut MachineKernel, core: Core) {
             field: tt_isa::arch::blackhole::noc::niu::reqs_outstanding(crate::mover::TXN) as i32,
         },
         Core::Unpack | Core::Math | Core::Pack => {
-            unreachable!("the ring hand-offs belong to the two movers")
+            unreachable!("the cb hand-offs belong to the two movers")
         }
     };
     m.push(core, op);
@@ -8083,8 +8183,8 @@ fn niu_drain() -> MirOp {
 }
 
 /// The L1 address of the page a lane index reads its bases out of, and the width
-/// of one datum there: the page the `load` names, on a one-page ring. A deeper
-/// ring's pointer moves at run time, so its page is refused rather than read
+/// of one datum there: the page the `load` names, on a one-page cb. A deeper
+/// cb's pointer moves at run time, so its page is refused rather than read
 /// from one that only happens to be there.
 fn index_page(
     k: &Kernel,
@@ -8108,7 +8208,7 @@ fn index_page(
         .cb
         .get(&buffer)
         .ok_or(ttStatus::TT_ERROR_BUFFER_NOT_PLACED)?;
-    let ring = cbs.get(cb).ok_or(ttStatus::TT_ERROR_BUFFER_NOT_PLACED)?;
+    let cb = cbs.get(cb).ok_or(ttStatus::TT_ERROR_BUFFER_NOT_PLACED)?;
     let el = dtype.bytes();
     let units = k
         .const_i32(offset)
@@ -8117,7 +8217,7 @@ fn index_page(
     let bytes = units
         .checked_mul(el)
         .ok_or(ttStatus::TT_ERROR_PARAM_OFFSET_OVERFLOW)?;
-    let base = ring
+    let base = cb
         .base
         .checked_add(bytes)
         .ok_or(ttStatus::TT_ERROR_PARAM_OFFSET_OVERFLOW)?;
@@ -8609,6 +8709,7 @@ fn matmul_tile(
                         addr_mod: MATMUL_AM_GROUP,
                         flip_a: true,
                         flip_b: false,
+                        src_banks: 3,
                     },
                 );
                 m.push(
@@ -8654,6 +8755,7 @@ fn matmul_tile(
                         addr_mod: end,
                         flip_a: true,
                         flip_b: true,
+                        src_banks: 3,
                     },
                 );
             }
@@ -8689,7 +8791,7 @@ fn matmul_finish(m: &mut MachineKernel, cb_a: Cb, stage_a: bool, cb_b: Cb, stage
     );
 }
 
-/// The bytes of one page of a ring, for a block's per-tile page step.
+/// The bytes of one page of a cb, for a block's per-tile page step.
 fn cb_page_bytes(m: &MachineKernel, cb: Cb) -> Result<u32, ttStatus> {
     m.cbs
         .get(cb)
@@ -8704,7 +8806,7 @@ fn cb_page_bytes(m: &MachineKernel, cb: Cb) -> Result<u32, ttStatus> {
 fn tile_page(base: u32, extra: Option<u8>, tile: u32, page_bytes: u32) -> (u32, Option<u8>) {
     // A block's pages are consecutive from the first: the tile's page is a
     // constant byte offset past it, which `SETUNPACKBASE`/`SETPACKBASE` add to
-    // the ring's page pointer. The run-time page index, when there is one,
+    // the cb's page pointer. The run-time page index, when there is one,
     // stays the register `page_offset` computed -- one register for the whole
     // block, never a per-tile accumulation in a register the encoder owns.
     (base + tile * page_bytes, extra)

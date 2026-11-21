@@ -389,7 +389,7 @@ fn check_bf16_pages(got: &[u8], want: &[f32], tol: f32, what: &str) {
     }
 }
 
-/// `pages` pages through one ring in a loop, one unary op in the body.
+/// `pages` pages through one cb in a loop, one unary op in the body.
 fn unary_looped(dtype: &str, op: &str, pages: usize, bound: &str, scalars: &str) -> String {
     let size = pages * 1024;
     format!(

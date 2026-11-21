@@ -89,7 +89,7 @@ fn noc_copy(me: (u8, u8), tile: (u8, u8, u32), local: u64, len: u32, into_local:
     noc::wait(TXN);
 }
 
-/// Record `event` for `seq` in the trace ring, if the host asked
+/// Record `event` for `seq` in the trace buffer, if the host asked
 /// (`mover::TRACE`) and there is room. Stamped by this core's own counter.
 fn trace(event: u32, seq: u32) {
     if rd(mover::TRACE) == 0 {
@@ -100,7 +100,7 @@ fn trace(event: u32, seq: u32) {
         return;
     }
     let t = cycles();
-    let at = mover::TRACE_RING + n as u64 * mover::TRACE_RECORD_BYTES;
+    let at = mover::TRACE_BUFFER + n as u64 * mover::TRACE_RECORD_BYTES;
     wr(at, event);
     wr(at + 4, seq);
     wr(at + 8, t);

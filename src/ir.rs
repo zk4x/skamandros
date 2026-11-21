@@ -13,7 +13,7 @@
 //! There is one id space: an op's [`OpId`] *is* the value it defines, so a
 //! shape term, an index, a loop bound and an operand are all `OpId`s. A shape
 //! whose extent is not a value is either a [`Dim`] on the op that owns it (a
-//! fixed 2-D shape: an accumulator, a ring page, a copy's unit) or an
+//! fixed 2-D shape: an accumulator, a cb page, a copy's unit) or an
 //! `Op::Shape` of term ops.
 //!
 //! dtypes and shapes are not a side table: a leaf op carries its own, and every
@@ -118,11 +118,11 @@ impl DType {
     }
 }
 
-/// A concrete extent: a shape's dimension, a ring's page count, a copy's unit.
+/// A concrete extent: a shape's dimension, a cb's page count, a copy's unit.
 ///
 /// A *symbolic* extent is never a `Dim`: it is an [`OpId`] naming the value that
 /// computes it, exactly as zyx models a shape term. `Dim` is only the resolved
-/// number, which is what fixed shapes (an accumulator, a ring page, a copy's
+/// number, which is what fixed shapes (an accumulator, a cb page, a copy's
 /// unit) hold.
 pub type Dim = u32;
 
@@ -411,7 +411,7 @@ pub enum Op {
     Const { dtype: DType, bits: u32 },
     /// A shape: its members are the term values, in dimension order. A term is
     /// any value of the index dtype, so a shape may be symbolic; an extent that
-    /// is fixed (a tile, a ring page) is a `[Dim; 2]` on the op that owns it.
+    /// is fixed (a tile, a cb page) is a `[Dim; 2]` on the op that owns it.
     Shape(Box<[OpId]>),
     /// A tensor parameter in DRAM, with its logical shape.
     /// A tensor parameter: `shape` is its element count, which the caller's
@@ -422,15 +422,15 @@ pub enum Op {
     /// A scalar parameter: one word in DRAM, the value a launch argument
     /// carries (the shape `0` in the text form). Its shape is the empty one.
     Variable { dtype: DType },
-    /// A CB ring in L1: a page shape and the number of pages. Its CB id is its
-    /// own `OpId`; the machine side names the ring by [`crate::mir::Cb`].
+    /// A CB cb in L1: a page shape and the number of pages. Its CB id is its
+    /// own `OpId`; the machine side names the cb by [`crate::mir::Cb`].
     Cb {
         dtype: DType,
         /// One page's shape: a tile, a row or a column.
         page: [Dim; 2],
-        /// Pages in the ring.
+        /// Pages in the cb.
         len: Dim,
-        /// Pages handed off together: the ring's block. Not program text --
+        /// Pages handed off together: the cb's block. Not program text --
         /// `sync_cbs` derives it from the pages the accesses name (a `copy`
         /// moves one page, a block `load`/`store` moves its `m * n`), and the
         /// lowering reads it to place a loop's page index inside the block.
@@ -467,7 +467,7 @@ pub enum Op {
     GridCoord { axis: u8 },
     /// DRAM into L1, or L1 into DRAM: exactly one side is a parameter, the other
     /// a buffer. Each side has its own datum offset, because a circular buffer
-    /// names its page by the ring pointer while the parameter names the access's
+    /// names its page by the cb pointer while the parameter names the access's
     /// own index (zyx's `Op::Copy` carries `src_idx`/`dst_idx`). `shape` is the
     /// unit one base moves: `32,32` a tile, `1,32` a row, `32,1` a column, `1,1`
     /// one datum. A copy's unit has to be a whole NoC request, so it is a tile
@@ -510,7 +510,7 @@ pub enum Op {
     /// four pages the block reserved, the way tt-metal's reader multicasts a
     /// whole block in one `send` (`in0_block_size_bytes`,
     /// `reader_bmm_tile_layout_in0_sender_padding_metal2.cpp:407`). Every core's
-    /// ring advances in step, so the block starts at the same address on the
+    /// cb advances in step, so the block starts at the same address on the
     /// sender and on all its receivers.
     ///
     /// Both sides are the same buffer, so no destination is named; a fan-out
@@ -524,15 +524,15 @@ pub enum Op {
     /// `roll %a [span] by [dx, dy]`: the page each core in `span` holds moves
     /// to `core + (dx, dy)`. One unicast per cell.
     ///
-    /// `Whole` on an axis is a ring — the page leaving the far end arrives at
+    /// `Whole` on an axis is a cb — the page leaving the far end arrives at
     /// the near one — and a bounded span drops what leaves it, which is how a
     /// chain is written. The shift is the sender's: "my page lands at
     /// `mine + v`, not "I take from `mine - v`.
     ///
     /// The destination is the same buffer name at the same page, so it is not
     /// named. The source page is the buffer's read pointer and the destination
-    /// page its write pointer: they coincide for a one-page ring and differ by
-    /// the ring depth when a pipeline forwards a page it received while
+    /// page its write pointer: they coincide for a one-page cb and differ by
+    /// the cb depth when a pipeline forwards a page it received while
     /// receiving the next one.
     Roll {
         src: OpId,
@@ -564,6 +564,21 @@ pub enum Op {
         buffer: OpId,
         offset: OpId,
         shape: [Dim; 2],
+    },
+    /// Fill every datum of `cb`'s next page with `value`, a scalar constant of
+    /// the page's dtype: `fill %ones = %one`.
+    ///
+    /// The compiler owns a few pages whose contents it makes rather than reads:
+    /// a `max` needs a `SrcB` row of exactly 1.0 and names no scaler, so one
+    /// page of ones is packed once at the start of the kernel and re-read by
+    /// every reduce. This is that page's write, in the IR, so that its
+    /// `reserve`/`push` and the consumers' `wait` are placed by
+    /// [`crate::sync_cbs`] like every other page's.
+    FillCb {
+        cb: OpId,
+        /// A scalar `Op::Const` in the page's dtype; the page's shape is the
+        /// `cb`'s.
+        value: OpId,
     },
     /// The only conversion.
     Cast { dtype: DType, src: OpId },
@@ -604,18 +619,21 @@ pub enum Op {
     /// `SrcB` operand. The scaler's layout follows the hardware: column 0 for
     /// `Row`, row 0 otherwise.
     Sum { acc: OpId, x: OpId, s: OpId },
-    /// `max %acc %x`: fold `x` with a maximum into `acc` (tt-metal's
+    /// `max %acc %x %s`: fold `x` with a maximum into `acc` (tt-metal's
     /// `PoolType::MAX`, `GMPOOL`). The accumulator's shape picks the axis, as
     /// it does for `sum`.
     ///
-    /// No scaler: `GMPOOL` applies only the exponent of a non-unity scaler
-    /// (`exp2(floor(log2(|s|)))`), so tt-metal always reduces `MAX` with 1.0
-    /// and scales the packed result afterwards with an SFPU multiply. The
-    /// compiler supplies the 1.0 tile this op's `SrcB` still needs.
-    Max { acc: OpId, x: OpId },
-    /// `wait %cb`: the unpacker waits for a published page of the ring.
+    /// `GMPOOL` applies only the exponent of a non-unity scaler
+    /// (`exp2(floor(log2(|s|)))`), so tt-metal reduces `MAX` with 1.0 and scales
+    /// the packed result afterwards. The scaler is still a `SrcB` operand, and
+    /// it is named here like `sum`'s: the parser mints the compiler's page of
+    /// ones for the two-operand spelling, so every `max` in a program is a page
+    /// whose `fill`, `wait` and `push` the IR carries and [`crate::sync_cbs`]
+    /// places.
+    Max { acc: OpId, x: OpId, s: OpId },
+    /// `wait %cb`: the unpacker waits for a published page of the cb.
     Wait { cb: OpId, n: Dim },
-    /// `reserve %cb`: the packer takes a free page of the ring.
+    /// `reserve %cb`: the packer takes a free page of the cb.
     Reserve { cb: OpId, n: Dim },
     /// `push %cb`: the page just filled is published.
     Push { cb: OpId, n: Dim },
@@ -728,6 +746,7 @@ impl Op {
                 offset,
                 ..
             } => [src, buffer, offset].get(idx).copied(),
+            Op::FillCb { cb, value } => [cb, value].get(idx).copied(),
             Op::Cast { src, .. } | Op::Bitcast { src, .. } | Op::Unary { a: src, .. } => {
                 [src].get(idx).copied()
             }
@@ -740,7 +759,7 @@ impl Op {
             } => [cond, if_true, if_false].get(idx).copied(),
             Op::Matmul { acc, a, b } => [acc, a, b].get(idx).copied(),
             Op::Sum { acc, x, s } => [acc, x, s].get(idx).copied(),
-            Op::Max { acc, x } => [acc, x].get(idx).copied(),
+            Op::Max { acc, x, s } => [acc, x, s].get(idx).copied(),
             Op::Wait { cb, .. }
             | Op::Reserve { cb, .. }
             | Op::Push { cb, .. }
@@ -795,6 +814,7 @@ impl Op {
                 offset,
                 ..
             } => ParamsMut::Three(Some(src), Some(buffer), Some(offset)),
+            Op::FillCb { cb, value } => ParamsMut::Two(Some(cb), Some(value)),
             Op::Cast { src, .. } | Op::Bitcast { src, .. } | Op::Unary { a: src, .. } => {
                 ParamsMut::One(Some(src))
             }
@@ -807,7 +827,7 @@ impl Op {
             } => ParamsMut::Three(Some(cond), Some(if_true), Some(if_false)),
             Op::Matmul { acc, a, b } => ParamsMut::Three(Some(acc), Some(a), Some(b)),
             Op::Sum { acc, x, s } => ParamsMut::Three(Some(acc), Some(x), Some(s)),
-            Op::Max { acc, x } => ParamsMut::Two(Some(acc), Some(x)),
+            Op::Max { acc, x, s } => ParamsMut::Three(Some(acc), Some(x), Some(s)),
             Op::Wait { cb, .. }
             | Op::Reserve { cb, .. }
             | Op::Push { cb, .. }
@@ -1088,9 +1108,9 @@ pub fn unit_of(shape: [Dim; 2], dtype: DType) -> Result<(RegShape, u32, u32), tt
     Ok((reg, units, bytes))
 }
 
-/// A ring's page shape and page count from the buffer's declared shape
+/// A cb's page shape and page count from the buffer's declared shape
 /// (`%bi = buffer f32 32,64`: a `32,32` page, two of them).
-fn cb_ring(shape: [Dim; 2], dtype: DType) -> Result<([Dim; 2], Dim), ttStatus> {
+fn cb_pages(shape: [Dim; 2], dtype: DType) -> Result<([Dim; 2], Dim), ttStatus> {
     let (unit, units, _) = unit_of(shape, dtype)?;
     let page = match unit {
         RegShape::Scalar => [1, 1],
@@ -1197,6 +1217,7 @@ impl Kernel {
                 MathLock | MathUnlock | PackLock | PackUnlock => {
                     (ValueKind::Const, INDEX, RegShape::Scalar)
                 }
+                FillCb { cb, .. } => (ValueKind::Const, of(cb).dtype, RegShape::Scalar),
                 Load { buffer, shape, .. } => (
                     ValueKind::Register,
                     of(buffer).dtype,
@@ -1317,6 +1338,10 @@ impl Kernel {
         let slots = usize::from(self.ops.max_id());
         let mut values: Vec<Option<ValueInfo>> = vec![None; slots];
         let mut visible: Vec<bool> = vec![false; slots];
+        // The loop depth a value was defined at. Ids are not positions — a pass
+        // that inserts at the head mints ids above every loop's — so leaving a
+        // loop cannot be expressed as "clear everything from this op's id up".
+        let mut depth: Vec<u8> = vec![0; slots];
         let mut loops: Vec<usize> = Vec::new();
         let mut grid: Option<usize> = None;
 
@@ -1328,7 +1353,9 @@ impl Kernel {
                     let _ = (at, v);
                     return Err(ttStatus::TT_ERROR_VALUE_UNDEFINED);
                 }
-                if !visible.get(slot).copied().unwrap_or(false) {
+                if !visible.get(slot).copied().unwrap_or(false)
+                    || depth.get(slot).copied().unwrap_or(0) > u8::try_from(loops.len()).unwrap_or(0)
+                {
                     let _ = (at, v);
                     return Err(ttStatus::TT_ERROR_VALUE_OUT_OF_SCOPE);
                 }
@@ -1379,7 +1406,7 @@ impl Kernel {
                     unit_of(page, dtype)?;
                     match block {
                         Some(0) => return Err(ttStatus::TT_ERROR_ZERO_DIMENSION),
-                        // A block larger than the ring could never be handed
+                        // A block larger than the cb could never be handed
                         // off.
                         Some(n) if n > len => return Err(ttStatus::TT_ERROR_CB_BLOCK),
                         _ => {}
@@ -1405,14 +1432,12 @@ impl Kernel {
                     self.expect_index_scalar(bound, at)?;
                     loops.push(at);
                     visible[at] = true;
+                    depth[at] = u8::try_from(loops.len()).unwrap_or(u8::MAX);
                 }
                 Op::EndLoop => {
-                    let Some(start) = loops.pop() else {
+                    let Some(_start) = loops.pop() else {
                         return Err(ttStatus::TT_ERROR_ENDLOOP_WITHOUT_LOOP);
                     };
-                    for slot in start..values.len().min(visible.len()) {
-                        visible[slot] = false;
-                    }
                 }
                 Op::Copy {
                     dst,
@@ -1476,7 +1501,7 @@ impl Kernel {
                     ..
                 } => {
                     let b = self.info(buffer);
-                    // The unit is checked for both ends: against the ring the
+                    // The unit is checked for both ends: against the cb the
                     // mover stages, a narrow unit names a part of the page, and
                     // against a parameter it is the page itself.
                     access_shape(shape)?;
@@ -1486,7 +1511,7 @@ impl Kernel {
                     let datums = shape[0] * shape[1];
                     if b.kind == ValueKind::Param {
                         // A parameter is a tiled plane; the unit may be narrower
-                        // than its page, and the staging ring holds one unit per
+                        // than its page, and the staging cb holds one unit per
                         // page, so the access's offset is the unit's own index.
                         if b.shape != RegShape::Tile {
                             return Err(ttStatus::TT_ERROR_LOAD_PARAM_NOT_TILE);
@@ -1600,6 +1625,21 @@ impl Kernel {
                         return Err(ttStatus::TT_ERROR_STORE_BUFFER_SHAPE);
                     }
                 }
+                Op::FillCb { cb, value } => {
+                    // The page is the compiler's: a declared buffer is only
+                    // ever written by the program's own `store`/`copy`.
+                    let b = self.info(cb);
+                    if b.kind != ValueKind::Buffer {
+                        return Err(ttStatus::TT_ERROR_NOT_A_BUFFER);
+                    }
+                    let v = self.info(value);
+                    if v.kind != ValueKind::Const || v.shape != RegShape::Scalar {
+                        return Err(ttStatus::TT_ERROR_FILL_VALUE);
+                    }
+                    if v.dtype != b.dtype {
+                        return Err(ttStatus::TT_ERROR_FILL_CAST);
+                    }
+                }
                 Op::Cast { src, dtype } => {
                     let s = self.info(src);
                     if s.kind != ValueKind::Register && s.kind != ValueKind::Const {
@@ -1691,8 +1731,9 @@ impl Kernel {
                     self.expect_reduce(acc, x, at)?;
                     let _ = s;
                 }
-                Op::Max { acc, x } => {
+                Op::Max { acc, x, s } => {
                     self.expect_reduce(acc, x, at)?;
+                    let _ = s;
                 }
                 Op::Expand {
                     src,
@@ -1700,7 +1741,7 @@ impl Kernel {
                     span,
                     from,
                 } => {
-                    // The count is a plain scalar, like a `copy`'s ring side: a
+                    // The count is a plain scalar, like a `copy`'s cb side: a
                     // count of pages, not a buffer.
                     let _ = pages;
                     if !matches!(*self.at(src), Op::Cb { .. }) {
@@ -1771,6 +1812,7 @@ impl Kernel {
                         | Op::Expand { .. }
                         | Op::Roll { .. }
                         | Op::Store { .. }
+                        | Op::FillCb { .. }
                         | Op::EndLoop
                         | Op::EndReader
                         | Op::EndCompute
@@ -1789,6 +1831,7 @@ impl Kernel {
                 ) {
                     *slot = Some(self.info(id));
                     visible[at] = true;
+                    depth[at] = u8::try_from(loops.len()).unwrap_or(u8::MAX);
                 }
             }
         }
@@ -2013,7 +2056,7 @@ impl Parser {
                         let dst = self.value(&mut t)?;
                         let dst_offset = t.bracket(self)?;
                         // `cores [span]` qualifies the local side of the copy:
-                        // the ring page exists only on those cores, and only
+                        // the cb page exists only on those cores, and only
                         // they issue the request. Without it, every core does.
                         let mut span = self.cores(&mut t)?;
                         t.eq()?;
@@ -2024,7 +2067,7 @@ impl Parser {
                             dst_offset
                         };
                         // The local side may be either end: an outbound copy's
-                        // ring is its source.
+                        // cb is its source.
                         if let Some(named) = self.cores(&mut t)? {
                             if span.is_some() {
                                 return Err(ttStatus::TT_ERROR_PARSE);
@@ -2046,7 +2089,7 @@ impl Parser {
                     "expand" => {
                         t.word();
                         let src = self.value(&mut t)?;
-                        // The count, as on a `copy`'s ring side: one bracket
+                        // The count, as on a `copy`'s cb side: one bracket
                         // of its own, before the span.
                         let pages = t.bracket(self)?;
                         let span = t.span(self)?;
@@ -2158,8 +2201,16 @@ impl Parser {
                         t.word();
                         let acc = self.value(&mut t)?;
                         let x = self.value(&mut t)?;
+                        t.skip_space();
+                        // A third operand is the program's scaler page; the
+                        // two-operand spelling gets the compiler's page of ones.
+                        let s = if t.peek_char() == Some('%') {
+                            self.value(&mut t)?
+                        } else {
+                            self.ones_page(acc)?
+                        };
                         t.end()?;
-                        self.push(Op::Max { acc, x });
+                        self.push(Op::Max { acc, x, s });
                         continue;
                     }
                     "wait" | "reserve" | "push" | "pop" => {
@@ -2208,7 +2259,7 @@ impl Parser {
         }
         let k = self.take()?;
         k.check()?;
-        // The ring hand-offs are the compiler's, not the program's: `sync_cbs`
+        // The cb hand-offs are the compiler's, not the program's: `sync_cbs`
         // places them after it has split the program into its roles, and a text
         // program that names one has stepped into the machine representation.
         // Refuse it as the caller error it is, at the boundary the caller
@@ -2252,6 +2303,49 @@ impl Parser {
         let id = OpId(self.ops.len() as u32);
         self.ops.push(op);
         id
+    }
+
+    /// The compiler's page of ones for a `max`'s `SrcB`, minted into the
+    /// program: a one-page cb of the accumulator's dtype, a `const` of 1.0, the
+    /// `fill` that writes the page, and the `load` a program's `max` reads it
+    /// through. Minting it here keeps the page's write and read in the IR, so
+    /// [`crate::sync_cbs`] places its `reserve`/`push`/`wait`.
+    fn ones_page(&mut self, acc: OpId) -> Result<OpId, ttStatus> {
+        let dtype = match self.ops[usize::from(acc)] {
+            Op::Acc { dtype, .. } => dtype,
+            _ => return Err(ttStatus::TT_ERROR_REDUCE_ACC),
+        };
+        let bits = match dtype {
+            DType::F32 => 1.0f32.to_bits(),
+            DType::Bf16 => 0x3f80,
+            _ => return Err(ttStatus::TT_ERROR_REDUCE_DTYPE),
+        };
+        let at = self.ops.len();
+        self.define(format!("zeros{at}"), at)?;
+        let zero = self.push(Op::Const {
+            dtype: INDEX,
+            bits: 0,
+        });
+        let at = self.ops.len();
+        self.define(format!("ones_cb{at}"), at)?;
+        let cb = self.push(Op::Cb {
+            dtype,
+            page: [32, 32],
+            len: 1,
+            block: None,
+        });
+        let at = self.ops.len();
+        self.define(format!("ones{at}"), at)?;
+        let one = self.push(Op::Const { dtype, bits });
+        self.push(Op::FillCb { cb, value: one });
+        let at = self.ops.len();
+        self.define(format!("ones_at{at}"), at)?;
+        Ok(self.push(Op::Load {
+            buffer: cb,
+            offset: zero,
+            shape: [32, 32],
+            into: None,
+        }))
     }
 
     fn define(&mut self, name: String, id: usize) -> Result<(), ttStatus> {
@@ -2345,7 +2439,7 @@ impl Parser {
                 t.comma()?;
                 let b = t.number()?;
                 t.end()?;
-                let (page, len) = cb_ring([a, b], dtype)?;
+                let (page, len) = cb_pages([a, b], dtype)?;
                 let id = self.ops.len();
                 self.define(name, id)?;
                 self.push(Op::Cb {
@@ -2641,6 +2735,12 @@ impl Printer<'_, '_> {
                 self.name(offset),
                 self.name(src)
             ),
+            Op::FillCb { cb, value } => writeln!(
+                self.f,
+                "fill {} = {}",
+                self.name(cb),
+                self.name(value)
+            ),
             Op::Cast { dtype, src } => writeln!(
                 self.f,
                 "{} = cast {} {}",
@@ -2699,7 +2799,13 @@ impl Printer<'_, '_> {
                 self.name(x),
                 self.name(s)
             ),
-            Op::Max { acc, x } => writeln!(self.f, "max {} {}", self.name(acc), self.name(x)),
+            Op::Max { acc, x, s } => writeln!(
+                self.f,
+                "max {} {} {}",
+                self.name(acc),
+                self.name(x),
+                self.name(s)
+            ),
             Op::Wait { cb, n } => writeln!(self.f, "wait {}{}", self.name(cb), pages(n)),
             Op::Reserve { cb, n } => writeln!(self.f, "reserve {}{}", self.name(cb), pages(n)),
             Op::Push { cb, n } => writeln!(self.f, "push {}{}", self.name(cb), pages(n)),

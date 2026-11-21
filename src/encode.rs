@@ -47,7 +47,7 @@ pub const PACK_ADDR_MOD_NEXT_GROUP: u32 = 1;
 /// a RISC-V instruction (emitted as itself).
 ///
 /// A role is RISC-V code with the Tensix words inline, so a program that has to
-/// read a ring pointer or run a CB sync mixes the two in one stream.
+/// read a cb pointer or run a CB sync mixes the two in one stream.
 #[derive(Debug, Clone, Copy)]
 pub(crate) enum Elem {
     Tensix(Instruction),
@@ -445,7 +445,7 @@ fn encode_mover(
     out.asm(|a| {
         if m.target == Target::Blackhole {
             // `t5` is the initiator's register block, `t3` this tile's own NoC
-            // word; a Quasar mover has neither, so it only reads its ring table.
+            // word; a Quasar mover has neither, so it only reads its cb table.
             a.li(reg::T5, niu.base() as u32);
             a.word(rv::lw(reg::T3, reg::A0, 12));
             if !outbound {
@@ -544,7 +544,7 @@ fn encode_mover(
                 let here = out.len();
                 out.rv(rv::bltu(reg, bound, ((top as i32) - (here as i32)) * 4));
             }
-            // The ring hand-offs are ordinary ops of the machine kernel: the
+            // The cb hand-offs are ordinary ops of the machine kernel: the
             // lowering puts each one on the core that performs it.
             MirOp::CbReserve { cb, n } => out.asm(|a| {
                 rv::cb::reserve_back(a, reg::A6, u32::from(cb.0), n, [reg::T0, reg::T1, reg::T2])?;
@@ -699,7 +699,7 @@ struct UnpackState {
     x1: [u32; 2],
     /// Per unpacker: the `Config` bank in effect.
     cfg: [Option<UnpackCfg>; 2],
-    /// Per unpacker: the page the base-address word holds, as `(ring, offset,
+    /// Per unpacker: the page the base-address word holds, as `(cb, offset,
     /// extra)`. `UNPACR` reads the word; it does not move it, so a second read
     /// of the same page needs no new write -- tt-metal's `llk_unpack_AB_matmul`
     /// configures both operand addresses once and then issues its `TTI_UNPACR`s
@@ -888,7 +888,7 @@ fn encode_unpack(
                 offset,
                 extra,
             } => {
-                // The page is at the ring's read pointer, not a compile-time L1
+                // The page is at the cb's read pointer, not a compile-time L1
                 // address: write that pointer into the unpacker's base register
                 // after draining the previous unpack. `offset` is the page's
                 // byte offset past the pointer, tt-metal's
@@ -932,7 +932,7 @@ fn encode_unpack(
                 out.push(unpack_instruction(unit, flip)?);
             }
             MirOp::CbWait { cb, n } => {
-                // A hand-off can move a ring's pointer; the base words no longer
+                // A hand-off can move a cb's pointer; the base words no longer
                 // name the pages they were computed from.
                 state.base = [None, None];
                 out.asm(|a| {
@@ -1002,7 +1002,7 @@ fn encode_unpack(
     Ok(())
 }
 
-/// The Tensix GPR the ring base is staged through before its `WRCFG`. GPR *n*
+/// The Tensix GPR the cb base is staged through before its `WRCFG`. GPR *n*
 /// is 16-bit halves `2n` and `2n + 1` (`SETDMAREG_Immediate.md`).
 const BASE_GPR: u32 = 24;
 /// `SETDMAREG`'s opcode, fixed bits and field positions (`SETDMAREG_Immediate`):
@@ -1030,7 +1030,7 @@ fn cb_base_wait(out: &mut Stream, unit: u8) -> Result<(), ttStatus> {
     Ok(())
 }
 
-/// The packer's output base: the ring's write pointer plus the page's byte
+/// The packer's output base: the cb's write pointer plus the page's byte
 /// offset, same 16-byte conversion as the unpacker's read side.
 fn cb_base_pack(
     out: &mut Stream,
@@ -1049,7 +1049,7 @@ fn cb_base_pack(
     )
 }
 
-/// Write the ring page into a `Config` word from a Tensix GPR, never from a
+/// Write the cb page into a `Config` word from a Tensix GPR, never from a
 /// RISC-V `sw` into `Config`.
 ///
 /// A plain `sw` to `Config` is processed by the LSU, not the Tensix instruction
@@ -1100,11 +1100,11 @@ fn cb_base(
         a.word(rv::addi(reg::T0, reg::T0, -1));
         if offset != 0 {
             // `ADDI`'s immediate is twelve *signed* bits, so a page further than
-            // 32 KiB into its ring does not fit: `(32 KiB / 16)` is 2048, one
+            // 32 KiB into its cb does not fit: `(32 KiB / 16)` is 2048, one
             // past the largest positive immediate, and the encoder's mask would
-            // wrap it to -2048. A 24-page f32 ring names page 8 at exactly
+            // wrap it to -2048. A 24-page f32 cb names page 8 at exactly
             // 2048, which put the unpacker a whole 64 KiB below the page it
-            // meant (into the operand ring's data).
+            // meant (into the operand cb's data).
             if (-2048..=2047).contains(&offset) {
                 a.word(rv::addi(reg::T0, reg::T0, offset));
             } else {
@@ -1866,6 +1866,7 @@ fn encode_math_op(op: &MirOp, row_delta: u32, out: &mut Stream) -> Result<(), tt
             addr_mod,
             flip_a,
             flip_b,
+            src_banks: _,
         } => {
             let i = encode::Mvmul::ZERO
                 .dst_row(dst_row(reg, at, row_delta))
@@ -1885,6 +1886,7 @@ fn encode_math_op(op: &MirOp, row_delta: u32, out: &mut Stream) -> Result<(), tt
             accum,
             reg,
             at,
+            src_banks: _,
         } => {
             // The two broadcast bits are the instruction's: a row broadcast
             // reads `SrcB`'s row 0, a column broadcast its column 0, and both
@@ -1926,6 +1928,7 @@ fn encode_math_op(op: &MirOp, row_delta: u32, out: &mut Stream) -> Result<(), tt
             addr_mod,
             reg,
             at,
+            src_banks: _,
         } => {
             out.push(
                 encode::gapool(
@@ -1944,6 +1947,7 @@ fn encode_math_op(op: &MirOp, row_delta: u32, out: &mut Stream) -> Result<(), tt
             arg_max,
             reg,
             at,
+            src_banks: _,
         } => {
             out.push(
                 encode::Gmpool::ZERO
@@ -2227,7 +2231,7 @@ fn encode_pack(
                 })?;
             }
             MirOp::SetPackBase { cb, offset, extra } => {
-                // The destination is the ring's write pointer, converted to
+                // The destination is the cb's write pointer, converted to
                 // 16-byte units minus the header unit the packer adds.
                 cb_base_pack(out, cb, offset, extra)?;
             }
@@ -2283,7 +2287,7 @@ fn encode_pack(
 }
 
 /// The packer's `Config` for one unit: read `Dst` as 32-bit, write FP32 to the
-/// ring's page. The output address is in 16-byte units and the generator always
+/// cb's page. The output address is in 16-byte units and the generator always
 /// adds the one 16-byte tile header unit it never writes; the base store takes
 /// the same `- 1`.
 ///
@@ -2781,7 +2785,7 @@ fn quasar_bd(out: &mut Stream, id: u32, base: u32, format: u32) -> Result<(), tt
 
 /// Push `SET_SRC`/`SET_DST_TILE_FACE_ROW_IDX` naming this page's tile.
 ///
-/// The descriptor's base is the ring's first page, so the page is a tile index
+/// The descriptor's base is the cb's first page, so the page is a tile index
 /// into it, `(pointer - base) / page_bytes`. `opcode_base` is the instruction
 /// word with every field but the counter already placed: the counter is a
 /// run-time value, so the word is built in a register and pushed, the same way
@@ -2887,7 +2891,7 @@ struct QuasarUnpackState {
     /// Quasar TRISC writes `Config` a word at a time, so the two fields are
     /// composed rather than written separately.
     reg0: [Option<u32>; 2],
-    /// Per unit: the ring whose descriptor is in that unit's table slot.
+    /// Per unit: the cb whose descriptor is in that unit's table slot.
     bd: [Option<(Cb, u32)>; 2],
     /// Per unit: `(source, destination)` face the last `SETADCZW` named.
     faces: [(u32, u32); 2],
@@ -3091,7 +3095,7 @@ fn encode_unpack_quasar(
                     qbackend::stallwait(qbackend::block::SYNC, idle).map_err(quasar_unusable)?,
                 );
                 out.asm(|a| {
-                    // The ring's pop is a store, which a pushed `STALLWAIT` does
+                    // The cb's pop is a store, which a pushed `STALLWAIT` does
                     // not hold back: `tensix_sync` retires this hart's queued
                     // instructions before the page is handed back.
                     rv::coprocessor_done_quasar(a);
@@ -3622,6 +3626,7 @@ fn quasar_math_op(
             addr_mod,
             flip_a,
             flip_b,
+            src_banks: _,
         } => {
             let clear = u32::from(flip_a) | (u32::from(flip_b) << 1);
             let row = quasar_dst_row(out, section, reg, at, row_delta)?;
@@ -3635,6 +3640,7 @@ fn quasar_math_op(
             accum,
             reg,
             at,
+            src_banks: _,
         } => {
             // `instr_mod19` is the broadcast code, the same four values as
             // Blackhole's two broadcast bits (`ELW_ARGS`, `assembly.yaml`):
@@ -3677,6 +3683,7 @@ fn quasar_math_op(
             addr_mod,
             reg,
             at,
+            src_banks: _,
         } => {
             let clear = u32::from(flip_src_a) | (u32::from(flip_src_b) << 1);
             let row = quasar_dst_row(out, section, reg, at, row_delta)?;
@@ -3701,6 +3708,7 @@ fn quasar_math_op(
             arg_max,
             reg,
             at,
+            src_banks: _,
         } => {
             // Quasar's `GMPOOL` has no argument-index field: bit 14 is reserved
             // and must be zero, where Blackhole carries `ArgMax` there.

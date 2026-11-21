@@ -13,6 +13,10 @@
 //! word to decode by hand.
 //!
 //! `SKAM_IR=1` prints both for every launch.
+//!
+//! `SKAM_DEBUG` is a bitmask: `4` prints the pacing model's state when a
+//! program is refused for stalling, `1` the allocator's and the encoder's
+//! diagnostics.
 
 use core::fmt;
 

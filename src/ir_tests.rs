@@ -416,8 +416,8 @@ load 1,1 %d = %b [7]
 }
 
 /// A narrow access against a parameter counts units of its shape, and the mover
-/// stages each unit as its own page: the ring's page is the unit (`1,32`), the
-/// copy moves that unit at the unit's own index, and the access against the ring
+/// stages each unit as its own page: the cb's page is the unit (`1,32`), the
+/// copy moves that unit at the unit's own index, and the access against the cb
 /// names page zero, because the value is the page.
 #[test]
 fn a_narrow_parameter_access_is_staged_as_its_own_page() {
@@ -452,7 +452,7 @@ store 1,32 %o [%i] = %x
             }
         }
     }
-    // The access against the ring names page zero.
+    // The access against the cb names page zero.
     let mut named = 0;
     for (_, op) in staged.ops() {
         match *op {
@@ -462,7 +462,7 @@ store 1,32 %o [%i] = %x
             _ => {}
         }
     }
-    assert!(named >= 2, "the ring's own page is named by each access");
+    assert!(named >= 2, "the cb's own page is named by each access");
     // The staged program is what verification sees, and it holds.
     staged.verify().expect("the staged program verifies");
 }
@@ -538,7 +538,7 @@ copy 32,32 %b [0] = %w [%i]
         S::TT_ERROR_COPY_LANES,
         "32 tiles are not the page's 32 rows"
     );
-    // The L1 side is the ring's page, so it names one base, not a vector.
+    // The L1 side is the cb's page, so it names one base, not a vector.
     assert_eq!(
         refused(
             "\
@@ -1370,12 +1370,12 @@ copy 1,32 %pout [0] = %bout [0]
     assert_eq!(err, ttStatus::TT_ERROR_TRANSPOSE_OPERAND);
 }
 
-/// A ring written under one symbolic bound and read under another: nothing
+/// A cb written under one symbolic bound and read under another: nothing
 /// proves the two loops trip the same number of times, so some launch leaves
 /// one role waiting for a page that is never published. The refusal is the
-/// compile-time guarantee `sync_cbs::check_rings_balanced` gives.
+/// compile-time guarantee `sync_cbs::check_cbs_balanced` gives.
 #[test]
-fn a_ring_moved_by_two_different_bounds_does_not_compile() {
+fn a_cb_moved_by_two_different_bounds_does_not_compile() {
     const PROGRAM: &str = "\
 grid 1,1
 %n = param i32 0
@@ -1397,16 +1397,16 @@ endloop
     let k = Kernel::parse(PROGRAM).expect("the program parses");
     assert_eq!(
         compile::compile(&k).expect_err("the two bounds are not comparable"),
-        ttStatus::TT_ERROR_RING_UNBALANCED
+        ttStatus::TT_ERROR_CB_UNBALANCED
     );
 }
 
-/// The ring hand-offs are the compiler's. `sync_cbs` places them after the
+/// The cb hand-offs are the compiler's. `sync_cbs` places them after the
 /// program is split into its roles, so a text program that names one has
 /// stepped into the machine representation: a caller error, not an internal
 /// bug, and refused at the boundary the caller crossed.
 #[test]
-fn a_program_may_not_write_its_own_ring_hand_offs() {
+fn a_program_may_not_write_its_own_cb_hand_offs() {
     for word in ["wait", "reserve", "push", "pop"] {
         let text = format!(
             "\
@@ -1526,7 +1526,7 @@ fn a_collective_that_moves_nothing_is_refused() {
     );
 }
 
-/// A copy's span names the cores whose L1 holds the ring page, and it
+/// A copy's span names the cores whose L1 holds the cb page, and it
 /// round-trips: the whole-grid form is implicit, every narrower one is printed.
 #[test]
 fn a_copy_span_round_trips() {
@@ -1573,4 +1573,31 @@ fn an_accumulator_is_a_tile_or_a_block_of_tiles() {
         let err = Kernel::parse(&text).expect_err(shape);
         assert_eq!(err, ttStatus::TT_ERROR_DST_SLOTS_EXHAUSTED, "{shape}");
     }
+}
+
+/// The console programme that wedges the card (`tests/e2e.rs`'s
+/// `a_narrow_multiply_keeps_every_datum`): a tile times a row, one page each.
+/// This prints each core's pages per cb, so an unbalanced hand-off is visible
+/// without a launch.
+#[test]
+fn probe_a_narrow_multiply_page_traffic() {
+    const PROGRAM: &str = "\
+grid 1,1
+%pr = param f32 1024
+%pn = param f32 1024
+%out = param f32 1024
+%br = buffer f32 32,32
+%bn = buffer f32 32,32
+%bo = buffer f32 32,32
+copy 32,32 %br [0] = %pr [0]
+copy 32,32 %bn [0] = %pn [0]
+load 32,32 %r = %br [0]
+load 1,32 %n = %bn [0]
+%y = mul %r %n
+store 32,32 %bo [0] = %y
+copy 32,32 %out [0] = %bo [0]
+";
+    let k = Kernel::parse(PROGRAM).expect("parses");
+    k.verify().expect("verifies");
+    let _module = compile::compile(&k).expect("compiles");
 }

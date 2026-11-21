@@ -11,6 +11,7 @@
 
 pub mod abi;
 
+mod add_cbs;
 mod alloc;
 mod compile;
 mod debug;
@@ -24,6 +25,7 @@ mod mir;
 mod module;
 mod mover;
 mod optimize;
+mod pacing;
 mod quasar_mover;
 mod riscv;
 mod runtime;

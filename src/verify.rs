@@ -11,7 +11,7 @@
 //! [`ttStatus::TT_INTERNAL_BUG`] — there is no caller error left to spell with
 //! its own code.
 //!
-//! The second half is the ring FIFO: it simulates each ring's
+//! The second half is the cb FIFO: it simulates each cb's
 //! reserve/push/wait/pop traffic and proves the hand-offs `sync_cbs` placed
 //! cannot deadlock on the board. A loop is analysed by its body, not by
 //! multiplying a trip count: the body is walked once from the state the loop is
@@ -22,10 +22,10 @@
 //!   FIFO test is linear in the iteration index, so its extremes are the two
 //!   ends;
 //! - a trip count that is not a literal walks the body once and nothing more.
-//!   The sections' loops run concurrently and the ring's own blocking (a
-//!   `reserve` on a full ring, a `wait` on an empty one) absorbs any difference
+//!   The sections' loops run concurrently and the cb's own blocking (a
+//!   `reserve` on a full cb, a `wait` on an empty one) absorbs any difference
 //!   between them, so the traffic is proved at the end of the program: every
-//!   ring may still hold pages — a producer one page ahead of its consumer is a
+//!   cb may still hold pages — a producer one page ahead of its consumer is a
 //!   normal pipeline — but no more than its own depth, and a consumer may never
 //!   pop a page that was not pushed. A symbolic bound is therefore accepted,
 //!   never refused (`tt-lang`'s `ttl-verify-dfb-lifecycle` rule).
@@ -37,19 +37,19 @@ use crate::status::{internal_bug, ttStatus};
 
 impl Kernel {
     /// Check the program the passes produced: the parse-level invariants still
-    /// hold, and the ring hand-offs can complete.
+    /// hold, and the cb hand-offs can complete.
     pub fn verify(&self) -> Result<(), ttStatus> {
         if let Err(status) = self.check() {
             return Err(internal_bug(format_args!(
                 "verify: a pass left a program its own parse would refuse: {status}"
             )));
         }
-        self.check_rings()
+        self.check_cbs()
     }
 
-    /// Simulate every ring's traffic and refuse a program whose producer or
+    /// Simulate every cb's traffic and refuse a program whose producer or
     /// consumer would wait for a page that never comes.
-    fn check_rings(&self) -> Result<(), ttStatus> {
+    fn check_cbs(&self) -> Result<(), ttStatus> {
         let ids: Vec<OpId> = self.ops().map(|(id, _)| id).collect();
         let mut ends = vec![usize::MAX; ids.len()];
         let mut open: Vec<usize> = Vec::new();
@@ -71,20 +71,20 @@ impl Kernel {
         {
             return Err(internal_bug(format_args!("verify: {what}")));
         }
-        // The tt-lang rule, not exact balance: a ring may end holding pages —
+        // The tt-lang rule, not exact balance: a cb may end holding pages —
         // a producer that runs one page ahead of its consumer leaves the last
         // page published and unread, which the hardware neither notices nor
-        // cares about — but the leftover may not exceed the ring's depth, and
+        // cares about — but the leftover may not exceed the cb's depth, and
         // the consumer may never pop more pages than were pushed.
-        for (cb, pages) in state.rings.iter() {
-            let depth = match ring_depth(self, *cb) {
+        for (cb, pages) in state.cbs.iter() {
+            let depth = match cb_depth(self, *cb) {
                 Ok(depth) => depth,
                 Err(what) => return Err(internal_bug(format_args!("verify: {what}"))),
             };
             let outstanding = pages.received - pages.acked;
             if outstanding < 0 || outstanding > depth {
                 return Err(internal_bug(format_args!(
-                    "verify: ring {cb} ends holding {outstanding} page(s), depth {depth}"
+                    "verify: cb {cb} ends holding {outstanding} page(s), depth {depth}"
                 )));
             }
         }
@@ -93,15 +93,15 @@ impl Kernel {
 }
 
 // ---------------------------------------------------------------------------
-// The ring FIFO
+// The cb FIFO
 // ---------------------------------------------------------------------------
 
-/// One ring's counters, as the hand-offs move them.
+/// One cb's counters, as the hand-offs move them.
 ///
 /// `reserved` is pages a producer reserved and has not published; `waited` is
 /// pages a consumer waited for and has not released. Both are open hand-offs
 /// and must be zero wherever the scope that opened them ends. `received` and
-/// `acked` are the ring's two hardware counters: the pages pushed, and the
+/// `acked` are the cb's two hardware counters: the pages pushed, and the
 /// pages popped.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 struct Pages {
@@ -118,23 +118,23 @@ impl Pages {
     }
 }
 
-/// The counters of every ring the program names.
+/// The counters of every cb the program names.
 #[derive(Clone, Default)]
 struct Fifo {
-    rings: BTreeMap<OpId, Pages>,
+    cbs: BTreeMap<OpId, Pages>,
 }
 
 impl Fifo {
     /// The counters of `cb`, zero on first sight.
     fn at(&self, cb: OpId) -> Pages {
-        self.rings.get(&cb).copied().unwrap_or_default()
+        self.cbs.get(&cb).copied().unwrap_or_default()
     }
 
     fn at_mut(&mut self, cb: OpId) -> &mut Pages {
-        self.rings.entry(cb).or_default()
+        self.cbs.entry(cb).or_default()
     }
 
-    /// What one op does to the ring it names. Every other op leaves the rings
+    /// What one op does to the cb it names. Every other op leaves the cbs
     /// alone.
     fn step(&mut self, k: &Kernel, op: &Op) -> Result<(), &'static str> {
         match *op {
@@ -142,12 +142,12 @@ impl Fifo {
             // pages a consumer has already popped are free; pages it has not
             // popped yet are what the program-wide check at the end accounts
             // for. What this catches is a reservation no push can ever
-            // satisfy: more pages reserved at once than the ring holds.
+            // satisfy: more pages reserved at once than the cb holds.
             Op::Reserve { cb, n } => {
-                let depth = ring_depth(k, cb)?;
+                let depth = cb_depth(k, cb)?;
                 let asked = i64::from(n);
                 if self.at(cb).reserved + asked > depth {
-                    return Err("a reserve asks for more pages than the ring holds");
+                    return Err("a reserve asks for more pages than the cb holds");
                 }
                 self.at_mut(cb).reserved += asked;
             }
@@ -163,14 +163,14 @@ impl Fifo {
             }
             // `cb_wait_front`: poll until the page is published.
             Op::Wait { cb, n } => {
-                let depth = ring_depth(k, cb)?;
+                let depth = cb_depth(k, cb)?;
                 let asked = i64::from(n);
                 // tt-lang's `max(ConsumerOpen) <= capacity`: a wait is an
-                // acquisition of the ring, so the pages it holds open at once
-                // may not exceed the ring either, whatever the producer has
+                // acquisition of the cb, so the pages it holds open at once
+                // may not exceed the cb either, whatever the producer has
                 // published.
                 if self.at(cb).waited + asked > depth {
-                    return Err("a wait asks for more pages than the ring holds");
+                    return Err("a wait asks for more pages than the cb holds");
                 }
                 if self.at(cb).available() < asked {
                     return Err("a wait asks for a page that was never pushed");
@@ -195,7 +195,7 @@ impl Fifo {
     /// A section ended: the core that owns an open hand-off is in another
     /// section, so nothing would ever complete it.
     fn section_end(&self) -> Result<(), &'static str> {
-        for pages in self.rings.values() {
+        for pages in self.cbs.values() {
             if pages.reserved != 0 || pages.waited != 0 {
                 return Err("a section ends with a reservation or a wait still open");
             }
@@ -203,10 +203,10 @@ impl Fifo {
         Ok(())
     }
 
-    /// The change `body` made to every ring, as the difference from `base`.
+    /// The change `body` made to every cb, as the difference from `base`.
     fn delta(&self, base: &Fifo) -> BTreeMap<OpId, Pages> {
         let mut out: BTreeMap<OpId, Pages> = BTreeMap::new();
-        for (cb, after) in self.rings.iter() {
+        for (cb, after) in self.cbs.iter() {
             let before = base.at(*cb);
             out.insert(
                 *cb,
@@ -283,8 +283,8 @@ fn walk(
                     // bound, or a negative datum the lowering also treats
                     // symbolically: walk the body once. Every iteration starts
                     // from the state the body leaves behind, and two loops of
-                    // one ring only have to agree on their per-iteration
-                    // traffic — the ring's own blocking (reserve on full, wait
+                    // one cb only have to agree on their per-iteration
+                    // traffic — the cb's own blocking (reserve on full, wait
                     // on empty) makes up the difference. The program-wide page
                     // check at the end is what proves the traffic matches, so
                     // nothing is refused merely for having a symbolic bound.
@@ -304,10 +304,10 @@ fn walk(
     Ok(())
 }
 
-/// The pages a ring holds, from its declaration.
-fn ring_depth(k: &Kernel, cb: OpId) -> Result<i64, &'static str> {
+/// The pages a cb holds, from its declaration.
+fn cb_depth(k: &Kernel, cb: OpId) -> Result<i64, &'static str> {
     match *k.at(cb) {
         Op::Cb { len, .. } => Ok(i64::from(len)),
-        _ => Err("a hand-off names a value that is not a ring"),
+        _ => Err("a hand-off names a value that is not a cb"),
     }
 }

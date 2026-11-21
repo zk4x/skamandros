@@ -18,7 +18,7 @@ pub use crate::module::{GridTerm, Module, ParamKind};
 /// ([`tt_isa::arch::blackhole::l1::KERNEL_CONFIG_MIN`]) unless the module's
 /// programs, arguments and fan-out lists do not fit it, in which case it is
 /// raised to what they need and the whole machine program is lowered again: the
-/// rings' addresses move with the block's top, so the programs change too. This
+/// cbs' addresses move with the block's top, so the programs change too. This
 /// is tt-metal's `default_l1_kernel_config_size` grown when a program does not
 /// fit (`bh_hal_tensix.cpp:44,57,71`).
 ///
@@ -92,7 +92,7 @@ pub fn compile(k: &Kernel) -> Result<Module, ttStatus> {
         }
         // Grow the reserved block to what the module needs, keeping the arena
         // 64-byte aligned (`l1::DATA`'s own alignment), and lower again: the
-        // rings sit above the block, so every address the programs name moves.
+        // cbs sit above the block, so every address the programs name moves.
         block = needed.next_multiple_of(64);
     }
 }
@@ -111,6 +111,11 @@ fn passes(machine: &mut MachineKernel) -> Result<(), ttStatus> {
     // a time, which the per-slot seams cannot express across a loop). The
     // seams above still order the unpacker's pages and pace `Src`/`Dst` reuse.
     machine.sems.extend(crate::lower::LOCK_SEMS);
+    // A launch whose five roles can block each other forever never returns: the
+    // tile spins in its wait loops until the watchdog gives up, which strands
+    // it. The model is checked here, on the streams and the cbs the launch
+    // actually runs (`SKAM_DEBUG=4` prints the state a stall reached).
+    crate::pacing::check(machine)?;
     crate::optimize::fuse(machine);
     // The allocator is what brings the lane registers and `Dst` ids inside the
     // hardware's limits, so it runs before the check that enforces them.
@@ -125,7 +130,7 @@ fn passes(machine: &mut MachineKernel) -> Result<(), ttStatus> {
 /// first byte of its data arena, which the runtime needs to find the argument
 /// arrays.
 ///
-/// `render` is read-only: everything that had to be decided (the rings' places,
+/// `render` is read-only: everything that had to be decided (the cbs' places,
 /// the registers, the grid and the parameters) was decided before it.
 pub fn render(m: &MachineKernel, program_end: u32) -> Result<Module, ttStatus> {
     crate::debug::machine(m);
@@ -161,12 +166,12 @@ pub fn render(m: &MachineKernel, program_end: u32) -> Result<Module, ttStatus> {
         .min()
         .unwrap_or(0);
     let mut iface_words = Vec::with_capacity(cbs.len() * 8);
-    for ring in &cbs {
+    for cb in &cbs {
         iface_words.extend_from_slice(&crate::riscv::cb::interface(
-            ring.base,
-            ring.page_bytes.checked_mul(ring.len).unwrap_or(0),
-            ring.page_bytes,
-            ring.len,
+            cb.base,
+            cb.page_bytes.checked_mul(cb.len).unwrap_or(0),
+            cb.page_bytes,
+            cb.len,
         )?);
     }
     let args_words = crate::mover::ARG_HEAD as u32 + module_params_words(&m.params);
@@ -254,8 +259,8 @@ fn module_hash(module: &Module) -> u64 {
             words.extend_from_slice(program);
         }
     }
-    for ring in &module.cbs {
-        words.extend_from_slice(&[ring.base, ring.page_bytes, ring.len]);
+    for cb in &module.cbs {
+        words.extend_from_slice(&[cb.base, cb.page_bytes, cb.len]);
     }
     crate::device::hash_words(&words)
 }

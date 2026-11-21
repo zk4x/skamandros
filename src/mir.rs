@@ -99,7 +99,7 @@ const _: () = assert!(CORE_INFO as u64 >= tt_isa::arch::blackhole::mailbox::BARR
 
 /// The same two words on Quasar: its mailbox page is 16 bytes, far below the
 /// data arena, so the launch stages the coordinate in a word of its own above
-/// the rings and the ready flag (`runtime::QUASAR_CORE_INFO`).
+/// the cbs and the ready flag (`runtime::QUASAR_CORE_INFO`).
 pub const QUASAR_CORE_INFO: u32 = 0x10_0010;
 
 /// The edge mask a pack applies: which datums of each 32x32 tile survive.
@@ -207,19 +207,19 @@ pub struct DstInfo {
 }
 
 /// Everything the machine side knows about one circular buffer. The id an op
-/// names is the slab position; this is what the ring *is*.
+/// names is the slab position; this is what the cb *is*.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct CbInfo {
     pub dtype: DType,
     /// One page's shape.
     pub page: [Dim; 2],
-    /// Pages in the ring.
+    /// Pages in the cb.
     pub len: Dim,
-    /// The ring's first page in L1, assigned by [`MachineKernel::plan_cbs`].
+    /// The cb's first page in L1, assigned by [`MachineKernel::plan_cbs`].
     pub base: u32,
     /// Bytes in one page.
     pub page_bytes: u32,
-    /// The `LocalCBInterface` entry that describes this ring, assigned by
+    /// The `LocalCBInterface` entry that describes this cb, assigned by
     /// [`MachineKernel::plan_cbs`].
     pub iface_entry: u32,
 }
@@ -283,7 +283,7 @@ impl McastSite {
 }
 
 impl CbInfo {
-    /// A ring whose placement has not been decided yet.
+    /// A cb whose placement has not been decided yet.
     pub fn unplaced(dtype: DType, page: [Dim; 2], len: Dim) -> Self {
         Self {
             dtype,
@@ -442,6 +442,11 @@ pub enum MirOp {
         addr_mod: u32,
         flip_a: bool,
         flip_b: bool,
+        /// The `Src` banks this instruction reads: bit 0 `SrcA`, bit 1 `SrcB`,
+        /// the encoding `clear_dvalid` uses. The ISA names both banks as
+        /// operands; a hand-off over a bank needs the same name here, or a
+        /// reader cannot be told from one that only hands a bank back.
+        src_banks: u8,
     },
     /// `ELWADD`/`ELWSUB`/`ELWMUL` over eight `Dst` rows.
     Elw {
@@ -453,6 +458,8 @@ pub enum MirOp {
         /// MOP clears `SrcB` after the last instruction of every face and both
         /// after the last face (`llk_math_eltwise_binary_broadcast.h:117-126`).
         clear: u32,
+        /// The `Src` banks this instruction reads, in `clear`'s encoding.
+        src_banks: u8,
         /// `dest_accum_en`: add this pass into the `Dst` rows instead of
         /// overwriting them, which is how a multiply's fidelity phases add up
         /// (`llk_math_eltwise_binary_broadcast.h:41-45`).
@@ -467,6 +474,8 @@ pub enum MirOp {
         addr_mod: u32,
         reg: Dst,
         at: u32,
+        /// The `Src` banks this instruction reads, in `clear_dvalid`'s encoding.
+        src_banks: u8,
     },
     /// `GMPOOL`: the max fold over one 16x16 face's rows.
     Gmpool {
@@ -476,6 +485,8 @@ pub enum MirOp {
         arg_max: u32,
         reg: Dst,
         at: u32,
+        /// The `Src` banks this instruction reads, in `clear_dvalid`'s encoding.
+        src_banks: u8,
     },
     /// `MOVD2B`: `Dst` into `SrcB`.
     Movd2b {
@@ -571,7 +582,7 @@ pub enum MirOp {
     /// The packer's L1 destination: the page [`MirOp::CbReserve`] reserved.
     SetPackBase {
         cb: Cb,
-        /// The page's byte offset from the ring's write pointer, as on
+        /// The page's byte offset from the cb's write pointer, as on
         /// [`MirOp::SetUnpackBase`].
         offset: u32,
         /// A run-time page index, already scaled to the interface's units.
@@ -586,7 +597,7 @@ pub enum MirOp {
     /// `PACR` per four `Dst` rows.
     PackRows { rows: u32, last: bool },
     /// The unpacker's L1 source: the page [`MirOp::CbWait`] waited for, at
-    /// `offset` bytes past the ring's read pointer, plus `extra` 16-byte units
+    /// `offset` bytes past the cb's read pointer, plus `extra` 16-byte units
     /// the RISC-V program computed. The offset names which page of a block this
     /// unpack reads -- tt-metal's `get_tile_l1_byte_address`, `fifo_rd_ptr +
     /// fifo_page_size * tile_index` (`cb_api.h:143-151`), where `tile_index` is
@@ -597,11 +608,11 @@ pub enum MirOp {
         offset: u32,
         extra: Option<u8>,
     },
-    /// `cb_wait_front`: wait for `n` pages to be published on this ring.
+    /// `cb_wait_front`: wait for `n` pages to be published on this cb.
     CbWait { cb: Cb, n: u32 },
     /// `cb_pop_front`: release the `n` pages [`MirOp::CbWait`] waited for.
     CbPop { cb: Cb, n: u32 },
-    /// `cb_reserve_back`: wait for `n` free pages on this ring.
+    /// `cb_reserve_back`: wait for `n` free pages on this cb.
     CbReserve { cb: Cb, n: u32 },
     /// `cb_push_back`: publish the `n` pages [`MirOp::CbReserve`] reserved.
     CbPush { cb: Cb, n: u32 },
@@ -631,7 +642,7 @@ pub enum MirOp {
     Li { reg: u8, value: u32 },
     /// `reg = *(a0 + arg)`: a launch argument word.
     LoadArg { reg: u8, arg: i32 },
-    /// `reg = *(base + at)`: a word read out of L1. The movers read a ring's
+    /// `reg = *(base + at)`: a word read out of L1. The movers read a cb's
     /// page pointer out of the CB table and a program value out of a page.
     Lw { reg: u8, base: u8, at: i32 },
     /// `*(base + at) = value`: a word stored to L1 — one of the NoC initiator
@@ -804,7 +815,7 @@ impl MirOp {
 /// name.
 ///
 /// The slabs are created by `lower` without any hardware constraint — one `Dst`
-/// per value, one lane register per temporary, one ring per buffer — and
+/// per value, one lane register per temporary, one cb per buffer — and
 /// [`MachineKernel::alloc`] is what brings them inside the hardware's limits.
 /// The chip a machine kernel is lowered for. It selects the movers' NoC
 /// request sequence; the datapath programs are the same on both.
@@ -822,7 +833,7 @@ pub struct MachineKernel {
     /// The chip this machine kernel is lowered for. Only the movers differ: a
     /// Blackhole mover stores its NoC request into the initiator's register
     /// block, a Quasar mover stages it in a RoCC command buffer. Everything
-    /// above that — the rings, the arguments, the address arithmetic — is the
+    /// above that — the cbs, the arguments, the address arithmetic — is the
     /// same program on both.
     pub target: Target,
     /// The circular buffers the ops name.
@@ -890,7 +901,7 @@ impl MachineKernel {
         crate::alloc::alloc(self)
     }
 
-    /// Place the rings in L1, starting at `data_base` (the top of the module's
+    /// Place the cbs in L1, starting at `data_base` (the top of the module's
     /// kernel config block), and build their interface entries.
     pub fn plan_cbs(&mut self, data_base: u32) -> Result<(), ttStatus> {
         crate::alloc::plan_cbs(self, data_base)
@@ -920,7 +931,7 @@ impl fmt::Display for MachineKernel {
         for (id, info) in self.cbs.iter() {
             writeln!(
                 f,
-                "cb{} = ring {} {},{} x{}",
+                "cb{} = cb {} {},{} x{}",
                 id.0,
                 info.dtype.name(),
                 info.page[0],
@@ -1142,6 +1153,7 @@ fn write_op(f: &mut dyn fmt::Write, op: &MirOp) -> fmt::Result {
             addr_mod,
             flip_a,
             flip_b,
+            ..
         } => write!(
             f,
             "mvmul {}, am{addr_mod}{}{}",
@@ -1157,6 +1169,7 @@ fn write_op(f: &mut dyn fmt::Write, op: &MirOp) -> fmt::Result {
             accum,
             reg,
             at,
+            ..
         } => {
             let clear = if clear != 0 {
                 format_args!(" clr{clear}")
@@ -1178,6 +1191,7 @@ fn write_op(f: &mut dyn fmt::Write, op: &MirOp) -> fmt::Result {
             addr_mod,
             reg,
             at,
+            ..
         } => write!(
             f,
             "gapool {}, am{addr_mod}{}{}",
@@ -1192,6 +1206,7 @@ fn write_op(f: &mut dyn fmt::Write, op: &MirOp) -> fmt::Result {
             arg_max,
             reg,
             at,
+            ..
         } => write!(
             f,
             "gmpool {}, am{addr_mod} argmax{arg_max}{}{}",

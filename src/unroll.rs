@@ -3,7 +3,7 @@
 
 //! `unroll`: a `loop ... unroll` body written out at compile time.
 //!
-//! A walk whose page indices have to be constants -- the ring hand-off reads
+//! A walk whose page indices have to be constants -- the cb hand-off reads
 //! the pages off the accesses (`sync_cbs`) -- is then one line per copy in the
 //! program, not one line per trip: the program states the shape (`obh x kb`
 //! tiles, `nisub x njsub` subblocks) and the loop says how it is walked, and

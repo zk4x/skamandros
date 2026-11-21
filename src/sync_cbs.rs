@@ -1,7 +1,7 @@
 // Copyright (C) 2026 zk4x
 // SPDX-License-Identifier: Apache-2.0
 
-//! The ring hand-offs: the virtual-IR pass that places `wait`/`reserve`/`push`/
+//! The cb hand-offs: the virtual-IR pass that places `wait`/`reserve`/`push`/
 //! `pop` where a page crosses a core.
 //!
 //! It runs on the program `add_movers` assembled — the reader, compute and
@@ -11,10 +11,10 @@
 //! - A producer reserves a page before its write and publishes it after, in the
 //!   loop body the write lives in (tt-metal's reader is
 //!   `cb_reserve_back`; `noc_async_read_page`; `cb_push_back`). One write is one
-//!   page: the ring's write pointer moves only on the push, so the write after
+//!   page: the cb's write pointer moves only on the push, so the write after
 //!   it lands on the next page.
 //! - A consumer waits immediately before the read that takes the page: the
-//!   unpacker's `load`, or the writer's copy out of the ring.
+//!   unpacker's `load`, or the writer's copy out of the cb.
 //! - A page is released after the last op that reads *the page itself*: after
 //!   the copy for the writer, after the `matmul`/`sum`/`max` that reads the
 //!   loaded value straight from `Src`, and after the `load` itself otherwise
@@ -25,7 +25,7 @@
 //!   waited for once where it is produced and released after the loop that
 //!   consumes it, never once per iteration.
 //!
-//! `Op::Cb::page` says what a page is and `Op::Cb::len` how many pages the ring
+//! `Op::Cb::page` says what a page is and `Op::Cb::len` how many pages the cb
 //! holds; a hand-off's `n` is pages throughout, like `cb_wait_front`.
 
 use std::collections::{BTreeMap, BTreeSet};
@@ -35,30 +35,30 @@ use crate::status::ttStatus;
 
 /// One read of a page, as the scan sees it.
 struct Consumer {
-    ring: OpId,
+    cb: OpId,
     at: OpId,
     /// The loops enclosing the read, outermost first.
     stack: Vec<OpId>,
-    /// A copy out of the ring (the writer) rather than a `load` (the unpack).
+    /// A copy out of the cb (the writer) rather than a `load` (the unpack).
     writer: bool,
-    /// The page the read names inside the ring's block (`load ... = %ba [3]`:
+    /// The page the read names inside the cb's block (`load ... = %ba [3]`:
     /// page 3), when that is a constant. The pages one loop body's reads name
     /// are the block the consumer waits for and releases together.
     page: Option<u32>,
 }
 
-/// Insert the ring hand-offs into `k`, which must be a program `add_movers`
+/// Insert the cb hand-offs into `k`, which must be a program `add_movers`
 /// assembled and no hand-offs yet.
 pub fn sync_cbs(k: &mut Kernel) -> Result<(), ttStatus> {
-    let mut rings: BTreeSet<OpId> = BTreeSet::new();
+    let mut cbs: BTreeSet<OpId> = BTreeSet::new();
     for (id, op) in k.ops() {
         match *op {
             Op::Cb { .. } => {
-                rings.insert(id);
+                cbs.insert(id);
             }
             Op::Wait { .. } | Op::Reserve { .. } | Op::Push { .. } | Op::Pop { .. } => {
                 eprintln!(
-                    "libskamandros: sync_cbs was given a program that already has ring hand-offs (op {id})"
+                    "libskamandros: sync_cbs was given a program that already has cb hand-offs (op {id})"
                 );
                 return Err(ttStatus::TT_INTERNAL_BUG);
             }
@@ -69,16 +69,16 @@ pub fn sync_cbs(k: &mut Kernel) -> Result<(), ttStatus> {
     let mut consumers: Vec<Consumer> = Vec::new();
     let mut end_of: BTreeMap<OpId, OpId> = BTreeMap::new();
     let mut loops: Vec<OpId> = Vec::new();
-    // Where each ring is written: the loop depths of its writes. A ring may be
+    // Where each cb is written: the loop depths of its writes. A cb may be
     // filled in more than one place (a page before a loop and a page in it).
     let mut producer_depths: BTreeMap<OpId, std::collections::BTreeSet<usize>> = BTreeMap::new();
-    // How many writes each ring has: a hoisted page must be produced exactly
+    // How many writes each cb has: a hoisted page must be produced exactly
     // once.
     let mut writes: BTreeMap<OpId, usize> = BTreeMap::new();
-    // Every write to a ring: its ring, the loop stack it sits in, and the page
+    // Every write to a cb: its cb, the loop stack it sits in, and the page
     // it names (`copy 32,32 %ba [3]`: page 3), when that is a constant. The
-    // pages one loop body's writes name are the block the ring must hold.
-    // The `bool` says the write is a `copy` into the ring (the mover's NoC read)
+    // pages one loop body's writes name are the block the cb must hold.
+    // The `bool` says the write is a `copy` into the cb (the mover's NoC read)
     // rather than a `store` (the packer's L1 write).
     let mut write_info: BTreeMap<OpId, (OpId, Vec<OpId>, Option<u32>, bool)> = BTreeMap::new();
     // The loads whose page a later `Src` reader still needs, that reader, and
@@ -128,27 +128,27 @@ pub fn sync_cbs(k: &mut Kernel) -> Result<(), ttStatus> {
                 src_offset,
                 ..
             } => {
-                if rings.contains(&src) {
+                if cbs.contains(&src) {
                     consumers.push(Consumer {
-                        ring: src,
+                        cb: src,
                         at,
                         stack: loops.clone(),
                         writer: true,
                         page: k.const_i32(src_offset).and_then(|n| u32::try_from(n).ok()),
                     });
-                } else if rings.contains(&dst) {
+                } else if cbs.contains(&dst) {
                     producer_depths.entry(dst).or_default().insert(loops.len());
                     *writes.entry(dst).or_default() += 1;
                     let page = k.const_i32(dst_offset).and_then(|n| u32::try_from(n).ok());
                     write_info.insert(at, (dst, loops.clone(), page, true));
                 }
             }
-            // An `expand` publishes a page of the ring it fans out: the page
+            // An `expand` publishes a page of the cb it fans out: the page
             // the leader's `copy` filled travels to every core in the span, so
             // the fan-out is the write on the receiver as much as on the
             // sender. Its page joins the block for the same reason a copy's
             // does.
-            Op::Expand { src, pages, .. } if rings.contains(&src) => {
+            Op::Expand { src, pages, .. } if cbs.contains(&src) => {
                 producer_depths.entry(src).or_default().insert(loops.len());
                 *writes.entry(src).or_default() += 1;
                 // The fan-out publishes the whole reservation, so the block it
@@ -159,9 +159,9 @@ pub fn sync_cbs(k: &mut Kernel) -> Result<(), ttStatus> {
                     .and_then(|n| n.checked_sub(1));
                 write_info.insert(at, (src, loops.clone(), page, true));
             }
-            Op::Load { buffer, offset, .. } if section == 1 && rings.contains(&buffer) => {
+            Op::Load { buffer, offset, .. } if section == 1 && cbs.contains(&buffer) => {
                 consumers.push(Consumer {
-                    ring: buffer,
+                    cb: buffer,
                     at,
                     stack: loops.clone(),
                     writer: false,
@@ -169,7 +169,7 @@ pub fn sync_cbs(k: &mut Kernel) -> Result<(), ttStatus> {
                 });
                 pending.push((at, section));
             }
-            Op::Store { buffer, offset, .. } if rings.contains(&buffer) => {
+            Op::Store { buffer, offset, .. } if cbs.contains(&buffer) => {
                 producer_depths
                     .entry(buffer)
                     .or_default()
@@ -177,6 +177,11 @@ pub fn sync_cbs(k: &mut Kernel) -> Result<(), ttStatus> {
                 *writes.entry(buffer).or_default() += 1;
                 let page = k.const_i32(offset).and_then(|n| u32::try_from(n).ok());
                 write_info.insert(at, (buffer, loops.clone(), page, false));
+            }
+            Op::FillCb { cb, .. } if cbs.contains(&cb) => {
+                producer_depths.entry(cb).or_default().insert(loops.len());
+                *writes.entry(cb).or_default() += 1;
+                write_info.insert(at, (cb, loops.clone(), None, false));
             }
             _ => {}
         }
@@ -189,34 +194,34 @@ pub fn sync_cbs(k: &mut Kernel) -> Result<(), ttStatus> {
     // peel and the subblock loops name their constants. Positions say nothing
     // -- `add_movers` emits all reader copies before all compute ops.
     let mut producer_paths: BTreeMap<OpId, Vec<Vec<Option<i32>>>> = BTreeMap::new();
-    for (_, (ring, stack, _, _)) in &write_info {
+    for (_, (cb, stack, _, _)) in &write_info {
         let path = stack
             .iter()
             .map(|loop_op| scope_key(k, *loop_op))
             .collect::<Result<Vec<Option<i32>>, ttStatus>>()?;
-        producer_paths.entry(*ring).or_default().push(path);
+        producer_paths.entry(*cb).or_default().push(path);
     }
-    // The block: the pages one hand-off of a ring moves. A `copy` moves the
+    // The block: the pages one hand-off of a cb moves. A `copy` moves the
     // page it names; a block `load`/`store` moves its `m * n` tile pages, all
     // at the hand-off's base. tt-metal's reader reserves a block, issues every
     // read of it, barriers once and pushes once
     // (`reader_bmm_tile_layout.cpp:76-113`), and its compute waits the same
     // block and walks the tiles by index (`bmm_large_block_zm.cpp:46-126`).
     //
-    // The block is one number for the ring, not one per side: the write pointer
+    // The block is one number for the cb, not one per side: the write pointer
     // and the read pointer only stay in step if both advance the same amount
     // per hand-off. It is the highest page either side names; a page index that
-    // is a loop value names no maximum, so such a ring takes the other side's
+    // is a loop value names no maximum, so such a cb takes the other side's
     // count.
     let named_pages = |pages: &[(OpId, Option<u32>, u32)]| -> BTreeMap<OpId, Option<u32>> {
         let mut named: BTreeMap<OpId, Option<u32>> = BTreeMap::new();
-        for (ring, page, moves) in pages {
-            let entry = named.entry(*ring).or_insert(None);
+        for (cb, page, moves) in pages {
+            let entry = named.entry(*cb).or_insert(None);
             // An access whose page index is a loop value names no maximum, but
             // it does not erase the pages another access on the same side does
             // name: the block is the extent the side names, and the unknown
             // walk stays inside it. A side whose every access is unknown is
-            // `None`, and then the other side's extent is the ring's.
+            // `None`, and then the other side's extent is the cb's.
             if let Some(p) = page {
                 let known = entry.unwrap_or(0);
                 *entry = Some(known.max(p.saturating_add(*moves)));
@@ -227,56 +232,56 @@ pub fn sync_cbs(k: &mut Kernel) -> Result<(), ttStatus> {
     let write_pages = named_pages(
         &write_info
             .iter()
-            .map(|(at, (ring, _, page, _))| Ok((*ring, *page, access_pages(k, *at)?)))
+            .map(|(at, (cb, _, page, _))| Ok((*cb, *page, access_pages(k, *at)?)))
             .collect::<Result<Vec<_>, ttStatus>>()?,
     );
     let read_pages = named_pages(
         &consumers
             .iter()
-            .map(|consumer| Ok((consumer.ring, consumer.page, access_pages(k, consumer.at)?)))
+            .map(|consumer| Ok((consumer.cb, consumer.page, access_pages(k, consumer.at)?)))
             .collect::<Result<Vec<_>, ttStatus>>()?,
     );
     let mut block: BTreeMap<OpId, u32> = BTreeMap::new();
     {
-        let rings: BTreeSet<OpId> = write_pages
+        let cbs: BTreeSet<OpId> = write_pages
             .keys()
             .chain(read_pages.keys())
             .copied()
             .collect();
-        for ring in rings {
-            let written = write_pages.get(&ring).copied().flatten();
-            let read = read_pages.get(&ring).copied().flatten();
+        for cb in cbs {
+            let written = write_pages.get(&cb).copied().flatten();
+            let read = read_pages.get(&cb).copied().flatten();
             let pages = match (written, read) {
                 // Both sides name pages: the same block on both, or the two
                 // pointers would advance by different amounts.
                 (Some(a), Some(b)) if a != b => {
-                    let _ = (ring, a, b);
+                    let _ = (cb, a, b);
                     return Err(ttStatus::TT_ERROR_CB_BLOCK);
                 }
                 (Some(a), Some(_)) => a,
                 // One side's page index is a loop value: the other side's
-                // count is the ring's.
+                // count is the cb's.
                 (Some(a), None) | (None, Some(a)) => a,
                 // Neither side names a page: the hand-off count would be a
                 // guess.
                 (None, None) => {
-                    let _ = ring;
+                    let _ = cb;
                     return Err(ttStatus::TT_ERROR_CB_BLOCK);
                 }
             };
             if pages > 1 {
-                block.insert(ring, pages);
+                block.insert(cb, pages);
             }
         }
     }
     // The lowering places a loop's page index inside the block, so the derived
-    // number goes back into the ring op.
-    for (ring, pages) in &block {
+    // number goes back into the cb op.
+    for (cb, pages) in &block {
         if let Op::Cb {
             dtype, page, len, ..
-        } = *k.at(*ring)
+        } = *k.at(*cb)
         {
-            k.ops[*ring].op = Op::Cb {
+            k.ops[*cb].op = Op::Cb {
                 dtype,
                 page,
                 len,
@@ -301,12 +306,12 @@ pub fn sync_cbs(k: &mut Kernel) -> Result<(), ttStatus> {
     }
     let mut runs: BTreeMap<OpId, Vec<Run>> = BTreeMap::new();
     {
-        let mut by_ring: BTreeMap<OpId, Vec<OpId>> = BTreeMap::new();
-        for (at, (ring, _, _, _)) in &write_info {
-            by_ring.entry(*ring).or_default().push(*at);
+        let mut by_cb: BTreeMap<OpId, Vec<OpId>> = BTreeMap::new();
+        for (at, (cb, _, _, _)) in &write_info {
+            by_cb.entry(*cb).or_default().push(*at);
         }
-        for (ring, list) in by_ring {
-            let Some(&pages) = block.get(&ring) else {
+        for (cb, list) in by_cb {
+            let Some(&pages) = block.get(&cb) else {
                 continue;
             };
             let mut at = 0usize;
@@ -334,7 +339,7 @@ pub fn sync_cbs(k: &mut Kernel) -> Result<(), ttStatus> {
                         // leaves the publish to the `expand` that follows it.
                         let followed = list.get(next + 1).copied();
                         let followed_by_expand = followed.is_some_and(|f| {
-                            matches!(*k.at(f), Op::Expand { src, .. } if src == ring)
+                            matches!(*k.at(f), Op::Expand { src, .. } if src == cb)
                         });
                         if extent >= pages && !followed_by_expand {
                             break (id, next + 1);
@@ -350,7 +355,7 @@ pub fn sync_cbs(k: &mut Kernel) -> Result<(), ttStatus> {
                         }
                     }
                 };
-                runs.entry(ring).or_default().push(Run {
+                runs.entry(cb).or_default().push(Run {
                     first,
                     publish,
                     level,
@@ -361,14 +366,14 @@ pub fn sync_cbs(k: &mut Kernel) -> Result<(), ttStatus> {
         }
     }
     let mut publish_paths: BTreeMap<OpId, Vec<Vec<Option<i32>>>> = BTreeMap::new();
-    for (ring, list) in &runs {
+    for (cb, list) in &runs {
         for run in list {
             let path = run
                 .level
                 .iter()
                 .map(|loop_op| scope_key(k, *loop_op))
                 .collect::<Result<Vec<Option<i32>>, ttStatus>>()?;
-            publish_paths.entry(*ring).or_default().push(path);
+            publish_paths.entry(*cb).or_default().push(path);
         }
     }
 
@@ -384,15 +389,15 @@ pub fn sync_cbs(k: &mut Kernel) -> Result<(), ttStatus> {
         .map(|consumer| (consumer.at, consumer.page))
         .collect();
     for (load, (reader, _)) in &last_src {
-        let ring = consumer_ring(&consumers, *load)?;
-        // A ring that states its block is walked by the program: the pages are
+        let cb = consumer_cb(&consumers, *load)?;
+        // A cb that states its block is walked by the program: the pages are
         // the indices the program names inside that block, and whether two of
         // them are the same page is the program's business, not something the
         // compiler can read off a loop value. tt-metal's compute does exactly
         // this -- `matmul_tiles(in0_index, in1_index, ...)` with the indices
         // from the subblock loops (`bmm_large_block_zm.cpp`) -- and the block
         // hand-off is one per block whatever the indices are.
-        if block.contains_key(&ring) {
+        if block.contains_key(&cb) {
             continue;
         }
         let (Some(&from), Some(&to)) = (position.get(load), position.get(reader)) else {
@@ -401,7 +406,7 @@ pub fn sync_cbs(k: &mut Kernel) -> Result<(), ttStatus> {
         };
         let load_page = page_of.get(load).copied().flatten();
         for consumer in &consumers {
-            if consumer.ring != ring {
+            if consumer.cb != cb {
                 continue;
             }
             let Some(&at) = position.get(&consumer.at) else {
@@ -416,7 +421,7 @@ pub fn sync_cbs(k: &mut Kernel) -> Result<(), ttStatus> {
                     _ => true,
                 };
                 if same_page {
-                    return Err(ttStatus::TT_TODO_RING_READ_BEFORE_RELEASE);
+                    return Err(ttStatus::TT_TODO_CB_READ_BEFORE_RELEASE);
                 }
             }
         }
@@ -425,13 +430,13 @@ pub fn sync_cbs(k: &mut Kernel) -> Result<(), ttStatus> {
     // `(at, op, before)` insertions, applied after the scan so the ids stay
     // valid. A write is one page, so `n` is one throughout.
     let mut edits: Vec<(OpId, Op, bool)> = Vec::new();
-    // Producer hand-offs. A block ring's hand-off is its runs': the reserve
+    // Producer hand-offs. A block cb's hand-off is its runs': the reserve
     // sits at the block's level, before the first op that leads into the walk,
-    // and the push at the publish. A ring without a stated block keeps one
+    // and the push at the publish. A cb without a stated block keeps one
     // reserve and push per write, and an `expand` that follows a copy publishes
     // the copy's page rather than a new one.
-    for (ring, list) in &runs {
-        let n = block[ring];
+    for (cb, list) in &runs {
+        let n = block[cb];
         for run in list {
             if run.first == run.publish && matches!(*k.at(run.publish), Op::Expand { .. }) {
                 // A publish with nothing before it reserves nothing.
@@ -443,46 +448,46 @@ pub fn sync_cbs(k: &mut Kernel) -> Result<(), ttStatus> {
                 Some(loop_op) => *loop_op,
                 None => run.first,
             };
-            edits.push((anchor, Op::Reserve { cb: *ring, n }, true));
-            edits.push((run.publish, Op::Push { cb: *ring, n }, false));
+            edits.push((anchor, Op::Reserve { cb: *cb, n }, true));
+            edits.push((run.publish, Op::Push { cb: *cb, n }, false));
         }
     }
     let writes_in_order: Vec<(OpId, Op)> = k.ops().map(|(at, op)| (at, op.clone())).collect();
     for (i, (at, op)) in writes_in_order.iter().enumerate() {
-        let Some(ring) = write_ring(op, &rings) else {
+        let Some(cb) = write_cb(op, &cbs) else {
             continue;
         };
-        if block.contains_key(&ring) {
+        if block.contains_key(&cb) {
             continue;
         }
         let expand_publishes = matches!(op, Op::Expand { .. });
-        // The expand that publishes this page is the next op to touch the ring;
+        // The expand that publishes this page is the next op to touch the cb;
         // the values it is computed from may sit in between, and they are not
-        // ring traffic.
+        // cb traffic.
         let mut next_publishes_it = false;
         if !expand_publishes {
             for (_, next) in writes_in_order.iter().skip(i + 1) {
                 match next {
-                    Op::Expand { src, .. } if *src == ring => {
+                    Op::Expand { src, .. } if *src == cb => {
                         next_publishes_it = true;
                         break;
                     }
                     Op::EndReader | Op::EndCompute | Op::EndLoop => break,
-                    other if other.parameters().any(|v| v == ring) => break,
+                    other if other.parameters().any(|v| v == cb) => break,
                     _ => {}
                 }
             }
         }
         let n = 1;
         if !expand_publishes {
-            edits.push((*at, Op::Reserve { cb: ring, n }, true));
+            edits.push((*at, Op::Reserve { cb: cb, n }, true));
         }
         if !next_publishes_it {
-            edits.push((*at, Op::Push { cb: ring, n }, false));
+            edits.push((*at, Op::Push { cb: cb, n }, false));
         }
     }
     // The read side waits and releases the same block the producer hands off
-    // (`block`, derived above from both sides): every reader of the ring counts,
+    // (`block`, derived above from both sides): every reader of the cb counts,
     // the writer's copies out included, because a block the packer published as
     // a whole is released as a whole.
     // The first read of each block and the op after which its pages are free:
@@ -492,10 +497,10 @@ pub fn sync_cbs(k: &mut Kernel) -> Result<(), ttStatus> {
     let mut read_last: BTreeMap<(OpId, Vec<OpId>), OpId> = BTreeMap::new();
     let mut read_pop: BTreeMap<(OpId, Vec<OpId>), (usize, OpId)> = BTreeMap::new();
     for consumer in consumers.iter() {
-        let Some(_) = block.get(&consumer.ring) else {
+        let Some(_) = block.get(&consumer.cb) else {
             continue;
         };
-        let key = (consumer.ring, consumer.stack.clone());
+        let key = (consumer.cb, consumer.stack.clone());
         read_first.entry(key.clone()).or_insert(consumer.at);
         read_last.insert(key.clone(), consumer.at);
         let pop_at = match last_src.get(&consumer.at) {
@@ -523,18 +528,18 @@ pub fn sync_cbs(k: &mut Kernel) -> Result<(), ttStatus> {
     // Consumer hand-offs. A page produced at the same depth is waited for and
     // released per read; a page produced *outside* the reading loops is hoisted
     // to the producer's scope and shared by the whole loop.
-    // A ring whose block is read across a nest of loops below the loop that
+    // A cb whose block is read across a nest of loops below the loop that
     // produces it: where its one wait/pop pair sits, and how many pages it
     // hands off.
-    // One hand-off pair per (ring, scope): tt-metal's kernel reads one operand
-    // ring in a peeled prologue, in the k loop and in a peeled epilogue, and
+    // One hand-off pair per (cb, scope): tt-metal's kernel reads one operand
+    // cb in a peeled prologue, in the k loop and in a peeled epilogue, and
     // each of those is its own wait/release with the same block.
     let mut hoisted: BTreeMap<(OpId, OpId), u32> = BTreeMap::new();
     for consumer in &consumers {
-        let Some(_depths) = producer_depths.get(&consumer.ring) else {
+        let Some(_depths) = producer_depths.get(&consumer.cb) else {
             eprintln!(
-                "libskamandros: sync_cbs: ring {} is read at {} but never written",
-                consumer.ring, consumer.at
+                "libskamandros: sync_cbs: cb {} is read at {} but never written",
+                consumer.cb, consumer.at
             );
             return Err(ttStatus::TT_INTERNAL_BUG);
         };
@@ -550,15 +555,15 @@ pub fn sync_cbs(k: &mut Kernel) -> Result<(), ttStatus> {
             .iter()
             .map(|loop_op| scope_key(k, *loop_op))
             .collect::<Result<Vec<Option<i32>>, ttStatus>>()?;
-        let paths = if block.contains_key(&consumer.ring) {
-            publish_paths.get(&consumer.ring)
+        let paths = if block.contains_key(&consumer.cb) {
+            publish_paths.get(&consumer.cb)
         } else {
-            producer_paths.get(&consumer.ring)
+            producer_paths.get(&consumer.cb)
         };
         let Some(paths) = paths else {
             eprintln!(
-                "libskamandros: sync_cbs: ring {} is read at {} but never written",
-                consumer.ring, consumer.at
+                "libskamandros: sync_cbs: cb {} is read at {} but never written",
+                consumer.cb, consumer.at
             );
             return Err(ttStatus::TT_INTERNAL_BUG);
         };
@@ -569,20 +574,20 @@ pub fn sync_cbs(k: &mut Kernel) -> Result<(), ttStatus> {
         });
         let Some(producer_depth) = producer_depth else {
             eprintln!(
-                "libskamandros: sync_cbs: ring {} is read before it is written",
-                consumer.ring
+                "libskamandros: sync_cbs: cb {} is read before it is written",
+                consumer.cb
             );
             return Err(ttStatus::TT_INTERNAL_BUG);
         };
         if producer_depth < read_keys.len() {
             // The read is below the scope that publishes the block: its
             // hand-off is hoisted to that scope and shared by the whole loop.
-            let pages = block.get(&consumer.ring).copied();
-            if pages.is_none() && writes.get(&consumer.ring) != Some(&1) {
-                return Err(ttStatus::TT_TODO_RING_MULTI_WRITE_OUTSIDE_LOOP);
+            let pages = block.get(&consumer.cb).copied();
+            if pages.is_none() && writes.get(&consumer.cb) != Some(&1) {
+                return Err(ttStatus::TT_TODO_CB_MULTI_WRITE_OUTSIDE_LOOP);
             }
             let n = pages.unwrap_or(1);
-            match hoisted.insert((consumer.ring, consumer.stack[producer_depth]), n) {
+            match hoisted.insert((consumer.cb, consumer.stack[producer_depth]), n) {
                 Some(previous) if previous != n => {
                     return Err(ttStatus::TT_ERROR_CB_BLOCK);
                 }
@@ -592,9 +597,9 @@ pub fn sync_cbs(k: &mut Kernel) -> Result<(), ttStatus> {
         }
         {
             // A block is waited for at its first read and released after its
-            // last `Src` reader; a ring without one keeps a hand-off per read.
-            let key = (consumer.ring, consumer.stack.clone());
-            let pages = block.get(&consumer.ring).copied();
+            // last `Src` reader; a cb without one keeps a hand-off per read.
+            let key = (consumer.cb, consumer.stack.clone());
+            let pages = block.get(&consumer.cb).copied();
             let n = pages.unwrap_or(1);
             let first = pages.map_or(true, |_| read_first.get(&key) == Some(&consumer.at));
             let last = pages.map_or(true, |_| read_last.get(&key) == Some(&consumer.at));
@@ -602,7 +607,7 @@ pub fn sync_cbs(k: &mut Kernel) -> Result<(), ttStatus> {
                 edits.push((
                     consumer.at,
                     Op::Wait {
-                        cb: consumer.ring,
+                        cb: consumer.cb,
                         n,
                     },
                     true,
@@ -635,7 +640,7 @@ pub fn sync_cbs(k: &mut Kernel) -> Result<(), ttStatus> {
                 edits.push((
                     pop_at,
                     Op::Pop {
-                        cb: consumer.ring,
+                        cb: consumer.cb,
                         n,
                     },
                     false,
@@ -643,13 +648,13 @@ pub fn sync_cbs(k: &mut Kernel) -> Result<(), ttStatus> {
             }
         }
     }
-    for ((ring, outer), n) in hoisted {
+    for ((cb, outer), n) in hoisted {
         let Some(&end) = end_of.get(&outer) else {
             eprintln!("libskamandros: sync_cbs: loop {outer} has no end");
             return Err(ttStatus::TT_INTERNAL_BUG);
         };
-        edits.push((outer, Op::Wait { cb: ring, n }, true));
-        edits.push((end, Op::Pop { cb: ring, n }, false));
+        edits.push((outer, Op::Wait { cb: cb, n }, true));
+        edits.push((end, Op::Pop { cb: cb, n }, false));
     }
 
     for (at, op, before) in edits {
@@ -660,13 +665,13 @@ pub fn sync_cbs(k: &mut Kernel) -> Result<(), ttStatus> {
         }
     }
     dedup_pushes(k)?;
-    check_rings_balanced(k)?;
+    check_cbs_balanced(k)?;
     Ok(())
 }
 
-/// Merge adjacent publishes of one ring into one publish of their sum.
+/// Merge adjacent publishes of one cb into one publish of their sum.
 ///
-/// A ring's write pointer moves on the `push`, so a write between two publishes
+/// A cb's write pointer moves on the `push`, so a write between two publishes
 /// keeps them apart: the second write lands on the next page *because* the push
 /// before it happened. Two `push`es with no op between them therefore publish
 /// the same page twice, and only that shape may collapse; the pass never moves
@@ -674,7 +679,7 @@ pub fn sync_cbs(k: &mut Kernel) -> Result<(), ttStatus> {
 fn dedup_pushes(k: &mut Kernel) -> Result<(), ttStatus> {
     let mut sums: BTreeMap<OpId, u32> = BTreeMap::new();
     let mut removed: BTreeSet<OpId> = BTreeSet::new();
-    // The run being accumulated: its first `push`, the ring, and the pages so
+    // The run being accumulated: its first `push`, the cb, and the pages so
     // far.
     let mut run: Option<(OpId, OpId, u32)> = None;
     for (id, op) in k.ops() {
@@ -727,16 +732,16 @@ fn dedup_pushes(k: &mut Kernel) -> Result<(), ttStatus> {
     Ok(())
 }
 
-/// Prove that no ring can deadlock.
+/// Prove that no cb can deadlock.
 ///
-/// A producer blocks in `reserve` while its ring is full; a consumer blocks in
-/// `wait` while the ring is empty. Neither can block forever unless one side
-/// finishes while the other still needs a page, so what has to hold, per ring,
+/// A producer blocks in `reserve` while its cb is full; a consumer blocks in
+/// `wait` while the cb is empty. Neither can block forever unless one side
+/// finishes while the other still needs a page, so what has to hold, per cb,
 /// is that the pages its producers push and its consumers pop are the same
 /// number as a function of their enclosing trip counts. Then at every point the
-/// pages in flight stay inside the ring, the side that runs out of work is the
+/// pages in flight stay inside the cb, the side that runs out of work is the
 /// side the other has already released, and a blocked role always has a
-/// counterpart that can still move. The allowance at the end is the ring's own
+/// counterpart that can still move. The allowance at the end is the cb's own
 /// depth — a producer one page ahead of its consumer is a pipeline, not a leak
 /// — which is the same allowance `verify`'s FIFO makes.
 ///
@@ -749,7 +754,7 @@ fn dedup_pushes(k: &mut Kernel) -> Result<(), ttStatus> {
 /// This is the guarantee, not a diagnostic. It is a compile-time refusal: a
 /// program that gets past it cannot have a role waiting for a page that is
 /// never published.
-fn check_rings_balanced(k: &Kernel) -> Result<(), ttStatus> {
+fn check_cbs_balanced(k: &Kernel) -> Result<(), ttStatus> {
     let mut bounds = Bounds::default();
     let mut labels: Vec<u32> = Vec::new();
     let mut traffic: BTreeMap<OpId, BTreeMap<Vec<u32>, i64>> = BTreeMap::new();
@@ -783,7 +788,7 @@ fn check_rings_balanced(k: &Kernel) -> Result<(), ttStatus> {
         for (monomial, left) in monomials {
             let holds = if monomial.is_empty() {
                 // Pages no loop multiplies can only be a constant, and only a
-                // pipeline's leftover is allowed: never more than the ring
+                // pipeline's leftover is allowed: never more than the cb
                 // holds, and never a consumer ahead of its producer.
                 left >= 0 && left <= depth
             } else {
@@ -793,7 +798,7 @@ fn check_rings_balanced(k: &Kernel) -> Result<(), ttStatus> {
             };
             if !holds {
                 let _ = (cb, left);
-                return Err(ttStatus::TT_ERROR_RING_UNBALANCED);
+                return Err(ttStatus::TT_ERROR_CB_UNBALANCED);
             }
         }
     }
@@ -877,12 +882,12 @@ impl Bounds {
     }
 }
 
-/// The ring a `load` reads.
-fn consumer_ring(consumers: &[Consumer], load: OpId) -> Result<OpId, ttStatus> {
+/// The cb a `load` reads.
+fn consumer_cb(consumers: &[Consumer], load: OpId) -> Result<OpId, ttStatus> {
     consumers
         .iter()
         .find(|consumer| consumer.at == load)
-        .map(|consumer| consumer.ring)
+        .map(|consumer| consumer.cb)
         .ok_or_else(|| {
             eprintln!("libskamandros: sync_cbs: load {load} is not a consumer");
             ttStatus::TT_INTERNAL_BUG
@@ -913,12 +918,13 @@ fn access_pages(k: &Kernel, at: OpId) -> Result<u32, ttStatus> {
     })
 }
 
-/// The ring an op writes, if it writes one.
-fn write_ring(op: &Op, rings: &BTreeSet<OpId>) -> Option<OpId> {
+/// The cb an op writes, if it writes one.
+fn write_cb(op: &Op, cbs: &BTreeSet<OpId>) -> Option<OpId> {
     match *op {
-        Op::Store { buffer, .. } if rings.contains(&buffer) => Some(buffer),
-        Op::Copy { dst, .. } if rings.contains(&dst) => Some(dst),
-        Op::Expand { src, .. } if rings.contains(&src) => Some(src),
+        Op::Store { buffer, .. } if cbs.contains(&buffer) => Some(buffer),
+        Op::FillCb { cb, .. } if cbs.contains(&cb) => Some(cb),
+        Op::Copy { dst, .. } if cbs.contains(&dst) => Some(dst),
+        Op::Expand { src, .. } if cbs.contains(&src) => Some(src),
         _ => None,
     }
 }
@@ -965,7 +971,7 @@ mod tests {
         sync_cbs(&mut k)
     }
 
-    /// One loop, both rings written and read inside it: the shape every
+    /// One loop, both cbs written and read inside it: the shape every
     /// pipeline has, and the one the whole suite is built on.
     const BALANCED: &str = "\
 grid 1,1
@@ -994,7 +1000,7 @@ endloop
     /// different launch arguments. Nothing proves they trip the same number of
     /// times, so for some arguments one role waits for a page that never comes.
     #[test]
-    fn a_ring_moved_by_two_different_bounds_is_refused() {
+    fn a_cb_moved_by_two_different_bounds_is_refused() {
         let text = "\
 grid 1,1
 %n = param i32 0
@@ -1015,7 +1021,7 @@ endloop
 ";
         assert_eq!(
             balance(text),
-            Err(ttStatus::TT_ERROR_RING_UNBALANCED),
+            Err(ttStatus::TT_ERROR_CB_UNBALANCED),
             "a producer loop and a consumer loop with different bounds"
         );
     }
@@ -1093,10 +1099,10 @@ endloop
         assert_eq!(balance(text), Ok(()));
     }
 
-    /// A ring may end holding pages — a producer one page ahead of its consumer
-    /// is a pipeline — as long as they fit in the ring.
+    /// A cb may end holding pages — a producer one page ahead of its consumer
+    /// is a pipeline — as long as they fit in the cb.
     #[test]
-    fn a_leftover_that_fits_the_ring_is_accepted() {
+    fn a_leftover_that_fits_the_cb_is_accepted() {
         let text = "\
 grid 1,1
 %in = param f32 2048
@@ -1113,10 +1119,10 @@ copy 32,32 %out [0] = %bo [0]
         assert_eq!(balance(text), Ok(()));
     }
 
-    /// One page more than the ring holds is a producer that blocks in
+    /// One page more than the cb holds is a producer that blocks in
     /// `reserve` with no consumer left to free a page.
     #[test]
-    fn a_leftover_deeper_than_the_ring_is_refused() {
+    fn a_leftover_deeper_than_the_cb_is_refused() {
         let text = "\
 grid 1,1
 %in = param f32 2048
@@ -1133,8 +1139,8 @@ copy 32,32 %out [0] = %bo [0]
 ";
         assert_eq!(
             balance(text),
-            Err(ttStatus::TT_ERROR_RING_UNBALANCED),
-            "two pages left in a one-page ring"
+            Err(ttStatus::TT_ERROR_CB_UNBALANCED),
+            "two pages left in a one-page cb"
         );
     }
 }

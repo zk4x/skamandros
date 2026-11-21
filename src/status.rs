@@ -455,38 +455,38 @@ pub enum ttStatus {
     /// A `bool` parameter (or a `bool` variable) reaches the verifier: a `bool`
     /// is a `Dst`-register datum, and a parameter has no page to load it from.
     TT_TODO_BOOL_PARAMETER = 181,
-    /// A `bool` buffer reaches the verifier: a `buffer` is an L1 ring of pages,
+    /// A `bool` buffer reaches the verifier: a `buffer` is an L1 cb of pages,
     /// and a `bool` page has no layout this build can place.
     TT_TODO_BOOL_BUFFER = 182,
-    /// A ring is read while a page an earlier `load` of that ring still feeds to
+    /// A cb is read while a page an earlier `load` of that cb still feeds to
     /// a `Src` reader is unreleased: that placement has no hand-off yet.
-    TT_TODO_RING_READ_BEFORE_RELEASE = 183,
-    /// A ring is read both inside and outside a loop. The hoisted-page hand-off
+    TT_TODO_CB_READ_BEFORE_RELEASE = 183,
+    /// A cb is read both inside and outside a loop. The hoisted-page hand-off
     /// covers one scope, not the two this needs.
-    TT_TODO_RING_IN_AND_OUT_OF_LOOP = 184,
-    /// A ring written more than once is read outside its writing loop: a hoisted
+    TT_TODO_CB_IN_AND_OUT_OF_LOOP = 184,
+    /// A cb written more than once is read outside its writing loop: a hoisted
     /// page would have to name which write it takes.
-    TT_TODO_RING_MULTI_WRITE_OUTSIDE_LOOP = 185,
-    /// A ring is read in two loops outside its producer, so no single scope
+    TT_TODO_CB_MULTI_WRITE_OUTSIDE_LOOP = 185,
+    /// A cb is read in two loops outside its producer, so no single scope
     /// holds its hoisted page yet.
-    TT_TODO_RING_TWO_LOOPS = 186,
-    /// A ring is read outside the loop that writes it: the page that read would
+    TT_TODO_CB_TWO_LOOPS = 186,
+    /// A cb is read outside the loop that writes it: the page that read would
     /// take is not defined yet.
-    TT_TODO_RING_READ_OUTSIDE_LOOP = 187,
+    TT_TODO_CB_READ_OUTSIDE_LOOP = 187,
     /// A compiler invariant was broken: a pass found a program state its own
     /// preconditions exclude, which the caller cannot cause. A message is on
     /// stderr, and nothing was compiled.
     TT_INTERNAL_BUG = 188,
-    /// A ring's producers and consumers do not move the same number of pages as
+    /// A cb's producers and consumers do not move the same number of pages as
     /// a function of their enclosing trip counts. One side then waits for a
     /// page the other never publishes, and the blocked role spins until the
     /// driver's watchdog ends the launch.
     ///
-    /// The check is `sync_cbs::check_rings_balanced`: the page counts of both
+    /// The check is `sync_cbs::check_cbs_balanced`: the page counts of both
     /// sides are compared as sums of monomials over the enclosing loop bounds,
-    /// and a ring may end holding up to its own depth (a producer one page
+    /// and a cb may end holding up to its own depth (a producer one page
     /// ahead of its consumer is a pipeline, not a leak).
-    TT_ERROR_RING_UNBALANCED = 189,
+    TT_ERROR_CB_UNBALANCED = 189,
     /// `transpose` in a 16-bit `Dst` module: the lowering transcribed is
     /// tt-metal's 32-bit `transpose_dest_32b`, whose format switching has no
     /// 16-bit counterpart here yet.
@@ -509,11 +509,23 @@ pub enum ttStatus {
     /// reader filled, and `roll` moves one, so both belong where the movers'
     /// copies are; anywhere else there is no page for them to move.
     TT_ERROR_COLLECTIVE_PLACEMENT = 195,
-    /// A ring's stated block (`buffer ... block n`) is larger than the ring, or
+    /// A cb's stated block (`buffer ... block n`) is larger than the cb, or
     /// a page index the program names does not fit the block it is handed off
     /// in. The block is the pages one hand-off moves, so a page outside it has
     /// no address.
     TT_ERROR_CB_BLOCK = 196,
+    /// The five roles' waits form a cycle: a role waits for a page or a
+    /// semaphore token that only a role it is holding can produce. On silicon
+    /// every core sits in its wait loop until the firmware's watchdog gives up,
+    /// which strands the tile; `pacing::check` is what refuses the program
+    /// instead.
+    TT_ERROR_PACING_DEADLOCK = 197,
+    /// A `fill`'s value is not a scalar constant: the page the compiler fills
+    /// holds one datum repeated, so the value has to be a `const` of the page's
+    /// dtype, not a register value.
+    TT_ERROR_FILL_VALUE = 198,
+    /// A `fill`'s value is a different width than the page it fills.
+    TT_ERROR_FILL_CAST = 199,
 }
 
 impl ttStatus {
@@ -694,16 +706,16 @@ impl ttStatus {
             ttStatus::TT_TODO_PACK_F32_TO_BF16 => "TT_TODO_PACK_F32_TO_BF16",
             ttStatus::TT_TODO_BOOL_PARAMETER => "TT_TODO_BOOL_PARAMETER",
             ttStatus::TT_TODO_BOOL_BUFFER => "TT_TODO_BOOL_BUFFER",
-            ttStatus::TT_TODO_RING_READ_BEFORE_RELEASE => "TT_TODO_RING_READ_BEFORE_RELEASE",
-            ttStatus::TT_TODO_RING_IN_AND_OUT_OF_LOOP => "TT_TODO_RING_IN_AND_OUT_OF_LOOP",
-            ttStatus::TT_TODO_RING_MULTI_WRITE_OUTSIDE_LOOP => {
-                "TT_TODO_RING_MULTI_WRITE_OUTSIDE_LOOP"
+            ttStatus::TT_TODO_CB_READ_BEFORE_RELEASE => "TT_TODO_CB_READ_BEFORE_RELEASE",
+            ttStatus::TT_TODO_CB_IN_AND_OUT_OF_LOOP => "TT_TODO_CB_IN_AND_OUT_OF_LOOP",
+            ttStatus::TT_TODO_CB_MULTI_WRITE_OUTSIDE_LOOP => {
+                "TT_TODO_CB_MULTI_WRITE_OUTSIDE_LOOP"
             }
-            ttStatus::TT_TODO_RING_TWO_LOOPS => "TT_TODO_RING_TWO_LOOPS",
-            ttStatus::TT_TODO_RING_READ_OUTSIDE_LOOP => "TT_TODO_RING_READ_OUTSIDE_LOOP",
+            ttStatus::TT_TODO_CB_TWO_LOOPS => "TT_TODO_CB_TWO_LOOPS",
+            ttStatus::TT_TODO_CB_READ_OUTSIDE_LOOP => "TT_TODO_CB_READ_OUTSIDE_LOOP",
             ttStatus::TT_INTERNAL_BUG => "TT_INTERNAL_BUG",
             ttStatus::TT_ERROR_DST_ROW_ODD => "TT_ERROR_DST_ROW_ODD",
-            ttStatus::TT_ERROR_RING_UNBALANCED => "TT_ERROR_RING_UNBALANCED",
+            ttStatus::TT_ERROR_CB_UNBALANCED => "TT_ERROR_CB_UNBALANCED",
             ttStatus::TT_TODO_TRANSPOSE => "TT_TODO_TRANSPOSE",
             ttStatus::TT_ERROR_TRANSPOSE_OPERAND => "TT_ERROR_TRANSPOSE_OPERAND",
             ttStatus::TT_ERROR_EXPAND_PICK => "TT_ERROR_EXPAND_PICK",
@@ -711,6 +723,9 @@ impl ttStatus {
             ttStatus::TT_TODO_COLLECTIVE => "TT_TODO_COLLECTIVE",
             ttStatus::TT_ERROR_COLLECTIVE_PLACEMENT => "TT_ERROR_COLLECTIVE_PLACEMENT",
             ttStatus::TT_ERROR_CB_BLOCK => "TT_ERROR_CB_BLOCK",
+            ttStatus::TT_ERROR_PACING_DEADLOCK => "TT_ERROR_PACING_DEADLOCK",
+            ttStatus::TT_ERROR_FILL_VALUE => "TT_ERROR_FILL_VALUE",
+            ttStatus::TT_ERROR_FILL_CAST => "TT_ERROR_FILL_CAST",
         }
     }
 }

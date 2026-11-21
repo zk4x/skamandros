@@ -620,7 +620,7 @@ mod tests {
     }
 
     /// The interface table has tt-metal's `LocalCBInterface` shape: 8 words,
-    /// 32 apart, with the ring's two pointers starting at the FIFO base.
+    /// 32 apart, with the cb's two pointers starting at the FIFO base.
     #[test]
     fn the_interface_is_tt_metals_local_cb_interface() {
         let words = cb::interface(0x1000, 0x1000, 0x400, 4).expect("the interface encodes");

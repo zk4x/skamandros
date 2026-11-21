@@ -9,7 +9,7 @@
 #![no_std]
 #![no_main]
 
-/// B's mailbox, list ring and scratch.
+/// B's mailbox, list buffer and scratch.
 const M: tt_isa::arch::blackhole::dm::Mover = tt_isa::arch::blackhole::dm::Mover::B;
 
 include!("../mover.rs");

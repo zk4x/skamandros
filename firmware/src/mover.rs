@@ -1,6 +1,6 @@
 // The data mover, shared by RISCV B's image (`bin/dm_b.rs`) and RISCV NC's
 // (`bin/dm_nc.rs`): each binary defines `M`, its `tt_isa::arch::blackhole::dm::Mover` -- the
-// mailbox, list ring, scratch and trace chunk it uses -- and includes this.
+// mailbox, list buffer, scratch and trace chunk it uses -- and includes this.
 // Protocol and layout are `tt_isa::arch::blackhole::dm`, which the host shares.
 
 use tt_firmware::{l1_read32, l1_write32, mailbox_word, noc, publish};
@@ -445,7 +445,7 @@ fn read_encoded(me: (u8, u8), e: [u32; 8]) -> Result<(), u32> {
     Ok(())
 }
 
-/// A run of host-encoded reads from the ring at `base`, at most `max` entries, stopping at the first
+/// A run of host-encoded reads from the buffer at `base`, at most `max` entries, stopping at the first
 /// entry that is not one: `(entries issued, error code or 0)`. [`read_encoded`] for each, as a loop of
 /// its own: the seed, the guard's tile word and the issue's state stay in registers for the run, one
 /// `CMD_CTRL` read-back fences the run ([`noc::ReadBatch`]), and no entry is copied through an array.
@@ -790,7 +790,7 @@ fn host_move(me: (u8, u8), write: bool, host_lo: u32, host_hi: u32, l1: u32, len
     }
 }
 
-/// Read list entry `i` of the ring.
+/// Read list entry `i` of the buffer.
 fn entry_at(at: u64) -> [u32; 8] {
     let mut w = [0u32; 8];
     for (k, word) in w.iter_mut().enumerate() {
@@ -811,7 +811,7 @@ fn run_list(me: (u8, u8), usable: u32, count: u32) -> Result<(), u32> {
     run_list_at(me, usable, 0, count)
 }
 
-/// [`run_list`] of the `count` entries from ring entry `first`.
+/// [`run_list`] of the `count` entries from buffer entry `first`.
 fn run_list_at(me: (u8, u8), usable: u32, first: u32, count: u32) -> Result<(), u32> {
     if count > dm::LIST_MAX || first + count > dm::LIST_MAX {
         return Err(dm::error::LENGTH);
@@ -900,7 +900,7 @@ fn finish_pair(sequence: u32, result: Result<(), u32>) -> Result<(), u32> {
     });
     if let Err(code) = result {
         tt_firmware::dataflow::abort_with(code);
-        // NC reads this packet's writer entries out of B's ring and may still
+        // NC reads this packet's writer entries out of B's buffer and may still
         // be writing GDDR: B's slot is not reported done under it. NC stops at
         // its next CB wait, which sees the abort. Bounded (about 60 ms),
         // since NC may be what hung; the host resets the tile after any

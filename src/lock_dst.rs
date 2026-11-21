@@ -11,7 +11,7 @@
 //! and [`Op::PackUnlock`] here.
 //!
 //! Placement is lazy, as in zyx's `tt_lock_dst`: the math cone opens at its
-//! first compute op, the packer replaces it at a store to a ring, and a cone
+//! first compute op, the packer replaces it at a store to a cb, and a cone
 //! that never packs emits no lock at all (a load into `Dst` that only the math
 //! thread reads needs no hand-off). Both close at a loop or section boundary,
 //! so every loop iteration takes and returns `Dst` once.
@@ -31,7 +31,7 @@ fn is_math(k: &Kernel, op: &Op) -> bool {
     match *op {
         // A `load` writes `Dst` on the unpack thread, and a bitcast emits no
         // instruction at all: neither starts a math section. The unpacker's
-        // page is already ordered by the ring hand-offs `sync_cbs` placed.
+        // page is already ordered by the cb hand-offs `sync_cbs` placed.
         Op::Cast { .. }
         | Op::Unary { .. }
         | Op::Binary { .. }
@@ -41,21 +41,23 @@ fn is_math(k: &Kernel, op: &Op) -> bool {
         | Op::Sum { .. }
         | Op::Max { .. } => true,
         Op::Store { buffer, .. } => matches!(*k.at(buffer), Op::Acc { .. }),
+        Op::FillCb { .. } => true,
         _ => false,
     }
 }
 
-/// Does `op` drain `Dst` to a ring page? That is the packer's work; the
+/// Does `op` drain `Dst` to a cb page? That is the packer's work; the
 /// reserve/push around it belong to the same cone.
 fn is_pack(k: &Kernel, op: &Op) -> bool {
     match *op {
         Op::Reserve { .. } | Op::Push { .. } => true,
         Op::Store { buffer, .. } => matches!(*k.at(buffer), Op::Cb { .. }),
+        Op::FillCb { .. } => true,
         _ => false,
     }
 }
 
-/// Insert the four locks into `k`, which must already have its ring hand-offs.
+/// Insert the four locks into `k`, which must already have its cb hand-offs.
 pub fn lock_dst(k: &mut Kernel) -> Result<(), ttStatus> {
     let mut in_compute = false;
     let mut state = State::Unlocked;
@@ -106,7 +108,7 @@ pub fn lock_dst(k: &mut Kernel) -> Result<(), ttStatus> {
                         State::Unlocked => {
                             // A cone that has done no compute is a straight
                             // unpack -> pack copy; its page is already ordered
-                            // by the ring hand-offs, so it takes no `Dst` lock.
+                            // by the cb hand-offs, so it takes no `Dst` lock.
                             if has_math {
                                 if let Some(start) = pending.take() {
                                     edits.push((start, Op::MathLock));

@@ -5,13 +5,13 @@
 //! three segments.
 //!
 //! A `load`/`store_to` against a parameter is staged through a fresh one-page
-//! L1 ring, with the copy that fills or drains it (`Op::CopyTo`), exactly as
+//! L1 cb, with the copy that fills or drains it (`Op::CopyTo`), exactly as
 //! zyx's `tt_add_movers` turns an access against a `Global` into a `Copy` into a
 //! circular buffer plus the register access.
 //!
 //! The same pass splits the one list into three segments — the reader's ops,
 //! the compute ops, the writer's — with `Op::EndReader`/`Op::EndCompute`. The
-//! ring hand-offs (`Op::Wait`/`Reserve`/`Push`/`Pop`) are not this pass's:
+//! cb hand-offs (`Op::Wait`/`Reserve`/`Push`/`Pop`) are not this pass's:
 //! [`crate::sync_cbs`] places them, on the assembled program, before lowering.
 //!
 //! The segments are *copies* of the program's loops, not a reordering: a copy
@@ -115,11 +115,11 @@ struct Copy {
     path: Vec<(OpId, OpId)>,
     /// The copy itself, with the offsets still naming the old program.
     op: Op,
-    /// Into a ring (the reader segment) or out of one (the writer segment).
+    /// Into a cb (the reader segment) or out of one (the writer segment).
     reader: bool,
 }
 
-/// The page a staging ring holds for a row a parameter access names.
+/// The page a staging cb holds for a row a parameter access names.
 ///
 /// A tile is its own page. A row that lands in `Dst` gets a page of its own —
 /// the value contiguous, sixteen datums to a face row. A row an `Src` reader
@@ -171,7 +171,7 @@ fn src_only(k: &Kernel, value: OpId) -> bool {
 }
 
 /// Stage every parameter access, split the list into the three segments, and
-/// insert the ring hand-offs.
+/// insert the cb hand-offs.
 pub fn add_movers(k: &Kernel) -> Result<Kernel, ttStatus> {
     let mut m = Mover {
         old: k,
@@ -181,7 +181,7 @@ pub fn add_movers(k: &Kernel) -> Result<Kernel, ttStatus> {
         compute: Vec::new(),
         copies: Vec::new(),
         prologue_of: BTreeMap::new(),
-        ring_of: BTreeMap::new(),
+        cb_of: BTreeMap::new(),
         staged_of: BTreeMap::new(),
         map: BTreeMap::new(),
         loops: Vec::new(),
@@ -193,7 +193,7 @@ pub fn add_movers(k: &Kernel) -> Result<Kernel, ttStatus> {
 
 struct Mover<'a> {
     old: &'a Kernel,
-    /// The parameters, variables, rings, shapes and literals, before any
+    /// The parameters, variables, cbs, shapes and literals, before any
     /// segment, each with the old id it was defined at.
     prologue: Vec<(OpId, Op)>,
     staged: usize,
@@ -205,11 +205,11 @@ struct Mover<'a> {
     copies: Vec<Copy>,
     /// Old prologue value to its new id.
     prologue_of: BTreeMap<OpId, OpId>,
-    /// Old ring value to its new id.
-    ring_of: BTreeMap<OpId, OpId>,
-    /// Old parameter, with the page layout its access names, to the ring it was
+    /// Old cb value to its new id.
+    cb_of: BTreeMap<OpId, OpId>,
+    /// Old parameter, with the page layout its access names, to the cb it was
     /// staged through. A parameter read both as a tile and as a row keeps one
-    /// ring per layout.
+    /// cb per layout.
     staged_of: BTreeMap<(OpId, [crate::ir::Dim; 2]), OpId>,
     /// Old induction to the new loop op being built, inside one segment.
     map: BTreeMap<OpId, OpId>,
@@ -307,14 +307,14 @@ impl Mover<'_> {
                     let src_layout =
                         self.old.info(offset).shape != RegShape::Scalar || src_only(self.old, id);
                     let page = page_of(shape, src_layout)?;
-                    let ring = self.stage(buffer, page)?;
+                    let cb = self.stage(buffer, page)?;
                     let zero = self.zero()?;
-                    // The copy moves the access's unit, which the ring page
+                    // The copy moves the access's unit, which the cb page
                     // holds in its own layout (`narrow_pair` places it).
                     self.copies.push(Copy {
                         path: self.loops.clone(),
                         op: Op::Copy {
-                            dst: ring,
+                            dst: cb,
                             src: buffer,
                             dst_offset: zero,
                             src_offset: offset,
@@ -326,7 +326,7 @@ impl Mover<'_> {
                     self.compute.push((
                         id,
                         Op::Load {
-                            buffer: ring,
+                            buffer: cb,
                             offset: zero,
                             shape,
                             into: None,
@@ -339,17 +339,17 @@ impl Mover<'_> {
                     offset,
                     shape,
                 } if self.old.info(buffer).kind == ValueKind::Param => {
-                    // The ring is written by the packer before the copy runs, so
+                    // The cb is written by the packer before the copy runs, so
                     // it holds the value contiguous whatever its consumer.
                     let page = page_of(shape, false)?;
-                    let ring = self.stage(buffer, page)?;
+                    let cb = self.stage(buffer, page)?;
                     let zero = self.zero()?;
                     // As on the load side: the copy moves the access's own unit.
                     self.copies.push(Copy {
                         path: self.loops.clone(),
                         op: Op::Copy {
                             dst: buffer,
-                            src: ring,
+                            src: cb,
                             dst_offset: offset,
                             src_offset: zero,
                             shape,
@@ -361,7 +361,7 @@ impl Mover<'_> {
                         id,
                         Op::Store {
                             src,
-                            buffer: ring,
+                            buffer: cb,
                             offset: zero,
                             shape,
                         },
@@ -373,11 +373,11 @@ impl Mover<'_> {
         Ok(())
     }
 
-    /// Define the staging ring of a parameter access, one page of the
+    /// Define the staging cb of a parameter access, one page of the
     /// parameter's datum in the layout the access names.
     fn stage(&mut self, param: OpId, page: [crate::ir::Dim; 2]) -> Result<OpId, ttStatus> {
-        if let Some(ring) = self.staged_of.get(&(param, page)).copied() {
-            return Ok(ring);
+        if let Some(cb) = self.staged_of.get(&(param, page)).copied() {
+            return Ok(cb);
         }
         let info = self.old.info(param);
         if info.shape != crate::ir::RegShape::Tile {
@@ -386,9 +386,9 @@ impl Mover<'_> {
         }
         let name = format!("stage{}", self.staged);
         self.staged += 1;
-        let ring = self.fresh()?;
+        let cb = self.fresh()?;
         self.prologue.push((
-            ring,
+            cb,
             Op::Cb {
                 dtype: info.dtype,
                 page,
@@ -397,9 +397,9 @@ impl Mover<'_> {
                 block: None,
             },
         ));
-        self.names.push((ring, name));
-        self.staged_of.insert((param, page), ring);
-        Ok(ring)
+        self.names.push((cb, name));
+        self.staged_of.insert((param, page), cb);
+        Ok(cb)
     }
 
     /// An id no old op has, for a value this pass creates.
@@ -442,7 +442,7 @@ impl Mover<'_> {
             let id = out.push(op);
             map.insert(old, id);
             if matches!(self.old.op(old), Some(Op::Cb { .. })) || self.is_staged(old) {
-                self.ring_of.insert(old, id);
+                self.cb_of.insert(old, id);
             }
             if let Some((_, name)) = self.names.iter().find(|(at, _)| *at == old) {
                 out.names.insert(id, name.clone());
@@ -481,7 +481,7 @@ impl Mover<'_> {
     /// in1 reads, the multicasts, `cb_push_back`, all in one `block` iteration).
     /// Reopening the k loop per nest would read every A block before any B
     /// block and publish them all after, which is neither that order nor a
-    /// hand-off the rings can hold.
+    /// hand-off the cbs can hold.
     ///
     /// A peeled prologue and a peeled epilogue share the empty path but the k
     /// loop sits between them, so the nesting is still closed around it: the
@@ -540,7 +540,7 @@ impl Mover<'_> {
                     span,
                     from,
                 } => {
-                    self.new_ring(src)?;
+                    self.new_cb(src)?;
                     let src = self.clone_value(into, src)?;
                     let pages = self.clone_value(into, pages)?;
                     let span = self.clone_span(into, span)?;
@@ -554,7 +554,7 @@ impl Mover<'_> {
                     continue;
                 }
                 Op::Roll { src, span, by } => {
-                    self.new_ring(src)?;
+                    self.new_cb(src)?;
                     let src = self.clone_value(into, src)?;
                     let span = self.clone_span(into, span)?;
                     let dx = self.clone_value(into, by[0])?;
@@ -581,8 +581,8 @@ impl Mover<'_> {
                     "mover: a copy group holds a non-copy op",
                 ));
             };
-            // The copy's ring must be one this pass placed.
-            self.new_ring(if copy.reader { dst } else { src })?;
+            // The copy's cb must be one this pass placed.
+            self.new_cb(if copy.reader { dst } else { src })?;
             let dst = self.clone_value(into, dst)?;
             let src = self.clone_value(into, src)?;
             let dst_offset = self.clone_value(into, dst_offset)?;
@@ -633,12 +633,12 @@ impl Mover<'_> {
     /// Whether `id` is a value this pass created (rather than one of the old
     /// program's).
     fn is_staged(&self, id: OpId) -> bool {
-        self.staged_of.values().any(|ring| *ring == id)
+        self.staged_of.values().any(|cb| *cb == id)
     }
 
-    /// The new id of a ring.
-    fn new_ring(&self, old: OpId) -> Result<OpId, ttStatus> {
-        self.ring_of
+    /// The new id of a cb.
+    fn new_cb(&self, old: OpId) -> Result<OpId, ttStatus> {
+        self.cb_of
             .get(&old)
             .copied()
             .ok_or(ttStatus::TT_ERROR_NOT_A_BUFFER)
@@ -651,7 +651,7 @@ impl Mover<'_> {
         if let Some(new) = self
             .prologue_of
             .get(&old)
-            .or_else(|| self.ring_of.get(&old))
+            .or_else(|| self.cb_of.get(&old))
             .or_else(|| self.map.get(&old))
             .copied()
         {

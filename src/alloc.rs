@@ -22,7 +22,7 @@ use crate::status::ttStatus;
 
 /// Writable lane registers (`SFPLOAD`/`SFPSTORE` address `L0..L7`).
 pub const LREGS: u8 = 8;
-/// Alignment every ring starts at: the NoC requires the two addresses of a
+/// Alignment every cb starts at: the NoC requires the two addresses of a
 /// request to be congruent, and every copy's L1 side is a page start.
 const ALIGN: u32 = 64;
 
@@ -944,8 +944,8 @@ fn rewrite_lregs(op: &mut MirOp, rename: &BTreeMap<LReg, LReg>) {
     });
 }
 
-/// Place every ring in L1, in id order, and the `LocalCBInterface` table after
-/// them. Every ring is `ALIGN`-aligned, so the two sides of a copy are
+/// Place every cb in L1, in id order, and the `LocalCBInterface` table after
+/// them. Every cb is `ALIGN`-aligned, so the two sides of a copy are
 /// congruent by construction.
 ///
 /// `data_base` is the first byte of this module's arena: the top of its kernel
@@ -1131,7 +1131,7 @@ copy 32,32 %out [0] = %bo [0]
         k.verify().expect("the program verifies");
         let k = crate::unfold::unfold(&k).expect("the unfold");
         let mut k = crate::mover::add_movers(&k).expect("the movers");
-        crate::sync_cbs::sync_cbs(&mut k).expect("the rings");
+        crate::sync_cbs::sync_cbs(&mut k).expect("the cbs");
         k.verify().expect("the moved program verifies");
         let mut m = k.lower().expect("the lowering");
         fuse_bodies(&mut m).expect("the fusion");
