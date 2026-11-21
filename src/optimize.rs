@@ -54,18 +54,14 @@ struct Edge {
     producer: Core,
     consumer: Core,
     kind: EdgeKind,
-    /// Which hand-off stream the edge carries: the innermost loop body its ends
-    /// run in, as an index into `levels` plus one, or 0 outside every body.
-    ///
-    /// A counting semaphore's tokens carry no identity, so the hand-offs it
-    /// counts must be interchangeable: the k-th take spends the k-th post of
-    /// one iteration, which only holds when one body paces both ends. Two
-    /// bodies run different numbers of times, so a take in one can outrun the
-    /// posts of the other -- the "consumer runs a whole section ahead" failure
-    /// the ranks below cannot express, because the ranks are per body. A slot
-    /// is not the key either: a section's hand-offs span whichever bodies write
-    /// and read it, and a semaphore per slot multiplies the edge count by the
-    /// register count against the Sync Unit's sixteen.
+    /// Which hand-off stream the edge carries. `reg_sync` keys edges by role
+    /// pair and kind alone, so this is always 0 and stays in the type for the
+    /// debug print: a counting semaphore's tokens carry no identity, and every
+    /// section of a body leaves through the same pair, so another body's
+    /// sections are the same hand-off continued — tt-lang coalesces them into
+    /// one cumulative acquire (`TTLCoalesceDFBAcquires.cpp:9-28`). Keying by
+    /// body was what multiplied a program's edges by its loop count and pushed
+    /// a fold-and-scale norm to ten against the seven the Sync Unit leaves.
     stream: u8,
 }
 
@@ -309,20 +305,9 @@ pub fn reg_sync(m: &mut MachineKernel) -> Result<(), ttStatus> {
             .max_by_key(|(start, _)| *start)
             .copied()
     };
-    // The stream a hand-off at `at` runs in: the innermost body around it, or
-    // the straight-line program when no body is. Two hand-offs may share a
-    // counting semaphore only when one body paces both, so this is the identity
-    // an edge is keyed by besides its role pair and kind.
-    let stream_of = |at: usize| -> u8 {
-        let Some(body) = scope(at) else {
-            return 0;
-        };
-        let index = levels
-            .iter()
-            .position(|level| *level == body)
-            .expect("reg_sync: a body is not in the level list it came from");
-        u8::try_from(index + 1).expect("reg_sync: more loop bodies than a stream key can name")
-    };
+    // Edges are keyed by role pair and kind alone: see `Edge::stream`. Every
+    // section of every body of one pair is the same counting hand-off.
+    let stream_of = |_at: usize| -> u8 { 0 };
     // A seam names the ordered edge it carries; the semaphore index is assigned
     // once all edges are known. A data seam counts its posts, because the
     // consumer's take count must match them (see below); a reuse or pacing seam
@@ -425,6 +410,14 @@ pub fn reg_sync(m: &mut MachineKernel) -> Result<(), ttStatus> {
     // the first of the group, and that is the one `take_at`/`post_at` keep.
     let mut paired: BTreeSet<(Edge, usize)> = BTreeSet::new();
     seams.retain(|(edge, _, take)| paired.insert((*edge, *take)));
+    // Edges are keyed by role pair and kind alone (see `Edge::stream`), which
+    // is metalium-rs's channel: a counting semaphore per pair whose credits are
+    // the sections in flight (`crates/tt-kernels/src/channel.rs:1-30`, and
+    // `DstPlan::HALF`'s `free = 2` at `tile_op/dst.rs:44-48`). Keying by loop
+    // body multiplied one program's edges by its body count and refused a
+    // fold-and-scale norm for want of semaphores the hardware does not need.
+    // The `Math`<->`Pack` seams stay until the `Dst` lock is proven to order
+    // every shape they cover (`lower.rs`'s `a_dst_write_after_a_post_waits_for_the_packer`).
     // A pacing semaphore starts with one token per hand-off the body performs.
     //
     // Every `take` of a body must be covered, not only the takes that precede
