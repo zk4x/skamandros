@@ -15,7 +15,7 @@
 //! lane-register pair per value, one cb per buffer, and no hardware limit.
 //! [`crate::alloc::alloc`] is the pass that brings those inside the limits.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 use crate::ir::{
     BOp, DType, Dim, Extent, Kernel, Op, OpId, RegShape, Span, UOp, ValueInfo, access_shape,
@@ -195,6 +195,10 @@ struct Plan {
     cb: BTreeMap<OpId, Cb>,
     /// The staging page of each value the FPU reads that is not a `load`.
     staged: BTreeMap<OpId, Cb>,
+    /// The page a scalar launch argument is splatted into for the datapath: a
+    /// mover reads the argument word and writes it, and the unpacker stages the
+    /// page in `Dst` for the lane path.
+    scalar_page: BTreeMap<OpId, Cb>,
     /// The byte offset of each parameter's launch-argument block, in program
     /// order. See [`crate::mover::arg_blocks`].
     arg_block: Vec<i32>,
@@ -217,10 +221,28 @@ fn prepare(k: &Kernel, data_base: u32) -> Result<(Plan, MachineKernel, Alloc), t
     let mut lreg: BTreeMap<OpId, (LReg, LReg)> = BTreeMap::new();
     // The one `Dst` region every `fill` writes, minted on the first one.
     let mut fill_reg: Option<Dst> = None;
+    // A scalar launch argument a datapath op reads (`%x = mul %tile %pos`)
+    // is not index arithmetic: no mover can hand a lane a value, so the
+    // compiler stages it in a page and in a `Dst` region of its own.
+    let mut scalar_operands: BTreeSet<OpId> = BTreeSet::new();
+    for (at, op) in k.ops() {
+        let Op::Binary { a, b, .. } = *op else {
+            continue;
+        };
+        if k.info(at).shape == RegShape::Scalar {
+            continue;
+        }
+        for v in [a, b] {
+            if k.info(v).shape == RegShape::Scalar && matches!(*k.at(v), Op::Variable { .. }) {
+                scalar_operands.insert(v);
+            }
+        }
+    }
     for (id, op) in k.ops() {
         let homes = matches!(
             *op,
             Op::Acc { .. }
+                | Op::Variable { .. }
                 | Op::Load { .. }
                 | Op::Cast { .. }
                 | Op::Unary { .. }
@@ -237,6 +259,7 @@ fn prepare(k: &Kernel, data_base: u32) -> Result<(Plan, MachineKernel, Alloc), t
         // `acc` is the exception: a `1,1` acc still folds in a whole `Dst` tile
         // region and is packed from it.
         if k.info(id).shape == RegShape::Scalar
+            && !scalar_operands.contains(&id)
             && !matches!(*op, Op::Acc { .. } | Op::FillCb { .. })
         {
             continue;
@@ -304,6 +327,7 @@ fn prepare(k: &Kernel, data_base: u32) -> Result<(Plan, MachineKernel, Alloc), t
     let mut plan = Plan {
         cb: BTreeMap::new(),
         staged: BTreeMap::new(),
+        scalar_page: BTreeMap::new(),
         arg_block: Vec::new(),
         expand: BTreeMap::new(),
     };
@@ -328,10 +352,26 @@ fn prepare(k: &Kernel, data_base: u32) -> Result<(Plan, MachineKernel, Alloc), t
             if plan.staged.contains_key(&value) || matches!(k.at(value), Op::Load { .. }) {
                 continue;
             }
+            // A scalar launch argument is not packed from `Dst`: the mover
+            // fills its page from the argument word (`lower_scalar_page`).
+            if scalar_operands.contains(&value) {
+                continue;
+            }
             let dtype = k.dtype(value);
             let cb = m.cbs.push(CbInfo::unplaced(dtype, [32, 32], 1));
             plan.staged.insert(value, cb);
         }
+    }
+    // A datapath scalar's page: the mover writes the argument word into every
+    // datum (the SFPU lane read takes a row; the FPU's `SrcB` broadcast reads
+    // face 0's first datum), and the unpacker stages it in `Dst` once.
+    for (id, _) in k.ops() {
+        if !scalar_operands.contains(&id) {
+            continue;
+        }
+        let dtype = k.dtype(id);
+        let cb = m.cbs.push(CbInfo::unplaced(dtype, [32, 32], 1));
+        plan.scalar_page.insert(id, cb);
     }
     // One site per `expand`, in program order: the words its leaders and
     // receivers share. Nothing is detected — a copy the program wrote local
@@ -555,9 +595,12 @@ fn lower_with(k: &Kernel, data_base: u32, target: Target) -> Result<MachineKerne
             _ => None,
         };
         match *op {
-            // A scalar parameter is one launch-argument word: the movers read
-            // it and the datapath never does.
-            Op::Variable { .. } => {}
+            // A scalar parameter is one launch-argument word. The movers read
+            // it; when the datapath also reads it, the reader publishes it in
+            // a page of its own and the unpacker stages that page.
+            Op::Variable { .. } => {
+                lower_scalar_page(&mut m, &plan, &param, alloc, value, mover)?;
+            }
             Op::Const { .. }
             | Op::Param { .. }
             | Op::Cb { .. }
@@ -1302,9 +1345,15 @@ fn lower_with(k: &Kernel, data_base: u32, target: Target) -> Result<MachineKerne
                 // (an index expression) still has no lane and is refused.
                 let ca = scalar_const(k, a);
                 let cb = scalar_const(k, b);
+                // A scalar launch argument has no immediate: it is a page the
+                // reader filled, staged in `Dst`, so it takes the lane path
+                // like any other scalar operand -- every row reads the same
+                // `Dst` datum, which is the broadcast.
+                let ra = plan.scalar_page.contains_key(&a);
+                let rb = plan.scalar_page.contains_key(&b);
                 if left.shape != right.shape
-                    && !(left.shape == RegShape::Scalar && ca.is_some())
-                    && !(right.shape == RegShape::Scalar && cb.is_some())
+                    && !(left.shape == RegShape::Scalar && (ca.is_some() || ra))
+                    && !(right.shape == RegShape::Scalar && (cb.is_some() || rb))
                 {
                     // A broadcast is an FPU op, and the FPU's `Src` path takes
                     // `f32` and `bf16` only. Anything else (`i32`, `bool`) needs
@@ -1385,6 +1434,10 @@ fn lower_with(k: &Kernel, data_base: u32, target: Target) -> Result<MachineKerne
                                 | BOp::BitShiftLeft
                                 | BOp::BitShiftRight
                                 | BOp::Mod
+                                // `SFPMUL` is a float multiply; an `i32` product
+                                // is `mul_int32`'s 24-bit decomposition
+                                // (`ckernel_sfpu_mul_int32.h`), spelled below.
+                                | BOp::Mul
                                 | BOp::Cmplt
                                 | BOp::Cmpgt
                                 | BOp::Cmpge
@@ -1472,6 +1525,66 @@ fn lower_with(k: &Kernel, data_base: u32, target: Target) -> Result<MachineKerne
                             Core::Math,
                             MirOp::Sfpstore {
                                 lreg: LReg(3),
+                                reg: out,
+                                at: row,
+                                dtype: out_dtype,
+                            },
+                        );
+                    }
+                    continue;
+                }
+                // `i32` multiply: tt-metal's `mul_int32`
+                // (`ckernel_sfpu_mul_int32.h`, the `DISABLE_SFPLOADMACRO`
+                // arm), whose comment gives the decomposition: the low and
+                // high 23-bit products plus the two cross terms with the
+                // operands' `>> 23`, assembled at bit 23.
+                if op == BOp::Mul && left.dtype == crate::ir::DType::I32 {
+                    for &row in &rows {
+                        match ca {
+                            Some(bits) => m.push(
+                                Core::Math,
+                                MirOp::LaneConst {
+                                    lreg: LReg(0),
+                                    bits,
+                                },
+                            ),
+                            None => m.push(
+                                Core::Math,
+                                MirOp::Sfpload {
+                                    lreg: LReg(0),
+                                    reg: dst_reg(alloc, owner(k, a))?,
+                                    at: row,
+                                    dtype,
+                                },
+                            ),
+                        }
+                        match cb {
+                            Some(bits) => m.push(
+                                Core::Math,
+                                MirOp::LaneConst {
+                                    lreg: LReg(2),
+                                    bits,
+                                },
+                            ),
+                            None => m.push(
+                                Core::Math,
+                                MirOp::Sfpload {
+                                    lreg: LReg(2),
+                                    reg: dst_reg(alloc, owner(k, b))?,
+                                    at: row,
+                                    dtype,
+                                },
+                            ),
+                        }
+                        let mut body = Vec::new();
+                        mul_int_body(&mut body);
+                        for op in body {
+                            m.push(Core::Math, op);
+                        }
+                        m.push(
+                            Core::Math,
+                            MirOp::Sfpstore {
+                                lreg: LReg(4),
                                 reg: out,
                                 at: row,
                                 dtype: out_dtype,
@@ -3341,6 +3454,12 @@ fn fpu_page(
         )?;
         return Ok((cb, false, offset, extra));
     }
+    // A scalar launch argument is the mover's page: the unpacker has already
+    // staged it in `Dst`, and an FPU broadcast reads the page's first datum.
+    // It is not packed from a `Dst` value, so it is not `staged`.
+    if let Some(cb) = plan.scalar_page.get(&id).copied() {
+        return Ok((cb, false, 0, None));
+    }
     // Not a `load`: the value lives in `Dst` and the `Src` path reads L1, so
     // the compiler packs it into a page it owns. The verifier admits only
     // f32/bf16 operands, which is also what a staging `Pack` takes.
@@ -4188,6 +4307,104 @@ fn stage(
         },
     );
     m.push(Core::Pack, MirOp::CbPush { cb, n: 1 });
+    Ok(())
+}
+
+/// A scalar launch argument into the datapath.
+///
+/// tt-metal's reader turns an argument into a scalar page
+/// (`models/experimental/chronos_forecast/ops/rotary_embedding/kernels/
+/// reader_rotary_embedding.cpp`: `cb_scalar.reserve_back(1); ... = scalar_value;
+/// cb_scalar.push_back(1)`) and its compute reads such a page as the scalar
+/// operand of a tile op (`mul_tiles_bcast_scalar`,
+/// `.../compute_rotary_embedding.cpp`). The movers are the only roles that can
+/// read an argument word, so the reader loads it and stores it into every datum
+/// of a page it publishes; the unpacker then stages that page in the scalar's
+/// `Dst`, so every row of the lane path reads the same value -- the broadcast.
+///
+/// The page is published once and never popped: the argument cannot change
+/// during a launch, and a use inside a loop would otherwise need one page per
+/// trip.
+fn lower_scalar_page(
+    m: &mut MachineKernel,
+    plan: &Plan,
+    param: &BTreeMap<OpId, u32>,
+    alloc: &Alloc,
+    value: OpId,
+    mover: Option<Core>,
+) -> Result<(), ttStatus> {
+    let Some(cb) = plan.scalar_page.get(&value).copied() else {
+        return Ok(());
+    };
+    if mover != Some(Core::Reader) {
+        return Err(crate::status::internal_bug(
+            "lower: a scalar page outside the reader segment",
+        ));
+    }
+    let info = m.cbs[cb];
+    // The argument is one 32-bit word. A 16-bit datum would need the word
+    // split into the page's two halves, which is not written.
+    if info.dtype.bytes() != 4 {
+        let _ = info.dtype;
+        return Err(ttStatus::TT_TODO_SCALAR_PARAMETER);
+    }
+    let index = *param
+        .get(&value)
+        .ok_or(ttStatus::TT_TODO_SCALAR_PARAMETER)?;
+    let arg = *plan
+        .arg_block
+        .get(index as usize)
+        .ok_or(ttStatus::TT_TODO_SCALAR_PARAMETER)?;
+    m.push(Core::Reader, MirOp::CbReserve { cb, n: 1 });
+    let mut pool = Pool::new(&MOVER_POOL);
+    let word = pool.take()?;
+    let ptr = pool.take()?;
+    let step = pool.take()?;
+    m.push(Core::Reader, MirOp::LoadArg { reg: word, arg });
+    m.push(
+        Core::Reader,
+        MirOp::Li {
+            reg: ptr,
+            value: info.base,
+        },
+    );
+    m.push(
+        Core::Reader,
+        MirOp::Li {
+            reg: step,
+            value: 4,
+        },
+    );
+    m.push(
+        Core::Reader,
+        MirOp::Loop {
+            count: info.page_bytes / 4,
+        },
+    );
+    m.push(
+        Core::Reader,
+        MirOp::Sw {
+            value: word,
+            base: ptr,
+            at: 0,
+        },
+    );
+    m.push(
+        Core::Reader,
+        MirOp::IArith {
+            op: IOp::Add,
+            d: ptr,
+            a: ptr,
+            b: step,
+        },
+    );
+    m.push(Core::Reader, MirOp::EndLoop);
+    m.push(Core::Reader, MirOp::CbPush { cb, n: 1 });
+    // One wait, at the start of the compute program: the page never changes,
+    // so every later use reads it without another hand-off.
+    let reg = dst_reg(alloc, value)?;
+    m.push(Core::Unpack, MirOp::CbWait { cb, n: 1 });
+    unpack_tile(m, cb, info.dtype, TILE_DATUMS, 0, None, reg);
     Ok(())
 }
 
@@ -5697,6 +5914,105 @@ fn sin_cos_body(
 ///
 /// The body is `compute_unsigned_remainder_int32` of
 /// `ckernel_sfpu_binary_remainder.h` with the sign fix of
+/// `i32 * i32` in lanes 0 and 2, result in lane 4, lanes 1 and 3..7 scratch.
+///
+/// tt-metal's `mul_int32` (`ckernel_sfpu_mul_int32.h`, the
+/// `DISABLE_SFPLOADMACRO` arm). Its sequence is:
+///
+/// ```text
+/// a1 = a >> 23; b1 = b >> 23
+/// lo = mul24_lo(a, b); hi = mul24_hi(a, b)
+/// cross0 = mul24_lo(a1, b); cross1 = mul24_lo(a, b1)
+/// hi += cross0; hi += cross1; hi <<= 23; lo += hi
+/// ```
+///
+/// The shift amount is a lane here because this IR's `SFPSHFT` carries it in
+/// `VC`; tt-metal uses the same instruction's immediate-argument form.
+fn mul_int_body(role: &mut Vec<MirOp>) {
+    const SHFT_ARITHMETIC: u32 = 2;
+    const IADD_CC_NONE: u32 = 4;
+    let a = LReg(0);
+    let amount = LReg(1);
+    let b = LReg(2);
+    let cross1 = LReg(3);
+    let lo = LReg(4);
+    let hi = LReg(5);
+    let b_shifted = LReg(6);
+    let cross0 = LReg(7);
+    role.push(MirOp::LaneConst {
+        lreg: amount,
+        bits: (-23i32) as u32,
+    });
+    role.push(MirOp::SfpShft {
+        mod1: SHFT_ARITHMETIC,
+        amount,
+        a,
+        d: cross1,
+    });
+    role.push(MirOp::SfpShft {
+        mod1: SHFT_ARITHMETIC,
+        amount,
+        a: b,
+        d: b_shifted,
+    });
+    role.push(MirOp::SfpMul24 {
+        upper: false,
+        a,
+        b,
+        d: lo,
+    });
+    role.push(MirOp::SfpMul24 {
+        upper: true,
+        a,
+        b,
+        d: hi,
+    });
+    role.push(MirOp::SfpMul24 {
+        upper: false,
+        a: cross1,
+        b,
+        d: cross0,
+    });
+    role.push(MirOp::SfpMul24 {
+        upper: false,
+        a,
+        b: b_shifted,
+        d: cross1,
+    });
+    // `SFPIADD` adds into its destination (tt-metal's `SFPIADD(0, L6, L5,
+    // CC_NONE)`); the lane form is used rather than `BinarySfp`'s `IAdd`
+    // because that one moves `b` into `d` first, which would destroy `a` when
+    // `d` names it.
+    role.push(MirOp::SfpIadd {
+        imm: 0,
+        a: cross0,
+        d: hi,
+        mod1: IADD_CC_NONE,
+    });
+    role.push(MirOp::SfpIadd {
+        imm: 0,
+        a: cross1,
+        d: hi,
+        mod1: IADD_CC_NONE,
+    });
+    role.push(MirOp::LaneConst {
+        lreg: b_shifted,
+        bits: 23,
+    });
+    role.push(MirOp::SfpShft {
+        mod1: SHFT_ARITHMETIC,
+        amount: b_shifted,
+        a: hi,
+        d: hi,
+    });
+    role.push(MirOp::SfpIadd {
+        imm: 0,
+        a: hi,
+        d: lo,
+        mod1: IADD_CC_NONE,
+    });
+}
+
 /// `ckernel_sfpu_binary_fmod.h`. Both operands are taken to magnitudes in two's
 /// complement and widened to FP32; the divisor is reciprocated with one Newton
 /// step, the quotient's mantissa is multiplied back out as a 23-bit integer, and

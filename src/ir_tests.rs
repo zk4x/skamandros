@@ -801,6 +801,34 @@ grid 1,1
     }
 }
 
+/// A scalar launch argument the datapath reads is not index arithmetic: the
+/// reader loads the argument word into a page it publishes, and the unpacker
+/// stages that page in `Dst` for the lane op's `SFPLOAD`.
+#[test]
+fn a_runtime_scalar_reaches_the_datapath() {
+    const SCALED: &str = "\
+%pos = param i32 0
+%in = param i32 1024
+%out = param i32 1024
+%bi = buffer i32 32,32
+%bo = buffer i32 32,32
+copy 32,32 %bi [0] = %in [0]
+load 32,32 %x = %bi [0]
+%y = mul %x %pos
+store 32,32 %bo [0] = %y
+copy 32,32 %out [0] = %bo [0]
+grid 1,1
+";
+    let k = Kernel::parse(SCALED).expect("the scalar operand parses");
+    k.verify().expect("the scalar operand verifies");
+    let m = compile::compile(&k).expect("a scalar launch argument is lowered");
+    assert!(!m.reader.is_empty(), "the reader stages the scalar page");
+    assert!(
+        m.cores.iter().all(|core| !core.is_empty()),
+        "the compute programs stage and read the scalar"
+    );
+}
+
 /// `grid.x`/`grid.y` name this core's logical coordinate, and a grid extent may
 /// be a launch-bound scalar.
 #[test]

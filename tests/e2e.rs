@@ -1174,6 +1174,110 @@ copy 32,32 %out [0] = %bo [0]
     }
 }
 
+/// A launch-time scalar reaches the datapath: the same compiled text, launched
+/// with two different positions, multiplies a tile of ones by each, so every
+/// lane of the result carries that launch's value.
+///
+/// This is the property rope needs: `pos` is a launch argument and the kernel is
+/// compiled once.
+#[test]
+fn a_runtime_scalar_reaches_every_lane() {
+    const SCALED: &str = "\
+grid 1,1
+%pos = param i32 0
+%in = param i32 1024
+%out = param i32 1024
+%bi = buffer i32 32,32
+%bo = buffer i32 32,32
+copy 32,32 %bi [0] = %in [0]
+load 32,32 %x = %bi [0]
+%y = mul %x %pos
+store 32,32 %bo [0] = %y
+copy 32,32 %out [0] = %bo [0]
+";
+
+    let _device = device();
+    let lib = library();
+    let compile: Symbol<Compile> = unsafe { lib.get(b"ttCompile\0") }.expect("ttCompile");
+    let unload: Symbol<ModuleUnload> =
+        unsafe { lib.get(b"ttModuleUnload\0") }.expect("ttModuleUnload");
+    let free: Symbol<Free> = unsafe { lib.get(b"ttFree\0") }.expect("ttFree");
+    let init: Symbol<Init> = unsafe { lib.get(b"ttInit\0") }.expect("ttInit");
+    let alloc: Symbol<MemAlloc> = unsafe { lib.get(b"ttMemAlloc\0") }.expect("ttMemAlloc");
+    let h2d: Symbol<MemcpyH2D> = unsafe { lib.get(b"ttMemcpyH2D\0") }.expect("ttMemcpyH2D");
+    let d2h: Symbol<MemcpyD2H> = unsafe { lib.get(b"ttMemcpyD2H\0") }.expect("ttMemcpyD2H");
+    let launch: Symbol<Launch> = unsafe { lib.get(b"ttLaunch\0") }.expect("ttLaunch");
+
+    let mut err: *mut c_char = std::ptr::null_mut();
+    assert_eq!(
+        unsafe { init(&mut err) },
+        TT_OK,
+        "ttInit: {}",
+        take_error(&free, err)
+    );
+
+    let mut input = 0u64;
+    let mut output = 0u64;
+    assert_eq!(
+        unsafe { alloc(4096, 4096, &mut input, &mut err) },
+        TT_OK,
+        "input: {}",
+        take_error(&free, err)
+    );
+    assert_eq!(
+        unsafe { alloc(4096, 4096, &mut output, &mut err) },
+        TT_OK,
+        "output: {}",
+        take_error(&free, err)
+    );
+    let ones: Vec<u8> = (0..1024).flat_map(|_| 1i32.to_le_bytes()).collect();
+    assert_eq!(
+        unsafe { h2d(input, ones.as_ptr(), ones.len(), &mut err) },
+        TT_OK,
+        "upload: {}",
+        take_error(&free, err)
+    );
+
+    let mut module: *mut c_void = std::ptr::null_mut();
+    let code = unsafe { compile(SCALED.as_ptr().cast(), SCALED.len(), &mut module, &mut err) };
+    assert_eq!(code, TT_OK, "compile: {}", take_error(&free, err));
+
+    // One compile, two launches: the scalar page is filled from the launch's
+    // argument word each time.
+    for pos in [3i32, 5i32] {
+        let params = [pos as u64, input, output];
+        let code = unsafe { launch(module, params.as_ptr(), params.len(), &mut err) };
+        assert_eq!(
+            code,
+            TT_OK,
+            "ttLaunch(pos={pos}): {}",
+            take_error(&free, err)
+        );
+        let mut back = vec![0u8; 4096];
+        assert_eq!(
+            unsafe { d2h(back.as_mut_ptr(), output, back.len(), &mut err) },
+            TT_OK,
+            "download: {}",
+            take_error(&free, err)
+        );
+        let got: Vec<i32> = back
+            .chunks_exact(4)
+            .map(|c| i32::from_le_bytes(c.try_into().unwrap()))
+            .collect();
+        assert_eq!(got.len(), 1024);
+        for (lane, value) in got.iter().enumerate() {
+            assert_eq!(*value, pos, "pos={pos}: lane {lane} is {value}");
+        }
+    }
+
+    assert_eq!(
+        unsafe { unload(module, &mut err) },
+        TT_OK,
+        "unload: {}",
+        take_error(&free, err)
+    );
+}
+
 /// Comparisons produce a `bool` in `Dst`, `sel` consumes one, and `max` goes
 /// through the same lane flags. All four run through the C ABI.
 #[test]
