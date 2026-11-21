@@ -1943,6 +1943,14 @@ fn lower_with(k: &Kernel, data_base: u32, target: Target) -> Result<MachineKerne
                 // this nest with its `kt` a C variable over `in0_block_w`.
                 let units_a = page_bytes_a / 16;
                 let units_b = (b_n * page_bytes_b) / 16;
+                // `a_k == 1` finishes each tile inside the branch below; the
+                // loop form finishes once after its K loop. Both release the
+                // staged operands' pages, so exactly one of the two may run:
+                // `matmul_finish` pops once per staged operand, and a tile that
+                // finished in the branch has already popped (`lower.rs`, the
+                // one-push-two-pops that left `%v` outside its hand-off in the
+                // Q4_0 GEMV).
+                let mut finish_after_loops = false;
                 for i in 0..m_tiles {
                     for j in 0..n_tiles {
                         let acc_reg = acc_regs[usize::from((i * n_tiles + j) as u16)];
@@ -1967,6 +1975,7 @@ fn lower_with(k: &Kernel, data_base: u32, target: Target) -> Result<MachineKerne
                         }
                         let pa = i * a_k * page_bytes_a;
                         let pb = j * page_bytes_b;
+                        finish_after_loops = true;
                         let (reg_a, reg_b, reg_step) =
                             (scratch.take()?, scratch.take()?, scratch.take()?);
                         m.push(
@@ -2054,7 +2063,9 @@ fn lower_with(k: &Kernel, data_base: u32, target: Target) -> Result<MachineKerne
                         scratch.give(reg_a);
                     }
                 }
-                matmul_finish(&mut m, cb_a, stage_a, cb_b, stage_b);
+                if finish_after_loops {
+                    matmul_finish(&mut m, cb_a, stage_a, cb_b, stage_b);
+                }
             }
             // `sum col`/`max col`: `GAPOOL`/`GMPOOL` fold each 16x16 face over
             // its rows into the destination row, one value per column, and the
