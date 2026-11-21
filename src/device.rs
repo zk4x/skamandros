@@ -1791,6 +1791,11 @@ impl Device {
     /// the high word, `dataflow_api_addrgen.h:516-533`). The reader and the
     /// writer use opposite NoCs, and the endpoints differ between them.
     ///
+    /// Bytes in one DRAM channel of this chip.
+    pub fn dram_channel_bytes(&self) -> Result<u64, ttStatus> {
+        Ok(self.dram()?.channel_bytes())
+    }
+
     /// Blackhole's two-NoC endpoint word; Quasar's addresses carry the
     /// coordinate at bit 36 (`tt_isa::arch::quasar::noc`) and no launch builds
     /// one yet, so a Quasar address is refused rather than packed the wrong way.
@@ -1965,6 +1970,17 @@ impl Device {
         self.staged.retain(|&(x, y, address), words| {
             let end = address + 4 * words.len() as u64;
             (x, y) != (tile.x(), tile.y()) || end <= at || at + len <= address
+        });
+        // A placed program is not only at risk from a write to its own words:
+        // the programs are packed by their actual lengths (`Slots::new`), so a
+        // *shorter* math program in the next module moves the pack slot down and
+        // overwrites the previous module's pack image from below. Keeping that
+        // module's `(address, len, hash)` entry would then skip the rewrite and
+        // the pack hart would run the other program's tail. Every overlapping
+        // write drops the entry, exactly as it does for the word cache.
+        self.placed.retain(|&(t, address, words, _)| {
+            let end = u64::from(address) + 4 * words;
+            t.x() != tile.x() || t.y() != tile.y() || end <= at || at + len <= u64::from(address)
         });
     }
 

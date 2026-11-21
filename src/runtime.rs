@@ -70,7 +70,7 @@ fn groups_at(module: &Module) -> u32 {
 /// The stub sits exactly at `MEM_DM_FIRMWARE_BASE`
 /// (`tt_isa::arch::quasar::l1::DM_FIRMWARE`), which is where a released mover
 /// fetches and is already reserved for mover code. The images are placed at the
-/// top of the 4 MiB L1, above every region the launch uses: the CB rings are
+/// top of the 4 MiB L1, above every region the launch uses: the CBs are
 /// laid out in the data arena ([`crate::alloc::plan_cbs`], `0x2_0000` up to
 /// Blackhole's `mailbox::MAILBOX_BASE`) and the program cache and argument
 /// blocks follow it, all below `0x1_8000_0`. One [`QUASAR_IMAGE_STRIDE`] per
@@ -82,7 +82,7 @@ const QUASAR_STUB: u32 = 0xF000;
 /// A semaphore nobody has seeded has a maximum of zero, so the two consumers
 /// cannot wait on one; the launch stages this word cleared, and the flag is what
 /// makes the seed visible before either consumer takes a semaphore. It sits
-/// above every region a launch stages (the rings, the program cache, the
+/// above every region a launch stages (the CBs, the program cache, the
 /// argument blocks, all below `0x1_8000_0`) and below the movers' images.
 pub const QUASAR_READY_AT: u32 = 0x10_0000;
 const QUASAR_IMAGE_BASE: u32 = 0x3C_0000;
@@ -101,7 +101,7 @@ const QUASAR_PACK_TRISC: u8 = 2;
 /// tt-metal puts a TRISC's firmware at `MEM_TRISC0_FIRMWARE_BASE` with a 5 KiB
 /// stride (`dev_mem_map.h:114-117`), but that is the *firmware* slot and an
 /// unfolded kernel's program does not fit in it: a launch stages its own image,
-/// so it takes its own slots, above the rings and argument blocks (all below
+/// so it takes its own slots, above the CBs and argument blocks (all below
 /// `0x1_8000_0`) and below the movers' images at `0x3C_0000`.
 const QUASAR_COMPUTE_BASE: u32 = 0x20_0000;
 /// 32 KiB per hart: an unfolded lane kernel's program is a few thousand words
@@ -423,7 +423,7 @@ const DESC_BLOCKS: u32 = 9;
 const DESC_FIELDS: u32 = 16;
 /// The CB interface template's first word in the same block.
 const DESC_IFACE_AT: u32 = 16;
-/// Words the template may hold (sixteen rings of eight words).
+/// Words the template may hold (sixteen CBs of eight words).
 const DESC_IFACE_CAPACITY: u32 = 128;
 /// Words an argument block may hold for the dispatcher path.
 const DESC_SCRATCH_CAPACITY: u32 = 64;
@@ -697,7 +697,11 @@ fn args_for(
         ];
         for (index, kind) in module.params.iter().enumerate() {
             let word = params[index];
-            let channel_bytes = tt_isa::arch::blackhole::dram::CHANNEL_BYTES;
+            // The channel size is the open chip's, not Blackhole's: a Quasar
+            // channel is 1 GiB (`tt_isa::arch::quasar::dram::CHANNEL_BYTES`,
+            // `quasar_32_arch.yaml`'s `dram_view_size`), and using Blackhole's
+            // 4 GiB stride here names channel 3 of a two-channel part.
+            let channel_bytes = device.dram_channel_bytes()?;
             let crate::compile::ParamKind::Tensor { .. } = *kind else {
                 args.push(word as u32);
                 args.push(0);
@@ -828,13 +832,13 @@ fn launch_steps(
 
     // The CB interface is host state: tt-metal's
     // `setup_local_cb_read_write_interfaces` writes each `LocalCBInterface`
-    // before the roles start, and every mover and compute role reads its ring
+    // before the roles start, and every mover and compute role reads its CB
     // pointers from there. Bytes, not tt-metal's 16-byte units (`riscv::cb`).
     // The words are identical on every tile, and each tile's B installs them
     // from its own copy before it starts the roles (`firmware/src/dispatch.rs`,
     // tt-metal's worker firmware does the same): a launch carries the template
     // once per module instead of the table per tile per launch, because a role
-    // advances the ring pointers in it.
+    // advances the CB pointers in it.
     let interface = &module.iface_words;
     let args_words = module.args_words as usize;
     if 4 * args_words as u64 > u64::from(crate::device::ARGS_BLOCK) {
@@ -897,7 +901,7 @@ fn launch_steps(
     // because its dispatch core is a full-time ring processor and cannot also
     // compute.
     let dispatcher = tiles[0].1;
-    // The installation is only reusable while the programs, the rings, the
+    // The installation is only reusable while the programs, the CBs, the
     // parameters and the resolved grid are all the same.
     let fingerprint = module.hash.rotate_left(17) ^ (u64::from(grid[1]) << 32) ^ u64::from(grid[0]);
     let dispatchable =
