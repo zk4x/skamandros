@@ -1061,7 +1061,7 @@ pub fn verify(m: &MachineKernel) -> Result<(), ttStatus> {
                 MirOp::Loop { count } => {
                     let _ = count;
                     depth += 1;
-                    if depth > 5 {
+                    if depth > crate::lower::COMPUTE_PAIRS.len() {
                         let _ = (name, at, depth);
                         return Err(ttStatus::TT_TODO_LOOP_DEPTH);
                     }
@@ -1069,7 +1069,7 @@ pub fn verify(m: &MachineKernel) -> Result<(), ttStatus> {
                 MirOp::LoopReg { reg } => {
                     let _ = reg;
                     depth += 1;
-                    if depth > 5 {
+                    if depth > crate::lower::COMPUTE_PAIRS.len() {
                         let _ = (name, at, depth);
                         return Err(ttStatus::TT_TODO_LOOP_DEPTH);
                     }

@@ -53,12 +53,14 @@ pub const FACE_DATUMS: u32 = TILE_DATUMS / 4;
 /// The compute roles' loop counters, innermost last: the out-block walk, the
 /// k-block, the output subblock and `inner_dim`, as tt-metal's matmul body
 /// nests them (`bmm_large_block_zm_fused_bias_activation_metal2.cpp:383-420`).
-pub(crate) const COMPUTE_PAIRS: [(u8, u8); 5] = [
+pub(crate) const COMPUTE_PAIRS: [(u8, u8); 7] = [
     (reg::T4, reg::T5),
     (reg::A7, reg::A1),
     (reg::S0, reg::S1),
     (reg::S2, reg::S3),
     (reg::S4, reg::S5),
+    (reg::S6, reg::S7),
+    (reg::S8, reg::S9),
 ];
 /// The movers' loop counters, innermost last. tt-metal's reader nests the
 /// out-block walk, the k-block, the operand row and the operand column
@@ -74,12 +76,14 @@ pub(crate) const MOVER_PAIRS: [(u8, u8); 5] = [
 ];
 
 /// The index registers `eval` reads an induction value from, by depth.
-const COMPUTE_INDEX: [u8; 5] = [
+const COMPUTE_INDEX: [u8; 7] = [
     COMPUTE_PAIRS[0].0,
     COMPUTE_PAIRS[1].0,
     COMPUTE_PAIRS[2].0,
     COMPUTE_PAIRS[3].0,
     COMPUTE_PAIRS[4].0,
+    COMPUTE_PAIRS[5].0,
+    COMPUTE_PAIRS[6].0,
 ];
 const MOVER_INDEX: [u8; 5] = [
     MOVER_PAIRS[0].0,
@@ -588,8 +592,9 @@ fn lower_with(k: &Kernel, data_base: u32, target: Target) -> Result<MachineKerne
                     loops.push(value);
                     continue;
                 }
-                // Two levels is what the compute roles have counter pairs for;
-                // a third would need another pair, which is not reserved.
+                // The compute roles' counter pairs, one level each. A program's
+                // own loop nest and a block tile loop inside it share them; the
+                // table has seven and every role's encoder reads the same one.
                 let (_, limit) = *COMPUTE_PAIRS
                     .get(depth)
                     .ok_or(ttStatus::TT_TODO_LOOP_DEPTH)?;
@@ -1812,32 +1817,126 @@ fn lower_with(k: &Kernel, data_base: u32, target: Target) -> Result<MachineKerne
                 }
                 let page_bytes_a = cb_page_bytes(&m, cb_a)?;
                 let page_bytes_b = cb_page_bytes(&m, cb_b)?;
+                // A block's pages are its tiles, row-major: `a`'s row is `a_k`
+                // tiles wide and `b`'s `b_n`. The K walk is one loop: the tile
+                // is the loop body and the page indices are two registers the
+                // body advances, so the image carries one tile per `(i, j)` and
+                // not one per `(i, j, k)`. tt-metal's own compute kernel walks
+                // this nest with its `kt` a C variable over `in0_block_w`.
+                let units_a = page_bytes_a / 16;
+                let units_b = (b_n * page_bytes_b) / 16;
                 for i in 0..m_tiles {
                     for j in 0..n_tiles {
-                        for kk in 0..a_k {
-                            // A block's pages are its tiles, row-major: `a`'s
-                            // row is `a_k` tiles wide and `b`'s `b_n`.
-                            let (pa, ea) =
-                                tile_page(page_a, extra_a, i * a_k + kk, page_bytes_a);
-                            let (pb, eb) =
-                                tile_page(page_b, extra_b, kk * b_n + j, page_bytes_b);
+                        let acc_reg = acc_regs[usize::from((i * n_tiles + j) as u16)];
+                        if a_k == 1 {
+                            let (pb, eb) = tile_page(page_b, extra_b, j, page_bytes_b);
                             matmul_tile(
                                 &mut m,
                                 cb_a,
                                 stage_a,
-                                pa,
-                                ea,
+                                page_a,
+                                extra_a,
                                 cb_b,
                                 stage_b,
                                 pb,
                                 eb,
-                                acc_regs[usize::from((i * n_tiles + j) as u16)],
+                                acc_reg,
                                 dt_a,
                                 dt_b,
+                                true,
                             )?;
+                            continue;
                         }
+                        let pa = i * a_k * page_bytes_a;
+                        let pb = j * page_bytes_b;
+                        let (reg_a, reg_b, reg_step) =
+                            (scratch.take()?, scratch.take()?, scratch.take()?);
+                        m.push(
+                            Core::Unpack,
+                            MirOp::Li {
+                                reg: reg_a,
+                                value: (pa / 16) as u32,
+                            },
+                        );
+                        m.push(
+                            Core::Unpack,
+                            MirOp::Li {
+                                reg: reg_b,
+                                value: (pb / 16) as u32,
+                            },
+                        );
+                        for (reg, base) in [(reg_a, extra_a), (reg_b, extra_b)] {
+                            if let Some(base) = base {
+                                m.push(
+                                    Core::Unpack,
+                                    MirOp::IArith {
+                                        op: IOp::Add,
+                                        d: reg,
+                                        a: reg,
+                                        b: base,
+                                    },
+                                );
+                            }
+                        }
+                        for role in [Core::Unpack, Core::Math, Core::Pack] {
+                            m.push(role, MirOp::Loop { count: a_k });
+                        }
+                        matmul_tile(
+                            &mut m,
+                            cb_a,
+                            stage_a,
+                            0,
+                            Some(reg_a),
+                            cb_b,
+                            stage_b,
+                            0,
+                            Some(reg_b),
+                            acc_reg,
+                            dt_a,
+                            dt_b,
+                            false,
+                        )?;
+                        m.push(
+                            Core::Unpack,
+                            MirOp::Li {
+                                reg: reg_step,
+                                value: units_a,
+                            },
+                        );
+                        m.push(
+                            Core::Unpack,
+                            MirOp::IArith {
+                                op: IOp::Add,
+                                d: reg_a,
+                                a: reg_a,
+                                b: reg_step,
+                            },
+                        );
+                        m.push(
+                            Core::Unpack,
+                            MirOp::Li {
+                                reg: reg_step,
+                                value: units_b,
+                            },
+                        );
+                        m.push(
+                            Core::Unpack,
+                            MirOp::IArith {
+                                op: IOp::Add,
+                                d: reg_b,
+                                a: reg_b,
+                                b: reg_step,
+                            },
+                        );
+                        for role in [Core::Unpack, Core::Math, Core::Pack] {
+                            m.push(role, MirOp::EndLoop);
+                        }
+                        scratch.give(reg_step);
+                        scratch.give(reg_b);
+                        scratch.give(reg_a);
                     }
                 }
+                matmul_finish(&mut m, cb_a, stage_a, cb_b, stage_b);
             }
             // `sum col`/`max col`: `GAPOOL`/`GMPOOL` fold each 16x16 face over
             // its rows into the destination row, one value per column, and the
@@ -8286,6 +8385,13 @@ copy 32,32 %po [0] = %bo [0]
 /// B's, the Matrix Unit's fidelity phases, and the accumulator tile the result
 /// is added into. A block matmul is this sequence repeated per tile.
 #[allow(clippy::too_many_arguments)]
+/// One tile of a `matmul`, into `acc_reg`: A's page and B's page at the
+/// addresses given, the eight `MVMUL`s of the two fidelity phases and the two
+/// `SrcB` halves, the address-modifier bank it walks with, and the `Src` rows
+/// reset. `finish` emits the hand-back the last tile of the product owes the
+/// packer and the staged operands; a tile loop over K emits it once, after the
+/// loop, so the loop body is only the tile itself.
+#[allow(clippy::too_many_arguments)]
 fn matmul_tile(
     m: &mut MachineKernel,
     cb_a: Cb,
@@ -8299,6 +8405,7 @@ fn matmul_tile(
     acc_reg: Dst,
     dt_a: DType,
     dt_b: DType,
+    finish: bool,
 ) -> Result<(), ttStatus> {
         // Scratch for `mvmul_group`, which emits a run of math ops: the
         // run is appended to the one IR as it is produced.
@@ -8514,29 +8621,35 @@ fn matmul_tile(
                 );
             }
         }
-        // The Matrix Unit advanced the thread's `Dst` counter as it
-        // walked the accumulator, and an `SFPLOAD`/`SFPSTORE` address is
-        // relative to it, so the counter goes back to 0. Its writes are
-        // still in flight, so the accumulator is not readable (the pack
-        // follows on T2) until the unit drains.
-        m.push(Core::Math, MirOp::WaitMatrix);
-        for (cb, staged) in [(cb_a, stage_a), (cb_b, stage_b)] {
-            if staged {
-                m.push(Core::Unpack, MirOp::CbPop { cb, n: 1 });
-            }
+        if finish {
+            matmul_finish(m, cb_a, stage_a, cb_b, stage_b);
         }
-        m.push(
-            Core::Math,
-            MirOp::Setrwc {
-                src_a: 0,
-                src_b: 0,
-                dst: 0,
-                flip_src_a: false,
-                flip_src_b: false,
-                dst_cr: false,
-            },
-        );
     Ok(())
+}
+
+/// The end of a product's last tile: the Matrix Unit advanced the thread's
+/// `Dst` counter as it walked the accumulator, and an `SFPLOAD`/`SFPSTORE`
+/// address is relative to it, so the counter goes back to 0. Its writes are
+/// still in flight, so the accumulator is not readable (the pack follows on
+/// T2) until the unit drains.
+fn matmul_finish(m: &mut MachineKernel, cb_a: Cb, stage_a: bool, cb_b: Cb, stage_b: bool) {
+    m.push(Core::Math, MirOp::WaitMatrix);
+    for (cb, staged) in [(cb_a, stage_a), (cb_b, stage_b)] {
+        if staged {
+            m.push(Core::Unpack, MirOp::CbPop { cb, n: 1 });
+        }
+    }
+    m.push(
+        Core::Math,
+        MirOp::Setrwc {
+            src_a: 0,
+            src_b: 0,
+            dst: 0,
+            flip_src_a: false,
+            flip_src_b: false,
+            dst_cr: false,
+        },
+    );
 }
 
 /// The bytes of one page of a ring, for a block's per-tile page step.
