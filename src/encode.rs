@@ -667,8 +667,9 @@ fn semaphore(index: u8) -> Result<Semaphore, ttStatus> {
 
 /// What one unpacker's `Config` bank currently holds, so a repeated
 /// [`MirOp::UnpackConfig`] costs nothing. A `Src` config depends only on the
-/// format and the haloize transpose; a `Dst` config also carries the run and the
-/// row it lands in, because the unpacker bakes both into that bank.
+/// format and the haloize transpose; a `Dst` config also carries the run, the
+/// row it lands in, and the `ch1` face step, because the unpacker bakes all
+/// three into that bank.
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum UnpackCfg {
     Src {
@@ -682,6 +683,8 @@ enum UnpackCfg {
         datums: u32,
         row: u32,
         dst_is_16_bit: bool,
+        add_dest_cntr: bool,
+        ch1_z_stride: u32,
     },
 }
 
@@ -834,6 +837,8 @@ fn encode_unpack(
                         datums,
                         row: state.dst_row,
                         dst_is_16_bit,
+                        add_dest_cntr,
+                        ch1_z_stride,
                     }
                 };
                 // `SRCA_SET_SetOvrdWithAddr`: the Src path wants it set, the Dst
@@ -870,9 +875,22 @@ fn encode_unpack(
                         ch1_z_stride,
                         tail,
                     )?,
-                    UnpackCfg::Dst { datums, row, .. } => {
-                        unpack_config(&mut words, datums, row, dtype, dst_is_16_bit, tail)?
-                    }
+                    UnpackCfg::Dst {
+                        datums,
+                        row,
+                        add_dest_cntr,
+                        ch1_z_stride,
+                        ..
+                    } => unpack_config(
+                        &mut words,
+                        datums,
+                        row,
+                        dtype,
+                        dst_is_16_bit,
+                        add_dest_cntr,
+                        ch1_z_stride,
+                        tail,
+                    )?,
                 }
                 out.extend(config_program(&words)?);
                 out.push(stallwait(
@@ -930,6 +948,22 @@ fn encode_unpack(
                 // face a previous kernel left behind would be read again.
                 out.push(set_adc_z_unpack(unit, state.face[u])?);
                 out.push(unpack_instruction(unit, flip)?);
+            }
+            MirOp::UnpacrNopSetDvalid { unit } => {
+                if unit > 1 {
+                    return Err(ttStatus::TT_ERROR_UNPACR);
+                }
+                // tt-metal's `_llk_unpack_set_srcb_dummy_valid_`:
+                // `TTI_UNPACR_NOP(unit, 0, 0, SET_DVALID, 0, 1, 0, 0, UNP_ZEROSRC)`.
+                // tt-isa's `UNPACR_NOP_ZEROSRC_BH` carries the zero source and
+                // `Stall_Clr_Cntrl` (its `WaitLikeUnpacr`), but not the
+                // `Set_Dvalid` bit, which the measured SETDVALID profile sets
+                // together with a clearing mode ttsim refuses. The word here is
+                // the one tt-metal emits, and `tensix_decode_unpacr_nop` accepts
+                // it (`unpack_pop=1`, `src_clr_val_ctrl=0`).
+                let nop = encode::unpacr_nop_zerosrc(u32::from(unit), 1, 0, 0)
+                    .map_err(|_| ttStatus::TT_ERROR_UNPACR)?;
+                out.push(Instruction::new(nop.word() | (1 << 8), nop.def()));
             }
             MirOp::CbWait { cb, n } => {
                 // A hand-off can move a cb's pointer; the base words no longer
@@ -1352,6 +1386,8 @@ fn unpack_config(
     dst_row: u32,
     dtype: DType,
     dst_is_16_bit: bool,
+    add_dest_cntr: bool,
+    ch1_z_stride: u32,
     tail: bool,
 ) -> Result<(), ttStatus> {
     // `In_data_format` is the L1 datum's own format; the `Dst` side is the
@@ -1378,7 +1414,19 @@ fn unpack_config(
         dst_address(dst_row),
     )?;
     config_set(words, unpack1::UNP0_ADDR_CTRL_XY_REG_1_Ystride, 0)?;
-    config_set(words, unpack1::UNP0_ADDR_CTRL_ZW_REG_1_Zstride, 0)?;
+    // The `ch1` counter walks the Dst face: tt-metal's face-transposed
+    // unpack-to-`Dst` MOP steps it once per `UNPACR` (`llk_unpack_A.h:118,132-140`),
+    // and the base is the tile's own `Dest_cntx` row.
+    config_set(
+        words,
+        unpack1::UNP0_ADDR_CTRL_ZW_REG_1_Zstride,
+        ch1_z_stride,
+    )?;
+    config_set(
+        words,
+        unpack0::UNP0_ADD_DEST_ADDR_CNTR_add_dest_addr_cntr,
+        u32::from(add_dest_cntr),
+    )?;
     let descriptor = tile_descriptor(fmt, datums as u16, 1, 0);
     // Words 0 and 1 always; 2 and 3 only when they carry something — or when
     // `tail` says the card is the target, which needs the whole four-word
@@ -3089,6 +3137,12 @@ fn encode_unpack_quasar(
                     );
                 }
             }
+            MirOp::UnpacrNopSetDvalid { unit } => {
+                let _ = unit;
+                return Err(quasar_shape(
+                    "an unpacker dummy-valid publication (`UNPACR_NOP` SET_DVALID)",
+                ));
+            }
             MirOp::CbWait { cb, n } => {
                 out.asm(|a| {
                     rv::cb::wait_front(a, reg::A6, u32::from(cb), n, [reg::T0, reg::T1, reg::T2])
@@ -4276,7 +4330,7 @@ mod tests {
         let base = thcon::THCON_SEC0_REG0_TileDescriptor.addr32();
         for tail in [false, true] {
             let mut dst = ConfigWords::new();
-            unpack_config(&mut dst, 1024, 0, DType::F32, false, tail).unwrap();
+            unpack_config(&mut dst, 1024, 0, DType::F32, false, false, 0, tail).unwrap();
             let mut src = ConfigWords::new();
             src_unpack_config(&mut src, 0, DType::F32, false, false, 0, tail).unwrap();
             for (name, words) in [("dst", &dst), ("src", &src)] {

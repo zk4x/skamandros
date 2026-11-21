@@ -1406,7 +1406,8 @@ copy 32,32 %pout [0] = %bout [0]
     assert!(text.contains("transpose %x"), "the op round-trips: {text}");
     compile::compile(&k).expect("the bf16 transpose lowers");
 
-    // The 32-bit arm is not lowered: ttsim refuses tt-metal's first half move.
+    // tt-metal's 32-bit arm: unpack to `Dst` with `transpose_of_faces`, then
+    // `transpose_dest_32b<false>` in place.
     const F32: &str = "\
 grid 1,1
 %pin = param f32 1024
@@ -1420,10 +1421,7 @@ store 32,32 %bout [0] = %y
 copy 32,32 %pout [0] = %bout [0]
 ";
     let k = Kernel::parse(F32).expect("an f32 transpose parses");
-    assert_eq!(
-        compile::compile(&k).expect_err("the f32 arm is a TODO"),
-        ttStatus::TT_TODO_TRANSPOSE
-    );
+    compile::compile(&k).expect("the f32 transpose lowers");
 
     // A row is not a square: the op names one whole tile.
     const ROW: &str = "\

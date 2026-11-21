@@ -426,6 +426,12 @@ pub enum MirOp {
     /// `UNPACR`: the page [`MirOp::SetUnpackBase`] names into `unit`'s
     /// configured destination.
     Unpacr { unit: u8, count: u32, flip: bool },
+    /// `UNPACR_NOP` with `SET_DVALID` and `UNP_ZEROSRC`: tt-metal's
+    /// `_llk_unpack_set_srcb_dummy_valid_` (`llk_unpack_common.h:339`), which
+    /// publishes `unit`'s source bank as valid without reading L1, so the math
+    /// thread's `MOVD2B`/`MOVB2A`/`MOVA2D` can wait on a bank no unpack filled.
+    /// `unit` is the unpacker: 0 `SrcA`, 1 `SrcB`.
+    UnpacrNopSetDvalid { unit: u8 },
     /// `SETADCZW`: which face the unpacker reads next.
     Setadczw {
         u0: bool,
@@ -1139,6 +1145,9 @@ fn write_op(f: &mut dyn fmt::Write, op: &MirOp) -> fmt::Result {
             "unpacr u{unit} {count}{}",
             if flip { " flip" } else { "" }
         ),
+        MirOp::UnpacrNopSetDvalid { unit } => {
+            write!(f, "unpacr_nop u{unit} set-dvalid zerosrc")
+        }
         MirOp::Setadczw { u0, u1, z0, z1 } => write!(
             f,
             "setadczw{} z0 {:?} z1 {:?}",

@@ -810,6 +810,20 @@ fn alloc_dsts(m: &mut MachineKernel) -> Result<(), ttStatus> {
             *last = (*last).max(*end);
         }
     }
+    // A value defined before a loop and read in its body is live on every
+    // trip, not just the one body the linear order can see: the back edge
+    // re-executes the read after the body's later writes have taken any
+    // register whose range the linear scan thought had ended. Extend every
+    // such range to the loop's end (and, through the outer spans, to the end
+    // of any enclosing loop). A value defined inside the loop is redefined on
+    // each trip and is not extended.
+    for (start, end) in &spans {
+        for (first, last) in live.values_mut() {
+            if *first < *start && *start <= *last && *last < *end {
+                *last = *end;
+            }
+        }
+    }
     let slots = m.dst_slots() as usize;
     // The order of first use, so the scan is deterministic.
     let mut order: Vec<(Dst, (usize, usize))> = live.into_iter().collect();

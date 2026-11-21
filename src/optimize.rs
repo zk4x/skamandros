@@ -984,7 +984,7 @@ pub fn verify(m: &MachineKernel) -> Result<(), ttStatus> {
                         return Err(ttStatus::TT_ERROR_DST_ROW);
                     }
                 }
-                MirOp::Setadczw { .. } | MirOp::Setadcx { .. } => {}
+                MirOp::Setadczw { .. } | MirOp::Setadcx { .. } | MirOp::UnpacrNopSetDvalid { .. } => {}
                 MirOp::Mvmul { reg, addr_mod, .. } => {
                     if reg.0 >= m.dst_slots() {
                         let _ = (name, at, reg);

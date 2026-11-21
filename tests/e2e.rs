@@ -1184,11 +1184,11 @@ copy 32,32 %out [0] = %bo [0]
 fn a_runtime_scalar_reaches_every_lane() {
     const SCALED: &str = "\
 grid 1,1
-%pos = param i32 0
-%in = param i32 1024
-%out = param i32 1024
-%bi = buffer i32 32,32
-%bo = buffer i32 32,32
+%pos = param f32 0
+%in = param f32 1024
+%out = param f32 1024
+%bi = buffer f32 32,32
+%bo = buffer f32 32,32
 copy 32,32 %bi [0] = %in [0]
 load 32,32 %x = %bi [0]
 %y = mul %x %pos
@@ -1230,7 +1230,7 @@ copy 32,32 %out [0] = %bo [0]
         "output: {}",
         take_error(&free, err)
     );
-    let ones: Vec<u8> = (0..1024).flat_map(|_| 1i32.to_le_bytes()).collect();
+    let ones: Vec<u8> = (0..1024).flat_map(|_| 1f32.to_le_bytes()).collect();
     assert_eq!(
         unsafe { h2d(input, ones.as_ptr(), ones.len(), &mut err) },
         TT_OK,
@@ -1245,7 +1245,7 @@ copy 32,32 %out [0] = %bo [0]
     // One compile, two launches: the scalar page is filled from the launch's
     // argument word each time.
     for pos in [3i32, 5i32] {
-        let params = [pos as u64, input, output];
+        let params = [(pos as f32).to_bits() as u64, input, output];
         let code = unsafe { launch(module, params.as_ptr(), params.len(), &mut err) };
         assert_eq!(
             code,
@@ -1260,13 +1260,13 @@ copy 32,32 %out [0] = %bo [0]
             "download: {}",
             take_error(&free, err)
         );
-        let got: Vec<i32> = back
+        let got: Vec<f32> = back
             .chunks_exact(4)
-            .map(|c| i32::from_le_bytes(c.try_into().unwrap()))
+            .map(|c| f32::from_le_bytes(c.try_into().unwrap()))
             .collect();
         assert_eq!(got.len(), 1024);
         for (lane, value) in got.iter().enumerate() {
-            assert_eq!(*value, pos, "pos={pos}: lane {lane} is {value}");
+            assert_eq!(*value, pos as f32, "pos={pos}: lane {lane} is {value}");
         }
     }
 
@@ -1276,6 +1276,63 @@ copy 32,32 %out [0] = %bo [0]
         "unload: {}",
         take_error(&free, err)
     );
+}
+
+/// A scalar launch argument staged once outside a loop is still the argument
+/// on every trip: the rope kernel reads `pos` inside its head loop, then a
+/// later unpack in the same body asks for `Dst`.
+#[test]
+fn a_runtime_scalar_survives_a_loop() {
+    const SCALED: &str = "\
+grid 1,1
+%pos = param f32 0
+%in = param f32 2048
+%out = param f32 4096
+%bi = buffer f32 32,32
+%bj = buffer f32 32,32
+%bo = buffer f32 32,32
+%n = const i32 2
+%two = const i32 2
+%i = loop %n
+copy 32,32 %bi [0] = %in [%i]
+load 32,32 %x = %bi [0]
+%y = mul %x %pos
+copy 32,32 %bj [0] = %in [%i]
+load 32,32 %z = %bj [0]
+%zz = neg %z
+store 32,32 %bo [0] = %y
+copy 32,32 %out [%i] = %bo [0]
+%o2 = add %i %two
+store 32,32 %bo [0] = %zz
+copy 32,32 %out [%o2] = %bo [0]
+endloop
+";
+    // Page 0 is fives and page 1 is twos, so the first trip's result differs
+    // from `pos`: the second trip would read that result as the scalar if the
+    // register was reused.
+    let mut input = Vec::with_capacity(8192);
+    for v in [5.0f32; 1024].iter().chain([2.0f32; 1024].iter()) {
+        input.extend_from_slice(&v.to_le_bytes());
+    }
+    let pos = 3.0f32;
+    let back = run_kernel_scalars(SCALED, &[u64::from(pos.to_bits())], &[&input], 16384);
+    let got: Vec<f32> = back
+        .chunks_exact(4)
+        .map(|c| f32::from_le_bytes(c.try_into().unwrap()))
+        .collect();
+    assert_eq!(got.len(), 4096);
+    for (lane, value) in got[..1024].iter().enumerate() {
+        assert_eq!(*value, 5.0 * pos, "trip 1: lane {lane} is {value}");
+    }
+    for (lane, value) in got[1024..2048].iter().enumerate() {
+        assert_eq!(*value, 2.0 * pos, "trip 2: lane {lane} is {value}");
+    }
+    for (lane, value) in got[2048..3072].iter().enumerate() {
+        assert_eq!(*value, -5.0, "trip 1 copy: lane {lane} is {value}");
+    }
+    for (lane, value) in got[3072..4096].iter().enumerate() {
+        assert_eq!(*value, -2.0, "trip 2 copy: lane {lane} is {value}");
+    }
 }
 
 /// Comparisons produce a `bool` in `Dst`, `sel` consumes one, and `max` goes
@@ -8254,6 +8311,99 @@ copy 32,32 %pout [0] = %bout [0]
                 "datum ({row}, {column})"
             );
         }
+    }
+}
+
+/// The standalone 32-bit transpose, two pages: tt-metal's `transpose_tile`
+/// 32-bit arm (`hw/inc/api/compute/transpose.h:129-134`) — unpack each face to
+/// `Dst` with `transpose_of_faces`, publish the dummy `SrcB`/`SrcA` valid, then
+/// `transpose_dest_32b<false>` in place. `f32` is a raw 32-bit datum, so the
+/// integer page must come back exactly; the full-mantissa page measures whether
+/// the half-pass leaves the value bit-exact or tf32-rounded.
+#[test]
+fn an_f32_transpose_runs_on_the_simulator() {
+    const TRANSPOSE_F32: &str = "\
+grid 1,1
+%pin = param f32 2048
+%pout = param f32 2048
+%bin = buffer f32 32,32
+%bout = buffer f32 32,32
+%i = loop 2
+copy 32,32 %bin [0] = %pin [%i]
+load 32,32 %x = %bin [0]
+%y = transpose %x
+store 32,32 %bout [0] = %y
+copy 32,32 %pout [%i] = %bout [0]
+endloop
+";
+    let run = |x: &[f32]| -> Vec<f32> {
+        let bytes: Vec<u8> = x.iter().flat_map(|v| v.to_le_bytes()).collect();
+        let out = run_kernel_tensors(TRANSPOSE_F32, &[&bytes], 2048 * 4);
+        out.chunks_exact(4)
+            .map(|c| f32::from_le_bytes(c.try_into().unwrap()))
+            .collect()
+    };
+    let transposed = |x: &[f32]| -> Vec<f32> {
+        let mut y = vec![0.0f32; x.len()];
+        for page in 0..x.len() / 1024 {
+            for row in 0..32 {
+                for column in 0..32 {
+                    y[page * 1024 + tile_index(row, column)] =
+                        x[page * 1024 + tile_index(column, row)];
+                }
+            }
+        }
+        y
+    };
+
+    // Integers: the transpose is a bit move, so every datum is exact.
+    let x: Vec<f32> = (0..2048).map(|i| (i % 2001) as f32 - 1000.0).collect();
+    let want = transposed(&x);
+    let got = run(&x);
+    for i in 0..x.len() {
+        assert_eq!(
+            got[i], want[i],
+            "integer datum {i}: got {}, want {}",
+            got[i], want[i]
+        );
+    }
+
+    // Full mantissa: the value is not tf32-representable, so any rounding in
+    // the half sequence shows up here.
+    let x: Vec<f32> = (0..2048).map(|i| ((i % 997) as f32) / 7.0 - 50.0).collect();
+    let want = transposed(&x);
+    let got = run(&x);
+    let mut worst = 0.0f32;
+    let mut exact = true;
+    let mut worst_at = (0usize, 0.0f32, 0.0f32);
+    for i in 0..x.len() {
+        if got[i] != want[i] {
+            exact = false;
+            let rel = (got[i] - want[i]).abs() / want[i].abs().max(1.0);
+            if rel > worst {
+                worst = rel;
+                worst_at = (i, got[i], want[i]);
+            }
+        }
+    }
+    eprintln!(
+        "f32 transpose, full mantissa: {} (worst relative error {worst:.3e} at {}: \
+         got {}, want {})",
+        if exact {
+            "bit-exact".to_owned()
+        } else {
+            format!("rounded, worst {worst:.3e}")
+        },
+        worst_at.0, worst_at.1, worst_at.2
+    );
+    if !exact {
+        assert!(
+            worst <= 1e-3,
+            "the half sequence is at worst tf32: {worst:.3e} at {}: got {}, want {}",
+            worst_at.0,
+            worst_at.1,
+            worst_at.2
+        );
     }
 }
 

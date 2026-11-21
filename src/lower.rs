@@ -543,9 +543,13 @@ fn lower_with(k: &Kernel, data_base: u32, target: Target) -> Result<MachineKerne
             {
                 // A narrow operand that is a scalar *constant* is the binary
                 // lane op's immediate (see `scalar_const`), not an FPU page, so
-                // the tile still enters `Dst` and must be unpacked.
-                let immediate =
-                    k.info(narrow).shape == RegShape::Scalar && scalar_const(k, narrow).is_some();
+                // the tile still enters `Dst` and must be unpacked. A scalar
+                // launch argument takes the same lane path: `lower` stages its
+                // page in `Dst` and the tile operand enters `Dst` beside it, so
+                // this is not an FPU broadcast either.
+                let immediate = k.info(narrow).shape == RegShape::Scalar
+                    && (scalar_const(k, narrow).is_some()
+                        || plan.scalar_page.contains_key(&narrow));
                 if !immediate {
                     // The FPU's broadcast reads both operands from `Src` pages.
                     matmul_use.insert(v);
@@ -1773,16 +1777,81 @@ fn lower_with(k: &Kernel, data_base: u32, target: Target) -> Result<MachineKerne
                 // convert to a 32-bit `Dst`) does the whole transpose on the
                 // unpacker with `transpose_of_faces` and
                 // `within_face_16x16_transpose`, then datacopies the result.
-                if dtype != crate::ir::DType::Bf16 {
-                    // tt-metal's 32-bit arm is `unpack_to_dest` with
-                    // `transpose_of_faces`, then `transpose_dest_32b<false>`.
-                    // ttsim refuses that sequence at its first `MOVD2B`
-                    // (`tf32 use_dst32b=1 dest_32b_lo=1`, the Blackhole erratum
-                    // TEN-4245), so the fp32 path is not lowered yet.
-                    let _ = (at, out);
-                    return Err(ttStatus::TT_TODO_TRANSPOSE);
-                }
-                {
+                if dtype == crate::ir::DType::F32 {
+                    // tt-metal's 32-bit arm, `transpose_tile`
+                    // (`hw/inc/api/compute/transpose.h:129-134`):
+                    // `llk_unpack_A<..., UnpackToDestEn>(transpose_of_faces=true,
+                    // within_face_16x16_transpose=false)`
+                    // (`llk_unpack_A.h:118,132-140`) unpacks the four faces
+                    // into `Dst` in the transposed face order, the dummy
+                    // `SrcB`/`SrcA` publications unblock the math, and
+                    // `llk_math_transpose_dest<false, true>` runs
+                    // `transpose_dest_32b<false>` in place.
+                    //
+                    // The face walk is the bf16 arm's: the source face is in
+                    // the unpack *base* (`SETADCZW`'s `Z0Val` loses its low bit
+                    // on this card), the destination face is `Z1Val`, and the
+                    // `ch1` face step is the unpacker's own
+                    // `UNP0_ADDR_CTRL_ZW_REG_1_Zstride` (`llk_unpack_common.h`
+                    // programs it to a face, which is why `UnpackConfig` here
+                    // carries it to the `Dst` bank).
+                    let face_bytes = dtype.bytes() * 256;
+                    m.push(Core::Unpack, MirOp::Setdst { reg: out });
+                    for (src_face, dst_face) in [(0u32, 0u32), (2, 1), (1, 2), (3, 3)] {
+                        m.push(
+                            Core::Unpack,
+                            MirOp::Setadczw {
+                                u0: true,
+                                u1: false,
+                                z0: Some(0),
+                                z1: Some(dst_face),
+                            },
+                        );
+                        m.push(
+                            Core::Unpack,
+                            MirOp::Setadcx {
+                                unit: 0,
+                                first: 0,
+                                count: 256,
+                            },
+                        );
+                        m.push(
+                            Core::Unpack,
+                            MirOp::UnpackConfig {
+                                unit: 0,
+                                to_src: false,
+                                dtype,
+                                haloize: false,
+                                add_dest_cntr: true,
+                                ch1_z_stride: face_bytes,
+                            },
+                        );
+                        m.push(
+                            Core::Unpack,
+                            MirOp::SetUnpackBase {
+                                cb,
+                                unit: 0,
+                                offset: page + src_face * face_bytes,
+                                extra: page_extra,
+                            },
+                        );
+                        m.push(
+                            Core::Unpack,
+                            MirOp::Unpacr {
+                                unit: 0,
+                                count: 256,
+                                flip: false,
+                            },
+                        );
+                    }
+                    // `_llk_unpack_set_srcb_dummy_valid_`
+                    // (`llk_unpack_common.h:339`): both banks are published
+                    // valid (zerosrc), because `transpose_dst` reads `SrcB`
+                    // and `SrcA` and no unpack filled either.
+                    m.push(Core::Unpack, MirOp::UnpacrNopSetDvalid { unit: 1 });
+                    m.push(Core::Unpack, MirOp::UnpacrNopSetDvalid { unit: 0 });
+                    transpose_dst(&mut m, out)?;
+                } else if dtype == crate::ir::DType::Bf16 {
                     // A bf16 page cannot enter a 32-bit `Dst` through the
                     // unpacker; the load arm's `SrcA` widening is the way in.
                     // `transpose_of_faces` + `within_face_16x16_transpose`:
@@ -1901,6 +1970,12 @@ fn lower_with(k: &Kernel, data_base: u32, target: Target) -> Result<MachineKerne
                             dst_cr: false,
                         },
                     );
+                } else {
+                    // A tile of another dtype has no transpose lowering yet;
+                    // it stays loud rather than taking a path that reads the
+                    // bits as one of the two formats above.
+                    let _ = (at, dtype);
+                    return Err(ttStatus::TT_TODO_TRANSPOSE);
                 }
                 if staged {
                     m.push(Core::Unpack, MirOp::CbPop { cb, n: 1 });
@@ -2962,11 +3037,18 @@ fn mvmul_group(role: &mut Vec<MirOp>, reg: Dst, at: u32, b_transpose: bool) {
 /// (`transpose_of_faces`), which is why `transpose_tile` calls this arm for a
 /// 32-bit `Dst`.
 ///
-/// Not called yet: the fp32 `Op::Transpose` arm is `TT_TODO_TRANSPOSE` because
-/// ttsim refuses the sequence's first `MOVD2B` (`tf32 use_dst32b=1
-/// dest_32b_lo=1`, Blackhole erratum TEN-4245), so it has not been run here.
-/// The transcription is kept for the card-side arm.
-#[allow(dead_code)]
+/// The sequence is `llk_math_transpose_dest.h:35-142`: the low 16-bit half of
+/// every face is moved to `SrcA` (`ckernel_template::run`, the first eight
+/// instructions of the replay buffer), the high half is moved through `SrcB`
+/// and written back with `MOVB2D` (`:51-83`), and the low halves are merged
+/// into the `Dst` datum last (`:72-82`). The low half is moved under
+/// `Float16_b` and the high half under `Tf32` (`:48`, `:54`); the `Dst` low-half
+/// operand is `DEST_32B_LOW` only for the low pass, and `MOVD2B`'s
+/// `use_dst32b_lo` is clear for the high pass. The earlier transcription set
+/// `use_dst32b_lo` on the high pass too, which is the `UseDst32b && UseDst32bLo`
+/// write combination TEN-4245 forbids on `MOVA2D`/`MOVB2D` — not this sequence,
+/// which tt-metal runs and tests on Blackhole
+/// (`tt_llk/tests/python_tests/test_transpose_dest.py:36,55-56`).
 fn transpose_dst(m: &mut MachineKernel, reg: Dst) -> Result<(), ttStatus> {
     // `ADDR_MOD_1`: nothing moves. Both `Config` words go out whole, because
     // `Config` outlives the program that wrote it.
@@ -3047,16 +3129,18 @@ fn transpose_dst(m: &mut MachineKernel, reg: Dst) -> Result<(), ttStatus> {
             );
         }
     }
-    // tt-metal's `!transpose_of_faces` arm: the unpacker has already swapped
-    // the faces, so each face is only transposed within itself. `SrcAFormat`
-    // is Tf32 for the half moves, as in `transpose_dest_32b<false>`.
+    // tt-metal's `!transpose_of_faces` arm (`llk_math_transpose_dest.h:51-83`):
+    // the unpacker has already swapped the faces, so each face is only
+    // transposed within itself. The high halves are read under the `SrcA` Tf32
+    // format set at `:54` and `MOVD2B`'s `DEST_NORM` (i.e. `use_dst32b_lo`
+    // clear), transposed, and written back with `MOVB2D(DEST_NORM)`.
     m.push(Core::Math, MirOp::SrcAFormat { format: 4 });
     for face in 0..4u32 {
         for (i, src) in [16u32, 20, 24, 28].into_iter().enumerate() {
             m.push(
                 Core::Math,
                 MirOp::Movd2b {
-                    use_dst32b_lo: true,
+                    use_dst32b_lo: false,
                     src_row: src,
                     addr_mod: hold,
                     move4_rows: true,
@@ -3070,11 +3154,14 @@ fn transpose_dst(m: &mut MachineKernel, reg: Dst) -> Result<(), ttStatus> {
         for (i, src) in [16u32, 20, 24].into_iter().enumerate() {
             m.push(
                 Core::Math,
-                MirOp::Movb2a {
-                    src_a_row: 4 * i as u32,
+                MirOp::Movb2d {
+                    use_dst32b_lo: false,
+                    src_row: src,
                     addr_mod: hold,
                     move4_rows: true,
-                    src_b_row: src,
+                    move8_rows: false,
+                    reg,
+                    at: face * 16 + 4 * i as u32,
                 },
             );
         }
