@@ -8140,6 +8140,78 @@ copy 32,32 %pout [0] = %bo [0]
     }
 }
 
+/// The same product with a 32-bit `Dst`: `q`, `k` and the transpose are bf16,
+/// the accumulator is `f32`. The transpose takes the same unpacker path, but it
+/// writes fp32 `Dst` rows, and everything after it runs in the wide bank — the
+/// case that catches a `Dst` address modifier left parked in a slot a later
+/// `SFPSTORE` reads (the accumulator fill) or in the slot the `matmul`'s MVMUL
+/// steps with.
+#[test]
+fn a_transposed_matmul_operand_accumulates_in_fp32() {
+    const QK_TRANSPOSED_F32: &str = "\
+grid 1,1
+%pq = param bf16 1024
+%pk = param bf16 1024
+%pout = param f32 1024
+%bq = buffer bf16 32,32
+%bk = buffer bf16 32,32
+%bo = buffer f32 32,32
+%acc = acc f32 32,32
+%zero = const f32 0
+copy 32,32 %bq [0] = %pq [0]
+copy 32,32 %bk [0] = %pk [0]
+load 32,32 %q = %bq [0]
+load 32,32 %k = %bk [0]
+%kt = transpose %k
+store 32,32 %acc = %zero
+matmul %acc %q %kt
+store 32,32 %bo [0] = %acc
+copy 32,32 %pout [0] = %bo [0]
+";
+    // Every value and every partial sum is an integer well inside `f32`'s
+    // significand, so the expected product is exact.
+    let q_vals: Vec<f32> = (0..1024)
+        .map(|i| {
+            let (row, column) = tile_rc(i);
+            ((row as i32 * 3 + column as i32 * 5) % 7 - 3) as f32
+        })
+        .collect();
+    let k_vals: Vec<f32> = (0..1024)
+        .map(|i| {
+            let (row, column) = tile_rc(i);
+            ((row as i32 * 11 + column as i32 * 2) % 5 - 2) as f32
+        })
+        .collect();
+    let to_bf16 = |v: &[f32]| -> Vec<u16> { v.iter().map(|x| truncate_to_bf16(*x)).collect() };
+    let q = to_bf16(&q_vals);
+    let k = to_bf16(&k_vals);
+    let q_w: Vec<f32> = q.iter().map(|h| widen_bf16(*h)).collect();
+    let k_w: Vec<f32> = k.iter().map(|h| widen_bf16(*h)).collect();
+    let mut kt = vec![0.0f32; 1024];
+    for row in 0..32 {
+        for column in 0..32 {
+            kt[tile_index(row, column)] = k_w[tile_index(column, row)];
+        }
+    }
+    let want = tile_matmul(&q_w, &kt);
+    let q_bytes: Vec<u8> = q.iter().flat_map(|h| h.to_le_bytes()).collect();
+    let k_bytes: Vec<u8> = k.iter().flat_map(|h| h.to_le_bytes()).collect();
+    let out = run_kernel_tensors(QK_TRANSPOSED_F32, &[&q_bytes, &k_bytes], 1024 * 4);
+    let got: Vec<f32> = out
+        .chunks_exact(4)
+        .map(|c| f32::from_le_bytes(c.try_into().unwrap()))
+        .collect();
+    for row in 0..32 {
+        for column in 0..32 {
+            assert_eq!(
+                got[tile_index(row, column)],
+                want[tile_index(row, column)],
+                "score ({row}, {column})"
+            );
+        }
+    }
+}
+
 /// The causal mask of attention in the kernel that consumes it: a mask page
 /// added to the scores before `exp2`, `0` where a key is visible and a large
 /// negative where it is in the future. The rest is `SOFTMAX_COL`'s chain, so the

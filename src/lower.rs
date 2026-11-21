@@ -1637,30 +1637,32 @@ fn lower_with(k: &Kernel, data_base: u32, target: Target) -> Result<MachineKerne
                             dst_cr: false,
                         },
                     );
-                    // `ADDR_MOD_0` for this loop: one eight-row band per
-                    // instruction, `SrcA` and `Dst` stepping with it -- the
-                    // sequence of tt-metal's `eltwise_unary_configure_addrmod`
-                    // (`ADDR_MOD_2`, `srca/dest incr = 8`), which is what the
-                    // datacopy MOP relies on. It is programmed here instead of
-                    // the band index riding the instruction's immediate row
-                    // field: that field stops at the first face pair on this
-                    // card (a band at row 32 read row 0), while an `8` step is
-                    // what a counter and the `&= 0x38` mask are built for.
+                    // The band loop is tt-metal's datacopy MOP:
+                    // `eltwise_unary_configure_addrmod` programs `ADDR_MOD_2`
+                    // with `srca incr 8` / `dest incr 8` for `A2D`, and the MOP
+                    // runs `MOVA2D(..., 0, ADDR_MOD_2, MOV_8_ROWS, 0)`, feeding
+                    // the band index through the counters. It has to be slot 2:
+                    // slot 0 is left as it is because `SFPSTORE` (and the other
+                    // `SFPU` ops) carry `AddrMod=0`, so an increment parked there
+                    // walks a *later* op's `Dst` address -- the accumulator fill
+                    // after this transpose lands on the wrong rows, and the
+                    // `matmul` that accumulates into them reads what the fill
+                    // never wrote.
                     m.push(
                         Core::Math,
                         thread_word(&[
-                            (thread::ADDR_MOD_AB_SEC0_SrcAIncr, 8),
-                            (thread::ADDR_MOD_AB_SEC0_SrcBIncr, 0),
-                            (thread::ADDR_MOD_AB_SEC0_SrcAClear, 0),
-                            (thread::ADDR_MOD_AB_SEC0_SrcBClear, 0),
+                            (thread::ADDR_MOD_AB_SEC2_SrcAIncr, 8),
+                            (thread::ADDR_MOD_AB_SEC2_SrcBIncr, 0),
+                            (thread::ADDR_MOD_AB_SEC2_SrcAClear, 0),
+                            (thread::ADDR_MOD_AB_SEC2_SrcBClear, 0),
                         ])?,
                     );
                     m.push(
                         Core::Math,
                         thread_word(&[
-                            (thread::ADDR_MOD_DST_SEC0_DestIncr, 8),
-                            (thread::ADDR_MOD_DST_SEC0_DestCR, 0),
-                            (thread::ADDR_MOD_DST_SEC0_FidelityClear, 0),
+                            (thread::ADDR_MOD_DST_SEC2_DestIncr, 8),
+                            (thread::ADDR_MOD_DST_SEC2_DestCR, 0),
+                            (thread::ADDR_MOD_DST_SEC2_FidelityClear, 0),
                         ])?,
                     );
                     for _ in 0..(DST_ROWS / 8) {
@@ -1669,7 +1671,7 @@ fn lower_with(k: &Kernel, data_base: u32, target: Target) -> Result<MachineKerne
                             MirOp::Mova2d {
                                 use_dst32b_lo: false,
                                 src_row: 0,
-                                addr_mod: 0,
+                                addr_mod: 2,
                                 move8_rows: true,
                                 reg: out,
                                 at: 0,
