@@ -1575,6 +1575,15 @@ fn lower_with(k: &Kernel, data_base: u32, target: Target) -> Result<MachineKerne
                     // unpacker; the load arm's `SrcA` widening is the way in.
                     // `transpose_of_faces` + `within_face_16x16_transpose`:
                     // source faces 0,2,1,3 land in SrcA faces 0..3.
+                    //
+                    // The source face is in the unpack *base*, not in channel
+                    // 0's `Z`: on this card `SETADCZW`'s `Z0Val` loses its low
+                    // bit (a probe of the four faces read 0,2,0,2 for `Z0` =
+                    // 0,2,1,3), while `Z1Val` lands and the page offset does.
+                    // So each face is unpacked from its own base, and channel
+                    // 0's `Z` is pinned to 0 so an auto-increment cannot add a
+                    // face on top of it.
+                    let face_bytes = dtype.bytes() * 256;
                     for (i, (src_face, dst_face)) in [(0u32, 0u32), (2, 1), (1, 2), (3, 3)]
                         .into_iter()
                         .enumerate()
@@ -1584,7 +1593,7 @@ fn lower_with(k: &Kernel, data_base: u32, target: Target) -> Result<MachineKerne
                             MirOp::Setadczw {
                                 u0: true,
                                 u1: false,
-                                z0: Some(src_face),
+                                z0: Some(0),
                                 z1: Some(dst_face),
                             },
                         );
@@ -1596,7 +1605,7 @@ fn lower_with(k: &Kernel, data_base: u32, target: Target) -> Result<MachineKerne
                                 dtype,
                                 haloize: true,
                                 add_dest_cntr: true,
-                                ch1_z_stride: dtype.bytes() * 256,
+                                ch1_z_stride: face_bytes,
                             },
                         );
                         m.push(
@@ -1604,7 +1613,7 @@ fn lower_with(k: &Kernel, data_base: u32, target: Target) -> Result<MachineKerne
                             MirOp::SetUnpackBase {
                                 cb,
                                 unit: 0,
-                                offset: page,
+                                offset: page + src_face * face_bytes,
                                 extra: page_extra,
                             },
                         );
@@ -1628,16 +1637,42 @@ fn lower_with(k: &Kernel, data_base: u32, target: Target) -> Result<MachineKerne
                             dst_cr: false,
                         },
                     );
-                    for band in 0..(DST_ROWS / 8) {
+                    // `ADDR_MOD_0` for this loop: one eight-row band per
+                    // instruction, `SrcA` and `Dst` stepping with it -- the
+                    // sequence of tt-metal's `eltwise_unary_configure_addrmod`
+                    // (`ADDR_MOD_2`, `srca/dest incr = 8`), which is what the
+                    // datacopy MOP relies on. It is programmed here instead of
+                    // the band index riding the instruction's immediate row
+                    // field: that field stops at the first face pair on this
+                    // card (a band at row 32 read row 0), while an `8` step is
+                    // what a counter and the `&= 0x38` mask are built for.
+                    m.push(
+                        Core::Math,
+                        thread_word(&[
+                            (thread::ADDR_MOD_AB_SEC0_SrcAIncr, 8),
+                            (thread::ADDR_MOD_AB_SEC0_SrcBIncr, 0),
+                            (thread::ADDR_MOD_AB_SEC0_SrcAClear, 0),
+                            (thread::ADDR_MOD_AB_SEC0_SrcBClear, 0),
+                        ])?,
+                    );
+                    m.push(
+                        Core::Math,
+                        thread_word(&[
+                            (thread::ADDR_MOD_DST_SEC0_DestIncr, 8),
+                            (thread::ADDR_MOD_DST_SEC0_DestCR, 0),
+                            (thread::ADDR_MOD_DST_SEC0_FidelityClear, 0),
+                        ])?,
+                    );
+                    for _ in 0..(DST_ROWS / 8) {
                         m.push(
                             Core::Math,
                             MirOp::Mova2d {
                                 use_dst32b_lo: false,
-                                src_row: 8 * band,
+                                src_row: 0,
                                 addr_mod: 0,
                                 move8_rows: true,
                                 reg: out,
-                                at: 8 * band,
+                                at: 0,
                             },
                         );
                     }
