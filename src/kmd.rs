@@ -532,6 +532,9 @@ pub struct Kmd {
     bar2: Bar,
     fd: File,
     window: u32,
+    /// The window the PCIe DMA engine hands its destination address in; see
+    /// [`Kmd`]'s construction.
+    dma_window: u32,
 }
 
 impl Kmd {
@@ -686,6 +689,21 @@ impl Kmd {
             );
             return Err(ttStatus::TT_ERROR_DEVICE);
         }
+        // UMD gives the DMA engine a window of its own (`get_cached_dma_tlb_window`,
+        // `pcie_protocol.cpp:546-556`: "must not alias a window other traffic
+        // could reconfigure"), and window 0 is Blackhole's broadcast window
+        // (`BROADCAST_TLB_INDEX = 0`, `blackhole_implementation.hpp:176`). The
+        // engine also reads the window without being ordered behind the host's
+        // configure, so a dedicated one keeps the two roles apart.
+        let mut dma = abi::AllocateTlb {
+            in_size: 2 * 1024 * 1024,
+            ..Default::default()
+        };
+        call(fd.as_fd(), abi::ALLOCATE_TLB, &mut dma)
+            .map_err(|e| failed("allocating the DMA's TLB window", e))?;
+        if dma.out_id >= NUM_2MIB_WINDOWS {
+            return Err(ttStatus::TT_ERROR_DEVICE);
+        }
 
         Ok(Kmd {
             bar0,
@@ -693,12 +711,18 @@ impl Kmd {
             bar2,
             fd,
             window: tlb.out_id,
+            dma_window: dma.out_id,
         })
     }
 
     /// The window index the driver allocated.
     pub fn window(&self) -> u32 {
         self.window
+    }
+
+    /// The window the PCIe DMA engine writes through, allocated for it alone.
+    pub fn dma_window(&self) -> u32 {
+        self.dma_window
     }
 
     /// Allocate a pinned host buffer the PCIe DMA engine can read.
@@ -868,7 +892,11 @@ impl Kmd {
         if end > BAR0_BYTES {
             return Err(ttStatus::TT_ERROR_BAR0_NOT_DECODED);
         }
-        self.bar0_wc.write_window(offset as usize, bytes);
+        if std::env::var_os("SKAM_UC_WINDOW").is_some() {
+            self.bar0.write_window(offset as usize, bytes);
+        } else {
+            self.bar0_wc.write_window(offset as usize, bytes);
+        }
         flush_writes();
         Ok(())
     }

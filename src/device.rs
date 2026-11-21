@@ -202,6 +202,15 @@ const TLB_CONFIG_BASE: u64 = 0x1FC0_0000;
 const WINDOW: u16 = 0;
 const WINDOW_SIZE: u64 = 2 * 1024 * 1024;
 
+/// AXI response ordering in a TLB configuration word (`IoOrdering`,
+/// `io_window_config.hpp:32-36`): `Strict` completes in issue order, `Relaxed`
+/// makes no promise. Host stores and the DMA engine read the same field, but
+/// UMD gives a DMA window `Relaxed` (`create_dma_tlb_config`,
+/// `pcie_protocol.cpp:352-360`) and its host windows `Strict`.
+const STRICT_AXI: u64 = 1;
+const RELAXED_AXI: u64 = 0;
+
+
 /// The ARC's APB window: `ARC_APB_BAR0_XBAR_OFFSET_START`
 /// (`blackhole_implementation.hpp:222`), the last MiB of BAR0, and the same
 /// window over the NoC (`ARC_NOC_XBAR_ADDRESS_START`, `:237`).
@@ -339,13 +348,17 @@ const DMA_MIN: usize = 4096;
 /// Whether host transfers use the PCIe DMA engine.
 ///
 /// The transcription of `BlackholeDmaTransfer::h2d_start` is in
-/// [`crate::kmd::Kmd::dma_h2d`], but the destination address it is given is the
-/// window's AXI address, and a 2 MiB window is a BAR0 aperture: the engine,
-/// which reaches the card through BAR4, does not complete a transfer aimed
-/// there (measured: the completion marker never lands). UMD's DMA path
-/// allocates its own 4 GiB BAR4 window for exactly this reason
-/// (`get_dma_tlb_size`, `pcie_protocol.cpp:548-560`), and this driver does not
-/// map or configure that class yet.
+/// [`crate::kmd::Kmd::dma_h2d`] and every register write matches UMD
+/// (`blackhole_dma_transfer.cpp:44-80`), including the completion word
+/// (`0xfaca`, host memory, `dma_completion.hpp:14-20`) and the 512 KiB host
+/// buffer. What does not match is the outcome: on this board the engine never
+/// writes the completion word (`flag=0x0`, `en=0x1`, measured over both the
+/// session window and a window allocated for the engine alone, with the
+/// configuration verified and the window configured `Relaxed` as UMD's
+/// `create_dma_tlb_config` does). The destination is a 2 MiB BAR0 window's AXI
+/// address, exactly what UMD hands the engine on Blackhole
+/// (`get_dma_tlb_size` is 2 MiB, `TLB_BASE_2M = 0`, `pcie_protocol.cpp:52-61`),
+/// so the remaining difference is in the engine's bring-up, not in the address.
 const DMA_ENABLED: bool = false;
 
 /// How many times a DMA window's configuration is read back before the card is
@@ -631,6 +644,15 @@ impl Link {
         }
     }
 
+    /// The window the PCIe DMA engine writes through (its own, never the
+    /// host's; on the simulator the one window).
+    fn dma_window(&self) -> u16 {
+        match self {
+            Link::Sim(_) => WINDOW,
+            Link::Driver(kmd) => kmd.dma_window() as u16,
+        }
+    }
+
     fn is_simulated(&self) -> bool {
         matches!(self, Link::Sim(_))
     }
@@ -820,7 +842,7 @@ pub struct Device {
     arch: Architecture,
     /// The configuration the window is known to hold. The registers are
     /// write-only, so this is the only record of the current mapping.
-    shadow: Option<[u32; 3]>,
+    shadow: Option<(u32, [u32; 3])>,
     /// The tile the low-level L1 accessors currently target. Everything is
     /// per tile, so a caller selects one before a per-tile step.
     tile: NocCoord,
@@ -2803,7 +2825,22 @@ impl Device {
 
 impl Device {
     /// Point the window at `address` in `tile`, unless it already is.
-    fn retarget(&mut self, tile: NocCoord, address: u64, write: bool) -> Result<(), ttStatus> {
+    fn retarget(&mut self, tile: NocCoord, address: u64, write: bool, ordering: u64) -> Result<(), ttStatus> {
+        let window = self.link.window();
+        self.retarget_in(window, tile, address, write, ordering)
+    }
+
+    /// [`Device::retarget`] for a named window: the DMA engine writes through
+    /// its own, and the host must not share the one it reconfigures per
+    /// transfer.
+    fn retarget_in(
+        &mut self,
+        window: u16,
+        tile: NocCoord,
+        address: u64,
+        write: bool,
+        ordering: u64,
+    ) -> Result<(), ttStatus> {
         // The window configuration below is Blackhole's: the array's stride,
         // its bit layout and the aperture's size. Quasar's is not transcribed
         // yet, so a host access is refused instead of being aimed at an
@@ -2811,7 +2848,7 @@ impl Device {
         if self.arch != Architecture::Blackhole {
             return Err(ttStatus::TT_ERROR_UNSUPPORTED);
         }
-        let words = tlb_words(address, tile, write)?;
+        let words = tlb_words(address, tile, write, ordering)?;
         // `libttsim` does not model the static virtual channel: its Blackhole
         // `tlb_translate` refuses any `tlb_cfg2` outside `0xE7`
         // (`~/Dev/cpp/ttsim/src/libttsim.cpp:316`), which is exactly the four
@@ -2827,7 +2864,7 @@ impl Device {
         } else {
             words
         };
-        if self.shadow == Some(words) {
+        if self.shadow == Some((u32::from(window), words)) {
             return Ok(());
         }
         // The configuration array is 12 bytes per window on Blackhole
@@ -2836,11 +2873,11 @@ impl Device {
         // configured at `12 * window`. Writing window 0's register while
         // addressing window `n` would retarget another process's window and
         // leave ours unconfigured.
-        let base = TLB_CONFIG_BASE + 12 * u64::from(self.link.window());
+        let base = TLB_CONFIG_BASE + 12 * u64::from(window);
         for (i, word) in words.iter().enumerate() {
             self.bar_write32(base + 4 * i as u64, *word)?;
         }
-        self.shadow = Some(words);
+        self.shadow = Some((u32::from(window), words));
         Ok(())
     }
 
@@ -2856,7 +2893,7 @@ impl Device {
             let base = at & !(WINDOW_SIZE - 1);
             let offset = at - base;
             let here = (bytes.len() - done).min((WINDOW_SIZE - offset) as usize);
-            self.retarget(tile, base, true)?;
+            self.retarget(tile, base, true, RELAXED_AXI)?;
             let bar = self.window_bar_offset() + offset;
             check_bar0(bar, here)?;
             self.link
@@ -2881,7 +2918,7 @@ impl Device {
             let base = at & !(WINDOW_SIZE - 1);
             let offset = at - base;
             let here = (out.len() - done).min((WINDOW_SIZE - offset) as usize);
-            self.retarget(tile, base, false)?;
+            self.retarget(tile, base, false, STRICT_AXI)?;
             let bar = self.window_bar_offset() + offset;
             check_bar0(bar, here)?;
             self.link
@@ -2917,10 +2954,24 @@ impl Device {
         tile: NocCoord,
         base: u64,
         write: bool,
+        ordering: u64,
     ) -> Result<(), ttStatus> {
-        self.retarget(tile, base, write)?;
-        let words = tlb_words(base, tile, write)?;
-        let at = TLB_CONFIG_BASE + 12 * u64::from(self.link.window());
+        let window = self.link.window();
+        self.retarget_verified_in(window, tile, base, write, ordering)
+    }
+
+    /// [`Device::retarget_verified`] for a named window.
+    fn retarget_verified_in(
+        &mut self,
+        window: u16,
+        tile: NocCoord,
+        base: u64,
+        write: bool,
+        ordering: u64,
+    ) -> Result<(), ttStatus> {
+        self.retarget_in(window, tile, base, write, ordering)?;
+        let words = tlb_words(base, tile, write, ordering)?;
+        let at = TLB_CONFIG_BASE + 12 * u64::from(window);
         for attempt in 0..CONFIG_POLLS {
             let landed =
                 (0..3).all(|i| self.bar_read32(at + 4 * i).ok() == Some(words[i as usize]));
@@ -2967,6 +3018,7 @@ impl Device {
         bytes: &[u8],
         dma: &mut crate::kmd::DmaBuffer,
     ) -> Result<(), ttStatus> {
+        let window = self.link.dma_window();
         let mut done = 0usize;
         while done < bytes.len() {
             let at = address + done as u64;
@@ -2974,10 +3026,11 @@ impl Device {
             let offset = at - base;
             let room = (WINDOW_SIZE - offset) as usize;
             let here = (bytes.len() - done).min(room).min(dma.size);
-            self.retarget_verified(tile, base, true)?;
+            self.retarget_verified_in(window, tile, base, true, RELAXED_AXI)?;
             // The engine reads the window at its AXI address, which is the
-            // window's offset in BAR0 (`architecture_tlbs.cpp:22-36`).
-            let window_axi = self.window_bar_offset() + offset;
+            // window's offset in BAR0 (`architecture_tlbs.cpp:22-40`: the 2 MiB
+            // class's `bar_offset` is 0, so the address is `id * 2 MiB`).
+            let window_axi = u64::from(window) * WINDOW_SIZE + offset;
             let axi = u32::try_from(window_axi).map_err(|_| ttStatus::TT_ERROR_ARGUMENT)?;
             let Link::Driver(kmd) = &self.link else {
                 return Err(ttStatus::TT_ERROR_UNSUPPORTED);
@@ -3059,7 +3112,7 @@ const SIM_TLB_CFG2_UNMODELLED: u32 = (0b11 << 6) | (1 << 9) | (1 << 11) | (0b11 
 /// `IoOrdering::Strict`. A window without a static VC is arbitrated per
 /// transaction, which is what made every host store wait for its own round
 /// trip.
-fn tlb_words(base_address: u64, tile: NocCoord, write: bool) -> Result<[u32; 3], ttStatus> {
+fn tlb_words(base_address: u64, tile: NocCoord, write: bool, ordering: u64) -> Result<[u32; 3], ttStatus> {
     if base_address % WINDOW_SIZE != 0 {
         let _ = base_address;
         return Err(ttStatus::TT_ERROR_WINDOW_ALIGNMENT);
@@ -3074,8 +3127,6 @@ fn tlb_words(base_address: u64, tile: NocCoord, write: bool) -> Result<[u32; 3],
     const STATIC_VC: u32 = 73;
     const STATIC_VC_BUDDY: u32 = 75;
     const STATIC_VC_CLASS: u32 = 76;
-    /// Strict AXI response ordering (`IoOrdering::Strict`).
-    const STRICT_AXI: u64 = 1;
 
     let mut words = [0u32; 3];
     place(
@@ -3088,7 +3139,7 @@ fn tlb_words(base_address: u64, tile: NocCoord, write: bool) -> Result<[u32; 3],
     place(&mut words, Y_END, 6, u64::from(tile.y()));
     // NoC #0: the only NoC libttsim decodes.
     place(&mut words, NOC, 1, 0);
-    place(&mut words, ORDERING, 2, STRICT_AXI);
+    place(&mut words, ORDERING, 2, ordering);
     place(&mut words, STATIC_VC, 1, 1);
     place(&mut words, STATIC_VC_BUDDY, 1, u64::from(!write));
     place(&mut words, STATIC_VC_CLASS, 2, 0);
