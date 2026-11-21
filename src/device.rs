@@ -669,6 +669,20 @@ impl Device {
         self.link.is_simulated()
     }
 
+    /// Host memory pinned for the card's NoC, or the reason there is none.
+    ///
+    /// The simulator serves no host DMA (it has no host-region callbacks
+    /// bound), so only the driver link can pin.
+    pub(crate) fn host_dma_buffer(
+        &self,
+        bytes: usize,
+    ) -> Result<crate::kmd::HostDma, ttStatus> {
+        match &self.link {
+            Link::Driver(kmd) => kmd.allocate_host_dma(bytes),
+            Link::Sim(_) => Err(ttStatus::TT_ERROR_UNSUPPORTED),
+        }
+    }
+
     /// The architecture this device was opened as.
     pub fn arch(&self) -> Architecture {
         self.arch
@@ -793,12 +807,12 @@ pub const EXEC_SUBORDINATES: [Image; 4] = [
 
 /// RISCV NC's mover image (`tt_isa::arch::blackhole::dm::nc`), reached through the stub at NC's
 /// reset PC.
-#[cfg(all(test, feature = "firmware"))]
+#[cfg(feature = "firmware")]
 pub const DM_NC: &[u8] = include_bytes!(env!("FIRMWARE_DM_NC"));
 
 /// RISCV B's data mover (`tt_isa::arch::blackhole::dm`), loaded at [`tt_isa::arch::blackhole::dm::IMAGE_BASE`]
 /// and reached through the jump the loader writes at its hardwired reset PC.
-#[cfg(all(test, feature = "firmware"))]
+#[cfg(feature = "firmware")]
 pub const DM_B: &[u8] = include_bytes!(env!("FIRMWARE_DM_B"));
 
 /// Every image this build produced, by name, with its load address.
@@ -903,6 +917,10 @@ pub struct Device {
     /// The CB interface table's L1 address, from the launch's arguments, so a
     /// timed-out launch can say which buffer each role is waiting on.
     iface_at: u32,
+    /// The tile's data movers, once a bulk host transfer has started them.
+    /// `None` until then, and always on the simulator, which serves no host
+    /// DMA.
+    pub(crate) movers: Option<crate::host_dma::Movers>,
 }
 
 impl Device {
@@ -946,6 +964,7 @@ impl Device {
             dram_dirty: false,
             installed: None,
             iface_at: 0,
+            movers: None,
         }
     }
 
@@ -1615,6 +1634,11 @@ impl Device {
         self.tile = tile;
     }
 
+    /// The tile the low-level accessors currently target.
+    pub(crate) fn selected_tile(&self) -> NocCoord {
+        self.tile
+    }
+
     /// Tensix rows in the logical grid (`grid.y` runs `0..rows`).
     pub fn rows(&self) -> usize {
         self.tiles.len() / self.columns
@@ -1652,7 +1676,7 @@ impl Device {
     /// NoC endpoint resolved from the bank id (`get_noc_addr_from_bank_id`,
     /// `dataflow_api_addrgen.h:516-533`). Splitting it needs no table: the
     /// channel is the quotient and the offset the remainder.
-    fn dram_at(&self, address: u64) -> Result<(u8, u64), ttStatus> {
+    pub(crate) fn dram_at(&self, address: u64) -> Result<(u8, u64), ttStatus> {
         if address & INTERLEAVED_TAG != 0 {
             // A striped tensor has no single channel; its pages do.
             return Err(ttStatus::TT_ERROR_DRAM_RANGE);
@@ -1770,7 +1794,11 @@ impl Device {
 
     /// One striped tensor's pages, host side: page `p` goes to channel
     /// `p % channels`, as the core's address arithmetic expects.
-    fn dram_write_interleaved(&mut self, handle: u64, bytes: &[u8]) -> Result<(), ttStatus> {
+    pub(crate) fn dram_write_interleaved(
+        &mut self,
+        handle: u64,
+        bytes: &[u8],
+    ) -> Result<(), ttStatus> {
         let (page, base) = match self.interleaved_at(handle) {
             Some(layout) => (layout.page as usize, layout.base.clone()),
             None => return Err(ttStatus::TT_ERROR_DRAM_RANGE),
@@ -1857,6 +1885,9 @@ impl Device {
     pub fn dram_write(&mut self, address: u64, bytes: &[u8]) -> Result<(), ttStatus> {
         self.dram_dirty = true;
         if address & INTERLEAVED_TAG != 0 {
+            if crate::host_dma::admits(self, bytes.len()) {
+                return self.mover_write_interleaved(address, bytes);
+            }
             return self.dram_write_interleaved(address, bytes);
         }
         let dram = self.dram()?;
@@ -1867,6 +1898,9 @@ impl Device {
         {
             let _ = (bytes.len(), address);
             return Err(ttStatus::TT_ERROR_DRAM_RANGE);
+        }
+        if crate::host_dma::admits(self, bytes.len()) {
+            return self.mover_write_channel(index, offset, bytes);
         }
         let ep = dram.endpoint(index).ok_or(ttStatus::TT_ERROR_DRAM_RANGE)?;
         if DMA_ENABLED && bytes.len() >= DMA_MIN && self.dma_write(ep, offset, bytes)? {
@@ -2348,14 +2382,38 @@ impl Device {
             // The tile booted again, so nothing of a module is staged on it.
             self.installed = None;
             self.exec_started.push(self.tile);
+            // The executors now stand where the movers were: a later bulk
+            // transfer loads and starts them again.
+            if self
+                .movers
+                .as_ref()
+                .is_some_and(|movers| movers.tile == self.tile)
+            {
+                if let Some(movers) = self.movers.as_mut() {
+                    movers.running = false;
+                }
+            }
             Ok(())
         }
+    }
+
+    /// Forget that `tile` runs its executors: after this, the next launch
+    /// stages and starts them again.
+    ///
+    /// The data movers replace `exec_b` and `exec_nc` on the tile, so whatever
+    /// the executors had staged there is gone.
+    pub(crate) fn forget_tile_firmware(&mut self, tile: NocCoord) {
+        self.exec_started.retain(|&t| t != tile);
+        self.placed.retain(|&(t, _, _, _)| t != tile);
+        let (x, y) = (tile.x(), tile.y());
+        self.staged.retain(|&(sx, sy, _), _| (sx, sy) != (x, y));
+        self.installed = None;
     }
 
     /// Load NC's image at `at` and leave NC held, with the jump that starts it
     /// at its reset PC.
     #[cfg(feature = "firmware")]
-    fn load_held_nc(&mut self, image: &[u8], at: u64) -> Result<(), ttStatus> {
+    pub(crate) fn load_held_nc(&mut self, image: &[u8], at: u64) -> Result<(), ttStatus> {
         self.set_core_reset(Core::NC, true)?;
         self.l1_write(at, image)?;
         let stub = tt_isa::arch::blackhole::dm::nc::stub(at);
@@ -3052,7 +3110,7 @@ impl Device {
         Ok(())
     }
 
-    fn set_core_reset(&mut self, core: Core, held: bool) -> Result<(), ttStatus> {
+    pub(crate) fn set_core_reset(&mut self, core: Core, held: bool) -> Result<(), ttStatus> {
         let current = self.read32(soft_reset_register())?;
         let updated = if held {
             current | soft_reset_mask(core)

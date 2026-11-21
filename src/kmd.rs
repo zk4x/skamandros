@@ -40,7 +40,7 @@
 //! `device::SILICON_MIN_WAIT`).
 
 use std::fs::File;
-use std::os::fd::{AsFd, AsRawFd, BorrowedFd};
+use std::os::fd::{AsFd, AsRawFd, BorrowedFd, FromRawFd};
 use std::path::Path;
 
 use crate::status::ttStatus;
@@ -93,10 +93,47 @@ pub mod abi {
     pub const QUERY_MAPPINGS: u64 = io(2);
     pub const ALLOCATE_DMA_BUF: u64 = io(3);
     pub const GET_DRIVER_INFO: u64 = io(5);
+    pub const PIN_PAGES: u64 = io(7);
     pub const LOCK_CTL: u64 = io(8);
+    pub const UNPIN_PAGES: u64 = io(10);
     pub const ALLOCATE_TLB: u64 = io(11);
     pub const FREE_TLB: u64 = io(12);
     pub const SET_NOC_CLEANUP: u64 = io(14);
+
+    /// `tenstorrent_pin_pages_in` followed by
+    /// `tenstorrent_pin_pages_out_extended` (`ioctl.h:169-189`): the driver
+    /// writes `in_output_size_bytes` of output, so asking for 16 gets the NoC
+    /// address as well as the IOVA.
+    #[repr(C)]
+    #[derive(Default)]
+    pub struct PinPages {
+        pub in_output_size_bytes: u32,
+        pub in_flags: u32,
+        pub in_virtual_address: u64,
+        pub in_size: u64,
+        pub out_physical_address: u64,
+        pub out_noc_address: u64,
+    }
+
+    /// `tenstorrent_unpin_pages` (`ioctl.h:192-204`).
+    #[repr(C)]
+    #[derive(Default)]
+    pub struct UnpinPages {
+        pub in_virtual_address: u64,
+        pub in_size: u64,
+        pub in_reserved: u64,
+    }
+
+    /// `tenstorrent_pin_pages_in.flags` (`ioctl.h:169-173`).
+    pub mod pin {
+        /// The caller attests the pages are physically contiguous.
+        pub const CONTIGUOUS: u32 = 1;
+        /// Map the pages for the card's NoC (through the outbound iATU) and
+        /// return the NoC address that reaches them.
+        pub const NOC_DMA: u32 = 2;
+        pub const NOC_TOP_DOWN: u32 = 4;
+        pub const READ_ONLY: u32 = 8;
+    }
 
     /// `tenstorrent_mapping.mapping_id` (`ioctl.h:35-40`). Resource numbers are
     /// PCI BARs 0, 2 and 4 — not array indices — and each BAR has an uncached
@@ -516,6 +553,66 @@ impl Drop for DmaBuffer {
     }
 }
 
+/// Host memory the card's own movers read and write.
+///
+/// The bytes are an ordinary anonymous mapping pinned with `PIN_PAGES` and
+/// `TENSTORRENT_PIN_PAGES_NOC_DMA` (`ioctl.h:169-189`), which returns the NoC
+/// address a mover's `HOST_READ` names. The mapping is cacheable, so the host
+/// fills it at cache speed; a driver DMA-buf is mapped write-combining, and
+/// storing a chunk into it costs more than the transfer it feeds.
+///
+/// Above one page the mapping is a 1 GiB hugepage, as metalium-rs's
+/// `HostBuffer::pin`: a guest whose IOMMU does not translate (`iommu=pt`) can
+/// only pin physically contiguous memory, and a hugepage is how more than one
+/// page stays contiguous.
+pub struct HostDma {
+    /// The pinned mapping's own handle on the device, so the unpin outlives
+    /// the `Kmd` that made it.
+    fd: std::os::fd::OwnedFd,
+    buffer: *mut u8,
+    len: usize,
+    noc_address: u64,
+}
+
+// The mapping is host memory owned by this descriptor, not shared state.
+unsafe impl Send for HostDma {}
+
+impl Drop for HostDma {
+    fn drop(&mut self) {
+        let mut arg = abi::UnpinPages {
+            in_virtual_address: self.buffer as u64,
+            in_size: self.len as u64,
+            ..Default::default()
+        };
+        // Best effort: a driver that has already released the pin refuses it,
+        // and the close below releases it anyway.
+        let _ = call(self.fd.as_fd(), abi::UNPIN_PAGES, &mut arg);
+        // SAFETY: the region was mapped in `Kmd::allocate_host_dma` with this
+        // base and length, and nothing borrows it after `drop` begins.
+        unsafe { libc::munmap(self.buffer.cast(), self.len) };
+    }
+}
+
+impl HostDma {
+    /// The buffer's bytes, to fill. Only while nothing on the card is reading
+    /// or writing them.
+    pub fn as_mut_slice(&mut self) -> &mut [u8] {
+        // SAFETY: `len` mapped bytes owned by this value, and `&mut self` is
+        // the only borrow.
+        unsafe { std::slice::from_raw_parts_mut(self.buffer, self.len) }
+    }
+
+    /// Bytes of the buffer.
+    pub fn len(&self) -> usize {
+        self.len
+    }
+
+    /// Where a card mover reaches the buffer's first byte.
+    pub fn noc_address(&self) -> u64 {
+        self.noc_address
+    }
+}
+
 /// One Blackhole reached through one `/dev/tenstorrent/N`.
 /// Holds the file descriptor the driver ties the session lock and the cleanup
 /// write to, BAR0 in both of the driver's views, and the 2 MiB window the driver
@@ -777,6 +874,94 @@ impl Kmd {
             completion: unsafe { mapping.cast::<u8>().add(size) }.cast(),
             completion_pa: arg.output.physical_address + size as u64,
             len: total,
+        })
+    }
+
+    /// Allocate `size` bytes of host memory pinned for the card's NoC.
+    ///
+    /// `PIN_PAGES` with `TENSTORRENT_PIN_PAGES_CONTIGUOUS | NOC_DMA`
+    /// (`ioctl.h:169-175`) pins an anonymous mapping and returns the NoC
+    /// address a mover's `HOST_READ` names
+    /// (`tenstorrent_pin_pages_out_extended.noc_address`, `ioctl.h:183-189`).
+    /// The mapping is `MAP_POPULATE`d first: the driver pins pages that already
+    /// exist, and leaving them to fault in during the transfer would move the
+    /// cost into the wrong place.
+    ///
+    /// tt-metal/UMD: `sysmem_manager.cpp`'s `map_hugepage_to_noc` and
+    /// `PCIDevice::allocate_pcie_dma_buffer`'s NOC flag
+    /// (`pci_device.cpp:691-695`).
+    pub fn allocate_host_dma(&self, size: usize) -> Result<HostDma, ttStatus> {
+        const PAGE: usize = 4096;
+        const HUGE: usize = 1 << 30;
+        if size == 0 {
+            return Err(ttStatus::TT_ERROR_ALLOC_ZERO);
+        }
+        if size > HUGE {
+            // One buffer is one hugepage: metalium-rs's `HostBuffer::pin`.
+            return Err(ttStatus::TT_ERROR_ALLOC_ZERO);
+        }
+        let huge = size > PAGE;
+        let (len, extra, flags) = if huge {
+            (
+                HUGE,
+                libc::MAP_HUGETLB | (30 << libc::MAP_HUGE_SHIFT),
+                abi::pin::CONTIGUOUS,
+            )
+        } else {
+            (PAGE, 0, 0)
+        };
+        // SAFETY: an anonymous private mapping; nothing else refers to it.
+        let mapping = unsafe {
+            libc::mmap(
+                std::ptr::null_mut(),
+                len,
+                libc::PROT_READ | libc::PROT_WRITE,
+                libc::MAP_PRIVATE | libc::MAP_ANONYMOUS | libc::MAP_POPULATE | extra,
+                -1,
+                0,
+            )
+        };
+        if mapping == libc::MAP_FAILED {
+            let error = std::io::Error::last_os_error();
+            eprintln!(
+                "libskamandros: pinning {size} bytes of host memory needs a 1 GiB hugepage \
+                 ({error}); reserve some (nr_hugepages)"
+            );
+            return Err(ttStatus::TT_ERROR_ALLOC_ZERO);
+        }
+        let buffer = mapping.cast::<u8>();
+        let mut arg = abi::PinPages {
+            in_output_size_bytes: 16,
+            in_flags: flags | abi::pin::NOC_DMA,
+            in_virtual_address: buffer as u64,
+            in_size: len as u64,
+            ..Default::default()
+        };
+        if let Err(error) = call(self.fd.as_fd(), abi::PIN_PAGES, &mut arg) {
+            // SAFETY: mapped above and not yet shared.
+            unsafe { libc::munmap(mapping, len) };
+            return Err(failed("pinning host memory", error));
+        }
+        if arg.out_noc_address == 0 {
+            // SAFETY: as above.
+            unsafe { libc::munmap(mapping, len) };
+            return Err(ttStatus::TT_ERROR_DEVICE);
+        }
+        // The unpin at drop must outlive this device: a descriptor of its own,
+        // not a borrow of the one `Kmd` holds.
+        let fd = unsafe { libc::dup(self.fd.as_raw_fd()) };
+        if fd < 0 {
+            return Err(failed(
+                "duplicating the device descriptor",
+                std::io::Error::last_os_error(),
+            ));
+        }
+        Ok(HostDma {
+            // SAFETY: `dup` returned a fresh descriptor this value owns.
+            fd: unsafe { std::os::fd::OwnedFd::from_raw_fd(fd) },
+            buffer,
+            len,
+            noc_address: arg.out_noc_address,
         })
     }
 

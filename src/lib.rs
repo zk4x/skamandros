@@ -17,6 +17,7 @@ mod compile;
 mod debug;
 mod device;
 mod encode;
+mod host_dma;
 mod ir;
 mod kmd;
 mod lock_dst;
