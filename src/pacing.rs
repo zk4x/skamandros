@@ -26,6 +26,10 @@ use crate::mir::{Core, MachineKernel, MirOp};
 use crate::status::ttStatus;
 
 /// The counter of one circular buffer.
+///
+/// `received` and `acked` are the two 16-bit halves of one L1 word
+/// (`riscv.rs::cb::COUNTERS`), so every step masks to 16 bits: the model has to
+/// wrap at 65,536 exactly where the halfwords do.
 #[derive(Debug, Default, Clone, Copy)]
 struct CbCounters {
     pages: u32,
@@ -67,7 +71,14 @@ impl Role {
                 _ => {}
             }
         }
-        Self { core, ops, pc: 0, loops: Vec::new(), exits, done: false }
+        Self {
+            core,
+            ops,
+            pc: 0,
+            loops: Vec::new(),
+            exits,
+            done: false,
+        }
     }
 
     /// The op the role is about to run, if any.
@@ -121,8 +132,12 @@ impl Role {
                 // The counters are L1 halfwords: a CB whose consumer has run
                 // ahead of its producer wraps, and `reserve_back`'s unsigned
                 // compare then admits the producer. The model has to wrap the
-                // same way, or it reports a stall the silicon does not have.
-                let free = cb_counters.pages.wrapping_sub(cb_counters.received.wrapping_sub(cb_counters.acked));
+                // same way, or it reports a stall the silicon does not have:
+                // tt-metal keeps `fifo_num_pages - (received - acked)` in a
+                // `uint16_t` (`dataflow_api.h:421-424`), and the emitted poll
+                // truncates to 16 bits (`riscv.rs::cb::reserve_back`).
+                let in_flight = cb_counters.received.wrapping_sub(cb_counters.acked) & 0xFFFF;
+                let free = cb_counters.pages.wrapping_sub(in_flight) & 0xFFFF;
                 if free < n {
                     return false;
                 }
@@ -131,13 +146,13 @@ impl Role {
             }
             MirOp::CbPush { cb, n } => {
                 let cb_counters = pace.cb_counters_mut(cb.0);
-                cb_counters.received = cb_counters.received.wrapping_add(n);
+                cb_counters.received = cb_counters.received.wrapping_add(n) & 0xFFFF;
                 self.pc += 1;
                 true
             }
             MirOp::CbWait { cb, n } => {
                 let cb_counters = pace.cb_counters(cb.0);
-                if cb_counters.received.wrapping_sub(cb_counters.acked) < n {
+                if (cb_counters.received.wrapping_sub(cb_counters.acked) & 0xFFFF) < n {
                     return false;
                 }
                 self.pc += 1;
@@ -145,7 +160,7 @@ impl Role {
             }
             MirOp::CbPop { cb, n } => {
                 let cb_counters = pace.cb_counters_mut(cb.0);
-                cb_counters.acked = cb_counters.acked.wrapping_add(n);
+                cb_counters.acked = cb_counters.acked.wrapping_add(n) & 0xFFFF;
                 self.pc += 1;
                 true
             }
@@ -219,7 +234,14 @@ impl Pace {
         let mut cbs = BTreeMap::new();
         for (cb, info) in m.cbs.iter() {
             let pages = u32::try_from(info.len).unwrap_or(0);
-            cbs.insert(cb.0, CbCounters { pages, received: 0, acked: 0 });
+            cbs.insert(
+                cb.0,
+                CbCounters {
+                    pages,
+                    received: 0,
+                    acked: 0,
+                },
+            );
         }
         let mut sems = BTreeMap::new();
         for &(sem, value) in &m.sems {
@@ -257,7 +279,13 @@ impl Pace {
 /// `Err` carries the op every role is blocked on, in `[Reader, Unpack, Math,
 /// Pack, Writer]` order; a role that finished reports `None`.
 pub(crate) fn stalled(m: &MachineKernel) -> Result<(), Vec<(Core, Option<MirOp>)>> {
-    let cores = [Core::Reader, Core::Unpack, Core::Math, Core::Pack, Core::Writer];
+    let cores = [
+        Core::Reader,
+        Core::Unpack,
+        Core::Math,
+        Core::Pack,
+        Core::Writer,
+    ];
     let mut roles: Vec<Role> = cores.iter().map(|&c| Role::new(m, c)).collect();
     let mut pace = Pace::new(m);
     // The bound is what the streams themselves imply, not a guess: an op
@@ -307,7 +335,12 @@ pub(crate) fn stalled(m: &MachineKernel) -> Result<(), Vec<(Core, Option<MirOp>)
         if roles.iter().all(|r| r.done) {
             if std::env::var_os("SKAM_DEBUG").is_some() {
                 for role in &roles {
-                    eprintln!("pace done: {:?} pc {} of {}", role.core, role.pc, role.ops.len());
+                    eprintln!(
+                        "pace done: {:?} pc {} of {}",
+                        role.core,
+                        role.pc,
+                        role.ops.len()
+                    );
                 }
             }
             return Ok(());
@@ -316,7 +349,13 @@ pub(crate) fn stalled(m: &MachineKernel) -> Result<(), Vec<(Core, Option<MirOp>)
             if std::env::var_os("SKAM_DEBUG").is_some() {
                 eprintln!("pace: {pace:?}");
                 for role in &roles {
-                    eprintln!("pace: {:?} at op {} of {}, loops {:?}", role.core, role.pc, role.ops.len(), role.loops);
+                    eprintln!(
+                        "pace: {:?} at op {} of {}, loops {:?}",
+                        role.core,
+                        role.pc,
+                        role.ops.len(),
+                        role.loops
+                    );
                     let from = role.pc.saturating_sub(6);
                     let to = (role.pc + 6).min(role.ops.len());
                     for at in from..to {

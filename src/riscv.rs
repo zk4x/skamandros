@@ -365,6 +365,13 @@ pub mod cb {
     /// core, and a load of L1 can be served stale from the L0 cache
     /// (`MemoryOrdering.md:59-60`); the `0x0ff0_000f` below is `fence`, the
     /// word a RISC-V assembler emits for it.
+    ///
+    /// The difference is truncated to 16 bits because the counters are the two
+    /// halves of one L1 word (`COUNTERS`): tt-metal keeps it in a `uint16_t`
+    /// (`dataflow_api.h:421-424`, `free_space_pages_wrap`), so `received` and
+    /// `acked` wrap together at 65,536. Widened to 32 bits, a consumer that has
+    /// acked every page while the producer has already pushed the next one reads
+    /// `pages - (0 - 65535)` = 65,536 free pages and writes into a full ring.
     pub fn reserve_back(
         a: &mut Asm,
         base: u8,
@@ -380,6 +387,8 @@ pub mod cb {
         a.word(lhu(u, p, COUNTERS + 2));
         a.word(lhu(t, p, COUNTERS));
         a.word(sub(u, u, t));
+        a.word(slli(u, u, 16));
+        a.word(srli(u, u, 16));
         a.word(lw(t, p, NUM_PAGES));
         a.word(sub(t, t, u));
         a.li(u, n);
@@ -392,6 +401,10 @@ pub mod cb {
     /// No cache flush in the loop: this copies tt-metal's asymmetry, whose
     /// `cb_wait_front` polls without `invalidate_l1_cache`
     /// (`dataflow_api.h:474-484`) where `cb_reserve_back` polls with it.
+    ///
+    /// The difference is truncated to 16 bits for the same reason as
+    /// [`reserve_back`]: tt-metal assigns it to a `uint16_t`
+    /// (`dataflow_api.h:479-484`), and the counters wrap together at 65,536.
     pub fn wait_front(a: &mut Asm, base: u8, cb: u32, n: u32, s: [u8; 3]) -> Result<(), ttStatus> {
         let [p, t, u] = s;
         base_of(a, base, cb, p)?;
@@ -400,6 +413,8 @@ pub mod cb {
         a.word(lhu(u, p, COUNTERS + 2));
         a.word(lhu(t, p, COUNTERS));
         a.word(sub(u, u, t));
+        a.word(slli(u, u, 16));
+        a.word(srli(u, u, 16));
         a.li(t, n);
         a.bltu_label(u, t, top);
         Ok(())
@@ -655,5 +670,29 @@ mod tests {
         cb::wait_front(&mut w, reg::A6, 3, 1, [reg::T0, reg::T1, reg::T2]);
         let w = w.finish().expect("wait_front assembles");
         assert_ne!(w[1], 0x0ff0_000f);
+    }
+
+    /// The counters are the two halves of one word and wrap at 65,536, so the
+    /// poll truncates `received - acked` to 16 bits: tt-metal keeps it in a
+    /// `uint16_t` (`dataflow_api.h:421-424`, `:479-484`). Widened to 32 bits,
+    /// `received = 0, acked = 65535` reads 65,536 free pages and the producer
+    /// writes into a full ring — measured on the card as one corrupted answer
+    /// page every 65,536 pushes.
+    #[test]
+    fn the_cb_poll_truncates_the_counter_difference() {
+        let truncate = [slli(reg::T2, reg::T2, 16), srli(reg::T2, reg::T2, 16)];
+        let mut r = Asm::default();
+        cb::reserve_back(&mut r, reg::A6, 3, 1, [reg::T0, reg::T1, reg::T2]);
+        let r = r.finish().expect("reserve_back assembles");
+        assert_eq!(r[4], sub(reg::T2, reg::T2, reg::T1));
+        assert_eq!(r[5..7], truncate);
+        // The truncation must land before the free-space arithmetic.
+        assert_eq!(r[7], lw(reg::T1, reg::T0, cb::NUM_PAGES));
+
+        let mut w = Asm::default();
+        cb::wait_front(&mut w, reg::A6, 3, 1, [reg::T0, reg::T1, reg::T2]);
+        let w = w.finish().expect("wait_front assembles");
+        assert_eq!(w[3], sub(reg::T2, reg::T2, reg::T1));
+        assert_eq!(w[4..6], truncate);
     }
 }
