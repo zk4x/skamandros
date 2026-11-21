@@ -425,22 +425,25 @@ pub fn reg_sync(m: &mut MachineKernel) -> Result<(), ttStatus> {
     // the first of the group, and that is the one `take_at`/`post_at` keep.
     let mut paired: BTreeSet<(Edge, usize)> = BTreeSet::new();
     seams.retain(|(edge, _, take)| paired.insert((*edge, *take)));
-    // A pacing semaphore starts with exactly the tokens the program takes
-    // before its first post: a take whose position is past the edge's first
-    // post needs no credit, because at runtime it finds that post's token. A
-    // token too many is not a deadlock but worse -- the consumer runs a whole
-    // section ahead and overwrites `Dst` while the producer still reads it,
-    // and only some of the tiles are lost.
-    let mut first_post: BTreeMap<Edge, usize> = BTreeMap::new();
-    for &(edge, post, _) in &seams {
-        first_post
-            .entry(edge)
-            .and_modify(|first| *first = (*first).min(post))
-            .or_insert(post);
-    }
+    // A pacing semaphore starts with one token per hand-off the body performs.
+    //
+    // Every `take` of a body must be covered, not only the takes that precede
+    // the producer's first post in the *pre-fusion* order: the five roles are
+    // separate programs and the schedule is the hardware's, so a role can reach
+    // all of its body's takes before the producer gets to run again. Counting
+    // only the takes before the first post left three credits against a
+    // ten-section body whose first wrap take sat one op *before* the data post
+    // that unblocks the packer — each role waiting for the other's next
+    // instruction, a true deadlock (measured: `l2`, `ssm_norm`, `rms_norm`).
+    //
+    // Running a body ahead is safe because `Dst` liveness gives each section of
+    // a loop body its own tile for the whole body (`alloc_dsts` pins unpack
+    // targets to the body's end), so a producer writing section `n+1` cannot
+    // touch the tile the packer is still reading for section `n`; a body with
+    // more sections than `Dst` slots is refused there instead.
     let mut reuse: Vec<(Edge, usize, u8)> = Vec::new();
-    for &(edge, post, take) in &seams {
-        if edge.kind != EdgeKind::Wrap || take >= first_post[&edge] {
+    for &(edge, post, _) in &seams {
+        if edge.kind != EdgeKind::Wrap {
             continue;
         }
         match reuse.iter_mut().find(|(e, _, _)| *e == edge) {
