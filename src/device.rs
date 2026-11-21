@@ -381,6 +381,18 @@ pub const BUDGET: u64 = 400_000;
 /// core is not doing this" rather than "the host asked too quickly".
 pub const SILICON_MIN_WAIT: std::time::Duration = std::time::Duration::from_secs(1);
 
+/// How long a launch may take on silicon before the host calls it stuck.
+///
+/// A launch is not a mailbox the firmware answers in microseconds: the bound has
+/// to cover the longest kernel, and a single-tile dense projection reads its
+/// weight one page at a time — the lm head is 7,760 output tiles times 160
+/// K-blocks, 1.24 M page pairs, which does not finish inside
+/// [`SILICON_MIN_WAIT`]. Sixty seconds is far above any kernel this compiler
+/// emits and still short enough that a genuinely stuck core is reported within
+/// one run. The simulator keeps its own bound, since its wall clock is not the
+/// model's.
+pub const SILICON_LAUNCH_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(60);
+
 /// Simulated cycles advanced between two polls of a mailbox word.
 const CYCLES_PER_POLL: u32 = 512;
 
@@ -2549,7 +2561,8 @@ impl Device {
     ) -> Result<(), ttStatus> {
         let mut waited = 0u64;
         let started = std::time::Instant::now();
-        let limit = std::time::Duration::from_nanos(BUDGET).max(SILICON_MIN_WAIT);
+        // A launch's bound is its own: see `SILICON_LAUNCH_TIMEOUT`.
+        let limit = std::time::Duration::from_nanos(BUDGET).max(SILICON_LAUNCH_TIMEOUT);
         // Asked once: the loop runs per poll and must stay two reads.
         let debug = crate::runtime::debug_enabled();
         loop {
