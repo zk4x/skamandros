@@ -234,7 +234,7 @@ const NIU_NODE_ID: u64 = 0x1FD0_4044;
 const _: () = assert!(NIU_NODE_ID + 0xBC == NIU_CFG_0);
 
 /// `BlackholeArcMessageQueue` (`blackhole_arc_message_queue.hpp:51-58`): an
-/// eight-word header of double-wrapping pointers, then two rings of eight-word
+/// eight-word header of double-wrapping pointers, then two buffers of eight-word
 /// entries, the requests and then the responses.
 const ARC_QUEUE_HEADER_BYTES: u64 = 32;
 const ARC_QUEUE_ENTRY_BYTES: u64 = 32;
@@ -1409,10 +1409,11 @@ impl Device {
     /// `base + index * (32 + 2 * entries * 32)` bytes
     /// (`get_blackhole_arc_message_queue`, `blackhole_arc_message_queue.cpp:144-167`).
     /// A queue is an eight-word header of double-wrapping read/write pointers
-    /// followed by a request ring and a response ring of eight-word entries. The
-    /// request is written at the write pointer, the pointer is bumped, and the
-    /// ARC is rung with the APB doorbell; the response is taken from the response
-    /// ring once its write pointer moves, and its read pointer is bumped.
+    /// followed by a request buffer and a response buffer of eight-word entries.
+    /// The request is written at the write pointer, the pointer is bumped, and
+    /// the ARC is rung with the APB doorbell; the response is taken from the
+    /// response buffer once its write pointer moves, and its read pointer is
+    /// bumped.
     fn arc_msg(&mut self, code: u32) -> Result<u32, ttStatus> {
         use tt_isa::arch::blackhole::arc;
         let arc_tile = arc::arc_tile();
@@ -1446,11 +1447,11 @@ impl Device {
             );
             return Err(ttStatus::TT_ERROR_TELEMETRY);
         }
-        let ring = 2 * entries;
+        let slots = 2 * entries;
         let started = std::time::Instant::now();
 
-        // Room in the request ring: it is full when the read pointer is one ring
-        // behind the write pointer (`push_request`,
+        // Room in the request buffer: it is full when the read pointer is one
+        // buffer behind the write pointer (`push_request`,
         // `blackhole_arc_message_queue.cpp:53-70`).
         let write_at = queue + 4 * ARC_REQUEST_WPTR;
         let mut wptr = u64::from(self.arc_word(arc_tile, write_at)?);
@@ -1469,7 +1470,7 @@ impl Device {
         request[0..4].copy_from_slice(&code.to_le_bytes());
         let entry = queue + ARC_QUEUE_HEADER_BYTES + (wptr % entries) * ARC_QUEUE_ENTRY_BYTES;
         self.window_write(arc_tile, entry, &request)?;
-        wptr = (wptr + 1) % ring;
+        wptr = (wptr + 1) % slots;
         self.window_write(arc_tile, write_at, &(wptr as u32).to_le_bytes())?;
 
         // Ring the doorbell: tt-metal writes `ARC_FW_INT_VAL` to `ARC_FW_INT_ADDR`
@@ -1489,7 +1490,7 @@ impl Device {
             )?;
         }
 
-        // The response: its ring's write pointer moves off the read pointer
+        // The response: its buffer's write pointer moves off the read pointer
         // (`pop_response`, `blackhole_arc_message_queue.cpp:72-99`).
         let read_at = queue + 4 * ARC_RESPONSE_RPTR;
         let mut rptr = u64::from(self.arc_word(arc_tile, read_at)?);
@@ -1508,7 +1509,7 @@ impl Device {
         let at =
             queue + ARC_QUEUE_HEADER_BYTES + (entries + rptr % entries) * ARC_QUEUE_ENTRY_BYTES;
         self.window_read(arc_tile, at, &mut response)?;
-        rptr = (rptr + 1) % ring;
+        rptr = (rptr + 1) % slots;
         self.window_write(arc_tile, read_at, &(rptr as u32).to_le_bytes())?;
 
         let word = u32::from_le_bytes(response[0..4].try_into().expect("four bytes"));
@@ -2795,6 +2796,21 @@ impl Device {
             return Err(ttStatus::TT_ERROR_UNSUPPORTED);
         }
         let words = tlb_words(address, tile, write)?;
+        // `libttsim` does not model the static virtual channel: its Blackhole
+        // `tlb_translate` refuses any `tlb_cfg2` outside `0xE7`
+        // (`~/Dev/cpp/ttsim/src/libttsim.cpp:316`), which is exactly the four
+        // fields UMD's *simulator* TLB handle clears before writing the register
+        // (`TTSimTlbHandle::configure`, `tt_sim_tlb_handle.cpp:66-75`: "These
+        // fields are not supported for TTSim, so we set them to 0"). The silicon
+        // configuration stays as `tlb_words` encodes it: the static channel is
+        // what keeps a transfer from waiting on per-transaction arbitration.
+        let words = if self.link.is_simulated() {
+            let mut sim = words;
+            sim[2] &= !SIM_TLB_CFG2_UNMODELLED;
+            sim
+        } else {
+            words
+        };
         if self.shadow == Some(words) {
             return Ok(());
         }
@@ -3008,6 +3024,13 @@ fn check_bar0(offset: u64, len: usize) -> Result<(), ttStatus> {
     }
     Ok(())
 }
+
+/// The third TLB configuration dword's fields that `libttsim` does not model:
+/// ordering, the static virtual channel, its buddy and its class (bits 6-7, 9,
+/// 11 and 12-13 of the dword). UMD's simulator TLB handle clears the same four
+/// before writing the register (`tt_sim_tlb_handle.cpp:66-75`), and `libttsim`
+/// refuses a word with any of them set (`libttsim.cpp:316`).
+const SIM_TLB_CFG2_UNMODELLED: u32 = (0b11 << 6) | (1 << 9) | (1 << 11) | (0b11 << 12);
 
 /// Encode the three dwords of a 2 MiB unicast window on NoC #0.
 ///
