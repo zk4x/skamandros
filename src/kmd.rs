@@ -395,12 +395,15 @@ impl Bar {
 
     /// Copy `src` into a TLB window at `offset`. See [`Bar::read_window`].
     ///
-    /// tt-metal's `umd::memcpy_to_device` (`device_memcpy.cpp:106-180`): a
-    /// 4-byte-aligned head of byte stores, 256-byte blocks of eight 32-byte
-    /// AVX2 stores, then a dword tail. The stores are not reordered across the
-    /// blocks (a compiler fence), and the `SFENCE` before returning is what
-    /// makes them visible to the card. A short write stays the dword path, as
-    /// in [`Bar::read_window`].
+    /// tt-metal's `umd::memcpy_to_device` (`device_memcpy.cpp:106-180`): a byte
+    /// head, 256-byte blocks of eight 32-byte AVX2 stores, then a dword tail.
+    /// The stores are not reordered across the blocks (a compiler fence), and
+    /// the `SFENCE` before returning is what makes them visible to the card. A
+    /// short write stays the dword path, as in [`Bar::read_window`].
+    ///
+    /// The head aligns to 32 bytes, not tt-metal's 4: the bulk stores are
+    /// non-temporal, and `_mm256_stream_si256` faults on a misaligned
+    /// destination.
     fn write_window(&self, offset: usize, src: &[u8]) {
         assert!(offset + src.len() <= self.len);
         if src.len() < 32 {
@@ -409,16 +412,19 @@ impl Bar {
         }
         let dst = unsafe { self.ptr.add(offset) };
         let mut done = 0;
-        while done < src.len() && (dst as usize + done) % 4 != 0 {
+        let avx2 = cfg!(target_arch = "x86_64") && std::is_x86_feature_detected!("avx2");
+        let align = if avx2 { 32 } else { 4 };
+        while done < src.len() && (dst as usize + done) % align != 0 {
             // SAFETY: bounds checked above.
             unsafe { std::ptr::write_volatile(dst.add(done), src[done]) };
             done += 1;
         }
         #[cfg(target_arch = "x86_64")]
-        if std::is_x86_feature_detected!("avx2") {
+        if avx2 {
             let body = (src.len() - done) & !31;
-            // SAFETY: `body` bytes of the mapping are in bounds, and the source
-            // is a caller slice of at least that many.
+            // SAFETY: `body` bytes of the mapping are in bounds, the source is
+            // a caller slice of at least that many, and `dst + done` is 32-byte
+            // aligned.
             unsafe { avx2_store(dst.add(done), src.as_ptr().add(done), body) };
             done += body;
         }
@@ -1092,7 +1098,7 @@ unsafe fn avx2_load(src: *const u8, dst: *mut u8, len: usize) {
 #[cfg(target_arch = "x86_64")]
 #[target_feature(enable = "avx2")]
 unsafe fn avx2_store(dst: *mut u8, src: *const u8, len: usize) {
-    use core::arch::x86_64::{__m256i, _mm256_loadu_si256, _mm256_storeu_si256};
+    use core::arch::x86_64::{__m256i, _mm256_loadu_si256, _mm256_stream_si256};
     use core::sync::atomic::{Ordering, compiler_fence};
     let mut i = 0;
     while i + 256 <= len {
@@ -1112,7 +1118,12 @@ unsafe fn avx2_store(dst: *mut u8, src: *const u8, len: usize) {
         };
         for (k, value) in v.iter().enumerate() {
             // SAFETY: as above; each store is 32 bytes inside the block.
-            unsafe { _mm256_storeu_si256(dst.add(i + 32 * k).cast(), *value) };
+            // Non-temporal: the destination is an aperture, so bypassing the
+            // cache avoids a read-for-ownership per line. metalium-rs measured
+            // 32-byte non-temporal at 152 MB/s into L1 and 226 MB/s into GDDR
+            // against 76 MB/s for the 16-byte form under this VM's uncached
+            // BAR (`tt-kmd/src/mapping.rs:120-124`, `docs/learnings/ttsim-divergence.md:180`).
+            unsafe { _mm256_stream_si256(dst.add(i + 32 * k).cast(), *value) };
         }
         compiler_fence(Ordering::SeqCst);
         i += 256;
@@ -1121,7 +1132,7 @@ unsafe fn avx2_store(dst: *mut u8, src: *const u8, len: usize) {
         // SAFETY: as above.
         unsafe {
             let value = _mm256_loadu_si256(src.add(i).cast());
-            _mm256_storeu_si256(dst.add(i).cast(), value);
+            _mm256_stream_si256(dst.add(i).cast(), value);
         }
         i += 32;
     }
