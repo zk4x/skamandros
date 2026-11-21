@@ -13,8 +13,14 @@
 //! Placement is lazy, as in zyx's `tt_lock_dst`: the math cone opens at its
 //! first compute op, the packer replaces it at a store to a cb, and a cone
 //! that never packs emits no lock at all (a load into `Dst` that only the math
-//! thread reads needs no hand-off). Both close at a loop or section boundary,
-//! so every loop iteration takes and returns `Dst` once.
+//! thread reads needs no hand-off). A cone is the section's live range, so it
+//! spans the loop bodies that write it: `MathLock` goes before the first write
+//! -- for an accumulation, before the reduction loop -- and `MathUnlock` with
+//! the packer's wait after the last one, which is tt-metal's
+//! `tile_regs_acquire` / `tile_regs_commit` / `tile_regs_wait` /
+//! `tile_regs_release` around a block
+//! (`programming_examples/long_matmul/kernels/compute/compute.cpp`). A loop
+//! boundary only gives `Dst` back when the packer already holds it.
 
 use crate::ir::{Kernel, Op, OpId};
 use crate::status::ttStatus;
@@ -25,23 +31,21 @@ enum State {
     Pack,
 }
 
-/// Does `op` run on the math thread? A load unpacks into `Dst`, the arithmetic
-/// writes it, and a store to an accumulator writes it in place.
-fn is_math(k: &Kernel, op: &Op) -> bool {
+/// Does `op` run on the math thread and write `Dst`? A `load` unpacks into
+/// `Dst` on the unpack thread, a store to an accumulator writes it in place,
+/// and the eltwise ops write it only when their value is a tile: every compute
+/// role also carries the scalar arithmetic of the loop indices and page
+/// offsets, and a scalar `mul` is not the start of a section.
+fn is_math(k: &Kernel, id: OpId, op: &Op) -> bool {
     match *op {
-        // A `load` writes `Dst` on the unpack thread, and a bitcast emits no
-        // instruction at all: neither starts a math section. The unpacker's
-        // page is already ordered by the cb hand-offs `sync_cbs` placed.
+        Op::Matmul { .. } | Op::Sum { .. } | Op::Max { .. } => true,
+        Op::Store { buffer, .. } => matches!(*k.at(buffer), Op::Acc { .. }),
+        Op::FillCb { .. } => true,
         Op::Cast { .. }
         | Op::Unary { .. }
         | Op::Binary { .. }
         | Op::Select { .. }
-        | Op::Transpose { .. }
-        | Op::Matmul { .. }
-        | Op::Sum { .. }
-        | Op::Max { .. } => true,
-        Op::Store { buffer, .. } => matches!(*k.at(buffer), Op::Acc { .. }),
-        Op::FillCb { .. } => true,
+        | Op::Transpose { .. } => k.info(id).shape == crate::ir::RegShape::Tile,
         _ => false,
     }
 }
@@ -64,6 +68,8 @@ pub fn lock_dst(k: &mut Kernel) -> Result<(), ttStatus> {
     // The first math op of a cone that has not packed yet: its `MathLock` is
     // only worth inserting if a pack follows.
     let mut pending: Option<OpId> = None;
+    // The loop bodies enclosing the current op, innermost last.
+    let mut loops: Vec<OpId> = Vec::new();
     // Whether a compute op has run since the last pack. A program that only
     // copies (unpack straight to pack) has none, and needs no `Dst` lock.
     let mut has_math = false;
@@ -88,19 +94,38 @@ pub fn lock_dst(k: &mut Kernel) -> Result<(), ttStatus> {
                 in_compute = false;
             }
             Op::Loop { .. } => {
-                // A cone does not span a loop: the body runs its own hand-offs
-                // every iteration, and a lock hoisted past the back edge would
-                // be taken only once.
+                // A loop boundary releases `Dst` if the packer holds it, but it
+                // does not end a cone that has not packed yet: tt-metal puts
+                // `tile_regs_acquire` before the reduction loop and
+                // `tile_regs_commit` after it, so the accumulator stays the
+                // math thread's across the whole loop
+                // (`programming_examples/long_matmul/kernels/compute/compute.cpp`,
+                // `tile_regs_acquire` ... `tile_regs_commit` around the `kt`
+                // loop). Dropping the cone's start here emitted the commit and
+                // the packer's wait with no acquire, and the math thread then
+                // cleared the section while the packer was reading it.
                 if in_compute {
                     close(&mut state, id, &mut edits);
                 }
-                pending = None;
+                loops.push(id);
             }
             Op::EndLoop => {
                 if in_compute {
                     close(&mut state, id, &mut edits);
                 }
-                pending = None;
+                let Some(start) = loops.pop() else {
+                    return Err(crate::status::internal_bug(
+                        "lock_dst: an end-of-loop has no open loop",
+                    ));
+                };
+                // A cone that started inside the body is acquired once per
+                // enclosing section, before the body, not once per iteration:
+                // the same rule as a cone that opened before it.
+                if let Some(first) = pending {
+                    if first > start {
+                        pending = Some(start);
+                    }
+                }
             }
             _ if in_compute => {
                 if is_pack(k, op) {
@@ -124,7 +149,7 @@ pub fn lock_dst(k: &mut Kernel) -> Result<(), ttStatus> {
                         }
                         State::Pack => {}
                     }
-                } else if is_math(k, op) {
+                } else if is_math(k, id, op) {
                     has_math = true;
                     match state {
                         // The get is the packer's release: `Dst` is ours again.

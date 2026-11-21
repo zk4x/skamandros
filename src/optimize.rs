@@ -54,14 +54,19 @@ struct Edge {
     producer: Core,
     consumer: Core,
     kind: EdgeKind,
-    /// Which resource the hand-off is over: 0 a `Dst` slot, 1 `SrcA`, 2 `SrcB`.
+    /// Which hand-off stream the edge carries: the innermost loop body its ends
+    /// run in, as an index into `levels` plus one, or 0 outside every body.
     ///
     /// A counting semaphore's tokens carry no identity, so the hand-offs it
-    /// counts must be interchangeable. A `Dst` slot's post and a `Src` bank's
-    /// post are not: a bank's take that spent a `Dst` slot's token waited for a
-    /// post the bank's producer had not made, and the launch stalled. One
-    /// semaphore per role pair per resource is what keeps them apart.
-    resource: u8,
+    /// counts must be interchangeable: the k-th take spends the k-th post of
+    /// one iteration, which only holds when one body paces both ends. Two
+    /// bodies run different numbers of times, so a take in one can outrun the
+    /// posts of the other -- the "consumer runs a whole section ahead" failure
+    /// the ranks below cannot express, because the ranks are per body. A slot
+    /// is not the key either: a section's hand-offs span whichever bodies write
+    /// and read it, and a semaphore per slot multiplies the edge count by the
+    /// register count against the Sync Unit's sixteen.
+    stream: u8,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -304,6 +309,20 @@ pub fn reg_sync(m: &mut MachineKernel) -> Result<(), ttStatus> {
             .max_by_key(|(start, _)| *start)
             .copied()
     };
+    // The stream a hand-off at `at` runs in: the innermost body around it, or
+    // the straight-line program when no body is. Two hand-offs may share a
+    // counting semaphore only when one body paces both, so this is the identity
+    // an edge is keyed by besides its role pair and kind.
+    let stream_of = |at: usize| -> u8 {
+        let Some(body) = scope(at) else {
+            return 0;
+        };
+        let index = levels
+            .iter()
+            .position(|level| *level == body)
+            .expect("reg_sync: a body is not in the level list it came from");
+        u8::try_from(index + 1).expect("reg_sync: more loop bodies than a stream key can name")
+    };
     // A seam names the ordered edge it carries; the semaphore index is assigned
     // once all edges are known. A data seam counts its posts, because the
     // consumer's take count must match them (see below); a reuse or pacing seam
@@ -314,7 +333,6 @@ pub fn reg_sync(m: &mut MachineKernel) -> Result<(), ttStatus> {
     // reader and the take before the same slot's next writer.
     let mut seams: Vec<(Edge, usize, usize)> = Vec::new();
     for events in &touches {
-        let resource = 0u8;
         // One epoch per write: the data an epoch publishes is what the reads
         // that follow it (before the next write) consume.
         let mut epochs: Vec<((Core, usize), Vec<(Core, usize, usize)>)> = Vec::new();
@@ -332,14 +350,15 @@ pub fn reg_sync(m: &mut MachineKernel) -> Result<(), ttStatus> {
         }
         for (n, ((writer, write_at), readers)) in epochs.iter().enumerate() {
             for &(reader, first, _) in readers {
+                let post = hoist_end(*write_at, first);
                 data.push((
                     Edge {
                         producer: *writer,
                         consumer: reader,
                         kind: EdgeKind::Seam,
-                        resource,
+                        stream: stream_of(post),
                     },
-                    hoist_end(*write_at, first),
+                    post,
                     hoist_begin(*write_at, first),
                     *write_at,
                 ));
@@ -356,7 +375,7 @@ pub fn reg_sync(m: &mut MachineKernel) -> Result<(), ttStatus> {
                                 producer: reader,
                                 consumer: *next_writer,
                                 kind: EdgeKind::Seam,
-                                resource,
+                                stream: stream_of(*next_write),
                             },
                             last + 1,
                             *next_write,
@@ -383,7 +402,7 @@ pub fn reg_sync(m: &mut MachineKernel) -> Result<(), ttStatus> {
                 producer: r.role,
                 consumer: w.role,
                 kind: EdgeKind::Wrap,
-                resource,
+                stream: stream_of(w.at),
             };
             seams.push((edge, r.at + 1, w.at));
         }
@@ -444,16 +463,25 @@ pub fn reg_sync(m: &mut MachineKernel) -> Result<(), ttStatus> {
         }
     }
     edges.sort_unstable();
-    if edges.len() > tt_isa::arch::blackhole::sync::Semaphore::COUNT as usize {
+    // The IR-level `Dst` locks keep `SEM_MATH_PACK` for the whole-section
+    // hand-off (`lower::LOCK_SEMS`), so no seam may be laid over it.
+    let reserved = crate::lower::LOCK_SEMS;
+    let mut free: Vec<u8> = Vec::new();
+    for candidate in 0..tt_isa::arch::blackhole::sync::Semaphore::COUNT as u8 {
+        if !reserved.iter().any(|(sem, _)| *sem == candidate) {
+            free.push(candidate);
+        }
+    }
+    if edges.len() > free.len() {
         return Err(crate::status::internal_bug(format_args!(
-            "reg_sync: {} role hand-off edges need more than the {} semaphores of the Sync Unit",
+            "reg_sync: {} role hand-off edges need more than the {} semaphores of the Sync Unit that the IR locks leave",
             edges.len(),
-            tt_isa::arch::blackhole::sync::Semaphore::COUNT
+            free.len()
         )));
     }
     if std::env::var("SKAM_EDGES").is_ok() {
         for (i, e) in edges.iter().enumerate() {
-            eprintln!("SKAM_EDGES sem{i} = {e:?}");
+            eprintln!("SKAM_EDGES sem{} = {e:?}", free[i]);
         }
         for (edge, post, take) in &seams {
             eprintln!("SKAM_EDGES seam {edge:?} post@{post} take@{take}");
@@ -464,7 +492,7 @@ pub fn reg_sync(m: &mut MachineKernel) -> Result<(), ttStatus> {
     }
     let sem = |edge: Edge| -> Result<u8, ttStatus> {
         match edges.iter().position(|e| *e == edge) {
-            Some(index) => Ok(index as u8),
+            Some(index) => Ok(free[index]),
             None => Err(crate::status::internal_bug(
                 "reg_sync: a seam's edge is not in the edge set",
             )),
@@ -501,7 +529,11 @@ pub fn reg_sync(m: &mut MachineKernel) -> Result<(), ttStatus> {
         {
             Some(k) => k.3,
             None => {
-                let n = counted.iter().filter(|(e, s, _, _)| e == edge && *s == at).count() + 1;
+                let n = counted
+                    .iter()
+                    .filter(|(e, s, _, _)| e == edge && *s == at)
+                    .count()
+                    + 1;
                 counted.push((*edge, at, where_, n));
                 n
             }
@@ -667,10 +699,14 @@ pub fn reg_sync(m: &mut MachineKernel) -> Result<(), ttStatus> {
                 tt_isa::arch::blackhole::sync::MAX_VALUE
             )));
         }
+        let sem = free[index];
+        if std::env::var("SKAM_EDGES").is_ok() {
+            eprintln!("SKAM_EDGES init sem{sem} = {value} {edge:?}");
+        }
         inits.push((
             Core::Unpack,
             MirOp::Semset {
-                sem: index as u8,
+                sem,
                 value: value as u8,
             },
         ));
