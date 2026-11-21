@@ -835,10 +835,28 @@ fn lower_with(k: &Kernel, data_base: u32, target: Target) -> Result<MachineKerne
                 // A block is `m * n` tile pages, whatever it lands in.
                 let block_on_tiles =
                     page_shape == RegShape::Tile && matches!(unit_shape, RegShape::Block { .. });
-                if page_shape != unit_shape
-                    && !block_on_tiles
-                    && !(page_shape == RegShape::Tile && !lands_in_dst)
-                {
+                // Which page a narrow unit may name follows its consumer
+                // (`mover::page_of`). A row or column that lands in `Dst` is a
+                // page of its own, the value contiguous, because the lane body
+                // walks it as one face's two rows; one an `Src` reader consumes
+                // keeps a tile page, because the broadcast and the Matrix Unit
+                // read row 0 of each face straight out of the tile. Neither
+                // page serves the other consumer, so a narrow page has to be
+                // the one its consumers name -- and a value read both ways has
+                // no page at all, which is refused here rather than lowered
+                // with one of the two layouts.
+                if matches!(unit_shape, RegShape::Row | RegShape::Column) {
+                    let src_read = matmul_use.contains(&value);
+                    if src_read == lands_in_dst {
+                        let _ = (at, access, page);
+                        return Err(ttStatus::TT_TODO_ACCESS_SHAPE);
+                    }
+                    let want = if src_read { RegShape::Tile } else { unit_shape };
+                    if page_shape != want {
+                        let _ = (at, access, page);
+                        return Err(ttStatus::TT_TODO_ACCESS_SHAPE);
+                    }
+                } else if page_shape != unit_shape && !block_on_tiles {
                     let _ = (at, access, page);
                     return Err(ttStatus::TT_TODO_ACCESS_SHAPE);
                 }

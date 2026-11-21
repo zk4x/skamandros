@@ -629,6 +629,51 @@ copy 1,32 %o [0] = %v [0]
     )
     .and_then(|k| compile::compile(&k))
     .expect("a 1,32 row through a 1,32 page compiles");
+    // The page follows the consumer (`mover::page_of`), and neither layout
+    // serves the other reader. A declared row page cannot feed the broadcast:
+    // its second sixteen datums sit at the next face row of one face, while the
+    // broadcast reads them at the next face -- past a 128-byte page.
+    case(
+        "a declared row page feeding the broadcast",
+        "\
+grid 1,1
+%p = param f32 1024
+%o = param f32 1024
+%t = buffer f32 32,32
+%v = buffer f32 1,32
+%bo = buffer f32 32,32
+copy 32,32 %t [0] = %p [0]
+copy 1,32 %v [0] = %p [0]
+load 32,32 %a = %t [0]
+load 1,32 %r = %v [0]
+%y = mul %a %r
+store 32,32 %bo [0] = %y
+copy 32,32 %o [0] = %bo [0]
+",
+        S::TT_TODO_ACCESS_SHAPE,
+    );
+    // And one value read by both a broadcast and a lane body has no page: the
+    // `Src` reader needs the tile layout and the `Dst` body the contiguous one.
+    case(
+        "a row read by a broadcast and by a lane body",
+        "\
+grid 1,1
+%p = param f32 1024
+%o = param f32 1024
+%t = buffer f32 32,32
+%v = buffer f32 1,32
+%bo = buffer f32 32,32
+copy 32,32 %t [0] = %p [0]
+copy 1,32 %v [0] = %p [0]
+load 32,32 %a = %t [0]
+load 1,32 %r = %v [0]
+%y = mul %a %r
+%z = neg %r
+store 32,32 %bo [0] = %y
+copy 32,32 %o [0] = %bo [0]
+",
+        S::TT_TODO_ACCESS_SHAPE,
+    );
     // A row of a bf16 parameter is refused: its half is 32 bytes, and a NoC read
     // needs its two addresses congruent mod 64, which no fixed L1 placement of
     // an odd row can satisfy (`lower::narrow_pair`).
