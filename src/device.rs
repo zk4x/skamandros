@@ -290,14 +290,15 @@ const GDDR_FAILED: u32 = 0b10;
 const POLL_BUSY_WINDOW: std::time::Duration = std::time::Duration::from_millis(1);
 const POLL_INTERVAL: std::time::Duration = std::time::Duration::from_micros(10);
 
-/// How long the ARC is given to come up: tt-kmd's `ARC_MSG_READY_MS`
-/// (`blackhole.c:69`).
+/// How long the ARC is given to come up.
 ///
 /// tt-metal waits up to `ARC_STARTUP_TIMEOUT` = 300 s for the same status
-/// (`timeouts.hpp:14`). Half a second is longer than tt-kmd's own bound allows
-/// for a card the driver has already brought up, and a card still booting that
-/// long after the module let us open is reported rather than waited on.
-const ARC_READY_TIMEOUT: std::time::Duration = std::time::Duration::from_millis(500);
+/// (`timeouts.hpp:14`). The bound here is for the one case that needs it: the
+/// first open after a board reset, when the ARC has not started yet and its
+/// L1 reads all-ones, which is indistinguishable from a wedge on a single
+/// read. A card the driver already brought up answers on the first poll, so
+/// the wait costs nothing there.
+const ARC_READY_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(5);
 /// The interval between two reads of the ARC's boot-status word.
 const ARC_READY_POLL: std::time::Duration = std::time::Duration::from_micros(100);
 
@@ -2259,7 +2260,14 @@ impl Device {
                 elapsed >= limit
             };
             if expired {
-                let _ = value;
+                // A timeout has to say what it was waiting on: the address is
+                // the only thing that distinguishes a core that never left
+                // reset from one blocked inside its program.
+                let (x, y) = (self.tile.x(), self.tile.y());
+                eprintln!(
+                    "libskamandros: no answer at {address:#x} on tile ({x}, {y}) after {limit:?}; \
+                     it still reads {value:#010x}"
+                );
                 return Err(ttStatus::TT_ERROR_FIRMWARE_TIMEOUT);
             }
             self.clock(CYCLES_PER_POLL);
@@ -2589,6 +2597,31 @@ impl Device {
                             self.read32(other.panic_code())?,
                         );
                     }
+                    // The mover's mailbox, read as the same words its image
+                    // uses: a heartbeat that advances while the launch waits
+                    // means B is still running the mover, not the executor, and
+                    // no generation will ever find it. The reset vectors show
+                    // whether the loader's `jal` and the image are where the
+                    // host put them.
+                    let beat = tt_isa::arch::blackhole::dm::MAILBOX_BASE
+                        + mailbox::offset::HEARTBEAT;
+                    let first = self.read32(beat)?;
+                    std::thread::sleep(std::time::Duration::from_millis(20));
+                    let second = self.read32(beat)?;
+                    eprintln!(
+                        "  mover B: status {:#x} heartbeat {first} then {second} error {} cap {}",
+                        self.read32(tt_isa::arch::blackhole::dm::MAILBOX_BASE)?,
+                        self.read32(tt_isa::arch::blackhole::dm::ERROR)?,
+                        self.read32(tt_isa::arch::blackhole::dm::IN_FLIGHT_CAP)?,
+                    );
+                    let head = u64::from(self.read32(mb.program_addr())?);
+                    eprintln!(
+                        "  reset vector at 0: {:#010x} {:#010x}; program head at {head:#x}: {:#010x} {:#010x}",
+                        self.read32(0)?,
+                        self.read32(4)?,
+                        self.read32(head)?,
+                        self.read32(head + 4)?,
+                    );
                     let iface = self.iface_at;
                     if iface != 0 {
                         for cb in 0..crate::riscv::cb::COUNT {

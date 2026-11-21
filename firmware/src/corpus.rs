@@ -101,18 +101,21 @@ pub fn run_exec(mb: Mailbox, icache_mask: u32) -> ! {
             let mut workers = 0u32;
             // Every cache is invalidated before any core is told to run, so the
             // programs the host has just placed are fetched, not old ones
-            // (tt-metal's `run_triscs` follows the same mask store).
+            // (tt-metal's `run_triscs` follows the same mask store, `brisc.cc:591`
+            // then `:593`).
             if dispatch {
-                // Fan out first: the workers' launches run while this tile
+                // The mask store first: `fan_out` starts the workers, and a worker
+                // started before the store fetches whatever its cache holds.
+                // SAFETY: as above; the mask covers every core, so the program the
+                // host placed is what each one fetches.
+                unsafe { crate::ttinsn::invalidate_icache(mb.status(), icache_mask) };
+                // Then the fan-out: the workers' launches run while this tile
                 // installs its own interface and runs its own setup. Then the
                 // interface (tt-metal's worker firmware installs it from its own
                 // copy, so a launch does not carry it) and the semaphore setup,
                 // both before any subordinate starts.
                 workers = crate::dispatch::fan_out(mb);
                 crate::dispatch::install_iface(mb);
-                // SAFETY: as above; the mask covers every core, so the program
-                // the host placed is what each one fetches.
-                unsafe { crate::ttinsn::invalidate_icache(mb.status(), icache_mask) };
                 crate::dispatch::run_setup(mb, generation);
                 for (enable, subordinate) in SUBORDINATES {
                     if enables & enable != 0 {

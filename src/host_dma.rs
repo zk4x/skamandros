@@ -339,7 +339,14 @@ impl Device {
             self.write32(mover.at(dm::MY_X), x)?;
             self.write32(mover.at(dm::MY_Y), y)?;
             self.write32(mover.at(dm::USABLE), usable)?;
+            // Everything the image or the host reads across a run, including
+            // the words the boot wait below keys on: a heartbeat left by a
+            // previous run would otherwise satisfy it before this image has
+            // executed an instruction.
             for word in [
+                dm::MAILBOX_BASE + mailbox::offset::STATUS,
+                dm::MAILBOX_BASE + mailbox::offset::HEARTBEAT,
+                dm::MAILBOX_BASE + mailbox::offset::PANIC_CODE,
                 dm::SEQ,
                 dm::DONE,
                 dm::ERROR,
@@ -352,6 +359,8 @@ impl Device {
                 dm::QUEUE_ERROR_AT,
                 dm::READ_FAST,
                 dm::WRITE_NOC,
+                dm::CAPS,
+                dm::ENCODE_KEY,
             ] {
                 self.write32(mover.at(word), 0)?;
             }
