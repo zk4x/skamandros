@@ -260,9 +260,37 @@ pub(crate) fn stalled(m: &MachineKernel) -> Result<(), Vec<(Core, Option<MirOp>)
     let cores = [Core::Reader, Core::Unpack, Core::Math, Core::Pack, Core::Writer];
     let mut roles: Vec<Role> = cores.iter().map(|&c| Role::new(m, c)).collect();
     let mut pace = Pace::new(m);
-    // One step per op is ~1e6 for the programs this compiler emits; the bound
-    // is a guard against a model that would loop forever, not a trip budget.
-    for _ in 0..64_000_000u64 {
+    // The bound is what the streams themselves imply, not a guess: an op
+    // inside `t` enclosing loops runs at most `t` times, so the sum over every
+    // op of the trips around it bounds any launch this model can schedule (a
+    // `LoopReg` is one trip here). The no-progress pass below is the real
+    // deadlock check; this only guards a model that would spin. A fixed
+    // literal was wrong in both directions: it refused a 7760-tile launch that
+    // schedules to completion (158,924,805 passes against a 64,000,000 cap) and
+    // a larger literal would only move the wall to a later shape.
+    let mut budget = 0u64;
+    for role in &roles {
+        let mut trips = 1u64;
+        let mut open: Vec<u64> = Vec::new();
+        for op in &role.ops {
+            match op {
+                MirOp::Loop { count } => {
+                    let count = u64::from(*count).max(1);
+                    open.push(count);
+                    trips = trips.saturating_mul(count);
+                }
+                MirOp::LoopReg { .. } => open.push(1),
+                MirOp::EndLoop => {
+                    if let Some(count) = open.pop() {
+                        trips /= count;
+                    }
+                }
+                _ => {}
+            }
+            budget = budget.saturating_add(trips);
+        }
+    }
+    for _ in 0..budget.max(1) {
         let mut progress = false;
         for role in &mut roles {
             if role.done {
@@ -307,6 +335,13 @@ pub(crate) fn stalled(m: &MachineKernel) -> Result<(), Vec<(Core, Option<MirOp>)
                 .collect());
         }
     }
+    // Every op has run as often as its loops allow and the roles are still not
+    // done: the model itself is at fault, not the program. Say so, instead of
+    // letting `check` report a deadlock the streams never showed.
+    eprintln!(
+        "skamandros: the pacing model used its whole {budget}-pass budget without reaching every \
+         role's end; this is the model's bound, not a program that stalls"
+    );
     Err(roles.iter().map(|r| (r.core, r.current())).collect())
 }
 
