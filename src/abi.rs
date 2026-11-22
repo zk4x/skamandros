@@ -206,49 +206,9 @@ pub unsafe extern "C" fn ttRelease(err: *mut *mut c_char) -> ttStatus {
     }
 }
 
-/// Host bytes this library has written into a tile's L1 since the device
-/// opened (`SKAM_DEBUG` prints the same counter per launch).
-///
-/// # Safety
-///
-/// `out` and `err` must be writable.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn ttHostL1Bytes(out: *mut u64, err: *mut *mut c_char) -> ttStatus {
-    clear(err);
-    if out.is_null() {
-        return fail_reason(ttStatus::TT_ERROR_ARGUMENT, err, "ttHostL1Bytes: out is null");
-    }
-    match runtime::host_l1_bytes() {
-        Ok(bytes) => {
-            unsafe { *out = bytes };
-            ttStatus::TT_OK
-        }
-        Err(status) => fail_reason(status, err, "ttHostL1Bytes: reading the device"),
-    }
-}
-
-/// Host bytes this library has written into DRAM since the device opened.
-///
-/// # Safety
-///
-/// `out` and `err` must be writable.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn ttHostDramBytes(out: *mut u64, err: *mut *mut c_char) -> ttStatus {
-    clear(err);
-    if out.is_null() {
-        return fail_reason(ttStatus::TT_ERROR_ARGUMENT, err, "ttHostDramBytes: out is null");
-    }
-    match runtime::host_dram_bytes() {
-        Ok(bytes) => {
-            unsafe { *out = bytes };
-            ttStatus::TT_OK
-        }
-        Err(status) => fail_reason(status, err, "ttHostDramBytes: reading the device"),
-    }
-}
-
 /// Reserve `bytes` of DRAM in `page`-sized pages, striped across the DRAM
-/// channels, and write its handle to `*addr`.///
+/// channels, and write its handle to `*addr`.
+///
 /// `page` is the buffer's page size: the unit the host copies and the kernel
 /// reads, one 32x32 tile of the tensor's dtype. Page `p` lives on channel
 /// `p % channels`, at `base[channel] + (p / channels) * page`; the launch hands

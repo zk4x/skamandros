@@ -49,7 +49,7 @@
 use crate::corpus::fail_in;
 use crate::{l1_read32, l1_write32, noc, publish};
 use tt_isa::arch::blackhole::mailbox::launch::Mailbox;
-use tt_isa::arch::blackhole::mailbox::{self, DUMP_ROW_WORDS, panic_code, status};
+use tt_isa::arch::blackhole::mailbox::{DUMP_ROW_WORDS, panic_code, status};
 use tt_isa::arch::blackhole::noc::niu::{Command, Endpoint, Niu, TxnId};
 
 /// The fan-out's own transaction ID: B's mover uses [`tt_isa::arch::blackhole::dm::TXN_B`] and
@@ -122,58 +122,6 @@ pub const RING_DEPTH: u32 = 12;
 pub const RING_STRIDE: u32 = 13;
 /// The writer's array, as a byte offset from the slot's reader array.
 pub const RING_WRITER_OFFSET: u32 = 14;
-
-/// The module's DRAM record id (`src/program_cache.rs`, `H_ID`), what this tile
-/// loads when it differs from [`RESIDENT`].
-pub const MODULE_ID: u32 = 17;
-/// The record's DRAM endpoint, packed as `x | y << 6` (the NoC high address
-/// word, `Endpoint::hi`).
-pub const RECORD_HI: u32 = 18;
-/// The record's offset inside its DRAM channel.
-pub const RECORD_LO: u32 = 19;
-/// The module id this tile last moved into L1; zero before the first load.
-pub const RESIDENT: u32 = 20;
-/// Where the dispatcher stages this module's programs (after the device-wide
-/// ring). The record's program offsets are relative to it.
-pub const PROGRAM_BASE: u32 = 21;
-/// The record endpoint/offset this tile last loaded, compared with a slot's
-/// tag.
-pub const RESIDENT_HI: u32 = 22;
-pub const RESIDENT_LO: u32 = 23;
-
-// --- the DRAM record, shared with `src/program_cache.rs` -------------------
-//
-// The header's words are `program_cache::H_*`; the two files must be changed
-// together. The programs and the interface table follow the header, each at a
-// 16-byte boundary, and the header names every one's offset and L1 address.
-
-/// `"PCAC"`, the record's first word.
-pub const RECORD_MAGIC: u32 = 0x5043_4143;
-/// The record format this firmware reads.
-pub const RECORD_VERSION: u32 = 1;
-/// Words in the record's header (`program_cache::HEADER_WORDS`).
-pub const RECORD_HEADER_WORDS: u32 = 60;
-const H_MAGIC: u32 = 0;
-const H_VERSION: u32 = 1;
-const H_ID: u32 = 2;
-const H_ENABLES: u32 = 3;
-const H_FLAGS: u32 = 4;
-const H_RING_WRITER: u32 = 9;
-const H_ARGS_WORDS: u32 = 10;
-const H_IFACE_ADDR: u32 = 11;
-const H_IFACE_WORDS: u32 = 12;
-const H_SETUP_L1: u32 = 13;
-const H_SETUP_WORDS: u32 = 14;
-const H_IFACE_OFFSET: u32 = 18;
-const H_RECORD_BYTES: u32 = 19;
-const H_PROG_OFFSET: u32 = 20;
-const H_PROG_WORDS: u32 = 26;
-const H_PROG_L1: u32 = 32;
-/// Bit 0 of [`H_FLAGS`]: the reader program exists.
-const FLAG_READER: u32 = 1 << 0;
-/// Bit 1: the writer program exists.
-const FLAG_WRITER: u32 = 1 << 1;
-
 
 /// The word the dispatcher hands a worker its ring slot index in, beside the
 /// generation that starts it. Not one of the descriptor's sixteen words: word
@@ -260,23 +208,6 @@ pub fn slot_from_parent(mb: Mailbox) -> u32 {
     get(mb, RING_SLOT)
 }
 
-/// Read `slot`'s module tag (the two free words before its generation word) and
-/// make it this tile's request: the dispatcher compares it with the record it
-/// last loaded and moves the programs only when they differ.
-pub fn slot_tag(mb: Mailbox, slot: u32) {
-    if slot == RING_NONE {
-        return;
-    }
-    let at = slot_at(mb, slot) + get(mb, RING_STRIDE) - 16;
-    // SAFETY: the slot's two free words, inside this tile's kernel config block.
-    let hi = unsafe { l1_read32(u64::from(at)) };
-    let lo = unsafe { l1_read32(u64::from(at) + 4) };
-    put(mb, MODULE_ID, 1);
-    put(mb, RECORD_HI, hi);
-    put(mb, RECORD_LO, lo);
-    publish();
-}
-
 /// The next queued slot, if any: the slot whose generation is the smallest one
 /// greater than `generation`, with that generation. A slot whose generation is
 /// zero has never been filled; one whose generation is not greater has already
@@ -328,177 +259,6 @@ pub fn write_done(mb: Mailbox, slot: u32, generation: u32) {
     unsafe { l1_write32(u64::from(slot_done_at(mb, slot)), generation) };
     publish();
 }
-
-/// Largest DRAM read one NoC request carries (`tt_isa::...::MAX_REQUEST_BYTES`).
-const MAX_DRAM_REQUEST_BYTES: u32 = 16_384;
-
-/// The coordinate a record endpoint's high word names: `x | y << 6`, which is
-/// `Endpoint::hi`, not the `x | y << 8` packing the descriptor's [`SELF`] uses.
-fn record_endpoint(hi: u32) -> (u8, u8) {
-    ((hi as u8) & 0x3F, ((hi >> 6) as u8) & 0x3F)
-}
-
-/// Read `len` bytes of channel `hi` at `at` into this tile's L1 at `to_local`,
-/// in one NoC request per 16 KiB, and wait for them.
-///
-/// The request is a plain NoC read of the bank's endpoint, exactly what
-/// `Command::ReadDram` encodes (`tt_isa::arch::blackhole::noc`), because the
-/// endpoint comes from the open chip's DRAM table and `DramRange` would name
-/// `Dram::FULL`'s. tt-metal's prefetch core reads a relayed program the same
-/// way: the program's bank endpoint plus its offset, not a host table lookup
-/// (`cq_prefetch.cpp`, `process_relay_program_cmd`).
-fn dram_read(mb: Mailbox, hi: u32, at: u32, to_local: u32, len: u32) {
-    let (x, y) = record_endpoint(hi);
-    let mut done = 0u32;
-    while done < len {
-        let n = (len - done).min(MAX_DRAM_REQUEST_BYTES);
-        let from = Endpoint {
-            x,
-            y,
-            addr: at.wrapping_add(done),
-        };
-        if !issue(
-            &Command::Read {
-                from,
-                to_local: to_local.wrapping_add(done),
-                len: n,
-            },
-            endpoint(get(mb, SELF)),
-        ) {
-            fail_in(mb, panic_code::EXPLICIT);
-        }
-        done += n;
-    }
-    drain();
-}
-
-/// Move this module's programs from its DRAM record into this tile's L1 when
-/// the record id differs from the one this tile last loaded.
-///
-/// This is tt-metal's relayed-program shape: the program is a DRAM object, the
-/// dispatch core reads it and writes each worker's binary, and the host never
-/// writes a program word (`CQ_PREFETCH_CMD_RELAY_PROGRAM`,
-/// `tt_metal/impl/dispatch/kernels/cq_commands.hpp:18-39`; `process_program_cmd`
-/// in `cq_dispatch.cpp:519-610`). Every tile runs this for itself, so a module
-/// switch costs one DRAM read per tile and no host staging at all.
-///
-/// The header is read over the program area and parsed before any program is
-/// read: the reader's slot is the program area's own address, so the first
-/// program read overwrites the header. Every field is copied to the stack
-/// first.
-pub fn load_module(mb: Mailbox) {
-    let requested = get(mb, MODULE_ID);
-    let hi = get(mb, RECORD_HI);
-    let lo = get(mb, RECORD_LO);
-    if requested == 0 || (get(mb, RESIDENT_HI) == hi && get(mb, RESIDENT_LO) == lo) {
-        return;
-    }
-    // The record's header is read over the program staging base, not the
-    // device-wide ring at `KERNEL_CONFIG.base`: the ring belongs to the queue.
-    let program_base = get(mb, PROGRAM_BASE);
-    dram_read(mb, hi, lo, program_base, RECORD_HEADER_WORDS * 4);
-    let header = |k: u32| unsafe { l1_read32(u64::from(program_base) + 4 * u64::from(k)) };
-    if header(H_MAGIC) != RECORD_MAGIC
-        || header(H_VERSION) != RECORD_VERSION
-        || header(H_RECORD_BYTES) > 0x40_0000
-    {
-        fail_in(mb, panic_code::EXPLICIT);
-    }
-    let enables = header(H_ENABLES);
-    let flags = header(H_FLAGS);
-    let mut offset = [0u32; 6];
-    let mut words = [0u32; 6];
-    let mut slot = [0u32; 6];
-    for i in 0..6 {
-        offset[i as usize] = header(H_PROG_OFFSET + i);
-        words[i as usize] = header(H_PROG_WORDS + i);
-        let relative = header(H_PROG_L1 + i);
-        slot[i as usize] = program_base
-            .checked_add(relative)
-            .unwrap_or_else(|| fail_in(mb, panic_code::EXPLICIT));
-        if words[i as usize] != 0 {
-            if words[i as usize] > mailbox::MAX_WORDS
-                || !tt_isa::arch::blackhole::l1::program_fits(
-                    u64::from(slot[i as usize]),
-                    4 * u64::from(words[i as usize]),
-                )
-            {
-                fail_in(mb, panic_code::EXPLICIT);
-            }
-        }
-    }
-    let ring_writer = header(H_RING_WRITER);
-    let args_words = header(H_ARGS_WORDS);
-    let iface_addr = header(H_IFACE_ADDR);
-    let iface_words = header(H_IFACE_WORDS);
-    let setup_l1 = program_base
-        .checked_add(header(H_SETUP_L1))
-        .unwrap_or_else(|| fail_in(mb, panic_code::EXPLICIT));
-    let setup_words = header(H_SETUP_WORDS);
-    let iface_offset = header(H_IFACE_OFFSET);
-    if args_words > SCRATCH_CAPACITY || iface_words > IFACE_CAPACITY {
-        fail_in(mb, panic_code::EXPLICIT);
-    }
-    if iface_words != 0
-        && !tt_isa::arch::blackhole::l1::program_fits(
-            u64::from(iface_addr),
-            4 * u64::from(iface_words),
-        )
-    {
-        fail_in(mb, panic_code::EXPLICIT);
-    }
-    // The programs, exactly where the launch messages will name them.
-    for i in 0..6 {
-        if words[i as usize] != 0 {
-            dram_read(
-                mb,
-                hi,
-                lo.wrapping_add(offset[i as usize]),
-                slot[i as usize],
-                4 * words[i as usize],
-            );
-        }
-    }
-    // The pristine CB interface table, which every launch installs from.
-    if iface_words != 0 {
-        dram_read(mb, hi, lo.wrapping_add(iface_offset), iface_addr, 4 * iface_words);
-    }
-    // The descriptor's per-module constants. The ring's base/depth/stride are
-    // the device-wide install's and are not touched; only the writer offset
-    // (which follows this module's argument width) moves with the module.
-    put(mb, ARGS_WORDS, args_words);
-    put(mb, WRITER_OFFSET, ring_writer);
-    put(mb, RING_WRITER_OFFSET, ring_writer);
-    put(mb, IFACE_WORDS, iface_words);
-    put(mb, IFACE_ADDR, iface_addr);
-    put(mb, SETUP_ADDR, setup_l1);
-    put(mb, SETUP_WORDS, setup_words);
-    // The launch messages name the programs that are now in L1. The host
-    // staged the same addresses for its full install; on a module switch they
-    // are the only words that change.
-    // SAFETY: fixed launch-message words of this tile's five cores, inside L1.
-    unsafe {
-        let reader = (flags & FLAG_READER != 0).then_some((slot[0], words[0]));
-        let (text, count) = reader.unwrap_or((0, 0));
-        l1_write32(mb.program_addr(), text);
-        l1_write32(mb.program_len(), count);
-        let writer = (flags & FLAG_WRITER != 0).then_some((slot[1], words[1]));
-        let (text, count) = writer.unwrap_or((0, 0));
-        l1_write32(Mailbox::nc().program_addr(), text);
-        l1_write32(Mailbox::nc().program_len(), count);
-        for thread in 0..3 {
-            let role = Mailbox::of(thread);
-            l1_write32(role.program_addr(), slot[3 + thread as usize]);
-            l1_write32(role.program_len(), words[3 + thread as usize]);
-        }
-        l1_write32(mb.enables(), enables);
-    }
-    put(mb, RESIDENT, requested);
-    put(mb, RESIDENT_HI, hi);
-    put(mb, RESIDENT_LO, lo);
-    publish();
-}
-
 
 /// Install this tile's live CB interface from the pristine copy the host staged
 /// at the address the descriptor names, so a launch does not carry the table.
@@ -661,10 +421,8 @@ pub fn fan_out(mb: Mailbox, slot: u32) -> u32 {
             drain();
         }
     }
-    // The slot index and the module tag, before any generation: each worker's
-    // B repoints its own roles at the same per-generation arrays and loads the
-    // module the slot belongs to. Words 16..19 are the ring slot, the module id
-    // and the record's endpoint/offset, contiguous and 16-byte aligned.
+    // The slot index, before any generation: each worker's B repoints its own
+    // roles at the same per-generation arrays this fan-out just wrote into.
     if slot != RING_NONE && ring_active(mb) {
         put(mb, RING_SLOT, slot);
         publish();
@@ -683,7 +441,7 @@ pub fn fan_out(mb: Mailbox, slot: u32) -> u32 {
                         y,
                         addr: at(mb, RING_SLOT),
                     },
-                    len: 16,
+                    len: 4,
                 },
                 me,
             ) {

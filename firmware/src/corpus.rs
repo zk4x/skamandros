@@ -92,14 +92,6 @@ pub fn run_exec(mb: Mailbox, icache_mask: u32) -> ! {
             // run that ended on an unanswered acknowledgement (`noc::reset`) does
             // not wedge this tile for the next one.
             crate::noc::reset();
-            // The programs are a DRAM object: when this launch names a module
-            // this tile has not loaded, read it out of its record and write it
-            // where the launch messages point (`firmware/src/dispatch.rs`,
-            // tt-metal's relayed program, `cq_commands.hpp:18-39`). Before the
-            // ring is read, because the record carries the ring's layout.
-            if dispatch {
-                crate::dispatch::load_module(mb);
-            }
             // The ring queues generations; only this one runs. Point every role
             // at this generation's argument arrays before anything reads them.
             if dispatch && crate::dispatch::ring_active(mb) {
@@ -198,8 +190,11 @@ pub fn run_exec(mb: Mailbox, icache_mask: u32) -> ! {
             publish();
             // After the ACK, and only after it: the slot's done word tells the
             // host this generation finished, and the next launch may fill the
-            // next slot the moment it appears.
-            if dispatch && crate::dispatch::ring_active(mb) {
+            // next slot the moment it appears. Only the tile that took the
+            // generation from its own ring has a slot to report; a worker's
+            // generation came from its parent, and the parent's ring is the one
+            // the host polls.
+            if dispatch && from_ring && crate::dispatch::ring_active(mb) {
                 crate::dispatch::write_done(mb, slot, generation);
             }
         }
@@ -221,9 +216,6 @@ pub fn run_exec(mb: Mailbox, icache_mask: u32) -> ! {
                     slot = next_slot;
                     generation = next_generation;
                     from_ring = true;
-                    // The slot carries the module it belongs to; make it this
-                    // tile's request before `load_module` runs at the top.
-                    crate::dispatch::slot_tag(mb, slot);
                     break;
                 }
             }

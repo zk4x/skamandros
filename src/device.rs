@@ -898,27 +898,6 @@ pub(crate) fn hash_words(words: &[u32]) -> u64 {
     })
 }
 
-/// The command ring physically staged on a dispatcher tile: where its slot 0
-/// is, how many slots it has, and the grid whose descriptor is staged beside
-/// it. A module switch is refused while a slot is outstanding because the ring
-/// and the descriptor belong to the module that installed them
-/// (`runtime::run_begin`).
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub(crate) struct Ring {
-    /// The tile whose B consumes the ring.
-    pub dispatcher: NocCoord,
-    /// L1 address of slot 0's reader array.
-    pub base: u32,
-    /// Slots in the ring.
-    pub depth: u32,
-    /// Bytes per slot.
-    pub stride: u32,
-    /// Words in one argument array of the slots (the capacity every slot has).
-    pub args_words: u32,
-    /// The grid the descriptor's worker lists were staged for.
-    pub grid: [u32; 2],
-}
-
 /// One Tenstorrent chip, reached through a TLB window.
 ///
 /// The transport is one field: [`Link::Sim`] is the `dlopen`ed simulator, and
@@ -978,11 +957,6 @@ pub struct Device {
     /// `insert_host_to_device_barrier` is this written out without knowing the
     /// previous value).
     barrier_flag: u32,
-    /// The command ring staged on the dispatcher tile, if one is. A module
-    /// switch that needs the full path is refused while a slot in this ring is
-    /// still outstanding: the ring belongs to the module that installed it, and
-    /// overwriting it would drop a queued launch.
-    installed_ring: Option<Ring>,
     /// Tiles whose Tensix backend has been released from soft reset. Releasing
     /// is idempotent, and the register read it costs is per launch otherwise.
     backend_released: Vec<NocCoord>,
@@ -1005,15 +979,6 @@ pub struct Device {
     /// `None` until then, and always on the simulator, which serves no host
     /// DMA.
     pub(crate) movers: Option<crate::host_dma::Movers>,
-    /// Every module's DRAM program record (`crate::program_cache`). Written
-    /// once per module; a launch names the record instead of staging programs.
-    pub(crate) program_cache: crate::program_cache::ProgramCache,
-    /// Host bytes written into a tile's L1 since this device opened, and into
-    /// DRAM. The first is the launch cost the program cache is measured by;
-    /// the second says what one module's record cost. Both count only writes
-    /// the host path issues through this driver.
-    host_l1_bytes: u64,
-    host_dram_bytes: u64,
 }
 
 impl Device {
@@ -1054,15 +1019,11 @@ impl Device {
             placed: Vec::new(),
             staged: std::collections::HashMap::new(),
             barrier_flag: L1_BARRIER_SET,
-            installed_ring: None,
             backend_released: Vec::new(),
             dram_dirty: false,
             installed: None,
             iface_at: 0,
             movers: None,
-            program_cache: crate::program_cache::ProgramCache::default(),
-            host_l1_bytes: 0,
-            host_dram_bytes: 0,
         }
     }
 
@@ -1789,31 +1750,6 @@ impl Device {
         self.dram.map_or_else(Vec::new, DramModel::channels)
     }
 
-    /// The NoC endpoint a channel's DRAM is reached through, packed as
-    /// [`Endpoint::hi`] calls it (`x | y << 6`). The dispatcher reads a
-    /// module's record with this as the request's high address word, so it
-    /// needs no DRAM table of its own -- and the table it could read
-    /// (`Dram::FULL`) is not the open chip's when a bank is fused.
-    pub(crate) fn dram_endpoint(&self, channel: u8) -> Result<NocCoord, ttStatus> {
-        self.dram()?.endpoint(channel).ok_or_else(|| {
-            let status = ttStatus::TT_ERROR_DRAM_RANGE;
-            eprintln!(
-                "libskamandros: {status}: this chip's DRAM model has no channel {channel}"
-            );
-            status
-        })
-    }
-
-    /// Host L1 bytes written since this device opened.
-    pub fn host_l1_bytes(&self) -> u64 {
-        self.host_l1_bytes
-    }
-
-    /// Host DRAM bytes written since this device opened.
-    pub fn host_dram_bytes(&self) -> u64 {
-        self.host_dram_bytes
-    }
-
     /// The channel a flat DRAM address lives on, and its offset inside that
     /// channel.
     ///
@@ -2064,7 +2000,6 @@ impl Device {
     /// Write `bytes` to DRAM at a flat address.
     pub fn dram_write(&mut self, address: u64, bytes: &[u8]) -> Result<(), ttStatus> {
         self.dram_dirty = true;
-        self.host_dram_bytes = self.host_dram_bytes.saturating_add(bytes.len() as u64);
         if address & INTERLEAVED_TAG != 0 {
             if crate::host_dma::admits(self, bytes.len()) {
                 return self.mover_write_interleaved(address, bytes);
@@ -2229,7 +2164,6 @@ impl Device {
 
     fn l1_write_uncached(&mut self, address: u64, bytes: &[u8]) -> Result<(), ttStatus> {
         self.check_l1(address, bytes.len())?;
-        self.host_l1_bytes = self.host_l1_bytes.saturating_add(bytes.len() as u64);
         let tile = self.tile;
         if DMA_ENABLED && bytes.len() >= DMA_MIN && self.dma_write(tile, address, bytes)? {
             return Ok(());
@@ -2300,24 +2234,6 @@ impl Device {
         self.installed = Some(fingerprint);
     }
 
-    /// The DRAM record for `module`, written the first time this device sees it.
-    /// `cores` is the set this device runs: `Module::cores` on the simulator,
-    /// `Module::silicon_cores` on the card.
-    pub(crate) fn program_record(
-        &mut self,
-        module: &crate::module::Module,
-        cores: &[Vec<u32>; 3],
-    ) -> Result<crate::program_cache::Record, ttStatus> {
-        // The cache is a field of `self` and `insert` writes through the
-        // device, so it is moved out for the call and put back afterwards. A
-        // record is written once; a failure leaves the cache as empty as it
-        // was.
-        let mut cache = std::mem::take(&mut self.program_cache);
-        let result = cache.insert(self, module, cores);
-        self.program_cache = cache;
-        result
-    }
-
     /// Remember where this launch's CB interface table lives, so a timeout can
     /// print what each buffer's counters say.
     pub fn note_iface(&mut self, at: u32) {
@@ -2328,22 +2244,6 @@ impl Device {
     /// stage it from the host again.
     pub fn forget_installed(&mut self) {
         self.installed = None;
-        self.installed_ring = None;
-    }
-
-    /// The command ring staged on a dispatcher tile, if one is.
-    pub(crate) fn ring(&self) -> Option<Ring> {
-        self.installed_ring
-    }
-
-    /// Record the ring a full installation staged.
-    pub(crate) fn note_ring(&mut self, ring: Ring) {
-        self.installed_ring = Some(ring);
-    }
-
-    /// This installation has no ring (its launches are host-started).
-    pub(crate) fn forget_ring(&mut self) {
-        self.installed_ring = None;
     }
 
     /// Forget what `stage_words` remembered about every tile but `tile`: the
@@ -2364,7 +2264,6 @@ impl Device {
 
     /// Write one dword to the tile (an L1 word or a core register).
     pub fn write32(&mut self, address: u64, value: u32) -> Result<(), ttStatus> {
-        self.host_l1_bytes = self.host_l1_bytes.saturating_add(4);
         let tile = self.tile;
         self.window_write(tile, address, &value.to_le_bytes())
     }
@@ -3705,16 +3604,8 @@ pub const ARGS_BLOCK: u32 = 0x1000;
 /// (`firmware/src/dispatch.rs`, `SCRATCH_CAPACITY`).
 pub const RING_MAX_ARGS_WORDS: u32 = 64;
 
-/// Slots in the device-wide command ring. It is one region at
-/// [`PROGRAM_AREA`] shared by every module. The ring's depth is the queue's
-/// capacity: a launch that would lap a slot whose generation has not been
-/// acknowledged is refused, so the depth must hold every outstanding launch's
-/// argument array. Twenty-four is the deepest queue this driver exposes.
-pub const RING_DEPTH: u32 = 24;
-
-/// Smallest dense program staging reserve: a module whose packed programs are
-/// smaller than this still gets this much, so the staging area has a floor.
-pub const STAGE_MIN: u32 = 1024;
+/// Most slots a ring is sized for.
+pub const RING_MAX_DEPTH: u32 = 24;
 
 /// Words the CB interface table may hold: every Blackhole CB of eight words
 /// (`crate::riscv::cb`, tt-metal's `NUM_CIRCULAR_BUFFERS`).
@@ -3742,11 +3633,32 @@ pub const fn slot_bytes(args_words: u32) -> u32 {
 /// from `program_end - GROUPS_BYTES`.
 pub const GROUPS_BYTES: u32 = 0x2000;
 
-/// The device-wide ring's bytes for an argument width: [`RING_DEPTH`] slots of
-/// `slot_bytes`. The ring sits at [`PROGRAM_AREA`] and every module's programs
-/// are staged after it, so this is also where the program staging starts.
-pub const fn ring_bytes(args_words: u32) -> u32 {
-    (RING_DEPTH * slot_bytes(args_words)).next_multiple_of(64)
+/// The command ring's depth for a module: one slot when its launches cannot use
+/// the dispatcher path (an argument block wider than the fan-out's scratch, or
+/// an interface table too wide for the pristine copy), otherwise as many slots
+/// as L1 holds between [`PROGRAM_AREA`] and the end of the chip, at most
+/// [`RING_MAX_DEPTH`] and at least eight -- and one when even eight do not fit.
+///
+/// The ring lives in the kernel config block, between the programs and the
+/// fan-out lists. `program_block_bytes` reserves it, so a block large enough
+/// for the ring is what `compile` lowers into.
+pub const fn ring_depth(args_words: u32, iface_words: u32, programs_bytes: u32) -> u32 {
+    if args_words > RING_MAX_ARGS_WORDS || iface_words > IFACE_WORDS_MAX {
+        return 1;
+    }
+    let l1 = tt_isa::arch::blackhole::Blackhole::L1_SIZE;
+    let room = l1
+        .saturating_sub(PROGRAM_AREA)
+        .saturating_sub(programs_bytes as u64)
+        .saturating_sub(GROUPS_BYTES as u64);
+    let affordable = room / slot_bytes(args_words) as u64;
+    if affordable >= RING_MAX_DEPTH as u64 {
+        RING_MAX_DEPTH
+    } else if affordable >= 8 {
+        affordable as u32
+    } else {
+        1
+    }
 }
 
 /// Bytes the six programs occupy, packed from the block's base, each starting on
@@ -3774,33 +3686,25 @@ pub fn packed_programs(sizes: &[usize]) -> Result<u32, ttStatus> {
     Ok(at)
 }
 
-/// Bytes of the dense staging block a module needs: the device-wide ring at the
-/// block's base, then `max(`[`STAGE_MIN`]`, packed programs)`, then the fan-out
-/// lists. The data arena starts immediately after, so the block is the module's
-/// actual staging cost rather than a fixed reserve.
+/// Bytes of kernel config block a launch with programs of these word counts
+/// needs: the six programs packed from the block's base, each starting on a
+/// 16-byte boundary, then the command ring (both argument arrays and the
+/// generation and done words of every slot), then the fan-out lists.
 ///
-/// A module whose argument block is too wide for the ring (or whose interface
-/// table is too wide for the pristine copy) does not use the dispatcher path;
-/// `compile` still sizes its block without a ring.
+/// `compile` raises the reserved block to this when a module's programs do not
+/// fit [`l1::KERNEL_CONFIG_MIN`]; the runtime then packs the same programs into
+/// the same block (`runtime::Slots`).
 pub fn program_block_bytes(
     sizes: &[usize],
     args_words: u32,
     iface_words: u32,
 ) -> Result<u32, ttStatus> {
     let programs = packed_programs(sizes)?;
-    let dispatchable = args_words <= RING_MAX_ARGS_WORDS && iface_words <= IFACE_WORDS_MAX;
-    let (ring, args) = if dispatchable {
-        (u64::from(ring_bytes(args_words)), 0)
-    } else {
-        // The host-started path keeps both argument arrays in the block, above
-        // the dense programs and below the data arena.
-        (0, 2 * u64::from(ARGS_BLOCK))
-    };
-    let staging = u64::from(STAGE_MIN.max(programs));
-    u32::try_from(ring + u64::from(GROUPS_BYTES) + staging + args).map_err(|_| {
+    let ring = ring_depth(args_words, iface_words, programs) as u64 * slot_bytes(args_words) as u64;
+    u32::try_from(u64::from(programs) + ring + u64::from(GROUPS_BYTES)).map_err(|_| {
         let status = ttStatus::TT_ERROR_PROGRAM_AREA_SIZE;
         eprintln!(
-            "libskamandros: {status}: {ring} bytes of ring plus {GROUPS_BYTES} bytes of fan-out lists, {staging} bytes of dense program staging and {args} bytes of host-started arguments overflow a word"
+            "libskamandros: {status}: {programs} bytes of programs plus {ring} bytes of ring and {GROUPS_BYTES} bytes of fan-out lists overflow a word"
         );
         status
     })

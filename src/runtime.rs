@@ -50,9 +50,16 @@ fn dispatch_disabled() -> bool {
 }
 
 /// First byte of the kernel config block
-/// (`tt_isa::arch::blackhole::l1::KERNEL_CONFIG`), where the device-wide ring
-/// sits; the dense program staging follows the ring and the fan-out lists.
+/// (`tt_isa::arch::blackhole::l1::KERNEL_CONFIG`), where every program is
+/// placed once.
 const PROGRAM_AREA: u32 = crate::device::PROGRAM_AREA as u32;
+/// The fan-out lists sit at the top of a module's kernel config block, at a
+/// fixed offset from its top: a repeat launch writes only the arguments and the
+/// dispatcher's generation, and it must know where they are without rebuilding
+/// the program layout.
+fn groups_at(module: &Module) -> u32 {
+    module.program_end - crate::device::GROUPS_BYTES
+}
 /// Where a Quasar mover's boot stub lives: the image its reset vector jumps to.
 ///
 /// All eight movers fetch L1 word 0 and every one of them is released the same
@@ -333,62 +340,25 @@ fn quasar_compute_image(words: &[u32], args: u32) -> Vec<u32> {
 }
 
 
-/// The device-wide ring's bytes for an argument width: eight slots, aligned so
-/// the dense program staging area starts on a 64-byte boundary.
-fn ring_bytes_for(args_words: u32) -> u32 {
-    crate::device::ring_bytes(args_words)
-}
-
-/// Slot `slot`'s reader array in the device-wide ring.
-fn ring_slot_at(ring: crate::device::Ring, slot: u32) -> u32 {
-    ring.base + slot * ring.stride
-}
-
-/// A ring slot's generation word, the last word but one.
-fn ring_generation_at(ring: crate::device::Ring, slot: u32) -> u32 {
-    ring_slot_at(ring, slot) + ring.stride - 8
-}
-
-/// A ring slot's done word, the last word.
-fn ring_done_at(ring: crate::device::Ring, slot: u32) -> u32 {
-    ring_slot_at(ring, slot) + ring.stride - 4
-}
-
-/// A ring slot's module tag: the record's DRAM endpoint, in the first of the
-/// two free words before the generation word.
-fn ring_tag_hi_at(ring: crate::device::Ring, slot: u32) -> u32 {
-    ring_slot_at(ring, slot) + ring.stride - 16
-}
-
-/// A ring slot's module tag: the record's channel offset, in the second free
-/// word.
-fn ring_tag_lo_at(ring: crate::device::Ring, slot: u32) -> u32 {
-    ring_slot_at(ring, slot) + ring.stride - 12
-}
-
-/// The writer's array, as a byte offset from a slot's reader array.
-fn writer_offset(args_words: u32) -> u32 {
-    crate::device::slot_writer_offset(args_words)
-}
-
-/// The Quasar path has no dispatcher ring: its argument arrays sit in the
-/// kernel config block's staging area.
+/// The ring's slot 0: the reader's argument array ([`Module::ring_base`]), and
+/// the writer's, one [`Module::ring_writer`] further on. A launch stages the
+/// slot it fills; a repeat launch fills the next slot.
 fn args_writer(module: &Module) -> u32 {
-    module.program_area + crate::device::ARGS_BLOCK
+    module.ring_base + module.ring_writer
 }
 fn args_reader(module: &Module) -> u32 {
-    module.program_area
+    module.ring_base
 }
 
-/// The host-started path's two argument arrays: above the dense programs and
-/// below the data arena, the room `program_block_bytes` reserves for them.
-fn non_ring_reader(module: &Module) -> u32 {
-    module.program_end - 2 * crate::device::ARGS_BLOCK
-}
-fn non_ring_writer(module: &Module) -> u32 {
-    non_ring_reader(module) + crate::device::ARGS_BLOCK
+/// The L1 address of a slot's generation word, the last word but one.
+fn slot_generation_at(module: &Module, slot: u32) -> u32 {
+    module.ring_base + slot * module.ring_stride + module.ring_stride - 8
 }
 
+/// The L1 address of a slot's done word, the last word.
+fn slot_done_at(module: &Module, slot: u32) -> u32 {
+    module.ring_base + slot * module.ring_stride + module.ring_stride - 4
+}
 /// The barrier word of a GDDR channel: offset 0, as tt-metal's
 /// `DRAM_BARRIER_BASE` (`bh_hal.cpp:34-37`, `DRAM_BARRIER_SIZE` = 64 bytes).
 /// It lies below [`crate::device`]'s first allocation, so a launch never reads
@@ -465,27 +435,8 @@ const DESC_RING_DEPTH: u32 = 12;
 const DESC_RING_STRIDE: u32 = 13;
 /// The writer's array, as a byte offset from a slot's reader array.
 const DESC_RING_WRITER_OFFSET: u32 = 14;
-/// The module's DRAM record id, what the dispatcher compares with the one it
-/// last loaded (`firmware/src/dispatch.rs`, `MODULE_ID`). Zero never loads.
-const DESC_MODULE_ID: u32 = 17;
-/// The record's DRAM endpoint, packed as `Endpoint::hi` (`x | y << 6`).
-const DESC_RECORD_HI: u32 = 18;
-/// The record's offset inside that DRAM channel.
-const DESC_RECORD_LO: u32 = 19;
-/// The module id the dispatcher last moved into L1; zero before the first
-/// load. The host zeroes it when it installs a module afresh.
-const DESC_RESIDENT: u32 = 20;
-/// Where the dispatcher stages this module's programs, after the device-wide
-/// ring. The record's program offsets are relative to it.
-const DESC_PROGRAM_BASE: u32 = 21;
-/// The record endpoint/offset the dispatcher last loaded, so a slot's tag can
-/// be compared with the resident module.
-const DESC_RESIDENT_HI: u32 = 22;
-const DESC_RESIDENT_LO: u32 = 23;
-/// Words in the descriptor itself. Word 16 is the ring slot the fan-out writes
-/// (`firmware/src/dispatch.rs`, `RING_SLOT`), and word 15 is the atomic's
-/// return word; both are inside this block but not staged by the host.
-const DESC_FIELDS: u32 = 24;
+/// Words in the descriptor itself.
+const DESC_FIELDS: u32 = 16;
 /// Words an argument block may hold for the dispatcher path.
 const DESC_SCRATCH_CAPACITY: u32 = 64;
 
@@ -495,8 +446,7 @@ const IFACE_TABLE_BYTES: u32 = crate::riscv::cb::COUNT * crate::riscv::cb::STRID
 /// The pristine CB interface table: the copy the allocator reserves immediately
 /// after the live one (`src/alloc.rs`, `plan_cbs`), so a launch installs the
 /// table from L1 instead of through B's dump block.
-/// The CB interface table's pristine copy, immediately after the live one.
-pub(crate) fn iface_pristine(module: &Module) -> u32 {
+fn iface_pristine(module: &Module) -> u32 {
     module.iface + IFACE_TABLE_BYTES
 }
 
@@ -520,12 +470,15 @@ fn endpoint_of(tile: NocCoord) -> u32 {
 /// region (`MEM_MAX_KERNEL_SIZE` is 1497 KiB on Blackhole,
 /// `dev_mem_map.h:79-80`) and shares L1 with the CBs at run time — so a fixed
 /// 32 KiB slot would be a limit of this driver, not of the hardware.
-struct Slots;
+struct Slots {
+    at: [u32; 6],
+}
 
 impl Slots {
-    /// The six programs' offsets from the staging base, in the order (reader,
-    /// writer, setup, T0, T1, T2), each at the next 16-byte boundary.
-    fn offsets(module: &Module, cores: &[Vec<u32>; 3]) -> Result<[u32; 6], ttStatus> {
+    /// Pack the six programs (reader, writer, setup, T0, T1, T2) in that
+    /// order, each at the next 16-byte boundary, and refuse a launch whose
+    /// programs would run into the arguments.
+    fn new(module: &Module, cores: &[Vec<u32>; 3]) -> Result<Self, ttStatus> {
         let sizes = [
             module.reader.len(),
             module.writer.len(),
@@ -535,7 +488,7 @@ impl Slots {
             cores[2].len(),
         ];
         let mut at = [0u32; 6];
-        let mut next = 0u32;
+        let mut next = PROGRAM_AREA;
         for (slot, words) in at.iter_mut().zip(sizes) {
             *slot = next;
             let bytes = u32::try_from(words)
@@ -546,44 +499,13 @@ impl Slots {
                 .checked_add(bytes)
                 .map(|end| end.div_ceil(16) * 16)
                 .ok_or(ttStatus::TT_ERROR_PROGRAM_AREA_SIZE)?;
+            if next > args_reader(module) {
+                eprintln!("libskamandros: the six role programs end at {next:#x}, past the launch arguments at {:#x}", args_reader(module));
+                return Err(ttStatus::TT_ERROR_PROGRAM_AREA_SIZE);
+            }
         }
-        Ok(at)
+        Ok(Self { at })
     }
-}
-
-/// The six programs' offsets from the staging base, for the DRAM record
-/// (`crate::program_cache`): the dispatcher adds the staging base the descriptor
-/// names, so the record does not depend on where this launch stages them.
-pub(crate) fn program_l1_offsets(
-    module: &Module,
-    cores: &[Vec<u32>; 3],
-) -> Result<[u32; 6], ttStatus> {
-    Slots::offsets(module, cores)
-}
-
-/// The six programs' L1 slots at `base`, refusing a launch whose programs would
-/// run into the fan-out lists.
-pub(crate) fn program_slots_at(
-    module: &Module,
-    cores: &[Vec<u32>; 3],
-    base: u32,
-) -> Result<[u32; 6], ttStatus> {
-    let offsets = Slots::offsets(module, cores)?;
-    let end = module.program_end;
-    let mut slots = [0u32; 6];
-    for (slot, offset) in slots.iter_mut().zip(offsets) {
-        *slot = base
-            .checked_add(offset)
-            .ok_or(ttStatus::TT_ERROR_PROGRAM_AREA_SIZE)?;
-        if *slot > end {
-            let status = ttStatus::TT_ERROR_PROGRAM_AREA_SIZE;
-            eprintln!(
-                "libskamandros: {status}: a program slot at {slot:#x} passes the data arena at {end:#x}"
-            );
-            return Err(status);
-        }
-    }
-    Ok(slots)
 }
 
 /// Open the device. Idempotent; the simulator is initialized once per process.
@@ -642,16 +564,6 @@ pub fn h2d(address: u64, bytes: &[u8]) -> Result<(), ttStatus> {
 /// Copy the tensor `address` names into host bytes.
 pub fn d2h(address: u64, out: &mut [u8]) -> Result<(), ttStatus> {
     with_device(|d| d.dram_read(address, out))
-}
-
-/// Host bytes written into a tile's L1 since the device opened.
-pub fn host_l1_bytes() -> Result<u64, ttStatus> {
-    with_device(|d| Ok(d.host_l1_bytes()))
-}
-
-/// Host bytes written into DRAM since the device opened.
-pub fn host_dram_bytes() -> Result<u64, ttStatus> {
-    with_device(|d| Ok(d.host_dram_bytes()))
 }
 
 /// Run a module over its grid with one launch argument per parameter.
@@ -822,19 +734,7 @@ pub fn begin(
     params: &[u64],
     grid: [u32; 2],
 ) -> Result<Pending, ttStatus> {
-    let before = device.host_l1_bytes();
-    let result = run_begin(device, module, params, grid);
-    if debug_enabled() {
-        let after = device.host_l1_bytes();
-        eprintln!(
-            "launch: host L1 bytes {} -> {} (this launch staged {}), host DRAM bytes {}",
-            before,
-            after,
-            after - before,
-            device.host_dram_bytes(),
-        );
-    }
-    result
+    run_begin(device, module, params, grid)
 }
 
 fn run(
@@ -1005,6 +905,13 @@ fn args_for(
             args.push(channels);
             args.push(page);
         }
+        if (args_at(module, *niu) as u64) + 4 * args.len() as u64
+            > u64::from(module.program_end)
+        {
+            let end = args_at(module, *niu) as u64 + 4 * args.len() as u64;
+            eprintln!("libskamandros: the {} launch-argument words at {:#x} end at {end:#x}, past the program block end {:#x}", args.len(), args_at(module, *niu), module.program_end);
+            return Err(ttStatus::TT_ERROR_PROGRAM_AREA_SIZE);
+        }
     }
     Ok(arrays)
 }
@@ -1074,11 +981,8 @@ fn run_begin(
         &module.silicon_cores
     };
     let compute = cores.iter().any(|words| !words.is_empty());
-    // The programs live in DRAM, written once per module (`program_cache`).
-    // The descriptor below names the record; the dispatcher's B core moves the
-    // programs into its own L1 the first time it sees this id. The host never
-    // writes a program word into a tile again.
-    let record = device.program_record(module, cores)?;
+    // Where this launch's programs go: packed, at their own sizes.
+    let slots = Slots::new(module, cores)?;
     // Which processors the launch starts. Only RISCV B reads it: it starts the
     // reader's and the writer's cores and the three Tensors threads itself.
     let mut enables = 0u32;
@@ -1172,9 +1076,11 @@ fn run_begin(
             plan.push((usize::MAX, columns[column][0]));
         }
     }
-    if (lists.len() as u64) * u64::from(GROUPS_STRIDE) > u64::from(crate::device::GROUPS_BYTES) {
-        let end = (lists.len() as u64) * u64::from(GROUPS_STRIDE);
-        eprintln!("libskamandros: the {} fan-out lists need {end} bytes, more than the {}-byte list region", lists.len(), crate::device::GROUPS_BYTES);
+    if u64::from(groups_at(module)) + (lists.len() as u64) * u64::from(GROUPS_STRIDE)
+        > u64::from(module.program_end)
+    {
+        let end = u64::from(groups_at(module)) + (lists.len() as u64) * u64::from(GROUPS_STRIDE);
+        eprintln!("libskamandros: the {} fan-out lists at {:#x} end at {end:#x}, past the program block end {:#x}", lists.len(), groups_at(module), module.program_end);
         return Err(ttStatus::TT_ERROR_PROGRAM_AREA_SIZE);
     }
     // The tile whose B fans the next launch out from: the grid's first tile,
@@ -1183,93 +1089,37 @@ fn run_begin(
     // because its dispatch core is a full-time ring processor and cannot also
     // compute.
     let dispatcher = tiles[0].1;
+    // The installation is only reusable while the programs, the CBs, the
+    // parameters and the resolved grid are all the same.
     let fingerprint = module.hash.rotate_left(17) ^ (u64::from(grid[1]) << 32) ^ u64::from(grid[0]);
     let dispatchable =
         interface.len() as u32 <= IFACE_TABLE_BYTES / 4 && args_words as u32 <= DESC_SCRATCH_CAPACITY;
-    // The device-wide ring is one region at the staging base; a module only
-    // needs its argument width to fit the installed slots and the same grid for
-    // the descriptor's worker lists. A module with a collective also needs its
-    // per-tile tables staged, which a cached switch does not do.
-    let compatible = |ring: crate::device::Ring| {
-        ring.grid == grid
-            && (args_words as u32) <= ring.args_words
-            && module.mcast_sites == 0
-            && module.coords == 0
-    };
-    let cached = dispatchable
-        && !dispatch_disabled()
-        && device.ring().is_some_and(compatible);
-    // Only one full installation's ring/descriptor may exist at a time. A
-    // different width or grid replaces it only after every queued slot has been
-    // acknowledged, so no slot is reused for another module.
-    let ring = if cached {
-        device.ring().expect("cached requires an installed ring")
-    } else {
-        if let Some(previous) = device.ring() {
-            device.select(previous.dispatcher);
-            for slot in 0..previous.depth {
-                let generation = device.read32(u64::from(ring_generation_at(previous, slot)))?;
-                let done = device.read32(u64::from(ring_done_at(previous, slot)))?;
-                if generation != 0 && generation != done {
-                    let status = ttStatus::TT_ERROR_QUEUE_FULL;
-                    eprintln!(
-                        "libskamandros: {status}: the ring on tile ({}, {}) still holds generation {generation} in slot {slot} (done word {done}); installing module {:#x} needs the full path, and waiting is the only way to keep that slot's arguments",
-                        previous.dispatcher.x(),
-                        previous.dispatcher.y(),
-                        module.hash,
-                    );
-                    return Err(status);
-                }
-            }
-        }
-        crate::device::Ring {
-            dispatcher,
-            base: PROGRAM_AREA,
-            depth: if dispatchable { crate::device::RING_DEPTH } else { 1 },
-            stride: crate::device::slot_bytes(args_words as u32),
-            args_words: args_words as u32,
-            grid,
-        }
-    };
-    // The ring at the block's base, then the fan-out lists at a device-wide
-    // address, then the dense programs. The lists are outside the per-module
-    // staging so a cached module switch (a different program size) still finds
-    // the descriptor's worker lists where the install put them.
-    let groups_at = if dispatchable {
-        ring.base + ring_bytes_for(ring.args_words)
-    } else {
-        PROGRAM_AREA
-    };
-    let program_base = groups_at + crate::device::GROUPS_BYTES;
-    let slots = program_slots_at(module, cores, program_base)?;
-    // The dense staging area must end before the data arena.
-    let packed = crate::device::packed_programs(&[
-        module.reader.len(),
-        module.writer.len(),
-        module.setup.len(),
-        cores[0].len(),
-        cores[1].len(),
-        cores[2].len(),
-    ])?;
-    let staging_end = program_base + crate::device::STAGE_MIN.max(packed);
-    if staging_end > module.program_end {
+    // The ring queues the launches behind this one; a module whose launches do
+    // not use the dispatcher has no ring, and its single slot is only where the
+    // argument arrays live.
+    let ring = dispatchable && module.ring_depth > 1;
+    if u64::from(module.ring_base) + u64::from(module.ring_depth) * u64::from(module.ring_stride)
+        > u64::from(groups_at(module))
+    {
         let status = ttStatus::TT_ERROR_PROGRAM_AREA_SIZE;
         eprintln!(
-            "libskamandros: {status}: ring {} bytes at {:#x} plus {} bytes of fan-out lists and {} bytes of dense staging ends at {staging_end:#x}, past the data arena at {:#x}",
-            if dispatchable { ring_bytes_for(ring.args_words) } else { 0 },
-            ring.base,
-            crate::device::GROUPS_BYTES,
-            crate::device::STAGE_MIN.max(packed),
-            module.program_end,
+            "libskamandros: {status}: the {} ring slots at {:#x} end past the fan-out lists at {:#x}",
+            module.ring_depth,
+            module.ring_base,
+            groups_at(module),
         );
         return Err(status);
     }
     // A new installation starts its ring at slot 0.
-    if !cached {
+    if device.installed() != Some(fingerprint) {
         device.reset_ring();
     }
-    if cached {
-        return dispatch_launch(device, module, params, grid, dispatcher, record, ring);
+    // A launch of a module this device has already staged on every tile runs
+    // from the dispatcher: the host writes one generation and waits for one
+    // `ACK` (`firmware/src/dispatch.rs`). `SKAM_NO_DISPATCH` keeps every launch
+    // on the host path, for measuring the two against each other.
+    if dispatchable && device.installed() == Some(fingerprint) && !dispatch_disabled() {
+        return dispatch_launch(device, module, params, grid, dispatcher);
     }
 
     // Every tile is staged. Then the grid is started from one tile, which fans
@@ -1279,10 +1129,14 @@ fn run_begin(
     let mut launched: Vec<(NocCoord, u32)> = Vec::new();
     for (index, ((x, y), tile)) in tiles.iter().enumerate() {
         device.select(*tile);
-        // The staging cache describes memory the host is the only writer of,
-        // but the dispatcher and the movers write their own words: a fresh
-        // installation forgets this tile's cache first.
-        if !cached {
+        // The staged-word cache describes memory the host is the only writer
+        // of, but a module's movers write their own cb pages, and a second
+        // module's arena overlaps the first's: a smaller module's interface
+        // table sits where the larger one's cbs were. With the old cache still
+        // in place, staging the new module would skip words the previous
+        // module's movers overwrote, so a launch that is not a repeat of the
+        // installed module forgets this tile's cache first.
+        if device.installed() != Some(fingerprint) {
             device.forget_staged(0, u64::MAX);
         }
         // This core's logical coordinate, host-written like tt-metal's
@@ -1299,29 +1153,23 @@ fn run_begin(
         }
         device.start_executors()?;
         let [args, writer_args] = args_for(device, module, params, grid, *tile)?.map(|(_, v)| v);
-        // The two arrays of this launch's slot: the device-wide ring when the
-        // module is dispatchable, otherwise the host-started block's arrays.
-        let slot_zero = ring_slot_at(ring, 0);
-        let reader_at = if dispatchable { slot_zero } else { non_ring_reader(module) };
-        let writer_at = if dispatchable {
-            slot_zero + writer_offset(args_words as u32)
-        } else {
-            non_ring_writer(module)
-        };
         // Both arrays before the first core starts, not only as a side effect of
         // a mover run. Staged: a repeat launch writes only the words that differ.
-        device.stage_words(u64::from(reader_at), &args)?;
-        device.stage_words(u64::from(writer_at), &writer_args)?;
-        let iface = device.read32(u64::from(reader_at) + 8)?;
+        device.stage_words(u64::from(args_reader(module)), &args)?;
+        device.stage_words(u64::from(args_writer(module)), &writer_args)?;
+        let iface = device.read32(u64::from(args_reader(module)) + 8)?;
         device.note_iface(iface);
-        // The semaphore setup is loaded from the module's DRAM record with the
-        // other programs; the descriptor names its slot, and B runs it on T0
-        // before it starts the roles, as BRISC initialises the semaphores
-        // before it releases the TRISCs. It runs on every launch, not once per
-        // tile: a launch does not necessarily leave every semaphore at the
-        // value the setup wrote, and re-initialising is what puts the next
-        // launch's pacing back (skipping it measured a kernel ~20% slower, as
-        // well as relying on an end state no code guarantees).
+        // The semaphore setup is placed here but not run: the descriptor names
+        // it, and B runs it on T0 before it starts the roles, as BRISC
+        // initialises the semaphores before it releases the TRISCs. It runs on
+        // every launch, not once per tile: a launch does not necessarily leave
+        // every semaphore at the value the setup wrote, and re-initialising is
+        // what puts the next launch's pacing back (skipping it measured a
+        // kernel ~20% slower, as well as relying on an end state no code
+        // guarantees).
+        if compute && !module.setup.is_empty() {
+            device.place(slots.at[SLOT_SETUP as usize], &module.setup)?;
+        }
 
         // The descriptor: the tiles this one fans out to, the width of the
         // argument blocks, the setup program, and the address of the pristine
@@ -1334,13 +1182,13 @@ fn run_begin(
             Some(&lists[list_slot])
         };
         let setup = if compute && !module.setup.is_empty() {
-            (slots[SLOT_SETUP as usize], module.setup.len() as u32)
+            (slots.at[SLOT_SETUP as usize], module.setup.len() as u32)
         } else {
             (0, 0)
         };
         let mut desc = vec![0u32; DESC_FIELDS as usize];
         desc[DESC_WORKERS as usize] =
-            list.map_or(0, |_| groups_at + list_slot as u32 * GROUPS_STRIDE);
+            list.map_or(0, |_| groups_at(module) + list_slot as u32 * GROUPS_STRIDE);
         // Zero when the host starts every tile itself: then no tile fans out,
         // and a launch the host has not finished staging is never started.
         desc[DESC_COUNT as usize] = if dispatchable {
@@ -1349,14 +1197,14 @@ fn run_begin(
             0
         };
         desc[DESC_ARGS_WORDS as usize] = args_words as u32;
-        desc[DESC_WRITER_OFFSET as usize] = writer_offset(args_words as u32);
+        desc[DESC_WRITER_OFFSET as usize] = module.ring_writer;
         desc[DESC_IFACE_WORDS as usize] = interface.len() as u32;
         desc[DESC_IFACE_ADDR as usize] = iface_pristine(module);
-        if dispatchable {
-            desc[DESC_RING_BASE as usize] = ring.base;
-            desc[DESC_RING_DEPTH as usize] = ring.depth;
-            desc[DESC_RING_STRIDE as usize] = ring.stride;
-            desc[DESC_RING_WRITER_OFFSET as usize] = writer_offset(args_words as u32);
+        if ring {
+            desc[DESC_RING_BASE as usize] = module.ring_base;
+            desc[DESC_RING_DEPTH as usize] = module.ring_depth;
+            desc[DESC_RING_STRIDE as usize] = module.ring_stride;
+            desc[DESC_RING_WRITER_OFFSET as usize] = module.ring_writer;
         }
         desc[DESC_SETUP_ADDR as usize] = setup.0;
         desc[DESC_SETUP_WORDS as usize] = setup.1;
@@ -1365,36 +1213,20 @@ fn run_begin(
         // Zero on the root: it reports to nobody, and a tile that reports
         // increments its parent's completion counter.
         desc[DESC_DISPATCHER as usize] = parent;
-        // This module's DRAM record: the id the dispatcher compares and the
-        // record's own endpoint and channel offset. The resident tag is zeroed
-        // so a fresh installation reloads the programs even if they happen to
-        // be the ones already in L1. The staging base is where this module's
-        // programs will be loaded from the record.
-        desc[DESC_MODULE_ID as usize] = record.id;
-        desc[DESC_RECORD_HI as usize] = record.endpoint;
-        desc[DESC_RECORD_LO as usize] = record.offset as u32;
-        desc[DESC_RESIDENT as usize] = 0;
-        desc[DESC_PROGRAM_BASE as usize] = program_base;
-        desc[DESC_RESIDENT_HI as usize] = 0;
-        desc[DESC_RESIDENT_LO as usize] = 0;
         device.stage_words(descriptor_at(0), &desc)?;
         // Every slot's generation and done words start at zero: L1 contents are
         // undefined before the host writes them, and a slot that holds garbage
-        // looks like a queued launch to this tile's idle loop. Slot 0 also gets
-        // this module's record tag in its two free words.
-        if dispatchable {
-            for slot in 0..ring.depth {
-                device.write32(u64::from(ring_generation_at(ring, slot)), 0)?;
-                device.write32(u64::from(ring_done_at(ring, slot)), 0)?;
+        // looks like a queued launch to this tile's idle loop.
+        if ring {
+            for slot in 0..module.ring_depth {
+                device.write32(u64::from(slot_generation_at(module, slot)), 0)?;
+                device.write32(u64::from(slot_done_at(module, slot)), 0)?;
             }
-            device.stage_words(
-                u64::from(ring_tag_hi_at(ring, 0)),
-                &[record.endpoint, record.offset as u32],
-            )?;
         }
-        // The pristine interface table is not staged either: it is part of the
-        // module's DRAM record, and the dispatcher writes it beside the
-        // programs (`firmware/src/dispatch.rs`, `load_module`).
+        // The pristine interface table, at the address the descriptor names.
+        // The roles advance the live table's pointers, so every launch installs
+        // that table from this copy (`firmware/src/dispatch.rs`).
+        device.stage_words(u64::from(iface_pristine(module)), interface)?;
         // The multicast sites' kernel semaphores: every tile starts with the
         // credit and data words at zero and the four-byte semaphore at one.
         // They return to that state after a launch that ran to completion (the
@@ -1428,31 +1260,30 @@ fn run_begin(
         }
         if let Some(list) = list {
             device.stage_words(
-                u64::from(groups_at + list_slot as u32 * GROUPS_STRIDE),
+                u64::from(groups_at(module) + list_slot as u32 * GROUPS_STRIDE),
                 list,
             )?;
         }
 
-        // Name every program of the launch. The words themselves come from the
-        // module's DRAM record (`firmware/src/dispatch.rs`, `load_module`); the
-        // host writes only where they go and what they read. B is dispatched
-        // once and starts the enabled cores itself; the reader on B and the
-        // writer on NC therefore run with the compute cores, not before or
-        // after them.
+        // Name every program of the launch. B is dispatched once and starts
+        // the enabled cores itself; the reader on B and the writer on NC
+        // therefore run with the compute cores, not before or after them.
         if !module.reader.is_empty() {
+            device.place(slots.at[SLOT_READER as usize], &module.reader)?;
             device.prepare(
                 mailbox::launch::Mailbox::b(),
-                slots[SLOT_READER as usize],
+                slots.at[SLOT_READER as usize],
                 module.reader.len() as u32,
-                reader_at,
+                args_reader(module),
             )?;
         }
         if !module.writer.is_empty() {
+            device.place(slots.at[SLOT_WRITER as usize], &module.writer)?;
             device.prepare(
                 mailbox::launch::Mailbox::nc(),
-                slots[SLOT_WRITER as usize],
+                slots.at[SLOT_WRITER as usize],
                 module.writer.len() as u32,
-                writer_at,
+                args_writer(module),
             )?;
         }
         for (thread, words) in cores.iter().enumerate() {
@@ -1462,9 +1293,9 @@ fn run_begin(
             stage_role(
                 device,
                 thread,
-                slots[ROLE_SLOT[thread] as usize],
+                slots.at[ROLE_SLOT[thread] as usize],
                 words,
-                reader_at,
+                args_reader(module),
                 module.program_end,
             )?;
         }
@@ -1476,9 +1307,9 @@ fn run_begin(
         let (text, words) = if module.reader.is_empty() {
             (0, 0)
         } else {
-            (slots[SLOT_READER as usize], module.reader.len() as u32)
+            (slots.at[SLOT_READER as usize], module.reader.len() as u32)
         };
-        device.prepare(mb, text, words, reader_at)?;
+        device.prepare(mb, text, words, args_reader(module))?;
         device.stage_words(mb.enables(), &[enables])?;
         if !dispatchable {
             // Every program and launch word of this tile is staged; the
@@ -1509,24 +1340,22 @@ fn run_begin(
         // the generation is the store that lets B read this tile's, so the tile
         // is made to show them first (`l1_membar`).
         device.l1_barrier()?;
-        pending = if dispatchable {
+        pending = if ring {
             // Slot 0 is this installation's launch: its generation word is the
             // signal, and the host hears back through its done word.
             let generation = device.next_generation();
-            device.write32(u64::from(ring_generation_at(ring, 0)), generation)?;
+            device.write32(u64::from(slot_generation_at(module, 0)), generation)?;
             device.advance_ring(1);
-            Pending::slot(dispatcher, ring_done_at(ring, 0), generation)
+            Pending::slot(dispatcher, slot_done_at(module, 0), generation)
         } else {
             let generation = device.start(mb)?;
             Pending::acks(vec![(dispatcher, generation)])
         };
     }
     // A launch of this module can now be fanned out on the card: every tile has
-    // its descriptor, its arguments and its interface template; the programs
-    // come from the module's DRAM record on the first generation.
+    // its programs, arguments, interface template and descriptor.
     if dispatchable {
         device.note_installed(fingerprint);
-        device.note_ring(ring);
     } else {
         device.forget_installed();
     }
@@ -1551,8 +1380,6 @@ fn dispatch_launch(
     params: &[u64],
     grid: [u32; 2],
     dispatcher: NocCoord,
-    record: crate::program_cache::Record,
-    ring: crate::device::Ring,
 ) -> Result<Pending, ttStatus> {
     device.select(dispatcher);
     if debug_enabled() {
@@ -1564,11 +1391,20 @@ fn dispatch_launch(
         );
     }
     let [args, writer_args] = args_for(device, module, params, grid, dispatcher)?.map(|(_, v)| v);
-    let writer = writer_offset(module.args_words);
-    let depth = ring.depth;
+    if module.ring_depth <= 1 {
+        device.stage_words(u64::from(args_reader(module)), &args)?;
+        device.stage_words(u64::from(args_writer(module)), &writer_args)?;
+        // The generation is the store that lets B read what the host staged.
+        device.l1_barrier()?;
+        let mb = mailbox::launch::Mailbox::b();
+        let generation = device.start(mb)?;
+        device.forget_staged_except(dispatcher);
+        return Ok(Pending::acks(vec![(dispatcher, generation)]));
+    }
+    let depth = module.ring_depth;
     let slot = device.ring_head() % depth;
-    let generation_at = ring_generation_at(ring, slot);
-    let done_at = ring_done_at(ring, slot);
+    let generation_at = slot_generation_at(module, slot);
+    let done_at = slot_done_at(module, slot);
     // The slot is reusable only once the card has finished the launch that
     // filled it. That is the ring's depth limit, and it is reported rather than
     // overwriting an argument array the card has not read.
@@ -1581,14 +1417,9 @@ fn dispatch_launch(
         );
         return Err(status);
     }
-    let slot_at = ring_slot_at(ring, slot);
+    let slot_at = args_reader(module) + slot * module.ring_stride;
     device.stage_words(u64::from(slot_at), &args)?;
-    device.stage_words(u64::from(slot_at + writer), &writer_args)?;
-    // The slot's module tag: where the dispatcher finds this launch's record.
-    device.stage_words(
-        u64::from(ring_tag_hi_at(ring, slot)),
-        &[record.endpoint, record.offset as u32],
-    )?;
+    device.stage_words(u64::from(slot_at + module.ring_writer), &writer_args)?;
     let generation = device.next_generation();
     // The generation store is the one that lets B read the slot: every other
     // word is visible before it (`l1_membar`).
@@ -1640,8 +1471,7 @@ fn stage_at(
         return Err(ttStatus::TT_ERROR_ROLE_PROGRAM_SIZE);
     }
     let mb = mailbox::launch::Mailbox::of(thread as u32);
-    // The words are the module's DRAM record's; only the launch message is
-    // written here.
+    device.place(text, words)?;
     // The role's configuration words are host state the executor never
     // touches, so staging them costs nothing on a repeat launch.
     for (at, value) in [

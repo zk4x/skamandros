@@ -28,7 +28,6 @@ mod module;
 mod mover;
 mod optimize;
 mod pacing;
-mod program_cache;
 mod quasar_mover;
 mod queue;
 mod riscv;
