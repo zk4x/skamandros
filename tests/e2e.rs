@@ -8563,9 +8563,10 @@ copy 32,32 %pout [0] = %bo [0]
     }
 }
 
-/// The fused form of the attention GEMM: `scores = q @ kᵀ` is one `matmulT`,
-/// and no transposed tile is materialised. The pass that forms it is
-/// `fuse_matmul_transpose`; this test is the value check on the simulator.
+/// The fused form of the attention GEMM: `scores = q @ kᵀ` is written
+/// `transpose` then `matmul`, and `fuse_matmul_transpose` turns it into the
+/// machine's fused operand, so no transposed tile is materialised. This test is
+/// the value check on the simulator.
 ///
 /// `q` and `k` are `f32`, so the unpacker reads them as tf32 (with or without
 /// the transpose, tt-metal's `Src`-side conversion), and the product is compared
@@ -8588,8 +8589,9 @@ copy 32,32 %bq [0] = %pq [0]
 copy 32,32 %bk [0] = %pk [0]
 load 32,32 %q = %bq [0]
 load 32,32 %k = %bk [0]
+%kt = transpose %k
 store 32,32 %acc = %zero
-matmulT %acc %q %k
+matmul %acc %q %kt
 store 32,32 %bo [0] = %acc
 copy 32,32 %pout [0] = %bo [0]
 ";
@@ -8698,8 +8700,9 @@ copy 32,32 %bq [0] = %pq [0]
 copy 32,32 %bk [0] = %pk [0]
 load 32,32 %q = %bq [0]
 load 32,32 %k = %bk [0]
+%kt = transpose %k
 store 32,32 %acc = %zero
-matmulT %acc %q %k
+matmul %acc %q %kt
 store 32,32 %bo [0] = %acc
 copy 32,32 %pout [0] = %bo [0]
 ";

@@ -1441,13 +1441,14 @@ copy 1,32 %pout [0] = %bout [0]
     assert_eq!(err, ttStatus::TT_ERROR_TRANSPOSE_OPERAND);
 }
 
-/// `matmulT` is the fused form's text: it prints, parses to the same op, and
-/// lowers. The same program written as `transpose` + `matmul` lowers too — not
-/// through the (still stubbed) f32 transpose arm, but because
-/// `fuse_matmul_transpose` removes the transpose before the lowering.
+/// The fused form is the compiler's alone: the parser does not accept
+/// `matmulT` (a program writes `transpose` then `matmul`, and
+/// `fuse_matmul_transpose` forms the fused operand), while the printer names it
+/// so a dump shows what the machine will do. The fused kernel is one op fewer
+/// and mints no transposed page.
 #[test]
 fn the_fused_matmul_transpose_is_one_op_and_one_page_less() {
-    const FUSED: &str = "\
+    const EXPLICIT: &str = "\
 grid 1,1
 %pq = param f32 1024
 %pk = param f32 1024
@@ -1461,28 +1462,30 @@ copy 32,32 %bq [0] = %pq [0]
 copy 32,32 %bk [0] = %pk [0]
 load 32,32 %q = %bq [0]
 load 32,32 %k = %bk [0]
+%kt = transpose %k
 store 32,32 %acc = %zero
-matmulT %acc %q %k
+matmul %acc %q %kt
 store 32,32 %bo [0] = %acc
 copy 32,32 %pout [0] = %bo [0]
 ";
-    let fused = Kernel::parse(FUSED).expect("the fused form parses");
+    // The language has no word for the fused operand.
+    assert!(
+        Kernel::parse(&EXPLICIT.replace("matmul %acc %q %kt", "matmulT %acc %q %k")).is_err(),
+        "matmulT is not parseable"
+    );
+    let explicit = Kernel::parse(EXPLICIT).expect("the explicit form parses");
+    let fused = crate::fuse_matmul_transpose::fuse_matmul_transpose(&explicit).expect("it fuses");
+    assert_eq!(fused.len(), explicit.len() - 1, "the transpose is gone");
     let text = fused.to_string();
     assert!(
         text.contains("matmulT %acc %q %k"),
-        "the op round-trips: {text}"
+        "the dump names the fused op: {text}"
     );
-    let again = Kernel::parse(FUSED).expect("the fused form parses twice");
-    assert_eq!(again, fused, "the text form is the program");
-    compile::compile(&fused).expect("the fused f32 product lowers");
-
-    let explicit_text =
-        FUSED.replace("matmulT %acc %q %k", "%kt = transpose %k\nmatmul %acc %q %kt");
-    let explicit = Kernel::parse(&explicit_text).expect("the explicit form parses");
-    assert_eq!(explicit.len(), fused.len() + 1, "one op more");
+    assert!(!text.contains("transpose"), "no transpose is left: {text}");
     // The f32 transpose alone is `TT_TODO_TRANSPOSE`; this compiles because
     // the pass has already removed it.
     compile::compile(&explicit).expect("the explicit f32 product is fused before lowering");
+    compile::compile(&fused).expect("the fused f32 product lowers");
 }
 
 /// A cb written under one symbolic bound and read under another: nothing
@@ -1516,13 +1519,14 @@ endloop
     );
 }
 
-/// The cb hand-offs are the compiler's. `sync_cbs` places them after the
-/// program is split into its roles, so a text program that names one has
-/// stepped into the machine representation: a caller error, not an internal
-/// bug, and refused at the boundary the caller crossed.
+/// The cb hand-offs and the section ends are the compiler's. `sync_cbs` and
+/// `add_movers` place them after the program is split into its roles, so a word
+/// for one is not part of the language at all: it does not parse. The printer
+/// still names them, because a dump of the machine representation is not a
+/// program.
 #[test]
 fn a_program_may_not_write_its_own_cb_hand_offs() {
-    for word in ["wait", "reserve", "push", "pop"] {
+    for word in ["wait", "reserve", "push", "pop", "endreader", "endcompute"] {
         let text = format!(
             "\
 grid 1,1
@@ -1539,8 +1543,8 @@ copy 32,32 %out [0] = %b [0]
         );
         assert_eq!(
             Kernel::parse(&text).err(),
-            Some(ttStatus::TT_ERROR_PROGRAM),
-            "`{word}` must be refused as a program error"
+            Some(ttStatus::TT_ERROR_PARSE),
+            "`{word}` is the compiler's, not the language's"
         );
     }
 }

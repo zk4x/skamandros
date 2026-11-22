@@ -609,11 +609,16 @@ pub enum Op {
     /// `matmul_init`/`_llk_unpack_AB_matmul_init_` `transpose`, which sets
     /// `THCON_SEC0_REG2_Haloize_mode` and transposes each 16x16 face of the
     /// `SrcA` operand as it is unpacked): the page named by `b` is the K x N
-    /// page the plain form reads, but the product is `a x b^T`. It is spelled
-    /// `matmulT` in the text form, and `fuse_matmul_transpose` is what turns a
-    /// `transpose` in front of a `matmul` into it. There is no matching field
-    /// for `a`: the unpacker has no SrcB transpose (tt-metal's `transpose`
-    /// reaches in1 only), so a transposed first operand stays materialised.
+    /// page the plain form reads, but the product is `a x b^T`.
+    ///
+    /// **It is the compiler's, not the language's**: the parser always builds
+    /// the plain form, and `fuse_matmul_transpose` is what sets this on a
+    /// `transpose` that only a `matmul` reads. The printer names the fused op
+    /// so a dump shows it (`matmulT`), but a program that writes that word is
+    /// not parseable — the way a dump is not always a program. There is no
+    /// matching field for `a`: the unpacker has no SrcB transpose (tt-metal's
+    /// `transpose` reaches in1 only), so a transposed first operand stays
+    /// materialised.
     Matmul {
         acc: OpId,
         a: OpId,
@@ -2196,18 +2201,21 @@ impl Parser {
                         });
                         continue;
                     }
-                    "matmul" | "matmulT" => {
-                        let b_transpose = word == "matmulT";
+                    "matmul" => {
                         t.word();
                         let acc = self.value(&mut t)?;
                         let a = self.value(&mut t)?;
                         let b = self.value(&mut t)?;
                         t.end()?;
+                        // `b_transpose` is the compiler's. The language has no
+                        // word for it (`fuse_matmul_transpose` sets it on a
+                        // `transpose` read only by a `matmul`), so a parsed
+                        // program always has the plain form.
                         self.push(Op::Matmul {
                             acc,
                             a,
                             b,
-                            b_transpose,
+                            b_transpose: false,
                         });
                         continue;
                     }
@@ -2236,42 +2244,16 @@ impl Parser {
                         self.push(Op::Max { acc, x, s });
                         continue;
                     }
-                    "wait" | "reserve" | "push" | "pop" => {
-                        let Some(word) = t.word() else {
-                            return Err(crate::status::internal_bug(
-                                "a peeked hand-off word was not there",
-                            ));
-                        };
-                        let cb = self.value(&mut t)?;
-                        let n = match t.peek_char() {
-                            Some(c) if c.is_ascii_digit() => t.number()?,
-                            _ => 1,
-                        };
-                        t.end()?;
-                        self.push(match word {
-                            "wait" => Op::Wait { cb, n },
-                            "reserve" => Op::Reserve { cb, n },
-                            "push" => Op::Push { cb, n },
-                            _ => Op::Pop { cb, n },
-                        });
-                        continue;
-                    }
+                    // `wait`/`reserve`/`push`/`pop` and the section ends are the
+                    // movers' and the sync pass's, not the language's: they are
+                    // placed on the CBs the compiler mints, so a program that
+                    // wrote them would be describing another program's traffic.
+                    // They stay in `Op` (the printer names them in a dump) and
+                    // out of the parser.
                     "endloop" => {
                         t.word();
                         t.end()?;
                         self.push(Op::EndLoop);
-                        continue;
-                    }
-                    "endreader" => {
-                        t.word();
-                        t.end()?;
-                        self.push(Op::EndReader);
-                        continue;
-                    }
-                    "endcompute" => {
-                        t.word();
-                        t.end()?;
-                        self.push(Op::EndCompute);
                         continue;
                     }
                     _ => {}
@@ -2817,6 +2799,9 @@ impl Printer<'_, '_> {
             } => writeln!(
                 self.f,
                 "{} {} {} {}",
+                // The printer names the fused operand; the language does not.
+                // `matmulT` is the compiler's (`fuse_matmul_transpose`), and a
+                // program that writes it is not parseable.
                 if b_transpose { "matmulT" } else { "matmul" },
                 self.name(acc),
                 self.name(a),
