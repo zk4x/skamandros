@@ -429,11 +429,16 @@ pub fn reg_sync(m: &mut MachineKernel) -> Result<(), ttStatus> {
     // that unblocks the packer — each role waiting for the other's next
     // instruction, a true deadlock (measured: `l2`, `ssm_norm`, `rms_norm`).
     //
-    // Running a body ahead is safe because `Dst` liveness gives each section of
-    // a loop body its own tile for the whole body (`alloc_dsts` pins unpack
-    // targets to the body's end), so a producer writing section `n+1` cannot
-    // touch the tile the packer is still reading for section `n`; a body with
-    // more sections than `Dst` slots is refused there instead.
+    // Running a body ahead is safe because `reg_sync` derives these seams from
+    // the *allocated* slots: `alloc_dsts` reuses a slot across sections once
+    // the previous section has read it, and the seam between those two sections
+    // is what paces the reuse. The interleaving to keep in mind is math writing
+    // section `n+1` while the packer still reads section `n`: the `SemWaitFree`
+    // on the next `MathLock` (the one-token `SEM_MATH_PACK`) holds math at the
+    // section boundary until the packer's release, and the unpacker's write of
+    // section `n+1` waits on the wrap take that math's read of section `n`
+    // posts. A body with more live sections than `Dst` slots is refused in
+    // allocation instead.
     let mut reuse: Vec<(Edge, usize, u8)> = Vec::new();
     for &(edge, post, _) in &seams {
         if edge.kind != EdgeKind::Wrap {
@@ -1081,6 +1086,7 @@ pub fn verify(m: &MachineKernel) -> Result<(), ttStatus> {
                 // name; there is nothing else to look at.
                 MirOp::ThreadWord { .. }
                 | MirOp::WaitMatrix
+                | MirOp::WaitSrcValid
                 | MirOp::LaneConst { .. }
                 | MirOp::UnarySfp { .. }
                 | MirOp::BinarySfp { .. }

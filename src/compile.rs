@@ -103,12 +103,18 @@ pub fn compile(k: &Kernel) -> Result<Module, ttStatus> {
 }
 
 /// The machine passes, in the one order that is correct: fuse the row bodies,
-/// derive the hand-offs, add the `Dst` locks, fuse the cross-core order, then
-/// bring the allocation inside the hardware's limits and check it.
+/// allocate on the lowering's order, derive the hand-offs from the physical
+/// slots, add the `Dst` locks, check the pacing, fuse the cross-core order, and
+/// check the result.
 fn passes(machine: &mut MachineKernel) -> Result<(), ttStatus> {
     // The row bodies are fused before the hand-offs are derived: a value that
     // stays in a lane register has no `Dst` for a seam to carry.
     crate::alloc::fuse_bodies(machine)?;
+    // Allocation runs on the lowering's own order, where a section's read
+    // follows its write, so a `Dst` slot is reused across sections. `reg_sync`
+    // then derives the hand-offs from the physical slots, so every reuse the
+    // ranges allowed is one the roles pace.
+    machine.alloc()?;
     // The hand-offs are derived from the accesses, before fusion replaces the
     // cross-core order with the per-core streams.
     crate::optimize::reg_sync(machine)?;
@@ -122,9 +128,6 @@ fn passes(machine: &mut MachineKernel) -> Result<(), ttStatus> {
     // actually runs (`SKAM_DEBUG=4` prints the state a stall reached).
     crate::pacing::check(machine)?;
     crate::optimize::fuse(machine);
-    // The allocator is what brings the lane registers and `Dst` ids inside the
-    // hardware's limits, so it runs before the check that enforces them.
-    machine.alloc()?;
     machine.verify()
 }
 

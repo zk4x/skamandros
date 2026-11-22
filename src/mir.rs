@@ -591,6 +591,13 @@ pub enum MirOp {
     ThreadWord { addr: u16, value: u16 },
     /// Wait until the Matrix Unit has drained.
     WaitMatrix,
+    /// tt-metal's transpose predicate
+    /// (`llk_math_transpose_dest.h:179`): wait until `SrcA` and `SrcB` are
+    /// published to the Matrix Unit, and the `SFPU`/Matrix pipelines before it
+    /// have drained. The unpack-to-`Dst` arm has no unpack that fills either
+    /// bank, so the dummy `SET_DVALID` publications are asynchronous to the
+    /// math thread and the first move must wait for them.
+    WaitSrcValid,
     /// The base `Dst` register an unpack writes to.
     Setdst { reg: Dst },
     /// The packer's L1 destination: the page [`MirOp::CbReserve`] reserved.
@@ -862,8 +869,10 @@ pub struct MachineKernel {
     /// per section rather than per tile. Every register not named here is a
     /// section of its own.
     ///
-    /// Only meaningful before [`MachineKernel::alloc`]: the section ids are
-    /// names, and `alloc` is what gives them physical places and clears this.
+    /// The section ids are names until [`MachineKernel::alloc`] gives them
+    /// physical places: `alloc` rewrites them to the slots the block's tiles
+    /// were assigned (a tile with several definitions contributes every slot),
+    /// and `reg_sync` then reads the physical sections.
     pub sections: Vec<Vec<Dst>>,
     /// The lane registers the ops name.
     pub lregs: Slab<LReg, DType>,
@@ -1334,6 +1343,7 @@ fn write_op(f: &mut dyn fmt::Write, op: &MirOp) -> fmt::Result {
             write!(f, "incrwc a+{src_a} b+{src_b} d+{dst}")
         }
         MirOp::WaitMatrix => write!(f, "wait_matrix"),
+        MirOp::WaitSrcValid => write!(f, "wait_src_valid"),
         MirOp::Setdst { reg } => write!(f, "setdst dst{}", reg.0),
         MirOp::SetPackBase { cb, offset, extra } => {
             write!(f, "setpackbase {} +{offset}", cb_name(cb))?;

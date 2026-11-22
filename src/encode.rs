@@ -2121,6 +2121,13 @@ fn encode_math_op(op: &MirOp, row_delta: u32, out: &mut Stream) -> Result<(), tt
                 u32::from(zero_flag_src),
             )?;
             out.extend(config_program(&words)?);
+            // The `WRCFG` is a configuration-unit write; nothing on this thread
+            // may read the word until it lands. `WRCFG.md`'s own separation is
+            // one `NOP` (in `config_program`), which is not a fence: the
+            // downstream `MOVD2B`/`MOVB2A` of the transpose read the previous
+            // flag for their first face. The config-unit wait `reset_config`
+            // uses is the full one.
+            out.push(stallwait(Before::EVERYTHING.mask(), cond::CONFIG_BUSY)?);
         }
         MirOp::SrcAFormat { format } => {
             // The moves take `SrcA`'s format while
@@ -2130,6 +2137,7 @@ fn encode_math_op(op: &MirOp, row_delta: u32, out: &mut Stream) -> Result<(), tt
             config_set(&mut words, alu::ALU_FORMAT_SPEC_REG_SrcA_override, 1)?;
             config_set(&mut words, alu::ALU_FORMAT_SPEC_REG_SrcA_val, format)?;
             out.extend(config_program(&words)?);
+            out.push(stallwait(Before::EVERYTHING.mask(), cond::CONFIG_BUSY)?);
         }
         MirOp::Setrwc {
             src_a,
@@ -2174,6 +2182,18 @@ fn encode_math_op(op: &MirOp, row_delta: u32, out: &mut Stream) -> Result<(), tt
         }
         MirOp::WaitMatrix => {
             out.push(backend::wait_for_matrix(Before::EVERYTHING).map_err(|e| bad(e, op))?);
+        }
+        MirOp::WaitSrcValid => {
+            // `TTI_STALLWAIT(p_stall::STALL_MATH, p_stall::WAIT_SFPU |
+            // p_stall::MATH | p_stall::SRCA_VLD | p_stall::SRCB_VLD)`
+            // (`llk_math_transpose_dest.h:179`; the constants are
+            // `ckernel_instr_params.h:283,288,289,293`). `MATRIX_BUSY`,
+            // `SFPU_BUSY` and the two `_VLD` conditions share the SHJ
+            // conditions ttsim models as 0x80/0x100.
+            out.push(stallwait(
+                block::MATRIX,
+                cond::MATRIX_BUSY | cond::SFPU_BUSY | 0x80 | 0x100,
+            )?);
         }
         MirOp::SemWaitFree { sem } => {
             out.push(sync::wait_below_max(semaphore(sem)?, Before::EVERYTHING));

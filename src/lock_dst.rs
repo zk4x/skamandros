@@ -70,6 +70,12 @@ pub fn lock_dst(k: &mut Kernel) -> Result<(), ttStatus> {
     let mut pending: Option<OpId> = None;
     // The loop bodies enclosing the current op, innermost last.
     let mut loops: Vec<OpId> = Vec::new();
+    // Loop starts whose body packs: each iteration releases `Dst` through the
+    // pack, so each iteration must take it again at the body's top. A cone that
+    // opened before the loop has its `MathLock` there and would otherwise post
+    // on every trip without an acquire, which takes `SEM_MATH_PACK` past its
+    // one-token maximum.
+    let mut relock: Vec<OpId> = Vec::new();
     // Whether a compute op has run since the last pack. A program that only
     // copies (unpack straight to pack) has none, and needs no `Dst` lock.
     let mut has_math = false;
@@ -129,6 +135,11 @@ pub fn lock_dst(k: &mut Kernel) -> Result<(), ttStatus> {
             }
             _ if in_compute => {
                 if is_pack(k, op) {
+                    if let Some(&start) = loops.last() {
+                        if !relock.contains(&start) {
+                            relock.push(start);
+                        }
+                    }
                     match state {
                         State::Unlocked => {
                             // A cone that has done no compute is a straight
@@ -170,6 +181,13 @@ pub fn lock_dst(k: &mut Kernel) -> Result<(), ttStatus> {
             _ => {}
         }
     }
+    // A loop that packs inside its body gives `Dst` back every iteration, so it
+    // must take it again at the top of every iteration. Without this a cone
+    // opened before the loop posts once per trip while the packer's get is the
+    // only release, and the one-token `SEM_MATH_PACK` overflows (ttsim:
+    // `tensix_sempost: sem=1 sem_max=1`; the card saturates and then the
+    // hand-off no longer orders anything). The take goes *inside* the body: a
+    // lock before the `Loop` runs once, not once per trip.
     // Inserting from the back means a `MathLock` before `pending` and a
     // `MathUnlock` before the pack are both applied after later edits, so the
     // relative order at one position is the order in `edits` reversed. Push
@@ -177,6 +195,9 @@ pub fn lock_dst(k: &mut Kernel) -> Result<(), ttStatus> {
     edits.sort_by(|a, b| a.0.cmp(&b.0));
     for (at, op) in edits {
         k.insert_before(at, op);
+    }
+    for start in relock {
+        k.insert_after(start, Op::MathLock);
     }
     Ok(())
 }

@@ -520,8 +520,9 @@ fn lower_with(k: &Kernel, data_base: u32, target: Target) -> Result<MachineKerne
         })
         .collect();
     // Who reads each value, and where it last does: a `matmul` reads its
-    // operands' CB pages straight into `SrcA`/`SrcB`, so a page stays reserved
-    // until the last of its readers, and only then is popped.
+    // operands' CB pages straight into `SrcA`/`SrcB` (a fold and a transpose
+    // read their page the same way), so a page stays reserved until the last
+    // of its readers, and only then is popped.
     let mut last_use: BTreeMap<crate::ir::OpId, crate::ir::OpId> = BTreeMap::new();
     let mut matmul_use: std::collections::BTreeSet<crate::ir::OpId> =
         std::collections::BTreeSet::new();
@@ -566,6 +567,12 @@ fn lower_with(k: &Kernel, data_base: u32, target: Target) -> Result<MachineKerne
                     matmul_use.insert(v);
                 }
                 Op::Max { x, s, .. } if v == x || v == s => {
+                    matmul_use.insert(v);
+                }
+                // The transpose's source is a page too: the f32 arm unpacks the
+                // page face-transposed itself (`lower`'s `Transpose`), so a load
+                // that only feeds one needs no `Dst` of its own.
+                Op::Transpose { src } if v == src => {
                     matmul_use.insert(v);
                 }
                 _ => {
@@ -3096,6 +3103,12 @@ fn transpose_dst(m: &mut MachineKernel, reg: Dst) -> Result<(), ttStatus> {
             dst_cr: false,
         },
     );
+    // `STALLWAIT(STALL_MATH, WAIT_SFPU | MATH | SRCA_VLD | SRCB_VLD)`
+    // (`llk_math_transpose_dest.h:179`), immediately after `reset_counters`.
+    // `MOVB2A` does not wait for `SrcA[MatrixUnit.SrcABank]` and `MOVD2B` does
+    // not wait for `SrcB[MatrixUnit.SrcBBank]`, so the dummy publications from
+    // `unpack_set_srcb_dummy_valid` must be fenced here.
+    m.push(Core::Math, MirOp::WaitSrcValid);
     let hold = 1u32;
     // The low 16 bits of every face go to `SrcA`, transposed. tt-metal's
     // `ckernel_template::run()` walks the four faces; the `srca` operand steps
