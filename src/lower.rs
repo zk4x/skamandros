@@ -451,6 +451,27 @@ fn owner(k: &Kernel, value: OpId) -> OpId {
             Op::Cast { src, dtype } if crate::ir::tf32_cast_is_alias(k.info(src).dtype, dtype) => {
                 at = src;
             }
+            // An elementwise `max`/`min` against an accumulator writes back
+            // into it: tt-metal's `binary_max_tile` overwrites `reduce_dst_idx`
+            // (`compute_common.hpp:255-303`), so the value's home is the
+            // accumulator's `Dst` tile.
+            Op::Binary {
+                op: BOp::Max | BOp::Min,
+                a,
+                b,
+            } if k.info(a).kind == crate::ir::ValueKind::Acc
+                || k.info(b).kind == crate::ir::ValueKind::Acc =>
+            {
+                let acc = if k.info(a).kind == crate::ir::ValueKind::Acc {
+                    a
+                } else {
+                    b
+                };
+                if acc == at {
+                    return at;
+                }
+                at = acc;
+            }
             _ => return at,
         }
     }

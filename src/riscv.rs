@@ -343,8 +343,9 @@ pub mod cb {
     pub const COUNTERS: i32 = 24;
     /// Bytes per interface entry.
     pub const STRIDE: u32 = 32;
-    /// Entries in the table: tt-metal's `NUM_CIRCULAR_BUFFERS`.
-    pub const COUNT: u32 = 32;
+    /// Entries in the table: tt-metal's `NUM_CIRCULAR_BUFFERS`, which is 64 on
+    /// Blackhole (32 only on Wormhole, whose TRISC memory is the limit).
+    pub const COUNT: u32 = 64;
 
     fn base_of(a: &mut Asm, base: u8, cb: u32, out: u8) -> Result<(), ttStatus> {
         if cb >= COUNT {

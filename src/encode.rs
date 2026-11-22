@@ -2495,6 +2495,16 @@ fn pack_config(
     config_set(words, pack0::PCK_DEST_RD_CTRL_Read_unsigned, 0)?;
     config_set(words, pack0::PCK_DEST_RD_CTRL_Read_int8, 0)?;
     config_set(words, pack0::PCK_DEST_RD_CTRL_Round_10b_mant, 0)?;
+    // The early conversion's result, `IntermediateFormat` in
+    // `Packers/FormatConversion.md`'s configuration table. tt-metal writes it
+    // from the `Dst` format itself (`set_packer_config`'s
+    // `ALU_FORMAT_SPEC_REG2_Dstacc`, `cpack_common.h:586`): a 32-bit `Dst`
+    // keeps FP32 through the early stage and the late conversion truncates it
+    // to BF16, while a 16-bit bf16 `Dst` is the identity. Leaving the field
+    // unwritten makes the pack's conversion depend on whatever the previous
+    // program left in the bank: with BF16 there, the same `Read_32b_data` pack
+    // takes the *rounding* early conversion instead.
+    config_set(words, alu::ALU_FORMAT_SPEC_REG2_Dstacc, in_)?;
     config_set(words, pack0::PACK_COUNTERS_SEC0_pack_reads_per_xy_plane, 16)?;
     config_set(words, pack0::PCK_EDGE_MODE_mode, 0)?;
     config_set(
@@ -4439,6 +4449,42 @@ mod tests {
         let mut words = ConfigWords::new();
         pack_config(&mut words, DType::F32, false, PackMask::None);
         words.program_len()
+    }
+
+    /// The pack's `Config` names its conversion mode completely: which width
+    /// the packer reads from `Dst`, the intermediate format the early stage
+    /// produces, and where the late stage lands in L1. `pack_config` wrote the
+    /// first and last but left `IntermediateFormat` to the previous program,
+    /// and that field is what selects the rounding early conversion over this
+    /// pack's truncation (`Packers/FormatConversion.md`, "Configuring the
+    /// conversions"; tt-metal's `set_packer_config` writes it from the `Dst`
+    /// format, `cpack_common.h:586`).
+    #[test]
+    fn a_pack_names_its_early_conversion() {
+        for (dst_is_16_bit, dst, read_32b) in [
+            (false, DATA_FORMAT_FP32, 1),
+            (true, DATA_FORMAT_BF16, 0),
+        ] {
+            let mut words = ConfigWords::new();
+            pack_config(&mut words, DType::Bf16, dst_is_16_bit, PackMask::None).unwrap();
+            let read = |field: tt_isa::cfg::ConfigField| {
+                let (_, word) = words
+                    .words()
+                    .iter()
+                    .find(|(at, _)| *at == field.addr32())
+                    .expect("pack_config writes every field it names");
+                field.extract(*word)
+            };
+            assert_eq!(read(alu::ALU_FORMAT_SPEC_REG2_Dstacc), dst);
+            assert_eq!(read(thcon::THCON_SEC0_REG1_In_data_format), dst);
+            assert_eq!(
+                read(thcon::THCON_SEC0_REG1_Out_data_format),
+                DATA_FORMAT_BF16
+            );
+            assert_eq!(read(pack0::PCK_DEST_RD_CTRL_Read_32b_data), read_32b);
+            assert_eq!(read(pack0::PCK_DEST_RD_CTRL_Read_int8), 0);
+            assert_eq!(read(pack0::PCK_DEST_RD_CTRL_Round_10b_mant), 0);
+        }
     }
 
     /// The one thing the two target variants differ in: the unpacker's tile

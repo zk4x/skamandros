@@ -361,8 +361,10 @@ impl BOp {
             "cmplt" => BOp::Cmplt,
             "cmpgt" => BOp::Cmpgt,
             "cmpge" => BOp::Cmpge,
-            "max" => BOp::Max,
-            "min" => BOp::Min,
+            // `maximum`/`minimum` are the elementwise lane ops; tt-metal's
+            // `binary_max_tile`/`binary_min_tile`.
+            "maximum" | "max" => BOp::Max,
+            "minimum" | "min" => BOp::Min,
             "or" => BOp::Or,
             "and" => BOp::And,
             "bitxor" => BOp::BitXor,
@@ -1315,23 +1317,37 @@ impl Kernel {
                 Unary { a, .. } => (ValueKind::Register, of(a).dtype, of(a).shape),
                 Transpose { src } => (ValueKind::Register, of(src).dtype, of(src).shape),
                 Binary { op, a, b } => {
-                    let dtype = if op.returns_bool() {
-                        DType::Bool
+                    let ia = of(a);
+                    let ib = of(b);
+                    // An elementwise `max`/`min` with an accumulator operand
+                    // writes back into that accumulator: tt-metal's
+                    // `binary_max_tile` overwrites `reduce_dst_idx` in place
+                    // (`compute_common.hpp:255-303`), and the running max is
+                    // that same Dst tile across key chunks.
+                    if matches!(op, BOp::Max | BOp::Min)
+                        && (ia.kind == ValueKind::Acc || ib.kind == ValueKind::Acc)
+                    {
+                        let acc = if ia.kind == ValueKind::Acc { a } else { b };
+                        (ValueKind::Acc, of(acc).dtype, of(acc).shape)
                     } else {
-                        of(a).dtype
-                    };
-                    let sa = of(a).shape;
-                    let sb = of(b).shape;
-                    let shape = if sa == sb {
-                        sa
-                    } else if sb == RegShape::Scalar {
-                        sa
-                    } else if sa == RegShape::Scalar {
-                        sb
-                    } else {
-                        RegShape::Tile
-                    };
-                    (ValueKind::Register, dtype, shape)
+                        let dtype = if op.returns_bool() {
+                            DType::Bool
+                        } else {
+                            ia.dtype
+                        };
+                        let sa = ia.shape;
+                        let sb = ib.shape;
+                        let shape = if sa == sb {
+                            sa
+                        } else if sb == RegShape::Scalar {
+                            sa
+                        } else if sa == RegShape::Scalar {
+                            sb
+                        } else {
+                            RegShape::Tile
+                        };
+                        (ValueKind::Register, dtype, shape)
+                    }
                 }
                 Select {
                     if_true, if_false, ..
@@ -1846,6 +1862,16 @@ impl Kernel {
                     if !is_value(&ia) || !is_value(&ib) {
                         eprintln!("libskamandros: binary {op:?} {id} {a}/{b} no value");
                         return Err(ttStatus::TT_ERROR_BINARY_OPERANDS);
+                    }
+                    if matches!(op, BOp::Max | BOp::Min)
+                        && (!matches!(ia.dtype, DType::F32 | DType::Bf16)
+                            || !matches!(ib.dtype, DType::F32 | DType::Bf16))
+                    {
+                        eprintln!(
+                            "libskamandros: elementwise {op:?} {id} takes f32/bf16 lanes, got {:?}/{:?}",
+                            ia.dtype, ib.dtype
+                        );
+                        return Err(ttStatus::TT_ERROR_DATAPATH_DTYPE);
                     }
                     if op.is_logical() && (ia.dtype != DType::Bool || ib.dtype != DType::Bool) {
                         eprintln!("libskamandros: logical {op:?} dtypes {:?}/{:?}", ia.dtype, ib.dtype);
@@ -2619,9 +2645,15 @@ impl Parser {
     }
 
     fn define(&mut self, name: String, id: usize) -> Result<(), ttStatus> {
-        if self.symbols.contains_key(&name) {
-            eprintln!("libskamandros: {name:?} defined twice");
-            return Err(ttStatus::TT_ERROR_NAME_DUPLICATE);
+        if let Some(&old) = self.symbols.get(&name) {
+            // A running accumulator is mutable: `%acc = max %acc %block`
+            // overwrites the accumulator in place (tt-metal's running max),
+            // so the name is rebound to the new binary value, whose `Dst` is
+            // the accumulator's.
+            if !matches!(self.ops.get(usize::from(old)), Some(Op::Acc { .. })) {
+                eprintln!("libskamandros: {name:?} defined twice");
+                return Err(ttStatus::TT_ERROR_NAME_DUPLICATE);
+            }
         }
         let id = OpId(id as u32);
         self.names.insert(id, name.clone());
@@ -2809,8 +2841,27 @@ impl Parser {
                     let a = t.value(&self.symbols)?;
                     let b = t.value(&self.symbols)?;
                     t.end()?;
-                    self.define(name, id)?;
-                    self.push(Op::Binary { op, a, b });
+                    let acc = [a, b].into_iter().find(|v| {
+                        matches!(self.ops.get(usize::from(*v)), Some(Op::Acc { .. }))
+                    });
+                    if matches!(op, BOp::Max | BOp::Min)
+                        && let Some(acc) = acc
+                    {
+                        // The elementwise max/min is in place in its
+                        // accumulator operand (tt-metal's
+                        // `binary_max_tile(reg0, reg1, reg0)`), so the result
+                        // aliases that accumulator: one `Dst` tile, no second
+                        // home. `%x` still names the max for the pack that
+                        // follows.
+                        self.push(Op::Binary { op, a, b });
+                        // The name is the accumulator the op wrote, not a
+                        // second value: one `Dst` tile, as tt-metal's
+                        // `reduce_dst` is overwritten in place.
+                        self.symbols.insert(name, acc);
+                    } else {
+                        self.define(name, id)?;
+                        self.push(Op::Binary { op, a, b });
+                    }
                 } else {
                     eprintln!("libskamandros: {other:?} in {name:?} is no op");
                     return Err(ttStatus::TT_ERROR_PARSE);
@@ -3169,8 +3220,8 @@ fn binary_name(op: BOp) -> &'static str {
         BOp::Cmplt => "cmplt",
         BOp::Cmpgt => "cmpgt",
         BOp::Cmpge => "cmpge",
-        BOp::Max => "max",
-        BOp::Min => "min",
+        BOp::Max => "maximum",
+        BOp::Min => "minimum",
         BOp::Or => "or",
         BOp::And => "and",
         BOp::BitXor => "bitxor",

@@ -17,8 +17,9 @@
 use std::path::Path;
 
 /// How far above an `Err` its reason may sit. A wrapped `eprintln!` spans
-/// several lines and `rustfmt` re-wraps freely, so the window is generous.
-const WINDOW: usize = 8;
+/// several lines and `rustfmt` re-wraps freely, so the window is generous; a
+/// long message plus the values it prints can occupy a dozen lines.
+const WINDOW: usize = 20;
 
 fn offenders(path: &Path, src: &str) -> Vec<(usize, String)> {
     let mut out = Vec::new();
@@ -51,9 +52,12 @@ fn offenders(path: &Path, src: &str) -> Vec<(usize, String)> {
         if !is_status {
             continue;
         }
-        let has_reason = lines[from..=i]
-            .iter()
-            .any(|l| l.contains("libskamandros:") || l.contains("internal_bug("));
+        let has_reason = lines[from..=i].iter().any(|l| {
+            l.contains("libskamandros:")
+                || l.contains("internal_bug(")
+                // `kmd::failed(what, errno)` prints its own line.
+                || l.contains("failed(")
+        });
         if !has_reason {
             out.push((i + 1, line.trim().to_string()));
         }
