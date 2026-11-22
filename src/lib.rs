@@ -29,7 +29,6 @@ mod mover;
 mod optimize;
 mod pacing;
 mod quasar_mover;
-mod queue;
 mod riscv;
 mod runtime;
 mod slab;

@@ -340,24 +340,13 @@ fn quasar_compute_image(words: &[u32], args: u32) -> Vec<u32> {
 }
 
 
-/// The ring's slot 0: the reader's argument array ([`Module::ring_base`]), and
-/// the writer's, one [`Module::ring_writer`] further on. A launch stages the
-/// slot it fills; a repeat launch fills the next slot.
+/// The writer's argument array (its DRAM endpoints are NoC #1's), and the
+/// reader's, just below the fan-out lists.
 fn args_writer(module: &Module) -> u32 {
-    module.ring_base + module.ring_writer
+    groups_at(module) - crate::device::ARGS_BLOCK
 }
 fn args_reader(module: &Module) -> u32 {
-    module.ring_base
-}
-
-/// The L1 address of a slot's generation word, the last word but one.
-fn slot_generation_at(module: &Module, slot: u32) -> u32 {
-    module.ring_base + slot * module.ring_stride + module.ring_stride - 8
-}
-
-/// The L1 address of a slot's done word, the last word.
-fn slot_done_at(module: &Module, slot: u32) -> u32 {
-    module.ring_base + slot * module.ring_stride + module.ring_stride - 4
+    args_writer(module) - crate::device::ARGS_BLOCK
 }
 /// The barrier word of a GDDR channel: offset 0, as tt-metal's
 /// `DRAM_BARRIER_BASE` (`bh_hal.cpp:34-37`, `DRAM_BARRIER_SIZE` = 64 bytes).
@@ -426,15 +415,6 @@ const DESC_BLOCKS: u32 = 9;
 /// tile's live table from ([`iface_pristine`]). The dump block cannot hold a
 /// table of up to 32 CBs, so the message names it instead of carrying it.
 const DESC_IFACE_ADDR: u32 = 10;
-/// L1 address of the command ring's slot 0, zero when this module's launches do
-/// not use the ring (a depth of one).
-const DESC_RING_BASE: u32 = 11;
-/// Slots in the ring.
-const DESC_RING_DEPTH: u32 = 12;
-/// Bytes per slot.
-const DESC_RING_STRIDE: u32 = 13;
-/// The writer's array, as a byte offset from a slot's reader array.
-const DESC_RING_WRITER_OFFSET: u32 = 14;
 /// Words in the descriptor itself.
 const DESC_FIELDS: u32 = 16;
 /// Words an argument block may hold for the dispatcher path.
@@ -589,152 +569,7 @@ pub fn launch(module: &Module, params: &[u64]) -> Result<(), ttStatus> {
         eprintln!("libskamandros: the module has no reader, no writer and no compute program, so there is nothing to launch");
         return Err(ttStatus::TT_ERROR_UNSUPPORTED);
     }
-    with_device(|device| {
-        let pending = begin(device, module, params, grid)?;
-        pending.await_all(device)
-    })
-}
-
-/// Where one started launch reports completion.
-#[derive(Clone, Debug)]
-enum Cell {
-    /// The mailbox `ACK` of a tile the host started itself.
-    Ack { tile: NocCoord, generation: u32 },
-    /// The done word of the ring slot the dispatcher consumed, on the
-    /// dispatcher tile.
-    Done {
-        tile: NocCoord,
-        at: u32,
-        generation: u32,
-    },
-}
-
-/// A launch that has been started and not yet acknowledged: the generation each
-/// started cell must report, and nothing else. [`Pending::await_all`] waits for
-/// them; [`crate::queue`] hands the same value to an event, which is what makes
-/// an OpenCL-shaped queue possible without moving the staging.
-#[derive(Clone, Debug)]
-pub struct Pending {
-    cells: Vec<Cell>,
-}
-
-impl Pending {
-    /// A pending with nothing behind it: a user event.
-    #[must_use]
-    pub fn empty() -> Self {
-        Self { cells: Vec::new() }
-    }
-
-    /// A launch the host started on `tiles`, each of which acks its own mailbox.
-    fn acks(cells: Vec<(NocCoord, u32)>) -> Self {
-        Self {
-            cells: cells
-                .into_iter()
-                .map(|(tile, generation)| Cell::Ack { tile, generation })
-                .collect(),
-        }
-    }
-
-    /// A launch the dispatcher consumed from ring `slot`: its done word is where
-    /// the host hears about it.
-    fn slot(tile: NocCoord, at: u32, generation: u32) -> Self {
-        Self {
-            cells: vec![Cell::Done {
-                tile,
-                at,
-                generation,
-            }],
-        }
-    }
-
-    /// The `(tile, generation)` each cell reports.
-    pub fn cells(&self) -> impl Iterator<Item = (NocCoord, u32)> + '_ {
-        self.cells.iter().map(|cell| match *cell {
-            Cell::Ack { tile, generation } | Cell::Done { tile, generation, .. } => {
-                (tile, generation)
-            }
-        })
-    }
-
-    /// Whether every started cell has reported, without waiting.
-    pub fn is_complete(&self, device: &mut Device) -> Result<bool, ttStatus> {
-        for cell in &self.cells {
-            match *cell {
-                Cell::Ack { tile, generation } => {
-                    device.select(tile);
-                    let mb = mailbox::launch::Mailbox::b();
-                    if device.read32(mb.ack())? != generation {
-                        return Ok(false);
-                    }
-                }
-                Cell::Done {
-                    tile,
-                    at,
-                    generation,
-                } => {
-                    device.select(tile);
-                    if device.read32(u64::from(at))? != generation {
-                        return Ok(false);
-                    }
-                }
-            }
-        }
-        Ok(true)
-    }
-
-    /// Wait for every started cell, reporting the first panic or timeout.
-    /// Idempotent: neither `ACK` nor a done word is cleared by its launch.
-    pub fn await_all(&self, device: &mut Device) -> Result<(), ttStatus> {
-        for cell in &self.cells {
-            match *cell {
-                Cell::Ack { tile, generation } => {
-                    device.select(tile);
-                    let mb = mailbox::launch::Mailbox::b();
-                    device.await_launch(mb, generation)?;
-                }
-                Cell::Done {
-                    tile,
-                    at,
-                    generation,
-                } => {
-                    device.select(tile);
-                    let mb = mailbox::launch::Mailbox::b();
-                    device.await_done(mb, at, generation)?;
-                }
-            }
-        }
-        Ok(())
-    }
-}
-
-/// Start `module` without waiting for it: the staging and the generation are
-/// [`launch`]'s, and the returned [`Pending`] is its second half. This is the
-/// queue's enqueue.
-pub fn launch_begin(module: &Module, params: &[u64]) -> Result<Pending, ttStatus> {
-    let grid = resolve_grid(module, params)?;
-    with_device(|device| begin(device, module, params, grid))
-}
-
-/// Wait for a started launch from outside the device lock.
-pub fn await_pending(pending: &Pending) -> Result<(), ttStatus> {
-    with_device(|device| pending.await_all(device))
-}
-
-/// Whether a started launch has been acknowledged, from outside the device
-/// lock.
-pub fn pending_complete(pending: &Pending) -> Result<bool, ttStatus> {
-    with_device(|device| pending.is_complete(device))
-}
-
-/// Start `module` without waiting for it: the staging and the generation are
-/// [`launch`]'s, and the returned [`Pending`] is its second half.
-pub fn begin(
-    device: &mut Device,
-    module: &Module,
-    params: &[u64],
-    grid: [u32; 2],
-) -> Result<Pending, ttStatus> {
-    run_begin(device, module, params, grid)
+    with_device(|device| run(device, module, params, grid))
 }
 
 fn run(
@@ -753,7 +588,7 @@ fn run(
         }
         return result;
     }
-    let result = run_begin(device, module, params, grid).and_then(|pending| pending.await_all(device));
+    let result = launch_steps(device, module, params, grid);
     if result.is_err() {
         // A failed launch is a status, not a wedged tile: stop the cores this
         // launch started and clear the mailboxes it wrote before returning, so
@@ -916,12 +751,12 @@ fn args_for(
     Ok(arrays)
 }
 
-fn run_begin(
+fn launch_steps(
     device: &mut Device,
     module: &Module,
     params: &[u64],
     grid: [u32; 2],
-) -> Result<Pending, ttStatus> {
+) -> Result<(), ttStatus> {
     // The host's writes to DRAM are posted, so a launch that reads them must
     // flush first: tt-metal inserts its DRAM barrier before launching a kernel,
     // "to ensure metadata and data to compute on are committed" and because
@@ -1094,26 +929,6 @@ fn run_begin(
     let fingerprint = module.hash.rotate_left(17) ^ (u64::from(grid[1]) << 32) ^ u64::from(grid[0]);
     let dispatchable =
         interface.len() as u32 <= IFACE_TABLE_BYTES / 4 && args_words as u32 <= DESC_SCRATCH_CAPACITY;
-    // The ring queues the launches behind this one; a module whose launches do
-    // not use the dispatcher has no ring, and its single slot is only where the
-    // argument arrays live.
-    let ring = dispatchable && module.ring_depth > 1;
-    if u64::from(module.ring_base) + u64::from(module.ring_depth) * u64::from(module.ring_stride)
-        > u64::from(groups_at(module))
-    {
-        let status = ttStatus::TT_ERROR_PROGRAM_AREA_SIZE;
-        eprintln!(
-            "libskamandros: {status}: the {} ring slots at {:#x} end past the fan-out lists at {:#x}",
-            module.ring_depth,
-            module.ring_base,
-            groups_at(module),
-        );
-        return Err(status);
-    }
-    // A new installation starts its ring at slot 0.
-    if device.installed() != Some(fingerprint) {
-        device.reset_ring();
-    }
     // A launch of a module this device has already staged on every tile runs
     // from the dispatcher: the host writes one generation and waits for one
     // `ACK` (`firmware/src/dispatch.rs`). `SKAM_NO_DISPATCH` keeps every launch
@@ -1197,15 +1012,9 @@ fn run_begin(
             0
         };
         desc[DESC_ARGS_WORDS as usize] = args_words as u32;
-        desc[DESC_WRITER_OFFSET as usize] = module.ring_writer;
+        desc[DESC_WRITER_OFFSET as usize] = crate::device::ARGS_BLOCK;
         desc[DESC_IFACE_WORDS as usize] = interface.len() as u32;
         desc[DESC_IFACE_ADDR as usize] = iface_pristine(module);
-        if ring {
-            desc[DESC_RING_BASE as usize] = module.ring_base;
-            desc[DESC_RING_DEPTH as usize] = module.ring_depth;
-            desc[DESC_RING_STRIDE as usize] = module.ring_stride;
-            desc[DESC_RING_WRITER_OFFSET as usize] = module.ring_writer;
-        }
         desc[DESC_SETUP_ADDR as usize] = setup.0;
         desc[DESC_SETUP_WORDS as usize] = setup.1;
         desc[DESC_BLOCKS as usize] = 1 + u32::from(!module.writer.is_empty());
@@ -1214,15 +1023,6 @@ fn run_begin(
         // increments its parent's completion counter.
         desc[DESC_DISPATCHER as usize] = parent;
         device.stage_words(descriptor_at(0), &desc)?;
-        // Every slot's generation and done words start at zero: L1 contents are
-        // undefined before the host writes them, and a slot that holds garbage
-        // looks like a queued launch to this tile's idle loop.
-        if ring {
-            for slot in 0..module.ring_depth {
-                device.write32(u64::from(slot_generation_at(module, slot)), 0)?;
-                device.write32(u64::from(slot_done_at(module, slot)), 0)?;
-            }
-        }
         // The pristine interface table, at the address the descriptor names.
         // The roles advance the live table's pointers, so every launch installs
         // that table from this copy (`firmware/src/dispatch.rs`).
@@ -1324,7 +1124,6 @@ fn run_begin(
     // Every tile is staged: start the grid from the root, or from every tile
     // when the module does not fit the dispatcher's descriptor, then join it.
     let mb = mailbox::launch::Mailbox::b();
-    let mut pending = Pending::acks(launched);
     if dispatchable {
         device.select(dispatcher);
         if debug_enabled() {
@@ -1340,17 +1139,27 @@ fn run_begin(
         // the generation is the store that lets B read this tile's, so the tile
         // is made to show them first (`l1_membar`).
         device.l1_barrier()?;
-        pending = if ring {
-            // Slot 0 is this installation's launch: its generation word is the
-            // signal, and the host hears back through its done word.
-            let generation = device.next_generation();
-            device.write32(u64::from(slot_generation_at(module, 0)), generation)?;
-            device.advance_ring(1);
-            Pending::slot(dispatcher, slot_done_at(module, 0), generation)
-        } else {
-            let generation = device.start(mb)?;
-            Pending::acks(vec![(dispatcher, generation)])
-        };
+        let generation = device.start(mb)?;
+        device.await_launch(mb, generation)?;
+        if debug_enabled() {
+            eprintln!(
+                "libskamandros: launch {generation} acked on the dispatcher tile ({}, {})",
+                dispatcher.x(),
+                dispatcher.y()
+            );
+        }
+    } else {
+        for (tile, generation) in launched {
+            device.select(tile);
+            device.await_launch(mb, generation)?;
+            if debug_enabled() {
+                eprintln!(
+                    "libskamandros: launch {generation} acked on tile ({}, {})",
+                    tile.x(),
+                    tile.y()
+                );
+            }
+        }
     }
     // A launch of this module can now be fanned out on the card: every tile has
     // its programs, arguments, interface template and descriptor.
@@ -1359,28 +1168,25 @@ fn run_begin(
     } else {
         device.forget_installed();
     }
-    Ok(pending)
+    Ok(())
 }
 
 /// A repeat launch of a module this device has already staged: one generation
-/// written into the next ring slot of the dispatcher tile's B, and the host
-/// hears back through that slot's done word.
+/// to the dispatcher tile's B, one `ACK` back.
 ///
-/// The host writes only that slot's argument arrays; the dispatcher patches
+/// The host writes only that tile's argument blocks; the dispatcher patches
 /// each worker's own coordinate word in, writes the blocks over the NoC and
 /// then the worker's generation, and joins them all before it acknowledges
 /// (`firmware/src/dispatch.rs`). Nothing else changes between two launches of
 /// the same module: the programs, the roles' launch messages, the CB interface
-/// template and the descriptor are resident. A depth of one is a module whose
-/// launches do not use the ring; its single slot is started through B's
-/// mailbox, exactly as before.
+/// template and the descriptor are resident.
 fn dispatch_launch(
     device: &mut Device,
     module: &Module,
     params: &[u64],
     grid: [u32; 2],
     dispatcher: NocCoord,
-) -> Result<Pending, ttStatus> {
+) -> Result<(), ttStatus> {
     device.select(dispatcher);
     if debug_enabled() {
         eprintln!(
@@ -1391,47 +1197,26 @@ fn dispatch_launch(
         );
     }
     let [args, writer_args] = args_for(device, module, params, grid, dispatcher)?.map(|(_, v)| v);
-    if module.ring_depth <= 1 {
-        device.stage_words(u64::from(args_reader(module)), &args)?;
-        device.stage_words(u64::from(args_writer(module)), &writer_args)?;
-        // The generation is the store that lets B read what the host staged.
-        device.l1_barrier()?;
-        let mb = mailbox::launch::Mailbox::b();
-        let generation = device.start(mb)?;
-        device.forget_staged_except(dispatcher);
-        return Ok(Pending::acks(vec![(dispatcher, generation)]));
-    }
-    let depth = module.ring_depth;
-    let slot = device.ring_head() % depth;
-    let generation_at = slot_generation_at(module, slot);
-    let done_at = slot_done_at(module, slot);
-    // The slot is reusable only once the card has finished the launch that
-    // filled it. That is the ring's depth limit, and it is reported rather than
-    // overwriting an argument array the card has not read.
-    let previous = device.read32(u64::from(generation_at))?;
-    let done = device.read32(u64::from(done_at))?;
-    if previous != 0 && done != previous {
-        let status = ttStatus::TT_ERROR_QUEUE_FULL;
-        eprintln!(
-            "libskamandros: {status}: ring slot {slot} of {depth} still holds generation {previous} (done word {done}): {depth} launches are outstanding and this one would overwrite an argument array the card has not read"
-        );
-        return Err(status);
-    }
-    let slot_at = args_reader(module) + slot * module.ring_stride;
-    device.stage_words(u64::from(slot_at), &args)?;
-    device.stage_words(u64::from(slot_at + module.ring_writer), &writer_args)?;
-    let generation = device.next_generation();
-    // The generation store is the one that lets B read the slot: every other
-    // word is visible before it (`l1_membar`).
+    device.stage_words(u64::from(args_reader(module)), &args)?;
+    device.stage_words(u64::from(args_writer(module)), &writer_args)?;
+    // The generation is the store that lets B read what the host staged.
     device.l1_barrier()?;
-    device.write32(u64::from(generation_at), generation)?;
-    device.advance_ring(1);
+    let mb = mailbox::launch::Mailbox::b();
+    let generation = device.start(mb)?;
+    device.await_launch(mb, generation)?;
+    if debug_enabled() {
+        eprintln!(
+            "libskamandros: launch {generation} acked on the dispatcher tile ({}, {})",
+            dispatcher.x(),
+            dispatcher.y()
+        );
+    }
     // The workers' argument blocks were written by the dispatcher, behind the
     // staging cache's back, so what it claims to have staged is no longer
     // guaranteed to be in L1. The dispatcher's own tile is the exception: its
     // blocks are the ones written here.
     device.forget_staged_except(dispatcher);
-    Ok(Pending::slot(dispatcher, done_at, generation))
+    Ok(())
 }
 
 /// The enables bit of each role, in thread order.

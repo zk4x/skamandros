@@ -56,13 +56,6 @@ where
 /// the host does not reload this image per launch (tt-metal's main loops). The
 /// program is a leaf of RV32IM, ends in `ret`, and uses the caller-saved
 /// registers only.
-///
-/// The next generation comes from either of two places: B's own mailbox, which
-/// the host (or, on a worker, its parent's fan-out) writes, or the command ring
-/// (`crate::dispatch`), which queues generations for a dispatcher tile while the
-/// previous one runs. A ring generation is pointed at its slot's argument arrays
-/// before the program is called, and the slot's done word is written after the
-/// `ACK`.
 pub fn run_exec(mb: Mailbox, icache_mask: u32) -> ! {
     let dispatch = mb == Mailbox::b();
     crate::disable_gathering();
@@ -80,32 +73,12 @@ pub fn run_exec(mb: Mailbox, icache_mask: u32) -> ! {
     unsafe { l1_write32(mb.status(), status::RUNNING) };
     publish();
     let mut generation = unsafe { l1_read32(mb.generation()) };
-    // The ring slot the current generation came from: [`RING_NONE`] until one
-    // does, and `from_ring` says whether the idle loop took this generation
-    // from the ring (the dispatcher) or from the mailbox (a worker, whose slot
-    // the fan-out named beside the generation).
-    let mut slot = crate::dispatch::RING_NONE;
-    let mut from_ring = false;
     loop {
         if generation != 0 {
             // A launch starts with both NIUs' transaction counters at zero, so a
             // run that ended on an unanswered acknowledgement (`noc::reset`) does
             // not wedge this tile for the next one.
             crate::noc::reset();
-            // The ring queues generations; only this one runs. Point every role
-            // at this generation's argument arrays before anything reads them.
-            if dispatch && crate::dispatch::ring_active(mb) {
-                if !from_ring {
-                    slot = crate::dispatch::slot_from_parent(mb);
-                }
-                crate::dispatch::point_roles(mb, slot);
-                // The fan-out hands each worker this tile's generation word, so
-                // a generation the ring carried is made this tile's own: the
-                // workers start on it exactly as they do one the host wrote.
-                // SAFETY: this tile's own B mailbox, in its L1.
-                unsafe { l1_write32(mb.generation(), generation) };
-                publish();
-            }
             let enables = unsafe { l1_read32(mb.enables()) };
             let program = unsafe { l1_read32(mb.program_addr()) } as u64;
             let words = unsafe { l1_read32(mb.program_len()) };
@@ -141,7 +114,7 @@ pub fn run_exec(mb: Mailbox, icache_mask: u32) -> ! {
                 // interface (tt-metal's worker firmware installs it from its own
                 // copy, so a launch does not carry it) and the semaphore setup,
                 // both before any subordinate starts.
-                workers = crate::dispatch::fan_out(mb, slot);
+                workers = crate::dispatch::fan_out(mb);
                 crate::dispatch::install_iface(mb);
                 crate::dispatch::run_setup(mb, generation);
                 for (enable, subordinate) in SUBORDINATES {
@@ -188,15 +161,6 @@ pub fn run_exec(mb: Mailbox, icache_mask: u32) -> ! {
                 l1_write32(mb.ack(), generation);
             }
             publish();
-            // After the ACK, and only after it: the slot's done word tells the
-            // host this generation finished, and the next launch may fill the
-            // next slot the moment it appears. Only the tile that took the
-            // generation from its own ring has a slot to report; a worker's
-            // generation came from its parent, and the parent's ring is the one
-            // the host polls.
-            if dispatch && from_ring && crate::dispatch::ring_active(mb) {
-                crate::dispatch::write_done(mb, slot, generation);
-            }
         }
         loop {
             publish();
@@ -204,20 +168,7 @@ pub fn run_exec(mb: Mailbox, icache_mask: u32) -> ! {
             let next = unsafe { l1_read32(mb.generation()) };
             if next != 0 && next != generation {
                 generation = next;
-                from_ring = false;
                 break;
-            }
-            // The ring: the next slot the host filled, if any. One generation
-            // runs at a time; the ring only queues the ones behind it.
-            if dispatch && crate::dispatch::ring_active(mb) {
-                if let Some((next_slot, next_generation)) =
-                    crate::dispatch::ring_next(mb, generation)
-                {
-                    slot = next_slot;
-                    generation = next_generation;
-                    from_ring = true;
-                    break;
-                }
             }
         }
         // SAFETY: as above.
