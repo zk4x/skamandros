@@ -4218,7 +4218,7 @@ fn fpu_broadcast(
                         ch1_z_stride: 0,
                     },
                 );
-                m.push(Core::Unpack, MirOp::SetUnpackBase { cb: cb_b, unit: 1, offset: 0, extra: None });
+                m.push(Core::Unpack, MirOp::SetUnpackBase { cb: cb_b, unit: 1, offset: page_b, extra: extra_b });
                 m.push(
                     Core::Unpack,
                     MirOp::Unpacr {
@@ -4420,7 +4420,7 @@ fn fpu_broadcast(
                     ch1_z_stride: 0,
                 },
             );
-            m.push(Core::Unpack, MirOp::SetUnpackBase { cb: cb_a, unit: 0, offset: 0, extra: None });
+            m.push(Core::Unpack, MirOp::SetUnpackBase { cb: cb_a, unit: 0, offset: page_a, extra: extra_a });
             m.push(
                 Core::Unpack,
                 MirOp::Unpacr {
@@ -4464,7 +4464,7 @@ fn fpu_broadcast(
                     ch1_z_stride: 0,
                 },
             );
-            m.push(Core::Unpack, MirOp::SetUnpackBase { cb: cb_b, unit: 1, offset: 0, extra: None });
+            m.push(Core::Unpack, MirOp::SetUnpackBase { cb: cb_b, unit: 1, offset: page_b, extra: extra_b });
             m.push(
                 Core::Unpack,
                 MirOp::Unpacr {

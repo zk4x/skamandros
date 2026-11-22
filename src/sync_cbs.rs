@@ -406,6 +406,62 @@ pub fn sync_cbs(k: &mut Kernel) -> Result<(), ttStatus> {
         }
     }
 
+    // A single-page cb that a body reads at the top and rewrites at the
+    // bottom, and that is read again after that loop, has three consumers and
+    // only two ring slots: the post-loop read cannot be given a hand-off of
+    // its own, so it lands on the page the body's last read took. tt-metal
+    // never carries a value that way -- `cb_prev_max`/`cb_cur_max` are a
+    // ping-pong pair and the ring pointer rotates the page
+    // (`sdpa_flash_decode.cpp:565-575`, `move_block<true>(cb_cur_max,
+    // cb_prev_max, ...)`). Refuse it, and say what to state instead: two
+    // pages, so the body's read, the body's write and the epilogue read each
+    // land on a page the pointer rotated to.
+    {
+        let mut writes_at: BTreeMap<OpId, Vec<(OpId, usize, Vec<OpId>)>> = BTreeMap::new();
+        for (at, (cb, stack, _, _)) in &write_info {
+            writes_at.entry(*cb).or_default().push((
+                *at,
+                position.get(at).copied().unwrap_or(0),
+                stack.clone(),
+            ));
+        }
+        for (cb, writes) in &writes_at {
+            let pages = match *k.at(*cb) {
+                Op::Cb { len, .. } => len,
+                _ => continue,
+            };
+            if pages != 1 {
+                continue;
+            }
+            for (write, write_at, body) in writes {
+                for read in &consumers {
+                    if read.cb != *cb || read.stack != *body {
+                        continue;
+                    }
+                    let read_at = position.get(&read.at).copied().unwrap_or(0);
+                    if read_at >= *write_at {
+                        continue;
+                    }
+                    // A read whose stack is a strict prefix of the body's.
+                    let epilogue = consumers.iter().any(|later| {
+                        later.cb == *cb
+                            && later.stack.len() < body.len()
+                            && body[..later.stack.len()] == later.stack[..]
+                    });
+                    if !epilogue {
+                        continue;
+                    }
+                    eprintln!(
+                        "libskamandros: cb {cb} ({:?}) is read at {} and rewritten at {write} in one loop body, then read again after it: one page cannot give the post-loop read its own hand-off. State two pages so the ring rotates the page (tt-metal's cb_prev_max / cb_max_1..2).",
+                        k.names.get(cb),
+                        read.at
+                    );
+                    return Err(ttStatus::TT_ERROR_CB_BLOCK);
+                }
+            }
+        }
+    }
+
     // A load whose page is still needed by a `Src` reader cannot have another
     // read of *the same page* in between: that read would take the page the
     // first one is still using. A read of a different page is the whole point

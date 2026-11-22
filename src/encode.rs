@@ -951,6 +951,14 @@ fn encode_unpack(
                     }
                 };
                 cb_base(out, cb, rv::cb::RD_PTR, config, offset, extra)?;
+                // tt-metal stalls the unpacker until the config write has
+                // completed before the unpacks that read it:
+                // `_llk_unpack_configure_addresses_` writes the base words and
+                // `llk_unpack_AB.h:334` follows with
+                // `TTI_STALLWAIT(p_stall::STALL_UNPACK, p_stall::TRISC_CFG)`.
+                // `cb_base` ends at the `WRCFG` and a `NOP`; without this the
+                // next `UNPACR` may read the previous base.
+                out.push(stallwait(block::UNPACKER | block::CONFIG, cond::CONFIG_BUSY)?);
                 state.base[slot] = Some((cb, offset, extra));
             }
             MirOp::Unpacr { unit, count, flip } => {
