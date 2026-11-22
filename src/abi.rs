@@ -46,6 +46,19 @@ pub struct ttModule {
     _private: [u8; 0],
 }
 
+/// A command queue. Opaque, owned by [`ttCreateCommandQueue`] and freed by
+/// [`ttReleaseCommandQueue`].
+#[repr(C)]
+pub struct ttCommandQueue {
+    _private: [u8; 0],
+}
+
+/// An event. Opaque, owned by the queue and freed by [`ttReleaseEvent`].
+#[repr(C)]
+pub struct ttEvent {
+    _private: [u8; 0],
+}
+
 /// Every module this library has handed out. The map owns each module, so a
 /// handle stays valid until [`ttModuleUnload`], and a pointer that is not a key
 /// names nothing.
@@ -424,4 +437,275 @@ fn set_err(status: ttStatus, err: *mut *mut c_char) -> ttStatus {
 fn fail_reason(status: ttStatus, err: *mut *mut c_char, reason: &str) -> ttStatus {
     eprintln!("libskamandros: {status}: {reason}");
     fail(status, err)
+}
+
+
+// ---------------------------------------------------------------------------
+// queues and events (the OpenCL shape)
+// ---------------------------------------------------------------------------
+
+use crate::queue::{CommandQueue, Event};
+
+fn queue_of(handle: *mut ttCommandQueue) -> Option<&'static CommandQueue> {
+    if handle.is_null() {
+        return None;
+    }
+    // SAFETY: `ttCreateCommandQueue` boxes one queue per handle and only
+    // `ttReleaseCommandQueue` frees it, so a live handle names one.
+    Some(unsafe { &*(handle as *const CommandQueue) })
+}
+
+fn event_of(handle: *mut ttEvent) -> Option<&'static Event> {
+    if handle.is_null() {
+        return None;
+    }
+    // SAFETY: `ttEnqueueLaunch`/`ttCreateUserEvent` box one event per handle and
+    // only `ttReleaseEvent` frees it.
+    Some(unsafe { &*(handle as *const Event) })
+}
+
+fn boxed_event(event: Event) -> *mut ttEvent {
+    Box::into_raw(Box::new(event)) as *mut ttEvent
+}
+
+/// Create an in-order command queue. `clCreateCommandQueue`.
+///
+/// # Safety
+///
+/// `out` must be a valid pointer to a null `*mut ttCommandQueue`.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn ttCreateCommandQueue(
+    out: *mut *mut ttCommandQueue,
+    err: *mut *mut c_char,
+) -> ttStatus {
+    clear(err);
+    if out.is_null() {
+        return fail_reason(ttStatus::TT_ERROR_ARGUMENT, err, "ttCreateCommandQueue: out is null");
+    }
+    match CommandQueue::new() {
+        Ok(queue) => {
+            unsafe { *out = Box::into_raw(Box::new(queue)) as *mut ttCommandQueue };
+            ttStatus::TT_OK
+        }
+        Err(status) => fail_reason(status, err, "ttCreateCommandQueue: opening the device"),
+    }
+}
+
+/// Enqueue a launch on `queue` after `wait`, and hand its event to `event_out`.
+/// `clEnqueueNDRangeKernel`.
+///
+/// The queue is deep: the launch fills the next ring slot on the dispatcher
+/// tile and returns without waiting for an earlier launch. With every slot
+/// still outstanding the call fails with `TT_ERROR_QUEUE_FULL` and a reason on
+/// stderr.
+///
+/// # Safety
+///
+/// `queue` is a live queue handle; `module` a live module; `wait` names
+/// `nwait` live event handles; `event_out` is a valid out-pointer.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn ttEnqueueLaunch(
+    queue: *mut ttCommandQueue,
+    module: *mut ttModule,
+    params: *const u64,
+    nparams: usize,
+    wait: *const *mut ttEvent,
+    nwait: usize,
+    event_out: *mut *mut ttEvent,
+    err: *mut *mut c_char,
+) -> ttStatus {
+    clear(err);
+    let Some(q) = queue_of(queue) else {
+        return fail_reason(ttStatus::TT_ERROR_ARGUMENT, err, "ttEnqueueLaunch: queue is null or released");
+    };
+    if module.is_null() {
+        return fail_reason(ttStatus::TT_ERROR_ARGUMENT, err, "ttEnqueueLaunch: module is null");
+    }
+    if (params.is_null() && nparams != 0) || (wait.is_null() && nwait != 0) || event_out.is_null() {
+        return fail_reason(
+            ttStatus::TT_ERROR_ARGUMENT,
+            err,
+            "ttEnqueueLaunch: a null pointer with a non-zero count, or a null event_out",
+        );
+    }
+    let addresses = if nparams == 0 {
+        &[][..]
+    } else {
+        unsafe { std::slice::from_raw_parts(params, nparams) }
+    };
+    let handles = if nwait == 0 {
+        &[][..]
+    } else {
+        unsafe { std::slice::from_raw_parts(wait, nwait) }
+    };
+    let mut events = Vec::with_capacity(handles.len());
+    for handle in handles {
+        let Some(event) = event_of(*handle) else {
+            return fail_reason(
+                ttStatus::TT_ERROR_ARGUMENT,
+                err,
+                "ttEnqueueLaunch: a wait-list event is null or released",
+            );
+        };
+        events.push(event.clone());
+    }
+    let modules = modules();
+    let Some(m) = lookup_module(&modules, module) else {
+        return fail_reason(ttStatus::TT_ERROR_MODULE, err, "ttEnqueueLaunch: module is not live");
+    };
+    if m.params.len() != addresses.len() {
+        return fail_reason(
+            ttStatus::TT_ERROR_ARGUMENT,
+            err,
+            &format!(
+                "ttEnqueueLaunch: the program declares {} parameters, the launch passed {}",
+                m.params.len(),
+                addresses.len()
+            ),
+        );
+    }
+    match q.enqueue_launch(m, addresses, &events) {
+        Ok(event) => {
+            drop(modules);
+            unsafe { *event_out = boxed_event(event) };
+            ttStatus::TT_OK
+        }
+        Err(status) => fail_reason(
+            status,
+            err,
+            &format!("ttEnqueueLaunch: a module with {} parameters", m.params.len()),
+        ),
+    }
+}
+
+/// A host-side event, unset until [`ttSetUserEventStatus`]. `clCreateUserEvent`.
+///
+/// # Safety
+///
+/// `out` must be a valid pointer to a null `*mut ttEvent`.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn ttCreateUserEvent(out: *mut *mut ttEvent, err: *mut *mut c_char) -> ttStatus {
+    clear(err);
+    if out.is_null() {
+        return fail_reason(ttStatus::TT_ERROR_ARGUMENT, err, "ttCreateUserEvent: out is null");
+    }
+    unsafe { *out = boxed_event(Event::user(0)) };
+    ttStatus::TT_OK
+}
+
+/// Complete a user event. `clSetUserEventStatus(event, CL_COMPLETE)`.
+///
+/// # Safety
+///
+/// `event` must be a live event handle created by [`ttCreateUserEvent`].
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn ttSetUserEventStatus(event: *mut ttEvent, err: *mut *mut c_char) -> ttStatus {
+    clear(err);
+    let Some(e) = event_of(event) else {
+        return fail_reason(ttStatus::TT_ERROR_ARGUMENT, err, "ttSetUserEventStatus: event is null or released");
+    };
+    e.set_complete();
+    ttStatus::TT_OK
+}
+
+/// `clWaitForEvents`: wait for every event in the list.
+///
+/// # Safety
+///
+/// `events` names `count` live event handles.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn ttWaitForEvents(
+    events: *const *mut ttEvent,
+    count: usize,
+    err: *mut *mut c_char,
+) -> ttStatus {
+    clear(err);
+    if events.is_null() && count != 0 {
+        return fail_reason(ttStatus::TT_ERROR_ARGUMENT, err, "ttWaitForEvents: events is null");
+    }
+    let handles = if count == 0 {
+        &[][..]
+    } else {
+        unsafe { std::slice::from_raw_parts(events, count) }
+    };
+    for handle in handles {
+        let Some(event) = event_of(*handle) else {
+            return fail_reason(ttStatus::TT_ERROR_ARGUMENT, err, "ttWaitForEvents: an event is null or released");
+        };
+        if let Err(status) = event.wait() {
+            return fail_reason(status, err, "ttWaitForEvents: a launch in the list failed");
+        }
+    }
+    ttStatus::TT_OK
+}
+
+/// `clGetEventInfo(CL_EVENT_COMMAND_EXECUTION_STATUS)`: `1` when complete, `0`
+/// when still running. A poll reads the card once and never waits.
+///
+/// # Safety
+///
+/// `event` is a live event handle and `complete` a valid out-pointer.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn ttEventComplete(
+    event: *mut ttEvent,
+    complete: *mut i32,
+    err: *mut *mut c_char,
+) -> ttStatus {
+    clear(err);
+    let Some(e) = event_of(event) else {
+        return fail_reason(ttStatus::TT_ERROR_ARGUMENT, err, "ttEventComplete: event is null or released");
+    };
+    if complete.is_null() {
+        return fail_reason(ttStatus::TT_ERROR_ARGUMENT, err, "ttEventComplete: complete is null");
+    }
+    match e.is_complete() {
+        Ok(done) => {
+            unsafe { *complete = i32::from(done) };
+            ttStatus::TT_OK
+        }
+        Err(status) => fail_reason(status, err, "ttEventComplete: reading the card"),
+    }
+}
+
+/// `clFinish`: wait for everything the queue has started.
+///
+/// # Safety
+///
+/// `queue` is a live queue handle.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn ttFinish(queue: *mut ttCommandQueue, err: *mut *mut c_char) -> ttStatus {
+    clear(err);
+    let Some(q) = queue_of(queue) else {
+        return fail_reason(ttStatus::TT_ERROR_ARGUMENT, err, "ttFinish: queue is null or released");
+    };
+    match q.finish() {
+        Ok(()) => ttStatus::TT_OK,
+        Err(status) => fail_reason(status, err, "ttFinish: a launch in the queue failed"),
+    }
+}
+
+/// Release an event handle. A null pointer is a no-op, as `clReleaseEvent`'s is.
+///
+/// # Safety
+///
+/// `event` must be null or a handle this library returned, released once.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn ttReleaseEvent(event: *mut ttEvent) {
+    if event.is_null() {
+        return;
+    }
+    unsafe { drop(Box::from_raw(event as *mut Event)) };
+}
+
+/// Release a queue handle. ``clReleaseCommandQueue``.
+///
+/// # Safety
+///
+/// `queue` must be null or a handle this library returned, released once.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn ttReleaseCommandQueue(queue: *mut ttCommandQueue) {
+    if queue.is_null() {
+        return;
+    }
+    unsafe { drop(Box::from_raw(queue as *mut CommandQueue)) };
 }

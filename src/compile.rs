@@ -58,14 +58,18 @@ pub fn compile(k: &Kernel) -> Result<Module, ttStatus> {
         // Both encodings of the compute programs count: the card stages
         // `silicon_cores` and the simulator `cores`, and the block must hold
         // whichever the target runs.
-        let needed = crate::device::program_block_bytes(&[
-            module.reader.len(),
-            module.writer.len(),
-            module.setup.len(),
-            module.cores[0].len().max(module.silicon_cores[0].len()),
-            module.cores[1].len().max(module.silicon_cores[1].len()),
-            module.cores[2].len().max(module.silicon_cores[2].len()),
-        ])?;
+        let needed = crate::device::program_block_bytes(
+            &[
+                module.reader.len(),
+                module.writer.len(),
+                module.setup.len(),
+                module.cores[0].len().max(module.silicon_cores[0].len()),
+                module.cores[1].len().max(module.silicon_cores[1].len()),
+                module.cores[2].len().max(module.silicon_cores[2].len()),
+            ],
+            module.args_words,
+            module.iface_words.len() as u32,
+        )?;
         if needed <= block {
             if std::env::var_os("SKAM_WORDS").is_some() {
                 let end = tt_isa::arch::blackhole::l1::DATA.end;
@@ -183,6 +187,30 @@ pub fn render(m: &MachineKernel, program_end: u32) -> Result<Module, ttStatus> {
         )?);
     }
     let args_words = crate::mover::ARG_HEAD as u32 + module_params_words(&m.params);
+    // The command ring, sized from the same program lengths the block was
+    // reserved with (`device::program_block_bytes`): the programs pack from the
+    // block's base, the ring follows them, and the fan-out lists stay at the
+    // top of the block.
+    let sizes = [
+        words[0].len(),
+        words[4].len(),
+        setup.len(),
+        words[1].len().max(card_words[1].len()),
+        words[2].len().max(card_words[2].len()),
+        words[3].len().max(card_words[3].len()),
+    ];
+    let programs = crate::device::packed_programs(&sizes)?;
+    let ring_depth = crate::device::ring_depth(args_words, iface_words.len() as u32, programs);
+    let ring_stride = crate::device::slot_bytes(args_words);
+    let ring_writer = crate::device::slot_writer_offset(args_words);
+    let ring_base = u32::try_from(tt_isa::arch::blackhole::l1::KERNEL_CONFIG.base)
+        .ok()
+        .and_then(|base| base.checked_add(programs))
+        .ok_or_else(|| {
+            let status = ttStatus::TT_ERROR_PROGRAM_AREA_SIZE;
+            eprintln!("libskamandros: {status}: the programs end at a ring address that overflows a word");
+            status
+        })?;
     let mcast_base = m.mcast.first().map_or(0, |site| site.base);
     let mut module = Module {
         grid: m.grid.clone(),
@@ -202,6 +230,10 @@ pub fn render(m: &MachineKernel, program_end: u32) -> Result<Module, ttStatus> {
         program_area: u32::try_from(tt_isa::arch::blackhole::l1::KERNEL_CONFIG.base)
             .map_err(|_| ttStatus::TT_ERROR_PROGRAM_AREA_SIZE)?,
         program_end,
+        ring_base,
+        ring_depth,
+        ring_stride,
+        ring_writer,
         iface,
         cbs,
         iface_words,

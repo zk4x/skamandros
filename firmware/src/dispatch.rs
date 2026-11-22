@@ -1,6 +1,17 @@
 //! On-card launch fan-out: RISCV B of one tile starts every other tile's B
 //! across the NoC, so a repeat launch costs the host one store and one poll.
 //!
+//! Before the fan-out sits the command ring: one slot per generation in the
+//! dispatcher's kernel config block, holding that generation's reader and writer
+//! argument arrays, a generation word and a done word. The host fills the next
+//! slot and returns; B consumes the slot with the smallest generation greater
+//! than the one it last ran, points every role at that slot's arrays, runs it,
+//! and writes the slot's done word. tt-metal's shape is the same: a
+//! `CQPrefetchCmd`/`CQDispatchCmd` ring consumed by `dispatch_s`, with a
+//! completion queue behind it (`tt_metal/impl/dispatch/kernels/cq_commands.hpp`,
+//! `command_queue_common.hpp`). The ring queues; it never overlaps two
+//! generations on a tile, so the per-launch bodies below stay serial.
+//!
 //! tt-metal's dispatcher core does this from `cq_dispatch`: a go-signal
 //! multicast wakes the workers (`process_go_signal_mcast_cmd`,
 //! `tt_metal/impl/dispatch/kernels/cq_dispatch.cpp:1187`) and each worker's
@@ -20,6 +31,8 @@
 //!
 //! Per launch, a tile's B, in this order:
 //!
+//! 0. points every role at the generation's ring slot ([`point_roles`]) and
+//!    makes the generation its own, so the fan-out hands it to the workers;
 //! 1. if it is the dispatcher, resets its completion counter and writes every
 //!    worker's two argument blocks and then its generation (`fan_out`);
 //! 2. installs the CB interface from its own template, which is what tt-metal's
@@ -98,6 +111,27 @@ pub const BLOCKS: u32 = 9;
 /// table from. The table cannot ride in the dump block: sixteen CBs fit there,
 /// and Blackhole has 64 (tt-metal's `NUM_CIRCULAR_BUFFERS`).
 pub const IFACE_ADDR: u32 = 10;
+/// L1 address of the command ring's slot 0, which is that slot's reader
+/// argument array; zero when this module's launches do not use the ring (one
+/// slot, or a launch the host stages on every tile itself).
+pub const RING_BASE: u32 = 11;
+/// Slots in the ring.
+pub const RING_DEPTH: u32 = 12;
+/// Bytes one slot occupies: the reader array, the writer array, then the
+/// generation and done words.
+pub const RING_STRIDE: u32 = 13;
+/// The writer's array, as a byte offset from the slot's reader array.
+pub const RING_WRITER_OFFSET: u32 = 14;
+
+/// The word the dispatcher hands a worker its ring slot index in, beside the
+/// generation that starts it. Not one of the descriptor's sixteen words: word
+/// 15 is [`RET_AT`]'s, where the fan-out's completion atomic leaves its old
+/// value.
+pub const RING_SLOT: u32 = 16;
+
+/// No slot: the generation the host wrote to B's mailbox itself, or a module
+/// whose launches do not use the ring.
+pub const RING_NONE: u32 = u32::MAX;
 
 // --- the regions of the same block ------------------------------------------
 
@@ -134,6 +168,96 @@ fn put(mb: Mailbox, k: u32, value: u32) {
 
 fn endpoint(packed: u32) -> (u8, u8) {
     (packed as u8, (packed >> 8) as u8)
+}
+
+// --- the command ring --------------------------------------------------------
+
+/// Whether this tile's descriptor names a ring: zero [`RING_BASE`] is a module
+/// whose launches are one slot or are staged by the host on every tile.
+pub fn ring_active(mb: Mailbox) -> bool {
+    get(mb, RING_BASE) != 0
+}
+
+/// The L1 address of `slot`'s reader argument array.
+fn slot_at(mb: Mailbox, slot: u32) -> u32 {
+    get(mb, RING_BASE)
+        .wrapping_add(slot.wrapping_mul(get(mb, RING_STRIDE)))
+}
+
+/// The generation word of `slot`, the last word but one.
+fn slot_generation_at(mb: Mailbox, slot: u32) -> u32 {
+    slot_at(mb, slot) + get(mb, RING_STRIDE) - 8
+}
+
+/// The done word of `slot`, the last word.
+fn slot_done_at(mb: Mailbox, slot: u32) -> u32 {
+    slot_at(mb, slot) + get(mb, RING_STRIDE) - 4
+}
+
+/// The generation a slot's launch was given, zero when the slot has never been
+/// filled.
+fn slot_generation(mb: Mailbox, slot: u32) -> u32 {
+    // SAFETY: a slot word inside this tile's kernel config block; the host
+    // writes it last, after the slot's argument arrays.
+    unsafe { l1_read32(u64::from(slot_generation_at(mb, slot))) }
+}
+
+/// The slot a worker's generation came from: the dispatcher's fan-out writes it
+/// beside the generation (`fan_out`).
+pub fn slot_from_parent(mb: Mailbox) -> u32 {
+    get(mb, RING_SLOT)
+}
+
+/// The next queued slot, if any: the slot whose generation is the smallest one
+/// greater than `generation`, with that generation. A slot whose generation is
+/// zero has never been filled; one whose generation is not greater has already
+/// run (or is older than the launch this tile is on), so the ring is read in
+/// the order the host filled it without the tile having to remember a position.
+pub fn ring_next(mb: Mailbox, generation: u32) -> Option<(u32, u32)> {
+    let depth = get(mb, RING_DEPTH);
+    let mut best: Option<(u32, u32)> = None;
+    for slot in 0..depth {
+        let candidate = slot_generation(mb, slot);
+        if candidate == 0 || candidate <= generation {
+            continue;
+        }
+        if best.is_none_or(|(_, current)| candidate < current) {
+            best = Some((slot, candidate));
+        }
+    }
+    best
+}
+
+/// Point this tile's roles at `slot`: B and the three Tensors threads run on
+/// the reader's array, NC on the writer's. The arrays are per generation, so
+/// their addresses are not the ones the host staged at install.
+pub fn point_roles(mb: Mailbox, slot: u32) {
+    if slot == RING_NONE {
+        return;
+    }
+    let reader = slot_at(mb, slot);
+    let writer = reader + get(mb, RING_WRITER_OFFSET);
+    // SAFETY: the arguments word of each of this tile's launch mailboxes, and
+    // the ring slot it is made to name: both inside this tile's L1.
+    unsafe {
+        l1_write32(mb.args(), reader);
+        l1_write32(Mailbox::nc().args(), writer);
+        for thread in 0..3 {
+            l1_write32(Mailbox::of(thread).args(), reader);
+        }
+    }
+    publish();
+}
+
+/// Record that `slot`'s generation has finished: the host polls this word
+/// instead of the mailbox's `ACK`, which the next generation overwrites.
+pub fn write_done(mb: Mailbox, slot: u32, generation: u32) {
+    if slot == RING_NONE {
+        return;
+    }
+    // SAFETY: the slot's done word, in this tile's kernel config block.
+    unsafe { l1_write32(u64::from(slot_done_at(mb, slot)), generation) };
+    publish();
 }
 
 /// Install this tile's live CB interface from the pristine copy the host staged
@@ -225,8 +349,10 @@ pub fn run_setup(mb: Mailbox, generation: u32) {
 /// Returns how many workers were started, which is what [`join_workers`] waits
 /// for. The blocks are written before any generation is, and each pass is
 /// drained, so no worker can read a half-written block: the generation is the
-/// word that lets a worker read its arguments.
-pub fn fan_out(mb: Mailbox) -> u32 {
+/// word that lets a worker read its arguments. `slot` is the ring slot the
+/// blocks belong to, which each worker's B needs to point its own roles at the
+/// same arrays; [`RING_NONE`] when the module has no ring.
+pub fn fan_out(mb: Mailbox, slot: u32) -> u32 {
     let count = get(mb, COUNT);
     if count == 0 {
         return 0;
@@ -294,6 +420,35 @@ pub fn fan_out(mb: Mailbox) -> u32 {
             // Before the scratch region is reused for the next block.
             drain();
         }
+    }
+    // The slot index, before any generation: each worker's B repoints its own
+    // roles at the same per-generation arrays this fan-out just wrote into.
+    if slot != RING_NONE && ring_active(mb) {
+        put(mb, RING_SLOT, slot);
+        publish();
+        for i in 0..count {
+            // SAFETY: as above.
+            let worker = unsafe { l1_read32(list + 4 * u64::from(i)) };
+            if worker == get(mb, SELF) {
+                continue;
+            }
+            let (x, y) = endpoint(worker);
+            if !issue(
+                &Command::Write {
+                    from_local: at(mb, RING_SLOT),
+                    to: Endpoint {
+                        x,
+                        y,
+                        addr: at(mb, RING_SLOT),
+                    },
+                    len: 4,
+                },
+                me,
+            ) {
+                fail_in(mb, panic_code::EXPLICIT);
+            }
+        }
+        drain();
     }
     // The generation each worker is to see is the one this launch put in this
     // tile's own mailbox, so the NoC reads it from there: an L1 copy's two

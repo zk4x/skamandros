@@ -51,6 +51,35 @@ const DECLARATIONS: &[(&str, &str, &str)] = &[
         "ttModule *module, const uint64_t *params, size_t nparams, char **err",
     ),
     ("ttFree", "void", "void *ptr"),
+    (
+        "ttCreateCommandQueue",
+        "ttStatus",
+        "ttCommandQueue **out, char **err",
+    ),
+    (
+        "ttEnqueueLaunch",
+        "ttStatus",
+        "ttCommandQueue *queue, ttModule *module, const uint64_t *params, size_t nparams, ttEvent *const *wait, size_t nwait, ttEvent **event, char **err",
+    ),
+    ("ttCreateUserEvent", "ttStatus", "ttEvent **out, char **err"),
+    (
+        "ttSetUserEventStatus",
+        "ttStatus",
+        "ttEvent *event, char **err",
+    ),
+    (
+        "ttWaitForEvents",
+        "ttStatus",
+        "ttEvent *const *events, size_t count, char **err",
+    ),
+    (
+        "ttEventComplete",
+        "ttStatus",
+        "ttEvent *event, int32_t *complete, char **err",
+    ),
+    ("ttFinish", "ttStatus", "ttCommandQueue *queue, char **err"),
+    ("ttReleaseEvent", "void", "ttEvent *event"),
+    ("ttReleaseCommandQueue", "void", "ttCommandQueue *queue"),
 ];
 
 /// Binaries in `firmware/src/bin` to build and expose.
@@ -523,6 +552,12 @@ fn render_header(status: &str, abi: &str) -> String {
     out.push_str(&format!("#define TT_ABI_VERSION {version}\n\n"));
     out.push_str(
         "/* A compiled module. Opaque: the pointer is the handle, and its\n * contents are the library's. */\ntypedef struct ttModule ttModule;\n\n",
+    );
+    out.push_str(
+        "/* An in-order command queue. Opaque, freed by ttReleaseCommandQueue. */\ntypedef struct ttCommandQueue ttCommandQueue;\n\n",
+    );
+    out.push_str(
+        "/* An event: one launch's completion, or a host-side signal. Opaque,\n * freed by ttReleaseEvent. */\ntypedef struct ttEvent ttEvent;\n\n",
     );
     out.push_str("/* What every fallible call returns. */\ntypedef enum ttStatus {\n");
     for variant in status_variants(status) {
