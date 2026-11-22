@@ -91,6 +91,11 @@ pub const INDEX: DType = DType::I32;
 pub enum DType {
     F32,
     Bf16,
+    /// A 32-bit `Src` operand: the page holds `f32` bits and the unpacker
+    /// truncates them to ten mantissa bits as it writes the `Src` register
+    /// (`Tf32`, tt-metal's `DataFormat::Tf32`). It has no `Dst` mode and no L1
+    /// format of its own, so it is never a lane value.
+    Tf32,
     I32,
     Bool,
 }
@@ -99,21 +104,47 @@ impl DType {
     /// Bytes of one datum.
     pub const fn bytes(self) -> u32 {
         match self {
-            DType::F32 | DType::I32 => 4,
+            DType::F32 | DType::Tf32 | DType::I32 => 4,
             DType::Bf16 | DType::Bool => 2,
         }
     }
 
     pub const fn is_float(self) -> bool {
-        matches!(self, DType::F32 | DType::Bf16)
+        matches!(self, DType::F32 | DType::Tf32 | DType::Bf16)
     }
 
     pub fn name(self) -> &'static str {
         match self {
             DType::F32 => "f32",
             DType::Bf16 => "bf16",
+            DType::Tf32 => "tf32",
             DType::I32 => "i32",
             DType::Bool => "bool",
+        }
+    }
+}
+
+/// Is a `cast` between these two dtypes a pure rename? `tf32` is a `Src`
+/// format, not a storage one: a `tf32` value lives in `Dst` as the `f32` whose
+/// bits it was read from, and the truncation happens at the unpack. So
+/// `cast x to tf32` and `cast tf32 to f32` emit no instruction, and every
+/// consumer reads the source's register.
+pub(crate) fn tf32_cast_is_alias(from: DType, to: DType) -> bool {
+    matches!(
+        (from, to),
+        (DType::F32, DType::Tf32) | (DType::Tf32, DType::F32) | (DType::Tf32, DType::Tf32)
+    )
+}
+
+/// The value a type-level cast (or a bitcast) names: the alias is transparent
+/// to every consumer, so a pass that asks "who reads this value" follows it.
+pub(crate) fn alias_source(k: &Kernel, value: OpId) -> OpId {
+    let mut at = value;
+    loop {
+        match *k.at(at) {
+            Op::Bitcast { src, .. } => at = src,
+            Op::Cast { src, dtype } if tf32_cast_is_alias(k.info(src).dtype, dtype) => at = src,
+            _ => return at,
         }
     }
 }
@@ -1038,15 +1069,36 @@ pub(crate) fn broadcast_pair(k: &Kernel, op: &Op) -> Option<(OpId, OpId)> {
         return None;
     }
     let (x, y) = (k.info(a), k.info(b));
-    if !matches!(x.dtype, DType::F32 | DType::Bf16) || !matches!(y.dtype, DType::F32 | DType::Bf16)
+    if !matches!(
+        x.dtype,
+        DType::F32 | DType::Bf16 | DType::Tf32
+    ) || !matches!(y.dtype, DType::F32 | DType::Bf16 | DType::Tf32)
     {
         return None;
     }
-    match (x.shape, y.shape) {
-        (RegShape::Tile, RegShape::Row | RegShape::Column | RegShape::Scalar) => Some((a, b)),
-        (RegShape::Row | RegShape::Column | RegShape::Scalar, RegShape::Tile) => Some((b, a)),
-        _ => None,
+    let (tile, narrow) = match (x.shape, y.shape) {
+        (RegShape::Tile, RegShape::Row | RegShape::Column | RegShape::Scalar) => (a, b),
+        (RegShape::Row | RegShape::Column | RegShape::Scalar, RegShape::Tile) => (b, a),
+        _ => return None,
+    };
+    // A scalar constant (or a scalar launch argument) is the binary lane op's
+    // immediate, not a `SrcB` page: `lower` keeps the tile in `Dst` and writes
+    // the datum into the lane. It is not an FPU broadcast and has no `Src`
+    // format to check.
+    if is_scalar_immediate(k, narrow) {
+        return None;
     }
+    Some((tile, narrow))
+}
+
+/// Is `value` a scalar an op takes as a lane immediate: a constant, or a scalar
+/// launch argument? Both are read by the RISC-V movers, never through `Src`.
+fn is_scalar_immediate(k: &Kernel, value: OpId) -> bool {
+    k.info(value).shape == RegShape::Scalar
+        && matches!(
+            *k.at(k.cast_source(value)),
+            Op::Const { .. } | Op::Variable { .. }
+        )
 }
 
 /// Rewrite every operand of `op` through `map`, the id translation a pass
@@ -1573,6 +1625,13 @@ impl Kernel {
                 } => {
                     let v = self.info(src);
                     let b = self.info(buffer);
+                    // A `tf32` value is a `Src` operand: it exists only as the
+                    // unpacker's view of an `f32` page. The packer has no such
+                    // format, so a store of one is never a datapath value.
+                    if v.dtype == DType::Tf32 {
+                        let _ = (src, at);
+                        return Err(ttStatus::TT_ERROR_DATAPATH_DTYPE);
+                    }
                     let unit = access_shape(shape)?;
                     if self.expect_offset(offset, at)? != 1 {
                         return Err(ttStatus::TT_TODO_MULTI_LANE);
@@ -1674,6 +1733,16 @@ impl Kernel {
                         let _ = dtype;
                         return Err(ttStatus::TT_ERROR_CAST_SOURCE);
                     }
+                    // `tf32` is a `Src` view of `f32` bits, so only the
+                    // `f32` pair is a rename. Every other cast involving it
+                    // would need an instruction that reads a `Src`-only value
+                    // in `Dst`, which no lane has.
+                    if (s.dtype == DType::Tf32 || dtype == DType::Tf32)
+                        && !tf32_cast_is_alias(s.dtype, dtype)
+                    {
+                        let _ = (s.dtype, dtype);
+                        return Err(ttStatus::TT_ERROR_DATAPATH_DTYPE);
+                    }
                 }
                 Op::Bitcast { src, dtype } => {
                     if self.dtype(src).bytes() != dtype.bytes() {
@@ -1687,10 +1756,18 @@ impl Kernel {
                         let _ = src;
                         return Err(ttStatus::TT_ERROR_TRANSPOSE_OPERAND);
                     }
+                    if s.dtype == DType::Tf32 {
+                        let _ = src;
+                        return Err(ttStatus::TT_ERROR_DATAPATH_DTYPE);
+                    }
                 }
                 Op::Unary { a, .. } => {
                     if !is_value(&self.info(a)) {
                         return Err(ttStatus::TT_ERROR_UNARY_OPERAND);
+                    }
+                    if self.info(a).dtype == DType::Tf32 {
+                        let _ = (a, at);
+                        return Err(ttStatus::TT_ERROR_DATAPATH_DTYPE);
                     }
                 }
                 Op::Binary { op, a, b } => {
@@ -1701,8 +1778,28 @@ impl Kernel {
                     if op.is_logical() && (ia.dtype != DType::Bool || ib.dtype != DType::Bool) {
                         return Err(ttStatus::TT_ERROR_BINARY_LOGICAL_NOT_BOOL);
                     }
+                    // An FPU broadcast reads both operands through `Src`, whose
+                    // only float formats are `Tf32` and `Float16_b`. The two
+                    // sides must name the same one; an `f32` page has no `Src`
+                    // form at all.
+                    let as_binary = Op::Binary { op, a, b };
+                    let broadcast = broadcast_pair(self, &as_binary).is_some();
+                    if broadcast {
+                        if !matches!(ia.dtype, DType::Tf32 | DType::Bf16)
+                            || ia.dtype != ib.dtype
+                        {
+                            let _ = (ia.dtype, ib.dtype, at);
+                            return Err(ttStatus::TT_ERROR_DATAPATH_DTYPE);
+                        }
+                    }
                     if ia.dtype != ib.dtype {
                         return Err(ttStatus::TT_ERROR_NO_IMPLICIT_CAST);
+                    }
+                    // The lane path has no `tf32` datum: `Dst` is `f32` or a
+                    // 16-bit format, and the truncation belongs to `Src`.
+                    if !broadcast && ia.dtype == DType::Tf32 {
+                        let _ = (a, b, at);
+                        return Err(ttStatus::TT_ERROR_DATAPATH_DTYPE);
                     }
                 }
                 Op::Select {
@@ -1718,6 +1815,10 @@ impl Kernel {
                     }
                     if self.info(if_true).shape != self.info(if_false).shape {
                         return Err(ttStatus::TT_ERROR_SELECT_BROADCAST);
+                    }
+                    if self.dtype(if_true) == DType::Tf32 {
+                        let _ = at;
+                        return Err(ttStatus::TT_ERROR_DATAPATH_DTYPE);
                     }
                 }
                 Op::Matmul {
@@ -1745,12 +1846,19 @@ impl Kernel {
                         let _ = (m, n, am, ak, bk, bn);
                         return Err(ttStatus::TT_ERROR_MATMUL_OPERAND);
                     }
-                    // The operands share a dtype; the accumulator may be wider
-                    // (bf16 operands accumulate in f32), never narrower.
-                    if !self.info(a).dtype.is_float()
-                        || self.info(a).dtype != self.info(b).dtype
-                        || (self.info(a).dtype == DType::F32 && self.info(acc).dtype == DType::Bf16)
+                    // The operands share a dtype, and it is the `Src` register
+                    // format: `Tf32` for a 32-bit page or `Bf16`. The
+                    // accumulator is `f32` or `bf16`, never narrower than the
+                    // operand.
+                    let da = self.info(a).dtype;
+                    let db = self.info(b).dtype;
+                    let dacc = self.info(acc).dtype;
+                    if !matches!(da, DType::Tf32 | DType::Bf16)
+                        || da != db
+                        || !matches!(dacc, DType::F32 | DType::Bf16)
+                        || (da == DType::Tf32 && dacc == DType::Bf16)
                     {
+                        let _ = (da, db, dacc);
                         return Err(ttStatus::TT_ERROR_MATMUL_DTYPE);
                     }
                 }
@@ -1917,10 +2025,12 @@ impl Kernel {
             let _ = at;
             return Err(ttStatus::TT_ERROR_REDUCE_OPERAND);
         }
-        // The accumulator's declared dtype is the dtype the fold accumulates
-        // into: it may be wider than the tile (a bf16 tile into an f32 `Dst`),
-        // never narrower.
-        if x.dtype != a.dtype && !(x.dtype == DType::Bf16 && a.dtype == DType::F32) {
+        // The operand is a `Src` page: `Tf32` for a 32-bit page or `Bf16`. The
+        // accumulator folds into `f32` or the operand's own dtype, never a
+        // narrower one.
+        if !matches!(x.dtype, DType::Tf32 | DType::Bf16)
+            || (x.dtype != a.dtype && a.dtype != DType::F32)
+        {
             let _ = (x.dtype, a.dtype);
             return Err(ttStatus::TT_ERROR_REDUCE_DTYPE);
         }
@@ -2243,7 +2353,8 @@ impl Parser {
                         let s = if t.peek_char() == Some('%') {
                             self.value(&mut t)?
                         } else {
-                            self.ones_page(acc)?
+                            let dtype = self.value_dtype(x);
+                            self.ones_page(dtype)?
                         };
                         t.end()?;
                         self.push(Op::Max { acc, x, s });
@@ -2315,18 +2426,64 @@ impl Parser {
         id
     }
 
+    /// The dtype of a value already parsed. [`Kernel::info`] is the same walk
+    /// on the finished program; the parser needs it in the middle for the
+    /// `max` page it mints, whose dtype is the operand's.
+    fn value_dtype(&self, value: OpId) -> DType {
+        use Op::*;
+        match self.ops[usize::from(value)] {
+            Const { dtype, .. }
+            | Param { dtype, .. }
+            | Variable { dtype }
+            | Cb { dtype, .. }
+            | Acc { dtype, .. } => dtype,
+            Load { buffer, .. } => self.value_dtype(buffer),
+            Cast { dtype, .. } | Bitcast { dtype, .. } => dtype,
+            Unary { a, .. } => self.value_dtype(a),
+            Transpose { src } => self.value_dtype(src),
+            Binary { op, a, .. } => {
+                if op.returns_bool() {
+                    DType::Bool
+                } else {
+                    self.value_dtype(a)
+                }
+            }
+            Select { if_true, .. } => self.value_dtype(if_true),
+            Matmul { acc, .. } | Sum { acc, .. } | Max { acc, .. } => self.value_dtype(acc),
+            Store { buffer, .. } => self.value_dtype(buffer),
+            FillCb { cb, .. } => self.value_dtype(cb),
+            Shape(_)
+            | Grid { .. }
+            | GridCoord { .. }
+            | Loop { .. }
+            | MathLock
+            | MathUnlock
+            | PackLock
+            | PackUnlock
+            | EndLoop
+            | EndReader
+            | EndCompute
+            | Copy { .. }
+            | Expand { .. }
+            | Roll { .. }
+            | Wait { .. }
+            | Reserve { .. }
+            | Push { .. }
+            | Pop { .. } => INDEX,
+        }
+    }
+
     /// The compiler's page of ones for a `max`'s `SrcB`, minted into the
-    /// program: a one-page cb of the accumulator's dtype, a `const` of 1.0, the
+    /// program: a one-page cb of the operand's dtype, a `const` of 1.0, the
     /// `fill` that writes the page, and the `load` a program's `max` reads it
     /// through. Minting it here keeps the page's write and read in the IR, so
     /// [`crate::sync_cbs`] places its `reserve`/`push`/`wait`.
-    fn ones_page(&mut self, acc: OpId) -> Result<OpId, ttStatus> {
-        let dtype = match self.ops[usize::from(acc)] {
-            Op::Acc { dtype, .. } => dtype,
-            _ => return Err(ttStatus::TT_ERROR_REDUCE_ACC),
-        };
+    ///
+    /// The page's dtype is the operand's, not the accumulator's: the scaler is
+    /// a `Src` operand, and `Src` has only `tf32` and `bf16`.
+    fn ones_page(&mut self, dtype: DType) -> Result<OpId, ttStatus> {
         let bits = match dtype {
-            DType::F32 => 1.0f32.to_bits(),
+            DType::F32 | DType::Tf32 => 1.0f32.to_bits(),
             DType::Bf16 => 0x3f80,
             _ => return Err(ttStatus::TT_ERROR_REDUCE_DTYPE),
         };
@@ -2849,7 +3006,7 @@ fn pages(n: Dim) -> String {
 fn literal(dtype: DType, bits: u32) -> Result<String, ttStatus> {
     match dtype {
         DType::I32 => Ok((bits as i32).to_string()),
-        DType::F32 => {
+        DType::F32 | DType::Tf32 => {
             let v = f32::from_bits(bits);
             if v.fract() == 0.0 {
                 Ok(format!("{v:.1}"))
@@ -3098,10 +3255,9 @@ impl<'a> Tokens<'a> {
         match self.word() {
             Some("f32") => Ok(DType::F32),
             Some("bf16") => Ok(DType::Bf16),
+            Some("tf32") => Ok(DType::Tf32),
             Some("i32") => Ok(DType::I32),
             Some("bool") => Ok(DType::Bool),
-            // A real format with no path yet: named, never guessed.
-            Some("tf32") => Err(ttStatus::TT_TODO_TF32),
             _ => Err(ttStatus::TT_ERROR_PARSE),
         }
     }
@@ -3114,6 +3270,12 @@ impl<'a> Tokens<'a> {
                 .map(|v| v as u32)
                 .map_err(|_| ttStatus::TT_ERROR_PARSE),
             DType::F32 => word
+                .parse::<f32>()
+                .map(|v| v.to_bits())
+                .map_err(|_| ttStatus::TT_ERROR_PARSE),
+            // A `tf32` page is `f32` bits in L1; only the `Src` register view
+            // is truncated.
+            DType::Tf32 => word
                 .parse::<f32>()
                 .map(|v| v.to_bits())
                 .map_err(|_| ttStatus::TT_ERROR_PARSE),

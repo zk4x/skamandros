@@ -467,10 +467,10 @@ mod tests {
         const PROGRAM: &str = "\
 grid 1,1
 %px = param f32 2048
-%pone = param f32 1024
+%pone = param tf32 1024
 %po = param f32 2048
 %bx = buffer f32 32,32
-%bones = buffer f32 32,32
+%bones = buffer tf32 32,32
 %bo = buffer f32 32,32
 %acc = acc f32 32,1
 %zero = const f32 0
@@ -483,9 +483,10 @@ store 32,32 %acc = %zero
   copy 32,32 %bx [0] = %px [%oi]
   load 32,32 %x = %bx [0]
   %sq = mul %x %x
+  %sqt = cast %sq to tf32
   copy 32,32 %bones [0] = %pone [0]
   load 32,32 %ones = %bones [0]
-  sum %acc %sq %ones
+  sum %acc %sqt %ones
 endloop
 store 32,32 %bo [0] = %acc
 copy 32,32 %po [0] = %bo [0]

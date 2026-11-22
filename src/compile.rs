@@ -360,11 +360,11 @@ copy 32,32 %out [0] = %bo [0]
     /// A matmul, whose operands the unpacker must put in `SrcA`/`SrcB`.
     const DOT: &str = "\
 grid 1,1
-%pa = param f32 1024
-%pb = param f32 1024
+%pa = param tf32 1024
+%pb = param tf32 1024
 %out = param f32 1024
-%ba = buffer f32 32,32
-%bb = buffer f32 32,32
+%ba = buffer tf32 32,32
+%bb = buffer tf32 32,32
 %bo = buffer f32 32,32
 copy 32,32 %ba [0] = %pa [0]
 copy 32,32 %bb [0] = %pb [0]
@@ -382,9 +382,9 @@ copy 32,32 %out [0] = %bo [0]
     /// Blackhole and has no Quasar encoding at all.
     const REDUCE_ROW: &str = "\
 grid 1,1
-%px = param f32 1024
+%px = param tf32 1024
 %out = param f32 1024
-%bx = buffer f32 32,32
+%bx = buffer tf32 32,32
 %bo = buffer f32 32,32
 copy 32,32 %bx [0] = %px [0]
 %acc = acc f32 32,1

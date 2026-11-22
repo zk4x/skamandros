@@ -143,9 +143,19 @@ fn page_of(shape: [crate::ir::Dim; 2], src_only: bool) -> Result<[crate::ir::Dim
 /// page keeps the tile's own layout.
 fn src_only(k: &Kernel, value: OpId) -> bool {
     let mut read = false;
-    for (_, op) in k.ops() {
+    // A type-level `tf32` cast is a rename, not a reader: the consumer that
+    // names the cast is the value's real reader.
+    let mut roots: std::collections::BTreeSet<OpId> = std::collections::BTreeSet::from([value]);
+    for (id, op) in k.ops() {
         for v in op.parameters() {
-            if v != value {
+            if !roots.contains(&v) {
+                continue;
+            }
+            if let Op::Cast { src, dtype } = *op
+                && v == src
+                && crate::ir::tf32_cast_is_alias(k.info(src).dtype, dtype)
+            {
+                roots.insert(id);
                 continue;
             }
             // A copy's own ends are not reads of its index, and an index is a

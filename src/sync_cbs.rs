@@ -92,8 +92,9 @@ pub fn sync_cbs(k: &mut Kernel) -> Result<(), ttStatus> {
     for (at, op) in k.ops() {
         position.insert(at, position.len());
         for (load, load_section) in &pending {
+            let load = *load;
             if *load_section == section
-                && (reads_source(op, *load)
+                && (reads_source(k, op, load)
                     // An FPU broadcast reads both operands from `Src` pages, so
                     // its op is the page's last reader even though the IR names
                     // it as an ordinary binary op. Without this the pop lands at
@@ -103,10 +104,12 @@ pub fn sync_cbs(k: &mut Kernel) -> Result<(), ttStatus> {
                         // A narrow operand that is a scalar immediate is a lane
                         // constant, not a page (the same rule `lower::scalar_const`
                         // folds): the op reads no `Src` page of its own.
-                        (tile == *load || narrow == *load) && !is_scalar_immediate(k, narrow)
+                        (crate::ir::alias_source(k, tile) == load
+                            || crate::ir::alias_source(k, narrow) == load)
+                            && !is_scalar_immediate(k, narrow)
                     }))
             {
-                last_src.insert(*load, (at, loops.clone()));
+                last_src.insert(load, (at, loops.clone()));
             }
         }
         match *op {
@@ -948,12 +951,14 @@ fn is_scalar_immediate(k: &Kernel, value: OpId) -> bool {
 
 /// Whether `op` reads `value`'s page straight from `Src`: the Matrix Unit's
 /// operands are unpacked by the `matmul`/reduce itself, not by the `load`.
-fn reads_source(op: &Op, value: OpId) -> bool {
+/// A type-level `tf32` cast between the load and the reader is transparent.
+fn reads_source(k: &Kernel, op: &Op, value: OpId) -> bool {
+    let names = |v: OpId| crate::ir::alias_source(k, v) == value;
     match *op {
-        Op::Matmul { a, b, .. } => a == value || b == value,
-        Op::Sum { x, s, .. } => x == value || s == value,
-        Op::Max { x, .. } => x == value,
-        Op::Transpose { src } => src == value,
+        Op::Matmul { a, b, .. } => names(a) || names(b),
+        Op::Sum { x, s, .. } => names(x) || names(s),
+        Op::Max { x, .. } => names(x),
+        Op::Transpose { src } => names(src),
         _ => false,
     }
 }

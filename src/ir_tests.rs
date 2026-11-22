@@ -596,17 +596,18 @@ load {shape} %x = %b [0]
     Kernel::parse(
         "\
 grid 1,1
-%p = param f32 1024
+%p = param tf32 1024
 %o = param f32 1024
-%b = buffer f32 32,32
-%c = buffer f32 32,32
+%b = buffer tf32 32,32
+%c = buffer tf32 32,32
 %bo = buffer f32 32,32
 copy 32,32 %b [0] = %p [0]
 copy 32,32 %c [0] = %p [0]
 load 32,32 %t = %b [0]
 load 1,32 %r = %c [0]
 %y = mul %t %r
-store 32,32 %bo [0] = %y
+%yf = cast %y to f32
+store 32,32 %bo [0] = %yf
 copy 32,32 %o [0] = %bo [0]
 ",
     )
@@ -637,17 +638,18 @@ copy 1,32 %o [0] = %v [0]
         "a declared row page feeding the broadcast",
         "\
 grid 1,1
-%p = param f32 1024
+%p = param tf32 1024
 %o = param f32 1024
-%t = buffer f32 32,32
-%v = buffer f32 1,32
+%t = buffer tf32 32,32
+%v = buffer tf32 1,32
 %bo = buffer f32 32,32
 copy 32,32 %t [0] = %p [0]
 copy 1,32 %v [0] = %p [0]
 load 32,32 %a = %t [0]
 load 1,32 %r = %v [0]
 %y = mul %a %r
-store 32,32 %bo [0] = %y
+%yf = cast %y to f32
+store 32,32 %bo [0] = %yf
 copy 32,32 %o [0] = %bo [0]
 ",
         S::TT_TODO_ACCESS_SHAPE,
@@ -658,18 +660,20 @@ copy 32,32 %o [0] = %bo [0]
         "a row read by a broadcast and by a lane body",
         "\
 grid 1,1
-%p = param f32 1024
+%p = param tf32 1024
 %o = param f32 1024
-%t = buffer f32 32,32
-%v = buffer f32 1,32
+%t = buffer tf32 32,32
+%v = buffer tf32 1,32
 %bo = buffer f32 32,32
 copy 32,32 %t [0] = %p [0]
 copy 1,32 %v [0] = %p [0]
 load 32,32 %a = %t [0]
 load 1,32 %r = %v [0]
 %y = mul %a %r
-%z = neg %r
-store 32,32 %bo [0] = %y
+%yf = cast %y to f32
+%rf = cast %r to f32
+%z = neg %rf
+store 32,32 %bo [0] = %yf
 copy 32,32 %o [0] = %bo [0]
 ",
         S::TT_TODO_ACCESS_SHAPE,
@@ -938,16 +942,16 @@ grid 1,1
     assert_eq!(err, ttStatus::TT_ERROR_BITCAST_WIDTH);
 }
 
-/// `a x b` accumulating into an `acc` over two `f32` tiles: the operands must
+/// `a x b` accumulating into an `acc` over two `tf32` tiles: the operands must
 /// be `load`s, because the Matrix Unit's `SrcA`/`SrcB` are filled by the
 /// unpacker from a CB page.
 const MATMUL: &str = "\
 grid 1,1
-%pa = param f32 1024
-%pb = param f32 1024
+%pa = param tf32 1024
+%pb = param tf32 1024
 %out = param f32 1024
-%ba = buffer f32 32,32
-%bb = buffer f32 32,32
+%ba = buffer tf32 32,32
+%bb = buffer tf32 32,32
 %bo = buffer f32 32,32
 copy 32,32 %ba [0] = %pa [0]
 copy 32,32 %bb [0] = %pb [0]
@@ -984,10 +988,10 @@ fn a_matmul_is_refused_for_what_the_matrix_unit_cannot_take() {
     // still reads `Src` from L1. Three caller buffers plus that page.
     const NEGATED: &str = "\
 grid 1,1
-%pa = param f32 1024
+%pa = param tf32 1024
 %out = param f32 1024
-%ba = buffer f32 32,32
-%bb = buffer f32 32,32
+%ba = buffer tf32 32,32
+%bb = buffer tf32 32,32
 %bo = buffer f32 32,32
 copy 32,32 %ba [0] = %pa [0]
 copy 32,32 %bb [0] = %pa [0]
@@ -996,8 +1000,10 @@ copy 32,32 %bb [0] = %pa [0]
 store 32,32 %m = %zero
 load 32,32 %a = %ba [0]
 load 32,32 %b = %bb [0]
-%n = neg %a
-matmul %m %n %b
+%af = cast %a to f32
+%n = neg %af
+%nt = cast %n to tf32
+matmul %m %nt %b
 store 32,32 %bo [0] = %m
 copy 32,32 %out [0] = %bo [0]
 ";
@@ -1155,12 +1161,16 @@ fn an_acc_is_one_32x32_tile_of_an_accumulating_dtype() {
         let k = Kernel::parse(&text).unwrap_or_else(|e| panic!("acc f32 {shape}: {e}"));
         assert_eq!(k.len(), 4, "acc f32 {shape}");
     }
-    // `tf32` is a real format with no path yet: named, never guessed.
+    // `tf32` is a `Src` operand and has no `Dst` mode: an accumulator cannot
+    // hold one.
     case(
-        "a tf32 parameter",
-        "%p = param tf32 1024\ngrid 1,1\n",
-        S::TT_TODO_TF32,
+        "a tf32 accumulator",
+        "%m = acc tf32 32,32\ngrid 1,1\n",
+        S::TT_ERROR_ACC_DTYPE,
     );
+    // A `tf32` parameter is accepted: its page holds `f32` bits.
+    Kernel::parse("%p = param tf32 1024\n%b = buffer tf32 32,32\ngrid 1,1\n")
+        .expect("a tf32 parameter and buffer");
     // A store into an accumulator names no offset, and only a constant fills
     // it.
     case(
@@ -1188,17 +1198,128 @@ store 32,32 %m = %x
     );
 }
 
+/// The `Src` operand rule: `matmul`, `sum`, `max` and the FPU broadcast take
+/// `tf32` or `bf16`; a lane op takes `f32`/`bf16`/`i32`/`bool`; a `tf32` value
+/// is refused everywhere else, and the only op that changes a dtype is `cast`.
+#[test]
+fn a_src_operand_is_tf32_or_bf16_and_a_lane_operand_is_not_tf32() {
+    use ttStatus as S;
+    let refused = |what: &str, text: &str, want: S| {
+        let err = Kernel::parse(text).expect_err(what);
+        assert_eq!(err, want, "{what}");
+    };
+    // A `tf32` matmul operand is the intended spelling.
+    Kernel::parse(
+        "\
+grid 1,1
+%pa = param tf32 1024
+%bo = buffer tf32 32,32
+%bf = buffer f32 32,32
+%out = param f32 1024
+copy 32,32 %bo [0] = %pa [0]
+%m = acc f32 32,32
+%zero = const f32 0
+store 32,32 %m = %zero
+load 32,32 %a = %bo [0]
+matmul %m %a %a
+store 32,32 %bf [0] = %m
+copy 32,32 %out [0] = %bf [0]
+",
+    )
+    .expect("a tf32 matmul operand");
+    // An `f32` operand has no `Src` form: it must be cast to `tf32` first.
+    refused(
+        "an f32 matmul operand",
+        "\
+grid 1,1
+%pa = param f32 1024
+%bo = buffer f32 32,32
+%out = param f32 1024
+copy 32,32 %bo [0] = %pa [0]
+%m = acc f32 32,32
+%zero = const f32 0
+store 32,32 %m = %zero
+load 32,32 %a = %bo [0]
+matmul %m %a %a
+store 32,32 %bo [0] = %m
+copy 32,32 %out [0] = %bo [0]
+",
+        S::TT_ERROR_MATMUL_DTYPE,
+    );
+    // A lane op has no `tf32` mode in `Dst`.
+    refused(
+        "a tf32 lane operand",
+        "\
+grid 1,1
+%pa = param tf32 1024
+%bo = buffer tf32 32,32
+copy 32,32 %bo [0] = %pa [0]
+load 32,32 %a = %bo [0]
+%n = neg %a
+",
+        S::TT_ERROR_DATAPATH_DTYPE,
+    );
+    // The FPU broadcast is a `Src` reader, so an `f32` pair is refused and a
+    // `tf32` pair parses.
+    let broadcast = |dtype: &str| {
+        format!(
+            "\
+grid 1,1
+%pa = param {dtype} 1024
+%pr = param {dtype} 1024
+%bx = buffer {dtype} 32,32
+%br = buffer {dtype} 32,32
+copy 32,32 %bx [0] = %pa [0]
+copy 32,32 %br [0] = %pr [0]
+load 32,32 %x = %bx [0]
+load 1,32 %r = %br [0]
+%y = mul %x %r
+"
+        )
+    };
+    refused(
+        "an f32 broadcast",
+        &broadcast("f32"),
+        S::TT_ERROR_DATAPATH_DTYPE,
+    );
+    Kernel::parse(&broadcast("tf32")).expect("a tf32 broadcast");
+    // A copy takes matching page dtypes; a `tf32` buffer is not an `f32` one.
+    refused(
+        "a copy across the tf32 page",
+        "\
+grid 1,1
+%p = param f32 1024
+%b = buffer tf32 32,32
+copy 32,32 %b [0] = %p [0]
+",
+        S::TT_ERROR_COPY_CAST,
+    );
+    // The two type-level casts are the way in and out of `Src`.
+    Kernel::parse(
+        "\
+grid 1,1
+%p = param f32 1024
+%b = buffer f32 32,32
+copy 32,32 %b [0] = %p [0]
+load 32,32 %x = %b [0]
+%t = cast %x to tf32
+%f = cast %t to f32
+",
+    )
+    .expect("the tf32 casts");
+}
+
 /// One tile in and one tile out, with `body` as the reduce: the program a
 /// reduce gate is written as. `acc` is the accumulator's shape, which is also
 /// the fold; `with_scaler` adds the second operand, which `max` does not name.
 fn reduce_program(acc: &str, body: &str, with_scaler: bool) -> String {
-    let mut s = String::from("grid 1,1\n%px = param f32 1024\n");
+    let mut s = String::from("grid 1,1\n%px = param tf32 1024\n");
     if with_scaler {
-        s.push_str("%ps = param f32 1024\n");
+        s.push_str("%ps = param tf32 1024\n");
     }
-    s.push_str("%out = param f32 1024\n%bx = buffer f32 32,32\n");
+    s.push_str("%out = param f32 1024\n%bx = buffer tf32 32,32\n");
     if with_scaler {
-        s.push_str("%bs = buffer f32 32,32\n");
+        s.push_str("%bs = buffer tf32 32,32\n");
     }
     s.push_str("%bo = buffer f32 32,32\ncopy 32,32 %bx [0] = %px [0]\n");
     if with_scaler {
@@ -1311,9 +1432,14 @@ fn a_reduce_is_refused_for_what_the_src_path_cannot_take() {
     };
 
     // An operand the datapath computed has no page of its own, so the compiler
-    // stages it: the fold reads a page the compiler owns.
-    let k = Kernel::parse(&reduce_program("32,1", "%n = neg %x\nsum %m %n %s", true))
-        .expect("a negated operand parses");
+    // stages it: the fold reads a page the compiler owns. The `neg` is lane
+    // work (`f32`), so its result is cast to `tf32` for the `Src` fold.
+    let k = Kernel::parse(&reduce_program(
+        "32,1",
+        "%xf = cast %x to f32\n%n = neg %xf\n%nt = cast %n to tf32\nsum %m %nt %s",
+        true,
+    ))
+    .expect("a negated operand parses");
     compile::compile(&k).expect("a negated operand is staged");
     // The destination is not an accumulator.
     case(
@@ -1450,14 +1576,14 @@ copy 1,32 %pout [0] = %bout [0]
 fn the_fused_matmul_transpose_is_one_op_and_one_page_less() {
     const EXPLICIT: &str = "\
 grid 1,1
-%pq = param f32 1024
-%pk = param f32 1024
-%pout = param f32 1024
-%bq = buffer f32 32,32
-%bk = buffer f32 32,32
-%bo = buffer f32 32,32
-%acc = acc f32 32,32
-%zero = const f32 0
+%pq = param bf16 1024
+%pk = param bf16 1024
+%pout = param bf16 1024
+%bq = buffer bf16 32,32
+%bk = buffer bf16 32,32
+%bo = buffer bf16 32,32
+%acc = acc bf16 32,32
+%zero = const bf16 0
 copy 32,32 %bq [0] = %pq [0]
 copy 32,32 %bk [0] = %pk [0]
 load 32,32 %q = %bq [0]
@@ -1482,10 +1608,10 @@ copy 32,32 %pout [0] = %bo [0]
         "the dump names the fused op: {text}"
     );
     assert!(!text.contains("transpose"), "no transpose is left: {text}");
-    // The f32 transpose alone is `TT_TODO_TRANSPOSE`; this compiles because
-    // the pass has already removed it.
-    compile::compile(&explicit).expect("the explicit f32 product is fused before lowering");
-    compile::compile(&fused).expect("the fused f32 product lowers");
+    // The bf16 transpose lowers on its own; the fused product reads the page
+    // the matmul already needed.
+    compile::compile(&explicit).expect("the explicit bf16 product is fused before lowering");
+    compile::compile(&fused).expect("the fused bf16 product lowers");
 }
 
 /// A cb written under one symbolic bound and read under another: nothing
@@ -1725,18 +1851,19 @@ fn an_accumulator_is_a_tile_or_a_block_of_tiles() {
 fn probe_a_narrow_multiply_page_traffic() {
     const PROGRAM: &str = "\
 grid 1,1
-%pr = param f32 1024
-%pn = param f32 1024
+%pr = param tf32 1024
+%pn = param tf32 1024
 %out = param f32 1024
-%br = buffer f32 32,32
-%bn = buffer f32 32,32
+%br = buffer tf32 32,32
+%bn = buffer tf32 32,32
 %bo = buffer f32 32,32
 copy 32,32 %br [0] = %pr [0]
 copy 32,32 %bn [0] = %pn [0]
 load 32,32 %r = %br [0]
 load 1,32 %n = %bn [0]
 %y = mul %r %n
-store 32,32 %bo [0] = %y
+%yf = cast %y to f32
+store 32,32 %bo [0] = %yf
 copy 32,32 %out [0] = %bo [0]
 ";
     let k = Kernel::parse(PROGRAM).expect("parses");

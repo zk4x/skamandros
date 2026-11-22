@@ -1284,7 +1284,7 @@ fn stallwait(block_mask: u32, condition: u32) -> Result<Instruction, ttStatus> {
 /// makes on the way in or out.
 fn lane_format(dtype: DType) -> u32 {
     match dtype {
-        DType::F32 => tt_isa::arch::blackhole::sfpu::mod0_fmt::FP32,
+        DType::F32 | DType::Tf32 => tt_isa::arch::blackhole::sfpu::mod0_fmt::FP32,
         DType::I32 | DType::Bool => tt_isa::arch::blackhole::sfpu::mod0_fmt::INT32,
         DType::Bf16 => tt_isa::arch::blackhole::sfpu::mod0_fmt::BF16,
     }
@@ -1450,9 +1450,13 @@ fn unpack_config(
 ///
 /// The `Src` side is not `Dst`: `Unpack_if_sel_cntx0` clear, no `SETADCX` run,
 /// and the descriptor names four Z planes of one 16x16 face each. What comes
-/// out of the unpacker is `TF32` for an `f32` operand (FP32 *into* `Src` is
-/// undefined) and `BF16` for a bf16 one; the Matrix Unit learns it from the
-/// implied format the handover sets, not from `ALU_FORMAT_SPEC`.
+/// out of the unpacker is `TF32` for a `tf32` operand and `BF16` for a bf16
+/// one; the Matrix Unit learns it from the implied format the handover sets,
+/// not from `ALU_FORMAT_SPEC`.
+///
+/// There is no `f32` `Src` register: an `f32` operand must be named `tf32` in
+/// the program, which `Kernel::check` enforces. One that reaches here anyway
+/// is refused, not silently written as the `tf32` register.
 fn src_unpack_config(
     words: &mut ConfigWords,
     unit: u8,
@@ -1464,7 +1468,11 @@ fn src_unpack_config(
 ) -> Result<(), ttStatus> {
     let out = match dtype {
         DType::Bf16 => DATA_FORMAT_BF16,
-        _ => DATA_FORMAT_TF32,
+        DType::Tf32 => DATA_FORMAT_TF32,
+        _ => {
+            let _ = dtype;
+            return Err(ttStatus::TT_ERROR_DATAPATH_DTYPE);
+        }
     };
     let haloize = u32::from(haloize);
     let add_dest_cntr = u32::from(add_dest_cntr);
@@ -2660,10 +2668,14 @@ fn quasar_unpack_bd(unit: u8) -> u32 {
 /// `fp32_dest_acc_en` and every buffer `Float32` the conditional format is
 /// `Tf32` (4), and a bf16 buffer unpacks as itself (5). It is *not* the `Dst`
 /// format: a 32-bit accumulator is `Float32` (0).
-fn src_register_format(dtype: DType) -> u32 {
+fn src_register_format(dtype: DType) -> Result<u32, ttStatus> {
     match dtype {
-        DType::Bf16 => DATA_FORMAT_BF16,
-        _ => DATA_FORMAT_TF32,
+        DType::Bf16 => Ok(DATA_FORMAT_BF16),
+        DType::Tf32 => Ok(DATA_FORMAT_TF32),
+        _ => {
+            let _ = dtype;
+            Err(ttStatus::TT_ERROR_DATAPATH_DTYPE)
+        }
     }
 }
 
@@ -3078,7 +3090,7 @@ fn encode_unpack_quasar(
                     } else {
                         qthcon::THCON_UNPACKER1_REG0_OUT_DATA_FORMAT
                     };
-                    (field, src_register_format(dtype))
+                    (field, src_register_format(dtype)?)
                 } else {
                     (
                         qthcon::THCON_UNPACKER0_REG0_OUT_DATA_FORMAT,
@@ -4352,7 +4364,7 @@ mod tests {
             let mut dst = ConfigWords::new();
             unpack_config(&mut dst, 1024, 0, DType::F32, false, false, 0, tail).unwrap();
             let mut src = ConfigWords::new();
-            src_unpack_config(&mut src, 0, DType::F32, false, false, 0, tail).unwrap();
+            src_unpack_config(&mut src, 0, DType::Tf32, false, false, 0, tail).unwrap();
             for (name, words) in [("dst", &dst), ("src", &src)] {
                 let tail_words: Vec<(u16, u32)> = words
                     .words()

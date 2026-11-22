@@ -110,14 +110,14 @@ mod tests {
 
     const FUSED: &str = "\
 grid 1,1
-%pq = param f32 1024
-%pk = param f32 1024
-%pout = param f32 1024
-%bq = buffer f32 32,32
-%bk = buffer f32 32,32
-%bo = buffer f32 32,32
-%acc = acc f32 32,32
-%zero = const f32 0
+%pq = param bf16 1024
+%pk = param bf16 1024
+%pout = param bf16 1024
+%bq = buffer bf16 32,32
+%bk = buffer bf16 32,32
+%bo = buffer bf16 32,32
+%acc = acc bf16 32,32
+%zero = const bf16 0
 copy 32,32 %bq [0] = %pq [0]
 copy 32,32 %bk [0] = %pk [0]
 load 32,32 %q = %bq [0]
@@ -209,8 +209,8 @@ copy 32,32 %pout [0] = %bo [0]
     fn a_second_reader_keeps_the_transpose() {
         let text = FUSED
             .replace(
-                "%bo = buffer f32 32,32",
-                "%bo = buffer f32 32,32\n%bt = buffer f32 32,32",
+                "%bo = buffer bf16 32,32",
+                "%bo = buffer bf16 32,32\n%bt = buffer bf16 32,32",
             )
             .replace(
                 "matmul %acc %q %kt",

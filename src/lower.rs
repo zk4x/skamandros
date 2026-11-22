@@ -254,6 +254,13 @@ fn prepare(k: &Kernel, data_base: u32) -> Result<(Plan, MachineKernel, Alloc), t
         if !homes {
             continue;
         }
+        // A type-level `tf32` cast names the source's register: it has no
+        // `Dst` region and no lane of its own.
+        if let Op::Cast { src, dtype } = *op
+            && crate::ir::tf32_cast_is_alias(k.info(src).dtype, dtype)
+        {
+            continue;
+        }
         // A scalar is index arithmetic (it names a shape term), not a datapath
         // value: the movers evaluate it in RISC-V and it is packed nowhere. An
         // `acc` is the exception: a `1,1` acc still folds in a whole `Dst` tile
@@ -318,10 +325,14 @@ fn prepare(k: &Kernel, data_base: u32) -> Result<(Plan, MachineKernel, Alloc), t
     // own and is not listed.
     m.sections = block.values().cloned().collect();
     // One datum width for the whole bank: a value that needs more than 16 bits
-    // forces 32-bit mode, which tt-metal calls `DST_ACCUM_MODE`.
-    let wide = place
-        .keys()
-        .any(|v| matches!(k.info(*v).dtype, DType::F32 | DType::I32));
+    // forces 32-bit mode, which tt-metal calls `DST_ACCUM_MODE`. A `tf32` value
+    // is a 32-bit `f32` in `Dst`, so it counts as wide.
+    let wide = place.keys().any(|v| {
+        matches!(
+            k.info(*v).dtype,
+            DType::F32 | DType::Tf32 | DType::I32
+        )
+    });
     m.dst_is_16_bit = !wide;
 
     let mut plan = Plan {
@@ -407,6 +418,16 @@ fn prepare(k: &Kernel, data_base: u32) -> Result<(Plan, MachineKernel, Alloc), t
 /// and the two operands of an FPU broadcast.
 fn page_operands(k: &Kernel, op: &Op) -> Vec<OpId> {
     if let Some((tile, narrow)) = crate::ir::broadcast_pair(k, op) {
+        // A scalar *constant* narrow is the binary lane op's immediate
+        // (`scalar_const`), not a page: the datapath reads it as a word, and
+        // the tile beside it takes the lane path through `Dst`. Neither is a
+        // `Src` page, so neither is staged here (the CB would be minted and
+        // never read).
+        let immediate = k.info(narrow).shape == RegShape::Scalar
+            && scalar_const(k, narrow).is_some();
+        if immediate {
+            return Vec::new();
+        }
         return vec![tile, narrow];
     }
     match *op {
@@ -421,10 +442,18 @@ fn page_operands(k: &Kernel, op: &Op) -> Vec<OpId> {
 /// The value a bitcast chain ends at: a bitcast has no home of its own.
 fn owner(k: &Kernel, value: OpId) -> OpId {
     let mut at = value;
-    while let Op::Bitcast { src, .. } = *k.at(at) {
-        at = src;
+    loop {
+        match *k.at(at) {
+            Op::Bitcast { src, .. } => at = src,
+            // `cast x to tf32` and `cast tf32 to f32` are type-level: the
+            // value stays in the source's register, so its consumers own the
+            // same `Dst` region.
+            Op::Cast { src, dtype } if crate::ir::tf32_cast_is_alias(k.info(src).dtype, dtype) => {
+                at = src;
+            }
+            _ => return at,
+        }
     }
-    at
 }
 
 impl Kernel {
@@ -481,7 +510,11 @@ fn lower_with(k: &Kernel, data_base: u32, target: Target) -> Result<MachineKerne
     // it, at the bf16 buffer it lands in.
     let wide = !m.dst_is_16_bit;
     let storage = |dtype: crate::ir::DType| {
-        if !wide {
+        if dtype == crate::ir::DType::Tf32 {
+            // A `tf32` value is an `f32` datum in `Dst`: only the `Src` unpack
+            // truncates it.
+            crate::ir::DType::F32
+        } else if !wide {
             crate::ir::DType::Bf16
         } else if dtype == crate::ir::DType::Bf16 {
             crate::ir::DType::F32
@@ -533,12 +566,22 @@ fn lower_with(k: &Kernel, data_base: u32, target: Target) -> Result<MachineKerne
     let mut other_use: std::collections::BTreeSet<crate::ir::OpId> =
         std::collections::BTreeSet::new();
     for (at, op) in k.ops() {
+        // A type-level `tf32` cast names no page and no register of its own:
+        // its source is the value every consumer sees.
+        let transparent = match *op {
+            Op::Cast { src, dtype } => crate::ir::tf32_cast_is_alias(k.info(src).dtype, dtype),
+            _ => false,
+        };
         for v in op.parameters() {
-            last_use.insert(v, at);
+            if transparent {
+                continue;
+            }
+            let home = owner(k, v);
+            last_use.insert(home, at);
             if matches!(*op, Op::Copy { dst, src, .. } if v != dst && v != src) {
                 continue;
             }
-            other_use.insert(v);
+            other_use.insert(home);
             if let Some((tile, narrow)) = crate::ir::broadcast_pair(k, op)
                 && (v == tile || v == narrow)
             {
@@ -553,30 +596,30 @@ fn lower_with(k: &Kernel, data_base: u32, target: Target) -> Result<MachineKerne
                         || plan.scalar_page.contains_key(&narrow));
                 if !immediate {
                     // The FPU's broadcast reads both operands from `Src` pages.
-                    matmul_use.insert(v);
+                    matmul_use.insert(home);
                     continue;
                 }
             }
             match *op {
                 Op::Matmul { a, b, .. } if v == a || v == b => {
-                    matmul_use.insert(v);
+                    matmul_use.insert(home);
                 }
                 // A reduce's operands are Src operands too: the fold runs on
                 // the Src path from their pages, exactly as `matmul`'s do.
                 Op::Sum { x, s, .. } if v == x || v == s => {
-                    matmul_use.insert(v);
+                    matmul_use.insert(home);
                 }
                 Op::Max { x, s, .. } if v == x || v == s => {
-                    matmul_use.insert(v);
+                    matmul_use.insert(home);
                 }
                 // The transpose's source is a page too: the f32 arm unpacks the
                 // page face-transposed itself (`lower`'s `Transpose`), so a load
                 // that only feeds one needs no `Dst` of its own.
                 Op::Transpose { src } if v == src => {
-                    matmul_use.insert(v);
+                    matmul_use.insert(home);
                 }
                 _ => {
-                    non_matmul_use.insert(v);
+                    non_matmul_use.insert(home);
                 }
             }
         }
@@ -1219,6 +1262,11 @@ fn lower_with(k: &Kernel, data_base: u32, target: Target) -> Result<MachineKerne
                 let _ = page;
             }
             Op::Cast { src, dtype } => {
+                // `tf32` is a `Src` view of `f32` bits: neither direction
+                // changes the `Dst` datum, so there is nothing to emit.
+                if crate::ir::tf32_cast_is_alias(types.of(src).dtype, dtype) {
+                    continue;
+                }
                 let from = types.of(src).dtype;
                 let shape = types.of(src).shape;
                 let rows = sfp_rows(shape, at)?;
@@ -1370,8 +1418,8 @@ fn lower_with(k: &Kernel, data_base: u32, target: Target) -> Result<MachineKerne
                     // `f32` and `bf16` only. Anything else (`i32`, `bool`) needs
                     // the SFPU route, which is not lowered: say so rather than
                     // report the FPU form as merely pending.
-                    if !matches!(left.dtype, DType::F32 | DType::Bf16)
-                        || !matches!(right.dtype, DType::F32 | DType::Bf16)
+                    if !matches!(left.dtype, DType::F32 | DType::Tf32 | DType::Bf16)
+                        || !matches!(right.dtype, DType::F32 | DType::Tf32 | DType::Bf16)
                     {
                         let _ = (left.dtype, right.dtype);
                         return Err(ttStatus::TT_TODO_BROADCAST_SFPU);
@@ -8869,6 +8917,10 @@ fn cast_lanes(from: DType, to: DType, a: LReg, d: LReg, t: LReg) -> Result<Vec<M
                 mod1: MASK_ON,
             });
         }
+        (DType::Tf32, _) | (_, DType::Tf32) => {
+            let _ = (a, d, t);
+            return Err(ttStatus::TT_ERROR_DATAPATH_DTYPE);
+        }
         (DType::Bf16, _) | (_, DType::Bf16) => {
             let _ = (a, d, t);
             return Err(ttStatus::TT_TODO_CAST);
@@ -8891,11 +8943,11 @@ mod tests {
     fn a_dst_write_after_a_post_waits_for_the_packer() {
         const PROGRAM: &str = "\
 grid 1,1
-%pa = param f32 1024
-%pb = param f32 1024
+%pa = param tf32 1024
+%pb = param tf32 1024
 %out = param f32 2048
-%ba = buffer f32 32,32
-%bb = buffer f32 32,32
+%ba = buffer tf32 32,32
+%bb = buffer tf32 32,32
 %bo = buffer f32 32,32
 copy 32,32 %ba [0] = %pa [0]
 copy 32,32 %bb [0] = %pb [0]

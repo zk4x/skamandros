@@ -851,6 +851,23 @@ fn launch_steps(
     // advances the CB pointers in it.
     let interface = &module.iface_words;
     let args_words = module.args_words as usize;
+    if crate::runtime::debug_enabled() {
+        eprintln!(
+            "launch: grid {}x{} cbs {} iface {} words at {:#x} (pristine {:#x}) args_words {} \
+             reader {} writer {} cores {:?} program_end {:#x}",
+            grid[0],
+            grid[1],
+            module.cbs.len(),
+            interface.len(),
+            module.iface,
+            iface_pristine(module),
+            args_words,
+            module.reader.len(),
+            module.writer.len(),
+            module.cores.iter().map(Vec::len).collect::<Vec<_>>(),
+            module.program_end,
+        );
+    }
     if 4 * args_words as u64 > u64::from(crate::device::ARGS_BLOCK) {
         return Err(ttStatus::TT_ERROR_PROGRAM_AREA_SIZE);
     }
@@ -931,6 +948,16 @@ fn launch_steps(
     let mut launched: Vec<(NocCoord, u32)> = Vec::new();
     for (index, ((x, y), tile)) in tiles.iter().enumerate() {
         device.select(*tile);
+        // The staged-word cache describes memory the host is the only writer
+        // of, but a module's movers write their own cb pages, and a second
+        // module's arena overlaps the first's: a smaller module's interface
+        // table sits where the larger one's cbs were. With the old cache still
+        // in place, staging the new module would skip words the previous
+        // module's movers overwrote, so a launch that is not a repeat of the
+        // installed module forgets this tile's cache first.
+        if device.installed() != Some(fingerprint) {
+            device.forget_staged(0, u64::MAX);
+        }
         // This core's logical coordinate, host-written like tt-metal's
         // `core_info`: `%x = grid.x` and `%y = grid.y` read it.
         device.stage_words(u64::from(crate::mir::CORE_INFO), &[*x, *y])?;

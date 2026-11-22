@@ -3771,6 +3771,204 @@ store 32,32 %bo [0] = %acc
 copy 32,32 %out [0] = %bo [0]
 ";
 
+/// `rms_norm_factors`' fold at the model's shape: `160` pages folded into one
+/// `32,1` accumulator with a computed all-ones scaler (the model's
+/// `%ones = add %z %unit`, not a column-0 page), then packed to a page and read
+/// back as a tile. On the card this is the stage the mixing-prefix probe hangs
+/// on; four tiles never reach it.
+const REDUCE_SUM_ROW_160: &str = "\
+grid 1,1
+%px = param f32 163840
+%out = param f32 1024
+%bx = buffer f32 32,32
+%bacc = buffer f32 32,32
+%bo = buffer f32 32,32
+%acc = acc f32 32,1
+%zero = const f32 0
+%unit = const f32 1
+%one = const i32 1
+%n = const i32 160
+store 32,32 %acc = %zero
+%i = loop %n
+  %oi = mul %i %one
+  copy 32,32 %bx [0] = %px [%oi]
+  load 32,32 %x = %bx [0]
+  %sq = mul %x %x
+  %z = mul %x %zero
+  %ones = add %z %unit
+  sum %acc %sq %ones
+endloop
+store 32,32 %bacc [0] = %acc
+load 32,32 %st = %bacc [0]
+store 32,32 %bo [0] = %st
+copy 32,32 %out [0] = %bo [0]
+";
+
+#[test]
+fn sum_row_of_a_160_page_loop_runs_on_the_simulator() {
+    const TILES: usize = 160;
+    let x: Vec<f32> = (0..TILES * 1024)
+        .map(|i| {
+            let (row, column) = tile_rc(i % 1024);
+            ((row as i32 * 7 + column as i32 * 3 + (i / 1024) as i32) % 11) as f32 / 8.0
+        })
+        .collect();
+    let x_bytes: Vec<u8> = x.iter().flat_map(|v| v.to_le_bytes()).collect();
+    let out = run_kernel_tensors(REDUCE_SUM_ROW_160, &[&x_bytes], 4096);
+    let got: Vec<f32> = out
+        .chunks_exact(4)
+        .map(|c| f32::from_le_bytes(c.try_into().unwrap()))
+        .collect();
+    let mut want = [0f32; 32];
+    for page in 0..TILES {
+        for (row, w) in want.iter_mut().enumerate() {
+            for column in 0..32 {
+                let v = x[page * 1024 + tile_index(row, column)];
+                *w += v * v;
+            }
+        }
+    }
+    let mut worst = 0f32;
+    for row in 0..32 {
+        let err = (got[tile_index(row, 0)] - want[row]).abs();
+        worst = worst.max(err);
+        assert!(
+            err <= 5e-3 * want[row].abs().max(1.0),
+            "160-tile row fold, row {row}: got {} want {}",
+            got[tile_index(row, 0)],
+            want[row]
+        );
+    }
+    eprintln!("160-tile row fold: worst |err| {worst:.3e}");
+    // A `32,1` accumulator's page carries its value in column 0 (the IR's
+    // `ReduceDim::Row` contract, and what `rms_norm_scale`'s `load 32,1`
+    // reads). The pack's face mask also keeps column 16 — the first datum of
+    // the second column face — because the all-ones scaler fills every column;
+    // every other datum stays zero.
+    for row in 0..32 {
+        for column in 1..32 {
+            let value = got[tile_index(row, column)];
+            if column == 16 {
+                assert!(
+                    (value - want[row]).abs() <= 5e-3 * want[row].abs().max(1.0),
+                    "160-tile row fold, row {row} column 16: got {value} want {}",
+                    want[row]
+                );
+            } else {
+                assert_eq!(
+                    value, 0.0,
+                    "160-tile row fold, row {row} column {column} is not zero"
+                );
+            }
+        }
+    }
+}
+
+/// Attention's score page as a compiler gate: a `32,1` accumulator zeroed per
+/// outer trip, folded inside an inner loop, packed inside the outer loop, read
+/// back as a tile and folded again down its columns. The single-level gate
+/// above never packs inside the loop, which is where attention's page loses
+/// keys 16..31.
+const REDUCE_SUM_ROW_NESTED: &str = "\
+grid 1,1
+%pk = param f32 4096
+%ps = param f32 1024
+%pout = param f32 3072
+%bk = buffer f32 32,32
+%bs = buffer f32 32,32
+%bo = buffer f32 32,32
+%bsum = buffer f32 32,32
+%bsm = buffer f32 32,32
+copy 32,32 %bs [0] = %ps [0]
+%acc = acc f32 32,1
+%sm = acc f32 1,32
+%zero = const f32 0
+%two = const i32 2
+%nb = const i32 2
+load 32,32 %ones = %bs [0]
+store 32,32 %sm = %zero
+%b = loop %nb
+  store 32,32 %acc = %zero
+  %c = loop %two
+    %ia = mul %b %two
+    %oi = add %ia %c
+    copy 32,32 %bk [0] = %pk [%oi]
+    load 32,32 %k = %bk [0]
+    sum %acc %k %ones
+  endloop
+  store 32,32 %bsum [0] = %acc
+  load 32,32 %st = %bsum [0]
+  store 32,32 %bo [0] = %st
+  copy 32,32 %pout [%b] = %bo [0]
+  sum %sm %st %ones
+endloop
+store 32,32 %bsm [0] = %sm
+load 32,32 %smt = %bsm [0]
+store 32,32 %bo [0] = %smt
+copy 32,32 %pout [2] = %bo [0]
+";
+
+/// Non-periodic test data: attention's cache is not a repeating pattern.
+fn xorshift_f32(count: usize, seed: u64) -> Vec<f32> {
+    let mut x = seed.wrapping_mul(0x9E37_79B9_7F4A_7C15) | 1;
+    (0..count)
+        .map(|_| {
+            x ^= x << 13;
+            x ^= x >> 7;
+            x ^= x << 17;
+            ((x % 2001) as f32 / 1000.0) - 1.0
+        })
+        .collect()
+}
+
+#[test]
+fn sum_row_of_a_nested_fold_packs_every_key() {
+    let k = xorshift_f32(4096, 7);
+    let ones = vec![1f32; 1024];
+    let bytes = |v: &[f32]| -> Vec<u8> { v.iter().flat_map(|v| v.to_le_bytes()).collect() };
+    let out = run_kernel_tensors(
+        REDUCE_SUM_ROW_NESTED,
+        &[&bytes(&k), &bytes(&ones)],
+        3 * 4096,
+    );
+    let got: Vec<f32> = out
+        .chunks_exact(4)
+        .map(|c| f32::from_le_bytes(c.try_into().unwrap()))
+        .collect();
+    // The row fold: page `b` column 0 holds the sums of its two K pages.
+    let mut total = 0f32;
+    for block in 0..2 {
+        let page = &got[block * 1024..(block + 1) * 1024];
+        eprintln!(
+            "nested block {block} col0: {:?}",
+            (0..32).map(|r| page[tile_index(r, 0)]).collect::<Vec<_>>()
+        );
+        for row in 0..32 {
+            let want: f32 = (0..2)
+                .map(|chunk| {
+                    (0..32)
+                        .map(|column| k[(block * 2 + chunk) * 1024 + tile_index(row, column)])
+                        .sum::<f32>()
+                })
+                .sum();
+            total += want;
+            assert!(
+                (page[tile_index(row, 0)] - want).abs() <= 5e-3 * want.abs().max(1.0),
+                "nested fold, block {block}, row {row}: got {} want {want}",
+                page[tile_index(row, 0)]
+            );
+        }
+    }
+    // The second fold reads the packed page's column 0 down its rows.
+    let second = &got[2 * 1024..];
+    eprintln!("nested second fold: {}", second[0]);
+    assert!(
+        (second[0] - total).abs() <= 5e-3 * total.abs().max(1.0),
+        "second column fold: got {} want {total}",
+        second[0]
+    );
+}
+
 /// The `row` result: column 0 holds one fold per row, every other datum zero.
 fn row_reduce_oracle(input: &[f32]) -> Vec<f32> {
     let mut out = vec![0.0f32; 1024];
@@ -4017,6 +4215,174 @@ fn sum_col_runs_on_the_simulator() {
             );
         }
     }
+}
+
+/// The column fold attention takes: a non-uniform page with a page of ones as
+/// the scaler, the accumulator seeded from its own packed page, and the operand
+/// a computed tile (`%sq = mul %x %x`) rather than a load — the same shape as
+/// `rms_norm`'s fold, but folding columns instead of rows.
+const REDUCE_SUM_COL_COMPUTED: &str = "\
+grid 1,1
+%px = param f32 1024
+%ps = param f32 1024
+%out = param f32 1024
+%bx = buffer f32 32,32
+%bs = buffer f32 32,32
+%bo = buffer f32 32,32
+copy 32,32 %bx [0] = %px [0]
+copy 32,32 %bs [0] = %ps [0]
+%acc = acc f32 1,32
+%zero = const f32 0
+store 32,32 %acc = %zero
+load 32,32 %x = %bx [0]
+load 32,32 %s = %bs [0]
+%sq = mul %x %x
+sum %acc %sq %s
+store 32,32 %bo [0] = %acc
+copy 32,32 %out [0] = %bo [0]
+";
+
+/// The same fold with the accumulator seeded from a page, as attention seeds
+/// each block's `%oc` from `%bacc`.
+const REDUCE_SUM_COL_SEEDED: &str = "\
+grid 1,1
+%px = param f32 1024
+%ps = param f32 1024
+%pseed = param f32 1024
+%out = param f32 1024
+%bx = buffer f32 32,32
+%bs = buffer f32 32,32
+%bseed = buffer f32 32,32
+%bsum = buffer f32 32,32
+%bo = buffer f32 32,32
+copy 32,32 %bx [0] = %px [0]
+copy 32,32 %bs [0] = %ps [0]
+copy 32,32 %bseed [0] = %pseed [0]
+%acc = acc f32 1,32
+load 32,32 %acc = %bseed [0]
+load 32,32 %x = %bx [0]
+load 32,32 %s = %bs [0]
+sum %acc %x %s
+store 32,32 %bsum [0] = %acc
+load 32,32 %st = %bsum [0]
+store 32,32 %bo [0] = %st
+copy 32,32 %out [0] = %bo [0]
+";
+
+/// The P×V fold: the narrow probability column is a `32,1` load of the page's
+/// column 0, multiplied into every row of the 32x32 V page before the column
+/// fold, exactly as `attn.rs` writes it.
+const REDUCE_SUM_COL_NARROW: &str = "\
+grid 1,1
+%px = param f32 1024
+%ps = param f32 1024
+%pp = param f32 1024
+%out = param f32 1024
+%bx = buffer f32 32,32
+%bs = buffer f32 32,32
+%bp = buffer f32 32,32
+%bo = buffer f32 32,32
+copy 32,32 %bx [0] = %px [0]
+copy 32,32 %bs [0] = %ps [0]
+copy 32,32 %bp [0] = %pp [0]
+%acc = acc f32 1,32
+%zero = const f32 0
+store 32,32 %acc = %zero
+load 32,32 %x = %bx [0]
+load 32,32 %s = %bs [0]
+load 32,1 %p = %bp [0]
+%pv = mul %x %p
+sum %acc %pv %s
+store 32,32 %bo [0] = %acc
+copy 32,32 %out [0] = %bo [0]
+";
+
+#[test]
+fn sum_col_of_a_nonuniform_page_runs_on_the_simulator() {
+    let count = 1024usize;
+    // Integers: exact through TF32 and the fold.
+    let x: Vec<f32> = (0..count).map(|i| ((i % 7) as f32) - 3.0).collect();
+    let x_bytes: Vec<u8> = x.iter().flat_map(|v| v.to_le_bytes()).collect();
+    let ones = vec![1f32; count];
+    let ones_bytes: Vec<u8> = ones.iter().flat_map(|v| v.to_le_bytes()).collect();
+    let read = |out: Vec<u8>| -> Vec<f32> {
+        out.chunks_exact(4)
+            .map(|c| f32::from_le_bytes(c.try_into().unwrap()))
+            .collect()
+    };
+
+    // A computed operand (`%sq = mul %x %x`).
+    let out = read(run_kernel_tensors(
+        REDUCE_SUM_COL_COMPUTED,
+        &[&x_bytes, &ones_bytes],
+        4096,
+    ));
+    for column in 0..32 {
+        let want: f32 = (0..32)
+            .map(|row| x[tile_index(row, column)] * x[tile_index(row, column)])
+            .sum();
+        assert_eq!(
+            out[tile_index(0, column)],
+            want,
+            "computed sum col, column {column}"
+        );
+    }
+    for row in 1..32 {
+        for column in 0..32 {
+            assert_eq!(
+                out[tile_index(row, column)],
+                0.0,
+                "computed sum col: ({row}, {column}) is not zero"
+            );
+        }
+    }
+
+    // A seeded accumulator: attention's per-block read-back.
+    let mut seed = vec![0f32; count];
+    for column in 0..32 {
+        seed[tile_index(0, column)] = column as f32 - 16.0;
+    }
+    let seed_bytes: Vec<u8> = seed.iter().flat_map(|v| v.to_le_bytes()).collect();
+    let out = read(run_kernel_tensors(
+        REDUCE_SUM_COL_SEEDED,
+        &[&x_bytes, &ones_bytes, &seed_bytes],
+        4096,
+    ));
+    for column in 0..32 {
+        let folded: f32 = (0..32).map(|row| x[tile_index(row, column)]).sum();
+        assert_eq!(
+            out[tile_index(0, column)],
+            fold_seed(&seed, column) + folded,
+            "seeded sum col, column {column}"
+        );
+    }
+
+    // The narrow probability column, broadcast per row before the fold.
+    let mut p = vec![0f32; count];
+    for row in 0..32 {
+        p[tile_index(row, 0)] = (row as f32) * 0.25 - 3.0;
+    }
+    let p_bytes: Vec<u8> = p.iter().flat_map(|v| v.to_le_bytes()).collect();
+    let out = read(run_kernel_tensors(
+        REDUCE_SUM_COL_NARROW,
+        &[&x_bytes, &ones_bytes, &p_bytes],
+        4096,
+    ));
+    for column in 0..32 {
+        let want: f32 = (0..32)
+            .map(|row| x[tile_index(row, column)] * p[tile_index(row, 0)])
+            .sum();
+        assert_eq!(
+            out[tile_index(0, column)],
+            want,
+            "narrow-broadcast sum col, column {column}"
+        );
+    }
+}
+
+/// The seed page's row-0 datum, which is what a seeded `1,32` fold carries.
+fn fold_seed(seed: &[f32], column: usize) -> f32 {
+    seed[tile_index(0, column)]
 }
 
 #[test]
@@ -9947,3 +10313,4 @@ fn a_banded_multicast_matmul_is_the_same_product() {
         }
     }
 }
+

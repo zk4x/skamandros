@@ -2664,6 +2664,49 @@ impl Device {
                             );
                         }
                     }
+                    // Every word the roles read, as they read it: the live CB
+                    // interface (eight words an entry) and the descriptor block
+                    // B installs it from, plus the Sync-Unit semaphores the
+                    // seams wait on. A seam waiting for a token that was never
+                    // posted shows here as a zero counter.
+                    if iface != 0 {
+                        let mut raw = Vec::new();
+                        for k in 0..64u64 {
+                            raw.push(self.read32(u64::from(iface) + 4 * k)?);
+                        }
+                        eprintln!("  iface {iface:#x} words 0..64: {raw:#010x?}");
+                        // The pristine copy the firmware installs that table
+                        // from; if this is right and `iface` is not, the copy
+                        // is where to look.
+                        let pristine = u64::from(iface)
+                            + u64::from(crate::riscv::cb::COUNT * crate::riscv::cb::STRIDE);
+                        let mut raw = Vec::new();
+                        for k in 0..64u64 {
+                            raw.push(self.read32(pristine + 4 * k)?);
+                        }
+                        eprintln!("  pristine {pristine:#x} words 0..64: {raw:#010x?}");
+                    }
+                    {
+                        let mut desc = Vec::new();
+                        for k in 0..16u32 {
+                            desc.push(self.read32(mb.dump_offset(0, k))?);
+                        }
+                        eprintln!("  desc words 0..16: {desc:#010x?}");
+                    }
+                    {
+                        let sem_base = match <tt_isa::arch::blackhole::Blackhole as tt_isa::arch::Arch>::SPECIALS {
+                            tt_isa::arch::Specials::Blackhole(s) => s.semaphore_access,
+                            tt_isa::arch::Specials::Quasar => 0,
+                        };
+                        let mut sems = Vec::new();
+                        for k in 0..8u64 {
+                            if sem_base == 0 {
+                                break;
+                            }
+                            sems.push(self.read32(sem_base + 4 * k).unwrap_or(0xdead_beef));
+                        }
+                        eprintln!("  semaphores 0..8 at {sem_base:#x}: {sems:#010x?}");
+                    }
                 }
                 return Err(ttStatus::TT_ERROR_FIRMWARE_TIMEOUT);
             }
@@ -3291,7 +3334,12 @@ pub const PROGRAM_AREA: u64 = l1::KERNEL_CONFIG.base;
 
 /// Bytes reserved for one mover's argument array (the reader's, and the
 /// writer's), above the programs in the kernel config block.
-pub const ARGS_BLOCK: u32 = 0x400;
+///
+/// Sized for the widest launch the model builds: the 24-head `stitch` takes 25
+/// tensor parameters, and a parameter is `INTERLEAVED_WORDS = 18` words plus
+/// the 8 head words (458 words = 1832 bytes). The old 1 KiB block topped out at
+/// 14 parameters (`runtime::launch_steps`'s `TT_ERROR_PROGRAM_AREA_SIZE`).
+pub const ARGS_BLOCK: u32 = 0x1000;
 
 /// Bytes reserved above the argument arrays for the fan-out lists; they grow up
 /// from `program_end - GROUPS_BYTES`.

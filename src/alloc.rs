@@ -921,7 +921,16 @@ fn dst_segments(m: &MachineKernel) -> (BTreeMap<usize, (Dst, usize, usize)>, Vec
         segment
     };
     for (at, (_, op)) in m.ops.iter().enumerate() {
-        let in_place = matches!(op, MirOp::Mvmul { .. });
+        // A reduction's pool reads the `Dst` it writes: `GAPOOL`/`GMPOOL` fold
+        // the `Src` operands into the accumulator already there (`mvmul` with
+        // the destination as its addend, `ttsim/src/tensix.cpp`'s
+        // `tensix_matmul_op`), exactly as `MVMUL` does. Treating the write as
+        // fresh would open a new segment, so the fold would land on another
+        // physical register than the accumulator it was seeded or loaded into.
+        let in_place = matches!(
+            op,
+            MirOp::Mvmul { .. } | MirOp::Gapool { .. } | MirOp::Gmpool { .. }
+        );
         let mut at_refs = Vec::new();
         for (reg, write) in dst_touches(op) {
             let segment = if !write {
