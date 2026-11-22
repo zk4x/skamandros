@@ -9105,10 +9105,10 @@ copy 32,32 %pout [0] = %bo [0]
 fn a_fused_matmul_transpose_runs_on_the_simulator() {
     const QK_FUSED: &str = "\
 grid 1,1
-%pq = param f32 1024
+%pq = param tf32 1024
 %pk = param f32 1024
 %pout = param f32 1024
-%bq = buffer f32 32,32
+%bq = buffer tf32 32,32
 %bk = buffer f32 32,32
 %bo = buffer f32 32,32
 %acc = acc f32 32,32
@@ -9118,8 +9118,9 @@ copy 32,32 %bk [0] = %pk [0]
 load 32,32 %q = %bq [0]
 load 32,32 %k = %bk [0]
 %kt = transpose %k
+%t = cast %kt to tf32
 store 32,32 %acc = %zero
-matmul %acc %q %kt
+matmul %acc %q %t
 store 32,32 %bo [0] = %acc
 copy 32,32 %pout [0] = %bo [0]
 ";

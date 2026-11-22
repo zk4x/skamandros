@@ -17,25 +17,51 @@
 //! (whose `f32` arm is still `TT_TODO_TRANSPOSE`).
 //!
 //! The rewrite is exact: it fires only when the transpose's value is read by
-//! exactly one matmul occurrence (`matmul %acc %t %t` counts two and is left
-//! alone), and then renames `b` to the transpose's source and sets
-//! `b_transpose`. The page the matmul already needed is the one the unpacker
-//! reads; the page the transpose's result would have been staged in is never
-//! minted, because this pass runs before the lowering that would mint it.
+//! exactly one op — the matmul itself, or the `cast` that feeds it — and then
+//! renames `b` to the transpose's source (or points the cast that is `b` at it)
+//! and sets `b_transpose`. The page the matmul already needed is the one the
+//! unpacker reads; the page the transpose's result would have been staged in is
+//! never minted, because this pass runs before the lowering that would mint it.
+//!
+//! A matmul operand must be `tf32` or `bf16` (`Kernel::check`'s matmul rule),
+//! and a `transpose` refuses `tf32` (it is a lane/`Dst` value), so the 32-bit
+//! spelling of `q @ kᵀ` is `%kt = transpose %k` on the `f32` page followed by
+//! `%t = cast %kt to tf32`. The transpose therefore sits *behind* an alias, and
+//! this pass follows it: it drops the transpose, points the cast at the
+//! transpose's source, and sets `b_transpose` on the matmul. The cast stays the
+//! matmul's operand, so its declared `tf32` type is unchanged. That cast is a
+//! type-level alias (`ir::tf32_cast_is_alias`, `lower::owner` follows it): it
+//! emits no instruction, and the value is the `f32` page whose bits the
+//! unpacker truncates to ten mantissa bits on the `Src` path. Dropping it would
+//! keep the same bits but type the matmul's operand `f32`, which the verifier
+//! refuses and the encoder has no `Src` format for, so the fused operand keeps
+//! the cast and the truncation it stands for.
 //!
 //! Precision: the `Src` path converts an `f32` operand to tf32
 //! (`encode::src_unpack_config`, tt-metal's unpack format conversion), with or
-//! without the transpose. So an `f32` fused product is computed from tf32
-//! operands — exactly what tt-metal's own fp32 GEMMs read — and a `bf16`
-//! operand is transposed bit-exactly.
+//! without the transpose. The transpose itself is a permutation — the
+//! unpacker's within-face transposition and face swap (`llk_unpack_AB_matmul.h`)
+//! — and the tf32 truncation is elementwise, so truncating the permuted words
+//! is the same as permuting the truncated ones. A `bf16` operand is transposed
+//! bit-exactly.
+//!
+//! The rewrite fires only when the operand value (the cast, when present) and
+//! the transpose both have exactly one reader: a second use of either is left
+//! alone (`matmul %acc %t %t` counts two).
 
 use std::collections::{BTreeMap, BTreeSet};
 
 use crate::ir::{self, Kernel, Op, OpId};
 use crate::status::ttStatus;
 
-/// Rewrite every `matmul` whose `b` is a single-use `transpose` into a
-/// `matmulT` naming the transpose's source, dropping the `transpose`.
+/// Rewrite every `matmul` whose `b` is a single-use `transpose` — or the
+/// single-use `tf32` alias of one — into a `matmulT` naming the transpose's
+/// source, dropping the `transpose`.
+///
+/// The alias form keeps its `cast`: the matmul's operands must parse as `tf32`
+/// or `bf16`, so the operand value is retargeted at the transpose's source
+/// rather than removed. That cast emits no instruction (`tf32` is a type-level
+/// alias), so the `matmulT` reads the source page's own bits.
 ///
 /// The pass runs on the virtual kernel, before the movers and before the
 /// lowering stages a computed operand: a fused operand must not have a staging
@@ -49,10 +75,14 @@ pub fn fuse_matmul_transpose(k: &Kernel) -> Result<Kernel, ttStatus> {
             *uses.entry(value).or_insert(0) += 1;
         }
     }
-    // The matmul to rewrite, and the values to drop: one entry per transpose
-    // that is read by exactly one op, a matmul, as its second operand.
-    let mut fused: BTreeMap<OpId, (OpId, OpId)> = BTreeMap::new();
+    // The matmul to rewrite and the operand it should name: a direct transpose
+    // renames `b` to the transpose's source, while a transpose behind a `tf32`
+    // alias keeps the cast as `b` (retargeted at the source) so the matmul's
+    // operand stays typed `tf32`. One entry per transposed occurrence; `drop`
+    // is the transposes that no longer have a reader.
+    let mut fused: BTreeMap<OpId, OpId> = BTreeMap::new();
     let mut drop: BTreeSet<OpId> = BTreeSet::new();
+    let mut retarget: BTreeMap<OpId, OpId> = BTreeMap::new();
     for (id, op) in k.ops() {
         let Op::Matmul {
             b,
@@ -62,16 +92,36 @@ pub fn fuse_matmul_transpose(k: &Kernel) -> Result<Kernel, ttStatus> {
         else {
             continue;
         };
-        let Op::Transpose { src } = *k.at(b) else {
-            continue;
-        };
-        // The one occurrence must be this matmul's `b`; a second reader (the
-        // same op reading `%t` twice included) leaves the transpose alone.
-        if uses.get(&b).copied() != Some(1) {
+        // `b = transpose %x`: the matmul names `%x` itself.
+        if let Op::Transpose { src } = *k.at(b) {
+            // The one occurrence must be this matmul's `b`; a second reader (the
+            // same op reading `%t` twice included) leaves the transpose alone.
+            if uses.get(&b).copied() != Some(1) {
+                continue;
+            }
+            fused.insert(id, src);
+            drop.insert(b);
             continue;
         }
-        fused.insert(id, (b, src));
-        drop.insert(b);
+        // `b = cast (transpose %x) to tf32`: the cast is a type-level alias, so
+        // the transposed value is the source's page. The cast stays `b` — the
+        // matmul's operand must parse as `tf32` — and is pointed at `%x`.
+        let Op::Cast { src: t, dtype } = *k.at(b) else {
+            continue;
+        };
+        if !ir::tf32_cast_is_alias(k.info(t).dtype, dtype) {
+            continue;
+        }
+        let Op::Transpose { src } = *k.at(t) else {
+            continue;
+        };
+        // Both the operand and the transpose must have this one reader each.
+        if uses.get(&b).copied() != Some(1) || uses.get(&t).copied() != Some(1) {
+            continue;
+        }
+        fused.insert(id, b);
+        drop.insert(t);
+        retarget.insert(b, src);
     }
     if fused.is_empty() {
         return Ok(k.clone());
@@ -80,18 +130,31 @@ pub fn fuse_matmul_transpose(k: &Kernel) -> Result<Kernel, ttStatus> {
     let mut map: BTreeMap<OpId, OpId> = BTreeMap::new();
     for (id, op) in k.ops() {
         if drop.contains(&id) {
-            // Its only reader is the matmul rewritten below, which now names
-            // the transpose's source directly.
+            // Its only reader is the cast or the matmul rewritten below, which
+            // now names the transpose's source directly.
             continue;
         }
         let mut op = op.clone();
-        if let Some((_, src)) = fused.get(&id) {
-            let Op::Matmul { b, b_transpose, .. } = &mut op else {
+        if let Some(src) = retarget.get(&id) {
+            let Op::Cast { src: at, .. } = &mut op else {
+                return Err(crate::status::internal_bug(
+                    "fuse_matmul_transpose: a retargeted value is not a cast",
+                ));
+            };
+            *at = *src;
+        }
+        if let Some(b) = fused.get(&id) {
+            let Op::Matmul {
+                b: named,
+                b_transpose,
+                ..
+            } = &mut op
+            else {
                 return Err(crate::status::internal_bug(
                     "fuse_matmul_transpose: a rewritten value is not a matmul",
                 ));
             };
-            *b = *src;
+            *named = *b;
             *b_transpose = true;
         }
         ir::renumber(&mut op, &map)?;
