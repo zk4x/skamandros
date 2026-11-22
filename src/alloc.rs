@@ -8,8 +8,11 @@
 //! no reuse at all: correctness first, and the ids are only names. This module
 //! is the pass that keeps a whole chain of row bodies in lane registers
 //! ([`fuse_bodies`]), decides which of the remaining names may share a physical
-//! `Dst` or lane register, by liveness over the one machine order, and places
-//! the circular buffers in L1.
+//! `Dst` or lane register, by liveness over the lowering's order (a section's
+//! write before its reads, not the role-grouped order `fuse` makes later), and
+//! places the circular buffers in L1. `reg_sync` runs after this pass so the
+//! hand-offs are derived from the physical `Dst` slots, which is what paces
+//! every reuse the liveness allowed.
 //!
 //! Nothing here runs in the virtual IR: the SSA program has no allocation at
 //! all.
@@ -780,45 +783,29 @@ fn loop_spans(m: &MachineKernel) -> Result<Vec<(usize, usize)>, ttStatus> {
 
 /// Assign the physical `Dst` registers, rewriting every op that names one.
 ///
-/// A linear scan over the order: a register is free from the op after its last
-/// touch, and the scan hands it to the next live range. The slab is rebuilt so
-/// that its ids *are* the physical registers; `alloc` is the only step that
-/// makes a `Dst` id mean a hardware register.
+/// The lowering names one `Dst` per IR value, but an accumulator names one
+/// register for its whole life and is written again for every section. Its
+/// range therefore ends at the last *read* before the next write, not at the
+/// last touch: between two sections the register is dead and another section
+/// may use it. Each such definition is a segment, and the linear scan hands a
+/// physical register to the next segment whose predecessor it has outlived.
+/// `reg_sync` then derives the hand-offs from the physical registers, so every
+/// reuse the segments allowed is paced by a seam.
+///
+/// The slab is rebuilt so that its ids *are* the physical registers; `alloc` is
+/// the only step that makes a `Dst` id mean a hardware register.
 fn alloc_dsts(m: &mut MachineKernel) -> Result<(), ttStatus> {
-    let mut live = ranges(m, dst_touches);
-    // An unpacker's target is refilled by the next iteration as soon as the
-    // math has *read* it (`reg_sync`'s pacing seam), so the slot must not be
-    // shared with a later value of the same body: the math may still write it
-    // as scratch after its last read, and that write would land on the next
-    // iteration's tile.
+    let (mut segments, refs) = dst_segments(m);
+    // A value that stays live across a loop's back edge is live on every trip,
+    // not just the one body the linear order can see: the back edge re-executes
+    // the read after the body's later writes have taken any register whose range
+    // the linear scan thought had ended. Extend every such range to the loop's
+    // end (and, through the outer spans, to the end of any enclosing loop). A
+    // value defined inside the loop is redefined on each trip and is not
+    // extended.
     let spans = loop_spans(m)?;
-    for (at, (role, op)) in m.ops.iter().enumerate() {
-        let MirOp::Setdst { reg } = *op else {
-            continue;
-        };
-        if *role != Core::Unpack {
-            continue;
-        }
-        let Some((_, end)) = spans
-            .iter()
-            .filter(|(start, end)| *start < at && at < *end)
-            .max_by_key(|(start, _)| *start)
-        else {
-            continue;
-        };
-        if let Some((_, last)) = live.get_mut(&reg) {
-            *last = (*last).max(*end);
-        }
-    }
-    // A value defined before a loop and read in its body is live on every
-    // trip, not just the one body the linear order can see: the back edge
-    // re-executes the read after the body's later writes have taken any
-    // register whose range the linear scan thought had ended. Extend every
-    // such range to the loop's end (and, through the outer spans, to the end
-    // of any enclosing loop). A value defined inside the loop is redefined on
-    // each trip and is not extended.
     for (start, end) in &spans {
-        for (first, last) in live.values_mut() {
+        for (_, first, last) in segments.values_mut() {
             if *first < *start && *start <= *last && *last < *end {
                 *last = *end;
             }
@@ -826,14 +813,14 @@ fn alloc_dsts(m: &mut MachineKernel) -> Result<(), ttStatus> {
     }
     let slots = m.dst_slots() as usize;
     // The order of first use, so the scan is deterministic.
-    let mut order: Vec<(Dst, (usize, usize))> = live.into_iter().collect();
-    order.sort_by_key(|(_, (first, last))| (*first, *last));
+    let mut order: Vec<(usize, (Dst, usize, usize))> = segments.iter().map(|(s, r)| (*s, *r)).collect();
+    order.sort_by_key(|(_, (_, first, last))| (*first, *last));
 
-    let mut rename: BTreeMap<Dst, Dst> = BTreeMap::new();
+    let mut slot_of: BTreeMap<usize, Dst> = BTreeMap::new();
     // Each physical register's end of life, by physical id.
     let mut ends: Vec<Option<usize>> = vec![None; slots];
     let all = order.clone();
-    for (id, (first, last)) in order {
+    for (segment, (id, first, last)) in order {
         let free = ends
             .iter()
             .position(|end| end.map(|end| end < first).unwrap_or(true));
@@ -844,22 +831,33 @@ fn alloc_dsts(m: &mut MachineKernel) -> Result<(), ttStatus> {
             return Err(ttStatus::TT_ERROR_DST_SLOTS_EXHAUSTED);
         };
         ends[slot] = Some(last);
-        rename.insert(id, Dst(slot as u16));
+        slot_of.insert(segment, Dst(slot as u16));
     }
 
-    for (_, op) in m.ops.iter_mut() {
+    // Rewriting needs the segment a *read* sees, which is the segment its most
+    // recent write opened: `refs` records exactly that.
+    let infos_src: BTreeMap<Dst, DstInfo> = m.dsts.iter().map(|(id, info)| (id, *info)).collect();
+    for (at, (_, op)) in m.ops.iter_mut().enumerate() {
+        let mut rename: BTreeMap<Dst, Dst> = BTreeMap::new();
+        for (orig, segment) in &refs[at] {
+            let to = slot_of
+                .get(segment)
+                .copied()
+                .ok_or_else(|| crate::status::internal_bug("alloc: a `Dst` has no segment"))?;
+            rename.insert(*orig, to);
+        }
         rewrite_dsts(op, &rename);
     }
     // The slab becomes the physical registers: one entry per physical id, in
     // id order, with the dtype and shape of the first value that used it.
     let mut infos: Vec<Option<DstInfo>> = vec![None; slots];
-    for (from, info) in m.dsts.iter() {
-        let Some(to) = rename.get(&from).copied() else {
+    for (segment, (orig, _, _)) in &segments {
+        let Some(to) = slot_of.get(segment).copied() else {
             continue;
         };
         let slot = usize::from(to);
         if infos.get(slot).map(|i| i.is_none()).unwrap_or(false) {
-            infos[slot] = Some(*info);
+            infos[slot] = infos_src.get(orig).copied();
         }
     }
     let mut fresh = crate::slab::Slab::<Dst, DstInfo>::new();
@@ -867,10 +865,93 @@ fn alloc_dsts(m: &mut MachineKernel) -> Result<(), ttStatus> {
         fresh.push(info);
     }
     m.dsts = fresh;
-    // The sections named virtual `Dst` ids; the physical slab is a different
-    // space, and the hand-offs they described were derived before allocation.
-    m.sections.clear();
+    // The sections named virtual `Dst` ids; `reg_sync` reads them after this
+    // pass, so the ids it sees must be the physical ones. A register with more
+    // than one segment contributes every slot it was given.
+    for group in &mut m.sections {
+        let mut mapped = Vec::with_capacity(group.len());
+        for reg in group.iter() {
+            let mut found = false;
+            for (segment, (orig, _, _)) in &segments {
+                if orig != reg {
+                    continue;
+                }
+                found = true;
+                let to = slot_of.get(segment).copied().ok_or_else(|| {
+                    crate::status::internal_bug("alloc: a section names an unallocated `Dst`")
+                })?;
+                if !mapped.contains(&to) {
+                    mapped.push(to);
+                }
+            }
+            if !found {
+                return Err(crate::status::internal_bug(
+                    "alloc: a section names a `Dst` with no segment",
+                ));
+            }
+        }
+        *group = mapped;
+    }
     Ok(())
+}
+
+/// Split every `Dst`'s touches into definitions: a write after any read opens a
+/// new segment, a run of writes with no read between them stays one. An
+/// in-place op (`MVMUL` accumulates into its register) reads and writes the
+/// same segment, or the accumulation would be renamed away.
+///
+/// Returns the segment ranges, and for every op the segment each `Dst` it names
+/// belongs to, in the order the ops name them.
+fn dst_segments(m: &MachineKernel) -> (BTreeMap<usize, (Dst, usize, usize)>, Vec<Vec<(Dst, usize)>>) {
+    let mut segments: BTreeMap<usize, (Dst, usize, usize)> = BTreeMap::new();
+    let mut current: BTreeMap<Dst, usize> = BTreeMap::new();
+    let mut read_since_write: BTreeSet<Dst> = BTreeSet::new();
+    let mut next = 0usize;
+    let mut refs: Vec<Vec<(Dst, usize)>> = Vec::with_capacity(m.ops.len());
+    let open = |segments: &mut BTreeMap<usize, (Dst, usize, usize)>,
+                current: &mut BTreeMap<Dst, usize>,
+                next: &mut usize,
+                reg: Dst,
+                at: usize|
+     -> usize {
+        let segment = *next;
+        *next += 1;
+        segments.insert(segment, (reg, at, at));
+        current.insert(reg, segment);
+        segment
+    };
+    for (at, (_, op)) in m.ops.iter().enumerate() {
+        let in_place = matches!(op, MirOp::Mvmul { .. });
+        let mut at_refs = Vec::new();
+        for (reg, write) in dst_touches(op) {
+            let segment = if !write {
+                match current.get(&reg).copied() {
+                    Some(segment) => segment,
+                    None => open(&mut segments, &mut current, &mut next, reg, at),
+                }
+            } else {
+                match current.get(&reg).copied() {
+                    Some(segment)
+                        if in_place || !read_since_write.contains(&reg) =>
+                    {
+                        segment
+                    }
+                    _ => open(&mut segments, &mut current, &mut next, reg, at),
+                }
+            };
+            if let Some((_, _, last)) = segments.get_mut(&segment) {
+                *last = at;
+            }
+            if write {
+                read_since_write.remove(&reg);
+            } else {
+                read_since_write.insert(reg);
+            }
+            at_refs.push((reg, segment));
+        }
+        refs.push(at_refs);
+    }
+    (segments, refs)
 }
 
 /// Assign the physical lane registers, rewriting every op that names one.
@@ -990,8 +1071,13 @@ pub fn plan_cbs(m: &mut MachineKernel, data_base: u32) -> Result<(), ttStatus> {
     let table = crate::riscv::cb::COUNT
         .checked_mul(crate::riscv::cb::STRIDE)
         .ok_or(ttStatus::TT_ERROR_L1_OVERFLOW)?;
+    // The live table the roles advance, then the pristine copy the firmware
+    // installs it from at every launch (`crate::runtime::iface_pristine`). The
+    // two are adjacent because B's dump block is too small for a table of up to
+    // 32 CBs, so the launch message names the copy instead of carrying it.
     let end = iface
         .checked_add(table)
+        .and_then(|end| end.checked_add(table))
         .ok_or(ttStatus::TT_ERROR_L1_OVERFLOW)?;
     if u64::from(end) > tt_isa::arch::blackhole::l1::DATA.end {
         let _ = (iface, end);

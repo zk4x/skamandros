@@ -94,13 +94,15 @@ pub const DISPATCHER: u32 = 8;
 /// How many argument blocks the module has: the reader's, plus the writer's
 /// when it has one.
 pub const BLOCKS: u32 = 9;
+/// L1 address of the pristine CB interface table this worker installs its live
+/// table from. The table cannot ride in the dump block: sixteen CBs fit there,
+/// and Blackhole has 32 (tt-metal's `NUM_CIRCULAR_BUFFERS`).
+pub const IFACE_ADDR: u32 = 10;
 
 // --- the regions of the same block ------------------------------------------
 
-/// The CB interface template each worker copies into its own interface.
-pub const IFACE_AT: u32 = 16;
-/// Words the template may hold: sixteen CBs of eight words.
-pub const IFACE_CAPACITY: u32 = 128;
+/// Words the interface table may hold: every CB of eight words.
+pub const IFACE_CAPACITY: u32 = 32 * 8;
 /// The patched argument block the fan-out writes from, one block at a time.
 pub const SCRATCH_AT: u32 = 144;
 /// Words an argument block may hold (the host refuses the dispatcher path for a
@@ -134,17 +136,18 @@ fn endpoint(packed: u32) -> (u8, u8) {
     (packed as u8, (packed >> 8) as u8)
 }
 
-/// Install this tile's CB interface from the template the host staged, so a
-/// launch does not carry the table. tt-metal's BRISC does the same from the
-/// launch message before it releases the TRISCs
-/// (`setup_local_cb_read_write_interfaces`); the values are the host's
+/// Install this tile's live CB interface from the pristine copy the host staged
+/// at the address the descriptor names, so a launch does not carry the table.
+/// tt-metal's BRISC does the same from the launch message before it releases the
+/// TRISCs (`setup_local_cb_read_write_interfaces`); the values are the host's
 /// (`riscv::cb::interface`) and are identical for every tile.
 pub fn install_iface(mb: Mailbox) {
     let words = get(mb, IFACE_WORDS);
     if words == 0 {
         return;
     }
-    if words > IFACE_CAPACITY {
+    let pristine = get(mb, IFACE_ADDR);
+    if words > IFACE_CAPACITY || pristine == 0 {
         fail_in(mb, panic_code::EXPLICIT);
     }
     // The arguments' third word is the address the compiler gave the CB
@@ -154,9 +157,10 @@ pub fn install_iface(mb: Mailbox) {
     let base = unsafe { l1_read32(mb.args()) };
     let interface = unsafe { l1_read32(u64::from(base) + 8) };
     for k in 0..words {
-        let value = get(mb, IFACE_AT + k);
-        // SAFETY: inside the tile's L1 -- the interface the compiler emitted
-        // there, whose width the host staged as `words`.
+        // SAFETY: the pristine table is the region the allocator reserved after
+        // the live one (`src/alloc.rs`, `plan_cbs`), and the live table is the
+        // interface the compiler emitted; both are inside this tile's L1.
+        let value = unsafe { l1_read32(u64::from(pristine) + 4 * u64::from(k)) };
         unsafe { l1_write32(u64::from(interface) + 4 * u64::from(k), value) };
     }
     publish();

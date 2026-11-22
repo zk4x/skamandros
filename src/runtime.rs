@@ -419,14 +419,24 @@ const DESC_DISPATCHER: u32 = 8;
 /// How many argument blocks the module has: the reader's, plus the writer's
 /// when it has one.
 const DESC_BLOCKS: u32 = 9;
-/// Words in the descriptor itself, before the interface template.
+/// L1 address of the pristine CB interface table the firmware installs this
+/// tile's live table from ([`iface_pristine`]). The dump block cannot hold a
+/// table of up to 32 CBs, so the message names it instead of carrying it.
+const DESC_IFACE_ADDR: u32 = 10;
+/// Words in the descriptor itself.
 const DESC_FIELDS: u32 = 16;
-/// The CB interface template's first word in the same block.
-const DESC_IFACE_AT: u32 = 16;
-/// Words the template may hold (sixteen CBs of eight words).
-const DESC_IFACE_CAPACITY: u32 = 128;
 /// Words an argument block may hold for the dispatcher path.
 const DESC_SCRATCH_CAPACITY: u32 = 64;
+
+/// The live CB interface table's bytes ([`crate::riscv::cb`]).
+const IFACE_TABLE_BYTES: u32 = crate::riscv::cb::COUNT * crate::riscv::cb::STRIDE;
+
+/// The pristine CB interface table: the copy the allocator reserves immediately
+/// after the live one (`src/alloc.rs`, `plan_cbs`), so a launch installs the
+/// table from L1 instead of through B's dump block.
+fn iface_pristine(module: &Module) -> u32 {
+    module.iface + IFACE_TABLE_BYTES
+}
 
 /// Word `k` of RISCV B's descriptor, in its mailbox's dump block.
 fn descriptor_at(k: u32) -> u64 {
@@ -905,7 +915,7 @@ fn launch_steps(
     // parameters and the resolved grid are all the same.
     let fingerprint = module.hash.rotate_left(17) ^ (u64::from(grid[1]) << 32) ^ u64::from(grid[0]);
     let dispatchable =
-        interface.len() as u32 <= DESC_IFACE_CAPACITY && args_words as u32 <= DESC_SCRATCH_CAPACITY;
+        interface.len() as u32 <= IFACE_TABLE_BYTES / 4 && args_words as u32 <= DESC_SCRATCH_CAPACITY;
     // A launch of a module this device has already staged on every tile runs
     // from the dispatcher: the host writes one generation and waits for one
     // `ACK` (`firmware/src/dispatch.rs`). `SKAM_NO_DISPATCH` keeps every launch
@@ -954,10 +964,9 @@ fn launch_steps(
         }
 
         // The descriptor: the tiles this one fans out to, the width of the
-        // argument blocks, the setup program, and the CB interface template it
-        // installs from its own L1. It lives in B's dump block, which its
-        // executor never writes (`firmware/src/dispatch.rs` has the same field
-        // numbers).
+        // argument blocks, the setup program, and the address of the pristine
+        // CB interface table. It lives in B's dump block, which its executor
+        // never writes (`firmware/src/dispatch.rs` has the same field numbers).
         let (list_slot, parent) = plan[index];
         let list = if list_slot == usize::MAX {
             None
@@ -982,6 +991,7 @@ fn launch_steps(
         desc[DESC_ARGS_WORDS as usize] = args_words as u32;
         desc[DESC_WRITER_OFFSET as usize] = crate::device::ARGS_BLOCK;
         desc[DESC_IFACE_WORDS as usize] = interface.len() as u32;
+        desc[DESC_IFACE_ADDR as usize] = iface_pristine(module);
         desc[DESC_SETUP_ADDR as usize] = setup.0;
         desc[DESC_SETUP_WORDS as usize] = setup.1;
         desc[DESC_BLOCKS as usize] = 1 + u32::from(!module.writer.is_empty());
@@ -990,7 +1000,10 @@ fn launch_steps(
         // increments its parent's completion counter.
         desc[DESC_DISPATCHER as usize] = parent;
         device.stage_words(descriptor_at(0), &desc)?;
-        device.stage_words(descriptor_at(DESC_IFACE_AT), interface)?;
+        // The pristine interface table, at the address the descriptor names.
+        // The roles advance the live table's pointers, so every launch installs
+        // that table from this copy (`firmware/src/dispatch.rs`).
+        device.stage_words(u64::from(iface_pristine(module)), interface)?;
         // The multicast sites' kernel semaphores: every tile starts with the
         // credit and data words at zero and the four-byte semaphore at one.
         // They return to that state after a launch that ran to completion (the
