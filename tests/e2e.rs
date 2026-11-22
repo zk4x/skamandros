@@ -783,6 +783,168 @@ fn a_direct_parameter_kernel_runs_on_the_simulator() {
     );
 }
 
+/// A striped parameter's page is addressed by its page id, not by a byte
+/// offset that has already crossed 2^31.
+///
+/// The weight is 524_304 bf16 pages of 4 KiB (the allocator's page for every
+/// dtype, as zyx hands a tensor over): 2 GiB + 64 KiB. Tile `T = 2 * P + 1`
+/// names page `P` — one past the weight — plus the page's second bf16 tile
+/// (2048 bytes in), so its byte offset is `T * 2048 = 2^31 + 67_584`. Page `P`
+/// is past the weight's end, where the tensor allocated right after the weight
+/// starts on every channel; the second tile of that page is that tensor's page
+/// 0 second half, which the test uploads as ones.
+///
+/// This is the shape of the lm head's failure: a bf16 tile in a 4 KiB page, at
+/// a byte offset above 2 GiB. The read has to divide the tile index by the two
+/// bf16 tiles in a page, take the channel from the page id, multiply the page's
+/// stripe by the page size, and add the 2048-byte half-page offset — all before
+/// any product reaches 2^31. Only the weight's cursors are allocated; nothing
+/// is uploaded into it, so this runs on the simulator in one launch.
+#[test]
+fn a_striped_page_past_two_gibibytes_is_addressed_by_its_page_index() {
+    // `P` is the weight's page count, a multiple of the eight Blackhole
+    // channels so the page starts a fresh channel stripe and lands exactly on
+    // the next tensor's base. (It is also a multiple of six, the Whitehole
+    // channel count.)
+    const P: usize = 524_304;
+    const PAGE: usize = 4096;
+    // The bf16 tile `T`: page `P`, second half.
+    const T: usize = 2 * P + 1;
+    const PROGRAM: &str = "\
+grid 1,1
+%i = param i32 0
+%pa = param bf16 1024
+%pb = param bf16 1073774592
+%out = param f32 1024
+%ba = buffer bf16 32,32
+%bb = buffer bf16 32,32
+%bo = buffer f32 32,32
+copy 32,32 %ba [0] = %pa [0]
+copy 32,32 %bb [0] = %pb [%i]
+%m = acc f32 32,32
+%zero = const f32 0
+store 32,32 %m = %zero
+load 32,32 %a = %ba [0]
+load 32,32 %b = %bb [0]
+matmul %m %a %b
+store 32,32 %bo [0] = %m
+copy 32,32 %out [0] = %bo [0]
+";
+    let _device = device();
+    let lib = library();
+    let compile: Symbol<Compile> = unsafe { lib.get(b"ttCompile\0") }.expect("ttCompile");
+    let unload: Symbol<ModuleUnload> =
+        unsafe { lib.get(b"ttModuleUnload\0") }.expect("ttModuleUnload");
+    let free: Symbol<Free> = unsafe { lib.get(b"ttFree\0") }.expect("ttFree");
+    let init: Symbol<Init> = unsafe { lib.get(b"ttInit\0") }.expect("ttInit");
+    let alloc: Symbol<MemAlloc> = unsafe { lib.get(b"ttMemAlloc\0") }.expect("ttMemAlloc");
+    let h2d: Symbol<MemcpyH2D> = unsafe { lib.get(b"ttMemcpyH2D\0") }.expect("ttMemcpyH2D");
+    let d2h: Symbol<MemcpyD2H> = unsafe { lib.get(b"ttMemcpyD2H\0") }.expect("ttMemcpyD2H");
+    let launch: Symbol<Launch> = unsafe { lib.get(b"ttLaunch\0") }.expect("ttLaunch");
+
+    let mut err: *mut c_char = std::ptr::null_mut();
+    assert_eq!(
+        unsafe { init(&mut err) },
+        TT_OK,
+        "ttInit: {}",
+        take_error(&free, err)
+    );
+
+    // The weight first, then the tensor whose base is one page past its end on
+    // every channel: `next`'s page 0 is weight page `P`.
+    let mut weight = 0u64;
+    assert_eq!(
+        unsafe { alloc(P * PAGE, PAGE, &mut weight, &mut err) },
+        TT_OK,
+        "weight: {}",
+        take_error(&free, err)
+    );
+    let mut next = 0u64;
+    assert_eq!(
+        unsafe { alloc(2 * PAGE, PAGE, &mut next, &mut err) },
+        TT_OK,
+        "next: {}",
+        take_error(&free, err)
+    );
+    let mut activation = 0u64;
+    assert_eq!(
+        unsafe { alloc(1024 * 2, PAGE, &mut activation, &mut err) },
+        TT_OK,
+        "activation: {}",
+        take_error(&free, err)
+    );
+    let mut output = 0u64;
+    assert_eq!(
+        unsafe { alloc(1024 * 4, PAGE, &mut output, &mut err) },
+        TT_OK,
+        "output: {}",
+        take_error(&free, err)
+    );
+
+    // The weight page `P`'s second bf16 tile: `next`'s page 0 second half.
+    let one: [u8; 2] = 0x3F80u16.to_le_bytes();
+    let mut page = vec![0u8; PAGE];
+    for half in page[PAGE / 2..].chunks_exact_mut(2) {
+        half.copy_from_slice(&one);
+    }
+    assert_eq!(
+        unsafe { h2d(next, page.as_ptr(), page.len(), &mut err) },
+        TT_OK,
+        "upload weight page: {}",
+        take_error(&free, err)
+    );
+    // Every A datum is 1, so a tile of ones against a tile of ones is 32.
+    let ones: Vec<u8> = one.iter().cycle().take(1024 * 2).copied().collect();
+    assert_eq!(
+        unsafe { h2d(activation, ones.as_ptr(), ones.len(), &mut err) },
+        TT_OK,
+        "upload activation: {}",
+        take_error(&free, err)
+    );
+
+    let mut module: *mut c_void = std::ptr::null_mut();
+    let code = unsafe {
+        compile(
+            PROGRAM.as_ptr().cast(),
+            PROGRAM.len(),
+            &mut module,
+            &mut err,
+        )
+    };
+    assert_eq!(code, TT_OK, "compile: {}", take_error(&free, err));
+    // `%i` is the bf16 tile index: page `P`, second half, at byte offset
+    // `T * 2048 = 2^31 + 67_584`.
+    let params = [T as u64, activation, weight, output];
+    let code = unsafe { launch(module, params.as_ptr(), params.len(), &mut err) };
+    assert_eq!(code, TT_OK, "ttLaunch: {}", take_error(&free, err));
+
+    let mut back = vec![0u8; 1024 * 4];
+    assert_eq!(
+        unsafe { d2h(back.as_mut_ptr(), output, back.len(), &mut err) },
+        TT_OK,
+        "download: {}",
+        take_error(&free, err)
+    );
+    let got: Vec<f32> = back
+        .chunks_exact(4)
+        .map(|c| f32::from_le_bytes(c.try_into().unwrap()))
+        .collect();
+    for (i, value) in got.iter().enumerate() {
+        assert_eq!(
+            *value, 32.0,
+            "datum {i}: tile {T} (page {P}, half 1, byte offset {}) read {value}, not 32",
+            T * 2048
+        );
+    }
+
+    assert_eq!(
+        unsafe { unload(module, &mut err) },
+        TT_OK,
+        "unload: {}",
+        take_error(&free, err)
+    );
+}
+
 /// The loop form of the elementwise kernel runs too: the constant loop is a
 /// RISC-V branch in every role, and both tiles come back negated.
 #[test]

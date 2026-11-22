@@ -6775,7 +6775,9 @@ fn copy_to(
         .get(&buffer)
         .ok_or(ttStatus::TT_ERROR_BUFFER_NOT_PLACED)?;
     let index = *param.get(&argument).ok_or(ttStatus::TT_ERROR_COPY_ENDS)?;
-    // The index is in access units, so one step is the unit's bytes.
+    // The index is in access units, so one step is the unit's bytes: the
+    // request's length (`bytes`). [`interleaved_address`] derives the parameter
+    // page and the byte inside it from the index.
     let bytes = (access[0] * access[1])
         .checked_mul(dtype.bytes())
         .ok_or(ttStatus::TT_ERROR_PARAM_OFFSET_OVERFLOW)?;
@@ -6893,18 +6895,12 @@ fn copy_to(
                 m.target,
             )?;
         } else {
-            let scale = pool.take()?;
-            ops.push(MirOp::Li {
-                reg: scale,
-                value: bytes,
-            });
-            ops.push(MirOp::IArith {
-                op: IOp::Mul,
-                d: value,
-                a: value,
-                b: scale,
-            });
-            pool.give(scale);
+            // `value` is the access's unit index (a tile here); the parameter
+            // page it names is derived in [`interleaved_address`] from the
+            // argument page, because a page can hold more than one tile (the
+            // allocator's page is 4096 and a bf16 tile 2048). It stays
+            // unscaled so no whole-tensor byte offset is ever formed.
+
             // A stated block whose page index is a loop value: the index names
             // the page inside the block, and the reservation's base only moves
             // per hand-off, so the page is placed by `index * page_bytes`.
@@ -6951,6 +6947,7 @@ fn copy_to(
                 block,
                 bytes,
                 value,
+                None,
                 None,
                 m.target,
                 cb_page,
@@ -7012,16 +7009,9 @@ fn copy_to(
                 m.target,
             )?;
         } else {
-            ops.push(MirOp::Li {
-                reg: scale,
-                value: bytes,
-            });
-            ops.push(MirOp::IArith {
-                op: IOp::Mul,
-                d: value,
-                a: value,
-                b: scale,
-            });
+            // As in the scalar path, `value` is the tile's unit index: the
+            // page and its inside byte are derived in [`interleaved_address`],
+            // so no whole-tensor byte offset is formed here.
             pool.give(scale);
             emit_request(
                 &mut ops,
@@ -7031,6 +7021,7 @@ fn copy_to(
                 block,
                 bytes,
                 value,
+                None,
                 None,
                 m.target,
                 None,
@@ -8280,16 +8271,15 @@ fn narrow_pair(
     let face = 256 * el;
     let row_bytes = 16 * el;
     let half = 16 * el;
-    let page_bytes = 1024 * el;
-    /// `out = (in / 32) * a + ((in % 32) / 16) * b + ((in % 32) % 16) * c` —
-    /// the tiled address of the row `in` names, its page and its placement
-    /// inside the page.
-    fn tiled(
+    /// `out = ((in % 32) / 16) * b + ((in % 32) % 16) * c` — the byte of row
+    /// `in` inside its page: the tiled order's face and datum placement. The
+    /// page itself is `in / 32`, kept separate so the page index stays small
+    /// (see [`interleaved_address`]).
+    fn row_within(
         ops: &mut Vec<MirOp>,
         pool: &mut Pool,
         input: u8,
         out: u8,
-        a: u32,
         b: u32,
         c: u32,
     ) -> Result<(), ttStatus> {
@@ -8298,13 +8288,6 @@ fn narrow_pair(
             reg: thirty_two,
             value: 32,
         });
-        let page = pool.take()?;
-        ops.push(MirOp::IArith {
-            op: IOp::Div,
-            d: page,
-            a: input,
-            b: thirty_two,
-        });
         let row = pool.take()?;
         ops.push(MirOp::IArith {
             op: IOp::Rem,
@@ -8312,22 +8295,11 @@ fn narrow_pair(
             a: input,
             b: thirty_two,
         });
-        ops.push(MirOp::Li {
-            reg: thirty_two,
-            value: a,
-        });
-        ops.push(MirOp::IArith {
-            op: IOp::Mul,
-            d: out,
-            a: page,
-            b: thirty_two,
-        });
-        pool.give(page);
+        let pair = pool.take()?;
         ops.push(MirOp::Li {
             reg: thirty_two,
             value: 16,
         });
-        let pair = pool.take()?;
         ops.push(MirOp::IArith {
             op: IOp::Div,
             d: pair,
@@ -8340,15 +8312,9 @@ fn narrow_pair(
         });
         ops.push(MirOp::IArith {
             op: IOp::Mul,
-            d: pair,
+            d: out,
             a: pair,
             b: thirty_two,
-        });
-        ops.push(MirOp::IArith {
-            op: IOp::Add,
-            d: out,
-            a: out,
-            b: pair,
         });
         pool.give(pair);
         ops.push(MirOp::Li {
@@ -8381,8 +8347,26 @@ fn narrow_pair(
         pool.give(thirty_two);
         Ok(())
     }
-    // The parameter side: the unit's page and its place in that page.
-    tiled(ops, pool, value, value, page_bytes, 2 * face, row_bytes)?;
+    // The parameter side: the page the row names and its place inside that
+    // page. The row index is divided by 32 (the rows in a page) into a small
+    // page index, and the byte inside the page is its remainder, so the
+    // channel division happens on the page index before the page-size
+    // multiply (see [`interleaved_address`]).
+    let page_index = pool.take()?;
+    let thirty_two = pool.take()?;
+    ops.push(MirOp::Li {
+        reg: thirty_two,
+        value: 32,
+    });
+    ops.push(MirOp::IArith {
+        op: IOp::Div,
+        d: page_index,
+        a: value,
+        b: thirty_two,
+    });
+    pool.give(thirty_two);
+    let within = pool.take()?;
+    row_within(ops, pool, value, within, 2 * face, row_bytes)?;
     let second = pool.take()?;
     ops.push(MirOp::Li {
         reg: second,
@@ -8391,7 +8375,7 @@ fn narrow_pair(
     ops.push(MirOp::IArith {
         op: IOp::Add,
         d: second,
-        a: value,
+        a: within,
         b: second,
     });
     // The cb side: contiguous in a row page, and the tile's own row in a tile
@@ -8399,7 +8383,7 @@ fn narrow_pair(
     let cb_reg = pool.take()?;
     match (page_unit, lane) {
         (RegShape::Tile, Some(counter)) => {
-            tiled(ops, pool, counter, cb_reg, 0, 2 * face, row_bytes)?;
+            row_within(ops, pool, counter, cb_reg, 2 * face, row_bytes)?;
         }
         _ => ops.push(MirOp::Li {
             reg: cb_reg,
@@ -8413,7 +8397,8 @@ fn narrow_pair(
         cb,
         block,
         half,
-        value,
+        page_index,
+        Some(within),
         Some(cb_reg),
         target,
         None,
@@ -8444,7 +8429,8 @@ fn narrow_pair(
         cb,
         block,
         half,
-        second,
+        page_index,
+        Some(second),
         Some(cb_reg),
         target,
         None,
@@ -8452,28 +8438,49 @@ fn narrow_pair(
     )?;
     pool.give(cb_reg);
     pool.give(second);
+    pool.give(within);
+    pool.give(page_index);
     Ok(())
 }
 
 /// The address of one request to a striped parameter, resolved on the core.
 ///
-/// The block's page size and channel count are read from the launch arguments,
-/// then the byte offset `value` is split the way tt-metal's interleaved address
-/// generator splits it (`InterleavedAddrGen::get_noc_addr`): the page index
-/// picks the channel (`page % channels`), the page's stripe number picks the
-/// offset inside it (`page / channels`), and the byte inside the page is added
-/// unchanged. The `(offset, endpoint)` pair comes from the channel's slot in the
-/// block, which is `get_noc_addr_from_bank_id` reading its bank table.
+/// This is tt-metal's interleaved address generator on the core
+/// (`InterleavedAddrGen::get_noc_addr`, `dataflow_api_addrgen.h:299-303`): the
+/// page id picks the channel (`page % channels`), its stripe number picks the
+/// offset inside the channel (`(page / channels) * page_bytes`), the byte
+/// inside the page is added, and the channel's base is added to that offset for
+/// the low word of the NoC address; the channel's endpoint is the high word
+/// (`get_noc_addr_from_bank_id`, `:516-535`). The `(offset, endpoint)` pair is
+/// this tensor's slot in the argument block.
+///
+/// The IR index counts units of the access shape, and a parameter page
+/// (`page_bytes`, the host allocator's interleave granularity) can hold more
+/// than one: zyx allocates 4096-byte pages for every dtype, so a bf16 tile
+/// (2048 bytes) is half a page. The page id is `index / units_per_page` and the
+/// byte inside it is `(index % units_per_page) * unit_bytes`; both are small.
+/// A narrow row already names its page and its place in it, so it passes both.
+///
+/// The page-to-channel step happens *before* the page-size multiply, exactly as
+/// tt-metal does with a page id (`get_bank_offset_index(id)` then
+/// `bank_offset_index * aligned_page_size`). That matters on the 32-bit cores:
+/// the tensor's whole byte offset (`page * page_bytes`) reaches 2^31 at a 2 GiB
+/// tensor, and RV32's `DIV` is signed, so a byte offset above 2^31 divided by
+/// the page size is a negative page id. `(page / channels) * page_bytes` is the
+/// tensor's bytes on one channel, which a 4080 MiB Blackhole channel holds in
+/// 32 bits. Never form the whole tensor's byte offset first.
 fn interleaved_address(
     ops: &mut Vec<MirOp>,
     pool: &mut Pool,
     block: i32,
-    value: u8,
+    index: u8,
+    unit_bytes: u32,
+    within: Option<u8>,
 ) -> Result<(u8, u8), ttStatus> {
-    let page = pool.take()?;
+    let page_bytes = pool.take()?;
     let banks = pool.take()?;
     ops.push(MirOp::Lw {
-        reg: page,
+        reg: page_bytes,
         base: reg::A0,
         at: block + crate::mover::interleaved_page(),
     });
@@ -8482,56 +8489,94 @@ fn interleaved_address(
         base: reg::A0,
         at: block + crate::mover::interleaved_banks(),
     });
-    let index = pool.take()?;
-    ops.push(MirOp::IArith {
-        op: IOp::Div,
-        d: index,
-        a: value,
-        b: page,
-    });
+    // The tensor page and the byte inside it.
+    let (page_id, inside, owned) = match within {
+        // A narrow row names its page and its place inside it already.
+        Some(within) => (index, within, None),
+        None => {
+            let units = pool.take()?;
+            ops.push(MirOp::Li {
+                reg: units,
+                value: unit_bytes,
+            });
+            ops.push(MirOp::IArith {
+                op: IOp::Div,
+                d: units,
+                a: page_bytes,
+                b: units,
+            });
+            let page_id = pool.take()?;
+            ops.push(MirOp::IArith {
+                op: IOp::Div,
+                d: page_id,
+                a: index,
+                b: units,
+            });
+            let inside = pool.take()?;
+            ops.push(MirOp::IArith {
+                op: IOp::Mul,
+                d: inside,
+                a: page_id,
+                b: units,
+            });
+            ops.push(MirOp::IArith {
+                op: IOp::Sub,
+                d: inside,
+                a: index,
+                b: inside,
+            });
+            ops.push(MirOp::Li {
+                reg: units,
+                value: unit_bytes,
+            });
+            ops.push(MirOp::IArith {
+                op: IOp::Mul,
+                d: inside,
+                a: inside,
+                b: units,
+            });
+            pool.give(units);
+            (page_id, inside, Some(inside))
+        }
+    };
+    // tt-metal's `get_bank_offset_index` (page / banks) and `get_bank_index`
+    // (page % banks), then the stripe's offset in the channel.
+    let stripe = pool.take()?;
     let bank = pool.take()?;
     ops.push(MirOp::IArith {
         op: IOp::Rem,
         d: bank,
-        a: index,
+        a: page_id,
+        b: banks,
+    });
+    ops.push(MirOp::IArith {
+        op: IOp::Div,
+        d: stripe,
+        a: page_id,
         b: banks,
     });
     let off = pool.take()?;
     ops.push(MirOp::IArith {
         op: IOp::Mul,
         d: off,
-        a: index,
-        b: page,
-    });
-    ops.push(MirOp::IArith {
-        op: IOp::Sub,
-        d: off,
-        a: value,
-        b: off,
-    });
-    ops.push(MirOp::IArith {
-        op: IOp::Div,
-        d: index,
-        a: index,
-        b: banks,
-    });
-    ops.push(MirOp::IArith {
-        op: IOp::Mul,
-        d: index,
-        a: index,
-        b: page,
+        a: stripe,
+        b: page_bytes,
     });
     ops.push(MirOp::IArith {
         op: IOp::Add,
         d: off,
         a: off,
-        b: index,
+        b: inside,
     });
-    // `index`, `page` and `banks` are spent: the pool holds exactly the
-    // registers the rest of the request needs.
-    pool.give(index);
+    // The page, its inside byte, the stripe, the argument page and the bank
+    // count are spent; only the channel and the in-channel offset remain.
+    pool.give(stripe);
     pool.give(banks);
-    pool.give(page);
+    pool.give(page_bytes);
+    if let Some(inside) = owned {
+        pool.give(inside);
+        pool.give(page_id);
+    }
     let index = pool.take()?;
     ops.push(MirOp::Li {
         reg: index,
@@ -8574,7 +8619,8 @@ fn interleaved_address(
 }
 
 /// One NoC request as the mover's own program: the parameter's range base plus
-/// the byte offset in `value`, the cb's page pointer, the ten initiator
+/// the access unit index in `page` (whose parameter page and inside byte
+/// [`interleaved_address`] resolves), the cb's page pointer, the ten initiator
 /// registers, the trigger, and the two spins that wait for the hardware to take
 /// the request and for the transaction to complete.
 ///
@@ -8590,7 +8636,8 @@ fn emit_request(
     cb: Cb,
     block: i32,
     bytes: u32,
-    value: u8,
+    page: u8,
+    within: Option<u8>,
     cb_offset: Option<u8>,
     target: Target,
     cb_page: Option<u32>,
@@ -8604,19 +8651,20 @@ fn emit_request(
             cb,
             block,
             bytes,
-            value,
+            page,
+            within,
             cb_offset,
         );
     }
     use crate::riscv::cb::{RD_PTR, STRIDE, WR_PTR};
     use tt_isa::arch::blackhole::noc::niu::{CMD_RD, CMD_WR, RESP_MARKED, STATIC_VC_1, initiator};
     if bytes == 0 || bytes > tt_isa::arch::blackhole::noc::niu::MAX_REQUEST_BYTES {
-        eprintln!("libskamandros: {}: request of {bytes} bytes from cb {cb:?} (block {block}, index register {value}) is outside 1..={}", ttStatus::TT_ERROR_NOC_REQUEST_BYTES, tt_isa::arch::blackhole::noc::niu::MAX_REQUEST_BYTES);
+        eprintln!("libskamandros: {}: request of {bytes} bytes from cb {cb:?} (block {block}, page register {page}) is outside 1..={}", ttStatus::TT_ERROR_NOC_REQUEST_BYTES, tt_isa::arch::blackhole::noc::niu::MAX_REQUEST_BYTES);
         return Err(ttStatus::TT_ERROR_NOC_REQUEST_BYTES);
     }
     // Every parameter is a table of channel bases, a count and a page: one
     // entry per DRAM channel, always.
-    let (lo, hi) = interleaved_address(ops, pool, block, value)?;
+    let (lo, hi) = interleaved_address(ops, pool, block, page, bytes, within)?;
     let page = pool.take()?;
     // A read from DRAM publishes into the cb (its write pointer); a write to
     // DRAM drains the page the cb's read pointer names.
@@ -8775,7 +8823,8 @@ fn emit_request_quasar(
     cb: Cb,
     block: i32,
     bytes: u32,
-    value: u8,
+    page: u8,
+    within: Option<u8>,
     cb_offset: Option<u8>,
 ) -> Result<(), ttStatus> {
     use crate::quasar_mover::{
@@ -8783,7 +8832,7 @@ fn emit_request_quasar(
     };
     use crate::riscv::cb::{RD_PTR, STRIDE, WR_PTR};
     if bytes == 0 || bytes > crate::quasar_mover::Mover::MAX_BYTES {
-        eprintln!("libskamandros: {}: Quasar request of {bytes} bytes from cb {cb:?} (block {block}, index register {value}) is outside 1..={}", ttStatus::TT_ERROR_NOC_REQUEST_BYTES, crate::quasar_mover::Mover::MAX_BYTES);
+        eprintln!("libskamandros: {}: Quasar request of {bytes} bytes from cb {cb:?} (block {block}, page register {page}) is outside 1..={}", ttStatus::TT_ERROR_NOC_REQUEST_BYTES, crate::quasar_mover::Mover::MAX_BYTES);
         return Err(ttStatus::TT_ERROR_NOC_REQUEST_BYTES);
     }
     let buffer = if inbound { READ_BUFFER } else { WRITE_BUFFER };
@@ -8827,7 +8876,7 @@ fn emit_request_quasar(
     let (lo_arg, hi_arg) = (block, block + 4);
     // Every parameter is a table of channel bases: the address is resolved on
     // the core from the page index. See [`interleaved_address`].
-    let (lo, hi) = interleaved_address(ops, pool, block, value)?;
+    let (lo, hi) = interleaved_address(ops, pool, block, page, bytes, within)?;
     let page = pool.take()?;
     let field = if inbound { WR_PTR } else { RD_PTR };
     ops.push(MirOp::Lw {
