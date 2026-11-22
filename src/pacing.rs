@@ -396,6 +396,7 @@ pub(crate) fn check(m: &MachineKernel) -> Result<(), ttStatus> {
                     None => eprintln!("  {core:?}: finished"),
                 }
             }
+            eprintln!("libskamandros: the roles' waits form a cycle");
             Err(ttStatus::TT_ERROR_PACING_DEADLOCK)
         }
     }

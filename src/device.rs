@@ -440,15 +440,24 @@ impl Lib {
         // SAFETY: the caller named a libttsim shared object; loading a shared
         // object runs its initializers, which is what the caller asked for.
         let library = unsafe { Library::new(path) }.map_err(|e| {
-            let _ = (e, PathBuf::from(path));
-            ttStatus::TT_ERROR_DLOPEN
+            let status = ttStatus::TT_ERROR_DLOPEN;
+            eprintln!(
+                "libskamandros: {status}: cannot load the simulator shared object {}: {e}",
+                PathBuf::from(path).display()
+            );
+            status
         })?;
         macro_rules! sym {
             ($name:literal) => {{
                 let s: Symbol<'_, _> = unsafe { library.get(concat!($name, "\0").as_bytes()) }
                     .map_err(|e| {
-                        let _ = (e, $name);
-                        ttStatus::TT_ERROR_DLSYM
+                        let status = ttStatus::TT_ERROR_DLSYM;
+                        eprintln!(
+                            "libskamandros: {status}: the simulator library has no entry point \
+                             `{}`: {e}",
+                            $name
+                        );
+                        status
                     })?;
                 *s
             }};
@@ -618,7 +627,11 @@ impl Link {
                 lib.tile_write(tile, address, bytes);
                 Ok(())
             }
-            Link::Driver(_) => Err(ttStatus::TT_ERROR_UNSUPPORTED),
+            Link::Driver(_) => {
+                let status = ttStatus::TT_ERROR_UNSUPPORTED;
+                eprintln!("libskamandros: {status}: tile-relative access is the simulator's only path, and this device is the card: {} bytes at {address:#x} on tile ({}, {})", bytes.len(), tile.x(), tile.y());
+                Err(status)
+            }
         }
     }
 
@@ -628,7 +641,11 @@ impl Link {
                 lib.tile_read(tile, address, out);
                 Ok(())
             }
-            Link::Driver(_) => Err(ttStatus::TT_ERROR_UNSUPPORTED),
+            Link::Driver(_) => {
+                let status = ttStatus::TT_ERROR_UNSUPPORTED;
+                eprintln!("libskamandros: {status}: tile-relative access is the simulator's only path, and this device is the card: {} bytes at {address:#x} on tile ({}, {})", out.len(), tile.x(), tile.y());
+                Err(status)
+            }
         }
     }
 
@@ -692,7 +709,11 @@ impl Device {
     ) -> Result<crate::kmd::HostDma, ttStatus> {
         match &self.link {
             Link::Driver(kmd) => kmd.allocate_host_dma(bytes),
-            Link::Sim(_) => Err(ttStatus::TT_ERROR_UNSUPPORTED),
+            Link::Sim(_) => {
+                let status = ttStatus::TT_ERROR_UNSUPPORTED;
+                eprintln!("libskamandros: {status}: the simulator serves no host DMA, so {bytes} bytes cannot be pinned");
+                Err(status)
+            }
         }
     }
 
@@ -715,7 +736,15 @@ impl Device {
 
     /// This chip's DRAM model, if its architecture has one.
     fn dram(&self) -> Result<DramModel, ttStatus> {
-        self.dram.ok_or(ttStatus::TT_ERROR_UNSUPPORTED)
+        self.dram.ok_or_else(|| {
+            let status = ttStatus::TT_ERROR_UNSUPPORTED;
+            eprintln!(
+                "libskamandros: {status}: this {} device has no DRAM model yet, so no channel can \
+                 be named",
+                self.arch.name()
+            );
+            status
+        })
     }
 }
 
@@ -728,8 +757,9 @@ impl Device {
 fn bar0_offset(paddr: u64) -> Result<u64, ttStatus> {
     let offset = paddr.wrapping_sub(BAR0_BASE);
     if paddr < BAR0_BASE || offset >= crate::kmd::BAR0_BYTES {
-        let _ = paddr;
-        return Err(ttStatus::TT_ERROR_BAR0_NOT_DECODED);
+        let status = ttStatus::TT_ERROR_BAR0_NOT_DECODED;
+        eprintln!("libskamandros: {status}: BAR0 starts at {BAR0_BASE:#x} and is {} bytes, so {paddr:#x} is off the mapping", crate::kmd::BAR0_BYTES);
+        return Err(status);
     }
     Ok(offset)
 }
@@ -1005,19 +1035,23 @@ impl Device {
         // card's identity check is `GET_DEVICE_INFO` at open (`Kmd::open`).
         let id = lib.config_rd32(0, 0);
         if id == u32::MAX {
-            return Err(ttStatus::TT_ERROR_NO_DEVICE);
+            let status = ttStatus::TT_ERROR_NO_DEVICE;
+            eprintln!("libskamandros: {status}: chip 0's configuration-space dword at offset 0 reads all-ones");
+            return Err(status);
         }
         let vendor = (id & 0xFFFF) as u16;
         let device = (id >> 16) as u16;
         if vendor != VENDOR_ID_TENSTORRENT {
-            let _ = (vendor, device);
-            return Err(ttStatus::TT_ERROR_NOT_BLACKHOLE);
+            let status = ttStatus::TT_ERROR_NOT_BLACKHOLE;
+            eprintln!("libskamandros: {status}: chip 0 is {vendor:#06x}:{device:#06x}, not vendor {VENDOR_ID_TENSTORRENT:#06x}");
+            return Err(status);
         }
         // The device id is the whole architecture decision: it chooses both
         // the grid probe and every address the driver uses below the device.
         let Some(arch) = Architecture::from_device_id(device) else {
-            let _ = (vendor, device);
-            return Err(ttStatus::TT_ERROR_NOT_BLACKHOLE);
+            let status = ttStatus::TT_ERROR_NOT_BLACKHOLE;
+            eprintln!("libskamandros: {status}: chip 0 is {vendor:#06x}:{device:#06x}, and device {device:#06x} is neither Blackhole's {DEVICE_ID_BLACKHOLE:#06x} nor Quasar's {DEVICE_ID_QUASAR:#06x}");
+            return Err(status);
         };
 
         let device = Device::new(Link::Sim(lib), arch);
@@ -1041,19 +1075,21 @@ impl Device {
         // Before any tile is named: with translation off, a logical column number
         // is a physical one, and the first n of them are the wrong set.
         if !self.translation_enabled()? {
-            eprintln!(
-                "libskamandros: the NIU is not translating coordinates; this driver addresses \
-                 tensix tiles logically and would name a fused-off column"
-            );
-            return Err(ttStatus::TT_ERROR_DEVICE);
+            let status = ttStatus::TT_ERROR_DEVICE;
+            eprintln!("libskamandros: {status}: the NIU is not translating coordinates; this driver addresses tensix tiles logically and would name a fused-off column");
+            return Err(status);
         }
         let tensix = self.probe_tensix()?;
         self.tiles = tensix.tiles().collect();
         self.columns = tensix.enabled_column_count();
-        self.tile = *self
-            .tiles
-            .first()
-            .ok_or(ttStatus::TT_ERROR_NO_TENSIX_TILE)?;
+        self.tile = *self.tiles.first().ok_or_else(|| {
+            let status = ttStatus::TT_ERROR_NO_TENSIX_TILE;
+            eprintln!(
+                "libskamandros: {status}: the live grid names no Tensix tile, so there is none to \
+                 select"
+            );
+            status
+        })?;
         // A previous process (`ttRelease` only drops this struct) leaves its
         // cores running and its mailboxes written. Reopening is the 0 -> 1
         // transition, so it cannot disturb a live caller: hold the five cores
@@ -1078,10 +1114,14 @@ impl Device {
         self.columns = columns;
         self.dram = Some(DramModel::Quasar(QuasarDram::FULL));
         self.dram_used = vec![DRAM_FIRST; usize::from(QuasarDram::FULL.channels().count())];
-        self.tile = *self
-            .tiles
-            .first()
-            .ok_or(ttStatus::TT_ERROR_NO_TENSIX_TILE)?;
+        self.tile = *self.tiles.first().ok_or_else(|| {
+            let status = ttStatus::TT_ERROR_NO_TENSIX_TILE;
+            eprintln!(
+                "libskamandros: {status}: Quasar's fixed worker table lists no Tensix tile, so \
+                 there is none to select"
+            );
+            status
+        })?;
         self.quasar_quiesce()?;
         Ok(self)
     }
@@ -1097,11 +1137,9 @@ impl Device {
     /// nothing reaches silicon by accident.
     pub fn open_hardware() -> Result<Device, ttStatus> {
         if std::env::var_os("TT_HARDWARE").as_deref() != Some(OsStr::new("1")) {
-            eprintln!(
-                "libskamandros: refusing to open the card: TT_HARDWARE=1 is required \
-                 (and TT_METAL_SIMULATOR is unset)"
-            );
-            return Err(ttStatus::TT_ERROR_DEVICE);
+            let status = ttStatus::TT_ERROR_DEVICE;
+            eprintln!("libskamandros: {status}: refusing to open the card: TT_HARDWARE=1 is required (and TT_METAL_SIMULATOR is unset)");
+            return Err(status);
         }
         let kmd = Kmd::open(0)?;
         // `Kmd::open` identifies a Blackhole and maps BAR0 with its geometry;
@@ -1117,19 +1155,21 @@ impl Device {
         // its telemetry reader.
         device.wait_arc_ready()?;
         if !device.translation_enabled()? {
-            eprintln!(
-                "libskamandros: the NIU is not translating coordinates; this driver addresses \
-                 tensix tiles logically and would name a fused-off column"
-            );
-            return Err(ttStatus::TT_ERROR_DEVICE);
+            let status = ttStatus::TT_ERROR_DEVICE;
+            eprintln!("libskamandros: {status}: the NIU is not translating coordinates; this driver addresses tensix tiles logically and would name a fused-off column");
+            return Err(status);
         }
         let tensix = device.probe_tensix()?;
         device.tiles = tensix.tiles().collect();
         device.columns = tensix.enabled_column_count();
-        device.tile = *device
-            .tiles
-            .first()
-            .ok_or(ttStatus::TT_ERROR_NO_TENSIX_TILE)?;
+        device.tile = *device.tiles.first().ok_or_else(|| {
+            let status = ttStatus::TT_ERROR_NO_TENSIX_TILE;
+            eprintln!(
+                "libskamandros: {status}: the card's enabled Tensix grid names no tile, so there \
+                 is none to select"
+            );
+            status
+        })?;
         let dram = device.probe_dram()?;
         device.dram = Some(DramModel::Blackhole(dram));
         device.dram_used = vec![DRAM_FIRST; usize::from(dram.channels().count())];
@@ -1170,21 +1210,17 @@ impl Device {
                 }
             }
             if let Some(bank) = failed {
-                eprintln!(
-                    "libskamandros: GDDR channel {bank} failed training (status word {status:#010x}); \
-                     refusing to use DRAM, and not retraining it"
-                );
-                return Err(ttStatus::TT_ERROR_TELEMETRY);
+                let refused = ttStatus::TT_ERROR_TELEMETRY;
+                eprintln!("libskamandros: {refused}: GDDR channel {bank} failed training (status word {status:#010x}); refusing to use DRAM, and not retraining it");
+                return Err(refused);
             }
             if trained {
                 break;
             }
             if started.elapsed() >= DRAM_TRAINING_TIMEOUT {
-                eprintln!(
-                    "libskamandros: GDDR training still reads {status:#010x} after \
-                     {DRAM_TRAINING_TIMEOUT:?}; refusing to use DRAM"
-                );
-                return Err(ttStatus::TT_ERROR_TELEMETRY);
+                let refused = ttStatus::TT_ERROR_TELEMETRY;
+                eprintln!("libskamandros: {refused}: GDDR training still reads {status:#010x} after {DRAM_TRAINING_TIMEOUT:?}; refusing to use DRAM");
+                return Err(refused);
             }
         }
 
@@ -1249,22 +1285,17 @@ impl Device {
         loop {
             let status = self.arc_word(arc_tile, arc::BOOT_STATUS)?;
             if status == u32::MAX {
-                eprintln!(
-                    "libskamandros: the ARC's boot-status word at {:#x} did not answer; the \
-                     NoC is not routing to the ARC tile",
-                    arc::BOOT_STATUS
-                );
-                return Err(ttStatus::TT_ERROR_DEVICE);
+                let refused = ttStatus::TT_ERROR_DEVICE;
+                eprintln!("libskamandros: {refused}: the ARC's boot-status word at {:#x} did not answer; the NoC is not routing to the ARC tile", arc::BOOT_STATUS);
+                return Err(refused);
             }
             if status & 0x7 == arc::BOOT_STATUS_READY {
                 return Ok(());
             }
             if started.elapsed() >= ARC_READY_TIMEOUT {
-                eprintln!(
-                    "libskamandros: the ARC's boot status still reads {status:#010x} after \
-                     {ARC_READY_TIMEOUT:?}; refusing to read its memory"
-                );
-                return Err(ttStatus::TT_ERROR_TELEMETRY);
+                let refused = ttStatus::TT_ERROR_TELEMETRY;
+                eprintln!("libskamandros: {refused}: the ARC's boot status still reads {status:#010x} after {ARC_READY_TIMEOUT:?}; refusing to read its memory");
+                return Err(refused);
             }
             std::thread::sleep(ARC_READY_POLL);
         }
@@ -1292,11 +1323,9 @@ impl Device {
         // set: reading that as "translation is on" would be a sentinel mistaken
         // for an answer, and every tile named afterwards would be a guess.
         if cfg == u32::MAX {
-            eprintln!(
-                "libskamandros: the PCIe NIU's configuration register at 0x{NIU_CFG_0:08X} \
-                 did not answer; refusing to name any tile"
-            );
-            return Err(ttStatus::TT_ERROR_DEVICE);
+            let status = ttStatus::TT_ERROR_DEVICE;
+            eprintln!("libskamandros: {status}: the PCIe NIU's configuration register at 0x{NIU_CFG_0:08X} did not answer; refusing to name any tile");
+            return Err(status);
         }
         Ok((cfg >> 14) & 1 != 0)
     }
@@ -1315,8 +1344,9 @@ impl Device {
         let table = u64::from(self.arc_word(arc_tile, arc::TELEMETRY_PTR)?);
         let values = u64::from(self.arc_word(arc_tile, arc::TELEMETRY_DATA)?);
         if !arc::is_within_csm(table, 8) || !arc::is_within_csm(values, 4) {
-            let _ = (table, values);
-            return Err(ttStatus::TT_ERROR_TELEMETRY);
+            let status = ttStatus::TT_ERROR_TELEMETRY;
+            eprintln!("libskamandros: {status}: the ARC's telemetry table pointer {table:#x} (8 bytes) or value pointer {values:#x} (4 bytes) is outside its CSM");
+            return Err(status);
         }
         let version = self.arc_word(arc_tile, table)?;
         let entries = self.arc_word(arc_tile, table + 4)?;
@@ -1329,8 +1359,9 @@ impl Device {
             || entries > arc::TELEMETRY_MAX_ENTRIES
             || !arc::is_within_csm(table, tag_table)
         {
-            let _ = (version, entries);
-            return Err(ttStatus::TT_ERROR_TELEMETRY);
+            let status = ttStatus::TT_ERROR_TELEMETRY;
+            eprintln!("libskamandros: {status}: the ARC's telemetry header {version:#010x} names major {} (at most {}), {entries} entries (at most {}) and a {tag_table} byte table, which the CSM at {table:#x} cannot hold", (version >> 16) & 0xFF, arc::TELEMETRY_MAX_MAJOR_VERSION, arc::TELEMETRY_MAX_ENTRIES);
+            return Err(status);
         }
         let mut enabled = None;
         for i in 0..u64::from(entries) {
@@ -1340,8 +1371,9 @@ impl Device {
             }
             let at = values + 4 * u64::from(entry >> 16);
             if !arc::is_within_csm(at, 4) {
-                let _ = at;
-                return Err(ttStatus::TT_ERROR_TELEMETRY);
+                let status = ttStatus::TT_ERROR_TELEMETRY;
+                eprintln!("libskamandros: {status}: the ENABLED_GDDR value at {at:#x} (entry {entry:#010x} of the table at {table:#x}) is outside the ARC's CSM");
+                return Err(status);
             }
             enabled = Some(self.arc_word(arc_tile, at)?);
         }
@@ -1351,8 +1383,16 @@ impl Device {
         // tt-metal's inversion to a harvested mask
         // (`blackhole_tt_device.cpp:146-149`) is its own bookkeeping, not this
         // one's.
-        let mask = enabled.ok_or(ttStatus::TT_ERROR_TELEMETRY)?;
-        BlackholeDram::from_enabled_mask(mask as u8).ok_or(ttStatus::TT_ERROR_TELEMETRY)
+        let mask = enabled.ok_or_else(|| {
+            let status = ttStatus::TT_ERROR_TELEMETRY;
+            eprintln!("libskamandros: {status}: none of the ARC's {entries} telemetry entries carries tag ENABLED_GDDR");
+            status
+        })?;
+        BlackholeDram::from_enabled_mask(mask as u8).ok_or_else(|| {
+            let status = ttStatus::TT_ERROR_TELEMETRY;
+            eprintln!("libskamandros: {status}: the ENABLED_GDDR mask {mask:#010x} names no channel Blackhole's DRAM table has");
+            status
+        })
     }
 
     /// This chip's live Tensix columns, from the ARC's telemetry table.
@@ -1376,8 +1416,9 @@ impl Device {
         // The pointers come from firmware: a CSM read is a NoC read, and an
         // address outside the CSM is an unmapped ARC read, which hangs.
         if !arc::is_within_csm(table, 8) || !arc::is_within_csm(values, 4) {
-            let _ = (table, values);
-            return Err(ttStatus::TT_ERROR_TELEMETRY);
+            let status = ttStatus::TT_ERROR_TELEMETRY;
+            eprintln!("libskamandros: {status}: the ARC's telemetry table pointer {table:#x} (8 bytes) or value pointer {values:#x} (4 bytes) is outside its CSM");
+            return Err(status);
         }
         let version = self.arc_word(arc_tile, table)?;
         let entries = self.arc_word(arc_tile, table + 4)?;
@@ -1391,8 +1432,9 @@ impl Device {
             || entries > arc::TELEMETRY_MAX_ENTRIES
             || !arc::is_within_csm(table, tag_table)
         {
-            let _ = (version, entries);
-            return Err(ttStatus::TT_ERROR_TELEMETRY);
+            let status = ttStatus::TT_ERROR_TELEMETRY;
+            eprintln!("libskamandros: {status}: the ARC's telemetry header {version:#010x} names major {} (at most {}), {entries} entries (at most {}) and a {tag_table} byte table, which the CSM at {table:#x} cannot hold", (version >> 16) & 0xFF, arc::TELEMETRY_MAX_MAJOR_VERSION, arc::TELEMETRY_MAX_ENTRIES);
+            return Err(status);
         }
         let mut enabled = None;
         for i in 0..u64::from(entries) {
@@ -1402,8 +1444,9 @@ impl Device {
             }
             let at = values + 4 * u64::from(entry >> 16);
             if !arc::is_within_csm(at, 4) {
-                let _ = at;
-                return Err(ttStatus::TT_ERROR_TELEMETRY);
+                let status = ttStatus::TT_ERROR_TELEMETRY;
+                eprintln!("libskamandros: {status}: the ENABLED_TENSIX_COL value at {at:#x} (entry {entry:#010x} of the table at {table:#x}) is outside the ARC's CSM");
+                return Err(status);
             }
             enabled = Some(self.arc_word(arc_tile, at)?);
         }
@@ -1411,9 +1454,18 @@ impl Device {
         // way tt-metal does (complement over the fourteen harvestable bits, then
         // the count), which is also where bits above the fourteen columns are
         // masked off.
-        let mask = enabled.ok_or(ttStatus::TT_ERROR_TELEMETRY)?;
-        tt_isa::arch::blackhole::noc::grid::Tensix::from_enabled_column_mask(mask)
-            .ok_or(ttStatus::TT_ERROR_TELEMETRY)
+        let mask = enabled.ok_or_else(|| {
+            let status = ttStatus::TT_ERROR_TELEMETRY;
+            eprintln!("libskamandros: {status}: none of the ARC's {entries} telemetry entries carries tag ENABLED_TENSIX_COL");
+            status
+        })?;
+        tt_isa::arch::blackhole::noc::grid::Tensix::from_enabled_column_mask(mask).ok_or_else(
+            || {
+                let status = ttStatus::TT_ERROR_TELEMETRY;
+                eprintln!("libskamandros: {status}: the ENABLED_TENSIX_COL mask {mask:#010x} is not a grid of Blackhole's Tensix columns");
+                status
+            },
+        )
     }
 
     /// One word of the ARC's address space, through the window: its reset-unit
@@ -1437,8 +1489,9 @@ impl Device {
         let table = u64::from(self.arc_word(arc_tile, arc::TELEMETRY_PTR)?);
         let values = u64::from(self.arc_word(arc_tile, arc::TELEMETRY_DATA)?);
         if !arc::is_within_csm(table, 8) || !arc::is_within_csm(values, 4) {
-            let _ = (table, values);
-            return Err(ttStatus::TT_ERROR_TELEMETRY);
+            let status = ttStatus::TT_ERROR_TELEMETRY;
+            eprintln!("libskamandros: {status}: tag {tag:#06x}: the ARC's telemetry table pointer {table:#x} (8 bytes) or value pointer {values:#x} (4 bytes) is outside its CSM");
+            return Err(status);
         }
         let version = self.arc_word(arc_tile, table)?;
         let entries = self.arc_word(arc_tile, table + 4)?;
@@ -1446,8 +1499,9 @@ impl Device {
             || entries > arc::TELEMETRY_MAX_ENTRIES
             || !arc::is_within_csm(table, 8 + 4 * u64::from(entries))
         {
-            let _ = (version, entries);
-            return Err(ttStatus::TT_ERROR_TELEMETRY);
+            let status = ttStatus::TT_ERROR_TELEMETRY;
+            eprintln!("libskamandros: {status}: tag {tag:#06x}: the ARC's telemetry header {version:#010x} names major {} (at most {}), {entries} entries (at most {}) and a {} byte table, which the CSM at {table:#x} cannot hold", (version >> 16) & 0xFF, arc::TELEMETRY_MAX_MAJOR_VERSION, arc::TELEMETRY_MAX_ENTRIES, 8 + 4 * u64::from(entries));
+            return Err(status);
         }
         let mut found = None;
         for i in 0..u64::from(entries) {
@@ -1457,8 +1511,9 @@ impl Device {
             }
             let at = values + 4 * u64::from(entry >> 16);
             if !arc::is_within_csm(at, 4) {
-                let _ = at;
-                return Err(ttStatus::TT_ERROR_TELEMETRY);
+                let status = ttStatus::TT_ERROR_TELEMETRY;
+                eprintln!("libskamandros: {status}: tag {tag:#06x}: its value at {at:#x} (entry {entry:#010x} of the table at {table:#x}) is outside the ARC's CSM");
+                return Err(status);
             }
             found = Some(self.arc_word(arc_tile, at)?);
         }
@@ -1485,11 +1540,9 @@ impl Device {
         let arc_tile = arc::arc_tile();
         let qcb = u64::from(self.arc_word(arc_tile, arc::reset_scratch(11))?);
         if !arc::is_within_csm(qcb, 8) {
-            eprintln!(
-                "libskamandros: the ARC's message-queue control block is at {qcb:#x}, outside \
-                 its CSM"
-            );
-            return Err(ttStatus::TT_ERROR_TELEMETRY);
+            let refused = ttStatus::TT_ERROR_TELEMETRY;
+            eprintln!("libskamandros: {refused}: the ARC's message-queue control block is at {qcb:#x}, outside its CSM");
+            return Err(refused);
         }
         let mut block = [0u8; 8];
         self.window_read(arc_tile, qcb, &mut block)?;
@@ -1499,19 +1552,16 @@ impl Device {
         let entries =
             u64::from(u32::from_le_bytes(block[4..8].try_into().expect("four bytes")) & 0xFF);
         if base == 0 || entries == 0 {
-            eprintln!(
-                "libskamandros: the ARC published no message queue (base {base:#x}, {entries} \
-                 entries)"
-            );
-            return Err(ttStatus::TT_ERROR_TELEMETRY);
+            let refused = ttStatus::TT_ERROR_TELEMETRY;
+            eprintln!("libskamandros: {refused}: the ARC published no message queue (base {base:#x}, {entries} entries)");
+            return Err(refused);
         }
         let queue_bytes = ARC_QUEUE_HEADER_BYTES + 2 * entries * ARC_QUEUE_ENTRY_BYTES;
         let queue = base + ARC_APPLICATION_QUEUE * queue_bytes;
         if !arc::is_within_csm(queue, queue_bytes) {
-            eprintln!(
-                "libskamandros: the ARC's application queue at {queue:#x} is outside its CSM"
-            );
-            return Err(ttStatus::TT_ERROR_TELEMETRY);
+            let refused = ttStatus::TT_ERROR_TELEMETRY;
+            eprintln!("libskamandros: {refused}: the ARC's application queue at {queue:#x} ({queue_bytes} bytes) is outside its CSM");
+            return Err(refused);
         }
         let slots = 2 * entries;
         let started = std::time::Instant::now();
@@ -1527,8 +1577,9 @@ impl Device {
                 break;
             }
             if started.elapsed() >= ARC_MESSAGE_TIMEOUT {
-                eprintln!("libskamandros: the ARC's request queue is full");
-                return Err(ttStatus::TT_ERROR_DEVICE);
+                let refused = ttStatus::TT_ERROR_DEVICE;
+                eprintln!("libskamandros: {refused}: the ARC's request queue for message {code:#04x} is still full after {ARC_MESSAGE_TIMEOUT:?} (write pointer {wptr}, read pointer {rptr}, {entries} entries a buffer)");
+                return Err(refused);
             }
             std::thread::sleep(std::time::Duration::from_micros(50));
         }
@@ -1566,8 +1617,9 @@ impl Device {
                 break;
             }
             if started.elapsed() >= ARC_MESSAGE_TIMEOUT {
-                eprintln!("libskamandros: no ARC response to message {code:#04x}");
-                return Err(ttStatus::TT_ERROR_DEVICE);
+                let refused = ttStatus::TT_ERROR_DEVICE;
+                eprintln!("libskamandros: {refused}: no ARC response to message {code:#04x} after {ARC_MESSAGE_TIMEOUT:?} (response write pointer stayed at {rptr}, {entries} entries a buffer)");
+                return Err(refused);
             }
             std::thread::sleep(std::time::Duration::from_micros(50));
         }
@@ -1581,8 +1633,9 @@ impl Device {
         let word = u32::from_le_bytes(response[0..4].try_into().expect("four bytes"));
         let status = word & 0xFF;
         if status >= ARC_RESPONSE_OK_LIMIT {
-            eprintln!("libskamandros: the ARC refused message {code:#04x}: status {status:#04x}");
-            return Err(ttStatus::TT_ERROR_DEVICE);
+            let refused = ttStatus::TT_ERROR_DEVICE;
+            eprintln!("libskamandros: {refused}: the ARC refused message {code:#04x} with response status {status:#04x} (the limit for a success is below {ARC_RESPONSE_OK_LIMIT:#04x})");
+            return Err(refused);
         }
         Ok(word >> 16)
     }
@@ -1622,10 +1675,9 @@ impl Device {
         };
         let exit = self.arc_msg(code)?;
         if exit != 0 {
-            eprintln!(
-                "libskamandros: the ARC returned exit code {exit} for AICLK message {code:#04x}"
-            );
-            return Err(ttStatus::TT_ERROR_DEVICE);
+            let refused = ttStatus::TT_ERROR_DEVICE;
+            eprintln!("libskamandros: {refused}: the ARC returned exit code {exit} for AICLK message {code:#04x} (busy {busy})");
+            return Err(refused);
         }
         let Some(target) = target else {
             eprintln!(
@@ -1674,8 +1726,9 @@ impl Device {
     /// physical tile follows the column list.
     pub fn tile_at(&self, x: u32, y: u32) -> Result<NocCoord, ttStatus> {
         if x as usize >= self.columns || y as usize >= self.rows() {
-            let _ = (x, y, self.columns, self.rows());
-            return Err(ttStatus::TT_ERROR_GRID);
+            let status = ttStatus::TT_ERROR_GRID;
+            eprintln!("libskamandros: {status}: logical ({x}, {y}) is outside the grid, which is {} columns by {} rows", self.columns, self.rows());
+            return Err(status);
         }
         Ok(self.tiles[y as usize * self.columns + x as usize])
     }
@@ -1704,7 +1757,9 @@ impl Device {
     pub(crate) fn dram_at(&self, address: u64) -> Result<(u8, u64), ttStatus> {
         if address & INTERLEAVED_TAG != 0 {
             // A striped tensor has no single channel; its pages do.
-            return Err(ttStatus::TT_ERROR_DRAM_RANGE);
+            let status = ttStatus::TT_ERROR_DRAM_RANGE;
+            eprintln!("libskamandros: {status}: {address:#x} is a striped-tensor handle (bit 63 set), not a flat DRAM address");
+            return Err(status);
         }
         let dram = self.dram()?;
         let channel_bytes = dram.channel_bytes();
@@ -1713,7 +1768,11 @@ impl Device {
         let channel = u8::try_from(channel)
             .ok()
             .filter(|index| dram.endpoint(*index).is_some())
-            .ok_or(ttStatus::TT_ERROR_DRAM_RANGE)?;
+            .ok_or_else(|| {
+                let status = ttStatus::TT_ERROR_DRAM_RANGE;
+                eprintln!("libskamandros: {status}: {address:#x} is channel {channel} of {channel_bytes} byte channels, which this chip has no endpoint for");
+                status
+            })?;
         Ok((channel, offset))
     }
 
@@ -1732,7 +1791,9 @@ impl Device {
 
     pub fn alloc_dram(&mut self, bytes: usize) -> Result<u64, ttStatus> {
         if bytes == 0 {
-            return Err(ttStatus::TT_ERROR_ALLOC_ZERO);
+            let status = ttStatus::TT_ERROR_ALLOC_ZERO;
+            eprintln!("libskamandros: {status}: a DRAM allocation of 0 bytes was requested");
+            return Err(status);
         }
         let bytes = bytes as u64;
         let dram = self.dram()?;
@@ -1749,8 +1810,9 @@ impl Device {
             }
         }
         let Some((index, used)) = best else {
-            let _ = bytes;
-            return Err(ttStatus::TT_ERROR_DRAM_FULL);
+            let status = ttStatus::TT_ERROR_DRAM_FULL;
+            eprintln!("libskamandros: {status}: no channel of {channel_bytes} bytes holds {bytes} more bytes; the cursors are {:?}", self.dram_used);
+            return Err(status);
         };
         let at = used.next_multiple_of(64);
         self.dram_used[usize::from(index)] = at + bytes;
@@ -1775,12 +1837,16 @@ impl Device {
     /// read the layout back from it.
     pub fn alloc_interleaved(&mut self, bytes: usize, page: usize) -> Result<u64, ttStatus> {
         if bytes == 0 || page == 0 {
-            return Err(ttStatus::TT_ERROR_ALLOC_ZERO);
+            let status = ttStatus::TT_ERROR_ALLOC_ZERO;
+            eprintln!("libskamandros: {status}: a striped allocation was asked for {bytes} bytes in {page} byte pages");
+            return Err(status);
         }
         let dram = self.dram()?;
         let channel_bytes = dram.channel_bytes();
         if page as u64 > channel_bytes {
-            return Err(ttStatus::TT_ERROR_DRAM_RANGE);
+            let status = ttStatus::TT_ERROR_DRAM_RANGE;
+            eprintln!("libskamandros: {status}: a {page} byte page is larger than the {channel_bytes} bytes a channel holds");
+            return Err(status);
         }
         let pages = bytes.div_ceil(page);
         let channels = dram.channels();
@@ -1791,10 +1857,15 @@ impl Device {
             let used = self.dram_used[usize::from(*index)].next_multiple_of(64);
             let end = used
                 .checked_add(per_channel as u64)
-                .ok_or(ttStatus::TT_ERROR_DRAM_ADDRESS_OVERFLOW)?;
+                .ok_or_else(|| {
+                    let status = ttStatus::TT_ERROR_DRAM_ADDRESS_OVERFLOW;
+                    eprintln!("libskamandros: {status}: channel {index} has {used} bytes handed out, and {per_channel} more overflow the address space");
+                    status
+                })?;
             if end > channel_bytes {
-                let _ = (bytes, page);
-                return Err(ttStatus::TT_ERROR_DRAM_FULL);
+                let status = ttStatus::TT_ERROR_DRAM_FULL;
+                eprintln!("libskamandros: {status}: a striped allocation of {bytes} bytes in {page} byte pages needs {per_channel} bytes a channel, and channel {index} would end at {end}, past the {channel_bytes} bytes it holds");
+                return Err(status);
             }
             base.push(used);
         }
@@ -1826,7 +1897,11 @@ impl Device {
     ) -> Result<(), ttStatus> {
         let (page, base) = match self.interleaved_at(handle) {
             Some(layout) => (layout.page as usize, layout.base.clone()),
-            None => return Err(ttStatus::TT_ERROR_DRAM_RANGE),
+            None => {
+                let status = ttStatus::TT_ERROR_DRAM_RANGE;
+                eprintln!("libskamandros: {status}: {handle:#x} names no striped tensor this device allocated ({} allocated)", self.interleaved.len());
+                return Err(status);
+            }
         };
         let channel_bytes = self.dram()?.channel_bytes();
         let channels = base.len();
@@ -1843,7 +1918,11 @@ impl Device {
     fn dram_read_interleaved(&mut self, handle: u64, out: &mut [u8]) -> Result<(), ttStatus> {
         let (page, base) = match self.interleaved_at(handle) {
             Some(layout) => (layout.page as usize, layout.base.clone()),
-            None => return Err(ttStatus::TT_ERROR_DRAM_RANGE),
+            None => {
+                let status = ttStatus::TT_ERROR_DRAM_RANGE;
+                eprintln!("libskamandros: {status}: {handle:#x} names no striped tensor this device allocated ({} allocated)", self.interleaved.len());
+                return Err(status);
+            }
         };
         let channels = base.len();
         let channel_bytes = self.dram()?.channel_bytes();
@@ -1882,7 +1961,11 @@ impl Device {
         let (index, _) = self.dram_at(address)?;
         match self.dram()? {
             DramModel::Blackhole(dram) => {
-                let channel = dram.channel(index).ok_or(ttStatus::TT_ERROR_DRAM_RANGE)?;
+                let channel = dram.channel(index).ok_or_else(|| {
+                    let status = ttStatus::TT_ERROR_DRAM_RANGE;
+                    eprintln!("libskamandros: {status}: Blackhole's DRAM table has no channel {index} (address {address:#x})");
+                    status
+                })?;
                 let ep = channel.preferred(niu);
                 Ok(Endpoint {
                     x: ep.x(),
@@ -1894,7 +1977,11 @@ impl Device {
             // One NIU, one endpoint per channel, and the coordinate is the
             // transaction's own register (`tt_isa::arch::quasar::noc`).
             DramModel::Quasar(dram) => {
-                let channel = dram.channel(index).ok_or(ttStatus::TT_ERROR_DRAM_RANGE)?;
+                let channel = dram.channel(index).ok_or_else(|| {
+                    let status = ttStatus::TT_ERROR_DRAM_RANGE;
+                    eprintln!("libskamandros: {status}: Quasar's DRAM table has no channel {index} (address {address:#x})");
+                    status
+                })?;
                 let ep = channel.preferred();
                 Ok(Endpoint {
                     x: ep.x(),
@@ -1921,13 +2008,18 @@ impl Device {
             .checked_add(bytes.len() as u64)
             .is_none_or(|end| end > dram.channel_bytes())
         {
-            let _ = (bytes.len(), address);
-            return Err(ttStatus::TT_ERROR_DRAM_RANGE);
+            let status = ttStatus::TT_ERROR_DRAM_RANGE;
+            eprintln!("libskamandros: {status}: a write of {} bytes at {address:#x} (channel {index}, offset {offset:#x}) runs past the {} bytes a channel holds", bytes.len(), dram.channel_bytes());
+            return Err(status);
         }
         if crate::host_dma::admits(self, bytes.len()) {
             return self.mover_write_channel(index, offset, bytes);
         }
-        let ep = dram.endpoint(index).ok_or(ttStatus::TT_ERROR_DRAM_RANGE)?;
+        let ep = dram.endpoint(index).ok_or_else(|| {
+            let status = ttStatus::TT_ERROR_DRAM_RANGE;
+            eprintln!("libskamandros: {status}: this chip's DRAM model has no endpoint for channel {index} (write at {address:#x})");
+            status
+        })?;
         if DMA_ENABLED && bytes.len() >= DMA_MIN && self.dma_write(ep, offset, bytes)? {
             // The engine's completion flag is the transfer's witness; the window
             // read is a second one, from the endpoint the data went out of.
@@ -1971,10 +2063,15 @@ impl Device {
             .checked_add(out.len() as u64)
             .is_none_or(|end| end > dram.channel_bytes())
         {
-            let _ = (out.len(), address);
-            return Err(ttStatus::TT_ERROR_DRAM_RANGE);
+            let status = ttStatus::TT_ERROR_DRAM_RANGE;
+            eprintln!("libskamandros: {status}: a read of {} bytes at {address:#x} (channel {index}, offset {offset:#x}) runs past the {} bytes a channel holds", out.len(), dram.channel_bytes());
+            return Err(status);
         }
-        let ep = dram.endpoint(index).ok_or(ttStatus::TT_ERROR_DRAM_RANGE)?;
+        let ep = dram.endpoint(index).ok_or_else(|| {
+            let status = ttStatus::TT_ERROR_DRAM_RANGE;
+            eprintln!("libskamandros: {status}: this chip's DRAM model has no endpoint for channel {index} (read at {address:#x})");
+            status
+        })?;
         self.window_read(ep, offset, out)
     }
 
@@ -2013,13 +2110,9 @@ impl Device {
             }
             polls += 1;
             if polls == L1_BARRIER_POLLS {
-                eprintln!(
-                    "libskamandros: the L1 barrier word at {barrier:#x} of tile ({}, {}) did not \
-                     show {flag:#04x}; the host's writes are not reaching the tile",
-                    self.tile.x(),
-                    self.tile.y()
-                );
-                return Err(ttStatus::TT_ERROR_DEVICE);
+                let status = ttStatus::TT_ERROR_DEVICE;
+                eprintln!("libskamandros: {status}: the L1 barrier word at {barrier:#x} of tile ({}, {}) did not show {flag:#04x} in {L1_BARRIER_POLLS} reads; the host's writes are not reaching the tile", self.tile.x(), self.tile.y());
+                return Err(status);
             }
         }
         Ok(())
@@ -2198,31 +2291,55 @@ impl Device {
         self.l1_write(at, image)?;
         // A stale status word would satisfy the wait before the image runs.
         self.write32(mailbox::STATUS, 0)?;
-        let reset_pc =
-            Blackhole::reset_pc_register(core).map_err(|_| ttStatus::TT_ERROR_RESET_PC)?;
+        let reset_pc = Blackhole::reset_pc_register(core).map_err(|e| {
+            let status = ttStatus::TT_ERROR_RESET_PC;
+            eprintln!(
+                "libskamandros: {status}: Blackhole has no reset-PC register for {core:?}: {e}"
+            );
+            status
+        })?;
         match reset_pc {
             Some(pc) => {
                 self.write32(pc, at as u32)?;
                 let override_ = Blackhole::reset_pc_override(core)
-                    .map_err(|_| ttStatus::TT_ERROR_RESET_PC)?
+                    .map_err(|e| {
+                        let status = ttStatus::TT_ERROR_RESET_PC;
+                        eprintln!(
+                            "libskamandros: {status}: Blackhole has no reset-PC override for \
+                             {core:?} at {at:#x}: {e}"
+                        );
+                        status
+                    })?
                     .expect("a core with a reset PC has an override");
                 let (reg, bit) = override_;
                 let current = self.read32(reg)?;
                 self.write32(reg, current | bit)?;
             }
             None if at
-                == u64::from(
-                    Blackhole::default_reset_pc(core).map_err(|_| ttStatus::TT_ERROR_RESET_PC)?,
-                ) => {}
+                == u64::from(Blackhole::default_reset_pc(core).map_err(|e| {
+                    let status = ttStatus::TT_ERROR_RESET_PC;
+                    eprintln!(
+                        "libskamandros: {status}: Blackhole has no default reset PC to compare \
+                         {at:#x} with for {core:?}: {e}"
+                    );
+                    status
+                })?) => {}
             None => {
                 let entry = i32::try_from(at).ok().filter(|n| *n < 0x8_0000);
                 let Some(entry) = entry else {
-                    let _ = at;
-                    return Err(ttStatus::TT_ERROR_RESET_PC);
+                    let status = ttStatus::TT_ERROR_RESET_PC;
+                    eprintln!("libskamandros: {status}: {core:?} is hardwired to its reset PC, and {at:#x} is not an address a `jal` there can reach (it must fit i32 and stay below 0x80000)");
+                    return Err(status);
                 };
                 let jump = crate::riscv::jal(0, entry);
-                let entry_pc =
-                    Blackhole::default_reset_pc(core).map_err(|_| ttStatus::TT_ERROR_RESET_PC)?;
+                let entry_pc = Blackhole::default_reset_pc(core).map_err(|e| {
+                    let status = ttStatus::TT_ERROR_RESET_PC;
+                    eprintln!(
+                        "libskamandros: {status}: Blackhole has no default reset PC to write \
+                         {core:?}'s jump to {at:#x} at: {e}"
+                    );
+                    status
+                })?;
                 self.l1_write(u64::from(entry_pc), &jump.to_le_bytes())?;
             }
         }
@@ -2269,8 +2386,9 @@ impl Device {
             }
             if value == status::PANICKED {
                 let code = self.read32(mailbox::PANIC_CODE)?;
-                let _ = code;
-                return Err(ttStatus::TT_ERROR_FIRMWARE_PANIC);
+                let refused = ttStatus::TT_ERROR_FIRMWARE_PANIC;
+                eprintln!("libskamandros: {refused}: tile ({}, {}) wrote PANICKED at {address:#x} with panic code {code}", self.tile.x(), self.tile.y());
+                return Err(refused);
             }
             let expired = if self.link.is_simulated() {
                 waited >= BUDGET
@@ -2288,11 +2406,9 @@ impl Device {
                 // the only thing that distinguishes a core that never left
                 // reset from one blocked inside its program.
                 let (x, y) = (self.tile.x(), self.tile.y());
-                eprintln!(
-                    "libskamandros: no answer at {address:#x} on tile ({x}, {y}) after {limit:?}; \
-                     it still reads {value:#010x}"
-                );
-                return Err(ttStatus::TT_ERROR_FIRMWARE_TIMEOUT);
+                let status = ttStatus::TT_ERROR_FIRMWARE_TIMEOUT;
+                eprintln!("libskamandros: {status}: no answer at {address:#x} on tile ({x}, {y}) after {limit:?}; it still reads {value:#010x}");
+                return Err(status);
             }
             self.clock(CYCLES_PER_POLL);
             waited += u64::from(CYCLES_PER_POLL);
@@ -2375,7 +2491,11 @@ impl Device {
         // A build without the `firmware` feature carries no images to start,
         // so a launch in it is refused instead of leaving held cores behind.
         #[cfg(not(feature = "firmware"))]
-        return Err(ttStatus::TT_ERROR_UNSUPPORTED);
+        {
+            let status = ttStatus::TT_ERROR_UNSUPPORTED;
+            eprintln!("libskamandros: {status}: this build has no `firmware` feature, so it carries no executor image to start on tile ({}, {})", self.tile.x(), self.tile.y());
+            return Err(status);
+        }
         #[cfg(feature = "firmware")]
         {
             if self
@@ -2479,11 +2599,14 @@ impl Device {
     /// not carry the program (tt-metal's `kernel_text_offset`).
     pub fn place(&mut self, at: u32, words: &[u32]) -> Result<(), ttStatus> {
         if words.is_empty() {
-            return Err(ttStatus::TT_ERROR_EMPTY_PROGRAM);
+            let status = ttStatus::TT_ERROR_EMPTY_PROGRAM;
+            eprintln!("libskamandros: {status}: a program of no words was given to place at {at:#x}");
+            return Err(status);
         }
         if words.len() as u64 > u64::from(mailbox::MAX_WORDS) {
-            let _ = words.len();
-            return Err(ttStatus::TT_ERROR_PROGRAM_TOO_LONG);
+            let status = ttStatus::TT_ERROR_PROGRAM_TOO_LONG;
+            eprintln!("libskamandros: {status}: a program of {} words was given to place at {at:#x}, and a launch message names at most {}", words.len(), mailbox::MAX_WORDS);
+            return Err(status);
         }
         // FNV-1a: enough to skip rewriting an unchanged program, not a
         // correctness check on the words.
@@ -2578,7 +2701,9 @@ impl Device {
                         self.read32(mb.panic_code())?
                     );
                 }
-                return Err(ttStatus::TT_ERROR_PROGRAM_REFUSED);
+                let status = ttStatus::TT_ERROR_PROGRAM_REFUSED;
+                eprintln!("libskamandros: {status}: tile ({}, {}) wrote PANICKED while the launch waited for generation {generation}", self.tile.x(), self.tile.y());
+                return Err(status);
             }
             let expired = if self.link.is_simulated() {
                 waited >= BUDGET
@@ -2708,7 +2833,9 @@ impl Device {
                         eprintln!("  semaphores 0..8 at {sem_base:#x}: {sems:#010x?}");
                     }
                 }
-                return Err(ttStatus::TT_ERROR_FIRMWARE_TIMEOUT);
+                let status = ttStatus::TT_ERROR_FIRMWARE_TIMEOUT;
+                eprintln!("libskamandros: {status}: tile ({}, {}) did not acknowledge generation {generation} at {:#x} within {limit:?}", self.tile.x(), self.tile.y(), mb.ack());
+                return Err(status);
             }
             self.clock(CYCLES_PER_POLL);
             waited += u64::from(CYCLES_PER_POLL);
@@ -2726,11 +2853,14 @@ impl Device {
         args: &[u32],
     ) -> Result<u32, ttStatus> {
         if words.is_empty() {
-            return Err(ttStatus::TT_ERROR_EMPTY_PROGRAM);
+            let status = ttStatus::TT_ERROR_EMPTY_PROGRAM;
+            eprintln!("libskamandros: {status}: no program words were given to run at {program_at:#x}");
+            return Err(status);
         }
         if (program_at as u64) + 4 * words.len() as u64 > args_at as u64 {
-            let _ = (program_at, args_at);
-            return Err(ttStatus::TT_ERROR_PROGRAM_OVERLAPS_ARGS);
+            let status = ttStatus::TT_ERROR_PROGRAM_OVERLAPS_ARGS;
+            eprintln!("libskamandros: {status}: a program of {} words at {program_at:#x} ends at {:#x}, past the arguments base {args_at:#x}", words.len(), (program_at as u64) + 4 * words.len() as u64);
+            return Err(status);
         }
         self.place(program_at, words)?;
         let args_bytes: Vec<u8> = args.iter().flat_map(|w| w.to_le_bytes()).collect();
@@ -2791,9 +2921,15 @@ impl Device {
     /// engine's `SOFT_RESET_0`).
     pub fn quasar_set_reset(&mut self, core: Core, held: bool) -> Result<(), ttStatus> {
         if self.arch != Architecture::Quasar {
-            return Err(ttStatus::TT_ERROR_UNSUPPORTED);
+            let status = ttStatus::TT_ERROR_UNSUPPORTED;
+            eprintln!("libskamandros: {status}: Quasar's hart reset registers are being driven, and this device is {}", self.arch.name());
+            return Err(status);
         }
-        let (register, bit) = Quasar::reset(core).map_err(|_| ttStatus::TT_ERROR_RESET_PC)?;
+        let (register, bit) = Quasar::reset(core).map_err(|e| {
+            let status = ttStatus::TT_ERROR_RESET_PC;
+            eprintln!("libskamandros: {status}: Quasar has no reset bit for {core:?}: {e}");
+            status
+        })?;
         match core {
             Core::Dm(_) => {
                 // A mover holds reset with the bit clear and runs with it set.
@@ -2814,7 +2950,11 @@ impl Device {
                 };
                 self.write32(register, value)
             }
-            Core::B | Core::T0 | Core::T1 | Core::T2 | Core::NC => Err(ttStatus::TT_ERROR_RESET_PC),
+            Core::B | Core::T0 | Core::T1 | Core::T2 | Core::NC => {
+                let status = ttStatus::TT_ERROR_RESET_PC;
+                eprintln!("libskamandros: {status}: Quasar's reset path covers its movers and TRISCs, and {core:?} is neither");
+                Err(status)
+            }
         }
     }
 
@@ -2827,34 +2967,84 @@ impl Device {
     /// registers).
     pub fn quasar_start_at(&mut self, core: Core, at: u64) -> Result<(), ttStatus> {
         if self.arch != Architecture::Quasar {
-            return Err(ttStatus::TT_ERROR_UNSUPPORTED);
+            let status = ttStatus::TT_ERROR_UNSUPPORTED;
+            eprintln!("libskamandros: {status}: Quasar's boot vectors are being written, and this device is {}", self.arch.name());
+            return Err(status);
         }
         match core {
             Core::Dm(_) => {
-                let at = i32::try_from(at).map_err(|_| ttStatus::TT_ERROR_RESET_PC)?;
+                let at = i32::try_from(at).map_err(|_| {
+                    let status = ttStatus::TT_ERROR_RESET_PC;
+                    eprintln!(
+                        "libskamandros: {status}: a mover boots through a `jal` at L1 word 0, and \
+                         {at:#x} does not fit its signed offset"
+                    );
+                    status
+                })?;
                 let jump = crate::riscv::jal(0, at);
                 self.l1_write(0, &jump.to_le_bytes())
             }
             Core::Math { .. } => {
-                let at = u32::try_from(at).map_err(|_| ttStatus::TT_ERROR_RESET_PC)?;
+                let at = u32::try_from(at).map_err(|_| {
+                    let status = ttStatus::TT_ERROR_RESET_PC;
+                    eprintln!(
+                        "libskamandros: {status}: a TRISC's reset-PC register is one word, and \
+                         {at:#x} does not fit it"
+                    );
+                    status
+                })?;
                 let pc = Quasar::reset_pc_register(core)
-                    .map_err(|_| ttStatus::TT_ERROR_RESET_PC)?
-                    .ok_or(ttStatus::TT_ERROR_RESET_PC)?;
+                    .map_err(|e| {
+                        let status = ttStatus::TT_ERROR_RESET_PC;
+                        eprintln!(
+                            "libskamandros: {status}: Quasar has no reset-PC register for \
+                             {core:?}: {e}"
+                        );
+                        status
+                    })?
+                    .ok_or_else(|| {
+                        let status = ttStatus::TT_ERROR_RESET_PC;
+                        eprintln!(
+                            "libskamandros: {status}: {core:?} has no reset-PC register, so it \
+                             cannot be pointed at {at:#x}"
+                        );
+                        status
+                    })?;
                 self.write32(pc, at)?;
                 let (register, bit) = Quasar::reset_pc_override(core)
-                    .map_err(|_| ttStatus::TT_ERROR_RESET_PC)?
-                    .ok_or(ttStatus::TT_ERROR_RESET_PC)?;
+                    .map_err(|e| {
+                        let status = ttStatus::TT_ERROR_RESET_PC;
+                        eprintln!(
+                            "libskamandros: {status}: Quasar has no reset-PC override for \
+                             {core:?}: {e}"
+                        );
+                        status
+                    })?
+                    .ok_or_else(|| {
+                        let status = ttStatus::TT_ERROR_RESET_PC;
+                        eprintln!(
+                            "libskamandros: {status}: {core:?} has no reset-PC override, so its \
+                             reset PC at {pc:#x} would not be used"
+                        );
+                        status
+                    })?;
                 let current = self.read32(register)?;
                 self.write32(register, current | bit)
             }
-            Core::B | Core::T0 | Core::T1 | Core::T2 | Core::NC => Err(ttStatus::TT_ERROR_RESET_PC),
+            Core::B | Core::T0 | Core::T1 | Core::T2 | Core::NC => {
+                let status = ttStatus::TT_ERROR_RESET_PC;
+                eprintln!("libskamandros: {status}: Quasar's boot vectors belong to its movers and TRISCs, and {core:?} is neither");
+                Err(status)
+            }
         }
     }
 
     /// Stage a Quasar launch's program address, length and arguments base.
     pub fn quasar_prepare(&mut self, text: u32, words: u32, args: u32) -> Result<(), ttStatus> {
         if self.arch != Architecture::Quasar {
-            return Err(ttStatus::TT_ERROR_UNSUPPORTED);
+            let status = ttStatus::TT_ERROR_UNSUPPORTED;
+            eprintln!("libskamandros: {status}: a Quasar launch is being staged on a {} device", self.arch.name());
+            return Err(status);
         }
         self.stage_words(quasar_mailbox::PROGRAM_ADDR, &[text])?;
         self.stage_words(quasar_mailbox::PROGRAM_LEN, &[words])?;
@@ -2865,7 +3055,9 @@ impl Device {
     /// Start the staged Quasar launch with a fresh generation, and return it.
     pub fn quasar_start(&mut self) -> Result<u32, ttStatus> {
         if self.arch != Architecture::Quasar {
-            return Err(ttStatus::TT_ERROR_UNSUPPORTED);
+            let status = ttStatus::TT_ERROR_UNSUPPORTED;
+            eprintln!("libskamandros: {status}: a Quasar launch generation is being written on a {} device", self.arch.name());
+            return Err(status);
         }
         self.launch_seq = self.launch_seq.wrapping_add(1).max(1);
         let generation = self.launch_seq;
@@ -2902,13 +3094,9 @@ impl Device {
                 return Ok(());
             }
             if self.read32(quasar_mailbox::STATUS)? == status::PANICKED {
-                eprintln!(
-                    "libskamandros: tile ({}, {}) panicked with code {}",
-                    self.tile.x(),
-                    self.tile.y(),
-                    self.read32(quasar_mailbox::PANIC_CODE)?
-                );
-                return Err(ttStatus::TT_ERROR_PROGRAM_REFUSED);
+                let refused = ttStatus::TT_ERROR_PROGRAM_REFUSED;
+                eprintln!("libskamandros: {refused}: tile ({}, {}) wrote PANICKED with code {} while the launch waited for generation {generation}", self.tile.x(), self.tile.y(), self.read32(quasar_mailbox::PANIC_CODE)?);
+                return Err(refused);
             }
             let expired = if self.link.is_simulated() {
                 waited >= BUDGET
@@ -2920,12 +3108,9 @@ impl Device {
                 elapsed >= limit
             };
             if expired {
-                eprintln!(
-                    "libskamandros: tile ({}, {}) did not acknowledge generation {generation}",
-                    self.tile.x(),
-                    self.tile.y()
-                );
-                return Err(ttStatus::TT_ERROR_FIRMWARE_TIMEOUT);
+                let status = ttStatus::TT_ERROR_FIRMWARE_TIMEOUT;
+                eprintln!("libskamandros: {status}: tile ({}, {}) did not acknowledge generation {generation} at {:#x} within {limit:?}", self.tile.x(), self.tile.y(), quasar_mailbox::ACK);
+                return Err(status);
             }
             self.clock(CYCLES_PER_POLL);
             waited += u64::from(CYCLES_PER_POLL);
@@ -2938,7 +3123,9 @@ impl Device {
     /// dispatch firmware runs, so stopping a launch is the host's own sequence.
     pub fn quasar_quiesce(&mut self) -> Result<(), ttStatus> {
         if self.arch != Architecture::Quasar {
-            return Err(ttStatus::TT_ERROR_UNSUPPORTED);
+            let status = ttStatus::TT_ERROR_UNSUPPORTED;
+            eprintln!("libskamandros: {status}: Quasar's harts and launch words are being held, and this device is {}", self.arch.name());
+            return Err(status);
         }
         let tiles = self.tiles.clone();
         let mut first: Result<(), ttStatus> = Ok(());
@@ -3005,7 +3192,9 @@ impl Device {
         // yet, so a host access is refused instead of being aimed at an
         // address the model may not decode.
         if self.arch != Architecture::Blackhole {
-            return Err(ttStatus::TT_ERROR_UNSUPPORTED);
+            let status = ttStatus::TT_ERROR_UNSUPPORTED;
+            eprintln!("libskamandros: {status}: window {window}'s TLB configuration is Blackhole's, and this device is {} (address {address:#x})", self.arch.name());
+            return Err(status);
         }
         let words = tlb_words(address, tile, write, ordering)?;
         // `libttsim` does not model the static virtual channel: its Blackhole
@@ -3131,9 +3320,12 @@ impl Device {
         self.retarget_in(window, tile, base, write, ordering)?;
         let words = tlb_words(base, tile, write, ordering)?;
         let at = TLB_CONFIG_BASE + 12 * u64::from(window);
+        let mut read: [Option<u32>; 3] = [None; 3];
         for attempt in 0..CONFIG_POLLS {
-            let landed =
-                (0..3).all(|i| self.bar_read32(at + 4 * i).ok() == Some(words[i as usize]));
+            let landed = (0..3).all(|i| {
+                read[i as usize] = self.bar_read32(at + 4 * i).ok();
+                read[i as usize] == Some(words[i as usize])
+            });
             if landed {
                 return Ok(());
             }
@@ -3141,7 +3333,9 @@ impl Device {
                 break;
             }
         }
-        Err(ttStatus::TT_ERROR_DEVICE)
+        let status = ttStatus::TT_ERROR_DEVICE;
+        eprintln!("libskamandros: {status}: window {window}'s configuration words at {at:#x} read {read:08x?} over {CONFIG_POLLS} reads, not {words:08x?} (tile ({}, {}), {write} window, base {base:#x})", tile.x(), tile.y());
+        Err(status)
     }
 
     /// The pinned DMA buffer, allocated on first use.
@@ -3190,9 +3384,18 @@ impl Device {
             // window's offset in BAR0 (`architecture_tlbs.cpp:22-40`: the 2 MiB
             // class's `bar_offset` is 0, so the address is `id * 2 MiB`).
             let window_axi = u64::from(window) * WINDOW_SIZE + offset;
-            let axi = u32::try_from(window_axi).map_err(|_| ttStatus::TT_ERROR_ARGUMENT)?;
+            let axi = u32::try_from(window_axi).map_err(|_| {
+                let status = ttStatus::TT_ERROR_ARGUMENT;
+                eprintln!(
+                    "libskamandros: {status}: window {window} at offset {offset:#x} has AXI \
+                     address {window_axi:#x}, which does not fit the word the engine is given"
+                );
+                status
+            })?;
             let Link::Driver(kmd) = &self.link else {
-                return Err(ttStatus::TT_ERROR_UNSUPPORTED);
+                let status = ttStatus::TT_ERROR_UNSUPPORTED;
+                eprintln!("libskamandros: {status}: the DMA engine is reached only through the tt-kmd link, and this device is the simulator ({here} bytes at {at:#x})");
+                return Err(status);
             };
             kmd.dma_h2d(axi, &bytes[done..done + here], dma)?;
             done += here;
@@ -3201,12 +3404,15 @@ impl Device {
     }
 
     fn check_l1(&self, address: u64, len: usize) -> Result<(), ttStatus> {
-        let end = address
-            .checked_add(len as u64)
-            .ok_or(ttStatus::TT_ERROR_L1_ADDRESS_OVERFLOW)?;
+        let end = address.checked_add(len as u64).ok_or_else(|| {
+            let status = ttStatus::TT_ERROR_L1_ADDRESS_OVERFLOW;
+            eprintln!("libskamandros: {status}: an L1 access of {len} bytes at {address:#x} overflows the address space");
+            status
+        })?;
         if end > self.arch.l1_size() {
-            let _ = (address, end);
-            return Err(ttStatus::TT_ERROR_L1_ACCESS);
+            let status = ttStatus::TT_ERROR_L1_ACCESS;
+            eprintln!("libskamandros: {status}: an L1 access of {len} bytes at {address:#x} ends at {end:#x}, past the {:#x} bytes of {} L1", self.arch.l1_size(), self.arch.name());
+            return Err(status);
         }
         Ok(())
     }
@@ -3236,19 +3442,24 @@ impl Device {
 /// the configuration array.
 fn check_bar0(offset: u64, len: usize) -> Result<(), ttStatus> {
     if len == 0 {
-        return Err(ttStatus::TT_ERROR_BAR0_ZERO_LENGTH);
+        let status = ttStatus::TT_ERROR_BAR0_ZERO_LENGTH;
+        eprintln!("libskamandros: {status}: a zero-length BAR0 access at offset {offset:#x}");
+        return Err(status);
     }
-    let end = offset
-        .checked_add(len as u64)
-        .ok_or(ttStatus::TT_ERROR_BAR0_OVERFLOW)?;
+    let end = offset.checked_add(len as u64).ok_or_else(|| {
+        let status = ttStatus::TT_ERROR_BAR0_OVERFLOW;
+        eprintln!("libskamandros: {status}: a BAR0 access of {len} bytes at offset {offset:#x} overflows the address space");
+        status
+    })?;
     let in_aperture = end <= 202 * WINDOW_SIZE;
     let in_config = offset >= TLB_CONFIG_BASE && end <= TLB_CONFIG_BASE + 210 * 12;
     // The ARC's APB window, the last MiB of BAR0: `ARC_APB_BAR0_XBAR_OFFSET_START`
     // (`blackhole_implementation.hpp:222`), where the message-queue doorbell is.
     let in_arc_apb = offset >= ARC_APB_BAR0 && end <= crate::kmd::BAR0_BYTES;
     if !in_aperture && !in_config && !in_arc_apb {
-        let _ = (offset, end);
-        return Err(ttStatus::TT_ERROR_BAR0_NOT_DECODED);
+        let status = ttStatus::TT_ERROR_BAR0_NOT_DECODED;
+        eprintln!("libskamandros: {status}: a BAR0 access of {len} bytes at {offset:#x} (ending {end:#x}) is outside the window apertures, the TLB configuration array and the ARC's APB");
+        return Err(status);
     }
     Ok(())
 }
@@ -3273,8 +3484,9 @@ const SIM_TLB_CFG2_UNMODELLED: u32 = (0b11 << 6) | (1 << 9) | (1 << 11) | (0b11 
 /// trip.
 fn tlb_words(base_address: u64, tile: NocCoord, write: bool, ordering: u64) -> Result<[u32; 3], ttStatus> {
     if base_address % WINDOW_SIZE != 0 {
-        let _ = base_address;
-        return Err(ttStatus::TT_ERROR_WINDOW_ALIGNMENT);
+        let status = ttStatus::TT_ERROR_WINDOW_ALIGNMENT;
+        eprintln!("libskamandros: {status}: a window base of {base_address:#x} is not a multiple of the {WINDOW_SIZE:#x} byte window (tile ({}, {}))", tile.x(), tile.y());
+        return Err(status);
     }
     // Field positions, `HostToDeviceTLBs.md`: local offset 43 bits, then the
     // unicast end coordinate, NoC index, ordering and the static channel.
@@ -3358,14 +3570,26 @@ pub fn program_block_bytes(sizes: &[usize]) -> Result<u32, ttStatus> {
         let bytes = u32::try_from(*words)
             .ok()
             .and_then(|n| n.checked_mul(4))
-            .ok_or(ttStatus::TT_ERROR_PROGRAM_AREA_SIZE)?;
+            .ok_or_else(|| {
+                let status = ttStatus::TT_ERROR_PROGRAM_AREA_SIZE;
+                eprintln!("libskamandros: {status}: a program of {words} words does not fit a byte count in a word");
+                status
+            })?;
         at = at
             .checked_add(bytes)
             .map(|end| end.div_ceil(16) * 16)
-            .ok_or(ttStatus::TT_ERROR_PROGRAM_AREA_SIZE)?;
+            .ok_or_else(|| {
+                let status = ttStatus::TT_ERROR_PROGRAM_AREA_SIZE;
+                eprintln!("libskamandros: {status}: {at} bytes of programs already packed plus this program's {bytes} bytes overflow a word");
+                status
+            })?;
     }
     at.checked_add(2 * ARGS_BLOCK + GROUPS_BYTES)
-        .ok_or(ttStatus::TT_ERROR_PROGRAM_AREA_SIZE)
+        .ok_or_else(|| {
+            let status = ttStatus::TT_ERROR_PROGRAM_AREA_SIZE;
+            eprintln!("libskamandros: {status}: {at} bytes of programs plus {ARGS_BLOCK} bytes of arguments twice and {GROUPS_BYTES} bytes of fan-out lists overflow a word");
+            status
+        })
 }
 
 #[cfg(test)]

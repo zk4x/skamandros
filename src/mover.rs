@@ -134,7 +134,13 @@ fn page_of(shape: [crate::ir::Dim; 2], src_only: bool) -> Result<[crate::ir::Dim
         crate::ir::RegShape::Row => Ok(if src_only { [32, 32] } else { shape }),
         crate::ir::RegShape::Column
         | crate::ir::RegShape::Scalar
-        | crate::ir::RegShape::Block { .. } => Err(ttStatus::TT_TODO_ACCESS_SHAPE),
+        | crate::ir::RegShape::Block { .. } => {
+            let status = ttStatus::TT_TODO_ACCESS_SHAPE;
+            eprintln!(
+                "libskamandros: {status}: a parameter access of shape {shape:?}, which is not a tile or a row"
+            );
+            return Err(status);
+        }
     }
 }
 
@@ -263,7 +269,11 @@ impl Mover<'_> {
                     let writer = self.old.info(dst).kind == ValueKind::Param;
                     if reader == writer {
                         let _ = (dst, src);
-                        return Err(ttStatus::TT_ERROR_COPY_ENDS);
+                        let status = ttStatus::TT_ERROR_COPY_ENDS;
+                        eprintln!(
+                            "libskamandros: {status}: copy from {src:?} to {dst:?} has reader = {reader} and writer = {writer}"
+                        );
+                        return Err(status);
                     }
                     self.copies.push(Copy {
                         path: self.loops.clone(),
@@ -392,7 +402,12 @@ impl Mover<'_> {
         let info = self.old.info(param);
         if info.shape != crate::ir::RegShape::Tile {
             let _ = param;
-            return Err(ttStatus::TT_TODO_SCALAR_PARAMETER);
+            let status = ttStatus::TT_TODO_SCALAR_PARAMETER;
+            eprintln!(
+                "libskamandros: {status}: parameter {param:?} is a {:?}, not a tile",
+                info.shape
+            );
+            return Err(status);
         }
         let name = format!("stage{}", self.staged);
         self.staged += 1;
@@ -524,7 +539,12 @@ impl Mover<'_> {
             }
             for (old_loop, old_ind) in copy.path[common..].iter().copied() {
                 let Op::Loop { bound, .. } = *self.old.at(old_loop) else {
-                    return Err(ttStatus::TT_ERROR_ENDLOOP_WITHOUT_LOOP);
+                    let status = ttStatus::TT_ERROR_ENDLOOP_WITHOUT_LOOP;
+                    eprintln!(
+                        "libskamandros: {status}: the loop path names {old_loop:?}, which is {:?}, not a Loop",
+                        self.old.at(old_loop)
+                    );
+                    return Err(status);
                 };
                 let bound = self.clone_value(into, bound)?;
                 let new = into.push(Op::Loop { bound, unroll: false });
@@ -723,7 +743,9 @@ impl Mover<'_> {
             }
             other => {
                 let _ = other;
-                Err(ttStatus::TT_ERROR_VALUE_UNDEFINED)
+                let status = ttStatus::TT_ERROR_VALUE_UNDEFINED;
+                eprintln!("libskamandros: {status}: the mover cannot clone {other:?}");
+                Err(status)
             }
         }
     }

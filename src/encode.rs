@@ -576,12 +576,19 @@ fn encode_mover(
             })?,
             other => {
                 let _ = other;
-                return Err(ttStatus::TT_ERROR_MOVER_PROGRAM);
+                let status = ttStatus::TT_ERROR_MOVER_PROGRAM;
+                eprintln!("libskamandros: {status}: the mover program has no encoding for {other:?}");
+                return Err(status);
             }
         }
     }
     if !loops.is_empty() {
-        return Err(ttStatus::TT_ERROR_ENDLOOP_MACHINE);
+        let status = ttStatus::TT_ERROR_ENDLOOP_MACHINE;
+        eprintln!(
+            "libskamandros: {status}: the mover program ends with {} loop(s) still open",
+            loops.len()
+        );
+        return Err(status);
     }
     if !ifs.is_empty() {
         return Err(crate::status::internal_bug(
@@ -776,7 +783,9 @@ fn encode_unpack(
             MirOp::Setdst { reg } => state.dst_row = u32::from(reg) * Dst::ROWS,
             MirOp::Setadcx { unit, first, count } => {
                 if count == 0 {
-                    return Err(ttStatus::TT_ERROR_UNPACK_ZERO_RANGE);
+                    let status = ttStatus::TT_ERROR_UNPACK_ZERO_RANGE;
+                    eprintln!("libskamandros: {status}: Setadcx on unit {unit} has count 0");
+                    return Err(status);
                 }
                 let u = usize::from(unit);
                 state.x0[u] = first;
@@ -930,7 +939,12 @@ fn encode_unpack(
                     1 => thcon::THCON_SEC1_REG3_Base_address.addr32(),
                     _ => {
                         let _ = unit;
-                        return Err(ttStatus::TT_ERROR_UNPACR);
+                        let status = ttStatus::TT_ERROR_UNPACR;
+                        eprintln!(
+                            "libskamandros: {status}: SetUnpackBase for cb {} names unpacker {unit}, which is not 0 or 1",
+                            u32::from(cb)
+                        );
+                        return Err(status);
                     }
                 };
                 cb_base(out, cb, rv::cb::RD_PTR, config, offset, extra)?;
@@ -938,7 +952,9 @@ fn encode_unpack(
             }
             MirOp::Unpacr { unit, count, flip } => {
                 if count == 0 {
-                    return Err(ttStatus::TT_ERROR_UNPACK_ZERO_DATUMS);
+                    let status = ttStatus::TT_ERROR_UNPACK_ZERO_DATUMS;
+                    eprintln!("libskamandros: {status}: Unpacr on unit {unit} has count 0");
+                    return Err(status);
                 }
                 let u = usize::from(unit);
                 state.x0[u] = 0;
@@ -951,7 +967,11 @@ fn encode_unpack(
             }
             MirOp::UnpacrNopSetDvalid { unit } => {
                 if unit > 1 {
-                    return Err(ttStatus::TT_ERROR_UNPACR);
+                    let status = ttStatus::TT_ERROR_UNPACR;
+                    eprintln!(
+                        "libskamandros: {status}: UnpacrNopSetDvalid names unpacker {unit}, which is not 0 or 1"
+                    );
+                    return Err(status);
                 }
                 // tt-metal's `_llk_unpack_set_srcb_dummy_valid_`:
                 // `TTI_UNPACR_NOP(unit, 0, 0, SET_DVALID, 0, 1, 0, 0, UNP_ZEROSRC)`.
@@ -1026,12 +1046,21 @@ fn encode_unpack(
             }
             other => {
                 let _ = other;
-                return Err(ttStatus::TT_ERROR_UNPACK_OP);
+                let status = ttStatus::TT_ERROR_UNPACK_OP;
+                eprintln!(
+                    "libskamandros: {status}: the unpacker program has no encoding for {other:?}"
+                );
+                return Err(status);
             }
         }
     }
     if !loops.is_empty() {
-        return Err(ttStatus::TT_ERROR_ENDLOOP_MACHINE);
+        let status = ttStatus::TT_ERROR_ENDLOOP_MACHINE;
+        eprintln!(
+            "libskamandros: {status}: the unpacker program ends with {} loop(s) still open",
+            loops.len()
+        );
+        return Err(status);
     }
     Ok(())
 }
@@ -1052,7 +1081,11 @@ const INSTRN_BUF: u32 = Blackhole::INSTRN_BUF_BASE as u32;
 fn cb_base_wait(out: &mut Stream, unit: u8) -> Result<(), ttStatus> {
     if unit > 1 {
         let _ = unit;
-        return Err(ttStatus::TT_ERROR_UNPACR);
+        let status = ttStatus::TT_ERROR_UNPACR;
+        eprintln!(
+            "libskamandros: {status}: the unpacker base write names unpacker {unit}, which is not 0 or 1"
+        );
+        return Err(status);
     }
     out.push(wait_for_unpacker0(Before::EVERYTHING).map_err(|_| ttStatus::TT_ERROR_STALLWAIT)?);
     if unit == 1 {
@@ -1113,7 +1146,12 @@ fn cb_base(
     // tile_index` to `fifo_rd_ptr` before the whole address is shifted into the
     // interface's units.
     if offset % 16 != 0 {
-        return Err(ttStatus::TT_ERROR_BUFFER_OFFSET_OVERFLOW);
+        let status = ttStatus::TT_ERROR_BUFFER_OFFSET_OVERFLOW;
+        eprintln!(
+            "libskamandros: {status}: cb {} page offset {offset} is not a multiple of 16 bytes",
+            u32::from(cb)
+        );
+        return Err(status);
     }
     let offset = (offset / 16) as i32;
     out.asm(|a| {
@@ -1471,7 +1509,11 @@ fn src_unpack_config(
         DType::Tf32 => DATA_FORMAT_TF32,
         _ => {
             let _ = dtype;
-            return Err(ttStatus::TT_ERROR_DATAPATH_DTYPE);
+            let status = ttStatus::TT_ERROR_DATAPATH_DTYPE;
+            eprintln!(
+                "libskamandros: {status}: a Src unpack of dtype {dtype:?}, which has no Src register format"
+            );
+            return Err(status);
         }
     };
     let haloize = u32::from(haloize);
@@ -1544,7 +1586,9 @@ fn set_adc_x_unpack(unit: u8, first: u32, last: u32) -> Result<Instruction, ttSt
         1 => base.u1(1),
         _ => {
             let _ = unit;
-            return Err(ttStatus::TT_ERROR_SETADCXX);
+            let status = ttStatus::TT_ERROR_SETADCXX;
+            eprintln!("libskamandros: {status}: Setadcx names unpacker {unit}, which is not 0 or 1");
+            return Err(status);
         }
     };
     base.x0_val(first).x1_val(last).encode().map_err(|e| {
@@ -1560,7 +1604,9 @@ fn set_adc_z_unpack(unit: u8, face: u32) -> Result<Instruction, ttStatus> {
         1 => base.u1(1),
         _ => {
             let _ = unit;
-            return Err(ttStatus::TT_ERROR_SETADCZW);
+            let status = ttStatus::TT_ERROR_SETADCZW;
+            eprintln!("libskamandros: {status}: Setadczw names unpacker {unit}, which is not 0 or 1");
+            return Err(status);
         }
     };
     base.z0(1).z0_val(face).encode().map_err(|e| {
@@ -1635,7 +1681,12 @@ fn encode_math(
         at += 1;
     }
     if !loops.is_empty() {
-        return Err(ttStatus::TT_ERROR_ENDLOOP_MACHINE);
+        let status = ttStatus::TT_ERROR_ENDLOOP_MACHINE;
+        eprintln!(
+            "libskamandros: {status}: the math program ends with {} loop(s) still open",
+            loops.len()
+        );
+        return Err(status);
     }
     Ok(())
 }
@@ -2226,7 +2277,9 @@ fn encode_math_op(op: &MirOp, row_delta: u32, out: &mut Stream) -> Result<(), tt
         MirOp::SemGet { sem } => out.push(sync::get(semaphore(sem)?)),
         other => {
             let _ = other;
-            return Err(ttStatus::TT_ERROR_NOT_MATH);
+            let status = ttStatus::TT_ERROR_NOT_MATH;
+            eprintln!("libskamandros: {status}: the math core has no encoding for {other:?}");
+            return Err(status);
         }
     }
     Ok(())
@@ -2350,18 +2403,29 @@ fn encode_pack(
             }
             MirOp::PackRows { rows, last } => {
                 if rows == 0 {
-                    return Err(ttStatus::TT_ERROR_PACK_ZERO_ROWS);
+                    let status = ttStatus::TT_ERROR_PACK_ZERO_ROWS;
+                    eprintln!(
+                        "libskamandros: {status}: PackRows names 0 rows (last = {last})"
+                    );
+                    return Err(status);
                 }
                 pack_rows(out, rows, last)?;
             }
             other => {
                 let _ = other;
-                return Err(ttStatus::TT_ERROR_PACK_OP);
+                let status = ttStatus::TT_ERROR_PACK_OP;
+                eprintln!("libskamandros: {status}: the packer program has no encoding for {other:?}");
+                return Err(status);
             }
         }
     }
     if !loops.is_empty() {
-        return Err(ttStatus::TT_ERROR_ENDLOOP_MACHINE);
+        let status = ttStatus::TT_ERROR_ENDLOOP_MACHINE;
+        eprintln!(
+            "libskamandros: {status}: the packer program ends with {} loop(s) still open",
+            loops.len()
+        );
+        return Err(status);
     }
     Ok(())
 }
@@ -2674,7 +2738,11 @@ fn src_register_format(dtype: DType) -> Result<u32, ttStatus> {
         DType::Tf32 => Ok(DATA_FORMAT_TF32),
         _ => {
             let _ = dtype;
-            Err(ttStatus::TT_ERROR_DATAPATH_DTYPE)
+            let status = ttStatus::TT_ERROR_DATAPATH_DTYPE;
+            eprintln!(
+                "libskamandros: {status}: a Src unpack of dtype {dtype:?}, which has no register format"
+            );
+            return Err(status);
         }
     }
 }
@@ -2882,7 +2950,13 @@ fn quasar_page(
     field: i32,
 ) -> Result<(), ttStatus> {
     if !info.page_bytes.is_power_of_two() {
-        return Err(ttStatus::TT_ERROR_UNSUPPORTED);
+        let status = ttStatus::TT_ERROR_UNSUPPORTED;
+        eprintln!(
+            "libskamandros: {status}: cb {} has {}-byte pages, which is not a power of two",
+            u32::from(cb),
+            info.page_bytes
+        );
+        return Err(status);
     }
     out.asm(|a| {
         a.word(rv::lw(
@@ -3232,7 +3306,12 @@ fn encode_unpack_quasar(
         }
     }
     if !loops.is_empty() {
-        return Err(ttStatus::TT_ERROR_ENDLOOP_MACHINE);
+        let status = ttStatus::TT_ERROR_ENDLOOP_MACHINE;
+        eprintln!(
+            "libskamandros: {status}: the Quasar unpack program ends with {} loop(s) still open",
+            loops.len()
+        );
+        return Err(status);
     }
     Ok(())
 }
@@ -3347,7 +3426,12 @@ fn encode_math_quasar(m: &MachineKernel, ops: &[MirOp], out: &mut Stream) -> Res
         at += 1;
     }
     if !loops.is_empty() {
-        return Err(ttStatus::TT_ERROR_ENDLOOP_MACHINE);
+        let status = ttStatus::TT_ERROR_ENDLOOP_MACHINE;
+        eprintln!(
+            "libskamandros: {status}: the Quasar math program ends with {} loop(s) still open",
+            loops.len()
+        );
+        return Err(status);
     }
     Ok(())
 }
@@ -4250,7 +4334,12 @@ fn encode_pack_quasar(m: &MachineKernel, ops: &[MirOp], out: &mut Stream) -> Res
         }
     }
     if !loops.is_empty() {
-        return Err(ttStatus::TT_ERROR_ENDLOOP_MACHINE);
+        let status = ttStatus::TT_ERROR_ENDLOOP_MACHINE;
+        eprintln!(
+            "libskamandros: {status}: the Quasar pack program ends with {} loop(s) still open",
+            loops.len()
+        );
+        return Err(status);
     }
     Ok(())
 }

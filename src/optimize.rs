@@ -474,6 +474,23 @@ pub fn reg_sync(m: &mut MachineKernel) -> Result<(), ttStatus> {
         }
     }
     if edges.len() > free.len() {
+        for (i, e) in edges.iter().enumerate() {
+            eprintln!("SKAM_EDGES_OVER sem{i} = {e:?}");
+        }
+        for (edge, post, take) in &seams {
+            eprintln!("SKAM_EDGES_OVER seam {edge:?} post@{post} take@{take}");
+            if edge.producer == Core::Math && edge.consumer == Core::Unpack {
+                if let Some(op) = ops.get(*post) {
+                    eprintln!("  post op {op:?}");
+                }
+                if let Some(op) = ops.get(*take) {
+                    eprintln!("  take op {op:?}");
+                }
+            }
+        }
+        for (edge, post, take, epoch) in &data {
+            eprintln!("SKAM_EDGES_OVER data {edge:?} post@{post} take@{take} epoch@{epoch}");
+        }
         return Err(crate::status::internal_bug(format_args!(
             "reg_sync: {} role hand-off edges need more than the {} semaphores of the Sync Unit that the IR locks leave",
             edges.len(),
@@ -864,11 +881,11 @@ pub fn verify(m: &MachineKernel) -> Result<(), ttStatus> {
         if tt_isa::arch::blackhole::sync::Semaphore::new(*sem).is_none()
             || *value > tt_isa::arch::blackhole::sync::MAX_VALUE
         {
-            let _ = (sem, value);
+            eprintln!("libskamandros: semaphore {} value {value} is not a valid table entry", sem);
             return Err(ttStatus::TT_ERROR_SEMAPHORE);
         }
         if sems[..i].iter().any(|(s, _)| s == sem) {
-            let _ = sem;
+            eprintln!("libskamandros: semaphore {sem} is initialised twice");
             return Err(ttStatus::TT_ERROR_SEMAPHORE);
         }
     }
@@ -893,27 +910,27 @@ pub fn verify(m: &MachineKernel) -> Result<(), ttStatus> {
                     16
                 };
                 if usize::from(lreg.0) >= limit {
-                    let _ = (name, at, lreg, use_);
+                    eprintln!("libskamandros: {name} {at}: lane {lreg:?} >= {limit}");
                     return Err(ttStatus::TT_ERROR_LANE_REGISTER);
                 }
             }
             match ops[at] {
                 MirOp::Sfpload { reg, .. } => {
                     if reg.0 >= m.dst_slots() {
-                        let _ = (name, at, reg);
+                        eprintln!("libskamandros: {name} {at}: Dst {reg:?} >= {}", m.dst_slots());
                         return Err(ttStatus::TT_ERROR_DST_ROW);
                     }
                 }
                 MirOp::Sfpstore { reg, at: row, .. } => {
                     if reg.0 >= m.dst_slots() || row >= Dst::ROWS {
-                        let _ = (name, at, reg, row);
+                        eprintln!("libskamandros: {name} {at}: Dst row {row} of {reg:?}");
                         return Err(ttStatus::TT_ERROR_DST_ROW);
                     }
                     // `SFPSTORE`'s `dest_reg_addr` names a row *pair*: the
                     // hardware refuses an odd row (`tensix.cpp`:
                     // `TTSIM_VERIFY(!(dest_reg_addr & 1))`) and writes two.
                     if row & 1 != 0 {
-                        let _ = (name, at, row);
+                        eprintln!("libskamandros: {name} {at}: SFPSTORE row {row} is odd");
                         return Err(ttStatus::TT_ERROR_DST_ROW_ODD);
                     }
                 }
@@ -923,7 +940,7 @@ pub fn verify(m: &MachineKernel) -> Result<(), ttStatus> {
                 MirOp::Incrwc { .. } => {}
                 MirOp::Setdst { reg } => {
                     if reg.0 >= m.dst_slots() {
-                        let _ = (name, at, reg);
+                        eprintln!("libskamandros: {name} {at}: Dst {reg:?} >= {}", m.dst_slots());
                         return Err(ttStatus::TT_ERROR_DST_ROW);
                     }
                 }
@@ -935,7 +952,7 @@ pub fn verify(m: &MachineKernel) -> Result<(), ttStatus> {
                     if tt_isa::arch::blackhole::sync::Semaphore::new(sem).is_none()
                         || !sems.iter().any(|(s, _)| *s == sem)
                     {
-                        let _ = (name, at, sem);
+                        eprintln!("libskamandros: {name} {at}: semaphore {sem} is not in the table");
                         return Err(ttStatus::TT_ERROR_SEMAPHORE);
                     }
                 }
@@ -946,11 +963,11 @@ pub fn verify(m: &MachineKernel) -> Result<(), ttStatus> {
                 }
                 MirOp::Repeat { len, count } => {
                     if len == 0 || count == 0 {
-                        let _ = (name, at);
+                        eprintln!("libskamandros: {name} {at}: repeat len {len}, count {count}");
                         return Err(ttStatus::TT_ERROR_REPEAT_EMPTY);
                     }
                     if at + 1 + len as usize > ops.len() {
-                        let _ = (name, at);
+                        eprintln!("libskamandros: {name} {at}: repeat body {len} > ops");
                         return Err(ttStatus::TT_ERROR_REPEAT_BODY);
                     }
                 }
@@ -964,39 +981,39 @@ pub fn verify(m: &MachineKernel) -> Result<(), ttStatus> {
                 }
                 MirOp::Unpacr { unit, count, .. } => {
                     if count == 0 {
-                        let _ = (name, at, unit);
+                        eprintln!("libskamandros: {name} {at}: UNPACR unit {unit} has count 0");
                         return Err(ttStatus::TT_ERROR_UNPACK_ZERO_DATUMS);
                     }
                 }
                 MirOp::SetPackConfig { .. } => {}
                 MirOp::SetPackOffset { reg, at: row } => {
                     if reg.0 >= m.dst_slots() || row >= Dst::ROWS {
-                        let _ = (name, at, reg, row);
+                        eprintln!("libskamandros: {name} {at}: Dst row {row} of {reg:?}");
                         return Err(ttStatus::TT_ERROR_DST_ROW);
                     }
                     pack_at = Some(row);
                 }
                 MirOp::PackRows { rows, .. } => {
                     if rows == 0 {
-                        let _ = (name, at, rows);
+                        eprintln!("libskamandros: {name} {at}: PACK of 0 rows");
                         return Err(ttStatus::TT_ERROR_PACK_ZERO_ROWS);
                     }
                     let Some(row) = pack_at else {
                         return Err(crate::status::internal_bug("verify: a pack has no row"));
                     };
                     if row + rows > Dst::ROWS {
-                        let _ = (name, at, row, rows);
+                        eprintln!("libskamandros: {name} {at}: pack {row}+{rows} > rows");
                         return Err(ttStatus::TT_ERROR_DST_ROW);
                     }
                 }
                 MirOp::Setadczw { .. } | MirOp::Setadcx { .. } | MirOp::UnpacrNopSetDvalid { .. } => {}
                 MirOp::Mvmul { reg, addr_mod, .. } => {
                     if reg.0 >= m.dst_slots() {
-                        let _ = (name, at, reg);
+                        eprintln!("libskamandros: {name} {at}: Dst {reg:?} >= {}", m.dst_slots());
                         return Err(ttStatus::TT_ERROR_DST_ROW);
                     }
                     if addr_mod > 7 {
-                        let _ = (name, at, addr_mod);
+                        eprintln!("libskamandros: {name} {at}: addr_mod {addr_mod} > 7");
                         return Err(ttStatus::TT_ERROR_ADDR_MOD);
                     }
                 }
@@ -1004,11 +1021,11 @@ pub fn verify(m: &MachineKernel) -> Result<(), ttStatus> {
                 | MirOp::Gmpool { reg, addr_mod, .. }
                 | MirOp::Elw { reg, addr_mod, .. } => {
                     if reg.0 >= m.dst_slots() {
-                        let _ = (name, at, reg);
+                        eprintln!("libskamandros: {name} {at}: Dst {reg:?} >= {}", m.dst_slots());
                         return Err(ttStatus::TT_ERROR_DST_ROW);
                     }
                     if addr_mod > 7 {
-                        let _ = (name, at, addr_mod);
+                        eprintln!("libskamandros: {name} {at}: addr_mod {addr_mod} > 7");
                         return Err(ttStatus::TT_ERROR_ADDR_MOD);
                     }
                 }
@@ -1026,15 +1043,15 @@ pub fn verify(m: &MachineKernel) -> Result<(), ttStatus> {
                 } => {
                     // `SrcB` is 64 rows of 16 datums.
                     if src_row >= 64 {
-                        let _ = (name, at, src_row);
+                        eprintln!("libskamandros: {name} {at}: src_row {src_row} >= 64");
                         return Err(ttStatus::TT_ERROR_SRC_ROW);
                     }
                     if reg.0 >= m.dst_slots() {
-                        let _ = (name, at, reg);
+                        eprintln!("libskamandros: {name} {at}: Dst {reg:?} >= {}", m.dst_slots());
                         return Err(ttStatus::TT_ERROR_DST_ROW);
                     }
                     if addr_mod > 7 {
-                        let _ = (name, at, addr_mod);
+                        eprintln!("libskamandros: {name} {at}: addr_mod {addr_mod} > 7");
                         return Err(ttStatus::TT_ERROR_ADDR_MOD);
                     }
                 }
@@ -1046,11 +1063,11 @@ pub fn verify(m: &MachineKernel) -> Result<(), ttStatus> {
                 } => {
                     // `SrcA` and `SrcB` are 64 rows of 16 datums.
                     if src_a_row >= 64 || src_b_row >= 64 {
-                        let _ = (name, at, src_a_row, src_b_row);
+                        eprintln!("libskamandros: {name} {at}: Src rows {src_a_row}/{src_b_row}");
                         return Err(ttStatus::TT_ERROR_SRC_ROW);
                     }
                     if addr_mod > 7 {
-                        let _ = (name, at, addr_mod);
+                        eprintln!("libskamandros: {name} {at}: addr_mod {addr_mod} > 7");
                         return Err(ttStatus::TT_ERROR_ADDR_MOD);
                     }
                 }
@@ -1061,15 +1078,15 @@ pub fn verify(m: &MachineKernel) -> Result<(), ttStatus> {
                     ..
                 } => {
                     if src_row >= 64 {
-                        let _ = (name, at, src_row);
+                        eprintln!("libskamandros: {name} {at}: src_row {src_row} >= 64");
                         return Err(ttStatus::TT_ERROR_SRC_ROW);
                     }
                     if reg.0 >= m.dst_slots() {
-                        let _ = (name, at, reg);
+                        eprintln!("libskamandros: {name} {at}: Dst {reg:?} >= {}", m.dst_slots());
                         return Err(ttStatus::TT_ERROR_DST_ROW);
                     }
                     if addr_mod > 7 {
-                        let _ = (name, at, addr_mod);
+                        eprintln!("libskamandros: {name} {at}: addr_mod {addr_mod} > 7");
                         return Err(ttStatus::TT_ERROR_ADDR_MOD);
                     }
                 }
@@ -1078,7 +1095,7 @@ pub fn verify(m: &MachineKernel) -> Result<(), ttStatus> {
                 } => {
                     // Each counter's field is four bits: sixteen rows.
                     if src_a >= 16 || src_b >= 16 || dst >= 16 {
-                        let _ = (name, at, src_a, src_b, dst);
+                        eprintln!("libskamandros: {name} {at}: SETRWC {src_a}/{src_b}/{dst}");
                         return Err(ttStatus::TT_ERROR_SETRWC);
                     }
                 }
@@ -1112,7 +1129,7 @@ pub fn verify(m: &MachineKernel) -> Result<(), ttStatus> {
                     let _ = count;
                     depth += 1;
                     if depth > crate::lower::COMPUTE_PAIRS.len() {
-                        let _ = (name, at, depth);
+                        eprintln!("libskamandros: {name} {at}: depth {depth} > pairs");
                         return Err(ttStatus::TT_TODO_LOOP_DEPTH);
                     }
                 }
@@ -1120,7 +1137,7 @@ pub fn verify(m: &MachineKernel) -> Result<(), ttStatus> {
                     let _ = reg;
                     depth += 1;
                     if depth > crate::lower::COMPUTE_PAIRS.len() {
-                        let _ = (name, at, depth);
+                        eprintln!("libskamandros: {name} {at}: depth {depth} > pairs");
                         return Err(ttStatus::TT_TODO_LOOP_DEPTH);
                     }
                 }
@@ -1152,7 +1169,7 @@ pub fn verify(m: &MachineKernel) -> Result<(), ttStatus> {
             at += 1;
         }
         if depth != 0 {
-            let _ = (name, depth);
+            eprintln!("libskamandros: {name} ends with {depth} loop(s) open");
             return Err(ttStatus::TT_ERROR_ENDLOOP_MACHINE);
         }
     }

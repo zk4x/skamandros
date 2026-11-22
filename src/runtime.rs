@@ -192,18 +192,18 @@ fn quasar_launch(
     grid: [u32; 2],
 ) -> Result<(), ttStatus> {
     let Some(program) = &module.quasar else {
-        eprintln!(
-            "libskamandros: this module has no Quasar program ({})",
-            match module.quasar_refusal {
-                Some(ttStatus::TT_ERROR_UNSUPPORTED) =>
-                    "a part of its datapath has no Quasar lowering".to_string(),
-                Some(reason) => format!("the lowering was refused: {reason:?}"),
-                None => "none was compiled".to_string(),
+        let reason = match module.quasar_refusal {
+            Some(ttStatus::TT_ERROR_UNSUPPORTED) => {
+                "a part of its datapath has no Quasar lowering".to_string()
             }
-        );
+            Some(reason) => format!("the lowering was refused: {reason:?}"),
+            None => "none was compiled".to_string(),
+        };
+        eprintln!("libskamandros: this module has no Quasar program: {reason}");
         return Err(ttStatus::TT_ERROR_UNSUPPORTED);
     };
     if program.reader.is_empty() && program.writer.is_empty() {
+        eprintln!("libskamandros: this Quasar program has no reader and no writer, so a launch has no movers to run");
         return Err(ttStatus::TT_ERROR_EMPTY_MODULE);
     }
     // The logical grid the module asks for, as physical tiles, row-major. Each
@@ -254,11 +254,7 @@ fn quasar_launch(
             let ack = harts.last().map(|(h, _)| *h) == Some(*hart);
             let image = quasar_finish(words.clone(), ack);
             if 4 * image.len() as u32 > QUASAR_IMAGE_STRIDE {
-                eprintln!(
-                    "libskamandros: a mover's image is {} words; a Quasar image slot holds {}",
-                    image.len(),
-                    QUASAR_IMAGE_STRIDE / 4
-                );
+                eprintln!("libskamandros: a mover's image is {} words; a Quasar image slot holds {} words", image.len(), QUASAR_IMAGE_STRIDE / 4);
                 return Err(ttStatus::TT_ERROR_PROGRAM_AREA_SIZE);
             }
             device.stage_words(u64::from(*at), &image)?;
@@ -279,11 +275,7 @@ fn quasar_launch(
             let at = QUASAR_COMPUTE_BASE + QUASAR_TRISC_IMAGE_STRIDE * u32::from(trisc);
             let image = quasar_compute_image(words, args_reader(module));
             if 4 * image.len() as u32 > QUASAR_TRISC_IMAGE_STRIDE {
-                eprintln!(
-                    "libskamandros: TRISC{trisc}'s image is {} words; a Quasar image slot holds {}",
-                    image.len(),
-                    QUASAR_TRISC_IMAGE_STRIDE / 4
-                );
+                eprintln!("libskamandros: TRISC{trisc}'s image is {} words; a Quasar TRISC image slot holds {} words", image.len(), QUASAR_TRISC_IMAGE_STRIDE / 4);
                 return Err(ttStatus::TT_ERROR_PROGRAM_AREA_SIZE);
             }
             device.stage_words(u64::from(at), &image)?;
@@ -488,6 +480,7 @@ impl Slots {
                 .map(|end| end.div_ceil(16) * 16)
                 .ok_or(ttStatus::TT_ERROR_PROGRAM_AREA_SIZE)?;
             if next > args_reader(module) {
+                eprintln!("libskamandros: the six role programs end at {next:#x}, past the launch arguments at {:#x}", args_reader(module));
                 return Err(ttStatus::TT_ERROR_PROGRAM_AREA_SIZE);
             }
         }
@@ -565,6 +558,7 @@ pub fn d2h(address: u64, out: &mut [u8]) -> Result<(), ttStatus> {
 /// and no string error.
 pub fn launch(module: &Module, params: &[u64]) -> Result<(), ttStatus> {
     if module.params.len() != params.len() {
+        eprintln!("libskamandros: the launch passed {} parameters; the module declares {}", params.len(), module.params.len());
         return Err(ttStatus::TT_ERROR_ARGUMENT);
     }
     let grid = resolve_grid(module, params)?;
@@ -572,6 +566,7 @@ pub fn launch(module: &Module, params: &[u64]) -> Result<(), ttStatus> {
         && module.writer.is_empty()
         && module.cores.iter().all(Vec::is_empty)
     {
+        eprintln!("libskamandros: the module has no reader, no writer and no compute program, so there is nothing to launch");
         return Err(ttStatus::TT_ERROR_UNSUPPORTED);
     }
     with_device(|device| run(device, module, params, grid))
@@ -630,6 +625,7 @@ fn grid_eval(
         GridTerm::Param(index) => {
             let index = *index as usize;
             if module.params.get(index) != Some(&crate::compile::ParamKind::Scalar) {
+                eprintln!("libskamandros: a grid term names parameter {index}, which is {:?}; only a scalar parameter can be a grid extent", module.params.get(index));
                 return Err(ttStatus::TT_ERROR_GRID);
             }
             let word = *params.get(index).ok_or(ttStatus::TT_ERROR_ARGUMENT)?;
@@ -660,6 +656,7 @@ fn grid_eval(
                     .checked_shr(u32::try_from(b).map_err(|_| ttStatus::TT_ERROR_GRID)?)
                     .ok_or(ttStatus::TT_ERROR_GRID)?,
                 _ => {
+                    eprintln!("libskamandros: grid expression uses {op:?}, which has no grid evaluation");
                     return Err(ttStatus::TT_ERROR_GRID);
                 }
             }
@@ -723,6 +720,7 @@ fn args_for(
             // table; a tensor argument that is not an allocation is refused,
             // never given a one-channel table it does not have.
             let Some(layout) = device.interleaved_at(word) else {
+                eprintln!("libskamandros: parameter {index} is tensor address {word:#x}, which is not an interleaved DRAM allocation");
                 return Err(ttStatus::TT_ERROR_ARGUMENT);
             };
             let bases = layout.base.clone();
@@ -745,7 +743,8 @@ fn args_for(
         if (args_at(module, *niu) as u64) + 4 * args.len() as u64
             > u64::from(module.program_end)
         {
-            let _ = args.len();
+            let end = args_at(module, *niu) as u64 + 4 * args.len() as u64;
+            eprintln!("libskamandros: the {} launch-argument words at {:#x} end at {end:#x}, past the program block end {:#x}", args.len(), args_at(module, *niu), module.program_end);
             return Err(ttStatus::TT_ERROR_PROGRAM_AREA_SIZE);
         }
     }
@@ -791,13 +790,7 @@ fn launch_steps(
                     }
                     polls += 1;
                     if polls == BARRIER_POLLS {
-                        eprintln!(
-                            "libskamandros: the DRAM barrier word at offset {DRAM_BARRIER:#x} of \
-                             channel {} still reads {:#010x}, not {flag:#010x}: the host's writes \
-                             are not reaching that channel",
-                            channel,
-                            u32::from_le_bytes(back)
-                        );
+                        eprintln!("libskamandros: the DRAM barrier word at offset {DRAM_BARRIER:#x} of channel {channel} still reads {:#010x}, not {flag:#010x}: the host's writes are not reaching that channel", u32::from_le_bytes(back));
                         return Err(ttStatus::TT_ERROR_DEVICE);
                     }
                 }
@@ -869,6 +862,7 @@ fn launch_steps(
         );
     }
     if 4 * args_words as u64 > u64::from(crate::device::ARGS_BLOCK) {
+        eprintln!("libskamandros: one argument block is {args_words} words ({} bytes), more than the {}-byte block", 4 * args_words, crate::device::ARGS_BLOCK);
         return Err(ttStatus::TT_ERROR_PROGRAM_AREA_SIZE);
     }
     // The fan-out tree. One core issuing 120 workers' blocks and generations
@@ -920,6 +914,8 @@ fn launch_steps(
     if u64::from(groups_at(module)) + (lists.len() as u64) * u64::from(GROUPS_STRIDE)
         > u64::from(module.program_end)
     {
+        let end = u64::from(groups_at(module)) + (lists.len() as u64) * u64::from(GROUPS_STRIDE);
+        eprintln!("libskamandros: the {} fan-out lists at {:#x} end at {end:#x}, past the program block end {:#x}", lists.len(), groups_at(module), module.program_end);
         return Err(ttStatus::TT_ERROR_PROGRAM_AREA_SIZE);
     }
     // The tile whose B fans the next launch out from: the grid's first tile,
@@ -1256,13 +1252,7 @@ fn stage_at(
     // use every byte between its address and the launch arguments.
     let room = u64::from(program_end - text);
     if words.is_empty() || 4 * words.len() as u64 > room {
-        if std::env::var_os("SKAM_DEBUG").is_some() {
-            eprintln!(
-                "stage: thread {thread} program is {} words ({:#x} bytes), {room:#x} bytes of room",
-                words.len(),
-                4 * words.len() as u32
-            );
-        }
+        eprintln!("libskamandros: role {thread}'s program is {} words ({} bytes), but {room:#x} bytes separate {text:#x} from the launch arguments", words.len(), 4 * words.len());
         return Err(ttStatus::TT_ERROR_ROLE_PROGRAM_SIZE);
     }
     let mb = mailbox::launch::Mailbox::of(thread as u32);

@@ -96,7 +96,10 @@ impl Device {
     ) -> Result<(), ttStatus> {
         let (page, base) = match self.interleaved_at(handle) {
             Some(layout) => (layout.page as usize, layout.base.clone()),
-            None => return Err(ttStatus::TT_ERROR_ARGUMENT),
+            None => {
+                eprintln!("libskamandros: mover_write_interleaved: handle {handle:#x} is not an interleaved DRAM allocation");
+                return Err(ttStatus::TT_ERROR_ARGUMENT);
+            }
         };
         let channels = base.len();
         // Pages a chunk holds: whole pages only, and few enough that the write
@@ -198,6 +201,7 @@ impl Device {
     ) -> Result<(), ttStatus> {
         let staged: usize = dests.iter().map(|d| d.2).sum();
         if staged != bytes.len() || dests.is_empty() {
+            eprintln!("libskamandros: mover_transfer: {} destination lengths total {staged} bytes for a {}-byte source", dests.len(), bytes.len());
             return Err(ttStatus::TT_ERROR_ARGUMENT);
         }
         // A trailing piece shorter than a 64-byte line cannot be an entry
@@ -226,6 +230,7 @@ impl Device {
             let movers = self.movers.as_mut().expect("started above");
             let host = movers.host.as_mut_slice();
             let Some(dst) = host.get_mut(..body) else {
+                eprintln!("libskamandros: mover_transfer: a {body}-byte body does not fit the {}-byte host DMA buffer", host.len());
                 return Err(ttStatus::TT_ERROR_DRAM_RANGE);
             };
             dst.copy_from_slice(&bytes[..body]);
@@ -243,6 +248,7 @@ impl Device {
             let len = (body - done).min(room as usize);
             let staging = STAGING_AT + done as u64;
             if (host & 63) != (staging & 63) {
+                eprintln!("libskamandros: mover_transfer: host address {host:#x} and staging address {staging:#x} are not 64-byte congruent");
                 return Err(ttStatus::TT_ERROR_DRAM_RANGE);
             }
             reads.push([
@@ -264,6 +270,7 @@ impl Device {
         for &(channel, offset, len) in &dests {
             let staging = STAGING_AT + at as u64;
             if len == 0 || (offset & 15) != (staging & 15) {
+                eprintln!("libskamandros: mover_transfer: destination {channel}:{offset:#x} of {len} bytes starts at L1 {staging:#x}, which is not 16-byte congruent");
                 return Err(ttStatus::TT_ERROR_DRAM_RANGE);
             }
             writes.push([
@@ -328,7 +335,10 @@ impl Device {
                     running: true,
                 });
             }
-            (None, None) => return Err(ttStatus::TT_ERROR_DEVICE),
+            (None, None) => {
+                eprintln!("libskamandros: start_movers: there is neither a mover node nor a host DMA buffer to give one");
+                return Err(ttStatus::TT_ERROR_DEVICE);
+            }
         }
         Ok(())
     }
@@ -399,6 +409,7 @@ impl Device {
             return Ok(());
         }
         if entries.len() > dm::LIST_MAX as usize {
+            eprintln!("libskamandros: run_list: {} entries exceed the mover's {}-entry list", entries.len(), dm::LIST_MAX);
             return Err(ttStatus::TT_ERROR_ARGUMENT);
         }
         let seq = {
@@ -419,11 +430,7 @@ impl Device {
         self.wait_for(mover.at(dm::DONE), |done| done == seq)?;
         let error = self.read32(mover.at(dm::ERROR))?;
         if error != dm::error::NONE {
-            eprintln!(
-                "libskamandros: the {:?} mover refused a {} -entry list with error {error}",
-                mover.core,
-                entries.len()
-            );
+            eprintln!("libskamandros: the {:?} mover refused a {} -entry list with error {error}", mover.core, entries.len());
             return Err(ttStatus::TT_ERROR_DEVICE);
         }
         Ok(())
@@ -439,6 +446,7 @@ impl Device {
         _handle: u64,
         _bytes: &[u8],
     ) -> Result<(), ttStatus> {
+        eprintln!("libskamandros: mover_write_interleaved needs the device firmware, which this build does not have");
         Err(ttStatus::TT_ERROR_UNSUPPORTED)
     }
 
@@ -448,6 +456,7 @@ impl Device {
         _offset: u64,
         _bytes: &[u8],
     ) -> Result<(), ttStatus> {
+        eprintln!("libskamandros: mover_write_channel needs the device firmware, which this build does not have");
         Err(ttStatus::TT_ERROR_UNSUPPORTED)
     }
 }

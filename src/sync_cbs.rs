@@ -57,9 +57,7 @@ pub fn sync_cbs(k: &mut Kernel) -> Result<(), ttStatus> {
                 cbs.insert(id);
             }
             Op::Wait { .. } | Op::Reserve { .. } | Op::Push { .. } | Op::Pop { .. } => {
-                eprintln!(
-                    "libskamandros: sync_cbs was given a program that already has cb hand-offs (op {id})"
-                );
+                eprintln!("libskamandros: hand-offs already present at op {id}");
                 return Err(ttStatus::TT_INTERNAL_BUG);
             }
             _ => {}
@@ -216,22 +214,27 @@ pub fn sync_cbs(k: &mut Kernel) -> Result<(), ttStatus> {
     // per hand-off. It is the highest page either side names; a page index that
     // is a loop value names no maximum, so such a cb takes the other side's
     // count.
-    let named_pages = |pages: &[(OpId, Option<u32>, u32)]| -> BTreeMap<OpId, Option<u32>> {
-        let mut named: BTreeMap<OpId, Option<u32>> = BTreeMap::new();
-        for (cb, page, moves) in pages {
-            let entry = named.entry(*cb).or_insert(None);
-            // An access whose page index is a loop value names no maximum, but
-            // it does not erase the pages another access on the same side does
-            // name: the block is the extent the side names, and the unknown
-            // walk stays inside it. A side whose every access is unknown is
-            // `None`, and then the other side's extent is the cb's.
-            if let Some(p) = page {
-                let known = entry.unwrap_or(0);
-                *entry = Some(known.max(p.saturating_add(*moves)));
+    // The named extent and the pages one access of the side moves. The moves
+    // count resolves a cb whose every page index is a loop value: the walk
+    // still hands off `moves` pages at a time, so the block is that count.
+    let named_pages =
+        |pages: &[(OpId, Option<u32>, u32)]| -> BTreeMap<OpId, (Option<u32>, u32)> {
+            let mut named: BTreeMap<OpId, (Option<u32>, u32)> = BTreeMap::new();
+            for (cb, page, moves) in pages {
+                let entry = named.entry(*cb).or_insert((None, 0));
+                entry.1 = entry.1.max(*moves);
+                // An access whose page index is a loop value names no maximum, but
+                // it does not erase the pages another access on the same side does
+                // name: the block is the extent the side names, and the unknown
+                // walk stays inside it. A side whose every access is unknown is
+                // `None`, and then the other side's extent is the cb's.
+                if let Some(p) = page {
+                    let known = entry.0.unwrap_or(0);
+                    entry.0 = Some(known.max(p.saturating_add(*moves)));
+                }
             }
-        }
-        named
-    };
+            named
+        };
     let write_pages = named_pages(
         &write_info
             .iter()
@@ -252,24 +255,46 @@ pub fn sync_cbs(k: &mut Kernel) -> Result<(), ttStatus> {
             .copied()
             .collect();
         for cb in cbs {
-            let written = write_pages.get(&cb).copied().flatten();
-            let read = read_pages.get(&cb).copied().flatten();
+            let (written, write_moves) = write_pages.get(&cb).copied().unwrap_or((None, 0));
+            let (read, read_moves) = read_pages.get(&cb).copied().unwrap_or((None, 0));
             let pages = match (written, read) {
                 // Both sides name pages: the same block on both, or the two
                 // pointers would advance by different amounts.
                 (Some(a), Some(b)) if a != b => {
-                    let _ = (cb, a, b);
+                    eprintln!("libskamandros: cb {cb}: write block {a} != read {b}");
                     return Err(ttStatus::TT_ERROR_CB_BLOCK);
                 }
                 (Some(a), Some(_)) => a,
-                // One side's page index is a loop value: the other side's
-                // count is the cb's.
-                (Some(a), None) | (None, Some(a)) => a,
-                // Neither side names a page: the hand-off count would be a
-                // guess.
+                // One side's page index is a loop value: that side walks the
+                // block one access at a time, so the hand-off is its own
+                // access's page count. The other side's named extent can be
+                // several separate hand-offs (a pre-loop seed plus the walk),
+                // not one block.
+                (Some(a), None) => {
+                    if read_moves == 0 {
+                        a
+                    } else {
+                        read_moves
+                    }
+                }
+                (None, Some(a)) => {
+                    if write_moves == 0 {
+                        a
+                    } else {
+                        write_moves
+                    }
+                }
+                // Both sides walk pages by a loop value. Each hand-off still
+                // moves its access's page count, and the two sides must agree
+                // on it or the read and write pointers drift.
                 (None, None) => {
-                    let _ = cb;
-                    return Err(ttStatus::TT_ERROR_CB_BLOCK);
+                    if write_moves == 0 || read_moves == 0 || write_moves != read_moves {
+                        eprintln!(
+                            "libskamandros: cb {cb} walks pages by a loop value on both sides with {write_moves}/{read_moves} pages per access"
+                        );
+                        return Err(ttStatus::TT_ERROR_CB_BLOCK);
+                    }
+                    write_moves
                 }
             };
             if pages > 1 {
@@ -352,6 +377,7 @@ pub fn sync_cbs(k: &mut Kernel) -> Result<(), ttStatus> {
                             if extent < pages {
                                 // The program's writes do not add up to the
                                 // block it states.
+                                eprintln!("libskamandros: cb {cb} writes {extent}/{pages}");
                                 return Err(ttStatus::TT_ERROR_CB_BLOCK);
                             }
                             break (id, next);
@@ -424,6 +450,7 @@ pub fn sync_cbs(k: &mut Kernel) -> Result<(), ttStatus> {
                     _ => true,
                 };
                 if same_page {
+                    eprintln!("libskamandros: cb {} read before {load} release", consumer.cb);
                     return Err(ttStatus::TT_TODO_CB_READ_BEFORE_RELEASE);
                 }
             }
@@ -540,10 +567,7 @@ pub fn sync_cbs(k: &mut Kernel) -> Result<(), ttStatus> {
     let mut hoisted: BTreeMap<(OpId, OpId), u32> = BTreeMap::new();
     for consumer in &consumers {
         let Some(_depths) = producer_depths.get(&consumer.cb) else {
-            eprintln!(
-                "libskamandros: sync_cbs: cb {} is read at {} but never written",
-                consumer.cb, consumer.at
-            );
+            eprintln!("libskamandros: cb {} read at {} unwritten", consumer.cb, consumer.at);
             return Err(ttStatus::TT_INTERNAL_BUG);
         };
         let depth = consumer.stack.len();
@@ -564,10 +588,7 @@ pub fn sync_cbs(k: &mut Kernel) -> Result<(), ttStatus> {
             producer_paths.get(&consumer.cb)
         };
         let Some(paths) = paths else {
-            eprintln!(
-                "libskamandros: sync_cbs: cb {} is read at {} but never written",
-                consumer.cb, consumer.at
-            );
+            eprintln!("libskamandros: cb {} read at {} unwritten", consumer.cb, consumer.at);
             return Err(ttStatus::TT_INTERNAL_BUG);
         };
         let producer_depth = (0..=read_keys.len()).rev().find(|depth| {
@@ -577,9 +598,16 @@ pub fn sync_cbs(k: &mut Kernel) -> Result<(), ttStatus> {
         });
         let Some(producer_depth) = producer_depth else {
             eprintln!(
-                "libskamandros: sync_cbs: cb {} is read before it is written",
-                consumer.cb
+                "libskamandros: cb {} ({:?}) {:?} read at {} {:?} before written",
+                consumer.cb,
+                k.names.get(&consumer.cb),
+                k.at(consumer.cb),
+                consumer.at,
+                k.at(consumer.at)
             );
+            if let Op::Load { offset, .. } = *k.at(consumer.at) {
+                eprintln!("  offset {offset} = {:?}", k.at(offset));
+            }
             return Err(ttStatus::TT_INTERNAL_BUG);
         };
         if producer_depth < read_keys.len() {
@@ -587,11 +615,13 @@ pub fn sync_cbs(k: &mut Kernel) -> Result<(), ttStatus> {
             // hand-off is hoisted to that scope and shared by the whole loop.
             let pages = block.get(&consumer.cb).copied();
             if pages.is_none() && writes.get(&consumer.cb) != Some(&1) {
+                eprintln!("libskamandros: cb {} writes outside loop, count != 1", consumer.cb);
                 return Err(ttStatus::TT_TODO_CB_MULTI_WRITE_OUTSIDE_LOOP);
             }
             let n = pages.unwrap_or(1);
             match hoisted.insert((consumer.cb, consumer.stack[producer_depth]), n) {
                 Some(previous) if previous != n => {
+                    eprintln!("libskamandros: cb {} hoist {previous}->{n}", consumer.cb);
                     return Err(ttStatus::TT_ERROR_CB_BLOCK);
                 }
                 _ => {}
@@ -800,7 +830,7 @@ fn check_cbs_balanced(k: &Kernel) -> Result<(), ttStatus> {
                 left == 0
             };
             if !holds {
-                let _ = (cb, left);
+                eprintln!("libskamandros: cb {cb} imbalance {left} pages");
                 return Err(ttStatus::TT_ERROR_CB_UNBALANCED);
             }
         }

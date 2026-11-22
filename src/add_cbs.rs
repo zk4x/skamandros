@@ -115,6 +115,7 @@ pub fn add_cbs(k: &mut Kernel) -> Result<(), ttStatus> {
             }
         }
         if !replaced {
+            eprintln!("libskamandros: consumer {consumer} does not name {operand}");
             return Err(ttStatus::TT_ERROR_NOT_A_BUFFER);
         }
     }

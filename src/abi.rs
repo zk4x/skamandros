@@ -95,23 +95,43 @@ pub unsafe extern "C" fn ttCompile(
 ) -> ttStatus {
     clear(err);
     if out.is_null() {
-        return fail(ttStatus::TT_ERROR_ARGUMENT, err);
+        return fail_reason(ttStatus::TT_ERROR_ARGUMENT, err, "ttCompile: out is null");
     }
     unsafe { *out = std::ptr::null_mut() };
     if text.is_null() || len == 0 {
-        return fail(ttStatus::TT_ERROR_ARGUMENT, err);
+        return fail_reason(
+            ttStatus::TT_ERROR_ARGUMENT,
+            err,
+            &format!("ttCompile: the program text is null or empty (text null: {}, len {len})", text.is_null()),
+        );
     }
     let bytes = unsafe { std::slice::from_raw_parts(text as *const u8, len) };
     let Ok(source) = std::str::from_utf8(bytes) else {
-        return fail(ttStatus::TT_ERROR_PROGRAM, err);
+        return fail_reason(
+            ttStatus::TT_ERROR_PROGRAM,
+            err,
+            &format!("ttCompile: the {len}-byte program text is not UTF-8"),
+        );
     };
     let kernel = match Kernel::parse(source) {
         Ok(k) => k,
-        Err(e) => return fail(e, err),
+        Err(e) => {
+            return fail_reason(
+                e,
+                err,
+                &format!("ttCompile: parsing {len} bytes of program text"),
+            )
+        }
     };
     let module = match compile::compile(&kernel) {
         Ok(m) => m,
-        Err(e) => return fail(e, err),
+        Err(e) => {
+            return fail_reason(
+                e,
+                err,
+                &format!("ttCompile: compiling the program parsed from {len} bytes of text"),
+            )
+        }
     };
     unsafe { *out = add_module(module) };
     ttStatus::TT_OK
@@ -127,11 +147,17 @@ pub unsafe extern "C" fn ttCompile(
 pub unsafe extern "C" fn ttModuleUnload(module: *mut ttModule, err: *mut *mut c_char) -> ttStatus {
     clear(err);
     if module.is_null() {
-        return fail(ttStatus::TT_ERROR_ARGUMENT, err);
+        return fail_reason(ttStatus::TT_ERROR_ARGUMENT, err, "ttModuleUnload: module is null");
     }
     match modules().remove(&(module as usize)) {
         Some(_) => ttStatus::TT_OK,
-        None => fail(ttStatus::TT_ERROR_MODULE, err),
+        None => fail_reason(
+            ttStatus::TT_ERROR_MODULE,
+            err,
+            &format!(
+                "ttModuleUnload: {module:p} is not a live module (already unloaded or not from this library)"
+            ),
+        ),
     }
 }
 
@@ -148,7 +174,7 @@ pub unsafe extern "C" fn ttInit(err: *mut *mut c_char) -> ttStatus {
     clear(err);
     match runtime::init() {
         Ok(()) => ttStatus::TT_OK,
-        Err(e) => fail(e, err),
+        Err(e) => fail_reason(e, err, "ttInit: opening the device"),
     }
 }
 
@@ -163,7 +189,7 @@ pub unsafe extern "C" fn ttRelease(err: *mut *mut c_char) -> ttStatus {
     clear(err);
     match runtime::release() {
         Ok(()) => ttStatus::TT_OK,
-        Err(e) => fail(e, err),
+        Err(e) => fail_reason(e, err, "ttRelease: closing the device"),
     }
 }
 
@@ -190,18 +216,26 @@ pub unsafe extern "C" fn ttMemAlloc(
 ) -> ttStatus {
     clear(err);
     if addr.is_null() {
-        return fail(ttStatus::TT_ERROR_ARGUMENT, err);
+        return fail_reason(ttStatus::TT_ERROR_ARGUMENT, err, "ttMemAlloc: addr is null");
     }
     unsafe { *addr = 0 };
     if bytes == 0 || page == 0 {
-        return fail(ttStatus::TT_ERROR_ARGUMENT, err);
+        return fail_reason(
+            ttStatus::TT_ERROR_ARGUMENT,
+            err,
+            &format!("ttMemAlloc: bytes {bytes} and page {page} must both be non-zero"),
+        );
     }
     match runtime::alloc(bytes, page) {
         Ok(at) => {
             unsafe { *addr = at };
             ttStatus::TT_OK
         }
-        Err(e) => fail(e, err),
+        Err(e) => fail_reason(
+            e,
+            err,
+            &format!("ttMemAlloc: allocating {bytes} bytes in {page}-byte pages"),
+        ),
     }
 }
 
@@ -218,12 +252,20 @@ pub unsafe extern "C" fn ttMemcpyH2D(
 ) -> ttStatus {
     clear(err);
     if src.is_null() || len == 0 {
-        return fail(ttStatus::TT_ERROR_ARGUMENT, err);
+        return fail_reason(
+            ttStatus::TT_ERROR_ARGUMENT,
+            err,
+            &format!("ttMemcpyH2D: src is null or len is 0 (len {len})"),
+        );
     }
     let bytes = unsafe { std::slice::from_raw_parts(src, len) };
     match runtime::h2d(dst, bytes) {
         Ok(()) => ttStatus::TT_OK,
-        Err(e) => fail(e, err),
+        Err(e) => fail_reason(
+            e,
+            err,
+            &format!("ttMemcpyH2D: copying {len} bytes into DRAM at {dst:#x}"),
+        ),
     }
 }
 
@@ -241,12 +283,20 @@ pub unsafe extern "C" fn ttMemcpyD2H(
 ) -> ttStatus {
     clear(err);
     if dst.is_null() || len == 0 {
-        return fail(ttStatus::TT_ERROR_ARGUMENT, err);
+        return fail_reason(
+            ttStatus::TT_ERROR_ARGUMENT,
+            err,
+            &format!("ttMemcpyD2H: dst is null or len is 0 (len {len})"),
+        );
     }
     let out = unsafe { std::slice::from_raw_parts_mut(dst, len) };
     match runtime::d2h(src, out) {
         Ok(()) => ttStatus::TT_OK,
-        Err(e) => fail(e, err),
+        Err(e) => fail_reason(
+            e,
+            err,
+            &format!("ttMemcpyD2H: copying {len} bytes out of DRAM at {src:#x}"),
+        ),
     }
 }
 
@@ -270,10 +320,14 @@ pub unsafe extern "C" fn ttLaunch(
 ) -> ttStatus {
     clear(err);
     if module.is_null() {
-        return fail(ttStatus::TT_ERROR_ARGUMENT, err);
+        return fail_reason(ttStatus::TT_ERROR_ARGUMENT, err, "ttLaunch: module is null");
     }
     if params.is_null() && nparams != 0 {
-        return fail(ttStatus::TT_ERROR_ARGUMENT, err);
+        return fail_reason(
+            ttStatus::TT_ERROR_ARGUMENT,
+            err,
+            &format!("ttLaunch: params is null with nparams {nparams}"),
+        );
     }
     let addresses = if nparams == 0 {
         &[][..]
@@ -282,19 +336,40 @@ pub unsafe extern "C" fn ttLaunch(
     };
     let modules = modules();
     let Some(m) = lookup_module(&modules, module) else {
-        return fail(ttStatus::TT_ERROR_MODULE, err);
+        return fail_reason(
+            ttStatus::TT_ERROR_MODULE,
+            err,
+            &format!(
+                "ttLaunch: {module:p} is not a live module (already unloaded or not from this library)"
+            ),
+        );
     };
     // The count is the caller's contract, not the device's business: refuse it
     // before anything is touched.
     if m.params.len() != addresses.len() {
-        return fail(ttStatus::TT_ERROR_ARGUMENT, err);
+        return fail_reason(
+            ttStatus::TT_ERROR_ARGUMENT,
+            err,
+            &format!(
+                "ttLaunch: the program declares {} parameters, the launch passed {}",
+                m.params.len(),
+                addresses.len()
+            ),
+        );
     }
     match runtime::launch(m, addresses) {
         Ok(()) => ttStatus::TT_OK,
         // The failure is the status itself: a watchdog timeout reaches the
         // caller as `TT_ERROR_FIRMWARE_TIMEOUT`, not collapsed into a generic
         // device code.
-        Err(e) => fail(e, err),
+        Err(e) => fail_reason(
+            e,
+            err,
+            &format!(
+                "ttLaunch: launching a module with {} parameters",
+                m.params.len()
+            ),
+        ),
     }
 }
 
@@ -324,8 +399,15 @@ fn clear(err: *mut *mut c_char) {
 /// `err` is tolerated: the status is the answer, its name is the spelling.
 ///
 /// The name is the only text on the channel; a detail that matters is a
-/// variant, not a message (`status.rs`).
+/// variant, not a message (`status.rs`). The site that knows the reason prints
+/// it with [`fail_reason`] before calling this.
 fn fail(status: ttStatus, err: *mut *mut c_char) -> ttStatus {
+    set_err(status, err)
+}
+
+/// Write the status name to the caller's out-parameter and return its integer.
+/// A null `err` is tolerated: the status is the answer, its name is the spelling.
+fn set_err(status: ttStatus, err: *mut *mut c_char) -> ttStatus {
     if !err.is_null() {
         let name = status.name().replace('\0', " ");
         let Ok(msg) = CString::new(name) else {
@@ -334,4 +416,12 @@ fn fail(status: ttStatus, err: *mut *mut c_char) -> ttStatus {
         unsafe { *err = msg.into_raw() };
     }
     status
+}
+
+/// [`fail`] with the reason behind the status on stderr. The channel carries the
+/// status name only, so a caller that wants no detail loses none, and a human
+/// reading the process log gets which argument was wrong and why.
+fn fail_reason(status: ttStatus, err: *mut *mut c_char, reason: &str) -> ttStatus {
+    eprintln!("libskamandros: {status}: {reason}");
+    fail(status, err)
 }

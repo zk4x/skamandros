@@ -668,13 +668,7 @@ impl Kmd {
         call(fd.as_fd(), abi::GET_DRIVER_INFO, &mut info)
             .map_err(|e| failed("asking the driver its ioctl version", e))?;
         if info.driver_version != API_VERSION {
-            eprintln!(
-                "libskamandros: {} speaks tt-kmd ioctl API {}, but this build is written \
-                 against {}",
-                path.display(),
-                info.driver_version,
-                API_VERSION
-            );
+            eprintln!("libskamandros: {} speaks tt-kmd ioctl API {}, but this build is written against {API_VERSION}", path.display(), info.driver_version);
             return Err(ttStatus::TT_ERROR_VERSION);
         }
 
@@ -685,10 +679,7 @@ impl Kmd {
         call(fd.as_fd(), abi::GET_DEVICE_INFO, &mut dev)
             .map_err(|e| failed("reading the device's identity", e))?;
         if dev.vendor_id != VENDOR_ID_TENSTORRENT {
-            eprintln!(
-                "libskamandros: {path:?} is {:#06x}:{:#06x}, not a Tenstorrent device",
-                dev.vendor_id, dev.device_id
-            );
+            eprintln!("libskamandros: {path:?} is {:#06x}:{:#06x}, not a Tenstorrent device", dev.vendor_id, dev.device_id);
             return Err(ttStatus::TT_ERROR_NOT_BLACKHOLE);
         }
         // A Quasar is a real identity the device layer knows, but the mapping
@@ -696,17 +687,11 @@ impl Kmd {
         // and the ARC. Refuse it here rather than map a Quasar's BAR with the
         // wrong geometry.
         if dev.device_id == DEVICE_ID_QUASAR {
-            eprintln!(
-                "libskamandros: {path:?} is a Quasar; the tt-kmd path is Blackhole's, and Quasar \
-                 bring-up exists only through the simulator for now"
-            );
+            eprintln!("libskamandros: {path:?} is a Quasar; the tt-kmd path is Blackhole's, and Quasar bring-up exists only through the simulator for now");
             return Err(ttStatus::TT_ERROR_UNSUPPORTED);
         }
         if dev.device_id != DEVICE_ID_BLACKHOLE {
-            eprintln!(
-                "libskamandros: {path:?} is {:#06x}:{:#06x}, not a chip this build drives",
-                dev.vendor_id, dev.device_id
-            );
+            eprintln!("libskamandros: {path:?} is {:#06x}:{:#06x}, not a chip this build drives", dev.vendor_id, dev.device_id);
             return Err(ttStatus::TT_ERROR_NOT_BLACKHOLE);
         }
         // BAR0 in both of the driver's views. The configuration array, the NIU's
@@ -769,9 +754,7 @@ impl Kmd {
         let locked = lock(fd.as_fd(), SESSION_LOCK, abi::lock::ACQUIRE)
             .map_err(|e| failed("taking the session lock", e))?;
         if !locked {
-            eprintln!(
-                "libskamandros: {path:?} is claimed by another process (session lock {SESSION_LOCK})"
-            );
+            eprintln!("libskamandros: {path:?} is claimed by another process (session lock {SESSION_LOCK})");
             return Err(ttStatus::TT_ERROR_DEVICE);
         }
 
@@ -785,11 +768,7 @@ impl Kmd {
         call(fd.as_fd(), abi::ALLOCATE_TLB, &mut tlb)
             .map_err(|e| failed("allocating a TLB window", e))?;
         if tlb.out_id >= NUM_2MIB_WINDOWS {
-            eprintln!(
-                "libskamandros: the driver handed out window {}, which is a 4 GiB window in \
-                 BAR4; this driver maps BAR0 only",
-                tlb.out_id
-            );
+            eprintln!("libskamandros: the driver handed out TLB window {}, which is a 4 GiB window in BAR4; this driver maps BAR0 only", tlb.out_id);
             return Err(ttStatus::TT_ERROR_DEVICE);
         }
         // UMD gives the DMA engine a window of its own (`get_cached_dma_tlb_window`,
@@ -805,6 +784,7 @@ impl Kmd {
         call(fd.as_fd(), abi::ALLOCATE_TLB, &mut dma)
             .map_err(|e| failed("allocating the DMA's TLB window", e))?;
         if dma.out_id >= NUM_2MIB_WINDOWS {
+            eprintln!("libskamandros: the driver handed out DMA TLB window {}, which is a 4 GiB window in BAR4; this driver maps BAR0 only", dma.out_id);
             return Err(ttStatus::TT_ERROR_DEVICE);
         }
 
@@ -894,10 +874,12 @@ impl Kmd {
         const PAGE: usize = 4096;
         const HUGE: usize = 1 << 30;
         if size == 0 {
+            eprintln!("libskamandros: allocate_host_dma was asked for 0 bytes; one buffer is one hugepage");
             return Err(ttStatus::TT_ERROR_ALLOC_ZERO);
         }
         if size > HUGE {
             // One buffer is one hugepage: metalium-rs's `HostBuffer::pin`.
+            eprintln!("libskamandros: allocate_host_dma was asked for {size} bytes; one buffer is one 1 GiB hugepage");
             return Err(ttStatus::TT_ERROR_ALLOC_ZERO);
         }
         let huge = size > PAGE;
@@ -923,10 +905,7 @@ impl Kmd {
         };
         if mapping == libc::MAP_FAILED {
             let error = std::io::Error::last_os_error();
-            eprintln!(
-                "libskamandros: pinning {size} bytes of host memory needs a 1 GiB hugepage \
-                 ({error}); reserve some (nr_hugepages)"
-            );
+            eprintln!("libskamandros: pinning {size} bytes of host memory needs a 1 GiB hugepage ({error}); reserve some (nr_hugepages)");
             return Err(ttStatus::TT_ERROR_ALLOC_ZERO);
         }
         let buffer = mapping.cast::<u8>();
@@ -945,6 +924,7 @@ impl Kmd {
         if arg.out_noc_address == 0 {
             // SAFETY: as above.
             unsafe { libc::munmap(mapping, len) };
+            eprintln!("libskamandros: pinning {size} bytes of host memory returned NoC address 0");
             return Err(ttStatus::TT_ERROR_DEVICE);
         }
         // The unpin at drop must outlive this device: a descriptor of its own,
@@ -977,6 +957,7 @@ impl Kmd {
     /// stay on the MMIO window.
     pub fn dma_h2d(&self, dst: u32, src: &[u8], dma: &DmaBuffer) -> Result<(), ttStatus> {
         if src.len() > dma.size {
+            eprintln!("libskamandros: dma_h2d has a {}-byte source for a {}-byte DMA buffer", src.len(), dma.size);
             return Err(ttStatus::TT_ERROR_ARGUMENT);
         }
         // SAFETY: `src.len() <= dma.size`, and the mapping is at least that big.
@@ -1008,15 +989,7 @@ impl Kmd {
                 return Ok(());
             }
             if std::time::Instant::now() > deadline {
-                eprintln!(
-                    "libskamandros: DMA h2d timeout: dst={dst:#x} size={} sar={:#x} completion_pa={:#x} \
-                     flag={:#x} en={:#x}",
-                    src.len(),
-                    dma.buffer_pa,
-                    dma.completion_pa,
-                    unsafe { std::ptr::read_volatile(dma.completion) },
-                    self.bar2_read32(DMA_EN)
-                );
+                eprintln!("libskamandros: DMA h2d timeout: dst={dst:#x} size={} sar={:#x} completion_pa={:#x} flag={:#x} en={:#x}", src.len(), dma.buffer_pa, dma.completion_pa, unsafe { std::ptr::read_volatile(dma.completion) }, self.bar2_read32(DMA_EN));
                 return Err(ttStatus::TT_ERROR_FIRMWARE_TIMEOUT);
             }
             std::hint::spin_loop();
@@ -1050,6 +1023,7 @@ impl Kmd {
             .checked_add(bytes.len() as u64)
             .ok_or(ttStatus::TT_ERROR_BAR0_OVERFLOW)?;
         if end > BAR0_BYTES {
+            eprintln!("libskamandros: a BAR0 write of {} bytes at {offset:#x} ends at {end:#x}, past the {BAR0_BYTES:#x}-byte BAR0", bytes.len());
             return Err(ttStatus::TT_ERROR_BAR0_NOT_DECODED);
         }
         self.bar0.write(offset as usize, bytes);
@@ -1062,6 +1036,7 @@ impl Kmd {
             .checked_add(out.len() as u64)
             .ok_or(ttStatus::TT_ERROR_BAR0_OVERFLOW)?;
         if end > BAR0_BYTES {
+            eprintln!("libskamandros: a BAR0 read of {} bytes at {offset:#x} ends at {end:#x}, past the {BAR0_BYTES:#x}-byte BAR0", out.len());
             return Err(ttStatus::TT_ERROR_BAR0_NOT_DECODED);
         }
         self.bar0.read(offset as usize, out);
@@ -1081,6 +1056,7 @@ impl Kmd {
             .checked_add(bytes.len() as u64)
             .ok_or(ttStatus::TT_ERROR_BAR0_OVERFLOW)?;
         if end > BAR0_BYTES {
+            eprintln!("libskamandros: a window write of {} bytes at {offset:#x} ends at {end:#x}, past the {BAR0_BYTES:#x}-byte aperture", bytes.len());
             return Err(ttStatus::TT_ERROR_BAR0_NOT_DECODED);
         }
         if std::env::var_os("SKAM_UC_WINDOW").is_some() {
@@ -1099,6 +1075,7 @@ impl Kmd {
             .checked_add(out.len() as u64)
             .ok_or(ttStatus::TT_ERROR_BAR0_OVERFLOW)?;
         if end > BAR0_BYTES {
+            eprintln!("libskamandros: a window read of {} bytes at {offset:#x} ends at {end:#x}, past the {BAR0_BYTES:#x}-byte aperture", out.len());
             return Err(ttStatus::TT_ERROR_BAR0_NOT_DECODED);
         }
         self.bar0_wc.read_window(offset as usize, out);
@@ -1180,10 +1157,7 @@ fn bar0_mapping(
         return Err(ttStatus::TT_ERROR_DEVICE);
     };
     if mapping.mapping_size != size {
-        eprintln!(
-            "libskamandros: {path:?} reports {what} as {} bytes, not {size}",
-            mapping.mapping_size
-        );
+        eprintln!("libskamandros: {path:?} reports {what} as {} bytes, not {size}", mapping.mapping_size);
         return Err(ttStatus::TT_ERROR_DEVICE);
     }
     Ok(mapping.mapping_base)

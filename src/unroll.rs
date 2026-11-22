@@ -64,9 +64,11 @@ impl Unroll<'_> {
                         .const_i32(copied)
                         .or_else(|| self.old.const_i32(*bound))
                     else {
+                        eprintln!("libskamandros: loop {id} bound {bound} does not fold");
                         return Err(ttStatus::TT_ERROR_LOOP_BOUND_SYMBOLIC);
                     };
                     if trips < 0 {
+                        eprintln!("libskamandros: loop {id} bound {trips} is negative");
                         return Err(ttStatus::TT_ERROR_LOOP_BOUND_SYMBOLIC);
                     }
                     for trip in 0..trips {
@@ -100,7 +102,10 @@ impl Unroll<'_> {
                     self.out.push(Op::EndLoop);
                     at = end + 1;
                 }
-                Op::EndLoop => return Err(ttStatus::TT_ERROR_LOOP_UNMATCHED),
+                Op::EndLoop => {
+                    eprintln!("libskamandros: endloop {id} has no open loop");
+                    return Err(ttStatus::TT_ERROR_LOOP_UNMATCHED);
+                }
                 other => {
                     let mut op = other.clone();
                     ir::renumber(&mut op, map)?;
@@ -125,6 +130,7 @@ fn matching_end(ops: &[(OpId, Op)], at: usize, to: usize) -> Result<usize, ttSta
             Op::Loop { .. } => depth += 1,
             Op::EndLoop => {
                 let Some(rest) = depth.checked_sub(1) else {
+                    eprintln!("libskamandros: endloop {i} closes no loop at {at}");
                     return Err(ttStatus::TT_ERROR_LOOP_UNMATCHED);
                 };
                 depth = rest;
@@ -135,5 +141,6 @@ fn matching_end(ops: &[(OpId, Op)], at: usize, to: usize) -> Result<usize, ttSta
             _ => {}
         }
     }
+    eprintln!("libskamandros: loop at {at} has no endloop before {to}");
     Err(ttStatus::TT_ERROR_LOOP_UNTERMINATED)
 }

@@ -862,6 +862,7 @@ fn lower_with(k: &Kernel, data_base: u32, target: Target) -> Result<MachineKerne
                 from,
             } => {
                 if mover != Some(Core::Reader) {
+                    eprintln!("libskamandros: {}: expand {src} with page count %{pages} needs the reader segment, but the mover is {mover:?}", ttStatus::TT_ERROR_COLLECTIVE_PLACEMENT);
                     return Err(ttStatus::TT_ERROR_COLLECTIVE_PLACEMENT);
                 }
                 let site = *plan
@@ -873,7 +874,10 @@ fn lower_with(k: &Kernel, data_base: u32, target: Target) -> Result<MachineKerne
                 )?;
                 continue;
             }
-            Op::Roll { .. } => return Err(ttStatus::TT_TODO_COLLECTIVE),
+            Op::Roll { src, by, .. } => {
+                eprintln!("libskamandros: {}: roll {src} by {by:?} has no mover lowering", ttStatus::TT_TODO_COLLECTIVE);
+                return Err(ttStatus::TT_TODO_COLLECTIVE);
+            }
             Op::Load {
                 buffer,
                 offset,
@@ -908,6 +912,7 @@ fn lower_with(k: &Kernel, data_base: u32, target: Target) -> Result<MachineKerne
                     Op::Cb { dtype, .. } => *dtype,
                     _ => {
                         let _ = buffer;
+                        eprintln!("libskamandros: {}: load buffer {buffer} is {:?}, not a cb", ttStatus::TT_ERROR_NOT_A_BUFFER, k.at(buffer));
                         return Err(ttStatus::TT_ERROR_NOT_A_BUFFER);
                     }
                 };
@@ -920,7 +925,10 @@ fn lower_with(k: &Kernel, data_base: u32, target: Target) -> Result<MachineKerne
                 // reader consumes may name a part of a tile page.
                 let page = match *k.at(buffer) {
                     Op::Cb { page, .. } => page,
-                    _ => return Err(ttStatus::TT_ERROR_NOT_A_BUFFER),
+                    _ => {
+                        eprintln!("libskamandros: {}: load of {value} names buffer {buffer}, whose definition is {:?}, not a cb page", ttStatus::TT_ERROR_NOT_A_BUFFER, k.at(buffer));
+                        return Err(ttStatus::TT_ERROR_NOT_A_BUFFER);
+                    }
                 };
                 // A value only an `Src` reader consumes never enters `Dst`: the
                 // unpack goes straight into `SrcA`/`SrcB` at the op that reads
@@ -946,15 +954,18 @@ fn lower_with(k: &Kernel, data_base: u32, target: Target) -> Result<MachineKerne
                     let src_read = matmul_use.contains(&value);
                     if src_read == lands_in_dst {
                         let _ = (at, access, page);
+                        eprintln!("libskamandros: {}: load {value} {access:?} has no page: a matmul reads it = {src_read}, it lands in Dst = {lands_in_dst}", ttStatus::TT_TODO_ACCESS_SHAPE);
                         return Err(ttStatus::TT_TODO_ACCESS_SHAPE);
                     }
                     let want = if src_read { RegShape::Tile } else { unit_shape };
                     if page_shape != want {
                         let _ = (at, access, page);
+                        eprintln!("libskamandros: {}: load {value} {access:?} names page {page:?}, but its {unit_shape:?} consumer needs {want:?}", ttStatus::TT_TODO_ACCESS_SHAPE);
                         return Err(ttStatus::TT_TODO_ACCESS_SHAPE);
                     }
                 } else if page_shape != unit_shape && !block_on_tiles {
                     let _ = (at, access, page);
+                    eprintln!("libskamandros: {}: load {value} access {access:?} is {unit_shape:?}, but its page {page:?} is {page_shape:?}", ttStatus::TT_TODO_ACCESS_SHAPE);
                     return Err(ttStatus::TT_TODO_ACCESS_SHAPE);
                 }
                 let regs = match seed {
@@ -968,6 +979,7 @@ fn lower_with(k: &Kernel, data_base: u32, target: Target) -> Result<MachineKerne
                 // yet.
                 if unit_shape == RegShape::Column && lands_in_dst {
                     let _ = (at, access);
+                    eprintln!("libskamandros: {}: load {value} of column access {access:?} lands in Dst, which has no lane layout", ttStatus::TT_TODO_ACCESS_SHAPE);
                     return Err(ttStatus::TT_TODO_ACCESS_SHAPE);
                 }
                 if !matches!(unit_shape, RegShape::Tile | RegShape::Block { .. })
@@ -979,6 +991,7 @@ fn lower_with(k: &Kernel, data_base: u32, target: Target) -> Result<MachineKerne
                     // modeled (`MOVA2D` on `ttsim` takes eight rows), so a
                     // narrow bf16 row cannot be widened into a 32-bit `Dst`.
                     let _ = (at, access);
+                    eprintln!("libskamandros: {}: load {value} {access:?} of {dtype:?} into a wide Dst: widening is MOVA2D, which is modeled only eight rows at a time", ttStatus::TT_TODO_ACCESS_SHAPE);
                     return Err(ttStatus::TT_TODO_ACCESS_SHAPE);
                 }
                 let rows = rows_of(unit_shape, at)?;
@@ -1052,18 +1065,21 @@ fn lower_with(k: &Kernel, data_base: u32, target: Target) -> Result<MachineKerne
                     };
                     if access_shape(access)? != wanted {
                         let _ = (at, access);
+                        eprintln!("libskamandros: {}: store to accumulator {buffer} of {acc_shape:?} with access {access:?} does not name {wanted:?}", ttStatus::TT_TODO_ACCESS_SHAPE);
                         return Err(ttStatus::TT_TODO_ACCESS_SHAPE);
                     }
                     let (bits, from) = match *k.at(src) {
                         Op::Const { bits, dtype, .. } => (bits, dtype),
                         _ => {
                             let _ = src;
+                            eprintln!("libskamandros: {}: store to accumulator {buffer} from {src}, which is {:?}, not a const", ttStatus::TT_TODO_ACC_STORE, k.at(src));
                             return Err(ttStatus::TT_TODO_ACC_STORE);
                         }
                     };
                     let acc_dtype = types.of(buffer).dtype;
                     if from != acc_dtype {
                         let _ = (from, acc_dtype);
+                        eprintln!("libskamandros: {}: store to accumulator {buffer}: const {src} is {from:?}, but the accumulator is {acc_dtype:?}", ttStatus::TT_TODO_ACC_STORE);
                         return Err(ttStatus::TT_TODO_ACC_STORE);
                     }
                     // The lane is one 32-bit image: a bf16 datum widens to it.
@@ -1104,6 +1120,7 @@ fn lower_with(k: &Kernel, data_base: u32, target: Target) -> Result<MachineKerne
                     Op::Cb { dtype, .. } => *dtype,
                     _ => {
                         let _ = buffer;
+                        eprintln!("libskamandros: {}: store buffer {buffer} is {:?}, not a cb", ttStatus::TT_ERROR_NOT_A_BUFFER, k.at(buffer));
                         return Err(ttStatus::TT_ERROR_NOT_A_BUFFER);
                     }
                 };
@@ -1111,7 +1128,10 @@ fn lower_with(k: &Kernel, data_base: u32, target: Target) -> Result<MachineKerne
                 // The page's shape is its layout, as on the load side.
                 let page = match *k.at(buffer) {
                     Op::Cb { page, .. } => page,
-                    _ => return Err(ttStatus::TT_ERROR_NOT_A_BUFFER),
+                    _ => {
+                        eprintln!("libskamandros: {}: store of {value} names buffer {buffer}, whose definition is {:?}, not a cb page", ttStatus::TT_ERROR_NOT_A_BUFFER, k.at(buffer));
+                        return Err(ttStatus::TT_ERROR_NOT_A_BUFFER);
+                    }
                 };
                 // A block accumulator spills as its `m * n` pages: one pack
                 // per tile, the cb's hand-off stated by the buffer's `block`.
@@ -1126,12 +1146,14 @@ fn lower_with(k: &Kernel, data_base: u32, target: Target) -> Result<MachineKerne
                     && !(block && unit_of(page, dtype)?.0 == RegShape::Tile)
                 {
                     let _ = (at, access, page);
+                    eprintln!("libskamandros: {}: store of {value} with access {access:?} ({unit_shape:?}) does not fit cb page {page:?} of {dtype:?}", ttStatus::TT_TODO_ACCESS_SHAPE);
                     return Err(ttStatus::TT_TODO_ACCESS_SHAPE);
                 }
                 // A column has no pack form yet: its 32 datums are one lane
                 // column of a tile, not a run the packer writes.
                 if unit_shape == RegShape::Column {
                     let _ = (at, access);
+                    eprintln!("libskamandros: {}: store of {value} with column access {access:?} has no pack run", ttStatus::TT_TODO_ACCESS_SHAPE);
                     return Err(ttStatus::TT_TODO_ACCESS_SHAPE);
                 }
                 // A narrow value is packed as its own rows: the packer's
@@ -1198,13 +1220,19 @@ fn lower_with(k: &Kernel, data_base: u32, target: Target) -> Result<MachineKerne
             Op::FillCb { cb, value } => {
                 let (dtype, page) = match *k.at(cb) {
                     Op::Cb { dtype, page, .. } => (dtype, page),
-                    _ => return Err(ttStatus::TT_ERROR_NOT_A_BUFFER),
+                    _ => {
+                        eprintln!("libskamandros: {}: fill cb {cb} is {:?}, not a cb", ttStatus::TT_ERROR_NOT_A_BUFFER, k.at(cb));
+                        return Err(ttStatus::TT_ERROR_NOT_A_BUFFER);
+                    }
                 };
                 let bits = match *k.at(value) {
                     Op::Const {
                         bits: bits, dtype: from, ..
                     } if from == dtype => bits,
-                    _ => return Err(ttStatus::TT_ERROR_FILL_VALUE),
+                    _ => {
+                        eprintln!("libskamandros: {}: fill of cb {cb} from {value}: {:?} is not a const of the page dtype {dtype:?}", ttStatus::TT_ERROR_FILL_VALUE, k.at(value));
+                        return Err(ttStatus::TT_ERROR_FILL_VALUE);
+                    }
                 };
                 // The page is one tile: the fill writes every `Dst` row and the
                 // packer drains the whole region into it.
@@ -1422,6 +1450,7 @@ fn lower_with(k: &Kernel, data_base: u32, target: Target) -> Result<MachineKerne
                         || !matches!(right.dtype, DType::F32 | DType::Tf32 | DType::Bf16)
                     {
                         let _ = (left.dtype, right.dtype);
+                        eprintln!("libskamandros: {}: binary {op:?} of {a}:{:?} and {b}:{:?} needs an FPU broadcast, which takes f32/bf16 only", ttStatus::TT_TODO_BROADCAST_SFPU, left.dtype, right.dtype);
                         return Err(ttStatus::TT_TODO_BROADCAST_SFPU);
                     }
                     // The FPU's `ELWADD`/`ELWSUB`/`ELWMUL` broadcast `SrcB`:
@@ -1430,6 +1459,7 @@ fn lower_with(k: &Kernel, data_base: u32, target: Target) -> Result<MachineKerne
                     // or the compiler's staged one.
                     if !matches!(op, BOp::Add | BOp::Sub | BOp::Mul) {
                         let _ = (op, left.shape, right.shape);
+                        eprintln!("libskamandros: {}: binary {op:?} between {:?} and {:?} operands: only add/sub/mul have a SrcB broadcast", ttStatus::TT_TODO_BROADCAST, left.shape, right.shape);
                         return Err(ttStatus::TT_TODO_BROADCAST);
                     }
                     let (tile, narrow) = match (left.shape, right.shape) {
@@ -1437,6 +1467,7 @@ fn lower_with(k: &Kernel, data_base: u32, target: Target) -> Result<MachineKerne
                         (_, RegShape::Tile) => (b, a),
                         _ => {
                             let _ = (left.shape, right.shape);
+                            eprintln!("libskamandros: {}: binary {op:?} between {:?} and {:?} operands: neither is a tile to broadcast from", ttStatus::TT_TODO_BROADCAST, left.shape, right.shape);
                             return Err(ttStatus::TT_TODO_BROADCAST);
                         }
                     };
@@ -1445,6 +1476,7 @@ fn lower_with(k: &Kernel, data_base: u32, target: Target) -> Result<MachineKerne
                     // value on the left has no lowering.
                     if op == BOp::Sub && tile != a {
                         let _ = (a, b);
+                        eprintln!("libskamandros: {}: sub {a} - {b}: the narrow operand is on the left, but the instruction is SrcA - SrcB with the tile in SrcA", ttStatus::TT_TODO_BROADCAST);
                         return Err(ttStatus::TT_TODO_BROADCAST);
                     }
                     let bcast = match types.of(narrow).shape {
@@ -1514,6 +1546,7 @@ fn lower_with(k: &Kernel, data_base: u32, target: Target) -> Result<MachineKerne
                     }
                     other => {
                         let _ = (op, other);
+                        eprintln!("libskamandros: {}: binary {op:?} on {other:?} has no lane dtype", ttStatus::TT_TODO_BINARY_DTYPE);
                         return Err(ttStatus::TT_TODO_BINARY_DTYPE);
                     }
                 };
@@ -1802,6 +1835,7 @@ fn lower_with(k: &Kernel, data_base: u32, target: Target) -> Result<MachineKerne
                 let shape = types.of(src).shape;
                 if shape != RegShape::Tile {
                     let _ = (at, shape);
+                    eprintln!("libskamandros: {}: transpose {src} has shape {shape:?}, but only a tile transposes", ttStatus::TT_ERROR_TRANSPOSE_OPERAND);
                     return Err(ttStatus::TT_ERROR_TRANSPOSE_OPERAND);
                 }
                 let dtype = types.of(src).dtype;
@@ -2030,6 +2064,7 @@ fn lower_with(k: &Kernel, data_base: u32, target: Target) -> Result<MachineKerne
                     // it stays loud rather than taking a path that reads the
                     // bits as one of the two formats above.
                     let _ = (at, dtype);
+                    eprintln!("libskamandros: {}: transpose {src} of {dtype:?} has no path; only f32 (TransposeDest) and bf16 (TransposeSrcB) are written", ttStatus::TT_TODO_TRANSPOSE);
                     return Err(ttStatus::TT_TODO_TRANSPOSE);
                 }
                 if staged {
@@ -2053,6 +2088,7 @@ fn lower_with(k: &Kernel, data_base: u32, target: Target) -> Result<MachineKerne
                 let lf = LReg(2);
                 if types.of(cond).dtype != crate::ir::DType::Bool {
                     let _ = at;
+                    eprintln!("libskamandros: {}: select {value} has condition {cond} of {:?}, not bool", ttStatus::TT_ERROR_CONDITION_NOT_BOOL, types.of(cond).dtype);
                     return Err(ttStatus::TT_ERROR_CONDITION_NOT_BOOL);
                 }
                 for row in rows {
@@ -2123,6 +2159,7 @@ fn lower_with(k: &Kernel, data_base: u32, target: Target) -> Result<MachineKerne
                 };
                 if types.of(acc).kind != crate::ir::ValueKind::Acc {
                     let _ = at;
+                    eprintln!("libskamandros: {}: matmul accumulator {acc} is {:?}, not an acc", ttStatus::TT_ERROR_MATMUL_ACC, types.of(acc).kind);
                     return Err(ttStatus::TT_ERROR_MATMUL_ACC);
                 }
                 let dt_a = types.of(a).dtype;
@@ -2135,12 +2172,14 @@ fn lower_with(k: &Kernel, data_base: u32, target: Target) -> Result<MachineKerne
                     || (dt_a == crate::ir::DType::F32 && dtype == crate::ir::DType::Bf16)
                 {
                     let _ = (at, dt_a, dt_b, dtype);
+                    eprintln!("libskamandros: {}: matmul {a}:{dt_a:?} x {b}:{dt_b:?} into {acc}:{dtype:?}: operands must be equal floats and not narrower than the accumulator", ttStatus::TT_ERROR_MATMUL_DTYPE);
                     return Err(ttStatus::TT_ERROR_MATMUL_DTYPE);
                 }
                 // The accumulator is the `Dst` width; a `bf16` accumulator in a
                 // module whose bank is 32-bit would accumulate in FP32 instead.
                 if dtype == crate::ir::DType::Bf16 && wide {
                     let _ = at;
+                    eprintln!("libskamandros: {}: matmul accumulator {acc} is bf16 in a module whose Dst bank is 32-bit", ttStatus::TT_ERROR_MATMUL_ACCUM_WIDE);
                     return Err(ttStatus::TT_ERROR_MATMUL_ACCUM_WIDE);
                 }
                 // Both operands' run-time page indices are live together, so
@@ -2191,6 +2230,7 @@ fn lower_with(k: &Kernel, data_base: u32, target: Target) -> Result<MachineKerne
                 let (b_k, b_n) = types.of(b).shape.tiles();
                 if a_m != m_tiles || b_n != n_tiles || a_k != b_k {
                     let _ = (a_m, a_k, b_k, b_n);
+                    eprintln!("libskamandros: {}: matmul {a} {a_m}x{a_k} by {b} {b_k}x{b_n} does not tile the accumulator {acc} {m_tiles}x{n_tiles}", ttStatus::TT_ERROR_MATMUL_OPERAND);
                     return Err(ttStatus::TT_ERROR_MATMUL_OPERAND);
                 }
                 // `matmulT` is one 32x32 page the unpacker reads transposed.
@@ -2201,12 +2241,14 @@ fn lower_with(k: &Kernel, data_base: u32, target: Target) -> Result<MachineKerne
                 // rather than lowered as a per-tile transpose.
                 if b_transpose && (b_k > 1 || b_n > 1) {
                     let _ = (b_k, b_n);
+                    eprintln!("libskamandros: {}: matmulT {b} is a {b_k}x{b_n} block; only a single-tile transpose is written", ttStatus::TT_TODO_MATMUL);
                     return Err(ttStatus::TT_TODO_MATMUL);
                 }
                 // A computed block operand would have to be staged once per
                 // tile; the staging path packs one page.
                 if (stage_a && (a_m > 1 || a_k > 1)) || (stage_b && (b_k > 1 || b_n > 1)) {
                     let _ = (stage_a, stage_b);
+                    eprintln!("libskamandros: {}: matmul with a computed block operand: a {a_m}x{a_k} staged {stage_a}, b {b_k}x{b_n} staged {stage_b}, and staging packs one page", ttStatus::TT_TODO_ACCESS_SHAPE);
                     return Err(ttStatus::TT_TODO_ACCESS_SHAPE);
                 }
                 let page_bytes_a = cb_page_bytes(&m, cb_a)?;
@@ -2364,6 +2406,7 @@ fn lower_with(k: &Kernel, data_base: u32, target: Target) -> Result<MachineKerne
                 };
                 if dim == crate::ir::ReduceDim::Scalar {
                     let _ = dim;
+                    eprintln!("libskamandros: {}: reduce {acc} of {x} over {dim:?} has no pool instruction", ttStatus::TT_TODO_REDUCE);
                     return Err(ttStatus::TT_TODO_REDUCE);
                 }
                 // `max` needs a `SrcB` row of exactly 1.0 (`GMPOOL` scales by
@@ -2373,6 +2416,7 @@ fn lower_with(k: &Kernel, data_base: u32, target: Target) -> Result<MachineKerne
                 let dtype = types.of(acc).dtype;
                 if dtype == crate::ir::DType::Bf16 && wide {
                     let _ = at;
+                    eprintln!("libskamandros: {}: reduce accumulator {acc} is bf16 in a module whose Dst bank is 32-bit", ttStatus::TT_ERROR_MATMUL_ACCUM_WIDE);
                     return Err(ttStatus::TT_ERROR_MATMUL_ACCUM_WIDE);
                 }
                 let mut scratch = Pool::new(&SCRATCH);
@@ -2393,6 +2437,7 @@ fn lower_with(k: &Kernel, data_base: u32, target: Target) -> Result<MachineKerne
                         let dt_s = types.of(scaler).dtype;
                         if dt_s != dt_x {
                             let _ = (dt_s, dt_x);
+                            eprintln!("libskamandros: {}: reduce {acc} of {x}:{dt_x:?} scales by {scaler}:{dt_s:?}", ttStatus::TT_ERROR_REDUCE_DTYPE);
                             return Err(ttStatus::TT_ERROR_REDUCE_DTYPE);
                         }
                         let (cb, staged, page, extra) = fpu_page(
@@ -2414,6 +2459,7 @@ fn lower_with(k: &Kernel, data_base: u32, target: Target) -> Result<MachineKerne
                         // mints a 1.0 page and its `fill`, so there is no
                         // compiler-supplied one to fall back on.
                         let _ = dt_x;
+                        eprintln!("libskamandros: {}: reduce {acc} of {x}:{dt_x:?} names no scaler, and the pool reads one in SrcB", ttStatus::TT_TODO_REDUCE);
                         return Err(ttStatus::TT_TODO_REDUCE);
                     }
                 };
@@ -2431,6 +2477,7 @@ fn lower_with(k: &Kernel, data_base: u32, target: Target) -> Result<MachineKerne
                 }
                 if types.of(acc).kind != crate::ir::ValueKind::Acc {
                     let _ = at;
+                    eprintln!("libskamandros: {}: reduce destination {acc} is {:?}, not an acc", ttStatus::TT_ERROR_REDUCE_ACC, types.of(acc).kind);
                     return Err(ttStatus::TT_ERROR_REDUCE_ACC);
                 }
                 let base = dst_reg(alloc, acc)?;
@@ -3670,10 +3717,14 @@ fn page_offset(
 ) -> Result<(u32, Option<u8>), ttStatus> {
     let (dtype, page) = match *k.at(buffer) {
         Op::Cb { dtype, page, .. } => (dtype, page),
-        _ => return Err(ttStatus::TT_ERROR_NOT_A_BUFFER),
+        _ => {
+            eprintln!("libskamandros: {}: page offset of buffer {buffer}: {:?} is not a cb", ttStatus::TT_ERROR_NOT_A_BUFFER, k.at(buffer));
+            return Err(ttStatus::TT_ERROR_NOT_A_BUFFER);
+        }
     };
     let (_, _, page_bytes) = crate::ir::unit_of(page, dtype)?;
     if page_bytes % 16 != 0 {
+        eprintln!("libskamandros: {}: buffer {buffer} page {page:?} of {dtype:?} is {page_bytes} bytes, not a multiple of 16", ttStatus::TT_ERROR_BUFFER_OFFSET_OVERFLOW);
         return Err(ttStatus::TT_ERROR_BUFFER_OFFSET_OVERFLOW);
     }
     match k.const_i32(offset) {
@@ -4514,6 +4565,7 @@ fn lower_scalar_page(
     // split into the page's two halves, which is not written.
     if info.dtype.bytes() != 4 {
         let _ = info.dtype;
+        eprintln!("libskamandros: {}: scalar parameter {value} in cb {cb:?} is {:?}; only a 32-bit word is written", ttStatus::TT_TODO_SCALAR_PARAMETER, info.dtype);
         return Err(ttStatus::TT_TODO_SCALAR_PARAMETER);
     }
     let index = *param
@@ -4712,6 +4764,7 @@ fn eval(
                 }),
                 other => {
                     let _ = other;
+                    eprintln!("libskamandros: {}: index expression {value}: comparison {other:?} has no RISC-V form", ttStatus::TT_TODO_LOOP_ADDRESS);
                     return Err(ttStatus::TT_TODO_LOOP_ADDRESS);
                 }
             }
@@ -4753,6 +4806,7 @@ fn eval(
                 (DType::I32, DType::I32) => {}
                 (from, to) => {
                     let _ = (from, to);
+                    eprintln!("libskamandros: {}: index cast {src} from {from:?} to {to:?} has no RISC-V form", ttStatus::TT_TODO_LOOP_ADDRESS);
                     return Err(ttStatus::TT_TODO_LOOP_ADDRESS);
                 }
             }
@@ -4793,11 +4847,13 @@ fn eval(
                 Op::Cb { dtype, len, .. } => (dtype, len),
                 _ => {
                     let _ = buffer;
+                    eprintln!("libskamandros: {}: index load of buffer {buffer}: {:?} is not a cb", ttStatus::TT_ERROR_NOT_A_BUFFER, k.at(buffer));
                     return Err(ttStatus::TT_ERROR_NOT_A_BUFFER);
                 }
             };
             if len != 1 {
                 let _ = (at_len(len), buffer);
+                eprintln!("libskamandros: {}: index load of buffer {buffer} names a cb of {len} pages; the movers read one-page cbs", ttStatus::TT_TODO_LOOP_ADDRESS);
                 return Err(ttStatus::TT_TODO_LOOP_ADDRESS);
             }
             let cb = *plan
@@ -4859,7 +4915,10 @@ fn eval(
             });
             Ok(())
         }
-        _ => Err(ttStatus::TT_TODO_LOOP_ADDRESS),
+        _ => {
+            eprintln!("libskamandros: {}: index expression {value} is {:?}, which has no RISC-V value", ttStatus::TT_TODO_LOOP_ADDRESS, op);
+            Err(ttStatus::TT_TODO_LOOP_ADDRESS)
+        }
     }
 }
 
@@ -5054,10 +5113,11 @@ fn exp2_body(
 ) {
     const C231: u32 = 0x4B40_0000; // 1.5 * 2^23, exact
     const NEG_C231: u32 = 0xB4C0_0000; // the same bits, two's complement negated
-    // `SFPENCC`'s mask-on mode and the two `SFPSETCC` tests the body uses.
+    // `SFPENCC`'s mask-on mode and the three `SFPSETCC` tests the body uses.
     const MASK_ON: u32 = 10;
     const SETCC_LT0: u32 = 0;
     const SETCC_NE0: u32 = 2;
+    const SETCC_GTE0: u32 = 4;
     const NEG_ONE: u32 = 0xbf80_0000;
     debug_assert!(la.0 < 2, "the body's scratch lanes start at 2");
     // `n = bits(x + c231) - bits(c231)`: the integer subtraction tt-metal's
@@ -5139,6 +5199,41 @@ fn exp2_body(
             second: 0,
             mod1: MASK_ON,
         });
+        // The overflow predicate shares that lane: `nf - 128 >= 0` marks the
+        // lanes whose true exponent is at or above 255, where the result is
+        // `+inf`. The two masks are disjoint, so the lane carries `-1` for
+        // underflow, `+1` for overflow and `0` otherwise. tt-metal's
+        // `_sfpu_exp2_fp32_accurate_` leaves those lanes at its `r * inf`
+        // seed; without the guard `Setexp` wraps the 8-bit exponent field, so
+        // `2^246` comes back `2^-10` and `silu(-170)` returns `-170`, not `-0`.
+        role.push(MirOp::LaneConst {
+            lreg: LReg(7),
+            bits: (-128.0f32).to_bits(),
+        });
+        role.push(MirOp::BinarySfp {
+            op: BinarySfpOp::Add,
+            a: LReg(4),
+            b: LReg(7),
+            d: LReg(7),
+        });
+        role.push(MirOp::SfpEncc {
+            first: 3,
+            second: 0,
+            mod1: MASK_ON,
+        });
+        role.push(MirOp::SfpSetcc {
+            mod1: SETCC_GTE0,
+            a: LReg(7),
+        });
+        role.push(MirOp::LaneConst {
+            lreg: LReg(6),
+            bits: 1.0f32.to_bits(),
+        });
+        role.push(MirOp::SfpEncc {
+            first: 2,
+            second: 0,
+            mod1: MASK_ON,
+        });
         // s = f ln 2, then the Horner chain into lane 4.
         role.push(MirOp::LaneConst {
             lreg: LReg(7),
@@ -5214,6 +5309,40 @@ fn exp2_body(
         role.push(MirOp::LaneConst {
             lreg: LReg(5),
             bits: 0,
+        });
+        role.push(MirOp::SfpEncc {
+            first: 2,
+            second: 0,
+            mod1: MASK_ON,
+        });
+        // Clear the `-1` so the remaining nonzero marker is the overflow's
+        // `+1`, then give those lanes `+inf`, the value tt-metal's `r * inf`
+        // seed leaves where its `nearby(e < 255)` guard skips the `Setexp`.
+        role.push(MirOp::SfpEncc {
+            first: 3,
+            second: 0,
+            mod1: MASK_ON,
+        });
+        role.push(MirOp::SfpSetcc {
+            mod1: SETCC_LT0,
+            a: LReg(6),
+        });
+        role.push(MirOp::LaneConst {
+            lreg: LReg(6),
+            bits: 0,
+        });
+        role.push(MirOp::SfpEncc {
+            first: 3,
+            second: 0,
+            mod1: MASK_ON,
+        });
+        role.push(MirOp::SfpSetcc {
+            mod1: SETCC_NE0,
+            a: LReg(6),
+        });
+        role.push(MirOp::LaneConst {
+            lreg: LReg(5),
+            bits: 0x7f80_0000,
         });
         role.push(MirOp::SfpEncc {
             first: 2,
@@ -6471,16 +6600,19 @@ fn sfp_rows(shape: RegShape, at: OpId) -> Result<Vec<u32>, ttStatus> {
         RegShape::Row => vec![0],
         RegShape::Column => {
             let _ = at;
+            eprintln!("libskamandros: {}: lane body at {at} over {shape:?}: a column has no row walk (its 32 datums are one lane column)", ttStatus::TT_TODO_ACCESS_SHAPE);
             return Err(ttStatus::TT_TODO_ACCESS_SHAPE);
         }
         RegShape::Scalar => {
             let _ = at;
+            eprintln!("libskamandros: {}: lane body at {at} over {shape:?}: a scalar has no Dst row", ttStatus::TT_ERROR_SCALAR_NO_ROWS);
             return Err(ttStatus::TT_ERROR_SCALAR_NO_ROWS);
         }
         // A lane body walks one tile; a block is a repeat of tile bodies, which
         // its own caller emits.
         RegShape::Block { .. } => {
             let _ = at;
+            eprintln!("libskamandros: {}: lane body at {at} over {shape:?}: a block is one tile body per caller", ttStatus::TT_TODO_ACCESS_SHAPE);
             return Err(ttStatus::TT_TODO_ACCESS_SHAPE);
         }
     })
@@ -6490,6 +6622,7 @@ fn rows_of(shape: RegShape, at: OpId) -> Result<u32, ttStatus> {
     match shape {
         RegShape::Scalar => {
             let _ = at;
+            eprintln!("libskamandros: {}: rows at {at} over {shape:?}: a scalar occupies no Dst row", ttStatus::TT_ERROR_SCALAR_NO_ROWS);
             Err(ttStatus::TT_ERROR_SCALAR_NO_ROWS)
         }
         RegShape::Row | RegShape::Column => Ok(2),
@@ -6543,7 +6676,10 @@ fn copy_to(
     };
     let dtype = match *k.at(buffer) {
         Op::Cb { dtype, .. } => dtype,
-        _ => return Err(ttStatus::TT_ERROR_NOT_A_BUFFER),
+        _ => {
+            eprintln!("libskamandros: {}: copy of {src} -> {dst}: {buffer} is {:?}, not a cb", ttStatus::TT_ERROR_NOT_A_BUFFER, k.at(buffer));
+            return Err(ttStatus::TT_ERROR_NOT_A_BUFFER);
+        }
     };
     let cb = *plan
         .cb
@@ -6562,7 +6698,10 @@ fn copy_to(
         RegShape::Tile => 1024,
         // A copy's index names one lane; a block index would be a page list,
         // which a copy's `block n` states instead.
-        RegShape::Block { .. } => return Err(ttStatus::TT_TODO_MULTI_LANE),
+        RegShape::Block { .. } => {
+            eprintln!("libskamandros: {}: copy of {src} -> {dst}: index {offset} is {:?}, and a copy names one lane", ttStatus::TT_TODO_MULTI_LANE, types.of(offset).shape);
+            return Err(ttStatus::TT_TODO_MULTI_LANE);
+        }
     };
     // A row unit is narrower than the parameter's page, so the copy gathers it
     // from (or scatters it to) the two face rows it occupies. See
@@ -6570,7 +6709,10 @@ fn copy_to(
     let unit = crate::ir::access_shape(access)?;
     let page_shape = match *k.at(buffer) {
         Op::Cb { page, .. } => page,
-        _ => return Err(ttStatus::TT_ERROR_NOT_A_BUFFER),
+        _ => {
+            eprintln!("libskamandros: {}: copy of {src} -> {dst}: {buffer} is {:?} at the page match, not a cb", ttStatus::TT_ERROR_NOT_A_BUFFER, k.at(buffer));
+            return Err(ttStatus::TT_ERROR_NOT_A_BUFFER);
+        }
     };
     let (page_unit, _, page_bytes) = crate::ir::unit_of(page_shape, dtype)?;
     let block = *plan
@@ -6646,6 +6788,7 @@ fn copy_to(
                 // A row unit is gathered from two faces of the page, and its
                 // cb side is already an offset inside one; a page index on
                 // top of that has no caller yet.
+                eprintln!("libskamandros: {}: copy of {src} -> {dst}: row unit at page offset {cb_page:?} would gather two faces inside one page offset", ttStatus::TT_TODO_MULTI_LANE);
                 return Err(ttStatus::TT_TODO_MULTI_LANE);
             }
             narrow_pair(
@@ -7287,7 +7430,10 @@ fn expand_to(
         .ok_or(ttStatus::TT_ERROR_BUFFER_NOT_PLACED)?;
     let (dtype, page) = match *k.at(src) {
         Op::Cb { dtype, page, .. } => (dtype, page),
-        _ => return Err(ttStatus::TT_ERROR_NOT_A_BUFFER),
+        _ => {
+            eprintln!("libskamandros: {}: expand of {src}: {:?} is not a cb", ttStatus::TT_ERROR_NOT_A_BUFFER, k.at(src));
+            return Err(ttStatus::TT_ERROR_NOT_A_BUFFER);
+        }
     };
     let page_bytes = page[0]
         .checked_mul(page[1])
@@ -7296,6 +7442,7 @@ fn expand_to(
     let len = page_bytes;
     if len == 0 || len > tt_isa::arch::blackhole::noc::niu::MAX_REQUEST_BYTES {
         let _ = (len, page);
+        eprintln!("libskamandros: {}: expand of {src}: page {page:?} of {dtype:?} is {len} bytes, outside 1..={}", ttStatus::TT_ERROR_NOC_REQUEST_BYTES, tt_isa::arch::blackhole::noc::niu::MAX_REQUEST_BYTES);
         return Err(ttStatus::TT_ERROR_NOC_REQUEST_BYTES);
     }
 
@@ -8037,6 +8184,7 @@ fn narrow_pair(
     // the hardware calls undefined; a write needs only mod 16, so a bf16 scatter
     // is fine.
     if inbound && el == 2 {
+        eprintln!("libskamandros: {}: inbound row unit of {dtype:?} (element {el} bytes): a bf16 half-row is 32 bytes, not 64-congruent with a tile row", ttStatus::TT_TODO_ACCESS_SHAPE);
         return Err(ttStatus::TT_TODO_ACCESS_SHAPE);
     }
     // A face is 16x16 datums, a face row sixteen of them, a page a whole tile.
@@ -8374,6 +8522,7 @@ fn emit_request(
     use crate::riscv::cb::{RD_PTR, STRIDE, WR_PTR};
     use tt_isa::arch::blackhole::noc::niu::{CMD_RD, CMD_WR, RESP_MARKED, STATIC_VC_1, initiator};
     if bytes == 0 || bytes > tt_isa::arch::blackhole::noc::niu::MAX_REQUEST_BYTES {
+        eprintln!("libskamandros: {}: request of {bytes} bytes from cb {cb:?} (block {block}, index register {value}) is outside 1..={}", ttStatus::TT_ERROR_NOC_REQUEST_BYTES, tt_isa::arch::blackhole::noc::niu::MAX_REQUEST_BYTES);
         return Err(ttStatus::TT_ERROR_NOC_REQUEST_BYTES);
     }
     // Every parameter is a table of channel bases, a count and a page: one
@@ -8545,6 +8694,7 @@ fn emit_request_quasar(
     };
     use crate::riscv::cb::{RD_PTR, STRIDE, WR_PTR};
     if bytes == 0 || bytes > crate::quasar_mover::Mover::MAX_BYTES {
+        eprintln!("libskamandros: {}: Quasar request of {bytes} bytes from cb {cb:?} (block {block}, index register {value}) is outside 1..={}", ttStatus::TT_ERROR_NOC_REQUEST_BYTES, crate::quasar_mover::Mover::MAX_BYTES);
         return Err(ttStatus::TT_ERROR_NOC_REQUEST_BYTES);
     }
     let buffer = if inbound { READ_BUFFER } else { WRITE_BUFFER };
@@ -8707,14 +8857,21 @@ fn index_page(
 ) -> Result<(u32, u32), ttStatus> {
     let (buffer, offset) = match *k.at(value) {
         Op::Load { buffer, offset, .. } => (buffer, offset),
-        _ => return Err(ttStatus::TT_TODO_MULTI_LANE),
+        _ => {
+            eprintln!("libskamandros: {}: lane base page of {value}: {:?} is not a load", ttStatus::TT_TODO_MULTI_LANE, k.at(value));
+            return Err(ttStatus::TT_TODO_MULTI_LANE);
+        }
     };
     let (dtype, len) = match *k.at(buffer) {
         Op::Cb { dtype, len, .. } => (dtype, len),
-        _ => return Err(ttStatus::TT_ERROR_NOT_A_BUFFER),
+        _ => {
+            eprintln!("libskamandros: {}: lane base page {value} loads from {buffer}, which is {:?}, not a cb", ttStatus::TT_ERROR_NOT_A_BUFFER, k.at(buffer));
+            return Err(ttStatus::TT_ERROR_NOT_A_BUFFER);
+        }
     };
     if len != 1 {
         let _ = (value, len);
+        eprintln!("libskamandros: {}: lane base page {value} names a cb of {len} pages; a mover reads a one-page cb", ttStatus::TT_TODO_LOOP_ADDRESS);
         return Err(ttStatus::TT_TODO_LOOP_ADDRESS);
     }
     let cb = *plan
@@ -8747,6 +8904,7 @@ fn unary(op: UOp, at: OpId) -> Result<UnarySfpOp, ttStatus> {
         UOp::BitNot => Ok(UnarySfpOp::BitNot),
         other => {
             let _ = (at, other);
+            eprintln!("libskamandros: {}: unary {other:?} at {at} has no SFPU instruction", ttStatus::TT_TODO_UNARY_SFPU);
             Err(ttStatus::TT_TODO_UNARY_SFPU)
         }
     }
@@ -8764,6 +8922,7 @@ fn binary(op: BOp, at: OpId) -> Result<BinarySfpOp, ttStatus> {
         BOp::BitShiftRight => Ok(BinarySfpOp::Shr),
         other => {
             let _ = (at, other);
+            eprintln!("libskamandros: {}: binary {other:?} at {at} has no SFPU instruction", ttStatus::TT_TODO_BINARY_SFPU);
             Err(ttStatus::TT_TODO_BINARY_SFPU)
         }
     }
@@ -8919,10 +9078,12 @@ fn cast_lanes(from: DType, to: DType, a: LReg, d: LReg, t: LReg) -> Result<Vec<M
         }
         (DType::Tf32, _) | (_, DType::Tf32) => {
             let _ = (a, d, t);
+            eprintln!("libskamandros: {}: cast {from:?} -> {to:?} touches tf32, which the datapath has no lane conversion for", ttStatus::TT_ERROR_DATAPATH_DTYPE);
             return Err(ttStatus::TT_ERROR_DATAPATH_DTYPE);
         }
         (DType::Bf16, _) | (_, DType::Bf16) => {
             let _ = (a, d, t);
+            eprintln!("libskamandros: {}: cast {from:?} -> {to:?}: no bf16 lane conversion is written", ttStatus::TT_TODO_CAST);
             return Err(ttStatus::TT_TODO_CAST);
         }
     }

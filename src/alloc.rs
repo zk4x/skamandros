@@ -499,6 +499,7 @@ fn allocate_body(
         let (before, after) = mask_states(body);
         let Some((name, a, b)) = split_at_pressure(&regs, &before, &after, usize::from(LREGS))
         else {
+            eprintln!("libskamandros: the body needs more lane registers than the {LREGS} it has");
             return Err(ttStatus::TT_ERROR_LANE_REGISTER);
         };
         let fresh = regs
@@ -820,14 +821,30 @@ fn alloc_dsts(m: &mut MachineKernel) -> Result<(), ttStatus> {
     // Each physical register's end of life, by physical id.
     let mut ends: Vec<Option<usize>> = vec![None; slots];
     let all = order.clone();
+    let role_at = |at: usize| m.ops.get(at).map(|(core, _)| *core);
     for (segment, (id, first, last)) in order {
+        // Prefer a free slot whose previous occupant had the same role as this
+        // segment's writer: reusing a slot across roles is a Sync-Unit
+        // hand-off, and when another slot is free there is no reason to spend
+        // a semaphore on one. A never-used slot is a free same-role choice.
+        let first_role = role_at(first);
         let free = ends
             .iter()
-            .position(|end| end.map(|end| end < first).unwrap_or(true));
+            .enumerate()
+            .filter(|(_, end)| end.map(|end| end < first).unwrap_or(true))
+            .min_by_key(|(slot, end)| {
+                let same = match end {
+                    None => true,
+                    Some(end) => role_at(*end) == first_role,
+                };
+                (u8::from(!same), *slot)
+            })
+            .map(|(slot, _)| slot);
         let Some(slot) = free else {
             if std::env::var_os("SKAM_DEBUG").is_some() {
                 eprintln!("alloc: dst {id:?} {first}..{last} has no slot; live = {all:?}");
             }
+            eprintln!("libskamandros: dst {id:?} {first}..{last} has no free slot");
             return Err(ttStatus::TT_ERROR_DST_SLOTS_EXHAUSTED);
         };
         ends[slot] = Some(last);
@@ -989,6 +1006,7 @@ fn alloc_lregs(m: &mut MachineKernel) -> Result<(), ttStatus> {
             .position(|end| end.map(|end| end < first).unwrap_or(true));
         let Some(slot) = free else {
             let _ = (id, first);
+            eprintln!("libskamandros: lane {id:?} {first}..{last} has no free register");
             return Err(ttStatus::TT_ERROR_LANE_REGISTER);
         };
         ends[slot] = Some(last);
@@ -1071,6 +1089,7 @@ pub fn plan_cbs(m: &mut MachineKernel, data_base: u32) -> Result<(), ttStatus> {
             .ok_or(ttStatus::TT_ERROR_L1_OVERFLOW)?;
         if u64::from(end) > tt_isa::arch::blackhole::l1::DATA.end {
             let _ = (base, end);
+            eprintln!("libskamandros: cb arena ends at {end}, past L1");
             return Err(ttStatus::TT_ERROR_L1_ARENA);
         }
         info.base = base;
@@ -1090,6 +1109,7 @@ pub fn plan_cbs(m: &mut MachineKernel, data_base: u32) -> Result<(), ttStatus> {
         .ok_or(ttStatus::TT_ERROR_L1_OVERFLOW)?;
     if u64::from(end) > tt_isa::arch::blackhole::l1::DATA.end {
         let _ = (iface, end);
+        eprintln!("libskamandros: iface table ends at {end}, past L1");
         return Err(ttStatus::TT_ERROR_L1_ARENA);
     }
     // A multicast copy's kernel semaphores follow the interface table: the
@@ -1103,6 +1123,7 @@ pub fn plan_cbs(m: &mut MachineKernel, data_base: u32) -> Result<(), ttStatus> {
         .ok_or(ttStatus::TT_ERROR_L1_OVERFLOW)?;
     if u64::from(mcast_end) > tt_isa::arch::blackhole::l1::DATA.end {
         let _ = (mcast, mcast_end);
+        eprintln!("libskamandros: mcast sites end at {mcast_end}, past L1");
         return Err(ttStatus::TT_ERROR_L1_ARENA);
     }
     for (i, site) in m.mcast.iter_mut().enumerate() {
@@ -1120,6 +1141,7 @@ pub fn plan_cbs(m: &mut MachineKernel, data_base: u32) -> Result<(), ttStatus> {
             .ok_or(ttStatus::TT_ERROR_L1_OVERFLOW)?;
         if u64::from(end) > tt_isa::arch::blackhole::l1::DATA.end {
             let _ = (at, end);
+            eprintln!("libskamandros: coords end at {end}, past L1");
             return Err(ttStatus::TT_ERROR_L1_ARENA);
         }
         m.coords = at;

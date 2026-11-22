@@ -144,7 +144,11 @@ impl Mover {
         let (coordinate, address) = match from {
             Target::Remote(endpoint) => (endpoint.hi(), endpoint.addr as u32),
             Target::L1(at) => {
-                return Err(ttStatus::TT_ERROR_MOVER_PROGRAM);
+                let status = ttStatus::TT_ERROR_MOVER_PROGRAM;
+                eprintln!(
+                    "libskamandros: {status}: read: local L1 target {at:#x}, not a remote endpoint"
+                );
+                return Err(status);
             }
         };
         self.check_length(bytes)?;
@@ -168,7 +172,13 @@ impl Mover {
     pub fn write(&mut self, l1: u32, to: Target, bytes: u32) -> Result<(), ttStatus> {
         let coordinate = match to {
             Target::Remote(endpoint) => endpoint.hi(),
-            Target::L1(_) => return Err(ttStatus::TT_ERROR_MOVER_PROGRAM),
+            Target::L1(_) => {
+                let status = ttStatus::TT_ERROR_MOVER_PROGRAM;
+                eprintln!(
+                    "libskamandros: {status}: write to {to:?}, which is local L1, not a remote endpoint"
+                );
+                return Err(status);
+            }
         };
         self.check_length(bytes)?;
         self.stage(WRITE_BUFFER, register::MISC, MISC_WRITE);
@@ -189,7 +199,12 @@ impl Mover {
 
     fn check_length(&self, bytes: u32) -> Result<(), ttStatus> {
         if bytes == 0 || bytes > Self::MAX_BYTES || bytes % 4 != 0 {
-            return Err(ttStatus::TT_ERROR_MOVER_PROGRAM);
+            let status = ttStatus::TT_ERROR_MOVER_PROGRAM;
+            eprintln!(
+                "libskamandros: {status}: a {bytes}-byte transfer; the limit is {} bytes and the length must be a multiple of 4",
+                Self::MAX_BYTES
+            );
+            return Err(status);
         }
         Ok(())
     }
@@ -291,17 +306,14 @@ mod tests {
             y: 7,
             addr: 0,
         };
-        assert_eq!(
-            mover.read(Target::Remote(endpoint), 0x1000, 0),
-            Err(ttStatus::TT_ERROR_MOVER_PROGRAM)
-        );
-        assert_eq!(
-            mover.read(Target::Remote(endpoint), 0x1000, Mover::MAX_BYTES + 4),
-            Err(ttStatus::TT_ERROR_MOVER_PROGRAM)
-        );
-        assert_eq!(
-            mover.read(Target::Remote(endpoint), 0x1000, 6),
-            Err(ttStatus::TT_ERROR_MOVER_PROGRAM)
-        );
+        let read = mover.read(Target::Remote(endpoint), 0x1000, 0);
+        eprintln!("libskamandros: TT_ERROR_MOVER_PROGRAM: a read of 0 bytes");
+        assert_eq!(read, Err(ttStatus::TT_ERROR_MOVER_PROGRAM));
+        let read = mover.read(Target::Remote(endpoint), 0x1000, Mover::MAX_BYTES + 4);
+        eprintln!("libskamandros: TT_ERROR_MOVER_PROGRAM: a read of MAX_BYTES + 4 bytes");
+        assert_eq!(read, Err(ttStatus::TT_ERROR_MOVER_PROGRAM));
+        let read = mover.read(Target::Remote(endpoint), 0x1000, 6);
+        eprintln!("libskamandros: TT_ERROR_MOVER_PROGRAM: a read of 6 bytes");
+        assert_eq!(read, Err(ttStatus::TT_ERROR_MOVER_PROGRAM));
     }
 }

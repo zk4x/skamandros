@@ -215,6 +215,7 @@ pub fn render(m: &MachineKernel, program_end: u32) -> Result<Module, ttStatus> {
         && module.writer.is_empty()
         && module.cores.iter().all(Vec::is_empty)
     {
+        eprintln!("libskamandros: render produced no reader, writer or core program");
         return Err(ttStatus::TT_ERROR_EMPTY_MODULE);
     }
     Ok(module)
@@ -300,6 +301,7 @@ pub fn grid_terms(k: &Kernel) -> Result<[GridTerm; 2], ttStatus> {
         }
     }
     let Some((x, y)) = grid else {
+        eprintln!("libskamandros: the kernel has no grid op to launch");
         return Err(ttStatus::TT_ERROR_GRID);
     };
     Ok([term(k, x)?, term(k, y)?])
@@ -326,6 +328,7 @@ fn term(k: &Kernel, value: crate::ir::OpId) -> Result<GridTerm, ttStatus> {
             .ok_or(ttStatus::TT_ERROR_GRID)?;
         return Ok(GridTerm::Param(ordinal as u32));
     }
+    eprintln!("libskamandros: grid term {value} is neither a constant nor a variable");
     Err(ttStatus::TT_ERROR_GRID)
 }
 

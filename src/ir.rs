@@ -1161,6 +1161,7 @@ fn renumber_span(span: &mut Span, map: &BTreeMap<OpId, OpId>) -> Result<(), ttSt
 pub fn unit_of(shape: [Dim; 2], dtype: DType) -> Result<(RegShape, u32, u32), ttStatus> {
     let [a, b] = shape;
     if a == 0 || b == 0 {
+        eprintln!("libskamandros: a buffer unit shape {a},{b} has a zero dimension");
         return Err(ttStatus::TT_ERROR_ZERO_DIMENSION);
     }
     let reg = if a == 1 && b == 1 {
@@ -1177,6 +1178,7 @@ pub fn unit_of(shape: [Dim; 2], dtype: DType) -> Result<(RegShape, u32, u32), tt
             n: b / 32,
         }
     } else {
+        eprintln!("libskamandros: buffer unit shape {a},{b} is no tile shape");
         return Err(ttStatus::TT_ERROR_BUFFER_SHAPE);
     };
     let datums = reg.datums();
@@ -1201,6 +1203,7 @@ fn cb_pages(shape: [Dim; 2], dtype: DType) -> Result<([Dim; 2], Dim), ttStatus> 
         }
     };
     if units == 0 {
+        eprintln!("libskamandros: buffer {shape:?} {dtype:?} holds zero pages");
         return Err(ttStatus::TT_ERROR_ZERO_DIMENSION);
     }
     Ok((page, units))
@@ -1210,7 +1213,10 @@ fn cb_pages(shape: [Dim; 2], dtype: DType) -> Result<([Dim; 2], Dim), ttStatus> 
 pub(crate) fn access_shape(shape: [Dim; 2]) -> Result<RegShape, ttStatus> {
     let [a, b] = shape;
     Ok(match (a, b) {
-        (0, _) | (_, 0) => return Err(ttStatus::TT_ERROR_ZERO_DIMENSION),
+        (0, _) | (_, 0) => {
+            eprintln!("libskamandros: an access shape {a},{b} has a zero dimension");
+            return Err(ttStatus::TT_ERROR_ZERO_DIMENSION);
+        }
         (1, 1) => RegShape::Scalar,
         (1, _) if b == 32 => RegShape::Row,
         (_, 1) if a == 32 => RegShape::Column,
@@ -1219,7 +1225,10 @@ pub(crate) fn access_shape(shape: [Dim; 2]) -> Result<RegShape, ttStatus> {
             m: a / 32,
             n: b / 32,
         },
-        _ => return Err(ttStatus::TT_ERROR_ACCESS_SHAPE),
+        _ => {
+            eprintln!("libskamandros: access shape {a},{b} is no tile shape");
+            return Err(ttStatus::TT_ERROR_ACCESS_SHAPE);
+        }
     })
 }
 
@@ -1427,13 +1436,13 @@ impl Kernel {
             for v in op.parameters() {
                 let slot = usize::from(v);
                 if values.get(slot).and_then(|v| *v).is_none() {
-                    let _ = (at, v);
+                    eprintln!("libskamandros: value {v} used at op {at} is undefined");
                     return Err(ttStatus::TT_ERROR_VALUE_UNDEFINED);
                 }
                 if !visible.get(slot).copied().unwrap_or(false)
                     || depth.get(slot).copied().unwrap_or(0) > u8::try_from(loops.len()).unwrap_or(0)
                 {
-                    let _ = (at, v);
+                    eprintln!("libskamandros: value {v} at op {at} is out of scope");
                     return Err(ttStatus::TT_ERROR_VALUE_OUT_OF_SCOPE);
                 }
             }
@@ -1445,11 +1454,13 @@ impl Kernel {
                     // `(x.to_bits() >> 16) as u16`), widened to the f32 image
                     // wherever a lane reads it. A `bool` has no datum to write.
                     if dtype == DType::Bool {
+                        eprintln!("libskamandros: const {id} is bool");
                         return Err(ttStatus::TT_ERROR_CONST_BOOL);
                     }
                 }
                 Op::Shape(ref ops) => {
                     if ops.is_empty() {
+                        eprintln!("libskamandros: shape {id} has no terms");
                         return Err(ttStatus::TT_ERROR_ZERO_DIMENSION);
                     }
                     for term in ops.iter() {
@@ -1458,6 +1469,7 @@ impl Kernel {
                 }
                 Op::Param { dtype, shape, .. } => {
                     if dtype == DType::Bool {
+                        eprintln!("libskamandros: param {id} is bool");
                         return Err(ttStatus::TT_TODO_BOOL_PARAMETER);
                     }
                     self.expect_index_scalar(shape, at)?;
@@ -1465,6 +1477,7 @@ impl Kernel {
                 }
                 Op::Variable { dtype } => {
                     if dtype == DType::Bool {
+                        eprintln!("libskamandros: variable {id} is bool");
                         return Err(ttStatus::TT_TODO_BOOL_PARAMETER);
                     }
                 }
@@ -1475,17 +1488,25 @@ impl Kernel {
                     block,
                 } => {
                     if dtype == DType::Bool {
+                        eprintln!("libskamandros: buffer {id} is bool");
                         return Err(ttStatus::TT_TODO_BOOL_BUFFER);
                     }
                     if len == 0 {
+                        eprintln!("libskamandros: buffer {id} has a page count of zero");
                         return Err(ttStatus::TT_ERROR_ZERO_DIMENSION);
                     }
                     unit_of(page, dtype)?;
                     match block {
-                        Some(0) => return Err(ttStatus::TT_ERROR_ZERO_DIMENSION),
+                        Some(0) => {
+                            eprintln!("libskamandros: buffer {id} block is zero pages");
+                            return Err(ttStatus::TT_ERROR_ZERO_DIMENSION);
+                        }
                         // A block larger than the cb could never be handed
                         // off.
-                        Some(n) if n > len => return Err(ttStatus::TT_ERROR_CB_BLOCK),
+                        Some(n) if n > len => {
+                            eprintln!("libskamandros: buffer {id} block {n} > {len} pages");
+                            return Err(ttStatus::TT_ERROR_CB_BLOCK);
+                        }
                         _ => {}
                     }
                 }
@@ -1494,6 +1515,7 @@ impl Kernel {
                 }
                 Op::Grid { x, y } => {
                     if grid.is_some() {
+                        eprintln!("libskamandros: grid at op {at} is a second grid");
                         return Err(ttStatus::TT_ERROR_GRID);
                     }
                     self.expect_index_scalar(x, at)?;
@@ -1502,6 +1524,7 @@ impl Kernel {
                 }
                 Op::GridCoord { axis } => {
                     if axis > 1 {
+                        eprintln!("libskamandros: grid coord {id} axis {axis} > 1");
                         return Err(ttStatus::TT_ERROR_GRID_AXIS);
                     }
                 }
@@ -1513,6 +1536,7 @@ impl Kernel {
                 }
                 Op::EndLoop => {
                     let Some(_start) = loops.pop() else {
+                        eprintln!("libskamandros: endloop {at} has no open loop");
                         return Err(ttStatus::TT_ERROR_ENDLOOP_WITHOUT_LOOP);
                     };
                 }
@@ -1531,26 +1555,36 @@ impl Kernel {
                     let (buffer, param, buffer_offset, param_offset) = match (d.kind, s.kind) {
                         (ValueKind::Buffer, ValueKind::Param) => (dst, src, dst_offset, src_offset),
                         (ValueKind::Param, ValueKind::Buffer) => (src, dst, src_offset, dst_offset),
-                        _ => return Err(ttStatus::TT_ERROR_COPY_ENDS),
+                        _ => {
+                            eprintln!("libskamandros: copy {id} ends {:?}/{:?}", d.kind, s.kind);
+                            return Err(ttStatus::TT_ERROR_COPY_ENDS);
+                        }
                     };
                     if self.info(param).shape == RegShape::Scalar {
+                        eprintln!("libskamandros: copy {id} param {param} is scalar");
                         return Err(ttStatus::TT_ERROR_COPY_SCALAR_PARAM);
                     }
                     if self.dtype(buffer) != self.dtype(param) {
+                        eprintln!("libskamandros: copy {id} {buffer} {param} dtypes differ");
                         return Err(ttStatus::TT_ERROR_COPY_CAST);
                     }
                     let unit = access_shape(shape)?;
                     if !matches!(unit, RegShape::Row | RegShape::Tile) {
+                        eprintln!("libskamandros: copy {id} unit {unit:?}");
                         return Err(ttStatus::TT_ERROR_COPY_UNIT);
                     }
                     let lanes = self.expect_offset(param_offset, at)?;
                     let page = self.expect_offset(buffer_offset, at)?;
                     if page != 1 {
+                        eprintln!("libskamandros: copy {id} buffer offset names {page} lanes");
                         return Err(ttStatus::TT_TODO_MULTI_LANE);
                     }
                     let (page, len) = match *self.at(buffer) {
                         Op::Cb { page, len, .. } => (page, len),
-                        _ => return Err(ttStatus::TT_ERROR_NOT_A_BUFFER),
+                        _ => {
+                            eprintln!("libskamandros: copy {id} buffer {buffer} is not a cb");
+                            return Err(ttStatus::TT_ERROR_NOT_A_BUFFER);
+                        }
                     };
                     let (unit_shape, _, _) = unit_of(page, self.dtype(buffer))?;
                     let moved = lanes
@@ -1566,6 +1600,7 @@ impl Kernel {
                         unit == RegShape::Row && unit_shape == RegShape::Tile && moved <= held
                     };
                     if !fits {
+                        eprintln!("libskamandros: copy {id} {moved}/{held} {unit:?}/{unit_shape:?}");
                         return Err(ttStatus::TT_ERROR_COPY_LANES);
                     }
                     let _ = len;
@@ -1583,6 +1618,7 @@ impl Kernel {
                     // against a parameter it is the page itself.
                     access_shape(shape)?;
                     if self.expect_offset(offset, at)? != 1 {
+                        eprintln!("libskamandros: load {id} offset {offset} spans multiple lanes");
                         return Err(ttStatus::TT_TODO_MULTI_LANE);
                     }
                     let datums = shape[0] * shape[1];
@@ -1591,15 +1627,20 @@ impl Kernel {
                         // than its page, and the staging cb holds one unit per
                         // page, so the access's offset is the unit's own index.
                         if b.shape != RegShape::Tile {
+                            eprintln!("libskamandros: load {id} {buffer} {:?}", b.shape);
                             return Err(ttStatus::TT_ERROR_LOAD_PARAM_NOT_TILE);
                         }
                     } else {
                         if b.kind != ValueKind::Buffer {
+                            eprintln!("libskamandros: load {id} {buffer} {:?}", b.kind);
                             return Err(ttStatus::TT_ERROR_NOT_A_BUFFER);
                         }
                         let (page, len) = match *self.at(buffer) {
                             Op::Cb { page, len, .. } => (page, len),
-                            _ => return Err(ttStatus::TT_ERROR_NOT_A_BUFFER),
+                            _ => {
+                                eprintln!("libskamandros: load {id} reads {buffer}, not a cb");
+                                return Err(ttStatus::TT_ERROR_NOT_A_BUFFER);
+                            }
                         };
                         // A tile is one page and a block is `m * n` of them: a
                         // block load moves the pages after the one it names.
@@ -1609,9 +1650,11 @@ impl Kernel {
                             _ => 1,
                         };
                         if unit_shape != RegShape::Tile && pages > 1 {
+                            eprintln!("libskamandros: load {id} {pages} pages, cb {buffer} not tile");
                             return Err(ttStatus::TT_ERROR_ACCESS_SHAPE);
                         }
                         if pages > len {
+                            eprintln!("libskamandros: load {id} {pages} pages, cb {buffer} holds {len}");
                             let _ = datums;
                             return Err(ttStatus::TT_ERROR_ACCESS_SHAPE);
                         }
@@ -1629,11 +1672,12 @@ impl Kernel {
                     // unpacker's view of an `f32` page. The packer has no such
                     // format, so a store of one is never a datapath value.
                     if v.dtype == DType::Tf32 {
-                        let _ = (src, at);
+                        eprintln!("libskamandros: store {id} writes tf32 value {src}");
                         return Err(ttStatus::TT_ERROR_DATAPATH_DTYPE);
                     }
                     let unit = access_shape(shape)?;
                     if self.expect_offset(offset, at)? != 1 {
+                        eprintln!("libskamandros: store {id} offset {offset} spans multiple lanes");
                         return Err(ttStatus::TT_TODO_MULTI_LANE);
                     }
                     let datums = shape[0] * shape[1];
@@ -1646,17 +1690,21 @@ impl Kernel {
                             _ => RegShape::Tile,
                         };
                         if unit != wanted {
+                            eprintln!("libskamandros: store {id} acc {buffer} {unit:?}");
                             return Err(ttStatus::TT_ERROR_ACC_SHAPE);
                         }
                         if self.const_i32(offset) != Some(0) {
+                            eprintln!("libskamandros: store {id} acc {buffer} offset {offset}");
                             return Err(ttStatus::TT_ERROR_ACC_OFFSET);
                         }
                         if v.kind != ValueKind::Const || v.dtype != b.dtype {
+                            eprintln!("libskamandros: store {id} acc {buffer} fill {src}");
                             return Err(ttStatus::TT_TODO_ACC_STORE);
                         }
                         continue;
                     }
                     if v.kind != ValueKind::Register && v.kind != ValueKind::Acc {
+                        eprintln!("libskamandros: store {id} {src} {:?}", v.kind);
                         return Err(ttStatus::TT_ERROR_STORE_VALUE_NOT_REGISTER);
                     }
                     if b.kind == ValueKind::Param {
@@ -1664,25 +1712,33 @@ impl Kernel {
                         // `mover` turns the one unit index into the page it
                         // lives in and the row or column inside it.
                         if b.shape != RegShape::Tile {
+                            eprintln!("libskamandros: store {id} {buffer} {:?}", b.shape);
                             return Err(ttStatus::TT_ERROR_STORE_PARAM_NOT_TILE);
                         }
                         if v.dtype != b.dtype {
+                            eprintln!("libskamandros: store {id} {src} {buffer} dtypes differ");
                             return Err(ttStatus::TT_ERROR_STORE_PARAM_CAST);
                         }
                         if v.shape != unit && v.kind != ValueKind::Acc {
+                            eprintln!("libskamandros: store {id} {src} {:?}", v.shape);
                             return Err(ttStatus::TT_ERROR_STORE_PARAM_VALUE_NOT_TILE);
                         }
                         continue;
                     }
                     if b.kind != ValueKind::Buffer {
+                        eprintln!("libskamandros: store {id} {buffer} {:?}", b.kind);
                         return Err(ttStatus::TT_ERROR_NOT_A_BUFFER);
                     }
                     if v.dtype != b.dtype {
+                        eprintln!("libskamandros: store {id} {src} {buffer} dtypes differ");
                         return Err(ttStatus::TT_ERROR_STORE_BUFFER_CAST);
                     }
                     let (page, len) = match *self.at(buffer) {
                         Op::Cb { page, len, .. } => (page, len),
-                        _ => return Err(ttStatus::TT_ERROR_NOT_A_BUFFER),
+                        _ => {
+                            eprintln!("libskamandros: store {id} writes {buffer}, not a cb");
+                            return Err(ttStatus::TT_ERROR_NOT_A_BUFFER);
+                        }
                     };
                     let (unit_shape, _, _) = unit_of(page, b.dtype)?;
                     let pages = match unit {
@@ -1690,9 +1746,11 @@ impl Kernel {
                         _ => 1,
                     };
                     if unit_shape != RegShape::Tile && pages > 1 {
+                        eprintln!("libskamandros: store {id} {pages} pages, cb {buffer} not tile");
                         return Err(ttStatus::TT_ERROR_ACCESS_SHAPE);
                     }
                     if pages > len {
+                        eprintln!("libskamandros: store {id} {pages} pages, cb {buffer} holds {len}");
                         let _ = datums;
                         return Err(ttStatus::TT_ERROR_ACCESS_SHAPE);
                     }
@@ -1706,6 +1764,7 @@ impl Kernel {
                         )
                         && unit == RegShape::Tile;
                     if v.shape != unit && !narrow_acc {
+                        eprintln!("libskamandros: store {id} {src} -> {buffer} {unit:?}");
                         return Err(ttStatus::TT_ERROR_STORE_BUFFER_SHAPE);
                     }
                 }
@@ -1714,23 +1773,34 @@ impl Kernel {
                     // ever written by the program's own `store`/`copy`.
                     let b = self.info(cb);
                     if b.kind != ValueKind::Buffer {
+                        eprintln!("libskamandros: fill {id} {cb} {:?}", b.kind);
                         return Err(ttStatus::TT_ERROR_NOT_A_BUFFER);
                     }
                     let v = self.info(value);
                     if v.kind != ValueKind::Const || v.shape != RegShape::Scalar {
+                        eprintln!("libskamandros: fill {cb} value {value} is no const");
                         return Err(ttStatus::TT_ERROR_FILL_VALUE);
                     }
                     if v.dtype != b.dtype {
+                        eprintln!("libskamandros: fill {cb} {value} {:?}", v.dtype);
                         return Err(ttStatus::TT_ERROR_FILL_CAST);
                     }
                 }
                 Op::Cast { src, dtype } => {
                     let s = self.info(src);
-                    if s.kind != ValueKind::Register && s.kind != ValueKind::Const {
+                    // An accumulator is a `Dst` region, so its rows cast like
+                    // any register value: the SFPU reads the accumulator's
+                    // register and writes the cast's own (a reduce's result is
+                    // handed to the datapath this way).
+                    if !matches!(
+                        s.kind,
+                        ValueKind::Register | ValueKind::Const | ValueKind::Acc
+                    ) {
+                        eprintln!("libskamandros: cast {id} {src} {:?}", s.kind);
                         return Err(ttStatus::TT_ERROR_CAST_SOURCE);
                     }
                     if s.dtype.bytes() == 0 || dtype.bytes() == 0 {
-                        let _ = dtype;
+                        eprintln!("libskamandros: cast {id} {dtype:?} from {src} zero width");
                         return Err(ttStatus::TT_ERROR_CAST_SOURCE);
                     }
                     // `tf32` is a `Src` view of `f32` bits, so only the
@@ -1740,42 +1810,45 @@ impl Kernel {
                     if (s.dtype == DType::Tf32 || dtype == DType::Tf32)
                         && !tf32_cast_is_alias(s.dtype, dtype)
                     {
-                        let _ = (s.dtype, dtype);
+                        eprintln!("libskamandros: cast {id} {:?} -> {dtype:?}", s.dtype);
                         return Err(ttStatus::TT_ERROR_DATAPATH_DTYPE);
                     }
                 }
                 Op::Bitcast { src, dtype } => {
                     if self.dtype(src).bytes() != dtype.bytes() {
-                        let _ = (src, dtype);
+                        eprintln!("libskamandros: bitcast {id} {src} width differs");
                         return Err(ttStatus::TT_ERROR_BITCAST_WIDTH);
                     }
                 }
                 Op::Transpose { src } => {
                     let s = self.info(src);
                     if !is_value(&s) || s.shape != RegShape::Tile {
-                        let _ = src;
+                        eprintln!("libskamandros: transpose {id} {src} {:?}", s.shape);
                         return Err(ttStatus::TT_ERROR_TRANSPOSE_OPERAND);
                     }
                     if s.dtype == DType::Tf32 {
-                        let _ = src;
+                        eprintln!("libskamandros: transpose {id} operand {src} is tf32");
                         return Err(ttStatus::TT_ERROR_DATAPATH_DTYPE);
                     }
                 }
                 Op::Unary { a, .. } => {
                     if !is_value(&self.info(a)) {
+                        eprintln!("libskamandros: unary {id} operand {a} is no value");
                         return Err(ttStatus::TT_ERROR_UNARY_OPERAND);
                     }
                     if self.info(a).dtype == DType::Tf32 {
-                        let _ = (a, at);
+                        eprintln!("libskamandros: unary at op {id} operand {a} is tf32");
                         return Err(ttStatus::TT_ERROR_DATAPATH_DTYPE);
                     }
                 }
                 Op::Binary { op, a, b } => {
                     let (ia, ib) = (self.info(a), self.info(b));
                     if !is_value(&ia) || !is_value(&ib) {
+                        eprintln!("libskamandros: binary {op:?} {id} {a}/{b} no value");
                         return Err(ttStatus::TT_ERROR_BINARY_OPERANDS);
                     }
                     if op.is_logical() && (ia.dtype != DType::Bool || ib.dtype != DType::Bool) {
+                        eprintln!("libskamandros: logical {op:?} dtypes {:?}/{:?}", ia.dtype, ib.dtype);
                         return Err(ttStatus::TT_ERROR_BINARY_LOGICAL_NOT_BOOL);
                     }
                     // An FPU broadcast reads both operands through `Src`, whose
@@ -1788,17 +1861,18 @@ impl Kernel {
                         if !matches!(ia.dtype, DType::Tf32 | DType::Bf16)
                             || ia.dtype != ib.dtype
                         {
-                            let _ = (ia.dtype, ib.dtype, at);
+                            eprintln!("libskamandros: broadcast dtypes {:?}/{:?}", ia.dtype, ib.dtype);
                             return Err(ttStatus::TT_ERROR_DATAPATH_DTYPE);
                         }
                     }
                     if ia.dtype != ib.dtype {
+                        eprintln!("libskamandros: binary {op:?} dtypes {:?}/{:?}", ia.dtype, ib.dtype);
                         return Err(ttStatus::TT_ERROR_NO_IMPLICIT_CAST);
                     }
                     // The lane path has no `tf32` datum: `Dst` is `f32` or a
                     // 16-bit format, and the truncation belongs to `Src`.
                     if !broadcast && ia.dtype == DType::Tf32 {
-                        let _ = (a, b, at);
+                        eprintln!("libskamandros: binary {op:?} at {id} reads tf32 {a}/{b}");
                         return Err(ttStatus::TT_ERROR_DATAPATH_DTYPE);
                     }
                 }
@@ -1808,16 +1882,19 @@ impl Kernel {
                     if_false,
                 } => {
                     if self.dtype(cond) != DType::Bool {
+                        eprintln!("libskamandros: sel {id} cond {cond} is not bool");
                         return Err(ttStatus::TT_ERROR_CONDITION_NOT_BOOL);
                     }
                     if self.dtype(if_true) != self.dtype(if_false) {
+                        eprintln!("libskamandros: sel {id} arms {if_true}/{if_false} dtypes differ");
                         return Err(ttStatus::TT_ERROR_SELECT_CAST);
                     }
                     if self.info(if_true).shape != self.info(if_false).shape {
+                        eprintln!("libskamandros: sel {id} arms {if_true}/{if_false} shapes differ");
                         return Err(ttStatus::TT_ERROR_SELECT_BROADCAST);
                     }
                     if self.dtype(if_true) == DType::Tf32 {
-                        let _ = at;
+                        eprintln!("libskamandros: sel at op {id} arms are tf32");
                         return Err(ttStatus::TT_ERROR_DATAPATH_DTYPE);
                     }
                 }
@@ -1829,11 +1906,13 @@ impl Kernel {
                     if self.info(acc).kind != ValueKind::Acc
                         || !matches!(acc_shape, RegShape::Tile | RegShape::Block { .. })
                     {
+                        eprintln!("libskamandros: matmul {id} acc {acc} {acc_shape:?}");
                         return Err(ttStatus::TT_ERROR_MATMUL_ACC);
                     }
                     if !matches!(a_shape, RegShape::Tile | RegShape::Block { .. })
                         || !matches!(b_shape, RegShape::Tile | RegShape::Block { .. })
                     {
+                        eprintln!("libskamandros: matmul {id} shapes {a_shape:?} {b_shape:?} not tiles");
                         return Err(ttStatus::TT_ERROR_MATMUL_OPERAND);
                     }
                     // The shapes are the product's: `acc` is `m x n`, `a` is
@@ -1843,7 +1922,7 @@ impl Kernel {
                     let (am, ak) = a_shape.tiles();
                     let (bk, bn) = b_shape.tiles();
                     if am != m || bn != n || ak != bk {
-                        let _ = (m, n, am, ak, bk, bn);
+                        eprintln!("libskamandros: matmul {id} {m}x{n} != {am}x{ak} or {bk}x{bn}");
                         return Err(ttStatus::TT_ERROR_MATMUL_OPERAND);
                     }
                     // The operands share a dtype, and it is the `Src` register
@@ -1858,7 +1937,7 @@ impl Kernel {
                         || !matches!(dacc, DType::F32 | DType::Bf16)
                         || (da == DType::Tf32 && dacc == DType::Bf16)
                     {
-                        let _ = (da, db, dacc);
+                        eprintln!("libskamandros: matmul {id} dtypes {da:?}/{db:?}/{dacc:?}");
                         return Err(ttStatus::TT_ERROR_MATMUL_DTYPE);
                     }
                 }
@@ -1880,6 +1959,7 @@ impl Kernel {
                     // count of pages, not a buffer.
                     let _ = pages;
                     if !matches!(*self.at(src), Op::Cb { .. }) {
+                        eprintln!("libskamandros: expand {id} source {src}, not a cb");
                         return Err(ttStatus::TT_ERROR_NOT_A_BUFFER);
                     }
                     // `from` names the group's leaders: per axis one coordinate
@@ -1889,6 +1969,7 @@ impl Kernel {
                     if !matches!(from.x, Extent::Whole | Extent::At(_))
                         || !matches!(from.y, Extent::Whole | Extent::At(_))
                     {
+                            eprintln!("libskamandros: expand {id} pick {:?}/{:?}", from.x, from.y);
                         return Err(ttStatus::TT_ERROR_EXPAND_PICK);
                     }
                     // At least one axis must carry the fan-out: a pick that is
@@ -1900,6 +1981,7 @@ impl Kernel {
                         matches!(pick, Extent::At(_)) && !extent.is_one()
                     };
                     if !fans(from.x, span.x) && !fans(from.y, span.y) {
+                        eprintln!("libskamandros: expand {id} {:?}/{:?} fans nothing", from.x, from.y);
                         return Err(ttStatus::TT_ERROR_EXPAND_PICK);
                     }
                     // A pinned axis names one cell, so the pick and the span
@@ -1908,6 +1990,7 @@ impl Kernel {
                         if let (Extent::At(a), Extent::At(b)) = (pick, extent) {
                             if let (Some(a), Some(b)) = (self.const_i32(a), self.const_i32(b)) {
                                 if a != b {
+                                    eprintln!("libskamandros: expand {id} pick {a} != span {b}");
                                     return Err(ttStatus::TT_ERROR_EXPAND_PICK);
                                 }
                             }
@@ -1916,11 +1999,13 @@ impl Kernel {
                 }
                 Op::Roll { src, span, by } => {
                     if !matches!(*self.at(src), Op::Cb { .. }) {
+                        eprintln!("libskamandros: roll {id} source {src}, not a cb");
                         return Err(ttStatus::TT_ERROR_NOT_A_BUFFER);
                     }
                     let _ = span;
                     if let (Some(dx), Some(dy)) = (self.const_i32(by[0]), self.const_i32(by[1])) {
                         if dx == 0 && dy == 0 {
+                            eprintln!("libskamandros: roll {id} shifts by [0, 0]");
                             return Err(ttStatus::TT_ERROR_ROLL_SHIFT);
                         }
                     }
@@ -1930,6 +2015,7 @@ impl Kernel {
                 | Op::Push { cb, .. }
                 | Op::Pop { cb, .. } => {
                     if !matches!(*self.at(cb), Op::Cb { .. }) {
+                        eprintln!("libskamandros: hand-off {op:?} at op {id} names {cb}, not a cb");
                         return Err(ttStatus::TT_ERROR_NOT_A_BUFFER);
                     }
                 }
@@ -1972,9 +2058,11 @@ impl Kernel {
         }
 
         if grid.is_none() {
+            eprintln!("libskamandros: the program has no grid op");
             return Err(ttStatus::TT_ERROR_GRID);
         }
         if !loops.is_empty() {
+            eprintln!("libskamandros: the program ends inside {} open loop(s)", loops.len());
             return Err(ttStatus::TT_ERROR_ENDLOOP_WITHOUT_LOOP);
         }
         Ok(())
@@ -1985,7 +2073,7 @@ impl Kernel {
     fn expect_offset(&self, value: OpId, at: usize) -> Result<u32, ttStatus> {
         let info = self.info(value);
         if info.dtype != INDEX {
-            let _ = at;
+            eprintln!("libskamandros: offset {value} at {at} dtype {:?}", info.dtype);
             return Err(ttStatus::TT_ERROR_OFFSET_NOT_INDEX);
         }
         Ok(match info.shape {
@@ -1993,7 +2081,10 @@ impl Kernel {
             RegShape::Row | RegShape::Column => 32,
             RegShape::Tile => 1024,
             // An index is one page or one lane, never a whole block.
-            RegShape::Block { .. } => return Err(ttStatus::TT_ERROR_OFFSET_NOT_INDEX),
+            RegShape::Block { .. } => {
+                eprintln!("libskamandros: offset {value} block shape {:?}", info.shape);
+                return Err(ttStatus::TT_ERROR_OFFSET_NOT_INDEX);
+            }
         })
     }
 
@@ -2002,6 +2093,7 @@ impl Kernel {
         let _ = at;
         let info = self.info(value);
         if info.dtype != INDEX || info.shape != RegShape::Scalar {
+            eprintln!("libskamandros: term {value} at {at}: {:?} {:?}", info.dtype, info.shape);
             return Err(ttStatus::TT_ERROR_DIMENSION_NOT_INDEX);
         }
         Ok(())
@@ -2013,16 +2105,16 @@ impl Kernel {
     fn expect_reduce(&self, acc: OpId, x: OpId, at: usize) -> Result<(), ttStatus> {
         let a = self.info(acc);
         if a.kind != ValueKind::Acc {
-            let _ = at;
+            eprintln!("libskamandros: reduce {at} acc {acc} kind {:?}", a.kind);
             return Err(ttStatus::TT_ERROR_REDUCE_ACC);
         }
         if ReduceDim::of(a.shape).is_none() {
-            let _ = at;
+            eprintln!("libskamandros: reduce {at} acc {acc} shape {:?}", a.shape);
             return Err(ttStatus::TT_ERROR_REDUCE_ACC_SHAPE);
         }
         let x = self.info(x);
         if x.shape != RegShape::Tile {
-            let _ = at;
+            eprintln!("libskamandros: reduce {at} operand shape {:?}", x.shape);
             return Err(ttStatus::TT_ERROR_REDUCE_OPERAND);
         }
         // The operand is a `Src` page: `Tf32` for a 32-bit page or `Bf16`. The
@@ -2031,7 +2123,7 @@ impl Kernel {
         if !matches!(x.dtype, DType::Tf32 | DType::Bf16)
             || (x.dtype != a.dtype && a.dtype != DType::F32)
         {
-            let _ = (x.dtype, a.dtype);
+            eprintln!("libskamandros: reduce {at} dtypes {:?}/{:?}", x.dtype, a.dtype);
             return Err(ttStatus::TT_ERROR_REDUCE_DTYPE);
         }
         Ok(())
@@ -2040,12 +2132,13 @@ impl Kernel {
     /// Every member of the shape op `value` must be a non-zero index scalar.
     fn expect_terms(&self, value: OpId, at: usize) -> Result<(), ttStatus> {
         let Op::Shape(ref ops) = *self.at(value) else {
-            let _ = at;
+            eprintln!("libskamandros: term list {value} at {at} is no shape");
             return Err(ttStatus::TT_ERROR_DIMENSION_NOT_INDEX);
         };
         for term in ops.iter() {
             self.expect_index_scalar(*term, at)?;
             if self.const_i32(*term) == Some(0) {
+                eprintln!("libskamandros: term {term} of {value} at {at} is zero");
                 return Err(ttStatus::TT_ERROR_ZERO_DIMENSION);
             }
         }
@@ -2091,17 +2184,17 @@ fn acc_reg_shape_checked(shape: [Dim; 2], at: usize, dtype: DType) -> Result<Reg
         [1, 32] | [32, 1] | [1, 1] | [32, 32] => acc_reg_shape(shape),
         [m, n] if m % 32 == 0 && n % 32 == 0 && m > 0 && n > 0 => acc_reg_shape(shape),
         _ => {
-            let _ = at;
+            eprintln!("libskamandros: acc {at} shape {},{}", shape[0], shape[1]);
             return Err(ttStatus::TT_ERROR_ACC_SHAPE);
         }
     };
     if !matches!(dtype, DType::F32 | DType::Bf16) {
-        let _ = (at, dtype);
+        eprintln!("libskamandros: acc at op {at} has dtype {dtype:?}, not f32 or bf16");
         return Err(ttStatus::TT_ERROR_ACC_DTYPE);
     }
     let slots = if dtype == DType::F32 { 8 } else { 16 };
     if acc_tiles(shape) > slots {
-        let _ = at;
+        eprintln!("libskamandros: acc {at} {} tiles > {slots}", acc_tiles(shape));
         return Err(ttStatus::TT_ERROR_DST_SLOTS_EXHAUSTED);
     }
     Ok(reg)
@@ -2207,6 +2300,7 @@ impl Parser {
                         // cb is its source.
                         if let Some(named) = self.cores(&mut t)? {
                             if span.is_some() {
+                                eprintln!("libskamandros: copy {line:?}: two cores spans");
                                 return Err(ttStatus::TT_ERROR_PARSE);
                             }
                             span = Some(named);
@@ -2231,6 +2325,7 @@ impl Parser {
                         let pages = t.bracket(self)?;
                         let span = t.span(self)?;
                         if t.word() != Some("from") {
+                            eprintln!("libskamandros: expand {src} lacks `from`");
                             return Err(ttStatus::TT_ERROR_PARSE);
                         }
                         let from = t.span(self)?;
@@ -2248,6 +2343,7 @@ impl Parser {
                         let src = self.value(&mut t)?;
                         let span = t.span(self)?;
                         if t.word() != Some("by") {
+                            eprintln!("libskamandros: roll {src} lacks `by`");
                             return Err(ttStatus::TT_ERROR_PARSE);
                         }
                         t.char('[')?;
@@ -2301,7 +2397,10 @@ impl Parser {
                         {
                                 Some(existing)
                             }
-                            Some(_) => return Err(ttStatus::TT_ERROR_NAME_DUPLICATE),
+                            Some(_) => {
+                                eprintln!("libskamandros: load redefines {name:?}");
+                                return Err(ttStatus::TT_ERROR_NAME_DUPLICATE);
+                            }
                             None => None,
                         };
                         if into.is_none() {
@@ -2391,6 +2490,7 @@ impl Parser {
                 Op::Wait { .. } | Op::Reserve { .. } | Op::Push { .. } | Op::Pop { .. }
             )
         }) {
+            eprintln!("libskamandros: text names a compiler hand-off");
             return Err(ttStatus::TT_ERROR_PROGRAM);
         }
         Ok(k)
@@ -2485,7 +2585,10 @@ impl Parser {
         let bits = match dtype {
             DType::F32 | DType::Tf32 => 1.0f32.to_bits(),
             DType::Bf16 => 0x3f80,
-            _ => return Err(ttStatus::TT_ERROR_REDUCE_DTYPE),
+            _ => {
+                eprintln!("libskamandros: max scaler dtype {dtype:?} is not Src");
+                return Err(ttStatus::TT_ERROR_REDUCE_DTYPE);
+            }
         };
         let at = self.ops.len();
         self.define(format!("zeros{at}"), at)?;
@@ -2517,6 +2620,7 @@ impl Parser {
 
     fn define(&mut self, name: String, id: usize) -> Result<(), ttStatus> {
         if self.symbols.contains_key(&name) {
+            eprintln!("libskamandros: {name:?} defined twice");
             return Err(ttStatus::TT_ERROR_NAME_DUPLICATE);
         }
         let id = OpId(id as u32);
@@ -2547,6 +2651,7 @@ impl Parser {
             t.at += 1;
             let n = t.number()?;
             let Ok(v) = i32::try_from(n) else {
+                eprintln!("libskamandros: signed term {n} > i32");
                 return Err(ttStatus::TT_ERROR_PARSE);
             };
             return Ok(self.intern_i32(-v));
@@ -2647,7 +2752,10 @@ impl Parser {
                 let axis = match t.word() {
                     Some("x") => 0,
                     Some("y") => 1,
-                    _ => return Err(ttStatus::TT_ERROR_GRID_AXIS),
+                    other => {
+                        eprintln!("libskamandros: grid axis {other:?} is no x/y");
+                        return Err(ttStatus::TT_ERROR_GRID_AXIS);
+                    }
                 };
                 t.end()?;
                 let id = self.ops.len();
@@ -2657,6 +2765,7 @@ impl Parser {
             "cast" | "bitcast" => {
                 let src = self.value(t)?;
                 if t.word() != Some("to") {
+                    eprintln!("libskamandros: {key} {src} lacks `to`");
                     return Err(ttStatus::TT_ERROR_PARSE);
                 }
                 let dtype = t.dtype()?;
@@ -2703,6 +2812,7 @@ impl Parser {
                     self.define(name, id)?;
                     self.push(Op::Binary { op, a, b });
                 } else {
+                    eprintln!("libskamandros: {other:?} in {name:?} is no op");
                     return Err(ttStatus::TT_ERROR_PARSE);
                 }
             }
@@ -3138,6 +3248,7 @@ impl<'a> Tokens<'a> {
     fn name(&mut self) -> Result<String, ttStatus> {
         self.skip_space();
         if self.peek_char() != Some('%') {
+            eprintln!("libskamandros: no `%` at {:?}", self.rest());
             return Err(ttStatus::TT_ERROR_PARSE);
         }
         self.at += 1;
@@ -3160,6 +3271,7 @@ impl<'a> Tokens<'a> {
             .find(|c: char| !c.is_ascii_digit())
             .unwrap_or(rest.len());
         if end == 0 {
+            eprintln!("libskamandros: no number at {:?}", self.rest());
             return Err(ttStatus::TT_ERROR_PARSE);
         }
         let n: u32 = rest[..end].parse().map_err(|_| ttStatus::TT_ERROR_PARSE)?;
@@ -3170,6 +3282,7 @@ impl<'a> Tokens<'a> {
     fn comma(&mut self) -> Result<(), ttStatus> {
         self.skip_space();
         if self.peek_char() != Some(',') {
+            eprintln!("libskamandros: no comma at {:?}", self.rest());
             return Err(ttStatus::TT_ERROR_PARSE);
         }
         self.at += 1;
@@ -3179,6 +3292,7 @@ impl<'a> Tokens<'a> {
     fn dot(&mut self) -> Result<(), ttStatus> {
         self.skip_space();
         if self.peek_char() != Some('.') {
+            eprintln!("libskamandros: a `.` is missing at {:?}", self.rest());
             return Err(ttStatus::TT_ERROR_PARSE);
         }
         self.at += 1;
@@ -3188,6 +3302,7 @@ impl<'a> Tokens<'a> {
     fn eq(&mut self) -> Result<(), ttStatus> {
         self.skip_space();
         if self.peek_char() != Some('=') {
+            eprintln!("libskamandros: an `=` is missing at {:?}", self.rest());
             return Err(ttStatus::TT_ERROR_PARSE);
         }
         self.at += 1;
@@ -3197,12 +3312,14 @@ impl<'a> Tokens<'a> {
     fn bracket(&mut self, p: &mut Parser) -> Result<OpId, ttStatus> {
         self.skip_space();
         if self.peek_char() != Some('[') {
+            eprintln!("libskamandros: a `[` is missing at {:?}", self.rest());
             return Err(ttStatus::TT_ERROR_PARSE);
         }
         self.at += 1;
         let value = p.term(self)?;
         self.skip_space();
         if self.peek_char() != Some(']') {
+            eprintln!("libskamandros: a `]` is missing at {:?}", self.rest());
             return Err(ttStatus::TT_ERROR_PARSE);
         }
         self.at += 1;
@@ -3211,6 +3328,7 @@ impl<'a> Tokens<'a> {
 
     fn char(&mut self, c: char) -> Result<(), ttStatus> {
         if self.peek_char() != Some(c) {
+            eprintln!("libskamandros: no {c:?} at {:?}", self.rest());
             return Err(ttStatus::TT_ERROR_PARSE);
         }
         self.at += c.len_utf8();
@@ -3258,7 +3376,10 @@ impl<'a> Tokens<'a> {
             Some("tf32") => Ok(DType::Tf32),
             Some("i32") => Ok(DType::I32),
             Some("bool") => Ok(DType::Bool),
-            _ => Err(ttStatus::TT_ERROR_PARSE),
+            other => {
+                eprintln!("libskamandros: {other:?} is not a dtype (f32, bf16, tf32, i32, bool)");
+                Err(ttStatus::TT_ERROR_PARSE)
+            }
         }
     }
 
@@ -3285,7 +3406,10 @@ impl<'a> Tokens<'a> {
                 .parse::<f32>()
                 .map(|v| (v.to_bits() >> 16) & 0xffff)
                 .map_err(|_| ttStatus::TT_ERROR_PARSE),
-            DType::Bool => Err(ttStatus::TT_ERROR_CONST_BOOL),
+            DType::Bool => {
+                eprintln!("libskamandros: literal {word:?} is bool");
+                Err(ttStatus::TT_ERROR_CONST_BOOL)
+            }
         }
     }
 
@@ -3294,6 +3418,7 @@ impl<'a> Tokens<'a> {
         if self.rest().is_empty() {
             Ok(())
         } else {
+            eprintln!("libskamandros: trailing input {:?}", self.rest());
             Err(ttStatus::TT_ERROR_TRAILING_INPUT)
         }
     }
