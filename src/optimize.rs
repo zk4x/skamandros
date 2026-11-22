@@ -439,29 +439,9 @@ pub fn reg_sync(m: &mut MachineKernel) -> Result<(), ttStatus> {
     // section `n+1` waits on the wrap take that math's read of section `n`
     // posts. A body with more live sections than `Dst` slots is refused in
     // allocation instead.
-    // The `Math`->`Pack` hand-off is the IR-level `Dst` lock when the machine
-    // carries it: `lock_dst` places `MathLock`/`MathUnlock` around the section
-    // math fills and `PackLock`/`PackUnlock` around the pack that drains it, and
-    // those four are `SEM_MATH_PACK` (`lower::LOCK_SEMS`, `lower.rs`'s
-    // `Op::MathLock`..`Op::PackUnlock`). The math post and the packer's get are
-    // in the lowered ops here, before any seam is inserted. A seam over that
-    // edge would publish a second token per section on the one-credit counter
-    // and stall math in `SemWaitFree` until the packer took a token nobody gave
-    // it, so the edge is served by the reserved semaphore: it is neither laid
-    // out nor charged against `free`. A machine lowered without `lock_dst` has
-    // no such hand-off and still gets its seam.
-    let locked = ops.iter().any(|(role, op)| {
-        *role == Core::Math
-            && matches!(op, MirOp::SemPost { sem } if *sem == crate::lower::SEM_MATH_PACK)
-    }) && ops.iter().any(|(role, op)| {
-        *role == Core::Pack
-            && matches!(op, MirOp::SemGet { sem } if *sem == crate::lower::SEM_MATH_PACK)
-    });
-    let served_by_lock =
-        |edge: &Edge| locked && edge.producer == Core::Math && edge.consumer == Core::Pack;
     let mut reuse: Vec<(Edge, usize, u8)> = Vec::new();
     for &(edge, post, _) in &seams {
-        if edge.kind != EdgeKind::Wrap || served_by_lock(&edge) {
+        if edge.kind != EdgeKind::Wrap {
             continue;
         }
         match reuse.iter_mut().find(|(e, _, _)| *e == edge) {
@@ -474,17 +454,11 @@ pub fn reg_sync(m: &mut MachineKernel) -> Result<(), ttStatus> {
     }
     let mut edges: Vec<Edge> = Vec::new();
     for &(edge, _, _, _) in &data {
-        if served_by_lock(&edge) {
-            continue;
-        }
         if !edges.contains(&edge) {
             edges.push(edge);
         }
     }
     for &(edge, _, _) in &seams {
-        if served_by_lock(&edge) {
-            continue;
-        }
         if !edges.contains(&edge) {
             edges.push(edge);
         }
@@ -587,9 +561,6 @@ pub fn reg_sync(m: &mut MachineKernel) -> Result<(), ttStatus> {
     data_takes.sort_by_key(|(_, _, take, _)| *take);
     let mut inserts: Vec<(usize, (Core, MirOp))> = Vec::new();
     for (edge, post, take, epoch) in &data_takes {
-        if served_by_lock(edge) {
-            continue;
-        }
         let at = scope(*take);
         let hops = *post == *epoch + 1 && scope(*epoch) == at;
         let need = if hops {
@@ -660,9 +631,6 @@ pub fn reg_sync(m: &mut MachineKernel) -> Result<(), ttStatus> {
     let mut paced_seen: Vec<(Edge, Option<(usize, usize)>, usize)> = Vec::new();
     for &i in &take_order {
         let (edge, _, take) = seams[i];
-        if served_by_lock(&edge) {
-            continue;
-        }
         let at = scope(take);
         let need = post_rank[i];
         let seen = match paced_seen
@@ -691,9 +659,6 @@ pub fn reg_sync(m: &mut MachineKernel) -> Result<(), ttStatus> {
         *seen = (*seen).max(need);
     }
     for &(edge, at, _) in &seams {
-        if served_by_lock(&edge) {
-            continue;
-        }
         // Inserted in this order because `insert(at, ..)` puts the new op in
         // front of what is already there: the post goes in first, so the guard
         // ends up before it.
@@ -716,9 +681,6 @@ pub fn reg_sync(m: &mut MachineKernel) -> Result<(), ttStatus> {
     // and the reuse kernel never finished.
     let mut posted: Vec<(Edge, Option<(usize, usize)>, usize)> = Vec::new();
     for (edge, post, _, _) in &data {
-        if served_by_lock(edge) {
-            continue;
-        }
         let at = post_at(*post);
         if posted.contains(&(*edge, scope(*post), at)) {
             continue;
