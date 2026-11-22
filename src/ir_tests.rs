@@ -1519,14 +1519,37 @@ endloop
     );
 }
 
-/// The cb hand-offs and the section ends are the compiler's. `sync_cbs` and
-/// `add_movers` place them after the program is split into its roles, so a word
-/// for one is not part of the language at all: it does not parse. The printer
-/// still names them, because a dump of the machine representation is not a
-/// program.
+/// The cb hand-offs, the section ends and the `Dst` locks are the compiler's.
+/// `sync_cbs`, `add_movers` and `lock_dst` place them after the program is split
+/// into its roles, so a word for one is not part of the language at all: it does
+/// not parse. The printer still names them, because a dump of the machine
+/// representation is not a program.
 #[test]
-fn a_program_may_not_write_its_own_cb_hand_offs() {
-    for word in ["wait", "reserve", "push", "pop", "endreader", "endcompute"] {
+fn a_program_may_not_write_the_compilers_ops() {
+    // Words that take no operand.
+    for word in [
+        "endreader",
+        "endcompute",
+        "mathlock",
+        "mathunlock",
+        "packlock",
+        "packunlock",
+    ] {
+        let text = format!(
+            "\
+grid 1,1
+%in = param f32 1024
+{word}
+"
+        );
+        assert_eq!(
+            Kernel::parse(&text).err(),
+            Some(ttStatus::TT_ERROR_PARSE),
+            "`{word}` is the compiler's, not the language's"
+        );
+    }
+    // Words that name the cb they move.
+    for word in ["wait", "reserve", "push", "pop"] {
         let text = format!(
             "\
 grid 1,1

@@ -659,6 +659,11 @@ pub enum Op {
     Push { cb: OpId, n: Dim },
     /// `pop %cb`: the page just consumed is released.
     Pop { cb: OpId, n: Dim },
+    /// The four below are the compiler's, not the language's: `lock_dst` places
+    /// them on the `Dst` sections it finds, the printer names them in a dump,
+    /// and the parser has no word for any of them. A program that wrote one
+    /// would be describing another program's `Dst` hand-offs.
+    ///
     /// The math thread takes `Dst` back from the packer.
     MathLock,
     /// The math thread hands its `Dst` section to the packer.
