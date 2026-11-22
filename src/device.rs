@@ -939,6 +939,9 @@ pub struct Device {
     /// has run never repeats: the setup program and the launch that follows it
     /// are two different generations even though they are the first two runs.
     launch_seq: u32,
+    /// The next ring slot a launch of the installed module fills
+    /// (`runtime::dispatch_launch`): `slot = ring_head % depth`.
+    ring_head: u32,
     /// Programs already placed at their L1 address: `(tile, address, words,
     /// hash)`. The program cache is per tile, and a launch only names the
     /// address; an identical program on the same tile is not rewritten.
@@ -1012,6 +1015,7 @@ impl Device {
             interleaved: Vec::new(),
             exec_started: Vec::new(),
             launch_seq: 0,
+            ring_head: 0,
             placed: Vec::new(),
             staged: std::collections::HashMap::new(),
             barrier_flag: L1_BARRIER_SET,
@@ -2649,12 +2653,34 @@ impl Device {
     /// return it. Device-wide and monotonic, so a core never sees a value equal
     /// to the one it last ran.
     pub fn start(&mut self, mb: mailbox::launch::Mailbox) -> Result<u32, ttStatus> {
-        self.launch_seq = self.launch_seq.wrapping_add(1).max(1);
-        let generation = self.launch_seq;
+        let generation = self.next_generation();
         // One store: the generation is the word the core polls, and it is new,
         // so it cannot be mistaken for the run before it.
         self.write32(mb.generation(), generation)?;
         Ok(generation)
+    }
+
+    /// The next device-wide generation, without writing it anywhere: a ring
+    /// launch's generation is written to the slot's own word, not to B's
+    /// mailbox.
+    pub fn next_generation(&mut self) -> u32 {
+        self.launch_seq = self.launch_seq.wrapping_add(1).max(1);
+        self.launch_seq
+    }
+
+    /// The next ring slot a launch of the installed module fills.
+    pub fn ring_head(&self) -> u32 {
+        self.ring_head
+    }
+
+    /// Move the ring's head past `slots` filled slots.
+    pub fn advance_ring(&mut self, slots: u32) {
+        self.ring_head = self.ring_head.wrapping_add(slots);
+    }
+
+    /// Forget the ring's position: the next installation starts at slot 0.
+    pub fn reset_ring(&mut self) {
+        self.ring_head = 0;
     }
 
     /// Write one launch message and start it: the text address, its length, the
@@ -2682,6 +2708,28 @@ impl Device {
         mb: mailbox::launch::Mailbox,
         generation: u32,
     ) -> Result<(), ttStatus> {
+        self.await_word(mb, mb.ack(), generation)
+    }
+
+    /// Wait for a ring slot's done word, or report the dispatcher's panic or a
+    /// timeout. Same budget and panic path as [`Device::await_launch`].
+    pub fn await_done(
+        &mut self,
+        mb: mailbox::launch::Mailbox,
+        at: u32,
+        generation: u32,
+    ) -> Result<(), ttStatus> {
+        self.await_word(mb, u64::from(at), generation)
+    }
+
+    /// Wait for `at` to read `generation`, or for the tile to panic, or for the
+    /// budget to expire.
+    pub fn await_word(
+        &mut self,
+        mb: mailbox::launch::Mailbox,
+        at: u64,
+        generation: u32,
+    ) -> Result<(), ttStatus> {
         let mut waited = 0u64;
         let started = std::time::Instant::now();
         // A launch's bound is its own: see `SILICON_LAUNCH_TIMEOUT`.
@@ -2689,7 +2737,7 @@ impl Device {
         // Asked once: the loop runs per poll and must stay two reads.
         let debug = crate::runtime::debug_enabled();
         loop {
-            if self.read32(mb.ack())? == generation {
+            if self.read32(at)? == generation {
                 return Ok(());
             }
             if self.read32(mb.status())? == status::PANICKED {
@@ -2834,7 +2882,7 @@ impl Device {
                     }
                 }
                 let status = ttStatus::TT_ERROR_FIRMWARE_TIMEOUT;
-                eprintln!("libskamandros: {status}: tile ({}, {}) did not acknowledge generation {generation} at {:#x} within {limit:?}", self.tile.x(), self.tile.y(), mb.ack());
+                eprintln!("libskamandros: {status}: tile ({}, {}) did not acknowledge generation {generation} at {at:#x} within {limit:?}", self.tile.x(), self.tile.y());
                 return Err(status);
             }
             self.clock(CYCLES_PER_POLL);
@@ -3544,27 +3592,78 @@ fn place(words: &mut [u32; 3], first_bit: u32, count: u32, value: u64) {
 /// arena; this is where every program lives in L1, named by its launch message.
 pub const PROGRAM_AREA: u64 = l1::KERNEL_CONFIG.base;
 
-/// Bytes reserved for one mover's argument array (the reader's, and the
-/// writer's), above the programs in the kernel config block.
-///
-/// Sized for the widest launch the model builds: the 24-head `stitch` takes 25
-/// tensor parameters, and a parameter is `INTERLEAVED_WORDS = 18` words plus
-/// the 8 head words (458 words = 1832 bytes). The old 1 KiB block topped out at
-/// 14 parameters (`runtime::launch_steps`'s `TT_ERROR_PROGRAM_AREA_SIZE`).
+/// Bytes reserved for one mover's argument array: the widest array the model
+/// builds. The 24-head `stitch` takes 25 tensor parameters, and a parameter is
+/// `INTERLEAVED_WORDS = 18` words plus the 8 head words (458 words = 1832
+/// bytes). A ring slot is sized from the module's own array width, so this is
+/// only the width bound a launch checks against.
 pub const ARGS_BLOCK: u32 = 0x1000;
+
+/// Most words one argument array may hold on the dispatcher path: the fan-out
+/// patches a copy through a 64-word scratch region
+/// (`firmware/src/dispatch.rs`, `SCRATCH_CAPACITY`).
+pub const RING_MAX_ARGS_WORDS: u32 = 64;
+
+/// Most slots a ring is sized for.
+pub const RING_MAX_DEPTH: u32 = 24;
+
+/// Words the CB interface table may hold: every Blackhole CB of eight words
+/// (`crate::riscv::cb`, tt-metal's `NUM_CIRCULAR_BUFFERS`).
+pub const IFACE_WORDS_MAX: u32 = crate::riscv::cb::COUNT * crate::riscv::cb::STRIDE / 4;
+
+/// Bytes one argument array occupies in a ring slot: its words, rounded up to
+/// the 16 bytes a NoC write needs.
+pub const fn array_bytes(args_words: u32) -> u32 {
+    (args_words * 4).next_multiple_of(16)
+}
+
+/// The writer's array, as a byte offset from a slot's reader array.
+pub const fn slot_writer_offset(args_words: u32) -> u32 {
+    array_bytes(args_words)
+}
+
+/// Bytes one slot occupies: the reader array, the writer array, then the
+/// generation word and the done word (`firmware/src/dispatch.rs` reads the last
+/// two as `stride - 8` and `stride - 4`).
+pub const fn slot_bytes(args_words: u32) -> u32 {
+    (2 * array_bytes(args_words) + 8).next_multiple_of(16)
+}
 
 /// Bytes reserved above the argument arrays for the fan-out lists; they grow up
 /// from `program_end - GROUPS_BYTES`.
 pub const GROUPS_BYTES: u32 = 0x2000;
 
-/// Bytes of kernel config block a launch with programs of these word counts
-/// needs: the six programs packed from the block's base, each starting on a
-/// 16-byte boundary, then both argument arrays and the fan-out lists.
+/// The command ring's depth for a module: one slot when its launches cannot use
+/// the dispatcher path (an argument block wider than the fan-out's scratch, or
+/// an interface table too wide for the pristine copy), otherwise as many slots
+/// as L1 holds between [`PROGRAM_AREA`] and the end of the chip, at most
+/// [`RING_MAX_DEPTH`] and at least eight -- and one when even eight do not fit.
 ///
-/// `compile` raises the reserved block to this when a module's programs do not
-/// fit [`l1::KERNEL_CONFIG_MIN`]; the runtime then packs the same programs into
-/// the same block (`runtime::Slots`).
-pub fn program_block_bytes(sizes: &[usize]) -> Result<u32, ttStatus> {
+/// The ring lives in the kernel config block, between the programs and the
+/// fan-out lists. `program_block_bytes` reserves it, so a block large enough
+/// for the ring is what `compile` lowers into.
+pub const fn ring_depth(args_words: u32, iface_words: u32, programs_bytes: u32) -> u32 {
+    if args_words > RING_MAX_ARGS_WORDS || iface_words > IFACE_WORDS_MAX {
+        return 1;
+    }
+    let l1 = tt_isa::arch::blackhole::Blackhole::L1_SIZE;
+    let room = l1
+        .saturating_sub(PROGRAM_AREA)
+        .saturating_sub(programs_bytes as u64)
+        .saturating_sub(GROUPS_BYTES as u64);
+    let affordable = room / slot_bytes(args_words) as u64;
+    if affordable >= RING_MAX_DEPTH as u64 {
+        RING_MAX_DEPTH
+    } else if affordable >= 8 {
+        affordable as u32
+    } else {
+        1
+    }
+}
+
+/// Bytes the six programs occupy, packed from the block's base, each starting on
+/// a 16-byte boundary (`runtime::Slots` packs them the same way).
+pub fn packed_programs(sizes: &[usize]) -> Result<u32, ttStatus> {
     let mut at = 0u32;
     for words in sizes {
         let bytes = u32::try_from(*words)
@@ -3584,12 +3683,31 @@ pub fn program_block_bytes(sizes: &[usize]) -> Result<u32, ttStatus> {
                 status
             })?;
     }
-    at.checked_add(2 * ARGS_BLOCK + GROUPS_BYTES)
-        .ok_or_else(|| {
-            let status = ttStatus::TT_ERROR_PROGRAM_AREA_SIZE;
-            eprintln!("libskamandros: {status}: {at} bytes of programs plus {ARGS_BLOCK} bytes of arguments twice and {GROUPS_BYTES} bytes of fan-out lists overflow a word");
-            status
-        })
+    Ok(at)
+}
+
+/// Bytes of kernel config block a launch with programs of these word counts
+/// needs: the six programs packed from the block's base, each starting on a
+/// 16-byte boundary, then the command ring (both argument arrays and the
+/// generation and done words of every slot), then the fan-out lists.
+///
+/// `compile` raises the reserved block to this when a module's programs do not
+/// fit [`l1::KERNEL_CONFIG_MIN`]; the runtime then packs the same programs into
+/// the same block (`runtime::Slots`).
+pub fn program_block_bytes(
+    sizes: &[usize],
+    args_words: u32,
+    iface_words: u32,
+) -> Result<u32, ttStatus> {
+    let programs = packed_programs(sizes)?;
+    let ring = ring_depth(args_words, iface_words, programs) as u64 * slot_bytes(args_words) as u64;
+    u32::try_from(u64::from(programs) + ring + u64::from(GROUPS_BYTES)).map_err(|_| {
+        let status = ttStatus::TT_ERROR_PROGRAM_AREA_SIZE;
+        eprintln!(
+            "libskamandros: {status}: {programs} bytes of programs plus {ring} bytes of ring and {GROUPS_BYTES} bytes of fan-out lists overflow a word"
+        );
+        status
+    })
 }
 
 #[cfg(test)]

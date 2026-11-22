@@ -526,6 +526,10 @@ pub enum ttStatus {
     TT_ERROR_FILL_VALUE = 198,
     /// A `fill`'s value is a different width than the page it fills.
     TT_ERROR_FILL_CAST = 199,
+    /// Every ring slot still holds a launch the card has not finished: the
+    /// command queue's depth is the ring's depth, and the slot the next launch
+    /// would fill must not overwrite argument arrays the card has not read.
+    TT_ERROR_QUEUE_FULL = 200,
 }
 
 impl ttStatus {
@@ -726,6 +730,7 @@ impl ttStatus {
             ttStatus::TT_ERROR_PACING_DEADLOCK => "TT_ERROR_PACING_DEADLOCK",
             ttStatus::TT_ERROR_FILL_VALUE => "TT_ERROR_FILL_VALUE",
             ttStatus::TT_ERROR_FILL_CAST => "TT_ERROR_FILL_CAST",
+            ttStatus::TT_ERROR_QUEUE_FULL => "TT_ERROR_QUEUE_FULL",
         }
     }
 }
