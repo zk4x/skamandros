@@ -812,6 +812,41 @@ fn alloc_dsts(m: &mut MachineKernel) -> Result<(), ttStatus> {
             }
         }
     }
+    // One `Dst`, one register across the back edge: the version a body's first
+    // read sees at the top of a trip and the version the body writes below it
+    // are one physical register, so the next trip's read returns what the
+    // previous trip left. The extension above is only the read half of that
+    // rule -- it keeps the outer version's slot busy to the loop's end. Without
+    // the write half the inner version is handed a second slot and the body's
+    // top read keeps returning the pre-loop value for every trip (a flash
+    // softmax's running denominator does exactly that).
+    let mut carried: BTreeMap<usize, usize> = BTreeMap::new();
+    for (start, end) in &spans {
+        // The version live at the span's first op, per register.
+        let mut at_start: BTreeMap<Dst, usize> = BTreeMap::new();
+        for (segment, (reg, first, last)) in &segments {
+            if *first < *start && *start <= *last {
+                at_start.insert(*reg, *segment);
+            }
+        }
+        for (segment, (reg, first, _)) in &segments {
+            if *start <= *first
+                && *first <= *end
+                && let Some(&outer) = at_start.get(reg)
+                && outer != *segment
+            {
+                carried.insert(*segment, outer);
+            }
+        }
+    }
+    // The carry chain follows the segments' first use, which is strictly
+    // increasing, so resolving it to the outermost version terminates.
+    let outermost = |mut segment: usize| {
+        while let Some(&outer) = carried.get(&segment) {
+            segment = outer;
+        }
+        segment
+    };
     let slots = m.dst_slots() as usize;
     // The order of first use, so the scan is deterministic.
     let mut order: Vec<(usize, (Dst, usize, usize))> = segments.iter().map(|(s, r)| (*s, *r)).collect();
@@ -823,6 +858,18 @@ fn alloc_dsts(m: &mut MachineKernel) -> Result<(), ttStatus> {
     let all = order.clone();
     let role_at = |at: usize| m.ops.get(at).map(|(core, _)| *core);
     for (segment, (id, first, last)) in order {
+        // A version the write half of the loop rule folded into an earlier
+        // one is that register, not a slot of its own: the earlier version's
+        // extended range already covers the loop.
+        let carrier = outermost(segment);
+        if carrier != segment {
+            let slot = slot_of
+                .get(&carrier)
+                .copied()
+                .ok_or_else(|| crate::status::internal_bug("alloc: a carried `Dst` has no slot"))?;
+            slot_of.insert(segment, slot);
+            continue;
+        }
         // Prefer a free slot whose previous occupant had the same role as this
         // segment's writer: reusing a slot across roles is a Sync-Unit
         // hand-off, and when another slot is free there is no reason to spend

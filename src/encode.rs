@@ -635,6 +635,9 @@ fn semaphore_init(sems: &[(u8, u8)]) -> Result<Vec<Instruction>, ttStatus> {
         // The `Dst` lock is a one-token semaphore: `MathLock` waits until it is
         // below its maximum, and the packer's release is the get that takes it
         // back to zero. Every other seam is only a counter.
+        // The `Dst` lock is a one-token semaphore: `MathLock` waits until it is
+        // below its maximum, and the packer's release is the get that takes it
+        // back to zero. Every other seam is only a counter.
         let max = if index == crate::lower::SEM_MATH_PACK {
             1
         } else {

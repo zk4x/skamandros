@@ -625,6 +625,11 @@ pub enum Op {
     Unary { op: UOp, a: OpId },
     /// One binary register op, with implicit broadcast.
     Binary { op: BOp, a: OpId, b: OpId },
+    /// An elementwise `max`/`min` written back into an accumulator:
+    /// `%acc = maximum %acc %x` (tt-metal's `binary_max_tile(reg, prev, reg)`,
+    /// `compute_common.hpp:255-303`). It has no result value: the accumulator's
+    /// own `Dst` segment is written, so its liveness extends across a loop.
+    AccBinary { op: BOp, acc: OpId, x: OpId },
     /// Branchless select: `cond ? if_true : if_false`. `cond` is a `bool`; the
     /// two values have the same dtype and the result has their shape.
     Select {
@@ -810,6 +815,7 @@ impl Op {
             }
             Op::Transpose { src } => [src].get(idx).copied(),
             Op::Binary { a, b, .. } => [a, b].get(idx).copied(),
+            Op::AccBinary { acc, x, .. } => [acc, x].get(idx).copied(),
             Op::Select {
                 cond,
                 if_true,
@@ -878,6 +884,7 @@ impl Op {
             }
             Op::Transpose { src } => ParamsMut::One(Some(src)),
             Op::Binary { a, b, .. } => ParamsMut::Two(Some(a), Some(b)),
+            Op::AccBinary { acc, x, .. } => ParamsMut::Two(Some(acc), Some(x)),
             Op::Select {
                 cond,
                 if_true,
@@ -1316,6 +1323,9 @@ impl Kernel {
                 }
                 Unary { a, .. } => (ValueKind::Register, of(a).dtype, of(a).shape),
                 Transpose { src } => (ValueKind::Register, of(src).dtype, of(src).shape),
+                AccBinary { acc, .. } => {
+                    (ValueKind::Acc, of(acc).dtype, of(acc).shape)
+                }
                 Binary { op, a, b } => {
                     let ia = of(a);
                     let ib = of(b);
@@ -1854,6 +1864,35 @@ impl Kernel {
                     }
                     if self.info(a).dtype == DType::Tf32 {
                         eprintln!("libskamandros: unary at op {id} operand {a} is tf32");
+                        return Err(ttStatus::TT_ERROR_DATAPATH_DTYPE);
+                    }
+                }
+                Op::AccBinary { op, acc, x } => {
+                    let ia = self.info(acc);
+                    let ix = self.info(x);
+                    if ia.kind != ValueKind::Acc {
+                        eprintln!(
+                            "libskamandros: in-place {op:?} {id} destination {acc} is {:?}, not an accumulator",
+                            ia.kind
+                        );
+                        return Err(ttStatus::TT_ERROR_BINARY_OPERANDS);
+                    }
+                    if !is_value(&ix) {
+                        eprintln!("libskamandros: in-place {op:?} {id} operand {x} is no value");
+                        return Err(ttStatus::TT_ERROR_BINARY_OPERANDS);
+                    }
+                    if ia.dtype != ix.dtype || ia.shape != ix.shape {
+                        eprintln!(
+                            "libskamandros: in-place {op:?} {id} {acc}:{:?}/{:?} against {x}:{:?}/{:?}",
+                            ia.dtype, ia.shape, ix.dtype, ix.shape
+                        );
+                        return Err(ttStatus::TT_ERROR_BINARY_OPERANDS);
+                    }
+                    if !matches!(ia.dtype, DType::F32 | DType::Bf16) {
+                        eprintln!(
+                            "libskamandros: in-place {op:?} {id} takes f32/bf16 lanes, got {:?}",
+                            ia.dtype
+                        );
                         return Err(ttStatus::TT_ERROR_DATAPATH_DTYPE);
                     }
                 }
@@ -2567,6 +2606,7 @@ impl Parser {
             Cast { dtype, .. } | Bitcast { dtype, .. } => dtype,
             Unary { a, .. } => self.value_dtype(a),
             Transpose { src } => self.value_dtype(src),
+            AccBinary { acc, .. } => self.value_dtype(acc),
             Binary { op, a, .. } => {
                 if op.returns_bool() {
                     DType::Bool
@@ -2838,26 +2878,28 @@ impl Parser {
                     self.define(name, id)?;
                     self.push(Op::Unary { op, a });
                 } else if let Some(op) = BOp::from_name(other) {
+                    // The destination's declaration picks the form: a name
+                    // bound to an accumulator is the in-place op with no
+                    // result (tt-metal's `binary_max_tile(reg, prev, reg)`),
+                    // exactly like the reduce's `max %acc %x %s`.
+                    let dest_acc = self
+                        .symbols
+                        .get(&name)
+                        .copied()
+                        .filter(|v| matches!(self.ops.get(usize::from(*v)), Some(Op::Acc { .. })));
                     let a = t.value(&self.symbols)?;
                     let b = t.value(&self.symbols)?;
                     t.end()?;
-                    let acc = [a, b].into_iter().find(|v| {
-                        matches!(self.ops.get(usize::from(*v)), Some(Op::Acc { .. }))
-                    });
-                    if matches!(op, BOp::Max | BOp::Min)
-                        && let Some(acc) = acc
+                    if let Some(acc) = dest_acc
+                        && matches!(op, BOp::Max | BOp::Min)
                     {
-                        // The elementwise max/min is in place in its
-                        // accumulator operand (tt-metal's
-                        // `binary_max_tile(reg0, reg1, reg0)`), so the result
-                        // aliases that accumulator: one `Dst` tile, no second
-                        // home. `%x` still names the max for the pack that
-                        // follows.
-                        self.push(Op::Binary { op, a, b });
-                        // The name is the accumulator the op wrote, not a
-                        // second value: one `Dst` tile, as tt-metal's
-                        // `reduce_dst` is overwritten in place.
-                        self.symbols.insert(name, acc);
+                        if a != acc {
+                            eprintln!(
+                                "libskamandros: {name:?} = {other} {a} {b}: the destination accumulator must be the first operand"
+                            );
+                            return Err(ttStatus::TT_ERROR_BINARY_OPERANDS);
+                        }
+                        self.push(Op::AccBinary { op, acc, x: b });
                     } else {
                         self.define(name, id)?;
                         self.push(Op::Binary { op, a, b });
@@ -3100,6 +3142,14 @@ impl Printer<'_, '_> {
                 binary_name(op),
                 self.name(a),
                 self.name(b)
+            ),
+            Op::AccBinary { op, acc, x } => writeln!(
+                self.f,
+                "{} = {} {} {}",
+                self.name(acc),
+                binary_name(op),
+                self.name(acc),
+                self.name(x)
             ),
             Op::Select {
                 cond,

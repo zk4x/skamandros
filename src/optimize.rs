@@ -479,13 +479,11 @@ pub fn reg_sync(m: &mut MachineKernel) -> Result<(), ttStatus> {
         }
         for (edge, post, take) in &seams {
             eprintln!("SKAM_EDGES_OVER seam {edge:?} post@{post} take@{take}");
-            if edge.producer == Core::Math && edge.consumer == Core::Unpack {
-                if let Some(op) = ops.get(*post) {
-                    eprintln!("  post op {op:?}");
-                }
-                if let Some(op) = ops.get(*take) {
-                    eprintln!("  take op {op:?}");
-                }
+            if let Some(op) = ops.get(*post) {
+                eprintln!("  post op {op:?}");
+            }
+            if let Some(op) = ops.get(*take) {
+                eprintln!("  take op {op:?}");
             }
         }
         for (edge, post, take, epoch) in &data {

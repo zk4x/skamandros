@@ -173,6 +173,32 @@ grid 1,1
 }
 
 #[test]
+fn maximum_in_place_into_an_accumulator() {
+    // The destination is an accumulator, so `maximum` is the no-result
+    // in-place form tt-metal's `binary_max_tile` uses.
+    let text = "\
+%m = acc f32 1,32
+%x = acc f32 1,32
+%m = maximum %m %x
+grid 1,1
+";
+    let k = Kernel::parse(text).expect("an in-place maximum into an acc");
+    assert!(
+        k.ops().any(|(_, op)| matches!(op, Op::AccBinary { .. })),
+        "maximum with an acc destination is the in-place op"
+    );
+    // Non-float lanes are refused with the lane dtype's reason.
+    let text = "\
+%m = acc i32 1,32
+%x = acc i32 1,32
+%m = maximum %m %x
+grid 1,1
+";
+    let err = Kernel::parse(text).expect_err("an i32 maximum");
+    assert_eq!(err, ttStatus::TT_ERROR_ACC_DTYPE);
+}
+
+#[test]
 fn a_use_before_its_definition_is_refused() {
     let text = "%x = add %a %b\n%a = const i32 1\n%b = const i32 2\ngrid 1,1\n";
     let err = Kernel::parse(text).expect_err("undefined value");

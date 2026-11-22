@@ -96,13 +96,13 @@ pub const DISPATCHER: u32 = 8;
 pub const BLOCKS: u32 = 9;
 /// L1 address of the pristine CB interface table this worker installs its live
 /// table from. The table cannot ride in the dump block: sixteen CBs fit there,
-/// and Blackhole has 32 (tt-metal's `NUM_CIRCULAR_BUFFERS`).
+/// and Blackhole has 64 (tt-metal's `NUM_CIRCULAR_BUFFERS`).
 pub const IFACE_ADDR: u32 = 10;
 
 // --- the regions of the same block ------------------------------------------
 
 /// Words the interface table may hold: every CB of eight words.
-pub const IFACE_CAPACITY: u32 = 32 * 8;
+pub const IFACE_CAPACITY: u32 = 64 * 8;
 /// The patched argument block the fan-out writes from, one block at a time.
 pub const SCRATCH_AT: u32 = 144;
 /// Words an argument block may hold (the host refuses the dispatcher path for a

@@ -1443,6 +1443,74 @@ fn lower_with(k: &Kernel, data_base: u32, target: Target) -> Result<MachineKerne
                     );
                 }
             }
+            Op::AccBinary { op, acc, x } => {
+                // tt-metal's `binary_max_tile(reg, prev, reg)` in place: the
+                // accumulator's own `Dst` rows are read, maxed and written
+                // (`compute_common.hpp:255-303`,
+                // `binary_max_min.h:126` → `calculate_binary_max_min`).
+                let left = types.of(acc);
+                let right = types.of(x);
+                if left.shape != right.shape {
+                    eprintln!(
+                        "libskamandros: in-place {op:?} of {acc}:{:?} and {x}:{:?} needs the same shape",
+                        left.shape, right.shape
+                    );
+                    return Err(ttStatus::TT_ERROR_BINARY_OPERANDS);
+                }
+                if !matches!(left.dtype, DType::F32 | DType::Bf16)
+                    || !matches!(right.dtype, DType::F32 | DType::Bf16)
+                {
+                    eprintln!(
+                        "libskamandros: in-place {op:?} takes f32/bf16 lanes, got {:?}/{:?}",
+                        left.dtype, right.dtype
+                    );
+                    return Err(ttStatus::TT_ERROR_DATAPATH_DTYPE);
+                }
+                let rows = sfp_rows(left.shape, at)?;
+                let out = dst_reg(alloc, owner(k, acc))?;
+                let src = dst_reg(alloc, owner(k, x))?;
+                let (la, ld) = alloc.lreg[&owner(k, acc)];
+                let lb = LReg(2);
+                let dtype = storage(left.dtype);
+                for row in rows {
+                    m.push(
+                        Core::Math,
+                        MirOp::Sfpload {
+                            lreg: la,
+                            reg: out,
+                            at: row,
+                            dtype,
+                        },
+                    );
+                    m.push(
+                        Core::Math,
+                        MirOp::Sfpload {
+                            lreg: lb,
+                            reg: src,
+                            at: row,
+                            dtype,
+                        },
+                    );
+                    let mut body = Vec::new();
+                    if op == BOp::Max {
+                        sfp_max(&mut body, la, lb, ld);
+                    } else {
+                        sfp_min(&mut body, la, lb, ld);
+                    }
+                    for op in body {
+                        m.push(Core::Math, op);
+                    }
+                    m.push(
+                        Core::Math,
+                        MirOp::Sfpstore {
+                            lreg: ld,
+                            reg: out,
+                            at: row,
+                            dtype,
+                        },
+                    );
+                }
+            }
             Op::Binary { op, a, b } => {
                 let left = types.of(a);
                 let right = types.of(b);
