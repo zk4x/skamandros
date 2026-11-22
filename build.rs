@@ -80,6 +80,8 @@ const DECLARATIONS: &[(&str, &str, &str)] = &[
     ("ttFinish", "ttStatus", "ttCommandQueue *queue, char **err"),
     ("ttReleaseEvent", "void", "ttEvent *event"),
     ("ttReleaseCommandQueue", "void", "ttCommandQueue *queue"),
+    ("ttHostL1Bytes", "ttStatus", "uint64_t *out, char **err"),
+    ("ttHostDramBytes", "ttStatus", "uint64_t *out, char **err"),
 ];
 
 /// Binaries in `firmware/src/bin` to build and expose.

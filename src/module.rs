@@ -98,28 +98,19 @@ pub struct Module {
     /// A launch on a Quasar reports it instead of guessing: the module is still
     /// valid, and a Blackhole launch runs it exactly as before.
     pub quasar_refusal: Option<crate::status::ttStatus>,
-    /// First byte of the reserved kernel config block
-    /// (`tt_isa::arch::blackhole::l1::KERNEL_CONFIG`), where the programs are
-    /// placed.
+    /// First byte of the kernel config block
+    /// (`tt_isa::arch::blackhole::l1::KERNEL_CONFIG`): the device-wide command
+    /// ring sits at this base, and the module's programs are staged densely
+    /// after it when it is dispatched (they live in DRAM between dispatches,
+    /// `crate::program_cache`).
     pub program_area: u32,
-    /// First byte past the block, where this module's data arena begins. The
-    /// block runs from [`Module::program_area`] to here and holds the six
-    /// programs, the reader's and writer's argument arrays and the fan-out
-    /// lists; it is the reserved minimum unless the programs needed more, in
-    /// which case `compile` raised it.
+    /// First byte past the dense staging block, where this module's data arena
+    /// begins. The block runs from [`Module::program_area`] to here and holds
+    /// the device-wide ring, the six staged programs, their argument arrays and
+    /// the fan-out lists; it is sized to the ring in use plus
+    /// `max(1 KiB, packed programs)` plus the lists, so it is dense rather than
+    /// a fixed reserve.
     pub program_end: u32,
-    /// First byte of the command ring: slot 0's reader array. The ring sits
-    /// between the packed programs and the fan-out lists, and each slot holds
-    /// the reader's array, the writer's, a generation word and a done word
-    /// (`device::slot_bytes`). A depth of one is a module whose launches do not
-    /// use the ring; its single slot is where the argument arrays live.
-    pub ring_base: u32,
-    /// Slots in the ring.
-    pub ring_depth: u32,
-    /// Bytes per slot.
-    pub ring_stride: u32,
-    /// The writer's array, as a byte offset from a slot's reader array.
-    pub ring_writer: u32,
     /// The CB interface table the host writes before the launch.
     pub iface: u32,
     /// Byte address of the first multicast site's control block, zero when the

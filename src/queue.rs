@@ -12,9 +12,8 @@
 //!
 //! - a [`CommandQueue`] is **in-order** and **deep**: an enqueue stages the
 //!   next ring slot and returns, without waiting for an earlier launch;
-//! - the depth is the ring's depth (`Module::ring_depth`, between eight and
-//!   twenty-four slots, one for a module that does not use the dispatcher); an
-//!   enqueue with every slot still outstanding fails with
+//! - the depth is the device-wide ring's depth (`device::RING_DEPTH`, twenty-
+//!   four slots); an enqueue with every slot still outstanding fails with
 //!   [`ttStatus::TT_ERROR_QUEUE_FULL`] and a reason on stderr, never overwrites
 //!   an argument array the card has not read;
 //! - an [`Event`] is a started launch's [`Pending`] cells, waited for by
