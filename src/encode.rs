@@ -438,10 +438,7 @@ fn encode_mover(
     // request that resolves its page through the launch's channel table needs
     // more registers than the caller-saved set has), so its run is bracketed.
     out.keep_callee(&[reg::S2, reg::S3, reg::S4]);
-    if m.target == Target::Blackhole {
-        // Both movers count their own requests in `s5`: the reader its reads
-        // (`noc_reads_num_issued`), the writer its write acks
-        // (`noc_nonposted_writes_acked`).
+    if !outbound && m.target == Target::Blackhole {
         out.keep_callee(&[reg::S5]);
     }
     let niu = if outbound { Niu::Noc1 } else { Niu::Noc0 };
@@ -451,19 +448,17 @@ fn encode_mover(
             // word; a Quasar mover has neither, so it only reads its cb table.
             a.li(reg::T5, niu.base() as u32);
             a.word(rv::lw(reg::T3, reg::A0, 12));
-            // `s5` starts where this NIU's own completion counter stands: for
-            // the reader that is `RD_RESP_RECEIVED` (tt-metal's
-            // `noc_reads_num_issued`), for the writer `WR_ACK_RECEIVED`
-            // (`noc_nonposted_writes_acked`). Both are seeded by
-            // `noc_local_state_init`, so a launch that follows one that moved
-            // pages compares like with like, and the wrap of the 32-bit counter
-            // is the wrap of the 32-bit register that counts the issues.
-            let seeded = if outbound {
-                tt_isa::arch::blackhole::noc::niu::WR_ACK_RECEIVED
-            } else {
-                tt_isa::arch::blackhole::noc::niu::RD_RESP_RECEIVED
-            };
-            a.word(rv::lw(reg::S5, reg::T5, seeded as i32));
+            if !outbound {
+                // The reader's issued-read count starts where the NIU's own
+                // read-response counter stands (tt-metal's
+                // `noc_local_state_init`), so a launch that follows one that
+                // read still compares like with like.
+                a.word(rv::lw(
+                    reg::S5,
+                    reg::T5,
+                    tt_isa::arch::blackhole::noc::niu::RD_RESP_RECEIVED as i32,
+                ));
+            }
         }
         a.word(rv::lw(reg::A6, reg::A0, crate::mover::ARG_IFACE as i32 * 4));
         Ok(())
@@ -536,28 +531,6 @@ fn encode_mover(
                 }
                 let top = out.len();
                 out.rv(rv::lw(reg::T4, reg::T5, received));
-                let here = out.len();
-                out.rv(rv::bne(reg::T4, issued, ((top as i32) - (here as i32)) * 4));
-            }
-            // tt-metal's `ncrisc_noc_nonposted_writes_flushed`: every write
-            // acknowledgement this program's writes expect has arrived. The
-            // counter is cumulative from reset and `issued` was seeded from it
-            // when the program started and advanced at every issue, so the
-            // target is ahead of the counter until the ack, never behind it.
-            MirOp::NiuWritesFlushed { acked, issued } => {
-                // `Counters.md:42-43`: order the counter read behind the
-                // `NOC_CMD_CTRL` write by reading it back first. (The level
-                // poll this replaces could see the pre-issue zero even with the
-                // read-back; a count the software advanced cannot.)
-                if fence {
-                    out.rv(rv::lw(
-                        reg::T4,
-                        reg::T5,
-                        tt_isa::arch::blackhole::noc::niu::initiator::CMD_CTRL as i32,
-                    ));
-                }
-                let top = out.len();
-                out.rv(rv::lw(reg::T4, reg::T5, acked));
                 let here = out.len();
                 out.rv(rv::bne(reg::T4, issued, ((top as i32) - (here as i32)) * 4));
             }

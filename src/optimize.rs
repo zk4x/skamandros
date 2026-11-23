@@ -934,9 +934,7 @@ pub fn verify(m: &MachineKernel) -> Result<(), ttStatus> {
                 }
                 MirOp::SfpEncc { .. } => {}
                 MirOp::Zerosrc { .. } => {}
-                MirOp::Increment { .. }
-                | MirOp::NiuReadsFlushed { .. }
-                | MirOp::NiuWritesFlushed { .. } => {}
+                MirOp::Increment { .. } | MirOp::NiuReadsFlushed { .. } => {}
                 MirOp::Incrwc { .. } => {}
                 MirOp::Setdst { reg } => {
                     if reg.0 >= m.dst_slots() {
@@ -1148,7 +1146,6 @@ pub fn verify(m: &MachineKernel) -> Result<(), ttStatus> {
                 | MirOp::Sw { .. }
                 | MirOp::NiuPoll { .. }
                 | MirOp::NiuReadsFlushed { .. }
-                | MirOp::NiuWritesFlushed { .. }
                 | MirOp::CmdbufWrReg { .. }
                 | MirOp::CmdbufIssue { .. }
                 | MirOp::RoccPoll { .. }
