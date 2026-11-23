@@ -3975,11 +3975,38 @@ pub const fn slot_bytes(args_words: u32) -> u32 {
 /// from `program_end - GROUPS_BYTES`.
 pub const GROUPS_BYTES: u32 = 0x2000;
 
-/// The device-wide ring's bytes for an argument width: [`RING_DEPTH`] slots of
-/// `slot_bytes`. The ring sits at [`PROGRAM_AREA`] and every module's programs
-/// are staged after it, so this is also where the program staging starts.
+/// Bytes one ring slot occupies when the ring is placed: the widest argument
+/// block the dispatcher path carries ([`RING_MAX_ARGS_WORDS`]), not the width
+/// of the module that happens to install it.
+///
+/// The stride has to be the same for every module. It is what the host writes a
+/// slot at and what the tile's B reads a slot's tag, generation and done words
+/// at (`firmware/src/dispatch.rs`, `slot_at`), and B holds it from the
+/// installation. A ring sized by the installing module's own width therefore
+/// reads a *later* module's slot at the wrong offset the moment the two widths
+/// differ: the tag lands where B does not look, and B reads a word from the
+/// middle of a slot as the record's DRAM address (the card's `0x61e6` read,
+/// `% 16 = 6`, against a program base aligned to zero).
+///
+/// tt-metal's launch-message ring is fixed for the same reason: `launch[8]`
+/// holds one `launch_msg_t` struct whose size is a compile-time property of the
+/// architecture, identical for every program, and the ring is never re-placed
+/// or resized (`tt_metal/hw/inc/hostdev/dev_msgs.h:478,484-490`;
+/// `tt_metal/impl/program/dispatch.cpp:2208-2221,2942-2948`).
+pub const RING_SLOT_BYTES: u32 = slot_bytes(RING_MAX_ARGS_WORDS);
+
+/// The device-wide ring's bytes: [`RING_DEPTH`] slots of [`RING_SLOT_BYTES`],
+/// rounded so the dense program staging after it starts on a 64-byte boundary
+/// (`DRAM_ALIGNMENT`: a DRAM read is congruent with its L1 destination mod 64,
+/// and every program slot is placed off this base).
+///
+/// The argument width is checked, not used: a module wider than the ring takes
+/// the host-started path and gets no ring at all. Both `compile` and the launch
+/// compute the block from this one expression, so a module compiled before
+/// another module installs cannot disagree with the ring the device holds.
 pub const fn ring_bytes(args_words: u32) -> u32 {
-    (RING_DEPTH * slot_bytes(args_words)).next_multiple_of(64)
+    assert!(args_words <= RING_MAX_ARGS_WORDS);
+    (RING_DEPTH * RING_SLOT_BYTES).next_multiple_of(64)
 }
 
 /// Bytes the six programs occupy, packed from the block's base, each starting on

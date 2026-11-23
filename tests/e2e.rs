@@ -12330,3 +12330,96 @@ fn a_repeat_launch_carries_a_wide_argument_block_on_two_tiles() {
         .collect();
     assert_eq!(got, host, "both launches copied both tiles");
 }
+
+/// Two modules of *different* argument width in one process: the wide one
+/// installs the device-wide ring, the narrow one follows it through the cached
+/// switch. The stride and every position inside a slot are device constants
+/// (`device::RING_SLOT_BYTES`), so the second module's slot tag and arrays land
+/// where the installed B looks even though its own `slot_bytes` is smaller.
+///
+/// On a per-module stride the host wrote the second module's tag at
+/// `slot_bytes(narrow)` while B held the first install's `slot_bytes(wide)`;
+/// B then read a word from the middle of the slot as the record address (the
+/// card's `refused read at 0x61e6`, `% 16 = 6`, against a program base aligned
+/// to zero) and the second module refused. This is the fixed stride's gate.
+#[test]
+fn two_argument_widths_launch_in_one_process() {
+    const WIDE: &str = "\
+%pa = param f32 1024
+%pb = param f32 1024
+%pc = param f32 1024
+%pd = param f32 1024
+%pe = param f32 1024
+%ba = buffer f32 32,32
+copy 32,32 %ba [0] = %pa [0]
+copy 32,32 %pe [0] = %ba [0]
+grid 1,1
+";
+    const NARROW: &str = "\
+%in = param f32 1024
+%out = param f32 1024
+%bb = buffer f32 32,32
+copy 32,32 %bb [0] = %in [0]
+copy 32,32 %out [0] = %bb [0]
+grid 1,1
+";
+    let _device = device();
+    let lib = library();
+    let init: Symbol<Init> = unsafe { lib.get(b"ttInit\0") }.expect("ttInit");
+    let free: Symbol<Free> = unsafe { lib.get(b"ttFree\0") }.expect("ttFree");
+    let compile: Symbol<Compile> = unsafe { lib.get(b"ttCompile\0") }.expect("ttCompile");
+    let unload: Symbol<ModuleUnload> =
+        unsafe { lib.get(b"ttModuleUnload\0") }.expect("ttModuleUnload");
+    let alloc: Symbol<MemAlloc> = unsafe { lib.get(b"ttMemAlloc\0") }.expect("ttMemAlloc");
+    let h2d: Symbol<MemcpyH2D> = unsafe { lib.get(b"ttMemcpyH2D\0") }.expect("ttMemcpyH2D");
+    let d2h: Symbol<MemcpyD2H> = unsafe { lib.get(b"ttMemcpyD2H\0") }.expect("ttMemcpyD2H");
+    let launch: Symbol<Launch> = unsafe { lib.get(b"ttLaunch\0") }.expect("ttLaunch");
+
+    let mut err: *mut c_char = std::ptr::null_mut();
+    assert_eq!(unsafe { init(&mut err) }, TT_OK, "ttInit: {}", take_error(&free, err));
+    let bytes: Vec<u8> = (0..1024u32)
+        .flat_map(|i| (i.wrapping_mul(37) ^ (i >> 3)).to_le_bytes())
+        .collect();
+    let mut buffers = Vec::new();
+    for _ in 0..4 {
+        let mut at = 0u64;
+        assert_eq!(unsafe { alloc(bytes.len(), 4096, &mut at, &mut err) }, TT_OK);
+        assert_eq!(unsafe { h2d(at, bytes.as_ptr(), bytes.len(), &mut err) }, TT_OK);
+        buffers.push(at);
+    }
+    // The wide module (five tensors, 98 argument words) installs the ring; the
+    // narrow one (two tensors, 44 words) is a cached switch over it.
+    let mut wide: *mut c_void = std::ptr::null_mut();
+    assert_eq!(
+        unsafe { compile(WIDE.as_ptr().cast(), WIDE.len(), &mut wide, &mut err) },
+        TT_OK,
+        "compile wide: {}",
+        take_error(&free, err)
+    );
+    let mut narrow: *mut c_void = std::ptr::null_mut();
+    assert_eq!(
+        unsafe { compile(NARROW.as_ptr().cast(), NARROW.len(), &mut narrow, &mut err) },
+        TT_OK,
+        "compile narrow: {}",
+        take_error(&free, err)
+    );
+    let wide_params = [buffers[0], buffers[1], buffers[1], buffers[1], buffers[3]];
+    assert_eq!(
+        unsafe { launch(wide, wide_params.as_ptr(), wide_params.len(), &mut err) },
+        TT_OK,
+        "wide launch: {}",
+        take_error(&free, err)
+    );
+    let narrow_params = [buffers[2], buffers[3]];
+    assert_eq!(
+        unsafe { launch(narrow, narrow_params.as_ptr(), narrow_params.len(), &mut err) },
+        TT_OK,
+        "narrow launch after the wide install: {}",
+        take_error(&free, err)
+    );
+    let mut back = vec![0u8; bytes.len()];
+    assert_eq!(unsafe { d2h(back.as_mut_ptr(), buffers[3], back.len(), &mut err) }, TT_OK);
+    assert_eq!(back, bytes, "the narrow module's copy did not run after the wide install");
+    assert_eq!(unsafe { unload(narrow, &mut err) }, TT_OK);
+    assert_eq!(unsafe { unload(wide, &mut err) }, TT_OK);
+}

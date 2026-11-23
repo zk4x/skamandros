@@ -1209,25 +1209,21 @@ fn run_begin(
         && !dispatch_disabled()
         && device.ring().is_some_and(compatible);
     // Only one full installation's ring/descriptor may exist at a time. A
-    // different width or grid replaces it only after every queued slot has been
-    // acknowledged, so no slot is reused for another module.
+    // different width or grid replaces it once every queued slot has finished:
+    // the host waits for the slot's done word (tt-metal's host waits for the
+    // launch's go signal before it reuses a launch-message slot), so a module
+    // that follows another installation is never refused.
     let ring = if cached {
         device.ring().expect("cached requires an installed ring")
     } else {
         if let Some(previous) = device.ring() {
             device.select(previous.dispatcher);
+            let mb = mailbox::launch::Mailbox::b();
             for slot in 0..previous.depth {
                 let generation = device.read32(u64::from(ring_generation_at(previous, slot)))?;
                 let done = device.read32(u64::from(ring_done_at(previous, slot)))?;
                 if generation != 0 && generation != done {
-                    let status = ttStatus::TT_ERROR_QUEUE_FULL;
-                    eprintln!(
-                        "libskamandros: {status}: the ring on tile ({}, {}) still holds generation {generation} in slot {slot} (done word {done}); installing module {:#x} needs the full path, and waiting is the only way to keep that slot's arguments",
-                        previous.dispatcher.x(),
-                        previous.dispatcher.y(),
-                        module.hash,
-                    );
-                    return Err(status);
+                    device.await_done(mb, ring_done_at(previous, slot), generation)?;
                 }
             }
         }
@@ -1235,8 +1231,15 @@ fn run_begin(
             dispatcher,
             base: PROGRAM_AREA,
             depth: if dispatchable { crate::device::RING_DEPTH } else { 1 },
-            stride: crate::device::slot_bytes(args_words as u32),
-            args_words: args_words as u32,
+            // One stride for every module, so a slot lands where the installed
+            // B already looks (`device::RING_SLOT_BYTES`): the ring is a device
+            // structure, not a per-module one.
+            stride: crate::device::RING_SLOT_BYTES,
+            args_words: if dispatchable {
+                crate::device::RING_MAX_ARGS_WORDS
+            } else {
+                args_words as u32
+            },
             grid,
         }
     };
