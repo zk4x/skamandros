@@ -12423,3 +12423,313 @@ grid 1,1
     assert_eq!(unsafe { unload(narrow, &mut err) }, TT_OK);
     assert_eq!(unsafe { unload(wide, &mut err) }, TT_OK);
 }
+
+/// The card's integer `div`/`mod` are exact at the values a band prologue uses.
+///
+/// A band's quotient and remainder decide which item every site owns, so one
+/// wrong value is a lost item or an item two sites write. This pins the scalar
+/// `div`/`mod` for the divisors a band uses (`4`, `6`, `8`, `32`) over
+/// `t = 0..272`, split between two sites, and compares every written datum bit
+/// for bit (`to_bits`) against the host. The quotient is the row index the card
+/// reads, so its value is the datum that comes back; a row unit (32 datums) is
+/// the smallest narrow access a parameter copy moves, so each computed value is
+/// written as one row and every lane of it is checked. 2 176 result rows, each
+/// read into L1 and written out: 4 352 row copies (8 results a trip over 272
+/// trips).
+///
+/// `TT_METAL_SIMULATOR=$PWD/vendor/libttsim_bh.so cargo test --release --test e2e i32_divide_and_remainder_are_exact_at_band_values -- --exact --nocapture`
+/// `TT_HARDWARE=1 cargo test --release --test e2e i32_divide_and_remainder_are_exact_at_band_values -- --exact --nocapture`
+const BAND_DIVIDE: &str = "\
+%nx = param i32 0
+%ny = param i32 0
+%in = param i32 9216
+%out = param i32 69632
+%b = buffer i32 1,34816
+%x = grid.x
+%y = grid.y
+%row = mul %y %nx
+%site = add %row %x
+%per = const i32 136
+%eight = const i32 8
+%stride = mul %per %eight
+%obase = mul %site %stride
+%start = mul %site %per
+%c4 = const i32 4
+%c6 = const i32 6
+%c8 = const i32 8
+%c32 = const i32 32
+%b1 = const i32 136
+%b2 = const i32 272
+%b3 = const i32 408
+%b4 = const i32 544
+%b5 = const i32 680
+%b6 = const i32 816
+%b7 = const i32 952
+%i = loop %per
+%t = add %start %i
+%q4 = div %t %c4
+%m4 = mod %t %c4
+%q6 = div %t %c6
+%m6 = mod %t %c6
+%q8 = div %t %c8
+%m8 = mod %t %c8
+%q32 = div %t %c32
+%m32 = mod %t %c32
+%q1 = add %i %b1
+%q2 = add %i %b2
+%q3 = add %i %b3
+%p4 = add %i %b4
+%p5 = add %i %b5
+%p6 = add %i %b6
+%p7 = add %i %b7
+%r0 = add %obase %i
+%r1 = add %obase %q1
+%r2 = add %obase %q2
+%r3 = add %obase %q3
+%r4 = add %obase %p4
+%r5 = add %obase %p5
+%r6 = add %obase %p6
+%r7 = add %obase %p7
+copy 1,32 %b [%i] = %in [%q4]
+copy 1,32 %b [%q1] = %in [%m4]
+copy 1,32 %b [%q2] = %in [%q6]
+copy 1,32 %b [%q3] = %in [%m6]
+copy 1,32 %b [%p4] = %in [%q8]
+copy 1,32 %b [%p5] = %in [%m8]
+copy 1,32 %b [%p6] = %in [%q32]
+copy 1,32 %b [%p7] = %in [%m32]
+copy 1,32 %out [%r0] = %b [%i]
+copy 1,32 %out [%r1] = %b [%q1]
+copy 1,32 %out [%r2] = %b [%q2]
+copy 1,32 %out [%r3] = %b [%q3]
+copy 1,32 %out [%r4] = %b [%p4]
+copy 1,32 %out [%r5] = %b [%p5]
+copy 1,32 %out [%r6] = %b [%p6]
+copy 1,32 %out [%r7] = %b [%p7]
+endloop
+grid %nx,%ny
+";
+
+#[test]
+fn i32_divide_and_remainder_are_exact_at_band_values() {
+    const SITES: usize = 2;
+    const PER: usize = 136;
+    const PAGE: usize = 1024;
+    const IN_ROWS: usize = 288;
+    const OUT_ROWS: usize = SITES * 8 * PER;
+    const DIVISORS: [i32; 4] = [4, 6, 8, 32];
+
+    // Row `k` is `k` in every column, so the row a quotient or remainder names
+    // comes back with that value in it.
+    let mut input = vec![0i32; IN_ROWS / 32 * PAGE];
+    for row in 0..IN_ROWS {
+        let (page, within) = (row / 32, row % 32);
+        for column in 0..32 {
+            input[page * PAGE + tile_index(within, column)] = row as i32;
+        }
+    }
+    let bytes: Vec<u8> = input.iter().flat_map(|v| v.to_le_bytes()).collect();
+    let out_bytes = OUT_ROWS / 32 * PAGE * 4;
+    let out = run_kernel_launches(BAND_DIVIDE, &[SITES as u64, 1], &[&bytes], &[], out_bytes, 0).0;
+    let got: Vec<i32> = out
+        .chunks_exact(4)
+        .map(|c| i32::from_le_bytes(c.try_into().unwrap()))
+        .collect();
+    assert_eq!(got.len(), OUT_ROWS / 32 * PAGE);
+
+    let mut want = vec![0i32; got.len()];
+    for site in 0..SITES {
+        for i in 0..PER {
+            let t = (site * PER + i) as i32;
+            for kind in 0..8 {
+                let c = DIVISORS[kind / 2];
+                let value = if kind % 2 == 0 { t / c } else { t % c };
+                // Kind `k` owns row `site * 8 * PER + k * PER + i`.
+                let row = site * 8 * PER + kind * PER + i;
+                let (page, within) = (row / 32, row % 32);
+                for column in 0..32 {
+                    want[page * PAGE + tile_index(within, column)] = value;
+                }
+            }
+        }
+    }
+    let bad: Vec<usize> = got
+        .iter()
+        .zip(&want)
+        .enumerate()
+        .filter(|(_, (got, want))| got != want)
+        .map(|(i, _)| i)
+        .collect();
+    assert!(
+        bad.is_empty(),
+        "{} of {} datums differ from the host's div/mod, first {:?}",
+        bad.len(),
+        got.len(),
+        bad.first()
+    );
+}
+
+/// The band prologue, as the compiler sees it: `base = items/sites`,
+/// `rem = items%sites`, `per = base + sel(site < rem, 1, 0)`,
+/// `start = base*site + sel(site < rem, site, rem)`.
+///
+/// Each site copies its own identity into every item its band names, and the
+/// whole output is read back: every item must hold exactly its owner's value
+/// (written as `site + 1`, so an untouched page cannot read as site 0), which
+/// is full coverage and no overlap at once — a missing item is zero and a
+/// doubled one leaves another zero. Three launches, 5 items over 2 sites, 7
+/// over 3 and 272 over 120; every item is one page, and the 284 items issue 568
+/// page moves (one in and one out each).
+///
+/// `TT_METAL_SIMULATOR=$PWD/vendor/libttsim_bh.so cargo test --release --test e2e the_band_prologue_covers_every_item_once -- --exact --nocapture`
+/// `TT_HARDWARE=1 cargo test --release --test e2e the_band_prologue_covers_every_item_once -- --exact --nocapture`
+const BAND_COVER: &str = "\
+%nx = param i32 0
+%ny = param i32 0
+%items = param i32 0
+%in = param f32 122880
+%out = param f32 278528
+%bo = buffer f32 32,128
+%x = grid.x
+%y = grid.y
+%nsites = mul %nx %ny
+%row = mul %y %nx
+%site = add %row %x
+%base = div %items %nsites
+%rem = mod %items %nsites
+%last = cmplt %site %rem
+%extra = cast %last to i32
+%per = add %base %extra
+%before = mul %base %site
+%adj = sel %last %site %rem
+%start = add %before %adj
+%i = loop %per
+%t = add %start %i
+copy 32,32 %bo [%i] = %in [%site]
+copy 32,32 %out [%t] = %bo [%i]
+endloop
+grid %nx,%ny
+";
+
+#[test]
+fn the_band_prologue_covers_every_item_once() {
+    const MAX_SITES: usize = 120;
+    const MAX_ITEMS: usize = 272;
+    const PAGE: usize = 1024;
+
+    let mut input = vec![0f32; MAX_SITES * PAGE];
+    for site in 0..MAX_SITES {
+        for datum in &mut input[site * PAGE..(site + 1) * PAGE] {
+            *datum = (site + 1) as f32;
+        }
+    }
+    let bytes: Vec<u8> = input.iter().flat_map(|v| v.to_le_bytes()).collect();
+
+    for (items, nx, ny) in [(5usize, 2usize, 1usize), (7, 3, 1), (MAX_ITEMS, 12, 10)] {
+        let sites = nx * ny;
+        let out_bytes = items * PAGE * 4;
+        let out = run_kernel_launches(
+            BAND_COVER,
+            &[nx as u64, ny as u64, items as u64],
+            &[&bytes],
+            &[],
+            out_bytes,
+            0,
+        )
+        .0;
+        let got: Vec<f32> = out
+            .chunks_exact(4)
+            .map(|c| f32::from_le_bytes(c.try_into().unwrap()))
+            .collect();
+        assert_eq!(got.len(), items * PAGE);
+
+        let base = items / sites;
+        let rem = items % sites;
+        let mut owner = vec![usize::MAX; items];
+        for site in 0..sites {
+            let per = base + usize::from(site < rem);
+            let start = base * site + site.min(rem);
+            for t in start..start + per {
+                assert_eq!(owner[t], usize::MAX, "{items}/{sites}: item {t} is in two bands");
+                owner[t] = site;
+            }
+        }
+        for t in 0..items {
+            assert_ne!(owner[t], usize::MAX, "{items}/{sites}: item {t} is in no band");
+            let want = (owner[t] + 1) as f32;
+            for datum in 0..PAGE {
+                let got = got[t * PAGE + datum];
+                assert_eq!(
+                    got, want,
+                    "{items}/{sites}: item {t} datum {datum} holds {got}, want site {want}"
+                );
+            }
+        }
+    }
+}
+
+/// The cross-trip body: a page out of the one cb page, then the next trip's page
+/// into that same cb page.
+///
+/// `TT_METAL_SIMULATOR=$PWD/vendor/libttsim_bh.so cargo test --release --test e2e a_cross_trip_page_hand_off_is_exact -- --exact --ignored --nocapture`
+/// `TT_HARDWARE=1 cargo test --release --test e2e a_cross_trip_page_hand_off_is_exact -- --exact --ignored --nocapture`
+const CROSS_TRIP_COPY: &str = "\
+grid 1,1
+%n = param i32 0
+%pf = param f32 2048000
+%po = param f32 2048000
+%bo = buffer f32 32,32
+%i = loop %n
+copy 32,32 %bo [0] = %pf [%i]
+copy 32,32 %po [%i] = %bo [0]
+endloop
+";
+
+/// The page pattern the cross-trip tests move: page `p`, datum `j` is the
+/// little-endian word `p * 1024 + j`, so every page and every datum differs.
+fn cross_trip_pattern(pages: usize) -> Vec<u8> {
+    let mut bytes = Vec::with_capacity(pages * 4096);
+    for page in 0..pages {
+        for datum in 0..1024 {
+            bytes.extend_from_slice(&((page * 1024 + datum) as u32).to_le_bytes());
+        }
+    }
+    bytes
+}
+
+/// The cross-trip page hand-off, at 2 000 trips: each trip copies a page out of
+/// one cb page while the next trip copies into that same page. Every page is a
+/// distinct pattern and the result must be datum-exact. This is the failure the
+/// card shows at about one corrupt page in 1 000 moves; the simulator is exact,
+/// so a green simulator run here is the divergence, not the gate.
+///
+/// 2 000 trips issue 4 000 page copies: 2 000 into the cb page and 2 000 out of
+/// it. Card only, and the run must be repeated: if the fault is live, one green
+/// run at 2 000 moves is clean only about 7 % of the time — the probe's measured
+/// rate, against a naive `(1 - 1/1000)^2000` of already only 13.5 %.
+///
+/// `TT_HARDWARE=1 cargo test --release --test e2e a_cross_trip_page_hand_off_is_exact -- --exact --ignored --nocapture`
+/// `TT_METAL_SIMULATOR=$PWD/vendor/libttsim_bh.so cargo test --release --test e2e a_cross_trip_page_hand_off_is_exact -- --exact --ignored --nocapture`
+#[test]
+#[ignore = "card only: the cross-trip hand-off fault is on the card; the simulator is exact"]
+fn a_cross_trip_page_hand_off_is_exact() {
+    const TRIPS: usize = 2000;
+    let want = cross_trip_pattern(TRIPS);
+    let out = run_kernel_launches(CROSS_TRIP_COPY, &[TRIPS as u64], &[&want], &[], want.len(), 0).0;
+    assert_eq!(out.len(), want.len());
+    let bad: Vec<usize> = out
+        .chunks_exact(4096)
+        .zip(want.chunks_exact(4096))
+        .enumerate()
+        .filter(|(_, (got, want))| got != want)
+        .map(|(page, _)| page)
+        .collect();
+    assert!(
+        bad.is_empty(),
+        "{} of {TRIPS} pages differ, first {:?}, last {:?}",
+        bad.len(),
+        bad.first(),
+        bad.last()
+    );
+}
+
