@@ -2316,7 +2316,12 @@ fn bring_up_status(what: &str, code: c_int, free: &Symbol<Free>, err: *mut c_cha
 /// A direct `ttLaunch` does both in one call, so a marker cannot sit between
 /// them.
 fn bring_up_one_page(program: &str) -> Vec<u8> {
+    // The first marker has to be before `device()`: that call reaches `library()`,
+    // which builds and dlopens the cdylib, so a marker after it never prints if
+    // the process stops there.
+    eprintln!("[bringup] enter: before the device guard");
     let _guard = device();
+    eprintln!("[bringup] enter: the device guard is held");
     eprintln!("[bringup] step 0/11: library");
     let lib = library();
     let init: Symbol<Init> = unsafe { lib.get(b"ttInit\0") }.expect("ttInit");
