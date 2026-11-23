@@ -319,11 +319,8 @@ fn prepare(k: &Kernel, data_base: u32) -> Result<(Plan, MachineKernel, Alloc), t
         }
         lreg.insert(id, (LReg(0), LReg(1)));
     }
-    // A block value's tiles are one `Dst` section: the math and pack hand the
-    // whole thing over, the way tt-metal brackets a subblock with
-    // `tile_regs_acquire`/`commit`/`wait`/`release`. A tile is a section of its
-    // own and is not listed.
-    m.sections = block.values().cloned().collect();
+    // The block values' `Dst` sections are assembled by `lower_with`, after
+    // the operand walk has decided which of them enter `Dst` at all.
     // One datum width for the whole bank: a value that needs more than 16 bits
     // forces 32-bit mode, which tt-metal calls `DST_ACCUM_MODE`. A `tf32` value
     // is a 32-bit `f32` in `Dst`, so it counts as wide.
@@ -648,6 +645,28 @@ fn lower_with(k: &Kernel, data_base: u32, target: Target) -> Result<MachineKerne
     // The page of a load that a `matmul` also reads is released at the last
     // reader, not at the load: the cb's read pointer must not move while the
     // Matrix Unit's unpack still points at it.
+    // A block value's tiles are one `Dst` section: the math and pack hand the
+    // whole thing over, the way tt-metal brackets a subblock with
+    // `tile_regs_acquire`/`commit`/`wait`/`release`. A tile is a section of its
+    // own and is not listed. A block only an `Src` reader consumes has no
+    // register at all: the `Op::Load` arm below unpacks it straight into
+    // `SrcA`/`SrcB` (a seeded load into its accumulator), so its tiles are no
+    // section, and `alloc` would rightly refuse a section naming them.
+    m.sections = alloc
+        .block
+        .iter()
+        .filter(|(value, _)| {
+            let value = **value;
+            match *k.at(value) {
+                Op::Load { into, .. } => {
+                    into.is_none()
+                        && (non_matmul_use.contains(&value) || !matmul_use.contains(&value))
+                }
+                _ => true,
+            }
+        })
+        .map(|(_, regs)| regs.clone())
+        .collect();
     // Which segment the walk is in: the reader's copies come first, then the
     // compute cb, then the writer's.
     let mut mover: Option<Core> = Some(Core::Reader);

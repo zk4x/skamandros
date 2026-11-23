@@ -6626,6 +6626,12 @@ fn the_benchmark_shape_runs_on_the_card() {
 /// scale with `SKAM_NW` (one out block a core 82.7 ms, eight 94.4 ms over ten
 /// launches), so a fixed per-launch cost dominates that figure; the kernel's own
 /// rate needs the timestamper, not this loop.
+///
+/// Card only: the program compiles now, and ttsim then exits the process with
+/// `UnimplementedFunctionality: tensix_unpacr: unpack_to_dst=1 in_data_format=5`
+/// — it models no BF16 unpack to `Dst` (ttsim-divergence row 31), and that
+/// refusal is fatal, so it cannot sit in a simulator sweep.
+#[ignore = "card only: ttsim refuses BF16 UnpackToDst and exits the process (divergence row 31)"]
 #[test]
 fn metalium_rs_h1_product_runs_on_the_card() {
     const TOLERANCE: f64 = 0.001;
