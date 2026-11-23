@@ -2209,3 +2209,37 @@ copy 32,32 %out [0] = %bo [0]
         "the reused page is popped by the consumer after the loop"
     );
 }
+
+/// The reproducer for a conditional bound computed inside the enclosing loop:
+/// the reader's copy, the compute body and the writer's copy all trip on
+/// `%c = (j < nh) ? 1 : 0`. The three segments each get their own copy of the
+/// inner loop, so the splitter's bound identity must survive the copy; before
+/// `Sig::Induction` it did not, and `check_cbs_balanced` refused a legal body.
+#[test]
+fn a_conditional_bound_inside_the_enclosing_loop_compiles() {
+    const PROGRAM: &str = "\
+grid 1,1
+%px = param f32 1024
+%po = param f32 1024
+%bx = buffer f32 32,32
+%bo = buffer f32 32,32
+%zero = const f32 0
+%nh = const i32 32
+%one = const i32 1
+%izero = const i32 0
+%per = const i32 1
+%j = loop %per
+%isheadb = cmplt %j %nh
+%c = sel %isheadb %one %izero
+%l = loop %c
+copy 32,32 %bx [0] = %px [0]
+load 32,32 %x = %bx [0]
+%y = add %x %zero
+store 32,32 %bo [0] = %y
+copy 32,32 %po [0] = %bo [0]
+endloop
+endloop
+";
+    let k = Kernel::parse(PROGRAM).expect("the program parses");
+    compile::compile(&k).expect("the conditional bound is one bound in every segment");
+}

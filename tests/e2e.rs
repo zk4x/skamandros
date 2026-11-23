@@ -13210,3 +13210,68 @@ grid 1,1
     }
     assert_eq!(unsafe { unload(module, &mut err) }, TT_OK);
 }
+
+/// A loop whose bound is computed inside the enclosing loop: the reader's copy,
+/// the compute body and the writer's copy all trip on the same conditional.
+/// The sentinel is written before the loop, so one trip replaces it with the
+/// input through the reader and writer moves, and zero trips leaves it.
+#[test]
+fn a_conditional_bound_inside_the_loop_runs_its_body_the_bound_says() {
+    const PROGRAM: &str = "\
+grid 1,1
+%px = param f32 1024
+%ps = param f32 1024
+%po = param f32 1024
+%bx = buffer f32 32,32
+%nh = const i32 32
+%one = const i32 1
+%izero = const i32 0
+%per = const i32 1
+copy 32,32 %bx [0] = %ps [0]
+copy 32,32 %po [0] = %bx [0]
+%j = loop %per
+%isheadb = cmplt %j %nh
+%c = sel %isheadb %one %izero
+%l = loop %c
+copy 32,32 %bx [0] = %px [0]
+copy 32,32 %po [0] = %bx [0]
+endloop
+endloop
+";
+    let input: Vec<u8> = (0..1024)
+        .flat_map(|i| ((i as f32) * 0.5).to_le_bytes())
+        .collect();
+    let sentinel: Vec<u8> = (0..1024).flat_map(|_| 7.0f32.to_le_bytes()).collect();
+    let run = |nh: i32| {
+        let program = PROGRAM.replace(
+            "%nh = const i32 32",
+            &format!("%nh = const i32 {nh}"),
+        );
+        run_kernel_tensors(&program, &[&input, &sentinel], 4096)
+    };
+
+    // `%j = 0`, so `0 < 0` is false: the body runs zero times, so neither the
+    // reader's fill of `%bx` nor the writer's copy out of it runs.
+    let zero = run(0);
+    for (i, chunk) in zero.chunks_exact(4).enumerate() {
+        assert_eq!(
+            f32::from_le_bytes(chunk.try_into().unwrap()),
+            7.0,
+            "zero trips, datum {i}: the pre-loop sentinel is unchanged"
+        );
+    }
+
+    // `0 < 32` is true: one trip reads the input and writes it through.
+    let once = run(32);
+    for (i, (got, want)) in once
+        .chunks_exact(4)
+        .zip(input.chunks_exact(4))
+        .enumerate()
+    {
+        assert_eq!(
+            f32::from_le_bytes(got.try_into().unwrap()),
+            f32::from_le_bytes(want.try_into().unwrap()),
+            "one trip, datum {i}: the reader and writer both ran"
+        );
+    }
+}

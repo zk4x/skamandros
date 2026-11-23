@@ -1067,6 +1067,11 @@ enum Sig {
     /// A leaf the movers share across the segments they build, so its own id
     /// is its identity.
     Leaf(OpId),
+    /// A loop's induction: its nesting depth and the key of its bound. The
+    /// movers copy a loop into each segment it appears in, so the same
+    /// induction has a different `OpId` per role; the loop it counts is its
+    /// identity, not the id the copy gave it.
+    Induction(u32, u32),
     Coord(u8),
     Unary(u8, u32),
     Binary(u8, u32, u32),
@@ -1084,6 +1089,28 @@ impl Bounds {
             Sig::Int(n)
         } else {
             match *k.at(value) {
+                // A loop's induction value is the loop op itself; a copy in
+                // another segment is a different op. Its identity is the loop
+                // it counts: its depth and its bound, both structural.
+                Op::Loop { bound, .. } => {
+                    let mut depth = 0i32;
+                    for (id, op) in k.ops() {
+                        if id == value {
+                            break;
+                        }
+                        match *op {
+                            Op::Loop { .. } => depth += 1,
+                            Op::EndLoop => depth -= 1,
+                            _ => {}
+                        }
+                    }
+                    let depth = u32::try_from(depth).map_err(|_| {
+                        crate::status::internal_bug(
+                            "sync_cbs: a loop's induction sits at a negative depth",
+                        )
+                    })?;
+                    Sig::Induction(depth, self.key(k, bound)?)
+                }
                 Op::GridCoord { axis } => Sig::Coord(axis),
                 Op::Unary { op, a } => Sig::Unary(op as u8, self.key(k, a)?),
                 Op::Binary { op, a, b } => Sig::Binary(op as u8, self.key(k, a)?, self.key(k, b)?),
@@ -1305,6 +1332,40 @@ endloop
             "the movers rebuilt the bound, so identity would refuse it"
         );
         assert_eq!(sync_cbs(&mut k), Ok(()));
+    }
+
+    /// A bound computed inside the enclosing loop names that loop's induction.
+    /// The movers rebuild the bound for every segment, so each copy's induction
+    /// is a different `OpId`; the induction's identity is the loop it counts
+    /// (its depth and its bound), not the id the copy gave it. Without that the
+    /// reader and writer carry `[per, ishead]` and the compute segment `[per]`,
+    /// and the check refuses a legal body.
+    #[test]
+    fn a_conditional_bound_inside_the_enclosing_loop_is_one_bound() {
+        let text = "\
+grid 1,1
+%px = param f32 1024
+%po = param f32 1024
+%bx = buffer f32 32,32
+%bo = buffer f32 32,32
+%zero = const f32 0
+%nh = const i32 32
+%one = const i32 1
+%izero = const i32 0
+%per = const i32 1
+%j = loop %per
+%isheadb = cmplt %j %nh
+%c = sel %isheadb %one %izero
+%l = loop %c
+copy 32,32 %bx [0] = %px [0]
+load 32,32 %x = %bx [0]
+%y = add %x %zero
+store 32,32 %bo [0] = %y
+copy 32,32 %po [0] = %bo [0]
+endloop
+endloop
+";
+        assert_eq!(balance(text), Ok(()));
     }
 
     /// The same product of trip counts, with the loops nested in the opposite
