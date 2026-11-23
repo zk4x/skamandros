@@ -1744,6 +1744,7 @@ fn dispatch_launch(
     let [args, writer_args] = args_for(device, module, params, grid, dispatcher)?.map(|(_, v)| v);
     let writer = writer_offset(module.args_words);
     let depth = ring.depth;
+    let mb = mailbox::launch::Mailbox::b();
     let slot = device.ring_head() % depth;
     let generation_at = ring_generation_at(ring, slot);
     let done_at = ring_done_at(ring, slot);
@@ -1756,19 +1757,33 @@ fn dispatch_launch(
         );
     }
     // The slot is reusable only once the card has finished the launch that
-    // filled it. That is the ring's depth limit, and it is reported rather than
-    // overwriting an argument array the card has not read.
+    // filled it. A full ring is made to drain, not refused: the host waits for
+    // the oldest slot's done word (tt-metal's host waits for the go signal /
+    // buffer credit), bounded, and a consumer that never acknowledges is
+    // reported with this slot, its generation and both ring pointers.
     let previous = device.read32(u64::from(generation_at))?;
     let done = device.read32(u64::from(done_at))?;
     if debug_enabled() {
         eprintln!("[launch] ring slot {slot}/{depth}: generation {previous} done {done}");
     }
     if previous != 0 && done != previous {
-        let status = ttStatus::TT_ERROR_QUEUE_FULL;
+        let started = std::time::Instant::now();
         eprintln!(
-            "libskamandros: {status}: ring slot {slot} of {depth} still holds generation {previous} (done word {done}): {depth} launches are outstanding and this one would overwrite an argument array the card has not read"
+            "libskamandros: launch of module {:#x}: ring slot {slot} of {depth} still holds generation {previous} (done word {done}); waiting for the dispatcher (write pointer {}, read pointer {})",
+            module.hash,
+            device.ring_head(),
+            device.read32(descriptor_at(DESC_RING_RPTR))?,
         );
-        return Err(status);
+        if let Err(status) = device.await_done(mb, done_at, previous) {
+            eprintln!(
+                "libskamandros: {status}: module {:#x} cannot reuse ring slot {slot} of {depth}: generation {previous} was never acknowledged (done word {done}, write pointer {}, read pointer {}) after {:?}",
+                module.hash,
+                device.ring_head(),
+                device.read32(descriptor_at(DESC_RING_RPTR))?,
+                started.elapsed(),
+            );
+            return Err(status);
+        }
     }
     let slot_at = ring_slot_at(ring, slot);
     device.stage_words(u64::from(slot_at), &args)?;

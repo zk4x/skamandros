@@ -11637,22 +11637,14 @@ fn a_deep_queue_runs_every_launch_with_its_own_arguments() {
     );
 }
 
-/// The ring's depth limit: enqueue without waiting until every slot is
-/// outstanding, and the next enqueue is refused with its own status and a
-/// reason, instead of overwriting an argument array the card has not read.
-///
-/// The refusal fires only when the first launch is still unfinished after the
-/// host has filled every slot, so the launch has to outlast 24 enqueues. That is
-/// a property of the transport, and the two differ by more than an order of
-/// magnitude: on the simulator one trivial copy launch is ~50 ms against ~0.5 ms
-/// an enqueue (two pages lap it), while on the card the same launch is a couple
-/// of microseconds against ~1.4 us an enqueue -- `64 enqueues in 0.09 s` -- so
-/// the ring never fills. The card therefore runs a streaming copy over many
-/// pages: one page in and the same page out, in a loop, a normal kernel whose
-/// time is DRAM traffic (not a spin), and large enough that 24 enqueues cannot
-/// outrun one launch. Both sizes reach the same refusal at the same slot count.
+/// A full ring drains instead of refusing. The host fills all 24 slots without
+/// waiting, then enqueues two more laps and finally launches synchronously: the
+/// dispatcher consumes every slot and every launch is accepted. When the ring is
+/// full the host waits for the oldest slot's done word (bounded, and named if it
+/// never comes), as tt-metal's host waits for buffer credit; it never refuses a
+/// launch of a healthy ring.
 #[test]
-fn the_ring_refuses_a_launch_that_would_lap_a_running_slot() {
+fn the_ring_drains_a_full_lap_and_runs_one_more() {
     let _guard = device();
     let lib = library();
     let init: Symbol<Init> = unsafe { lib.get(b"ttInit\0") }.expect("ttInit");
@@ -11662,6 +11654,7 @@ fn the_ring_refuses_a_launch_that_would_lap_a_running_slot() {
         unsafe { lib.get(b"ttModuleUnload\0") }.expect("ttModuleUnload");
     let alloc: Symbol<MemAlloc> = unsafe { lib.get(b"ttMemAlloc\0") }.expect("ttMemAlloc");
     let h2d: Symbol<MemcpyH2D> = unsafe { lib.get(b"ttMemcpyH2D\0") }.expect("ttMemcpyH2D");
+    let launch: Symbol<Launch> = unsafe { lib.get(b"ttLaunch\0") }.expect("ttLaunch");
     let create_queue: Symbol<CreateQueue> =
         unsafe { lib.get(b"ttCreateCommandQueue\0") }.expect("ttCreateCommandQueue");
     let enqueue: Symbol<EnqueueLaunch> =
@@ -11724,11 +11717,14 @@ fn the_ring_refuses_a_launch_that_would_lap_a_running_slot() {
     );
     let params = [input, output];
 
-    // The ring holds 24 slots; the launch above is long enough that all 24 are
-    // still outstanding when the host laps back to the first.
+    // A full ring drains instead of refusing: fill every slot without waiting,
+    // then enqueue one more and launch synchronously. The host waits for the
+    // oldest slot's done word when the ring is full (bounded, named); a healthy
+    // dispatcher consumes it and the launch proceeds. tt-metal's host waits for
+    // buffer credit rather than refusing.
+    let launches = 2 * 24;
     let mut events: Vec<*mut c_void> = Vec::new();
-    let mut refused = None;
-    for attempt in 0..64 {
+    for attempt in 0..launches {
         let mut event: *mut c_void = std::ptr::null_mut();
         let status = unsafe {
             enqueue(
@@ -11742,39 +11738,24 @@ fn the_ring_refuses_a_launch_that_would_lap_a_running_slot() {
                 &mut err,
             )
         };
-        if status != TT_OK {
-            let reason = take_error(&free, err);
-            eprintln!(
-                "the ring refused enqueue {attempt} with {pages} pages a launch ({bytes} bytes): status {status}: {reason}"
-            );
-            assert!(event.is_null(), "a refused enqueue handed back an event");
-            refused = Some((attempt, status, reason));
-            break;
-        }
+        assert_eq!(
+            status, TT_OK,
+            "enqueue {attempt} of {launches} after a full lap: {}",
+            take_error(&free, err)
+        );
         events.push(event);
-        if attempt >= 63 {
-            panic!(
-                "64 launches of {pages} pages each were enqueued without a refusal: the {bytes}-byte launch did not outlast 24 enqueues, so this run cannot show the ring's depth limit"
-            );
-        }
     }
-    let (attempt, status, reason) = refused.expect("the ring refused one launch");
+    assert_eq!(unsafe { finish(queue, &mut err) }, TT_OK, "ttFinish");
+    // One more, synchronous, after the lap: the ring is reusable.
     assert_eq!(
-        status,
-        200,
-        "the ring's own status, not another failure: {reason}"
+        unsafe { launch(module, params.as_ptr(), 2, &mut err) },
+        TT_OK,
+        "synchronous launch after a full lap: {}",
+        take_error(&free, err)
     );
-    assert!(reason.contains("TT_ERROR_QUEUE_FULL"), "{reason}");
-    assert!(
-        (8..=24).contains(&attempt),
-        "the refusal came at {attempt} outstanding launches, outside the ring's 8..=24 slots"
-    );
-
-    // Everything queued still runs, in order.
     for event in events {
         unsafe { release_event(event) };
     }
-    assert_eq!(unsafe { finish(queue, &mut err) }, TT_OK, "ttFinish");
     unsafe { release_queue(queue) };
     assert_eq!(
         unsafe { unload(module, &mut err) },
