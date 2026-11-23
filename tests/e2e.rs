@@ -6420,6 +6420,10 @@ fn gate_proj_block_kb(h: u32, w: u32, kb: u32) -> String {
 /// `in0_block_w = 2`. The k blocks are the peeled first (no reload), the loop
 /// between, and the peeled `last_out`; K comes from the `%kt` launch scalar, so
 /// the same text runs any number of k blocks.
+///
+/// The peel is why `SKAM_KBLOCKS` must be at least two: at one block the peel
+/// writes `%interm` and the epilogue recomputes block 0 into `%acc`, adding it
+/// again, and `%kloop = kblocks - 2` is `-1`, a ~4.29e9-trip hang.
 #[test]
 fn a_tt_metal_kernel_matmuls_one_band() {
     const OBH: u32 = 4;
@@ -6429,6 +6433,10 @@ fn a_tt_metal_kernel_matmuls_one_band() {
         .ok()
         .and_then(|v| v.parse().ok())
         .unwrap_or(4);
+    assert!(
+        kblocks >= 2,
+        "a peeled-first/epilogue program has no meaning for fewer than two k blocks (SKAM_KBLOCKS={kblocks})"
+    );
     let (m, n, k) = (
         32 * OBH as usize,
         32 * OBW as usize,
@@ -6593,6 +6601,10 @@ fn a_tt_metal_mcast_kernel_matmuls_a_band() {
         .ok()
         .and_then(|v| v.parse().ok())
         .unwrap_or(4);
+    assert!(
+        kblocks >= 2,
+        "a peeled-first/epilogue program has no meaning for fewer than two k blocks (SKAM_KBLOCKS={kblocks})"
+    );
     // The out-block walk's size, so the case can be asked for more than one out
     // block per core without inventing a second program.
     let nobh: u32 = std::env::var("SKAM_NOBH")
@@ -12505,6 +12517,187 @@ copy 32,32 %bx [0] = %pa [%idx]
 copy 32,32 %out [%idx] = %bx [0]
 grid %nx,%ny
 ";
+
+/// The glue probe's program: `REGIONS` page pairs a trip, one buffer each.
+///
+/// Every region is the same shape -- a reader fills one page of `%b{k}` and a
+/// writer copies that page out in the same trip. The copy index is the thing
+/// under test: for the first regions it is a div/mod of the trip, for the last
+/// an identity walk. A page that arrives one trip late shows as the next trip's
+/// source page in the output.
+fn glue_probe_program() -> String {
+    const ITEMS: usize = 272;
+    const SITES: usize = 120;
+    const NX: usize = 12;
+    const BASE: usize = 2;
+    const REM: usize = 32;
+    const SRC_PAGES: usize = 272;
+    const REGIONS: usize = 11;
+    let mut text = String::new();
+    let mut w = |line: String| {
+        text.push_str(&line);
+        text.push('\n');
+    };
+    w(format!("grid {NX},{}", SITES / NX));
+    w(format!("%pin = param f32 {}", SRC_PAGES * 1024));
+    w(format!("%po = param f32 {}", REGIONS * ITEMS * 1024));
+    for k in 0..REGIONS {
+        w(format!("%b{k} = buffer f32 32,32"));
+    }
+    for (name, value) in [
+        ("%c3", 3),
+        ("%c4", 4),
+        ("%c6", 6),
+        ("%c7", 7),
+        ("%c8", 8),
+        ("%c32", 32),
+        ("%c88", 88),
+        ("%c272", 272),
+    ] {
+        w(format!("{name} = const i32 {value}"));
+    }
+    for k in 0..REGIONS {
+        w(format!("%cbase{k} = const i32 {}", k * ITEMS));
+    }
+    w(format!("%nx = const i32 {NX}"));
+    w(format!("%sites = const i32 {SITES}"));
+    w("%one = const i32 1".into());
+    w("%izero = const i32 0".into());
+    w("%gx = grid.x".into());
+    w("%gy = grid.y".into());
+    w("%srow = mul %gy %nx".into());
+    w("%site = add %srow %gx".into());
+    w(format!("%nitems = const i32 {ITEMS}"));
+    w(format!("%base = const i32 {BASE}"));
+    w(format!("%rem = const i32 {REM}"));
+    w("%lt = cmplt %site %rem".into());
+    w("%binc = sel %lt %one %izero".into());
+    w("%per = add %base %binc".into());
+    w("%bst0 = mul %base %site".into());
+    w("%bmn = sel %lt %site %rem".into());
+    w("%start = add %bst0 %bmn".into());
+    w("%q = loop %per".into());
+    w("  %t = add %start %q".into());
+    for (k, op) in [
+        (0usize, "  %i0 = div %t %c8"),
+        (1, "  %i1 = mod %t %c8"),
+        (2, "  %i2 = div %t %c6"),
+        (3, "  %i3 = mod %t %c6"),
+        (4, "  %i4 = div %t %c4"),
+        (5, "  %i5 = mod %t %c4"),
+        (6, "  %i6 = div %t %c32"),
+        (7, "  %i7 = mod %t %c32"),
+        (8, "  %i8m = mul %t %c3"),
+        (9, "  %i9a = mod %t %c88"),
+    ] {
+        w(op.to_string());
+        if k == 8 {
+            w("  %i8 = mod %i8m %c272".into());
+        }
+        if k == 9 {
+            w("  %i9b = mul %i9a %c3".into());
+            w("  %i9 = add %i9b %c7".into());
+        }
+        w(format!("  %o{k} = add %t %cbase{k}"));
+        w(format!("  copy 32,32 %b{k} [0] = %pin [%i{k}]"));
+        w(format!("  copy 32,32 %po [%o{k}] = %b{k} [0]"));
+    }
+    w("  %o10 = add %t %cbase10".into());
+    w("  copy 32,32 %b10 [0] = %pin [%t]".into());
+    w("  copy 32,32 %po [%o10] = %b10 [0]".into());
+    w("endloop".into());
+    text
+}
+
+/// `f_k(t)`: the source page region `k` reads for item `t`.
+fn glue_probe_source(k: usize, t: usize) -> usize {
+    match k {
+        0 => t / 8,
+        1 => t % 8,
+        2 => t / 6,
+        3 => t % 6,
+        4 => t / 4,
+        5 => t % 4,
+        6 => t / 32,
+        7 => t % 32,
+        8 => (t * 3) % 272,
+        9 => (t % 88) * 3 + 7,
+        10 => t,
+        _ => unreachable!("region {k}"),
+    }
+}
+
+/// The glue probe at ttsim: one launch, every output datum compared with its
+/// source page. A page that arrives one trip late is the next trip's source.
+#[test]
+fn a_copy_index_page_stays_in_its_trip() {
+    const ITEMS: usize = 272;
+    const SRC_PAGES: usize = 272;
+    const REGIONS: usize = 11;
+    let pin: Vec<f32> = (0..SRC_PAGES * 1024)
+        .map(|n| (n / 1024 * 1024 + n % 1024) as f32)
+        .collect();
+    let pin_bytes: Vec<u8> = pin.iter().flat_map(|v| v.to_le_bytes()).collect();
+    let out_bytes = REGIONS * ITEMS * 1024 * 4;
+    let out = run_kernel_launches(
+        &glue_probe_program(),
+        &[],
+        &[&pin_bytes],
+        &[4096],
+        out_bytes,
+        1,
+    )
+    .0;
+    let got: Vec<f32> = out
+        .chunks_exact(4)
+        .map(|c| f32::from_le_bytes(c.try_into().unwrap()))
+        .collect();
+    assert_eq!(got.len(), REGIONS * ITEMS * 1024);
+    for k in 0..REGIONS {
+        for t in 0..ITEMS {
+            let at = k * ITEMS + t;
+            let want = glue_probe_source(k, t);
+            for lane in 0..1024 {
+                assert_eq!(
+                    got[at * 1024 + lane],
+                    (want * 1024 + lane) as f32,
+                    "region {k} t {t} lane {lane}"
+                );
+            }
+        }
+    }
+}
+
+/// The same shape one region wide: fill the one page of `%b`, copy it out, and
+/// step the loop. This is the smallest trip whose next fill can reach the page
+/// before the writer has read it.
+#[test]
+fn a_page_filled_and_copied_out_stays_in_its_trip() {
+    const TRIPS: usize = 8;
+    let program = "\
+grid 1,1
+%pin = param f32 8192
+%po = param f32 8192
+%b = buffer f32 32,32
+%i = loop 8
+copy 32,32 %b [0] = %pin [%i]
+copy 32,32 %po [%i] = %b [0]
+endloop
+";
+    let pin: Vec<u8> = (0..TRIPS * 1024)
+        .flat_map(|n| (n as f32).to_le_bytes())
+        .collect();
+    let out = run_kernel_scalars_paged(program, &[], &[&pin], &[4096], TRIPS * 1024 * 4);
+    let got: Vec<f32> = out
+        .chunks_exact(4)
+        .map(|c| f32::from_le_bytes(c.try_into().unwrap()))
+        .collect();
+    for i in 0..TRIPS {
+        for lane in 0..1024 {
+            assert_eq!(got[i * 1024 + lane], (i * 1024 + lane) as f32, "trip {i} lane {lane}");
+        }
+    }
+}
 
 /// The smallest launch that needs the widened dispatcher scratch: seven tensor
 /// parameters plus the two grid extents, `ARG_HEAD 8 + 2 x 2 + 7 x
