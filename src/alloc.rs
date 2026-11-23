@@ -930,32 +930,55 @@ fn alloc_dsts(m: &mut MachineKernel) -> Result<(), ttStatus> {
     }
     m.dsts = fresh;
     // The sections named virtual `Dst` ids; `reg_sync` reads them after this
-    // pass, so the ids it sees must be the physical ones. A register with more
-    // than one segment contributes every slot it was given.
-    for group in &mut m.sections {
-        let mut mapped = Vec::with_capacity(group.len());
-        for reg in group.iter() {
-            let mut found = false;
-            for (segment, (orig, _, _)) in &segments {
+    // pass, so the ids it sees must be the physical ones. A virtual block's
+    // section spans every lifetime it was given, but a `Dst` section is one
+    // lifetime: the peel, each k body and the epilogue are separate sections
+    // even when two of them were handed the same slots. Split each virtual
+    // section by the live ranges of its segments and map every lifetime to the
+    // physical slots it occupies; two lifetimes with the same slots are one
+    // section because the hand-off is the same physical registers.
+    let virtual_sections = std::mem::take(&mut m.sections);
+    let mut physical: Vec<Vec<Dst>> = Vec::new();
+    for group in &virtual_sections {
+        let mut found = vec![false; group.len()];
+        let mut spans: Vec<(usize, usize, Dst)> = Vec::new();
+        for (r, reg) in group.iter().enumerate() {
+            for (segment, (orig, first, last)) in &segments {
                 if orig != reg {
                     continue;
                 }
-                found = true;
-                let to = slot_of.get(segment).copied().ok_or_else(|| {
+                found[r] = true;
+                let slot = slot_of.get(segment).copied().ok_or_else(|| {
                     crate::status::internal_bug("alloc: a section names an unallocated `Dst`")
                 })?;
-                if !mapped.contains(&to) {
-                    mapped.push(to);
-                }
-            }
-            if !found {
-                return Err(crate::status::internal_bug(
-                    "alloc: a section names a `Dst` with no segment",
-                ));
+                spans.push((*first, *last, slot));
             }
         }
-        *group = mapped;
+        if found.iter().any(|seen| !seen) {
+            return Err(crate::status::internal_bug(
+                "alloc: a section names a `Dst` with no segment",
+            ));
+        }
+        spans.sort_by_key(|(first, last, _)| (*first, *last));
+        let mut at = 0usize;
+        while at < spans.len() {
+            let mut end = spans[at].1;
+            let mut epoch: Vec<Dst> = Vec::new();
+            let mut next = at;
+            while next < spans.len() && spans[next].0 <= end {
+                if !epoch.contains(&spans[next].2) {
+                    epoch.push(spans[next].2);
+                }
+                end = end.max(spans[next].1);
+                next += 1;
+            }
+            if !physical.iter().any(|section| section == &epoch) {
+                physical.push(epoch);
+            }
+            at = next;
+        }
     }
+    m.sections = physical;
     Ok(())
 }
 
