@@ -49,7 +49,7 @@
 use crate::corpus::fail_in;
 use crate::{l1_read32, l1_write32, noc, publish};
 use tt_isa::arch::blackhole::mailbox::launch::Mailbox;
-use tt_isa::arch::blackhole::mailbox::{self, DUMP_ROW_WORDS, panic_code, status};
+use tt_isa::arch::blackhole::mailbox::{self, DUMP_ROW_WORDS, status};
 use tt_isa::arch::blackhole::noc::niu::{Command, Endpoint, Niu, TxnId};
 
 /// The fan-out's own transaction ID: B's mover uses [`tt_isa::arch::blackhole::dm::TXN_B`] and
@@ -185,19 +185,87 @@ pub const RING_SLOT: u32 = 16;
 /// whose launches do not use the ring.
 pub const RING_NONE: u32 = u32::MAX;
 
+/// Distinct panic codes for this module's own checks.
+///
+/// The architecture's codes (`tt_isa::…::mailbox::panic_code`: 1 `EXPLICIT`, 2
+/// `ARITHMETIC`, 3 `GATHERING_STILL_ON`) name a class, not a site, so every
+/// refusal here used to write 1 and a card run said *that* a check fired, not
+/// *which*. These are above 0x10 and below the architecture's range, and the
+/// host prints the meaning beside the number (`src/device.rs`, "panic code");
+/// the two tables must change together.
+pub mod code {
+    /// A NoC read in [`super::dram_read`] did not issue (`check_copy` refused
+    /// it: source and destination not congruent mod 16, or a length of zero or
+    /// more than 16 KiB after the split).
+    pub const READ: u32 = 0x10;
+    /// The word `load_module` read at the record's header is not
+    /// [`super::RECORD_MAGIC`].
+    pub const HEADER_MAGIC: u32 = 0x11;
+    /// The record's header version is not [`super::RECORD_VERSION`].
+    pub const HEADER_VERSION: u32 = 0x12;
+    /// The record's header size word is past the cap (4 MiB).
+    pub const HEADER_BYTES: u32 = 0x13;
+    /// A program in the record is longer than `mailbox::MAX_WORDS`.
+    pub const PROGRAM_WORDS: u32 = 0x14;
+    /// The staging base plus a program's relative address overflowed.
+    pub const PROGRAM_OVERFLOW: u32 = 0x15;
+    /// A program's L1 range is outside the program area (`program_fits`).
+    pub const PROGRAM_FITS: u32 = 0x16;
+    /// The staging base plus the setup program's relative address overflowed.
+    pub const SETUP_OVERFLOW: u32 = 0x17;
+    /// The record's argument width is wider than the fan-out's scratch block.
+    pub const ARGS_WORDS: u32 = 0x18;
+    /// The record's interface table is wider than the block holds.
+    pub const IFACE_WORDS: u32 = 0x19;
+    /// The pristine interface table's L1 range is outside the block.
+    pub const IFACE_FITS: u32 = 0x1a;
+    /// `install_iface` has no pristine table to install from, or a table wider
+    /// than the block holds.
+    pub const INSTALL_IFACE: u32 = 0x1b;
+    /// The setup program on T0 panicked.
+    pub const SETUP_PANIC: u32 = 0x1c;
+    /// The fan-out's argument width is wider than its scratch block.
+    pub const FANOUT_ARGS: u32 = 0x1d;
+    /// A worker's argument block did not issue.
+    pub const FANOUT_BLOCK: u32 = 0x1e;
+    /// The workers' slot-and-tag write did not issue.
+    pub const FANOUT_TAG: u32 = 0x1f;
+    /// A worker's generation write did not issue.
+    pub const FANOUT_GENERATION: u32 = 0x20;
+}
+
 // --- the regions of the same block ------------------------------------------
 
 /// Words the interface table may hold: every CB of eight words.
 pub const IFACE_CAPACITY: u32 = 64 * 8;
 /// The patched argument block the fan-out writes from, one block at a time.
-pub const SCRATCH_AT: u32 = 144;
+///
+/// It is in B's dump block, after the descriptor's 24 words and before
+/// [`DONE_AT`], which is what sizes [`SCRATCH_CAPACITY`]: the block is
+/// `DUMP_MAX_ROWS` x `DUMP_ROW_WORDS` = 256 words, so 24 + 224 = 248 leaves the
+/// completion word at 248 and the last eight words unused. B's dump rows are
+/// never used for `Dst` dumps here (`dump_row_count` is zero), so the rows the
+/// scratch needs are free.
+pub const SCRATCH_AT: u32 = 24;
 /// Words an argument block may hold (the host refuses the dispatcher path for a
-/// wider one).
-pub const SCRATCH_CAPACITY: u32 = 64;
+/// wider one, `device::RING_MAX_ARGS_WORDS`): 224 words carries 12 tensor
+/// parameters, and the model's widest launch, `delta`, is 7 (134 words).
+pub const SCRATCH_CAPACITY: u32 = 224;
 /// The word a worker's completion atomic leaves its old value in.
 pub const RET_AT: u32 = 15;
-/// How many workers have finished this launch's work.
-pub const DONE_AT: u32 = 208;
+/// How many workers have finished this launch's work. One past the scratch.
+pub const DONE_AT: u32 = SCRATCH_AT + SCRATCH_CAPACITY;
+/// Where a refused DRAM read leaves its four arguments, so the host can print
+/// them (`src/device.rs`, "refused read"): the channel offset it asked for, the
+/// L1 destination, the length and the byte offset within this read. Four words
+/// of the block's tail, unused by anything else.
+pub const READ_AT: u32 = DONE_AT + 1;
+pub const READ_TO: u32 = DONE_AT + 2;
+pub const READ_LEN: u32 = DONE_AT + 3;
+pub const READ_DONE: u32 = DONE_AT + 4;
+// The scratch, the completion word and the refused read's record must stay
+// inside B's dump block.
+const _: () = assert!(READ_DONE < mailbox::DUMP_MAX_ROWS * mailbox::DUMP_ROW_WORDS);
 
 /// The last word of an argument block: this tile's own NoC high word
 /// (`x | y << 6`), which `args_for` places there and which differs per worker.
@@ -365,11 +433,32 @@ fn dram_read(mb: Mailbox, hi: u32, at: u32, to_local: u32, len: u32) {
             },
             endpoint(get(mb, SELF)),
         ) {
-            fail_in(mb, panic_code::EXPLICIT);
+            // `check_copy` refused it (congruence, length or an address past
+            // MMIO). Leave the four numbers for the host's panic dump before
+            // stopping: the values are the whole diagnosis, and the firmware
+            // cannot print.
+            put(mb, READ_AT, from.addr);
+            put(mb, READ_TO, to_local.wrapping_add(done));
+            put(mb, READ_LEN, n);
+            put(mb, READ_DONE, done);
+            publish();
+            fail_in(mb, code::READ);
         }
         done += n;
     }
     drain();
+    // The words are in L1, written by the NoC past this core's L0 data cache,
+    // and the poll above is a load that may be reordered past the loads that
+    // read the destination. A fence before the first of those loads is what the
+    // mover's own chunk read does after its `noc::wait` (`crate::mover`, "The
+    // chunk is in L1, written by the NoC past the L0 cache"), and it is what
+    // makes the header word `load_module` reads next the word this read wrote.
+    // tt-metal's prefetcher never reads relayed bytes back with its own load
+    // path (it forwards them with `noc_async_write`, `cq_prefetch.cpp`), and
+    // metalium restores programs with a mover `READ` its B never loads
+    // (`Session::restore_programs`); this is the fence that lets the dispatcher
+    // do the move itself.
+    publish();
 }
 
 /// Move this module's programs from its DRAM record into this tile's L1 when
@@ -398,11 +487,14 @@ pub fn load_module(mb: Mailbox) {
     let program_base = get(mb, PROGRAM_BASE);
     dram_read(mb, hi, lo, program_base, RECORD_HEADER_WORDS * 4);
     let header = |k: u32| unsafe { l1_read32(u64::from(program_base) + 4 * u64::from(k)) };
-    if header(H_MAGIC) != RECORD_MAGIC
-        || header(H_VERSION) != RECORD_VERSION
-        || header(H_RECORD_BYTES) > 0x40_0000
-    {
-        fail_in(mb, panic_code::EXPLICIT);
+    if header(H_MAGIC) != RECORD_MAGIC {
+        fail_in(mb, code::HEADER_MAGIC);
+    }
+    if header(H_VERSION) != RECORD_VERSION {
+        fail_in(mb, code::HEADER_VERSION);
+    }
+    if header(H_RECORD_BYTES) > 0x40_0000 {
+        fail_in(mb, code::HEADER_BYTES);
     }
     let enables = header(H_ENABLES);
     let flags = header(H_FLAGS);
@@ -415,15 +507,16 @@ pub fn load_module(mb: Mailbox) {
         let relative = header(H_PROG_L1 + i);
         slot[i as usize] = program_base
             .checked_add(relative)
-            .unwrap_or_else(|| fail_in(mb, panic_code::EXPLICIT));
+            .unwrap_or_else(|| fail_in(mb, code::PROGRAM_OVERFLOW));
         if words[i as usize] != 0 {
-            if words[i as usize] > mailbox::MAX_WORDS
-                || !tt_isa::arch::blackhole::l1::program_fits(
-                    u64::from(slot[i as usize]),
-                    4 * u64::from(words[i as usize]),
-                )
-            {
-                fail_in(mb, panic_code::EXPLICIT);
+            if words[i as usize] > mailbox::MAX_WORDS {
+                fail_in(mb, code::PROGRAM_WORDS);
+            }
+            if !tt_isa::arch::blackhole::l1::program_fits(
+                u64::from(slot[i as usize]),
+                4 * u64::from(words[i as usize]),
+            ) {
+                fail_in(mb, code::PROGRAM_FITS);
             }
         }
     }
@@ -433,11 +526,14 @@ pub fn load_module(mb: Mailbox) {
     let iface_words = header(H_IFACE_WORDS);
     let setup_l1 = program_base
         .checked_add(header(H_SETUP_L1))
-        .unwrap_or_else(|| fail_in(mb, panic_code::EXPLICIT));
+        .unwrap_or_else(|| fail_in(mb, code::SETUP_OVERFLOW));
     let setup_words = header(H_SETUP_WORDS);
     let iface_offset = header(H_IFACE_OFFSET);
-    if args_words > SCRATCH_CAPACITY || iface_words > IFACE_CAPACITY {
-        fail_in(mb, panic_code::EXPLICIT);
+    if args_words > SCRATCH_CAPACITY {
+        fail_in(mb, code::ARGS_WORDS);
+    }
+    if iface_words > IFACE_CAPACITY {
+        fail_in(mb, code::IFACE_WORDS);
     }
     if iface_words != 0
         && !tt_isa::arch::blackhole::l1::program_fits(
@@ -445,7 +541,7 @@ pub fn load_module(mb: Mailbox) {
             4 * u64::from(iface_words),
         )
     {
-        fail_in(mb, panic_code::EXPLICIT);
+        fail_in(mb, code::IFACE_FITS);
     }
     // The programs, exactly where the launch messages will name them.
     for i in 0..6 {
@@ -512,7 +608,7 @@ pub fn install_iface(mb: Mailbox) {
     }
     let pristine = get(mb, IFACE_ADDR);
     if words > IFACE_CAPACITY || pristine == 0 {
-        fail_in(mb, panic_code::EXPLICIT);
+        fail_in(mb, code::INSTALL_IFACE);
     }
     // The arguments' third word is the address the compiler gave the CB
     // interface (`args_for` in `src/runtime.rs`).
@@ -572,7 +668,7 @@ pub fn run_setup(mb: Mailbox, generation: u32) {
         }
         // SAFETY: as above.
         if unsafe { l1_read32(t0.status()) } == status::PANICKED {
-            fail_in(mb, panic_code::EXPLICIT);
+            fail_in(mb, code::SETUP_PANIC);
         }
     }
     // SAFETY: as above.
@@ -600,7 +696,7 @@ pub fn fan_out(mb: Mailbox, slot: u32) -> u32 {
     let list = u64::from(get(mb, WORKERS));
     let args_words = get(mb, ARGS_WORDS);
     if args_words > SCRATCH_CAPACITY {
-        fail_in(mb, panic_code::EXPLICIT);
+        fail_in(mb, code::FANOUT_ARGS);
     }
     let writer_offset = get(mb, WRITER_OFFSET);
     let me = endpoint(get(mb, SELF));
@@ -654,7 +750,7 @@ pub fn fan_out(mb: Mailbox, slot: u32) -> u32 {
                     },
                     me,
                 ) {
-                    fail_in(mb, panic_code::EXPLICIT);
+                    fail_in(mb, code::FANOUT_BLOCK);
                 }
             }
             // Before the scratch region is reused for the next block.
@@ -687,7 +783,7 @@ pub fn fan_out(mb: Mailbox, slot: u32) -> u32 {
                 },
                 me,
             ) {
-                fail_in(mb, panic_code::EXPLICIT);
+                fail_in(mb, code::FANOUT_TAG);
             }
         }
         drain();
@@ -715,7 +811,7 @@ pub fn fan_out(mb: Mailbox, slot: u32) -> u32 {
             },
             me,
         ) {
-            fail_in(mb, panic_code::EXPLICIT);
+            fail_in(mb, code::FANOUT_GENERATION);
         }
     }
     drain();

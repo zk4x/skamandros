@@ -10659,6 +10659,17 @@ fn a_deep_queue_runs_every_launch_with_its_own_arguments() {
 /// The ring's depth limit: enqueue without waiting until every slot is
 /// outstanding, and the next enqueue is refused with its own status and a
 /// reason, instead of overwriting an argument array the card has not read.
+///
+/// The refusal fires only when the first launch is still unfinished after the
+/// host has filled every slot, so the launch has to outlast 24 enqueues. That is
+/// a property of the transport, and the two differ by more than an order of
+/// magnitude: on the simulator one trivial copy launch is ~50 ms against ~0.5 ms
+/// an enqueue (two pages lap it), while on the card the same launch is a couple
+/// of microseconds against ~1.4 us an enqueue -- `64 enqueues in 0.09 s` -- so
+/// the ring never fills. The card therefore runs a streaming copy over many
+/// pages: one page in and the same page out, in a loop, a normal kernel whose
+/// time is DRAM traffic (not a spin), and large enough that 24 enqueues cannot
+/// outrun one launch. Both sizes reach the same refusal at the same slot count.
 #[test]
 fn the_ring_refuses_a_launch_that_would_lap_a_running_slot() {
     let _guard = device();
@@ -10694,26 +10705,46 @@ fn the_ring_refuses_a_launch_that_would_lap_a_running_slot() {
         "ttCreateCommandQueue: {}",
         take_error(&free, err)
     );
+    // Pages one launch moves: two where a launch already outlasts the enqueues
+    // by two orders of magnitude, 1024 (4 MiB in, 4 MiB out) on the card, where
+    // the enqueue is a microsecond and the launch must be tens of microseconds.
+    let pages: u64 = if std::env::var_os("TT_METAL_SIMULATOR").is_some() {
+        2
+    } else {
+        1024
+    };
+    let elements = pages * 1024;
+    let program = format!(
+        "grid 1,1\n\
+         %in = param f32 {elements}\n\
+         %out = param f32 {elements}\n\
+         %b = buffer f32 32,32\n\
+         %n = const i32 {pages}\n\
+         %i = loop %n\n\
+         copy 32,32 %b [0] = %in [%i]\n\
+         copy 32,32 %out [%i] = %b [0]\n\
+         endloop\n"
+    );
     let mut module: *mut c_void = std::ptr::null_mut();
     assert_eq!(
-        unsafe { compile(COPY_8K.as_ptr().cast(), COPY_8K.len(), &mut module, &mut err) },
+        unsafe { compile(program.as_ptr().cast(), program.len(), &mut module, &mut err) },
         TT_OK,
         "compile: {}",
         take_error(&free, err)
     );
+    let bytes = pages as usize * 1024 * 4;
     let (mut input, mut output) = (0u64, 0u64);
-    assert_eq!(unsafe { alloc(8192, 4096, &mut input, &mut err) }, TT_OK);
-    assert_eq!(unsafe { alloc(8192, 4096, &mut output, &mut err) }, TT_OK);
-    let bytes = vec![0x5au8; 8192];
+    assert_eq!(unsafe { alloc(bytes, 4096, &mut input, &mut err) }, TT_OK);
+    assert_eq!(unsafe { alloc(bytes, 4096, &mut output, &mut err) }, TT_OK);
+    let host = vec![0x5au8; bytes];
     assert_eq!(
-        unsafe { h2d(input, bytes.as_ptr(), bytes.len(), &mut err) },
+        unsafe { h2d(input, host.as_ptr(), host.len(), &mut err) },
         TT_OK
     );
     let params = [input, output];
 
-    // The ring is between eight and twenty-four slots (`Module::ring_depth`);
-    // the host enqueues far faster than the card runs, so one of these laps a
-    // slot whose launch has not finished.
+    // The ring holds 24 slots; the launch above is long enough that all 24 are
+    // still outstanding when the host laps back to the first.
     let mut events: Vec<*mut c_void> = Vec::new();
     let mut refused = None;
     for attempt in 0..64 {
@@ -10732,14 +10763,18 @@ fn the_ring_refuses_a_launch_that_would_lap_a_running_slot() {
         };
         if status != TT_OK {
             let reason = take_error(&free, err);
-            eprintln!("the ring refused enqueue {attempt}: status {status}: {reason}");
+            eprintln!(
+                "the ring refused enqueue {attempt} with {pages} pages a launch ({bytes} bytes): status {status}: {reason}"
+            );
             assert!(event.is_null(), "a refused enqueue handed back an event");
             refused = Some((attempt, status, reason));
             break;
         }
         events.push(event);
         if attempt >= 63 {
-            panic!("64 launches were enqueued without a refusal; the ring should hold at most 24");
+            panic!(
+                "64 launches of {pages} pages each were enqueued without a refusal: the {bytes}-byte launch did not outlast 24 enqueues, so this run cannot show the ring's depth limit"
+            );
         }
     }
     let (attempt, status, reason) = refused.expect("the ring refused one launch");
@@ -11249,4 +11284,292 @@ fn the_ring_switches_modules_with_outstanding_slots() {
     for module in modules {
         assert_eq!(unsafe { unload(module, &mut err) }, TT_OK, "unload");
     }
+}
+
+/// A cached module switch over a grid larger than one tile: A and B have the
+/// same extent and the same argument width, so B's launch cannot install
+/// anything new -- it fills one slot of the ring A installed, and the
+/// dispatcher fans it out over the NoC. Enqueuing B while A is still
+/// outstanding is itself the proof of that: a full installation refuses a ring
+/// whose slot has not been acknowledged (`run_begin`, the replacement check),
+/// so a `TT_OK` there is a launch that took the cached path.
+///
+/// Each module writes its own constant into every page of the output, so a
+/// worker that keeps the program it loaded for A writes A's constant and the
+/// page names the module and the tile. The second half is the negative control:
+/// the same pair with a different extent, which cannot reuse the installed ring
+/// and takes the full path, with a finish between the two launches because that
+/// path refuses a ring that still holds an unacknowledged slot.
+#[test]
+fn a_cached_module_switch_runs_the_second_module_on_every_tile() {
+    let _device = device();
+    let lib = library();
+    let compile: Symbol<Compile> = unsafe { lib.get(b"ttCompile\0") }.expect("ttCompile");
+    let unload: Symbol<ModuleUnload> =
+        unsafe { lib.get(b"ttModuleUnload\0") }.expect("ttModuleUnload");
+    let free: Symbol<Free> = unsafe { lib.get(b"ttFree\0") }.expect("ttFree");
+    let init: Symbol<Init> = unsafe { lib.get(b"ttInit\0") }.expect("ttInit");
+    let alloc: Symbol<MemAlloc> = unsafe { lib.get(b"ttMemAlloc\0") }.expect("ttMemAlloc");
+    let h2d: Symbol<MemcpyH2D> = unsafe { lib.get(b"ttMemcpyH2D\0") }.expect("ttMemcpyH2D");
+    let d2h: Symbol<MemcpyD2H> = unsafe { lib.get(b"ttMemcpyD2H\0") }.expect("ttMemcpyD2H");
+    let create_queue: Symbol<CreateQueue> =
+        unsafe { lib.get(b"ttCreateCommandQueue\0") }.expect("ttCreateCommandQueue");
+    let enqueue: Symbol<EnqueueLaunch> =
+        unsafe { lib.get(b"ttEnqueueLaunch\0") }.expect("ttEnqueueLaunch");
+    let release_event: Symbol<unsafe extern "C" fn(*mut c_void)> =
+        unsafe { lib.get(b"ttReleaseEvent\0") }.expect("ttReleaseEvent");
+    let release_queue: Symbol<unsafe extern "C" fn(*mut c_void)> =
+        unsafe { lib.get(b"ttReleaseCommandQueue\0") }.expect("ttReleaseCommandQueue");
+    let finish: Symbol<unsafe extern "C" fn(*mut c_void, *mut *mut c_char) -> c_int> =
+        unsafe { lib.get(b"ttFinish\0") }.expect("ttFinish");
+
+    let mut err: *mut c_char = std::ptr::null_mut();
+    assert_eq!(
+        unsafe { init(&mut err) },
+        TT_OK,
+        "ttInit: {}",
+        take_error(&free, err)
+    );
+    let mut queue: *mut c_void = std::ptr::null_mut();
+    assert_eq!(
+        unsafe { create_queue(&mut queue, &mut err) },
+        TT_OK,
+        "ttCreateCommandQueue: {}",
+        take_error(&free, err)
+    );
+
+    // One page per site, a tile at a time, and the page's content is the
+    // module's own constant: the input copy is overwritten before the store so
+    // the check cannot be satisfied by the input.
+    let kernel = |k: &str| {
+        format!(
+            "\
+%nx = param i32 0
+%ny = param i32 0
+%in = param f32 3072
+%out = param f32 3072
+%x = grid.x
+%y = grid.y
+%row = mul %y %nx
+%idx = add %row %x
+%bi = buffer f32 32,32
+%bo = buffer f32 32,32
+copy 32,32 %bi [0] = %in [%idx]
+load 32,32 %v = %bi [0]
+%zero = const f32 0
+%k = const f32 {k}
+%z = mul %v %zero
+%w = add %z %k
+store 32,32 %bo [0] = %w
+copy 32,32 %out [%idx] = %bo [0]
+grid %nx,%ny
+"
+        )
+    };
+    let sources = [kernel("2.5"), kernel("-4.25")];
+    let constants = [2.5f32, -4.25f32];
+    let mut modules: Vec<*mut c_void> = Vec::new();
+    for (i, source) in sources.iter().enumerate() {
+        let mut module: *mut c_void = std::ptr::null_mut();
+        let code = unsafe { compile(source.as_ptr().cast(), source.len(), &mut module, &mut err) };
+        assert_eq!(code, TT_OK, "compile {i}: {}", take_error(&free, err));
+        modules.push(module);
+    }
+
+    // Three pages is the widest extent either phase uses (3 x 1); the poison is
+    // what a page the launch never wrote reads back as.
+    let widest = 3 * 4096;
+    let mut input = 0u64;
+    assert_eq!(
+        unsafe { alloc(widest, 4096, &mut input, &mut err) },
+        TT_OK,
+        "input: {}",
+        take_error(&free, err)
+    );
+    let host: Vec<u8> = (0..3 * 1024)
+        .flat_map(|i| (i as f32 * 0.25).to_le_bytes())
+        .collect();
+    assert_eq!(
+        unsafe { h2d(input, host.as_ptr(), host.len(), &mut err) },
+        TT_OK,
+        "upload: {}",
+        take_error(&free, err)
+    );
+    let poison = vec![0xffu8; widest];
+    let mut outputs: Vec<u64> = Vec::new();
+    for i in 0..4 {
+        let mut output = 0u64;
+        assert_eq!(
+            unsafe { alloc(widest, 4096, &mut output, &mut err) },
+            TT_OK,
+            "output {i}: {}",
+            take_error(&free, err)
+        );
+        assert_eq!(
+            unsafe { h2d(output, poison.as_ptr(), poison.len(), &mut err) },
+            TT_OK,
+            "poison {i}: {}",
+            take_error(&free, err)
+        );
+        outputs.push(output);
+    }
+
+    // Positive: A and B on the same extent, enqueued back to back. A installs,
+    // B is cached; a full installation here would refuse with the A slot still
+    // unacknowledged, so the successful enqueue is the path proof.
+    let plan = [(0usize, 2u64, 1u64, outputs[0]), (1, 2, 1, outputs[1])];
+    let mut events: Vec<*mut c_void> = Vec::new();
+    for (which, nx, ny, output) in plan {
+        let params = [nx, ny, input, output];
+        let mut event: *mut c_void = std::ptr::null_mut();
+        let code = unsafe {
+            enqueue(
+                queue,
+                modules[which],
+                params.as_ptr(),
+                params.len(),
+                std::ptr::null(),
+                0,
+                &mut event,
+                &mut err,
+            )
+        };
+        assert_eq!(
+            code,
+            TT_OK,
+            "enqueue {which} on {nx}x{ny} ahead of the first: {}",
+            take_error(&free, err)
+        );
+        events.push(event);
+    }
+    assert_eq!(
+        unsafe { finish(queue, &mut err) },
+        TT_OK,
+        "cached switch ttFinish: {}",
+        take_error(&free, err)
+    );
+    for (which, nx, ny, output) in plan {
+        let bytes = (nx * ny * 4096) as usize;
+        let mut back = vec![0u8; bytes];
+        assert_eq!(
+            unsafe { d2h(back.as_mut_ptr(), output, back.len(), &mut err) },
+            TT_OK,
+            "download {which}: {}",
+            take_error(&free, err)
+        );
+        for (page, chunk) in back.chunks_exact(4096).enumerate() {
+            for (datum, word) in chunk.chunks_exact(4).enumerate() {
+                let got = f32::from_le_bytes(word.try_into().unwrap());
+                assert_eq!(
+                    got, constants[which],
+                    "module {which} on {nx}x{ny}, page {page}, datum {datum}: another module's program ran on this tile"
+                );
+            }
+        }
+    }
+
+    // Negative control: the same pair with a different extent. A's 3x1 cannot
+    // reuse the 2x1 ring and takes the full path; the finish between the two is
+    // that path's rule, not this switch's.
+    let control = [(0usize, 3u64, 1u64, outputs[2]), (1, 2, 1, outputs[3])];
+    for (which, nx, ny, output) in control {
+        let params = [nx, ny, input, output];
+        let mut event: *mut c_void = std::ptr::null_mut();
+        let code = unsafe {
+            enqueue(
+                queue,
+                modules[which],
+                params.as_ptr(),
+                params.len(),
+                std::ptr::null(),
+                0,
+                &mut event,
+                &mut err,
+            )
+        };
+        assert_eq!(
+            code,
+            TT_OK,
+            "control enqueue {which} on {nx}x{ny}: {}",
+            take_error(&free, err)
+        );
+        assert_eq!(
+            unsafe { finish(queue, &mut err) },
+            TT_OK,
+            "control ttFinish for module {which} on {nx}x{ny}: {}",
+            take_error(&free, err)
+        );
+        events.push(event);
+        let bytes = (nx * ny * 4096) as usize;
+        let mut back = vec![0u8; bytes];
+        assert_eq!(
+            unsafe { d2h(back.as_mut_ptr(), output, back.len(), &mut err) },
+            TT_OK,
+            "control download {which}: {}",
+            take_error(&free, err)
+        );
+        for (page, chunk) in back.chunks_exact(4096).enumerate() {
+            for (datum, word) in chunk.chunks_exact(4).enumerate() {
+                let got = f32::from_le_bytes(word.try_into().unwrap());
+                assert_eq!(
+                    got, constants[which],
+                    "control module {which} on {nx}x{ny}, page {page}, datum {datum}: the full path did not run this module"
+                );
+            }
+        }
+    }
+
+    for event in events {
+        unsafe { release_event(event) };
+    }
+    unsafe { release_queue(queue) };
+    for module in modules {
+        assert_eq!(unsafe { unload(module, &mut err) }, TT_OK, "unload");
+    }
+}
+
+/// [`a_repeat_launch_carries_a_wide_argument_block_on_two_tiles`]'s program: a
+/// `2x1` grid, seven tensor parameters (134 argument words), one page a site.
+const WIDE_ARGUMENTS: &str = "\
+%nx = param i32 0
+%ny = param i32 0
+%pa = param f32 2048
+%pb = param f32 2048
+%pc = param f32 2048
+%pd = param f32 2048
+%pe = param f32 2048
+%pf = param f32 2048
+%out = param f32 2048
+%bx = buffer f32 32,32
+%x = grid.x
+%y = grid.y
+%idx = add %x %y
+copy 32,32 %bx [0] = %pa [%idx]
+copy 32,32 %out [%idx] = %bx [0]
+grid %nx,%ny
+";
+
+/// The smallest launch that needs the widened dispatcher scratch: seven tensor
+/// parameters plus the two grid extents, `ARG_HEAD 8 + 2 x 2 + 7 x
+/// INTERLEAVED_WORDS 18` = **138 words** (552 B), one page a site on a `2x1`
+/// grid. That is well past the old 64-word scratch, so before the raise this
+/// module took the host-started path; now it installs a `24 x 1120`-byte ring
+/// and the second launch is the cached repeat, which is what makes the fan-out
+/// carry a 552-byte array and an 1120-byte slot. Two launches, both checked:
+/// the install's and the repeat's.
+#[test]
+fn a_repeat_launch_carries_a_wide_argument_block_on_two_tiles() {
+    let count = 2048;
+    let host: Vec<f32> = (0..count).map(|i| i as f32 * 0.5).collect();
+    let bytes: Vec<u8> = host.iter().flat_map(|v| v.to_le_bytes()).collect();
+    // Six inputs plus the output: the seven tensor parameters that size the
+    // block. Only `%pa` is read and only `%out` is written; the other five
+    // exist for the block's width, which is what this gate measures.
+    let inputs: [&[u8]; 6] = [&bytes; 6];
+    let out = run_kernel_launches(WIDE_ARGUMENTS, &[2, 1], &inputs, &[], count * 4, 2).0;
+    let got: Vec<f32> = out
+        .chunks_exact(4)
+        .map(|c| f32::from_le_bytes(c.try_into().unwrap()))
+        .collect();
+    assert_eq!(got, host, "both launches copied both tiles");
 }

@@ -486,8 +486,12 @@ const DESC_RESIDENT_LO: u32 = 23;
 /// (`firmware/src/dispatch.rs`, `RING_SLOT`), and word 15 is the atomic's
 /// return word; both are inside this block but not staged by the host.
 const DESC_FIELDS: u32 = 24;
-/// Words an argument block may hold for the dispatcher path.
-const DESC_SCRATCH_CAPACITY: u32 = 64;
+/// Words an argument block may hold for the dispatcher path: the fan-out's
+/// scratch region in B's dump block (`firmware/src/dispatch.rs`,
+/// `SCRATCH_AT`..`DONE_AT`). Must equal `device::RING_MAX_ARGS_WORDS` and the
+/// firmware's `SCRATCH_CAPACITY`: the first decides the compiled block's ring
+/// layout, this one the launch's path, and the firmware's bound the copy.
+const DESC_SCRATCH_CAPACITY: u32 = crate::device::RING_MAX_ARGS_WORDS;
 
 /// The live CB interface table's bytes ([`crate::riscv::cb`]).
 const IFACE_TABLE_BYTES: u32 = crate::riscv::cb::COUNT * crate::riscv::cb::STRIDE;
@@ -1015,6 +1019,25 @@ fn run_begin(
     params: &[u64],
     grid: [u32; 2],
 ) -> Result<Pending, ttStatus> {
+    // Which programs this target can run: the card writes the unpacker's
+    // tile-descriptor program tail, which `ttsim` refuses, so the compiler
+    // emitted both sets and the launch picks one (`Module::silicon_cores`).
+    let cores = if device.is_simulated() {
+        &module.cores
+    } else {
+        &module.silicon_cores
+    };
+    let compute = cores.iter().any(|words| !words.is_empty());
+    // The programs live in DRAM, written once per module (`program_cache`).
+    // The descriptor below names the record; the dispatcher's B core moves the
+    // programs into its own L1 the first time it sees this id. The host never
+    // writes a program word into a tile again.
+    //
+    // The record is a host write to DRAM that a device core reads, so it is
+    // written *before* the barrier below, not after it: the barrier is the only
+    // thing that makes the host's posted writes visible to the NoC, and the
+    // launch this function starts reads the record on its first generation.
+    let record = device.program_record(module, cores)?;
     // The host's writes to DRAM are posted, so a launch that reads them must
     // flush first: tt-metal inserts its DRAM barrier before launching a kernel,
     // "to ensure metadata and data to compute on are committed" and because
@@ -1065,20 +1088,6 @@ fn run_begin(
             tiles.push(((x, y), device.tile_at(x, y)?));
         }
     }
-    // Which programs this target can run: the card writes the unpacker's
-    // tile-descriptor tail, which `ttsim` refuses, so the compiler emitted both
-    // sets and the launch picks one (`Module::silicon_cores`).
-    let cores = if device.is_simulated() {
-        &module.cores
-    } else {
-        &module.silicon_cores
-    };
-    let compute = cores.iter().any(|words| !words.is_empty());
-    // The programs live in DRAM, written once per module (`program_cache`).
-    // The descriptor below names the record; the dispatcher's B core moves the
-    // programs into its own L1 the first time it sees this id. The host never
-    // writes a program word into a tile again.
-    let record = device.program_record(module, cores)?;
     // Which processors the launch starts. Only RISCV B reads it: it starts the
     // reader's and the writer's cores and the three Tensors threads itself.
     let mut enables = 0u32;
@@ -1294,6 +1303,21 @@ fn run_begin(
         // starts, so it lands before the executor is released.
         let mask = device.dram_mask();
         device.stage_words(tt_isa::arch::blackhole::dm::USABLE, &[mask])?;
+        // The two words a booting B reads before the host can stage anything
+        // else: its launch generation and the descriptor's `RING_BASE`. L1 still
+        // holds the previous process's words, and a stale non-zero generation is
+        // a launch B replays, while a stale `RING_BASE` makes a ring that has not
+        // been staged look installed. Both are cleared before the executor is
+        // released (`start_executors` clears the whole launch message again,
+        // after `RUNNING`); the real descriptor is staged below, with the ring's
+        // own words written first.
+        let boot_mb = mailbox::launch::Mailbox::b();
+        device.write32(boot_mb.generation(), 0)?;
+        device.write32(descriptor_at(DESC_RING_BASE), 0)?;
+        // Both stores are posted, and B is released by `start_executors` below:
+        // the barrier is what makes the clear the word B reads, not a store still
+        // on its way to the tile.
+        device.l1_barrier()?;
         if compute {
             device.release_tensix_backend()?;
         }
@@ -1314,15 +1338,26 @@ fn run_begin(
         device.stage_words(u64::from(writer_at), &writer_args)?;
         let iface = device.read32(u64::from(reader_at) + 8)?;
         device.note_iface(iface);
-        // The semaphore setup is loaded from the module's DRAM record with the
-        // other programs; the descriptor names its slot, and B runs it on T0
-        // before it starts the roles, as BRISC initialises the semaphores
-        // before it releases the TRISCs. It runs on every launch, not once per
-        // tile: a launch does not necessarily leave every semaphore at the
-        // value the setup wrote, and re-initialising is what puts the next
-        // launch's pacing back (skipping it measured a kernel ~20% slower, as
-        // well as relying on an end state no code guarantees).
-
+        // The ring's own words before the descriptor that turns the ring on: a
+        // resident B (and a B that boots while a re-install is still staging)
+        // reads `RING_BASE` and the slots together, and a stale program word in
+        // a generation slot is a launch it will take. So the generation and done
+        // words are cleared, then slot 0's record tag is written, and only then
+        // the descriptor whose `RING_BASE` makes the ring visible.
+        if dispatchable {
+            for slot in 0..ring.depth {
+                device.write32(u64::from(ring_generation_at(ring, slot)), 0)?;
+                device.write32(u64::from(ring_done_at(ring, slot)), 0)?;
+            }
+            device.stage_words(
+                u64::from(ring_tag_hi_at(ring, 0)),
+                &[record.endpoint, record.offset as u32],
+            )?;
+            // The descriptor below turns the ring on. A host store is posted, so
+            // without this barrier B could see `RING_BASE` while the generation
+            // words it just cleared are still the previous process's.
+            device.l1_barrier()?;
+        }
         // The descriptor: the tiles this one fans out to, the width of the
         // argument blocks, the setup program, and the address of the pristine
         // CB interface table. It lives in B's dump block, which its executor
@@ -1353,7 +1388,6 @@ fn run_begin(
         desc[DESC_IFACE_WORDS as usize] = interface.len() as u32;
         desc[DESC_IFACE_ADDR as usize] = iface_pristine(module);
         if dispatchable {
-            desc[DESC_RING_BASE as usize] = ring.base;
             desc[DESC_RING_DEPTH as usize] = ring.depth;
             desc[DESC_RING_STRIDE as usize] = ring.stride;
             desc[DESC_RING_WRITER_OFFSET as usize] = writer_offset(args_words as u32);
@@ -1378,20 +1412,28 @@ fn run_begin(
         desc[DESC_RESIDENT_HI as usize] = 0;
         desc[DESC_RESIDENT_LO as usize] = 0;
         device.stage_words(descriptor_at(0), &desc)?;
-        // Every slot's generation and done words start at zero: L1 contents are
-        // undefined before the host writes them, and a slot that holds garbage
-        // looks like a queued launch to this tile's idle loop. Slot 0 also gets
-        // this module's record tag in its two free words.
+        // The ring is enabled by its own store, after the block and the ring's
+        // own words are committed. B's idle loop reads `RING_BASE` and only then
+        // `RING_DEPTH`/`RING_STRIDE`, and a 96-byte block write may be observed
+        // half-landed; the depth and stride a stale L1 holds there are the
+        // previous process's, which would make B scan words that are not slots.
+        // One 4-byte store turns the ring on, and everything it turns on is this
+        // installation's.
         if dispatchable {
-            for slot in 0..ring.depth {
-                device.write32(u64::from(ring_generation_at(ring, slot)), 0)?;
-                device.write32(u64::from(ring_done_at(ring, slot)), 0)?;
-            }
-            device.stage_words(
-                u64::from(ring_tag_hi_at(ring, 0)),
-                &[record.endpoint, record.offset as u32],
-            )?;
+            device.l1_barrier()?;
+            device.write32(descriptor_at(DESC_RING_BASE), ring.base)?;
+            // The staged-word cache still says word 11 is the block's zero.
+            device.forget_staged(descriptor_at(DESC_RING_BASE), 4);
         }
+        // The semaphore setup is loaded from the module's DRAM record with the
+        // other programs; the descriptor names its slot, and B runs it on T0
+        // before it starts the roles, as BRISC initialises the semaphores
+        // before it releases the TRISCs. It runs on every launch, not once per
+        // tile: a launch does not necessarily leave every semaphore at the
+        // value the setup wrote, and re-initialising is what puts the next
+        // launch's pacing back (skipping it measured a kernel ~20% slower, as
+        // well as relying on an end state no code guarantees).
+
         // The pristine interface table is not staged either: it is part of the
         // module's DRAM record, and the dispatcher writes it beside the
         // programs (`firmware/src/dispatch.rs`, `load_module`).

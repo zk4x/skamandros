@@ -2842,17 +2842,11 @@ impl Device {
                 return Ok(());
             }
             if self.read32(mb.status())? == status::PANICKED {
-                if debug {
-                    eprintln!(
-                        "libskamandros: tile ({}, {}) panicked with code {}",
-                        self.tile.x(),
-                        self.tile.y(),
-                        self.read32(mb.panic_code())?
-                    );
-                }
-                let status = ttStatus::TT_ERROR_PROGRAM_REFUSED;
-                eprintln!("libskamandros: {status}: tile ({}, {}) wrote PANICKED while the launch waited for generation {generation}", self.tile.x(), self.tile.y());
-                return Err(status);
+                let code = self.read32(mb.panic_code())?;
+                let refused = ttStatus::TT_ERROR_PROGRAM_REFUSED;
+                eprintln!("libskamandros: {refused}: tile ({}, {}) wrote PANICKED while the launch waited for generation {generation}, with panic code {code}", self.tile.x(), self.tile.y());
+                self.report_panic(mb);
+                return Err(refused);
             }
             let expired = if self.link.is_simulated() {
                 waited >= BUDGET
@@ -2988,6 +2982,237 @@ impl Device {
             }
             self.clock(CYCLES_PER_POLL);
             waited += u64::from(CYCLES_PER_POLL);
+        }
+    }
+
+    /// On a panic, print what the dispatcher decided with: the record words its
+    /// descriptor carries and the first words of the DRAM record they name, so
+    /// a card-only failure says whether the record is where the descriptor says
+    /// and what the record holds. A diagnostic only: every read that fails is
+    /// reported and ends the dump.
+    fn report_panic(&mut self, mb: mailbox::launch::Mailbox) {
+        self.report_mailboxes("the panicking tile's mailboxes");
+        // Words 11..23 of B's descriptor, by their `DESC_*` number
+        // (`src/runtime.rs`; the firmware has the same in
+        // `firmware/src/dispatch.rs`). The slice starts at 11, so word `k` is
+        // `words[k - 11]`: words 15 and 16 are the fan-out's return word and the
+        // ring slot, not record fields.
+        let mut words = [0u32; 13];
+        for (k, word) in (11u32..24).zip(words.iter_mut()) {
+            match self.read32(mb.dump_offset(
+                k / mailbox::DUMP_ROW_WORDS,
+                k % mailbox::DUMP_ROW_WORDS,
+            )) {
+                Ok(value) => *word = value,
+                Err(status) => {
+                    eprintln!(
+                        "libskamandros: the dispatcher's descriptor could not be read: {status}"
+                    );
+                    return;
+                }
+            }
+        }
+        let w = |k: u32| words[(k - 11) as usize];
+        eprintln!(
+            "libskamandros: tile ({}, {}) B descriptor: ring base {:#x} depth {} stride {} writer offset {:#x}",
+            self.tile.x(),
+            self.tile.y(),
+            w(11),
+            w(12),
+            w(13),
+            w(14),
+        );
+        eprintln!(
+            "libskamandros: tile ({}, {}) B descriptor: ret {:#x} ring slot {} module id {} record hi {:#010x} lo {:#010x} resident {} resident hi {:#010x} lo {:#010x} program base {:#x}",
+            self.tile.x(),
+            self.tile.y(),
+            w(15),
+            w(16),
+            w(17),
+            w(18),
+            w(19),
+            w(20),
+            w(22),
+            w(23),
+            w(21),
+        );
+        // The block's tail: the completion counter (248) and, when a DMEM read
+        // was refused, its four numbers (`firmware/src/dispatch.rs`, `READ_AT`
+        // .. `READ_DONE`). `check_copy` refuses on congruence, length or an
+        // address past MMIO, so these are the whole diagnosis.
+        let mut tail = [0u32; 5];
+        for (k, word) in (248u32..253).zip(tail.iter_mut()) {
+            match self.read32(mb.dump_offset(
+                k / mailbox::DUMP_ROW_WORDS,
+                k % mailbox::DUMP_ROW_WORDS,
+            )) {
+                Ok(value) => *word = value,
+                Err(_) => break,
+            }
+        }
+        eprintln!(
+            "libskamandros: tile ({}, {}) B block 248..252: done {} refused read at {:#x} to {:#x} len {} offset {}",
+            self.tile.x(),
+            self.tile.y(),
+            tail[0],
+            tail[1],
+            tail[2],
+            tail[3],
+            tail[4],
+        );
+        // The header `load_module` reads: from the tile's L1 at the program
+        // base, where the load puts it, and from DRAM at the record the
+        // descriptor names. Either the record did not arrive, or it did and one
+        // of the load's own checks refused it; the two reads tell those apart.
+        let program_base = w(21);
+        let mut l1 = [0u32; 8];
+        for (k, word) in l1.iter_mut().enumerate() {
+            match self.read32(u64::from(program_base) + 4 * k as u64) {
+                Ok(value) => *word = value,
+                Err(status) => {
+                    eprintln!(
+                        "libskamandros: the tile's header at program base {program_base:#x} could not be read: {status}"
+                    );
+                    return;
+                }
+            }
+        }
+        eprintln!(
+            "libskamandros: tile ({}, {}) L1 at program base {:#x}, first eight words: {l1:#010x?} (magic {:#010x}, version {})",
+            self.tile.x(),
+            self.tile.y(),
+            program_base,
+            crate::program_cache::MAGIC,
+            crate::program_cache::VERSION,
+        );
+        let (hi, lo) = (w(18), w(19));
+        if hi == 0 {
+            eprintln!("libskamandros: the dispatcher's descriptor names no DRAM record");
+            return;
+        }
+        let (x, y) = ((hi & 0x3F) as u8, ((hi >> 6) & 0x3F) as u8);
+        let channel_bytes = match self.dram_channel_bytes() {
+            Ok(bytes) => bytes,
+            Err(status) => {
+                eprintln!("libskamandros: the record's channel size could not be read: {status}");
+                return;
+            }
+        };
+        for channel in self.dram_channels() {
+            let at = match self.dram_endpoint(channel) {
+                Ok(at) => at,
+                Err(status) => {
+                    eprintln!(
+                        "libskamandros: channel {channel}'s endpoint could not be read: {status}"
+                    );
+                    return;
+                }
+            };
+            if at.x() != x || at.y() != y {
+                continue;
+            }
+            let address = u64::from(channel) * channel_bytes + u64::from(lo);
+            // The header (`program_cache::HEADER_WORDS`, the firmware's `H_*`):
+            // sixty words carry the record, the six program offsets/lengths/L1
+            // offsets and the interface table's address and length.
+            let mut raw = [0u8; 4 * 60];
+            match self.dram_read(address, &mut raw) {
+                Ok(()) => {
+                    let header: Vec<u32> = raw
+                        .chunks_exact(4)
+                        .map(|w| u32::from_le_bytes(w.try_into().expect("four bytes")))
+                        .collect();
+                    eprintln!(
+                        "libskamandros: record {address:#x} (channel {channel}): magic {:#010x} version {} id {} enables {:#x} flags {:#x} bytes {} args words {} ring writer {} iface {:#x} ({} words) setup {:#x} ({} words); expected magic {:#010x} and version {}",
+                        header[0],
+                        header[1],
+                        header[2],
+                        header[3],
+                        header[4],
+                        header[19],
+                        header[10],
+                        header[9],
+                        header[11],
+                        header[12],
+                        header[13],
+                        header[14],
+                        crate::program_cache::MAGIC,
+                        crate::program_cache::VERSION,
+                    );
+                    for i in 0..6u32 {
+                        let offset = header[(20 + i) as usize];
+                        let count = header[(26 + i) as usize];
+                        let l1_at = header[(32 + i) as usize];
+                        let destination = program_base.wrapping_add(l1_at);
+                        let bytes = 4 * u64::from(count);
+                        eprintln!(
+                            "libskamandros:   program {i}: {count} words at +{l1_at:#x} (record +{offset:#x}) -> {destination:#x}..{:#x}, fits {}",
+                            u64::from(destination) + bytes,
+                            tt_isa::arch::blackhole::l1::program_fits(
+                                u64::from(destination),
+                                bytes
+                            ),
+                        );
+                    }
+                    let iface = header[11];
+                    let iface_bytes = 4 * u64::from(header[12]);
+                    eprintln!(
+                        "libskamandros:   interface: {iface:#x}..{:#x}, fits {}",
+                        u64::from(iface) + iface_bytes,
+                        tt_isa::arch::blackhole::l1::program_fits(
+                            u64::from(iface),
+                            iface_bytes
+                        ),
+                    );
+                }
+                Err(status) => eprintln!(
+                    "libskamandros: the record at {address:#x} (channel {channel}) could not be read back: {status}"
+                ),
+            }
+            return;
+        }
+        eprintln!(
+            "libskamandros: no DRAM channel answers at endpoint ({x}, {y}), which the record names"
+        );
+    }
+
+    /// The five launch mailboxes' status and panic code, for a panic report.
+    fn report_mailboxes(&mut self, why: &str) {
+        for (name, other) in [
+            ("B", mailbox::launch::Mailbox::b()),
+            ("NC", mailbox::launch::Mailbox::nc()),
+            ("T0", mailbox::launch::Mailbox::of(0)),
+            ("T1", mailbox::launch::Mailbox::of(1)),
+            ("T2", mailbox::launch::Mailbox::of(2)),
+        ] {
+            let status = self.read32(other.status());
+            let code = self.read32(other.panic_code());
+            match (status, code) {
+                (Ok(status), Ok(code)) => eprintln!(
+                    "libskamandros: {why}: {name} status {status:#010x} panic code {code}"
+                ),
+                (status, code) => eprintln!(
+                    "libskamandros: {why}: {name} status {status:?} panic code {code:?}"
+                ),
+            }
+        }
+        // B's launch message: whether the launch it panicked in had a program,
+        // an argument base and an enable word at all. A panic inside
+        // `load_module` leaves the load's own message, not the role programs.
+        let b = mailbox::launch::Mailbox::b();
+        let message = (
+            self.read32(b.program_addr()),
+            self.read32(b.program_len()),
+            self.read32(b.args()),
+            self.read32(b.enables()),
+            self.read32(b.generation()),
+            self.read32(b.ack()),
+        );
+        match message {
+            (Ok(program), Ok(words), Ok(args), Ok(enables), Ok(generation), Ok(ack)) => eprintln!(
+                "libskamandros: {why}: B launch message program {program:#x} words {words} args {args:#x} enables {enables:#x} generation {generation} ack {ack}"
+            ),
+            _ => eprintln!("libskamandros: {why}: B's launch message could not be read"),
         }
     }
 
@@ -3701,9 +3926,17 @@ pub const PROGRAM_AREA: u64 = l1::KERNEL_CONFIG.base;
 pub const ARGS_BLOCK: u32 = 0x1000;
 
 /// Most words one argument array may hold on the dispatcher path: the fan-out
-/// patches a copy through a 64-word scratch region
-/// (`firmware/src/dispatch.rs`, `SCRATCH_CAPACITY`).
-pub const RING_MAX_ARGS_WORDS: u32 = 64;
+/// patches a copy through the scratch region at the end of B's dump block
+/// (`firmware/src/dispatch.rs`, `SCRATCH_AT`..`DONE_AT`). The dump block is
+/// sixteen rows of sixteen words (`mailbox::DUMP_MAX_ROWS` /
+/// `DUMP_ROW_WORDS`), words 0..23 are the descriptor, and the scratch starts
+/// at 24 and ends where the completion word must sit, so 224 words (896 B) is
+/// the block's own capacity: it carries up to 12 tensor parameters
+/// (`ARG_HEAD` 8 + 12 x `INTERLEAVED_WORDS` 18 = 224), which covers the
+/// model's widest launch, `delta` at 7 parameters (134 words, 536 B). A wider
+/// module (the 25-parameter `stitch`, 458 words) still does not fit; carrying
+/// it needs the scratch outside the mailbox block.
+pub const RING_MAX_ARGS_WORDS: u32 = 224;
 
 /// Slots in the device-wide command ring. It is one region at
 /// [`PROGRAM_AREA`] shared by every module. The ring's depth is the queue's
