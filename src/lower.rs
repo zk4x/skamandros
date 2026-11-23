@@ -9441,7 +9441,9 @@ fn drain_niu(m: &mut MachineKernel, core: Core) {
         Core::Reader => niu_drain(),
         // The writer's pages are released only once its DRAM writes have been
         // acknowledged, which is the write-completion counter: tt-metal's
-        // `noc_async_write_barrier`.
+        // `noc_async_write_barrier`. The poll reads `NOC_CMD_CTRL` back first
+        // (`encode`: `Counters.md:42-43`), or it can see the counter's stale
+        // zero and free the page while the NIU is still reading its L1 source.
         Core::Writer => MirOp::NiuPoll {
             reg: reg::T4,
             field: tt_isa::arch::blackhole::noc::niu::reqs_outstanding(crate::mover::TXN) as i32,

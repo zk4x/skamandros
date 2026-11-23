@@ -491,6 +491,15 @@ fn encode_mover(
             // pair, so neither is a macro op.
             MirOp::Sw { value, base, at } => out.rv(rv::sw(value, base, at)),
             MirOp::NiuPoll { reg, field } => {
+                // `Counters.md:42-43`: a counter read after `NOC_CMD_CTRL` must
+                // be ordered behind that write by reading `CMD_CTRL` back
+                // first. Without it the poll can see the counter's stale zero
+                // and return while the request is still reading its L1 source.
+                out.rv(rv::lw(
+                    reg,
+                    reg::T5,
+                    tt_isa::arch::blackhole::noc::niu::initiator::CMD_CTRL as i32,
+                ));
                 let top = out.len();
                 out.rv(rv::lw(reg, reg::T5, field));
                 let here = out.len();
@@ -501,6 +510,14 @@ fn encode_mover(
             // seeded from it when the program started, so the comparison holds
             // whatever a previous launch left behind.
             MirOp::NiuReadsFlushed { received, issued } => {
+                // `Counters.md:42-43`: after writing `NOC_CMD_CTRL`, read it
+                // back before the first counter read, or the counter read may
+                // be ordered before the issue and see a stale value.
+                out.rv(rv::lw(
+                    reg::T4,
+                    reg::T5,
+                    tt_isa::arch::blackhole::noc::niu::initiator::CMD_CTRL as i32,
+                ));
                 let top = out.len();
                 out.rv(rv::lw(reg::T4, reg::T5, received));
                 let here = out.len();
