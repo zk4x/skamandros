@@ -510,6 +510,20 @@ impl Kernel {
 
 /// Lower `k` to the five programs, for `target`, over `data_base`.
 fn lower_with(k: &Kernel, data_base: u32, target: Target) -> Result<MachineKernel, ttStatus> {
+    // A reader block whose pages the program walks in tensor order is one
+    // contiguous run per DRAM channel, so the block can be fetched as a
+    // channel's whole run in one request (tt-metal's `num_contiguous_pages`,
+    // `tensor_accessor.h:181-222`, read by `ShardPagesAddressIterator`). The
+    // block's cb layout becomes channel-major inside the block, and every
+    // consumer's page index is rewritten to match. Quasar keeps the page walk:
+    // its channel count is not Blackhole's eight.
+    let (rewritten, strips) = if target == Target::Blackhole {
+        strip_blocks(k)?
+    } else {
+        (None, Strips::default())
+    };
+    let k = rewritten.as_ref().unwrap_or(k);
+    let strips = &strips;
     let types = Types { k };
     let types = &types;
     let (plan, mut m, alloc) = prepare(k, data_base)?;
@@ -885,6 +899,20 @@ fn lower_with(k: &Kernel, data_base: u32, target: Target) -> Result<MachineKerne
                 shape: access,
                 span,
             } => {
+                if strips.tails.contains(&at) {
+                    continue;
+                }
+                if let Some(strip) = strips.heads.get(&at) {
+                    if mover != Some(Core::Reader) {
+                        eprintln!(
+                            "libskamandros: {}: stripped copy {at} is outside the reader segment, but the mover is {mover:?}",
+                            ttStatus::TT_ERROR_COLLECTIVE_PLACEMENT
+                        );
+                        return Err(ttStatus::TT_ERROR_COLLECTIVE_PLACEMENT);
+                    }
+                    strip_to(k, types, &plan, &param, &loops, &mut m, strip, access)?;
+                    continue;
+                }
                 if let Some(core) = mover {
                     copy_to(
                         k, types, &plan, &param, &loops, &mut m, core, dst, src, dst_offset,
@@ -6760,6 +6788,309 @@ fn cb_id(cb: Cb) -> Cb {
 /// One copy of a mover segment: the parameter-side byte offset evaluated into a
 /// RISC-V register, then the NoC request itself — one request, or one per lane
 /// when the index names a base per datum.
+/// One cb block the reader can fetch as channel runs instead of page by page.
+struct StripLayout {
+    /// Pages the block moves (`Op::Cb::block`).
+    pages: u32,
+    /// Pages of the block on each channel: `pages / banks`.
+    per_channel: u32,
+}
+
+/// The strips one program has: the cb layout, the copy that issues the reader's
+/// requests, and the page copies the head replaces.
+#[derive(Default)]
+struct Strips {
+    layouts: BTreeMap<OpId, StripLayout>,
+    /// The copy of page 0, which carries the block's first tensor page.
+    heads: BTreeMap<OpId, Strip>,
+    /// The copies of pages 1..pages, whose requests the head issues.
+    tails: BTreeSet<OpId>,
+}
+
+/// The head of one block: where the block starts and how far it runs.
+struct Strip {
+    cb: OpId,
+    src: OpId,
+    head: OpId,
+    first: OpId,
+    layout: StripLayout,
+}
+
+/// The channels a Blackhole has. Every chip this compiler launches on exposes
+/// all eight: [`crate::device::Dram::from_telemetry`] refuses a harvested part
+/// rather than renumbering it, and ttsim is `Dram::FULL`. A chip with fewer is
+/// outside the layout this pass writes.
+const STRIP_BANKS: u32 = crate::mover::MAX_BANKS as u32;
+
+/// Is every page of `pages` written by a reader `copy` naming `cb`, with the
+/// pages' tensor indices consecutive from page 0's? Only then is a channel's
+/// pages one contiguous DRAM run.
+///
+/// The checks are all refusals to guess: a copy with a span, a non-constant cb
+/// page, a page written twice or missing, a source index that is not the last
+/// page plus one, or a consumer whose page is not a constant inside the block
+/// all leave the block to the page-by-page path.
+fn strip_run(k: &Kernel, cb: OpId, pages: u32) -> Option<Strip> {
+    let mut writes: BTreeMap<u32, (OpId, OpId)> = BTreeMap::new();
+    let mut src: Option<OpId> = None;
+    for (at, op) in k.ops() {
+        match *op {
+            Op::Copy {
+                dst,
+                src: parameter,
+                dst_offset,
+                src_offset,
+                shape,
+                span,
+                ..
+            } if dst == cb && matches!(*k.at(parameter), Op::Param { .. }) => {
+                if !span.is_whole() || !matches!(access_shape(shape), Ok(RegShape::Tile)) {
+                    return None;
+                }
+                let Some(page) = k.const_i32(dst_offset) else {
+                    return None;
+                };
+                let page = u32::try_from(page).ok()?;
+                if page >= pages || writes.insert(page, (at, src_offset)).is_some() {
+                    return None;
+                }
+                if src.is_some_and(|s| s != parameter) {
+                    return None;
+                }
+                src = Some(parameter);
+            }
+            // Any other producer of the block (a packer `store`, a fan-out, a
+            // fill) is not a run this pass can name.
+            Op::Store { buffer, .. } | Op::FillCb { cb: buffer, .. } if buffer == cb => {
+                return None;
+            }
+            Op::Expand { src: buffer, .. } if buffer == cb => return None,
+            // The consumers must name constant pages inside the block; a
+            // loop-value page cannot be rewritten to the channel-major slot.
+            Op::Load { buffer, offset, .. } | Op::Store { buffer, offset, .. } if buffer == cb => {
+                let page = u32::try_from(k.const_i32(offset)?).ok()?;
+                if page >= pages {
+                    return None;
+                }
+            }
+            Op::Copy {
+                src: buffer,
+                src_offset,
+                ..
+            } if buffer == cb => {
+                let page = u32::try_from(k.const_i32(src_offset)?).ok()?;
+                if page >= pages {
+                    return None;
+                }
+            }
+            _ => {}
+        }
+    }
+    if writes.len() != pages as usize {
+        return None;
+    }
+    let (head, first) = *writes.get(&0)?;
+    let src = *src.as_ref()?;
+    // Page `p`'s tensor page is page 0's plus `p`: a constant run, or the
+    // `add %prev %one` chain the block walk writes.
+    let mut previous = first;
+    for page in 1..pages {
+        let (_, current) = *writes.get(&page)?;
+        let folded = match (k.const_i32(first), k.const_i32(current)) {
+            (Some(first), Some(current)) => current == first + page as i32,
+            _ => false,
+        };
+        let chained = matches!(
+            *k.at(current),
+            Op::Binary {
+                op: BOp::Add,
+                a,
+                b,
+            } if a == previous && k.const_i32(b) == Some(1)
+        );
+        if !folded && !chained {
+            return None;
+        }
+        previous = current;
+    }
+    Some(Strip {
+        cb,
+        src,
+        head,
+        first,
+        layout: StripLayout {
+            pages,
+            per_channel: pages / STRIP_BANKS,
+        },
+    })
+}
+
+/// The cb page a tensor page of a stripped block lands on: the block is laid
+/// out channel-major, `(p % banks) * k + p / banks`, so the channel's run is
+/// contiguous from its first page and one request covers it. The mapping is
+/// relative to the block, so it does not depend on the block's first tensor
+/// page (any eight consecutive pages cover every channel once).
+fn strip_slot(layout: &StripLayout, page: u32) -> u32 {
+    (page % STRIP_BANKS) * layout.per_channel + page / STRIP_BANKS
+}
+
+/// A tensor parameter's page count, from the element count the program declares
+/// and the tile page the host allocates it in (`ttMemAlloc`'s page, one tile of
+/// the parameter's dtype).
+fn param_pages(k: &Kernel, param: OpId) -> Option<u32> {
+    let Op::Param { shape, .. } = *k.at(param) else {
+        return None;
+    };
+    let dims = k.shape(shape).ok()?;
+    let elements: u64 = dims.iter().map(|&dim| u64::from(dim)).product();
+    u32::try_from(elements.div_ceil(u64::from(TILE_DATUMS))).ok()
+}
+
+/// Detect the blocks this pass can strip, and rewrite every consumer's page
+/// index to the channel-major slot. The rewritten constants are new ops before
+/// the access; the program's own offset expressions (the `add %prev %one`
+/// chain) are left to the reader head.
+fn strip_blocks(k: &Kernel) -> Result<(Option<Kernel>, Strips), ttStatus> {
+    let mut strips = Strips::default();
+    let mut detected: Vec<Strip> = Vec::new();
+    for (cb, op) in k.ops() {
+        let Op::Cb {
+            dtype,
+            page,
+            block: Some(pages),
+            ..
+        } = *op
+        else {
+            continue;
+        };
+        if !matches!(unit_of(page, dtype), Ok((RegShape::Tile, _, _))) {
+            continue;
+        }
+        // One page a channel is the existing page walk: there is nothing to
+        // coalesce and the remap is the identity. Two or more is a long request.
+        if pages < 2 * STRIP_BANKS || pages % STRIP_BANKS != 0 {
+            continue;
+        }
+        let Some(strip) = strip_run(k, cb, pages) else {
+            continue;
+        };
+        // A run that would read past its tensor is refused, not wrapped into
+        // whatever follows the tensor's last page in that channel. A runtime
+        // first page cannot be bounded here; a constant one can.
+        if let Some(first) = k.const_i32(strip.first) {
+            let first = u32::try_from(first).map_err(|_| ttStatus::TT_ERROR_NEGATIVE_INDEX)?;
+            let pages_of = param_pages(k, strip.src).ok_or_else(|| {
+                crate::status::internal_bug("lower: a stripped parameter has no constant extent")
+            })?;
+            let end = first
+                .checked_add(pages)
+                .ok_or(ttStatus::TT_ERROR_PARAM_OFFSET_OVERFLOW)?;
+            if end > pages_of {
+                eprintln!(
+                    "libskamandros: {}: stripped block of {pages} pages from tensor page {first} reads past the parameter's {pages_of} pages",
+                    ttStatus::TT_ERROR_PARAM_OFFSET_OVERFLOW
+                );
+                return Err(ttStatus::TT_ERROR_PARAM_OFFSET_OVERFLOW);
+            }
+        }
+        detected.push(strip);
+    }
+    if detected.is_empty() {
+        return Ok((None, strips));
+    }
+    // Every consumer page, from the original page numbers.
+    let mut edits: Vec<(OpId, u32)> = Vec::new();
+    for strip in &detected {
+        strips.layouts.insert(
+            strip.cb,
+            StripLayout {
+                pages: strip.layout.pages,
+                per_channel: strip.layout.per_channel,
+            },
+        );
+        strips.heads.insert(
+            strip.head,
+            Strip {
+                cb: strip.cb,
+                src: strip.src,
+                head: strip.head,
+                first: strip.first,
+                layout: StripLayout {
+                    pages: strip.layout.pages,
+                    per_channel: strip.layout.per_channel,
+                },
+            },
+        );
+        for (at, op) in k.ops() {
+            let page = match *op {
+                Op::Load { buffer, offset, .. } | Op::Store { buffer, offset, .. }
+                    if buffer == strip.cb =>
+                {
+                    k.const_i32(offset)
+                }
+                Op::Copy {
+                    src: buffer,
+                    src_offset,
+                    ..
+                } if buffer == strip.cb => k.const_i32(src_offset),
+                _ => None,
+            };
+            if let Some(page) = page {
+                let page = u32::try_from(page)
+                    .map_err(|_| crate::status::internal_bug("lower: a negative cb page"))?;
+                if page < strip.layout.pages {
+                    let slot = strip_slot(&strip.layout, page);
+                    if slot != page {
+                        edits.push((at, slot));
+                    }
+                }
+            }
+        }
+    }
+    let mut rewritten = k.clone();
+    for (at, slot) in edits {
+        let id = rewritten.insert_before(
+            at,
+            Op::Const {
+                dtype: DType::I32,
+                bits: slot,
+            },
+        );
+        match &mut rewritten.ops[at].op {
+            Op::Load { offset, .. } => *offset = id,
+            Op::Store { offset, .. } => *offset = id,
+            Op::Copy { src_offset, .. } => *src_offset = id,
+            _ => {
+                return Err(crate::status::internal_bug(
+                    "lower: a cb page remap landed on an op without that page",
+                ));
+            }
+        }
+    }
+    // The page copies the head replaces: every reader copy of the block except
+    // the one for page 0.
+    for (at, op) in k.ops() {
+        let Op::Copy {
+            dst,
+            dst_offset,
+            span,
+            ..
+        } = *op
+        else {
+            continue;
+        };
+        if !strips.layouts.contains_key(&dst) || !span.is_whole() {
+            continue;
+        }
+        if let Some(page) = k.const_i32(dst_offset)
+            && page > 0
+        {
+            strips.tails.insert(at);
+        }
+    }
+    Ok((Some(rewritten), strips))
+}
+
 #[allow(clippy::too_many_arguments)]
 fn copy_to(
     k: &Kernel,
@@ -7068,6 +7399,124 @@ fn copy_to(
 /// only — a copy has no site block to spill into, and a span names at most two
 /// bounds — and gives every register back except the one it returns.
 #[allow(clippy::too_many_arguments)]
+/// One stripped block as the reader's program: one request per channel, of the
+/// channel's whole run, into the block's channel-major pages.
+///
+/// The requests are tt-metal's contiguous run (`num_contiguous_pages`,
+/// `tensor_accessor.h:181-222`; `ShardPagesAddressIterator` steps a page by the
+/// aligned page size, `shard_pages_address_iterator.h:83-92`), not one request
+/// a page. The whole block is issued before the cb's single `push`, whose
+/// `readsflushed` is the one barrier (`noc_async_read_barrier`,
+/// `dataflow_api.h:1921-1934`). [`emit_request`] still resolves each run's
+/// first page through the launch's bank table, so the address arithmetic keeps
+/// tt-metal's `get_addr` shape: the page picks the channel and its stripe,
+/// then the page size scales the stripe (`dataflow_api_addrgen.h:289-303`).
+#[allow(clippy::too_many_arguments)]
+fn strip_to(
+    k: &Kernel,
+    types: &Types,
+    plan: &Plan,
+    param: &BTreeMap<OpId, u32>,
+    loops: &[OpId],
+    m: &mut MachineKernel,
+    strip: &Strip,
+    access: [Dim; 2],
+) -> Result<(), ttStatus> {
+    let cb = *plan
+        .cb
+        .get(&strip.cb)
+        .ok_or(ttStatus::TT_ERROR_BUFFER_NOT_PLACED)?;
+    let index = *param
+        .get(&strip.src)
+        .ok_or(ttStatus::TT_ERROR_COPY_ENDS)?;
+    let block = *plan
+        .arg_block
+        .get(index as usize)
+        .ok_or(ttStatus::TT_ERROR_COPY_ENDS)?;
+    let (dtype, page) = match *k.at(strip.cb) {
+        Op::Cb { dtype, page, .. } => (dtype, page),
+        _ => return Err(ttStatus::TT_ERROR_NOT_A_BUFFER),
+    };
+    let (_, _, page_bytes) = unit_of(page, dtype)?;
+    let bytes = (access[0] * access[1])
+        .checked_mul(dtype.bytes())
+        .ok_or(ttStatus::TT_ERROR_PARAM_OFFSET_OVERFLOW)?;
+    if bytes != page_bytes {
+        // A strip moves whole pages; a narrower access is not a long request.
+        return Err(crate::status::internal_bug(
+            "lower: a stripped block's copy is not one page",
+        ));
+    }
+    let mut ops = Vec::new();
+    let mut pool = Pool::new(&MOVER_POOL);
+    let target = m.target;
+    let first = pool.take()?;
+    scalar_with(
+        k,
+        types,
+        &mut ops,
+        param,
+        loops,
+        strip.first,
+        first,
+        &mut pool,
+        &MOVER_INDEX,
+        plan,
+        &m.cbs,
+    )?;
+    // The NIU takes at most `MAX_REQUEST_BYTES` per request, so a channel's run
+    // is split at whole pages: tt-metal's `async_write_multicast` splits its
+    // block the same way (`noc_async_write_multicast_impl`).
+    let max_pages = (tt_isa::arch::blackhole::noc::niu::MAX_REQUEST_BYTES / page_bytes).max(1);
+    let chunk = strip.layout.per_channel.min(max_pages);
+    let chunks = strip.layout.per_channel.div_ceil(chunk);
+    for channel in 0..STRIP_BANKS {
+        for part in 0..chunks {
+            let at = part * chunk;
+            let pages = (strip.layout.per_channel - at).min(chunk);
+            // The channel's pages are the tensor pages `first + channel` and
+            // every banks-th page after it; they are contiguous in DRAM, so one
+            // request of `pages` pages reads the run.
+            let value = pool.take()?;
+            let step = pool.take()?;
+            ops.push(MirOp::Li {
+                reg: step,
+                value: channel + at * STRIP_BANKS,
+            });
+            ops.push(MirOp::IArith {
+                op: IOp::Add,
+                d: value,
+                a: first,
+                b: step,
+            });
+            pool.give(step);
+            let slot = (channel * strip.layout.per_channel + at)
+                .checked_mul(page_bytes)
+                .ok_or(ttStatus::TT_ERROR_PARAM_OFFSET_OVERFLOW)?;
+            emit_request(
+                &mut ops,
+                &mut pool,
+                true,
+                cb,
+                block,
+                pages * page_bytes,
+                value,
+                Some(reg::ZERO),
+                None,
+                target,
+                Some(slot),
+                None,
+            )?;
+            pool.give(value);
+        }
+    }
+    pool.give(first);
+    for op in ops {
+        m.push(Core::Reader, op);
+    }
+    Ok(())
+}
+
 fn span_cond(
     k: &Kernel,
     types: &Types,

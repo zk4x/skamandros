@@ -116,6 +116,7 @@ const TT_OK: c_int = 0;
 const TT_ERROR_ARGUMENT: c_int = 1;
 const TT_ERROR_MODULE: c_int = 3;
 const TT_ERROR_VALUE_UNDEFINED: c_int = 14;
+const TT_ERROR_PARAM_OFFSET_OVERFLOW: c_int = 91;
 const TT_TODO_ACCESS_SHAPE: c_int = 174;
 const TT_TODO_PACK_F32_TO_BF16: c_int = 180;
 
@@ -10649,5 +10650,324 @@ copy 32,32 %out [0] = %bo [0]
         "unload: {}",
         take_error(&free, err)
     );
+}
+
+/// One site's weight stream. `block` is how many tiles one hand-off moves: one
+/// is the shape a `load` against a parameter produces today (a page a request,
+/// a publish a page), and eight is tt-metal's reader block
+/// (`reader_bmm_tile_layout.cpp:76-113`), written out the way
+/// [`gate_proj_blocked`] does.
+///
+/// Each site walks its own disjoint slice of `%w`, so the unique bytes are the
+/// whole tensor and no two sites read a page twice. The consumer is one tile
+/// add an iteration: what is timed is the read.
+fn weight_stream(block: u32) -> String {
+    let mut s = String::from(
+        "\
+%nx = param i32 0
+%ny = param i32 0
+%per = param i32 0
+%w = param bf16 1024
+%out = param f32 1024
+%ba = buffer bf16 32,32
+%bc = buffer f32 32,32
+%acc = acc f32 32,32
+%zero = const f32 0
+%x = grid.x
+%y = grid.y
+%yrow = mul %y %nx
+%site = add %yrow %x
+%base = mul %site %per
+store 32,32 %acc = %zero
+",
+    );
+    if block == 1 {
+        s.push_str(
+            "\
+%i = loop %per
+%idx = add %base %i
+copy 32,32 %ba [0] = %w [%idx]
+load 32,32 %v = %ba [0]
+matmul %acc %v %v
+endloop
+",
+        );
+    } else {
+        let pages = block;
+        s.push_str(&format!("%blk = buffer bf16 32,{}\n", 32 * pages));
+        s.push_str(&format!("%pages = const i32 {pages}\n"));
+        s.push_str("%nb = div %per %pages\n");
+        s.push_str("%j = loop %nb\n");
+        s.push_str("%i = mul %j %pages\n");
+        s.push_str("%idx = add %base %i\n");
+        s.push_str("%one = const i32 1\n");
+        let mut prev = "%idx".to_string();
+        let mut names = vec!["%idx".to_string()];
+        for k in 1..pages {
+            let name = format!("%idx{k}");
+            s.push_str(&format!("{name} = add {prev} %one\n"));
+            names.push(name.clone());
+            prev = name;
+        }
+        for (k, name) in names.iter().enumerate() {
+            s.push_str(&format!("copy 32,32 %blk [{k}] = %w [{name}]\n"));
+        }
+        for k in 0..pages {
+            s.push_str(&format!("load 32,32 %v{k} = %blk [{k}]\n"));
+            s.push_str(&format!("matmul %acc %v{k} %v{k}\n"));
+        }
+        s.push_str("endloop\n");
+    }
+    s.push_str("store 32,32 %bc [0] = %acc\n");
+    s.push_str("copy 32,32 %out [%site] = %bc [0]\ngrid %nx,%ny\n");
+    s
+}
+
+/// The same stream over the grid the launch names: `nx * ny` sites, each with
+/// its own `per`-tile slice of the one weight tensor.
+fn weight_stream_sites(block: u32, nx: u64, ny: u64, per: u64) -> (String, Vec<u64>, usize) {
+    let program = weight_stream(block)
+        .replace(
+            "%w = param bf16 1024",
+            &format!("%w = param bf16 {}", nx * ny * per * 1024),
+        )
+        .replace(
+            "%out = param f32 1024",
+            &format!("%out = param f32 {}", nx * ny * 1024),
+        );
+    let scalars = vec![nx, ny, per];
+    let out = usize::try_from(nx * ny * 4096).unwrap();
+    (program, scalars, out)
+}
+
+/// One weight stream, `block` tiles a hand-off, over the sites the grid names.
+///
+/// The launch's fixed cost (firmware start, staging) is removed by measuring two
+/// lengths and taking the difference: `per` tiles a site and twice that, so the
+/// per-tile number is the slope. A simulator's fixed cost is seconds of model
+/// time, so without this the read is invisible.
+fn weight_stream_rate(block: u32, nx: u64, ny: u64, per: u64, launches: usize) {
+    let sites = nx * ny;
+    let run = |per: u64| -> (std::time::Duration, Vec<u8>) {
+        let (program, scalars, out_bytes) = weight_stream_sites(block, nx, ny, per);
+        // Every weight is 1.0 bf16, so each site's accumulator holds exactly
+        // the number of tiles it read: a page that read the wrong slice shows.
+        let bytes = 0x3F80u16
+            .to_le_bytes()
+            .iter()
+            .copied()
+            .cycle()
+            .take(usize::try_from(sites * per * 2048).unwrap())
+            .collect::<Vec<u8>>();
+        let (out, elapsed) =
+            run_kernel_launches(&program, &scalars, &[&bytes], &[], out_bytes, launches);
+        // Each tile is one 32x32x32 product of a 1.0 page against itself: a site
+        // that read its own slices holds 32 * `per`, one that read nothing the
+        // seeded zero.
+        let want = 32.0 * per as f32;
+        for (i, page) in out.chunks_exact(4096).enumerate() {
+            let got = f32::from_le_bytes(page[0..4].try_into().unwrap());
+            assert_eq!(got, want, "block {block} site {i}: read {got}, not {want}");
+        }
+        (elapsed, out)
+    };
+    let (short, _) = run(per);
+    let (long, _) = run(2 * per);
+    let short = short.as_secs_f64() / launches as f64;
+    let long = long.as_secs_f64() / launches as f64;
+    let per_tile = (long - short) / per as f64;
+    let ns = per_tile * 1e9;
+    let a_site = 2048.0 / per_tile / 1e6;
+    println!(
+        "block {block:>2} sites {sites:>3}: {ns:.1} ns a tile, {a_site:.3} MB/s a site, \
+         {:.3} MB/s aggregate, fixed {short:.3} s",
+        a_site * sites as f64,
+    );
+}
+
+/// The grids the rate test walks: `SKAM_RATE_GRID` as `nx,ny;nx,ny...`, and
+/// `SKAM_RATE_PER` the tiles a site reads, so one build can be run at any rung.
+fn rate_rungs() -> (Vec<(u64, u64)>, u64) {
+    let grid = std::env::var("SKAM_RATE_GRID")
+        .unwrap_or_else(|_| "1,1;8,1;8,5;10,8;12,10;14,10".to_string());
+    let rungs = grid
+        .split(';')
+        .map(|pair| {
+            let (x, y) = pair.split_once(',').expect("nx,ny");
+            (x.trim().parse().unwrap(), y.trim().parse().unwrap())
+        })
+        .collect();
+    let per = std::env::var("SKAM_RATE_PER")
+        .ok()
+        .and_then(|p| p.parse().ok())
+        .unwrap_or(320);
+    (rungs, per)
+}
+
+/// The per-site read rate, walked over `rate_rungs()`: the card's own DRAM
+/// channels and NoC set the slope, and ttsim has no channel model, no timing
+/// and synchronous reads, so the number it prints there is the model's, not the
+/// part's.
+///
+/// `TT_HARDWARE=1 cargo test --release --test e2e a_weight_stream_reads_at_the_cards_rate -- --exact --nocapture`
+#[test]
+#[ignore = "card only: the rate is the card's channels and NoC; see the doc comment for the command"]
+fn a_weight_stream_reads_at_the_cards_rate() {
+    let (rungs, per) = rate_rungs();
+    for (nx, ny) in rungs {
+        weight_stream_rate(1, nx, ny, per, 3);
+    }
+}
+
+/// The same rungs, eight tiles a hand-off: the block's pages are laid
+/// channel-major, which is the shape only a real channel run rewards.
+///
+/// `TT_HARDWARE=1 cargo test --release --test e2e a_blocked_weight_stream_reads_at_the_cards_rate -- --exact --nocapture`
+#[test]
+#[ignore = "card only: the rate is the card's channels and NoC; see the doc comment for the command"]
+fn a_blocked_weight_stream_reads_at_the_cards_rate() {
+    let (rungs, per) = rate_rungs();
+    for (nx, ny) in rungs {
+        weight_stream_rate(8, nx, ny, per, 3);
+    }
+}
+
+/// A reader block of two pages on each of the eight channels: one request per
+/// channel's run, and the block's pages laid channel-major in the cb.
+///
+/// The program names the pages in tensor order (`%cb [j] = %in [%pj]`, the
+/// `add %prev %one` walk of [`gate_proj_blocked`]), so the reader's per-channel
+/// runs are `%in [0], %in [8]`, `%in [1], %in [9]`, and so on. Every page holds
+/// a distinct value, and the writer copies the pages back out, so a request
+/// that read the wrong run or landed on the wrong slot shows as the wrong page.
+#[test]
+fn a_block_of_pages_is_read_in_channel_runs() {
+    const PROGRAM: &str = "\
+grid 1,1
+%in = param bf16 16384
+%out = param bf16 16384
+%cb = buffer bf16 32,512
+%one = const i32 1
+%p0 = const i32 0
+%p1 = add %p0 %one
+%p2 = add %p1 %one
+%p3 = add %p2 %one
+%p4 = add %p3 %one
+%p5 = add %p4 %one
+%p6 = add %p5 %one
+%p7 = add %p6 %one
+%p8 = add %p7 %one
+%p9 = add %p8 %one
+%p10 = add %p9 %one
+%p11 = add %p10 %one
+%p12 = add %p11 %one
+%p13 = add %p12 %one
+%p14 = add %p13 %one
+%p15 = add %p14 %one
+copy 32,32 %cb [0] = %in [%p0]
+copy 32,32 %cb [1] = %in [%p1]
+copy 32,32 %cb [2] = %in [%p2]
+copy 32,32 %cb [3] = %in [%p3]
+copy 32,32 %cb [4] = %in [%p4]
+copy 32,32 %cb [5] = %in [%p5]
+copy 32,32 %cb [6] = %in [%p6]
+copy 32,32 %cb [7] = %in [%p7]
+copy 32,32 %cb [8] = %in [%p8]
+copy 32,32 %cb [9] = %in [%p9]
+copy 32,32 %cb [10] = %in [%p10]
+copy 32,32 %cb [11] = %in [%p11]
+copy 32,32 %cb [12] = %in [%p12]
+copy 32,32 %cb [13] = %in [%p13]
+copy 32,32 %cb [14] = %in [%p14]
+copy 32,32 %cb [15] = %in [%p15]
+copy 32,32 %out [0] = %cb [0]
+copy 32,32 %out [1] = %cb [1]
+copy 32,32 %out [2] = %cb [2]
+copy 32,32 %out [3] = %cb [3]
+copy 32,32 %out [4] = %cb [4]
+copy 32,32 %out [5] = %cb [5]
+copy 32,32 %out [6] = %cb [6]
+copy 32,32 %out [7] = %cb [7]
+copy 32,32 %out [8] = %cb [8]
+copy 32,32 %out [9] = %cb [9]
+copy 32,32 %out [10] = %cb [10]
+copy 32,32 %out [11] = %cb [11]
+copy 32,32 %out [12] = %cb [12]
+copy 32,32 %out [13] = %cb [13]
+copy 32,32 %out [14] = %cb [14]
+copy 32,32 %out [15] = %cb [15]
+";
+    let values: Vec<f32> = (0..16)
+        .flat_map(|page| std::iter::repeat_n(page as f32 + 1.0, 1024))
+        .collect();
+    let input: Vec<u8> = values
+        .iter()
+        .flat_map(|v| truncate_to_bf16(*v).to_le_bytes())
+        .collect();
+    let out = run_kernel(PROGRAM, &input, 16 * 1024 * 2);
+    let got: Vec<u16> = out
+        .chunks_exact(2)
+        .map(|c| u16::from_le_bytes(c.try_into().unwrap()))
+        .collect();
+    for page in 0..16 {
+        let want = truncate_to_bf16(page as f32 + 1.0);
+        for i in 0..1024 {
+            assert_eq!(
+                got[page * 1024 + i],
+                want,
+                "page {page}, datum {i} is not the page the reader named"
+            );
+        }
+    }
+}
+
+/// The negative control for a stripped block: a parameter declared with fifteen
+/// tile pages, read as a sixteen-page block. The last request would run past the
+/// tensor's last page into whatever that channel holds next, so the compiler
+/// refuses it instead of wrapping.
+#[test]
+fn a_strip_past_its_tensor_is_refused() {
+    let lib = library();
+    let compile: Symbol<Compile> = unsafe { lib.get(b"ttCompile\0") }.expect("ttCompile");
+    let free: Symbol<Free> = unsafe { lib.get(b"ttFree\0") }.expect("ttFree");
+    let mut program = String::from(
+        "\
+grid 1,1
+%in = param bf16 15360
+%out = param bf16 16384
+%cb = buffer bf16 32,512
+%one = const i32 1
+%p0 = const i32 0
+",
+    );
+    let mut previous = "%p0".to_string();
+    for page in 1..16 {
+        let name = format!("%p{page}");
+        program.push_str(&format!("{name} = add {previous} %one\n"));
+        previous = name;
+    }
+    for page in 0..16 {
+        program.push_str(&format!("copy 32,32 %cb [{page}] = %in [%p{page}]\n"));
+    }
+    for page in 0..16 {
+        program.push_str(&format!("copy 32,32 %out [{page}] = %cb [{page}]\n"));
+    }
+    let mut module: *mut c_void = std::ptr::null_mut();
+    let mut err: *mut c_char = std::ptr::null_mut();
+    let code = unsafe {
+        compile(
+            program.as_ptr().cast(),
+            program.len(),
+            &mut module,
+            &mut err,
+        )
+    };
+    assert_eq!(
+        code,
+        TT_ERROR_PARAM_OFFSET_OVERFLOW,
+        "a block past the tensor is refused: {}",
+        take_error(&free, err)
+    );
+    assert!(module.is_null());
 }
 
