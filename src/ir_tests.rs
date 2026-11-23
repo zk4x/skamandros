@@ -1896,3 +1896,316 @@ copy 32,32 %out [0] = %bo [0]
     k.verify().expect("verifies");
     let _module = compile::compile(&k).expect("compiles");
 }
+
+/// A staging page is freed by `CbPop`, and `2e0287a` shares it only because
+/// that pop is ordered after the read. `encode` makes the pop wait for both
+/// unpackers before it acks the page; without those waits the next value's
+/// `CbReserve` can overwrite a page an `UNPACR` is still reading.
+#[test]
+fn a_staging_page_is_acked_only_after_both_unpackers_drain() {
+    use crate::ir::DType;
+    use crate::mir::{Cb, CbInfo, Core, MachineKernel, MirOp};
+    use tt_isa::arch::blackhole::backend::{Before, wait_for_unpacker0, wait_for_unpacker1};
+
+    let mut popped = MachineKernel::default();
+    popped.cbs.push(CbInfo::unplaced(DType::F32, [32, 32], 1));
+    popped.push(Core::Unpack, MirOp::CbPop { cb: Cb(0), n: 1 });
+    let pop_words = crate::encode::encode(&popped, false)
+        .expect("the pop encodes")
+        .words()
+        .expect("one program per role")[1]
+        .clone();
+
+    let mut waited = MachineKernel::default();
+    waited.cbs.push(CbInfo::unplaced(DType::F32, [32, 32], 1));
+    waited.push(Core::Unpack, MirOp::CbWait { cb: Cb(0), n: 1 });
+    let wait_words = crate::encode::encode(&waited, false)
+        .expect("the wait encodes")
+        .words()
+        .expect("one program per role")[1]
+        .clone();
+
+    let unpacker0 = wait_for_unpacker0(Before::EVERYTHING)
+        .expect("a stallwait")
+        .ttinsn_word()
+        .expect("a Tensix word");
+    let unpacker1 = wait_for_unpacker1(Before::EVERYTHING)
+        .expect("a stallwait")
+        .ttinsn_word()
+        .expect("a Tensix word");
+    let at0 = pop_words
+        .iter()
+        .position(|&word| word == unpacker0)
+        .expect("the pop waits for unpacker 0");
+    let at1 = pop_words
+        .iter()
+        .position(|&word| word == unpacker1)
+        .expect("the pop waits for unpacker 1");
+    assert_eq!(at1, at0 + 1, "the two unpacker waits are adjacent");
+    assert!(
+        !wait_words.contains(&unpacker0) && !wait_words.contains(&unpacker1),
+        "a wait does not free a page, so it needs no drain"
+    );
+
+    // Quasar orders the same read with `tensix_sync` (a store to and read of
+    // the PC buffer) before the pop.
+    let mut asm = crate::riscv::Asm::default();
+    crate::riscv::coprocessor_done_quasar(&mut asm);
+    let sync = asm.finish().expect("the sync assembles");
+    let quasar = crate::encode::quasar_programs(&popped).expect("the pop encodes for Quasar");
+    assert!(
+        quasar
+            .unpack
+            .windows(sync.len())
+            .any(|window| window == sync),
+        "the Quasar pop retires its queued reads with tensix_sync"
+    );
+}
+
+/// Two computed values whose consumer ranges do not overlap share one staging
+/// page; each consumer waits for it and pops it, so the page is re-handed off
+/// rather than minted twice.
+#[test]
+fn a_staging_page_is_shared_by_values_whose_consumers_do_not_overlap() {
+    use crate::mir::{Cb, Core, MirOp};
+    const PROGRAM: &str = "\
+grid 1,1
+%pa = param tf32 1024
+%out = param f32 2048
+%ba = buffer tf32 32,32
+%bo = buffer f32 32,64
+copy 32,32 %ba [0] = %pa [0]
+load 32,32 %a = %ba [0]
+%m0 = acc f32 32,32
+%m1 = acc f32 32,32
+%zero = const f32 0
+store 32,32 %m0 = %zero
+store 32,32 %m1 = %zero
+%af = cast %a to f32
+%b = neg %af
+%bt = cast %b to tf32
+matmul %m0 %bt %a
+%c = neg %af
+%ct = cast %c to tf32
+matmul %m1 %ct %a
+store 32,32 %bo [0] = %m0
+copy 32,32 %out [0] = %bo [0]
+store 32,32 %bo [1] = %m1
+copy 32,32 %out [1] = %bo [1]
+";
+    let k = Kernel::parse(PROGRAM).expect("the program parses");
+    let k = crate::unroll::unroll(&k).expect("it unrolls");
+    let k = crate::unfold::unfold(&k).expect("it unfolds");
+    let k = crate::fuse_matmul_transpose::fuse_matmul_transpose(&k).expect("it fuses");
+    let mut k = crate::mover::add_movers(&k).expect("the movers are placed");
+    crate::sync_cbs::sync_cbs(&mut k).expect("the hand-offs are placed");
+    crate::lock_dst::lock_dst(&mut k).expect("the Dst locks are placed");
+    let m = k.lower().expect("it lowers");
+
+    assert_eq!(
+        m.cbs.iter().count(),
+        3,
+        "two program buffers and one staging page for both values"
+    );
+    let cbs: Vec<Cb> = m.cbs.iter().map(|(cb, _)| cb).collect();
+    let staged = cbs[2];
+    let waits = m
+        .stream(Core::Unpack)
+        .filter(|op| matches!(*op, MirOp::CbWait { cb, .. } if cb == staged))
+        .count();
+    let pops = m
+        .stream(Core::Unpack)
+        .filter(|op| matches!(*op, MirOp::CbPop { cb, .. } if cb == staged))
+        .count();
+    let packs = m
+        .stream(Core::Pack)
+        .filter(|op| matches!(*op, MirOp::CbReserve { cb, .. } if cb == staged))
+        .count();
+    assert_eq!(waits, 2, "one wait for each of the two consumers");
+    assert_eq!(pops, 2, "one pop for each of the two consumers");
+    assert_eq!(packs, 2, "the shared page is packed once per consumer");
+}
+
+/// A matmul's two `Src` operands are first used by the same op, so that op is
+/// the first use of both and neither page is idle when the second is handed
+/// out: the two staged values stay on distinct pages.
+#[test]
+fn two_staged_operands_with_one_first_use_get_distinct_pages() {
+    use crate::mir::{Cb, Core, MirOp};
+    const PROGRAM: &str = "\
+grid 1,1
+%pa = param tf32 1024
+%pb = param tf32 1024
+%out = param f32 1024
+%ba = buffer tf32 32,32
+%bb = buffer tf32 32,32
+%bo = buffer f32 32,32
+copy 32,32 %ba [0] = %pa [0]
+copy 32,32 %bb [0] = %pb [0]
+load 32,32 %a = %ba [0]
+load 32,32 %b = %bb [0]
+%af = cast %a to f32
+%bf = cast %b to f32
+%x = neg %af
+%xt = cast %x to tf32
+%y = neg %bf
+%yt = cast %y to tf32
+%m = acc f32 32,32
+%zero = const f32 0
+store 32,32 %m = %zero
+matmul %m %xt %yt
+store 32,32 %bo [0] = %m
+copy 32,32 %out [0] = %bo [0]
+";
+    let k = Kernel::parse(PROGRAM).expect("the program parses");
+    let k = crate::unroll::unroll(&k).expect("it unrolls");
+    let k = crate::unfold::unfold(&k).expect("it unfolds");
+    let k = crate::fuse_matmul_transpose::fuse_matmul_transpose(&k).expect("it fuses");
+    let mut k = crate::mover::add_movers(&k).expect("the movers are placed");
+    crate::sync_cbs::sync_cbs(&mut k).expect("the hand-offs are placed");
+    crate::lock_dst::lock_dst(&mut k).expect("the Dst locks are placed");
+    let m = k.lower().expect("it lowers");
+
+    assert_eq!(
+        m.cbs.iter().count(),
+        5,
+        "three program buffers and one staging page per operand"
+    );
+    let cbs: Vec<Cb> = m.cbs.iter().map(|(cb, _)| cb).collect();
+    let (x, y) = (cbs[3], cbs[4]);
+    assert_ne!(x, y, "the two operands do not share a page");
+    for cb in [x, y] {
+        let waits = m
+            .stream(Core::Unpack)
+            .filter(|op| matches!(*op, MirOp::CbWait { cb: seen, .. } if seen == cb))
+            .count();
+        let pops = m
+            .stream(Core::Unpack)
+            .filter(|op| matches!(*op, MirOp::CbPop { cb: seen, .. } if seen == cb))
+            .count();
+        assert_eq!((waits, pops), (1, 1), "one hand-off for the one matmul");
+    }
+}
+
+/// A value spent inside a loop holds its staging page through its last static
+/// consumer, so a value consumed between its two uses gets another page. A
+/// value after the loop shares one of those pages, and its first pack/wait/pop
+/// follow the loop, after the last trip's pop.
+#[test]
+fn a_loop_value_holds_its_page_and_shares_only_after_the_loop() {
+    use std::collections::BTreeSet;
+
+    use crate::mir::{Cb, Core, MirOp};
+    const PROGRAM: &str = "\
+grid 1,1
+%n = param i32 0
+%pa = param tf32 1024
+%out = param f32 1024
+%ba = buffer tf32 32,32
+%bo = buffer f32 32,32
+copy 32,32 %ba [0] = %pa [0]
+load 32,32 %a = %ba [0]
+%af = cast %a to f32
+%m = acc f32 32,32
+%zero = const f32 0
+store 32,32 %m = %zero
+%i = loop %n
+%v = neg %af
+%vt = cast %v to tf32
+matmul %m %vt %a
+%x = neg %af
+%xt = cast %x to tf32
+matmul %m %xt %a
+matmul %m %vt %a
+endloop
+%w = neg %af
+%wt = cast %w to tf32
+matmul %m %wt %a
+store 32,32 %bo [0] = %m
+copy 32,32 %out [0] = %bo [0]
+";
+    let k = Kernel::parse(PROGRAM).expect("the program parses");
+    let k = crate::unroll::unroll(&k).expect("it unrolls");
+    let k = crate::unfold::unfold(&k).expect("it unfolds");
+    let k = crate::fuse_matmul_transpose::fuse_matmul_transpose(&k).expect("it fuses");
+    let mut k = crate::mover::add_movers(&k).expect("the movers are placed");
+    crate::sync_cbs::sync_cbs(&mut k).expect("the hand-offs are placed");
+    crate::lock_dst::lock_dst(&mut k).expect("the Dst locks are placed");
+    let m = k.lower().expect("it lowers");
+
+    let cbs: Vec<Cb> = m.cbs.iter().map(|(cb, _)| cb).collect();
+    assert_eq!(
+        cbs.len(),
+        4,
+        "two program buffers and two staging pages while the loop runs"
+    );
+    let staged: BTreeSet<Cb> = cbs[2..].iter().copied().collect();
+    assert_eq!(staged.len(), 2, "the two in-loop values do not share");
+
+    let pack: Vec<MirOp> = m.stream(Core::Pack).collect();
+    let unpack: Vec<MirOp> = m.stream(Core::Unpack).collect();
+    let end_pack = pack
+        .iter()
+        .rposition(|op| matches!(*op, MirOp::EndLoop))
+        .expect("the packer carries the loop");
+    let end_unpack = unpack
+        .iter()
+        .rposition(|op| matches!(*op, MirOp::EndLoop))
+        .expect("the unpacker carries the loop");
+
+    // Both staging pages are packed inside the loop: `v`'s second use is after
+    // `x`'s, so `x` cannot take `v`'s page.
+    let in_loop: BTreeSet<Cb> = pack[..end_pack]
+        .iter()
+        .filter_map(|op| match *op {
+            MirOp::CbReserve { cb, .. } => Some(cb),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(
+        in_loop, staged,
+        "each in-loop value is packed on its own page"
+    );
+
+    // The value after the loop takes one of those pages, and the pack, wait and
+    // pop that first use it all sit after the loop's last trip.
+    let after_pack: Vec<Cb> = pack[end_pack + 1..]
+        .iter()
+        .filter_map(|op| match *op {
+            MirOp::CbReserve { cb, .. } if staged.contains(&cb) => Some(cb),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(
+        after_pack.len(),
+        1,
+        "the only staging pack after the loop is the next value"
+    );
+    assert!(
+        staged.contains(&after_pack[0]),
+        "the next value reuses a page the loop released"
+    );
+    let after_unpack: Vec<Cb> = unpack[end_unpack + 1..]
+        .iter()
+        .filter_map(|op| match *op {
+            MirOp::CbWait { cb, .. } if staged.contains(&cb) => Some(cb),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(
+        after_unpack,
+        vec![after_pack[0]],
+        "the wait for the shared page follows the loop's last trip"
+    );
+    let after_pops: Vec<Cb> = unpack[end_unpack + 1..]
+        .iter()
+        .filter_map(|op| match *op {
+            MirOp::CbPop { cb, .. } if staged.contains(&cb) => Some(cb),
+            _ => None,
+        })
+        .collect();
+    assert!(
+        after_pops.contains(&after_pack[0]),
+        "the reused page is popped by the consumer after the loop"
+    );
+}
