@@ -2286,6 +2286,180 @@ fn run_kernel_launches(
     (back, elapsed)
 }
 
+/// The smallest module that still runs both movers: one page in, the same page
+/// out, one cb, one launch. The bring-up below walks this launch one host call
+/// at a time, so it is short even when the card hangs.
+const BRINGUP_ONE_PAGE: &str = "\
+grid 1,1
+%in = param f32 1024
+%out = param f32 1024
+%b = buffer f32 32,32
+copy 32,32 %b [0] = %in [0]
+copy 32,32 %out [0] = %b [0]
+";
+
+/// Print one bring-up step's status and fail with the library's message.
+fn bring_up_status(what: &str, code: c_int, free: &Symbol<Free>, err: *mut c_char) {
+    eprintln!("[bringup] {what} -> status {code}");
+    assert_eq!(code, TT_OK, "{what}: {}", take_error(free, err));
+}
+
+/// Walk a one-page launch call by call, printing a flushed marker before and
+/// after each host call. The markers are the test's own `eprintln!`s: no
+/// device-side marker is involved, so a hang at or before the first launch is
+/// still localised. `SKAM_DEBUG=1` adds the library's `[launch]` lines (ring
+/// base/depth/stride/head, slot index, generation/done words, and the await).
+///
+/// The queue is used because it splits the launch into the two halves the
+/// failing runs cannot tell apart: `ttEnqueueLaunch` is the install plus the
+/// staging plus the generation store, and `ttFinish` is the completion wait.
+/// A direct `ttLaunch` does both in one call, so a marker cannot sit between
+/// them.
+fn bring_up_one_page(program: &str) -> Vec<u8> {
+    let _guard = device();
+    eprintln!("[bringup] step 0/11: library");
+    let lib = library();
+    let init: Symbol<Init> = unsafe { lib.get(b"ttInit\0") }.expect("ttInit");
+    let compile: Symbol<Compile> = unsafe { lib.get(b"ttCompile\0") }.expect("ttCompile");
+    let unload: Symbol<ModuleUnload> =
+        unsafe { lib.get(b"ttModuleUnload\0") }.expect("ttModuleUnload");
+    let free: Symbol<Free> = unsafe { lib.get(b"ttFree\0") }.expect("ttFree");
+    let alloc: Symbol<MemAlloc> = unsafe { lib.get(b"ttMemAlloc\0") }.expect("ttMemAlloc");
+    let h2d: Symbol<MemcpyH2D> = unsafe { lib.get(b"ttMemcpyH2D\0") }.expect("ttMemcpyH2D");
+    let d2h: Symbol<MemcpyD2H> = unsafe { lib.get(b"ttMemcpyD2H\0") }.expect("ttMemcpyD2H");
+    let create_queue: Symbol<CreateQueue> =
+        unsafe { lib.get(b"ttCreateCommandQueue\0") }.expect("ttCreateCommandQueue");
+    let enqueue: Symbol<EnqueueLaunch> =
+        unsafe { lib.get(b"ttEnqueueLaunch\0") }.expect("ttEnqueueLaunch");
+    let finish: Symbol<Finish> = unsafe { lib.get(b"ttFinish\0") }.expect("ttFinish");
+    let release_queue: Symbol<unsafe extern "C" fn(*mut c_void)> =
+        unsafe { lib.get(b"ttReleaseCommandQueue\0") }.expect("ttReleaseCommandQueue");
+    eprintln!("[bringup] step 0/11: library -> loaded");
+
+    let mut err: *mut c_char = std::ptr::null_mut();
+    eprintln!("[bringup] step 1/11: open device (ttInit)");
+    let code = unsafe { init(&mut err) };
+    bring_up_status("step 1/11: open device (ttInit)", code, &free, err);
+
+    // `ttCompile` is the module in the ABI: there is no separate install call.
+    // The first `ttEnqueueLaunch` stages it on the card.
+    eprintln!("[bringup] step 2/11: compile module (ttCompile)");
+    let mut module: *mut c_void = std::ptr::null_mut();
+    let code = unsafe { compile(program.as_ptr().cast(), program.len(), &mut module, &mut err) };
+    bring_up_status("step 2/11: compile module (ttCompile)", code, &free, err);
+    eprintln!("[bringup] step 3/11: module install (inside the first enqueue)");
+
+    let host: Vec<u8> = (0..1024u32)
+        .flat_map(|n| (n as f32).to_le_bytes())
+        .collect();
+    let mut input_at = 0u64;
+    eprintln!("[bringup] step 4/11: alloc input (ttMemAlloc 4096 bytes, page 4096)");
+    let code = unsafe { alloc(host.len(), 4096, &mut input_at, &mut err) };
+    bring_up_status("step 4/11: alloc input (ttMemAlloc)", code, &free, err);
+    eprintln!("[bringup] step 4/11: alloc input -> at {input_at:#x}");
+
+    eprintln!("[bringup] step 5/11: copy in (ttMemcpyH2D 4096 bytes)");
+    let code = unsafe { h2d(input_at, host.as_ptr(), host.len(), &mut err) };
+    bring_up_status("step 5/11: copy in (ttMemcpyH2D)", code, &free, err);
+
+    let mut output_at = 0u64;
+    eprintln!("[bringup] step 6/11: alloc output (ttMemAlloc 4096 bytes, page 4096)");
+    let code = unsafe { alloc(host.len(), 4096, &mut output_at, &mut err) };
+    bring_up_status("step 6/11: alloc output (ttMemAlloc)", code, &free, err);
+    eprintln!("[bringup] step 6/11: alloc output -> at {output_at:#x}");
+
+    eprintln!("[bringup] step 7/11: create queue (ttCreateCommandQueue)");
+    let mut queue: *mut c_void = std::ptr::null_mut();
+    let code = unsafe { create_queue(&mut queue, &mut err) };
+    bring_up_status(
+        "step 7/11: create queue (ttCreateCommandQueue)",
+        code,
+        &free,
+        err,
+    );
+
+    let params = [input_at, output_at];
+    eprintln!("[bringup] step 8/11: launch enqueue (ttEnqueueLaunch: install + stage + start)");
+    let mut event: *mut c_void = std::ptr::null_mut();
+    let code = unsafe {
+        enqueue(
+            queue,
+            module,
+            params.as_ptr(),
+            params.len(),
+            std::ptr::null(),
+            0,
+            &mut event,
+            &mut err,
+        )
+    };
+    bring_up_status(
+        "step 8/11: launch enqueue (ttEnqueueLaunch)",
+        code,
+        &free,
+        err,
+    );
+    eprintln!("[bringup] step 8/11: launch enqueue -> event {event:p}; the launch is on the card");
+
+    eprintln!("[bringup] step 9/11: completion wait (ttFinish)");
+    let code = unsafe { finish(queue, &mut err) };
+    bring_up_status("step 9/11: completion wait (ttFinish)", code, &free, err);
+
+    let mut back = vec![0u8; host.len()];
+    eprintln!("[bringup] step 10/11: copy out (ttMemcpyD2H 4096 bytes)");
+    let code = unsafe { d2h(back.as_mut_ptr(), output_at, back.len(), &mut err) };
+    bring_up_status("step 10/11: copy out (ttMemcpyD2H)", code, &free, err);
+
+    eprintln!("[bringup] step 11/11: unload (ttModuleUnload)");
+    let code = unsafe { unload(module, &mut err) };
+    bring_up_status("step 11/11: unload (ttModuleUnload)", code, &free, err);
+    unsafe { release_queue(queue) };
+    eprintln!("[bringup] done: every host call returned");
+
+    assert_eq!(back, host, "the one page did not make the round trip");
+    back
+}
+
+/// The host-side bring-up with a marker before and after every call on the
+/// launch path. One page, one launch, no kernel marker: if the card hangs, the
+/// last printed marker is the blocking call.
+///
+/// `SKAM_DEBUG=1 TT_HARDWARE=1 cargo test --release --test e2e the_bring_up_marks_every_step_of_a_one_page_launch -- --exact --nocapture`
+#[test]
+fn the_bring_up_marks_every_step_of_a_one_page_launch() {
+    let back = bring_up_one_page(BRINGUP_ONE_PAGE);
+    let got: Vec<f32> = back
+        .chunks_exact(4)
+        .map(|c| f32::from_le_bytes(c.try_into().unwrap()))
+        .collect();
+    for (lane, value) in got.iter().enumerate() {
+        assert_eq!(*value, lane as f32, "lane {lane}");
+    }
+}
+
+/// The fence-free control: the same one-page bring-up, with both counter
+/// barriers encoded as they were before `b2c559f` (the counter read with no
+/// `NOC_CMD_CTRL` read-back). It is selected by `SKAM_NO_FENCE=1` and refuses
+/// to run without it, so the marker sequence cannot silently measure the
+/// fenced program.
+///
+/// `SKAM_NO_FENCE=1 SKAM_DEBUG=1 TT_HARDWARE=1 cargo test --release --test e2e the_bring_up_without_the_fence_marks_every_step -- --exact --nocapture`
+#[test]
+fn the_bring_up_without_the_fence_marks_every_step() {
+    assert!(
+        std::env::var_os("SKAM_NO_FENCE").is_some(),
+        "run this control with SKAM_NO_FENCE=1, or it measures the fenced encoding"
+    );
+    let back = bring_up_one_page(BRINGUP_ONE_PAGE);
+    let got: Vec<f32> = back
+        .chunks_exact(4)
+        .map(|c| f32::from_le_bytes(c.try_into().unwrap()))
+        .collect();
+    for (lane, value) in got.iter().enumerate() {
+        assert_eq!(*value, lane as f32, "lane {lane}");
+    }
+}
+
 /// `(int)f`: truncation toward zero, in two's complement.
 const CAST_F32_TO_I32: &str = "\
 grid 1,1

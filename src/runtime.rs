@@ -790,6 +790,14 @@ impl Pending {
                 Cell::Ack { tile, generation } => {
                     device.select(tile);
                     let mb = mailbox::launch::Mailbox::b();
+                    if debug_enabled() {
+                        eprintln!(
+                            "[launch] await: tile ({}, {}) ACK {:#x} == generation {generation}",
+                            tile.x(),
+                            tile.y(),
+                            mb.ack(),
+                        );
+                    }
                     device.await_launch(mb, generation)?;
                 }
                 Cell::Done {
@@ -799,8 +807,18 @@ impl Pending {
                 } => {
                     device.select(tile);
                     let mb = mailbox::launch::Mailbox::b();
+                    if debug_enabled() {
+                        eprintln!(
+                            "[launch] await: tile ({}, {}) done word {at:#x} == generation {generation}",
+                            tile.x(),
+                            tile.y(),
+                        );
+                    }
                     device.await_done(mb, at, generation)?;
                 }
+            }
+            if debug_enabled() {
+                eprintln!("[launch] await: cell complete");
             }
         }
         Ok(())
@@ -1222,20 +1240,61 @@ fn run_begin(
     // launch's go signal before it reuses a launch-message slot), so a module
     // that follows another installation is never refused.
     let ring = if cached {
-        device.ring().expect("cached requires an installed ring")
+        let ring = device.ring().expect("cached requires an installed ring");
+        if debug_enabled() {
+            eprintln!(
+                "[launch] ring cached: dispatcher ({}, {}) base {:#x} depth {} stride {} args_words {} head {}",
+                ring.dispatcher.x(),
+                ring.dispatcher.y(),
+                ring.base,
+                ring.depth,
+                ring.stride,
+                ring.args_words,
+                device.ring_head(),
+            );
+        }
+        ring
     } else {
         if let Some(previous) = device.ring() {
             device.select(previous.dispatcher);
             let mb = mailbox::launch::Mailbox::b();
+            if debug_enabled() {
+                eprintln!(
+                    "[launch] previous ring: dispatcher ({}, {}) base {:#x} depth {} stride {} args_words {} head {}",
+                    previous.dispatcher.x(),
+                    previous.dispatcher.y(),
+                    previous.base,
+                    previous.depth,
+                    previous.stride,
+                    previous.args_words,
+                    device.ring_head(),
+                );
+            }
             for slot in 0..previous.depth {
                 let generation = device.read32(u64::from(ring_generation_at(previous, slot)))?;
                 let done = device.read32(u64::from(ring_done_at(previous, slot)))?;
+                if debug_enabled() {
+                    eprintln!(
+                        "[launch] previous slot {slot}/{}: generation_at {:#x} done_at {:#x} generation {generation} done {done}{}",
+                        previous.depth,
+                        ring_generation_at(previous, slot),
+                        ring_done_at(previous, slot),
+                        if generation != 0 && generation != done {
+                            " -> awaiting the consumer"
+                        } else {
+                            ""
+                        },
+                    );
+                }
                 if generation != 0 && generation != done {
                     device.await_done(mb, ring_done_at(previous, slot), generation)?;
+                    if debug_enabled() {
+                        eprintln!("[launch] previous slot {slot}/{}: consumed", previous.depth);
+                    }
                 }
             }
         }
-        crate::device::Ring {
+        let ring = crate::device::Ring {
             dispatcher,
             base: PROGRAM_AREA,
             depth: if dispatchable { crate::device::RING_DEPTH } else { 1 },
@@ -1249,7 +1308,22 @@ fn run_begin(
                 args_words as u32
             },
             grid,
+        };
+        if debug_enabled() {
+            eprintln!(
+                "[launch] ring install: dispatcher ({}, {}) base {:#x} depth {} stride {} args_words {} grid {}x{} dispatchable {}",
+                ring.dispatcher.x(),
+                ring.dispatcher.y(),
+                ring.base,
+                ring.depth,
+                ring.stride,
+                ring.args_words,
+                grid[0],
+                grid[1],
+                dispatchable,
+            );
         }
+        ring
     };
     // The ring at the block's base, then the fan-out lists at a device-wide
     // address, then the dense programs. The lists are outside the per-module
@@ -1572,6 +1646,14 @@ fn run_begin(
             // pointer is published after the generation, so B consumes a whole
             // slot and never a half-written one.
             let generation = device.next_generation();
+            if debug_enabled() {
+                eprintln!(
+                    "[launch] install slot 0/{}: generation_at {:#x} done_at {:#x} -> generation {generation}",
+                    ring.depth,
+                    ring_generation_at(ring, 0),
+                    ring_done_at(ring, 0),
+                );
+            }
             device.write32(u64::from(ring_generation_at(ring, 0)), generation)?;
             device.l1_barrier()?;
             device.stage_words(descriptor_at(DESC_RING_WPTR), &[1])?;
@@ -1591,6 +1673,14 @@ fn run_begin(
         device.note_ring(ring);
     } else {
         device.forget_installed();
+    }
+    if debug_enabled() {
+        eprintln!(
+            "[launch] install done: {} tiles, ring {}, head {}",
+            tiles.len(),
+            if dispatchable { "staged" } else { "none" },
+            device.ring_head(),
+        );
     }
     Ok(pending)
 }
@@ -1631,11 +1721,22 @@ fn dispatch_launch(
     let slot = device.ring_head() % depth;
     let generation_at = ring_generation_at(ring, slot);
     let done_at = ring_done_at(ring, slot);
+    if debug_enabled() {
+        eprintln!(
+            "[launch] ring slot {slot}/{depth}: generation_at {generation_at:#x} done_at {done_at:#x} head {} base {:#x} stride {}",
+            device.ring_head(),
+            ring.base,
+            ring.stride,
+        );
+    }
     // The slot is reusable only once the card has finished the launch that
     // filled it. That is the ring's depth limit, and it is reported rather than
     // overwriting an argument array the card has not read.
     let previous = device.read32(u64::from(generation_at))?;
     let done = device.read32(u64::from(done_at))?;
+    if debug_enabled() {
+        eprintln!("[launch] ring slot {slot}/{depth}: generation {previous} done {done}");
+    }
     if previous != 0 && done != previous {
         let status = ttStatus::TT_ERROR_QUEUE_FULL;
         eprintln!(

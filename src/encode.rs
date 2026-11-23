@@ -463,6 +463,11 @@ fn encode_mover(
         a.word(rv::lw(reg::A6, reg::A0, crate::mover::ARG_IFACE as i32 * 4));
         Ok(())
     })?;
+    // The fence-free control for the `NOC_CMD_CTRL` readback: `SKAM_NO_FENCE`
+    // makes the two counter barriers encode exactly as they did before
+    // `b2c559f`, so one test binary can run the same program with and without
+    // the fence. Test-only: unset in every production launch.
+    let fence = std::env::var_os("SKAM_NO_FENCE").is_none();
     let mut loops = Vec::new();
     // Each open `IfNonZero`'s unconditional skip word (`jal` to the end).
     let mut ifs: Vec<usize> = Vec::new();
@@ -495,11 +500,14 @@ fn encode_mover(
                 // be ordered behind that write by reading `CMD_CTRL` back
                 // first. Without it the poll can see the counter's stale zero
                 // and return while the request is still reading its L1 source.
-                out.rv(rv::lw(
-                    reg,
-                    reg::T5,
-                    tt_isa::arch::blackhole::noc::niu::initiator::CMD_CTRL as i32,
-                ));
+                // `SKAM_NO_FENCE` is the control that omits it (see `fence`).
+                if fence {
+                    out.rv(rv::lw(
+                        reg,
+                        reg::T5,
+                        tt_isa::arch::blackhole::noc::niu::initiator::CMD_CTRL as i32,
+                    ));
+                }
                 let top = out.len();
                 out.rv(rv::lw(reg, reg::T5, field));
                 let here = out.len();
@@ -513,11 +521,14 @@ fn encode_mover(
                 // `Counters.md:42-43`: after writing `NOC_CMD_CTRL`, read it
                 // back before the first counter read, or the counter read may
                 // be ordered before the issue and see a stale value.
-                out.rv(rv::lw(
-                    reg::T4,
-                    reg::T5,
-                    tt_isa::arch::blackhole::noc::niu::initiator::CMD_CTRL as i32,
-                ));
+                // `SKAM_NO_FENCE` is the control that omits it (see `fence`).
+                if fence {
+                    out.rv(rv::lw(
+                        reg::T4,
+                        reg::T5,
+                        tt_isa::arch::blackhole::noc::niu::initiator::CMD_CTRL as i32,
+                    ));
+                }
                 let top = out.len();
                 out.rv(rv::lw(reg::T4, reg::T5, received));
                 let here = out.len();
