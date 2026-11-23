@@ -12733,3 +12733,22 @@ fn a_cross_trip_page_hand_off_is_exact() {
     );
 }
 
+/// A Q4_0 projection body at `block_pages = 8`: two eight-page nibble cbs,
+/// four one-row scale cbs, `%ba`, `%bo`, and the dequant chain of sixteen
+/// unrolled K pages. Every page's computed tile used to take a staging cb of
+/// its own (152 cbs for this body), which is past the 64-entry interface
+/// table. Staging pages of one dtype are shared when their consumer ranges do
+/// not overlap, so the body is 11 cbs and the block fits.
+///
+/// No card: the gate is that `ttCompile` builds the module.
+#[test]
+fn the_eight_page_nibble_block_compiles() {
+    let program = include_str!("../programs/q4_0_gate_block8.ir");
+    let lib = library();
+    let compile: Symbol<Compile> = unsafe { lib.get(b"ttCompile\0") }.expect("ttCompile");
+    let free: Symbol<Free> = unsafe { lib.get(b"ttFree\0") }.expect("ttFree");
+    let mut module: *mut c_void = std::ptr::null_mut();
+    let mut err: *mut c_char = std::ptr::null_mut();
+    let code = unsafe { compile(program.as_ptr().cast(), program.len(), &mut module, &mut err) };
+    assert_eq!(code, TT_OK, "ttCompile: {}", take_error(&free, err));
+}

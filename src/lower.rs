@@ -351,13 +351,20 @@ fn prepare(k: &Kernel, data_base: u32) -> Result<(Plan, MachineKernel, Alloc), t
     // A `max` reduce's `SrcB` row of 1.0 is the program's: the parser mints the
     // page and its `fill`, so it is an `Op::Cb` of the kernel like every other
     // and `prepare` has nothing to add.
-    // A staging page per value the FPU reads that is not a `load`: the Matrix
-    // Unit's `Src` banks are filled from L1, so a computed value is packed into
-    // a page of its own.
-    for (_, op) in k.ops() {
+    // The staging page of every value the FPU reads that is not a `load`: the
+    // Matrix Unit's `Src` banks are filled from L1, so a computed value is
+    // packed into a page the compiler owns. The lowering writes and consumes
+    // that page at one consumer (it packs just before the FPU reads it and pops
+    // just after), so two values of the same dtype can share a page whenever
+    // their consumer ranges do not overlap. The interface table is 64 entries
+    // and a block of consecutive nibble pages reaches it: with a page per value
+    // the unrolled block mints a page per page of the block, and the count, not
+    // L1, is what runs out.
+    let mut uses: BTreeMap<OpId, (OpId, OpId)> = BTreeMap::new();
+    for (at, op) in k.ops() {
         for operand in page_operands(k, op) {
             let value = owner(k, operand);
-            if plan.staged.contains_key(&value) || matches!(k.at(value), Op::Load { .. }) {
+            if matches!(k.at(value), Op::Load { .. }) {
                 continue;
             }
             // A scalar launch argument is not packed from `Dst`: the mover
@@ -365,10 +372,37 @@ fn prepare(k: &Kernel, data_base: u32) -> Result<(Plan, MachineKernel, Alloc), t
             if scalar_operands.contains(&value) {
                 continue;
             }
-            let dtype = k.dtype(value);
-            let cb = m.cbs.push(CbInfo::unplaced(dtype, [32, 32], 1));
-            plan.staged.insert(value, cb);
+            uses.entry(value)
+                .and_modify(|(_, last)| *last = at)
+                .or_insert((at, at));
         }
+    }
+    // First use is the program order the page is handed out in; a value's last
+    // use is when the page becomes free again. Values whose first use is the
+    // same op overlap (a `matmul` reads two staged operands at once) and take
+    // different pages.
+    let mut ordered: Vec<(OpId, OpId, OpId)> =
+        uses.iter().map(|(&value, &(first, last))| (first, last, value)).collect();
+    ordered.sort_by_key(|(first, _, _)| *first);
+    let mut active: Vec<(DType, Cb, OpId)> = Vec::new();
+    let mut idle: Vec<(DType, Cb)> = Vec::new();
+    for (first, last, value) in ordered {
+        let dtype = k.dtype(value);
+        let mut i = 0;
+        while i < active.len() {
+            if active[i].2 < first {
+                let (dtype, cb, _) = active.remove(i);
+                idle.push((dtype, cb));
+            } else {
+                i += 1;
+            }
+        }
+        let cb = match idle.iter().position(|(free, _)| *free == dtype) {
+            Some(i) => idle.swap_remove(i).1,
+            None => m.cbs.push(CbInfo::unplaced(dtype, [32, 32], 1)),
+        };
+        active.push((dtype, cb, last));
+        plan.staged.insert(value, cb);
     }
     // A datapath scalar's page: the mover writes the argument word into every
     // datum (the SFPU lane read takes a row; the FPU's `SrcB` broadcast reads
