@@ -49,7 +49,7 @@ pub fn compile(k: &Kernel) -> Result<Module, ttStatus> {
     let base = tt_isa::arch::blackhole::l1::KERNEL_CONFIG.base;
     let mut block = u32::try_from(tt_isa::arch::blackhole::l1::KERNEL_CONFIG_MIN)
         .map_err(|_| ttStatus::TT_ERROR_L1_ARENA)?;
-    loop {
+    for _ in 0..16 {
         let data_base = u32::try_from(base + u64::from(block))
             .map_err(|_| ttStatus::TT_ERROR_L1_ARENA)?;
         let mut machine = k.lower_at(data_base)?;
@@ -58,15 +58,20 @@ pub fn compile(k: &Kernel) -> Result<Module, ttStatus> {
         // Both encodings of the compute programs count: the card stages
         // `silicon_cores` and the simulator `cores`, and the block must hold
         // whichever the target runs.
-        let needed = crate::device::program_block_bytes(&[
-            module.reader.len(),
-            module.writer.len(),
-            module.setup.len(),
-            module.cores[0].len().max(module.silicon_cores[0].len()),
-            module.cores[1].len().max(module.silicon_cores[1].len()),
-            module.cores[2].len().max(module.silicon_cores[2].len()),
-        ])?;
-        if needed <= block {
+        let needed = crate::device::program_block_bytes(
+            &[
+                module.reader.len(),
+                module.writer.len(),
+                module.setup.len(),
+                module.cores[0].len().max(module.silicon_cores[0].len()),
+                module.cores[1].len().max(module.silicon_cores[1].len()),
+                module.cores[2].len().max(module.silicon_cores[2].len()),
+            ],
+            module.args_words,
+            module.iface_words.len() as u32,
+        )?
+        .next_multiple_of(64);
+        if needed == block {
             if std::env::var_os("SKAM_WORDS").is_some() {
                 let end = tt_isa::arch::blackhole::l1::DATA.end;
                 eprintln!(
@@ -95,11 +100,15 @@ pub fn compile(k: &Kernel) -> Result<Module, ttStatus> {
             module.hash = module_hash(&module);
             return Ok(module);
         }
-        // Grow the reserved block to what the module needs, keeping the arena
-        // 64-byte aligned (`l1::DATA`'s own alignment), and lower again: the
-        // cbs sit above the block, so every address the programs name moves.
-        block = needed.next_multiple_of(64);
+        // The block is the dense staging area: shrink or grow it to exactly
+        // this module's six programs, its argument arrays, the device-wide
+        // ring's slots and the fan-out lists, then lower again so every
+        // address the programs name is the one this block holds.
+        block = needed;
     }
+    let status = ttStatus::TT_ERROR_L1_ARENA;
+    eprintln!("libskamandros: {status}: the dense program block did not settle after 16 lowerings");
+    Err(status)
 }
 
 /// The machine passes, in the one order that is correct: fuse the row bodies,

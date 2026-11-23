@@ -1,6 +1,17 @@
 //! On-card launch fan-out: RISCV B of one tile starts every other tile's B
 //! across the NoC, so a repeat launch costs the host one store and one poll.
 //!
+//! Before the fan-out sits the command ring: one slot per generation in the
+//! dispatcher's kernel config block, holding that generation's reader and writer
+//! argument arrays, a generation word and a done word. The host fills the next
+//! slot and returns; B consumes the slot with the smallest generation greater
+//! than the one it last ran, points every role at that slot's arrays, runs it,
+//! and writes the slot's done word. tt-metal's shape is the same: a
+//! `CQPrefetchCmd`/`CQDispatchCmd` ring consumed by `dispatch_s`, with a
+//! completion queue behind it (`tt_metal/impl/dispatch/kernels/cq_commands.hpp`,
+//! `command_queue_common.hpp`). The ring queues; it never overlaps two
+//! generations on a tile, so the per-launch bodies below stay serial.
+//!
 //! tt-metal's dispatcher core does this from `cq_dispatch`: a go-signal
 //! multicast wakes the workers (`process_go_signal_mcast_cmd`,
 //! `tt_metal/impl/dispatch/kernels/cq_dispatch.cpp:1187`) and each worker's
@@ -20,6 +31,8 @@
 //!
 //! Per launch, a tile's B, in this order:
 //!
+//! 0. points every role at the generation's ring slot ([`point_roles`]) and
+//!    makes the generation its own, so the fan-out hands it to the workers;
 //! 1. if it is the dispatcher, resets its completion counter and writes every
 //!    worker's two argument blocks and then its generation (`fan_out`);
 //! 2. installs the CB interface from its own template, which is what tt-metal's
@@ -36,7 +49,7 @@
 use crate::corpus::fail_in;
 use crate::{l1_read32, l1_write32, noc, publish};
 use tt_isa::arch::blackhole::mailbox::launch::Mailbox;
-use tt_isa::arch::blackhole::mailbox::{DUMP_ROW_WORDS, panic_code, status};
+use tt_isa::arch::blackhole::mailbox::{self, DUMP_ROW_WORDS, status};
 use tt_isa::arch::blackhole::noc::niu::{Command, Endpoint, Niu, TxnId};
 
 /// The fan-out's own transaction ID: B's mover uses [`tt_isa::arch::blackhole::dm::TXN_B`] and
@@ -98,20 +111,161 @@ pub const BLOCKS: u32 = 9;
 /// table from. The table cannot ride in the dump block: sixteen CBs fit there,
 /// and Blackhole has 64 (tt-metal's `NUM_CIRCULAR_BUFFERS`).
 pub const IFACE_ADDR: u32 = 10;
+/// L1 address of the command ring's slot 0, which is that slot's reader
+/// argument array; zero when this module's launches do not use the ring (one
+/// slot, or a launch the host stages on every tile itself).
+pub const RING_BASE: u32 = 11;
+/// Slots in the ring.
+pub const RING_DEPTH: u32 = 12;
+/// Bytes one slot occupies: the reader array, the writer array, then the
+/// generation and done words.
+pub const RING_STRIDE: u32 = 13;
+/// The writer's array, as a byte offset from the slot's reader array.
+pub const RING_WRITER_OFFSET: u32 = 14;
+
+/// The module's DRAM record id (`src/program_cache.rs`, `H_ID`), what this tile
+/// loads when it differs from [`RESIDENT`].
+pub const MODULE_ID: u32 = 17;
+/// The record's DRAM endpoint, packed as `x | y << 6` (the NoC high address
+/// word, `Endpoint::hi`).
+pub const RECORD_HI: u32 = 18;
+/// The record's offset inside its DRAM channel.
+pub const RECORD_LO: u32 = 19;
+/// The module id this tile last moved into L1; zero before the first load.
+pub const RESIDENT: u32 = 20;
+/// Where the dispatcher stages this module's programs (after the device-wide
+/// ring). The record's program offsets are relative to it.
+pub const PROGRAM_BASE: u32 = 21;
+/// The record endpoint/offset this tile last loaded, compared with a slot's
+/// tag.
+pub const RESIDENT_HI: u32 = 22;
+pub const RESIDENT_LO: u32 = 23;
+
+// --- the DRAM record, shared with `src/program_cache.rs` -------------------
+//
+// The header's words are `program_cache::H_*`; the two files must be changed
+// together. The programs and the interface table follow the header, each at a
+// 16-byte boundary, and the header names every one's offset and L1 address.
+
+/// `"PCAC"`, the record's first word.
+pub const RECORD_MAGIC: u32 = 0x5043_4143;
+/// The record format this firmware reads.
+pub const RECORD_VERSION: u32 = 1;
+/// Words in the record's header (`program_cache::HEADER_WORDS`).
+pub const RECORD_HEADER_WORDS: u32 = 60;
+const H_MAGIC: u32 = 0;
+const H_VERSION: u32 = 1;
+const H_ID: u32 = 2;
+const H_ENABLES: u32 = 3;
+const H_FLAGS: u32 = 4;
+const H_RING_WRITER: u32 = 9;
+const H_ARGS_WORDS: u32 = 10;
+const H_IFACE_ADDR: u32 = 11;
+const H_IFACE_WORDS: u32 = 12;
+const H_SETUP_L1: u32 = 13;
+const H_SETUP_WORDS: u32 = 14;
+const H_IFACE_OFFSET: u32 = 18;
+const H_RECORD_BYTES: u32 = 19;
+const H_PROG_OFFSET: u32 = 20;
+const H_PROG_WORDS: u32 = 26;
+const H_PROG_L1: u32 = 32;
+/// Bit 0 of [`H_FLAGS`]: the reader program exists.
+const FLAG_READER: u32 = 1 << 0;
+/// Bit 1: the writer program exists.
+const FLAG_WRITER: u32 = 1 << 1;
+
+
+/// The word the dispatcher hands a worker its ring slot index in, beside the
+/// generation that starts it. Not one of the descriptor's sixteen words: word
+/// 15 is [`RET_AT`]'s, where the fan-out's completion atomic leaves its old
+/// value.
+pub const RING_SLOT: u32 = 16;
+
+/// No slot: the generation the host wrote to B's mailbox itself, or a module
+/// whose launches do not use the ring.
+pub const RING_NONE: u32 = u32::MAX;
+
+/// Distinct panic codes for this module's own checks.
+///
+/// The architecture's codes (`tt_isa::…::mailbox::panic_code`: 1 `EXPLICIT`, 2
+/// `ARITHMETIC`, 3 `GATHERING_STILL_ON`) name a class, not a site, so every
+/// refusal here used to write 1 and a card run said *that* a check fired, not
+/// *which*. These are above 0x10 and below the architecture's range, and the
+/// host prints the meaning beside the number (`src/device.rs`, "panic code");
+/// the two tables must change together.
+pub mod code {
+    /// A NoC read in [`super::dram_read`] did not issue (`check_copy` refused
+    /// it: source and destination not congruent mod 16, or a length of zero or
+    /// more than 16 KiB after the split).
+    pub const READ: u32 = 0x10;
+    /// The word `load_module` read at the record's header is not
+    /// [`super::RECORD_MAGIC`].
+    pub const HEADER_MAGIC: u32 = 0x11;
+    /// The record's header version is not [`super::RECORD_VERSION`].
+    pub const HEADER_VERSION: u32 = 0x12;
+    /// The record's header size word is past the cap (4 MiB).
+    pub const HEADER_BYTES: u32 = 0x13;
+    /// A program in the record is longer than `mailbox::MAX_WORDS`.
+    pub const PROGRAM_WORDS: u32 = 0x14;
+    /// The staging base plus a program's relative address overflowed.
+    pub const PROGRAM_OVERFLOW: u32 = 0x15;
+    /// A program's L1 range is outside the program area (`program_fits`).
+    pub const PROGRAM_FITS: u32 = 0x16;
+    /// The staging base plus the setup program's relative address overflowed.
+    pub const SETUP_OVERFLOW: u32 = 0x17;
+    /// The record's argument width is wider than the fan-out's scratch block.
+    pub const ARGS_WORDS: u32 = 0x18;
+    /// The record's interface table is wider than the block holds.
+    pub const IFACE_WORDS: u32 = 0x19;
+    /// The pristine interface table's L1 range is outside the block.
+    pub const IFACE_FITS: u32 = 0x1a;
+    /// `install_iface` has no pristine table to install from, or a table wider
+    /// than the block holds.
+    pub const INSTALL_IFACE: u32 = 0x1b;
+    /// The setup program on T0 panicked.
+    pub const SETUP_PANIC: u32 = 0x1c;
+    /// The fan-out's argument width is wider than its scratch block.
+    pub const FANOUT_ARGS: u32 = 0x1d;
+    /// A worker's argument block did not issue.
+    pub const FANOUT_BLOCK: u32 = 0x1e;
+    /// The workers' slot-and-tag write did not issue.
+    pub const FANOUT_TAG: u32 = 0x1f;
+    /// A worker's generation write did not issue.
+    pub const FANOUT_GENERATION: u32 = 0x20;
+}
 
 // --- the regions of the same block ------------------------------------------
 
 /// Words the interface table may hold: every CB of eight words.
 pub const IFACE_CAPACITY: u32 = 64 * 8;
 /// The patched argument block the fan-out writes from, one block at a time.
-pub const SCRATCH_AT: u32 = 144;
+///
+/// It is in B's dump block, after the descriptor's 24 words and before
+/// [`DONE_AT`], which is what sizes [`SCRATCH_CAPACITY`]: the block is
+/// `DUMP_MAX_ROWS` x `DUMP_ROW_WORDS` = 256 words, so 24 + 224 = 248 leaves the
+/// completion word at 248 and the last eight words unused. B's dump rows are
+/// never used for `Dst` dumps here (`dump_row_count` is zero), so the rows the
+/// scratch needs are free.
+pub const SCRATCH_AT: u32 = 24;
 /// Words an argument block may hold (the host refuses the dispatcher path for a
-/// wider one).
-pub const SCRATCH_CAPACITY: u32 = 64;
+/// wider one, `device::RING_MAX_ARGS_WORDS`): 224 words carries 12 tensor
+/// parameters, and the model's widest launch, `delta`, is 7 (134 words).
+pub const SCRATCH_CAPACITY: u32 = 224;
 /// The word a worker's completion atomic leaves its old value in.
 pub const RET_AT: u32 = 15;
-/// How many workers have finished this launch's work.
-pub const DONE_AT: u32 = 208;
+/// How many workers have finished this launch's work. One past the scratch.
+pub const DONE_AT: u32 = SCRATCH_AT + SCRATCH_CAPACITY;
+/// Where a refused DRAM read leaves its four arguments, so the host can print
+/// them (`src/device.rs`, "refused read"): the channel offset it asked for, the
+/// L1 destination, the length and the byte offset within this read. Four words
+/// of the block's tail, unused by anything else.
+pub const READ_AT: u32 = DONE_AT + 1;
+pub const READ_TO: u32 = DONE_AT + 2;
+pub const READ_LEN: u32 = DONE_AT + 3;
+pub const READ_DONE: u32 = DONE_AT + 4;
+// The scratch, the completion word and the refused read's record must stay
+// inside B's dump block.
+const _: () = assert!(READ_DONE < mailbox::DUMP_MAX_ROWS * mailbox::DUMP_ROW_WORDS);
 
 /// The last word of an argument block: this tile's own NoC high word
 /// (`x | y << 6`), which `args_for` places there and which differs per worker.
@@ -136,6 +290,312 @@ fn endpoint(packed: u32) -> (u8, u8) {
     (packed as u8, (packed >> 8) as u8)
 }
 
+// --- the command ring --------------------------------------------------------
+
+/// Whether this tile's descriptor names a ring: zero [`RING_BASE`] is a module
+/// whose launches are one slot or are staged by the host on every tile.
+pub fn ring_active(mb: Mailbox) -> bool {
+    get(mb, RING_BASE) != 0
+}
+
+/// The L1 address of `slot`'s reader argument array.
+fn slot_at(mb: Mailbox, slot: u32) -> u32 {
+    get(mb, RING_BASE)
+        .wrapping_add(slot.wrapping_mul(get(mb, RING_STRIDE)))
+}
+
+/// The generation word of `slot`, the last word but one.
+fn slot_generation_at(mb: Mailbox, slot: u32) -> u32 {
+    slot_at(mb, slot) + get(mb, RING_STRIDE) - 8
+}
+
+/// The done word of `slot`, the last word.
+fn slot_done_at(mb: Mailbox, slot: u32) -> u32 {
+    slot_at(mb, slot) + get(mb, RING_STRIDE) - 4
+}
+
+/// The generation a slot's launch was given, zero when the slot has never been
+/// filled.
+fn slot_generation(mb: Mailbox, slot: u32) -> u32 {
+    // SAFETY: a slot word inside this tile's kernel config block; the host
+    // writes it last, after the slot's argument arrays.
+    unsafe { l1_read32(u64::from(slot_generation_at(mb, slot))) }
+}
+
+/// The slot a worker's generation came from: the dispatcher's fan-out writes it
+/// beside the generation (`fan_out`).
+pub fn slot_from_parent(mb: Mailbox) -> u32 {
+    get(mb, RING_SLOT)
+}
+
+/// Read `slot`'s module tag (the two free words before its generation word) and
+/// make it this tile's request: the dispatcher compares it with the record it
+/// last loaded and moves the programs only when they differ.
+pub fn slot_tag(mb: Mailbox, slot: u32) {
+    if slot == RING_NONE {
+        return;
+    }
+    let at = slot_at(mb, slot) + get(mb, RING_STRIDE) - 16;
+    // SAFETY: the slot's two free words, inside this tile's kernel config block.
+    let hi = unsafe { l1_read32(u64::from(at)) };
+    let lo = unsafe { l1_read32(u64::from(at) + 4) };
+    put(mb, MODULE_ID, 1);
+    put(mb, RECORD_HI, hi);
+    put(mb, RECORD_LO, lo);
+    publish();
+}
+
+/// The next queued slot, if any: the slot whose generation is the smallest one
+/// greater than `generation`, with that generation. A slot whose generation is
+/// zero has never been filled; one whose generation is not greater has already
+/// run (or is older than the launch this tile is on), so the ring is read in
+/// the order the host filled it without the tile having to remember a position.
+pub fn ring_next(mb: Mailbox, generation: u32) -> Option<(u32, u32)> {
+    let depth = get(mb, RING_DEPTH);
+    let mut best: Option<(u32, u32)> = None;
+    for slot in 0..depth {
+        let candidate = slot_generation(mb, slot);
+        if candidate == 0 || candidate <= generation {
+            continue;
+        }
+        if best.is_none_or(|(_, current)| candidate < current) {
+            best = Some((slot, candidate));
+        }
+    }
+    best
+}
+
+/// Point this tile's roles at `slot`: B and the three Tensors threads run on
+/// the reader's array, NC on the writer's. The arrays are per generation, so
+/// their addresses are not the ones the host staged at install.
+pub fn point_roles(mb: Mailbox, slot: u32) {
+    if slot == RING_NONE {
+        return;
+    }
+    let reader = slot_at(mb, slot);
+    let writer = reader + get(mb, RING_WRITER_OFFSET);
+    // SAFETY: the arguments word of each of this tile's launch mailboxes, and
+    // the ring slot it is made to name: both inside this tile's L1.
+    unsafe {
+        l1_write32(mb.args(), reader);
+        l1_write32(Mailbox::nc().args(), writer);
+        for thread in 0..3 {
+            l1_write32(Mailbox::of(thread).args(), reader);
+        }
+    }
+    publish();
+}
+
+/// Record that `slot`'s generation has finished: the host polls this word
+/// instead of the mailbox's `ACK`, which the next generation overwrites.
+pub fn write_done(mb: Mailbox, slot: u32, generation: u32) {
+    if slot == RING_NONE {
+        return;
+    }
+    // SAFETY: the slot's done word, in this tile's kernel config block.
+    unsafe { l1_write32(u64::from(slot_done_at(mb, slot)), generation) };
+    publish();
+}
+
+/// Largest DRAM read one NoC request carries (`tt_isa::...::MAX_REQUEST_BYTES`).
+const MAX_DRAM_REQUEST_BYTES: u32 = 16_384;
+
+/// The coordinate a record endpoint's high word names: `x | y << 6`, which is
+/// `Endpoint::hi`, not the `x | y << 8` packing the descriptor's [`SELF`] uses.
+fn record_endpoint(hi: u32) -> (u8, u8) {
+    ((hi as u8) & 0x3F, ((hi >> 6) as u8) & 0x3F)
+}
+
+/// Read `len` bytes of channel `hi` at `at` into this tile's L1 at `to_local`,
+/// in one NoC request per 16 KiB, and wait for them.
+///
+/// The request is a plain NoC read of the bank's endpoint, exactly what
+/// `Command::ReadDram` encodes (`tt_isa::arch::blackhole::noc`), because the
+/// endpoint comes from the open chip's DRAM table and `DramRange` would name
+/// `Dram::FULL`'s. tt-metal's prefetch core reads a relayed program the same
+/// way: the program's bank endpoint plus its offset, not a host table lookup
+/// (`cq_prefetch.cpp`, `process_relay_program_cmd`).
+fn dram_read(mb: Mailbox, hi: u32, at: u32, to_local: u32, len: u32) {
+    let (x, y) = record_endpoint(hi);
+    let mut done = 0u32;
+    while done < len {
+        let n = (len - done).min(MAX_DRAM_REQUEST_BYTES);
+        let from = Endpoint {
+            x,
+            y,
+            addr: at.wrapping_add(done),
+        };
+        if !issue(
+            &Command::Read {
+                from,
+                to_local: to_local.wrapping_add(done),
+                len: n,
+            },
+            endpoint(get(mb, SELF)),
+        ) {
+            // `check_copy` refused it (congruence, length or an address past
+            // MMIO). Leave the four numbers for the host's panic dump before
+            // stopping: the values are the whole diagnosis, and the firmware
+            // cannot print.
+            put(mb, READ_AT, from.addr);
+            put(mb, READ_TO, to_local.wrapping_add(done));
+            put(mb, READ_LEN, n);
+            put(mb, READ_DONE, done);
+            publish();
+            fail_in(mb, code::READ);
+        }
+        done += n;
+    }
+    drain();
+    // The words are in L1, written by the NoC past this core's L0 data cache,
+    // and the poll above is a load that may be reordered past the loads that
+    // read the destination. A fence before the first of those loads is what the
+    // mover's own chunk read does after its `noc::wait` (`crate::mover`, "The
+    // chunk is in L1, written by the NoC past the L0 cache"), and it is what
+    // makes the header word `load_module` reads next the word this read wrote.
+    // tt-metal's prefetcher never reads relayed bytes back with its own load
+    // path (it forwards them with `noc_async_write`, `cq_prefetch.cpp`), and
+    // metalium restores programs with a mover `READ` its B never loads
+    // (`Session::restore_programs`); this is the fence that lets the dispatcher
+    // do the move itself.
+    publish();
+}
+
+/// Move this module's programs from its DRAM record into this tile's L1 when
+/// the record id differs from the one this tile last loaded.
+///
+/// This is tt-metal's relayed-program shape: the program is a DRAM object, the
+/// dispatch core reads it and writes each worker's binary, and the host never
+/// writes a program word (`CQ_PREFETCH_CMD_RELAY_PROGRAM`,
+/// `tt_metal/impl/dispatch/kernels/cq_commands.hpp:18-39`; `process_program_cmd`
+/// in `cq_dispatch.cpp:519-610`). Every tile runs this for itself, so a module
+/// switch costs one DRAM read per tile and no host staging at all.
+///
+/// The header is read over the program area and parsed before any program is
+/// read: the reader's slot is the program area's own address, so the first
+/// program read overwrites the header. Every field is copied to the stack
+/// first.
+pub fn load_module(mb: Mailbox) {
+    let requested = get(mb, MODULE_ID);
+    let hi = get(mb, RECORD_HI);
+    let lo = get(mb, RECORD_LO);
+    if requested == 0 || (get(mb, RESIDENT_HI) == hi && get(mb, RESIDENT_LO) == lo) {
+        return;
+    }
+    // The record's header is read over the program staging base, not the
+    // device-wide ring at `KERNEL_CONFIG.base`: the ring belongs to the queue.
+    let program_base = get(mb, PROGRAM_BASE);
+    dram_read(mb, hi, lo, program_base, RECORD_HEADER_WORDS * 4);
+    let header = |k: u32| unsafe { l1_read32(u64::from(program_base) + 4 * u64::from(k)) };
+    if header(H_MAGIC) != RECORD_MAGIC {
+        fail_in(mb, code::HEADER_MAGIC);
+    }
+    if header(H_VERSION) != RECORD_VERSION {
+        fail_in(mb, code::HEADER_VERSION);
+    }
+    if header(H_RECORD_BYTES) > 0x40_0000 {
+        fail_in(mb, code::HEADER_BYTES);
+    }
+    let enables = header(H_ENABLES);
+    let flags = header(H_FLAGS);
+    let mut offset = [0u32; 6];
+    let mut words = [0u32; 6];
+    let mut slot = [0u32; 6];
+    for i in 0..6 {
+        offset[i as usize] = header(H_PROG_OFFSET + i);
+        words[i as usize] = header(H_PROG_WORDS + i);
+        let relative = header(H_PROG_L1 + i);
+        slot[i as usize] = program_base
+            .checked_add(relative)
+            .unwrap_or_else(|| fail_in(mb, code::PROGRAM_OVERFLOW));
+        if words[i as usize] != 0 {
+            if words[i as usize] > mailbox::MAX_WORDS {
+                fail_in(mb, code::PROGRAM_WORDS);
+            }
+            if !tt_isa::arch::blackhole::l1::program_fits(
+                u64::from(slot[i as usize]),
+                4 * u64::from(words[i as usize]),
+            ) {
+                fail_in(mb, code::PROGRAM_FITS);
+            }
+        }
+    }
+    let ring_writer = header(H_RING_WRITER);
+    let args_words = header(H_ARGS_WORDS);
+    let iface_addr = header(H_IFACE_ADDR);
+    let iface_words = header(H_IFACE_WORDS);
+    let setup_l1 = program_base
+        .checked_add(header(H_SETUP_L1))
+        .unwrap_or_else(|| fail_in(mb, code::SETUP_OVERFLOW));
+    let setup_words = header(H_SETUP_WORDS);
+    let iface_offset = header(H_IFACE_OFFSET);
+    if args_words > SCRATCH_CAPACITY {
+        fail_in(mb, code::ARGS_WORDS);
+    }
+    if iface_words > IFACE_CAPACITY {
+        fail_in(mb, code::IFACE_WORDS);
+    }
+    if iface_words != 0
+        && !tt_isa::arch::blackhole::l1::program_fits(
+            u64::from(iface_addr),
+            4 * u64::from(iface_words),
+        )
+    {
+        fail_in(mb, code::IFACE_FITS);
+    }
+    // The programs, exactly where the launch messages will name them.
+    for i in 0..6 {
+        if words[i as usize] != 0 {
+            dram_read(
+                mb,
+                hi,
+                lo.wrapping_add(offset[i as usize]),
+                slot[i as usize],
+                4 * words[i as usize],
+            );
+        }
+    }
+    // The pristine CB interface table, which every launch installs from.
+    if iface_words != 0 {
+        dram_read(mb, hi, lo.wrapping_add(iface_offset), iface_addr, 4 * iface_words);
+    }
+    // The descriptor's per-module constants. The ring's base/depth/stride are
+    // the device-wide install's and are not touched; only the writer offset
+    // (which follows this module's argument width) moves with the module.
+    put(mb, ARGS_WORDS, args_words);
+    put(mb, WRITER_OFFSET, ring_writer);
+    put(mb, RING_WRITER_OFFSET, ring_writer);
+    put(mb, IFACE_WORDS, iface_words);
+    put(mb, IFACE_ADDR, iface_addr);
+    put(mb, SETUP_ADDR, setup_l1);
+    put(mb, SETUP_WORDS, setup_words);
+    // The launch messages name the programs that are now in L1. The host
+    // staged the same addresses for its full install; on a module switch they
+    // are the only words that change.
+    // SAFETY: fixed launch-message words of this tile's five cores, inside L1.
+    unsafe {
+        let reader = (flags & FLAG_READER != 0).then_some((slot[0], words[0]));
+        let (text, count) = reader.unwrap_or((0, 0));
+        l1_write32(mb.program_addr(), text);
+        l1_write32(mb.program_len(), count);
+        let writer = (flags & FLAG_WRITER != 0).then_some((slot[1], words[1]));
+        let (text, count) = writer.unwrap_or((0, 0));
+        l1_write32(Mailbox::nc().program_addr(), text);
+        l1_write32(Mailbox::nc().program_len(), count);
+        for thread in 0..3 {
+            let role = Mailbox::of(thread);
+            l1_write32(role.program_addr(), slot[3 + thread as usize]);
+            l1_write32(role.program_len(), words[3 + thread as usize]);
+        }
+        l1_write32(mb.enables(), enables);
+    }
+    put(mb, RESIDENT, requested);
+    put(mb, RESIDENT_HI, hi);
+    put(mb, RESIDENT_LO, lo);
+    publish();
+}
+
+
 /// Install this tile's live CB interface from the pristine copy the host staged
 /// at the address the descriptor names, so a launch does not carry the table.
 /// tt-metal's BRISC does the same from the launch message before it releases the
@@ -148,7 +608,7 @@ pub fn install_iface(mb: Mailbox) {
     }
     let pristine = get(mb, IFACE_ADDR);
     if words > IFACE_CAPACITY || pristine == 0 {
-        fail_in(mb, panic_code::EXPLICIT);
+        fail_in(mb, code::INSTALL_IFACE);
     }
     // The arguments' third word is the address the compiler gave the CB
     // interface (`args_for` in `src/runtime.rs`).
@@ -208,7 +668,7 @@ pub fn run_setup(mb: Mailbox, generation: u32) {
         }
         // SAFETY: as above.
         if unsafe { l1_read32(t0.status()) } == status::PANICKED {
-            fail_in(mb, panic_code::EXPLICIT);
+            fail_in(mb, code::SETUP_PANIC);
         }
     }
     // SAFETY: as above.
@@ -225,8 +685,10 @@ pub fn run_setup(mb: Mailbox, generation: u32) {
 /// Returns how many workers were started, which is what [`join_workers`] waits
 /// for. The blocks are written before any generation is, and each pass is
 /// drained, so no worker can read a half-written block: the generation is the
-/// word that lets a worker read its arguments.
-pub fn fan_out(mb: Mailbox) -> u32 {
+/// word that lets a worker read its arguments. `slot` is the ring slot the
+/// blocks belong to, which each worker's B needs to point its own roles at the
+/// same arrays; [`RING_NONE`] when the module has no ring.
+pub fn fan_out(mb: Mailbox, slot: u32) -> u32 {
     let count = get(mb, COUNT);
     if count == 0 {
         return 0;
@@ -234,7 +696,7 @@ pub fn fan_out(mb: Mailbox) -> u32 {
     let list = u64::from(get(mb, WORKERS));
     let args_words = get(mb, ARGS_WORDS);
     if args_words > SCRATCH_CAPACITY {
-        fail_in(mb, panic_code::EXPLICIT);
+        fail_in(mb, code::FANOUT_ARGS);
     }
     let writer_offset = get(mb, WRITER_OFFSET);
     let me = endpoint(get(mb, SELF));
@@ -288,12 +750,43 @@ pub fn fan_out(mb: Mailbox) -> u32 {
                     },
                     me,
                 ) {
-                    fail_in(mb, panic_code::EXPLICIT);
+                    fail_in(mb, code::FANOUT_BLOCK);
                 }
             }
             // Before the scratch region is reused for the next block.
             drain();
         }
+    }
+    // The slot index and the module tag, before any generation: each worker's
+    // B repoints its own roles at the same per-generation arrays and loads the
+    // module the slot belongs to. Words 16..19 are the ring slot, the module id
+    // and the record's endpoint/offset, contiguous and 16-byte aligned.
+    if slot != RING_NONE && ring_active(mb) {
+        put(mb, RING_SLOT, slot);
+        publish();
+        for i in 0..count {
+            // SAFETY: as above.
+            let worker = unsafe { l1_read32(list + 4 * u64::from(i)) };
+            if worker == get(mb, SELF) {
+                continue;
+            }
+            let (x, y) = endpoint(worker);
+            if !issue(
+                &Command::Write {
+                    from_local: at(mb, RING_SLOT),
+                    to: Endpoint {
+                        x,
+                        y,
+                        addr: at(mb, RING_SLOT),
+                    },
+                    len: 16,
+                },
+                me,
+            ) {
+                fail_in(mb, code::FANOUT_TAG);
+            }
+        }
+        drain();
     }
     // The generation each worker is to see is the one this launch put in this
     // tile's own mailbox, so the NoC reads it from there: an L1 copy's two
@@ -318,7 +811,7 @@ pub fn fan_out(mb: Mailbox) -> u32 {
             },
             me,
         ) {
-            fail_in(mb, panic_code::EXPLICIT);
+            fail_in(mb, code::FANOUT_GENERATION);
         }
     }
     drain();

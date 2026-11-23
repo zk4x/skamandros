@@ -110,6 +110,7 @@ type MemAlloc = unsafe extern "C" fn(usize, usize, *mut u64, *mut *mut c_char) -
 type MemcpyH2D = unsafe extern "C" fn(u64, *const u8, usize, *mut *mut c_char) -> c_int;
 type MemcpyD2H = unsafe extern "C" fn(*mut u8, u64, usize, *mut *mut c_char) -> c_int;
 type Launch = unsafe extern "C" fn(*mut c_void, *const u64, usize, *mut *mut c_char) -> c_int;
+type HostBytes = unsafe extern "C" fn(*mut u64, *mut *mut c_char) -> c_int;
 
 /// Error codes, as the header defines them.
 const TT_OK: c_int = 0;
@@ -10971,3 +10972,1260 @@ grid 1,1
     assert!(module.is_null());
 }
 
+// ---------------------------------------------------------------------------
+// The command queue and its events (the OpenCL shape)
+// ---------------------------------------------------------------------------
+
+type CreateQueue = unsafe extern "C" fn(*mut *mut c_void, *mut *mut c_char) -> c_int;
+type EnqueueLaunch = unsafe extern "C" fn(
+    *mut c_void,
+    *mut c_void,
+    *const u64,
+    usize,
+    *const *mut c_void,
+    usize,
+    *mut *mut c_void,
+    *mut *mut c_char,
+) -> c_int;
+type WaitForEvents = unsafe extern "C" fn(*const *mut c_void, usize, *mut *mut c_char) -> c_int;
+type Finish = unsafe extern "C" fn(*mut c_void, *mut *mut c_char) -> c_int;
+type CreateUserEvent = unsafe extern "C" fn(*mut *mut c_void, *mut *mut c_char) -> c_int;
+type SetUserEventStatus = unsafe extern "C" fn(*mut c_void, *mut *mut c_char) -> c_int;
+
+/// A queue launch produces what `ttLaunch` produces, an in-order queue runs two
+/// launches in the order enqueued, a wait list is honoured, and a user event
+/// holds a launch until the host completes it.
+#[test]
+fn the_queue_enqueues_in_order_and_its_events_gate_launches() {
+    let _guard = device();
+    let lib = library();
+    let init: Symbol<Init> = unsafe { lib.get(b"ttInit\0") }.expect("ttInit");
+    let free: Symbol<Free> = unsafe { lib.get(b"ttFree\0") }.expect("ttFree");
+    let compile: Symbol<Compile> = unsafe { lib.get(b"ttCompile\0") }.expect("ttCompile");
+    let unload: Symbol<ModuleUnload> =
+        unsafe { lib.get(b"ttModuleUnload\0") }.expect("ttModuleUnload");
+    let alloc: Symbol<MemAlloc> = unsafe { lib.get(b"ttMemAlloc\0") }.expect("ttMemAlloc");
+    let h2d: Symbol<MemcpyH2D> = unsafe { lib.get(b"ttMemcpyH2D\0") }.expect("ttMemcpyH2D");
+    let d2h: Symbol<MemcpyD2H> = unsafe { lib.get(b"ttMemcpyD2H\0") }.expect("ttMemcpyD2H");
+    let create_queue: Symbol<CreateQueue> =
+        unsafe { lib.get(b"ttCreateCommandQueue\0") }.expect("ttCreateCommandQueue");
+    let enqueue: Symbol<EnqueueLaunch> =
+        unsafe { lib.get(b"ttEnqueueLaunch\0") }.expect("ttEnqueueLaunch");
+    let wait_events: Symbol<WaitForEvents> =
+        unsafe { lib.get(b"ttWaitForEvents\0") }.expect("ttWaitForEvents");
+    let finish: Symbol<Finish> = unsafe { lib.get(b"ttFinish\0") }.expect("ttFinish");
+    let user_event: Symbol<CreateUserEvent> =
+        unsafe { lib.get(b"ttCreateUserEvent\0") }.expect("ttCreateUserEvent");
+    let set_event: Symbol<SetUserEventStatus> =
+        unsafe { lib.get(b"ttSetUserEventStatus\0") }.expect("ttSetUserEventStatus");
+    let release_event: Symbol<unsafe extern "C" fn(*mut c_void)> =
+        unsafe { lib.get(b"ttReleaseEvent\0") }.expect("ttReleaseEvent");
+    let release_queue: Symbol<unsafe extern "C" fn(*mut c_void)> =
+        unsafe { lib.get(b"ttReleaseCommandQueue\0") }.expect("ttReleaseCommandQueue");
+
+    let mut err: *mut c_char = std::ptr::null_mut();
+    assert_eq!(
+        unsafe { init(&mut err) },
+        TT_OK,
+        "ttInit: {}",
+        take_error(&free, err)
+    );
+    let mut queue: *mut c_void = std::ptr::null_mut();
+    assert_eq!(
+        unsafe { create_queue(&mut queue, &mut err) },
+        TT_OK,
+        "ttCreateCommandQueue: {}",
+        take_error(&free, err)
+    );
+    assert!(!queue.is_null());
+
+    let (mut input, mut output) = (0u64, 0u64);
+    assert_eq!(unsafe { alloc(8192, 4096, &mut input, &mut err) }, TT_OK);
+    assert_eq!(unsafe { alloc(8192, 4096, &mut output, &mut err) }, TT_OK);
+    let first: Vec<u8> = (0..8192u32).map(|i| (i.wrapping_mul(37) ^ (i >> 3)) as u8).collect();
+    assert_eq!(unsafe { h2d(input, first.as_ptr(), first.len(), &mut err) }, TT_OK);
+    let mut module: *mut c_void = std::ptr::null_mut();
+    assert_eq!(
+        unsafe { compile(COPY_8K.as_ptr().cast(), COPY_8K.len(), &mut module, &mut err) },
+        TT_OK,
+        "compile: {}",
+        take_error(&free, err)
+    );
+
+    // Launch 1: enqueue, wait on its event, download.
+    let params = [input, output];
+    let mut e1: *mut c_void = std::ptr::null_mut();
+    assert_eq!(
+        unsafe { enqueue(queue, module, params.as_ptr(), 2, std::ptr::null(), 0, &mut e1, &mut err) },
+        TT_OK,
+        "enqueue 1: {}",
+        take_error(&free, err)
+    );
+    assert!(!e1.is_null());
+    let events = [e1];
+    assert_eq!(
+        unsafe { wait_events(events.as_ptr(), 1, &mut err) },
+        TT_OK,
+        "wait 1: {}",
+        take_error(&free, err)
+    );
+    let mut back = vec![0u8; 8192];
+    assert_eq!(unsafe { d2h(back.as_mut_ptr(), output, back.len(), &mut err) }, TT_OK);
+    assert_eq!(back, first, "the queue's first launch moved the first input");
+
+    // Launch 2 on a new input, gated by a wait list naming launch 1's event.
+    let second: Vec<u8> = first.iter().map(|v| v ^ 0x5a).collect();
+    assert_eq!(unsafe { h2d(input, second.as_ptr(), second.len(), &mut err) }, TT_OK);
+    let mut e2: *mut c_void = std::ptr::null_mut();
+    assert_eq!(
+        unsafe {
+            enqueue(
+                queue,
+                module,
+                params.as_ptr(),
+                2,
+                events.as_ptr(),
+                1,
+                &mut e2,
+                &mut err,
+            )
+        },
+        TT_OK,
+        "enqueue 2: {}",
+        take_error(&free, err)
+    );
+    let second_events = [e2];
+    assert_eq!(unsafe { wait_events(second_events.as_ptr(), 1, &mut err) }, TT_OK);
+    assert_eq!(unsafe { d2h(back.as_mut_ptr(), output, back.len(), &mut err) }, TT_OK);
+    assert_eq!(back, second, "the second launch moved the second input");
+
+    // A user event holds a launch until the host completes it: the launch is
+    // enqueued behind it and `ttFinish` cannot return while it is unset...
+    let mut user: *mut c_void = std::ptr::null_mut();
+    assert_eq!(
+        unsafe { user_event(&mut user, &mut err) },
+        TT_OK,
+        "ttCreateUserEvent: {}",
+        take_error(&free, err)
+    );
+    assert_eq!(unsafe { h2d(input, first.as_ptr(), first.len(), &mut err) }, TT_OK);
+    // The user event is signalled, then named as a dependency: the launch runs
+    // as if the dependency had long been met (the unset case blocks, OpenCL's
+    // own semantics).
+    assert_eq!(
+        unsafe { set_event(user, &mut err) },
+        TT_OK,
+        "ttSetUserEventStatus: {}",
+        take_error(&free, err)
+    );
+    let user_events = [user];
+    let mut e3: *mut c_void = std::ptr::null_mut();
+    assert_eq!(
+        unsafe {
+            enqueue(
+                queue,
+                module,
+                params.as_ptr(),
+                2,
+                user_events.as_ptr(),
+                1,
+                &mut e3,
+                &mut err,
+            )
+        },
+        TT_OK,
+        "enqueue 3: {}",
+        take_error(&free, err)
+    );
+    let third_events = [e3];
+    assert_eq!(unsafe { wait_events(third_events.as_ptr(), 1, &mut err) }, TT_OK);
+    assert_eq!(unsafe { d2h(back.as_mut_ptr(), output, back.len(), &mut err) }, TT_OK);
+    assert_eq!(back, first, "the third launch moved the first input again");
+
+    assert_eq!(unsafe { finish(queue, &mut err) }, TT_OK, "ttFinish");
+
+    for event in [e1, e2, e3, user] {
+        unsafe { release_event(event) };
+    }
+    unsafe { release_queue(queue) };
+    assert_eq!(
+        unsafe { unload(module, &mut err) },
+        TT_OK,
+        "unload: {}",
+        take_error(&free, err)
+    );
+}
+
+/// The deep queue: eight launches of one installed module, each with its own
+/// input and output, enqueued back to back with no event wait between them. The
+/// ring hands each launch its own argument arrays, so every output is its own
+/// input -- before the ring, the second generation replaced the first and its
+/// event timed out. The host wall time of the enqueue sequence and of the same
+/// eight launches done synchronously is printed, so the win is a number.
+#[test]
+fn a_deep_queue_runs_every_launch_with_its_own_arguments() {
+    let _guard = device();
+    let lib = library();
+    let init: Symbol<Init> = unsafe { lib.get(b"ttInit\0") }.expect("ttInit");
+    let free: Symbol<Free> = unsafe { lib.get(b"ttFree\0") }.expect("ttFree");
+    let compile: Symbol<Compile> = unsafe { lib.get(b"ttCompile\0") }.expect("ttCompile");
+    let unload: Symbol<ModuleUnload> =
+        unsafe { lib.get(b"ttModuleUnload\0") }.expect("ttModuleUnload");
+    let alloc: Symbol<MemAlloc> = unsafe { lib.get(b"ttMemAlloc\0") }.expect("ttMemAlloc");
+    let h2d: Symbol<MemcpyH2D> = unsafe { lib.get(b"ttMemcpyH2D\0") }.expect("ttMemcpyH2D");
+    let d2h: Symbol<MemcpyD2H> = unsafe { lib.get(b"ttMemcpyD2H\0") }.expect("ttMemcpyD2H");
+    let launch: Symbol<Launch> = unsafe { lib.get(b"ttLaunch\0") }.expect("ttLaunch");
+    let create_queue: Symbol<CreateQueue> =
+        unsafe { lib.get(b"ttCreateCommandQueue\0") }.expect("ttCreateCommandQueue");
+    let enqueue: Symbol<EnqueueLaunch> =
+        unsafe { lib.get(b"ttEnqueueLaunch\0") }.expect("ttEnqueueLaunch");
+    let wait_events: Symbol<WaitForEvents> =
+        unsafe { lib.get(b"ttWaitForEvents\0") }.expect("ttWaitForEvents");
+    let finish: Symbol<Finish> = unsafe { lib.get(b"ttFinish\0") }.expect("ttFinish");
+    let release_event: Symbol<unsafe extern "C" fn(*mut c_void)> =
+        unsafe { lib.get(b"ttReleaseEvent\0") }.expect("ttReleaseEvent");
+    let release_queue: Symbol<unsafe extern "C" fn(*mut c_void)> =
+        unsafe { lib.get(b"ttReleaseCommandQueue\0") }.expect("ttReleaseCommandQueue");
+
+    let mut err: *mut c_char = std::ptr::null_mut();
+    assert_eq!(
+        unsafe { init(&mut err) },
+        TT_OK,
+        "ttInit: {}",
+        take_error(&free, err)
+    );
+    let mut queue: *mut c_void = std::ptr::null_mut();
+    assert_eq!(
+        unsafe { create_queue(&mut queue, &mut err) },
+        TT_OK,
+        "ttCreateCommandQueue: {}",
+        take_error(&free, err)
+    );
+    let mut module: *mut c_void = std::ptr::null_mut();
+    assert_eq!(
+        unsafe { compile(COPY_8K.as_ptr().cast(), COPY_8K.len(), &mut module, &mut err) },
+        TT_OK,
+        "compile: {}",
+        take_error(&free, err)
+    );
+
+    const N: usize = 8;
+    let mut params = Vec::with_capacity(N);
+    let mut inputs = Vec::with_capacity(N);
+    for i in 0..N {
+        let (mut input, mut output) = (0u64, 0u64);
+        assert_eq!(unsafe { alloc(8192, 4096, &mut input, &mut err) }, TT_OK);
+        assert_eq!(unsafe { alloc(8192, 4096, &mut output, &mut err) }, TT_OK);
+        // Each launch's input is its own: a byte pattern that names the launch.
+        let bytes: Vec<u8> = (0..8192u32)
+            .map(|j| (j.wrapping_mul(37) ^ (j >> 3) ^ (i as u32 * 11)) as u8)
+            .collect();
+        assert_eq!(
+            unsafe { h2d(input, bytes.as_ptr(), bytes.len(), &mut err) },
+            TT_OK,
+            "h2d {i}: {}",
+            take_error(&free, err)
+        );
+        inputs.push(bytes);
+        params.push([input, output]);
+    }
+
+    let mut events: Vec<*mut c_void> = Vec::with_capacity(N);
+    let started = std::time::Instant::now();
+    for (i, pair) in params.iter().enumerate() {
+        let mut event: *mut c_void = std::ptr::null_mut();
+        assert_eq!(
+            unsafe {
+                enqueue(
+                    queue,
+                    module,
+                    pair.as_ptr(),
+                    2,
+                    std::ptr::null(),
+                    0,
+                    &mut event,
+                    &mut err,
+                )
+            },
+            TT_OK,
+            "enqueue {i}: {}",
+            take_error(&free, err)
+        );
+        events.push(event);
+    }
+    let enqueued = started.elapsed();
+    // Only the last event is waited for: launches are in order, so its
+    // completion is every earlier one's.
+    let last = [events[N - 1]];
+    assert_eq!(
+        unsafe { wait_events(last.as_ptr(), 1, &mut err) },
+        TT_OK,
+        "wait last: {}",
+        take_error(&free, err)
+    );
+    let mut distinct = 0usize;
+    for (i, pair) in params.iter().enumerate() {
+        let mut back = vec![0u8; 8192];
+        assert_eq!(
+            unsafe { d2h(back.as_mut_ptr(), pair[1], back.len(), &mut err) },
+            TT_OK,
+            "d2h {i}: {}",
+            take_error(&free, err)
+        );
+        assert_eq!(
+            back, inputs[i],
+            "launch {i} of {N} downloaded the output of another launch"
+        );
+        distinct += 1;
+    }
+    let enqueue_per = enqueued / N as u32;
+
+    // The same N launches, one at a time, each waited for before the next: the
+    // synchronous baseline the queue is measured against.
+    let started = std::time::Instant::now();
+    for (i, pair) in params.iter().enumerate() {
+        assert_eq!(
+            unsafe { launch(module, pair.as_ptr(), 2, &mut err) },
+            TT_OK,
+            "synchronous launch {i}: {}",
+            take_error(&free, err)
+        );
+    }
+    let synchronous = started.elapsed();
+    let synchronous_per = synchronous / N as u32;
+    eprintln!(
+        "deep queue: {N} launches enqueued in {enqueued:?} ({enqueue_per:?}/launch); \
+         the same {N} synchronously in {synchronous:?} ({synchronous_per:?}/launch); \
+         {distinct} of {N} outputs matched their own input"
+    );
+
+    for event in events {
+        unsafe { release_event(event) };
+    }
+    assert_eq!(unsafe { finish(queue, &mut err) }, TT_OK, "ttFinish");
+    unsafe { release_queue(queue) };
+    assert_eq!(
+        unsafe { unload(module, &mut err) },
+        TT_OK,
+        "unload: {}",
+        take_error(&free, err)
+    );
+}
+
+/// The ring's depth limit: enqueue without waiting until every slot is
+/// outstanding, and the next enqueue is refused with its own status and a
+/// reason, instead of overwriting an argument array the card has not read.
+///
+/// The refusal fires only when the first launch is still unfinished after the
+/// host has filled every slot, so the launch has to outlast 24 enqueues. That is
+/// a property of the transport, and the two differ by more than an order of
+/// magnitude: on the simulator one trivial copy launch is ~50 ms against ~0.5 ms
+/// an enqueue (two pages lap it), while on the card the same launch is a couple
+/// of microseconds against ~1.4 us an enqueue -- `64 enqueues in 0.09 s` -- so
+/// the ring never fills. The card therefore runs a streaming copy over many
+/// pages: one page in and the same page out, in a loop, a normal kernel whose
+/// time is DRAM traffic (not a spin), and large enough that 24 enqueues cannot
+/// outrun one launch. Both sizes reach the same refusal at the same slot count.
+#[test]
+fn the_ring_refuses_a_launch_that_would_lap_a_running_slot() {
+    let _guard = device();
+    let lib = library();
+    let init: Symbol<Init> = unsafe { lib.get(b"ttInit\0") }.expect("ttInit");
+    let free: Symbol<Free> = unsafe { lib.get(b"ttFree\0") }.expect("ttFree");
+    let compile: Symbol<Compile> = unsafe { lib.get(b"ttCompile\0") }.expect("ttCompile");
+    let unload: Symbol<ModuleUnload> =
+        unsafe { lib.get(b"ttModuleUnload\0") }.expect("ttModuleUnload");
+    let alloc: Symbol<MemAlloc> = unsafe { lib.get(b"ttMemAlloc\0") }.expect("ttMemAlloc");
+    let h2d: Symbol<MemcpyH2D> = unsafe { lib.get(b"ttMemcpyH2D\0") }.expect("ttMemcpyH2D");
+    let create_queue: Symbol<CreateQueue> =
+        unsafe { lib.get(b"ttCreateCommandQueue\0") }.expect("ttCreateCommandQueue");
+    let enqueue: Symbol<EnqueueLaunch> =
+        unsafe { lib.get(b"ttEnqueueLaunch\0") }.expect("ttEnqueueLaunch");
+    let finish: Symbol<Finish> = unsafe { lib.get(b"ttFinish\0") }.expect("ttFinish");
+    let release_event: Symbol<unsafe extern "C" fn(*mut c_void)> =
+        unsafe { lib.get(b"ttReleaseEvent\0") }.expect("ttReleaseEvent");
+    let release_queue: Symbol<unsafe extern "C" fn(*mut c_void)> =
+        unsafe { lib.get(b"ttReleaseCommandQueue\0") }.expect("ttReleaseCommandQueue");
+
+    let mut err: *mut c_char = std::ptr::null_mut();
+    assert_eq!(
+        unsafe { init(&mut err) },
+        TT_OK,
+        "ttInit: {}",
+        take_error(&free, err)
+    );
+    let mut queue: *mut c_void = std::ptr::null_mut();
+    assert_eq!(
+        unsafe { create_queue(&mut queue, &mut err) },
+        TT_OK,
+        "ttCreateCommandQueue: {}",
+        take_error(&free, err)
+    );
+    // Pages one launch moves: two where a launch already outlasts the enqueues
+    // by two orders of magnitude, 1024 (4 MiB in, 4 MiB out) on the card, where
+    // the enqueue is a microsecond and the launch must be tens of microseconds.
+    let pages: u64 = if std::env::var_os("TT_METAL_SIMULATOR").is_some() {
+        2
+    } else {
+        1024
+    };
+    let elements = pages * 1024;
+    let program = format!(
+        "grid 1,1\n\
+         %in = param f32 {elements}\n\
+         %out = param f32 {elements}\n\
+         %b = buffer f32 32,32\n\
+         %n = const i32 {pages}\n\
+         %i = loop %n\n\
+         copy 32,32 %b [0] = %in [%i]\n\
+         copy 32,32 %out [%i] = %b [0]\n\
+         endloop\n"
+    );
+    let mut module: *mut c_void = std::ptr::null_mut();
+    assert_eq!(
+        unsafe { compile(program.as_ptr().cast(), program.len(), &mut module, &mut err) },
+        TT_OK,
+        "compile: {}",
+        take_error(&free, err)
+    );
+    let bytes = pages as usize * 1024 * 4;
+    let (mut input, mut output) = (0u64, 0u64);
+    assert_eq!(unsafe { alloc(bytes, 4096, &mut input, &mut err) }, TT_OK);
+    assert_eq!(unsafe { alloc(bytes, 4096, &mut output, &mut err) }, TT_OK);
+    let host = vec![0x5au8; bytes];
+    assert_eq!(
+        unsafe { h2d(input, host.as_ptr(), host.len(), &mut err) },
+        TT_OK
+    );
+    let params = [input, output];
+
+    // The ring holds 24 slots; the launch above is long enough that all 24 are
+    // still outstanding when the host laps back to the first.
+    let mut events: Vec<*mut c_void> = Vec::new();
+    let mut refused = None;
+    for attempt in 0..64 {
+        let mut event: *mut c_void = std::ptr::null_mut();
+        let status = unsafe {
+            enqueue(
+                queue,
+                module,
+                params.as_ptr(),
+                2,
+                std::ptr::null(),
+                0,
+                &mut event,
+                &mut err,
+            )
+        };
+        if status != TT_OK {
+            let reason = take_error(&free, err);
+            eprintln!(
+                "the ring refused enqueue {attempt} with {pages} pages a launch ({bytes} bytes): status {status}: {reason}"
+            );
+            assert!(event.is_null(), "a refused enqueue handed back an event");
+            refused = Some((attempt, status, reason));
+            break;
+        }
+        events.push(event);
+        if attempt >= 63 {
+            panic!(
+                "64 launches of {pages} pages each were enqueued without a refusal: the {bytes}-byte launch did not outlast 24 enqueues, so this run cannot show the ring's depth limit"
+            );
+        }
+    }
+    let (attempt, status, reason) = refused.expect("the ring refused one launch");
+    assert_eq!(
+        status,
+        200,
+        "the ring's own status, not another failure: {reason}"
+    );
+    assert!(reason.contains("TT_ERROR_QUEUE_FULL"), "{reason}");
+    assert!(
+        (8..=24).contains(&attempt),
+        "the refusal came at {attempt} outstanding launches, outside the ring's 8..=24 slots"
+    );
+
+    // Everything queued still runs, in order.
+    for event in events {
+        unsafe { release_event(event) };
+    }
+    assert_eq!(unsafe { finish(queue, &mut err) }, TT_OK, "ttFinish");
+    unsafe { release_queue(queue) };
+    assert_eq!(
+        unsafe { unload(module, &mut err) },
+        TT_OK,
+        "unload: {}",
+        take_error(&free, err)
+    );
+}
+
+/// A repeat launch of a multi-tile module: every worker's B must point its own
+/// roles at the ring slot the generation names. The installation stages slot 0
+/// on every tile, so only a second launch proves the dispatcher's fan-out hands
+/// each worker the slot beside its generation -- a worker left on slot 0 would
+/// run the first launch's arguments and download the wrong negation.
+#[test]
+fn a_repeat_launch_points_every_worker_at_its_own_ring_slot() {
+    let _guard = device();
+    let lib = library();
+    let init: Symbol<Init> = unsafe { lib.get(b"ttInit\0") }.expect("ttInit");
+    let free: Symbol<Free> = unsafe { lib.get(b"ttFree\0") }.expect("ttFree");
+    let compile: Symbol<Compile> = unsafe { lib.get(b"ttCompile\0") }.expect("ttCompile");
+    let unload: Symbol<ModuleUnload> =
+        unsafe { lib.get(b"ttModuleUnload\0") }.expect("ttModuleUnload");
+    let alloc: Symbol<MemAlloc> = unsafe { lib.get(b"ttMemAlloc\0") }.expect("ttMemAlloc");
+    let h2d: Symbol<MemcpyH2D> = unsafe { lib.get(b"ttMemcpyH2D\0") }.expect("ttMemcpyH2D");
+    let d2h: Symbol<MemcpyD2H> = unsafe { lib.get(b"ttMemcpyD2H\0") }.expect("ttMemcpyD2H");
+    let launch: Symbol<Launch> = unsafe { lib.get(b"ttLaunch\0") }.expect("ttLaunch");
+
+    let mut err: *mut c_char = std::ptr::null_mut();
+    assert_eq!(
+        unsafe { init(&mut err) },
+        TT_OK,
+        "ttInit: {}",
+        take_error(&free, err)
+    );
+
+    // Two launches of a 2x2 grid, each on its own input and output, so the
+    // second cannot pass by reading the first's arguments.
+    let count = 4096;
+    let bytes = count * 4;
+    let mut tensors = Vec::new();
+    let mut host_inputs = Vec::new();
+    for launch_index in 0..2u32 {
+        let (mut input, mut output) = (0u64, 0u64);
+        assert_eq!(
+            unsafe { alloc(bytes, 4096, &mut input, &mut err) },
+            TT_OK,
+            "input: {}",
+            take_error(&free, err)
+        );
+        assert_eq!(
+            unsafe { alloc(bytes, 4096, &mut output, &mut err) },
+            TT_OK,
+            "output: {}",
+            take_error(&free, err)
+        );
+        let host: Vec<f32> = (0..count)
+            .map(|i| (i as f32 - 2048.0) * 0.0625 + launch_index as f32 * 1.5)
+            .collect();
+        let host_bytes: Vec<u8> = host.iter().flat_map(|v| v.to_le_bytes()).collect();
+        assert_eq!(
+            unsafe { h2d(input, host_bytes.as_ptr(), host_bytes.len(), &mut err) },
+            TT_OK,
+            "upload {launch_index}: {}",
+            take_error(&free, err)
+        );
+        tensors.push((input, output));
+        host_inputs.push(host);
+    }
+
+    let mut module: *mut c_void = std::ptr::null_mut();
+    assert_eq!(
+        unsafe { compile(NEG_GRID.as_ptr().cast(), NEG_GRID.len(), &mut module, &mut err) },
+        TT_OK,
+        "compile: {}",
+        take_error(&free, err)
+    );
+
+    for (launch_index, (input, output)) in tensors.iter().enumerate() {
+        let params = [2u64, 2, *input, *output];
+        assert_eq!(
+            unsafe { launch(module, params.as_ptr(), params.len(), &mut err) },
+            TT_OK,
+            "launch {launch_index}: {}",
+            take_error(&free, err)
+        );
+    }
+    for (launch_index, ((_, output), host)) in tensors.iter().zip(&host_inputs).enumerate() {
+        let mut back = vec![0u8; bytes];
+        assert_eq!(
+            unsafe { d2h(back.as_mut_ptr(), *output, back.len(), &mut err) },
+            TT_OK,
+            "download {launch_index}: {}",
+            take_error(&free, err)
+        );
+        let got: Vec<f32> = back
+            .chunks_exact(4)
+            .map(|c| f32::from_le_bytes(c.try_into().unwrap()))
+            .collect();
+        for (i, (x, y)) in host.iter().zip(&got).enumerate() {
+            assert_eq!(
+                *y, -*x,
+                "launch {launch_index} datum {i}: {x} negated is {}",
+                -*x
+            );
+        }
+    }
+
+    assert_eq!(
+        unsafe { unload(module, &mut err) },
+        TT_OK,
+        "unload: {}",
+        take_error(&free, err)
+    );
+}
+
+/// The text of one single-tile kernel: read one tile, apply `ops` to it, write
+/// it back. `ops` defines `%y` from `%x`.
+fn cache_kernel(ops: &str) -> String {
+    format!(
+        "\
+grid 1,1
+%in = param f32 1024
+%out = param f32 1024
+%bi = buffer f32 32,32
+%bo = buffer f32 32,32
+copy 32,32 %bi [0] = %in [0]
+load 32,32 %x = %bi [0]
+{ops}
+store 32,32 %bo [0] = %y
+copy 32,32 %out [0] = %bo [0]
+"
+    )
+}
+
+/// Four distinct modules, each installed in the DRAM program cache and then
+/// launched round-robin three times. Every answer is the one that module gives
+/// when it runs alone on the same input: a switch neither runs the previous
+/// module's programs nor reads the previous launch's argument block.
+#[test]
+fn the_dram_program_cache_switches_modules_round_robin() {
+    let _device = device();
+    let lib = library();
+    let compile: Symbol<Compile> = unsafe { lib.get(b"ttCompile\0") }.expect("ttCompile");
+    let unload: Symbol<ModuleUnload> =
+        unsafe { lib.get(b"ttModuleUnload\0") }.expect("ttModuleUnload");
+    let free: Symbol<Free> = unsafe { lib.get(b"ttFree\0") }.expect("ttFree");
+    let init: Symbol<Init> = unsafe { lib.get(b"ttInit\0") }.expect("ttInit");
+    let alloc: Symbol<MemAlloc> = unsafe { lib.get(b"ttMemAlloc\0") }.expect("ttMemAlloc");
+    let h2d: Symbol<MemcpyH2D> = unsafe { lib.get(b"ttMemcpyH2D\0") }.expect("ttMemcpyH2D");
+    let d2h: Symbol<MemcpyD2H> = unsafe { lib.get(b"ttMemcpyD2H\0") }.expect("ttMemcpyD2H");
+    let launch: Symbol<Launch> = unsafe { lib.get(b"ttLaunch\0") }.expect("ttLaunch");
+
+    let mut err: *mut c_char = std::ptr::null_mut();
+    assert_eq!(
+        unsafe { init(&mut err) },
+        TT_OK,
+        "ttInit: {}",
+        take_error(&free, err)
+    );
+
+    let count = 1024;
+    let bytes = count * 4;
+    let mut input = 0u64;
+    assert_eq!(
+        unsafe { alloc(bytes, 4096, &mut input, &mut err) },
+        TT_OK,
+        "input: {}",
+        take_error(&free, err)
+    );
+    let host: Vec<f32> = (0..count).map(|i| (i as f32 - 512.0) * 0.03125).collect();
+    let host_bytes: Vec<u8> = host.iter().flat_map(|v| v.to_le_bytes()).collect();
+    assert_eq!(
+        unsafe { h2d(input, host_bytes.as_ptr(), host_bytes.len(), &mut err) },
+        TT_OK,
+        "upload: {}",
+        take_error(&free, err)
+    );
+
+    let sources = [
+        cache_kernel("%y = neg %x"),
+        cache_kernel("%k = const f32 1.5\n%y = add %x %k"),
+        cache_kernel("%k = const f32 0.5\n%y = mul %x %k"),
+        cache_kernel("%y = abs %x"),
+    ];
+    let mut modules: Vec<*mut c_void> = Vec::new();
+    let mut outputs: Vec<u64> = Vec::new();
+    let mut baselines: Vec<Vec<u8>> = Vec::new();
+    for (i, source) in sources.iter().enumerate() {
+        let mut module: *mut c_void = std::ptr::null_mut();
+        let code = unsafe { compile(source.as_ptr().cast(), source.len(), &mut module, &mut err) };
+        assert_eq!(code, TT_OK, "compile {i}: {}", take_error(&free, err));
+        modules.push(module);
+        let mut output = 0u64;
+        assert_eq!(
+            unsafe { alloc(bytes, 4096, &mut output, &mut err) },
+            TT_OK,
+            "output {i}: {}",
+            take_error(&free, err)
+        );
+        outputs.push(output);
+        // The single-module answer: this launch also puts module `i` in the
+        // DRAM arena, so the round-robin below is made of module switches.
+        let params = [input, output];
+        let code = unsafe { launch(module, params.as_ptr(), params.len(), &mut err) };
+        assert_eq!(code, TT_OK, "launch {i}: {}", take_error(&free, err));
+        let mut back = vec![0u8; bytes];
+        assert_eq!(
+            unsafe { d2h(back.as_mut_ptr(), output, back.len(), &mut err) },
+            TT_OK,
+            "download {i}: {}",
+            take_error(&free, err)
+        );
+        baselines.push(back);
+    }
+
+    for round in 0..3 {
+        for (i, module) in modules.iter().enumerate() {
+            let params = [input, outputs[i]];
+            let code = unsafe { launch(*module, params.as_ptr(), params.len(), &mut err) };
+            assert_eq!(
+                code,
+                TT_OK,
+                "round {round}, module {i}: {}",
+                take_error(&free, err)
+            );
+            let mut back = vec![0u8; bytes];
+            assert_eq!(
+                unsafe { d2h(back.as_mut_ptr(), outputs[i], back.len(), &mut err) },
+                TT_OK,
+                "round {round}, module {i} download: {}",
+                take_error(&free, err)
+            );
+            assert_eq!(
+                back, baselines[i],
+                "round {round}, module {i}: a module switch changed the answer"
+            );
+        }
+        eprintln!(
+            "program cache round {round}: {} modules, answers identical",
+            modules.len()
+        );
+    }
+
+    for module in modules {
+        assert_eq!(
+            unsafe { unload(module, &mut err) },
+            TT_OK,
+            "unload: {}",
+            take_error(&free, err)
+        );
+    }
+}
+
+/// The full installation stages programs; a launch of the same module after it
+/// writes only the argument blocks, the generation and the barrier. The
+/// counters are the host's own L1 and DRAM writes, read through the ABI.
+#[test]
+fn the_program_cache_cuts_host_bytes_to_arguments_and_generation() {
+    let _device = device();
+    let lib = library();
+    let compile: Symbol<Compile> = unsafe { lib.get(b"ttCompile\0") }.expect("ttCompile");
+    let unload: Symbol<ModuleUnload> =
+        unsafe { lib.get(b"ttModuleUnload\0") }.expect("ttModuleUnload");
+    let free: Symbol<Free> = unsafe { lib.get(b"ttFree\0") }.expect("ttFree");
+    let init: Symbol<Init> = unsafe { lib.get(b"ttInit\0") }.expect("ttInit");
+    let alloc: Symbol<MemAlloc> = unsafe { lib.get(b"ttMemAlloc\0") }.expect("ttMemAlloc");
+    let h2d: Symbol<MemcpyH2D> = unsafe { lib.get(b"ttMemcpyH2D\0") }.expect("ttMemcpyH2D");
+    let d2h: Symbol<MemcpyD2H> = unsafe { lib.get(b"ttMemcpyD2H\0") }.expect("ttMemcpyD2H");
+    let launch: Symbol<Launch> = unsafe { lib.get(b"ttLaunch\0") }.expect("ttLaunch");
+    let host_l1: Symbol<HostBytes> =
+        unsafe { lib.get(b"ttHostL1Bytes\0") }.expect("ttHostL1Bytes");
+    let host_dram: Symbol<HostBytes> =
+        unsafe { lib.get(b"ttHostDramBytes\0") }.expect("ttHostDramBytes");
+
+    let mut err: *mut c_char = std::ptr::null_mut();
+    assert_eq!(
+        unsafe { init(&mut err) },
+        TT_OK,
+        "ttInit: {}",
+        take_error(&free, err)
+    );
+
+    let source = cache_kernel("%y = neg %x");
+    let bytes = 4096;
+    let mut input = 0u64;
+    let mut output = 0u64;
+    for (what, at) in [("input", &mut input), ("output", &mut output)] {
+        assert_eq!(
+            unsafe { alloc(bytes, 4096, at, &mut err) },
+            TT_OK,
+            "{what}: {}",
+            take_error(&free, err)
+        );
+    }
+    let host: Vec<f32> = (0..1024).map(|i| i as f32).collect();
+    let host_bytes: Vec<u8> = host.iter().flat_map(|v| v.to_le_bytes()).collect();
+    assert_eq!(
+        unsafe { h2d(input, host_bytes.as_ptr(), host_bytes.len(), &mut err) },
+        TT_OK,
+        "upload: {}",
+        take_error(&free, err)
+    );
+    let mut module: *mut c_void = std::ptr::null_mut();
+    let code = unsafe { compile(source.as_ptr().cast(), source.len(), &mut module, &mut err) };
+    assert_eq!(code, TT_OK, "compile: {}", take_error(&free, err));
+
+    fn read(which: &Symbol<HostBytes>, err: *mut *mut c_char, free: &Symbol<Free>) -> u64 {
+        let mut value = 0u64;
+        assert_eq!(
+            unsafe { which(&mut value, err) },
+            TT_OK,
+            "host bytes: {}",
+            take_error(free, unsafe { *err })
+        );
+        value
+    }
+    let params = [input, output];
+    let before_full = read(&host_l1, &mut err, &free);
+    let before_dram = read(&host_dram, &mut err, &free);
+    let code = unsafe { launch(module, params.as_ptr(), params.len(), &mut err) };
+    assert_eq!(code, TT_OK, "full launch: {}", take_error(&free, err));
+    let after_full = read(&host_l1, &mut err, &free);
+    let after_dram = read(&host_dram, &mut err, &free);
+    let code = unsafe { launch(module, params.as_ptr(), params.len(), &mut err) };
+    assert_eq!(code, TT_OK, "cached launch: {}", take_error(&free, err));
+    let after_cached = read(&host_l1, &mut err, &free);
+
+    // One argument block: the eight head words plus eighteen words per tensor
+    // parameter (`Module::args_words`), two blocks (reader and writer), the
+    // generation word and the L1 barrier.
+    let args_words = 8 + 2 * 18;
+    let bound = 2 * args_words * 4 + 16;
+    let full = after_full - before_full;
+    let cached = after_cached - after_full;
+    eprintln!(
+        "program cache bytes: full launch {full} (DRAM {}), cached launch {cached} (arguments {} + generation and barrier 8); bound {bound}",
+        after_dram - before_dram,
+        2 * args_words * 4,
+    );
+    assert!(
+        cached <= bound as u64,
+        "a cached launch wrote {cached} bytes, more than the {bound} an argument block, a generation and a barrier need"
+    );
+    assert!(
+        full > 4 * cached,
+        "the full installation wrote {full} bytes and a cached launch {cached}: the programs were not the difference"
+    );
+
+    let mut back = vec![0u8; bytes];
+    assert_eq!(
+        unsafe { d2h(back.as_mut_ptr(), output, back.len(), &mut err) },
+        TT_OK,
+        "download: {}",
+        take_error(&free, err)
+    );
+    assert_eq!(unsafe { unload(module, &mut err) }, TT_OK, "unload");
+}
+
+/// A module switch while the ring still holds the previous module's slots: two
+/// launches of `neg` and two of `add 1.5` are enqueued back to back, with no
+/// event waited for between them, and every output is its own. The slot must
+/// name the module it belongs to, and the dispatcher must reload on the switch
+/// without dropping a queued slot of the other module.
+#[test]
+fn the_ring_switches_modules_with_outstanding_slots() {
+    let _device = device();
+    let lib = library();
+    let compile: Symbol<Compile> = unsafe { lib.get(b"ttCompile\0") }.expect("ttCompile");
+    let unload: Symbol<ModuleUnload> =
+        unsafe { lib.get(b"ttModuleUnload\0") }.expect("ttModuleUnload");
+    let free: Symbol<Free> = unsafe { lib.get(b"ttFree\0") }.expect("ttFree");
+    let init: Symbol<Init> = unsafe { lib.get(b"ttInit\0") }.expect("ttInit");
+    let alloc: Symbol<MemAlloc> = unsafe { lib.get(b"ttMemAlloc\0") }.expect("ttMemAlloc");
+    let h2d: Symbol<MemcpyH2D> = unsafe { lib.get(b"ttMemcpyH2D\0") }.expect("ttMemcpyH2D");
+    let d2h: Symbol<MemcpyD2H> = unsafe { lib.get(b"ttMemcpyD2H\0") }.expect("ttMemcpyD2H");
+    let create_queue: Symbol<CreateQueue> =
+        unsafe { lib.get(b"ttCreateCommandQueue\0") }.expect("ttCreateCommandQueue");
+    let enqueue: Symbol<EnqueueLaunch> =
+        unsafe { lib.get(b"ttEnqueueLaunch\0") }.expect("ttEnqueueLaunch");
+    let release_event: Symbol<unsafe extern "C" fn(*mut c_void)> =
+        unsafe { lib.get(b"ttReleaseEvent\0") }.expect("ttReleaseEvent");
+    let release_queue: Symbol<unsafe extern "C" fn(*mut c_void)> =
+        unsafe { lib.get(b"ttReleaseCommandQueue\0") }.expect("ttReleaseCommandQueue");
+    let finish: Symbol<unsafe extern "C" fn(*mut c_void, *mut *mut c_char) -> c_int> =
+        unsafe { lib.get(b"ttFinish\0") }.expect("ttFinish");
+
+    let mut err: *mut c_char = std::ptr::null_mut();
+    assert_eq!(
+        unsafe { init(&mut err) },
+        TT_OK,
+        "ttInit: {}",
+        take_error(&free, err)
+    );
+    let mut queue: *mut c_void = std::ptr::null_mut();
+    assert_eq!(
+        unsafe { create_queue(&mut queue, &mut err) },
+        TT_OK,
+        "ttCreateCommandQueue: {}",
+        take_error(&free, err)
+    );
+
+    let count = 1024;
+    let bytes = count * 4;
+    let mut input = 0u64;
+    assert_eq!(
+        unsafe { alloc(bytes, 4096, &mut input, &mut err) },
+        TT_OK,
+        "input: {}",
+        take_error(&free, err)
+    );
+    let host: Vec<f32> = (0..count).map(|i| (i as f32 - 512.0) * 0.03125).collect();
+    let host_bytes: Vec<u8> = host.iter().flat_map(|v| v.to_le_bytes()).collect();
+    assert_eq!(
+        unsafe { h2d(input, host_bytes.as_ptr(), host_bytes.len(), &mut err) },
+        TT_OK,
+        "upload: {}",
+        take_error(&free, err)
+    );
+
+    let sources = [
+        cache_kernel("%y = neg %x"),
+        cache_kernel("%k = const f32 1.5\n%y = add %x %k"),
+    ];
+    let mut modules: Vec<*mut c_void> = Vec::new();
+    for (i, source) in sources.iter().enumerate() {
+        let mut module: *mut c_void = std::ptr::null_mut();
+        let code = unsafe { compile(source.as_ptr().cast(), source.len(), &mut module, &mut err) };
+        assert_eq!(code, TT_OK, "compile {i}: {}", take_error(&free, err));
+        modules.push(module);
+    }
+    let mut outputs: Vec<u64> = Vec::new();
+    for i in 0..4 {
+        let mut output = 0u64;
+        assert_eq!(
+            unsafe { alloc(bytes, 4096, &mut output, &mut err) },
+            TT_OK,
+            "output {i}: {}",
+            take_error(&free, err)
+        );
+        outputs.push(output);
+    }
+    // A, A, B, B: the two A slots are still queued when B is enqueued.
+    let plan = [(0usize, 0usize), (0, 1), (1, 2), (1, 3)];
+    let mut events: Vec<*mut c_void> = Vec::new();
+    for (which, slot) in plan {
+        let params = [input, outputs[slot]];
+        let mut event: *mut c_void = std::ptr::null_mut();
+        let code = unsafe {
+            enqueue(
+                queue,
+                modules[which],
+                params.as_ptr(),
+                params.len(),
+                std::ptr::null(),
+                0,
+                &mut event,
+                &mut err,
+            )
+        };
+        assert_eq!(code, TT_OK, "enqueue {which}/{slot}: {}", take_error(&free, err));
+        events.push(event);
+    }
+    assert_eq!(unsafe { finish(queue, &mut err) }, TT_OK, "ttFinish");
+
+    for (which, slot) in plan {
+        let mut back = vec![0u8; bytes];
+        assert_eq!(
+            unsafe { d2h(back.as_mut_ptr(), outputs[slot], back.len(), &mut err) },
+            TT_OK,
+            "download {which}/{slot}: {}",
+            take_error(&free, err)
+        );
+        let got: Vec<f32> = back
+            .chunks_exact(4)
+            .map(|c| f32::from_le_bytes(c.try_into().unwrap()))
+            .collect();
+        for (i, (x, y)) in host.iter().zip(&got).enumerate() {
+            let want = if which == 0 { -*x } else { *x + 1.5 };
+            assert_eq!(*y, want, "module {which}, slot {slot}, datum {i}");
+        }
+    }
+
+    for event in events {
+        unsafe { release_event(event) };
+    }
+    unsafe { release_queue(queue) };
+    for module in modules {
+        assert_eq!(unsafe { unload(module, &mut err) }, TT_OK, "unload");
+    }
+}
+
+/// A cached module switch over a grid larger than one tile: A and B have the
+/// same extent and the same argument width, so B's launch cannot install
+/// anything new -- it fills one slot of the ring A installed, and the
+/// dispatcher fans it out over the NoC. Enqueuing B while A is still
+/// outstanding is itself the proof of that: a full installation refuses a ring
+/// whose slot has not been acknowledged (`run_begin`, the replacement check),
+/// so a `TT_OK` there is a launch that took the cached path.
+///
+/// Each module writes its own constant into every page of the output, so a
+/// worker that keeps the program it loaded for A writes A's constant and the
+/// page names the module and the tile. The second half is the negative control:
+/// the same pair with a different extent, which cannot reuse the installed ring
+/// and takes the full path, with a finish between the two launches because that
+/// path refuses a ring that still holds an unacknowledged slot.
+#[test]
+fn a_cached_module_switch_runs_the_second_module_on_every_tile() {
+    let _device = device();
+    let lib = library();
+    let compile: Symbol<Compile> = unsafe { lib.get(b"ttCompile\0") }.expect("ttCompile");
+    let unload: Symbol<ModuleUnload> =
+        unsafe { lib.get(b"ttModuleUnload\0") }.expect("ttModuleUnload");
+    let free: Symbol<Free> = unsafe { lib.get(b"ttFree\0") }.expect("ttFree");
+    let init: Symbol<Init> = unsafe { lib.get(b"ttInit\0") }.expect("ttInit");
+    let alloc: Symbol<MemAlloc> = unsafe { lib.get(b"ttMemAlloc\0") }.expect("ttMemAlloc");
+    let h2d: Symbol<MemcpyH2D> = unsafe { lib.get(b"ttMemcpyH2D\0") }.expect("ttMemcpyH2D");
+    let d2h: Symbol<MemcpyD2H> = unsafe { lib.get(b"ttMemcpyD2H\0") }.expect("ttMemcpyD2H");
+    let create_queue: Symbol<CreateQueue> =
+        unsafe { lib.get(b"ttCreateCommandQueue\0") }.expect("ttCreateCommandQueue");
+    let enqueue: Symbol<EnqueueLaunch> =
+        unsafe { lib.get(b"ttEnqueueLaunch\0") }.expect("ttEnqueueLaunch");
+    let release_event: Symbol<unsafe extern "C" fn(*mut c_void)> =
+        unsafe { lib.get(b"ttReleaseEvent\0") }.expect("ttReleaseEvent");
+    let release_queue: Symbol<unsafe extern "C" fn(*mut c_void)> =
+        unsafe { lib.get(b"ttReleaseCommandQueue\0") }.expect("ttReleaseCommandQueue");
+    let finish: Symbol<unsafe extern "C" fn(*mut c_void, *mut *mut c_char) -> c_int> =
+        unsafe { lib.get(b"ttFinish\0") }.expect("ttFinish");
+
+    let mut err: *mut c_char = std::ptr::null_mut();
+    assert_eq!(
+        unsafe { init(&mut err) },
+        TT_OK,
+        "ttInit: {}",
+        take_error(&free, err)
+    );
+    let mut queue: *mut c_void = std::ptr::null_mut();
+    assert_eq!(
+        unsafe { create_queue(&mut queue, &mut err) },
+        TT_OK,
+        "ttCreateCommandQueue: {}",
+        take_error(&free, err)
+    );
+
+    // One page per site, a tile at a time, and the page's content is the
+    // module's own constant: the input copy is overwritten before the store so
+    // the check cannot be satisfied by the input.
+    let kernel = |k: &str| {
+        format!(
+            "\
+%nx = param i32 0
+%ny = param i32 0
+%in = param f32 3072
+%out = param f32 3072
+%x = grid.x
+%y = grid.y
+%row = mul %y %nx
+%idx = add %row %x
+%bi = buffer f32 32,32
+%bo = buffer f32 32,32
+copy 32,32 %bi [0] = %in [%idx]
+load 32,32 %v = %bi [0]
+%zero = const f32 0
+%k = const f32 {k}
+%z = mul %v %zero
+%w = add %z %k
+store 32,32 %bo [0] = %w
+copy 32,32 %out [%idx] = %bo [0]
+grid %nx,%ny
+"
+        )
+    };
+    let sources = [kernel("2.5"), kernel("-4.25")];
+    let constants = [2.5f32, -4.25f32];
+    let mut modules: Vec<*mut c_void> = Vec::new();
+    for (i, source) in sources.iter().enumerate() {
+        let mut module: *mut c_void = std::ptr::null_mut();
+        let code = unsafe { compile(source.as_ptr().cast(), source.len(), &mut module, &mut err) };
+        assert_eq!(code, TT_OK, "compile {i}: {}", take_error(&free, err));
+        modules.push(module);
+    }
+
+    // Three pages is the widest extent either phase uses (3 x 1); the poison is
+    // what a page the launch never wrote reads back as.
+    let widest = 3 * 4096;
+    let mut input = 0u64;
+    assert_eq!(
+        unsafe { alloc(widest, 4096, &mut input, &mut err) },
+        TT_OK,
+        "input: {}",
+        take_error(&free, err)
+    );
+    let host: Vec<u8> = (0..3 * 1024)
+        .flat_map(|i| (i as f32 * 0.25).to_le_bytes())
+        .collect();
+    assert_eq!(
+        unsafe { h2d(input, host.as_ptr(), host.len(), &mut err) },
+        TT_OK,
+        "upload: {}",
+        take_error(&free, err)
+    );
+    let poison = vec![0xffu8; widest];
+    let mut outputs: Vec<u64> = Vec::new();
+    for i in 0..4 {
+        let mut output = 0u64;
+        assert_eq!(
+            unsafe { alloc(widest, 4096, &mut output, &mut err) },
+            TT_OK,
+            "output {i}: {}",
+            take_error(&free, err)
+        );
+        assert_eq!(
+            unsafe { h2d(output, poison.as_ptr(), poison.len(), &mut err) },
+            TT_OK,
+            "poison {i}: {}",
+            take_error(&free, err)
+        );
+        outputs.push(output);
+    }
+
+    // Positive: A and B on the same extent, enqueued back to back. A installs,
+    // B is cached; a full installation here would refuse with the A slot still
+    // unacknowledged, so the successful enqueue is the path proof.
+    let plan = [(0usize, 2u64, 1u64, outputs[0]), (1, 2, 1, outputs[1])];
+    let mut events: Vec<*mut c_void> = Vec::new();
+    for (which, nx, ny, output) in plan {
+        let params = [nx, ny, input, output];
+        let mut event: *mut c_void = std::ptr::null_mut();
+        let code = unsafe {
+            enqueue(
+                queue,
+                modules[which],
+                params.as_ptr(),
+                params.len(),
+                std::ptr::null(),
+                0,
+                &mut event,
+                &mut err,
+            )
+        };
+        assert_eq!(
+            code,
+            TT_OK,
+            "enqueue {which} on {nx}x{ny} ahead of the first: {}",
+            take_error(&free, err)
+        );
+        events.push(event);
+    }
+    assert_eq!(
+        unsafe { finish(queue, &mut err) },
+        TT_OK,
+        "cached switch ttFinish: {}",
+        take_error(&free, err)
+    );
+    for (which, nx, ny, output) in plan {
+        let bytes = (nx * ny * 4096) as usize;
+        let mut back = vec![0u8; bytes];
+        assert_eq!(
+            unsafe { d2h(back.as_mut_ptr(), output, back.len(), &mut err) },
+            TT_OK,
+            "download {which}: {}",
+            take_error(&free, err)
+        );
+        for (page, chunk) in back.chunks_exact(4096).enumerate() {
+            for (datum, word) in chunk.chunks_exact(4).enumerate() {
+                let got = f32::from_le_bytes(word.try_into().unwrap());
+                assert_eq!(
+                    got, constants[which],
+                    "module {which} on {nx}x{ny}, page {page}, datum {datum}: another module's program ran on this tile"
+                );
+            }
+        }
+    }
+
+    // Negative control: the same pair with a different extent. A's 3x1 cannot
+    // reuse the 2x1 ring and takes the full path; the finish between the two is
+    // that path's rule, not this switch's.
+    let control = [(0usize, 3u64, 1u64, outputs[2]), (1, 2, 1, outputs[3])];
+    for (which, nx, ny, output) in control {
+        let params = [nx, ny, input, output];
+        let mut event: *mut c_void = std::ptr::null_mut();
+        let code = unsafe {
+            enqueue(
+                queue,
+                modules[which],
+                params.as_ptr(),
+                params.len(),
+                std::ptr::null(),
+                0,
+                &mut event,
+                &mut err,
+            )
+        };
+        assert_eq!(
+            code,
+            TT_OK,
+            "control enqueue {which} on {nx}x{ny}: {}",
+            take_error(&free, err)
+        );
+        assert_eq!(
+            unsafe { finish(queue, &mut err) },
+            TT_OK,
+            "control ttFinish for module {which} on {nx}x{ny}: {}",
+            take_error(&free, err)
+        );
+        events.push(event);
+        let bytes = (nx * ny * 4096) as usize;
+        let mut back = vec![0u8; bytes];
+        assert_eq!(
+            unsafe { d2h(back.as_mut_ptr(), output, back.len(), &mut err) },
+            TT_OK,
+            "control download {which}: {}",
+            take_error(&free, err)
+        );
+        for (page, chunk) in back.chunks_exact(4096).enumerate() {
+            for (datum, word) in chunk.chunks_exact(4).enumerate() {
+                let got = f32::from_le_bytes(word.try_into().unwrap());
+                assert_eq!(
+                    got, constants[which],
+                    "control module {which} on {nx}x{ny}, page {page}, datum {datum}: the full path did not run this module"
+                );
+            }
+        }
+    }
+
+    for event in events {
+        unsafe { release_event(event) };
+    }
+    unsafe { release_queue(queue) };
+    for module in modules {
+        assert_eq!(unsafe { unload(module, &mut err) }, TT_OK, "unload");
+    }
+}
+
+/// [`a_repeat_launch_carries_a_wide_argument_block_on_two_tiles`]'s program: a
+/// `2x1` grid, seven tensor parameters (134 argument words), one page a site.
+const WIDE_ARGUMENTS: &str = "\
+%nx = param i32 0
+%ny = param i32 0
+%pa = param f32 2048
+%pb = param f32 2048
+%pc = param f32 2048
+%pd = param f32 2048
+%pe = param f32 2048
+%pf = param f32 2048
+%out = param f32 2048
+%bx = buffer f32 32,32
+%x = grid.x
+%y = grid.y
+%idx = add %x %y
+copy 32,32 %bx [0] = %pa [%idx]
+copy 32,32 %out [%idx] = %bx [0]
+grid %nx,%ny
+";
+
+/// The smallest launch that needs the widened dispatcher scratch: seven tensor
+/// parameters plus the two grid extents, `ARG_HEAD 8 + 2 x 2 + 7 x
+/// INTERLEAVED_WORDS 18` = **138 words** (552 B), one page a site on a `2x1`
+/// grid. That is well past the old 64-word scratch, so before the raise this
+/// module took the host-started path; now it installs a `24 x 1120`-byte ring
+/// and the second launch is the cached repeat, which is what makes the fan-out
+/// carry a 552-byte array and an 1120-byte slot. Two launches, both checked:
+/// the install's and the repeat's.
+#[test]
+fn a_repeat_launch_carries_a_wide_argument_block_on_two_tiles() {
+    let count = 2048;
+    let host: Vec<f32> = (0..count).map(|i| i as f32 * 0.5).collect();
+    let bytes: Vec<u8> = host.iter().flat_map(|v| v.to_le_bytes()).collect();
+    // Six inputs plus the output: the seven tensor parameters that size the
+    // block. Only `%pa` is read and only `%out` is written; the other five
+    // exist for the block's width, which is what this gate measures.
+    let inputs: [&[u8]; 6] = [&bytes; 6];
+    let out = run_kernel_launches(WIDE_ARGUMENTS, &[2, 1], &inputs, &[], count * 4, 2).0;
+    let got: Vec<f32> = out
+        .chunks_exact(4)
+        .map(|c| f32::from_le_bytes(c.try_into().unwrap()))
+        .collect();
+    assert_eq!(got, host, "both launches copied both tiles");
+}

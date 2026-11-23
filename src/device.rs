@@ -898,6 +898,27 @@ pub(crate) fn hash_words(words: &[u32]) -> u64 {
     })
 }
 
+/// The command ring physically staged on a dispatcher tile: where its slot 0
+/// is, how many slots it has, and the grid whose descriptor is staged beside
+/// it. A module switch is refused while a slot is outstanding because the ring
+/// and the descriptor belong to the module that installed them
+/// (`runtime::run_begin`).
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) struct Ring {
+    /// The tile whose B consumes the ring.
+    pub dispatcher: NocCoord,
+    /// L1 address of slot 0's reader array.
+    pub base: u32,
+    /// Slots in the ring.
+    pub depth: u32,
+    /// Bytes per slot.
+    pub stride: u32,
+    /// Words in one argument array of the slots (the capacity every slot has).
+    pub args_words: u32,
+    /// The grid the descriptor's worker lists were staged for.
+    pub grid: [u32; 2],
+}
+
 /// One Tenstorrent chip, reached through a TLB window.
 ///
 /// The transport is one field: [`Link::Sim`] is the `dlopen`ed simulator, and
@@ -939,6 +960,9 @@ pub struct Device {
     /// has run never repeats: the setup program and the launch that follows it
     /// are two different generations even though they are the first two runs.
     launch_seq: u32,
+    /// The next ring slot a launch of the installed module fills
+    /// (`runtime::dispatch_launch`): `slot = ring_head % depth`.
+    ring_head: u32,
     /// Programs already placed at their L1 address: `(tile, address, words,
     /// hash)`. The program cache is per tile, and a launch only names the
     /// address; an identical program on the same tile is not rewritten.
@@ -954,6 +978,11 @@ pub struct Device {
     /// `insert_host_to_device_barrier` is this written out without knowing the
     /// previous value).
     barrier_flag: u32,
+    /// The command ring staged on the dispatcher tile, if one is. A module
+    /// switch that needs the full path is refused while a slot in this ring is
+    /// still outstanding: the ring belongs to the module that installed it, and
+    /// overwriting it would drop a queued launch.
+    installed_ring: Option<Ring>,
     /// Tiles whose Tensix backend has been released from soft reset. Releasing
     /// is idempotent, and the register read it costs is per launch otherwise.
     backend_released: Vec<NocCoord>,
@@ -976,6 +1005,15 @@ pub struct Device {
     /// `None` until then, and always on the simulator, which serves no host
     /// DMA.
     pub(crate) movers: Option<crate::host_dma::Movers>,
+    /// Every module's DRAM program record (`crate::program_cache`). Written
+    /// once per module; a launch names the record instead of staging programs.
+    pub(crate) program_cache: crate::program_cache::ProgramCache,
+    /// Host bytes written into a tile's L1 since this device opened, and into
+    /// DRAM. The first is the launch cost the program cache is measured by;
+    /// the second says what one module's record cost. Both count only writes
+    /// the host path issues through this driver.
+    host_l1_bytes: u64,
+    host_dram_bytes: u64,
 }
 
 impl Device {
@@ -1012,14 +1050,19 @@ impl Device {
             interleaved: Vec::new(),
             exec_started: Vec::new(),
             launch_seq: 0,
+            ring_head: 0,
             placed: Vec::new(),
             staged: std::collections::HashMap::new(),
             barrier_flag: L1_BARRIER_SET,
+            installed_ring: None,
             backend_released: Vec::new(),
             dram_dirty: false,
             installed: None,
             iface_at: 0,
             movers: None,
+            program_cache: crate::program_cache::ProgramCache::default(),
+            host_l1_bytes: 0,
+            host_dram_bytes: 0,
         }
     }
 
@@ -1746,6 +1789,31 @@ impl Device {
         self.dram.map_or_else(Vec::new, DramModel::channels)
     }
 
+    /// The NoC endpoint a channel's DRAM is reached through, packed as
+    /// [`Endpoint::hi`] calls it (`x | y << 6`). The dispatcher reads a
+    /// module's record with this as the request's high address word, so it
+    /// needs no DRAM table of its own -- and the table it could read
+    /// (`Dram::FULL`) is not the open chip's when a bank is fused.
+    pub(crate) fn dram_endpoint(&self, channel: u8) -> Result<NocCoord, ttStatus> {
+        self.dram()?.endpoint(channel).ok_or_else(|| {
+            let status = ttStatus::TT_ERROR_DRAM_RANGE;
+            eprintln!(
+                "libskamandros: {status}: this chip's DRAM model has no channel {channel}"
+            );
+            status
+        })
+    }
+
+    /// Host L1 bytes written since this device opened.
+    pub fn host_l1_bytes(&self) -> u64 {
+        self.host_l1_bytes
+    }
+
+    /// Host DRAM bytes written since this device opened.
+    pub fn host_dram_bytes(&self) -> u64 {
+        self.host_dram_bytes
+    }
+
     /// The channel a flat DRAM address lives on, and its offset inside that
     /// channel.
     ///
@@ -1996,6 +2064,7 @@ impl Device {
     /// Write `bytes` to DRAM at a flat address.
     pub fn dram_write(&mut self, address: u64, bytes: &[u8]) -> Result<(), ttStatus> {
         self.dram_dirty = true;
+        self.host_dram_bytes = self.host_dram_bytes.saturating_add(bytes.len() as u64);
         if address & INTERLEAVED_TAG != 0 {
             if crate::host_dma::admits(self, bytes.len()) {
                 return self.mover_write_interleaved(address, bytes);
@@ -2160,6 +2229,7 @@ impl Device {
 
     fn l1_write_uncached(&mut self, address: u64, bytes: &[u8]) -> Result<(), ttStatus> {
         self.check_l1(address, bytes.len())?;
+        self.host_l1_bytes = self.host_l1_bytes.saturating_add(bytes.len() as u64);
         let tile = self.tile;
         if DMA_ENABLED && bytes.len() >= DMA_MIN && self.dma_write(tile, address, bytes)? {
             return Ok(());
@@ -2230,6 +2300,24 @@ impl Device {
         self.installed = Some(fingerprint);
     }
 
+    /// The DRAM record for `module`, written the first time this device sees it.
+    /// `cores` is the set this device runs: `Module::cores` on the simulator,
+    /// `Module::silicon_cores` on the card.
+    pub(crate) fn program_record(
+        &mut self,
+        module: &crate::module::Module,
+        cores: &[Vec<u32>; 3],
+    ) -> Result<crate::program_cache::Record, ttStatus> {
+        // The cache is a field of `self` and `insert` writes through the
+        // device, so it is moved out for the call and put back afterwards. A
+        // record is written once; a failure leaves the cache as empty as it
+        // was.
+        let mut cache = std::mem::take(&mut self.program_cache);
+        let result = cache.insert(self, module, cores);
+        self.program_cache = cache;
+        result
+    }
+
     /// Remember where this launch's CB interface table lives, so a timeout can
     /// print what each buffer's counters say.
     pub fn note_iface(&mut self, at: u32) {
@@ -2240,6 +2328,22 @@ impl Device {
     /// stage it from the host again.
     pub fn forget_installed(&mut self) {
         self.installed = None;
+        self.installed_ring = None;
+    }
+
+    /// The command ring staged on a dispatcher tile, if one is.
+    pub(crate) fn ring(&self) -> Option<Ring> {
+        self.installed_ring
+    }
+
+    /// Record the ring a full installation staged.
+    pub(crate) fn note_ring(&mut self, ring: Ring) {
+        self.installed_ring = Some(ring);
+    }
+
+    /// This installation has no ring (its launches are host-started).
+    pub(crate) fn forget_ring(&mut self) {
+        self.installed_ring = None;
     }
 
     /// Forget what `stage_words` remembered about every tile but `tile`: the
@@ -2260,6 +2364,7 @@ impl Device {
 
     /// Write one dword to the tile (an L1 word or a core register).
     pub fn write32(&mut self, address: u64, value: u32) -> Result<(), ttStatus> {
+        self.host_l1_bytes = self.host_l1_bytes.saturating_add(4);
         let tile = self.tile;
         self.window_write(tile, address, &value.to_le_bytes())
     }
@@ -2649,12 +2754,34 @@ impl Device {
     /// return it. Device-wide and monotonic, so a core never sees a value equal
     /// to the one it last ran.
     pub fn start(&mut self, mb: mailbox::launch::Mailbox) -> Result<u32, ttStatus> {
-        self.launch_seq = self.launch_seq.wrapping_add(1).max(1);
-        let generation = self.launch_seq;
+        let generation = self.next_generation();
         // One store: the generation is the word the core polls, and it is new,
         // so it cannot be mistaken for the run before it.
         self.write32(mb.generation(), generation)?;
         Ok(generation)
+    }
+
+    /// The next device-wide generation, without writing it anywhere: a ring
+    /// launch's generation is written to the slot's own word, not to B's
+    /// mailbox.
+    pub fn next_generation(&mut self) -> u32 {
+        self.launch_seq = self.launch_seq.wrapping_add(1).max(1);
+        self.launch_seq
+    }
+
+    /// The next ring slot a launch of the installed module fills.
+    pub fn ring_head(&self) -> u32 {
+        self.ring_head
+    }
+
+    /// Move the ring's head past `slots` filled slots.
+    pub fn advance_ring(&mut self, slots: u32) {
+        self.ring_head = self.ring_head.wrapping_add(slots);
+    }
+
+    /// Forget the ring's position: the next installation starts at slot 0.
+    pub fn reset_ring(&mut self) {
+        self.ring_head = 0;
     }
 
     /// Write one launch message and start it: the text address, its length, the
@@ -2682,6 +2809,28 @@ impl Device {
         mb: mailbox::launch::Mailbox,
         generation: u32,
     ) -> Result<(), ttStatus> {
+        self.await_word(mb, mb.ack(), generation)
+    }
+
+    /// Wait for a ring slot's done word, or report the dispatcher's panic or a
+    /// timeout. Same budget and panic path as [`Device::await_launch`].
+    pub fn await_done(
+        &mut self,
+        mb: mailbox::launch::Mailbox,
+        at: u32,
+        generation: u32,
+    ) -> Result<(), ttStatus> {
+        self.await_word(mb, u64::from(at), generation)
+    }
+
+    /// Wait for `at` to read `generation`, or for the tile to panic, or for the
+    /// budget to expire.
+    pub fn await_word(
+        &mut self,
+        mb: mailbox::launch::Mailbox,
+        at: u64,
+        generation: u32,
+    ) -> Result<(), ttStatus> {
         let mut waited = 0u64;
         let started = std::time::Instant::now();
         // A launch's bound is its own: see `SILICON_LAUNCH_TIMEOUT`.
@@ -2689,21 +2838,15 @@ impl Device {
         // Asked once: the loop runs per poll and must stay two reads.
         let debug = crate::runtime::debug_enabled();
         loop {
-            if self.read32(mb.ack())? == generation {
+            if self.read32(at)? == generation {
                 return Ok(());
             }
             if self.read32(mb.status())? == status::PANICKED {
-                if debug {
-                    eprintln!(
-                        "libskamandros: tile ({}, {}) panicked with code {}",
-                        self.tile.x(),
-                        self.tile.y(),
-                        self.read32(mb.panic_code())?
-                    );
-                }
-                let status = ttStatus::TT_ERROR_PROGRAM_REFUSED;
-                eprintln!("libskamandros: {status}: tile ({}, {}) wrote PANICKED while the launch waited for generation {generation}", self.tile.x(), self.tile.y());
-                return Err(status);
+                let code = self.read32(mb.panic_code())?;
+                let refused = ttStatus::TT_ERROR_PROGRAM_REFUSED;
+                eprintln!("libskamandros: {refused}: tile ({}, {}) wrote PANICKED while the launch waited for generation {generation}, with panic code {code}", self.tile.x(), self.tile.y());
+                self.report_panic(mb);
+                return Err(refused);
             }
             let expired = if self.link.is_simulated() {
                 waited >= BUDGET
@@ -2834,11 +2977,242 @@ impl Device {
                     }
                 }
                 let status = ttStatus::TT_ERROR_FIRMWARE_TIMEOUT;
-                eprintln!("libskamandros: {status}: tile ({}, {}) did not acknowledge generation {generation} at {:#x} within {limit:?}", self.tile.x(), self.tile.y(), mb.ack());
+                eprintln!("libskamandros: {status}: tile ({}, {}) did not acknowledge generation {generation} at {at:#x} within {limit:?}", self.tile.x(), self.tile.y());
                 return Err(status);
             }
             self.clock(CYCLES_PER_POLL);
             waited += u64::from(CYCLES_PER_POLL);
+        }
+    }
+
+    /// On a panic, print what the dispatcher decided with: the record words its
+    /// descriptor carries and the first words of the DRAM record they name, so
+    /// a card-only failure says whether the record is where the descriptor says
+    /// and what the record holds. A diagnostic only: every read that fails is
+    /// reported and ends the dump.
+    fn report_panic(&mut self, mb: mailbox::launch::Mailbox) {
+        self.report_mailboxes("the panicking tile's mailboxes");
+        // Words 11..23 of B's descriptor, by their `DESC_*` number
+        // (`src/runtime.rs`; the firmware has the same in
+        // `firmware/src/dispatch.rs`). The slice starts at 11, so word `k` is
+        // `words[k - 11]`: words 15 and 16 are the fan-out's return word and the
+        // ring slot, not record fields.
+        let mut words = [0u32; 13];
+        for (k, word) in (11u32..24).zip(words.iter_mut()) {
+            match self.read32(mb.dump_offset(
+                k / mailbox::DUMP_ROW_WORDS,
+                k % mailbox::DUMP_ROW_WORDS,
+            )) {
+                Ok(value) => *word = value,
+                Err(status) => {
+                    eprintln!(
+                        "libskamandros: the dispatcher's descriptor could not be read: {status}"
+                    );
+                    return;
+                }
+            }
+        }
+        let w = |k: u32| words[(k - 11) as usize];
+        eprintln!(
+            "libskamandros: tile ({}, {}) B descriptor: ring base {:#x} depth {} stride {} writer offset {:#x}",
+            self.tile.x(),
+            self.tile.y(),
+            w(11),
+            w(12),
+            w(13),
+            w(14),
+        );
+        eprintln!(
+            "libskamandros: tile ({}, {}) B descriptor: ret {:#x} ring slot {} module id {} record hi {:#010x} lo {:#010x} resident {} resident hi {:#010x} lo {:#010x} program base {:#x}",
+            self.tile.x(),
+            self.tile.y(),
+            w(15),
+            w(16),
+            w(17),
+            w(18),
+            w(19),
+            w(20),
+            w(22),
+            w(23),
+            w(21),
+        );
+        // The block's tail: the completion counter (248) and, when a DMEM read
+        // was refused, its four numbers (`firmware/src/dispatch.rs`, `READ_AT`
+        // .. `READ_DONE`). `check_copy` refuses on congruence, length or an
+        // address past MMIO, so these are the whole diagnosis.
+        let mut tail = [0u32; 5];
+        for (k, word) in (248u32..253).zip(tail.iter_mut()) {
+            match self.read32(mb.dump_offset(
+                k / mailbox::DUMP_ROW_WORDS,
+                k % mailbox::DUMP_ROW_WORDS,
+            )) {
+                Ok(value) => *word = value,
+                Err(_) => break,
+            }
+        }
+        eprintln!(
+            "libskamandros: tile ({}, {}) B block 248..252: done {} refused read at {:#x} to {:#x} len {} offset {}",
+            self.tile.x(),
+            self.tile.y(),
+            tail[0],
+            tail[1],
+            tail[2],
+            tail[3],
+            tail[4],
+        );
+        // The header `load_module` reads: from the tile's L1 at the program
+        // base, where the load puts it, and from DRAM at the record the
+        // descriptor names. Either the record did not arrive, or it did and one
+        // of the load's own checks refused it; the two reads tell those apart.
+        let program_base = w(21);
+        let mut l1 = [0u32; 8];
+        for (k, word) in l1.iter_mut().enumerate() {
+            match self.read32(u64::from(program_base) + 4 * k as u64) {
+                Ok(value) => *word = value,
+                Err(status) => {
+                    eprintln!(
+                        "libskamandros: the tile's header at program base {program_base:#x} could not be read: {status}"
+                    );
+                    return;
+                }
+            }
+        }
+        eprintln!(
+            "libskamandros: tile ({}, {}) L1 at program base {:#x}, first eight words: {l1:#010x?} (magic {:#010x}, version {})",
+            self.tile.x(),
+            self.tile.y(),
+            program_base,
+            crate::program_cache::MAGIC,
+            crate::program_cache::VERSION,
+        );
+        let (hi, lo) = (w(18), w(19));
+        if hi == 0 {
+            eprintln!("libskamandros: the dispatcher's descriptor names no DRAM record");
+            return;
+        }
+        let (x, y) = ((hi & 0x3F) as u8, ((hi >> 6) & 0x3F) as u8);
+        let channel_bytes = match self.dram_channel_bytes() {
+            Ok(bytes) => bytes,
+            Err(status) => {
+                eprintln!("libskamandros: the record's channel size could not be read: {status}");
+                return;
+            }
+        };
+        for channel in self.dram_channels() {
+            let at = match self.dram_endpoint(channel) {
+                Ok(at) => at,
+                Err(status) => {
+                    eprintln!(
+                        "libskamandros: channel {channel}'s endpoint could not be read: {status}"
+                    );
+                    return;
+                }
+            };
+            if at.x() != x || at.y() != y {
+                continue;
+            }
+            let address = u64::from(channel) * channel_bytes + u64::from(lo);
+            // The header (`program_cache::HEADER_WORDS`, the firmware's `H_*`):
+            // sixty words carry the record, the six program offsets/lengths/L1
+            // offsets and the interface table's address and length.
+            let mut raw = [0u8; 4 * 60];
+            match self.dram_read(address, &mut raw) {
+                Ok(()) => {
+                    let header: Vec<u32> = raw
+                        .chunks_exact(4)
+                        .map(|w| u32::from_le_bytes(w.try_into().expect("four bytes")))
+                        .collect();
+                    eprintln!(
+                        "libskamandros: record {address:#x} (channel {channel}): magic {:#010x} version {} id {} enables {:#x} flags {:#x} bytes {} args words {} ring writer {} iface {:#x} ({} words) setup {:#x} ({} words); expected magic {:#010x} and version {}",
+                        header[0],
+                        header[1],
+                        header[2],
+                        header[3],
+                        header[4],
+                        header[19],
+                        header[10],
+                        header[9],
+                        header[11],
+                        header[12],
+                        header[13],
+                        header[14],
+                        crate::program_cache::MAGIC,
+                        crate::program_cache::VERSION,
+                    );
+                    for i in 0..6u32 {
+                        let offset = header[(20 + i) as usize];
+                        let count = header[(26 + i) as usize];
+                        let l1_at = header[(32 + i) as usize];
+                        let destination = program_base.wrapping_add(l1_at);
+                        let bytes = 4 * u64::from(count);
+                        eprintln!(
+                            "libskamandros:   program {i}: {count} words at +{l1_at:#x} (record +{offset:#x}) -> {destination:#x}..{:#x}, fits {}",
+                            u64::from(destination) + bytes,
+                            tt_isa::arch::blackhole::l1::program_fits(
+                                u64::from(destination),
+                                bytes
+                            ),
+                        );
+                    }
+                    let iface = header[11];
+                    let iface_bytes = 4 * u64::from(header[12]);
+                    eprintln!(
+                        "libskamandros:   interface: {iface:#x}..{:#x}, fits {}",
+                        u64::from(iface) + iface_bytes,
+                        tt_isa::arch::blackhole::l1::program_fits(
+                            u64::from(iface),
+                            iface_bytes
+                        ),
+                    );
+                }
+                Err(status) => eprintln!(
+                    "libskamandros: the record at {address:#x} (channel {channel}) could not be read back: {status}"
+                ),
+            }
+            return;
+        }
+        eprintln!(
+            "libskamandros: no DRAM channel answers at endpoint ({x}, {y}), which the record names"
+        );
+    }
+
+    /// The five launch mailboxes' status and panic code, for a panic report.
+    fn report_mailboxes(&mut self, why: &str) {
+        for (name, other) in [
+            ("B", mailbox::launch::Mailbox::b()),
+            ("NC", mailbox::launch::Mailbox::nc()),
+            ("T0", mailbox::launch::Mailbox::of(0)),
+            ("T1", mailbox::launch::Mailbox::of(1)),
+            ("T2", mailbox::launch::Mailbox::of(2)),
+        ] {
+            let status = self.read32(other.status());
+            let code = self.read32(other.panic_code());
+            match (status, code) {
+                (Ok(status), Ok(code)) => eprintln!(
+                    "libskamandros: {why}: {name} status {status:#010x} panic code {code}"
+                ),
+                (status, code) => eprintln!(
+                    "libskamandros: {why}: {name} status {status:?} panic code {code:?}"
+                ),
+            }
+        }
+        // B's launch message: whether the launch it panicked in had a program,
+        // an argument base and an enable word at all. A panic inside
+        // `load_module` leaves the load's own message, not the role programs.
+        let b = mailbox::launch::Mailbox::b();
+        let message = (
+            self.read32(b.program_addr()),
+            self.read32(b.program_len()),
+            self.read32(b.args()),
+            self.read32(b.enables()),
+            self.read32(b.generation()),
+            self.read32(b.ack()),
+        );
+        match message {
+            (Ok(program), Ok(words), Ok(args), Ok(enables), Ok(generation), Ok(ack)) => eprintln!(
+                "libskamandros: {why}: B launch message program {program:#x} words {words} args {args:#x} enables {enables:#x} generation {generation} ack {ack}"
+            ),
+            _ => eprintln!("libskamandros: {why}: B's launch message could not be read"),
         }
     }
 
@@ -3544,27 +3918,73 @@ fn place(words: &mut [u32; 3], first_bit: u32, count: u32, value: u64) {
 /// arena; this is where every program lives in L1, named by its launch message.
 pub const PROGRAM_AREA: u64 = l1::KERNEL_CONFIG.base;
 
-/// Bytes reserved for one mover's argument array (the reader's, and the
-/// writer's), above the programs in the kernel config block.
-///
-/// Sized for the widest launch the model builds: the 24-head `stitch` takes 25
-/// tensor parameters, and a parameter is `INTERLEAVED_WORDS = 18` words plus
-/// the 8 head words (458 words = 1832 bytes). The old 1 KiB block topped out at
-/// 14 parameters (`runtime::launch_steps`'s `TT_ERROR_PROGRAM_AREA_SIZE`).
+/// Bytes reserved for one mover's argument array: the widest array the model
+/// builds. The 24-head `stitch` takes 25 tensor parameters, and a parameter is
+/// `INTERLEAVED_WORDS = 18` words plus the 8 head words (458 words = 1832
+/// bytes). A ring slot is sized from the module's own array width, so this is
+/// only the width bound a launch checks against.
 pub const ARGS_BLOCK: u32 = 0x1000;
+
+/// Most words one argument array may hold on the dispatcher path: the fan-out
+/// patches a copy through the scratch region at the end of B's dump block
+/// (`firmware/src/dispatch.rs`, `SCRATCH_AT`..`DONE_AT`). The dump block is
+/// sixteen rows of sixteen words (`mailbox::DUMP_MAX_ROWS` /
+/// `DUMP_ROW_WORDS`), words 0..23 are the descriptor, and the scratch starts
+/// at 24 and ends where the completion word must sit, so 224 words (896 B) is
+/// the block's own capacity: it carries up to 12 tensor parameters
+/// (`ARG_HEAD` 8 + 12 x `INTERLEAVED_WORDS` 18 = 224), which covers the
+/// model's widest launch, `delta` at 7 parameters (134 words, 536 B). A wider
+/// module (the 25-parameter `stitch`, 458 words) still does not fit; carrying
+/// it needs the scratch outside the mailbox block.
+pub const RING_MAX_ARGS_WORDS: u32 = 224;
+
+/// Slots in the device-wide command ring. It is one region at
+/// [`PROGRAM_AREA`] shared by every module. The ring's depth is the queue's
+/// capacity: a launch that would lap a slot whose generation has not been
+/// acknowledged is refused, so the depth must hold every outstanding launch's
+/// argument array. Twenty-four is the deepest queue this driver exposes.
+pub const RING_DEPTH: u32 = 24;
+
+/// Smallest dense program staging reserve: a module whose packed programs are
+/// smaller than this still gets this much, so the staging area has a floor.
+pub const STAGE_MIN: u32 = 1024;
+
+/// Words the CB interface table may hold: every Blackhole CB of eight words
+/// (`crate::riscv::cb`, tt-metal's `NUM_CIRCULAR_BUFFERS`).
+pub const IFACE_WORDS_MAX: u32 = crate::riscv::cb::COUNT * crate::riscv::cb::STRIDE / 4;
+
+/// Bytes one argument array occupies in a ring slot: its words, rounded up to
+/// the 16 bytes a NoC write needs.
+pub const fn array_bytes(args_words: u32) -> u32 {
+    (args_words * 4).next_multiple_of(16)
+}
+
+/// The writer's array, as a byte offset from a slot's reader array.
+pub const fn slot_writer_offset(args_words: u32) -> u32 {
+    array_bytes(args_words)
+}
+
+/// Bytes one slot occupies: the reader array, the writer array, then the
+/// generation word and the done word (`firmware/src/dispatch.rs` reads the last
+/// two as `stride - 8` and `stride - 4`).
+pub const fn slot_bytes(args_words: u32) -> u32 {
+    (2 * array_bytes(args_words) + 8).next_multiple_of(16)
+}
 
 /// Bytes reserved above the argument arrays for the fan-out lists; they grow up
 /// from `program_end - GROUPS_BYTES`.
 pub const GROUPS_BYTES: u32 = 0x2000;
 
-/// Bytes of kernel config block a launch with programs of these word counts
-/// needs: the six programs packed from the block's base, each starting on a
-/// 16-byte boundary, then both argument arrays and the fan-out lists.
-///
-/// `compile` raises the reserved block to this when a module's programs do not
-/// fit [`l1::KERNEL_CONFIG_MIN`]; the runtime then packs the same programs into
-/// the same block (`runtime::Slots`).
-pub fn program_block_bytes(sizes: &[usize]) -> Result<u32, ttStatus> {
+/// The device-wide ring's bytes for an argument width: [`RING_DEPTH`] slots of
+/// `slot_bytes`. The ring sits at [`PROGRAM_AREA`] and every module's programs
+/// are staged after it, so this is also where the program staging starts.
+pub const fn ring_bytes(args_words: u32) -> u32 {
+    (RING_DEPTH * slot_bytes(args_words)).next_multiple_of(64)
+}
+
+/// Bytes the six programs occupy, packed from the block's base, each starting on
+/// a 16-byte boundary (`runtime::Slots` packs them the same way).
+pub fn packed_programs(sizes: &[usize]) -> Result<u32, ttStatus> {
     let mut at = 0u32;
     for words in sizes {
         let bytes = u32::try_from(*words)
@@ -3584,12 +4004,39 @@ pub fn program_block_bytes(sizes: &[usize]) -> Result<u32, ttStatus> {
                 status
             })?;
     }
-    at.checked_add(2 * ARGS_BLOCK + GROUPS_BYTES)
-        .ok_or_else(|| {
-            let status = ttStatus::TT_ERROR_PROGRAM_AREA_SIZE;
-            eprintln!("libskamandros: {status}: {at} bytes of programs plus {ARGS_BLOCK} bytes of arguments twice and {GROUPS_BYTES} bytes of fan-out lists overflow a word");
-            status
-        })
+    Ok(at)
+}
+
+/// Bytes of the dense staging block a module needs: the device-wide ring at the
+/// block's base, then `max(`[`STAGE_MIN`]`, packed programs)`, then the fan-out
+/// lists. The data arena starts immediately after, so the block is the module's
+/// actual staging cost rather than a fixed reserve.
+///
+/// A module whose argument block is too wide for the ring (or whose interface
+/// table is too wide for the pristine copy) does not use the dispatcher path;
+/// `compile` still sizes its block without a ring.
+pub fn program_block_bytes(
+    sizes: &[usize],
+    args_words: u32,
+    iface_words: u32,
+) -> Result<u32, ttStatus> {
+    let programs = packed_programs(sizes)?;
+    let dispatchable = args_words <= RING_MAX_ARGS_WORDS && iface_words <= IFACE_WORDS_MAX;
+    let (ring, args) = if dispatchable {
+        (u64::from(ring_bytes(args_words)), 0)
+    } else {
+        // The host-started path keeps both argument arrays in the block, above
+        // the dense programs and below the data arena.
+        (0, 2 * u64::from(ARGS_BLOCK))
+    };
+    let staging = u64::from(STAGE_MIN.max(programs));
+    u32::try_from(ring + u64::from(GROUPS_BYTES) + staging + args).map_err(|_| {
+        let status = ttStatus::TT_ERROR_PROGRAM_AREA_SIZE;
+        eprintln!(
+            "libskamandros: {status}: {ring} bytes of ring plus {GROUPS_BYTES} bytes of fan-out lists, {staging} bytes of dense program staging and {args} bytes of host-started arguments overflow a word"
+        );
+        status
+    })
 }
 
 #[cfg(test)]
