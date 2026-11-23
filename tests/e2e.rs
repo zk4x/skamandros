@@ -8,6 +8,7 @@
 //! to build the byte-form fixture in one test. A compiled module is an opaque
 //! handle here exactly as it is for a C consumer.
 
+use std::cell::RefCell;
 use std::ffi::{CStr, c_char, c_int, c_void};
 use std::path::{Path, PathBuf};
 use std::sync::{Mutex, MutexGuard, OnceLock};
@@ -19,11 +20,12 @@ use libloading::{Library, Symbol};
 /// `libttsim` is a process-wide singleton and every launch stages programs into
 /// L1 and reads DRAM, so two tests launching in parallel would stage into each
 /// other's L1. Every test that launches holds this for its whole body. The
-/// device inside it is dropped and reopened on every acquisition, because the
-/// installed ring, program cache, DRAM cursors and generations are device-wide
-/// and survive a module unload; a fresh `ttInit` is what makes a test see the
-/// device a new process would open. The final `ttRelease` runs at process exit
-/// (see [`close_at_exit`]).
+/// device inside it is dropped and reopened once per test (the first
+/// acquisition on libtest's thread for that test), because the installed ring,
+/// program cache, DRAM cursors and generations are device-wide and survive a
+/// module unload; a fresh `ttInit` is what makes a test see the device a new
+/// process would open. Every later acquisition in the same test keeps that
+/// device. The final `ttRelease` runs at process exit (see [`close_at_exit`]).
 fn device() -> MutexGuard<'static, ()> {
     static DEVICE: OnceLock<Mutex<()>> = OnceLock::new();
     let guard = DEVICE
@@ -33,16 +35,40 @@ fn device() -> MutexGuard<'static, ()> {
         })
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner());
-    // Every test starts on the device a fresh process would open. `libttsim` is
-    // initialised once per process and cannot be initialised again, but
+    // Every test starts on the device a fresh process would open, but a test
+    // that calls `device()` many times keeps the device it opened. `libttsim`
+    // is initialised once per process and cannot be initialised again, but
     // `ttRelease` only drops the `Device`; the next `ttInit` reopens over the
     // same simulator and its bring-up holds every core and clears the launch
     // state (`Device::bring_up_blackhole`, `src/device.rs`). That discards the
     // previous test's installed ring, ring head, program cache, DRAM cursors,
     // generations and queue, which are otherwise device-wide and survive a
     // module unload.
-    restart_device();
+    if new_test_on_this_thread() {
+        restart_device();
+    }
     guard
+}
+
+thread_local! {
+    /// The test this thread has been running, from libtest's thread name. A
+    /// libtest thread is named after its test (also at `--test-threads=1`), so
+    /// a name change — or no name yet — is a test boundary. `None` around the
+    /// name means nothing has been seen on this thread yet.
+    static TEST_ON_THREAD: RefCell<Option<Option<String>>> = const { RefCell::new(None) };
+}
+
+/// Is this the first [`device`] of a test on this thread?
+fn new_test_on_this_thread() -> bool {
+    let test = std::thread::current().name().map(str::to_owned);
+    TEST_ON_THREAD.with(|seen| {
+        let mut seen = seen.borrow_mut();
+        let fresh = seen.as_ref() != Some(&test);
+        if fresh {
+            *seen = Some(test);
+        }
+        fresh
+    })
 }
 
 /// Drop the open device and open it again, so this test's first launch sees a
