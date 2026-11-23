@@ -6792,8 +6792,28 @@ fn cb_id(cb: Cb) -> Cb {
 struct StripLayout {
     /// Pages the block moves (`Op::Cb::block`).
     pages: u32,
-    /// Pages of the block on each channel: `pages / banks`.
+    /// Pages of the block on every channel that has one: `pages / banks`. A
+    /// block whose pages are not a multiple of the banks leaves the remainder
+    /// (`pages % banks`) on the first channels, one more page each.
     per_channel: u32,
+}
+
+impl StripLayout {
+    /// Pages of the block on `channel`: the whole count, plus the remainder's
+    /// extra page, and none past the block's last page.
+    fn pages_on(&self, channel: u32) -> u32 {
+        if channel >= self.pages {
+            0
+        } else {
+            self.per_channel + u32::from(channel < self.pages % STRIP_BANKS)
+        }
+    }
+
+    /// The cb slot the block's first page on `channel` lands on: every earlier
+    /// channel's pages, in channel order.
+    fn base(&self, channel: u32) -> u32 {
+        channel * self.per_channel + channel.min(self.pages % STRIP_BANKS)
+    }
 }
 
 /// The strips one program has: the cb layout, the copy that issues the reader's
@@ -6926,12 +6946,12 @@ fn strip_run(k: &Kernel, cb: OpId, pages: u32) -> Option<Strip> {
 }
 
 /// The cb page a tensor page of a stripped block lands on: the block is laid
-/// out channel-major, `(p % banks) * k + p / banks`, so the channel's run is
-/// contiguous from its first page and one request covers it. The mapping is
-/// relative to the block, so it does not depend on the block's first tensor
-/// page (any eight consecutive pages cover every channel once).
+/// out channel-major, each channel's pages contiguous from its first slot and
+/// in block order. The mapping is relative to the block, so it does not depend
+/// on the block's first tensor page (any eight consecutive pages cover every
+/// channel once).
 fn strip_slot(layout: &StripLayout, page: u32) -> u32 {
-    (page % STRIP_BANKS) * layout.per_channel + page / STRIP_BANKS
+    layout.base(page % STRIP_BANKS) + page / STRIP_BANKS
 }
 
 /// A tensor parameter's page count, from the element count the program declares
@@ -6966,9 +6986,8 @@ fn strip_blocks(k: &Kernel) -> Result<(Option<Kernel>, Strips), ttStatus> {
         if !matches!(unit_of(page, dtype), Ok((RegShape::Tile, _, _))) {
             continue;
         }
-        // One page a channel is the existing page walk: there is nothing to
-        // coalesce and the remap is the identity. Two or more is a long request.
-        if pages < 2 * STRIP_BANKS || pages % STRIP_BANKS != 0 {
+        // A one-page block is the page walk itself: there is no run to form.
+        if pages < 2 {
             continue;
         }
         let Some(strip) = strip_run(k, cb, pages) else {
@@ -7468,12 +7487,14 @@ fn strip_to(
     // is split at whole pages: tt-metal's `async_write_multicast` splits its
     // block the same way (`noc_async_write_multicast_impl`).
     let max_pages = (tt_isa::arch::blackhole::noc::niu::MAX_REQUEST_BYTES / page_bytes).max(1);
-    let chunk = strip.layout.per_channel.min(max_pages);
-    let chunks = strip.layout.per_channel.div_ceil(chunk);
     for channel in 0..STRIP_BANKS {
+        // A block of fewer pages than channels leaves some channels with no
+        // page: there is no request to issue for them.
+        let on_channel = strip.layout.pages_on(channel);
+        let chunks = on_channel.div_ceil(max_pages);
         for part in 0..chunks {
-            let at = part * chunk;
-            let pages = (strip.layout.per_channel - at).min(chunk);
+            let at = part * max_pages;
+            let pages = (on_channel - at).min(max_pages);
             // The channel's pages are the tensor pages `first + channel` and
             // every banks-th page after it; they are contiguous in DRAM, so one
             // request of `pages` pages reads the run.
@@ -7490,7 +7511,7 @@ fn strip_to(
                 b: step,
             });
             pool.give(step);
-            let slot = (channel * strip.layout.per_channel + at)
+            let slot = (strip.layout.base(channel) + at)
                 .checked_mul(page_bytes)
                 .ok_or(ttStatus::TT_ERROR_PARAM_OFFSET_OVERFLOW)?;
             emit_request(

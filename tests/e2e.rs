@@ -10789,8 +10789,14 @@ fn weight_stream_rate(block: u32, nx: u64, ny: u64, per: u64, launches: usize) {
 /// The grids the rate test walks: `SKAM_RATE_GRID` as `nx,ny;nx,ny...`, and
 /// `SKAM_RATE_PER` the tiles a site reads, so one build can be run at any rung.
 fn rate_rungs() -> (Vec<(u64, u64)>, u64) {
-    let grid = std::env::var("SKAM_RATE_GRID")
-        .unwrap_or_else(|_| "1,1;8,1;8,5;10,8;12,10;14,10".to_string());
+    rate_rungs_for("1,1;8,1;8,5;10,8;12,10;14,10", 320)
+}
+
+/// [`rate_rungs`] with the defaults a test starts from: its own grid and tiles
+/// a site, overridable by `SKAM_RATE_GRID`/`SKAM_RATE_PER` so a single rung is
+/// one process and the process's first module is that grid.
+fn rate_rungs_for(grid: &str, per: u64) -> (Vec<(u64, u64)>, u64) {
+    let grid = std::env::var("SKAM_RATE_GRID").unwrap_or_else(|_| grid.to_string());
     let rungs = grid
         .split(';')
         .map(|pair| {
@@ -10801,7 +10807,7 @@ fn rate_rungs() -> (Vec<(u64, u64)>, u64) {
     let per = std::env::var("SKAM_RATE_PER")
         .ok()
         .and_then(|p| p.parse().ok())
-        .unwrap_or(320);
+        .unwrap_or(per);
     (rungs, per)
 }
 
@@ -10830,6 +10836,42 @@ fn a_blocked_weight_stream_reads_at_the_cards_rate() {
     let (rungs, per) = rate_rungs();
     for (nx, ny) in rungs {
         weight_stream_rate(8, nx, ny, per, 3);
+    }
+}
+
+/// The read rate as a function of how many pages a site hands off at a time:
+/// one page per request is one round trip per page, and a block of eight is one
+/// request per channel for the block. This is the number that decides what a
+/// page costs in every kernel, so it is measured before any pass is changed.
+///
+/// Card only, and against a library whose launch path is the plain one: the
+/// figure is the reader's, not the dispatcher's.
+///
+/// `TT_HARDWARE=1 cargo test --release --test e2e the_read_rate_a_block_size_gives -- --exact --ignored --nocapture`
+#[test]
+#[ignore = "card only: the page rate is the card's DRAM and NoC"]
+fn the_read_rate_a_block_size_gives() {
+    let (rungs, per) = rate_rungs_for("1,1;12,10", 128);
+    for (nx, ny) in rungs {
+        for block in [1u32, 2, 4, 8, 16] {
+            weight_stream_rate(block, nx, ny, per, 3);
+        }
+    }
+}
+
+/// The block sizes the general strip rule adds that the rungs above do not
+/// cover: a block whose pages are not a multiple of the eight channels (twelve
+/// is two pages on four channels and one on the other four). `weight_stream`
+/// reads whole blocks, so the tiles a site reads must divide evenly: 336 is 28
+/// blocks of 12.
+///
+/// `TT_HARDWARE=1 cargo test --release --test e2e the_read_rate_of_an_uneven_block_gives -- --exact --ignored --nocapture`
+#[test]
+#[ignore = "card only: the page rate is the card's DRAM and NoC"]
+fn the_read_rate_of_an_uneven_block_gives() {
+    let (rungs, per) = rate_rungs_for("1,1;12,10", 336);
+    for (nx, ny) in rungs {
+        weight_stream_rate(12, nx, ny, per, 3);
     }
 }
 
@@ -10917,6 +10959,65 @@ copy 32,32 %out [15] = %cb [15]
                 got[page * 1024 + i],
                 want,
                 "page {page}, datum {i} is not the page the reader named"
+            );
+        }
+    }
+}
+
+/// A block whose pages are not a multiple of the eight channels: four channels
+/// carry two pages and four carry one. The block starts at tensor page 3, so
+/// the channel assignment is not the block's page index and a request that
+/// named the wrong channel would read another block's page. The reader lays the
+/// block channel-major (`0,1; 2,3; 4,5; 6,7; 8; 9; 10; 11`), and the writer
+/// copies every page back out, so a run that read the wrong tensor page or
+/// landed on the wrong slot shows as the wrong page.
+#[test]
+fn a_twelve_page_block_is_read_in_uneven_channel_runs() {
+    let mut program = String::from(
+        "\
+grid 1,1
+%in = param bf16 20480
+%out = param bf16 20480
+%cb = buffer bf16 32,384
+%one = const i32 1
+%p0 = const i32 3
+",
+    );
+    let mut previous = "%p0".to_string();
+    for page in 1..12 {
+        let name = format!("%p{page}");
+        program.push_str(&format!("{name} = add {previous} %one\n"));
+        previous = name;
+    }
+    for page in 0..12 {
+        program.push_str(&format!("copy 32,32 %cb [{page}] = %in [%p{page}]\n"));
+    }
+    for page in 0..12 {
+        let out = 3 + page;
+        program.push_str(&format!("copy 32,32 %out [{out}] = %cb [{page}]\n"));
+    }
+    // Twenty pages of one distinct value each, so page 3 is distinct from page
+    // 0 and an off-by-one block start is visible.
+    let values: Vec<f32> = (0..20)
+        .flat_map(|page| std::iter::repeat_n(page as f32 + 1.0, 1024))
+        .collect();
+    let input: Vec<u8> = values
+        .iter()
+        .flat_map(|v| truncate_to_bf16(*v).to_le_bytes())
+        .collect();
+    let out = run_kernel(&program, &input, 20 * 1024 * 2);
+    let got: Vec<u16> = out
+        .chunks_exact(2)
+        .map(|c| u16::from_le_bytes(c.try_into().unwrap()))
+        .collect();
+    for page in 0..12 {
+        let want = truncate_to_bf16((3 + page) as f32 + 1.0);
+        for i in 0..1024 {
+            assert_eq!(
+                got[(3 + page) * 1024 + i],
+                want,
+                "block page {page} (tensor page {}), datum {i} is not the page the reader named",
+                3 + page
             );
         }
     }
