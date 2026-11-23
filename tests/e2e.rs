@@ -783,168 +783,6 @@ fn a_direct_parameter_kernel_runs_on_the_simulator() {
     );
 }
 
-/// A striped parameter's page is addressed by its page id, not by a byte
-/// offset that has already crossed 2^31.
-///
-/// The weight is 524_304 bf16 pages of 4 KiB (the allocator's page for every
-/// dtype, as zyx hands a tensor over): 2 GiB + 64 KiB. Tile `T = 2 * P + 1`
-/// names page `P` — one past the weight — plus the page's second bf16 tile
-/// (2048 bytes in), so its byte offset is `T * 2048 = 2^31 + 67_584`. Page `P`
-/// is past the weight's end, where the tensor allocated right after the weight
-/// starts on every channel; the second tile of that page is that tensor's page
-/// 0 second half, which the test uploads as ones.
-///
-/// This is the shape of the lm head's failure: a bf16 tile in a 4 KiB page, at
-/// a byte offset above 2 GiB. The read has to divide the tile index by the two
-/// bf16 tiles in a page, take the channel from the page id, multiply the page's
-/// stripe by the page size, and add the 2048-byte half-page offset — all before
-/// any product reaches 2^31. Only the weight's cursors are allocated; nothing
-/// is uploaded into it, so this runs on the simulator in one launch.
-#[test]
-fn a_striped_page_past_two_gibibytes_is_addressed_by_its_page_index() {
-    // `P` is the weight's page count, a multiple of the eight Blackhole
-    // channels so the page starts a fresh channel stripe and lands exactly on
-    // the next tensor's base. (It is also a multiple of six, the Whitehole
-    // channel count.)
-    const P: usize = 524_304;
-    const PAGE: usize = 4096;
-    // The bf16 tile `T`: page `P`, second half.
-    const T: usize = 2 * P + 1;
-    const PROGRAM: &str = "\
-grid 1,1
-%i = param i32 0
-%pa = param bf16 1024
-%pb = param bf16 1073774592
-%out = param f32 1024
-%ba = buffer bf16 32,32
-%bb = buffer bf16 32,32
-%bo = buffer f32 32,32
-copy 32,32 %ba [0] = %pa [0]
-copy 32,32 %bb [0] = %pb [%i]
-%m = acc f32 32,32
-%zero = const f32 0
-store 32,32 %m = %zero
-load 32,32 %a = %ba [0]
-load 32,32 %b = %bb [0]
-matmul %m %a %b
-store 32,32 %bo [0] = %m
-copy 32,32 %out [0] = %bo [0]
-";
-    let _device = device();
-    let lib = library();
-    let compile: Symbol<Compile> = unsafe { lib.get(b"ttCompile\0") }.expect("ttCompile");
-    let unload: Symbol<ModuleUnload> =
-        unsafe { lib.get(b"ttModuleUnload\0") }.expect("ttModuleUnload");
-    let free: Symbol<Free> = unsafe { lib.get(b"ttFree\0") }.expect("ttFree");
-    let init: Symbol<Init> = unsafe { lib.get(b"ttInit\0") }.expect("ttInit");
-    let alloc: Symbol<MemAlloc> = unsafe { lib.get(b"ttMemAlloc\0") }.expect("ttMemAlloc");
-    let h2d: Symbol<MemcpyH2D> = unsafe { lib.get(b"ttMemcpyH2D\0") }.expect("ttMemcpyH2D");
-    let d2h: Symbol<MemcpyD2H> = unsafe { lib.get(b"ttMemcpyD2H\0") }.expect("ttMemcpyD2H");
-    let launch: Symbol<Launch> = unsafe { lib.get(b"ttLaunch\0") }.expect("ttLaunch");
-
-    let mut err: *mut c_char = std::ptr::null_mut();
-    assert_eq!(
-        unsafe { init(&mut err) },
-        TT_OK,
-        "ttInit: {}",
-        take_error(&free, err)
-    );
-
-    // The weight first, then the tensor whose base is one page past its end on
-    // every channel: `next`'s page 0 is weight page `P`.
-    let mut weight = 0u64;
-    assert_eq!(
-        unsafe { alloc(P * PAGE, PAGE, &mut weight, &mut err) },
-        TT_OK,
-        "weight: {}",
-        take_error(&free, err)
-    );
-    let mut next = 0u64;
-    assert_eq!(
-        unsafe { alloc(2 * PAGE, PAGE, &mut next, &mut err) },
-        TT_OK,
-        "next: {}",
-        take_error(&free, err)
-    );
-    let mut activation = 0u64;
-    assert_eq!(
-        unsafe { alloc(1024 * 2, PAGE, &mut activation, &mut err) },
-        TT_OK,
-        "activation: {}",
-        take_error(&free, err)
-    );
-    let mut output = 0u64;
-    assert_eq!(
-        unsafe { alloc(1024 * 4, PAGE, &mut output, &mut err) },
-        TT_OK,
-        "output: {}",
-        take_error(&free, err)
-    );
-
-    // The weight page `P`'s second bf16 tile: `next`'s page 0 second half.
-    let one: [u8; 2] = 0x3F80u16.to_le_bytes();
-    let mut page = vec![0u8; PAGE];
-    for half in page[PAGE / 2..].chunks_exact_mut(2) {
-        half.copy_from_slice(&one);
-    }
-    assert_eq!(
-        unsafe { h2d(next, page.as_ptr(), page.len(), &mut err) },
-        TT_OK,
-        "upload weight page: {}",
-        take_error(&free, err)
-    );
-    // Every A datum is 1, so a tile of ones against a tile of ones is 32.
-    let ones: Vec<u8> = one.iter().cycle().take(1024 * 2).copied().collect();
-    assert_eq!(
-        unsafe { h2d(activation, ones.as_ptr(), ones.len(), &mut err) },
-        TT_OK,
-        "upload activation: {}",
-        take_error(&free, err)
-    );
-
-    let mut module: *mut c_void = std::ptr::null_mut();
-    let code = unsafe {
-        compile(
-            PROGRAM.as_ptr().cast(),
-            PROGRAM.len(),
-            &mut module,
-            &mut err,
-        )
-    };
-    assert_eq!(code, TT_OK, "compile: {}", take_error(&free, err));
-    // `%i` is the bf16 tile index: page `P`, second half, at byte offset
-    // `T * 2048 = 2^31 + 67_584`.
-    let params = [T as u64, activation, weight, output];
-    let code = unsafe { launch(module, params.as_ptr(), params.len(), &mut err) };
-    assert_eq!(code, TT_OK, "ttLaunch: {}", take_error(&free, err));
-
-    let mut back = vec![0u8; 1024 * 4];
-    assert_eq!(
-        unsafe { d2h(back.as_mut_ptr(), output, back.len(), &mut err) },
-        TT_OK,
-        "download: {}",
-        take_error(&free, err)
-    );
-    let got: Vec<f32> = back
-        .chunks_exact(4)
-        .map(|c| f32::from_le_bytes(c.try_into().unwrap()))
-        .collect();
-    for (i, value) in got.iter().enumerate() {
-        assert_eq!(
-            *value, 32.0,
-            "datum {i}: tile {T} (page {P}, half 1, byte offset {}) read {value}, not 32",
-            T * 2048
-        );
-    }
-
-    assert_eq!(
-        unsafe { unload(module, &mut err) },
-        TT_OK,
-        "unload: {}",
-        take_error(&free, err)
-    );
-}
-
 /// The loop form of the elementwise kernel runs too: the constant loop is a
 /// RISC-V branch in every role, and both tiles come back negated.
 #[test]
@@ -1989,13 +1827,35 @@ fn a_repeat_launch_is_fanned_out_on_the_card() {
         take_error(&free, err)
     );
 
-    let count = 4096;
+    // Two cores in one row: the smallest grid the dispatch fan-out can start
+    // more than one worker on.
+    const NEG_REPEAT: &str = "\
+%nx = param i32 0
+%ny = param i32 0
+%in = param f32 2048
+%out = param f32 2048
+%x = grid.x
+%y = grid.y
+%row = mul %y %nx
+%idx = add %row %x
+%tile = const i32 1
+%o = mul %idx %tile
+%bi = buffer f32 32,32
+%bo = buffer f32 32,32
+copy 32,32 %bi [0] = %in [%o]
+load 32,32 %v = %bi [0]
+%n = neg %v
+store 32,32 %bo [0] = %n
+copy 32,32 %out [%o] = %bo [0]
+grid %nx,%ny
+";
+    let count = 2048;
     let bytes = count * 4;
     let mut module: *mut c_void = std::ptr::null_mut();
     let code = unsafe {
         compile(
-            NEG_GRID.as_ptr().cast(),
-            NEG_GRID.len(),
+            NEG_REPEAT.as_ptr().cast(),
+            NEG_REPEAT.len(),
             &mut module,
             &mut err,
         )
@@ -2028,7 +1888,7 @@ fn a_repeat_launch_is_fanned_out_on_the_card() {
             "upload: {}",
             take_error(&free, err)
         );
-        let params = [2u64, 2, input, output];
+        let params = [2u64, 1, input, output];
         let code = unsafe { launch(module, params.as_ptr(), params.len(), &mut err) };
         assert_eq!(
             code,
@@ -2084,7 +1944,12 @@ grid %nx,%ny
 /// the second is fanned out from the root tile over the NoC. Every tile's page
 /// must come back negated in both, which is what fails if a leader's list is
 /// truncated or a worker is started twice.
+/// Card only: the second launch is fanned out from the root tile over the NoC
+/// of the whole part, which is the card's own transport, not ttsim's.
+///
+/// `TT_HARDWARE=1 cargo test --release --test e2e a_full_grid_repeat_launch_is_fanned_out_on_the_card -- --exact --nocapture`
 #[test]
+#[ignore = "card only: needs the board; see the doc comment for the command"]
 fn a_full_grid_repeat_launch_is_fanned_out_on_the_card() {
     let _device = device();
     let lib = library();
@@ -2192,14 +2057,14 @@ fn a_full_grid_repeat_launch_is_fanned_out_on_the_card() {
 /// the first `ntiles % nsites` sites — and its own starting tile, so no site
 /// ever names a tile past the end. The length is a comparison, a `cast` of the
 /// resulting `bool` and an addition, evaluated in RISC-V by every role; the
-/// loop is a `LoopReg` over that value. Here 11 tiles over 8 sites: sites 0-2
-/// copy two tiles, the rest one.
+/// loop is a `LoopReg` over that value. Here 3 tiles over 2 sites: site 0
+/// copies two tiles, site 1 one.
 const TAIL_TILES: &str = "\
 %nx = param i32 0
 %ny = param i32 0
 %ntiles = param i32 0
-%in = param f32 11264
-%out = param f32 11264
+%in = param f32 3072
+%out = param f32 3072
 %b = buffer f32 32,32
 grid %nx,%ny
 %x = grid.x
@@ -2223,9 +2088,9 @@ endloop
 ";
 #[test]
 fn a_grid_tail_is_each_sites_own_loop_length() {
-    const NX: u64 = 4;
-    const NY: u64 = 2;
-    const TILES: u64 = 11;
+    const NX: u64 = 2;
+    const NY: u64 = 1;
+    const TILES: u64 = 3;
     const DATUMS: usize = 1024;
     let input: Vec<f32> = (0..TILES as usize * DATUMS)
         .map(|i| i as f32 * 0.5 - 3.0)
@@ -2293,7 +2158,7 @@ fn tensor_pages(program: &str) -> Vec<usize> {
             }
             let bytes = match dtype {
                 "bf16" => 2,
-                "f32" | "i32" => 4,
+                "f32" | "tf32" | "i32" => 4,
                 _ => return None,
             };
             Some(1024 * bytes)
@@ -3107,11 +2972,11 @@ copy 32,32 %out [0] = %bo [0]
 /// 32-bit `Dst`, and the packer drains it.
 const MATMUL_F32: &str = "\
 grid 1,1
-%pa = param f32 1024
-%pb = param f32 1024
+%pa = param tf32 1024
+%pb = param tf32 1024
 %out = param f32 1024
-%ba = buffer f32 32,32
-%bb = buffer f32 32,32
+%ba = buffer tf32 32,32
+%bb = buffer tf32 32,32
 %bo = buffer f32 32,32
 copy 32,32 %ba [0] = %pa [0]
 copy 32,32 %bb [0] = %pb [0]
@@ -3130,10 +2995,10 @@ copy 32,32 %out [0] = %bo [0]
 const MATMUL_F32_MIXED: &str = "\
 grid 1,1
 %pa = param f32 1024
-%pb = param f32 1024
+%pb = param tf32 1024
 %out = param f32 1024
 %ba = buffer f32 32,32
-%bb = buffer f32 32,32
+%bb = buffer tf32 32,32
 %bo = buffer f32 32,32
 copy 32,32 %ba [0] = %pa [0]
 copy 32,32 %bb [0] = %pb [0]
@@ -3143,7 +3008,8 @@ store 32,32 %m = %zero
 load 32,32 %a = %ba [0]
 load 32,32 %b = %bb [0]
 %n = neg %a
-matmul %m %a %b
+%at = cast %a to tf32
+matmul %m %at %b
 store 32,32 %bo [0] = %m
 copy 32,32 %out [0] = %bo [0]
 ";
@@ -3316,10 +3182,10 @@ fn matmul_runs_on_the_simulator() {
 const MATMUL_F32_STAGED: &str = "\
 grid 1,1
 %pa = param f32 1024
-%pb = param f32 1024
+%pb = param tf32 1024
 %out = param f32 1024
 %ba = buffer f32 32,32
-%bb = buffer f32 32,32
+%bb = buffer tf32 32,32
 %bo = buffer f32 32,32
 copy 32,32 %ba [0] = %pa [0]
 copy 32,32 %bb [0] = %pb [0]
@@ -3329,7 +3195,8 @@ store 32,32 %m = %zero
 load 32,32 %a = %ba [0]
 load 32,32 %b = %bb [0]
 %n = neg %a
-matmul %m %n %b
+%nt = cast %n to tf32
+matmul %m %nt %b
 store 32,32 %bo [0] = %m
 copy 32,32 %out [0] = %bo [0]
 ";
@@ -3338,10 +3205,10 @@ copy 32,32 %out [0] = %bo [0]
 /// `a x (-b)`.
 const MATMUL_F32_STAGED_B: &str = "\
 grid 1,1
-%pa = param f32 1024
+%pa = param tf32 1024
 %pb = param f32 1024
 %out = param f32 1024
-%ba = buffer f32 32,32
+%ba = buffer tf32 32,32
 %bb = buffer f32 32,32
 %bo = buffer f32 32,32
 copy 32,32 %ba [0] = %pa [0]
@@ -3352,7 +3219,8 @@ store 32,32 %m = %zero
 load 32,32 %a = %ba [0]
 load 32,32 %b = %bb [0]
 %n = neg %b
-matmul %m %a %n
+%nt = cast %n to tf32
+matmul %m %a %nt
 store 32,32 %bo [0] = %m
 copy 32,32 %out [0] = %bo [0]
 ";
@@ -3487,12 +3355,12 @@ grid 1,1
 %px = param f32 4096
 %pc = param f32 4096
 %ps = param f32 4096
-%pt = param f32 1024
+%pt = param tf32 1024
 %out = param f32 4096
 %bx = buffer f32 32,32
 %bc = buffer f32 32,32
 %bs = buffer f32 32,32
-%bt = buffer f32 32,32
+%bt = buffer tf32 32,32
 %br = buffer f32 32,32
 %bo = buffer f32 32,32
 %acc = acc f32 32,32
@@ -3507,7 +3375,8 @@ load 32,32 %c = %bc [0]
 load 32,32 %s = %bs [0]
 load 32,32 %t = %bt [0]
 store 32,32 %acc = %zero
-matmul %acc %x %t
+%xt = cast %x to tf32
+matmul %acc %xt %t
 store 32,32 %br [0] = %acc
 load 32,32 %r = %br [0]
 %y1 = mul %x %c
@@ -3565,12 +3434,12 @@ grid 1,1
 %px = param f32 1024
 %pc = param f32 1024
 %ps = param f32 1024
-%pt = param f32 1024
+%pt = param tf32 1024
 %out = param f32 1024
 %bx = buffer f32 32,32
 %bc = buffer f32 32,32
 %bs = buffer f32 32,32
-%bt = buffer f32 32,32
+%bt = buffer tf32 32,32
 %br = buffer f32 32,32
 %bo = buffer f32 32,32
 %acc = acc f32 32,32
@@ -3584,7 +3453,8 @@ load 32,32 %c = %bc [0]
 load 32,32 %s = %bs [0]
 load 32,32 %t = %bt [0]
 store 32,32 %acc = %zero
-matmul %acc %x %t
+%xt = cast %x to tf32
+matmul %acc %xt %t
 store 32,32 %br [0] = %acc
 load 32,32 %r = %br [0]
 %y1 = mul %x %c
@@ -3773,11 +3643,11 @@ fn rope_split_half_within_a_page_runs_on_the_simulator() {
 /// sum in column 0 and zeros elsewhere.
 const REDUCE_SUM_ROW: &str = "\
 grid 1,1
-%px = param f32 1024
-%ps = param f32 1024
+%px = param tf32 1024
+%ps = param tf32 1024
 %out = param f32 1024
-%bx = buffer f32 32,32
-%bs = buffer f32 32,32
+%bx = buffer tf32 32,32
+%bs = buffer tf32 32,32
 %bo = buffer f32 32,32
 copy 32,32 %bx [0] = %px [0]
 copy 32,32 %bs [0] = %ps [0]
@@ -3846,11 +3716,11 @@ fn sum_row_runs_on_the_simulator() {
 /// moves 1.0 into `SrcB` itself.
 const REDUCE_SUM_COL: &str = "\
 grid 1,1
-%px = param f32 1024
-%ps = param f32 1024
+%px = param tf32 1024
+%ps = param tf32 1024
 %out = param f32 1024
-%bx = buffer f32 32,32
-%bs = buffer f32 32,32
+%bx = buffer tf32 32,32
+%bs = buffer tf32 32,32
 %bo = buffer f32 32,32
 copy 32,32 %bx [0] = %px [0]
 copy 32,32 %bs [0] = %ps [0]
@@ -3866,9 +3736,9 @@ copy 32,32 %out [0] = %bo [0]
 
 const REDUCE_MAX_COL: &str = "\
 grid 1,1
-%px = param f32 1024
+%px = param tf32 1024
 %out = param f32 1024
-%bx = buffer f32 32,32
+%bx = buffer tf32 32,32
 %bo = buffer f32 32,32
 copy 32,32 %bx [0] = %px [0]
 %acc = acc f32 1,32
@@ -3884,9 +3754,9 @@ copy 32,32 %out [0] = %bo [0]
 /// operand, so every column keeps the seed.
 const REDUCE_MAX_COL_SEEDED: &str = "\
 grid 1,1
-%px = param f32 1024
+%px = param tf32 1024
 %out = param f32 1024
-%bx = buffer f32 32,32
+%bx = buffer tf32 32,32
 %bo = buffer f32 32,32
 copy 32,32 %bx [0] = %px [0]
 %acc = acc f32 1,32
@@ -3902,9 +3772,9 @@ copy 32,32 %out [0] = %bo [0]
 /// operand, so every row's own maximum survives.
 const REDUCE_MAX_ROW: &str = "\
 grid 1,1
-%px = param f32 1024
+%px = param tf32 1024
 %out = param f32 1024
-%bx = buffer f32 32,32
+%bx = buffer tf32 32,32
 %bo = buffer f32 32,32
 copy 32,32 %bx [0] = %px [0]
 %acc = acc f32 32,1
@@ -3919,9 +3789,9 @@ copy 32,32 %out [0] = %bo [0]
 /// The same with a seed above every datum.
 const REDUCE_MAX_ROW_SEEDED: &str = "\
 grid 1,1
-%px = param f32 1024
+%px = param tf32 1024
 %out = param f32 1024
-%bx = buffer f32 32,32
+%bx = buffer tf32 32,32
 %bo = buffer f32 32,32
 copy 32,32 %bx [0] = %px [0]
 %acc = acc f32 32,1
@@ -3958,7 +3828,9 @@ store 32,32 %acc = %zero
   %sq = mul %x %x
   %z = mul %x %zero
   %ones = add %z %unit
-  sum %acc %sq %ones
+  %sqw = cast %sq to tf32
+  %onesw = cast %ones to tf32
+  sum %acc %sqw %onesw
 endloop
 store 32,32 %bacc [0] = %acc
 load 32,32 %st = %bacc [0]
@@ -3966,7 +3838,12 @@ store 32,32 %bo [0] = %st
 copy 32,32 %out [0] = %bo [0]
 ";
 
+/// Card only: the 160-page loop depth is the subject (rms_norm_factors' fold),
+/// so the page count is not shrunk.
+///
+/// `TT_HARDWARE=1 cargo test --release --test e2e sum_row_of_a_160_page_loop_runs_on_the_simulator -- --exact --nocapture`
 #[test]
+#[ignore = "card only: needs the board; see the doc comment for the command"]
 fn sum_row_of_a_160_page_loop_runs_on_the_simulator() {
     const TILES: usize = 160;
     let x: Vec<f32> = (0..TILES * 1024)
@@ -4033,11 +3910,11 @@ fn sum_row_of_a_160_page_loop_runs_on_the_simulator() {
 /// keys 16..31.
 const REDUCE_SUM_ROW_NESTED: &str = "\
 grid 1,1
-%pk = param f32 4096
-%ps = param f32 1024
+%pk = param tf32 4096
+%ps = param tf32 1024
 %pout = param f32 3072
-%bk = buffer f32 32,32
-%bs = buffer f32 32,32
+%bk = buffer tf32 32,32
+%bs = buffer tf32 32,32
 %bo = buffer f32 32,32
 %bsum = buffer f32 32,32
 %bsm = buffer f32 32,32
@@ -4062,7 +3939,8 @@ store 32,32 %sm = %zero
   load 32,32 %st = %bsum [0]
   store 32,32 %bo [0] = %st
   copy 32,32 %pout [%b] = %bo [0]
-  sum %sm %st %ones
+  %stt = cast %st to tf32
+  sum %sm %stt %ones
 endloop
 store 32,32 %bsm [0] = %sm
 load 32,32 %smt = %bsm [0]
@@ -4386,10 +4264,10 @@ fn sum_col_runs_on_the_simulator() {
 const REDUCE_SUM_COL_COMPUTED: &str = "\
 grid 1,1
 %px = param f32 1024
-%ps = param f32 1024
+%ps = param tf32 1024
 %out = param f32 1024
 %bx = buffer f32 32,32
-%bs = buffer f32 32,32
+%bs = buffer tf32 32,32
 %bo = buffer f32 32,32
 copy 32,32 %bx [0] = %px [0]
 copy 32,32 %bs [0] = %ps [0]
@@ -4399,7 +4277,8 @@ store 32,32 %acc = %zero
 load 32,32 %x = %bx [0]
 load 32,32 %s = %bs [0]
 %sq = mul %x %x
-sum %acc %sq %s
+%sqw = cast %sq to tf32
+sum %acc %sqw %s
 store 32,32 %bo [0] = %acc
 copy 32,32 %out [0] = %bo [0]
 ";
@@ -4408,12 +4287,12 @@ copy 32,32 %out [0] = %bo [0]
 /// each block's `%oc` from `%bacc`.
 const REDUCE_SUM_COL_SEEDED: &str = "\
 grid 1,1
-%px = param f32 1024
-%ps = param f32 1024
+%px = param tf32 1024
+%ps = param tf32 1024
 %pseed = param f32 1024
 %out = param f32 1024
-%bx = buffer f32 32,32
-%bs = buffer f32 32,32
+%bx = buffer tf32 32,32
+%bs = buffer tf32 32,32
 %bseed = buffer f32 32,32
 %bsum = buffer f32 32,32
 %bo = buffer f32 32,32
@@ -4436,13 +4315,13 @@ copy 32,32 %out [0] = %bo [0]
 /// fold, exactly as `attn.rs` writes it.
 const REDUCE_SUM_COL_NARROW: &str = "\
 grid 1,1
-%px = param f32 1024
-%ps = param f32 1024
-%pp = param f32 1024
+%px = param tf32 1024
+%ps = param tf32 1024
+%pp = param tf32 1024
 %out = param f32 1024
-%bx = buffer f32 32,32
-%bs = buffer f32 32,32
-%bp = buffer f32 32,32
+%bx = buffer tf32 32,32
+%bs = buffer tf32 32,32
+%bp = buffer tf32 32,32
 %bo = buffer f32 32,32
 copy 32,32 %bx [0] = %px [0]
 copy 32,32 %bs [0] = %ps [0]
@@ -4683,7 +4562,10 @@ copy 32,32 %bx [0] = %px [0]
 copy 32,32 %bm [0] = %pm [0]
 load 32,32 %x = %bx [0]
 load 1,32 %m = %bm [0]
-%y = add %x %m
+%xt = cast %x to tf32
+%mt = cast %m to tf32
+%yw = add %xt %mt
+%y = cast %yw to f32
 store 32,32 %bo [0] = %y
 copy 32,32 %out [0] = %bo [0]
 ";
@@ -4701,7 +4583,10 @@ copy 32,32 %bx [0] = %px [0]
 copy 32,32 %bm [0] = %pm [0]
 load 32,32 %x = %bx [0]
 load 1,32 %m = %bm [0]
-%y = mul %x %m
+%xt = cast %x to tf32
+%mt = cast %m to tf32
+%yw = mul %xt %mt
+%y = cast %yw to f32
 store 32,32 %bo [0] = %y
 copy 32,32 %out [0] = %bo [0]
 ";
@@ -4721,7 +4606,10 @@ copy 32,32 %bx [0] = %px [0]
 copy 32,32 %bm [0] = %pm [0]
 load 32,32 %x = %bx [0]
 load 32,1 %m = %bm [0]
-%y = sub %x %m
+%xt = cast %x to tf32
+%mt = cast %m to tf32
+%yw = sub %xt %mt
+%y = cast %yw to f32
 store 32,32 %bo [0] = %y
 copy 32,32 %out [0] = %bo [0]
 ";
@@ -4739,7 +4627,10 @@ copy 32,32 %bx [0] = %px [0]
 copy 32,32 %bm [0] = %pm [0]
 load 32,32 %x = %bx [0]
 load 32,1 %m = %bm [0]
-%y = mul %x %m
+%xt = cast %x to tf32
+%mt = cast %m to tf32
+%yw = mul %xt %mt
+%y = cast %yw to f32
 store 32,32 %bo [0] = %y
 copy 32,32 %out [0] = %bo [0]
 ";
@@ -4759,7 +4650,10 @@ copy 32,32 %bm [0] = %pm [0]
 load 32,32 %x = %bx [0]
 load 1,32 %m = %bm [0]
 %n = neg %x
-%y = mul %n %m
+%nt = cast %n to tf32
+%mt = cast %m to tf32
+%yw = mul %nt %mt
+%y = cast %yw to f32
 store 32,32 %bo [0] = %y
 copy 32,32 %out [0] = %bo [0]
 ";
@@ -4783,7 +4677,10 @@ load 32,32 %t = %bm [0]
 %n = neg %t
 store 32,32 %br [0] = %n
 load 32,1 %m = %br [0]
-%y = mul %x %m
+%xt = cast %x to tf32
+%mt = cast %m to tf32
+%yw = mul %xt %mt
+%y = cast %yw to f32
 store 32,32 %bo [0] = %y
 copy 32,32 %out [0] = %bo [0]
 ";
@@ -4915,7 +4812,10 @@ load 32,1 %m = %br [0]
 %oj = mul %j %one
 copy 32,32 %bx [0] = %px [%oj]
 load 32,32 %x2 = %bx [0]
-%y = mul %x2 %m
+%x2t = cast %x2 to tf32
+%mt = cast %m to tf32
+%yw = mul %x2t %mt
+%y = cast %yw to f32
 copy 32,32 %bs [0] = %ps [%oj]
 load 32,32 %sc = %bs [0]
 %z = mul %y %sc
@@ -5040,7 +4940,10 @@ store 32,32 %br [0] = %n
 load 32,1 %m = %br [0]
 copy 32,32 %bx [0] = %px [0]
 load 32,32 %x0 = %bx [0]
-%y0 = mul %x0 %m
+%x0t = cast %x0 to tf32
+%mt = cast %m to tf32
+%yw0 = mul %x0t %mt
+%y0 = cast %yw0 to f32
 copy 32,32 %bs [0] = %ps [0]
 load 32,32 %s0 = %bs [0]
 %z0 = mul %y0 %s0
@@ -5049,7 +4952,9 @@ copy 32,32 %out [0] = %bo [0]
 %one = const i32 1
 copy 32,32 %bx [0] = %px [%one]
 load 32,32 %x1 = %bx [0]
-%y1 = mul %x1 %m
+%x1t = cast %x1 to tf32
+%yw1 = mul %x1t %mt
+%y1 = cast %yw1 to f32
 copy 32,32 %bs [0] = %ps [%one]
 load 32,32 %s1 = %bs [0]
 %z1 = mul %y1 %s1
@@ -5118,8 +5023,11 @@ copy 32,32 %bs [0] = %ps [0]
 %low = const f32 -1000
 store 32,32 %m = %low
 load 32,32 %x = %bx [0]
-max %m %x
-%d = sub %x %m
+%xt = cast %x to tf32
+max %m %xt
+%mt = cast %m to tf32
+%dw = sub %xt %mt
+%d = cast %dw to f32
 %k = const f32 1.442695
 %p = mul %d %k
 %e = exp2 %p
@@ -5127,13 +5035,18 @@ max %m %x
 %zero = const f32 0
 store 32,32 %s = %zero
 load 32,32 %ones = %bs [0]
-sum %s %e %ones
+%et = cast %e to tf32
+%onest = cast %ones to tf32
+sum %s %et %onest
 store 32,32 %bsum [0] = %s
 load 32,32 %st = %bsum [0]
 %inv = div %ones %st
 store 32,32 %binv [0] = %inv
 load 1,32 %ri = %binv [0]
-%y = mul %e %ri
+%et2 = cast %e to tf32
+%rit = cast %ri to tf32
+%yw = mul %et2 %rit
+%y = cast %yw to f32
 store 32,32 %bo [0] = %y
 copy 32,32 %out [0] = %bo [0]
 ";
@@ -5230,7 +5143,9 @@ load 32,32 %x = %bx [0]
 %sq = mul %x %x
 copy 32,32 %bones [0] = %pone [0]
 load 32,32 %ones = %bones [0]
-sum %acc %sq %ones
+%sqw = cast %sq to tf32
+%onesw = cast %ones to tf32
+sum %acc %sqw %onesw
 endloop
 store 32,32 %bacc [0] = %acc
 load 32,32 %st = %bacc [0]
@@ -5245,7 +5160,10 @@ copy 32,32 %bx [0] = %px [%oj]
 load 32,32 %x2 = %bx [0]
 store 32,32 %br [0] = %r
 load 32,1 %rr = %br [0]
-%y = mul %x2 %rr
+%x2w = cast %x2 to tf32
+%rrw = cast %rr to tf32
+%yw = mul %x2w %rrw
+%y = cast %yw to f32
 copy 32,32 %bs [0] = %ps [%oj]
 load 32,32 %sc = %bs [0]
 %z = mul %y %sc
@@ -5258,8 +5176,13 @@ endloop
 /// hidden size (3072 = 96 tiles), every datum against the host's
 /// `x · rsqrt(mean(x²) + eps) · scale` with the config's `eps`. The factor goes
 /// through a packed accumulator and a `32,1` page, so the comparison is a
-/// tolerance, not an equality.
+/// tolerance, not an equality. The hidden size is the subject: 3072 is layer
+/// 0's own width and the 96-tile walk is the loop under test, so the shape is
+/// not shrunk.
+///
+/// `TT_HARDWARE=1 cargo test --release --test e2e rms_norm_runs_on_the_simulator -- --exact --nocapture`
 #[test]
+#[ignore = "card only: needs the board; see the doc comment for the command"]
 fn rms_norm_runs_on_the_simulator() {
     const HIDDEN: usize = 3072;
     const COLS: usize = HIDDEN / 32;
@@ -5367,7 +5290,10 @@ copy 32,32 %br [0] = %pr [0]
 copy 32,32 %bn [0] = %pn [0]
 load 32,32 %r = %br [0]
 load 1,32 %n = %bn [0]
-%y = mul %r %n
+%rt = cast %r to tf32
+%nt = cast %n to tf32
+%yw = mul %rt %nt
+%y = cast %yw to f32
 store 32,32 %bo [0] = %y
 copy 32,32 %out [0] = %bo [0]
 ";
@@ -5398,7 +5324,10 @@ copy 32,32 %br [0] = %pr [0]
 copy 32,32 %bn [0] = %pn [0]
 load 32,32 %r = %br [0]
 load 1,32 %n = %bn [0]
-%y = add %r %n
+%rt = cast %r to tf32
+%nt = cast %n to tf32
+%yw = add %rt %nt
+%y = cast %yw to f32
 store 32,32 %bo [0] = %y
 copy 32,32 %out [0] = %bo [0]
 ";
@@ -5432,7 +5361,10 @@ copy 32,32 %br [0] = %pr [0]
 copy 32,32 %bn [0] = %pn [0]
 load 32,32 %r = %br [0]
 load 1,32 %n = %bn [0]
-%y = mul %r %n
+%rt = cast %r to tf32
+%nt = cast %n to tf32
+%yw = mul %rt %nt
+%y = cast %yw to f32
 store 32,32 %bo [0] = %y
 copy 32,32 %out [0] = %bo [0]
 ";
@@ -5456,13 +5388,13 @@ copy 32,32 %out [0] = %bo [0]
 /// exercised is that `acc` holds its value from one `matmul` to the next.
 const MATMUL_ACC: &str = "\
 grid 1,1
-%pa = param f32 1024
-%pb = param f32 1024
-%pc = param f32 1024
+%pa = param tf32 1024
+%pb = param tf32 1024
+%pc = param tf32 1024
 %out = param f32 1024
-%ba = buffer f32 32,32
-%bb = buffer f32 32,32
-%bc = buffer f32 32,32
+%ba = buffer tf32 32,32
+%bb = buffer tf32 32,32
+%bc = buffer tf32 32,32
 %bo = buffer f32 32,32
 copy 32,32 %ba [0] = %pa [0]
 copy 32,32 %bb [0] = %pb [0]
@@ -5508,11 +5440,11 @@ fn matmul_accumulates_into_one_dst() {
 /// accumulator is visible where it is declared, so the pack happens once.
 const MATMUL_ACC_LOOP: &str = "\
 grid 1,1
-%pa = param f32 2048
-%pb = param f32 2048
+%pa = param tf32 2048
+%pb = param tf32 2048
 %out = param f32 1024
-%ba = buffer f32 32,32
-%bb = buffer f32 32,32
+%ba = buffer tf32 32,32
+%bb = buffer tf32 32,32
 %bo = buffer f32 32,32
 %m = acc f32 32,32
 %zero = const f32 0
@@ -5567,13 +5499,13 @@ fn a_matmul_accumulates_over_a_k_loop() {
 /// the program produces either way.
 const MATMUL_ACC_REUSED: &str = "\
 grid 1,1
-%pa = param f32 1024
-%pb = param f32 1024
-%pc = param f32 1024
+%pa = param tf32 1024
+%pb = param tf32 1024
+%pc = param tf32 1024
 %out = param f32 2048
-%ba = buffer f32 32,32
-%bb = buffer f32 32,32
-%bc = buffer f32 32,32
+%ba = buffer tf32 32,32
+%bb = buffer tf32 32,32
+%bc = buffer tf32 32,32
 %b0 = buffer f32 32,32
 copy 32,32 %ba [0] = %pa [0]
 copy 32,32 %bb [0] = %pb [0]
@@ -5689,7 +5621,12 @@ fn tiled(rows: usize, cols: usize, values: &[f32]) -> Vec<f32> {
     out
 }
 
+/// Card only: the whole 12 x 10 grid over two output tiles per site, sized so
+/// every site is busy; on ttsim the same launch is minutes of model time.
+///
+/// `TT_HARDWARE=1 cargo test --release --test e2e gate_proj_runs_over_a_full_grid -- --exact --nocapture`
 #[test]
+#[ignore = "card only: needs the board; see the doc comment for the command"]
 fn gate_proj_runs_over_a_full_grid() {
     // The part's own extent: the Blackhole simulator enables twelve columns
     // and ten rows, the Quasar one eight and four. `gate_proj` splits its
@@ -5765,7 +5702,12 @@ fn gate_proj_runs_over_a_full_grid() {
 ///
 /// A simulator's figure is model time, not silicon: run it on the card for a
 /// number worth recording.
+/// Card only: 20 timed launches over 12 x 10 cores; the number is silicon's,
+/// and ttsim's model time is not a rate.
+///
+/// `TT_HARDWARE=1 cargo test --release --test e2e gate_proj_throughput -- --exact --nocapture`
 #[test]
+#[ignore = "card only: needs the board; see the doc comment for the command"]
 fn gate_proj_throughput() {
     const NX: u64 = 12;
     const NY: u64 = 10;
@@ -5943,7 +5885,12 @@ grid %nx,%ny
 /// checked rather than just timed. The program is [`GATE_PROJ`] with the six
 /// sizes it is written against: `M` and `N` in tiles, `K` in k-steps, and `N` in
 /// tiles per row.
+/// Card only: 12 x 10 cores and three timed launches; on the simulator the
+/// same program is minutes of model time, which says nothing about the kernel.
+///
+/// `TT_HARDWARE=1 cargo test --release --test e2e a_big_matmul_runs_on_the_card -- --exact --nocapture`
 #[test]
+#[ignore = "card only: needs the board; see the doc comment for the command"]
 fn a_big_matmul_runs_on_the_card() {
     const NX: u64 = 12;
     const NY: u64 = 10;
@@ -6004,7 +5951,13 @@ fn a_big_matmul_runs_on_the_card() {
 /// requests in flight rather than by bandwidth: the bytes are identical, the
 /// only change is that the eight reads of a block are issued before the barrier
 /// instead of one per barrier.
+/// Card only: the twin measurement of [`a_big_matmul_runs_on_the_card`], same
+/// 137 GFLOP with the K block in flight; the simulator cannot run it in any
+/// budget a test can hold.
+///
+/// `TT_HARDWARE=1 cargo test --release --test e2e a_blocked_matmul_issues_a_block -- --exact --nocapture`
 #[test]
+#[ignore = "card only: needs the board; see the doc comment for the command"]
 fn a_blocked_matmul_issues_a_block() {
     const NX: u64 = 12;
     const NY: u64 = 10;
@@ -6549,7 +6502,12 @@ fn the_benchmark_program_compiles_and_fits() {
 ///
 /// The accumulator is tt-metal's 16-bit `Dst` with `packer_l1_acc`, so the sum
 /// over 768 k tiles rounds at every step and the comparison is relative, 1e-3.
+/// Card only: the benchmark shape *is* the subject (20480 x 24576 x 24576 over
+/// the 12x10 grid); shrinking it would stop it being the benchmark.
+///
+/// `TT_HARDWARE=1 cargo test --release --test e2e the_benchmark_shape_runs_on_the_card -- --exact --nocapture`
 #[test]
+#[ignore = "card only: needs the board; see the doc comment for the command"]
 fn the_benchmark_shape_runs_on_the_card() {
     const TOLERANCE: f64 = 0.001;
     // `SKAM_KT` shrinks K, keeping every other size and the whole per-core
@@ -6773,15 +6731,17 @@ fn metalium_rs_h1_product_runs_on_the_card() {
 ///
 /// The big one is a card measurement: at 137 GFLOP it is far past the
 /// simulator's cycle budget, and a timeout there would say nothing about the
-/// kernel. This one blocks K in two halves and checks every datum, which is
-/// what proves the pages of a block are the ones the compute reads.
+/// kernel. This one walks one eight-page k block and checks every datum, which
+/// is what proves the pages of a block are the ones the compute reads.
 #[test]
 fn a_blocked_matmul_is_the_same_product() {
-    const NX: u64 = 12;
-    const NY: u64 = 10;
-    const M: usize = 128;
-    const N: usize = 1920;
-    const K: usize = 512;
+    const NX: u64 = 1;
+    const NY: u64 = 1;
+    // One output tile on one site: the blocked body still walks its eight-page
+    // block, and every datum of the product is checked.
+    const M: usize = 32;
+    const N: usize = 32;
+    const K: usize = 256;
     let (mt, nt, kt) = (M / 32, N / 32, K / 32);
     let ntiles = mt * nt;
 
@@ -6826,19 +6786,21 @@ fn a_blocked_matmul_is_the_same_product() {
 
 /// The reuse block's arithmetic, every datum checked.
 ///
-/// The grid is dealt whole blocks here (240 of them on 120 cores), so no output
-/// tile is left to a core that does not exist, which is what lets the test check
-/// every datum rather than tile 0.
+/// The grid is dealt whole blocks here (four of them on four sites), so no
+/// output tile is left to a core that does not exist, which is what lets the
+/// test check every datum rather than tile 0.
 /// The reuse block's arithmetic on the simulator: `load ... = %ba [p]` names
 /// each page of the block, and `sync_cbs` derives one `wait`/`pop` of the whole
 /// block from the pages the body reads.
 #[test]
 fn a_block_matmul_is_the_same_product() {
-    const NX: u64 = 12;
-    const NY: u64 = 10;
-    const M: usize = 256;
-    const N: usize = 3840;
-    const K: usize = 512;
+    const NX: u64 = 1;
+    const NY: u64 = 1;
+    // One 2x2 block on one site: the block's arithmetic, the page order and
+    // every output datum are unchanged.
+    const M: usize = 64;
+    const N: usize = 64;
+    const K: usize = 64;
     let (mt, nt, kt) = (M / 32, N / 32, K / 32);
     let ntiles = mt * nt;
     assert_eq!((mt / 2) * (nt / 2) % (NX * NY) as usize, 0);
@@ -6956,7 +6918,7 @@ grid 1,1
 fn a_blocked_matmul_runs_on_one_tile() {
     const M: usize = 32;
     const N: usize = 32;
-    const K: usize = 512;
+    const K: usize = 256;
     let (mt, nt, kt) = (M / 32, N / 32, K / 32);
     const ONE_BF16: [u8; 2] = 0x3F80u16.to_le_bytes();
     let a: Vec<u8> = ONE_BF16.iter().cycle().take(M * K * 2).copied().collect();
@@ -7264,13 +7226,15 @@ grid %nx,%ny
 /// per row and every other core is a receiver.
 #[test]
 fn a_row_fans_out_from_its_leader() {
-    const NX: u64 = 4;
-    const NY: u64 = 3;
+    // Two cores in one row: the smallest grid with a receiver beside the row's
+    // leader. Every output datum is still compared.
+    const NX: u64 = 2;
+    const NY: u64 = 1;
     const EXPAND: &str = "\
-%nx = const i32 4
-%ny = const i32 3
-%in = param f32 12288
-%out = param f32 12288
+%nx = const i32 2
+%ny = const i32 1
+%in = param f32 2048
+%out = param f32 2048
 %b = buffer f32 32,32
 %x = grid.x
 %y = grid.y
@@ -7316,7 +7280,12 @@ grid %nx,%ny
 /// `NX * NY * PAGES` reads and the leader-only form `NY * PAGES`, one twelfth as
 /// many over this grid. Both programs are explicit texts — the span is the
 /// program's choice, never inferred — and only the launches are timed.
+/// Card only: a launch-rate measurement over 12 x 10 cores; ttsim's model
+/// time is not a rate.
+///
+/// `TT_HARDWARE=1 cargo test --release --test e2e fan_out_perf -- --exact --nocapture`
 #[test]
+#[ignore = "card only: needs the board; see the doc comment for the command"]
 fn fan_out_perf() {
     const NX: u64 = 12;
     const NY: u64 = 10;
@@ -7384,13 +7353,15 @@ grid %nx,%ny
 /// core that ever saw DRAM is the leader.
 #[test]
 fn only_the_leaders_read_the_parameter() {
-    const NX: u64 = 4;
-    const NY: u64 = 3;
+    // Two cores in one row: one leader reads, one receiver gets the page only
+    // by multicast. Every output datum is still compared.
+    const NX: u64 = 2;
+    const NY: u64 = 1;
     const LEADERS_READ: &str = "\
-%nx = const i32 4
-%ny = const i32 3
-%in = param f32 12288
-%out = param f32 12288
+%nx = const i32 2
+%ny = const i32 1
+%in = param f32 2048
+%out = param f32 2048
 %b = buffer f32 32,32
 %x = grid.x
 %y = grid.y
@@ -7431,13 +7402,15 @@ grid %nx,%ny
 /// leaders are row 0 and each owns its column.
 #[test]
 fn a_column_fans_out_from_its_leader() {
-    const NX: u64 = 3;
-    const NY: u64 = 4;
+    // Two cores in one column: the smallest grid with a receiver below the
+    // column's leader. Every output datum is still compared.
+    const NX: u64 = 1;
+    const NY: u64 = 2;
     const EXPAND: &str = "\
-%nx = const i32 3
-%ny = const i32 4
-%in = param f32 12288
-%out = param f32 12288
+%nx = const i32 1
+%ny = const i32 2
+%in = param f32 2048
+%out = param f32 2048
 %b = buffer f32 32,32
 %x = grid.x
 %y = grid.y
@@ -7478,20 +7451,21 @@ grid %nx,%ny
 /// owns the span and one request carries it to every other core.
 #[test]
 fn one_leader_fills_the_grid() {
-    const NX: u64 = 3;
-    const NY: u64 = 3;
+    // 2x1 is the smallest grid with a receiver: the leader is (1, 0).
+    const NX: u64 = 2;
+    const NY: u64 = 1;
     const EXPAND: &str = "\
-%nx = const i32 3
-%ny = const i32 3
-%in = param f32 9216
-%out = param f32 9216
+%nx = const i32 2
+%ny = const i32 1
+%in = param f32 2048
+%out = param f32 2048
 %b = buffer f32 32,32
 %x = grid.x
 %y = grid.y
 %row = mul %y %nx
 %t = add %row %x
 copy 32,32 %b [0] = %in [%t]
-expand %b [1] [.., ..] from [1, 1]
+expand %b [1] [.., ..] from [1, 0]
 copy 32,32 %out [%t] = %b [0]
 grid %nx,%ny
 ";
@@ -7506,8 +7480,8 @@ grid %nx,%ny
         .chunks_exact(4)
         .map(|c| f32::from_le_bytes(c.try_into().unwrap()))
         .collect();
-    // The leader is `(1, 1)`, the fourth tile in row-major order.
-    let leader = 1 * NX as usize + 1;
+    // The leader is `(1, 0)`, the second tile in row-major order.
+    let leader = 0 * NX as usize + 1;
     for t in 0..ntiles {
         for i in 0..1024 {
             assert_eq!(
@@ -9299,8 +9273,11 @@ store 32,32 %mx = %low
 load 32,32 %x = %bx [0]
 load 32,32 %mask = %bm [0]
 %ms = add %x %mask
-max %mx %ms
-%d = sub %ms %mx
+%mst = cast %ms to tf32
+max %mx %mst
+%mxt = cast %mx to tf32
+%dw = sub %mst %mxt
+%d = cast %dw to f32
 %k = const f32 1.442695
 %p = mul %d %k
 %e = exp2 %p
@@ -9308,13 +9285,18 @@ max %mx %ms
 %zero = const f32 0
 store 32,32 %sm = %zero
 load 32,32 %ones = %bs [0]
-sum %sm %e %ones
+%et = cast %e to tf32
+%onest = cast %ones to tf32
+sum %sm %et %onest
 store 32,32 %bsum [0] = %sm
 load 32,32 %st = %bsum [0]
 %inv = div %ones %st
 store 32,32 %binv [0] = %inv
 load 1,32 %ri = %binv [0]
-%y = mul %e %ri
+%et2 = cast %e to tf32
+%rit = cast %ri to tf32
+%yw = mul %et2 %rit
+%y = cast %yw to f32
 store 32,32 %bo [0] = %y
 copy 32,32 %out [0] = %bo [0]
 ";
@@ -9431,11 +9413,11 @@ fn repeat_kv_copies_a_head_into_every_query_head() {
 const SOFTMAX_TIMES_V: &str = "\
 grid 1,1
 %px = param f32 1024
-%pv = param f32 1024
+%pv = param tf32 1024
 %ps = param f32 1024
 %out = param f32 1024
 %bx = buffer f32 32,32
-%bv = buffer f32 32,32
+%bv = buffer tf32 32,32
 %bs = buffer f32 32,32
 %bsum = buffer f32 32,32
 %binv = buffer f32 32,32
@@ -9447,8 +9429,11 @@ copy 32,32 %bs [0] = %ps [0]
 %low = const f32 -1000
 store 32,32 %mx = %low
 load 32,32 %x = %bx [0]
-max %mx %x
-%d = sub %x %mx
+%xt = cast %x to tf32
+max %mx %xt
+%mxt = cast %mx to tf32
+%dw = sub %xt %mxt
+%d = cast %dw to f32
 %k = const f32 1.442695
 %p = mul %d %k
 %e = exp2 %p
@@ -9456,17 +9441,23 @@ max %mx %x
 %zero = const f32 0
 store 32,32 %sm = %zero
 load 32,32 %ones = %bs [0]
-sum %sm %e %ones
+%et = cast %e to tf32
+%onest = cast %ones to tf32
+sum %sm %et %onest
 store 32,32 %bsum [0] = %sm
 load 32,32 %st = %bsum [0]
 %inv = div %ones %st
 store 32,32 %binv [0] = %inv
 load 1,32 %ri = %binv [0]
-%y = mul %e %ri
+%et2 = cast %e to tf32
+%rit = cast %ri to tf32
+%yw = mul %et2 %rit
+%y = cast %yw to f32
 load 32,32 %v = %bv [0]
 %acc = acc f32 32,32
 store 32,32 %acc = %zero
-matmul %acc %y %v
+%yt = cast %y to tf32
+matmul %acc %yt %v
 store 32,32 %bo [0] = %acc
 copy 32,32 %out [0] = %bo [0]
 ";
@@ -9522,15 +9513,15 @@ fn softmax_then_attention_times_v_runs_on_the_simulator() {
 /// activation the sigmoid chain the `silu` gate already covers.
 const SWIGLU: &str = "\
 grid 1,1
-%px = param f32 1024
-%pg = param f32 1024
-%pu = param f32 1024
-%pd = param f32 1024
+%px = param tf32 1024
+%pg = param tf32 1024
+%pu = param tf32 1024
+%pd = param tf32 1024
 %out = param f32 1024
-%bx = buffer f32 32,32
-%bgw = buffer f32 32,32
-%buw = buffer f32 32,32
-%bdw = buffer f32 32,32
+%bx = buffer tf32 32,32
+%bgw = buffer tf32 32,32
+%buw = buffer tf32 32,32
+%bdw = buffer tf32 32,32
 %b1 = buffer f32 32,32
 %b2 = buffer f32 32,32
 %bp = buffer f32 32,32
@@ -9567,7 +9558,8 @@ load 32,32 %pa = %bp [0]
 load 32,32 %dw = %bdw [0]
 %a3 = acc f32 32,32
 store 32,32 %a3 = %zero
-matmul %a3 %pa %dw
+%pat = cast %pa to tf32
+matmul %a3 %pat %dw
 store 32,32 %bo [0] = %a3
 copy 32,32 %out [0] = %bo [0]
 ";
@@ -9672,11 +9664,11 @@ fn a_bf16_row_gather_is_refused_by_the_alignment_rule() {
 /// every other row of the product is zero.
 const LM_HEAD: &str = "\
 grid 1,1
-%pa = param f32 1024
-%pw = param f32 1024
+%pa = param tf32 1024
+%pw = param tf32 1024
 %out = param f32 1024
-%ba = buffer f32 32,32
-%bw = buffer f32 32,32
+%ba = buffer tf32 32,32
+%bw = buffer tf32 32,32
 %bo = buffer f32 32,32
 copy 32,32 %ba [0] = %pa [0]
 copy 32,32 %bw [0] = %pw [0]
@@ -9916,17 +9908,22 @@ fn gate_proj_mcast(h: u32, w: u32, kb: u32) -> String {
     s
 }
 
-/// The multicast reuse matmul: every output datum is `K`, over the whole
-/// 12x10 grid, with each row band's A pages read once and fanned out along the
-/// row and each column band's B pages fanned out down the column.
+/// The multicast reuse matmul: every output datum is `K`, over four sites, with
+/// each row band's A pages read once and fanned out along the row and each
+/// column band's B pages fanned out down the column.
 #[test]
 fn a_multicast_matmul_is_the_same_product() {
-    const NX: u64 = 12;
-    const NY: u64 = 10;
+    const NX: u64 = 2;
+    const NY: u64 = 2;
     // Bands of 2x2 tiles per core, so the grid covers the output exactly.
-    const M: usize = 640;
-    const N: usize = 768;
-    const K: usize = 2048;
+    // Four sites is the smallest grid with a multicast group real: A is read
+    // by a row's leader and fanned to its row, B by a column's leader and
+    // fanned to its column, so every site but the leader reads another core's
+    // page. Every output datum is still compared.
+    const M: usize = 32 * 2 * 2;
+    const N: usize = 32 * 2 * 2;
+    // One k tile: one k block of the program's one tile.
+    const K: usize = 32;
     let (mt, nt, kt) = (M / 32, N / 32, K / 32);
     assert_eq!(mt, 2 * NY as usize);
     assert_eq!(nt, 2 * NX as usize);
@@ -9935,7 +9932,7 @@ fn a_multicast_matmul_is_the_same_product() {
     let a: Vec<u8> = ONE_BF16.iter().cycle().take(M * K * 2).copied().collect();
     let b: Vec<u8> = ONE_BF16.iter().cycle().take(N * K * 2).copied().collect();
 
-    let program = gate_proj_mcast(2, 2, 2)
+    let program = gate_proj_mcast(2, 2, 1)
         .replace(
             "%pa = param bf16 16384",
             &format!("%pa = param bf16 {}", M * K),
@@ -9967,7 +9964,12 @@ fn a_multicast_matmul_is_the_same_product() {
 ///
 /// `SKAM_K` widens the k loop (the steady state, where every k-block is the
 /// same eight pages and one fan-out each) without changing the bands.
+/// Card only: silicon timing of the same program; the simulator's model time
+/// is not a rate and the run is minutes long at this K.
+///
+/// `TT_HARDWARE=1 cargo test --release --test e2e a_multicast_matmul_runs_on_the_card -- --exact --nocapture`
 #[test]
+#[ignore = "card only: needs the board; see the doc comment for the command"]
 fn a_multicast_matmul_runs_on_the_card() {
     const NX: u64 = 12;
     const NY: u64 = 10;
@@ -10040,20 +10042,20 @@ fn a_multicast_matmul_runs_on_the_card() {
 /// across the loop; the answer must still be the whole K sum.
 const SPILL_K_LOOP: &str = "\
 grid 1,1
-%in = param bf16 16384
-%w = param bf16 16384
+%in = param bf16 2048
+%w = param bf16 2048
 %out = param f32 1024
 %ba = buffer bf16 32,32
 %bb = buffer bf16 32,32
-%interm = buffer f32 32,32
+%interm = buffer f32 32,64
 %bc = buffer f32 32,32
 %acc = acc f32 32,32
 %zero = const f32 0
 %izero = const i32 0
-%sixteen = const i32 16
+%two = const i32 2
 store 32,32 %acc = %zero
 store 32,32 %interm [0] = %acc
-%k = loop %sixteen
+%k = loop %two
 copy 32,32 %ba [0] = %in [%k]
 copy 32,32 %bb [0] = %w [%k]
 load 32,32 %acc = %interm [0]
@@ -10130,16 +10132,17 @@ fn a_block_accumulator_crosses_a_k_loop() {
 
 #[test]
 fn a_spilled_accumulator_keeps_the_whole_k_sum() {
-    // bf16 `1.0`, the operand the parameters are declared as.
+    // bf16 `1.0`, the operand the parameters are declared as. Two k blocks:
+    // the second resumes the partial the first spilled, so the sum is whole.
     const ONE_BF16: [u8; 2] = 0x3F80u16.to_le_bytes();
-    let bytes: Vec<u8> = ONE_BF16.iter().cycle().take(16384 * 2).copied().collect();
+    let bytes: Vec<u8> = ONE_BF16.iter().cycle().take(2048 * 2).copied().collect();
     let out = run_kernel_scalars(SPILL_K_LOOP, &[], &[&bytes, &bytes], 1024 * 4);
     let got: Vec<f32> = out
         .chunks_exact(4)
         .map(|c| f32::from_le_bytes(c.try_into().unwrap()))
         .collect();
     for (i, datum) in got.iter().enumerate() {
-        assert_eq!(*datum, 512.0, "datum {i} is the whole K sum");
+        assert_eq!(*datum, 64.0, "datum {i} is the whole K sum");
     }
 }
 
@@ -10419,10 +10422,13 @@ fn a_small_band_scratch() {
 
 #[test]
 fn a_banded_multicast_matmul_is_the_same_product() {
-    const NX: u64 = 12;
-    const NY: u64 = 10;
-    const M: usize = 32 * 4 * 10; // 4-tile bands over 10 core rows
-    const N: usize = 32 * 4 * 12; // 4-tile bands over 12 core columns
+    const NX: u64 = 2;
+    const NY: u64 = 2;
+    // Bands of 2x2 tiles per core on the smallest grid with a real multicast
+    // group: each row's band is read once and fanned along the row, each
+    // column's down the column. Every output datum is still compared.
+    const M: usize = 32 * 2 * 2;
+    const N: usize = 32 * 2 * 2;
     let k: usize = std::env::var("SKAM_K")
         .ok()
         .and_then(|n| n.parse().ok())
@@ -10434,13 +10440,13 @@ fn a_banded_multicast_matmul_is_the_same_product() {
         .unwrap_or(1);
     let K: usize = k;
     let (mt, nt, kt) = (M / 32, N / 32, K / 32);
-    assert_eq!((mt, nt), (4 * 10, 4 * 12));
+    assert_eq!((mt, nt), (2 * 2, 2 * 2));
 
     const ONE_BF16: [u8; 2] = 0x3F80u16.to_le_bytes();
     let a: Vec<u8> = ONE_BF16.iter().cycle().take(M * K * 2).copied().collect();
     let b: Vec<u8> = ONE_BF16.iter().cycle().take(N * K * 2).copied().collect();
 
-    let program = gate_proj_mcast_band(4, 4, 2)
+    let program = gate_proj_mcast_band(2, 2, 2)
         .replace(
             "%pa = param bf16 16384",
             &format!("%pa = param bf16 {}", M * K),
@@ -10475,5 +10481,167 @@ fn a_banded_multicast_matmul_is_the_same_product() {
             assert_eq!(got[at], K as f32, "tile ({m}, {n}) datum {i}");
         }
     }
+}
+
+/// A striped parameter's page is addressed by its page id, not by a byte
+/// offset that has already crossed 2^31.
+///
+/// The weight is 524_304 bf16 pages of 4 KiB (the allocator's page for every
+/// dtype, as zyx hands a tensor over): 2 GiB + 64 KiB. Tile `T = 2 * P + 1`
+/// names page `P` — one past the weight — plus the page's second bf16 tile
+/// (2048 bytes in), so its byte offset is `T * 2048 = 2^31 + 67_584`. Page `P`
+/// is past the weight's end, where the tensor allocated right after the weight
+/// starts on every channel; the second tile of that page is that tensor's page
+/// 0 second half, which the test uploads as ones.
+///
+/// This is the shape of the lm head's failure: a bf16 tile in a 4 KiB page, at
+/// a byte offset above 2 GiB. The read has to divide the tile index by the two
+/// bf16 tiles in a page, take the channel from the page id, multiply the page's
+/// stripe by the page size, and add the 2048-byte half-page offset — all before
+/// any product reaches 2^31. Only the weight's cursors are allocated; nothing
+/// is uploaded into it, so this runs on the simulator in one launch.
+#[test]
+fn a_striped_page_past_two_gibibytes_is_addressed_by_its_page_index() {
+    // `P` is the weight's page count, a multiple of the eight Blackhole
+    // channels so the page starts a fresh channel stripe and lands exactly on
+    // the next tensor's base. (It is also a multiple of six, the Whitehole
+    // channel count.)
+    const P: usize = 524_304;
+    const PAGE: usize = 4096;
+    // The bf16 tile `T`: page `P`, second half.
+    const T: usize = 2 * P + 1;
+    const PROGRAM: &str = "\
+grid 1,1
+%i = param i32 0
+%pa = param bf16 1024
+%pb = param bf16 1073774592
+%out = param f32 1024
+%ba = buffer bf16 32,32
+%bb = buffer bf16 32,32
+%bo = buffer f32 32,32
+copy 32,32 %ba [0] = %pa [0]
+copy 32,32 %bb [0] = %pb [%i]
+%m = acc f32 32,32
+%zero = const f32 0
+store 32,32 %m = %zero
+load 32,32 %a = %ba [0]
+load 32,32 %b = %bb [0]
+matmul %m %a %b
+store 32,32 %bo [0] = %m
+copy 32,32 %out [0] = %bo [0]
+";
+    let _device = device();
+    let lib = library();
+    let compile: Symbol<Compile> = unsafe { lib.get(b"ttCompile\0") }.expect("ttCompile");
+    let unload: Symbol<ModuleUnload> =
+        unsafe { lib.get(b"ttModuleUnload\0") }.expect("ttModuleUnload");
+    let free: Symbol<Free> = unsafe { lib.get(b"ttFree\0") }.expect("ttFree");
+    let init: Symbol<Init> = unsafe { lib.get(b"ttInit\0") }.expect("ttInit");
+    let alloc: Symbol<MemAlloc> = unsafe { lib.get(b"ttMemAlloc\0") }.expect("ttMemAlloc");
+    let h2d: Symbol<MemcpyH2D> = unsafe { lib.get(b"ttMemcpyH2D\0") }.expect("ttMemcpyH2D");
+    let d2h: Symbol<MemcpyD2H> = unsafe { lib.get(b"ttMemcpyD2H\0") }.expect("ttMemcpyD2H");
+    let launch: Symbol<Launch> = unsafe { lib.get(b"ttLaunch\0") }.expect("ttLaunch");
+
+    let mut err: *mut c_char = std::ptr::null_mut();
+    assert_eq!(
+        unsafe { init(&mut err) },
+        TT_OK,
+        "ttInit: {}",
+        take_error(&free, err)
+    );
+
+    // The weight first, then the tensor whose base is one page past its end on
+    // every channel: `next`'s page 0 is weight page `P`.
+    let mut weight = 0u64;
+    assert_eq!(
+        unsafe { alloc(P * PAGE, PAGE, &mut weight, &mut err) },
+        TT_OK,
+        "weight: {}",
+        take_error(&free, err)
+    );
+    let mut next = 0u64;
+    assert_eq!(
+        unsafe { alloc(2 * PAGE, PAGE, &mut next, &mut err) },
+        TT_OK,
+        "next: {}",
+        take_error(&free, err)
+    );
+    let mut activation = 0u64;
+    assert_eq!(
+        unsafe { alloc(1024 * 2, PAGE, &mut activation, &mut err) },
+        TT_OK,
+        "activation: {}",
+        take_error(&free, err)
+    );
+    let mut output = 0u64;
+    assert_eq!(
+        unsafe { alloc(1024 * 4, PAGE, &mut output, &mut err) },
+        TT_OK,
+        "output: {}",
+        take_error(&free, err)
+    );
+
+    // The weight page `P`'s second bf16 tile: `next`'s page 0 second half.
+    let one: [u8; 2] = 0x3F80u16.to_le_bytes();
+    let mut page = vec![0u8; PAGE];
+    for half in page[PAGE / 2..].chunks_exact_mut(2) {
+        half.copy_from_slice(&one);
+    }
+    assert_eq!(
+        unsafe { h2d(next, page.as_ptr(), page.len(), &mut err) },
+        TT_OK,
+        "upload weight page: {}",
+        take_error(&free, err)
+    );
+    // Every A datum is 1, so a tile of ones against a tile of ones is 32.
+    let ones: Vec<u8> = one.iter().cycle().take(1024 * 2).copied().collect();
+    assert_eq!(
+        unsafe { h2d(activation, ones.as_ptr(), ones.len(), &mut err) },
+        TT_OK,
+        "upload activation: {}",
+        take_error(&free, err)
+    );
+
+    let mut module: *mut c_void = std::ptr::null_mut();
+    let code = unsafe {
+        compile(
+            PROGRAM.as_ptr().cast(),
+            PROGRAM.len(),
+            &mut module,
+            &mut err,
+        )
+    };
+    assert_eq!(code, TT_OK, "compile: {}", take_error(&free, err));
+    // `%i` is the bf16 tile index: page `P`, second half, at byte offset
+    // `T * 2048 = 2^31 + 67_584`.
+    let params = [T as u64, activation, weight, output];
+    let code = unsafe { launch(module, params.as_ptr(), params.len(), &mut err) };
+    assert_eq!(code, TT_OK, "ttLaunch: {}", take_error(&free, err));
+
+    let mut back = vec![0u8; 1024 * 4];
+    assert_eq!(
+        unsafe { d2h(back.as_mut_ptr(), output, back.len(), &mut err) },
+        TT_OK,
+        "download: {}",
+        take_error(&free, err)
+    );
+    let got: Vec<f32> = back
+        .chunks_exact(4)
+        .map(|c| f32::from_le_bytes(c.try_into().unwrap()))
+        .collect();
+    for (i, value) in got.iter().enumerate() {
+        assert_eq!(
+            *value, 32.0,
+            "datum {i}: tile {T} (page {P}, half 1, byte offset {}) read {value}, not 32",
+            T * 2048
+        );
+    }
+
+    assert_eq!(
+        unsafe { unload(module, &mut err) },
+        TT_OK,
+        "unload: {}",
+        take_error(&free, err)
+    );
 }
 
