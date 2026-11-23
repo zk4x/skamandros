@@ -16,22 +16,55 @@ use libloading::{Library, Symbol};
 
 /// One device at a time.
 ///
-/// The device is opened once for the whole process — the first `ttInit`, which
-/// is idempotent — and the one matching `ttRelease` runs at process exit (see
-/// [`close_at_exit`]), so a later test launches on the device the earlier one
-/// opened. `libttsim` is a process-wide singleton and every launch stages
-/// programs into L1 and reads DRAM, so two tests launching in parallel would
-/// stage into each other's L1. Every test that launches holds this for its whole
-/// body.
+/// `libttsim` is a process-wide singleton and every launch stages programs into
+/// L1 and reads DRAM, so two tests launching in parallel would stage into each
+/// other's L1. Every test that launches holds this for its whole body. The
+/// device inside it is dropped and reopened on every acquisition, because the
+/// installed ring, program cache, DRAM cursors and generations are device-wide
+/// and survive a module unload; a fresh `ttInit` is what makes a test see the
+/// device a new process would open. The final `ttRelease` runs at process exit
+/// (see [`close_at_exit`]).
 fn device() -> MutexGuard<'static, ()> {
     static DEVICE: OnceLock<Mutex<()>> = OnceLock::new();
-    DEVICE
+    let guard = DEVICE
         .get_or_init(|| {
             close_at_exit();
             Mutex::new(())
         })
         .lock()
-        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    // Every test starts on the device a fresh process would open. `libttsim` is
+    // initialised once per process and cannot be initialised again, but
+    // `ttRelease` only drops the `Device`; the next `ttInit` reopens over the
+    // same simulator and its bring-up holds every core and clears the launch
+    // state (`Device::bring_up_blackhole`, `src/device.rs`). That discards the
+    // previous test's installed ring, ring head, program cache, DRAM cursors,
+    // generations and queue, which are otherwise device-wide and survive a
+    // module unload.
+    restart_device();
+    guard
+}
+
+/// Drop the open device and open it again, so this test's first launch sees a
+/// device with no installed ring, no program record and no allocation.
+fn restart_device() {
+    let lib = library();
+    let release: Symbol<Release> = unsafe { lib.get(b"ttRelease\0") }.expect("ttRelease");
+    let init: Symbol<Init> = unsafe { lib.get(b"ttInit\0") }.expect("ttInit");
+    let free: Symbol<Free> = unsafe { lib.get(b"ttFree\0") }.expect("ttFree");
+    let mut err: *mut c_char = std::ptr::null_mut();
+    assert_eq!(
+        unsafe { release(&mut err) },
+        TT_OK,
+        "ttRelease: {}",
+        take_error(&free, err)
+    );
+    assert_eq!(
+        unsafe { init(&mut err) },
+        TT_OK,
+        "ttInit after ttRelease: {}",
+        take_error(&free, err)
+    );
 }
 
 /// Whether the run is against the Quasar simulator.
@@ -53,7 +86,7 @@ fn on_quasar() -> bool {
 static RELEASE: OnceLock<Release> = OnceLock::new();
 static FREE: OnceLock<Free> = OnceLock::new();
 
-/// The one `ttRelease` of the process, on the way out.
+/// The final `ttRelease` of the process, on the way out.
 ///
 /// `runtime::release` is what puts the chip back to its idle operating point, so
 /// leaving it out would leave the card at the busy clock the first launch set.
