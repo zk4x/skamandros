@@ -251,6 +251,16 @@ pub const SCRATCH_AT: u32 = 24;
 /// wider one, `device::RING_MAX_ARGS_WORDS`): 224 words carries 12 tensor
 /// parameters, and the model's widest launch, `delta`, is 7 (134 words).
 pub const SCRATCH_CAPACITY: u32 = 224;
+/// The host's write pointer into the ring: how many slots it has filled since
+/// the installation. B consumes slot `RING_RPTR % depth` only when
+/// `RING_RPTR < RING_WPTR`, so a generation whose store is still in flight is
+/// waited for, never skipped (tt-metal's `launch_msg_wptr` and
+/// `launch_msg_rd_ptr`). The two counters sit after the refused read's four
+/// words, in the dump block's last free pair.
+pub const RING_WPTR: u32 = 253;
+/// B's read pointer: the slots consumed. B owns this word; the host does not
+/// read it.
+pub const RING_RPTR: u32 = 254;
 /// The word a worker's completion atomic leaves its old value in.
 pub const RET_AT: u32 = 15;
 /// How many workers have finished this launch's work. One past the scratch.
@@ -345,24 +355,38 @@ pub fn slot_tag(mb: Mailbox, slot: u32) {
     publish();
 }
 
-/// The next queued slot, if any: the slot whose generation is the smallest one
-/// greater than `generation`, with that generation. A slot whose generation is
-/// zero has never been filled; one whose generation is not greater has already
-/// run (or is older than the launch this tile is on), so the ring is read in
-/// the order the host filled it without the tile having to remember a position.
+/// The next queued slot, if any: the slot at B's own read pointer, once the
+/// host's write pointer says it has been filled. The ring is consumed in the
+/// order the host filled it, so a generation whose store is still in flight is
+/// waited for and never skipped; a scan for the smallest visible generation
+/// could take a later slot and then treat the earlier ones as already run.
+///
+/// tt-metal's consumer advances `launch_msg_rd_ptr` the same way
+/// (`tt_metal/hw/firmware/src/tt-1xx/brisc.cc:536-545,572-573`).
 pub fn ring_next(mb: Mailbox, generation: u32) -> Option<(u32, u32)> {
     let depth = get(mb, RING_DEPTH);
-    let mut best: Option<(u32, u32)> = None;
-    for slot in 0..depth {
-        let candidate = slot_generation(mb, slot);
-        if candidate == 0 || candidate <= generation {
-            continue;
-        }
-        if best.is_none_or(|(_, current)| candidate < current) {
-            best = Some((slot, candidate));
-        }
+    if depth == 0 {
+        return None;
     }
-    best
+    let wptr = get(mb, RING_WPTR);
+    let rptr = get(mb, RING_RPTR);
+    if wptr.wrapping_sub(rptr) == 0 {
+        return None;
+    }
+    // The host refuses to lap a slot it has not waited for, so B can never be
+    // more than a ring behind; a larger difference is a corrupted pointer.
+    if wptr.wrapping_sub(rptr) > depth {
+        fail_in(mb, code::FANOUT_ARGS);
+    }
+    let slot = rptr % depth;
+    let candidate = slot_generation(mb, slot);
+    if candidate == 0 || candidate <= generation {
+        // The slot is next but its generation is not visible yet: wait.
+        return None;
+    }
+    put(mb, RING_RPTR, rptr.wrapping_add(1));
+    publish();
+    Some((slot, candidate))
 }
 
 /// Point this tile's roles at `slot`: B and the three Tensors threads run on

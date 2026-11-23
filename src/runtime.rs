@@ -482,10 +482,18 @@ const DESC_PROGRAM_BASE: u32 = 21;
 /// be compared with the resident module.
 const DESC_RESIDENT_HI: u32 = 22;
 const DESC_RESIDENT_LO: u32 = 23;
-/// Words in the descriptor itself. Word 16 is the ring slot the fan-out writes
-/// (`firmware/src/dispatch.rs`, `RING_SLOT`), and word 15 is the atomic's
-/// return word; both are inside this block but not staged by the host.
-const DESC_FIELDS: u32 = 24;
+/// The host's write pointer into the ring: the number of slots it has filled
+/// since the installation. B consumes slots strictly in this order at its own
+/// read pointer, so a generation whose store is still in flight is waited for
+/// rather than skipped (tt-metal's `launch_msg_wptr`/`launch_msg_rd_ptr`).
+const DESC_RING_WPTR: u32 = 253;
+/// B's read pointer: the number of slots it has consumed. B owns this word.
+const DESC_RING_RPTR: u32 = 254;
+/// Words staged by the host at installation. The two ring pointers are the last
+/// two words of B's dump block, after the refused read's record; the region
+/// between the descriptor's 24 words and the completion word is the fan-out's
+/// scratch and is staged as zero.
+const DESC_FIELDS: u32 = 255;
 /// Words an argument block may hold for the dispatcher path: the fan-out's
 /// scratch region in B's dump block (`firmware/src/dispatch.rs`,
 /// `SCRATCH_AT`..`DONE_AT`). Must equal `device::RING_MAX_ARGS_WORDS` and the
@@ -1394,6 +1402,10 @@ fn run_begin(
             desc[DESC_RING_DEPTH as usize] = ring.depth;
             desc[DESC_RING_STRIDE as usize] = ring.stride;
             desc[DESC_RING_WRITER_OFFSET as usize] = writer_offset(args_words as u32);
+            // A fresh installation starts both pointers at zero: B's read
+            // pointer is what tells it the next slot is slot 0.
+            desc[DESC_RING_WPTR as usize] = 0;
+            desc[DESC_RING_RPTR as usize] = 0;
         }
         desc[DESC_SETUP_ADDR as usize] = setup.0;
         desc[DESC_SETUP_WORDS as usize] = setup.1;
@@ -1556,9 +1568,14 @@ fn run_begin(
         device.l1_barrier()?;
         pending = if dispatchable {
             // Slot 0 is this installation's launch: its generation word is the
-            // signal, and the host hears back through its done word.
+            // signal, and the host hears back through its done word. The write
+            // pointer is published after the generation, so B consumes a whole
+            // slot and never a half-written one.
             let generation = device.next_generation();
             device.write32(u64::from(ring_generation_at(ring, 0)), generation)?;
+            device.l1_barrier()?;
+            device.stage_words(descriptor_at(DESC_RING_WPTR), &[1])?;
+            device.l1_barrier()?;
             device.advance_ring(1);
             Pending::slot(dispatcher, ring_done_at(ring, 0), generation)
         } else {
@@ -1636,9 +1653,15 @@ fn dispatch_launch(
     )?;
     let generation = device.next_generation();
     // The generation store is the one that lets B read the slot: every other
-    // word is visible before it (`l1_membar`).
+    // word is visible before it (`l1_membar`). The write pointer is published
+    // after it, and B consumes only the slot the pointer names, so a
+    // generation whose store is still in flight is waited for, not skipped.
     device.l1_barrier()?;
     device.write32(u64::from(generation_at), generation)?;
+    device.l1_barrier()?;
+    let written = device.ring_head() + 1;
+    device.stage_words(descriptor_at(DESC_RING_WPTR), &[written])?;
+    device.l1_barrier()?;
     device.advance_ring(1);
     // The workers' argument blocks were written by the dispatcher, behind the
     // staging cache's back, so what it claims to have staged is no longer

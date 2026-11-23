@@ -11869,6 +11869,25 @@ fn the_program_cache_cuts_host_bytes_to_arguments_and_generation() {
         value
     }
     let params = [input, output];
+    // Force a full installation for the measured module: launch a shim on a
+    // different grid first, so the ring the device holds (whether the shim
+    // installed it or was already cached on that grid) cannot be the one the
+    // measured module needs. Otherwise a ring left by an earlier test on the
+    // same grid makes the "full" launch a cached switch and both figures match.
+    let shim_source = source.replace("grid 1,1", "grid 12,1");
+    let mut shim: *mut c_void = std::ptr::null_mut();
+    assert_eq!(
+        unsafe { compile(shim_source.as_ptr().cast(), shim_source.len(), &mut shim, &mut err) },
+        TT_OK,
+        "compile shim: {}",
+        take_error(&free, err)
+    );
+    assert_eq!(
+        unsafe { launch(shim, params.as_ptr(), params.len(), &mut err) },
+        TT_OK,
+        "shim launch: {}",
+        take_error(&free, err)
+    );
     let before_full = read(&host_l1, &mut err, &free);
     let before_dram = read(&host_dram, &mut err, &free);
     let code = unsafe { launch(module, params.as_ptr(), params.len(), &mut err) };
@@ -11881,19 +11900,20 @@ fn the_program_cache_cuts_host_bytes_to_arguments_and_generation() {
 
     // One argument block: the eight head words plus eighteen words per tensor
     // parameter (`Module::args_words`), two blocks (reader and writer), the
-    // generation word and the L1 barrier.
+    // slot's two-word tag, the generation word, the host's write pointer and
+    // the three L1 barriers that order them.
     let args_words = 8 + 2 * 18;
-    let bound = 2 * args_words * 4 + 16;
+    let bound = 2 * args_words * 4 + 8 + 4 + 4 + 4 + 4 + 4;
     let full = after_full - before_full;
     let cached = after_cached - after_full;
     eprintln!(
-        "program cache bytes: full launch {full} (DRAM {}), cached launch {cached} (arguments {} + generation and barrier 8); bound {bound}",
+        "program cache bytes: full launch {full} (DRAM {}), cached launch {cached} (arguments {} + tag 8, generation 4, write pointer 4 and three barriers 12); bound {bound}",
         after_dram - before_dram,
         2 * args_words * 4,
     );
     assert!(
         cached <= bound as u64,
-        "a cached launch wrote {cached} bytes, more than the {bound} an argument block, a generation and a barrier need"
+        "a cached launch wrote {cached} bytes, more than the {bound} an argument block, a tag, a generation, a write pointer and three barriers need"
     );
     assert!(
         full > 4 * cached,
@@ -11908,6 +11928,7 @@ fn the_program_cache_cuts_host_bytes_to_arguments_and_generation() {
         take_error(&free, err)
     );
     assert_eq!(unsafe { unload(module, &mut err) }, TT_OK, "unload");
+    assert_eq!(unsafe { unload(shim, &mut err) }, TT_OK, "unload shim");
 }
 
 /// A module switch while the ring still holds the previous module's slots: two
@@ -12751,4 +12772,69 @@ fn the_eight_page_nibble_block_compiles() {
     let mut err: *mut c_char = std::ptr::null_mut();
     let code = unsafe { compile(program.as_ptr().cast(), program.len(), &mut module, &mut err) };
     assert_eq!(code, TT_OK, "ttCompile: {}", take_error(&free, err));
+}
+
+/// The ring's two counters are index counters, not slot-bit fields: the host's
+/// write pointer and B's read pointer pass the depth and wrap the slot index
+/// many times without a launch of an earlier lap being skipped or rerun. Each
+/// launch writes the same output buffer with its own arguments, and every one
+/// is downloaded before the next, so a launch that did not run shows up as the
+/// previous value.
+///
+/// The out-of-order case is the same protocol read from the other side: a
+/// queue fills several slots before B consumes any of them
+/// (`a_deep_queue_runs_every_launch_with_its_own_arguments`), and the consumer
+/// still takes them in fill order rather than by whichever generation it
+/// happens to see first.
+#[test]
+fn the_ring_pointers_wrap_past_their_depth() {
+    const PROGRAM: &str = "\
+%in = param f32 1024
+%out = param f32 1024
+%b = buffer f32 32,32
+copy 32,32 %b [0] = %in [0]
+copy 32,32 %out [0] = %b [0]
+grid 1,1
+";
+    let _device = device();
+    let lib = library();
+    let init: Symbol<Init> = unsafe { lib.get(b"ttInit\0") }.expect("ttInit");
+    let free: Symbol<Free> = unsafe { lib.get(b"ttFree\0") }.expect("ttFree");
+    let compile: Symbol<Compile> = unsafe { lib.get(b"ttCompile\0") }.expect("ttCompile");
+    let unload: Symbol<ModuleUnload> =
+        unsafe { lib.get(b"ttModuleUnload\0") }.expect("ttModuleUnload");
+    let alloc: Symbol<MemAlloc> = unsafe { lib.get(b"ttMemAlloc\0") }.expect("ttMemAlloc");
+    let h2d: Symbol<MemcpyH2D> = unsafe { lib.get(b"ttMemcpyH2D\0") }.expect("ttMemcpyH2D");
+    let d2h: Symbol<MemcpyD2H> = unsafe { lib.get(b"ttMemcpyD2H\0") }.expect("ttMemcpyD2H");
+    let launch: Symbol<Launch> = unsafe { lib.get(b"ttLaunch\0") }.expect("ttLaunch");
+
+    let mut err: *mut c_char = std::ptr::null_mut();
+    assert_eq!(unsafe { init(&mut err) }, TT_OK, "ttInit: {}", take_error(&free, err));
+    let mut module: *mut c_void = std::ptr::null_mut();
+    assert_eq!(
+        unsafe { compile(PROGRAM.as_ptr().cast(), PROGRAM.len(), &mut module, &mut err) },
+        TT_OK,
+        "compile: {}",
+        take_error(&free, err)
+    );
+    let bytes: Vec<u8> = (0..4096u32).map(|i| (i.wrapping_mul(101) ^ (i >> 5)) as u8).collect();
+    let (mut input, mut output) = (0u64, 0u64);
+    assert_eq!(unsafe { alloc(bytes.len(), 4096, &mut input, &mut err) }, TT_OK);
+    assert_eq!(unsafe { alloc(bytes.len(), 4096, &mut output, &mut err) }, TT_OK);
+    assert_eq!(unsafe { h2d(input, bytes.as_ptr(), bytes.len(), &mut err) }, TT_OK);
+    let params = [input, output];
+    // Two full laps of the ring plus four, so the slot index wraps twice.
+    let launches = 2 * 24 + 4;
+    for i in 0..launches {
+        assert_eq!(
+            unsafe { launch(module, params.as_ptr(), params.len(), &mut err) },
+            TT_OK,
+            "launch {i}: {}",
+            take_error(&free, err)
+        );
+        let mut back = vec![0u8; bytes.len()];
+        assert_eq!(unsafe { d2h(back.as_mut_ptr(), output, back.len(), &mut err) }, TT_OK);
+        assert_eq!(back, bytes, "launch {i} did not write its own arguments");
+    }
+    assert_eq!(unsafe { unload(module, &mut err) }, TT_OK);
 }
