@@ -1270,6 +1270,7 @@ fn run_begin(
                     device.ring_head(),
                 );
             }
+            let mut outstanding = Vec::new();
             for slot in 0..previous.depth {
                 let generation = device.read32(u64::from(ring_generation_at(previous, slot)))?;
                 let done = device.read32(u64::from(ring_done_at(previous, slot)))?;
@@ -1287,10 +1288,35 @@ fn run_begin(
                     );
                 }
                 if generation != 0 && generation != done {
-                    device.await_done(mb, ring_done_at(previous, slot), generation)?;
-                    if debug_enabled() {
-                        eprintln!("[launch] previous slot {slot}/{}: consumed", previous.depth);
-                    }
+                    outstanding.push((slot, generation, done));
+                }
+            }
+            let outstanding_count = outstanding.len();
+            for (slot, generation, done) in outstanding {
+                // Bounded: `await_done` reports a panicked consumer at once and
+                // otherwise gives up inside its launch budget (400_000 simulated
+                // cycles, or SILICON_LAUNCH_TIMEOUT on the card). The message
+                // names the slot, both counters and the module that needs the
+                // ring, so a failed wait is a bug report, not a silent hang.
+                eprintln!(
+                    "libskamandros: installing module {:#x}: waiting for tile ({}, {}) ring slot {slot} generation {generation} (done word {done}); {} slot(s) outstanding on the previous ring",
+                    module.hash,
+                    previous.dispatcher.x(),
+                    previous.dispatcher.y(),
+                    outstanding_count,
+                );
+                let started = std::time::Instant::now();
+                if let Err(status) =
+                    device.await_done(mb, ring_done_at(previous, slot), generation)
+                {
+                    eprintln!(
+                        "libskamandros: {status}: module {:#x} cannot install on the ring of tile ({}, {}): slot {slot} generation {generation} was never acknowledged (done word {done}) after {:?}",
+                        module.hash,
+                        previous.dispatcher.x(),
+                        previous.dispatcher.y(),
+                        started.elapsed(),
+                    );
+                    return Err(status);
                 }
             }
         }

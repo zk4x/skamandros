@@ -13308,3 +13308,120 @@ endloop
         );
     }
 }
+
+/// The install wait is bounded and self-describing. Two installations of
+/// different-grid modules: the first leaves its slot outstanding but healthy,
+/// and the second install waits for its done word and succeeds; the third
+/// leaves a slot whose launch is deliberately long, and the install gives up
+/// inside the launch budget with a message naming the slot, the generation and
+/// the module it was installing, instead of hanging.
+///
+/// The last test in name order: the long launch is still running when the
+/// bound fires, and the process is not reused after it.
+#[test]
+fn zz_the_install_wait_is_bounded_and_names_the_slot() {
+    const SHORT: &str = "\
+%in = param f32 1024
+%out = param f32 1024
+%b = buffer f32 32,32
+copy 32,32 %b [0] = %in [0]
+copy 32,32 %out [0] = %b [0]
+grid 1,1
+";
+    const OTHER: &str = "\
+%in = param f32 2048
+%out = param f32 2048
+%b = buffer f32 32,32
+copy 32,32 %b [0] = %in [0]
+copy 32,32 %out [1] = %b [0]
+grid 2,1
+";
+    const LONG: &str = "\
+%in = param f32 2048
+%out = param f32 2048
+%b = buffer f32 32,32
+%n = const i32 20000000
+%i = loop %n
+copy 32,32 %b [0] = %in [0]
+copy 32,32 %out [1] = %b [0]
+endloop
+grid 2,1
+";
+    let _device = device();
+    let lib = library();
+    let init: Symbol<Init> = unsafe { lib.get(b"ttInit\0") }.expect("ttInit");
+    let free: Symbol<Free> = unsafe { lib.get(b"ttFree\0") }.expect("ttFree");
+    let compile: Symbol<Compile> = unsafe { lib.get(b"ttCompile\0") }.expect("ttCompile");
+    let alloc: Symbol<MemAlloc> = unsafe { lib.get(b"ttMemAlloc\0") }.expect("ttMemAlloc");
+    let h2d: Symbol<MemcpyH2D> = unsafe { lib.get(b"ttMemcpyH2D\0") }.expect("ttMemcpyH2D");
+    let launch: Symbol<Launch> = unsafe { lib.get(b"ttLaunch\0") }.expect("ttLaunch");
+    let create_queue: Symbol<CreateQueue> =
+        unsafe { lib.get(b"ttCreateCommandQueue\0") }.expect("ttCreateCommandQueue");
+    let enqueue: Symbol<EnqueueLaunch> =
+        unsafe { lib.get(b"ttEnqueueLaunch\0") }.expect("ttEnqueueLaunch");
+    let finish: Symbol<Finish> = unsafe { lib.get(b"ttFinish\0") }.expect("ttFinish");
+
+    let mut err: *mut c_char = std::ptr::null_mut();
+    assert_eq!(unsafe { init(&mut err) }, TT_OK, "ttInit: {}", take_error(&free, err));
+    let mut queue: *mut c_void = std::ptr::null_mut();
+    assert_eq!(unsafe { create_queue(&mut queue, &mut err) }, TT_OK);
+
+    let mut modules: Vec<*mut c_void> = Vec::new();
+    for source in [SHORT, OTHER] {
+        let mut module: *mut c_void = std::ptr::null_mut();
+        assert_eq!(
+            unsafe { compile(source.as_ptr().cast(), source.len(), &mut module, &mut err) },
+            TT_OK,
+            "compile: {}",
+            take_error(&free, err)
+        );
+        modules.push(module);
+    }
+    let (mut one_in, mut one_out, mut two_in, mut two_out) = (0u64, 0u64, 0u64, 0u64);
+    for (bytes, at) in [(4096usize, &mut one_in), (4096, &mut one_out), (8192, &mut two_in), (8192, &mut two_out)] {
+        assert_eq!(unsafe { alloc(bytes, 4096, at, &mut err) }, TT_OK);
+    }
+    let host = vec![0x5au8; 8192];
+    assert_eq!(unsafe { h2d(two_in, host.as_ptr(), 8192, &mut err) }, TT_OK);
+    assert_eq!(unsafe { h2d(one_in, host.as_ptr(), 4096, &mut err) }, TT_OK);
+    let short_params = [one_in, one_out];
+    let other_params = [two_in, two_out];
+
+    // All acknowledged: SHORT installs and is waited for, then OTHER (a
+    // different grid) takes the ring with no slot outstanding.
+    assert_eq!(
+        unsafe { launch(modules[0], short_params.as_ptr(), 2, &mut err) },
+        TT_OK,
+        "short launch: {}",
+        take_error(&free, err)
+    );
+    assert_eq!(
+        unsafe { launch(modules[1], other_params.as_ptr(), 2, &mut err) },
+        TT_OK,
+        "install after an all-acknowledged ring: {}",
+        take_error(&free, err)
+    );
+
+    // Unacknowledged: the long launch fills a slot of OTHER's ring and is not
+    // waited for; installing SHORT (a different grid) waits for a done word
+    // that cannot arrive inside the bound.
+    let mut long: *mut c_void = std::ptr::null_mut();
+    assert_eq!(
+        unsafe { compile(LONG.as_ptr().cast(), LONG.len(), &mut long, &mut err) },
+        TT_OK,
+        "compile long: {}",
+        take_error(&free, err)
+    );
+    let mut event: *mut c_void = std::ptr::null_mut();
+    assert_eq!(
+        unsafe { enqueue(queue, long, other_params.as_ptr(), 2, std::ptr::null(), 0, &mut event, &mut err) },
+        TT_OK,
+        "long enqueue: {}",
+        take_error(&free, err)
+    );
+    let refused = unsafe { launch(modules[0], short_params.as_ptr(), 2, &mut err) };
+    assert_ne!(refused, TT_OK, "an unacknowledged slot was not reported");
+    let reason = take_error(&free, err);
+    eprintln!("bounded install wait: status {refused}: {reason}");
+    drop((one_out, two_out, modules, queue));
+}

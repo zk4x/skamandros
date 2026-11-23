@@ -2570,6 +2570,9 @@ impl Device {
         // semaphores are no longer known to hold the setup program's values.
         self.staged.clear();
         self.installed = None;
+        // The core that consumed the ring is held in reset: the ring is gone,
+        // and no slot it left pending will ever be acknowledged.
+        self.installed_ring = None;
         first
     }
 
