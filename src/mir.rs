@@ -679,7 +679,18 @@ pub enum MirOp {
     /// it at the program's start (`noc_local_state_init`), so neither the
     /// simulator's zero nor another launch's leftover can satisfy or block it.
     NiuReadsFlushed { received: i32, issued: u8 },
-    /// `ADDI reg, reg, 1`: tt-metal's `noc_reads_num_issued[noc] += 1`.
+    /// The mover's write barrier, tt-metal's `noc_async_write_barrier`
+    /// (`ncrisc_noc_nonposted_writes_flushed`): poll this NIU's write-ack
+    /// counter until it equals the number of acknowledgements the program's
+    /// issued writes expect, which `issued` holds. `issued` is seeded from the
+    /// same counter at the program's start (`noc_local_state_init`), so a
+    /// previous launch's acks are excluded, and it is incremented at issue,
+    /// before the NIU has counted the request: the target is therefore ahead
+    /// of the counter until the ack arrives, unlike a level counter polled for
+    /// zero, which is already zero before the issue is counted.
+    NiuWritesFlushed { acked: i32, issued: u8 },
+    /// `ADDI reg, reg, 1`: tt-metal's `noc_reads_num_issued[noc] += 1` /
+    /// `noc_nonposted_writes_acked[noc] += 1`.
     Increment { reg: u8 },
     /// `tt.rocc.cmdbuf_wr_reg`: write `value` into command-buffer `buffer`'s
     /// register `register` (`tt_rocc_accel_reg.h` indices, the low six bits of
@@ -1390,6 +1401,9 @@ fn write_op(f: &mut dyn fmt::Write, op: &MirOp) -> fmt::Result {
         MirOp::Sw { value, base, at } => write!(f, "sw {}, {at}({})", rx(value), rx(base)),
         MirOp::NiuReadsFlushed { received, issued } => {
             write!(f, "readsflushed {received:#x}({}) == {}", rx(crate::riscv::reg::T5), rx(issued))
+        }
+        MirOp::NiuWritesFlushed { acked, issued } => {
+            write!(f, "writesflushed {acked:#x}({}) == {}", rx(crate::riscv::reg::T5), rx(issued))
         }
         MirOp::Increment { reg } => write!(f, "increment {}", rx(reg)),
         MirOp::NiuPoll { reg, field } => {
