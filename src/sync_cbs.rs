@@ -572,40 +572,6 @@ pub fn sync_cbs(k: &mut Kernel) -> Result<(), ttStatus> {
             edits.push((run.publish, Op::Push { cb: *cb, n }, false));
         }
     }
-    let writes_in_order: Vec<(OpId, Op)> = k.ops().map(|(at, op)| (at, op.clone())).collect();
-    for (i, (at, op)) in writes_in_order.iter().enumerate() {
-        let Some(cb) = write_cb(op, &cbs) else {
-            continue;
-        };
-        if block.contains_key(&cb) {
-            continue;
-        }
-        let expand_publishes = matches!(op, Op::Expand { .. });
-        // The expand that publishes this page is the next op to touch the cb;
-        // the values it is computed from may sit in between, and they are not
-        // cb traffic.
-        let mut next_publishes_it = false;
-        if !expand_publishes {
-            for (_, next) in writes_in_order.iter().skip(i + 1) {
-                match next {
-                    Op::Expand { src, .. } if *src == cb => {
-                        next_publishes_it = true;
-                        break;
-                    }
-                    Op::EndReader | Op::EndCompute | Op::EndLoop => break,
-                    other if other.parameters().any(|v| v == cb) => break,
-                    _ => {}
-                }
-            }
-        }
-        let n = 1;
-        if !expand_publishes {
-            edits.push((*at, Op::Reserve { cb: cb, n }, true));
-        }
-        if !next_publishes_it {
-            edits.push((*at, Op::Push { cb: cb, n }, false));
-        }
-    }
     // The read side waits for every block once and releases it after the last
     // op that uses it in the body the producer published it in. A `load` is a
     // read: it indexes a page of the visible block and moves it into
@@ -624,6 +590,8 @@ pub fn sync_cbs(k: &mut Kernel) -> Result<(), ttStatus> {
     let mut block_loop_bodies: BTreeMap<(OpId, OpId), (usize, OpId, usize, OpId, u32)> =
         BTreeMap::new();
     let mut block_regions: BTreeMap<(OpId, u32), (usize, OpId, usize, OpId, u32)> = BTreeMap::new();
+    // The producer scopes the consumers take their pages from, per cb.
+    let mut consumed: BTreeMap<OpId, BTreeSet<Vec<Option<i32>>>> = BTreeMap::new();
     // Consumer hand-offs. A page produced at the same depth is waited for and
     // released per read; a page produced *outside* the reading loops is hoisted
     // to the producer's scope and shared by the whole loop.
@@ -673,6 +641,10 @@ pub fn sync_cbs(k: &mut Kernel) -> Result<(), ttStatus> {
             }
             return Err(ttStatus::TT_INTERNAL_BUG);
         };
+        consumed
+            .entry(consumer.cb)
+            .or_default()
+            .insert(read_keys[..producer_depth].to_vec());
         if let Some(&n) = block.get(&consumer.cb) {
             // The block's one wait goes before the first read of the body and
             // its one pop after the last use. A read below the body is anchored
@@ -820,6 +792,83 @@ pub fn sync_cbs(k: &mut Kernel) -> Result<(), ttStatus> {
             },
             false,
         ));
+    }
+    // A reader's prologue fill of a one-page cb. tt-metal writes the pad
+    // pattern straight into `get_write_ptr(cb_in0)` and seeds the first word
+    // before reading the stick over it, then publishes the page with one
+    // `cb_push_back` (`pad_reader_dims_rm_interleaved.cpp:82`, `:100`,
+    // `:115-116`); one thread pushes a cb, never two (`cb_api.h:116-120`), and
+    // the reserve and push are separated exactly so a producer can write a
+    // page in several pieces before publishing it (`cb_api.h:110-114`).
+    //
+    // The fill is the reader's `copy` from a zero page before the loop that
+    // copies a row into the same page. The same core writes it before the
+    // loop, so the loop's first `push` publishes both; the fill itself reserves
+    // and pushes nothing. Giving it its own push is a second producer on a
+    // one-page ring that nothing pops (the pacing model's deadlock).
+    let mut taken_over: BTreeSet<OpId> = BTreeSet::new();
+    for (at, (cb, stack, page, _)) in &write_info {
+        if stack.is_empty() || *page != Some(0) {
+            continue;
+        }
+        if !matches!(*k.at(*at), Op::Copy { dst, .. } if dst == *cb) {
+            continue;
+        }
+        let path = stack
+            .iter()
+            .map(|loop_op| scope_key(k, *loop_op))
+            .collect::<Result<Vec<Option<i32>>, ttStatus>>()?;
+        if consumed.get(cb).is_some_and(|paths| paths.contains(&path)) {
+            taken_over.insert(*cb);
+        }
+    }
+    let writes_in_order: Vec<(OpId, Op)> = k.ops().map(|(at, op)| (at, op.clone())).collect();
+    let empty: Vec<Option<i32>> = Vec::new();
+    for (i, (at, op)) in writes_in_order.iter().enumerate() {
+        let Some(cb) = write_cb(op, &cbs) else {
+            continue;
+        };
+        if block.contains_key(&cb) {
+            continue;
+        }
+        let (stack, page) = match write_info.get(at) {
+            Some((_, stack, page, _)) => (stack, *page),
+            None => continue,
+        };
+        let prologue_fill = matches!(*op, Op::Copy { dst, .. } if dst == cb)
+            && stack.is_empty()
+            && page == Some(0)
+            && matches!(*k.at(cb), Op::Cb { len: 1, .. })
+            && !consumed.get(&cb).is_some_and(|paths| paths.contains(&empty))
+            && taken_over.contains(&cb);
+        if prologue_fill {
+            continue;
+        }
+        let expand_publishes = matches!(op, Op::Expand { .. });
+        // The expand that publishes this page is the next op to touch the cb;
+        // the values it is computed from may sit in between, and they are not
+        // cb traffic.
+        let mut next_publishes_it = false;
+        if !expand_publishes {
+            for (_, next) in writes_in_order.iter().skip(i + 1) {
+                match next {
+                    Op::Expand { src, .. } if *src == cb => {
+                        next_publishes_it = true;
+                        break;
+                    }
+                    Op::EndReader | Op::EndCompute | Op::EndLoop => break,
+                    other if other.parameters().any(|v| v == cb) => break,
+                    _ => {}
+                }
+            }
+        }
+        let n = 1;
+        if !expand_publishes {
+            edits.push((*at, Op::Reserve { cb: cb, n }, true));
+        }
+        if !next_publishes_it {
+            edits.push((*at, Op::Push { cb: cb, n }, false));
+        }
     }
     for ((cb, _), (_, wait_anchor, _, pop_anchor, n)) in block_loop_bodies {
         edits.push((wait_anchor, Op::Wait { cb, n }, true));
