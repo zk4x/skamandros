@@ -1684,3 +1684,45 @@ running the rolling-1024 warm launch alone in its own process.
 documented `read_intf_sel=15` pack gap (§4), so its gate is card-only.
 `.so` rebuilt from this commit (`target/release/libskamandros.so`,
 sha256 prefix `e76b383734f2f61e`) for the zyx2 runs.
+
+## 53. Widen the L1-word seam carrier from one Seam edge to N (PARTIAL — diagnosis only, no code change)
+
+**Ordered.** `reg_sync`'s carrier holds one Seam edge (one post, one take);
+K-split chunks=2 needs 2 over 7, the fused linear-attention body 1 over in
+non-Seam shape. Each carried edge needs its own L1 word(s) so
+take-consumes-own-post identity holds; `pacing` stays the final proof and
+the refusal must keep naming the true over-capacity count.
+
+**Found (read-only).** The N-word structure already exists:
+`carrier_edges: Vec<Edge>` (`optimize.rs:566`), one `l1_at` word per edge
+(`:615`), `m.l1_sem_count = carrier_edges.len()` (`:879`), per-address
+one-token flags in pacing (`pacing.rs:208-237, 264-306`). The "one" limit is
+only the eligibility filter (`optimize.rs:568-577`): a carried edge must be
+`EdgeKind::Seam` with exactly one seam hand-off and no data hand-off on that
+edge; the refusal names `excess` vs `candidates.len()` (`:590`). Recorded
+frontiers: ksplit-c4 refuses with excess=2/candidates=0 (§51); the fused
+body refuses with 2 over and only 1 carrierable (`gdn_fused.rs:198`). So the
+work is admitting non-Seam edges (Wrap / data / multi-hand-off Seam), each
+with its own word(s); the open design question is the counting discipline —
+an L1 flag holds one token while a Wrap/data edge paces counted hand-offs
+(the rank/batch logic at `:675-833`), so a carried counted edge needs either
+one word per hand-off or a count-preserving encoding, and the `l1_sem_init`
+take-before-post rule (`:888-906`) must extend per word.
+
+**Repro paths (not run).** zyx `compile()` is host-side
+(`zyx/src/backend/tenstorrent.rs:625`, text in `Op::Source`); only `forward1`
+needs the card. K-split text comes from
+`q4_0::gemm4_fused_bf16_program(544, 160, 0, 2)`; the linear body from
+`gdn_fused::fused_upto(V_HEADS, 4)`. Both owning tests gate on
+`support::device()` (card), so a host-only repro is a scratch harness calling
+`compile::compile` on the builder text with `SKAM_EDGES=1` — or a scratch
+zyx2 test that compiles without `device()`. Card proof still owed: worktree
+`.so` + `Q4_K=544 Q4_TILES=160 Q4_CHUNKS=2
+the_k_split_is_the_whole_k_answer` + `the_fused_body_compiles_and_reports_its_edges`,
+one `flock` process, `timeout 70`, stop at first non-zero, no resets.
+
+**Next step.** Decide the carried-counted-edge encoding (one word per
+hand-off vs counted flag), implement in `reg_sync` + `verify` + pacing
+model, add the two new tests (2-over carried cleanly, over-wide refused with
+the true count) plus `SKAM_EDGES=1` byte-identical checks on silu/residual/
+dense band, then the card proofs above.
