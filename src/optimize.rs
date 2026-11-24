@@ -934,7 +934,9 @@ pub fn verify(m: &MachineKernel) -> Result<(), ttStatus> {
                 }
                 MirOp::SfpEncc { .. } => {}
                 MirOp::Zerosrc { .. } => {}
-                MirOp::Increment { .. } | MirOp::NiuReadsFlushed { .. } => {}
+                MirOp::Increment { .. }
+                | MirOp::NiuReadsFlushed { .. }
+                | MirOp::NiuWritesFlushed { .. } => {}
                 MirOp::Incrwc { .. } => {}
                 MirOp::Setdst { reg } => {
                     if reg.0 >= m.dst_slots() {
