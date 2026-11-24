@@ -2351,3 +2351,69 @@ endloop
     let k = Kernel::parse(PROGRAM).expect("the program parses");
     compile::compile(&k).expect("the conditional bound is one bound in every segment");
 }
+
+/// Every parameter page index must lie inside the parameter's declared pages.
+/// `rope_cache_append` declared its key/value tensors as a value count (`1024`
+/// elements, one tile page) while addressing a 32-page grid, so the index
+/// reached page 31 of a one-page tensor. The check must name the parameter and
+/// both counts.
+#[test]
+fn a_page_index_past_the_parameter_is_refused() {
+    const PROGRAM: &str = "\
+grid 1,1
+%pk = param bf16 1024
+%pv = param bf16 1024
+%bo = buffer bf16 32,32
+%n = const i32 32
+%i = loop %n
+copy 32,32 %bo [0] = %pk [%i]
+copy 32,32 %pv [%i] = %bo [0]
+endloop
+";
+    let k = Kernel::parse(PROGRAM).expect("the program parses");
+    assert_eq!(
+        compile::compile(&k).expect_err("a one-page tensor addressed as 32 pages"),
+        ttStatus::TT_ERROR_PARAM_OFFSET_OVERFLOW,
+        "the declaration and the index are compared"
+    );
+}
+
+/// The same body with a 32-page declaration is inside its tensor: the loop
+/// induction folds to its last trip, and its step is folded in too.
+#[test]
+fn a_page_index_inside_a_thirty_two_page_tensor_compiles() {
+    const PROGRAM: &str = "\
+grid 1,1
+%pk = param bf16 32768
+%pv = param bf16 32768
+%bo = buffer bf16 32,32
+%n = const i32 32
+%step = const i32 1
+%i = loop %n
+%o = mul %i %step
+copy 32,32 %bo [0] = %pk [%o]
+copy 32,32 %pv [%o] = %bo [0]
+endloop
+";
+    let k = Kernel::parse(PROGRAM).expect("the program parses");
+    compile::compile(&k).expect("a 32-page tensor's index reaches page 31");
+}
+
+/// A run-time trip count names no maximum page, so the index is left to the
+/// runtime address and the program still compiles.
+#[test]
+fn an_unfolded_page_index_is_left_alone() {
+    const PROGRAM: &str = "\
+grid 1,1
+%n = param i32 0
+%pk = param bf16 32768
+%pv = param bf16 32768
+%bo = buffer bf16 32,32
+%i = loop %n
+copy 32,32 %bo [0] = %pk [%i]
+copy 32,32 %pv [%i] = %bo [0]
+endloop
+";
+    let k = Kernel::parse(PROGRAM).expect("the program parses");
+    compile::compile(&k).expect("a run-time index is not refused");
+}

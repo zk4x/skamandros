@@ -806,7 +806,7 @@ pub fn sync_cbs(k: &mut Kernel) -> Result<(), ttStatus> {
     // loop, so the loop's first `push` publishes both; the fill itself reserves
     // and pushes nothing. Giving it its own push is a second producer on a
     // one-page ring that nothing pops (the pacing model's deadlock).
-    let mut taken_over: BTreeSet<OpId> = BTreeSet::new();
+    let mut taken_over: BTreeMap<OpId, (usize, Vec<OpId>)> = BTreeMap::new();
     for (at, (cb, stack, page, _)) in &write_info {
         if stack.is_empty() || *page != Some(0) {
             continue;
@@ -819,7 +819,16 @@ pub fn sync_cbs(k: &mut Kernel) -> Result<(), ttStatus> {
             .map(|loop_op| scope_key(k, *loop_op))
             .collect::<Result<Vec<Option<i32>>, ttStatus>>()?;
         if consumed.get(cb).is_some_and(|paths| paths.contains(&path)) {
-            taken_over.insert(*cb);
+            let here = position.get(at).copied().unwrap_or(usize::MAX);
+            taken_over
+                .entry(*cb)
+                .and_modify(|(owner, owner_stack)| {
+                    if here < *owner {
+                        *owner = here;
+                        *owner_stack = stack.clone();
+                    }
+                })
+                .or_insert((here, stack.clone()));
         }
     }
     let writes_in_order: Vec<(OpId, Op)> = k.ops().map(|(at, op)| (at, op.clone())).collect();
@@ -840,8 +849,29 @@ pub fn sync_cbs(k: &mut Kernel) -> Result<(), ttStatus> {
             && page == Some(0)
             && matches!(*k.at(cb), Op::Cb { len: 1, .. })
             && !consumed.get(&cb).is_some_and(|paths| paths.contains(&empty))
-            && taken_over.contains(&cb);
+            && taken_over.contains_key(&cb);
         if prologue_fill {
+            // The fill is the owner's prologue only while it precedes the
+            // scope that pushes and pops the page. The same copy after that
+            // scope is a second producer: the page it writes was handed back,
+            // and the loop's own push/pop already rotated it, so its data is
+            // one page out of step. tt-metal has one producing thread per cb
+            // (`cb_api.h:110-120`).
+            let (owner, owner_stack) = &taken_over[&cb];
+            let here = position.get(at).copied().unwrap_or(usize::MAX);
+            if here > *owner {
+                let owner_loop = owner_stack.last().copied().unwrap_or(cb);
+                let bound = match *k.at(owner_loop) {
+                    Op::Loop { bound, .. } => k.const_i32(bound),
+                    _ => None,
+                };
+                eprintln!(
+                    "libskamandros: {}: cb {cb} ({:?}) page 0 is written at {at} in the depth-0 program scope, after the loop scope {owner_loop} (bound {bound:?}) that pushes and pops that page; a depth-0 sub-write belongs before the scope that owns the page (cb_api.h:110-120)",
+                    ttStatus::TT_ERROR_CB_BLOCK,
+                    k.names.get(&cb),
+                );
+                return Err(ttStatus::TT_ERROR_CB_BLOCK);
+            }
             continue;
         }
         let expand_publishes = matches!(op, Op::Expand { .. });
@@ -1490,4 +1520,53 @@ copy 32,32 %out [0] = %bo [0]
             "two pages left in a one-page cb"
         );
     }
+
+/// One cb page has one producer scope. A depth-0 copy that sync_cbs would treat
+/// as a prologue sub-write is only that when it precedes the loop that pushes
+/// and pops the page; the same copy *after* the loop is a second producer, and
+/// its page is one hand-off out of step with the loop's pushes and pops.
+#[test]
+fn a_tail_write_after_the_loops_page_is_refused() {
+    let text = "\
+grid 1,1
+%in = param f32 4096
+%out = param f32 4096
+%bo = buffer f32 32,32
+%n = const i32 4
+%i = loop %n
+copy 32,32 %bo [0] = %in [%i]
+load 32,32 %x = %bo [0]
+%y = neg %x
+store 32,32 %bo [0] = %y
+copy 32,32 %out [%i] = %bo [0]
+endloop
+copy 32,32 %bo [0] = %in [0]
+";
+    assert_eq!(
+        balance(text),
+        Err(ttStatus::TT_ERROR_CB_BLOCK),
+        "the depth-0 tail is a second producer on the loop's page"
+    );
+}
+
+/// The live-row fill: a depth-0 `4,32`/`1,32` sub-write before the loop rewrites
+/// the same page. No depth-0 consumer takes the fill's rows and the deeper,
+/// consumed copy takes the page over, so the fill never reserves or pushes and
+/// is legal.
+#[test]
+fn a_prologue_sub_write_before_the_loops_page_is_accepted() {
+    let text = "\
+grid 1,1
+%in = param f32 4096
+%out = param f32 4096
+%bo = buffer f32 32,32
+%n = const i32 4
+copy 4,32 %bo [0] = %in [0]
+%i = loop %n
+copy 4,32 %bo [0] = %in [%i]
+copy 4,32 %out [%i] = %bo [0]
+endloop
+";
+    assert_eq!(balance(text), Ok(()));
+}
 }

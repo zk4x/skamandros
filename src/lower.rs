@@ -18,8 +18,8 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use crate::ir::{
-    BOp, DType, Dim, Extent, Kernel, Op, OpId, RegShape, Span, UOp, ValueInfo, access_shape,
-    unit_of,
+    BOp, DType, Dim, Extent, Kernel, Op, OpId, RegShape, Span, UOp, ValueInfo, ValueKind,
+    access_shape, unit_of,
 };
 use crate::mir::{
     Bcast, BinarySfpOp, Cb, Core, Dst, ElwOp, IOp, LReg, MachineKernel, MirOp, PackMask, Target,
@@ -7011,6 +7011,177 @@ fn param_pages(k: &Kernel, param: OpId) -> Option<u32> {
     let dims = k.shape(shape).ok()?;
     let elements: u64 = dims.iter().map(|&dim| u64::from(dim)).product();
     u32::try_from(elements.div_ceil(u64::from(TILE_DATUMS))).ok()
+}
+
+/// A tensor parameter's declared element count, for a refusal that names both
+/// the declaration and the access.
+fn param_elements(k: &Kernel, param: OpId) -> Option<u64> {
+    let Op::Param { shape, .. } = *k.at(param) else {
+        return None;
+    };
+    let dims = k.shape(shape).ok()?;
+    Some(dims.iter().map(|&dim| u64::from(dim)).product())
+}
+
+/// Every `copy`/`load` page index on a tensor parameter must lie inside the
+/// parameter's pages. The declaration is the element count the program wrote,
+/// and the host allocates it in tile pages ([`param_pages`], tt-metal's
+/// `ttMemAlloc` page); an index that reaches past the last page makes the mover
+/// read whatever follows the parameter in DRAM.
+///
+/// The index folds when it is a constant, a constant expression, or an
+/// expression over a loop induction whose trip count is known: the induction
+/// runs `0..trips`, so the bound is the trip count times its step. A bound that
+/// does not fold is left to the runtime and counted, never guessed.
+pub(crate) fn check_param_pages(k: &Kernel) -> Result<(), ttStatus> {
+    /// The interval a page-index expression can take, `None` when it cannot be
+    /// bounded. A loop induction the walk did not unroll is one of its known
+    /// intervals; an expression that names a run-time bound is never bounded.
+    fn bounds(
+        k: &Kernel,
+        value: OpId,
+        induction: &BTreeMap<OpId, (i64, i64)>,
+    ) -> Option<(i64, i64)> {
+        match *k.at(value) {
+            Op::Const {
+                dtype: DType::I32,
+                bits,
+            } => Some((i64::from(bits as i32), i64::from(bits as i32))),
+            Op::Loop { .. } => induction.get(&value).copied(),
+            Op::Binary { op, a, b } => {
+                let (a0, a1) = bounds(k, a, induction)?;
+                let (b0, b1) = bounds(k, b, induction)?;
+                match op {
+                    BOp::Add => Some((a0.checked_add(b0)?, a1.checked_add(b1)?)),
+                    BOp::Sub => Some((a0.checked_sub(b1)?, a1.checked_sub(b0)?)),
+                    BOp::Mul => {
+                        let products = [
+                            a0.checked_mul(b0)?,
+                            a0.checked_mul(b1)?,
+                            a1.checked_mul(b0)?,
+                            a1.checked_mul(b1)?,
+                        ];
+                        Some((
+                            *products.iter().min()?,
+                            *products.iter().max()?,
+                        ))
+                    }
+                    // A non-negative dividend and a positive divisor: the
+                    // quotient's ends are the ends' quotients, and a remainder
+                    // never reaches the divisor.
+                    BOp::Div if a0 >= 0 && b0 > 0 => {
+                        Some((a0.checked_div(b0)?, a1.checked_div(b1)?))
+                    }
+                    BOp::Mod if a0 >= 0 && b0 > 0 => {
+                        Some((0, a1.checked_rem(b1)?.min(b1 - 1)))
+                    }
+                    _ => None,
+                }
+            }
+            _ => None,
+        }
+    }
+
+    /// Fold the index at `offset` and refuse a maximum page past the
+    /// parameter's declaration. `moved` is the pages one access names.
+    fn check_one(
+        k: &Kernel,
+        at: OpId,
+        param: OpId,
+        offset: OpId,
+        moved: i64,
+        loops: &[OpId],
+        unfolded: &mut u32,
+    ) -> Result<(), ttStatus> {
+        let Some(pages) = param_pages(k, param) else {
+            return Ok(());
+        };
+        let mut induction: BTreeMap<OpId, (i64, i64)> = BTreeMap::new();
+        for loop_op in loops {
+            let Op::Loop { bound, .. } = *k.at(*loop_op) else {
+                continue;
+            };
+            if let Some(trips) = k.const_i32(bound)
+                && trips >= 0
+            {
+                induction.insert(*loop_op, (0, i64::from(trips) - 1));
+            }
+        }
+        let Some((_, last)) = bounds(k, offset, &induction) else {
+            *unfolded += 1;
+            return Ok(());
+        };
+        let last_page = last.saturating_add(moved).saturating_sub(1);
+        if last_page >= i64::from(pages) {
+            let elements = param_elements(k, param).unwrap_or(0);
+            let name = k
+                .names
+                .get(&param)
+                .map(String::as_str)
+                .map(|name| format!("%{name}"))
+                .unwrap_or_else(|| format!("%{param}"));
+            eprintln!(
+                "libskamandros: {}: parameter {name} declares {elements} element(s) = {pages} page(s), but page index {:?} at op {at} reaches page {last_page}",
+                ttStatus::TT_ERROR_PARAM_OFFSET_OVERFLOW,
+                k.at(offset),
+            );
+            return Err(ttStatus::TT_ERROR_PARAM_OFFSET_OVERFLOW);
+        }
+        Ok(())
+    }
+
+    let mut loops: Vec<OpId> = Vec::new();
+    let mut unfolded = 0u32;
+    for (at, op) in k.ops() {
+        match *op {
+            Op::Loop { .. } => loops.push(at),
+            Op::EndLoop => {
+                loops.pop();
+            }
+            Op::Copy {
+                dst,
+                src,
+                dst_offset,
+                src_offset,
+                shape,
+                ..
+            } => {
+                let (param, offset) = match (k.info(dst).kind, k.info(src).kind) {
+                    (ValueKind::Buffer, ValueKind::Param) => (src, src_offset),
+                    (ValueKind::Param, ValueKind::Buffer) => (dst, dst_offset),
+                    _ => continue,
+                };
+                let moved = match crate::ir::access_shape(shape)? {
+                    RegShape::Tile => 1,
+                    RegShape::Block { m, n } => i64::from(m) * i64::from(n),
+                    // A row or column index names a row inside a page, not a
+                    // page: `narrow_pair` divides it by the page's rows.
+                    _ => continue,
+                };
+                check_one(k, at, param, offset, moved, &loops, &mut unfolded)?;
+            }
+            Op::Load {
+                buffer,
+                offset,
+                shape,
+                ..
+            } if k.info(buffer).kind == ValueKind::Param => {
+                let moved = match crate::ir::access_shape(shape)? {
+                    RegShape::Tile => 1,
+                    RegShape::Block { m, n } => i64::from(m) * i64::from(n),
+                    _ => continue,
+                };
+                check_one(k, at, buffer, offset, moved, &loops, &mut unfolded)?;
+            }
+            _ => {}
+        }
+    }
+    if unfolded > 0 {
+        eprintln!(
+            "libskamandros: {unfolded} parameter page index(es) did not fold; they are left to the runtime address"
+        );
+    }
+    Ok(())
 }
 
 /// Detect the blocks this pass can strip, and rewrite every consumer's page

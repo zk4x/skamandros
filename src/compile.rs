@@ -35,6 +35,11 @@ pub fn compile(k: &Kernel) -> Result<Module, ttStatus> {
     // matmul already reads.
     let k = crate::fuse_matmul_transpose::fuse_matmul_transpose(&k)?;
     let k = &k;
+    // Every parameter page index is checked against the parameter's own page
+    // count before the movers rewrite the accesses and before the strip pass
+    // rewrites any index: an index past the last page would read whatever
+    // follows the tensor in DRAM.
+    crate::lower::check_param_pages(k)?;
     let mut k = crate::mover::add_movers(k)?;
     crate::sync_cbs::sync_cbs(&mut k)?;
     crate::lock_dst::lock_dst(&mut k)?;
