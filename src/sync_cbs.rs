@@ -1740,16 +1740,22 @@ fn check_block_reads(k: &Kernel) -> Result<(), ttStatus> {
 /// `wait` while the cb is empty. Neither can block forever unless one side
 /// finishes while the other still needs a page, so what has to hold, per cb,
 /// is that the pages its producers push and its consumers pop are the same
-/// number as a function of their enclosing trip counts. Then at every point the
+/// number once every enclosing loop has tripped: each hand-off contributes its
+/// pages times the PRODUCT of its enclosing trip counts, not one count per
+/// nesting depth. An unrolled multi-page producer's 44 pushes at depth 0
+/// cancel a looped consumer's pops when 44 = 4 x 11 for that edge, and the
+/// pass sizes and blocks the cb from that accounting instead of requiring the
+/// producer inside the consumer's loop nest. Then at every point the
 /// pages in flight stay inside the cb, the side that runs out of work is the
 /// side the other has already released, and a blocked role always has a
 /// counterpart that can still move. The allowance at the end is the cb's own
 /// depth — a producer one page ahead of its consumer is a pipeline, not a leak
 /// — which is the same allowance `verify`'s FIFO makes.
 ///
-/// A page count is a sum of monomials: every hand-off contributes its pages
-/// times the product of its enclosing trip counts, and a product is a multiset
-/// of bound values. Bounds are compared structurally ([`Bounds`]) because the
+/// A page count is a sum of weighted monomials: every hand-off contributes its
+/// pages times the product of the trip counts it can prove (the folded
+/// constant bounds), keyed by the multiset of the bounds it cannot prove (the
+/// run-time bounds). Bounds are compared structurally ([`Bounds`]) because the
 /// movers rebuild a bound for every segment they copy a loop into, so the same
 /// loop's bound has a different `OpId` on each core.
 ///
@@ -1758,7 +1764,7 @@ fn check_block_reads(k: &Kernel) -> Result<(), ttStatus> {
 /// never published.
 fn check_cbs_balanced(k: &Kernel) -> Result<(), ttStatus> {
     let mut bounds = Bounds::default();
-    let mut labels: Vec<u32> = Vec::new();
+    let mut labels: Vec<(u32, Option<i32>)> = Vec::new();
     let mut traffic: BTreeMap<OpId, BTreeMap<Vec<u32>, i64>> = BTreeMap::new();
     let mut depth: BTreeMap<OpId, i64> = BTreeMap::new();
     for (id, op) in k.ops() {
@@ -1766,7 +1772,7 @@ fn check_cbs_balanced(k: &Kernel) -> Result<(), ttStatus> {
             Op::Cb { len, .. } => {
                 depth.insert(id, i64::from(len));
             }
-            Op::Loop { bound, .. } => labels.push(bounds.key(k, bound)?),
+            Op::Loop { bound, .. } => labels.push((bounds.key(k, bound)?, k.const_i32(bound))),
             Op::EndLoop => {
                 if labels.pop().is_none() {
                     return Err(crate::status::internal_bug(
@@ -1775,12 +1781,18 @@ fn check_cbs_balanced(k: &Kernel) -> Result<(), ttStatus> {
                 }
             }
             Op::Push { cb, n } => {
-                let monomial = monomial(&labels);
-                *traffic.entry(cb).or_default().entry(monomial).or_default() += i64::from(n);
+                let (monomial, factor) = weighted(&labels);
+                let pages = i64::from(n)
+                    .checked_mul(factor)
+                    .ok_or(ttStatus::TT_ERROR_PARAM_OFFSET_OVERFLOW)?;
+                *traffic.entry(cb).or_default().entry(monomial).or_default() += pages;
             }
             Op::Pop { cb, n } => {
-                let monomial = monomial(&labels);
-                *traffic.entry(cb).or_default().entry(monomial).or_default() -= i64::from(n);
+                let (monomial, factor) = weighted(&labels);
+                let pages = i64::from(n)
+                    .checked_mul(factor)
+                    .ok_or(ttStatus::TT_ERROR_PARAM_OFFSET_OVERFLOW)?;
+                *traffic.entry(cb).or_default().entry(monomial).or_default() -= pages;
             }
             _ => {}
         }
@@ -1804,10 +1816,13 @@ fn check_cbs_balanced(k: &Kernel) -> Result<(), ttStatus> {
                 // refusal lists every hand-off of the cb with the monomial it
                 // counts in, so a miscount names its op instead of just a sum.
                 if std::env::var_os("SKAM_CB_DUMP").is_some() {
-                    let mut labels2: Vec<u32> = Vec::new();
+                    let mut labels2: Vec<(u32, Option<i32>)> = Vec::new();
                     for (id, op) in k.ops() {
                         match *op {
-                            Op::Loop { bound, .. } => labels2.push(bounds.key(k, bound).unwrap_or(9999)),
+                            Op::Loop { bound, .. } => labels2.push((
+                                bounds.key(k, bound).unwrap_or(9999),
+                                k.const_i32(bound),
+                            )),
                             Op::EndLoop => {
                                 labels2.pop();
                             }
@@ -1815,9 +1830,8 @@ fn check_cbs_balanced(k: &Kernel) -> Result<(), ttStatus> {
                             | Op::Push { cb: c, .. } | Op::Pop { cb: c, .. }
                                 if c == cb =>
                             {
-                                let mut m = labels2.clone();
-                                m.sort_unstable();
-                                eprintln!("sync_cbs:   {op:?} {id} monomial={m:?}");
+                                let (m, f) = weighted(&labels2);
+                                eprintln!("sync_cbs:   {op:?} {id} monomial={m:?} x{f}");
                             }
                             Op::Load { buffer, .. } | Op::Store { buffer, .. }
                                 if buffer == cb =>
@@ -1851,6 +1865,24 @@ fn monomial(labels: &[u32]) -> Vec<u32> {
     let mut monomial = labels.to_vec();
     monomial.sort_unstable();
     monomial
+}
+
+/// A hand-off's accounting: its pages times the product of the trip counts it
+/// can prove (the folded constant bounds), keyed by the multiset of the ones
+/// it cannot (the run-time bounds). A looped consumer's pops cancel an
+/// unrolled producer's pushes when the numbers agree (44 = 4 x 11), even
+/// though their scopes differ. A bound that folds to a non-positive count
+/// proves nothing (a `-1` bound is the ~4.29e9-trip hang): it stays symbolic.
+fn weighted(labels: &[(u32, Option<i32>)]) -> (Vec<u32>, i64) {
+    let mut symbolic = Vec::new();
+    let mut factor: i64 = 1;
+    for (key, bound) in labels {
+        match *bound {
+            Some(n) if n > 0 => factor *= i64::from(n),
+            _ => symbolic.push(*key),
+        }
+    }
+    (monomial(&symbolic), factor)
 }
 
 /// The scenario a bound is, independent of the `OpId` a segment gives it.
@@ -2415,5 +2447,20 @@ copy 32,32 %out [6] = %bo [6]
 copy 32,32 %out [7] = %bo [7]
 ";
     assert_eq!(balance(text), Ok(()), "an 8-page block access on both sides");
+}
+
+/// The balance counts pages times the product of the provable trip counts: an
+/// unrolled producer's 44 pushes at depth 0 cancel a looped consumer's pops
+/// when 44 = 4 x 11, even though the scopes differ (`cb 53 imbalance -11
+/// pages monomial [0] depth 88` on the 4-stage fused body before this rule).
+/// What the loops prove is the number, not the nesting: order is irrelevant
+/// and a run-time bound stays symbolic.
+#[test]
+fn trip_counts_balance_by_product_not_scope() {
+    assert_eq!(weighted(&[(0, Some(4)), (1, Some(11))]), (vec![], 44));
+    assert_eq!(weighted(&[(1, Some(11)), (0, Some(4))]), (vec![], 44));
+    assert_eq!(weighted(&[]), (vec![], 1));
+    assert_eq!(weighted(&[(0, None)]), (vec![0], 1));
+    assert_eq!(weighted(&[(0, Some(4)), (1, None)]), (vec![1], 4));
 }
 }
