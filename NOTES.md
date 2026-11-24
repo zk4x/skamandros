@@ -1594,6 +1594,52 @@ this fix: `git diff --stat` = `src/optimize.rs +82/-1`.
 
 **Gates.** `AGENT=1 cargo test --lib`: 144 passed, 0 failed, 3 ignored.
 
+## 53. Cross-chunk residency planning (PARTIAL — investigation only, no code change, 2026-11-24)
+
+**Task (parent-ordered).** Implement cross-chunk residency planning so weight
+pages stay resident across chunks (generation-keyed, miss = reload, never
+host re-stage). Reference semantics: `~/Dev/cpp/metalium-rs` —
+`crates/tt-kernels/src/residency.rs` (Phase 1: plans and reports; `Plan::make`
+/ `make_within`, lifetimes in ops inclusive of last reader, largest-bytes ×
+lifetime first, `check` independent of assignment) + `l1.rs` (`arena()`,
+persistent region at top of `DATA`, layouts key by arena end). Our refused
+shapes + exact text: zyx2 `NOTES.md` prefill-residency entries and
+`examples/qwen3.8-27b-tenstorrent/tests/prefill_proj.rs::the_accumulator_routes_compile_at_ffn_gate`
+(device-free, compile-only — the reproducer): `l1 partials` →
+`TT_ERROR_CB_UNBALANCED cb 17 -1120 pages monomial [10]`; `blocked n_sub 4` →
+`TT_ERROR_L1_ARENA` (arena end 1643520, ~200 KiB over 1.39 MiB arena);
+`blocked n_sub 2/1` → `TT_TODO_BROADCAST_SFPU` (computed `i32` shift);
+`chunked` (all shapes) → `DST_SLOTS_EXHAUSTED` / `PACING_DEADLOCK`
+(2-edge Math↔Pack sem1↔sem6); `param mut` → `TT_ERROR_PARSE` (expected).
+
+**Findings (reads only, nothing built beyond the existing release lib).**
+- ABI match confirmed: zyx2 `zyx/src/backend/tenstorrent.rs` speaks
+  `TT_ABI_VERSION = 1`, worktree `src/abi.rs` implements `ABI_VERSION = 1`;
+  zyx2 loads `libskamandros.so` by name via `LD_LIBRARY_PATH`, so a worktree
+  `.so` can serve the zyx2 gate without touching either main tree.
+- Worktree release lib builds clean (`cargo build --release`, 27.99 s; only
+  pre-existing warnings). Tree left pristine — no source edits made.
+- Conditional-execution primitive exists: `MirOp::IfNonZero { cond }` /
+  `EndIf` (`src/mir.rs`), so a generation-tag check with a reader-side skip
+  on hit is expressible without a new instruction class — but no design for
+  the tag table, the resident region reservation in `alloc::plan_cbs`, or the
+  reader's DRAM-reload-on-miss path was written or approved.
+- The weight path is already host-stage-free: zyx2 uploads weights to DRAM
+  once (`to(dev)`); every chunk launch re-reads them device-side. The cost is
+  per-chunk DRAM re-reads, so the win is an L1-resident ring with tag checks,
+  i.e. firmware + encode work, not host work.
+
+**Next step (whoever resumes).** Write the `src/residency.rs` planner
+(read-only weight params with loop-invariant page indices within an inner
+loop, keyed by (param, page), generation = outer-loop induction), hook it
+into `compile()` before `plan_cbs`, reserve the resident region from the top
+of `DATA`, and move at least one refused shape to compile+launch or a NEW
+narrower refusal; keep `cargo test --release --lib` green; then card-proof
+via own `.so` + zyx2 prefill gate under
+`flock -w 600 /tmp/opencode/card.lock`, `timeout 70`, stop at first
+non-zero, no resets. Card rule (§22) still stands: subagent card runs only
+under the parent's explicit protocol, after `ps`/`fuser` shows the card free.
+
 ## 52. The `k mod D` ring-wrap rule (`1cf42e9d8`; 544 exact on card, 1024 warm launch hung, board reset)
 
 **Rule.** `sync_cbs::fold_ring_wraps` (a `Kernel` method, in the driver between
