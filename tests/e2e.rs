@@ -1861,6 +1861,125 @@ fn a_symbolic_grid_runs_each_tiles_own_slice() {
     );
 }
 
+/// The same module on three grids in one process: one tile, four tiles, then
+/// one tile again. The installed ring is not tied to a grid -- a worker's
+/// descriptor names its own coordinate and the root -- so only the first grid's
+/// tiles are ever staged; the others are started over the NoC from the same
+/// ring. The last one-site launch proves the path is the same one a 1x1 module
+/// always takes, not a host-staged special case.
+#[test]
+fn a_grid_switch_reuses_the_installed_ring() {
+    let _device = device();
+    let lib = library();
+    let compile: Symbol<Compile> = unsafe { lib.get(b"ttCompile\0") }.expect("ttCompile");
+    let unload: Symbol<ModuleUnload> =
+        unsafe { lib.get(b"ttModuleUnload\0") }.expect("ttModuleUnload");
+    let free: Symbol<Free> = unsafe { lib.get(b"ttFree\0") }.expect("ttFree");
+    let init: Symbol<Init> = unsafe { lib.get(b"ttInit\0") }.expect("ttInit");
+    let alloc: Symbol<MemAlloc> = unsafe { lib.get(b"ttMemAlloc\0") }.expect("ttMemAlloc");
+    let h2d: Symbol<MemcpyH2D> = unsafe { lib.get(b"ttMemcpyH2D\0") }.expect("ttMemcpyH2D");
+    let d2h: Symbol<MemcpyD2H> = unsafe { lib.get(b"ttMemcpyD2H\0") }.expect("ttMemcpyD2H");
+    let launch: Symbol<Launch> = unsafe { lib.get(b"ttLaunch\0") }.expect("ttLaunch");
+    let host_l1: Symbol<HostBytes> =
+        unsafe { lib.get(b"ttHostL1Bytes\0") }.expect("ttHostL1Bytes");
+
+    let mut err: *mut c_char = std::ptr::null_mut();
+    assert_eq!(
+        unsafe { init(&mut err) },
+        TT_OK,
+        "ttInit: {}",
+        take_error(&free, err)
+    );
+
+    let count = 4096;
+    let bytes = count * 4;
+    let (mut input, mut output) = (0u64, 0u64);
+    assert_eq!(
+        unsafe { alloc(bytes, 4096, &mut input, &mut err) },
+        TT_OK,
+        "input: {}",
+        take_error(&free, err)
+    );
+    assert_eq!(
+        unsafe { alloc(bytes, 4096, &mut output, &mut err) },
+        TT_OK,
+        "output: {}",
+        take_error(&free, err)
+    );
+    let host: Vec<f32> = (0..count).map(|i| (i as f32 - 2048.0) * 0.0625).collect();
+    let host_bytes: Vec<u8> = host.iter().flat_map(|v| v.to_le_bytes()).collect();
+    assert_eq!(
+        unsafe { h2d(input, host_bytes.as_ptr(), host_bytes.len(), &mut err) },
+        TT_OK,
+        "upload: {}",
+        take_error(&free, err)
+    );
+
+    let mut module: *mut c_void = std::ptr::null_mut();
+    assert_eq!(
+        unsafe { compile(NEG_GRID.as_ptr().cast(), NEG_GRID.len(), &mut module, &mut err) },
+        TT_OK,
+        "compile: {}",
+        take_error(&free, err)
+    );
+
+    let mut l1 = 0u64;
+    let mut staged = Vec::new();
+    for (nx, ny) in [(1u64, 1u64), (2, 2), (1, 1)] {
+        assert_eq!(
+            unsafe { host_l1(&mut l1, &mut err) },
+            TT_OK,
+            "host L1 bytes: {}",
+            take_error(&free, err)
+        );
+        let before = l1;
+        let params = [nx, ny, input, output];
+        assert_eq!(
+            unsafe { launch(module, params.as_ptr(), params.len(), &mut err) },
+            TT_OK,
+            "grid {nx}x{ny}: {}",
+            take_error(&free, err)
+        );
+        assert_eq!(
+            unsafe { host_l1(&mut l1, &mut err) },
+            TT_OK,
+            "host L1 bytes: {}",
+            take_error(&free, err)
+        );
+        staged.push(l1 - before);
+
+        let mut back = vec![0u8; bytes];
+        assert_eq!(
+            unsafe { d2h(back.as_mut_ptr(), output, back.len(), &mut err) },
+            TT_OK,
+            "download {nx}x{ny}: {}",
+            take_error(&free, err)
+        );
+        let got: Vec<f32> = back
+            .chunks_exact(4)
+            .map(|c| f32::from_le_bytes(c.try_into().unwrap()))
+            .collect();
+        for (i, (x, y)) in host
+            .iter()
+            .take((nx * ny) as usize * 1024)
+            .zip(&got)
+            .enumerate()
+        {
+            assert_eq!(*y, -*x, "grid {nx}x{ny} datum {i}: {x} negated is {}", -*x);
+        }
+    }
+    // The final one-site launch is a ring launch: arguments, tag, generation,
+    // write pointer and the root's list/count, nothing per site.
+    assert!(
+        *staged.last().expect("three launches") < 4096,
+        "the third launch, after the ring was installed, staged {} host L1 bytes",
+        staged.last().expect("three launches")
+    );
+    eprintln!("grid switch host L1 bytes per launch: {staged:?}");
+
+    assert_eq!(unsafe { unload(module, &mut err) }, TT_OK, "unload");
+}
+
 /// A second launch of the same module runs from the card: the host writes one
 /// generation to the dispatcher tile's B, which starts the rest of the grid over
 /// the NoC (`firmware/src/dispatch.rs`).
@@ -13113,51 +13232,53 @@ fn the_program_cache_cuts_host_bytes_to_arguments_and_generation() {
         value
     }
     let params = [input, output];
-    // Force a full installation for the measured module: launch a shim on a
-    // different grid first, so the ring the device holds (whether the shim
-    // installed it or was already cached on that grid) cannot be the one the
-    // measured module needs. Otherwise a ring left by an earlier test on the
-    // same grid makes the "full" launch a cached switch and both figures match.
-    let shim_source = source.replace("grid 1,1", "grid 12,1");
-    let mut shim: *mut c_void = std::ptr::null_mut();
-    assert_eq!(
-        unsafe { compile(shim_source.as_ptr().cast(), shim_source.len(), &mut shim, &mut err) },
-        TT_OK,
-        "compile shim: {}",
-        take_error(&free, err)
-    );
-    assert_eq!(
-        unsafe { launch(shim, params.as_ptr(), params.len(), &mut err) },
-        TT_OK,
-        "shim launch: {}",
-        take_error(&free, err)
-    );
+    // `device()` opened this test on a device with no installed ring, so this
+    // first launch is the full installation and the second is the ring reuse.
+    // A ring is no longer tied to a grid: the descriptors name a tile's own
+    // coordinate and the root, so any grid reuses the same installed ring.
     let before_full = read(&host_l1, &mut err, &free);
     let before_dram = read(&host_dram, &mut err, &free);
+    let full_started = std::time::Instant::now();
     let code = unsafe { launch(module, params.as_ptr(), params.len(), &mut err) };
     assert_eq!(code, TT_OK, "full launch: {}", take_error(&free, err));
+    let full_us = full_started.elapsed().as_secs_f64() * 1.0e6;
     let after_full = read(&host_l1, &mut err, &free);
     let after_dram = read(&host_dram, &mut err, &free);
+    let cached_started = std::time::Instant::now();
     let code = unsafe { launch(module, params.as_ptr(), params.len(), &mut err) };
     assert_eq!(code, TT_OK, "cached launch: {}", take_error(&free, err));
+    let cached_us = cached_started.elapsed().as_secs_f64() * 1.0e6;
     let after_cached = read(&host_l1, &mut err, &free);
 
     // One argument block: the eight head words plus eighteen words per tensor
     // parameter (`Module::args_words`), two blocks (reader and writer), the
     // slot's two-word tag, the generation word, the host's write pointer and
-    // the three L1 barriers that order them.
+    // the root's worker-list address/count pair. No barrier word: the host
+    // window orders those stores, so the launch has no host poll.
     let args_words = 8 + 2 * 18;
-    let bound = 2 * args_words * 4 + 8 + 4 + 4 + 4 + 4 + 4;
+    let bound = 2 * args_words * 4 + 8 + 4 + 4 + 8;
     let full = after_full - before_full;
     let cached = after_cached - after_full;
+    let tiles = source
+        .lines()
+        .next()
+        .and_then(|line| line.strip_prefix("grid "))
+        .and_then(|dims| dims.split_once(','))
+        .and_then(|(x, y)| Some(x.trim().parse::<u64>().ok()? * y.trim().parse::<u64>().ok()?))
+        .unwrap_or(1);
     eprintln!(
-        "program cache bytes: full launch {full} (DRAM {}), cached launch {cached} (arguments {} + tag 8, generation 4, write pointer 4 and three barriers 12); bound {bound}",
+        "cached-launch floor: {cached_us:.3} us ({:.3} us/site, {tiles} sites), {cached} host L1 B; \
+         full install {full_us:.3} us, {full} host L1 B (SKAM_LAUNCH_TIMING=1 prints each phase)",
+        cached_us / tiles as f64,
+    );
+    eprintln!(
+        "program cache bytes: full launch {full} (DRAM {}), cached launch {cached} (arguments {} + tag 8, generation 4, write pointer 4 and root list/count 8); bound {bound}",
         after_dram - before_dram,
         2 * args_words * 4,
     );
     assert!(
         cached <= bound as u64,
-        "a cached launch wrote {cached} bytes, more than the {bound} an argument block, a tag, a generation, a write pointer and three barriers need"
+        "a cached launch wrote {cached} bytes, more than the {bound} an argument block, a tag, a generation, a write pointer and the root list/count need"
     );
     assert!(
         full > 4 * cached,
@@ -13172,7 +13293,6 @@ fn the_program_cache_cuts_host_bytes_to_arguments_and_generation() {
         take_error(&free, err)
     );
     assert_eq!(unsafe { unload(module, &mut err) }, TT_OK, "unload");
-    assert_eq!(unsafe { unload(shim, &mut err) }, TT_OK, "unload shim");
 }
 
 /// A module switch while the ring still holds the previous module's slots: two

@@ -1149,6 +1149,14 @@ pub struct Device {
     /// Tiles whose Tensix backend has been released from soft reset. Releasing
     /// is idempotent, and the register read it costs is per launch otherwise.
     backend_released: Vec<NocCoord>,
+    /// Tiles whose dispatcher descriptor, core info and launch messages are
+    /// the unified, grid-independent form: the tile reports to the grid's root
+    /// and fans no one out. Such a tile is staged once, when its executors are
+    /// first booted, and a launch of any grid over it then costs no host store
+    /// of its own. A path that stages a different descriptor shape (a
+    /// non-dispatchable launch, or a ring replacement that clears the
+    /// descriptors) clears this.
+    configured: Vec<NocCoord>,
     /// Has the host written DRAM since the last barrier? A launch only needs
     /// the DRAM barrier if it has: the barrier exists to make posted host
     /// writes visible to the device, and a launch after no host write has
@@ -1231,6 +1239,7 @@ impl Device {
             barrier_flag: L1_BARRIER_SET,
             installed_ring: None,
             backend_released: Vec::new(),
+            configured: Vec::new(),
             dram_dirty: false,
             installed: None,
             iface_at: 0,
@@ -2366,6 +2375,24 @@ impl Device {
         Ok(())
     }
 
+    /// Wait for every L1 store issued to this tile so far to complete, with one
+    /// read and no poll.
+    ///
+    /// A read cannot pass an earlier posted write to the same destination
+    /// (PCIe's strong ordering for a requester's posted writes followed by a
+    /// non-posted read), so the read's completion is the fence. Unlike
+    /// [`Device::l1_barrier`], no word is written and no value is polled: the
+    /// launch path uses this once where a publication store must not be seen
+    /// before the stores it publishes.
+    pub fn l1_fence(&mut self) -> Result<(), ttStatus> {
+        let barrier = match self.arch {
+            Architecture::Blackhole => mailbox::BARRIER,
+            Architecture::Quasar => quasar_mailbox::BARRIER,
+        };
+        self.read32(barrier)?;
+        Ok(())
+    }
+
     /// Write into this tile's L1.
     pub fn l1_write(&mut self, address: u64, bytes: &[u8]) -> Result<(), ttStatus> {
         self.refuse_if_wedged()?;
@@ -2511,6 +2538,25 @@ impl Device {
     pub fn forget_installed(&mut self) {
         self.installed = None;
         self.installed_ring = None;
+    }
+
+    /// Is `tile`'s dispatcher descriptor staged in the grid-independent form?
+    pub(crate) fn is_configured(&self, tile: NocCoord) -> bool {
+        self.configured.contains(&tile)
+    }
+
+    /// Record that `tile` now holds the grid-independent descriptor, so a later
+    /// launch of any grid over it stages nothing on it.
+    pub(crate) fn note_configured(&mut self, tile: NocCoord) {
+        if !self.configured.contains(&tile) {
+            self.configured.push(tile);
+        }
+    }
+
+    /// The descriptors are no longer known to be the grid-independent form:
+    /// the next launch that uses the ring stages every tile again.
+    pub(crate) fn forget_configured(&mut self) {
+        self.configured.clear();
     }
 
     /// The command ring staged on a dispatcher tile, if one is.
@@ -2852,6 +2898,7 @@ impl Device {
         // What was staged is only valid until the cores are reset, and the
         // semaphores are no longer known to hold the setup program's values.
         self.staged.clear();
+        self.configured.clear();
         self.installed = None;
         // The core that consumed the ring is held in reset: the ring is gone,
         // and no slot it left pending will ever be acknowledged.
@@ -2908,6 +2955,20 @@ impl Device {
                 return Ok(());
             }
             let tile = self.tile;
+            // Per-step timing of the boot path (`SKAM_LAUNCH_TIMING`). Every
+            // phase is a no-op when it is off.
+            use std::time::Instant;
+            let mut last = crate::runtime::launch_timing_enabled().then(Instant::now);
+            let mut phases: Vec<(&'static str, std::time::Duration)> = Vec::new();
+            macro_rules! lap {
+                ($name:expr) => {
+                    if let Some(at) = last {
+                        let now = Instant::now();
+                        phases.push(($name, now - at));
+                        last = Some(now);
+                    }
+                };
+            }
             // Is this tile one the dispatcher copies to, and not the source
             // itself? Then its images are already in L1 (or about to be, and
             // this tile's cores are still held), and only the per-core reset
@@ -2922,6 +2983,7 @@ impl Device {
             // NC cannot take a reset-PC override (ttsim refuses it), so its image
             // starts through a two-word jump at its reset PC, as every NC image
             // has since the mover.
+            lap!("exec candidates");
             for &(core, image, at) in &EXEC_SUBORDINATES {
                 if replicated {
                     // The bytes are the dispatcher's to place; the jump and the
@@ -2938,6 +3000,7 @@ impl Device {
                     self.load_held(core, image, at)?;
                 }
             }
+            lap!("exec subordinate holds");
             if source {
                 // The plan is in B's dump block before B is released: it reads
                 // it once, copies, and publishes `IMAGES_READY`.
@@ -2947,34 +3010,42 @@ impl Device {
                 // previous process left there must not make it copy anything.
                 self.write32(u64::from(image_plan_at(0)), 0)?;
             }
+            lap!("exec image plan");
             if replicated {
                 self.hold(Core::B, tt_isa::arch::blackhole::dm::IMAGE_BASE)?;
                 self.set_core_reset(Core::B, false)?;
             } else {
                 self.load_and_start(Core::B, EXEC_B, tt_isa::arch::blackhole::dm::IMAGE_BASE)?;
             }
+            lap!("exec B start");
             let mb = mailbox::launch::Mailbox::b();
             self.wait_for(mb.status(), |s| s == status::RUNNING)?;
+            lap!("exec RUNNING wait");
             if source {
                 // Every worker's image is complete, acknowledged by the NoC,
                 // before any worker's cores are released below.
                 self.await_images()?;
                 self.clear_image_plan()?;
             }
+            lap!("exec images await");
             // A previous process leaves programs named and generations set; a new
             // executor must not replay them.
             for mb in Self::launch_mailboxes() {
                 self.clear_launch(mb)?;
             }
+            lap!("exec mailbox clears");
             for &(core, _, _) in &EXEC_SUBORDINATES {
                 self.set_core_reset(core, false)?;
             }
+            lap!("exec subordinate release");
             // This boot cleared the tile's mailboxes behind the staging cache's
             // back.
             self.staged
                 .retain(|&(x, y, _), _| (x, y) != (tile.x(), tile.y()));
-            // The tile booted again, so nothing of a module is staged on it.
+            // The tile booted again, so nothing of a module is staged on it,
+            // including the descriptor the launch messages were written beside.
             self.installed = None;
+            self.configured.retain(|t| *t != tile);
             self.exec_started.push(self.tile);
             // The executors now stand where the movers were: a later bulk
             // transfer loads and starts them again.
@@ -2986,6 +3057,24 @@ impl Device {
                 if let Some(movers) = self.movers.as_mut() {
                     movers.running = false;
                 }
+            }
+            lap!("exec bookkeeping");
+            if !phases.is_empty() {
+                let total: std::time::Duration =
+                    phases.iter().map(|(_, phase)| *phase).sum();
+                let mut line = format!(
+                    "launch timing exec boot ({}, {}): {:.3} us total",
+                    tile.x(),
+                    tile.y(),
+                    total.as_secs_f64() * 1.0e6
+                );
+                for (name, phase) in &phases {
+                    line.push_str(&format!(
+                        ", {name} {:.3} us",
+                        phase.as_secs_f64() * 1.0e6
+                    ));
+                }
+                eprintln!("{line}");
             }
             Ok(())
         }
@@ -3004,6 +3093,14 @@ impl Device {
             .copied()
             .filter(|w| !self.exec_started.iter().any(|t| t == w))
             .collect();
+        // The dispatcher copies the images once, while it is being booted. A
+        // source that is already running cannot be made to copy again (its boot
+        // has passed `replicate_images`), so a tile booted later gets the bytes
+        // from the host instead: the same images, no second boot protocol.
+        if self.exec_started.iter().any(|t| *t == source) {
+            self.images = None;
+            return;
+        }
         self.images = Some(ImageCopy {
             source: Some(source),
             rects: worker_rectangles(&workers),
@@ -3113,6 +3210,7 @@ impl Device {
     /// the executors had staged there is gone.
     pub(crate) fn forget_tile_firmware(&mut self, tile: NocCoord) {
         self.exec_started.retain(|&t| t != tile);
+        self.configured.retain(|&t| t != tile);
         self.placed.retain(|&(t, _, _, _)| t != tile);
         let (x, y) = (tile.x(), tile.y());
         self.staged.retain(|&(sx, sy, _), _| (sx, sy) != (x, y));
@@ -4053,6 +4151,7 @@ impl Device {
         self.placed.clear();
         self.staged.clear();
         self.backend_released.clear();
+        self.configured.clear();
         self.installed = None;
         first
     }

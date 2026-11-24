@@ -51,6 +51,90 @@ fn dispatch_disabled() -> bool {
     *OFF.get_or_init(|| std::env::var_os("SKAM_NO_DISPATCH").is_some())
 }
 
+/// Is per-phase launch timing on (`SKAM_LAUNCH_TIMING`)? Read once: the launch
+/// path must not scan the environment per launch, and every phase below is a
+/// branch on this before it takes a clock reading.
+pub fn launch_timing_enabled() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("SKAM_LAUNCH_TIMING").is_some())
+}
+
+/// The phases of one launch, as wall time, printed when
+/// [`launch_timing_enabled`] is set.
+///
+/// The install loop runs the same handful of steps once per tile, so its
+/// readings are accumulated by name and printed as a total and a per-tile
+/// share; a cached launch runs one step each and prints the same way with one
+/// tile. `started` is `None` when timing is off, which makes every `lap`/`add`
+/// a no-op and keeps a timed launch from allocating.
+struct LaunchTiming {
+    last: Option<std::time::Instant>,
+    phases: Vec<(&'static str, std::time::Duration)>,
+    tiles: u32,
+}
+
+impl LaunchTiming {
+    fn new(tiles: u32) -> Self {
+        let on = launch_timing_enabled();
+        Self {
+            last: on.then(std::time::Instant::now),
+            phases: Vec::new(),
+            tiles: tiles.max(1),
+        }
+    }
+
+    /// Take a clock reading to hand to [`LaunchTiming::add`] later.
+    fn started(&self) -> Option<std::time::Instant> {
+        self.last.map(|_| std::time::Instant::now())
+    }
+
+    /// Charge everything since `since` to `name`.
+    fn add(&mut self, name: &'static str, since: Option<std::time::Instant>) {
+        let (Some(since), Some(_)) = (since, self.last) else {
+            return;
+        };
+        let elapsed = since.elapsed();
+        if let Some((_, total)) = self.phases.iter_mut().find(|(phase, _)| *phase == name) {
+            *total += elapsed;
+        } else {
+            self.phases.push((name, elapsed));
+        }
+        self.last = Some(since + elapsed);
+    }
+
+    /// Charge the time since the last `lap` (or construction) to `name`.
+    fn lap(&mut self, name: &'static str) {
+        let Some(last) = self.last else {
+            return;
+        };
+        let now = std::time::Instant::now();
+        self.add(name, Some(last));
+        self.last = Some(now);
+    }
+
+    /// Print one line with every phase, its total and its per-tile share.
+    fn finish(mut self, label: &str) {
+        let Some(last) = self.last else {
+            return;
+        };
+        self.add("(unaccounted)", Some(last));
+        let total: std::time::Duration = self.phases.iter().map(|(_, phase)| *phase).sum();
+        let mut line = format!(
+            "launch timing {label}: {} tiles, {:.3} us total",
+            self.tiles,
+            total.as_secs_f64() * 1.0e6
+        );
+        for (name, phase) in &self.phases {
+            let us = phase.as_secs_f64() * 1.0e6;
+            line.push_str(&format!(
+                ", {name} {us:.3} us ({:.3} us/tile)",
+                us / f64::from(self.tiles)
+            ));
+        }
+        eprintln!("{line}");
+    }
+}
+
 /// First byte of the kernel config block
 /// (`tt_isa::arch::blackhole::l1::KERNEL_CONFIG`), where the device-wide ring
 /// sits; the dense program staging follows the ring and the fan-out lists.
@@ -418,16 +502,15 @@ const SLOT_WRITER: u32 = 1;
 /// sharing a slot would evict the role program every launch.
 const SLOT_SETUP: u32 = 2;
 const ROLE_SLOT: [u32; 3] = [3, 4, 5];
-/// The fan-out lists, which the tree in `launch_steps` stages: the root's
-/// (every other column leader, then its own column's workers) and one per
-/// column leader (its column's other tiles). One packed endpoint per word
+/// The fan-out list, which `launch_steps` stages: one packed endpoint per word
 /// (`endpoint_of`), `GROUPS_STRIDE` bytes apart.
-
-/// Bytes per fan-out list: sixty-four endpoints of room. The root's is the
-/// widest (every other column leader plus its own column), and the slots must
-/// not overlap: an 0x40 stride truncated the root's list and started the wrong
-/// tiles.
-const GROUPS_STRIDE: u32 = 0x100;
+///
+/// One list holds every worker of the part's largest grid: the unified
+/// single-level fan-out from the root, 119 workers on Blackhole's 12x10, is
+/// 476 bytes, so the stride is 512. The old two-level tree never needed more
+/// than a column (40 bytes); the 8 KiB list region still has room this does not
+/// use.
+const GROUPS_STRIDE: u32 = 0x200;
 
 // The dispatcher's descriptor, in RISCV B's dump block -- which that core's
 // executor never writes, because it has no `Dst` to dump. `firmware/src/
@@ -697,8 +780,19 @@ pub fn launch(module: &Module, params: &[u64]) -> Result<(), ttStatus> {
         return Err(ttStatus::TT_ERROR_UNSUPPORTED);
     }
     with_device(|device| {
+        let started = launch_timing_enabled().then(std::time::Instant::now);
         let pending = begin(device, module, params, grid)?;
-        pending.await_all(device)
+        let submitted = started.map(|at| at.elapsed());
+        pending.await_all(device)?;
+        if let (Some(submitted), Some(started)) = (submitted, started) {
+            eprintln!(
+                "launch timing await: {:.3} us (submit {:.3} us, total {:.3} us)",
+                started.elapsed().as_secs_f64() * 1.0e6 - submitted.as_secs_f64() * 1.0e6,
+                submitted.as_secs_f64() * 1.0e6,
+                started.elapsed().as_secs_f64() * 1.0e6
+            );
+        }
+        Ok(())
     })
 }
 
@@ -1151,6 +1245,7 @@ fn run_begin(
         &module.silicon_cores
     };
     let compute = cores.iter().any(|words| !words.is_empty());
+    let mut timing = LaunchTiming::new(grid[0] * grid[1]);
     // The programs live in DRAM, written once per module (`program_cache`).
     // The descriptor below names the record; the dispatcher's B core moves the
     // programs into its own L1 the first time it sees this id. The host never
@@ -1160,7 +1255,9 @@ fn run_begin(
     // written *before* the barrier below, not after it: the barrier is the only
     // thing that makes the host's posted writes visible to the NoC, and the
     // launch this function starts reads the record on its first generation.
+    let mark = timing.started();
     let record = device.program_record(module, cores)?;
+    timing.add("program record", mark);
     // The host's writes to DRAM are posted, so a launch that reads them must
     // flush first: tt-metal inserts its DRAM barrier before launching a kernel,
     // "to ensure metadata and data to compute on are committed" and because
@@ -1180,6 +1277,7 @@ fn run_begin(
     // Only when this process has written DRAM since the last launch: the
     // barrier exists for posted host writes, and a launch with none has nothing
     // to flush. The kernel's own DRAM writes are ordered by its NoC requests.
+    let mark = timing.started();
     if device.dram_dirty() {
         for flag in [BARRIER_SET, BARRIER_RESET] {
             for channel in device.dram_channels() {
@@ -1202,6 +1300,7 @@ fn run_begin(
         }
         device.mark_dram_clean();
     }
+    timing.add("dram barrier", mark);
 
     // The logical grid the module asks for, as physical tiles, row-major. Each
     // tile's logical coordinate is what `grid.x`/`grid.y` read.
@@ -1258,55 +1357,26 @@ fn run_begin(
         eprintln!("libskamandros: one argument block is {args_words} words ({} bytes), more than the {}-byte block", 4 * args_words, crate::device::ARGS_BLOCK);
         return Err(ttStatus::TT_ERROR_PROGRAM_AREA_SIZE);
     }
-    // The fan-out tree. One core issuing 120 workers' blocks and generations
-    // is ~40 us of NoC issues on card 0; two levels are ~10. Each physical
-    // column of the grid has a leader, the grid's first tile is the root, and
-    // the root starts the other leaders *and* its own column's workers. A tile
-    // reports to its parent when its own join is done, so the root's `ACK`
-    // still means the whole grid has finished.
+    // One fan-out list: every non-root tile, started by the root and reporting
+    // to it. A single level is the general rule -- a site's descriptor names its
+    // own coordinate and the grid's root, and nothing about it depends on the
+    // grid -- so the same tile stays configured across a grid change. The cost
+    // is one core issuing every worker's block and generation: ~40 us of NoC
+    // issues at 120 tiles on card 0, against a launch that runs 1.4-2.3 ms, and
+    // it is paid by the dispatcher, not by the host per site.
     //
-    // The lists are packed NoC endpoints (`endpoint_of`): physical coordinates,
+    // The list is packed NoC endpoints (`endpoint_of`): physical coordinates,
     // which is what a NoC request names, not the logical grid a module sees.
-    let mut columns: Vec<Vec<u32>> = Vec::new();
-    for (_, tile) in &tiles {
-        let endpoint = endpoint_of(*tile);
-        match columns.iter_mut().find(|column| {
-            // Same physical column: both endpoints decode to the same x.
-            (column[0] & 0xff) == (endpoint & 0xff)
-        }) {
-            Some(column) => column.push(endpoint),
-            None => columns.push(vec![endpoint]),
-        }
-    }
-    let root = columns[0][0];
-    // The root's list: every other leader, then its own column's workers.
-    let mut root_list: Vec<u32> = columns.iter().skip(1).map(|column| column[0]).collect();
-    root_list.extend(columns[0].iter().copied().filter(|tile| *tile != root));
-    let mut lists: Vec<Vec<u32>> = vec![root_list];
-    for column in columns.iter().skip(1) {
-        lists.push(column[1..].to_vec());
-    }
-    // Each list's slot, and the parent of every tile, in `tiles` order.
-    let mut plan: Vec<(usize, u32)> = Vec::with_capacity(tiles.len());
-    for (_, tile) in &tiles {
-        let endpoint = endpoint_of(*tile);
-        let column = columns
-            .iter()
-            .position(|column| (column[0] & 0xff) == (endpoint & 0xff))
-            .ok_or(ttStatus::TT_ERROR_GRID)?;
-        if endpoint == root {
-            plan.push((0, 0));
-        } else if columns[column][0] == endpoint {
-            // A leader: it starts its column and reports to the root.
-            plan.push((column, root));
-        } else {
-            // A worker: started by its column's leader, reports to it.
-            plan.push((usize::MAX, columns[column][0]));
-        }
-    }
-    if (lists.len() as u64) * u64::from(GROUPS_STRIDE) > u64::from(crate::device::GROUPS_BYTES) {
-        let end = (lists.len() as u64) * u64::from(GROUPS_STRIDE);
-        eprintln!("libskamandros: the {} fan-out lists need {end} bytes, more than the {}-byte list region", lists.len(), crate::device::GROUPS_BYTES);
+    let mark = timing.started();
+    let root = endpoint_of(tiles[0].1);
+    let worker_list: Vec<u32> = tiles
+        .iter()
+        .skip(1)
+        .map(|(_, tile)| endpoint_of(*tile))
+        .collect();
+    timing.add("grid plan", mark);
+    if u64::from(GROUPS_STRIDE) > u64::from(crate::device::GROUPS_BYTES) {
+        eprintln!("libskamandros: the fan-out list needs {} bytes, more than the {}-byte list region", GROUPS_STRIDE, crate::device::GROUPS_BYTES);
         return Err(ttStatus::TT_ERROR_PROGRAM_AREA_SIZE);
     }
     // The tile whose B fans the next launch out from: the grid's first tile,
@@ -1318,17 +1388,19 @@ fn run_begin(
     let fingerprint = module.hash.rotate_left(17) ^ (u64::from(grid[1]) << 32) ^ u64::from(grid[0]);
     let dispatchable =
         interface.len() as u32 <= IFACE_TABLE_BYTES / 4 && args_words as u32 <= DESC_SCRATCH_CAPACITY;
-    // The device-wide ring is one region at the staging base; a module only
-    // needs its argument width to fit the installed slots and the same grid for
-    // the descriptor's worker lists. A module with a collective also needs its
-    // per-tile tables staged, which a cached switch does not do.
+    // The device-wide ring is one region at the staging base; a module needs
+    // its argument width to fit the installed slots, and a module with a
+    // collective needs its per-tile tables staged, which a ring launch does not
+    // do. The grid is *not* part of the test: a tile's descriptor names its own
+    // coordinate and the root, so the same installed ring carries every grid
+    // over tiles that are already configured. A grid that reaches a tile not
+    // yet configured stages that tile once, in the loop below.
     let compatible = |ring: crate::device::Ring| {
-        ring.grid == grid
-            && (args_words as u32) <= ring.args_words
+        (args_words as u32) <= ring.args_words
             && module.mcast_sites == 0
             && module.coords == 0
     };
-    let cached = dispatchable
+    let ring_reuse = dispatchable
         && !dispatch_disabled()
         && device.ring().is_some_and(compatible);
     // Only one full installation's ring/descriptor may exist at a time. A
@@ -1336,8 +1408,8 @@ fn run_begin(
     // the host waits for the slot's done word (tt-metal's host waits for the
     // launch's go signal before it reuses a launch-message slot), so a module
     // that follows another installation is never refused.
-    let ring = if cached {
-        let ring = device.ring().expect("cached requires an installed ring");
+    let ring = if ring_reuse {
+        let ring = device.ring().expect("ring_reuse requires an installed ring");
         if debug_enabled() {
             eprintln!(
                 "[launch] ring cached: dispatcher ({}, {}) base {:#x} depth {} stride {} args_words {} head {}",
@@ -1459,6 +1531,7 @@ fn run_begin(
     // address, then the dense programs. The lists are outside the per-module
     // staging so a cached module switch (a different program size) still finds
     // the descriptor's worker lists where the install put them.
+    let mark = timing.started();
     let groups_at = if dispatchable {
         ring.base + ring_bytes_for(ring.args_words)
     } else {
@@ -1488,13 +1561,16 @@ fn run_begin(
         );
         return Err(status);
     }
-    // A new installation starts its ring at slot 0.
-    if !cached {
+    // A new installation starts its ring at slot 0; a reuse keeps the ring and
+    // its descriptors, and only a tile this grid reaches for the first time is
+    // configured below.
+    if !ring_reuse {
         device.reset_ring();
+        // A replacement ring or a non-dispatchable launch stages a different
+        // descriptor shape, so no tile is known to hold the unified one.
+        device.forget_configured();
     }
-    if cached {
-        return dispatch_launch(device, module, params, grid, dispatcher, record, ring);
-    }
+    timing.add("stage slots", mark);
 
     // The five executor images are written once, on the dispatcher tile, and
     // copied from there to every other tile over the NoC before any worker is
@@ -1512,13 +1588,19 @@ fn run_begin(
     // tile by the host instead.
     let mut launched: Vec<(NocCoord, u32)> = Vec::new();
     for (index, ((x, y), tile)) in tiles.iter().enumerate() {
+        // A tile whose descriptor and launch messages are already the unified,
+        // grid-independent shape takes no host store for this launch. That is
+        // the per-site cost going to zero: the launch is one root message and
+        // the root fans the tile out over the NoC.
+        if ring_reuse && device.is_configured(*tile) {
+            continue;
+        }
+        let mark = timing.started();
         device.select(*tile);
         // The staging cache describes memory the host is the only writer of,
         // but the dispatcher and the movers write their own words: a fresh
         // installation forgets this tile's cache first.
-        if !cached {
-            device.forget_staged(0, u64::MAX);
-        }
+        device.forget_staged(0, u64::MAX);
         // This core's logical coordinate, host-written like tt-metal's
         // `core_info`: `%x = grid.x` and `%y = grid.y` read it.
         device.stage_words(u64::from(crate::mir::CORE_INFO), &[*x, *y])?;
@@ -1528,6 +1610,7 @@ fn run_begin(
         // starts, so it lands before the executor is released.
         let mask = device.dram_mask();
         device.stage_words(tt_isa::arch::blackhole::dm::USABLE, &[mask])?;
+        timing.add("tile core config", mark);
         // The two words a booting B reads before the host can stage anything
         // else: its launch generation and the descriptor's `RING_BASE`. L1 still
         // holds the previous process's words, and a stale non-zero generation is
@@ -1537,16 +1620,25 @@ fn run_begin(
         // after `RUNNING`); the real descriptor is staged below, with the ring's
         // own words written first.
         let boot_mb = mailbox::launch::Mailbox::b();
+        let mark = timing.started();
         device.write32(boot_mb.generation(), 0)?;
         device.write32(descriptor_at(DESC_RING_BASE), 0)?;
+        timing.add("tile boot clears", mark);
         // Both stores are posted, and B is released by `start_executors` below:
         // the barrier is what makes the clear the word B reads, not a store still
         // on its way to the tile.
+        let mark = timing.started();
         device.l1_barrier()?;
+        timing.add("tile boot barrier", mark);
+        let mark = timing.started();
         if compute {
             device.release_tensix_backend()?;
         }
+        timing.add("tile backend release", mark);
+        let mark = timing.started();
         device.start_executors()?;
+        timing.add("tile start executors", mark);
+        let mark = timing.started();
         let [args, writer_args] = args_for(device, module, params, grid, *tile)?.map(|(_, v)| v);
         // The two arrays of this launch's slot: the device-wide ring when the
         // module is dispatchable, otherwise the host-started block's arrays.
@@ -1563,6 +1655,7 @@ fn run_begin(
         device.stage_words(u64::from(writer_at), &writer_args)?;
         let iface = device.read32(u64::from(reader_at) + 8)?;
         device.note_iface(iface);
+        timing.add("tile args", mark);
         // The ring's own words before the descriptor that turns the ring on.
         // Nothing is zeroed: a slot's generation word is only read once the
         // host publishes that slot (B's read pointer reaches it only after the
@@ -1572,25 +1665,34 @@ fn run_begin(
         // dispatcher's ring still holds (`seed_generation` below), so a stale
         // done word can never satisfy the await that follows. Only slot 0's
         // record tag is staged here, before `RING_BASE` makes the ring visible.
+        let mark = timing.started();
         if dispatchable {
             device.stage_words(
                 u64::from(ring_tag_hi_at(ring, 0)),
                 &[record.endpoint, record.offset as u32],
             )?;
-            // The descriptor below turns the ring on. A host store is posted, so
-            // without this barrier B could see `RING_BASE` while the tag is
-            // still in flight.
-            device.l1_barrier()?;
+            // The descriptor below turns the ring on, and the tag is ordered
+            // before it by the fence before `RING_BASE` below: no host poll is
+            // needed for B to see the tag first.
         }
+        timing.add("tile tag", mark);
         // The descriptor: the tiles this one fans out to, the width of the
         // argument blocks, the setup program, and the address of the pristine
         // CB interface table. It lives in B's dump block, which its executor
         // never writes (`firmware/src/dispatch.rs` has the same field numbers).
-        let (list_slot, parent) = plan[index];
-        let list = if list_slot == usize::MAX {
-            None
+        let mark = timing.started();
+        // The root is the grid's first tile and fans out to every worker; every
+        // other tile fans out to nobody and reports to the root. That shape is
+        // the same for every grid, which is what lets a tile stay configured.
+        let (list_slot, parent) = if index == 0 {
+            (0usize, 0u32)
         } else {
-            Some(&lists[list_slot])
+            (usize::MAX, root)
+        };
+        let list = if index == 0 {
+            Some(&worker_list)
+        } else {
+            None
         };
         let setup = if compute && !module.setup.is_empty() {
             (slots[SLOT_SETUP as usize], module.setup.len() as u32)
@@ -1640,6 +1742,7 @@ fn run_begin(
         desc[DESC_RESIDENT_HI as usize] = 0;
         desc[DESC_RESIDENT_LO as usize] = 0;
         device.stage_words(descriptor_at(0), &desc)?;
+        timing.add("tile descriptor", mark);
         // The ring is enabled by its own store, after the block and the ring's
         // own words are committed. B's idle loop reads `RING_BASE` and only then
         // `RING_DEPTH`/`RING_STRIDE`, and a 96-byte block write may be observed
@@ -1647,12 +1750,17 @@ fn run_begin(
         // previous process's, which would make B scan words that are not slots.
         // One 4-byte store turns the ring on, and everything it turns on is this
         // installation's.
+        let mark = timing.started();
         if dispatchable {
-            device.l1_barrier()?;
+            // `RING_BASE` turns the ring on. One read of the descriptor word it
+            // overwrites is the fence for the block and the slot tag staged
+            // above, so B cannot see `RING_BASE` while they are in flight.
+            device.l1_fence()?;
             device.write32(descriptor_at(DESC_RING_BASE), ring.base)?;
             // The staged-word cache still says word 11 is the block's zero.
             device.forget_staged(descriptor_at(DESC_RING_BASE), 4);
         }
+        timing.add("tile descriptor publish", mark);
         // The semaphore setup is loaded from the module's DRAM record with the
         // other programs; the descriptor names its slot, and B runs it on T0
         // before it starts the roles, as BRISC initialises the semaphores
@@ -1662,6 +1770,7 @@ fn run_begin(
         // launch's pacing back (skipping it measured a kernel ~20% slower, as
         // well as relying on an end state no code guarantees).
 
+        let mark = timing.started();
         // The pristine interface table is not staged either: it is part of the
         // module's DRAM record, and the dispatcher writes it beside the
         // programs (`firmware/src/dispatch.rs`, `load_module`).
@@ -1702,7 +1811,9 @@ fn run_begin(
                 list,
             )?;
         }
+        timing.add("tile tables+list", mark);
 
+        let mark = timing.started();
         // Name every program of the launch. The words themselves come from the
         // module's DRAM record (`firmware/src/dispatch.rs`, `load_module`); the
         // host writes only where they go and what they read. B is dispatched
@@ -1750,15 +1861,49 @@ fn run_begin(
         };
         device.prepare(mb, text, words, reader_at)?;
         device.stage_words(mb.enables(), &[enables])?;
+        timing.add("tile prepares+enables", mark);
         if !dispatchable {
             // Every program and launch word of this tile is staged; the
             // generation below is the store that lets a core read them, so the
             // tile is made to show them first (`l1_membar`, as before the setup
             // run).
+            let mark = timing.started();
             device.l1_barrier()?;
             let generation = device.start(mb)?;
             launched.push((*tile, generation));
+            timing.add("tile host start", mark);
         }
+        if dispatchable {
+            device.note_configured(*tile);
+        }
+    }
+    timing.lap("install loop overhead");
+    // A reused ring needs no grid start at all: the root is already installed,
+    // and this launch only names the grid's workers and count before the ring
+    // slot carries it. Both stores are on the root, so the host cost is one
+    // site's, not one per site, and the fan-out writes every worker's arguments
+    // and generation over the NoC.
+    if ring_reuse {
+        if worker_list.len() as u64 * 4 > u64::from(GROUPS_STRIDE) {
+            eprintln!(
+                "libskamandros: the {} workers of grid {}x{} need {} bytes of list, more than the {GROUPS_STRIDE}-byte list region",
+                worker_list.len(),
+                grid[0],
+                grid[1],
+                worker_list.len() * 4,
+            );
+            return Err(ttStatus::TT_ERROR_PROGRAM_AREA_SIZE);
+        }
+        device.select(dispatcher);
+        let mark = timing.started();
+        device.stage_words(u64::from(groups_at), &worker_list)?;
+        device.stage_words(
+            descriptor_at(DESC_WORKERS),
+            &[groups_at, worker_list.len() as u32],
+        )?;
+        timing.add("root list", mark);
+        timing.finish("grid prepare");
+        return dispatch_launch(device, module, params, grid, dispatcher, record, ring);
     }
     // Every tile is staged: start the grid from the root, or from every tile
     // when the module does not fit the dispatcher's descriptor, then join it.
@@ -1768,17 +1913,17 @@ fn run_begin(
         device.select(dispatcher);
         if debug_enabled() {
             eprintln!(
-                "libskamandros: staging launch from root ({}, {}): {} lists, dispatchable {}",
+                "libskamandros: staging launch from root ({}, {}): {} workers, dispatchable {}",
                 dispatcher.x(),
                 dispatcher.y(),
-                lists.len(),
+                worker_list.len(),
                 dispatchable
             );
         }
         // Every program, argument word and descriptor of every tile is staged;
-        // the generation is the store that lets B read this tile's, so the tile
-        // is made to show them first (`l1_membar`).
-        device.l1_barrier()?;
+        // the generation is the store that lets B read this tile's, and each
+        // tile's own fence before `RING_BASE` ordered its staging. No host poll
+        // stands between the last tile's staging and the root's start.
         pending = if dispatchable {
             // Slot 0 is this installation's launch: its generation word is the
             // signal, and the host hears back through its done word. The write
@@ -1807,9 +1952,10 @@ fn run_begin(
                 );
             }
             device.write32(u64::from(ring_generation_at(ring, 0)), generation)?;
-            device.l1_barrier()?;
+            // The generation is the publication: one read of it fences the
+            // slot before the write pointer names it, with no host poll.
+            device.l1_fence()?;
             device.stage_words(descriptor_at(DESC_RING_WPTR), &[1])?;
-            device.l1_barrier()?;
             device.advance_ring(1);
             Pending::slot(dispatcher, ring_done_at(ring, 0), generation)
         } else {
@@ -1834,6 +1980,7 @@ fn run_begin(
             device.ring_head(),
         );
     }
+    timing.finish("install submit");
     Ok(pending)
 }
 
@@ -1868,6 +2015,7 @@ fn dispatch_launch(
         );
     }
     let [args, writer_args] = args_for(device, module, params, grid, dispatcher)?.map(|(_, v)| v);
+    let mut timing = LaunchTiming::new(grid[0] * grid[1]);
     let writer = writer_offset(module.args_words);
     let depth = ring.depth;
     let mb = mailbox::launch::Mailbox::b();
@@ -1917,6 +2065,7 @@ fn dispatch_launch(
             return Err(status);
         }
     }
+    timing.lap("reuse check");
     let slot_at = ring_slot_at(ring, slot);
     device.stage_words(u64::from(slot_at), &args)?;
     device.stage_words(u64::from(slot_at + writer), &writer_args)?;
@@ -1925,23 +2074,28 @@ fn dispatch_launch(
         u64::from(ring_tag_hi_at(ring, slot)),
         &[record.endpoint, record.offset as u32],
     )?;
+    timing.lap("stage args+tag");
     let generation = device.next_generation();
-    // The generation store is the one that lets B read the slot: every other
-    // word is visible before it (`l1_membar`). The write pointer is published
-    // after it, and B consumes only the slot the pointer names, so a
-    // generation whose store is still in flight is waited for, not skipped.
-    device.l1_barrier()?;
+    // The arguments and tag are published by the generation, and the generation
+    // by the write pointer. One read after the generation is the fence: a host
+    // read cannot pass the earlier posted stores to this tile, so when it
+    // returns the arguments and tag are in L1. Only then is the write pointer
+    // written, so B cannot consume a slot whose arguments are still in flight.
     device.write32(u64::from(generation_at), generation)?;
-    device.l1_barrier()?;
+    timing.lap("generation");
+    device.l1_fence()?;
+    timing.lap("generation fence");
     let written = device.ring_head() + 1;
     device.stage_words(descriptor_at(DESC_RING_WPTR), &[written])?;
-    device.l1_barrier()?;
+    timing.lap("write pointer");
     device.advance_ring(1);
     // The workers' argument blocks were written by the dispatcher, behind the
     // staging cache's back, so what it claims to have staged is no longer
     // guaranteed to be in L1. The dispatcher's own tile is the exception: its
     // blocks are the ones written here.
     device.forget_staged_except(dispatcher);
+    timing.lap("cache invalidation");
+    timing.finish("cached submit");
     Ok(Pending::slot(dispatcher, done_at, generation))
 }
 
