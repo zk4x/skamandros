@@ -1640,6 +1640,52 @@ via own `.so` + zyx2 prefill gate under
 non-zero, no resets. Card rule (§22) still stands: subagent card runs only
 under the parent's explicit protocol, after `ps`/`fuser` shows the card free.
 
+## 53. Cross-chunk residency: private resident copies (landed, moves l1 partials one refusal down)
+
+**Change.** New `src/residency.rs` (`reside`: `plan` + `apply`), hooked in
+`compile()` after `add_movers`, before `k.sync_cbs()` — hence before
+`plan_cbs`, which runs inside `lower_at`. Two unit tests in-file.
+
+**Rule.** A weight-derived page one trip publishes and several chunk
+consumers read cannot share one circular buffer: one push against N pops
+runs the counters negative, and the balance rightly refuses it. The resident
+form the counters can express is one resident copy per consumer generation:
+each chunk consumer holds its own page for the generation, reloaded
+device-side every generation (the re-store below), never re-staged by the
+host (weights are DRAM parameters; the host stages nothing per chunk).
+Generation = the enclosing loop-trip label stack (bounds compared by id, the
+same convention as the balance's monomials); a buffer qualifies only with
+exactly one constant-offset store and 2+ constant-offset loads of the same
+slot and shape, all in the store's own generation after it, no copies/fills
+touching it. Anything else is left for the later passes and their reasons.
+
+**Measured datum (the move).** The prefill L1-partials body (rebuilt
+`/tmp/l1.ir` from `gemm4_prefill_l1_program`, 160×544×32, 448 lines):
+before, `cb 17 imbalance -1120 pages monomial [10] depth 1`
+(`TT_ERROR_CB_UNBALANCED`: `%bv` published once per K trip, read by all 8
+token groups). After (`SKAM_RESIDENCY=1`: `buffer 17 slot 0 serves 8 chunk
+reads in one generation: 7 private copies`), the program passes `sync_cbs`,
+`lock_dst`, `verify`, the lowering, `fuse_bodies`, `licm` and `alloc`, and
+refuses one pass later in `reg_sync` with a NEW, narrower reason:
+`a Wrap take runs 1 time(s) at 1693 and its post runs 160 time(s) at 6388`
+(`Pack→Math Wrap`, same `Dst(0)` section: the 32 zeroing `Sfpstore`s before
+the K loop against the last `PackRows` 160 trips in). The inner K level's
+own 160/160 seam exists and paces every trip; the open question is whether
+the outer edge (next-trip zeroing vs last drain) is subsumed by it or needs
+its own count — a `reg_sync` rule question, handed over with this datum, not
+decided here. No `sync_cbs` file was touched.
+
+**Gates.** `AGENT=1 cargo test --release --lib`: **149 passed, 0 failed,
+3 ignored** (147 + the 2 new residency tests). `.so` rebuilt from this tree
+(`target/release/libskamandros.so`, sha256 prefix `c69a7855bd0a4b72`).
+
+**Card.** No launch: the shape refuses at compile, so there is nothing to
+launch. Owed when the shape compiles: the zyx2 gate
+(`the_accumulator_routes_compile_at_ffn_gate` + `on_the_card`) against this
+`.so`; not run because zyx2 has no `target/` dir and a from-scratch build
+does not fit this window. The in-crate proof is the same code path the gate
+calls (`Kernel::parse` → `compile()`).
+
 ## 52. The `k mod D` ring-wrap rule (`1cf42e9d8`; 544 exact on card, 1024 warm launch hung, board reset)
 
 **Rule.** `sync_cbs::fold_ring_wraps` (a `Kernel` method, in the driver between
