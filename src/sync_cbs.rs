@@ -28,7 +28,7 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
-use crate::ir::{Kernel, Op, OpId};
+use crate::ir::{BOp, Kernel, Op, OpId};
 use crate::status::ttStatus;
 
 /// One read of a page, as the scan sees it.
@@ -54,6 +54,37 @@ struct Run {
     level: Vec<OpId>,
     /// The stack of the run's first write, which is where its walk starts.
     first_stack: Vec<OpId>,
+}
+
+/// A cb the rolling rule owns: a ring of `d` entries of `r` pages, filled
+/// once with a `d - 1`-entry prologue and then rotated one entry per entry
+/// step. The block machinery cannot see it (its steady-state indices wrap, so
+/// they name no extent), so it carries its own hand-offs and its own balance
+/// argument instead.
+struct Ring {
+    /// Pages per entry: one channel run.
+    r: u32,
+    /// The prologue's pages: `(d - 1) * r`. The balance skips exactly the
+    /// pushes that publish them (see `check_cbs_balanced`).
+    prologue: u32,
+}
+
+/// A traced ring slot index: `((ind + shift) mod d) * r + within`, where
+/// `ind` is the entry loop's induction and the `lanes` are the within-entry
+/// loops peeled off around it.
+struct RingSlot {
+    /// The induction loop itself.
+    ind: OpId,
+    /// The bound's folded value, when it folds.
+    bound: Option<i32>,
+    /// The ring length the index wraps modulo.
+    modulus: i32,
+    /// The lead: `d - 1` ahead on the producer, `0` on the consumer.
+    shift: i32,
+    /// The constant offset inside the entry.
+    within: i64,
+    /// The within-entry induction loops peeled off the index.
+    lanes: Vec<OpId>,
 }
 
 /// The whole state of one `sync_cbs` run. Each phase below fills its own
@@ -91,6 +122,8 @@ struct Placement {
     producer_paths: BTreeMap<OpId, Vec<Vec<Option<i32>>>>,
     /// Pages handed off together: the cb's block.
     block: BTreeMap<OpId, u32>,
+    /// A cb the ring cbs `fold_ring_wraps` owns, with their entry size and prologue.
+    rings: BTreeMap<OpId, Ring>,
     /// The producing run per block-fill, in program order.
     runs: BTreeMap<OpId, Vec<Run>>,
     /// The scope that publishes each run, per cb.
@@ -415,6 +448,537 @@ impl Kernel {
             }
         }
         Ok(())
+    }
+
+    /// The `k mod D` ring-wrap rule.
+    ///
+    /// A ring cb holds `d` entries of `r` pages (`len = d * r`). The program
+    /// fills entries `0..d - 1` once (the prologue, constant indices), then
+    /// each entry step issues the entry `d - 1` ahead as one channel run of
+    /// `r` pages and consumes the entry the window just freed:
+    /// producer slot `(k + d - 1) mod d` against consumer slot `k mod d`.
+    /// The wrapped producer index is the consumed entry revisited, not a new
+    /// page, so the steady-state writes name no extent and the block machinery
+    /// would count them as zero (`cb 22 writes 0/8`).
+    ///
+    /// What this claims, and what keeps two live entries from overlapping:
+    ///
+    /// - the prologue covers exactly pages `0..(d-1)*r`, each once;
+    /// - every entry step publishes exactly `r` pages and consumes exactly
+    ///   `r` pages, so each trip is net zero and the only residency is the
+    ///   prologue, which fits because `(d-1)*r < d*r = len`;
+    /// - the producer entry leads the consumer entry by exactly `d - 1`
+    ///   modulo `d` (the same induction, the same modulus, `(cp - cc) mod d
+    ///   == d - 1`), so a step overwrites an entry only after the trip that
+    ///   consumed it. Any other distance — including producer and consumer on
+    ///   the same slot — is refused loudly here, not miscounted.
+    ///
+    /// The hand-offs are per access (one reserve/push per write, one wait/pop
+    /// per read, sized by the pages the access moves), and the balance proves
+    /// the steady state cancels exactly once the prologue pushes are set
+    /// aside (their residency is the capacity check above, not a leak: every
+    /// overwrite follows a consume by the distance rule).
+    fn fold_ring_wraps(&mut self, p: &mut Placement) -> Result<(), ttStatus> {
+        let cbs: Vec<(OpId, u32, u32)> = p
+            .block
+            .iter()
+            .map(|(cb, block)| {
+                let len = match *self.at(*cb) {
+                    Op::Cb { len, .. } => len,
+                    _ => 0,
+                };
+                (*cb, *block, len)
+            })
+            .collect();
+        for (cb, stated, len) in cbs {
+            let Some(ring) = self.ring_shape(cb, stated, len, &p.write_info)? else {
+                continue;
+            };
+            let (r, prologue_pages) = (ring.r, ring.prologue);
+            let d = len / r;
+            // The steady writes' own stack; the entry loop is its innermost
+            // loop. The producer induction below must be that loop itself.
+            let steady_stack = p
+                .write_info
+                .iter()
+                .filter(|(_, (wcb, _, page, _))| *wcb == cb && page.is_none())
+                .map(|(_, (_, stack, _, _))| stack.clone())
+                .next()
+                .ok_or(ttStatus::TT_INTERNAL_BUG)?;
+            let entry_loop = *steady_stack.last().ok_or(ttStatus::TT_INTERNAL_BUG)?;
+            if !matches!(*self.at(entry_loop), Op::Loop { .. }) {
+                continue;
+            }
+            // Bound keys compare structurally across the mover's per-segment
+            // rebuilds; two loops with the same key count the same trips.
+            let mut bounds = Bounds::default();
+            let mut steady_keys: Vec<u32> = Vec::new();
+            for loop_op in &steady_stack {
+                steady_keys.push(bounds.key(self, match *self.at(*loop_op) {
+                    Op::Loop { bound, .. } => bound,
+                    _ => return Err(ttStatus::TT_INTERNAL_BUG),
+                })?);
+            }
+            // The producer and consumer slot formulas, traced off their index
+            // expressions. Both must be `(ind + c) mod d` on the same trip
+            // count; anything else is not a wrap.
+            let mut producer: Option<(u32, Option<i32>, i32)> = None;
+            let mut traced = true;
+            let mut within: BTreeSet<u32> = BTreeSet::new();
+            for (at, (wcb, _, page, _)) in &p.write_info {
+                if *wcb != cb || page.is_some() {
+                    continue;
+                }
+                let dst = match *self.at(*at) {
+                    Op::Copy { dst_offset, .. } => dst_offset,
+                    Op::Store { offset, .. } => offset,
+                    _ => {
+                        traced = false;
+                        break;
+                    }
+                };
+                let Some(slot) = self.trace_ring_slot(dst, r) else {
+                    // Not a wrapped slot: not a ring, leave it to the old rules.
+                    traced = false;
+                    break;
+                };
+                if slot.modulus != d as i32 || slot.ind != entry_loop || !slot.lanes.is_empty()
+                {
+                    eprintln!(
+                        "libskamandros: sync_cbs: cb {cb} ring producer slot at {at} is not one entry step"
+                    );
+                    return Err(ttStatus::TT_ERROR_CB_BLOCK);
+                }
+                if slot.within < 0 || slot.within >= i64::from(r) {
+                    eprintln!(
+                        "libskamandros: sync_cbs: cb {cb} ring producer is outside its entry at {at}"
+                    );
+                    return Err(ttStatus::TT_ERROR_CB_BLOCK);
+                }
+                within.insert(slot.within as u32);
+                let entry = bounds.key(self, match *self.at(slot.ind) {
+                    Op::Loop { bound, .. } => bound,
+                    _ => return Err(ttStatus::TT_INTERNAL_BUG),
+                })?;
+                let key = (entry, slot.bound, slot.shift);
+                match &producer {
+                    Some(seen) if *seen != key => {
+                        eprintln!(
+                            "libskamandros: sync_cbs: cb {cb} ring producer moves between slots at {at}"
+                        );
+                        return Err(ttStatus::TT_ERROR_CB_BLOCK);
+                    }
+                    _ => producer = Some(key),
+                }
+            }
+            if !traced {
+                continue;
+            }
+            let Some((producer_entry, producer_bound, cp)) = producer else {
+                continue;
+            };
+            if producer_entry != steady_keys[steady_keys.len() - 1] {
+                eprintln!(
+                    "libskamandros: sync_cbs: cb {cb} ring producer does not count the entry loop"
+                );
+                return Err(ttStatus::TT_ERROR_CB_BLOCK);
+            }
+            if within.len() != r as usize || within.iter().copied().ne(0..r) {
+                eprintln!(
+                    "libskamandros: sync_cbs: cb {cb} ring producer does not cover one entry"
+                );
+                return Err(ttStatus::TT_ERROR_CB_BLOCK);
+            }
+            let mut consumer: Option<(u32, Option<i32>, i32)> = None;
+            let mut coverage: u64 = 0;
+            for read in &p.consumers {
+                if read.cb != cb {
+                    continue;
+                }
+                let Some(offset) = (match *self.at(read.at) {
+                    Op::Load { offset, .. } => Some(offset),
+                    Op::Copy { src_offset, .. } => Some(src_offset),
+                    _ => None,
+                }) else {
+                    continue;
+                };
+                let Some(slot) = self.trace_ring_slot(offset, r) else {
+                    continue;
+                };
+                if slot.modulus != d as i32 {
+                    continue;
+                }
+                // The read sits at or below the entry loop, on the same trip
+                // counts (bound keys, not op ids: the movers rebuild every
+                // loop per segment). The loops below the entry loop all fold,
+                // and their trips multiply into the entry's pages.
+                if read.stack.len() < steady_stack.len() {
+                    eprintln!(
+                        "libskamandros: sync_cbs: cb {cb} ring read at {} is outside the entry loop",
+                        read.at
+                    );
+                    return Err(ttStatus::TT_ERROR_CB_BLOCK);
+                }
+                for (i, loop_op) in steady_stack.iter().enumerate() {
+                    let read_key = bounds.key(self, match *self.at(read.stack[i]) {
+                        Op::Loop { bound, .. } => bound,
+                        _ => return Err(ttStatus::TT_INTERNAL_BUG),
+                    })?;
+                    if read_key != steady_keys[i] {
+                        eprintln!(
+                            "libskamandros: sync_cbs: cb {cb} ring read at {} is outside the entry loop",
+                            read.at
+                        );
+                        return Err(ttStatus::TT_ERROR_CB_BLOCK);
+                    }
+                }
+                if slot.ind != read.stack[steady_stack.len() - 1] {
+                    eprintln!(
+                        "libskamandros: sync_cbs: cb {cb} ring consumer at {} does not count the entry loop",
+                        read.at
+                    );
+                    return Err(ttStatus::TT_ERROR_CB_BLOCK);
+                }
+                let mut trips: u64 = 1;
+                for loop_op in &read.stack[steady_stack.len()..] {
+                    if !slot.lanes.contains(loop_op) {
+                        eprintln!(
+                            "libskamandros: sync_cbs: cb {cb} ring read at {} walks outside its slot",
+                            read.at
+                        );
+                        return Err(ttStatus::TT_ERROR_CB_BLOCK);
+                    }
+                    let Some(bound) = self.const_i32(match *self.at(*loop_op) {
+                        Op::Loop { bound, .. } => bound,
+                        _ => return Err(ttStatus::TT_INTERNAL_BUG),
+                    }) else {
+                        eprintln!(
+                            "libskamandros: sync_cbs: cb {cb} ring read at {} walks an unbounded loop",
+                            read.at
+                        );
+                        return Err(ttStatus::TT_ERROR_CB_BLOCK);
+                    };
+                    if bound <= 0 {
+                        eprintln!(
+                            "libskamandros: sync_cbs: cb {cb} ring read at {} walks a non-positive loop",
+                            read.at
+                        );
+                        return Err(ttStatus::TT_ERROR_CB_BLOCK);
+                    }
+                    trips = trips
+                        .checked_mul(bound as u64)
+                        .ok_or(ttStatus::TT_ERROR_PARAM_OFFSET_OVERFLOW)?;
+                }
+                for lane in &slot.lanes {
+                    if !read.stack[steady_stack.len()..].contains(lane) {
+                        eprintln!(
+                            "libskamandros: sync_cbs: cb {cb} ring slot at {} names a loop outside its stack",
+                            read.at
+                        );
+                        return Err(ttStatus::TT_ERROR_CB_BLOCK);
+                    }
+                    if *lane == entry_loop {
+                        eprintln!(
+                            "libskamandros: sync_cbs: cb {cb} ring consumer walks its own entry loop in the slot at {}",
+                            read.at
+                        );
+                        return Err(ttStatus::TT_ERROR_CB_BLOCK);
+                    }
+                }
+                if slot.within < 0 || slot.within >= i64::from(r) {
+                    eprintln!(
+                        "libskamandros: sync_cbs: cb {cb} ring consumer is outside its entry at {}",
+                        read.at
+                    );
+                    return Err(ttStatus::TT_ERROR_CB_BLOCK);
+                }
+                coverage = coverage
+                    .checked_add(
+                        u64::from(access_pages(self, read.at)?)
+                            .checked_mul(trips)
+                            .ok_or(ttStatus::TT_ERROR_PARAM_OFFSET_OVERFLOW)?,
+                    )
+                    .ok_or(ttStatus::TT_ERROR_PARAM_OFFSET_OVERFLOW)?;
+                let entry = bounds.key(self, match *self.at(slot.ind) {
+                    Op::Loop { bound, .. } => bound,
+                    _ => return Err(ttStatus::TT_INTERNAL_BUG),
+                })?;
+                let key = (entry, slot.bound, slot.shift);
+                match &consumer {
+                    Some(seen) if *seen != key => {
+                        eprintln!(
+                            "libskamandros: sync_cbs: cb {cb} ring consumer moves between slots at {}",
+                            read.at
+                        );
+                        return Err(ttStatus::TT_ERROR_CB_BLOCK);
+                    }
+                    _ => consumer = Some(key),
+                }
+            }
+            let Some((consumer_entry, consumer_bound, cc)) = consumer else {
+                // No wrapped read: not a ring, leave it to the old rules.
+                continue;
+            };
+            if coverage != u64::from(r) {
+                eprintln!(
+                    "libskamandros: sync_cbs: cb {cb} ring entry step consumes {coverage} pages, not {r}"
+                );
+                return Err(ttStatus::TT_ERROR_CB_BLOCK);
+            }
+            if producer_entry != consumer_entry || producer_bound != consumer_bound {
+                eprintln!(
+                    "libskamandros: sync_cbs: cb {cb} ring producer and consumer count different trips"
+                );
+                return Err(ttStatus::TT_ERROR_CB_BLOCK);
+            }
+            let ahead = (cp - cc).rem_euclid(d as i32);
+            if ahead != d as i32 - 1 {
+                eprintln!(
+                    "libskamandros: sync_cbs: cb {cb} ring producer leads consumer by {ahead} entries, not {}: two live entries overlap",
+                    d as i32 - 1,
+                );
+                return Err(ttStatus::TT_ERROR_CB_BLOCK);
+            }
+            // The ring owns this cb now: drop the block the constant prologue
+            // named (the steady state wraps inside it) and place per-access
+            // hand-offs instead.
+            p.block.remove(&cb);
+            if let Op::Cb {
+                dtype, page, len, ..
+            } = *self.at(cb)
+            {
+                self.ops[cb].op = Op::Cb {
+                    dtype,
+                    page,
+                    len,
+                    block: None,
+                };
+            }
+            p.rings.insert(cb, Ring {
+                r,
+                prologue: prologue_pages,
+            });
+            // The hand-offs. A constant page index is honoured by the
+            // lowering on top of the write pointer (`copy_to`: the index is
+            // the only thing that places the page), so constant writes publish
+            // as one reservation over their consecutive run — per-write
+            // reserve/push pairs would advance the pointer under the index and
+            // count every page twice (the rolling prologue landed on pages
+            // 0,2,4,..,14 of a 12-page ring). The steady state's indices are
+            // dynamic, so the pointer places each page and every write keeps
+            // its own pair.
+            let mut writes: Vec<(OpId, u32, bool)> = Vec::new();
+            for (at, (wcb, _, page, _)) in &p.write_info {
+                if *wcb != cb {
+                    continue;
+                }
+                writes.push((*at, access_pages(self, *at)?, page.is_some()));
+            }
+            writes.sort_by_key(|(at, _, _)| p.position.get(at).copied().unwrap_or(usize::MAX));
+            let mut run: Vec<(OpId, u32)> = Vec::new();
+            let mut flush = |run: &mut Vec<(OpId, u32)>, edits: &mut Vec<(OpId, Op, bool)>| {
+                let total: u32 = run.iter().map(|(_, n)| n).sum();
+                if total == 0 {
+                    return;
+                }
+                let first = run.first().map(|(at, _)| *at).unwrap();
+                let last = run.last().map(|(at, _)| *at).unwrap();
+                edits.push((first, Op::Reserve { cb, n: total }, true));
+                edits.push((last, Op::Push { cb, n: total }, false));
+                run.clear();
+            };
+            for (at, n, constant) in writes {
+                if constant {
+                    run.push((at, n));
+                } else {
+                    flush(&mut run, &mut p.edits);
+                    p.edits.push((at, Op::Reserve { cb, n }, true));
+                    p.edits.push((at, Op::Push { cb, n }, false));
+                }
+            }
+            flush(&mut run, &mut p.edits);
+            for read in &p.consumers {
+                if read.cb != cb {
+                    continue;
+                }
+                let n = access_pages(self, read.at)?;
+                p.edits.push((read.at, Op::Wait { cb, n }, true));
+                let depth = read.stack.len();
+                let pop_at = if read.writer
+                    || !p.last_src.contains_key(&read.at)
+                {
+                    read.at
+                } else {
+                    let (reader, stack) = &p.last_src[&read.at];
+                    match stack.get(depth) {
+                        Some(outer) => {
+                            let Some(&end) = p.end_of.get(outer) else {
+                                eprintln!("libskamandros: sync_cbs: a read's loop has no end");
+                                return Err(ttStatus::TT_INTERNAL_BUG);
+                            };
+                            end
+                        }
+                        None => *reader,
+                    }
+                };
+                p.edits.push((pop_at, Op::Pop { cb, n }, false));
+            }
+        }
+        Ok(())
+    }
+
+    /// Whether a cb is ring-shaped: a stated block the constant prologue
+    /// covers exactly, inside a strictly longer ring with room to rotate.
+    /// Returns the entry size and the prologue pages, or `None` when the old
+    /// rules own the cb.
+    fn ring_shape(
+        &self,
+        cb: OpId,
+        stated: u32,
+        len: u32,
+        write_info: &BTreeMap<OpId, (OpId, Vec<OpId>, Option<u32>, bool)>,
+    ) -> Result<Option<Ring>, ttStatus> {
+        let mut pages = vec![false; stated as usize];
+        let mut steady: Vec<OpId> = Vec::new();
+        let mut steady_stack: Option<Vec<OpId>> = None;
+        let mut moved: u64 = 0;
+        for (at, (wcb, stack, page, _)) in write_info {
+            if *wcb != cb {
+                continue;
+            }
+            if matches!(*self.at(*at), Op::Expand { .. }) {
+                // The fan-out publishes, not the ring: the old rules own it.
+                return Ok(None);
+            }
+            match page {
+                Some(page) => {
+                    let n = u64::from(access_pages(self, *at)?);
+                    for i in *page..page.saturating_add(n as u32) {
+                        if i >= stated {
+                            return Ok(None);
+                        }
+                        pages[i as usize] = true;
+                    }
+                }
+                None => {
+                    match &steady_stack {
+                        Some(seen) if *seen != *stack => return Ok(None),
+                        _ => steady_stack = Some(stack.clone()),
+                    }
+                    steady.push(*at);
+                    moved = moved
+                        .checked_add(u64::from(access_pages(self, *at)?))
+                        .ok_or(ttStatus::TT_ERROR_PARAM_OFFSET_OVERFLOW)?;
+                }
+            }
+        }
+        if steady.is_empty() || !pages.iter().all(|covered| *covered) {
+            return Ok(None);
+        }
+        if len <= stated || stated == 0 {
+            return Ok(None);
+        }
+        let r = len - stated;
+        if len % r != 0 {
+            return Ok(None);
+        }
+        let d = len / r;
+        if d < 2 || stated != (d - 1) * r || moved != u64::from(r) {
+            return Ok(None);
+        }
+        Ok(Some(Ring {
+            r,
+            prologue: stated,
+        }))
+    }
+
+    /// Peel `add`/`sub` of constants and of loop inductions off a slot value.
+    /// Returns the remaining base, the constant folded off, and the induction
+    /// loops peeled (the within-entry lane).
+    fn strip_addends(&self, mut value: OpId) -> (OpId, i64, Vec<OpId>) {
+        let mut folded: i64 = 0;
+        let mut lanes: Vec<OpId> = Vec::new();
+        loop {
+            let Op::Binary { op, a, b } = *self.at(value) else {
+                break;
+            };
+            match op {
+                BOp::Add => {
+                    if let Some(c) = self.const_i32(a) {
+                        folded += i64::from(c);
+                        value = b;
+                    } else if let Some(c) = self.const_i32(b) {
+                        folded += i64::from(c);
+                        value = a;
+                    } else if matches!(*self.at(a), Op::Loop { .. }) {
+                        lanes.push(a);
+                        value = b;
+                    } else if matches!(*self.at(b), Op::Loop { .. }) {
+                        lanes.push(b);
+                        value = a;
+                    } else {
+                        break;
+                    }
+                }
+                BOp::Sub => {
+                    if let Some(c) = self.const_i32(b) {
+                        folded -= i64::from(c);
+                        value = a;
+                    } else {
+                        break;
+                    }
+                }
+                _ => break,
+            }
+        }
+        (value, folded, lanes)
+    }
+
+    /// A ring slot index: `((ind + shift) mod d) * r + within`, where `ind`
+    /// is the entry loop's induction. Returns the induction, its folded
+    /// bound, the modulus, the shift, the within-entry offset and the peeled
+    /// lane loops.
+    fn trace_ring_slot(&self, value: OpId, r: u32) -> Option<RingSlot> {
+        let (base, within, lanes) = self.strip_addends(value);
+        let entry = match *self.at(base) {
+            Op::Binary { op: BOp::Mul, a, b } => {
+                if self.const_i32(a) == Some(r as i32) {
+                    b
+                } else if self.const_i32(b) == Some(r as i32) {
+                    a
+                } else {
+                    return None;
+                }
+            }
+            _ if r == 1 => base,
+            _ => return None,
+        };
+        let Op::Binary { op: BOp::Mod, a, b } = *self.at(entry) else {
+            return None;
+        };
+        let d = self.const_i32(b)?;
+        let (ind, shift, inner) = self.strip_addends(a);
+        if !inner.is_empty() {
+            return None;
+        }
+        if !matches!(*self.at(ind), Op::Loop { .. }) {
+            return None;
+        }
+        let Ok(shift) = i32::try_from(shift) else {
+            return None;
+        };
+        let bound = self.const_i32(match *self.at(ind) {
+            Op::Loop { bound, .. } => bound,
+            _ => return None,
+        });
+        Some(RingSlot {
+            ind,
+            bound,
+            modulus: d,
+            shift,
+            within,
+            lanes,
+        })
     }
 
     /// A block's hand-off lives in the scope that publishes the block, not in
@@ -872,6 +1436,10 @@ impl Kernel {
         // released per read; a page produced *outside* the reading loops is hoisted
         // to the producer's scope and shared by the whole loop.
         for consumer in &p.consumers {
+            // A ring cb carries its own hand-offs, placed by `fold_ring_wraps`.
+            if p.rings.contains_key(&consumer.cb) {
+                continue;
+            }
             let Some(_depths) = p.producer_depths.get(&consumer.cb) else {
                 eprintln!(
                     "libskamandros: cb {} ({:?}) is read at {} and never written",
@@ -1164,6 +1732,10 @@ impl Kernel {
                 continue;
             };
             if p.block.contains_key(&cb) {
+                continue;
+            }
+            // A ring cb carries its own hand-offs, placed by `fold_ring_wraps`.
+            if p.rings.contains_key(&cb) {
                 continue;
             }
             let (stack, page) = match p.write_info.get(at) {
@@ -1571,7 +2143,7 @@ impl Kernel {
         }
         dedup_pushes(self)?;
         check_block_reads(self)?;
-        check_cbs_balanced(self)?;
+        check_cbs_balanced(self, &p.rings)?;
         Ok(())
     }
 
@@ -1582,6 +2154,7 @@ impl Kernel {
     pub fn sync_cbs(&mut self) -> Result<(), ttStatus> {
         let mut p = self.scan_cbs()?;
         self.derive_blocks(&p.write_info, &p.consumers, &mut p.block)?;
+        self.fold_ring_wraps(&mut p)?;
         self.build_runs(
             &p.consumers,
             &p.producer_paths,
@@ -1752,6 +2325,16 @@ fn check_block_reads(k: &Kernel) -> Result<(), ttStatus> {
 /// depth — a producer one page ahead of its consumer is a pipeline, not a leak
 /// — which is the same allowance `verify`'s FIFO makes.
 ///
+/// A ring cb (`rings`, placed by `fold_ring_wraps`) is exempt in exactly one
+/// place: the pushes that publish its prologue. Those pages are the ring's
+/// permanent residency — every entry step publishes `r` pages and consumes
+/// `r` pages, so the steady state cancels exactly and only the prologue is
+/// left, bounded by the ring-shape capacity check (`(d-1)*r < d*r`), not by
+/// the trip counts. The exemption is structural, not positional: a push
+/// counts as a prologue publish only when it sits immediately after a
+/// constant-page write into the same cb, and the skipped total must equal the
+/// prologue exactly.
+///
 /// A page count is a sum of weighted monomials: every hand-off contributes its
 /// pages times the product of the trip counts it can prove (the folded
 /// constant bounds), keyed by the multiset of the bounds it cannot prove (the
@@ -1762,11 +2345,13 @@ fn check_block_reads(k: &Kernel) -> Result<(), ttStatus> {
 /// This is the guarantee, not a diagnostic. It is a compile-time refusal: a
 /// program that gets past it cannot have a role waiting for a page that is
 /// never published.
-fn check_cbs_balanced(k: &Kernel) -> Result<(), ttStatus> {
+fn check_cbs_balanced(k: &Kernel, rings: &BTreeMap<OpId, Ring>) -> Result<(), ttStatus> {
     let mut bounds = Bounds::default();
     let mut labels: Vec<(u32, Option<i32>)> = Vec::new();
     let mut traffic: BTreeMap<OpId, BTreeMap<Vec<u32>, i64>> = BTreeMap::new();
     let mut depth: BTreeMap<OpId, i64> = BTreeMap::new();
+    let mut skipped: BTreeMap<OpId, u64> = BTreeMap::new();
+    let mut prev: Option<OpId> = None;
     for (id, op) in k.ops() {
         match *op {
             Op::Cb { len, .. } => {
@@ -1781,11 +2366,15 @@ fn check_cbs_balanced(k: &Kernel) -> Result<(), ttStatus> {
                 }
             }
             Op::Push { cb, n } => {
-                let (monomial, factor) = weighted(&labels);
-                let pages = i64::from(n)
-                    .checked_mul(factor)
-                    .ok_or(ttStatus::TT_ERROR_PARAM_OFFSET_OVERFLOW)?;
-                *traffic.entry(cb).or_default().entry(monomial).or_default() += pages;
+                if rings.contains_key(&cb) && is_prologue_publish(k, prev, cb) {
+                    *skipped.entry(cb).or_default() += u64::from(n);
+                } else {
+                    let (monomial, factor) = weighted(&labels);
+                    let pages = i64::from(n)
+                        .checked_mul(factor)
+                        .ok_or(ttStatus::TT_ERROR_PARAM_OFFSET_OVERFLOW)?;
+                    *traffic.entry(cb).or_default().entry(monomial).or_default() += pages;
+                }
             }
             Op::Pop { cb, n } => {
                 let (monomial, factor) = weighted(&labels);
@@ -1796,6 +2385,7 @@ fn check_cbs_balanced(k: &Kernel) -> Result<(), ttStatus> {
             }
             _ => {}
         }
+        prev = Some(id);
     }
     for (cb, monomials) in traffic {
         let depth = depth.get(&cb).copied().unwrap_or(0);
@@ -1855,7 +2445,32 @@ fn check_cbs_balanced(k: &Kernel) -> Result<(), ttStatus> {
             }
         }
     }
+    // The ring exemption is exact: the skipped pushes must publish the whole
+    // prologue and nothing else.
+    for (cb, ring) in rings {
+        let got = skipped.get(cb).copied().unwrap_or(0);
+        if got != u64::from(ring.prologue) {
+            return Err(crate::status::internal_bug(
+                "sync_cbs: a ring cb skipped its prologue twice or not at all",
+            ));
+        }
+    }
     Ok(())
+}
+
+/// Whether a push publishes a ring cb's prologue: it sits immediately after a
+/// constant-page write into the same cb. Steady-state writes name no page
+/// (their slot wraps), so position plus constness identifies the prologue
+/// without carrying ids across `dedup_pushes`' rebuild.
+fn is_prologue_publish(k: &Kernel, prev: Option<OpId>, cb: OpId) -> bool {
+    let Some(w) = prev else {
+        return false;
+    };
+    match *k.at(w) {
+        Op::Copy { dst, dst_offset, .. } if dst == cb => k.const_i32(dst_offset).is_some(),
+        Op::Store { buffer, offset, .. } if buffer == cb => k.const_i32(offset).is_some(),
+        _ => false,
+    }
 }
 
 /// A product of trip counts as the multiset of the bounds it multiplies: the
@@ -2463,4 +3078,72 @@ fn trip_counts_balance_by_product_not_scope() {
     assert_eq!(weighted(&[(0, None)]), (vec![0], 1));
     assert_eq!(weighted(&[(0, Some(4)), (1, None)]), (vec![1], 4));
 }
+
+    /// A ring of `d` entries of one page, filled with `d - 1` pages and then
+    /// rotated one entry per trip: producer `(k + d - 1) mod d`, consumer
+    /// `k mod d`. The steady-state indices wrap, so they name no extent; the
+    /// ring rule folds them modulo the ring length instead of counting them
+    /// as new pages (`cb 18 writes 0/8` on the rolling reader before it).
+    /// Helper: the lead is a parameter so the overlap cases spell their own.
+    fn ring_program(lead: &str) -> String {
+        format!(
+            "\
+grid 1,1
+%in = param f32 2048
+%out = param f32 2048
+%bn = buffer f32 32,96
+%bo = buffer f32 32,32
+%n = param i32 0
+%cd = const i32 3
+%cdm1 = const i32 2
+%zero = const i32 0
+%one = const i32 1
+copy 32,32 %bn [0] = %in [0]
+copy 32,32 %bn [1] = %in [0]
+%k = loop %n
+%pe = add %k {lead}
+%pslot = mod %pe %cd
+copy 32,32 %bn [%pslot] = %in [0]
+%rslot = mod %k %cd
+load 32,32 %w = %bn [%rslot]
+%y = neg %w
+store 32,32 %bo [0] = %y
+copy 32,32 %out [0] = %bo [0]
+endloop
+"
+        )
+    }
+
+    #[test]
+    fn a_ring_wrap_of_d_minus_one_ahead_is_accepted() {
+        assert_eq!(
+            balance(&ring_program("%cdm1")),
+            Ok(()),
+            "producer (k + d - 1) mod d against consumer k mod d is one entry revisited"
+        );
+    }
+
+    /// The producer on the consumer's own slot overwrites the live entry: two
+    /// live entries overlap, and the rule refuses instead of green-lighting it.
+    #[test]
+    fn a_ring_wrap_on_the_live_entry_is_refused() {
+        let text = ring_program("%zero");
+        assert_eq!(
+            balance(&text),
+            Err(ttStatus::TT_ERROR_CB_BLOCK),
+            "producer k mod d against consumer k mod d overwrites the live entry"
+        );
+    }
+
+    /// One ahead is still an overlap: the free slot is `d - 1` ahead, and only
+    /// that distance keeps the producer off the consumer's entry.
+    #[test]
+    fn a_ring_wrap_one_ahead_is_refused() {
+        let text = ring_program("%one");
+        assert_eq!(
+            balance(&text),
+            Err(ttStatus::TT_ERROR_CB_BLOCK),
+            "producer (k + 1) mod d against consumer k mod d overlaps within a trip"
+        );
+    }
 }
