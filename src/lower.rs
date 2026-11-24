@@ -565,12 +565,26 @@ fn lower_with(k: &Kernel, data_base: u32, target: Target) -> Result<MachineKerne
     // channel's whole run in one request (tt-metal's `num_contiguous_pages`,
     // `tensor_accessor.h:181-222`, read by `ShardPagesAddressIterator`). The
     // block's cb layout becomes channel-major inside the block, and every
-    // consumer's page index is rewritten to match. Quasar keeps the page walk:
-    // its channel count is not Blackhole's eight.
-    let (rewritten, strips) = if target == Target::Blackhole {
-        strip_blocks(k)?
+    // consumer's page index is rewritten to match.
+    //
+    // The channel count is the open device's, not an architecture constant:
+    // this part has seven enabled channels, a full part eight. The count is
+    // read here, where the layout is realized (host side, during lowering), so
+    // the IR above it never carries a bank count and the layout is the one the
+    // launch's argument table and the mover's page-to-channel step will use.
+    // With no device open there is no count to realize a device layout with,
+    // so the block keeps the general page walk instead of guessing a maximum.
+    // Quasar keeps the page walk too.
+    let banks = if target == Target::Blackhole {
+        u32::try_from(crate::runtime::dram_channels().len())
+            .ok()
+            .filter(|banks| *banks > 0)
     } else {
-        (None, Strips::default())
+        None
+    };
+    let (rewritten, strips) = match banks {
+        Some(banks) => strip_blocks(k, banks)?,
+        None => (None, Strips::default()),
     };
     let k = rewritten.as_ref().unwrap_or(k);
     let strips = &strips;
@@ -6865,6 +6879,7 @@ fn cb_id(cb: Cb) -> Cb {
 /// RISC-V register, then the NoC request itself — one request, or one per lane
 /// when the index names a base per datum.
 /// One cb block the reader can fetch as channel runs instead of page by page.
+#[derive(Clone, Copy)]
 struct StripLayout {
     /// Pages the block moves (`Op::Cb::block`).
     pages: u32,
@@ -6872,6 +6887,10 @@ struct StripLayout {
     /// block whose pages are not a multiple of the banks leaves the remainder
     /// (`pages % banks`) on the first channels, one more page each.
     per_channel: u32,
+    /// The open device's enabled DRAM channels. The layout is realized in the
+    /// lowering, which reads this from the device, so it is the same count the
+    /// launch's argument table names and the mover's page-to-channel step uses.
+    banks: u32,
 }
 
 impl StripLayout {
@@ -6881,14 +6900,14 @@ impl StripLayout {
         if channel >= self.pages {
             0
         } else {
-            self.per_channel + u32::from(channel < self.pages % STRIP_BANKS)
+            self.per_channel + u32::from(channel < self.pages % self.banks)
         }
     }
 
     /// The cb slot the block's first page on `channel` lands on: every earlier
     /// channel's pages, in channel order.
     fn base(&self, channel: u32) -> u32 {
-        channel * self.per_channel + channel.min(self.pages % STRIP_BANKS)
+        channel * self.per_channel + channel.min(self.pages % self.banks)
     }
 }
 
@@ -6912,12 +6931,6 @@ struct Strip {
     layout: StripLayout,
 }
 
-/// The channels a Blackhole has. Every chip this compiler launches on exposes
-/// all eight: [`crate::device::Dram::from_telemetry`] refuses a harvested part
-/// rather than renumbering it, and ttsim is `Dram::FULL`. A chip with fewer is
-/// outside the layout this pass writes.
-const STRIP_BANKS: u32 = crate::mover::MAX_BANKS as u32;
-
 /// Is every page of `pages` written by a reader `copy` naming `cb`, with the
 /// pages' tensor indices consecutive from page 0's? Only then is a channel's
 /// pages one contiguous DRAM run.
@@ -6926,7 +6939,7 @@ const STRIP_BANKS: u32 = crate::mover::MAX_BANKS as u32;
 /// page, a page written twice or missing, a source index that is not the last
 /// page plus one, or a consumer whose page is not a constant inside the block
 /// all leave the block to the page-by-page path.
-fn strip_run(k: &Kernel, cb: OpId, pages: u32) -> Option<Strip> {
+fn strip_run(k: &Kernel, cb: OpId, pages: u32, banks: u32) -> Option<Strip> {
     let mut writes: BTreeMap<u32, (OpId, OpId)> = BTreeMap::new();
     let mut src: Option<OpId> = None;
     for (at, op) in k.ops() {
@@ -7016,7 +7029,8 @@ fn strip_run(k: &Kernel, cb: OpId, pages: u32) -> Option<Strip> {
         first,
         layout: StripLayout {
             pages,
-            per_channel: pages / STRIP_BANKS,
+            per_channel: pages / banks,
+            banks,
         },
     })
 }
@@ -7024,10 +7038,10 @@ fn strip_run(k: &Kernel, cb: OpId, pages: u32) -> Option<Strip> {
 /// The cb page a tensor page of a stripped block lands on: the block is laid
 /// out channel-major, each channel's pages contiguous from its first slot and
 /// in block order. The mapping is relative to the block, so it does not depend
-/// on the block's first tensor page (any eight consecutive pages cover every
+/// on the block's first tensor page (any `banks` consecutive pages cover every
 /// channel once).
 fn strip_slot(layout: &StripLayout, page: u32) -> u32 {
-    layout.base(page % STRIP_BANKS) + page / STRIP_BANKS
+    layout.base(page % layout.banks) + page / layout.banks
 }
 
 /// A tensor parameter's page count, from the element count the program declares
@@ -7217,7 +7231,7 @@ pub(crate) fn check_param_pages(k: &Kernel) -> Result<(), ttStatus> {
 /// index to the channel-major slot. The rewritten constants are new ops before
 /// the access; the program's own offset expressions (the `add %prev %one`
 /// chain) are left to the reader head.
-fn strip_blocks(k: &Kernel) -> Result<(Option<Kernel>, Strips), ttStatus> {
+fn strip_blocks(k: &Kernel, banks: u32) -> Result<(Option<Kernel>, Strips), ttStatus> {
     let mut strips = Strips::default();
     let mut detected: Vec<Strip> = Vec::new();
     for (cb, op) in k.ops() {
@@ -7237,7 +7251,7 @@ fn strip_blocks(k: &Kernel) -> Result<(Option<Kernel>, Strips), ttStatus> {
         if pages < 2 {
             continue;
         }
-        let Some(strip) = strip_run(k, cb, pages) else {
+        let Some(strip) = strip_run(k, cb, pages, banks) else {
             continue;
         };
         // A run that would read past its tensor is refused, not wrapped into
@@ -7269,10 +7283,7 @@ fn strip_blocks(k: &Kernel) -> Result<(Option<Kernel>, Strips), ttStatus> {
     for strip in &detected {
         strips.layouts.insert(
             strip.cb,
-            StripLayout {
-                pages: strip.layout.pages,
-                per_channel: strip.layout.per_channel,
-            },
+            strip.layout,
         );
         strips.heads.insert(
             strip.head,
@@ -7281,10 +7292,7 @@ fn strip_blocks(k: &Kernel) -> Result<(Option<Kernel>, Strips), ttStatus> {
                 src: strip.src,
                 head: strip.head,
                 first: strip.first,
-                layout: StripLayout {
-                    pages: strip.layout.pages,
-                    per_channel: strip.layout.per_channel,
-                },
+                layout: strip.layout,
             },
         );
         for (at, op) in k.ops() {
@@ -7802,7 +7810,7 @@ fn strip_to(
     // is split at whole pages: tt-metal's `async_write_multicast` splits its
     // block the same way (`noc_async_write_multicast_impl`).
     let max_pages = (tt_isa::arch::blackhole::noc::niu::MAX_REQUEST_BYTES / page_bytes).max(1);
-    for channel in 0..STRIP_BANKS {
+    for channel in 0..strip.layout.banks {
         // A block of fewer pages than channels leaves some channels with no
         // page: there is no request to issue for them.
         let on_channel = strip.layout.pages_on(channel);
@@ -7817,7 +7825,7 @@ fn strip_to(
             let step = pool.take()?;
             ops.push(MirOp::Li {
                 reg: step,
-                value: channel + at * STRIP_BANKS,
+                value: channel + at * strip.layout.banks,
             });
             ops.push(MirOp::IArith {
                 op: IOp::Add,
@@ -10617,4 +10625,50 @@ fn widen_tile(
             dst_cr: false,
         },
     );
+}
+
+/// The stripped block's channel-major layout is a permutation of its pages for
+/// every channel count, not just the full part's eight. A count of five is
+/// neither this card's seven nor the architecture's maximum, so a bank count
+/// baked back into the composition fails here.
+#[test]
+fn a_strip_layout_is_a_permutation_for_any_channel_count() {
+    for banks in [1u32, 2, 3, 5, 7, 8, 9] {
+        for pages in [2u32, 4, 8, 9, 16, 23] {
+            let layout = StripLayout {
+                pages,
+                per_channel: pages / banks,
+                banks,
+            };
+            let mut seen = vec![false; pages as usize];
+            for page in 0..pages {
+                let channel = page % banks;
+                let stripe = page / banks;
+                let slot = strip_slot(&layout, page);
+                assert_eq!(
+                    slot,
+                    layout.base(channel) + stripe,
+                    "{pages} pages over {banks} channels: page {page} slot"
+                );
+                assert!(slot < pages, "{pages}/{banks}: page {page} slot {slot}");
+                assert!(
+                    !seen[slot as usize],
+                    "{pages} pages over {banks} channels: slot {slot} named twice"
+                );
+                seen[slot as usize] = true;
+                assert!(
+                    stripe < layout.pages_on(channel),
+                    "{pages}/{banks}: page {page} past channel {channel}'s pages"
+                );
+            }
+            let mut next = 0;
+            let mut total = 0;
+            for channel in 0..banks {
+                assert_eq!(layout.base(channel), next, "{pages}/{banks}: base");
+                next += layout.pages_on(channel);
+                total += layout.pages_on(channel);
+            }
+            assert_eq!(total, pages, "{pages} pages over {banks} channels");
+        }
+    }
 }

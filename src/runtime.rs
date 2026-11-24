@@ -2178,3 +2178,12 @@ fn with_device<T>(f: impl FnOnce(&mut Device) -> Result<T, ttStatus>) -> Result<
     let device = device.as_mut().ok_or(ttStatus::TT_ERROR_NO_DEVICE)?;
     f(device)
 }
+
+/// The open device's enabled DRAM channel indices, in logical order.
+///
+/// Empty when no device is open: a caller that needs the count to realise a
+/// device layout has no count to use yet, and must not substitute an
+/// architecture maximum.
+pub fn dram_channels() -> Vec<u8> {
+    with_device(|d| Ok(d.dram_channels())).unwrap_or_default()
+}

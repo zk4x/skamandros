@@ -12670,6 +12670,66 @@ grid 1,1
     }
 }
 
+/// A block larger than the channel count reads the same page values as a
+/// one-page block.
+///
+/// On a seven-channel part the disagreeing size is the first block that puts
+/// more than one page on a channel: at 1, 2, 4 and 8 pages every request is one
+/// page and the cb layout is the identity, but at 16 pages a channel's run has
+/// two pages and the run grouping/slot mapping must use seven, not eight.
+#[test]
+fn a_sixteen_page_block_reads_the_same_values_as_one_page() {
+    const PAGES: usize = 20;
+    let values: Vec<f32> = (0..PAGES)
+        .flat_map(|page| std::iter::repeat_n(page as f32 + 1.0, 1024))
+        .collect();
+    let input: Vec<u8> = values
+        .iter()
+        .flat_map(|v| truncate_to_bf16(*v).to_le_bytes())
+        .collect();
+    for block in [1usize, 2, 4, 8, 16] {
+        let mut program = format!(
+            "\
+grid 1,1
+%in = param bf16 {datums}
+%out = param bf16 {datums}
+%cb = buffer bf16 32,{tile_rows}
+%one = const i32 1
+%p0 = const i32 0
+",
+            datums = PAGES * 1024,
+            tile_rows = 32 * block
+        );
+        let mut previous = "%p0".to_string();
+        for page in 1..block {
+            let name = format!("%p{page}");
+            program.push_str(&format!("{name} = add {previous} %one\n"));
+            previous = name;
+        }
+        for page in 0..block {
+            program.push_str(&format!("copy 32,32 %cb [{page}] = %in [%p{page}]\n"));
+        }
+        for page in 0..block {
+            program.push_str(&format!("copy 32,32 %out [{page}] = %cb [{page}]\n"));
+        }
+        let out = run_kernel(&program, &input, PAGES * 1024 * 2);
+        let got: Vec<u16> = out
+            .chunks_exact(2)
+            .map(|c| u16::from_le_bytes(c.try_into().unwrap()))
+            .collect();
+        for page in 0..block {
+            let want = truncate_to_bf16(page as f32 + 1.0);
+            for i in 0..1024 {
+                assert_eq!(
+                    got[page * 1024 + i],
+                    want,
+                    "block {block}, page {page}, datum {i} is not the page the reader named"
+                );
+            }
+        }
+    }
+}
+
 /// The negative control for a stripped block: a parameter declared with fifteen
 /// tile pages, read as a sixteen-page block. The last request would run past the
 /// tensor's last page into whatever that channel holds next, so the compiler
