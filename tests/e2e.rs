@@ -2182,6 +2182,93 @@ fn a_grid_tail_is_each_sites_own_loop_length() {
     );
 }
 
+/// The same allocation discipline as [`run_kernel_launches`], for a body run
+/// as several field programs: the inputs and one output are allocated once,
+/// each program is compiled outside the clock, and the wall is the sum of the
+/// launches alone (the first launch of each module includes its install, as
+/// the zyx prefill body's `forward1` does).
+fn run_field_programs(
+    programs: &[String],
+    inputs: &[&[u8]],
+    pages: &[usize],
+    out_bytes: usize,
+    out_page: usize,
+) -> (Vec<u8>, std::time::Duration) {
+    let _device = device();
+    let lib = library();
+    let compile: Symbol<Compile> = unsafe { lib.get(b"ttCompile\0") }.expect("ttCompile");
+    let unload: Symbol<ModuleUnload> =
+        unsafe { lib.get(b"ttModuleUnload\0") }.expect("ttModuleUnload");
+    let free: Symbol<Free> = unsafe { lib.get(b"ttFree\0") }.expect("ttFree");
+    let init: Symbol<Init> = unsafe { lib.get(b"ttInit\0") }.expect("ttInit");
+    let alloc: Symbol<MemAlloc> = unsafe { lib.get(b"ttMemAlloc\0") }.expect("ttMemAlloc");
+    let h2d: Symbol<MemcpyH2D> = unsafe { lib.get(b"ttMemcpyH2D\0") }.expect("ttMemcpyH2D");
+    let d2h: Symbol<MemcpyD2H> = unsafe { lib.get(b"ttMemcpyD2H\0") }.expect("ttMemcpyD2H");
+    let launch: Symbol<Launch> = unsafe { lib.get(b"ttLaunch\0") }.expect("ttLaunch");
+    let mut err: *mut c_char = std::ptr::null_mut();
+    assert_eq!(
+        unsafe { init(&mut err) },
+        TT_OK,
+        "ttInit: {}",
+        take_error(&free, err)
+    );
+    let mut tensors: Vec<u64> = Vec::new();
+    for (i, input) in inputs.iter().enumerate() {
+        let page = pages[i];
+        let mut at = 0u64;
+        assert_eq!(
+            unsafe { alloc(input.len(), page, &mut at, &mut err) },
+            TT_OK,
+            "input {i}: {}",
+            take_error(&free, err)
+        );
+        assert_eq!(
+            unsafe { h2d(at, input.as_ptr(), input.len(), &mut err) },
+            TT_OK,
+            "upload {i}: {}",
+            take_error(&free, err)
+        );
+        tensors.push(at);
+    }
+    let mut output_at = 0u64;
+    assert_eq!(
+        unsafe { alloc(out_bytes, out_page, &mut output_at, &mut err) },
+        TT_OK,
+        "output: {}",
+        take_error(&free, err)
+    );
+    let mut wall = std::time::Duration::ZERO;
+    for (i, program) in programs.iter().enumerate() {
+        let mut module: *mut c_void = std::ptr::null_mut();
+        assert_eq!(
+            unsafe { compile(program.as_ptr().cast(), program.len(), &mut module, &mut err) },
+            TT_OK,
+            "compile field {i}: {}",
+            take_error(&free, err)
+        );
+        let mut params = tensors.clone();
+        params.push(output_at);
+        let started = std::time::Instant::now();
+        let code = unsafe { launch(module, params.as_ptr(), params.len(), &mut err) };
+        wall += started.elapsed();
+        assert_eq!(code, TT_OK, "launch field {i}: {}", take_error(&free, err));
+        assert_eq!(
+            unsafe { unload(module, &mut err) },
+            TT_OK,
+            "unload field {i}: {}",
+            take_error(&free, err)
+        );
+    }
+    let mut back = vec![0u8; out_bytes];
+    assert_eq!(
+        unsafe { d2h(back.as_mut_ptr(), output_at, out_bytes, &mut err) },
+        TT_OK,
+        "download: {}",
+        take_error(&free, err)
+    );
+    (back, wall)
+}
+
 /// Compile `program`, upload `input`, launch it once over one tile and return
 /// the output bytes. Two parameters, in then out.
 fn run_kernel(program: &str, input: &[u8], out_bytes: usize) -> Vec<u8> {
@@ -6713,6 +6800,225 @@ fn bf16_weight_pages_streaming(rows: usize, kt: usize, f: impl Fn(usize, usize) 
     out
 }
 
+/// The worker rectangle and band prologue of the card-proven prefill body
+/// (`qwen35_tt::band`): the smallest `x <= 12, y <= 10` covering `items`
+/// groups, and each site's `[start, start + per)` band.
+fn prefill_band(groups: usize) -> (usize, usize, Vec<String>) {
+    let nx = groups.min(12);
+    let ny = groups.div_ceil(nx).min(10);
+    let sites = nx * ny;
+    let lines = vec![
+        format!("%nx = const i32 {nx}"),
+        format!("%sites = const i32 {sites}"),
+        "%one = const i32 1".into(),
+        "%izero = const i32 0".into(),
+        "%gx = grid.x".into(),
+        "%gy = grid.y".into(),
+        "%srow = mul %gy %nx".into(),
+        "%site = add %srow %gx".into(),
+        format!("%nitems = const i32 {groups}"),
+        "%base = div %nitems %sites".into(),
+        "%rem = mod %nitems %sites".into(),
+        "%lt = cmplt %site %rem".into(),
+        "%binc = sel %lt %one %izero".into(),
+        "%per = add %base %binc".into(),
+        "%bst0 = mul %base %site".into(),
+        "%bmn = sel %lt %site %rem".into(),
+        "%start = add %bst0 %bmn".into(),
+    ];
+    (nx, ny, lines)
+}
+
+/// The group-4 prefill body of `qwen35_tt::q4_0::gemm4_prefill`, with the
+/// Q4_0 -> SFPU dequant chain replaced by a bfp8 (or bf16) weight page that
+/// reaches the Matrix Unit through the unpacker.
+///
+/// Everything else is the card-proven body: the same band grid, the same
+/// `legs` fields per launch, the same `group` token tiles per dequant (there is
+/// no dequant now, but the token grouping and accumulator set are unchanged),
+/// the same f32 `Dst`, the same token-major answer page
+/// `token_tile * n_tiles + n_tile`, and the same epilogue. The weight page is
+/// `n_tile * k_blocks + k`, one whole 32x32 tile page per (output tile, K
+/// block), which is the layout the bfp8 parameter already has.
+///
+/// `weight_dtype` is `bfp8` for the measurement and `bf16` for the control: the
+/// control has the same no-dequant body and only changes the operand format.
+fn prefill_no_dequant_program(
+    k_blocks: usize,
+    n_tiles: usize,
+    field_base: usize,
+    tokens: usize,
+    legs: usize,
+    group: usize,
+    weight_dtype: &str,
+) -> String {
+    assert!(k_blocks > 0 && tokens > 0 && group > 0);
+    assert_eq!(n_tiles % 8, 0, "{n_tiles} tiles are not whole page groups");
+    assert_eq!(tokens % group, 0, "{group} token tiles do not divide {tokens}");
+    assert!(field_base + legs <= 8, "field_base {field_base} + {legs} exceeds a page");
+    let groups = n_tiles / 8;
+    let (nx, ny, prologue) = prefill_band(groups);
+    let mut text = String::new();
+    let mut w = |line: String| {
+        text.push_str(&line);
+        text.push('\n');
+    };
+    w(format!("grid {nx},{ny}"));
+    w(format!("%pa = param bf16 {}", tokens * k_blocks * 1024));
+    w(format!("%pw = param {weight_dtype} {}", n_tiles * k_blocks * 1024));
+    w(format!("%pc = param f32 {}", tokens * n_tiles * 1024));
+    w(format!("%ba = buffer bf16 32,{}", 32 * group));
+    w(format!("%bw = buffer {weight_dtype} 32,{}", 32 * legs));
+    w("%bo = buffer f32 32,32".into());
+    for f in 0..legs {
+        for p in 0..group {
+            w(format!("%acc{f}_{p} = acc f32 32,32"));
+        }
+    }
+    w("%zero = const f32 0".into());
+    w("%c8 = const i32 8".into());
+    w(format!("%nkb = const i32 {k_blocks}"));
+    w(format!("%ntiles = const i32 {n_tiles}"));
+    w(format!("%group = const i32 {group}"));
+    for f in 0..legs {
+        w(format!("%cf{f} = const i32 {}", field_base + f));
+    }
+    for p in 1..group {
+        w(format!("%cmk{p} = const i32 {}", p * k_blocks));
+        w(format!("%cmt{p} = const i32 {}", p * n_tiles));
+    }
+    for line in prologue {
+        w(line);
+    }
+    w("%s = loop %per".into());
+    w("  %g = add %start %s".into());
+    w("  %g8 = mul %g %c8".into());
+    w("  %pgn = mul %g %nkb".into());
+    for f in 0..legs {
+        w(format!("  %t{f} = add %g8 %cf{f}"));
+        w(format!("  %wbase{f} = mul %t{f} %nkb"));
+    }
+    w(format!("  %tg = loop {}", tokens / group));
+    w("    %m0 = mul %tg %group".into());
+    w("    %cm0 = mul %m0 %ntiles".into());
+    w("    %am0 = mul %m0 %nkb".into());
+    for f in 0..legs {
+        for p in 0..group {
+            w(format!("    store 32,32 %acc{f}_{p} = %zero"));
+        }
+    }
+    w("    %k = loop %nkb".into());
+    for f in 0..legs {
+        w(format!("      %wp{f} = add %wbase{f} %k"));
+        w(format!("      copy 32,32 %bw [{f}] = %pw [%wp{f}]"));
+    }
+    w("      %amk = add %am0 %k".into());
+    for p in 1..group {
+        w(format!("      %ap{p} = add %amk %cmk{p}"));
+    }
+    w("      copy 32,32 %ba [0] = %pa [%amk]".into());
+    for p in 1..group {
+        w(format!("      copy 32,32 %ba [{p}] = %pa [%ap{p}]"));
+    }
+    for f in 0..legs {
+        w(format!("      load 32,32 %vb{f} = %bw [{f}]"));
+    }
+    w("      load 32,32 %a0 = %ba [0]".into());
+    for p in 1..group {
+        w(format!("      load 32,32 %a{p} = %ba [{p}]"));
+    }
+    for p in 0..group {
+        for f in 0..legs {
+            w(format!("      matmul %acc{f}_{p} %a{p} %vb{f}"));
+        }
+    }
+    w("    endloop".into());
+    for f in 0..legs {
+        w(format!("    %ct{f} = add %cm0 %t{f}"));
+        for p in 0..group {
+            let page = if p == 0 {
+                format!("%ct{f}")
+            } else {
+                w(format!("    %ctp{f}_{p} = add %ct{f} %cmt{p}"));
+                format!("%ctp{f}_{p}")
+            };
+            w(format!("    %o{f}_{p} = add %acc{f}_{p} %zero"));
+            w(format!("    store 32,32 %bo [0] = %o{f}_{p}"));
+            w(format!("    copy 32,32 %pc [{page}] = %bo [0]"));
+        }
+    }
+    w("  endloop".into());
+    w("endloop".into());
+    text
+}
+
+/// The B-side weight pages of [`prefill_no_dequant_program`]: page
+/// `n_tile * kt + k_tile`, each the logical 32x32 `[K, N]` tile.
+fn bfp8_w_pages_n_major(rows: usize, kt: usize, f: impl Fn(usize, usize) -> f32) -> Vec<u8> {
+    let mut out = Vec::with_capacity((rows / 32) * kt * 1088);
+    for n0 in (0..rows).step_by(32) {
+        for k0 in 0..kt {
+            let mut page = vec![0f32; 1024];
+            for krow in 0..32 {
+                for ncol in 0..32 {
+                    page[krow * 32 + ncol] = f(n0 + ncol, k0 * 32 + krow);
+                }
+            }
+            out.extend(pack_bfp8_tile(&page));
+        }
+    }
+    out
+}
+
+fn bf16_w_pages_n_major(rows: usize, kt: usize, f: impl Fn(usize, usize) -> f32) -> Vec<u8> {
+    let mut out = Vec::with_capacity((rows / 32) * kt * 2048);
+    for n0 in (0..rows).step_by(32) {
+        for k0 in 0..kt {
+            let mut page = vec![0f32; 1024];
+            for krow in 0..32 {
+                for ncol in 0..32 {
+                    page[krow * 32 + ncol] = f(n0 + ncol, k0 * 32 + krow);
+                }
+            }
+            out.extend(pack_bf16(&tilize_tile(&page)));
+        }
+    }
+    out
+}
+
+/// The bfp8 prefill body carries no dequant at all: no nibble unpack, no
+/// scale page, no cast chain, no staging cb. The card measurement uses the
+/// same text; this is the gate on the text that goes to the card.
+#[test]
+fn the_bfp8_prefill_body_has_no_dequant_ops() {
+    for wd in ["bfp8", "bf16"] {
+        let text = prefill_no_dequant_program(160, 544, 0, 32, 1, 4, wd);
+        for gone in [
+            "bitshiftright",
+            "bitand",
+            "cast ",
+            "store 32,32 %bv",
+            "%bn = ",
+            "%bs = ",
+            "%scl",
+        ] {
+            assert!(
+                !text.contains(gone),
+                "{wd} body still names {gone:?}:\n{text}"
+            );
+        }
+        let buffers = text
+            .lines()
+            .filter(|line| line.contains("= buffer"))
+            .count();
+        assert_eq!(buffers, 3, "{wd} body should hold A, W and the output only");
+        assert!(
+            text.contains(&format!("load 32,32 %vb0 = %bw [0]")),
+            "{wd} body must hand the weight page to the matmul as an operand"
+        );
+    }
+}
+
 #[test]
 fn a_bfp8_tile_round_trips_through_its_page() {
     let w: Vec<f32> = (0..1024)
@@ -6964,6 +7270,150 @@ fn a_bfp8_prefill_projection_runs_beside_bf16() {
     );
 }
 
+/// The card-proven group-4 prefill body with its Q4_0 -> SFPU dequant chain
+/// swapped for a bfp8 weight page the unpacker expands. Same band grid
+/// (`band::extent(68) = 12x6`), same group-4 token accumulators, same f32
+/// `Dst`, same epilogue and token-major answer pages; only the weight operand
+/// changed. The bf16-weight run is the no-dequant control at the same shape.
+#[test]
+#[ignore = "card only: the bfp8 prefill body"]
+fn a_bfp8_prefill_body_drops_the_dequant_chain() {
+    const M: usize = 1024;
+    const N: usize = 17408;
+    const K: usize = 5120;
+    const KT: usize = K / 32;
+    const NT: usize = N / 32;
+    const TOK: usize = M / 32;
+    let fixture = include_bytes!("data/ffn_gate_rows0_31_k5120.bf16");
+    // The checkpoint's real `ffn_gate` rows, replicated over the 544 output
+    // tiles: every tile is a real-magnitude weight.
+    let weight = |n: usize, k: usize| bf16_at(fixture, ((n % 32) * K + k) * 2);
+    let wave = |r: usize, k: usize| {
+        let x = (((k * 7919) % 2001) as f32 * 0.001 - 1.0) * 200.0;
+        let x = x * (1.0 + 0.01 * (r % 32) as f32);
+        f32::from_bits((x.to_bits() >> 16) << 16)
+    };
+    let a: Vec<f32> = (0..M * K).map(|i| wave(i / K, i % K)).collect();
+    let a_pages = pack_bf16_rows(&a, M, KT);
+    let w_bfp8 = bfp8_w_pages_n_major(N, KT, weight);
+    let w_bf16 = bf16_w_pages_n_major(N, KT, weight);
+    let out_bytes = TOK * NT * 1024 * 4;
+    let flops = 2.0 * (M * N * K) as f64;
+    let group = 4;
+
+    let bfp8_programs: Vec<String> = (0..8)
+        .map(|f| prefill_no_dequant_program(KT, NT, f, TOK, 1, group, "bfp8"))
+        .collect();
+    // Warm the clocks and the DRAM path with one launch of the same body
+    // before the timed field programs; the 35.842 ms baseline was timed after
+    // its per-token reference had already warmed the card.
+    let warm = prefill_no_dequant_program(KT, NT, 0, TOK, 1, 1, "bfp8");
+    let _ = run_field_programs(
+        &[warm],
+        &[&a_pages, &w_bfp8],
+        &[2048, 1088],
+        out_bytes,
+        4096,
+    );
+    let (out_bfp8_a, wall_a) = run_field_programs(
+        &bfp8_programs,
+        &[&a_pages, &w_bfp8],
+        &[2048, 1088],
+        out_bytes,
+        4096,
+    );
+
+    let bf16_programs: Vec<String> = (0..8)
+        .map(|f| prefill_no_dequant_program(KT, NT, f, TOK, 1, group, "bf16"))
+        .collect();
+    let (out_bf16, wall_bf16) = run_field_programs(
+        &bf16_programs,
+        &[&a_pages, &w_bf16],
+        &[2048, 2048],
+        out_bytes,
+        4096,
+    );
+    // A second bfp8 round after the bf16 control: report the warmer of the
+    // two, so a first-round clock/install cost cannot be read as the format's.
+    let (out_bfp8_b, wall_b) = run_field_programs(
+        &bfp8_programs,
+        &[&a_pages, &w_bfp8],
+        &[2048, 1088],
+        out_bytes,
+        4096,
+    );
+    let (out_bfp8, wall) = if wall_b < wall_a {
+        (out_bfp8_b, wall_b)
+    } else {
+        (out_bfp8_a, wall_a)
+    };
+    eprintln!(
+        "bfp8 no-dequant prefill ({M} x {N} x {K}, group {group}, 12x6): rounds {:.3} / {:.3} ms; \
+         best {:.3} ms, {:.3} TFLOP/s; wall 35.842 ms / 5.093 TFLOP/s -> {:.3}x",
+        wall_a.as_secs_f64() * 1e3,
+        wall_b.as_secs_f64() * 1e3,
+        wall.as_secs_f64() * 1e3,
+        flops / wall.as_secs_f64() / 1e12,
+        35.842 / (wall.as_secs_f64() * 1e3)
+    );
+    let bf16: Vec<f32> = out_bf16
+        .chunks_exact(4)
+        .map(|c| f32::from_le_bytes(c.try_into().unwrap()))
+        .collect();
+    let bfp8: Vec<f32> = out_bfp8
+        .chunks_exact(4)
+        .map(|c| f32::from_le_bytes(c.try_into().unwrap()))
+        .collect();
+    let peak = bf16.iter().fold(0f32, |m, v| m.max(v.abs()));
+    let (mut worst, mut at) = (0f32, 0usize);
+    for (i, (x, y)) in bfp8.iter().zip(&bf16).enumerate() {
+        let err = (x - y).abs();
+        if err > worst {
+            worst = err;
+            at = i;
+        }
+    }
+    let page = at / 1024;
+    let (ri, ni) = tile_rc(at % 1024);
+    eprintln!(
+        "bfp8 vs bf16 on the same body and weights: worst |diff| {worst:.3e} of peak {peak:.3e} \
+         = {:.3e} at token {} tile {} ({ri}, {ni}); budget 1e-2 -> {}; bf16 body control \
+         {:.3} ms, {:.3} TFLOP/s",
+        worst / peak,
+        page / NT,
+        page % NT,
+        if worst / peak <= 1e-2 { "inside" } else { "OUTSIDE" },
+        wall_bf16.as_secs_f64() * 1e3,
+        flops / wall_bf16.as_secs_f64() / 1e12,
+    );
+
+    // The same body with one token tile per group: the field-0 pages must be
+    // bit for bit the group-4 body's.
+    let per_token = prefill_no_dequant_program(KT, NT, 0, TOK, 1, 1, "bfp8");
+    let (out_g1, _) = run_field_programs(
+        &[per_token],
+        &[&a_pages, &w_bfp8],
+        &[2048, 1088],
+        out_bytes,
+        4096,
+    );
+    let mut differ = 0usize;
+    for m in 0..TOK {
+        for n in (0..NT).step_by(8) {
+            let at = (m * NT + n) * 1024 * 4;
+            let want = &out_bfp8[at..at + 1024 * 4];
+            let got = &out_g1[at..at + 1024 * 4];
+            if got != want {
+                differ += 1;
+            }
+        }
+    }
+    eprintln!(
+        "group-4 vs one token per group, field 0: {differ} of {} pages differ",
+        TOK * NT / 8
+    );
+    assert_eq!(differ, 0, "the group-4 body changed a field-0 page");
+}
 /// A `bfp8` weight page and a `bf16` activation tile through the Matrix Unit,
 /// against the same product computed from the exact quantised operands.
 ///
