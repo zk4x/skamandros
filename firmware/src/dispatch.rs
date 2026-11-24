@@ -125,7 +125,8 @@ pub const DISPATCHER: u32 = 8;
 pub const BLOCKS: u32 = 9;
 /// L1 address of the pristine CB interface table this worker installs its live
 /// table from. The table cannot ride in the dump block: sixteen CBs fit there,
-/// and Blackhole has 64 (tt-metal's `NUM_CIRCULAR_BUFFERS`).
+/// and this firmware carries 128 (`riscv::cb::COUNT`; tt-metal's
+/// `NUM_CIRCULAR_BUFFERS` is 64 on Blackhole).
 pub const IFACE_ADDR: u32 = 10;
 /// L1 address of the command ring's slot 0, which is that slot's reader
 /// argument array; zero when this module's launches do not use the ring (one
@@ -261,7 +262,14 @@ pub mod code {
 // --- the regions of the same block ------------------------------------------
 
 /// Words the interface table may hold: every CB of eight words.
-pub const IFACE_CAPACITY: u32 = 64 * 8;
+///
+/// 192 CBs is ours, not tt-metal's `NUM_CIRCULAR_BUFFERS` (64 on Blackhole):
+/// the table is a firmware array (`riscv::cb::COUNT`), so the cap is a
+/// firmware constant, and a fused body needs one entry a page copy
+/// (`gdn_fused`'s four-stage linear block is 130: 127 declared and 3 the
+/// lowering stages). Two tables of 192 entries of eight words are 12 KiB of L1
+/// against 4.
+pub const IFACE_CAPACITY: u32 = 192 * 8;
 /// The patched argument block the fan-out writes from, one block at a time.
 ///
 /// It is in B's dump block, after the descriptor's 24 words and before

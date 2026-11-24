@@ -354,9 +354,20 @@ pub mod cb {
     pub const COUNTERS: i32 = 24;
     /// Bytes per interface entry.
     pub const STRIDE: u32 = 32;
-    /// Entries in the table: tt-metal's `NUM_CIRCULAR_BUFFERS`, which is 64 on
-    /// Blackhole (32 only on Wormhole, whose TRISC memory is the limit).
-    pub const COUNT: u32 = 64;
+    /// Entries in the table. tt-metal's `NUM_CIRCULAR_BUFFERS` is 64 on
+    /// Blackhole (32 on Wormhole, whose TRISC memory is the limit), and that
+    /// 64 is the size of a *software* array — `extern thread_local
+    /// CBInterface cb_interface[NUM_CIRCULAR_BUFFERS]`
+    /// (`internal/circular_buffer_interface.h:117`) — read by this firmware,
+    /// not by a hardware index field. **192 is ours**: a fused body's
+    /// intermediates are one cb a copy (a page hands off per read), the
+    /// four-stage linear block declares 127, and the lowering stages three
+    /// pages of its own for the FPU's computed operands (`lower.rs`, the
+    /// `plan.staged` pages), so that body needs 130 and 128 is two short. 192
+    /// leaves 62 entries for a body's unrolled depth to grow into; the table
+    /// is two of these (live and pristine) in the data arena, so 192 costs
+    /// 12 KiB against tt-metal's 4.
+    pub const COUNT: u32 = 192;
 
     fn base_of(a: &mut Asm, base: u8, cb: u32, out: u8) -> Result<(), ttStatus> {
         if cb >= COUNT {
