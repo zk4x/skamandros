@@ -8189,9 +8189,11 @@ fn site_addr(
 
 /// `1` when `lo <= v <= hi`, `0` otherwise, from the site's scratch.
 ///
-/// The comparison is `hi - lo >= v - lo` in signed arithmetic: a `v` below `lo`
-/// makes `v - lo` negative, which fails the test, and every coordinate is small
-/// and non-negative, so the signed forms are exact.
+/// Both bounds are checked: the upper as `hi - lo >= v - lo` and the lower as
+/// `!(v < lo)`, each in signed arithmetic. Every coordinate is small and
+/// non-negative, so the signed forms are exact. Checking only the upper bound
+/// lets a core below `lo` count as inside: it then waits as a receiver for a
+/// page whose rectangle never names it, and the launch never finishes.
 fn within(
     ops: &mut Vec<MirOp>,
     pool: &mut Pool,
@@ -8205,6 +8207,24 @@ fn within(
     let out = pool.take()?;
     load_at(ops, value, sbase, v_at);
     load_at(ops, out, sbase, lo_at);
+    // The lower bound first, while `value` still holds `v`: `!(v < lo)`.
+    // `Eq` against the zero register inverts without needing a constant in a
+    // register of its own.
+    let below = pool.take()?;
+    ops.push(MirOp::IArith {
+        op: IOp::Slt,
+        d: below,
+        a: value,
+        b: out,
+    });
+    let lower = pool.take()?;
+    ops.push(MirOp::IArith {
+        op: IOp::Eq,
+        d: lower,
+        a: below,
+        b: reg::ZERO,
+    });
+    pool.give(below);
     ops.push(MirOp::IArith {
         op: IOp::Sub,
         d: value,
@@ -8234,6 +8254,14 @@ fn within(
         a: out,
         b: reg::ZERO,
     });
+    // Both bounds: a core below `lo` or above `hi` is outside.
+    ops.push(MirOp::IArith {
+        op: IOp::And,
+        d: inside,
+        a: inside,
+        b: lower,
+    });
+    pool.give(lower);
     pool.give(out);
     pool.give(span);
     pool.give(value);
@@ -10233,6 +10261,70 @@ copy 32,32 %po [0] = %bo [0]
             k.lower().expect_err("an integer broadcast has no path"),
             ttStatus::TT_TODO_BROADCAST_SFPU
         );
+    }
+
+    /// `within` is the span-membership test every `expand` leader and receiver
+    /// runs: `1` when `lo <= v <= hi`. It used to check only the upper bound,
+    /// so a core below `lo` counted as inside: it then waited as a receiver
+    /// for a page whose rectangle never names it, and the launch never
+    /// finished (K-split chunks=2 on the 12-column card, whose spans start
+    /// above column 0). The lower bound is its own check, ANDed with the
+    /// upper one.
+    #[test]
+    fn within_checks_both_bounds() {
+        // One site block: the value and the bounds live at these offsets of
+        // the base the test hands `within` directly.
+        const SBASE: u8 = 20;
+        const V: u32 = 100;
+        const LO: u32 = 104;
+        const HI: u32 = 108;
+        fn run(v: i32, lo: i32, hi: i32) -> u32 {
+            let mut pool = Pool::new(&[1, 2, 3, 4, 5, 6, 7, 8, 9]);
+            let mut ops = Vec::new();
+            let out = within(&mut ops, &mut pool, SBASE, V, LO, HI).expect("within emits");
+            // The sequence is plain RISC-V over one scratch block, so it runs
+            // here exactly as the mover would run it there.
+            let mut mem: std::collections::BTreeMap<u32, u32> = std::collections::BTreeMap::new();
+            mem.insert(V, v as u32);
+            mem.insert(LO, lo as u32);
+            mem.insert(HI, hi as u32);
+            let mut regs = [0u32; 32];
+            for op in &ops {
+                match *op {
+                    MirOp::Li { reg, value } => regs[reg as usize] = value,
+                    MirOp::Lw { reg, base, at } => {
+                        let addr = regs[base as usize].wrapping_add(at as u32);
+                        regs[reg as usize] = mem.get(&addr).copied().unwrap_or(0xdead_beef);
+                    }
+                    MirOp::Sw { value, base, at } => {
+                        let addr = regs[base as usize].wrapping_add(at as u32);
+                        mem.insert(addr, regs[value as usize]);
+                    }
+                    MirOp::IArith { op, d, a, b } => {
+                        let (x, y) = (regs[a as usize], regs[b as usize]);
+                        regs[d as usize] = match op {
+                            IOp::Sub => x.wrapping_sub(y),
+                            IOp::Slt => u32::from((x as i32) < (y as i32)),
+                            IOp::Eq => u32::from(x == y),
+                            IOp::And => x & y,
+                            other => panic!("within emits no {other:?}"),
+                        };
+                    }
+                    other => panic!("within emits no {other:?}"),
+                }
+                regs[0] = 0; // x0 reads zero
+            }
+            regs[out as usize]
+        }
+        // Below, on, inside, on, above a two-column span; and a point span.
+        assert_eq!(run(9, 10, 11), 0, "below the span is outside");
+        assert_eq!(run(10, 10, 11), 1, "the low edge is inside");
+        assert_eq!(run(11, 10, 11), 1, "the high edge is inside");
+        assert_eq!(run(12, 10, 11), 0, "above the span is outside");
+        assert_eq!(run(10, 10, 10), 1, "a point span holds its cell");
+        assert_eq!(run(9, 10, 10), 0, "below a point span is outside");
+        assert_eq!(run(11, 10, 10), 0, "above a point span is outside");
+        assert_eq!(run(0, 0, 11), 1, "column 0 of a full row is inside");
     }
 }
 

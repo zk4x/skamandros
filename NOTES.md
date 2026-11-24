@@ -1684,3 +1684,35 @@ running the rolling-1024 warm launch alone in its own process.
 documented `read_intf_sel=15` pack gap (§4), so its gate is card-only.
 `.so` rebuilt from this commit (`target/release/libskamandros.so`,
 sha256 prefix `e76b383734f2f61e`) for the zyx2 runs.
+
+## 53. `within` lower bound was unenforced — phantom expand receivers hung every first launch (2026-11-24, fix + test, PARTIAL proof)
+
+**Change (this commit, `src/lower.rs::within` + `lower::tests::within_checks_both_bounds`).**
+`within` promises `1 when lo <= v <= hi` but emitted only the upper
+check (`NOT((hi-lo) < (v-lo))`, signed): for `v < lo`, `v-lo` is
+negative and `hi-lo >= 0`, so the test passed and every core left of
+(or above) the span counted as inside. It then waited as a receiver
+for an arrival flag whose multicast rectangle never names it — the
+K-split chunks=2 firmware-timeout shape (tile (1,2), no ack, exit 101)
+on the 12-column card. The fix ANDs a lower check
+(`NOT(Slt(v, lo))`) with the existing upper one, using only existing
+`IOp::{Slt,Eq,And}` — no MIR change. The test interprets the emitted
+RISC-V over a truth table (`(9,10,11)->0`, `(10,10,11)->1`,
+`(11,10,11)->1`, `(12,10,11)->0`, point-span and column-0 cases).
+
+**Proof status: PARTIAL.** `AGENT=1 cargo test --lib` green (145
+passed: 144 + the new test). Minimal single chunks=2 launch green on
+the `.so` from this change (8.08 s, answer 0 correct for the
+all-zero synthetic). Joint wall
+(`the_k_split_is_the_whole_k_answer`, Q4_K=544 Q4_TILES=160
+Q4_CHUNKS=2) wedges identically (tile (1,2), generation 10, exit 101)
+— but so does the chunks=1 baseline (no expand ops at all) on the
+same board state, which exonerates this fix and the zyx2 span fix:
+single launches run, the ~10th launch in one process does not ack.
+Reads as board state after five wedge/crash runs without a reset (no
+reset has happened all session), not a code defect. **Next step:**
+owner resets the board, re-run the wall command; on green the
+KERNELS.md chunks=2 wall cell fills. The 1920 `TT_ERROR_GRID
+(12..15, y)` lines per launch are `tile_at`'s own print on the
+guarded coordinate-table fill (`runtime.rs:1802`, `if let Ok`) — noise,
+not signal; left as is so the next reader does not chase it.
