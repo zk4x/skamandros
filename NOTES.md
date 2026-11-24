@@ -1685,6 +1685,57 @@ documented `read_intf_sel=15` pack gap (§4), so its gate is card-only.
 `.so` rebuilt from this commit (`target/release/libskamandros.so`,
 sha256 prefix `e76b383734f2f61e`) for the zyx2 runs.
 
+## 54. Cheaper gather, lowering half: per-copy read plan (landed `cb23b3f`)
+
+**What changed** (`src/lower.rs`, `src/riscv.rs`, `src/encode.rs`,
+commit `cb23b3f`): every copy to/from a striped parameter now resolves
+its argument block's page size and its units-per-page **once** before
+its first request (`RequestPlan::setup`: 1 `Lw` + 1 `Li` + 1 `Div`),
+into the newly named `s10`/`s11` plan registers, instead of re-emitting
+2 `Lw` + 1 `Li` + 1 `Div` per request in `interleaved_address`. The bank
+count stays a per-request `Lw` (one instruction; the hoisted division
+is the expensive one). `narrow_pair` (gather/scatter, `within = Some`)
+uses the plan's page and ignores its units. `strip_to` keeps the old
+per-request path (`None`: its request bytes vary per chunk, and one
+request already covers a channel run). The Quasar arm is unplanned.
+This is metalium W2's `dm::ReadPlan` ("checks once, per-entry minimal":
+`ReadPlan::request`); the `ReadBatch` half needs nothing here — the
+mover already drains once per block at the cb hand-off
+(`drain_niu`), not per request. `s10`/`s11` (x26/x27) are named in no
+other emitter (`S10`/`S11` absent from `src/` before this) and the
+mover's bracket now saves/restores them (`encode.rs::keep_callee`);
+the firmware record path (`record_entry`) and any tt-isa `Sink` are a
+different mechanism and explicitly not this unit.
+
+**Why this form.** Holding 3 pool regs across a copy does not fit: the
+narrow path already holds 10/10 of `MOVER_POOL` at its peak, so the
+plan lives *outside* the pool in two ABI-callee-saved regs the bracket
+owns. `strip_to`/Quasar stay `None` rather than threading a plan whose
+units vary per call.
+
+**Measured** (card, p100a, zyx2 `prefill_proj`, worktree `.so` via
+`LD_LIBRARY_PATH`; BEFORE `.so` from `HEAD~1` sources, sha
+`2507095d2755419b`, AFTER `.so` sha `6c1ddff1296d1044`):
+`the_accumulator_routes_on_the_card` — token-inner group 4: BEFORE
+36.016 ms / 5.068 TFLOP/s, AFTER 36.046 then 35.997 ms (5.064/5.071);
+token grid: BEFORE 36.044 ms / 5.064, AFTER 35.443 then 35.622 ms
+(5.150/5.124). `l1 partials` refused both ways (`TT_ERROR_CB_UNBALANCED`,
+pre-existing). `the_prefill_chunk_is_the_per_token_launches_bit_for_bit`
+(AFTER): **0 of 16384 differ**. So: bit-exact over 17.8M datums, wall
+within run-to-run noise (±1.5%) — no regression, no measurable win at
+this shape, where the kernel is GDDR-bound and the saving is ~1 `Lw` +
+`Li` + `Div` per request. Full lib suite green on AFTER (147/0/3);
+copy + gather sim tests pass (`a_*_copy_runs_on_the_simulator`,
+`a_gather_is_pure_data_movement`, `a_copy_index_page_stays_in_its_trip`).
+Effect confirmed in the dump: `s10`/`s11` saved/restored in the mover
+bracket, `lw s10, 172(a0)` + units `Div` once per reader program.
+
+**Boundary.** A shape whose mover is request-bound (many small requests,
+few data bytes each) could show the win; prefill/decode GEMM traffic
+does not. The remaining metalium order of magnitude — fewer, larger
+contiguous-strip reads — is the `strip_to` layout direction, not a
+per-request cut.
+
 ## 53. Cheaper gather (PARTIAL — survey and mapping only, no code change)
 
 **Task.** Port metalium's cheaper gather (metalium-rs perf-log W2,
