@@ -734,6 +734,53 @@ fn lower_with(k: &Kernel, data_base: u32, target: Target) -> Result<MachineKerne
     // Which segment the walk is in: the reader's copies come first, then the
     // compute cb, then the writer's.
     let mut mover: Option<Core> = Some(Core::Reader);
+    // The cb pages a reader writes twice before publishing them. Two writes to
+    // one page are two NoC read responses into the same L1 bytes, and the NIU
+    // may land them in either order, so the first is drained (`drain_niu`)
+    // before the second is issued and the page ends as the later write left
+    // it. A partial-page producer is exactly this pair: the prologue fill of a
+    // one-page `A` cb (a `copy` from a zero page, taken over by the loop's
+    // single push, `sync_cbs`) and the loop's row write of the same page.
+    //
+    // Built backwards: a page written again before the cb's next publish is
+    // "written later", and the copy that wrote it first is where the barrier
+    // goes, so the barrier sits in the prologue and not inside the loop.
+    let mut later_writes: BTreeSet<(Cb, u32)> = BTreeSet::new();
+    {
+        let all: Vec<(OpId, Op)> = k.ops().map(|(id, op)| (id, op.clone())).collect();
+        let mut since_push: BTreeMap<Cb, BTreeSet<u32>> = BTreeMap::new();
+        for (_, op) in all.iter().rev() {
+            match *op {
+                Op::Push { cb, .. } => {
+                    if let Some(cb) = plan.cb.get(&cb) {
+                        since_push.remove(cb);
+                    }
+                }
+                Op::Copy {
+                    dst, dst_offset, ..
+                } => {
+                    if let (Op::Cb { dtype, page, .. }, Some(cb)) =
+                        (k.at(dst), plan.cb.get(&dst))
+                    {
+                        let (_, _, page_bytes) = crate::ir::unit_of(*page, *dtype)?;
+                        let offset = k.const_i32(dst_offset).unwrap_or(0);
+                        let page = if offset > 0 {
+                            u32::try_from(offset)
+                                .ok()
+                                .and_then(|n| n.checked_mul(page_bytes))
+                                .ok_or(ttStatus::TT_ERROR_PARAM_OFFSET_OVERFLOW)?
+                        } else {
+                            0
+                        };
+                        if !since_push.entry(*cb).or_default().insert(page) {
+                            later_writes.insert((*cb, page));
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
     for (at, op) in k.ops() {
         // An op's id *is* the value it defines, so the arms name it `value`
         // without a field.
@@ -964,10 +1011,37 @@ fn lower_with(k: &Kernel, data_base: u32, target: Target) -> Result<MachineKerne
                     continue;
                 }
                 if let Some(core) = mover {
+                    // The pair of writes into one cb page: drain after the
+                    // first, so the second's response is what the page holds
+                    // (`later_writes` explains the ordering). The barrier is
+                    // free in the shape that needs it — one `readsflushed` in
+                    // the prologue, and a reader whose copies are all distinct
+                    // pages keeps byte-identical code.
+                    let mut ordered = false;
+                    if core == Core::Reader {
+                        if let (Op::Cb { dtype, page, .. }, Some(cb)) =
+                            (k.at(dst), plan.cb.get(&dst))
+                        {
+                            let (_, _, page_bytes) = crate::ir::unit_of(*page, *dtype)?;
+                            let offset = k.const_i32(dst_offset).unwrap_or(0);
+                            let page = if offset > 0 {
+                                u32::try_from(offset)
+                                    .ok()
+                                    .and_then(|n| n.checked_mul(page_bytes))
+                                    .ok_or(ttStatus::TT_ERROR_PARAM_OFFSET_OVERFLOW)?
+                            } else {
+                                0
+                            };
+                            ordered = later_writes.remove(&(*cb, page));
+                        }
+                    }
                     copy_to(
                         k, types, &plan, &param, &loops, &mut m, core, dst, src, dst_offset,
                         src_offset, access, span,
                     )?;
+                    if ordered {
+                        drain_niu(&mut m, Core::Reader);
+                    }
                 }
                 continue;
             }
