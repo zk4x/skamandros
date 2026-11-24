@@ -923,7 +923,7 @@ pub fn sync_cbs(k: &mut Kernel) -> Result<(), ttStatus> {
             } else {
                 None
             };
-<            // A partial read directly in the body pends the span check at
+            // A partial read directly in the body pends the span check at
             // emission (below): a self-contained body shares one hand-off,
             // interleaved produce/consume keeps a hand-off per access.
             if moved != n && !above_body {
