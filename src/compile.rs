@@ -119,6 +119,10 @@ fn passes(machine: &mut MachineKernel) -> Result<(), ttStatus> {
     // The row bodies are fused before the hand-offs are derived: a value that
     // stays in a lane register has no `Dst` for a seam to carry.
     crate::alloc::fuse_bodies(machine)?;
+    // Invariant configuration writes move out of the loops before `alloc`
+    // reads the loop positions for `Dst` liveness and before `pacing` walks
+    // the same loops. Nothing this pass touches names a `Dst` or a lane.
+    machine.licm()?;
     // Allocation runs on the lowering's own order, where a section's read
     // follows its write, so a `Dst` slot is reused across sections. `reg_sync`
     // then derives the hand-offs from the physical slots, so every reuse the

@@ -935,6 +935,12 @@ impl MachineKernel {
         if self.dst_is_16_bit { 16 } else { 8 }
     }
 
+    /// Hoist loop-invariant configuration writes out of counted loops, per
+    /// core. Runs before [`MachineKernel::alloc`], which reads loop positions.
+    pub fn licm(&mut self) -> Result<(), ttStatus> {
+        crate::licm::licm(self)
+    }
+
     /// Bring every allocation inside the hardware's limits, in place.
     pub fn alloc(&mut self) -> Result<(), ttStatus> {
         crate::alloc::alloc(self)

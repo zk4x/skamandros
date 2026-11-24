@@ -21,6 +21,7 @@ mod fuse_matmul_transpose;
 mod host_dma;
 mod ir;
 mod kmd;
+mod licm;
 mod lock_dst;
 mod lower;
 mod mir;
