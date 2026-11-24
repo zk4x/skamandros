@@ -32,8 +32,33 @@
 
 use std::collections::BTreeMap;
 
-use crate::ir::{Kernel, Op, OpId};
+use crate::ir::{BOp, Kernel, Op, OpId};
 use crate::status::{internal_bug, ttStatus};
+
+/// The largest product of nested loop bounds a program may compile.
+///
+/// The bounds are folded (`Kernel::const_i32`) and multiplied along each
+/// nesting path. A bound the compiler cannot fold is left alone: it becomes the
+/// runtime `LoopReg` in the lowering and its trips are the launch argument's.
+///
+/// Measured on the tree's own programs, at the shapes they compile at, by
+/// tracing this walk over the lib suite and the e2e compile gates:
+///
+/// - the mcast benchmark's reader nest `%nobh * %nobw * %obh * %kb` =
+///   8 * 8 * 8 * 8 = 4096 trips, and its writer nest
+///   `%nobh * %nobw * %nisub * %njsub * %sbh * %sbw` = 8 * 8 * 4 * 2 * 2 * 4
+///   = 4096 — the largest folded paths in the tree. The K walk around them is
+///   `%kt / %kb - 2`, a launch scalar, so it is not folded here;
+/// - the q4_0 gate's `%s` walk (a core's 2-3 sites) around its literal `%kc` =
+///   10;
+/// - the 160-page row fold (`REDUCE_SUM_ROW_160`): 160;
+/// - the strip probe's `%i = loop %per` (136 a site): 136.
+///
+/// 8192 is the next power of two above 4096: it leaves room for a larger band
+/// without admitting the 2^32-1 trips a bound of `-1` runs, or the 4294967295
+/// an unfolded negative count would spin on. Raise it only with a new
+/// measurement beside it.
+const MAX_LOOP_TRIPS: u64 = 8192;
 
 impl Kernel {
     /// Check the program the passes produced: the parse-level invariants still
@@ -51,20 +76,13 @@ impl Kernel {
     /// consumer would wait for a page that never comes.
     fn check_cbs(&self) -> Result<(), ttStatus> {
         let ids: Vec<OpId> = self.ops().map(|(id, _)| id).collect();
-        let mut ends = vec![usize::MAX; ids.len()];
-        let mut open: Vec<usize> = Vec::new();
-        for (i, id) in ids.iter().enumerate() {
-            match *self.at(*id) {
-                Op::Loop { .. } => open.push(i),
-                Op::EndLoop => {
-                    let Some(start) = open.pop() else {
-                        return Err(internal_bug("verify: an end-of-loop has no open loop"));
-                    };
-                    ends[start] = i;
-                }
-                _ => {}
-            }
-        }
+        // The loop pairing walk, extended where it already reads every op: a
+        // `loop` opens a frame, its `endloop` closes it, and while a frame is
+        // open its bound is folded and multiplied along the path.
+        let ends = match self.scan_loops(&ids) {
+            Ok(ends) => ends,
+            Err(what) => return Err(internal_bug(format_args!("verify: {what}"))),
+        };
         let mut state = Fifo::default();
         if let Err(what) =
             walk(self, &ids, 0, ids.len(), &ends, &mut state).and_then(|()| state.section_end())
@@ -89,6 +107,185 @@ impl Kernel {
             }
         }
         Ok(())
+    }
+
+    /// Pair each `loop` with its `endloop`, and check the loop arithmetic and
+    /// the divisors on the way through.
+    ///
+    /// This is the pairing walk [`Kernel::check_cbs`] already had, extended in
+    /// place over the same single pass: every op is visited, including a body
+    /// an earlier loop refuses to enter, so a negative bound or a zero divisor
+    /// inside a zero-trip loop is still seen. `ends[i]` is the matching
+    /// `endloop` of the loop at `i`, as before.
+    ///
+    /// A bound does not have to be a literal: `const_i32` folds an expression
+    /// of literals. The product is over the whole nesting path, and a bound
+    /// this build cannot fold (a launch scalar, a grid coordinate, an enclosing
+    /// induction value) contributes one factor and is left to the runtime —
+    /// that is the `LoopReg` the lowering mints. `LoopReg` trips a register
+    /// holds can only be checked by the launch's arguments, not here.
+    fn scan_loops(&self, ids: &[OpId]) -> Result<Vec<usize>, String> {
+        let mut ends = vec![usize::MAX; ids.len()];
+        // Each open loop: its position, its folded bound (`None` when the
+        // bound is runtime), and the product of the path through it.
+        let mut open: Vec<(usize, Option<i64>, u64)> = Vec::new();
+        for (i, id) in ids.iter().enumerate() {
+            match *self.at(*id) {
+                Op::Loop { bound, .. } => {
+                    let folded = self.const_i32(bound).map(i64::from);
+                    let parent = open.last().map(|(_, _, trips)| *trips).unwrap_or(1);
+                    if let Some(n) = folded.filter(|n| *n < 0) {
+                        // A negative bound is the pads a `div_ceil(x, 0)` or a
+                        // subtracted band leaves: the lowering treats it as a
+                        // runtime count, which spins for 2^32-1 trips. Refuse
+                        // it however small the negative is.
+                        let trips = parent.saturating_mul(u64::from(n as u32));
+                        return Err(format!(
+                            "loop path {} has {trips} trips: bound {n} is negative",
+                            loop_path(&open, i, folded)
+                        ));
+                    }
+                    let trips = match folded {
+                        Some(n) => parent.saturating_mul(n as u32 as u64),
+                        None => parent,
+                    };
+                    if trips > MAX_LOOP_TRIPS {
+                        return Err(format!(
+                            "loop path {} has {trips} trips, over the {MAX_LOOP_TRIPS} ceiling",
+                            loop_path(&open, i, folded)
+                        ));
+                    }
+                    open.push((i, folded, trips));
+                }
+                Op::EndLoop => {
+                    let Some((start, _, _)) = open.pop() else {
+                        return Err("an end-of-loop has no open loop".to_string());
+                    };
+                    ends[start] = i;
+                }
+                // A divisor that folds to zero is a division the hardware
+                // cannot define; it is how a `div_ceil(x, 0)` becomes the
+                // negative bound above. A divisor that folds to a non-zero
+                // constant is fine, and one that does not fold is the launch's
+                // own value: leave it alone.
+                Op::Binary {
+                    op: op @ (BOp::Div | BOp::Mod),
+                    b,
+                    ..
+                } => {
+                    if self.const_i32(b) == Some(0) {
+                        let name = match op {
+                            BOp::Div => "div",
+                            BOp::Mod => "mod",
+                            _ => unreachable!(),
+                        };
+                        return Err(format!(
+                            "{name} at op {id} has a divisor that folds to zero"
+                        ));
+                    }
+                }
+                _ => {}
+            }
+        }
+        Ok(ends)
+    }
+}
+
+/// The open loop path ending at `at`, for a refusal's message.
+fn loop_path(open: &[(usize, Option<i64>, u64)], at: usize, bound: Option<i64>) -> String {
+    let mut parts: Vec<String> = open
+        .iter()
+        .map(|(start, bound, _)| match bound {
+            Some(n) => format!("op {start} bound {n}"),
+            None => format!("op {start} bound runtime"),
+        })
+        .collect();
+    parts.push(match bound {
+        Some(n) => format!("op {at} bound {n}"),
+        None => format!("op {at} bound runtime"),
+    });
+    parts.join(" -> ")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The ids in program order, the order [`Kernel::scan_loops`] walks.
+    fn ids(k: &Kernel) -> Vec<OpId> {
+        k.ops().map(|(id, _)| id).collect()
+    }
+
+    /// A bound of `-1` is 2^32-1 trips, which spins on the board instead of
+    /// failing the compile. The refusal names the path and the product.
+    #[test]
+    fn a_negative_loop_bound_is_refused_with_its_product() {
+        const PROGRAM: &str = "\
+grid 1,1
+%n = const i32 -1
+%i = loop %n
+endloop
+";
+        let k = Kernel::parse(PROGRAM).expect("parses");
+        let what = k
+            .scan_loops(&ids(&k))
+            .expect_err("a -1 bound must be refused");
+        assert!(what.contains("-1"), "{what}");
+        assert!(what.contains("4294967295"), "{what}");
+        assert!(what.contains("loop path"), "{what}");
+    }
+
+    /// The benchmark band's largest path: a 160-page K walk around a 3-site
+    /// band is 480 trips, well inside the ceiling.
+    #[test]
+    fn a_loop_nest_of_160_by_3_trips_passes() {
+        const PROGRAM: &str = "\
+grid 1,1
+%a = const i32 160
+%b = const i32 3
+%i = loop %a
+%j = loop %b
+endloop
+endloop
+";
+        let k = Kernel::parse(PROGRAM).expect("parses");
+        k.scan_loops(&ids(&k))
+            .expect("480 trips is inside the ceiling");
+        k.verify().expect("the nest verifies");
+    }
+
+    /// A `div` whose divisor folds to zero is the shape that leaves a bound
+    /// negative; it is refused and named.
+    #[test]
+    fn a_div_by_a_folded_zero_is_refused() {
+        const PROGRAM: &str = "\
+grid 1,1
+%x = const i32 8
+%z = const i32 0
+%q = div %x %z
+";
+        let k = Kernel::parse(PROGRAM).expect("parses");
+        let what = k
+            .scan_loops(&ids(&k))
+            .expect_err("a zero divisor must be refused");
+        assert!(what.contains("div"), "{what}");
+        assert!(what.contains("zero"), "{what}");
+    }
+
+    /// A divisor that is a launch scalar is not known at compile time: it is
+    /// the launch's value and is left alone.
+    #[test]
+    fn a_div_by_a_parameter_passes() {
+        const PROGRAM: &str = "\
+grid 1,1
+%x = const i32 8
+%d = param i32 0
+%q = div %x %d
+";
+        let k = Kernel::parse(PROGRAM).expect("parses");
+        k.scan_loops(&ids(&k))
+            .expect("an unknown divisor is left alone");
+        k.verify().expect("the program verifies");
     }
 }
 
