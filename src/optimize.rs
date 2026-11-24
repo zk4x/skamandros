@@ -105,6 +105,35 @@ enum EdgeKind {
 ///
 /// This must run before [`fuse`]: it reads the cross-role program order, which
 /// fusion replaces with the three per-role streams.
+/// How many times the op at `at` in `role`'s stream runs in one pass of the
+/// program: the product of the trip counts of that role's loops before it.
+///
+/// A runtime bound counts as one trip, which is the convention the pacing model
+/// uses (`pacing::stalled`), because the register's value is not known here. The
+/// count is what decides a Wrap take's pairing; nesting depth does not, and the
+/// attention band is the case in point (a depth-1 take and a depth-2 post whose
+/// inner loop runs once per take).
+fn executions(ops: &[(Core, MirOp)], at: usize, role: Core) -> u128 {
+    let mut stack: Vec<u128> = Vec::new();
+    for (i, (r, op)) in ops.iter().enumerate() {
+        if i >= at {
+            break;
+        }
+        if *r != role {
+            continue;
+        }
+        match *op {
+            MirOp::Loop { count } => stack.push(u128::from(count).max(1)),
+            MirOp::LoopReg { .. } => stack.push(1),
+            MirOp::EndLoop => {
+                stack.pop();
+            }
+            _ => {}
+        }
+    }
+    stack.iter().product()
+}
+
 pub fn reg_sync(m: &mut MachineKernel) -> Result<(), ttStatus> {
     // The pass inserts hand-offs between ops, so it works on the order as a
     // vector and rebuilds the slab at the end.
@@ -389,7 +418,59 @@ pub fn reg_sync(m: &mut MachineKernel) -> Result<(), ttStatus> {
                 kind: EdgeKind::Wrap,
                 stream: stream_of(w.at),
             };
-            seams.push((edge, r.at + 1, w.at));
+            // Count, do not infer. A take and its post must run the same
+            // number of times, and nesting depth is not that number: the
+            // attention band's take sits at depth 1 and its post at depth 2,
+            // and the emitted program balances because the inner loop runs
+            // once per take (card-green, bit-exact at 24 heads). So the check
+            // is the execution count -- the product of the trip counts of the
+            // loops each op sits in, the accounting `sync_cbs`'s balance uses,
+            // with a runtime bound one trip as the pacing model runs it --
+            // and it is the count, not the shape, that decides.
+            //
+            // The repair is justified by the same count. A take that runs more
+            // often than its post is hoisted out of the innermost body that
+            // holds the take but not the post: the epilogue's extra operand
+            // page kept its take once per K trip against one post per token,
+            // and moving it to the phase boundary made the counts 1 and 1.
+            // Hoisting can only move a take out of a body, never into one, so
+            // a take that still runs fewer times than its post has no repair:
+            // refuse it with both counts and both nests, never with a shape.
+            let post = post_at(r.at + 1);
+            let mut take = take_at(w.at);
+            loop {
+                if executions(&ops, take, w.role) <= executions(&ops, post, r.role) {
+                    break;
+                }
+                let Some((start, _)) = levels
+                    .iter()
+                    .filter(|(start, end)| *start < take && take <= *end)
+                    .filter(|(start, end)| !(*start < post && post <= *end))
+                    .max_by_key(|(start, _)| *start)
+                else {
+                    break;
+                };
+                take = *start;
+            }
+            let take_count = executions(&ops, take, w.role);
+            let post_count = executions(&ops, post, r.role);
+            if take_count != post_count {
+                let nests = |at: usize| -> Vec<(usize, usize)> {
+                    levels
+                        .iter()
+                        .filter(|(start, end)| *start < at && at <= *end)
+                        .copied()
+                        .collect()
+                };
+                return Err(crate::status::internal_bug(format_args!(
+                    "reg_sync: a Wrap take runs {take_count} time(s) at {take} and its post runs {post_count} time(s) at {post}, so their counts differ and the semaphore cannot balance; the take's loops are {:?} and the post's are {:?} ({edge:?}, read at {}, write at {})",
+                    nests(take),
+                    nests(post),
+                    r.at,
+                    w.at
+                )));
+            }
+            seams.push((edge, r.at + 1, take));
         }
     }
     // One hand-off, however many bodies name it. Nested loops report the same
