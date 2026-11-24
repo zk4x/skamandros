@@ -1685,6 +1685,52 @@ documented `read_intf_sel=15` pack gap (§4), so its gate is card-only.
 `.so` rebuilt from this commit (`target/release/libskamandros.so`,
 sha256 prefix `e76b383734f2f61e`) for the zyx2 runs.
 
+## 54. The L1-word carrier holds N edges, one word per hand-off (2026-11-24, landed)
+
+**Change** (`src/optimize.rs`, `select_carrier` extracted from `reg_sync`).
+
+- Selection: the old rule first, in the old order (one Seam, one post, one
+  take, no data — a body the old carrier moved keeps its edge and its single
+  word bit for bit); past that any edge may be carried, cheapest first, one
+  word per seam entry and one per data entry. Words are counted, not edges:
+  refusal names the true counts (`{excess} edge(s) over the Sync Unit's {7}
+  need {words} L1 words, more than the {8} ...`), and the cap is still
+  `L1_SEMS - RESERVED` = 8.
+- Mechanics per carried hand-off: post = `L1WaitFree` + `TensixSync` +
+  `L1Post` on its own word, take = one `L1Wait` on that word. Posts run in
+  the producer's stream order and earlier takes already waited on earlier
+  words, so one wait replaces the Sync Unit's batched rank. Init per word:
+  take site before post site starts at 1. `verify` and the pacing model
+  already key words by address, so both cover N words unchanged; `pacing`
+  stays the final proof.
+- Why one word per hand-off and not per edge: tokens on a shared counter are
+  fungible, so a take could spend another slot's token; a word per hand-off
+  keeps take-consumes-own-post identity with the same discipline the Sync
+  Unit's per-slot ranks enforce.
+
+**Measured (host-side, this tree).** K-split chunks=4 (8 edges, 1 over) was
+refused `1 edge(s) over ... only 0 such edge(s) exist` and now compiles, its
+one hand-off (`Math -> Unpack` Wrap) on one word. The fused 48-head body (9
+edges, 2 over) was refused `2 edge(s) over ... only 1 such edge(s) exist`
+and now passes `reg_sync` with two words and passes `pacing::check`; its
+full `compile` stops one step later at the CB arena (`cb arena ends at
+1597376, past L1`, `TT_ERROR_L1_ARENA`) — a capacity refusal, not a seam
+one, and pre-existing (the body never reached the arena while the seams
+refused it). No real 2-over body that fits L1 exists in the corpus: the
+ordered 6246-byte K-split program of §51 is unreproducible (every exact
+builder variant yields ~5060 B / 1-over or fewer).
+
+**Gates.** `cargo test --release --lib`: 147 passed + 4 new (151 total), 0
+failed. New: `one_over_edge_rides_one_l1_word` (c4 fixture, 1 word, pacing
+Ok), `two_over_edges_ride_two_l1_words` (fused fixture, 2 words, pacing Ok),
+`two_over_single_handoffs_need_two_words` + `ten_words_do_not_fit_eight`
+(`select_carrier` directly: 9×1 → 2 words; 9×5 → refused naming 10 words
+over 8). Fixtures `programs/ksplit_c4.ir` (from
+`q4_0::gemm4_fused_bf16_program(544, 160, 0, 4)`) and
+`programs/gdn_fused_full.ir` (from `gdn_fused::fused_program(48)`).
+`SKAM_EDGES=1` edge sets byte-identical pre/post on silu, residual, dense
+band, ksplit-c1 and ksplit-c2 (five diffs, all empty).
+
 ## 53. Widen the L1-word seam carrier from one Seam edge to N (PARTIAL — diagnosis only, no code change)
 
 **Ordered.** `reg_sync`'s carrier holds one Seam edge (one post, one take);
