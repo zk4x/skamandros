@@ -1684,3 +1684,48 @@ running the rolling-1024 warm launch alone in its own process.
 documented `read_intf_sel=15` pack gap (§4), so its gate is card-only.
 `.so` rebuilt from this commit (`target/release/libskamandros.so`,
 sha256 prefix `e76b383734f2f61e`) for the zyx2 runs.
+
+## 53. Cheaper gather (PARTIAL — survey and mapping only, no code change)
+
+**Task.** Port metalium's cheaper gather (metalium-rs perf-log W2,
+2026-11-14: 386 → 260 cycles/2 KiB tile; 1.7B prefill +11/+10/+7% at
+32/128/256 tokens; zyx2 NOTES lever-survey row 11, UNAPPLIED,
+compiler-side) for the zyx2 Q4_0 prefill/decode dequant gather path.
+
+**Reference mapped (metalium-rs `2d657ac`, read-only).**
+`crates/tt-isa/src/dm.rs::ReadPlan`: one plain READ entry's NoC
+request made in one step from what a record's reads share (usable
+channels, tile, txn), with `Descriptor::decode` + `DramMove::new`
+checks; held entry-for-entry by host test
+`a_read_plan_makes_what_the_general_path_makes`.
+`crates/tt-firmware/src/mover.rs::PlannedReads` (`run_record`): such a
+read straight to the NoC (`Sink::read`, no entry between), a run of
+them one `noc::ReadBatch` (in-flight room + initiator key held, one
+fence at end, ended before any other entry and at record end);
+`Sink::entry` out of line (inlined copies cost B ~5 KiB and moved the
+per-chunk code after it, −14% on a no-gather product; B's I-cache is
+~4 KiB). Remainder per tile (fewer, larger contiguous-strip reads) is
+a layout change, explicitly not this lever.
+
+**Skamandros analog (this tree @ `2d09415`).** The lowering-side
+equivalent of the per-entry decode is `src/lower.rs::emit_request` +
+`interleaved_address` (`:9521`, `:9361`): every request re-emits Lw
+page_bytes/banks, units-per-page Div, page Div/Rem, stripe Mul/Add,
+channel-table Lw×2 — the hoistable invariant is page_bytes/banks/units
+per (block, dtype, access), i.e. the `ReadPlan`. The batching half
+already holds: completion drains once per block at the cb hand-off
+(`drain_niu`), not per request. The firmware-side equivalent is
+`firmware/src/mover.rs::record_entry`/`run_record` (`:1052`: general
+path "a third of a gathered tile's cost"), served by the shared
+tt-isa symlink (`/home/x/Dev/rust/tt-isa`, NOT the stale
+`/tmp/opencode/tt-isa` checkout, which has no `dm.rs`/`record.rs`).
+
+**Next step.** (1) Check whether shared tt-isa already carries
+`ReadPlan`/`expand_reads_into`/`Sink`; if not, vendor the two host +
+firmware halves behind the existing host-equivalence test shape.
+(2) Lowering half: hoist page_bytes/banks/units into per-copy setup
+regs threaded through `emit_request`/`narrow_pair` (MOVER_POOL has 10;
+check pressure). Gates: full lib suite green, gather-adjacent tests
+byte-identical, then zyx2 `tests/prefill_proj.rs` before/after wall +
+0 differing with this worktree's own `.so` (flock, timeout 70, first
+non-zero stops, no resets). No card run started this turn.
