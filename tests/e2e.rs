@@ -11762,15 +11762,15 @@ fn a_banded_multicast_matmul_is_the_same_product() {
 /// 840, so it divides every possible Blackhole channel count and the tensor
 /// allocated right after the weight begins exactly at page `P` on every
 /// channel the card has: a harvested part with seven channels, not just the
-/// full eight. Tile `T = 2 * (P + 1) + 1` names page `P + 1`, the second page
-/// of that next tensor, plus the page's second bf16 tile (2048 bytes in), so
-/// its byte offset is (P + 1) * 4096 + 2048 = 2^31 + 2_854_912.
+/// full eight.
 ///
-/// The next tensor's pages `P`, `P + 1` and `P + 2` carry three different
-/// constants, so the answer says which page the read landed in: `P` holds
-/// 1111 (a read one page low), `P + 1` holds 1 (the read names this page,
-/// and a tile of ones against the activation's tile of ones is 32), and
-/// `P + 2` holds 2222 (a read one page high). Uninitialised DRAM is none of
+/// The weight's last page `P - 1` is written with 1111 by a one-tile launch
+/// before the read, at byte offset (P - 1) * 4096 + 2048 = 2^31 + 2_914_304;
+/// the next tensor's page 0 is 1 (its second half is what the read names) and
+/// its page 1 is 2222. Tile `T = 2 * P + 1` names page `P`, the second half,
+/// at byte offset P * 4096 + 2048 = 2^31 + 2_918_400. The answer therefore
+/// says which page the read landed in: 1111 x 32 is one page low, 32 is the
+/// named page, and 2222 x 32 is one page high. Uninitialised DRAM is none of
 /// them.
 ///
 /// This is the shape of the lm head's failure: a bf16 tile in a 4 KiB page, at
@@ -11785,8 +11785,18 @@ fn a_striped_page_past_two_gibibytes_is_addressed_by_its_page_index() {
     // the card reports (this part has seven, one fused).
     const P: usize = 525_000;
     const PAGE: usize = 4096;
-    // The bf16 tile `T`: next page 1, second half.
-    const T: usize = 2 * (P + 1) + 1;
+    // The bf16 tile `T`: page `P`, second half.
+    const T: usize = 2 * P + 1;
+    // The weight's last page, second half: the tile the pre-launch writes.
+    const T_LAST: usize = 2 * (P - 1) + 1;
+    const WRITE: &str = "\
+grid 1,1
+%src = param bf16 1024
+%dst = param bf16 1075200000
+%cb = buffer bf16 32,32
+copy 32,32 %cb [0] = %src [0]
+copy 32,32 %dst [1049999] = %cb [0]
+";
     const PROGRAM: &str = "\
 grid 1,1
 %i = param i32 0
@@ -11857,17 +11867,25 @@ copy 32,32 %out [0] = %bo [0]
         "output: {}",
         take_error(&free, err)
     );
+    let mut warm = 0u64;
+    assert_eq!(
+        unsafe { alloc(1024 * 2, PAGE, &mut warm, &mut err) },
+        TT_OK,
+        "warm: {}",
+        take_error(&free, err)
+    );
 
-    // `next`'s pages P, P+1 and P+2: a read one page low, the page the tile
-    // names, and a read one page high. Each page's second bf16 tile carries
-    // its constant, because the tile names the page's second half.
+    // The next tensor's page 0 (the named page), page 1 (one page high) and
+    // page 2: each page's second bf16 tile carries its constant, because the
+    // tile names the page's second half.
     let one: [u8; 2] = 0x3F80u16.to_le_bytes();
     let low_bits = truncate_to_bf16(1111.0);
     let high_bits = truncate_to_bf16(2222.0);
-    let low: [u8; 2] = low_bits.to_le_bytes();
+    let far_bits = truncate_to_bf16(3333.0);
     let high: [u8; 2] = high_bits.to_le_bytes();
+    let far: [u8; 2] = far_bits.to_le_bytes();
     let mut pages = vec![0u8; 3 * PAGE];
-    for (page, constant) in [low, one, high].iter().enumerate() {
+    for (page, constant) in [one, high, far].iter().enumerate() {
         for half in pages[page * PAGE + PAGE / 2..(page + 1) * PAGE].chunks_exact_mut(2) {
             half.copy_from_slice(constant);
         }
@@ -11886,6 +11904,50 @@ copy 32,32 %out [0] = %bo [0]
         "upload activation: {}",
         take_error(&free, err)
     );
+    // The one-tile source of the pre-launch, which writes the weight's last
+    // page: a read one page low has to answer 1111, not the next tensor's page.
+    let warm_bytes: Vec<u8> = low_bits
+        .to_le_bytes()
+        .iter()
+        .cycle()
+        .take(1024 * 2)
+        .copied()
+        .collect();
+    assert_eq!(
+        unsafe { h2d(warm, warm_bytes.as_ptr(), warm_bytes.len(), &mut err) },
+        TT_OK,
+        "upload warm tile: {}",
+        take_error(&free, err)
+    );
+
+    // Write weight tile `T_LAST` (page `P - 1`, second half) before the read,
+    // so the page below the named one is a known constant.
+    let mut write_module: *mut c_void = std::ptr::null_mut();
+    let code = unsafe {
+        compile(
+            WRITE.as_ptr().cast(),
+            WRITE.len(),
+            &mut write_module,
+            &mut err,
+        )
+    };
+    assert_eq!(code, TT_OK, "compile write: {}", take_error(&free, err));
+    let write_params = [warm, weight];
+    let code = unsafe {
+        launch(
+            write_module,
+            write_params.as_ptr(),
+            write_params.len(),
+            &mut err,
+        )
+    };
+    assert_eq!(code, TT_OK, "ttLaunch write: {}", take_error(&free, err));
+    assert_eq!(
+        unsafe { unload(write_module, &mut err) },
+        TT_OK,
+        "unload write: {}",
+        take_error(&free, err)
+    );
 
     let mut module: *mut c_void = std::ptr::null_mut();
     let code = unsafe {
@@ -11897,8 +11959,8 @@ copy 32,32 %out [0] = %bo [0]
         )
     };
     assert_eq!(code, TT_OK, "compile: {}", take_error(&free, err));
-    // `%i` is the bf16 tile index: page `P + 1`, second half, at byte offset
-    // `T * 2048 = 2^31 + 2_854_912`.
+    // `%i` is the bf16 tile index: page `P`, second half, at byte offset
+    // `T * 2048 = 2^31 + 2_918_400`.
     let params = [T as u64, activation, weight, output];
     let code = unsafe { launch(module, params.as_ptr(), params.len(), &mut err) };
     assert_eq!(code, TT_OK, "ttLaunch: {}", take_error(&free, err));
@@ -11918,9 +11980,8 @@ copy 32,32 %out [0] = %bo [0]
         assert_eq!(
             *value,
             32.0,
-            "datum {i}: tile {T} (page {}, half 1, byte offset {}) read {value}, not 32; \
+            "datum {i}: tile {T} (page {P}, half 1, byte offset {}) read {value}, not 32; \
              one page low is {low_bits:#x} x 32, one page high is {high_bits:#x} x 32",
-            P + 1,
             T * 2048,
         );
     }
