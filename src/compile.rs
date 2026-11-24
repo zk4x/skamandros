@@ -301,7 +301,7 @@ pub fn parameter_kinds(k: &Kernel) -> Vec<ParamKind> {
             // mover access names, and the size a contiguous buffer is
             // described with.
             crate::ir::Op::Param { dtype, .. } => kinds.push(ParamKind::Tensor {
-                page: crate::lower::TILE_DATUMS * u32::from(dtype.bytes()),
+                page: dtype.tile_bytes(),
             }),
             crate::ir::Op::Variable { .. } => kinds.push(ParamKind::Scalar),
             _ => {}

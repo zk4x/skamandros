@@ -1403,6 +1403,7 @@ fn lane_format(dtype: DType) -> u32 {
         DType::F32 | DType::Tf32 => tt_isa::arch::blackhole::sfpu::mod0_fmt::FP32,
         DType::I32 | DType::Bool => tt_isa::arch::blackhole::sfpu::mod0_fmt::INT32,
         DType::Bf16 => tt_isa::arch::blackhole::sfpu::mod0_fmt::BF16,
+        DType::Bfp8 => todo!("a bfp8 datum has no lane format: only the unpacker expands it"),
     }
 }
 
@@ -1411,6 +1412,7 @@ fn lane_format(dtype: DType) -> u32 {
 fn l1_format(dtype: DType) -> u32 {
     match dtype {
         DType::Bf16 => DATA_FORMAT_BF16,
+        DType::Bfp8 => DATA_FORMAT_BFP8_B,
         _ => DATA_FORMAT_FP32,
     }
 }
@@ -1469,6 +1471,14 @@ fn dst_format(dst_is_16_bit: bool) -> u32 {
 const DATA_FORMAT_FP32: u32 = 0;
 const DATA_FORMAT_TF32: u32 = 4;
 const DATA_FORMAT_BF16: u32 = 5;
+/// `Bfp8_b`, tt-metal's 8-bit-exponent block float (`DataFormat::Bfp8_b = 6`).
+/// The unpacker's `InDataFormat`/`OutDataFormat` are both this code point
+/// (identity); the register it writes is `BF16`, or `TF32` when the `Dst` bank
+/// is 32-bit (`tt_llk_blackhole/common/inc/cunpack_common.h`, the `Bfp8_b`
+/// format-conversion arm: "ISA config: identity (InDataFormat ==
+/// OutDataFormat). The actual register content is TF32 (when
+/// fp32_dest_acc_en, SrcA/SrcB) or BF16 (otherwise)").
+const DATA_FORMAT_BFP8_B: u32 = 6;
 const DATA_FORMAT_INT32: u32 = 8;
 
 /// The unpacker's tile descriptor, tt-metal's `unpack_tile_descriptor_t`
@@ -1506,6 +1516,13 @@ fn unpack_config(
     ch1_z_stride: u32,
     tail: bool,
 ) -> Result<(), ttStatus> {
+    if dtype == DType::Bfp8 {
+        let status = ttStatus::TT_ERROR_DATAPATH_DTYPE;
+        eprintln!(
+            "libskamandros: {status}: a bfp8 page has no unpack-to-Dst arm; it is a Src operand the Matrix Unit reads"
+        );
+        return Err(status);
+    }
     // `In_data_format` is the L1 datum's own format; the `Dst` side is the
     // kernel's one width. The lane's format (`SFPLOAD`/`SFPSTORE`) is the third
     // choice and lives in the ops.
@@ -1585,6 +1602,10 @@ fn src_unpack_config(
     let out = match dtype {
         DType::Bf16 => DATA_FORMAT_BF16,
         DType::Tf32 => DATA_FORMAT_TF32,
+        // Identity: `Bfp8_b` in L1 and in the out-format field. The hardware
+        // expands it to `BF16`/`TF32` in `Src` itself, which is why no SFPU
+        // step is needed between the unpack and the Matrix Unit.
+        DType::Bfp8 => DATA_FORMAT_BFP8_B,
         _ => {
             let _ = dtype;
             let status = ttStatus::TT_ERROR_DATAPATH_DTYPE;
@@ -2530,6 +2551,11 @@ fn pack_config(
     dst_is_16_bit: bool,
     mask: PackMask,
 ) -> Result<(), ttStatus> {
+    if dtype == DType::Bfp8 {
+        let status = ttStatus::TT_ERROR_DATAPATH_DTYPE;
+        eprintln!("libskamandros: {status}: the packer writes no bfp8 page");
+        return Err(status);
+    }
     // `Out_data_format` is the L1 datum's own format; `In_data_format` is the
     // kernel's `Dst` width. In 16-bit mode the packer reads a 16-bit `Dst` (two
     // bytes per datum, so half the row stride) and its conversion is the

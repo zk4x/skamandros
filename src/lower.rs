@@ -2342,14 +2342,18 @@ fn lower_with(k: &Kernel, data_base: u32, target: Target) -> Result<MachineKerne
                 let dt_a = types.of(a).dtype;
                 let dt_b = types.of(b).dtype;
                 let dtype = types.of(acc).dtype;
-                // The operands share a dtype; the accumulator may be wider
-                // (bf16 operands accumulate in f32), never narrower.
+                // Each operand is a `Src` register format; the two may differ
+                // (a bfp8 weight times a bf16 activation). The accumulator may
+                // be wider than either, never narrower; `tf32` needs the
+                // 32-bit bank because only there does the unpacker produce it.
                 if !dt_a.is_float()
-                    || dt_a != dt_b
-                    || (dt_a == crate::ir::DType::F32 && dtype == crate::ir::DType::Bf16)
+                    || !dt_b.is_float()
+                    || ((dt_a == crate::ir::DType::Tf32
+                        || dt_b == crate::ir::DType::Tf32)
+                        && dtype == crate::ir::DType::Bf16)
                 {
                     let _ = (at, dt_a, dt_b, dtype);
-                    eprintln!("libskamandros: {}: matmul {a}:{dt_a:?} x {b}:{dt_b:?} into {acc}:{dtype:?}: operands must be equal floats and not narrower than the accumulator", ttStatus::TT_ERROR_MATMUL_DTYPE);
+                    eprintln!("libskamandros: {}: matmul {a}:{dt_a:?} x {b}:{dt_b:?} into {acc}:{dtype:?}: operands must be floats and a tf32 operand needs a 32-bit accumulator", ttStatus::TT_ERROR_MATMUL_DTYPE);
                     return Err(ttStatus::TT_ERROR_MATMUL_DTYPE);
                 }
                 // The accumulator is the `Dst` width; a `bf16` accumulator in a
@@ -7391,10 +7395,16 @@ fn copy_to(
     let index = *param.get(&argument).ok_or(ttStatus::TT_ERROR_COPY_ENDS)?;
     // The index is in access units, so one step is the unit's bytes: the
     // request's length (`bytes`). [`interleaved_address`] derives the parameter
-    // page and the byte inside it from the index.
-    let bytes = (access[0] * access[1])
-        .checked_mul(dtype.bytes())
-        .ok_or(ttStatus::TT_ERROR_PARAM_OFFSET_OVERFLOW)?;
+    // page and the byte inside it from the index. A bfp8 unit is a whole tile
+    // with its exponent block; every other dtype's unit is `datums * bytes`
+    // even when the unit is a row run, which has no `RegShape` of its own.
+    let bytes = if dtype == crate::ir::DType::Bfp8 {
+        crate::ir::unit_of(access, dtype)?.2
+    } else {
+        (access[0] * access[1])
+            .checked_mul(dtype.bytes())
+            .ok_or(ttStatus::TT_ERROR_PARAM_OFFSET_OVERFLOW)?
+    };
     // A vector index is one base per datum: one request per lane, each base read
     // out of the page the index load copied.
     let lanes = match types.of(offset).shape {
@@ -7739,9 +7749,7 @@ fn strip_to(
         _ => return Err(ttStatus::TT_ERROR_NOT_A_BUFFER),
     };
     let (_, _, page_bytes) = unit_of(page, dtype)?;
-    let bytes = (access[0] * access[1])
-        .checked_mul(dtype.bytes())
-        .ok_or(ttStatus::TT_ERROR_PARAM_OFFSET_OVERFLOW)?;
+    let bytes = crate::ir::unit_of(access, dtype)?.2;
     if bytes != page_bytes {
         // A strip moves whole pages; a narrower access is not a long request.
         return Err(crate::status::internal_bug(
@@ -8286,10 +8294,7 @@ fn expand_to(
             return Err(ttStatus::TT_ERROR_NOT_A_BUFFER);
         }
     };
-    let page_bytes = page[0]
-        .checked_mul(page[1])
-        .and_then(|datums| datums.checked_mul(dtype.bytes()))
-        .ok_or(ttStatus::TT_ERROR_NOC_REQUEST_BYTES)?;
+    let page_bytes = crate::ir::page_bytes(dtype, page);
     let len = page_bytes;
     if len == 0 || len > tt_isa::arch::blackhole::noc::niu::MAX_REQUEST_BYTES {
         let _ = (len, page);
@@ -10002,6 +10007,11 @@ fn cast_lanes(from: DType, to: DType, a: LReg, d: LReg, t: LReg) -> Result<Vec<M
         (DType::Tf32, _) | (_, DType::Tf32) => {
             let _ = (a, d, t);
             eprintln!("libskamandros: {}: cast {from:?} -> {to:?} touches tf32, which the datapath has no lane conversion for", ttStatus::TT_ERROR_DATAPATH_DTYPE);
+            return Err(ttStatus::TT_ERROR_DATAPATH_DTYPE);
+        }
+        (DType::Bfp8, _) | (_, DType::Bfp8) => {
+            let _ = (a, d, t);
+            eprintln!("libskamandros: {}: cast {from:?} -> {to:?}: bfp8 is an L1 page the unpacker expands, not a lane datum", ttStatus::TT_ERROR_DATAPATH_DTYPE);
             return Err(ttStatus::TT_ERROR_DATAPATH_DTYPE);
         }
         (DType::Bf16, _) | (_, DType::Bf16) => {
