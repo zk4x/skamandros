@@ -583,6 +583,114 @@ copy 1,32 %b [%i] = %w [%i]
     );
 }
 
+/// A row run is `m` rows of a tile page moved as two face runs. The run's start
+/// row is the parameter index's low five bits, and it must stay inside one
+/// 16-row face band: a run that ends in the next band is not one run per face,
+/// so it is refused at lowering rather than emitted as a wrong request.
+#[test]
+fn a_row_run_stays_inside_one_face_band() {
+    use ttStatus as S;
+    let compile = |text: &str| Kernel::parse(text).and_then(|k| compile::compile(&k));
+    for (shape, base) in [
+        ("4,32", 0),
+        ("4,32", 4),
+        ("4,32", 12),
+        ("8,32", 0),
+        ("8,32", 8),
+        ("16,32", 0),
+        ("16,32", 16),
+    ] {
+        let text = format!(
+            "\
+grid 1,1
+%p = param f32 1024
+%o = param f32 1024
+%b = buffer f32 32,32
+copy {shape} %b [0] = %p [{base}]
+copy 32,32 %o [0] = %b [0]
+"
+        );
+        compile(&text)
+            .unwrap_or_else(|e| panic!("a {shape} run at row {base} is two face runs: {e:?}"));
+    }
+    let refused = |shape: &str, base: i32| {
+        let text = format!(
+            "\
+grid 1,1
+%p = param f32 1024
+%o = param f32 1024
+%b = buffer f32 32,32
+copy {shape} %b [0] = %p [{base}]
+copy 32,32 %o [0] = %b [0]
+"
+        );
+        match Kernel::parse(&text) {
+            Ok(k) => compile::compile(&k).expect_err("the run crosses a face band"),
+            Err(e) => e,
+        }
+    };
+    // 14..17 and 12..19 cross rows 16; 8..23 starts at row 8 and crosses.
+    for (shape, base) in [("4,32", 14), ("8,32", 12), ("16,32", 8), ("16,32", 20)] {
+        assert_eq!(
+            refused(shape, base),
+            S::TT_ERROR_ACCESS_SHAPE,
+            "a {shape} run at row {base} crosses a 16-row face band"
+        );
+    }
+    // The start row has to fold: a loop index names no row this pass can check.
+    let dynamic = "\
+grid 1,1
+%p = param f32 1024
+%o = param f32 1024
+%b = buffer f32 32,32
+%n = const i32 4
+%k = loop %n
+copy 4,32 %b [0] = %p [%k]
+copy 32,32 %o [0] = %b [0]
+endloop
+";
+    assert_eq!(
+        compile(dynamic).expect_err("a run start that does not fold is refused"),
+        S::TT_ERROR_ACCESS_SHAPE,
+        "a run's start row must fold"
+    );
+    // A run crosses a page too, and the page rule still refuses it.
+    assert_eq!(
+        refused("16,32", 24),
+        S::TT_ERROR_ACCESS_SHAPE,
+        "24..39 crosses the page that ends at row 32"
+    );
+    // The run is one `copy`, so it stays one write into one page: the hand-off
+    // is one reserve and one push, exactly as a tile copy has.
+    let text = "\
+grid 1,1
+%p = param f32 1024
+%o = param f32 1024
+%b = buffer f32 32,32
+copy 4,32 %b [0] = %p [0]
+copy 32,32 %o [0] = %b [0]
+";
+    let k = Kernel::parse(text).expect("the run parses");
+    let k = crate::unroll::unroll(&k).expect("no loops");
+    let k = crate::unfold::unfold(&k).expect("no unfolded op");
+    let k = crate::fuse_matmul_transpose::fuse_matmul_transpose(&k).expect("no transpose");
+    let mut k = crate::mover::add_movers(&k).expect("the run stages");
+    crate::sync_cbs::sync_cbs(&mut k).expect("the run's hand-off");
+    let (mut reserves, mut pushes) = (0, 0);
+    for (_, op) in k.ops() {
+        match *op {
+            Op::Reserve { .. } => reserves += 1,
+            Op::Push { .. } => pushes += 1,
+            _ => {}
+        }
+    }
+    assert_eq!(
+        (reserves, pushes),
+        (1, 1),
+        "a row run is one write into one page"
+    );
+}
+
 /// A narrow `load`/`store` names the page that holds its unit: a `1,32` page is
 /// the value, so the run is sixteen datums to a `Dst` row. A tile-holding page
 /// read as a narrow value is loud `TT_TODO_ACCESS_SHAPE` when the value lands in

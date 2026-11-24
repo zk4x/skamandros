@@ -231,6 +231,11 @@ pub enum RegShape {
     Row,
     /// A 32x32 tile.
     Tile,
+    /// `m` consecutive rows of a tile page, `m` in `2..32`: `m * 32` datums
+    /// that a parameter's face layout gathers as two contiguous face runs
+    /// (one per face half of the rows). A single row is [`RegShape::Row`], a
+    /// whole page is [`RegShape::Tile`].
+    RowRun { m: Dim },
     /// A block of `m` x `n` tiles: tt-metal's `out_subblock_h x
     /// out_subblock_w`, tt-lang's `ttl.block`. The shape is the block's tile
     /// counts, not datums.
@@ -244,6 +249,7 @@ impl RegShape {
             RegShape::Scalar => 1,
             RegShape::Column | RegShape::Row => 32,
             RegShape::Tile => 32 * 32,
+            RegShape::RowRun { m } => 32 * m,
             RegShape::Block { m, n } => 32 * 32 * m * n,
         }
     }
@@ -252,7 +258,7 @@ impl RegShape {
     /// repeat a per-tile sequence need no special case.
     pub const fn tiles(self) -> (Dim, Dim) {
         match self {
-            RegShape::Tile => (1, 1),
+            RegShape::Tile | RegShape::RowRun { .. } => (1, 1),
             RegShape::Block { m, n } => (m, n),
             _ => (1, 1),
         }
@@ -282,7 +288,7 @@ impl ReduceDim {
             RegShape::Row => ReduceDim::Col,
             RegShape::Column => ReduceDim::Row,
             RegShape::Scalar => ReduceDim::Scalar,
-            RegShape::Tile | RegShape::Block { .. } => return None,
+            RegShape::Tile | RegShape::RowRun { .. } | RegShape::Block { .. } => return None,
         })
     }
 }
@@ -1205,6 +1211,9 @@ fn cb_pages(shape: [Dim; 2], dtype: DType) -> Result<([Dim; 2], Dim), ttStatus> 
         RegShape::Row => [1, 32],
         RegShape::Column => [32, 1],
         RegShape::Tile => [32, 32],
+        // A row run is an access unit, not a page: `unit_of` never hands one
+        // back for a buffer, whose pages stay rows, columns, tiles or blocks.
+        RegShape::RowRun { m } => [m, 32],
         // A buffer is a list of tile pages, however its block is shaped: a
         // shape of `m x n` tiles is `m * n` pages.
         RegShape::Block { m, n } => {
@@ -1230,6 +1239,9 @@ pub(crate) fn access_shape(shape: [Dim; 2]) -> Result<RegShape, ttStatus> {
         (1, _) if b == 32 => RegShape::Row,
         (_, 1) if a == 32 => RegShape::Column,
         _ if a == 32 && b == 32 => RegShape::Tile,
+        // `m` consecutive rows of a page, `2..32`. One row is `Row` and a
+        // whole page is `Tile`; the run is the unit a copy moves, not a page.
+        _ if b == 32 && a < 32 => RegShape::RowRun { m: a },
         _ if a % 32 == 0 && b % 32 == 0 => RegShape::Block {
             m: a / 32,
             n: b / 32,
@@ -1595,7 +1607,7 @@ impl Kernel {
                         return Err(ttStatus::TT_ERROR_COPY_CAST);
                     }
                     let unit = access_shape(shape)?;
-                    if !matches!(unit, RegShape::Row | RegShape::Tile) {
+                    if !matches!(unit, RegShape::Row | RegShape::RowRun { .. } | RegShape::Tile) {
                         eprintln!("libskamandros: copy {id} unit {unit:?}");
                         return Err(ttStatus::TT_ERROR_COPY_UNIT);
                     }
@@ -1623,7 +1635,9 @@ impl Kernel {
                     let fits = if unit == unit_shape {
                         moved == held
                     } else {
-                        unit == RegShape::Row && unit_shape == RegShape::Tile && moved <= held
+                        matches!(unit, RegShape::Row | RegShape::RowRun { .. })
+                            && unit_shape == RegShape::Tile
+                            && moved <= held
                     };
                     if !fits {
                         eprintln!("libskamandros: copy {id} {moved}/{held} {unit:?}/{unit_shape:?}");
@@ -2145,9 +2159,9 @@ impl Kernel {
             RegShape::Scalar => 1,
             RegShape::Row | RegShape::Column => 32,
             RegShape::Tile => 1024,
-            // An index is one page or one lane, never a whole block.
-            RegShape::Block { .. } => {
-                eprintln!("libskamandros: offset {value} block shape {:?}", info.shape);
+            // An index is one page or one lane, never a run or a whole block.
+            RegShape::RowRun { .. } | RegShape::Block { .. } => {
+                eprintln!("libskamandros: offset {value} run or block shape {:?}", info.shape);
                 return Err(ttStatus::TT_ERROR_OFFSET_NOT_INDEX);
             }
         })

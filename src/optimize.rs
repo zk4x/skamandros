@@ -1148,6 +1148,7 @@ pub fn verify(m: &MachineKernel) -> Result<(), ttStatus> {
                 | MirOp::Sw { .. }
                 | MirOp::NiuPoll { .. }
                 | MirOp::NiuReadsFlushed { .. }
+                | MirOp::NiuWritesFlushed { .. }
                 | MirOp::CmdbufWrReg { .. }
                 | MirOp::CmdbufIssue { .. }
                 | MirOp::RoccPoll { .. }
