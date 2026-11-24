@@ -1170,29 +1170,31 @@ fn args_for(
     tile: NocCoord,
 ) -> Result<[(Niu, Vec<u32>); 2], ttStatus> {
     let mut arrays = [(Niu::Noc0, Vec::new()), (Niu::Noc1, Vec::new())];
+    // These are per launch, not per site: the reader and writer words differ
+    // only in the NoC their DRAM endpoints name. Read the channel width once
+    // and borrow each layout instead of cloning its channel bases: the words
+    // are composed, the allocation table is not copied.
+    let channel_bytes = device.dram_channel_bytes()?;
+    let tile_word = me_hi(tile);
     for (niu, args) in arrays.iter_mut() {
+        args.reserve(8 + module.params.len() * (2 * crate::mover::MAX_BANKS + 2));
         // The collective tables: the sites every `expand` owns, and the
         // logical-to-physical coordinate map a rectangle or a neighbour is
         // named from. Neither depends on the tile, but both are per-tile
         // addresses staged in L1, so they ride with the launch arguments the
         // movers already read.
-        *args = vec![
+        args.extend_from_slice(&[
             grid[0],
             grid[1],
             module.iface,
-            me_hi(tile),
+            tile_word,
             module.mcast_base,
             module.coords,
             grid[0],
             grid[1],
-        ];
+        ]);
         for (index, kind) in module.params.iter().enumerate() {
             let word = params[index];
-            // The channel size is the open chip's, not Blackhole's: a Quasar
-            // channel is 1 GiB (`tt_isa::arch::quasar::dram::CHANNEL_BYTES`,
-            // `quasar_32_arch.yaml`'s `dram_view_size`), and using Blackhole's
-            // 4 GiB stride here names channel 3 of a two-channel part.
-            let channel_bytes = device.dram_channel_bytes()?;
             let (crate::compile::ParamKind::Tensor { .. }
             | crate::compile::ParamKind::TensorMut { .. }) = *kind
             else {
@@ -1209,11 +1211,10 @@ fn args_for(
                 eprintln!("libskamandros: parameter {index} is tensor address {word:#x}, which is not an interleaved DRAM allocation");
                 return Err(ttStatus::TT_ERROR_ARGUMENT);
             };
-            let bases = layout.base.clone();
             let channels = layout.base.len() as u32;
             let page = layout.page;
             let mut pairs = 0u32;
-            for base in bases {
+            for base in &layout.base {
                 let flat = u64::from(pairs) * channel_bytes + base;
                 args.push((flat % channel_bytes) as u32);
                 args.push(device.dram_hi(flat, *niu)?);
@@ -2067,10 +2068,16 @@ fn dispatch_launch(
     }
     timing.lap("reuse check");
     let slot_at = ring_slot_at(ring, slot);
-    device.stage_words(u64::from(slot_at), &args)?;
-    device.stage_words(u64::from(slot_at + writer), &writer_args)?;
+    // The reader and writer arrays are one contiguous slot region: compose
+    // them once and write the slot as one burst, with the alignment gap (when
+    // the reader width is not a multiple of 16) zero-filled.
+    let mut slot_words = Vec::with_capacity(writer as usize / 4 + writer_args.len());
+    slot_words.extend_from_slice(&args);
+    slot_words.resize(writer as usize / 4, 0);
+    slot_words.extend_from_slice(&writer_args);
+    device.write_words(u64::from(slot_at), &slot_words)?;
     // The slot's module tag: where the dispatcher finds this launch's record.
-    device.stage_words(
+    device.write_words(
         u64::from(ring_tag_hi_at(ring, slot)),
         &[record.endpoint, record.offset as u32],
     )?;
@@ -2086,7 +2093,7 @@ fn dispatch_launch(
     device.l1_fence()?;
     timing.lap("generation fence");
     let written = device.ring_head() + 1;
-    device.stage_words(descriptor_at(DESC_RING_WPTR), &[written])?;
+    device.write32_uncached(descriptor_at(DESC_RING_WPTR), written)?;
     timing.lap("write pointer");
     device.advance_ring(1);
     // The workers' argument blocks were written by the dispatcher, behind the
