@@ -1,0 +1,1686 @@
+# skamandros: card bugs found while bringing up Qwen3.5-27B
+
+Notes for the next session, in the order they bit. Each entry: what happened,
+what the compiler did, and where the fault is.
+
+## 0. The pacing model does not catch every stall (open)
+
+`pacing::check` runs in `compile::passes` and refuses a launch whose five role
+streams can block each other forever (unit tests in `src/pacing.rs`: a cycle is
+refused, an ordered hand-off and a `sum` fold inside a loop finish). It is a
+reachability model over the *streams it is given*, so it inherits two blind
+spots of the IR it reads:
+
+- **CB balance is not modelled as a fault.** The counters are L1 halfwords and
+  the model wraps them exactly like the silicon, which means a CB that one
+  role `pop`s twice does not stall in the model: `received - acked` runs negative
+  and every `reserve`/`wait` on that CB passes. That is faithful to the
+  counters and unfaithful to the *pointer* arithmetic, which is where the page a
+  consumer reads stops being the page it was handed (entry 1). A balance check
+  over the staging CBs has to be added separately — `check_cbs_balanced` runs
+  on the IR, before `lower` mints the staging CBs, so nothing counts them.
+- **`Dst` hand-offs are only the IR locks.** The per-slot `Src`/`Dst` seams
+  `reg_sync` inserts and the `Dst` section semaphores are in the model; the
+  timing between the packer's drain and the next `Sfpload` is not a wait at all,
+  so a race there cannot be seen.
+
+**Consequence for the bench.** With `TT_HARDWARE=1 cargo test --test e2e` (the
+harness shares the card), one accepted-but-stalling launch leaves the tile
+spinning and every *later* test in that process fails with
+`TT_ERROR_FIRMWARE_TIMEOUT` — cascade, not signal. The run after this check was
+added failed all 106 tests this way, and a single re-run of
+`arithmetic_ops_run_on_the_simulator` (green before) timed out again with the
+board already stranded. The reset is the user's.
+
+## 1. A program that is accepted can wedge the board (open)
+
+**Symptom.** A `rms_norm` program (`sum` fold into a `32,1` accumulator inside
+a loop) is accepted, compiled and launched, and the tile never acknowledges:
+`TT_ERROR_FIRMWARE_TIMEOUT` after the watchdog's ~1 s. The board then needs a
+reset; the launch leaves five cores spinning.
+
+**The program.** One loop walks the hidden tiles, each iteration: `copy` the
+tile page, `copy` the scaler page, `load` both, `%sq = mul %x %x`,
+`sum %acc %sq %ones`. Nothing exotic; skamandros' own `RMS_NORM` gate
+(`tests/e2e.rs::rms_norm_runs_on_the_simulator`) is the same program with
+`tiles = 96`.
+
+**What makes it complete.** Adding one more `copy` of the scaler page *before*
+the loop (a "priming" copy, as `RMS_NORM` has) makes the same program run to
+the end. The two machine kernels differ by exactly two reader ops:
+
+```
+Reader: CbReserve { cb: Cb(2), n: 1 }     <- priming copy
+Reader: CbPush { cb: Cb(2), n: 1 }
+```
+
+Nothing else differs: same CBs, same semaphore table, same streams. So the
+program that wedges and the program that runs are the same program with one
+extra published page.
+
+**What is definitely wrong.** The staging CB for the `sum`'s computed
+operand is unbalanced: over one trip the packer pushes its page **once** and the
+unpacker pops it **twice** (plus one push/one pop for the scaler page). Only the
+CB's counters are affected, and they are L1 halfwords read with `lhu` and
+compared unsigned, so `received - acked` underflows to `0xffffffff` and every
+`wait_front`/`reserve_back` on that CB passes trivially. The CB therefore
+never blocks; the ordering it should provide is gone, and the program runs on
+whatever the semaphores and timing happen to give.
+
+`sync_cbs::check_cbs_balanced` cannot see this: it runs on the IR CBs before
+the lowering, and the staging CBs are minted *by* the lowering
+(`lower::stage`, `lower::fpu_page`), so no check ever counts their pages.
+
+**Why the priming copy helps.** Unknown, and that is the open part. It is not a
+reachability deadlock: `pacing.rs` models the five role streams against the
+CBs and semaphores with the hardware's wrapping counters and both variants
+finish. The remaining suspects are the CB pointer arithmetic once a CB's
+counter runs negative (the read pointer advances twice per written page, so the
+page a role reads is not the one it was handed) and the launch's own staging.
+
+**Where to look next.** `lower.rs`'s staging pops: `fpu_broadcast`'s tail
+(~4010), `matmul_finish` (~8676) and the transpose tail (~1694) each pop staged
+operands. A value staged for one op must be popped exactly once, by the op that
+publishes it. The `sum`'s fold has no pop of its own, which is why the counts
+are `1 push / 2 pops`; the pop that appears twice has to be found by instrumenting
+those three sites with the CB id.
+
+**Workaround in the model crate.** `qwen3.8-27b-tenstorrent/src/norm.rs` keeps
+the priming copy, and says so.
+
+## 2. `Dst` slots exhausted on a multi-pass loop body
+
+**Symptom.** `TT_ERROR_DST_SLOTS_EXHAUSTED` with 22 live values for a GEMM body
+that walks K inside one loop (a `transpose` per K-block, four K-blocks per
+nibble page).
+
+**Cause.** Two separate effects, both now avoided in the kernel rather than
+fixed:
+
+- An in-device `transpose` stages its operand through the packer, so each one
+  costs a packer loop per K-block.
+- `alloc`'s live ranges are positions in `m.ops`, which is grouped *by role*.
+  The packer's ops for the whole kernel body sit at the end, so any value the
+  packer reads looks live across every pass. With four sibling loop nests (one
+  per nibble field) the pins all overlap: `passes × per-pass values` must fit in
+  eight slots.
+
+**Workaround.** One nibble field per launch (four launches instead of four
+passes) and a `W^T`-oriented page so the matmul reads `SrcB` directly.
+
+## 3. `Config::from_gguf` never read this checkpoint
+
+Not a card bug, but it blocked everything: `qwen35.vocab_size` is absent, and
+the fallback read `tokenizer.ggml.tokens` with `ints` (it is a string array).
+Fixed in the model crate with `strings`.
+
+## 4. The simulator could not run anything (fixed)
+
+**Symptom.** `TT_METAL_SIMULATOR=...` died in `tlb_translate: tlb_cfg2=0xa40`
+before the first launch — for every program, including
+`a_constant_loop_runs_on_the_simulator`. Debugging a hang therefore cost a
+board reset per attempt.
+
+**Cause.** `device.rs::tlb_words` sets the transfer window's static virtual
+channel, its buddy and its class (`device.rs`, bit 73/75/76 of the 96-bit
+`tlb_cfg`), which is what keeps a host store off per-transaction arbitration on
+silicon. libttsim Blackhole does not model them: `tlb_translate` refuses any
+`tlb_cfg2` outside `0xE7` (`~/Dev/cpp/ttsim/src/libttsim.cpp:316`), and ours was
+`0xa40` (ordering + static VC + buddy). UMD hits the same wall and answers it in
+its *simulator* TLB handle, which zeroes ordering, static VC, buddy and class
+before writing the register (`TTSimTlbHandle::configure`,
+`tt-umd/src/pcie/tt_sim_tlb_handle.cpp:66-75`).
+
+**Fix.** `Device::retarget` clears those four fields when the link is the
+simulator (`SIM_TLB_CFG2_UNMODELLED`), and writes the full word on the card.
+
+**Second fault, same symptom.** The `libttsim_bh.so` in `~/Dev/cpp/tt-sim` was
+built 2026-09-15, before the 2026-10-07 source drop; it refused
+`tensix_pacr: read_intf_sel=15`, which the current source accepts
+(`ttsim/src/tensix.cpp:2110`). The simulator has to be rebuilt from
+`~/Dev/cpp/ttsim` (`./make.py :build` → `src/_out/release_bh/libttsim.so`) and
+`TT_METAL_SIMULATOR` pointed at that, not at the stale binary.
+
+**State after the fix.** On the rebuilt Blackhole simulator 96 of the 106 e2e
+tests pass. The remaining reds are the two narrow-broadcast tests (entry 5 and
+the value bug below), the pacing model's false `TT_ERROR_PACING_DEADLOCK` on the
+benchmark shape, and `zz_bf16_neg_probe`, whose program is not IR (`version 9`
+is not a directive; `Kernel::parse` refuses it, so it is red on every target).
+
+**Quasar simulator.** `vendor/quasar/libttsim_qsr.so` opens as Quasar and 27 of
+the e2e tests pass; 73 fail, almost all at the warm-up launch with
+`TT_ERROR_DRAM_RANGE` (120), so the Quasar DRAM the driver addresses is not the
+one the simulator models. A handful fail with `TT_ERROR_GRID`.
+
+**Simulator-only gaps now skipped in the tests** (`simulator_gap`,
+`bf16_to_dst_skip`, `bf16_late_pack_skip` in `tests/e2e.rs`): a bf16 page
+unpacked straight into `Dst` (`tensix_unpacr: unpack_to_dst=1
+in_data_format=5`, `ttsim/src/tensix.cpp:3082` — bf16 is modelled into `Src`
+only), a bf16 pack with late conversion (`tensix_pacr: intermediate_format=0
+mismatches late_from_format=5`), a pack format-conversion mode
+(`pack_fmt_conv_mode=0x105`), and the matmul timing breakdown, whose host floor
+is not ordered against simulated launches. The card runs all of them.
+
+## 5. Already-recorded pre-existing red
+
+`a_broadcast_reads_its_narrow_page` is red on the card with a pristine tree.
+
+## 6. `alloc`'s live ranges are op-list positions, not a schedule (fixed)
+
+The measured failure was a one-item GDN step: ten unpack targets in one body
+against eight `Dst` slots, because `ranges` measured a value's life over
+`MachineKernel::ops`, which is **grouped by role** — every packer op sits after
+every math op, so a value the packer drains looked live from its math write to
+the end of the listing.
+
+The model that landed is one, not two:
+
+- `dst_segments` walks the lowering's own order and cuts a value's range at its
+  last **read before the next write**, so an accumulator written again in the
+  next section frees its register between sections;
+- `passes` allocates on that order (`fuse_bodies → alloc → reg_sync → locks →
+  pacing → fuse`) and `reg_sync` then derives the seams from the **physical
+  slots**, so every reuse the segments allow is one the roles pace;
+- a value defined before a loop and read in its body is extended to the loop's
+  end; one defined inside is redefined each trip.
+
+The earlier attempt — per-role ranges while `reg_sync` still keyed seams off the
+role-grouped listing — compiled and allocated and produced **wrong values**,
+which is what proved the two models cannot be separate: the reuse the ranges
+allowed was not the reuse a seam paced.
+
+Measured: the delta program now allocates 55 segments into 7 slots (3 after the
+CB fix), the attention program 3, and both launch. `rms_norm`, `delta` and the
+example suite's other kernels pass; `dense_size` still hangs on ttsim with
+`TT_ERROR_FIRMWARE_TIMEOUT` (open, see §15).
+
+
+## 7. `check` compared ids, not program positions
+
+`Kernel::check` used to clear a loop body's visibility as `visible[start..]`,
+where `start` was the *id* of the `Loop` op. Ids are not positions: a pass that
+inserts at the head mints ids above every loop's, so `EndLoop` cleared the
+inserted value's visibility and the next use was refused with
+`TT_ERROR_VALUE_OUT_OF_SCOPE`. It never showed because no pass inserted at the
+head before. It is now a per-value loop depth, compared at the use.
+
+
+## 8. A cached program placement outlived the write that displaced it
+
+**Symptom.** `a_narrow_multiply_keeps_every_datum` ran three kernels in one
+process: mul, add, mul. The third hung the tile (and on the simulator the pack
+hart died at `lw t0, 84(a6)` with `a6 = 1`, address `0x55`).
+
+**Cause.** `Device::place` skips a program write when `(tile, address, len,
+hash)` is already in `self.placed`. The programs are packed by their *actual*
+lengths (`runtime::Slots::new`), so the middle kernel's shorter math program
+moved its pack slot down to `0x407e0`, overwriting the first kernel's pack image
+from `0x408d0` up. The first kernel's `(0x408d0, 138, pack_hash)` entry was
+still there, so the third kernel's identical pack write was skipped, and the
+mailbox sent the pack hart to `0x408d0` — the middle kernel's *math* words, not
+a program. `l1_write` invalidated the staged-word cache over a write's range but
+never pruned `placed`.
+
+**Fix.** `forget_overlapping` prunes `placed` entries whose range a write
+overlaps, exactly as it prunes `staged`. `device.rs`, `forget_overlapping`.
+
+**Why it matters.** This is the shape of every "accepted program that wedges the
+tile" this log has been chasing: the tile ran a stale image whose first
+instructions were not a prologue, so a hart spun or a corner (packer/unpacker)
+waited on a hand-off nobody would post. It is invisible in the IR and in the
+per-module word listing, because both describe the module that *should* run. A
+test that launches more than one module in a process is what exposes it; a
+single-kernel bench would never show it.
+
+
+## 9. The narrow page convention: the consumer picks the layout
+
+A `1,32` or `32,1` access is narrower than a page, and one page cannot hold it
+in both layouts a consumer needs. The rule is per consumer, and it is decided by
+`mover::page_of(shape, src_only)` with `src_only = shape(offset) != Scalar ||
+src_only(value)` at `mover.rs:307`:
+
+- **Tiled page (`[32,32]`), the unit placed where the tile puts it** — face 0
+  row 0 and face 1 row 0 for a row. Required when the value is read out of
+  `Src`: `mover::src_only`'s exact list is the FPU broadcast
+  (`ir::broadcast_pair`), `Matmul { a, b }`, `Sum { x, s }` and `Max { x }`. The
+  broadcast reads `SrcB`'s row 0 of each face straight out of the tile, so no
+  unpack and no narrow packer/unpacker mode is needed. Also tiled when the
+  copy's index is a per-lane base (not a `Scalar`): an assembly fills one tile
+  row per lane.
+- **Row page, the value contiguous** (offsets `+0` and `+64` in a 128-byte f32
+  page, `+0` and one face row for a wider one) — required when the value lands
+  in `Dst`, i.e. an SFPU lane body reads it (`neg`, `add`, any lane op). One
+  linear `UNPACR` fills two `Dst` rows (`sfp_rows`'s row pair 0).
+
+The boundary is **`Src` vs `Dst`, not FPU vs SFPU**: `sum`/`max` are SFPU
+instructions whose operand comes from a `Src` scaler page, so they sit on the
+tiled side. A parameter read both ways keeps one ring per layout, because each
+`load` is its own value and `stage(buffer, page)` is keyed by the page.
+
+**What the rule does not cover, and where it was not enforced.** A page the
+program *declares* (`%v = buffer f32 1,32`) never goes through `page_of`, so
+the declaration decides the layout instead. `lower.rs`'s `Op::Load` admission let
+`page_shape == unit_shape` through whatever the consumers were, which admitted
+two programs it should have refused:
+
+- a declared row page whose value only an `Src` reader consumes — the broadcast
+  then reads face 1 at the page's face stride, past a 128-byte page. Measured on
+  the card: a constant `1.5` page returns `1.5` in lanes 0..15 and `1.0` in lanes
+  16..31; a varying page returns the *previous* launch's `1.5` there.
+- one value read both ways (`%y = mul %a %r` and `%z = neg %r`): `src_only`
+  returns false on the first non-`Src` consumer, so `page_of` picks the row page
+  and the broadcast reads the wrong layout.
+
+Both are now refused in that admission with `TT_TODO_ACCESS_SHAPE`, next to the
+existing "a tile-holding page cannot be read into `Dst` as a row" case, and
+`ir_tests::a_narrow_access_names_a_page_of_its_own_unit` holds them.
+
+**Reachability.** zyx's skamandros backend emits `1,32` pages itself
+(`Op::Storage` with `32 <= len < 1024`, `zyx/src/codegen/skamandros.rs:368`), so
+a declared row page is not only a hand-written case. The Q4_0 gemv is outside
+both holes: it declares `%bs = buffer f32 32,32` (`qwen3.8-27b/src/q4_0.rs:137`,
+`qwen3.8-27b-tenstorrent/src/q4_0.rs:177`), the tiled page its broadcast needs,
+and its scale row gathers correctly on the card (`1.609375, 1.6191406, ...` =
+row 5 to bf16).
+
+## 10. The `Dst` lock spans the reduction; the seam semaphore spans one body
+
+**The lock (tt-metal's four `tile_regs_*`).** `lock_dst` places `MathLock` at
+the cone's first `Dst` write, `MathUnlock` + `PackLock` at the pack that drains
+it, and `PackUnlock` after that pack. The reference is tt-metal's
+`programming_examples/long_matmul/kernels/compute/compute.cpp`: `tile_regs_acquire`
+*before* the `kt` reduction loop, `tile_regs_commit` after it, then
+`tile_regs_wait`, `pack_tile`, `tile_regs_release`; tt-lang records the same
+form in `docs/development/DST_Allocation.md` (quoting
+`matmul_single_core/kernels/compute/mm.cpp`) and exposes the four as explicit
+TTL ops (`include/ttlang/Dialect/TTL/IR/TTLOps.td`,
+`lib/Dialect/TTL/Transforms/ConvertTTLTileOpsToTTKernel.cpp:203-209`).
+
+Two rules follow, and both were missing:
+
+- a loop boundary does not end a cone that has not packed, so `pending` now
+  survives `Loop`/`EndLoop`; a cone that starts *inside* a body is acquired
+  before that body (once per enclosing section, not once per iteration);
+- only an op that writes `Dst` opens a cone. `Binary`/`Unary`/`Cast` over
+  scalars (the page-index arithmetic every compute role carries) were taken as
+  the cone's start, which hoisted the acquire to the top of the launch.
+
+Measured on the card before the fix: with the accumulator's clear inside the
+tile-group loop, every answer page except the last held exactly the cleared
+value (clear 1.5 -> page 0 = 1.5, page 8 = -4.625; clear 8 -> page 0 = 8.0,
+page 8 = 1.875); with the clear once before the loop every page held its own
+trip's running sum to the bit (-6.125 then -12.25). So the packer read the
+section between the clear and the accumulation of the same trip: math's
+`SemPost` (commit) is not a gate on math's own next clear, and the packer's
+`SemGet` (release) only stalls math at its *next* post. After the fix
+`semwaitfree 6` sits at the top of the outer body, before the clear, and
+`q4_0::gemm_chunk` is bit-exact at 8/16/24/320 tiles.
+
+**The seam semaphore.** `reg_sync` keys a hand-off by
+`(producer, consumer, kind, stream)`, `stream` being the innermost loop body the
+seam runs in (`levels` index + 1, 0 outside every body); it used to key by
+`(producer, consumer, kind)` with `resource` hardcoded 0. A counting semaphore's
+tokens are interchangeable only when one body paces both ends, and the rank
+bookkeeping is per body, so two bodies with different trip counts must not share
+one counter. The seam semaphores also skip `lower::LOCK_SEMS`'s reserved
+`SEM_MATH_PACK` (index 6): before, an eight-edge kernel laid a seam over the
+IR lock's counter and the pacing check refused it. `q4_acc` now uses 6 edges
+(credits 0/1/0/0/1/1), `dense42` 2, and the pacing check accepts both.
+
+**A cone that packs inside a loop takes the lock once, not once a trip.**
+`lock_dst` placed `MathLock` before the enclosing `Loop`, so the body's `pack`
+posted `SEM_MATH_PACK` (6, one token) every iteration while math took it once; a
+lagging packer then pushed the semaphore past its maximum
+(`tensix_sempost: sem=1 sem_max=1`, `rms_norm`). The lock now goes *after* the
+`Loop` marker for every loop whose body contains a pack, so each trip acquires
+and releases, and per-section reuse is paced.
+
+## 11. The launch descriptor carried the CB interface table, capping a module at 16 CBs
+
+**Symptom.** A module with more than 16 CBs compiles and then never starts:
+`install_iface` refuses with `panic_code::EXPLICIT` (firmware panic code 1) on the
+reader role, before any Tensix thread runs. Delta needed 31 CBs, attention 24;
+both died there.
+
+**Cause.** The descriptor's dump block is 16 rows of 16 words and holds the
+descriptor fields, the fan-out scratch and the completion word. The CB interface
+template (8 words a CB: size, limit, page size, page count, write pointer, read
+pointer) was staged **inline** after them, so the template region was 128 words —
+sixteen CBs. The hardware allows 32 (`riscv::cb::COUNT`) and tt-metal 64 on
+Blackhole.
+
+**Fix, and the reference.** tt-metal never carries the table: `kernel_config_msg_t`
+holds `local_cb_offset` and a 64-bit `local_cb_mask`, the table lives in the
+kernel-config region of L1 at four words a CB, and BRISC sets each core's
+interface up from `kernel_config_base + local_cb_offset` before releasing the
+TRISCs (`hw/inc/hostdev/dev_msgs.h:171-190`,
+`hw/firmware/src/tt-1xx/brisc.cc:625,646-650`,
+`impl/program/dispatch.cpp:337-344`; `NUM_CIRCULAR_BUFFERS` is 64 on Blackhole,
+32 only on Wormhole, `api/circular_buffer_constants.h:18-26`). Here the message
+now names the table instead: `DESC_IFACE_ADDR` (field 10) carries the address of
+a **pristine copy**, `plan_cbs` reserves it immediately after the live table, the
+host stages the words there, and `install_iface` installs the live table from it.
+The cap is the table itself (32 CBs), and the dump block keeps only its
+descriptor fields, scratch and completion word.
+
+## 12. The language and the compiler's forms are not the same set
+
+A program text is the portable input. Anything a pass derives — the fused
+matmul operand (`matmulT`), the CB hand-offs (`wait`/`reserve`/`push`/`pop`), the
+role section ends (`endreader`/`endcompute`), the `Dst` locks
+(`mathlock`/`mathunlock`/`packlock`/`packunlock`) — must not be writable, or the
+language becomes one compiler's internal machine form and stops being portable.
+
+`matmulT` used to parse (the fusion's text form), and the other nine words had
+parser arms or reached a later program check. All of them are now
+`TT_ERROR_PARSE`: `b_transpose` is always false from text and only
+`fuse_matmul_transpose` sets it. The printer still names them, because a dump of
+the post-pass kernel is not a program. The rule is asserted by
+`ir_tests::a_program_may_not_write_the_compilers_ops` (bare words and
+CB-taking words), so a parser arm cannot come back silently.
+
+## 13. The f32 transpose's stallwait, which only silicon needed
+
+**Symptom on the card.** The 32-bit `transpose` returned every datum with its low
+16 bits cleared (`-999` -> `-996`), in exactly the first-processed `Dst` face
+(512 of 2048 datums); reordering the faces moved the failure. ttsim was
+bit-exact, so the simulator could not show it.
+
+**Cause.** `MOVB2A` does not wait for `SrcA[MatrixUnit.SrcABank]` and `MOVD2B`
+does not wait for `SrcB[MatrixUnit.SrcBBank]`, so the dummy publications from
+`unpack_set_srcb_dummy_valid` have to be fenced. tt-metal does it at
+`llk_math_transpose_dest.h:179`:
+`STALLWAIT(STALL_MATH, WAIT_SFPU | MATH | SRCA_VLD | SRCB_VLD)`.
+
+**Fix.** `MirOp::WaitSrcValid` (`STALLWAIT` block `MATRIX`, condition
+`MATRIX_BUSY|SFPU_BUSY|0x80|0x100`) emitted immediately after the opening
+`Setrwc`. The card then transposes bit-exactly, so the earlier reading of
+`-996` as a precision limit was wrong: it was this race.
+
+## 14. A launch scalar: two defects the rope kernel found
+
+- `mul %tile %pos` read zero into the lanes while `add %zero %pos` read the launch
+  word. The scalar's staged page was not being unpacked into `Dst` for the
+  multiply: the pre-scan now treats a `scalar_page` narrow operand like a lane
+  immediate, so the tile operand is unpacked.
+- A `Dst` value defined before a loop and read inside it was reused for the
+  body's first unpack target on the second trip; `alloc` extends such a range to
+  the loop's end (`dst_segments`, §6).
+
+With both fixed, `rope` is one compiled program launched at every position and
+its workarounds (an `add`-splat and a keep-alive use after `endloop`) are gone.
+
+## 15. `dense_size` "hangs" on the simulator: it is the launch budget (closed)
+
+Not a kernel fault and not a regression: the dense sweep makes 160×1024
+matmuls, and the simulator stops a launch at `device.rs::BUDGET = 400_000`
+simulated cycles. With the budget raised the same test reports `0 wrong cells`;
+`af1a8cd` and even `63a1e89` time out identically, so the reorder/lock are not
+implicated. The sweep is now a **card-only** test (`tests/dense_size.rs` skips on
+ttsim with a printed reason and the card command), and `BUDGET` stays short so a
+genuinely stuck launch is reported quickly.
+
+## 16. A green suite can be a launch that never happened
+
+Three separate ways this hid failures in one session:
+
+- **The device is claimed.** `Kmd::open` takes a session lock; when another
+  process holds it (`… is claimed by another process (session lock N)`),
+  `Dev::TT(0).info()` fails and every test whose guard is
+  `if dev.info().is_err() { return Ok(()) }` returns `Ok` without launching.
+  `blocks` reported `8 passed` in 1.6 s while every test printed the claim
+  message and nothing else.
+- **The library path is unset.** Without `LD_LIBRARY_PATH` the same guard skips,
+  so a test "passes" in 0.00 s (seen on `rope`).
+- **A leftover process.** Killing the shell wrapper does not kill the child that
+  holds the card; two runs then contend and the later one can die by `SIGKILL`
+  with no output.
+
+Rule: a pass must print its measured line. For card work the tests must treat an
+unopenable device as a **failure**, not a skip, whenever `TT_HARDWARE=1` is set —
+and a card run must check `ps` for a leftover first.
+
+## 17. Killing a process mid-upload can wedge the board (open)
+
+After a probe was killed during the 17 GB upload, the next runs failed with
+`the DRAM barrier word at offset 0x0 of channel 0 still reads 0xffffffff` and
+`the ARC's boot-status word at 0x80030408 did not answer; the NoC is not routing
+to the ARC tile`. That is the wedged state, and it is the user's reset alone.
+Also: the killed process left the session lock held, which is how §16's vacuous
+green appeared.
+
+## 18. Individual kernels launch on the card; sequences of them fail (open)
+
+Measured on the card, one kernel per test binary with a live device:
+`cast::to_bf16` (0 of 128), `silu_gate` (1.19e-7), `residual` (0), `conv_silu`
+(8.4e-5), `l2_factors`/`l2_scale`/composed (2.4e-5 / 2.3e-4 / 2.1e-4),
+`rms_norm_factors`/`scale`/composed (2.4e-4 / 1.6e-3 / 1.5e-3). Then, in **one
+process running eight of them in sequence**, the eighth launch was refused
+(`TT_ERROR_PROGRAM_REFUSED`, panic code 1) — and a chain of eleven launches
+(`--device-prefix 0`) times out with the compute roles acked and the two mover
+roles stuck. A one-CB descriptor (`iface_words = 8`) hung with the live CB
+interface at its `iface` address holding garbage words while the descriptor
+named the pristine copy at `iface + 1024`. No cause established: the facts are
+"first launches work, later ones in the same process do not".
+
+## 19. The head's download was 32× the answer
+
+`Weights::logits_dev` downloaded each head chunk's whole page grid while the
+answer is row 0 of each page: ~30.3 MiB per token for 0.947 MiB of logits. A card
+row-pack (`step::pack_rows`, 32 pages a group) now packs the answer rows and the
+download is 0.949 MiB (2 KB over because 248,320 is not a multiple of the
+group). Values and token order unchanged; the pack's value check is card-only
+(`tensix_pacr: read_intf_sel=15` on ttsim).
+
+## 20. Prefill is sequential; the M-row lift is still owed
+
+`prefill_device` exists with the published contract (`PREFILL_CHUNK = 8`,
+returns `(M, logits)`), but its body walks `step_device` per token. The batched
+form needs M rows in the projections' `A` page (M = 1..=32 is expressible) plus
+`row_pick`/`rows_put`/`cache_append_m` glue; attention stays M=1 per query.
+
+## 21. Attention's remaining fault is its score fold/pack (open)
+
+The P×V fold is fixed (§10 and the `GAPOOL` in-place change). What remains: the
+score page holds **16 distinct scores, each twice**, with rows 16–31 stale — keys
+16–31 never reach the packed page. `attention: worst |err| 5.667e-1 at 18 of peak
+1.601e-1` against a `1e-2 * peak` gate.
+
+## 22. Where the work stands — read this first after a compaction
+
+This file is the durable memory: the chat does not survive compaction. Keep this
+section current; it is what the next session starts from.
+
+**Deliverable.** Qwen3.5-27B Q4_0 on one P100A, end to end: every forward op a
+card kernel, chained `forward1` launches, only the logits leaving the card,
+compiled once, then serving it on an OpenAI-shaped API (one client is enough;
+chunked prefill is required; no multi-user batching). Repos: `skamandros`
+(compiler) and `zyx2/examples/qwen3.8-27b-tenstorrent` (model, kernels, serving).
+
+**What exists and is measured.** The per-kernel card numbers are in §18. ttsim
+passes for the elementwise, norm, l2, conv, rope, embed, ssm and delta kernels;
+attention fails (§21); the shipped bf16 GEMM path, the bf16 cast's pack, the
+head's row-pack and the wide `dense_size` sweeps are **card-only** by
+construction (§15, §19). `step::step_device` (decode) and `prefill_device`
+(sequential for now, §20) exist; `src/serve.rs` serves in-process with one
+`next_logits` call site and metrics; the head's download is 0.949 MiB/token.
+
+**The open bug that matters most.** Individually every kernel below launches and
+measures on the card; a process that launches several *different* modules does
+not. `gemm_chunk` run alone: the first test exact (`worst |err| 0`), the second
+garbage (`2.1e34`), then `DRAM barrier … 0xffffffff` → `TT_ERROR_DEVICE`; the
+same second test **alone** passes exactly. `rope` launches two modules, four
+launches, all exact. Eight kernels in one process refused the eighth. An
+eleven-launch chain times out with compute acked and movers stuck (§18). So:
+launch 1 works, the second *different* module in a process can fail and wedge.
+
+**Board rules learned the hard way.** **Card runs are sequential** — only the
+parent session issues them, one process at a time, one test or one probe per
+run; subagents are ttsim-only and must never set `TT_HARDWARE`. One process at a
+time; a killed child leaves the session lock and the next runs pass without
+launching (§16) or die silently; a kill mid-upload wedges the board (§17); after
+a hang, no access, and only the user resets. Before any run: `ps` for
+`qwen35-tt` and `fuser /dev/tenstorrent/0`; after: a pass must print its measured
+line. Never redirect results to a file the user will not read — results go in
+the reply, state goes here.
+
+**Next actions.** (1) The multi-module launch bug: reproduce with exactly two
+different modules in one process under `SKAM_DEBUG=1` and read the per-launch
+`program_end`/iface addresses for a collision. (2) The `sum` agent's
+nested-loop score fold gate, then `tests/attn.rs`. (3) The M-row prefill lift.
+(4) The card run of `serve_qwen_tt.sh` once a step chain survives on silicon.
+
+## 23. The kernel set is green on the card; the model's values were not
+
+Twelve hours of card work closed every kernel and every gate, and the two
+lessons are both about what a gate actually proves.
+
+**What was false.** "All 24 kernels green on the card" was true of the gates and
+false of the kernels on the model's data: the gates fed O(1) deterministic
+patterns, so `exp2(246)`, `silu(-170)`, a `1e36` residual and the ELW event's
+ten-bit multiply were all outside what any gate could see. The claim is
+withdrawn. A kernel now passes only with (a) a case at the model's measured
+magnitude, (b) a case at the scale where its arithmetic breaks, (c) an
+`is_finite` assertion where the reference is finite, and (d) a card line from
+those cases. Everything below is held to that.
+
+**Kernel faults the range cases found** (all fixed):
+- `attention`'s index page was a `32,32` tile page; a row-0 lane beyond 15
+  lands in the next face, so every block gathered keys 0..15 (`5.667e-1`).
+- `step::bcast` folded `t @ S_j` then `ones @ c`, i.e. summed the whole column;
+  the projection's unused rows below row 0 are garbage, so `alpha`/`beta` were
+  `inf` and the SSM state exploded at block 1. It now does `E @ t` (E = column-0
+  ones) then `(E t) @ S_j`, which reads row 0 only. The old gate fed a page with
+  zero rows, which is why it passed.
+- `step::pack_rows` folded one-hot selectors through the Matrix Unit; that
+  multiply carries ten mantissa bits, so `1.0 * 1025.0 = 1024.0` and every group
+  past the first drifted. It is now two copies per page and bit-exact.
+- `exp2` had no overflow guard: `Setexp` wrapped the 8-bit exponent field, so
+  `exp2(246.5) = 2^-10` and `silu(-170) = -170`. `exp2_body` now follows
+  tt-metal's `_sfpu_exp2_fp32_accurate_` (`r*inf` seed, `nearby(e < 255)`), and
+  the guard reuses the underflow predicate lane — a fresh scratch lane broke
+  `delta`, which keeps a section-wide constant there.
+- `attention`'s softmax omitted the peak subtraction entirely; at model scale
+  the scores overflow and the whole residual saturates. tt-metal never omits it
+  (`sdpa_flash_decode.cpp`'s `cb_max`/`cb_exp_max_diff`, `softmax_kernel.cpp`'s
+  `find_max_value_in_row` → `sub_tiles_bcast<COL>` → `exp_tile`).
+- The converting pack flushes **bf16 denormals to signed zero** and truncates
+  (`Packers/FormatConversion.md:53,71`), which the host reference did not model:
+  `1.0e-40` is `0x0001` on the host and `0x0000` on the card.
+
+**Compiler work this required.** `DType::Tf32` as a Src-only type with
+`cast` as a type-level alias and every implicit conversion refused (matmul /
+sum / max / ELW take tf32 or bf16, lane ops refuse tf32, `copy` dtype
+mismatches are `TT_ERROR_COPY_CAST`); the per-module restage on a launch that is
+not a repeat; `ARGS_BLOCK` 4 KiB for the 24-head stitch; `riscv::cb::COUNT = 64`
+(tt-metal's Blackhole count; the firmware interface table was 32) and
+`IFACE_CAPACITY = 64*8`; `pack_config` writes `ALU_FORMAT_SPEC_REG2_Dstacc` so
+the pack's conversion cannot inherit the previous program's bank; `maximum` /
+`minimum` as elementwise lane words with the no-result in-place accumulator form
+(`Op::AccBinary`, `%m = maximum %m %x`), lowered per tt-metal's
+`calculate_binary_max_min`; and 420 error sites that print the failing operation
+and its values to stderr, enforced by `tests/error_reasons.rs` — a new
+`ttStatus` return cannot be born silent.
+
+**RAM and load time.** The load now holds no copy of the model. `repack_gguf.py`
+writes every card-bound tensor in the card's page order (face layout) and
+declares `zyx.tensor_layout`; the loader uploads each verbatim through
+`Tensor::as_page_image` with `memcpy_h2d` straight from the mapping and
+`MADV_DONTNEED` after. Load 37.7 s, peak RSS 28.2 GB of which 24.17 GiB is the
+simulator's DRAM floor (host side 2.30 GB, was ~24.8 GB; the attempt that OOM'd
+the machine peaked at 58.6 GB). 499 tensors and 24.16 GiB on the card, unchanged;
+checkpoint 17.18 → 25.97 GB because the dense formats and the embedding plane are
+dequantized once at repack time. `tests/page_image.rs` proves the layout on an
+11 MB file: old path and page image datum-identical, one `gemm2` bit-identical
+over both, a page-image tensor's `to(C)` refused with a named reason.
+
+**Where it stands.** Every kernel is green on the card with ranges except
+`attention`, whose online softmax is the last piece: the compiler now carries a
+loop-carried page (`Pack→Unpack Wrap`) and the in-place `maximum`, and the
+remaining failure is a *program* bug found in the IR dump — the block-max fold
+takes a zeroed tile as its operand and the score tile in the scaler slot, so the
+block max is always 0 and every block after the first rescales the earlier ones
+to nothing. `step_device` runs 64 blocks with no launch fault; the head, the
+pack, the cast and the KV path are measured; the host reference in-tree gives
+finite logits (`min -12.8 max 12.4`). Prefill is being written as tt-metal's
+chunked GDN (`chunk_gated_delta_rule`, `chunk_size = 64`, prep then scan) in
+`src/gdn_chunk.rs`, deliberately not wired into the model yet. The movers'
+`2^31`-byte address limit (`interleaved_address`, 32-bit byte offset) is still
+open: refuse such a tensor at compile time, or widen to 64-bit.
+
+## 24. Attention's post-loop read order is a workaround, not a rule
+
+`attention` now passes on the card (`attention_matches_the_host` `3.930e-4`,
+`attention_survives_large_scores` `3.288e-4`, gate `1e-2` of peak `1.601e-1`),
+and one line of that is a workaround whose mechanism is unknown. It is recorded
+here so the next bringup does not mistake it for a result.
+
+**The fault it hides.** After a block loop, two page unpacks are issued back to
+back into two different `Src` tiles: `%st` from the denominator page and
+`%fmaxT` from the max page. With `%st` first — the natural order — the second
+read returns the *first* page: the denominator is then the uncorrected running
+sum (`30.567` where `18.584` is right), the ratio is uniformly `0.606`, and
+chunk 0 fails at `1.119e-1`. With `%fmaxT` first both reads are correct and the
+whole kernel is exact. It reproduces identically on the card and in ttsim, so it
+is the compiled program, not the silicon.
+
+**What the workaround is.** The program reads `%fmaxT` before `%st`
+(`src/attn.rs`, `attention_program`, the denominator block). That is the whole
+of it: no extra page, no extra hand-off, no compiler change.
+
+**What has been ruled out**, each by measurement rather than argument:
+- L1 collision between the two cbs: `alloc::plan_cbs` walks cb ids in order and
+  assigns strictly increasing, `ALIGN`-aligned, non-overlapping bases; the two
+  pages are distinct `Op::Cb`s.
+- the encoder's `SetUnpackBase` cache: both base writes are emitted, from
+  distinct cb entries, each with its own `SETDMAREG` pair and `WRCFG`
+  (`CfgIndex 76`), `64` then `1088` into the destination word.
+- the base-write commit: the `TTI_STALLWAIT(STALL_UNPACK, TRISC_CFG)` that
+  tt-metal issues after `_llk_unpack_configure_addresses_`
+  (`llk_lib/llk_unpack_AB.h:329-335`) was added to the `SetUnpackBase` arm
+  (`cond::CONFIG_BUSY`); it changed nothing, on either backend.
+- the one-page carry: `%bsm`/`%bprev` are now two-page rings (tt-metal's
+  `cb_sum_1/2`, `cb_max_1/2`) and the parse refuses a one-page
+  read-top/write-bottom/epilogue-read cb outright (`sync_cbs`, "State two pages
+  so the ring rotates"). Neither moved the number.
+- the values themselves: `%fmaxT` dumped straight after its load is the true
+  max (`0.8632202`), the block max and `%newT` are right on both trips, and the
+  carried accumulator written at the end of trip 0 is bit-identical to the one
+  read at the top of trip 1.
+
+**The rule still owed.** Something orders two consecutive `Dst`-destined
+`UNPACR`s against their base/destination config in a way that makes the second
+one read the first page, and the order of the reads decides which one loses.
+Two candidates remain: the destination address, which the `UnpackConfig`'s
+`Dst { row }` carries (so it is written by the same `WRCFG`/config path and
+should be covered by the same `CONFIG_BUSY` stall), and the unpack→`Dst`
+arrival for the second of the two. Find it before the second bringup; do not
+copy the read order into another kernel as if it were understood.
+
+**The real fix that came out of the same hunt**, which is a rule and not a
+workaround: `lower::fpu_broadcast` computed `page_a`/`page_b` for an FPU
+broadcast and then emitted `SetUnpackBase { offset: 0, extra: None }` for both
+`SrcA` and `SrcB`, so every dim chunk after the first unpacked chunk 0's page.
+It is now `offset: page_a, extra: extra_a` / `page_b`/`extra_b` in the Blackhole
+arm and `SrcB` in the Quasar arm. That was attention's `1.532e-1`; a two-chunk
+fold-and-scale loop in one body is the minimal reproducer.
+
+## 25. A page handed from one loop body to a later one comes back stale (open, traced to `sync_cbs`)
+
+**2026-11-22 — traced.** A `prep_all` program (one `loop` over the heads) whose
+body writes the 4-page user buffer `%bkdec` inside an inner `b` loop and reads it
+after that loop returns **block 2's page where block 3 is due**, for the *first*
+body iteration (head 0). 1 head is exact, 2 heads is wrong, `len: 2` changes
+nothing, and the pass that adds pack/unpack sections to the same loop is what
+exposes it. The reader gets the page index the writer did not use, so the owner
+is `src/sync_cbs.rs`'s placement for a CB whose producer is inside a loop body
+and whose consumer is after it (`pending`/`last_src` hoisting), not the `Dst`
+hand-off. The workaround stands until that rule is fixed: a program whose second
+loop body consumes the first body's output is a bug, and the split into two
+launches is the workaround.
+
+Three kernels that write a page in one loop body and read it in a later body of
+the *same* program return the wrong page. Each is exact when the two halves are
+launches of their own, so the fault is in the branch between two loop bodies,
+not in the arithmetic.
+
+**Measured shapes.**
+
+- `norm::rms_norm` (the fused fold + scale): fold loop writes the `32,1` factor
+  page, scale loop reads it. Simulator `2.4467707e-3` of peak `1.858`; **card
+  `2.6186981` of the same peak**, and the M-row gate `2.8032608` of `2.0529`.
+  The two-launch form (`rms_norm_factors` + `rms_norm_scale`) is green on both
+  (`3.29e-3`). The model therefore still runs the two launches.
+- `prefill::gdn_gate` in one body (gate then beta, two crossings): the gate is
+  exact (`1.52e-3` of peak `8.2`) while `beta`'s row-0 lane 18 comes back
+  `sigmoid(dt_bias[h])` for every head — the gate's own `%dt` page, not the
+  beta crossing's tile (`6.22e-1` of peak `0.9994`). Split into two launches,
+  both are exact (`g` `1.52e-3`, `beta` `2.81e-4`).
+- Two loop bodies in one program show the same hand-off.
+
+**What is not the cause.** Distinct page buffers per write, distinct `Dst`
+accumulators, re-loading the shared `Src` page: none of them moved the number.
+`prefill::stack3` writes three rows of one page grid in one body and is exact,
+and `conv_silu_rows` writes its staging page twice per tap and is exact, so a
+repeated write alone is not the fault.
+
+**The rule still owed.** Find what makes a reader in body 2 see body 1's page
+(or an older one) and name the pass and line. Until then: a program whose second
+loop body consumes the first body's output is a bug, and the split into two
+launches is the workaround.
+
+## 26. What a decode step costs, and where it goes (card, 2026-11-22)
+
+The card is a **p100a: 7 DRAM channels** (`dram mask 0xf7`), not the p150a the
+reference numbers below come from. Scale a p150a number by ~7/8; do not read it
+as this card's ceiling.
+
+One decode step of Qwen3.5-27B Q4_0, measured end to end with a per-launch line
+(`SKAM_LCOST`, a scratch copy of this tree; the timings below are that run):
+
+| | s |
+|---|---|
+| step wall | **61.7** (steady state; step 1 is 69–70 because ~8.7 s is one-time compile) |
+| device: launch wall time, 3 572 launches | **40.9** |
+| — in the `tiles` path (1857 launches, ≥ 4 params) | 33.9 |
+| — in the dispatchable path (1 715) | 7.0 |
+| — staging | 0.82 |
+| host: gaps between launches | 17.4 |
+| — first-touch setup (one-time per process) | 6.84 |
+| — everything else, over 3 572 launches | 10.6 |
+
+**86 % of the launch time is 673 projection GEMM launches averaging 52 ms**,
+each on `grid 1,1`. The checkpoint is 15.7 GB and is re-read every token, so the
+step is one tile streaming at **0.38 GB/s**. The head's dense GEMM measures
+1.07 GB of bf16 weights in 956 ms = **1.12 GB/s** while doing 1.07 GFLOP = 1.12
+GFLOP/s, ~0.1 % of a tile's declared >1 TFLOP/s: it is fed, not computing.
+
+**Per projection** (model shapes): `attn_qkv` 10240×5120 Q4_0 = 29.5 MB in
+318.6 ms (2 launches) = 93 MB/s; `ffn_gate`/`ffn_up` 17408×5120 ~0.19 GB/s;
+`ffn_down` ~0.38 GB/s; head chunk (dense bf16) 1.12 GB/s.
+
+**A hand-written equivalent of the qkv stream is 4× faster than production.**
+The phase ladder (a scratch tree) runs the same 80 page-read units in one
+program: `grid 1,1` **77.8 ms**, `grid 10,8` **40.9 ms**, against production's
+**318.6 ms** in two launches. Its rungs: read-only 64.7 ms, +unpack 64.9,
++dequant 81.7, full 77.8, full-without-writer 126.6 — the read dominates and the
+math is free.
+
+**Reference rates on the same family of card** (the user's `metalium-rs`,
+`docs/learnings/performance-log.md`): decode weight products, DRAM-sharded
+BF16, **453–479 GB/s** (p150a); their Qwen3.5-4B decode step 35.5 ms with the
+weight products at 404 GB/s; tt-metal v0.77 on the same card, SmolLM2-1.7B batch
+1, 10.55 ms/step. 15.7 GB at 450 GB/s is 35 ms, so the 50 ms/token target is a
+reader problem, not a hardware one. Their measured mechanisms: a weight read by
+column ~86 cycles a tile against ~248 tile-at-a-time; `dm::ReadPlan`/
+`record::Sink` took a gather's tile read 386 → 260 cycles; an in-flight window of
+8/16/32; operand multicast over a rectangle cut GDDR reads ~10×; "B's code
+placement moves a product by up to 20 %".
+
+**Our reader's shape** (what has to change): one 4 KiB page per NoC request, one
+outstanding, page index computed on the core. `grid 10,8` gave only **3.2×** over
+one site on read-only traffic, and that measurement was confounded (52 of its
+111 MB of physical traffic were the same A pages re-read by every site).
+
+## 27. The host read path: the BAR is uncached, the card must do the copy
+
+Four-byte reads through the window cost **0.77 µs/call** and the retarget cache
+(`Device::retarget_in`) is already free, so the window is not a retarget problem.
+The measurement is flat at **41.5 MiB/s for every size** (4 KiB 93 µs, 1 MiB
+24.1 ms, 8 MiB 192 ms, striped or not) — that is the host's mapping, not the
+code: under this VM's passthrough the BAR is uncached whatever the guest asks
+for, so BAR reads run 5–38 MB/s by access width (the user's
+`metalium-rs/docs/learnings/ttsim-divergence.md` row M).
+
+The fix is the card copying into pinned host memory, and it is in:
+`host_dma::admits_download` decoupled from `launches_started`, a `READ` +
+`HOST_WRITE` list in `host_dma_jobs`' double-buffered download order, and
+`Device::dram_read` sending a read of ≥ 256 KiB through it. Card measurements:
+**1 MiB striped 0.0003 s (2 865 MiB/s)**, **8 MiB 3.7 ms (2 149 MiB/s)**, and a
+1 MiB download *after a launch* green — the case `admits` used to refuse. The
+price, stated in `admits_download`: the movers and the executor are the same two
+cores' images, so a download takes the tile's firmware and the next launch
+re-stages instead of dispatching. A dedicated mover tile outside the grid would
+avoid that; it is a grid/runtime decision.
+
+**Retracted attribution:** the "3.2 s logits download" and "2.68 s DRAM
+barrier" of an earlier reading of the same step were wrong — 0.949 MiB at
+41.5 MiB/s is 23 ms, and the barrier's 32 four-byte reads are ~100 µs. The ~6 s
+of per-step host gaps that remains is unattributed and needs timestamps inside
+`launch_steps`' prologue.
+
+## 28. Async dispatch and the DRAM program cache (landed on main)
+
+Two commits, `c436b6e` and `32738d9`:
+
+- **the generation ring**: one slot per generation in the dispatcher's block,
+  slot `i = head % depth`, depth 24 when it fits (368 B/slot for `COPY_8K`),
+  one when the module is not dispatchable; the host stages a slot, writes its
+  generation and returns; B takes the lowest generation it has not run, points
+  every role at that slot, and writes the slot's done word after the ACK. The
+  queue no longer waits the tail: eight enqueues 3.7–4.9 ms against 403–537 ms
+  synchronously (ttsim, 110×). A launch that would lap an unfinished slot is
+  refused with `TT_ERROR_QUEUE_FULL` (200), naming the slot, its generation and
+  its done word.
+- **programs live in DRAM**: a module is a record in a DRAM arena, written once;
+  the dispatcher loads it into L1 only when its resident tag differs. One
+  device-wide ring at `PROGRAM_AREA`, then the fan-out lists, then **dense
+  staging = max(1 KiB, the module's packed programs)**, then the data arena
+  (19 264 B for the neg module). A repeat launch of any module writes **368 B**.
+  Module switches keep outstanding slots: `A, A, B, B` enqueued without a wait
+  each answer with their own input.
+
+What still forces the full path: a different grid, an argument block wider than
+the installed ring, a module with multicast/coordinated tables.
+
+## 29. CB operands: the pack that had no lock, and the pass that gives it one
+
+The IR never needed a new value kind. `Op::Load { buffer, offset }` **is** the
+CB operand: `lower.rs::fpu_page` (`:3743`) returns `(cb, staged = false)` for a
+load, so the Matrix Unit reads `cb[offset]` directly, and the destination file
+is already `MirOp::UnpackConfig { to_src }` — `to_src: false` for an SFPU `Dst`
+destination (`lower.rs::unpack_tile`, `:9596`), `to_src: true` for the FPU's
+`Src` (`:2063`, `:2628`).
+
+The bug was the other branch: a value born in `Dst` (a `transpose`, a cast, a
+masked multiply) consumed by an FPU op has no page, so `lower.rs::stage`
+(`:4576`) synthesised a `pack_tile` into a page it owned — after `lock_dst` had
+already placed the section's `tile_regs_commit`/`wait`, so the packer drained
+`Dst` with nothing having waited for math.
+
+**`src/cb_operands.rs`** (registered after `fuse_matmul_transpose`, before
+`add_movers`) mints `Op::Cb` + `Op::Store` + `Op::Load` for a value that crosses
+SFPU → FPU or is used in two places, and points every FPU read at the load. It
+inserts no `Reserve`/`Push`/`Wait`/`Pop` — `sync_cbs` refuses a program that
+places them itself and places the four hand-offs; `lock_dst` then brackets the
+explicit store. `stage()` survives for non-`Tile` shapes, block operands and
+scalar launch arguments. With the pass, `prep_all` compiles at `1,1` and `2,2`
+with **7 edges** and `SKAM_EDGES` is identical at both widths.
+
+## 30. `reg_sync`'s `Math→Pack` seam: three predicates, one accepted
+
+- **broad** (`locked`: the machine contains any `SEM_MATH_PACK` post/get) —
+  `prep_all` compiles, but it **zeroes the attention output** (`attention_all`
+  `2.825e1` of peak, i.e. the answer) and, measured on the card, **breaks
+  `ssm_norm_silu` at 48 heads** (`worst |err|` = peak; the same gate is
+  `4.87e-2` of peak `17.6` = 2.8e-3 relative at `9c060bd`). Reverted.
+- **per-edge** (`lock_orders`: a Math post and a Pack wait between the slot's
+  write and the pack that reads it) — fixes the 4-tile Q4_0 shard to exact but
+  **compiles `attention_all` into a pacing deadlock** (`Math: SemWaitFree {6}`,
+  `Pack: SemWait {2}`).
+- **position-aware** (the accepted one): `p <= take`, `w < take`, `take < g`, and
+  matching loop-trip chains. Attention `4.009e-2` of peak `2.825e1`,
+  `head_norm_fused` `3.243e-3` of `1.747`, `prep_all` 7 edges.
+
+## 31. Two-gigabyte addresses are i32 arithmetic, reordered
+
+A dense matmul whose weight crosses 2 GiB returns one row of contributions short
+(`5088.0` where `5120` is expected, first at row 6490 of 6554 tiles). `INDEX` is
+`I32` and the cores are RV32IM, so an address is two words and no `I64` exists.
+The wrap is a 32-bit intermediate — `index * page_bytes` — crossing 2³¹ *before*
+the channel division; a striped tensor's per-channel offset is
+`tensor_bytes / channels` (~256 MiB at 2 GiB), which fits. The fix is to divide
+before multiplying, with a comment saying why. A carry-based two-word address was
+considered and deferred by the user.
+
+## 32. The example's card gates: what is green, and what test hygiene hid
+
+Sweeping all 23 example test binaries on the card: **146 of 165** pass. Green on
+silicon include the cases ttsim cannot run — `ssm_norm_silu` at 48 heads over
+`grid 12,4` and `l2_norm` over `grid 8,4`, both against a host reference.
+
+The reds were mostly not kernels: six tests read a checkpoint that is not in the
+tree (`IOError NotFound`) and now print a named skip; `launch_cost` wrote an f32
+matmul operand and now uses `tf32`; `loop_page_index` **assumed DRAM arrives
+zeroed**, and card DRAM survives `ttRelease`, so it now clears every page first
+and fails loudly on a survivor. Genuine findings were the 2 GiB addressing (§31)
+and that tests are not isolated from each other's device state.
+
+## 33. Manual grids: the rules
+
+Distribution across Tensix cores is **fully manual**: a kernel writes its own
+`grid x,y` and its own site arithmetic; nothing chooses it, there is no planner
+and no automatic grid optimization.
+
+- The worker part is **14 columns × 10 rows = 140 tiles**; `Device::tile_at`
+  refuses outside it. A one-dimensional `grid 24,1` cannot launch.
+- The site index is `%site = %y*%nx + %x`; `grid.x`/`grid.y` are this core's
+  **coordinate**, staged per tile (`CORE_INFO`), not the extent. The extent is
+  the `grid` line, a `GridTerm` (a constant, a scalar parameter, or arithmetic
+  on them) evaluated host-side by `grid_eval`.
+- The extent rule the user gave: the largest divisor of the site count that fits
+  14 columns, `y = N/x` within 10 rows. `head_norm` 24 → `12,2`; `l2_norm` 32 →
+  `8,4`; `ssm_norm_silu` 48 → `12,4`; `scan_all` 192 does not fit (12 → y 16,
+  8 → y 24, 192 > 140) and stays `1,1`.
+- Uneven shapes are expressible and **proven**: `div`/`mod`/`min`/`sel` give a
+  per-core trip count (`base + (site < rem)`, `start = base*site + min(site, rem)`),
+  and `a_band_over_two_by_two` distributes 11 pages over 4 sites (3,3,3,2) with
+  `worst |err| 0`. Two loops with `sel`-gated bounds give one core one body and
+  another core the other. Constraints: counts stay non-negative (a `-1` bound is
+  the known ~4.29e9-trip hang); a post or CB push the take expects must sit under
+  the same predicate; a cross-tile hand-off (`McastSite` credit, `Roll`+add
+  all-reduce — the only cross-core construct that exists) must be driven by that
+  predicate or the idle cores deadlock.
+- The fan-out copies **one** argument block to every worker and patches only
+  `ARGS_TILE_WORD`; the site's share is computed on the core from `%x`/`%y`. No
+  descriptor field was missing for a split.
+
+## 34. Past 2 GiB: carry the page, not the byte offset (fixed, card-gated)
+
+**The bug.** `copy_to` scaled a tile's index by the unit's bytes and
+`interleaved_address` divided that back down by the page size. The intermediate
+`index * unit_bytes` is a 32-bit value, and RV32 `DIV` is **signed** (`src/riscv.rs`
+`div`, funct3 4; no `divu` is emitted), so at 2³¹ the quotient goes negative, the
+bank is negative, and the argument slot is read before the table. A dense matmul
+past 2 GiB lost one row of contributions (`5088.0` for `5120`, first at row 6490 of
+6554 tiles).
+
+**tt-metal has no 2 GiB limit and does it by carrying the page.** Its in-DRAM
+address is 32-bit and the page→bank step comes **before** the page-size multiply:
+`InterleavedAddrGen::get_addr` is `((id / NUM_DRAM_BANKS) * aligned_page_size) +
+bank_base_address + offset + bank_to_dram_offset[bank]`, all `uint32_t`
+(`dataflow_api_addrgen.h:289-296`); `get_noc_addr` (`:299-303`) computes
+`bank_offset_index = id / NUM_DRAM_BANKS` and `bank_index = id -
+bank_offset_index * NUM_DRAM_BANKS`; `get_noc_addr_from_bank_id` adds an
+`int32_t[NUM_DRAM_BANKS]` (`dataflow_api_common.h:27`). The 64-bit value exists
+only at the NoC word (`noc_nonblocking_api.h:566-584`, `(coords << 8) | addr`).
+Page→bank→offset is the **host's** job (`buffer.cpp:870-875`, `:906-908`), and the
+kernel gets a page id plus a per-bank base, so the binding quantity is the
+**per-bank** offset, not the tensor's total. A >2 GiB interleaved tensor is normal
+in tt-metal; a refusal would not be its behaviour.
+
+**The fix.** `interleaved_address` takes the access's unit index and derives
+`page = index / (page_bytes / unit_bytes)`, `inside = (index - page*units) *
+unit_bytes`, `bank = page % channels`, `stripe = page / channels`,
+`off = stripe * page_bytes + inside`, `addr = base[bank] + off`. The byte offset
+is never formed. `narrow_pair` passes its inside-page face byte separately instead
+of building a whole-tensor row offset.
+
+**A fact the first attempt got wrong.** zyx allocates every TT tensor in
+**4096-byte pages** (`zyx/src/backend/tenstorrent.rs:334-338`), so a bf16 tile
+(2048 B) is *half a page*: page id = tile/2, and an odd tile starts 2048 B into its
+page. Treating the tile index as a page id broke *every* dense size on the card,
+including the 0.98 GiB one that had been exact.
+
+**Card gate, all four exact** (`dense_size`, p100a, 92.6 s): 3200 tiles (0.98 GiB)
+0 of 102400; 6553 (2.00 GiB) 0 of 209696; 6554 (2.00 GiB) 0 of 209728; 7000
+(2.14 GiB) 0 of 224000 — every cell `5120`, first `None`. ttsim: 99 lib tests and
+`a_striped_page_past_two_gibibytes_is_addressed_by_its_page_index` (a 524,304-page
+bf16 weight at 4 KiB pages, the **second** bf16 tile of page 524,304, at
+`2^31 + 67,584`). The first, wrong revision passes no test, which is why the
+reproducer must use the half-page case and not a `1`-filled 4 KiB page.
+
+**The ceiling this leaves** is per bank: `stripe * page_bytes < 2^32` binds at
+~28 GiB of tensor on 7 channels. Above that a u32 page is not enough and the
+address needs a carry; the user deferred that. **u32 as a dtype is not needed for
+this** and was set aside in favour of carrying the binding quantity.
+
+## 35. A `Dst` tile's lifetime: per section, and the section is the loop body
+
+tt-metal's answer, in its own kernels:
+
+- **A `Src` operand is re-unpacked per use.** `copy_tile` (`api/compute/tile_move_copy.h:126`)
+  runs `llk_unpack_A` on every call; `bmm_large_block_zm.cpp` waits once per block
+  (`cb_wait_front(c_0, in0_block_num_tiles)`) and calls `matmul_tiles(in0_index,
+  in1_index, dst)` inside its `h`/`w`/`inner_dim` loops, re-unpacking the same page
+  each time. Nothing carries `Src` content between MOPs.
+- **A `Dst` tile is section-scoped.** `tile_regs_acquire` (`api/compute/reg_api.h:50`)
+  blocks until the section is available, `tile_regs_commit` (`:105`) closes math's
+  half, `tile_regs_wait` (`:64`) waits for that commit, `tile_regs_release` (`:124`)
+  hands the region back. Slots are per tile, bounded by `get_dest_max_tiles`
+  (16 tiles of 32×32). A slot is reused only across sections, and only after the
+  packer's release.
+- **The section is the loop body.** In `bmm_large_block_zm.cpp` the
+  acquire/commit/wait/release pair sits **inside** the innermost (subblock) loop,
+  so a section never spans a back edge and the next trip cannot acquire until the
+  previous trip's packer released. That is the rule for our loop-wrap case
+  (§25/§29): a `Dst` hand-off across a back edge is not a section, and the extra
+  lock at the boundary must not supply credit ahead of the pack's wait.
+
+**Consequence for our lowering.** A value born in `Dst` and consumed by an FPU op
+must get a page through `cb_operands` (which `sync_cbs` then brackets), not through
+`stage`'s synthesised pack. `stage` packed a `Dst` region that `lock_dst` had
+already closed, so the packer drained `Dst` with nothing having waited for math —
+the seven straight-line e2e failures (`%n = add %x %x; cast tf32; mul` giving `x`
+for 466/1024 datums). The pass now covers that class. The loop-wrap case (a body
+whose pack reads before that trip's math write, one trip correct and two wrong,
+with an identical static edge table) is still open.
+
+## 36. Fast dispatch reserves a **column** on Blackhole, not a row
+
+- `DispatchCoreAxis` is `{ROW, COL}` (`api/tt-metalium/dispatch_core_common.hpp:19`),
+  and `resolve_dispatch_core_axis` picks **COL for Blackhole when fabric is
+  disabled** (`impl/dispatch/dispatch_core_common.cpp:19-31`); Wormhole gets ROW.
+- The core descriptor lists the whole last logical column as dispatch cores even
+  with one CQ (`core_descriptors/blackhole_140_arch.yaml:12-19`: `dispatch_cores:
+  [[-1,0] … [-1,9]]`), and `Device::compute_with_storage_grid_size`
+  (`impl/device/device.cpp:695`) returns that descriptor's grid — which is why a
+  12×10 part presents 11×10 = 110 to tt-metal.
+- Only two of the ten run kernels: a prefetch kernel and a dispatch kernel
+  (`DispatchWorkerType`, `dispatch_core_common.hpp:17-31`). **The prefetch core
+  issues the DRAM read; the dispatch core writes each worker's L1.** A dispatcher
+  that both reads DRAM and fans out, as ours does, is not tt-metal's shape.
+- metalium-rs reserves **none**: `Session::enable_dram(b, nc)` makes every tile's
+  own B the dispatcher, reading its list from L1.
+- Grid arithmetic if we reserve: one tile leaves 119 = 7×17, which has no legal
+  `grid` under x ≤ 12, y ≤ 10; a column leaves 11×10 = 110.
+
+## 37. A CB block is waited once, read freely, and popped once
+
+tt-metal's matmul splits three granularities, and our `Load` fuses two of them:
+
+- reader (`programming_examples/matmul/…/reader_bmm_tile_layout.cpp`): `cb_reserve_back(cb,
+  block_tiles)` once per block, one `noc_async_read_page` per page, `cb_push_back(cb,
+  block_tiles)` once per block;
+- compute (`bmm_large_block_zm.cpp:36-37`, `:64`, `:113-114`): `cb_wait_front(cb,
+  block_tiles)` once per block, `matmul_tiles`/`copy_tile` re-read the same page
+  freely inside the subblock nest, `cb_pop_front(cb, block_tiles)` once per block
+  after it.
+
+So a page is made visible once, read any number of times, and released once, at
+the block's last use. Our `Load` pops, so a subblock nest that names a page `h × w`
+times pops it as many times — `cb 13 imbalance 32 pages` in the tt-metal band
+program. `Wait`/`Reserve`/`Push`/`Pop` already exist as ops (`src/ir.rs:253-259`)
+but `sync_cbs` refuses a user-placed one; the open rule is whether `Load` stops
+consuming (pop at last use, placed by `sync_cbs`) or the block `Load` is the unit.
+
+## 38. The reader: entry cost, not bytes, and the window is the lever
+
+Reference rates from the user's `metalium-rs` (p150a, 8 × 64 GB/s; scale ~7/8 for
+our 7-channel p100a):
+
+- **Per entry, not per byte:** 0.27–0.86 µs an entry; a 64-byte read costs what a
+  4 KiB one does. A `GATHER`'s 2,112-byte tile read is **260 cycles** (386 before
+  `ReadPlan`/`Sink`, 99 for a host-encoded plain read, 241 with `fast-reads`).
+- **Entry size sets the rate:** one 2,112-byte entry a tile ~6.5 GB/s safe;
+  16 KiB or 128 KiB entries fill a channel from two readers (one tile, 128 KiB =
+  63.7 GB/s = 99.6 % of a channel). Contiguous per-unit weights in 16 KiB entries
+  made a 64-unit product 1.34–1.43× faster on its slowest unit; 120-unit products
+  gain on the mean but not on the slowest.
+- **Ceilings:** 120 tiles at 4 KiB entries 411 GB/s safe; whole-tile `READ_RUN`s
+  **487–489**; 16 KiB entries with `fast-reads` **507–512** (`fast-reads` 2 KiB:
+  452). **64 units saturate GDDR**; past 64, more units buy nothing.
+- **Depth:** stream cap 2 (1 makes every unit too slow; 8 makes the finish unfair);
+  past ~32 requests in flight a channel reads *less* (500–506 at 8–24/channel, 467
+  at 64, 452 at 128). Bytes in flight, not request count.
+- **One queue:** a busy prefetch slows ops that read no GDDR at all (a residual add
+  8.0 → 70.5 µs) because the wait is at the unit's own side. Cap prefetch at 32–40
+  units, not every unit.
+- **A transaction ID belongs to the tile, not the core:** NC draining B's prefetch
+  ID cost a residual add 70.5 → 12.8 µs once only B drained it.
+- **Ours today:** one 4 KiB page per request, one outstanding (the reader's `Push`
+  drains every issued read), computed on core. 2.3 µs a request on the p100a is
+  0.85 MB/s a unit; 15.7 GB a token is 41.3 s. Little's law says a window of 4
+  pages reaches the ceiling, 8 matches their cap; at 453 GB/s the 15.7 GB is 35 ms,
+  so the 50 ms/token target is a reader-shape problem, not hardware.
+- **Card gates already known:** 1 site 35.56 ms → 2.95 GB/s; **8 sites 5.53 ms →
+  18.96 GB/s (peak)**; 40 sites 10.38; 80 sites 3.61; 120 sites 1.87 GB/s. The peak
+  at 8 sites is the ttsim-limited artifact of the measured shape, not the card's
+  ceiling (the 7-channel reference is ~427–447 GB/s).
+
+## 39. The launch floor, the page cost, and the ring's stride (card, 23 Nov)
+
+Two numbers decide a step and both are now measured on the p100a, not inferred.
+They are independent: a launch costs tens of microseconds, and every kernel is
+made of 4 KiB pages.
+
+**Launch floor** (`tests/e2e.rs::the_floor_of_a_launch`: one page in, the same
+page out, two launch counts timed and the difference divided by the count, so
+the install is outside the figure):
+
+| grid | marginal cost a launch | a tile |
+|---|--:|--:|
+| `1x1` | **9.5 µs** | 9.5 µs |
+| `12x10` | **43.1 µs** | 0.36 µs |
+
+A launch is *not* ~100 µs, and 3 420 launches a step are ~34 ms of dispatch, not
+seconds. What is expensive per launch is the **host staging** a
+non-dispatchable module pays — 0.46 ms a tile, 55.8 ms for a 120-tile launch —
+which is exactly what the dispatcher's fan-out replaces with the 43 µs above.
+
+**Page cost** (`the_read_rate_a_block_size_gives`; block = pages a site hands
+off at a time):
+
+| block | a page, 1 site | a site | aggregate, 120 sites |
+|--:|--:|--:|--:|
+| 1 | 1313 ns | 1.56 GB/s | 189 GB/s |
+| 2 | 904 ns | 2.26 GB/s | — |
+| 4 | 585 ns | 3.50 GB/s | — |
+| 8 | 461 ns | 4.44 GB/s | 526 GB/s |
+| 16 | 422 ns | 4.85 GB/s | — |
+
+One page a request is one round trip a page; a block of eight is one request a
+channel for the block and 2.8× the rate. **This, not the launch, is the
+across-the-board cost.** `conv_silu` 2 880 pages × 1.155 µs = 3.3 ms, `delta`
+4 992 × 1.282 = 6.4 ms, `ssm_norm_silu` 960 × 2.15 = 2.1 ms — each is pages ×
+~1.2 µs, and each is `grid 1,1` because over three tensor parameters it cannot
+take the dispatcher, so gridding it would pay the per-tile staging instead.
+
+**The step, per launch** (`SKAM_LCOST`, 269 launches — the first seven blocks,
+until `reg_sync`'s 8-edge refusal, `prep_all`'s class, stopped the run): 2.741 s
+total, of which one module class is **2 073 ms** — 30 launches of the
+4-parameter `q4_0::gemm4` field launch at 69.1 ms each, 55 MB of pages at
+0.8 GB/s on one tile — 502 ms is host staging on nine 12×10 launches, and the
+other 230 launches are 65 ms together. So the device time is not spread evenly:
+it is one serial projection launch plus a staging tax on every wide launch.
+
+**The ring's stride must not depend on the installing module.** The stride was
+`slot_bytes(args_words)`, so the host and the tile's B disagreed about where a
+slot's tag, generation and done words live as soon as two modules differed in
+width; B then read a fill pattern as the record's DRAM address (`refused read
+at 0x1010113 to 0x45180 len 240`, `offset 0` = the header read) — and the
+template's congruence is **64 bytes**, held at both ends (`nal` model read at
+`DRAM_ALIGNMENT` 64, `noc.h:56-60`). On ttsim the same disagreement showed as
+`a program slot at 0x45780 passes the data arena at 0x45580`: `compile` sized
+the block from the module's own width, the launcher from the ring the device
+already held.
+
+tt-metal has neither shape. Its launch-message ring is eight fixed-size
+`launch_msg_t` structures, one per core, a compile-time size identical for
+every program, never re-placed or resized (`dev_msgs.h:478,484-490`;
+`program/dispatch.cpp:2208-2221,2942-2948`). The variable part — the kernel
+config — is a byte ring whose size is a *device* expression fixed before any
+program (`worker_l1_unreserved_start - KERNEL_CONFIG`,
+`program/dispatch.cpp:2662-2675`), which the compiler checks against
+(`program.cpp:117-124,3891-3898`); a workload whose program does not fit is
+rejected, never given a differently-sized block, and every program in a
+workload must use the same config size (`mesh_workload.cpp:96-117`). The fix is
+therefore `device::RING_SLOT_BYTES`: the ring is sized by the widest block the
+dispatcher path carries, and both `compile` and the launch use that one
+expression.
+
+## 40. Fusion verdicts: what pays in bytes, what only pays in launches
+
+Measured per kernel at the model's shapes, then per fusion. The reference
+lesson holds: a fusion that removes only a launch buys 2.5–10 µs, so it pays
+only when it also removes pages.
+
+**Norms / FFN / head (landed).** `silu_gate` 250.0 µs, `rms_norm_scale` 45.4 µs
+and `pack_rows` 243.8 µs are page-*serial* on one tile; each is now a band split
+(`band::extent`, 120 sites) with the same per-page arithmetic and the same
+program text otherwise: 14.8 + 3.5 + 1.1 ms a token, ~33 ms → **~13.6 ms**, of
+which 11 ms is the dispatch floor. Dropped by measurement: the fused
+fold+scale norm (fails its gate on the card at 2.62 of peak 1.858 against
+2.4e-3, and 160 tiles cannot live in CBs), the `residual` split (already 365
+GB/s), the `cast` split, the `embed` split, and `silu_gate`→`bf16` (only the 8
+Q4_1 `ffn_down` blocks could read it; the other 56 feed `gemm4`, which reads
+`f32`).
+
+**Linear block (none landed).** `conv_silu` 3.325 ms / 2 880 pages,
+`ssm_norm_silu` 2.067 / 960, `l2_norm` 0.059 / 768 (gridded), `gdn_gate` 0.425
+and `gdn_beta` 0.271 (prefill only). Every candidate fusion lost: `conv+l2`
++0.39 ms a block, `l2+delta` +0.38, `delta+ssm` unbuildable (4 state + 2
+accumulators + 4 y pages = 10 > 8 `Dst`, and the y pages cross the loop body so
+§25's stale-page rule bites), `Bcast`→`delta` needs a per-head scalar hoist the
+nest cannot express, `gdn_gate+beta` fails its gate (§25 returns `beta` row 0
+lane 18 as `sigmoid(dt_bias)`). The lever there is dispatchability, not fusion:
+`conv` has 9 tensor parameters (170 words) and `ssm` 4 (80), so both are 1×1;
+`ssm_norm_silu` at 3 parameters (weight appended to `z`, 62 words) could take
+the ring and the existing `grid 12,4`.
+
+**The glue launches, measured for the first time.** `step::bcast` **96.9 µs** (83
+pages, 3.51 GB/s) — *matmul*-serial, 87 µs of two tf32 folds over 48 heads on
+one tile, so gridding is the whole fix; `assemble_n` **628.7 µs at 68 groups,
+1.156 µs a copy pair, flat across shapes** — 121.8 ms a step over 288 launches
+and 1.28 GB, and it exists only because `gemm4` compacts each field into page
+`g` of its *own* buffer (field `f` at `g*8 + f` of one shared answer deletes the
+merge and its 1 632 pages a launch); `stitch` **53.7 µs at the k shape** and
+*refused* at the q shape (25 parameters, 458 words), its 4 800 declared pages
+against 384 touched — the declaration is the defect, and 24 full-width inputs
+where one head is meaningful are 12 288 pages and 50 MB a step of copy that a
+shared 192-page grid removes. None of the three is at the 9.5 µs floor.
+
+**The reader at 120 sites, and what a block buys there** (`the_read_rate_*`,
+card, one grid a process): block 1 1 252 ns a page (196 GB/s aggregate), 2 882,
+4 638, 8 574, 12 (uneven: four 2-page runs, four 1-page) **547 / 449.5 GB/s**,
+16 609. At one site the same blocks are 1 329 / 938 / 570 / 471 / 433. So a
+block buys 2.8x a site and sites buy the channels; the two levers are
+independent and neither substitutes for the other.
+
+**Launch count, and the budget below it.** 3 420 launches a step (measured;
+3 516 on the first, `ensure_bcast`). At 9.5 µs that is ~34 ms of dispatch, so the
+count is not the cost — but it is a floor: 64 blocks x ~13 launches is ~830, and
+the collapses that get there each remove pages too: `head_norm_qg` 896 -> 144,
+`gemm4` fields into one answer 576 -> 288 and `assemble_n` 288 -> 0, the
+attention band 384 -> 16, casts into their producers 211 -> 0, `residual` into
+the projection's epilogue 128 -> 0, `bcast` alpha+beta as one launch 96 -> 48,
+`stitch` deleted 48 -> 0. 3 420 -> ~886.
+
+**Delta, re-measured**: `grid 1,1` at 48 heads is **5.875 ms** (min 5.864, five
+launches) — §26's 6.40 ms predates the strip reader. Its band cannot be measured
+yet because every multi-tile launch is refused by the ring's stride defect (see
+below), which is also why the 13-head remainder path has no card proof.
+
+**The ring's stride defect, pinned on the card.** Two multi-tile launches of
+different modules in one process are both refused with
+
+```
+B descriptor: module id 2 record lo 0x00442080 / 0x0037a080  program base 0x48780
+refused read at 0x61e6 to 0x48780 len 240 offset 0
+```
+
+— the *same* refused address in both runs although the descriptors name two
+different, correctly-aligned records, and `0x61e6 % 16 = 6` against
+`program_base % 16 = 0`. B never read the descriptor's record address; it read a
+word at the same wrong place in the slot both times, because B holds the first
+install's stride while the host wrote the tag at `slot_bytes(134)` = 1 104. The
+executable facts: the record itself is valid (`magic`, `version`, `args words
+134`, `iface 136`), the launch is dispatchable by capacity (134 <= 224), and the
+same module at `grid 1,1` runs. One device-fixed stride (`RING_SLOT_BYTES`) is
+the fix, and it unblocks the band head, delta's band, the cached switch and every
+model launch after the first.
+
+**Attention (measured, decided).** Card, one kernel a process: `deinterleave`
+455.6 µs, `head_norm` 577.5, `rope(q)` 410.6, `attention_all` 4 232.2 µs at
+`grid 1,1` and **240.4 µs at `grid 12,2` (17.6×)**, `cache_append` 60.9,
+`rope+append` (fused, k) 140.8 vs 36 868 B for the two separate. The fused
+`deinterleave+norm+rope` is 193 µs faster and moves the same bytes but **fails
+the host gate** (53.9 on a peak of 1.828 against 9.1e-3), so it is dropped; the
+shape taken is `head_norm_qg` + `rope` + `attention_all_gate_qg`, which removes
+the `deinterleave` launch and its 98 304 B and is green at 3.420e-3 / 4.009e-2
+on peaks 1.740 / 2.825e1.
+
+## 41. The warning backlog: dead code deleted, not annotated (2026-11-24)
+
+**What this is.** A sweep of `cargo build --release --all-targets` dead-code
+warnings on `wip-operand-lower-1124` (base `6f0aa7b6c`, rebased onto `2a6aea498`;
+`4a1a89e001` is already in that branch). No `#[allow(dead_code)]` and no
+`#[cfg(not(...))]` suppression: every item was first confirmed unused in
+`--all-targets`, so a `cfg(test)` user keeps its item, then deleted together
+with the private helpers only it reached. `cargo test --release --lib` stays at
+**147 passed, 0 failed, 3 ignored**.
+
+**Deleted (branch `deadcode-sweep`, 9 commits `727e83fb8`..`bee9f2de3`).**
+`src/add_cbs.rs` whole module and its `mod` line (the pass had no caller);
+`quasar_mover`: `Target::L1`, `Target::coordinate`, `Mover::{store,into_words}`;
+`runtime`: the host-started Quasar launch and everything only it reached
+(`quasar_launch`, `quasar_image`, `quasar_stub`, `quasar_finish`, `quasar_ack`,
+`quasar_compute_image`, `args_writer`, `args_reader`, `args_at`,
+`non_ring_reader`, `non_ring_writer`, `ring_tag_lo_at`), `Pending::{empty,cells}`
+and the now-unused imports; `device`: `installed`, `forget_installed`,
+`forget_ring`, `retarget_verified` (the DMA path calls
+`retarget_verified_in`); `kmd`: `HostDma::len`, pin flags
+`NOC_TOP_DOWN`/`READ_ONLY`; `mir::COORDS_WORDS`; `module::program_area` and its
+`compile.rs` initializer; `queue`: `Event`'s `id` field/method, `Event::user`'s
+id argument and `QueueState::next_id`; `riscv`: `jalr`, `csrr`, `MHARTID`,
+`Asm::beq_label` (read only by the removed Quasar stub); test-side
+`TT_TODO_PACK_F32_TO_BF16`, `T_LAST`, the unused `ttFinish` symbol and unused
+`offenders` path argument. The Quasar mover *builder* is kept but gated to
+`cfg(test)` (only this module's and `device.rs`'s test oracle reaches it; the
+library uses `Mover::MAX_BYTES`), and `encode.rs`'s two Quasar base arms stopped
+destructuring the `offset`/`extra` fields they never read.
+
+**Non-dead warnings fixed, not deleted.** The last `lap!` in
+`start_executors` assigned `last` with no later read and now uses `lap_last!`;
+four `cb::*` calls in the riscv tests and one `pack_config` call in the encode
+test dropped their `Result` and now `expect`/`unwrap`; the e2e locals
+`NX/NY/N/M/K` were renamed snake case, and an unused `mut` removed.
+
+**Count (same tree, release).** `cargo build --release`: 64 warning lines
+before (63 compiler warnings + summary) -> **15 lines after (14 warnings +
+summary)**. `cargo build --release --all-targets`: 99 warning lines before ->
+**23 after**: 3 are Cargo's `output filename collision` notices (present
+before, not compiler warnings), 5 are per-target summary lines, and every
+compiler warning left is in a file whose owner is active:
+`src/lower.rs` (14 lib warnings: `lo_arg`/`hi_arg`, six `QUASAR_*` constants,
+`quasar_matmul`/`quasar_matmul_fidelity`, the `bits:` shorthand, plus
+`Kernel::lower` and two test-only unused `Result`s) and `src/optimize.rs`
+(2 unreachable `Niu*Flushed` patterns, 1 test-only unused `Result`). Nothing
+outside those two files warns.
+
+**Base note.** `wip-operand-lower-1124` moved to `590fdc34e` (`sync_cbs`:
+consumer groups sum sequential blocks) during the sweep. That commit on its own
+fails four lib tests (`TT_ERROR_CB_UNBALANCED` in
+`a_copy_kernel_compiles_to_mover_programs_only`,
+`a_staging_page_is_shared_by_values_whose_consumers_do_not_overlap`,
+`the_write_set_names_each_written_parameter_once`,
+`sync_cbs::a_block_store_and_load_move_the_same_pages`), measured in a clean
+worktree at `590fdc34e` with none of this branch. The branch is therefore based
+on the last green tip `2a6aea498`, where the 147 pass; the four failures belong
+to the `sync_cbs` owner, not to this sweep.
+
+
+## 41. The row page is the shift, and the ring is not (card, 2026-11-24)
+
+The `zyx` control of `32_tape_assign.rs` (`x + 1` over a `[32,32]` page, no
+store into a view) reads `datum 16` as 33 on this tree: every 16-lane half is
+one face row late. The first attribution — the command ring / program-in-DRAM
+work re-applied after the two reverts `f94ff291`/`41ae1dee` — is **rejected**.
+
+The killing datum: on `69636e3fd`, with the ring forced off (`dispatchable =
+false` in `runtime::launch`; every tile staged and started by the host, no
+ring, no fan-out), the control still reads `datum 16 = 33`. `SKAM_NO_DISPATCH`
+alone does not prove this: it only disables the cached path, the ring is still
+installed. The page shift is therefore in the lowering, not the launch.
+
+The row-page path: a `load 1,32` that lands in `Dst` is staged as
+`buffer f32 1,32` (`mover::page_of`: `Row` without `src_only`), and its store
+packs with `PackMask::Col` (`lower.rs`). The sixteen-lane halves are written one
+face row apart, so logical `i` reads `x[i + 16*floor(i/16)]`. A tile page is not
+a workaround: `page_of(Row) -> [32,32]` is refused (`load 35 [1,32] names page
+[32,32], but its Row consumer needs Row`), and the same program on `4a1a89e0`
+through that library's own e2e harness (with a `tile_index`-ordered upload)
+also reads back `1,1,3,3,…`. Both sides of the cited pair are red for the row
+page; the green `4a1a89e0` row in `zyx/NOTES.md` was a different emitted text.
+
+The `4a1a89e0` library cannot be measured with the current `zyx` at all: it
+predates the command queue (`ttCreateCommandQueue` is absent, so `Dev::TT(0)`'s
+`info()` fails and every case returns `Ok` without touching the card), and the
+last pre-command-queue `zyx` (`4e898f47`) emits text that library's parser
+rejects (`TT_ERROR_PARSE`, 441 bytes).
+
+So the page-shift fix belongs to the row-page staging/pack (`mover.rs`,
+`lower.rs`, `encode.rs`), not to `runtime.rs`/`device.rs`/`queue.rs`. A second,
+separate datum from the same session — two `--device-step` runs of one binary
+disagreeing on a logit (19.037722 vs 13.326265 at position 2, same argmax) — is
+a buffer read while written, and is still open.
+
+## 42. The row-page datum was a C-path artifact (card, 2026-11-24)
+
+Section 41's `datum 16 = 33` was **not** a TT kernel. Without `ZYX_DEV=tt` the
+`32_tape_assign` control never enqueues the TT kernel: instrumenting
+`ttInit`/`ttCompile`/`ttEnqueueLaunch`/`ttLaunch` in the library prints
+`ttInit`, `ttMemcpyH2D`, `ttCompile`, `ttMemcpyD2H` and no launch, and the
+answer is the C backend adding one to the TT buffer's **tiled** bytes
+(`got[i] = physical_x[i] + 1`). Every A/B taken without `ZYX_DEV=tt`, including
+the `dispatchable = false` ring comparison, is a host-side artifact and is
+withdrawn.
+
+With `ZYX_DEV=tt` the kernel launches (`ttEnqueueLaunch`) and the same control
+answers `[1,1,3,3,…15,15, 0×16, 33,33,…]` — even lanes duplicated and the
+second face row zero. The reader and writer are exact: `a_row_copy_page_grid`,
+a `copy 1,32` from a param to a param over `grid 8,1`, round-trips, and
+`load 1,32` -> `store 1,32` is exact. Any lane op corrupts it: `neg` negates
+only the even logical lanes, `+1` duplicates them. So the row page's unpack
+and pack are inverse to each other but form a permutation of the 32-lane SFPU
+vector's `Dst` layout (which `sfp_rows(Row)` and its comment fix at rows 0,1);
+the math touches one half of the interleave only. The fix is the unpack/pack
+address configuration for a row page (`encode.rs`'s pack/unpack address mods
+and the Dst row each half lands in), i.e. frozen instruction configuration:
+stopped for the user's word.
+
+## 43. The split is ported to main and becoming Kernel methods (2026-11-24)
+
+The behavioral split (TODO step 1: insert per access + coalesce from producer
+runs, `cb 22` fixed by the expand rule) lived only on `wip-operand-lower-1124`
+and is now on `main`, cherry by cherry: `232c665bb` (insert per access,
+conflicts resolved by taking the split side in all five hunks — the old
+`group.4 != n` check, `n: 1` hand-offs), `48b15e348` (drop tracing),
+`ee0f34033` (expands never publish), `532abe77` (stray conflict marker),
+plus the `a_block_store_and_load` gate test ported over. Lib on main: 143
+passed (branch had 148; the other 5 are coordinate-table and operand-staging
+tests from `d0336931d`/`edd4c64ba`, other agents' work, not merged).
+
+The structural split (user-ordered: passes are methods on `Kernel`) is
+half-done, committed as it goes: `75f3307c3` (scan, derive_blocks),
+`c24295010` (build_runs), and check_hazards + insert_accesses committed after.
+Each phase was moved verbatim (`k.` to `self.`, locals to fields or params);
+after every move `cargo build` is clean and `AGENT=1 cargo test --lib` is
+green (143/143), so behavior is identical by construction plus gate.
+Remaining: coalesce_bodies + apply_edits methods are written; the driver
+still runs the old inline tail behind a reconstruct/move-back shim, and the
+driver-to-method plus call-site updates are next. The `Placement` struct
+carries the maps between phases; `check_cbs_balanced` and pacing are
+untouched, still the final proofs.
+
+Measured datum: lib green before and after every phase move (143 passed,
+0 failed); no card run was spent on the refactor itself — card time goes to
+the four GEMM measurement agents instead.
+
+## 44. The port dropped the expand-skip; the K-split refusal says so (card, 2026-11-24)
+
+The K-split agent's chunks=2 run on main refused at compile with
+`cb 22 imbalance 8 pages monomial [10] depth 1` — the exact signature the
+expand rule had fixed on the branch. Diffing the port against the branch
+(`git diff 532abe77 wip-operand-lower-1124 -- src/sync_cbs.rs`, 45 lines)
+showed the only behavioral gap: the branch skips `Op::Expand` in the
+per-write reserve/push loop (an expand reserves and pushes nothing), and the
+cherry-pick of `7226a1daf` lost it — that hunk came from the unported parent
+`590fdc34e`, and main's base never had the line. The `if matches!(op,
+Op::Expand { .. }) { continue; }` is restored in `insert_accesses`, in the
+branch's position (after the prologue-fill check, before `access_pages`).
+The projection-baselines agent's `TT_ERROR_PACING_DEADLOCK` on the silu
+epilogue variant is suspected the same gap (spurious expand publishes);
+both re-measure against the fixed `.so`.
+
+## 45. K-split-2 on main matches the branch datum (card, 2026-11-24)
+With the expand-skip restored, chunks=2 passes `sync_cbs` and refuses in
+`reg_sync`: 9 seam hand-off edges do not fit the Sync Unit's 7 semaphores
+(`TT_INTERNAL_BUG` at `ttCompile`, same 6246-byte program, board clean).
+This is exactly the branch-recorded frontier (past balance, refused at the
+seam). The port is now faithful; the way past is fewer cross-core edges per
+leg (body restructure: fewer expands per leg) or machine-level seam
+capacity — both TODO step 2 work, not the pass's. chunks=4 unmeasured
+(protocol stops at the first red).
+
+## 46. The silu deadlock is not the expand-skip (card, 2026-11-24)
+
+The price-test agent re-ran `gemm4_fused_bf16_silu(160, 544)` against the
+fixed `.so`: byte-identical `TT_ERROR_PACING_DEADLOCK` (Unpack sem1 <->
+Math sem0, 5295-byte program). The same-root-as-K-split hypothesis is
+rejected — the expand fix moved K-split past balance but changed nothing
+here. The residual fold refuses too (`gemm4_fused_residual(544, 160)`,
+same cycle shape, 4355-byte program), so both epilogue folds are
+unmeasurable on main. Plain pairs measured: (160,544) 1.982 ms at
+14.7 GB/s, (544,160) 5.499 ms at 5.3 GB/s — execution-bound, far above the
+~18 us floor, nowhere near DRAM-bound. Open: whether the deadlock exists on
+the branch lib too (split-caused) or is main-only (port-caused) — needs a
+branch-`.so` A/B, ordered next.
+
+## 48. Norm carrier: counting fixed, ordering refused (card, 2026-11-24)
+The one-launch norm agent reports the `cb 14 imbalance 120` refusal is
+gone on the fixed lib — the store+`expand` double-count fix cleared it with
+no body change. What refuses now is `pacing`: a 2-edge Unpack<->Pack cycle
+on the `%bc` carrier (`Unpack[149] CbWait cb 3` vs `Pack[65] SemWait sem1`
+posted behind Unpack's cb wait), identical at 4 tiles and 160 tiles, so it
+is seam ordering, not capacity or expand count. Recorded rule delta: the
+expand's receiver `wait` / sender `push` of the carrier page must be
+ordered consistently with that expand's `reg_sync` take/post handshake.
+That is three pacing cycles with one shape (silu, residual, norm carrier);
+the IR-dump A/B against the branch `.so` names whether the order changed
+in the port.
+
+## 47. The silu deadlock is main-only (card, 2026-11-24)
+
+Branch split lib `7226a1daf` runs the price test clean (silu fold
+4000.3 us, residual 10199.9 us) while main deadlocks on the identical
+program — so the Unpack-sem1/Math-sem0 cycle is port-caused, not
+split-caused. The 45-line port diff is closed (expand-skip restored, gate
+ported), which means the divergence is either in the method restructure
+(verbatim moves, lib-green, but unproven on this IR shape) or in main's
+other files versus the branch base (main removed 55 lines from `ir.rs`
+and 5 from `mir.rs` relative to the split base, plus its own
+lower/mover/pacing evolution). Next: same-program IR dumps on both libs
+to name the diverging stage.
+
+## 49. Balance counts the product of the trip counts, not the scope (2026-11-24)
+
+**Rule.** `check_cbs_balanced` (`src/sync_cbs.rs`) used to key every
+hand-off by the multiset of its enclosing loop-bound labels, so a push and a
+pop only cancelled when their loop nests matched. It now contributes pages
+times the PRODUCT of the provable (folded constant) trip counts, keyed by the
+multiset of the unprovable (run-time) bounds (`weighted`, next to
+`monomial`). An unrolled multi-page producer's 44 pushes at depth 0 cancel a
+looped consumer's pops when 44 = 4 x 11 for that edge; the pass sizes and
+blocks the cb from that accounting instead of requiring the producer inside
+the consumer's loop nest. A bound that folds to a non-positive count proves
+nothing (a `-1` bound is the ~4.29e9-trip hang) and stays symbolic, as does
+any run-time bound. The refusal line is unchanged
+(`cb {cb} imbalance {left} pages monomial {monomial:?} depth {depth}`), now
+with the symbolic remainder only; `SKAM_CB_DUMP=1` prints each hand-off's
+monomial and its constant factor.
+
+**Refusal datum that forced it.** The 4-stage fused GDN body
+(`zyx2/examples/qwen3.8-27b-tenstorrent`, `src/gdn_fused.rs`,
+`tests/gdn_fused.rs`) stopped in `sync_cbs` with
+`cb 53 imbalance -11 pages monomial [0] depth 88`. After the rule, stages 1
+and 2 compile on the simulator (`SKAM_GDN_FUSED_UPTO=1/2`), and stages 3 and
+4 pass balance and stop one pass later in `TT_ERROR_L1_ARENA` — the
+code-plus-pages-vs-L1 frontier the gate's own `#[ignore]` reason already
+names, not the balance. Pinned by
+`sync_cbs::tests::trip_counts_balance_by_product_not_scope` (product,
+order-independence, symbolic remainder).
+
+**No-regress evidence (this session).** `cargo test --release --lib`: 144
+passed, 0 failed, 3 ignored (was 143 + the new test). The example gates that
+run on ttsim are green: `gdn_fused::the_fused_body_is_the_sum_of_its_stages`,
+`gemm_band::the_band_fetch_grid_compiles`, `gdn_fused` upto=1/2 compiles.
+`norm` and `step_ops` binaries abort inside ttsim with
+`tensix_pacr: read_intf_sel=15` — verified identical on the pristine tree
+(stash + rebuild + rerun), a documented simulator-only pack gap (§4), not
+this rule. Card gates (`gdn_fused_card`, the norm band bit-exact gate, the
+K-split/step compiles on silicon) are the parent's: subagents are ttsim-only.
+
+## 50. The silu/residual deadlock is reg_sync's lost Wrap-take hoist (2026-11-24, compile-only, no fix)
+
+**Datum.** `gemm4_fused_bf16_silu(160, 544)` refuses on main with
+`TT_ERROR_PACING_DEADLOCK` (Unpack sem1 <-> Math sem0, 5295-byte program);
+`gemm4_fused_residual(544, 160)` refuses the same way (4355 bytes). Both launch
+from branch `7226a1daf`. The post-`sync_cbs` virtual IR is byte-identical
+between main and branch (499-line dumps), so the divergence is downstream:
+`lower` → machine passes → `reg_sync` → pacing.
+
+**Method.** Program texts were rebuilt from the price agent's builders
+(`ksplit-7sem` worktree's `q4_0.rs`: `gemm4_fused_bf16_silu_program`,
+`gemm4_fused_residual_program` over `gemm_legs_program` + `replace_fused_pack`;
+rebuilt byte sizes match exactly: 5295 and 4355). A temporary `#[cfg(test)]`
+harness replicated `compile()` stage by stage
+(`lower_at` → `fuse_bodies` → `licm` → `alloc` → `reg_sync` → `LOCK_SEMS` →
+`pacing::check`) on main HEAD (`8baedb381`) and on a scratch worktree at
+`7226a1daf`, dumping the `MachineKernel` Display after each stage. Harness
+removed afterwards; both trees pristine (main keeps only another agent's
+in-flight `SKAM_OPS` eprintln in `pacing.rs`, not mine).
+
+**First divergence: `reg_sync`, one seam.** `virtual` dumps are identical;
+`m_lower` already differs, but only in the matmul emission (`lower.rs`
+evolution since the branch: `unpacr u0/u1 1024` → chunked `256` with extra
+`setadczw`/`unpack_config`/`setunpackbase`, a different `mvmul` schedule and
+`threadword` values). The seam tables are otherwise identical: filtering the
+`m_regsync` diff to non-matmul lines leaves exactly one hunk, the `sem1`
+take on Unpack:
+
+- branch (`m_regsync` line 1217): `unpack: semwait 1 before 0` **before**
+  `unpack: loop 160`, then `math: loop 160`, `pack: loop 160`;
+- main (line 1228): the same op **inside** the loop body, after
+  `unpack: semwait 4 before 0`, just before `unpacr`/`sempost 0`.
+
+Main's pacing cycle is the consequence: `Unpack[26] SemWait sem1` needs
+`Math[1005] SemPost sem1`, while `Math[156] SemWait sem0` needs
+`Unpack[29] SemPost sem0` — and `Unpack[29]` sits behind `Unpack[26]` in the
+same trip. The residual program shows the same 2-edge cycle
+(`Unpack[25]`/`Math[903]` on sem1, `Math[153]`/`Unpack[28]` on sem0).
+
+**Guilty change.** The edge is a `Wrap` edge (body's last reader = Math,
+body's first writer = Unpack, `src/optimize.rs:386-392`), and main's Wrap arm
+pushes `(edge, r.at + 1, w.at)` unconditionally — the take stays at the first
+write inside the loop. Branch (from `6f0aa7b6c` "reg_sync: count a Wrap take
+and its post") hoisted the take out of the innermost body holding the take but
+not the post while `executions(take) > executions(post)`, and refused on a
+count mismatch. `1da38fb9e` ("Carry an eighth edge on an L1 word when the Sync
+Unit is full") rewrote the seam selection and dropped that hoist; `e8f691fc9`
+(touching only `sync_cbs`/`compile`/`ir_tests`/`pacing`) and `8baedb381`
+(`sync_cbs` only) are clean.
+
+**Causation experiment (reverted).** Restoring the branch Wrap arm
+(`executions` + hoist loop, take `take_at(w.at)` → hoisted, post
+`post_at(r.at + 1)`) in main moves the take to line 1217 — the branch position
+— pacing returns `Ok(())`, and the resulting `m_regsync` is byte-identical to
+the branch's apart from the matmul-emission lines. So the hoist removal is the
+sufficient cause; the `lower.rs` matmul evolution is a co-divergence, not the
+deadlock. This also answers the open question in §47: the divergence is NOT in
+`sync_cbs` emission order — it is downstream, in `reg_sync`.
+
+**Fix owed (parent's).** Reinstating a count-based Wrap-take hoist must be
+weighed against whatever `1da38fb9e`'s rewrite intended for the eighth edge
+(the L1-word seams); that trade-off is a design decision and was left
+untouched — diagnosis only. Repro: `/tmp/opencode/silu_160_544_f0.ir` +
+`/tmp/opencode/res_544_160_f0.ir` (rebuilt texts), harness recipe above;
+scratch worktree `/tmp/opencode/branch-7226` (pristine `7226a1daf`) still
+checked out. Lib on this HEAD: 144 passed, 0 failed, 3 ignored.
+
+## 51. Wrap-take hoist restored alongside the L1-word seams (2026-11-24, fix)
+
+**Change.** `src/optimize.rs`: ported `6f0aa7b6c`'s Wrap arm verbatim onto
+main — the `executions` counter (product of enclosing `Loop` trip counts per
+role, `LoopReg` as one trip, same convention as `pacing::stalled`), the
+count-driven hoist of the take out of bodies holding it but not the post, and
+the count-mismatch refusal. The L1-word carrier selection below it
+(`1da38fb9e`) is untouched: the two coexist by construction (the hoist only
+moves a Wrap take's position; the carrier only admits `Seam` edges, and the
+`reuse` initial-token count keys on edge+post, never on the take).
+
+**Correction to §50's archaeology.** `1da38fb9e` never touched the Wrap arm —
+`6f0aa7b6c` was simply never merged to main (`NOT-ANCESTOR`), so main's arm
+is the older unconditional `seams.push((edge, r.at + 1, w.at))`. Nothing was
+"rewritten"; the hoist just never arrived.
+
+**Evidence (compile-only, ttsim-free, device-free).** Temporary in-tree
+harness (full `compile::compile`, which runs `reg_sync` then `pacing::check`;
+removed afterwards) over four texts — the §50 pair plus two K-split texts
+generated by machine-extracting `gemm_legs_program` + `band::{extent,
+prologue}` from the ksplit-7sem worktree (`/tmp/ksplit_text`, sed-extracted,
+no hand transcription) called as `(544, 160, 0, 4, true, true, true,
+k_chunks)`:
+
+- post-fix: silu + residual compile past pacing (`Ok`, modules emitted);
+  `ksplit_544_160_c2.ir` (5059 B) compiles past pacing; `ksplit_544_160_c4.ir`
+  (7654 B) refuses with `TT_INTERNAL_BUG` at the seam-capacity check only
+  ("2 edge(s) over the Sync Unit's 7 could not be carried ... only 0 such
+  edge(s) exist") — no pacing cycle, no count-mismatch refusal.
+- pre-fix control (pristine-HEAD worktree `/tmp/opencode/verify-prefix`,
+  same harness): silu, residual AND ksplit-c2 all refuse with
+  `TT_ERROR_PACING_DEADLOCK`; ksplit-c4 refuses `TT_INTERNAL_BUG`.
+
+So the hoist is load-bearing for K-split-2 as well, not only the epilogue
+folds. `SKAM_EDGES=1` shows the Wrap takes at loop-head positions
+(e.g. c2 `Math->Unpack Wrap post@3946 take@2829`), the branch shape.
+
+**Shape caveat.** The ordered "6246-byte chunks=2" program was not
+reproducible: no such text is saved anywhere and every `(k, n, field)`
+variant of the exact builder yields ~5060 B (chunks=2) / ~7655 B (chunks=4).
+On the exact-builder chunks=2 text the fix removes the refusal entirely
+rather than leaving a capacity refusal; chunks=4 exhibits the capacity-only
+refusal mode. If the parent's 6246-byte program is a different body, it
+still needs a run against this fix.
+
+**Collision note.** While editing, a concurrent agent inserted a `SKAM_OPS`
+debug block (with a syntax error: bare struct literal in `==`) into
+`reg_sync`'s carrier section and later removed it again, along with their
+`pacing.rs` `SKAM_OPS` eprintln (both gone from the final tree; `git status`
+at start showed only their `pacing.rs` hunk). I had paren-fixed their block
+to keep verifying; the repair left with their revert. Final tree holds only
+this fix: `git diff --stat` = `src/optimize.rs +82/-1`.
+
+**Gates.** `AGENT=1 cargo test --lib`: 144 passed, 0 failed, 3 ignored.
+
+## 52. The `k mod D` ring-wrap rule (`1cf42e9d8`; 544 exact on card, 1024 warm launch hung, board reset)
+
+**Rule.** `sync_cbs::fold_ring_wraps` (a `Kernel` method, in the driver between
+`derive_blocks` and `build_runs`, exactly where the split put it): a ring cb
+of `len = D * R` pages with a `(D-1)*R`-page constant prologue and a
+steady-state write/consume pair `(k + D - 1) mod D` / `k mod D` folds wrapped
+indices modulo the ring length. Both slot formulas are traced off their index
+expressions (`strip_addends` peels const/loop-induction adds, `trace_ring_slot`
+peels the `* R` and the `mod D`); the producer and consumer must count the
+same trips (bound keys, not op ids — the movers rebuild every loop per
+segment) and the lead must be exactly `(cp - cc) mod D == D - 1`, else
+`TT_ERROR_CB_BLOCK` (two live entries would overlap). The hand-offs are per
+access; the balance skips exactly the pushes that publish the prologue
+(`is_prologue_publish`: a push immediately after a constant-page write into
+the same cb, total must equal the prologue) and the steady state must cancel
+exactly. `insert_accesses` and `build_runs` skip ring cbs; `check_block_reads`
+never sees them (their block is removed).
+
+**The datum that forced the second half.** The rule first shipped with
+per-write reserve/push for every write and the card answered tiles 0..3 at
+roughly half the host sum (live_rows=1: 320/624, 448/1120, 1056/1824,
+1472/2624 — tile 0 predicted exactly by the model below). Cause, read off
+`lower.rs::copy_to`/`page_offset`: a *constant* cb index is honoured **on top
+of the write pointer** (block semantics: one reservation, pointer fixed), so
+with per-write pairs the pointer advanced under the index and the prologue
+landed on pages 0,2,4,..,14 of the 12-page ring — the last two past the end.
+The lowering even says why (`copy_to`: "the pointer already places it —
+adding the index there would count the page twice"). Fix: constant-page
+writes publish as one reservation over their consecutive run (prologue: one
+reserve 8 + one push 8), steady writes keep per-access pairs (their indices
+are dynamic, so the pointer places them). The consumer side was already right
+(dynamic index without a block reads the read pointer sequentially, both
+pointers wrap mod 12, producer and consumer march the same pages).
+
+**Regression tests** (`sync_cbs::tests`, D=3 R=1 minimal ring):
+`a_ring_wrap_of_d_minus_one_ahead_is_accepted` compiles, and
+`a_ring_wrap_on_the_live_entry_is_refused` (same slot) plus
+`a_ring_wrap_one_ahead_is_refused` (lead 1, not D-1) both refuse with
+`TT_ERROR_CB_BLOCK`.
+
+**Card proof (p100a).** The zyx2 gate
+(`tests/gemm_chunk.rs::the_rolling_reader_body_matches_gemm4`, flipped from
+the wrap-refusal gate) compiles the rolling body under the rule. With
+`live_rows = 1` + `a_ones` against the host row-0 sums: 624/1120/1824/2624
+exact on tiles 0..3, 0.85 s a run. The full 544/1024 `live_rows = 32` gate
+(value 0-differing vs `gemm4`, wall + GB/s, per-launch progress prints) is
+written but has not completed: its first card run hung a launch
+(`TT_ERROR_FIRMWARE_TIMEOUT`, tile (1,2), no ack within 60 s, exit before any
+measurement line). Hypotheses, unordered: the §18 multi-module-in-one-process
+fault (the gate runs `gemm4` grid 1,1 then the rolling grid 12,6 in one
+process), a race in the ring's cross-trip ordering, or fallout from the
+pre-fix runs' out-of-ring writes (pages 12,14 of cb1 went to adjacent L1).
+No further card use until the user resets; the re-run localizes by its
+progress lines.
+
+**Re-run after the reset (p100a, same `.so`).** Shape 544 is fully green:
+**0 of 557056 datums differ** vs `gemm4` bit-for-bit, **55.519 ms/launch,
+0.9 GB/s over 47.45 MB** (median of 5 timed launches after 1 warm-up).
+Shape 1024 then hung on its rolling **warm** launch — progress shows
+"both kernels compiled" and "reference launch done", no "warm launch
+done" (`TT_ERROR_FIRMWARE_TIMEOUT`, tile (1,2), no ack within 60 s, exit
+101). So the hang is shape-1024-specific, not the 544 path: 1024 tiles =
+128 groups over the 12,10 grid = 120 sites, so 8 sites run `per = 2`
+trips sharing one cb, while 544 (68 groups over 72 sites) is `per <= 1`
+everywhere. The owner reset the board again after this hang; no further
+card use until the next order.
+
+**The `per > 1` race this exposes (diagnosed, NOT implemented — no code
+change this turn).** At an s-trip boundary the phantom-8 prologue
+residency lets the next trip's compute start before the reader publishes
+the next prologue (the FIFO credit covers pages that belong to the next
+trip), so trips overwrite slots the consumer has not read yet — torn
+reads for any core that runs the ring more than once. The fix owed: drain
+the residency with one `Pop 8` after the consumer-side entry loop each
+trip (then every monomial balances exactly and the prologue-push
+exemption, `is_prologue_publish` and the `skipped` map go away —
+nothing to exempt once the drain is counted), or refuse a ring whose
+entry loop's enclosing loops can trip more than once. A CB-count
+deadlock is *not* the mechanism: the counters self-resolve (compute
+blocking drains the outstanding that unblocks the reader), so the hang
+above is still unexplained — §18 multi-module (reference grid 1,1 then
+rolling grid 12,10 in one process, same tile and exit code as the
+concurrent K-split hang) remains the live hypothesis, to be localized by
+running the rolling-1024 warm launch alone in its own process.
+
+**Gates.** `AGENT=1 cargo test --release --lib`: 147 passed, 0 failed,
+3 ignored (144 + the 3 ring tests). ttsim: the rolling body stops at the
+documented `read_intf_sel=15` pack gap (§4), so its gate is card-only.
+`.so` rebuilt from this commit (`target/release/libskamandros.so`,
+sha256 prefix `e76b383734f2f61e`) for the zyx2 runs.
