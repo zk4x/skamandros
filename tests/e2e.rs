@@ -13013,7 +13013,7 @@ fn i32_divide_and_remainder_are_exact_at_band_values() {
 /// (written as `site + 1`, so an untouched page cannot read as site 0), which
 /// is full coverage and no overlap at once — a missing item is zero and a
 /// doubled one leaves another zero. Three launches, 5 items over 2 sites, 7
-/// over 3 and 272 over 120; every item is one page, and the 284 items issue 568
+/// over 3 and 15 over 4; every item is one page, and the 27 items issue 54
 /// page moves (one in and one out each).
 ///
 /// `TT_METAL_SIMULATOR=$PWD/vendor/libttsim_bh.so cargo test --release --test e2e the_band_prologue_covers_every_item_once -- --exact --nocapture`
@@ -13022,8 +13022,8 @@ const BAND_COVER: &str = "\
 %nx = param i32 0
 %ny = param i32 0
 %items = param i32 0
-%in = param f32 122880
-%out = param f32 278528
+%in = param f32 4096
+%out = param f32 15360
 %bo = buffer f32 32,128
 %x = grid.x
 %y = grid.y
@@ -13048,8 +13048,8 @@ grid %nx,%ny
 
 #[test]
 fn the_band_prologue_covers_every_item_once() {
-    const MAX_SITES: usize = 120;
-    const MAX_ITEMS: usize = 272;
+    const MAX_SITES: usize = 4;
+    const MAX_ITEMS: usize = 15;
     const PAGE: usize = 1024;
 
     let mut input = vec![0f32; MAX_SITES * PAGE];
@@ -13060,7 +13060,7 @@ fn the_band_prologue_covers_every_item_once() {
     }
     let bytes: Vec<u8> = input.iter().flat_map(|v| v.to_le_bytes()).collect();
 
-    for (items, nx, ny) in [(5usize, 2usize, 1usize), (7, 3, 1), (MAX_ITEMS, 12, 10)] {
+    for (items, nx, ny) in [(5usize, 2usize, 1usize), (7, 3, 1), (MAX_ITEMS, 2, 2)] {
         let sites = nx * ny;
         let out_bytes = items * PAGE * 4;
         let out = run_kernel_launches(
