@@ -13166,6 +13166,87 @@ fn a_cross_trip_page_hand_off_is_exact() {
     );
 }
 
+/// A `4,32`/`8,32`/`16,32` copy moves `m` rows of a parameter as two face
+/// runs, and it lands them in the tile page's face order: row `j` of the run is
+/// at `tile_index(j, ..)`, not at `j * 32`. The reference is `m` separate
+/// `1,32` copies, one per row, each read back as its own page's row 0.
+///
+/// `TT_METAL_SIMULATOR=$PWD/vendor/libttsim_bh.so cargo test --release --test e2e a_row_run_moves_the_same_bytes_as_its_rows -- --exact --nocapture`
+#[test]
+fn a_row_run_moves_the_same_bytes_as_its_rows() {
+    const PAGE: usize = 1024;
+    // Row `r`, column `c` holds `r * 32 + c`; every value is exact in f32.
+    let mut input = vec![0f32; PAGE];
+    for row in 0..32 {
+        for column in 0..32 {
+            input[tile_index(row, column)] = (row * 32 + column) as f32;
+        }
+    }
+    let bytes: Vec<u8> = input.iter().flat_map(|v| v.to_le_bytes()).collect();
+
+    for (m, base) in [
+        (4usize, 0usize),
+        (4, 4),
+        (4, 12),
+        (8, 0),
+        (8, 8),
+        (16, 0),
+        (16, 16),
+    ] {
+        let run = format!(
+            "\
+grid 1,1
+%p = param f32 1024
+%o = param f32 1024
+%b = buffer f32 32,32
+copy {m},32 %b [0] = %p [{base}]
+copy 32,32 %o [0] = %b [0]
+"
+        );
+        let got = run_kernel_tensors(&run, &[&bytes], PAGE * 4);
+
+        let mut reference = String::from("grid 1,1\n%p = param f32 1024\n%o = param f32 ");
+        reference.push_str(&(m * PAGE).to_string());
+        reference.push('\n');
+        for j in 0..m {
+            reference.push_str(&format!("%b{j} = buffer f32 32,32\n"));
+        }
+        for j in 0..m {
+            reference.push_str(&format!("copy 1,32 %b{j} [0] = %p [{}]\n", base + j));
+        }
+        for j in 0..m {
+            reference.push_str(&format!("copy 32,32 %o [{j}] = %b{j} [0]\n"));
+        }
+        let want_bytes = run_kernel_tensors(&reference, &[&bytes], m * PAGE * 4);
+        let got: Vec<f32> = got
+            .chunks_exact(4)
+            .map(|c| f32::from_le_bytes(c.try_into().unwrap()))
+            .collect();
+        let want: Vec<f32> = want_bytes
+            .chunks_exact(4)
+            .map(|c| f32::from_le_bytes(c.try_into().unwrap()))
+            .collect();
+
+        for j in 0..m {
+            for column in 0..32 {
+                let run_datum = got[tile_index(j, column)];
+                let row_datum = want[j * PAGE + tile_index(0, column)];
+                assert_eq!(
+                    run_datum.to_bits(),
+                    row_datum.to_bits(),
+                    "{m},32 at row {base}: run row {j} column {column} is {run_datum}, separate rows hold {row_datum}"
+                );
+                let source = ((base + j) * 32 + column) as f32;
+                assert_eq!(
+                    run_datum.to_bits(),
+                    source.to_bits(),
+                    "{m},32 at row {base}: run row {j} column {column} is {run_datum}, want source {source}"
+                );
+            }
+        }
+    }
+}
+
 /// A Q4_0 projection body at `block_pages = 8`: two eight-page nibble cbs,
 /// four one-row scale cbs, `%ba`, `%bo`, and the dequant chain of sixteen
 /// unrolled K pages. Every page's computed tile used to take a staging cb of

@@ -132,7 +132,10 @@ fn page_of(shape: [crate::ir::Dim; 2], src_only: bool) -> Result<[crate::ir::Dim
     match crate::ir::access_shape(shape)? {
         crate::ir::RegShape::Tile => Ok([32, 32]),
         crate::ir::RegShape::Row => Ok(if src_only { [32, 32] } else { shape }),
-        crate::ir::RegShape::Column
+        // A run is a copy unit: a `load`/`store` of one has no page or lane
+        // layout, so it is refused rather than staged as a row.
+        crate::ir::RegShape::RowRun { .. }
+        | crate::ir::RegShape::Column
         | crate::ir::RegShape::Scalar
         | crate::ir::RegShape::Block { .. } => {
             let status = ttStatus::TT_TODO_ACCESS_SHAPE;

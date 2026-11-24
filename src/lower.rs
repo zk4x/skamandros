@@ -1653,6 +1653,13 @@ fn lower_with(k: &Kernel, data_base: u32, target: Target) -> Result<MachineKerne
                         RegShape::Row => Bcast::Row,
                         RegShape::Column => Bcast::Col,
                         RegShape::Scalar => Bcast::Scalar,
+                        // `broadcast_pair` admits only one row/column/scalar
+                        // against a tile; a run is a copy unit with no Src page.
+                        RegShape::RowRun { .. } => {
+                            let _ = at;
+                            eprintln!("libskamandros: {}: a broadcast with a row-run operand has no Src page", ttStatus::TT_TODO_ACCESS_SHAPE);
+                            return Err(ttStatus::TT_TODO_ACCESS_SHAPE);
+                        }
                         RegShape::Tile | RegShape::Block { .. } => {
                             return Err(crate::status::internal_bug(
                                 "lower: a broadcast with two tile operands",
@@ -6779,10 +6786,10 @@ fn sfp_rows(shape: RegShape, at: OpId) -> Result<Vec<u32>, ttStatus> {
             return Err(ttStatus::TT_ERROR_SCALAR_NO_ROWS);
         }
         // A lane body walks one tile; a block is a repeat of tile bodies, which
-        // its own caller emits.
-        RegShape::Block { .. } => {
+        // its own caller emits, and a run has no lane walk yet.
+        RegShape::RowRun { .. } | RegShape::Block { .. } => {
             let _ = at;
-            eprintln!("libskamandros: {}: lane body at {at} over {shape:?}: a block is one tile body per caller", ttStatus::TT_TODO_ACCESS_SHAPE);
+            eprintln!("libskamandros: {}: lane body at {at} over {shape:?}: a block is one tile body per caller, a run one row pair per row", ttStatus::TT_TODO_ACCESS_SHAPE);
             return Err(ttStatus::TT_TODO_ACCESS_SHAPE);
         }
     })
@@ -6797,6 +6804,12 @@ fn rows_of(shape: RegShape, at: OpId) -> Result<u32, ttStatus> {
         }
         RegShape::Row | RegShape::Column => Ok(2),
         RegShape::Tile => Ok(DST_ROWS),
+        // A run would walk `m` row pairs, but no datapath reads one yet.
+        RegShape::RowRun { .. } => {
+            let _ = at;
+            eprintln!("libskamandros: {}: rows at {at} over {shape:?}: a run has no Dst row walk", ttStatus::TT_TODO_ACCESS_SHAPE);
+            Err(ttStatus::TT_TODO_ACCESS_SHAPE)
+        }
         // A block's pages are tiles: one page per call.
         RegShape::Block { .. } => Ok(DST_ROWS),
     }
@@ -7144,6 +7157,33 @@ fn strip_blocks(k: &Kernel) -> Result<(Option<Kernel>, Strips), ttStatus> {
     Ok((Some(rewritten), strips))
 }
 
+/// The residue modulo `modulus` of a value that folds enough to have one: a
+/// constant, an add/sub of residues, or a product with a zero residue. A page
+/// index times 32 gives zero, so `page * 32 + row` proves its row even when
+/// the page is a loop value; a value the fold cannot reach returns `None`.
+fn const_residue(k: &Kernel, value: OpId, modulus: i32) -> Option<i32> {
+    if let Some(v) = k.const_i32(value) {
+        return Some(v.rem_euclid(modulus));
+    }
+    match *k.op(value)? {
+        Op::Binary { op: BOp::Add, a, b } => {
+            Some((const_residue(k, a, modulus)? + const_residue(k, b, modulus)?).rem_euclid(modulus))
+        }
+        Op::Binary { op: BOp::Sub, a, b } => {
+            Some((const_residue(k, a, modulus)? - const_residue(k, b, modulus)?).rem_euclid(modulus))
+        }
+        Op::Binary { op: BOp::Mul, a, b } => {
+            let (a, b) = (const_residue(k, a, modulus), const_residue(k, b, modulus));
+            match (a, b) {
+                (Some(0), _) | (_, Some(0)) => Some(0),
+                (Some(a), Some(b)) => Some((a * b).rem_euclid(modulus)),
+                _ => None,
+            }
+        }
+        _ => None,
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 fn copy_to(
     k: &Kernel,
@@ -7190,9 +7230,9 @@ fn copy_to(
         RegShape::Scalar => 1,
         RegShape::Row | RegShape::Column => 32,
         RegShape::Tile => 1024,
-        // A copy's index names one lane; a block index would be a page list,
-        // which a copy's `block n` states instead.
-        RegShape::Block { .. } => {
+        // A copy's index names one lane; a run or block index would be a
+        // page list, which a copy's `block n` states instead.
+        RegShape::RowRun { .. } | RegShape::Block { .. } => {
             eprintln!("libskamandros: {}: copy of {src} -> {dst}: index {offset} is {:?}, and a copy names one lane", ttStatus::TT_TODO_MULTI_LANE, types.of(offset).shape);
             return Err(ttStatus::TT_TODO_MULTI_LANE);
         }
@@ -7213,6 +7253,33 @@ fn copy_to(
         .arg_block
         .get(index as usize)
         .ok_or(ttStatus::TT_ERROR_COPY_ENDS)?;
+    // A row run gathers its `m` rows as two face runs. The rows must share one
+    // 16-row face band: the first halves of a band are contiguous, but a run
+    // that ends in the next band is not one run per face. The start row is the
+    // low five bits of the parameter index (a page is 32 rows), folded here so
+    // `page * 32 + row` proves its row even when the page is a loop value.
+    if let RegShape::RowRun { m } = unit {
+        if lanes != 1 {
+            let _ = (src, dst, lanes);
+            eprintln!("libskamandros: {}: copy of {src} -> {dst}: a row run names one base, not {lanes} lanes", ttStatus::TT_TODO_MULTI_LANE);
+            return Err(ttStatus::TT_TODO_MULTI_LANE);
+        }
+        if page_unit != RegShape::Tile {
+            let _ = (page_unit, page_shape);
+            eprintln!("libskamandros: {}: copy of {src} -> {dst}: a row run lands in a tile page, not {page_unit:?}/{page_shape:?}", ttStatus::TT_ERROR_ACCESS_SHAPE);
+            return Err(ttStatus::TT_ERROR_ACCESS_SHAPE);
+        }
+        let row = const_residue(k, offset, 32).ok_or_else(|| {
+            let _ = offset;
+            eprintln!("libskamandros: {}: copy of {src} -> {dst}: row run {m},32 starts at a row that does not fold", ttStatus::TT_ERROR_ACCESS_SHAPE);
+            ttStatus::TT_ERROR_ACCESS_SHAPE
+        })?;
+        if row / 16 != (row + m as i32 - 1) / 16 {
+            let _ = (row, m);
+            eprintln!("libskamandros: {}: copy of {src} -> {dst}: row run {m},32 at row {row} crosses a 16-row face band", ttStatus::TT_ERROR_ACCESS_SHAPE);
+            return Err(ttStatus::TT_ERROR_ACCESS_SHAPE);
+        }
+    }
     // `copy` is local by definition: DRAM to this core's L1, or this core's L1
     // to DRAM. A fan-out is an `expand` the program wrote, never something this
     // path recovers from the operands.
@@ -7277,7 +7344,7 @@ fn copy_to(
             plan,
             &m.cbs,
         )?;
-        if unit == RegShape::Row {
+        if matches!(unit, RegShape::Row | RegShape::RowRun { .. }) {
             if cb_page.is_some() {
                 // A row unit is gathered from two faces of the page, and its
                 // cb side is already an offset inside one; a page index on
@@ -7285,6 +7352,10 @@ fn copy_to(
                 eprintln!("libskamandros: {}: copy of {src} -> {dst}: row unit at page offset {cb_page:?} would gather two faces inside one page offset", ttStatus::TT_TODO_MULTI_LANE);
                 return Err(ttStatus::TT_TODO_MULTI_LANE);
             }
+            let run = match unit {
+                RegShape::RowRun { m } => m,
+                _ => 1,
+            };
             narrow_pair(
                 &mut ops,
                 &mut pool,
@@ -7293,6 +7364,7 @@ fn copy_to(
                 block,
                 dtype,
                 page_unit,
+                run,
                 value,
                 None,
                 m.target,
@@ -7397,8 +7469,12 @@ fn copy_to(
             at: 0,
         });
         pool.give(base);
-        if unit == RegShape::Row {
+        if matches!(unit, RegShape::Row | RegShape::RowRun { .. }) {
             pool.give(scale);
+            let run = match unit {
+                RegShape::RowRun { m } => m,
+                _ => 1,
+            };
             narrow_pair(
                 &mut ops,
                 &mut pool,
@@ -7407,6 +7483,7 @@ fn copy_to(
                 block,
                 dtype,
                 page_unit,
+                run,
                 value,
                 Some(counter),
                 m.target,
@@ -8774,6 +8851,7 @@ fn narrow_pair(
     block: i32,
     dtype: crate::ir::DType,
     page_unit: RegShape,
+    run: crate::ir::Dim,
     value: u8,
     lane: Option<u8>,
     target: Target,
@@ -8794,6 +8872,11 @@ fn narrow_pair(
     let face = 256 * el;
     let row_bytes = 16 * el;
     let half = 16 * el;
+    // One face run's length: `m` rows of half-rows, 64 B a row for f32 and
+    // 32 B for bf16. A single row (`run == 1`) keeps today's 64/32 bytes.
+    let run_bytes = u32::from(run)
+        .checked_mul(half)
+        .ok_or(ttStatus::TT_ERROR_NOC_REQUEST_BYTES)?;
     /// `out = ((in % 32) / 16) * b + ((in % 32) % 16) * c` — the byte of row
     /// `in` inside its page: the tiled order's face and datum placement. The
     /// page itself is `in / 32`, kept separate so the page index stays small
@@ -8919,7 +9002,7 @@ fn narrow_pair(
         inbound,
         cb,
         block,
-        half,
+        run_bytes,
         page_index,
         Some(within),
         Some(cb_reg),
@@ -8951,7 +9034,7 @@ fn narrow_pair(
         inbound,
         cb,
         block,
-        half,
+        run_bytes,
         page_index,
         Some(second),
         Some(cb_reg),
