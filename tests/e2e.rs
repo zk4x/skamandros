@@ -7138,6 +7138,36 @@ fn the_bfp8_prefill_body_has_no_dequant_ops() {
     }
 }
 
+/// Compile one field of the bfp8 prefill body without opening the card, so
+/// the emitted MIR can be dumped (`SKAM_IR=1`) while the board is unavailable.
+/// The compile is the whole gate: `ttCompile` lowers, verifies and encodes.
+#[test]
+fn a_bfp8_prefill_field_compiles_without_a_device() {
+    let text = prefill_no_dequant_program(160, 544, 0, 32, 1, 4, "bfp8");
+    let lib = library();
+    let compile: Symbol<Compile> = unsafe { lib.get(b"ttCompile\0") }.expect("ttCompile");
+    let unload: Symbol<ModuleUnload> =
+        unsafe { lib.get(b"ttModuleUnload\0") }.expect("ttModuleUnload");
+    let free: Symbol<Free> = unsafe { lib.get(b"ttFree\0") }.expect("ttFree");
+    let mut module: *mut c_void = std::ptr::null_mut();
+    let mut err: *mut c_char = std::ptr::null_mut();
+    let code = unsafe {
+        compile(
+            text.as_ptr().cast(),
+            text.len(),
+            &mut module,
+            &mut err,
+        )
+    };
+    assert_eq!(code, TT_OK, "compile: {}", take_error(&free, err));
+    assert_eq!(
+        unsafe { unload(module, &mut err) },
+        TT_OK,
+        "unload: {}",
+        take_error(&free, err)
+    );
+}
+
 #[test]
 fn a_bfp8_tile_round_trips_through_its_page() {
     let w: Vec<f32> = (0..1024)
