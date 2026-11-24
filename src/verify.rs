@@ -54,11 +54,14 @@ use crate::status::{internal_bug, ttStatus};
 /// - the 160-page row fold (`REDUCE_SUM_ROW_160`): 160;
 /// - the strip probe's `%i = loop %per` (136 a site): 136.
 ///
-/// 8192 is the next power of two above 4096: it leaves room for a larger band
-/// without admitting the 2^32-1 trips a bound of `-1` runs, or the 4294967295
-/// an unfolded negative count would spin on. Raise it only with a new
-/// measurement beside it.
-const MAX_LOOP_TRIPS: u64 = 8192;
+/// The grid-1,1 `gemm4` at `ffn_gate`'s shape is the production Q4_0 body
+/// (`model::ProgramKey::Q4_0`) and the fused pair's two-launch reference:
+/// 68 page groups x 160 K-blocks = **10 880** folded trips. It ran and matched
+/// the host on the card (`--device-probe blk.0.ffn_gate.weight`: PASS, max
+/// |err| 0). 65 536 leaves room above the model's largest grid-1,1 path and is
+/// still far below the 2^32-1 trips a bound of `-1` runs, or the 4294967295 an
+/// unfolded negative count would spin on.
+const MAX_LOOP_TRIPS: u64 = 65536;
 
 impl Kernel {
     /// Check the program the passes produced: the parse-level invariants still
