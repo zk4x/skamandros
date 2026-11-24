@@ -1203,6 +1203,7 @@ pub fn plan_cbs(m: &mut MachineKernel, data_base: u32) -> Result<(), ttStatus> {
     // logical `(x, y)`, indexed `y * COORD_COLUMNS + x`. A harvested chip's
     // logical columns are not its physical ones, so a rectangle cannot be
     // computed from the logical span alone.
+    let mut arena_end = mcast_end;
     if !m.mcast.is_empty() {
         let at = mcast_end.div_ceil(ALIGN) * ALIGN;
         let bytes = crate::mir::COORDS_WORDS as u32 * 4;
@@ -1215,7 +1216,25 @@ pub fn plan_cbs(m: &mut MachineKernel, data_base: u32) -> Result<(), ttStatus> {
             return Err(ttStatus::TT_ERROR_L1_ARENA);
         }
         m.coords = at;
+        arena_end = end;
     }
+    // The L1-semaphore carrier's words follow every placed region, so a kernel
+    // that never uses one ends exactly where it did before (its program text is
+    // unchanged), and the block can never move a cb, the interface table, a
+    // multicast site or the coordinate table. The count is `reg_sync`'s: the
+    // arena reserves the whole carrier here because the edges are not known
+    // until after this plan.
+    let l1_sems = arena_end.div_ceil(ALIGN) * ALIGN;
+    let l1_bytes = u32::from(crate::lower::L1_SEMS) * 4;
+    let l1_end = l1_sems
+        .checked_add(l1_bytes)
+        .ok_or(ttStatus::TT_ERROR_L1_OVERFLOW)?;
+    if u64::from(l1_end) > tt_isa::arch::blackhole::l1::DATA.end {
+        let _ = (l1_sems, l1_end);
+        eprintln!("libskamandros: L1 semaphores end at {l1_end}, past L1");
+        return Err(ttStatus::TT_ERROR_L1_ARENA);
+    }
+    m.l1_sem_base = l1_sems;
     for (k, (_, info)) in infos.iter_mut().enumerate() {
         let stride = u32::try_from(k)
             .ok()

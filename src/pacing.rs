@@ -205,6 +205,40 @@ impl Role {
                 self.pc += 1;
                 true
             }
+            // The L1 carrier is one flag per excess edge: the producer sets it
+            // after its engine work, the consumer polls it and clears it. The
+            // model runs it as a produced/taken pair with a capacity of one, the
+            // same state `SemPost`/`SemWait` keep for the Sync Unit.
+            MirOp::L1Post { at } => {
+                let (value, max) = pace.l1(at);
+                if value >= max {
+                    return false;
+                }
+                pace.set_l1(at, value + 1);
+                self.pc += 1;
+                true
+            }
+            MirOp::L1WaitFree { at } => {
+                let (value, max) = pace.l1(at);
+                if value >= max {
+                    return false;
+                }
+                self.pc += 1;
+                true
+            }
+            MirOp::L1Wait { at } => {
+                let (value, _) = pace.l1(at);
+                if value == 0 {
+                    return false;
+                }
+                pace.set_l1(at, value - 1);
+                self.pc += 1;
+                true
+            }
+            MirOp::TensixSync => {
+                self.pc += 1;
+                true
+            }
             // A runtime-bound loop runs one trip in the model: its count is a
             // register the model has no literal for, and one trip is what makes
             // its `EndLoop` pop *this* frame rather than an enclosing one.
@@ -227,6 +261,8 @@ impl Role {
 struct Pace {
     cbs: BTreeMap<u16, CbCounters>,
     sems: BTreeMap<u8, (u32, u32)>,
+    /// The L1 carrier's words, by address: `(value, max)`, a one-token flag.
+    l1: BTreeMap<u32, (u32, u32)>,
 }
 
 impl Pace {
@@ -252,7 +288,29 @@ impl Pace {
             };
             sems.insert(sem, (u32::from(value), max));
         }
-        Self { cbs, sems }
+        Self {
+            cbs,
+            sems,
+            l1: m
+                .l1_sem_init
+                .iter()
+                .enumerate()
+                .map(|(i, value)| {
+                    (
+                        m.l1_sem_base + 4 * u32::try_from(i).unwrap_or(0),
+                        (u32::from(*value), 1),
+                    )
+                })
+                .collect(),
+        }
+    }
+
+    fn l1(&self, at: u32) -> (u32, u32) {
+        self.l1.get(&at).copied().unwrap_or((0, 1))
+    }
+
+    fn set_l1(&mut self, at: u32, value: u32) {
+        self.l1.insert(at, (value, 1));
     }
 
     fn cb_counters(&self, cb: u16) -> CbCounters {

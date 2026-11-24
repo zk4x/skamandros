@@ -34,6 +34,22 @@ use tt_isa::cfg::blackhole::thread;
 pub const SEM_MATH_PACK: u8 = 6;
 pub const LOCK_SEMS: [(u8, u8); 1] = [(SEM_MATH_PACK, 0)];
 
+/// The L1-word carrier: one 32-bit word per hand-off edge the Sync Unit cannot
+/// hold, placed in the kernel's data arena by
+/// [`crate::alloc::plan_cbs`] and driven by the producer's `SW` and the
+/// consumer's poll (`MirOp::L1Post`, `L1WaitFree`, `L1Wait`).
+///
+/// Eight, mirroring the Sync Unit's own `Semaphores[8]`: the carrier is the
+/// overflow of one mechanism, so it is sized to the same number of edges.
+/// tt-metal allocates at most sixteen *host L1* semaphore ids per core
+/// (`tt_metal/impl/buffers/semaphore.hpp:15`), but this launch's message and
+/// its dispatcher allocate none of them — the message carries programs,
+/// arguments and the interface table (`firmware/src/dispatch.rs:88-165`), and
+/// a completion is a Sync Unit semaphore — so the reserve here is zero.
+pub const L1_SEMS: u8 = 8;
+/// Host L1 semaphore ids this launch already uses. None: see [`L1_SEMS`].
+pub const L1_SEMS_RESERVED: u8 = 0;
+
 /// `Dst` rows one 32x32 F32 tile occupies (`tt_isa`'s SFPU row is 16 datums).
 pub const DST_ROWS: u32 = 64;
 /// Datums in one 32x32 tile.
