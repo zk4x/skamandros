@@ -2681,6 +2681,36 @@ impl Device {
         self.window_write(tile, address, &value.to_le_bytes())
     }
 
+    /// Write `words` at `at` as one burst, and drop only the staged entry for
+    /// exactly this address.
+    ///
+    /// The launch's slot words are host-written every launch and never read
+    /// back as a cached value; going through [`Device::stage_words`] would
+    /// compare every word and scan the staging map for overlaps, which is CPU
+    /// work proportional to what is already staged rather than to this launch.
+    /// The one exact entry removed keeps the cache from claiming a word this
+    /// write replaced.
+    pub fn write_words(&mut self, at: u64, words: &[u32]) -> Result<(), ttStatus> {
+        if words.is_empty() {
+            return Ok(());
+        }
+        self.refuse_if_wedged()?;
+        self.check_l1(at, 4 * words.len())?;
+        let tile = self.tile;
+        self.staged.remove(&(tile.x(), tile.y(), at));
+        let bytes: Vec<u8> = words.iter().flat_map(|w| w.to_le_bytes()).collect();
+        self.l1_write_uncached(at, &bytes)
+    }
+
+    /// Write one dword after dropping any staged claim on it, so a later
+    /// `stage_words` cannot skip the write because of a value this direct
+    /// store replaced.
+    pub fn write32_uncached(&mut self, address: u64, value: u32) -> Result<(), ttStatus> {
+        let tile = self.tile;
+        self.staged.remove(&(tile.x(), tile.y(), address));
+        self.write32(address, value)
+    }
+
     /// Advance simulated time. Nothing happens on the device outside this.
     pub fn clock(&self, n: u32) {
         self.link.clock(n);
