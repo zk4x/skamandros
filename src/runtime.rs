@@ -1298,7 +1298,14 @@ fn run_begin(
                 );
             }
             let mut outstanding = Vec::new();
-            for slot in 0..previous.depth {
+            // Only the slots this installation filled can be outstanding.
+            // Nothing zeroes a ring slot at install, so a slot the host never
+            // published still holds some previous process's generation and
+            // done words; waiting on those would wait for a consumer that no
+            // longer exists. `ring_head` is the number of fills since the ring
+            // was installed.
+            let filled = device.ring_head().min(previous.depth);
+            for slot in 0..filled {
                 let generation = device.read32(u64::from(ring_generation_at(previous, slot)))?;
                 let done = device.read32(u64::from(ring_done_at(previous, slot)))?;
                 if debug_enabled() {
@@ -1486,24 +1493,23 @@ fn run_begin(
         device.stage_words(u64::from(writer_at), &writer_args)?;
         let iface = device.read32(u64::from(reader_at) + 8)?;
         device.note_iface(iface);
-        // The ring's own words before the descriptor that turns the ring on: a
-        // resident B (and a B that boots while a re-install is still staging)
-        // reads `RING_BASE` and the slots together, and a stale program word in
-        // a generation slot is a launch it will take. So the generation and done
-        // words are cleared, then slot 0's record tag is written, and only then
-        // the descriptor whose `RING_BASE` makes the ring visible.
+        // The ring's own words before the descriptor that turns the ring on.
+        // Nothing is zeroed: a slot's generation word is only read once the
+        // host publishes that slot (B's read pointer reaches it only after the
+        // write pointer does, and the write pointer is staged to zero here),
+        // so a stale generation is never consumed. The generation the host
+        // writes into slot 0 is made higher than every done word the
+        // dispatcher's ring still holds (`seed_generation` below), so a stale
+        // done word can never satisfy the await that follows. Only slot 0's
+        // record tag is staged here, before `RING_BASE` makes the ring visible.
         if dispatchable {
-            for slot in 0..ring.depth {
-                device.write32(u64::from(ring_generation_at(ring, slot)), 0)?;
-                device.write32(u64::from(ring_done_at(ring, slot)), 0)?;
-            }
             device.stage_words(
                 u64::from(ring_tag_hi_at(ring, 0)),
                 &[record.endpoint, record.offset as u32],
             )?;
             // The descriptor below turns the ring on. A host store is posted, so
-            // without this barrier B could see `RING_BASE` while the generation
-            // words it just cleared are still the previous process's.
+            // without this barrier B could see `RING_BASE` while the tag is
+            // still in flight.
             device.l1_barrier()?;
         }
         // The descriptor: the tiles this one fans out to, the width of the
@@ -1708,6 +1714,19 @@ fn run_begin(
             // signal, and the host hears back through its done word. The write
             // pointer is published after the generation, so B consumes a whole
             // slot and never a half-written one.
+            //
+            // A stale done word can only make that await pass early if it
+            // equals the generation about to be written. Generations are
+            // device-wide and monotonic within a process, but a reopen starts
+            // the counter again over L1 that still holds the previous
+            // process's done words, so the counter is raised above every one
+            // of them first. Twenty-four reads once, instead of zeroing 48
+            // words on every tile.
+            let mut seen = 0u32;
+            for slot in 0..ring.depth {
+                seen = seen.max(device.read32(u64::from(ring_done_at(ring, slot)))?);
+            }
+            device.seed_generation(seen);
             let generation = device.next_generation();
             if debug_enabled() {
                 eprintln!(
@@ -1798,12 +1817,18 @@ fn dispatch_launch(
     // the oldest slot's done word (tt-metal's host waits for the go signal /
     // buffer credit), bounded, and a consumer that never acknowledges is
     // reported with this slot, its generation and both ring pointers.
+    //
+    // A slot this installation has not filled yet is not waited for: its
+    // generation and done words are a previous process's (nothing zeroes them
+    // at install), the host overwrites them before publishing the slot, and B
+    // never reads an unpublished slot. `ring_head` counts the fills since the
+    // ring was installed, so the first `depth` fills are always free.
     let previous = device.read32(u64::from(generation_at))?;
     let done = device.read32(u64::from(done_at))?;
     if debug_enabled() {
         eprintln!("[launch] ring slot {slot}/{depth}: generation {previous} done {done}");
     }
-    if previous != 0 && done != previous {
+    if device.ring_head() >= depth && previous != 0 && done != previous {
         let started = std::time::Instant::now();
         eprintln!(
             "libskamandros: launch of module {:#x}: ring slot {slot} of {depth} still holds generation {previous} (done word {done}); waiting for the dispatcher (write pointer {}, read pointer {})",

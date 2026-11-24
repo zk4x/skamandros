@@ -3112,6 +3112,17 @@ impl Device {
         self.launch_seq
     }
 
+    /// Raise the generation counter to at least `seen`, so the next generation
+    /// is above a word a previous process left in L1.
+    ///
+    /// A ring's slots are no longer zeroed at install; the one value a stale
+    /// word could stand in for is its done word, which the host awaits. A
+    /// generation above every stale done word makes that await unable to pass
+    /// early (`runtime::run_begin` reads them on the dispatcher).
+    pub fn seed_generation(&mut self, seen: u32) {
+        self.launch_seq = self.launch_seq.max(seen);
+    }
+
     /// The next ring slot a launch of the installed module fills.
     pub fn ring_head(&self) -> u32 {
         self.ring_head
