@@ -7575,6 +7575,11 @@ fn copy_to(
     // compute roles' counters and its own `a1..a4` are not interchangeable.
     let mut ops = Vec::new();
     let mut pool = Pool::new(&MOVER_POOL);
+    // The copy's read plan: its page size and units per page, resolved once
+    // here instead of per request (metalium's `dm::ReadPlan`). It dominates
+    // every request below, including the lane loop's.
+    let requests = RequestPlan::setup(&mut ops, block, bytes);
+    let planned = Some(&requests);
     // `cores [span]` says which cores issue the request. It is a runtime test over
     // this core's own coordinate, because the program is one text; a whole-grid
     // span emits no test at all, which is what every copy that does not name one
@@ -7656,6 +7661,7 @@ fn copy_to(
                 value,
                 None,
                 m.target,
+                planned,
             )?;
         } else {
             // `value` is the access's unit index (a tile here); the parameter
@@ -7715,6 +7721,7 @@ fn copy_to(
                 m.target,
                 cb_page,
                 cb_page_reg,
+                planned,
             )?;
             if let Some(off) = cb_page_reg {
                 pool.give(off);
@@ -7775,6 +7782,7 @@ fn copy_to(
                 value,
                 Some(counter),
                 m.target,
+                planned,
             )?;
         } else {
             // As in the scalar path, `value` is the tile's unit index: the
@@ -7794,6 +7802,7 @@ fn copy_to(
                 m.target,
                 None,
                 None,
+                planned,
             )?;
         }
         ops.push(MirOp::EndLoop);
@@ -7923,6 +7932,7 @@ fn strip_to(
                 None,
                 target,
                 Some(slot),
+                None,
                 None,
             )?;
             pool.give(value);
@@ -9113,6 +9123,50 @@ fn emit_atomic_increment(
     Ok(())
 }
 
+/// The per-copy read plan: the loop-invariant words of every request to one
+/// parameter, resolved once before the copy's requests instead of re-decoded
+/// per request (metalium's `dm::ReadPlan`, perf-log W2: the general path's
+/// decode and checks were a third of a gathered tile's cost).
+///
+/// `page` is the argument block's page size and `units` is
+/// `page_bytes / unit_bytes`, both as registers. They live in `s10`/`s11`,
+/// which no other emitter names (no `S10`/`S11` in `src/`), so they survive
+/// the whole copy without pool pressure; each copy sets them up before its
+/// first request, so consecutive copies do not share them. The channel count
+/// (`banks`) stays a per-request load: it is one `Lw`, while the hoisted
+/// `units` division is the expensive one.
+struct RequestPlan {
+    page: u8,
+    units: u8,
+}
+
+impl RequestPlan {
+    /// Resolve the plan for requests of `unit_bytes` against `block`: one
+    /// `Lw` of the page size and one division, before any request.
+    fn setup(ops: &mut Vec<MirOp>, block: i32, unit_bytes: u32) -> RequestPlan {
+        let plan = RequestPlan {
+            page: reg::S10,
+            units: reg::S11,
+        };
+        ops.push(MirOp::Lw {
+            reg: plan.page,
+            base: reg::A0,
+            at: block + crate::mover::interleaved_page(),
+        });
+        ops.push(MirOp::Li {
+            reg: plan.units,
+            value: unit_bytes,
+        });
+        ops.push(MirOp::IArith {
+            op: IOp::Div,
+            d: plan.units,
+            a: plan.page,
+            b: plan.units,
+        });
+        plan
+    }
+}
+
 /// The two NoC requests of one narrow row unit: the parameter's pages are
 /// tile-major, so a row is not contiguous there. It is sixteen datums in the
 /// face row `row` of the tile and sixteen more in the same row of the next face
@@ -9138,6 +9192,7 @@ fn narrow_pair(
     value: u8,
     lane: Option<u8>,
     target: Target,
+    plan: Option<&RequestPlan>,
 ) -> Result<(), ttStatus> {
     let el = u32::from(dtype.bytes());
     // A request's two addresses must be congruent mod 64 for a read
@@ -9292,7 +9347,8 @@ fn narrow_pair(
         target,
         None,
         None,
-    )?;
+        plan,
+    )?;;
     // The second half: the next face on the parameter side, and the next face's
     // row (or the datums after the first sixteen) on the cb side.
     let step = pool.take()?;
@@ -9324,6 +9380,7 @@ fn narrow_pair(
         target,
         None,
         None,
+        plan,
     )?;
     pool.give(cb_reg);
     pool.give(second);
@@ -9365,14 +9422,26 @@ fn interleaved_address(
     index: u8,
     unit_bytes: u32,
     within: Option<u8>,
+    plan: Option<&RequestPlan>,
 ) -> Result<(u8, u8), ttStatus> {
-    let page_bytes = pool.take()?;
+    // A planned copy resolved its page size (and its units per page) once,
+    // before its first request; an unplanned one resolves them per request.
+    // The bank count is always a per-request load: it is one `Lw`, while the
+    // hoisted units division is the expensive one. A planned register is
+    // never given back to the pool.
+    let (page_bytes, planned) = match plan {
+        Some(plan) => (plan.page, true),
+        None => {
+            let page_bytes = pool.take()?;
+            ops.push(MirOp::Lw {
+                reg: page_bytes,
+                base: reg::A0,
+                at: block + crate::mover::interleaved_page(),
+            });
+            (page_bytes, false)
+        }
+    };
     let banks = pool.take()?;
-    ops.push(MirOp::Lw {
-        reg: page_bytes,
-        base: reg::A0,
-        at: block + crate::mover::interleaved_page(),
-    });
     ops.push(MirOp::Lw {
         reg: banks,
         base: reg::A0,
@@ -9383,17 +9452,25 @@ fn interleaved_address(
         // A narrow row names its page and its place inside it already.
         Some(within) => (index, within, None),
         None => {
-            let units = pool.take()?;
-            ops.push(MirOp::Li {
-                reg: units,
-                value: unit_bytes,
-            });
-            ops.push(MirOp::IArith {
-                op: IOp::Div,
-                d: units,
-                a: page_bytes,
-                b: units,
-            });
+            // A planned copy holds `page_bytes / unit_bytes` in its plan;
+            // an unplanned one divides it per request.
+            let units = match plan {
+                Some(plan) => plan.units,
+                None => {
+                    let units = pool.take()?;
+                    ops.push(MirOp::Li {
+                        reg: units,
+                        value: unit_bytes,
+                    });
+                    ops.push(MirOp::IArith {
+                        op: IOp::Div,
+                        d: units,
+                        a: page_bytes,
+                        b: units,
+                    });
+                    units
+                }
+            };
             let page_id = pool.take()?;
             ops.push(MirOp::IArith {
                 op: IOp::Div,
@@ -9424,7 +9501,10 @@ fn interleaved_address(
                 a: inside,
                 b: units,
             });
-            pool.give(units);
+            // A planned `units` register belongs to the plan, not the pool.
+            if plan.is_none() {
+                pool.give(units);
+            }
             (page_id, inside, Some(inside))
         }
     };
@@ -9459,9 +9539,12 @@ fn interleaved_address(
     });
     // The page, its inside byte, the stripe, the argument page and the bank
     // count are spent; only the channel and the in-channel offset remain.
+    // A planned page register belongs to the plan, not the pool.
     pool.give(stripe);
     pool.give(banks);
-    pool.give(page_bytes);
+    if !planned {
+        pool.give(page_bytes);
+    }
     if let Some(inside) = owned {
         pool.give(inside);
         pool.give(page_id);
@@ -9531,6 +9614,7 @@ fn emit_request(
     target: Target,
     cb_page: Option<u32>,
     cb_page_reg: Option<u8>,
+    plan: Option<&RequestPlan>,
 ) -> Result<(), ttStatus> {
     if target == Target::Quasar {
         return emit_request_quasar(
@@ -9553,7 +9637,7 @@ fn emit_request(
     }
     // Every parameter is a table of channel bases, a count and a page: one
     // entry per DRAM channel, always.
-    let (lo, hi) = interleaved_address(ops, pool, block, page, bytes, within)?;
+    let (lo, hi) = interleaved_address(ops, pool, block, page, bytes, within, plan)?;
     let page = pool.take()?;
     // A read from DRAM publishes into the cb (its write pointer); a write to
     // DRAM drains the page the cb's read pointer names.
@@ -9766,7 +9850,7 @@ fn emit_request_quasar(
     let (lo_arg, hi_arg) = (block, block + 4);
     // Every parameter is a table of channel bases: the address is resolved on
     // the core from the page index. See [`interleaved_address`].
-    let (lo, hi) = interleaved_address(ops, pool, block, page, bytes, within)?;
+    let (lo, hi) = interleaved_address(ops, pool, block, page, bytes, within, None)?;
     let page = pool.take()?;
     let field = if inbound { WR_PTR } else { RD_PTR };
     ops.push(MirOp::Lw {

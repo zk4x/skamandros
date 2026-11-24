@@ -49,6 +49,11 @@ pub mod reg {
     pub const S7: u8 = 23;
     pub const S8: u8 = 24;
     pub const S9: u8 = 25;
+    /// The read-plan registers (`RequestPlan::setup` in `lower.rs`): a copy's
+    /// page size and units per page, held across its requests. No other
+    /// emitter names them; the mover's bracket saves and restores them.
+    pub const S10: u8 = 26;
+    pub const S11: u8 = 27;
     /// The caller's stack pointer, used only to bracket a callee-saved pair.
     pub const SP: u8 = 2;
 }
