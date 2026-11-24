@@ -9475,15 +9475,18 @@ fn drain_niu(m: &mut MachineKernel, core: Core) {
         // (`reader_bmm_tile_layout_in0_sender_padding_metal2.cpp:352`).
         Core::Reader => niu_drain(),
         // The writer's pages are released only once its DRAM writes have been
-        // acknowledged, which is tt-metal's `noc_async_write_barrier`:
-        // `NIU_MST_WR_ACK_RECEIVED == noc_nonposted_writes_acked` (the count is
-        // seeded at start and advanced at every issue). The per-ID
-        // `REQS_OUTSTANDING` level is already zero before this issue is
-        // counted, so a poll for zero could free the page while the NIU is
-        // still reading its L1 source.
+        // acknowledged. The NIU reports that in `WR_ACK_RECEIVED` (tt-metal's
+        // `noc_nonposted_writes_acked`, seeded at start and advanced at every
+        // issue) and in the per-ID completion level the firmware's own
+        // `drain` waits on. The barrier completes on either; the level is
+        // trusted only after being seen non-zero, because zero is also its
+        // pre-issue value.
         Core::Writer => MirOp::NiuWritesFlushed {
             acked: tt_isa::arch::blackhole::noc::niu::WR_ACK_RECEIVED as i32,
             issued: reg::S5,
+            outstanding: tt_isa::arch::blackhole::noc::niu::reqs_outstanding(
+                crate::mover::TXN,
+            ) as i32,
         },
         Core::Unpack | Core::Math | Core::Pack => {
             unreachable!("the cb hand-offs belong to the two movers")

@@ -393,6 +393,24 @@ pub const SILICON_MIN_WAIT: std::time::Duration = std::time::Duration::from_secs
 /// model's.
 pub const SILICON_LAUNCH_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(60);
 
+/// The launch bound a diagnostic run asks for, `SKAM_LAUNCH_TIMEOUT_MS`.
+///
+/// The default has to cover the longest kernel, which puts a stuck one past a
+/// harness cap of a few seconds; a diagnostic run sets this so the existing
+/// timeout dump is printed before the harness kills the process. Unset in every
+/// ordinary launch.
+fn launch_timeout() -> std::time::Duration {
+    static TIMEOUT: std::sync::OnceLock<std::time::Duration> = std::sync::OnceLock::new();
+    *TIMEOUT.get_or_init(|| {
+        std::env::var("SKAM_LAUNCH_TIMEOUT_MS")
+            .ok()
+            .and_then(|value| value.parse::<u64>().ok())
+            .filter(|millis| *millis != 0)
+            .map(std::time::Duration::from_millis)
+            .unwrap_or(SILICON_LAUNCH_TIMEOUT)
+    })
+}
+
 /// Simulated cycles advanced between two polls of a mailbox word.
 const CYCLES_PER_POLL: u32 = 512;
 
@@ -2833,8 +2851,9 @@ impl Device {
     ) -> Result<(), ttStatus> {
         let mut waited = 0u64;
         let started = std::time::Instant::now();
-        // A launch's bound is its own: see `SILICON_LAUNCH_TIMEOUT`.
-        let limit = std::time::Duration::from_nanos(BUDGET).max(SILICON_LAUNCH_TIMEOUT);
+        // A launch's bound is its own: see `SILICON_LAUNCH_TIMEOUT`, and
+        // `SKAM_LAUNCH_TIMEOUT_MS` for a diagnostic run.
+        let limit = std::time::Duration::from_nanos(BUDGET).max(launch_timeout());
         // Asked once: the loop runs per poll and must stay two reads.
         let debug = crate::runtime::debug_enabled();
         loop {
@@ -2975,6 +2994,7 @@ impl Device {
                         }
                         eprintln!("  semaphores 0..8 at {sem_base:#x}: {sems:#010x?}");
                     }
+                    self.report_niu_counters();
                 }
                 let status = ttStatus::TT_ERROR_FIRMWARE_TIMEOUT;
                 eprintln!("libskamandros: {status}: tile ({}, {}) did not acknowledge generation {generation} at {at:#x} within {limit:?}", self.tile.x(), self.tile.y());
@@ -2982,6 +3002,37 @@ impl Device {
             }
             self.clock(CYCLES_PER_POLL);
             waited += u64::from(CYCLES_PER_POLL);
+        }
+    }
+
+    /// The mover's NIU counters, as the timeout dump reads them.
+    ///
+    /// The writer's completion is a counter comparison, so a stuck launch has
+    /// to say which counter stood where. `s5` (the software count) is a
+    /// register; `WR_ACK_RECEIVED` and the per-ID levels are the hardware
+    /// side. Both NIUs are printed because the reader (Noc 0) and the writer
+    /// (Noc 1) use different instances.
+    fn report_niu_counters(&mut self) {
+        use tt_isa::arch::blackhole::noc::niu;
+        let reqs = niu::reqs_outstanding(crate::mover::TXN);
+        // `NIU_MST_WRITE_REQS_OUTGOING_ID(id)`, the source-read level.
+        let outgoing = 0x0200 + (32 + crate::mover::TXN.index() as u64) * 4;
+        for (name, base) in [("Noc0", niu::NOC0_BASE), ("Noc1", niu::NOC1_BASE)] {
+            let acked = self.read32(base + niu::WR_ACK_RECEIVED);
+            let rd = self.read32(base + niu::RD_RESP_RECEIVED);
+            let out = self.read32(base + reqs);
+            let going = self.read32(base + outgoing);
+            match (acked, rd, out, going) {
+                (Ok(acked), Ok(rd), Ok(out), Ok(going)) => eprintln!(
+                    "  {name} at {base:#x}: wr_ack {acked} rd_resp {rd} reqs_outstanding({}) {} outgoing {}",
+                    crate::mover::TXN.index(),
+                    out & 0xFF,
+                    going & 0xFF,
+                ),
+                _ => eprintln!(
+                    "  {name} at {base:#x}: counters could not be read: {acked:?} {rd:?} {out:?} {going:?}"
+                ),
+            }
         }
     }
 

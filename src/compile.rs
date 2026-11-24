@@ -413,6 +413,99 @@ copy 32,32 %out [0] = %bo [0]
         compile(&k).expect("the program compiles")
     }
 
+    /// The machine program after the virtual passes and the lowering, without
+    /// the machine passes (the barrier structure is already final).
+    fn lowered(text: &str) -> crate::mir::MachineKernel {
+        let k = Kernel::parse(text).expect("the program parses");
+        let k = crate::unroll::unroll(&k).expect("unroll");
+        let k = crate::unfold::unfold(&k).expect("unfold");
+        let k = crate::fuse_matmul_transpose::fuse_matmul_transpose(&k).expect("transpose");
+        let mut k = crate::mover::add_movers(&k).expect("movers");
+        crate::sync_cbs::sync_cbs(&mut k).expect("cbs");
+        crate::lock_dst::lock_dst(&mut k).expect("dst locks");
+        k.verify().expect("the virtual program verifies");
+        k.lower().expect("lower")
+    }
+
+    /// Exactly one seed per mover: a second seed would move the target ahead of
+    /// the hardware's counter by every issue the first seed already counted.
+    #[test]
+    fn each_mover_seeds_its_completion_count_once() {
+        use crate::riscv::reg;
+        use tt_isa::arch::blackhole::noc::niu;
+        let module = compiled(COPY);
+        let seed = |words: &[u32], counter: u64| {
+            words
+                .iter()
+                .filter(|word| **word == crate::riscv::lw(reg::S5, reg::T5, counter as i32))
+                .count()
+        };
+        assert_eq!(
+            seed(&module.writer, niu::WR_ACK_RECEIVED),
+            1,
+            "the writer's ack count is seeded once"
+        );
+        assert_eq!(
+            seed(&module.reader, niu::RD_RESP_RECEIVED),
+            1,
+            "the reader's issued-read count is seeded once"
+        );
+    }
+
+    /// The writer drains before every cb pop, and every drain has a marked
+    /// issue behind it. The write it counts is response-marked, so the NIU
+    /// counts it under the transaction ID and the drain has a level to wait on.
+    #[test]
+    fn the_writer_drains_once_per_pop_behind_a_marked_write() {
+        use crate::mir::{Core, MirOp};
+        use tt_isa::arch::blackhole::noc::niu::{RESP_MARKED, initiator};
+        let m = lowered(COPY);
+        let ops: Vec<MirOp> = m.stream(Core::Writer).collect();
+        let pops = ops
+            .iter()
+            .filter(|op| matches!(op, MirOp::CbPop { .. }))
+            .count();
+        let barriers = ops
+            .iter()
+            .filter(|op| matches!(op, MirOp::NiuWritesFlushed { .. }))
+            .count();
+        assert_eq!(barriers, pops, "one write barrier per released page group");
+
+        let mut issued = false;
+        let mut counted = false;
+        let mut last_li = std::collections::BTreeMap::new();
+        for op in &ops {
+            match *op {
+                MirOp::Increment { reg } if reg == crate::riscv::reg::S5 => counted = true,
+                MirOp::Li { reg, value } => {
+                    last_li.insert(reg, value);
+                }
+                MirOp::Sw { value, at, .. } if at == initiator::CTRL as i32 => {
+                    let ctrl = *last_li
+                        .get(&value)
+                        .expect("the ctrl word comes from an `li`");
+                    assert!(
+                        ctrl & RESP_MARKED != 0,
+                        "the counted write is response-marked (ctrl {ctrl:#x})"
+                    );
+                }
+                MirOp::Sw { value, at, .. } if at == initiator::CMD_CTRL as i32 => {
+                    if last_li.get(&value) == Some(&1) {
+                        issued = true;
+                    }
+                }
+                MirOp::NiuWritesFlushed { .. } => {
+                    assert!(issued, "the barrier has a marked issue behind it");
+                    assert!(counted, "the barrier has a counted issue behind it");
+                    issued = false;
+                    counted = false;
+                }
+                _ => {}
+            }
+        }
+        assert!(barriers > 0, "the writer has a page to release");
+    }
+
     /// A Quasar launch runs the two movers, so a kernel that only moves bytes
     /// carries their programs; its Blackhole programs are untouched beside them.
     #[test]

@@ -386,6 +386,7 @@ pub(crate) fn stalled(m: &MachineKernel) -> Result<(), Vec<(Core, Option<MirOp>)
 
 /// Refuse a machine kernel whose launch cannot finish.
 pub(crate) fn check(m: &MachineKernel) -> Result<(), ttStatus> {
+    check_niu_barriers(m)?;
     match stalled(m) {
         Ok(()) => Ok(()),
         Err(blocked) => {
@@ -400,6 +401,67 @@ pub(crate) fn check(m: &MachineKernel) -> Result<(), ttStatus> {
             Err(ttStatus::TT_ERROR_PACING_DEADLOCK)
         }
     }
+}
+
+/// Prove that a mover's NIU barrier cannot count an issue the NIU was never
+/// asked for.
+///
+/// The read barrier spins until the NIU's cumulative read-response counter
+/// equals a software count that `s5` holds; that count advances only at an
+/// issued read. The write barrier compares the acknowledgement count and the
+/// per-ID level against the same kind of issue. An `Increment { s5 }` with no
+/// issue after it moves the target where nothing will reach it: the same kind
+/// of unreachable wait the cb proof refuses, one level down. Every read or
+/// write issue in a mover's body is an `LI 1; SW CMD_CTRL`; an increment must
+/// be followed by one before the next barrier. A barrier with no new increment
+/// is legal: its target is the seed, which is already met. The seed itself is
+/// the encoder's prologue, once per program, and is asserted by the encoder
+/// tests.
+fn check_niu_barriers(m: &MachineKernel) -> Result<(), ttStatus> {
+    use crate::riscv::reg;
+    use tt_isa::arch::blackhole::noc::niu::initiator;
+    // The Quasar movers complete through the overlay's RoCC counter
+    // (`RoccPoll`); the NIU barriers belong to Blackhole's movers.
+    if m.target != crate::mir::Target::Blackhole {
+        return Ok(());
+    }
+    for core in [Core::Reader, Core::Writer] {
+        // A count advanced by `Increment s5` and not matched by an issue is a
+        // target the NIU will never acknowledge: the spin cannot finish.
+        let mut pending = false;
+        let mut last_li: BTreeMap<u8, u32> = BTreeMap::new();
+        for op in m.stream(core) {
+            match op {
+                MirOp::Increment { reg: r } if r == reg::S5 => pending = true,
+                MirOp::Li { reg: r, value } => {
+                    last_li.insert(r, value);
+                }
+                MirOp::Sw { value, at, .. } if at == initiator::CMD_CTRL as i32 => {
+                    if last_li.get(&value) == Some(&1) {
+                        pending = false;
+                    }
+                }
+                MirOp::NiuReadsFlushed { issued: r, .. } => {
+                    if core != Core::Reader || r != reg::S5 || pending {
+                        eprintln!(
+                            "skamandros: NIU barrier deadlock: {core:?}: {op:?} counts an issue the NIU was never asked for, so its target never moves"
+                        );
+                        return Err(ttStatus::TT_ERROR_PACING_DEADLOCK);
+                    }
+                }
+                MirOp::NiuWritesFlushed { issued: r, .. } => {
+                    if core != Core::Writer || r != reg::S5 || pending {
+                        eprintln!(
+                            "skamandros: NIU barrier deadlock: {core:?}: {op:?} counts an issue the NIU was never asked for, so its target never moves"
+                        );
+                        return Err(ttStatus::TT_ERROR_PACING_DEADLOCK);
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+    Ok(())
 }
 
 #[cfg(test)]
@@ -501,5 +563,88 @@ copy 32,32 %po [0] = %bo [0]
         crate::optimize::reg_sync(&mut m).expect("seams");
         m.sems.extend(crate::lower::LOCK_SEMS);
         check(&m).expect("a fold in a loop completes");
+    }
+
+    /// A count advanced with no issue behind it is a target the NIU will never
+    /// acknowledge, refused like a cb deadlock rather than shipped to spin on
+    /// the card.
+    #[test]
+    fn a_niu_barrier_behind_a_count_with_no_issue_is_refused() {
+        let mut m = MachineKernel::default();
+        m.push(
+            Core::Writer,
+            MirOp::Increment {
+                reg: crate::riscv::reg::S5,
+            },
+        );
+        m.push(
+            Core::Writer,
+            MirOp::NiuWritesFlushed {
+                acked: tt_isa::arch::blackhole::noc::niu::WR_ACK_RECEIVED as i32,
+                issued: crate::riscv::reg::S5,
+                outstanding: tt_isa::arch::blackhole::noc::niu::reqs_outstanding(
+                    crate::mover::TXN,
+                ) as i32,
+            },
+        );
+        assert_eq!(check(&m), Err(ttStatus::TT_ERROR_PACING_DEADLOCK));
+    }
+
+    /// A barrier with no new count is legal: its target is the seed's value,
+    /// which is already met, so it cannot spin.
+    #[test]
+    fn a_niu_barrier_with_no_new_count_passes_the_proof() {
+        let mut m = MachineKernel::default();
+        m.push(
+            Core::Writer,
+            MirOp::NiuWritesFlushed {
+                acked: tt_isa::arch::blackhole::noc::niu::WR_ACK_RECEIVED as i32,
+                issued: crate::riscv::reg::S5,
+                outstanding: tt_isa::arch::blackhole::noc::niu::reqs_outstanding(
+                    crate::mover::TXN,
+                ) as i32,
+            },
+        );
+        check_niu_barriers(&m).expect("a barrier with nothing outstanding");
+    }
+
+    /// The reachable shape: one marked issue, then the barrier.
+    #[test]
+    fn a_niu_barrier_behind_one_marked_issue_passes_the_proof() {
+        use crate::riscv::reg;
+        use tt_isa::arch::blackhole::noc::niu::initiator;
+        let mut m = MachineKernel::default();
+        m.push(
+            Core::Writer,
+            MirOp::Increment {
+                reg: reg::S5,
+            },
+        );
+        m.push(
+            Core::Writer,
+            MirOp::Li {
+                reg: reg::T0,
+                value: 1,
+            },
+        );
+        m.push(
+            Core::Writer,
+            MirOp::Sw {
+                value: reg::T0,
+                base: reg::T5,
+                at: initiator::CMD_CTRL as i32,
+            },
+        );
+        m.push(
+            Core::Writer,
+            MirOp::NiuWritesFlushed {
+                acked: tt_isa::arch::blackhole::noc::niu::WR_ACK_RECEIVED as i32,
+                issued: crate::riscv::reg::S5,
+                outstanding: tt_isa::arch::blackhole::noc::niu::reqs_outstanding(
+                    crate::mover::TXN,
+                ) as i32,
+            },
+        );
+        check_niu_barriers(&m).expect("one issue behind the barrier");
     }
 }
