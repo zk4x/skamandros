@@ -290,7 +290,7 @@ impl CbInfo {
             page,
             len,
             base: 0,
-            page_bytes: page[0] * page[1] * dtype.bytes(),
+            page_bytes: crate::ir::page_bytes(dtype, page),
             iface_entry: 0,
         }
     }

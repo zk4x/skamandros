@@ -97,6 +97,49 @@ fn a_zero_dimension_is_not_the_way_to_write_a_tensor() {
 }
 
 #[test]
+fn a_bfp8_page_is_one_tile_with_its_exponent_block() {
+    const PROGRAM: &str = "\
+grid 1,1
+%p = param bfp8 1024
+%o = param bfp8 1024
+%b = buffer bfp8 32,32
+copy 32,32 %b [0] = %p [0]
+copy 32,32 %o [0] = %b [0]
+";
+    let k = Kernel::parse(PROGRAM).expect("a bfp8 tile copy parses");
+    // The parameter's page is 1088: 1024 mantissa bytes and 64 shared-exponent
+    // bytes, not `1024 * datum_bytes`.
+    assert_eq!(
+        compile::parameter_kinds(&k),
+        vec![
+            ParamKind::Tensor { page: 1088 },
+            ParamKind::Tensor { page: 1088 }
+        ]
+    );
+    compile::compile(&k).expect("the bfp8 tile copy lowers");
+
+    // A row of bfp8 is not a slice of the page: the exponent block is per tile.
+    let row = PROGRAM.replace(
+        "copy 32,32 %b [0] = %p [0]",
+        "copy 1,32 %b [0] = %p [0]",
+    );
+    let err = Kernel::parse(&row).expect_err("a bfp8 row copy has no page layout");
+    assert_eq!(err, ttStatus::TT_ERROR_COPY_UNIT);
+
+    // The packer writes no bfp8 page: a store of one is refused.
+    const STORE: &str = "\
+grid 1,1
+%p = param bfp8 1024
+%b = buffer bfp8 32,32
+copy 32,32 %b [0] = %p [0]
+load 32,32 %x = %b [0]
+store 32,32 %b [0] = %x
+";
+    let err = Kernel::parse(STORE).expect_err("the packer has no bfp8 output");
+    assert_eq!(err, ttStatus::TT_ERROR_DATAPATH_DTYPE);
+}
+
+#[test]
 fn a_bf16_constant_is_the_high_half_of_its_literal() {
     // zyx's `bf16::from_f32`: `(x.to_bits() >> 16) as u16`. The datum is the
     // sixteen bits, and the text form is the f32 image they widen to, so the

@@ -2219,12 +2219,13 @@ fn tensor_pages(program: &str) -> Vec<usize> {
             if shape.trim() == "0" {
                 return None;
             }
-            let bytes = match dtype {
-                "bf16" => 2,
-                "f32" | "tf32" | "i32" => 4,
+            let page = match dtype {
+                "bf16" => 2048,
+                "bfp8" => 1088,
+                "f32" | "tf32" | "i32" => 4096,
                 _ => return None,
             };
-            Some(1024 * bytes)
+            Some(page)
         })
         .collect()
 }
@@ -6473,6 +6474,566 @@ fn gate_proj_block_kb(h: u32, w: u32, kb: u32) -> String {
     s.replace("%W", &w.to_string())
         .replace("%H", &h.to_string())
         .replace("KB", &kb.to_string())
+}
+
+/// tt-metal's `Bfp8_b` page for one row-major 32x32 tile.
+///
+/// The page is 64 shared-exponent bytes then 1024 mantissa bytes
+/// (`tt_metal/impl/data_format/tile.cpp`: `tile_hw + aligned_exp_size`,
+/// `aligned_exp_size = round_up(face_shape[0] * num_faces, 16) = 64`). The
+/// exponent block is one byte per 16-element face row, the faces in
+/// `(tr, tc)` order; each mantissa byte is sign:1, mantissa:7 behind that
+/// shared exponent (`blockfloat_common.cpp`'s `get_max_exp` and
+/// `convert_u32_to_bfp<Bfp8_b, false>`).
+fn pack_bfp8_tile(values: &[f32]) -> Vec<u8> {
+    assert_eq!(values.len(), 1024, "a bfp8 page is one 32x32 tile");
+    let mut page = vec![0u8; 1088];
+    for tr in 0..2usize {
+        for tc in 0..2usize {
+            for i in 0..16usize {
+                let row = tr * 16 + i;
+                let base = row * 32 + tc * 16;
+                let mut shared = 0u32;
+                for j in 0..16 {
+                    shared = shared.max((values[base + j].to_bits() >> 23) & 0xff);
+                }
+                page[(tr * 2 + tc) * 16 + i] = shared as u8;
+                for j in 0..16 {
+                    page[64 + (tr * 2 + tc) * 256 + i * 16 + j] =
+                        bfp8_mantissa(values[base + j], shared);
+                }
+            }
+        }
+    }
+    page
+}
+
+/// One mantissa byte for `x` under the group's `shared` exponent: the f32
+/// mantissa shifted down to seven bits, rounded to nearest even, and clamped
+/// to `0x7f` (`blockfloat_common.cpp`, `convert_u32_to_bfp`).
+fn bfp8_mantissa(x: f32, shared: u32) -> u8 {
+    let bits = x.to_bits();
+    let exp = (bits >> 23) & 0xff;
+    if exp == 0 {
+        return 0;
+    }
+    let mut man = (1u32 << 23) | (bits & 0x7f_ffff);
+    let diff = shared.saturating_sub(exp);
+    man = if diff >= 32 { 0 } else { man >> diff };
+    // 24 significant bits (hidden + 23) to 7: `MANTISSA_BFP_SHIFT = 24 - 7`.
+    let round = man & 0x1_ffff;
+    man >>= 17;
+    let guard = man & 1;
+    if round > 0x1_0000 || (round == 0x1_0000 && guard == 1) {
+        man += 1;
+    }
+    man = man.min(0x7f);
+    if man == 0 {
+        0
+    } else {
+        (((bits >> 31) as u8) << 7) | (man as u8)
+    }
+}
+
+/// A tile page back to the `f32` the unpacker's expansion produces
+/// (`blockfloat_common.cpp`, `convert_bfp_to_u32`).
+fn unpack_bfp8_tile(page: &[u8]) -> Vec<f32> {
+    assert_eq!(page.len(), 1088, "a bfp8 page is one 32x32 tile");
+    let mut values = vec![0f32; 1024];
+    for tr in 0..2usize {
+        for tc in 0..2usize {
+            for i in 0..16usize {
+                let row = tr * 16 + i;
+                let base = row * 32 + tc * 16;
+                let exp = u32::from(page[(tr * 2 + tc) * 16 + i]);
+                for j in 0..16 {
+                    let datum = page[64 + (tr * 2 + tc) * 256 + i * 16 + j];
+                    let sign = u32::from(datum >> 7);
+                    let man = u32::from(datum & 0x7f);
+                    if man == 0 {
+                        continue;
+                    }
+                    let mut m = man;
+                    let mut shift = 0u32;
+                    while m & 0x40 == 0 {
+                        m <<= 1;
+                        shift += 1;
+                    }
+                    m = (m << 1) & 0x7f;
+                    let bits = (sign << 31) | ((exp - shift) << 23) | (m << 16);
+                    values[base + j] = f32::from_bits(bits);
+                }
+            }
+        }
+    }
+    values
+}
+
+/// The Matrix Unit reads a page in its own face layout: four 16x16 faces in
+/// `(tr, tc)` order, each row-major. A row-major 32x32 tile is this order's
+/// inverse; the `copy` moves the page raw, so a parameter is already in it.
+fn tilize_tile(values: &[f32]) -> Vec<f32> {
+    assert_eq!(values.len(), 1024, "a tile is 32x32");
+    let mut out = vec![0f32; 1024];
+    for tr in 0..2 {
+        for tc in 0..2 {
+            for i in 0..16 {
+                for j in 0..16 {
+                    out[(tr * 2 + tc) * 256 + i * 16 + j] =
+                        values[(tr * 16 + i) * 32 + tc * 16 + j];
+                }
+            }
+        }
+    }
+    out
+}
+
+/// The bf16 datum the compiler's `bf16::from_f32` writes: the high half of the
+/// literal's f32 bits.
+fn pack_bf16(values: &[f32]) -> Vec<u8> {
+    values
+        .iter()
+        .flat_map(|v| ((v.to_bits() >> 16) as u16).to_le_bytes())
+        .collect()
+}
+
+fn bf16_at(bytes: &[u8], at: usize) -> f32 {
+    let bits = u16::from_le_bytes([bytes[at], bytes[at + 1]]);
+    f32::from_bits(u32::from(bits) << 16)
+}
+
+/// A row-major `rows x (kt * 32)` matrix as the A-side pages of a matmul:
+/// page `t` is the logical 32x32 tile `[.., t*32 ..]`, tiled for L1.
+fn pack_bf16_rows(values: &[f32], rows: usize, kt: usize) -> Vec<u8> {
+    let cols = kt * 32;
+    assert_eq!(values.len(), rows * cols);
+    let mut out = Vec::with_capacity(values.len() * 2);
+    for tile in 0..(rows / 32) * kt {
+        let row0 = (tile / kt) * 32;
+        let k0 = (tile % kt) * 32;
+        let mut page = vec![0f32; 1024];
+        for r in 0..32 {
+            for c in 0..32 {
+                page[r * 32 + c] = values[(row0 + r) * cols + k0 + c];
+            }
+        }
+        out.extend(pack_bf16(&tilize_tile(&page)));
+    }
+    out
+}
+
+/// The same matrix as B-side pages: B is `[K, N]`, so a page's logical
+/// `(krow, ncol)` is `values[n0 + ncol, k0 + krow]` -- the transpose of the
+/// checkpoint's `[N, K]` weight.
+fn pack_bfp8_weight_rows(values: &[f32], rows: usize, kt: usize) -> Vec<u8> {
+    let cols = kt * 32;
+    assert_eq!(values.len(), rows * cols);
+    let mut out = Vec::with_capacity((rows / 32) * kt * 1088);
+    for k0 in 0..kt {
+        for n0 in (0..rows).step_by(32) {
+            let mut page = vec![0f32; 1024];
+            for krow in 0..32 {
+                for ncol in 0..32 {
+                    page[krow * 32 + ncol] = values[(n0 + ncol) * cols + k0 * 32 + krow];
+                }
+            }
+            out.extend(pack_bfp8_tile(&page));
+        }
+    }
+    out
+}
+
+fn pack_bf16_weight_rows(values: &[f32], rows: usize, kt: usize) -> Vec<u8> {
+    let cols = kt * 32;
+    assert_eq!(values.len(), rows * cols);
+    let mut out = Vec::with_capacity((rows / 32) * kt * 2048);
+    for k0 in 0..kt {
+        for n0 in (0..rows).step_by(32) {
+            let mut page = vec![0f32; 1024];
+            for krow in 0..32 {
+                for ncol in 0..32 {
+                    page[krow * 32 + ncol] = values[(n0 + ncol) * cols + k0 * 32 + krow];
+                }
+            }
+            out.extend(pack_bf16(&tilize_tile(&page)));
+        }
+    }
+    out
+}
+
+/// The A side without a full host matrix: page `m_tile * kt + k_tile`, each
+/// page built from `f(row, k)` and tiled.
+fn bf16_a_pages_streaming(rows: usize, kt: usize, f: impl Fn(usize, usize) -> f32) -> Vec<u8> {
+    let mut out = Vec::with_capacity((rows / 32) * kt * 2048);
+    for m_tile in 0..rows / 32 {
+        for k0 in 0..kt {
+            let mut page = vec![0f32; 1024];
+            for r in 0..32 {
+                for c in 0..32 {
+                    page[r * 32 + c] = f(m_tile * 32 + r, k0 * 32 + c);
+                }
+            }
+            out.extend(pack_bf16(&tilize_tile(&page)));
+        }
+    }
+    out
+}
+
+/// The B side as bfp8 pages, without a full host matrix: page
+/// `k_tile * ncols + n_tile`, each the transpose of `f(n, k)`.
+fn bfp8_weight_pages_streaming(rows: usize, kt: usize, f: impl Fn(usize, usize) -> f32) -> Vec<u8> {
+    let mut out = Vec::with_capacity((rows / 32) * kt * 1088);
+    for k0 in 0..kt {
+        for n0 in (0..rows).step_by(32) {
+            let mut page = vec![0f32; 1024];
+            for krow in 0..32 {
+                for ncol in 0..32 {
+                    page[krow * 32 + ncol] = f(n0 + ncol, k0 * 32 + krow);
+                }
+            }
+            out.extend(pack_bfp8_tile(&page));
+        }
+    }
+    out
+}
+
+fn bf16_weight_pages_streaming(rows: usize, kt: usize, f: impl Fn(usize, usize) -> f32) -> Vec<u8> {
+    let mut out = Vec::with_capacity((rows / 32) * kt * 2048);
+    for k0 in 0..kt {
+        for n0 in (0..rows).step_by(32) {
+            let mut page = vec![0f32; 1024];
+            for krow in 0..32 {
+                for ncol in 0..32 {
+                    page[krow * 32 + ncol] = f(n0 + ncol, k0 * 32 + krow);
+                }
+            }
+            out.extend(pack_bf16(&tilize_tile(&page)));
+        }
+    }
+    out
+}
+
+#[test]
+fn a_bfp8_tile_round_trips_through_its_page() {
+    let w: Vec<f32> = (0..1024)
+        .map(|i| (((i * 104729) % 4001) as f32 * 0.001 - 2.0) * 0.03)
+        .collect();
+    let page = pack_bfp8_tile(&w);
+    assert_eq!(page.len(), 1088);
+    let read = unpack_bfp8_tile(&page);
+    let peak = w.iter().fold(0f32, |m, v| m.max(v.abs()));
+    let mut worst = 0f32;
+    for (i, (x, y)) in w.iter().zip(&read).enumerate() {
+        assert!(y.is_finite(), "datum {i}: {y}");
+        let err = (x - y).abs();
+        worst = worst.max(err);
+        // The shared exponent costs one bit of the group's peak, and the
+        // mantissa rounds to seven bits.
+        assert!(err <= peak / 128.0, "datum {i}: {x} -> {y}, error {err}");
+    }
+    eprintln!("bfp8 round trip: worst |err| {worst:.3e}, peak {peak:.3e}");
+}
+
+/// The model's `blk.0.ffn_gate.weight` (Qwen3.5-27B, Q4_0) rows 0..32 over the
+/// full K = 5120, projected through the benchmark kernel twice: once with the
+/// weight as bf16 and once as bfp8, on the same bf16 activation.
+///
+/// The fixture is the checkpoint's first 32 output rows, dequantised to the
+/// bf16 datum the compiler's `bf16::from_f32` writes. The activation is a
+/// 5120-wide wave at the model's measured residual peak (`~200`); its rows are
+/// scaled by `1 + 0.01 r` so a row misplaced in the tile shows up.
+#[test]
+#[ignore = "card only: the bfp8 unpacker has no simulator model"]
+fn a_bfp8_ffn_gate_projection_is_inside_the_tensor_budget() {
+    // The grid is the 12x10 launch the benchmark program is written for; each
+    // core owns one 32x32 output tile. The 32 output rows of the checkpoint
+    // fixture are replicated across the 12 n-tiles, and the activation across
+    // the 10 m-tiles, so every core runs the same real product.
+    const ROWS: usize = 384;
+    const M: usize = 320;
+    const KT: usize = 160;
+    const COLS: usize = KT * 32;
+    const NCOLS: u64 = 12;
+    let fixture = include_bytes!("data/ffn_gate_rows0_31_k5120.bf16");
+    assert_eq!(fixture.len(), 32 * COLS * 2);
+    let w: Vec<f32> = (0..ROWS * COLS)
+        .map(|i| {
+            let (n, k) = (i / COLS, i % COLS);
+            bf16_at(fixture, ((n % 32) * COLS + k) * 2)
+        })
+        .collect();
+    let a: Vec<f32> = (0..M * COLS)
+        .map(|i| {
+            let (r, k) = (i / COLS, i % COLS);
+            let x = (((k * 7919) % 2001) as f32 * 0.001 - 1.0) * 200.0;
+            let x = x * (1.0 + 0.01 * (r % 32) as f32);
+            f32::from_bits((x.to_bits() >> 16) << 16)
+        })
+        .collect();
+    let a_pages = pack_bf16_rows(&a, M, KT);
+    let w_bf16 = pack_bf16_weight_rows(&w, ROWS, KT);
+    let w_bfp8 = pack_bfp8_weight_rows(&w, ROWS, KT);
+    // The exact operands: the bf16 weight above, and the bfp8 page expanded
+    // back into the same row-major `[N, K]` image. B's pages are
+    // `k_tile * ncols + n_tile`.
+    let mut w_read = vec![0f32; ROWS * COLS];
+    for k0 in 0..KT {
+        for n0 in (0..ROWS).step_by(32) {
+            let page = k0 * 12 + n0 / 32;
+            let values = unpack_bfp8_tile(&w_bfp8[page * 1088..(page + 1) * 1088]);
+            for krow in 0..32 {
+                for ncol in 0..32 {
+                    w_read[(n0 + ncol) * COLS + k0 * 32 + krow] = values[krow * 32 + ncol];
+                }
+            }
+        }
+    }
+
+    let program = mcast_bmm_tiled(1, 1, 8, 1, 1, 1, 1)
+        .replace(
+            "%pa = param bf16 16384",
+            &format!("%pa = param bf16 {}", M * COLS),
+        )
+        .replace(
+            "%pw = param bf16 245760",
+            &format!("%pw = param bf16 {}", ROWS * COLS),
+        )
+        .replace(
+            "%pc = param bf16 245760",
+            &format!("%pc = param f32 {}", M * ROWS),
+        )
+        // A 32-bit accumulator: the product's error is then the page's, not
+        // the 16-bit accumulator's rounding over 160 k blocks.
+        .replace("%acc = acc bf16", "%acc = acc f32")
+        .replace("%zero = const bf16", "%zero = const f32")
+        .replace("%interm = buffer bf16", "%interm = buffer f32")
+        .replace("%bc = buffer bf16", "%bc = buffer f32");
+    let bfp8_program = program
+        .replace(
+            &format!("%pw = param bf16 {}", ROWS * COLS),
+            &format!("%pw = param bfp8 {}", ROWS * COLS),
+        )
+        .replace("%bb = buffer bf16", "%bb = buffer bfp8");
+    let scalars = [12u64, 10, KT as u64, NCOLS];
+    let out_bytes = M * ROWS * 4;
+    let bf16_out =
+        run_kernel_launches(&program, &scalars, &[&a_pages, &w_bf16], &[], out_bytes, 1).0;
+    let bfp8_out = run_kernel_launches(
+        &bfp8_program,
+        &scalars,
+        &[&a_pages, &w_bfp8],
+        &[],
+        out_bytes,
+        1,
+    )
+    .0;
+    let got_bf16: Vec<f32> = bf16_out
+        .chunks_exact(4)
+        .map(|c| f32::from_le_bytes(c.try_into().unwrap()))
+        .collect();
+    let got_bfp8: Vec<f32> = bfp8_out
+        .chunks_exact(4)
+        .map(|c| f32::from_le_bytes(c.try_into().unwrap()))
+        .collect();
+    // The output is one page per tile, `m_tile * ncols + n_tile`; each page is
+    // in L1 face order, so `tile_rc` names the logical datum.
+    let mut exact = vec![0f64; M * ROWS];
+    let mut peak = 0f64;
+    for m_tile in 0..M / 32 {
+        for n_tile in 0..ROWS / 32 {
+            let page = m_tile * 12 + n_tile;
+            for i in 0..1024 {
+                let (ri, ni) = tile_rc(i);
+                let (r, n) = (m_tile * 32 + ri, n_tile * 32 + ni);
+                let mut sum = 0f64;
+                for k in 0..COLS {
+                    sum += f64::from(a[r * COLS + k]) * f64::from(w_read[n * COLS + k]);
+                }
+                exact[page * 1024 + i] = sum;
+                peak = peak.max(sum.abs());
+            }
+        }
+    }
+    let mut worst_bfp8 = 0f64;
+    let mut worst_diff = 0f64;
+    let mut at = 0usize;
+    for i in 0..M * ROWS {
+        let err = (f64::from(got_bfp8[i]) - exact[i]).abs();
+        if err > worst_bfp8 {
+            worst_bfp8 = err;
+            at = i;
+        }
+        worst_diff = worst_diff.max((f64::from(got_bfp8[i]) - f64::from(got_bf16[i])).abs());
+    }
+    let page = at / 1024;
+    let (ri, ni) = tile_rc(at % 1024);
+    let (r, n) = ((page / 12) * 32 + ri, (page % 12) * 32 + ni);
+    let rel = worst_bfp8 / peak;
+    let worst_bf16 = (0..M * ROWS)
+        .map(|i| (f64::from(got_bf16[i]) - exact[i]).abs())
+        .fold(0f64, f64::max);
+    eprintln!(
+        "bfp8 ffn_gate ({M} x {ROWS} x {COLS}): worst |err| {worst_bfp8:.3e} of peak {peak:.3e} \
+         (worst/peak {rel:.3e}) at ({r}, {n}); bfp8-vs-bf16 worst |diff| {worst_diff:.3e} \
+         ({:.3e} of peak); bf16-vs-exact {worst_bf16:.3e} ({:.3e}); budget 1e-2 -> {}",
+        worst_diff / peak,
+        worst_bf16 / peak,
+        if rel <= 1e-2 { "inside" } else { "OUTSIDE" }
+    );
+    assert!(
+        rel <= 1e-2,
+        "bfp8 ffn_gate row {r} column {n}: worst |err| {worst_bfp8:.3e} of peak {peak:.3e} is {rel:.3e} > 1e-2"
+    );
+}
+
+/// The prefill projection `1024 x 17408 x 5120` on the card, the same kernel
+/// and grid with the weight as bf16 and as bfp8. The activation stays bf16, so
+/// the only change is the weight page and its bytes read.
+#[test]
+#[ignore = "card only: the bfp8 unpacker has no simulator model"]
+fn a_bfp8_prefill_projection_runs_beside_bf16() {
+    const M: usize = 1024;
+    const N: usize = 17408;
+    const K: usize = 5120;
+    const KT: usize = K / 32;
+    let wave = |r: usize, k: usize| {
+        let x = (((k * 7919) % 2001) as f32 * 0.001 - 1.0) * 200.0;
+        let x = x * (1.0 + 0.01 * (r % 32) as f32);
+        f32::from_bits((x.to_bits() >> 16) << 16)
+    };
+    let weight = |n: usize, k: usize| (((n * 131 + k * 7919) % 2001) as f32 * 0.001 - 1.0) * 0.03;
+    let a_pages = bf16_a_pages_streaming(M, KT, wave);
+    let w_bf16 = bf16_weight_pages_streaming(N, KT, weight);
+    let w_bfp8 = bfp8_weight_pages_streaming(N, KT, weight);
+
+    let program = mcast_bmm_tiled(4, 4, 8, 2, 2, 1, 17)
+        .replace(
+            "%pa = param bf16 16384",
+            &format!("%pa = param bf16 {}", M * K),
+        )
+        .replace(
+            "%pw = param bf16 245760",
+            &format!("%pw = param bf16 {}", N * K),
+        )
+        .replace(
+            "%pc = param bf16 245760",
+            &format!("%pc = param bf16 {}", M * N),
+        );
+    let bfp8_program = program
+        .replace(
+            &format!("%pw = param bf16 {}", N * K),
+            &format!("%pw = param bfp8 {}", N * K),
+        )
+        .replace("%bb = buffer bf16", "%bb = buffer bfp8");
+    let scalars = [8u64, 8, KT as u64, (N / 32) as u64];
+    let out_bytes = M * N * 2;
+    let launches = 3;
+    // Two rounds, alternating, so the first round's cold clocks or a still
+    // draining upload cannot be read as the difference between the formats.
+    let mut bf16 = Vec::new();
+    let mut bfp8 = Vec::new();
+    for round in 0..2 {
+        let (_, t) =
+            run_kernel_launches(&program, &scalars, &[&a_pages, &w_bf16], &[], out_bytes, launches);
+        bf16.push(t);
+        let (_, t) =
+            run_kernel_launches(&bfp8_program, &scalars, &[&a_pages, &w_bfp8], &[], out_bytes, launches);
+        bfp8.push(t);
+        eprintln!("round {round}: bf16 {:?} / bfp8 {:?}", bf16[round], bfp8[round]);
+    }
+    let t_bf16 = *bf16.iter().min().expect("a bf16 launch");
+    let t_bfp8 = *bfp8.iter().min().expect("a bfp8 launch");
+    let flops = 2.0 * (M * N * K) as f64;
+    let a_bytes = (M * K * 2) as f64;
+    let w_bytes_bf16 = (N * K * 2) as f64;
+    let w_bytes_bfp8 = ((N / 32) * (K / 32) * 1088) as f64;
+    let rate = |t: std::time::Duration| flops * launches as f64 / t.as_secs_f64() / 1e12;
+    eprintln!(
+        "prefill {M} x {N} x {K}, 64 cores: bf16 weight {:.3} TFLOP/s over {:?} \
+         ({:.1} ms/launch, {:.1} MB read); bfp8 weight {:.3} TFLOP/s over {:?} \
+         ({:.1} ms/launch, {:.1} MB read); speedup {:.2}x; wall to beat 35.842 ms = 5.09 TFLOP/s",
+        rate(t_bf16),
+        t_bf16,
+        t_bf16.as_secs_f64() * 1000.0 / launches as f64,
+        (a_bytes + w_bytes_bf16) / 1e6,
+        rate(t_bfp8),
+        t_bfp8,
+        t_bfp8.as_secs_f64() * 1000.0 / launches as f64,
+        (a_bytes + w_bytes_bfp8) / 1e6,
+        t_bf16.as_secs_f64() / t_bfp8.as_secs_f64()
+    );
+}
+
+/// A `bfp8` weight page and a `bf16` activation tile through the Matrix Unit,
+/// against the same product computed from the exact quantised operands.
+///
+/// The page's exponent block is part of the format, not of the copy: a tile is
+/// 1088 bytes and the parameter's page is 1088, so a page index is a byte
+/// stride on the parameter and a whole page in L1.
+#[test]
+#[ignore = "card only: the bfp8 unpacker has no simulator model"]
+fn a_bfp8_weight_tile_matmuls_on_the_card() {
+    const PROGRAM: &str = "\
+grid 1,1
+%pa = param bf16 1024
+%pw = param bfp8 1024
+%pc = param f32 1024
+%ba = buffer bf16 32,32
+%bw = buffer bfp8 32,32
+%bc = buffer f32 32,32
+%acc = acc f32 32,32
+%zero = const f32 0
+copy 32,32 %ba [0] = %pa [0]
+copy 32,32 %bw [0] = %pw [0]
+store 32,32 %acc = %zero
+load 32,32 %a = %ba [0]
+load 32,32 %b = %bw [0]
+matmul %acc %a %b
+store 32,32 %bc [0] = %acc
+copy 32,32 %pc [0] = %bc [0]
+";
+    // A's values are bf16-exact; the weight's are what the page round-trip
+    // makes them, so both sides of the expected product are the operands the
+    // hardware actually reads.
+    let a: Vec<f32> = (0..1024)
+        .map(|i| (((i * 7919) % 2001) as f32 * 0.001 - 1.0) * 0.25)
+        .map(|v| f32::from_bits((v.to_bits() >> 16) << 16))
+        .collect();
+    let w: Vec<f32> = (0..1024)
+        .map(|i| (((i * 104729) % 4001) as f32 * 0.001 - 2.0) * 0.03)
+        .collect();
+    let w_page = pack_bfp8_tile(&w);
+    let w_read = unpack_bfp8_tile(&w_page);
+    // `a` and `w` are row-major matrices; the page is the Matrix Unit's face
+    // layout (`tile_index`), so the product is `tile_matmul` over L1 order.
+    let a_l1 = tilize_tile(&a);
+    let w_l1: Vec<f32> = (0..1024)
+        .map(|i| {
+            let (row, column) = tile_rc(i);
+            w_read[row * 32 + column]
+        })
+        .collect();
+    let want = tile_matmul(&a_l1, &w_l1);
+    let out = run_kernel_tensors(PROGRAM, &[&pack_bf16(&tilize_tile(&a)), &w_page], 1024 * 4);
+    let got: Vec<f32> = out
+        .chunks_exact(4)
+        .map(|c| f32::from_le_bytes(c.try_into().unwrap()))
+        .collect();
+    let peak = want.iter().fold(0f32, |m, v| m.max(v.abs()));
+    let mut worst = 0f32;
+    for (i, (x, y)) in got.iter().zip(&want).enumerate() {
+        let err = (x - y).abs();
+        worst = worst.max(err);
+        let (row, column) = tile_rc(i);
+        assert!(
+            err <= 1e-3 * peak.max(1.0),
+            "({row}, {column}): {x} for {y}, error {err} of peak {peak}"
+        );
+    }
+    eprintln!(
+        "bfp8 x bf16 tile: worst |err| {worst:.3e}, peak {peak:.3e}, worst/peak {:.3e}",
+        worst / peak
+    );
 }
 
 /// tt-metal's large-block kernel, the program as text: `programs/tt_metal_bmm.ir`.

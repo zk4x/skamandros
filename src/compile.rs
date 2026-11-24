@@ -311,7 +311,11 @@ pub fn parameter_kinds(k: &Kernel) -> Vec<ParamKind> {
             // mover access names, and the size a contiguous buffer is
             // described with.
             crate::ir::Op::Param { dtype, mutable, .. } => {
-                let page = crate::lower::TILE_DATUMS * u32::from(dtype.bytes());
+                // The page is the dtype's own tile size, not `TILE_DATUMS *
+                // bytes()`: a bfp8 page carries its 64 exponent bytes after
+                // the mantissas (1088, not 1024), and `tile_bytes` is the one
+                // place that knows it.
+                let page = dtype.tile_bytes();
                 kinds.push(if mutable {
                     ParamKind::TensorMut { page }
                 } else {
