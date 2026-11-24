@@ -7287,56 +7287,32 @@ fn prefill_mcast_program(
         w(format!("  %nb2{c} = mul %nb{c} %two"));
         w(format!("  %nbase{c} = add %n0 %nb2{c}"));
         if c == 0 {
-            w(format!(
-                "  store {},{} %acc = %zero",
-                per_row * 32,
-                2 * 32
-            ));
+            w(format!("  store {},{} %acc = %zero", per_row * 32, 2 * 32));
         } else {
-            w(format!(
-                "  load {},{} %acc = %bp [0]",
-                per_row * 32,
-                2 * 32
-            ));
+            w(format!("  load {},{} %acc = %bp [0]", per_row * 32, 2 * 32));
         }
         w(format!("  %k{c} = loop %chunkk"));
         for j in 0..2 {
             w(format!("    %wp{j}_{c} = add %nbase{c} {}", off(j)));
             w(format!("    %wpi{j}_{c} = mul %wp{j}_{c} %nkb"));
             w(format!("    %wpk{j}_{c} = add %wpi{j}_{c} %k{c}"));
-            w(format!(
-                "    %wpkg{j}_{c} = add %wpk{j}_{c} %choff{c}"
-            ));
+            w(format!("    %wpkg{j}_{c} = add %wpk{j}_{c} %choff{c}"));
             w(format!(
                 "    copy 32,32 %bb [{j}] = %pw [%wpkg{j}_{c}] cores [.., 0]"
             ));
         }
         w("    expand %bb [%bp2] [.., ..] from [.., 0]".into());
         w(format!("    %arow{c} = mul %k{c} %perrow"));
-        w(format!(
-            "    load {},{} %a{c} = %ba [%arow{c}]",
-            per_row * 32,
-            32
-        ));
+        w(format!("    load {},{} %a{c} = %ba [%arow{c}]", per_row * 32, 32));
         w(format!("    load 32,{} %v{c} = %bb [0]", 2 * 32));
-        w(format!(
-            "    matmul %acc %a{c} %v{c}"
-        ));
+        w(format!("    matmul %acc %a{c} %v{c}"));
         w("  endloop".into());
         if c + 1 < chunks {
             // One published section: the 8 partial pages are the whole block.
-            w(format!(
-                "  store {},{} %bp [0] = %acc",
-                per_row * 32,
-                2 * 32
-            ));
+            w(format!("  store {},{} %bp [0] = %acc", per_row * 32, 2 * 32));
         } else {
             // Final chunk: one pack of the whole block, then the answer pages.
-            w(format!(
-                "  store {},{} %bo [0] = %acc",
-                per_row * 32,
-                2 * 32
-            ));
+            w(format!("  store {},{} %bo [0] = %acc", per_row * 32, 2 * 32));
             w(format!("  %mbase{c} = mul %m0 %ntiles"));
             for p in 0..per_row {
                 w(format!("  %pbase{p}_{c} = add %mbase{c} {}", off(p * n_tiles)));
@@ -7471,6 +7447,206 @@ fn the_bfp8_residency_prefill_runs_on_the_card() {
         "residency prefill bf16 control: {:.3} ms, {:.3} TFLOP/s; \
          bfp8 vs bf16 worst |diff| {worst:.3e} of peak {peak:.3e} = {:.3e}; \
          budget 1e-2 -> {}",
+        per16 * 1e3,
+        flops / per16 / 1e12,
+        worst / peak,
+        if worst / peak <= 1e-2 { "inside" } else { "OUTSIDE" }
+    );
+}
+
+/// Host-vs-device split for the residency body's first launch.  The fixture
+/// pages and both compiled modules are timed before the device is opened, so
+/// the 70 s test cap can never be mistaken for a launch; the first launch is
+/// then one process with `SKAM_DEBUG=1`.
+#[test]
+#[ignore = "step-level: the residency body's first card launch"]
+fn the_residency_first_launch() {
+    const M: usize = 1024;
+    const N: usize = 17408;
+    const K: usize = 5120;
+    const KT: usize = K / 32;
+    const NT: usize = N / 32;
+    const TOK: usize = M / 32;
+    // Read once by the launch path (`runtime::debug`), so it is set before the
+    // device is opened.
+    unsafe { std::env::set_var("SKAM_DEBUG", "1") };
+    let fixture = include_bytes!("data/ffn_gate_rows0_31_k5120.bf16");
+    let weight = |n: usize, k: usize| bf16_at(fixture, ((n % 32) * K + k) * 2);
+    let wave = |r: usize, k: usize| {
+        let x = (((k * 7919) % 2001) as f32 * 0.001 - 1.0) * 200.0;
+        let x = x * (1.0 + 0.01 * (r % 32) as f32);
+        f32::from_bits((x.to_bits() >> 16) << 16)
+    };
+
+    let host = std::time::Instant::now();
+    let w_bfp8 = bfp8_w_pages_n_major(N, KT, weight);
+    let w_bf16 = bf16_w_pages_n_major(N, KT, weight);
+    eprintln!(
+        "host weight pages: {:.3} s ({} + {} bytes)",
+        host.elapsed().as_secs_f64(),
+        w_bfp8.len(),
+        w_bf16.len()
+    );
+    let host = std::time::Instant::now();
+    let a: Vec<f32> = (0..M * K).map(|i| wave(i / K, i % K)).collect();
+    let a_pages = pack_bf16_rows(&a, M, KT);
+    eprintln!(
+        "host activation pages: {:.3} s ({} bytes)",
+        host.elapsed().as_secs_f64(),
+        a_pages.len()
+    );
+
+    let host = std::time::Instant::now();
+    let program = prefill_mcast_program(KT, NT, TOK, "bfp8");
+    let program16 = prefill_mcast_program(KT, NT, TOK, "bf16");
+    eprintln!(
+        "host program text: {:.3} s ({} + {} bytes)",
+        host.elapsed().as_secs_f64(),
+        program.len(),
+        program16.len()
+    );
+
+    let lib = library();
+    let init: Symbol<Init> = unsafe { lib.get(b"ttInit\0") }.expect("ttInit");
+    let compile: Symbol<Compile> = unsafe { lib.get(b"ttCompile\0") }.expect("ttCompile");
+    let free: Symbol<Free> = unsafe { lib.get(b"ttFree\0") }.expect("ttFree");
+    let alloc: Symbol<MemAlloc> = unsafe { lib.get(b"ttMemAlloc\0") }.expect("ttMemAlloc");
+    let h2d: Symbol<MemcpyH2D> = unsafe { lib.get(b"ttMemcpyH2D\0") }.expect("ttMemcpyH2D");
+    let d2h: Symbol<MemcpyD2H> = unsafe { lib.get(b"ttMemcpyD2H\0") }.expect("ttMemcpyD2H");
+    let launch: Symbol<Launch> = unsafe { lib.get(b"ttLaunch\0") }.expect("ttLaunch");
+    let mut err: *mut c_char = std::ptr::null_mut();
+    let host = std::time::Instant::now();
+    let mut module: *mut c_void = std::ptr::null_mut();
+    assert_eq!(
+        unsafe { compile(program.as_ptr().cast(), program.len(), &mut module, &mut err) },
+        TT_OK,
+        "compile bfp8: {}",
+        take_error(&free, err)
+    );
+    let mut module16: *mut c_void = std::ptr::null_mut();
+    assert_eq!(
+        unsafe { compile(program16.as_ptr().cast(), program16.len(), &mut module16, &mut err) },
+        TT_OK,
+        "compile bf16: {}",
+        take_error(&free, err)
+    );
+    eprintln!("host compiles: {:.3} s", host.elapsed().as_secs_f64());
+
+    let _device = device();
+    let host = std::time::Instant::now();
+    assert_eq!(unsafe { init(&mut err) }, TT_OK, "ttInit: {}", take_error(&free, err));
+    let out_bytes = TOK * NT * 1024 * 2;
+    let mut a_at = 0u64;
+    assert_eq!(
+        unsafe { alloc(a_pages.len(), 2048, &mut a_at, &mut err) },
+        TT_OK,
+        "alloc A: {}",
+        take_error(&free, err)
+    );
+    assert_eq!(
+        unsafe { h2d(a_at, a_pages.as_ptr(), a_pages.len(), &mut err) },
+        TT_OK,
+        "upload A: {}",
+        take_error(&free, err)
+    );
+    let mut w_at = 0u64;
+    assert_eq!(
+        unsafe { alloc(w_bfp8.len(), 1088, &mut w_at, &mut err) },
+        TT_OK,
+        "alloc W: {}",
+        take_error(&free, err)
+    );
+    assert_eq!(
+        unsafe { h2d(w_at, w_bfp8.as_ptr(), w_bfp8.len(), &mut err) },
+        TT_OK,
+        "upload W: {}",
+        take_error(&free, err)
+    );
+    let mut out_at = 0u64;
+    assert_eq!(
+        unsafe { alloc(out_bytes, 2048, &mut out_at, &mut err) },
+        TT_OK,
+        "alloc out: {}",
+        take_error(&free, err)
+    );
+    eprintln!("device open + uploads: {:.3} s", host.elapsed().as_secs_f64());
+    let params = [a_at, w_at, out_at];
+
+    let host = std::time::Instant::now();
+    let code = unsafe { launch(module, params.as_ptr(), params.len(), &mut err) };
+    let elapsed = host.elapsed();
+    assert_eq!(
+        code,
+        TT_OK,
+        "first launch: {}",
+        take_error(&free, err)
+    );
+    eprintln!("first launch acked: {:.3} ms", elapsed.as_secs_f64() * 1e3);
+
+    let flops = 2.0 * (M * N * K) as f64;
+    let mut timed = std::time::Duration::ZERO;
+    let launches = 3;
+    for _ in 0..launches {
+        let host = std::time::Instant::now();
+        let code = unsafe { launch(module, params.as_ptr(), params.len(), &mut err) };
+        timed += host.elapsed();
+        assert_eq!(code, TT_OK, "launch: {}", take_error(&free, err));
+    }
+    let per = timed.as_secs_f64() / launches as f64;
+    eprintln!(
+        "residency bfp8: {:.3} ms, {:.3} TFLOP/s",
+        per * 1e3,
+        flops / per / 1e12
+    );
+
+    let mut back = vec![0u8; out_bytes];
+    assert_eq!(
+        unsafe { d2h(back.as_mut_ptr(), out_at, out_bytes, &mut err) },
+        TT_OK,
+        "download: {}",
+        take_error(&free, err)
+    );
+    // The bf16-weight control on the same body and shape.
+    let mut w16_at = 0u64;
+    assert_eq!(
+        unsafe { alloc(w_bf16.len(), 2048, &mut w16_at, &mut err) },
+        TT_OK,
+        "alloc W bf16: {}",
+        take_error(&free, err)
+    );
+    assert_eq!(
+        unsafe { h2d(w16_at, w_bf16.as_ptr(), w_bf16.len(), &mut err) },
+        TT_OK,
+        "upload W bf16: {}",
+        take_error(&free, err)
+    );
+    let params16 = [a_at, w16_at, out_at];
+    let mut timed16 = std::time::Duration::ZERO;
+    for _ in 0..launches {
+        let host = std::time::Instant::now();
+        let code = unsafe { launch(module16, params16.as_ptr(), params16.len(), &mut err) };
+        timed16 += host.elapsed();
+        assert_eq!(code, TT_OK, "launch bf16: {}", take_error(&free, err));
+    }
+    let per16 = timed16.as_secs_f64() / launches as f64;
+    let mut back16 = vec![0u8; out_bytes];
+    assert_eq!(
+        unsafe { d2h(back16.as_mut_ptr(), out_at, out_bytes, &mut err) },
+        TT_OK,
+        "download bf16: {}",
+        take_error(&free, err)
+    );
+    let count = TOK * NT * 1024;
+    let (mut peak, mut worst) = (0f32, 0f32);
+    for i in 0..count {
+        let x = bf16_at(&back16, i * 2);
+        let y = bf16_at(&back, i * 2);
+        peak = peak.max(x.abs());
+        worst = worst.max((x - y).abs());
+    }
+    eprintln!(
+        "residency bf16 control: {:.3} ms, {:.3} TFLOP/s; bfp8 vs bf16 worst |diff| \
+         {worst:.3e} of peak {peak:.3e} = {:.3e}; budget 1e-2 -> {}",
         per16 * 1e3,
         flops / per16 / 1e12,
         worst / peak,
