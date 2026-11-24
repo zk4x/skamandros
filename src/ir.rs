@@ -1856,7 +1856,12 @@ impl Kernel {
                         eprintln!("libskamandros: store {id} {buffer} {:?}", b.kind);
                         return Err(ttStatus::TT_ERROR_NOT_A_BUFFER);
                     }
-                    if v.dtype != b.dtype {
+                    // The packer converts a 32-bit `Dst` to a `bf16` page
+                    // (`encode::pack_config`: "in 32-bit mode it reads a
+                    // 32-bit one and converts, which is how a bf16 buffer is
+                    // written out of an f32 Dst"), so an f32 accumulator's
+                    // store narrows to the model's bf16 activation page.
+                    if v.dtype != b.dtype && !(v.dtype == DType::F32 && b.dtype == DType::Bf16) {
                         eprintln!("libskamandros: store {id} {src} {buffer} dtypes differ");
                         return Err(ttStatus::TT_ERROR_STORE_BUFFER_CAST);
                     }

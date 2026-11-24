@@ -97,6 +97,29 @@ fn a_zero_dimension_is_not_the_way_to_write_a_tensor() {
 }
 
 #[test]
+fn an_f32_accumulator_stores_to_a_bf16_page() {
+    // The model's accumulators are f32 and its activations bf16.  The packer
+    // converts the 32-bit Dst datum to the bf16 page
+    // (`encode::pack_config`: "in 32-bit mode it reads a 32-bit one and
+    // converts"), so the store is a pack, not a lane cast.
+    const PROGRAM: &str = "\
+grid 1,1
+%pa = param bf16 1024
+%pc = param bf16 1024
+%ba = buffer bf16 32,32
+%bo = buffer bf16 32,32
+%acc = acc f32 32,32
+%zero = const f32 0
+copy 32,32 %ba [0] = %pa [0]
+store 32,32 %acc = %zero
+store 32,32 %bo [0] = %acc
+copy 32,32 %pc [0] = %bo [0]
+";
+    let k = Kernel::parse(PROGRAM).expect("an f32 accumulator into a bf16 page parses");
+    compile::compile(&k).expect("the f32 -> bf16 pack lowers");
+}
+
+#[test]
 fn a_bfp8_page_is_one_tile_with_its_exponent_block() {
     const PROGRAM: &str = "\
 grid 1,1
