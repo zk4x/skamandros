@@ -438,7 +438,10 @@ fn encode_mover(
     // request that resolves its page through the launch's channel table needs
     // more registers than the caller-saved set has), so its run is bracketed.
     out.keep_callee(&[reg::S2, reg::S3, reg::S4]);
-    if !outbound && m.target == Target::Blackhole {
+    if m.target == Target::Blackhole {
+        // Both movers keep a software count in `s5`: the reader its reads
+        // (`noc_reads_num_issued`), the writer the acknowledgements its writes
+        // expect (`noc_nonposted_writes_acked`).
         out.keep_callee(&[reg::S5]);
     }
     let niu = if outbound { Niu::Noc1 } else { Niu::Noc0 };
@@ -448,17 +451,17 @@ fn encode_mover(
             // word; a Quasar mover has neither, so it only reads its cb table.
             a.li(reg::T5, niu.base() as u32);
             a.word(rv::lw(reg::T3, reg::A0, 12));
-            if !outbound {
-                // The reader's issued-read count starts where the NIU's own
-                // read-response counter stands (tt-metal's
-                // `noc_local_state_init`), so a launch that follows one that
-                // read still compares like with like.
-                a.word(rv::lw(
-                    reg::S5,
-                    reg::T5,
-                    tt_isa::arch::blackhole::noc::niu::RD_RESP_RECEIVED as i32,
-                ));
-            }
+            // `s5` starts where this NIU's own completion counter stands: for
+            // the reader `RD_RESP_RECEIVED` (tt-metal's
+            // `noc_reads_num_issued`), for the writer `WR_ACK_RECEIVED`
+            // (`noc_nonposted_writes_acked`), both seeded by
+            // `noc_local_state_init`.
+            let seeded = if outbound {
+                tt_isa::arch::blackhole::noc::niu::WR_ACK_RECEIVED
+            } else {
+                tt_isa::arch::blackhole::noc::niu::RD_RESP_RECEIVED
+            };
+            a.word(rv::lw(reg::S5, reg::T5, seeded as i32));
         }
         a.word(rv::lw(reg::A6, reg::A0, crate::mover::ARG_IFACE as i32 * 4));
         Ok(())
@@ -533,6 +536,42 @@ fn encode_mover(
                 out.rv(rv::lw(reg::T4, reg::T5, received));
                 let here = out.len();
                 out.rv(rv::bne(reg::T4, issued, ((top as i32) - (here as i32)) * 4));
+            }
+            // The writer's barrier: the ack count first (tt-metal's
+            // `ncrisc_noc_nonposted_writes_flushed`), then this NIU's per-ID
+            // level (the counter `firmware/src/lib.rs::drain` uses for the same
+            // NC writes). A level is zero before its issue as well as after its
+            // ack, so it is only trusted after it has been seen non-zero. Either
+            // closing releases the page; `SKAM_NO_FENCE` omits the `CMD_CTRL`
+            // read-back.
+            MirOp::NiuWritesFlushed {
+                acked,
+                issued,
+                outstanding,
+            } => {
+                if fence {
+                    out.rv(rv::lw(
+                        reg::T4,
+                        reg::T5,
+                        tt_isa::arch::blackhole::noc::niu::initiator::CMD_CTRL as i32,
+                    ));
+                }
+                let top = out.len();
+                out.rv(rv::lw(reg::T4, reg::T5, acked));
+                out.rv(rv::bne(reg::T4, issued, 8));
+                let skip = out.len();
+                out.rv(rv::jal(reg::ZERO, 0));
+                out.rv(rv::lw(reg::T4, reg::T5, outstanding));
+                out.rv(rv::andi(reg::T4, reg::T4, 0xFF));
+                let seen = out.len();
+                out.rv(rv::beq(reg::T4, reg::ZERO, ((top as i32) - (seen as i32)) * 4));
+                let wait = out.len();
+                out.rv(rv::lw(reg::T4, reg::T5, outstanding));
+                out.rv(rv::andi(reg::T4, reg::T4, 0xFF));
+                let here = out.len();
+                out.rv(rv::bne(reg::T4, reg::ZERO, ((wait as i32) - (here as i32)) * 4));
+                let done = out.len();
+                out.patch(skip, rv::jal(reg::ZERO, ((done as i32) - (skip as i32)) * 4));
             }
             MirOp::Increment { reg } => out.rv(rv::addi(reg, reg, 1)),
             // A Quasar mover's NoC: the command buffer is written through RoCC

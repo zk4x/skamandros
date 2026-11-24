@@ -9267,10 +9267,11 @@ fn emit_request(
     }
     pool.give(lo);
     pool.give(hi);
-    if inbound {
-        // tt-metal's `noc_reads_num_issued[noc] += 1` next to the issue.
-        ops.push(MirOp::Increment { reg: reg::S5 });
-    }
+    // tt-metal's `noc_reads_num_issued[noc] += 1` for a read and
+    // `noc_nonposted_writes_acked[noc] += 1` for a write: the software count is
+    // advanced at issue, so the barrier's target is ahead of the NIU counter
+    // until the response or acknowledgement arrives.
+    ops.push(MirOp::Increment { reg: reg::S5 });
     let ctrl = if inbound { CMD_RD } else { CMD_WR } | RESP_MARKED | STATIC_VC_1;
     let words = [
         (
@@ -9474,13 +9475,18 @@ fn drain_niu(m: &mut MachineKernel, core: Core) {
         // (`reader_bmm_tile_layout_in0_sender_padding_metal2.cpp:352`).
         Core::Reader => niu_drain(),
         // The writer's pages are released only once its DRAM writes have been
-        // acknowledged, which is the write-completion counter: tt-metal's
-        // `noc_async_write_barrier`. The poll reads `NOC_CMD_CTRL` back first
-        // (`encode`: `Counters.md:42-43`), or it can see the counter's stale
-        // zero and free the page while the NIU is still reading its L1 source.
-        Core::Writer => MirOp::NiuPoll {
-            reg: reg::T4,
-            field: tt_isa::arch::blackhole::noc::niu::reqs_outstanding(crate::mover::TXN) as i32,
+        // acknowledged. The NIU reports that in `WR_ACK_RECEIVED` (tt-metal's
+        // `noc_nonposted_writes_acked`, seeded at start and advanced at every
+        // issue) and in the per-ID completion level the firmware's own
+        // `drain` waits on. The barrier completes on either; the level is
+        // trusted only after being seen non-zero, because zero is also its
+        // pre-issue value.
+        Core::Writer => MirOp::NiuWritesFlushed {
+            acked: tt_isa::arch::blackhole::noc::niu::WR_ACK_RECEIVED as i32,
+            issued: reg::S5,
+            outstanding: tt_isa::arch::blackhole::noc::niu::reqs_outstanding(
+                crate::mover::TXN,
+            ) as i32,
         },
         Core::Unpack | Core::Math | Core::Pack => {
             unreachable!("the cb hand-offs belong to the two movers")

@@ -813,8 +813,12 @@ impl Pending {
                             tile.x(),
                             tile.y(),
                         );
+                        debug_niu(device, "before");
                     }
                     device.await_done(mb, at, generation)?;
+                    if debug_enabled() {
+                        debug_niu(device, "after");
+                    }
                 }
             }
             if debug_enabled() {
@@ -822,6 +826,29 @@ impl Pending {
             }
         }
         Ok(())
+    }
+}
+
+/// Print the mover NIU's completion counters under `SKAM_DEBUG`, before and
+/// after a launch. `WR_ACK_RECEIVED` is the writer's barrier source; the per-ID
+/// levels say whether the issue was counted. A successful launch prints a
+/// before/after pair, which is the measurement of what the ack counter does for
+/// this write class; a stuck one is dumped by the timeout instead.
+fn debug_niu(device: &mut Device, when: &str) {
+    use tt_isa::arch::blackhole::noc::niu;
+    let reqs = niu::reqs_outstanding(crate::mover::TXN);
+    let outgoing = 0x0200 + (32 + crate::mover::TXN.index() as u64) * 4;
+    for (name, base) in [("Noc0", niu::NOC0_BASE), ("Noc1", niu::NOC1_BASE)] {
+        let acked = device.read32(base + niu::WR_ACK_RECEIVED).unwrap_or(0xdead_beef);
+        let rd = device.read32(base + niu::RD_RESP_RECEIVED).unwrap_or(0xdead_beef);
+        let out = device.read32(base + reqs).unwrap_or(0xdead_beef);
+        let going = device.read32(base + outgoing).unwrap_or(0xdead_beef);
+        eprintln!(
+            "[launch] niu {when}: {name} wr_ack {acked} rd_resp {rd} reqs_outstanding({}) {} outgoing {}",
+            crate::mover::TXN.index(),
+            out & 0xFF,
+            going & 0xFF,
+        );
     }
 }
 

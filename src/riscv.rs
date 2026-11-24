@@ -215,6 +215,17 @@ pub fn bne(rs1: u8, rs2: u8, imm: i32) -> u32 {
     b_type(imm, rs2, rs1, 1, 0x63)
 }
 
+/// `beq rs1, rs2, off`: branch-if-equal, the level's "nothing outstanding"
+/// edge.
+pub fn beq(rs1: u8, rs2: u8, imm: i32) -> u32 {
+    b_type(imm, rs2, rs1, 0, 0x63)
+}
+
+/// `andi rd, rs1, imm`: the low-byte mask of a mover's 8-bit NIU level.
+pub fn andi(rd: u8, rs1: u8, imm: i32) -> u32 {
+    i_type(imm, rs1, 7, rd, 0x13)
+}
+
 /// `slt rd, rs1, rs2`: 1 when `rs1 < rs2` as signed two's complement, else 0.
 /// This is the scalar comparison: a `bool` scalar is `1`/`0` in a GPR, so the
 /// result needs no widening.

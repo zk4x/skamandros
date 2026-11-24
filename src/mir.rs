@@ -679,7 +679,23 @@ pub enum MirOp {
     /// it at the program's start (`noc_local_state_init`), so neither the
     /// simulator's zero nor another launch's leftover can satisfy or block it.
     NiuReadsFlushed { received: i32, issued: u8 },
-    /// `ADDI reg, reg, 1`: tt-metal's `noc_reads_num_issued[noc] += 1`.
+    /// The mover's write barrier. It completes on either of the two counters
+    /// the NIU offers for a response-marked write: the cumulative
+    /// `WR_ACK_RECEIVED` reaching the software count `issued` (tt-metal's
+    /// `noc_async_write_barrier`), or the per-ID completion level being seen
+    /// non-zero and then draining to zero (the level
+    /// `firmware/src/lib.rs::drain` waits on for the same NC writes). The first
+    /// is exact while the NIU advances it; the second is the counter this
+    /// silicon does acknowledge these writes in. Either one closing releases
+    /// the page; the level's zero before its issue is why it is seen non-zero
+    /// first.
+    NiuWritesFlushed {
+        acked: i32,
+        issued: u8,
+        outstanding: i32,
+    },
+    /// `ADDI reg, reg, 1`: tt-metal's `noc_reads_num_issued[noc] += 1` /
+    /// `noc_nonposted_writes_acked[noc] += 1`.
     Increment { reg: u8 },
     /// `tt.rocc.cmdbuf_wr_reg`: write `value` into command-buffer `buffer`'s
     /// register `register` (`tt_rocc_accel_reg.h` indices, the low six bits of
@@ -1391,6 +1407,17 @@ fn write_op(f: &mut dyn fmt::Write, op: &MirOp) -> fmt::Result {
         MirOp::NiuReadsFlushed { received, issued } => {
             write!(f, "readsflushed {received:#x}({}) == {}", rx(crate::riscv::reg::T5), rx(issued))
         }
+        MirOp::NiuWritesFlushed {
+            acked,
+            issued,
+            outstanding,
+        } => write!(
+            f,
+            "writesflushed {acked:#x}({}) == {} | {outstanding:#x}({}) level",
+            rx(crate::riscv::reg::T5),
+            rx(issued),
+            rx(crate::riscv::reg::T5),
+        ),
         MirOp::Increment { reg } => write!(f, "increment {}", rx(reg)),
         MirOp::NiuPoll { reg, field } => {
             write!(
