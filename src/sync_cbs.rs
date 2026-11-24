@@ -2262,4 +2262,41 @@ endloop
         "five pages do not fit a four-page cb"
     );
 }
+
+/// A block access moves its `m*n` pages of a 32x32 page: a `store 128,64` is
+/// eight pages, and the `load 128,64` that takes it back is eight too. Four
+/// stores and four loads through one ring are 32 pages on both sides; the
+/// prefill body's chunk partials (`cb 19 imbalance 24 pages` on the library
+/// before this rule) are exactly this shape.
+#[test]
+fn a_block_store_and_load_move_the_same_pages() {
+    let text = "\
+grid 1,1
+%in = param bf16 8192
+%out = param bf16 8192
+%bp = buffer bf16 32,256
+%bo = buffer bf16 32,256
+%acc = acc f32 128,64
+%zero = const f32 0
+store 128,64 %acc = %zero
+store 128,64 %bp [0] = %acc
+store 128,64 %bp [0] = %acc
+store 128,64 %bp [0] = %acc
+store 128,64 %bp [0] = %acc
+load 128,64 %acc = %bp [0]
+load 128,64 %acc = %bp [0]
+load 128,64 %acc = %bp [0]
+load 128,64 %acc = %bp [0]
+store 128,64 %bo [0] = %acc
+copy 32,32 %out [0] = %bo [0]
+copy 32,32 %out [1] = %bo [1]
+copy 32,32 %out [2] = %bo [2]
+copy 32,32 %out [3] = %bo [3]
+copy 32,32 %out [4] = %bo [4]
+copy 32,32 %out [5] = %bo [5]
+copy 32,32 %out [6] = %bo [6]
+copy 32,32 %out [7] = %bo [7]
+";
+    assert_eq!(balance(text), Ok(()), "an 8-page block access on both sides");
+}
 }
