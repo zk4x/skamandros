@@ -652,6 +652,28 @@ pub enum MirOp {
     /// `SEMWAIT` C1: hold this thread's blocks until `sem`'s value is below
     /// its maximum.
     SemWaitFree { sem: u8 },
+    /// `CoprocessorDoneCheck`: `store_blocking(&pc_buf_base[1], 0)` — a store
+    /// to `PC_BUF_BASE + 4`, a load of the same word and an instruction that
+    /// consumes the load, which holds this RISC until the Tensix coprocessor
+    /// has finished every instruction this thread pushed
+    /// (`BabyRISCV/ManualTTSync.md`, "`CoprocessorDoneCheck`";
+    /// `ckernel.h::tensix_sync`). A RISC store cannot be ordered after the
+    /// engine any other way: `STALLWAIT` holds back later Tensix instructions,
+    /// not a RISC store (`cpack_common.h:615-618`).
+    TensixSync,
+    /// The producer's post on an L1-semaphore edge: store 1 to the word at
+    /// `at`. It follows a [`MirOp::TensixSync`], so the data it announces has
+    /// finished in the engine.
+    L1Post { at: u32 },
+    /// The producer's back-pressure on an L1-semaphore edge: `fence`, `lw`, and
+    /// branch back while the word at `at` is not zero. The fence is the L0
+    /// invalidation every L1 poll needs (`MemoryOrdering.md:57-60`,
+    /// `dataflow_api.h:2114-2125`).
+    L1WaitFree { at: u32 },
+    /// The consumer's take on an L1-semaphore edge: `fence`, `lw`, branch back
+    /// while the word at `at` is zero, then store zero. The take happens before
+    /// the consumer's next access, exactly where `SEMWAIT`+`SEMGET` sat.
+    L1Wait { at: u32 },
     /// The next `len` ops form one row body run `count` times.
     Repeat { len: u16, count: u16 },
     /// Start of a loop: the ops up to the matching [`MirOp::EndLoop`] run
@@ -896,6 +918,18 @@ pub struct MachineKernel {
     pub dst_is_16_bit: bool,
     /// The semaphore table, in index order: `(index, initial value)`.
     pub sems: Vec<(u8, u8)>,
+    /// Byte address of the L1-semaphore carrier's words, placed by
+    /// [`MachineKernel::plan_cbs`] at the end of the cb arena. Zero when the
+    /// arena was planned before a carrier was needed.
+    pub l1_sem_base: u32,
+    /// How many carrier words [`crate::optimize::reg_sync`] handed to the
+    /// carrier. The setup program seeds this many words at every launch.
+    pub l1_sem_count: u8,
+    /// The initial value of each carrier word, in index order. A word starts at
+    /// one when its edge's first take precedes its first post (the take
+    /// releases the epoch before the body's first write); every other word
+    /// starts free at zero.
+    pub l1_sem_init: Vec<u8>,
     /// The multicast sites, in the order the lowering assigned them. Their
     /// addresses are placed by [`MachineKernel::plan_cbs`].
     pub mcast: Vec<McastSite>,
@@ -1403,6 +1437,10 @@ fn write_op(f: &mut dyn fmt::Write, op: &MirOp) -> fmt::Result {
         MirOp::SemWaitNoGet { sem, before } => write!(f, "semwaitn {sem} before {before}"),
         MirOp::SemGet { sem } => write!(f, "semget {sem}"),
         MirOp::SemWaitFree { sem } => write!(f, "semwaitfree {sem}"),
+        MirOp::TensixSync => write!(f, "tensixsync"),
+        MirOp::L1Post { at } => write!(f, "l1post {at:#x}"),
+        MirOp::L1WaitFree { at } => write!(f, "l1waitfree {at:#x}"),
+        MirOp::L1Wait { at } => write!(f, "l1wait {at:#x}"),
         MirOp::Repeat { len, count } => write!(f, "repeat {count} x {len}"),
         MirOp::Loop { count } => write!(f, "loop {count}"),
         MirOp::LoopReg { reg } => write!(f, "loop {}", rx(reg)),

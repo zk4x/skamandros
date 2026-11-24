@@ -473,31 +473,71 @@ pub fn reg_sync(m: &mut MachineKernel) -> Result<(), ttStatus> {
             free.push(candidate);
         }
     }
-    if edges.len() > free.len() {
-        for (i, e) in edges.iter().enumerate() {
-            eprintln!("SKAM_EDGES_OVER sem{i} = {e:?}");
-        }
-        for (edge, post, take) in &seams {
-            eprintln!("SKAM_EDGES_OVER seam {edge:?} post@{post} take@{take}");
-            if let Some(op) = ops.get(*post) {
-                eprintln!("  post op {op:?}");
+    // The edges the Sync Unit cannot hold are carried by the L1-word handshake.
+    // A carrier word is a one-token flag (`L1Post` sets, `L1Wait` takes,
+    // `L1WaitFree` waits for the take), so an edge may only be carried when it
+    // is one Seam: a single post and a single take per body iteration. A Wrap
+    // starts with one token per hand-off the body performs and a data edge's
+    // takes batch, both of which need the Sync Unit's counted value. The mask
+    // edge (`Math -> Unpack Seam`) is one such Seam; the selection prefers the
+    // edges with the fewest hand-offs so the cheapest edge is the one moved.
+    let excess = edges.len().saturating_sub(free.len());
+    let mut carrier_edges: Vec<Edge> = Vec::new();
+    if excess > 0 {
+        let mut candidates: Vec<(usize, Edge)> = edges
+            .iter()
+            .enumerate()
+            .filter(|(_, edge)| {
+                edge.kind == EdgeKind::Seam
+                    && seams.iter().filter(|(e, _, _)| e == *edge).count() == 1
+                    && !data.iter().any(|(e, _, _, _)| e == *edge)
+            })
+            .map(|(i, edge)| (i, *edge))
+            .collect();
+        candidates.sort_unstable();
+        if candidates.len() < excess {
+            for (i, e) in edges.iter().enumerate() {
+                eprintln!("SKAM_EDGES_OVER sem{i} = {e:?}");
             }
-            if let Some(op) = ops.get(*take) {
-                eprintln!("  take op {op:?}");
+            for (edge, post, take) in &seams {
+                eprintln!("SKAM_EDGES_OVER seam {edge:?} post@{post} take@{take}");
             }
+            for (edge, post, take, epoch) in &data {
+                eprintln!("SKAM_EDGES_OVER data {edge:?} post@{post} take@{take} epoch@{epoch}");
+            }
+            return Err(crate::status::internal_bug(format_args!(
+                "reg_sync: {excess} edge(s) over the Sync Unit's {} could not be carried: the L1 carrier holds one Seam with one post and one take, and only {} such edge(s) exist",
+                free.len(),
+                candidates.len()
+            )));
         }
-        for (edge, post, take, epoch) in &data {
-            eprintln!("SKAM_EDGES_OVER data {edge:?} post@{post} take@{take} epoch@{epoch}");
+        carrier_edges.extend(candidates.into_iter().take(excess).map(|(_, edge)| edge));
+        let cap = crate::lower::L1_SEMS.saturating_sub(crate::lower::L1_SEMS_RESERVED);
+        if carrier_edges.len() > usize::from(cap) {
+            return Err(crate::status::internal_bug(format_args!(
+                "reg_sync: {} edges over the Sync Unit's {} need more than the {cap} L1 semaphores after the reserve",
+                edges.len(),
+                free.len()
+            )));
         }
-        return Err(crate::status::internal_bug(format_args!(
-            "reg_sync: {} role hand-off edges need more than the {} semaphores of the Sync Unit that the IR locks leave",
-            edges.len(),
-            free.len()
-        )));
+        if m.l1_sem_base == 0 {
+            return Err(crate::status::internal_bug(
+                "reg_sync: an edge needs the L1 carrier, but the arena never placed its words",
+            ));
+        }
     }
+    let sync_edges: Vec<Edge> = edges
+        .iter()
+        .copied()
+        .filter(|edge| !carrier_edges.contains(edge))
+        .collect();
+    let l1_at = |index: u8| m.l1_sem_base + u32::from(index) * 4;
     if std::env::var("SKAM_EDGES").is_ok() {
-        for (i, e) in edges.iter().enumerate() {
+        for (i, e) in sync_edges.iter().enumerate() {
             eprintln!("SKAM_EDGES sem{} = {e:?}", free[i]);
+        }
+        for (i, e) in carrier_edges.iter().enumerate() {
+            eprintln!("SKAM_EDGES l1{i} at {:#x} = {e:?}", l1_at(i as u8));
         }
         for (edge, post, take) in &seams {
             eprintln!("SKAM_EDGES seam {edge:?} post@{post} take@{take}");
@@ -507,11 +547,48 @@ pub fn reg_sync(m: &mut MachineKernel) -> Result<(), ttStatus> {
         }
     }
     let sem = |edge: Edge| -> Result<u8, ttStatus> {
-        match edges.iter().position(|e| *e == edge) {
+        match sync_edges.iter().position(|e| *e == edge) {
             Some(index) => Ok(free[index]),
             None => Err(crate::status::internal_bug(
                 "reg_sync: a seam's edge is not in the edge set",
             )),
+        }
+    };
+    let carrier = |edge: Edge| -> Option<u8> {
+        carrier_edges
+            .iter()
+            .position(|e| *e == edge)
+            .map(|i| i as u8)
+    };
+    // The machine-IR ops one post of `edge` runs, in program order. The guard
+    // comes first so the post cannot fill a word the consumer has not taken;
+    // the Sync Unit's version is `SemWaitFree` then `SemPost`.
+    let post_ops = |edge: Edge| -> Result<Vec<MirOp>, ttStatus> {
+        match carrier(edge) {
+            Some(index) => {
+                let at = l1_at(index);
+                Ok(vec![
+                    MirOp::L1WaitFree { at },
+                    MirOp::TensixSync,
+                    MirOp::L1Post { at },
+                ])
+            }
+            None => Ok(vec![
+                MirOp::SemWaitFree { sem: sem(edge)? },
+                MirOp::SemPost { sem: sem(edge)? },
+            ]),
+        }
+    };
+    // One take. The Sync Unit's `SemWait` is a wait and a `SEMGET`; the carrier
+    // poll is a wait and a clear. Both sit where `SemWait` sat, before the
+    // consumer's next access.
+    let take_op = |edge: Edge| -> Result<MirOp, ttStatus> {
+        match carrier(edge) {
+            Some(index) => Ok(MirOp::L1Wait { at: l1_at(index) }),
+            None => Ok(MirOp::SemWait {
+                sem: sem(edge)?,
+                before: 0,
+            }),
         }
     };
     // A counting hand-off pairs posts with takes in the producer's order, but a
@@ -580,16 +657,7 @@ pub fn reg_sync(m: &mut MachineKernel) -> Result<(), ttStatus> {
             }
         };
         for _ in *seen..need {
-            inserts.push((
-                take_at(*take),
-                (
-                    edge.consumer,
-                    MirOp::SemWait {
-                        sem: sem(*edge)?,
-                        before: 0,
-                    },
-                ),
-            ));
+            inserts.push((take_at(*take), (edge.consumer, take_op(*edge)?)));
         }
         *seen = (*seen).max(need);
     }
@@ -645,16 +713,7 @@ pub fn reg_sync(m: &mut MachineKernel) -> Result<(), ttStatus> {
             }
         };
         for _ in *seen..need {
-            inserts.push((
-                take_at(take),
-                (
-                    edge.consumer,
-                    MirOp::SemWait {
-                        sem: sem(edge)?,
-                        before: 0,
-                    },
-                ),
-            ));
+            inserts.push((take_at(take), (edge.consumer, take_op(edge)?)));
         }
         *seen = (*seen).max(need);
     }
@@ -663,8 +722,9 @@ pub fn reg_sync(m: &mut MachineKernel) -> Result<(), ttStatus> {
         // front of what is already there: the post goes in first, so the guard
         // ends up before it.
         let at = post_at(at);
-        inserts.push((at, (edge.producer, MirOp::SemPost { sem: sem(edge)? })));
-        inserts.push((at, (edge.producer, MirOp::SemWaitFree { sem: sem(edge)? })));
+        for op in post_ops(edge)?.into_iter().rev() {
+            inserts.push((at, (edge.producer, op)));
+        }
     }
     // Each data post is one token, guarded like every other post.
     //
@@ -686,8 +746,9 @@ pub fn reg_sync(m: &mut MachineKernel) -> Result<(), ttStatus> {
             continue;
         }
         posted.push((*edge, scope(*post), at));
-        inserts.push((at, (edge.producer, MirOp::SemPost { sem: sem(*edge)? })));
-        inserts.push((at, (edge.producer, MirOp::SemWaitFree { sem: sem(*edge)? })));
+        for op in post_ops(*edge)?.into_iter().rev() {
+            inserts.push((at, (edge.producer, op)));
+        }
     }
     // Apply from the back, so the earlier positions stay valid.
     inserts.sort_by(|a, b| b.0.cmp(&a.0));
@@ -697,7 +758,7 @@ pub fn reg_sync(m: &mut MachineKernel) -> Result<(), ttStatus> {
     // `Semset` is not an instruction: `encode::setup` folds the table below into
     // the run's semaphore inits, before any role is released.
     let mut inits: Vec<(Core, MirOp)> = Vec::new();
-    for (index, edge) in edges.iter().enumerate() {
+    for (index, edge) in sync_edges.iter().enumerate() {
         // One token per hand-off the *whole* program performs before it posts:
         // every nested body that paces on this edge contributes its own, and a
         // single iteration takes all of them before the first post. Taking the
@@ -732,6 +793,34 @@ pub fn reg_sync(m: &mut MachineKernel) -> Result<(), ttStatus> {
         .filter_map(|(_, op)| match *op {
             MirOp::Semset { sem, value } => Some((sem, value)),
             _ => None,
+        })
+        .collect();
+    m.l1_sem_count = u8::try_from(carrier_edges.len()).map_err(|_| {
+        crate::status::internal_bug("reg_sync: more L1-semaphore edges than a u8 can name")
+    })?;
+    // A carried edge's first take releases the epoch before the body's first
+    // write, so the word must start with one token; otherwise the first take
+    // would wait for a post that is itself gated on the write it is about to
+    // perform. The mask edge (`Math -> Unpack`) is that shape: the unpacker's
+    // take sits before the block's mask write, and the math's post after its
+    // read of the previous mask.
+    m.l1_sem_init = carrier_edges
+        .iter()
+        .map(|edge| {
+            let first_post = seams
+                .iter()
+                .filter(|(e, _, _)| e == edge)
+                .map(|(_, post, _)| post_at(*post))
+                .min();
+            let first_take = seams
+                .iter()
+                .filter(|(e, _, _)| e == edge)
+                .map(|(_, _, take)| take_at(*take))
+                .min();
+            u8::from(matches!(
+                (first_take, first_post),
+                (Some(take), Some(post)) if take < post
+            ))
         })
         .collect();
     m.ops = inits.into_iter().chain(ops).collect();
@@ -875,6 +964,16 @@ pub fn verify(m: &MachineKernel) -> Result<(), ttStatus> {
     // The semaphore table: every index a stream names must be initialised, and
     // every init names a semaphore the Sync Unit has.
     let sems = m.sems.clone();
+    if m.l1_sem_init.len() != usize::from(m.l1_sem_count)
+        || m.l1_sem_init.iter().any(|value| *value > 1)
+    {
+        eprintln!(
+            "libskamandros: {} L1-semaphore seed value(s) for {} word(s)",
+            m.l1_sem_init.len(),
+            m.l1_sem_count
+        );
+        return Err(ttStatus::TT_ERROR_SEMAPHORE);
+    }
     for (i, (sem, value)) in sems.iter().enumerate() {
         if tt_isa::arch::blackhole::sync::Semaphore::new(*sem).is_none()
             || *value > tt_isa::arch::blackhole::sync::MAX_VALUE
@@ -961,6 +1060,21 @@ pub fn verify(m: &MachineKernel) -> Result<(), ttStatus> {
                         "verify: a semaphore init is not an instruction and has no role stream",
                     ));
                 }
+                MirOp::L1Post { at } | MirOp::L1WaitFree { at } | MirOp::L1Wait { at } => {
+                    let slot = at.checked_sub(m.l1_sem_base).filter(|off| {
+                        m.l1_sem_base != 0
+                            && off % 4 == 0
+                            && off / 4 < u32::from(m.l1_sem_count)
+                    });
+                    if slot.is_none() {
+                        eprintln!(
+                            "libskamandros: {name} {at}: L1 semaphore {at:#x} is outside the {} word(s) at {:#x}",
+                            m.l1_sem_count, m.l1_sem_base
+                        );
+                        return Err(ttStatus::TT_ERROR_SEMAPHORE);
+                    }
+                }
+                MirOp::TensixSync => {}
                 MirOp::Repeat { len, count } => {
                     if len == 0 || count == 0 {
                         eprintln!("libskamandros: {name} {at}: repeat len {len}, count {count}");

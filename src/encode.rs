@@ -38,6 +38,10 @@ use tt_isa::isa::quasar::encode as qencode;
 
 /// The GPR the configuration program stages each word through.
 pub const SCRATCH_GPR: u32 = 8;
+/// `fence iorw, iorw`: the L0-data-cache invalidation every L1 poll needs
+/// (`MemoryOrdering.md`, "L0 data cache"; tt-metal spells it
+/// `invalidate_l1_cache`, `tt-1xx/cache.h:12-15`).
+const FENCE: u32 = 0x0ff0_000f;
 /// Bytes in one row of FP32 `Dst`: the packer's input `Ystride` per row.
 pub const DST_ROW_BYTES: u32 = 16 * 4;
 /// The `AddrMod` entry that steps the packer's input Y by four rows.
@@ -301,6 +305,48 @@ fn encode_int(
         MirOp::Li { reg, value } => out.li(reg, value),
         MirOp::LoadArg { reg, arg } => out.rv(rv::lw(reg, reg::A0, arg)),
         MirOp::Lw { reg, base, at } => out.rv(rv::lw(reg, base, at)),
+        MirOp::L1Post { at } => {
+            // The address is a compile-time L1 word (`plan_cbs`), so no
+            // register has to carry it across the program: load it here, set
+            // the flag. The `TensixSync` immediately before this op is what
+            // orders the engine work the flag announces.
+            out.li(reg::T0, at);
+            out.li(reg::T1, 1);
+            out.rv(rv::sw(reg::T1, reg::T0, 0));
+        }
+        MirOp::L1WaitFree { at } => {
+            // Wait until the consumer has taken the flag. Every poll flushes
+            // the L0 data cache (`invalidate_l1_cache` is `fence` on
+            // Blackhole): the word is written by another thread.
+            out.li(reg::T0, at);
+            let top = out.len();
+            out.rv(FENCE);
+            out.rv(rv::lw(reg::T1, reg::T0, 0));
+            let here = out.len();
+            out.rv(rv::bne(
+                reg::T1,
+                reg::ZERO,
+                ((top as i32) - (here as i32)) * 4,
+            ));
+        }
+        MirOp::L1Wait { at } => {
+            // Wait for the producer's post, then take it (clear the flag),
+            // exactly where `SEMWAIT`+`SEMGET` sat: before the consumer's next
+            // access.
+            out.li(reg::T0, at);
+            let top = out.len();
+            out.rv(FENCE);
+            out.rv(rv::lw(reg::T1, reg::T0, 0));
+            out.rv(rv::sltiu(reg::T1, reg::T1, 1));
+            let here = out.len();
+            out.rv(rv::bne(
+                reg::T1,
+                reg::ZERO,
+                ((top as i32) - (here as i32)) * 4,
+            ));
+            out.li(reg::T1, 0);
+            out.rv(rv::sw(reg::T1, reg::T0, 0));
+        }
         MirOp::LoadCoord { reg, axis } => {
             out.li(reg, core_info + u32::from(axis) * 4);
             out.rv(rv::lw(reg, reg, 0));
@@ -676,7 +722,11 @@ fn encode_mover(
 /// another role has already posted. The table is the machine IR's `Semset` ops,
 /// which `reg_sync` derives with the seams: an edge that paces a loop starts with
 /// one token per hand-off the body performs, every other edge at zero.
-pub fn setup(sems: &[(u8, u8)]) -> Result<Vec<u32>, ttStatus> {
+pub fn setup(
+    sems: &[(u8, u8)],
+    l1_sem_base: u32,
+    l1_sem_init: &[u8],
+) -> Result<Vec<u32>, ttStatus> {
     let mut out: Vec<u32> = semaphore_init(sems)?
         .into_iter()
         .map(|i| {
@@ -686,10 +736,47 @@ pub fn setup(sems: &[(u8, u8)]) -> Result<Vec<u32>, ttStatus> {
             })
         })
         .collect::<Result<_, _>>()?;
+    // The L1 carrier's words are a run's own state, not a semaphore the Sync
+    // Unit resets: seed them here, on the one hart that runs before the roles
+    // are released, so the next launch starts from the same values this one
+    // did.
+    if !l1_sem_init.is_empty() {
+        let mut a = Asm::default();
+        for (i, value) in l1_sem_init.iter().enumerate() {
+            a.li(reg::T0, l1_sem_base + 4 * u32::try_from(i).unwrap_or(0));
+            a.li(reg::T1, u32::from(*value));
+            a.word(rv::sw(reg::T1, reg::T0, 0));
+        }
+        out.extend(a.finish().map_err(|_| ttStatus::TT_ERROR_ENCODE)?);
+    }
     // A program is RISC-V code ending in `ret` (NOTES, "Role programs are
     // RISC-V code"); the setup run is called by T0's executor like any other.
     out.push(crate::riscv::ret());
     Ok(out)
+}
+
+/// `CoprocessorDoneCheck`: the RISC-side `tensix_sync`
+/// (`ckernel.h:224-227`). A store to `PC_BUF_BASE + 4` (its value is
+/// discarded), a load of the same word, and an ALU op that consumes the load.
+/// The load's result is unspecified; the wait is the point: it holds this RISC
+/// until the Tensix coprocessor has finished every instruction this thread
+/// pushed (`BabyRISCV/ManualTTSync.md`, "`CoprocessorDoneCheck`"). A RISC store
+/// cannot be ordered after the engine by a `STALLWAIT`, which only keeps later
+/// Tensix instructions out (`cpack_common.h:615-618`).
+fn encode_tensix_sync(out: &mut Stream) -> Result<(), ttStatus> {
+    let done = match <Blackhole as Arch>::SPECIALS {
+        tt_isa::arch::Specials::Blackhole(s) => s.coprocessor_done_check,
+        tt_isa::arch::Specials::Quasar => {
+            return Err(crate::status::internal_bug(
+                "encode: a Tensix sync reached a Quasar machine kernel",
+            ));
+        }
+    };
+    out.li(reg::T0, done as u32);
+    out.rv(rv::sw(reg::ZERO, reg::T0, 0));
+    out.rv(rv::lw(reg::T1, reg::T0, 0));
+    out.rv(rv::andi(reg::T1, reg::T1, 0));
+    Ok(())
 }
 
 /// `SEMINIT` each semaphore in the machine IR's table. The `Max` is the Sync
@@ -1122,6 +1209,7 @@ fn encode_unpack(
             MirOp::SemWaitFree { sem } => {
                 out.push(sync::wait_below_max(semaphore(sem)?, Before::EVERYTHING));
             }
+            MirOp::TensixSync => encode_tensix_sync(out)?,
             other => {
                 let _ = other;
                 let status = ttStatus::TT_ERROR_UNPACK_OP;
@@ -2335,6 +2423,7 @@ fn encode_math_op(op: &MirOp, row_delta: u32, out: &mut Stream) -> Result<(), tt
         MirOp::SemWaitFree { sem } => {
             out.push(sync::wait_below_max(semaphore(sem)?, Before::EVERYTHING));
         }
+        MirOp::TensixSync => encode_tensix_sync(out)?,
         MirOp::SemPost { sem } => {
             // Both the SFPU and the Matrix Unit (the FPU's `ELW`s and the
             // matmul/pool ops) write `Dst`, so both pipelines drain before the
@@ -2414,6 +2503,7 @@ fn encode_pack(
             MirOp::SemWaitFree { sem } => {
                 out.push(sync::wait_below_max(semaphore(sem)?, Before::EVERYTHING));
             }
+            MirOp::TensixSync => encode_tensix_sync(out)?,
             MirOp::CbReserve { cb, n } => {
                 out.asm(|a| {
                     rv::cb::reserve_back(a, reg::A6, u32::from(cb), n, [reg::T0, reg::T1, reg::T2])

@@ -189,7 +189,7 @@ pub fn render(m: &MachineKernel, program_end: u32) -> Result<Module, ttStatus> {
         eprintln!("reader sim:  {:08x?}", words[0]);
         eprintln!("writer sim:  {:08x?}", words[4]);
     }
-    let setup = encode::setup(&m.sems)?;
+    let setup = encode::setup(&m.sems, m.l1_sem_base, &m.l1_sem_init)?;
     let mut cbs: Vec<CbInfo> = m.cbs.iter().map(|(_, info)| *info).collect();
     cbs.sort_by_key(|info| info.base);
     let iface = m
