@@ -1696,6 +1696,30 @@ fn check_cbs_balanced(k: &Kernel) -> Result<(), ttStatus> {
             };
             if !holds {
                 eprintln!("libskamandros: cb {cb} imbalance {left} pages monomial {monomial:?} depth {depth}");
+                // Deep diagnostic for the next rule: with SKAM_CB_DUMP=1 the
+                // refusal lists every hand-off of the cb with the monomial it
+                // counts in, so a miscount names its op instead of just a sum.
+                if std::env::var_os("SKAM_CB_DUMP").is_some() {
+                    let mut labels2: Vec<u32> = Vec::new();
+                    for (id, op) in k.ops() {
+                        match *op {
+                            Op::Loop { bound, .. } => labels2.push(bounds.key(k, bound).unwrap_or(9999)),
+                            Op::EndLoop => {
+                                labels2.pop();
+                            }
+                            Op::Push { cb: c, n } | Op::Pop { cb: c, n } if c == cb => {
+                                let mut m = labels2.clone();
+                                m.sort_unstable();
+                                let kind = if matches!(*op, Op::Push { .. }) { "push" } else { "pop " };
+                                eprintln!("sync_cbs:   {kind} {id} n={n} monomial={m:?}");
+                            }
+                            Op::Cb { .. } if id == cb => {
+                                eprintln!("sync_cbs:   decl {id} {op:?}");
+                            }
+                            _ => {}
+                        }
+                    }
+                }
                 return Err(ttStatus::TT_ERROR_CB_UNBALANCED);
             }
         }
