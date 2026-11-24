@@ -416,6 +416,287 @@ impl Kernel {
         }
         Ok(())
     }
+
+    /// A block's hand-off lives in the scope that publishes the block, not in
+    /// the loops below it: the `expand` that fans the reservation out sits at
+    /// the block's own scope while the pages are filled by the walk under it.
+    /// A run is the writes that fill one block, ending at its publish (the
+    /// `expand`, or the write that reaches the block's last page); the peeled
+    /// prologue and epilogue are runs of their own because each publishes its
+    /// own block.
+    fn build_runs(
+        &mut self,
+        consumers: &[Consumer],
+        producer_paths: &BTreeMap<OpId, Vec<Vec<Option<i32>>>>,
+        write_info: &BTreeMap<OpId, (OpId, Vec<OpId>, Option<u32>, bool)>,
+        end_of: &BTreeMap<OpId, OpId>,
+        position: &BTreeMap<OpId, usize>,
+        block: &mut BTreeMap<OpId, u32>,
+        runs: &mut BTreeMap<OpId, Vec<Run>>,
+        publish_paths: &mut BTreeMap<OpId, Vec<Vec<Option<i32>>>>,
+    ) -> Result<(), ttStatus> {
+        {
+            // A block whose producing loops all end before the reading loop is a
+            // fill: the pages are written once and read afterwards. It is the same
+            // produced block as an `expand`'s, resolved by scope: the block's scope
+            // is the loops the writer and the first reader share, the produced
+            // pages are the writes' access counts times their trip counts, and the
+            // block is published by one write run -- one Reserve before the first
+            // producing loop, one Push after the last.
+            //
+            // tt-metal stages a whole block this way: one
+            // `cb_reserve_back`/`cb_push_back` pair around the fill and one
+            // `cb_wait_front`/`cb_pop_front` pair on the consumer
+            // (`reader_bmm_tile_layout.cpp:76-113`, `bmm_large_block_zm.cpp:46-126`),
+            // with one pushing thread per cb (`cb_api.h:116-120`). The proof is
+            // program order plus capacity: every producing loop ends before the
+            // first reading loop starts, the pushes are no more than `len`, and the
+            // consumer's one pop releases exactly the pages it waited for.
+            let mut fill_runs: BTreeMap<OpId, Vec<Run>> = BTreeMap::new();
+            {
+                // The producer scopes the consumers take their pages from, per cb.
+                let mut decided: BTreeMap<OpId, (u32, OpId, OpId, Vec<OpId>)> = BTreeMap::new();
+                for consumer in consumers {
+                    let read_keys = consumer
+                        .stack
+                        .iter()
+                        .map(|loop_op| scope_key(self, *loop_op))
+                        .collect::<Result<Vec<Option<i32>>, ttStatus>>()?;
+                    let Some(paths) = producer_paths.get(&consumer.cb) else {
+                        continue;
+                    };
+                    // A write at the read's own scope or above it is the ancestor
+                    // form, not a fill: the block machinery below already orders
+                    // it.
+                    let ancestor = (0..=read_keys.len()).rev().find(|depth| {
+                        paths.iter().any(|path| {
+                            path.len() == *depth && path[..] == read_keys[..*depth]
+                        })
+                    });
+                    if ancestor.is_some() {
+                        continue;
+                    }
+                    let mut depth: Option<usize> = None;
+                    let mut pages = 0u32;
+                    let mut loops: BTreeSet<OpId> = BTreeSet::new();
+                    let mut not_a_fill: Option<&str> = None;
+                    for (at, (wcb, stack, _, _)) in write_info {
+                        if *wcb != consumer.cb {
+                            continue;
+                        }
+                        let mut common = 0usize;
+                        while common < stack.len()
+                            && common < consumer.stack.len()
+                            && stack[common] == consumer.stack[common]
+                        {
+                            common += 1;
+                        }
+                        if common >= stack.len() || common >= consumer.stack.len() {
+                            not_a_fill = Some("a write is not in a loop below the read's scope");
+                            continue;
+                        }
+                        match depth {
+                            Some(seen) if seen != common => {
+                                not_a_fill = Some("the cb's writes do not share one fill scope");
+                            }
+                            _ => depth = Some(common),
+                        }
+                        let producer_loop = stack[common];
+                        let Some(&publish) = end_of.get(&producer_loop) else {
+                            not_a_fill = Some("the producer loop has no end");
+                            continue;
+                        };
+                        let (Some(&after), Some(&before)) = (
+                            position.get(&publish),
+                            position.get(&consumer.stack[common]),
+                        ) else {
+                            return Err(ttStatus::TT_INTERNAL_BUG);
+                        };
+                        if after >= before {
+                            not_a_fill =
+                                Some("a producer loop does not end before the reading loop");
+                            continue;
+                        }
+                        let mut moved = access_pages(self, *at)?;
+                        for loop_op in &stack[common..] {
+                            match scope_key(self, *loop_op)? {
+                                Some(bound) if bound > 0 => {
+                                    moved = moved
+                                        .checked_mul(bound as u32)
+                                        .ok_or(ttStatus::TT_ERROR_PARAM_OFFSET_OVERFLOW)?;
+                                }
+                                _ => {
+                                    not_a_fill = Some("a fill loop's trip count does not fold");
+                                    moved = 0;
+                                    break;
+                                }
+                            }
+                        }
+                        pages = pages
+                            .checked_add(moved)
+                            .ok_or(ttStatus::TT_ERROR_PARAM_OFFSET_OVERFLOW)?;
+                        loops.insert(producer_loop);
+                    }
+                    let Some(common) = depth else {
+                        eprintln!(
+                            "libskamandros: cb {} ({:?}) is read at {} but no producing loop ends before it; a fill needs the writing loop to finish first (cb_api.h:116-120: one thread pushes a cb)",
+                            consumer.cb,
+                            self.names.get(&consumer.cb),
+                            consumer.at
+                        );
+                        return Err(ttStatus::TT_TODO_CB_READ_OUTSIDE_LOOP);
+                    };
+                    if let Some(reason) = not_a_fill {
+                        eprintln!(
+                            "libskamandros: cb {} ({:?}) is read at {} but is not a fill: {reason}",
+                            consumer.cb,
+                            self.names.get(&consumer.cb),
+                            consumer.at
+                        );
+                        return Err(ttStatus::TT_TODO_CB_READ_OUTSIDE_LOOP);
+                    }
+                    let len = match *self.at(consumer.cb) {
+                        Op::Cb { len, .. } => len,
+                        _ => 0,
+                    };
+                    if pages == 0 || pages > len {
+                        eprintln!(
+                            "libskamandros: cb {} ({:?}) is filled with {pages} pages into a cb of len {len}; a fill is written once and must fit",
+                            consumer.cb,
+                            self.names.get(&consumer.cb),
+                        );
+                        return Err(ttStatus::TT_ERROR_CB_UNBALANCED);
+                    }
+                    let first = *loops
+                        .iter()
+                        .min_by_key(|loop_op| position.get(loop_op).copied().unwrap_or(usize::MAX))
+                        .unwrap();
+                    let last = *loops
+                        .iter()
+                        .filter_map(|loop_op| end_of.get(loop_op))
+                        .max_by_key(|at| position.get(at).copied().unwrap_or(0))
+                        .unwrap();
+                    let scope = consumer.stack[..common].to_vec();
+                    match decided.get(&consumer.cb) {
+                        Some((n, f, l, s)) if *n == pages && *f == first && *l == last && *s == scope => {}
+                        Some(_) => {
+                            eprintln!(
+                                "libskamandros: cb {} is published in two different scopes",
+                                consumer.cb
+                            );
+                            return Err(ttStatus::TT_ERROR_CB_BLOCK);
+                        }
+                        None => {
+                            decided.insert(consumer.cb, (pages, first, last, scope));
+                        }
+                    }
+                }
+                for (cb, (pages, first, last, scope)) in decided {
+                    if let Op::Cb {
+                        dtype, page, len, ..
+                    } = *self.at(cb)
+                    {
+                        // One reservation holds every page, so the write pointer
+                        // does not advance between them and the page index must
+                        // place each page inside the reservation (`lower`: a stated
+                        // block whose page index is a loop value is scaled by the
+                        // page).
+                        self.ops[cb].op = Op::Cb {
+                            dtype,
+                            page,
+                            len,
+                            block: Some(pages),
+                        };
+                    }
+                    block.insert(cb, pages);
+                    let mut first_stack = scope.clone();
+                    first_stack.push(first);
+                    fill_runs.entry(cb).or_default().push(Run {
+                        first,
+                        publish: last,
+                        level: scope,
+                        first_stack,
+                    });
+                }
+            }
+            let mut by_cb: BTreeMap<OpId, Vec<OpId>> = BTreeMap::new();
+            for (at, (cb, _, _, _)) in write_info {
+                by_cb.entry(*cb).or_default().push(*at);
+            }
+            for (cb, list) in by_cb {
+                let Some(&pages) = block.get(&cb) else {
+                    continue;
+                };
+                // The fill's producing run is already resolved: its writes are
+                // published by one reserve/push over the whole producing loops.
+                if let Some(prepared) = fill_runs.remove(&cb) {
+                    runs.entry(cb).or_default().extend(prepared);
+                    continue;
+                }
+                let mut at = 0usize;
+                while at < list.len() {
+                    let first = list[at];
+                    let first_stack = write_info[&first].1.clone();
+                    let mut level = first_stack.clone();
+                    let mut extent = 0u32;
+                    let (publish, next) = {
+                        let mut next = at;
+                        loop {
+                            let id = list[next];
+                            let (_, stack, page, _) = &write_info[&id];
+                            if stack.len() < level.len() {
+                                level = stack.clone();
+                            }
+                            let moved = access_pages(self, id)?;
+                            if let Some(page) = page {
+                                extent = extent.max(page.saturating_add(moved));
+                            }
+                            if matches!(*self.at(id), Op::Expand { .. }) {
+                                break (id, next + 1);
+                            }
+                            // A copy that reaches the block's last page still
+                            // leaves the publish to the `expand` that follows it.
+                            let followed = list.get(next + 1).copied();
+                            let followed_by_expand = followed.is_some_and(|f| {
+                                matches!(*self.at(f), Op::Expand { src, .. } if src == cb)
+                            });
+                            if extent >= pages && !followed_by_expand {
+                                break (id, next + 1);
+                            }
+                            next += 1;
+                            if next >= list.len() {
+                                if extent < pages {
+                                    // The program's writes do not add up to the
+                                    // block it states.
+                                    eprintln!("libskamandros: cb {cb} writes {extent}/{pages}");
+                                    return Err(ttStatus::TT_ERROR_CB_BLOCK);
+                                }
+                                break (id, next);
+                            }
+                        }
+                    };
+                    runs.entry(cb).or_default().push(Run {
+                        first,
+                        publish,
+                        level,
+                        first_stack,
+                    });
+                    at = next;
+                }
+            }
+        }
+        for (cb, list) in &*runs {
+            for run in list {
+                let path = run
+                    .level
+                    .iter()
+                    .map(|loop_op| scope_key(self, *loop_op))
+                    .collect::<Result<Vec<Option<i32>>, ttStatus>>()?;
+                publish_paths.entry(*cb).or_default().push(path);
+            }
+        }
+        Ok(())
+    }
 }
 
 /// Insert the cb hand-offs into `k`, which must be a program `add_movers`
@@ -448,283 +729,16 @@ pub fn sync_cbs(k: &mut Kernel) -> Result<(), ttStatus> {
         mut edits,
     } = k.scan_cbs()?;
     k.derive_blocks(&write_info, &consumers, &mut block)?;
-    // A block's hand-off lives in the scope that publishes the block, not in
-    // the loops below it: the `expand` that fans the reservation out sits at
-    // the block's own scope while the pages are filled by the walk under it.
-    // A run is the writes that fill one block, ending at its publish (the
-    // `expand`, or the write that reaches the block's last page); the peeled
-    // prologue and epilogue are runs of their own because each publishes its
-    // own block.
-    struct Run {
-        first: OpId,
-        publish: OpId,
-        /// The shallowest loop stack the run's writes sit in: the block's scope.
-        level: Vec<OpId>,
-        /// The stack of the run's first write, which is where its walk starts.
-        first_stack: Vec<OpId>,
-    }
-    let mut runs: BTreeMap<OpId, Vec<Run>> = BTreeMap::new();
-    {
-        // A block whose producing loops all end before the reading loop is a
-        // fill: the pages are written once and read afterwards. It is the same
-        // produced block as an `expand`'s, resolved by scope: the block's scope
-        // is the loops the writer and the first reader share, the produced
-        // pages are the writes' access counts times their trip counts, and the
-        // block is published by one write run -- one Reserve before the first
-        // producing loop, one Push after the last.
-        //
-        // tt-metal stages a whole block this way: one
-        // `cb_reserve_back`/`cb_push_back` pair around the fill and one
-        // `cb_wait_front`/`cb_pop_front` pair on the consumer
-        // (`reader_bmm_tile_layout.cpp:76-113`, `bmm_large_block_zm.cpp:46-126`),
-        // with one pushing thread per cb (`cb_api.h:116-120`). The proof is
-        // program order plus capacity: every producing loop ends before the
-        // first reading loop starts, the pushes are no more than `len`, and the
-        // consumer's one pop releases exactly the pages it waited for.
-        let mut fill_runs: BTreeMap<OpId, Vec<Run>> = BTreeMap::new();
-        {
-            // The producer scopes the consumers take their pages from, per cb.
-            let mut decided: BTreeMap<OpId, (u32, OpId, OpId, Vec<OpId>)> = BTreeMap::new();
-            for consumer in &consumers {
-                let read_keys = consumer
-                    .stack
-                    .iter()
-                    .map(|loop_op| scope_key(k, *loop_op))
-                    .collect::<Result<Vec<Option<i32>>, ttStatus>>()?;
-                let Some(paths) = producer_paths.get(&consumer.cb) else {
-                    continue;
-                };
-                // A write at the read's own scope or above it is the ancestor
-                // form, not a fill: the block machinery below already orders
-                // it.
-                let ancestor = (0..=read_keys.len()).rev().find(|depth| {
-                    paths.iter().any(|path| {
-                        path.len() == *depth && path[..] == read_keys[..*depth]
-                    })
-                });
-                if ancestor.is_some() {
-                    continue;
-                }
-                let mut depth: Option<usize> = None;
-                let mut pages = 0u32;
-                let mut loops: BTreeSet<OpId> = BTreeSet::new();
-                let mut not_a_fill: Option<&str> = None;
-                for (at, (wcb, stack, _, _)) in &write_info {
-                    if *wcb != consumer.cb {
-                        continue;
-                    }
-                    let mut common = 0usize;
-                    while common < stack.len()
-                        && common < consumer.stack.len()
-                        && stack[common] == consumer.stack[common]
-                    {
-                        common += 1;
-                    }
-                    if common >= stack.len() || common >= consumer.stack.len() {
-                        not_a_fill = Some("a write is not in a loop below the read's scope");
-                        continue;
-                    }
-                    match depth {
-                        Some(seen) if seen != common => {
-                            not_a_fill = Some("the cb's writes do not share one fill scope");
-                        }
-                        _ => depth = Some(common),
-                    }
-                    let producer_loop = stack[common];
-                    let Some(&publish) = end_of.get(&producer_loop) else {
-                        not_a_fill = Some("the producer loop has no end");
-                        continue;
-                    };
-                    let (Some(&after), Some(&before)) = (
-                        position.get(&publish),
-                        position.get(&consumer.stack[common]),
-                    ) else {
-                        return Err(ttStatus::TT_INTERNAL_BUG);
-                    };
-                    if after >= before {
-                        not_a_fill =
-                            Some("a producer loop does not end before the reading loop");
-                        continue;
-                    }
-                    let mut moved = access_pages(k, *at)?;
-                    for loop_op in &stack[common..] {
-                        match scope_key(k, *loop_op)? {
-                            Some(bound) if bound > 0 => {
-                                moved = moved
-                                    .checked_mul(bound as u32)
-                                    .ok_or(ttStatus::TT_ERROR_PARAM_OFFSET_OVERFLOW)?;
-                            }
-                            _ => {
-                                not_a_fill = Some("a fill loop's trip count does not fold");
-                                moved = 0;
-                                break;
-                            }
-                        }
-                    }
-                    pages = pages
-                        .checked_add(moved)
-                        .ok_or(ttStatus::TT_ERROR_PARAM_OFFSET_OVERFLOW)?;
-                    loops.insert(producer_loop);
-                }
-                let Some(common) = depth else {
-                    eprintln!(
-                        "libskamandros: cb {} ({:?}) is read at {} but no producing loop ends before it; a fill needs the writing loop to finish first (cb_api.h:116-120: one thread pushes a cb)",
-                        consumer.cb,
-                        k.names.get(&consumer.cb),
-                        consumer.at
-                    );
-                    return Err(ttStatus::TT_TODO_CB_READ_OUTSIDE_LOOP);
-                };
-                if let Some(reason) = not_a_fill {
-                    eprintln!(
-                        "libskamandros: cb {} ({:?}) is read at {} but is not a fill: {reason}",
-                        consumer.cb,
-                        k.names.get(&consumer.cb),
-                        consumer.at
-                    );
-                    return Err(ttStatus::TT_TODO_CB_READ_OUTSIDE_LOOP);
-                }
-                let len = match *k.at(consumer.cb) {
-                    Op::Cb { len, .. } => len,
-                    _ => 0,
-                };
-                if pages == 0 || pages > len {
-                    eprintln!(
-                        "libskamandros: cb {} ({:?}) is filled with {pages} pages into a cb of len {len}; a fill is written once and must fit",
-                        consumer.cb,
-                        k.names.get(&consumer.cb),
-                    );
-                    return Err(ttStatus::TT_ERROR_CB_UNBALANCED);
-                }
-                let first = *loops
-                    .iter()
-                    .min_by_key(|loop_op| position.get(loop_op).copied().unwrap_or(usize::MAX))
-                    .unwrap();
-                let last = *loops
-                    .iter()
-                    .filter_map(|loop_op| end_of.get(loop_op))
-                    .max_by_key(|at| position.get(at).copied().unwrap_or(0))
-                    .unwrap();
-                let scope = consumer.stack[..common].to_vec();
-                match decided.get(&consumer.cb) {
-                    Some((n, f, l, s)) if *n == pages && *f == first && *l == last && *s == scope => {}
-                    Some(_) => {
-                        eprintln!(
-                            "libskamandros: cb {} is published in two different scopes",
-                            consumer.cb
-                        );
-                        return Err(ttStatus::TT_ERROR_CB_BLOCK);
-                    }
-                    None => {
-                        decided.insert(consumer.cb, (pages, first, last, scope));
-                    }
-                }
-            }
-            for (cb, (pages, first, last, scope)) in decided {
-                if let Op::Cb {
-                    dtype, page, len, ..
-                } = *k.at(cb)
-                {
-                    // One reservation holds every page, so the write pointer
-                    // does not advance between them and the page index must
-                    // place each page inside the reservation (`lower`: a stated
-                    // block whose page index is a loop value is scaled by the
-                    // page).
-                    k.ops[cb].op = Op::Cb {
-                        dtype,
-                        page,
-                        len,
-                        block: Some(pages),
-                    };
-                }
-                block.insert(cb, pages);
-                let mut first_stack = scope.clone();
-                first_stack.push(first);
-                fill_runs.entry(cb).or_default().push(Run {
-                    first,
-                    publish: last,
-                    level: scope,
-                    first_stack,
-                });
-            }
-        }
-        let mut by_cb: BTreeMap<OpId, Vec<OpId>> = BTreeMap::new();
-        for (at, (cb, _, _, _)) in &write_info {
-            by_cb.entry(*cb).or_default().push(*at);
-        }
-        for (cb, list) in by_cb {
-            let Some(&pages) = block.get(&cb) else {
-                continue;
-            };
-            // The fill's producing run is already resolved: its writes are
-            // published by one reserve/push over the whole producing loops.
-            if let Some(prepared) = fill_runs.remove(&cb) {
-                runs.entry(cb).or_default().extend(prepared);
-                continue;
-            }
-            let mut at = 0usize;
-            while at < list.len() {
-                let first = list[at];
-                let first_stack = write_info[&first].1.clone();
-                let mut level = first_stack.clone();
-                let mut extent = 0u32;
-                let (publish, next) = {
-                    let mut next = at;
-                    loop {
-                        let id = list[next];
-                        let (_, stack, page, _) = &write_info[&id];
-                        if stack.len() < level.len() {
-                            level = stack.clone();
-                        }
-                        let moved = access_pages(k, id)?;
-                        if let Some(page) = page {
-                            extent = extent.max(page.saturating_add(moved));
-                        }
-                        if matches!(*k.at(id), Op::Expand { .. }) {
-                            break (id, next + 1);
-                        }
-                        // A copy that reaches the block's last page still
-                        // leaves the publish to the `expand` that follows it.
-                        let followed = list.get(next + 1).copied();
-                        let followed_by_expand = followed.is_some_and(|f| {
-                            matches!(*k.at(f), Op::Expand { src, .. } if src == cb)
-                        });
-                        if extent >= pages && !followed_by_expand {
-                            break (id, next + 1);
-                        }
-                        next += 1;
-                        if next >= list.len() {
-                            if extent < pages {
-                                // The program's writes do not add up to the
-                                // block it states.
-                                eprintln!("libskamandros: cb {cb} writes {extent}/{pages}");
-                                return Err(ttStatus::TT_ERROR_CB_BLOCK);
-                            }
-                            break (id, next);
-                        }
-                    }
-                };
-                runs.entry(cb).or_default().push(Run {
-                    first,
-                    publish,
-                    level,
-                    first_stack,
-                });
-                at = next;
-            }
-        }
-    }
-    let mut publish_paths: BTreeMap<OpId, Vec<Vec<Option<i32>>>> = BTreeMap::new();
-    for (cb, list) in &runs {
-        for run in list {
-            let path = run
-                .level
-                .iter()
-                .map(|loop_op| scope_key(k, *loop_op))
-                .collect::<Result<Vec<Option<i32>>, ttStatus>>()?;
-            publish_paths.entry(*cb).or_default().push(path);
-        }
-    }
+    k.build_runs(
+        &consumers,
+        &producer_paths,
+        &write_info,
+        &end_of,
+        &position,
+        &mut block,
+        &mut runs,
+        &mut publish_paths,
+    )?;
 
     // A single-page cb that a body reads at the top and rewrites at the
     // bottom, and that is read again after that loop, has three consumers and
