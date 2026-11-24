@@ -11757,35 +11757,41 @@ fn a_banded_multicast_matmul_is_the_same_product() {
 /// A striped parameter's page is addressed by its page id, not by a byte
 /// offset that has already crossed 2^31.
 ///
-/// The weight is 524_304 bf16 pages of 4 KiB (the allocator's page for every
-/// dtype, as zyx hands a tensor over): 2 GiB + 64 KiB. Tile `T = 2 * P + 1`
-/// names page `P` — one past the weight — plus the page's second bf16 tile
-/// (2048 bytes in), so its byte offset is `T * 2048 = 2^31 + 67_584`. Page `P`
-/// is past the weight's end, where the tensor allocated right after the weight
-/// starts on every channel; the second tile of that page is that tensor's page
-/// 0 second half, which the test uploads as ones.
+/// The weight is 525_000 bf16 pages of 4 KiB (the allocator's page for every
+/// dtype, as zyx hands a tensor over): 2 GiB + 2.7 MiB. `P` is a multiple of
+/// 840, so it divides every possible Blackhole channel count and the tensor
+/// allocated right after the weight begins exactly at page `P` on every
+/// channel the card has: a harvested part with seven channels, not just the
+/// full eight. Tile `T = 2 * (P + 1) + 1` names page `P + 1`, the second page
+/// of that next tensor, plus the page's second bf16 tile (2048 bytes in), so
+/// its byte offset is (P + 1) * 4096 + 2048 = 2^31 + 2_854_912.
+///
+/// The next tensor's pages `P`, `P + 1` and `P + 2` carry three different
+/// constants, so the answer says which page the read landed in: `P` holds
+/// 1111 (a read one page low), `P + 1` holds 1 (the read names this page,
+/// and a tile of ones against the activation's tile of ones is 32), and
+/// `P + 2` holds 2222 (a read one page high). Uninitialised DRAM is none of
+/// them.
 ///
 /// This is the shape of the lm head's failure: a bf16 tile in a 4 KiB page, at
 /// a byte offset above 2 GiB. The read has to divide the tile index by the two
 /// bf16 tiles in a page, take the channel from the page id, multiply the page's
 /// stripe by the page size, and add the 2048-byte half-page offset — all before
-/// any product reaches 2^31. Only the weight's cursors are allocated; nothing
-/// is uploaded into it, so this runs on the simulator in one launch.
+/// any product reaches 2^31.
 #[test]
 fn a_striped_page_past_two_gibibytes_is_addressed_by_its_page_index() {
-    // `P` is the weight's page count, a multiple of the eight Blackhole
-    // channels so the page starts a fresh channel stripe and lands exactly on
-    // the next tensor's base. (It is also a multiple of six, the Whitehole
-    // channel count.)
-    const P: usize = 524_304;
+    // `P` is the weight's page count: a multiple of 840 = lcm(1..=8), so a
+    // striped tensor allocated after it starts at page `P` whatever channels
+    // the card reports (this part has seven, one fused).
+    const P: usize = 525_000;
     const PAGE: usize = 4096;
-    // The bf16 tile `T`: page `P`, second half.
-    const T: usize = 2 * P + 1;
+    // The bf16 tile `T`: next page 1, second half.
+    const T: usize = 2 * (P + 1) + 1;
     const PROGRAM: &str = "\
 grid 1,1
 %i = param i32 0
 %pa = param bf16 1024
-%pb = param bf16 1073774592
+%pb = param bf16 1075200000
 %out = param f32 1024
 %ba = buffer bf16 32,32
 %bb = buffer bf16 32,32
@@ -11832,7 +11838,7 @@ copy 32,32 %out [0] = %bo [0]
     );
     let mut next = 0u64;
     assert_eq!(
-        unsafe { alloc(2 * PAGE, PAGE, &mut next, &mut err) },
+        unsafe { alloc(3 * PAGE, PAGE, &mut next, &mut err) },
         TT_OK,
         "next: {}",
         take_error(&free, err)
@@ -11852,16 +11858,24 @@ copy 32,32 %out [0] = %bo [0]
         take_error(&free, err)
     );
 
-    // The weight page `P`'s second bf16 tile: `next`'s page 0 second half.
+    // `next`'s pages P, P+1 and P+2: a read one page low, the page the tile
+    // names, and a read one page high. Each page's second bf16 tile carries
+    // its constant, because the tile names the page's second half.
     let one: [u8; 2] = 0x3F80u16.to_le_bytes();
-    let mut page = vec![0u8; PAGE];
-    for half in page[PAGE / 2..].chunks_exact_mut(2) {
-        half.copy_from_slice(&one);
+    let low_bits = truncate_to_bf16(1111.0);
+    let high_bits = truncate_to_bf16(2222.0);
+    let low: [u8; 2] = low_bits.to_le_bytes();
+    let high: [u8; 2] = high_bits.to_le_bytes();
+    let mut pages = vec![0u8; 3 * PAGE];
+    for (page, constant) in [low, one, high].iter().enumerate() {
+        for half in pages[page * PAGE + PAGE / 2..(page + 1) * PAGE].chunks_exact_mut(2) {
+            half.copy_from_slice(constant);
+        }
     }
     assert_eq!(
-        unsafe { h2d(next, page.as_ptr(), page.len(), &mut err) },
+        unsafe { h2d(next, pages.as_ptr(), pages.len(), &mut err) },
         TT_OK,
-        "upload weight page: {}",
+        "upload next pages: {}",
         take_error(&free, err)
     );
     // Every A datum is 1, so a tile of ones against a tile of ones is 32.
@@ -11883,8 +11897,8 @@ copy 32,32 %out [0] = %bo [0]
         )
     };
     assert_eq!(code, TT_OK, "compile: {}", take_error(&free, err));
-    // `%i` is the bf16 tile index: page `P`, second half, at byte offset
-    // `T * 2048 = 2^31 + 67_584`.
+    // `%i` is the bf16 tile index: page `P + 1`, second half, at byte offset
+    // `T * 2048 = 2^31 + 2_854_912`.
     let params = [T as u64, activation, weight, output];
     let code = unsafe { launch(module, params.as_ptr(), params.len(), &mut err) };
     assert_eq!(code, TT_OK, "ttLaunch: {}", take_error(&free, err));
@@ -11902,10 +11916,170 @@ copy 32,32 %out [0] = %bo [0]
         .collect();
     for (i, value) in got.iter().enumerate() {
         assert_eq!(
-            *value, 32.0,
-            "datum {i}: tile {T} (page {P}, half 1, byte offset {}) read {value}, not 32",
-            T * 2048
+            *value,
+            32.0,
+            "datum {i}: tile {T} (page {}, half 1, byte offset {}) read {value}, not 32; \
+             one page low is {low_bits:#x} x 32, one page high is {high_bits:#x} x 32",
+            P + 1,
+            T * 2048,
         );
+    }
+
+    assert_eq!(
+        unsafe { unload(module, &mut err) },
+        TT_OK,
+        "unload: {}",
+        take_error(&free, err)
+    );
+}
+
+/// A striped page whose byte offset is just below, at, and just above 2 GiB
+/// reads exactly the page its index names.
+///
+/// The weight is 524_160 pages (2 GiB minus 384 KiB), a multiple of 840 so the
+/// tensor allocated after it begins exactly at page `L` on every channel the
+/// card reports. That next tensor's pages carry their own index as a bf16
+/// constant (page `k` holds `k + 1`), so the three reads at pages 524_287,
+/// 524_288 and 524_289 — byte offsets `2^31 - 4096`, `2^31` and
+/// `2^31 + 4096`, and pages 127..=129 of `next` — answer with `32 * (k + 1)`
+/// when the address is right, and with a different page's constant when it is
+/// not.
+#[test]
+fn a_striped_page_straddling_two_gibibytes_reads_its_page() {
+    const L: usize = 524_160;
+    const PAGE: usize = 4096;
+    const NEXT_PAGES: usize = 130;
+    const PROGRAM: &str = "\
+grid 1,1
+%i = param i32 0
+%pa = param bf16 1024
+%pb = param bf16 1073479680
+%out = param f32 1024
+%ba = buffer bf16 32,32
+%bb = buffer bf16 32,32
+%bo = buffer f32 32,32
+copy 32,32 %ba [0] = %pa [0]
+copy 32,32 %bb [0] = %pb [%i]
+%m = acc f32 32,32
+%zero = const f32 0
+store 32,32 %m = %zero
+load 32,32 %a = %ba [0]
+load 32,32 %b = %bb [0]
+matmul %m %a %b
+store 32,32 %bo [0] = %m
+copy 32,32 %out [0] = %bo [0]
+";
+    let _device = device();
+    let lib = library();
+    let compile: Symbol<Compile> = unsafe { lib.get(b"ttCompile\0") }.expect("ttCompile");
+    let unload: Symbol<ModuleUnload> =
+        unsafe { lib.get(b"ttModuleUnload\0") }.expect("ttModuleUnload");
+    let free: Symbol<Free> = unsafe { lib.get(b"ttFree\0") }.expect("ttFree");
+    let init: Symbol<Init> = unsafe { lib.get(b"ttInit\0") }.expect("ttInit");
+    let alloc: Symbol<MemAlloc> = unsafe { lib.get(b"ttMemAlloc\0") }.expect("ttMemAlloc");
+    let h2d: Symbol<MemcpyH2D> = unsafe { lib.get(b"ttMemcpyH2D\0") }.expect("ttMemcpyH2D");
+    let d2h: Symbol<MemcpyD2H> = unsafe { lib.get(b"ttMemcpyD2H\0") }.expect("ttMemcpyD2H");
+    let launch: Symbol<Launch> = unsafe { lib.get(b"ttLaunch\0") }.expect("ttLaunch");
+
+    let mut err: *mut c_char = std::ptr::null_mut();
+    assert_eq!(
+        unsafe { init(&mut err) },
+        TT_OK,
+        "ttInit: {}",
+        take_error(&free, err)
+    );
+
+    let mut weight = 0u64;
+    assert_eq!(
+        unsafe { alloc(L * PAGE, PAGE, &mut weight, &mut err) },
+        TT_OK,
+        "weight: {}",
+        take_error(&free, err)
+    );
+    let mut next = 0u64;
+    assert_eq!(
+        unsafe { alloc(NEXT_PAGES * PAGE, PAGE, &mut next, &mut err) },
+        TT_OK,
+        "next: {}",
+        take_error(&free, err)
+    );
+    let mut activation = 0u64;
+    assert_eq!(
+        unsafe { alloc(1024 * 2, PAGE, &mut activation, &mut err) },
+        TT_OK,
+        "activation: {}",
+        take_error(&free, err)
+    );
+    let mut output = 0u64;
+    assert_eq!(
+        unsafe { alloc(1024 * 4, PAGE, &mut output, &mut err) },
+        TT_OK,
+        "output: {}",
+        take_error(&free, err)
+    );
+
+    // Page `k` of `next` carries `k + 1` in its second bf16 tile, the tile the
+    // reads name.
+    let mut pages = vec![0u8; NEXT_PAGES * PAGE];
+    for page in 0..NEXT_PAGES {
+        let datum = truncate_to_bf16((page + 1) as f32).to_le_bytes();
+        for half in pages[page * PAGE + PAGE / 2..(page + 1) * PAGE].chunks_exact_mut(2) {
+            half.copy_from_slice(&datum);
+        }
+    }
+    assert_eq!(
+        unsafe { h2d(next, pages.as_ptr(), pages.len(), &mut err) },
+        TT_OK,
+        "upload next pages: {}",
+        take_error(&free, err)
+    );
+    let one: [u8; 2] = 0x3F80u16.to_le_bytes();
+    let ones: Vec<u8> = one.iter().cycle().take(1024 * 2).copied().collect();
+    assert_eq!(
+        unsafe { h2d(activation, ones.as_ptr(), ones.len(), &mut err) },
+        TT_OK,
+        "upload activation: {}",
+        take_error(&free, err)
+    );
+
+    let mut module: *mut c_void = std::ptr::null_mut();
+    let code = unsafe {
+        compile(
+            PROGRAM.as_ptr().cast(),
+            PROGRAM.len(),
+            &mut module,
+            &mut err,
+        )
+    };
+    assert_eq!(code, TT_OK, "compile: {}", take_error(&free, err));
+
+    // 2^31 / 4096 = 524_288: the last page below, the page at 2 GiB, and the
+    // first page above. All three are pages 127..=129 of `next`.
+    for page in [524_287, 524_288, 524_289] {
+        let tile = 2 * page + 1;
+        let params = [tile as u64, activation, weight, output];
+        let code = unsafe { launch(module, params.as_ptr(), params.len(), &mut err) };
+        assert_eq!(code, TT_OK, "ttLaunch: {}", take_error(&free, err));
+        let mut back = vec![0u8; 1024 * 4];
+        assert_eq!(
+            unsafe { d2h(back.as_mut_ptr(), output, back.len(), &mut err) },
+            TT_OK,
+            "download: {}",
+            take_error(&free, err)
+        );
+        let want = 32.0 * (page - L + 1) as f32;
+        for (i, value) in back
+            .chunks_exact(4)
+            .map(|c| f32::from_le_bytes(c.try_into().unwrap()))
+            .enumerate()
+        {
+            assert_eq!(
+                value,
+                want,
+                "page {page} (byte offset {}) datum {i} read {value}, not {want}",
+                page * PAGE
+            );
+        }
     }
 
     assert_eq!(
