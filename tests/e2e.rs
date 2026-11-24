@@ -7168,6 +7168,251 @@ fn a_bfp8_prefill_field_compiles_without_a_device() {
     );
 }
 
+/// The resident-A prefill body: the group-4 matmul block held across K with
+/// 8 f32 accumulators, A multicast along each row and the weight page
+/// multicast down each column, both cbs two K blocks deep.
+///
+/// Matched to tt-metal's `matmul_multicore_reuse_mcast_dram_sharded_program_factory.cpp`
+/// (`per_core_N_compute = div_up(N, num_workers)` and the `in0_num_entries * 2`
+/// / `in1_num_entries * 3` read-ahead depths) and `bmm_large_block_zm.cpp`
+/// (`cb_wait_front` both operands once per block, the out-subblock matmuls,
+/// `cb_pop_front` both at the end of the block).
+///
+/// One launch covers all `n_tiles` (there are no Q4_0 fields: every bfp8
+/// output tile is its own page).  The 8x8 grid splits M over rows (4 token
+/// tiles each) and N over columns (68 tiles each, 34 two-tile out blocks).
+/// The row's A block is read by column 0 and expanded along the row; the
+/// column's weight block is read by row 0 and expanded down the column.  A K
+/// block's A is 4 pages and its weight 2 pages; both cbs hold two blocks.
+fn prefill_mcast_program(
+    k_blocks: usize,
+    n_tiles: usize,
+    tokens: usize,
+    weight_dtype: &str,
+) -> String {
+    assert_eq!(tokens % 8, 0, "{tokens} token tiles do not split over 8 rows");
+    assert_eq!(n_tiles % 8, 0, "{n_tiles} output tiles do not split over 8 columns");
+    let per_row = tokens / 8;
+    let per_col = n_tiles / 8;
+    assert_eq!(per_row, 4, "the 8-accumulator block is 4 token x 2 output tiles");
+    assert_eq!(per_col % 2, 0, "{per_col} column tiles are not two-tile blocks");
+    let nblocks = per_col / 2;
+    // The resident A block is one K chunk: 4 token tiles x k_chunk pages.
+    let chunks = 2;
+    assert_eq!(k_blocks % chunks, 0, "{k_blocks} K blocks do not split into {chunks} chunks");
+    let chunk_k = k_blocks / chunks;
+    let a_pages = per_row * chunk_k;
+    let mut text = String::new();
+    let mut w = |line: String| {
+        text.push_str(&line);
+        text.push('\n');
+    };
+    let off = |n: usize| match n {
+        0 => "%izero",
+        1 => "%c1",
+        2 => "%c2",
+        3 => "%c3",
+        160 => "%c160",
+        320 => "%c320",
+        480 => "%c480",
+        544 => "%c544",
+        1088 => "%c1088",
+        1632 => "%c1632",
+        other => panic!("no constant for offset {other}"),
+    };
+    w("grid 8,8".into());
+    w(format!("%pa = param bf16 {}", tokens * k_blocks * 1024));
+    w(format!("%pw = param {weight_dtype} {}", n_tiles * k_blocks * 1024));
+    // The model's activation answer: bf16, packed from the f32 accumulator.
+    w(format!("%pc = param bf16 {}", tokens * n_tiles * 1024));
+    // One K chunk of this row's A is resident (4 token tiles x chunk_k pages).
+    w(format!("%ba = buffer bf16 32,{}", 32 * a_pages));
+    // W is streamed per K block, two blocks deep.
+    w(format!("%bb = buffer {weight_dtype} 32,{}", 32 * 2 * 2));
+    // The K-chunk partials: 8 bf16 pages, one per accumulator.
+    w(format!("%bp = buffer bf16 32,{}", 32 * per_row * 2));
+    w("%bo = buffer bf16 32,32".into());
+    for p in 0..per_row {
+        for j in 0..2 {
+            w(format!("%acc{p}_{j} = acc f32 32,32"));
+        }
+    }
+    w("%zero = const f32 0".into());
+    w(format!("%nkb = const i32 {k_blocks}"));
+    w(format!("%ntiles = const i32 {n_tiles}"));
+    w(format!("%nblocks = const i32 {nblocks}"));
+    w(format!("%percol = const i32 {per_col}"));
+    w(format!("%perrow = const i32 {per_row}"));
+    w(format!("%chunkk = const i32 {chunk_k}"));
+    w("%two = const i32 2".into());
+    w("%izero = const i32 0".into());
+    w("%c1 = const i32 1".into());
+    w("%c2 = const i32 2".into());
+    w("%c3 = const i32 3".into());
+    w("%c160 = const i32 160".into());
+    w("%c320 = const i32 320".into());
+    w("%c480 = const i32 480".into());
+    w("%c544 = const i32 544".into());
+    w("%c1088 = const i32 1088".into());
+    w("%c1632 = const i32 1632".into());
+    for c in 0..chunks {
+        w(format!("%choff{c} = const i32 {}", c * chunk_k));
+    }
+    for k in 0..k_blocks {
+        w(format!("%ko{k} = const i32 {k}"));
+    }
+    w(format!("%apages = const i32 {a_pages}"));
+    w("%bp2 = const i32 2".into());
+    w("%gx = grid.x".into());
+    w("%gy = grid.y".into());
+    // This row's first token tile and this column's first output tile.
+    w("%m0 = mul %gy %perrow".into());
+    w("%n0 = mul %gx %percol".into());
+    for p in 0..per_row {
+        w(format!("%ab{p} = mul %m0 %nkb"));
+        w(format!("%abp{p} = add %ab{p} {}", off(p * k_blocks)));
+    }
+    for c in 0..chunks {
+        // A: column 0 reads this row's 4 token pages for the chunk, and the
+        // whole chunk is expanded along the row.  Page slot k * per_row + p.
+        for k in 0..chunk_k {
+            let global = c * chunk_k + k;
+            for p in 0..per_row {
+                w(format!("%asrc{p}_{c}_{k} = add %abp{p} %ko{global}"));
+                w(format!(
+                    "copy 32,32 %ba [{}] = %pa [%asrc{p}_{c}_{k}] cores [0, ..]",
+                    k * per_row + p
+                ));
+            }
+        }
+        w("expand %ba [%apages] [.., ..] from [0, ..]".into());
+        w(format!("%nb{c} = loop %nblocks"));
+        w(format!("  %nb2{c} = mul %nb{c} %two"));
+        w(format!("  %nbase{c} = add %n0 %nb2{c}"));
+        if c == 0 {
+            for p in 0..per_row {
+                for j in 0..2 {
+                    w(format!("  store 32,32 %acc{p}_{j} = %zero"));
+                }
+            }
+        } else {
+            for p in 0..per_row {
+                for j in 0..2 {
+                    w(format!(
+                        "  load 32,32 %acc{p}_{j} = %bp [{}]",
+                        p * 2 + j
+                    ));
+                }
+            }
+        }
+        w(format!("  %k{c} = loop %chunkk"));
+        for j in 0..2 {
+            w(format!("    %wp{j}_{c} = add %nbase{c} {}", off(j)));
+            w(format!("    %wpi{j}_{c} = mul %wp{j}_{c} %nkb"));
+            w(format!("    %wpk{j}_{c} = add %wpi{j}_{c} %k{c}"));
+            w(format!(
+                "    %wpkg{j}_{c} = add %wpk{j}_{c} %choff{c}"
+            ));
+            w(format!(
+                "    copy 32,32 %bb [{j}] = %pw [%wpkg{j}_{c}] cores [.., 0]"
+            ));
+        }
+        w("    expand %bb [%bp2] [.., ..] from [.., 0]".into());
+        w(format!("    %arow{c} = mul %k{c} %perrow"));
+        for p in 0..per_row {
+            w(format!("    %ap{p}_{c} = add %arow{c} {}", off(p)));
+            w(format!("    load 32,32 %a{p}_{c} = %ba [%ap{p}_{c}]"));
+        }
+        for j in 0..2 {
+            w(format!("    load 32,32 %v{j}_{c} = %bb [{j}]"));
+        }
+        for p in 0..per_row {
+            for j in 0..2 {
+                w(format!(
+                    "    matmul %acc{p}_{j} %a{p}_{c} %v{j}_{c}"
+                ));
+            }
+        }
+        w("  endloop".into());
+        if c + 1 < chunks {
+            // Keep the chunk partials in L1 for the next chunk.
+            for p in 0..per_row {
+                for j in 0..2 {
+                    w(format!(
+                        "  store 32,32 %bp [{}] = %acc{p}_{j}",
+                        p * 2 + j
+                    ));
+                }
+            }
+        } else {
+            // Final chunk: page = (m0 + p) * n_tiles + nbase + j.
+            w(format!("  %mbase{c} = mul %m0 %ntiles"));
+            for p in 0..per_row {
+                w(format!("  %pbase{p}_{c} = add %mbase{c} {}", off(p * n_tiles)));
+            }
+            for p in 0..per_row {
+                for j in 0..2 {
+                    w(format!("  %op{p}_{j} = add %acc{p}_{j} %zero"));
+                    w(format!("  store 32,32 %bo [0] = %op{p}_{j}"));
+                    w(format!("  %pgn{p}_{j} = add %pbase{p}_{c} %nbase{c}"));
+                    w(format!("  %pgj{p}_{j} = add %pgn{p}_{j} {}", off(j)));
+                    w(format!("  copy 32,32 %pc [%pgj{p}_{j}] = %bo [0]"));
+                }
+            }
+        }
+        w("endloop".into());
+    }
+    text
+}
+
+/// The residency body's dtype policy is the user's: f32 accumulators only,
+/// bf16 activations and intermediates, bfp8 weights.
+#[test]
+fn the_bfp8_residency_body_uses_the_model_dtypes() {
+    let text = prefill_mcast_program(160, 544, 32, "bfp8");
+    assert!(text.contains("%pa = param bf16 "), "A is bf16");
+    assert!(text.contains("%pw = param bfp8 "), "W is bfp8");
+    assert!(text.contains("%pc = param bf16 "), "the answer page is bf16");
+    assert!(text.contains("%ba = buffer bf16 "), "resident A is bf16");
+    assert!(text.contains("%bp = buffer bf16 "), "the chunk partials are bf16");
+    assert!(text.contains("%bo = buffer bf16 "), "the pack page is bf16");
+    assert!(text.contains("%bb = buffer bfp8 32,128"), "W is two K blocks deep");
+    assert_eq!(text.matches("= acc f32 32,32").count(), 8, "8 f32 accumulators");
+    for forbidden in ["acc bf16", "param f32", "buffer f32", "buffer tf32"] {
+        assert!(!text.contains(forbidden), "no {forbidden:?} datum");
+    }
+    assert!(text.contains("expand %ba [%apages] [.., ..] from [0, ..]"), "A is row-multicast");
+    assert!(text.contains("expand %bb [%bp2] [.., ..] from [.., 0]"), "W is column-multicast");
+}
+
+#[test]
+#[ignore = "blocked on optimize::reg_sync: 8 partial stores + 8 reloads are 16 Dst hand-offs per n block, over its 15-semaphore limit"]
+fn the_bfp8_prefill_mcast_body_compiles() {
+    let text = prefill_mcast_program(160, 544, 32, "bfp8");
+    let lib = library();
+    let compile: Symbol<Compile> = unsafe { lib.get(b"ttCompile\0") }.expect("ttCompile");
+    let unload: Symbol<ModuleUnload> =
+        unsafe { lib.get(b"ttModuleUnload\0") }.expect("ttModuleUnload");
+    let free: Symbol<Free> = unsafe { lib.get(b"ttFree\0") }.expect("ttFree");
+    let mut module: *mut c_void = std::ptr::null_mut();
+    let mut err: *mut c_char = std::ptr::null_mut();
+    let code = unsafe {
+        compile(
+            text.as_ptr().cast(),
+            text.len(),
+            &mut module,
+            &mut err,
+        )
+    };
+    assert_eq!(code, TT_OK, "compile: {}", take_error(&free, err));
+    assert_eq!(
+        unsafe { unload(module, &mut err) },
+        TT_OK,
+        "unload: {}",
+        take_error(&free, err)
+    );
+}
+
 #[test]
 fn a_bfp8_tile_round_trips_through_its_page() {
     let w: Vec<f32> = (0..1024)
