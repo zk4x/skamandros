@@ -42,26 +42,28 @@ use crate::status::{internal_bug, ttStatus};
 /// runtime `LoopReg` in the lowering and its trips are the launch argument's.
 ///
 /// Measured on the tree's own programs, at the shapes they compile at, by
-/// tracing this walk over the lib suite and the e2e compile gates:
+/// tracing this walk over the lib suite, the e2e compile gates, and the
+/// example crate's (`examples/qwen3.8-27b-tenstorrent`) reference bodies:
 ///
-/// - the mcast benchmark's reader nest `%nobh * %nobw * %obh * %kb` =
-///   8 * 8 * 8 * 8 = 4096 trips, and its writer nest
-///   `%nobh * %nobw * %nisub * %njsub * %sbh * %sbw` = 8 * 8 * 4 * 2 * 2 * 4
-///   = 4096 — the largest folded paths in the tree. The K walk around them is
-///   `%kt / %kb - 2`, a launch scalar, so it is not folded here;
-/// - the q4_0 gate's `%s` walk (a core's 2-3 sites) around its literal `%kc` =
-///   10;
-/// - the 160-page row fold (`REDUCE_SUM_ROW_160`): 160;
-/// - the strip probe's `%i = loop %per` (136 a site): 136.
+/// - the dense `grid 1,1` reference (`dense::program`), which walks every
+///   output tile and every K block on one site: 1024 tiles x 160 K-blocks =
+///   **163 840** trips — the largest legitimate folded path in the tree;
+/// - the same reference at 192 tiles x 160 K = 30 720;
+/// - the prefill's 32 token tiles x 160 K = 5 120;
+/// - the Q4_0 production body (`gemm4` at `ffn_gate`'s shape): 68 page groups
+///   x 160 K = 10 880;
+/// - the bands (`1024`, `3276` tiles x 160/192/544 K): the tile walk is a
+///   launch scalar `%per`, so only the 160/192/544 K inner loop is folded;
+/// - the mcast benchmark's reader and writer nests: 8 * 8 * 8 * 8 = 4096;
+/// - the 160-page row fold: 160; the strip probe's `%i = loop %per`: 136.
 ///
-/// The grid-1,1 `gemm4` at `ffn_gate`'s shape is the production Q4_0 body
-/// (`model::ProgramKey::Q4_0`) and the fused pair's two-launch reference:
-/// 68 page groups x 160 K-blocks = **10 880** folded trips. It ran and matched
-/// the host on the card (`--device-probe blk.0.ffn_gate.weight`: PASS, max
-/// |err| 0). 65 536 leaves room above the model's largest grid-1,1 path and is
-/// still far below the 2^32-1 trips a bound of `-1` runs, or the 4294967295 an
-/// unfolded negative count would spin on.
-const MAX_LOOP_TRIPS: u64 = 65536;
+/// 1 048 576 (2^20) is roughly 6.4x the reference's 163 840: a single-site
+/// walk of the whole model must compile, and a positive product above a
+/// million is already a runaway. The `-1` bound is refused by the negative
+/// arm above, before this ceiling is consulted, so the 2^32-1 trips it would
+/// run can never reach it. Raise the constant only with a new measurement
+/// beside it.
+const MAX_LOOP_TRIPS: u64 = 1_048_576;
 
 impl Kernel {
     /// Check the program the passes produced: the parse-level invariants still
@@ -238,8 +240,48 @@ endloop
         assert!(what.contains("loop path"), "{what}");
     }
 
+    /// The dense example's `grid 1,1` reference (`dense::program` in
+    /// `examples/qwen3.8-27b-tenstorrent`): one site walks every output tile
+    /// and every K block. It is legitimate — the band's answers are compared
+    /// against it — so the trip budget must not refuse it.
+    fn reference_program(k_blocks: usize, n_tiles: usize) -> String {
+        let mut text = String::new();
+        let mut w = |line: String| {
+            text.push_str(&line);
+            text.push('\n');
+        };
+        w("grid 1,1".into());
+        w(format!("%pa = param bf16 {}", k_blocks * 1024));
+        w(format!("%pb = param bf16 {}", k_blocks * n_tiles * 1024));
+        w(format!("%pc = param f32 {}", n_tiles * 1024));
+        w("%ba = buffer bf16 32,32".into());
+        w("%bb = buffer bf16 32,32".into());
+        w("%bo = buffer f32 32,32".into());
+        w("%acc = acc f32 32,32".into());
+        w("%zero = const f32 0".into());
+        w(format!("%nkb = const i32 {k_blocks}"));
+        w(format!("%nt = const i32 {n_tiles}"));
+        w("%t = loop %nt".into());
+        w("  store 32,32 %acc = %zero".into());
+        w("  %k = loop %nkb".into());
+        w("    copy 32,32 %ba [0] = %pa [%k]".into());
+        w("    load 32,32 %a = %ba [0]".into());
+        w("    %kt = mul %k %nt".into());
+        w("    %pbk = add %kt %t".into());
+        w("    copy 32,32 %bb [0] = %pb [%pbk]".into());
+        w("    load 32,32 %b = %bb [0]".into());
+        w("    matmul %acc %a %b".into());
+        w("  endloop".into());
+        w("  store 32,32 %bo [0] = %acc".into());
+        w("  copy 32,32 %pc [%t] = %bo [0]".into());
+        w("endloop".into());
+        text
+    }
+
     /// The benchmark band's largest path: a 160-page K walk around a 3-site
-    /// band is 480 trips, well inside the ceiling.
+    /// band is 480 trips, well inside the ceiling. The dense reference's own
+    /// paths — 192 tiles x 160 K and 1024 tiles x 160 K — compile too: 30 720
+    /// trips must pass, and 163 840 is the tree's largest legitimate product.
     #[test]
     fn a_loop_nest_of_160_by_3_trips_passes() {
         const PROGRAM: &str = "\
@@ -255,6 +297,11 @@ endloop
         k.scan_loops(&ids(&k))
             .expect("480 trips is inside the ceiling");
         k.verify().expect("the nest verifies");
+        for (k_blocks, n_tiles) in [(160usize, 192usize), (160, 1024)] {
+            let text = reference_program(k_blocks, n_tiles);
+            let k = Kernel::parse(&text).expect("the dense reference parses");
+            crate::compile::compile(&k).expect("the dense reference compiles");
+        }
     }
 
     /// A `div` whose divisor folds to zero is the shape that leaves a bound
