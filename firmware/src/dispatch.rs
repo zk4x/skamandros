@@ -48,14 +48,30 @@
 
 use crate::corpus::fail_in;
 use crate::{l1_read32, l1_write32, noc, publish};
+use core::ptr::{read_volatile, write_volatile};
 use tt_isa::arch::blackhole::mailbox::launch::Mailbox;
 use tt_isa::arch::blackhole::mailbox::{self, DUMP_ROW_WORDS, status};
-use tt_isa::arch::blackhole::noc::niu::{Command, Endpoint, Niu, TxnId};
+use tt_isa::arch::blackhole::noc::niu::{self, Command, Endpoint, Niu, TxnId};
 
 /// The fan-out's own transaction ID: B's mover uses [`tt_isa::arch::blackhole::dm::TXN_B`] and
 /// NC's [`tt_isa::arch::blackhole::dm::TXN_NC`], and no request of one ID can be mistaken for
 /// another's when the counters are drained.
 const TXN: TxnId = match TxnId::new(5) {
+    Some(t) => t,
+    None => panic!(),
+};
+
+/// The image copy's unicast requests, and its multicasts. Two IDs, not one:
+/// a multicast leaves its own ID's outstanding counter at `1 - recipients`
+/// (`tt_isa::…::niu::reqs_outstanding`'s doc), so a unicast issued later under
+/// the same ID would make [`noc::issue`]'s in-flight room poll that counter for
+/// a zero it never reaches. The completion both paths wait on is the NIU-wide
+/// write acknowledgement count, not either ID's counter.
+const TXN_IMAGES: TxnId = match TxnId::new(6) {
+    Some(t) => t,
+    None => panic!(),
+};
+const TXN_IMAGES_MCAST: TxnId = match TxnId::new(7) {
     Some(t) => t,
     None => panic!(),
 };
@@ -232,6 +248,14 @@ pub mod code {
     pub const FANOUT_TAG: u32 = 0x1f;
     /// A worker's generation write did not issue.
     pub const FANOUT_GENERATION: u32 = 0x20;
+    /// The staged executor-image plan is not one B can honour: it does not fit
+    /// the scratch, or names more images than [`super::PLAN_MAX_IMAGES`].
+    pub const REPLICATE_PLAN: u32 = 0x21;
+    /// An image in the plan is empty, longer than one NoC request, or not
+    /// 16-byte aligned.
+    pub const REPLICATE_IMAGE: u32 = 0x22;
+    /// A unicast image write did not issue, or a multicast rectangle is empty.
+    pub const REPLICATE_ISSUE: u32 = 0x23;
 }
 
 // --- the regions of the same block ------------------------------------------
@@ -261,8 +285,41 @@ pub const RING_WPTR: u32 = 253;
 /// B's read pointer: the slots consumed. B owns this word; the host does not
 /// read it.
 pub const RING_RPTR: u32 = 254;
+/// Where B leaves the proof that the executor images reached every tile: the
+/// host's `start_executors` polls it before it releases a worker's cores.
+///
+/// It shares the block with nothing: the descriptor ends at 23, the scratch at
+/// 247, the completion word at 248, the refused read's record at 249..252 and
+/// the ring's two pointers at 253 and 254, so this is the last free word.
+pub const IMAGES_READY: u32 = 255;
 /// The word a worker's completion atomic leaves its old value in.
 pub const RET_AT: u32 = 15;
+
+// --- the executor-image plan ------------------------------------------------
+//
+// The host writes the five executor images once, on the tile whose B is the
+// dispatcher (`src/device.rs`, `start_executors`), and stages this plan beside
+// the descriptor before it releases that B. B copies the images to every other
+// tile over the NoC, then publishes `IMAGES_READY`. That is tt-metal's shape:
+// the dispatcher core writes each worker's kernel binary and the host waits for
+// the write barrier before it sends the go signal
+// (`tt_metal/impl/dispatch/kernels/cq_dispatch.cpp:857-960`,
+// `tt_metal/impl/program/dispatch.cpp:2414-2417`).
+//
+// The plan lives in [`SCRATCH_AT`], which no launch reads before its first
+// fan-out overwrites it: replication runs once, at boot.
+
+/// The plan's magic word: present means "B, copy these images before you idle".
+pub const REPLICATE_MAGIC: u32 = 0x494D_4701;
+/// The value B leaves in [`IMAGES_READY`] once every acknowledgement has come
+/// back. Distinct from zero and from any stale value a previous process left.
+pub const IMAGES_READY_MAGIC: u32 = 0x5245_4144;
+/// Words of the plan before the images and the rectangles: magic, rectangles,
+/// images.
+const PLAN_HEADER_WORDS: u32 = 3;
+/// The most images one plan may carry. The host stages five; the cap is what
+/// fits the scratch beside the rectangles.
+const PLAN_MAX_IMAGES: u32 = 8;
 /// How many workers have finished this launch's work. One past the scratch.
 pub const DONE_AT: u32 = SCRATCH_AT + SCRATCH_CAPACITY;
 /// Where a refused DRAM read leaves its four arguments, so the host can print
@@ -298,6 +355,167 @@ fn put(mb: Mailbox, k: u32, value: u32) {
 
 fn endpoint(packed: u32) -> (u8, u8) {
     (packed as u8, (packed >> 8) as u8)
+}
+
+// --- copying the executor images -------------------------------------------
+
+/// One NIU #0 register, as this core's own address space names it.
+fn nreg(offset: u64) -> *mut u32 {
+    (Niu::Noc0.base() + offset) as *mut u32
+}
+
+/// The NIU's cumulative write-acknowledgement count: one per unicast write and
+/// one per multicast recipient (`tt_isa::…::niu::WR_ACK_RECEIVED`). This is the
+/// primitive tt-metal's `noc_async_write_barrier` compares a software target
+/// against (`noc_nonblocking_api.h:750-751,873-883`), and the per-ID
+/// `REQS_OUTSTANDING` level cannot stand in for it: it is zero before the just
+/// issued request is counted, so a poll for zero returns early. That is the
+/// early-freeing bug the writer's page fence was changed to this counter for.
+fn wr_acks() -> u32 {
+    // SAFETY: a read-only NIU counter.
+    unsafe { read_volatile(nreg(niu::WR_ACK_RECEIVED)) }
+}
+
+/// One multicast write of this tile's L1 at `src` to every tile of `rect` at
+/// `dst`. The initiator registers are tt-metal's multicast fast write
+/// (`ncrisc_noc_fast_write` with `mcast` set, `noc_nonblocking_api.h:635-636`),
+/// laid out exactly as the compiler's `lower::emit_mcast_request` lays them out:
+/// the far corner in the low half of the rectangle word and the near corner in
+/// the high (`NOC_MULTICAST_COORD`, `noc/noc_parameters.h:348-350`),
+/// `BRCST_PACKET | PATH_RESERVE | RESP_MARKED` and the multicast class on the
+/// static virtual channel (`NOC_MULTICAST_WRITE_VC` = 4,
+/// `dataflow_api_common.h:58`). `BRCST_XY` stays zero — an x-major tree — since
+/// it picks the tree's shape, not its recipients, and ttsim refuses the bit.
+#[inline(never)]
+fn mcast(src: u32, dst: u32, len: u32, rect: u32, me_hi: u32) {
+    use niu::initiator::*;
+    /// `CMD_WR | RESP_MARKED | BRCST_PACKET | VC_STATIC | PATH_RESERVE |
+    /// STATIC_VC(4)`.
+    const CTRL_WORD: u32 = 2 | (1 << 4) | (1 << 5) | (1 << 7) | (1 << 8) | (1 << 15);
+    // SAFETY: initiator 0's registers; the command is not touched while its
+    // `CMD_CTRL` low bit reads 1 (`MemoryMap.md`).
+    unsafe {
+        while read_volatile(nreg(CMD_CTRL)) & 1 != 0 {}
+        write_volatile(nreg(TARG_ADDR_LO), src);
+        write_volatile(nreg(TARG_ADDR_MID), 0);
+        write_volatile(nreg(TARG_ADDR_HI), me_hi);
+        write_volatile(nreg(RET_ADDR_LO), dst);
+        write_volatile(nreg(RET_ADDR_MID), 0);
+        write_volatile(nreg(RET_ADDR_HI), rect);
+        write_volatile(nreg(PACKET_TAG), (TXN_IMAGES_MCAST.index() as u32) << 10);
+        write_volatile(nreg(CTRL), CTRL_WORD);
+        write_volatile(nreg(AT_LEN_BE), len);
+        write_volatile(nreg(AT_DATA), 0);
+        write_volatile(nreg(CMD_CTRL), 1);
+        // `Counters.md:42-43`: a later counter read must not overtake the issue.
+        let _ = read_volatile(nreg(CMD_CTRL));
+    }
+}
+
+/// Tile count of a multicast rectangle word. tt-metal's
+/// `NOC_MULTICAST_COORD` (`noc/noc_parameters.h:348-350`) puts the far corner
+/// in the low half and the near corner in the high half:
+/// `x_end | y_end << 6 | x_start << 12 | y_start << 18`.
+fn rect_tiles(rect: u32) -> u32 {
+    let x_end = rect & 0x3F;
+    let y_end = (rect >> 6) & 0x3F;
+    let x_start = (rect >> 12) & 0x3F;
+    let y_start = (rect >> 18) & 0x3F;
+    if x_end < x_start || y_end < y_start {
+        return 0;
+    }
+    (x_end - x_start + 1) * (y_end - y_start + 1)
+}
+
+/// Copy the five executor images to every other tile of the grid, once: the
+/// host staged them here with the plan, and this tile is the dispatcher.
+///
+/// tt-metal's dispatcher writes each worker's binary over the NoC and the go
+/// signal follows a write barrier (`tt_metal/impl/program/dispatch.cpp:2414-2417`,
+/// `cq_dispatch.cpp:1106-1108`); this is the same order with the plan as the
+/// command and [`IMAGES_READY`] as the go the host waits for. The wait is on
+/// [`wr_acks`], not on a transaction ID's level: a multicast leaves its ID's
+/// counter at `1 - recipients`, and the level is zero before the issue is
+/// counted.
+pub fn replicate_images(mb: Mailbox) {
+    if get(mb, SCRATCH_AT) != REPLICATE_MAGIC {
+        return;
+    }
+    let rects = get(mb, SCRATCH_AT + 1);
+    let images = get(mb, SCRATCH_AT + 2);
+    if images == 0
+        || images > PLAN_MAX_IMAGES
+        || PLAN_HEADER_WORDS + 2 * images + rects > SCRATCH_CAPACITY
+    {
+        fail_in(mb, code::REPLICATE_PLAN);
+    }
+    // This tile's coordinate from its own NIU, not the descriptor's `SELF`:
+    // the descriptor is staged after the executors start, so at this boot it
+    // still holds the previous process's words.
+    let me = crate::noc::me(Niu::Noc0);
+    let me_hi = u32::from(me.0) | (u32::from(me.1) << 6);
+    // Seeded before the first issue, advanced beside each: the target is ahead
+    // of the hardware counter until every acknowledgement has arrived.
+    let mut target = wr_acks();
+    for r in 0..rects {
+        let rect = get(mb, SCRATCH_AT + PLAN_HEADER_WORDS + 2 * images + r);
+        let dests = rect_tiles(rect);
+        if dests == 0 {
+            fail_in(mb, code::REPLICATE_ISSUE);
+        }
+        for i in 0..images {
+            let at = get(mb, SCRATCH_AT + PLAN_HEADER_WORDS + 2 * i);
+            let len = get(mb, SCRATCH_AT + PLAN_HEADER_WORDS + 2 * i + 1);
+            if len == 0 || len > niu::MAX_REQUEST_BYTES || at % 16 != 0 {
+                fail_in(mb, code::REPLICATE_IMAGE);
+            }
+            if dests == 1 {
+                // A rectangle of one tile is a unicast: tt-metal sends a
+                // single-core kernel group's binary the same way
+                // (`ProgramBinaryCommandGenerator`, `program/dispatch.cpp:1735-1785`).
+                let to = Endpoint {
+                    x: ((rect >> 12) & 0x3F) as u8,
+                    y: ((rect >> 18) & 0x3F) as u8,
+                    addr: at,
+                };
+                if noc::issue(
+                    Niu::Noc0,
+                    &Command::Write {
+                        from_local: at,
+                        to,
+                        len,
+                    },
+                    me,
+                    TXN_IMAGES,
+                )
+                .is_err()
+                {
+                    fail_in(mb, code::REPLICATE_ISSUE);
+                }
+                target = target.wrapping_add(1);
+            } else {
+                mcast(at, at, len, rect, me_hi);
+                target = target.wrapping_add(dests);
+            }
+        }
+    }
+    // Every acknowledgement, not merely "accepted": an L1 written half-way is
+    // the image the worker would fetch. The comparison is wrap-safe because
+    // both sides are 32-bit counters that wrap together.
+    loop {
+        publish();
+        if wr_acks() == target {
+            break;
+        }
+    }
+    // A multicast leaves its ID's outstanding counter at `1 - recipients`, and
+    // nothing polls it: the next generation's `crate::noc::reset` clears every
+    // ID before the fan-out runs (`lib.rs`, "Clear NIU transaction ID
+    // counters"). Not cleared here: ttsim refuses a single ID's clear word
+    // (`noc_clear_outstanding_req_cnt=0x80`) and this boot path is exercised
+    // there.
+    put(mb, IMAGES_READY, IMAGES_READY_MAGIC);
+    publish();
 }
 
 // --- the command ring --------------------------------------------------------

@@ -916,6 +916,136 @@ pub(crate) fn hash_words(words: &[u32]) -> u64 {
     })
 }
 
+/// The five executor images, staged once on one tile and copied to the rest
+/// over the NoC.
+///
+/// The host writes them only where [`ImageCopy::source`] names: every other
+/// tile of the grid receives the bytes from the dispatcher's B before its cores
+/// are released (`firmware/src/dispatch.rs`, `replicate_images`). This is
+/// tt-metal's install, where the dispatcher core writes each worker's kernel
+/// binary and a write barrier precedes the go signal
+/// (`tt_metal/impl/program/dispatch.cpp:1708-1785`, `cq_dispatch.cpp:857-960`,
+/// `dispatch.cpp:2414-2417`).
+#[derive(Clone, Debug, Default)]
+pub(crate) struct ImageCopy {
+    /// Where the host wrote the bytes; its B does the copying.
+    pub source: Option<NocCoord>,
+    /// Every other tile of the grid, which must not have them host-written.
+    pub workers: Vec<NocCoord>,
+    /// The workers as maximal rectangles, `[x_start, y_start, x_end, y_end]`,
+    /// so one image travels as one multicast per rectangle (a one-tile
+    /// rectangle is a unicast, as tt-metal sends a single-core kernel group).
+    pub rects: Vec<[u8; 4]>,
+}
+
+/// The image plan lives in B's dump block at the firmware's `SCRATCH_AT`,
+/// which a launch only uses for its fan-out scratch after this copy is done.
+/// See `firmware/src/dispatch.rs`; the constants there and here must agree.
+const IMAGE_PLAN_AT: u32 = 24;
+/// The word B publishes once every image write is acknowledged.
+const IMAGE_READY_AT: u32 = 255;
+/// The plan's first word; the firmware's `REPLICATE_MAGIC`.
+const IMAGE_PLAN_MAGIC: u32 = 0x494D_4701;
+/// What B leaves at [`IMAGE_READY_AT`]; the firmware's `IMAGES_READY_MAGIC`.
+const IMAGE_READY_MAGIC: u32 = 0x5245_4144;
+
+/// Word `k` of B's dump block.
+fn dump_word(k: u32) -> u64 {
+    mailbox::launch::Mailbox::b().dump_offset(k / 16, k % 16)
+}
+
+/// Word `k` of the image plan, in B's dump block at the firmware's
+/// `SCRATCH_AT` (24), not at the block's first word: the descriptor is 0..23.
+fn image_plan_at(k: u32) -> u64 {
+    dump_word(IMAGE_PLAN_AT + k)
+}
+
+/// The word B publishes its completion in.
+fn image_ready_at() -> u64 {
+    dump_word(IMAGE_READY_AT)
+}
+
+/// The five executor images, as `(L1 address, bytes)`, in the order the host
+/// loads them. Every tile's copy is identical and at the same address, so the
+/// dispatcher's source address is also the worker's destination.
+#[cfg(feature = "firmware")]
+fn executor_images() -> [(u32, u32); 5] {
+    use tt_isa::arch::blackhole::l1::roles;
+    [
+        (
+            tt_isa::arch::blackhole::dm::IMAGE_BASE as u32,
+            EXEC_B.len() as u32,
+        ),
+        (roles::BASE[0] as u32, EXEC_ROLES[0].1.len() as u32),
+        (roles::BASE[1] as u32, EXEC_ROLES[1].1.len() as u32),
+        (roles::BASE[2] as u32, EXEC_ROLES[2].1.len() as u32),
+        (
+            tt_isa::arch::blackhole::dm::nc::IMAGE_BASE as u32,
+            EXEC_NC.len() as u32,
+        ),
+    ]
+}
+
+/// Partition `workers` into maximal rectangles of contiguous tiles, rows
+/// merged while the same column run continues. A one-tile rectangle is a
+/// unicast; a larger one is one multicast, exactly the split tt-metal makes
+/// for a kernel group's core ranges (`ProgramBinaryCommandGenerator`,
+/// `tt_metal/impl/program/dispatch.cpp:1735-1785`).
+#[cfg(feature = "firmware")]
+fn worker_rectangles(workers: &[NocCoord]) -> Vec<[u8; 4]> {
+    use std::collections::BTreeMap;
+    let mut rows: BTreeMap<u8, Vec<u8>> = BTreeMap::new();
+    for w in workers {
+        rows.entry(w.y()).or_default().push(w.x());
+    }
+    let mut rects: Vec<[u8; 4]> = Vec::new();
+    // Rectangles open at the previous row, `[x_start, y_start, x_end, y_end]`.
+    let mut open: Vec<[u8; 4]> = Vec::new();
+    let mut previous_y: Option<u8> = None;
+    for (y, xs) in rows.iter_mut() {
+        xs.sort_unstable();
+        xs.dedup();
+        let Some(&first) = xs.first() else {
+            continue;
+        };
+        let mut runs: Vec<(u8, u8)> = Vec::new();
+        let (mut start, mut last) = (first, first);
+        for &x in &xs[1..] {
+            if x != last + 1 {
+                runs.push((start, last));
+                start = x;
+            }
+            last = x;
+        }
+        runs.push((start, last));
+        let contiguous = previous_y.and_then(|p| p.checked_add(1)) == Some(*y);
+        let mut used = vec![false; open.len()];
+        let mut next: Vec<[u8; 4]> = Vec::new();
+        for (x0, x1) in runs {
+            let merged = if contiguous {
+                open.iter().enumerate().find_map(|(i, rect)| {
+                    (!used[i] && rect[0] == x0 && rect[2] == x1).then(|| {
+                        used[i] = true;
+                        [rect[0], rect[1], rect[2], *y]
+                    })
+                })
+            } else {
+                None
+            };
+            next.push(merged.unwrap_or([x0, *y, x1, *y]));
+        }
+        for (i, rect) in open.iter().enumerate() {
+            if !used[i] {
+                rects.push(*rect);
+            }
+        }
+        open = next;
+        previous_y = Some(*y);
+    }
+    rects.extend(open);
+    rects
+}
+
 /// The command ring physically staged on a dispatcher tile: where its slot 0
 /// is, how many slots it has, and the grid whose descriptor is staged beside
 /// it. A module switch is refused while a slot is outstanding because the ring
@@ -974,6 +1104,10 @@ pub struct Device {
     interleaved: Vec<Interleaved>,
     /// Is `exec_b` resident and looping on the tile?
     exec_started: Vec<NocCoord>,
+    /// Where the executor images stand and which tiles are to receive them
+    /// over the NoC (`ImageCopy`). Set by `runtime::run_begin` for a full
+    /// installation and consumed tile by tile by `start_executors`.
+    images: Option<ImageCopy>,
     /// The last generation handed to any core. Device-wide, so a value a core
     /// has run never repeats: the setup program and the launch that follows it
     /// are two different generations even though they are the first two runs.
@@ -1067,6 +1201,7 @@ impl Device {
             dma: None,
             interleaved: Vec::new(),
             exec_started: Vec::new(),
+            images: None,
             launch_seq: 0,
             ring_head: 0,
             placed: Vec::new(),
@@ -2410,8 +2545,20 @@ impl Device {
     /// BRISC (`generate_risc_startup_addr`, `llrt/hal.cpp:126-149`).
     #[cfg(feature = "firmware")]
     fn load_held(&mut self, core: Core, image: &[u8], at: u64) -> Result<(), ttStatus> {
+        self.hold(core, at)?;
+        self.l1_write(at, image)
+    }
+
+    /// Everything [`Device::load_held`] does except writing the image: hold
+    /// `core`, clear the status word, and point it at `at`.
+    ///
+    /// A tile whose images arrive over the NoC uses this: the dispatcher's B
+    /// writes the bytes (`firmware/src/dispatch.rs`, `replicate_images`), and
+    /// the reset state stays the host's, as tt-metal's startup address does
+    /// (`generate_risc_startup_addr`, `llrt/hal.cpp:126-149`).
+    #[cfg(feature = "firmware")]
+    fn hold(&mut self, core: Core, at: u64) -> Result<(), ttStatus> {
         self.set_core_reset(core, true)?;
-        self.l1_write(at, image)?;
         // A stale status word would satisfy the wait before the image runs.
         self.write32(mailbox::STATUS, 0)?;
         let reset_pc = Blackhole::reset_pc_register(core).map_err(|e| {
@@ -2583,6 +2730,7 @@ impl Device {
         // The executor on every tile is gone with the reset; the next launch
         // stages it again instead of waiting on a mailbox nobody will write.
         self.exec_started.clear();
+        self.images = None;
         self.placed.clear();
         // What was staged is only valid until the cores are reset, and the
         // semaphores are no longer known to hold the setup program's values.
@@ -2613,6 +2761,17 @@ impl Device {
     /// `RUNNING`, so the images are fetched through clean caches when the host
     /// then releases the other four (tt-metal: BRISC's mask store, then
     /// `deassert_all_reset`).
+    ///
+    /// The five images are written by the host on one tile only: the tile
+    /// [`ImageCopy::source`] names, whose B is the grid's dispatcher. Its B
+    /// copies them to every other tile over the NoC before this returns
+    /// (`firmware/src/dispatch.rs`, `replicate_images`); a worker is released
+    /// only after the source's B has published every write acknowledgement, so
+    /// no launch ever sees a half-written image. That is tt-metal's install:
+    /// the dispatcher core writes each worker's kernel binary, then a write
+    /// barrier precedes the go signal
+    /// (`tt_metal/impl/program/dispatch.cpp:1708-1785,2414-2417`,
+    /// `tt_metal/impl/dispatch/kernels/cq_dispatch.cpp:857-960`).
     pub fn start_executors(&mut self) -> Result<(), ttStatus> {
         // A build without the `firmware` feature carries no images to start,
         // so a launch in it is refused instead of leaving held cores behind.
@@ -2631,19 +2790,60 @@ impl Device {
             {
                 return Ok(());
             }
+            let tile = self.tile;
+            // Is this tile one the dispatcher copies to, and not the source
+            // itself? Then its images are already in L1 (or about to be, and
+            // this tile's cores are still held), and only the per-core reset
+            // state is the host's to write.
+            let replicated = self.images.as_ref().is_some_and(|copy| {
+                copy.source != Some(tile) && copy.workers.iter().any(|w| *w == tile)
+            });
+            let source = self
+                .images
+                .as_ref()
+                .is_some_and(|copy| copy.source == Some(tile));
             // NC cannot take a reset-PC override (ttsim refuses it), so its image
             // starts through a two-word jump at its reset PC, as every NC image
             // has since the mover.
             for &(core, image, at) in &EXEC_SUBORDINATES {
-                if core == Core::NC {
+                if replicated {
+                    // The bytes are the dispatcher's to place; the jump and the
+                    // status word are the host's, as they are in tt-metal's
+                    // `generate_risc_startup_addr` (`llrt/hal.cpp:126-149`).
+                    if core == Core::NC {
+                        self.hold_nc(at)?;
+                    } else {
+                        self.hold(core, at)?;
+                    }
+                } else if core == Core::NC {
                     self.load_held_nc(image, at)?;
                 } else {
                     self.load_held(core, image, at)?;
                 }
             }
-            self.load_and_start(Core::B, EXEC_B, tt_isa::arch::blackhole::dm::IMAGE_BASE)?;
+            if source {
+                // The plan is in B's dump block before B is released: it reads
+                // it once, copies, and publishes `IMAGES_READY`.
+                self.stage_image_plan()?;
+            } else {
+                // A worker's dump block is not cleared by a boot; a plan word a
+                // previous process left there must not make it copy anything.
+                self.write32(u64::from(image_plan_at(0)), 0)?;
+            }
+            if replicated {
+                self.hold(Core::B, tt_isa::arch::blackhole::dm::IMAGE_BASE)?;
+                self.set_core_reset(Core::B, false)?;
+            } else {
+                self.load_and_start(Core::B, EXEC_B, tt_isa::arch::blackhole::dm::IMAGE_BASE)?;
+            }
             let mb = mailbox::launch::Mailbox::b();
             self.wait_for(mb.status(), |s| s == status::RUNNING)?;
+            if source {
+                // Every worker's image is complete, acknowledged by the NoC,
+                // before any worker's cores are released below.
+                self.await_images()?;
+                self.clear_image_plan()?;
+            }
             // A previous process leaves programs named and generations set; a new
             // executor must not replay them.
             for mb in Self::launch_mailboxes() {
@@ -2654,7 +2854,6 @@ impl Device {
             }
             // This boot cleared the tile's mailboxes behind the staging cache's
             // back.
-            let tile = self.tile;
             self.staged
                 .retain(|&(x, y, _), _| (x, y) != (tile.x(), tile.y()));
             // The tile booted again, so nothing of a module is staged on it.
@@ -2675,6 +2874,121 @@ impl Device {
         }
     }
 
+    /// Record where the executor images will be written and which tiles their
+    /// B is to copy them to. Called by `runtime::run_begin` before the tile
+    /// loop; the host writes the bytes only on `source`.
+    ///
+    /// A tile whose executors already run keeps the images it has, so it is not
+    /// copied to again.
+    #[cfg(feature = "firmware")]
+    pub(crate) fn note_executor_images(&mut self, source: NocCoord, workers: &[NocCoord]) {
+        let workers: Vec<NocCoord> = workers
+            .iter()
+            .copied()
+            .filter(|w| !self.exec_started.iter().any(|t| t == w))
+            .collect();
+        self.images = Some(ImageCopy {
+            source: Some(source),
+            rects: worker_rectangles(&workers),
+            workers,
+        });
+    }
+
+    /// Stage the executor-image plan in B's dump block and clear the word B
+    /// publishes when the copy is acknowledged.
+    #[cfg(feature = "firmware")]
+    fn stage_image_plan(&mut self) -> Result<(), ttStatus> {
+        let copy = self.images.clone().ok_or_else(|| {
+            let status = ttStatus::TT_ERROR_DEVICE;
+            eprintln!("libskamandros: {status}: tile ({}, {}) is the executor-image source but no plan was noted", self.tile.x(), self.tile.y());
+            status
+        })?;
+        let images = executor_images();
+        let mut words: Vec<u32> = Vec::with_capacity(3 + 2 * images.len() + copy.rects.len());
+        words.push(IMAGE_PLAN_MAGIC);
+        words.push(copy.rects.len() as u32);
+        words.push(images.len() as u32);
+        for (at, len) in images {
+            words.push(at);
+            words.push(len);
+        }
+        for [x0, y0, x1, y1] in &copy.rects {
+            // tt-metal's `NOC_MULTICAST_COORD`: far corner in the low half, near
+            // corner in the high half (`noc/noc_parameters.h:348-350`).
+            words.push(
+                u32::from(*x1)
+                    | (u32::from(*y1) << 6)
+                    | (u32::from(*x0) << 12)
+                    | (u32::from(*y0) << 18),
+            );
+        }
+        // The plan and the cleared ready word are the host's last writes before
+        // B is released; the barrier makes them the words B reads.
+        self.write32(u64::from(image_ready_at()), 0)?;
+        self.stage_words(u64::from(image_plan_at(0)), &words)?;
+        self.l1_barrier()?;
+        Ok(())
+    }
+
+    /// Wait for B's `IMAGES_READY` before any worker's cores are released.
+    ///
+    /// A panic during the copy must not look like a slow copy: B's own status
+    /// word is polled beside the ready word, so the failure names its panic
+    /// code instead of timing out at the ready word.
+    #[cfg(feature = "firmware")]
+    fn await_images(&mut self) -> Result<(), ttStatus> {
+        let mb = mailbox::launch::Mailbox::b();
+        let ready = u64::from(image_ready_at());
+        let mut waited = 0u64;
+        let started = std::time::Instant::now();
+        let limit = std::time::Duration::from_nanos(BUDGET).max(SILICON_MIN_WAIT);
+        loop {
+            if self.read32(ready)? == IMAGE_READY_MAGIC {
+                return Ok(());
+            }
+            let state = self.read32(mb.status())?;
+            if state == status::PANICKED {
+                let code = self.read32(mb.panic_code())?;
+                let refused = ttStatus::TT_ERROR_FIRMWARE_PANIC;
+                eprintln!(
+                    "libskamandros: {refused}: the executor-image copy on tile ({}, {}) panicked with code {code}",
+                    self.tile.x(),
+                    self.tile.y()
+                );
+                return Err(refused);
+            }
+            let expired = if self.link.is_simulated() {
+                waited >= BUDGET
+            } else {
+                let elapsed = started.elapsed();
+                if elapsed > POLL_BUSY_WINDOW {
+                    std::thread::sleep(POLL_INTERVAL);
+                }
+                elapsed >= limit
+            };
+            if expired {
+                let (x, y) = (self.tile.x(), self.tile.y());
+                let status = ttStatus::TT_ERROR_FIRMWARE_TIMEOUT;
+                eprintln!(
+                    "libskamandros: {status}: tile ({x}, {y}) did not acknowledge the executor-image copy after {limit:?} (its status is {state:#010x})"
+                );
+                return Err(status);
+            }
+            self.clock(CYCLES_PER_POLL);
+            waited += u64::from(CYCLES_PER_POLL);
+        }
+    }
+
+    /// Take the plan out of L1 once it has been copied, so a later boot of this
+    /// B (after the movers) cannot replay a stale copy.
+    #[cfg(feature = "firmware")]
+    fn clear_image_plan(&mut self) -> Result<(), ttStatus> {
+        let rects = self.images.as_ref().map_or(0, |copy| copy.rects.len());
+        self.write32(u64::from(image_plan_at(0)), 0)?;
+        self.forget_staged(u64::from(image_plan_at(0)), 4 * (3 + 10 + rects as u64));
+        Ok(())
+    }
+
     /// Forget that `tile` runs its executors: after this, the next launch
     /// stages and starts them again.
     ///
@@ -2692,8 +3006,16 @@ impl Device {
     /// at its reset PC.
     #[cfg(feature = "firmware")]
     pub(crate) fn load_held_nc(&mut self, image: &[u8], at: u64) -> Result<(), ttStatus> {
+        self.hold_nc(at)?;
+        self.l1_write(at, image)
+    }
+
+    /// NC's reset state without its image: hold it and write the two-word jump
+    /// at its reset PC. The bytes come from the dispatcher when this tile is a
+    /// worker (`firmware/src/dispatch.rs`, `replicate_images`).
+    #[cfg(feature = "firmware")]
+    fn hold_nc(&mut self, at: u64) -> Result<(), ttStatus> {
         self.set_core_reset(Core::NC, true)?;
-        self.l1_write(at, image)?;
         let stub = tt_isa::arch::blackhole::dm::nc::stub(at);
         let words: Vec<u8> = stub.iter().flat_map(|w| w.to_le_bytes()).collect();
         self.l1_write(tt_isa::arch::blackhole::dm::nc::STUB_AT, &words)?;
@@ -4340,6 +4662,119 @@ mod tests {
                 tt_isa::arch::blackhole::l1::roles::SLOT
             );
         }
+    }
+
+    #[test]
+    #[cfg(feature = "firmware")]
+    fn the_executor_images_are_written_once_and_replicated_before_a_worker_is_released() {
+        // ttsim only: the card's reopen is the oracle for this path, and the
+        // simulator is where the copy's shape is exercised without one.
+        if std::env::var_os(LIB_PATH_ENV).is_none() {
+            return;
+        }
+        let mut device = Device::open().expect("the simulator named by the environment");
+        if device.arch() != Architecture::Blackhole {
+            return;
+        }
+        let source = device.tile_at(0, 0).unwrap();
+        let workers: Vec<NocCoord> = [(1, 0), (0, 1), (1, 1)]
+            .iter()
+            .map(|&(x, y)| device.tile_at(x, y).unwrap())
+            .collect();
+        device.note_executor_images(source, &workers);
+        use tt_isa::arch::blackhole::l1::roles;
+        let images: [(u64, &[u8]); 5] = [
+            (tt_isa::arch::blackhole::dm::IMAGE_BASE, EXEC_B),
+            (roles::BASE[0], EXEC_ROLES[0].1),
+            (roles::BASE[1], EXEC_ROLES[1].1),
+            (roles::BASE[2], EXEC_ROLES[2].1),
+            (tt_isa::arch::blackhole::dm::nc::IMAGE_BASE, EXEC_NC),
+        ];
+        let image_bytes: u64 = images.iter().map(|(_, bytes)| bytes.len() as u64).sum();
+
+        // The dispatcher's boot writes the bytes once and copies them.
+        device.select(source);
+        let before = device.host_l1_bytes();
+        device
+            .start_executors()
+            .expect("the dispatcher boots and copies the images");
+        let written = device.host_l1_bytes() - before;
+
+        // Complete before any enable: no worker's cores have been touched, yet
+        // every byte of every image is already in its L1, exactly as the source
+        // holds it.
+        for &worker in &workers {
+            device.select(worker);
+            for &(at, bytes) in &images {
+                assert_eq!(bytes.len() % 4, 0);
+                for (i, word) in bytes.chunks_exact(4).enumerate() {
+                    let want = u32::from_le_bytes(word.try_into().unwrap());
+                    let got = device.read32(at + 4 * i as u64).unwrap();
+                    assert_eq!(
+                        got, want,
+                        "tile ({}, {}) word {i} of the image at {at:#x} is not the source's",
+                        worker.x(),
+                        worker.y()
+                    );
+                }
+            }
+        }
+
+        // Exactly once: the host wrote the image set on the source, and no
+        // second copy came through the host window.
+        assert!(
+            written >= image_bytes,
+            "the source boot wrote {written} bytes for {image_bytes} bytes of images"
+        );
+        assert!(
+            written < 2 * image_bytes,
+            "the host wrote {written} bytes for {image_bytes} bytes of images, which is more than once"
+        );
+        // A worker's enable is reset state only; its image is the dispatcher's.
+        let before = device.host_l1_bytes();
+        device
+            .start_executors()
+            .expect("the worker boots on its copied image");
+        let config = device.host_l1_bytes() - before;
+        assert!(
+            config < 1024,
+            "releasing a worker wrote {config} bytes: its image came through the host, not the NoC"
+        );
+    }
+
+    #[test]
+    #[cfg(feature = "firmware")]
+    fn the_worker_rectangles_cover_a_harvested_grid_once_without_the_source() {
+        use tt_isa::arch::blackhole::noc::grid::Tensix;
+        let tensix = Tensix::from_enabled_column_count(12).unwrap();
+        let tiles: Vec<NocCoord> = tensix.tiles().collect();
+        let source = tensix
+            .tiles()
+            .find(|t| t.x() == 1 && t.y() == 2)
+            .unwrap();
+        let workers: Vec<NocCoord> = tiles.into_iter().filter(|t| *t != source).collect();
+        let rects = worker_rectangles(&workers);
+        let mut seen = 0u32;
+        for &[x0, y0, x1, y1] in &rects {
+            assert!(x0 <= x1 && y0 <= y1);
+            for y in y0..=y1 {
+                for x in x0..=x1 {
+                    let tile = NocCoord::new(x, y).unwrap();
+                    assert_ne!(tile, source, "the source is in a multicast rectangle");
+                    assert!(
+                        workers.contains(&tile),
+                        "rectangle tile ({x}, {y}) is not a worker"
+                    );
+                    seen += 1;
+                }
+            }
+        }
+        assert_eq!(seen as usize, workers.len(), "the rectangles overlap or miss a worker");
+        // The two DRAM columns (8 and 9) split the twelve into 1..=7 and 10..=14;
+        // the source's row splits the first run again where its own x is
+        // missing. The far run never splits, so three rectangles, and no
+        // multicast across the hole.
+        assert_eq!(rects.len(), 3, "{rects:?}");
     }
 
     #[test]

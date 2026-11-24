@@ -1419,6 +1419,16 @@ fn run_begin(
         return dispatch_launch(device, module, params, grid, dispatcher, record, ring);
     }
 
+    // The five executor images are written once, on the dispatcher tile, and
+    // copied from there to every other tile over the NoC before any worker is
+    // released (`device::start_executors`). The per-tile staging below writes
+    // only the config beside them.
+    #[cfg(feature = "firmware")]
+    if device.arch() == crate::device::Architecture::Blackhole {
+        let workers: Vec<NocCoord> = tiles.iter().skip(1).map(|(_, tile)| *tile).collect();
+        device.note_executor_images(dispatcher, &workers);
+    }
+
     // Every tile is staged. Then the grid is started from one tile, which fans
     // the launch out over the NoC to the rest (`firmware/src/dispatch.rs`);
     // a module too wide for the descriptor's block scratch is started on every

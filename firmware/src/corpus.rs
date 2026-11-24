@@ -66,6 +66,14 @@ where
 pub fn run_exec(mb: Mailbox, icache_mask: u32) -> ! {
     let dispatch = mb == Mailbox::b();
     crate::disable_gathering();
+    // The executor images are already here; every other tile's are not. The
+    // host staged them once with this tile's plan, and the tiles it names hold
+    // their cores until the acknowledgement count proves the copy landed
+    // (`firmware/src/dispatch.rs`, `replicate_images`; tt-metal writes a
+    // worker's binary from its dispatcher core, `cq_dispatch.cpp:857-960`).
+    if dispatch {
+        crate::dispatch::replicate_images(mb);
+    }
     // B invalidates every cache at boot, before the host releases the cores
     // whose images it has just written (tt-metal: BRISC's mask store, then
     // `deassert_all_reset`). The host waits for `RUNNING` after this.
