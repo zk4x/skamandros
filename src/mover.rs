@@ -82,7 +82,9 @@ pub const fn arg_words(kind: ParamKind) -> usize {
     match kind {
         ParamKind::Scalar => 2,
         // A tensor's block is the channel table plus the count and the page.
-        ParamKind::Tensor { .. } => INTERLEAVED_WORDS,
+        // `param_mut` is the same tensor with a declared write, so it takes
+        // the same width.
+        ParamKind::Tensor { .. } | ParamKind::TensorMut { .. } => INTERLEAVED_WORDS,
     }
 }
 

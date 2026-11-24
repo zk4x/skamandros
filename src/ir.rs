@@ -457,7 +457,13 @@ pub enum Op {
     /// DRAM buffer holds. Where the pages live is the launch's business: a
     /// page is named by its index, and the launch hands the mover the DRAM
     /// bank table that index resolves through (tt-metal's tensor accessor).
-    Param { dtype: DType, shape: OpId },
+    /// `mutable` is the text form's `param_mut` declaration; the body's writes
+    /// are what [`crate::compile::written_params`] derives, not this flag.
+    Param {
+        dtype: DType,
+        shape: OpId,
+        mutable: bool,
+    },
     /// A scalar parameter: one word in DRAM, the value a launch argument
     /// carries (the shape `0` in the text form). Its shape is the empty one.
     Variable { dtype: DType },
@@ -2768,11 +2774,19 @@ impl Parser {
                 self.define(name, id)?;
                 self.push(Op::Const { dtype, bits });
             }
-            "param" => {
+            "param" | "param_mut" => {
+                let mutable = key == "param_mut";
                 let dtype = t.dtype()?;
                 let scalar = t.peek_char() == Some('0') && t.rest().trim() == "0";
-                let shape = if scalar {
+                if scalar {
+                    if mutable {
+                        let status = ttStatus::TT_ERROR_PARSE;
+                        eprintln!("libskamandros: {status}: a param_mut names a DRAM tensor, and its shape is not `0`");
+                        return Err(status);
+                    }
                     t.number()?;
+                }
+                let shape = if scalar {
                     OpId::NULL
                 } else {
                     let mut terms = vec![self.term(t)?];
@@ -2788,7 +2802,11 @@ impl Parser {
                 if scalar {
                     self.push(Op::Variable { dtype });
                 } else {
-                    self.push(Op::Param { dtype, shape });
+                    self.push(Op::Param {
+                        dtype,
+                        shape,
+                        mutable,
+                    });
                 }
             }
             "buffer" => {
@@ -2983,8 +3001,18 @@ impl Printer<'_, '_> {
                     Err(_) => return Err(fmt::Error),
                 }
             ),
-            Op::Param { dtype, shape } => {
-                write!(self.f, "{} = param {} ", self.name(id), dtype.name())?;
+            Op::Param {
+                dtype,
+                shape,
+                mutable,
+            } => {
+                write!(
+                    self.f,
+                    "{} = {} {} ",
+                    self.name(id),
+                    if mutable { "param_mut" } else { "param" },
+                    dtype.name()
+                )?;
                 let terms: Vec<OpId> = match *k.at(shape) {
                     Op::Shape(ref ops) => ops.to_vec(),
                     _ => Vec::new(),

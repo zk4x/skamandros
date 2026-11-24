@@ -286,6 +286,165 @@ grid 1,1
     );
 }
 
+/// A `param_mut` the body writes compiles, and its variant is `TensorMut`.
+#[test]
+fn a_written_param_mut_compiles_as_tensor_mut() {
+    const PROGRAM: &str = "\
+%in = param f32 1024
+%out = param_mut f32 1024
+%b = buffer f32 32,32
+copy 32,32 %b [0] = %in [0]
+copy 32,32 %out [0] = %b [0]
+grid 1,1
+";
+    let k = Kernel::parse(PROGRAM).expect("param_mut parses");
+    let m = compile::compile(&k).expect("a written param_mut compiles");
+    assert_eq!(
+        m.params,
+        vec![
+            ParamKind::Tensor { page: 4096 },
+            ParamKind::TensorMut { page: 4096 }
+        ]
+    );
+    assert_eq!(m.written, vec![1], "the body writes parameter 1");
+}
+
+/// A `param_mut` the body never writes is refused by name, not silently treated
+/// as a read-only parameter.
+#[test]
+fn an_unwritten_param_mut_is_refused() {
+    const PROGRAM: &str = "\
+%in = param f32 1024
+%out = param_mut f32 1024
+%b = buffer f32 32,32
+copy 32,32 %b [0] = %in [0]
+grid 1,1
+";
+    let k = Kernel::parse(PROGRAM).expect("param_mut parses");
+    assert_eq!(
+        compile::compile(&k).err(),
+        Some(ttStatus::TT_ERROR_PARAM_MUT_UNWRITTEN),
+        "an unwritten param_mut is a declaration error"
+    );
+}
+
+/// The leniency: a `param` the body writes keeps compiling, and the write still
+/// reaches the launch's derived set.
+#[test]
+fn a_written_param_is_recorded_in_the_write_set() {
+    const PROGRAM: &str = "\
+%in = param f32 1024
+%out = param f32 1024
+%b = buffer f32 32,32
+copy 32,32 %b [0] = %in [0]
+copy 32,32 %out [0] = %b [0]
+grid 1,1
+";
+    let k = Kernel::parse(PROGRAM).expect("param parses");
+    let m = compile::compile(&k).expect("a written param compiles");
+    assert_eq!(m.params[1], ParamKind::Tensor { page: 4096 });
+    assert_eq!(m.written, vec![1], "the write set does not need param_mut");
+}
+
+/// A program that only reads its parameters has an empty write set, so the
+/// launch does not record a buffer it never writes.
+#[test]
+fn a_read_only_program_has_an_empty_write_set() {
+    const PROGRAM: &str = "\
+%in = param f32 1024
+%out = param f32 1024
+%b = buffer f32 32,32
+copy 32,32 %b [0] = %in [0]
+copy 32,32 %out [0] = %b [0]
+grid 1,1
+";
+    let k = Kernel::parse(PROGRAM).expect("the program parses");
+    let m = compile::compile(&k).expect("it compiles");
+    assert_eq!(m.written, vec![1], "out is written");
+    let read_only = PROGRAM.replace(
+        "copy 32,32 %out [0] = %b [0]\n",
+        "load 32,32 %v = %b [0]\n%n = neg %v\nstore 32,32 %b [0] = %n\n",
+    );
+    let k = Kernel::parse(&read_only).expect("the read-only program parses");
+    let m = compile::compile(&k).expect("it compiles");
+    assert!(m.written.is_empty(), "no parameter is written: {:?}", m.written);
+}
+
+/// A write set names each written parameter once, however many writes the body
+/// makes, and never the read-only input.
+#[test]
+fn the_write_set_names_each_written_parameter_once() {
+    const PROGRAM: &str = "\
+%in = param f32 2048
+%out0 = param f32 2048
+%out1 = param f32 1024
+%b = buffer f32 32,64
+copy 32,32 %b [0] = %in [0]
+copy 32,32 %b [1] = %in [1]
+copy 32,32 %out0 [0] = %b [0]
+copy 32,32 %out0 [1] = %b [1]
+copy 32,32 %out1 [0] = %b [0]
+grid 1,1
+";
+    let k = Kernel::parse(PROGRAM).expect("the program parses");
+    let m = compile::compile(&k).expect("the program compiles");
+    assert_eq!(m.written, vec![1, 2], "out0 and out1, once each");
+}
+
+/// `param_mut` round-trips through the text form, so a dump and a reparse keep
+/// the declaration.
+#[test]
+fn param_mut_round_trips_through_the_text_form() {
+    const PROGRAM: &str = "\
+%in = param f32 1024
+%out = param_mut f32 1024
+%b = buffer f32 32,32
+copy 32,32 %b [0] = %in [0]
+copy 32,32 %out [0] = %b [0]
+grid 1,1
+";
+    let k = Kernel::parse(PROGRAM).expect("param_mut parses");
+    let text = k.to_string();
+    assert!(
+        text.contains("%out = param_mut f32 1024\n"),
+        "the declaration keeps its keyword: {text}"
+    );
+    let again = Kernel::parse(PROGRAM).expect("the source parses a second time");
+    assert_eq!(again.to_string(), text, "the text form is stable");
+}
+
+/// A scalar cannot be declared `param_mut`: it is a launch argument value, not
+/// a DRAM buffer with a write.
+#[test]
+fn a_scalar_param_mut_is_refused() {
+    let err = Kernel::parse("%x = param_mut i32 0\n").expect_err("a scalar param_mut is not a program");
+    assert_eq!(err, ttStatus::TT_ERROR_PARSE);
+}
+
+/// `TensorMut` takes exactly `Tensor`'s argument width and leaves the launch's
+/// argument block the same size; the declaration changes nothing at runtime.
+#[test]
+fn tensor_mut_and_tensor_take_the_same_argument_width() {
+    const READ_ONLY: &str = "\
+%in = param f32 1024
+%out = param f32 1024
+%b = buffer f32 32,32
+copy 32,32 %b [0] = %in [0]
+copy 32,32 %out [0] = %b [0]
+grid 1,1
+";
+    let mutable = READ_ONLY.replace("%out = param f32", "%out = param_mut f32");
+    let tensor = compile::compile(&Kernel::parse(READ_ONLY).expect("param parses"))
+        .expect("param compiles");
+    let tensor_mut = compile::compile(&Kernel::parse(&mutable).expect("param_mut parses"))
+        .expect("param_mut compiles");
+    assert_eq!(
+        crate::mover::arg_words(ParamKind::Tensor { page: 4096 }),
+        crate::mover::arg_words(ParamKind::TensorMut { page: 4096 })
+    );
+    assert_eq!(tensor.args_words, tensor_mut.args_words);
+}
+
 /// Load, compute, store: the same unified program produces the three compute
 /// programs as well as the two mover ones.
 #[test]

@@ -48,6 +48,12 @@ pub fn compile(k: &Kernel) -> Result<Module, ttStatus> {
     // leave a program this accepts, so a pass cannot hand a broken kernel to
     // the lowering.
     k.verify()?;
+    // The write set is derived from the staged body, not declared: a `param`
+    // the body writes is accepted and recorded, which keeps every existing
+    // program compiling; a `param_mut` the body never writes is refused by
+    // name, because the declaration promised a write.
+    let written = written_params(k);
+    check_param_mut(k, &written)?;
     if std::env::var_os("SKAM_IR").is_some() {
         eprintln!("--- virtual kernel ---\n{k}");
     }
@@ -60,6 +66,7 @@ pub fn compile(k: &Kernel) -> Result<Module, ttStatus> {
         let mut machine = k.lower_at(data_base)?;
         passes(&mut machine)?;
         let mut module = machine.render(data_base)?;
+        module.written = written.clone();
         // Both encodings of the compute programs count: the card stages
         // `silicon_cores` and the simulator `cores`, and the block must hold
         // whichever the target runs.
@@ -205,6 +212,7 @@ pub fn render(m: &MachineKernel, program_end: u32) -> Result<Module, ttStatus> {
     let mut module = Module {
         grid: m.grid.clone(),
         params: m.params.clone(),
+        written: Vec::new(),
         mcast_base,
         mcast_sites: m.mcast.len() as u32,
         coords: m.coords,
@@ -246,7 +254,9 @@ fn module_params_words(params: &[ParamKind]) -> u32 {
     params
         .iter()
         .map(|kind| match kind {
-            ParamKind::Tensor { .. } => crate::mover::INTERLEAVED_WORDS as u32,
+            ParamKind::Tensor { .. } | ParamKind::TensorMut { .. } => {
+                crate::mover::INTERLEAVED_WORDS as u32
+            }
             ParamKind::Scalar => 2,
         })
         .sum()
@@ -300,14 +310,74 @@ pub fn parameter_kinds(k: &Kernel) -> Vec<ParamKind> {
             // A tensor's page is one 32x32 tile of its dtype: the unit every
             // mover access names, and the size a contiguous buffer is
             // described with.
-            crate::ir::Op::Param { dtype, .. } => kinds.push(ParamKind::Tensor {
-                page: crate::lower::TILE_DATUMS * u32::from(dtype.bytes()),
-            }),
+            crate::ir::Op::Param { dtype, mutable, .. } => {
+                let page = crate::lower::TILE_DATUMS * u32::from(dtype.bytes());
+                kinds.push(if mutable {
+                    ParamKind::TensorMut { page }
+                } else {
+                    ParamKind::Tensor { page }
+                });
+            }
             crate::ir::Op::Variable { .. } => kinds.push(ParamKind::Scalar),
             _ => {}
         }
     }
     kinds
+}
+
+/// The ordinals (into [`parameter_kinds`]) of the parameters this program
+/// writes, derived from the body after `add_movers`: every write of a DRAM
+/// parameter is a [`crate::ir::Op::Copy`] whose destination is the parameter,
+/// and a [`crate::ir::Op::Store`] into one is the same write before the movers
+/// stage it. The declaration (`param`/`param_mut`) is not consulted, so an
+/// existing `param` that is written stays in the set and an unwritten
+/// `param_mut` is caught by [`check_param_mut`] instead of silently accepted.
+pub fn written_params(k: &Kernel) -> Vec<u32> {
+    use crate::ir::Op;
+    let mut ordinals = std::collections::BTreeMap::new();
+    let mut ordinal = 0u32;
+    for (id, op) in k.ops() {
+        if matches!(op, Op::Param { .. } | Op::Variable { .. }) {
+            ordinals.insert(id, ordinal);
+            ordinal += 1;
+        }
+    }
+    let mut written = std::collections::BTreeSet::new();
+    for (_, op) in k.ops() {
+        let destination = match *op {
+            Op::Copy { dst, .. } => Some(dst),
+            Op::Store { buffer, .. } => Some(buffer),
+            _ => None,
+        };
+        if let Some(ordinal) = destination.and_then(|id| ordinals.get(&id)) {
+            written.insert(*ordinal);
+        }
+    }
+    written.into_iter().collect()
+}
+
+/// Refuse a `param_mut` whose body never writes it. The other direction is
+/// accepted on purpose: a `param` the body writes is recorded in the launch's
+/// write set, because the write set is derived ([`written_params`]) and every
+/// program written before `param_mut` existed declares its output as `param`.
+fn check_param_mut(k: &Kernel, written: &[u32]) -> Result<(), ttStatus> {
+    let mut ordinal = 0u32;
+    for (id, op) in k.ops() {
+        match *op {
+            crate::ir::Op::Param { mutable: true, .. } => {
+                if !written.contains(&ordinal) {
+                    let status = ttStatus::TT_ERROR_PARAM_MUT_UNWRITTEN;
+                    let name = k.names.get(&id).map(String::as_str).unwrap_or("?");
+                    eprintln!("libskamandros: {status}: parameter {ordinal} ({name}, {id:?}) is declared param_mut but the program never writes it; declare it param if it is read-only");
+                    return Err(status);
+                }
+                ordinal += 1;
+            }
+            crate::ir::Op::Param { .. } | crate::ir::Op::Variable { .. } => ordinal += 1,
+            _ => {}
+        }
+    }
+    Ok(())
 }
 
 /// The launch's grid: the two terms of the program's `grid` op.

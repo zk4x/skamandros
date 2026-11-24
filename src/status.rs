@@ -530,6 +530,17 @@ pub enum ttStatus {
     /// command queue's depth is the ring's depth, and the slot the next launch
     /// would fill must not overwrite argument arrays the card has not read.
     TT_ERROR_QUEUE_FULL = 200,
+    /// A launch timed out (`TT_ERROR_FIRMWARE_TIMEOUT`) and left a tile
+    /// stranded. Every later launch, install or copy is refused with this until
+    /// the device is closed and reopened (`ttRelease` then `ttInit`), which is
+    /// the reset a person performs; the latch is never cleared by cleanup on the
+    /// same stranded tile.
+    TT_ERROR_DEVICE_WEDGED = 201,
+    /// A parameter declared `param_mut` is never written by the program's body.
+    /// The declaration promised a write; a read-only parameter is `param`.
+    /// The opposite direction is accepted: a `param` the body writes is
+    /// recorded in the launch's derived write set.
+    TT_ERROR_PARAM_MUT_UNWRITTEN = 202,
 }
 
 impl ttStatus {
@@ -731,6 +742,8 @@ impl ttStatus {
             ttStatus::TT_ERROR_FILL_VALUE => "TT_ERROR_FILL_VALUE",
             ttStatus::TT_ERROR_FILL_CAST => "TT_ERROR_FILL_CAST",
             ttStatus::TT_ERROR_QUEUE_FULL => "TT_ERROR_QUEUE_FULL",
+            ttStatus::TT_ERROR_DEVICE_WEDGED => "TT_ERROR_DEVICE_WEDGED",
+            ttStatus::TT_ERROR_PARAM_MUT_UNWRITTEN => "TT_ERROR_PARAM_MUT_UNWRITTEN",
         }
     }
 }

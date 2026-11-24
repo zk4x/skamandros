@@ -21,6 +21,8 @@
 //! (tt-metal's launch message and kernel-text offset).
 
 use std::sync::Mutex;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Arc;
 
 use crate::compile::Module;
 use crate::device::Device;
@@ -633,6 +635,11 @@ pub fn init() -> Result<(), ttStatus> {
 pub fn release() -> Result<(), ttStatus> {
     let mut device = lock()?;
     let result = match device.as_mut() {
+        // A wedged device is not touched: the clock change would be a card
+        // access the timeout latch exists to refuse, and the latch is cleared
+        // only by the reopen `init` performs, never by `ttRelease`. Dropping the
+        // `Device` below is what makes that reopen possible.
+        Some(device) if device.is_wedged() => Ok(()),
         Some(device) => device.set_power_state(false),
         None => Ok(()),
     };
@@ -716,35 +723,48 @@ enum Cell {
 #[derive(Clone, Debug)]
 pub struct Pending {
     cells: Vec<Cell>,
+    /// Shared by every clone: a launch can be waited for twice — the queue's
+    /// event and the check-6 write-conflict wait clone the same value — and a
+    /// ring slot's done word can be overwritten by a later lap before the
+    /// second waiter runs. The first successful wait records completion here,
+    /// so the second is idempotent without reading a reused word.
+    complete: Arc<AtomicBool>,
 }
 
 impl Pending {
+    fn new(cells: Vec<Cell>) -> Self {
+        Self {
+            cells,
+            complete: Arc::new(AtomicBool::new(false)),
+        }
+    }
+
     /// A pending with nothing behind it: a user event.
     #[must_use]
     pub fn empty() -> Self {
-        Self { cells: Vec::new() }
+        let pending = Self::new(Vec::new());
+        pending.complete.store(true, Ordering::Relaxed);
+        pending
     }
 
     /// A launch the host started on `tiles`, each of which acks its own mailbox.
     fn acks(cells: Vec<(NocCoord, u32)>) -> Self {
-        Self {
-            cells: cells
+        Self::new(
+            cells
                 .into_iter()
                 .map(|(tile, generation)| Cell::Ack { tile, generation })
                 .collect(),
-        }
+        )
     }
 
     /// A launch the dispatcher consumed from ring `slot`: its done word is where
     /// the host hears about it.
     fn slot(tile: NocCoord, at: u32, generation: u32) -> Self {
-        Self {
-            cells: vec![Cell::Done {
-                tile,
-                at,
-                generation,
-            }],
-        }
+        Self::new(vec![Cell::Done {
+            tile,
+            at,
+            generation,
+        }])
     }
 
     /// The `(tile, generation)` each cell reports.
@@ -758,6 +778,9 @@ impl Pending {
 
     /// Whether every started cell has reported, without waiting.
     pub fn is_complete(&self, device: &mut Device) -> Result<bool, ttStatus> {
+        if self.complete.load(Ordering::Relaxed) {
+            return Ok(true);
+        }
         for cell in &self.cells {
             match *cell {
                 Cell::Ack { tile, generation } => {
@@ -779,12 +802,17 @@ impl Pending {
                 }
             }
         }
+        self.complete.store(true, Ordering::Relaxed);
         Ok(true)
     }
 
     /// Wait for every started cell, reporting the first panic or timeout.
-    /// Idempotent: neither `ACK` nor a done word is cleared by its launch.
+    /// Idempotent: neither `ACK` nor a done word is cleared by its launch, and a
+    /// completion already recorded here survives a ring slot's reuse.
     pub fn await_all(&self, device: &mut Device) -> Result<(), ttStatus> {
+        if self.complete.load(Ordering::Relaxed) {
+            return Ok(());
+        }
         for cell in &self.cells {
             match *cell {
                 Cell::Ack { tile, generation } => {
@@ -825,6 +853,7 @@ impl Pending {
                 eprintln!("[launch] await: cell complete");
             }
         }
+        self.complete.store(true, Ordering::Relaxed);
         Ok(())
     }
 }
@@ -879,19 +908,58 @@ pub fn begin(
     params: &[u64],
     grid: [u32; 2],
 ) -> Result<Pending, ttStatus> {
+    // A device a timeout left stranded refuses before any card access; the
+    // latch's only clear is a reopen (`runtime::init`).
+    device.refuse_if_wedged()?;
+    // The addresses this launch writes, from the compiler's body-derived set.
+    // A launch that would write one an unfinished launch wrote waits for that
+    // launch first: two launches racing one answer buffer are invisible to a
+    // per-launch check (`wait_for_written_buffers`).
+    let written = written_addresses(module, params);
+    device.wait_for_written_buffers(&written, module.hash)?;
     let before = device.host_l1_bytes();
-    let result = run_begin(device, module, params, grid);
-    if debug_enabled() {
-        let after = device.host_l1_bytes();
-        eprintln!(
-            "launch: host L1 bytes {} -> {} (this launch staged {}), host DRAM bytes {}",
-            before,
-            after,
-            after - before,
-            device.host_dram_bytes(),
-        );
+    match run_begin(device, module, params, grid) {
+        Ok(pending) => {
+            if debug_enabled() {
+                let after = device.host_l1_bytes();
+                eprintln!(
+                    "launch: host L1 bytes {} -> {} (this launch staged {}), host DRAM bytes {}",
+                    before,
+                    after,
+                    after - before,
+                    device.host_dram_bytes(),
+                );
+            }
+            device.note_written_buffers(written, pending.clone(), module.hash);
+            Ok(pending)
+        }
+        Err(status) => Err(status),
     }
-    result
+}
+
+/// The DRAM addresses of the parameters the compiler says this launch writes,
+/// in parameter order. Scalars are never in [`Module::written`]; the ordinals
+/// come from [`crate::compile::written_params`] over the same parameter list.
+fn written_addresses(module: &Module, params: &[u64]) -> Vec<u64> {
+    let mut addresses = Vec::with_capacity(module.written.len());
+    for &ordinal in &module.written {
+        let index = ordinal as usize;
+        match module.params.get(index) {
+            Some(crate::compile::ParamKind::Tensor { .. })
+            | Some(crate::compile::ParamKind::TensorMut { .. }) => {
+                addresses.push(
+                    *params
+                        .get(index)
+                        .expect("a written parameter has a launch argument"),
+                );
+            }
+            Some(crate::compile::ParamKind::Scalar) => {
+                unreachable!("written_params only returns tensor parameters")
+            }
+            None => unreachable!("written_params only returns declared parameters"),
+        }
+    }
+    addresses
 }
 
 fn run(
@@ -1031,7 +1099,9 @@ fn args_for(
             // `quasar_32_arch.yaml`'s `dram_view_size`), and using Blackhole's
             // 4 GiB stride here names channel 3 of a two-channel part.
             let channel_bytes = device.dram_channel_bytes()?;
-            let crate::compile::ParamKind::Tensor { .. } = *kind else {
+            let (crate::compile::ParamKind::Tensor { .. }
+            | crate::compile::ParamKind::TensorMut { .. }) = *kind
+            else {
                 args.push(word as u32);
                 args.push(0);
                 continue;

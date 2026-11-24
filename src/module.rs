@@ -19,6 +19,17 @@ pub enum ParamKind {
         /// One page's byte size, from the parameter's dtype (a 32x32 tile).
         page: u32,
     },
+    /// A tensor parameter the program declared with `param_mut`, the
+    /// declaration form for a buffer the body writes. Its argument block and
+    /// its runtime treatment are exactly [`ParamKind::Tensor`]'s; the variant
+    /// records the declaration so a `param_mut` the body never writes can be
+    /// refused. The *write set* is still derived from the body
+    /// ([`Module::written`]): a `param` the body writes is accepted and
+    /// recorded there, so every older program keeps compiling unchanged.
+    TensorMut {
+        /// One page's byte size, from the parameter's dtype (a 32x32 tile).
+        page: u32,
+    },
 }
 
 /// One grid extent, resolved at launch from the scalar arguments. A `Dim` is a
@@ -73,6 +84,15 @@ pub struct Module {
     pub grid: [GridTerm; 2],
     /// One launch argument per parameter, in program order.
     pub params: Vec<ParamKind>,
+    /// The ordinals (into [`Module::params`]) of the parameters this program
+    /// writes, derived from its body after the movers are staged: a `Copy`
+    /// whose destination is a parameter, or a `Store` into one. The set is
+    /// derived, never declared, because that is the only direction that does
+    /// not reject the 500-odd existing programs that say `param` and write it.
+    /// A launch records the DRAM addresses behind these ordinals so the next
+    /// launch that writes one waits for it (tt-metal's first-write stall,
+    /// `impl/buffers/dispatch.cpp:83-84`, `:730-751`).
+    pub written: Vec<u32>,
     /// The inbound mover program (DRAM into L1), words.
     pub reader: Vec<u32>,
     /// The outbound mover program (L1 into DRAM), words.

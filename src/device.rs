@@ -1067,6 +1067,17 @@ pub(crate) struct Ring {
     pub grid: [u32; 2],
 }
 
+/// One unfinished launch's written DRAM buffers: the addresses its parameters
+/// name that the program writes, the cell that reports its completion, and the
+/// module it launched (for the message). A later launch that writes one of
+/// these addresses waits here first (tt-metal's first-write stall,
+/// `impl/buffers/dispatch.cpp:83-84`, `:730-751`).
+struct OutstandingWrites {
+    addresses: Vec<u64>,
+    pending: crate::runtime::Pending,
+    module: u64,
+}
+
 /// One Tenstorrent chip, reached through a TLB window.
 ///
 /// The transport is one field: [`Link::Sim`] is the `dlopen`ed simulator, and
@@ -1166,6 +1177,17 @@ pub struct Device {
     /// the host path issues through this driver.
     host_l1_bytes: u64,
     host_dram_bytes: u64,
+    /// Launches that are still outstanding, with the DRAM parameters they
+    /// write. A new launch that writes one of those addresses waits for the
+    /// older launch before it stages anything (check 6: a per-launch check
+    /// cannot see two launches racing the same answer buffer).
+    outstanding_writes: Vec<OutstandingWrites>,
+    /// A `TT_ERROR_FIRMWARE_TIMEOUT` leaves a stranded tile: every later
+    /// launch, install or copy is refused with [`ttStatus::TT_ERROR_DEVICE_WEDGED`]
+    /// until the device is closed and opened again (`ttInit`'s reopen), which
+    /// is exactly the reset-then-reopen a person performs. Cleared only by
+    /// [`Device::new`], never by [`Device::quiesce`] or `ttRelease`.
+    wedged: bool,
 }
 
 impl Device {
@@ -1216,6 +1238,8 @@ impl Device {
             program_cache: crate::program_cache::ProgramCache::default(),
             host_l1_bytes: 0,
             host_dram_bytes: 0,
+            outstanding_writes: Vec::new(),
+            wedged: false,
         }
     }
 
@@ -2116,6 +2140,7 @@ impl Device {
         handle: u64,
         bytes: &[u8],
     ) -> Result<(), ttStatus> {
+        self.refuse_if_wedged()?;
         let (page, base) = match self.interleaved_at(handle) {
             Some(layout) => (layout.page as usize, layout.base.clone()),
             None => {
@@ -2216,6 +2241,7 @@ impl Device {
 
     /// Write `bytes` to DRAM at a flat address.
     pub fn dram_write(&mut self, address: u64, bytes: &[u8]) -> Result<(), ttStatus> {
+        self.refuse_if_wedged()?;
         self.dram_dirty = true;
         self.host_dram_bytes = self.host_dram_bytes.saturating_add(bytes.len() as u64);
         if address & INTERLEAVED_TAG != 0 {
@@ -2342,6 +2368,7 @@ impl Device {
 
     /// Write into this tile's L1.
     pub fn l1_write(&mut self, address: u64, bytes: &[u8]) -> Result<(), ttStatus> {
+        self.refuse_if_wedged()?;
         // A direct write invalidates what `stage_words` remembered over this
         // range: the cache may only claim what is actually in L1. A staging
         // range and a later partial write of the same words overlap, so every
@@ -2381,6 +2408,7 @@ impl Device {
     }
 
     fn l1_write_uncached(&mut self, address: u64, bytes: &[u8]) -> Result<(), ttStatus> {
+        self.refuse_if_wedged()?;
         self.check_l1(address, bytes.len())?;
         self.host_l1_bytes = self.host_l1_bytes.saturating_add(bytes.len() as u64);
         let tile = self.tile;
@@ -2400,6 +2428,7 @@ impl Device {
     /// need not happen. The cache is per tile and address, and a direct
     /// [`Device::l1_write`] to the same address drops the entry.
     pub fn stage_words(&mut self, at: u64, words: &[u32]) -> Result<(), ttStatus> {
+        self.refuse_if_wedged()?;
         if words.is_empty() {
             return Ok(());
         }
@@ -2499,6 +2528,90 @@ impl Device {
         self.installed_ring = None;
     }
 
+    /// Is a timeout still latched on this device?
+    pub(crate) fn is_wedged(&self) -> bool {
+        self.wedged
+    }
+
+    /// Refuse work on a device a timeout left stranded, before any card access.
+    ///
+    /// The only clear is a fresh [`Device`] (`ttInit` after `ttRelease`), which
+    /// performs the reset a person would: the latch must not survive a reopen,
+    /// and it must not be cleared by cleanup (`quiesce`) that runs on the same
+    /// stranded tile.
+    pub(crate) fn refuse_if_wedged(&self) -> Result<(), ttStatus> {
+        if !self.wedged {
+            return Ok(());
+        }
+        let status = ttStatus::TT_ERROR_DEVICE_WEDGED;
+        eprintln!(
+            "libskamandros: {status}: a launch timed out earlier on this device and left a tile stranded; reset the device and reopen it (`ttRelease` then `ttInit`) before another launch, install or copy"
+        );
+        Err(status)
+    }
+
+    /// Wait for every outstanding launch that wrote one of `addresses`, then
+    /// let the caller stage its own.
+    ///
+    /// Finished entries are dropped first, so a long-lived device does not
+    /// grow a history of completed launches. A conflict prints the buffer and
+    /// both modules, then waits on the older launch's own completion cells —
+    /// the ring's done word or the tile's `ACK` — exactly as the install path
+    /// already waits for a ring slot.
+    pub(crate) fn wait_for_written_buffers(
+        &mut self,
+        addresses: &[u64],
+        module: u64,
+    ) -> Result<(), ttStatus> {
+        let mut at = 0usize;
+        while at < self.outstanding_writes.len() {
+            let pending = self.outstanding_writes[at].pending.clone();
+            if pending.is_complete(self)? {
+                self.outstanding_writes.swap_remove(at);
+            } else {
+                at += 1;
+            }
+        }
+        let mut index = 0usize;
+        while index < self.outstanding_writes.len() {
+            let conflict = self.outstanding_writes[index]
+                .addresses
+                .iter()
+                .find(|address| addresses.contains(address))
+                .copied();
+            let Some(address) = conflict else {
+                index += 1;
+                continue;
+            };
+            let older = self.outstanding_writes[index].module;
+            let pending = self.outstanding_writes[index].pending.clone();
+            eprintln!(
+                "libskamandros: launch of module {module:#x} writes DRAM buffer {address:#x}, which the unfinished launch of module {older:#x} also writes; waiting for it (tt-metal's first-write stall, impl/buffers/dispatch.cpp:83-84)"
+            );
+            pending.await_all(self)?;
+            index += 1;
+        }
+        Ok(())
+    }
+
+    /// Record a started launch's written DRAM buffers for the next launch's
+    /// conflict check.
+    pub(crate) fn note_written_buffers(
+        &mut self,
+        addresses: Vec<u64>,
+        pending: crate::runtime::Pending,
+        module: u64,
+    ) {
+        if addresses.is_empty() {
+            return;
+        }
+        self.outstanding_writes.push(OutstandingWrites {
+            addresses,
+            pending,
+            module,
+        });
+    }
+
     /// Forget what `stage_words` remembered about every tile but `tile`: the
     /// on-card dispatcher writes the workers' argument blocks over the NoC,
     /// while this tile's are the ones the host wrote here.
@@ -2530,6 +2643,7 @@ impl Device {
     /// Load `image` into L1 and start `core` on it.
     #[cfg(feature = "firmware")]
     pub fn load_and_start(&mut self, core: Core, image: &[u8], at: u64) -> Result<(), ttStatus> {
+        self.refuse_if_wedged()?;
         self.load_held(core, image, at)?;
         self.set_core_reset(core, false)
     }
@@ -2545,6 +2659,7 @@ impl Device {
     /// BRISC (`generate_risc_startup_addr`, `llrt/hal.cpp:126-149`).
     #[cfg(feature = "firmware")]
     fn load_held(&mut self, core: Core, image: &[u8], at: u64) -> Result<(), ttStatus> {
+        self.refuse_if_wedged()?;
         self.hold(core, at)?;
         self.l1_write(at, image)
     }
@@ -2558,6 +2673,7 @@ impl Device {
     /// (`generate_risc_startup_addr`, `llrt/hal.cpp:126-149`).
     #[cfg(feature = "firmware")]
     fn hold(&mut self, core: Core, at: u64) -> Result<(), ttStatus> {
+        self.refuse_if_wedged()?;
         self.set_core_reset(core, true)?;
         // A stale status word would satisfy the wait before the image runs.
         self.write32(mailbox::STATUS, 0)?;
@@ -2677,6 +2793,7 @@ impl Device {
                 // reset from one blocked inside its program.
                 let (x, y) = (self.tile.x(), self.tile.y());
                 let status = ttStatus::TT_ERROR_FIRMWARE_TIMEOUT;
+                self.wedged = true;
                 eprintln!("libskamandros: {status}: no answer at {address:#x} on tile ({x}, {y}) after {limit:?}; it still reads {value:#010x}");
                 return Err(status);
             }
@@ -3006,6 +3123,7 @@ impl Device {
     /// at its reset PC.
     #[cfg(feature = "firmware")]
     pub(crate) fn load_held_nc(&mut self, image: &[u8], at: u64) -> Result<(), ttStatus> {
+        self.refuse_if_wedged()?;
         self.hold_nc(at)?;
         self.l1_write(at, image)
     }
@@ -3015,6 +3133,7 @@ impl Device {
     /// worker (`firmware/src/dispatch.rs`, `replicate_images`).
     #[cfg(feature = "firmware")]
     fn hold_nc(&mut self, at: u64) -> Result<(), ttStatus> {
+        self.refuse_if_wedged()?;
         self.set_core_reset(Core::NC, true)?;
         let stub = tt_isa::arch::blackhole::dm::nc::stub(at);
         let words: Vec<u8> = stub.iter().flat_map(|w| w.to_le_bytes()).collect();
@@ -3046,6 +3165,7 @@ impl Device {
     /// same words there already. The launch message names the address; it does
     /// not carry the program (tt-metal's `kernel_text_offset`).
     pub fn place(&mut self, at: u32, words: &[u32]) -> Result<(), ttStatus> {
+        self.refuse_if_wedged()?;
         if words.is_empty() {
             let status = ttStatus::TT_ERROR_EMPTY_PROGRAM;
             eprintln!("libskamandros: {status}: a program of no words was given to place at {at:#x}");
@@ -3087,6 +3207,7 @@ impl Device {
         words: u32,
         args: u32,
     ) -> Result<(), ttStatus> {
+        self.refuse_if_wedged()?;
         self.stage_words(mb.program_addr(), &[text])?;
         self.stage_words(mb.program_len(), &[words])?;
         self.stage_words(mb.args(), &[args])?;
@@ -3097,6 +3218,7 @@ impl Device {
     /// return it. Device-wide and monotonic, so a core never sees a value equal
     /// to the one it last ran.
     pub fn start(&mut self, mb: mailbox::launch::Mailbox) -> Result<u32, ttStatus> {
+        self.refuse_if_wedged()?;
         let generation = self.next_generation();
         // One store: the generation is the word the core polls, and it is new,
         // so it cannot be mistaken for the run before it.
@@ -3333,6 +3455,7 @@ impl Device {
                     self.report_niu_counters();
                 }
                 let status = ttStatus::TT_ERROR_FIRMWARE_TIMEOUT;
+                self.wedged = true;
                 eprintln!("libskamandros: {status}: tile ({}, {}) did not acknowledge generation {generation} at {at:#x} within {limit:?}", self.tile.x(), self.tile.y());
                 return Err(status);
             }
@@ -3613,6 +3736,7 @@ impl Device {
         words: &[u32],
         args: &[u32],
     ) -> Result<u32, ttStatus> {
+        self.refuse_if_wedged()?;
         if words.is_empty() {
             let status = ttStatus::TT_ERROR_EMPTY_PROGRAM;
             eprintln!("libskamandros: {status}: no program words were given to run at {program_at:#x}");
@@ -3727,6 +3851,7 @@ impl Device {
     /// override that makes the core use it (`tt_isa::arch::quasar`'s engine
     /// registers).
     pub fn quasar_start_at(&mut self, core: Core, at: u64) -> Result<(), ttStatus> {
+        self.refuse_if_wedged()?;
         if self.arch != Architecture::Quasar {
             let status = ttStatus::TT_ERROR_UNSUPPORTED;
             eprintln!("libskamandros: {status}: Quasar's boot vectors are being written, and this device is {}", self.arch.name());
@@ -3802,6 +3927,7 @@ impl Device {
 
     /// Stage a Quasar launch's program address, length and arguments base.
     pub fn quasar_prepare(&mut self, text: u32, words: u32, args: u32) -> Result<(), ttStatus> {
+        self.refuse_if_wedged()?;
         if self.arch != Architecture::Quasar {
             let status = ttStatus::TT_ERROR_UNSUPPORTED;
             eprintln!("libskamandros: {status}: a Quasar launch is being staged on a {} device", self.arch.name());
@@ -3815,6 +3941,7 @@ impl Device {
 
     /// Start the staged Quasar launch with a fresh generation, and return it.
     pub fn quasar_start(&mut self) -> Result<u32, ttStatus> {
+        self.refuse_if_wedged()?;
         if self.arch != Architecture::Quasar {
             let status = ttStatus::TT_ERROR_UNSUPPORTED;
             eprintln!("libskamandros: {status}: a Quasar launch generation is being written on a {} device", self.arch.name());
@@ -3870,6 +3997,7 @@ impl Device {
             };
             if expired {
                 let status = ttStatus::TT_ERROR_FIRMWARE_TIMEOUT;
+                self.wedged = true;
                 eprintln!("libskamandros: {status}: tile ({}, {}) did not acknowledge generation {generation} at {:#x} within {limit:?}", self.tile.x(), self.tile.y(), quasar_mailbox::ACK);
                 return Err(status);
             }
@@ -4153,12 +4281,20 @@ impl Device {
                 );
                 status
             })?;
-            let Link::Driver(kmd) = &self.link else {
-                let status = ttStatus::TT_ERROR_UNSUPPORTED;
-                eprintln!("libskamandros: {status}: the DMA engine is reached only through the tt-kmd link, and this device is the simulator ({here} bytes at {at:#x})");
-                return Err(status);
+            let outcome = match &self.link {
+                Link::Driver(kmd) => kmd.dma_h2d(axi, &bytes[done..done + here], dma),
+                Link::Sim(_) => {
+                    let status = ttStatus::TT_ERROR_UNSUPPORTED;
+                    eprintln!("libskamandros: {status}: the DMA engine is reached only through the tt-kmd link, and this device is the simulator ({here} bytes at {at:#x})");
+                    return Err(status);
+                }
             };
-            kmd.dma_h2d(axi, &bytes[done..done + here], dma)?;
+            if let Err(status) = outcome {
+                if status == ttStatus::TT_ERROR_FIRMWARE_TIMEOUT {
+                    self.wedged = true;
+                }
+                return Err(status);
+            }
             done += here;
         }
         Ok(())

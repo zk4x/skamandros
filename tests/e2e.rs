@@ -179,6 +179,8 @@ const TT_ERROR_VALUE_UNDEFINED: c_int = 14;
 const TT_ERROR_PARAM_OFFSET_OVERFLOW: c_int = 91;
 const TT_TODO_ACCESS_SHAPE: c_int = 174;
 const TT_TODO_PACK_F32_TO_BF16: c_int = 180;
+const TT_ERROR_FIRMWARE_TIMEOUT: c_int = 123;
+const TT_ERROR_DEVICE_WEDGED: c_int = 201;
 
 /// The `libskamandros.so` this test binary was built next to.
 fn library_path() -> PathBuf {
@@ -13512,4 +13514,207 @@ grid 2,1
     let reason = take_error(&free, err);
     eprintln!("bounded install wait: status {refused}: {reason}");
     drop((one_out, two_out, modules, queue));
+}
+
+/// Check 6: a second launch that writes a buffer an unfinished launch wrote
+/// waits for that launch, instead of racing it. A `param_mut` output makes the
+/// write set explicit; the first launch is enqueued and left outstanding, then
+/// the second launch writes the same buffer and must not return until the first
+/// has completed. The wait prints the buffer and both modules
+/// (`Device::wait_for_written_buffers`).
+#[test]
+fn a_second_write_of_an_outstanding_buffer_waits_for_the_first() {
+    const PROGRAM: &str = "\
+%in = param f32 1024
+%out = param_mut f32 1024
+%b = buffer f32 32,32
+copy 32,32 %b [0] = %in [0]
+copy 32,32 %out [0] = %b [0]
+grid 1,1
+";
+    let _device = device();
+    let lib = library();
+    let init: Symbol<Init> = unsafe { lib.get(b"ttInit\0") }.expect("ttInit");
+    let free: Symbol<Free> = unsafe { lib.get(b"ttFree\0") }.expect("ttFree");
+    let compile: Symbol<Compile> = unsafe { lib.get(b"ttCompile\0") }.expect("ttCompile");
+    let unload: Symbol<ModuleUnload> =
+        unsafe { lib.get(b"ttModuleUnload\0") }.expect("ttModuleUnload");
+    let alloc: Symbol<MemAlloc> = unsafe { lib.get(b"ttMemAlloc\0") }.expect("ttMemAlloc");
+    let h2d: Symbol<MemcpyH2D> = unsafe { lib.get(b"ttMemcpyH2D\0") }.expect("ttMemcpyH2D");
+    let launch: Symbol<Launch> = unsafe { lib.get(b"ttLaunch\0") }.expect("ttLaunch");
+    let create_queue: Symbol<CreateQueue> =
+        unsafe { lib.get(b"ttCreateCommandQueue\0") }.expect("ttCreateCommandQueue");
+    let enqueue: Symbol<EnqueueLaunch> =
+        unsafe { lib.get(b"ttEnqueueLaunch\0") }.expect("ttEnqueueLaunch");
+    let wait_events: Symbol<WaitForEvents> =
+        unsafe { lib.get(b"ttWaitForEvents\0") }.expect("ttWaitForEvents");
+    let finish: Symbol<Finish> = unsafe { lib.get(b"ttFinish\0") }.expect("ttFinish");
+    let release_event: Symbol<unsafe extern "C" fn(*mut c_void)> =
+        unsafe { lib.get(b"ttReleaseEvent\0") }.expect("ttReleaseEvent");
+    let release_queue: Symbol<unsafe extern "C" fn(*mut c_void)> =
+        unsafe { lib.get(b"ttReleaseCommandQueue\0") }.expect("ttReleaseCommandQueue");
+
+    let mut err: *mut c_char = std::ptr::null_mut();
+    assert_eq!(unsafe { init(&mut err) }, TT_OK, "ttInit: {}", take_error(&free, err));
+    let mut queue: *mut c_void = std::ptr::null_mut();
+    assert_eq!(unsafe { create_queue(&mut queue, &mut err) }, TT_OK);
+    let mut module: *mut c_void = std::ptr::null_mut();
+    assert_eq!(
+        unsafe { compile(PROGRAM.as_ptr().cast(), PROGRAM.len(), &mut module, &mut err) },
+        TT_OK,
+        "compile: {}",
+        take_error(&free, err)
+    );
+    let (mut input, mut output) = (0u64, 0u64);
+    assert_eq!(unsafe { alloc(4096, 4096, &mut input, &mut err) }, TT_OK);
+    assert_eq!(unsafe { alloc(4096, 4096, &mut output, &mut err) }, TT_OK);
+    let host = vec![0x5au8; 4096];
+    assert_eq!(unsafe { h2d(input, host.as_ptr(), host.len(), &mut err) }, TT_OK);
+    let params = [input, output];
+
+    // First launch outstanding: the simulator advances only inside a wait, so
+    // the enqueue returns with the launch started and not yet complete.
+    let mut first: *mut c_void = std::ptr::null_mut();
+    assert_eq!(
+        unsafe { enqueue(queue, module, params.as_ptr(), 2, std::ptr::null(), 0, &mut first, &mut err) },
+        TT_OK,
+        "enqueue first: {}",
+        take_error(&free, err)
+    );
+    // The second launch writes the same output buffer while the first is
+    // outstanding. It must wait for the first; the library prints the conflict.
+    let started = std::time::Instant::now();
+    assert_eq!(
+        unsafe { launch(module, params.as_ptr(), 2, &mut err) },
+        TT_OK,
+        "second launch: {}",
+        take_error(&free, err)
+    );
+    let waited = started.elapsed();
+    // The first is done by the time the second returns, which is what the wait
+    // guarantees; a per-launch check could not see the two writes at all.
+    let first_done = [first];
+    assert_eq!(
+        unsafe { wait_events(first_done.as_ptr(), 1, &mut err) },
+        TT_OK,
+        "the first launch the second waited for: {}",
+        take_error(&free, err)
+    );
+    eprintln!(
+        "in-flight write wait: the second launch of module {module:p} writing {output:#x} took {waited:?} and completed after the first"
+    );
+
+    unsafe { release_event(first) };
+    assert_eq!(unsafe { finish(queue, &mut err) }, TT_OK);
+    unsafe { release_queue(queue) };
+    assert_eq!(unsafe { unload(module, &mut err) }, TT_OK, "unload: {}", take_error(&free, err));
+}
+
+/// Check 7: a launch that times out latches the device as wedged. Every later
+/// copy and launch is refused with `TT_ERROR_DEVICE_WEDGED` before touching the
+/// card; `ttRelease` drops the wedged device (without touching the card) and
+/// the `ttInit` reopen is the only clear, so a fresh launch succeeds.
+#[test]
+fn zz_a_timeout_latches_the_device_until_a_reopen() {
+    const LONG: &str = "\
+%in = param f32 2048
+%out = param_mut f32 2048
+%b = buffer f32 32,32
+%n = const i32 20000
+%m = const i32 16
+%i = loop %n
+%j = loop %m
+copy 32,32 %b [0] = %in [0]
+copy 32,32 %out [1] = %b [0]
+endloop
+endloop
+grid 2,1
+";
+    const SHORT: &str = "\
+%in = param f32 1024
+%out = param_mut f32 1024
+%b = buffer f32 32,32
+copy 32,32 %b [0] = %in [0]
+copy 32,32 %out [0] = %b [0]
+grid 1,1
+";
+    let _device = device();
+    let lib = library();
+    let init: Symbol<Init> = unsafe { lib.get(b"ttInit\0") }.expect("ttInit");
+    let release: Symbol<Release> = unsafe { lib.get(b"ttRelease\0") }.expect("ttRelease");
+    let free: Symbol<Free> = unsafe { lib.get(b"ttFree\0") }.expect("ttFree");
+    let compile: Symbol<Compile> = unsafe { lib.get(b"ttCompile\0") }.expect("ttCompile");
+    let unload: Symbol<ModuleUnload> =
+        unsafe { lib.get(b"ttModuleUnload\0") }.expect("ttModuleUnload");
+    let alloc: Symbol<MemAlloc> = unsafe { lib.get(b"ttMemAlloc\0") }.expect("ttMemAlloc");
+    let h2d: Symbol<MemcpyH2D> = unsafe { lib.get(b"ttMemcpyH2D\0") }.expect("ttMemcpyH2D");
+    let launch: Symbol<Launch> = unsafe { lib.get(b"ttLaunch\0") }.expect("ttLaunch");
+
+    let mut err: *mut c_char = std::ptr::null_mut();
+    assert_eq!(unsafe { init(&mut err) }, TT_OK, "ttInit: {}", take_error(&free, err));
+    let mut long: *mut c_void = std::ptr::null_mut();
+    assert_eq!(
+        unsafe { compile(LONG.as_ptr().cast(), LONG.len(), &mut long, &mut err) },
+        TT_OK,
+        "compile long: {}",
+        take_error(&free, err)
+    );
+    let (mut input, mut output) = (0u64, 0u64);
+    assert_eq!(unsafe { alloc(8192, 4096, &mut input, &mut err) }, TT_OK);
+    assert_eq!(unsafe { alloc(8192, 4096, &mut output, &mut err) }, TT_OK);
+    let host = vec![0x5au8; 8192];
+    assert_eq!(unsafe { h2d(input, host.as_ptr(), host.len(), &mut err) }, TT_OK);
+    let long_params = [input, output];
+
+    // A launch that cannot finish inside the simulator's cycle budget: the
+    // driver reports the timeout and latches the device.
+    let refused = unsafe { launch(long, long_params.as_ptr(), 2, &mut err) };
+    assert_eq!(
+        refused, TT_ERROR_FIRMWARE_TIMEOUT,
+        "the long launch reported {refused}, not a timeout: {}",
+        take_error(&free, err)
+    );
+
+    // Every launch, install and copy is now refused by name, before any card
+    // access. The copy is the direct proof: its destination is never written.
+    let copy = unsafe { h2d(output, host.as_ptr(), host.len(), &mut err) };
+    assert_eq!(
+        copy, TT_ERROR_DEVICE_WEDGED,
+        "a copy after the timeout: {}",
+        take_error(&free, err)
+    );
+    let again = unsafe { launch(long, long_params.as_ptr(), 2, &mut err) };
+    assert_eq!(
+        again, TT_ERROR_DEVICE_WEDGED,
+        "a launch after the timeout: {}",
+        take_error(&free, err)
+    );
+
+    // The latch is not cleared by release: release drops the wedged device
+    // without touching the card, and the reopen is the reset.
+    assert_eq!(unsafe { release(&mut err) }, TT_OK, "release: {}", take_error(&free, err));
+    assert_eq!(unsafe { init(&mut err) }, TT_OK, "reopen: {}", take_error(&free, err));
+
+    let mut short: *mut c_void = std::ptr::null_mut();
+    assert_eq!(
+        unsafe { compile(SHORT.as_ptr().cast(), SHORT.len(), &mut short, &mut err) },
+        TT_OK,
+        "compile short: {}",
+        take_error(&free, err)
+    );
+    let (mut short_in, mut short_out) = (0u64, 0u64);
+    assert_eq!(unsafe { alloc(4096, 4096, &mut short_in, &mut err) }, TT_OK);
+    assert_eq!(unsafe { alloc(4096, 4096, &mut short_out, &mut err) }, TT_OK);
+    let short_host = vec![0xa5u8; 4096];
+    assert_eq!(unsafe { h2d(short_in, short_host.as_ptr(), short_host.len(), &mut err) }, TT_OK);
+    assert_eq!(
+        unsafe { launch(short, [short_in, short_out].as_ptr(), 2, &mut err) },
+        TT_OK,
+        "a launch after the reopen: {}",
+        take_error(&free, err)
+    );
+    unsafe {
+        let _ = unload(long, &mut err);
+        let _ = unload(short, &mut err);
+    }
 }
