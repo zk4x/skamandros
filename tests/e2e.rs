@@ -7231,12 +7231,9 @@ fn prefill_mcast_program(
     w(format!("%bb = buffer {weight_dtype} 32,{}", 32 * 2 * 2));
     // The K-chunk partials: 8 bf16 pages, one per accumulator.
     w(format!("%bp = buffer bf16 32,{}", 32 * per_row * 2));
-    w("%bo = buffer bf16 32,32".into());
-    for p in 0..per_row {
-        for j in 0..2 {
-            w(format!("%acc{p}_{j} = acc f32 32,32"));
-        }
-    }
+    w(format!("%bo = buffer bf16 32,{}", 32 * per_row * 2));
+    // One f32 output block: 4 token tiles x 2 output tiles, held across K.
+    w(format!("%acc = acc f32 {},{}", per_row * 32, 2 * 32));
     w("%zero = const f32 0".into());
     w(format!("%nkb = const i32 {k_blocks}"));
     w(format!("%ntiles = const i32 {n_tiles}"));
@@ -7290,20 +7287,17 @@ fn prefill_mcast_program(
         w(format!("  %nb2{c} = mul %nb{c} %two"));
         w(format!("  %nbase{c} = add %n0 %nb2{c}"));
         if c == 0 {
-            for p in 0..per_row {
-                for j in 0..2 {
-                    w(format!("  store 32,32 %acc{p}_{j} = %zero"));
-                }
-            }
+            w(format!(
+                "  store {},{} %acc = %zero",
+                per_row * 32,
+                2 * 32
+            ));
         } else {
-            for p in 0..per_row {
-                for j in 0..2 {
-                    w(format!(
-                        "  load 32,32 %acc{p}_{j} = %bp [{}]",
-                        p * 2 + j
-                    ));
-                }
-            }
+            w(format!(
+                "  load {},{} %acc = %bp [0]",
+                per_row * 32,
+                2 * 32
+            ));
         }
         w(format!("  %k{c} = loop %chunkk"));
         for j in 0..2 {
@@ -7319,44 +7313,42 @@ fn prefill_mcast_program(
         }
         w("    expand %bb [%bp2] [.., ..] from [.., 0]".into());
         w(format!("    %arow{c} = mul %k{c} %perrow"));
-        for p in 0..per_row {
-            w(format!("    %ap{p}_{c} = add %arow{c} {}", off(p)));
-            w(format!("    load 32,32 %a{p}_{c} = %ba [%ap{p}_{c}]"));
-        }
-        for j in 0..2 {
-            w(format!("    load 32,32 %v{j}_{c} = %bb [{j}]"));
-        }
-        for p in 0..per_row {
-            for j in 0..2 {
-                w(format!(
-                    "    matmul %acc{p}_{j} %a{p}_{c} %v{j}_{c}"
-                ));
-            }
-        }
+        w(format!(
+            "    load {},{} %a{c} = %ba [%arow{c}]",
+            per_row * 32,
+            32
+        ));
+        w(format!("    load 32,{} %v{c} = %bb [0]", 2 * 32));
+        w(format!(
+            "    matmul %acc %a{c} %v{c}"
+        ));
         w("  endloop".into());
         if c + 1 < chunks {
-            // Keep the chunk partials in L1 for the next chunk.
-            for p in 0..per_row {
-                for j in 0..2 {
-                    w(format!(
-                        "  store 32,32 %bp [{}] = %acc{p}_{j}",
-                        p * 2 + j
-                    ));
-                }
-            }
+            // One published section: the 8 partial pages are the whole block.
+            w(format!(
+                "  store {},{} %bp [0] = %acc",
+                per_row * 32,
+                2 * 32
+            ));
         } else {
-            // Final chunk: page = (m0 + p) * n_tiles + nbase + j.
+            // Final chunk: one pack of the whole block, then the answer pages.
+            w(format!(
+                "  store {},{} %bo [0] = %acc",
+                per_row * 32,
+                2 * 32
+            ));
             w(format!("  %mbase{c} = mul %m0 %ntiles"));
             for p in 0..per_row {
                 w(format!("  %pbase{p}_{c} = add %mbase{c} {}", off(p * n_tiles)));
             }
             for p in 0..per_row {
                 for j in 0..2 {
-                    w(format!("  %op{p}_{j} = add %acc{p}_{j} %zero"));
-                    w(format!("  store 32,32 %bo [0] = %op{p}_{j}"));
                     w(format!("  %pgn{p}_{j} = add %pbase{p}_{c} %nbase{c}"));
                     w(format!("  %pgj{p}_{j} = add %pgn{p}_{j} {}", off(j)));
-                    w(format!("  copy 32,32 %pc [%pgj{p}_{j}] = %bo [0]"));
+                    w(format!(
+                        "  copy 32,32 %pc [%pgj{p}_{j}] = %bo [{}]",
+                        p * 2 + j
+                    ));
                 }
             }
         }
@@ -7377,7 +7369,11 @@ fn the_bfp8_residency_body_uses_the_model_dtypes() {
     assert!(text.contains("%bp = buffer bf16 "), "the chunk partials are bf16");
     assert!(text.contains("%bo = buffer bf16 "), "the pack page is bf16");
     assert!(text.contains("%bb = buffer bfp8 32,128"), "W is two K blocks deep");
-    assert_eq!(text.matches("= acc f32 32,32").count(), 8, "8 f32 accumulators");
+    assert!(
+        text.contains("%acc = acc f32 128,64"),
+        "one 8-tile f32 output block (4 token x 2 output tiles)"
+    );
+    assert!(!text.contains("acc f32 32,32"), "the 8 tiles are one section");
     for forbidden in ["acc bf16", "param f32", "buffer f32", "buffer tf32"] {
         assert!(!text.contains(forbidden), "no {forbidden:?} datum");
     }
@@ -7386,7 +7382,6 @@ fn the_bfp8_residency_body_uses_the_model_dtypes() {
 }
 
 #[test]
-#[ignore = "blocked on optimize::reg_sync: 8 partial stores + 8 reloads are 16 Dst hand-offs per n block, over its 15-semaphore limit"]
 fn the_bfp8_prefill_mcast_body_compiles() {
     let text = prefill_mcast_program(160, 544, 32, "bfp8");
     let lib = library();
@@ -7410,6 +7405,76 @@ fn the_bfp8_prefill_mcast_body_compiles() {
         TT_OK,
         "unload: {}",
         take_error(&free, err)
+    );
+}
+
+#[test]
+#[ignore = "card only: the residency prefill body at ffn_gate"]
+fn the_bfp8_residency_prefill_runs_on_the_card() {
+    const M: usize = 1024;
+    const N: usize = 17408;
+    const K: usize = 5120;
+    const KT: usize = K / 32;
+    const NT: usize = N / 32;
+    const TOK: usize = M / 32;
+    let fixture = include_bytes!("data/ffn_gate_rows0_31_k5120.bf16");
+    let weight = |n: usize, k: usize| bf16_at(fixture, ((n % 32) * K + k) * 2);
+    let wave = |r: usize, k: usize| {
+        let x = (((k * 7919) % 2001) as f32 * 0.001 - 1.0) * 200.0;
+        let x = x * (1.0 + 0.01 * (r % 32) as f32);
+        f32::from_bits((x.to_bits() >> 16) << 16)
+    };
+    let a: Vec<f32> = (0..M * K).map(|i| wave(i / K, i % K)).collect();
+    let a_pages = pack_bf16_rows(&a, M, KT);
+    let w_bfp8 = bfp8_w_pages_n_major(N, KT, weight);
+    let w_bf16 = bf16_w_pages_n_major(N, KT, weight);
+    let out_bytes = TOK * NT * 1024 * 2;
+    let flops = 2.0 * (M * N * K) as f64;
+    let launches = 3;
+
+    let program = prefill_mcast_program(KT, NT, TOK, "bfp8");
+    let (out_bfp8, t_bfp8) = run_kernel_launches(
+        &program,
+        &[],
+        &[&a_pages, &w_bfp8],
+        &[],
+        out_bytes,
+        launches,
+    );
+    let per = t_bfp8.as_secs_f64() / launches as f64;
+    eprintln!(
+        "residency prefill bfp8 ({M} x {N} x {K}, 8x8, chunked A): {:.3} ms, {:.3} TFLOP/s",
+        per * 1e3,
+        flops / per / 1e12
+    );
+
+    let program16 = prefill_mcast_program(KT, NT, TOK, "bf16");
+    let (out_bf16, t_bf16) = run_kernel_launches(
+        &program16,
+        &[],
+        &[&a_pages, &w_bf16],
+        &[],
+        out_bytes,
+        launches,
+    );
+    let per16 = t_bf16.as_secs_f64() / launches as f64;
+    let count = TOK * NT * 1024;
+    let mut peak = 0f32;
+    let mut worst = 0f32;
+    for i in 0..count {
+        let x = bf16_at(&out_bf16, i * 2);
+        let y = bf16_at(&out_bfp8, i * 2);
+        peak = peak.max(x.abs());
+        worst = worst.max((x - y).abs());
+    }
+    eprintln!(
+        "residency prefill bf16 control: {:.3} ms, {:.3} TFLOP/s; \
+         bfp8 vs bf16 worst |diff| {worst:.3e} of peak {peak:.3e} = {:.3e}; \
+         budget 1e-2 -> {}",
+        per16 * 1e3,
+        flops / per16 / 1e12,
+        worst / peak,
+        if worst / peak <= 1e-2 { "inside" } else { "OUTSIDE" }
     );
 }
 
