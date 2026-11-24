@@ -1083,7 +1083,7 @@ pub fn sync_cbs(k: &mut Kernel) -> Result<(), ttStatus> {
     }
     let writes_in_order: Vec<(OpId, Op)> = k.ops().map(|(at, op)| (at, op.clone())).collect();
     let empty: Vec<Option<i32>> = Vec::new();
-    for (i, (at, op)) in writes_in_order.iter().enumerate() {
+    for (_, (at, op)) in writes_in_order.iter().enumerate() {
         let Some(cb) = write_cb(op, &cbs) else {
             continue;
         };
@@ -1124,31 +1124,18 @@ pub fn sync_cbs(k: &mut Kernel) -> Result<(), ttStatus> {
             }
             continue;
         }
-        let expand_publishes = matches!(op, Op::Expand { .. });
-        // The expand that publishes this page is the next op to touch the cb;
-        // the values it is computed from may sit in between, and they are not
-        // cb traffic.
-        let mut next_publishes_it = false;
-        if !expand_publishes {
-            for (_, next) in writes_in_order.iter().skip(i + 1) {
-                match next {
-                    Op::Expand { src, .. } if *src == cb => {
-                        next_publishes_it = true;
-                        break;
-                    }
-                    Op::EndReader | Op::EndCompute | Op::EndLoop => break,
-                    other if other.parameters().any(|v| v == cb) => break,
-                    _ => {}
-                }
-            }
-        }
-        let n = 1;
-        if !expand_publishes {
-            edits.push((*at, Op::Reserve { cb: cb, n }, true));
-        }
-        if !next_publishes_it {
-            edits.push((*at, Op::Push { cb: cb, n }, false));
-        }
+        // A fan-out publishes nothing itself: the pages it multicasts were
+        // pushed by the writes that filled them, whether those writes sit in
+        // the same segment or not (a packer's store published by a reader's
+        // expand). Skipping the write's own push because an expand follows —
+        // the old `copy`+`expand` exemption — miscounts as soon as the mover
+        // segments the pair apart, so every write reserves and pushes exactly
+        // what its access moves, and an expand reserves and pushes nothing.
+        // The write publishes the pages its access moves, exactly as the read
+        // that consumes it counts them.
+        let n = access_pages(k, *at)?;
+        edits.push((*at, Op::Reserve { cb: cb, n }, true));
+        edits.push((*at, Op::Push { cb: cb, n }, false));
     }
     // Coalesce: one wait/pop per body, sized from the producer runs that
     // feed it. A run precedes the body when its publish sits before the
@@ -1707,11 +1694,24 @@ fn check_cbs_balanced(k: &Kernel) -> Result<(), ttStatus> {
                             Op::EndLoop => {
                                 labels2.pop();
                             }
-                            Op::Push { cb: c, n } | Op::Pop { cb: c, n } if c == cb => {
+                            Op::Wait { cb: c, .. } | Op::Reserve { cb: c, .. }
+                            | Op::Push { cb: c, .. } | Op::Pop { cb: c, .. }
+                                if c == cb =>
+                            {
                                 let mut m = labels2.clone();
                                 m.sort_unstable();
-                                let kind = if matches!(*op, Op::Push { .. }) { "push" } else { "pop " };
-                                eprintln!("sync_cbs:   {kind} {id} n={n} monomial={m:?}");
+                                eprintln!("sync_cbs:   {op:?} {id} monomial={m:?}");
+                            }
+                            Op::Load { buffer, .. } | Op::Store { buffer, .. }
+                                if buffer == cb =>
+                            {
+                                eprintln!("sync_cbs:   access {op:?} {id}");
+                            }
+                            Op::Copy { dst, src, .. } if dst == cb || src == cb => {
+                                eprintln!("sync_cbs:   access {op:?} {id}");
+                            }
+                            Op::Expand { src, .. } if src == cb => {
+                                eprintln!("sync_cbs:   access {op:?} {id}");
                             }
                             Op::Cb { .. } if id == cb => {
                                 eprintln!("sync_cbs:   decl {id} {op:?}");
