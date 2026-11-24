@@ -1209,453 +1209,404 @@ impl Kernel {
             // what its access moves, and an expand reserves and pushes nothing.
             // The write publishes the pages its access moves, exactly as the read
             // that consumes it counts them.
+            if matches!(*op, Op::Expand { .. }) {
+                continue;
+            }
             let n = access_pages(self, *at)?;
             p.edits.push((*at, Op::Reserve { cb: cb, n }, true));
             p.edits.push((*at, Op::Push { cb: cb, n }, false));
         }
         Ok(())
     }
-}
 
-/// Insert the cb hand-offs into `k`, which must be a program `add_movers`
-/// assembled and no hand-offs yet.
-pub fn sync_cbs(k: &mut Kernel) -> Result<(), ttStatus> {
-    let Placement {
-        cbs,
-        consumers,
-        end_of,
-        producer_depths,
-        writes,
-        write_info,
-        last_src,
-        position,
-        op_section,
-        region_of,
-        producer_paths,
-        mut block,
-        mut runs,
-        mut publish_paths,
-        mut consumed,
-        mut block_loop_bodies,
-        mut block_regions,
-        mut pending_loops,
-        mut pending_regions,
-        mut merged_loops,
-        mut merged_regions,
-        mut hoisted,
-        mut taken_over,
-        mut edits,
-    } = k.scan_cbs()?;
-    k.derive_blocks(&write_info, &consumers, &mut block)?;
-    k.build_runs(
-        &consumers,
-        &producer_paths,
-        &write_info,
-        &end_of,
-        &position,
-        &mut block,
-        &mut runs,
-        &mut publish_paths,
-    )?;
-
-    k.check_hazards(&write_info, &consumers, &position, &last_src, &block)?;
-
-    let mut p = Placement {
-        cbs,
-        consumers,
-        end_of,
-        producer_depths,
-        writes,
-        write_info,
-        last_src,
-        position,
-        op_section,
-        region_of,
-        producer_paths,
-        block,
-        runs,
-        publish_paths,
-        consumed,
-        block_loop_bodies,
-        block_regions,
-        pending_loops,
-        pending_regions,
-        merged_loops,
-        merged_regions,
-        hoisted,
-        taken_over,
-        edits,
-    };
-    k.insert_accesses(&mut p)?;
-    let Placement {
-        block,
-        runs,
-        position,
-        op_section,
-        end_of,
-        hoisted,
-        mut block_loop_bodies,
-        mut block_regions,
-        mut pending_loops,
-        mut pending_regions,
-        mut merged_loops,
-        mut merged_regions,
-        mut edits,
-        ..
-    } = p;
-    // Coalesce: one wait/pop per body, sized from the producer runs that
-    // feed it. A run precedes the body when its publish sits before the
-    // body's first wait; a run inside the span means the body interleaves
-    // produce and consume. The total is preceding runs times the block, at
-    // least one block. Re-reads of one resident block count once (one run),
-    // sequential distinct blocks add up (one run each).
-    //
-    // A partial read pending on the body joins the shared hand-off when the
-    // body is self-contained (no run publishes inside its span, so every page
-    // it names was published before its first read); otherwise it keeps a
-    // hand-off per access for exactly its own pages. A body that reads more
-    // than any run published stays loud: the balance below refuses the
-    // shortfall, and `pacing` refuses a wait for pages that are never
-    // resident.
-    //
-    // Each arm is `(first wait position, wait anchor, last pop position, pop
-    // anchor, block pages)`; a pending entry carries its own span and moved
-    // pages instead of the block.
-    //
-    // Merge each pending read into its body's span: the hand-off a body
-    // shares starts at the earliest wait and ends at the latest pop in it.
-    // Pending reads without a whole-block group keep spans of their own
-    // (whatever is left in the pending maps below).
-    let mut merged_loops: BTreeMap<(OpId, OpId), Vec<(usize, OpId, usize, OpId, u32)>> =
-        BTreeMap::new();
-    for ((cb, body), group) in block_loop_bodies.iter_mut() {
-        if let Some(list) = pending_loops.remove(&(*cb, *body)) {
-            for (w, wanchor, p, panchor, _) in &list {
-                if *w < group.0 {
-                    group.0 = *w;
-                    group.1 = *wanchor;
+    /// Coalesce: one wait/pop per body, sized from the producer runs that
+    /// feed it. A run precedes the body when its publish sits before the
+    /// body's first wait; a run inside the span means the body interleaves
+    /// produce and consume. The total is preceding runs times the block, at
+    /// least one block. Re-reads of one resident block count once (one run),
+    /// sequential distinct blocks add up (one run each).
+    ///
+    /// A partial read pending on the body joins the shared hand-off when the
+    /// body is self-contained (no run publishes inside its span, so every page
+    /// it names was published before its first read); otherwise it keeps a
+    /// hand-off per access for exactly its own pages. A body that reads more
+    /// than any run published stays loud: the balance below refuses the
+    /// shortfall, and `pacing` refuses a wait for pages that are never
+    /// resident.
+    fn coalesce_bodies(&mut self, p: &mut Placement) -> Result<(), ttStatus> {
+        // Each arm is `(first wait position, wait anchor, last pop position, pop
+        // anchor, block pages)`; a pending entry carries its own span and moved
+        // pages instead of the block.
+        //
+        // Merge each pending read into its body's span: the hand-off a body
+        // shares starts at the earliest wait and ends at the latest pop in it.
+        // Pending reads without a whole-block group keep spans of their own
+        // (whatever is left in the pending maps below).
+        for ((cb, body), group) in p.block_loop_bodies.iter_mut() {
+            if let Some(list) = p.pending_loops.remove(&(*cb, *body)) {
+                for (w, wanchor, p, panchor, _) in &list {
+                    if *w < group.0 {
+                        group.0 = *w;
+                        group.1 = *wanchor;
+                    }
+                    if *p > group.2 {
+                        group.2 = *p;
+                        group.3 = *panchor;
+                    }
                 }
-                if *p > group.2 {
-                    group.2 = *p;
-                    group.3 = *panchor;
-                }
-            }
-            merged_loops.insert((*cb, *body), list);
-        }
-    }
-    let mut merged_regions: BTreeMap<(OpId, u32), Vec<(usize, OpId, usize, OpId, u32)>> =
-        BTreeMap::new();
-    for ((cb, region), group) in block_regions.iter_mut() {
-        if let Some(list) = pending_regions.remove(&(*cb, *region)) {
-            for (w, wanchor, p, panchor, _) in &list {
-                if *w < group.0 {
-                    group.0 = *w;
-                    group.1 = *wanchor;
-                }
-                if *p > group.2 {
-                    group.2 = *p;
-                    group.3 = *panchor;
-                }
-            }
-            merged_regions.insert((*cb, *region), list);
-        }
-    }
-    // Exclusive assignment: each run's pages are consumed by exactly one
-    // body. A run whose reserve cannot yet publish (the cb is full) pushes
-    // late: it feeds the first body after the pop that unblocks it — or the
-    // unblocking pop's own body when no later body exists. A run that pushes
-    // freely feeds the first body after its publish. Pops free whole-body
-    // pops (assumed one block each; the real total is decided below) and
-    // hoisted pops (stated as written); pending per-access pops are decided
-    // below, and leaving them out can only over-assign, which `pacing`
-    // refuses loudly.
-    //
-    // Precompute per cb, all sorted by position: the pops that free space
-    // (position, pages), the first waits of every body (whole groups and
-    // pending-only spans), and which body each group pop belongs to.
-    let mut pops: BTreeMap<OpId, Vec<(usize, u32)>> = BTreeMap::new();
-    let mut firsts: BTreeMap<OpId, Vec<usize>> = BTreeMap::new();
-    let mut unblock_owner: BTreeMap<(OpId, usize), usize> = BTreeMap::new();
-    for ((cb, _), group) in block_loop_bodies.iter() {
-        pops.entry(*cb).or_default().push((group.2, group.4));
-        firsts.entry(*cb).or_default().push(group.0);
-        unblock_owner.insert((*cb, group.2), group.0);
-    }
-    for ((cb, _), group) in block_regions.iter() {
-        pops.entry(*cb).or_default().push((group.2, group.4));
-        firsts.entry(*cb).or_default().push(group.0);
-        unblock_owner.insert((*cb, group.2), group.0);
-    }
-    for ((cb, outer), n) in hoisted.iter() {
-        if let Some(end) = end_of.get(outer) {
-            if let Some(p) = position.get(end) {
-                pops.entry(*cb).or_default().push((*p, *n));
+                p.merged_loops.insert((*cb, *body), list);
             }
         }
-    }
-    // Pending-only spans (keys with no whole-block group): their first waits
-    // join the body list; their pops are per-access and stay out of the
-    // unblocking computation.
-    for ((cb, body), list) in pending_loops.iter() {
-        if block_loop_bodies.contains_key(&(*cb, *body)) {
-            continue;
-        }
-        if let Some(first) = list.iter().map(|(w, _, _, _, _)| *w).min() {
-            firsts.entry(*cb).or_default().push(first);
-        }
-    }
-    for ((cb, region), list) in pending_regions.iter() {
-        if block_regions.contains_key(&(*cb, *region)) {
-            continue;
-        }
-        if let Some(first) = list.iter().map(|(w, _, _, _, _)| *w).min() {
-            firsts.entry(*cb).or_default().push(first);
-        }
-    }
-    for positions in firsts.values_mut() {
-        positions.sort_unstable();
-        positions.dedup();
-    }
-    for frees in pops.values_mut() {
-        frees.sort_unstable();
-    }
-    // Runs feeding the span at `first`, and whether a run publishes inside
-    // it (an interleaved body). An expand-only run publishes nothing itself —
-    // the producer side emits no push for it either — so it never feeds.
-    //
-    // Each run's reserve position decides whether it pushes freely: with
-    // `outstanding` pages already pushed and unpopped just before the
-    // reserve, the reserve blocks while outstanding + block exceeds the cb.
-    // Page counts are static (trips multiply pushes and pops equally in
-    // `check_cbs_balanced`).
-    let span_runs = |cb: OpId, first: usize, last: usize| -> (usize, bool) {
-        let b = block.get(&cb).copied().unwrap_or(1);
-        let len = match *k.at(cb) {
-            Op::Cb { len, .. } => u64::from(len),
-            _ => u64::MAX,
-        };
-        // (reserve position, publish position), reserve order.
-        let mut reserves: Vec<(usize, usize)> = Vec::new();
-        if let Some(rs) = runs.get(&cb) {
-            for r in rs {
-                if r.first == r.publish && matches!(*k.at(r.publish), Op::Expand { .. }) {
-                    continue;
+        for ((cb, region), group) in p.block_regions.iter_mut() {
+            if let Some(list) = p.pending_regions.remove(&(*cb, *region)) {
+                for (w, wanchor, p, panchor, _) in &list {
+                    if *w < group.0 {
+                        group.0 = *w;
+                        group.1 = *wanchor;
+                    }
+                    if *p > group.2 {
+                        group.2 = *p;
+                        group.3 = *panchor;
+                    }
                 }
-                let anchor = r.first_stack.get(r.level.len()).copied().unwrap_or(r.first);
-                let rpos = position.get(&anchor).copied().unwrap_or(usize::MAX);
-                let ppos = position.get(&r.publish).copied().unwrap_or(usize::MAX);
-                reserves.push((rpos, ppos));
+                p.merged_regions.insert((*cb, *region), list);
             }
         }
-        reserves.sort_unstable();
-        let mut pubs: Vec<usize> = reserves.iter().map(|(_, p)| *p).collect();
-        pubs.sort_unstable();
-        let empty_bodies: Vec<usize> = Vec::new();
-        let bodies = firsts.get(&cb).unwrap_or(&empty_bodies);
-        let empty_pops: Vec<(usize, u32)> = Vec::new();
-        let frees = pops.get(&cb).unwrap_or(&empty_pops);
-        let mut preceding = 0usize;
-        let mut inside = false;
-        for (rpos, ppos) in &reserves {
-            // Outstanding just before the reserve: earlier pushes minus
-            // earlier pops.
-            let pushed = pubs.iter().filter(|p| **p < *rpos).count() as u64 * u64::from(b);
-            let popped: u64 = frees
-                .iter()
-                .filter(|(p, _)| *p < *rpos)
-                .map(|(_, n)| u64::from(*n))
-                .sum();
-            let outstanding = pushed.saturating_sub(popped);
-            // The body this run feeds: the first body after the pop that
-            // unblocks a blocked reserve, else the first body after the
-            // publish — or the unblocking pop's own body when no later
-            // body exists. Unblocking is purely positional: any later pop
-            // eventually frees the pages (pacing verifies the wait is
-            // satisfiable); what matters here is which body reads them.
-            let target: Option<usize> = if outstanding + u64::from(b) > len {
-                match frees.iter().find(|(p, _)| *p > *rpos) {
-                    Some((u, _)) => match bodies.iter().find(|f| **f > *u) {
-                        Some(f) => Some(*f),
-                        None => unblock_owner.get(&(cb, *u)).copied(),
-                    },
-                    // Never unblocked: its push matches nothing.
-                    None => None,
+        // Exclusive assignment: each run's pages are consumed by exactly one
+        // body. A run whose reserve cannot yet publish (the cb is full) pushes
+        // late: it feeds the first body after the pop that unblocks it — or the
+        // unblocking pop's own body when no later body exists. A run that pushes
+        // freely feeds the first body after its publish. Pops free whole-body
+        // pops (assumed one block each; the real total is decided below) and
+        // hoisted pops (stated as written); pending per-access pops are decided
+        // below, and leaving them out can only over-assign, which `pacing`
+        // refuses loudly.
+        //
+        // Precompute per cb, all sorted by position: the pops that free space
+        // (position, pages), the first waits of every body (whole groups and
+        // pending-only spans), and which body each group pop belongs to.
+        let mut pops: BTreeMap<OpId, Vec<(usize, u32)>> = BTreeMap::new();
+        let mut firsts: BTreeMap<OpId, Vec<usize>> = BTreeMap::new();
+        let mut unblock_owner: BTreeMap<(OpId, usize), usize> = BTreeMap::new();
+        for ((cb, _), group) in p.block_loop_bodies.iter() {
+            pops.entry(*cb).or_default().push((group.2, group.4));
+            firsts.entry(*cb).or_default().push(group.0);
+            unblock_owner.insert((*cb, group.2), group.0);
+        }
+        for ((cb, _), group) in p.block_regions.iter() {
+            pops.entry(*cb).or_default().push((group.2, group.4));
+            firsts.entry(*cb).or_default().push(group.0);
+            unblock_owner.insert((*cb, group.2), group.0);
+        }
+        for ((cb, outer), n) in p.hoisted.iter() {
+            if let Some(end) = p.end_of.get(outer) {
+                if let Some(pos) = p.position.get(end) {
+                    pops.entry(*cb).or_default().push((*pos, *n));
                 }
-            } else {
-                bodies.iter().find(|f| **f > *ppos).copied()
+            }
+        }
+        // Pending-only spans (keys with no whole-block group): their first waits
+        // join the body list; their pops are per-access and stay out of the
+        // unblocking computation.
+        for ((cb, body), list) in p.pending_loops.iter() {
+            if p.block_loop_bodies.contains_key(&(*cb, *body)) {
+                continue;
+            }
+            if let Some(first) = list.iter().map(|(w, _, _, _, _)| *w).min() {
+                firsts.entry(*cb).or_default().push(first);
+            }
+        }
+        for ((cb, region), list) in p.pending_regions.iter() {
+            if p.block_regions.contains_key(&(*cb, *region)) {
+                continue;
+            }
+            if let Some(first) = list.iter().map(|(w, _, _, _, _)| *w).min() {
+                firsts.entry(*cb).or_default().push(first);
+            }
+        }
+        for positions in firsts.values_mut() {
+            positions.sort_unstable();
+            positions.dedup();
+        }
+        for frees in pops.values_mut() {
+            frees.sort_unstable();
+        }
+        // Runs feeding the span at `first`, and whether a run publishes inside
+        // it (an interleaved body). An expand-only run publishes nothing itself —
+        // the producer side emits no push for it either — so it never feeds.
+        //
+        // Each run's reserve position decides whether it pushes freely: with
+        // `outstanding` pages already pushed and unpopped just before the
+        // reserve, the reserve blocks while outstanding + block exceeds the cb.
+        // Page counts are static (trips multiply pushes and pops equally in
+        // `check_cbs_balanced`).
+        let span_runs = |cb: OpId, first: usize, last: usize| -> (usize, bool) {
+            let b = p.block.get(&cb).copied().unwrap_or(1);
+            let len = match *self.at(cb) {
+                Op::Cb { len, .. } => u64::from(len),
+                _ => u64::MAX,
             };
-            if target == Some(first) {
-                preceding += 1;
+            // (reserve position, publish position), reserve order.
+            let mut reserves: Vec<(usize, usize)> = Vec::new();
+            if let Some(rs) = p.runs.get(&cb) {
+                for r in rs {
+                    if r.first == r.publish && matches!(*self.at(r.publish), Op::Expand { .. }) {
+                        continue;
+                    }
+                    let anchor = r.first_stack.get(r.level.len()).copied().unwrap_or(r.first);
+                    let rpos = p.position.get(&anchor).copied().unwrap_or(usize::MAX);
+                    let ppos = p.position.get(&r.publish).copied().unwrap_or(usize::MAX);
+                    reserves.push((rpos, ppos));
+                }
             }
-            if *ppos >= first && *ppos <= last {
-                inside = true;
+            reserves.sort_unstable();
+            let mut pubs: Vec<usize> = reserves.iter().map(|(_, p)| *p).collect();
+            pubs.sort_unstable();
+            let empty_bodies: Vec<usize> = Vec::new();
+            let bodies = firsts.get(&cb).unwrap_or(&empty_bodies);
+            let empty_pops: Vec<(usize, u32)> = Vec::new();
+            let frees = pops.get(&cb).unwrap_or(&empty_pops);
+            let mut preceding = 0usize;
+            let mut inside = false;
+            for (rpos, ppos) in &reserves {
+                // Outstanding just before the reserve: earlier pushes minus
+                // earlier pops.
+                let pushed = pubs.iter().filter(|pp| **pp < *rpos).count() as u64 * u64::from(b);
+                let popped: u64 = frees
+                    .iter()
+                    .filter(|(pp, _)| *pp < *rpos)
+                    .map(|(_, n)| u64::from(*n))
+                    .sum();
+                let outstanding = pushed.saturating_sub(popped);
+                // The body this run feeds: the first body after the pop that
+                // unblocks a blocked reserve, else the first body after the
+                // publish — or the unblocking pop's own body when no later
+                // body exists. Unblocking is purely positional: any later pop
+                // eventually frees the pages (pacing verifies the wait is
+                // satisfiable); what matters here is which body reads them.
+                let target: Option<usize> = if outstanding + u64::from(b) > len {
+                    match frees.iter().find(|(pp, _)| *pp > *rpos) {
+                        Some((u, _)) => match bodies.iter().find(|f| **f > *u) {
+                            Some(f) => Some(*f),
+                            None => unblock_owner.get(&(cb, *u)).copied(),
+                        },
+                        // Never unblocked: its push matches nothing.
+                        None => None,
+                    }
+                } else {
+                    bodies.iter().find(|f| **f > *ppos).copied()
+                };
+                if target == Some(first) {
+                    preceding += 1;
+                }
+                if *ppos >= first && *ppos <= last {
+                    inside = true;
+                }
             }
-        }
-        (preceding, inside)
-    };
-    // A span's pending reads keep a hand-off per access when their pages
-    // arrive concurrently with the span: a run publishes inside it, or runs
-    // from a segment with no read of this span publish more than one block
-    // into it. A single cross-segment block is a fill (one reservation the
-    // wait covers); a stream of them is not. Same-segment sequential blocks
-    // keep the shared hand-off the feeding count sizes.
-    let forced = |cb: OpId, partials: &[(usize, OpId, usize, OpId, u32)]| -> bool {
-        if partials.is_empty() {
-            return false;
-        }
-        let mut entry_secs = std::collections::BTreeSet::new();
-        for (_, w, _, _, _) in partials {
-            if let Some(s) = op_section.get(w) {
-                entry_secs.insert(*s);
+            (preceding, inside)
+        };
+        // A span's pending reads keep a hand-off per access when their pages
+        // arrive concurrently with the span: a run publishes inside it, or runs
+        // from a segment with no read of this span publish more than one block
+        // into it. A single cross-segment block is a fill (one reservation the
+        // wait covers); a stream of them is not. Same-segment sequential blocks
+        // keep the shared hand-off the feeding count sizes.
+        let forced = |cb: OpId, partials: &[(usize, OpId, usize, OpId, u32)]| -> bool {
+            if partials.is_empty() {
+                return false;
             }
-        }
-        let mut n_runs = 0usize;
-        let mut cross = false;
-        if let Some(rs) = runs.get(&cb) {
-            for r in rs {
-                n_runs += 1;
-                if let Some(s) = op_section.get(&r.publish) {
-                    if !entry_secs.contains(s) {
-                        cross = true;
+            let mut entry_secs = std::collections::BTreeSet::new();
+            for (_, w, _, _, _) in partials {
+                if let Some(s) = p.op_section.get(w) {
+                    entry_secs.insert(*s);
+                }
+            }
+            let mut n_runs = 0usize;
+            let mut cross = false;
+            if let Some(rs) = p.runs.get(&cb) {
+                for r in rs {
+                    n_runs += 1;
+                    if let Some(s) = p.op_section.get(&r.publish) {
+                        if !entry_secs.contains(s) {
+                            cross = true;
+                        }
                     }
                 }
             }
+            n_runs > 1 && cross
+        };
+        // One shared hand-off for the body, plus a hand-off per access for each
+        // partial read the span check kept out of it.
+        let mut emit_group = |edits: &mut Vec<(OpId, Op, bool)>,
+                              cb: OpId,
+                              n: u32,
+                              preceding: usize,
+                              wa: OpId,
+                              pa: OpId|
+         -> Result<(), ttStatus> {
+            let total = n
+                .checked_mul(preceding.max(1) as u32)
+                .ok_or(ttStatus::TT_ERROR_PARAM_OFFSET_OVERFLOW)?;
+            edits.push((wa, Op::Wait { cb, n: total }, true));
+            edits.push((pa, Op::Pop { cb, n: total }, false));
+            Ok(())
+        };
+        let mut emit_one = |edits: &mut Vec<(OpId, Op, bool)>,
+                            cb: OpId,
+                            wanchor: OpId,
+                            panchor: OpId,
+                            m: u32| {
+            edits.push((wanchor, Op::Wait { cb, n: m }, true));
+            edits.push((panchor, Op::Pop { cb, n: m }, false));
+        };
+        for ((cb, body), (first, wa, last, pa, n)) in std::mem::take(&mut p.block_loop_bodies) {
+            // Spans were extended with the merged pending reads above.
+            let partials = p.merged_loops.remove(&(cb, body)).unwrap_or_default();
+            let (preceding, inside) = span_runs(cb, first, last);
+            emit_group(&mut p.edits, cb, n, preceding, wa, pa)?;
+            if inside || forced(cb, &partials) {
+                for (_, wanchor, _, panchor, m) in partials {
+                    emit_one(&mut p.edits, cb, wanchor, panchor, m);
+                }
+            }
         }
-        n_runs > 1 && cross
-    };
-    // One shared hand-off for the body, plus a hand-off per access for each
-    // partial read the span check kept out of it.
-    let mut emit_group = |edits: &mut Vec<(OpId, Op, bool)>,
-                          cb: OpId,
-                          n: u32,
-                          preceding: usize,
-                          wa: OpId,
-                          pa: OpId|
-     -> Result<(), ttStatus> {
-        let total = n
-            .checked_mul(preceding.max(1) as u32)
-            .ok_or(ttStatus::TT_ERROR_PARAM_OFFSET_OVERFLOW)?;
-        edits.push((wa, Op::Wait { cb, n: total }, true));
-        edits.push((pa, Op::Pop { cb, n: total }, false));
+        // Pending partials with no whole-block group of their own: same span
+        // check, where the shared hand-off is sized from the block the cb states.
+        for ((cb, _), partials) in std::mem::take(&mut p.pending_loops) {
+            let Some(n) = p.block.get(&cb).copied() else {
+                for (_, wanchor, _, panchor, m) in partials {
+                    emit_one(&mut p.edits, cb, wanchor, panchor, m);
+                }
+                continue;
+            };
+            let (mut first, mut wa, mut last, mut pa) = match partials.first() {
+                Some((w, wanchor, p, panchor, _)) => (*w, *wanchor, *p, *panchor),
+                None => continue,
+            };
+            for (w, wanchor, p, panchor, _) in &partials[1..] {
+                if *w < first {
+                    first = *w;
+                    wa = *wanchor;
+                }
+                if *p > last {
+                    last = *p;
+                    pa = *panchor;
+                }
+            }
+            let (preceding, inside) = span_runs(cb, first, last);
+            if inside || forced(cb, &partials) {
+                for (_, wanchor, _, panchor, m) in partials {
+                    emit_one(&mut p.edits, cb, wanchor, panchor, m);
+                }
+            } else {
+                emit_group(&mut p.edits, cb, n, preceding, wa, pa)?;
+            }
+        }
+        for ((cb, region), (first, wa, last, pa, n)) in std::mem::take(&mut p.block_regions) {
+            // Spans were extended with the merged pending reads above.
+            let partials = p.merged_regions.remove(&(cb, region)).unwrap_or_default();
+            let (preceding, inside) = span_runs(cb, first, last);
+            emit_group(&mut p.edits, cb, n, preceding, wa, pa)?;
+            if inside || forced(cb, &partials) {
+                for (_, wanchor, _, panchor, m) in partials {
+                    emit_one(&mut p.edits, cb, wanchor, panchor, m);
+                }
+            }
+        }
+        // Pending partials in a region with no whole-block group of their own.
+        for ((cb, _), partials) in std::mem::take(&mut p.pending_regions) {
+            let Some(n) = p.block.get(&cb).copied() else {
+                for (_, wanchor, _, panchor, m) in partials {
+                    emit_one(&mut p.edits, cb, wanchor, panchor, m);
+                }
+                continue;
+            };
+            let (mut first, mut wa, mut last, mut pa) = match partials.first() {
+                Some((w, wanchor, p, panchor, _)) => (*w, *wanchor, *p, *panchor),
+                None => continue,
+            };
+            for (w, wanchor, p, panchor, _) in &partials[1..] {
+                if *w < first {
+                    first = *w;
+                    wa = *wanchor;
+                }
+                if *p > last {
+                    last = *p;
+                    pa = *panchor;
+                }
+            }
+            let (preceding, inside) = span_runs(cb, first, last);
+            if inside || forced(cb, &partials) {
+                for (_, wanchor, _, panchor, m) in partials {
+                    emit_one(&mut p.edits, cb, wanchor, panchor, m);
+                }
+            } else {
+                emit_group(&mut p.edits, cb, n, preceding, wa, pa)?;
+            }
+        }
+        for ((cb, outer), n) in std::mem::take(&mut p.hoisted) {
+            let Some(&end) = p.end_of.get(&outer) else {
+                eprintln!("libskamandros: sync_cbs: loop {outer} has no end");
+                return Err(ttStatus::TT_INTERNAL_BUG);
+            };
+            p.edits.push((outer, Op::Wait { cb: cb, n }, true));
+            p.edits.push((end, Op::Pop { cb: cb, n }, false));
+        }
         Ok(())
-    };
-    let mut emit_one = |edits: &mut Vec<(OpId, Op, bool)>,
-                        cb: OpId,
-                        wanchor: OpId,
-                        panchor: OpId,
-                        m: u32| {
-        edits.push((wanchor, Op::Wait { cb, n: m }, true));
-        edits.push((panchor, Op::Pop { cb, n: m }, false));
-    };
-    for ((cb, body), (first, wa, last, pa, n)) in block_loop_bodies {
-        // Spans were extended with the merged pending reads above.
-        let partials = merged_loops.remove(&(cb, body)).unwrap_or_default();
-        let (preceding, inside) = span_runs(cb, first, last);
-        emit_group(&mut edits, cb, n, preceding, wa, pa)?;
-        if inside || forced(cb, &partials) {
-            for (_, wanchor, _, panchor, m) in partials {
-                emit_one(&mut edits, cb, wanchor, panchor, m);
-            }
-        }
-    }
-    // Pending partials with no whole-block group of their own: same span
-    // check, where the shared hand-off is sized from the block the cb states.
-    for ((cb, _), partials) in pending_loops {
-        let Some(n) = block.get(&cb).copied() else {
-            for (_, wanchor, _, panchor, m) in partials {
-                emit_one(&mut edits, cb, wanchor, panchor, m);
-            }
-            continue;
-        };
-        let (mut first, mut wa, mut last, mut pa) = match partials.first() {
-            Some((w, wanchor, p, panchor, _)) => (*w, *wanchor, *p, *panchor),
-            None => continue,
-        };
-        for (w, wanchor, p, panchor, _) in &partials[1..] {
-            if *w < first {
-                first = *w;
-                wa = *wanchor;
-            }
-            if *p > last {
-                last = *p;
-                pa = *panchor;
-            }
-        }
-        let (preceding, inside) = span_runs(cb, first, last);
-        if inside || forced(cb, &partials) {
-            for (_, wanchor, _, panchor, m) in partials {
-                emit_one(&mut edits, cb, wanchor, panchor, m);
-            }
-        } else {
-            emit_group(&mut edits, cb, n, preceding, wa, pa)?;
-        }
-    }
-    for ((cb, region), (first, wa, last, pa, n)) in block_regions {
-        // Spans were extended with the merged pending reads above.
-        let partials = merged_regions.remove(&(cb, region)).unwrap_or_default();
-        let (preceding, inside) = span_runs(cb, first, last);
-        emit_group(&mut edits, cb, n, preceding, wa, pa)?;
-        if inside || forced(cb, &partials) {
-            for (_, wanchor, _, panchor, m) in partials {
-                emit_one(&mut edits, cb, wanchor, panchor, m);
-            }
-        }
-    }
-    // Pending partials in a region with no whole-block group of their own.
-    for ((cb, _), partials) in pending_regions {
-        let Some(n) = block.get(&cb).copied() else {
-            for (_, wanchor, _, panchor, m) in partials {
-                emit_one(&mut edits, cb, wanchor, panchor, m);
-            }
-            continue;
-        };
-        let (mut first, mut wa, mut last, mut pa) = match partials.first() {
-            Some((w, wanchor, p, panchor, _)) => (*w, *wanchor, *p, *panchor),
-            None => continue,
-        };
-        for (w, wanchor, p, panchor, _) in &partials[1..] {
-            if *w < first {
-                first = *w;
-                wa = *wanchor;
-            }
-            if *p > last {
-                last = *p;
-                pa = *panchor;
-            }
-        }
-        let (preceding, inside) = span_runs(cb, first, last);
-        if inside || forced(cb, &partials) {
-            for (_, wanchor, _, panchor, m) in partials {
-                emit_one(&mut edits, cb, wanchor, panchor, m);
-            }
-        } else {
-            emit_group(&mut edits, cb, n, preceding, wa, pa)?;
-        }
-    }
-    for ((cb, outer), n) in hoisted {
-        let Some(&end) = end_of.get(&outer) else {
-            eprintln!("libskamandros: sync_cbs: loop {outer} has no end");
-            return Err(ttStatus::TT_INTERNAL_BUG);
-        };
-        edits.push((outer, Op::Wait { cb: cb, n }, true));
-        edits.push((end, Op::Pop { cb: cb, n }, false));
     }
 
-    for (at, op, before) in edits {
-        if before {
-            k.insert_before(at, op);
-        } else {
-            k.insert_after(at, op);
+    /// Apply the edits: every insertion lands before or after its anchor, so
+    /// the ids the scan recorded stay valid. Then the proofs: adjacent
+    /// publishes merge, block reads are whole, and the trip-count balance
+    /// holds — all unchanged, still the final word.
+    fn apply_edits(&mut self, p: Placement) -> Result<(), ttStatus> {
+        // `(at, op, before)` insertions, applied after the scan so the ids stay
+        // valid. A write is one page, so `n` is one throughout.
+        for (at, op, before) in p.edits {
+            if before {
+                self.insert_before(at, op);
+            } else {
+                self.insert_after(at, op);
+            }
         }
+        dedup_pushes(self)?;
+        check_block_reads(self)?;
+        check_cbs_balanced(self)?;
+        Ok(())
     }
-    dedup_pushes(k)?;
-    check_block_reads(k)?;
-    check_cbs_balanced(k)?;
-    Ok(())
+
+    /// Insert the cb hand-offs into `self`, which must be a program `add_movers`
+    /// assembled and no hand-offs yet. Order: scan, derive blocks, build runs,
+    /// refuse hazards, insert per access, coalesce bodies, apply. The balance
+    /// and pacing stay the final proofs.
+    pub fn sync_cbs(&mut self) -> Result<(), ttStatus> {
+        let mut p = self.scan_cbs()?;
+        self.derive_blocks(&p.write_info, &p.consumers, &mut p.block)?;
+        self.build_runs(
+            &p.consumers,
+            &p.producer_paths,
+            &p.write_info,
+            &p.end_of,
+            &p.position,
+            &mut p.block,
+            &mut p.runs,
+            &mut p.publish_paths,
+        )?;
+        self.check_hazards(
+            &p.write_info,
+            &p.consumers,
+            &p.position,
+            &p.last_src,
+            &p.block,
+        )?;
+        self.insert_accesses(&mut p)?;
+        self.coalesce_bodies(&mut p)?;
+        self.apply_edits(p)?;
+        Ok(())
+    }
 }
 
 /// Merge adjacent publishes of one cb into one publish of their sum.
-///
 /// A cb's write pointer moves on the `push`, so a write between two publishes
 /// keeps them apart: the second write lands on the next page *because* the push
 /// before it happened. Two `push`es with no op between them therefore publish
@@ -2085,7 +2036,7 @@ mod tests {
     fn balance(text: &str) -> Result<(), ttStatus> {
         let k = Kernel::parse(text).expect("the program parses");
         let mut k = crate::mover::add_movers(&k).expect("the movers are added");
-        sync_cbs(&mut k)
+        k.sync_cbs()
     }
 
     /// One loop, both cbs written and read inside it: the shape every
@@ -2184,7 +2135,7 @@ endloop
             bounds[0], bounds[1],
             "the movers rebuilt the bound, so identity would refuse it"
         );
-        assert_eq!(sync_cbs(&mut k), Ok(()));
+        assert_eq!(k.sync_cbs(), Ok(()));
     }
 
     /// A bound computed inside the enclosing loop names that loop's induction.

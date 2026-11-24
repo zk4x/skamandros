@@ -814,7 +814,7 @@ copy 32,32 %po [0] = %bo [0]
         k.verify().expect("verifies");
         let k = crate::unfold::unfold(&k).expect("unfold");
         let mut k = crate::mover::add_movers(&k).expect("movers");
-        crate::sync_cbs::sync_cbs(&mut k).expect("cbs");
+        k.sync_cbs().expect("cbs");
         let mut m = k.lower().expect("lower");
         crate::optimize::reg_sync(&mut m).expect("seams");
         m.sems.extend(crate::lower::LOCK_SEMS);

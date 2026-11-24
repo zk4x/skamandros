@@ -900,7 +900,7 @@ copy 32,32 %o [0] = %b [0]
     let k = crate::unfold::unfold(&k).expect("no unfolded op");
     let k = crate::fuse_matmul_transpose::fuse_matmul_transpose(&k).expect("no transpose");
     let mut k = crate::mover::add_movers(&k).expect("the run stages");
-    crate::sync_cbs::sync_cbs(&mut k).expect("the run's hand-off");
+    k.sync_cbs().expect("the run's hand-off");
     let (mut reserves, mut pushes) = (0, 0);
     for (_, op) in k.ops() {
         match *op {
@@ -2331,7 +2331,7 @@ copy 32,32 %out [1] = %bo [1]
     let k = crate::unfold::unfold(&k).expect("it unfolds");
     let k = crate::fuse_matmul_transpose::fuse_matmul_transpose(&k).expect("it fuses");
     let mut k = crate::mover::add_movers(&k).expect("the movers are placed");
-    crate::sync_cbs::sync_cbs(&mut k).expect("the hand-offs are placed");
+    k.sync_cbs().expect("the hand-offs are placed");
     crate::lock_dst::lock_dst(&mut k).expect("the Dst locks are placed");
     let m = k.lower().expect("it lowers");
 
@@ -2395,7 +2395,7 @@ copy 32,32 %out [0] = %bo [0]
     let k = crate::unfold::unfold(&k).expect("it unfolds");
     let k = crate::fuse_matmul_transpose::fuse_matmul_transpose(&k).expect("it fuses");
     let mut k = crate::mover::add_movers(&k).expect("the movers are placed");
-    crate::sync_cbs::sync_cbs(&mut k).expect("the hand-offs are placed");
+    k.sync_cbs().expect("the hand-offs are placed");
     crate::lock_dst::lock_dst(&mut k).expect("the Dst locks are placed");
     let m = k.lower().expect("it lowers");
 
@@ -2462,7 +2462,7 @@ copy 32,32 %out [0] = %bo [0]
     let k = crate::unfold::unfold(&k).expect("it unfolds");
     let k = crate::fuse_matmul_transpose::fuse_matmul_transpose(&k).expect("it fuses");
     let mut k = crate::mover::add_movers(&k).expect("the movers are placed");
-    crate::sync_cbs::sync_cbs(&mut k).expect("the hand-offs are placed");
+    k.sync_cbs().expect("the hand-offs are placed");
     crate::lock_dst::lock_dst(&mut k).expect("the Dst locks are placed");
     let m = k.lower().expect("it lowers");
 

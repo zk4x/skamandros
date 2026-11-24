@@ -1351,7 +1351,7 @@ copy 32,32 %out [0] = %bo [0]
         k.verify().expect("the program verifies");
         let k = crate::unfold::unfold(&k).expect("the unfold");
         let mut k = crate::mover::add_movers(&k).expect("the movers");
-        crate::sync_cbs::sync_cbs(&mut k).expect("the cbs");
+        k.sync_cbs().expect("the cbs");
         k.verify().expect("the moved program verifies");
         let mut m = k.lower().expect("the lowering");
         fuse_bodies(&mut m).expect("the fusion");

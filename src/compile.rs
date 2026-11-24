@@ -41,7 +41,7 @@ pub fn compile(k: &Kernel) -> Result<Module, ttStatus> {
     // follows the tensor in DRAM.
     crate::lower::check_param_pages(k)?;
     let mut k = crate::mover::add_movers(k)?;
-    crate::sync_cbs::sync_cbs(&mut k)?;
+    k.sync_cbs()?;
     crate::lock_dst::lock_dst(&mut k)?;
     let k = &k;
     // The one check of the virtual program: everything above is required to
@@ -504,7 +504,7 @@ copy 32,32 %out [0] = %bo [0]
         let k = crate::unfold::unfold(&k).expect("unfold");
         let k = crate::fuse_matmul_transpose::fuse_matmul_transpose(&k).expect("transpose");
         let mut k = crate::mover::add_movers(&k).expect("movers");
-        crate::sync_cbs::sync_cbs(&mut k).expect("cbs");
+        k.sync_cbs().expect("cbs");
         crate::lock_dst::lock_dst(&mut k).expect("dst locks");
         k.verify().expect("the virtual program verifies");
         k.lower().expect("lower")
