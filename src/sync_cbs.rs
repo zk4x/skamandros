@@ -45,313 +45,409 @@ struct Consumer {
     page: Option<u32>,
 }
 
+/// One run of writes that fill one block, ending at its publish (the
+/// `expand`, or the write that reaches the block's last page).
+struct Run {
+    first: OpId,
+    publish: OpId,
+    /// The shallowest loop stack the run's writes sit in: the block's scope.
+    level: Vec<OpId>,
+    /// The stack of the run's first write, which is where its walk starts.
+    first_stack: Vec<OpId>,
+}
+
+/// The whole state of one `sync_cbs` run. Each phase below fills its own
+/// fields and reads the earlier phases'; the driver only orders the phases
+/// and applies the edits. Splitting the pass this way keeps every rule
+/// inspectable on its own: a phase can dump its maps and the rest of the
+/// pipeline is untouched.
+#[derive(Default)]
+struct Placement {
+    /// Every cb the program stages.
+    cbs: BTreeSet<OpId>,
+    /// Every read of a cb page, in program order.
+    consumers: Vec<Consumer>,
+    /// The end of each loop, by its opening op.
+    end_of: BTreeMap<OpId, OpId>,
+    /// Where each cb is written: the loop depths of its writes.
+    producer_depths: BTreeMap<OpId, BTreeSet<usize>>,
+    /// How many writes each cb has.
+    writes: BTreeMap<OpId, usize>,
+    /// Every write to a cb: its cb, the loop stack it sits in, the page it
+    /// names when that is a constant, and whether it is a `copy` into the cb
+    /// (the mover's NoC read) rather than a `store` (the packer's L1 write).
+    write_info: BTreeMap<OpId, (OpId, Vec<OpId>, Option<u32>, bool)>,
+    /// The last `Src` reader of each load: the load's page is released after it.
+    last_src: BTreeMap<OpId, (OpId, Vec<OpId>)>,
+    /// Every op's position in program order.
+    position: BTreeMap<OpId, usize>,
+    /// The mover segment each op sits in: roles run concurrently, so a textual
+    /// order across segments says nothing about runtime order.
+    op_section: BTreeMap<OpId, u8>,
+    /// The straight-line region each op sits in: reads in one region belong to
+    /// the same block body when the block is produced outside every loop.
+    region_of: BTreeMap<OpId, u32>,
+    /// The scope of every write, as the folded bound of each enclosing loop.
+    producer_paths: BTreeMap<OpId, Vec<Vec<Option<i32>>>>,
+    /// Pages handed off together: the cb's block.
+    block: BTreeMap<OpId, u32>,
+    /// The producing run per block-fill, in program order.
+    runs: BTreeMap<OpId, Vec<Run>>,
+    /// The scope that publishes each run, per cb.
+    publish_paths: BTreeMap<OpId, Vec<Vec<Option<i32>>>>,
+    /// The producer scopes the consumers take their pages from, per cb.
+    consumed: BTreeMap<OpId, BTreeSet<Vec<Option<i32>>>>,
+    /// One wait/pop per (cb, loop body).
+    block_loop_bodies: BTreeMap<(OpId, OpId), (usize, OpId, usize, OpId, u32)>,
+    /// One wait/pop per (cb, straight-line region).
+    block_regions: BTreeMap<(OpId, u32), (usize, OpId, usize, OpId, u32)>,
+    /// Partial reads pending a body's span check, per (cb, body loop).
+    pending_loops: BTreeMap<(OpId, OpId), Vec<(usize, OpId, usize, OpId, u32)>>,
+    /// Partial reads pending a body's span check, per (cb, region).
+    pending_regions: BTreeMap<(OpId, u32), Vec<(usize, OpId, usize, OpId, u32)>>,
+    /// Pending reads merged into a whole-block group's span, per (cb, body).
+    merged_loops: BTreeMap<(OpId, OpId), Vec<(usize, OpId, usize, OpId, u32)>>,
+    /// Pending reads merged into a whole-block group's span, per (cb, region).
+    merged_regions: BTreeMap<(OpId, u32), Vec<(usize, OpId, usize, OpId, u32)>>,
+    /// A page produced outside the reading loops, shared by the whole loop.
+    hoisted: BTreeMap<(OpId, OpId), u32>,
+    /// A reader's prologue fill taken over by the loop's own push, per cb.
+    taken_over: BTreeMap<OpId, (usize, Vec<OpId>)>,
+    /// The hand-off insertions, applied after the scan so the ids stay valid.
+    edits: Vec<(OpId, Op, bool)>,
+}
+
+impl Kernel {
+    /// The scan: every cb, every read of one, every write to one, and where
+    /// each sits (loop stack, section, straight-line region, position).
+    /// Refuses hand-offs that are already present and loops without an end;
+    /// everything else it records without judging.
+    fn scan_cbs(&self) -> Result<Placement, ttStatus> {
+        let mut p = Placement::default();
+        for (id, op) in self.ops() {
+            match *op {
+                Op::Cb { .. } => {
+                    p.cbs.insert(id);
+                }
+                Op::Wait { .. } | Op::Reserve { .. } | Op::Push { .. } | Op::Pop { .. } => {
+                    eprintln!("libskamandros: hand-offs already present at op {id}");
+                    return Err(ttStatus::TT_INTERNAL_BUG);
+                }
+                _ => {}
+            }
+        }
+
+        let mut loops: Vec<OpId> = Vec::new();
+        // The loads whose page a later `Src` reader still needs, and the loop
+        // stack the reader sits in (so a read that repeats is released after
+        // its loop, not once per iteration).
+        let mut pending: Vec<(OpId, u8)> = Vec::new();
+        let mut region = 0u32;
+        let mut section = 0u8;
+        // The load that most recently seeded each accumulator. A later seed
+        // supersedes an earlier one, so only its consumers may release its page.
+        let mut seed_of_acc: BTreeMap<OpId, OpId> = BTreeMap::new();
+
+        for (at, op) in self.ops() {
+            p.position.insert(at, p.position.len());
+            p.op_section.insert(at, section);
+            p.region_of.insert(at, region);
+            for (load, load_section) in &pending {
+                let load = *load;
+                // A `load ... into %acc` seeds an accumulator instead of defining
+                // a value of its own: the page it read is still in use until the
+                // op that consumes that accumulator (`matmul`, a fold, or an
+                // in-place max/min). Its last reader is that op, exactly as a
+                // matmul operand's last reader is the matmul.
+                let seeded = match *self.at(load) {
+                    Op::Load {
+                        into: Some(acc), ..
+                    } => Some(acc),
+                    _ => None,
+                };
+                let reads_seed = seeded.is_some_and(|acc| {
+                    seed_of_acc.get(&acc) == Some(&load)
+                        && matches!(
+                            *op,
+                            Op::Matmul { acc: a, .. }
+                                | Op::Sum { acc: a, .. }
+                                | Op::Max { acc: a, .. }
+                                | Op::AccBinary { acc: a, .. }
+                                if a == acc
+                        )
+                });
+                if *load_section == section
+                    && (reads_source(self, op, load)
+                        || reads_seed
+                        // An FPU broadcast reads both operands from `Src` pages, so
+                        // its op is the page's last reader even though the IR names
+                        // it as an ordinary binary op. Without this the pop lands at
+                        // the load, before the unpack, and the producer may refill
+                        // the page under the unpacker.
+                        || crate::ir::broadcast_pair(self, op).is_some_and(|(tile, narrow)| {
+                            // A narrow operand that is a scalar immediate is a lane
+                            // constant, not a page (the same rule `lower::scalar_const`
+                            // folds): the op reads no `Src` page of its own.
+                            (crate::ir::alias_source(self, tile) == load
+                                || crate::ir::alias_source(self, narrow) == load)
+                                && !is_scalar_immediate(self, narrow)
+                        }))
+                {
+                    p.last_src.insert(load, (at, loops.clone()));
+                }
+            }
+            match *op {
+                Op::EndReader => {
+                    section = 1;
+                }
+                Op::EndCompute => {
+                    section = 2;
+                }
+                Op::Loop { .. } => loops.push(at),
+                Op::EndLoop => {
+                    let opened = loops.pop().ok_or(ttStatus::TT_ERROR_ENDLOOP_WITHOUT_LOOP)?;
+                    p.end_of.insert(opened, at);
+                }
+                Op::Copy {
+                    dst,
+                    src,
+                    dst_offset,
+                    src_offset,
+                    ..
+                } => {
+                    if p.cbs.contains(&src) {
+                        p.consumers.push(Consumer {
+                            cb: src,
+                            at,
+                            stack: loops.clone(),
+                            writer: true,
+                            page: self.const_i32(src_offset).and_then(|n| u32::try_from(n).ok()),
+                        });
+                    } else if p.cbs.contains(&dst) {
+                        p.producer_depths.entry(dst).or_default().insert(loops.len());
+                        *p.writes.entry(dst).or_default() += 1;
+                        let page = self.const_i32(dst_offset).and_then(|n| u32::try_from(n).ok());
+                        p.write_info.insert(at, (dst, loops.clone(), page, true));
+                    }
+                }
+                // An `expand` publishes a page of the cb it fans out: the page
+                // the leader's `copy` filled travels to every core in the span, so
+                // the fan-out is the write on the receiver as much as on the
+                // sender. Its page joins the block for the same reason a copy's
+                // does.
+                Op::Expand { src, pages, .. } if p.cbs.contains(&src) => {
+                    p.producer_depths.entry(src).or_default().insert(loops.len());
+                    *p.writes.entry(src).or_default() += 1;
+                    // The fan-out publishes the whole reservation, so the block it
+                    // names is `pages` long: the last page is `pages - 1`.
+                    let page = self
+                        .const_i32(pages)
+                        .and_then(|n| u32::try_from(n).ok())
+                        .and_then(|n| n.checked_sub(1));
+                    p.write_info.insert(at, (src, loops.clone(), page, true));
+                }
+                Op::Load { buffer, offset, .. } if section == 1 && p.cbs.contains(&buffer) => {
+                    p.consumers.push(Consumer {
+                        cb: buffer,
+                        at,
+                        stack: loops.clone(),
+                        writer: false,
+                        page: self.const_i32(offset).and_then(|n| u32::try_from(n).ok()),
+                    });
+                    pending.push((at, section));
+                }
+                Op::Store { buffer, offset, .. } if p.cbs.contains(&buffer) => {
+                    p.producer_depths
+                        .entry(buffer)
+                        .or_default()
+                        .insert(loops.len());
+                    *p.writes.entry(buffer).or_default() += 1;
+                    let page = self.const_i32(offset).and_then(|n| u32::try_from(n).ok());
+                    p.write_info.insert(at, (buffer, loops.clone(), page, false));
+                }
+                Op::FillCb { cb, .. } if p.cbs.contains(&cb) => {
+                    p.producer_depths.entry(cb).or_default().insert(loops.len());
+                    *p.writes.entry(cb).or_default() += 1;
+                    p.write_info.insert(at, (cb, loops.clone(), None, false));
+                }
+                _ => {}
+            }
+            pending.retain(|(_, load_section)| *load_section == section);
+            if let Op::Load {
+                into: Some(acc), ..
+            } = *op
+            {
+                seed_of_acc.insert(acc, at);
+            }
+            if matches!(
+                *op,
+                Op::Loop { .. } | Op::EndLoop | Op::EndReader | Op::EndCompute
+            ) {
+                region += 1;
+            }
+        }
+
+        // The scope of every write, as the folded bound of each enclosing loop
+        // (`None` for a run-time bound). A read pairs with the writer scope that
+        // encloses it: the k loop on both sides folds to the same `None`, while the
+        // peel and the subblock loops name their constants. Positions say nothing
+        // -- `add_movers` emits all reader copies before all compute ops.
+        for (_, (cb, stack, _, _)) in &p.write_info {
+            let path = stack
+                .iter()
+                .map(|loop_op| scope_key(self, *loop_op))
+                .collect::<Result<Vec<Option<i32>>, ttStatus>>()?;
+            p.producer_paths.entry(*cb).or_default().push(path);
+        }
+        Ok(p)
+    }
+
+    /// The block: the pages one hand-off of a cb moves. A `copy` moves the
+    /// page it names; a block `load`/`store` moves its `m * n` tile pages, all
+    /// at the hand-off's base. tt-metal's reader reserves a block, issues every
+    /// read of it, barriers once and pushes once
+    /// (`reader_bmm_tile_layout.cpp:76-113`), and its compute waits the same
+    /// block and walks the tiles by index (`bmm_large_block_zm.cpp:46-126`).
+    ///
+    /// The block is one number for the cb, not one per side: the write pointer
+    /// and the read pointer only stay in step if both advance the same amount
+    /// per hand-off. It is the highest page either side names; a page index that
+    /// is a loop value names no maximum, so such a cb takes the other side's
+    /// count.
+    fn derive_blocks(
+        &mut self,
+        write_info: &BTreeMap<OpId, (OpId, Vec<OpId>, Option<u32>, bool)>,
+        consumers: &[Consumer],
+        block: &mut BTreeMap<OpId, u32>,
+    ) -> Result<(), ttStatus> {
+        // The named extent and the pages one access of the side moves. The moves
+        // count resolves a cb whose every page index is a loop value: the walk
+        // still hands off `moves` pages at a time, so the block is that count.
+        let named_pages =
+            |pages: &[(OpId, Option<u32>, u32)]| -> BTreeMap<OpId, (Option<u32>, u32)> {
+                let mut named: BTreeMap<OpId, (Option<u32>, u32)> = BTreeMap::new();
+                for (cb, page, moves) in pages {
+                    let entry = named.entry(*cb).or_insert((None, 0));
+                    entry.1 = entry.1.max(*moves);
+                    // An access whose page index is a loop value names no maximum, but
+                    // it does not erase the pages another access on the same side does
+                    // name: the block is the extent the side names, and the unknown
+                    // walk stays inside it. A side whose every access is unknown is
+                    // `None`, and then the other side's extent is the cb's.
+                    if let Some(p) = page {
+                        let known = entry.0.unwrap_or(0);
+                        entry.0 = Some(known.max(p.saturating_add(*moves)));
+                    }
+                }
+                named
+            };
+        let write_pages = named_pages(
+            &write_info
+                .iter()
+                .map(|(at, (cb, _, page, _))| Ok((*cb, *page, access_pages(self, *at)?)))
+                .collect::<Result<Vec<_>, ttStatus>>()?,
+        );
+        let read_pages = named_pages(
+            &consumers
+                .iter()
+                .map(|consumer| {
+                    Ok((
+                        consumer.cb,
+                        consumer.page,
+                        access_pages(self, consumer.at)?,
+                    ))
+                })
+                .collect::<Result<Vec<_>, ttStatus>>()?,
+        );
+        {
+            let cbs: BTreeSet<OpId> = write_pages
+                .keys()
+                .chain(read_pages.keys())
+                .copied()
+                .collect();
+            for cb in cbs {
+                let (written, write_moves) = write_pages.get(&cb).copied().unwrap_or((None, 0));
+                let (read, read_moves) = read_pages.get(&cb).copied().unwrap_or((None, 0));
+                let pages = match (written, read) {
+                    // Both sides name pages: the same block on both, or the two
+                    // pointers would advance by different amounts.
+                    (Some(a), Some(b)) if a != b => {
+                        eprintln!("libskamandros: cb {cb}: write block {a} != read {b}");
+                        return Err(ttStatus::TT_ERROR_CB_BLOCK);
+                    }
+                    (Some(a), Some(_)) => a,
+                    // One side's page index is a loop value: the other side's
+                    // named extent is the block. The walk that names no page reads
+                    // inside it, one access at a time; it does not shrink the
+                    // block the producer reserved and published in one hand-off.
+                    (Some(a), None) | (None, Some(a)) => a,
+                    // Both sides walk pages by a loop value. Each hand-off still
+                    // moves its access's page count, and the two sides must agree
+                    // on it or the read and write pointers drift.
+                    (None, None) => {
+                        if write_moves == 0 || read_moves == 0 || write_moves != read_moves {
+                            eprintln!(
+                                "libskamandros: cb {cb} walks pages by a loop value on both sides with {write_moves}/{read_moves} pages per access"
+                            );
+                            return Err(ttStatus::TT_ERROR_CB_BLOCK);
+                        }
+                        write_moves
+                    }
+                };
+                if pages > 1 {
+                    block.insert(cb, pages);
+                }
+            }
+        }
+        // The lowering places a loop's page index inside the block, so the derived
+        // number goes back into the cb op.
+        for (cb, pages) in &*block {
+            if let Op::Cb {
+                dtype, page, len, ..
+            } = *self.at(*cb)
+            {
+                self.ops[*cb].op = Op::Cb {
+                    dtype,
+                    page,
+                    len,
+                    block: Some(*pages),
+                };
+            }
+        }
+        Ok(())
+    }
+}
+
 /// Insert the cb hand-offs into `k`, which must be a program `add_movers`
 /// assembled and no hand-offs yet.
 pub fn sync_cbs(k: &mut Kernel) -> Result<(), ttStatus> {
-    let mut cbs: BTreeSet<OpId> = BTreeSet::new();
-    for (id, op) in k.ops() {
-        match *op {
-            Op::Cb { .. } => {
-                cbs.insert(id);
-            }
-            Op::Wait { .. } | Op::Reserve { .. } | Op::Push { .. } | Op::Pop { .. } => {
-                eprintln!("libskamandros: hand-offs already present at op {id}");
-                return Err(ttStatus::TT_INTERNAL_BUG);
-            }
-            _ => {}
-        }
-    }
-
-    let mut consumers: Vec<Consumer> = Vec::new();
-    let mut end_of: BTreeMap<OpId, OpId> = BTreeMap::new();
-    let mut loops: Vec<OpId> = Vec::new();
-    // Where each cb is written: the loop depths of its writes. A cb may be
-    // filled in more than one place (a page before a loop and a page in it).
-    let mut producer_depths: BTreeMap<OpId, std::collections::BTreeSet<usize>> = BTreeMap::new();
-    // How many writes each cb has: a hoisted page must be produced exactly
-    // once.
-    let mut writes: BTreeMap<OpId, usize> = BTreeMap::new();
-    // Every write to a cb: its cb, the loop stack it sits in, and the page
-    // it names (`copy 32,32 %ba [3]`: page 3), when that is a constant. The
-    // pages one loop body's writes name are the block the cb must hold.
-    // The `bool` says the write is a `copy` into the cb (the mover's NoC read)
-    // rather than a `store` (the packer's L1 write).
-    let mut write_info: BTreeMap<OpId, (OpId, Vec<OpId>, Option<u32>, bool)> = BTreeMap::new();
-    // The loads whose page a later `Src` reader still needs, that reader, and
-    // the loop stack the reader sits in (so a read that repeats is released
-    // after its loop, not once per iteration).
-    let mut pending: Vec<(OpId, u8)> = Vec::new();
-    let mut last_src: BTreeMap<OpId, (OpId, Vec<OpId>)> = BTreeMap::new();
-    let mut position: BTreeMap<OpId, usize> = BTreeMap::new();
-    // The mover segment each op sits in: roles run concurrently, so a textual
-    // order across segments says nothing about runtime order. A pending read
-    // whose pages arrive from another segment is concurrent with their
-    // publish and keeps a hand-off per access.
-    let mut op_section: BTreeMap<OpId, u8> = BTreeMap::new();
-    // A straight-line region of the program: reads in one region belong to the
-    // same block body when the block is produced outside every loop. A loop,
-    // its end and a section end separate regions, so the peeled prologue and
-    // epilogue of a k walk stay bodies of their own.
-    let mut region_of: BTreeMap<OpId, u32> = BTreeMap::new();
-    let mut region = 0u32;
-    let mut section = 0u8;
-    // The load that most recently seeded each accumulator. A later seed
-    // supersedes an earlier one, so only its consumers may release its page.
-    let mut seed_of_acc: BTreeMap<OpId, OpId> = BTreeMap::new();
-
-    for (at, op) in k.ops() {
-        position.insert(at, position.len());
-        op_section.insert(at, section);
-        region_of.insert(at, region);
-        for (load, load_section) in &pending {
-            let load = *load;
-            // A `load ... into %acc` seeds an accumulator instead of defining
-            // a value of its own: the page it read is still in use until the
-            // op that consumes that accumulator (`matmul`, a fold, or an
-            // in-place max/min). Its last reader is that op, exactly as a
-            // matmul operand's last reader is the matmul.
-            let seeded = match *k.at(load) {
-                Op::Load {
-                    into: Some(acc), ..
-                } => Some(acc),
-                _ => None,
-            };
-            let reads_seed = seeded.is_some_and(|acc| {
-                seed_of_acc.get(&acc) == Some(&load)
-                    && matches!(
-                        *op,
-                        Op::Matmul { acc: a, .. }
-                            | Op::Sum { acc: a, .. }
-                            | Op::Max { acc: a, .. }
-                            | Op::AccBinary { acc: a, .. }
-                            if a == acc
-                    )
-            });
-            if *load_section == section
-                && (reads_source(k, op, load)
-                    || reads_seed
-                    // An FPU broadcast reads both operands from `Src` pages, so
-                    // its op is the page's last reader even though the IR names
-                    // it as an ordinary binary op. Without this the pop lands at
-                    // the load, before the unpack, and the producer may refill
-                    // the page under the unpacker.
-                    || crate::ir::broadcast_pair(k, op).is_some_and(|(tile, narrow)| {
-                        // A narrow operand that is a scalar immediate is a lane
-                        // constant, not a page (the same rule `lower::scalar_const`
-                        // folds): the op reads no `Src` page of its own.
-                        (crate::ir::alias_source(k, tile) == load
-                            || crate::ir::alias_source(k, narrow) == load)
-                            && !is_scalar_immediate(k, narrow)
-                    }))
-            {
-                last_src.insert(load, (at, loops.clone()));
-            }
-        }
-        match *op {
-            Op::EndReader => {
-                section = 1;
-            }
-            Op::EndCompute => {
-                section = 2;
-            }
-            Op::Loop { .. } => loops.push(at),
-            Op::EndLoop => {
-                let opened = loops.pop().ok_or(ttStatus::TT_ERROR_ENDLOOP_WITHOUT_LOOP)?;
-                end_of.insert(opened, at);
-            }
-            Op::Copy {
-                dst,
-                src,
-                dst_offset,
-                src_offset,
-                ..
-            } => {
-                if cbs.contains(&src) {
-                    consumers.push(Consumer {
-                        cb: src,
-                        at,
-                        stack: loops.clone(),
-                        writer: true,
-                        page: k.const_i32(src_offset).and_then(|n| u32::try_from(n).ok()),
-                    });
-                } else if cbs.contains(&dst) {
-                    producer_depths.entry(dst).or_default().insert(loops.len());
-                    *writes.entry(dst).or_default() += 1;
-                    let page = k.const_i32(dst_offset).and_then(|n| u32::try_from(n).ok());
-                    write_info.insert(at, (dst, loops.clone(), page, true));
-                }
-            }
-            // An `expand` publishes a page of the cb it fans out: the page
-            // the leader's `copy` filled travels to every core in the span, so
-            // the fan-out is the write on the receiver as much as on the
-            // sender. Its page joins the block for the same reason a copy's
-            // does.
-            Op::Expand { src, pages, .. } if cbs.contains(&src) => {
-                producer_depths.entry(src).or_default().insert(loops.len());
-                *writes.entry(src).or_default() += 1;
-                // The fan-out publishes the whole reservation, so the block it
-                // names is `pages` long: the last page is `pages - 1`.
-                let page = k
-                    .const_i32(pages)
-                    .and_then(|n| u32::try_from(n).ok())
-                    .and_then(|n| n.checked_sub(1));
-                write_info.insert(at, (src, loops.clone(), page, true));
-            }
-            Op::Load { buffer, offset, .. } if section == 1 && cbs.contains(&buffer) => {
-                consumers.push(Consumer {
-                    cb: buffer,
-                    at,
-                    stack: loops.clone(),
-                    writer: false,
-                    page: k.const_i32(offset).and_then(|n| u32::try_from(n).ok()),
-                });
-                pending.push((at, section));
-            }
-            Op::Store { buffer, offset, .. } if cbs.contains(&buffer) => {
-                producer_depths
-                    .entry(buffer)
-                    .or_default()
-                    .insert(loops.len());
-                *writes.entry(buffer).or_default() += 1;
-                let page = k.const_i32(offset).and_then(|n| u32::try_from(n).ok());
-                write_info.insert(at, (buffer, loops.clone(), page, false));
-            }
-            Op::FillCb { cb, .. } if cbs.contains(&cb) => {
-                producer_depths.entry(cb).or_default().insert(loops.len());
-                *writes.entry(cb).or_default() += 1;
-                write_info.insert(at, (cb, loops.clone(), None, false));
-            }
-            _ => {}
-        }
-        pending.retain(|(_, load_section)| *load_section == section);
-        if let Op::Load {
-            into: Some(acc), ..
-        } = *op
-        {
-            seed_of_acc.insert(acc, at);
-        }
-        if matches!(
-            *op,
-            Op::Loop { .. } | Op::EndLoop | Op::EndReader | Op::EndCompute
-        ) {
-            region += 1;
-        }
-    }
-
-    // The scope of every write, as the folded bound of each enclosing loop
-    // (`None` for a run-time bound). A read pairs with the writer scope that
-    // encloses it: the k loop on both sides folds to the same `None`, while the
-    // peel and the subblock loops name their constants. Positions say nothing
-    // -- `add_movers` emits all reader copies before all compute ops.
-    let mut producer_paths: BTreeMap<OpId, Vec<Vec<Option<i32>>>> = BTreeMap::new();
-    for (_, (cb, stack, _, _)) in &write_info {
-        let path = stack
-            .iter()
-            .map(|loop_op| scope_key(k, *loop_op))
-            .collect::<Result<Vec<Option<i32>>, ttStatus>>()?;
-        producer_paths.entry(*cb).or_default().push(path);
-    }
-    // The block: the pages one hand-off of a cb moves. A `copy` moves the
-    // page it names; a block `load`/`store` moves its `m * n` tile pages, all
-    // at the hand-off's base. tt-metal's reader reserves a block, issues every
-    // read of it, barriers once and pushes once
-    // (`reader_bmm_tile_layout.cpp:76-113`), and its compute waits the same
-    // block and walks the tiles by index (`bmm_large_block_zm.cpp:46-126`).
-    //
-    // The block is one number for the cb, not one per side: the write pointer
-    // and the read pointer only stay in step if both advance the same amount
-    // per hand-off. It is the highest page either side names; a page index that
-    // is a loop value names no maximum, so such a cb takes the other side's
-    // count.
-    // The named extent and the pages one access of the side moves. The moves
-    // count resolves a cb whose every page index is a loop value: the walk
-    // still hands off `moves` pages at a time, so the block is that count.
-    let named_pages =
-        |pages: &[(OpId, Option<u32>, u32)]| -> BTreeMap<OpId, (Option<u32>, u32)> {
-            let mut named: BTreeMap<OpId, (Option<u32>, u32)> = BTreeMap::new();
-            for (cb, page, moves) in pages {
-                let entry = named.entry(*cb).or_insert((None, 0));
-                entry.1 = entry.1.max(*moves);
-                // An access whose page index is a loop value names no maximum, but
-                // it does not erase the pages another access on the same side does
-                // name: the block is the extent the side names, and the unknown
-                // walk stays inside it. A side whose every access is unknown is
-                // `None`, and then the other side's extent is the cb's.
-                if let Some(p) = page {
-                    let known = entry.0.unwrap_or(0);
-                    entry.0 = Some(known.max(p.saturating_add(*moves)));
-                }
-            }
-            named
-        };
-    let write_pages = named_pages(
-        &write_info
-            .iter()
-            .map(|(at, (cb, _, page, _))| Ok((*cb, *page, access_pages(k, *at)?)))
-            .collect::<Result<Vec<_>, ttStatus>>()?,
-    );
-    let read_pages = named_pages(
-        &consumers
-            .iter()
-            .map(|consumer| Ok((consumer.cb, consumer.page, access_pages(k, consumer.at)?)))
-            .collect::<Result<Vec<_>, ttStatus>>()?,
-    );
-    let mut block: BTreeMap<OpId, u32> = BTreeMap::new();
-    {
-        let cbs: BTreeSet<OpId> = write_pages
-            .keys()
-            .chain(read_pages.keys())
-            .copied()
-            .collect();
-        for cb in cbs {
-            let (written, write_moves) = write_pages.get(&cb).copied().unwrap_or((None, 0));
-            let (read, read_moves) = read_pages.get(&cb).copied().unwrap_or((None, 0));
-            let pages = match (written, read) {
-                // Both sides name pages: the same block on both, or the two
-                // pointers would advance by different amounts.
-                (Some(a), Some(b)) if a != b => {
-                    eprintln!("libskamandros: cb {cb}: write block {a} != read {b}");
-                    return Err(ttStatus::TT_ERROR_CB_BLOCK);
-                }
-                (Some(a), Some(_)) => a,
-                // One side's page index is a loop value: the other side's
-                // named extent is the block. The walk that names no page reads
-                // inside it, one access at a time; it does not shrink the
-                // block the producer reserved and published in one hand-off.
-                (Some(a), None) | (None, Some(a)) => a,
-                // Both sides walk pages by a loop value. Each hand-off still
-                // moves its access's page count, and the two sides must agree
-                // on it or the read and write pointers drift.
-                (None, None) => {
-                    if write_moves == 0 || read_moves == 0 || write_moves != read_moves {
-                        eprintln!(
-                            "libskamandros: cb {cb} walks pages by a loop value on both sides with {write_moves}/{read_moves} pages per access"
-                        );
-                        return Err(ttStatus::TT_ERROR_CB_BLOCK);
-                    }
-                    write_moves
-                }
-            };
-            if pages > 1 {
-                block.insert(cb, pages);
-            }
-        }
-    }
-    // The lowering places a loop's page index inside the block, so the derived
-    // number goes back into the cb op.
-    for (cb, pages) in &block {
-        if let Op::Cb {
-            dtype, page, len, ..
-        } = *k.at(*cb)
-        {
-            k.ops[*cb].op = Op::Cb {
-                dtype,
-                page,
-                len,
-                block: Some(*pages),
-            };
-        }
-    }
+    let Placement {
+        cbs,
+        consumers,
+        end_of,
+        producer_depths,
+        writes,
+        write_info,
+        last_src,
+        position,
+        op_section,
+        region_of,
+        producer_paths,
+        mut block,
+        mut runs,
+        mut publish_paths,
+        mut consumed,
+        mut block_loop_bodies,
+        mut block_regions,
+        mut pending_loops,
+        mut pending_regions,
+        mut merged_loops,
+        mut merged_regions,
+        mut hoisted,
+        mut taken_over,
+        mut edits,
+    } = k.scan_cbs()?;
+    k.derive_blocks(&write_info, &consumers, &mut block)?;
     // A block's hand-off lives in the scope that publishes the block, not in
     // the loops below it: the `expand` that fans the reservation out sits at
     // the block's own scope while the pages are filled by the walk under it.
