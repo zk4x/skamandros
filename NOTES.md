@@ -3999,3 +3999,31 @@ every Repeat the passes mint, and the 14 failures seen on the dirty main
 tree in the same window are siblings' in-flight hunks, not this change.
 The 2 new `encode::tests` stay the unit pins (90 Tensix words saved per
 3-word body, Elw-body refusal).
+
+## 78, cont.: tiny Repeat discriminator BLOCKED — dirty tree does not compile (2026-11-25)
+
+Order (owner, post-reset): run the tiny looped-Repeat discriminator —
+hang = the `Setrwc`+loop+`INCRWC` construct is at fault on silicon
+(report tile/gen/addr, stop, no retry), green = the fault is in the
+48-head frame (proceed to the frame value gate). Debug binary,
+`flock -w 600 /tmp/opencode/card.lock`, `timeout 70`, one process.
+No full frame until the tiny answers.
+
+Discriminator identified, no new gate needed: existing
+`tests/e2e.rs::a_repeat_launch_is_fanned_out_on_the_card` (2-tile neg,
+one fused `[Sfp load, lane, Sfp store]`×32 `Repeat` body — the exact
+construct shape). `library()` rebuilds `libskamandros.so` from the
+current tree at test time, so any run measures the dirty tree.
+
+BLOCKED before any launch, board untouched: the dirty-tree debug lib
+does not compile — `src/compile.rs:234: .tag_cb` on `MachineKernel`
+(`E0609`, no such field; `mir.rs` untouched). `compile.rs` and
+`module.rs` went dirty mid-turn (sibling mid-edit, half landed: use
+without the field). No binary was built, nothing launched, no wedge
+created. `main` tip `d256c9893`.
+
+ONE decision needed (owner): (a) run the discriminator from a clean-
+main worktree now — the construct is committed (`encode.rs`,
+`alloc.rs` clean) and the tiny neg body (no expands, no spills, no
+wraps) touches none of the dirty paths — or (b) hold until the
+sibling's tree compiles.
