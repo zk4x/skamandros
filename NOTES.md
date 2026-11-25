@@ -2240,7 +2240,6 @@ other agents' uncommitted work in the same file.
 compiles (nothing to confirm on silicon) or refuses at compile (nothing
 to launch); per the card rule no silicon was spent on a compile-only
 proof.
-=======
 ## 59. The K-split chunks=2 value race is two missing cross-role hand-offs in `expand_to` (fix landed in worktree, card-blocked on a wedge)
 
 **Datum.** `zyx2 the_k_split_is_the_whole_k_answer`, `Q4_K=544 Q4_TILES=160
