@@ -3768,3 +3768,42 @@ saves exactly 90 Tensix words for 9 RISC-V, `a_repeat_with_a_dst_rowed_op_is_ref
 pins the loud refusal). Release `.so` rebuilt from this tree. Frame
 fit, ttsim compile, sim value and card proof are the zyx2 side (the
 fused body lives there) and are recorded there, not here.
+
+## 84. Pull shapes join the expand pairing scan — PROVEN IN WORKTREE, HELD, NOT COMMITTED (2026-11-25, host-only)
+
+**Hole (sync-CB verification).** The `expanded_cbs` pre-scan in
+`lower.rs` matched `Op::Expand` only, so a pull fan-out never entered
+the set and the arrival check skipped pull shapes silently. No
+structural reason: the pull emitter (§77) discharges through the same
+GOT/DONE waits, and the mover/sync arms already treat pull as the same
+page flow, so coverage (not a new rule) is the expected outcome.
+
+**Fix proven (worktree only).** (1) The pre-scan matches `Op::Expand
+{ .. } | Op::ExpandPull { .. }`. (2) `cb_read_segments` counts a pull
+as a reader-segment read of its cb, like a push. New
+`ir::expand_pull_tests::pull_pairing_covers_pull_expands`: the
+ksplit_c2 fixture with all 8 pushes rewritten as pulls lowers, and with
+the first pull deleted it refuses. Mutation-checked both directions:
+with the scan arm reverted the test fails (broken pull compiles
+silently); restored, it refuses. Sibling's push-flavor test still
+green targeted. `AGENT=1 cargo test --lib`: **190 passed, 0 failed, 3
+ignored** with fix + test in the worktree.
+
+**Why it is not committed (exact reason, not forced).**
+`git log -S expanded_cbs` is empty: the entire pairing machinery — the
+pre-scan, the arrival check, the sibling's own refusal test — is
+uncommitted sibling rework in this same worktree (their pairing
+rework, hundreds of lines across `lower.rs`/`optimize.rs`/
+`sync_cbs.rs`). My one-line arm sits inside their uncommitted block
+and my test is red without it, so there is no committable unit that is
+both mine-only and green: staging the line sweeps their rework,
+committing the test alone is red on main, and duplicating their
+machinery as a pull-only path is forbidden duplication. The proven fix
++ test stay in the worktree, documented here, ready to land on top of
+their commit. The `cb_read_segments` arm is likewise held (it belongs
+with the same unit, not scattered across commits).
+
+**ONE decision needed (owner).** Order the sibling to commit their
+pairing rework first — my line + test land immediately after, verified
+against it — or reassign the whole pairing (push + pull) to one owner.
+Until ruled, no further pairing edits from this side.
