@@ -41,6 +41,8 @@ mod sync_cbs;
 mod unfold;
 mod unroll;
 mod verify;
+#[cfg(test)]
+mod zz_dstproof; // TEMPORARY: Dst-capacity bound probe (owner order 2026-11-25).
 
 /// The hash set zyx's `Slab` keeps its free list in. zyx uses the crate's own
 /// `FHasher`; with no equivalent here the standard hasher stands in, which

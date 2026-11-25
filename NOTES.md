@@ -3223,3 +3223,96 @@ take 8 = post 8) never touch it. The repair shares the file with the
 pacing agent's Math sem1<->Pack sem6 seam-cycle work; hunks are disjoint
 (markers + Wrap-count block here, seam placement there) — verified in the
 diff before committing.
+
+## 75. Retargeted blocked prefill: 32/64 live accs cannot fit 8 Dst slots (2026-11-25, bound proved, stop)
+
+**Order.** Dst/sectioning rule and/or spill discipline in the allocator for
+the 9cda25ef retarget (`gemm4_prefill_blocked`: outer `%k` stages one
+K block, same-trip unrolled-token consume, 32/64 live accs), with the
+owner's hard constraint: spills go to L1 **manually as explicit
+load/store ops in the lowered program, never as implicit allocator
+behavior** — no silent spill/fill insertion anywhere in the pipeline. If
+the discipline needs a MirOp/pass-order/signature change, write the
+decision and stop; if 32 accs provably cannot fit, prove the slot math
+and stop.
+
+**Datum correction (in place).** The brief says "31 Dst slots". This
+tree has **8 f32 slots (16 bf16)** (`mir.rs::dst_slots`, `alloc.rs`
+linear scan over `m.dst_slots()`), and the allocator's own refusal
+names the 9th live value, not the 32nd — so the file holds 8. The "31"
+matches nothing here (closest: the 31 private residency copies in the
+9cda25ef note). The proof below is a fortiori either way: 64 live
+values fit neither 8 nor 31.
+
+**Reproduction on this tree.** Verbatim copy of the 9cda25ef builder in
+`src/zz_dstproof.rs` (own file + one `mod` line; sibling `§73`/`§74`
+hunks in `lower.rs`/`optimize.rs`/`sync_cbs.rs` untouched — the `alloc`
+path is theirs-free). Transcription fidelity is pinned by zyx2's own
+text-gate assertions (no `%m` loop, `matmul` count = tokens x n_sub,
+spill after the walk, `grid 12,10`), so a drift fails loudly here, not
+as a wrong count:
+- wall n_sub=2 (160,544,32,2): `TT_ERROR_DST_SLOTS_EXHAUSTED`, failing
+  segment `Dst(8) 2052..13800` — datum-for-datum the parent's
+  `/tmp/opencode/blocked_dst.txt` line;
+- wall n_sub=1: same reason, `Dst(8) 1922..7764` — same datum match;
+- small (16,16,1,1): compiles. Capacity, not the body.
+
+**Slot math (exact).** Each `%acc{m}_{j}` is zeroed before the `%k`
+walk, accumulated in place every trip (`MVMUL` reads and writes its
+register, one segment per `dst_segments`), and read after the walk by
+the spill `add`. Loop-carried values extend to the loop's end, so each
+acc is **one segment spanning the whole walk** — a true dependence
+(trip k+1's `MVMUL` reads trip k's sum), not an accounting choice. Wall
+n=2: 64 pairwise-overlapping segments (`Dst` 0..63, machine 1788..14625);
+segments 0..7 take all 8 slots and the **9th acc already fails, before
+scratch is even reached**. Wall n=1: 32 overlapping segments, same 9th
+failure. Small tok=4 n=2 (parent datum): 8 acc segments fill the file
+and the 9th (streaming/scratch, 957..1211) fails. No sectioning rule
+inside the allocator can shorten a loop-carried segment without
+changing the value; any shortening is a recompute or a spill.
+
+**Why no allocator spill was built.** Two independent bars. (1) The
+owner constraint: an allocator-inserted spill is implicit by definition
+— `alloc` runs after `lower`, after `sync_cbs` placed the CB hand-offs,
+so inserted spill traffic would bypass the balance accounting: unsound
+and silent. (2) The lane-pressure spill (`fuse_bodies` through `Dst`)
+is orthogonal and untouched (row bodies, not acc files; its tests
+still green). The allocator stays a checker and renamer; the refusal
+is the discipline's backstop, and it is exact.
+
+**Exact decisions owed (owner's; both parts stopped here).**
+(1) The fitting shape is token-group phasing with **explicit** spill:
+per `%k` trip, dequant once into `%bw`, then per group (<=4 live accs
++ streaming + scratch <= 8, measured fitting) reload group accs from
+an L1 spill buffer, consume, spill back — all as virtual-IR
+store/load ops the example body states itself. `dst_segments` already
+opens a new segment on write-after-read, so the current pipeline
+carries such a body with **no compiler change**; the work is
+example-side (zyx2), ~64 spill pages = 256 KiB of L1, dequant-once
+lever preserved (no DRAM re-read, L1-local refill only). Approve the
+body restructure, or approve a new sectioning pass and its place in
+`default_optimizations()` — until ruled, nothing further lands here.
+(2) No MirOp or encoding change is needed for the explicit form
+(pack/unpack and the CB ops already name it) — recorded so it is not
+re-litigated.
+
+**Relation to §74 (sibling, coordinated).** Different body, different
+mechanism, no shared hunks: §74 repaired the phase-split body (n_sub
+accs reused per `%m` trip; now card-green 26.0/36.4 ms bit-exact); this
+entry is the unrolled-token retarget (64/32 accs, no `%m` loop), which
+refuses in `alloc` upstream of `reg_sync` — the refusal reproduces with
+their inward-take repair in place, so the two are independent.
+
+**Gates (in order).** `AGENT=1 cargo test --lib`: **176 passed, 0
+failed, 3 ignored** (172 + the 4 new bound tests). ttsim compile: the
+small body compiles through `compile()`; wall bodies refuse, so there
+is nothing to launch. Bit-exact/card wall: the parent's — subagents
+are ttsim-only (§22), the board state is unknown, and no wall-scale
+shape compiles; the 9cda25ef small-shape card datum (0/32768) stands
+and is untouched by this change (cfg(test)-only addition: the release
+`.so` is byte-identical by construction and was not rebuilt).
+
+**Boundary that reopens this path.** A body (or an approved rule)
+holding at most ~7 accs plus streaming/scratch live at once (4-acc
+groups measured fitting), or the approved explicit-spill sectioning
+above. Anything smaller than that still refuses.
