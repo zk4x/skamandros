@@ -1224,6 +1224,36 @@ fn lower_with(k: &Kernel, data_base: u32, target: Target) -> Result<MachineKerne
                     drain_niu(&mut m, core);
                 }
                 m.push(core, op);
+                // A push publishing an expand's page raises the packer's fill
+                // signal for the expand's site, on this same core, right after
+                // the push: the leader's send waits for it, so the multicast
+                // always reads the page this push published. A push with no
+                // expand pending is untouched. The scratch pool is the core's
+                // own: the mover pool overlaps the compute roles' loop
+                // counters (`A7` is their second level), and the compute
+                // scratch overlaps the movers' (`A2` is their first), so the
+                // wrong pool destroys the enclosing loop and wedges the tile.
+                if matches!(op, MirOp::CbPush { .. })
+                    && let Some(pos) =
+                        expand_arrival.iter().position(|(c, _)| *c == cb)
+                {
+                    let (_, site) = expand_arrival.remove(pos);
+                    let pool_regs = match core {
+                        Core::Reader => &MOVER_POOL[..],
+                        _ => &SCRATCH[..],
+                    };
+                    let mut pool = Pool::new(pool_regs);
+                    let mut words = Vec::new();
+                    let sbase = site_base(&mut words, &mut pool, site)?;
+                    let packed = pool.take()?;
+                    site_addr(&mut words, &mut pool, packed, sbase, SITE_PACKED)?;
+                    incr_word(&mut words, &mut pool, packed)?;
+                    pool.give(packed);
+                    pool.give(sbase);
+                    for op in words {
+                        m.push(core, op);
+                    }
+                }
                 continue;
             }
             Op::Copy {

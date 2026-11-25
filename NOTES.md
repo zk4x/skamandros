@@ -2200,3 +2200,52 @@ other agents' uncommitted work in the same file.
 compiles (nothing to confirm on silicon) or refuses at compile (nothing
 to launch); per the card rule no silicon was spent on a compile-only
 proof.
+**Proof status: PARTIAL (host-green, card-blocked).** `cargo test --lib`
+155 passed, 0 failed; `pacing::check` accepts the chunks=2 program (the
+final proof, unchanged); chunks=1 machine kernel byte-identical before
+and after (both machine kernels + 5 edge sets, `SKAM_EDGES=1`); chunks=2
+SKAM_EDGES byte-identical (5 edges, none carried). **Card: BLOCKED, no
+verdict.** First depth-1 fenced run (`ZYX_TT_QUEUE_DEPTH=1`, chunks=2)
+hung on its FIRST launch — generation 467, `tile (1, 2) did not
+acknowledge ... at 0x4070c within 60s`, exit 101 — which is a chunks=1
+launch of a byte-identical kernel, so not attributable to this fix; the
+sibling's dequant run immediately before is the likely wedger (same tile
+and exit as every historical pre-reset wedge). Per protocol no further
+card use until the user resets. Next: post-reset, depth-1 fenced run,
+then async, both must pass; chunks=4 unmeasured (still 1-over on the old
+counting, new words do not change seam budget).
+
+## 59b. The fenced hang was the fix's own register bug, not board state (corrected same session, host proof only)
+
+**Contradicting datum (parent, card, clean board):** chunks=1 fenced
+GREEN and exact (0/163840); chunks=2 fenced hangs the FIRST launch
+(tile 1,2 no-ack) on the same board immediately after. The §59 "board
+state" reading is withdrawn: a byte-identical chunks=1 kernel cannot hang
+where chunks=2 does unless the difference is the fix. The remaining race
+is replaced by a deterministic wedge — in the fix itself.
+
+**Found (host-side, no card):** the Push-arm `PACKED` increment used
+`MOVER_POOL` on the Pack core. `MOVER_POOL` is disjoint from the
+*movers'* loop counters by construction, but it contains `A7` (and `T4`,
+`S2`–`S4`) — the *compute* roles' loop counters (`COMPUTE_PAIRS`: `T4`/
+`T5` innermost, `A7`/`A1` next). The increment sits inside the `%g` loop
+whose counter lives in `A7`; four transient takes (`S4,S3,S2,A7`) reach
+it and destroy the loop. Pack never finishes the tail, the tile never
+acknowledges. Deterministic on silicon, invisible host-side (pools are
+just numbers; pacing does not model registers), and it explains why
+chunks=1 — which never enters the hook — stayed green.
+
+**Fix (this worktree):** the hook selects the scratch pool by core —
+`MOVER_POOL` on Reader (disjoint from mover loop counters, `A6`/`A0`/
+`T5`/`T3` excluded), `SCRATCH` (`A2`–`A5`,`T3`, disjoint from compute
+loop counters, `a0`/`a6`) on Pack. The load-arm Unpack hook already used
+`SCRATCH`; `expand_to` emits Reader-only (mover pool correct there).
+Verified in the dumped Pack stream: the increment now uses `T3/A5/A4/A3`
+only. `point_roles` was checked as the alternative suspect and cleared:
+compute roles share the reader's argument array, so `LoadArg` addressing
+is uniform across cores.
+
+**Proof status:** lib 155 green; chunks=1 machine kernel byte-identical
+before/after (re-dumped post-fix); chunks=2 edges unchanged (5, none
+carried). No card run — the board is stranded from the hang. Next:
+post-reset `ZYX_TT_QUEUE_DEPTH=1` chunks=2, then async chunks=2.
