@@ -4192,3 +4192,30 @@ via `git diff` hunk headers. The 4 `ir_tests` staging failures on the
 main tree at commit time are sibling dirt (pristine HEAD worktree:
 66/66 green) — reported, not folded.
 
+## 91. Variant (a) sim wall green; card wall blocked (no device) (2026-11-25, host + sim; card STOPPED)
+
+**Sim gates (release, `TT_METAL_SIMULATOR`, 3/3 processes green).**
+`tests/persistent.rs`: value test (launch 2 with different input
+returns launch 1's answer on all 1024 datums) green; new
+`resident_wall` (same input, 20 launches): launch 1 (miss) **2.085
+ms**, launches 2..20 (hit) **0.214 ms/launch** — the skip works and
+cross-launch L1 survival holds on sim (model time, direction only).
+One honest anomaly stands from the build turn: the very first sim run
+failed at datum 0 (launch 2 re-read B) and never reproduced across 5+
+identical-binary runs; suspected stale `.so` from the concurrent
+background build, not chased.
+
+**Card: STOPPED before any launch.** First post-reset contact
+(`flock`, `timeout 70`, `TT_HARDWARE=1`, one process) failed in
+`ttInit`: `TT_ERROR_DEVICE: the ARC's boot-status word did not
+answer`. No launch issued, no wedge created by this session. Sibling
+§90 shows the same post-reset board hanging deterministically on
+expand bodies — the board is unusable right now regardless of cause.
+No card use from this session until the owner reports clean; no
+retries, no lock contention (lock was free, single attempt).
+
+**Held for the wall.** `resident_wall` + the release test binary are
+committed with this entry; the (a)-vs-(b) keep/delete measurement
+runs the moment the board is clean (tiny value gate first, per
+protocol).
+
