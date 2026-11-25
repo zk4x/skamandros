@@ -1368,7 +1368,11 @@ copy 32,32 %out [0] = %bo [0]
 ";
     let k = Kernel::parse(NEGATED).expect("a negated operand parses");
     let m = compile::compile(&k).expect("a negated operand is staged");
-    assert_eq!(m.cbs.len(), 4, "three buffers and the staging page");
+    assert_eq!(
+        m.cbs.len(),
+        5,
+        "three buffers, the staging page, and the residency tag page (both const param copies are resident)"
+    );
 
     // The destination is not an accumulator. Only an `acc` is written in place
     // by the Matrix Unit; a buffer is L1 and a value is immutable.
@@ -2337,11 +2341,21 @@ copy 32,32 %out [1] = %bo [1]
 
     assert_eq!(
         m.cbs.iter().count(),
-        3,
-        "two program buffers and one staging page for both values"
+        4,
+        "two program buffers, one staging page for both values, and the residency tag page"
     );
     let cbs: Vec<Cb> = m.cbs.iter().map(|(cb, _)| cb).collect();
-    let staged = cbs[2];
+    // The tag page is laid out with the program buffers, ahead of the
+    // staged pages; filter it so the staging assertions below keep
+    // naming program positions.
+    let tag = m.tag_cb.expect("the const param copy is resident");
+    let live: Vec<Cb> = cbs
+        .iter()
+        .copied()
+        .filter(|cb| *cb != tag)
+        .collect();
+    assert_eq!(live.len(), 3, "the tag page is the only addition");
+    let staged = live[2];
     let waits = m
         .stream(Core::Unpack)
         .filter(|op| matches!(*op, MirOp::CbWait { cb, .. } if cb == staged))
@@ -2401,11 +2415,18 @@ copy 32,32 %out [0] = %bo [0]
 
     assert_eq!(
         m.cbs.iter().count(),
-        5,
-        "three program buffers and one staging page per operand"
+        6,
+        "three program buffers, one staging page per operand, and the residency tag page"
     );
     let cbs: Vec<Cb> = m.cbs.iter().map(|(cb, _)| cb).collect();
-    let (x, y) = (cbs[3], cbs[4]);
+    let tag = m.tag_cb.expect("both const param copies are resident");
+    let live: Vec<Cb> = cbs
+        .iter()
+        .copied()
+        .filter(|cb| *cb != tag)
+        .collect();
+    assert_eq!(live.len(), 5, "the tag page is the only addition");
+    let (x, y) = (live[3], live[4]);
     assert_ne!(x, y, "the two operands do not share a page");
     for cb in [x, y] {
         let waits = m
@@ -2469,10 +2490,19 @@ copy 32,32 %out [0] = %bo [0]
     let cbs: Vec<Cb> = m.cbs.iter().map(|(cb, _)| cb).collect();
     assert_eq!(
         cbs.len(),
-        4,
-        "two program buffers and two staging pages while the loop runs"
+        5,
+        "two program buffers, two staging pages while the loop runs, and the residency tag page"
     );
-    let staged: BTreeSet<Cb> = cbs[2..].iter().copied().collect();
+    // The tag page is laid out with the program buffers, ahead of the
+    // staged pages.
+    let tag = m.tag_cb.expect("the const param copy is resident");
+    let live: Vec<Cb> = cbs
+        .iter()
+        .copied()
+        .filter(|cb| *cb != tag)
+        .collect();
+    assert_eq!(live.len(), 4, "the tag page is the only addition");
+    let staged: BTreeSet<Cb> = live[2..].iter().copied().collect();
     assert_eq!(staged.len(), 2, "the two in-loop values do not share");
 
     let pack: Vec<MirOp> = m.stream(Core::Pack).collect();

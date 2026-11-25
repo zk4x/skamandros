@@ -1387,6 +1387,21 @@ fn run_begin(
     // compute.
     let dispatcher = tiles[0].1;
     let fingerprint = module.hash.rotate_left(17) ^ (u64::from(grid[1]) << 32) ^ u64::from(grid[0]);
+    // Cross-launch residency tags: zeroed when this installation is new,
+    // so the first launch misses every tag. The key is the install
+    // fingerprint: same-module relaunches skip this, and a module switch
+    // zeroes the incoming module's page (which also covers an address
+    // alias with the outgoing module's pages). Non-dispatchable launches
+    // forget the install, so they zero — and miss — every time.
+    if module.tag_base != 0 && device.installed() != Some(fingerprint) {
+        let mark = timing.started();
+        let zeros = vec![0u32; 1024];
+        for (_, tile) in &tiles {
+            device.select(*tile);
+            device.stage_words(u64::from(module.tag_base), &zeros)?;
+        }
+        timing.add("tag zeroing", mark);
+    }
     let dispatchable =
         interface.len() as u32 <= IFACE_TABLE_BYTES / 4 && args_words as u32 <= DESC_SCRATCH_CAPACITY;
     // The device-wide ring is one region at the staging base; a module needs

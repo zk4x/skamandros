@@ -357,3 +357,133 @@ endloop
         assert_eq!(k.ops().count(), before, "untouched");
     }
 }
+
+/// One cross-launch resident page: the reader-segment copy that fills it,
+/// and its tag slot. The slot is dedicated to this (param page, cb page)
+/// pair, so the tag is just filled-vs-empty and no generation counter is
+/// needed: weights are immutable during inference, and install-time zeroing
+/// makes the first launch miss.
+pub struct Persistent {
+    /// The copy that fills the resident page from DRAM.
+    pub copy: OpId,
+    /// The tag word, in the tag cb's page.
+    pub slot: u32,
+}
+
+/// Cross-launch residency candidates in the segmented kernel: reader-segment
+/// copies of one constant page of a read-only param into one constant page
+/// of a cb, with a tile unit. A constant page names the same page every
+/// trip, so the first fill serves every later trip and every later launch
+/// of the same module; a tag word per copy (zeroed at install) records the
+/// fill, and the lowering skips the DRAM issue on a hit. Copies sharing one
+/// (param page, cb page) share one slot: the first fills and tags, the rest
+/// skip. Anything else (dynamic indices, narrow units, written params, other
+/// segments) is not this shape and stays a plain copy, which is always
+/// correct.
+pub fn plan_persistent(
+    k: &Kernel,
+    cbs: &BTreeMap<OpId, crate::mir::Cb>,
+) -> Vec<Persistent> {
+    let mut out = Vec::new();
+    let mut slots: BTreeMap<(OpId, i32, OpId, i32), u32> = BTreeMap::new();
+    let mut segment = 0u32;
+    for (id, op) in k.ops() {
+        match *op {
+            Op::EndReader => segment = 1,
+            Op::EndCompute => segment = 2,
+            Op::Copy {
+                dst,
+                src,
+                dst_offset,
+                src_offset,
+                shape: access,
+                ..
+            } if segment == 0 && cbs.contains_key(&dst) => {
+                let param = match *k.at(src) {
+                    Op::Param { mutable: false, .. } => src,
+                    _ => continue,
+                };
+                let (Some(cb_page), Some(param_page)) =
+                    (k.const_i32(dst_offset), k.const_i32(src_offset))
+                else {
+                    continue;
+                };
+                if !matches!(
+                    crate::ir::access_shape(access),
+                    Ok(crate::ir::RegShape::Tile)
+                ) {
+                    continue;
+                }
+                match *k.at(dst) {
+                    Op::Cb { dtype, page, .. } => {
+                        if !matches!(
+                            crate::ir::unit_of(page, dtype),
+                            Ok((crate::ir::RegShape::Tile, _, _))
+                        ) {
+                            continue;
+                        }
+                    }
+                    _ => continue,
+                }
+                let key = (param, param_page, dst, cb_page);
+                let n = slots.len() as u32;
+                let slot = *slots.entry(key).or_insert(n);
+                out.push(Persistent { copy: id, slot });
+            }
+            _ => {}
+        }
+    }
+    out
+}
+
+#[cfg(test)]
+mod persistent_tests {
+    use super::*;
+
+    /// One constant page of a read-only weight, consumed by the lane path:
+    /// the cross-launch resident shape.
+    const WEIGHT: &str = "\
+grid 1,1
+%in = param f32 1024
+%out = param f32 1024
+%b = buffer f32 32,32
+%bo = buffer f32 32,32
+copy 32,32 %b [0] = %in [0]
+load 32,32 %x = %b [0]
+%y = neg %x
+store 32,32 %bo [0] = %y
+copy 32,32 %out [0] = %bo [0]
+";
+
+    #[test]
+    fn a_const_weight_page_gets_a_tag() {
+        let k = Kernel::parse(WEIGHT).expect("parses");
+        let m = crate::compile::compile(&k).expect("compiles");
+        assert_ne!(m.tag_base, 0, "the eligible copy mints the tag page");
+    }
+
+    /// A loop-varying param page is a different page every trip: not
+    /// resident, plain copies, no tag page (byte-identical path).
+    const STREAMED: &str = "\
+grid 1,1
+%n = const i32 4
+%in = param f32 4096
+%out = param f32 4096
+%b = buffer f32 32,32
+%bo = buffer f32 32,32
+%k = loop %n
+copy 32,32 %b [0] = %in [%k]
+load 32,32 %x = %b [0]
+%y = neg %x
+store 32,32 %bo [0] = %y
+copy 32,32 %out [%k] = %bo [0]
+endloop
+";
+
+    #[test]
+    fn a_dynamic_param_page_stays_plain() {
+        let k = Kernel::parse(STREAMED).expect("parses");
+        let m = crate::compile::compile(&k).expect("compiles");
+        assert_eq!(m.tag_base, 0, "no eligible copy, no tag page");
+    }
+}

@@ -4077,6 +4077,11 @@ stay uncommitted in the worktree (documented there); the §70/§77
 committed work is untouched. Next: card wall (resident vs plain, tiny
 gate first), then the (a)-vs-(b) wall and keep/delete.
 
+**Correction (landing).** This entry committed inside the sibling's
+`082c63206` (worktree sweep, not the implementer's commit); the
+implementation itself lands in the implementer's own follow-up
+commit. The pairing hold stands.
+
 ## 88. `reg_sync` release-first + `sync_cbs` spill fall-through (2026-11-25, two fixes + two tests, host + ttsim)
 
 **Owns the `reg_sync` seam from the §74 handover.** `da9a597ad` verified

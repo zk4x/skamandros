@@ -946,6 +946,12 @@ pub struct MachineKernel {
     pub core_info: u32,
     /// One launch argument per parameter, in program order.
     pub params: Vec<crate::module::ParamKind>,
+    /// The cb holding the cross-launch residency tags, one word per slot,
+    /// when the lowering marked resident copies. Placed by
+    /// [`MachineKernel::plan_cbs`] like every cb; untouched by hand-offs,
+    /// so its fifo pointers never move and its words survive across
+    /// launches until the host zeroes them at install.
+    pub tag_cb: Option<Cb>,
 }
 
 impl MachineKernel {
