@@ -4192,6 +4192,67 @@ via `git diff` hunk headers. The 4 `ir_tests` staging failures on the
 main tree at commit time are sibling dirt (pristine HEAD worktree:
 66/66 green) — reported, not folded.
 
+## 89. Expand-nest refinement + writer-drain reconsideration (2026-11-25, fix + MIR probe, host-green, CARD WALL — stopped, board needs reset)
+
+**Refinement rationale (ruled, landed in `082c63206` with the port).**
+The arrival now carries its expand's loop nest (`pending` entries are
+`(Cb, site, nest)`; `expand_to` records `loops.to_vec()`); both
+consumers (matmul arm, writer-copy arm) forward that nest into the owed
+entry, and the Pop releases on expand-nest match instead of wait-nest
+match. Nest-equality was too strict: `%ba` (resident A, expand outside
+the consumer loop, Pop outside at the same rate, 2:2:2 per program)
+is legitimate 1:1:1 at expand rate and now admits. `%bb`
+(streaming W) still refuses, correctly: its expands run inside fill
+loops (`[3424(34),3425(80)]`-shaped nests, 2720 executions) while its
+Pop sits in the sibling consume loop — the receiver's fill-loop trip
+1 waits `DONE≥1` before the consume loop ever runs, a genuine runtime
+deadlock the check must keep refusing. Pacing `%bb` needs its expand
+co-looped with its consumer: a bodies/pass-placement change in the
+kind-assignment owner's domain, not lowering's.
+
+**Writer-drain reconsideration (ruled, host-side MIR probe, temp test
+added then deleted).** Lowered the 2-core row fanout end to end:
+Reader shows fill, `CbPush`, credit wait, PACKED wait, sends, arrival
+flag, GOT post, TRIP count; Writer shows `CbWait`, the ported GOT wait
+(`L1PollNonZero` + clear), the DMA, the DONE incr, then `CbPop` — the
+structure is complete on every role, nothing missing that a placement
+variant could supply. Variant verdicts: (a) DONE riding Pop completion
+is already the status quo — no change exists there; (b) exempting the
+drain path breaks the 1:1 counts (the arrival would trip the leftover
+refusal; removing that collapses the invariant the protocol rests on)
+and would not unblock a receiver arrival-wait anyway — it converts a
+hang into an unpaced read. The tiny-first datum
+(`FIRMWARE_TIMEOUT: tile (1,2) did not acknowledge generation 903`,
+warm-up launch, 60 s) matches the sibling branch's pre-existing
+two-core hang on the same shape (`ce556d629`: "receiver at arrival
+wait suspected") — root cause sits in the shared `expand_to`
+transport (credit/arrival multicast), upstream of any consumer-side
+placement, so no variant in this entry's scope exists. Reported
+instead of launching further.
+
+**Gates.** Lib 190/0 (post-refinement, stable; probe added and fully
+reverted, 0 refs); mcast-band compiles; row-fanout compiles (reaches
+launch). RED by verdict, not by bug: prefill + benchmark (correct
+`%bb` refusal — needs co-looping); small-band `CB_UNBALANCED`
+(pre-existing); one-band value mismatch (non-mcast latent). No
+un-ignores. Board wedged again by the 60 s timeout — reset is the
+owner's; no card use from this session until reported clean.
+
+## 90. Clean-board tiny-first: row fanout hangs identically (2026-11-25, card, STOPPED)
+
+Datum on a freshly reset board:
+`TT_ERROR_FIRMWARE_TIMEOUT: tile (1, 2) did not acknowledge generation
+885 at 0x4070c within 60s`, warm-up launch, `timeout 70`, `flock`,
+one process. Different generation than the pre-reset hang (903) but
+same tile, same address, same 60 s signature: the wedge is
+deterministic, not board-state fallout. Writer-drain path (GOT wait on
+Writer → DMA → DONE → Pop, all present in the MIR dump of §89) never
+pairs on silicon; the receiver arrival-wait in the shared `expand_to`
+transport remains the prime suspect (same as the sibling branch's
+pre-existing two-core hang). Board presumed wedged again by this
+60 s launch — reset is the owner's; no further card use from this
+session until reported clean. No un-ignores (red stays ignored).
+
 ## 91. Variant (a) sim wall green; card wall blocked (no device) (2026-11-25, host + sim; card STOPPED)
 
 **Sim gates (release, `TT_METAL_SIMULATOR`, 3/3 processes green).**
@@ -4219,3 +4280,86 @@ committed with this entry; the (a)-vs-(b) keep/delete measurement
 runs the moment the board is clean (tiny value gate first, per
 protocol).
 
+## 92. Writer-drain expands refused at compile (2026-11-25, authorized scope cut, host-green, e2e/card BLOCKED)
+
+**Authorized scope:** GOT/DONE is matmul-consumers only. The writer-copy
+arm no longer consumes arrivals or owes DONE: a writer copy draining a
+cb with a pending arrival refuses loudly with `TT_TODO_COLLECTIVE`
+(naming cb, reason: drain path hangs on silicon, two-core arrival
+never pairs — a hang that compiles must not exist). Regression test
+`lower::tests::a_writer_drain_of_an_expanded_cb_is_refused` pins the
+row-fanout shape's refusal (full pipeline, host-side).
+
+**Scope proof (temp test, deleted after green):** a matmul-consumed
+expand with a writer drain of a NON-expanded cb compiles — the refusal
+fires only when the drained cb itself carries a pending arrival.
+
+**Gates green:** lib 191/0 (190 + refusal test); mcast-band path
+unaffected by reasoning (its drains never name an expanded cb; arrivals
+consumed by matmul arms first in walk order) — full e2e compile proof
+blocked, see below.
+
+**Blockers (not mine, reported not worked around).** (1) e2e target does
+not build: sibling in-flight `zz_temp_widen_face` (`tests/e2e.rs:9974`)
+unclosed delimiter — every e2e gate (compile proofs, card runs)
+waits on their fix; their hunk untouched. (2) Card: board state
+unknown since the gen-885 wedge (no reset reported); matmul-side
+card gates (mcast-band wall etc.) run tiny-first once the board is
+reported clean AND the e2e target builds.
+
+**Ready-to-land (uncommitted per sequencing discipline):**
+`src/lower.rs` writer-arm refusal hunk + owed-comment updates +
+regression test (rest of file's diff is sibling fp8 work, not mine);
+`NOTES.md` §§92 here (§§78-80,89-90 already in `082c63206`). No
+un-ignores (nothing value-green).
+
+
+## 93. Mcast-band e2e compile proof RED at the first gate (2026-11-25, debug, host-side, STOPPED)
+
+**Order** (subagent, parent session): debug `cargo test --test e2e --no-run`
+for everything, then the mcast-band e2e compile proof, then all card gates
+tiny-first (`flock -w 600 /tmp/opencode/card.lock`, `timeout 70`, one
+process, stop on anything). No un-ignores until green; record + commit per
+step.
+
+**Datum 1 (build): GREEN.** `cargo test --test e2e --no-run` (debug)
+builds clean: `Executable tests/e2e.rs (target/debug/deps/e2e-6c50a5cd22f9c850)`,
+15 warnings only. The `zz_temp_widen_face` delimiter blocker from §92 is
+gone (sibling fixed). Release build killed per owner order (debug for all
+e2e gates, release only for full step timings).
+
+**Datum 2 (compile proof): RED — stop, no card touched.**
+`the_bfp8_prefill_mcast_body_compiles` (`--exact --ignored`, debug binary,
+host-side `ttCompile`, no device): **FAILED**, `TT_INTERNAL_BUG` (188, want
+`TT_OK` 0) at `tests/e2e.rs:7399`. The library's own line:
+`TT_INTERNAL_BUG: an expand arrival on Cb(1) was waited for but its done
+count never ran: no Pop of the cb at the expand's own rate released it, and
+the next trip's done wait would hang` (plus `652 parameter page index(es)
+did not fold`, the routine residue line). 11.6 s wall, exit non-zero.
+
+**What this closes.** §92's "mcast-band path unaffected by reasoning" does
+not hold for this body: the bfp8 prefill mcast program — the mcast-band
+path's own compile gate, previously red with `CB_UNBALANCED` — now reaches
+the expand-arrival check and is refused as `INTERNAL_BUG`, the same class
+as the card-side red gates (9056ff range, `a_small_band_scratch`,
+`a_banded_multicast_matmul_is_the_same_product`). The writer-drain refusal
+hunk changes nothing here (this body's drains name no expanded cb, as §92
+reasoned); the failure is the arrival/Done-count pairing itself on Cb(1).
+The second compile gate (`the_benchmark_program_compiles_and_fits`) did
+not run — stop-on-anything parks it behind this datum. No card gate ran
+(board clean per the parent's tiny gate, untouched by this session); no
+un-ignore (nothing green).
+
+**Tree this datum was taken on:** skamandros `2d5a12337` + dirty
+(`src/ir.rs`, `src/lower.rs` incl. the §92 refusal hunk, `src/optimize.rs`,
+`src/sync_cbs.rs`, `tests/e2e.rs`, this NOTES.md; untracked
+`programs/zz_controlA.ir`, `programs/zz_controlB.ir`, `programs/fp8_gather_f0.ir`,
+`programs/zz_constoff.ir`, `programs/zz_ns1.ir`). The sibling fp8 hunks
+are in the tree and not mine; the refusal hunk is §92's, still uncommitted.
+
+**Boundary under which the verdict differs:** a compiler change that makes
+this gate's `ttCompile` return `TT_OK` (arrival paired at the expand's
+rate on Cb(1), or a loud verdict that this body is out of scope with the
+reason it cannot be known statically). Then the sequence resumes: the
+benchmark compile gate, then the card gates tiny-first from
+`a_row_fans_out_from_its_leader`.
