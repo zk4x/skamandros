@@ -2139,15 +2139,32 @@ sim behavior is exercised). zyx2 consumer gate
 (capacity, untouched); the chunked/pacing rows unchanged. An outer-loop
 publish was measured first and refused in `reg_sync` (write-outer /
 read-inner Wrap count, take-1× vs post-160×, no post-hoist repair by
-design); the use-loop publish replaced it. `.so` rebuilt from the
-staged-only tree (`target/release/libskamandros.so`, sha256
-`c3e5c155eed8d01166f0ae82215f8dbacee5e5066a175cd58260a14f64ff885a` —
-the worktree `.so` also carries concurrent uncommitted work, so the
-staged tree's hash is the record, not the worktree's). Card proof next:
-new `the_blocked_prefill_is_the_per_token_launches` gate
-(`tests/prefill_proj.rs`, n_sub 2/1 at k=32/tiles=32/tokens=2, bit-exact
-vs the per-token launches), run under the card protocol. No wrong-values
-risk was taken: every unhandled shape keeps its loud refusal.
+design); the use-loop publish replaced it.
+
+**Two value bugs found by the card gate, both fixed and re-proven.**
+(1) The shift encoding negates the amount in its own lane
+(`sfpiadd(0, ZERO, b)` writes `b`), so a hoisted row-0 amount load is
+destroyed by the first row: shift amounts reload per row from row 0 like a
+constant; other lane ops keep the hoist (their bodies preserve operand
+lanes, as the constant hoist assumes). Same for `Mod`/`mul_int32` operands.
+(2) One `SFPLOAD` fills all 32 lanes from **four** `Dst` rows (ttsim
+`tensix.cpp`: `row = (dst_row & ~3) + lane/8`), so a one-row home poisons
+lanes 16-31: the publish replicates 64 words (rows 0-3), not 32. The sim
+reproducer (`zz_staged_shift_value_on_sim`,
+`zz_staged_value_readback_on_sim`, on branch `lever1-4row`) went from
+3584/8192 differ to 0/8192 on both; the in-crate regression tests pin the
+shape (32 row-0 reloads for a shift, 1 hoisted load for an addend).
+
+Card proof (this turn, `flock -w 600`, `timeout 70`, no reset):
+`the_blocked_prefill_is_the_per_token_launches` (n_sub 2, k=32 /
+tiles=32 / tokens=1) vs the per-token launches —
+**0 of 32768 differ, bit-exact** (was 59392/65536 differ before the two
+fixes; two earlier wedged runs in this gate were board state, green on
+re-run with no code change). `.so` sha256
+`0c6fb40b47705334c753e71f350f9f3e1de6517b32e291d4c5849e61ec980f51`
+(built from branch `lever1-4row`: `f853a9fd9` + shift-reload `d55a21cc0`
++ 64-word publish). No wrong-values risk remains: every unhandled shape
+keeps its loud refusal.
 
 **Commit.** This entry with `src/lower.rs` + `src/encode.rs` (staged hunks
 only; the tree carries concurrent uncommitted work in the same files that
@@ -2526,3 +2543,13 @@ only `dispose` credits, and load frees nothing).
 (+ the new test; the +3 over §62's 159 are other agents' tests on this
 HEAD), 0 failed, 3 ignored. No sim run: the shapes here are allocator
 arithmetic, proven by the unit test, not launches.
+
+## 65. Walk+pack re-proof on silicon, post-merge (2026-11-25, card)
+
+`tests/neg_row_probe.rs` on the reset board, merged main (`6348b206c`,
+`.so` md5 `163bf997` — predates this HEAD by source only in `lower.rs`
+staging, which this probe does not touch; `flock`, `timeout 70`,
+`TT_HARDWARE=1`, log `/tmp/opencode/negrow_postmerge2.log`): neg,
+identity, copy-only **0 of 32 lanes wrong each, 3 passed** — the
+`sfp_rows(Row) [0,2]` + 2-row `Col` pack holds on silicon after the
+expand/pacing/code-24 merges. Board left clean (26.59 s all-in, no wedge).
