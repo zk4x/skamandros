@@ -484,6 +484,9 @@ fn encode_mover(
     // request that resolves its page through the launch's channel table needs
     // more registers than the caller-saved set has), so its run is bracketed.
     out.keep_callee(&[reg::S2, reg::S3, reg::S4]);
+    // The copy's read plan (`RequestPlan`): page size and units per page in
+    // `s10`/`s11`, held across the copy's requests.
+    out.keep_callee(&[reg::S10, reg::S11]);
     if m.target == Target::Blackhole {
         // Both movers keep a software count in `s5`: the reader its reads
         // (`noc_reads_num_issued`), the writer the acknowledgements its writes

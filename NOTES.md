@@ -1762,7 +1762,7 @@ over 8). Fixtures `programs/ksplit_c4.ir` (from
 `SKAM_EDGES=1` edge sets byte-identical pre/post on silu, residual, dense
 band, ksplit-c1 and ksplit-c2 (five diffs, all empty).
 
-## 53. Widen the L1-word seam carrier from one Seam edge to N (PARTIAL — diagnosis only, no code change)
+## 55. Widen the L1-word seam carrier from one Seam edge to N (PARTIAL — diagnosis only, no code change)
 
 **Ordered.** `reg_sync`'s carrier holds one Seam edge (one post, one take);
 K-split chunks=2 needs 2 over 7, the fused linear-attention body 1 over in
@@ -1803,3 +1803,98 @@ hand-off vs counted flag), implement in `reg_sync` + `verify` + pacing
 model, add the two new tests (2-over carried cleanly, over-wide refused with
 the true count) plus `SKAM_EDGES=1` byte-identical checks on silu/residual/
 dense band, then the card proofs above.
+## 56. Cheaper gather, lowering half: per-copy read plan (landed `cb23b3f`)
+
+**What changed** (`src/lower.rs`, `src/riscv.rs`, `src/encode.rs`,
+commit `cb23b3f`): every copy to/from a striped parameter now resolves
+its argument block's page size and its units-per-page **once** before
+its first request (`RequestPlan::setup`: 1 `Lw` + 1 `Li` + 1 `Div`),
+into the newly named `s10`/`s11` plan registers, instead of re-emitting
+2 `Lw` + 1 `Li` + 1 `Div` per request in `interleaved_address`. The bank
+count stays a per-request `Lw` (one instruction; the hoisted division
+is the expensive one). `narrow_pair` (gather/scatter, `within = Some`)
+uses the plan's page and ignores its units. `strip_to` keeps the old
+per-request path (`None`: its request bytes vary per chunk, and one
+request already covers a channel run). The Quasar arm is unplanned.
+This is metalium W2's `dm::ReadPlan` ("checks once, per-entry minimal":
+`ReadPlan::request`); the `ReadBatch` half needs nothing here — the
+mover already drains once per block at the cb hand-off
+(`drain_niu`), not per request. `s10`/`s11` (x26/x27) are named in no
+other emitter (`S10`/`S11` absent from `src/` before this) and the
+mover's bracket now saves/restores them (`encode.rs::keep_callee`);
+the firmware record path (`record_entry`) and any tt-isa `Sink` are a
+different mechanism and explicitly not this unit.
+
+**Why this form.** Holding 3 pool regs across a copy does not fit: the
+narrow path already holds 10/10 of `MOVER_POOL` at its peak, so the
+plan lives *outside* the pool in two ABI-callee-saved regs the bracket
+owns. `strip_to`/Quasar stay `None` rather than threading a plan whose
+units vary per call.
+
+**Measured** (card, p100a, zyx2 `prefill_proj`, worktree `.so` via
+`LD_LIBRARY_PATH`; BEFORE `.so` from `HEAD~1` sources, sha
+`2507095d2755419b`, AFTER `.so` sha `6c1ddff1296d1044`):
+`the_accumulator_routes_on_the_card` — token-inner group 4: BEFORE
+36.016 ms / 5.068 TFLOP/s, AFTER 36.046 then 35.997 ms (5.064/5.071);
+token grid: BEFORE 36.044 ms / 5.064, AFTER 35.443 then 35.622 ms
+(5.150/5.124). `l1 partials` refused both ways (`TT_ERROR_CB_UNBALANCED`,
+pre-existing). `the_prefill_chunk_is_the_per_token_launches_bit_for_bit`
+(AFTER): **0 of 16384 differ**. So: bit-exact over 17.8M datums, wall
+within run-to-run noise (±1.5%) — no regression, no measurable win at
+this shape, where the kernel is GDDR-bound and the saving is ~1 `Lw` +
+`Li` + `Div` per request. Full lib suite green on AFTER (147/0/3);
+copy + gather sim tests pass (`a_*_copy_runs_on_the_simulator`,
+`a_gather_is_pure_data_movement`, `a_copy_index_page_stays_in_its_trip`).
+Effect confirmed in the dump: `s10`/`s11` saved/restored in the mover
+bracket, `lw s10, 172(a0)` + units `Div` once per reader program.
+
+**Boundary.** A shape whose mover is request-bound (many small requests,
+few data bytes each) could show the win; prefill/decode GEMM traffic
+does not. The remaining metalium order of magnitude — fewer, larger
+contiguous-strip reads — is the `strip_to` layout direction, not a
+per-request cut.
+
+## 57. Cheaper gather (PARTIAL — survey and mapping only, no code change)
+
+**Task.** Port metalium's cheaper gather (metalium-rs perf-log W2,
+2026-11-14: 386 → 260 cycles/2 KiB tile; 1.7B prefill +11/+10/+7% at
+32/128/256 tokens; zyx2 NOTES lever-survey row 11, UNAPPLIED,
+compiler-side) for the zyx2 Q4_0 prefill/decode dequant gather path.
+
+**Reference mapped (metalium-rs `2d657ac`, read-only).**
+`crates/tt-isa/src/dm.rs::ReadPlan`: one plain READ entry's NoC
+request made in one step from what a record's reads share (usable
+channels, tile, txn), with `Descriptor::decode` + `DramMove::new`
+checks; held entry-for-entry by host test
+`a_read_plan_makes_what_the_general_path_makes`.
+`crates/tt-firmware/src/mover.rs::PlannedReads` (`run_record`): such a
+read straight to the NoC (`Sink::read`, no entry between), a run of
+them one `noc::ReadBatch` (in-flight room + initiator key held, one
+fence at end, ended before any other entry and at record end);
+`Sink::entry` out of line (inlined copies cost B ~5 KiB and moved the
+per-chunk code after it, −14% on a no-gather product; B's I-cache is
+~4 KiB). Remainder per tile (fewer, larger contiguous-strip reads) is
+a layout change, explicitly not this lever.
+
+**Skamandros analog (this tree @ `2d09415`).** The lowering-side
+equivalent of the per-entry decode is `src/lower.rs::emit_request` +
+`interleaved_address` (`:9521`, `:9361`): every request re-emits Lw
+page_bytes/banks, units-per-page Div, page Div/Rem, stripe Mul/Add,
+channel-table Lw×2 — the hoistable invariant is page_bytes/banks/units
+per (block, dtype, access), i.e. the `ReadPlan`. The batching half
+already holds: completion drains once per block at the cb hand-off
+(`drain_niu`), not per request. The firmware-side equivalent is
+`firmware/src/mover.rs::record_entry`/`run_record` (`:1052`: general
+path "a third of a gathered tile's cost"), served by the shared
+tt-isa symlink (`/home/x/Dev/rust/tt-isa`, NOT the stale
+`/tmp/opencode/tt-isa` checkout, which has no `dm.rs`/`record.rs`).
+
+**Next step.** (1) Check whether shared tt-isa already carries
+`ReadPlan`/`expand_reads_into`/`Sink`; if not, vendor the two host +
+firmware halves behind the existing host-equivalence test shape.
+(2) Lowering half: hoist page_bytes/banks/units into per-copy setup
+regs threaded through `emit_request`/`narrow_pair` (MOVER_POOL has 10;
+check pressure). Gates: full lib suite green, gather-adjacent tests
+byte-identical, then zyx2 `tests/prefill_proj.rs` before/after wall +
+0 differing with this worktree's own `.so` (flock, timeout 70, first
+non-zero stops, no resets). No card run started this turn.
