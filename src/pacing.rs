@@ -778,6 +778,26 @@ mod tests {
         check(&m).expect("this hand-off completes");
     }
 
+    /// §96 cumulative-wait probe (counting half): tt-metal requires repeated
+    /// `cb_wait_front`s without an intervening pop to carry cumulative totals
+    /// (`dataflow_api.h`, `cb_wait_front` doc: 8, 16, 24, 32, then one pop).
+    /// This stages exactly that — Wait(1), Wait(2), Pop(2) over two pushed
+    /// pages — and the model must accept it: the counters only ever see
+    /// paired push/pop totals, so a totals-rule-conformant stream finishes.
+    /// The placement half (`sync_cbs::waits_without_a_pop_are_cumulative`)
+    /// pins that our emission never stages the non-cumulative form.
+    #[test]
+    fn cumulative_waits_without_a_pop_finish() {
+        let mut m = MachineKernel::default();
+        let cb = new_cb(&mut m, 4);
+        m.push(Core::Reader, MirOp::CbReserve { cb, n: 2 });
+        m.push(Core::Reader, MirOp::CbPush { cb, n: 2 });
+        m.push(Core::Unpack, MirOp::CbWait { cb, n: 1 });
+        m.push(Core::Unpack, MirOp::CbWait { cb, n: 2 });
+        m.push(Core::Unpack, MirOp::CbPop { cb, n: 2 });
+        check(&m).expect("cumulative waits finish");
+    }
+
     /// A `sum` fold inside a loop, one page per tile: the shape a norm walks.
     /// It is accepted today (and runs on the card), so the model must not
     /// refuse it.

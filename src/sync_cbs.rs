@@ -2962,6 +2962,137 @@ copy 32,32 %out [0] = %bo [0]
         );
     }
 
+/// §96 cumulative-wait probe: tt-metal's CB contract
+/// (`tt_metal/hw/inc/api/dataflow/dataflow_api.h`, `cb_wait_front` doc)
+/// requires repeated waits without an intervening pop to carry cumulative
+/// totals (8, 16, 24, 32, then one pop of 32 — never 8, 8, 8, 8).
+/// Placement emits one Wait per read site, so a second Wait on a CB whose
+/// first is still unpopped is correct only with a cumulative `n`. This
+/// walks the placed hand-offs in program order and asserts that shape
+/// never occurs: every Wait's pages are popped before the next Wait on
+/// the same CB. The counting half (the totals rule on push/pop) is pinned
+/// by `pacing::tests::cumulative_waits_without_a_pop_finish`.
+#[test]
+fn waits_without_a_pop_are_cumulative() {
+    fn placed(text: &str) -> Kernel {
+        let k = Kernel::parse(text).expect("the program parses");
+        let mut k = crate::mover::add_movers(&k).expect("the movers are added");
+        k.sync_cbs().expect("the hand-offs place");
+        k
+    }
+    fn check(k: &Kernel, name: &str) {
+        let mut unpopped: BTreeMap<OpId, u32> = BTreeMap::new();
+        for (id, op) in k.ops() {
+            match *op {
+                Op::Wait { cb, n } => {
+                    let p = unpopped.entry(cb).or_default();
+                    assert!(
+                        *p == 0,
+                        "{name}: Wait {id} on {cb} for {n} with {p} pages still unpopped: \
+                         repeated waits without a pop must be cumulative"
+                    );
+                    *p += n;
+                }
+                Op::Pop { cb, n } => {
+                    let p = unpopped.entry(cb).or_default();
+                    assert!(
+                        *p >= n,
+                        "{name}: Pop {id} on {cb} for {n} with only {p} pages waited"
+                    );
+                    *p -= n;
+                }
+                _ => {}
+            }
+        }
+    }
+    check(&placed(BALANCED), "balanced loop");
+    check(
+        &placed(
+            "\
+grid 1,1
+%n = param i32 0
+%m = param i32 0
+%in = param f32 2048
+%out = param f32 2048
+%bi = buffer f32 32,64
+%bo = buffer f32 32,64
+%i = loop %n
+%j = loop %m
+copy 32,32 %bi [0] = %in [0]
+endloop
+endloop
+%k = loop %m
+%l = loop %n
+load 32,32 %x = %bi [0]
+%y = neg %x
+store 32,32 %bo [0] = %y
+copy 32,32 %out [0] = %bo [0]
+endloop
+endloop
+",
+        ),
+        "nested bounds",
+    );
+    check(
+        &placed(
+            "\
+grid 1,1
+%in = param f32 2048
+%out = param f32 2048
+%sp = buffer f32 32,32
+%bo = buffer f32 32,32
+%acc = acc f32 32,32
+%zero = const f32 0
+%n = const i32 4
+store 32,32 %acc = %zero
+store 32,32 %sp [0] = %acc
+%i = loop %n
+load 32,32 %v = %sp [0]
+%w = neg %v
+store 32,32 %sp [0] = %w
+endloop
+load 32,32 %r = %sp [0]
+%s = neg %r
+store 32,32 %bo [0] = %s
+copy 32,32 %out [0] = %bo [0]
+",
+        ),
+        "loop-carried spill",
+    );
+    check(
+        &placed(
+            "\
+grid 1,1
+%in = param bf16 8192
+%out = param bf16 8192
+%bp = buffer bf16 32,256
+%bo = buffer bf16 32,256
+%acc = acc f32 128,64
+%zero = const f32 0
+store 128,64 %acc = %zero
+store 128,64 %bp [0] = %acc
+store 128,64 %bp [0] = %acc
+store 128,64 %bp [0] = %acc
+store 128,64 %bp [0] = %acc
+load 128,64 %acc = %bp [0]
+load 128,64 %acc = %bp [0]
+load 128,64 %acc = %bp [0]
+load 128,64 %acc = %bp [0]
+store 128,64 %bo [0] = %acc
+copy 32,32 %out [0] = %bo [0]
+copy 32,32 %out [1] = %bo [1]
+copy 32,32 %out [2] = %bo [2]
+copy 32,32 %out [3] = %bo [3]
+copy 32,32 %out [4] = %bo [4]
+copy 32,32 %out [5] = %bo [5]
+copy 32,32 %out [6] = %bo [6]
+copy 32,32 %out [7] = %bo [7]
+",
+        ),
+        "8-page block",
+    );
+}
+
 /// One cb page has one producer scope. A depth-0 copy that sync_cbs would treat
 /// as a prologue sub-write is only that when it precedes the loop that pushes
 /// and pops the page; the same copy *after* the loop is a second producer, and

@@ -4558,3 +4558,51 @@ all cites below are from the tree that exists. Our ordered
   not worked around here.
 
 No code changed in this task; no gates run (reference-only).
+
+## 97. Cumulative-wait probe landed: placement never stages the shape, counting accepts the rule (2026-11-25, probe + tests, host-only)
+
+**Order (§96 open item).** The cumulative-wait rule (tt-metal
+`dataflow_api.h`, `cb_wait_front` doc: repeated waits without an
+intervening pop must carry cumulative totals — 8, 16, 24, 32, then one
+pop of 32) had no probe asserting our shape. Minimal probe in two halves,
+no `MirOp`/pass-order/signature change (bodies/helpers/tests only):
+
+- **Placement half** (`sync_cbs::tests::waits_without_a_pop_are_cumulative`,
+  `src/sync_cbs.rs`): walks the placed `Wait`/`Pop` ops in program order
+  over four green corpus shapes (balanced loop, nested bounds,
+  loop-carried spill with prologue, 8-page block) and asserts per CB that
+  every Wait finds zero pages unpopped — i.e. each Wait's pages are popped
+  before the next Wait on that CB, so the cumulative premise never arises
+  from our emission (one Wait per read site, one Pop per read).
+- **Counting half** (`pacing::tests::cumulative_waits_without_a_pop_finish`,
+  `src/pacing.rs`): hand-builds the totals-rule stream directly at the
+  `MirOp` level (text-level hand-offs are refused by the parser, §12) —
+  Reader Reserve(2)/Push(2), Unpack Wait(1), Wait(2), Pop(2) on a 4-page CB
+  — and `pacing::check` accepts it. The counters only see paired push/pop
+  totals, so a conformant stream finishes; nothing downstream would refuse
+  a cumulative emission.
+
+**Why no sim run.** ttsim is not modelable here: placement never emits a
+repeated-Wait shape for any corpus program, so there is no compilable
+body to launch; the pacing model is the executable semantics of the CB
+counters (it wraps `received - acked` exactly like the silicon, §0), and
+both halves above run against it host-side. No card needed: nothing new
+compiles that did not compile before.
+
+**Datum that bounds the probe.** Two transient shapes were measured
+against the assertion while staging it (scratch test, reverted): two
+loads of one CB per trip emit Wait/Pop interleaved per read (and refuse
+in the balance at −1 page, one push against two pops — correctly); the
+loop-carried spill emits Wait/Pop interleaved per read with the balance
+green. A hypothetical nested-reader shape (loads in an outer loop
+consumed in an inner one, pops hoisted to one anchor) would stage
+Wait,Wait,Pop,Pop — it refuses earlier in the fill rule
+(`TT_TODO_CB_READ_OUTSIDE_LOOP`) today, and the new test would name it
+(file+line, cb, wait/pop counts) if it ever compiles. No redesign owed:
+the rule is satisfied by construction (paired emission) plus proof
+(balance totals, pacing acceptance).
+
+**Gates (this tree).** `AGENT=1 cargo test --lib`: **193 passed, 0 failed,
+3 ignored** (191 pre-existing on this HEAD + the 2 new). Siblings'
+in-flight hunks in the same files untouched: this commit stages only the
+two probe hunks (`src/sync_cbs.rs`, `src/pacing.rs`) plus this entry.
