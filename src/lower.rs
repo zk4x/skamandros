@@ -293,8 +293,18 @@ fn scalar_stagable(k: &Kernel, value: crate::ir::OpId) -> bool {
         } => {
             scalar_stagable(k, cond) && scalar_stagable(k, if_true) && scalar_stagable(k, if_false)
         }
-        // A page read has no unpack-side form at staging time (the page's
-        // publish is the reader's); lane and index arithmetic do.
+        // A page-read f32 scalar (`load 1,1` of a reader-published row, the
+        // packed fp8 gather's scale lane): the lane path reads it like a
+        // staged computed scalar, and the unpacker evaluates the same form
+        // per trip (`eval`'s `Load` arm reads the word out of L1, so the
+        // offset cone must be stagable too). Anything else keeps the old
+        // refusal, which names the missing lowering instead of staging
+        // half a value.
+        Op::Load { buffer, offset, .. } => {
+            k.info(value).dtype == DType::F32
+                && matches!(*k.at(buffer), Op::Cb { .. })
+                && scalar_stagable(k, offset)
+        }
         _ => false,
     }
 }
@@ -11623,6 +11633,22 @@ endloop
         let k = crate::mover::add_movers(&k).expect("the movers are added");
         k.lower().expect("a nested computed shift amount stages");
         crate::compile::compile(&k).expect("the staged program compiles");
+    }
+
+    /// A packed-scale page-read scalar (`load 1,1`) feeding a lane op stages
+    /// like a computed scalar: the unpacker evaluates the read per trip of
+    /// the use loop and replicates the word. Fixture:
+    /// `programs/fp8_gather_f0.ir`, emitted verbatim by zyx2 qwen35-tt's
+    /// `embed::gather_fp8_program(4, 5120, 0)` (field 0 of the fp8
+    /// embedding gather: `%sc` is lane `(v%8)*4` of the packed scale row,
+    /// `%sv = mul %vv %sc` its lane use).
+    #[test]
+    fn a_packed_scale_page_read_takes_the_lane_path() {
+        let text = include_str!("../programs/fp8_gather_f0.ir");
+        let k = Kernel::parse(text).expect("it parses");
+        k.verify().expect("it verifies");
+        let k = crate::mover::add_movers(&k).expect("the movers are added");
+        crate::compile::compile(&k).expect("the packed-scale gather compiles");
     }
     /// `within` is the span-membership test every `expand` leader and receiver
     /// runs: `1` when `lo <= v <= hi`. It used to check only the upper bound,
