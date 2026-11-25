@@ -822,6 +822,12 @@ fn lower_with(k: &Kernel, data_base: u32, target: Target) -> Result<MachineKerne
     // The induction value of every loop being lowered, innermost last: a bound
     // may name an outer loop's index, whose value is its counter register.
     let mut loops: Vec<crate::ir::OpId> = Vec::new();
+    // An expand arrival the unpacker has not consumed yet, per page: the
+    // expand op lowered it, the next load of the same cb consumes it (the
+    // unpacker's wait, then its done count). Anything left here at the end
+    // is a page published with no consumer in sight, which would hang the
+    // next trip's done wait, so it is refused loudly.
+    let mut expand_arrival: Vec<(Cb, usize)> = Vec::new();
     // The edge mask a pack of each value carries follows the value's shape: a
     // reduce's result keeps only its folded positions, and every value with the
     // same narrow shape keeps the same part — a `1,32` row 0, a `32,1` column 0.
@@ -1331,6 +1337,7 @@ fn lower_with(k: &Kernel, data_base: u32, target: Target) -> Result<MachineKerne
                     .ok_or_else(|| crate::status::internal_bug("lower: an expand has no site"))?;
                 expand_to(
                     k, types, &plan, &param, &loops, &mut m, site, src, pages, span, from,
+                    &mut expand_arrival,
                 )?;
                 continue;
             }
@@ -1460,12 +1467,49 @@ fn lower_with(k: &Kernel, data_base: u32, target: Target) -> Result<MachineKerne
                     ttStatus::TT_ERROR_BUFFER_NOT_PLACED
                 })?);
                 if lands_in_dst {
+                    // An expand arrival consumed here: the unpack below reads
+                    // the page this expand delivered, so this load waits for
+                    // the unpacker's wake-up first, then counts itself done
+                    // after. The reader's deposit for trip t+1 waits for this
+                    // count, which is what keeps the leader's next send
+                    // behind this unpack.
+                    let arrival = expand_arrival
+                        .iter()
+                        .position(|(c, _)| *c == cb)
+                        .map(|pos| expand_arrival.remove(pos));
+                    let mut scratch = Pool::new(&SCRATCH);
+                    if let Some((_, site)) = arrival {
+                        let mut words = Vec::new();
+                        let sbase = site_base(&mut words, &mut scratch, site)?;
+                        // The unpacker's wait for the wake-up word B writes
+                        // once this trip's arrival is certain. Unconditional:
+                        // the unpack role has no branch, so B writes the word
+                        // on every path (leader, receiver, and outside), and
+                        // this wait pairs with exactly one write per trip.
+                        let got = scratch.take()?;
+                        site_addr(&mut words, &mut scratch, got, sbase, SITE_GOT)?;
+                        let word = scratch.take()?;
+                        words.push(MirOp::L1PollNonZero {
+                            base: got,
+                            reg: word,
+                        });
+                        words.push(MirOp::Sw {
+                            value: reg::ZERO,
+                            base: got,
+                            at: 0,
+                        });
+                        scratch.give(word);
+                        scratch.give(got);
+                        scratch.give(sbase);
+                        for op in words {
+                            m.push(Core::Unpack, op);
+                        }
+                    }
                     // The page this load names inside the cb's block: a reuse
                     // block keeps several pages live at once, so the unpacker
                     // cannot simply take the read pointer's page. It is
                     // tt-metal's `fifo_page_size * tile_index`, and the index
                     // may be a loop value.
-                    let mut scratch = Pool::new(&SCRATCH);
                     let (page_offset, page_extra) = page_offset(
                         &mut m,
                         k,
@@ -1496,6 +1540,22 @@ fn lower_with(k: &Kernel, data_base: u32, target: Target) -> Result<MachineKerne
                             widen_tile(&mut m, cb, dtype, per_tile, po, pe, reg);
                         } else {
                             unpack_tile(&mut m, cb, dtype, per_tile, po, pe, reg);
+                        }
+                    }
+                    // An expand arrival consumed here: the unpack above ran,
+                    // so count it done for the site's next trip. The reader's
+                    // deposit for trip t+1 waits for this count, which is what
+                    // keeps the leader's next send behind this unpack.
+                    if let Some((_, site)) = arrival {
+                        let mut words = Vec::new();
+                        let sbase = site_base(&mut words, &mut scratch, site)?;
+                        let done = scratch.take()?;
+                        site_addr(&mut words, &mut scratch, done, sbase, SITE_DONE)?;
+                        incr_word(&mut words, &mut scratch, done)?;
+                        scratch.give(done);
+                        scratch.give(sbase);
+                        for op in words {
+                            m.push(Core::Unpack, op);
                         }
                     }
                 }
@@ -3669,6 +3729,11 @@ fn lower_with(k: &Kernel, data_base: u32, target: Target) -> Result<MachineKerne
                 ));
             }
         }
+    }
+    if let Some((cb, _)) = expand_arrival.first() {
+        let _ = cb;
+        eprintln!("libskamandros: {}: an expand arrival on {cb:?} was never consumed by a load: the unpacker's done count for its site never runs, and the next trip's done wait would hang", ttStatus::TT_INTERNAL_BUG);
+        return Err(ttStatus::TT_INTERNAL_BUG);
     }
     Ok(m)
 }
@@ -8468,6 +8533,28 @@ const SITE_REMOTE: u32 = 72;
 const SITE_RECT: u32 = 76;
 const SITE_NEAR: u32 = 84;
 const SITE_FAR: u32 = 88;
+// The expand arrival protocol's counters, in the site block's spare words
+// (20..31 and 92..95; geometry scratch is 32..91). Every word but GOT is a
+// monotonic counter, so no trip runs ahead of the signal it waits for and no
+// launch needs a reset: each wait names an absolute count.
+//
+// - PACKED counts the packer's fills of this site's page (T2 writes, the
+//   leader's send waits). The send reads the very page the packer filled, on
+//   another core, with no other hand-off between them.
+// - GOT is the receiver-side arrival flag's wake-up for the unpacker: B sets
+//   it after polling the arrival flag, T0 waits for it before unpacking the
+//   page, then clears it. A flag (not a counter) because B's next write is
+//   chained behind T0's clear through DONE.
+// - DONE counts the unpacker's consumed arrivals (T0 writes after each
+//   unpack, B waits before the next trip's deposit). The leader's send of trip
+//   t+1 rides on deposits that ride on DONE(t), so a send never overwrites a
+//   page T0 is still reading.
+// - TRIP is B's own trip count for the site, the absolute bound both of
+//   B's waits name.
+const SITE_PACKED: u32 = 20;
+const SITE_GOT: u32 = 24;
+const SITE_DONE: u32 = 28;
+const SITE_TRIP: u32 = 92;
 
 fn store_at(ops: &mut Vec<MirOp>, base: u8, at: u32, value: u8) {
     ops.push(MirOp::Sw {
@@ -8566,6 +8653,58 @@ fn site_addr(
         b: c,
     });
     pool.give(c);
+    Ok(())
+}
+
+/// The site block's base address into a fresh register: the launch's site
+/// table plus this expand's offset. Every core's program is called with the
+/// same argument array, so this works on any role's stream.
+fn site_base(ops: &mut Vec<MirOp>, pool: &mut Pool, site: usize) -> Result<u8, ttStatus> {
+    let base = pool.take()?;
+    ops.push(MirOp::LoadArg {
+        reg: base,
+        arg: crate::mover::ARG_MCAST_SITES,
+    });
+    let off = pool.take()?;
+    ops.push(MirOp::Li {
+        reg: off,
+        value: site as u32 * crate::mir::McastSite::BYTES,
+    });
+    ops.push(MirOp::IArith {
+        op: IOp::Add,
+        d: base,
+        a: base,
+        b: off,
+    });
+    pool.give(off);
+    Ok(base)
+}
+
+/// `*addr += 1`, where `addr` is a site-block word address in a register: the
+/// trip-counted signal one core raises and another waits for with
+/// `L1PollBelow`. One writer per word, so the read-modify-write is exact.
+fn incr_word(ops: &mut Vec<MirOp>, pool: &mut Pool, addr: u8) -> Result<(), ttStatus> {
+    let v = pool.take()?;
+    ops.push(MirOp::Lw {
+        reg: v,
+        base: addr,
+        at: 0,
+    });
+    let one = pool.take()?;
+    ops.push(MirOp::Li { reg: one, value: 1 });
+    ops.push(MirOp::IArith {
+        op: IOp::Add,
+        d: v,
+        a: v,
+        b: one,
+    });
+    ops.push(MirOp::Sw {
+        value: v,
+        base: addr,
+        at: 0,
+    });
+    pool.give(one);
+    pool.give(v);
     Ok(())
 }
 
@@ -8798,6 +8937,7 @@ fn expand_to(
     pages: OpId,
     span: Span,
     from: Span,
+    pending: &mut Vec<(Cb, usize)>,
 ) -> Result<(), ttStatus> {
     use crate::mover::{ARG_COORDS, ARG_GRID_X, ARG_GRID_Y, ARG_MCAST_SITES};
     let cb = *plan
@@ -9088,6 +9228,37 @@ fn expand_to(
         pool.give(credit);
     }
 
+    // The packer's fill signal: T2 counts every fill of this page into
+    // the site's PACKED word, and this send waits for the trip's count,
+    // so the multicast reads the page the packer wrote, not the trip
+    // before's. TRIP is this tile's own trip count for the site.
+    {
+        let trip = pool.take()?;
+        load_at(&mut ops, trip, sbase, SITE_TRIP);
+        let bound = pool.take()?;
+        let one = pool.take()?;
+        ops.push(MirOp::Li { reg: one, value: 1 });
+        ops.push(MirOp::IArith {
+            op: IOp::Add,
+            d: bound,
+            a: trip,
+            b: one,
+        });
+        pool.give(one);
+        pool.give(trip);
+        let packed = pool.take()?;
+        site_addr(&mut ops, &mut pool, packed, sbase, SITE_PACKED)?;
+        let cur = pool.take()?;
+        ops.push(MirOp::L1PollBelow {
+            base: packed,
+            reg: cur,
+            bound,
+        });
+        pool.give(cur);
+        pool.give(packed);
+        pool.give(bound);
+    }
+
     // The rectangle's word: the far corner in the low half and the near corner
     // in the high half, both in the NoC's own coordinates. The corners come from
     // the staged table, because a logical column is not a physical one on a
@@ -9270,6 +9441,28 @@ fn expand_to(
     // which is also why it is a second id, so its drift cannot disturb the
     // copies' wait for their own.
     ops.push(MirOp::EndIf);
+    // This trip's send ran (or was correctly skipped for a one-cell span):
+    // count it, the bound the next trip's waits name. Outside the remote
+    // check so the count advances even when there is nobody to send to.
+    // The unpacker's wake-up goes out on every path — the unpack role has
+    // no branch, so T0 waits for this word unconditionally.
+    {
+        let got = pool.take()?;
+        site_addr(&mut ops, &mut pool, got, sbase, SITE_GOT)?;
+        let one = pool.take()?;
+        ops.push(MirOp::Li { reg: one, value: 1 });
+        ops.push(MirOp::Sw {
+            value: one,
+            base: got,
+            at: 0,
+        });
+        pool.give(one);
+        pool.give(got);
+        let trip_at = pool.take()?;
+        site_addr(&mut ops, &mut pool, trip_at, sbase, SITE_TRIP)?;
+        incr_word(&mut ops, &mut pool, trip_at)?;
+        pool.give(trip_at);
+    }
     ops.push(MirOp::EndIf);
 
     // --- the receiver's body: give the leader its credit, then wait — with the
@@ -9278,6 +9471,24 @@ fn expand_to(
     load_at(&mut ops, cond, sbase, SITE_IS_RECEIVER);
     ops.push(MirOp::IfNonZero { cond });
     pool.give(cond);
+    // The unpacker's consume signal: T0 counts every unpacked arrival into
+    // DONE, and this trip's deposit waits for the previous trip's count, so
+    // the leader's next send never overwrites a page T0 is still reading.
+    {
+        let trip = pool.take()?;
+        load_at(&mut ops, trip, sbase, SITE_TRIP);
+        let done = pool.take()?;
+        site_addr(&mut ops, &mut pool, done, sbase, SITE_DONE)?;
+        let cur = pool.take()?;
+        ops.push(MirOp::L1PollBelow {
+            base: done,
+            reg: cur,
+            bound: trip,
+        });
+        pool.give(cur);
+        pool.give(done);
+        pool.give(trip);
+    }
     {
         // The leader's packed coordinate, from the coordinate table.
         let coords = pool.take()?;
@@ -9365,7 +9576,79 @@ fn expand_to(
         pool.give(word);
         pool.give(arrive);
     }
+    // The unpacker's wake-up: the arrival flag polled above is B's, but the
+    // page is consumed by T0, on another core with no edge between them. T0
+    // waits for this word before unpacking the page.
+    {
+        let got = pool.take()?;
+        site_addr(&mut ops, &mut pool, got, sbase, SITE_GOT)?;
+        let one = pool.take()?;
+        ops.push(MirOp::Li { reg: one, value: 1 });
+        ops.push(MirOp::Sw {
+            value: one,
+            base: got,
+            at: 0,
+        });
+        pool.give(one);
+        pool.give(got);
+    }
+    // This trip's receive ran: count it, the bound the next trip's waits name.
+    {
+        let trip_at = pool.take()?;
+        site_addr(&mut ops, &mut pool, trip_at, sbase, SITE_TRIP)?;
+        incr_word(&mut ops, &mut pool, trip_at)?;
+        pool.give(trip_at);
+    }
     ops.push(MirOp::EndIf);
+
+    // Neither leader nor receiver: outside this expand's span. The unpack
+    // role waits unconditionally, so this path still wakes it and still
+    // counts its trip; without it an outside tile would hang T0 on a word
+    // nobody writes. Live programs keep every tile inside every span they
+    // run, so this body is insurance, not the common case.
+    {
+        let leader = pool.take()?;
+        load_at(&mut ops, leader, sbase, SITE_IS_LEADER);
+        let receiver = pool.take()?;
+        load_at(&mut ops, receiver, sbase, SITE_IS_RECEIVER);
+        let either = pool.take()?;
+        ops.push(MirOp::IArith {
+            op: IOp::Or,
+            d: either,
+            a: leader,
+            b: receiver,
+        });
+        pool.give(leader);
+        pool.give(receiver);
+        let outside = pool.take()?;
+        ops.push(MirOp::IArith {
+            op: IOp::Eq,
+            d: outside,
+            a: either,
+            b: reg::ZERO,
+        });
+        pool.give(either);
+        ops.push(MirOp::IfNonZero { cond: outside });
+        pool.give(outside);
+        let got = pool.take()?;
+        site_addr(&mut ops, &mut pool, got, sbase, SITE_GOT)?;
+        let one = pool.take()?;
+        ops.push(MirOp::Li { reg: one, value: 1 });
+        ops.push(MirOp::Sw {
+            value: one,
+            base: got,
+            at: 0,
+        });
+        pool.give(one);
+        pool.give(got);
+        let trip_at = pool.take()?;
+        site_addr(&mut ops, &mut pool, trip_at, sbase, SITE_TRIP)?;
+        incr_word(&mut ops, &mut pool, trip_at)?;
+        pool.give(trip_at);
+        ops.push(MirOp::EndIf);
+    }
+
+    pending.push((cb, site));
 
     pool.give(sbase);
     for op in ops {

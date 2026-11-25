@@ -2240,6 +2240,64 @@ other agents' uncommitted work in the same file.
 compiles (nothing to confirm on silicon) or refuses at compile (nothing
 to launch); per the card rule no silicon was spent on a compile-only
 proof.
+=======
+## 59. The K-split chunks=2 value race is two missing cross-role hand-offs in `expand_to` (fix landed in worktree, card-blocked on a wedge)
+
+**Datum.** `zyx2 the_k_split_is_the_whole_k_answer`, `Q4_K=544 Q4_TILES=160
+Q4_CHUNKS=2`: async greens were timing-dependent (32/163840, worst 16.0 ≤
+21.6); `ZYX_TT_QUEUE_DEPTH=1` FAILS (worst 1184 vs 21.6); on the merged
+stack async fails too (worst 944). chunks=1 exact everywhere →
+split-specific. Carrier exonerated (5 edges, sem0–sem4, none carried, §58).
+
+**Diagnosis (host-side, no re-derivation needed).** The sender/receiver
+sets are correct (`within` fix + zyx2 span fix both hold) and `%acc` is
+not shared across sites. What is missing is pacing, on both sides of
+every `expand`, by construction:
+
+- The leader's NIU multicast (Reader/B) has no wait on the packer's fill
+  (Pack/T2): B's send is gated only by receiver credits, which arrive
+  while T2 is still in Math's tail. B can send a page T2 has not packed
+  yet — the next trip's page, or zeros on the first trip.
+- The receiver's unpack (Unpack/T0) has no wait on the arrival flag,
+  which is polled on B: T0's `CbWait` is satisfied by the *local* packer's
+  push, so T0 unpacks whenever it wins the race against the multicast —
+  reading its own just-packed partial or a torn page. This is why the
+  async numbers were near-exact with a few datums off (32/163840, worst
+  16.0): the usual interleaving wins, the lost ones tear.
+- `reg_sync` has no Reader edges (all 5 edges are Unpack/Math/Pack), and
+  `expand_to` emits no Cb hand-off of its own, so nothing orders any of
+  the three cores against each other. The CB counters look sufficient in
+  a single-stream reading but run on three cores.
+
+Evidence: `SKAM_EDGES=1` on the chunks=2 text (5 edges above, none
+carried, before and after); full machine-kernel dumps of the Reader
+(flag poll, no Cb/sem), Unpack (`CbWait` on the carrier, no flag wait)
+and Pack streams; the `k2.ir` text (5926 bytes) with the
+store/expand/load tail. The `within` lower-bound and zyx2 span fixes are
+both necessary halves and both stand — this entry is the third half.
+
+**Fix (this worktree, `lower.rs` + `encode.rs`, no new `MirOp`, no pass
+order/signature change).** Four trip-counted words per expand site in the
+site block's spare words (`SITE_PACKED=20`, `SITE_GOT=24`, `SITE_DONE=28`,
+`SITE_TRIP=92`; geometry scratch is 32..91, `McastSite::BYTES` unchanged):
+`PACKED` (T2 increments after each carrier push, emitted at the Push op
+so list order puts it after the push it counts; the leader's send waits
+for trip count), `GOT` (B writes after polling the arrival flag; T0
+waits for it unconditionally before unpacking, then clears it — the
+unpack role has no branch, so B writes it on all three paths: leader,
+receiver, and outside-span), `DONE` (T0 increments after each unpack;
+B's next-trip deposit waits for it, so send(t+1) never overwrites a page
+T0 is still reading), `TRIP` (B's own per-site trip counter, the absolute
+bound both B-side waits name). Every word but GOT is a monotonic
+counter, so no trip runs ahead of its signal and no launch needs a
+reset; GOT is a flag whose next write is chained behind T0's clear
+through DONE, so no wakeup is lost. Unconsumed arrivals (expand with no
+push and no load) are refused loudly at the end of lowering. `encode.rs`:
+`Sw`, `L1PollNonZero`, `L1PollBelow` move into the shared `encode_int`
+(they are the same plain RISC-V already emitted for movers; the unpacker
+and packer programs refused them only because no program had asked) —
+not new instructions, not a design change.
+
 **Proof status: PARTIAL (host-green, card-blocked).** `cargo test --lib`
 155 passed, 0 failed; `pacing::check` accepts the chunks=2 program (the
 final proof, unchanged); chunks=1 machine kernel byte-identical before

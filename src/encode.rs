@@ -305,7 +305,32 @@ fn encode_int(
         MirOp::Li { reg, value } => out.li(reg, value),
         MirOp::LoadArg { reg, arg } => out.rv(rv::lw(reg, reg::A0, arg)),
         MirOp::Lw { reg, base, at } => out.rv(rv::lw(reg, base, at)),
+        // A word store. Plain RISC-V, so every role encodes it the same way;
+        // the unpacker and packer programs used to refuse it only because no
+        // program had asked them to store.
         MirOp::Sw { value, base, at } => out.rv(rv::sw(value, base, at)),
+        // A kernel semaphore written by the NoC: tt-metal's
+        // `noc_semaphore_wait` / `noc_semaphore_wait_min`, whose every poll
+        // invalidates the L0 data cache first (`dataflow_api.h:2114-2154`).
+        // Plain RISC-V like the store above, so shared for the same reason:
+        // an expand's arrival flag is polled by whatever core consumes the
+        // page, which is not always the reader.
+        MirOp::L1PollNonZero { base, reg } => {
+            let top = out.len();
+            out.rv(0x0ff0_000f);
+            out.rv(rv::lw(reg, base, 0));
+            // `reg = (reg == 0)`; loop while it is 1.
+            out.rv(rv::sltiu(reg, reg, 1));
+            let here = out.len();
+            out.rv(rv::bne(reg, reg::ZERO, ((top as i32) - (here as i32)) * 4));
+        }
+        MirOp::L1PollBelow { base, reg, bound } => {
+            let top = out.len();
+            out.rv(0x0ff0_000f);
+            out.rv(rv::lw(reg, base, 0));
+            let here = out.len();
+            out.rv(rv::bltu(reg, bound, ((top as i32) - (here as i32)) * 4));
+        }
         MirOp::L1Post { at } => {
             // The address is a compile-time L1 word (`plan_cbs`), so no
             // register has to carry it across the program: load it here, set
@@ -546,8 +571,8 @@ fn encode_mover(
                 out.patch(at, rv::jal(reg::ZERO, forward));
             }
             // A word store, and the NoC's spin: one instruction and one fixed
-            // pair, so neither is a macro op.
-            MirOp::Sw { value, base, at } => out.rv(rv::sw(value, base, at)),
+            // pair, so neither is a macro op. (`Sw` and the two L1 polls live
+            // in `encode_int`: every role encodes the same RISC-V.)
             MirOp::NiuPoll { reg, field } => {
                 // `Counters.md:42-43`: a counter read after `NOC_CMD_CTRL` must
                 // be ordered behind that write by reading `CMD_CTRL` back
@@ -642,27 +667,9 @@ fn encode_mover(
                 let here = out.len();
                 out.rv(rv::bne(reg, reg::ZERO, ((top as i32) - (here as i32)) * 4));
             }
-            // A kernel semaphore written by the NoC: tt-metal's
-            // `noc_semaphore_wait` / `noc_semaphore_wait_min`, whose every poll
-            // invalidates the L0 data cache first (`dataflow_api.h:2114-2154`).
-            MirOp::L1PollNonZero { base, reg } => {
-                let top = out.len();
-                out.rv(0x0ff0_000f);
-                out.rv(rv::lw(reg, base, 0));
-                // `reg = (reg == 0)`; loop while it is 1.
-                out.rv(rv::sltiu(reg, reg, 1));
-                let here = out.len();
-                out.rv(rv::bne(reg, reg::ZERO, ((top as i32) - (here as i32)) * 4));
-            }
-            MirOp::L1PollBelow { base, reg, bound } => {
-                let top = out.len();
-                out.rv(0x0ff0_000f);
-                out.rv(rv::lw(reg, base, 0));
-                let here = out.len();
-                out.rv(rv::bltu(reg, bound, ((top as i32) - (here as i32)) * 4));
-            }
             // The cb hand-offs are ordinary ops of the machine kernel: the
-            // lowering puts each one on the core that performs it.
+            // lowering puts each one on the core that performs it. (The L1
+            // polls live in `encode_int` for the same reason.)
             MirOp::CbReserve { cb, n } => out.asm(|a| {
                 rv::cb::reserve_back(a, reg::A6, u32::from(cb.0), n, [reg::T0, reg::T1, reg::T2])?;
                 Ok(())
