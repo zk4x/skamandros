@@ -2553,3 +2553,44 @@ staging, which this probe does not touch; `flock`, `timeout 70`,
 identity, copy-only **0 of 32 lanes wrong each, 3 passed** — the
 `sfp_rows(Row) [0,2]` + 2-row `Col` pack holds on silicon after the
 expand/pacing/code-24 merges. Board left clean (26.59 s all-in, no wedge).
+
+## 66. The dequant wall wedge is runtime-only: no static cause, no new check (2026-11-25, host-only, no card)
+
+The `dequant_scaled_wall_at_ffn_gate` hang (`tile (1, 2) did not acknowledge
+generation 3 at 0x4070c`, `/tmp/opencode/dequant_wall.log`, third occurrence
+incl. post-reset) was diagnosed host-side only, per the wedge protocol:
+virtual IR of the wall launch, then machine IR/streams, no card.
+
+1. The program (`q4_0::dequant_scaled_program(160, 544, 0, false)`,
+   `grid 12,6` = 72 sites over 68 groups, `%nkb = 160`, `%pn`/`%pc`
+   11141120 words, `%ps` 2785280) compiles green through `verify`,
+   `pacing::check` and ttsim encode (`SKAM_IR=1` dump; temp harness since
+   removed). Max nibble/answer page `10879 < 10880`, max scale row `85919 <
+   87040` — every parameter index is in range. All four CBs are x1 with
+   exact per-trip push/pop balance on every stream; the reader/writer tails
+   move `%ps[0]` through cb2 to the `%pdum` dummy on all 72 sites (dead
+   sites 68..71 included) — a benign same-value race.
+2. It is NOT the K-split cause (§59/§65 record: same-CB sequential expands
+   sharing one arrival FIFO, unsatisfiable PACKED wait). This text has no
+   `expand`, no multicast and no cross-site wait at all — that mechanism
+   cannot exist in it. Different class by construction.
+3. `tile (1, 2) @ 0x4070c` is the runtime's poll endpoint, not a worker
+   datum: the host awaits the ring slot's done word on `tiles[0]`, the
+   grid's first tile (`runtime.rs:1388`, `Pending::slot`), and
+   `tt-isa noc.rs:1473-1474` puts the first worker at (1,2)
+   (`TENSIX_ROWS = 2..=11`, columns from 1). Every launch of every kernel
+   reports this tile+word on a hang (K-split gen 14/144, rope-fusion gen
+   467, here gen 3) — it discriminates nothing between a worker wedge, a
+   fan-out fault and installer state.
+4. Outcome, acceptable and final: runtime-determinable only. The launch is
+   statically indistinguishable from card-green band kernels (same grid
+   shape and dead-site count as the green rolling `12,6` splits); the hang
+   is at generation 3, i.e. install + first 72-tile fan-out with ~100 MB of
+   params, whose state exists nowhere in the compile pipeline. No
+   `verify`/lowering check can refuse this shape — every statically
+   checkable property passes, so a check would be a shape blacklist, not a
+   diagnosis. Localizing it needs a card run's timeout dump (CB counters,
+   semaphores, NIU counters, mover heartbeat, which `await_word` already
+   prints); the board is wedged and no card use was authorised. No retry
+   without that dump; no workaround. Kernel-side record is `zyx2`
+   `KERNELS.md` Task-1.
