@@ -2075,33 +2075,12 @@ fn lower_with(k: &Kernel, data_base: u32, target: Target) -> Result<MachineKerne
                 // spells out instruction by instruction. It keeps its operands
                 // in lanes 0 and 1 and leaves the result in lane 3, so the
                 // constant hoisting below does not apply: both operands are
-                // loaded per row -- except a staged scalar, whose only valid
-                // row is row 0 (see `stage_computed_scalar`).
+                // loaded per row. A staged scalar's only valid row is row 0
+                // (see `stage_computed_scalar`), so its per-row load reads row
+                // 0 while a `Dst`-homed operand reads its own row.
                 let staged_a = plan.staged_scalar.contains_key(&a);
                 let staged_b = plan.staged_scalar.contains_key(&b);
                 if op == BOp::Mod {
-                    if staged_a {
-                        m.push(
-                            Core::Math,
-                            MirOp::Sfpload {
-                                lreg: LReg(0),
-                                reg: dst_reg(alloc, owner(k, a))?,
-                                at: 0,
-                                dtype,
-                            },
-                        );
-                    }
-                    if staged_b {
-                        m.push(
-                            Core::Math,
-                            MirOp::Sfpload {
-                                lreg: LReg(1),
-                                reg: dst_reg(alloc, owner(k, b))?,
-                                at: 0,
-                                dtype,
-                            },
-                        );
-                    }
                     for &row in &rows {
                         match ca {
                             Some(bits) => m.push(
@@ -2111,16 +2090,15 @@ fn lower_with(k: &Kernel, data_base: u32, target: Target) -> Result<MachineKerne
                                     bits,
                                 },
                             ),
-                            None if !staged_a => m.push(
+                            None => m.push(
                                 Core::Math,
                                 MirOp::Sfpload {
                                     lreg: LReg(0),
                                     reg: dst_reg(alloc, owner(k, a))?,
-                                    at: row,
+                                    at: if staged_a { 0 } else { row },
                                     dtype,
                                 },
                             ),
-                            None => {}
                         }
                         match cb {
                             Some(bits) => m.push(
@@ -2130,16 +2108,15 @@ fn lower_with(k: &Kernel, data_base: u32, target: Target) -> Result<MachineKerne
                                     bits,
                                 },
                             ),
-                            None if !staged_b => m.push(
+                            None => m.push(
                                 Core::Math,
                                 MirOp::Sfpload {
                                     lreg: LReg(1),
                                     reg: dst_reg(alloc, owner(k, b))?,
-                                    at: row,
+                                    at: if staged_b { 0 } else { row },
                                     dtype,
                                 },
                             ),
-                            None => {}
                         }
                         let mut body = Vec::new();
                         mod_body(&mut body);
@@ -2164,28 +2141,6 @@ fn lower_with(k: &Kernel, data_base: u32, target: Target) -> Result<MachineKerne
                 // high 23-bit products plus the two cross terms with the
                 // operands' `>> 23`, assembled at bit 23.
                 if op == BOp::Mul && left.dtype == crate::ir::DType::I32 {
-                    if staged_a {
-                        m.push(
-                            Core::Math,
-                            MirOp::Sfpload {
-                                lreg: LReg(0),
-                                reg: dst_reg(alloc, owner(k, a))?,
-                                at: 0,
-                                dtype,
-                            },
-                        );
-                    }
-                    if staged_b {
-                        m.push(
-                            Core::Math,
-                            MirOp::Sfpload {
-                                lreg: LReg(2),
-                                reg: dst_reg(alloc, owner(k, b))?,
-                                at: 0,
-                                dtype,
-                            },
-                        );
-                    }
                     for &row in &rows {
                         match ca {
                             Some(bits) => m.push(
@@ -2195,16 +2150,15 @@ fn lower_with(k: &Kernel, data_base: u32, target: Target) -> Result<MachineKerne
                                     bits,
                                 },
                             ),
-                            None if !staged_a => m.push(
+                            None => m.push(
                                 Core::Math,
                                 MirOp::Sfpload {
                                     lreg: LReg(0),
                                     reg: dst_reg(alloc, owner(k, a))?,
-                                    at: row,
+                                    at: if staged_a { 0 } else { row },
                                     dtype,
                                 },
                             ),
-                            None => {}
                         }
                         match cb {
                             Some(bits) => m.push(
@@ -2214,16 +2168,15 @@ fn lower_with(k: &Kernel, data_base: u32, target: Target) -> Result<MachineKerne
                                     bits,
                                 },
                             ),
-                            None if !staged_b => m.push(
+                            None => m.push(
                                 Core::Math,
                                 MirOp::Sfpload {
                                     lreg: LReg(2),
                                     reg: dst_reg(alloc, owner(k, b))?,
-                                    at: row,
+                                    at: if staged_b { 0 } else { row },
                                     dtype,
                                 },
                             ),
-                            None => {}
                         }
                         let mut body = Vec::new();
                         mul_int_body(&mut body);
@@ -2247,8 +2200,12 @@ fn lower_with(k: &Kernel, data_base: u32, target: Target) -> Result<MachineKerne
                 // shift's amount: its encoding negates the amount in its own
                 // lane (there is no other way to ask `SFPSHFT` for the other
                 // direction), so a constant amount is re-loaded per row. A
-                // staged scalar's only valid row is row 0, so its load hoists
-                // with the constants instead.
+                // staged scalar's only valid row is row 0: a non-shift use
+                // hoists its load with the constants (the lane bodies keep
+                // their operand lanes, as the constant hoist already assumes),
+                // while a shift amount is re-loaded per row from row 0 like a
+                // constant, because the encoding would otherwise negate the
+                // hoisted lane on the first row.
                 let reload_amount = matches!(op, BOp::BitShiftRight);
                 if let Some(bits) = ca {
                     m.push(Core::Math, MirOp::LaneConst { lreg: la, bits });
@@ -2269,7 +2226,7 @@ fn lower_with(k: &Kernel, data_base: u32, target: Target) -> Result<MachineKerne
                 {
                     m.push(Core::Math, MirOp::LaneConst { lreg: lb, bits });
                 }
-                if staged_b {
+                if staged_b && !reload_amount {
                     m.push(
                         Core::Math,
                         MirOp::Sfpload {
@@ -2292,17 +2249,17 @@ fn lower_with(k: &Kernel, data_base: u32, target: Target) -> Result<MachineKerne
                             },
                         );
                     }
-                    if cb.is_none() && !staged_b {
+                    if cb.is_none() && (!staged_b || reload_amount) {
                         m.push(
                             Core::Math,
                             MirOp::Sfpload {
                                 lreg: lb,
                                 reg: dst_reg(alloc, owner(k, b))?,
-                                at: row,
+                                at: if staged_b { 0 } else { row },
                                 dtype,
                             },
                         );
-                    } else if reload_amount && !staged_b {
+                    } else if reload_amount {
                         m.push(
                             Core::Math,
                             MirOp::LaneConst {
@@ -5235,10 +5192,12 @@ fn lower_scalar_page(
 /// The write and every read share one body, so their seam counts match by
 /// construction (`staged_publish_at`).
 ///
-/// Only the first row is published: every lane load of a staged scalar is
-/// hoisted out of the row sweep to row 0 (see the `staged` arms in the lane
-/// path), so no sweep ever reads past it. The replication is 32 stores with
-/// word offsets, not a loop, for the same pairing reason.
+/// Only the first row is published: a non-shift lane load of a staged scalar
+/// hoists out of the row sweep to row 0, while a shift amount (like a `Mod`
+/// or `mul_int32` operand) is re-loaded per row from row 0 — `SFPSHFT`
+/// negates the amount in its own lane, so a hoisted load would not survive
+/// the first row. The replication is 32 stores with word offsets, not a
+/// loop, for the same pairing reason.
 #[allow(clippy::too_many_arguments)]
 fn stage_computed_scalar(
     m: &mut MachineKernel,
@@ -10752,7 +10711,26 @@ endloop
         let k = Kernel::parse(PROGRAM).expect("it parses");
         k.verify().expect("it verifies");
         let k = crate::mover::add_movers(&k).expect("the movers are added");
-        k.lower().expect("a computed shift amount stages");
+        let m = k.lower().expect("a computed shift amount stages");
+        // The shift encoding negates the amount in its own lane, so the
+        // staged amount is re-loaded per row from row 0 (32 sweeps), exactly
+        // like a constant amount -- never hoisted.
+        let loads = m
+            .ops
+            .iter()
+            .filter(|(role, op)| {
+                *role == Core::Math
+                    && matches!(
+                        op,
+                        MirOp::Sfpload {
+                            lreg: LReg(2),
+                            at: 0,
+                            ..
+                        }
+                    )
+            })
+            .count();
+        assert_eq!(loads, 32, "a staged shift amount reloads per row");
         // And through the whole pipeline: the staged publish's seams must pace.
         crate::compile::compile(&k).expect("the staged program compiles");
     }
@@ -10782,7 +10760,25 @@ endloop
         let k = Kernel::parse(PROGRAM).expect("it parses");
         k.verify().expect("it verifies");
         let k = crate::mover::add_movers(&k).expect("the movers are added");
-        k.lower().expect("a computed addend stages");
+        let m = k.lower().expect("a computed addend stages");
+        // An add preserves its lanes, so the staged addend hoists: one row-0
+        // load for the whole sweep.
+        let loads = m
+            .ops
+            .iter()
+            .filter(|(role, op)| {
+                *role == Core::Math
+                    && matches!(
+                        op,
+                        MirOp::Sfpload {
+                            lreg: LReg(2),
+                            at: 0,
+                            ..
+                        }
+                    )
+            })
+            .count();
+        assert_eq!(loads, 1, "a staged addend hoists to one row-0 load");
         crate::compile::compile(&k).expect("the staged program compiles");
     }
 
