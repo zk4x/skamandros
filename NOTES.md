@@ -3486,3 +3486,134 @@ address. Push bodies are byte-identical: the flag path only adds
 the (a)-vs-(b) wall and the keep/delete. The pull emitter is kept
 regardless of that verdict until then: it is bit-exact, gated, and the
 only receiver-driven transport in the tree.
+
+## 78. Src loads join the GOT/DONE protocol in the load arm (2026-11-25, fix, host-green, CARD WALL — stopped, no card use until owner answers)
+
+**Order.** Owner-ruled general approach: no exemption carve-out — an
+Src-consumed expand (matmul operand straight out of the cb) pairs 1:1
+with loads exactly like Dst ones: the k-th-expand/k-th-push pairing
+(§69, `pair_expand_pushes`, untouched — read-only coordination, counts
+verified below) is extended, and the load arm consumes the arrival and
+counts DONE for Src too.
+
+**What changed (`src/lower.rs`, Load arm `else` branch only).** The
+Src-only path previously consumed nothing (`matmul` operand's page is
+waited/released by its own `wait`/`pop` ops). Now, when a FIFO arrival
+for the load's cb is pending, the load emits on Unpack at its own loop
+depth: the GOT wait (`L1PollNonZero` + clear, same words as the Dst
+branch) then the DONE count (`incr SITE_DONE`), then the pre-existing
+no-op tail. When no arrival is pending and the cb is expanded, it
+refuses loudly (`TT_INTERNAL_BUG`, same message as the Dst arm): the
+§71 invariant now reads "every expand pairs with one load" for both
+arms. The end-of-lowering leftover refusal (§f5fbd9930) is unchanged
+and still closes the over-delivery side.
+
+**Adjudication (parent's heads-up).** The spill-audit test
+`a_spill_whose_prologue_misses_its_page_is_refused` does NOT fail:
+with the kind-assignment hunks in the tree it pins
+`TT_ERROR_CB_BLOCK` ("no page-0 publish before the body that carries
+page 0") and `AGENT=1 cargo test --lib` is 181 passed / 0 failed
+(3 ignored), before and after this change. Neither side is wrong; no
+fix needed on either side.
+
+**Gates.**
+- `cargo test --lib`: 181 passed, 0 failed (spill pins green).
+- Compile GREEN (all past the arrival wall): the_bfp8_prefill_mcast_body_compiles, the_benchmark_program_compiles_and_fits, a_tt_metal_kernel_matmuls_one_band (reaches ttInit), a_tt_metal_mcast_kernel_matmuls_a_band (reaches launch).
+- Value: a_tt_metal_kernel_matmuls_one_band runs on card but mismatches nondeterministically (run 1: datum (6,0); run 2: (6,8) got 672.0 vs 1152.0; run 3: got 800.0 vs 1152.0). That program (`programs/tt_metal_bmm.ir`) contains NO expand op — this change cannot affect it; routed as latent band-value bug in virgin post-balance territory, not this entry's scope.
+- a_small_band_scratch still refuses `TT_ERROR_CB_UNBALANCED` (`cb 13 imbalance -4 pages monomial [] depth 8`): reproduced IDENTICALLY on a clean worktree of `fix-mcast-cb-kind-assign`, so pre-existing and not this change (kind-assignment closed the -8/depth-16 band shape, not this -4/depth-8 one). sync_cbs hunks are the kind-assignment owner's — not edited; their call whether this shape is the same class or a new one.
+
+**CARD WALL (datum, all card use stopped).**
+`a_tt_metal_mcast_kernel_matmuls_a_band` warm-up launch:
+`TT_ERROR_FIRMWARE_TIMEOUT` (61 s, `timeout 70`, `flock` card.lock,
+`TT_HARDWARE=1`, one process). No value, no wedge message beyond the
+timeout; per board protocol no further card access from this session
+until the owner answers. `TT_ERROR_GRID` lines for logical (12..15, y)
+outside the 12x10 grid print during launch but are non-fatal warnings
+(the launch proceeds past them to the timeout).
+
+**Why the ordered placement is suspect (analysis, not a second design).**
+DONE-at-load counts the page done before the Matrix Unit reads it
+(the read happens later at the `matmul`, same trip). The ring backstop
+(write-pointer destinations advance in step, `expand_to` comment
+~9589) covers depth ≥ 2, but the counted-DONE lets the leader's next
+send run ahead of the read, and the static 1:1 (leftover + missing
+refusals) does not imply dynamic 1:1 across peeled/loop bodies —
+trip-rate equality stays runtime per §69. The sibling branch's
+`ce556d629` (not in this tree) puts the wait at the FIRST MATMUL and
+rides DONE on the POP — i.e. DONE-after-consume. The timeout is the
+signal the load-arm DONE may not hold; forcing it further would be
+re-cutting their design, so this stops here.
+
+**Un-ignore status.** None: no value gate is green. All ignores stay.
+
+**Tree notes.** Two server restarts mid-session: first left
+`refs/heads/main` on a 0-byte object (recovered by the §76 sibling:
+repointed at `c4cc83334`, since advanced to `86786fae0` §77) and a
+corrupt `target/debug/libskamandros.so` (invalid ELF — deleted,
+rebuilt, valid). A sibling session builds/runs concurrently in this
+tree (their `lead`-scoping breakage appeared and was repaired
+mid-session; `src/lib.rs`, `src/zz_repro.rs`, pull hunks are theirs —
+untouched). Scratch worktree `/tmp/opencode/kindassign` (pristine
+kind-assignment verification) removed after use.
+
+**Question for the owner.** Keep load-arm DONE (and if so, what paces
+the leader's send behind the matmul read — depth bound, or an extra
+wait), or move to matmul-wait/Pop-DONE per `ce556d629`, landing that
+branch's hunks instead of these?
+
+## 78. Repeat-as-loop: 127 unrolled Repeat x32 bodies become one copy in a RISC-V loop (2026-11-25, encode-only, host-side green)
+
+**Order (parent).** Own the fused linear-attention frame (§68: frame end
+1671072 vs L1 1572864, 99208 B over; ~536 KiB prize in 127 unrolled
+Repeat x32 bodies = 92% of the 151305-word math program). Read the
+row-stepping rule off tt-metal LLK first (row baked imm10 per iteration),
+loop the Repeat x32 bodies with per-iteration row stepping, prove the
+frame fits by exact bytes. Owner approved this design including card
+value proof. Gates: lib green, ttsim compile, sim value, then card
+(flock/timeout 70/one process/stop-on-wedge; board clean post-reboot,
+verify tiny first). If the LLK rule cannot be expressed, prove why with
+the citation and stop (the "if possible" proviso).
+
+**The LLK rule, read first.** `tt-llk/.../llk_lib/debug/llk_math_hash_cb.h`
+(header + init + tile loop): a 32x32 INT32 tile walks in 32
+SFPLOAD/SFPSTORE steps with **every step's offset operand a constant 0**
+and the DEST row counter auto-advanced by the slot's `DestIncr`
+(`DEST_ROW_STRIDE` 2 per step for 32-bit DEST, the stride the standard
+INT32 SFPU ops use; `addr_mod_t::dest_t::incr` is `int16` under
+`DEST_INCR_MASK 0x3FF`, `ckernel_addrmod.h:46-57`, so 0/1/2 all encode).
+Slot choice follows the same file: ADDR_MOD_1, A2D owning 0/2/3, 7 the
+SFPU zero-invariant. So the loop form exists in tt-metal and is the
+standard one: RISC-V loop + auto-incrementing Dst counter + constant
+offset operand. The "if possible" proviso does not fire.
+
+**What changed (`src/encode.rs`, Blackhole `encode_math` only; no MirOp,
+no pass, no signature change).** A loopable `Repeat{len, count}` emits:
+program `ADDR_MOD_DST_SEC1` (`DestIncr` 2, `DestCR` 0, `FidelityClear`
+0 — the `lower.rs` SEC2 `thread_word` precedent shape, which also
+documents why slot 0 is left alone) once per program; `SETRWC` all-zero
+(the `lower.rs` "every row below is absolute" word) + `open_loop(32)` +
+one body copy + `close_loop` + `SETRWC` restore. Every SFP op keeps its
+trip-0 immediate (`reg*64+at`, identical to unrolled iteration 0) on
+slot 0 except the trip's last load/store, which names slot 1 and steps
+the counter by one SFPU row (2 Dst rows) for the next trip. The restore
+leaves the counter where the unrolled form did, so followers see no
+change. Loopable = SFP loads/stores + lane ops only, at least one
+load/store, count > 1, and no math-stream op names slot 1 (math uses
+0/2/3 per `lower.rs` audit); anything else keeps the byte-identical
+unrolled form. The Quasar arm is untouched (this frame is Blackhole).
+
+**Why this form.** The per-trip advance must total exactly 2 over N SFP
+ops with Imm10 immediates: parking the whole +2 on the last op keeps
+every immediate trip-constant, for any N, in any dtype (the advance is a
+counter integer, not a stride semantic). Alternatives closed: one slot
+with incr 2 for all ops (needs total 2, only fits N=1), reparking slot 0
+(the SEC2 comment: SFP ops carry AddrMod=0, an increment there walks a
+later op's address), a pass-level Loop rewrite (pass order/signatures
+are user-approved design; encode-internal needs no approval).
+
+**Gates (this tree).** `AGENT=1 cargo test --lib`: **188 passed, 0
+failed, 3 ignored** (186 + 2 new: `a_repeat_body_is_one_copy_in_a_loop`
+saves exactly 88 Tensix words for 9 RISC-V, `a_repeat_with_a_dst_rowed_op_stays_unrolled`
+is byte-identical to the unrolled form). Release `.so` rebuilt from this
+tree. Frame fit, ttsim compile, sim value and card proof are the zyx2
+side (the fused body lives there) and are recorded there, not here.

@@ -1852,8 +1852,98 @@ fn unpack_instruction(unit: u8, flip: bool) -> Result<Instruction, ttStatus> {
 }
 
 // ---------------------------------------------------------------------------
-// The math core (T1)
-// ---------------------------------------------------------------------------
+/// The `ADDR_MOD` slot the looped [`MirOp::Repeat`] steps its `Dst` rows
+/// through. tt-metal's own convention (read off `llk_lib/debug/
+/// llk_math_hash_cb.h`): the SFPU walks one tile in 32 `SFPLOAD`/`SFPSTORE`
+/// steps of one SFPU row each, every step's offset operand a constant 0 and
+/// the `DEST` counter auto-advanced by the slot's `DestIncr` (`DEST_ROWS` 32,
+/// `DEST_ROW_STRIDE` 2 for 32-bit `DEST`, the same stride the standard INT32
+/// SFPU ops use). The loop below is that shape: one body copy in a RISC-V
+/// loop, the last `SFPLOAD`/`SFPSTORE` of each trip advancing the counter by
+/// one SFPU row (2 `Dst` rows) while every other step names this slot's
+/// zero-increment sibling, slot 0, exactly as the unrolled form does.
+///
+/// Slot 1 is free on the math hart: this backend's math stream names slots
+/// 0, 2 and 3 only (`lower.rs`), and the packer's `PACK_ADDR_MOD_NEXT_GROUP`
+/// lives on the pack hart, whose slots are per-thread. `repeat_slot_free`
+/// proves that per program; a program that ever names slot 1 keeps the
+/// unrolled form.
+const REPEAT_STEP_SLOT: u32 = 1;
+
+/// A [`MirOp::Repeat`] becomes a RISC-V loop when its body is row-addressed
+/// SFPU traffic only (loads, stores and lane ops, which name no `Dst` row)
+/// with at least one load or store to carry the trip step, the trip count is
+/// above 1, and no op in the whole math stream names [`REPEAT_STEP_SLOT`].
+/// Anything else keeps the unrolled form. Returns the body index of the last
+/// load/store, which is the trip's stepping op.
+fn repeat_loopable(ops: &[MirOp], body: &[MirOp]) -> Option<usize> {
+    if body.len() < 2 {
+        return None;
+    }
+    for op in ops {
+        let used = match *op {
+            MirOp::Mvmul { addr_mod, .. }
+            | MirOp::Elw { addr_mod, .. }
+            | MirOp::Gapool { addr_mod, .. }
+            | MirOp::Gmpool { addr_mod, .. }
+            | MirOp::Movd2b { addr_mod, .. }
+            | MirOp::Movb2d { addr_mod, .. }
+            | MirOp::Movb2a { addr_mod, .. }
+            | MirOp::Mova2d { addr_mod, .. } => addr_mod,
+            _ => continue,
+        };
+        if used == REPEAT_STEP_SLOT {
+            return None;
+        }
+    }
+    let mut last = None;
+    for (i, op) in body.iter().enumerate() {
+        match op {
+            MirOp::Sfpload { .. } | MirOp::Sfpstore { .. } => last = Some(i),
+            MirOp::LaneConst { .. }
+            | MirOp::UnarySfp { .. }
+            | MirOp::BinarySfp { .. }
+            | MirOp::SfpMov { .. }
+            | MirOp::SfpAbs { .. }
+            | MirOp::SfpCast { .. }
+            | MirOp::SfpExexp { .. }
+            | MirOp::SfpExman { .. }
+            | MirOp::SfpIadd { .. }
+            | MirOp::SfpShft { .. }
+            | MirOp::SfpSetcc { .. }
+            | MirOp::SfpEncc { .. }
+            | MirOp::SfpArecip { .. }
+            | MirOp::SfpMul24 { .. }
+            | MirOp::SfpMad { .. }
+            | MirOp::SfpStochRnd { .. }
+            | MirOp::SfpGt { .. }
+            | MirOp::SfpLe { .. } => {}
+            _ => return None,
+        }
+    }
+    last
+}
+
+/// `SETRWC` with every counter zero, the word `lower.rs` emits wherever "the
+/// counters this thread inherits are whatever the previous op left; every
+/// row below is absolute". A looped repeat opens with it so the first trip's
+/// counter is 0, and closes with it so the loop leaves the counter where the
+/// unrolled form did (unchanged).
+fn setrwc_zero() -> Result<Instruction, ttStatus> {
+    encode::Setrwc::ZERO
+        .src_a(1)
+        .src_a_val(0)
+        .src_b(1)
+        .src_b_val(0)
+        .dst(1)
+        .dst_val(0)
+        .fidelity(1)
+        .flip_src_a(0)
+        .flip_src_b(0)
+        .dst_cr(0)
+        .encode()
+        .map_err(|_| ttStatus::TT_ERROR_ENCODE)
+}
 
 fn encode_math(
     ops: &[MirOp],
@@ -1867,6 +1957,7 @@ fn encode_math(
     alu_acc_ctrl(out, dst_is_16_bit)?;
     let mut at = 0usize;
     let mut loops = Vec::new();
+    let mut repeat_slot = false;
     while at < ops.len() {
         if encode_int(&ops[at], out, &mut loops, &COMPUTE_PAIRS, core_info)? {
             at += 1;
@@ -1878,9 +1969,72 @@ fn encode_math(
                     let _ = at;
                     ttStatus::TT_ERROR_MATH_REPEAT_BODY
                 })?;
-                for iteration in 0..u32::from(count) {
-                    for op in body {
-                        encode_math_op(op, iteration * 2, out)?;
+                // A row body run 32 times is one copy in a RISC-V loop: the
+                // trip's rows are the counter plus the trip-0 immediate, and
+                // the last load/store steps the counter by one SFPU row for
+                // the next trip. Saves ~31 body copies per repeat (the fused
+                // linear-attention frame is 92% unrolled repeat bodies).
+                if count > 1 && let Some(last) = repeat_loopable(ops, body) {
+                    if !repeat_slot {
+                        out.push(thread_entry(
+                            thread::ADDR_MOD_DST_SEC1_DestIncr,
+                            2,
+                        )?);
+                        out.push(thread_entry(thread::ADDR_MOD_DST_SEC1_DestCR, 0)?);
+                        out.push(thread_entry(
+                            thread::ADDR_MOD_DST_SEC1_FidelityClear,
+                            0,
+                        )?);
+                        repeat_slot = true;
+                    }
+                    out.push(setrwc_zero()?);
+                    open_loop(out, &mut loops, u32::from(count))?;
+                    for (i, op) in body.iter().enumerate() {
+                        match *op {
+                            MirOp::Sfpload {
+                                lreg,
+                                reg,
+                                at,
+                                dtype,
+                            } => {
+                                let slot = if i == last { REPEAT_STEP_SLOT } else { 0 };
+                                out.push(
+                                    encode::sfpload(
+                                        u32::from(lreg),
+                                        lane_format(dtype),
+                                        slot,
+                                        dst_row(reg, at, 0),
+                                    )
+                                    .map_err(|_| ttStatus::TT_ERROR_ENCODE)?,
+                                );
+                            }
+                            MirOp::Sfpstore {
+                                lreg,
+                                reg,
+                                at,
+                                dtype,
+                            } => {
+                                let slot = if i == last { REPEAT_STEP_SLOT } else { 0 };
+                                out.push(
+                                    encode::sfpstore(
+                                        u32::from(lreg),
+                                        lane_format(dtype),
+                                        slot,
+                                        dst_row(reg, at, 0),
+                                    )
+                                    .map_err(|_| ttStatus::TT_ERROR_ENCODE)?,
+                                );
+                            }
+                            op => encode_math_op(&op, 0, out)?,
+                        }
+                    }
+                    close_loop(out, &mut loops)?;
+                    out.push(setrwc_zero()?);
+                } else {
+                    for iteration in 0..u32::from(count) {
+                        for op in body {
+                            encode_math_op(op, iteration * 2, out)?;
+                        }
                     }
                 }
                 at += 1 + len as usize;
@@ -4617,6 +4771,130 @@ pub fn quasar_programs(m: &MachineKernel) -> Result<crate::module::QuasarProgram
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::mir::LReg;
+
+    /// A math stream with one `Repeat` row body (load, lane move, store) run
+    /// 32 times, and its unrolled equivalent with baked trip rows.
+    fn repeat_pair() -> (Vec<MirOp>, Vec<MirOp>) {
+        let lane = LReg(0);
+        let body = vec![
+            MirOp::Sfpload {
+                lreg: lane,
+                reg: Dst(0),
+                at: 0,
+                dtype: DType::F32,
+            },
+            MirOp::SfpMov { a: lane, d: LReg(1) },
+            MirOp::Sfpstore {
+                lreg: LReg(1),
+                reg: Dst(1),
+                at: 0,
+                dtype: DType::F32,
+            },
+        ];
+        let mut looped = vec![MirOp::Repeat {
+            len: body.len() as u16,
+            count: 32,
+        }];
+        looped.extend(body);
+        let mut unrolled = Vec::new();
+        for k in 0..32u32 {
+            unrolled.push(MirOp::Sfpload {
+                lreg: lane,
+                reg: Dst(0),
+                at: 2 * k,
+                dtype: DType::F32,
+            });
+            unrolled.push(MirOp::SfpMov { a: lane, d: LReg(1) });
+            unrolled.push(MirOp::Sfpstore {
+                lreg: LReg(1),
+                reg: Dst(1),
+                at: 2 * k,
+                dtype: DType::F32,
+            });
+        }
+        (looped, unrolled)
+    }
+
+    fn math_tensix_riscv(ops: &[MirOp]) -> (usize, usize) {
+        let mut out = Stream::default();
+        encode_math(ops, &mut out, false, 0).expect("the math program encodes");
+        let mut tensix = 0;
+        let mut riscv = 0;
+        for e in out.rendered() {
+            match e {
+                Elem::Tensix(_) => tensix += 1,
+                Elem::Riscv(_) => riscv += 1,
+            }
+        }
+        (tensix, riscv)
+    }
+
+    /// A loopable `Repeat x32` emits one body copy in a RISC-V loop, not 32
+    /// copies: 3 body words + 3 slot words + 2 `SETRWC` against 96 unrolled
+    /// SFP words, plus the 9-word loop (two 2-word `li`, `bne`, `jal`;
+    /// `addi`, `bgeu`, `jal`).
+    #[test]
+    fn a_repeat_body_is_one_copy_in_a_loop() {
+        let (r, u) = repeat_pair();
+        let (lt, lr) = math_tensix_riscv(&r);
+        let (ut, ur) = math_tensix_riscv(&u);
+        assert_eq!(ut - lt, 88, "the loop saves 88 Tensix words");
+        assert_eq!(lr - ur, 9, "the loop is 9 RISC-V words");
+    }
+
+    /// A body with a `Dst`-rowed FPU op keeps the unrolled form: the loop
+    /// stepping only covers `SFPLOAD`/`SFPSTORE` rows.
+    #[test]
+    fn a_repeat_with_a_dst_rowed_op_stays_unrolled() {
+        let (mut r, _) = repeat_pair();
+        r.insert(
+            2,
+            MirOp::Elw {
+                op: ElwOp::Add,
+                bcast: Bcast::None,
+                addr_mod: 0,
+                clear: 0,
+                accum: false,
+                reg: Dst(1),
+                at: 0,
+                src_banks: 3,
+            },
+        );
+        r[0] = MirOp::Repeat { len: 4, count: 32 };
+        let mut u2 = Vec::new();
+        for k in 0..32u32 {
+            u2.push(MirOp::Sfpload {
+                lreg: crate::mir::LReg(0),
+                reg: Dst(0),
+                at: 2 * k,
+                dtype: DType::F32,
+            });
+            u2.push(MirOp::SfpMov {
+                a: crate::mir::LReg(0),
+                d: crate::mir::LReg(1),
+            });
+            u2.push(MirOp::Elw {
+                op: ElwOp::Add,
+                bcast: Bcast::None,
+                addr_mod: 0,
+                clear: 0,
+                accum: false,
+                reg: Dst(1),
+                at: 2 * k,
+                src_banks: 3,
+            });
+            u2.push(MirOp::Sfpstore {
+                lreg: crate::mir::LReg(1),
+                reg: Dst(1),
+                at: 2 * k,
+                dtype: DType::F32,
+            });
+        }
+        let (lt, lr) = math_tensix_riscv(&r);
+        let (ut, ur) = math_tensix_riscv(&u2);
+        assert_eq!((lt, lr), (ut, ur), "the fallback is the unrolled form");
+    }
 
     /// A packer program with `packs` identical packs, each of the same 32x32
     /// `f32` tile shape with a different `Dst` row.
