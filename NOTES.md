@@ -2674,3 +2674,93 @@ not build — pre-existing red in the sibling's untracked
 unfixed, not folded into this entry. My entries above rest on
 host-side evidence (grep over the tree + the cited source lines) and
 need no build.
+
+## 68. The fused GDN body is 99 KiB over L1, and no placement rule closes it (2026-11-25, host-side probe, no fix, no card use)
+
+Task (parent): the fused linear-attention body refuses
+`TT_ERROR_L1_ARENA: cb arena ends at 1597440, past L1` (frame: 88+4 ring
+pages + ~15 scratch CBs; body in `zyx2/.../src/gdn_fused.rs`, commit
+`07194cc5` read first; `reg_sync` passes, so purely capacity). The
+fused-edge workstream closed all example-side shrink paths, so the fix
+had to be an L1 arena-packing rule or equivalent capacity relief, from
+`src/alloc.rs` and the CB/L1 planning. Outcome: **measured the frame
+byte-exactly, and no placement rule fits; stopped with the bound
+proved.** No tree change: every probe was reverted (in-crate `zz_tmp`
+frame dump, `ZZ_REPEAT_COST` encode instrumentation, the `mod zz_tmp`
+line, and the zyx2 `zz_dump_fused` text emitter). This entry + its
+commit touch NOTES.md only; the uncommitted `M src/*` + `?? src/zz_spill.rs`
+are siblings' in-flight work, left untouched.
+
+**Byte-exact frame** (text `fused_program(48)`, 42537 B, emitted
+device-free in zyx2; parsed + lowered + full pass pipeline host-side in
+this tree, `data_base` per block-sizing iteration):
+
+- L1: `L1_SIZE` 1572864, `KERNEL_CONFIG.base` 262144, `DATA.base`
+  332800, so the arena is 1240064 B before programs.
+- Programs (words): reader 16483, writer 626, unpack 22649, math
+  **151305**, pack 11134 = 202197 words = 808788 B. Block `needed` =
+  825216 (programs + `GROUPS_BYTES` 8192 + host-started args 2x4096;
+  `args_words` = 314 > 224 so no ring). `data_base` = 1087360,
+  leaving 485504 B of arena.
+- CBs (23, `plan_cbs` id order, ALIGN 64, zero padding waste): cb0 ring
+  88x4096 = 360448; cb1 v 4x4096; cb2..13 twelve 1-page scratch;
+  cb14 bf16 2048; cb15 4x4096; cb16 16x4096 = 65536; cb17/18/19
+  3x 4x4096; cb20/21/22 three 1-page = 571392 B total,
+  top 1658752. Interface tables 2x6144 (`COUNT` 192 x `STRIDE` 32;
+  deliberate, `riscv.rs`: the body needs 130, 192 leaves growth room;
+  costs 12 KiB vs tt-metal's 4), L1 sems 32. Frame end 1671072 vs L1
+  end 1572864: **over by 99208 B**. `plan_cbs` reports at the first
+  crossing (1597312), which is the detection point, not the total.
+- Machine ops total 29650. The math program is 92% Repeat unroll:
+  127 `Repeat x32` bodies, ~138496 of 151305 words (measured by
+  temporary per-arm word counts, reverted). Reader is index arithmetic
+  (2922 `IArith` + 1882 `Li` for 171 pushes).
+
+**Why no placement rule fits.** The frame's placeable slack is the
+interface tables only: firmware `install_iface`
+(`firmware/src/dispatch.rs:849`) copies exactly `words` entries
+(184 here) from the pristine copy, so right-sizing both tables to the
+actual 23 CBs (768 B each) is firmware-compatible and saves **10752**,
+leaving 88456 over. Every other arena term is exact or
+contract-fixed (ALIGN waste ~0; `packed_programs`/`GROUPS_BYTES`/
+`ARGS_BLOCK` exact; params are example-side). A placement-only fix
+would need 9.2x that slack: it does not exist.
+
+**Relief classes that would fit, all out of bounds (do not retry
+without the named decision):**
+
+- (a) Repeat-as-loop instruction-sequence change (saves ~536 KB:
+  bodies emitted once + looped instead of x32). The row is an imm10
+  baked per iteration (`dst_row(reg, at, row_delta)`,
+  `encode_math_op`'s `Sfpstore`/`Sfpload` arms; `SFPLOAD` def
+  `tt-isa/.../blackhole.rs:1224`, `AddrMod` 3 bits, increment
+  semantics not established here). Instruction-sequence selection is
+  user-approved design (§42 precedent), and stage 4 (bf16 pack) values
+  need card proof, which this workstream is forbidden. STOPPED for
+  the user's word.
+- (b) Example-side body shrink: closed by the fused-edge enumeration
+  (`07194cc5`), which also records the new bind (arena, not seams).
+- (c) CB liveness overlay by program-order disjointness: UNSOUND
+  under concurrent roles (a producer races ahead while another role
+  still drains); sound only with model-backed happens-before, i.e. a
+  new design. Not attempted.
+- Also rejected: table right-sizing alone (measured 10752 of 99208,
+  insufficient, unlanded — a change with no fit datum stays out);
+  encoder peephole / licm-extension hunt (est. tens of KB at most,
+  still short, and stage-4 values unprovable host-side). No arena
+  rule was implemented; nothing was re-run to confirm.
+
+**Exact decision needed (owner's).** EITHER approve a Repeat-loop
+instruction-sequence design — the row-stepping rule read off tt-metal
+LLK first (not inferred from the ISA tables), with card value proof —
+OR rule the block as two launches (the split halves exist, compile,
+and are the standing fallback). Boundary that reopens this path: a
+body or rule cutting ~99 KB from block+frame (~12% of programs or
+~17% of CB data); anything smaller still refuses.
+
+**Gates.** `AGENT=1 cargo test --lib` was red on arrival from
+siblings' in-flight probes (`zz_hook` errors, then a missing-file
+`zz_spill` line) and while this probe ran; all of that is theirs,
+untouched. This entry rests on host-side measurement only (parse +
+lower + passes + encode, no device, no ttsim: nothing here needed a
+launch).
