@@ -3107,3 +3107,53 @@ ownership), the `Op` set (`ExpandPull`), the pass lists and the
 `status.rs` reasons were left alone per the sequencing order; the
 tinycbs reason-class question above is the one item that needs the
 owner once the in-flight work lands.
+
+## 73. COPY_CB_PAGE narrowed to the shared fifo (2026-11-25, check fix, host-side + sim)
+
+**Datum (merge gate).** §70's check as landed refused any outbound
+cb→param mover copy with a non-constant cb page on a non-block cb —
+including safe green corpus programs. Stale-binary e2e log
+(`/tmp/opencode/e2e_main.log`): `a_five_deep_copy_runs_on_the_simulator`,
+`a_three_deep_copy_runs_on_the_simulator`,
+`i32_divide_and_remainder_are_exact_at_band_values` and
+`the_band_prologue_covers_every_item_once` all fail at `compile:`
+with `left: 203` (`TT_ERROR_COPY_CB_PAGE`).
+
+**Diagnosis.** All four victims read their cb in exactly one segment:
+the deep copies' single in-loop writer copy (`copy %out[%o] = %bi[%o]`,
+one static reader, fifo lockstep per trip — the front always is the
+just-pushed page), the band body's 8 reader pushes + 8 writer pops per
+trip with no compute load of the same cb. The §70 wedge instead reads
+its ring in two segments (44 compute loads + 36 writer spill copies),
+unordered across cores with no Pack→Writer seam edge. One segment =
+program-ordered pops, front == intended page; two = the race. The
+landed predicate (dynamic page alone) was over-broad.
+
+**Narrowing (this commit, `lower.rs` only).** `cb_read_segments`
+walks the segmented program (reader text, `EndReader`, compute text,
+`EndCompute`, writer text) and returns the bitmask of segments holding
+a cb read (load out of it, copy out of it, collective over it; writes
+are the ordered handoff and do not compete). The refusal now fires
+only when the mask has more than one bit set — single-reader shapes
+compile as before, the shared-fifo shape still refuses. Comment and
+message updated to say so; no MirOp / pass-order / signature change.
+
+**Gates (this tree).** The two named victims green on the sim
+(`TT_METAL_SIMULATOR=vendor/libttsim_bh.so`, release e2e):
+`a_five_deep_copy_runs_on_the_simulator` ok,
+`i32_divide_and_remainder_are_exact_at_band_values` ok. Original §70
+regression tests green. Full `AGENT=1 cargo test --lib`: **174
+passed, 0 failed, 3 ignored**. Fresh full e2e on sim: 117 passed, 14
+failed, 28 ignored — **zero `COPY_CB_PAGE` occurrences in the log**;
+the 14 carry other codes (7× `TT_INTERNAL_BUG` expand-arrival, 4×
+`TT_ERROR_CB_UNBALANCED`, 2× sim value, 1× bring_up), all in
+siblings' in-flight hunks or sim-only behavior, none from this
+check (a refusal this check never emits cannot fail a test). The
+reconstructed 38 KB run-4 spill still refuses
+`TT_ERROR_COPY_CB_PAGE` (re-verified post-narrowing, then the probe
+removed).
+
+**Boundary.** Writer copies must name a constant cb page only when the
+cb is read in more than one segment. Single-segment dynamic pages
+stay legal; the fifo-coincidence proof for them is the program's own
+ordering, which the suite's value gates cover.

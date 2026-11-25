@@ -7921,6 +7921,29 @@ fn const_residue(k: &Kernel, value: OpId, modulus: i32) -> Option<i32> {
 }
 
 #[allow(clippy::too_many_arguments)]
+/// The segments that read a cb, as a bitmask (bit 0 reader, 1 compute, 2
+/// writer): the segmented program the movers emit is reader text, then
+/// `EndReader`, compute text, `EndCompute`, writer text. A read is a load
+/// out of the cb, a copy out of it, or a collective over it; writes
+/// (stores, pushes, fills, copies into it) are the ordered handoff itself
+/// and do not compete for the front page.
+fn cb_read_segments(k: &Kernel, cb: OpId) -> u32 {
+    let mut segment = 0u32;
+    let mut mask = 0u32;
+    for (_, op) in k.ops() {
+        match *op {
+            Op::EndReader => segment = 1,
+            Op::EndCompute => segment = 2,
+            Op::Load { buffer, .. } if buffer == cb => mask |= 1 << segment,
+            Op::Copy { src, .. } if src == cb => mask |= 1 << segment,
+            Op::Expand { src, .. } if src == cb => mask |= 1 << segment,
+            Op::Roll { src, .. } if src == cb => mask |= 1 << segment,
+            _ => {}
+        }
+    }
+    mask
+}
+
 fn copy_to(
     k: &Kernel,
     types: &Types,
@@ -8058,19 +8081,27 @@ fn copy_to(
     // per iteration), the cb keeps one page per publish, and the pointer
     // already places it -- adding the index there would count the page twice.
     //
-    // That last sentence is true only on the reader side. A writer copy
-    // drains the page the fifo read pointer names, so a dynamic src page on
-    // a non-block cb is silently dropped here and the DMA reads the fifo
-    // front whatever the index names (the fused split's run-4 spill passed
-    // every check in that shape and hung the writer). A block cb's dynamic
-    // index is placed by `cb_page_reg` below instead, so only the non-block
-    // writer shape refuses.
+    // That last sentence is true only when one segment reads the cb. A
+    // writer copy drains the page the fifo read pointer names, so a dynamic
+    // src page on a non-block cb is silently dropped here and the DMA reads
+    // the fifo front whatever the index names. When the writer segment is
+    // the cb's only reader the front is the intended page: each pop takes
+    // what the single producer just published, in program order (the deep
+    // mover copies, the band div/mod body). When another segment reads the
+    // same cb — the compute segment's loads beside the writer's spill
+    // copies in the fused split's run-4 shape — the pops interleave across
+    // cores with no cross-segment ordering (no Pack→Writer seam edge;
+    // pacing is per-stream), so the front is whichever consumer lost the
+    // race: wrong values even when it completes, and the wedge the split
+    // hung on. A block cb's dynamic index is placed by `cb_page_reg` below
+    // instead, so only the shared-fifo non-block writer shape refuses.
     if !inbound
         && k.const_i32(page_offset).is_none()
         && !matches!(*k.at(buffer), Op::Cb { block: Some(_), .. })
+        && cb_read_segments(k, buffer).count_ones() > 1
     {
         eprintln!(
-            "libskamandros: {}: copy of {src} -> {dst}: the cb page {page_offset:?} is not a constant, and the writer drains the fifo front",
+            "libskamandros: {}: copy of {src} -> {dst}: the cb page {page_offset:?} is not a constant, and the cb is read in more than one segment, so the writer drains whichever page the fifo front holds",
             ttStatus::TT_ERROR_COPY_CB_PAGE
         );
         return Err(ttStatus::TT_ERROR_COPY_CB_PAGE);
