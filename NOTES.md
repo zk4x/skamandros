@@ -2002,3 +2002,32 @@ for none. The widened carrier did not cause this. Standing explanation
 remains the undiagnosed expand-path race (async greens vs depth-1
 1184-vs-21.6 divergence, `703cbfb9`): chunks=1 on the same binary is
 exact, so it is split-specific, not backend-global.
+
+## 59. Residency does not cover the ring's `per > 1` case (2026-11-25, read off the code, no code change)
+
+**Question (zyx2 order).** Whether the landed residency planner
+(`src/residency.rs`, §53) already covers ring residency across
+`per = 2` site trips (the rolling-1024 warm-launch hang's prime
+suspect), and if not whether to extend it or fix it example-side.
+
+**Answer: not covered, by construction.** `plan` qualifies a buffer
+only with exactly one store and 2+ loads where every access names a
+`const_i32` offset of the same slot and shape in the same loop-trip
+generation (bounds compared by id, movers rebuild per segment), with no
+copies/fills touching it. The rolling ring's steady-state slot
+expressions (`((%ke + D - 1) mod D) * R`, `(%ke mod D) * R + %kj`) are
+dynamic, so `const_i32` fails on every steady access and the cb is left
+untouched; the prologue stores (generation `[%s]`) and the steady
+traffic (`[%s, %ke]`, `[%s, %ke, %kj]`) never share one generation
+either. No `sync_cbs` file touched, no test added: nothing about the
+pass is wrong, it is simply not this shape.
+
+**Resolution (example-side, zyx2's commit).** zyx2's
+`gemm4_band_rolling_split_program` bands 64 groups per launch
+(`grid 12,6`, `per <= 1` everywhere), so each launch owns its ring for
+the whole launch: 1024 tiles green (**0 of 1048576 differ** vs `gemm4`,
+halves 102.238/103.114 ms), 544 whole-launch control green
+(**0 of 557056**, 55.413 ms), fresh `.so` from `e6f827a1` (sha256
+`8388ee01...`). The compiler-side drain (`Pop 8` after the entry loop
+per trip, §52's owed fix) is unneeded and not implemented. `.so`
+rebuilt from this tree before those runs; lib untouched by this entry.
