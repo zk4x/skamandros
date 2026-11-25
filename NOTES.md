@@ -2396,3 +2396,79 @@ sync-CB rule). So no card run was possible, and none was spent: the halves
 stop before any launch, on silicon as on sim. The 206/224-word halves from
 the zyx2 arg-strip fix are dispatchable by width, but width was never their
 blocker now — the multi-write rule is.
+
+## 63. The 356 MB striped refusal is host-side bookkeeping, not KMD and not board leftover (2026-11-25, read-only + builds, no card use)
+
+**Correction to the established framing.** Both refusal lines are produced
+in-process, from empty per-process books. Neither comes from KMD, and the
+byte-exact repeat across host reboots, power drain and board resets is
+determinism (same upload order from a fresh process, failing at the same
+tensor), not init-determined firmware state:
+
+- `ttMemAlloc: allocating 356515848 bytes in 4096-byte pages` is
+  `src/abi.rs:290` (`fail_reason` prefix on the `runtime::alloc` error).
+- `[tenstorrent] allocate FAILED 356515848 -> free 424688816 B` is
+  **zyx-side**, `zyx2 zyx/src/backend/mod.rs:950` (`Pool::allocate`), where
+  `free` is `TTMemoryPool::free_bytes` (`zyx2 zyx/src/backend/tenstorrent.rs:355`).
+  That pool starts every process at `DRAM_BYTES = 7 * 0xFF00_0000 =
+  29,947,330,560` (`tenstorrent.rs:42-44`: p100a fuses one channel, mask
+  `0xf7`, 7 survivors — the card's "28 GB"). KMD 2.11.0 was checked and
+  exonerated: `grep -i allocate FAILED` finds nothing in
+  `/usr/src/tenstorrent-2.11.0/*.c/*.h`, and `strings` on the loaded module
+  (`/lib/modules/6.8.0-151-generic/updates/dkms/tenstorrent.ko.zst`,
+  `modinfo` reports 2.11.0, matching `src/kmd.rs:12`) shows no such string —
+  only `FW log: buffer allocation failed` and `Failed to allocate mmap_vma
+  on fork()`. The `[tenstorrent]` tag is zyx's pool name for `Pool::TT`,
+  not a kernel printk prefix.
+- So `free 424688816 B` means this process had already booked
+  29,947,330,560 − 424,688,816 = **29,522,641,744 bytes (27.496 GiB)**
+  through zyx's pool before the failing tensor — i.e. the current upload
+  itself (post-repack checkpoint is 25.97 GB, `zyx2 NOTES §23`), not
+  "leftover from earlier sessions". A fresh process on a freshly reset card
+  fails identically because the sequence is identical.
+
+**What the 356,515,848-byte request needs vs what is offered.**
+zyx's TT backend always passes `page = 4096`
+(`tenstorrent.rs:391-394`), so `Device::alloc_interleaved`
+(`src/device.rs:2092-2135`) computes pages = ceil(356515848 / 4096) =
+**87040**, per_channel = ceil(87040 / 7) * 4096 = 12435 * 4096 =
+**50,933,760 bytes a channel** — exactly the figure in zyx2's
+`TT_ERROR_DRAM_FULL` line. Each of the 7 channels must hold 50,933,760
+more bytes above its cursor (`dram_used`, starting per process at
+`DRAM_FIRST = 0x10_0080`, `src/device.rs:1301-1302`), and the first
+channel in logical iteration order whose `used + per_channel >
+CHANNEL_BYTES (0xFF00_0000 = 4,278,190,080)` refuses the whole tensor
+(`src/device.rs:2119-2122`). No channel is freed, ever.
+
+**The channel-0 naming is iteration order, not hardware skew.**
+`Dram::channels()` yields logical `0..count` (`tt-isa
+src/arch/blackhole/dram.rs:104-107`), and `alloc_interleaved` checks them
+in that order. Every striped alloc advances **all** cursors equally
+(`src/device.rs:2126-2128`), so with equal cursors the first channel in
+order always fails first. The one real skew source is the flat path:
+`src/program_cache.rs:316` parks each module's DRAM program record with
+`alloc_dram` (least-used single channel, `src/device.rs:2046-2074`), but
+those are small against 50.9 MB. The dominant inflator is stripe
+rounding on small tensors: a 1-page alloc books 4096 bytes on **each** of
+the 7 channels (28,672 total) while zyx's pool debits only 4096 — with
+~499 tensors the per-channel cursors run ahead of the zyx-side average
+(29.52 GB / 7 ≈ 4.218 GB/channel), leaving under 50.9 MB of headroom on
+every channel at once. That is why the zyx-side guard (`len >
+free_bytes`, `tenstorrent.rs:376`) passes — 356.5 MB < 424.7 MB in flat
+accounting — while the per-channel check refuses.
+
+**Last green `--device-step` and what changed since.** zyx2 NOTES records
+the steady **1810.145 ms, 1374 launches** BEFORE on the split library with
+`skamandros c02a17a7f` (and 1.981 s / 1718 launches on an older tree).
+Since `c02a17a7f` this repo landed, all compiler/firmware-side: the
+residency merges, the L1-word carrier, the cheaper-gather read plan, the
+one-root-message launch refactor, the CB table 64 → 192 entries
+(`0f5d40a72`), and panic-24's deletion (`0d1c5693f`, HEAD `f82d8003c`).
+Driver/firmware outside the repo is unchanged as far as read-only probes
+reach: KMD is still 2.11.0 (`modinfo`, `src/kmd.rs` pins the same ABI);
+`fw_bundle 19.13.1.0` is the reported value (not re-verified — `tt-smi -s`
+touches the card and the board is reserved). The capacity-relevant change
+is model-side, not driver-side: the repack dequantized the dense formats
+and the embedding plane (checkpoint 17.18 → 25.97 GB), so the upload that
+used to fit no longer does. Post-reset, if `DRAM_FULL` reproduces on a
+clean board it is this footprint, not leftover.
