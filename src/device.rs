@@ -312,6 +312,16 @@ const L1_BARRIER_RESET: u32 = 0xBB;
 /// answer. A flush is one or two round trips.
 const L1_BARRIER_POLLS: u32 = 1000;
 
+/// Pages of a `pages`-page striped tensor that land on the channel at
+/// `position` of `count` channels: every channel takes `pages / count`, and
+/// the first `pages % count` take one more. [`Device::alloc_interleaved`]
+/// books exactly this per channel, and `dram_write_interleaved`'s
+/// `base[bank] + (index / channels) * page` addressing lands exactly these
+/// pages there, so the booking and the bytes agree page for page.
+fn striped_share(pages: usize, count: usize, position: usize) -> usize {
+    pages / count + usize::from(position < pages % count)
+}
+
 /// First DRAM byte this driver hands out.
 /// tt-metal reserves the bottom of every channel for the DRAM barrier (one
 /// alignment word at offset 0), the profiler block (empty in a build without
@@ -2086,6 +2096,17 @@ impl Device {
     /// channel's cursor, so a striped tensor is spread over every bank the chip
     /// has.
     ///
+    /// Each channel books exactly the pages that land on it
+    /// (`striped_share`): `pages / channels`, plus one more for the first
+    /// `pages % channels` channels in iteration order. Booking the same
+    /// `ceil(pages / channels)` on every channel over-books every tensor
+    /// whose page count is not a multiple of the channel count — up to
+    /// `(channels - 1) * page` phantom bytes a tensor, always against the
+    /// low channels first — while the flat debit on the caller's side counts
+    /// each page once. Over hundreds of small tensors the cursors run ahead
+    /// of the accounted bytes and a tensor that fits the flat pool is
+    /// refused by the first channel's cursor (`TT_ERROR_DRAM_FULL`).
+    ///
     /// The handle is a tag and an index: no DRAM address has bit 63 set, so a
     /// handle can be told from one, and [`Device::dram_write`] and the launch
     /// read the layout back from it.
@@ -2105,26 +2126,27 @@ impl Device {
         let pages = bytes.div_ceil(page);
         let channels = dram.channels();
         let count = channels.len();
-        let per_channel = pages.div_ceil(count) * page;
         let mut base = Vec::with_capacity(count);
-        for index in &channels {
+        for (position, index) in channels.iter().enumerate() {
+            let need = striped_share(pages, count, position) * page;
             let used = self.dram_used[usize::from(*index)].next_multiple_of(64);
             let end = used
-                .checked_add(per_channel as u64)
+                .checked_add(need as u64)
                 .ok_or_else(|| {
                     let status = ttStatus::TT_ERROR_DRAM_ADDRESS_OVERFLOW;
-                    eprintln!("libskamandros: {status}: channel {index} has {used} bytes handed out, and {per_channel} more overflow the address space");
+                    eprintln!("libskamandros: {status}: channel {index} has {used} bytes handed out, and {need} more overflow the address space");
                     status
                 })?;
             if end > channel_bytes {
                 let status = ttStatus::TT_ERROR_DRAM_FULL;
-                eprintln!("libskamandros: {status}: a striped allocation of {bytes} bytes in {page} byte pages needs {per_channel} bytes a channel, and channel {index} would end at {end}, past the {channel_bytes} bytes it holds");
+                eprintln!("libskamandros: {status}: a striped allocation of {bytes} bytes in {page} byte pages needs {need} bytes on channel {index} (position {position} of {count}), and channel {index} would end at {end}, past the {channel_bytes} bytes it holds");
                 return Err(status);
             }
             base.push(used);
         }
-        for (index, at) in channels.iter().zip(&base) {
-            self.dram_used[usize::from(*index)] = at + per_channel as u64;
+        for ((position, index), at) in channels.iter().enumerate().zip(&base) {
+            let need = striped_share(pages, count, position) * page;
+            self.dram_used[usize::from(*index)] = at + need as u64;
         }
         let index = self.interleaved.len() as u64;
         self.interleaved.push(Interleaved {
@@ -4746,6 +4768,29 @@ mod tests {
         // The dispatchable bound itself is unchanged: at the bound the ring
         // path applies.
         let _ = program_block_bytes(&[10], RING_MAX_ARGS_WORDS, 8).expect("at-bound args fit");
+    }
+
+    /// A striped allocation books only the pages each channel holds: channel
+    /// `p` of `n` holds `pages / n`, plus one more for the first
+    /// `pages % n`. Booking `ceil(pages / n)` on every channel over-books
+    /// every tensor whose page count is not a multiple of the channel count
+    /// (a 1-page tensor booked 4096 bytes on each of the 7 channels, 28672
+    /// total, while the uploader debits 4096 once), and over ~500 tensors
+    /// the cursors run ~10 MB ahead of the accounted bytes until a tensor
+    /// that fits the flat pool is refused by channel 0's cursor (§63).
+    #[test]
+    fn a_striped_allocation_books_only_the_pages_each_channel_holds() {
+        // One page lands on channel 0 alone: 1 page booked, not 7.
+        let shares: Vec<usize> = (0..7).map(|p| striped_share(1, 7, p)).collect();
+        assert_eq!(shares, vec![1, 0, 0, 0, 0, 0, 0]);
+        // The §63 head chunk: 356,515,848 bytes in 4096-byte pages = 87040
+        // pages over 7 channels: 12435, 12435, then 12434 five times.
+        let shares: Vec<usize> = (0..7).map(|p| striped_share(87040, 7, p)).collect();
+        assert_eq!(shares, vec![12435, 12435, 12434, 12434, 12434, 12434, 12434]);
+        assert_eq!(shares.iter().sum::<usize>(), 87040);
+        // An exact multiple splits evenly with no waste anywhere.
+        let shares: Vec<usize> = (0..7).map(|p| striped_share(14, 7, p)).collect();
+        assert_eq!(shares, vec![2, 2, 2, 2, 2, 2, 2]);
     }
 
     #[test]

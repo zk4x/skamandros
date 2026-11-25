@@ -2472,3 +2472,57 @@ is model-side, not driver-side: the repack dequantized the dense formats
 and the embedding plane (checkpoint 17.18 → 25.97 GB), so the upload that
 used to fit no longer does. Post-reset, if `DRAM_FULL` reproduces on a
 clean board it is this footprint, not leftover.
+
+## 64. Striped booking is exact per channel now — and channel 0 is invariant under it (2026-11-25, fix + boundary, host-only)
+
+**Change (this commit).** `Device::alloc_interleaved` (`src/device.rs`) books
+each channel exactly the pages that land on it — `striped_share(pages,
+count, position) = pages / count + (position < pages % count)` — instead of
+`ceil(pages / count)` on every channel. The old form over-booked every
+tensor whose page count is not a multiple of 7 by `(7 - rem) * page`
+(6 pages = 24,576 B for a 1-page tensor: 28,672 booked while the uploader
+debits 4,096), always against channels `rem..6`, while the zyx-side flat
+debit counts each page once. `dram_write_interleaved`'s
+`base[bank] + (index / channels) * page` addressing already lands exactly
+these pages per channel, so booking and bytes now agree page for page.
+Pinned by
+`device::tests::a_striped_allocation_books_only_the_pages_each_channel_holds`
+(1-page shares `[1,0,0,0,0,0,0]`; the §63 head chunk's 87,040 pages split
+`[12435,12435,12434,12434,12434,12434,12434]` summing to 87,040; exact
+multiples split evenly).
+
+**Failing-tensor arithmetic (exact, host-side).** 356,515,848 B in 4,096 B
+pages = 87,040 pages over 7 channels. Before: 7 × 50,933,760 =
+356,536,320 booked (20,480 over the request). After: 356,515,840 total —
+50,933,760 on channels 0–1, 50,929,664 on channels 2–6. Per-tensor phantom
+waste removed is bounded by 6 × 4,096 = 24,576 B; over ~499 tensors that is
+at most ~12.3 MB device-wide, concentrated on channels 1–6.
+
+**Boundary (the datum that stops this lever).** Channel 0's cursor is
+byte-identical before and after: it always held `ceil` (`floor + (rem > 0)`
+= `ceil`), and the savings land on channels `rem..6`. Proven by replaying a
+499-tensor synthetic upload through both formulas: channel-0 totals equal
+exactly. Cursors are order-independent sums (nothing is freed during load),
+so upload order cannot move channel 0 either, and a flat (non-striped)
+placement of the 356 MB chunk needs 356 MB on one channel where ~61 MB is
+free on average. The §63 refusal fails on channel 0, so this fix — correct
+bookkeeping, strict improvement, necessary — is NOT sufficient for it. What
+moves channel 0 is total resident bytes only: flat margin at the failure is
+29,947,330,560 − 29,522,641,744 − 356,515,848 = 68,172,968 B, while average
+channel headroom is 60,669,831 B against the 50,933,760 B the chunk needs
+on channel 0 — i.e. the upload fits only if channel 0 sits within ~9.7 MB
+of the mean, and any further uploads past the failing tensor (the `token_
+embd` planes sort last, ~5.09 GB for 248,320 × 5,120 f32) exceed the pool
+no matter the booking. The lever that fits the pool is residency, not
+accounting: the embedding planes are read one row per step (`embedding()`
+narrows one token's rows), so host-resident planes + per-step row upload
+cuts ~5 GB and leaves ~5 GB of margin; that placement call is the parent's,
+not this entry's. The `release`-during-load lever is dead by construction
+(`release` parks chunks on the free set without crediting `free_bytes`;
+only `dispose` credits, and load frees nothing).
+
+**Gates (host-only, no card — board still wedged).** `cargo build` clean
+(only pre-existing warnings); `AGENT=1 cargo test --lib`: 163 passed
+(+ the new test; the +3 over §62's 159 are other agents' tests on this
+HEAD), 0 failed, 3 ignored. No sim run: the shapes here are allocator
+arithmetic, proven by the unit test, not launches.
