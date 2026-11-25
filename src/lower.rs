@@ -620,12 +620,13 @@ fn prepare(k: &Kernel, data_base: u32) -> Result<(Plan, MachineKernel, Alloc), t
         let cb = m.cbs.push(CbInfo::unplaced(dtype, [32, 32], 1));
         plan.staged_scalar.insert(*id, cb);
     }
-    // One site per `expand`, in program order: the words its leaders and
-    // receivers share. Nothing is detected — a copy the program wrote local
-    // stays local, and only an `expand` fans out (AGENTS.md, "One lowering per
-    // op").
+    // One site per `expand` (and per `expand_pull`, which keeps the
+    // arrival-flag multicast and the credit protocol): the words its
+    // leaders and receivers share. Nothing is detected — a copy the
+    // program wrote local stays local, and only an `expand` fans out
+    // (AGENTS.md, "One lowering per op").
     for (at, op) in k.ops() {
-        if matches!(op, Op::Expand { .. }) {
+        if matches!(op, Op::Expand { .. } | Op::ExpandPull { .. }) {
             plan.expand.insert(at, plan.expand.len());
         }
     }
@@ -1345,6 +1346,14 @@ fn lower_with(k: &Kernel, data_base: u32, target: Target) -> Result<MachineKerne
                     &mut expand_arrival,
                 )?;
                 continue;
+            }
+            Op::ExpandPull { src, .. } => {
+                // The pull emitter is not written yet: the page moves by
+                // receiver-side reads, which has no lowering. Loud, so a
+                // body using the new spelling fails at compile, never
+                // silently as a push.
+                let _ = src;
+                todo!("lower: expand_pull has no pull emitter yet");
             }
             Op::Roll { src, by, .. } => {
                 eprintln!("libskamandros: {}: roll {src} by {by:?} has no mover lowering", ttStatus::TT_TODO_COLLECTIVE);
@@ -7492,7 +7501,7 @@ fn strip_run(k: &Kernel, cb: OpId, pages: u32, banks: u32) -> Option<Strip> {
             Op::Store { buffer, .. } | Op::FillCb { cb: buffer, .. } if buffer == cb => {
                 return None;
             }
-            Op::Expand { src: buffer, .. } if buffer == cb => return None,
+            Op::Expand { src: buffer, .. } | Op::ExpandPull { src: buffer, .. } if buffer == cb => return None,
             // The consumers must name constant pages inside the block; a
             // loop-value page cannot be rewritten to the channel-major slot.
             Op::Load { buffer, offset, .. } | Op::Store { buffer, offset, .. } if buffer == cb => {
@@ -8710,7 +8719,7 @@ fn pair_expand_pushes(
                     pushes.entry(*c).or_default().push(id);
                 }
             }
-            Op::Expand { src, .. } => {
+            Op::Expand { src, .. } | Op::ExpandPull { src, .. } => {
                 if let (Some(c), Some(site)) = (cb_of.get(&src), site_of.get(&id)) {
                     expands.entry(*c).or_default().push((id, *site));
                 }

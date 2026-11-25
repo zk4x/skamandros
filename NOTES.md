@@ -2914,3 +2914,103 @@ a constant cb page (or a block cb's dynamic one, placed by
 cb, the generalization is `index * page_bytes + RD_PTR` in `copy_to`
 — which needs the fifo-coincidence proof or its own ordering, i.e. a
 design ruling, not an example-side spelling.
+
+## 71. K-split load side: a load with no expand arrival is refused at lowering (2026-11-25, check + test, host-side only)
+
+§69 repaired the Push-hook half (k-th pairing, PACKED posts cover every
+site, card-proven 0/163840). This entry closes the load-arm half with the
+complementary check, as ordered: post-repair the push hook never touches
+`expand_arrival`, so an empty FIFO at a Dst-load of an expanded cb means
+the program pairs wrong — load before its expand, or more loads than
+expands — and the old code's silent skip (no GOT wait, no DONE count)
+would hang the next trip's DONE wait. `lower.rs` now refuses it
+(`TT_INTERNAL_BUG`, naming the load, the cb and the loop depth) instead
+of emitting the unsynced ops. The per-site consumption ≤ arrival count
+holds structurally (a consumption moves an appended entry); `loops.len()`
+is the trip index and the leftover check covers expands > loads, so the
+two together are the full static pairing. Deliberately NOT covered: a
+second Dst-load re-reading an already-consumed arrival is refused too —
+reuse the loaded SSA value instead (the pairing contract is 1:1); and an
+expand with no paired push stays allowed (§69: its PACKED wait's fate is
+runtime coordinates, not a static count).
+
+**Measured (this tree).** New test
+`optimize::tests::a_load_without_an_expand_arrival_is_refused`: the c2
+fixture minus its first expand (8 loads / 7 expands) lowers to `Err` with
+the new message; every pre-lower pass accepts it, so the refusal is the
+new check, and the intact fixture still lowers (the §69 sibling test
+pins the Pack side). `AGENT=1 cargo test --lib`: **171 passed, 0
+failed, 3 ignored**. No card: the property is static emission counts.
+
+## 70. Residency variants ordered: baseline green, pull spelling landed (2026-11-25, host-only)
+
+**Order (owner).** Build BOTH residency variants, measure, keep the
+faster, delete the loser: (a) cross-launch persistent L1 region +
+generation/tag protocol; (b) receiver-pull inter-tile read spelling
+(consumer-pullable `Expand` analog; owner authorized the MirOp-set
+change by ordering it built). Gates per variant: bit-exact behind
+existing gates where applicable, `AGENT=1 cargo test --lib` green,
+ttsim compile of a representative body, byte/cycle accounting, card
+wall under the standard protocol (tiny gate first). One step of
+generalization at the end: no two paths. No card this turn: nothing to
+measure yet.
+
+**Baseline.** `AGENT=1 cargo test --lib`: green, **173 passed, 0
+failed, 3 ignored** (28.33 s; the §69 entry's 171 + the 2 new below).
+The two `alloc::tests::probe_*` failures seen mid-turn are load flake,
+not signal: each passes in isolation and the full suite passes on
+rerun; they are the sibling's temporary audit probes, untouched. Tree
+claim this turn: `src/ir.rs`, `src/mover.rs`, `src/lower.rs`,
+`src/sync_cbs.rs` (committed regions only). Untouched: the sibling's
+uncommitted `src/ir_tests.rs`, `src/status.rs`, `src/alloc.rs` (audit
+probes + `TT_ERROR_COPY_CB_PAGE`).
+
+**Design from the code (read, not yet built).** Variant (b) is a
+receiver-side reshape of `expand_to` (`lower.rs:8964-9704`): the
+receiver already computes the leader's endpoint HI from the coordinate
+table (the credit path, `:9565-9635`), its own cb WR_PTR names the
+leader's page address by program uniformity (the push path relies on
+exactly this, `:9453-9457`), and issue/count/drain/poll/branch all
+exist as `MirOp`s (`emit_request`'s tail). So the pull — leaders
+multicast the 4-byte arrival flag only, receivers NoC-read the page
+from leader L1 into their own cb page, credit protocol unchanged —
+needs **no new `MirOp`**: the authorized set change proved unnecessary,
+and the smaller surface is taken (recorded here so it is not
+re-litigated). A pull keeps its own site (flag + credit words) and the
+same hand-off counting, which is why the spelling mirrors `Expand`
+everywhere. Variant (a) hooks after `reside` in `compile()`
+(`:43-48`): reserve top-of-`DATA` in `alloc`, tag word per resident
+page + generation in launch args, `IfNonZero` skip around the DRAM
+copy on hit. Runtime fact found for (a): programs live in DRAM and the
+host never rewrites program words (`runtime.rs:1250-1253`), so L1 DATA
+outside programs/args/sems/tables physically persists across launches
+— the region can survive; what must be verified when (a) is built is
+that no per-launch staging touches the reserved words.
+
+**This step: the (b) spelling.** New `Op::ExpandPull { src, pages,
+span, from }` (`ir.rs:605`), parse (`expand_pull ... from ...`) +
+print round-trip, verify pick rules shared with `Expand`, param/operand
+walks, mover segment copy + value cloning, `sync_cbs` counting
+(publish write, reservation, pairing — a pull is the same page flow
+with different transport), site assignment in `lower.rs`, PACKED-hook
+pairing. The lowering emitter is `todo!()` (at the `Roll` arm): loud,
+so a body using the spelling fails at compile, never silently as a
+push. No existing body can name the op, so every prior text is
+byte-identical by construction. New tests (`ir::expand_pull_tests` in
+`ir.rs`, NOT in the sibling's `ir_tests.rs`): round-trip + pick
+refusal, 2 passed.
+
+**Next.** The pull emitter (`emit_pull_request` modeled on
+`emit_request`'s tail with caller-supplied remote target words), then
+ttsim pull-vs-push bit-exact on a synthetic expand body, then card
+push-vs-pull wall on a working expand body (tiny gate first, standard
+protocol). Then variant (a). Then keep the faster, delete the loser.
+
+**Correction (same turn).** The first commit of this entry swept a
+sibling's already-staged `src/optimize.rs` (+38) into this entry's
+commit. Repaired by resetting the commit and re-committing only
+`NOTES.md` + the four files of this slice (`ir.rs`, `mover.rs`,
+`lower.rs`, `sync_cbs.rs` — the last staged hunk-selectively so the
+sibling's new unstaged `SKAM_CB_DUMP` lines stayed in their worktree).
+No sibling content was lost or altered; attribution is as the tree
+shows it.

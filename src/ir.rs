@@ -593,6 +593,21 @@ pub enum Op {
         span: Span,
         from: Span,
     },
+    /// `expand_pull`: the receiver-pull analog of `expand`. Same shape —
+    /// the same buffer, page count, span and leader pick — but the page
+    /// moves by the receivers reading it out of the leaders' L1 instead of
+    /// the leaders multicasting it into the receivers'. The leaders still
+    /// multicast the 4-byte arrival flag, and the credit protocol is
+    /// unchanged: only the page-sized multicast becomes receiver-side
+    /// unicast reads. Spelling only in this slice: the lowering refuses it
+    /// loudly until the pull emitter lands, so no existing body changes
+    /// text.
+    ExpandPull {
+        src: OpId,
+        pages: OpId,
+        span: Span,
+        from: Span,
+    },
     /// `roll %a [span] by [dx, dy]`: the page each core in `span` holds moves
     /// to `core + (dx, dy)`. One unicast per cell.
     ///
@@ -801,6 +816,12 @@ impl Op {
                 pages,
                 span,
                 from,
+            }
+            | Op::ExpandPull {
+                src,
+                pages,
+                span,
+                from,
             } => {
                 let s = span_operands(span);
                 let f = span_operands(from);
@@ -904,7 +925,7 @@ impl Op {
             } => ParamsMut::Four([dst, src, dst_offset, src_offset].into_iter()),
             // A collective's span coordinates are names, not operands: the reuse
             // pass renames buffers, and nothing here may be rebound.
-            Op::Expand { .. } | Op::Roll { .. } => ParamsMut::Empty,
+            Op::Expand { .. } | Op::ExpandPull { .. } | Op::Roll { .. } => ParamsMut::Empty,
             Op::Load {
                 buffer,
                 offset,
@@ -1164,7 +1185,7 @@ pub fn renumber(op: &mut Op, map: &BTreeMap<OpId, OpId>) -> Result<(), ttStatus>
     // program has to rebind them or the copy names the old program's values.
     match op {
         Op::Copy { span, .. } => renumber_span(span, map)?,
-        Op::Expand { span, from, .. } => {
+        Op::Expand { span, from, .. } | Op::ExpandPull { span, from, .. } => {
             renumber_span(span, map)?;
             renumber_span(from, map)?;
         }
@@ -1445,6 +1466,7 @@ impl Kernel {
                 Grid { .. } => (ValueKind::Shape, INDEX, RegShape::Scalar),
                 Copy { .. }
                 | Expand { .. }
+                | ExpandPull { .. }
                 | Roll { .. }
                 | EndLoop
                 | EndReader
@@ -2155,6 +2177,12 @@ impl Kernel {
                     pages,
                     span,
                     from,
+                }
+                | Op::ExpandPull {
+                    src,
+                    pages,
+                    span,
+                    from,
                 } => {
                     // The count is a plain scalar, like a `copy`'s cb side: a
                     // count of pages, not a buffer.
@@ -2232,6 +2260,7 @@ impl Kernel {
                     *op,
                     Op::Copy { .. }
                         | Op::Expand { .. }
+                        | Op::ExpandPull { .. }
                         | Op::Roll { .. }
                         | Op::Store { .. }
                         | Op::FillCb { .. }
@@ -2539,6 +2568,27 @@ impl Parser {
                         });
                         continue;
                     }
+                    "expand_pull" => {
+                        t.word();
+                        let src = self.value(&mut t)?;
+                        // Same brackets as `expand`: a pull is the same
+                        // fan-out with the page moved by the receivers.
+                        let pages = t.bracket(self)?;
+                        let span = t.span(self)?;
+                        if t.word() != Some("from") {
+                            eprintln!("libskamandros: expand_pull {src} lacks `from`");
+                            return Err(ttStatus::TT_ERROR_PARSE);
+                        }
+                        let from = t.span(self)?;
+                        t.end()?;
+                        self.push(Op::ExpandPull {
+                            src,
+                            pages,
+                            span,
+                            from,
+                        });
+                        continue;
+                    }
                     "roll" => {
                         t.word();
                         let src = self.value(&mut t)?;
@@ -2767,6 +2817,7 @@ impl Parser {
             | EndCompute
             | Copy { .. }
             | Expand { .. }
+            | ExpandPull { .. }
             | Roll { .. }
             | Wait { .. }
             | Reserve { .. }
@@ -3220,6 +3271,19 @@ impl Printer<'_, '_> {
             } => writeln!(
                 self.f,
                 "expand {} [{}] {} from {}",
+                self.name(src),
+                self.name(pages),
+                self.span(span),
+                self.span(from)
+            ),
+            Op::ExpandPull {
+                src,
+                pages,
+                span,
+                from,
+            } => writeln!(
+                self.f,
+                "expand_pull {} [{}] {} from {}",
                 self.name(src),
                 self.name(pages),
                 self.span(span),
@@ -3688,5 +3752,51 @@ impl<'a> Tokens<'a> {
             eprintln!("libskamandros: trailing input {:?}", self.rest());
             Err(ttStatus::TT_ERROR_TRAILING_INPUT)
         }
+    }
+}
+
+#[cfg(test)]
+mod expand_pull_tests {
+    use super::*;
+
+    /// The pull spelling parses and prints exactly like the push one, with
+    /// its own keyword.
+    const PROGRAM: &str = "\
+%a = buffer bf16 32,32
+%five = const i32 5
+%seven = const i32 7
+%six = const i32 6
+%one = const i32 1
+%gx = const i32 8
+%gy = const i32 8
+expand_pull %a [%one] [%five..%seven, ..] from [%six, ..]
+grid %gx,%gy
+";
+
+    #[test]
+    fn expand_pull_round_trips() {
+        let k = Kernel::parse(PROGRAM).expect("the pull spelling parses");
+        assert_eq!(k.to_string(), PROGRAM, "the text form round-trips");
+        let mut pulls = 0;
+        for (_, op) in k.ops() {
+            if matches!(*op, Op::ExpandPull { .. }) {
+                pulls += 1;
+            }
+        }
+        assert_eq!(pulls, 1, "one pull op in the program");
+    }
+
+    /// The pick rules are the fan-out's rules: a pull names the same
+    /// leaders a push would.
+    #[test]
+    fn expand_pull_refuses_a_pick_that_fans_nothing() {
+        let program = |body: &str| {
+            format!("%a = buffer bf16 32,32\n{body}\ngrid 8,8\n")
+        };
+        assert_eq!(
+            Kernel::parse(&program("expand_pull %a [1] [5..7, ..] from [.., ..]")).err(),
+            Some(ttStatus::TT_ERROR_EXPAND_PICK),
+            "a pick that is `..` everywhere fans nothing"
+        );
     }
 }

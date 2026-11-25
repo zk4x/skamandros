@@ -296,6 +296,8 @@ impl Mover<'_> {
                 // A collective is a reader-segment move: it publishes a page
                 // the segment filled, or hands one on. It is copied into the
                 // segment with the loops it lives under, exactly as a copy is.
+                // A pull moves its page by the receivers' reads, but its
+                // place in the segment is the same.
                 Op::Expand {
                     src,
                     pages,
@@ -305,6 +307,23 @@ impl Mover<'_> {
                     self.copies.push(Copy {
                         path: self.loops.clone(),
                         op: Op::Expand {
+                            src,
+                            pages,
+                            span,
+                            from,
+                        },
+                        reader: true,
+                    });
+                }
+                Op::ExpandPull {
+                    src,
+                    pages,
+                    span,
+                    from,
+                } => {
+                    self.copies.push(Copy {
+                        path: self.loops.clone(),
+                        op: Op::ExpandPull {
                             src,
                             pages,
                             span,
@@ -574,18 +593,32 @@ impl Mover<'_> {
                     pages,
                     span,
                     from,
+                }
+                | Op::ExpandPull {
+                    src,
+                    pages,
+                    span,
+                    from,
                 } => {
                     self.new_cb(src)?;
                     let src = self.clone_value(into, src)?;
                     let pages = self.clone_value(into, pages)?;
                     let span = self.clone_span(into, span)?;
                     let from = self.clone_span(into, from)?;
-                    into.push(Op::Expand {
-                        src,
-                        pages,
-                        span,
-                        from,
-                    });
+                    match &copy.op {
+                        Op::Expand { .. } => into.push(Op::Expand {
+                            src,
+                            pages,
+                            span,
+                            from,
+                        }),
+                        _ => into.push(Op::ExpandPull {
+                            src,
+                            pages,
+                            span,
+                            from,
+                        }),
+                    };
                     continue;
                 }
                 Op::Roll { src, span, by } => {

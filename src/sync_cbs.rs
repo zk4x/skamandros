@@ -268,7 +268,7 @@ impl Kernel {
                 // the fan-out is the write on the receiver as much as on the
                 // sender. Its page joins the block for the same reason a copy's
                 // does.
-                Op::Expand { src, pages, .. } if p.cbs.contains(&src) => {
+                Op::Expand { src, pages, .. } | Op::ExpandPull { src, pages, .. } if p.cbs.contains(&src) => {
                     p.producer_depths.entry(src).or_default().insert(loops.len());
                     *p.writes.entry(src).or_default() += 1;
                     // The fan-out publishes the whole reservation, so the block it
@@ -846,7 +846,7 @@ impl Kernel {
             if *wcb != cb {
                 continue;
             }
-            if matches!(*self.at(*at), Op::Expand { .. }) {
+            if matches!(*self.at(*at), Op::Expand { .. } | Op::ExpandPull { .. }) {
                 // The fan-out publishes, not the ring: the old rules own it.
                 return Ok(None);
             }
@@ -1215,14 +1215,14 @@ impl Kernel {
                             if let Some(page) = page {
                                 extent = extent.max(page.saturating_add(moved));
                             }
-                            if matches!(*self.at(id), Op::Expand { .. }) {
+                            if matches!(*self.at(id), Op::Expand { .. } | Op::ExpandPull { .. }) {
                                 break (id, next + 1);
                             }
                             // A copy that reaches the block's last page still
                             // leaves the publish to the `expand` that follows it.
                             let followed = list.get(next + 1).copied();
                             let followed_by_expand = followed.is_some_and(|f| {
-                                matches!(*self.at(f), Op::Expand { src, .. } if src == cb)
+                                matches!(*self.at(f), Op::Expand { src, .. } | Op::ExpandPull { src, .. } if src == cb)
                             });
                             if extent >= pages && !followed_by_expand {
                                 break (id, next + 1);
@@ -1399,7 +1399,7 @@ impl Kernel {
         for (cb, list) in &p.runs {
             let n = p.block[cb];
             for run in list {
-                if run.first == run.publish && matches!(*self.at(run.publish), Op::Expand { .. }) {
+                if run.first == run.publish && matches!(*self.at(run.publish), Op::Expand { .. } | Op::ExpandPull { .. }) {
                     // A publish with nothing before it reserves nothing.
                     continue;
                 }
@@ -1781,7 +1781,7 @@ impl Kernel {
             // what its access moves, and an expand reserves and pushes nothing.
             // The write publishes the pages its access moves, exactly as the read
             // that consumes it counts them.
-            if matches!(*op, Op::Expand { .. }) {
+            if matches!(*op, Op::Expand { .. } | Op::ExpandPull { .. }) {
                 continue;
             }
             let n = access_pages(self, *at)?;
@@ -1922,7 +1922,7 @@ impl Kernel {
             let mut reserves: Vec<(usize, usize)> = Vec::new();
             if let Some(rs) = p.runs.get(&cb) {
                 for r in rs {
-                    if r.first == r.publish && matches!(*self.at(r.publish), Op::Expand { .. }) {
+                    if r.first == r.publish && matches!(*self.at(r.publish), Op::Expand { .. } | Op::ExpandPull { .. }) {
                         continue;
                     }
                     let anchor = r.first_stack.get(r.level.len()).copied().unwrap_or(r.first);
@@ -2431,7 +2431,7 @@ fn check_cbs_balanced(k: &Kernel, rings: &BTreeMap<OpId, Ring>) -> Result<(), tt
                             Op::Copy { dst, src, .. } if dst == cb || src == cb => {
                                 eprintln!("sync_cbs:   access {op:?} {id}");
                             }
-                            Op::Expand { src, .. } if src == cb => {
+                            Op::Expand { src, .. } | Op::ExpandPull { src, .. } if src == cb => {
                                 eprintln!("sync_cbs:   access {op:?} {id}");
                             }
                             Op::Cb { .. } if id == cb => {
@@ -2637,7 +2637,7 @@ fn write_cb(op: &Op, cbs: &BTreeSet<OpId>) -> Option<OpId> {
         Op::Store { buffer, .. } if cbs.contains(&buffer) => Some(buffer),
         Op::FillCb { cb, .. } if cbs.contains(&cb) => Some(cb),
         Op::Copy { dst, .. } if cbs.contains(&dst) => Some(dst),
-        Op::Expand { src, .. } if cbs.contains(&src) => Some(src),
+        Op::Expand { src, .. } | Op::ExpandPull { src, .. } if cbs.contains(&src) => Some(src),
         _ => None,
     }
 }
