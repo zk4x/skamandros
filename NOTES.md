@@ -3728,3 +3728,43 @@ const's 670 measured here (27 bytes): the transient tree likely also
 carried extra `SCALE_LOOP` lines, reverted with `ir.rs` — unrecoverable
 now, and immaterial since the current text parses. The `bf16_rms_norm`
 red is the standing pre-existing failure, owned elsewhere.
+
+## 78. Repeat-as-loop, corrected in place: INCRWC per-trip stepping, not slot programming (2026-11-25)
+
+**Correction to the §78 entry above (same turn, before any card run).**
+The slot-stepping mechanism that entry landed (last-SFP-op on a
+programmed `ADDR_MOD_DST_SEC1`, first version of this commit) is
+withdrawn and replaced before any gate ran on it. Reason, read off the
+tree: the died session's own `repeat-loop` branch (`246b510bf`, on this
+task, "prior session died with the server") already implements the same
+loop with a strictly simpler step — one runtime `INCRWC D+2` per trip,
+no `ADDR_MOD` programming, no slot audit — citing `TTI_INCRWC(CR_D)`
+between face MOP runs (`llk_math_eltwise_binary.h:149-152,297`) and the
+ttsim counter model (`dst_rwc + dest_reg_addr`, verified in
+`ttsim/src/tensix.cpp:1997` + `TENSIX_EXECUTE_INCRWC`, which wraps mod
+`DST_ROWS`). The slot form's extra state (a programmed slot persisting
+past the loop, the whole-stream slot-1 audit, Blackhole-only) buys
+nothing over it, and ttsim's modeling of a programmed `DestIncr` is
+unverified while `INCRWC` is explicitly modeled. Adopting the simpler
+form is not retrying a rejection: the branch was never recorded, never
+gated, never rejected — it is in-flight work on this same task, and this
+entry converges it.
+
+**What landed instead (`src/encode.rs`, Blackhole + Quasar, no MirOp, no
+pass, no signature change).** Every `Repeat` arm emits: `Setrwc` all-zero
++ `open_loop(count)` + the body once at its base rows (row delta 0) +
+`Incrwc D+2` + `close_loop` + `Setrwc` restore. A non-row body (anything
+but `Sfpload`/`Sfpstore`/lane ops) is refused loudly with
+`TT_ERROR_MATH_REPEAT_BODY` — both producers (`alloc::parse_sweeps`,
+`optimize::triple`) mint SFP+lane bodies only, so no producer-conforming
+body can hit it, and a silent unroll fallback would hide a straggler
+from the frame byte count below. The Quasar arm is the same contract
+through `quasar_math_op` (section base untouched: the counter, not the
+base, steps).
+
+**Gates (this tree).** `AGENT=1 cargo test --lib`: **189 passed, 0
+failed, 3 ignored** (187 + 2 new: `a_repeat_body_is_one_copy_in_a_loop`
+saves exactly 90 Tensix words for 9 RISC-V, `a_repeat_with_a_dst_rowed_op_is_refused`
+pins the loud refusal). Release `.so` rebuilt from this tree. Frame
+fit, ttsim compile, sim value and card proof are the zyx2 side (the
+fused body lives there) and are recorded there, not here.
