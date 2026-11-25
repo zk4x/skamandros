@@ -4468,3 +4468,93 @@ sibling work (lower.rs: expand/writer-drain rework; NOTES.md: staged
 §94); my hunks are the ones this entry names. Temporary sim probes
 (`zz_fp8_stage_probe`, `zz_control_probe`, `zz_*` fixtures) were
 removed after their numbers landed here.
+
+## 96. tt-metal lock/CB reference + seam-stack audit (2026-11-25, read-only; no code touched)
+
+**Order** (subagent, parent session): read tt-metal's CB/semaphore
+discipline from source, write it as a dated reference, then audit our
+seam stack against it (stricter / looser / different per item). No
+implementation; this entry is the deliverable.
+
+**Path note.** The ordered path `tt-metal/tt_metal/hw/inc/dataflow_api.h`
+does not exist verbatim; the file lives at
+`tt_metal/hw/inc/api/dataflow/dataflow_api.h`. Nothing is missing —
+all cites below are from the tree that exists. Our ordered
+`lower.rs`/`sync_cbs.rs` likewise live in skamandros, not zyx2:
+`skamandros/src/sync_cbs.rs` (Push/Pop placement),
+`skamandros/src/lower.rs` (core assignment + lock lowering),
+`skamandros/src/optimize.rs::reg_sync`,
+`skamandros/src/pacing.rs::check`,
+`skamandros/src/lock_dst.rs::lock_dst`.
+
+**tt-metal guarantees (reference).**
+
+1. `cb_reserve_back(cb, n)` polls `fifo_num_pages - (received-acked) >= n`
+   and advances nothing (`dataflow_api.h:406-428`). `cb_push_back`
+   advances `fifo_wr_ptr` and `received` (`:207-224`). `cb_wait_front`
+   polls `received-acked >= n` (`:479-493`); repeated waits without an
+   intervening pop must use **cumulative** totals (`:458-461`).
+   `cb_pop_front` advances `fifo_rd_ptr` and `acked` (`:260-276`).
+2. Only legal wrap: `ptr == fifo_limit` → `ptr -= fifo_size`; anything
+   else trips the assert (`:219-223`, `:271-275`). Totals pushed/popped
+   per full cycle must equal `fifo_num_pages`; individual amounts need
+   not divide it (`:190-197`, `:242-249`).
+3. `get_write_ptr` is valid only between reserve and push; `get_read_ptr`
+   only between wait and pop (`:324-329`, `:346-350`).
+4. Compute-side equivalents are LLK: reserve→`llk_wait_for_free_tiles`,
+   push→`llk_push_tiles`, wait→`llk_wait_tiles`, pop→`llk_pop_tiles`;
+   UNPACK waits/pops, PACK pushes (`circular_buffer.h:31-69`).
+5. DM semaphores: `noc_semaphore_wait` blocks on `==`,
+   `noc_semaphore_wait_min` on `>=`, `set` is a plain store
+   (`dataflow_api.h:2113-2184`). New `Semaphore` class:
+   Value 0..15, starts 0, must be left 0; `up/down` ordered after the
+   thread's engine work (publish-after-data / release-after-read);
+   waits order *subsequent engine instructions*, not RISC loads —
+   a RISC-side read must gate on `value()`
+   (`semaphore.h:80-185`; `semaphore_compute_impl.h:16-47`).
+   Canonical ring: `wait_not_full(); <write slot>; up(1)` /
+   `wait_min(1); <read slot>; down(1)` — the wait BEFORE the slot
+   access protects the data, the counter update AFTER keeps the count
+   (`semaphore_compute_impl.h:36-41`).
+6. Lock-vs-CB order, `eltwise_copy_metal2.cpp:31-47`: `tile_regs_acquire`;
+   `wait_front` + `reserve_back`; engine work; `commit`; `wait`;
+   `pack_tile`; `pop_front` + `push_back`; `release`. Locks wrap the
+   section; CB waits precede engine work, pops/pushes follow it.
+
+**Audit (ours vs above).**
+
+- `sync_cbs` placement (`sync_cbs.rs:804-805, 813-814, 823, 842`):
+  Reserve before the write, Push after the last write; Wait before the
+  read, Pop after the last read (or the enclosing loop's end). Same
+  order as (6). **Merely different**: Pop hoisting to a loop end
+  batches where tt-metal's kernels pop per iteration, but (2) permits
+  any split whose totals equal the ring size — needs no further
+  reason than the totals rule.
+- `lower` core assignment (`lower.rs:1262-1280, 1308-1327`): Wait/Pop
+  → Unpack (Writer in the writer segment), Reserve/Push → Reader
+  (Pack in compute). Matches (4) and one-producer/one-consumer.
+  **Same (safe).**
+- Lock lowering (`lower.rs:1230-1252`): MathLock→`SemWaitFree`,
+  MathUnlock→`SemPost`, PackLock→`SemWaitNoGet`, PackUnlock→`SemGet`.
+  Matches acquire/commit/wait/release order of (6); `SemWaitFree` is
+  the `wait_not_full(1)` back-pressure of (5). **Same (safe).**
+- `lock_dst` (`lock_dst.rs:65-117`): lazy cone, MathLock before the
+  first write, PackUnlock after the last, loop-boundary close only when
+  the packer holds Dst — the `long_matmul` acquire-outside/commit-after
+  shape. **Same (safe).**
+- `reg_sync` (`optimize.rs:216`): per-Dst-section seams, one semaphore
+  per ordered edge against a 7-semaphore budget. tt-metal compute uses
+  one hardware semaphore (`UNPACK_OPERAND_SYNC`); our roles are
+  separate cores/programs, so the multi-semaphore census is structural,
+  not a relaxation. **Merely different (needs the reason, recorded
+  here).**
+- `pacing::check` (`pacing.rs:644-660` + `check_niu_barriers`): static
+  deadlock refusal over the roles' waits. tt-metal has only runtime
+  watcher asserts for the same shapes. **Stricter (safe).**
+- Open, not a verdict: the cumulative-wait rule of (1) constrains
+  repeated `CbWait`s without an intervening `CbPop`; the placement
+  code emits one Wait per read site and no such repetition was observed,
+  but no probe asserts the shape. Owner to confirm or add the probe;
+  not worked around here.
+
+No code changed in this task; no gates run (reference-only).
