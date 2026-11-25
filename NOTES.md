@@ -3157,3 +3157,69 @@ removed).
 cb is read in more than one segment. Single-segment dynamic pages
 stay legal; the fifo-coincidence proof for them is the program's own
 ordering, which the suite's value gates cover.
+
+## 74. Wrap-take inward repair: a take outside its posts' loop is re-emitted inside it (2026-11-25, fix, card-green)
+
+**Datum (zyx2 KERNELS.md, commit ec44f35c).** The blocked prefill body
+(`gemm4_prefill_blocked`, n_sub 2/1) fills once per site-block (phase 1,
+`%k` loop in `%s`) and consumes 32x (phase 2, `%m` loop in `%s`). The
+shared `Dst` section's Wrap take hoists `%k` -> `%s` (160 > 32, stops at
+1 <= 32) against the spill post in `%m` (32x), and `reg_sync` refused:
+`a Wrap take runs 1 time(s) ... and its post runs 32 time(s)`
+(`Pack -> Math`). Owner-picked option B: re-emit the take inside the post
+loop, once per trip, instead of refusing.
+
+**Change (`src/optimize.rs`, two hunks, seam-placement code untouched).**
+(1) The loop-body construction records every compute role's own `Loop`
+marker per loop ordinal (`markers`), alongside `levels` — additive, no
+behavior change. (2) In the Wrap arm, after the outward hoist, when the
+take still runs fewer times than its post: the deepest body holding the
+post but not the take is the post's own loop, and the take moves to the
+consumer's own marker for that body plus one — the first position in the
+consumer's stream that runs once per trip, before the trip's first write.
+With the one hand-off credit the edge starts with, the k-th take consumes
+the (k-1)-th post, so each trip's first write waits for the previous
+trip's last drain. A take with no such body, or with no marker of its own,
+keeps the old refusal with both counts and nests. The take sits at the
+head by construction (a take precedes the consumer's next access); the
+tail would trail the writes it paces. Same-trip cycle is impossible by the
+one-behind consumption, and `pacing::check` (in the same pipeline) would
+refuse a deadlock rather than hang silicon.
+
+**Soundness caveat, retired by silicon.** The edge's own hazard is the
+phase-1 `%k` scratch overwrite vs the phase-2 `%m` spill drain of the same
+slot (`Dst(4)`: Math `Sfpstore` at machine 1288 vs Pack `PackRows` at
+2214); the re-emitted take paces the refill-vs-drain (zeroing vs spill)
+trip by trip, while the `%k` overwrite precedes the `%m` takes of its own
+trip. The Dst locks evidently cover the rest: both ffn_gate shapes are
+bit-exact on the card (below), so the race does not manifest — but a
+future body with the same lever and different lock coverage re-opens it.
+
+**Gates (in parent order).** Transcribed the ec44f35c builder verbatim
+into a temporary harness; the pre-fix refusal reproduced datum-for-datum
+(take 1 at 460, post 32 at 2215, read 2214, write 1288, both n_sub), which
+proves byte-identity (3023/2176-byte texts). Post-fix, harness removed:
+- `AGENT=1 cargo test --lib`: 172 passed, 0 failed, 3 ignored (drift
+  from 173 is siblings' in-flight test add/remove, not this change: this
+  diff adds no test and only turns a refusal into a compile).
+- ttsim compile: `blocked n_sub 2/1: compiles` (stale `prefill_proj`
+  binary + rebuilt `.so`, `TT_METAL_SIMULATOR` current Nov-21 build; the
+  l1-partials deadlock, n_sub-4 arena and chunked deadlock are the
+  standing refusals, unchanged).
+- card bit-exact gate `the_blocked_prefill_is_the_per_token_launches`
+  (small shape): 0 of 32768 differ.
+- card ffn_gate wall (temp `zz_blocked_wall` test, removed; `flock`,
+  `timeout 70`, `TT_HARDWARE=1`, one shape a run, board clean, exit 0
+  throughout): n_sub=2: **25.992 ms, 7.023 TFLOP/s, 0 of 17825792
+  differ, max |err| 0e0**; n_sub=1: **36.361 ms, 5.020 TFLOP/s, 0 of
+  17825792 differ**. 182.5 GFLOP per projection. For KERNELS.md: the 1.9-2.1
+  ms prediction is superseded — the measured walls are 26.0 / 36.4 ms.
+- Full `cargo test` (integration/e2e) not run: the order's gates are the
+  lib gate plus the device gates above.
+
+**Boundary.** The inward move fires only when a strictly deeper body
+holds the post but not the take; equal counts (the token-inner shape,
+take 8 = post 8) never touch it. The repair shares the file with the
+pacing agent's Math sem1<->Pack sem6 seam-cycle work; hunks are disjoint
+(markers + Wrap-count block here, seam placement there) — verified in the
+diff before committing.

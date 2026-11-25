@@ -342,6 +342,10 @@ pub fn reg_sync(m: &mut MachineKernel) -> Result<(), ttStatus> {
     // role's RISC-V count computation between the markers, so the three markers
     // of one loop are not adjacent in the list.)
     let mut levels: Vec<(usize, usize)> = Vec::new();
+    // Every compute role's own `Loop` marker per loop ordinal: the inward
+    // Wrap repair re-emits a take just inside the consumer's marker, so it
+    // needs the consumer's position, not the level's minimum over roles.
+    let mut markers: Vec<[Option<usize>; 3]> = Vec::new();
     let mut stacks: Vec<Vec<usize>> = vec![Vec::new(); 3];
     let mut opened = [0usize; 3];
     for (at, (role, op)) in ops.iter().enumerate() {
@@ -355,9 +359,11 @@ pub fn reg_sync(m: &mut MachineKernel) -> Result<(), ttStatus> {
                 stacks[r].push(ordinal);
                 if ordinal == levels.len() {
                     levels.push((at, 0));
+                    markers.push([None; 3]);
                 } else {
                     levels[ordinal].0 = levels[ordinal].0.min(at);
                 }
+                markers[ordinal][r] = Some(at);
             }
             MirOp::EndLoop => {
                 let Some(ordinal) = stacks[r].pop() else {
@@ -513,8 +519,20 @@ pub fn reg_sync(m: &mut MachineKernel) -> Result<(), ttStatus> {
             // page kept its take once per K trip against one post per token,
             // and moving it to the phase boundary made the counts 1 and 1.
             // Hoisting can only move a take out of a body, never into one, so
-            // a take that still runs fewer times than its post has no repair:
-            // refuse it with both counts and both nests, never with a shape.
+            // a take that still runs fewer times than its post has no outward
+            // repair. It has an inward one: the deepest body holding the post
+            // but not the take is the post's own loop, and the consumer's own
+            // `Loop` marker for that body plus one is the first position in
+            // the consumer's stream that runs once per trip. Re-emitting the
+            // take there pairs the counts trip by trip: with the one hand-off
+            // credit the edge starts with, the k-th take consumes the (k-1)-th
+            // post, so each trip's first write waits for the previous trip's
+            // last drain -- the packed-section hand-off, one trip at a time.
+            // The take sits before the trip's first write, never after it: a
+            // take is a wait before the consumer's next access, and at the
+            // tail it would trail the writes it paces. A take with no such
+            // body, or with no marker of its own (no `Dst` access lands
+            // there), keeps the refusal below, with both counts and nests.
             let post = post_at(r.at + 1);
             let mut take = take_at(w.at);
             loop {
@@ -530,6 +548,19 @@ pub fn reg_sync(m: &mut MachineKernel) -> Result<(), ttStatus> {
                     break;
                 };
                 take = *start;
+            }
+            if executions(&ops, take, w.role) < executions(&ops, post, r.role) {
+                let target = levels
+                    .iter()
+                    .enumerate()
+                    .filter(|(_, (start, end))| *start < post && post <= *end)
+                    .filter(|(_, (start, end))| !(*start < take && take <= *end))
+                    .max_by_key(|(_, (start, _))| *start);
+                if let Some((o, _)) = target {
+                    if let Some(marker) = compute_slot(w.role).and_then(|s| markers[o][s]) {
+                        take = take_at(marker + 1);
+                    }
+                }
             }
             let take_count = executions(&ops, take, w.role);
             let post_count = executions(&ops, post, r.role);
