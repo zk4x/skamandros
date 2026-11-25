@@ -2112,3 +2112,91 @@ risk was taken: every unhandled shape keeps its loud refusal.
 **Commit.** This entry with `src/lower.rs` + `src/encode.rs` (staged hunks
 only; the tree carries concurrent uncommitted work in the same files that
 is left untouched).
+
+## 61. Wedge-signature audit: what is already a compile-time refusal (2026-11-25)
+
+**Order.** Every hardware wedge class in the record, checked against main
+(`f853a9fd9`): for each, either the refusal that already exists plus the
+test that pins it, or precisely why it cannot be known statically and the
+runtime guard that catches it earliest. One new pinning test added (below);
+no codegen changed — the staged hunk is the test only, the worktree carries
+other agents' uncommitted work in the same file.
+
+- **CB imbalance hangs (§1, §49).** Refused: `check_cbs_balanced`
+  (`src/sync_cbs.rs:2384`) with `TT_ERROR_CB_UNBALANCED`, product-of-trip-
+  counts keying, symbolic remainder. Pinned by `a_cb_moved_by_two_different_
+  bounds_is_refused`, `a_leftover_deeper_than_the_cb_is_refused`,
+  `a_fill_deeper_than_its_cb_is_refused`, `trip_counts_balance_by_product_
+  not_scope`. The §1 blind spot (staging CBs the lowering minted where no
+  check counted them) was closed the other way: since §29/`cb_operands`
+  and §35, a `Dst`-born value consumed by an FPU op travels through an
+  explicit `Cb` op the balance counts, never through `stage`'s
+  synthesised pack — the seven straight-line e2e failures it fixed are
+  the datum.
+- **CB depth vs fill (block wider than the ring).** Refused at the
+  earliest point: the access check (`src/ir.rs:1780,1890`) refuses any
+  load/store naming more pages than the cb holds with
+  `TT_ERROR_ACCESS_SHAPE`, before any hand-off is placed. **New pinning
+  test this entry:** `sync_cbs::tests::a_block_wider_than_its_cb_is_
+  refused_at_parse` (8-page block over a 1-page cb). Fills that fit page-
+  by-page but exceed depth are refused by the balance (`a_fill_deeper_
+  than_its_cb_is_refused`); overlapping ring wraps by `TT_ERROR_CB_BLOCK`
+  (`a_ring_wrap_on_the_live_entry_is_refused`,
+  `a_ring_wrap_one_ahead_is_refused`).
+- **Take-before-post / unconsumed takes.** Refused twice: `reg_sync`'s
+  count-mismatch refusal on Wrap takes vs posts (§50, the silu/residual
+  datum) and `verify`'s `l1_sem_init` length-and-`<= 1` check
+  (`src/optimize.rs:1119`); `pacing::check` is the final proof on the
+  streams the launch runs. Unconsumed expand arrivals are refused in the
+  lowering (`src/lower.rs:3833`, "never consumed by a load").
+- **Register clobber across roles (loop counters, `a7`, stage pools).**
+  Structural, not a checked property: `lower.rs:64-153` documents the
+  disjoint pools (compute `a7/a1` + callee-saved from level 3,
+  `MOVER_POOL`, `SCRATCH`, `STAGE_POOL` in `A2` + `T`-regs no encoder
+  scratch clobbers) and `encode.rs:keep_callee` saves/restores every pool
+  reg a program touches. No static overlap check exists — a pool
+  exhaustion is loud (`Pool::take` panics) but a *wrong-pool* pick would
+  be silent. That check (assert every emitted temp belongs to the role's
+  pool at encode time) is owed and is the cheapest unbuilt one; no wedge
+  in the record traces to it, so it was not built here.
+- **Arg-word budget overruns (the 368 > 224 split halves).** Not a
+  refusal by design: `device::RING_MAX_ARGS_WORDS = 224`
+  (`src/device.rs:4780`) routes a wider module (stitch, 458 words) onto
+  the host-started path instead of the ring; `RING_SLOT_BYTES` is fixed
+  at the widest block both `compile` and the launch use (§39), so the
+  stride cannot disagree. Cannot be a compile error — the module launches
+  correctly, just not via dispatch. Earliest guard: the `dispatchable`
+  flag (`src/runtime.rs:1429`, `src/device.rs:4892`) plus the L1-arena
+  sizing of the host path.
+- **Grid-stride mismatches.** Refused: `tile_at` outside 14×10 and bad
+  extents are `TT_ERROR_GRID`/`TT_ERROR_GRID_AXIS`/`TT_ERROR_GRID_COORD`
+  (`src/compile.rs:404`, `src/ir.rs:1613,3015`); the ring stride is one
+  device expression, never per-module (§39). Pinned by the existing grid
+  tests (`ir_tests`, `tile_at` oracles).
+- **Dispatch failures (refused reads, `0x61e6`-class).** The stride fix
+  (§39) removed the mechanism; a module that still cannot install is
+  refused host-side before any tile runs. No static form: install-time
+  state (which ring the device holds) is not in the program.
+- **firmware-timeout / tile (1,2) no-ack.** A symptom, not a class: every
+  entry above refuses before it. What remains is the watchdog itself —
+  `TT_ERROR_FIRMWARE_TIMEOUT` → `TT_ERROR_DEVICE_WEDGED` (201), and a
+  wedged tile refuses further launches (`tests/e2e.rs` wedged-refusal
+  gate) until the user resets. Cannot be compile-time: the compiler
+  proves the program, the watchdog proves the silicon ran it.
+- **ENODEV on open.** Host-side: no program is involved, so there is
+  nothing to refuse at compile. Earliest guard is `kmd` open failing as
+  `TT_ERROR_DEVICE`, and §16's rule (an unopenable device is a failure,
+  never a skip, under `TT_HARDWARE=1`).
+- **B-panic codes.** The firmware's codes are 1 `EXPLICIT`, 2
+  `ARITHMETIC`, 3 `GATHERING_STILL_ON` (`tt-isa/.../mailbox.rs:511`);
+  there is no code 24 in the record or the firmware — B-side assertions
+  are runtime by nature, and each one's compile-time analog is the
+  specific check named above. If a "code 24" datum exists elsewhere, it
+  needs its site before a refusal can be written for it.
+
+**Gates.** `AGENT=1 cargo test --lib` on HEAD + this hunk alone
+(scratch worktree, others' uncommitted work excluded): **158 passed,
+0 failed, 3 ignored** (157 at `f853a9fd9` + the new pin). No card run: every shape here either
+compiles (nothing to confirm on silicon) or refuses at compile (nothing
+to launch); per the card rule no silicon was spent on a compile-only
+proof.

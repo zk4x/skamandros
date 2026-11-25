@@ -3064,6 +3064,40 @@ copy 32,32 %out [7] = %bo [7]
     assert_eq!(balance(text), Ok(()), "an 8-page block access on both sides");
 }
 
+    /// A block wider than the cb's depth never reaches the hand-offs: the
+    /// access check refuses it at parse time (`TT_ERROR_ACCESS_SHAPE`), so
+    /// the reserve can never wrap under the block. This pins that refusal
+    /// for the 8-pages-over-1-page shape.
+    #[test]
+    fn a_block_wider_than_its_cb_is_refused_at_parse() {
+        let text = "\
+grid 1,1
+%in = param bf16 8192
+%out = param bf16 8192
+%bp = buffer bf16 32,32
+%bo = buffer bf16 32,256
+%acc = acc f32 128,64
+%zero = const f32 0
+store 128,64 %acc = %zero
+store 128,64 %bp [0] = %acc
+load 128,64 %acc = %bp [0]
+store 128,64 %bo [0] = %acc
+copy 32,32 %out [0] = %bo [0]
+copy 32,32 %out [1] = %bo [1]
+copy 32,32 %out [2] = %bo [2]
+copy 32,32 %out [3] = %bo [3]
+copy 32,32 %out [4] = %bo [4]
+copy 32,32 %out [5] = %bo [5]
+copy 32,32 %out [6] = %bo [6]
+copy 32,32 %out [7] = %bo [7]
+";
+        assert_eq!(
+            Kernel::parse(text),
+            Err(ttStatus::TT_ERROR_ACCESS_SHAPE),
+            "an 8-page block over a 1-page cb"
+        );
+    }
+
 /// The balance counts pages times the product of the provable trip counts: an
 /// unrolled producer's 44 pushes at depth 0 cancel a looped consumer's pops
 /// when 44 = 4 x 11, even though the scopes differ (`cb 53 imbalance -11
