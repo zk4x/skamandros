@@ -3975,3 +3975,16 @@ delete the loser (one step of generalization).
 tag cb); if it refuses, the tag word moves into a spare word of an
 existing reservation instead of its own cb — same protocol, decided
 at build time from the refusal text.
+
+## 2026-11-25: install-time wedge dump contract (zyx2 subagent's capture plan)
+
+The `SKAM_DEBUG=1` timeout dump in `device.rs::await_word` (`:3489-3606`) is the
+localization instrument for the dequant-wall install-time wedge (zyx2
+`tests/dequant_standalone.rs::dequant_scaled_wall_at_ffn_gate`, K=160 x 544, tile
+(1,2) @ 0x4070c, compile green, no expand/multicast/seam waits). Fields, in read
+order: mover-B heartbeat-pair (mover vs executor) → per-CB acked/received (which
+ring side never arrived) → semaphores 0..8 (unposted seam token) → NIU
+wr_ack/outgoing (NoC completion) → iface live-vs-pristine (install vs compile).
+Known non-discriminator: tile (1,2) @ 0x4070c is `tiles[0]`'s ring done word
+(`runtime.rs:1388`), identical for every wedge class. Non-debug path skips all of
+it — the post-reset re-run must carry `SKAM_DEBUG=1` or the hang teaches nothing.
