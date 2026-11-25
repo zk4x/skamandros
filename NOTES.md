@@ -3487,6 +3487,69 @@ the (a)-vs-(b) wall and the keep/delete. The pull emitter is kept
 regardless of that verdict until then: it is bit-exact, gated, and the
 only receiver-driven transport in the tree.
 
+## 79. DONE rides the Pop: sibling `ce556d629` ported, prefill/benchmark refuse at the owed-Pop nest check (2026-11-25, port + probe, host-only, STOPPED — design question, no commit)
+
+**Ruling adopted (option b).** Load-arm DONE counted the page done
+before its consumer reads it — the race itself. Evidence from §78's
+placement: under load-arm DONE the mcast band's warm-up launch hung
+(`TT_ERROR_FIRMWARE_TIMEOUT`), and the non-mcast band (no expands at
+all, so unrelated to either placement) mismatches nondeterministically
+— the hang is the placement's signature, not general flakiness.
+
+**Port (read-only from `ce556d629`, verified present as object; its
+worktree is gone — NOT reinvented, adapted only to shifted line
+numbers).** Five `src/lower.rs` hunks, textual port: (1) `expand_done_
+owed: Vec<(Cb, site, loops-nest)>` beside `expand_arrival`; (2) matmul
+arm consumes the pending arrival per operand cb, emits the GOT wait on
+Unpack, pushes `(cb, site, loops.clone())` owed; (3) writer-copy arm
+ditto on Writer for drained cbs; (4) Wait/Pop arm emits the DONE count
+on the Pop's own core when an owed entry matches `(cb, nest ==
+loops)`; (5) end-of-lowering refusal when owed entries remain. My §78
+load-arm `else` consume is REVERTED (it would steal the arrival the
+matmul arm must take — keeping both is the semantic conflict, resolved
+by removal). The §71 Dst-arm `expanded_cbs` refusal hunks (uncommitted,
+not mine) stay: the port's own comments assume Dst loads self-consume,
+so the two arms partition arrivals by `lands_in_dst` with no
+double-consume. Pairing counts re-verified structurally: k-th-expand/
+k-th-push (`pair_expand_pushes`) untouched; per-site consume ≤ arrivals
+by FIFO move; leftover + missing + owed refusals close all three sides.
+
+**Gates.** Lib `189 passed / 0 failed` (twice stable; one earlier
+`186+2 failed` run coincided with a sibling's concurrent build of this
+tree — flake, not signal). mcast_band COMPILES under the port (reaches
+device init; no arrival refusal). small_band still `CB_UNBALANCED
+(cb 13 imbalance -4 pages monomial [] depth 8)`, reproduced identically
+on pristine `fix-mcast-cb-kind-assign` — pre-existing kind-assignment
+gap, not this entry.
+
+**The contradiction (exact, measured, probes reverted).** Prefill and
+benchmark REFUSE at the new owed check: `an expand arrival on Cb(0)
+was waited for but its done count never ran: no Pop of the cb in the
+consumer's loop nest`. Temporary `SKAM_PROBE_POPS` run (removed
+afterwards) names it: `Cb(0)` is `%ba` (`Cb { Bf16, [32,32], len 320,
+block 320 }`, the resident A block); its two Pops (`n: 320`, one per
+chunk) lower at nest `[]`, while the wait runs at the matmul deep in
+the chunk/nb/k nest. Rates match per chunk — 2 expands, 2 first-trip
+waits (FIFO: later k-trips find nothing), 2 chunk-level Pops, receiver
+2 TRIPs — so 1:1:1 holds at the EXPAND's rate and the check's demand
+(Pop in the WAIT's nest) refuses a correct shape. Satisfying the check
+as written would need the Pop inside the k-loop (N pops for 1 reserve —
+wrong cb discipline) or the wait hoisted out (wrong: it must precede
+the first read, which is inside). The minimal refinement is to record
+the EXPAND's nest with the arrival and compare expand-rate vs Pop-rate
+instead of wait-nest vs Pop-nest — but the recorded nest's meaning is
+the sibling design's core invariant, so this stops here rather than
+re-cutting it.
+
+**Question for the owner/sibling.** Keep the nest-equality check and
+declare expand-outside-consumer-loop (+ pop-outside) out of scope, or
+take the expand-nest refinement (arrival carries its `loops`, owed
+compares expand-nest vs Pop-nest)? Card wall for the mcast band is
+reachable only after this is decided (compile refuses first). No
+un-ignores (no value gate green), no commit (not green + sibling
+landing concurrently: §77 in-tree, `encode.rs` broke and self-repaired
+mid-session).
+
 ## 78. Src loads join the GOT/DONE protocol in the load arm (2026-11-25, fix, host-green, CARD WALL — stopped, no card use until owner answers)
 
 **Order.** Owner-ruled general approach: no exemption carve-out — an
@@ -3728,6 +3791,48 @@ const's 670 measured here (27 bytes): the transient tree likely also
 carried extra `SCALE_LOOP` lines, reverted with `ir.rs` — unrecoverable
 now, and immaterial since the current text parses. The `bf16_rms_norm`
 red is the standing pre-existing failure, owned elsewhere.
+
+## 85. bf16 value gates: sim green on debug, card blocked on a launch wedge (2026-11-25, debug builds, no fix)
+
+Owner order: DEBUG builds for all e2e gates (release only for full step
+timings). A queued release-binary card run was killed before it took the
+lock; everything below is the debug test binary
+(`target/debug/deps/e2e-c3ce0eefa9d3dcfe`) + `target/debug/libskamandros.so`
+(`LD_LIBRARY_PATH=.../target/debug`), sim under the November `ttsim`
+(`~/Dev/cpp/ttsim/src/_out/release_bh/libttsim.so`).
+
+**Sim (debug binary, one gate a process): all three green.**
+`bf16_arithmetic_runs_on_the_simulator` passes via the documented
+`bf16_to_dst_skip` (libttsim models bf16 into `Src` only,
+`tensix_unpacr: unpack_to_dst=1 in_data_format=5` — the skip is the
+recorded sim gap, not a loosening; the card run is this gate's real
+proof). `sum_col_runs_on_the_simulator` and
+`sum_col_of_a_nonuniform_page_runs_on_the_simulator` run fully: exact
+`assert_eq` per datum (integers through tf32 / computed `mul` / seeded
+acc / narrow `32,1` broadcast), zero tolerance. The gates were read
+before running: `tile_index`/`tile_rc` are the face-major mapping, the
+col oracle folds into row 0 — consistent, nothing to fix in the math.
+Sibling uncommitted work in this tree (`expand_pull`, spill,
+`check_hazards` across `src/ir.rs`/`lower.rs`/`optimize.rs`/
+`sync_cbs.rs`) touches none of these paths. Lib: 182 passed, 0 failed
+(3 pre-existing ignores).
+
+**Card (debug binary, `flock -w 600 /tmp/opencode/card.lock`,
+`timeout 70`, one gate a process): BLOCKED, no value datum.**
+`bf16_arithmetic_runs_on_the_simulator` wedged on its first launch:
+`TT_ERROR_FIRMWARE_TIMEOUT: tile (1, 2) did not acknowledge generation
+7784 at 0x4070c within 60s`, `ttLaunch` 123 vs 0, exit 101, 60.11 s.
+Same tile/address signature as every recorded board-state wedge; the
+high generation number points at leftover state (a sibling held the
+lock immediately before). Per the stranded-cores rule no further card
+use was made: the two `sum_col` card gates never launched, nothing was
+retried, no un-ignore landed.
+
+**ONE decision needed (user): reset the board.** Post-reset order:
+`bf16_arithmetic` card gate, then the two `sum_col` card gates (same
+debug command, one process each), un-ignoring each only on its own
+green with the exact asserts as the margin. `probe_bf16_row_fold`
+stays excluded (documented red probe).
 
 ## 78. Repeat-as-loop, corrected in place: INCRWC per-trip stepping, not slot programming (2026-11-25)
 
