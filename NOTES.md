@@ -4027,3 +4027,163 @@ main worktree now — the construct is committed (`encode.rs`,
 `alloc.rs` clean) and the tiny neg body (no expands, no spills, no
 wraps) touches none of the dirty paths — or (b) hold until the
 sibling's tree compiles.
+
+## 87. Variant (a) implemented: install-zeroed tags skip the DRAM re-read (2026-11-25, host + sim)
+
+**What landed (worktree; commit with this entry).** `residency.rs`:
+`plan_persistent` marks reader-segment copies of a constant page of a
+read-only param into a constant page (tile unit both sides; same
+(param, page, cb, page) shares one slot — sound, no refusal needed).
+`lower.rs` `prepare`: runs the planner after the cb map, mints one 4
+KiB tag cb iff any copy marks (no eligible copy = byte-identical
+texts), records `Plan.persistent` + `MachineKernel::tag_cb` (new
+field; Quasar skips entirely). `copy_to`: the tile path wraps its
+request in a tag check — `miss = tag - 1`, `IfNonZero(miss)` around
+the existing emission, tag store + `EndIf` after; the branch snapshots
+its condition so nothing is held across the emission, and a mark on
+any other path is a loud internal bug. `Module::tag_base` carries the
+tag page address (0 = none); `runtime.rs` zeroes 4 KiB there on every
+tile when the installation is new (`device.installed() !=
+fingerprint`, so relaunches skip and a module switch re-zeroes — a
+switch also covers an address alias with the outgoing module's pages;
+non-dispatchable launches forget the install and miss every time,
+documented boundary).
+
+**Why install-time zeroing (datum).** Bring-up quiesces cores and
+clears launch state but does NOT zero L1 DATA (`device.rs`
+`bring_up_blackhole`), so tags cannot rely on power-on state; and a
+cold garbage tag equal to filled would be a silent wrong answer, never
+a probabilistic sentinel. Host zeroing once per install is the exact
+mechanism (precedent: `DESC_RESIDENT`), ~7 us on sim for 1 tile,
+zero steady-state cost. (The sibling's §78-cont. red was their build
+racing my half-landed edits — `compile.rs` referencing the field
+before the `mir.rs` edit landed in the same minute; the tree is green
+since, see gates.)
+
+**Gates.** Lib: planner unit tests (`a_const_weight_page_gets_a_tag`,
+`a_dynamic_param_page_stays_plain`) + full suite green (count below).
+Sim (`tests/persistent.rs`, new harness): same module launched twice
+with different inputs — launch 2 returns launch 1's answer on all
+1024 datums, proving the skip AND cross-launch L1 survival in one
+shot; 3/3 processes green. One honest anomaly: the very first sim run
+failed at datum 0 (launch 2 re-read B) and never reproduced across 5
+subsequent runs of identical binaries; suspected stale `.so` from the
+concurrent background build, not chased. The tag check is also
+visible in the `SKAM_IR=1` dump (tag-base Lw, tag Lw, `sub`, `if`,
+request, tag store, `endif`), read line by line.
+
+**Held, not in this commit.** The §84 pairing-test line + scan arms
+stay uncommitted in the worktree (documented there); the §70/§77
+committed work is untouched. Next: card wall (resident vs plain, tiny
+gate first), then the (a)-vs-(b) wall and keep/delete.
+
+## 88. `reg_sync` release-first + `sync_cbs` spill fall-through (2026-11-25, two fixes + two tests, host + ttsim)
+
+**Owns the `reg_sync` seam from the §74 handover.** `da9a597ad` verified
+in ancestry (not redone). Two of the three handed items land here as
+bodies/helpers-only changes (no MirOp, encoding, or pass-order change);
+the third (Math<->Pack sem1/sem6, second site) and the staged + half2
+shapes are diagnosed and reported with the exact decision needed —
+nothing there is guessed.
+
+**Fix 1 — a seam guard+post never sits immediately before its own role's
+lock-release (`optimize.rs::reg_sync`, seam-post and data-post loops).**
+Datum: the chunked prefill (`q4_0::gemm4_prefill_chunk_program(160, 544,
+32, 4, 40, 0)`, fixture `programs/prefill_chunk_c40.ir`) refused
+`TT_ERROR_PACING_DEADLOCK`: a 2-edge Math sem1 <-> Pack sem6 cycle —
+Math's `SemWaitFree sem1` guard needs Pack's `SemWait sem1` take while
+Pack's `SemWaitNoGet sem6` lock-wait needs Math's `SemPost sem6`
+unlock-post, and the unlock-post sat immediately behind the guard
+(MachineKernel Math[265] post, [266] unlock pre-fix). With 15 lock-free
+seam posts filling the 4-bit sem1, the guard blocks, the unlock never
+runs, Pack's lock-wait never clears, and the takes behind it never
+drain the semaphore — a true ring, reachable on hardware. The consumer
+takes are self-gating but the producer guard is not: moving the takes
+before the lock-wait was tried first and only built the mirror deadlock
+(Math's lock-acquire needs Pack's get behind the moved take — measured,
+reverted). The repair instead lays the release first: a producer
+guard+post insert that would land immediately before a same-role
+reserved-sem post lands immediately after it. Adjacent only, so the
+trip count cannot change (the op at the position is the release itself,
+never a loop boundary); the guard still gates the post, and the
+overwrite stays gated by the acquire and the guard. Post-fix the locked
+unit reads unlock, guard, post; the first stall is gone.
+Regression test
+`optimize::tests::no_seam_post_sits_before_a_lock_release` (new
+`synced()` helper = `paced()` without the pacing gate, for bodies that
+still refuse): fails pre-fix (the adjacent triple, recorded), passes
+post-fix.
+
+**Fix 2 — below-scope reads of a multi-write cb fall through to the
+per-read hand-off (`sync_cbs.rs`, the hoist branch).** Datum: the fused
+first half's looped spill (`gdn_fused::fused_first_half_program(48)`,
+fixture `programs/gdn_half1_looped.ir`) refused
+`TT_TODO_CB_MULTI_WRITE_OUTSIDE_LOOP` (`cb 35 writes outside loop,
+count != 1`: 40 depth-0 slot writes, looped reads from depth 1). The
+hoist demands one write; the spill has 40, so the hand-off is per trip:
+each trip waits for and releases exactly the pages it moves. Every
+slot's write keeps its own reserve+push (insert_accesses), so every
+trip's wait is satisfiable; the trip order is the program's own; the
+balance and pacing prove the totals and the order. Single-write bodies
+take the hoist bit-for-bit as before (zero behavior change there, hence
+zero regressions by construction). Reversed invariant 3 (zyx2 NOTES)
+orders this class to compile. Regression test
+`sync_cbs::tests::a_spill_loop_over_named_slots_compiles` (full
+`compile()` through pacing): fails pre-fix with the recorded refusal
+(proven on a pristine worktree), passes post-fix.
+
+**Gates (this entry).** Worktree `/tmp/opencode/skam-seam` at
+`7c9044e42` + these hunks: `AGENT=1 cargo test --lib` **192 passed, 0
+failed, 3 ignored** (190 pre-existing + the 2 new). ttsim compile gate
+(Nov-21 sim, worktree release `.so` md5 `79cc6994…`): zyx2
+`gdn_fused::the_split_halves_compile` → **first half compiled** (was
+the MULTI_WRITE refusal), second half still refuses (next paragraph).
+Card: not run — value proof needs the stitched `gdn_split` gate on a
+reset board under `flock`; the board state is unknown and siblings hold
+the lock. The per-access ordering coincidence (trip order == slot
+order) is proven by construction here and must be proven on silicon
+there before any wall is quoted.
+
+**Reported, not done (each needs its owner decision).**
+1. Chunk site 2 (same 2-edge cycle, loop-nested): post-fix the stall
+   moved to Math[898] guard / Pack[109] take vs Pack[104] lock-wait /
+   Math[901] unlock — the post sits inside Loop4 (4x/trip) while the
+   unlock sits outside it (1x/trip), and Pack's takes sit behind its
+   once-a-trip lock-wait. No placement within trip counts fixes it (a
+   15-ahead transient while Pack is CB-stuck binds permanently, same on
+   k_chunk 8/20 — size-independent, verified). The fix is either
+   suppressing the Math->Pack seam where the Dst lock provably covers
+   the section (the `reg_sync` comment anticipates exactly this) or
+   per-trip lock pairing (lock_dst change). Both are pass-behavior
+   design: which sections may drop their seam (the coverage rule), or
+   approval to re-cone the lock. A moved-takes variant was measured to
+   mirror-deadlock, so placement-only is closed.
+2. Dense staged fill (`dense_prefill_staged_program` 16/8/8/4): now
+   refuses in `derive_blocks`, not pacing — `cb 11 filled with 128
+   pages into len 64`. The fill rule multiplies by all enclosing loops
+   by OpId identity, but add_movers duplicated the %tg loop (producer
+   OpId 48 bound OpId(19) vs consumer OpId 132 bound OpId(19) — same
+   bound, common=0, so 2x16x4=128 instead of per-trip 64). The repair
+   is structural loop identity (the sibling's Bounds/trip_keys
+   machinery), then the recorded pacing gap behind it (fill granularity
+   vs depth-1 CB, KERNELS.md staged row — a new pacing rule, design).
+   Not implemented: overlaps the sibling's in-flight work and reaches
+   no green without the pacing half.
+3. Fused second half refill: pre-existing, independent —
+   `TT_TODO_CB_READ_OUTSIDE_LOOP` (`cb 39 read at 553` at depth 0 with
+   the only write in a 74-trip loop, dynamic index) on pristine HEAD
+   too. A loop-to-straightline multi-page handoff: needs a fill or
+   per-access rule for top-level reads of loop-published pages, or a
+   verdict that the refill shape is example-side invalid. Needs the
+   owner: which mechanism carries it (and the card value gate after,
+   since the read index is dynamic).
+
+**Collision note.** My hunks: `optimize.rs` post-insert sites + tests
+tail, `sync_cbs.rs` hoist branch (~1695) + tests tail, two new
+`programs/` fixtures. Siblings' in-flight hunks (`lower.rs` pull
+emitter, `sync_cbs.rs` coalesce 1905+, `optimize.rs` §71 test,
+`tests/e2e.rs`, `tests/pull_vs_push.rs`) untouched; verified disjoint
+via `git diff` hunk headers. The 4 `ir_tests` staging failures on the
+main tree at commit time are sibling dirt (pristine HEAD worktree:
+66/66 green) — reported, not folded.
+

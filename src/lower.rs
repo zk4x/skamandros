@@ -252,6 +252,11 @@ struct Plan {
     /// The site an `expand` owns, by its op id, in the order the sites were
     /// minted.
     expand: BTreeMap<OpId, usize>,
+    /// Cross-launch resident copies: the tag slot per eligible copy, by the
+    /// copy's op id. `copy_to` skips the DRAM issue when the tag reads
+    /// filled. Empty means no residency: the tag cb is not minted and every
+    /// text is byte-identical.
+    persistent: BTreeMap<OpId, u32>,
 }
 
 /// Whether `value` can be evaluated into a RISC-V register on the unpack role:
@@ -528,6 +533,7 @@ fn prepare(k: &Kernel, data_base: u32) -> Result<(Plan, MachineKernel, Alloc), t
         staged_publish_at: staged_publish_at,
         arg_block: Vec::new(),
         expand: BTreeMap::new(),
+        persistent: BTreeMap::new(),
     };
     for (id, op) in k.ops() {
         if let Op::Cb {
@@ -541,6 +547,20 @@ fn prepare(k: &Kernel, data_base: u32) -> Result<(Plan, MachineKernel, Alloc), t
     // A `max` reduce's `SrcB` row of 1.0 is the program's: the parser mints the
     // page and its `fill`, so it is an `Op::Cb` of the kernel like every other
     // and `prepare` has nothing to add.
+    // Cross-launch residency: reader copies of constant weight pages get tag
+    // slots, and the tag cb is minted here so `plan_cbs` lays it out with the
+    // rest. Quasar has no tag protocol (the Q4_0 path is Blackhole), so it
+    // plans nothing and every text is byte-identical. No eligible copy means
+    // no tag cb, for the same reason.
+    if m.target != crate::mir::Target::Quasar {
+        for persistent in crate::residency::plan_persistent(k, &plan.cb) {
+            plan.persistent.insert(persistent.copy, persistent.slot);
+        }
+        if !plan.persistent.is_empty() {
+            let tag = m.cbs.push(CbInfo::unplaced(crate::ir::DType::F32, [32, 32], 1));
+            m.tag_cb = Some(tag);
+        }
+    }
     // The staging page of every value the FPU reads that is not a `load`: the
     // Matrix Unit's `Src` banks are filled from L1, so a computed value is
     // packed into a page the compiler owns. The lowering writes and consumes
@@ -826,10 +846,25 @@ fn lower_with(k: &Kernel, data_base: u32, target: Target) -> Result<MachineKerne
     let mut loops: Vec<crate::ir::OpId> = Vec::new();
     // An expand arrival the unpacker has not consumed yet, per page: the
     // expand op lowered it, the next load of the same cb consumes it (the
-    // unpacker's wait, then its done count). Anything left here at the end
+    // unpacker's wait, then its done count). The arrival carries the
+    // expand's loop nest — its trip rate. A wait runs once per arrival
+    // (the FIFO: later consumer trips find nothing), so the DONE count
+    // must run at the expand's rate, not the wait's: the Pop that releases
+    // it has to sit in the expand's nest. Anything left here at the end
     // is a page published with no consumer in sight, which would hang the
     // next trip's done wait, so it is refused loudly.
-    let mut expand_arrival: Vec<(Cb, usize)> = Vec::new();
+    let mut expand_arrival: Vec<(Cb, usize, Vec<crate::ir::OpId>)> = Vec::new();
+    // Expand arrivals a matmul or writer copy already waited for, whose DONE
+    // count the cb's Pop still owes. A Dst load counts DONE itself, right
+    // after the unpack the wait guarded; a Matrix-unit operand or a writer
+    // DMA is unpacked/moved elsewhere, so the wait runs at the first
+    // consumer and the count rides the Pop the passes placed after the last
+    // use. The recorded nest is the EXPAND's (the arrival rate): the Pop
+    // must run at that rate, wherever the wait ran. A Pop in a deeper nest
+    // would count once per consumer trip for one arrival; a Pop in a
+    // shallower nest covers several arrivals with one count — both hang a
+    // later trip's done wait, so only the rate-matching Pop releases.
+    let mut expand_done_owed: Vec<(Cb, usize, Vec<crate::ir::OpId>)> = Vec::new();
     // The edge mask a pack of each value carries follows the value's shape: a
     // reduce's result keeps only its folded positions, and every value with the
     // same narrow shape keeps the same part — a `1,32` row 0, a `32,1` column 0.
@@ -994,6 +1029,28 @@ fn lower_with(k: &Kernel, data_base: u32, target: Target) -> Result<MachineKerne
         }
     }
     let push_sites = pair_expand_pushes(k, &plan.cb, &plan.expand);
+    // The cbs an expand delivers: a Dst-load of one of these must consume an
+    // arrival (one static expand pairs with one static load; a second load
+    // reuses the loaded SSA value instead of loading again). A load that
+    // finds none is the 286fee68 shape — the old shared FIFO let the push
+    // hook eat half the arrivals, so odd-site PACKED waits had no poster and
+    // even-site loads ran with no GOT/DONE. Post-repair the push hook never
+    // touches the FIFO, so an empty FIFO here means the program itself pairs
+    // wrong (load before its expand, or more loads than expands): the load
+    // would emit no GOT wait and no DONE count, and the next trip's DONE
+    // wait would hang. Refused loudly; the silent skip is never correct.
+    // (The per-site consumption <= arrival count holds structurally — a
+    // consumption moves an appended entry — and `loops.len()` is the trip
+    // index: same static body means same trip template. Cross-loop trip-rate
+    // equality stays runtime, per §69.)
+    let mut expanded_cbs: BTreeSet<Cb> = BTreeSet::new();
+    for (_, op) in k.ops() {
+        if let Op::Expand { src, .. } | Op::ExpandPull { src, .. } = *op {
+            if let Some(c) = plan.cb.get(&src) {
+                expanded_cbs.insert(*c);
+            }
+        }
+    }
     for (at, op) in k.ops() {
         // An op's id *is* the value it defines, so the arms name it `value`
         // without a field.
@@ -1210,6 +1267,30 @@ fn lower_with(k: &Kernel, data_base: u32, target: Target) -> Result<MachineKerne
                 if matches!(op, MirOp::CbPop { .. }) && core == Core::Writer {
                     drain_niu(&mut m, core);
                 }
+                // A DONE count owed by an arrival a matmul or writer copy
+                // waited for: the Pop sits after the last use, so counting
+                // here runs after the last unpack/DMA of this expand's pages.
+                // Only at the expand's rate: the recorded nest is the
+                // arrival's, and a Pop in any other nest would count the
+                // wrong number of DONEs for these arrivals.
+                if matches!(op, MirOp::CbPop { .. })
+                    && let Some(pos) = expand_done_owed
+                        .iter()
+                        .position(|(c, _, nest)| *c == cb && *nest == loops)
+                {
+                    let (_, site, _) = expand_done_owed.remove(pos);
+                    let mut words = Vec::new();
+                    let mut scratch = Pool::new(&SCRATCH);
+                    let sbase = site_base(&mut words, &mut scratch, site)?;
+                    let done = scratch.take()?;
+                    site_addr(&mut words, &mut scratch, done, sbase, SITE_DONE)?;
+                    incr_word(&mut words, &mut scratch, done)?;
+                    scratch.give(done);
+                    scratch.give(sbase);
+                    for op in words {
+                        m.push(core, op);
+                    }
+                }
                 m.push(core, op);
                 continue;
             }
@@ -1315,8 +1396,40 @@ fn lower_with(k: &Kernel, data_base: u32, target: Target) -> Result<MachineKerne
                             ordered = later_writes.remove(&(*cb, page));
                         }
                     }
+                    // An expand arrival this writer copy drains: the page arrives
+                    // by multicast, so the DMA waits for the arrival first
+                    // (the load arm's shape, on this core); the DONE count
+                    // stays owed until the cb's Pop, which sits after the
+                    // last use, paced by the arrival's own nest.
+                    if core == Core::Writer
+                        && let Some(&cb) = plan.cb.get(&src)
+                        && let Some(pos) = expand_arrival
+                            .iter()
+                            .position(|(c, _, _)| *c == cb_id(cb))
+                    {
+                        let (_, site, nest) = expand_arrival.remove(pos);
+                        let mut words = Vec::new();
+                        let mut scratch = Pool::new(&SCRATCH);
+                        let sbase = site_base(&mut words, &mut scratch, site)?;
+                        let got = scratch.take()?;
+                        site_addr(&mut words, &mut scratch, got, sbase, SITE_GOT)?;
+                        let word = scratch.take()?;
+                        words.push(MirOp::L1PollNonZero { base: got, reg: word });
+                        words.push(MirOp::Sw {
+                            value: reg::ZERO,
+                            base: got,
+                            at: 0,
+                        });
+                        scratch.give(word);
+                        scratch.give(got);
+                        scratch.give(sbase);
+                        for op in words {
+                            m.push(Core::Writer, op);
+                        }
+                        expand_done_owed.push((cb_id(cb), site, nest));
+                    }
                     copy_to(
-                        k, types, &plan, &param, &loops, &mut m, core, dst, src, dst_offset,
+                        k, types, &plan, &param, &loops, &mut m, core, at, dst, src, dst_offset,
                         src_offset, access, span,
                     )?;
                     if ordered {
@@ -1501,10 +1614,14 @@ fn lower_with(k: &Kernel, data_base: u32, target: Target) -> Result<MachineKerne
                     // behind this unpack.
                     let arrival = expand_arrival
                         .iter()
-                        .position(|(c, _)| *c == cb)
+                        .position(|(c, _, _)| *c == cb)
                         .map(|pos| expand_arrival.remove(pos));
+                    if arrival.is_none() && expanded_cbs.contains(&cb) {
+                        eprintln!("libskamandros: {}: load {value} of expanded {cb:?} at loop depth {} found no expand arrival: every expand pairs with one load, so this load reads a page no expand delivered and emits no GOT wait or DONE count", ttStatus::TT_INTERNAL_BUG, loops.len());
+                        return Err(ttStatus::TT_INTERNAL_BUG);
+                    }
                     let mut scratch = Pool::new(&SCRATCH);
-                    if let Some((_, site)) = arrival {
+                    if let Some((_, site, _)) = arrival {
                         let mut words = Vec::new();
                         let sbase = site_base(&mut words, &mut scratch, site)?;
                         // The unpacker's wait for the wake-up word B writes
@@ -1572,7 +1689,7 @@ fn lower_with(k: &Kernel, data_base: u32, target: Target) -> Result<MachineKerne
                     // so count it done for the site's next trip. The reader's
                     // deposit for trip t+1 waits for this count, which is what
                     // keeps the leader's next send behind this unpack.
-                    if let Some((_, site)) = arrival {
+                    if let Some((_, site, _)) = arrival {
                         let mut words = Vec::new();
                         let sbase = site_base(&mut words, &mut scratch, site)?;
                         let done = scratch.take()?;
@@ -2875,6 +2992,40 @@ fn lower_with(k: &Kernel, data_base: u32, target: Target) -> Result<MachineKerne
                 if stage_b {
                     stage(&mut m, k, &types, alloc, &acc_mask, b, cb_b)?;
                 }
+                // Expand arrivals these operands deliver: a Dst load already
+                // took the ones it unpacks itself, so anything still pending
+                // here feeds the Matrix Unit straight from the cb. The first
+                // unpack of the arrived pages waits for the arrival first
+                // (the load arm's shape, on the same core); the DONE count
+                // stays owed until the cb's Pop, which sits after the last
+                // use, paced by the arrival's own nest — so one expand
+                // counts exactly once however many matmuls read the block,
+                // wherever the first of them runs.
+                for cb in [cb_a, cb_b] {
+                    if let Some(pos) = expand_arrival.iter().position(|(c, _, _)| *c == cb)
+                    {
+                        let (_, site, nest) = expand_arrival.remove(pos);
+                        let mut words = Vec::new();
+                        let mut scratch = Pool::new(&SCRATCH);
+                        let sbase = site_base(&mut words, &mut scratch, site)?;
+                        let got = scratch.take()?;
+                        site_addr(&mut words, &mut scratch, got, sbase, SITE_GOT)?;
+                        let word = scratch.take()?;
+                        words.push(MirOp::L1PollNonZero { base: got, reg: word });
+                        words.push(MirOp::Sw {
+                            value: reg::ZERO,
+                            base: got,
+                            at: 0,
+                        });
+                        scratch.give(word);
+                        scratch.give(got);
+                        scratch.give(sbase);
+                        for op in words {
+                            m.push(Core::Unpack, op);
+                        }
+                        expand_done_owed.push((cb, site, nest));
+                    }
+                }
                 // The accumulator's block: a tile is the `1 x 1` case, so
                 // this per-tile sequence is emitted once per tile of the block.
                 // The operands are blocks too -- `a` is `m x k`, `b` is `k x n`
@@ -3756,9 +3907,14 @@ fn lower_with(k: &Kernel, data_base: u32, target: Target) -> Result<MachineKerne
             }
         }
     }
-    if let Some((cb, _)) = expand_arrival.first() {
+    if let Some((cb, _, _)) = expand_arrival.first() {
         let _ = cb;
         eprintln!("libskamandros: {}: an expand arrival on {cb:?} was never consumed by a load: the unpacker's done count for its site never runs, and the next trip's done wait would hang", ttStatus::TT_INTERNAL_BUG);
+        return Err(ttStatus::TT_INTERNAL_BUG);
+    }
+    if let Some((cb, _, _)) = expand_done_owed.first() {
+        let _ = cb;
+        eprintln!("libskamandros: {}: an expand arrival on {cb:?} was waited for but its done count never ran: no Pop of the cb at the expand's own rate released it, and the next trip's done wait would hang", ttStatus::TT_INTERNAL_BUG);
         return Err(ttStatus::TT_INTERNAL_BUG);
     }
     Ok(m)
@@ -7948,7 +8104,9 @@ fn cb_read_segments(k: &Kernel, cb: OpId) -> u32 {
             Op::EndCompute => segment = 2,
             Op::Load { buffer, .. } if buffer == cb => mask |= 1 << segment,
             Op::Copy { src, .. } if src == cb => mask |= 1 << segment,
-            Op::Expand { src, .. } if src == cb => mask |= 1 << segment,
+            Op::Expand { src, .. } | Op::ExpandPull { src, .. } if src == cb => {
+                mask |= 1 << segment
+            }
             Op::Roll { src, .. } if src == cb => mask |= 1 << segment,
             _ => {}
         }
@@ -7964,6 +8122,7 @@ fn copy_to(
     loops: &[OpId],
     m: &mut MachineKernel,
     core: Core,
+    at: OpId,
     dst: OpId,
     src: OpId,
     dst_offset: OpId,
@@ -8152,7 +8311,22 @@ fn copy_to(
             plan,
             &m.cbs,
         )?;
+        // Cross-launch residency: a tagged page skips its DRAM re-read.
+        // The mark is advisory — only the inbound tile path on Blackhole
+        // wraps; anything else carrying it is a planner bug, refused
+        // loudly instead of silently emitting an untagged request.
+        let resident = if inbound && m.target == crate::mir::Target::Blackhole {
+            plan.persistent.get(&at).copied()
+        } else {
+            None
+        };
         if matches!(unit, RegShape::Row | RegShape::RowRun { .. }) {
+            if resident.is_some() {
+                let _ = (src, dst);
+                return Err(crate::status::internal_bug(
+                    "lower: a resident copy is not a tile copy",
+                ));
+            }
             if cb_page.is_some() {
                 // A row unit is gathered from two faces of the page, and its
                 // cb side is already an offset inside one; a page index on
@@ -8191,6 +8365,48 @@ fn copy_to(
             // tt-metal's reader walks a block exactly this way -- one
             // `noc_async_read_page` per tile of `cb_reserve_back`'s block
             // (`reader_bmm_tile_layout.cpp`).
+            // A resident tile copy runs its request only on a tag miss: the
+            // tag word reads filled (1) exactly when this page was filled by
+            // an earlier trip or an earlier launch, so `miss` is nonzero
+            // exactly when the request must run. The branch snapshots the
+            // condition, so it is given back immediately and nothing is
+            // held across the emission.
+            if let Some(slot) = resident {
+                let tag = m.tag_cb.ok_or_else(|| {
+                    crate::status::internal_bug("lower: a resident copy has no tag cb")
+                })?;
+                let at_word = slot
+                    .checked_mul(4)
+                    .and_then(|w| i32::try_from(w).ok())
+                    .ok_or(ttStatus::TT_ERROR_PARAM_OFFSET_OVERFLOW)?;
+                let base = pool.take()?;
+                ops.push(MirOp::Lw {
+                    reg: base,
+                    base: reg::A6,
+                    at: (u32::from(tag.0) * crate::riscv::cb::STRIDE) as i32
+                        + crate::riscv::cb::WR_PTR,
+                });
+                let word = pool.take()?;
+                ops.push(MirOp::Lw {
+                    reg: word,
+                    base,
+                    at: at_word,
+                });
+                pool.give(base);
+                let one = pool.take()?;
+                ops.push(MirOp::Li { reg: one, value: 1 });
+                let miss = pool.take()?;
+                ops.push(MirOp::IArith {
+                    op: IOp::Sub,
+                    d: miss,
+                    a: word,
+                    b: one,
+                });
+                pool.give(word);
+                pool.give(one);
+                ops.push(MirOp::IfNonZero { cond: miss });
+                pool.give(miss);
+            }
             let mut cb_page_reg = None;
             if k.const_i32(page_offset).is_none()
                 && matches!(*k.at(buffer), Op::Cb { block: Some(_), .. })
@@ -8240,6 +8456,35 @@ fn copy_to(
             )?;
             if let Some(off) = cb_page_reg {
                 pool.give(off);
+            }
+            if let Some(slot) = resident {
+                // The fill ran: tag it filled. The address is recomputed
+                // with fresh temporaries; nothing from the prologue is
+                // live, so the emission's register peak is unchanged.
+                let tag = m.tag_cb.ok_or_else(|| {
+                    crate::status::internal_bug("lower: a resident copy has no tag cb")
+                })?;
+                let at_word = slot
+                    .checked_mul(4)
+                    .and_then(|w| i32::try_from(w).ok())
+                    .ok_or(ttStatus::TT_ERROR_PARAM_OFFSET_OVERFLOW)?;
+                let base = pool.take()?;
+                ops.push(MirOp::Lw {
+                    reg: base,
+                    base: reg::A6,
+                    at: (u32::from(tag.0) * crate::riscv::cb::STRIDE) as i32
+                        + crate::riscv::cb::WR_PTR,
+                });
+                let one = pool.take()?;
+                ops.push(MirOp::Li { reg: one, value: 1 });
+                ops.push(MirOp::Sw {
+                    value: one,
+                    base,
+                    at: at_word,
+                });
+                pool.give(one);
+                pool.give(base);
+                ops.push(MirOp::EndIf);
             }
         }
     } else {
@@ -9062,7 +9307,7 @@ fn expand_to(
     pages: OpId,
     span: Span,
     from: Span,
-    pending: &mut Vec<(Cb, usize)>,
+    pending: &mut Vec<(Cb, usize, Vec<crate::ir::OpId>)>,
     pull: bool,
 ) -> Result<(), ttStatus> {
     use crate::mover::{ARG_COORDS, ARG_GRID_X, ARG_GRID_Y, ARG_MCAST_SITES};
@@ -9822,7 +10067,11 @@ fn expand_to(
         ops.push(MirOp::EndIf);
     }
 
-    pending.push((cb, site));
+    // The arrival's trip rate is the expand's own loop nest: the consumer
+    // may wait deeper (a resident block read across an inner loop) or not,
+    // but the DONE count must run once per expand, so the owed entry — and
+    // the Pop that releases it — are paced by this nest.
+    pending.push((cb, site, loops.to_vec()));
 
     pool.give(sbase);
     for op in ops {
