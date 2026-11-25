@@ -3390,15 +3390,25 @@ ignored**. Release `.so` rebuilt from this tree
 (`target/release/libskamandros.so`, sha256 prefix `b428a3bc21431d0d`)
 for the parent's ttsim corpus run.
 
-**Corpus status (for the parent's run).** Under these two fixes the six
-zyx2 explicit-spill shapes still refuse — none is silently widened, and
-no `INTERNAL_BUG` remains: wall n_sub=4/2 and n_sub=1 refuse at the
-derivation with `block {128,64,32} > len` (`TT_ERROR_CB_BLOCK` naming
-the true reason); the three small shapes refuse the same way (named
-extents 2/8/2 over len 1). The shapes are multi-slot-on-one-CB, which
-pointer-relative addressing (`fifo_rd_ptr + index`) cannot carry
-regardless of the checks — that is an example-side shape question, not
-a check question, and nothing here was widened to admit it.
+**Corpus status (measured 2026-11-25, ttsim compile via
+`the_accumulator_routes_compile_at_ffn_gate` against `.so`
+`b428a3bc21431d0d`).** All six explicit-spill shapes still refuse —
+none is silently widened, and no `INTERNAL_BUG` remains: wall n_sub=4
+`cb 22 block 128 > 4 pages`, n_sub=2 `cb 20 block 64 > 2 pages`,
+n_sub=1 `cb 19 block 32 > 1 pages`, small 8/8/2-n1 `cb 19 block 2 >
+1`, small 8/8/4-n2 `cb 20 block 8 > 1`, small 32/32/1-n2 `block 2 >
+1` — every one `TT_ERROR_CB_BLOCK` naming block vs len at the
+derivation site (previously: wall 4/2 `INTERNAL_BUG` via verify,
+n_sub=1/smalls the old hazards message). Unchanged neighbours: `l1
+partials` still `CB_UNBALANCED`, `token grid` still compiles, chunked
+still `PACING_DEADLOCK` (reg_sync territory, not this step), `param
+mut` still `TT_ERROR_PARSE` (negative control). The shapes are
+multi-slot-on-one-CB, which pointer-relative addressing
+(`fifo_rd_ptr + index`) cannot carry regardless of the checks — that
+is an example-side shape question, not a check question, and nothing
+here was widened to admit it. Isolation proof: worktree at this
+commit alone, `AGENT=1 cargo test --lib sync_cbs` → 23 passed, 0
+failed (scratch worktree removed afterwards).
 
 **Tree-state note (2026-11-25, crash recovery).** Two server restarts
 landed mid-step: the second left `refs/heads/main` pointing at a 0-byte
