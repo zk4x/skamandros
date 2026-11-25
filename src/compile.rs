@@ -41,6 +41,11 @@ pub fn compile(k: &Kernel) -> Result<Module, ttStatus> {
     // follows the tensor in DRAM.
     crate::lower::check_param_pages(k)?;
     let mut k = crate::mover::add_movers(k)?;
+    // Cross-chunk residency before the hand-offs are placed: a page one trip
+    // publishes and several chunk consumers read is dealt a private resident
+    // copy per consumer, so every buffer is published and consumed once per
+    // generation and the counters stay exact.
+    crate::residency::reside(&mut k)?;
     k.sync_cbs()?;
     crate::lock_dst::lock_dst(&mut k)?;
     let k = &k;

@@ -32,6 +32,7 @@ mod pacing;
 mod program_cache;
 mod quasar_mover;
 mod queue;
+mod residency;
 mod riscv;
 mod runtime;
 mod slab;
