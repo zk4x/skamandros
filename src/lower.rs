@@ -7259,7 +7259,11 @@ fn mod_body(role: &mut Vec<MirOp>) {
 fn sfp_rows(shape: RegShape, at: OpId) -> Result<Vec<u32>, ttStatus> {
     Ok(match shape {
         RegShape::Tile => (0..DST_ROWS).step_by(2).collect(),
-        RegShape::Row => vec![0],
+        // One `SFPLOAD` covers four `Dst` rows × eight columns (even or
+        // odd), so a row body's 32 datums need both halves: the even
+        // columns at `row` and the odd columns at `row + 2`. A tile walks
+        // all sixteen row pairs this way; a row walks its one pair.
+        RegShape::Row => vec![0, 2],
         RegShape::Column => {
             let _ = at;
             eprintln!("libskamandros: {}: lane body at {at} over {shape:?}: a column has no row walk (its 32 datums are one lane column)", ttStatus::TT_TODO_ACCESS_SHAPE);
@@ -10905,6 +10909,19 @@ endloop
         assert_eq!(run(9, 10, 10), 0, "below a point span is outside");
         assert_eq!(run(11, 10, 10), 0, "above a point span is outside");
         assert_eq!(run(0, 0, 11), 1, "column 0 of a full row is inside");
+    }
+
+    /// One `SFPLOAD` covers four `Dst` rows × eight columns (even or odd), so
+    /// a row body's 32 datums need the even half and the odd half: the row
+    /// walks `[0, 2]`, two halves of the same four-row group.
+    #[test]
+    fn a_row_lane_body_walks_both_column_halves() {
+        let at = crate::ir::OpId(0);
+        assert_eq!(
+            sfp_rows(RegShape::Row, at).unwrap(),
+            vec![0, 2],
+            "a row loads its even columns and its odd columns"
+        );
     }
 }
 

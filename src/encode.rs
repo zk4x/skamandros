@@ -2768,6 +2768,17 @@ fn pack_config(
             PackMask::Row => 1,
         },
     )?;
+    if mask == PackMask::Col && !narrow {
+        // A 32-bit row value occupies two `Dst` rows, and the second row
+        // must use the pass-through mask too: the first row alone is what
+        // tt-metal's `REDUCE_COL` mask keeps (`llk_pack_common.h`, mapping
+        // `0x1`), while a 1x32 row is mapping `0x5`.
+        config_set(
+            words,
+            pack0::TILE_ROW_SET_MAPPING_1_row_set_mapping_1,
+            1,
+        )?;
+    }
     config_set(words, alu::ALU_ACC_CTRL_Fp32_enabled, u32::from(!narrow))?;
     if mask == PackMask::Row {
         for field in [
@@ -4704,6 +4715,35 @@ mod tests {
             assert_eq!(read(pack0::PCK_DEST_RD_CTRL_Read_32b_data), read_32b);
             assert_eq!(read(pack0::PCK_DEST_RD_CTRL_Read_int8), 0);
             assert_eq!(read(pack0::PCK_DEST_RD_CTRL_Round_10b_mant), 0);
+        }
+    }
+
+    /// A row pack's edge mask passes whole rows: a 32-bit row value occupies
+    /// two `Dst` rows, so the second row selects the pass-through mask too
+    /// (tt-metal's `REDUCE_COL`-untilize `0x5`, `llk_pack_common.h`); a 16-bit
+    /// row is one row and keeps the single-row mask.
+    #[test]
+    fn a_row_pack_passes_as_many_rows_as_the_bank_holds() {
+        for (dst_is_16_bit, mapping_1) in [(false, 1), (true, 0)] {
+            let mut words = ConfigWords::new();
+            pack_config(&mut words, DType::F32, dst_is_16_bit, PackMask::Col).unwrap();
+            let read = |field: tt_isa::cfg::ConfigField| {
+                let (_, word) = words
+                    .words()
+                    .iter()
+                    .find(|(at, _)| *at == field.addr32())
+                    .expect("pack_config writes every field it names");
+                field.extract(*word)
+            };
+            assert_eq!(
+                read(pack0::TILE_ROW_SET_MAPPING_1_row_set_mapping_0),
+                1
+            );
+            assert_eq!(
+                read(pack0::TILE_ROW_SET_MAPPING_1_row_set_mapping_1),
+                mapping_1
+            );
+            assert_eq!(read(pack0::PCK_EDGE_OFFSET_SEC1_mask), 0xFFFF);
         }
     }
 

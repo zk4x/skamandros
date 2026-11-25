@@ -2004,6 +2004,46 @@ remains the undiagnosed expand-path race (async greens vs depth-1
 exact, so it is split-specific, not backend-global.
 
 ## 59. Residency does not cover the ring's `per > 1` case (2026-11-25, read off the code, no code change)
+## 60. Walk+pack: the row page is whole on silicon (2026-11-25, card datum)
+
+**Ordered.** `sfp_rows(Row)` over `[0, 2]`; the pack moves two rows. Gate: the
+`neg` row probe fully green.
+
+**What the tiled I/O showed.** The first ttsim runs used a linear 128-byte
+image and read the failure as "pack moves one row": lanes 16–31 zero with the
+walk fixed. That reading was wrong — the parameter is a tiled plane, so the
+row's halves live at tile offsets `0..16` and `256..272` (bytes `+0`/`+1024`,
+as `a_gather_is_pure_data_movement` stages them). A linear image leaves the
+second face row zero whatever the kernel does. The probe
+(`tests/neg_row_probe.rs`: neg, identity load→store, copy-only reader+writer)
+now uploads and checks tiled; the copy-only twin is green on a pristine mover,
+so the gate measures the lane walk and the pack only.
+
+**Change.** `lower.rs::sfp_rows(Row)` = `vec![0, 2]`: one `SFPLOAD` covers four
+`Dst` rows × eight columns (even or odd, `ttsim/src/tensix.cpp`'s lane map),
+so the row body needs both halves. `encode.rs::pack_config`: a 32-bit `Col`
+pack sets `row_set_mapping_1` too (mapping `0x5`, tt-metal's 1x32-row
+`REDUCE_COL`-untilize in `llk_pack_common.h`); a 16-bit `Col` keeps the
+single-row mask, so narrow kernels are bit-identical. Pinned by
+`a_row_lane_body_walks_both_column_halves` (`lower.rs`) and
+`a_row_pack_passes_as_many_rows_as_the_bank_holds` (`encode.rs`).
+
+**Numbers.** ttsim (Nov-21 build): neg/identity/copyonly **0 of 32 wrong**
+each. Card (p100a, one `flock` process, `timeout 70`): the same three,
+**0 of 32 wrong each** — the ordered gate is green, no alternation, second
+half from the row page. Lib: **156 passed, 0 failed, 3 ignored** (154 + the 2
+new). `SKAM_EDGES=1` on `programs/ksplit_c4.ir` and
+`programs/gdn_fused_full.ir`: byte-identical before/after (only the
+filtered-count lines differ by the 2 new tests). Narrow/row e2e on ttsim
+(neg-tile, broadcast row add/mul, gather, scatter, row-run, fanout, sum/max
+row/col, bf16 folds, acc reuse, live-row head): 14 passed, 2 pre-existing
+ignores.
+
+**Boundary.** A `bf16` `1,32` buffer is still refused at compile
+(`TT_TODO_ACCESS_SHAPE`, half-row not 64-congruent), so no narrow-kernel pack
+changes shape; the `!narrow` gate is what keeps that true by construction.
+
+## 59. The datum-width lever is dead; the row page needs an even+odd walk and a 2-row pack (2026-11-25, ttsim datum)
 
 **Question (zyx2 order).** Whether the landed residency planner
 (`src/residency.rs`, §53) already covers ring residency across
