@@ -1067,10 +1067,16 @@ impl Kernel {
                             continue;
                         }
                         let mut common = 0usize;
-                        while common < stack.len()
-                            && common < consumer.stack.len()
-                            && stack[common] == consumer.stack[common]
-                        {
+                        while common < stack.len() && common < consumer.stack.len() {
+                            // Loop identity is segment-local: `add_movers`
+                            // rebuilds every loop per segment, so a producer
+                            // loop and its consumer never share an `OpId`.
+                            // The bound is what trips the same number of
+                            // times, and bounds live in the prologue, which
+                            // the mover shares, never duplicates.
+                            if !same_scope(self, stack[common], consumer.stack[common])? {
+                                break;
+                            }
                             common += 1;
                         }
                         if common >= stack.len() || common >= consumer.stack.len() {
@@ -2674,6 +2680,30 @@ fn consumer_cb(consumers: &[Consumer], load: OpId) -> Result<OpId, ttStatus> {
             eprintln!("libskamandros: sync_cbs: load {load} is not a consumer");
             ttStatus::TT_INTERNAL_BUG
         })
+}
+
+/// Whether two loop ops name the same scope level: the same bound value
+/// (the same `OpId`, which the mover shares across segments — bounds live in
+/// the prologue, never duplicated) or two bounds folding to the same
+/// constant. Loop `OpId` identity is segment-local (`add_movers` rebuilds
+/// every loop per segment), so it must not be compared; the bound is what
+/// trips the same number of times. Two distinct run-time bounds stay
+/// distinct: with no folded value there is nothing proving equal trips.
+fn same_scope(k: &Kernel, a: OpId, b: OpId) -> Result<bool, ttStatus> {
+    if a == b {
+        return Ok(true);
+    }
+    let (Op::Loop { bound: ba, .. }, Op::Loop { bound: bb, .. }) = (k.at(a), k.at(b)) else {
+        eprintln!("libskamandros: sync_cbs: {a} or {b} is not a loop");
+        return Err(ttStatus::TT_INTERNAL_BUG);
+    };
+    if ba == bb {
+        return Ok(true);
+    }
+    Ok(match (k.const_i32(*ba), k.const_i32(*bb)) {
+        (Some(x), Some(y)) => x == y,
+        _ => false,
+    })
 }
 
 /// A loop's scope key: its bound's folded value, or `None` when the bound is

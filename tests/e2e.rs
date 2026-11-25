@@ -15678,3 +15678,177 @@ grid 1,1
         let _ = unload(short, &mut err);
     }
 }
+
+/// The zyx2 dense staged-A shape (8 K-blocks x 8 tiles x 4 tokens, group 4):
+/// the token group is the outer loop, its 32 `A` pages fill once per group
+/// trip, and the site's tile walk consumes the resident pages. Before the
+/// bound-keyed fill scoping this refused in pacing (`Reader: CbReserve(cb1)`
+/// vs `Unpack: CbWait(cb0, 32)`); after it the fill publishes per group trip
+/// and paces. Bit-exact on the simulator against a host tile reference.
+fn dense_staged_small_text() -> String {
+    let (kb, nt, tok, group) = (8usize, 8usize, 4usize, 4usize);
+    let (nx, ny) = (8usize, 1usize);
+    let mut t = String::new();
+    let mut w = |s: String| {
+        t.push_str(&s);
+        t.push('\n');
+    };
+    w(format!("grid {nx},{ny}"));
+    w(format!("%pa = param bf16 {}", tok * kb * 1024));
+    w(format!("%pb = param bf16 {}", kb * nt * 1024));
+    w(format!("%pc = param f32 {}", tok * nt * 1024));
+    w(format!("%baAll = buffer bf16 32,{}", 32 * group * kb));
+    w("%bb = buffer bf16 32,32".into());
+    w("%bo = buffer f32 32,32".into());
+    for p in 0..group {
+        w(format!("%acc{p} = acc f32 32,32"));
+    }
+    w("%zero = const f32 0".into());
+    w(format!("%nkb = const i32 {kb}"));
+    w(format!("%nt = const i32 {nt}"));
+    w(format!("%group = const i32 {group}"));
+    w(format!("%cgroup = const i32 {group}"));
+    w(format!("%ntg = const i32 {}", tok / group));
+    for p in 1..group {
+        w(format!("%cmk{p} = const i32 {}", p * kb));
+        w(format!("%cmt{p} = const i32 {}", p * nt));
+    }
+    for p in 1..group {
+        w(format!("%cslot{p} = const i32 {p}"));
+    }
+    w(format!("%nx = const i32 {nx}"));
+    w(format!("%sites = const i32 {}", nx * ny));
+    w("%one = const i32 1".into());
+    w("%izero = const i32 0".into());
+    w("%gx = grid.x".into());
+    w("%gy = grid.y".into());
+    w("%srow = mul %gy %nx".into());
+    w("%site = add %srow %gx".into());
+    w(format!("%nitems = const i32 {nt}"));
+    w("%base = div %nitems %sites".into());
+    w("%rem = mod %nitems %sites".into());
+    w("%lt = cmplt %site %rem".into());
+    w("%binc = sel %lt %one %izero".into());
+    w("%per = add %base %binc".into());
+    w("%bst0 = mul %base %site".into());
+    w("%bmn = sel %lt %site %rem".into());
+    w("%start = add %bst0 %bmn".into());
+    w("%tg = loop %ntg".into());
+    w("  %m0 = mul %tg %group".into());
+    w("  %cm0 = mul %m0 %nt".into());
+    w("  %am0 = mul %m0 %nkb".into());
+    w("  %kf = loop %nkb".into());
+    w("    %amk = add %am0 %kf".into());
+    for p in 1..group {
+        w(format!("    %ap{p} = add %amk %cmk{p}"));
+    }
+    w("    %skf = mul %kf %cgroup".into());
+    for p in 1..group {
+        w(format!("    %skf{p} = add %skf %cslot{p}"));
+    }
+    w("    copy 32,32 %baAll [%skf] = %pa [%amk]".into());
+    for p in 1..group {
+        w(format!("    copy 32,32 %baAll [%skf{p}] = %pa [%ap{p}]"));
+    }
+    w("  endloop".into());
+    w("  %s = loop %per".into());
+    w("    %t = add %start %s".into());
+    for p in 0..group {
+        w(format!("    store 32,32 %acc{p} = %zero"));
+    }
+    w("    %k = loop %nkb".into());
+    w("      %sk = mul %k %cgroup".into());
+    for p in 1..group {
+        w(format!("      %sk{p} = add %sk %cslot{p}"));
+    }
+    w("      %kt = mul %k %nt".into());
+    w("      %pbk = add %kt %t".into());
+    w("      copy 32,32 %bb [0] = %pb [%pbk]".into());
+    for p in 0..group {
+        let slot = if p == 0 {
+            "%sk".to_string()
+        } else {
+            format!("%sk{p}")
+        };
+        w(format!("      load 32,32 %a{p} = %baAll [{slot}]"));
+    }
+    w("      load 32,32 %b = %bb [0]".into());
+    for p in 0..group {
+        w(format!("      matmul %acc{p} %a{p} %b"));
+    }
+    w("    endloop".into());
+    w("    %ct = add %cm0 %t".into());
+    for p in 0..group {
+        let page = if p == 0 {
+            "%ct".to_string()
+        } else {
+            w(format!("    %ctp{p} = add %ct %cmt{p}"));
+            format!("%ctp{p}")
+        };
+        w(format!("    %o{p} = add %acc{p} %zero"));
+        w(format!("    store 32,32 %bo [0] = %o{p}"));
+        w(format!("    copy 32,32 %pc [{page}] = %bo [0]"));
+    }
+    w("  endloop".into());
+    w("endloop".into());
+    t
+}
+
+#[test]
+fn dense_staged_a_fill_is_bit_exact_on_the_simulator() {
+    let (kb, nt, tok, group) = (8usize, 8usize, 4usize, 4usize);
+    let program = dense_staged_small_text();
+    // Small integers: exact in bf16, and every product and sum below stays
+    // exact in f32, so the gate is bit-exact, not a tolerance.
+    let mut a_pages = vec![0u16; tok * kb * 1024];
+    for tk in 0..tok * kb {
+        for i in 0..1024 {
+            a_pages[tk * 1024 + i] = truncate_to_bf16(((tk + i) % 7) as f32 - 3.0);
+        }
+    }
+    let mut b_pages = vec![0u16; kb * nt * 1024];
+    for kbp in 0..kb * nt {
+        for i in 0..1024 {
+            b_pages[kbp * 1024 + i] = truncate_to_bf16(((kbp + i) % 5) as f32 - 2.0);
+        }
+    }
+    let a_bytes: Vec<u8> = a_pages.iter().flat_map(|h| h.to_le_bytes()).collect();
+    let b_bytes: Vec<u8> = b_pages.iter().flat_map(|h| h.to_le_bytes()).collect();
+    let out = run_kernel_tensors(&program, &[&a_bytes, &b_bytes], tok * nt * 1024 * 4);
+    let got: Vec<f32> = out
+        .chunks_exact(4)
+        .map(|c| f32::from_le_bytes(c.try_into().unwrap()))
+        .collect();
+    assert_eq!(got.len(), tok * nt * 1024);
+    let af: Vec<f32> = a_pages
+        .iter()
+        .map(|h| f32::from_bits((*h as u32) << 16))
+        .collect();
+    let bf: Vec<f32> = b_pages
+        .iter()
+        .map(|h| f32::from_bits((*h as u32) << 16))
+        .collect();
+    // Grid 8,1 over 8 tiles: site s owns tile s, one group trip (ntg = 1).
+    for s in 0..nt {
+        for p in 0..group {
+            let mut want = vec![0.0f32; 1024];
+            for k in 0..kb {
+                let prod = tile_matmul(
+                    &af[(p * kb + k) * 1024..(p * kb + k + 1) * 1024],
+                    &bf[(k * nt + s) * 1024..(k * nt + s + 1) * 1024],
+                );
+                for i in 0..1024 {
+                    want[i] += prod[i];
+                }
+            }
+            for i in 0..1024 {
+                let at = (p * nt + s) * 1024 + i;
+                assert_eq!(
+                    got[at], want[i],
+                    "token {p} tile {s} datum {i}: got {}, want {}",
+                    got[at], want[i]
+                );
+            }
+        }
+    }
+}

@@ -4606,3 +4606,78 @@ the rule is satisfied by construction (paired emission) plus proof
 3 ignored** (191 pre-existing on this HEAD + the 2 new). Siblings'
 in-flight hunks in the same files untouched: this commit stages only the
 two probe hunks (`src/sync_cbs.rs`, `src/pacing.rs`) plus this entry.
+
+## 98. Dense-staged fill: bound-keyed scoping fixes both blocks; no pacing-rule change (2026-11-25, fix + sim value gate, card wall owed)
+
+**Order (owner).** Try BOTH solutions for the dense-staged fill and keep
+what works: (1) fix the loop-identity keying so producer/consumer resolve
+to the same loop; (2) a pacing rule covering multi-page fills. Gates: lib
+green, ttsim compiles, card wall under the standard protocol, tiny-first.
+No `MirOp`/encoding/pass-order change (none needed; none made).
+
+**Shape (zyx2 `dense_prefill_staged_program`, 8 K-blocks x 8 tiles x 4
+tokens, group 4).** The token group is the outer loop; its 32 `A` pages
+fill once per group trip into `%baAll` and the site's tile walk consumes
+the resident pages. Recorded blocks: (a) the whole-fill version deadlocks
+in pacing (`Reader: CbReserve(cb1, 1)` vs `Unpack: CbWait(cb0, 32)` —
+waits all 32 fill pages at once while the depth-1 CB publishes one at a
+time); (b) the OpId-identity question — `add_movers` duplicates the loop
+(producer OpId 48 vs consumer OpId 132, same bound OpId 19), so the fill
+rule trips on identity.
+
+**What the two blocks have in common (measured, not inferred).** The fill
+rule's common-scope walk (`build_runs`) compared loop `OpId`s. `add_movers`
+rebuilds every loop per segment, so a producer loop and its consumer never
+share an `OpId`: the common prefix is always `[]`, the fill is scoped to
+the whole program, and one 32-page hand-off spans all trips. Pre-fix
+streams on the byte-identical text (probed in a clean worktree, removed
+after):
+
+- Reader: `Reserve(0,32)` … per-trip fills … per-trip `Reserve(1,1)` /
+  `Push(1,1)` cb1 traffic … `Push(0,32)` at the very END;
+- Unpack: `Wait(0,32)` at the very top … per-trip cb1 traffic …
+  `Pop(0,32)` at the very end.
+
+The deadlock is genuine: the Reader's per-trip cb1 reserve needs the
+Unpacker's cb1 pop, the Unpacker is stuck at `Wait(0,32)`, and the
+`Push(0,32)` it waits for sits after every trip including the cb1 traffic
+that blocks it. Pacing is right to refuse — a placement that publishes
+after the traffic that needs the wait is unpaceable at any CB depth, so
+no pacing-model change can admit it. That closes solution (2): refused
+by mechanism, not by tuning. What already guards a fill larger than its
+CB stays (`pages > len` → `TT_ERROR_CB_UNBALANCED`).
+
+**Fix (solution (1), `src/sync_cbs.rs`, bodies only).** New `same_scope`
+helper beside `scope_key`, used for the common-prefix walk: two loop ops
+name the same level iff they carry the same bound `OpId` (bounds live in
+the prologue, which the mover shares, never duplicates) or fold to the
+same constant. Loop-`OpId` identity is segment-local and is never
+compared. Two distinct run-time bounds stay distinct (no folded value, no
+proven equal trips), so
+`a_cb_moved_by_two_different_bounds_is_refused` still refuses. Post-fix
+the fill scopes to `[%tg]`: per-trip `Reserve(0,32)` → fills →
+`Push(0,32)` on the Reader against per-trip `Wait(0,32)` … cb1 traffic …
+`Pop(0,32)` on the Unpack — publish-before-wait inside every trip, no
+foreign reservation between a fill and its push. `pacing::check` accepts
+the identical text it refused before; no pacing file touched.
+
+**Gates (this tree, with siblings' in-flight hunks present).**
+`AGENT=1 cargo test --lib`: **193 passed, 0 failed, 3 ignored**.
+`dense_staged_a_fill_is_bit_exact_on_the_simulator` (new, `tests/e2e.rs`,
+Nov-21 ttsim, release): the staged body against a host tile reference,
+**all 32768 datums bit-exact** (bf16-exact small ints, f32 accumulate).
+Pre-fix pin: the same 2576-byte text gives `sync_cbs Ok` + pacing
+`TT_ERROR_PACING_DEADLOCK` with the exact `Reader[235] CbReserve(cb1,1)`
+/ `Unpack[0] CbWait(cb0,32)` cycle the zyx2 record names (clean-worktree
+probe, removed after). The interleaved 4-tile variant stays rejected
+(35 vs 21.5 ms, zyx2 KERNELS.md — untouched by this change).
+
+**Owed to the parent.** The card wall comparison against the landed
+21.5 ms body (zyx2 harness, model shapes): the card was held by a
+sibling's `flock` e2e run throughout this turn, so no silicon was spent;
+the tiny-shape silicon proof (compile + one launch, standard protocol)
+and the zyx2-side wall gate are the next runs. Siblings' dirty hunks
+(`src/ir.rs`, `src/lower.rs`, `src/optimize.rs`, the coalesce region of
+`src/sync_cbs.rs`, `tests/e2e.rs` areas outside this entry's two hunks)
+untouched: this commit stages only the `sync_cbs.rs` fix, the new e2e
+test, and this entry.
