@@ -3316,3 +3316,103 @@ and is untouched by this change (cfg(test)-only addition: the release
 holding at most ~7 accs plus streaming/scratch live at once (4-acc
 groups measured fitting), or the approved explicit-spill sectioning
 above. Anything smaller than that still refuses.
+
+## 76. Narrow-spill: `check_hazards` narrowed to self-wait/simultaneous-liveness, fusion refuses blocks it cannot hand off (2026-11-25, fix + 5 tests, host-side only)
+
+**Order (parent handover on zyx2 `613d0b3c`).** (1) `sync_cbs::check_hazards`
+over-fires on the valid single-page loop-carried spill — narrow its "two
+ring slots" model to same-trip self-wait / simultaneous liveness (the
+`cb_prev_max` citation describes simultaneous liveness, not carried
+values); genuinely-invalid shapes keep refusing, pinned by tests both
+sides. (2) Fix the pass-vs-verify inconsistency where legal single-page
+text gets fused into a block the parser refuses (`block 128 > 4 pages`
+-> `INTERNAL_BUG` at wall n_sub=4/2): the fusion and the parser must agree
+on what a legal block is. No MirOp/encoding/pass-order change (none
+needed); no card (host-side proof only).
+
+**What the reference says (read first, per order).**
+`tt_metal/hw/inc/api/dataflow/dataflow_api.h`: `cb_reserve_back` blocks
+until `fifo_num_pages - (received - acked) >= n`, `cb_wait_front` until
+`received - acked >= n`; `cb_push_back`/`cb_pop_front` move the pointers,
+which wrap at the fifo limit; per-cycle push/pop totals must equal the
+fifo size. A CB is a counter FIFO, not two ring slots. `lower.rs`
+`page_offset` computes compute-side addresses exactly as tt-metal's
+`get_tile_l1_byte_address`: `(fifo_rd_ptr + fifo_page_size *
+tile_index)` — constant indices sit ON TOP of the advancing pointer, so
+absolute slot indices are stable only while the pointer is (len-1 CBs,
+mod-1 wraparound; prologue regions before the first pop).
+
+**Fix 1 — `check_hazards` first shape (`src/sync_cbs.rs`).** The old rule
+refused every 1-page body-read-before-write with an epilogue read ("three
+consumers, two ring slots"). It now allows the shape when each wait has a
+strictly-earlier push, and refuses only the two same-trip deadlocks the
+totals cannot see: (a) a first read with no publish of its page at a
+smaller program position (trip 0 self-waits on the trip's own write —
+with the caveat below); (b) two reads of one page before the body's
+publish (the second read waits for a push the trip makes only once —
+the one-page analogue of the `cb_prev_max`/`cb_cur_max` simultaneous
+liveness). Per-page keying (`Option<u32>`, dynamic = unprovable =
+no-prologue) is what lets the rule see pages where the cb-wide fill
+rule cannot. The untouched second shape (`Src`-reader) is unchanged.
+
+**Caveat (recorded, not worked around).** A fully prologue-less spill is
+refused EARLIER by the scan's fill rule
+(`TT_TODO_CB_READ_OUTSIDE_LOOP`: no producing loop ends before the
+read), so the hazards self-wait arm is the backstop for the page-specific
+remainder (dynamic-index prologue publishing an unprovable page). Both
+refusals are loud; neither is silent.
+
+**Fix 2 — `derive_blocks` (`src/sync_cbs.rs`).** When the derived block
+exceeds the cb's `len`, the derivation now refuses loudly with
+`TT_ERROR_CB_BLOCK` (naming block vs len) instead of stamping a block
+the parser refuses (`ir.rs:1627`) and letting `verify` report the pass's
+own program as `INTERNAL_BUG`. A block wider than the cb can never be
+handed off (no reserve of that many pages passes against that depth),
+so no valid program is lost; per-access fallback is deliberately NOT
+taken (constant slots past `len` address outside the cb's L1 — silent
+smash, not a fix). Parser, fusion and verify now agree: every stamped
+block satisfies `block <= len`.
+
+**Tests (all in `src/sync_cbs.rs`, `balance()` = parse + movers +
+`sync_cbs`).** Valid compiles: `a_single_page_loop_carried_spill_with_a_
+prologue_is_accepted`. Invalid refuses: `a_spill_whose_prologue_misses_
+its_page_is_refused` + `a_loop_carried_spill_without_a_prologue_is_
+refused` (self-wait family, hazards arm + fill rule respectively),
+`a_second_read_before_the_publish_is_refused` (simultaneous liveness),
+`a_derived_block_wider_than_its_cb_is_refused` (fusion/parser
+agreement). The pre-existing invalid-shape pins are untouched
+(`a_block_wider_than_its_cb_is_refused_at_parse`,
+`a_tail_write_after_the_loops_page_is_refused`, ring wraps,
+`a_fill_read_after_its_writer_loop_is_accepted` — all still green).
+
+**Gates.** `AGENT=1 cargo test --lib`: **181 passed, 0 failed, 3
+ignored**. Release `.so` rebuilt from this tree
+(`target/release/libskamandros.so`, sha256 prefix `b428a3bc21431d0d`)
+for the parent's ttsim corpus run.
+
+**Corpus status (for the parent's run).** Under these two fixes the six
+zyx2 explicit-spill shapes still refuse — none is silently widened, and
+no `INTERNAL_BUG` remains: wall n_sub=4/2 and n_sub=1 refuse at the
+derivation with `block {128,64,32} > len` (`TT_ERROR_CB_BLOCK` naming
+the true reason); the three small shapes refuse the same way (named
+extents 2/8/2 over len 1). The shapes are multi-slot-on-one-CB, which
+pointer-relative addressing (`fifo_rd_ptr + index`) cannot carry
+regardless of the checks — that is an example-side shape question, not
+a check question, and nothing here was widened to admit it.
+
+**Tree-state note (2026-11-25, crash recovery).** Two server restarts
+landed mid-step: the second left `refs/heads/main` pointing at a 0-byte
+object (a commit that died at 17:09:51) plus four more 0-byte objects,
+blocking all git ops. Recovery, verified against `.git/logs`: removed
+the five empty objects (no content to lose), repointed main at the
+reflog-recorded tip `c4cc83334`, `git reset` to clear the crashed
+commit's staging (a NUL-garbage line it had staged into NOTES.md, also
+present in the worktree). Pre-crash `status` shape restored
+bit-for-bit; this §76 entry is rewritten (its first write was lost
+with the page cache). No stash, branch or sibling hunk touched.
+
+**Collision note.** Siblings' in-flight hunks (`src/lower.rs`,
+`src/optimize.rs`, `src/sync_cbs.rs` coalesce region ~1844+,
+`tests/e2e.rs`) untouched: my hunks are `derive_blocks` (~428),
+`check_hazards` (~1280-1420) and the tests tail (~3236+), verified
+disjoint via `git diff` hunk headers before committing.

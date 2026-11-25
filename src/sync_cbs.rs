@@ -428,6 +428,24 @@ impl Kernel {
                     }
                 };
                 if pages > 1 {
+                    // A block larger than the cb could never be handed off: no
+                    // reserve of that many pages can pass against this depth,
+                    // so the fusion must refuse here, loudly, rather than stamp
+                    // a block the parser refuses and let `verify` report the
+                    // pass's own program as an internal bug.
+                    let len = match *self.at(cb) {
+                        Op::Cb { len, .. } => len,
+                        _ => {
+                            eprintln!(
+                                "libskamandros: sync_cbs: cb {cb} is not a cb"
+                            );
+                            return Err(ttStatus::TT_INTERNAL_BUG);
+                        }
+                    };
+                    if pages > len {
+                        eprintln!("libskamandros: cb {cb} block {pages} > {len} pages: the accesses name a wider block than the cb holds");
+                        return Err(ttStatus::TT_ERROR_CB_BLOCK);
+                    }
                     block.insert(cb, pages);
                 }
             }
@@ -1262,11 +1280,24 @@ impl Kernel {
         Ok(())
     }
 
-    /// Two shapes the hand-offs cannot express, refused before anything is
-    /// placed. A single-page cb read at a body's top, rewritten at its
-    /// bottom and read again after it has three consumers for two ring
-    /// slots; a load whose page a `Src` reader still needs cannot have
-    /// another read of the same page in between.
+    /// The two shapes a one-page hand-off cannot express, refused before
+    /// anything is placed. A load whose page a `Src` reader still needs cannot
+    /// have another read of the same page in between.
+    ///
+    /// A single-page cb read at a body's top, rewritten at its bottom and read
+    /// again after it is the loop-carried spill, and it is VALID when every
+    /// wait is satisfied by a strictly-earlier push: trip k's read sees trip
+    /// k-1's push (or the prologue's for trip 0), and the reserve sees the
+    /// freed page. tt-metal's CB is a counter FIFO (one page, two monotonic
+    /// pointers), not two ring slots, so one page is enough; `cb_prev_max` /
+    /// `cb_cur_max` are two CBs because prev AND cur are SIMULTANEOUSLY live
+    /// in the flash-decode rescale (`sdpa_flash_decode.cpp:534-544`,
+    /// `:566-574`) — not because a carried value needs two pages. Two
+    /// sub-shapes stay refused, both same-trip deadlocks a balance of totals
+    /// cannot see: a first read with no publish strictly before the body
+    /// (trip 0 waits for a push only the trip's own write makes), and two
+    /// reads of one page before the body's single publish (the second read
+    /// waits for a push the trip makes only once).
     fn check_hazards(
         &self,
         write_info: &BTreeMap<OpId, (OpId, Vec<OpId>, Option<u32>, bool)>,
@@ -1276,22 +1307,22 @@ impl Kernel {
         block: &BTreeMap<OpId, u32>,
     ) -> Result<(), ttStatus> {
         // A single-page cb that a body reads at the top and rewrites at the
-        // bottom, and that is read again after that loop, has three consumers and
-        // only two ring slots: the post-loop read cannot be given a hand-off of
-        // its own, so it lands on the page the body's last read took. tt-metal
-        // never carries a value that way -- `cb_prev_max`/`cb_cur_max` are a
-        // ping-pong pair and the ring pointer rotates the page
-        // (`sdpa_flash_decode.cpp:565-575`, `move_block<true>(cb_cur_max,
-        // cb_prev_max, ...)`). Refuse it, and say what to state instead: two
-        // pages, so the body's read, the body's write and the epilogue read each
-        // land on a page the pointer rotated to.
+        // bottom, and that is read again after that loop, is the loop-carried
+        // spill: valid when a publish strictly before the body covers trip 0
+        // and one publish per trip covers the rest. Refuse the two shapes
+        // where a wait has no strictly-earlier push: no publish before the
+        // body (trip 0 self-waits on the trip's own write), and two reads of
+        // one page before the body's publish (the second read self-waits the
+        // same way).
         {
-            let mut writes_at: BTreeMap<OpId, Vec<(OpId, usize, Vec<OpId>)>> = BTreeMap::new();
-            for (at, (cb, stack, _, _)) in write_info {
+            let mut writes_at: BTreeMap<OpId, Vec<(OpId, usize, Vec<OpId>, Option<u32>)>> =
+                BTreeMap::new();
+            for (at, (cb, stack, page, _)) in write_info {
                 writes_at.entry(*cb).or_default().push((
                     *at,
                     position.get(at).copied().unwrap_or(0),
                     stack.clone(),
+                    *page,
                 ));
             }
             for (cb, writes) in &writes_at {
@@ -1302,30 +1333,60 @@ impl Kernel {
                 if pages != 1 {
                     continue;
                 }
-                for (write, write_at, body) in writes {
+                for (write, write_at, body, _) in writes {
+                    // The body's reads of this cb before its first write in
+                    // the body, per page named.
+                    let first_write = writes
+                        .iter()
+                        .filter(|(_, _, stack, _)| *stack == **body)
+                        .map(|(_, pos, _, _)| *pos)
+                        .min()
+                        .unwrap_or(*write_at);
+                    let mut before: BTreeMap<Option<u32>, Vec<OpId>> = BTreeMap::new();
                     for read in consumers {
                         if read.cb != *cb || read.stack != *body {
                             continue;
                         }
                         let read_at = position.get(&read.at).copied().unwrap_or(0);
-                        if read_at >= *write_at {
+                        if read_at >= first_write {
                             continue;
                         }
-                        // A read whose stack is a strict prefix of the body's.
-                        let epilogue = consumers.iter().any(|later| {
-                            later.cb == *cb
-                                && later.stack.len() < body.len()
-                                && body[..later.stack.len()] == later.stack[..]
+                        before.entry(read.page).or_default().push(read.at);
+                    }
+                    if before.is_empty() {
+                        continue;
+                    }
+                    // A read whose stack is a strict prefix of the body's.
+                    let epilogue = consumers.iter().any(|later| {
+                        later.cb == *cb
+                            && later.stack.len() < body.len()
+                            && body[..later.stack.len()] == later.stack[..]
+                    });
+                    if !epilogue {
+                        continue;
+                    }
+                    for (page, reads) in &before {
+                        if reads.len() > 1 {
+                            eprintln!(
+                                "libskamandros: cb {cb} ({:?}) page {page:?} is read {} times at {:?} before the body's publish at {write}: one page publishes once a trip, so the second read waits for a push the trip makes only once",
+                                self.names.get(cb),
+                                reads.len(),
+                                reads,
+                            );
+                            return Err(ttStatus::TT_ERROR_CB_BLOCK);
+                        }
+                        let first_read = reads[0];
+                        let read_at = position.get(&first_read).copied().unwrap_or(0);
+                        let prologue = writes.iter().any(|(_, pos, _, p)| {
+                            *p == *page && *pos < read_at
                         });
-                        if !epilogue {
-                            continue;
+                        if !prologue {
+                            eprintln!(
+                                "libskamandros: cb {cb} ({:?}) is read at {first_read} before its body's publish at {write} with no publish of page {page:?} before the body: trip 0 waits for a push only the trip's own write makes",
+                                self.names.get(cb),
+                            );
+                            return Err(ttStatus::TT_ERROR_CB_BLOCK);
                         }
-                        eprintln!(
-                            "libskamandros: cb {cb} ({:?}) is read at {} and rewritten at {write} in one loop body, then read again after it: one page cannot give the post-loop read its own hand-off. State two pages so the ring rotates the page (tt-metal's cb_prev_max / cb_max_1..2).",
-                            self.names.get(cb),
-                            read.at
-                        );
-                        return Err(ttStatus::TT_ERROR_CB_BLOCK);
                     }
                 }
             }
@@ -3095,6 +3156,175 @@ copy 32,32 %out [7] = %bo [7]
             Kernel::parse(text),
             Err(ttStatus::TT_ERROR_ACCESS_SHAPE),
             "an 8-page block over a 1-page cb"
+        );
+    }
+
+    /// The loop-carried spill through one page: a body reads the page at its
+    /// top, rewrites it at its bottom and the epilogue reads it again, with a
+    /// publish strictly before the body. tt-metal's CB is a counter FIFO, so
+    /// trip k's wait sees trip k-1's push and the shape compiles.
+    #[test]
+    fn a_single_page_loop_carried_spill_with_a_prologue_is_accepted() {
+        let text = "\
+grid 1,1
+%in = param f32 2048
+%out = param f32 2048
+%sp = buffer f32 32,32
+%bo = buffer f32 32,32
+%acc = acc f32 32,32
+%zero = const f32 0
+%n = const i32 4
+store 32,32 %acc = %zero
+store 32,32 %sp [0] = %acc
+%i = loop %n
+load 32,32 %v = %sp [0]
+%w = neg %v
+store 32,32 %sp [0] = %w
+endloop
+load 32,32 %r = %sp [0]
+%s = neg %r
+store 32,32 %bo [0] = %s
+copy 32,32 %out [0] = %bo [0]
+";
+        assert_eq!(balance(text), Ok(()), "a prologue-covered carried spill");
+    }
+
+    /// No publish before the body: trip 0's read waits for a push only the
+    /// trip's own write makes. The fill rule refuses the fully prologue-less
+    /// shape first (`TT_TODO_CB_READ_OUTSIDE_LOOP`: no producing loop ends
+    /// before the read); `check_hazards` is the backstop for the page-specific
+    /// remainder, pinned next.
+    #[test]
+    fn a_loop_carried_spill_without_a_prologue_is_refused() {
+        let text = "\
+grid 1,1
+%in = param f32 2048
+%out = param f32 2048
+%sp = buffer f32 32,32
+%bo = buffer f32 32,32
+%acc = acc f32 32,32
+%zero = const f32 0
+%n = const i32 4
+store 32,32 %acc = %zero
+%i = loop %n
+load 32,32 %v = %sp [0]
+%w = neg %v
+store 32,32 %sp [0] = %w
+endloop
+load 32,32 %r = %sp [0]
+%s = neg %r
+store 32,32 %bo [0] = %s
+copy 32,32 %out [0] = %bo [0]
+";
+        assert_eq!(
+            balance(text),
+            Err(ttStatus::TT_TODO_CB_READ_OUTSIDE_LOOP),
+            "trip 0 self-waits with no prologue publish"
+        );
+    }
+
+    /// The prologue publishes through a dynamic index, so nothing proves it
+    /// publishes the page the body carries: trip 0's read of page 0 has no
+    /// strictly-earlier push it can name. `check_hazards` refuses it here.
+    #[test]
+    fn a_spill_whose_prologue_misses_its_page_is_refused() {
+        let text = "\
+grid 1,1
+%in = param f32 2048
+%out = param f32 2048
+%pi = param i32 0
+%sp = buffer f32 32,32
+%bo = buffer f32 32,32
+%acc = acc f32 32,32
+%zero = const f32 0
+%n = const i32 4
+store 32,32 %acc = %zero
+store 32,32 %sp [%pi] = %acc
+%i = loop %n
+load 32,32 %v = %sp [0]
+%w = neg %v
+store 32,32 %sp [0] = %w
+endloop
+load 32,32 %r = %sp [0]
+%s = neg %r
+store 32,32 %bo [0] = %s
+copy 32,32 %out [0] = %bo [0]
+";
+        assert_eq!(
+            balance(text),
+            Err(ttStatus::TT_ERROR_CB_BLOCK),
+            "no page-0 publish before the body that carries page 0"
+        );
+    }
+
+    /// Two reads of one page before the body's publish: the second read waits
+    /// for a push the trip makes only once — the one-page analogue of the
+    /// simultaneous liveness tt-metal's `cb_prev_max`/`cb_cur_max` pair
+    /// carries on two CBs.
+    #[test]
+    fn a_second_read_before_the_publish_is_refused() {
+        let text = "\
+grid 1,1
+%in = param f32 2048
+%out = param f32 2048
+%sp = buffer f32 32,32
+%bo = buffer f32 32,32
+%acc = acc f32 32,32
+%zero = const f32 0
+%n = const i32 4
+store 32,32 %acc = %zero
+store 32,32 %sp [0] = %acc
+%i = loop %n
+load 32,32 %v = %sp [0]
+load 32,32 %u = %sp [0]
+%w = add %v %u
+store 32,32 %sp [0] = %w
+endloop
+load 32,32 %r = %sp [0]
+%s = neg %r
+store 32,32 %bo [0] = %s
+copy 32,32 %out [0] = %bo [0]
+";
+        assert_eq!(
+            balance(text),
+            Err(ttStatus::TT_ERROR_CB_BLOCK),
+            "two readers of one page with one publish a trip"
+        );
+    }
+
+    /// A derived block the cb cannot hold is refused where it is derived, not
+    /// stamped for the parser to refuse: `verify` must never see a program
+    /// its own parse rejects.
+    #[test]
+    fn a_derived_block_wider_than_its_cb_is_refused() {
+        let text = "\
+grid 1,1
+%in = param f32 2048
+%out = param f32 2048
+%sp = buffer f32 32,64
+%bo = buffer f32 32,32
+%acc = acc f32 32,32
+%zero = const f32 0
+%n = const i32 4
+store 32,32 %acc = %zero
+store 32,32 %sp [0] = %acc
+store 32,32 %sp [1] = %acc
+store 32,32 %sp [2] = %acc
+store 32,32 %sp [3] = %acc
+%i = loop %n
+load 32,32 %v = %sp [0]
+%w = neg %v
+store 32,32 %sp [0] = %w
+endloop
+load 32,32 %r = %sp [0]
+%s = neg %r
+store 32,32 %bo [0] = %s
+copy 32,32 %out [0] = %bo [0]
+";
+        assert_eq!(
+            balance(text),
+            Err(ttStatus::TT_ERROR_CB_BLOCK),
+            "four named slots fuse to a 4-page block over a 2-page cb"
         );
     }
 
