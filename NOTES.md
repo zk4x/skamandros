@@ -3912,3 +3912,66 @@ with the same unit, not scattered across commits).
 pairing rework first — my line + test land immediately after, verified
 against it — or reassign the whole pairing (push + pull) to one owner.
 Until ruled, no further pairing edits from this side.
+
+## 86. Variant (a) design: same-module cross-launch residency via install-zeroed tags (2026-11-25, design, no code yet)
+
+**Order (owner).** Build variant (a) in parallel with the pairing
+track; no waiting on it. The measurement body will use plain copies
+only (no expand), so the pairing rework is not on its gate path; what
+is gated host-side is gated, the rest is said plainly.
+
+**Premise, verified by reading (the datum that lets this exist).**
+Per-launch staging writes only args blocks, the live iface table
+(reinstalled from its pristine copy), semaphores and ring slots
+(`runtime.rs` descriptor staging; `plan_cbs` lays out CBs → iface →
+sites → coords → sems, all checked against `DATA.end`). CB *data*
+pages are never rewritten by staging — and bring-up quiesces cores
+and clears launch state but does NOT zero L1 DATA (`device.rs`
+`bring_up_blackhole`), so first-launch tags cannot rely on power-on
+state. Consequence: tags need install-time zeroing (host writes once
+per module install, precedent: `DESC_RESIDENT` zeroed "when it
+installs a module afresh"), and the tag check must live in the mover
+program around the DRAM issue. No MirOp or pass-order change: the
+branch is `IfNonZero` over an `IArith::Sub`, all existing ops.
+
+**Shape (v1, tight).** An eligible copy is inbound (`core ==
+Reader`), scalar lane (`lanes == 1`), tile unit (`unit` covers the
+page in one request), constant param page AND constant cb page
+(`const_i32` both offsets), read-only param (`m.params[ordinal]`
+is `ParamKind::Tensor`, never `TensorMut`). Weights are immutable
+during inference, so the version is constant: `tag == ordinal+1`
+means filled, `0` means empty — no per-launch generation scalar, and
+weight-update invalidation is an explicit non-goal (boundary below).
+Quasar target: residency off, plain copies (the Q4_0 path is
+Blackhole; recorded so it is not re-litigated).
+
+**Mechanism.** New planner in `prepare` (after the cb-mapping loop,
+before `m.plan_cbs`): finds eligible copies, mints one 1-page tag cb
+*only if at least one exists* (no eligible copies = byte-identical
+texts), records `Plan.resident: OpId -> tag slot` + `Plan.tag_cb`.
+`copy_to` consults the mark: `miss = tag - (ordinal+1)`;
+`IfNonZero(miss) { <existing request emission>; tag = ordinal+1 }`.
+The tag address comes from the tag cb's iface `WR_PTR` (stable: the
+tag cb never joins hand-offs, so its fifo never moves — same
+uniformity argument as the push page address). Hand-off counts are
+untouched (Reserve/Push/Wait/Pop all still execute; only the NoC
+issue is conditional), and `S5` stays consistent (the skipped issue
+skips its own increment; the unconditional hand-off drain still
+balances). One resident page per copy; a second copy sharing a page
+is refused loudly, never aliased.
+
+**Gates (in order).** (1) lib green + a compile test: eligible body
+lowers (tag cb present, requests wrapped). (2) ttsim 2-launch value
+gate: same module launched twice with DIFFERENT inputs — launch 2
+must output f(input-A) (stale resident reused), proving the skip AND
+cross-launch L1 survival in one shot; then same-input relaunches for
+the wall. (3) Card wall under the standard protocol (tiny gate
+first): resident vs plain bodies, exact byte/cycle accounting of the
+skipped DRAM bytes. (4) Keep faster vs variant (b)'s tie numbers,
+delete the loser (one step of generalization).
+
+**Open at implementation (named, not designed around).** Whether
+`MachineKernel::verify` accepts a cb that never joins hand-offs (the
+tag cb); if it refuses, the tag word moves into a spare word of an
+existing reservation instead of its own cb — same protocol, decided
+at build time from the refusal text.
