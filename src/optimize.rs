@@ -134,6 +134,85 @@ fn executions(ops: &[(Core, MirOp)], at: usize, role: Core) -> u128 {
     stack.iter().product()
 }
 
+/// Which over-capacity edges the L1-word carrier holds, and the word each of
+/// their hand-offs owns: `(edge, post site, take site)`, the sites being the
+/// `post_at`/`take_at` insert positions.
+///
+/// The old rule runs first, in the old order: a body the one-word carrier
+/// moved keeps its edge (and its single word) bit for bit. Past that, any
+/// edge may be carried, cheapest first: one word per seam entry and one per
+/// data entry it performs. A refusal names the true counts: the edges over
+/// the Sync Unit, the words they need, and the carrier's capacity.
+fn select_carrier(
+    edges: &[Edge],
+    seams: &[(Edge, usize, usize)],
+    data: &[(Edge, usize, usize, usize)],
+    free_len: usize,
+    post_at: &dyn Fn(usize) -> usize,
+    take_at: &dyn Fn(usize) -> usize,
+) -> Result<(Vec<Edge>, Vec<(Edge, usize, usize)>), ttStatus> {
+    let excess = edges.len().saturating_sub(free_len);
+    let mut carrier_edges: Vec<Edge> = Vec::new();
+    let mut carries: Vec<(Edge, usize, usize)> = Vec::new();
+    if excess == 0 {
+        return Ok((carrier_edges, carries));
+    }
+    for edge in edges {
+        if carrier_edges.len() >= excess {
+            break;
+        }
+        if edge.kind == EdgeKind::Seam
+            && seams.iter().filter(|(e, _, _)| e == edge).count() == 1
+            && !data.iter().any(|(e, _, _, _)| e == edge)
+        {
+            carrier_edges.push(*edge);
+        }
+    }
+    if carrier_edges.len() < excess {
+        let words_on = |edge: &Edge| -> usize {
+            seams.iter().filter(|(e, _, _)| e == edge).count()
+                + data.iter().filter(|(e, _, _, _)| e == edge).count()
+        };
+        let mut rest: Vec<(usize, Edge)> = edges
+            .iter()
+            .copied()
+            .filter(|edge| !carrier_edges.contains(edge))
+            .map(|edge| (words_on(&edge), edge))
+            .collect();
+        rest.sort_unstable();
+        for (_, edge) in rest.into_iter().take(excess - carrier_edges.len()) {
+            carrier_edges.push(edge);
+        }
+    }
+    for &(edge, post, take) in seams {
+        if carrier_edges.contains(&edge) {
+            carries.push((edge, post_at(post), take_at(take)));
+        }
+    }
+    for &(edge, post, take, _) in data {
+        if carrier_edges.contains(&edge) {
+            carries.push((edge, post_at(post), take_at(take)));
+        }
+    }
+    let cap = crate::lower::L1_SEMS.saturating_sub(crate::lower::L1_SEMS_RESERVED);
+    if carries.len() > usize::from(cap) {
+        for (i, e) in edges.iter().enumerate() {
+            eprintln!("SKAM_EDGES_OVER sem{i} = {e:?}");
+        }
+        for (edge, post, take) in seams {
+            eprintln!("SKAM_EDGES_OVER seam {edge:?} post@{post} take@{take}");
+        }
+        for (edge, post, take, epoch) in data {
+            eprintln!("SKAM_EDGES_OVER data {edge:?} post@{post} take@{take} epoch@{epoch}");
+        }
+        return Err(crate::status::internal_bug(format_args!(
+            "reg_sync: {excess} edge(s) over the Sync Unit's {free_len} need {} L1 words, more than the {cap} L1 semaphores after the reserve",
+            carries.len()
+        )));
+    }
+    Ok((carrier_edges, carries))
+}
+
 pub fn reg_sync(m: &mut MachineKernel) -> Result<(), ttStatus> {
     // The pass inserts hand-offs between ops, so it works on the order as a
     // vector and rebuilds the slab at the end.
@@ -555,57 +634,25 @@ pub fn reg_sync(m: &mut MachineKernel) -> Result<(), ttStatus> {
         }
     }
     // The edges the Sync Unit cannot hold are carried by the L1-word handshake.
-    // A carrier word is a one-token flag (`L1Post` sets, `L1Wait` takes,
-    // `L1WaitFree` waits for the take), so an edge may only be carried when it
-    // is one Seam: a single post and a single take per body iteration. A Wrap
-    // starts with one token per hand-off the body performs and a data edge's
-    // takes batch, both of which need the Sync Unit's counted value. The mask
-    // edge (`Math -> Unpack Seam`) is one such Seam; the selection prefers the
-    // edges with the fewest hand-offs so the cheapest edge is the one moved.
+    // Every carried hand-off gets its own word — one per seam entry and one
+    // per data entry — so take-consumes-own-post holds with token identity:
+    // each word is posted once and taken once per pass, exactly like one
+    // token on its own counter, and the Sync Unit's rank/batch counting is
+    // only needed where tokens stay fungible. A word is a one-token flag
+    // (`L1Post` sets, `L1Wait` takes, `L1WaitFree` waits for the take); a hand
+    // inside a loop body cycles its word once a trip, with the guard as the
+    // backpressure. Posts on one edge run in the producer's stream order and
+    // takes in the consumer's, so waiting on the word of the take's own post
+    // implies every earlier post ran: one wait per hand-off replaces the
+    // batched waits. The selection prefers the edges with the fewest hand-offs
+    // so the cheapest edge is the one moved.
     let excess = edges.len().saturating_sub(free.len());
-    let mut carrier_edges: Vec<Edge> = Vec::new();
-    if excess > 0 {
-        let mut candidates: Vec<(usize, Edge)> = edges
-            .iter()
-            .enumerate()
-            .filter(|(_, edge)| {
-                edge.kind == EdgeKind::Seam
-                    && seams.iter().filter(|(e, _, _)| e == *edge).count() == 1
-                    && !data.iter().any(|(e, _, _, _)| e == *edge)
-            })
-            .map(|(i, edge)| (i, *edge))
-            .collect();
-        candidates.sort_unstable();
-        if candidates.len() < excess {
-            for (i, e) in edges.iter().enumerate() {
-                eprintln!("SKAM_EDGES_OVER sem{i} = {e:?}");
-            }
-            for (edge, post, take) in &seams {
-                eprintln!("SKAM_EDGES_OVER seam {edge:?} post@{post} take@{take}");
-            }
-            for (edge, post, take, epoch) in &data {
-                eprintln!("SKAM_EDGES_OVER data {edge:?} post@{post} take@{take} epoch@{epoch}");
-            }
-            return Err(crate::status::internal_bug(format_args!(
-                "reg_sync: {excess} edge(s) over the Sync Unit's {} could not be carried: the L1 carrier holds one Seam with one post and one take, and only {} such edge(s) exist",
-                free.len(),
-                candidates.len()
-            )));
-        }
-        carrier_edges.extend(candidates.into_iter().take(excess).map(|(_, edge)| edge));
-        let cap = crate::lower::L1_SEMS.saturating_sub(crate::lower::L1_SEMS_RESERVED);
-        if carrier_edges.len() > usize::from(cap) {
-            return Err(crate::status::internal_bug(format_args!(
-                "reg_sync: {} edges over the Sync Unit's {} need more than the {cap} L1 semaphores after the reserve",
-                edges.len(),
-                free.len()
-            )));
-        }
-        if m.l1_sem_base == 0 {
-            return Err(crate::status::internal_bug(
-                "reg_sync: an edge needs the L1 carrier, but the arena never placed its words",
-            ));
-        }
+    let (carrier_edges, carries) =
+        select_carrier(&edges, &seams, &data, free.len(), &post_at, &take_at)?;
+    if excess > 0 && m.l1_sem_base == 0 {
+        return Err(crate::status::internal_bug(
+            "reg_sync: an edge needs the L1 carrier, but the arena never placed its words",
+        ));
     }
     let sync_edges: Vec<Edge> = edges
         .iter()
@@ -613,11 +660,34 @@ pub fn reg_sync(m: &mut MachineKernel) -> Result<(), ttStatus> {
         .filter(|edge| !carrier_edges.contains(edge))
         .collect();
     let l1_at = |index: u8| m.l1_sem_base + u32::from(index) * 4;
+    // The word each carried seam entry and each carried data entry owns, by
+    // position in `seams`/`data`; `None` rides the Sync Unit.
+    let mut seam_word: Vec<Option<u8>> = vec![None; seams.len()];
+    let mut data_word: Vec<Option<u8>> = vec![None; data.len()];
+    {
+        let mut at_word = |edge: Edge, post: usize, take: usize| -> u8 {
+            carries
+                .iter()
+                .position(|&(e, p, t)| e == edge && p == post && t == take)
+                .map(|i| i as u8)
+                .expect("a carried hand-off owns a carrier word")
+        };
+        for (i, &(edge, post, take)) in seams.iter().enumerate() {
+            if carrier_edges.contains(&edge) {
+                seam_word[i] = Some(at_word(edge, post_at(post), take_at(take)));
+            }
+        }
+        for (i, &(edge, post, take, _)) in data.iter().enumerate() {
+            if carrier_edges.contains(&edge) {
+                data_word[i] = Some(at_word(edge, post_at(post), take_at(take)));
+            }
+        }
+    }
     if std::env::var("SKAM_EDGES").is_ok() {
         for (i, e) in sync_edges.iter().enumerate() {
             eprintln!("SKAM_EDGES sem{} = {e:?}", free[i]);
         }
-        for (i, e) in carrier_edges.iter().enumerate() {
+        for (i, &(e, _, _)) in carries.iter().enumerate() {
             eprintln!("SKAM_EDGES l1{i} at {:#x} = {e:?}", l1_at(i as u8));
         }
         for (edge, post, take) in &seams {
@@ -635,42 +705,35 @@ pub fn reg_sync(m: &mut MachineKernel) -> Result<(), ttStatus> {
             )),
         }
     };
-    let carrier = |edge: Edge| -> Option<u8> {
-        carrier_edges
-            .iter()
-            .position(|e| *e == edge)
-            .map(|i| i as u8)
+    // The machine-IR ops one Sync Unit post of `edge` runs, in program order.
+    // The guard comes first so the post cannot fill a counter the consumer
+    // has not taken.
+    let sync_post_ops = |edge: Edge| -> Result<Vec<MirOp>, ttStatus> {
+        Ok(vec![
+            MirOp::SemWaitFree { sem: sem(edge)? },
+            MirOp::SemPost { sem: sem(edge)? },
+        ])
     };
-    // The machine-IR ops one post of `edge` runs, in program order. The guard
-    // comes first so the post cannot fill a word the consumer has not taken;
-    // the Sync Unit's version is `SemWaitFree` then `SemPost`.
-    let post_ops = |edge: Edge| -> Result<Vec<MirOp>, ttStatus> {
-        match carrier(edge) {
-            Some(index) => {
-                let at = l1_at(index);
-                Ok(vec![
-                    MirOp::L1WaitFree { at },
-                    MirOp::TensixSync,
-                    MirOp::L1Post { at },
-                ])
-            }
-            None => Ok(vec![
-                MirOp::SemWaitFree { sem: sem(edge)? },
-                MirOp::SemPost { sem: sem(edge)? },
-            ]),
-        }
+    // One Sync Unit take. `SemWait` is a wait and a `SEMGET`, and it sits where
+    // `SemWait` sat, before the consumer's next access.
+    let sync_take_op = |edge: Edge| -> Result<MirOp, ttStatus> {
+        Ok(MirOp::SemWait {
+            sem: sem(edge)?,
+            before: 0,
+        })
     };
-    // One take. The Sync Unit's `SemWait` is a wait and a `SEMGET`; the carrier
-    // poll is a wait and a clear. Both sit where `SemWait` sat, before the
-    // consumer's next access.
-    let take_op = |edge: Edge| -> Result<MirOp, ttStatus> {
-        match carrier(edge) {
-            Some(index) => Ok(MirOp::L1Wait { at: l1_at(index) }),
-            None => Ok(MirOp::SemWait {
-                sem: sem(edge)?,
-                before: 0,
-            }),
-        }
+    // One carrier word's post: the guard first, as above; the `TensixSync`
+    // orders the producer's engine work before the flag the consumer polls.
+    let l1_post_ops = |at: u32| -> Vec<MirOp> {
+        vec![
+            MirOp::L1WaitFree { at },
+            MirOp::TensixSync,
+            MirOp::L1Post { at },
+        ]
+    };
+    // One carrier word's take: the poll is a wait and a clear.
+    let l1_take_op = |at: u32| -> MirOp {
+        MirOp::L1Wait { at }
     };
     // A counting hand-off pairs posts with takes in the producer's order, but a
     // consumer can read a slot the producer wrote *second* before one it wrote
@@ -715,30 +778,39 @@ pub fn reg_sync(m: &mut MachineKernel) -> Result<(), ttStatus> {
         rank.push((*epoch, at, n));
     }
     let mut taken: Vec<(Edge, Option<(usize, usize)>, usize)> = Vec::new();
-    let mut data_takes: Vec<&(Edge, usize, usize, usize)> = data.iter().collect();
-    data_takes.sort_by_key(|(_, _, take, _)| *take);
+    let mut data_order: Vec<usize> = (0..data.len()).collect();
+    data_order.sort_by_key(|i| data[*i].2);
     let mut inserts: Vec<(usize, (Core, MirOp))> = Vec::new();
-    for (edge, post, take, epoch) in &data_takes {
-        let at = scope(*take);
-        let hops = *post == *epoch + 1 && scope(*epoch) == at;
+    for &di in &data_order {
+        let (edge, post, take, epoch) = data[di];
+        // A carried hand-off owns its word: one wait on the word of the take's
+        // own post. Posts on the edge run in the producer's stream order and
+        // earlier takes already waited on earlier words, so one wait covers
+        // the batched rank the Sync Unit would count.
+        if let Some(word) = data_word[di] {
+            inserts.push((take_at(take), (edge.consumer, l1_take_op(l1_at(word)))));
+            continue;
+        }
+        let at = scope(take);
+        let hops = post == epoch + 1 && scope(epoch) == at;
         let need = if hops {
             rank.iter()
-                .find(|(e, s, _)| e == epoch && *s == at)
+                .find(|(e, s, _)| e == &epoch && *s == at)
                 .map(|(_, _, n)| *n)
                 .unwrap_or(1)
         } else {
             1
         };
-        let seen = match taken.iter().position(|(e, s, _)| e == edge && *s == at) {
+        let seen = match taken.iter().position(|(e, s, _)| e == &edge && *s == at) {
             Some(i) => &mut taken[i].2,
             None => {
-                taken.push((*edge, at, 0));
+                taken.push((edge, at, 0));
                 let i = taken.len() - 1;
                 &mut taken[i].2
             }
         };
         for _ in *seen..need {
-            inserts.push((take_at(*take), (edge.consumer, take_op(*edge)?)));
+            inserts.push((take_at(take), (edge.consumer, sync_take_op(edge)?)));
         }
         *seen = (*seen).max(need);
     }
@@ -780,6 +852,10 @@ pub fn reg_sync(m: &mut MachineKernel) -> Result<(), ttStatus> {
     let mut paced_seen: Vec<(Edge, Option<(usize, usize)>, usize)> = Vec::new();
     for &i in &take_order {
         let (edge, _, take) = seams[i];
+        if let Some(word) = seam_word[i] {
+            inserts.push((take_at(take), (edge.consumer, l1_take_op(l1_at(word)))));
+            continue;
+        }
         let at = scope(take);
         let need = post_rank[i];
         let seen = match paced_seen
@@ -794,16 +870,20 @@ pub fn reg_sync(m: &mut MachineKernel) -> Result<(), ttStatus> {
             }
         };
         for _ in *seen..need {
-            inserts.push((take_at(take), (edge.consumer, take_op(edge)?)));
+            inserts.push((take_at(take), (edge.consumer, sync_take_op(edge)?)));
         }
         *seen = (*seen).max(need);
     }
-    for &(edge, at, _) in &seams {
+    for (i, &(edge, at, _)) in seams.iter().enumerate() {
         // Inserted in this order because `insert(at, ..)` puts the new op in
         // front of what is already there: the post goes in first, so the guard
         // ends up before it.
         let at = post_at(at);
-        for op in post_ops(edge)?.into_iter().rev() {
+        let ops = match seam_word[i] {
+            Some(word) => l1_post_ops(l1_at(word)),
+            None => sync_post_ops(edge)?,
+        };
+        for op in ops.into_iter().rev() {
             inserts.push((at, (edge.producer, op)));
         }
     }
@@ -821,13 +901,21 @@ pub fn reg_sync(m: &mut MachineKernel) -> Result<(), ttStatus> {
     // the number of output blocks, which is why the one-block program passed
     // and the reuse kernel never finished.
     let mut posted: Vec<(Edge, Option<(usize, usize)>, usize)> = Vec::new();
-    for (edge, post, _, _) in &data {
+    for (di, (edge, post, _, _)) in data.iter().enumerate() {
         let at = post_at(*post);
+        // A carried hand-off posts its own word: no collapsing, so the take
+        // consumes exactly the post it names.
+        if let Some(word) = data_word[di] {
+            for op in l1_post_ops(l1_at(word)).into_iter().rev() {
+                inserts.push((at, (edge.producer, op)));
+            }
+            continue;
+        }
         if posted.contains(&(*edge, scope(*post), at)) {
             continue;
         }
         posted.push((*edge, scope(*post), at));
-        for op in post_ops(*edge)?.into_iter().rev() {
+        for op in sync_post_ops(*edge)?.into_iter().rev() {
             inserts.push((at, (edge.producer, op)));
         }
     }
@@ -876,33 +964,18 @@ pub fn reg_sync(m: &mut MachineKernel) -> Result<(), ttStatus> {
             _ => None,
         })
         .collect();
-    m.l1_sem_count = u8::try_from(carrier_edges.len()).map_err(|_| {
-        crate::status::internal_bug("reg_sync: more L1-semaphore edges than a u8 can name")
+    m.l1_sem_count = u8::try_from(carries.len()).map_err(|_| {
+        crate::status::internal_bug("reg_sync: more L1-semaphore words than a u8 can name")
     })?;
-    // A carried edge's first take releases the epoch before the body's first
-    // write, so the word must start with one token; otherwise the first take
-    // would wait for a post that is itself gated on the write it is about to
-    // perform. The mask edge (`Math -> Unpack`) is that shape: the unpacker's
-    // take sits before the block's mask write, and the math's post after its
-    // read of the previous mask.
-    m.l1_sem_init = carrier_edges
+    // A carried hand-off whose take sits before its post releases the epoch
+    // before the body's first write, so that word must start with one token;
+    // otherwise the first take would wait for a post that is itself gated on
+    // the write it is about to perform. The mask edge (`Math -> Unpack`) is
+    // that shape: the unpacker's take sits before the block's mask write, and
+    // the math's post after its read of the previous mask.
+    m.l1_sem_init = carries
         .iter()
-        .map(|edge| {
-            let first_post = seams
-                .iter()
-                .filter(|(e, _, _)| e == edge)
-                .map(|(_, post, _)| post_at(*post))
-                .min();
-            let first_take = seams
-                .iter()
-                .filter(|(e, _, _)| e == edge)
-                .map(|(_, _, take)| take_at(*take))
-                .min();
-            u8::from(matches!(
-                (first_take, first_post),
-                (Some(take), Some(post)) if take < post
-            ))
-        })
+        .map(|(_, post, take)| u8::from(*take < *post))
         .collect();
     m.ops = inits.into_iter().chain(ops).collect();
     Ok(())
@@ -1541,5 +1614,129 @@ copy 32,32 %out [0] = %b0 [0]
         let mut m = machine();
         m.push(Core::Math, MirOp::Repeat { len: 99, count: 2 });
         assert!(verify(&m).is_err());
+    }
+
+    /// One program through the machine passes `compile` runs, up to the
+    /// pacing proof (the render and its block-growth loop are `compile`'s).
+    fn paced(text: &str) -> MachineKernel {
+        let k = Kernel::parse(text).unwrap();
+        let k = crate::unroll::unroll(&k).unwrap();
+        let k = crate::unfold::unfold(&k).unwrap();
+        let k = crate::fuse_matmul_transpose::fuse_matmul_transpose(&k).unwrap();
+        let mut k = crate::mover::add_movers(&k).unwrap();
+        k.sync_cbs().unwrap();
+        crate::lock_dst::lock_dst(&mut k).unwrap();
+        k.verify().unwrap();
+        let mut m = k.lower().unwrap();
+        crate::alloc::fuse_bodies(&mut m).unwrap();
+        m.licm().unwrap();
+        m.alloc().unwrap();
+        reg_sync(&mut m).unwrap();
+        m.sems.extend(crate::lower::LOCK_SEMS);
+        crate::pacing::check(&m).unwrap();
+        fuse(&mut m);
+        m.verify().unwrap();
+        m
+    }
+
+    /// The K-split with four chunks (544 K-blocks over 160 tiles) is one edge
+    /// over the Sync Unit's seven semaphores. The carrier holds that edge's
+    /// single hand-off on its own word and the pacing model accepts the launch.
+    ///
+    /// Fixture: `programs/ksplit_c4.ir`, emitted by zyx2's qwen35-tt
+    /// `q4_0::gemm4_fused_bf16_program(544, 160, 0, 4)`.
+    #[test]
+    fn one_over_edge_rides_one_l1_word() {
+        let m = paced(include_str!("../programs/ksplit_c4.ir"));
+        assert_eq!(
+            m.l1_sem_count, 1,
+            "the one over-capacity edge rides exactly one word"
+        );
+        assert_eq!(m.l1_sem_init.len(), 1);
+    }
+
+    /// The fused linear-attention body (48 value heads, all four stages) is
+    /// two edges over the Sync Unit. The carrier holds both — each hand-off on
+    /// its own word, so take-consumes-own-post holds with token identity — and
+    /// the pacing model is the proof that accepts the launch.
+    ///
+    /// Fixture: `programs/gdn_fused_full.ir`, emitted by zyx2's qwen35-tt
+    /// `gdn_fused::fused_program(48)`. The full `compile` stops one step later
+    /// at the CB arena, which is a capacity refusal, not a seam one.
+    #[test]
+    fn two_over_edges_ride_two_l1_words() {
+        let m = paced(include_str!("../programs/gdn_fused_full.ir"));
+        assert_eq!(
+            m.l1_sem_count, 2,
+            "the two over-capacity edges ride exactly two words"
+        );
+        assert_eq!(m.l1_sem_init.len(), 2);
+    }
+
+    /// Nine distinct role edges with one hand-off each: two over the seven
+    /// semaphores, two words, which the carrier holds.
+    #[test]
+    fn two_over_single_handoffs_need_two_words() {
+        use Core::{Math, Pack, Unpack};
+        let edges = [
+            (Unpack, Math, EdgeKind::Seam),
+            (Unpack, Math, EdgeKind::Wrap),
+            (Unpack, Pack, EdgeKind::Seam),
+            (Unpack, Pack, EdgeKind::Wrap),
+            (Math, Unpack, EdgeKind::Seam),
+            (Math, Pack, EdgeKind::Seam),
+            (Pack, Unpack, EdgeKind::Seam),
+            (Pack, Unpack, EdgeKind::Wrap),
+            (Pack, Math, EdgeKind::Seam),
+        ];
+        let (edge_list, seams): (Vec<Edge>, Vec<(Edge, usize, usize)>) = edges
+            .into_iter()
+            .enumerate()
+            .map(|(i, (producer, consumer, kind))| {
+                let edge = Edge { producer, consumer, kind, stream: 0 };
+                (edge, (edge, 10 * i, 10 * i + 1))
+            })
+            .unzip();
+        let (carrier, carries) =
+            select_carrier(&edge_list, &seams, &[], 7, &|p| p, &|t| t).unwrap();
+        assert_eq!(carrier.len(), 2);
+        assert_eq!(carries.len(), 2);
+    }
+
+    /// The same nine edges, but the two cheapest carry five hand-offs each:
+    /// ten words do not fit the eight the carrier holds, and the refusal names
+    /// the true counts — the edges over, the words needed, the capacity.
+    #[test]
+    fn ten_words_do_not_fit_eight() {
+        use Core::{Math, Pack, Unpack};
+        let edges = [
+            (Unpack, Math, EdgeKind::Seam),
+            (Unpack, Math, EdgeKind::Wrap),
+            (Unpack, Pack, EdgeKind::Seam),
+            (Unpack, Pack, EdgeKind::Wrap),
+            (Math, Unpack, EdgeKind::Seam),
+            (Math, Pack, EdgeKind::Seam),
+            (Pack, Unpack, EdgeKind::Seam),
+            (Pack, Unpack, EdgeKind::Wrap),
+            (Pack, Math, EdgeKind::Seam),
+        ];
+        let mut edge_list = Vec::new();
+        let mut seams = Vec::new();
+        for (i, (producer, consumer, kind)) in edges.into_iter().enumerate() {
+            let edge = Edge { producer, consumer, kind, stream: 0 };
+            edge_list.push(edge);
+            // Five hand-offs on every edge, so no edge takes the old
+            // single-hand-off rule and the two cheapest still need ten words.
+            for k in 0..5 {
+                seams.push((edge, 100 * i + 2 * k, 100 * i + 2 * k + 1));
+            }
+        }
+        let err = select_carrier(&edge_list, &seams, &[], 7, &|p| p, &|t| t)
+            .expect_err("ten words do not fit eight");
+        assert_eq!(
+            err,
+            ttStatus::TT_INTERNAL_BUG,
+            "an over-wide body is refused, never silently carried"
+        );
     }
 }
