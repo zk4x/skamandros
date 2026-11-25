@@ -305,6 +305,7 @@ fn encode_int(
         MirOp::Li { reg, value } => out.li(reg, value),
         MirOp::LoadArg { reg, arg } => out.rv(rv::lw(reg, reg::A0, arg)),
         MirOp::Lw { reg, base, at } => out.rv(rv::lw(reg, base, at)),
+        MirOp::Sw { value, base, at } => out.rv(rv::sw(value, base, at)),
         MirOp::L1Post { at } => {
             // The address is a compile-time L1 word (`plan_cbs`), so no
             // register has to carry it across the program: load it here, set
@@ -1182,6 +1183,28 @@ fn encode_unpack(
                     // unpacker. The packer's push drains the same way.
                     rv::coprocessor_done(a);
                     rv::cb::pop_front(
+                        a,
+                        reg::A6,
+                        u32::from(cb),
+                        n,
+                        [reg::T0, reg::T1, reg::T2, reg::T6],
+                    )
+                })?;
+            }
+            MirOp::CbReserve { cb, n } => {
+                // A hand-off can move a cb's pointer; the base words no longer
+                // name the pages they were computed from. The unpacker is the
+                // producer here: it evaluates a computed scalar itself and
+                // publishes one page per trip (`stage_computed_scalar`).
+                state.base = [None, None];
+                out.asm(|a| {
+                    rv::cb::reserve_back(a, reg::A6, u32::from(cb), n, [reg::T0, reg::T1, reg::T2])
+                })?;
+            }
+            MirOp::CbPush { cb, n } => {
+                state.base = [None, None];
+                out.asm(|a| {
+                    rv::cb::push_back(
                         a,
                         reg::A6,
                         u32::from(cb),

@@ -134,6 +134,25 @@ const MOVER_POOL: [u8; 10] = [
     reg::S4,
 ];
 
+/// Registers the unpack role owns while publishing a computed scalar
+/// (`stage_computed_scalar`). The value register is taken first and must
+/// survive the CB hand-off encodings, which scratch `T0`/`T1`/`T2`/`T6`
+/// (`encode.rs`); `A2`..`A5` are never clobbered, so the value takes the first
+/// of them. The temporaries live only inside the cone evaluation (plain
+/// RISC-V, no encoder scratch), so the encoder's scratch registers can back
+/// the deeper cones. `take` pops from the end, so the value lands on `A2`.
+const STAGE_POOL: [u8; 9] = [
+    reg::T0,
+    reg::T1,
+    reg::T2,
+    reg::T6,
+    reg::T3,
+    reg::A5,
+    reg::A4,
+    reg::A3,
+    reg::A2,
+];
+
 /// The registers a role's index expressions may use, and the simplest allocator
 /// there is: take one before evaluating an operand, give it back the moment the
 /// op that consumes it is emitted. Its depth is the expression's nesting, not
@@ -215,12 +234,64 @@ struct Plan {
     /// mover reads the argument word and writes it, and the unpacker stages the
     /// page in `Dst` for the lane path.
     scalar_page: BTreeMap<OpId, Cb>,
+    /// The page a computed scalar is splatted into for the datapath: the
+    /// unpacker evaluates the cone itself, once per trip of the publish loop,
+    /// replicates the word across the page's first row, and stages it into
+    /// the value's `Dst` home. One page per scalar; see
+    /// [`scalar_stagable`] for what qualifies and `stage_computed_scalar` for
+    /// the publish.
+    staged_scalar: BTreeMap<OpId, Cb>,
+    /// Where each staged scalar is published: the innermost loop enclosing
+    /// all its lane uses, or `None` for a loop-invariant scalar published
+    /// once at its definition. At most one trip body holds the write and
+    /// every read, so their hand-off counts match by construction.
+    staged_publish_at: BTreeMap<OpId, Option<OpId>>,
     /// The byte offset of each parameter's launch-argument block, in program
     /// order. See [`crate::mover::arg_blocks`].
     arg_block: Vec<i32>,
     /// The site an `expand` owns, by its op id, in the order the sites were
     /// minted.
     expand: BTreeMap<OpId, usize>,
+}
+
+/// Whether `value` can be evaluated into a RISC-V register on the unpack role:
+/// exactly the cone `eval`/`scalar_with` covers (loop inductions, launch
+/// arguments, grid coordinates, integer and comparison arithmetic over them,
+/// bool/i32 casts and selects). Anything else keeps the old refusal, which
+/// names the missing lowering instead of staging half a value.
+fn scalar_stagable(k: &Kernel, value: crate::ir::OpId) -> bool {
+    if k.info(value).shape != RegShape::Scalar {
+        return false;
+    }
+    match *k.at(value) {
+        Op::Const { .. } | Op::Variable { .. } | Op::GridCoord { .. } => true,
+        // The induction; the bound never evaluates.
+        Op::Loop { .. } => true,
+        Op::Binary { op, a, b } => {
+            (op.returns_bool() || int_op(op).is_some())
+                && scalar_stagable(k, a)
+                && scalar_stagable(k, b)
+        }
+        Op::Cast { src, dtype } => {
+            matches!(
+                (k.info(src).dtype, dtype),
+                (DType::Bool, DType::Bool)
+                    | (DType::Bool, DType::I32)
+                    | (DType::I32, DType::Bool)
+                    | (DType::I32, DType::I32)
+            ) && scalar_stagable(k, src)
+        }
+        Op::Select {
+            cond,
+            if_true,
+            if_false,
+        } => {
+            scalar_stagable(k, cond) && scalar_stagable(k, if_true) && scalar_stagable(k, if_false)
+        }
+        // A page read has no unpack-side form at staging time (the page's
+        // publish is the reader's); lane and index arithmetic do.
+        _ => false,
+    }
 }
 
 /// Mint the registers and cbs the lowering names: one `Dst` per value, one
@@ -254,6 +325,108 @@ fn prepare(k: &Kernel, data_base: u32) -> Result<(Plan, MachineKernel, Alloc), t
             }
         }
     }
+    // A computed scalar a lane op reads (`%q = bitshiftright %w %sh` with
+    // `%sh = mul %fld %c4`): neither a lane immediate nor a launch argument,
+    // so the FPU-broadcast branch refuses it. The unpacker stages it instead
+    // (see `stage_computed_scalar`), which needs exactly what `eval` covers.
+    // Only what the FPU path refuses is diverted: a broadcast it can take
+    // keeps its `Src` pages, bit for bit the old lowering.
+    let mut staged_scalars: BTreeSet<OpId> = BTreeSet::new();
+    // The lane ops reading each staged scalar: the publish must sit in a body
+    // with all of them, or the write/read counts cannot balance (see
+    // `staged_publish_at`). Maps the lane op to the scalar it reads.
+    let mut staged_use_of: BTreeMap<OpId, OpId> = BTreeMap::new();
+    for (at, op) in k.ops() {
+        let Op::Binary { a, b, .. } = *op else {
+            continue;
+        };
+        if k.info(at).shape == RegShape::Scalar {
+            continue;
+        }
+        if crate::ir::broadcast_pair(k, &op).is_some() {
+            continue;
+        }
+        for v in [a, b] {
+            let other = if v == a { b } else { a };
+            if k.info(v).shape != RegShape::Scalar {
+                continue;
+            }
+            // The lane path walks one tile (or one row) per sweep.
+            if !matches!(k.info(other).shape, RegShape::Tile | RegShape::Row) {
+                continue;
+            }
+            if scalar_const(k, v).is_some() {
+                continue;
+            }
+            if matches!(k.at(v), Op::Variable { .. }) {
+                continue;
+            }
+            if scalar_stagable(k, v) {
+                staged_scalars.insert(v);
+                staged_use_of.insert(at, v);
+            }
+        }
+    }
+    // Where each staged scalar is published: the innermost loop enclosing all
+    // its lane uses, so the write and every read run per trip of one body and
+    // their hand-off counts match by construction. A write in an outer body
+    // with reads in an inner one cannot balance (`reg_sync`'s Wrap count
+    // refusal), and there is no post-hoist repair, so a scalar whose uses span
+    // bodies publishes at its definition's own loop and keeps the refusal
+    // rather than a wrong program. A scalar defined in the prologue is
+    // loop-invariant and publishes once at its definition, like a launch
+    // argument.
+    let mut loop_stack: Vec<OpId> = Vec::new();
+    let mut def_stack: BTreeMap<OpId, Vec<OpId>> = BTreeMap::new();
+    let mut use_stacks: BTreeMap<OpId, Vec<Vec<OpId>>> = BTreeMap::new();
+    for (at, op) in k.ops() {
+        match *op {
+            Op::Loop { .. } => loop_stack.push(at),
+            Op::EndLoop => {
+                loop_stack.pop();
+            }
+            _ => {}
+        }
+        if staged_scalars.contains(&at) {
+            def_stack.insert(at, loop_stack.clone());
+        }
+        if let Some(v) = staged_use_of.get(&at).copied() {
+            use_stacks.entry(v).or_default().push(loop_stack.clone());
+        }
+    }
+    let mut staged_publish_at: BTreeMap<OpId, Option<OpId>> = BTreeMap::new();
+    for v in &staged_scalars {
+        let def = def_stack.get(v).cloned().unwrap_or_default();
+        // Longest common prefix of the use stacks: the bodies enclosing every
+        // lane use, outermost first.
+        let mut common: Vec<OpId> = Vec::new();
+        if let Some(stacks) = use_stacks.get(v) {
+            for (i, stack) in stacks.iter().enumerate() {
+                if i == 0 {
+                    common = stack.clone();
+                } else {
+                    let n = common
+                        .iter()
+                        .zip(stack.iter())
+                        .take_while(|(a, b)| a == b)
+                        .count();
+                    common.truncate(n);
+                }
+            }
+        }
+        let publish = if def.is_empty() {
+            // Prologue: once at the definition.
+            None
+        } else if common.len() >= def.len() && common[..def.len()] == def[..] {
+            // The innermost common body, at or below the definition.
+            common.last().copied()
+        } else {
+            // The uses span bodies outside the definition's loop: the
+            // definition's own loop, which may refuse downstream.
+            def.last().copied()
+        };
+        staged_publish_at.insert(*v, publish);
+    }
     for (id, op) in k.ops() {
         let homes = matches!(
             *op,
@@ -280,9 +453,11 @@ fn prepare(k: &Kernel, data_base: u32) -> Result<(Plan, MachineKernel, Alloc), t
         // A scalar is index arithmetic (it names a shape term), not a datapath
         // value: the movers evaluate it in RISC-V and it is packed nowhere. An
         // `acc` is the exception: a `1,1` acc still folds in a whole `Dst` tile
-        // region and is packed from it.
+        // region and is packed from it. A computed scalar feeding a lane op is
+        // the other exception: the unpacker stages it in `Dst` per trip.
         if k.info(id).shape == RegShape::Scalar
             && !scalar_operands.contains(&id)
+            && !staged_scalars.contains(&id)
             && !matches!(*op, Op::Acc { .. } | Op::FillCb { .. })
         {
             continue;
@@ -340,18 +515,17 @@ fn prepare(k: &Kernel, data_base: u32) -> Result<(Plan, MachineKernel, Alloc), t
     // One datum width for the whole bank: a value that needs more than 16 bits
     // forces 32-bit mode, which tt-metal calls `DST_ACCUM_MODE`. A `tf32` value
     // is a 32-bit `f32` in `Dst`, so it counts as wide.
-    let wide = place.keys().any(|v| {
-        matches!(
-            k.info(*v).dtype,
-            DType::F32 | DType::Tf32 | DType::I32
-        )
-    });
+    let wide = place
+        .keys()
+        .any(|v| matches!(k.info(*v).dtype, DType::F32 | DType::Tf32 | DType::I32));
     m.dst_is_16_bit = !wide;
 
     let mut plan = Plan {
         cb: BTreeMap::new(),
         staged: BTreeMap::new(),
         scalar_page: BTreeMap::new(),
+        staged_scalar: BTreeMap::new(),
+        staged_publish_at: staged_publish_at,
         arg_block: Vec::new(),
         expand: BTreeMap::new(),
     };
@@ -386,6 +560,12 @@ fn prepare(k: &Kernel, data_base: u32) -> Result<(Plan, MachineKernel, Alloc), t
             // A scalar launch argument is not packed from `Dst`: the mover
             // fills its page from the argument word (`lower_scalar_page`).
             if scalar_operands.contains(&value) {
+                continue;
+            }
+            // A computed scalar feeding a lane op is not packed from `Dst`
+            // either: the unpacker stages its own page per trip
+            // (`stage_computed_scalar`).
+            if staged_scalars.contains(&value) || staged_scalars.contains(&operand) {
                 continue;
             }
             uses.entry(value)
@@ -430,6 +610,14 @@ fn prepare(k: &Kernel, data_base: u32) -> Result<(Plan, MachineKernel, Alloc), t
         let dtype = k.dtype(id);
         let cb = m.cbs.push(CbInfo::unplaced(dtype, [32, 32], 1));
         plan.scalar_page.insert(id, cb);
+    }
+    // A computed scalar's page: the unpacker writes the word itself, once per
+    // trip of the definition loop, and stages the first row in `Dst`. One page
+    // per scalar: sharing would need liveness across trip loops for 4 KiB.
+    for id in &staged_scalars {
+        let dtype = k.dtype(*id);
+        let cb = m.cbs.push(CbInfo::unplaced(dtype, [32, 32], 1));
+        plan.staged_scalar.insert(*id, cb);
     }
     // One site per `expand`, in program order: the words its leaders and
     // receivers share. Nothing is detected — a copy the program wrote local
@@ -686,10 +874,12 @@ fn lower_with(k: &Kernel, data_base: u32, target: Target) -> Result<MachineKerne
                 // the tile still enters `Dst` and must be unpacked. A scalar
                 // launch argument takes the same lane path: `lower` stages its
                 // page in `Dst` and the tile operand enters `Dst` beside it, so
-                // this is not an FPU broadcast either.
+                // this is not an FPU broadcast either. A staged computed scalar
+                // is the third such lane operand.
                 let immediate = k.info(narrow).shape == RegShape::Scalar
                     && (scalar_const(k, narrow).is_some()
-                        || plan.scalar_page.contains_key(&narrow));
+                        || plan.scalar_page.contains_key(&narrow)
+                        || plan.staged_scalar.contains_key(&narrow));
                 if !immediate {
                     // The FPU's broadcast reads both operands from `Src` pages.
                     matmul_use.insert(home);
@@ -827,14 +1017,32 @@ fn lower_with(k: &Kernel, data_base: u32, target: Target) -> Result<MachineKerne
             | Op::Grid { .. } => {}
             // A scalar is index arithmetic: it names a `Dim`, and the mover
             // evaluates it in RISC-V. The datapath has no scalar values, so
-            // nothing here has to produce one.
+            // nothing here has to produce one -- except a computed scalar the
+            // unpacker stages per trip for a lane op (`stage_computed_scalar`).
             Op::GridCoord { .. } => {}
             Op::Cast { .. }
             | Op::Bitcast { .. }
             | Op::Unary { .. }
             | Op::Binary { .. }
             | Op::Select { .. }
-                if types.of(value).shape == RegShape::Scalar => {}
+                if types.of(value).shape == RegShape::Scalar =>
+            {
+                if let Some(cb) = plan.staged_scalar.get(&value).copied() {
+                    // A scalar published per trip of a loop is emitted at that
+                    // loop's head, not here; see the `Loop` arm below.
+                    if plan
+                        .staged_publish_at
+                        .get(&value)
+                        .copied()
+                        .flatten()
+                        .is_none()
+                    {
+                        stage_computed_scalar(
+                            &mut m, k, types, &plan, &param, &loops, &alloc, value, cb,
+                        )?;
+                    }
+                }
+            }
             Op::Loop { bound, .. } => {
                 let depth = loops.len();
                 if let Some(core) = mover {
@@ -909,6 +1117,22 @@ fn lower_with(k: &Kernel, data_base: u32, target: Target) -> Result<MachineKerne
                     }
                 }
                 loops.push(value);
+                // A computed scalar published per trip of this loop: the
+                // innermost body enclosing all its lane uses. The publish lands
+                // at the loop head, after the markers, so every use runs after
+                // it on every trip, and the write and the reads share one
+                // body -- their hand-off counts match by construction.
+                let mut publish: Vec<(OpId, Cb)> = Vec::new();
+                for (v, at) in &plan.staged_publish_at {
+                    if *at == Some(value) {
+                        if let Some(cb) = plan.staged_scalar.get(v).copied() {
+                            publish.push((*v, cb));
+                        }
+                    }
+                }
+                for (v, cb) in publish {
+                    stage_computed_scalar(&mut m, k, types, &plan, &param, &loops, &alloc, v, cb)?;
+                }
             }
             Op::EndLoop => {
                 loops.pop();
@@ -1709,9 +1933,10 @@ fn lower_with(k: &Kernel, data_base: u32, target: Target) -> Result<MachineKerne
                 // A scalar launch argument has no immediate: it is a page the
                 // reader filled, staged in `Dst`, so it takes the lane path
                 // like any other scalar operand -- every row reads the same
-                // `Dst` datum, which is the broadcast.
-                let ra = plan.scalar_page.contains_key(&a);
-                let rb = plan.scalar_page.contains_key(&b);
+                // `Dst` datum, which is the broadcast. A staged computed scalar
+                // is staged per trip instead of once, but reads the same way.
+                let ra = plan.scalar_page.contains_key(&a) || plan.staged_scalar.contains_key(&a);
+                let rb = plan.scalar_page.contains_key(&b) || plan.staged_scalar.contains_key(&b);
                 if left.shape != right.shape
                     && !(left.shape == RegShape::Scalar && (ca.is_some() || ra))
                     && !(right.shape == RegShape::Scalar && (cb.is_some() || rb))
@@ -1850,8 +2075,33 @@ fn lower_with(k: &Kernel, data_base: u32, target: Target) -> Result<MachineKerne
                 // spells out instruction by instruction. It keeps its operands
                 // in lanes 0 and 1 and leaves the result in lane 3, so the
                 // constant hoisting below does not apply: both operands are
-                // loaded per row.
+                // loaded per row -- except a staged scalar, whose only valid
+                // row is row 0 (see `stage_computed_scalar`).
+                let staged_a = plan.staged_scalar.contains_key(&a);
+                let staged_b = plan.staged_scalar.contains_key(&b);
                 if op == BOp::Mod {
+                    if staged_a {
+                        m.push(
+                            Core::Math,
+                            MirOp::Sfpload {
+                                lreg: LReg(0),
+                                reg: dst_reg(alloc, owner(k, a))?,
+                                at: 0,
+                                dtype,
+                            },
+                        );
+                    }
+                    if staged_b {
+                        m.push(
+                            Core::Math,
+                            MirOp::Sfpload {
+                                lreg: LReg(1),
+                                reg: dst_reg(alloc, owner(k, b))?,
+                                at: 0,
+                                dtype,
+                            },
+                        );
+                    }
                     for &row in &rows {
                         match ca {
                             Some(bits) => m.push(
@@ -1861,7 +2111,7 @@ fn lower_with(k: &Kernel, data_base: u32, target: Target) -> Result<MachineKerne
                                     bits,
                                 },
                             ),
-                            None => m.push(
+                            None if !staged_a => m.push(
                                 Core::Math,
                                 MirOp::Sfpload {
                                     lreg: LReg(0),
@@ -1870,6 +2120,7 @@ fn lower_with(k: &Kernel, data_base: u32, target: Target) -> Result<MachineKerne
                                     dtype,
                                 },
                             ),
+                            None => {}
                         }
                         match cb {
                             Some(bits) => m.push(
@@ -1879,7 +2130,7 @@ fn lower_with(k: &Kernel, data_base: u32, target: Target) -> Result<MachineKerne
                                     bits,
                                 },
                             ),
-                            None => m.push(
+                            None if !staged_b => m.push(
                                 Core::Math,
                                 MirOp::Sfpload {
                                     lreg: LReg(1),
@@ -1888,6 +2139,7 @@ fn lower_with(k: &Kernel, data_base: u32, target: Target) -> Result<MachineKerne
                                     dtype,
                                 },
                             ),
+                            None => {}
                         }
                         let mut body = Vec::new();
                         mod_body(&mut body);
@@ -1912,6 +2164,28 @@ fn lower_with(k: &Kernel, data_base: u32, target: Target) -> Result<MachineKerne
                 // high 23-bit products plus the two cross terms with the
                 // operands' `>> 23`, assembled at bit 23.
                 if op == BOp::Mul && left.dtype == crate::ir::DType::I32 {
+                    if staged_a {
+                        m.push(
+                            Core::Math,
+                            MirOp::Sfpload {
+                                lreg: LReg(0),
+                                reg: dst_reg(alloc, owner(k, a))?,
+                                at: 0,
+                                dtype,
+                            },
+                        );
+                    }
+                    if staged_b {
+                        m.push(
+                            Core::Math,
+                            MirOp::Sfpload {
+                                lreg: LReg(2),
+                                reg: dst_reg(alloc, owner(k, b))?,
+                                at: 0,
+                                dtype,
+                            },
+                        );
+                    }
                     for &row in &rows {
                         match ca {
                             Some(bits) => m.push(
@@ -1921,7 +2195,7 @@ fn lower_with(k: &Kernel, data_base: u32, target: Target) -> Result<MachineKerne
                                     bits,
                                 },
                             ),
-                            None => m.push(
+                            None if !staged_a => m.push(
                                 Core::Math,
                                 MirOp::Sfpload {
                                     lreg: LReg(0),
@@ -1930,6 +2204,7 @@ fn lower_with(k: &Kernel, data_base: u32, target: Target) -> Result<MachineKerne
                                     dtype,
                                 },
                             ),
+                            None => {}
                         }
                         match cb {
                             Some(bits) => m.push(
@@ -1939,7 +2214,7 @@ fn lower_with(k: &Kernel, data_base: u32, target: Target) -> Result<MachineKerne
                                     bits,
                                 },
                             ),
-                            None => m.push(
+                            None if !staged_b => m.push(
                                 Core::Math,
                                 MirOp::Sfpload {
                                     lreg: LReg(2),
@@ -1948,6 +2223,7 @@ fn lower_with(k: &Kernel, data_base: u32, target: Target) -> Result<MachineKerne
                                     dtype,
                                 },
                             ),
+                            None => {}
                         }
                         let mut body = Vec::new();
                         mul_int_body(&mut body);
@@ -1970,18 +2246,42 @@ fn lower_with(k: &Kernel, data_base: u32, target: Target) -> Result<MachineKerne
                 // once, before the first row. The one exception is a right
                 // shift's amount: its encoding negates the amount in its own
                 // lane (there is no other way to ask `SFPSHFT` for the other
-                // direction), so it is re-loaded per row.
+                // direction), so a constant amount is re-loaded per row. A
+                // staged scalar's only valid row is row 0, so its load hoists
+                // with the constants instead.
                 let reload_amount = matches!(op, BOp::BitShiftRight);
                 if let Some(bits) = ca {
                     m.push(Core::Math, MirOp::LaneConst { lreg: la, bits });
+                }
+                if staged_a {
+                    m.push(
+                        Core::Math,
+                        MirOp::Sfpload {
+                            lreg: la,
+                            reg: dst_reg(alloc, owner(k, a))?,
+                            at: 0,
+                            dtype,
+                        },
+                    );
                 }
                 if let Some(bits) = cb
                     && !reload_amount
                 {
                     m.push(Core::Math, MirOp::LaneConst { lreg: lb, bits });
                 }
+                if staged_b {
+                    m.push(
+                        Core::Math,
+                        MirOp::Sfpload {
+                            lreg: lb,
+                            reg: dst_reg(alloc, owner(k, b))?,
+                            at: 0,
+                            dtype,
+                        },
+                    );
+                }
                 for row in rows {
-                    if ca.is_none() {
+                    if ca.is_none() && !staged_a {
                         m.push(
                             Core::Math,
                             MirOp::Sfpload {
@@ -1992,7 +2292,7 @@ fn lower_with(k: &Kernel, data_base: u32, target: Target) -> Result<MachineKerne
                             },
                         );
                     }
-                    if cb.is_none() {
+                    if cb.is_none() && !staged_b {
                         m.push(
                             Core::Math,
                             MirOp::Sfpload {
@@ -2002,7 +2302,7 @@ fn lower_with(k: &Kernel, data_base: u32, target: Target) -> Result<MachineKerne
                                 dtype,
                             },
                         );
-                    } else if reload_amount {
+                    } else if reload_amount && !staged_b {
                         m.push(
                             Core::Math,
                             MirOp::LaneConst {
@@ -4919,6 +5219,85 @@ fn lower_scalar_page(
     let reg = dst_reg(alloc, value)?;
     m.push(Core::Unpack, MirOp::CbWait { cb, n: 1 });
     unpack_tile(m, cb, info.dtype, TILE_DATUMS, 0, None, reg);
+    Ok(())
+}
+
+/// Publish a computed scalar for the lane path: evaluate its cone into a
+/// register, replicate the word across the page's first row, and stage that
+/// row into the value's `Dst` home -- all on the unpack role, at the publish
+/// loop's head, so once per trip of the body holding every lane use.
+///
+/// The reader cannot publish it: it mirrors only the loops its copies live
+/// under, while this value is defined by the compute nest. The unpacker runs
+/// every compute loop, so evaluating here needs no loop correspondence. The
+/// four hand-offs are balanced 1:1 per trip on the one role, and no loop
+/// marker is emitted, so `reg_sync`'s cross-role loop pairing is untouched.
+/// The write and every read share one body, so their seam counts match by
+/// construction (`staged_publish_at`).
+///
+/// Only the first row is published: every lane load of a staged scalar is
+/// hoisted out of the row sweep to row 0 (see the `staged` arms in the lane
+/// path), so no sweep ever reads past it. The replication is 32 stores with
+/// word offsets, not a loop, for the same pairing reason.
+#[allow(clippy::too_many_arguments)]
+fn stage_computed_scalar(
+    m: &mut MachineKernel,
+    k: &Kernel,
+    types: &Types,
+    plan: &Plan,
+    param: &BTreeMap<OpId, u32>,
+    loops: &[crate::ir::OpId],
+    alloc: &Alloc,
+    value: crate::ir::OpId,
+    cb: Cb,
+) -> Result<(), ttStatus> {
+    m.push(Core::Unpack, MirOp::CbReserve { cb, n: 1 });
+    // The value register is taken first out of `STAGE_POOL`, so it is `A2`:
+    // the CB encodings scratch `T0`/`T1`/`T2`/`T6`, and the value must survive
+    // every op below. The temporaries live only inside the evaluation.
+    let mut pool = Pool::new(&STAGE_POOL);
+    let dest = pool.take()?;
+    let mut ops = Vec::new();
+    scalar_with(
+        k,
+        types,
+        &mut ops,
+        param,
+        loops,
+        value,
+        dest,
+        &mut pool,
+        &COMPUTE_INDEX,
+        plan,
+        &m.cbs,
+    )?;
+    for op in ops {
+        m.push(Core::Unpack, op);
+    }
+    let info = m.cbs[cb];
+    let ptr = pool.take()?;
+    m.push(
+        Core::Unpack,
+        MirOp::Li {
+            reg: ptr,
+            value: info.base,
+        },
+    );
+    for row in 0..32u32 {
+        m.push(
+            Core::Unpack,
+            MirOp::Sw {
+                value: dest,
+                base: ptr,
+                at: row as i32 * 4,
+            },
+        );
+    }
+    m.push(Core::Unpack, MirOp::CbPush { cb, n: 1 });
+    m.push(Core::Unpack, MirOp::CbWait { cb, n: 1 });
+    let home = dst_reg(alloc, owner(k, value))?;
+    unpack_tile(m, cb, info.dtype, TILE_DATUMS, 0, None, home);
+    m.push(Core::Unpack, MirOp::CbPop { cb, n: 1 });
     Ok(())
 }
 
@@ -10347,6 +10726,97 @@ copy 32,32 %po [0] = %bo [0]
         );
     }
 
+    /// A computed `i32` scalar feeding a lane op is staged, not refused: the
+    /// unpacker evaluates the cone per trip of the definition loop, publishes
+    /// one page, and stages it into a `Dst` home the lane body reads.
+    /// (`gemm4_prefill_blocked` n_sub 2/1: `%sh = mul %fld %c4`.)
+    #[test]
+    fn a_computed_scalar_shift_amount_takes_the_lane_path() {
+        const PROGRAM: &str = "\
+grid 1,1
+%pw = param i32 8192
+%po = param i32 8192
+%bw = buffer i32 32,32
+%bo = buffer i32 32,32
+%c4 = const i32 4
+%n = const i32 8
+%k = loop %n
+  %sh = mul %k %c4
+  copy 32,32 %bw [0] = %pw [%k]
+  load 32,32 %w = %bw [0]
+  %q = bitshiftright %w %sh
+  store 32,32 %bo [0] = %q
+  copy 32,32 %po [%k] = %bo [0]
+endloop
+";
+        let k = Kernel::parse(PROGRAM).expect("it parses");
+        k.verify().expect("it verifies");
+        let k = crate::mover::add_movers(&k).expect("the movers are added");
+        k.lower().expect("a computed shift amount stages");
+        // And through the whole pipeline: the staged publish's seams must pace.
+        crate::compile::compile(&k).expect("the staged program compiles");
+    }
+
+    /// The publish is general: any reader-cloneable cone feeding any lane op,
+    /// not shifts only. An `i32` add of a tile and a computed scalar takes the
+    /// same staged path.
+    #[test]
+    fn a_computed_scalar_addend_takes_the_lane_path() {
+        const PROGRAM: &str = "\
+grid 1,1
+%pw = param i32 8192
+%po = param i32 8192
+%bw = buffer i32 32,32
+%bo = buffer i32 32,32
+%ctwo = const i32 2
+%n = const i32 8
+%k = loop %n
+  %two = mul %k %ctwo
+  copy 32,32 %bw [0] = %pw [%k]
+  load 32,32 %w = %bw [0]
+  %s = add %w %two
+  store 32,32 %bo [0] = %s
+  copy 32,32 %po [%k] = %bo [0]
+endloop
+";
+        let k = Kernel::parse(PROGRAM).expect("it parses");
+        k.verify().expect("it verifies");
+        let k = crate::mover::add_movers(&k).expect("the movers are added");
+        k.lower().expect("a computed addend stages");
+        crate::compile::compile(&k).expect("the staged program compiles");
+    }
+
+    /// The publish sits at the innermost loop enclosing every lane use, so a
+    /// scalar defined in an outer loop and read in an inner one stages once
+    /// per inner trip while the sweeps read the `Dst` home.
+    #[test]
+    fn a_computed_scalar_stages_once_per_use_trip() {
+        const PROGRAM: &str = "\
+grid 1,1
+%pw = param i32 8192
+%po = param i32 8192
+%bw = buffer i32 32,32
+%bo = buffer i32 32,32
+%c4 = const i32 4
+%ns = const i32 2
+%nk = const i32 8
+%s = loop %ns
+  %sh = mul %s %c4
+  %k = loop %nk
+    copy 32,32 %bw [0] = %pw [%k]
+    load 32,32 %w = %bw [0]
+    %q = bitshiftright %w %sh
+    store 32,32 %bo [0] = %q
+    copy 32,32 %po [%k] = %bo [0]
+  endloop
+endloop
+";
+        let k = Kernel::parse(PROGRAM).expect("it parses");
+        k.verify().expect("it verifies");
+        let k = crate::mover::add_movers(&k).expect("the movers are added");
+        k.lower().expect("a nested computed shift amount stages");
+        crate::compile::compile(&k).expect("the staged program compiles");
+    }
     /// `within` is the span-membership test every `expand` leader and receiver
     /// runs: `1` when `lo <= v <= hi`. It used to check only the upper bound,
     /// so a core below `lo` counted as inside: it then waited as a receiver

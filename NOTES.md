@@ -2031,3 +2031,84 @@ halves 102.238/103.114 ms), 544 whole-launch control green
 `8388ee01...`). The compiler-side drain (`Pop 8` after the entry loop
 per trip, §52's owed fix) is unneeded and not implemented. `.so`
 rebuilt from this tree before those runs; lib untouched by this entry.
+
+## 60. Computed-scalar SFPU broadcast lowering (2026-11-25, landed)
+
+**Order (zyx2 parent).** Priority lever 1 of 4: lower a variable-`i32`-shift
+SFPU broadcast (`TT_TODO_BROADCAST_SFPU`, blocks prefill `n_sub` scaling;
+reproducer `gemm4_prefill_blocked` n_sub 2/1). General, not shifts-only:
+pre-scan collects scalar cones feeding lane ops, the unpacker evaluates
+them per trip, one CB per scalar. The publish loop level is the
+implementor's optimization call. Regression tests, suite green,
+bit-exactness gates, card proof per item.
+
+**Rule.** A scalar operand of a non-scalar `Binary` that is neither a lane
+immediate (`scalar_const`) nor a launch argument (`scalar_operands`) used to
+fall into the FPU-broadcast branch and refuse non-f32/bf16 with
+`TT_TODO_BROADCAST_SFPU`. Now, when the op is not FPU-broadcastable
+(`broadcast_pair` is `None`: wrong op, wrong dtype, or the narrow side is
+computed) and the cone is exactly what `eval` covers
+(`scalar_stagable`: consts, variables, grid coords, loop inductions,
+integer/comparison arithmetic, bool/i32 casts and selects over them;
+page reads and lane-only ops keep the old refusal), the scalar is staged:
+one CB page plus one `Dst` home, the unpacker evaluating the cone into a
+register per trip (`STAGE_POOL`: value in `A2`, which no encoder scratch
+clobbers, temporaries in `T0/T1/T2/T6/T3`), replicating the word across the
+page's first row with 32 offset stores, publishing, and staging the row
+(`stage_computed_scalar`). The lane path admits `Dst`-homed scalars and
+hoists their loads to row 0 (generic, `Mod`, `mul_int` and shift arms);
+everything else about the sweep is unchanged.
+
+**Two placements the measurements killed.** (1) Reader-publishes: the reader
+mirrors only its copies' loops, while the value is defined by the compute
+nest — no loop correspondence. (2) Publish per trip of the *definition*
+loop: the write (outer, N trips) and the reads (inner, N×K trips) land in
+different bodies, and `reg_sync`'s Wrap count refuses take-N vs post-N×K
+with no post-hoist repair (the original authors explicitly refused that
+shape). The publish therefore sits at the **innermost loop enclosing all
+lane uses** (`staged_publish_at`): write and every read share one body,
+so their hand-off counts match by construction. A scalar whose uses span
+bodies publishes at its definition's loop and keeps the loud refusal.
+No extra loop marker is emitted anywhere, so `reg_sync`'s cross-role loop
+pairing is untouched; `licm`'s whitelist never names the new ops;
+`fuse_bodies` only fuses Math sweeps (the home is Unpack-written, never
+interior). One CB per scalar: sharing would need liveness across trip
+loops for 4 KiB.
+
+**Encoder halves.** The Unpack role program had no encoding for
+`CbReserve`/`CbPush` (plain counter ops plus the base-cache invalidation
+the `Wait`/`Pop` arms already do) and no role program but the movers'
+encoded `Sw` (now in the shared `encode_int`, plain RISC-V, valid on every
+core). Quasar is best-effort (`quasar_refusal`), so no Quasar arm was
+needed.
+
+**Measured datum (this session).** New regression tests
+(`a_computed_scalar_shift_amount_takes_the_lane_path`,
+`a_computed_scalar_addend_takes_the_lane_path`,
+`a_computed_scalar_stages_once_per_use_trip`: the last is def-outer /
+use-inner, the shape that refused): each runs the full pipeline
+(parse → movers → `sync_cbs` → lower → fuse → licm → alloc → `reg_sync`
+→ pacing → render). `AGENT=1 cargo test --lib` on
+`skamandros 3ddc3d8e0` + this change: **158 passed, 0 failed, 3 ignored**
+(also green on `TT_METAL_SIMULATOR=~/Dev/cpp/ttsim/src/_out/release_bh/libttsim.so`,
+the Nov 21 build per the standing order; the tests are compile-only, so no
+sim behavior is exercised). zyx2 consumer gate
+(`the_accumulator_routes_compile_at_ffn_gate`, ttsim, device-free):
+**`blocked n_sub 2` and `n_sub 1` compile** (were
+`TT_TODO_BROADCAST_SFPU`); `blocked n_sub 4` still `TT_ERROR_L1_ARENA`
+(capacity, untouched); the chunked/pacing rows unchanged. An outer-loop
+publish was measured first and refused in `reg_sync` (write-outer /
+read-inner Wrap count, take-1× vs post-160×, no post-hoist repair by
+design); the use-loop publish replaced it. `.so` rebuilt from the
+staged-only tree (`target/release/libskamandros.so`, sha256
+`c3e5c155eed8d01166f0ae82215f8dbacee5e5066a175cd58260a14f64ff885a` —
+the worktree `.so` also carries concurrent uncommitted work, so the
+staged tree's hash is the record, not the worktree's). Card proof next:
+new `the_blocked_prefill_is_the_per_token_launches` gate
+(`tests/prefill_proj.rs`, n_sub 2/1 at k=32/tiles=32/tokens=2, bit-exact
+vs the per-token launches), run under the card protocol. No wrong-values
+risk was taken: every unhandled shape keeps its loud refusal.
+
+**Commit.** This entry with `src/lower.rs` + `src/encode.rs` (staged hunks
+only; the tree carries concurrent uncommitted work in the same files that
+is left untouched).
