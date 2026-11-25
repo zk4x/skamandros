@@ -4732,6 +4732,22 @@ mod tests {
             .unwrap_or_else(|poisoned| poisoned.into_inner())
     }
 
+    /// A module wider than the dispatcher path's scratch still sizes a block:
+    /// it takes the host-started path (both argument arrays in the block),
+    /// so the firmware must not panic it at load. `load_module` used to
+    /// refuse `args_words > 224` with panic code 24 (`code::ARGS_WORDS`,
+    /// 0x18); that check is deleted and `fan_out`'s `FANOUT_ARGS` remains
+    /// the guard for the path that actually uses the scratch.
+    #[test]
+    fn a_module_wider_than_the_ring_still_sizes_a_host_started_block() {
+        // Half A of the zyx2 split: 368 arg words, over RING_MAX_ARGS_WORDS.
+        let bytes = program_block_bytes(&[10], 368, 8).expect("wide args take the host-started path");
+        assert!(bytes > 0);
+        // The dispatchable bound itself is unchanged: at the bound the ring
+        // path applies.
+        let _ = program_block_bytes(&[10], RING_MAX_ARGS_WORDS, 8).expect("at-bound args fit");
+    }
+
     #[test]
     fn the_device_id_chooses_the_architecture() {
         assert_eq!(

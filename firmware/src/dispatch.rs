@@ -230,8 +230,6 @@ pub mod code {
     pub const PROGRAM_FITS: u32 = 0x16;
     /// The staging base plus the setup program's relative address overflowed.
     pub const SETUP_OVERFLOW: u32 = 0x17;
-    /// The record's argument width is wider than the fan-out's scratch block.
-    pub const ARGS_WORDS: u32 = 0x18;
     /// The record's interface table is wider than the block holds.
     pub const IFACE_WORDS: u32 = 0x19;
     /// The pristine interface table's L1 range is outside the block.
@@ -779,9 +777,6 @@ pub fn load_module(mb: Mailbox) {
         .unwrap_or_else(|| fail_in(mb, code::SETUP_OVERFLOW));
     let setup_words = header(H_SETUP_WORDS);
     let iface_offset = header(H_IFACE_OFFSET);
-    if args_words > SCRATCH_CAPACITY {
-        fail_in(mb, code::ARGS_WORDS);
-    }
     if iface_words > IFACE_CAPACITY {
         fail_in(mb, code::IFACE_WORDS);
     }

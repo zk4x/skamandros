@@ -2289,3 +2289,53 @@ is uniform across cores.
 before/after (re-dumped post-fix); chunks=2 edges unchanged (5, none
 carried). No card run — the board is stranded from the hang. Next:
 post-reset `ZYX_TT_QUEUE_DEPTH=1` chunks=2, then async chunks=2.
+
+## 62. Panic code 24 was `load_module`'s scratch-width check (found, deleted, 2026-11-25)
+
+**Order (zyx2 parent).** Delete panic code 24 or solve however appropriate:
+a split-half launch panicked tile (1,2) B with code 24 (zyx2 `gdn_split`
+run 3); firmware defines panic codes 1-3 only, so no refusal could target it.
+
+**Site found (no card needed).** 24 decimal is `0x18` = `code::ARGS_WORDS`
+in `firmware/src/dispatch.rs`: `load_module` refused a record whose
+`args_words` exceeds `SCRATCH_CAPACITY` (224). The zyx2 datum fits exactly:
+half A had 20 params = `8 + 18 x 20` = **368 arg words**, over
+`RING_MAX_ARGS_WORDS = 224`, so the host correctly routed it to the
+host-started path (`device::program_block_bytes`: wide modules get no ring,
+both arrays staged in the block under `ARGS_BLOCK` 4 KiB each) — and B
+panicked it at load anyway. §61's "no code 24 in the firmware" was stale:
+the `0x10-0x23` dispatcher codes landed after that audit's base.
+
+**Why the check was spurious (not narrowed, deleted).** The scratch it
+protects is only used by `fan_out`'s per-worker argument patching, and
+`fan_out` returns before the check when `COUNT == 0` — which is exactly
+what the host stages for a non-dispatchable module (`DESC_COUNT = 0`, no
+tile fans out, every tile host-started). So the check refused every wide
+module on the one path built for wide modules, while the path that really
+needs the scratch keeps its own guard: `fan_out`'s `FANOUT_ARGS`
+(`0x1d = 29`) fires before any scratch write whenever workers exist.
+Deleting `code::ARGS_WORDS` + its one emission leaves every real overflow
+still refused, at the site that actually overflows.
+
+**Change (this commit).** `firmware/src/dispatch.rs`: `code::ARGS_WORDS`
+(`0x18`) and its `load_module` emission deleted; `args_words` still flows
+into the descriptor (`DESC_ARGS_WORDS`) and `fan_out`'s guard is untouched.
+`src/device.rs`: regression test
+`a_module_wider_than_the_ring_still_sizes_a_host_started_block`
+(`program_block_bytes(&[10], 368, 8)` is `Ok` — the host accepts the exact
+wide shape the firmware used to panic — and at-bound `224` still sizes).
+
+**Gates.** `AGENT=1 cargo test --lib`: **159 passed, 0 failed, 3 ignored**
+(158 + the new pin). `cargo build --release` clean (only pre-existing
+warnings); `.so` rebuilt from this tree.
+
+**Split halves vs this build (no card run, by order).** With this worktree's
+`.so` via `LD_LIBRARY_PATH` + ttsim, zyx2 `gdn_fused::the_split_halves_balance`
+passes; `the_split_halves_compile --ignored` refuses the **first** half at
+compile with `TT_TODO_CB_MULTI_WRITE_OUTSIDE_LOOP` (compile-only, no launch
+issued) — the current halves' text, not this change (this change touches
+only firmware load-time and a host-side test; the refusal is the compiler's
+sync-CB rule). So no card run was possible, and none was spent: the halves
+stop before any launch, on silicon as on sim. The 206/224-word halves from
+the zyx2 arg-strip fix are dispatchable by width, but width was never their
+blocker now — the multi-write rule is.
