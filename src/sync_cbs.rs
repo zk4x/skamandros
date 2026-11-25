@@ -1692,14 +1692,13 @@ impl Kernel {
                 continue;
             }
             if producer_depth < read_keys.len() {
+                if p.writes.get(&consumer.cb) == Some(&1) {
                 // The read is below the scope that publishes the page: its
                 // hand-off is hoisted to that scope and shared by the whole loop.
                 // The hand-off is the pages the read moves, not one: a partial
                 // block read hoists its own pages the same way a whole one does.
-                if p.writes.get(&consumer.cb) != Some(&1) {
-                    eprintln!("libskamandros: cb {} writes outside loop, count != 1", consumer.cb);
-                    return Err(ttStatus::TT_TODO_CB_MULTI_WRITE_OUTSIDE_LOOP);
-                }
+                // A single write publishes once, so one shared hand-off covers
+                // every trip.
                 match p.hoisted.insert((consumer.cb, consumer.stack[producer_depth]), moved) {
                     Some(previous) if previous != moved => {
                         eprintln!("libskamandros: cb {} hoist {previous}->{moved}", consumer.cb);
@@ -1708,7 +1707,16 @@ impl Kernel {
                     _ => {}
                 }
                 continue;
+                }
             }
+            // A read below its publishing scope whose cb has more than one
+            // write falls through to the per-read hand-off below: each trip
+            // waits for and releases exactly the pages it moves (a spill-shape
+            // loop over named slots: every slot's write keeps its own
+            // reserve+push, so every trip's wait is satisfiable, and the trip
+            // order is the program's own — the balance and pacing prove the
+            // totals and the order). Reversed invariant 3 (zyx2 NOTES): this
+            // class must compile, not refuse `TT_TODO_CB_MULTI_WRITE_OUTSIDE_LOOP`.
             // A cb without a stated block keeps a hand-off per read, and so does a
             // partial read of a block cb. The hand-off is the pages the read
             // moves: a `copy 32,32` one page, a `load 128,64` the eight pages of
@@ -3409,5 +3417,24 @@ endloop
             Err(ttStatus::TT_ERROR_CB_BLOCK),
             "producer (k + 1) mod d against consumer k mod d overlaps within a trip"
         );
+    }
+
+    /// A spill-shape loop over named slots compiles: many depth-0 writes to
+    /// distinct slots, looped trips reading them back one page at a time. Each
+    /// trip waits for and releases exactly the pages it moves; every slot's
+    /// write keeps its own reserve+push, so every trip's wait is satisfiable,
+    /// and the trip order is the program's own. The balance and pacing prove
+    /// the totals and the order. Reversed invariant 3 (zyx2 NOTES): this class
+    /// must compile, not refuse `TT_TODO_CB_MULTI_WRITE_OUTSIDE_LOOP`.
+    ///
+    /// Fixture: `programs/gdn_half1_looped.ir`, emitted by zyx2's qwen35-tt
+    /// `gdn_fused::fused_first_half_program(48)` (32803 bytes). The gate is the
+    /// full compile through pacing: the spill loop's hand-off must also pace,
+    /// not just balance.
+    #[test]
+    fn a_spill_loop_over_named_slots_compiles() {
+        let text = include_str!("../programs/gdn_half1_looped.ir");
+        let k = Kernel::parse(text).expect("the spill body parses");
+        crate::compile::compile(&k).expect("the spill loop compiles");
     }
 }

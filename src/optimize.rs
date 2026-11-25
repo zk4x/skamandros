@@ -909,7 +909,26 @@ pub fn reg_sync(m: &mut MachineKernel) -> Result<(), ttStatus> {
         // Inserted in this order because `insert(at, ..)` puts the new op in
         // front of what is already there: the post goes in first, so the guard
         // ends up before it.
+        // A guard+post that would land immediately before its own role's
+        // lock-release instead lands immediately after it: the consumer's
+        // lock-wait precedes its takes, so a guard that blocks on a full
+        // semaphore strands the release behind it and the lock-wait behind
+        // the release (measured: the chunked prefill fills sem1 while Pack
+        // waits for Math's unlock-post behind Math's guard). The release
+        // goes first; the guard still gates the post, and the overwrite stays
+        // gated by the acquire and the guard. Adjacent only, so the trip
+        // count cannot change: the op at `at` is the release itself, never a
+        // loop boundary.
         let at = post_at(at);
+        let at = match ops.get(at) {
+            Some((role, MirOp::SemPost { sem }))
+                if *role == edge.producer
+                    && reserved.iter().any(|(s, _)| s == sem) =>
+            {
+                at + 1
+            }
+            _ => at,
+        };
         let ops = match seam_word[i] {
             Some(word) => l1_post_ops(l1_at(word)),
             None => sync_post_ops(edge)?,
@@ -934,6 +953,15 @@ pub fn reg_sync(m: &mut MachineKernel) -> Result<(), ttStatus> {
     let mut posted: Vec<(Edge, Option<(usize, usize)>, usize)> = Vec::new();
     for (di, (edge, post, _, _)) in data.iter().enumerate() {
         let at = post_at(*post);
+        let at = match ops.get(at) {
+            Some((role, MirOp::SemPost { sem }))
+                if *role == edge.producer
+                    && reserved.iter().any(|(s, _)| s == sem) =>
+            {
+                at + 1
+            }
+            _ => at,
+        };
         // A carried hand-off posts its own word: no collapsing, so the take
         // consumes exactly the post it names.
         if let Some(word) = data_word[di] {
@@ -1650,6 +1678,16 @@ copy 32,32 %out [0] = %b0 [0]
     /// One program through the machine passes `compile` runs, up to the
     /// pacing proof (the render and its block-growth loop are `compile`'s).
     fn paced(text: &str) -> MachineKernel {
+        let mut m = synced(text);
+        crate::pacing::check(&m).unwrap();
+        fuse(&mut m);
+        m.verify().unwrap();
+        m
+    }
+
+    /// The pipeline through `reg_sync`, without the pacing gate: for bodies
+    /// that refuse in pacing, so a test can still pin their seam placement.
+    fn synced(text: &str) -> MachineKernel {
         let k = Kernel::parse(text).unwrap();
         let k = crate::unroll::unroll(&k).unwrap();
         let k = crate::unfold::unfold(&k).unwrap();
@@ -1664,10 +1702,52 @@ copy 32,32 %out [0] = %b0 [0]
         m.alloc().unwrap();
         reg_sync(&mut m).unwrap();
         m.sems.extend(crate::lower::LOCK_SEMS);
-        crate::pacing::check(&m).unwrap();
-        fuse(&mut m);
         m.verify().unwrap();
         m
+    }
+
+    /// No seam guard+post sits immediately before its own role's
+    /// lock-release. The consumer's lock-wait precedes its takes, so a guard
+    /// that blocks on a full semaphore strands the release behind it and the
+    /// lock-wait behind the release: the chunked prefill filled sem1 with 15
+    /// lock-free Math->Pack posts while Pack waited for Math's unlock-post
+    /// behind Math's guard (`TT_ERROR_PACING_DEADLOCK`, Math sem1 <->
+    /// Pack sem6). `reg_sync` lays the release first; the guard still gates
+    /// the post.
+    ///
+    /// Fixture: `programs/prefill_chunk_c40.ir`, emitted by zyx2's qwen35-tt
+    /// `q4_0::gemm4_prefill_chunk_program(160, 544, 32, 4, 40, 0)` (5072
+    /// bytes). The body still refuses in pacing (a second, loop-nested site
+    /// with the same shape, reported separately), so this test pins the
+    /// placement through `synced`, not the pacing gate.
+    #[test]
+    fn no_seam_post_sits_before_a_lock_release() {
+        use crate::mir::MirOp;
+        let m = synced(include_str!("../programs/prefill_chunk_c40.ir"));
+        let reserved = crate::lower::LOCK_SEMS;
+        let is_reserved = |sem: u8| reserved.iter().any(|(s, _)| *s == sem);
+        for role in [
+            Core::Reader,
+            Core::Unpack,
+            Core::Math,
+            Core::Pack,
+            Core::Writer,
+        ] {
+            let ops: Vec<MirOp> = m.stream(role).collect();
+            for w in ops.windows(3) {
+                if let (
+                    MirOp::SemWaitFree { sem: g },
+                    MirOp::SemPost { sem: p },
+                    MirOp::SemPost { sem: r },
+                ) = (w[0], w[1], w[2])
+                {
+                    assert!(
+                        g != p || !is_reserved(r),
+                        "{role:?}: seam guard+post on sem{g} sits immediately before the role's lock-release on sem{r}"
+                    );
+                }
+            }
+        }
     }
 
     /// The K-split with four chunks (544 K-blocks over 160 tiles) is one edge
