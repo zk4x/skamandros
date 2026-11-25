@@ -3693,3 +3693,38 @@ Verified against zyx2 NOTES ~3213 and this file: the take-repair walls
 plus chunks=1 reference) plus the load-side refusal (§71) are all recorded
 with commit, datum, mechanism and boundary. Nothing material is missing, so
 no corrigenda — this entry is the check itself.
+## 83. `a_scale_loop` gate red was a transient dirty-tree build, not the narrow-spill commits (2026-11-25, diagnosis only, no code change)
+
+**Symptom in the gate log.** Two consecutive gate runs (18:02:40, 18:03:49
+CET, `HEAD=f42592f46`) failed `a_scale_loop_keeps_every_datum` at COMPILE:
+`TT_ERROR_VALUE_UNDEFINED: ttCompile: parsing 697 bytes of program text`,
+ten runs before and the `bf16`-only reds around them passed it. The ten
+prior runs at the same HEAD passed it, so the narrow-spill commits
+(`ae3a54740`, `f42592f46`) stood accused.
+
+**Exoneration, three data.**
+- `Kernel::parse` is pure (`Parser::default`, `BTreeMap` symbols, `k.check()`;
+  no globals, no re-parse in the pipeline), and the gate runs
+  `--test-threads 1`, so one binary cannot parse one const string two ways.
+  A parse-stage red that comes and goes across identical-HEAD runs means the
+  binary differed: the gate builds `/home/x/Dev/rust/skamandros/target/debug`
+  from the *dirty working tree*, not from HEAD.
+- The working tree carried a concurrent agent's in-flight edits throughout:
+  `src/ir.rs` rewritten 17:50:48, still `M` at ~18:07, reverted by ~18:08
+  (watched the `M` disappear between two `git status` calls); `src/encode.rs`
+  18:08, `src/zz_repro.rs` 18:09, `src/lib.rs` + `tests/e2e.rs` 18:05.
+  The two red builds fall inside the `ir.rs`-modified window; the green runs
+  before/after fall outside it.
+- Direct proof at this commit: a probe parsing the exact `SCALE_LOOP` const
+  10 000 times (8 threads x 1250) — 10 000/10 000 `Ok` (probe removed after);
+  `AGENT=1 cargo test --lib` 180 passed 0 failed (all 23 `sync_cbs` tests,
+  both spill pins, all narrow pins); sim
+  `cargo test --test e2e a_scale_loop_keeps_every_datum` green here AND in
+  the current dirty main tree. Nothing to fix; the narrow-spill refusal pins
+  are untouched.
+
+**Two loose ends, recorded not resolved.** The gate's "697 bytes" vs the
+const's 670 measured here (27 bytes): the transient tree likely also
+carried extra `SCALE_LOOP` lines, reverted with `ir.rs` — unrecoverable
+now, and immaterial since the current text parses. The `bf16_rms_norm`
+red is the standing pre-existing failure, owned elsewhere.
