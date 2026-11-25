@@ -3799,4 +3799,35 @@ grid %gx,%gy
             "a pick that is `..` everywhere fans nothing"
         );
     }
+
+    /// A two-tile fan-out with the pull spelling compiles through the
+    /// whole pipeline: the pairing, hand-offs and lowering treat the
+    /// pull as the same page flow with different transport. The page is
+    /// consumed by a load (the unpacker's DONE accounting pairs arrivals
+    /// with loads); a bare copy-out fan-out is the sibling's pairing
+    /// question, not this emitter's, so this body does not ask it.
+    #[test]
+    fn expand_pull_compiles() {
+        const PULL: &str = "\
+%nx = const i32 2
+%ny = const i32 1
+%in = param f32 2048
+%out = param f32 2048
+%b = buffer f32 32,32
+%bo = buffer f32 32,32
+%x = grid.x
+%y = grid.y
+%row = mul %y %nx
+%t = add %row %x
+copy 32,32 %b [0] = %in [%t]
+expand_pull %b [1] [.., ..] from [0, ..]
+load 32,32 %x0 = %b [0]
+%neg = neg %x0
+store 32,32 %bo [0] = %neg
+copy 32,32 %out [%t] = %bo [0]
+grid %nx,%ny
+";
+        let k = Kernel::parse(PULL).expect("the pull body parses");
+        crate::compile::compile(&k).expect("the pull body compiles");
+    }
 }

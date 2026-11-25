@@ -1343,17 +1343,29 @@ fn lower_with(k: &Kernel, data_base: u32, target: Target) -> Result<MachineKerne
                     .ok_or_else(|| crate::status::internal_bug("lower: an expand has no site"))?;
                 expand_to(
                     k, types, &plan, &param, &loops, &mut m, site, src, pages, span, from,
-                    &mut expand_arrival,
+                    &mut expand_arrival, false,
                 )?;
                 continue;
             }
-            Op::ExpandPull { src, .. } => {
-                // The pull emitter is not written yet: the page moves by
-                // receiver-side reads, which has no lowering. Loud, so a
-                // body using the new spelling fails at compile, never
-                // silently as a push.
-                let _ = src;
-                todo!("lower: expand_pull has no pull emitter yet");
+            Op::ExpandPull {
+                src,
+                pages,
+                span,
+                from,
+            } => {
+                if mover != Some(Core::Reader) {
+                    eprintln!("libskamandros: {}: expand_pull {src} with page count %{pages} needs the reader segment, but the mover is {mover:?}", ttStatus::TT_ERROR_COLLECTIVE_PLACEMENT);
+                    return Err(ttStatus::TT_ERROR_COLLECTIVE_PLACEMENT);
+                }
+                let site = *plan
+                    .expand
+                    .get(&at)
+                    .ok_or_else(|| crate::status::internal_bug("lower: an expand_pull has no site"))?;
+                expand_to(
+                    k, types, &plan, &param, &loops, &mut m, site, src, pages, span, from,
+                    &mut expand_arrival, true,
+                )?;
+                continue;
             }
             Op::Roll { src, by, .. } => {
                 eprintln!("libskamandros: {}: roll {src} by {by:?} has no mover lowering", ttStatus::TT_TODO_COLLECTIVE);
@@ -9051,6 +9063,7 @@ fn expand_to(
     span: Span,
     from: Span,
     pending: &mut Vec<(Cb, usize)>,
+    pull: bool,
 ) -> Result<(), ttStatus> {
     use crate::mover::{ARG_COORDS, ARG_GRID_X, ARG_GRID_Y, ARG_MCAST_SITES};
     let cb = *plan
@@ -9506,36 +9519,44 @@ fn expand_to(
     // receiver's landing address stays contiguous either way.
     let per = (tt_isa::arch::blackhole::noc::niu::MAX_REQUEST_BYTES / page_bytes).max(1);
     let chunks = count.div_ceil(per);
-    let page_addr = pool.take()?;
-    ops.push(MirOp::Lw {
-        reg: page_addr,
-        base: reg::A6,
-        at: (u32::from(cb.0) * crate::riscv::cb::STRIDE) as i32 + crate::riscv::cb::WR_PTR,
-    });
-    for chunk in 0..chunks {
-        if chunk > 0 {
-            let step = per
-                .checked_mul(page_bytes)
-                .ok_or(ttStatus::TT_ERROR_NOC_REQUEST_BYTES)?;
-            // `Li` into a scratch and add: the mover pool is six registers, and
-            // the address is the only long-lived one here.
-            let at_reg = pool.take()?;
-            ops.push(MirOp::Li {
-                reg: at_reg,
-                value: step,
-            });
-            ops.push(MirOp::IArith {
-                op: IOp::Add,
-                d: page_addr,
-                a: page_addr,
-                b: at_reg,
-            });
-            pool.give(at_reg);
+    // A pull moves no page on the leader: the leader fills its pages and
+    // multicasts only the arrival flag below, and the receivers read the
+    // pages out of this core's L1 themselves. Everything else on this
+    // branch — the credit wait above, the flag, the trip count — is
+    // unchanged, so the leader still cannot overwrite a page a receiver
+    // has not consumed.
+    if !pull {
+        let page_addr = pool.take()?;
+        ops.push(MirOp::Lw {
+            reg: page_addr,
+            base: reg::A6,
+            at: (u32::from(cb.0) * crate::riscv::cb::STRIDE) as i32 + crate::riscv::cb::WR_PTR,
+        });
+        for chunk in 0..chunks {
+            if chunk > 0 {
+                let step = per
+                    .checked_mul(page_bytes)
+                    .ok_or(ttStatus::TT_ERROR_NOC_REQUEST_BYTES)?;
+                // `Li` into a scratch and add: the mover pool is six registers, and
+                // the address is the only long-lived one here.
+                let at_reg = pool.take()?;
+                ops.push(MirOp::Li {
+                    reg: at_reg,
+                    value: step,
+                });
+                ops.push(MirOp::IArith {
+                    op: IOp::Add,
+                    d: page_addr,
+                    a: page_addr,
+                    b: at_reg,
+                });
+                pool.give(at_reg);
+            }
+            let len = (count - chunk * per).min(per) * page_bytes;
+            emit_mcast_request(&mut ops, &mut pool, sbase, page_addr, page_addr, len)?;
         }
-        let len = (count - chunk * per).min(per) * page_bytes;
-        emit_mcast_request(&mut ops, &mut pool, sbase, page_addr, page_addr, len)?;
+        pool.give(page_addr);
     }
-    pool.give(page_addr);
     // The arrival flag: four bytes from this site's `one` to the same word in
     // every receiver.
     {
@@ -9602,6 +9623,9 @@ fn expand_to(
         pool.give(done);
         pool.give(trip);
     }
+    // The leader's endpoint, held live past the credit deposit: a pull
+    // reads the page through it after the arrival flag lands.
+    let lead = pool.take()?;
     {
         // The leader's packed coordinate, from the coordinate table.
         let coords = pool.take()?;
@@ -9652,7 +9676,6 @@ fn expand_to(
         site_addr(&mut ops, &mut pool, credit, sbase, SITE_CREDIT)?;
         let ret = pool.take()?;
         site_addr(&mut ops, &mut pool, ret, sbase, SITE_RET)?;
-        let lead = pool.take()?;
         ops.push(MirOp::IArith {
             op: IOp::Add,
             d: lead,
@@ -9669,7 +9692,7 @@ fn expand_to(
             ret,
             (SITE_CREDIT >> 2) & 3,
         )?;
-        pool.give(lead);
+        // `lead` stays live: a pull reads the page through it below.
         pool.give(ret);
         pool.give(credit);
     }
@@ -9689,6 +9712,44 @@ fn expand_to(
         pool.give(word);
         pool.give(arrive);
     }
+    // A pull reads the page out of the leader's L1 itself: the arrival
+    // flag above is the only multicast. The leader's page address is this
+    // core's own cb write pointer — the program is uniform, so the
+    // leader's fills land at the same address this core writes to — and
+    // the leader's endpoint is already in `lead`. One read barrier for
+    // the block, before the unpacker consumes it.
+    if pull {
+        let page_addr = pool.take()?;
+        ops.push(MirOp::Lw {
+            reg: page_addr,
+            base: reg::A6,
+            at: (u32::from(cb.0) * crate::riscv::cb::STRIDE) as i32 + crate::riscv::cb::WR_PTR,
+        });
+        for chunk in 0..chunks {
+            if chunk > 0 {
+                let step = per
+                    .checked_mul(page_bytes)
+                    .ok_or(ttStatus::TT_ERROR_NOC_REQUEST_BYTES)?;
+                let at_reg = pool.take()?;
+                ops.push(MirOp::Li {
+                    reg: at_reg,
+                    value: step,
+                });
+                ops.push(MirOp::IArith {
+                    op: IOp::Add,
+                    d: page_addr,
+                    a: page_addr,
+                    b: at_reg,
+                });
+                pool.give(at_reg);
+            }
+            let len = (count - chunk * per).min(per) * page_bytes;
+            emit_pull_request(&mut ops, &mut pool, page_addr, lead, page_addr, len)?;
+        }
+        pool.give(page_addr);
+        ops.push(niu_drain());
+    }
+    pool.give(lead);
     // The unpacker's wake-up: the arrival flag polled above is B's, but the
     // page is consumed by T0, on another core with no edge between them. T0
     // waits for this word before unpacking the page.
@@ -9847,6 +9908,77 @@ fn emit_mcast_request(
     });
     pool.give(word);
     pool.give(rect);
+    Ok(())
+}
+
+/// One unicast read of a leader's L1 page: the pull half of an
+/// `expand_pull`. The same initiator sequence as [`emit_request`]'s read,
+/// but the target is a caller-supplied (address, endpoint) pair — the
+/// leader's page at the leader's coordinates — instead of a decoded DRAM
+/// address. The read answers on this tile's read path under `TXN` and is
+/// counted in `S5` like every copy's read, so the block's single
+/// [`niu_drain`] after the chunk loop covers the pull exactly as a copy's
+/// hand-off covers a block.
+fn emit_pull_request(
+    ops: &mut Vec<MirOp>,
+    pool: &mut Pool,
+    targ: u8,
+    targ_hi: u8,
+    ret: u8,
+    len: u32,
+) -> Result<(), ttStatus> {
+    use tt_isa::arch::blackhole::noc::niu::{CMD_RD, RESP_MARKED, STATIC_VC_1, initiator};
+    if len == 0 || len > tt_isa::arch::blackhole::noc::niu::MAX_REQUEST_BYTES {
+        eprintln!("libskamandros: {}: pull read of {len} bytes is outside 1..={}", ttStatus::TT_ERROR_NOC_REQUEST_BYTES, tt_isa::arch::blackhole::noc::niu::MAX_REQUEST_BYTES);
+        return Err(ttStatus::TT_ERROR_NOC_REQUEST_BYTES);
+    }
+    for (at, value) in [
+        (initiator::TARG_ADDR_LO, targ),
+        (initiator::TARG_ADDR_MID, reg::ZERO),
+        (initiator::TARG_ADDR_HI, targ_hi),
+        (initiator::RET_ADDR_LO, ret),
+        (initiator::RET_ADDR_MID, reg::ZERO),
+        (initiator::RET_ADDR_HI, reg::T3),
+    ] {
+        ops.push(MirOp::Sw {
+            value,
+            base: reg::T5,
+            at: at as i32,
+        });
+    }
+    ops.push(MirOp::Increment { reg: reg::S5 });
+    let word = pool.take()?;
+    for (value, at) in [
+        (
+            (crate::mover::TXN.index() as u32) << 10,
+            initiator::PACKET_TAG,
+        ),
+        (CMD_RD | RESP_MARKED | STATIC_VC_1, initiator::CTRL),
+        (len, initiator::AT_LEN_BE),
+    ] {
+        ops.push(MirOp::Li { reg: word, value });
+        ops.push(MirOp::Sw {
+            value: word,
+            base: reg::T5,
+            at: at as i32,
+        });
+    }
+    ops.push(MirOp::Sw {
+        value: reg::ZERO,
+        base: reg::T5,
+        at: initiator::AT_DATA as i32,
+    });
+    ops.push(MirOp::NiuPoll {
+        reg: word,
+        field: initiator::CMD_CTRL as i32,
+    });
+    ops.push(MirOp::Li { reg: word, value: 1 });
+    ops.push(MirOp::Sw {
+        value: word,
+        base: reg::T5,
+        at: initiator::CMD_CTRL as i32,
+    });
+    pool.give(word);
     Ok(())
 }
 

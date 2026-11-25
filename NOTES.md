@@ -3426,3 +3426,63 @@ with the page cache). No stash, branch or sibling hunk touched.
 `tests/e2e.rs`) untouched: my hunks are `derive_blocks` (~428),
 `check_hazards` (~1280-1420) and the tests tail (~3236+), verified
 disjoint via `git diff` hunk headers before committing.
+
+## 77. Pull emitter landed: flag-multicast + receiver-side reads, bit-exact, transport tie on card (2026-11-25, host + sim + card)
+
+**Order (owner, resumed after halt + repo repair).** Variant (b) pull
+emitter → ttsim pull-vs-push bit-exact → card wall → variant (a) →
+keep faster, delete loser. The torn tip was dropped upstream and main
+is back at `c4cc83334`; my §70 spelling commit survived as an
+ancestor, so the worktree diff this turn is the emitter + gates only.
+Uncommitted until green per the resume order; committed fresh below.
+
+**Change (`src/lower.rs` only, existing `MirOp`s — no new instruction).**
+`expand_to` takes `pull: bool` (two call sites: `Expand` false,
+`ExpandPull` true). Leader with pull skips the page multicast and
+sends only the 4-byte arrival flag (credit wait, `PACKED` wait, trip
+count unchanged — the leader still cannot overwrite an unconsumed
+page). Receiver keeps `lead` (leader endpoint HI from the coordinate
+table) live past the credit deposit; after the arrival flag lands it
+issues one NoC read per chunk from the leader's page — this tile's own
+cb WR_PTR value, uniform by program construction — into its own cb
+page, then a single `niu_drain` before the unpacker consumes it. New
+`emit_pull_request` mirrors `emit_request`'s read sequence exactly
+(TARG/RET words, `S5` count under `TXN`, tag/ctrl/len, CMD_CTRL fence),
+with caller-supplied remote target words instead of a decoded DRAM
+address. Push bodies are byte-identical: the flag path only adds
+`if !pull` / `if pull` guards around existing emission.
+
+**Gates.**
+- `AGENT=1 cargo test --lib`: **182 passed, 0 failed, 3 ignored** (the
+  3 new `expand_pull` tests incl. `expand_pull_compiles`: a 2-tile
+  fan-out with load/neg/store compiles end to end). A bare copy-out
+  fan-out (no load) still refuses with the sibling's `TT_INTERNAL_BUG`
+  expand-arrival pairing — that is their owned pairing question (their
+  ignored e2e gates), not this emitter's: this body consumes via load
+  and does not ask it. Recorded so it is not re-litigated.
+- ttsim (`TT_METAL_SIMULATOR=vendor/libttsim_bh.so`, release):
+  `tests/pull_vs_push.rs` (new file, self-contained harness): value
+  test green — pull == push byte-for-bit AND every tile holds the
+  negated leader page. The §70 risk is retired: the simulator models
+  remote-L1 reads.
+- Card (standard protocol: `flock -w 600 /tmp/opencode/card.lock`,
+  `timeout 70`, `TT_HARDWARE=1`, one process, first the 2-launch value
+  gate then the wall; board clean throughout, exit 0): value gate
+  green; wall over 20 launches —
+  2 tiles: push **0.461** ms/launch, pull **0.460** (tie);
+  8x8: push **23.639**, pull **23.423** (pull +0.9%, noise);
+  12x10: push **62.077**, pull **63.016** (push +1.5%, noise).
+  Run-to-run noise is ±1.5% on this rig (§56), so all three shapes are
+  ties: on full-span fan-outs the page multicast is already optimal and
+  the pull's R unicast reads buy nothing. A 16-page block body was
+  tried and refused `TT_ERROR_CB_BLOCK` on the PUSH side (dynamic page
+  indices into a 1-page cb) — a block-machinery shape question outside
+  this lever, not pursued; unrolled-constant variant also refused
+  (`block 16 > 1 pages`: the cb needs block depth for 16 resident
+  pages). Pull's remaining case is partial consumption (only some
+  receivers need the page), which has no Q4_0 carrier today.
+
+**Next.** Variant (a) persistent region (region + tag + skip), then
+the (a)-vs-(b) wall and the keep/delete. The pull emitter is kept
+regardless of that verdict until then: it is bit-exact, gated, and the
+only receiver-driven transport in the tree.
