@@ -3617,3 +3617,79 @@ saves exactly 88 Tensix words for 9 RISC-V, `a_repeat_with_a_dst_rowed_op_stays_
 is byte-identical to the unrolled form). Release `.so` rebuilt from this
 tree. Frame fit, ttsim compile, sim value and card proof are the zyx2
 side (the fused body lives there) and are recorded there, not here.
+
+## 79. Dense prefill A-reuse across tiles: traffic cut 3.6x, wall worse (2026-11-25, rejected example-side, no skamandros change)
+
+**Source.** zyx2 KERNELS.md "Dense prefill tile-shared A-reuse" + tile-shared
+restage entry, commit `c981a7bdf`.
+
+**What changed (zyx2 only).** Interleaved granularity: the token loop sits
+inside the group trip and each K trip fills one depth-1 `%ba` A page serving
+all four tiles. `ffn_gate` A traffic 5.7 -> 1.43 GB, total 6.0 -> 1.7 GB.
+
+**Killing datum (card, `flock`, `timeout 70`).** Bit-exact (0 of 17825792
+differ vs the per-token band) but **34.972 / 34.903 ms vs the landed 21.5 ms**
+— 1.6x slower with 3.6x less traffic. Traffic is not the bind: the per-K
+four-page B strip plus the token-inside-trip nesting costs more than the
+saved A re-reads; the landed tile-outer body already streams at ~277 GB/s.
+
+**Class closed:** A-traffic reduction at this shape. Stays as text + gates
+beside the landed body; card gates stay on the landed body.
+
+## 80. Fused 9→8 edge squeeze: no example-side path; the bind moved reg_sync→L1_ARENA (2026-11-25, families closed, no change)
+
+**Source.** zyx2 KERNELS.md fused section + commit `07194cc5`.
+
+**What changed.** Enumeration only (compile/sim gates, `skamandros 6348b206c`,
+`zyx2 286fee68`): 9 distinct role edges, 7 on semaphores (5–69 hand-offs
+each), 2 singleton Math→Unpack on L1-carrier words; zero `SKAM_EDGES_OVER`
+lines; refusal `TT_ERROR_L1_ARENA` (arena ends at 1597440). The old "7
+semaphores + 1 carrier" bind the 9→8 task was set against no longer exists —
+`reg_sync` already carries both singletons.
+
+**Families closed, each with its reason:** the 7 semaphore edges (removing
+one = deleting whole stages or the load→cast→matmul→store spine); the 2
+singletons (lowering products of Dst-section sharing — no IR-text vocabulary
+addresses them, and removal is a lottery in `alloc_dsts` slot reuse);
+reorder/restage ring-writes (unsound by construction: the ring is
+positionally FIFO, so interleaved writes feed the norm fold wrong pages —
+green balance gate, wrong values, and the value gate is card-only);
+duplicate-vs-recompute (push=pop balance: a twice-read page is written
+twice); static page indices (the recorded fold-to-one-block refusal);
+loop-nest/scope (the scope-key/`sync_cbs` classes). The nearest concrete
+candidate (merging 3d's two `%c4` copy loops) was not run — unsound as
+stated.
+
+**Class closed:** example-side 9→8. Next is a compiler-side arena rule or
+the owner's ruling to gate the block as two launches.
+
+## 81. A-share publish kill at decode shapes (2026-11-25, rejected, no example-side fix)
+
+**Source.** zyx2 NOTES/KERNELS A-share entry (`skamandros e6f827a1e`).
+
+**What changed (zyx2 only).** Shared-A fused pair: one site fetches each A
+page, `expand` publishes it to the band's live sites. Bit-exact vs the old
+pair (0 of 557056 differ). Per-phase isolation
+(`the_a_share_phases_isolate_the_cost`, card): expand-alone 27.214
+ms/launch, leader-alone 1.975, old pair 2.000 — the publish handshake is the
+whole +25.2 ms/launch (~79 us per expand per K trip: credit poll + 2
+multicasts + arrival wait, a full barrier at depth-1 `%ba`); the fetch
+pattern is noise (-0.3 ms/pair).
+
+**Killing datum.** Savings ceiling ~0.77 ms/launch of reread vs 25.2 ms of
+handshake — fundamental at decode shapes. Mechanism is the library's
+collective inside the K loop with no overlap; a bulk pre-publish would need
+~640 KiB resident staging and still save <= 0.77 ms/launch.
+
+**Class closed:** example-side publish at depth-1; revisit only with a
+pipelined (depth>1) collective primitive. Shared bodies stay behind the
+bit-exact gate, unwired.
+
+## 82. Corrigenda check on the take-repair walls and hook proof (2026-11-25, complete, no edit)
+
+Verified against zyx2 NOTES ~3213 and this file: the take-repair walls
+(25.992 / 36.361 ms, n_sub=2/1, bit-exact, §74) and the hook-ownership proof
+(§69: PACKED wedge mechanism, regression test, card bit-exact 0/163840 twice
+plus chunks=1 reference) plus the load-side refusal (§71) are all recorded
+with commit, datum, mechanism and boundary. Nothing material is missing, so
+no corrigenda — this entry is the check itself.
