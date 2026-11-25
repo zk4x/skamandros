@@ -3988,3 +3988,14 @@ wr_ack/outgoing (NoC completion) → iface live-vs-pristine (install vs compile)
 Known non-discriminator: tile (1,2) @ 0x4070c is `tiles[0]`'s ring done word
 (`runtime.rs:1388`), identical for every wedge class. Non-debug path skips all of
 it — the post-reset re-run must carry `SKAM_DEBUG=1` or the hang teaches nothing.
+
+## 78, cont.: sim e2e green on the INCRWC tree; no refusal anywhere in the corpus (2026-11-25)
+
+Full sim e2e on the clean worktree at `b7b32a1c5` (this entry's commit):
+**113 passed, 0 failed, 46 ignored** (927.50 s, November sim binary).
+Zero `TT_ERROR_MATH_REPEAT_BODY` occurrences — the loud refusal for
+non-row Repeat bodies fires nowhere in the corpus, so the loop covers
+every Repeat the passes mint, and the 14 failures seen on the dirty main
+tree in the same window are siblings' in-flight hunks, not this change.
+The 2 new `encode::tests` stay the unit pins (90 Tensix words saved per
+3-word body, Elw-body refusal).
