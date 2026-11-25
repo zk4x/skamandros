@@ -1990,3 +1990,15 @@ check pressure). Gates: full lib suite green, gather-adjacent tests
 byte-identical, then zyx2 `tests/prefill_proj.rs` before/after wall +
 0 differing with this worktree's own `.so` (flock, timeout 70, first
 non-zero stops, no resets). No card run started this turn.
+
+## 58. Carrier exonerated from the chunks-2 divergence (2026-11-25, card datum)
+
+`the_k_split_is_the_whole_k_answer` chunks=2 on the merged stack
+(within + carrier + gather + residency, `.so` 12:30) fails the value
+gate (worst 944 of peak 2160, budget 21.6) — but `SKAM_EDGES=1` shows
+5 distinct edges (Unpack→Math Seam, Math→Pack Seam, Pack→Unpack Wrap,
+Pack→Math Seam, Pack→Math Wrap), all on sem0–sem4, carrier engaged
+for none. The widened carrier did not cause this. Standing explanation
+remains the undiagnosed expand-path race (async greens vs depth-1
+1184-vs-21.6 divergence, `703cbfb9`): chunks=1 on the same binary is
+exact, so it is split-specific, not backend-global.
