@@ -1377,6 +1377,69 @@ copy 32,32 %out [0] = %bo [0]
         (repeats, loads, stores)
     }
 
+    /// Capacity audit: more CB pages than L1 holds is a compile-time refusal.
+    /// Four hundred tile pages (plus the movers' staging and the interface,
+    /// mcast and L1-semaphore tables `plan_cbs` charges) do not fit the data
+    /// arena, so `plan_cbs` refuses `TT_ERROR_L1_ARENA` naming the end
+    /// address — the program never reaches a launch that would read past L1.
+    #[test]
+    fn an_arena_overfill_is_refused() {
+        let mut text = String::from("grid 1,1\n%in = param f32 1048576\n%out = param f32 1048576\n");
+        for i in 0..400 {
+            text.push_str(&format!(
+                "%b{i} = buffer f32 32,32\n%o{i} = buffer f32 32,32\ncopy 32,32 %b{i} [0] = %in [{i}]\nload 32,32 %x{i} = %b{i} [0]\n%y{i} = neg %x{i}\nstore 32,32 %o{i} [0] = %y{i}\ncopy 32,32 %out [{i}] = %o{i} [0]\n"
+            ));
+        }
+        let k = crate::ir::Kernel::parse(&text).expect("parses");
+        let err = crate::compile::compile(&k).expect_err("an arena overfill must refuse");
+        eprintln!("arena overfill refuses: {err}");
+        assert_eq!(err, crate::status::ttStatus::TT_ERROR_L1_ARENA);
+    }
+
+    /// Capacity audit: more circular buffers than the firmware interface
+    /// table holds is a compile-time refusal. Two hundred tiny row pages fit
+    /// the data arena, so `plan_cbs` places them — and the encoder then has
+    /// no interface entry for the 193rd buffer and refuses loudly instead of
+    /// staging a table the firmware would read past. Pinned as a loud refusal
+    /// (`is_err`): the reason class is the owner's call — a caller-caused
+    /// overrun arguably deserves its own `TT_ERROR_` reason at `plan_cbs`
+    /// time rather than the post-pass `TT_INTERNAL_BUG` the encoder answers
+    /// with today.
+    #[test]
+    fn more_buffers_than_the_interface_table_is_refused() {
+        let mut text = String::from("grid 1,1\n%in = param f32 1048576\n%out = param f32 1048576\n");
+        for i in 0..200 {
+            text.push_str(&format!(
+                "%b{i} = buffer f32 1,32\n%o{i} = buffer f32 1,32\ncopy 1,32 %b{i} [0] = %in [{i}]\nload 1,32 %x{i} = %b{i} [0]\n%y{i} = neg %x{i}\nstore 1,32 %o{i} [0] = %y{i}\ncopy 1,32 %out [{i}] = %o{i} [0]\n"
+            ));
+        }
+        let k = crate::ir::Kernel::parse(&text).expect("parses");
+        let err = crate::compile::compile(&k).expect_err("overrunning the interface table must refuse");
+        eprintln!("interface-table overrun refuses: {err}");
+    }
+
+    /// Capacity audit: more simultaneously-live `Dst` tiles than the eight
+    /// 32-bit slots is a compile-time refusal. Ten loads combined pairwise
+    /// keep all ten tiles alive at the first fold, so `alloc` has no free
+    /// slot and refuses `TT_ERROR_DST_SLOTS_EXHAUSTED` — the program never
+    /// reaches a launch that would spill one tile's registers into another's.
+    #[test]
+    fn more_live_dst_values_than_slots_is_refused() {
+        let mut text = String::from("grid 1,1\n%in = param f32 1048576\n%out = param f32 1048576\n");
+        for i in 0..10 {
+            text.push_str(&format!("%b{i} = buffer f32 32,32\ncopy 32,32 %b{i} [0] = %in [{i}]\nload 32,32 %x{i} = %b{i} [0]\n"));
+        }
+        text.push_str("%s1 = add %x0 %x1\n");
+        for i in 2..10 {
+            text.push_str(&format!("%s{i} = add %s{} %x{i}\n", i - 1));
+        }
+        text.push_str("%bo = buffer f32 32,32\nstore 32,32 %bo [0] = %s9\ncopy 32,32 %out [0] = %bo [0]\n");
+        let k = crate::ir::Kernel::parse(&text).expect("parses");
+        let err = crate::compile::compile(&k).expect_err("ten live tiles in eight slots must refuse");
+        eprintln!("dst-live overrun refuses: {err}");
+        assert_eq!(err, crate::status::ttStatus::TT_ERROR_DST_SLOTS_EXHAUSTED);
+    }
+
     #[test]
     fn activations_are_one_row_body() {
         for (name, chain) in [

@@ -72,6 +72,22 @@ pub fn compile(k: &Kernel) -> Result<Module, ttStatus> {
         passes(&mut machine)?;
         let mut module = machine.render(data_base)?;
         module.written = written.clone();
+        // One argument block holds the launch's argument arrays, on either
+        // path: the ring carries at most `RING_MAX_ARGS_WORDS` and the
+        // host-started path stages both arrays out of one `ARGS_BLOCK` each
+        // (`runtime::args_for` refuses a wider module at launch, after the
+        // device is already open). A wider module is not launchable, so it is
+        // refused here, at compile time, with the count and the block.
+        if u64::from(module.args_words) * 4 > u64::from(crate::device::ARGS_BLOCK) {
+            let status = ttStatus::TT_ERROR_TOO_MANY_PARAMETERS;
+            eprintln!(
+                "libskamandros: {status}: one argument block is {} words ({} bytes), more than the {}-byte block",
+                module.args_words,
+                u64::from(module.args_words) * 4,
+                crate::device::ARGS_BLOCK
+            );
+            return Err(status);
+        }
         // Both encodings of the compute programs count: the card stages
         // `silicon_cores` and the simulator `cores`, and the block must hold
         // whichever the target runs.
@@ -682,5 +698,40 @@ copy 32,32 %out [0] = %bo [0]
             module.quasar_refusal,
             Some(crate::status::ttStatus::TT_ERROR_UNSUPPORTED)
         );
+    }
+
+    /// Capacity audit: more argument words than one `ARGS_BLOCK` holds is a
+    /// compile-time refusal. Seventy tensor parameters need 8 head words
+    /// plus 70 × 18 words = 1268, past the 1024 one block stages; before
+    /// this check the module compiled and `launch_begin` refused it only
+    /// after opening the device (`runtime::args_for`). The refusal is
+    /// `TT_ERROR_TOO_MANY_PARAMETERS`: the program names more parameters
+    /// than a launch can pass.
+    #[test]
+    fn more_argument_words_than_one_block_is_refused() {
+        const N: usize = 70;
+        let mut text = String::from("grid 1,1\n");
+        for i in 0..N {
+            text.push_str(&format!("%p{i} = param f32 1024\n"));
+        }
+        text.push_str("%out = param f32 1024\n%b = buffer f32 32,32\n%bo = buffer f32 32,32\n");
+        for i in 0..N {
+            text.push_str(&format!(
+                "copy 32,32 %b [0] = %p{i} [0]\nload 32,32 %x{i} = %b [0]\n%y{i} = neg %x{i}\n"
+            ));
+            if i == 0 {
+                text.push_str("%a0 = add %y0 %y0\n");
+            } else {
+                text.push_str(&format!("%a{i} = add %a{} %y{i}\n", i - 1));
+            }
+        }
+        text.push_str(&format!(
+            "store 32,32 %bo [0] = %a{}\ncopy 32,32 %out [0] = %bo [0]\n",
+            N - 1
+        ));
+        let k = Kernel::parse(&text).expect("the program parses");
+        let err = compile(&k).expect_err("1286 argument words in a 1024-word block must refuse");
+        eprintln!("argument-block overrun refuses: {err}");
+        assert_eq!(err, crate::status::ttStatus::TT_ERROR_TOO_MANY_PARAMETERS);
     }
 }

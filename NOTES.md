@@ -3014,3 +3014,96 @@ commit. Repaired by resetting the commit and re-committing only
 sibling's new unstaged `SKAM_CB_DUMP` lines stayed in their worktree).
 No sibling content was lost or altered; attribution is as the tree
 shows it.
+
+## 72. L1/DST capacity audit: every overrun path refuses at compile time (2026-11-25, one new check + four tests, host-side only)
+
+**Order (owner).** ANY program using more L1 or more DST than available
+must be a compile-time refusal. Both headline checks nominally existed
+(`TT_ERROR_L1_ARENA`, proved on the fused frame at 1597440; `DST_SLOTS_EXHAUSTED`,
+proved on `gemm4_prefill_chunk`), so this is a coverage audit: enumerate
+every path by which CB-arena / program-block / tables / interface or
+slots / live-ranges / pinned body-ends / seam capacity can be exceeded,
+prove each with a test, add the missing check where a path compiles
+through.
+
+**Paths and verdicts.**
+
+- CB data pages over the arena → `plan_cbs` refuses `TT_ERROR_L1_ARENA`
+  naming the end address. Proved by new
+  `alloc::tests::an_arena_overfill_is_refused` (400 tile pages + mover
+  staging + tables vs the ~1.39 MiB data arena).
+- Interface table, mcast sites, coordinate table, L1-semaphore words →
+  same function, same reason, one `if` per region (`alloc.rs`
+  `plan_cbs`). Covered by construction (each region has its own
+  loud `L1_ARENA` arm); the arena test above exercises the first arm,
+  the fused frame (§68) the sum.
+- Program block that never settles (16 lowerings) → `TT_ERROR_L1_ARENA`;
+  `program_block_bytes` overflow → `TT_ERROR_PROGRAM_AREA_SIZE` (device.rs,
+  unit-tested for the wide-args host-started path). Covered by code.
+- Device install overruns (`PROGRAM_TOO_LONG`, `PROGRAM_OVERLAPS_ARGS`)
+  are launch-time host-side checks in `device.rs`, after `compile` has
+  sized the block; noted, not moved — moving them earlier is a design
+  question (they depend on install layout), and they are loud.
+- **HOLE FOUND AND CLOSED: argument words past one block.** Seventy
+  tensor params need 8 + 70×18 = 1286 argument words against the 1024
+  one `ARGS_BLOCK` stages. The module compiled clean and
+  `runtime::args_for` refused it only at `launch_begin`, after opening
+  the device. `compile()` now refuses it at compile time with
+  `TT_ERROR_TOO_MANY_PARAMETERS` — the reason's own doc ("more
+  parameters than a launch can pass") — with the word count and the
+  block size on stderr. Pinned by
+  `compile::tests::more_argument_words_than_one_block_is_refused`.
+  (The dispatchable/host-started split at `RING_MAX_ARGS_WORDS` is
+  unchanged: ≤224 words take the ring, 225–1024 the block, >1024 refuse.)
+- CB count past the 192-entry firmware interface table: the tiny-page
+  program (200 row buffers, fits the arena) refuses loudly at encode
+  (`a circular buffer id past the interface table`,
+  `TT_INTERNAL_BUG`). It refuses — no wedge, no hang, no silent
+  miscompile — so no check was added; pinned by
+  `alloc::tests::more_buffers_than_the_interface_table_is_refused` as a
+  bare loud-refusal assertion. **Design question for the owner:** a
+  caller-caused overrun arguably deserves its own `TT_ERROR_` reason
+  checked in `plan_cbs` (where the count is known) rather than the
+  post-pass `INTERNAL_BUG`; left for sequencing after the in-flight
+  `status.rs` work.
+- Dst slots: declaration over the file (`acc` tiles > 8 f32 / 16 bf16)
+  → `DST_SLOTS_EXHAUSTED` at parse (`ir.rs`, long-tested); live ranges
+  over slots → same reason in `alloc` (proved on
+  `gemm4_prefill_chunk`, now also pinned in-crate by
+  `alloc::tests::more_live_dst_values_than_slots_is_refused`: ten live
+  tiles, eight slots). Lane-register pressure instead spills through
+  Dst (`a_body_over_eight_lanes_spills_through_a_dst`) — refusal is
+  only for tiles, by design.
+- Seam capacity over the Sync Unit's seven semaphores → the L1-word
+  carrier (`select_carrier`, tested both directions:
+  `one_over_edge_rides_one_l1_word`,
+  `two_over_edges_ride_two_l1_words`, `two_over_single_handoffs`,
+  `ten_words_do_not_fit_eight` refusing `TT_INTERNAL_BUG`); carrier
+  words are arena-placed by `plan_cbs`, so an oversized carrier is the
+  arena refusal, not a second path. Wrap-take counts past the 4-bit
+  semaphore start value → `reg_sync` refuses loudly naming the edge
+  and the count (covered by code; no triggering test — building a
+  16-take wrap fixture is open).
+- Machine-`verify` bounds (semaphore table, Dst row, L1-sem window,
+  repeat shape) are the backstop behind all of the above, each with its
+  own reason and unit tests (`a_bad_lane_register_is_refused`,
+  `a_dst_row_past_the_last_tile_is_refused`,
+  `an_odd_sfpstore_row_is_refused`,
+  `a_repeat_that_runs_past_the_program_is_refused`).
+- No fixed capacity, hence no check owed: `Dst` value count (`Dst(u16)`
+  — a 65k-value program exceeds the program block first, so the arena
+  refusal fires first); section count; `Kernel` loop-trip product
+  (`MAX_LOOP_TRIPS` guards the walk, not a capacity).
+
+**Gates (this tree).** `AGENT=1 cargo test --lib`: **172 passed, 0
+failed, 3 ignored** (168 pre-existing + 4 new). `tests/error_reasons`
+fails identically with and without this slice (13 bare sites, all in
+the sibling's in-flight `abi`/`lower`/`pacing`/`sync_cbs` hunks) —
+pre-existing, not this change. No card: every property is static.
+
+**Collision note.** This slice touches only `src/alloc.rs` (tests),
+`src/compile.rs` (check + test) and this entry. `lower.rs` (hook
+ownership), the `Op` set (`ExpandPull`), the pass lists and the
+`status.rs` reasons were left alone per the sequencing order; the
+tinycbs reason-class question above is the one item that needs the
+owner once the in-flight work lands.
