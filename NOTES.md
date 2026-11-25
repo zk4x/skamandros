@@ -2594,3 +2594,83 @@ virtual IR of the wall launch, then machine IR/streams, no card.
    prints); the board is wedged and no card use was authorised. No retry
    without that dump; no workaround. Kernel-side record is `zyx2`
    `KERNELS.md` Task-1.
+
+## 67. Metalium levers 9-13: close-out (2026-11-25, read-only + host evidence, no card)
+
+Task (parent): rows 9-13 of the zyx2 lever survey (gather, residency,
+subblocks, send-ahead, prefetch) were UNAPPLIED with no follow-through;
+priority gather -> residency -> subblocks/send-ahead/prefetch. Reference
+is metalium-rs at `~/Dev/rust/metalium-rs` (`tt-kernels`, `tt-isa`,
+`tt-firmware`, perf-log W2 2026-11-14) — read, not modified. This tree is
+`a545d94`; the uncommitted `M src/lib.rs, M src/lower.rs` + `?? zz_*`
+are a sibling agent's in-flight expand work, left untouched throughout
+(no file mutated before this entry was written; this entry + its commit
+touch NOTES.md only). No card run was made: there is no new body to gate,
+and launching anything else would contend the lock the sibling agents hold.
+
+Lever 11 remainder (firmware `PlannedReads`/`Sink::read` on the record
+path): INAPPLICABLE, killed by one datum. The lowering half already
+landed (§56, `RequestPlan`, `cb23b3f`, bit-exact, no win at prefill
+shape). The firmware half cheapens `run_record`'s per-entry
+`Descriptor::decode` — but no Q4_0 traffic reaches it: `grep record::`
+over `src/*.rs` hits only `program_cache` naming, `host_dma.rs` queues
+plain `op::WRITE`/`HOST_READ` entries only, and every copy lowers to
+inline MirOp NoC request sequences, never to dm records. So firmware
+`run_record`/`record_entry` (`firmware/src/mover.rs:1048-1091`) is
+unreachable from any host queue on our path: there is no per-entry
+decode left to remove. Do-not-retry class: unless copies lower to dm
+records, which is a lowering redesign, not a mover tweak. (The
+`READ_ENCODED`/`run_encoded_reads` host-encode path exists in the image
+but nothing on the host encodes; same dead end by the same datum.)
+
+Lever 9 remainder (residency `Plan::make`/`make_within` proper):
+NEEDS USER DESIGN — stopped with the two exact decisions. What is
+expressible within one program already landed (`src/residency.rs`
+private resident copies, §53). What metalium's plan adds needs (a) a
+cross-launch persistent L1 region with a generation/tag protocol:
+`alloc` reserves nothing across launches, each `compile()` plans L1
+fresh, and the tag table + resident-region reservation + reload-on-miss
+path were already recorded as unwritten/unapproved (§53 investigation);
+(b) receiver-pull inter-tile read spelling for held-row delivery:
+`Op::Expand` is push-only, and no `READ_L1` analog exists in the IR or
+`MirOp` set. Decision 1: approve (or refuse) a cross-launch resident
+region + tag protocol in alloc/runtime/firmware. Decision 2:
+approve (or refuse) a receiver-pull inter-tile read op. Until both are
+ruled, no residency work beyond `residency.rs` can land.
+
+Lever 10 (`Dst` subblocks + half-sync): NEEDS USER DESIGN — stopped with
+the two exact decisions. A subblocked kernel (A held in `SrcB` across
+w B-tiles, subblock accumulated in one `Dst` half while the packer drains
+the other under half-sync) is a new kernel-structure transform over the
+matmul loop nest, i.e. a new optimization pass: passes' order and their
+signatures are user-approved design. And draining/packing a live `Dst`
+half (sectioned semaphore init, half-`Dst` pack/clear modes) is an
+instruction-encoding question the current `MirOp` set never names.
+Decision 1: approve (or refuse) a subblocking pass and where it sits in
+`default_optimizations()`. Decision 2: approve (or refuse) the half-`Dst`
+pack/clear encodings. Until both are ruled, this lever cannot land.
+
+Lever 12 (send-ahead / transfer stream): ALREADY COVERED in structure,
+no implementation. The applicable principle — gate the send on receiver
+readiness, never on local completion — is what `expand_to` already does:
+the send waits on the receiver credit batch and the `PACKED` fill count
+only (`lower.rs:9225-9296`); no edge runs from the sender's own output
+cb hand-off into the send, and trip t+1 rides on deposits chained behind
+`DONE(t)` (receiver consumption). The remainder (writer-list
+interleaving model, cross-unit transfer stream) is session/firmware
+machinery with no analog in our per-program three-segment structure.
+Nothing to gate, so no ttsim/card run.
+
+Lever 13 (prefetch): DO NOT IMPLEMENT, killed by upstream's own datum:
+products -3.6 ms but small-op waits +4.6 ms, net ~0 at best (perf-log
+W2). Do-not-retry class: measured ~zero upstream on their own stack;
+porting session/firmware prefetch machinery for a ~zero lever is not
+taken. No analog exists here and none is built.
+
+Tree state for the record: `AGENT=1 cargo test --lib` on this HEAD does
+not build — pre-existing red in the sibling's untracked
+`src/zz_tmp.rs` (`E0603` private `encode::encode_math_op`, `E0599` no
+`Stream::new`), wired in by their uncommitted `mod zz_tmp`. Untouched,
+unfixed, not folded into this entry. My entries above rest on
+host-side evidence (grep over the tree + the cited source lines) and
+need no build.
