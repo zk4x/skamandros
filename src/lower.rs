@@ -236,7 +236,7 @@ struct Plan {
     scalar_page: BTreeMap<OpId, Cb>,
     /// The page a computed scalar is splatted into for the datapath: the
     /// unpacker evaluates the cone itself, once per trip of the publish loop,
-    /// replicates the word across the page's first row, and stages it into
+    /// replicates the word across the page's first four rows, and stages it into
     /// the value's `Dst` home. One page per scalar; see
     /// [`scalar_stagable`] for what qualifies and `stage_computed_scalar` for
     /// the publish.
@@ -612,8 +612,9 @@ fn prepare(k: &Kernel, data_base: u32) -> Result<(Plan, MachineKernel, Alloc), t
         plan.scalar_page.insert(id, cb);
     }
     // A computed scalar's page: the unpacker writes the word itself, once per
-    // trip of the definition loop, and stages the first row in `Dst`. One page
-    // per scalar: sharing would need liveness across trip loops for 4 KiB.
+    // trip of the publish loop, and stages the first four rows in `Dst`. One
+    // page per scalar: sharing would need liveness across trip loops for
+    // 4 KiB.
     for id in &staged_scalars {
         let dtype = k.dtype(*id);
         let cb = m.cbs.push(CbInfo::unplaced(dtype, [32, 32], 1));
@@ -5275,8 +5276,8 @@ fn lower_scalar_page(
 }
 
 /// Publish a computed scalar for the lane path: evaluate its cone into a
-/// register, replicate the word across the page's first row, and stage that
-/// row into the value's `Dst` home -- all on the unpack role, at the publish
+/// register, replicate the word across the page's first four rows, and stage
+/// those rows into the value's `Dst` home -- all on the unpack role, at the publish
 /// loop's head, so once per trip of the body holding every lane use.
 ///
 /// The reader cannot publish it: it mirrors only the loops its copies live
@@ -5287,12 +5288,15 @@ fn lower_scalar_page(
 /// The write and every read share one body, so their seam counts match by
 /// construction (`staged_publish_at`).
 ///
-/// Only the first row is published: a non-shift lane load of a staged scalar
+/// Only the first rows are published: a non-shift lane load of a staged scalar
 /// hoists out of the row sweep to row 0, while a shift amount (like a `Mod`
 /// or `mul_int32` operand) is re-loaded per row from row 0 — `SFPSHFT`
 /// negates the amount in its own lane, so a hoisted load would not survive
-/// the first row. The replication is 32 stores with word offsets, not a
-/// loop, for the same pairing reason.
+/// the first row. One `SFPLOAD` fills its 32 lanes from four `Dst` rows, so
+/// the replication covers rows 0-3 (64 words), not just the read row: the
+/// lanes reading rows 2-3 would otherwise pick up whatever the page held
+/// past the published words. The replication is stores with word offsets,
+/// not a loop, so `reg_sync`'s cross-role loop pairing is untouched.
 #[allow(clippy::too_many_arguments)]
 fn stage_computed_scalar(
     m: &mut MachineKernel,
@@ -5337,7 +5341,7 @@ fn stage_computed_scalar(
             value: info.base,
         },
     );
-    for row in 0..32u32 {
+    for row in 0..64u32 {
         m.push(
             Core::Unpack,
             MirOp::Sw {
