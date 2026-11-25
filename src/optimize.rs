@@ -1739,4 +1739,58 @@ copy 32,32 %out [0] = %b0 [0]
             "an over-wide body is refused, never silently carried"
         );
     }
+
+    /// The K-split with two chunks (544 K-blocks over 160 tiles): 8
+    /// sequential expands of one carrier cb (one site each, sites 0..7)
+    /// filled by 8 pushes in a later loop. The k-th expand pairs with the
+    /// k-th push in program order, so the packer increments every site's
+    /// PACKED word once per trip. The shared-FIFO form starved the odd
+    /// sites (their PACKED waits never met: the tile-(1,2) wedge, zyx2
+    /// KERNELS.md 286fee68); this form emits one PACKED increment per site
+    /// on Pack. The site_base triple (LoadArg MCAST_SITES, Li site*96, Add)
+    /// names the site, the site_addr triple (Add d,s,Zero, Li 20, Add d,d,c)
+    /// names the word. `paced` already proves the seam budget green.
+    ///
+    /// Fixture: `programs/ksplit_c2.ir`, emitted by zyx2's qwen35-tt
+    /// `q4_0::gemm4_fused_bf16_program(544, 160, 0, 2)` (5926 bytes).
+    #[test]
+    fn ksplit_push_hook_covers_every_site() {
+        use crate::mir::{IOp, MirOp};
+        let m = paced(include_str!("../programs/ksplit_c2.ir"));
+        let bytes = crate::mir::McastSite::BYTES;
+        let ops: Vec<MirOp> = m.stream(Core::Pack).collect();
+        let mut covered = [false; 8];
+        let mut site: Option<u32> = None;
+        let mut i = 0;
+        while i + 2 < ops.len() {
+            if let (
+                MirOp::LoadArg { arg, .. },
+                MirOp::Li { value: v, .. },
+                MirOp::IArith { op: IOp::Add, .. },
+            ) = (ops[i], ops[i + 1], ops[i + 2])
+            {
+                if arg == crate::mover::ARG_MCAST_SITES && v % bytes == 0 {
+                    site = Some(v / bytes);
+                }
+            }
+            if let (
+                MirOp::IArith { op: IOp::Add, b, .. },
+                MirOp::Li { value: 20, .. },
+                MirOp::IArith { op: IOp::Add, .. },
+            ) = (ops[i], ops[i + 1], ops[i + 2])
+            {
+                if b == crate::riscv::reg::ZERO
+                    && let Some(s) = site
+                    && s < 8
+                {
+                    covered[s as usize] = true;
+                }
+            }
+            i += 1;
+        }
+        assert!(
+            covered.iter().all(|c| *c),
+            "every expand site needs its PACKED increment on Pack, covered {covered:?}"
+        );
+    }
 }

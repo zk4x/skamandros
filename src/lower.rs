@@ -992,6 +992,7 @@ fn lower_with(k: &Kernel, data_base: u32, target: Target) -> Result<MachineKerne
             }
         }
     }
+    let push_sites = pair_expand_pushes(k, &plan.cb, &plan.expand);
     for (at, op) in k.ops() {
         // An op's id *is* the value it defines, so the arms name it `value`
         // without a field.
@@ -1234,29 +1235,32 @@ fn lower_with(k: &Kernel, data_base: u32, target: Target) -> Result<MachineKerne
                 // A push publishing an expand's page raises the packer's fill
                 // signal for the expand's site, on this same core, right after
                 // the push: the leader's send waits for it, so the multicast
-                // always reads the page this push published. A push with no
-                // expand pending is untouched. The scratch pool is the core's
-                // own: the mover pool overlaps the compute roles' loop
-                // counters (`A7` is their second level), and the compute
-                // scratch overlaps the movers' (`A2` is their first), so the
-                // wrong pool destroys the enclosing loop and wedges the tile.
+                // always reads the page this push published. Which sites this
+                // push fills is claimed up front (the k-th expand of its cb
+                // pairs with the k-th push, in program order); the arrival
+                // FIFO is the load arm's alone, so this hook never consumes
+                // it. The scratch pool is the core's own: the mover pool
+                // overlaps the compute roles' loop counters (`A7` is their
+                // second level), and the compute scratch overlaps the movers'
+                // (`A2` is their first), so the wrong pool destroys the
+                // enclosing loop and wedges the tile.
                 if matches!(op, MirOp::CbPush { .. })
-                    && let Some(pos) =
-                        expand_arrival.iter().position(|(c, _)| *c == cb)
+                    && let Some(sites) = push_sites.get(&at)
                 {
-                    let (_, site) = expand_arrival.remove(pos);
                     let pool_regs = match core {
                         Core::Reader => &MOVER_POOL[..],
                         _ => &SCRATCH[..],
                     };
                     let mut pool = Pool::new(pool_regs);
                     let mut words = Vec::new();
-                    let sbase = site_base(&mut words, &mut pool, site)?;
-                    let packed = pool.take()?;
-                    site_addr(&mut words, &mut pool, packed, sbase, SITE_PACKED)?;
-                    incr_word(&mut words, &mut pool, packed)?;
-                    pool.give(packed);
-                    pool.give(sbase);
+                    for site in sites {
+                        let sbase = site_base(&mut words, &mut pool, *site)?;
+                        let packed = pool.take()?;
+                        site_addr(&mut words, &mut pool, packed, sbase, SITE_PACKED)?;
+                        incr_word(&mut words, &mut pool, packed)?;
+                        pool.give(packed);
+                        pool.give(sbase);
+                    }
                     for op in words {
                         m.push(core, op);
                     }
@@ -8044,6 +8048,24 @@ fn copy_to(
     // places the page. A dynamic index names no block (its count would change
     // per iteration), the cb keeps one page per publish, and the pointer
     // already places it -- adding the index there would count the page twice.
+    //
+    // That last sentence is true only on the reader side. A writer copy
+    // drains the page the fifo read pointer names, so a dynamic src page on
+    // a non-block cb is silently dropped here and the DMA reads the fifo
+    // front whatever the index names (the fused split's run-4 spill passed
+    // every check in that shape and hung the writer). A block cb's dynamic
+    // index is placed by `cb_page_reg` below instead, so only the non-block
+    // writer shape refuses.
+    if !inbound
+        && k.const_i32(page_offset).is_none()
+        && !matches!(*k.at(buffer), Op::Cb { block: Some(_), .. })
+    {
+        eprintln!(
+            "libskamandros: {}: copy of {src} -> {dst}: the cb page {page_offset:?} is not a constant, and the writer drains the fifo front",
+            ttStatus::TT_ERROR_COPY_CB_PAGE
+        );
+        return Err(ttStatus::TT_ERROR_COPY_CB_PAGE);
+    }
     let page_index = match k.const_i32(page_offset) {
         Some(0) => None,
         Some(_) => Some(page_offset),
@@ -8658,6 +8680,53 @@ fn site_addr(
     });
     pool.give(c);
     Ok(())
+}
+
+/// Hook ownership for expand fills: the k-th expand of a cb is filled by
+/// the k-th push of that same cb, in program order. The passes reorder the
+/// triple (the K-split runs all 8 expands in one loop, all 8 fills in the
+/// next), so "nearest preceding push" never matches; order index does. The
+/// push hook increments PACKED for exactly its paired sites, and the load
+/// arm keeps the arrival FIFO to itself — one arrival per expand, consumed
+/// once by its load. Sharing one FIFO between the two hooks starved half
+/// the sites (zyx2 KERNELS.md 286fee68: 8 arrivals against 16 required
+/// consumptions, odd-site PACKED waits unsatisfiable on trip 1). A cb with
+/// unequal expand/push counts pairs the first of each in order and leaves
+/// the rest unclaimed (status quo for those shapes: an unpaired expand's
+/// PACKED wait is only satisfiable when its leader path never runs with a
+/// non-zero remote count, which depends on runtime coordinates, so no
+/// compile-time refusal can name it — see NOTES).
+fn pair_expand_pushes(
+    k: &Kernel,
+    cb_of: &BTreeMap<OpId, Cb>,
+    site_of: &BTreeMap<OpId, usize>,
+) -> BTreeMap<OpId, Vec<usize>> {
+    let mut pushes: BTreeMap<Cb, Vec<OpId>> = BTreeMap::new();
+    let mut expands: BTreeMap<Cb, Vec<(OpId, usize)>> = BTreeMap::new();
+    for (id, op) in k.ops() {
+        match *op {
+            Op::Push { cb, .. } => {
+                if let Some(c) = cb_of.get(&cb) {
+                    pushes.entry(*c).or_default().push(id);
+                }
+            }
+            Op::Expand { src, .. } => {
+                if let (Some(c), Some(site)) = (cb_of.get(&src), site_of.get(&id)) {
+                    expands.entry(*c).or_default().push((id, *site));
+                }
+            }
+            _ => {}
+        }
+    }
+    let mut paired: BTreeMap<OpId, Vec<usize>> = BTreeMap::new();
+    for (cb, sites) in &expands {
+        if let Some(ps) = pushes.get(cb) {
+            for ((_, site), push) in sites.iter().zip(ps.iter()) {
+                paired.entry(*push).or_default().push(*site);
+            }
+        }
+    }
+    paired
 }
 
 /// The site block's base address into a fresh register: the launch's site

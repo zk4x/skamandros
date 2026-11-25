@@ -2764,3 +2764,68 @@ siblings' in-flight probes (`zz_hook` errors, then a missing-file
 untouched. This entry rests on host-side measurement only (parse +
 lower + passes + encode, no device, no ttsim: nothing here needed a
 launch).
+
+## 69. K-split PACKED hook ownership: k-th expand pairs with k-th push (2026-11-25, fix + test + card)
+
+**Datum (zyx2 KERNELS.md 286fee68).** `the_k_split_is_the_whole_k_answer`
+chunks=2 wedged tile (1,2) on trip 1: 8 sequential expands of one
+carrier cb (sites 0..7) against 16 required hook consumptions — the
+`CbPush` hook (`lower.rs`) and the `Dst`-load arm both `remove`d from
+the single FIFO `expand_arrival`, so pushes stole the even sites'
+arrivals and loads got the odd ones: 4 PACKED increments for 8 B-side
+PACKED waits, unsatisfiable on trip 1, not a race.
+
+**What the IR actually orders.** The 8 expands run in one loop, the 8
+fills (store/push) and 8 consuming loads in the next loops — so "the
+push this expand follows" never holds. The pairing is order index:
+k-th expand of cb C pairs with k-th push of cb C in program order
+(`pair_expand_pushes`, new helper in `src/lower.rs`, next to
+`site_base`; body/helper-only, no MirOp / pass-order / signature
+change). The push hook increments PACKED for exactly its paired
+sites; the load arm keeps the arrival FIFO alone. A cb with unequal
+expand/push counts pairs the first of each in order and leaves the
+rest unclaimed — status quo for those shapes.
+
+**Check-or-why-not (cardinal rule).** No new refusal: an unpaired
+expand's PACKED wait is satisfiable iff its leader path never runs
+with a non-zero remote count, which depends on runtime coordinates —
+not statically nameable, so the boundary is written, not refused. The
+landing check is the regression test below plus the leftover-arrival
+refusal that already ends `lower_with`.
+
+**Measured (host-side, this tree).** Trip-count proof on the
+5926-byte chunks=2 text (all 8 sites: Pack PACKED-incr 1 vs Reader
+PACKED-wait 1; Reader GOT-write 3 (leader/receiver/outside) vs Unpack
+GOT-wait 1; Unpack DONE-incr 1 vs Reader DONE-wait 1; Reader TRIP-incr
+3; `pacing::check` green throughout). chunks=1: all 5 role streams
+byte-identical pre/post, SKAM_EDGES sets identical. chunks=2:
+SEAM sets and semaphore assignment identical pre/post (only
+post@/take@ positions shift where the new hook words land); seed is
+`programs/ksplit_c2.ir` (new fixture, from
+`q4_0::gemm4_fused_bf16_program(544, 160, 0, 2)`).
+`AGENT=1 cargo test --lib`: 165 passed, 0 failed, 3 ignored
+(includes the new test). C-ABI `ttCompile` on the release `.so`
+(`9f262421...`): c1 and c2 both TT_OK.
+
+**Regression test (landed).**
+`optimize::tests::ksplit_push_hook_covers_every_site`: `paced()` the
+fixture (the seam-budget proof stays green) and asserts every site
+0..7 owns a PACKED increment sequence on Pack. Pre-fix it fails (odd
+sites uncovered); post-fix green.
+
+**Card proof (p100a, clean board, one `flock` process, `timeout 70`).**
+`the_k_split_is_the_whole_k_answer` with `Q4_K=544 Q4_TILES=160
+Q4_CHUNKS=2`: **0 of 163840 differing, worst |err| 0.000e0 of peak
+2.160e3** — bit-exact vs chunks=1, no wedge (the `TT_ERROR_GRID
+(12..15, y)` lines are the known guarded-fill noise, §53). Run twice:
+once on the pre-cleanup `.so`, once on the final committed tree's
+rebuild (reconstruction verified byte-identical at the machine-kernel
+level on all 5 streams × both shapes before the re-run).
+
+**Tree incident (same session, recovered).** A scratch-file removal
+command deleted `src/lower.rs` (uncommitted fix). Restored pristine
+via `git restore`, re-applied the three hunk texts verbatim, and
+verified the rebuild emits byte-identical machine kernels to the
+card-proven build (all 5 streams × c1/c2 vs saved dumps). The final
+commit below is the reconstructed tree; the verification dumps are
+in `/tmp` (`pre/post/re_c{1,2}.*.ops`), not in the repo.
