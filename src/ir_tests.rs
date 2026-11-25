@@ -2642,3 +2642,66 @@ endloop
     let k = Kernel::parse(PROGRAM).expect("the program parses");
     compile::compile(&k).expect("a run-time index is not refused");
 }
+
+/// A writer copy whose cb page is a run-time value is refused: the request
+/// drains the page the fifo read pointer names, so the named page is silently
+/// dropped and the DMA reads the fifo front. The fused split's run-4 spill
+/// (unrolled `copy DRAM[dyn] = CB[dyn]`) passed every check in that shape and
+/// hung the writer, starving the compute segment's own pops of the same fifo.
+#[test]
+fn a_dynamic_writer_cb_page_is_refused() {
+    const PROGRAM: &str = "\
+grid 1,1
+%in = param f32 2048
+%out = param f32 2048
+%bi = buffer f32 32,32
+%bo = buffer f32 32,128
+%zero = const f32 0
+%c2 = const i32 2
+%i = loop %c2
+copy 32,32 %bi [0] = %in [%i]
+load 32,32 %x = %bi [0]
+%y = add %x %zero
+store 32,32 %bo [%i] = %y
+load 32,32 %z = %bo [%i]
+%w = add %z %zero
+%k = add %i %c2
+store 32,32 %bo [%k] = %w
+copy 32,32 %out [%i] = %bo [%k]
+endloop
+";
+    let k = Kernel::parse(PROGRAM).expect("the program parses");
+    assert_eq!(
+        compile::compile(&k).expect_err("a dynamic writer cb page"),
+        ttStatus::TT_ERROR_COPY_CB_PAGE
+    );
+}
+
+/// The same shape with a constant cb page compiles: the constant is honoured
+/// as the page's byte offset from the fifo base.
+#[test]
+fn a_constant_writer_cb_page_compiles() {
+    const PROGRAM: &str = "\
+grid 1,1
+%in = param f32 2048
+%out = param f32 2048
+%bi = buffer f32 32,32
+%bo = buffer f32 32,128
+%zero = const f32 0
+%c0 = const i32 0
+%c2 = const i32 2
+%i = loop %c2
+copy 32,32 %bi [0] = %in [%i]
+load 32,32 %x = %bi [0]
+%y = add %x %zero
+store 32,32 %bo [%i] = %y
+load 32,32 %z = %bo [%i]
+%w = add %z %zero
+%k = add %i %c2
+store 32,32 %bo [%k] = %w
+copy 32,32 %out [%i] = %bo [%c0]
+endloop
+";
+    let k = Kernel::parse(PROGRAM).expect("the program parses");
+    compile::compile(&k).expect("a constant writer cb page compiles");
+}

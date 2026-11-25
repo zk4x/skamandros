@@ -541,6 +541,15 @@ pub enum ttStatus {
     /// The opposite direction is accepted: a `param` the body writes is
     /// recorded in the launch's derived write set.
     TT_ERROR_PARAM_MUT_UNWRITTEN = 202,
+    /// A writer copy (`cb` to `param`) names a cb page that is not a
+    /// compile-time constant. The request drains the page the fifo read
+    /// pointer names, and only a constant index (or a block cb's dynamic one)
+    /// is added to that base — a dynamic index on a non-block cb is silently
+    /// dropped, so the DMA reads the fifo front whatever the index names.
+    /// The fused split's run-4 spill (unrolled `copy DRAM[dyn] = CB[dyn]`)
+    /// passed every check in that shape and hung the writer, starving the
+    /// compute segment's own pops of the same fifo.
+    TT_ERROR_COPY_CB_PAGE = 203,
 }
 
 impl ttStatus {
@@ -744,6 +753,7 @@ impl ttStatus {
             ttStatus::TT_ERROR_QUEUE_FULL => "TT_ERROR_QUEUE_FULL",
             ttStatus::TT_ERROR_DEVICE_WEDGED => "TT_ERROR_DEVICE_WEDGED",
             ttStatus::TT_ERROR_PARAM_MUT_UNWRITTEN => "TT_ERROR_PARAM_MUT_UNWRITTEN",
+            ttStatus::TT_ERROR_COPY_CB_PAGE => "TT_ERROR_COPY_CB_PAGE",
         }
     }
 }

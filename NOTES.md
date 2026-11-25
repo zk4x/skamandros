@@ -2829,3 +2829,88 @@ verified the rebuild emits byte-identical machine kernels to the
 card-proven build (all 5 streams × c1/c2 vs saved dumps). The final
 commit below is the reconstructed tree; the verification dumps are
 in `/tmp` (`pre/post/re_c{1,2}.*.ops`), not in the repo.
+
+## 70. Fused-split spill-copy wedge: dynamic writer cb page refused at lowering (2026-11-25, check + test, host-side only)
+
+**Datum (zyx2 KERNELS.md two-launch split, runs 4-5).** Run 4 (slim
+11/12-param halves, dispatcher path): serials launch; the first-half
+launch hangs the writer — `tile (1,2) no-ack gen 5 in 60 s`,
+`TT_ERROR_FIRMWARE_TIMEOUT`, exit 101, 62.5 s. Spill spelling: 40
+unrolled `copy DRAM[dyn] = CB[dyn]` (both ends dynamic, unrolled, from
+9e1c0bb0). Run 5 (fresh board, looped load+store spill): the compile
+refuses `TT_TODO_CB_MULTI_WRITE_OUTSIDE_LOOP`, board clean. The tree
+keeps the looped form.
+
+**Virtual IR first.** Reconstructed the run-4 spelling host-side (no
+card): the current `fused_first_half_program` with its three looped
+spill blocks replaced by the 9e1c0bb0 unrolled dynamic-src copies
+(`/tmp/opencode/spill_hang.ir`, 38427 B) against the tree's looped
+form (`spill_looped.ir`, 32803 B).
+
+**Machine IR/streams** (`paced()`: parse, unroll, unfold,
+fuse_matmul_transpose, add_movers, sync_cbs, lock_dst, verify, lower,
+fuse_bodies, licm, alloc, reg_sync, LOCK_SEMS, pacing::check, fuse,
+verify; device-free):
+
+| spelling | result |
+|---|---|
+| hang (unrolled dynamic-src copies) | **paced OK**, 23657 machine ops (Reader 8208 / Writer 2216 / Unpack 3143 / Math 9613 / Pack 477): the 40 spill copies land on the Writer as `CbWait`/`CbPop` + DMA. Every check green — the shape the card hung on |
+| looped (tree form) | **REFUSED `TT_TODO_CB_MULTI_WRITE_OUTSIDE_LOOP`** — the same safe refusal as run 5's card record |
+
+**Found (code reading, no guessing).** `copy_to` (`lower.rs`) builds
+the cb-side address as the fifo base (`RD_PTR` outbound) plus
+`cb_page` (a constant index only) plus `cb_page_reg` (a block cb's
+dynamic index only). A dynamic src page on a non-block cb takes the
+None/None path: the index is silently dropped and the DMA reads the
+fifo front whatever the index names (the comment there said the
+pointer "already places it" — true only on the reader side, where the
+front is the 1-page reservation). Two consequences in the spill
+shape: the wrong page moves whenever the cb holds more than its
+front, and the Writer's ~40 pops share the ring fifo with Unpack's
+compute pops with no cross-segment ordering — the SKAM_EDGES seam set
+is 6 edges on sem0-5 (Unpack→Math, Math→Pack, Pack→Unpack seam+wrap,
+Pack→Math seam+wrap), no Pack→Writer edge exists, and pacing::check
+is per-stream. That is the hang; the dropped index alone is already a
+miscompile.
+
+**Check (this commit).** `TT_ERROR_COPY_CB_PAGE = 203` (`status.rs` +
+`name()`): `copy_to` refuses an outbound (cb→param) copy whose
+cb-side page is not a compile-time constant on a non-block cb — the
+exact silently-dropped shape. Reader copies untouched (a dynamic dst
+there addresses the reservation front, which is correct); constant
+writer pages (every green answer copy in the example corpus is
+`copy %out[dyn] = %bo [0]`) unaffected.
+
+**Regression tests (`ir_tests.rs`, device-free).**
+`a_dynamic_writer_cb_page_is_refused` (in-loop writer copy with a
+run-time cb src → `TT_ERROR_COPY_CB_PAGE`) and
+`a_constant_writer_cb_page_compiles` (same shape, const src →
+compiles).
+
+**Same-cause check vs §69 (K-split PACKED).** NOT same cause. §69 is
+the Push hook vs the load arm sharing the `expand_arrival` FIFO (two
+consumers, one arrival per expand; unsatisfiable PACKED wait on odd
+sites). This is a mover copy vs compute loads sharing a cb fifo plus
+the lowering dropping the dynamic page. Different ops, different
+waits, different fix; neither fix addresses the other's shape. Landed
+independently, no duplication.
+
+**Measured (this tree).** `AGENT=1 cargo test --lib`: **165 passed, 0
+failed, 3 ignored** (includes the 2 new tests). Full
+`compile::compile` on the reconstructed 38 KB hanging program: now
+**REFUSED `TT_ERROR_COPY_CB_PAGE`** (was: paced OK → wedge on
+silicon). Looped form: still
+`TT_TODO_CB_MULTI_WRITE_OUTSIDE_LOOP`. ttsim, host-side (Nov-21 sim
+`.so`, release `.so` rebuilt with the check):
+`the_split_halves_compile` — first half refuses
+`TT_TODO_CB_MULTI_WRITE_OUTSIDE_LOOP` (the safe run-5 record, from
+`sync_cbs` upstream of the new check); the full-body gate refuses
+`TT_ERROR_L1_ARENA` (the recorded arena bind, unchanged). No new
+refusal on any compiling shape.
+
+**Boundary under which the verdict differs.** Writer copies must name
+a constant cb page (or a block cb's dynamic one, placed by
+`cb_page_reg`). If a future shape needs a dynamic page on a non-block
+cb, the generalization is `index * page_bytes + RD_PTR` in `copy_to`
+— which needs the fifo-coincidence proof or its own ordering, i.e. a
+design ruling, not an example-side spelling.
