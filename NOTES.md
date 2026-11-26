@@ -5502,6 +5502,18 @@ longer reported as sufficient: a commit whose e2e has not compiled is not
 gated, and this one waits for the sibling visibility fix to land before its
 own clean e2e run.
 
+**e2e re-run at HEAD `491e83366` (clean worktree, same newest sim; the
+stall-dump lane committed the `device.rs` hunks that blocked compile).**
+`cargo test --test e2e` -> **116 passed, 0 failed, 44 ignored, 2.56 s**. The
+expected extra red is not a test at this HEAD: `zz_looped_two_page_expand_runs_on_the_simulator`
+is absent from `tests/e2e.rs` at `491e83366` (`grep` finds nothing; `HEAD` has
+160 `#[test]` entries, not 161). It exists only as uncommitted sibling work in
+the main working tree (`tests/e2e.rs:16382`). The 117/1/44 datum recorded in
+the sibling note `f979f1639` is that uncommitted patch, whose one red is
+`left: 188, right: 0` / `TT_INTERNAL_BUG` at compile; with it absent, the HEAD
+e2e result is exactly 116/0/44 and there is no failing test to name. Nothing
+in this change's paths failed.
+
 ## 113. Launch wait: a dense per-tile progress word, an inner stall bound, and a stall dump (2026-11-26, host + firmware-section 1; sim gated, card owed)
 
 **Why.** A wedge was `TT_ERROR_FIRMWARE_TIMEOUT ... within 60s` and nothing else:
