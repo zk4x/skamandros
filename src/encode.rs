@@ -2845,23 +2845,20 @@ fn pack_config(
         pack0::TILE_ROW_SET_MAPPING_1_row_set_mapping_0,
         match mask {
             PackMask::None => 0,
+            // tt-metal's Default tiled `REDUCE_COL` mask keeps only the first
+            // row (`llk_pack_common.h`, mapping `0x1`): the row's second half
+            // comes from the remapped `Dst` row (groups 16, 32, ... read Dst
+            // rows 16, 32, ...), never from `Dst` row 1. Keeping row 1 leaked
+            // pool scratch into output row 1 on the card (a `sum_col` gate
+            // read 3727.8 / run-varying residue at datum 16 instead of 0,
+            // while solo factor runs stayed exact). The 1x32-row mapping
+            // `0x5` is the Untilize mode, not this Default pack.
             PackMask::Col => 1,
             // Every one of a face's sixteen rows selects the `SEC1`
             // mask, i.e. keeps column 0.
             PackMask::Row => 1,
         },
     )?;
-    if mask == PackMask::Col && !narrow {
-        // A 32-bit row value occupies two `Dst` rows, and the second row
-        // must use the pass-through mask too: the first row alone is what
-        // tt-metal's `REDUCE_COL` mask keeps (`llk_pack_common.h`, mapping
-        // `0x1`), while a 1x32 row is mapping `0x5`.
-        config_set(
-            words,
-            pack0::TILE_ROW_SET_MAPPING_1_row_set_mapping_1,
-            1,
-        )?;
-    }
     config_set(words, alu::ALU_ACC_CTRL_Fp32_enabled, u32::from(!narrow))?;
     if mask == PackMask::Row {
         for field in [
@@ -4933,13 +4930,16 @@ mod tests {
         }
     }
 
-    /// A row pack's edge mask passes whole rows: a 32-bit row value occupies
-    /// two `Dst` rows, so the second row selects the pass-through mask too
-    /// (tt-metal's `REDUCE_COL`-untilize `0x5`, `llk_pack_common.h`); a 16-bit
-    /// row is one row and keeps the single-row mask.
+    /// A row pack's edge mask keeps only the first row: tt-metal's Default
+    /// tiled `REDUCE_COL` mask is mapping `0x1` (`llk_pack_common.h`), and a
+    /// second-row pass-through leaked the pool's scratch rows into output
+    /// row 1 on the card (a `sum_col` gate read 3727.8 / run-varying residue
+    /// at datum 16 instead of 0, while solo factor runs stayed exact). The
+    /// 1x32-row mapping `0x5` is the Untilize mode, not this Default pack:
+    /// the row's second half comes from the remapped `Dst` row.
     #[test]
     fn a_row_pack_passes_as_many_rows_as_the_bank_holds() {
-        for (dst_is_16_bit, mapping_1) in [(false, 1), (true, 0)] {
+        for dst_is_16_bit in [false, true] {
             let mut words = ConfigWords::new();
             pack_config(&mut words, DType::F32, dst_is_16_bit, PackMask::Col).unwrap();
             let read = |field: tt_isa::cfg::ConfigField| {
@@ -4956,7 +4956,9 @@ mod tests {
             );
             assert_eq!(
                 read(pack0::TILE_ROW_SET_MAPPING_1_row_set_mapping_1),
-                mapping_1
+                0,
+                "the second row is masked out on a {}-bit Dst",
+                if dst_is_16_bit { "16" } else { "32" }
             );
             assert_eq!(read(pack0::PCK_EDGE_OFFSET_SEC1_mask), 0xFFFF);
         }

@@ -4681,3 +4681,86 @@ and the zyx2-side wall gate are the next runs. Siblings' dirty hunks
 `src/sync_cbs.rs`, `tests/e2e.rs` areas outside this entry's two hunks)
 untouched: this commit stages only the `sync_cbs.rs` fix, the new e2e
 test, and this entry.
+
+## 99. Col-pack edge mask kept two rows; pool scratch leaked into row 1 (2026-11-26, fix + card solo-gates; joint gates blocked by a relaunch bug)
+
+**Order.** Own the 3 bf16 value gates (`bf16_arithmetic`, `sum_col`,
+`sum_col_of_a_nonuniform_page`, all `#[ignore]`d red): un-ignore each
+only on its own green gate with margin, fix bodies/helpers only, lib
+green, gates green on sim and card. `probe_bf16_row_fold` excluded
+(documented red probe).
+
+**Datum 1 (the leak).** `sum_col_runs_on_the_simulator` on the card:
+factor 1 exact on row 0, but datum 16 (tile row 1, col 0) read
+`3727.8125`, then run-varying small residue (`3.04`, `-4.53`, ...) on
+repeat runs — pool scratch where the oracle wants 0. Same binary on
+ttsim passes (sim's scratch rows read 0).
+
+**Index math first.** The output tile's row 1 is linear datums 16..31
+and 272..287 (mapping index `(i/16)&15` = 0,1 with the mask's row-set
+mapping `[1,1,...]`). A fill probe (constant 7.0 into the acc home,
+Col-mask pack) shows the mask keeps exactly tile rows 0, 8, 16, 24 on
+sim *and* card — identical behavior — so the pack path is exonerated
+and the fault is Dst contents: the pool writes scratch below row 0 and
+the mask passed it through.
+
+**Fix (this commit, `src/encode.rs::pack_config` + the pinning test).**
+Delete the `PackMask::Col && !narrow` arm that set
+`TILE_ROW_SET_MAPPING_1_row_set_mapping_1 = 1`. tt-metal's Default tiled
+`REDUCE_COL` mask is mapping `0x1` — first row alone
+(`llk_pack_common.h::_llk_pack_reduce_mask_config_`); the 1x32-row
+`0x5` belongs to the Untilize mode. The old comment's claim (a 32-bit
+row value needs the second Dst row passed through) is wrong: the row's
+second half comes from the remapped `Dst` row (pack groups 16, 32, ...
+read Dst rows 16, 32, ...), never from `Dst` row 1. The lib test that
+pinned the old value (`mapping_1 == 1` for 32-bit) is corrected in the
+same commit with this datum, not loosened: a contradicting card datum
+corrects the test in place.
+
+**Gates with the fix (debug binary + debug `.so`, `flock`, `timeout
+70`, one process).** `sum_col` factor 1 alone: exact, 0 off-row-0
+datums, card. `sum_col` factor 2 alone: exact, 0 off-row-0, card.
+`max_col_runs_on_the_simulator` (same Col mask, GMPOOL): green on card
+— the mask change breaks nothing that was green. `bf16_reduces`
+(16-bit `Dst`) untouched by construction (`narrow` never set the extra
+mapping). Lib: 187 passed, 0 failed, 3 ignored (worktree at
+`00d9aad4f` + this fix; the real tree's lib does not build at this
+commit — siblings' in-flight `lower.rs` E0277, not this change, which
+touches only `encode.rs`).
+
+**Datum 2 (blocker, NOT fixed here): same-module relaunches read the
+first launch's inputs.** `sum_col` as written (factors 1.0 then 2.0 in
+one process) fails factor 2 with exactly factor 1's output — on card
+*and* sim. Isolated: a two-launch pure-mover loopback
+(copy DRAM→CB→DRAM, no compute) returns launch-1 data on launch 2, on
+both targets; a two-launch unpack→pack readback shows 0/1024 then 1/1024
+differing (mover/CB path), while a three-launch same-program run returns
+launch-1 data all three times (stuck-at-first, not lag-by-one).
+Different programs back-to-back stay fresh; per-launch uploads verify
+correct host-side (`dram_alias` probe: h1==ones pre-launch, and a
+post-launch upload reads back exact). Suspects alive: per-launch CB
+interface reinstall, Src bank/valid/RWC reset, staged-args freshness —
+all in the runtime/firmware launch path, none in a pass body or helper.
+The joint gates stay `#[ignore]`d behind this blocker; no gate was
+loosened and none un-ignored.
+
+**Datum 3 (not fixed): `bf16_arithmetic` and the nonuniform seeded fold
+are separate compiler bugs, same worktree evidence.** `add(x,y)` output
+is bit-for-bit `trunc(a)` (910/1022 lanes; `mul` gives 0, `max` mostly
+0) while `add(x,x)` and `add(y,y)` are bit-exact and both unpacks land
+exactly (unpack readback 0/1024 both tiles): the second 16-bit `Dst`
+operand never reaches the SFPU lane (`SFPLOAD VD=1 Imm10=64` reads
+zeros/garbage on card; the packer reads the same rows fine). The
+nonuniform seeded fold reads seed for cols 16-31 but zeros for cols
+0-15 (a linear-index seed shows the pool reads the seed from unexpected
+`Dst` rows). Both need the compiler owner + tt-metal reference, not a
+body edit.
+
+**ONE decision needed (owner).** Assign the cross-launch input
+staleness (reproducer: `zz_twice_copy`, two launches, same program,
+different data — second output equals the first, sim and card) and the
+two compiler-side reads (`SFPLOAD` of a second 16-bit `Dst` home;
+seeded-acc `Dst` rows read by `GAPOOL`); until ruled, the three gates
+stay ignored and no further edits land from this side. This commit
+stages only the `encode.rs` mask fix, its lib-test correction, and this
+entry.
