@@ -5640,3 +5640,106 @@ hunks from `c507df7e1` (`dram_read_interleaved` `fn` -> `pub(crate) fn`, and
 the tree needed to compile; they are authored by that lane and disclosed in the
 commit message.
 
+
+## 114. Repeat launch: the ring advances and the root's body stalls after a host list ran between generations (2026-11-26, card; board wedged at the first reproduction)
+
+**The probe.** `bfp8_repeat_launch_ack_192x160` (`zyx2`
+`examples/qwen3.8-27b-tenstorrent/tests/bfp8_wall.rs`), the model's own
+`blk.0.ssm_out.weight.bfp8`, the exact builder `bfp8::gemm_fused(192, 160,
+true)`, compiled once and launched three times. `ttLaunch` is enqueue + wait,
+so a call that returns is one the ring acknowledged. Card, freshly reset,
+`skamandros b80956b0d`, `libskamandros.so` md5 `36175a8e63be9a4ce5b0495c27d33918`
+(`cargo build --release` 38.07 s at that commit), `SKAM_DEBUG=1
+SKAM_STALL_DUMP=1`, `flock -w 600`, `timeout 70`, one process per run.
+
+- **A, no download between launches: green, 3/3.** `ACK launch 1/2/3` at
+  **24.369 / 0.942 / 0.979 ms**; the ring advanced slot 0 -> 1 -> 2 with
+  generations 1 -> 2 -> 3 and each slot's done word written. **The repeat
+  launch alone does not wedge**, and its cost is the cached submit, not a
+  re-install (`head 1 -> 2`, 816/808 B staged).
+- **B, the answer download after each launch (the harness's own step, the
+  only difference from A): wedged.** Attempt 1 on the clean board completed
+  the install (generation 4 = `max` stale done word 3 + 1) and launch 2
+  (generation 5, every tile `gen 5 ack 5 0x57470002`), and launch 3
+  (generation 6) never reached the workers. Attempt 2, on the board attempt 1
+  left behind, seeded **generation 5** from the stale done word 4 and wedged on
+  its **first** launch. So: one clean-board wedge with the list, one green
+  run without it (n = 1 each), and a wedge that survives the process boundary.
+
+**The wedge state** (attempt 2's log, `/tmp/opencode/repeat_probe_2.log`, 752
+lines; `SKAM_STALL_DUMP` of all 120 tiles):
+
+```
+tile (1, 2) generation 5 made no progress for 5s: 0x4070c is static at
+  0x00000004, status 0x57470001 panic 0, progress counter 0x000b4dfe unmoved
+tile (1, 2) roles: B [gen 5 ack 0 0x57470001] NC [gen 5 ack 0 0x57470001]
+                   T0 [gen 5 ack 5 0x57470002] T1 [gen 5 ack 0 0x57470001]
+                   T2 [gen 5 ack 0 0x57470001]
+tile (1, 2) B descriptor ... completion(248) 0x00000077 ring_wptr(253) 1
+  ring_rptr(254) 1
+tile (1, 2) cb interface 0x517c0: cb0 acked 384 received 384; cb1 384/384;
+  cb2 1/1; cb3 acked 0 received 1; cb4 2/2
+```
+
+- **Exactly one tile of 120 is incomplete, and it is the dispatcher.** Every
+  other tile has all five roles `0x57470002` (DONE) with `ack == generation`.
+  So the reporting tile is not merely "the poll endpoint" here: this dump
+  distinguishes a worker wedge (workers not DONE) from a root wedge (workers
+  DONE, root not).
+- On the root, `completion(248) = 0x77 = 119` — **every worker reported**, so
+  `join_workers` passed and B sits in `join()` waiting for NC, T1 and T2.
+  `ring_wptr == ring_rptr == 1` — slot 0 was consumed, so no ring, generation,
+  slot-reuse or ack-poll word is stale.
+- The CBs say where the body stopped: the K loop finished on this tile
+  (`cb0`/`cb1` 384 pushed / 384 popped, 192 K trips x 2 pages), the packer
+  pushed the answer page (`cb3` received 1) and **the writer never popped it**
+  (`cb3` acked 0). The stall is the epilogue's last three roles on the tile
+  that ran the host list: NC's drain of the answer, and the math/pack behind
+  it.
+
+**What differs between launch 1 and launch 2 is not a launch word.** The ring
+state, the descriptor, the generation and the CB interface (re-installed from
+the pristine table every launch, `dispatch::install_iface`) are identical in
+form. What is new in B and absent in A is that a **host list ran on this tile's
+B between generations**: `corpus::service_downloads` issues the D2H's
+`READ`/`WAIT`/`HOST_WRITE` entries under `dm::TXN_B` — the *reader role's own*
+transaction ID — and waits `noc::wait(TXN_B)` before publishing `DONE`. The next
+generation then runs `crate::noc::reset()` (`firmware/src/lib.rs`), which
+writes `CLEAR_OUTSTANDING = 0xFFFF` to **both** NIUs of that tile, and that is
+the only per-generation action that touches NIU counter state — the role cores
+never reset their own (`corpus::run_in` has no `reset`). Candidate mechanism,
+named for the next measurement rather than asserted: a list request still in
+flight under `TXN_B` when its `wait` returns has its ID counter cleared under
+it by the next generation's `reset`, leaving the counter/ack accounting of the
+one tile that both services lists and runs a role inconsistent, and the
+writer's DRAM write never drains (`ncrisc`/mover writes on the same NIU). The
+`WR_ACK_RECEIVED`-not-`REQS_OUTSTANDING` rule this file already records
+(`dispatch.rs`, "the early-freeing bug the writer's page fence was changed to
+this counter for") is the same failure mode one level down.
+
+**Boundary under which the verdict could differ.** Nothing at compile time
+distinguishes these launches (`SKAM_IR` text identical, `verify`/`pacing`
+green, the install and the first launch of A green); the same text completes on
+119 tiles of the same launch, so the body is not the cause. A run with the
+download only *after* the third launch, and a run with `SKAM_NO_DISPATCH=1`
+(host-started path, no list between generations), are the two measurements the
+mechanism above predicts as green/red respectively.
+
+**Generations are process-relative, not launch counters.** Attempt 2's install
+printed `install slot 0/24: generation_at 0x40708 done_at 0x4070c -> generation
+5`: `runtime::run_begin` seeds the counter with `device.seed_generation(max`
+stale done word`)`, so the "generation N" in every recorded
+`TT_ERROR_FIRMWARE_TIMEOUT` is the previous process's last done word plus one
+plus this launch's offset. That closes the standing puzzle "gen 6925 does not
+fit a 2-launch gate" (`zyx2` `KERNELS.md`) — and the slot-to-address map now
+reads directly: ring base `0x40000`, stride `0x710`, so slot *k*'s done word is
+`0x4070c + 0x710*k` (`0x4070c` slot 0 = the install, `0x40e1c` slot 1,
+`0x4152c` slot 2), which is why the recorded wedges name three different
+words.
+
+**No repair, no retry.** This is a diagnosis: card use stopped at the first
+reproduction per protocol, the board is wedged and its reset is the owner's.
+Next measurement: per-tile `reqs_outstanding` **per transaction ID** in the
+stall dump (it prints only the NIU totals today), which separates "the writer's
+write is unanswered" from "the writer waits on a semaphore", plus the two runs
+named under Boundary.
