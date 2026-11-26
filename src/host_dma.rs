@@ -80,6 +80,36 @@ pub(crate) fn admits(device: &Device, len: usize) -> bool {
     std::env::var_os("TT_HOST_DMA").as_deref() != Some(std::ffi::OsStr::new("0"))
 }
 
+/// Whether a download of `len` bytes takes the mover path.
+///
+/// This keeps [`admits`]'s boot gate although a model's answer is only ready
+/// after its kernels have run. The post-launch case is NOT yet measured green:
+/// the movers and the executor are the same two cores' images, and re-booting
+/// them after a launch has not completed on this silicon. Datum (2026-11-26):
+/// the first post-launch read attempt did not return within the 70 s harness
+/// cap (killed, no status print); afterwards the owner reported
+/// `TT_ERROR_FIRMWARE_TIMEOUT` on tile (1, 2) and then a board hardware event
+/// (power spike, host reboot), both under investigation. No card run until the
+/// owner releases it, so this stays gated rather than admitting a path that
+/// would wedge a model run.
+///
+/// The read side is otherwise the write side's twin, and a pre-launch read is
+/// measured at DRAM rate (`tests/host_read_rate.rs`, NOTES §110). Lifting the
+/// gate needs the card free again and one of: a mover tile outside every launch
+/// grid (a runtime/device decision) or a download entry in the executor
+/// firmware. Only a striped tensor (§ [`Device::alloc_interleaved`]) is
+/// admitted: that is the layout a large answer has, and its pages are page-
+/// and 64-byte aligned.
+pub(crate) fn admits_download(device: &Device, len: usize) -> bool {
+    if !cfg!(feature = "firmware") || len < MOVER_MIN || device.is_simulated() {
+        return false;
+    }
+    if device.launches_started() {
+        return false;
+    }
+    std::env::var_os("TT_HOST_DMA").as_deref() != Some(std::ffi::OsStr::new("0"))
+}
+
 #[cfg(feature = "firmware")]
 impl Device {
     /// Write a striped tensor's bytes through the movers.
@@ -189,6 +219,123 @@ impl Device {
             let flat = u64::from(channel) * self.dram_channel_bytes()? + offset + body as u64;
             self.dram_write(flat, &bytes[body..])?;
         }
+        Ok(())
+    }
+
+    /// Read a striped tensor's bytes back through the movers.
+    ///
+    /// One `B` list per staging chunk: a `READ` entry per page places it in L1
+    /// at the page's own index (`STAGING_AT + k * page`), so the staging order
+    /// is the host's byte order; a `WAIT` orders those reads ahead of the one
+    /// `HOST_WRITE` that sends the whole chunk to pinned memory. The card then
+    /// writes the host buffer at NoC rate instead of the host loading each
+    /// page through the uncached BAR window (99.6 us per 4 KiB page, flat).
+    ///
+    /// This is the read-side twin of [`Self::mover_write_interleaved`]: the
+    /// destination arithmetic is `dram_read_interleaved`'s, batched. A page
+    /// larger than the staging area still reads, one page at a time, through
+    /// the window (`dram_read_interleaved`).
+    pub(crate) fn mover_read_interleaved(
+        &mut self,
+        handle: u64,
+        out: &mut [u8],
+    ) -> Result<(), ttStatus> {
+        let (page, base) = match self.interleaved_at(handle) {
+            Some(layout) => (layout.page as usize, layout.base.clone()),
+            None => {
+                eprintln!(
+                    "libskamandros: mover_read_interleaved: handle {handle:#x} is not a live interleaved DRAM allocation (freed handles name nothing)"
+                );
+                return Err(ttStatus::TT_ERROR_ARGUMENT);
+            }
+        };
+        let channels = base.len();
+        let pages_per_chunk = (HOST_BYTES / page.max(1)).min(MAX_WRITES);
+        if page == 0 || pages_per_chunk == 0 {
+            eprintln!(
+                "libskamandros: a {page}-byte page does not fit the {HOST_BYTES}-byte mover \
+                 staging area; reading through the window"
+            );
+            return self.dram_read_interleaved(handle, out);
+        }
+        let chunk_bytes = page * pages_per_chunk;
+        let mut done = 0usize;
+        let mut entries: Vec<[u32; 8]> = Vec::with_capacity(pages_per_chunk + 2);
+        while done < out.len() {
+            let take = chunk_bytes.min(out.len() - done);
+            self.start_movers()?;
+            let host_at = self.movers.as_ref().expect("started above").host.noc_address();
+            entries.clear();
+            let pages = take.div_ceil(page);
+            for k in 0..pages {
+                let p = (done / page) + k;
+                let bank = p % channels;
+                let at = base[bank] + (p / channels) as u64 * page as u64;
+                let from = k * page;
+                let len = page.min(take - from);
+                // Page `p`'s place in the host's byte order, not its place on
+                // its channel: one HOST_WRITE then sends the chunk as-is.
+                let l1 = STAGING_AT + from as u64;
+                entries.push([
+                    dm::op::READ,
+                    bank as u32,
+                    0,
+                    at as u32,
+                    l1 as u32,
+                    len as u32,
+                    0,
+                    0,
+                ]);
+            }
+            // The `READ`s are still in flight; `HOST_WRITE` reads their L1
+            // destinations, so the list must drain them first.
+            entries.push([dm::op::WAIT, 0, 0, 0, 0, 0, 0, 0]);
+            entries.push([
+                dm::op::HOST_WRITE,
+                (host_at + done as u64) as u32,
+                ((host_at + done as u64) >> 32) as u32,
+                0,
+                STAGING_AT as u32,
+                take as u32,
+                0,
+                0,
+            ]);
+            self.run_download_list(&entries, take, &mut out[done..done + take])?;
+            done += take;
+        }
+        Ok(())
+    }
+
+    /// Run one `B` download list and copy its staged bytes to `out`.
+    ///
+    /// `start_movers` has run, so the pinned buffer holds the result once the
+    /// list's `DONE` is published (`run_list` waits for it), which is after
+    /// the mover's final `noc::wait`.
+    fn run_download_list(
+        &mut self,
+        entries: &[[u32; 8]],
+        take: usize,
+        out: &mut [u8],
+    ) -> Result<(), ttStatus> {
+        let tile = self
+            .movers
+            .as_ref()
+            .ok_or(ttStatus::TT_ERROR_DEVICE)?
+            .tile;
+        let previous = self.selected_tile();
+        self.select(tile);
+        let result = self.run_list(dm::Mover::B, entries);
+        self.select(previous);
+        result?;
+        let host = self.movers.as_ref().expect("start_movers ran").host.as_slice();
+        let Some(staged) = host.get(..take) else {
+            eprintln!(
+                "libskamandros: run_download_list: a {take}-byte body does not fit the {}-byte host DMA buffer",
+                host.len()
+            );
+            return Err(ttStatus::TT_ERROR_DRAM_RANGE);
+        };
+        out.copy_from_slice(staged);
         Ok(())
     }
 
@@ -479,6 +626,17 @@ impl Device {
     ) -> Result<(), ttStatus> {
         eprintln!(
             "libskamandros: mover_write_channel needs the device firmware, which this build does not have"
+        );
+        Err(ttStatus::TT_ERROR_UNSUPPORTED)
+    }
+
+    pub(crate) fn mover_read_interleaved(
+        &mut self,
+        _handle: u64,
+        _out: &mut [u8],
+    ) -> Result<(), ttStatus> {
+        eprintln!(
+            "libskamandros: mover_read_interleaved needs the device firmware, which this build does not have"
         );
         Err(ttStatus::TT_ERROR_UNSUPPORTED)
     }

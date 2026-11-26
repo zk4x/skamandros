@@ -602,6 +602,15 @@ impl HostDma {
         unsafe { std::slice::from_raw_parts_mut(self.buffer, self.len) }
     }
 
+    /// The buffer's bytes, after the card has written them. Only while nothing
+    /// on the card still holds a request against them: a mover list's `DONE`
+    /// is published after its `noc::wait`, so the list has landed.
+    pub fn as_slice(&self) -> &[u8] {
+        // SAFETY: `len` mapped bytes owned by this value, and `&self` is the
+        // only borrow.
+        unsafe { std::slice::from_raw_parts(self.buffer, self.len) }
+    }
+
     /// Bytes of the buffer.
     pub fn len(&self) -> usize {
         self.len

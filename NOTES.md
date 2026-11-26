@@ -5239,3 +5239,77 @@ unpacked to BF16 (or TF32 with fp32 dest acc) per tt-metal
 The Quasar variant's 1088-byte page descriptor gap is a Quasar-only
 boundary (§106) — the Blackhole program compiles and runs.
 
+
+## 110. Host read path: the card's mover carries D2H at DRAM rate (2026-11-26, pre-launch measured; post-launch held)
+
+The write side already lets the card's data movers move bulk bytes into DRAM
+(`host_dma::mover_write_interleaved`, NOTES §27 / `host_dma.rs`). The read side
+had none: `dram_read` walked the interleave page by page through the host's
+uncached BAR window, measured in zyx's `tests/perf_elem_attn.md` at 99.6 us per
+4 KiB page (41.1 MB/s), flat from 1 to 256 pages.
+
+**What landed** (`this commit`): `host_dma::admits_download`,
+`Device::mover_read_interleaved`, `run_download_list`, and `HostDma::as_slice`
+(`src/kmd.rs`). One `B` list per staging chunk: a `READ` entry per page lands it
+in L1 at `STAGING_AT + k * page` — the host's byte order, not the channel order
+— a `WAIT` drains those reads, and one `HOST_WRITE` sends the whole chunk to the
+pinned buffer (`HOST_BYTES` = 1 MiB, at most `MAX_WRITES` pages), which the host
+then copies out. `dram_read` routes a striped tensor of at least `MOVER_MIN`
+(256 KiB) here. The `device.rs` hunk (lane 1's file, left uncommitted and
+reported): make `dram_read_interleaved` `pub(crate)` (the window fallback for a
+page larger than staging), and in `dram_read`'s interleaved branch try
+`admits_download` -> `mover_read_interleaved` before the window; three lines
+plus the visibility.
+
+**Card measurement** (release `.so`, one process, `TT_HARDWARE=1`, flock +
+`timeout 70`, board clean):
+
+| size | window | card mover | speed-up |
+|---|---|---|---|
+| 1 page (4 KiB) | 93.13 us (41.9 MiB/s) | 93.13 us (41.9 MiB/s) | 1.0x (below the 256 KiB mover threshold) |
+| 192 pages (768 KiB) | 17 666.88 us (42.5 MiB/s) | **182.49 us (4 109.7 MiB/s)** | **96.8x** |
+| 243 pages (0.949 MiB) | 22 337.62 us (42.5 MiB/s) | **232.02 us (4 091.0 MiB/s)** | **96.3x** |
+
+Every timed read on both paths was compared byte-for-byte with the pattern
+uploaded into the same tensor; the test
+(`tests/host_read_rate.rs::the_card_reads_a_striped_tensor_back_at_dram_rate`)
+fails on any difference, so the fast path is bit-exact, not merely fast. The
+1-page row is the fixed window cost the read side cannot remove while the
+transfer is under one mover list's fixed cost; the answer-sized transfer is the
+one that matters and it is at DRAM rate.
+
+**Observed boundary, upload side (pre-existing, not changed):** the mover
+upload stages whole pages per channel, so an upload whose length is not a page
+multiple and is above `MOVER_MIN` is refused by `mover_transfer`'s 16-byte
+congruence check (993 001 bytes: "destination 5:0x11b080 of 139264 bytes starts
+at L1 0xffae9, which is not 16-byte congruent"). Weights are page multiples, so
+the loader is unaffected; the test uses a page-multiple 0.949 MiB.
+
+**Post-launch is NOT measured green, and is gated.** A model's answer exists
+only after its kernels run, so the read side was extended to `admits_download`
+without `launches_started`. Datums, in order, no retry:
+1. First attempt, a 192-page read after a `grid 1,1` launch: did not return
+   within the harness's 70 s cap (killed, exit 124, no
+   `TT_ERROR_FIRMWARE_TIMEOUT` print). Card use stopped.
+2. Owner report after that run:
+   `TT_ERROR_FIRMWARE_TIMEOUT: tile (1, 2) did not acknowledge generation
+   179362 at 0x4152c within 60s`. That generation cannot be this test's (one
+   launch, generation 1), so it is not attributable to the read path; recorded
+   as the owner's datum.
+3. After the owner's reset, the re-run was interrupted by a harness restart and
+   the next run produced no output; the owner then reported a board hardware
+   event (power spike, host reboot), under investigation. All card use held.
+
+Boundary of the verdict: whether re-booting the movers after a launch comes back
+on this silicon is unproven, not disproven — the only hang coincided with a
+generation-179362 firmware timeout from another process. `admits_download`
+therefore keeps the same `launches_started` gate as `admits`: a per-step read
+still takes the window (0.949 MiB = 22.3 ms) until the post-launch boot is
+measured green. Unblocking is a runtime/device decision (lane 1): a dedicated
+mover tile outside every launch grid, or a download entry in the executor
+firmware, so no boot/executor swap is needed. Then lift the gate, un-ignore
+`tests/host_read_rate.rs::the_card_reads_back_after_a_launch`, and run it
+tiny-first (64 pages before 192). zyx needs no change: `Tensor::to(Dev::C)` /
+`Pool::pool_to_host` on a striped tensor of at least `MOVER_MIN` is the API, and
+the step's packing work calls that on the packed logits instead of the answer
+pages.

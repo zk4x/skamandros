@@ -1,0 +1,324 @@
+// Copyright (C) 2026 zk4x
+// SPDX-License-Identifier: Apache-2.0
+
+//! The host's read rate off a striped tensor, through the shipped C ABI.
+//!
+//! The measured law this gates (`zyx/NOTES.md`, "Perf attribution of the
+//! ~19-20.6 ms fenced class"): a D2H copy through the BAR window costs
+//! 99.6 us per 4 KiB interleave page, flat from 1 to 256 pages (41.1 MB/s),
+//! because every page is an uncached host load through a retargeted TLB
+//! window. The fix is the card's own mover: B reads the pages into L1 and
+//! `HOST_WRITE`s the chunk to pinned host memory. This test measures both
+//! paths on the same tensor and asserts byte equality, so the fast path cannot
+//! pass by moving different bytes.
+//!
+//! One process, one device. The default path is the card's; `TT_HOST_DMA=0`
+//! restores the window path for the "before" column and the equality check.
+//!
+//! `TT_HARDWARE=1 cargo test --release --test host_read_rate -- --nocapture`
+
+use std::ffi::{CStr, c_char, c_int, c_void};
+use std::path::{Path, PathBuf};
+use std::sync::OnceLock;
+use std::time::Instant;
+
+use libloading::{Library, Symbol};
+
+type AbiVersion = unsafe extern "C" fn() -> u32;
+type Compile =
+    unsafe extern "C" fn(*const c_char, usize, *mut *mut c_void, *mut *mut c_char) -> c_int;
+type ModuleUnload = unsafe extern "C" fn(*mut c_void, *mut *mut c_char) -> c_int;
+type Free = unsafe extern "C" fn(*mut c_void);
+type Init = unsafe extern "C" fn(*mut *mut c_char) -> c_int;
+type MemAlloc = unsafe extern "C" fn(usize, usize, *mut u64, *mut *mut c_char) -> c_int;
+type MemcpyH2D = unsafe extern "C" fn(u64, *const u8, usize, *mut *mut c_char) -> c_int;
+type MemcpyD2H = unsafe extern "C" fn(*mut u8, u64, usize, *mut *mut c_char) -> c_int;
+type Launch = unsafe extern "C" fn(*mut c_void, *const u64, usize, *mut *mut c_char) -> c_int;
+
+const TT_OK: c_int = 0;
+
+/// One 32x32 tile copied in and out: any launch is enough to move the device
+/// past `launches_started`, which is the state a model's answer is read in.
+const COPY: &str = "\
+grid 1,1
+%in = param f32 1024
+%out = param f32 1024
+%b0 = buffer f32 32,32
+copy 32,32 %b0 [0] = %in [0]
+copy 32,32 %out [0] = %b0 [0]
+";
+
+fn library_path() -> PathBuf {
+    let exe = std::env::current_exe().expect("the test binary's path");
+    let dir = exe.parent().expect("the test binary's directory");
+    dir.parent()
+        .expect("the profile directory")
+        .join(format!("{}skamandros.so", std::env::consts::DLL_PREFIX))
+}
+
+fn library() -> &'static Library {
+    static LIB: OnceLock<Library> = OnceLock::new();
+    LIB.get_or_init(|| {
+        let path = library_path();
+        build_library(&path);
+        unsafe { Library::new(&path) }.unwrap_or_else(|e| panic!("dlopen {}: {e}", path.display()))
+    })
+}
+
+/// `cargo build --lib` in the profile next to this test binary, so the
+/// library is never a stale one from an earlier edit.
+fn build_library(path: &Path) {
+    let profile = path
+        .parent()
+        .and_then(Path::file_name)
+        .expect("a profile directory")
+        .to_string_lossy()
+        .into_owned();
+    let cargo = std::env::var("CARGO").unwrap_or_else(|_| "cargo".into());
+    let mut command = std::process::Command::new(cargo);
+    command
+        .arg("build")
+        .arg("--lib")
+        .current_dir(env!("CARGO_MANIFEST_DIR"));
+    match profile.as_str() {
+        "debug" => {}
+        "release" => {
+            command.arg("--release");
+        }
+        other => {
+            command.args(["--profile", other]);
+        }
+    }
+    let out = command.output().expect("cargo runs");
+    assert!(
+        out.status.success(),
+        "cargo build --lib failed for {profile}:\n{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+}
+
+fn take_error(free: &Symbol<Free>, err: *mut c_char) -> String {
+    if err.is_null() {
+        return String::from("<no message>");
+    }
+    let msg = unsafe { CStr::from_ptr(err) }
+        .to_string_lossy()
+        .into_owned();
+    unsafe { free(err as *mut c_void) };
+    msg
+}
+
+struct Abi {
+    compile: Symbol<'static, Compile>,
+    unload: Symbol<'static, ModuleUnload>,
+    free: Symbol<'static, Free>,
+    init: Symbol<'static, Init>,
+    alloc: Symbol<'static, MemAlloc>,
+    h2d: Symbol<'static, MemcpyH2D>,
+    d2h: Symbol<'static, MemcpyD2H>,
+    launch: Symbol<'static, Launch>,
+}
+
+impl Abi {
+    fn load() -> Self {
+        let lib = library();
+        unsafe {
+            let version: Symbol<AbiVersion> = lib.get(b"ttAbiVersion\0").expect("ttAbiVersion");
+            assert_eq!(version(), 1, "the ABI version");
+            let abi = Self {
+                compile: lib.get(b"ttCompile\0").expect("ttCompile"),
+                unload: lib.get(b"ttModuleUnload\0").expect("ttModuleUnload"),
+                free: lib.get(b"ttFree\0").expect("ttFree"),
+                init: lib.get(b"ttInit\0").expect("ttInit"),
+                alloc: lib.get(b"ttMemAlloc\0").expect("ttMemAlloc"),
+                h2d: lib.get(b"ttMemcpyH2D\0").expect("ttMemcpyH2D"),
+                d2h: lib.get(b"ttMemcpyD2H\0").expect("ttMemcpyD2H"),
+                launch: lib.get(b"ttLaunch\0").expect("ttLaunch"),
+            };
+            let mut err: *mut c_char = std::ptr::null_mut();
+            assert_eq!(
+                (abi.init)(&mut err),
+                TT_OK,
+                "ttInit: {}",
+                take_error(&abi.free, err)
+            );
+            abi
+        }
+    }
+
+    fn compile(&self, text: &str) -> *mut c_void {
+        let mut module: *mut c_void = std::ptr::null_mut();
+        let mut err: *mut c_char = std::ptr::null_mut();
+        let code =
+            unsafe { (self.compile)(text.as_ptr().cast(), text.len(), &mut module, &mut err) };
+        assert_eq!(code, TT_OK, "ttCompile: {}", take_error(&self.free, err));
+        module
+    }
+
+    fn unload(&self, module: *mut c_void) {
+        let mut err: *mut c_char = std::ptr::null_mut();
+        let code = unsafe { (self.unload)(module, &mut err) };
+        assert_eq!(
+            code,
+            TT_OK,
+            "ttModuleUnload: {}",
+            take_error(&self.free, err)
+        );
+    }
+
+    fn alloc(&self, bytes: usize, page: usize) -> u64 {
+        let mut at = 0u64;
+        let mut err: *mut c_char = std::ptr::null_mut();
+        let code = unsafe { (self.alloc)(bytes, page, &mut at, &mut err) };
+        assert_eq!(code, TT_OK, "ttMemAlloc: {}", take_error(&self.free, err));
+        at
+    }
+
+    fn h2d(&self, at: u64, bytes: &[u8]) {
+        let mut err: *mut c_char = std::ptr::null_mut();
+        let code = unsafe { (self.h2d)(at, bytes.as_ptr(), bytes.len(), &mut err) };
+        assert_eq!(code, TT_OK, "ttMemcpyH2D: {}", take_error(&self.free, err));
+    }
+
+    fn d2h(&self, at: u64, out: &mut [u8]) {
+        let mut err: *mut c_char = std::ptr::null_mut();
+        let code = unsafe { (self.d2h)(out.as_mut_ptr(), at, out.len(), &mut err) };
+        assert_eq!(code, TT_OK, "ttMemcpyD2H: {}", take_error(&self.free, err));
+    }
+
+    fn launch(&self, module: *mut c_void, params: &[u64]) {
+        let mut err: *mut c_char = std::ptr::null_mut();
+        let code = unsafe { (self.launch)(module, params.as_ptr(), params.len(), &mut err) };
+        assert_eq!(code, TT_OK, "ttLaunch: {}", take_error(&self.free, err));
+    }
+}
+
+/// `TT_HOST_DMA=0` takes the window path; removed takes the card's DMA.
+///
+/// # Safety
+///
+/// The test is one process and one thread of its own; nothing else in it reads
+/// the environment while the variable changes.
+fn use_window(on: bool) {
+    unsafe {
+        if on {
+            std::env::set_var("TT_HOST_DMA", "0");
+        } else {
+            std::env::remove_var("TT_HOST_DMA");
+        }
+    }
+}
+
+fn median_us(mut times: Vec<f64>) -> f64 {
+    times.sort_by(f64::total_cmp);
+    times[times.len() / 2]
+}
+
+/// Warm once, then time `runs` reads on the same tensor, checking every byte
+/// of every read against `pattern`.
+fn read_us(abi: &Abi, tensor: u64, pattern: &[u8], runs: usize) -> f64 {
+    let mut out = vec![0u8; pattern.len()];
+    abi.d2h(tensor, &mut out);
+    assert_eq!(out, pattern, "the warm read is not the bytes written");
+    let mut times = Vec::with_capacity(runs);
+    for _ in 0..runs {
+        let start = Instant::now();
+        abi.d2h(tensor, &mut out);
+        times.push(start.elapsed().as_secs_f64() * 1.0e6);
+        assert_eq!(out, pattern, "a timed read is not the bytes written");
+    }
+    median_us(times)
+}
+
+fn rate(bytes: usize, us: f64) -> f64 {
+    bytes as f64 / (us * 1.0e-6) / (1024.0 * 1024.0)
+}
+
+#[test]
+fn the_card_reads_a_striped_tensor_back_at_dram_rate() {
+    let abi = Abi::load();
+    let page = 4096usize;
+    // The write side stages whole pages per channel, so its upload is a
+    // page-multiple; 243 pages is 0.949 MiB, the logged answer's size band.
+    let logits = ((0.947 * 1024.0 * 1024.0) as usize).div_ceil(page) * page;
+
+    for (label, bytes) in [
+        ("1 page", page),
+        ("192 pages", 192 * page),
+        ("0.947 MiB", logits),
+    ] {
+        let tensor = abi.alloc(bytes, page);
+        let pattern: Vec<u8> = (0..bytes)
+            .map(|i| ((i.wrapping_mul(37)) ^ (i >> 5)) as u8)
+            .collect();
+        abi.h2d(tensor, &pattern);
+
+        use_window(true);
+        let window = read_us(&abi, tensor, &pattern, 10);
+        use_window(false);
+        let card = read_us(&abi, tensor, &pattern, 10);
+
+        println!(
+            "{label:>9}: window {window:9.2} us ({:7.1} MiB/s)  card {card:9.2} us ({:7.1} MiB/s)  {:6.1}x",
+            rate(bytes, window),
+            rate(bytes, card),
+            window / card,
+        );
+    }
+
+    // No post-launch row here: the state a model's answer is read in is its own
+    // test (`the_card_reads_back_after_a_launch`), so a hang there cannot take
+    // the pre-launch measurement with it.
+}
+
+/// The state a model's answer is read in: after a launch. The download has to
+/// reboot the mover tile, which the launch replaced with its executors; this is
+/// the case `admits` used to refuse and `admits_download` admits.
+///
+/// Run on its own, tiny first: 64 pages is the mover minimum, then 192.
+///
+/// Ignored until the owner releases card use: `host_dma::admits_download` is
+/// gated at `launches_started`, so this would measure the window, and lifting
+/// that gate needs the post-launch boot measured green first (NOTES §110).
+#[test]
+#[ignore = "post-launch mover reboot unverified; card use held (NOTES §110)"]
+fn the_card_reads_back_after_a_launch() {
+    let abi = Abi::load();
+    let page = 4096usize;
+    let module = abi.compile(COPY);
+    let input = abi.alloc(page, page);
+    let output = abi.alloc(page, page);
+    abi.h2d(input, &vec![0u8; page]);
+    abi.launch(module, &[input, output]);
+    abi.unload(module);
+
+    let mut reads: Vec<f64> = Vec::new();
+    for bytes in [64 * page, 192 * page] {
+        let tensor = abi.alloc(bytes, page);
+        let pattern: Vec<u8> = (0..bytes)
+            .map(|i| ((i.wrapping_mul(37)) ^ (i >> 5)) as u8)
+            .collect();
+        abi.h2d(tensor, &pattern);
+        use_window(false);
+        let mut out = vec![0u8; bytes];
+        let first = Instant::now();
+        abi.d2h(tensor, &mut out);
+        let cold_us = first.elapsed().as_secs_f64() * 1.0e6;
+        assert_eq!(out, pattern, "the first post-launch read is not the bytes written");
+        let hot = read_us(&abi, tensor, &pattern, 10);
+        println!(
+            "post-launch {:>3} pages: first {cold_us:9.2} us ({:7.1} MiB/s)  hot {hot:9.2} us ({:7.1} MiB/s)",
+            bytes / page,
+            rate(bytes, cold_us),
+            rate(bytes, hot),
+        );
+        reads.push(hot);
+    }
+    // The reboot is paid once per download; the hot rate is the DMA's.
+    assert!(
+        reads[1] < 10_000.0,
+        "a 192-page post-launch read took {:.2} us; it is not the DMA path",
+        reads[1]
+    );
+}
+
