@@ -16306,3 +16306,125 @@ fn dense_staged_a_fill_is_bit_exact_on_the_simulator() {
         }
     }
 }
+
+/// One `expand` publishing two pages, with no loops and no fusion: the
+/// multi-page arrival transport on its own. Two 32x32 pages from two distinct
+/// parameter pages are fanned out by one leader, one 1-page expand follows,
+/// and two matmuls read the two delivered pages. It compiles clean; a 1-page
+/// expand in the identical skeleton is bit-exact, while the 2-page form wedged
+/// the transport at generation 1 with no loops to blame (NOTES §105). The
+/// multi-page send is the only axis changed from the green control.
+#[test]
+fn zz_expand_two_pages_runs_on_the_simulator() {
+    let text = "\
+grid 2,1
+%pa = param bf16 2048
+%pb = param bf16 1024
+%pc = param f32 2048
+%ba = buffer bf16 32,64
+%bb = buffer bf16 32,32
+%bo = buffer f32 32,32
+%acc = acc f32 32,32
+%zero = const f32 0
+%izero = const i32 0
+%ione = const i32 1
+%gx = grid.x
+copy 32,32 %ba [0] = %pa [%izero] cores [0, ..]
+copy 32,32 %ba [1] = %pa [%ione] cores [0, ..]
+expand %ba [2] [.., ..] from [0, ..]
+copy 32,32 %bb [0] = %pb [%izero] cores [0, ..]
+expand %bb [1] [.., ..] from [0, ..]
+store 32,32 %acc = %zero
+load 32,32 %a0 = %ba [0]
+load 32,32 %a1 = %ba [1]
+load 32,32 %b = %bb [0]
+matmul %acc %a0 %b
+matmul %acc %a1 %b
+store 32,32 %bo [0] = %acc
+copy 32,32 %pc [%gx] = %bo [0]
+";
+    let a: Vec<f32> = (0..2048)
+        .map(|i| (((i % 32) + (i / 32)) % 7) as f32)
+        .collect();
+    let a_pages = pack_bf16_rows(&a, 32, 2);
+    let b: Vec<f32> = (0..1024)
+        .map(|i| (((i % 32) * 2 + (i / 32)) % 5) as f32)
+        .collect();
+    let b_pages = pack_bf16_rows(&b, 32, 1);
+    let (out, _) = run_kernel_launches(&text, &[], &[&a_pages, &b_pages], &[], 8192, 1);
+    assert_eq!(out.len(), 8192);
+    // Both cores end with the same accumulator (the leader's two pages fanned
+    // out), and both write it: page x of %pc is core x's result. Every input
+    // is an exact bf16 integer and the accumulator is f32, so the two matmuls
+    // are bit-exact: acc[r][c] = sum_k (A[r][k] + A[r][32+k]) * B[k][c]. A
+    // tile leaves `Dst` in the Matrix Unit's face order, so the datum sits at
+    // `tile_index(r, c)` of the page.
+    let mut worst = 0f32;
+    for page in 0..2 {
+        let base = page * 1024;
+        for r in 0..32 {
+            for c in 0..32 {
+                let mut want = 0f32;
+                for k in 0..32 {
+                    want += (a[r * 64 + k] + a[r * 64 + 32 + k]) * b[k * 32 + c];
+                }
+                let at = (base + tile_index(r, c)) * 4;
+                let got = f32::from_le_bytes(out[at..at + 4].try_into().unwrap());
+                worst = worst.max((got - want).abs());
+            }
+        }
+    }
+    assert_eq!(worst, 0.0, "bit-exact");
+    eprintln!("expand-2-pages ran OK, worst |err| {worst}");
+}
+
+#[test]
+#[ignore = "WIP: multi-page expand arrival (NOTES §105); TT_INTERNAL_BUG 188 at compile — the body stays committed with its gate and runs when the transport is fixed"]
+fn zz_looped_two_page_expand_runs_on_the_simulator() {
+    let text = "\
+grid 2,1
+%pa = param bf16 4096
+%pb = param bf16 1024
+%pc = param f32 8192
+%ba = buffer bf16 32,64
+%bb = buffer bf16 32,32
+%bo = buffer f32 32,32
+%acc = acc f32 32,32
+%zero = const f32 0
+%izero = const i32 0
+%ione = const i32 1
+%itwo = const i32 2
+%two = const i32 2
+%gx = grid.x
+%i = loop %two
+%off = mul %i %itwo
+%p0 = add %off %izero
+%p1 = add %off %ione
+copy 32,32 %ba [0] = %pa [%p0] cores [0, ..]
+copy 32,32 %ba [1] = %pa [%p1] cores [0, ..]
+expand %ba [2] [.., ..] from [0, ..]
+copy 32,32 %bb [0] = %pb [%izero] cores [0, ..]
+expand %bb [1] [.., ..] from [0, ..]
+store 32,32 %acc = %zero
+load 32,32 %a0 = %ba [0]
+load 32,32 %a1 = %ba [1]
+load 32,32 %b = %bb [0]
+matmul %acc %a0 %b
+matmul %acc %a1 %b
+store 32,32 %bo [0] = %acc
+%po = mul %i %itwo
+%pg = add %po %gx
+copy 32,32 %pc [%pg] = %bo [0]
+endloop
+";
+    let a: Vec<f32> = (0..4096)
+        .map(|i| (((i % 32) + (i / 32)) % 7) as f32)
+        .collect();
+    let a_pages = pack_bf16_rows(&a, 32, 4);
+    let b: Vec<f32> = (0..1024)
+        .map(|i| (((i % 32) * 2 + (i / 32)) % 5) as f32)
+        .collect();
+    let b_pages = pack_bf16_rows(&b, 32, 1);
+    let (out, _) = run_kernel_launches(&text, &[], &[&a_pages, &b_pages], &[], 8192, 1);
+    eprintln!("looped expand-2-pages ran OK, {} bytes", out.len());
+}

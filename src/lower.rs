@@ -1005,6 +1005,32 @@ fn lower_with(k: &Kernel, data_base: u32, target: Target) -> Result<MachineKerne
         }
     }
     let push_sites = pair_expand_pushes(k, &plan.cb, &plan.expand);
+    // Which expand sites a *packer* fills. A reader-filled page is produced by
+    // the same core that multicasts it, in program order before the expand, so
+    // the expand's own `niu_drain` already orders the fill against the NIU's
+    // read and the PACKED wait is not only unnecessary but circular: a
+    // multi-page reader fill is published by one push *after* the expand
+    // (`sync_cbs`'s block run, so a receiver publishes only arrived pages), so
+    // a leader waiting on that push's PACKED count would wait on itself. A
+    // packer-filled page is written by T2 with no edge to the mover, and there
+    // the PACKED count is the whole hand-off.
+    let mut packer_fill: BTreeSet<usize> = BTreeSet::new();
+    {
+        let mut in_reader = true;
+        let mut reader_ids: BTreeSet<OpId> = BTreeSet::new();
+        for (id, op) in k.ops() {
+            if matches!(*op, Op::EndReader) {
+                in_reader = false;
+            } else if in_reader {
+                reader_ids.insert(id);
+            }
+        }
+        for (push, sites) in &push_sites {
+            if !reader_ids.contains(push) {
+                packer_fill.extend(sites.iter().copied());
+            }
+        }
+    }
     // The cbs an expand delivers: a Dst-load of one of these must consume an
     // arrival (one static expand pairs with one static load; a second load
     // reuses the loaded SSA value instead of loading again). A load that
@@ -1435,6 +1461,7 @@ fn lower_with(k: &Kernel, data_base: u32, target: Target) -> Result<MachineKerne
                     from,
                     &mut expand_arrival,
                     false,
+                    packer_fill.contains(&site),
                 )?;
                 continue;
             }
@@ -1468,6 +1495,7 @@ fn lower_with(k: &Kernel, data_base: u32, target: Target) -> Result<MachineKerne
                     from,
                     &mut expand_arrival,
                     true,
+                    packer_fill.contains(&site),
                 )?;
                 continue;
             }
@@ -9430,6 +9458,7 @@ fn expand_to(
     from: Span,
     pending: &mut Vec<(Cb, usize, Vec<crate::ir::OpId>)>,
     pull: bool,
+    packer_fill: bool,
 ) -> Result<(), ttStatus> {
     use crate::mover::{ARG_COORDS, ARG_GRID_X, ARG_GRID_Y, ARG_MCAST_SITES};
     let cb = *plan
@@ -9732,7 +9761,14 @@ fn expand_to(
     // the site's PACKED word, and this send waits for the trip's count,
     // so the multicast reads the page the packer wrote, not the trip
     // before's. TRIP is this tile's own trip count for the site.
-    {
+    //
+    // Only a packer fill needs this wait. A reader fill is produced by this
+    // same core in program order before the expand, and the `niu_drain`
+    // above has already ordered it against the NIU; worse, the reader's
+    // single block push is emitted *after* a multi-page expand (so a
+    // receiver publishes only pages that arrived), which would make the
+    // leader's wait name its own future count and deadlock the tile.
+    if packer_fill {
         let trip = pool.take()?;
         load_at(&mut ops, trip, sbase, SITE_TRIP);
         let bound = pool.take()?;

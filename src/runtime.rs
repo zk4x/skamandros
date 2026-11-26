@@ -1034,8 +1034,17 @@ pub fn begin(
     // A launch that would write one an unfinished launch wrote waits for that
     // launch first: two launches racing one answer buffer are invisible to a
     // per-launch check (`wait_for_written_buffers`).
+    let mark = launch_timing_enabled().then(std::time::Instant::now);
     let written = written_addresses(module, params);
+    let listed = mark.map(|at| at.elapsed());
     device.wait_for_written_buffers(&written, module.hash)?;
+    if let (Some(started), Some(listed)) = (mark, listed) {
+        eprintln!(
+            "launch timing write check: written addresses {:.3} us, conflict scan {:.3} us",
+            listed.as_secs_f64() * 1.0e6,
+            (started.elapsed() - listed).as_secs_f64() * 1.0e6
+        );
+    }
     let before = device.host_l1_bytes();
     match run_begin(device, module, params, grid) {
         Ok(pending) => {
@@ -1585,6 +1594,7 @@ fn run_begin(
     };
     let program_base = groups_at + crate::device::GROUPS_BYTES;
     let slots = program_slots_at(module, cores, program_base)?;
+    timing.add("slot plan", mark);
     // The dense staging area must end before the data arena.
     let packed = crate::device::packed_programs(&[
         module.reader.len(),
@@ -2064,8 +2074,10 @@ fn dispatch_launch(
             grid[0] * grid[1]
         );
     }
-    let [args, writer_args] = args_for(device, module, params, grid, dispatcher)?.map(|(_, v)| v);
     let mut timing = LaunchTiming::new(grid[0] * grid[1]);
+    let mark = timing.started();
+    let [args, writer_args] = args_for(device, module, params, grid, dispatcher)?.map(|(_, v)| v);
+    timing.add("dispatcher args", mark);
     let writer = writer_offset(module.args_words);
     let depth = ring.depth;
     let mb = mailbox::launch::Mailbox::b();

@@ -402,7 +402,19 @@ pub fn reg_sync(m: &mut MachineKernel) -> Result<(), ttStatus> {
             .filter(|(start, end)| *start < reader && reader < *end)
             .copied()
             .collect();
-        bodies.sort_by(|a, b| b.0.cmp(&a.0));
+        // Outermost first: the take must run as often as the post. The post
+        // (`hoist_end`) is hoisted out of every body that holds the writer but
+        // not the reader, so a writer outside all of the reader's loops posts
+        // once. The outermost body that holds the reader but not the writer is
+        // the first position the take can sit that runs once per post in that
+        // case; the innermost body runs once per enclosing trip instead, which
+        // left the nested M-row gather's mask take running once per token
+        // against one post for the whole program (Math waited on sem0 with the
+        // unpacker already finished). When the writer is inside an enclosing
+        // body, every body above it holds the writer too and is filtered out,
+        // so the outermost remaining body is still the one nested directly in
+        // the writer's body -- the once-per-hand-off placement it always had.
+        bodies.sort_by(|a, b| a.0.cmp(&b.0));
         match bodies
             .into_iter()
             .find(|(start, end)| !(*start < writer && writer < *end))
@@ -1767,6 +1779,32 @@ copy 32,32 %out [0] = %b0 [0]
                 }
             }
         }
+    }
+
+    /// The M-row bfp8 gather writes its row-0 mask once, before both loops,
+    /// and math reads that `Dst` section inside the inner loop. The data seam's
+    /// post is therefore once for the whole program, and its take must be
+    /// hoisted before the *outer* loop: hoisting it to the inner body's start
+    /// ran it once per token, so the second token waited on sem0 with the
+    /// unpacker already finished (`TT_ERROR_PACING_DEADLOCK`). Fixture:
+    /// `programs/bfp8_gather_rows.ir` is zyx2's qwen35-tt
+    /// `embed::gather_rows_bfp8_program(128, 512, 5)` verbatim (1022 bytes).
+    #[test]
+    fn a_loop_invariant_unpack_reads_its_post_once_outside_both_loops() {
+        let m = paced(include_str!("../programs/bfp8_gather_rows.ir"));
+        let math: Vec<MirOp> = m.stream(Core::Math).collect();
+        let wait = math
+            .iter()
+            .position(|op| matches!(op, MirOp::SemWait { .. }))
+            .expect("the mask hand-off reaches math");
+        let first_loop = math
+            .iter()
+            .position(|op| matches!(op, MirOp::Loop { .. }))
+            .expect("the body has loops");
+        assert!(
+            wait < first_loop,
+            "the once-posted mask take sits inside the outer loop: {math:?}"
+        );
     }
 
     /// The K-split with four chunks (544 K-blocks over 160 tiles) is one edge
