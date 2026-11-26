@@ -5799,3 +5799,26 @@ ignored**; `exec_b` 11 432 B of the 38 912 B `dm::IMAGE_MAX`. Card not run (the
 board is the owner's reset and the card is with the conv-tap re-test); a wedge
 in either run stops card use and is reported with word, generation and tile,
 no retry.
+
+**Card, the grant after the repair (2026-11-26; board reset, this lane alone,
+release `.so`, one process per run, `flock`, `timeout 70`, no wedge):**
+
+- (a) `the_card_downloads_only_after_the_last_launch` — **green**. Three
+  launches acked 0.177 / 0.013 / 0.011 ms, then the 192-page download at
+  **164.84 us (4 550.0 MiB/s)** against the window's **17 683.86 us
+  (42.4 MiB/s)**.
+- (b) `the_card_downloads_with_the_host_dispatcher` (`SKAM_NO_DISPATCH=1`) —
+  **green**. Three launches acked 0.172 / 0.045 / 0.043 ms with a 192-page
+  download after each: **164.81 / 162.20 / 161.78 us (4 550.6 / 4 623.8 /
+  4 636.0 MiB/s)**.
+- (c) `the_card_downloads_between_generations` — **the §114 reproducer, green**:
+  the unchanged on-card dispatcher, three launches, a 192-page download after
+  each. Launches acked **0.179 / 0.015 / 0.011 ms**; downloads **165.51 /
+  164.43 / 164.14 us (4 531.4 / 4 561.3 / 4 569.4 MiB/s)**. The harness's body
+  is the tiny `COPY`, not the Bf8 `192x160` body, so this proves the trigger
+  (a host list between generations on the dispatcher tile) is closed without
+  reproducing the exact body; the Bf8 repeat-launch probe remains the body
+  gate.
+
+No timeout, no no-ack, no reset. The repair keeps the post-launch read at
+mover rate (~4.5 GiB/s) on both the dispatcher and the host-started path.
