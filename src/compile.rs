@@ -3,8 +3,10 @@
 
 //! Rendering a machine kernel into the module a launch runs.
 
+use std::collections::BTreeMap;
+
 use crate::encode;
-use crate::ir::Kernel;
+use crate::ir::{BOp, Kernel, Op, OpId, RegShape};
 use crate::mir::{CbInfo, MachineKernel};
 use crate::status::ttStatus;
 
@@ -60,6 +62,10 @@ pub fn compile_uncached(k: &Kernel) -> Result<Module, ttStatus> {
     // rewrites any index: an index past the last page would read whatever
     // follows the tensor in DRAM.
     crate::lower::check_param_pages(k)?;
+    // Before the movers split the body into reader/compute/writer segments: a
+    // parameter write and a read of the same page in one launch have no
+    // device-visible boundary between them (see `check_param_write_read`).
+    check_param_write_read(k)?;
     let mut k = crate::mover::add_movers(k)?;
     // Cross-chunk residency before the hand-offs are placed: a page one trip
     // publishes and several chunk consumers read is dealt a private resident
@@ -410,6 +416,224 @@ pub fn written_params(k: &Kernel) -> Vec<u32> {
         }
     }
     written.into_iter().collect()
+}
+
+/// A page one access names, in the parameter's own tile-page grid.
+///
+/// A tile unit names a page directly. A row unit names one of the 32 rows in a
+/// page, so its page is the row index divided by 32; the division is only
+/// taken when the row's page can be read off the index expression (a constant,
+/// `p * 32 + r` with `r < 32`, or `p * 32`), never guessed.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Page {
+    Const(i32),
+    Expr(OpId),
+}
+
+/// The page a `copy`/`load`/`store` names on a parameter, from the access's
+/// unit and its parameter-side offset. `None` when the index cannot be placed
+/// on one page: an unprovable index is left alone, since a refusal drawn from
+/// structure instead of the count is the recorded way to reject legal work.
+fn param_page(k: &Kernel, offset: OpId, shape: [crate::ir::Dim; 2]) -> Option<Page> {
+    fn plain(k: &Kernel, value: OpId) -> Page {
+        match k.const_i32(value) {
+            Some(n) => Page::Const(n),
+            None => Page::Expr(value),
+        }
+    }
+
+    /// `p * 32`, the first row of page `p`.
+    fn rows_of_page(k: &Kernel, value: OpId) -> Option<Page> {
+        let Op::Binary { op: BOp::Mul, a, b } = *k.at(value) else {
+            return None;
+        };
+        match (k.const_i32(a), k.const_i32(b)) {
+            (Some(32), _) => Some(plain(k, b)),
+            (_, Some(32)) => Some(plain(k, a)),
+            _ => None,
+        }
+    }
+
+    /// Is `value` a row inside its page (0..32)?
+    fn row_in_page(k: &Kernel, value: OpId) -> bool {
+        if let Some(n) = k.const_i32(value) {
+            return (0..32).contains(&n);
+        }
+        // A loop induction is bounded by its trip count.
+        match *k.at(value) {
+            Op::Loop { bound, .. } => k.const_i32(bound).is_some_and(|trips| trips <= 32),
+            _ => false,
+        }
+    }
+
+    let unit = crate::ir::access_shape(shape).ok()?;
+    match unit {
+        RegShape::Tile => Some(plain(k, offset)),
+        RegShape::Row => {
+            if let Some(row) = k.const_i32(offset) {
+                return (row >= 0).then_some(Page::Const(row / 32));
+            }
+            fn page_of_row(k: &Kernel, value: OpId) -> Option<Page> {
+                match *k.at(value) {
+                    // `p * 32` is row 0 of page `p`.
+                    Op::Binary { op: BOp::Mul, .. } => rows_of_page(k, value),
+                    Op::Binary { op: BOp::Div, a, b } if k.const_i32(b) == Some(32) => {
+                        Some(match k.const_i32(a) {
+                            Some(n) => Page::Const(n),
+                            None => Page::Expr(a),
+                        })
+                    }
+                    // `p * 32 + r` with `r` inside the page.
+                    Op::Binary { op: BOp::Add, a, b } => {
+                        if let Some(page) = rows_of_page(k, a) {
+                            if row_in_page(k, b) {
+                                return Some(page);
+                            }
+                        }
+                        if let Some(page) = rows_of_page(k, b) {
+                            if row_in_page(k, a) {
+                                return Some(page);
+                            }
+                        }
+                        None
+                    }
+                    _ => None,
+                }
+            }
+            page_of_row(k, offset)
+        }
+        // A column, scalar or run has no page layout on a parameter: the mover
+        // refuses it, so there is nothing to compare here.
+        _ => None,
+    }
+}
+
+/// Do two page expressions name the same page? Equal ids are the common case
+/// (one loop induction); constants compare by value; otherwise the expression
+/// trees are compared structurally, with a loop induction's bound standing in
+/// for the induction, so two loops over the same bound compare equal.
+fn same_page(k: &Kernel, a: Page, b: Page) -> bool {
+    fn same_expr(k: &Kernel, a: OpId, b: OpId) -> bool {
+        if a == b {
+            return true;
+        }
+        if let (Some(x), Some(y)) = (k.const_i32(a), k.const_i32(b)) {
+            return x == y;
+        }
+        match (k.at(a), k.at(b)) {
+            (
+                Op::Binary {
+                    op: x,
+                    a: xa,
+                    b: xb,
+                },
+                Op::Binary {
+                    op: y,
+                    a: ya,
+                    b: yb,
+                },
+            ) if x == y => same_expr(k, *xa, *ya) && same_expr(k, *xb, *yb),
+            (Op::Loop { bound: x, .. }, Op::Loop { bound: y, .. }) => same_expr(k, *x, *y),
+            _ => false,
+        }
+    }
+    match (a, b) {
+        (Page::Const(x), Page::Const(y)) => x == y,
+        (Page::Const(x), Page::Expr(y)) | (Page::Expr(y), Page::Const(x)) => {
+            k.const_i32(y) == Some(x)
+        }
+        (Page::Expr(x), Page::Expr(y)) => same_expr(k, x, y),
+    }
+}
+
+/// Refuse a program that writes a `param_mut` page and reads the same page
+/// back inside one launch.
+///
+/// The writer mover performs the write and the reader mover the read, and the
+/// two roles run concurrently: there is no fence op in this IR and no cb
+/// hand-off that carries DRAM write visibility from one to the other (the
+/// cb counters only order page ownership, and the staging cb of a `store` and
+/// of a `load` are distinct layouts). So a read of a page this launch wrote
+/// can issue before the write has drained.
+///
+/// Datum: the loader's conv-tap deinterleave body wrote a `param_mut` DRAM page
+/// and then read a row of it in the same launch; the card reported
+/// `TT_ERROR_FIRMWARE_TIMEOUT: tile (1, 2) did not acknowledge generation
+/// 179362 at 0x4152c within 60s`. The repair is a separate launch (write, then
+/// read), never a fence inserted here: a fence is a scheduling decision the
+/// program owns.
+///
+/// The check runs before `add_movers`, where the program's own loops are still
+/// one list, so a write and a read in one loop body name the same induction.
+/// It compares pages, not parameters: writing page 0 and reading page 1 is
+/// legal and compiles.
+fn check_param_write_read(k: &Kernel) -> Result<(), ttStatus> {
+    let mut ordinal = BTreeMap::new();
+    let mut next = 0u32;
+    for (id, op) in k.ops() {
+        if matches!(op, Op::Param { .. } | Op::Variable { .. }) {
+            ordinal.insert(id, next);
+            next += 1;
+        }
+    }
+    let mut writes: BTreeMap<OpId, Vec<(OpId, Page)>> = BTreeMap::new();
+    let mut reads: BTreeMap<OpId, Vec<(OpId, Page)>> = BTreeMap::new();
+    for (at, op) in k.ops() {
+        let mutable = |id: OpId| matches!(*k.at(id), Op::Param { mutable: true, .. });
+        let mut site = |sites: &mut BTreeMap<OpId, Vec<(OpId, Page)>>, param, offset, shape| {
+            if mutable(param)
+                && let Some(page) = param_page(k, offset, shape)
+            {
+                sites.entry(param).or_default().push((at, page));
+            }
+        };
+        match *op {
+            Op::Copy {
+                dst,
+                src,
+                dst_offset,
+                src_offset,
+                shape,
+                ..
+            } => {
+                site(&mut writes, dst, dst_offset, shape);
+                site(&mut reads, src, src_offset, shape);
+            }
+            Op::Store {
+                buffer,
+                offset,
+                shape,
+                ..
+            } => site(&mut writes, buffer, offset, shape),
+            Op::Load {
+                buffer,
+                offset,
+                shape,
+                ..
+            } => site(&mut reads, buffer, offset, shape),
+            _ => {}
+        }
+    }
+    for (param, writes) in writes {
+        let Some(reads) = reads.get(&param) else {
+            continue;
+        };
+        for &(write, write_page) in &writes {
+            for &(read, read_page) in reads {
+                if !same_page(k, write_page, read_page) {
+                    continue;
+                }
+                let status = ttStatus::TT_ERROR_PARAM_WRITE_READ;
+                let name = k.names.get(&param).map(String::as_str).unwrap_or("?");
+                let ordinal = ordinal.get(&param).copied().unwrap_or(u32::MAX);
+                eprintln!(
+                    "libskamandros: {status}: parameter {ordinal} ({name}, {param:?}) is written at op {write:?} and read back at op {read:?} in the same launch on the same page; no fence or hand-off separates the writer mover's write from the reader mover's read. Split the write and the read into two launches."
+                );
+                return Err(status);
+            }
+        }
+    }
+    Ok(())
 }
 
 /// Refuse a `param_mut` whose body never writes it. The other direction is

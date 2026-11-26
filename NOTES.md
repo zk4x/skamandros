@@ -5313,3 +5313,64 @@ tiny-first (64 pages before 192). zyx needs no change: `Tensor::to(Dev::C)` /
 `Pool::pool_to_host` on a striped tensor of at least `MOVER_MIN` is the API, and
 the step's packing work calls that on the packed logits instead of the answer
 pages.
+
+## 111. A param page written and read back in one launch is refused at compile (2026-11-26, host-only; no card)
+
+**Datum (card, owner reset, loader lane).**
+`TT_ERROR_FIRMWARE_TIMEOUT: tile (1, 2) did not acknowledge generation 179362
+at 0x4152c within 60s` — the conv-tap deinterleave loader body wrote a
+`param_mut` DRAM page and then read a row of that same page inside the same
+launch, with no device-visible boundary between the write and the read. Address
+and generation are new (the recorded wedges were `0x4070c`). The body is
+removed (`zyx2 f56b4013`) and the tensor refused by name; this entry closes the
+class the wedge belongs to.
+
+**Check.** `compile::check_param_write_read` (`src/compile.rs`) runs before
+`mover::add_movers`, where the program's loops are still one list, and collects
+every write (`Copy` with a `param_mut` destination, or `Store` into one) and
+every read (`Copy` with a `param_mut` source, or `Load` from one) of the same
+parameter. A write and a read that name the same page are refused with
+`TT_ERROR_PARAM_WRITE_READ = 204`:
+
+```text
+libskamandros: TT_ERROR_PARAM_WRITE_READ: parameter 1 (tmp, OpId(8)) is
+written at op OpId(17) and read back at op OpId(19) in the same launch on the
+same page; no fence or hand-off separates the writer mover's write from the
+reader mover's read. Split the write and the read into two launches.
+```
+
+**Why no boundary is allowed here.** The write is the writer mover's copy and
+the read the reader mover's copy; the five roles run concurrently, and this IR
+has no fence op. A cb hand-off orders page ownership, not DRAM write
+visibility, and the staging cbs of a `store` and a `load` are distinct layouts
+(`mover::page_of`), so no pacing edge carries the write to the read. A fence is
+a scheduling decision the program owns; the compiler does not insert one and
+does not accept the body silently.
+
+**Page, not parameter.** A tile unit names a page; a row unit names one of the
+32 rows, so its page is the row index divided by 32 (`p * 32 + r`, `r < 32`,
+and constants are folded). Writing page 0 and reading page 1 is legal and
+compiles. An index whose page cannot be read off the expression is left alone:
+a refusal drawn from structure instead of the count is the recorded way to
+reject card-green work (§ performance map).
+
+**Tests (host, `cargo test --lib`, 200 passed).**
+- `ir_tests::a_param_page_written_and_read_back_in_one_launch_is_refused` — the
+  conv-tap shape: write `%tmp [%p]` (tile), read `%tmp [%p * 32]` (row) in one
+  loop body, `TT_ERROR_PARAM_WRITE_READ`.
+- `ir_tests::a_param_write_and_a_read_of_another_page_compile` — same body,
+  read page 1 after writing page 0, compiles.
+- `ir_tests::the_weight_page_grid_does_not_read_its_write` — the loader's
+  `weight_page_program` shape (write every `%po` page from `%px`, never read
+  `%po`) compiles.
+
+**Existing bodies.** A static scan of every `param_mut` declaration in
+`examples/qwen3.8-27b-tenstorrent/src/*.rs` finds no read of the declared
+parameter in the following body; the loader's F32 norm grid
+(`weight_page_program`) writes `%po` and reads only `%px`. The skamandros lib
+suite compiles all its programs green. The example's gates that actually call
+`.compile()` (`suite_q4::q4_texts_build_at_every_gated_shape` and the
+`programs_compile_on_the_device` family) open the device in this tree and were
+therefore not run: the device-free gates in the example only build program text
+strings and never reach this check. No card use in this session; the board
+state is the owner's.

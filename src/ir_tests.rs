@@ -173,8 +173,8 @@ copy 32,32 %b [0] = %p [0]
 copy 32,32 %o [0] = %b [0]
 ";
     let canonical = Kernel::parse(PROGRAM).expect("param bf8 parses");
-    let deprecated = Kernel::parse(&PROGRAM.replace("bf8", "bfp8"))
-        .expect("param bfp8 is still accepted");
+    let deprecated =
+        Kernel::parse(&PROGRAM.replace("bf8", "bfp8")).expect("param bfp8 is still accepted");
     for k in [&canonical, &deprecated] {
         let of = |name: &str| {
             *k.names
@@ -408,6 +408,83 @@ grid 1,1
         ]
     );
     assert_eq!(m.written, vec![1], "the body writes parameter 1");
+}
+
+/// The conv-tap deinterleave shape: a `param_mut` page is written and a row of
+/// that same page is read back inside one launch. The writer mover's copy and
+/// the reader mover's copy are separate roles with no fence between them, so
+/// the card wedged (`TT_ERROR_FIRMWARE_TIMEOUT`, tile (1, 2), 0x4152c,
+/// generation 179362); the compiler refuses the body instead.
+#[test]
+fn a_param_page_written_and_read_back_in_one_launch_is_refused() {
+    const PROGRAM: &str = "\
+grid 1,1
+%src = param f32 4096
+%tmp = param_mut f32 4096
+%bin = buffer f32 32,32
+%c32 = const i32 32
+%np = const i32 4
+%p = loop %np
+  copy 32,32 %bin [0] = %src [%p]
+  load 32,32 %x = %bin [0]
+  store 32,32 %tmp [%p] = %x
+  %base = mul %p %c32
+  load 1,32 %row = %tmp [%base]
+endloop
+";
+    let k = Kernel::parse(PROGRAM).expect("the deinterleave body parses");
+    assert_eq!(
+        compile::compile(&k).err(),
+        Some(ttStatus::TT_ERROR_PARAM_WRITE_READ),
+        "a write then a read of one param page in one launch is refused"
+    );
+}
+
+/// The control: the same body, but the read names a page the launch did not
+/// write. It still compiles — the refusal counts pages, it does not reject the
+/// parameter.
+#[test]
+fn a_param_write_and_a_read_of_another_page_compile() {
+    const PROGRAM: &str = "\
+grid 1,1
+%src = param f32 2048
+%tmp = param_mut f32 2048
+%bin = buffer f32 32,32
+%row = buffer f32 1,32
+%c0 = const i32 0
+%c32 = const i32 32
+copy 32,32 %bin [0] = %src [0]
+load 32,32 %x = %bin [0]
+store 32,32 %tmp [0] = %x
+load 1,32 %r = %tmp [%c32]
+store 1,32 %row [0] = %r
+";
+    let k = Kernel::parse(PROGRAM).expect("a different-page body parses");
+    compile::compile(&k).expect("writing page 0 and reading page 1 compiles");
+}
+
+/// The loader's F32 norm page grid (`weight_page_program`): it writes every
+/// `%po` page and never reads `%po`, so the new refusal does not trip it.
+#[test]
+fn the_weight_page_grid_does_not_read_its_write() {
+    const PROGRAM: &str = "\
+grid 1,1
+%px = param f32 64
+%po = param_mut f32 2048
+%bx = buffer f32 1,32
+%c32 = const i32 32
+%nt = const i32 2
+%t = loop %nt
+  copy 1,32 %bx [0] = %px [%t]
+  %base = mul %t %c32
+  %r = loop %c32
+    %row = add %base %r
+    copy 1,32 %po [%row] = %bx [0]
+  endloop
+endloop
+";
+    let k = Kernel::parse(PROGRAM).expect("the weight page grid parses");
+    compile::compile(&k).expect("a write-only page grid compiles");
 }
 
 /// A `param_mut` the body never writes is refused by name, not silently treated

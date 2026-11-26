@@ -550,6 +550,14 @@ pub enum ttStatus {
     /// passed every check in that shape and hung the writer, starving the
     /// compute segment's own pops of the same fifo.
     TT_ERROR_COPY_CB_PAGE = 203,
+    /// A `param_mut` page is written and the same page is read back inside one
+    /// launch with no device-visible boundary between the two. The writer
+    /// mover's copy and the reader mover's copy are separate roles: the write
+    /// can still be in flight when the read issues, and on the card this
+    /// wedges the tile (`TT_ERROR_FIRMWARE_TIMEOUT`, loader lane, conv-tap
+    /// deinterleave, 2026-11-26). Split the write and the read into two
+    /// launches; the compiler does not insert a fence on the program's behalf.
+    TT_ERROR_PARAM_WRITE_READ = 204,
 }
 
 impl ttStatus {
@@ -752,6 +760,7 @@ impl ttStatus {
             ttStatus::TT_ERROR_DEVICE_WEDGED => "TT_ERROR_DEVICE_WEDGED",
             ttStatus::TT_ERROR_PARAM_MUT_UNWRITTEN => "TT_ERROR_PARAM_MUT_UNWRITTEN",
             ttStatus::TT_ERROR_COPY_CB_PAGE => "TT_ERROR_COPY_CB_PAGE",
+            ttStatus::TT_ERROR_PARAM_WRITE_READ => "TT_ERROR_PARAM_WRITE_READ",
         }
     }
 }
