@@ -35,6 +35,7 @@ const DECLARATIONS: &[(&str, &str, &str)] = &[
         "ttStatus",
         "size_t bytes, size_t page, uint64_t *addr, char **err",
     ),
+    ("ttMemFree", "ttStatus", "uint64_t handle, char **err"),
     (
         "ttMemcpyH2D",
         "ttStatus",

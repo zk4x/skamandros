@@ -736,6 +736,11 @@ pub fn alloc(bytes: usize, page: usize) -> Result<u64, ttStatus> {
     with_device(|d| d.alloc(bytes, page))
 }
 
+/// Return the striped tensor `handle` names to the device's free lists.
+pub fn free_tensor(handle: u64) -> Result<(), ttStatus> {
+    with_device(|d| d.free_tensor(handle))
+}
+
 /// Copy host bytes into the tensor `address` names.
 pub fn h2d(address: u64, bytes: &[u8]) -> Result<(), ttStatus> {
     with_device(|d| d.dram_write(address, bytes))
@@ -1208,7 +1213,9 @@ fn args_for(
             // table; a tensor argument that is not an allocation is refused,
             // never given a one-channel table it does not have.
             let Some(layout) = device.interleaved_at(word) else {
-                eprintln!("libskamandros: parameter {index} is tensor address {word:#x}, which is not an interleaved DRAM allocation");
+                eprintln!(
+                    "libskamandros: parameter {index} is tensor address {word:#x}, which is not a live interleaved DRAM allocation (freed handles name nothing)"
+                );
                 return Err(ttStatus::TT_ERROR_ARGUMENT);
             };
             let channels = layout.base.len() as u32;

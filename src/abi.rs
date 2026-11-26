@@ -292,6 +292,30 @@ pub unsafe extern "C" fn ttMemAlloc(
     }
 }
 
+/// Return the striped tensor `handle` names to the device, so a later
+/// [`ttMemAlloc`] reuses its bytes.
+///
+/// Only a live handle [`ttMemAlloc`] returned is freed: a DRAM address is
+/// refused (it is not a handle), an unknown index is refused, and a second
+/// free of the same handle is refused — [`ttStatus::TT_ERROR_DRAM_RANGE`] in
+/// all three cases, like the transfer paths' refusal of a handle that names
+/// no live tensor. A freed handle names nothing afterwards: transfers and
+/// launches naming it are refused, and the slot stays a tombstone so a later
+/// allocation never reuses the handle value. Launches are synchronous, so a
+/// freed handle has no launch still naming it.
+///
+/// # Safety
+///
+/// `err` must be writable.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn ttMemFree(handle: u64, err: *mut *mut c_char) -> ttStatus {
+    clear(err);
+    match runtime::free_tensor(handle) {
+        Ok(()) => ttStatus::TT_OK,
+        Err(e) => fail_reason(e, err, &format!("ttMemFree: freeing {handle:#x}")),
+    }
+}
+
 /// Copy `len` host bytes into DRAM at `dst`.
 /// # Safety
 ///

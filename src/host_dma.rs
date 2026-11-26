@@ -97,7 +97,9 @@ impl Device {
         let (page, base) = match self.interleaved_at(handle) {
             Some(layout) => (layout.page as usize, layout.base.clone()),
             None => {
-                eprintln!("libskamandros: mover_write_interleaved: handle {handle:#x} is not an interleaved DRAM allocation");
+                eprintln!(
+                    "libskamandros: mover_write_interleaved: handle {handle:#x} is not a live interleaved DRAM allocation (freed handles name nothing)"
+                );
                 return Err(ttStatus::TT_ERROR_ARGUMENT);
             }
         };

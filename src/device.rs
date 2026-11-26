@@ -345,6 +345,14 @@ pub struct Interleaved {
     pub page: u32,
     /// The first page's offset in each channel, in channel order.
     pub base: Vec<u64>,
+    /// Total bytes the allocation was asked for. [`Device::free_tensor`]
+    /// recomputes the per-channel shares from this and `page`, exactly as
+    /// [`Device::alloc_interleaved`] booked them.
+    pub bytes: usize,
+    /// A freed handle's slot stays as a tombstone, so a handle never names a
+    /// different tensor later; [`Device::interleaved_at`] hides dead slots, so
+    /// every transfer and launch path refuses a freed handle.
+    pub live: bool,
 }
 
 /// The most one PCIe DMA transfer moves: UMD's "512KB is the empirical sweet
@@ -1116,6 +1124,13 @@ pub struct Device {
     /// First byte of each channel this device has not handed out, in logical
     /// channel order.
     dram_used: Vec<u64>,
+    /// Freed DRAM extents per channel, `(first byte, length)`, in the same
+    /// order as [`Device::dram_used`]. [`Device::alloc_interleaved`] takes
+    /// from these first (first fit, aligned up to 64 like the cursors) and
+    /// only then bumps the cursor; [`Device::free_tensor`] returns a freed
+    /// tensor's per-channel pages here. The cursors never rewind, so an
+    /// extent is the only form a freed byte takes.
+    dram_free: Vec<Vec<(u64, u64)>>,
     /// The pinned host buffer the PCIe DMA engine reads, once a bulk transfer
     /// has needed one. `None` on the simulator, whose transfers go through the
     /// window like a register access.
@@ -1238,6 +1253,7 @@ impl Device {
             columns: 0,
             dram: None,
             dram_used: Vec::new(),
+            dram_free: Vec::new(),
             dma: None,
             interleaved: Vec::new(),
             exec_started: Vec::new(),
@@ -1300,6 +1316,14 @@ impl Device {
         }
     }
 
+    /// Point every channel cursor at [`DRAM_FIRST`] with no freed extents.
+    /// Every bring-up runs this once its channel count is known, so the
+    /// cursors and the free lists always have one entry per channel.
+    fn reset_dram(&mut self, channels: usize) {
+        self.dram_used = vec![DRAM_FIRST; channels];
+        self.dram_free = vec![Vec::new(); channels];
+    }
+
     /// Discover a Blackhole's live grid and leave its cores held.
     ///
     /// The live Tensix grid comes from the ARC's telemetry, never from the
@@ -1309,7 +1333,7 @@ impl Device {
     fn bring_up_blackhole(mut self) -> Result<Device, ttStatus> {
         self.tile = tt_isa::arch::blackhole::arc::arc_tile();
         self.dram = Some(DramModel::Blackhole(BlackholeDram::FULL));
-        self.dram_used = vec![DRAM_FIRST; usize::from(BlackholeDram::FULL.channels().count())];
+        self.reset_dram(usize::from(BlackholeDram::FULL.channels().count()));
 
         // Before any tile is named: with translation off, a logical column number
         // is a physical one, and the first n of them are the wrong set.
@@ -1352,7 +1376,7 @@ impl Device {
         self.tiles = tiles;
         self.columns = columns;
         self.dram = Some(DramModel::Quasar(QuasarDram::FULL));
-        self.dram_used = vec![DRAM_FIRST; usize::from(QuasarDram::FULL.channels().count())];
+        self.reset_dram(usize::from(QuasarDram::FULL.channels().count()));
         self.tile = *self.tiles.first().ok_or_else(|| {
             let status = ttStatus::TT_ERROR_NO_TENSIX_TILE;
             eprintln!(
@@ -1386,7 +1410,7 @@ impl Device {
         // Blackhole's by construction.
         let mut device = Device::new(Link::Driver(kmd), Architecture::Blackhole);
         device.dram = Some(DramModel::Blackhole(BlackholeDram::FULL));
-        device.dram_used = vec![DRAM_FIRST; usize::from(BlackholeDram::FULL.channels().count())];
+        device.reset_dram(usize::from(BlackholeDram::FULL.channels().count()));
         device.tile = tt_isa::arch::blackhole::arc::arc_tile();
 
         // The ARC publishes every address the rest of this reads, so it is
@@ -1411,7 +1435,7 @@ impl Device {
         })?;
         let dram = device.probe_dram()?;
         device.dram = Some(DramModel::Blackhole(dram));
-        device.dram_used = vec![DRAM_FIRST; usize::from(dram.channels().count())];
+        device.reset_dram(usize::from(dram.channels().count()));
 
         // Firmware trains each GDDR channel after power-up, and tt-metal waits
         // for every enabled channel before it touches DRAM (`LocalChip`'s
@@ -2126,10 +2150,37 @@ impl Device {
         let pages = bytes.div_ceil(page);
         let channels = dram.channels();
         let count = channels.len();
-        let mut base = Vec::with_capacity(count);
+        // Where each channel's share lands: a freed extent first, the cursor
+        // after it. First fit over the channel's freed extents, aligned up to
+        // 64 exactly as the bump path aligns the cursor; only a share no free
+        // extent holds falls through to the cursor. Nothing is booked until
+        // every channel has a placement, so a short channel leaves the free
+        // lists and the cursors untouched.
+        enum Place {
+            Freed { slot: usize, extent: usize, at: u64 },
+            Fresh { slot: usize, at: u64 },
+        }
+        let mut place = Vec::with_capacity(count);
         for (position, index) in channels.iter().enumerate() {
             let need = striped_share(pages, count, position) * page;
-            let used = self.dram_used[usize::from(*index)].next_multiple_of(64);
+            let slot = usize::from(*index);
+            let mut freed = None;
+            for (extent, (base, len)) in self.dram_free[slot].iter().enumerate() {
+                let at = base.next_multiple_of(64);
+                let skip = at - base;
+                if len
+                    .checked_sub(skip)
+                    .is_some_and(|usable| usable >= need as u64)
+                {
+                    freed = Some((extent, at));
+                    break;
+                }
+            }
+            if let Some((extent, at)) = freed {
+                place.push(Place::Freed { slot, extent, at });
+                continue;
+            }
+            let used = self.dram_used[slot].next_multiple_of(64);
             let end = used
                 .checked_add(need as u64)
                 .ok_or_else(|| {
@@ -2139,29 +2190,99 @@ impl Device {
                 })?;
             if end > channel_bytes {
                 let status = ttStatus::TT_ERROR_DRAM_FULL;
-                eprintln!("libskamandros: {status}: a striped allocation of {bytes} bytes in {page} byte pages needs {need} bytes on channel {index} (position {position} of {count}), and channel {index} would end at {end}, past the {channel_bytes} bytes it holds");
+                eprintln!(
+                    "libskamandros: {status}: a striped allocation of {bytes} bytes in {page} byte pages needs {need} bytes on channel {index} (position {position} of {count}), and channel {index} would end at {end}, past the {channel_bytes} bytes it holds"
+                );
                 return Err(status);
             }
-            base.push(used);
+            place.push(Place::Fresh { slot, at: used });
         }
-        for ((position, index), at) in channels.iter().enumerate().zip(&base) {
+        let mut base = Vec::with_capacity(count);
+        for (position, at) in place.iter().enumerate() {
             let need = striped_share(pages, count, position) * page;
-            self.dram_used[usize::from(*index)] = at + need as u64;
+            match *at {
+                Place::Freed { slot, extent, at } => {
+                    let (fbase, flen) = self.dram_free[slot].remove(extent);
+                    // The alignment head (`at - fbase`, under 64 bytes) holds
+                    // no 64-aligned address and is dropped; the tail goes back.
+                    let rest = at + need as u64;
+                    let rest_len = flen - (at - fbase) - need as u64;
+                    if rest_len > 0 {
+                        self.dram_free[slot].push((rest, rest_len));
+                    }
+                    base.push(at);
+                }
+                Place::Fresh { slot, at } => {
+                    self.dram_used[slot] = at + need as u64;
+                    base.push(at);
+                }
+            }
         }
         let index = self.interleaved.len() as u64;
         self.interleaved.push(Interleaved {
             page: page as u32,
             base,
+            bytes,
+            live: true,
         });
         Ok(INTERLEAVED_TAG | index)
     }
 
-    /// The layout a striped tensor's handle names, if `address` is a handle.
+    /// Return a striped tensor's pages to the free lists, so a later
+    /// [`Device::alloc_interleaved`] reuses the same bytes.
+    ///
+    /// Only a live handle [`Device::alloc_interleaved`] returned is freed: a
+    /// DRAM address is refused (it is not a handle), an unknown index is
+    /// refused, and a second free of the same handle is refused — the slot
+    /// stays as a tombstone, so a handle never names a different tensor
+    /// later. Launches are synchronous, so no queued launch can still name a
+    /// handle freed before the next call; freeing from two threads at once is
+    /// the runtime lock's business, as with every other entry. Pure
+    /// bookkeeping: no card access, so a wedged device still frees.
+    pub fn free_tensor(&mut self, handle: u64) -> Result<(), ttStatus> {
+        if handle & INTERLEAVED_TAG == 0 {
+            let status = ttStatus::TT_ERROR_DRAM_RANGE;
+            eprintln!(
+                "libskamandros: {status}: {handle:#x} is a DRAM address, not a striped-tensor handle from ttMemAlloc; only handles free"
+            );
+            return Err(status);
+        }
+        let index = (handle & !INTERLEAVED_TAG) as usize;
+        let slot = self.interleaved.get(index).ok_or_else(|| {
+            let status = ttStatus::TT_ERROR_DRAM_RANGE;
+            eprintln!("libskamandros: {status}: {handle:#x} names no striped tensor this device allocated ({} allocated)", self.interleaved.len());
+            status
+        })?;
+        if !slot.live {
+            let status = ttStatus::TT_ERROR_DRAM_RANGE;
+            eprintln!(
+                "libskamandros: {status}: {handle:#x} was already freed; a handle frees exactly once"
+            );
+            return Err(status);
+        }
+        let (bytes, page, base) = (slot.bytes, slot.page as usize, slot.base.clone());
+        self.interleaved[index].live = false;
+        let pages = bytes.div_ceil(page);
+        let channels = self.dram()?.channels();
+        let count = channels.len();
+        for ((position, channel), at) in channels.iter().enumerate().zip(base.iter()) {
+            let need = striped_share(pages, count, position) * page;
+            self.dram_free[usize::from(*channel)].push((*at, need as u64));
+        }
+        Ok(())
+    }
+
+    /// The layout a striped tensor's handle names, if `address` is a live
+    /// handle. A freed handle names nothing — its slot is a tombstone — so a
+    /// transfer or launch naming one is refused at the caller's match, never
+    /// given the bytes a later allocation reuses.
     pub fn interleaved_at(&self, address: u64) -> Option<&Interleaved> {
         if address & INTERLEAVED_TAG == 0 {
             return None;
         }
-        self.interleaved.get((address & !INTERLEAVED_TAG) as usize)
+        self.interleaved
+            .get((address & !INTERLEAVED_TAG) as usize)
+            .filter(|slot| slot.live)
     }
 
     /// One striped tensor's pages, host side: page `p` goes to channel
@@ -2176,7 +2297,10 @@ impl Device {
             Some(layout) => (layout.page as usize, layout.base.clone()),
             None => {
                 let status = ttStatus::TT_ERROR_DRAM_RANGE;
-                eprintln!("libskamandros: {status}: {handle:#x} names no striped tensor this device allocated ({} allocated)", self.interleaved.len());
+                eprintln!(
+                    "libskamandros: {status}: {handle:#x} names no live striped tensor this device allocated ({} allocated, freed handles name nothing)",
+                    self.interleaved.len()
+                );
                 return Err(status);
             }
         };
@@ -2197,7 +2321,10 @@ impl Device {
             Some(layout) => (layout.page as usize, layout.base.clone()),
             None => {
                 let status = ttStatus::TT_ERROR_DRAM_RANGE;
-                eprintln!("libskamandros: {status}: {handle:#x} names no striped tensor this device allocated ({} allocated)", self.interleaved.len());
+                eprintln!(
+                    "libskamandros: {status}: {handle:#x} names no live striped tensor this device allocated ({} allocated, freed handles name nothing)",
+                    self.interleaved.len()
+                );
                 return Err(status);
             }
         };
