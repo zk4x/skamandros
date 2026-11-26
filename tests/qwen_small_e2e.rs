@@ -487,6 +487,19 @@ fn run_fixture(ir: &Path) -> (usize, usize) {
             handles.push(word);
             continue;
         }
+        if p.dt == Dt::Bf8 && (name.contains("bfp8") || name.contains("embed")) {
+            let pages = p.bytes.len() / 1088;
+            let mut maxe = 0u8;
+            let mut mine = 255u8;
+            for page in 0..pages {
+                for b in 0..64 {
+                    let e = p.bytes[page * 1088 + b];
+                    maxe = maxe.max(e);
+                    mine = mine.min(e);
+                }
+            }
+            eprintln!("{name} param {i}: Bf8 pages {pages}, exponent byte min {mine} max {maxe}");
+        }
         let size = p.bytes.len().max(4).div_ceil(4096) * 4096;
         let mut ptr = 0u64;
         assert_eq!(
