@@ -5934,3 +5934,49 @@ cargo test --test e2e zz_probe` wedges on the sim **with and without** the §113
 progress bump (A/B, same `tile (1,2) did not acknowledge generation 1`,
 `status 0x57470001`), so it is the sibling's in-flight expand threshold probe —
 `zz_probe` is documented "not a gate" — not this change.
+
+### §114 scale fixture: a looped GEMM with the grid and K as constants, and the held boundary experiment (2026-11-26, host + newest sim; card owed)
+
+`tests/gemm_loop_scale.rs` builds the same body as
+`programs/qwen_bfp8_gemm_fused.ir` — per-site item loop, K loop with two page
+copies and a matmul, the dummy tail — but with `%nkb`, `%nitems`, `%sites`,
+`%nx` and the four parameter sizes substituted for a chosen `(tiles, K)`:
+`grid {x},{y}`, `%nkb = K`, `%nitems = %sites = x*y`, `%pa = param bf16
+1024*K`, `%pw = param bf8 1024*x*y*K`, `%pc = param f32 1024*x*y`. K trips are
+an `Op`-level `loop`/`endloop`, never text-unrolled, so one text covers `1x1`
+through `12x10` and `K = 1` through `K = 192`.
+
+**Sim (vendor `libttsim_bh`, newest):** compiles and launches `1x1 K=1`
+(2.8 ms), `2x2 K=8` (15.8), `4x2 K=16` (54.1), **`12x10 K=192` (9 168 ms)** —
+the real-size looped body runs clean. The Quasar variant declines
+(`TT_ERROR_DATAPATH_DTYPE`), which the compiler states is not a compile
+failure; the Blackhole program is what ran. The simulator **cannot reproduce
+the download family**: `admits_download` is false for a simulated device (no
+host DMA), so there is no between-generation host list there. The sim result
+is therefore "the looped body is not intrinsically wedging at the real size",
+not "the family is not reproduced by loops".
+
+**Card ladder, held for a grant** (one test, one process, three launches at each
+size with a 768 KiB answer download between them, ascending by
+`tiles * K trips`): `1x1x8`, `2x1x8`, `2x2x8`, `4x2x8`, `4x4x8`, `1x1x192`,
+`8x4x8`, `8x8x8`, `2x2x192`, `12x10x8`, `12x10x16`, `12x10x32`, `12x10x64`,
+`12x10x96`, `12x10x128`, `12x10x192`. The first no-ack ends the ladder with its
+error and the size.
+
+**Prediction (falsifiable, from the surviving timing class).** The download is
+a fixed 768 KiB; the only code mechanism left is its traffic shifting the
+previous generation's multi-destination drain against the next `run_begin` /
+`noc::reset`. If the flip is on total generation publish bytes
+(`tiles * K * 2 pages * 4 KiB`), the first red is in the 6-8 MiB band —
+`2x2x192` (768 site-trips, 6 MiB) or `12x10x8` (960, 7.5 MiB) — with
+everything at or below 512 site-trips (4 MiB) green. The mixed points decide
+the alternative: `1x1x192` red with the small-tile rows green means K trips per
+site (one site's own long publish), not tiles; `12x10x8` red with `2x2x192`
+green means tile count (fan-out/worker edges), not total bytes. `12x10x192`
+is the known red (perf lane, tile `(1,2)`, generation 70, `0x40e1c` static at
+`0x00000043`).
+
+**BUDGET correction.** `src/device.rs:410` is still
+`pub const BUDGET: u64 = 400_000;` in this tree; the `400_000 -> 4_000_000`
+change disclosed in `980026a7d` is **not in the tree**, so it is not carried
+and is not described as carried here or by this change.
