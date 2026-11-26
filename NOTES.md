@@ -6158,3 +6158,84 @@ descriptor at that rung: ring base 0x40000 depth 24 stride 1808, program base
 **State:** no wedge marker was written (the device returned a refusal), but
 `/tmp/opencode/card.session` remains (pid 7239) and the wrapper's runner with
 it, so the card refuses to open. Card use stopped; no clear, no reset, no retry.
+
+## 117. Both "0x4070c / 0x4780c" stall words are ring-slot done words; the non-dispatchable path stages kernel data over the ring (2026-11-26, host-only; no card, nothing implemented)
+
+Read from the image constants and the two layout functions, prompted by the Bf8
+ladder's `0x4780c` (zyx2 `5b906e8f`) and the conv tap's `0x4070c`.
+
+**The address arithmetic.**
+
+```
+KERNEL_CONFIG.base = TRACE_BUFFER + TRACE_BUFFER_BYTES
+                   = (MAILBOX_BASE 0x20000 + 0x1C000) + 0x4000      = 0x40000
+PROGRAM_AREA       = KERNEL_CONFIG.base                                = 0x40000
+RING_SLOT_BYTES    = slot_bytes(RING_MAX_ARGS_WORDS) = ((2*896+8)->16) = 0x710
+ring_bytes(*)      = (RING_DEPTH 24 * 0x710)->64                      = 0xA980
+ring span          = [0x40000, 0x4A980)
+done word(slot k)  = 0x40000 + k*0x710 + 0x70C
+  k = 0  -> 0x4070C        (the conv tap's stall word)
+  k = 16 -> 0x4780C        (the Bf8 ladder's stall word)
+generation(slot k) = done - 4 ; tag words = done - 16 and done - 12
+fan-out lists      = [0x4A980, 0x4C980)      (GROUPS_BYTES 0x2000)
+dense programs     = from 0x4C980
+cbs / operands     = from program_end = 0x40000 + block
+```
+
+So both datums are **slot k's done word** of the device-wide ring, at slot 0
+(the first launch after a fresh install) and slot 16 (`ring_head % 24`). This is
+not a coincidence of the low byte: `stride - 4 = 0x70C` on every slot.
+
+**What may live in [0x40000, 0x4A980), and the one path that puts kernel data
+there.** For a **dispatchable** module `program_block_bytes` reserves
+`ring_bytes(RING_MAX_ARGS_WORDS)`, so `program_end ≥ 0x4C980 + staging` and
+nothing the module writes — staging, programs, cbs, operands — can land below
+`0x4C980`. A kernel therefore cannot reach `0x4780c` on that path.
+
+The **non-dispatchable** path can, twice over (`runtime.rs`, ring install):
+
+```rust
+let groups_at = if dispatchable { ring.base + ring_bytes_for(ring.args_words) }
+                else            { PROGRAM_AREA };            // 0x40000
+let program_base = groups_at + GROUPS_BYTES;                    // 0x42000
+```
+
+and `program_block_bytes` reserves `(ring, args) = (0, 2*ARGS_BLOCK)` in that
+branch — **no ring bytes at all**. So a non-dispatchable module stages its
+programs from `0x42000` and, with `staging` bytes, places its cbs from
+`0x44000 + staging`: both inside the ring's 24-slot span whenever
+`staging < 0x380C` (14 348 B), i.e. for essentially every such module. Its cb
+pages are *kernel data* — a bf8 weight page (`0x3c3c3c3c`) is exactly what that
+write looks like at `0x4780c`. The ring is device-wide and persists across
+modules, so the next launch on it waits on a done word a kernel overwrote.
+
+**The rules this supports (static, checkable).**
+
+- **R1 layout.** The ring is device-wide: *every* module's block must reserve
+  it, dispatchable or not. `program_block_bytes`'s non-dispatchable branch must
+  add `ring_bytes(RING_MAX_ARGS_WORDS)`, and `groups_at` must be
+  `ring.base + ring_bytes(RING_MAX_ARGS_WORDS)` on both paths. The assertion
+  that closes the class is arithmetic, not a heuristic:
+  `block >= 0xA980 + GROUPS_BYTES` **and** `program_end >= 0x4C980`, hence
+  `cbs >= 0x4C980 > ring end 0x4A980`.
+- **R2 slot identity.** The awaited word must be
+  `PROGRAM_AREA + (ring_head % depth)*RING_SLOT_BYTES + RING_SLOT_BYTES - 4`,
+  with `depth`/`stride` from the installed ring. True today; worth an assert
+  beside R1 so a future `ring.base`/`stride` change cannot silently move it.
+
+**What this does *not* explain, stated plainly.** Nothing static scales with a
+*runtime* publish count: the ring's span, the slot count, the block size and the
+cb base are functions of argument words, cb/iface words and packed program size
+only. A looped publish costs nothing static, and an *unrolled* one moves
+`program_end` **up**, away from the ring. So the ladder's 8-vs-192 boundary
+cannot come from this aliasing arithmetic; it is a runtime resource in the
+writer/flush accounting (or an in-flight/arrival cap). That makes **two
+effects**, not one: R1 is a static layout defect that can put kernel data on a
+ring word; the publish-count boundary is a runtime limit that makes the body
+never write the done word at all. The conv tap's `0x4070c` (slot 0, a fresh
+install, 64 publishes) is the second, not the first.
+
+No code was changed for this entry: R1 changes the block layout every module is
+lowered against, and whether the non-dispatchable path may keep its own
+placement (or must reserve the ring) is a layout decision, not an encoder
+detail. R2 is an assert. Both wait on the owner.
