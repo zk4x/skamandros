@@ -4207,11 +4207,27 @@ impl Device {
                 let held = self.read32(at)?;
                 let state = self.read32(mb.status())?;
                 let panic = self.read32(mb.panic_code())?;
-                eprintln!(
-                    "libskamandros: {status}: tile ({}, {}) did not acknowledge generation {generation} at {at:#x} within the outer bound {limit:?}: the word is static at {held:#010x}, status {state:#010x} panic {panic}",
-                    self.tile.x(),
-                    self.tile.y()
-                );
+                // The simulator does not expire on a wall clock: its wait ends
+                // when `waited` (512 simulated cycles per poll) reaches
+                // [`BUDGET`]. Saying "the outer bound 60s" there is wrong in the
+                // one way that matters — a body whose simulated work exceeds
+                // the budget is reported as a wedge, and has been read as one
+                // (zyx2 `tests/conv_taps.md` §4: a 320-page stream of 64
+                // publishes a page, `0x4070c`, tile (1,2), that runs and
+                // verifies when `BUDGET` is raised). Name the budget instead.
+                if self.link.is_simulated() {
+                    eprintln!(
+                        "libskamandros: {status}: tile ({}, {}) did not acknowledge generation {generation} at {at:#x} within the simulator's {BUDGET} simulated-cycle launch budget: the word is static at {held:#010x}, status {state:#010x} panic {panic}; this is a budget, not a wall clock — a body this long cannot be gated on the simulator",
+                        self.tile.x(),
+                        self.tile.y()
+                    );
+                } else {
+                    eprintln!(
+                        "libskamandros: {status}: tile ({}, {}) did not acknowledge generation {generation} at {at:#x} within the outer bound {limit:?}: the word is static at {held:#010x}, status {state:#010x} panic {panic}",
+                        self.tile.x(),
+                        self.tile.y()
+                    );
+                }
                 self.note_stall(
                     "await_word (outer bound)".into(),
                     Some(at),

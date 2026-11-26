@@ -5992,3 +5992,76 @@ that the ladder is safe (the sim cannot reproduce the download family).
 `pub const BUDGET: u64 = 400_000;` in this tree; the `400_000 -> 4_000_000`
 change disclosed in `980026a7d` is **not in the tree**, so it is not carried
 and is not described as carried here or by this change.
+
+## 116. The conv-tap "simulator wedge" is the sim's launch budget, not a defect; the scan is not the same shape (2026-11-26, host/sim only, no card)
+
+Chased from zyx2's conv-tap diagnosis (`zyx2 NOTES.md` 2026-11-26, "conv tap
+re-test"). Two bodies were reported wedging the simulator at
+`TT_ERROR_FIRMWARE_TIMEOUT ... 0x4070c, tile (1,2)`: `conv_tap_program`
+(320 pages, one reader fill published into 32 destination rows) and
+`gdn_chunk::scan_head`. Neither is a defect. The measurement:
+
+**The reduced body.** `tap_publish_shape(pages, rows, tap)` in `tests/e2e.rs`
+is `conv_tap_program` without the example: a `1,32` page filled by one reader
+copy, drained into `rows` destination rows, over `pages` outer iterations. One
+launch, values checked byte for byte against the source row (a page row is two
+64-byte face halves `1024` B apart — `page_row_bytes`; the writer's two 64-byte
+NoC writes per row is that layout, not a split of one 128-byte write).
+
+**N sweep, 400 000-cycle budget (default).** `rows` is not the axis:
+`1, 2, 4, ..., 64` rows in one page all pass. `pages` is: 32/64/96 pages of 32
+rows pass (3 072 publishes), 128 pages (4 096) and 320 (10 240) time out. Two
+pages at 96 with `rows` 32 vs 40 flips pass→timeout with `pages` held constant,
+so the failure is a function of **total publishes**, not of the drain, the page
+count or the shape.
+
+**The budget proved directly.** `device.rs::await_word`'s simulator bound is
+`waited >= BUDGET` with `waited += CYCLES_PER_POLL` (512) per poll and
+`BUDGET = 400_000`, i.e. 781 polls of *simulated* cycles; it is not a wall
+clock, and the message used to print silicon's "outer bound 60s". Rebuilt with
+`BUDGET = 4_000_000` and re-ran: **128, 320 and 640 pages × 32 rows all pass
+and verify** (the real conv tap shape, 10 240 publishes, OK in 262 ms).
+Reverted to 400 000 afterwards. So the conv tap body is correct, and the sim
+cannot run it at the production shape at all.
+
+**The scan is a different shape.** `programs/qwen_gdn_scan_head.ir` runs on the
+sim through `quantum_small_e2e`-style ABI (`QWEN_ONLY=… QWEN_FORCE_ALL=1`): no
+timeout, 1.17 s, and two parameters VALUE-RED (the recorded sim value gap for
+the scan, `qwen_small_e2e::sim_gap`). Its machine IR: 13 cbs, 8 Dst, and the
+writer publishes **one** page per `sync_cbs` block (`cbwait cbN 1` → one
+`increment x21` → `writesflushed ... == x21` → `cbpop`), 7 unrolled sites. The
+tap publishes 64 per block. So the two bodies share neither the shape nor the
+failure: the scan's `gen 4294083220` datum is two orders of magnitude away from
+a normal generation and is the *seeding* path (a stale done word raises the
+expected generation above anything the firmware writes), not a body property —
+it needs its own reproduction and is not this class.
+
+**Accepted changes.**
+- `device.rs::await_word`: the timeout line is simulator-aware — on the sim it
+  names the `BUDGET` in simulated cycles and says it is a budget, not a wall
+  clock. A long body reported there has twice been read as a wedge (this
+  session, and the scan's datum above); the message is the only thing that
+  changed, no bound and no behaviour.
+- `tests/e2e.rs`: `tap_publish_shape` + `page_row_bytes` + `tap_publish_run`,
+  gated by `one_page_publish_shape_runs_{1_row,32_rows,32_pages_of_32_rows,
+  96_pages_of_32_rows,96_pages_at_row_offset_3}` — all green on the newest sim
+  (`cargo test --test e2e`: 122 passed, 0 failed, 45 ignored; `--lib`: 208
+  passed, 3 ignored). 96 pages × 32 rows is the largest stream the 400 000
+  budget admits; the production shape is gated on the card by
+  `zyx2/examples/qwen3.8-27b-tenstorrent/tests/conv_taps.rs`.
+- Corrected in place: `zz_expand_two_pages_runs_on_the_simulator` (§105's
+  keeper) **passes** on the newest sim in this run. It is not `#[ignore]`d in
+  the tree today; the §105 2-page-expand wedge is closed by the launch-path
+  fix, and its doc comment said otherwise.
+
+**Rejected paths (do not retry).**
+- "N publishes per `sync_cbs` block from one reader fill wedges": the N sweep
+  passes at 1..64 rows and up to 3 072 publishes, and the same body verifies at
+  the production shape with a raised budget. The class as stated does not
+  exist; the datum that killed it is the 4 000 000-budget run.
+- "The conv tap and the scan are one mechanism": the scan's writer drains one
+  page per block from 7 cbs and runs on the sim; it cannot be the tap's shape.
+- Raising `BUDGET` in the tree: it is a sim-only convenience, and the value is
+  tuned to catch a real stall inside a harness cap. Left at 400 000; recorded
+  as a budget that bounds which shapes the sim can gate, which is why the
+  production shape is a card gate.

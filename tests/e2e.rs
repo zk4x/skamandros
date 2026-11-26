@@ -16310,10 +16310,13 @@ fn dense_staged_a_fill_is_bit_exact_on_the_simulator() {
 /// One `expand` publishing two pages, with no loops and no fusion: the
 /// multi-page arrival transport on its own. Two 32x32 pages from two distinct
 /// parameter pages are fanned out by one leader, one 1-page expand follows,
-/// and two matmuls read the two delivered pages. It compiles clean; a 1-page
-/// expand in the identical skeleton is bit-exact, while the 2-page form wedged
-/// the transport at generation 1 with no loops to blame (NOTES §105). The
-/// multi-page send is the only axis changed from the green control.
+/// and two matmuls read the two delivered pages. It compiles clean. History:
+/// a 1-page expand in the identical skeleton was bit-exact while the 2-page
+/// form wedged the transport at generation 1 with no loops to blame
+/// (NOTES §105). **Resolved (2026-11-26, NOTES §116):** on the newest
+/// simulator this test is green in the ordinary `cargo test --test e2e` run,
+/// i.e. the 2-page expand no longer wedges; the launch-path fix closed it.
+/// The multi-page send is still the only axis changed from the green control.
 #[test]
 fn zz_expand_two_pages_runs_on_the_simulator() {
     let text = "\
@@ -16427,4 +16430,117 @@ endloop
     let b_pages = pack_bf16_rows(&b, 32, 1);
     let (out, _) = run_kernel_launches(&text, &[], &[&a_pages, &b_pages], &[], 8192, 1);
     eprintln!("looped expand-2-pages ran OK, {} bytes", out.len());
+}
+
+/// The conv tap's publish shape, `qwen3.8-27b-tenstorrent/src/lib.rs::
+/// conv_tap_program` reduced and parameterised: `pages` outer iterations, each
+/// reading **one** `1,32` source row into a one-page cb and draining it into
+/// `rows` destination rows of that page. The real body is
+/// `pages = 320, rows = 32, tap = 0..3`.
+fn tap_publish_shape(pages: usize, rows: usize, tap: usize) -> String {
+    format!(
+        "grid 1,1\n\
+         %ps = param f32 {n}\n\
+         %po = param_mut f32 {n}\n\
+         %brow = buffer f32 1,32\n\
+         %c32 = const i32 32\n\
+         %ct = const i32 {tap}\n\
+         %np = const i32 {pages}\n\
+         %p = loop %np\n\
+         \u{20} %base = mul %p %c32\n\
+         \u{20} %srcrow = add %base %ct\n\
+         \u{20} copy 1,32 %brow [0] = %ps [%srcrow]\n\
+         \u{20} %l = loop {rows}\n\
+         \u{20}   %d = add %base %l\n\
+         \u{20}   copy 1,32 %po [%d] = %brow [0]\n\
+         \u{20} endloop\n\
+         endloop\n",
+        n = pages * 32 * 32
+    )
+}
+
+/// A logical row of a 32x32 `f32` page is **two** 64-byte face halves
+/// `1024` bytes apart: the page is four 16x16 faces, row-major, in face order
+/// (`tenstorrent.rs` "Host-side tile layout"). This is the byte range a
+/// `1,32` copy of `row` moves, and it is why the writer emits two 64-byte
+/// NoC writes per row rather than one 128-byte write.
+fn page_row_bytes(row: usize) -> [(usize, usize); 2] {
+    let (face, at) = if row < 16 { (0, row) } else { (2, row - 16) };
+    [
+        (face * 1024 + at * 64, face * 1024 + at * 64 + 64),
+        ((face + 1) * 1024 + at * 64, (face + 1) * 1024 + at * 64 + 64),
+    ]
+}
+
+/// Launch `tap_publish_shape(pages, rows, tap)` once over a page image of
+/// distinct bytes, and compare every published row byte for byte with the
+/// source row it was read from. Both sides are the same page image, so the
+/// row's two 64-byte face halves must arrive at the same relative offsets —
+/// the check is exact on the value, the layout and the extent of the drain,
+/// and does not assume the destination DRAM starts zeroed (the simulator's
+/// DRAM is process-wide and recycled across tests).
+fn tap_publish_run(pages: usize, rows: usize, tap: usize) -> Vec<u8> {
+    let total = pages * 4096;
+    let host: Vec<u8> = (0..total)
+        .map(|i| (i.wrapping_mul(37) ^ (i >> 5)) as u8)
+        .collect();
+    let out = run_kernel(&tap_publish_shape(pages, rows, tap), &host, total);
+    for p in 0..pages {
+        let src = p * 32 + tap;
+        let (sp, sr) = (src / 32, src % 32);
+        for l in 0..rows {
+            let g = p * 32 + l;
+            let (dp, dr) = (g / 32, g % 32);
+            if dp >= pages {
+                continue;
+            }
+            let dst_halves = page_row_bytes(dr);
+            let src_halves = page_row_bytes(sr);
+            for (half, ((df, dt), (sf, _))) in
+                dst_halves.iter().zip(src_halves.iter()).enumerate()
+            {
+                for off in 0..(dt - df) {
+                    assert_eq!(
+                        out[dp * 4096 + df + off],
+                        host[sp * 4096 + sf + off],
+                        "page {p} row {dr} half {half} offset {off}: the published row is the \
+                         source row {sr} of page {sp} byte for byte"
+                    );
+                }
+            }
+        }
+    }
+    out
+}
+
+#[test]
+fn one_page_publish_shape_runs_1_row() {
+    tap_publish_run(1, 1, 0);
+}
+
+#[test]
+fn one_page_publish_shape_runs_32_rows() {
+    tap_publish_run(1, 32, 0);
+}
+
+#[test]
+fn one_page_publish_shape_runs_32_pages_of_32_rows() {
+    tap_publish_run(32, 32, 0);
+}
+
+/// The largest stream the simulator's 400 000-simulated-cycle launch budget
+/// admits: 96 pages x 32 rows = 3 072 publishes. The production tap is 320
+/// pages (10 240 publishes) and cannot be reached on the simulator at all —
+/// at a raised budget it runs and verifies (NOTES), and the real shape is
+/// gated on the card by `qwen3.8-27b-tenstorrent/tests/conv_taps.rs`.
+#[test]
+fn one_page_publish_shape_runs_96_pages_of_32_rows() {
+    tap_publish_run(96, 32, 0);
+}
+
+/// The same stream with the source row offset inside the page, as the tap's
+/// four taps use it (`%srcrow = 32p + t`).
+#[test]
+fn one_page_publish_shape_runs_96_pages_at_row_offset_3() {
+    tap_publish_run(96, 32, 3);
 }
