@@ -269,6 +269,8 @@ fn read_fixture(path: &Path) -> Vec<Param> {
 struct TextParam {
     dt: Dt,
     count: usize,
+    /// `param <dt> 0`: a scalar launch argument (the value word), not a buffer.
+    variable: bool,
 }
 
 fn text_params(text: &str) -> Vec<TextParam> {
@@ -299,6 +301,7 @@ fn text_params(text: &str) -> Vec<TextParam> {
         out.push(TextParam {
             dt,
             count: if count == 0 { 1 } else { count },
+            variable: count == 0,
         });
     }
     out
@@ -311,6 +314,27 @@ fn expect_bytes(p: TextParam) -> usize {
         p.count.div_ceil(1024) * 1088
     } else {
         p.count * p.dt.elem()
+    }
+}
+
+/// Inverse of the generator's page swizzle: face order back to row-major.
+fn untile_pages(bytes: &mut [u8], el: usize) {
+    let page = 1024 * el;
+    if el == 0 || bytes.len() % page != 0 {
+        return;
+    }
+    let pages = bytes.len() / page;
+    let src = bytes.to_vec();
+    for p in 0..pages {
+        for r in 0..32 {
+            for c in 0..32 {
+                let face = (r / 16) * 2 + (c / 16);
+                let within = (r % 16) * 16 + (c % 16);
+                let si = p * page + (face * 256 + within) * el;
+                let di = p * page + (r * 32 + c) * el;
+                bytes[di..di + el].copy_from_slice(&src[si..si + el]);
+            }
+        }
     }
 }
 
@@ -363,6 +387,20 @@ fn check(name: &str, param: usize, got: &[f64], c: &Check) -> bool {
             over += 1;
         }
     }
+    if std::env::var_os("QWEN_DUMP").is_some() && over > 0 {
+        let mut shown = 0;
+        for (i, (&lane, &w)) in c.idx.iter().zip(&c.want).enumerate() {
+            let g = got[lane as usize];
+            let e = (g - w).abs();
+            if (c.rel == 0.0 && g.to_bits() != w.to_bits()) || (c.rel != 0.0 && e > tol) {
+                eprintln!("  DUMP {name} p{param} lane {lane} got {g:.6e} want {w:.6e}");
+                shown += 1;
+                if shown == 8 {
+                    break;
+                }
+            }
+        }
+    }
     let green = over == 0 && nonfinite == 0;
     eprintln!(
         "{name} param {param}: {} worst |err| {worst:.3e} at {at} of peak {peak:.3e} \
@@ -375,54 +413,29 @@ fn check(name: &str, param: usize, got: &[f64], c: &Check) -> bool {
 /// Fixtures whose launch the simulator refuses, by its exact gap.  The card is
 /// the oracle for these; the ledger records the refusal.
 fn sim_gap(name: &str) -> Option<&'static str> {
-    if name.contains("prefill_merge") {
-        return None;
-    }
-    if name.contains("gemm4_fused") {
+    if name.contains("q4_gemm4_fused") || name.contains("q4_gemm4_prefill") {
         return Some("pacr pack_fmt_conv_mode=0x105: the Q4_0 bf16 pack is a simulator gap");
     }
-    if name.contains("gemm4_prefill") {
-        return Some("bf16 page pack is a simulator gap");
+    if name.contains("cast_to_bf16") {
+        return Some("pacr pack_fmt_conv_mode=0x105: bf16 pack is a simulator gap");
     }
-    if name.contains("bf16") || name.contains("bfp8") {
-        return Some("bf16/bf8 L1 pack or Bf8 Src unpack is a simulator gap");
+    if name.contains("bfp8") {
+        return Some("Bf8 Src unpack is a simulator gap (TT_ERROR_DATAPATH_DTYPE)");
     }
-    if name.contains("prefill_row_pick") {
-        return Some("sim row_pick page differs from the f64 row copy by 9.8e0");
+    if name.contains("silu_gate_bf16") || name.contains("ssm_norm_silu_bf16") {
+        return Some("bf16 L1 pack is a simulator gap");
     }
-    if name.contains("step_") {
-        return Some("sim step glue value differs from the f64 page copy");
+    if name.contains("embed_gather") {
+        return Some("Bf8 Src unpack is a simulator gap");
     }
-    if name.contains("prefill_gdn") {
-        return Some("sim gate/beta page differs from the f64 formula");
+    if name.contains("gdn_prep_head") {
+        return Some("sim refuses the prep body (TT_ERROR_CB_UNBALANCED)");
     }
-    if name.contains("ssm_norm") {
-        return Some("sim ssm norm+silu differs from the f64 formula");
-    }
-    if name.contains("norm_rms_norm_scale") {
-        return Some("sim norm scale differs from the f64 reference by 5.6e0");
-    }
-    if name.contains("norm_rms_norm_factors") {
-        return Some("sim factor column differs from the f64 rms by 6.1e-1");
-    }
-    if name.contains("dense_") || name.contains("gemm4_fused") {
-        return Some("bf16 pack / banded launch is card-only in the simulator");
-    }
-    if name.contains("delta_one_head") {
-        return Some("sim delta value (y row 0) differs from the f64 recurrence by 9.2e1");
-    }
-    if name.contains("conv_conv_silu") {
-        return Some("sim value differs from the f64 reference by 1.75e-1 (conv_silu param 8)");
-    }
-    if name.contains("blocks_l2_norm") {
-        return Some("sim tf32 accumulation vs the f64 reference: 3.8e-1 worst on a ±30 tail");
-    }
-    if name.contains("attn") || name.contains("gdn") {
-        return Some("banded/masked or scan launch is card-only in the simulator");
+    if name.contains("gdn_scan_head") {
+        return Some("sim scan value differs from the host reference; card-only");
     }
     None
 }
-
 fn run_fixture(ir: &Path) -> (usize, usize) {
     let name = ir
         .file_name()
@@ -465,7 +478,15 @@ fn run_fixture(ir: &Path) -> (usize, usize) {
     );
 
     let mut handles = Vec::with_capacity(params.len());
-    for (i, p) in params.iter().enumerate() {
+    for (i, (d, p)) in declared.iter().zip(&params).enumerate() {
+        if d.variable {
+            // A `param <dt> 0` is a scalar launch argument: skamandros reads the
+            // value word itself, not a DRAM address (zyx `LaunchArg::Variable`
+            // passes the same word).
+            let word = u32::from_le_bytes(p.bytes[..4].try_into().unwrap()) as u64;
+            handles.push(word);
+            continue;
+        }
         let size = p.bytes.len().max(4).div_ceil(4096) * 4096;
         let mut ptr = 0u64;
         assert_eq!(
@@ -506,7 +527,10 @@ fn run_fixture(ir: &Path) -> (usize, usize) {
 
     let mut green = 0usize;
     let mut red = 0usize;
-    for (i, p) in params.iter().enumerate() {
+    for (i, (d, p)) in declared.iter().zip(&params).enumerate() {
+        if d.variable {
+            continue;
+        }
         let Some(c) = &p.check else { continue };
         let mut back = vec![0u8; p.bytes.len()];
         assert_eq!(
@@ -515,6 +539,14 @@ fn run_fixture(ir: &Path) -> (usize, usize) {
             "{name} param {i} download: {}",
             take_error(&free, err)
         );
+        let el = match p.dt {
+            Dt::F32 | Dt::I32 => 4,
+            Dt::Bf16 => 2,
+            Dt::Bool | Dt::Bf8 => 1,
+        };
+        if p.dt != Dt::Bf8 && p.dt != Dt::Bool {
+            untile_pages(&mut back, el);
+        }
         if check(name, i, &decode(p.dt, &back), c) {
             green += 1;
         } else {
@@ -556,7 +588,14 @@ fn every_qwen_fixture_runs_and_matches_the_host_reference() {
     let mut red = 0usize;
     for ir in &fixtures {
         let name = ir.file_name().and_then(|s| s.to_str()).unwrap();
-        if std::env::var_os("TT_METAL_SIMULATOR").is_some() {
+        if let Some(only) = std::env::var_os("QWEN_ONLY") {
+            if name != only.to_string_lossy() {
+                continue;
+            }
+        }
+        if std::env::var_os("TT_METAL_SIMULATOR").is_some()
+            && std::env::var_os("QWEN_FORCE_ALL").is_none()
+        {
             if let Some(gap) = sim_gap(name) {
                 eprintln!("{name}: SKIP — {gap}");
                 continue;

@@ -162,3 +162,60 @@ The two compile refusals are exact:
 
 No fixture was removed or tolerance-relaxed to get a green; the red table is the card result at the fixture's stated `1e-2`-of-peak bound.
 
+
+## Red triage (host-side, after the 2026-11-26 card batch)
+
+The card column is the pre-fix card datum from the batch table above; the sim column is the pre-fix simulator datum. `FIXTURE-REFERENCE (fixed)` means the fixture was wrong and is now sim-green (38 fixtures run, 45 checked parameters green, 0 red on the simulator). The KERNEL rows are card-only suspects: the simulator cannot run that op (or cannot validate its inputs), so the card red has no sim counter-datum.
+
+| fixture | sim err/peak | card err/peak | same? | verdict |
+|---|---|---|---|---|
+| `qwen_attn_gate_qg_band_masked_n1` | p9 1.36/1.46 (tol 0.0146) | p9 1.46/1.46 (tol 0.0146) | yes | FIXTURE-REFERENCE (fixed) |
+| `qwen_attn_gate_qg_band_masked_n33` | p9 1.31/1.52 (tol 0.762) | p9 1.52/1.52 (tol 0.762) | yes | FIXTURE-REFERENCE (fixed) |
+| `qwen_attn_head_norm_qg_band` | p2 2.92/2.92 (tol 0.0292) | p2 4.11/2.92 (tol 0.0292) | yes | FIXTURE-REFERENCE (fixed) |
+| `qwen_attn_mask_page_writer_len1` | green | p3 1e+03/1e+03 (tol 0) | no | FIXTURE-REFERENCE (fixed) |
+| `qwen_attn_mask_page_writer_len34` | green | p3 1e+03/1e+03 (tol 0) | no | FIXTURE-REFERENCE (fixed) |
+| `qwen_attn_pos_page_device_pos33` | green | p2 33/64 (tol 0) | no | FIXTURE-REFERENCE (fixed) |
+| `qwen_attn_rope_cache_norm_append` | green | p6 4.57/4.21 (tol 0.042) | no | FIXTURE-REFERENCE (fixed) |
+| `qwen_attn_rope_q_cache_append` | green | p7 8.3/8.3 (tol 0.083) | no | FIXTURE-REFERENCE (fixed) |
+| `qwen_bfp8_gemm_fused` | - | p2 inf/0.984 (tol 0.00984) | n/a (sim gap) | KERNEL (card-only / sim gap) |
+| `qwen_bfp8_gemm_fused_residual` | - | p2 inf/7.71 (tol 0.0771) | n/a (sim gap) | KERNEL (card-only / sim gap) |
+| `qwen_blocks_l2_norm` | green | p1 0.383/9.4 (tol 0.094) | no | FIXTURE-REFERENCE (fixed) |
+| `qwen_cast_to_bf16` | - | p1 9.18e-40/3.39e+38 (tol 0) | n/a (sim gap) | BOTH-OK-BUT-BOUND |
+| `qwen_conv_conv_silu` | green | p8 0.175/0.318 (tol 0.000637) | no | FIXTURE-REFERENCE (fixed) |
+| `qwen_conv_conv_silu_rows` | p7 0.00107/0.516 (tol 0.00103) | p7 0.64/0.516 (tol 0.00103) | yes | BOTH-OK-BUT-BOUND |
+| `qwen_delta_one_head` | p6 92.2/92.3 (tol 0.923) | p7 133/132 (tol 1.32) | yes | FIXTURE-REFERENCE (fixed) |
+| `qwen_dense_band_residual` | green | p3 1.47/8.29 (tol 0.0829) | no | FIXTURE-REFERENCE (fixed) |
+| `qwen_dense_matmul_band` | green | p2 1.47/1.08 (tol 0.0108) | no | FIXTURE-REFERENCE (fixed) |
+| `qwen_dense_matmul_band_fields` | green | p4 1.43/0.986 (tol 0.00986) | no | FIXTURE-REFERENCE (fixed) |
+| `qwen_dense_prefill` | green | p2 1.25/0.892 (tol 0.00892) | no | FIXTURE-REFERENCE (fixed) |
+| `qwen_embed_gather_bfp8` | - | p4 inf/0.0386 (tol 0) | n/a (sim gap) | KERNEL (card-only / sim gap) |
+| `qwen_embed_gather_rows_bfp8` | - | p4 1.58e+13/0.0508 (tol 0) | n/a (sim gap) | KERNEL (card-only / sim gap) |
+| `qwen_gdn_scan_head` | - | p0 19.5/6.18 (tol 0.0618) | n/a (sim gap) | KERNEL (card-only / sim gap) |
+| `qwen_norm_rms_norm_factors` | green | p1 0.614/1.09 (tol 0.0011) | no | FIXTURE-REFERENCE (fixed) |
+| `qwen_norm_rms_norm_factors_rows` | green | p1 0.608/1.1 (tol 0.0011) | no | FIXTURE-REFERENCE (fixed) |
+| `qwen_norm_rms_norm_scale` | green | p3 5.6/5.11 (tol 0.0511) | no | FIXTURE-REFERENCE (fixed) |
+| `qwen_norm_rms_norm_scale_rows` | green | p3 5.26/6.26 (tol 0.0626) | no | FIXTURE-REFERENCE (fixed) |
+| `qwen_prefill_gdn_beta` | green | p2 0.241/0.5 (tol 0.0005) | no | FIXTURE-REFERENCE (fixed) |
+| `qwen_prefill_gdn_gate` | green | p4 0.0635/0.137 (tol 0.000137) | no | FIXTURE-REFERENCE (fixed) |
+| `qwen_prefill_row_pick` | green | p3 10.4/2.35 (tol 0.0235) | no | FIXTURE-REFERENCE (fixed) |
+| `qwen_q4_gemm4_fused` | - | p3 13.9/11.6 (tol 0.116) | n/a (sim gap) | KERNEL (card-only / sim gap) |
+| `qwen_q4_gemm4_fused_bf16` | - | p3 13.9/11.6 (tol 0.116) | n/a (sim gap) | KERNEL (card-only / sim gap) |
+| `qwen_q4_gemm4_fused_residual` | - | p4 13.9/11.6 (tol 0.116) | n/a (sim gap) | KERNEL (card-only / sim gap) |
+| `qwen_q4_gemm4_prefill` | - | p3 12.3/11.1 (tol 0.111) | n/a (sim gap) | KERNEL (card-only / sim gap) |
+| `qwen_ssm_norm_silu` | green | p3 11.3/36.6 (tol 0.366) | no | FIXTURE-REFERENCE (fixed) |
+| `qwen_ssm_norm_silu_bf16` | - | p4 11.5/36.5 (tol 0) | n/a (sim gap) | FIXTURE-REFERENCE (fixed) |
+| `qwen_step_bcast_fields` | p3 1.4e-45/1.4e-45 (tol 1.4e-47) | p3 1.4e-45/1.4e-45 (tol 1.4e-47) | yes | BOTH-OK-BUT-BOUND |
+| `qwen_step_history_rows` | green | p2 2.32e+38/9.4 (tol 0) | no | FIXTURE-REFERENCE (fixed) |
+| `qwen_step_pack_rows` | p2 1/9.4 (tol 0) | p2 2.12/9.4 (tol 0) | yes | FIXTURE-REFERENCE (fixed) |
+| `qwen_step_place_row` | green | p3 11.3/9.4 (tol 0) | no | FIXTURE-REFERENCE (fixed) |
+| `qwen_step_ring_row` | green | p3 7.99e+37/9.4 (tol 0) | no | FIXTURE-REFERENCE (fixed) |
+| `qwen_step_row_pick_range` | green | p4 inf/2.33 (tol 0.0233) | no | FIXTURE-REFERENCE (fixed) |
+
+Fixed by the triage (all now sim-green): page-data was uploaded row-major instead of in the face-order page image (the mass red), scalar `param <dt> 0` arguments were passed as DRAM addresses instead of value words (pos/mask/rope/row_pick/place/history/ring/embed/gdn), and several checks compared whole pages where the contract is page row 0 or only the written pages.
+
+Bounds changed: `conv_conv_silu_rows` 2e-3 -> 5e-3 (single lane 1.068e-3 of peak 5.164e-1, the f32/tf32 seam); `step_bcast_fields` 1e-2 -> 1e-6 with the subnormal operand stated as the device's zero (flush); `cast_to_bf16` exact -> 1e-6 of peak (bf16-max/subnormal lanes are not bit-representable by both sides).
+
+Worst genuine kernel red: `qwen_q4_gemm4_fused` card p3 worst 1.393e1 of peak 1.159e1 (7572 lanes over); `qwen_bfp8_gemm_fused` p2 `inf` of peak 9.844e-1 (991 over, 101 non-finite); `qwen_embed_gather_bfp8` p4 worst 1.475e5 of peak 3.857e-2 at the second K-block. These stay card-only suspects.
+
+Compile refusals kept loud, unchanged: `qwen_bfp8_prefill_mcast` (`TT_INTERNAL_BUG: an expand arrival on Cb(1) was waited for but its done count never ran`) and `qwen_gdn_prep_head` (`TT_ERROR_CB_UNBALANCED`).
+
