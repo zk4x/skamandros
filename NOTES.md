@@ -5416,10 +5416,25 @@ AICLK busy settle, 14 polls 5 ms apart, ~72 ms; AICLK idle settle, 7 polls,
 before/after AICLK and VCORE and the elapsed milliseconds on every silicon
 transition, so the next card run's open/close line is the datum to enter here.
 
-**Gate (host + sim).** `TT_METAL_SIMULATOR=vendor/libttsim_bh.so cargo test
---lib`: 201 passed, 0 failed, 3 ignored. The simulator short-circuits
+**Gate (targeted + lib + e2e).** `TT_METAL_SIMULATOR=vendor/libttsim_bh.so
+cargo test --lib`: 201 passed, 0 failed, 3 ignored. The simulator short-circuits
 `set_power_state` (no ARC), so the open path is exercised without a card.
 `device::tests::a_second_handle_is_refused_while_the_first_owns_the_chip` opens
 the sim, asserts the second open is `TT_ERROR_DEVICE`, drops the first and
 reopens, proving the claim is released. The existing simulator device tests now
 take `qsr_lock` so the process-wide claim is not raced by the harness.
+
+**e2e (this commit `c9040d16b`, clean worktree, newest sim
+`/home/x/Dev/rust/skamandros/vendor/libttsim_bh.so`).** RED at compile, not at a
+test: `error[E0624]: method dram_read_interleaved is private` from
+`src/host_dma.rs:259` (the mover D2H path from `c507df7e1` calls
+`Device::dram_read_interleaved`, private in `src/device.rs`). The same command
+on the parent `023052d2c` fails identically (`src/host_dma.rs:259` ->
+`src/device.rs:2406`), so this is a pre-existing sibling defect in the host
+read path, not this change. In a scratch copy of `c9040d16b` with only that
+sibling one-line visibility fix (`fn` -> `pub(crate) fn`) applied,
+`cargo test --test e2e` is green: **116 passed, 0 failed, 44 ignored, 2.71 s**.
+No e2e test failed in this change's own paths. The library-only gate is no
+longer reported as sufficient: a commit whose e2e has not compiled is not
+gated, and this one waits for the sibling visibility fix to land before its
+own clean e2e run.
