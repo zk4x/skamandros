@@ -433,3 +433,74 @@ fn the_between_generation_download_scale_ladder() {
         abi.unload(module);
     }
 }
+
+/// The K bisect at one site, then the same K at 4x4 to confirm the threshold
+/// does not move with tile count. Ascending, stop at the first red.
+///
+/// Why 64: the conv tap publishes 64 pages per `sync_cbs` block from one
+/// reader fill and wedged on the card at generation 10 on a clean board. If
+/// 64 is red here, the tap's wedge is this class; if 64 is green and the tap
+/// still wedges, there are two mechanisms.
+///
+/// Card only (no host DMA on the simulator), through the wrapper:
+/// `scripts/card_run.sh --timeout 70 -- <bin> --exact --ignored --nocapture
+///  the_k_bisect_ladder`
+#[test]
+#[ignore = "card gate: K-per-site bisect at one site then 4x4 (one process)"]
+fn the_k_bisect_ladder() {
+    if simulated() {
+        println!("simulator: no host DMA; the K bisect is a card gate");
+        return;
+    }
+    let abi = Abi::load();
+    let ks = [12u32, 16, 24, 32, 48, 64, 96, 128];
+    let mut ladder: Vec<(u32, u32, u32)> = ks.iter().map(|&k| (1, 1, k)).collect();
+    ladder.extend(ks.iter().map(|&k| (4, 4, k)));
+
+    let answer_bytes = 192 * 4096;
+    let mut answer = vec![0u8; answer_bytes];
+    let mut sink = vec![0u8; answer_bytes];
+    for &(x, y, k) in &ladder {
+        let text = gemm_text(x, y, k);
+        let module = match abi.compile(&text) {
+            Ok(m) => m,
+            Err(e) => {
+                println!("grid {x}x{y} K={k}: ttCompile failed: {e}");
+                return;
+            }
+        };
+        let params = upload(&abi, x, y, k);
+        let answer_at = abi.alloc(answer_bytes);
+        for (i, b) in answer.iter_mut().enumerate() {
+            *b = (i.wrapping_mul(37) ^ (i >> 5)) as u8;
+        }
+        if let Err(e) = abi.h2d(answer_at, &answer) {
+            println!("grid {x}x{y} K={k}: answer upload failed: {e}");
+            return;
+        }
+        let mut times = Vec::with_capacity(3);
+        for launch in 1..=3 {
+            let start = Instant::now();
+            if let Err(e) = abi.launch(module, &params) {
+                println!(
+                    "grid {x}x{y} K={k} ({} tiles x {k} trips): WEDGE at launch {launch}: {e}",
+                    x * y
+                );
+                return;
+            }
+            let ack_ms = start.elapsed().as_secs_f64() * 1.0e3;
+            let start = Instant::now();
+            if let Err(e) = abi.d2h(answer_at, &mut sink) {
+                println!("grid {x}x{y} K={k}: download failed after launch {launch}: {e}");
+                return;
+            }
+            let dl_us = start.elapsed().as_secs_f64() * 1.0e6;
+            times.push((ack_ms, dl_us));
+        }
+        println!(
+            "grid {x}x{y} K={k}: acked {:.1}/{:.1}/{:.1} ms, download {:.1}/{:.1}/{:.1} us",
+            times[0].0, times[1].0, times[2].0, times[0].1, times[1].1, times[2].1,
+        );
+        abi.unload(module);
+    }
+}
