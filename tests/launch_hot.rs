@@ -47,8 +47,7 @@ type EnqueueLaunch = unsafe extern "C" fn(
     *mut *mut c_void,
     *mut *mut c_char,
 ) -> c_int;
-type WaitForEvents =
-    unsafe extern "C" fn(*const *mut c_void, usize, *mut *mut c_char) -> c_int;
+type WaitForEvents = unsafe extern "C" fn(*const *mut c_void, usize, *mut *mut c_char) -> c_int;
 type ReleaseEvent = unsafe extern "C" fn(*mut c_void);
 
 const TT_OK: c_int = 0;
@@ -119,7 +118,12 @@ fn a_hot_tiny_launch_costs() {
     let release_event: Symbol<ReleaseEvent> = unsafe { lib.get(b"ttReleaseEvent\0") }.unwrap();
 
     let mut err: *mut c_char = std::ptr::null_mut();
-    assert_eq!(unsafe { init(&mut err) }, TT_OK, "ttInit: {}", take_error(&free, err));
+    assert_eq!(
+        unsafe { init(&mut err) },
+        TT_OK,
+        "ttInit: {}",
+        take_error(&free, err)
+    );
 
     // One page in, one page out: 1024 f32 each, the program's own page size.
     let input = vec![0u8; 4096];
@@ -197,13 +201,7 @@ fn a_hot_tiny_launch_costs() {
     let mut waits = Vec::with_capacity(n);
     for event in events {
         let started = Instant::now();
-        let code = unsafe {
-            wait_events(
-                &event as *const *mut c_void,
-                1,
-                &mut err,
-            )
-        };
+        let code = unsafe { wait_events(&event as *const *mut c_void, 1, &mut err) };
         waits.push(started.elapsed().as_secs_f64() * 1.0e6);
         assert_eq!(code, TT_OK, "ttWaitForEvents: {}", take_error(&free, err));
         unsafe { release_event(event) };

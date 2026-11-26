@@ -414,9 +414,7 @@ fn the_between_generation_download_scale_ladder() {
             let ack_us = start.elapsed().as_secs_f64() * 1.0e6;
             let start = Instant::now();
             if let Err(e) = abi.d2h(answer_at, &mut sink) {
-                println!(
-                    "grid {x}x{y} K={k}: download failed after launch {launch}: {e}"
-                );
+                println!("grid {x}x{y} K={k}: download failed after launch {launch}: {e}");
                 return;
             }
             let dl_us = start.elapsed().as_secs_f64() * 1.0e6;

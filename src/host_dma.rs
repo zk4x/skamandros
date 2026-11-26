@@ -260,7 +260,12 @@ impl Device {
             } else {
                 self.start_movers()?;
             }
-            let host_at = self.movers.as_ref().expect("started above").host.noc_address();
+            let host_at = self
+                .movers
+                .as_ref()
+                .expect("started above")
+                .host
+                .noc_address();
             entries.clear();
             let pages = take.div_ceil(page);
             for k in 0..pages {
@@ -313,11 +318,7 @@ impl Device {
         take: usize,
         out: &mut [u8],
     ) -> Result<(), ttStatus> {
-        let tile = self
-            .movers
-            .as_ref()
-            .ok_or(ttStatus::TT_ERROR_DEVICE)?
-            .tile;
+        let tile = self.movers.as_ref().ok_or(ttStatus::TT_ERROR_DEVICE)?.tile;
         let previous = self.selected_tile();
         self.select(tile);
         let result = if self.movers.as_ref().is_some_and(|movers| !movers.running) {
@@ -332,7 +333,12 @@ impl Device {
         };
         self.select(previous);
         result?;
-        let host = self.movers.as_ref().expect("a host buffer is allocated").host.as_slice();
+        let host = self
+            .movers
+            .as_ref()
+            .expect("a host buffer is allocated")
+            .host
+            .as_slice();
         let Some(staged) = host.get(..take) else {
             eprintln!(
                 "libskamandros: run_download_list: a {take}-byte body does not fit the {}-byte host DMA buffer",
@@ -473,7 +479,12 @@ impl Device {
         }
         let tile = self.tile_at(0, 0)?;
         let host = self.host_dma_buffer(HOST_BYTES)?;
-        self.movers = Some(Movers { tile, host, seq: 0, running: false });
+        self.movers = Some(Movers {
+            tile,
+            host,
+            seq: 0,
+            running: false,
+        });
         Ok(())
     }
 

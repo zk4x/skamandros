@@ -16468,7 +16468,10 @@ fn page_row_bytes(row: usize) -> [(usize, usize); 2] {
     let (face, at) = if row < 16 { (0, row) } else { (2, row - 16) };
     [
         (face * 1024 + at * 64, face * 1024 + at * 64 + 64),
-        ((face + 1) * 1024 + at * 64, (face + 1) * 1024 + at * 64 + 64),
+        (
+            (face + 1) * 1024 + at * 64,
+            (face + 1) * 1024 + at * 64 + 64,
+        ),
     ]
 }
 
@@ -16496,8 +16499,7 @@ fn tap_publish_run(pages: usize, rows: usize, tap: usize) -> Vec<u8> {
             }
             let dst_halves = page_row_bytes(dr);
             let src_halves = page_row_bytes(sr);
-            for (half, ((df, dt), (sf, _))) in
-                dst_halves.iter().zip(src_halves.iter()).enumerate()
+            for (half, ((df, dt), (sf, _))) in dst_halves.iter().zip(src_halves.iter()).enumerate()
             {
                 for off in 0..(dt - df) {
                     assert_eq!(

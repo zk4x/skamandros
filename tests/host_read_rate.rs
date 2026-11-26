@@ -311,7 +311,10 @@ fn the_card_reads_back_after_a_launch() {
         let first = Instant::now();
         abi.d2h(tensor, &mut out);
         let cold_us = first.elapsed().as_secs_f64() * 1.0e6;
-        assert_eq!(out, pattern, "the first post-launch read is not the bytes written");
+        assert_eq!(
+            out, pattern,
+            "the first post-launch read is not the bytes written"
+        );
         let hot = read_us(&abi, tensor, &pattern, 10);
         // The same tensor through the window, after the card's own copy: the
         // two paths must carry the same bytes.
@@ -319,7 +322,10 @@ fn the_card_reads_back_after_a_launch() {
         let mut window = vec![0u8; bytes];
         abi.d2h(tensor, &mut window);
         use_window(false);
-        assert_eq!(window, out, "the window path and the post-launch DMA differ");
+        assert_eq!(
+            window, out,
+            "the window path and the post-launch DMA differ"
+        );
         let window_us = read_us(&abi, tensor, &pattern, 5);
         println!(
             "post-launch {:>3} pages: first {cold_us:9.2} us ({:7.1} MiB/s)  hot {hot:9.2} us ({:7.1} MiB/s)  window {window_us:9.2} us ({:7.1} MiB/s)",
@@ -363,7 +369,10 @@ fn the_card_downloads_only_after_the_last_launch() {
     for launch in 1..=3 {
         let start = Instant::now();
         abi.launch(module, &[input, output]);
-        println!("launch {launch}: acked in {:.3} ms", start.elapsed().as_secs_f64() * 1.0e3);
+        println!(
+            "launch {launch}: acked in {:.3} ms",
+            start.elapsed().as_secs_f64() * 1.0e3
+        );
     }
     abi.unload(module);
 
@@ -470,4 +479,3 @@ fn the_card_downloads_with_the_host_dispatcher() {
     }
     abi.unload(module);
 }
-
