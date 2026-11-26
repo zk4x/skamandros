@@ -5374,3 +5374,52 @@ suite compiles all its programs green. The example's gates that actually call
 therefore not run: the device-free gates in the example only build program text
 strings and never reach this check. No card use in this session; the board
 state is the owner's.
+
+## 112. Chip power policy: one owner, busy on open, idle on drop (2026-11-26, metalium-rs adopted; host + sim green, card settle datum owed)
+
+**Why.** The board produced a power spike and hard host reboot. metalium-rs had
+already recorded the power rules this driver was missing: one `Device` per chip
+(`crates/tt-device/src/device.rs:168-221`), `AICLK_GO_BUSY` at open with an
+AICLK/VCORE settle poll (`crates/tt-device/src/arc_msg.rs:126-180`), and
+`AICLK_GO_LONG_IDLE` on drop, best-effort and only printed. Busy/idle is
+chip-wide ARC state with no reference count: a second handle that idles the chip
+under the first makes the first compute at the operating point where the Matrix
+Unit's `Src` reads are unreliable (`docs/learnings/silicon-operating-notes.md`,
+`ttsim-divergence.md` row 48).
+
+**Change (this commit, `src/device.rs`).**
+- `CHIP_OWNER: AtomicBool` + `ChipClaim`, acquired before the transport opens and
+  stored in `Device`; a second `Device::open`/`open_hardware` in the process is
+  refused with `TT_ERROR_DEVICE` and a message naming the chip. The card's
+  cross-process half remains tt-kmd's session lock (`Kmd::open`). The claim is
+  released only when the owning `Device` is dropped.
+- `Device.busy` records whether this handle sent `AICLK_GO_BUSY`.
+- `set_power_state` now samples `(AICLK, VCORE)` before the message, sends
+  `AICLK_GO_BUSY`/`AICLK_GO_LONG_IDLE`, then accepts the transition only when
+  the pair changed from before (or 200 ms passed for a chip already there) and
+  three consecutive 5 ms samples agree, within a 2 s bound. A pair that never
+  settles is **refused**, not assumed: the old code warned after 200 ms and
+  returned `Ok`, which cannot distinguish busy from idle. `VCORE` is telemetry
+  tag 6 (`TelemetryTag::VCORE`, `telemetry.hpp`), not yet in
+  `tt_isa::arch::blackhole::arc::tag`.
+- `Drop for Device` returns the chip to idle when `busy` is set, printing any
+  error instead of returning it; a chip left busy is safe. A wedged device is
+  not touched, preserving the timeout latch's rule. `runtime::release` still
+  calls the explicit idle first (lane 1's file), and `busy` is cleared on
+  success so the drop does not send the message twice.
+
+**Settle datum.** No card was granted this session, so the measured transition
+for our board is owed. The policy's reference datum is metalium-rs
+`2d657ac` (2026-11-19), `docs/learnings/silicon-operating-notes.md:1841-1843`:
+AICLK busy settle, 14 polls 5 ms apart, ~72 ms; AICLK idle settle, 7 polls,
+~36 ms; `set_busy` measured 30-66 ms on p150a. Our `set_power_state` prints the
+before/after AICLK and VCORE and the elapsed milliseconds on every silicon
+transition, so the next card run's open/close line is the datum to enter here.
+
+**Gate (host + sim).** `TT_METAL_SIMULATOR=vendor/libttsim_bh.so cargo test
+--lib`: 201 passed, 0 failed, 3 ignored. The simulator short-circuits
+`set_power_state` (no ARC), so the open path is exercised without a card.
+`device::tests::a_second_handle_is_refused_while_the_first_owns_the_chip` opens
+the sim, asserts the second open is `TT_ERROR_DEVICE`, drops the first and
+reopens, proving the claim is released. The existing simulator device tests now
+take `qsr_lock` so the process-wide claim is not raced by the harness.

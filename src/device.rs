@@ -25,6 +25,7 @@
 use std::ffi::{OsStr, c_void};
 use std::path::PathBuf;
 use std::sync::OnceLock;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use libloading::{Library, Symbol};
 
@@ -267,9 +268,27 @@ const AICLK_GO_LONG_IDLE: u32 = 0x54;
 /// `AICLK_GO_LONG_IDLE` is confirmed against.
 const AICLK_IDLE: u32 = 800;
 
+/// `TelemetryTag::VCORE` (`telemetry.hpp`): core voltage in mV. It is not in
+/// `tt_isa::arch::blackhole::arc::tag` yet, and is read here for the same reason
+/// metalium-rs reads it: the ARC acknowledges a power-state message at once,
+/// while the clock *and* the core voltage take tens of milliseconds to reach
+/// their new values (measured 30-66 ms on p150a, `arc_msg.rs::set_busy`).
+const TELEMETRY_VCORE: u16 = 6;
+
 /// `ARC_MESSAGE_TIMEOUT` and `AICLK_TIMEOUT` (`umd/device/utils/timeouts.hpp:12,25`).
 const ARC_MESSAGE_TIMEOUT: std::time::Duration = std::time::Duration::from_millis(1_000);
-const AICLK_TIMEOUT: std::time::Duration = std::time::Duration::from_millis(200);
+/// How long AICLK/VCORE may take to reach a stable value after a power-state
+/// message, and how often they are sampled. The silence the ARC returns means
+/// only that the firmware accepted the request: the clock and voltage are
+/// separate rails that settle over tens of milliseconds. Compute issued in that
+/// window runs at the idle point, where the Matrix Unit's `Src` reads are
+/// unreliable on silicon, so the operation is not complete until both rails are
+/// stable.
+const POWER_SETTLE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(2);
+const POWER_SETTLE_POLL: std::time::Duration = std::time::Duration::from_millis(5);
+/// After this long without a change, a value that never moved is accepted as
+/// already settled (the chip was already at the requested operating point).
+const POWER_SETTLE_GRACE: std::time::Duration = std::time::Duration::from_millis(200);
 /// `DRAM_TRAINING_TIMEOUT` (`umd/device/utils/timeouts.hpp:22`), the bound on
 /// waiting for a channel's firmware training.
 const DRAM_TRAINING_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(300);
@@ -1107,6 +1126,44 @@ struct OutstandingWrites {
     module: u64,
 }
 
+/// Process-wide ownership of one chip's power state.
+///
+/// `AICLK_GO_BUSY`/`GO_LONG_IDLE` are chip-wide ARC state with no reference
+/// count: if two handles -- in this process or another -- hold the same chip,
+/// the first to drop idles it under the other, which then computes at the
+/// operating point where the Matrix Unit's `Src` reads are unreliable
+/// (metalium-rs `device.rs`, `Drop for Device`). The card's cross-process claim
+/// is tt-kmd's session lock (`Kmd::open`); this is the process-local half, so a
+/// second handle fails loudly instead of silently sharing the power state. The
+/// claim is released when the surviving [`Device`] is dropped.
+static CHIP_OWNER: AtomicBool = AtomicBool::new(false);
+
+struct ChipClaim;
+
+impl ChipClaim {
+    fn acquire(chip: &str) -> Result<ChipClaim, ttStatus> {
+        if CHIP_OWNER
+            .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+            .is_err()
+        {
+            let status = ttStatus::TT_ERROR_DEVICE;
+            eprintln!(
+                "libskamandros: {status}: {chip} is already open in this process; a second handle \
+                 would return the chip to its idle operating point under the first (one owner per \
+                 chip)"
+            );
+            return Err(status);
+        }
+        Ok(ChipClaim)
+    }
+}
+
+impl Drop for ChipClaim {
+    fn drop(&mut self) {
+        CHIP_OWNER.store(false, Ordering::Release);
+    }
+}
+
 /// One Tenstorrent chip, reached through a TLB window.
 ///
 /// The transport is one field: [`Link::Sim`] is the `dlopen`ed simulator, and
@@ -1232,6 +1289,40 @@ pub struct Device {
     /// is exactly the reset-then-reopen a person performs. Cleared only by
     /// [`Device::new`], never by [`Device::quiesce`] or `ttRelease`.
     wedged: bool,
+    /// Did [`Device::open`] raise the chip to its busy operating point? If so,
+    /// dropping the device returns it to idle. The flag is cleared by an
+    /// explicit idle, so `ttRelease`'s own idle and the drop do not send the
+    /// message twice.
+    busy: bool,
+    /// This process's single owner of the chip's power state. Dropped with the
+    /// device, which is what lets a later `open` claim the chip again.
+    _claim: ChipClaim,
+}
+
+/// Return the chip to its idle operating point if [`Device::open`] raised it.
+///
+/// **One owner per chip.** Busy/idle is chip-wide ARC state with no reference
+/// count: if two handles hold the same chip, the first to drop idles it under
+/// the other, which then computes where the Matrix Unit's `Src` reads are
+/// unreliable (metalium-rs `device.rs`, `Drop for Device`). [`ChipClaim`] makes
+/// the second handle impossible in this process, and tt-kmd's session lock
+/// makes it impossible from another. A failure here can only be reported, not
+/// returned; the worst case is a chip left busy, which is safe.
+impl Drop for Device {
+    fn drop(&mut self) {
+        // A wedged device is not touched: the clock change would be a card
+        // access the timeout latch exists to refuse (`runtime::release`'s
+        // rule). A chip left busy is safe.
+        if !self.busy || self.wedged {
+            return;
+        }
+        if let Err(status) = self.set_power_state(false) {
+            eprintln!(
+                "libskamandros: {status}: could not return the chip to its idle operating point \
+                 while dropping it; a chip left busy is safe"
+            );
+        }
+    }
 }
 
 impl Device {
@@ -1254,7 +1345,7 @@ impl Device {
     /// Nothing architecture-specific belongs here: `tiles`, `columns` and
     /// `dram` are empty until the bring-up fills them, and every accessor that
     /// needs one refuses until it is set.
-    fn new(link: Link, arch: Architecture) -> Device {
+    fn new(link: Link, arch: Architecture, claim: ChipClaim) -> Device {
         Device {
             link,
             arch,
@@ -1286,11 +1377,14 @@ impl Device {
             host_dram_bytes: 0,
             outstanding_writes: Vec::new(),
             wedged: false,
+            busy: false,
+            _claim: claim,
         }
     }
 
     /// Load the simulator and open the chip it presents.
     fn open_simulator() -> Result<Device, ttStatus> {
+        let claim = ChipClaim::acquire("chip 0 (simulator)")?;
         let path = std::env::var_os(LIB_PATH_ENV)
             .map(PathBuf::from)
             .unwrap_or_else(|| PathBuf::from("libttsim_bh.so"));
@@ -1326,7 +1420,7 @@ impl Device {
             return Err(status);
         };
 
-        let device = Device::new(Link::Sim(lib), arch);
+        let device = Device::new(Link::Sim(lib), arch, claim);
         match arch {
             Architecture::Blackhole => device.bring_up_blackhole(),
             Architecture::Quasar => device.bring_up_quasar(),
@@ -1425,11 +1519,12 @@ impl Device {
             );
             return Err(status);
         }
+        let claim = ChipClaim::acquire("chip 0 (/dev/tenstorrent/0)")?;
         let kmd = Kmd::open(0)?;
         // `Kmd::open` identifies a Blackhole and maps BAR0 with its geometry;
         // tt-kmd has no Quasar path this driver could use, so the card link is
         // Blackhole's by construction.
-        let mut device = Device::new(Link::Driver(kmd), Architecture::Blackhole);
+        let mut device = Device::new(Link::Driver(kmd), Architecture::Blackhole, claim);
         device.dram = Some(DramModel::Blackhole(BlackholeDram::FULL));
         device.reset_dram(usize::from(BlackholeDram::FULL.channels().count()));
         device.tile = tt_isa::arch::blackhole::arc::arc_tile();
@@ -1977,17 +2072,22 @@ impl Device {
         Ok(word >> 16)
     }
 
-    /// Put the chip at its busy or idle operating point, and wait for telemetry
-    /// to show it: tt-metal's `Chip::set_power_state` (`chip.cpp:216-238`) and
-    /// `wait_for_aiclk_value` (`chip.cpp:240-296`).
+    /// Put the chip at its busy or idle operating point, and wait until both
+    /// telemetry rails show it: tt-metal's `Chip::set_power_state`
+    /// (`chip.cpp:216-238`) and `wait_for_aiclk_value` (`chip.cpp:240-296`),
+    /// with the settle criterion of metalium-rs's `Device::set_busy`
+    /// (`arc_msg.rs:141-180`).
     ///
-    /// The message is `AICLK_GO_BUSY` or `AICLK_GO_LONG_IDLE`; the target is
-    /// telemetry's `AICLK_LIMIT_MAX` (`get_max_clock_freq`,
-    /// `firmware_info_provider.cpp:197`) or `AICLK_IDLE`. A message the ARC
-    /// refuses is an error. A clock that does not settle within `AICLK_TIMEOUT`
-    /// is reported and not fatal, as tt-metal's warning is -- but the consequence
-    /// is printed, because at the idle point the Matrix Unit's `Src` reads are
-    /// unreliable on silicon.
+    /// The message is `AICLK_GO_BUSY` or `AICLK_GO_LONG_IDLE`. The ARC
+    /// acknowledges at once; AICLK and VCORE then take tens of milliseconds to
+    /// reach their new values (measured 30-66 ms on p150a), and compute issued
+    /// in that window runs at the idle point where the Matrix Unit's `Src`
+    /// reads are unreliable. Settled means the pair moved from its value before
+    /// the message (or 200 ms passed for a chip already there) and then three
+    /// consecutive 5 ms samples agree. A pair that never settles within
+    /// [`POWER_SETTLE_TIMEOUT`] is refused rather than assumed, because the
+    /// caller cannot tell busy from idle otherwise. The measured transition is
+    /// printed: this is the datum the NOTES entry records.
     ///
     /// Nothing here resets the board: no `RESET_DEVICE` ioctl, no ARC reset
     /// message, no backend pulse. It only moves the clock.
@@ -1998,13 +2098,10 @@ impl Device {
         // tt-metal skips the idle message when the chip is already there
         // (`LocalChip::close_device`, `local_chip.cpp:195-211`).
         if !busy && self.arc_tag(tt_isa::arch::blackhole::arc::tag::AICLK)? == Some(AICLK_IDLE) {
+            self.busy = false;
             return Ok(());
         }
-        let target = if busy {
-            self.arc_tag(tt_isa::arch::blackhole::arc::tag::AICLK_LIMIT_MAX)?
-        } else {
-            Some(AICLK_IDLE)
-        };
+        let before = self.power_sample()?;
         let code = if busy {
             AICLK_GO_BUSY
         } else {
@@ -2018,29 +2115,48 @@ impl Device {
             );
             return Err(refused);
         }
-        let Some(target) = target else {
-            eprintln!(
-                "libskamandros: telemetry carries no AICLK limit; the operating point cannot be \
-                 confirmed"
-            );
-            return Ok(());
-        };
-        let started = std::time::Instant::now();
+        let start = std::time::Instant::now();
+        let mut recent: Vec<(Option<u32>, Option<u32>)> = Vec::new();
         loop {
-            let aiclk = self.arc_tag(tt_isa::arch::blackhole::arc::tag::AICLK)?;
-            if aiclk == Some(target) {
-                return Ok(());
-            }
-            if started.elapsed() >= AICLK_TIMEOUT {
+            let now = self.power_sample()?;
+            recent.push(now);
+            let changed = now != before || start.elapsed() >= POWER_SETTLE_GRACE;
+            let n = recent.len();
+            if changed && n >= 3 && recent[n - 1] == recent[n - 2] && recent[n - 2] == recent[n - 3]
+            {
+                let settled = start.elapsed();
                 eprintln!(
-                    "libskamandros: AICLK reads {aiclk:?} after {AICLK_TIMEOUT:?}, not {target}; \
-                     at the idle operating point the Matrix Unit's Src reads are unreliable on \
-                     silicon"
+                    "libskamandros: chip power: {} settled in {:.1} ms (AICLK {:?} -> {:?} MHz, VCORE {:?} -> {:?} mV)",
+                    if busy { "busy" } else { "idle" },
+                    settled.as_secs_f64() * 1e3,
+                    before.0,
+                    now.0,
+                    before.1,
+                    now.1,
                 );
+                self.busy = busy;
                 return Ok(());
             }
-            std::thread::sleep(std::time::Duration::from_millis(2));
+            if start.elapsed() >= POWER_SETTLE_TIMEOUT {
+                let refused = ttStatus::TT_ERROR_DEVICE;
+                eprintln!(
+                    "libskamandros: {refused}: chip power: {}: AICLK/VCORE did not settle after message {code:#04x} within {POWER_SETTLE_TIMEOUT:?}; before {before:?}, last {now:?}",
+                    if busy { "busy" } else { "idle" }
+                );
+                return Err(refused);
+            }
+            std::thread::sleep(POWER_SETTLE_POLL);
         }
+    }
+
+    /// The two telemetry rails a power-state change moves: AICLK in MHz and
+    /// VCORE in mV. A tag the firmware does not publish reads `None`, exactly
+    /// as [`Device::arc_tag`] reports it; the settle poll then compares the
+    /// absent value like any other.
+    fn power_sample(&mut self) -> Result<(Option<u32>, Option<u32>), ttStatus> {
+        let aiclk = self.arc_tag(tt_isa::arch::blackhole::arc::tag::AICLK)?;
+        let vcore = self.arc_tag(TELEMETRY_VCORE)?;
+        Ok((aiclk, vcore))
     }
 
     /// Target `tile` for the low-level accessors (`l1_write`, `read32`, the
@@ -5062,6 +5178,22 @@ mod tests {
             .unwrap_or_else(|poisoned| poisoned.into_inner())
     }
 
+    #[test]
+    fn a_second_handle_is_refused_while_the_first_owns_the_chip() {
+        if std::env::var_os(LIB_PATH_ENV).is_none() {
+            return;
+        }
+        let _guard = qsr_lock();
+        let first = Device::open().expect("the simulator named by the environment");
+        let refused = match Device::open() {
+            Ok(_) => panic!("a second handle must not share the chip"),
+            Err(status) => status,
+        };
+        assert_eq!(refused, ttStatus::TT_ERROR_DEVICE);
+        drop(first);
+        let _second = Device::open().expect("the claim is released with the first device");
+    }
+
     /// A module wider than the dispatcher path's scratch still sizes a block:
     /// it takes the host-started path (both argument arrays in the block),
     /// so the firmware must not panic it at load. `load_module` used to
@@ -5321,6 +5453,7 @@ mod tests {
         if std::env::var_os(LIB_PATH_ENV).is_none() {
             return;
         }
+        let _guard = qsr_lock();
         let mut device = Device::open().expect("the simulator named by the environment");
         if device.arch() != Architecture::Blackhole {
             return;
