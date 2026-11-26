@@ -4897,3 +4897,46 @@ mixed-dtype inputs re-opens it. Card 2026-11-26, `TT_HARDWARE=1`, flock,
 fresh board state unknown but tiny-first: PASS, 1024/1024 lanes exact,
 0.06 s, no wedge. Nothing else in skamandros touched (no passes, no MirOp,
 no encodings).
+
+## 103. Host compile cache keyed on the compiler's own bytes (2026-11-26, host-only; no card run)
+
+**The bug.** §102's key was text plus a manual `COMPILE_CACHE_VERSION`. The
+rope fix shipped while its entry was warm and the cache served the stale
+module bit-for-bit; only `SKAM_NO_CACHE=1` showed the fix. A manual constant
+is blind to unbumped source changes, and a git hash would miss uncommitted
+trees — the exact case that bit. Reproducing it needed no new harness: any
+source fix under a warm cache hits the old entry.
+
+**The fix (`src/host_cache.rs`, my files only).** The key is now
+`{text_hash:016x}-{compiler_id:016x}.bin` where `compiler_id` is FNV-1a over
+this library's own bytes, found as the `r-xp` mapping naming `skamandros` in
+`/proc/self/maps` (the `.so` wins when both it and the host/test executable
+are mapped; static test binaries hash themselves, which is still the compiler
+under test). Soundness and precision are both by construction: the pipeline
+is a pure function of binary plus input text — no `HashMap`/`DefaultHasher`
+in its path, verified by grep — so identical bytes mean identical output and
+any byte difference fails closed to a miss. Dependencies (`tt-isa`), flags
+and toolchain are covered the same way; all of them are in the bytes. An
+unreadable self (deleted file, no `/proc`) disables the cache for the
+process: a miss, never a guess. The old constant is gone; what remains is
+`FORMAT_VERSION`, the *codec* format only. The header also carries the
+compiler id, so a file copied or renamed across builds still refuses loudly
+(deleted, named) instead of serving. `store` additionally sweeps the key's
+orphaned ids and any filename the current scheme cannot hit (in-flight
+`.tmp`s and dotfiles kept), which collected all 69 retired-scheme leftovers
+during the gates below.
+
+**Gates (host-only; the card path is untouched since §102's green gate, and
+the served bytes come from the same pipeline).** `cargo test --lib`: **199
+passed, 0 failed, 3 ignored** (6 cache tests: bit-identical round trip,
+stale-format refusal, corrupt-payload refusal, the new fail-closed
+`another_builds_entry_is_refused` — a foreign compiler id in the header
+misses and deletes — `compiler_identity_is_stable`, and
+`store_collects_retired_filenames`). Two-process harness, release `.so`
+through the sim: first run after a rebuild misses (0 `cache hit` lines),
+compiles fresh and stores under the new id; second run logs the hit and the
+8 KiB round trip stays byte-identical. Across builds the same program files
+under different ids (debug `693e658582d650e6`, previous release
+`aee196db2b493013`, current release `6b767f614f6ed1df`): a changed compiler
+misses old entries, never hits them. No card run: nothing below `load`'s
+return changed, and §102 already proved a served module green on silicon.

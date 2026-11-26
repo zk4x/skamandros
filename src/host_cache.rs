@@ -10,15 +10,16 @@
 //! process does not pay first-use compile for every program it launches.
 //!
 //! The shape mirrors the C backend's `.so` disk cache
-//! (`zyx/src/backend/c.rs`): the key is the input plus the compiler
-//! flags/version (the input hash cannot see a renderer fix, so the version
-//! is bumped on every renderer change exactly like `C_CODEGEN_VERSION`), the
-//! value is published atomically (a temp file in the cache dir, renamed into
-//! place, so a concurrent process never dlopens/loads a partial file), and
-//! the whole thing is off under `ZYX_NO_CACHE`. Differences are load-bearing:
-//! the value here is decoded words, not a loaded library, so the payload
-//! carries its own hash and a stale entry is refused loudly (deleted, named
-//! on stderr) rather than run.
+//! (`zyx/src/backend/c.rs`): the key is the input plus the compiler's build
+//! identity ([`compiler_id`]) — a manual version proved blind to unbumped
+//! source fixes, so the key is the linked compiler's own bytes, which change
+//! if and only if the pipeline that produced the value could have changed —
+//! the value is published atomically (a temp file in the cache dir, renamed
+//! into place, so a concurrent process never dlopens/loads a partial file),
+//! and the whole thing is off under `ZYX_NO_CACHE`. Differences are
+//! load-bearing: the value here is decoded words, not a loaded library, so
+//! the payload carries its own hash and a stale entry is refused loudly
+//! (deleted, named on stderr) rather than run.
 
 use std::path::PathBuf;
 
@@ -26,15 +27,65 @@ use crate::ir::{BOp, DType};
 use crate::module::{GridTerm, Module, ParamKind, QuasarProgram};
 use crate::status::ttStatus;
 
-/// Bumped whenever the renderer/encoder changes what it emits. The disk cache
-/// keys on the program text, which cannot see a codegen fix, so without this
-/// a cached module from the old renderer would outlive the fix — the same
-/// reason `zyx/src/backend/c.rs` carries `C_CODEGEN_VERSION`.
-const COMPILE_CACHE_VERSION: u32 = 1;
+/// The cache file's codec version. This is the *format*, not the compiler:
+/// a codec change makes old files undecodable (a miss), while a compiler
+/// change is keyed by [`compiler_id`] below.
+const FORMAT_VERSION: u32 = 1;
 
 /// The record's first word, so a reader of the wrong file refuses instead of
 /// decoding garbage.
 const MAGIC: u32 = 0x534B_4843; // "SKHC"
+
+/// This compiler's build identity: FNV-1a over this library's own bytes.
+///
+/// The manual version constant this replaces could not see source changes — a
+/// fix shipped while its entry was warm served the stale module bit-for-bit
+/// (`SKAM_NO_CACHE=1` was the only thing that showed the fix) — and a git
+/// hash would miss uncommitted trees, the exact case that bit. The binary's
+/// bytes change if and only if the linked code changed: the pipeline is a
+/// pure function of binary plus input text (no `HashMap`/`DefaultHasher` in
+/// its path), so identical bytes mean identical output and any difference
+/// fails closed to a miss. Dependencies (`tt-isa`), flags and toolchain are
+/// covered the same way — they are all in the bytes. Unreadable (a deleted
+/// file, no `/proc`): `None`, and the cache stays off for the process — a
+/// miss, never a guess.
+fn compiler_id() -> Option<u64> {
+    static ID: std::sync::OnceLock<Option<u64>> = std::sync::OnceLock::new();
+    *ID.get_or_init(|| {
+        let path = own_library_path()?;
+        let bytes = std::fs::read(&path).ok()?;
+        Some(fnv_bytes(&bytes))
+    })
+}
+
+/// This library's own file: the executable `r-xp` mapping of the loaded
+/// `libskamandros.so`, or — when the compiler is statically linked, as in the
+/// unit tests — the test executable itself (its bytes still identify the
+/// compiler under test). The `.so` wins when both are mapped: a build dir
+/// named `skamandros` would otherwise match the host executable, whose bytes
+/// change on host-only rebuilds (misses, never staleness, but noise).
+fn own_library_path() -> Option<PathBuf> {
+    let maps = std::fs::read_to_string("/proc/self/maps").ok()?;
+    let mut fallback = None;
+    for line in maps.lines() {
+        let mut fields = line.split_whitespace();
+        if fields.nth(1) != Some("r-xp") {
+            continue;
+        }
+        let path: String = fields.skip(3).collect::<Vec<_>>().join(" ");
+        let path = path.strip_suffix(" (deleted)").unwrap_or(&path);
+        if !path.contains("skamandros") {
+            continue;
+        }
+        if path.contains(".so") {
+            return Some(PathBuf::from(path));
+        }
+        if fallback.is_none() {
+            fallback = Some(PathBuf::from(path));
+        }
+    }
+    fallback
+}
 
 /// Whether the cache is consulted at all. Mirrors the C backend's
 /// `debug_asm` skip: with `SKAM_IR`/`SKAM_WORDS` set the caller is reading the
@@ -80,7 +131,8 @@ fn fnv_bytes(bytes: &[u8]) -> u64 {
 }
 
 fn cache_path(text_hash: u64) -> Option<PathBuf> {
-    cache_dir().map(|d| d.join(format!("{text_hash:016x}-{COMPILE_CACHE_VERSION:08x}.bin")))
+    let compiler = compiler_id()?;
+    cache_dir().map(|d| d.join(format!("{text_hash:016x}-{compiler:016x}.bin")))
 }
 
 // --- encoder ---------------------------------------------------------------
@@ -439,30 +491,36 @@ pub fn load(text: &str) -> Option<Module> {
         let _ = std::fs::remove_file(&path);
         None
     };
-    if bytes.len() < 40 {
+    if bytes.len() < 48 {
         return bad("shorter than the header");
     }
     let magic = u32::from_le_bytes(bytes[0..4].try_into().ok()?);
-    let version = u32::from_le_bytes(bytes[4..8].try_into().ok()?);
-    let text_hash = u64::from_le_bytes(bytes[8..16].try_into().ok()?);
-    let text_len = u64::from_le_bytes(bytes[16..24].try_into().ok()?);
-    let payload_hash = u64::from_le_bytes(bytes[24..32].try_into().ok()?);
-    let payload_len = u64::from_le_bytes(bytes[32..40].try_into().ok()?);
+    let format = u32::from_le_bytes(bytes[4..8].try_into().ok()?);
+    let compiler = u64::from_le_bytes(bytes[8..16].try_into().ok()?);
+    let text_hash = u64::from_le_bytes(bytes[16..24].try_into().ok()?);
+    let text_len = u64::from_le_bytes(bytes[24..32].try_into().ok()?);
+    let payload_hash = u64::from_le_bytes(bytes[32..40].try_into().ok()?);
+    let payload_len = u64::from_le_bytes(bytes[40..48].try_into().ok()?);
     if magic != MAGIC {
         return bad("bad magic");
     }
-    if version != COMPILE_CACHE_VERSION {
+    if format != FORMAT_VERSION {
         return bad(&format!(
-            "version {version}, this build reads {COMPILE_CACHE_VERSION}"
+            "format version {format}, this build reads {FORMAT_VERSION}"
         ));
+    }
+    // Belt and braces beside the filename: a file copied or renamed across
+    // builds still refuses instead of serving another compiler's module.
+    if Some(compiler) != compiler_id() {
+        return bad("another build's entry (compiler identity mismatch)");
     }
     if text_hash != fnv_bytes(text.as_bytes()) || text_len != text.len() as u64 {
         return bad("a hash collision filed another program under this key");
     }
-    if payload_len != (bytes.len() as u64).checked_sub(48)? {
+    if payload_len != (bytes.len() as u64).checked_sub(56)? {
         return bad("the header length is not the file length");
     }
-    let payload = &bytes[40..bytes.len() - 8];
+    let payload = &bytes[48..bytes.len() - 8];
     if fnv_bytes(payload) != payload_hash {
         return bad("the payload hash does not match");
     }
@@ -484,10 +542,12 @@ pub fn store(text: &str, module: &Module) {
     let Some(path) = cache_path(fnv_bytes(text.as_bytes())) else {
         return;
     };
+    let compiler = compiler_id().expect("the path above needed it");
     let payload = encode(module);
-    let mut bytes = Vec::with_capacity(48 + payload.len());
+    let mut bytes = Vec::with_capacity(56 + payload.len());
     bytes.extend_from_slice(&MAGIC.to_le_bytes());
-    bytes.extend_from_slice(&COMPILE_CACHE_VERSION.to_le_bytes());
+    bytes.extend_from_slice(&FORMAT_VERSION.to_le_bytes());
+    bytes.extend_from_slice(&compiler.to_le_bytes());
     bytes.extend_from_slice(&fnv_bytes(text.as_bytes()).to_le_bytes());
     bytes.extend_from_slice(&(text.len() as u64).to_le_bytes());
     bytes.extend_from_slice(&fnv_bytes(&payload).to_le_bytes());
@@ -499,6 +559,32 @@ pub fn store(text: &str, module: &Module) {
     if std::fs::write(&tmp, &bytes).is_ok() {
         let _ = std::fs::rename(&tmp, &path);
     }
+    // A new build orphans this key's older entries (their filename carries
+    // the old identity, so they can never hit again); collect them now so the
+    // dir does not grow one file per build per program. Files from retired
+    // filename schemes (no current build can name, let alone hit, them) go
+    // too; live entries of other builds and in-flight temps are kept.
+    if let Some(dir) = path.parent().and_then(|d| std::fs::read_dir(d).ok()) {
+        let prefix = format!("{:016x}-", fnv_bytes(text.as_bytes()));
+        for entry in dir.flatten() {
+            let name = entry.file_name().to_string_lossy().into_owned();
+            if entry.path() == path || name.ends_with(".tmp") || name.starts_with('.') {
+                continue;
+            }
+            if name.starts_with(&prefix) || !is_cache_name(&name) {
+                let _ = std::fs::remove_file(entry.path());
+            }
+        }
+    }
+}
+
+/// Whether `name` is a filename the current scheme can hit:
+/// `{16 hex}-{16 hex}.bin`.
+fn is_cache_name(name: &str) -> bool {
+    let raw = name.strip_suffix(".bin").unwrap_or(name);
+    let mut halves = raw.split('-');
+    matches!((halves.next(), halves.next(), halves.next()), (Some(a), Some(b), None)
+        if a.len() == 16 && b.len() == 16 && a.bytes().all(|c| c.is_ascii_hexdigit()) && b.bytes().all(|c| c.is_ascii_hexdigit()))
 }
 
 #[cfg(test)]
@@ -547,10 +633,10 @@ copy 32,32 %out [0] = %b [0]
         });
     }
 
-    /// A version from another renderer is refused loudly (deleted, missed),
-    /// never decoded.
+    /// A format version from another codec is refused loudly (deleted,
+    /// missed), never decoded.
     #[test]
-    fn stale_version_is_refused() {
+    fn stale_format_is_refused() {
         with_cache_dir(|| {
             let k = Kernel::parse(COPY).expect("the program parses");
             let text = k.to_string();
@@ -562,6 +648,52 @@ copy 32,32 %out [0] = %b [0]
             std::fs::write(&path, &bytes).expect("the tampered entry writes");
             assert!(load(&text).is_none(), "the stale entry misses");
             assert!(!path.exists(), "the stale entry is deleted");
+        });
+    }
+
+    /// An entry filed by another build — same program, different compiler
+    /// bytes — is refused loudly (deleted, missed), never served. This is the
+    /// fail-closed gate for the rope shape of staleness: no compiler change
+    /// can serve a hit filed before it.
+    #[test]
+    fn another_builds_entry_is_refused() {
+        with_cache_dir(|| {
+            let k = Kernel::parse(COPY).expect("the program parses");
+            let text = k.to_string();
+            let fresh = compile_uncached(&k).expect("the program compiles");
+            store(&text, &fresh);
+            let path = cache_path(fnv_bytes(text.as_bytes())).expect("cache is active");
+            let mut bytes = std::fs::read(&path).expect("the entry was stored");
+            bytes[8] ^= 0xff;
+            std::fs::write(&path, &bytes).expect("the tampered entry writes");
+            assert!(load(&text).is_none(), "another build's entry misses");
+            assert!(!path.exists(), "another build's entry is deleted");
+        });
+    }
+
+    /// The identity is stable within a process: one build, one key.
+    #[test]
+    fn compiler_identity_is_stable() {
+        assert!(compiler_id().is_some(), "the test binary hashes itself");
+        assert_eq!(compiler_id(), compiler_id());
+        assert!(own_library_path().is_some(), "the test binary finds itself");
+    }
+
+    /// Storing collects the retired scheme's leftovers: a file no build can
+    /// hit is deleted, the live entry survives.
+    #[test]
+    fn store_collects_retired_filenames() {
+        with_cache_dir(|| {
+            let dir = cache_dir().expect("cache is active");
+            let retired = dir.join("deadbeefdeadbeef-00000001.bin");
+            std::fs::write(&retired, b"old scheme").expect("the retired file plants");
+            let k = Kernel::parse(COPY).expect("the program parses");
+            let text = k.to_string();
+            let fresh = compile_uncached(&k).expect("the program compiles");
+            store(&text, &fresh);
+            assert!(!retired.exists(), "the retired-scheme file is collected");
+            let live = cache_path(fnv_bytes(text.as_bytes())).expect("cache is active");
+            assert!(live.is_file(), "the live entry survives the sweep");
         });
     }
 
