@@ -446,6 +446,14 @@ pub const SILICON_LAUNCH_TIMEOUT: std::time::Duration = std::time::Duration::fro
 /// matter rather than racing the firmware.
 pub const STALL_PROGRESS_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(5);
 
+/// How often a launch wait samples the grid's [`PROGRESS`] sum while it waits.
+///
+/// [`STALL_PROGRESS_TIMEOUT`] is 25 samples at this cadence, and the last 40 are
+/// kept for the wedge marker: eight seconds of history, the stretch just before a
+/// stall. A sample is one read per tile, five times a second, which is nothing
+/// beside the wait's own poll loop and runs only on silicon.
+pub const STALL_SAMPLE_INTERVAL: std::time::Duration = std::time::Duration::from_millis(200);
+
 /// The per-tile progress counter the role programs bump at every cb page
 /// hand-off (`riscv::cb::push_back`/`pop_front`, `src/riscv.rs`).
 ///
@@ -1335,6 +1343,10 @@ pub struct Device {
     /// This process's single owner of the chip's power state. Dropped with the
     /// device, which is what lets a later `open` claim the chip again.
     _claim: ChipClaim,
+    /// The card session this handle opened (`card.session`), removed when the
+    /// handle drops unless a stall sealed it. `None` on the simulator, which
+    /// writes no card state.
+    session: Option<crate::card_state::Session>,
 }
 
 /// Return the chip to its idle operating point if [`Device::open`] raised it.
@@ -1350,8 +1362,16 @@ impl Drop for Device {
     fn drop(&mut self) {
         // A wedged device is not touched: the clock change would be a card
         // access the timeout latch exists to refuse (`runtime::release`'s
-        // rule). A chip left busy is safe.
-        if !self.busy || self.wedged {
+        // rule). A chip left busy is safe. The session file is kept as evidence
+        // — a close after a stall is not a clean close — and the wedge marker
+        // beside it names the wait.
+        if self.wedged {
+            if let Some(session) = &mut self.session {
+                session.seal();
+            }
+            return;
+        }
+        if !self.busy {
             return;
         }
         if let Err(status) = self.set_power_state(false) {
@@ -1417,6 +1437,7 @@ impl Device {
             wedged: false,
             busy: false,
             _claim: claim,
+            session: None,
         }
     }
 
@@ -1548,8 +1569,18 @@ impl Device {
     ///
     /// Device 0 only: on a multi-card host the node is not chosen, so a second
     /// card is not reached. Opening the card also requires `TT_HARDWARE=1`, so
-    /// nothing reaches silicon by accident.
+    /// nothing reaches silicon by accident, and `SKAM_CARD_WRAPPER=1`, which only
+    /// `scripts/card_run.sh` sets: the wrapper is the floor (lock, marker check,
+    /// `timeout 70`), and a raw `TT_HARDWARE=1 cargo test` cannot bypass it.
+    ///
+    /// Before either, the card's persistent state is consulted: a wedge marker or
+    /// a session file left by a process that did not close the device refuses the
+    /// open with [`ttStatus::TT_ERROR_DEVICE_WEDGED`], quoting the file, and no
+    /// device access happens. A refusal is not a reset; only `skam card-clear`,
+    /// after the owner confirms the board was reset, removes the markers.
     pub fn open_hardware() -> Result<Device, ttStatus> {
+        let state = crate::card_state::State::resolve();
+        state.refuse()?;
         if std::env::var_os("TT_HARDWARE").as_deref() != Some(OsStr::new("1")) {
             let status = ttStatus::TT_ERROR_DEVICE;
             eprintln!(
@@ -1557,6 +1588,17 @@ impl Device {
             );
             return Err(status);
         }
+        if std::env::var_os(crate::card_state::WRAPPER_ENV).as_deref() != Some(OsStr::new("1")) {
+            let status = ttStatus::TT_ERROR_DEVICE;
+            eprintln!(
+                "libskamandros: {status}: refusing to open the card outside the card wrapper: {} is unset. Every card run goes through `scripts/card_run.sh`, which takes the card lock, refuses a wedged marker, and bounds the run; a bare `TT_HARDWARE=1 cargo test` would skip all three",
+                crate::card_state::WRAPPER_ENV
+            );
+            return Err(status);
+        }
+        // The session is written before the chip is claimed, and dropped (and so
+        // removed) if any step below fails: a failed open is not a wedge.
+        let session = state.begin_session()?;
         let claim = ChipClaim::acquire("chip 0 (/dev/tenstorrent/0)")?;
         let kmd = Kmd::open(0)?;
         // `Kmd::open` identifies a Blackhole and maps BAR0 with its geometry;
@@ -1684,6 +1726,7 @@ impl Device {
             device.tiles.len(),
             dram.enabled_mask(),
         );
+        device.session = Some(session);
         Ok(device)
     }
 
@@ -3288,6 +3331,14 @@ impl Device {
                 eprintln!(
                     "libskamandros: {status}: no answer at {address:#x} on tile ({x}, {y}) after {limit:?}: the word is static at {value:#010x}"
                 );
+                self.note_stall(
+                    "wait_for".into(),
+                    Some(address),
+                    Some(value),
+                    self.launch_seq,
+                    vec![("bound".into(), format!("{limit:?}"))],
+                    &[],
+                );
                 if stall_dump_enabled() {
                     self.dump_stall("the word wait expired");
                 }
@@ -3853,6 +3904,52 @@ impl Device {
         self.await_word(mb, u64::from(at), generation)
     }
 
+    /// Record a stall in the persistent marker, before its error returns.
+    ///
+    /// The marker outlives this process on purpose: an in-process stderr line
+    /// dies with the shell that ran it, and the next lane then launches into a
+    /// wedged board and reads its own timeout as a body defect (zyx2 `NOTES.md`
+    /// `56b85ee7`). Cleared only by `skam card-clear`, after the owner says the
+    /// board was reset; this method never clears and never resets.
+    ///
+    /// Simulated devices do not mark: a simulator deadline is not a card wedge,
+    /// and a marker would refuse the real card for a run that never touched it.
+    fn note_stall(
+        &self,
+        wait: String,
+        word: Option<u64>,
+        value: Option<u32>,
+        generation: u32,
+        detail: Vec<(String, String)>,
+        samples: &[u32],
+    ) {
+        if self.link.is_simulated() {
+            return;
+        }
+        let start = samples.len().saturating_sub(crate::card_state::SAMPLES);
+        let datum = crate::card_state::WedgeDatum {
+            wait,
+            word,
+            value,
+            generation,
+            tile: (self.tile.x(), self.tile.y()),
+            program: self.installed,
+            detail,
+            samples: samples[start..].to_vec(),
+        };
+        let state = crate::card_state::State::resolve();
+        match state.write_wedge(&datum) {
+            Ok(path) => eprintln!(
+                "libskamandros: the wedge is recorded at {}: the next open refuses this card until the owner resets the board and clears it with `skam card-clear`",
+                path.display()
+            ),
+            Err(_) => eprintln!(
+                "libskamandros: TT_ERROR_DEVICE: the wedge marker in {} could not be written; the card is still wedged and this run only reports it",
+                state.dir().display()
+            ),
+        }
+    }
+
     /// The launch's progress, the sum of every tile's [`PROGRESS`] counter.
     ///
     /// Every role bumps its tile's counter at each cb page hand-off
@@ -3905,13 +4002,15 @@ impl Device {
         // budget and the host could not tell a working sim role from a stuck
         // one by a wall clock. The sim keeps the outer bound alone.
         let sampled = !self.link.is_simulated();
-        // The baseline is taken at the *first* expiry, not at entry: a launch
-        // that answers at once must not pay for a grid-wide sample, and
-        // `await_all` waits once per started tile. So a stall is named after at
-        // most two inner bounds (the first takes the baseline, the second sees it
-        // unmoved), well inside the outer bound.
+        // Every sample is the grid-wide sum of `PROGRESS`, and the window keeps
+        // the last [`crate::card_state::SAMPLES`] of them for the wedge marker: at
+        // `STALL_SAMPLE_INTERVAL` that is eight seconds of history, the stretch
+        // before a stall. A stalled launch is named once the sum has stood still
+        // for `inner`, so the first sample costs one window, not two.
+        let mut samples: Vec<u32> = Vec::new();
         let mut progress: Option<u64> = None;
-        let mut mark = std::time::Instant::now();
+        let mut stalled = std::time::Duration::ZERO;
+        let mut sample_at = std::time::Instant::now();
         // Asked once: the loop runs per poll and must stay two reads.
         let debug = crate::runtime::debug_enabled();
         loop {
@@ -3934,32 +4033,49 @@ impl Device {
             if !self.link.is_simulated() && elapsed > POLL_BUSY_WINDOW {
                 std::thread::sleep(POLL_INTERVAL);
             }
-            if sampled && mark.elapsed() >= inner {
+            if sampled && sample_at.elapsed() >= STALL_SAMPLE_INTERVAL {
+                sample_at = std::time::Instant::now();
                 let now = self.launch_progress();
-                match progress {
-                    Some(previous) if previous == now => {
-                        let refused = ttStatus::TT_ERROR_FIRMWARE_TIMEOUT;
-                        let held = self.read32(at)?;
-                        let state = self.read32(mb.status())?;
-                        let panic = self.read32(mb.panic_code())?;
-                        self.wedged = true;
-                        eprintln!(
-                            "libskamandros: {refused}: tile ({}, {}) generation {generation} made no progress for {inner:?}: {at:#x} is static at {held:#010x}, status {state:#010x} panic {panic}, progress counter {now:#010x} unmoved (the earlier sample was {previous:#010x}); the outer bound is {limit:?}",
-                            self.tile.x(),
-                            self.tile.y()
-                        );
-                        if stall_dump_enabled() {
-                            self.dump_stall("the launch wait made no progress");
-                        }
-                        return Err(refused);
+                if samples.len() == crate::card_state::SAMPLES {
+                    samples.remove(0);
+                }
+                samples.push(now as u32);
+                if progress == Some(now) {
+                    stalled += STALL_SAMPLE_INTERVAL;
+                } else {
+                    progress = Some(now);
+                    stalled = std::time::Duration::ZERO;
+                }
+                if stalled >= inner {
+                    let refused = ttStatus::TT_ERROR_FIRMWARE_TIMEOUT;
+                    let held = self.read32(at)?;
+                    let state = self.read32(mb.status())?;
+                    let panic = self.read32(mb.panic_code())?;
+                    self.wedged = true;
+                    eprintln!(
+                        "libskamandros: {refused}: tile ({}, {}) generation {generation} made no progress for {stalled:?}: {at:#x} is static at {held:#010x}, status {state:#010x} panic {panic}, progress counter {now:#010x} unmoved (samples every {STALL_SAMPLE_INTERVAL:?}); the outer bound is {limit:?}",
+                        self.tile.x(),
+                        self.tile.y()
+                    );
+                    // The marker first, then the dump and the error: a process
+                    // killed between them still leaves the wedge on disk.
+                    self.note_stall(
+                        "await_word (ack or ring done)".into(),
+                        Some(at),
+                        Some(held),
+                        generation,
+                        vec![
+                            ("status".into(), format!("{state:#010x}")),
+                            ("panic".into(), panic.to_string()),
+                            ("progress".into(), format!("{now:#010x}")),
+                            ("outer".into(), format!("{limit:?}")),
+                        ],
+                        &samples,
+                    );
+                    if stall_dump_enabled() {
+                        self.dump_stall("the launch wait made no progress");
                     }
-                    _ => {
-                        // First expiry, or a page changed hands somewhere on the
-                        // grid since the last one: the launch is working and the
-                        // stall budget restarts.
-                        progress = Some(now);
-                        mark = std::time::Instant::now();
-                    }
+                    return Err(refused);
                 }
             }
             let expired = if self.link.is_simulated() {
@@ -4095,6 +4211,18 @@ impl Device {
                     "libskamandros: {status}: tile ({}, {}) did not acknowledge generation {generation} at {at:#x} within the outer bound {limit:?}: the word is static at {held:#010x}, status {state:#010x} panic {panic}",
                     self.tile.x(),
                     self.tile.y()
+                );
+                self.note_stall(
+                    "await_word (outer bound)".into(),
+                    Some(at),
+                    Some(held),
+                    generation,
+                    vec![
+                        ("status".into(), format!("{state:#010x}")),
+                        ("panic".into(), panic.to_string()),
+                        ("outer".into(), format!("{limit:?}")),
+                    ],
+                    &samples,
                 );
                 if stall_dump_enabled() {
                     self.dump_stall("the launch wait exhausted its outer bound");
@@ -4841,11 +4969,20 @@ impl Device {
             if expired {
                 let status = ttStatus::TT_ERROR_FIRMWARE_TIMEOUT;
                 self.wedged = true;
+                let held = self.read32(quasar_mailbox::ACK)?;
                 eprintln!(
-                    "libskamandros: {status}: tile ({}, {}) did not acknowledge generation {generation} at {:#x} within {limit:?}",
+                    "libskamandros: {status}: tile ({}, {}) did not acknowledge generation {generation} at {:#x} within {limit:?}: the word is static at {held:#010x}",
                     self.tile.x(),
                     self.tile.y(),
                     quasar_mailbox::ACK
+                );
+                self.note_stall(
+                    "quasar_await (ack)".into(),
+                    Some(quasar_mailbox::ACK),
+                    Some(held),
+                    generation,
+                    vec![("bound".into(), format!("{limit:?}"))],
+                    &[],
                 );
                 return Err(status);
             }
@@ -5515,6 +5652,119 @@ mod tests {
         assert_eq!(refused, ttStatus::TT_ERROR_DEVICE);
         drop(first);
         let _second = Device::open().expect("the claim is released with the first device");
+    }
+
+    /// A scratch card-state directory: the tests never read or write the real
+    /// `/tmp/opencode`, so a wedged developer machine does not make them pass or
+    /// fail.
+    fn card_scratch(tag: &str) -> std::path::PathBuf {
+        let dir =
+            std::env::temp_dir().join(format!("skam-device-card-{}-{tag}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("scratch dir");
+        dir
+    }
+
+    /// The card open refuses a wedge marker and a left-behind session before it
+    /// touches the chip, and refuses a run outside the wrapper.
+    ///
+    /// Every step here stops before `ChipClaim`/`Kmd::open`: the assertions keep
+    /// a marker present whenever both environment variables are set, so a bug
+    /// that reordered the checks would show up as a card access, which this test
+    /// must never do.
+    #[test]
+    fn the_card_open_refuses_markers_and_an_unwrapped_run() {
+        let _guard = qsr_lock();
+        let dir = card_scratch("refuse");
+        // SAFETY: the process-global environment is mutated under `qsr_lock`,
+        // the lock every device test takes; each variable is restored below.
+        unsafe {
+            std::env::set_var(crate::card_state::DIR_ENV, &dir);
+            std::env::set_var("TT_HARDWARE", "1");
+            std::env::set_var(crate::card_state::WRAPPER_ENV, "1");
+        }
+        let state = crate::card_state::State::resolve();
+        assert_eq!(state.dir(), dir.as_path(), "the scratch dir is used");
+        state
+            .write_wedge(&crate::card_state::WedgeDatum {
+                wait: "the test's wait".into(),
+                word: Some(0x4_152c),
+                value: Some(0),
+                generation: 903,
+                tile: (1, 2),
+                program: None,
+                detail: Vec::new(),
+                samples: vec![1, 2, 3],
+            })
+            .expect("marker");
+        assert_eq!(
+            Device::open_hardware().err(),
+            Some(ttStatus::TT_ERROR_DEVICE_WEDGED),
+            "a wedge marker refuses the card"
+        );
+
+        std::fs::remove_file(state.wedged_path()).expect("clear the marker by hand");
+        std::fs::write(state.session_path(), "pid 4242\nstarted 1795362000\n")
+            .expect("session file");
+        assert_eq!(
+            Device::open_hardware().err(),
+            Some(ttStatus::TT_ERROR_DEVICE_WEDGED),
+            "a session file left by a process that did not close refuses the card"
+        );
+        std::fs::remove_file(state.session_path()).expect("clear the session by hand");
+
+        // Nothing is left behind, so the next gate is the wrapper. `TT_HARDWARE`
+        // is still set and the wrapper variable is removed: the open must stop
+        // before the chip.
+        // SAFETY: as above.
+        unsafe { std::env::remove_var(crate::card_state::WRAPPER_ENV) };
+        assert_eq!(
+            Device::open_hardware().err(),
+            Some(ttStatus::TT_ERROR_DEVICE),
+            "a card run outside scripts/card_run.sh is refused"
+        );
+        // SAFETY: as above.
+        unsafe {
+            std::env::remove_var("TT_HARDWARE");
+            std::env::remove_var(crate::card_state::DIR_ENV);
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A simulator deadline is not a card wedge: the sim path writes no marker.
+    ///
+    /// This is the test the order asks for; the sim cannot wedge, so what it
+    /// pins is the other half — `note_stall` is gated on the link, and a sim
+    /// timeout must not poison the real card's marker.
+    #[test]
+    fn a_simulator_timeout_writes_no_card_marker() {
+        if std::env::var_os(LIB_PATH_ENV).is_none() {
+            return;
+        }
+        let _guard = qsr_lock();
+        let dir = card_scratch("sim-timeout");
+        // SAFETY: process-global, under `qsr_lock`, restored below. The device
+        // is opened after the variable is set, so `note_stall` resolves here.
+        unsafe { std::env::set_var(crate::card_state::DIR_ENV, &dir) };
+        let mut device = Device::open().expect("the simulator named by the environment");
+        // A word nothing writes: the sim's launch budget (400 000 simulated
+        // cycles) expires after ~782 polls.
+        let status = device
+            .wait_for(PROGRESS, |_| false)
+            .expect_err("no answer must time out");
+        assert_eq!(status, ttStatus::TT_ERROR_FIRMWARE_TIMEOUT);
+        assert!(
+            !dir.join(crate::card_state::WEDGED_FILE).exists(),
+            "the simulator must not write a card wedge marker"
+        );
+        assert!(
+            !dir.join(crate::card_state::SESSION_FILE).exists(),
+            "the simulator must not write a card session"
+        );
+        drop(device);
+        // SAFETY: as above.
+        unsafe { std::env::remove_var(crate::card_state::DIR_ENV) };
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     /// A module wider than the dispatcher path's scratch still sizes a block:

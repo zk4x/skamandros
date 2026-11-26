@@ -164,6 +164,47 @@ TT_METAL_SIMULATOR=$PWD/vendor/libttsim_bh.so cargo test
 A card run exports `TT_HARDWARE=1` and leaves `$TT_METAL_SIMULATOR` unset. With neither set, `ttInit` refuses
 instead of guessing which target was meant.
 
+### Running on the card: one wrapper, and a wedge that outlives its process
+
+Every card run goes through `scripts/card_run.sh`. It takes the card lock
+(`flock -w 600`), refuses a board a previous run wedged, enforces `timeout 70`
+(one test, one process), records a result line, and records a wedge itself when
+the run is killed instead of returning:
+
+```bash
+scripts/card_run.sh -- cargo test --release --test e2e one_test -- --exact
+scripts/card_run.sh --timeout 0 -- <a step-level run the owner supervises>
+scripts/card_run.sh --status              # read the state, touch nothing
+```
+
+The floor is not advisory. `Device::open_hardware` refuses unless
+`SKAM_CARD_WRAPPER=1` is set (only the wrapper sets it), so a bare
+`TT_HARDWARE=1 cargo test` cannot skip the lock, the marker check or the bound.
+
+The state lives in `$SKAM_CARD_DIR` (default `/tmp/opencode`, beside
+`card.lock`):
+
+| file | written by | removed |
+|------|-----------|---------|
+| `card.wedged` | the library on a stall (`TT_ERROR_FIRMWARE_TIMEOUT`), the wrapper on a kill | only by `skam card-clear` |
+| `card.session` | the library on open (pid + start time) | a clean close; kept after a stall |
+| `card.runner` | the wrapper | when the run leaves neither of the two above |
+| `card.results` | the wrapper | never; one line per run |
+
+`ttInit` returns `TT_ERROR_DEVICE_WEDGED` while either `card.wedged` or
+`card.session` exists, quoting the file and touching no device. A refusal is not
+a reset. After a person has reset the board, the owner confirms and the state is
+cleared by hand:
+
+```bash
+skam card-status     # what is recorded, and the last runs
+skam card-clear      # delete both markers, printing the datum each carried
+```
+
+`/tmp` is deliberate: a marker must survive the process, the shell and the
+worktree, but not the machine — a reboot is a power cycle, which is exactly the
+reset that makes the marker false.
+
 `ttsim` 1.16.0 or newer is what this tree is measured on. Unit tests are not the measure; the end-to-end suite is.
 
 ## Status

@@ -5822,3 +5822,115 @@ release `.so`, one process per run, `flock`, `timeout 70`, no wedge):**
 
 No timeout, no no-ack, no reset. The repair keeps the post-launch read at
 mover rate (~4.5 GiB/s) on both the dispatcher and the host-started path.
+
+## 115. A wedge outlives its process: marker, refusing open, owner-confirmed clear, one wrapper (2026-11-26, host + sim; card owed)
+
+**The defect** (zyx2 `NOTES.md` `56b85ee7`): two fan events tonight were wedge
+aftermaths that no lane reported. The process was gone before the owner noticed,
+the board stayed wedged, and the next lane walked into a dead device and read its
+own 60 s timeout as a body defect. §113's progress word and stall dump are
+in-process; they die with the shell. The wedge state must be on disk and must
+refuse the next open by name.
+
+**Where and why.** `$SKAM_CARD_DIR` (default `/tmp/opencode`, beside the
+`card.lock` every card run already takes):
+
+| file | written | removed |
+|------|---------|---------|
+| `card.wedged` | the library on a stall, atomically (`tmp` + `sync_all` + rename), **before** the error returns; or the wrapper when the run was killed before it could report | only `skam card-clear` |
+| `card.session` | the library on card open (`pid`, `started`, `program`) | a clean close; **sealed** (kept) when the device stalled |
+| `card.runner` | `scripts/card_run.sh` (its own pid, start, command) | when the run left neither of the two above |
+| `card.results` | the wrapper, one line per run | never |
+
+`/tmp` is chosen for its lifetime, not its convenience: a marker must survive
+the process, the shell and the worktree, and must not survive the machine — a
+reboot is a power cycle, which is exactly the reset that makes the marker false.
+`~/.config` would outlive the reset and refuse a healthy card with no way to tell
+a stale marker from a live one. Shared `/tmp/opencode` is also the lock's
+directory, so the marker and the lock have one audience and one lifecycle.
+
+**Marker content** (stable `key value` lines): `pid`, `when` (unix seconds),
+`tile`, `generation`, `wait` (the failing wait's name), `word`, `value`,
+`program` (the installed module hash), `test` (`SKAM_CARD_TEST`, set by the
+wrapper), the wait's extra words, and `samples`: the last **40** grid-wide
+`PROGRESS` sums, sampled every **200 ms** (§113's `STALL_SAMPLE_INTERVAL`), i.e.
+8 s of history before the stall. The samples are the "how fast was it going
+before it stopped" datum the process would otherwise take with it.
+
+**Open refuses, without touching the chip.** `Device::open_hardware` first calls
+`card_state::State::refuse`: a `card.wedged` or `card.session` file returns
+`TT_ERROR_DEVICE_WEDGED`, quotes the file's first lines, and no `ChipClaim` or
+`Kmd::open` happens. Exact texts:
+
+```
+TT_ERROR_DEVICE_WEDGED: refusing to open the card: /tmp/opencode/card.wedged records a wedge.
+  skamandros card wedge marker
+  version 1
+  pid ...
+  tile 1, 2
+  generation 903
+  wait await_word (ack or ring done)
+  word 0x4152c
+  value 0x00000000
+the board is wedged until a person resets it; after the owner confirms the reset, clear the marker with `skam card-clear` (never from a test, never automatically)
+```
+
+```
+TT_ERROR_DEVICE_WEDGED: refusing to open the card: a previous run did not close the device (/tmp/opencode/card.session).
+  pid 4242
+  started 1795362000
+a session file left behind is evidence of a process killed without closing the card; the owner checks the board and clears it with `skam card-clear`
+```
+
+**The floor.** `open_hardware` also refuses unless `SKAM_CARD_WRAPPER=1` is set
+(only `scripts/card_run.sh` sets it):
+`TT_ERROR_DEVICE: refusing to open the card outside the card wrapper:
+SKAM_CARD_WRAPPER is unset. Every card run goes through scripts/card_run.sh,
+which takes the card lock, refuses a wedged marker, and bounds the run; a bare
+TT_HARDWARE=1 cargo test would skip all three`. So an agent cannot bypass the
+floor with `cargo test`, and `TT_HARDWARE=1` alone reaches nothing.
+
+**The wrapper.** `scripts/card_run.sh`: `flock -w 600` on `card.lock`, refuses a
+marker/session/runner, writes `card.runner`, runs under `timeout 70` (the test
+cap; `--timeout 0` is the owner-supervised step-level run, `--timeout N` for a
+bounded one), appends `card.results`, writes `card.wedged` + a session witness
+on exit 124/137/143 (the killed case the library cannot cover), and removes
+`card.runner` only when nothing is left behind. What a lane types:
+
+```bash
+scripts/card_run.sh -- cargo test --release --test e2e one_test -- --exact
+scripts/card_run.sh --status        # read-only, touches nothing
+skam card-status                    # same, from the binary
+skam card-clear                     # owner-confirmed only, after the board is reset
+```
+
+**Clearing is the owner's.** `skam card-clear` deletes the three files and prints
+each one's datum. Nothing in the library, the wrapper or a test calls `clear`,
+and no path resets the card: the refusal touches no device, the marker is a file
+write, and a stall only aborts and reports (owner ruling 2026-11-26). Recovery is
+the owner's.
+
+**Tests.** `card_state::tests`: atomic write and read-back (no temp file left),
+open refuses on a marker and the clear removes it, a session left behind refuses
+and quotes its pid, a clean drop removes the session, a sealed session survives,
+a stale marker is quoted. `device::tests`: `the_card_open_refuses_markers_and_an_unwrapped_run`
+drives the real `open_hardware` refusal path — every assertion keeps a marker
+present whenever both environment variables are set, so a reordering bug would
+show up as a card access instead of passing; `a_simulator_timeout_writes_no_card_marker`
+runs a sim `wait_for` to `TT_ERROR_FIRMWARE_TIMEOUT` and asserts no marker and no
+session was written. **The sim gap:** a simulator deadline is not a card wedge
+(`note_stall` is gated on `!link.is_simulated()`), so the marker-on-stall path
+itself is card-exercised later; the marker's write/refuse/clear semantics are
+covered host-side, and the wrapper's kill path is exercised host-side with
+`--timeout 1 -- sleep 5` (124, marker + witness written, the next run refused,
+`skam card-clear` green, the following run runs).
+
+**Gate.** `cargo test --lib`: **208 passed, 0 failed, 3 ignored**. e2e on the
+newest sim (`vendor/libttsim_bh.so`): **118 passed, 0 failed, 45 ignored,
+2.57 s**. One e2e run in the middle of this work failed
+`tap_publish_pages320_tap0`, a transient sibling regeneration of the
+`zz_probe` sweep (6 extra tests in that tree); `PROBE_KIND=tap PROBE_PAGES=320
+cargo test --test e2e zz_probe` wedges on the sim **with and without** the §113
+progress bump (A/B, same `tile (1,2) did not acknowledge generation 1`,
+`status 0x57470001`), so it is the sibling's in-flight expand threshold probe —
+`zz_probe` is documented "not a gate" — not this change.

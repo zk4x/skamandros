@@ -3,13 +3,15 @@
 
 //! `libskamandros.so`: a Tenstorrent kernel compiler and driver for Blackhole.
 //!
-//! The only public module is `abi`, the C ABI. Everything else is private: a
-//! consumer links `libTT.so` and calls `ttCompile`, `ttLaunch` and the transfers
-//! beside them, exactly as the header describes. Nothing in this crate is a Rust
-//! library, and nothing outside it should need to be.
+//! The C ABI is `abi`, the module a consumer links and calls (`ttCompile`,
+//! `ttLaunch`, the transfers beside them). Everything else is private except
+//! [`card_state`], the card's persistent wedge state, which the `skam` binary
+//! and the card wrapper use to refuse a wedged board and to clear it only on the
+//! owner's confirmation.
 #![allow(non_snake_case)] // the C ABI's names are the caller's, not Rust's.
 
 pub mod abi;
+pub mod card_state;
 
 mod add_cbs;
 mod alloc;
