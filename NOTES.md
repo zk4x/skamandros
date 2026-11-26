@@ -5314,6 +5314,31 @@ tiny-first (64 pages before 192). zyx needs no change: `Tensor::to(Dev::C)` /
 the step's packing work calls that on the packed logits instead of the answer
 pages.
 
+**e2e gate (2026-11-26, vendor sim `vendor/libttsim_bh.so`, no card).**
+`cargo test --test e2e` in a clean worktree at `c507df7e1` **with the two
+`device.rs` hunks this change needs applied** (lane 1's file; reported, not
+committed by this change) is **116 passed, 0 failed, 44 ignored**. The parent
+`0096e3540` is the same 116/0/44, so this change adds no e2e failure.
+
+`c507df7e1` alone does not compile in a clean checkout:
+`E0624: method dram_read_interleaved is private`, because its `pub(crate)`
+visibility and the `admits_download` entry are in that uncommitted
+`device.rs` hunk. The stall-dump agent owns the file and is landing both
+hunks in its own commit; until that commit exists the e2e gate on the commit
+is blocked at compile. Report it, do not edit `device.rs` here.
+
+The shared working tree (this commit + sibling commits `023052d2c`,
+`c9040d16b` + uncommitted WIP) runs **117 passed, 1 failed, 44 ignored**. The
+failure is `zz_looped_two_page_expand_runs_on_the_simulator`, a sibling's
+uncommitted test (+121 lines in `tests/e2e.rs`): compile returns
+`188 TT_INTERNAL_BUG`, "an expand arrival on Cb(0) was waited for but its
+done count never ran...". **Proven pre-existing on the parent:** the same
+test file copied onto `0096e3540` (no other change) fails identically
+(`0 passed, 1 failed`, code 188), and the message is in `src/lower.rs` at
+both commits. The test does not exist at `c507df7e1` or `0096e3540`
+(`git grep` empty), so it is the sibling's WIP tripping an older refusal,
+not this change.
+
 ## 111. A param page written and read back in one launch is refused at compile (2026-11-26, host-only; no card)
 
 **Datum (card, owner reset, loader lane).**
@@ -5374,6 +5399,34 @@ suite compiles all its programs green. The example's gates that actually call
 therefore not run: the device-free gates in the example only build program text
 strings and never reach this check. No card use in this session; the board
 state is the owner's.
+
+**e2e gate (owner correction: the lib suite is not a gate).** On `c9040d16b`
+with this change (`023052d2c`) and the tree's uncommitted sibling work:
+`TT_METAL_SIMULATOR=/home/x/Dev/rust/skamandros/vendor/libttsim_bh.so cargo
+test --test e2e` -> **117 passed, 1 failed, 44 ignored, 36.93 s**. The one
+failure is `zz_looped_two_page_expand_runs_on_the_simulator`, and it is not
+this change's: the test is uncommitted sibling work (`git grep` finds it in
+neither `HEAD` nor `c507df7e1`), and it fails at compile, before any launch.
+Datum (tests/e2e.rs:2544):
+
+```text
+assertion `left == right` failed: compile: TT_INTERNAL_BUG
+  left: 188
+  right: 0
+libskamandros: TT_INTERNAL_BUG: an expand arrival on Cb(0) was waited for but
+its done count never ran: no Pop of the cb at the expand's own rate released
+it, and the next trip's done wait would hang
+```
+
+Pre-existing proof, not assumed: in a scratch worktree of `c9040d16b` with the
+same uncommitted sibling patch (`src/device.rs`, `src/lower.rs`,
+`src/optimize.rs`, `src/runtime.rs`, `tests/e2e.rs`), the test fails with the
+identical panic and `left: 188`; restoring only `src/compile.rs`,
+`src/status.rs` and `src/ir_tests.rs` to `c507df7e1` (this change removed) and
+re-running the same test gives the same panic and `left: 188`. The trigger is
+the uncommitted expand-arrival/lower work, not the param check, and it is left
+alone. `cargo test --lib` stays green (200 passed) but is reported only as the
+smoke check it is.
 
 ## 112. Chip power policy: one owner, busy on open, idle on drop (2026-11-26, metalium-rs adopted; host + sim green, card settle datum owed)
 
