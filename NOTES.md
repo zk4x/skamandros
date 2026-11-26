@@ -5349,6 +5349,40 @@ the one failure is the same `zz_looped_two_page_expand_runs_on_the_simulator`
 So the D2H read change is e2e-gated: 116/0/44 clean, plus the one known
 sibling red in the shared working tree.
 
+**Post-launch D2H: the executor's own B runs the list (owner ruling
+2026-11-26, host + sim green; card gate ready, not run).** The launch replaces
+the mover image on its tile, and re-booting that image after a launch is the
+swap the board has not survived, so the resident executor B now services the
+download list itself. `firmware/src/corpus.rs::service_downloads` reads
+`dm::Mover::B`'s mailbox (`OP = op::LIST`, `LEN`, `SEQ`) in `run_exec`'s idle
+loop — after the generation and ring checks, so a queued launch always wins —
+runs `READ` → `WAIT` → `HOST_WRITE` through `tt_firmware::noc` (the same entries
+the mover image runs, metalium's shape, `tt-isa/src/dm.rs::op`), and publishes
+`DONE = SEQ` after `noc::wait`. No re-image, no dedicated tile, and the
+dispatcher is logical `(0,0)` (`runtime.rs`: `tiles[0]`), which is the tile the
+host already selects. `exec_b` grows 6 256 → 11 312 B of the 38 912 B
+`dm::IMAGE_MAX`.
+
+Host side: `admits_download` no longer refuses at `launches_started`;
+`ensure_host_buffer` allocates the pinned 1 MiB buffer without booting any
+firmware (`Movers::running = false`); `run_download_list` writes `USABLE` and
+`IN_FLIGHT_CAP` for the executor before the list. zyx needs no change: a
+striped tensor of at least 256 KiB after a launch, through `Tensor::to(Dev::C)`
+or `Pool::pool_to_host`, now takes this path. No path resets the device; the
+host's `wait_for` on `DONE` is the bounded abort that names an unserviced list.
+
+Gates: skamandros `cargo test --lib` 201 passed/0 failed/3 ignored; zyx 56/0;
+`cargo test --test e2e` on the newest sim (vendor `libttsim_bh`) **117 passed,
+1 failed, 44 ignored**, the one failure the same sibling red above (the firmware
+change is exercised by every sim launch through the new idle-loop call). The
+sim serves no host DMA, so the post-launch path itself is a card gate:
+`TT_HARDWARE=1 LD_LIBRARY_PATH=target/release
+timeout 70 target/release/deps/host_read_rate-<hash> --exact
+the_card_reads_back_after_a_launch --nocapture`, tiny-first (64 pages,
+then 192, then 0.949 MiB), bit-exact against the uploaded pattern and
+re-read through the window, rate printed. Not run: the card is held by the
+Bf8 GEMM agent.
+
 ## 111. A param page written and read back in one launch is refused at compile (2026-11-26, host-only; no card)
 
 **Datum (card, owner reset, loader lane).**

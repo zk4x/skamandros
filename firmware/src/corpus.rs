@@ -235,11 +235,121 @@ pub fn run_exec(mb: Mailbox, icache_mask: u32) -> ! {
                     break;
                 }
             }
+            // Nothing is pending: a download list the host staged in the mover
+            // mailbox runs on this resident B, so a post-launch D2H needs no
+            // mover re-image (metalium's shape: a `HOST_WRITE` entry in the
+            // list the resident B runs). A queued generation above wins.
+            if dispatch {
+                service_downloads();
+            }
         }
         // SAFETY: as above.
         unsafe { l1_write32(mb.status(), status::RUNNING) };
         publish();
     }
+}
+
+/// The download list the host stages in the mover mailbox, run by the
+/// executor's B between generations.
+///
+/// A launch replaces the mover's image on its tile, and re-booting that image
+/// after a launch is the swap the board has not survived. So the resident
+/// executor B services the same list the mover image would: `READ` a page into
+/// L1, `WAIT` for the reads, `HOST_WRITE` the staged bytes to pinned host
+/// memory. The protocol words are `dm::Mover::B`'s (`\`OP\` = \`op::LIST\``,
+/// `LEN`, a fresh `SEQ`, `DONE` = that `SEQ` when the list has landed), which
+/// the host already writes for the mover, so one host path drives both.
+///
+/// Only what a download needs is accepted: a plain `READ`, `WAIT`, and
+/// `HOST_WRITE` (metalium's entry set, `tt-isa/src/dm.rs::op`). A GDDR write is
+/// NC's and is refused here as the mover's direction table refuses it.
+fn service_downloads() {
+    use tt_isa::arch::blackhole::dm::{self, Descriptor, Entry, Transform, op};
+    use tt_isa::arch::blackhole::noc::niu::{DramMove, HostMove, Niu, TxnId};
+
+    let m = dm::Mover::B;
+    let command = unsafe { l1_read32(m.at(dm::OP)) };
+    let seq = unsafe { l1_read32(m.at(dm::SEQ)) };
+    let done = unsafe { l1_read32(m.at(dm::DONE)) };
+    if command != op::LIST || seq == 0 || seq == done {
+        return;
+    }
+    let usable = unsafe { l1_read32(m.at(dm::USABLE)) };
+    let count = unsafe { l1_read32(m.at(dm::LEN)) };
+    let Some(txn) = TxnId::new(dm::TXN_B) else {
+        return;
+    };
+    let me = crate::noc::me(Niu::Noc0);
+    let mut code = 0u32;
+    if count > dm::LIST_MAX {
+        code = dm::error::LENGTH;
+    } else {
+        'entries: for index in 0..u64::from(count) {
+            let at = m.list + index * dm::ENTRY_BYTES;
+            let mut words = [0u32; 8];
+            for (k, word) in words.iter_mut().enumerate() {
+                // SAFETY: a word of the mover's list buffer, inside L1.
+                *word = unsafe { l1_read32(at + 4 * k as u64) };
+            }
+            match Entry::decode(usable, words) {
+                Ok(Entry::Move {
+                    descriptor: descriptor @ Descriptor { op: op::READ, .. },
+                    transform: Transform::None,
+                }) => {
+                    // SAFETY: `Entry::decode` checked the range is inside the
+                    // channel and the destination inside L1.
+                    let Ok(mv) = DramMove::new(descriptor.range, descriptor.l1, false, me, txn, Niu::Noc0)
+                    else {
+                        code = dm::error::ALIGNMENT;
+                        break 'entries;
+                    };
+                    for r in mv.words() {
+                        crate::noc::issue_dram_on::<false>(
+                            r.targ, r.targ_hi, r.ret, r.ret_hi, r.tag, r.ctrl, r.len, txn,
+                        );
+                    }
+                }
+                Ok(Entry::Host {
+                    write: true,
+                    host_lo,
+                    host_hi,
+                    l1,
+                    len,
+                }) => {
+                    let mv = HostMove {
+                        host_lo,
+                        host_hi,
+                        l1,
+                        len,
+                        write: true,
+                        me,
+                        txn,
+                    };
+                    for r in mv.words() {
+                        crate::noc::issue_host(r, txn);
+                    }
+                }
+                Ok(Entry::Wait) => {
+                    crate::noc::wait(txn);
+                    publish();
+                }
+                _ => {
+                    code = dm::error::OP;
+                    break 'entries;
+                }
+            }
+        }
+        if code == 0 {
+            // The list's last host write has landed before DONE is published.
+            crate::noc::wait(txn);
+        }
+    }
+    // SAFETY: the mover's mailbox words, inside L1; the host polls DONE.
+    unsafe { l1_write32(m.at(dm::ERROR), code) };
+    publish();
+    // SAFETY: as above; `DONE = SEQ` is the host's completion witness.
+    unsafe { l1_write32(m.at(dm::DONE), seq) };
+    publish();
 }
 
 /// The cores the dispatcher starts, with the [`mailbox::launch`] enable bit that

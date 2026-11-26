@@ -236,6 +236,10 @@ fn rate(bytes: usize, us: f64) -> f64 {
 
 #[test]
 fn the_card_reads_a_striped_tensor_back_at_dram_rate() {
+    if std::env::var_os("TT_METAL_SIMULATOR").is_some() {
+        println!("simulator: no host DMA; the read rate is a card gate");
+        return;
+    }
     let abi = Abi::load();
     let page = 4096usize;
     // The write side stages whole pages per channel, so its upload is a
@@ -271,18 +275,20 @@ fn the_card_reads_a_striped_tensor_back_at_dram_rate() {
     // the pre-launch measurement with it.
 }
 
-/// The state a model's answer is read in: after a launch. The download has to
-/// reboot the mover tile, which the launch replaced with its executors; this is
-/// the case `admits` used to refuse and `admits_download` admits.
+/// The state a model's answer is read in: after a launch. The executor's own B
+/// services the download list from the mover mailbox, so the mover is not
+/// re-imaged and the branch has no launch/tile dependency.
+///
+/// The simulator serves no host DMA (`Device::host_dma_buffer` is unsupported),
+/// so this returns before touching the device there; it is a card gate.
 ///
 /// Run on its own, tiny first: 64 pages is the mover minimum, then 192.
-///
-/// Ignored until the owner releases card use: `host_dma::admits_download` is
-/// gated at `launches_started`, so this would measure the window, and lifting
-/// that gate needs the post-launch boot measured green first (NOTES §110).
 #[test]
-#[ignore = "post-launch mover reboot unverified; card use held (NOTES §110)"]
 fn the_card_reads_back_after_a_launch() {
+    if std::env::var_os("TT_METAL_SIMULATOR").is_some() {
+        println!("simulator: no host DMA; the post-launch read is a card gate");
+        return;
+    }
     let abi = Abi::load();
     let page = 4096usize;
     let module = abi.compile(COPY);
@@ -292,8 +298,9 @@ fn the_card_reads_back_after_a_launch() {
     abi.launch(module, &[input, output]);
     abi.unload(module);
 
-    let mut reads: Vec<f64> = Vec::new();
-    for bytes in [64 * page, 192 * page] {
+    let logits = ((0.947 * 1024.0 * 1024.0) as usize).div_ceil(page) * page;
+    let mut reads: Vec<(usize, f64)> = Vec::new();
+    for bytes in [64 * page, 192 * page, logits] {
         let tensor = abi.alloc(bytes, page);
         let pattern: Vec<u8> = (0..bytes)
             .map(|i| ((i.wrapping_mul(37)) ^ (i >> 5)) as u8)
@@ -306,19 +313,30 @@ fn the_card_reads_back_after_a_launch() {
         let cold_us = first.elapsed().as_secs_f64() * 1.0e6;
         assert_eq!(out, pattern, "the first post-launch read is not the bytes written");
         let hot = read_us(&abi, tensor, &pattern, 10);
+        // The same tensor through the window, after the card's own copy: the
+        // two paths must carry the same bytes.
+        use_window(true);
+        let mut window = vec![0u8; bytes];
+        abi.d2h(tensor, &mut window);
+        use_window(false);
+        assert_eq!(window, out, "the window path and the post-launch DMA differ");
+        let window_us = read_us(&abi, tensor, &pattern, 5);
         println!(
-            "post-launch {:>3} pages: first {cold_us:9.2} us ({:7.1} MiB/s)  hot {hot:9.2} us ({:7.1} MiB/s)",
+            "post-launch {:>3} pages: first {cold_us:9.2} us ({:7.1} MiB/s)  hot {hot:9.2} us ({:7.1} MiB/s)  window {window_us:9.2} us ({:7.1} MiB/s)",
             bytes / page,
             rate(bytes, cold_us),
             rate(bytes, hot),
+            rate(bytes, window_us),
         );
-        reads.push(hot);
+        reads.push((bytes, hot));
     }
-    // The reboot is paid once per download; the hot rate is the DMA's.
-    assert!(
-        reads[1] < 10_000.0,
-        "a 192-page post-launch read took {:.2} us; it is not the DMA path",
-        reads[1]
-    );
+    // The answer-sized reads are the DMA's, not the window's.
+    for &(bytes, hot) in &reads[1..] {
+        assert!(
+            hot < 10_000.0,
+            "a {}-byte post-launch read took {hot:.2} us; it is not the DMA path",
+            bytes
+        );
+    }
 }
 

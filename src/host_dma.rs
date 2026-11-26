@@ -80,31 +80,21 @@ pub(crate) fn admits(device: &Device, len: usize) -> bool {
     std::env::var_os("TT_HOST_DMA").as_deref() != Some(std::ffi::OsStr::new("0"))
 }
 
-/// Whether a download of `len` bytes takes the mover path.
+/// Whether a download of `len` bytes takes the card's DMA.
 ///
-/// This keeps [`admits`]'s boot gate although a model's answer is only ready
-/// after its kernels have run. The post-launch case is NOT yet measured green:
-/// the movers and the executor are the same two cores' images, and re-booting
-/// them after a launch has not completed on this silicon. Datum (2026-11-26):
-/// the first post-launch read attempt did not return within the 70 s harness
-/// cap (killed, no status print); afterwards the owner reported
-/// `TT_ERROR_FIRMWARE_TIMEOUT` on tile (1, 2) and then a board hardware event
-/// (power spike, host reboot), both under investigation. No card run until the
-/// owner releases it, so this stays gated rather than admitting a path that
-/// would wedge a model run.
+/// Both before and after a launch, the bytes go through a mover list: before
+/// the first launch the mover image runs it, and after a launch the resident
+/// executor's own B runs the same list from the mover mailbox
+/// (`firmware/src/corpus.rs::service_downloads`). That is metalium's shape —
+/// `HOST_WRITE` in the list the resident B runs — and it is why a download no
+/// longer re-images the mover (the swap the board did not survive) or needs a
+/// dedicated tile.
 ///
-/// The read side is otherwise the write side's twin, and a pre-launch read is
-/// measured at DRAM rate (`tests/host_read_rate.rs`, NOTES §110). Lifting the
-/// gate needs the card free again and one of: a mover tile outside every launch
-/// grid (a runtime/device decision) or a download entry in the executor
-/// firmware. Only a striped tensor (§ [`Device::alloc_interleaved`]) is
-/// admitted: that is the layout a large answer has, and its pages are page-
-/// and 64-byte aligned.
+/// Only a striped tensor (§ [`Device::alloc_interleaved`]) is admitted: that
+/// is the layout a large answer has, and its pages are page- and 64-byte
+/// aligned.
 pub(crate) fn admits_download(device: &Device, len: usize) -> bool {
     if !cfg!(feature = "firmware") || len < MOVER_MIN || device.is_simulated() {
-        return false;
-    }
-    if device.launches_started() {
         return false;
     }
     std::env::var_os("TT_HOST_DMA").as_deref() != Some(std::ffi::OsStr::new("0"))
@@ -263,7 +253,13 @@ impl Device {
         let mut entries: Vec<[u32; 8]> = Vec::with_capacity(pages_per_chunk + 2);
         while done < out.len() {
             let take = chunk_bytes.min(out.len() - done);
-            self.start_movers()?;
+            // Before the first launch the mover image runs the list; after it,
+            // the resident executor's B does (no re-image).
+            if self.launches_started() {
+                self.ensure_host_buffer()?;
+            } else {
+                self.start_movers()?;
+            }
             let host_at = self.movers.as_ref().expect("started above").host.noc_address();
             entries.clear();
             let pages = take.div_ceil(page);
@@ -324,10 +320,19 @@ impl Device {
             .tile;
         let previous = self.selected_tile();
         self.select(tile);
-        let result = self.run_list(dm::Mover::B, entries);
+        let result = if self.movers.as_ref().is_some_and(|movers| !movers.running) {
+            // The executor's B services the list: it needs the enabled-channel
+            // mask for `Entry::decode` and the same in-flight cap the mover
+            // image is booted with. Neither is part of a launch's boot.
+            self.write32(dm::Mover::B.at(dm::USABLE), self.dram_mask())
+                .and_then(|()| self.write32(dm::Mover::B.at(dm::IN_FLIGHT_CAP), IN_FLIGHT))
+                .and_then(|()| self.run_list(dm::Mover::B, entries))
+        } else {
+            self.run_list(dm::Mover::B, entries)
+        };
         self.select(previous);
         result?;
-        let host = self.movers.as_ref().expect("start_movers ran").host.as_slice();
+        let host = self.movers.as_ref().expect("a host buffer is allocated").host.as_slice();
         let Some(staged) = host.get(..take) else {
             eprintln!(
                 "libskamandros: run_download_list: a {take}-byte body does not fit the {}-byte host DMA buffer",
@@ -452,6 +457,23 @@ impl Device {
             let flat = u64::from(channel) * self.dram_channel_bytes()? + offset;
             self.dram_write(flat, &bytes[body..])?;
         }
+        Ok(())
+    }
+
+    /// The pinned host buffer a download writes into, allocated on first use
+    /// without booting any firmware.
+    ///
+    /// The post-launch path needs the buffer only: the executor's B runs the
+    /// list, so `Movers::running` stays false, which is what tells
+    /// [`Self::run_download_list`] to put the executor-only mailbox words
+    /// (`USABLE`, `IN_FLIGHT_CAP`) in place before the list.
+    fn ensure_host_buffer(&mut self) -> Result<(), ttStatus> {
+        if self.movers.is_some() {
+            return Ok(());
+        }
+        let tile = self.tile_at(0, 0)?;
+        let host = self.host_dma_buffer(HOST_BYTES)?;
+        self.movers = Some(Movers { tile, host, seq: 0, running: false });
         Ok(())
     }
 
