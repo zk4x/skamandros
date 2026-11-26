@@ -4878,3 +4878,22 @@ must log the hit and come back byte-identical. One tiny gate max, queued via
 stored — and the test's own `assert_eq!(back, host)` over the 8 KiB
 DRAM→L1→DRAM round trip holds on silicon. Cold step (compile+install) is now
 warm step (hit+install) with no recompile.
+
+## Small-suite qwen flank: nibble-dequant value gate (2026-11-26, qwen gate owner)
+
+`tests/e2e.rs` is the small suite; the one qwen-used op with no small-shape
+value gate was the Q4_0 dequant chain (compile-only
+`the_eight_page_nibble_block_compiles`). New file `tests/qwen_small.rs`
+(my file, my commit — `e2e.rs` carries other agents' in-flight dirt, not
+touched): `q4_nibble_dequant_matches_the_host_at_small_shape`, 1024 lanes,
+nibbles 0..15 cycling, dyadic scales incl. negatives and zero, bit-for-bit
+host equality. Datum: the sim refuses mixed-dtype tensor inputs in one
+launch (`tensix_pacr: read_intf_sel=15`, UnimplementedFunctionality) —
+bisected on `libttsim_bh.so`: the cast-then-store shape is sim-green and
+pure-f32 sub/mul is sim-green, adding a second input param of the other
+dtype (even unused, even dead code) fires the refusal; so the test is
+card-only `#[ignore]`, no sim spelling exists. Boundary: a sim unpack of
+mixed-dtype inputs re-opens it. Card 2026-11-26, `TT_HARDWARE=1`, flock,
+fresh board state unknown but tiny-first: PASS, 1024/1024 lanes exact,
+0.06 s, no wedge. Nothing else in skamandros touched (no passes, no MirOp,
+no encodings).
