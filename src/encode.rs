@@ -640,14 +640,25 @@ fn encode_mover(
                 out.rv(rv::lw(reg::T4, reg::T5, outstanding));
                 out.rv(rv::andi(reg::T4, reg::T4, 0xFF));
                 let seen = out.len();
-                out.rv(rv::beq(reg::T4, reg::ZERO, ((top as i32) - (seen as i32)) * 4));
+                out.rv(rv::beq(
+                    reg::T4,
+                    reg::ZERO,
+                    ((top as i32) - (seen as i32)) * 4,
+                ));
                 let wait = out.len();
                 out.rv(rv::lw(reg::T4, reg::T5, outstanding));
                 out.rv(rv::andi(reg::T4, reg::T4, 0xFF));
                 let here = out.len();
-                out.rv(rv::bne(reg::T4, reg::ZERO, ((wait as i32) - (here as i32)) * 4));
+                out.rv(rv::bne(
+                    reg::T4,
+                    reg::ZERO,
+                    ((wait as i32) - (here as i32)) * 4,
+                ));
                 let done = out.len();
-                out.patch(skip, rv::jal(reg::ZERO, ((done as i32) - (skip as i32)) * 4));
+                out.patch(
+                    skip,
+                    rv::jal(reg::ZERO, ((done as i32) - (skip as i32)) * 4),
+                );
             }
             MirOp::Increment { reg } => out.rv(rv::addi(reg, reg, 1)),
             // A Quasar mover's NoC: the command buffer is written through RoCC
@@ -702,7 +713,9 @@ fn encode_mover(
             other => {
                 let _ = other;
                 let status = ttStatus::TT_ERROR_MOVER_PROGRAM;
-                eprintln!("libskamandros: {status}: the mover program has no encoding for {other:?}");
+                eprintln!(
+                    "libskamandros: {status}: the mover program has no encoding for {other:?}"
+                );
                 return Err(status);
             }
         }
@@ -1124,7 +1137,10 @@ fn encode_unpack(
                 // `TTI_STALLWAIT(p_stall::STALL_UNPACK, p_stall::TRISC_CFG)`.
                 // `cb_base` ends at the `WRCFG` and a `NOP`; without this the
                 // next `UNPACR` may read the previous base.
-                out.push(stallwait(block::UNPACKER | block::CONFIG, cond::CONFIG_BUSY)?);
+                out.push(stallwait(
+                    block::UNPACKER | block::CONFIG,
+                    cond::CONFIG_BUSY,
+                )?);
                 state.base[slot] = Some((cb, offset, extra));
             }
             MirOp::Unpacr { unit, count, flip } => {
@@ -1299,12 +1315,7 @@ fn cb_base_wait(out: &mut Stream, unit: u8) -> Result<(), ttStatus> {
 
 /// The packer's output base: the cb's write pointer plus the page's byte
 /// offset, same 16-byte conversion as the unpacker's read side.
-fn cb_base_pack(
-    out: &mut Stream,
-    cb: Cb,
-    offset: u32,
-    extra: Option<u8>,
-) -> Result<(), ttStatus> {
+fn cb_base_pack(out: &mut Stream, cb: Cb, offset: u32, extra: Option<u8>) -> Result<(), ttStatus> {
     out.push(wait_for_packer(Before::EVERYTHING).map_err(|_| ttStatus::TT_ERROR_STALLWAIT)?);
     cb_base(
         out,
@@ -1525,7 +1536,7 @@ fn lane_format(dtype: DType) -> u32 {
         DType::F32 | DType::Tf32 => tt_isa::arch::blackhole::sfpu::mod0_fmt::FP32,
         DType::I32 | DType::Bool => tt_isa::arch::blackhole::sfpu::mod0_fmt::INT32,
         DType::Bf16 => tt_isa::arch::blackhole::sfpu::mod0_fmt::BF16,
-        DType::Bfp8 => todo!("a bfp8 datum has no lane format: only the unpacker expands it"),
+        DType::Bf8 => todo!("a bf8 datum has no lane format: only the unpacker expands it"),
     }
 }
 
@@ -1534,7 +1545,7 @@ fn lane_format(dtype: DType) -> u32 {
 fn l1_format(dtype: DType) -> u32 {
     match dtype {
         DType::Bf16 => DATA_FORMAT_BF16,
-        DType::Bfp8 => DATA_FORMAT_BFP8_B,
+        DType::Bf8 => DATA_FORMAT_BFP8_B,
         _ => DATA_FORMAT_FP32,
     }
 }
@@ -1638,10 +1649,10 @@ fn unpack_config(
     ch1_z_stride: u32,
     tail: bool,
 ) -> Result<(), ttStatus> {
-    if dtype == DType::Bfp8 {
+    if dtype == DType::Bf8 {
         let status = ttStatus::TT_ERROR_DATAPATH_DTYPE;
         eprintln!(
-            "libskamandros: {status}: a bfp8 page has no unpack-to-Dst arm; it is a Src operand the Matrix Unit reads"
+            "libskamandros: {status}: a bf8 page has no unpack-to-Dst arm; it is a Src operand the Matrix Unit reads"
         );
         return Err(status);
     }
@@ -1727,7 +1738,7 @@ fn src_unpack_config(
         // Identity: `Bfp8_b` in L1 and in the out-format field. The hardware
         // expands it to `BF16`/`TF32` in `Src` itself, which is why no SFPU
         // step is needed between the unpack and the Matrix Unit.
-        DType::Bfp8 => DATA_FORMAT_BFP8_B,
+        DType::Bf8 => DATA_FORMAT_BFP8_B,
         _ => {
             let _ = dtype;
             let status = ttStatus::TT_ERROR_DATAPATH_DTYPE;
@@ -1808,7 +1819,9 @@ fn set_adc_x_unpack(unit: u8, first: u32, last: u32) -> Result<Instruction, ttSt
         _ => {
             let _ = unit;
             let status = ttStatus::TT_ERROR_SETADCXX;
-            eprintln!("libskamandros: {status}: Setadcx names unpacker {unit}, which is not 0 or 1");
+            eprintln!(
+                "libskamandros: {status}: Setadcx names unpacker {unit}, which is not 0 or 1"
+            );
             return Err(status);
         }
     };
@@ -1826,7 +1839,9 @@ fn set_adc_z_unpack(unit: u8, face: u32) -> Result<Instruction, ttStatus> {
         _ => {
             let _ = unit;
             let status = ttStatus::TT_ERROR_SETADCZW;
-            eprintln!("libskamandros: {status}: Setadczw names unpacker {unit}, which is not 0 or 1");
+            eprintln!(
+                "libskamandros: {status}: Setadczw names unpacker {unit}, which is not 0 or 1"
+            );
             return Err(status);
         }
     };
@@ -1944,7 +1959,15 @@ fn encode_math(
                     repeat_body_op(op)?;
                     encode_math_op(op, 0, out)?;
                 }
-                encode_math_op(&MirOp::Incrwc { src_a: 0, src_b: 0, dst: 2 }, 0, out)?;
+                encode_math_op(
+                    &MirOp::Incrwc {
+                        src_a: 0,
+                        src_b: 0,
+                        dst: 2,
+                    },
+                    0,
+                    out,
+                )?;
                 close_loop(out, &mut loops)?;
                 encode_math_op(
                     &MirOp::Setrwc {
@@ -2702,9 +2725,7 @@ fn encode_pack(
             MirOp::PackRows { rows, last } => {
                 if rows == 0 {
                     let status = ttStatus::TT_ERROR_PACK_ZERO_ROWS;
-                    eprintln!(
-                        "libskamandros: {status}: PackRows names 0 rows (last = {last})"
-                    );
+                    eprintln!("libskamandros: {status}: PackRows names 0 rows (last = {last})");
                     return Err(status);
                 }
                 pack_rows(out, rows, last)?;
@@ -2712,7 +2733,9 @@ fn encode_pack(
             other => {
                 let _ = other;
                 let status = ttStatus::TT_ERROR_PACK_OP;
-                eprintln!("libskamandros: {status}: the packer program has no encoding for {other:?}");
+                eprintln!(
+                    "libskamandros: {status}: the packer program has no encoding for {other:?}"
+                );
                 return Err(status);
             }
         }
@@ -2750,9 +2773,9 @@ fn pack_config(
     dst_is_16_bit: bool,
     mask: PackMask,
 ) -> Result<(), ttStatus> {
-    if dtype == DType::Bfp8 {
+    if dtype == DType::Bf8 {
         let status = ttStatus::TT_ERROR_DATAPATH_DTYPE;
-        eprintln!("libskamandros: {status}: the packer writes no bfp8 page");
+        eprintln!("libskamandros: {status}: the packer writes no bf8 page");
         return Err(status);
     }
     // `Out_data_format` is the L1 datum's own format; `In_data_format` is the
@@ -3503,7 +3526,12 @@ fn encode_unpack_quasar(
                     state.reg0[u] = Some(word);
                 }
             }
-            MirOp::SetUnpackBase { cb, unit, offset, extra } => {
+            MirOp::SetUnpackBase {
+                cb,
+                unit,
+                offset,
+                extra,
+            } => {
                 if unit > 1 {
                     return Err(quasar_shape("an unpacker other than 0 or 1"));
                 }
@@ -3722,7 +3750,11 @@ fn encode_math_quasar(m: &MachineKernel, ops: &[MirOp], out: &mut Stream) -> Res
                     quasar_math_op(op, 0, &mut section, out)?;
                 }
                 quasar_math_op(
-                    &MirOp::Incrwc { src_a: 0, src_b: 0, dst: 2 },
+                    &MirOp::Incrwc {
+                        src_a: 0,
+                        src_b: 0,
+                        dst: 2,
+                    },
                     0,
                     &mut section,
                     out,
@@ -4740,7 +4772,10 @@ mod tests {
                 at: 0,
                 dtype: DType::F32,
             },
-            MirOp::SfpMov { a: lane, d: LReg(1) },
+            MirOp::SfpMov {
+                a: lane,
+                d: LReg(1),
+            },
             MirOp::Sfpstore {
                 lreg: LReg(1),
                 reg: Dst(1),
@@ -4761,7 +4796,10 @@ mod tests {
                 at: 2 * k,
                 dtype: DType::F32,
             });
-            unrolled.push(MirOp::SfpMov { a: lane, d: LReg(1) });
+            unrolled.push(MirOp::SfpMov {
+                a: lane,
+                d: LReg(1),
+            });
             unrolled.push(MirOp::Sfpstore {
                 lreg: LReg(1),
                 reg: Dst(1),
@@ -4904,10 +4942,9 @@ mod tests {
     /// format, `cpack_common.h:586`).
     #[test]
     fn a_pack_names_its_early_conversion() {
-        for (dst_is_16_bit, dst, read_32b) in [
-            (false, DATA_FORMAT_FP32, 1),
-            (true, DATA_FORMAT_BF16, 0),
-        ] {
+        for (dst_is_16_bit, dst, read_32b) in
+            [(false, DATA_FORMAT_FP32, 1), (true, DATA_FORMAT_BF16, 0)]
+        {
             let mut words = ConfigWords::new();
             pack_config(&mut words, DType::Bf16, dst_is_16_bit, PackMask::None).unwrap();
             let read = |field: tt_isa::cfg::ConfigField| {
@@ -4950,10 +4987,7 @@ mod tests {
                     .expect("pack_config writes every field it names");
                 field.extract(*word)
             };
-            assert_eq!(
-                read(pack0::TILE_ROW_SET_MAPPING_1_row_set_mapping_0),
-                1
-            );
+            assert_eq!(read(pack0::TILE_ROW_SET_MAPPING_1_row_set_mapping_0), 1);
             assert_eq!(
                 read(pack0::TILE_ROW_SET_MAPPING_1_row_set_mapping_1),
                 0,

@@ -97,7 +97,7 @@ pub enum DType {
     /// it to `BF16` (16-bit `Dst`) or `TF32` (32-bit `Dst`) as it writes the
     /// `Src` register, so like `tf32` it is never a lane value, and only a
     /// whole tile has the exponent block its layout needs.
-    Bfp8,
+    Bf8,
     /// A 32-bit `Src` operand: the page holds `f32` bits and the unpacker
     /// truncates them to ten mantissa bits as it writes the `Src` register
     /// (`Tf32`, tt-metal's `DataFormat::Tf32`). It has no `Dst` mode and no L1
@@ -117,7 +117,7 @@ impl DType {
             // datum: a 32x32 tile is 1024 bytes of mantissas plus 64 bytes of
             // exponents (`Bfp8_b`, `tt_metal/impl/data_format/tile.cpp`'s
             // `tile_hw + aligned_exp_size`).
-            DType::Bfp8 => 1,
+            DType::Bf8 => 1,
         }
     }
 
@@ -130,20 +130,20 @@ impl DType {
     /// `tile_size`: `(256 * 4) + (16 * 4)`).
     pub const fn tile_bytes(self) -> u32 {
         match self {
-            DType::Bfp8 => 1024 + 64,
+            DType::Bf8 => 1024 + 64,
             _ => 1024 * self.bytes(),
         }
     }
 
     pub const fn is_float(self) -> bool {
-        matches!(self, DType::F32 | DType::Tf32 | DType::Bf16 | DType::Bfp8)
+        matches!(self, DType::F32 | DType::Tf32 | DType::Bf16 | DType::Bf8)
     }
 
     pub fn name(self) -> &'static str {
         match self {
             DType::F32 => "f32",
             DType::Bf16 => "bf16",
-            DType::Bfp8 => "bfp8",
+            DType::Bf8 => "bf8",
             DType::Tf32 => "tf32",
             DType::I32 => "i32",
             DType::Bool => "bool",
@@ -837,9 +837,9 @@ impl Op {
                     f[2],
                     f[3],
                 ]
-                    .get(idx)
-                    .copied()
-                    .flatten()
+                .get(idx)
+                .copied()
+                .flatten()
             }
             Op::Roll { src, span, by } => {
                 let s = span_operands(span);
@@ -857,11 +857,7 @@ impl Op {
                 // The seeded accumulator is an operand too: the load writes it,
                 // so a pass that asks what a value's users are must see this
                 // one.
-                if idx == 2 {
-                    into
-                } else {
-                    None
-                }
+                if idx == 2 { into } else { None }
             }),
             Op::Store {
                 src,
@@ -1138,10 +1134,8 @@ pub(crate) fn broadcast_pair(k: &Kernel, op: &Op) -> Option<(OpId, OpId)> {
         return None;
     }
     let (x, y) = (k.info(a), k.info(b));
-    if !matches!(
-        x.dtype,
-        DType::F32 | DType::Bf16 | DType::Tf32
-    ) || !matches!(y.dtype, DType::F32 | DType::Bf16 | DType::Tf32)
+    if !matches!(x.dtype, DType::F32 | DType::Bf16 | DType::Tf32)
+        || !matches!(y.dtype, DType::F32 | DType::Bf16 | DType::Tf32)
     {
         return None;
     }
@@ -1254,11 +1248,11 @@ pub fn unit_of(shape: [Dim; 2], dtype: DType) -> Result<(RegShape, u32, u32), tt
     let units = (a * b) / datums;
     // A `Bfp8_b` tile is not four mantissa bytes per datum: its page carries a
     // separate shared-exponent block. Only a page's worth of whole tiles has
-    // that layout, so a row, column or scalar of `bfp8` is refused here.
+    // that layout, so a row, column or scalar of `bf8` is refused here.
     let bytes = match (dtype, reg) {
-        (DType::Bfp8, RegShape::Tile | RegShape::Block { .. }) => units * dtype.tile_bytes(),
-        (DType::Bfp8, _) => {
-            eprintln!("libskamandros: buffer unit shape {a},{b} of bfp8 is not a tile page");
+        (DType::Bf8, RegShape::Tile | RegShape::Block { .. }) => units * dtype.tile_bytes(),
+        (DType::Bf8, _) => {
+            eprintln!("libskamandros: buffer unit shape {a},{b} of bf8 is not a tile page");
             return Err(ttStatus::TT_ERROR_BUFFER_SHAPE);
         }
         _ => a * b * dtype.bytes(),
@@ -1268,14 +1262,14 @@ pub fn unit_of(shape: [Dim; 2], dtype: DType) -> Result<(RegShape, u32, u32), tt
 
 /// Bytes of one page of `dtype` with the page shape `page`.
 ///
-/// A `bfp8` page is a whole 32x32 tile: `unit_of` has already refused every
+/// A `bf8` page is a whole 32x32 tile: `unit_of` has already refused every
 /// other shape, so the page's own exponent block is the only layout.
 pub fn page_bytes(dtype: DType, page: [Dim; 2]) -> u32 {
-    if dtype == DType::Bfp8 {
+    if dtype == DType::Bf8 {
         debug_assert_eq!(
             page,
             [32, 32],
-            "a bfp8 page is one 32x32 tile; the verifier refuses any other shape"
+            "a bf8 page is one 32x32 tile; the verifier refuses any other shape"
         );
         dtype.tile_bytes()
     } else {
@@ -1298,7 +1292,10 @@ fn cb_pages(shape: [Dim; 2], dtype: DType) -> Result<([Dim; 2], Dim), ttStatus> 
         // A buffer is a list of tile pages, however its block is shaped: a
         // shape of `m x n` tiles is `m * n` pages.
         RegShape::Block { m, n } => {
-            return Ok(([32, 32], m.checked_mul(n).ok_or(ttStatus::TT_ERROR_ZERO_DIMENSION)?));
+            return Ok((
+                [32, 32],
+                m.checked_mul(n).ok_or(ttStatus::TT_ERROR_ZERO_DIMENSION)?,
+            ));
         }
     };
     if units == 0 {
@@ -1416,9 +1413,7 @@ impl Kernel {
                 }
                 Unary { a, .. } => (ValueKind::Register, of(a).dtype, of(a).shape),
                 Transpose { src } => (ValueKind::Register, of(src).dtype, of(src).shape),
-                AccBinary { acc, .. } => {
-                    (ValueKind::Acc, of(acc).dtype, of(acc).shape)
-                }
+                AccBinary { acc, .. } => (ValueKind::Acc, of(acc).dtype, of(acc).shape),
                 Binary { op, a, b } => {
                     let ia = of(a);
                     let ib = of(b);
@@ -1560,7 +1555,8 @@ impl Kernel {
                     return Err(ttStatus::TT_ERROR_VALUE_UNDEFINED);
                 }
                 if !visible.get(slot).copied().unwrap_or(false)
-                    || depth.get(slot).copied().unwrap_or(0) > u8::try_from(loops.len()).unwrap_or(0)
+                    || depth.get(slot).copied().unwrap_or(0)
+                        > u8::try_from(loops.len()).unwrap_or(0)
                 {
                     eprintln!("libskamandros: value {v} at op {at} is out of scope");
                     return Err(ttStatus::TT_ERROR_VALUE_OUT_OF_SCOPE);
@@ -1689,15 +1685,18 @@ impl Kernel {
                         return Err(ttStatus::TT_ERROR_COPY_CAST);
                     }
                     let unit = access_shape(shape)?;
-                    if !matches!(unit, RegShape::Row | RegShape::RowRun { .. } | RegShape::Tile) {
+                    if !matches!(
+                        unit,
+                        RegShape::Row | RegShape::RowRun { .. } | RegShape::Tile
+                    ) {
                         eprintln!("libskamandros: copy {id} unit {unit:?}");
                         return Err(ttStatus::TT_ERROR_COPY_UNIT);
                     }
-                    // A bfp8 page is a whole tile with its own exponent block:
+                    // A bf8 page is a whole tile with its own exponent block:
                     // a row of it is not a slice of the page, so only a tile
                     // moves.
-                    if self.dtype(buffer) == DType::Bfp8 && unit != RegShape::Tile {
-                        eprintln!("libskamandros: copy {id} bfp8 unit {unit:?} is not a tile");
+                    if self.dtype(buffer) == DType::Bf8 && unit != RegShape::Tile {
+                        eprintln!("libskamandros: copy {id} bf8 unit {unit:?} is not a tile");
                         return Err(ttStatus::TT_ERROR_COPY_UNIT);
                     }
                     let lanes = self.expect_offset(param_offset, at)?;
@@ -1729,7 +1728,9 @@ impl Kernel {
                             && moved <= held
                     };
                     if !fits {
-                        eprintln!("libskamandros: copy {id} {moved}/{held} {unit:?}/{unit_shape:?}");
+                        eprintln!(
+                            "libskamandros: copy {id} {moved}/{held} {unit:?}/{unit_shape:?}"
+                        );
                         return Err(ttStatus::TT_ERROR_COPY_LANES);
                     }
                     let _ = len;
@@ -1742,15 +1743,16 @@ impl Kernel {
                     into,
                 } => {
                     let b = self.info(buffer);
-                    // A bfp8 page is read by the Matrix Unit's unpacker only:
+                    // A bf8 page is read by the Matrix Unit's unpacker only:
                     // it has no `Dst` form, so a load that seeds an
                     // accumulator or lands in `Dst` is refused.
-                    if b.dtype == DType::Bfp8 {
+                    if b.dtype == DType::Bf8 {
                         let unit = access_shape(shape)?;
-                        if into.is_some() || !matches!(unit, RegShape::Tile | RegShape::Block { .. })
+                        if into.is_some()
+                            || !matches!(unit, RegShape::Tile | RegShape::Block { .. })
                         {
                             eprintln!(
-                                "libskamandros: load {id} of bfp8 {buffer} unit {unit:?} is not a whole-tile Src load"
+                                "libskamandros: load {id} of bf8 {buffer} unit {unit:?} is not a whole-tile Src load"
                             );
                             return Err(ttStatus::TT_ERROR_DATAPATH_DTYPE);
                         }
@@ -1792,11 +1794,15 @@ impl Kernel {
                             _ => 1,
                         };
                         if unit_shape != RegShape::Tile && pages > 1 {
-                            eprintln!("libskamandros: load {id} {pages} pages, cb {buffer} not tile");
+                            eprintln!(
+                                "libskamandros: load {id} {pages} pages, cb {buffer} not tile"
+                            );
                             return Err(ttStatus::TT_ERROR_ACCESS_SHAPE);
                         }
                         if pages > len {
-                            eprintln!("libskamandros: load {id} {pages} pages, cb {buffer} holds {len}");
+                            eprintln!(
+                                "libskamandros: load {id} {pages} pages, cb {buffer} holds {len}"
+                            );
                             let _ = datums;
                             return Err(ttStatus::TT_ERROR_ACCESS_SHAPE);
                         }
@@ -1817,11 +1823,11 @@ impl Kernel {
                         eprintln!("libskamandros: store {id} writes tf32 value {src}");
                         return Err(ttStatus::TT_ERROR_DATAPATH_DTYPE);
                     }
-                    // The packer writes `f32`/`bf16`/`i32`; a bfp8 page's
+                    // The packer writes `f32`/`bf16`/`i32`; a bf8 page's
                     // exponent block is the host's to build, so a store of one
                     // (or into one) is never a datapath write.
-                    if v.dtype == DType::Bfp8 || b.dtype == DType::Bfp8 {
-                        eprintln!("libskamandros: store {id} writes bfp8 {src} -> {buffer}");
+                    if v.dtype == DType::Bf8 || b.dtype == DType::Bf8 {
+                        eprintln!("libskamandros: store {id} writes bf8 {src} -> {buffer}");
                         return Err(ttStatus::TT_ERROR_DATAPATH_DTYPE);
                     }
                     let unit = access_shape(shape)?;
@@ -1904,7 +1910,9 @@ impl Kernel {
                         return Err(ttStatus::TT_ERROR_ACCESS_SHAPE);
                     }
                     if pages > len {
-                        eprintln!("libskamandros: store {id} {pages} pages, cb {buffer} holds {len}");
+                        eprintln!(
+                            "libskamandros: store {id} {pages} pages, cb {buffer} holds {len}"
+                        );
                         let _ = datums;
                         return Err(ttStatus::TT_ERROR_ACCESS_SHAPE);
                     }
@@ -1912,10 +1920,7 @@ impl Kernel {
                     // packs as one tile whatever its fold; a block names its
                     // `m x n` pages.
                     let narrow_acc = v.kind == ValueKind::Acc
-                        && matches!(
-                            v.shape,
-                            RegShape::Row | RegShape::Column | RegShape::Scalar
-                        )
+                        && matches!(v.shape, RegShape::Row | RegShape::Column | RegShape::Scalar)
                         && unit == RegShape::Tile;
                     if v.shape != unit && !narrow_acc {
                         eprintln!("libskamandros: store {id} {src} -> {buffer} {unit:?}");
@@ -1967,16 +1972,16 @@ impl Kernel {
                         eprintln!("libskamandros: cast {id} {:?} -> {dtype:?}", s.dtype);
                         return Err(ttStatus::TT_ERROR_DATAPATH_DTYPE);
                     }
-                    // bfp8 is an L1 page layout the unpacker expands; there is
+                    // bf8 is an L1 page layout the unpacker expands; there is
                     // no SFPU conversion into or out of it.
-                    if s.dtype == DType::Bfp8 || dtype == DType::Bfp8 {
+                    if s.dtype == DType::Bf8 || dtype == DType::Bf8 {
                         eprintln!("libskamandros: cast {id} {:?} -> {dtype:?}", s.dtype);
                         return Err(ttStatus::TT_ERROR_DATAPATH_DTYPE);
                     }
                 }
                 Op::Bitcast { src, dtype } => {
-                    if self.info(src).dtype == DType::Bfp8 || dtype == DType::Bfp8 {
-                        eprintln!("libskamandros: bitcast {id} of bfp8");
+                    if self.info(src).dtype == DType::Bf8 || dtype == DType::Bf8 {
+                        eprintln!("libskamandros: bitcast {id} of bf8");
                         return Err(ttStatus::TT_ERROR_DATAPATH_DTYPE);
                     }
                     if self.dtype(src).bytes() != dtype.bytes() {
@@ -1994,8 +1999,8 @@ impl Kernel {
                         eprintln!("libskamandros: transpose {id} operand {src} is tf32");
                         return Err(ttStatus::TT_ERROR_DATAPATH_DTYPE);
                     }
-                    if s.dtype == DType::Bfp8 {
-                        eprintln!("libskamandros: transpose {id} operand {src} is bfp8");
+                    if s.dtype == DType::Bf8 {
+                        eprintln!("libskamandros: transpose {id} operand {src} is bf8");
                         return Err(ttStatus::TT_ERROR_DATAPATH_DTYPE);
                     }
                 }
@@ -2008,8 +2013,8 @@ impl Kernel {
                         eprintln!("libskamandros: unary at op {id} operand {a} is tf32");
                         return Err(ttStatus::TT_ERROR_DATAPATH_DTYPE);
                     }
-                    if self.info(a).dtype == DType::Bfp8 {
-                        eprintln!("libskamandros: unary at op {id} operand {a} is bfp8");
+                    if self.info(a).dtype == DType::Bf8 {
+                        eprintln!("libskamandros: unary at op {id} operand {a} is bf8");
                         return Err(ttStatus::TT_ERROR_DATAPATH_DTYPE);
                     }
                 }
@@ -2059,7 +2064,10 @@ impl Kernel {
                         return Err(ttStatus::TT_ERROR_DATAPATH_DTYPE);
                     }
                     if op.is_logical() && (ia.dtype != DType::Bool || ib.dtype != DType::Bool) {
-                        eprintln!("libskamandros: logical {op:?} dtypes {:?}/{:?}", ia.dtype, ib.dtype);
+                        eprintln!(
+                            "libskamandros: logical {op:?} dtypes {:?}/{:?}",
+                            ia.dtype, ib.dtype
+                        );
                         return Err(ttStatus::TT_ERROR_BINARY_LOGICAL_NOT_BOOL);
                     }
                     // An FPU broadcast reads both operands through `Src`, whose
@@ -2069,15 +2077,19 @@ impl Kernel {
                     let as_binary = Op::Binary { op, a, b };
                     let broadcast = broadcast_pair(self, &as_binary).is_some();
                     if broadcast {
-                        if !matches!(ia.dtype, DType::Tf32 | DType::Bf16)
-                            || ia.dtype != ib.dtype
-                        {
-                            eprintln!("libskamandros: broadcast dtypes {:?}/{:?}", ia.dtype, ib.dtype);
+                        if !matches!(ia.dtype, DType::Tf32 | DType::Bf16) || ia.dtype != ib.dtype {
+                            eprintln!(
+                                "libskamandros: broadcast dtypes {:?}/{:?}",
+                                ia.dtype, ib.dtype
+                            );
                             return Err(ttStatus::TT_ERROR_DATAPATH_DTYPE);
                         }
                     }
                     if ia.dtype != ib.dtype {
-                        eprintln!("libskamandros: binary {op:?} dtypes {:?}/{:?}", ia.dtype, ib.dtype);
+                        eprintln!(
+                            "libskamandros: binary {op:?} dtypes {:?}/{:?}",
+                            ia.dtype, ib.dtype
+                        );
                         return Err(ttStatus::TT_ERROR_NO_IMPLICIT_CAST);
                     }
                     // The lane path has no `tf32` datum: `Dst` is `f32` or a
@@ -2086,8 +2098,8 @@ impl Kernel {
                         eprintln!("libskamandros: binary {op:?} at {id} reads tf32 {a}/{b}");
                         return Err(ttStatus::TT_ERROR_DATAPATH_DTYPE);
                     }
-                    if ia.dtype == DType::Bfp8 {
-                        eprintln!("libskamandros: binary {op:?} at {id} reads bfp8 {a}/{b}");
+                    if ia.dtype == DType::Bf8 {
+                        eprintln!("libskamandros: binary {op:?} at {id} reads bf8 {a}/{b}");
                         return Err(ttStatus::TT_ERROR_DATAPATH_DTYPE);
                     }
                 }
@@ -2101,25 +2113,27 @@ impl Kernel {
                         return Err(ttStatus::TT_ERROR_CONDITION_NOT_BOOL);
                     }
                     if self.dtype(if_true) != self.dtype(if_false) {
-                        eprintln!("libskamandros: sel {id} arms {if_true}/{if_false} dtypes differ");
+                        eprintln!(
+                            "libskamandros: sel {id} arms {if_true}/{if_false} dtypes differ"
+                        );
                         return Err(ttStatus::TT_ERROR_SELECT_CAST);
                     }
                     if self.info(if_true).shape != self.info(if_false).shape {
-                        eprintln!("libskamandros: sel {id} arms {if_true}/{if_false} shapes differ");
+                        eprintln!(
+                            "libskamandros: sel {id} arms {if_true}/{if_false} shapes differ"
+                        );
                         return Err(ttStatus::TT_ERROR_SELECT_BROADCAST);
                     }
                     if self.dtype(if_true) == DType::Tf32 {
                         eprintln!("libskamandros: sel at op {id} arms are tf32");
                         return Err(ttStatus::TT_ERROR_DATAPATH_DTYPE);
                     }
-                    if self.dtype(if_true) == DType::Bfp8 {
-                        eprintln!("libskamandros: sel at op {id} arms are bfp8");
+                    if self.dtype(if_true) == DType::Bf8 {
+                        eprintln!("libskamandros: sel at op {id} arms are bf8");
                         return Err(ttStatus::TT_ERROR_DATAPATH_DTYPE);
                     }
                 }
-                Op::Matmul {
-                    acc, a, b, ..
-                } => {
+                Op::Matmul { acc, a, b, .. } => {
                     let (acc_shape, a_shape, b_shape) =
                         (self.info(acc).shape, self.info(a).shape, self.info(b).shape);
                     if self.info(acc).kind != ValueKind::Acc
@@ -2131,7 +2145,9 @@ impl Kernel {
                     if !matches!(a_shape, RegShape::Tile | RegShape::Block { .. })
                         || !matches!(b_shape, RegShape::Tile | RegShape::Block { .. })
                     {
-                        eprintln!("libskamandros: matmul {id} shapes {a_shape:?} {b_shape:?} not tiles");
+                        eprintln!(
+                            "libskamandros: matmul {id} shapes {a_shape:?} {b_shape:?} not tiles"
+                        );
                         return Err(ttStatus::TT_ERROR_MATMUL_OPERAND);
                     }
                     // The shapes are the product's: `acc` is `m x n`, `a` is
@@ -2145,20 +2161,19 @@ impl Kernel {
                         return Err(ttStatus::TT_ERROR_MATMUL_OPERAND);
                     }
                     // Each operand is a `Src` register format: `Tf32` for a
-                    // 32-bit page, `Bf16`, or `Bfp8`, which the unpacker
+                    // 32-bit page, `Bf16`, or `Bf8`, which the unpacker
                     // expands to `BF16` or `TF32` on the way in. The two sides
-                    // may differ (a bfp8 weight against a bf16 activation), so
+                    // may differ (a bf8 weight against a bf16 activation), so
                     // the unpacker config is per operand. The accumulator is
                     // `f32` or `bf16`; a `Tf32` operand needs the 32-bit bank
                     // because the unpacker only produces TF32 there.
                     let da = self.info(a).dtype;
                     let db = self.info(b).dtype;
                     let dacc = self.info(acc).dtype;
-                    if !matches!(da, DType::Tf32 | DType::Bf16 | DType::Bfp8)
-                        || !matches!(db, DType::Tf32 | DType::Bf16 | DType::Bfp8)
+                    if !matches!(da, DType::Tf32 | DType::Bf16 | DType::Bf8)
+                        || !matches!(db, DType::Tf32 | DType::Bf16 | DType::Bf8)
                         || !matches!(dacc, DType::F32 | DType::Bf16)
-                        || ((da == DType::Tf32 || db == DType::Tf32)
-                            && dacc == DType::Bf16)
+                        || ((da == DType::Tf32 || db == DType::Tf32) && dacc == DType::Bf16)
                     {
                         eprintln!("libskamandros: matmul {id} dtypes {da:?}/{db:?}/{dacc:?}");
                         return Err(ttStatus::TT_ERROR_MATMUL_DTYPE);
@@ -2198,7 +2213,7 @@ impl Kernel {
                     if !matches!(from.x, Extent::Whole | Extent::At(_))
                         || !matches!(from.y, Extent::Whole | Extent::At(_))
                     {
-                            eprintln!("libskamandros: expand {id} pick {:?}/{:?}", from.x, from.y);
+                        eprintln!("libskamandros: expand {id} pick {:?}/{:?}", from.x, from.y);
                         return Err(ttStatus::TT_ERROR_EXPAND_PICK);
                     }
                     // At least one axis must carry the fan-out: a pick that is
@@ -2210,7 +2225,10 @@ impl Kernel {
                         matches!(pick, Extent::At(_)) && !extent.is_one()
                     };
                     if !fans(from.x, span.x) && !fans(from.y, span.y) {
-                        eprintln!("libskamandros: expand {id} {:?}/{:?} fans nothing", from.x, from.y);
+                        eprintln!(
+                            "libskamandros: expand {id} {:?}/{:?} fans nothing",
+                            from.x, from.y
+                        );
                         return Err(ttStatus::TT_ERROR_EXPAND_PICK);
                     }
                     // A pinned axis names one cell, so the pick and the span
@@ -2292,7 +2310,10 @@ impl Kernel {
             return Err(ttStatus::TT_ERROR_GRID);
         }
         if !loops.is_empty() {
-            eprintln!("libskamandros: the program ends inside {} open loop(s)", loops.len());
+            eprintln!(
+                "libskamandros: the program ends inside {} open loop(s)",
+                loops.len()
+            );
             return Err(ttStatus::TT_ERROR_ENDLOOP_WITHOUT_LOOP);
         }
         Ok(())
@@ -2303,7 +2324,10 @@ impl Kernel {
     fn expect_offset(&self, value: OpId, at: usize) -> Result<u32, ttStatus> {
         let info = self.info(value);
         if info.dtype != INDEX {
-            eprintln!("libskamandros: offset {value} at {at} dtype {:?}", info.dtype);
+            eprintln!(
+                "libskamandros: offset {value} at {at} dtype {:?}",
+                info.dtype
+            );
             return Err(ttStatus::TT_ERROR_OFFSET_NOT_INDEX);
         }
         Ok(match info.shape {
@@ -2312,7 +2336,10 @@ impl Kernel {
             RegShape::Tile => 1024,
             // An index is one page or one lane, never a run or a whole block.
             RegShape::RowRun { .. } | RegShape::Block { .. } => {
-                eprintln!("libskamandros: offset {value} run or block shape {:?}", info.shape);
+                eprintln!(
+                    "libskamandros: offset {value} run or block shape {:?}",
+                    info.shape
+                );
                 return Err(ttStatus::TT_ERROR_OFFSET_NOT_INDEX);
             }
         })
@@ -2323,7 +2350,10 @@ impl Kernel {
         let _ = at;
         let info = self.info(value);
         if info.dtype != INDEX || info.shape != RegShape::Scalar {
-            eprintln!("libskamandros: term {value} at {at}: {:?} {:?}", info.dtype, info.shape);
+            eprintln!(
+                "libskamandros: term {value} at {at}: {:?} {:?}",
+                info.dtype, info.shape
+            );
             return Err(ttStatus::TT_ERROR_DIMENSION_NOT_INDEX);
         }
         Ok(())
@@ -2353,7 +2383,10 @@ impl Kernel {
         if !matches!(x.dtype, DType::Tf32 | DType::Bf16)
             || (x.dtype != a.dtype && a.dtype != DType::F32)
         {
-            eprintln!("libskamandros: reduce {at} dtypes {:?}/{:?}", x.dtype, a.dtype);
+            eprintln!(
+                "libskamandros: reduce {at} dtypes {:?}/{:?}",
+                x.dtype, a.dtype
+            );
             return Err(ttStatus::TT_ERROR_REDUCE_DTYPE);
         }
         Ok(())
@@ -2424,7 +2457,10 @@ fn acc_reg_shape_checked(shape: [Dim; 2], at: usize, dtype: DType) -> Result<Reg
     }
     let slots = if dtype == DType::F32 { 8 } else { 16 };
     if acc_tiles(shape) > slots {
-        eprintln!("libskamandros: acc {at} {} tiles > {slots}", acc_tiles(shape));
+        eprintln!(
+            "libskamandros: acc {at} {} tiles > {slots}",
+            acc_tiles(shape)
+        );
         return Err(ttStatus::TT_ERROR_DST_SLOTS_EXHAUSTED);
     }
     Ok(reg)
@@ -2487,7 +2523,7 @@ impl Parser {
 
     /// Parse every line, in order.
     fn run(&mut self, text: &str) -> Result<Kernel, ttStatus> {
-            for line in text.lines() {
+        for line in text.lines() {
             // `#` starts a comment wherever it appears and runs to the end of
             // the line, so a statement can be annotated after it. Cutting it
             // off here, before the line is tokenised, keeps the rule out of
@@ -2644,8 +2680,8 @@ impl Parser {
                         // packed to L1.
                         let into = match self.symbols.get(&name).copied() {
                             Some(existing)
-                            if matches!(self.ops[usize::from(existing)], Op::Acc { .. }) =>
-                        {
+                                if matches!(self.ops[usize::from(existing)], Op::Acc { .. }) =>
+                            {
                                 Some(existing)
                             }
                             Some(_) => {
@@ -2948,7 +2984,9 @@ impl Parser {
                 if scalar {
                     if mutable {
                         let status = ttStatus::TT_ERROR_PARSE;
-                        eprintln!("libskamandros: {status}: a param_mut names a DRAM tensor, and its shape is not `0`");
+                        eprintln!(
+                            "libskamandros: {status}: a param_mut names a DRAM tensor, and its shape is not `0`"
+                        );
                         return Err(status);
                     }
                     t.number()?;
@@ -3081,11 +3119,10 @@ impl Parser {
                     // bound to an accumulator is the in-place op with no
                     // result (tt-metal's `binary_max_tile(reg, prev, reg)`),
                     // exactly like the reduce's `max %acc %x %s`.
-                    let dest_acc = self
-                        .symbols
-                        .get(&name)
-                        .copied()
-                        .filter(|v| matches!(self.ops.get(usize::from(*v)), Some(Op::Acc { .. })));
+                    let dest_acc =
+                        self.symbols.get(&name).copied().filter(|v| {
+                            matches!(self.ops.get(usize::from(*v)), Some(Op::Acc { .. }))
+                        });
                     let a = t.value(&self.symbols)?;
                     let b = t.value(&self.symbols)?;
                     t.end()?;
@@ -3327,12 +3364,9 @@ impl Printer<'_, '_> {
                 self.name(offset),
                 self.name(src)
             ),
-            Op::FillCb { cb, value } => writeln!(
-                self.f,
-                "fill {} = {}",
-                self.name(cb),
-                self.name(value)
-            ),
+            Op::FillCb { cb, value } => {
+                writeln!(self.f, "fill {} = {}", self.name(cb), self.name(value))
+            }
             Op::Cast { dtype, src } => writeln!(
                 self.f,
                 "{} = cast {} {}",
@@ -3457,8 +3491,8 @@ fn literal(dtype: DType, bits: u32) -> Result<String, ttStatus> {
                 Ok(format!("{v}"))
             }
         }
-        DType::Bfp8 => Err(crate::status::internal_bug(
-            "a bfp8 constant reached the printer",
+        DType::Bf8 => Err(crate::status::internal_bug(
+            "a bf8 constant reached the printer",
         )),
         DType::Bool => Err(crate::status::internal_bug(
             "a bool constant reached the printer",
@@ -3699,12 +3733,16 @@ impl<'a> Tokens<'a> {
         match self.word() {
             Some("f32") => Ok(DType::F32),
             Some("bf16") => Ok(DType::Bf16),
-            Some("bfp8") => Ok(DType::Bfp8),
+            Some("bf8") => Ok(DType::Bf8),
+            // Deprecated spelling: the same variant, not a second dtype.
+            Some("bfp8") => Ok(DType::Bf8),
             Some("tf32") => Ok(DType::Tf32),
             Some("i32") => Ok(DType::I32),
             Some("bool") => Ok(DType::Bool),
             other => {
-                eprintln!("libskamandros: {other:?} is not a dtype (f32, bf16, bfp8, tf32, i32, bool)");
+                eprintln!(
+                    "libskamandros: {other:?} is not a dtype (f32, bf16, bf8, tf32, i32, bool; bfp8 is the deprecated bf8 spelling)"
+                );
                 Err(ttStatus::TT_ERROR_PARSE)
             }
         }
@@ -3733,8 +3771,10 @@ impl<'a> Tokens<'a> {
                 .parse::<f32>()
                 .map(|v| (v.to_bits() >> 16) & 0xffff)
                 .map_err(|_| ttStatus::TT_ERROR_PARSE),
-            DType::Bfp8 => {
-                eprintln!("libskamandros: a bfp8 constant has no scalar form; its exponent is shared by a page");
+            DType::Bf8 => {
+                eprintln!(
+                    "libskamandros: a bf8 constant has no scalar form; its exponent is shared by a page"
+                );
                 Err(ttStatus::TT_ERROR_DATAPATH_DTYPE)
             }
             DType::Bool => {
@@ -3790,9 +3830,7 @@ grid %gx,%gy
     /// leaders a push would.
     #[test]
     fn expand_pull_refuses_a_pick_that_fans_nothing() {
-        let program = |body: &str| {
-            format!("%a = buffer bf16 32,32\n{body}\ngrid 8,8\n")
-        };
+        let program = |body: &str| format!("%a = buffer bf16 32,32\n{body}\ngrid 8,8\n");
         assert_eq!(
             Kernel::parse(&program("expand_pull %a [1] [5..7, ..] from [.., ..]")).err(),
             Some(ttStatus::TT_ERROR_EXPAND_PICK),
@@ -3829,5 +3867,39 @@ grid %nx,%ny
 ";
         let k = Kernel::parse(PULL).expect("the pull body parses");
         crate::compile::compile(&k).expect("the pull body compiles");
+    }
+
+    /// The pairing scan sees pull expands: the ksplit fixture with every
+    /// push rewritten as a pull still lowers (same page flow, different
+    /// transport), and with its first pull deleted it refuses exactly
+    /// like the push flavor (the `expanded_cbs` pre-scan covers
+    /// `ExpandPull`; without that arm the broken pull body would skip
+    /// the check silently).
+    #[test]
+    fn pull_pairing_covers_pull_expands() {
+        let full = include_str!("../programs/ksplit_c2.ir");
+        assert!(full.contains("expand %carrier"), "the fixture fans out");
+        let pulled = full.replace("expand %carrier", "expand_pull %carrier");
+        let k = Kernel::parse(&pulled).expect("the pull fixture parses");
+        crate::compile::compile(&k).expect("the intact pull fixture lowers");
+        let mut dropped = false;
+        let broken: String = pulled
+            .lines()
+            .filter(|l| {
+                if !dropped && l.trim_start().starts_with("expand_pull %carrier") {
+                    dropped = true;
+                    false
+                } else {
+                    true
+                }
+            })
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(dropped, "the fixture must contain a pull to delete");
+        let k = Kernel::parse(&broken).expect("the broken pull parses");
+        assert!(
+            crate::compile::compile(&k).is_err(),
+            "seven pulls cannot feed eight loads: the last load has no arrival"
+        );
     }
 }

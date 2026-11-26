@@ -5084,3 +5084,63 @@ Blackhole for both the gather and the fused GEMM; only the optional Quasar
 image refuses, for a register-format arm *and* a page-size reason, and no
 Blackhole construct can produce the `src_register_format` line.
 
+## 107. `DType::Bf8` is canonical; `Bfp8` becomes the deprecated text spelling (2026-11-26, rename, no encoding change; host + card gates green)
+
+**Order (owner).** `DType::Bf8` is the canonical bf8 dtype with full fan-out
+across `skamandros`, `zyx` and the Qwen example's bf8 files. The semantics are
+today's `DType::Bfp8`: one mantissa byte per datum, a 32x32 page of 1024
+mantissa bytes + 64 exponent bytes = 1088 (`Bfp8_b`, tt-metal
+`DataFormat::Bfp8_b`, `cunpack_common.h:427-462`: unpack to BF16 always, TF32
+on `Src` with fp32 dest acc). This is a naming/type-system change, not a new
+encoding.
+
+**Change (this commit).** The variant is `DType::Bf8`, `bytes()` stays 1,
+`tile_bytes()` stays 1088, the `is_float`/`src`/`dst` predicates are unchanged,
+and `name()`/`Display` print `"bf8"`. Every match was fanned out with no
+wildcard fallthrough: `src/ir.rs` (variant, unit/page/verify predicates,
+parser, literal refusal), `src/encode.rs` (`DATA_FORMAT_BFP8_B` identity,
+lane-format and unpack-Dst refusals), `src/compile.rs` (the Src-operand test),
+`src/lower.rs` (page bytes and the cast refusal) and `src/host_cache.rs`
+(wire code 2 both ways; the code is unchanged, so cached modules stay valid).
+The parser accepts `bf8` canonically and keeps `bfp8` as a deprecated spelling
+that normalizes to the same `Bf8` variant; there is no second dtype. The
+Quasar/Src refusal strings now say `Bf8`/`bf8`; the `Bfp8_b` hardware format
+name and tt-metal `DataFormat::Bfp8_b` references are deliberately unchanged
+(they name the silicon format, not the enum variant).
+
+**Tests.** `src/ir_tests.rs::bf8_is_canonical_and_bfp8_is_the_deprecated_spelling`
+parses `param bf8` and `param bfp8`, asserts both produce `DType::Bf8` and the
+same 1088-byte pages, and pins `bytes() == 1`, `tile_bytes() == 1088`,
+`name() == "bf8"`. `src/compile.rs::a_bfp8_gather_page_is_a_src_operand` now
+loops over both the gather body (`programs/bfp8_gather.ir`) and the fused GEMM
+body (`programs/bfp8_gemm.ir`, the one-tile `gemm_fused_program(1,1,false)`
+shape), asserting at each shape at least one bf8 `UnpackConfig` with
+`to_src: true`, zero with `to_src: false`, and at least one `Mvmul`.
+
+**Gates.** `cargo test --lib`: **201 passed, 0 failed, 3 ignored** (the new
+parser test; the Src-operand test extended in place). `cargo build --release`
+rebuilt `target/release/libskamandros.so` from this tree. Card, one process,
+`TT_HARDWARE=1`, `SKAM_NO_CACHE` not set (the compile cache is keyed on the
+compiler bytes, and the new `Bf8` spelling changes them):
+
+```
+TT_HARDWARE=1 LD_LIBRARY_PATH=/home/x/Dev/rust/skamandros/target/release \
+  flock -w 600 /tmp/opencode/card.lock -c 'timeout 70 <bfp8_gather binary> \
+  bfp8_gather_matches_the_host_rows --exact --nocapture'
+libskamandros: running on hardware: /dev/tenstorrent/0, ... DRAM mask 0xf7 ...
+libskamandros: 2 parameter page index(es) did not fold; they are left to the runtime address
+libskamandros: TT_ERROR_DATAPATH_DTYPE: a Src unpack of dtype Bf8, which has no register format
+libskamandros: the optional Quasar variant of this module was not built (TT_ERROR_DATAPATH_DTYPE); the Blackhole program is compiled and this is not a compile failure
+test bfp8_gather_matches_the_host_rows ... ok
+```
+
+The Quasar line is the §106 optional-variant refusal, now naming `Bf8`; the
+Blackhole card path is green and identical to §106. No wedge, no retry.
+
+**Boundary.** No match required a semantic change. `Bfp8_b` / 
+`DataFormat::Bfp8_b` spellings are the one thing not renamed, because they are
+tt-metal's format names rather than this enum variant; the example's
+`Weight::Bfp8` is likewise a weight-storage variant, not `DType`, and stays.
+A future reader looking for the old enum name should read `Bf8`; the `bfp8`
+text spelling remains accepted only for compatibility.
+

@@ -120,16 +120,16 @@ copy 32,32 %pc [0] = %bo [0]
 }
 
 #[test]
-fn a_bfp8_page_is_one_tile_with_its_exponent_block() {
+fn a_bf8_page_is_one_tile_with_its_exponent_block() {
     const PROGRAM: &str = "\
 grid 1,1
-%p = param bfp8 1024
-%o = param bfp8 1024
-%b = buffer bfp8 32,32
+%p = param bf8 1024
+%o = param bf8 1024
+%b = buffer bf8 32,32
 copy 32,32 %b [0] = %p [0]
 copy 32,32 %o [0] = %b [0]
 ";
-    let k = Kernel::parse(PROGRAM).expect("a bfp8 tile copy parses");
+    let k = Kernel::parse(PROGRAM).expect("a bf8 tile copy parses");
     // The parameter's page is 1088: 1024 mantissa bytes and 64 shared-exponent
     // bytes, not `1024 * datum_bytes`.
     assert_eq!(
@@ -139,27 +139,62 @@ copy 32,32 %o [0] = %b [0]
             ParamKind::Tensor { page: 1088 }
         ]
     );
-    compile::compile(&k).expect("the bfp8 tile copy lowers");
+    compile::compile(&k).expect("the bf8 tile copy lowers");
 
-    // A row of bfp8 is not a slice of the page: the exponent block is per tile.
-    let row = PROGRAM.replace(
-        "copy 32,32 %b [0] = %p [0]",
-        "copy 1,32 %b [0] = %p [0]",
-    );
-    let err = Kernel::parse(&row).expect_err("a bfp8 row copy has no page layout");
+    // A row of bf8 is not a slice of the page: the exponent block is per tile.
+    let row = PROGRAM.replace("copy 32,32 %b [0] = %p [0]", "copy 1,32 %b [0] = %p [0]");
+    let err = Kernel::parse(&row).expect_err("a bf8 row copy has no page layout");
     assert_eq!(err, ttStatus::TT_ERROR_COPY_UNIT);
 
-    // The packer writes no bfp8 page: a store of one is refused.
+    // The packer writes no bf8 page: a store of one is refused.
     const STORE: &str = "\
 grid 1,1
-%p = param bfp8 1024
-%b = buffer bfp8 32,32
+%p = param bf8 1024
+%b = buffer bf8 32,32
 copy 32,32 %b [0] = %p [0]
 load 32,32 %x = %b [0]
 store 32,32 %b [0] = %x
 ";
-    let err = Kernel::parse(STORE).expect_err("the packer has no bfp8 output");
+    let err = Kernel::parse(STORE).expect_err("the packer has no bf8 output");
     assert_eq!(err, ttStatus::TT_ERROR_DATAPATH_DTYPE);
+}
+
+/// `bf8` is the canonical spelling and `bfp8` is the deprecated one: both
+/// parse to the one `DType::Bf8` variant, one mantissa byte per datum and
+/// one 1088-byte page per 32x32 tile.
+#[test]
+fn bf8_is_canonical_and_bfp8_is_the_deprecated_spelling() {
+    const PROGRAM: &str = "\
+grid 1,1
+%p = param bf8 1024
+%o = param bf8 1024
+%b = buffer bf8 32,32
+copy 32,32 %b [0] = %p [0]
+copy 32,32 %o [0] = %b [0]
+";
+    let canonical = Kernel::parse(PROGRAM).expect("param bf8 parses");
+    let deprecated = Kernel::parse(&PROGRAM.replace("bf8", "bfp8"))
+        .expect("param bfp8 is still accepted");
+    for k in [&canonical, &deprecated] {
+        let of = |name: &str| {
+            *k.names
+                .iter()
+                .find(|(_, n)| n.as_str() == name)
+                .map(|(id, _)| id)
+                .expect("the program names it")
+        };
+        assert_eq!(k.dtype(of("p")), DType::Bf8);
+        assert_eq!(
+            compile::parameter_kinds(k),
+            vec![
+                ParamKind::Tensor { page: 1088 },
+                ParamKind::Tensor { page: 1088 }
+            ]
+        );
+    }
+    assert_eq!(DType::Bf8.bytes(), 1);
+    assert_eq!(DType::Bf8.tile_bytes(), 1088);
+    assert_eq!(DType::Bf8.name(), "bf8");
 }
 
 #[test]
@@ -433,7 +468,11 @@ grid 1,1
     );
     let k = Kernel::parse(&read_only).expect("the read-only program parses");
     let m = compile::compile(&k).expect("it compiles");
-    assert!(m.written.is_empty(), "no parameter is written: {:?}", m.written);
+    assert!(
+        m.written.is_empty(),
+        "no parameter is written: {:?}",
+        m.written
+    );
 }
 
 /// A write set names each written parameter once, however many writes the body
@@ -483,7 +522,8 @@ grid 1,1
 /// a DRAM buffer with a write.
 #[test]
 fn a_scalar_param_mut_is_refused() {
-    let err = Kernel::parse("%x = param_mut i32 0\n").expect_err("a scalar param_mut is not a program");
+    let err =
+        Kernel::parse("%x = param_mut i32 0\n").expect_err("a scalar param_mut is not a program");
     assert_eq!(err, ttStatus::TT_ERROR_PARSE);
 }
 
@@ -500,8 +540,8 @@ copy 32,32 %out [0] = %b [0]
 grid 1,1
 ";
     let mutable = READ_ONLY.replace("%out = param f32", "%out = param_mut f32");
-    let tensor = compile::compile(&Kernel::parse(READ_ONLY).expect("param parses"))
-        .expect("param compiles");
+    let tensor =
+        compile::compile(&Kernel::parse(READ_ONLY).expect("param parses")).expect("param compiles");
     let tensor_mut = compile::compile(&Kernel::parse(&mutable).expect("param_mut parses"))
         .expect("param_mut compiles");
     assert_eq!(
@@ -1255,8 +1295,8 @@ grid 1,1
     let err = Kernel::parse(bad).expect_err("an i32 condition is refused");
     assert_eq!(err, ttStatus::TT_ERROR_CONDITION_NOT_BOOL);
 
-    let err = Kernel::parse("%x = const i32 3\n%y = relu %x\ngrid 1,1\n")
-        .expect_err("relu is not an op");
+    let err =
+        Kernel::parse("%x = const i32 3\n%y = relu %x\ngrid 1,1\n").expect_err("relu is not an op");
     assert_eq!(err, ttStatus::TT_ERROR_PARSE);
 }
 
@@ -2115,9 +2155,8 @@ grid %gx,%gy
 fn a_collective_that_moves_nothing_is_refused() {
     use ttStatus as S;
     let refused = |text: &str| Kernel::parse(text).expect_err("the program is refused");
-    let program = |body: &str| {
-        format!("%a = buffer bf16 32,32\n%p = param bf16 1024\n{body}\ngrid 8,8\n")
-    };
+    let program =
+        |body: &str| format!("%a = buffer bf16 32,32\n%p = param bf16 1024\n{body}\ngrid 8,8\n");
 
     // `..` on every axis is the receiver's own page: the pick is not narrower
     // than the span, so no axis fans out.
@@ -2187,7 +2226,9 @@ grid 4,2
 fn an_accumulator_is_a_tile_or_a_block_of_tiles() {
     // A `Dst` region is one tile; a block of tiles is a block of regions, which
     // is what `out_subblock_h x out_subblock_w` and tt-lang's `ttl.block` are.
-    for shape in ["32,32", "1,32", "32,1", "1,1", "64,64", "64,32", "32,64", "96,64"] {
+    for shape in [
+        "32,32", "1,32", "32,1", "1,1", "64,64", "64,32", "32,64", "96,64",
+    ] {
         let text = format!("%a = acc f32 {shape}\ngrid 1,1\n");
         Kernel::parse(&text).unwrap_or_else(|e| panic!("{shape} is an accumulator: {e}"));
     }
@@ -2349,11 +2390,7 @@ copy 32,32 %out [1] = %bo [1]
     // staged pages; filter it so the staging assertions below keep
     // naming program positions.
     let tag = m.tag_cb.expect("the const param copy is resident");
-    let live: Vec<Cb> = cbs
-        .iter()
-        .copied()
-        .filter(|cb| *cb != tag)
-        .collect();
+    let live: Vec<Cb> = cbs.iter().copied().filter(|cb| *cb != tag).collect();
     assert_eq!(live.len(), 3, "the tag page is the only addition");
     let staged = live[2];
     let waits = m
@@ -2420,11 +2457,7 @@ copy 32,32 %out [0] = %bo [0]
     );
     let cbs: Vec<Cb> = m.cbs.iter().map(|(cb, _)| cb).collect();
     let tag = m.tag_cb.expect("both const param copies are resident");
-    let live: Vec<Cb> = cbs
-        .iter()
-        .copied()
-        .filter(|cb| *cb != tag)
-        .collect();
+    let live: Vec<Cb> = cbs.iter().copied().filter(|cb| *cb != tag).collect();
     assert_eq!(live.len(), 5, "the tag page is the only addition");
     let (x, y) = (live[3], live[4]);
     assert_ne!(x, y, "the two operands do not share a page");
@@ -2496,11 +2529,7 @@ copy 32,32 %out [0] = %bo [0]
     // The tag page is laid out with the program buffers, ahead of the
     // staged pages.
     let tag = m.tag_cb.expect("the const param copy is resident");
-    let live: Vec<Cb> = cbs
-        .iter()
-        .copied()
-        .filter(|cb| *cb != tag)
-        .collect();
+    let live: Vec<Cb> = cbs.iter().copied().filter(|cb| *cb != tag).collect();
     assert_eq!(live.len(), 4, "the tag page is the only addition");
     let staged: BTreeSet<Cb> = live[2..].iter().copied().collect();
     assert_eq!(staged.len(), 2, "the two in-loop values do not share");

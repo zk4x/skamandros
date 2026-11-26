@@ -158,7 +158,7 @@ impl Enc {
         self.u32(match d {
             DType::F32 => 0,
             DType::Bf16 => 1,
-            DType::Bfp8 => 2,
+            DType::Bf8 => 2,
             DType::Tf32 => 3,
             DType::I32 => 4,
             DType::Bool => 5,
@@ -322,7 +322,7 @@ impl<'a> Dec<'a> {
         match self.u32()? {
             0 => Some(DType::F32),
             1 => Some(DType::Bf16),
-            2 => Some(DType::Bfp8),
+            2 => Some(DType::Bf8),
             3 => Some(DType::Tf32),
             4 => Some(DType::I32),
             5 => Some(DType::Bool),

@@ -369,7 +369,7 @@ pub fn parameter_kinds(k: &Kernel) -> Vec<ParamKind> {
             // described with.
             crate::ir::Op::Param { dtype, mutable, .. } => {
                 // The page is the dtype's own tile size, not `TILE_DATUMS *
-                // bytes()`: a bfp8 page carries its 64 exponent bytes after
+                // bytes()`: a bf8 page carries its 64 exponent bytes after
                 // the mantissas (1088, not 1024), and `tile_bytes` is the one
                 // place that knows it.
                 let page = dtype.tile_bytes();
@@ -555,19 +555,20 @@ copy 32,32 %out [0] = %bo [0]
         compile(&k).expect("the program compiles")
     }
 
-    /// A `Bfp8` page is a `Src` operand the Matrix Unit reads, never a `Dst`
+    /// A `Bf8` page is a `Src` operand the Matrix Unit reads, never a `Dst`
     /// unpack: the unpacker expands the block-float page into the register file
     /// (`src_unpack_config`, `DATA_FORMAT_BFP8_B`) and `MVMUL` consumes it.
     ///
     /// `programs/bfp8_gather.ir` is `qwen3.8-27b-tenstorrent`'s
-    /// `embed::gather_bfp8_program(128, 512)` verbatim (the decode gather's
-    /// tiny gate shape); the fused `Bfp8_b` GEMM binds its `%w` the same way.
-    /// The test therefore pins both halves of the shape on the real body:
-    /// the program compiles for the card, and its `%w` takes the `Src` path
-    /// (`to_src: true`) with no `Dst` unpack of the bfp8 page anywhere.
+    /// `embed::gather_bf8_program(128, 512)` verbatim (the decode gather's
+    /// tiny gate shape); `programs/bfp8_gemm.ir` is the fused `Bfp8_b` GEMM's
+    /// one-tile body (`gemm_fused_program(1, 1, false)`). The test pins both
+    /// shapes on the real bodies: each program compiles for the card, and its
+    /// `%w` takes the `Src` path (`to_src: true`) with no `Dst` unpack of the
+    /// bf8 page anywhere.
     ///
-    /// A `Bfp8` `Dst` unpack would refuse at the encoder
-    /// (`unpack_config`: "a bfp8 page has no unpack-to-Dst arm"), which is the
+    /// A `Bf8` `Dst` unpack would refuse at the encoder
+    /// (`unpack_config`: "a bf8 page has no unpack-to-Dst arm"), which is the
     /// `TT_ERROR_DATAPATH_DTYPE` class a lowering change could reintroduce.
     /// The Quasar variant of the same machine kernel still refuses (its
     /// register-format table and its buffer-descriptor page size do not carry a
@@ -575,36 +576,43 @@ copy 32,32 %out [0] = %bo [0]
     /// this program's card path and no assertion here covers it.
     #[test]
     fn a_bfp8_gather_page_is_a_src_operand() {
-        let text = include_str!("../programs/bfp8_gather.ir");
-        let k = Kernel::parse(text).expect("the gather program parses");
-        compile_uncached(&k).expect("the gather program compiles for Blackhole");
-        let m = lowered(text);
-        let mut src_unpacks = 0;
-        let mut dst_unpacks = 0;
-        let mut mvmuls = 0;
-        for (_, op) in &m.ops {
-            match op {
-                crate::mir::MirOp::UnpackConfig {
-                    to_src,
-                    dtype: crate::ir::DType::Bfp8,
-                    ..
-                } => {
-                    if *to_src {
-                        src_unpacks += 1;
-                    } else {
-                        dst_unpacks += 1;
+        for (name, text) in [
+            ("gather", include_str!("../programs/bfp8_gather.ir")),
+            ("gemm", include_str!("../programs/bfp8_gemm.ir")),
+        ] {
+            let k = Kernel::parse(text).expect("the program parses");
+            compile_uncached(&k).expect("the program compiles for Blackhole");
+            let m = lowered(text);
+            let mut src_unpacks = 0;
+            let mut dst_unpacks = 0;
+            let mut mvmuls = 0;
+            for (_, op) in &m.ops {
+                match op {
+                    crate::mir::MirOp::UnpackConfig {
+                        to_src,
+                        dtype: crate::ir::DType::Bf8,
+                        ..
+                    } => {
+                        if *to_src {
+                            src_unpacks += 1;
+                        } else {
+                            dst_unpacks += 1;
+                        }
                     }
+                    crate::mir::MirOp::Mvmul { .. } => mvmuls += 1,
+                    _ => {}
                 }
-                crate::mir::MirOp::Mvmul { .. } => mvmuls += 1,
-                _ => {}
             }
+            assert!(
+                src_unpacks > 0,
+                "{name}: the bf8 page is never unpacked into `Src`"
+            );
+            assert_eq!(
+                dst_unpacks, 0,
+                "{name}: the bf8 page is unpacked into `Dst`, which the encoder refuses"
+            );
+            assert!(mvmuls > 0, "{name}: no `MVMUL` reads the bf8 `Src` operand");
         }
-        assert!(src_unpacks > 0, "the bfp8 page is never unpacked into `Src`");
-        assert_eq!(
-            dst_unpacks, 0,
-            "the bfp8 page is unpacked into `Dst`, which the encoder refuses"
-        );
-        assert!(mvmuls > 0, "no `MVMUL` reads the bfp8 `Src` operand");
     }
 
     /// The machine program after the virtual passes and the lowering, without
