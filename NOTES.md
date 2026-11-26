@@ -4869,3 +4869,12 @@ key, `295 program words`, same byte-identical assert green).
 **Owed.** One card run of the same copy test with the cache warm: the launch
 must log the hit and come back byte-identical. One tiny gate max, queued via
 `flock`, after the sibling card jobs drain.
+
+**Card (2026-11-26, p100a, one gate).**
+`flock -w 600 /tmp/opencode/card.lock` +
+`TT_HARDWARE=1 timeout 70 e2e a_copy_kernel_runs_on_the_simulator --exact`:
+**ok, 31.50 s**, logging `host compile cache hit ...
+788cd2d53365cdca-00000001.bin (295 program words)` — the module the sim run
+stored — and the test's own `assert_eq!(back, host)` over the 8 KiB
+DRAM→L1→DRAM round trip holds on silicon. Cold step (compile+install) is now
+warm step (hit+install) with no recompile.
