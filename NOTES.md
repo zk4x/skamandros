@@ -6065,3 +6065,57 @@ it needs its own reproduction and is not this class.
   tuned to catch a real stall inside a harness cap. Left at 400 000; recorded
   as a budget that bounds which shapes the sim can gate, which is why the
   production shape is a card gate.
+
+### §114 ladder result: the flip is K trips per site, not tiles or total bytes (2026-11-26, card; wedged at the first mixed point)
+
+One process, release `.so`, `scripts/card_run.sh --timeout 70`, the looped body
+of `tests/gemm_loop_scale.rs`. Rungs in ladder order (three launches per size, a
+768 KiB download between them):
+
+| size | tiles x K | ack (ms) | download (us) | verdict |
+|---|---|---|---|---|
+| 1x1 K=8 | 1x8 | 0.2 / 0.0 / 0.0 | 399.8 / 170.0 / 167.0 | green |
+| 2x1 K=8 | 2x8 | 0.2 / 0.0 / 0.0 | 176.1 / 171.8 / 166.6 | green |
+| 2x2 K=8 | 4x8 | 0.4 / 0.0 / 0.0 | 180.7 / 176.6 / 167.4 | green |
+| 4x2 K=8 | 8x8 | 0.6 / 0.0 / 0.0 | 175.4 / 169.1 / 167.6 | green |
+| 4x4 K=8 | 16x8 | 1.1 / 0.0 / 0.0 | 176.1 / 169.5 / 166.5 | green |
+| 1x1 K=192 | 1x192 | launch 1 acked, **launch 2 wedged** | — | **red** |
+
+The pre-committed decision fires the **K-per-site** branch: `1x1x192` red with
+every small-tile row green. The total-publish-bytes prediction (first red in the
+6-8 MiB band, <=512 site-trips green) is **falsified**: 1x1x192 publishes
+192 trips x 2 pages x 4 KiB = 1.5 MiB, less than the green 4x4x8 rung's 1 MiB
+bytes-equivalent on 16 sites, and red anyway. Tiles/fan-out edges are excluded
+(16 tiles green, 1 tile red). The boundary is the number of **loop publishes
+inside one generation on one site** (8 trips green, 192 red), i.e. a drain that
+serves a short body but not a long one — the "enough for one sync block, not
+for many" class, now with a body that isolates it to the K loop.
+
+**Wedge marker, verbatim** (`/tmp/opencode/card.wedged`; session
+`/tmp/opencode/card.session` names pid 2640):
+
+```
+skamandros card wedge marker
+version 1
+pid 2640
+when 1795722031
+tile 1, 2
+generation 17
+wait await_word (ack or ring done)
+word 0x4780c
+value 0x3c3c3c3c
+test target/release/deps/gemm_loop_scale-47c5501beaca2a4c --exact --ignored --nocapture the_between_generation_download_scale_ladder
+status 0x57470001
+panic 0
+progress 0x000012fa
+outer 60s
+samples 0x000012fa (x26)
+```
+
+`await_word` at `0x4780c` (below `DATA.base` = 0x51400, i.e. in the kernel
+config/ring block), static at `0x3c3c3c3c` — the body's bf8 weight fill byte,
+not a download byte. That is a new, specific datum: the word the dispatcher
+waits on holds **kernel data**, so the long-K body plus a between-generation
+download leaves the ring/slot word aliased or overwritten, not merely an NIU
+counter short. Card use stopped at this wedge; the board is the owner's, no
+clear, no retry.
