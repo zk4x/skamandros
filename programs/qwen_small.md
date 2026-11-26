@@ -94,3 +94,71 @@ The three exact `RUN` fixtures prove the C-ABI transport, the parameter
 layout, and the f64 comparison on this simulator. A red card fixture is
 reported with the builder, the parameter index and the measured error; no
 fixture is removed to get green.
+
+## Card run (2026-11-26, `TT_HARDWARE=1`, one process, `timeout 70`)
+
+Batch: **53 fixtures run, 29.06 s**, no timeout/no-ack, no wedge. 12 checked parameters green, 49 red; 2 fixtures refused at compile time, 0 launch-failed. Of the **49 card-only fixtures** (all except the four sim-run ones): **6 value-green, 41 value-red, 2 compile-failed, 0 launch-failed**.
+
+| fixture | card | datum (worst |err| / peak, tol) |
+|---|---|---|
+| `qwen_assemble_n` | VALUE-GREEN | p2 green 0.000e0/9.400e0 (tol 0.000e0) |
+| `qwen_attn_gate_qg_band_masked_n1` | VALUE-RED | p9 red 1.462e0/1.462e0 (tol 1.462e-2) |
+| `qwen_attn_gate_qg_band_masked_n33` | VALUE-RED | p9 red 1.523e0/1.523e0 (tol 7.617e-1) |
+| `qwen_attn_head_norm_qg_band` | VALUE-RED | p2 red 4.108e0/2.918e0 (tol 2.918e-2) |
+| `qwen_attn_mask_page_writer_len1` | VALUE-RED | p3 red 1.000e3/1.000e3 (tol 0.000e0) |
+| `qwen_attn_mask_page_writer_len34` | VALUE-RED | p3 red 1.000e3/1.000e3 (tol 0.000e0) |
+| `qwen_attn_pos_page_device_pos0` | VALUE-GREEN | p2 green 0.000e0/3.100e1 (tol 0.000e0) |
+| `qwen_attn_pos_page_device_pos33` | VALUE-RED | p2 red 3.300e1/6.400e1 (tol 0.000e0) |
+| `qwen_attn_rope_cache_norm_append` | VALUE-RED | p6 red 4.571e0/4.205e0 (tol 4.205e-2); p7 red 9.400e0/9.400e0 (tol 0.000e0) |
+| `qwen_attn_rope_q_cache_append` | VALUE-RED | p7 red 8.296e0/8.296e0 (tol 8.296e-2); p8 red 9.400e0/9.400e0 (tol 0.000e0); p9 red 5.716e0/9.832e0 (tol 9.832e-2) |
+| `qwen_bfp8_gemm_fused` | VALUE-RED | p2 red inf/9.844e-1 (tol 9.844e-3) |
+| `qwen_bfp8_gemm_fused_residual` | VALUE-RED | p2 red inf/7.706e0 (tol 7.706e-2) |
+| `qwen_bfp8_prefill_mcast` | COMPILE-FAIL | COMPILE-FAIL: TT_INTERNAL_BUG |
+| `qwen_blocks_l2_norm` | VALUE-RED | p1 red 3.834e-1/9.400e0 (tol 9.400e-2) |
+| `qwen_cast_to_bf16` | VALUE-RED | p1 red 9.184e-40/3.390e38 (tol 0.000e0) |
+| `qwen_conv_conv_silu` | VALUE-RED | p8 red 1.749e-1/3.182e-1 (tol 6.365e-4) |
+| `qwen_conv_conv_silu_rows` | VALUE-RED | p7 red 6.398e-1/5.164e-1 (tol 1.033e-3) |
+| `qwen_delta_one_head` | VALUE-RED | p6 red 7.105e1/9.226e1 (tol 9.226e-1); p7 red 1.328e2/1.316e2 (tol 1.316e0) |
+| `qwen_dense_band_residual` | VALUE-RED | p3 red 1.468e0/8.290e0 (tol 8.290e-2) |
+| `qwen_dense_matmul_band` | VALUE-RED | p2 red 1.468e0/1.077e0 (tol 1.077e-2) |
+| `qwen_dense_matmul_band_fields` | VALUE-RED | p3 red 1.468e0/1.077e0 (tol 1.077e-2); p4 red 1.434e0/9.859e-1 (tol 9.859e-3) |
+| `qwen_dense_prefill` | VALUE-RED | p2 red 1.246e0/8.916e-1 (tol 8.916e-3) |
+| `qwen_embed_gather_bfp8` | VALUE-RED | p4 red inf/3.857e-2 (tol 0.000e0) |
+| `qwen_embed_gather_rows_bfp8` | VALUE-RED | p4 red 1.581e13/5.078e-2 (tol 0.000e0) |
+| `qwen_gdn_prep_head` | COMPILE-FAIL | COMPILE-FAIL: TT_ERROR_CB_UNBALANCED |
+| `qwen_gdn_scan_head` | VALUE-RED | p0 red 1.949e1/6.179e0 (tol 6.179e-2); p10 red 1.009e1/1.009e1 (tol 1.009e-1) |
+| `qwen_norm_rms_norm_factors` | VALUE-RED | p1 red 6.138e-1/1.095e0 (tol 1.095e-3) |
+| `qwen_norm_rms_norm_factors_rows` | VALUE-RED | p1 red 6.075e-1/1.101e0 (tol 1.101e-3) |
+| `qwen_norm_rms_norm_scale` | VALUE-RED | p3 red 5.599e0/5.108e0 (tol 5.108e-2) |
+| `qwen_norm_rms_norm_scale_rows` | VALUE-RED | p3 red 5.260e0/6.260e0 (tol 6.260e-2) |
+| `qwen_ops_residual` | VALUE-GREEN | p2 green 2.000e-39/1.880e1 (tol 1.880e-5) |
+| `qwen_ops_silu_gate` | VALUE-GREEN | p2 green 2.384e-7/8.835e1 (tol 8.835e-2) |
+| `qwen_ops_silu_gate_bf16` | VALUE-GREEN | p2 green 2.384e-7/8.835e1 (tol 8.835e-2); p3 green 0.000e0/8.800e1 (tol 0.000e0) |
+| `qwen_prefill_gdn_beta` | VALUE-RED | p2 red 2.409e-1/5.000e-1 (tol 5.000e-4) |
+| `qwen_prefill_gdn_gate` | VALUE-RED | p4 red 6.351e-2/1.368e-1 (tol 1.368e-4) |
+| `qwen_prefill_row_pick` | VALUE-RED | p3 red 1.037e1/2.354e0 (tol 2.354e-2) |
+| `qwen_q4_gemm4_fused` | VALUE-RED | p3 red 1.393e1/1.159e1 (tol 1.159e-1) |
+| `qwen_q4_gemm4_fused_bf16` | VALUE-RED | p3 red 1.394e1/1.162e1 (tol 1.162e-1) |
+| `qwen_q4_gemm4_fused_residual` | VALUE-RED | p4 red 1.393e1/1.159e1 (tol 1.159e-1) |
+| `qwen_q4_gemm4_prefill` | VALUE-RED | p3 red 1.233e1/1.112e1 (tol 1.112e-1) |
+| `qwen_q4_gemm4_prefill_merge` | VALUE-GREEN | p8 green 0.000e0/9.400e0 (tol 0.000e0) |
+| `qwen_ssm_norm_silu` | VALUE-RED | p3 red 1.131e1/3.659e1 (tol 3.659e-1) |
+| `qwen_ssm_norm_silu_bf16` | VALUE-RED | p3 red 1.131e1/3.659e1 (tol 3.659e-1); p4 red 1.150e1/3.650e1 (tol 0.000e0) |
+| `qwen_step_bcast_fields` | VALUE-RED | p3 red 1.401e-45/1.401e-45 (tol 1.401e-47); p4 red 1.401e-45/1.401e-45 (tol 1.401e-47) |
+| `qwen_step_history_rows` | VALUE-RED | p2 red 2.324e38/9.400e0 (tol 0.000e0) |
+| `qwen_step_join_tiles` | VALUE-GREEN | p2 green 0.000e0/9.400e0 (tol 0.000e0) |
+| `qwen_step_mixed_qkv` | VALUE-GREEN | p1 green 0.000e0/9.400e0 (tol 0.000e0) |
+| `qwen_step_o_to_tile` | VALUE-GREEN | p1 green 0.000e0/9.400e0 (tol 0.000e0) |
+| `qwen_step_pack_rows` | VALUE-RED | p2 red 2.118e0/9.400e0 (tol 0.000e0) |
+| `qwen_step_place_row` | VALUE-RED | p3 red 1.135e1/9.400e0 (tol 0.000e0) |
+| `qwen_step_ring_row` | VALUE-RED | p3 red 7.992e37/9.400e0 (tol 0.000e0) |
+| `qwen_step_row_pick_range` | VALUE-RED | p4 red inf/2.332e0 (tol 2.332e-2) |
+| `qwen_step_split_tiles` | VALUE-GREEN | p1 green 0.000e0/9.400e0 (tol 0.000e0); p2 green 0.000e0/9.400e0 (tol 0.000e0) |
+
+The two compile refusals are exact:
+
+* `qwen_bfp8_prefill_mcast`: `TT_INTERNAL_BUG: an expand arrival on Cb(1) was waited for but its done count never ran`.
+* `qwen_gdn_prep_head`: `TT_ERROR_CB_UNBALANCED`.
+
+No fixture was removed or tolerance-relaxed to get a green; the red table is the card result at the fixture's stated `1e-2`-of-peak bound.
+
