@@ -6119,3 +6119,42 @@ waits on holds **kernel data**, so the long-K body plus a between-generation
 download leaves the ring/slot word aliased or overwritten, not merely an NIU
 counter short. Card use stopped at this wedge; the board is the owner's, no
 clear, no retry.
+
+### §114 K bisect: 24 trips green, 32 trips panic (not a no-ack), and the staging overlaps the interface (2026-11-26, card)
+
+One process, release `.so`, `scripts/card_run.sh --timeout 70`, the looped body
+at `1x1` ascending, a 768 KiB download between generations:
+
+| K at 1x1 | ack (ms) | download (us) | verdict |
+|---|---|---|---|
+| 12 | 0.2 / 0.0 / 0.0 | 400.7 / 170.4 / 168.9 | green |
+| 16 | 0.1 / 0.0 / 0.0 | 177.4 / 170.9 / 167.6 | green |
+| 24 | 0.1 / 0.0 / 0.0 | 174.3 / 169.1 / 167.1 | green |
+| 32 | launch 1 acked, **launch 2 PANICKED** | — | **red** |
+
+The threshold is between **24 and 32 trips** on one site; the `4x4` confirmation
+and K=64 were not reached. Unlike the K=192 rung (a 60 s `await_word` timeout),
+this red is a **named refusal**, not a hang: `TT_ERROR_PROGRAM_REFUSED: tile
+(1, 2) wrote PANICKED while the launch waited for generation 11, with panic code
+1`; B and T0 `status 0x5747dead panic code 1`, T1/T2/NC `0x57470002` DONE. The
+descriptor at that rung: ring base 0x40000 depth 24 stride 1808, program base
+0x4c980, **iface 0x51b80 (32 words)**, pristine 0x51c00, record 6144 B.
+
+**Two facts for the mechanism, both from this run:**
+1. The awaited-word question is not answerable at this rung — it panicked
+   instead of waiting, so there is no `await_word`; K=64 was never reached.
+2. `0x51b80` (the live CB interface) and `0x51c00` (its pristine copy) lie
+   **inside the download's staging span** `[l1::DATA.base = 0x51400,
+   +768 KiB = 0x5b400)`. The K=192 marker's awaited word `0x4780c` held the
+   body's bf8 fill `0x3c3c3c3c`; this rung's panic is the same module data
+   corrupting a word the launch path reads. That is an L1 allocation/staging
+   overlap (the download stages into the module's arena), not a transport
+   handshake: the previous "pristine is valid" reading of the real-body dump
+   does not hold for this body, whose interface is 0x780 above the arena floor.
+   A K-dependent panic (24 green, 32 red with the same 768 KiB download) is
+   consistent with only the corrupted interface entries the longer body
+   actually uses.
+
+**State:** no wedge marker was written (the device returned a refusal), but
+`/tmp/opencode/card.session` remains (pid 7239) and the wrapper's runner with
+it, so the card refuses to open. Card use stopped; no clear, no reset, no retry.
