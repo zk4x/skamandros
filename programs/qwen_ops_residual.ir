@@ -1,0 +1,34 @@
+grid 2,1
+%px = param f32 2048
+%pr = param f32 2048
+%po = param f32 2048
+%bx = buffer f32 32,32
+%br = buffer f32 32,32
+%bo = buffer f32 32,32
+%nx = const i32 2
+%sites = const i32 2
+%one = const i32 1
+%izero = const i32 0
+%gx = grid.x
+%gy = grid.y
+%srow = mul %gy %nx
+%site = add %srow %gx
+%nitems = const i32 2
+%base = div %nitems %sites
+%rem = mod %nitems %sites
+%lt = cmplt %site %rem
+%binc = sel %lt %one %izero
+%per = add %base %binc
+%bst0 = mul %base %site
+%bmn = sel %lt %site %rem
+%start = add %bst0 %bmn
+%p = loop %per
+  %o = add %start %p
+  copy 32,32 %bx [0] = %px [%o]
+  copy 32,32 %br [0] = %pr [%o]
+  load 32,32 %x = %bx [0]
+  load 32,32 %r = %br [0]
+  %y = add %x %r
+  store 32,32 %bo [0] = %y
+  copy 32,32 %po [%o] = %bo [0]
+endloop

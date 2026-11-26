@@ -1,0 +1,15 @@
+grid 1,1
+%px = param f32 2048
+%po = param bf16 2048
+%bx = buffer f32 32,32
+%bo = buffer bf16 32,32
+%one = const i32 1
+%n = const i32 2
+%p = loop %n
+  %o = mul %p %one
+  copy 32,32 %bx [0] = %px [%o]
+  load 32,32 %x = %bx [0]
+  %y = cast %x to bf16
+  store 32,32 %bo [0] = %y
+  copy 32,32 %po [%o] = %bo [0]
+endloop

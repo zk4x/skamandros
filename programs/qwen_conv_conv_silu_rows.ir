@@ -1,0 +1,105 @@
+grid 1,1
+%px = param f32 2048
+%ph = param f32 2048
+%pw0 = param f32 2048
+%pw1 = param f32 2048
+%pw2 = param f32 2048
+%pw3 = param f32 2048
+%psh = param f32 8192
+%po = param f32 2048
+%bx = buffer f32 32,32
+%bh = buffer f32 32,32
+%bs = buffer f32 32,32
+%bw = buffer f32 32,32
+%bo = buffer f32 32,32
+%acc = acc f32 32,32
+%one = const i32 1
+%n = const i32 2
+%log2e = const f32 1.442695
+%unit = const f32 1
+%zero = const f32 0
+%p = loop %n
+  %o = mul %p %one
+  copy 32,32 %bx [0] = %px [%o]
+  copy 32,32 %bh [0] = %ph [%o]
+  load 32,32 %x = %bx [0]
+  load 32,32 %h = %bh [0]
+  %xt = cast %x to tf32
+  %ht = cast %h to tf32
+  store 32,32 %acc = %zero
+  copy 32,32 %bs [0] = %psh [0]
+  load 32,32 %sh0 = %bs [0]
+  %sht0 = cast %sh0 to tf32
+  matmul %acc %sht0 %xt
+  copy 32,32 %bs [0] = %psh [4]
+  load 32,32 %uh0 = %bs [0]
+  %uht0 = cast %uh0 to tf32
+  matmul %acc %uht0 %ht
+  %a0 = add %acc %zero
+  %at0 = cast %a0 to tf32
+  copy 32,32 %bw [0] = %pw0 [%o]
+  load 1,32 %w0 = %bw [0]
+  %wt0 = cast %w0 to tf32
+  %pr0 = mul %at0 %wt0
+  %t0 = cast %pr0 to f32
+  %s0 = add %t0 %zero
+  store 32,32 %acc = %zero
+  copy 32,32 %bs [0] = %psh [1]
+  load 32,32 %sh1 = %bs [0]
+  %sht1 = cast %sh1 to tf32
+  matmul %acc %sht1 %xt
+  copy 32,32 %bs [0] = %psh [5]
+  load 32,32 %uh1 = %bs [0]
+  %uht1 = cast %uh1 to tf32
+  matmul %acc %uht1 %ht
+  %a1 = add %acc %zero
+  %at1 = cast %a1 to tf32
+  copy 32,32 %bw [0] = %pw1 [%o]
+  load 1,32 %w1 = %bw [0]
+  %wt1 = cast %w1 to tf32
+  %pr1 = mul %at1 %wt1
+  %t1 = cast %pr1 to f32
+  %s1 = add %s0 %t1
+  store 32,32 %acc = %zero
+  copy 32,32 %bs [0] = %psh [2]
+  load 32,32 %sh2 = %bs [0]
+  %sht2 = cast %sh2 to tf32
+  matmul %acc %sht2 %xt
+  copy 32,32 %bs [0] = %psh [6]
+  load 32,32 %uh2 = %bs [0]
+  %uht2 = cast %uh2 to tf32
+  matmul %acc %uht2 %ht
+  %a2 = add %acc %zero
+  %at2 = cast %a2 to tf32
+  copy 32,32 %bw [0] = %pw2 [%o]
+  load 1,32 %w2 = %bw [0]
+  %wt2 = cast %w2 to tf32
+  %pr2 = mul %at2 %wt2
+  %t2 = cast %pr2 to f32
+  %s2 = add %s1 %t2
+  store 32,32 %acc = %zero
+  copy 32,32 %bs [0] = %psh [3]
+  load 32,32 %sh3 = %bs [0]
+  %sht3 = cast %sh3 to tf32
+  matmul %acc %sht3 %xt
+  copy 32,32 %bs [0] = %psh [7]
+  load 32,32 %uh3 = %bs [0]
+  %uht3 = cast %uh3 to tf32
+  matmul %acc %uht3 %ht
+  %a3 = add %acc %zero
+  %at3 = cast %a3 to tf32
+  copy 32,32 %bw [0] = %pw3 [%o]
+  load 1,32 %w3 = %bw [0]
+  %wt3 = cast %w3 to tf32
+  %pr3 = mul %at3 %wt3
+  %t3 = cast %pr3 to f32
+  %s3 = add %s2 %t3
+  %ng = neg %s3
+  %e = mul %ng %log2e
+  %e2 = exp2 %e
+  %d = add %e2 %unit
+  %r = reciprocal %d
+  %y = mul %s3 %r
+  store 32,32 %bo [0] = %y
+  copy 32,32 %po [%o] = %bo [0]
+endloop

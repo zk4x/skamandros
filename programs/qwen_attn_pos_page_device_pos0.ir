@@ -1,0 +1,14 @@
+grid 1,1
+%pidx = param i32 1024
+%pposv = param f32 0
+%pp = param f32 1024
+%bidx = buffer i32 32,32
+%bpos = buffer f32 32,32
+%c5 = const i32 5
+copy 32,32 %bidx [0] = %pidx [0]
+load 32,32 %idx = %bidx [0]
+%row = bitshiftright %idx %c5
+%rowf = cast %row to f32
+%pospage = add %rowf %pposv
+store 32,32 %bpos [0] = %pospage
+copy 32,32 %pp [0] = %bpos [0]

@@ -1,0 +1,37 @@
+grid 1,1
+%pbeta = param f32 1024
+%psel = param f32 32768
+%pbo = param f32 2048
+%bx = buffer f32 32,32
+%bt = buffer f32 32,32
+%bsel = buffer f32 32,32
+%bo = buffer f32 32,32
+%acc = acc f32 32,32
+%zero = const f32 0
+%one = const f32 1
+%c32 = const i32 32
+%np = const i32 1
+%nh = const i32 2
+%h = loop %nh
+  %p = div %h %c32
+  %j = mod %h %c32
+  copy 32,32 %bx [0] = %pbeta [%p]
+  load 32,32 %x = %bx [0]
+  %xt = transpose %x
+  store 32,32 %bt [0] = %xt
+  load 32,32 %xtl = %bt [0]
+  %xtlt = cast %xtl to tf32
+  copy 32,32 %bsel [0] = %psel [%j]
+  load 32,32 %s = %bsel [0]
+  %st = cast %s to tf32
+  store 32,32 %acc = %zero
+  matmul %acc %st %xtlt
+  %r = add %acc %zero
+%neglog2e = const f32 -1.442695
+  %nbr = mul %r %neglog2e
+  %bex = exp2 %nbr
+  %bden = add %bex %one
+  %bet = reciprocal %bden
+  store 32,32 %bo [0] = %bet
+  copy 32,32 %pbo [%h] = %bo [0]
+endloop

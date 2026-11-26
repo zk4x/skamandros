@@ -1,0 +1,27 @@
+grid 1,1
+%px = param f32 2048
+%pf = param f32 1024
+%pw = param f32 2048
+%po = param f32 2048
+%bx = buffer f32 32,32
+%bf = buffer f32 32,32
+%bw = buffer f32 32,32
+%bo = buffer f32 32,32
+%one = const i32 1
+%n = const i32 2
+copy 32,32 %bf [0] = %pf [0]
+%i = loop %n
+  %oi = mul %i %one
+  copy 32,32 %bx [0] = %px [%oi]
+  load 32,32 %x = %bx [0]
+  load 32,1 %rr = %bf [0]
+  copy 32,32 %bw [0] = %pw [%oi]
+  load 32,32 %sc = %bw [0]
+  %xt = cast %x to tf32
+  %rrt = cast %rr to tf32
+  %y = mul %xt %rrt
+  %yf = cast %y to f32
+  %z = mul %yf %sc
+  store 32,32 %bo [0] = %z
+  copy 32,32 %po [%oi] = %bo [0]
+endloop

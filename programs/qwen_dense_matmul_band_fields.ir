@@ -1,0 +1,140 @@
+grid 1,1
+%pa = param bf16 4096
+%pb0 = param bf16 8192
+%pb1 = param bf16 8192
+%pc0 = param f32 2048
+%pc1 = param f32 2048
+%ba = buffer bf16 32,128
+%bb0_0 = buffer bf16 32,64
+%bb1_0 = buffer bf16 32,64
+%bb0_1 = buffer bf16 32,64
+%bb1_1 = buffer bf16 32,64
+%bb0_2 = buffer bf16 32,64
+%bb1_2 = buffer bf16 32,64
+%bb0_3 = buffer bf16 32,64
+%bb1_3 = buffer bf16 32,64
+%bo = buffer f32 32,32
+%acc0_0 = acc f32 32,32
+%acc0_1 = acc f32 32,32
+%acc1_0 = acc f32 32,32
+%acc1_1 = acc f32 32,32
+%zero = const f32 0
+%nkb = const i32 4
+%nt = const i32 2
+%cg = const i32 2
+%cq = const i32 4
+%nkc = const i32 1
+%cj1 = const i32 1
+%cj2 = const i32 2
+%cj3 = const i32 3
+%nx = const i32 1
+%sites = const i32 1
+%one = const i32 1
+%izero = const i32 0
+%gx = grid.x
+%gy = grid.y
+%srow = mul %gy %nx
+%site = add %srow %gx
+%nitems = const i32 1
+%base = div %nitems %sites
+%rem = mod %nitems %sites
+%lt = cmplt %site %rem
+%binc = sel %lt %one %izero
+%per = add %base %binc
+%bst0 = mul %base %site
+%bmn = sel %lt %site %rem
+%start = add %bst0 %bmn
+%gg = loop %per
+  %gabs = add %start %gg
+  %tg0 = mul %gabs %cg
+  %tg1 = add %tg0 %one
+  store 32,32 %acc0_0 = %zero
+  store 32,32 %acc0_1 = %zero
+  store 32,32 %acc1_0 = %zero
+  store 32,32 %acc1_1 = %zero
+  %kc = loop %nkc
+    %kb = mul %kc %cq
+    %as1 = add %kb %one
+    %as2 = add %as1 %one
+    %as3 = add %as2 %one
+    copy 32,32 %ba [0] = %pa [%kb]
+    copy 32,32 %ba [1] = %pa [%as1]
+    copy 32,32 %ba [2] = %pa [%as2]
+    copy 32,32 %ba [3] = %pa [%as3]
+    %kt0 = mul %kb %nt
+    %bs0_0 = add %kt0 %tg0
+    %bs0_1 = add %bs0_0 %one
+    copy 32,32 %bb0_0 [0] = %pb0 [%bs0_0]
+    copy 32,32 %bb0_0 [1] = %pb0 [%bs0_1]
+    copy 32,32 %bb1_0 [0] = %pb1 [%bs0_0]
+    copy 32,32 %bb1_0 [1] = %pb1 [%bs0_1]
+    load 32,32 %av0 = %ba [0]
+    load 32,32 %bv0_0_0 = %bb0_0 [0]
+    matmul %acc0_0 %av0 %bv0_0_0
+    load 32,32 %bv0_0_1 = %bb0_0 [1]
+    matmul %acc0_1 %av0 %bv0_0_1
+    load 32,32 %bv1_0_0 = %bb1_0 [0]
+    matmul %acc1_0 %av0 %bv1_0_0
+    load 32,32 %bv1_0_1 = %bb1_0 [1]
+    matmul %acc1_1 %av0 %bv1_0_1
+    %k1 = add %kb %cj1
+    %kt1 = mul %k1 %nt
+    %bs1_0 = add %kt1 %tg0
+    %bs1_1 = add %bs1_0 %one
+    copy 32,32 %bb0_1 [0] = %pb0 [%bs1_0]
+    copy 32,32 %bb0_1 [1] = %pb0 [%bs1_1]
+    copy 32,32 %bb1_1 [0] = %pb1 [%bs1_0]
+    copy 32,32 %bb1_1 [1] = %pb1 [%bs1_1]
+    load 32,32 %av1 = %ba [1]
+    load 32,32 %bv0_1_0 = %bb0_1 [0]
+    matmul %acc0_0 %av1 %bv0_1_0
+    load 32,32 %bv0_1_1 = %bb0_1 [1]
+    matmul %acc0_1 %av1 %bv0_1_1
+    load 32,32 %bv1_1_0 = %bb1_1 [0]
+    matmul %acc1_0 %av1 %bv1_1_0
+    load 32,32 %bv1_1_1 = %bb1_1 [1]
+    matmul %acc1_1 %av1 %bv1_1_1
+    %k2 = add %kb %cj2
+    %kt2 = mul %k2 %nt
+    %bs2_0 = add %kt2 %tg0
+    %bs2_1 = add %bs2_0 %one
+    copy 32,32 %bb0_2 [0] = %pb0 [%bs2_0]
+    copy 32,32 %bb0_2 [1] = %pb0 [%bs2_1]
+    copy 32,32 %bb1_2 [0] = %pb1 [%bs2_0]
+    copy 32,32 %bb1_2 [1] = %pb1 [%bs2_1]
+    load 32,32 %av2 = %ba [2]
+    load 32,32 %bv0_2_0 = %bb0_2 [0]
+    matmul %acc0_0 %av2 %bv0_2_0
+    load 32,32 %bv0_2_1 = %bb0_2 [1]
+    matmul %acc0_1 %av2 %bv0_2_1
+    load 32,32 %bv1_2_0 = %bb1_2 [0]
+    matmul %acc1_0 %av2 %bv1_2_0
+    load 32,32 %bv1_2_1 = %bb1_2 [1]
+    matmul %acc1_1 %av2 %bv1_2_1
+    %k3 = add %kb %cj3
+    %kt3 = mul %k3 %nt
+    %bs3_0 = add %kt3 %tg0
+    %bs3_1 = add %bs3_0 %one
+    copy 32,32 %bb0_3 [0] = %pb0 [%bs3_0]
+    copy 32,32 %bb0_3 [1] = %pb0 [%bs3_1]
+    copy 32,32 %bb1_3 [0] = %pb1 [%bs3_0]
+    copy 32,32 %bb1_3 [1] = %pb1 [%bs3_1]
+    load 32,32 %av3 = %ba [3]
+    load 32,32 %bv0_3_0 = %bb0_3 [0]
+    matmul %acc0_0 %av3 %bv0_3_0
+    load 32,32 %bv0_3_1 = %bb0_3 [1]
+    matmul %acc0_1 %av3 %bv0_3_1
+    load 32,32 %bv1_3_0 = %bb1_3 [0]
+    matmul %acc1_0 %av3 %bv1_3_0
+    load 32,32 %bv1_3_1 = %bb1_3 [1]
+    matmul %acc1_1 %av3 %bv1_3_1
+  endloop
+  store 32,32 %bo [0] = %acc0_0
+  copy 32,32 %pc0 [%tg0] = %bo [0]
+  store 32,32 %bo [0] = %acc0_1
+  copy 32,32 %pc0 [%tg1] = %bo [0]
+  store 32,32 %bo [0] = %acc1_0
+  copy 32,32 %pc1 [%tg0] = %bo [0]
+  store 32,32 %bo [0] = %acc1_1
+  copy 32,32 %pc1 [%tg1] = %bo [0]
+endloop

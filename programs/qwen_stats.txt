@@ -1,0 +1,22 @@
+Qwen fixture value ranges, derived from the real checkpoint files once
+(examples/models/Qwen3.5-27B-Q4_0.gguf, Qwen3.5-27B-Q4_0.pages.gguf,
+Qwen3.5-27B-bfp8T.pages.gguf; measured with gguf + numpy, 2026-11-26).
+
+Q4_0 blk.0.attn_qkv.weight (raw Q4_0 blocks, 5120x10240):
+  dequantised weights  min -0.3359  max 0.4512  mean ~0  sigma 0.0154
+  scales               min -0.0564  max 0.0420  mean ~0  sigma 0.00469
+Q4_0 blk.0.ffn_gate.weight: weights min -0.2540 max 0.4102 sigma 0.00987
+Dense bf16 blk.0.ssm_out.weight:  min -1.289 max 1.227 sigma 0.0154
+Dense bf16 blk.0.ffn_down.weight: min -0.961 max 0.836 sigma 0.0104
+blk.0.attn_norm.weight: 0.870 .. 1.194 (mean 0.973, sigma 0.043)
+blk.0.ssm_norm.weight:  0.764 .. 0.938
+blk.0.ssm_a:           -0.335 .. -0.004
+blk.0.ssm_dt.bias:     -5.72 .. 19.25
+blk.0.ssm_conv1d.weight: -0.535 .. 0.434 sigma 0.0349
+Post-norm activations: bulk RMS ~1, sparse tails to +-30 (step block-0 peak
+9.4). Fixtures add signed zeros, f32 subnormals (1.4e-45, 1e-39) and a
+bf16-max lane in cast_to_bf16.
+
+Generator: examples/qwen3.8-27b-tenstorrent/src/bin/gen_qwen_fixtures.rs
+Fixtures: qwen_<builder>.ir (program text) + qwen_<builder>.fx (parameters,
+dtypes/counts, host f64 reference and tolerance).

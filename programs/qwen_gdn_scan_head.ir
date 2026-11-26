@@ -1,0 +1,400 @@
+grid 1,1
+%ps = param f32 262144
+%pvbeta = param f32 131072
+%pnkd = param f32 131072
+%ptinv = param f32 65536
+%pqdecay = param f32 131072
+%pintra = param f32 65536
+%pkdect = param f32 131072
+%pdl = param f32 16384
+%ph = param i32 0
+%peye = param f32 1024
+%po = param f32 131072
+%pdum = param_mut f32 1024
+%bdiff = buffer f32 32,256
+%bvnew = buffer f32 32,128
+%acc = acc f32 32,32
+%zero = const f32 0
+%cvt0 = const i32 4
+%cct1 = const i32 2
+%ckt2 = const i32 4
+%bstat = buffer f32 32,128
+%bsnew = buffer f32 32,32
+%bdum = buffer f32 32,32
+%chs3 = const i32 16
+%mul4 = mul %ph %chs3
+%chv5 = const i32 8
+%mul6 = mul %ph %chv5
+%cht7 = const i32 4
+%mul8 = mul %ph %cht7
+%chd9 = const i32 8
+%mul10 = mul %ph %chd9
+%cn11 = const i32 2
+%ck12 = const i32 0
+%mul13 = mul %ck12 %cvt0
+%add14 = add %mul13 %cn11
+%add15 = add %mul4 %add14
+copy 32,32 %bstat [%ck12] = %ps [%add15]
+%ck16 = const i32 1
+%mul17 = mul %ck16 %cvt0
+%add18 = add %mul17 %cn11
+%add19 = add %mul4 %add18
+copy 32,32 %bstat [%ck16] = %ps [%add19]
+%ck20 = const i32 2
+%mul21 = mul %ck20 %cvt0
+%add22 = add %mul21 %cn11
+%add23 = add %mul4 %add22
+copy 32,32 %bstat [%ck20] = %ps [%add23]
+%ck24 = const i32 3
+%mul25 = mul %ck24 %cvt0
+%add26 = add %mul25 %cn11
+%add27 = add %mul4 %add26
+copy 32,32 %bstat [%ck24] = %ps [%add27]
+%ck28 = const i32 0
+load 32,32 %ld29 = %bstat [%ck28]
+%tf30 = cast %ld29 to tf32
+%ck31 = const i32 1
+load 32,32 %ld32 = %bstat [%ck31]
+%tf33 = cast %ld32 to tf32
+%ck34 = const i32 2
+load 32,32 %ld35 = %bstat [%ck34]
+%tf36 = cast %ld35 to tf32
+%ck37 = const i32 3
+load 32,32 %ld38 = %bstat [%ck37]
+%tf39 = cast %ld38 to tf32
+load 32,32 %ld40 = %pdl [%ph]
+%tf41 = cast %ld40 to tf32
+load 32,32 %ld42 = %peye [0]
+%tf43 = cast %ld42 to tf32
+%ci44 = const i32 0
+store 32,32 %acc = %zero
+%ck45 = const i32 0
+%mul46 = mul %ci44 %ckt2
+%add47 = add %mul46 %ck45
+%add48 = add %mul6 %add47
+load 32,32 %ld49 = %pnkd [%add48]
+%tf50 = cast %ld49 to tf32
+matmul %acc %tf50 %tf30
+%ck51 = const i32 1
+%mul52 = mul %ci44 %ckt2
+%add53 = add %mul52 %ck51
+%add54 = add %mul6 %add53
+load 32,32 %ld55 = %pnkd [%add54]
+%tf56 = cast %ld55 to tf32
+matmul %acc %tf56 %tf33
+%ck57 = const i32 2
+%mul58 = mul %ci44 %ckt2
+%add59 = add %mul58 %ck57
+%add60 = add %mul6 %add59
+load 32,32 %ld61 = %pnkd [%add60]
+%tf62 = cast %ld61 to tf32
+matmul %acc %tf62 %tf36
+%ck63 = const i32 3
+%mul64 = mul %ci44 %ckt2
+%add65 = add %mul64 %ck63
+%add66 = add %mul6 %add65
+load 32,32 %ld67 = %pnkd [%add66]
+%tf68 = cast %ld67 to tf32
+matmul %acc %tf68 %tf39
+%mul69 = mul %ci44 %cvt0
+%add70 = add %mul69 %cn11
+%add71 = add %mul6 %add70
+load 32,32 %ld72 = %pvbeta [%add71]
+%tf73 = cast %ld72 to tf32
+matmul %acc %tf43 %tf73
+store 32,32 %bdiff [%ci44] = %acc
+%ci74 = const i32 1
+store 32,32 %acc = %zero
+%ck75 = const i32 0
+%mul76 = mul %ci74 %ckt2
+%add77 = add %mul76 %ck75
+%add78 = add %mul6 %add77
+load 32,32 %ld79 = %pnkd [%add78]
+%tf80 = cast %ld79 to tf32
+matmul %acc %tf80 %tf30
+%ck81 = const i32 1
+%mul82 = mul %ci74 %ckt2
+%add83 = add %mul82 %ck81
+%add84 = add %mul6 %add83
+load 32,32 %ld85 = %pnkd [%add84]
+%tf86 = cast %ld85 to tf32
+matmul %acc %tf86 %tf33
+%ck87 = const i32 2
+%mul88 = mul %ci74 %ckt2
+%add89 = add %mul88 %ck87
+%add90 = add %mul6 %add89
+load 32,32 %ld91 = %pnkd [%add90]
+%tf92 = cast %ld91 to tf32
+matmul %acc %tf92 %tf36
+%ck93 = const i32 3
+%mul94 = mul %ci74 %ckt2
+%add95 = add %mul94 %ck93
+%add96 = add %mul6 %add95
+load 32,32 %ld97 = %pnkd [%add96]
+%tf98 = cast %ld97 to tf32
+matmul %acc %tf98 %tf39
+%mul99 = mul %ci74 %cvt0
+%add100 = add %mul99 %cn11
+%add101 = add %mul6 %add100
+load 32,32 %ld102 = %pvbeta [%add101]
+%tf103 = cast %ld102 to tf32
+matmul %acc %tf43 %tf103
+store 32,32 %bdiff [%ci74] = %acc
+%ci104 = const i32 0
+store 32,32 %acc = %zero
+%cj105 = const i32 0
+%mul106 = mul %ci104 %cct1
+%add107 = add %mul106 %cj105
+%add108 = add %mul8 %add107
+load 32,32 %ld109 = %ptinv [%add108]
+%tf110 = cast %ld109 to tf32
+load 32,32 %ld111 = %bdiff [%cj105]
+%tf112 = cast %ld111 to tf32
+matmul %acc %tf110 %tf112
+%cj113 = const i32 1
+%mul114 = mul %ci104 %cct1
+%add115 = add %mul114 %cj113
+%add116 = add %mul8 %add115
+load 32,32 %ld117 = %ptinv [%add116]
+%tf118 = cast %ld117 to tf32
+load 32,32 %ld119 = %bdiff [%cj113]
+%tf120 = cast %ld119 to tf32
+matmul %acc %tf118 %tf120
+store 32,32 %bvnew [%ci104] = %acc
+%add121 = add %ci104 %cct1
+store 32,32 %bvnew [%add121] = %acc
+%ci122 = const i32 1
+store 32,32 %acc = %zero
+%cj123 = const i32 0
+%mul124 = mul %ci122 %cct1
+%add125 = add %mul124 %cj123
+%add126 = add %mul8 %add125
+load 32,32 %ld127 = %ptinv [%add126]
+%tf128 = cast %ld127 to tf32
+load 32,32 %ld129 = %bdiff [%cj123]
+%tf130 = cast %ld129 to tf32
+matmul %acc %tf128 %tf130
+%cj131 = const i32 1
+%mul132 = mul %ci122 %cct1
+%add133 = add %mul132 %cj131
+%add134 = add %mul8 %add133
+load 32,32 %ld135 = %ptinv [%add134]
+%tf136 = cast %ld135 to tf32
+load 32,32 %ld137 = %bdiff [%cj131]
+%tf138 = cast %ld137 to tf32
+matmul %acc %tf136 %tf138
+store 32,32 %bvnew [%ci122] = %acc
+%add139 = add %ci122 %cct1
+store 32,32 %bvnew [%add139] = %acc
+%ci140 = const i32 0
+store 32,32 %acc = %zero
+%ck141 = const i32 0
+%mul142 = mul %ci140 %ckt2
+%add143 = add %mul142 %ck141
+%add144 = add %mul6 %add143
+load 32,32 %ld145 = %pqdecay [%add144]
+%tf146 = cast %ld145 to tf32
+matmul %acc %tf146 %tf30
+%ck147 = const i32 1
+%mul148 = mul %ci140 %ckt2
+%add149 = add %mul148 %ck147
+%add150 = add %mul6 %add149
+load 32,32 %ld151 = %pqdecay [%add150]
+%tf152 = cast %ld151 to tf32
+matmul %acc %tf152 %tf33
+%ck153 = const i32 2
+%mul154 = mul %ci140 %ckt2
+%add155 = add %mul154 %ck153
+%add156 = add %mul6 %add155
+load 32,32 %ld157 = %pqdecay [%add156]
+%tf158 = cast %ld157 to tf32
+matmul %acc %tf158 %tf36
+%ck159 = const i32 3
+%mul160 = mul %ci140 %ckt2
+%add161 = add %mul160 %ck159
+%add162 = add %mul6 %add161
+load 32,32 %ld163 = %pqdecay [%add162]
+%tf164 = cast %ld163 to tf32
+matmul %acc %tf164 %tf39
+%cj165 = const i32 0
+%mul166 = mul %ci140 %cct1
+%add167 = add %mul166 %cj165
+%add168 = add %mul8 %add167
+load 32,32 %ld169 = %pintra [%add168]
+%tf170 = cast %ld169 to tf32
+load 32,32 %ld171 = %bvnew [%cj165]
+%tf172 = cast %ld171 to tf32
+matmul %acc %tf170 %tf172
+%cj173 = const i32 1
+%mul174 = mul %ci140 %cct1
+%add175 = add %mul174 %cj173
+%add176 = add %mul8 %add175
+load 32,32 %ld177 = %pintra [%add176]
+%tf178 = cast %ld177 to tf32
+load 32,32 %ld179 = %bvnew [%cj173]
+%tf180 = cast %ld179 to tf32
+matmul %acc %tf178 %tf180
+%mul181 = mul %ci140 %cvt0
+%add182 = add %mul181 %cn11
+%add183 = add %mul6 %add182
+store 32,32 %bsnew [0] = %acc
+copy 32,32 %po [%add183] = %bsnew [0]
+%ci184 = const i32 1
+store 32,32 %acc = %zero
+%ck185 = const i32 0
+%mul186 = mul %ci184 %ckt2
+%add187 = add %mul186 %ck185
+%add188 = add %mul6 %add187
+load 32,32 %ld189 = %pqdecay [%add188]
+%tf190 = cast %ld189 to tf32
+matmul %acc %tf190 %tf30
+%ck191 = const i32 1
+%mul192 = mul %ci184 %ckt2
+%add193 = add %mul192 %ck191
+%add194 = add %mul6 %add193
+load 32,32 %ld195 = %pqdecay [%add194]
+%tf196 = cast %ld195 to tf32
+matmul %acc %tf196 %tf33
+%ck197 = const i32 2
+%mul198 = mul %ci184 %ckt2
+%add199 = add %mul198 %ck197
+%add200 = add %mul6 %add199
+load 32,32 %ld201 = %pqdecay [%add200]
+%tf202 = cast %ld201 to tf32
+matmul %acc %tf202 %tf36
+%ck203 = const i32 3
+%mul204 = mul %ci184 %ckt2
+%add205 = add %mul204 %ck203
+%add206 = add %mul6 %add205
+load 32,32 %ld207 = %pqdecay [%add206]
+%tf208 = cast %ld207 to tf32
+matmul %acc %tf208 %tf39
+%cj209 = const i32 0
+%mul210 = mul %ci184 %cct1
+%add211 = add %mul210 %cj209
+%add212 = add %mul8 %add211
+load 32,32 %ld213 = %pintra [%add212]
+%tf214 = cast %ld213 to tf32
+load 32,32 %ld215 = %bvnew [%cj209]
+%tf216 = cast %ld215 to tf32
+matmul %acc %tf214 %tf216
+%cj217 = const i32 1
+%mul218 = mul %ci184 %cct1
+%add219 = add %mul218 %cj217
+%add220 = add %mul8 %add219
+load 32,32 %ld221 = %pintra [%add220]
+%tf222 = cast %ld221 to tf32
+load 32,32 %ld223 = %bvnew [%cj217]
+%tf224 = cast %ld223 to tf32
+matmul %acc %tf222 %tf224
+%mul225 = mul %ci184 %cvt0
+%add226 = add %mul225 %cn11
+%add227 = add %mul6 %add226
+store 32,32 %bsnew [0] = %acc
+copy 32,32 %po [%add227] = %bsnew [0]
+%ck228 = const i32 0
+store 32,32 %acc = %zero
+matmul %acc %tf41 %tf30
+%cj229 = const i32 0
+%mul230 = mul %ck228 %cct1
+%add231 = add %mul230 %cj229
+%add232 = add %mul10 %add231
+load 32,32 %ld233 = %pkdect [%add232]
+%tf234 = cast %ld233 to tf32
+%add235 = add %cj229 %cct1
+load 32,32 %ld236 = %bvnew [%add235]
+%tf237 = cast %ld236 to tf32
+matmul %acc %tf234 %tf237
+%cj238 = const i32 1
+%mul239 = mul %ck228 %cct1
+%add240 = add %mul239 %cj238
+%add241 = add %mul10 %add240
+load 32,32 %ld242 = %pkdect [%add241]
+%tf243 = cast %ld242 to tf32
+%add244 = add %cj238 %cct1
+load 32,32 %ld245 = %bvnew [%add244]
+%tf246 = cast %ld245 to tf32
+matmul %acc %tf243 %tf246
+%add247 = add %mul4 %add14
+store 32,32 %bsnew [0] = %acc
+copy 32,32 %ps [%add247] = %bsnew [0]
+%ck248 = const i32 1
+store 32,32 %acc = %zero
+matmul %acc %tf41 %tf33
+%cj249 = const i32 0
+%mul250 = mul %ck248 %cct1
+%add251 = add %mul250 %cj249
+%add252 = add %mul10 %add251
+load 32,32 %ld253 = %pkdect [%add252]
+%tf254 = cast %ld253 to tf32
+%add255 = add %cj249 %cct1
+load 32,32 %ld256 = %bvnew [%add255]
+%tf257 = cast %ld256 to tf32
+matmul %acc %tf254 %tf257
+%cj258 = const i32 1
+%mul259 = mul %ck248 %cct1
+%add260 = add %mul259 %cj258
+%add261 = add %mul10 %add260
+load 32,32 %ld262 = %pkdect [%add261]
+%tf263 = cast %ld262 to tf32
+%add264 = add %cj258 %cct1
+load 32,32 %ld265 = %bvnew [%add264]
+%tf266 = cast %ld265 to tf32
+matmul %acc %tf263 %tf266
+%add267 = add %mul4 %add18
+store 32,32 %bsnew [0] = %acc
+copy 32,32 %ps [%add267] = %bsnew [0]
+%ck268 = const i32 2
+store 32,32 %acc = %zero
+matmul %acc %tf41 %tf36
+%cj269 = const i32 0
+%mul270 = mul %ck268 %cct1
+%add271 = add %mul270 %cj269
+%add272 = add %mul10 %add271
+load 32,32 %ld273 = %pkdect [%add272]
+%tf274 = cast %ld273 to tf32
+%add275 = add %cj269 %cct1
+load 32,32 %ld276 = %bvnew [%add275]
+%tf277 = cast %ld276 to tf32
+matmul %acc %tf274 %tf277
+%cj278 = const i32 1
+%mul279 = mul %ck268 %cct1
+%add280 = add %mul279 %cj278
+%add281 = add %mul10 %add280
+load 32,32 %ld282 = %pkdect [%add281]
+%tf283 = cast %ld282 to tf32
+%add284 = add %cj278 %cct1
+load 32,32 %ld285 = %bvnew [%add284]
+%tf286 = cast %ld285 to tf32
+matmul %acc %tf283 %tf286
+%add287 = add %mul4 %add22
+store 32,32 %bsnew [0] = %acc
+copy 32,32 %ps [%add287] = %bsnew [0]
+%ck288 = const i32 3
+store 32,32 %acc = %zero
+matmul %acc %tf41 %tf39
+%cj289 = const i32 0
+%mul290 = mul %ck288 %cct1
+%add291 = add %mul290 %cj289
+%add292 = add %mul10 %add291
+load 32,32 %ld293 = %pkdect [%add292]
+%tf294 = cast %ld293 to tf32
+%add295 = add %cj289 %cct1
+load 32,32 %ld296 = %bvnew [%add295]
+%tf297 = cast %ld296 to tf32
+matmul %acc %tf294 %tf297
+%cj298 = const i32 1
+%mul299 = mul %ck288 %cct1
+%add300 = add %mul299 %cj298
+%add301 = add %mul10 %add300
+load 32,32 %ld302 = %pkdect [%add301]
+%tf303 = cast %ld302 to tf32
+%add304 = add %cj298 %cct1
+load 32,32 %ld305 = %bvnew [%add304]
+%tf306 = cast %ld305 to tf32
+matmul %acc %tf303 %tf306
+%add307 = add %mul4 %add26
+store 32,32 %bsnew [0] = %acc
+copy 32,32 %ps [%add307] = %bsnew [0]
+copy 32,32 %bdum [0] = %peye [0]
+copy 32,32 %pdum [0] = %bdum [0]

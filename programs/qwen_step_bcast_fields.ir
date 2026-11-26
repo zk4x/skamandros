@@ -1,0 +1,70 @@
+grid 2,1
+%px0 = param f32 1024
+%px1 = param f32 1024
+%psel = param f32 33792
+%py0 = param f32 2048
+%py1 = param f32 2048
+%bx0 = buffer f32 32,32
+%bx1 = buffer f32 32,32
+%be = buffer f32 32,32
+%bs = buffer f32 32,32
+%by0 = buffer f32 32,32
+%by1 = buffer f32 32,32
+%accf = acc f32 32,32
+%zero = const f32 0
+%c32 = const i32 32
+copy 32,32 %be [0] = %psel [32]
+load 32,32 %e = %be [0]
+  %et = cast %e to tf32
+%nx = const i32 2
+%sites = const i32 2
+%one = const i32 1
+%izero = const i32 0
+%gx = grid.x
+%gy = grid.y
+%srow = mul %gy %nx
+%site = add %srow %gx
+%nitems = const i32 2
+%base = div %nitems %sites
+%rem = mod %nitems %sites
+%lt = cmplt %site %rem
+%binc = sel %lt %one %izero
+%per = add %base %binc
+%bst0 = mul %base %site
+%bmn = sel %lt %site %rem
+%start = add %bst0 %bmn
+%q = loop %per
+  %h = add %start %q
+  %p = div %h %c32
+  %j = mod %h %c32
+  copy 32,32 %bx0 [0] = %px0 [%p]
+  load 32,32 %t0 = %bx0 [0]
+  %tt0 = cast %t0 to tf32
+  store 32,32 %accf = %zero
+  matmul %accf %et %tt0
+  %r0 = add %accf %zero
+  %rt0 = cast %r0 to tf32
+  copy 32,32 %bs [0] = %psel [%j]
+  load 32,32 %s0 = %bs [0]
+  %st0 = cast %s0 to tf32
+  store 32,32 %accf = %zero
+  matmul %accf %rt0 %st0
+  %y0 = add %accf %zero
+  store 32,32 %by0 [0] = %y0
+  copy 32,32 %py0 [%h] = %by0 [0]
+  copy 32,32 %bx1 [0] = %px1 [%p]
+  load 32,32 %t1 = %bx1 [0]
+  %tt1 = cast %t1 to tf32
+  store 32,32 %accf = %zero
+  matmul %accf %et %tt1
+  %r1 = add %accf %zero
+  %rt1 = cast %r1 to tf32
+  copy 32,32 %bs [0] = %psel [%j]
+  load 32,32 %s1 = %bs [0]
+  %st1 = cast %s1 to tf32
+  store 32,32 %accf = %zero
+  matmul %accf %rt1 %st1
+  %y1 = add %accf %zero
+  store 32,32 %by1 [0] = %y1
+  copy 32,32 %py1 [%h] = %by1 [0]
+endloop

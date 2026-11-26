@@ -1,0 +1,13 @@
+grid 1,1
+%px = param f32 4096
+%po = param_mut f32 2048
+%b0 = buffer f32 32,32
+%one = const i32 1
+%l0 = loop %one
+  copy 32,32 %b0 [0] = %px [0]
+  copy 32,32 %po [0] = %b0 [0]
+endloop
+%l1 = loop %one
+  copy 32,32 %b0 [0] = %px [2]
+  copy 32,32 %po [1] = %b0 [0]
+endloop

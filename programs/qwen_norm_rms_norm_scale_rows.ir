@@ -1,0 +1,47 @@
+grid 1,1
+%px = param f32 4096
+%pf = param f32 2048
+%pw = param f32 2048
+%po = param f32 4096
+%bx = buffer f32 32,32
+%bf = buffer f32 32,32
+%bw = buffer f32 32,32
+%bo0 = buffer f32 32,32
+%bo1 = buffer f32 32,32
+%one = const i32 1
+%n = const i32 2
+copy 32,32 %bf [0] = %pf [0]
+load 32,1 %rr0 = %bf [0]
+%rrt0 = cast %rr0 to tf32
+%i0 = loop %n
+  %oi0 = mul %i0 %one
+  %wi0 = mod %oi0 %n
+  copy 32,32 %bx [0] = %px [%oi0]
+  load 32,32 %x0 = %bx [0]
+  copy 32,32 %bw [0] = %pw [%wi0]
+  load 32,32 %sc0 = %bw [0]
+  %xt0 = cast %x0 to tf32
+  %y0 = mul %xt0 %rrt0
+  %yf0 = cast %y0 to f32
+  %z0 = mul %yf0 %sc0
+  store 32,32 %bo0 [0] = %z0
+  copy 32,32 %po [%oi0] = %bo0 [0]
+endloop
+%base1 = const i32 2
+copy 32,32 %bf [0] = %pf [1]
+load 32,1 %rr1 = %bf [0]
+%rrt1 = cast %rr1 to tf32
+%i1 = loop %n
+  %oi1 = add %i1 %base1
+  %wi1 = mod %oi1 %n
+  copy 32,32 %bx [0] = %px [%oi1]
+  load 32,32 %x1 = %bx [0]
+  copy 32,32 %bw [0] = %pw [%wi1]
+  load 32,32 %sc1 = %bw [0]
+  %xt1 = cast %x1 to tf32
+  %y1 = mul %xt1 %rrt1
+  %yf1 = cast %y1 to f32
+  %z1 = mul %yf1 %sc1
+  store 32,32 %bo1 [0] = %z1
+  copy 32,32 %po [%oi1] = %bo1 [0]
+endloop

@@ -1,0 +1,36 @@
+grid 1,1
+%pidx = param i32 1024
+%plen = param i32 0
+%pones = param f32 1024
+%pm = param f32 3072
+%bidx = buffer i32 32,32
+%bones = buffer f32 32,32
+%bmask = buffer f32 32,32
+%c5 = const i32 5
+%c31 = const i32 31
+%c32 = const i32 32
+%c1 = const i32 1
+%zi = const i32 0
+%zero = const f32 0
+%m1000 = const f32 -1000
+%l31 = add %plen %c31
+%nb = div %l31 %c32
+copy 32,32 %bidx [0] = %pidx [0]
+load 32,32 %idx = %bidx [0]
+%row = bitshiftright %idx %c5
+%col = bitand %idx %c31
+%colok = eq %col %zi
+copy 32,32 %bones [0] = %pones [0]
+load 32,32 %ones = %bones [0]
+%zeroT = mul %ones %zero
+%negT = mul %ones %m1000
+%b = loop %nb
+  %b32 = mul %b %c32
+  %rem = sub %plen %b32
+  %rowok = cmplt %row %rem
+  %ok = and %rowok %colok
+  %mask = sel %ok %zeroT %negT
+  store 32,32 %bmask [0] = %mask
+  %p = add %b %c1
+  copy 32,32 %pm [%p] = %bmask [0]
+endloop

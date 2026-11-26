@@ -1,0 +1,32 @@
+grid 1,1
+%px = param f32 4096
+%poff = param i32 0
+%ph = param_mut f32 4096
+%b0 = buffer f32 1,32
+%cj0 = const i32 0
+%b1 = buffer f32 1,32
+%cj1 = const i32 1
+%b2 = buffer f32 1,32
+%cj2 = const i32 2
+%one = const i32 1
+%c32 = const i32 32
+%c29 = const i32 29
+%n = const i32 4
+%base = mul %poff %c32
+%p = loop %n
+  %so = mul %p %c32
+  %s = add %so %base
+  %s29 = add %s %c29
+  %sj0 = add %s29 %cj0
+  copy 1,32 %b0 [0] = %px [%sj0]
+  %dj0 = add %so %cj0
+  copy 1,32 %ph [%dj0] = %b0 [0]
+  %sj1 = add %s29 %cj1
+  copy 1,32 %b1 [0] = %px [%sj1]
+  %dj1 = add %so %cj1
+  copy 1,32 %ph [%dj1] = %b1 [0]
+  %sj2 = add %s29 %cj2
+  copy 1,32 %b2 [0] = %px [%sj2]
+  %dj2 = add %so %cj2
+  copy 1,32 %ph [%dj2] = %b2 [0]
+endloop
