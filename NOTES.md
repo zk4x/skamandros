@@ -5185,3 +5185,48 @@ bandwidth-bound kernels (Q4 73.5-98.0 GB/s over true traffic) that is a
 real cost, paid back only by the fusion work above — not by another
 cross-launch trick. No fused body is claimed to exist until it launches.
 
+## 109. Compiler design: fusion instead of state, and how perf work is run (2026-11-26, owner direction)
+
+**No cross-launch persistence (§108).** The launch path guarantees
+nothing survives a launch in L1: every launch reads what its text says
+it reads. The tag/generation machinery is deleted, not repaired.
+
+**L1 reuse is fusion.** If a body wants to read a page once and use it
+for several consumers, that is one kernel doing several things — not two
+kernels passing a page through L1 with an assumption. The kernel language
+is expected to grow until such bodies are expressible at the model's
+shapes: huge, general bodies instead of small kernels that manipulate
+state the compiler cannot guarantee. The current refusals are the
+backlog, in the order they block model-shaped bodies:
+1. fused linear single launch — `TT_ERROR_L1_ARENA` (arena budget, not
+   the math);
+2. the two-launch split's second half — `TT_TODO_CB_READ_OUTSIDE_LOOP`
+   (the looped refill seam, mirror of the run-5 spill refusal);
+3. multi-page `expand` — §105: a 2-page expand wedges the transport at
+   generation 1 on the sim with no loops and no fusion (arrival
+   packetization in `lower.rs::expand_to`);
+4. dense staged prefill at group 4 — `TT_ERROR_L1_ARENA` (group 2 fits).
+Each is a lowering/epilogue fix; none needs a MirOp-set, encoding or
+pass-order change, and one that would is stopped and reported.
+
+**Perf work is attribution first.** A bar is a hot kernel time, measured
+as: compile once, warm once, >=20 forwards on the same compiled kernel
+and inputs, downloads outside the timer; report min/median and spread.
+Never time a compile, a first use, or a download; `wall - download` is
+rejected (negative on the asynchronous path). Each slow family gets an
+attribution that splits the time between fixed per-launch cost (a null
+kernel on the same install against the ~18 us dispatch floor), DRAM at
+the card's recorded draw, Matrix Unit work from the machine IR's MVMUL
+count and fidelity phase, and host plumbing — with the dominant term and
+its arithmetic stated. Fix lanes are split by subsystem so two agents
+cannot edit the same lines: dispatch/runtime/queue/device/pacing vs
+`lower.rs` collectives/`expand_to`. A fix is recorded with before/after
+hot times and the mechanism, never with a moved bar.
+
+**Dtype.** `DType::Bf8` is the canonical 8-bit block-float dtype (§107):
+one mantissa byte per datum, 1088-byte 32x32 page, a pure `Src` operand
+unpacked to BF16 (or TF32 with fp32 dest acc) per tt-metal
+`cunpack_common.h:427-462`; `bfp8` is only a deprecated text spelling.
+The Quasar variant's 1088-byte page descriptor gap is a Quasar-only
+boundary (§106) — the Blackhole program compiles and runs.
+
