@@ -457,6 +457,7 @@ pub mod cb {
         a.word(add(u, u, t));
         a.word(sh(u, p, COUNTERS + 2));
         advance(a, p, WR_PTR, t, v);
+        bump_progress(a, t, u);
         Ok(())
     }
 
@@ -469,7 +470,33 @@ pub mod cb {
         a.word(add(u, u, t));
         a.word(sh(u, p, COUNTERS));
         advance(a, p, RD_PTR, t, v);
+        bump_progress(a, t, u);
         Ok(())
+    }
+
+    /// Bump this tile's progress counter (`crate::device::PROGRESS`) once, at a
+    /// completed page hand-off.
+    ///
+    /// The host's launch wait samples the sum of these words across the grid and
+    /// declares a stall when it stops moving (`Device::await_word`). The bump is
+    /// here, on the hand-off, and not in a wait loop: a counter that moved while
+    /// a role was blocked would be no evidence of progress at all.
+    ///
+    /// Cost, per hand-off: six instructions and one `fence`. `lui`/`addi` build
+    /// the word's address, `lw`/`addi`/`sw` increment it, and the `fence`
+    /// (`0x0ff0_000f`, the same word `reserve_back` polls with) invalidates the
+    /// L0 data cache so the load reads L1 rather than the core's own stale copy
+    /// — without it, a core whose line never invalidates would rewrite the same
+    /// value forever and look stalled while it worked. A hand-off moves at least
+    /// one page (>= 1 KiB) over DRAM or the NoC, hundreds of cycles at the least,
+    /// so this is well under one percent of a hand-off; it is an estimate, not a
+    /// measurement, until the card runs it.
+    fn bump_progress(a: &mut Asm, t: u8, u: u8) {
+        a.word(0x0ff0_000f);
+        a.li(t, crate::device::PROGRESS as u32);
+        a.word(lw(u, t, 0));
+        a.word(addi(u, u, 1));
+        a.word(sw(u, t, 0));
     }
 
     /// `*ptr += n * page_size`, wrapping at `fifo_limit` (tt-metal: the pointer

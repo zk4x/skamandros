@@ -5491,3 +5491,81 @@ No e2e test failed in this change's own paths. The library-only gate is no
 longer reported as sufficient: a commit whose e2e has not compiled is not
 gated, and this one waits for the sibling visibility fix to land before its
 own clean e2e run.
+
+## 113. Launch wait: a dense per-tile progress word, an inner stall bound, and a stall dump (2026-11-26, host + firmware-section 1; sim gated, card owed)
+
+**Why.** A wedge was `TT_ERROR_FIRMWARE_TIMEOUT ... within 60s` and nothing else:
+the 60 s bound is the launch's total time, so it cannot also be the no-progress
+bound. metalium-rs's `DataMover::wait_for`/`dump_stall`
+(`tt-kernels/src/dm.rs:1016-1130`) is the reference shape: a progress word polled
+by the wait, a budget that resets only when it advances, a `TimedOut` that names
+the wait, and a `TT_STALL_DUMP=1` field dump. Our version is `SKAM_STALL_DUMP=1`.
+
+**The word.** `device::PROGRESS = mailbox::MAILBOX_BASE + 0x80` = **0x20080**, the
+same L1 offset on every tile: first free word after the single-core mailbox's
+header (`0x00..0x78`), the host's barrier word (`0x7C`) and `mir::CORE_INFO`
+(`0x100`), below the dump area (`0x2000`). Every role bumps it in
+`riscv::cb::push_back`/`pop_front` (`src/riscv.rs`), i.e. **once per completed cb
+page hand-off** — the reader's publish, each consumer's release, the writer's and
+packer's publish. It is not bumped in a wait loop: a counter moving while a role
+is blocked is no evidence of progress. Lost updates from concurrent roles are
+harmless: the host compares for *change*, never for a count.
+
+**Cost.** Six instructions and one `fence` (`0x0ff0_000f`) per hand-off:
+`lui`/`addi` build 0x20080, `lw`/`addi`/`sw` increment. The fence is required:
+without it a core's L0 data cache can serve its own stale line, so the core would
+rewrite the same value forever and look stalled while it worked (the same
+`invalidate_l1_cache` word `reserve_back` polls with). A hand-off moves >= 1 KiB
+over DRAM/NoC, hundreds of cycles at the least, so this is estimated under 1% of
+a hand-off. **Estimate, not a measurement**: no card was granted. The next card
+run reads it from the launch timing (`SKAM_LAUNCH_TIMING=1`) and the existing
+per-kernel suites.
+
+**The inner bound.** `device::STALL_PROGRESS_TIMEOUT = 5 s`, `min`'d with the
+outer bound so a shortened `SKAM_LAUNCH_TIMEOUT_MS` still reports the named stall
+first. The baseline is taken at the *first* expiry and the abort at the second
+(`Device::await_word`), so a fast launch pays nothing (no grid-wide sample on the
+poll path) and a stall is named after at most 10 s. The 60 s
+`SILICON_LAUNCH_TIMEOUT` is unchanged as the outer backstop. The simulator is
+gated out (`!link.is_simulated()`): its device time advances only through
+`clock`, its bound is already a cycle budget, and a wall clock cannot tell a
+working sim role from a stuck one; the sim keeps the outer bound alone.
+
+**Why the lm head cannot false-abort.** The reader hands off at least one page per
+DRAM page — the documented lm head launch is 1.24 M page pairs — so the grid sum
+moves thousands of times a second for its whole duration; the 5 s inner bound is
+~4 orders of magnitude above the inter-hand-off gap. Compute roles hand off at
+both ends of every kernel. A launch whose roles never hand off a page does not
+exist in this compiler: every lowered body's operands and results cross CBs.
+
+**The message and the dump.** Timeout text (identity stays
+`TT_ERROR_FIRMWARE_TIMEOUT`, no new `ttStatus` variant):
+`TT_ERROR_FIRMWARE_TIMEOUT: tile (x, y) generation N made no progress for 5s:
+0x... is static at 0x..., status 0x..., panic P, progress counter 0x... unmoved
+(the earlier sample was 0x...); the outer bound is 60s`, then, when
+`SKAM_STALL_DUMP=1`, per tile through `read32`: the five launch mailboxes
+`[gen ack status panic]`; B's descriptor `w0..w24`, completion(248),
+ring_wptr(253), ring_rptr(254); both movers'
+`seq done error op l1_addr len qhead qdone qerror qerror_at progress`; the
+barrier `[counter poll ret]`; `niu Noc0/Noc1 [wr_ack rd_resp]`; and on the waited
+tile every non-empty CB's `pages/acked/received`, plus the ring line when the
+tile is the dispatcher ring's. A word that will not read prints `?` and the dump
+continues (metalium's `dump_stall` rule). The `wait_for` timeout (mover
+heartbeat/list, boot waits) prints the same dump and names its static word.
+
+**Gate.** `cargo test --lib`: 201 passed, 0 failed, 3 ignored. e2e on the newest
+sim (`vendor/libttsim_bh.so`): **117 passed, 1 failed, 44 ignored** — the failure
+is a sibling's uncommitted test `zz_looped_two_page_expand_runs_on_the_simulator`
+(`tests/e2e.rs:2544`, `compile: TT_INTERNAL_BUG` 188), raised by the sibling
+`src/lower.rs` hunk "an expand arrival ... never ran" at compile time, before any
+program is encoded; my change cannot reach it (`git show HEAD:tests/e2e.rs` has
+neither new test). With the sibling's own tree that pair is 116+2 tests. The
+stall dump itself is exercised only when a wait fails, so it is **card-exercised
+later**; the sim cannot provoke it by design (it is gated out).
+
+**Carried hunk.** This device.rs commit also carries the D2H lane's two missing
+hunks from `c507df7e1` (`dram_read_interleaved` `fn` -> `pub(crate) fn`, and
+`dram_read` calling `host_dma::admits_download`/`mover_read_interleaved`), which
+the tree needed to compile; they are authored by that lane and disclosed in the
+commit message.
+
