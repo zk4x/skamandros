@@ -148,7 +148,18 @@ pub fn compile_uncached(k: &Kernel) -> Result<Module, ttStatus> {
             });
             match quasar {
                 Ok(program) => module.quasar = Some(program),
-                Err(reason) => module.quasar_refusal = Some(reason),
+                Err(reason) => {
+                    // The module is complete for the chip it was lowered for:
+                    // the Quasar variant is the optional second image, and a
+                    // refusal here must not read as a failed `ttCompile`. The
+                    // encoder has already printed its own reason (with a
+                    // `ttStatus` prefix), so name the consequence before the
+                    // caller sees only that line.
+                    eprintln!(
+                        "libskamandros: the optional Quasar variant of this module was not built ({reason:?}); the Blackhole program is compiled and this is not a compile failure"
+                    );
+                    module.quasar_refusal = Some(reason);
+                }
             }
             module.hash = module_hash(&module);
             return Ok(module);
@@ -542,6 +553,58 @@ copy 32,32 %out [0] = %bo [0]
     fn compiled(text: &str) -> Module {
         let k = Kernel::parse(text).expect("the program parses");
         compile(&k).expect("the program compiles")
+    }
+
+    /// A `Bfp8` page is a `Src` operand the Matrix Unit reads, never a `Dst`
+    /// unpack: the unpacker expands the block-float page into the register file
+    /// (`src_unpack_config`, `DATA_FORMAT_BFP8_B`) and `MVMUL` consumes it.
+    ///
+    /// `programs/bfp8_gather.ir` is `qwen3.8-27b-tenstorrent`'s
+    /// `embed::gather_bfp8_program(128, 512)` verbatim (the decode gather's
+    /// tiny gate shape); the fused `Bfp8_b` GEMM binds its `%w` the same way.
+    /// The test therefore pins both halves of the shape on the real body:
+    /// the program compiles for the card, and its `%w` takes the `Src` path
+    /// (`to_src: true`) with no `Dst` unpack of the bfp8 page anywhere.
+    ///
+    /// A `Bfp8` `Dst` unpack would refuse at the encoder
+    /// (`unpack_config`: "a bfp8 page has no unpack-to-Dst arm"), which is the
+    /// `TT_ERROR_DATAPATH_DTYPE` class a lowering change could reintroduce.
+    /// The Quasar variant of the same machine kernel still refuses (its
+    /// register-format table and its buffer-descriptor page size do not carry a
+    /// 1088-byte page), and that refusal is recorded in `NOTES.md`; it is not
+    /// this program's card path and no assertion here covers it.
+    #[test]
+    fn a_bfp8_gather_page_is_a_src_operand() {
+        let text = include_str!("../programs/bfp8_gather.ir");
+        let k = Kernel::parse(text).expect("the gather program parses");
+        compile_uncached(&k).expect("the gather program compiles for Blackhole");
+        let m = lowered(text);
+        let mut src_unpacks = 0;
+        let mut dst_unpacks = 0;
+        let mut mvmuls = 0;
+        for (_, op) in &m.ops {
+            match op {
+                crate::mir::MirOp::UnpackConfig {
+                    to_src,
+                    dtype: crate::ir::DType::Bfp8,
+                    ..
+                } => {
+                    if *to_src {
+                        src_unpacks += 1;
+                    } else {
+                        dst_unpacks += 1;
+                    }
+                }
+                crate::mir::MirOp::Mvmul { .. } => mvmuls += 1,
+                _ => {}
+            }
+        }
+        assert!(src_unpacks > 0, "the bfp8 page is never unpacked into `Src`");
+        assert_eq!(
+            dst_unpacks, 0,
+            "the bfp8 page is unpacked into `Dst`, which the encoder refuses"
+        );
+        assert!(mvmuls > 0, "no `MVMUL` reads the bfp8 `Src` operand");
     }
 
     /// The machine program after the virtual passes and the lowering, without

@@ -4940,3 +4940,147 @@ under different ids (debug `693e658582d650e6`, previous release
 `aee196db2b493013`, current release `6b767f614f6ed1df`): a changed compiler
 misses old entries, never hits them. No card run: nothing below `load`'s
 return changed, and §102 already proved a served module green on silicon.
+
+## 105. The wedge is the multi-page expand transport, not fusion or pacing (2026-11-26, sim bisection, no card use)
+
+Taken from the fusion-race worktree commit `728c57747` (its §103; main's
+§103 is the cache entry, and the staleness rebase claims §104, so this
+lands as §105). The keeper reproducer
+`zz_expand_two_pages_runs_on_the_simulator` is in that worktree's
+`tests/e2e.rs` and cannot be cherry-picked onto main until the
+uncommitted `tests/e2e.rs` hunks there commit; the datum and the
+diagnosis are recorded here in full meanwhile.
+
+**Datum.** A 2-page `expand` wedges the transport at generation 1 on the
+simulator with zero loops, zero fusion, and block forms throughout; a
+1-page `expand` in the identical skeleton runs bit-exact. The minimal
+reproducer is `zz_expand_two_pages_runs_on_the_simulator` (kept,
+`#[ignore]`-red): grid 2,1, `%ba` filled by two distinct-param-page
+copies via `cores [0, ..]`, `expand %ba [2] [.., ..] from [0, ..]`, one
+1-page `expand` on `%bb`, two matmuls, writer drain. It compiles clean
+and dies at `ttLaunch (warm-up): TT_ERROR_FIRMWARE_TIMEOUT: tile (1, 2)
+did not acknowledge generation 1 at 0x4070c`. Both sim builds agree
+(`ttsim/.../libttsim.so` 11 s, `tt-sim/libttsim_bh.so` 0.13 s — same
+error, so the timeout length is sim-build dispatch, not evidence depth).
+The one-axis-smaller controls all run: single row-expand + matmul, two
+sequential 1-page expands, grid 8x8 1-page expands (`worst |err| 0`).
+
+**Bisection path (intermediates deleted, datums kept here).** One-phase
+only (single nb+k nest + drain) wedges; no-loop two-2-page-expands
+wedges; single 2-page expand wedges. The shared-param-page confound was
+closed first (two copies from distinct param pages wedge identically).
+`sync_cbs` accepts the minimal unfused two-phase text (`Ok(())` at lib
+level with correct fused hand-offs), so placement is exonerated; the
+pacing model is never reached — generation 1 is arrival transport.
+
+**Consequence for the race.** Every gate shape needs 16-page expands;
+no multi-page expand has ever produced values on sim or card in this
+tree. The §102 card wedge (same tile+addr as §90) is now read as this
+same transport class, not a fusion artifact: the UNFUSED single-trip
+two-phase text would wedge identically. Fix direction is
+`lower.rs::expand_to` arrival packetization for N>1 pages (device
+epilogue territory, no MirOp/encoding/pass-order change proposed here),
+verified by un-ignoring the keeper test. Card re-verification of the
+minimal reproducer waits for the owner's reset/clean report; no card
+was touched this session.
+
+**Dead ends this session (do not retry).**
+- Chunk-phase fusion as the wedge cause: the unfused single-trip
+  two-phase program wedges identically on sim. Fusion is exonerated.
+- Cross-trip DONE/credit accounting as the wedge cause: the no-loop
+  single-2-page-expand program has no trips and wedges identically.
+- Same-param-page fill aliasing as the wedge cause: distinct param
+  pages wedge identically.
+
+## 106. The bf8 gather's "refusal" is the Quasar variant; `%w` never leaves the `Src` path (2026-11-26, diagnosis + test + one stderr line; card gate green)
+
+**Order (parent).** Root-cause and fix the bf8 embedding gather
+(`qwen3.8-27b-tenstorrent/src/embed.rs::gather_bfp8_program`) "refused at
+ttCompile with `TT_ERROR_DATAPATH_DTYPE: a Src unpack of dtype Bfp8, which has
+no register format`", on the premise that the gather routes its `%w` through a
+register-format unpack while the green `bfp8::gemm_fused_program` reads it
+directly as a Matrix Unit operand.
+
+**The construct: there is none.** Both programs' machine IR (host-only,
+`SKAM_IR=1`) take the same four lines for `%w`:
+
+```
+unpack: unpack_config u0 src z1stride 0 bfp8
+unpack: setunpackbase cb0 u0 +0
+unpack: unpacr u0 256 flip
+math: mvmul dst1[..], am1 ... flip_b
+```
+
+The gemm's is character-identical (its bfp8 cb is `cb1`, so `u1`'s pair is
+bf16 and `u0`'s is bfp8 in both). Neither program contains an
+`unpack_config ... dst ... bfp8`: `%w` is a `Src` operand whose block-float
+page the unpacker expands, and `MVMUL` reads the bank. The gather's prologue
+(`%psel` once, the mask page, `%po` as a param input, the dummy tail) changes
+nothing about it; its only `Dst` unpack is the f32 mask page
+(`unpack_config u0 dst z1stride 0 f32`).
+
+**Where the line actually comes from.** `compile_uncached` builds the optional
+Quasar image after the Blackhole module (`compile.rs`, the `k.lower_for(Target::
+Quasar)` block). Quasar's `UnpackConfig` arm calls `src_register_format`
+(`encode.rs:3080`), whose table is Bf16/Tf32 only, so the Quasar variant is
+refused and the encoder prints the `ttStatus` line. The refusal is recorded in
+`module.quasar_refusal` and `ttCompile` returns `TT_OK`; the Blackhole encode
+never calls that function (`src_unpack_config` at `encode.rs:1735` has carried
+`DType::Bfp8 => DATA_FORMAT_BFP8_B` as format-identity). Measured with the C
+ABI on the release library, both programs, at the tiny shape and at production
+(`rows = 248320, cols = 5120`): `gather: status=0 err=(none)`,
+`gemm: status=0 err=(none)`. The bare status line is what read as a compile
+failure.
+
+**The one repair, and why it was not taken.** `src_register_format` wants
+`DType::Bfp8 => DATA_FORMAT_BFP8_B` (tt-metal's `get_single_unpack_dst_format`,
+`jit_build/data_format.cpp:141-166`: the dst format starts as the src format and
+is rewritten only for `Float32` and the MX formats; the Blackhole Src arm writes
+the same value). Tried in a probe: the refusal then moves one step to
+`TT_ERROR_UNSUPPORTED: cb 0 has 1088-byte pages, which is not a power of two`
+(the Quasar buffer-descriptor/page path), and the gemm's variant says
+`cb 1 ...`. A complete Quasar variant therefore needs **two encoding/lowering
+pieces, not one**: the `Bfp8` arm in `src_register_format` and 1088-byte page
+support in the Quasar descriptor path. Both are Quasar encoding work on a chip
+this card is not, so per the order the arm was **reverted** — no encoding in the
+tree changed. If Quasar ever carries bfp8 weights, those two are the work and
+the probe datum above is the next failure.
+
+**Changes.** `programs/bfp8_gather.ir` is `gather_bfp8_program(128, 512)`
+verbatim (the card gate's tiny shape); `compile::tests::
+a_bfp8_gather_page_is_a_src_operand` compiles it through `compile_uncached`
+and asserts the machine kernel has at least one bfp8 `UnpackConfig` with
+`to_src`, **zero** with `to_src: false`, and at least one `Mvmul` — a lowering
+change that ever routed `%w` through a `Dst` unpack now fails here before the
+encoder refuses it. `compile_uncached` also prints one line after a Quasar
+variant refusal saying the Blackhole program is compiled and it is not a
+compile failure, so the option's status can no longer be read as a `ttCompile`
+verdict.
+
+**Gates.** `cargo test --lib`: **200 passed, 0 failed, 3 ignored**, including
+the new test. Card, release `libskamandros.so` rebuilt from this tree,
+`SKAM_NO_CACHE=1` so the compile runs on the card instead of a cache hit:
+
+```
+TT_HARDWARE=1 SKAM_NO_CACHE=1 LD_LIBRARY_PATH=/home/x/Dev/rust/skamandros/target/release \
+  flock -w 600 /tmp/opencode/card.lock -c 'timeout 70 <bfp8_gather binary> bfp8_gather_matches_the_host_rows --exact --nocapture'
+libskamandros: running on hardware: /dev/tenstorrent/0, ... DRAM mask 0xf7 ...
+libskamandros: 2 parameter page index(es) did not fold; they are left to the runtime address
+libskamandros: TT_ERROR_DATAPATH_DTYPE: a Src unpack of dtype Bfp8, which has no register format
+libskamandros: the optional Quasar variant of this module was not built (TT_ERROR_DATAPATH_DTYPE); the Blackhole program is compiled and this is not a compile failure
+test bfp8_gather_matches_the_host_rows ... ok
+```
+
+All 32 lanes of 8 token rows exact, rows 1..31 zero. No wedge, one process,
+no retry. The M-row gate (`bfp8_gather_rows_matches_the_host_rows`) is **not**
+green and was not in this order: its program compiles through `sync_cbs` and
+then refuses `TT_ERROR_PACING_DEADLOCK` at the machine passes (`rows compiles`
+probe, `src/zz_gather_probe.rs`, removed). That is a separate body (§25 class,
+two loop bodies / nested hand-off) and is recorded here so it is not mistaken
+for this fix.
+
+**Boundary.** The dead end is closed as: a bfp8 `Src` page compiles on
+Blackhole for both the gather and the fused GEMM; only the optional Quasar
+image refuses, for a register-format arm *and* a page-size reason, and no
+Blackhole construct can produce the `src_register_format` line.
+
