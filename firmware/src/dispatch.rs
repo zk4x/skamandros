@@ -76,6 +76,18 @@ const TXN_IMAGES_MCAST: TxnId = match TxnId::new(7) {
     None => panic!(),
 };
 
+/// The download list's ID must be disjoint from the dispatcher's three
+/// (`dispatch.rs` uses 5, 6, 7) and from the mover's two
+/// (`tt_isa::…::dm::TXN_B`/`TXN_NC`): the generation's `noc::reset` clears
+/// every ID's counter, so a shared ID is the underflow wedge class.
+const _: () = assert!(
+    tt_isa::arch::blackhole::dm::TXN_DOWNLOAD != 5
+        && tt_isa::arch::blackhole::dm::TXN_DOWNLOAD != 6
+        && tt_isa::arch::blackhole::dm::TXN_DOWNLOAD != 7
+        && tt_isa::arch::blackhole::dm::TXN_DOWNLOAD != tt_isa::arch::blackhole::dm::TXN_B
+        && tt_isa::arch::blackhole::dm::TXN_DOWNLOAD != tt_isa::arch::blackhole::dm::TXN_NC
+);
+
 /// Issue one request of the fan-out. NoC #0 alone: alternating the two NoCs
 /// measured four times slower on card 0 (fan-out 9.6 us -> 41.0 us at 120
 /// tiles), which is a cost of this card's NoC #1 for L1-to-L1 writes, not

@@ -817,6 +817,18 @@ pub mod noc {
         read_path().fast
     }
 
+    /// The NIU's read-response count (`NIU_MST_RD_RESP_RECEIVED`, NoC #0): the
+    /// counter a read barrier compares with the reads it issued
+    /// (`ncrisc_noc_reads_flushed`), because the per-ID `REQS_OUTSTANDING`
+    /// counter is write/atomic completion, not reads (`tt_isa::…::niu`'s doc).
+    /// A caller that issued `n` reads waits for this to advance by `n` with
+    /// wrapping arithmetic before it treats the reads as landed.
+    #[inline(always)]
+    pub fn read_responses() -> u32 {
+        // SAFETY: a read-only NIU counter.
+        unsafe { read_volatile(reg(Niu::Noc0, niu::RD_RESP_RECEIVED)) }
+    }
+
     /// Choose the read path for the lists from now on: `false` for the path that
     /// writes every register of initiator 0 per request ([`issue_dram_on`]),
     /// `true` for the fast one ([`issue_read`]). Either way the next request on

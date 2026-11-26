@@ -340,3 +340,93 @@ fn the_card_reads_back_after_a_launch() {
     }
 }
 
+/// The green-direction control for NOTES §114: three launches with **no** host
+/// list between them, then the answer download. A wedge here is the launch
+/// path, not a download between generations.
+///
+/// Card only: `#[ignore]`d because the simulator serves no host DMA.
+/// `TT_HARDWARE=1 LD_LIBRARY_PATH=target/release timeout 70 <bin> --exact
+/// the_card_downloads_only_after_the_last_launch --nocapture`
+#[test]
+#[ignore = "card gate: download only after the last launch (NOTES §114)"]
+fn the_card_downloads_only_after_the_last_launch() {
+    if std::env::var_os("TT_METAL_SIMULATOR").is_some() {
+        println!("simulator: no host DMA");
+        return;
+    }
+    let abi = Abi::load();
+    let page = 4096usize;
+    let module = abi.compile(COPY);
+    let input = abi.alloc(page, page);
+    let output = abi.alloc(page, page);
+    abi.h2d(input, &vec![0u8; page]);
+    for launch in 1..=3 {
+        let start = Instant::now();
+        abi.launch(module, &[input, output]);
+        println!("launch {launch}: acked in {:.3} ms", start.elapsed().as_secs_f64() * 1.0e3);
+    }
+    abi.unload(module);
+
+    let bytes = 192 * page;
+    let tensor = abi.alloc(bytes, page);
+    let pattern: Vec<u8> = (0..bytes)
+        .map(|i| ((i.wrapping_mul(37)) ^ (i >> 5)) as u8)
+        .collect();
+    abi.h2d(tensor, &pattern);
+    use_window(false);
+    let hot = read_us(&abi, tensor, &pattern, 10);
+    use_window(true);
+    let window = read_us(&abi, tensor, &pattern, 5);
+    use_window(false);
+    println!(
+        "after the last launch, 192 pages: card {hot:9.2} us ({:7.1} MiB/s)  window {window:9.2} us ({:7.1} MiB/s)",
+        rate(bytes, hot),
+        rate(bytes, window),
+    );
+    assert!(hot < 10_000.0, "the post-batch read is not the DMA path");
+}
+
+/// The second deciding run for NOTES §114: `SKAM_NO_DISPATCH=1` (the host
+/// starts every tile; no on-card ring) with the same download between
+/// generations. Green here and red with the dispatcher points at the ring
+/// path, not the download list's transaction id.
+///
+/// Card only: `#[ignore]`d because the simulator serves no host DMA.
+/// `SKAM_NO_DISPATCH=1 TT_HARDWARE=1 LD_LIBRARY_PATH=target/release timeout 70
+/// <bin> --exact the_card_downloads_with_the_host_dispatcher --nocapture`
+#[test]
+#[ignore = "card gate: SKAM_NO_DISPATCH=1 with a download between generations (NOTES §114)"]
+fn the_card_downloads_with_the_host_dispatcher() {
+    if std::env::var_os("TT_METAL_SIMULATOR").is_some() {
+        println!("simulator: no host DMA");
+        return;
+    }
+    // SAFETY: one process, one test thread of its own; nothing else reads the
+    // environment while it changes.
+    unsafe { std::env::set_var("SKAM_NO_DISPATCH", "1") };
+    let abi = Abi::load();
+    let page = 4096usize;
+    let module = abi.compile(COPY);
+    let input = abi.alloc(page, page);
+    let output = abi.alloc(page, page);
+    abi.h2d(input, &vec![0u8; page]);
+    let bytes = 192 * page;
+    let tensor = abi.alloc(bytes, page);
+    let pattern: Vec<u8> = (0..bytes)
+        .map(|i| ((i.wrapping_mul(37)) ^ (i >> 5)) as u8)
+        .collect();
+    abi.h2d(tensor, &pattern);
+    use_window(false);
+    for launch in 1..=3 {
+        let start = Instant::now();
+        abi.launch(module, &[input, output]);
+        let ack = start.elapsed().as_secs_f64() * 1.0e3;
+        let hot = read_us(&abi, tensor, &pattern, 3);
+        println!(
+            "launch {launch}: acked in {ack:.3} ms; download {hot:9.2} us ({:7.1} MiB/s)",
+            rate(bytes, hot),
+        );
+    }
+    abi.unload(module);
+}
+

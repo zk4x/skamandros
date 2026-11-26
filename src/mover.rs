@@ -43,6 +43,15 @@ pub const TXN_MCAST: TxnId = match TxnId::new(2) {
     None => panic!("transaction id 2 exists"),
 };
 
+/// The download list's ID (`firmware/src/corpus.rs::service_downloads`) must
+/// be disjoint from the copies' and the collectives': the next generation's
+/// `noc::reset` clears every ID's outstanding counter, and a shared or late
+/// ID is the counter-underflow wedge class (`tt_isa::…::dm::TXN_DOWNLOAD`).
+const _: () = assert!(
+    tt_isa::arch::blackhole::dm::TXN_DOWNLOAD != TXN.index() as u8
+        && tt_isa::arch::blackhole::dm::TXN_DOWNLOAD != TXN_MCAST.index() as u8
+);
+
 /// The words of the launch argument block's head: the grid, the CB interface
 /// table, this tile's NOC word, and the collective tables.
 pub const ARG_HEAD: usize = 8;

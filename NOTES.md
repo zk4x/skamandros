@@ -5743,3 +5743,59 @@ Next measurement: per-tile `reqs_outstanding` **per transaction ID** in the
 stall dump (it prints only the NIU totals today), which separates "the writer's
 write is unanswered" from "the writer waits on a semaphore", plus the two runs
 named under Boundary.
+
+### §114 repair: a disjoint download ID, and reads drained on their own counter (2026-11-26, host + sim green; card runs owed)
+
+The candidate above is now narrowed by the code, not asserted. L1 content is
+excluded: attempt 2 ran on the surviving wedge with a **fresh install**, which
+rewrites the CB interface, arguments, ring, program block and mcast sites on
+that tile, and its first launch still wedged. What survives a process is NIU
+state. Three facts fix the mechanism:
+
+1. `REQS_OUTSTANDING_ID` is **write/atomic completion**, not reads: a read
+   barrier is `RD_RESP_RECEIVED` against the issued count (`tt_isa`
+   `noc.rs`, "Counters.md"). The download list mixes 192 `READ`s with one
+   `HOST_WRITE` under one ID; `noc::wait` therefore covers the write and can
+   return with read responses still in flight.
+2. The next generation's `noc::reset` writes `CLEAR_OUTSTANDING = 0xFFFF` for
+   **every** ID on both of B's NIUs — the one per-generation NIU write the role
+   cores never make (`corpus::run_in` has no reset).
+3. The per-ID counter is 8 bits and wraps silently. Clearing it under an
+   in-flight read, whose completion then decrements it, leaves the ID at 255
+   for good: the state attempt 2 inherited.
+
+`dm::TXN_B = 2` is also the compiled programs' `TXN_MCAST = 2`
+(`src/mover.rs`), so the download shared an ID with a role's collectives.
+
+**Repair.** `dm::TXN_DOWNLOAD = 3`, disjoint from the copies' 1, the
+collectives' 2, the mover's `TXN_B`/`TXN_NC` and the dispatcher's 5/6/7, with
+compile-time refusals of the collision in `tt-isa` (`dm.rs`), `src/mover.rs`
+(against `TXN`/`TXN_MCAST`) and `firmware/src/dispatch.rs` (against 5/6/7).
+`service_downloads` now counts the read requests it issues, and before
+publishing `DONE` drains **both** counters: `noc::wait(TXN_DOWNLOAD)` for the
+writes and `RD_RESP_RECEIVED` advancing by the issued read count (new
+`noc::read_responses`, the `ncrisc_noc_reads_flushed` counter) — at each
+`WAIT` entry and at the end. The dispatcher also drains `TXN_DOWNLOAD`
+immediately before every generation's `noc::reset`, which closes the error
+path and any ack that outlived its list. No path resets the device.
+
+**The two deciding runs**, both card-only and `#[ignore]`d in
+`tests/host_read_rate.rs` (the simulator serves no host DMA), in this order:
+1. `the_card_downloads_only_after_the_last_launch` — three launches, **no**
+   list between them, then the 192-page download. The green-direction control:
+   a wedge here is the launch path, not a list between generations.
+   `TT_HARDWARE=1 LD_LIBRARY_PATH=target/release timeout 70 <bin> --exact
+   the_card_downloads_only_after_the_last_launch --nocapture`
+2. `the_card_downloads_with_the_host_dispatcher` — `SKAM_NO_DISPATCH=1`, the
+   same download after each of three launches. Green here and red with the
+   dispatcher points at the ring path; red here too points at the list's
+   ID/counter accounting, which the repair above targets.
+   `SKAM_NO_DISPATCH=1 TT_HARDWARE=1 LD_LIBRARY_PATH=target/release timeout 70
+   <bin> --exact the_card_downloads_with_the_host_dispatcher --nocapture`
+
+Gates: `cargo test --lib` **201 passed / 0 failed / 3 ignored**;
+`cargo test --test e2e` on the newest sim **117 passed / 0 failed / 45
+ignored**; `exec_b` 11 432 B of the 38 912 B `dm::IMAGE_MAX`. Card not run (the
+board is the owner's reset and the card is with the conv-tap re-test); a wedge
+in either run stops card use and is reported with word, generation and tile,
+no retry.

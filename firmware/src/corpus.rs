@@ -99,6 +99,20 @@ pub fn run_exec(mb: Mailbox, icache_mask: u32) -> ! {
             // A launch starts with both NIUs' transaction counters at zero, so a
             // run that ended on an unanswered acknowledgement (`noc::reset`) does
             // not wedge this tile for the next one.
+            //
+            // The download list's ID is drained first: `CLEAR_OUTSTANDING` under
+            // a request that is still in flight underflows the 8-bit counter
+            // (it wraps silently) and wedges that ID for good -- the class a
+            // host list between generations exposed (NOTES §114). A download
+            // publishes `DONE` only after its own wait, and this covers the
+            // error path and any ack that outlived it.
+            if dispatch {
+                if let Some(txn) = tt_isa::arch::blackhole::noc::niu::TxnId::new(
+                    tt_isa::arch::blackhole::dm::TXN_DOWNLOAD,
+                ) {
+                    crate::noc::wait(txn);
+                }
+            }
             crate::noc::reset();
             // The programs are a DRAM object: when this launch names a module
             // this tile has not loaded, read it out of its record and write it
@@ -276,10 +290,17 @@ fn service_downloads() {
     }
     let usable = unsafe { l1_read32(m.at(dm::USABLE)) };
     let count = unsafe { l1_read32(m.at(dm::LEN)) };
-    let Some(txn) = TxnId::new(dm::TXN_B) else {
+    let Some(txn) = TxnId::new(dm::TXN_DOWNLOAD) else {
         return;
     };
     let me = crate::noc::me(Niu::Noc0);
+    // Reads complete on the NIU-wide response count, not the per-ID
+    // outstanding counter the wait drains (`tt_isa::…::niu`), so the list's
+    // reads are counted and drained explicitly before DONE: a read response
+    // still in flight when the next generation's `noc::reset` clears this ID
+    // would decrement a zero 8-bit counter and wedge it (NOTES §114).
+    let read_base = crate::noc::read_responses();
+    let mut reads_issued = 0u32;
     let mut code = 0u32;
     if count > dm::LIST_MAX {
         code = dm::error::LENGTH;
@@ -307,6 +328,7 @@ fn service_downloads() {
                         crate::noc::issue_dram_on::<false>(
                             r.targ, r.targ_hi, r.ret, r.ret_hi, r.tag, r.ctrl, r.len, txn,
                         );
+                        reads_issued += 1;
                     }
                 }
                 Ok(Entry::Host {
@@ -331,6 +353,9 @@ fn service_downloads() {
                 }
                 Ok(Entry::Wait) => {
                     crate::noc::wait(txn);
+                    while crate::noc::read_responses().wrapping_sub(read_base) < reads_issued {
+                        core::hint::spin_loop();
+                    }
                     publish();
                 }
                 _ => {
@@ -340,8 +365,12 @@ fn service_downloads() {
             }
         }
         if code == 0 {
-            // The list's last host write has landed before DONE is published.
+            // The list's last host write has landed before DONE is published,
+            // and every read's response has come back, on both counters.
             crate::noc::wait(txn);
+            while crate::noc::read_responses().wrapping_sub(read_base) < reads_issued {
+                core::hint::spin_loop();
+            }
         }
     }
     // SAFETY: the mover's mailbox words, inside L1; the host polls DONE.
