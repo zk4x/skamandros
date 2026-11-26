@@ -5383,6 +5383,13 @@ then 192, then 0.949 MiB), bit-exact against the uploaded pattern and
 re-read through the window, rate printed. Not run: the card is held by the
 Bf8 GEMM agent.
 
+**e2e at `94f5743c3` (2026-11-26, newest sim).** That merge brings the
+expand lane's WIP onto main and marks the previously-red
+`zz_looped_two_page_expand_runs_on_the_simulator` `#[ignore]`d (the reproducer
+stays). `cargo test --test e2e` at that HEAD: **117 passed, 0 failed,
+45 ignored** — the skamandros e2e gate is green for this change; the
+"1 failed" rows above are the state of their own commits, before the ignore.
+
 ## 111. A param page written and read back in one launch is refused at compile (2026-11-26, host-only; no card)
 
 **Datum (card, owner reset, loader lane).**
