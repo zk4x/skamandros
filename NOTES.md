@@ -5585,6 +5585,14 @@ neither new test). With the sibling's own tree that pair is 116+2 tests. The
 stall dump itself is exercised only when a wait fails, so it is **card-exercised
 later**; the sim cannot provoke it by design (it is gated out).
 
+**No reset on this path (owner ruling 2026-11-26).** Everything above is
+report-only: `await_word` reads words, samples the progress sum, sets the
+`wedged` latch (which only makes later launches return
+`TT_ERROR_DEVICE_WEDGED`) and returns `Err(TT_ERROR_FIRMWARE_TIMEOUT)`; the
+dump is `read32` only. It never calls `set_core_reset`, `quiesce`,
+`quasar_quiesce` or any ARC/PCIe/FLR recovery, never runs `tt-smi`, and adds no
+automatic recovery of any kind — recovery belongs to the owner.
+
 **Carried hunk.** This device.rs commit also carries the D2H lane's two missing
 hunks from `c507df7e1` (`dram_read_interleaved` `fn` -> `pub(crate) fn`, and
 `dram_read` calling `host_dma::admits_download`/`mover_read_interleaved`), which
