@@ -5144,3 +5144,44 @@ tt-metal's format names rather than this enum variant; the example's
 A future reader looking for the old enum name should read `Bf8`; the `bfp8`
 text spelling remains accepted only for compatibility.
 
+## 108. Owner ruling: no cross-launch L1 persistence; reuse comes from fusion (2026-11-26)
+
+**Decision.** Cross-launch L1 persistence is removed: `plan_persistent`,
+the per-copy tag slots and the tag cb it minted, the install-fingerprint
+tag zeroing, and every test that asserted a resident page survives a
+launch. `tests/persistent.rs` goes with it (its premise *is* the removed
+behaviour: a changed input must return the previous launch's answer).
+
+**Why it was not an optimization.** Tenstorrent L1 is a scratchpad with
+no coherence and no refill: between launches the only guaranteed storage
+is DRAM, and the device writes behind any host-side cache. The skip did
+not ask a cache for a hit; it *elided the DMA the program's dataflow
+requires* (tt-metal's `dataflow_api.h:311-313` requires the write between
+reserve and push every time, and `reader_rotary_embedding_hf_interleaved`
+re-reads every page every trip). CUDA has no comparable mechanism —
+shared memory is per-block and undefined between launches; cross-launch
+reuse there is a hardware cache (transparent, coherent) or a persistent
+kernel that loops inside one launch. Ours was neither, so when an input
+changed the program silently read another launch's page. That is the
+datum class this record already carries four times: `RopeCacheNormAppend`
+13/1024, the norms banded zero factor (153740 at (0,25)), `SsmNormSilu`
+launches 1-6, and the prefill chunk's `[5120,5120,5120,5120]` relaunch.
+A fixed tag scheme (per-handle generations) would have kept the elision
+sound but still kept a mechanism the hardware does not offer.
+
+**What replaces it.** L1 reuse is expressed by *fusion*: one kernel that
+reads a page once and computes everything that needs it, instead of small
+kernels passing state through L1 on the assumption it is still there.
+The kernel language is to grow until such bodies are expressible at the
+model's shapes — the current refusals are the backlog: fused linear
+single-launch `TT_ERROR_L1_ARENA`, the two-launch split's
+`TT_TODO_CB_READ_OUTSIDE_LOOP`, dense staged prefill group 4
+`TT_ERROR_L1_ARENA`, and the multi-page `expand` transport (§105, a
+2-page expand wedges at generation 1 with no loops).
+
+**Cost, stated.** The skip was eliding DRAM re-reads of constant pages;
+without it every launch re-reads what it actually consumes. On the
+bandwidth-bound kernels (Q4 73.5-98.0 GB/s over true traffic) that is a
+real cost, paid back only by the fusion work above — not by another
+cross-launch trick. No fused body is claimed to exist until it launches.
+
