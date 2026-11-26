@@ -219,3 +219,43 @@ Worst genuine kernel red: `qwen_q4_gemm4_fused` card p3 worst 1.393e1 of peak 1.
 
 Compile refusals kept loud, unchanged: `qwen_bfp8_prefill_mcast` (`TT_INTERNAL_BUG: an expand arrival on Cb(1) was waited for but its done count never ran`) and `qwen_gdn_prep_head` (`TT_ERROR_CB_UNBALANCED`).
 
+
+## Card re-run after the host triage (2026-11-26, `scripts/card_run.sh`, `timeout 70`)
+
+**53 fixtures run in 58.63 s**, 49 checked parameters green, 12 red; 2 compile
+refusals, 0 launch-failed, no timeout/no-ack. Card status afterwards:
+`card.wedged` none, `card.session` none, `card.runner` none.
+
+| fixture | card datum (worst / peak, tol) | verdict |
+|---|---|---|
+| `qwen_q4_gemm4_fused` | p3 **1.159e1 / 1.159e1** (tol 1.159e-1), 3803 over | KERNEL suspect; sim cannot run (pacr) |
+| `qwen_q4_gemm4_fused_bf16` | p3 **1.162e1 / 1.162e1** (tol 1.162e-1), 3801 over | KERNEL suspect; sim cannot run |
+| `qwen_q4_gemm4_fused_residual` | p4 **1.159e1 / 1.159e1** (tol 1.159e-1), 3808 over | KERNEL suspect; sim cannot run |
+| `qwen_q4_gemm4_prefill` | p3 **1.112e1 / 1.112e1** (tol 1.112e-1), 26415 over | KERNEL suspect; sim cannot run |
+| `qwen_bfp8_gemm_fused` | p2 **inf / 9.844e-1** (tol 9.844e-3), 1024 over, 252 non-finite | KERNEL (Bf8 unpack path) |
+| `qwen_bfp8_gemm_fused_residual` | p2 **inf / 7.706e0** (tol 7.706e-2), 1024 over, 254 non-finite | KERNEL (Bf8 unpack path) |
+| `qwen_embed_gather_bfp8` | p4 **1.475e5 / 3.857e-2** (tol 3.857e-8), 32 over, only output page 1 (K block 1) | KERNEL (multi-K-block page selection) |
+| `qwen_embed_gather_rows_bfp8` | p4 **7.206e19 / 5.078e-2** (tol 0.0), 2636 over | KERNEL (multi-row/block gather) |
+| `qwen_gdn_scan_head` | p0 **1.949e1 / 6.179e0** (tol 6.179e-2), 240459 over; p10 **1.009e1 / 1.009e1** (tol 1.009e-1), 30667 over | KERNEL/scan body; prep compile-refused |
+
+Bf8 operand exponents are **min 121, max 122** for both the `bfp8_gemm`
+fixtures and both embed fixtures: inside the format, so the `inf` is not an
+operand overflow.
+
+`qwen_embed_gather_bfp8`: output page 0 (K block 0) is green and only page 1
+(K block 1) is wrong (lanes 1024..1055). The second-block operand is the
+model's own `pack_row_pages` page 3 for token 37 (exponents 121..122,
+decoding to the ~1e-2 expected values). The single-block gate is exact and the
+page order matches `plane_pages`/`decode_row`; the suspect is the kernel's
+**multi-K-block page selection**, not the fixture operand.
+
+Bound-only reds, not kernel suspects:
+
+| fixture | card datum | bound finding |
+|---|---|---|
+| `qwen_cast_to_bf16` | p1 **9.184e-40 / 3.390e38** exact, 22 over | use 1e-6 of peak; bf16-max/subnormal not bit-representable |
+| `qwen_ssm_norm_silu_bf16` | p4 **2.500e-1 / 3.650e1** exact, 759 over | use 1e-2 of peak; bf16 pack rounding on an f32-green body |
+
+Compile refusals kept loud: `qwen_bfp8_prefill_mcast`
+(`TT_INTERNAL_BUG: an expand arrival on Cb(1) was waited for but its done count
+never ran`) and `qwen_gdn_prep_head` (`TT_ERROR_CB_UNBALANCED`).
