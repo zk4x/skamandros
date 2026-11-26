@@ -25,6 +25,32 @@
 //! `BIN=$(ls -t target/release/deps/gemm_loop_scale-* | grep -v '\.d$' | head -1)`
 //! `scripts/card_run.sh --timeout 70 -- $BIN --exact --ignored --nocapture
 //!  the_between_generation_download_scale_ladder`
+//!
+//! # Prediction, recorded before the datum
+//!
+//! The download is a fixed 768 KiB; the only surviving code mechanism is its
+//! traffic shifting the previous generation's multi-destination drain against
+//! the next `run_begin`/`noc::reset`. If the flip is total generation publish
+//! bytes (`tiles * K * 2 pages * 4 KiB`), the **first red is the 6-8 MiB band**
+//! — `2x2 x 192` (768 site-trips, 6 MiB) or `12x10 x 8` (960, 7.5 MiB) — and
+//! everything at or below 512 site-trips (4 MiB) is green.
+//!
+//! The mixed points decide the alternatives: `1x1 x 192` red with the small
+//! tile rows green means **K trips per site** (one site's own long publish),
+//! not tiles; `12x10 x 8` red with `2x2 x 192` green means **fan-out edges /
+//! tile count**, not total bytes. `12x10 x 192` is the known red (perf lane,
+//! tile `(1,2)`, generation 70, `0x40e1c` static at `0x00000043`).
+//!
+//! If the ladder reaches `12x10 x 192` with **no red at any point**, that is
+//! the strongest result and it changes the question: the wedge then needs the
+//! *real* body's publish shape, not its size, and the next step is a
+//! byte-for-byte comparison of this looped body's `sync_cbs` blocks against
+//! `bfp8::gemm_fused`'s — not more card runs. Recorded here before the run.
+//!
+//! The simulator's green at `12x10 K=192` is a narrower claim: the sim cannot
+//! reproduce the download family (`admits_download` is false for a simulated
+//! device — no host DMA), so it establishes only that the looped body is not
+//! intrinsically wedging at the real size, not that the ladder is safe.
 
 use std::ffi::{CStr, c_char, c_int, c_void};
 use std::path::{Path, PathBuf};

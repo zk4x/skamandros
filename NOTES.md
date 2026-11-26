@@ -5963,9 +5963,10 @@ size with a 768 KiB answer download between them, ascending by
 `12x10x96`, `12x10x128`, `12x10x192`. The first no-ack ends the ladder with its
 error and the size.
 
-**Prediction (falsifiable, from the surviving timing class).** The download is
-a fixed 768 KiB; the only code mechanism left is its traffic shifting the
-previous generation's multi-destination drain against the next `run_begin` /
+**Prediction (falsifiable, from the surviving timing class; also written into
+the test's own doc comment before the datum).** The download is a fixed
+768 KiB; the only code mechanism left is its traffic shifting the previous
+generation's multi-destination drain against the next `run_begin` /
 `noc::reset`. If the flip is on total generation publish bytes
 (`tiles * K * 2 pages * 4 KiB`), the first red is in the 6-8 MiB band —
 `2x2x192` (768 site-trips, 6 MiB) or `12x10x8` (960, 7.5 MiB) — with
@@ -5975,6 +5976,17 @@ site (one site's own long publish), not tiles; `12x10x8` red with `2x2x192`
 green means tile count (fan-out/worker edges), not total bytes. `12x10x192`
 is the known red (perf lane, tile `(1,2)`, generation 70, `0x40e1c` static at
 `0x00000043`).
+
+**Pre-committed no-red outcome.** If the ladder reaches `12x10x192` with no
+red at any point, that is the strongest result and it changes the question:
+the wedge then needs the real body's **publish shape**, not its size, and the
+next step is a byte-for-byte comparison of this looped body's `sync_cbs`
+blocks against `bfp8::gemm_fused`'s — not more card runs. Recorded now, before
+the run.
+
+The sim's green at `12x10 K=192` is the narrower claim: it establishes only
+that **the looped body is not intrinsically wedging at the real size**, not
+that the ladder is safe (the sim cannot reproduce the download family).
 
 **BUDGET correction.** `src/device.rs:410` is still
 `pub const BUDGET: u64 = 400_000;` in this tree; the `400_000 -> 4_000_000`
