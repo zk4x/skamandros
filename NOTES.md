@@ -4768,3 +4768,104 @@ entry.
 ## 100. bf16 sum/rms gates green on card: f32 acc + widen_tile SEC0 identity restore (2026-11-26, release e2e binary, card oracle)
 
 Pre-existing failures reproduced on clean pre-hook main on card: sum got 20864 vs want 18438.25 (rel 0.13); rms got -0.765625 vs -0.859375 (err 0.094). Root causes, both sim-faithful: (a) bf16-Dst MVMUL accumulation carries per-op round-half-up bias at 11 bits, data/regime-dependent — proved by exact f32 fold vs 20864-reproducing bf16 fold on sim; (b) `widen_tile`'s `MOVA2D` ran under a stale `ADDR_MOD_AB_SEC0_SrcAIncr=8` left by the FPU broadcast threadwords, advancing Src RWC so band 1+ read zeros — sim refused with `tensix_mova2d: invalid src_a_row=64`, silicon returned face-1 zeros (tail token 0 col 16 got 0). Fix is bodies only: both gates rewritten to `acc f32` with bf16 I/O (oracles unchanged/tightened, never loosened), and `widen_tile` re-establishes the SEC0 identity section (SrcA/SrcB Incr/Clear/CR = 0) before `mova2d`. Measured on card (this tree, release e2e): `bf16_sum_row_over_many_tiles` worst error 6.25 vs 256 tolerance; `bf16_rms_norm_runs_on_the_simulator` worst error 0.015625 vs 0.03125 tolerance (2x margin); `AGENT=1 cargo test --lib` 193 passed 0 failed 3 ignored. Temp probes (`zz_temp_widen_face`, `zz_temp_tail_only`, `zz_temp_tail_square`) removed; rms skip restored. Code changes (src/lower.rs, tests/e2e.rs) share files with sibling uncommitted edits and are left uncommitted for the owner to stage; this entry commits alone.
+
+## 101. `ttMemFree`: per-allocation device-DRAM free (2026-11-26, owner-ordered; sim gate green, no card)
+
+**Order.** zyx OOM follow-up needs a `ttMemFree` ABI entry so the Tenstorrent
+backend's `dispose` can reclaim instead of forgetting (zyx NOTES `e9851d37`:
+CUDA `Pool::dispose` is "the only VRAM reclamation", TT `dispose` is a lie —
+"the DRAM stays reserved until `ttRelease`"). This session adds the skamandros
+side only; the zyx `dispose` wiring is the OOM agent's follow-up. MirOp set,
+encodings and pass order untouched.
+
+**Form.** The allocator was bump-only (`dram_used` cursors, `interleaved`
+append-only), so a freed byte had nowhere to go. Now: `Device::dram_free`,
+per-channel free extents `(base, len)` reset together with the cursors
+(`reset_dram`, all four bring-up sites); `Interleaved` gains `bytes` + a
+`live` tombstone flag. `alloc_interleaved` plans all channels before booking
+(free-list first fit, aligned up 64 like the bump path, else the cursor) and
+commits, so a short channel leaves cursors and free lists untouched.
+`free_tensor` validates the tag, the index range and liveness, recomputes the
+exact per-channel shares via `striped_share`, pushes them, and marks the slot
+dead. Handles never alias: the slot stays a tombstone and `interleaved_at`
+hides dead slots, so the two transfer paths, the mover batch path and the
+launch arg table all refuse a freed handle with their existing loud messages
+(amended to say freed handles name nothing).
+
+**Loudness (same conventions as the alloc path).** Untagged value, unknown
+index, double free → `TT_ERROR_DRAM_RANGE` with `eprintln!` naming the handle
+(mirrors `dram_write_interleaved`'s unknown-handle refusal and
+`ttModuleUnload`'s never-double-free rule). No new `error_reasons.rs`
+offenders: the offender list is byte-identical to the pristine tree (7
+pre-existing, line-shifted only). `build.rs` gains the C declaration
+(`ttStatus ttMemFree(uint64_t handle, char **err)`); the build refuses a new
+ABI entry without one. `alloc_dram` (program-cache arenas) stays bump-only by
+choice: those records are never freed, and every freed tensor extent stays
+available to tensor allocs.
+
+**Measured.** `tests/mem_free.rs` through the `dlopen`ed `.so` on ttsim
+(release_bh, 0.04 s): alloc 1 MiB → pattern via H2D → free → double-free /
+untagged / out-of-range / post-free-transfer all refused with 120 → realloc
+same shape returns a *fresh* handle whose D2H is the original pattern (proves
+the same device bytes came back) → free → release. No launch, so sim is the
+exact code path the card uses; no card run spent. Full-suite sim run for the
+alloc-path edits: see the commit message.
+
+**For the OOM agent (zyx side, do not do from here).** The entry point is
+`ttMemFree` in `skamandros.h` (generated): C signature
+`ttStatus ttMemFree(uint64_t handle, char **err)`; Rust FFI shape
+`unsafe extern "C" fn(u64, *mut *mut c_char) -> i32`, same as the existing
+`ttMemcpyH2D` loader pattern at `zyx/src/backend/tenstorrent.rs:113-117`.
+Call it from `TTMemoryPool::dispose` once per free-bucket chunk, with the
+handle that chunk's `ttMemAlloc` returned; after `ttMemFree` returns OK the
+handle is dead (reuse is refused) and an identical `ttMemAlloc` reuses the
+bytes. Note the pool-side precondition this ABI does not check: launches are
+synchronous, so a chunk freed at a death is safe — but only because nothing
+is queued; a future async dispatch would need the CUDA-style drain fence.
+
+## 102. Host compile cache: program text to encoded module, on disk (2026-11-26, host + sim gates green; card owed)
+
+**Change.** New `src/host_cache.rs` (`load`/`store`), hooked in front of the
+pipeline in `compile::compile` (the old body is `compile_uncached`), plus
+`mod host_cache` in `lib.rs` and `PartialEq, Eq` on `Module`. Nothing else
+touched: no MirOp, no encoding, no pass order. `compile::compile` is the entry
+point every caller (the C ABI's `ttCompile`, the lib tests, the e2e harness
+through the `.so`) already uses, so the cache needs no call-site changes.
+
+**Key/value, mirroring the C backend's `.so` cache (`zyx/src/backend/c.rs`).**
+Key = the canonical program text (`Kernel::to_string`, so two spellings share
+the entry and the key is stable across processes) hashed with FNV-1a over
+bytes — deterministic, unlike `DefaultHasher`'s per-process seed — plus
+`COMPILE_CACHE_VERSION`, bumped on every renderer/encoder change exactly like
+`C_CODEGEN_VERSION`, because the text cannot see a codegen fix. Value = the
+manually encoded `Module` (words, grid, params, cbs, quasar program/refusal).
+`ttStatus` crosses as its `repr(C)` discriminant; the payload's FNV hash is
+verified before decode, so the `transmute` only ever sees bytes the compiler
+stored from a live variant. Directory, gating and atomic publish are the C
+conventions verbatim: `$XDG_CONFIG_HOME` (absolute) else `~/.config`, then
+`zyx/cache/skamandros`; off under `ZYX_NO_CACHE` (plus `SKAM_NO_CACHE`, and
+`SKAM_IR`/`SKAM_WORDS` so IR dumps always compile fresh, like the C
+`debug_asm` skip); temp-with-pid in the cache dir renamed into place, so a
+concurrent process never reads a partial file. `SKAM_CACHE_DIR` overrides the
+dir for hermetic tests. A stale entry (bad magic/version/key/length/payload
+hash, undecodable payload) is refused loudly — named on stderr and deleted —
+and reported as a miss; a hit is logged with the word count. This cache is the
+compile cache, not the residency cache: `program_cache.rs` is the on-card DRAM
+arena, keyed by module hash for the dispatcher.
+
+**Gates (host, this tree, release).** `cargo test --lib`: **196 passed, 0
+failed, 3 ignored** (was 193 + the 3 new `host_cache` tests). New tests:
+`cached_module_is_bit_identical_to_fresh_compile` (store → load asserts
+field-wise equality with a fresh `compile_uncached`), plus the two refusal
+paths (version bump and a flipped payload byte both miss and delete the file).
+Two-process harness: `compile::tests::a_copy_kernel_carries_a_quasar_program`
+run twice under a fresh `SKAM_CACHE_DIR` — first process stores silently,
+second logs `host compile cache hit ... (215 program words)` and passes.
+Sim end-to-end through the shipped `.so`:
+`a_copy_kernel_runs_on_the_simulator` cold (miss, compiles, 8 KiB
+DRAM→L1→DRAM round-trip byte-identical) then warm (logs the hit for its own
+key, `295 program words`, same byte-identical assert green).
+
+**Owed.** One card run of the same copy test with the cache warm: the launch
+must log the hit and come back byte-identical. One tiny gate max, queued via
+`flock`, after the sibling card jobs drain.

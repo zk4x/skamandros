@@ -78,7 +78,7 @@ pub struct QuasarProgram {
 
 /// One compiled kernel: the mover programs, the three compute programs, the
 /// grid they run over, and the parameters the launch supplies.
-#[derive(Debug, Clone, Default)]
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct Module {
     /// The grid extents, in tiles along x and y.
     pub grid: [GridTerm; 2],

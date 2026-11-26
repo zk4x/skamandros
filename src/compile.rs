@@ -10,9 +10,29 @@ use crate::status::ttStatus;
 
 pub use crate::module::{GridTerm, Module, ParamKind};
 
-/// Compile one program: the virtual passes, their check, the lowering, the
-/// machine passes, the allocation and the render — in that order, and nothing
-/// else.
+/// Compile one program, through the host compile cache
+/// (`crate::host_cache`): a hit returns the stored module without compiling,
+/// a miss (or a loudly refused stale entry) compiles fresh and stores the
+/// result.
+///
+/// Every refusal is an error, never a partial module.
+pub fn compile(k: &Kernel) -> Result<Module, ttStatus> {
+    // The canonical text is the key: two spellings of one program share the
+    // entry, and the key is stable across processes.
+    let text = k.to_string();
+    if let Some(module) = crate::host_cache::load(&text) {
+        return Ok(module);
+    }
+    let module = compile_uncached(k)?;
+    crate::host_cache::store(&text, &module);
+    Ok(module)
+}
+
+/// Compile one program without consulting the host compile cache: the
+/// virtual passes, their check, the lowering, the machine passes, the
+/// allocation and the render — in that order, and nothing else.
+///
+/// [`compile`] is the entry point; this is the pipeline it runs on a miss.
 ///
 /// The kernel config block is the reserved minimum
 /// ([`tt_isa::arch::blackhole::l1::KERNEL_CONFIG_MIN`]) unless the module's
@@ -23,7 +43,7 @@ pub use crate::module::{GridTerm, Module, ParamKind};
 /// fit (`bh_hal_tensix.cpp:44,57,71`).
 ///
 /// Every refusal is an error, never a partial module.
-pub fn compile(k: &Kernel) -> Result<Module, ttStatus> {
+pub fn compile_uncached(k: &Kernel) -> Result<Module, ttStatus> {
     // A `loop ... unroll` body is written out first: everything after it sees
     // one straight-line copy per trip, with the induction folded, exactly as if
     // the program had spelled the trips itself.
@@ -66,8 +86,8 @@ pub fn compile(k: &Kernel) -> Result<Module, ttStatus> {
     let mut block = u32::try_from(tt_isa::arch::blackhole::l1::KERNEL_CONFIG_MIN)
         .map_err(|_| ttStatus::TT_ERROR_L1_ARENA)?;
     for _ in 0..16 {
-        let data_base = u32::try_from(base + u64::from(block))
-            .map_err(|_| ttStatus::TT_ERROR_L1_ARENA)?;
+        let data_base =
+            u32::try_from(base + u64::from(block)).map_err(|_| ttStatus::TT_ERROR_L1_ARENA)?;
         let mut machine = k.lower_at(data_base)?;
         passes(&mut machine)?;
         let mut module = machine.render(data_base)?;
@@ -398,7 +418,9 @@ fn check_param_mut(k: &Kernel, written: &[u32]) -> Result<(), ttStatus> {
                 if !written.contains(&ordinal) {
                     let status = ttStatus::TT_ERROR_PARAM_MUT_UNWRITTEN;
                     let name = k.names.get(&id).map(String::as_str).unwrap_or("?");
-                    eprintln!("libskamandros: {status}: parameter {ordinal} ({name}, {id:?}) is declared param_mut but the program never writes it; declare it param if it is read-only");
+                    eprintln!(
+                        "libskamandros: {status}: parameter {ordinal} ({name}, {id:?}) is declared param_mut but the program never writes it; declare it param if it is read-only"
+                    );
                     return Err(status);
                 }
                 ordinal += 1;

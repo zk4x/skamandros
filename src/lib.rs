@@ -18,6 +18,7 @@ mod debug;
 mod device;
 mod encode;
 mod fuse_matmul_transpose;
+mod host_cache;
 mod host_dma;
 mod ir;
 mod kmd;
