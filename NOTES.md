@@ -5339,6 +5339,16 @@ both commits. The test does not exist at `c507df7e1` or `0096e3540`
 (`git grep` empty), so it is the sibling's WIP tripping an older refusal,
 not this change.
 
+**e2e re-run at the landing commit (2026-11-26).** `491e83366` lands the two
+`device.rs` hunks above (visibility + `admits_download`/`mover_read_interleaved`)
+in the stall-dump lane, and the tree compiles without local edits.
+`TT_METAL_SIMULATOR=/home/x/Dev/rust/skamandros/vendor/libttsim_bh.so
+cargo test --test e2e` at that HEAD: **117 passed, 1 failed, 44 ignored** —
+the one failure is the same `zz_looped_two_page_expand_runs_on_the_simulator`
+(`188 TT_INTERNAL_BUG`, absent at HEAD, pre-existing on the parent as above).
+So the D2H read change is e2e-gated: 116/0/44 clean, plus the one known
+sibling red in the shared working tree.
+
 ## 111. A param page written and read back in one launch is refused at compile (2026-11-26, host-only; no card)
 
 **Datum (card, owner reset, loader lane).**
