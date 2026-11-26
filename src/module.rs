@@ -142,12 +142,6 @@ pub struct Module {
     /// coordinate per logical `(x, y)` ([`crate::mir::COORDS_WORDS`] words),
     /// zero when the program has no collective.
     pub coords: u32,
-    /// Byte address of the residency tag page: one word per resident slot,
-    /// zero when the program holds no cross-launch resident. The host zeroes
-    /// it once per module installation, so the first launch misses every
-    /// tag; every word the mover sets then survives across launches until
-    /// another module's install zeroes its own region.
-    pub tag_base: u32,
     /// The cbs the table describes, in base-address order.
     pub cbs: Vec<crate::mir::CbInfo>,
     /// The CB interface words every tile's B installs from its own L1

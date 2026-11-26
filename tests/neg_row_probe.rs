@@ -25,12 +25,10 @@ type Compile =
     unsafe extern "C" fn(*const c_char, usize, *mut *mut c_void, *mut *mut c_char) -> c_int;
 type ModuleUnload = unsafe extern "C" fn(*mut c_void, *mut *mut c_char) -> c_int;
 type Free = unsafe extern "C" fn(*mut c_char);
-type MemAlloc =
-    unsafe extern "C" fn(u64, u64, *mut u64, *mut *mut c_char) -> c_int;
+type MemAlloc = unsafe extern "C" fn(u64, u64, *mut u64, *mut *mut c_char) -> c_int;
 type MemcpyH2D = unsafe extern "C" fn(u64, *const u8, usize, *mut *mut c_char) -> c_int;
 type MemcpyD2H = unsafe extern "C" fn(*mut u8, u64, usize, *mut *mut c_char) -> c_int;
-type Launch =
-    unsafe extern "C" fn(*mut c_void, *const u64, usize, *mut *mut c_char) -> c_int;
+type Launch = unsafe extern "C" fn(*mut c_void, *const u64, usize, *mut *mut c_char) -> c_int;
 type Release = unsafe extern "C" fn(*mut *mut c_char) -> c_int;
 
 const TT_OK: c_int = 0;
@@ -108,7 +106,9 @@ fn take_error(free: Symbol<Free>, err: *mut c_char) -> String {
     if err.is_null() {
         return "(no error text)".to_string();
     }
-    let s = unsafe { CStr::from_ptr(err) }.to_string_lossy().into_owned();
+    let s = unsafe { CStr::from_ptr(err) }
+        .to_string_lossy()
+        .into_owned();
     unsafe { free(err) };
     s
 }
@@ -212,10 +212,7 @@ fn run_text(text: &str, host: &[f32]) -> Vec<f32> {
 
 /// The row's 32 datums in lane order: face 0 row first, then face 1 row.
 fn row_lanes(tile: &[f32]) -> Vec<f32> {
-    HALF0
-        .chain(HALF1)
-        .map(|o| tile[o])
-        .collect()
+    HALF0.chain(HALF1).map(|o| tile[o]).collect()
 }
 
 #[test]

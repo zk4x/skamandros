@@ -30,7 +30,7 @@ use crate::status::ttStatus;
 /// The cache file's codec version. This is the *format*, not the compiler:
 /// a codec change makes old files undecodable (a miss), while a compiler
 /// change is keyed by [`compiler_id`] below.
-const FORMAT_VERSION: u32 = 1;
+const FORMAT_VERSION: u32 = 2;
 
 /// The record's first word, so a reader of the wrong file refuses instead of
 /// decoding garbage.
@@ -267,7 +267,6 @@ fn encode(module: &Module) -> Vec<u8> {
     e.u32(module.mcast_base);
     e.u32(module.mcast_sites);
     e.u32(module.coords);
-    e.u32(module.tag_base);
     e.u64(module.cbs.len() as u64);
     for cb in &module.cbs {
         e.dtype(cb.dtype);
@@ -448,7 +447,6 @@ fn decode(payload: &[u8]) -> Option<Module> {
         mcast_base: d.u32()?,
         mcast_sites: d.u32()?,
         coords: d.u32()?,
-        tag_base: d.u32()?,
         cbs: {
             let n = d.u64()?;
             if n > 1 << 16 {

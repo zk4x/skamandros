@@ -20,9 +20,9 @@
 //! resident executor on the core runs the generation it sees
 //! (tt-metal's launch message and kernel-text offset).
 
+use std::sync::Arc;
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::Arc;
 
 use crate::compile::Module;
 use crate::device::Device;
@@ -282,7 +282,9 @@ fn quasar_launch(
         return Err(ttStatus::TT_ERROR_UNSUPPORTED);
     };
     if program.reader.is_empty() && program.writer.is_empty() {
-        eprintln!("libskamandros: this Quasar program has no reader and no writer, so a launch has no movers to run");
+        eprintln!(
+            "libskamandros: this Quasar program has no reader and no writer, so a launch has no movers to run"
+        );
         return Err(ttStatus::TT_ERROR_EMPTY_MODULE);
     }
     // The logical grid the module asks for, as physical tiles, row-major. Each
@@ -333,7 +335,11 @@ fn quasar_launch(
             let ack = harts.last().map(|(h, _)| *h) == Some(*hart);
             let image = quasar_finish(words.clone(), ack);
             if 4 * image.len() as u32 > QUASAR_IMAGE_STRIDE {
-                eprintln!("libskamandros: a mover's image is {} words; a Quasar image slot holds {} words", image.len(), QUASAR_IMAGE_STRIDE / 4);
+                eprintln!(
+                    "libskamandros: a mover's image is {} words; a Quasar image slot holds {} words",
+                    image.len(),
+                    QUASAR_IMAGE_STRIDE / 4
+                );
                 return Err(ttStatus::TT_ERROR_PROGRAM_AREA_SIZE);
             }
             device.stage_words(u64::from(*at), &image)?;
@@ -354,7 +360,11 @@ fn quasar_launch(
             let at = QUASAR_COMPUTE_BASE + QUASAR_TRISC_IMAGE_STRIDE * u32::from(trisc);
             let image = quasar_compute_image(words, args_reader(module));
             if 4 * image.len() as u32 > QUASAR_TRISC_IMAGE_STRIDE {
-                eprintln!("libskamandros: TRISC{trisc}'s image is {} words; a Quasar TRISC image slot holds {} words", image.len(), QUASAR_TRISC_IMAGE_STRIDE / 4);
+                eprintln!(
+                    "libskamandros: TRISC{trisc}'s image is {} words; a Quasar TRISC image slot holds {} words",
+                    image.len(),
+                    QUASAR_TRISC_IMAGE_STRIDE / 4
+                );
                 return Err(ttStatus::TT_ERROR_PROGRAM_AREA_SIZE);
             }
             device.stage_words(u64::from(at), &image)?;
@@ -417,7 +427,6 @@ fn quasar_compute_image(words: &[u32], args: u32) -> Vec<u32> {
     image.push(crate::riscv::jal(reg::ZERO, 0));
     image
 }
-
 
 /// The device-wide ring's bytes for an argument width: eight slots, aligned so
 /// the dense program staging area starts on a 64-byte boundary.
@@ -773,7 +782,11 @@ pub fn host_dram_bytes() -> Result<u64, ttStatus> {
 /// and no string error.
 pub fn launch(module: &Module, params: &[u64]) -> Result<(), ttStatus> {
     if module.params.len() != params.len() {
-        eprintln!("libskamandros: the launch passed {} parameters; the module declares {}", params.len(), module.params.len());
+        eprintln!(
+            "libskamandros: the launch passed {} parameters; the module declares {}",
+            params.len(),
+            module.params.len()
+        );
         return Err(ttStatus::TT_ERROR_ARGUMENT);
     }
     let grid = resolve_grid(module, params)?;
@@ -781,7 +794,9 @@ pub fn launch(module: &Module, params: &[u64]) -> Result<(), ttStatus> {
         && module.writer.is_empty()
         && module.cores.iter().all(Vec::is_empty)
     {
-        eprintln!("libskamandros: the module has no reader, no writer and no compute program, so there is nothing to launch");
+        eprintln!(
+            "libskamandros: the module has no reader, no writer and no compute program, so there is nothing to launch"
+        );
         return Err(ttStatus::TT_ERROR_UNSUPPORTED);
     }
     with_device(|device| {
@@ -869,9 +884,10 @@ impl Pending {
     /// The `(tile, generation)` each cell reports.
     pub fn cells(&self) -> impl Iterator<Item = (NocCoord, u32)> + '_ {
         self.cells.iter().map(|cell| match *cell {
-            Cell::Ack { tile, generation } | Cell::Done { tile, generation, .. } => {
-                (tile, generation)
-            }
+            Cell::Ack { tile, generation }
+            | Cell::Done {
+                tile, generation, ..
+            } => (tile, generation),
         })
     }
 
@@ -967,8 +983,12 @@ fn debug_niu(device: &mut Device, when: &str) {
     let reqs = niu::reqs_outstanding(crate::mover::TXN);
     let outgoing = 0x0200 + (32 + crate::mover::TXN.index() as u64) * 4;
     for (name, base) in [("Noc0", niu::NOC0_BASE), ("Noc1", niu::NOC1_BASE)] {
-        let acked = device.read32(base + niu::WR_ACK_RECEIVED).unwrap_or(0xdead_beef);
-        let rd = device.read32(base + niu::RD_RESP_RECEIVED).unwrap_or(0xdead_beef);
+        let acked = device
+            .read32(base + niu::WR_ACK_RECEIVED)
+            .unwrap_or(0xdead_beef);
+        let rd = device
+            .read32(base + niu::RD_RESP_RECEIVED)
+            .unwrap_or(0xdead_beef);
         let out = device.read32(base + reqs).unwrap_or(0xdead_beef);
         let going = device.read32(base + outgoing).unwrap_or(0xdead_beef);
         eprintln!(
@@ -1077,7 +1097,8 @@ fn run(
         }
         return result;
     }
-    let result = run_begin(device, module, params, grid).and_then(|pending| pending.await_all(device));
+    let result =
+        run_begin(device, module, params, grid).and_then(|pending| pending.await_all(device));
     if result.is_err() {
         // A failed launch is a status, not a wedged tile: stop the cores this
         // launch started and clear the mailboxes it wrote before returning, so
@@ -1114,7 +1135,10 @@ fn grid_eval(
         GridTerm::Param(index) => {
             let index = *index as usize;
             if module.params.get(index) != Some(&crate::compile::ParamKind::Scalar) {
-                eprintln!("libskamandros: a grid term names parameter {index}, which is {:?}; only a scalar parameter can be a grid extent", module.params.get(index));
+                eprintln!(
+                    "libskamandros: a grid term names parameter {index}, which is {:?}; only a scalar parameter can be a grid extent",
+                    module.params.get(index)
+                );
                 return Err(ttStatus::TT_ERROR_GRID);
             }
             let word = *params.get(index).ok_or(ttStatus::TT_ERROR_ARGUMENT)?;
@@ -1145,7 +1169,9 @@ fn grid_eval(
                     .checked_shr(u32::try_from(b).map_err(|_| ttStatus::TT_ERROR_GRID)?)
                     .ok_or(ttStatus::TT_ERROR_GRID)?,
                 _ => {
-                    eprintln!("libskamandros: grid expression uses {op:?}, which has no grid evaluation");
+                    eprintln!(
+                        "libskamandros: grid expression uses {op:?}, which has no grid evaluation"
+                    );
                     return Err(ttStatus::TT_ERROR_GRID);
                 }
             }
@@ -1300,7 +1326,10 @@ fn run_begin(
                     }
                     polls += 1;
                     if polls == BARRIER_POLLS {
-                        eprintln!("libskamandros: the DRAM barrier word at offset {DRAM_BARRIER:#x} of channel {channel} still reads {:#010x}, not {flag:#010x}: the host's writes are not reaching that channel", u32::from_le_bytes(back));
+                        eprintln!(
+                            "libskamandros: the DRAM barrier word at offset {DRAM_BARRIER:#x} of channel {channel} still reads {:#010x}, not {flag:#010x}: the host's writes are not reaching that channel",
+                            u32::from_le_bytes(back)
+                        );
                         return Err(ttStatus::TT_ERROR_DEVICE);
                     }
                 }
@@ -1362,7 +1391,11 @@ fn run_begin(
         );
     }
     if 4 * args_words as u64 > u64::from(crate::device::ARGS_BLOCK) {
-        eprintln!("libskamandros: one argument block is {args_words} words ({} bytes), more than the {}-byte block", 4 * args_words, crate::device::ARGS_BLOCK);
+        eprintln!(
+            "libskamandros: one argument block is {args_words} words ({} bytes), more than the {}-byte block",
+            4 * args_words,
+            crate::device::ARGS_BLOCK
+        );
         return Err(ttStatus::TT_ERROR_PROGRAM_AREA_SIZE);
     }
     // One fan-out list: every non-root tile, started by the root and reporting
@@ -1384,7 +1417,11 @@ fn run_begin(
         .collect();
     timing.add("grid plan", mark);
     if u64::from(GROUPS_STRIDE) > u64::from(crate::device::GROUPS_BYTES) {
-        eprintln!("libskamandros: the fan-out list needs {} bytes, more than the {}-byte list region", GROUPS_STRIDE, crate::device::GROUPS_BYTES);
+        eprintln!(
+            "libskamandros: the fan-out list needs {} bytes, more than the {}-byte list region",
+            GROUPS_STRIDE,
+            crate::device::GROUPS_BYTES
+        );
         return Err(ttStatus::TT_ERROR_PROGRAM_AREA_SIZE);
     }
     // The tile whose B fans the next launch out from: the grid's first tile,
@@ -1394,23 +1431,8 @@ fn run_begin(
     // compute.
     let dispatcher = tiles[0].1;
     let fingerprint = module.hash.rotate_left(17) ^ (u64::from(grid[1]) << 32) ^ u64::from(grid[0]);
-    // Cross-launch residency tags: zeroed when this installation is new,
-    // so the first launch misses every tag. The key is the install
-    // fingerprint: same-module relaunches skip this, and a module switch
-    // zeroes the incoming module's page (which also covers an address
-    // alias with the outgoing module's pages). Non-dispatchable launches
-    // forget the install, so they zero — and miss — every time.
-    if module.tag_base != 0 && device.installed() != Some(fingerprint) {
-        let mark = timing.started();
-        let zeros = vec![0u32; 1024];
-        for (_, tile) in &tiles {
-            device.select(*tile);
-            device.stage_words(u64::from(module.tag_base), &zeros)?;
-        }
-        timing.add("tag zeroing", mark);
-    }
-    let dispatchable =
-        interface.len() as u32 <= IFACE_TABLE_BYTES / 4 && args_words as u32 <= DESC_SCRATCH_CAPACITY;
+    let dispatchable = interface.len() as u32 <= IFACE_TABLE_BYTES / 4
+        && args_words as u32 <= DESC_SCRATCH_CAPACITY;
     // The device-wide ring is one region at the staging base; a module needs
     // its argument width to fit the installed slots, and a module with a
     // collective needs its per-tile tables staged, which a ring launch does not
@@ -1419,20 +1441,18 @@ fn run_begin(
     // over tiles that are already configured. A grid that reaches a tile not
     // yet configured stages that tile once, in the loop below.
     let compatible = |ring: crate::device::Ring| {
-        (args_words as u32) <= ring.args_words
-            && module.mcast_sites == 0
-            && module.coords == 0
+        (args_words as u32) <= ring.args_words && module.mcast_sites == 0 && module.coords == 0
     };
-    let ring_reuse = dispatchable
-        && !dispatch_disabled()
-        && device.ring().is_some_and(compatible);
+    let ring_reuse = dispatchable && !dispatch_disabled() && device.ring().is_some_and(compatible);
     // Only one full installation's ring/descriptor may exist at a time. A
     // different width or grid replaces it once every queued slot has finished:
     // the host waits for the slot's done word (tt-metal's host waits for the
     // launch's go signal before it reuses a launch-message slot), so a module
     // that follows another installation is never refused.
     let ring = if ring_reuse {
-        let ring = device.ring().expect("ring_reuse requires an installed ring");
+        let ring = device
+            .ring()
+            .expect("ring_reuse requires an installed ring");
         if debug_enabled() {
             eprintln!(
                 "[launch] ring cached: dispatcher ({}, {}) base {:#x} depth {} stride {} args_words {} head {}",
@@ -1505,8 +1525,7 @@ fn run_begin(
                     outstanding_count,
                 );
                 let started = std::time::Instant::now();
-                if let Err(status) =
-                    device.await_done(mb, ring_done_at(previous, slot), generation)
+                if let Err(status) = device.await_done(mb, ring_done_at(previous, slot), generation)
                 {
                     eprintln!(
                         "libskamandros: {status}: module {:#x} cannot install on the ring of tile ({}, {}): slot {slot} generation {generation} was never acknowledged (done word {done}) after {:?}",
@@ -1522,7 +1541,11 @@ fn run_begin(
         let ring = crate::device::Ring {
             dispatcher,
             base: PROGRAM_AREA,
-            depth: if dispatchable { crate::device::RING_DEPTH } else { 1 },
+            depth: if dispatchable {
+                crate::device::RING_DEPTH
+            } else {
+                1
+            },
             // One stride for every module, so a slot lands where the installed
             // B already looks (`device::RING_SLOT_BYTES`): the ring is a device
             // structure, not a per-module one.
@@ -1576,7 +1599,11 @@ fn run_begin(
         let status = ttStatus::TT_ERROR_PROGRAM_AREA_SIZE;
         eprintln!(
             "libskamandros: {status}: ring {} bytes at {:#x} plus {} bytes of fan-out lists and {} bytes of dense staging ends at {staging_end:#x}, past the data arena at {:#x}",
-            if dispatchable { ring_bytes_for(ring.args_words) } else { 0 },
+            if dispatchable {
+                ring_bytes_for(ring.args_words)
+            } else {
+                0
+            },
             ring.base,
             crate::device::GROUPS_BYTES,
             crate::device::STAGE_MIN.max(packed),
@@ -1666,7 +1693,11 @@ fn run_begin(
         // The two arrays of this launch's slot: the device-wide ring when the
         // module is dispatchable, otherwise the host-started block's arrays.
         let slot_zero = ring_slot_at(ring, 0);
-        let reader_at = if dispatchable { slot_zero } else { non_ring_reader(module) };
+        let reader_at = if dispatchable {
+            slot_zero
+        } else {
+            non_ring_reader(module)
+        };
         let writer_at = if dispatchable {
             slot_zero + writer_offset(args_words as u32)
         } else {
@@ -1712,11 +1743,7 @@ fn run_begin(
         } else {
             (usize::MAX, root)
         };
-        let list = if index == 0 {
-            Some(&worker_list)
-        } else {
-            None
-        };
+        let list = if index == 0 { Some(&worker_list) } else { None };
         let setup = if compute && !module.setup.is_empty() {
             (slots[SLOT_SETUP as usize], module.setup.len() as u32)
         } else {
@@ -2161,7 +2188,11 @@ fn stage_at(
     // use every byte between its address and the launch arguments.
     let room = u64::from(program_end - text);
     if words.is_empty() || 4 * words.len() as u64 > room {
-        eprintln!("libskamandros: role {thread}'s program is {} words ({} bytes), but {room:#x} bytes separate {text:#x} from the launch arguments", words.len(), 4 * words.len());
+        eprintln!(
+            "libskamandros: role {thread}'s program is {} words ({} bytes), but {room:#x} bytes separate {text:#x} from the launch arguments",
+            words.len(),
+            4 * words.len()
+        );
         return Err(ttStatus::TT_ERROR_ROLE_PROGRAM_SIZE);
     }
     let mb = mailbox::launch::Mailbox::of(thread as u32);

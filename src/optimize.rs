@@ -763,9 +763,7 @@ pub fn reg_sync(m: &mut MachineKernel) -> Result<(), ttStatus> {
         ]
     };
     // One carrier word's take: the poll is a wait and a clear.
-    let l1_take_op = |at: u32| -> MirOp {
-        MirOp::L1Wait { at }
-    };
+    let l1_take_op = |at: u32| -> MirOp { MirOp::L1Wait { at } };
     // A counting hand-off pairs posts with takes in the producer's order, but a
     // consumer can read a slot the producer wrote *second* before one it wrote
     // first: `div` reads the divisor (the second page) to form the reciprocal
@@ -922,8 +920,7 @@ pub fn reg_sync(m: &mut MachineKernel) -> Result<(), ttStatus> {
         let at = post_at(at);
         let at = match ops.get(at) {
             Some((role, MirOp::SemPost { sem }))
-                if *role == edge.producer
-                    && reserved.iter().any(|(s, _)| s == sem) =>
+                if *role == edge.producer && reserved.iter().any(|(s, _)| s == sem) =>
             {
                 at + 1
             }
@@ -955,8 +952,7 @@ pub fn reg_sync(m: &mut MachineKernel) -> Result<(), ttStatus> {
         let at = post_at(*post);
         let at = match ops.get(at) {
             Some((role, MirOp::SemPost { sem }))
-                if *role == edge.producer
-                    && reserved.iter().any(|(s, _)| s == sem) =>
+                if *role == edge.producer && reserved.iter().any(|(s, _)| s == sem) =>
             {
                 at + 1
             }
@@ -1191,7 +1187,10 @@ pub fn verify(m: &MachineKernel) -> Result<(), ttStatus> {
         if tt_isa::arch::blackhole::sync::Semaphore::new(*sem).is_none()
             || *value > tt_isa::arch::blackhole::sync::MAX_VALUE
         {
-            eprintln!("libskamandros: semaphore {} value {value} is not a valid table entry", sem);
+            eprintln!(
+                "libskamandros: semaphore {} value {value} is not a valid table entry",
+                sem
+            );
             return Err(ttStatus::TT_ERROR_SEMAPHORE);
         }
         if sems[..i].iter().any(|(s, _)| s == sem) {
@@ -1227,7 +1226,10 @@ pub fn verify(m: &MachineKernel) -> Result<(), ttStatus> {
             match ops[at] {
                 MirOp::Sfpload { reg, .. } => {
                     if reg.0 >= m.dst_slots() {
-                        eprintln!("libskamandros: {name} {at}: Dst {reg:?} >= {}", m.dst_slots());
+                        eprintln!(
+                            "libskamandros: {name} {at}: Dst {reg:?} >= {}",
+                            m.dst_slots()
+                        );
                         return Err(ttStatus::TT_ERROR_DST_ROW);
                     }
                 }
@@ -1252,7 +1254,10 @@ pub fn verify(m: &MachineKernel) -> Result<(), ttStatus> {
                 MirOp::Incrwc { .. } => {}
                 MirOp::Setdst { reg } => {
                     if reg.0 >= m.dst_slots() {
-                        eprintln!("libskamandros: {name} {at}: Dst {reg:?} >= {}", m.dst_slots());
+                        eprintln!(
+                            "libskamandros: {name} {at}: Dst {reg:?} >= {}",
+                            m.dst_slots()
+                        );
                         return Err(ttStatus::TT_ERROR_DST_ROW);
                     }
                 }
@@ -1264,7 +1269,9 @@ pub fn verify(m: &MachineKernel) -> Result<(), ttStatus> {
                     if tt_isa::arch::blackhole::sync::Semaphore::new(sem).is_none()
                         || !sems.iter().any(|(s, _)| *s == sem)
                     {
-                        eprintln!("libskamandros: {name} {at}: semaphore {sem} is not in the table");
+                        eprintln!(
+                            "libskamandros: {name} {at}: semaphore {sem} is not in the table"
+                        );
                         return Err(ttStatus::TT_ERROR_SEMAPHORE);
                     }
                 }
@@ -1275,9 +1282,7 @@ pub fn verify(m: &MachineKernel) -> Result<(), ttStatus> {
                 }
                 MirOp::L1Post { at } | MirOp::L1WaitFree { at } | MirOp::L1Wait { at } => {
                     let slot = at.checked_sub(m.l1_sem_base).filter(|off| {
-                        m.l1_sem_base != 0
-                            && off % 4 == 0
-                            && off / 4 < u32::from(m.l1_sem_count)
+                        m.l1_sem_base != 0 && off % 4 == 0 && off / 4 < u32::from(m.l1_sem_count)
                     });
                     if slot.is_none() {
                         eprintln!(
@@ -1333,10 +1338,15 @@ pub fn verify(m: &MachineKernel) -> Result<(), ttStatus> {
                         return Err(ttStatus::TT_ERROR_DST_ROW);
                     }
                 }
-                MirOp::Setadczw { .. } | MirOp::Setadcx { .. } | MirOp::UnpacrNopSetDvalid { .. } => {}
+                MirOp::Setadczw { .. }
+                | MirOp::Setadcx { .. }
+                | MirOp::UnpacrNopSetDvalid { .. } => {}
                 MirOp::Mvmul { reg, addr_mod, .. } => {
                     if reg.0 >= m.dst_slots() {
-                        eprintln!("libskamandros: {name} {at}: Dst {reg:?} >= {}", m.dst_slots());
+                        eprintln!(
+                            "libskamandros: {name} {at}: Dst {reg:?} >= {}",
+                            m.dst_slots()
+                        );
                         return Err(ttStatus::TT_ERROR_DST_ROW);
                     }
                     if addr_mod > 7 {
@@ -1348,7 +1358,10 @@ pub fn verify(m: &MachineKernel) -> Result<(), ttStatus> {
                 | MirOp::Gmpool { reg, addr_mod, .. }
                 | MirOp::Elw { reg, addr_mod, .. } => {
                     if reg.0 >= m.dst_slots() {
-                        eprintln!("libskamandros: {name} {at}: Dst {reg:?} >= {}", m.dst_slots());
+                        eprintln!(
+                            "libskamandros: {name} {at}: Dst {reg:?} >= {}",
+                            m.dst_slots()
+                        );
                         return Err(ttStatus::TT_ERROR_DST_ROW);
                     }
                     if addr_mod > 7 {
@@ -1374,7 +1387,10 @@ pub fn verify(m: &MachineKernel) -> Result<(), ttStatus> {
                         return Err(ttStatus::TT_ERROR_SRC_ROW);
                     }
                     if reg.0 >= m.dst_slots() {
-                        eprintln!("libskamandros: {name} {at}: Dst {reg:?} >= {}", m.dst_slots());
+                        eprintln!(
+                            "libskamandros: {name} {at}: Dst {reg:?} >= {}",
+                            m.dst_slots()
+                        );
                         return Err(ttStatus::TT_ERROR_DST_ROW);
                     }
                     if addr_mod > 7 {
@@ -1409,7 +1425,10 @@ pub fn verify(m: &MachineKernel) -> Result<(), ttStatus> {
                         return Err(ttStatus::TT_ERROR_SRC_ROW);
                     }
                     if reg.0 >= m.dst_slots() {
-                        eprintln!("libskamandros: {name} {at}: Dst {reg:?} >= {}", m.dst_slots());
+                        eprintln!(
+                            "libskamandros: {name} {at}: Dst {reg:?} >= {}",
+                            m.dst_slots()
+                        );
                         return Err(ttStatus::TT_ERROR_DST_ROW);
                     }
                     if addr_mod > 7 {
@@ -1804,7 +1823,12 @@ copy 32,32 %out [0] = %b0 [0]
             .into_iter()
             .enumerate()
             .map(|(i, (producer, consumer, kind))| {
-                let edge = Edge { producer, consumer, kind, stream: 0 };
+                let edge = Edge {
+                    producer,
+                    consumer,
+                    kind,
+                    stream: 0,
+                };
                 (edge, (edge, 10 * i, 10 * i + 1))
             })
             .unzip();
@@ -1834,7 +1858,12 @@ copy 32,32 %out [0] = %b0 [0]
         let mut edge_list = Vec::new();
         let mut seams = Vec::new();
         for (i, (producer, consumer, kind)) in edges.into_iter().enumerate() {
-            let edge = Edge { producer, consumer, kind, stream: 0 };
+            let edge = Edge {
+                producer,
+                consumer,
+                kind,
+                stream: 0,
+            };
             edge_list.push(edge);
             // Five hand-offs on every edge, so no edge takes the old
             // single-hand-off rule and the two cheapest still need ten words.
@@ -1885,7 +1914,9 @@ copy 32,32 %out [0] = %b0 [0]
                 }
             }
             if let (
-                MirOp::IArith { op: IOp::Add, b, .. },
+                MirOp::IArith {
+                    op: IOp::Add, b, ..
+                },
                 MirOp::Li { value: 20, .. },
                 MirOp::IArith { op: IOp::Add, .. },
             ) = (ops[i], ops[i + 1], ops[i + 2])
@@ -1902,6 +1933,44 @@ copy 32,32 %out [0] = %b0 [0]
         assert!(
             covered.iter().all(|c| *c),
             "every expand site needs its PACKED increment on Pack, covered {covered:?}"
+        );
+    }
+
+    /// A Dst-load of an expanded cb with no arrival left is refused at
+    /// lowering: the c2 fixture with its first expand deleted has eight loads
+    /// against seven expands, so the last load finds an empty FIFO and would
+    /// emit no GOT wait and no DONE count while the reader's next-trip DONE
+    /// wait stands (zyx2 KERNELS.md 286fee68: the old shared FIFO hid this as
+    /// a silent skip). The intact fixture still lowers — the sibling test
+    /// above pins the Pack side, this one pins the load side.
+    #[test]
+    fn a_load_without_an_expand_arrival_is_refused() {
+        let full = include_str!("../programs/ksplit_c2.ir");
+        let mut dropped = false;
+        let broken: String = full
+            .lines()
+            .filter(|l| {
+                if !dropped && l.trim_start().starts_with("expand %carrier") {
+                    dropped = true;
+                    false
+                } else {
+                    true
+                }
+            })
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(dropped, "the fixture must contain an expand to delete");
+        let k = Kernel::parse(&broken).unwrap();
+        let k = crate::unroll::unroll(&k).unwrap();
+        let k = crate::unfold::unfold(&k).unwrap();
+        let k = crate::fuse_matmul_transpose::fuse_matmul_transpose(&k).unwrap();
+        let mut k = crate::mover::add_movers(&k).unwrap();
+        k.sync_cbs().unwrap();
+        crate::lock_dst::lock_dst(&mut k).unwrap();
+        k.verify().unwrap();
+        assert!(
+            k.lower().is_err(),
+            "seven expands cannot feed eight loads: the last load has no arrival"
         );
     }
 }

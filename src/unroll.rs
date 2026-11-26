@@ -90,9 +90,7 @@ impl Unroll<'_> {
                     unroll: false,
                 } => {
                     let end = matching_end(ops, at, to)?;
-                    let bound = *map
-                        .get(bound)
-                        .ok_or(ttStatus::TT_ERROR_VALUE_UNDEFINED)?;
+                    let bound = *map.get(bound).ok_or(ttStatus::TT_ERROR_VALUE_UNDEFINED)?;
                     let new = self.out.push(Op::Loop {
                         bound,
                         unroll: false,

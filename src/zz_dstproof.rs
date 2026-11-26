@@ -53,8 +53,14 @@ fn blocked_program(k_blocks: usize, n_tiles: usize, tokens: usize, n_sub: usize)
         "{n_tiles} output tiles are not whole page groups"
     );
     assert!(tokens > 0, "a prefill has at least one token tile");
-    assert!(n_sub > 0 && n_sub <= 4, "a blocked site holds 1..=4 accumulators, not {n_sub}");
-    assert!(n_sub <= 4 && n_tiles % n_sub == 0, "{n_sub} does not divide {n_tiles} tiles");
+    assert!(
+        n_sub > 0 && n_sub <= 4,
+        "a blocked site holds 1..=4 accumulators, not {n_sub}"
+    );
+    assert!(
+        n_sub <= 4 && n_tiles % n_sub == 0,
+        "{n_sub} does not divide {n_tiles} tiles"
+    );
     let blocks = n_tiles / n_sub;
     let (nx, ny) = extent(blocks);
     let spn = k_blocks.div_ceil(BLOCKS_PER_SCALE_PAGE);
@@ -183,7 +189,11 @@ fn dstproof_transcription_is_the_retarget() {
     let walk_end = text.find("  endloop").expect("the walk's end");
     let first_spill = text.find("store 32,32 %bo [0] = %o0_0").expect("a spill");
     assert!(walk_end < first_spill, "spill follows the walk: {text}");
-    assert_eq!(text.matches("copy 32,32 %pc [").count(), tokens * n_sub, "{text}");
+    assert_eq!(
+        text.matches("copy 32,32 %pc [").count(),
+        tokens * n_sub,
+        "{text}"
+    );
     let gate = blocked_program(160, 544, 32, 2);
     assert!(gate.starts_with("grid 12,10\n"), "{gate}");
     assert!(!gate.contains("%m = loop"), "{gate}");
@@ -196,7 +206,11 @@ fn dstproof_wall_n2_is_dst_slots_exhausted() {
     let text = blocked_program(160, 544, 32, 2);
     let k = crate::ir::Kernel::parse(&text).expect("the blocked program parses");
     let err = crate::compile::compile(&k).expect_err("64 live accs cannot fit 8 Dst slots");
-    assert_eq!(err, crate::status::ttStatus::TT_ERROR_DST_SLOTS_EXHAUSTED, "{err}");
+    assert_eq!(
+        err,
+        crate::status::ttStatus::TT_ERROR_DST_SLOTS_EXHAUSTED,
+        "{err}"
+    );
 }
 
 /// Wall scale, n_sub = 1: 32 live accs. Must refuse with the same reason.
@@ -205,7 +219,11 @@ fn dstproof_wall_n1_is_dst_slots_exhausted() {
     let text = blocked_program(160, 544, 32, 1);
     let k = crate::ir::Kernel::parse(&text).expect("the blocked program parses");
     let err = crate::compile::compile(&k).expect_err("32 live accs cannot fit 8 Dst slots");
-    assert_eq!(err, crate::status::ttStatus::TT_ERROR_DST_SLOTS_EXHAUSTED, "{err}");
+    assert_eq!(
+        err,
+        crate::status::ttStatus::TT_ERROR_DST_SLOTS_EXHAUSTED,
+        "{err}"
+    );
 }
 
 /// Small shape stays green: the refusal is capacity, not the body.

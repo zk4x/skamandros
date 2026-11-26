@@ -25,7 +25,10 @@ const TT_OK: c_int = 0;
 
 fn device() -> MutexGuard<'static, ()> {
     static DEVICE: OnceLock<Mutex<()>> = OnceLock::new();
-    DEVICE.get_or_init(|| Mutex::new(())).lock().unwrap_or_else(|p| p.into_inner())
+    DEVICE
+        .get_or_init(|| Mutex::new(()))
+        .lock()
+        .unwrap_or_else(|p| p.into_inner())
 }
 
 fn library() -> &'static Library {
@@ -54,7 +57,9 @@ fn take_error(free: &Symbol<Free>, err: *mut c_char) -> String {
     if err.is_null() {
         return "<no message>".to_string();
     }
-    let message = unsafe { CStr::from_ptr(err) }.to_string_lossy().into_owned();
+    let message = unsafe { CStr::from_ptr(err) }
+        .to_string_lossy()
+        .into_owned();
     unsafe { free(err.cast()) };
     message
 }
@@ -81,7 +86,12 @@ fn run_timed(
     let d2h: Symbol<MemcpyD2H> = unsafe { lib.get(b"ttMemcpyD2H\0") }.expect("ttMemcpyD2H");
     let launch: Symbol<Launch> = unsafe { lib.get(b"ttLaunch\0") }.expect("ttLaunch");
     let mut err: *mut c_char = std::ptr::null_mut();
-    assert_eq!(unsafe { init(&mut err) }, TT_OK, "ttInit: {}", take_error(&free, err));
+    assert_eq!(
+        unsafe { init(&mut err) },
+        TT_OK,
+        "ttInit: {}",
+        take_error(&free, err)
+    );
     let (mut input_at, mut output_at) = (0u64, 0u64);
     assert_eq!(
         unsafe { alloc(input.len(), 4096, &mut input_at, &mut err) },
@@ -103,7 +113,14 @@ fn run_timed(
     );
     let mut module: *mut c_void = std::ptr::null_mut();
     assert_eq!(
-        unsafe { compile(program.as_ptr().cast(), program.len(), &mut module, &mut err) },
+        unsafe {
+            compile(
+                program.as_ptr().cast(),
+                program.len(),
+                &mut module,
+                &mut err,
+            )
+        },
         TT_OK,
         "compile: {}",
         take_error(&free, err)

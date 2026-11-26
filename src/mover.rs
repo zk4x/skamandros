@@ -571,7 +571,10 @@ impl Mover<'_> {
                     return Err(status);
                 };
                 let bound = self.clone_value(into, bound)?;
-                let new = into.push(Op::Loop { bound, unroll: false });
+                let new = into.push(Op::Loop {
+                    bound,
+                    unroll: false,
+                });
                 self.map.insert(old_ind, new);
                 open.push((old_loop, old_ind));
             }

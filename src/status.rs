@@ -732,9 +732,7 @@ impl ttStatus {
             ttStatus::TT_TODO_BOOL_BUFFER => "TT_TODO_BOOL_BUFFER",
             ttStatus::TT_TODO_CB_READ_BEFORE_RELEASE => "TT_TODO_CB_READ_BEFORE_RELEASE",
             ttStatus::TT_TODO_CB_IN_AND_OUT_OF_LOOP => "TT_TODO_CB_IN_AND_OUT_OF_LOOP",
-            ttStatus::TT_TODO_CB_MULTI_WRITE_OUTSIDE_LOOP => {
-                "TT_TODO_CB_MULTI_WRITE_OUTSIDE_LOOP"
-            }
+            ttStatus::TT_TODO_CB_MULTI_WRITE_OUTSIDE_LOOP => "TT_TODO_CB_MULTI_WRITE_OUTSIDE_LOOP",
             ttStatus::TT_TODO_CB_TWO_LOOPS => "TT_TODO_CB_TWO_LOOPS",
             ttStatus::TT_TODO_CB_READ_OUTSIDE_LOOP => "TT_TODO_CB_READ_OUTSIDE_LOOP",
             ttStatus::TT_INTERNAL_BUG => "TT_INTERNAL_BUG",

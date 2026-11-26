@@ -362,9 +362,7 @@ fn waits(op: &MirOp) -> Option<Waits> {
     match *op {
         MirOp::CbReserve { cb, .. } => Some(Waits::Pop(cb.0)),
         MirOp::CbWait { cb, .. } => Some(Waits::Push(cb.0)),
-        MirOp::SemWait { sem, .. } | MirOp::SemWaitNoGet { sem, .. } => {
-            Some(Waits::Post(sem))
-        }
+        MirOp::SemWait { sem, .. } | MirOp::SemWaitNoGet { sem, .. } => Some(Waits::Post(sem)),
         MirOp::SemWaitFree { sem } | MirOp::SemPost { sem } => Some(Waits::Take(sem)),
         _ => None,
     }
@@ -376,9 +374,7 @@ fn provides(waits: Waits, op: &MirOp) -> bool {
         (Waits::Push(cb), MirOp::CbPush { cb: at, .. }) => cb == at.0,
         (Waits::Pop(cb), MirOp::CbPop { cb: at, .. }) => cb == at.0,
         (Waits::Post(sem), MirOp::SemPost { sem: at }) => sem == at,
-        (Waits::Take(sem), MirOp::SemWait { sem: at, .. } | MirOp::SemGet { sem: at }) => {
-            sem == at
-        }
+        (Waits::Take(sem), MirOp::SemWait { sem: at, .. } | MirOp::SemGet { sem: at }) => sem == at,
         _ => false,
     }
 }
@@ -459,7 +455,10 @@ fn report_waits(roles: &[Role]) {
             continue;
         };
         let Some(want) = waits(&op) else {
-            eprintln!("  {:?}[{}] {op:?} is not a hand-off wait", role.core, role.pc);
+            eprintln!(
+                "  {:?}[{}] {op:?} is not a hand-off wait",
+                role.core, role.pc
+            );
             continue;
         };
         let mut any = false;
@@ -858,9 +857,8 @@ copy 32,32 %po [0] = %bo [0]
             MirOp::NiuWritesFlushed {
                 acked: tt_isa::arch::blackhole::noc::niu::WR_ACK_RECEIVED as i32,
                 issued: crate::riscv::reg::S5,
-                outstanding: tt_isa::arch::blackhole::noc::niu::reqs_outstanding(
-                    crate::mover::TXN,
-                ) as i32,
+                outstanding: tt_isa::arch::blackhole::noc::niu::reqs_outstanding(crate::mover::TXN)
+                    as i32,
             },
         );
         assert_eq!(check(&m), Err(ttStatus::TT_ERROR_PACING_DEADLOCK));
@@ -876,9 +874,8 @@ copy 32,32 %po [0] = %bo [0]
             MirOp::NiuWritesFlushed {
                 acked: tt_isa::arch::blackhole::noc::niu::WR_ACK_RECEIVED as i32,
                 issued: crate::riscv::reg::S5,
-                outstanding: tt_isa::arch::blackhole::noc::niu::reqs_outstanding(
-                    crate::mover::TXN,
-                ) as i32,
+                outstanding: tt_isa::arch::blackhole::noc::niu::reqs_outstanding(crate::mover::TXN)
+                    as i32,
             },
         );
         check_niu_barriers(&m).expect("a barrier with nothing outstanding");
@@ -890,12 +887,7 @@ copy 32,32 %po [0] = %bo [0]
         use crate::riscv::reg;
         use tt_isa::arch::blackhole::noc::niu::initiator;
         let mut m = MachineKernel::default();
-        m.push(
-            Core::Writer,
-            MirOp::Increment {
-                reg: reg::S5,
-            },
-        );
+        m.push(Core::Writer, MirOp::Increment { reg: reg::S5 });
         m.push(
             Core::Writer,
             MirOp::Li {
@@ -916,9 +908,8 @@ copy 32,32 %po [0] = %bo [0]
             MirOp::NiuWritesFlushed {
                 acked: tt_isa::arch::blackhole::noc::niu::WR_ACK_RECEIVED as i32,
                 issued: crate::riscv::reg::S5,
-                outstanding: tt_isa::arch::blackhole::noc::niu::reqs_outstanding(
-                    crate::mover::TXN,
-                ) as i32,
+                outstanding: tt_isa::arch::blackhole::noc::niu::reqs_outstanding(crate::mover::TXN)
+                    as i32,
             },
         );
         check_niu_barriers(&m).expect("one issue behind the barrier");

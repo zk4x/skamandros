@@ -153,7 +153,10 @@ impl Event {
     }
 
     fn state(&self) -> std::sync::MutexGuard<'_, State> {
-        self.inner.state.lock().expect("the event has no panicking holder")
+        self.inner
+            .state
+            .lock()
+            .expect("the event has no panicking holder")
     }
 }
 
@@ -198,7 +201,10 @@ impl CommandQueue {
         }
         let pending = runtime::launch_begin(module, params)?;
         let id = {
-            let mut state = self.state.lock().expect("the queue has no panicking holder");
+            let mut state = self
+                .state
+                .lock()
+                .expect("the queue has no panicking holder");
             let id = state.next_id;
             state.next_id += 1;
             id
@@ -215,7 +221,10 @@ impl CommandQueue {
     /// `clFinish`: wait for everything this queue has started, in order.
     pub fn finish(&self) -> Result<(), ttStatus> {
         let outstanding = {
-            let mut state = self.state.lock().expect("the queue has no panicking holder");
+            let mut state = self
+                .state
+                .lock()
+                .expect("the queue has no panicking holder");
             std::mem::take(&mut state.outstanding)
         };
         for event in outstanding {

@@ -356,7 +356,10 @@ fn the_error_codes_are_the_documented_ones() {
 
     // Argument checks that need no device.
     let mut addr = 0u64;
-    assert_eq!(unsafe { alloc(0, 4096, &mut addr, &mut err) }, TT_ERROR_ARGUMENT);
+    assert_eq!(
+        unsafe { alloc(0, 4096, &mut addr, &mut err) },
+        TT_ERROR_ARGUMENT
+    );
     assert_eq!(addr, 0);
     let _ = take_error(&free, err);
     let host = [0u8; 4];
@@ -1880,8 +1883,7 @@ fn a_grid_switch_reuses_the_installed_ring() {
     let h2d: Symbol<MemcpyH2D> = unsafe { lib.get(b"ttMemcpyH2D\0") }.expect("ttMemcpyH2D");
     let d2h: Symbol<MemcpyD2H> = unsafe { lib.get(b"ttMemcpyD2H\0") }.expect("ttMemcpyD2H");
     let launch: Symbol<Launch> = unsafe { lib.get(b"ttLaunch\0") }.expect("ttLaunch");
-    let host_l1: Symbol<HostBytes> =
-        unsafe { lib.get(b"ttHostL1Bytes\0") }.expect("ttHostL1Bytes");
+    let host_l1: Symbol<HostBytes> = unsafe { lib.get(b"ttHostL1Bytes\0") }.expect("ttHostL1Bytes");
 
     let mut err: *mut c_char = std::ptr::null_mut();
     assert_eq!(
@@ -1917,7 +1919,14 @@ fn a_grid_switch_reuses_the_installed_ring() {
 
     let mut module: *mut c_void = std::ptr::null_mut();
     assert_eq!(
-        unsafe { compile(NEG_GRID.as_ptr().cast(), NEG_GRID.len(), &mut module, &mut err) },
+        unsafe {
+            compile(
+                NEG_GRID.as_ptr().cast(),
+                NEG_GRID.len(),
+                &mut module,
+                &mut err,
+            )
+        },
         TT_OK,
         "compile: {}",
         take_error(&free, err)
@@ -2360,7 +2369,14 @@ fn run_field_programs(
     for (i, program) in programs.iter().enumerate() {
         let mut module: *mut c_void = std::ptr::null_mut();
         assert_eq!(
-            unsafe { compile(program.as_ptr().cast(), program.len(), &mut module, &mut err) },
+            unsafe {
+                compile(
+                    program.as_ptr().cast(),
+                    program.len(),
+                    &mut module,
+                    &mut err,
+                )
+            },
             TT_OK,
             "compile field {i}: {}",
             take_error(&free, err)
@@ -2485,11 +2501,15 @@ fn run_kernel_launches(
     let mut tensors: Vec<u64> = Vec::new();
     for (i, input) in inputs.iter().enumerate() {
         let mut at = 0u64;
-        let page = pages.get(i).copied().filter(|page| *page != 0).unwrap_or_else(|| {
-            *named
-                .get(i)
-                .unwrap_or_else(|| panic!("input {i} has no tensor parameter in the program"))
-        });
+        let page = pages
+            .get(i)
+            .copied()
+            .filter(|page| *page != 0)
+            .unwrap_or_else(|| {
+                *named
+                    .get(i)
+                    .unwrap_or_else(|| panic!("input {i} has no tensor parameter in the program"))
+            });
         assert_eq!(
             unsafe { alloc(input.len(), page, &mut at, &mut err) },
             TT_OK,
@@ -2530,7 +2550,12 @@ fn run_kernel_launches(
     // first launch, and the install (staging every tile's programs) would
     // otherwise sit inside the timed loop and swamp a short kernel.
     let code = unsafe { launch(module, params.as_ptr(), params.len(), &mut err) };
-    assert_eq!(code, TT_OK, "ttLaunch (warm-up): {}", take_error(&free, err));
+    assert_eq!(
+        code,
+        TT_OK,
+        "ttLaunch (warm-up): {}",
+        take_error(&free, err)
+    );
     let clock = std::time::Instant::now();
     for _ in 0..launches {
         let code = unsafe { launch(module, params.as_ptr(), params.len(), &mut err) };
@@ -2618,7 +2643,14 @@ fn bring_up_one_page(program: &str) -> Vec<u8> {
     // The first `ttEnqueueLaunch` stages it on the card.
     eprintln!("[bringup] step 2/11: compile module (ttCompile)");
     let mut module: *mut c_void = std::ptr::null_mut();
-    let code = unsafe { compile(program.as_ptr().cast(), program.len(), &mut module, &mut err) };
+    let code = unsafe {
+        compile(
+            program.as_ptr().cast(),
+            program.len(),
+            &mut module,
+            &mut err,
+        )
+    };
     bring_up_status("step 2/11: compile module (ttCompile)", code, &free, err);
     eprintln!("[bringup] step 3/11: module install (inside the first enqueue)");
 
@@ -5582,7 +5614,7 @@ grid 1,1
 %bones = buffer f32 32,32
 %bacc = buffer f32 32,32
 %br = buffer f32 32,32
-%bo = buffer f32 32,32
+%bo = buffer bf16 32,32
 %acc = acc f32 32,1
 %zero = const f32 0
 %one = const i32 1
@@ -6977,8 +7009,15 @@ fn prefill_no_dequant_program(
 ) -> String {
     assert!(k_blocks > 0 && tokens > 0 && group > 0);
     assert_eq!(n_tiles % 8, 0, "{n_tiles} tiles are not whole page groups");
-    assert_eq!(tokens % group, 0, "{group} token tiles do not divide {tokens}");
-    assert!(field_base + legs <= 8, "field_base {field_base} + {legs} exceeds a page");
+    assert_eq!(
+        tokens % group,
+        0,
+        "{group} token tiles do not divide {tokens}"
+    );
+    assert!(
+        field_base + legs <= 8,
+        "field_base {field_base} + {legs} exceeds a page"
+    );
     let groups = n_tiles / 8;
     let (nx, ny, prologue) = prefill_band(groups);
     let mut text = String::new();
@@ -6988,7 +7027,10 @@ fn prefill_no_dequant_program(
     };
     w(format!("grid {nx},{ny}"));
     w(format!("%pa = param bf16 {}", tokens * k_blocks * 1024));
-    w(format!("%pw = param {weight_dtype} {}", n_tiles * k_blocks * 1024));
+    w(format!(
+        "%pw = param {weight_dtype} {}",
+        n_tiles * k_blocks * 1024
+    ));
     w(format!("%pc = param f32 {}", tokens * n_tiles * 1024));
     w(format!("%ba = buffer bf16 32,{}", 32 * group));
     w(format!("%bw = buffer {weight_dtype} 32,{}", 32 * legs));
@@ -7155,14 +7197,7 @@ fn a_bfp8_prefill_field_compiles_without_a_device() {
     let free: Symbol<Free> = unsafe { lib.get(b"ttFree\0") }.expect("ttFree");
     let mut module: *mut c_void = std::ptr::null_mut();
     let mut err: *mut c_char = std::ptr::null_mut();
-    let code = unsafe {
-        compile(
-            text.as_ptr().cast(),
-            text.len(),
-            &mut module,
-            &mut err,
-        )
-    };
+    let code = unsafe { compile(text.as_ptr().cast(), text.len(), &mut module, &mut err) };
     assert_eq!(code, TT_OK, "compile: {}", take_error(&free, err));
     assert_eq!(
         unsafe { unload(module, &mut err) },
@@ -7194,16 +7229,35 @@ fn prefill_mcast_program(
     tokens: usize,
     weight_dtype: &str,
 ) -> String {
-    assert_eq!(tokens % 8, 0, "{tokens} token tiles do not split over 8 rows");
-    assert_eq!(n_tiles % 8, 0, "{n_tiles} output tiles do not split over 8 columns");
+    assert_eq!(
+        tokens % 8,
+        0,
+        "{tokens} token tiles do not split over 8 rows"
+    );
+    assert_eq!(
+        n_tiles % 8,
+        0,
+        "{n_tiles} output tiles do not split over 8 columns"
+    );
     let per_row = tokens / 8;
     let per_col = n_tiles / 8;
-    assert_eq!(per_row, 4, "the 8-accumulator block is 4 token x 2 output tiles");
-    assert_eq!(per_col % 2, 0, "{per_col} column tiles are not two-tile blocks");
+    assert_eq!(
+        per_row, 4,
+        "the 8-accumulator block is 4 token x 2 output tiles"
+    );
+    assert_eq!(
+        per_col % 2,
+        0,
+        "{per_col} column tiles are not two-tile blocks"
+    );
     let nblocks = per_col / 2;
     // The resident A block is one K chunk: 4 token tiles x k_chunk pages.
     let chunks = 2;
-    assert_eq!(k_blocks % chunks, 0, "{k_blocks} K blocks do not split into {chunks} chunks");
+    assert_eq!(
+        k_blocks % chunks,
+        0,
+        "{k_blocks} K blocks do not split into {chunks} chunks"
+    );
     let chunk_k = k_blocks / chunks;
     let a_pages = per_row * chunk_k;
     let mut text = String::new();
@@ -7226,7 +7280,10 @@ fn prefill_mcast_program(
     };
     w("grid 8,8".into());
     w(format!("%pa = param bf16 {}", tokens * k_blocks * 1024));
-    w(format!("%pw = param {weight_dtype} {}", n_tiles * k_blocks * 1024));
+    w(format!(
+        "%pw = param {weight_dtype} {}",
+        n_tiles * k_blocks * 1024
+    ));
     // The model's activation answer: bf16, packed from the f32 accumulator.
     w(format!("%pc = param bf16 {}", tokens * n_tiles * 1024));
     // One K chunk of this row's A is resident (4 token tiles x chunk_k pages).
@@ -7307,19 +7364,34 @@ fn prefill_mcast_program(
         }
         w("    expand %bb [%bp2] [.., ..] from [.., 0]".into());
         w(format!("    %arow{c} = mul %k{c} %perrow"));
-        w(format!("    load {},{} %a{c} = %ba [%arow{c}]", per_row * 32, 32));
+        w(format!(
+            "    load {},{} %a{c} = %ba [%arow{c}]",
+            per_row * 32,
+            32
+        ));
         w(format!("    load 32,{} %v{c} = %bb [0]", 2 * 32));
         w(format!("    matmul %acc %a{c} %v{c}"));
         w("  endloop".into());
         if c + 1 < chunks {
             // One published section: the 8 partial pages are the whole block.
-            w(format!("  store {},{} %bp [0] = %acc", per_row * 32, 2 * 32));
+            w(format!(
+                "  store {},{} %bp [0] = %acc",
+                per_row * 32,
+                2 * 32
+            ));
         } else {
             // Final chunk: one pack of the whole block, then the answer pages.
-            w(format!("  store {},{} %bo [0] = %acc", per_row * 32, 2 * 32));
+            w(format!(
+                "  store {},{} %bo [0] = %acc",
+                per_row * 32,
+                2 * 32
+            ));
             w(format!("  %mbase{c} = mul %m0 %ntiles"));
             for p in 0..per_row {
-                w(format!("  %pbase{p}_{c} = add %mbase{c} {}", off(p * n_tiles)));
+                w(format!(
+                    "  %pbase{p}_{c} = add %mbase{c} {}",
+                    off(p * n_tiles)
+                ));
             }
             for p in 0..per_row {
                 for j in 0..2 {
@@ -7344,21 +7416,39 @@ fn the_bfp8_residency_body_uses_the_model_dtypes() {
     let text = prefill_mcast_program(160, 544, 32, "bfp8");
     assert!(text.contains("%pa = param bf16 "), "A is bf16");
     assert!(text.contains("%pw = param bfp8 "), "W is bfp8");
-    assert!(text.contains("%pc = param bf16 "), "the answer page is bf16");
+    assert!(
+        text.contains("%pc = param bf16 "),
+        "the answer page is bf16"
+    );
     assert!(text.contains("%ba = buffer bf16 "), "resident A is bf16");
-    assert!(text.contains("%bp = buffer bf16 "), "the chunk partials are bf16");
+    assert!(
+        text.contains("%bp = buffer bf16 "),
+        "the chunk partials are bf16"
+    );
     assert!(text.contains("%bo = buffer bf16 "), "the pack page is bf16");
-    assert!(text.contains("%bb = buffer bfp8 32,128"), "W is two K blocks deep");
+    assert!(
+        text.contains("%bb = buffer bfp8 32,128"),
+        "W is two K blocks deep"
+    );
     assert!(
         text.contains("%acc = acc f32 128,64"),
         "one 8-tile f32 output block (4 token x 2 output tiles)"
     );
-    assert!(!text.contains("acc f32 32,32"), "the 8 tiles are one section");
+    assert!(
+        !text.contains("acc f32 32,32"),
+        "the 8 tiles are one section"
+    );
     for forbidden in ["acc bf16", "param f32", "buffer f32", "buffer tf32"] {
         assert!(!text.contains(forbidden), "no {forbidden:?} datum");
     }
-    assert!(text.contains("expand %ba [%apages] [.., ..] from [0, ..]"), "A is row-multicast");
-    assert!(text.contains("expand %bb [%bp2] [.., ..] from [.., 0]"), "W is column-multicast");
+    assert!(
+        text.contains("expand %ba [%apages] [.., ..] from [0, ..]"),
+        "A is row-multicast"
+    );
+    assert!(
+        text.contains("expand %bb [%bp2] [.., ..] from [.., 0]"),
+        "W is column-multicast"
+    );
 }
 
 #[test]
@@ -7372,14 +7462,7 @@ fn the_bfp8_prefill_mcast_body_compiles() {
     let free: Symbol<Free> = unsafe { lib.get(b"ttFree\0") }.expect("ttFree");
     let mut module: *mut c_void = std::ptr::null_mut();
     let mut err: *mut c_char = std::ptr::null_mut();
-    let code = unsafe {
-        compile(
-            text.as_ptr().cast(),
-            text.len(),
-            &mut module,
-            &mut err,
-        )
-    };
+    let code = unsafe { compile(text.as_ptr().cast(), text.len(), &mut module, &mut err) };
     assert_eq!(code, TT_OK, "compile: {}", take_error(&free, err));
     assert_eq!(
         unsafe { unload(module, &mut err) },
@@ -7455,7 +7538,11 @@ fn the_bfp8_residency_prefill_runs_on_the_card() {
         per16 * 1e3,
         flops / per16 / 1e12,
         worst / peak,
-        if worst / peak <= 1e-2 { "inside" } else { "OUTSIDE" }
+        if worst / peak <= 1e-2 {
+            "inside"
+        } else {
+            "OUTSIDE"
+        }
     );
 }
 
@@ -7523,14 +7610,28 @@ fn the_residency_first_launch() {
     let host = std::time::Instant::now();
     let mut module: *mut c_void = std::ptr::null_mut();
     assert_eq!(
-        unsafe { compile(program.as_ptr().cast(), program.len(), &mut module, &mut err) },
+        unsafe {
+            compile(
+                program.as_ptr().cast(),
+                program.len(),
+                &mut module,
+                &mut err,
+            )
+        },
         TT_OK,
         "compile bfp8: {}",
         take_error(&free, err)
     );
     let mut module16: *mut c_void = std::ptr::null_mut();
     assert_eq!(
-        unsafe { compile(program16.as_ptr().cast(), program16.len(), &mut module16, &mut err) },
+        unsafe {
+            compile(
+                program16.as_ptr().cast(),
+                program16.len(),
+                &mut module16,
+                &mut err,
+            )
+        },
         TT_OK,
         "compile bf16: {}",
         take_error(&free, err)
@@ -7539,7 +7640,12 @@ fn the_residency_first_launch() {
 
     let _device = device();
     let host = std::time::Instant::now();
-    assert_eq!(unsafe { init(&mut err) }, TT_OK, "ttInit: {}", take_error(&free, err));
+    assert_eq!(
+        unsafe { init(&mut err) },
+        TT_OK,
+        "ttInit: {}",
+        take_error(&free, err)
+    );
     let out_bytes = TOK * NT * 1024 * 2;
     let mut a_at = 0u64;
     assert_eq!(
@@ -7574,18 +7680,16 @@ fn the_residency_first_launch() {
         "alloc out: {}",
         take_error(&free, err)
     );
-    eprintln!("device open + uploads: {:.3} s", host.elapsed().as_secs_f64());
+    eprintln!(
+        "device open + uploads: {:.3} s",
+        host.elapsed().as_secs_f64()
+    );
     let params = [a_at, w_at, out_at];
 
     let host = std::time::Instant::now();
     let code = unsafe { launch(module, params.as_ptr(), params.len(), &mut err) };
     let elapsed = host.elapsed();
-    assert_eq!(
-        code,
-        TT_OK,
-        "first launch: {}",
-        take_error(&free, err)
-    );
+    assert_eq!(code, TT_OK, "first launch: {}", take_error(&free, err));
     eprintln!("first launch acked: {:.3} ms", elapsed.as_secs_f64() * 1e3);
 
     let flops = 2.0 * (M * N * K) as f64;
@@ -7655,7 +7759,11 @@ fn the_residency_first_launch() {
         per16 * 1e3,
         flops / per16 / 1e12,
         worst / peak,
-        if worst / peak <= 1e-2 { "inside" } else { "OUTSIDE" }
+        if worst / peak <= 1e-2 {
+            "inside"
+        } else {
+            "OUTSIDE"
+        }
     );
 }
 
@@ -7879,13 +7987,28 @@ fn a_bfp8_prefill_projection_runs_beside_bf16() {
     let mut bf16 = Vec::new();
     let mut bfp8 = Vec::new();
     for round in 0..2 {
-        let (_, t) =
-            run_kernel_launches(&program, &scalars, &[&a_pages, &w_bf16], &[], out_bytes, launches);
+        let (_, t) = run_kernel_launches(
+            &program,
+            &scalars,
+            &[&a_pages, &w_bf16],
+            &[],
+            out_bytes,
+            launches,
+        );
         bf16.push(t);
-        let (_, t) =
-            run_kernel_launches(&bfp8_program, &scalars, &[&a_pages, &w_bfp8], &[], out_bytes, launches);
+        let (_, t) = run_kernel_launches(
+            &bfp8_program,
+            &scalars,
+            &[&a_pages, &w_bfp8],
+            &[],
+            out_bytes,
+            launches,
+        );
         bfp8.push(t);
-        eprintln!("round {round}: bf16 {:?} / bfp8 {:?}", bf16[round], bfp8[round]);
+        eprintln!(
+            "round {round}: bf16 {:?} / bfp8 {:?}",
+            bf16[round], bfp8[round]
+        );
     }
     let t_bf16 = *bf16.iter().min().expect("a bf16 launch");
     let t_bfp8 = *bfp8.iter().min().expect("a bfp8 launch");
@@ -8022,7 +8145,11 @@ fn a_bfp8_prefill_body_drops_the_dequant_chain() {
         worst / peak,
         page / NT,
         page % NT,
-        if worst / peak <= 1e-2 { "inside" } else { "OUTSIDE" },
+        if worst / peak <= 1e-2 {
+            "inside"
+        } else {
+            "OUTSIDE"
+        },
         wall_bf16.as_secs_f64() * 1e3,
         flops / wall_bf16.as_secs_f64() / 1e12,
     );
@@ -8173,9 +8300,18 @@ fn a_tt_metal_kernel_matmuls_one_band() {
     let expected = 32.0 * (1..=kt).map(|j| j as f32).sum::<f32>();
 
     let program = include_str!("../programs/tt_metal_bmm.ir")
-        .replace("%pa = param bf16 16384", &format!("%pa = param bf16 {}", m * k))
-        .replace("%pw = param bf16 245760", &format!("%pw = param bf16 {}", n * k))
-        .replace("%pc = param f32 245760", &format!("%pc = param f32 {}", m * n));
+        .replace(
+            "%pa = param bf16 16384",
+            &format!("%pa = param bf16 {}", m * k),
+        )
+        .replace(
+            "%pw = param bf16 245760",
+            &format!("%pw = param bf16 {}", n * k),
+        )
+        .replace(
+            "%pc = param f32 245760",
+            &format!("%pc = param f32 {}", m * n),
+        );
     let scalars = [1u64, 1u64, kt as u64, (n / 32) as u64];
     let out = run_kernel_launches(&program, &scalars, &[&a, &b], &[2048, 2048], m * n * 4, 1).0;
     let got: Vec<f32> = out
@@ -8236,8 +8372,14 @@ fn mcast_bmm_tiled(
         .replace("%kb = const i32 8", &format!("%kb = const i32 {kb}"))
         .replace("%sbh = const i32 2", &format!("%sbh = const i32 {sbh}"))
         .replace("%sbw = const i32 4", &format!("%sbw = const i32 {sbw}"))
-        .replace("%nisub = const i32 4", &format!("%nisub = const i32 {nisub}"))
-        .replace("%njsub = const i32 2", &format!("%njsub = const i32 {njsub}"))
+        .replace(
+            "%nisub = const i32 4",
+            &format!("%nisub = const i32 {nisub}"),
+        )
+        .replace(
+            "%njsub = const i32 2",
+            &format!("%njsub = const i32 {njsub}"),
+        )
         .replace("%nobh = const i32 8", &format!("%nobh = const i32 {nobh}"))
         .replace("%nobw = const i32 8", &format!("%nobw = const i32 {nobw}"))
         .replace(
@@ -8272,10 +8414,7 @@ fn mcast_bmm_tiled(
             "store 64,128 %acc = %zero",
             &format!("store {ah},{aw} %acc = %zero"),
         )
-        .replace(
-            "store 64,128 %interm",
-            &format!("store {ah},{aw} %interm"),
-        )
+        .replace("store 64,128 %interm", &format!("store {ah},{aw} %interm"))
         .replace("store 64,128 %bc", &format!("store {ah},{aw} %bc"))
         .replace(
             "load 64,128 %acc = %interm",
@@ -8348,9 +8487,18 @@ fn a_tt_metal_mcast_kernel_matmuls_a_band() {
     let expected = 32.0 * (1..=kt).map(|j| j as f32).sum::<f32>();
 
     let program = mcast_bmm_tiled(OBH, OBW, KB, 2, 2, nobh, nobw)
-        .replace("%pa = param bf16 16384", &format!("%pa = param bf16 {}", m * k))
-        .replace("%pw = param bf16 245760", &format!("%pw = param bf16 {}", n * k))
-        .replace("%pc = param bf16 245760", &format!("%pc = param bf16 {}", m * n));
+        .replace(
+            "%pa = param bf16 16384",
+            &format!("%pa = param bf16 {}", m * k),
+        )
+        .replace(
+            "%pw = param bf16 245760",
+            &format!("%pw = param bf16 {}", n * k),
+        )
+        .replace(
+            "%pc = param bf16 245760",
+            &format!("%pc = param bf16 {}", m * n),
+        );
     let scalars = [NX, NY, kt as u64, (n / 32) as u64];
     let out = run_kernel_launches(&program, &scalars, &[&a, &b], &[2048, 2048], m * n * 2, 1).0;
     let got: Vec<f32> = out
@@ -8378,9 +8526,18 @@ fn the_benchmark_program_compiles_and_fits() {
     const N: usize = 24576;
     const K: usize = 24576;
     let program = mcast_bmm_tiled(8, 8, 8, 2, 4, 8, 8)
-        .replace("%pa = param bf16 16384", &format!("%pa = param bf16 {}", M * K))
-        .replace("%pw = param bf16 245760", &format!("%pw = param bf16 {}", N * K))
-        .replace("%pc = param bf16 245760", &format!("%pc = param bf16 {}", M * N));
+        .replace(
+            "%pa = param bf16 16384",
+            &format!("%pa = param bf16 {}", M * K),
+        )
+        .replace(
+            "%pw = param bf16 245760",
+            &format!("%pw = param bf16 {}", N * K),
+        )
+        .replace(
+            "%pc = param bf16 245760",
+            &format!("%pc = param bf16 {}", M * N),
+        );
     let lib = library();
     let compile: Symbol<Compile> = unsafe { lib.get(b"ttCompile\0") }.expect("ttCompile");
     let unload: Symbol<ModuleUnload> =
@@ -8388,7 +8545,14 @@ fn the_benchmark_program_compiles_and_fits() {
     let free: Symbol<Free> = unsafe { lib.get(b"ttFree\0") }.expect("ttFree");
     let mut module: *mut c_void = std::ptr::null_mut();
     let mut err: *mut c_char = std::ptr::null_mut();
-    let code = unsafe { compile(program.as_ptr().cast(), program.len(), &mut module, &mut err) };
+    let code = unsafe {
+        compile(
+            program.as_ptr().cast(),
+            program.len(),
+            &mut module,
+            &mut err,
+        )
+    };
     assert_eq!(code, TT_OK, "ttCompile: {}", take_error(&free, err));
     assert_eq!(
         unsafe { unload(module, &mut err) },
@@ -8469,9 +8633,18 @@ fn the_benchmark_shape_runs_on_the_card() {
     }
 
     let program = mcast_bmm_tiled(ob, ob, kb, sbh, sbw, nobh as u32, nobw as u32)
-        .replace("%pa = param bf16 16384", &format!("%pa = param bf16 {}", m * k))
-        .replace("%pw = param bf16 245760", &format!("%pw = param bf16 {}", n * k))
-        .replace("%pc = param bf16 245760", &format!("%pc = param bf16 {}", m * n));
+        .replace(
+            "%pa = param bf16 16384",
+            &format!("%pa = param bf16 {}", m * k),
+        )
+        .replace(
+            "%pw = param bf16 245760",
+            &format!("%pw = param bf16 {}", n * k),
+        )
+        .replace(
+            "%pc = param bf16 245760",
+            &format!("%pc = param bf16 {}", m * n),
+        );
     let scalars = [12u64, 10u64, kt as u64, (n / 32) as u64];
     let (out, elapsed) =
         run_kernel_launches(&program, &scalars, &[&a, &b], &[2048, 2048], m * n * 2, 1);
@@ -8493,9 +8666,8 @@ fn the_benchmark_shape_runs_on_the_card() {
                 let row = tr * 32 + i / 32;
                 let column = tc * 32 + i % 32;
                 let at = ((tr * ncols + tc) * 1024 + i) * 2;
-                let got = f32::from_bits(
-                    (u16::from_le_bytes([out[at], out[at + 1]]) as u32) << 16,
-                ) as f64;
+                let got = f32::from_bits((u16::from_le_bytes([out[at], out[at + 1]]) as u32) << 16)
+                    as f64;
                 let error = (got - want).abs() / want;
                 if error > worst {
                     worst = error;
@@ -8595,12 +8767,27 @@ fn metalium_rs_h1_product_runs_on_the_card() {
     }
 
     let program = mcast_bmm_tiled(obh, obw, kb, sbh, sbw, nobh as u32, nobw as u32)
-        .replace("%pa = param bf16 16384", &format!("%pa = param bf16 {}", m * k))
-        .replace("%pw = param bf16 245760", &format!("%pw = param bf16 {}", n * k))
-        .replace("%pc = param bf16 245760", &format!("%pc = param bf16 {}", m * n));
+        .replace(
+            "%pa = param bf16 16384",
+            &format!("%pa = param bf16 {}", m * k),
+        )
+        .replace(
+            "%pw = param bf16 245760",
+            &format!("%pw = param bf16 {}", n * k),
+        )
+        .replace(
+            "%pc = param bf16 245760",
+            &format!("%pc = param bf16 {}", m * n),
+        );
     let scalars = [nx as u64, ny as u64, kt as u64, (n / 32) as u64];
-    let (out, elapsed) =
-        run_kernel_launches(&program, &scalars, &[&a, &b], &[2048, 2048], m * n * 2, launches);
+    let (out, elapsed) = run_kernel_launches(
+        &program,
+        &scalars,
+        &[&a, &b],
+        &[2048, 2048],
+        m * n * 2,
+        launches,
+    );
 
     let ncols = n / 32;
     let mut worst = 0.0f64;
@@ -8613,9 +8800,8 @@ fn metalium_rs_h1_product_runs_on_the_card() {
             };
             for i in 0..1024 {
                 let at = ((tr * ncols + tc) * 1024 + i) * 2;
-                let got = f32::from_bits(
-                    (u16::from_le_bytes([out[at], out[at + 1]]) as u32) << 16,
-                ) as f64;
+                let got = f32::from_bits((u16::from_le_bytes([out[at], out[at + 1]]) as u32) << 16)
+                    as f64;
                 let error = (got - want).abs() / want;
                 if error > worst {
                     worst = error;
@@ -8757,7 +8943,6 @@ fn a_block_matmul_is_the_same_product() {
         }
     }
 }
-
 
 /// One `acc f32 64,64` block: the accumulator, the operand loads and the spill
 /// are block ops, repeated per tile in `lower` (a tile is the 1x1 case). A
@@ -9845,9 +10030,15 @@ fn bf16_activations_run_on_the_simulator() {
     );
 }
 
-/// `rms_norm`'s bf16 shape: the same program with bf16 params/buffers, a bf16
-/// accumulator, and the coefficients at the tile's dtype. `%zero` stays f32
-/// because the accumulator's fill is the one thing that must be f32.
+/// `rms_norm` at layer 0's shape in a bf16 kernel: every storage dtype is
+/// bf16, but the 96-tile fold accumulates in an f32 `Dst` (the Matrix Unit's
+/// `fp32_acc` path), exactly as the f32 kernel does. Accumulating the same
+/// fold in a bf16 `Dst` over-accumulates by 13 % — see `SUM_ROW_MANY_BF16`.
+/// The tail stays in f32 lanes (through `tf32`, as the f32 kernel does) and
+/// only the final store rounds to bf16, so the reference is the f32 rule on
+/// the widened inputs with a bf16 rounding per stage. The f32-to-bf16 packs
+/// need the packer's early conversion (`pack_fmt_conv_mode = 0x105`), which
+/// ttsim does not model: silicon only.
 const RMS_NORM_BF16: &str = "\
 grid 1,1
 %px = param bf16 98304
@@ -9857,11 +10048,11 @@ grid 1,1
 %bx = buffer bf16 32,32
 %bs = buffer bf16 32,32
 %bones = buffer bf16 32,32
-%bacc = buffer bf16 32,32
-%br = buffer bf16 32,32
+%bacc = buffer f32 32,32
+%br = buffer f32 32,32
 %bo = buffer bf16 32,32
-%acc = acc bf16 32,1
-%zero = const bf16 0
+%acc = acc f32 32,1
+%zero = const f32 0
 %one = const i32 1
 %n = const i32 96
 copy 32,32 %bones [0] = %pone [0]
@@ -9877,29 +10068,43 @@ sum %acc %sq %ones
 endloop
 store 32,32 %bacc [0] = %acc
 load 32,32 %st = %bacc [0]
-%inv = const bf16 0.0003255208
+%inv = const f32 0.0003255208
 %mean = mul %st %inv
-%eps = const bf16 0.00001
+%eps = const f32 0.00001
 %a = add %mean %eps
 %r = rsqrt %a
 %j = loop %n
 %oj = mul %j %one
 copy 32,32 %bx [0] = %px [%oj]
 load 32,32 %x2 = %bx [0]
+%x2f = cast %x2 to f32
+%x2w = cast %x2f to tf32
 store 32,32 %br [0] = %r
 load 32,1 %rr = %br [0]
-%y = mul %x2 %rr
+%rrw = cast %rr to tf32
+%yw = mul %x2w %rrw
+%y = cast %yw to f32
 copy 32,32 %bs [0] = %ps [%oj]
 load 32,32 %sc = %bs [0]
-%z = mul %y %sc
+%scf = cast %sc to f32
+%z = mul %y %scf
 store 32,32 %bo [0] = %z
 copy 32,32 %out [%oj] = %bo [0]
 endloop
 ";
 
-/// `sum row` over 96 tiles in a bf16 kernel: the accumulator is the 16-bit
-/// `Dst`, so every tile's fold is added to a bf16 datum. This is the rms_norm
-/// fold, isolated.
+/// `sum row` over 96 tiles in a bf16 kernel: the fold accumulates in an f32
+/// `Dst` (the Matrix Unit's `fp32_acc` path), so the 96 tile-partials add at
+/// full precision and only the final pack rounds to bf16. Accumulating the
+/// same fold in a bf16 `Dst` over-accumulates by 13 % over 96 tiles: every
+/// `MVMUL` rounds its sop and the running total to 11 bits with round-half-up
+/// (`tensix.cpp::fpu_accum_normalize_encode`, the `!fp32_acc` arm), which
+/// biases small partials added to a large total upward once the total passes
+/// 8192 (bf16 ulp 64) — the probe's n-sweep in the 2026-11-25 card log goes
+/// from +1 a tile below 8192 to +40 a tile above. ttsim models the same
+/// arithmetic, so the sim reproduces the bf16-acc form bit-for-bit
+/// (uniform 1.0 exact, patterned data 20864 vs 18438.25); the f32-acc form is
+/// exact on both. This is the rms_norm fold, isolated.
 const SUM_ROW_MANY_BF16: &str = "\
 grid 1,1
 %px = param bf16 98304
@@ -9907,10 +10112,10 @@ grid 1,1
 %out = param bf16 1024
 %bx = buffer bf16 32,32
 %bones = buffer bf16 32,32
-%bacc = buffer bf16 32,32
+%bacc = buffer f32 32,32
 %bo = buffer bf16 32,32
-%acc = acc bf16 32,1
-%zero = const bf16 0
+%acc = acc f32 32,1
+%zero = const f32 0
 %one = const i32 1
 %n = const i32 96
 copy 32,32 %bones [0] = %pone [0]
@@ -9931,8 +10136,10 @@ copy 32,32 %out [0] = %bo [0]
 ";
 
 #[test]
-#[ignore = "the bf16 row fold over-accumulates by 13 % over 96 tiles; see zyx2's TODO.md"]
 fn bf16_sum_row_over_many_tiles() {
+    if bf16_late_pack_skip("the bf16 sum row (f32 acc packs to bf16 out of a 32-bit Dst)") {
+        return;
+    }
     const HIDDEN: usize = 3072;
     const COLS: usize = HIDDEN / 32;
     const SEQ: usize = 2;
@@ -9965,21 +10172,31 @@ fn bf16_sum_row_over_many_tiles() {
         .chunks_exact(2)
         .map(|c| widen_bf16(u16::from_le_bytes(c.try_into().unwrap())))
         .collect();
+    // The oracle mirrors the datapath: each lane's square is a bf16 datum
+    // (the SFPU's truncating store), the 96-tile fold accumulates in f32
+    // (the Matrix Unit's `fp32_acc` path, exact here), and only the final
+    // pack rounds to bf16. Tolerance is two bf16 ulps of the want.
+    let bf = |v: f32| widen_bf16(truncate_to_bf16(v));
+    let mut worst = 0.0f32;
     for row in 0..SEQ {
         let want: f32 = (0..HIDDEN)
             .map(|column| {
                 let x = xw[row * HIDDEN + column];
-                x * x
+                bf(x * x)
             })
             .sum();
         let at = tile_index(row, 0);
-        let err = (got[at] - want).abs() / want;
+        let err = (got[at] - want).abs();
+        if err > worst {
+            worst = err;
+        }
         assert!(
-            err <= 2e-2,
-            "bf16 sum row over {COLS} tiles, row {row}: got {}, want {want} (rel {err})",
+            err <= 2.0 * want.abs().max(1.0) * 0.0078125,
+            "bf16 sum row over {COLS} tiles, row {row}: got {}, want {want} (error {err})",
             got[at]
         );
     }
+    eprintln!("bf16 sum row: worst error {worst}");
 }
 
 fn sum_row_probe_program(n: u32, dt: &str, acc: &str, out: &str) -> String {
@@ -10376,12 +10593,17 @@ fn probe_bf16_row_fold() {
     }
 }
 
-/// `rms_norm` at layer 0's shape in a bf16 kernel: every stage is a bf16 datum,
-/// so the reference is the f32 rule on the widened inputs and the tolerance
-/// covers the truncations (the 96-tile fold included).
+/// `rms_norm` at layer 0's shape in a bf16 kernel: storage is bf16, the fold
+/// accumulates in f32 and the tail runs in f32 lanes, so the reference is the
+/// f32 rule on the widened inputs with a bf16 rounding per stage. The
+/// f32-to-bf16 packs need the packer's early conversion, which ttsim does not
+/// model: silicon only.
 #[test]
-#[ignore = "the bf16 fold quantises to the Dst ulp (+13.2 % over 96 tiles) and the accurate `acc f32` form packs through 0x105, which ttsim does not model; silicon only — see zyx2's TODO.md"]
 fn bf16_rms_norm_runs_on_the_simulator() {
+    if bf16_late_pack_skip("the bf16 rms_norm (f32 acc and tail pack to bf16 out of a 32-bit Dst)")
+    {
+        return;
+    }
     const HIDDEN: usize = 3072;
     const COLS: usize = HIDDEN / 32;
     const SEQ: usize = 2;
@@ -10441,22 +10663,24 @@ fn bf16_rms_norm_runs_on_the_simulator() {
         .collect();
     let mut worst = 0.0f32;
     let mut worst_at = (0usize, 0usize);
-    // The oracle mirrors the datapath: each instruction's result is a bf16
-    // datum, so every stage truncates, and the 96-tile fold accumulates in the
-    // 16-bit `Dst` (tt-metal's row reduce has no fp32 accumulation on Blackhole,
-    // #47311 — the truncating adds bias the sum low, by design).
+    // The oracle mirrors the datapath: the 96-tile fold accumulates in f32
+    // (the Matrix Unit's `fp32_acc` path), so the tile-partials add exactly
+    // and only the squares round (once, at the staging pack); the tail runs
+    // in f32 lanes, and the answer rounds at the final pack. The `bf` calls
+    // are the conservative bound, not the truncation the old bf16-`Dst` form
+    // needed at every add.
     let bf = |v: f32| widen_bf16(truncate_to_bf16(v));
-    let inv = bf(1.0 / HIDDEN as f32);
-    let eps = bf(EPS);
+    let inv = 1.0 / HIDDEN as f32;
+    let eps = EPS;
     for row in 0..SEQ {
         let mut acc = 0.0f32;
         for tile in 0..COLS {
             let mut tile_sum = 0.0f32;
             for column in 0..32 {
                 let x = xw[row * HIDDEN + tile * 32 + column];
-                tile_sum += x * x;
+                tile_sum += bf(x * x);
             }
-            acc = bf(acc + tile_sum);
+            acc += tile_sum;
         }
         let mean = bf(acc * inv);
         let rms = bf((bf(mean + eps)).sqrt().recip());
@@ -10815,7 +11039,9 @@ endloop
         } else {
             format!("rounded, worst {worst:.3e}")
         },
-        worst_at.0, worst_at.1, worst_at.2
+        worst_at.0,
+        worst_at.1,
+        worst_at.2
     );
     if !exact {
         assert!(
@@ -11787,26 +12013,16 @@ fn gate_proj_mcast(h: u32, w: u32, kb: u32) -> String {
     // One fan-out per operand block: the reservation's pages are contiguous
     // from the write pointer, and tt-metal sends the block in one call
     // (`in0_block_size_bytes`, `reader_bmm_tile_layout_in0_sender_padding_metal2.cpp:407`).
-    s.push_str(&format!(
-        "expand %ba [%apages] [.., ..] from [0, ..]\n"
-    ));
-    s.push_str(&format!(
-        "expand %bb [%bpages] [.., ..] from [.., 0]\n"
-    ));
+    s.push_str(&format!("expand %ba [%apages] [.., ..] from [0, ..]\n"));
+    s.push_str(&format!("expand %bb [%bpages] [.., ..] from [.., 0]\n"));
     // The compute: wait for the block's pages, walk the tiles by index, and the
     // last reader of each page pops the block.
     for j in 0..kb {
         for r in 0..h {
-            s.push_str(&format!(
-                "load 32,32 %a{r}_{j} = %ba [{}]\n",
-                page_a(r, j)
-            ));
+            s.push_str(&format!("load 32,32 %a{r}_{j} = %ba [{}]\n", page_a(r, j)));
         }
         for c in 0..w {
-            s.push_str(&format!(
-                "load 32,32 %b{c}_{j} = %bb [{}]\n",
-                page_b(c, j)
-            ));
+            s.push_str(&format!("load 32,32 %b{c}_{j} = %bb [{}]\n", page_b(c, j)));
         }
         for r in 0..h {
             for c in 0..w {
@@ -12043,7 +12259,11 @@ fn a_block_accumulator_crosses_a_k_loop() {
         .collect();
     let nz = got.iter().filter(|v| **v != 0.0).count();
     let distinct: std::collections::BTreeSet<u32> = got.iter().map(|v| v.to_bits()).collect();
-    eprintln!("block spill: {nz}/{} nonzero, distinct {:?}", got.len(), distinct);
+    eprintln!(
+        "block spill: {nz}/{} nonzero, distinct {:?}",
+        got.len(),
+        distinct
+    );
     eprintln!("first 8: {:?}", &got[..8]);
     for (i, datum) in got.iter().enumerate() {
         assert_eq!(*datum, 256.0, "datum {i} is the whole K sum");
@@ -12218,10 +12438,7 @@ fn gate_proj_mcast_band(h: u32, w: u32, kb: u32) -> String {
                     (2, (i + 1, jj)),
                     (3, (i + 1, jj + 1)),
                 ] {
-                    s.push_str(&format!(
-                        "load 32,32 %acc{d} = %interm [{}]\n",
-                        page(r, c)
-                    ));
+                    s.push_str(&format!("load 32,32 %acc{d} = %interm [{}]\n", page(r, c)));
                 }
                 for j in 0..kb {
                     // The operands this subblock reads. They are named here
@@ -12264,14 +12481,9 @@ fn gate_proj_mcast_band(h: u32, w: u32, kb: u32) -> String {
                         s.push_str(&format!("store 32,32 %bc [0] = %acc{d}\n"));
                         s.push_str(&format!("%t{r}{c}{tag} = mul %mr{r} %ncols\n"));
                         s.push_str(&format!("%tb{r}{c}{tag} = add %t{r}{c}{tag} %nr{c}\n"));
-                        s.push_str(&format!(
-                            "copy 32,32 %pc [%tb{r}{c}{tag}] = %bc [0]\n"
-                        ));
+                        s.push_str(&format!("copy 32,32 %pc [%tb{r}{c}{tag}] = %bc [0]\n"));
                     } else {
-                        s.push_str(&format!(
-                            "store 32,32 %interm [{}] = %acc{d}\n",
-                            page(r, c)
-                        ));
+                        s.push_str(&format!("store 32,32 %interm [{}] = %acc{d}\n", page(r, c)));
                     }
                 }
             }
@@ -12298,8 +12510,14 @@ fn gate_proj_mcast_band(h: u32, w: u32, kb: u32) -> String {
 fn a_small_band_scratch() {
     const NX: u64 = 1;
     const NY: u64 = 1;
-    let bh: u32 = std::env::var("SKAM_BH").ok().and_then(|v| v.parse().ok()).unwrap_or(2);
-    let bw: u32 = std::env::var("SKAM_BW").ok().and_then(|v| v.parse().ok()).unwrap_or(4);
+    let bh: u32 = std::env::var("SKAM_BH")
+        .ok()
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(2);
+    let bw: u32 = std::env::var("SKAM_BW")
+        .ok()
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(4);
     let (BH, BW) = (bh, bw);
     let M: usize = 32 * BH as usize;
     let N: usize = 32 * BW as usize;
@@ -12382,8 +12600,14 @@ fn a_banded_multicast_matmul_is_the_same_product() {
             &format!("%pc = param f32 {}", M * N),
         );
     let scalars = [NX, NY, kt as u64, nt as u64];
-    let (out, elapsed) =
-        run_kernel_launches(&program, &scalars, &[&a, &b], &[2048, 2048], M * N * 4, launches);
+    let (out, elapsed) = run_kernel_launches(
+        &program,
+        &scalars,
+        &[&a, &b],
+        &[2048, 2048],
+        M * N * 4,
+        launches,
+    );
     if launches > 1 {
         let per = elapsed / u32::try_from(launches).unwrap_or(1);
         let mac = M as f64 * N as f64 * K as f64;
@@ -13352,11 +13576,23 @@ fn the_queue_enqueues_in_order_and_its_events_gate_launches() {
     let (mut input, mut output) = (0u64, 0u64);
     assert_eq!(unsafe { alloc(8192, 4096, &mut input, &mut err) }, TT_OK);
     assert_eq!(unsafe { alloc(8192, 4096, &mut output, &mut err) }, TT_OK);
-    let first: Vec<u8> = (0..8192u32).map(|i| (i.wrapping_mul(37) ^ (i >> 3)) as u8).collect();
-    assert_eq!(unsafe { h2d(input, first.as_ptr(), first.len(), &mut err) }, TT_OK);
+    let first: Vec<u8> = (0..8192u32)
+        .map(|i| (i.wrapping_mul(37) ^ (i >> 3)) as u8)
+        .collect();
+    assert_eq!(
+        unsafe { h2d(input, first.as_ptr(), first.len(), &mut err) },
+        TT_OK
+    );
     let mut module: *mut c_void = std::ptr::null_mut();
     assert_eq!(
-        unsafe { compile(COPY_8K.as_ptr().cast(), COPY_8K.len(), &mut module, &mut err) },
+        unsafe {
+            compile(
+                COPY_8K.as_ptr().cast(),
+                COPY_8K.len(),
+                &mut module,
+                &mut err,
+            )
+        },
         TT_OK,
         "compile: {}",
         take_error(&free, err)
@@ -13366,7 +13602,18 @@ fn the_queue_enqueues_in_order_and_its_events_gate_launches() {
     let params = [input, output];
     let mut e1: *mut c_void = std::ptr::null_mut();
     assert_eq!(
-        unsafe { enqueue(queue, module, params.as_ptr(), 2, std::ptr::null(), 0, &mut e1, &mut err) },
+        unsafe {
+            enqueue(
+                queue,
+                module,
+                params.as_ptr(),
+                2,
+                std::ptr::null(),
+                0,
+                &mut e1,
+                &mut err,
+            )
+        },
         TT_OK,
         "enqueue 1: {}",
         take_error(&free, err)
@@ -13380,12 +13627,21 @@ fn the_queue_enqueues_in_order_and_its_events_gate_launches() {
         take_error(&free, err)
     );
     let mut back = vec![0u8; 8192];
-    assert_eq!(unsafe { d2h(back.as_mut_ptr(), output, back.len(), &mut err) }, TT_OK);
-    assert_eq!(back, first, "the queue's first launch moved the first input");
+    assert_eq!(
+        unsafe { d2h(back.as_mut_ptr(), output, back.len(), &mut err) },
+        TT_OK
+    );
+    assert_eq!(
+        back, first,
+        "the queue's first launch moved the first input"
+    );
 
     // Launch 2 on a new input, gated by a wait list naming launch 1's event.
     let second: Vec<u8> = first.iter().map(|v| v ^ 0x5a).collect();
-    assert_eq!(unsafe { h2d(input, second.as_ptr(), second.len(), &mut err) }, TT_OK);
+    assert_eq!(
+        unsafe { h2d(input, second.as_ptr(), second.len(), &mut err) },
+        TT_OK
+    );
     let mut e2: *mut c_void = std::ptr::null_mut();
     assert_eq!(
         unsafe {
@@ -13405,8 +13661,14 @@ fn the_queue_enqueues_in_order_and_its_events_gate_launches() {
         take_error(&free, err)
     );
     let second_events = [e2];
-    assert_eq!(unsafe { wait_events(second_events.as_ptr(), 1, &mut err) }, TT_OK);
-    assert_eq!(unsafe { d2h(back.as_mut_ptr(), output, back.len(), &mut err) }, TT_OK);
+    assert_eq!(
+        unsafe { wait_events(second_events.as_ptr(), 1, &mut err) },
+        TT_OK
+    );
+    assert_eq!(
+        unsafe { d2h(back.as_mut_ptr(), output, back.len(), &mut err) },
+        TT_OK
+    );
     assert_eq!(back, second, "the second launch moved the second input");
 
     // A user event holds a launch until the host completes it: the launch is
@@ -13418,7 +13680,10 @@ fn the_queue_enqueues_in_order_and_its_events_gate_launches() {
         "ttCreateUserEvent: {}",
         take_error(&free, err)
     );
-    assert_eq!(unsafe { h2d(input, first.as_ptr(), first.len(), &mut err) }, TT_OK);
+    assert_eq!(
+        unsafe { h2d(input, first.as_ptr(), first.len(), &mut err) },
+        TT_OK
+    );
     // The user event is signalled, then named as a dependency: the launch runs
     // as if the dependency had long been met (the unset case blocks, OpenCL's
     // own semantics).
@@ -13448,8 +13713,14 @@ fn the_queue_enqueues_in_order_and_its_events_gate_launches() {
         take_error(&free, err)
     );
     let third_events = [e3];
-    assert_eq!(unsafe { wait_events(third_events.as_ptr(), 1, &mut err) }, TT_OK);
-    assert_eq!(unsafe { d2h(back.as_mut_ptr(), output, back.len(), &mut err) }, TT_OK);
+    assert_eq!(
+        unsafe { wait_events(third_events.as_ptr(), 1, &mut err) },
+        TT_OK
+    );
+    assert_eq!(
+        unsafe { d2h(back.as_mut_ptr(), output, back.len(), &mut err) },
+        TT_OK
+    );
     assert_eq!(back, first, "the third launch moved the first input again");
 
     assert_eq!(unsafe { finish(queue, &mut err) }, TT_OK, "ttFinish");
@@ -13513,7 +13784,14 @@ fn a_deep_queue_runs_every_launch_with_its_own_arguments() {
     );
     let mut module: *mut c_void = std::ptr::null_mut();
     assert_eq!(
-        unsafe { compile(COPY_8K.as_ptr().cast(), COPY_8K.len(), &mut module, &mut err) },
+        unsafe {
+            compile(
+                COPY_8K.as_ptr().cast(),
+                COPY_8K.len(),
+                &mut module,
+                &mut err,
+            )
+        },
         TT_OK,
         "compile: {}",
         take_error(&free, err)
@@ -13686,7 +13964,14 @@ fn the_ring_drains_a_full_lap_and_runs_one_more() {
     );
     let mut module: *mut c_void = std::ptr::null_mut();
     assert_eq!(
-        unsafe { compile(program.as_ptr().cast(), program.len(), &mut module, &mut err) },
+        unsafe {
+            compile(
+                program.as_ptr().cast(),
+                program.len(),
+                &mut module,
+                &mut err,
+            )
+        },
         TT_OK,
         "compile: {}",
         take_error(&free, err)
@@ -13724,7 +14009,8 @@ fn the_ring_drains_a_full_lap_and_runs_one_more() {
             )
         };
         assert_eq!(
-            status, TT_OK,
+            status,
+            TT_OK,
             "enqueue {attempt} of {launches} after a full lap: {}",
             take_error(&free, err)
         );
@@ -13813,7 +14099,14 @@ fn a_repeat_launch_points_every_worker_at_its_own_ring_slot() {
 
     let mut module: *mut c_void = std::ptr::null_mut();
     assert_eq!(
-        unsafe { compile(NEG_GRID.as_ptr().cast(), NEG_GRID.len(), &mut module, &mut err) },
+        unsafe {
+            compile(
+                NEG_GRID.as_ptr().cast(),
+                NEG_GRID.len(),
+                &mut module,
+                &mut err,
+            )
+        },
         TT_OK,
         "compile: {}",
         take_error(&free, err)
@@ -14011,8 +14304,7 @@ fn the_program_cache_cuts_host_bytes_to_arguments_and_generation() {
     let h2d: Symbol<MemcpyH2D> = unsafe { lib.get(b"ttMemcpyH2D\0") }.expect("ttMemcpyH2D");
     let d2h: Symbol<MemcpyD2H> = unsafe { lib.get(b"ttMemcpyD2H\0") }.expect("ttMemcpyD2H");
     let launch: Symbol<Launch> = unsafe { lib.get(b"ttLaunch\0") }.expect("ttLaunch");
-    let host_l1: Symbol<HostBytes> =
-        unsafe { lib.get(b"ttHostL1Bytes\0") }.expect("ttHostL1Bytes");
+    let host_l1: Symbol<HostBytes> = unsafe { lib.get(b"ttHostL1Bytes\0") }.expect("ttHostL1Bytes");
     let host_dram: Symbol<HostBytes> =
         unsafe { lib.get(b"ttHostDramBytes\0") }.expect("ttHostDramBytes");
 
@@ -14223,7 +14515,12 @@ fn the_ring_switches_modules_with_outstanding_slots() {
                 &mut err,
             )
         };
-        assert_eq!(code, TT_OK, "enqueue {which}/{slot}: {}", take_error(&free, err));
+        assert_eq!(
+            code,
+            TT_OK,
+            "enqueue {which}/{slot}: {}",
+            take_error(&free, err)
+        );
         events.push(event);
     }
     assert_eq!(unsafe { finish(queue, &mut err) }, TT_OK, "ttFinish");
@@ -14694,7 +14991,11 @@ endloop
         .collect();
     for i in 0..TRIPS {
         for lane in 0..1024 {
-            assert_eq!(got[i * 1024 + lane], (i * 1024 + lane) as f32, "trip {i} lane {lane}");
+            assert_eq!(
+                got[i * 1024 + lane],
+                (i * 1024 + lane) as f32,
+                "trip {i} lane {lane}"
+            );
         }
     }
 }
@@ -14769,15 +15070,26 @@ grid 1,1
     let launch: Symbol<Launch> = unsafe { lib.get(b"ttLaunch\0") }.expect("ttLaunch");
 
     let mut err: *mut c_char = std::ptr::null_mut();
-    assert_eq!(unsafe { init(&mut err) }, TT_OK, "ttInit: {}", take_error(&free, err));
+    assert_eq!(
+        unsafe { init(&mut err) },
+        TT_OK,
+        "ttInit: {}",
+        take_error(&free, err)
+    );
     let bytes: Vec<u8> = (0..1024u32)
         .flat_map(|i| (i.wrapping_mul(37) ^ (i >> 3)).to_le_bytes())
         .collect();
     let mut buffers = Vec::new();
     for _ in 0..4 {
         let mut at = 0u64;
-        assert_eq!(unsafe { alloc(bytes.len(), 4096, &mut at, &mut err) }, TT_OK);
-        assert_eq!(unsafe { h2d(at, bytes.as_ptr(), bytes.len(), &mut err) }, TT_OK);
+        assert_eq!(
+            unsafe { alloc(bytes.len(), 4096, &mut at, &mut err) },
+            TT_OK
+        );
+        assert_eq!(
+            unsafe { h2d(at, bytes.as_ptr(), bytes.len(), &mut err) },
+            TT_OK
+        );
         buffers.push(at);
     }
     // The wide module (five tensors, 98 argument words) installs the ring; the
@@ -14805,14 +15117,27 @@ grid 1,1
     );
     let narrow_params = [buffers[2], buffers[3]];
     assert_eq!(
-        unsafe { launch(narrow, narrow_params.as_ptr(), narrow_params.len(), &mut err) },
+        unsafe {
+            launch(
+                narrow,
+                narrow_params.as_ptr(),
+                narrow_params.len(),
+                &mut err,
+            )
+        },
         TT_OK,
         "narrow launch after the wide install: {}",
         take_error(&free, err)
     );
     let mut back = vec![0u8; bytes.len()];
-    assert_eq!(unsafe { d2h(back.as_mut_ptr(), buffers[3], back.len(), &mut err) }, TT_OK);
-    assert_eq!(back, bytes, "the narrow module's copy did not run after the wide install");
+    assert_eq!(
+        unsafe { d2h(back.as_mut_ptr(), buffers[3], back.len(), &mut err) },
+        TT_OK
+    );
+    assert_eq!(
+        back, bytes,
+        "the narrow module's copy did not run after the wide install"
+    );
     assert_eq!(unsafe { unload(narrow, &mut err) }, TT_OK);
     assert_eq!(unsafe { unload(wide, &mut err) }, TT_OK);
 }
@@ -14923,7 +15248,15 @@ fn i32_divide_and_remainder_are_exact_at_band_values() {
     }
     let bytes: Vec<u8> = input.iter().flat_map(|v| v.to_le_bytes()).collect();
     let out_bytes = OUT_ROWS / 32 * PAGE * 4;
-    let out = run_kernel_launches(BAND_DIVIDE, &[SITES as u64, 1], &[&bytes], &[], out_bytes, 0).0;
+    let out = run_kernel_launches(
+        BAND_DIVIDE,
+        &[SITES as u64, 1],
+        &[&bytes],
+        &[],
+        out_bytes,
+        0,
+    )
+    .0;
     let got: Vec<i32> = out
         .chunks_exact(4)
         .map(|c| i32::from_le_bytes(c.try_into().unwrap()))
@@ -15043,12 +15376,20 @@ fn the_band_prologue_covers_every_item_once() {
             let per = base + usize::from(site < rem);
             let start = base * site + site.min(rem);
             for t in start..start + per {
-                assert_eq!(owner[t], usize::MAX, "{items}/{sites}: item {t} is in two bands");
+                assert_eq!(
+                    owner[t],
+                    usize::MAX,
+                    "{items}/{sites}: item {t} is in two bands"
+                );
                 owner[t] = site;
             }
         }
         for t in 0..items {
-            assert_ne!(owner[t], usize::MAX, "{items}/{sites}: item {t} is in no band");
+            assert_ne!(
+                owner[t],
+                usize::MAX,
+                "{items}/{sites}: item {t} is in no band"
+            );
             let want = (owner[t] + 1) as f32;
             for datum in 0..PAGE {
                 let got = got[t * PAGE + datum];
@@ -15108,7 +15449,15 @@ fn cross_trip_pattern(pages: usize) -> Vec<u8> {
 fn a_cross_trip_page_hand_off_is_exact() {
     const TRIPS: usize = 2000;
     let want = cross_trip_pattern(TRIPS);
-    let out = run_kernel_launches(CROSS_TRIP_COPY, &[TRIPS as u64], &[&want], &[], want.len(), 0).0;
+    let out = run_kernel_launches(
+        CROSS_TRIP_COPY,
+        &[TRIPS as u64],
+        &[&want],
+        &[],
+        want.len(),
+        0,
+    )
+    .0;
     assert_eq!(out.len(), want.len());
     let bad: Vec<usize> = out
         .chunks_exact(4096)
@@ -15223,7 +15572,14 @@ fn the_eight_page_nibble_block_compiles() {
     let free: Symbol<Free> = unsafe { lib.get(b"ttFree\0") }.expect("ttFree");
     let mut module: *mut c_void = std::ptr::null_mut();
     let mut err: *mut c_char = std::ptr::null_mut();
-    let code = unsafe { compile(program.as_ptr().cast(), program.len(), &mut module, &mut err) };
+    let code = unsafe {
+        compile(
+            program.as_ptr().cast(),
+            program.len(),
+            &mut module,
+            &mut err,
+        )
+    };
     assert_eq!(code, TT_OK, "ttCompile: {}", take_error(&free, err));
 }
 
@@ -15262,19 +15618,42 @@ grid 1,1
     let launch: Symbol<Launch> = unsafe { lib.get(b"ttLaunch\0") }.expect("ttLaunch");
 
     let mut err: *mut c_char = std::ptr::null_mut();
-    assert_eq!(unsafe { init(&mut err) }, TT_OK, "ttInit: {}", take_error(&free, err));
+    assert_eq!(
+        unsafe { init(&mut err) },
+        TT_OK,
+        "ttInit: {}",
+        take_error(&free, err)
+    );
     let mut module: *mut c_void = std::ptr::null_mut();
     assert_eq!(
-        unsafe { compile(PROGRAM.as_ptr().cast(), PROGRAM.len(), &mut module, &mut err) },
+        unsafe {
+            compile(
+                PROGRAM.as_ptr().cast(),
+                PROGRAM.len(),
+                &mut module,
+                &mut err,
+            )
+        },
         TT_OK,
         "compile: {}",
         take_error(&free, err)
     );
-    let bytes: Vec<u8> = (0..4096u32).map(|i| (i.wrapping_mul(101) ^ (i >> 5)) as u8).collect();
+    let bytes: Vec<u8> = (0..4096u32)
+        .map(|i| (i.wrapping_mul(101) ^ (i >> 5)) as u8)
+        .collect();
     let (mut input, mut output) = (0u64, 0u64);
-    assert_eq!(unsafe { alloc(bytes.len(), 4096, &mut input, &mut err) }, TT_OK);
-    assert_eq!(unsafe { alloc(bytes.len(), 4096, &mut output, &mut err) }, TT_OK);
-    assert_eq!(unsafe { h2d(input, bytes.as_ptr(), bytes.len(), &mut err) }, TT_OK);
+    assert_eq!(
+        unsafe { alloc(bytes.len(), 4096, &mut input, &mut err) },
+        TT_OK
+    );
+    assert_eq!(
+        unsafe { alloc(bytes.len(), 4096, &mut output, &mut err) },
+        TT_OK
+    );
+    assert_eq!(
+        unsafe { h2d(input, bytes.as_ptr(), bytes.len(), &mut err) },
+        TT_OK
+    );
     let params = [input, output];
     // Two full laps of the ring plus four, so the slot index wraps twice.
     let launches = 2 * 24 + 4;
@@ -15286,7 +15665,10 @@ grid 1,1
             take_error(&free, err)
         );
         let mut back = vec![0u8; bytes.len()];
-        assert_eq!(unsafe { d2h(back.as_mut_ptr(), output, back.len(), &mut err) }, TT_OK);
+        assert_eq!(
+            unsafe { d2h(back.as_mut_ptr(), output, back.len(), &mut err) },
+            TT_OK
+        );
         assert_eq!(back, bytes, "launch {i} did not write its own arguments");
     }
     assert_eq!(unsafe { unload(module, &mut err) }, TT_OK);
@@ -15324,10 +15706,7 @@ endloop
         .collect();
     let sentinel: Vec<u8> = (0..1024).flat_map(|_| 7.0f32.to_le_bytes()).collect();
     let run = |nh: i32| {
-        let program = PROGRAM.replace(
-            "%nh = const i32 32",
-            &format!("%nh = const i32 {nh}"),
-        );
+        let program = PROGRAM.replace("%nh = const i32 32", &format!("%nh = const i32 {nh}"));
         run_kernel_tensors(&program, &[&input, &sentinel], 4096)
     };
 
@@ -15344,11 +15723,7 @@ endloop
 
     // `0 < 32` is true: one trip reads the input and writes it through.
     let once = run(32);
-    for (i, (got, want)) in once
-        .chunks_exact(4)
-        .zip(input.chunks_exact(4))
-        .enumerate()
-    {
+    for (i, (got, want)) in once.chunks_exact(4).zip(input.chunks_exact(4)).enumerate() {
         assert_eq!(
             f32::from_le_bytes(got.try_into().unwrap()),
             f32::from_le_bytes(want.try_into().unwrap()),
@@ -15411,7 +15786,12 @@ grid 2,1
     let finish: Symbol<Finish> = unsafe { lib.get(b"ttFinish\0") }.expect("ttFinish");
 
     let mut err: *mut c_char = std::ptr::null_mut();
-    assert_eq!(unsafe { init(&mut err) }, TT_OK, "ttInit: {}", take_error(&free, err));
+    assert_eq!(
+        unsafe { init(&mut err) },
+        TT_OK,
+        "ttInit: {}",
+        take_error(&free, err)
+    );
     let mut queue: *mut c_void = std::ptr::null_mut();
     assert_eq!(unsafe { create_queue(&mut queue, &mut err) }, TT_OK);
 
@@ -15427,7 +15807,12 @@ grid 2,1
         modules.push(module);
     }
     let (mut one_in, mut one_out, mut two_in, mut two_out) = (0u64, 0u64, 0u64, 0u64);
-    for (bytes, at) in [(4096usize, &mut one_in), (4096, &mut one_out), (8192, &mut two_in), (8192, &mut two_out)] {
+    for (bytes, at) in [
+        (4096usize, &mut one_in),
+        (4096, &mut one_out),
+        (8192, &mut two_in),
+        (8192, &mut two_out),
+    ] {
         assert_eq!(unsafe { alloc(bytes, 4096, at, &mut err) }, TT_OK);
     }
     let host = vec![0x5au8; 8192];
@@ -15463,7 +15848,18 @@ grid 2,1
     );
     let mut event: *mut c_void = std::ptr::null_mut();
     assert_eq!(
-        unsafe { enqueue(queue, long, other_params.as_ptr(), 2, std::ptr::null(), 0, &mut event, &mut err) },
+        unsafe {
+            enqueue(
+                queue,
+                long,
+                other_params.as_ptr(),
+                2,
+                std::ptr::null(),
+                0,
+                &mut event,
+                &mut err,
+            )
+        },
         TT_OK,
         "long enqueue: {}",
         take_error(&free, err)
@@ -15514,12 +15910,24 @@ grid 1,1
         unsafe { lib.get(b"ttReleaseCommandQueue\0") }.expect("ttReleaseCommandQueue");
 
     let mut err: *mut c_char = std::ptr::null_mut();
-    assert_eq!(unsafe { init(&mut err) }, TT_OK, "ttInit: {}", take_error(&free, err));
+    assert_eq!(
+        unsafe { init(&mut err) },
+        TT_OK,
+        "ttInit: {}",
+        take_error(&free, err)
+    );
     let mut queue: *mut c_void = std::ptr::null_mut();
     assert_eq!(unsafe { create_queue(&mut queue, &mut err) }, TT_OK);
     let mut module: *mut c_void = std::ptr::null_mut();
     assert_eq!(
-        unsafe { compile(PROGRAM.as_ptr().cast(), PROGRAM.len(), &mut module, &mut err) },
+        unsafe {
+            compile(
+                PROGRAM.as_ptr().cast(),
+                PROGRAM.len(),
+                &mut module,
+                &mut err,
+            )
+        },
         TT_OK,
         "compile: {}",
         take_error(&free, err)
@@ -15528,14 +15936,28 @@ grid 1,1
     assert_eq!(unsafe { alloc(4096, 4096, &mut input, &mut err) }, TT_OK);
     assert_eq!(unsafe { alloc(4096, 4096, &mut output, &mut err) }, TT_OK);
     let host = vec![0x5au8; 4096];
-    assert_eq!(unsafe { h2d(input, host.as_ptr(), host.len(), &mut err) }, TT_OK);
+    assert_eq!(
+        unsafe { h2d(input, host.as_ptr(), host.len(), &mut err) },
+        TT_OK
+    );
     let params = [input, output];
 
     // First launch outstanding: the simulator advances only inside a wait, so
     // the enqueue returns with the launch started and not yet complete.
     let mut first: *mut c_void = std::ptr::null_mut();
     assert_eq!(
-        unsafe { enqueue(queue, module, params.as_ptr(), 2, std::ptr::null(), 0, &mut first, &mut err) },
+        unsafe {
+            enqueue(
+                queue,
+                module,
+                params.as_ptr(),
+                2,
+                std::ptr::null(),
+                0,
+                &mut first,
+                &mut err,
+            )
+        },
         TT_OK,
         "enqueue first: {}",
         take_error(&free, err)
@@ -15566,7 +15988,12 @@ grid 1,1
     unsafe { release_event(first) };
     assert_eq!(unsafe { finish(queue, &mut err) }, TT_OK);
     unsafe { release_queue(queue) };
-    assert_eq!(unsafe { unload(module, &mut err) }, TT_OK, "unload: {}", take_error(&free, err));
+    assert_eq!(
+        unsafe { unload(module, &mut err) },
+        TT_OK,
+        "unload: {}",
+        take_error(&free, err)
+    );
 }
 
 /// Check 7: a launch that times out latches the device as wedged. Every later
@@ -15611,7 +16038,12 @@ grid 1,1
     let launch: Symbol<Launch> = unsafe { lib.get(b"ttLaunch\0") }.expect("ttLaunch");
 
     let mut err: *mut c_char = std::ptr::null_mut();
-    assert_eq!(unsafe { init(&mut err) }, TT_OK, "ttInit: {}", take_error(&free, err));
+    assert_eq!(
+        unsafe { init(&mut err) },
+        TT_OK,
+        "ttInit: {}",
+        take_error(&free, err)
+    );
     let mut long: *mut c_void = std::ptr::null_mut();
     assert_eq!(
         unsafe { compile(LONG.as_ptr().cast(), LONG.len(), &mut long, &mut err) },
@@ -15623,14 +16055,18 @@ grid 1,1
     assert_eq!(unsafe { alloc(8192, 4096, &mut input, &mut err) }, TT_OK);
     assert_eq!(unsafe { alloc(8192, 4096, &mut output, &mut err) }, TT_OK);
     let host = vec![0x5au8; 8192];
-    assert_eq!(unsafe { h2d(input, host.as_ptr(), host.len(), &mut err) }, TT_OK);
+    assert_eq!(
+        unsafe { h2d(input, host.as_ptr(), host.len(), &mut err) },
+        TT_OK
+    );
     let long_params = [input, output];
 
     // A launch that cannot finish inside the simulator's cycle budget: the
     // driver reports the timeout and latches the device.
     let refused = unsafe { launch(long, long_params.as_ptr(), 2, &mut err) };
     assert_eq!(
-        refused, TT_ERROR_FIRMWARE_TIMEOUT,
+        refused,
+        TT_ERROR_FIRMWARE_TIMEOUT,
         "the long launch reported {refused}, not a timeout: {}",
         take_error(&free, err)
     );
@@ -15639,21 +16075,33 @@ grid 1,1
     // access. The copy is the direct proof: its destination is never written.
     let copy = unsafe { h2d(output, host.as_ptr(), host.len(), &mut err) };
     assert_eq!(
-        copy, TT_ERROR_DEVICE_WEDGED,
+        copy,
+        TT_ERROR_DEVICE_WEDGED,
         "a copy after the timeout: {}",
         take_error(&free, err)
     );
     let again = unsafe { launch(long, long_params.as_ptr(), 2, &mut err) };
     assert_eq!(
-        again, TT_ERROR_DEVICE_WEDGED,
+        again,
+        TT_ERROR_DEVICE_WEDGED,
         "a launch after the timeout: {}",
         take_error(&free, err)
     );
 
     // The latch is not cleared by release: release drops the wedged device
     // without touching the card, and the reopen is the reset.
-    assert_eq!(unsafe { release(&mut err) }, TT_OK, "release: {}", take_error(&free, err));
-    assert_eq!(unsafe { init(&mut err) }, TT_OK, "reopen: {}", take_error(&free, err));
+    assert_eq!(
+        unsafe { release(&mut err) },
+        TT_OK,
+        "release: {}",
+        take_error(&free, err)
+    );
+    assert_eq!(
+        unsafe { init(&mut err) },
+        TT_OK,
+        "reopen: {}",
+        take_error(&free, err)
+    );
 
     let mut short: *mut c_void = std::ptr::null_mut();
     assert_eq!(
@@ -15664,9 +16112,15 @@ grid 1,1
     );
     let (mut short_in, mut short_out) = (0u64, 0u64);
     assert_eq!(unsafe { alloc(4096, 4096, &mut short_in, &mut err) }, TT_OK);
-    assert_eq!(unsafe { alloc(4096, 4096, &mut short_out, &mut err) }, TT_OK);
+    assert_eq!(
+        unsafe { alloc(4096, 4096, &mut short_out, &mut err) },
+        TT_OK
+    );
     let short_host = vec![0xa5u8; 4096];
-    assert_eq!(unsafe { h2d(short_in, short_host.as_ptr(), short_host.len(), &mut err) }, TT_OK);
+    assert_eq!(
+        unsafe { h2d(short_in, short_host.as_ptr(), short_host.len(), &mut err) },
+        TT_OK
+    );
     assert_eq!(
         unsafe { launch(short, [short_in, short_out].as_ptr(), 2, &mut err) },
         TT_OK,

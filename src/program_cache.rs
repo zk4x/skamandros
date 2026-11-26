@@ -169,9 +169,8 @@ impl ProgramCache {
         // slot is only 16-byte aligned, so the record's offsets carry the
         // slot's remainder.
         let header = u64::from(HEADER_WORDS) * 4;
-        let place = |cursor: u64, l1: u32| -> u64 {
-            cursor.next_multiple_of(64) + u64::from(l1 % 64)
-        };
+        let place =
+            |cursor: u64, l1: u32| -> u64 { cursor.next_multiple_of(64) + u64::from(l1 % 64) };
         let mut offsets = [0u32; 6];
         let mut cursor = header;
         for (i, (offset, program)) in offsets.iter_mut().zip(programs).enumerate() {
@@ -189,15 +188,12 @@ impl ProgramCache {
                     status
                 })?;
         }
-        let iface_offset = u32::try_from(place(
-            cursor,
-            crate::runtime::iface_pristine(module),
-        ))
-        .map_err(|_| {
-            let status = ttStatus::TT_ERROR_PROGRAM_AREA_SIZE;
-            eprintln!("libskamandros: {status}: the CB interface offset passes 4 GiB");
-            status
-        })?;
+        let iface_offset = u32::try_from(place(cursor, crate::runtime::iface_pristine(module)))
+            .map_err(|_| {
+                let status = ttStatus::TT_ERROR_PROGRAM_AREA_SIZE;
+                eprintln!("libskamandros: {status}: the CB interface offset passes 4 GiB");
+                status
+            })?;
         let iface_bytes = 4 * module.iface_words.len() as u64;
         let record_bytes = u64::from(iface_offset) + iface_bytes;
         if record_bytes > RECORD_STRIDE {
@@ -251,9 +247,17 @@ impl ProgramCache {
         word(&mut bytes, H_PROGRAM_END, module.program_end);
         // The ring is device-wide; a record no longer names one. The writer's
         // array offset is per module (it depends on `args_words`), so it stays.
-        word(&mut bytes, H_RING_WRITER, crate::device::slot_writer_offset(module.args_words));
+        word(
+            &mut bytes,
+            H_RING_WRITER,
+            crate::device::slot_writer_offset(module.args_words),
+        );
         word(&mut bytes, H_ARGS_WORDS, module.args_words);
-        word(&mut bytes, H_IFACE_ADDR, crate::runtime::iface_pristine(module));
+        word(
+            &mut bytes,
+            H_IFACE_ADDR,
+            crate::runtime::iface_pristine(module),
+        );
         word(&mut bytes, H_IFACE_WORDS, module.iface_words.len() as u32);
         word(&mut bytes, H_SETUP_L1, l1_offsets[2]);
         word(&mut bytes, H_SETUP_WORDS, module.setup.len() as u32);

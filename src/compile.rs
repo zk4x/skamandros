@@ -261,10 +261,6 @@ pub fn render(m: &MachineKernel, program_end: u32) -> Result<Module, ttStatus> {
     }
     let args_words = crate::mover::ARG_HEAD as u32 + module_params_words(&m.params);
     let mcast_base = m.mcast.first().map_or(0, |site| site.base);
-    let tag_base = m
-        .tag_cb
-        .map(|cb| m.cbs.get(cb).map_or(0, |info| info.base))
-        .unwrap_or(0);
     let mut module = Module {
         grid: m.grid.clone(),
         params: m.params.clone(),
@@ -272,7 +268,6 @@ pub fn render(m: &MachineKernel, program_end: u32) -> Result<Module, ttStatus> {
         mcast_base,
         mcast_sites: m.mcast.len() as u32,
         coords: m.coords,
-        tag_base,
         reader: words[0].clone(),
         writer: words[4].clone(),
         cores: [words[1].clone(), words[2].clone(), words[3].clone()],

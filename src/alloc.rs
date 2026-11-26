@@ -849,7 +849,8 @@ fn alloc_dsts(m: &mut MachineKernel) -> Result<(), ttStatus> {
     };
     let slots = m.dst_slots() as usize;
     // The order of first use, so the scan is deterministic.
-    let mut order: Vec<(usize, (Dst, usize, usize))> = segments.iter().map(|(s, r)| (*s, *r)).collect();
+    let mut order: Vec<(usize, (Dst, usize, usize))> =
+        segments.iter().map(|(s, r)| (*s, *r)).collect();
     order.sort_by_key(|(_, (_, first, last))| (*first, *last));
 
     let mut slot_of: BTreeMap<usize, Dst> = BTreeMap::new();
@@ -989,7 +990,9 @@ fn alloc_dsts(m: &mut MachineKernel) -> Result<(), ttStatus> {
 ///
 /// Returns the segment ranges, and for every op the segment each `Dst` it names
 /// belongs to, in the order the ops name them.
-fn dst_segments(m: &MachineKernel) -> (BTreeMap<usize, (Dst, usize, usize)>, Vec<Vec<(Dst, usize)>>) {
+fn dst_segments(
+    m: &MachineKernel,
+) -> (BTreeMap<usize, (Dst, usize, usize)>, Vec<Vec<(Dst, usize)>>) {
     let mut segments: BTreeMap<usize, (Dst, usize, usize)> = BTreeMap::new();
     let mut current: BTreeMap<Dst, usize> = BTreeMap::new();
     let mut read_since_write: BTreeSet<Dst> = BTreeSet::new();
@@ -1027,11 +1030,7 @@ fn dst_segments(m: &MachineKernel) -> (BTreeMap<usize, (Dst, usize, usize)>, Vec
                 }
             } else {
                 match current.get(&reg).copied() {
-                    Some(segment)
-                        if in_place || !read_since_write.contains(&reg) =>
-                    {
-                        segment
-                    }
+                    Some(segment) if in_place || !read_since_write.contains(&reg) => segment,
                     _ => open(&mut segments, &mut current, &mut next, reg, at),
                 }
             };
@@ -1384,7 +1383,8 @@ copy 32,32 %out [0] = %bo [0]
     /// address — the program never reaches a launch that would read past L1.
     #[test]
     fn an_arena_overfill_is_refused() {
-        let mut text = String::from("grid 1,1\n%in = param f32 1048576\n%out = param f32 1048576\n");
+        let mut text =
+            String::from("grid 1,1\n%in = param f32 1048576\n%out = param f32 1048576\n");
         for i in 0..400 {
             text.push_str(&format!(
                 "%b{i} = buffer f32 32,32\n%o{i} = buffer f32 32,32\ncopy 32,32 %b{i} [0] = %in [{i}]\nload 32,32 %x{i} = %b{i} [0]\n%y{i} = neg %x{i}\nstore 32,32 %o{i} [0] = %y{i}\ncopy 32,32 %out [{i}] = %o{i} [0]\n"
@@ -1407,14 +1407,16 @@ copy 32,32 %out [0] = %bo [0]
     /// with today.
     #[test]
     fn more_buffers_than_the_interface_table_is_refused() {
-        let mut text = String::from("grid 1,1\n%in = param f32 1048576\n%out = param f32 1048576\n");
+        let mut text =
+            String::from("grid 1,1\n%in = param f32 1048576\n%out = param f32 1048576\n");
         for i in 0..200 {
             text.push_str(&format!(
                 "%b{i} = buffer f32 1,32\n%o{i} = buffer f32 1,32\ncopy 1,32 %b{i} [0] = %in [{i}]\nload 1,32 %x{i} = %b{i} [0]\n%y{i} = neg %x{i}\nstore 1,32 %o{i} [0] = %y{i}\ncopy 1,32 %out [{i}] = %o{i} [0]\n"
             ));
         }
         let k = crate::ir::Kernel::parse(&text).expect("parses");
-        let err = crate::compile::compile(&k).expect_err("overrunning the interface table must refuse");
+        let err =
+            crate::compile::compile(&k).expect_err("overrunning the interface table must refuse");
         eprintln!("interface-table overrun refuses: {err}");
     }
 
@@ -1425,7 +1427,8 @@ copy 32,32 %out [0] = %bo [0]
     /// reaches a launch that would spill one tile's registers into another's.
     #[test]
     fn more_live_dst_values_than_slots_is_refused() {
-        let mut text = String::from("grid 1,1\n%in = param f32 1048576\n%out = param f32 1048576\n");
+        let mut text =
+            String::from("grid 1,1\n%in = param f32 1048576\n%out = param f32 1048576\n");
         for i in 0..10 {
             text.push_str(&format!("%b{i} = buffer f32 32,32\ncopy 32,32 %b{i} [0] = %in [{i}]\nload 32,32 %x{i} = %b{i} [0]\n"));
         }
@@ -1433,9 +1436,12 @@ copy 32,32 %out [0] = %bo [0]
         for i in 2..10 {
             text.push_str(&format!("%s{i} = add %s{} %x{i}\n", i - 1));
         }
-        text.push_str("%bo = buffer f32 32,32\nstore 32,32 %bo [0] = %s9\ncopy 32,32 %out [0] = %bo [0]\n");
+        text.push_str(
+            "%bo = buffer f32 32,32\nstore 32,32 %bo [0] = %s9\ncopy 32,32 %out [0] = %bo [0]\n",
+        );
         let k = crate::ir::Kernel::parse(&text).expect("parses");
-        let err = crate::compile::compile(&k).expect_err("ten live tiles in eight slots must refuse");
+        let err =
+            crate::compile::compile(&k).expect_err("ten live tiles in eight slots must refuse");
         eprintln!("dst-live overrun refuses: {err}");
         assert_eq!(err, crate::status::ttStatus::TT_ERROR_DST_SLOTS_EXHAUSTED);
     }

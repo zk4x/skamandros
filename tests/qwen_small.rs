@@ -266,18 +266,42 @@ fn q4_nibble_dequant_matches_the_host_at_small_shape() {
     let scales_bytes: Vec<u8> = scales.iter().flat_map(|v| v.to_le_bytes()).collect();
 
     let mut err: *mut c_char = std::ptr::null_mut();
-    assert_eq!(unsafe { init(&mut err) }, TT_OK, "ttInit: {}", take_error(&free, err));
+    assert_eq!(
+        unsafe { init(&mut err) },
+        TT_OK,
+        "ttInit: {}",
+        take_error(&free, err)
+    );
     let mut nib_at = 0u64;
-    assert_eq!(unsafe { alloc(words_bytes.len(), 4096, &mut nib_at, &mut err) }, TT_OK);
-    assert_eq!(unsafe { h2d(nib_at, words_bytes.as_ptr(), words_bytes.len(), &mut err) }, TT_OK);
+    assert_eq!(
+        unsafe { alloc(words_bytes.len(), 4096, &mut nib_at, &mut err) },
+        TT_OK
+    );
+    assert_eq!(
+        unsafe { h2d(nib_at, words_bytes.as_ptr(), words_bytes.len(), &mut err) },
+        TT_OK
+    );
     let mut sc_at = 0u64;
-    assert_eq!(unsafe { alloc(scales_bytes.len(), 4096, &mut sc_at, &mut err) }, TT_OK);
-    assert_eq!(unsafe { h2d(sc_at, scales_bytes.as_ptr(), scales_bytes.len(), &mut err) }, TT_OK);
+    assert_eq!(
+        unsafe { alloc(scales_bytes.len(), 4096, &mut sc_at, &mut err) },
+        TT_OK
+    );
+    assert_eq!(
+        unsafe { h2d(sc_at, scales_bytes.as_ptr(), scales_bytes.len(), &mut err) },
+        TT_OK
+    );
     let mut out_at = 0u64;
     assert_eq!(unsafe { alloc(4096, 4096, &mut out_at, &mut err) }, TT_OK);
     let mut module: *mut c_void = std::ptr::null_mut();
     assert_eq!(
-        unsafe { compile(NIBBLE_DEQUANT.as_ptr().cast(), NIBBLE_DEQUANT.len(), &mut module, &mut err) },
+        unsafe {
+            compile(
+                NIBBLE_DEQUANT.as_ptr().cast(),
+                NIBBLE_DEQUANT.len(),
+                &mut module,
+                &mut err,
+            )
+        },
         TT_OK,
         "compile: {}",
         take_error(&free, err)
@@ -290,7 +314,10 @@ fn q4_nibble_dequant_matches_the_host_at_small_shape() {
         take_error(&free, err)
     );
     let mut back = vec![0u8; 4096];
-    assert_eq!(unsafe { d2h(back.as_mut_ptr(), out_at, back.len(), &mut err) }, TT_OK);
+    assert_eq!(
+        unsafe { d2h(back.as_mut_ptr(), out_at, back.len(), &mut err) },
+        TT_OK
+    );
     assert_eq!(unsafe { unload(module, &mut err) }, TT_OK);
     for (i, w) in want.iter().enumerate() {
         let got = f32::from_le_bytes(back[4 * i..4 * i + 4].try_into().unwrap());

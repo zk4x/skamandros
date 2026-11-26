@@ -249,11 +249,6 @@ struct Plan {
     /// The site an `expand` owns, by its op id, in the order the sites were
     /// minted.
     expand: BTreeMap<OpId, usize>,
-    /// Cross-launch resident copies: the tag slot per eligible copy, by the
-    /// copy's op id. `copy_to` skips the DRAM issue when the tag reads
-    /// filled. Empty means no residency: the tag cb is not minted and every
-    /// text is byte-identical.
-    persistent: BTreeMap<OpId, u32>,
 }
 
 /// Whether `value` can be evaluated into a RISC-V register on the unpack role:
@@ -540,7 +535,6 @@ fn prepare(k: &Kernel, data_base: u32) -> Result<(Plan, MachineKernel, Alloc), t
         staged_publish_at: staged_publish_at,
         arg_block: Vec::new(),
         expand: BTreeMap::new(),
-        persistent: BTreeMap::new(),
     };
     for (id, op) in k.ops() {
         if let Op::Cb {
@@ -554,22 +548,6 @@ fn prepare(k: &Kernel, data_base: u32) -> Result<(Plan, MachineKernel, Alloc), t
     // A `max` reduce's `SrcB` row of 1.0 is the program's: the parser mints the
     // page and its `fill`, so it is an `Op::Cb` of the kernel like every other
     // and `prepare` has nothing to add.
-    // Cross-launch residency: reader copies of constant weight pages get tag
-    // slots, and the tag cb is minted here so `plan_cbs` lays it out with the
-    // rest. Quasar has no tag protocol (the Q4_0 path is Blackhole), so it
-    // plans nothing and every text is byte-identical. No eligible copy means
-    // no tag cb, for the same reason.
-    if m.target != crate::mir::Target::Quasar {
-        for persistent in crate::residency::plan_persistent(k, &plan.cb) {
-            plan.persistent.insert(persistent.copy, persistent.slot);
-        }
-        if !plan.persistent.is_empty() {
-            let tag = m
-                .cbs
-                .push(CbInfo::unplaced(crate::ir::DType::F32, [32, 32], 1));
-            m.tag_cb = Some(tag);
-        }
-    }
     // The staging page of every value the FPU reads that is not a `load`: the
     // Matrix Unit's `Src` banks are filled from L1, so a computed value is
     // packed into a page the compiler owns. The lowering writes and consumes
@@ -8560,22 +8538,7 @@ fn copy_to(
             plan,
             &m.cbs,
         )?;
-        // Cross-launch residency: a tagged page skips its DRAM re-read.
-        // The mark is advisory — only the inbound tile path on Blackhole
-        // wraps; anything else carrying it is a planner bug, refused
-        // loudly instead of silently emitting an untagged request.
-        let resident = if inbound && m.target == crate::mir::Target::Blackhole {
-            plan.persistent.get(&at).copied()
-        } else {
-            None
-        };
         if matches!(unit, RegShape::Row | RegShape::RowRun { .. }) {
-            if resident.is_some() {
-                let _ = (src, dst);
-                return Err(crate::status::internal_bug(
-                    "lower: a resident copy is not a tile copy",
-                ));
-            }
             if cb_page.is_some() {
                 // A row unit is gathered from two faces of the page, and its
                 // cb side is already an offset inside one; a page index on
@@ -8607,48 +8570,6 @@ fn copy_to(
             // tt-metal's reader walks a block exactly this way -- one
             // `noc_async_read_page` per tile of `cb_reserve_back`'s block
             // (`reader_bmm_tile_layout.cpp`).
-            // A resident tile copy runs its request only on a tag miss: the
-            // tag word reads filled (1) exactly when this page was filled by
-            // an earlier trip or an earlier launch, so `miss` is nonzero
-            // exactly when the request must run. The branch snapshots the
-            // condition, so it is given back immediately and nothing is
-            // held across the emission.
-            if let Some(slot) = resident {
-                let tag = m.tag_cb.ok_or_else(|| {
-                    crate::status::internal_bug("lower: a resident copy has no tag cb")
-                })?;
-                let at_word = slot
-                    .checked_mul(4)
-                    .and_then(|w| i32::try_from(w).ok())
-                    .ok_or(ttStatus::TT_ERROR_PARAM_OFFSET_OVERFLOW)?;
-                let base = pool.take()?;
-                ops.push(MirOp::Lw {
-                    reg: base,
-                    base: reg::A6,
-                    at: (u32::from(tag.0) * crate::riscv::cb::STRIDE) as i32
-                        + crate::riscv::cb::WR_PTR,
-                });
-                let word = pool.take()?;
-                ops.push(MirOp::Lw {
-                    reg: word,
-                    base,
-                    at: at_word,
-                });
-                pool.give(base);
-                let one = pool.take()?;
-                ops.push(MirOp::Li { reg: one, value: 1 });
-                let miss = pool.take()?;
-                ops.push(MirOp::IArith {
-                    op: IOp::Sub,
-                    d: miss,
-                    a: word,
-                    b: one,
-                });
-                pool.give(word);
-                pool.give(one);
-                ops.push(MirOp::IfNonZero { cond: miss });
-                pool.give(miss);
-            }
             let mut cb_page_reg = None;
             if k.const_i32(page_offset).is_none()
                 && matches!(*k.at(buffer), Op::Cb { block: Some(_), .. })
@@ -8698,35 +8619,6 @@ fn copy_to(
             )?;
             if let Some(off) = cb_page_reg {
                 pool.give(off);
-            }
-            if let Some(slot) = resident {
-                // The fill ran: tag it filled. The address is recomputed
-                // with fresh temporaries; nothing from the prologue is
-                // live, so the emission's register peak is unchanged.
-                let tag = m.tag_cb.ok_or_else(|| {
-                    crate::status::internal_bug("lower: a resident copy has no tag cb")
-                })?;
-                let at_word = slot
-                    .checked_mul(4)
-                    .and_then(|w| i32::try_from(w).ok())
-                    .ok_or(ttStatus::TT_ERROR_PARAM_OFFSET_OVERFLOW)?;
-                let base = pool.take()?;
-                ops.push(MirOp::Lw {
-                    reg: base,
-                    base: reg::A6,
-                    at: (u32::from(tag.0) * crate::riscv::cb::STRIDE) as i32
-                        + crate::riscv::cb::WR_PTR,
-                });
-                let one = pool.take()?;
-                ops.push(MirOp::Li { reg: one, value: 1 });
-                ops.push(MirOp::Sw {
-                    value: one,
-                    base,
-                    at: at_word,
-                });
-                pool.give(one);
-                pool.give(base);
-                ops.push(MirOp::EndIf);
             }
         }
     } else {

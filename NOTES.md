@@ -5185,6 +5185,15 @@ bandwidth-bound kernels (Q4 73.5-98.0 GB/s over true traffic) that is a
 real cost, paid back only by the fusion work above — not by another
 cross-launch trick. No fused body is claimed to exist until it launches.
 
+**Deleted (2026-11-26):** `Persistent`/`plan_persistent` and its tests,
+`Plan.persistent`, `MachineKernel::tag_cb`, `Module.tag_base`, the cache
+tag field (codec version 2), the install-fingerprint tag zeroing, the
+`Lw`/`IfNonZero`/`Sw`/`EndIf` tag blocks around the tile copy (unstaged
+again: an unconditional DRAM request), and `tests/persistent.rs`. The
+three `ir_tests` staging tests that had absorbed the tag page are deleted
+with it; the `NEGATED` count is back to four cbs. `cargo test --lib`
+(196 passed) and `cargo test --test e2e --no-run` are green.
+
 ## 109. Compiler design: fusion instead of state, and how perf work is run (2026-11-26, owner direction)
 
 **No cross-launch persistence (§108).** The launch path guarantees

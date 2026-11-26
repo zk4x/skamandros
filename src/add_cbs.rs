@@ -80,9 +80,7 @@ pub fn add_cbs(k: &mut Kernel) -> Result<(), ttStatus> {
         // packed into the page. Both writes are the compiler's, so both go
         // through the same hand-off path.
         let info = k.info(value);
-        if info.kind == crate::ir::ValueKind::Const
-            && info.shape == crate::ir::RegShape::Scalar
-        {
+        if info.kind == crate::ir::ValueKind::Const && info.shape == crate::ir::RegShape::Scalar {
             k.insert_before(consumer, Op::FillCb { cb, value });
         } else {
             k.insert_before(
