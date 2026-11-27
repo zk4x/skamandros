@@ -6762,3 +6762,32 @@ lanes' result lines already show) is to run the built **test binary** directly,
 never `cargo test`, so compilation cannot eat the run's budget. The per-site
 curve and the re-derived `floor(sites)` are therefore **not yet measured by this
 lane**; zyx2's floor table stays provisional exactly as it was.
+
+**Card curve (2026-11-27, 07:41, card 0, AICLK 1350 MHz, one process through
+`scripts/card_run.sh --timeout 70` running the built binary directly, 1 warm +
+20 hot launches a grid, one page in and one page out a site).**
+
+```
+sites   before (ff2c81cd)   after    us/site after
+    1        17.81          11.50      11.495
+   12        23.19          16.84       1.403
+   24        32.33          18.50       0.771
+   48        47.71          20.37       0.424
+  120       100.33          32.67       0.272
+```
+
+Least squares over the five new points: **`floor(sites) = 13.34 + 0.162 x
+sites`** (residuals -2.00, +1.56, +1.28, -0.74, -0.10 us). The fixed-base form
+the old table is written in is `14 + 0.154 x sites`; the endpoint chord is
+`11.32 + 0.178 x sites`. At 120 sites the measured 32.67 us is **3.07x** better
+than 100.33, and the site tax above the 1-site launch falls from 82.52 to
+**21.17 us** (3.9x). The design's "~18 us at 120" is **not** reached: the
+remaining 21.17 us is not the fan-out's issue count (that is now three requests a
+rectangle) but what each of the 119 workers still does on its own — patch its
+tile word, install its interface, run its setup and program, and report its
+`DONE` — plus the dispatcher's wait for one `WR_ACK` a recipient.
+
+Marker/log: `card-20261127T074129-176382.log`, `exit=0`, no stall. The previous
+attempt's wrapper-kill marker (no device was opened; log ended at `running 1
+test`) was cleared with `skam card-clear` under the owner's order to measure;
+**no board reset was performed**, because no run had reached the device.
