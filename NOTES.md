@@ -6613,3 +6613,91 @@ mechanism. `card_run.sh` keeps only its own job — lock, marker check, `timeout
 full per-run log, failure extract, killed-run marker and tail, log prune — and
 carries one comment saying sim-first is protocol, so nobody re-adds a sim mode to
 it.
+
+## 120. The host-DMA staging region is the module's own plan, not the arena floor (2026-11-27, code + sim; card wedged again, class open)
+
+**The defect (from §119's reader stall).** A post-launch D2H staged its chunk at
+`l1::DATA.base` (`host_dma.rs`'s `STAGING_AT`). That byte is the *arena floor*,
+which for a module whose program block is the 69 KiB reserve **is** its
+`program_end`, i.e. below its first cb; and `plan_cbs` places the cbs, the live
+CB interface table and the pristine copy, the multicast sites, the coordinate
+table and the L1 semaphores from there upward. So the norm gate's 640 KiB answer
+download landed on the module's own bytes, the pristine interface table among
+them, and `dispatch.rs::load_module` does not re-read it on a same-module
+relaunch.
+
+**The change (`2628cf097`).**
+- `alloc::plan_end(m)` = the end of the last region `plan_cbs` places (the
+  L1-semaphore carrier, `l1_sem_base + 8*4`; a `debug_assert` in `plan_cbs`
+  ties it to the planner's own `l1_end`), and `alloc::staging_base(end)` =
+  that end rounded up to 64 (the movers require the L1 side congruent with the
+  page-aligned pinned host address, `host_dma.rs::mover_transfer`).
+- `Module` carries `staging_at` / `staging_bytes = DATA.end - staging_at`.
+  Planning order is unchanged: cbs, live iface, pristine iface, mcast sites,
+  coords table, carrier, then free L1.
+- `Device.staging: Option<(u64, u64)>` is written by **every** install
+  (`note_staging`, after the `dispatchable` branch, because a host-started
+  launch leaves the same plan in L1), cleared wherever the tile's L1 is reset
+  (`forget_installed`, the reset paths, `forget_tile_firmware`), and defaults to
+  the arena floor when nothing has been staged — the state the pre-launch read
+  gate runs in (it compiles and launches nothing).
+- `mover_read_interleaved` chunks by
+  `min(staging room floored to whole pages, HOST_BYTES, MAX_WRITES)`; less than
+  one page of room keeps the window fallback and says so. The write path and
+  `mover_transfer` use the same accessor, so there is one staging region.
+- Refusals (`TT_ERROR_L1_ARENA`), naming their ranges:
+  - plan time, `compile::render`: "the host-DMA staging base {at:#x} reaches
+    into this module's planned bytes [{program_end:#x}, {planned_end:#x})
+    (aligned end …); a transfer staged there would overwrite the cbs, the
+    interface tables or the plan's tables";
+  - per chunk, `mover_read_interleaved`: "a {take}-byte download chunk would be
+    staged at [{staging_at:#x}, {staged_end:#x}), past the top of L1 … (the
+    arena is [{DATA.base:#x}, {DATA.end:#x}))".
+  Neither can fire with the plan's own base; they exist so a fixed address or a
+  reordered plan fails loudly instead of corrupting the interface again.
+
+**Gate (host + sim, green).** lib **214 passed / 0 failed / 3 ignored**; e2e on
+the newest simulator **122 passed / 0 failed / 45 ignored**. Unit gates:
+`the_staging_region_begins_after_the_module_s_plan` (every cb and both iface
+tables end at or below `staging_at`, the region ends at `DATA.end`, the base is
+64-byte aligned) and `a_download_chunks_by_the_staging_room_the_module_leaves`
+(2 pages + a tail floors to 2-page chunks; less than a page is 0; the round trip
+over 4 chunks is exact).
+
+**Card datum (the class is NOT closed).** Reproducer
+`norm_band_relaunch::norm_scale_band_download_between_launches_is_the_library_defect`
+(its `#[ignore]` lifted; 3 launches, a download between each), one process
+through `scripts/card_run.sh`:
+`launch 1` after its between-download is **exact** — `worst 9.603500e-4 of peak
+1.116923e1 at 2813 (tol 1.116923e-1), 0 over` — so the chunk no longer lands on
+what launch 1 reads. Then the board stalls again:
+`TT_ERROR_FIRMWARE_TIMEOUT: tile (1, 2) generation 8 made no progress for 5s:
+0x4152c is static at 0x00000003, status 0x57470001 panic 0, B phase 8, progress
+counter 0x000025f3 unmoved`. Marker verbatim: tile `1,2`, generation `8`, word
+`0x4152c` value `0x3`, status `0x57470001`, panic 0, **phase 8**, progress
+`0x25f3` (26 identical samples). Log
+`/tmp/opencode/card-20261127T060059-48856.log`.
+
+Against §119's datum (generation 3, word value 0, progress `0xe3b`) the reader
+now runs **further** (3643 → 9715 counts) and the stalled word holds `3`, not
+`0`: this is a *different* stopping point in the same phase. The staging
+placement is right by construction and its refusal guards hold, but phase 8
+(the reader's own program, after reset/load/point_roles/fan-out/interface/
+setup/release) still has a second cause that no host-side staging fix reaches.
+Board wedged; card use stopped, no reset, no clear, no retry.
+
+**Also measured on the card (unrelated to this change, reported not absorbed):**
+`suite_elem::gates_normscale_bf16_budget` now gets **past** the launches it used
+to wedge on (4 launches, no stall) and fails only its perf bar:
+`norm_scale_bf16 hot: 3 launches 134.71 / 111.40 / 108.99 us, average 118.37 us;
+gate 44.9600 us`. That bar is the top-down allocation; the required optimization
+is the one the gate itself names (fold the factors into the banded scale / one
+fused norm launch). It blocks the gate's own 20-launch loop, which is why the
+20-launch form of the reproducer was moved to
+`norm_band_relaunch::norm_scale_band_{f32,bf16}_twenty_launches` (download
+between every pair, outside the timed window).
+
+**Not run (blocked by the wedge)**: the NormScale f32/bf16 relaunch gates, the
+two 20-launch gates, and the read-rate gates (192 pages, the >1 MiB three-chunk
+test). So the chunking's throughput cost is **not yet measured**, and the
+"clear RESIDENT_HI/LO after a download" fallback was never reached.
