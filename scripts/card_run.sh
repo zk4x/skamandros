@@ -25,7 +25,10 @@
 #   card.session   written by the library on open, removed on a clean close
 #   card.runner    written by this script, removed when the run left neither of
 #                  the two above behind
-#   card.results   one line per run, appended
+#   card.results   one line per run (with the run log's path), plus the failure
+#                  extract and, for a killed run, the log tail
+#   card-<run>.log the run's complete stdout+stderr, live through `tee`; the
+#                  newest 200 are kept
 #   card.lock      the flock every run holds
 
 set -uo pipefail
@@ -49,6 +52,8 @@ while [ $# -gt 0 ]; do
             for f in "$WEDGED" "$SESSION" "$RUNNER"; do
                 if [ -e "$f" ]; then echo "--- $f"; cat "$f"; else echo "--- $f (none)"; fi
             done
+            echo "--- run logs (newest first)"
+            ls -1t "$DIR"/card-*.log 2>/dev/null | head -5 || echo "(none)"
             [ -e "$RESULTS" ] && { echo "--- $RESULTS (last 5)"; tail -5 "$RESULTS"; }
             exit 0
             ;;
@@ -143,8 +148,27 @@ reap_one "$RUNNER"
 
 printf 'pid %s\nstarted %s\ncommand %s\n' "$$" "$(now)" "$*" > "$RUNNER" || refuse "cannot write $RUNNER"
 
-echo "card_run: $(now) running: $*" >&2
-echo "card_run: state dir $DIR, timeout ${TIMEOUT}s" >&2
+# One run yields the whole diagnosis: the complete stdout+stderr goes to a
+# per-run log while the caller still sees it live, and the summary in
+# `card.results` names that log. A failing assertion's text, its left/right
+# values and the panic's file:line are then in the invocation that failed — a
+# second run to rediscover them is forbidden (zyx2 AGENTS.md, ba19baaa).
+RUN_ID="$(date -u +%Y%m%dT%H%M%S)-$$"
+LOG="$DIR/card-$RUN_ID.log"
+: > "$LOG" || refuse "cannot write the run log $LOG"
+
+# Keep the directory bounded: the newest 200 per-run logs survive, so a long
+# session cannot fill /tmp.
+prune_logs() {
+    local keep=200
+    ls -1t "$DIR"/card-*.log 2>/dev/null | tail -n +$((keep + 1)) | while read -r f; do
+        rm -f "$f"
+    done
+}
+prune_logs
+
+echo "card_run: $(now) running: $*" | tee -a "$LOG" >&2
+echo "card_run: state dir $DIR, timeout ${TIMEOUT}s, log $LOG" | tee -a "$LOG" >&2
 
 started=$(date +%s)
 export TT_HARDWARE=1
@@ -152,17 +176,45 @@ export SKAM_CARD_WRAPPER=1
 export SKAM_CARD_DIR="$DIR"
 export SKAM_CARD_TEST="$*"
 
+# `tee` keeps the caller's live view and the file identical; `PIPESTATUS[0]` is
+# the command's own status, not tee's.
 if [ "$TIMEOUT" = "0" ]; then
-    "$@"
-    rc=$?
+    "$@" 2>&1 | tee -a "$LOG"
+    rc=${PIPESTATUS[0]}
 else
-    timeout "$TIMEOUT" "$@"
-    rc=$?
+    timeout "$TIMEOUT" "$@" 2>&1 | tee -a "$LOG"
+    rc=${PIPESTATUS[0]}
 fi
 elapsed=$(( $(date +%s) - started ))
-line="$(now) exit=$rc elapsed=${elapsed}s timeout=${TIMEOUT}s cmd=$*"
+line="$(now) exit=$rc elapsed=${elapsed}s timeout=${TIMEOUT}s log=$LOG cmd=$*"
 echo "$line" >> "$RESULTS"
 echo "card_run: $line" >&2
+
+# The datum in the summary file as well as in the per-run log: from the panic's
+# file:line and the assertion that follows it to the end, bounded to 20 lines so
+# the extract carries the left/right values without swallowing the log.
+extract() {
+    local log=$1 panic assert start
+    panic=$(grep -nE 'panicked at' "$log" 2>/dev/null | tail -1 | cut -d: -f1)
+    assert=$(grep -nE 'assertion|assert_eq!|assert!|Error:|error\[E[0-9]+\]' "$log" 2>/dev/null | tail -1 | cut -d: -f1)
+    if [ -n "${panic:-}" ] && [ -n "${assert:-}" ]; then
+        if [ "$panic" -lt "$assert" ]; then start=$panic; else start=$assert; fi
+    else
+        start="${panic:-${assert:-}}"
+    fi
+    if [ -n "${start:-}" ]; then
+        tail -n +"$start" "$log" | head -20
+    else
+        tail -20 "$log"
+    fi
+}
+
+if [ "$rc" -ne 0 ]; then
+    {
+        echo "extract (last failure lines from the run log):"
+        extract "$LOG" | sed 's/^/  /'
+    } >> "$RESULTS"
+fi
 
 if [ $rc -eq 124 ] || [ $rc -eq 137 ] || [ $rc -eq 143 ]; then
     # The process was killed: it could not write its own marker, so write one.
@@ -178,9 +230,14 @@ if [ $rc -eq 124 ] || [ $rc -eq 137 ] || [ $rc -eq 143 ]; then
         echo "generation unknown"
         echo "wait wrapper (timeout ${TIMEOUT}s)"
         echo "test $*"
+        echo "log $LOG"
         echo "note the run was killed (exit $rc) before it could report its own wait; the session file, if any, names the process"
     } > "$tmp" && mv -f "$tmp" "$WEDGED"
     [ -e "$SESSION" ] || printf 'pid unknown\nstarted %s\nprogram (killed under the wrapper: %s)\n' "$started" "$*" > "$SESSION"
+    {
+        echo "killed-run tail (last 40 lines of $LOG):"
+        tail -40 "$LOG" | sed 's/^/  /'
+    } >> "$RESULTS"
     echo "card_run: the run was killed; $WEDGED now refuses the card until the owner resets it and runs \`skam card-clear\`" >&2
 fi
 

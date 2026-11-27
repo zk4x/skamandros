@@ -63,6 +63,30 @@ fn status(state: &State) -> ExitCode {
             Err(_) => println!("{name}: none ({})", path.display()),
         }
     }
+    // The per-run logs, newest first: the whole diagnosis of the last few runs
+    // is one path away, which is what keeps a failing run from needing a second
+    // card grant to be understood.
+    let mut logs: Vec<std::path::PathBuf> = std::fs::read_dir(state.dir())
+        .into_iter()
+        .flatten()
+        .filter_map(|entry| entry.ok())
+        .map(|entry| entry.path())
+        .filter(|path| {
+            path.file_name()
+                .and_then(|name| name.to_str())
+                .is_some_and(|name| name.starts_with("card-") && name.ends_with(".log"))
+        })
+        .collect();
+    logs.sort();
+    logs.reverse();
+    if logs.is_empty() {
+        println!("run logs: none ({})", state.dir().display());
+    } else {
+        println!("run logs (newest first, {} kept):", logs.len());
+        for path in logs.iter().take(5) {
+            println!("  {}", path.display());
+        }
+    }
     if let Ok(results) = std::fs::read_to_string(state.results_path()) {
         println!("recent runs ({}):", state.results_path().display());
         for line in results

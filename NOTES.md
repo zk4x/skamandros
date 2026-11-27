@@ -6549,3 +6549,53 @@ It is not written: the wedge stops card use, and its own card gate is the same
 Board wedged; marker + session remain; card use stopped, no reset, no clear.
 (`target/release/skam card-status` itself aborted with a core dump when read
 after the wedge; the files above are the state.)
+
+## 117. One card run yields the whole diagnosis, enforced by the wrapper (2026-11-27, host-only; sim gates green)
+
+**The order** (zyx2 `AGENTS.md` `ba19baaa`): a run must capture its complete
+output — the failing assertion's text with its left/right values, the panic line
+with `file:line`, the kernel's printed numbers — in the invocation that fails.
+"Exit 101" is not a result, and a second run to rediscover what the first already
+printed is forbidden: it burns the card and hides the datum. Agents forget, so
+the wrapper enforces it.
+
+**What the wrapper does now** (`scripts/card_run.sh`):
+
+- **Full log.** Every run's complete stdout+stderr goes through
+  `... 2>&1 | tee -a "$LOG"`, so the caller sees it live and the file is
+  identical. The log is `$SKAM_CARD_DIR/card-<YYYYmmddTHHMMSS>-<pid>.log`
+  (UTC, so the name sorts and is unambiguous across lanes); `PIPESTATUS[0]`
+  keeps the command's own status, not `tee`'s.
+- **Summary names the log.** `card.results` gets
+  `… exit=101 elapsed=3s timeout=70s log=<path> cmd=<…>`.
+- **Failure extract in the summary.** On any non-zero exit, `card.results` also
+  gets the block from the last `panicked at` / assertion / `Error:` /
+  `error[E…]` line (whichever starts earlier of the panic and the assertion) to
+  the end, bounded to 20 lines. My first cut started at the `assertion` line and
+  dropped the panic's `file:line`; the extract now begins at
+  `thread 'main' panicked at src/lib.rs:9:5:` and carries `left:`/`right:` under
+  it.
+- **Killed runs unchanged plus the tail.** Exit 124/137/143 still writes
+  `card.wedged` atomically and the session witness exactly as §115/§116
+  describe; the marker now also records `log <path>`, and `card.results` gets
+  the log's last 40 lines under `killed-run tail`.
+- **Bounded.** Oldest per-run logs are pruned to the newest **200** at each run
+  (`ls -1t card-*.log | tail -n +201`), so a long session cannot fill `/tmp`.
+- **Status.** `skam card-status` (and `card_run.sh --status`) list the newest few
+  run logs by path, so the whole diagnosis is one path away without a second
+  card grant.
+
+**Tests** (`tests/card_run_wrapper.rs`, host-only, no device):
+`a_failing_run_keeps_its_log_and_the_extract_in_the_summary` (a body that prints
+the kernel's numbers, panics and exits 101: live output seen, one per-run log
+with all three, summary line naming it, extract with `left: 188`, `right: 0` and
+`src/lib.rs:9:5`); `a_killed_run_writes_the_marker_and_the_log_tail`
+(`--timeout 1` + `sleep 30`: exit 124, marker with `wait wrapper (timeout 1s)`
+and `log …`, the printed line in the log and in the results tail);
+`old_run_logs_are_pruned_to_two_hundred` (205 old logs + one run ⇒ 200 remain,
+the oldest gone); `card_status_lists_the_run_logs` (newest first, by path).
+
+**Gate.** `cargo test --lib`: **212 passed, 0 failed, 3 ignored**.
+`cargo test --test e2e` on the newest sim: **122 passed, 0 failed, 45 ignored,
+2.68 s**. `cargo test --test card_run_wrapper`: **4 passed**. Host-side only; no
+card run.
