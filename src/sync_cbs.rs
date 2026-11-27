@@ -406,6 +406,7 @@ impl Kernel {
                 .copied()
                 .collect();
             for cb in cbs {
+                self.refuse_two_producer_roles(cb, write_info, consumers)?;
                 let (written, write_moves) = write_pages.get(&cb).copied().unwrap_or((None, 0));
                 let (read, read_moves) = read_pages.get(&cb).copied().unwrap_or((None, 0));
                 let pages = match (written, read) {
@@ -471,6 +472,81 @@ impl Kernel {
                     block: Some(*pages),
                 };
             }
+        }
+        Ok(())
+    }
+
+    /// One CB has one producer **role**.
+    ///
+    /// tt-metal's cb API is one producing thread per cb ("one thread pushes a
+    /// cb, never two", `tt_metal/hw/inc/api/cb_api.h:110-120`, quoted at
+    /// `insert_accesses` below): the reader fills a page from DRAM, the pack
+    /// writes one from `Dst`, and the hand-off model — one reserve/push pair and
+    /// one wait/pop pair per (cb, body) — has no way to describe a page that
+    /// both roles write. A body that does it anyway is the recorded deadlock:
+    /// `src/kernels/blocks.rs`'s `dense_band_residual_program` states it —
+    /// "an unpack-read then pack-write of one slot is the CB hand-off this
+    /// compiler deadlocks on" — and it is what the conv de-interleave's
+    /// transpose body hit on the card (2026-11-27: `TT_ERROR_FIRMWARE_TIMEOUT`,
+    /// tile (1,2), generation 2580, ack `0x4070c` static at the previous
+    /// generation, `status 0xb97e0000` and panic `0x3d010000` **not** in
+    /// `mailbox::status` / `mailbox::panic_code`, i.e. the tile never ran the
+    /// generation and no firmware panic happened; the body is
+    /// `copy %bin[0] = %ps[%p]; load %x = %bin[0]; store %bin[0] = %y;
+    /// copy %po[%p] = %bin[0]`).
+    ///
+    /// The repair is the caller's and is one line: the pack gets its own page
+    /// (`%bo`), which is what every other body in the tree does. An `expand`
+    /// fan-out is exempt — it publishes its carrier and the old rules own it
+    /// (`ring_shape` states the same exemption).
+    ///
+    /// Refused at compile time, before any core is released, and the check costs
+    /// one pass over the probe's write list at compile time (no launch cost).
+    fn refuse_two_producer_roles(
+        &self,
+        cb: OpId,
+        write_info: &BTreeMap<OpId, (OpId, Vec<OpId>, Option<u32>, bool)>,
+        consumers: &[Consumer],
+    ) -> Result<(), ttStatus> {
+        // The write list's own flag already says which side wrote: `copy` is
+        // the mover's NoC read, `store` is the packer's L1 write (`write_info`).
+        let mut reader = false;
+        let mut pack = false;
+        let mut fill = false;
+        for (at, (wcb, _, _, _)) in write_info {
+            if *wcb != cb {
+                continue;
+            }
+            match *self.at(*at) {
+                Op::Copy { .. } => reader = true,
+                Op::Store { .. } => pack = true,
+                Op::FillCb { .. } => fill = true,
+                _ => {}
+            }
+        }
+        // The mover reading the page back is what makes the two publishers
+        // illegal: the packed value has to cross L1 to the reader, so the page
+        // needs a push from the pack, while the reader already publishes it.
+        // One page, two publishes, one wait — that is the deadlock.
+        //   - pack then copy-out (`store %bo; copy %out = %bo`) has no reader
+        //     write: legal, and every body in the tree does it.
+        //   - reader fill then a dead store of the same page has no mover read
+        //     of the packed value: legal (a dead write), and the compiler
+        //     ignores it.
+        //   - both: refused.
+        let mover_reads = consumers.iter().any(|c| c.cb == cb && c.writer);
+        let _ = fill;
+        if reader && pack && mover_reads {
+            let name = self.names.get(&cb).map(String::as_str).unwrap_or("?");
+            eprintln!(
+                "libskamandros: cb {cb} ({name}) is written by more than one producer role \
+                 ({}{}{}): a page is filled either by the reader (`copy`) or by the pack \
+                 (`store`), never both — give the pack its own page",
+                if reader { "reader-copy " } else { "" },
+                if pack { "pack-store " } else { "" },
+                if fill { "fill " } else { "" },
+            );
+            return Err(ttStatus::TT_ERROR_CB_BLOCK);
         }
         Ok(())
     }
@@ -2932,6 +3008,44 @@ endloop
         assert_eq!(balance(BALANCED), Ok(()));
     }
 
+    /// The conv de-interleave's transpose body, verbatim in shape: one page is
+    /// filled by the reader (`copy`), read by the unpacker (`load`), **written
+    /// back by the pack** (`store`) and read out by the reader (`copy`). Two
+    /// producer roles on one page is not describable by the one-reserve/one-push
+    /// hand-off and is the recorded deadlock; it wedged the card on 2026-11-27
+    /// (tile (1,2), generation 2580, ack static at the previous generation,
+    /// status/panic words undefined). The repair is the pack's own page, and
+    /// the refusal is what makes the next body of this shape a compile error
+    /// rather than a launch that never starts.
+    #[test]
+    fn a_page_written_by_two_producer_roles_is_refused() {
+        let text = "\
+grid 1,1
+%in = param f32 1024
+%out = param_mut f32 1024
+%bi = buffer f32 32,32
+copy 32,32 %bi [0] = %in [0]
+load 32,32 %x = %bi [0]
+%y = neg %x
+store 32,32 %bi [0] = %y
+copy 32,32 %out [0] = %bi [0]
+";
+        assert_eq!(balance(text), Err(ttStatus::TT_ERROR_CB_BLOCK));
+        // The same body with the pack on its own page is accepted: the repair
+        // the refusal names.
+        let repaired = text
+            .replace("store 32,32 %bi [0] = %y", "store 32,32 %bo [0] = %y")
+            .replace(
+                "copy 32,32 %out [0] = %bi [0]",
+                "copy 32,32 %out [0] = %bo [0]",
+            )
+            .replace(
+                "%bi = buffer f32 32,32",
+                "%bi = buffer f32 32,32\n%bo = buffer f32 32,32",
+            );
+        assert_eq!(balance(&repaired), Ok(()));
+    }
+
     /// The producer's loop and the consumer's are different loops with
     /// different launch arguments. Nothing proves they trip the same number of
     /// times, so for some arguments one role waits for a page that never comes.
@@ -3317,6 +3431,31 @@ copy 32,32 %out [%m] = %bo [0]
 endloop
 ";
         assert_eq!(balance(text), Ok(()));
+    }
+
+    /// The conv de-interleave's transpose body as the example emits it
+    /// (`qwen35-tt::conv_transpose_program`, scaled to four pages): a page
+    /// filled by the mover, read by the unpacker, **written back by the pack**
+    /// in the same loop trip and read out by the mover. This is the body that
+    /// wedged the card on 2026-11-27; it is a program-text fixture here so the
+    /// refusal is proved without a device.
+    #[test]
+    fn the_conv_transpose_body_is_refused() {
+        let text = "\
+grid 1,1
+%ps = param f32 4096
+%po = param_mut f32 4096
+%bin = buffer f32 32,32
+%np = const i32 4
+%p = loop %np
+  copy 32,32 %bin [0] = %ps [%p]
+  load 32,32 %x = %bin [0]
+  %y = transpose %x
+  store 32,32 %bin [0] = %y
+  copy 32,32 %po [%p] = %bin [0]
+endloop
+";
+        assert_eq!(balance(text), Err(ttStatus::TT_ERROR_CB_BLOCK));
     }
 
     /// The same cb read by a loop that starts before the writer's loop: the pages

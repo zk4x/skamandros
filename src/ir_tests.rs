@@ -1097,11 +1097,12 @@ grid 1,1
 %p = param f32 1024
 %o = param f32 1024
 %v = buffer f32 1,32
+%vo = buffer f32 1,32
 copy 1,32 %v [0] = %p [0]
 load 1,32 %x = %v [0]
 %y = neg %x
-store 1,32 %v [0] = %y
-copy 1,32 %o [0] = %v [0]
+store 1,32 %vo [0] = %y
+copy 1,32 %o [0] = %vo [0]
 ",
     )
     .and_then(|k| compile::compile(&k))
