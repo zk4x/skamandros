@@ -6348,3 +6348,65 @@ suite where a returned answer exceeds 1 MiB; the head E1/E2 bit diff, whose
 tiles 0-255 = 8192 of 248,320 rows stand only for that range until the dump is
 retaken. Measurements at or below 0.949 MiB (1 page, 192 pages, 0.949 MiB) are
 single-chunk and unaffected, so the read-rate rows above stand.
+
+## 118. The relaunch-tax port and its first measurement: the norm gate wedges before the number (2026-11-27, host analysis + card; board wedged, no port applied)
+
+**Port decision, per hunk of `d25e68ea3`.** Every code hunk depends on the
+cross-launch residency tag machinery that `0096e3540` (§108, owner ruling "no
+cross-launch L1 persistence") deleted:
+
+- `Device::{handle_gen, tag_last, last_launch}` fields and
+  `{handle_gen, bump_handle_gen, tag_record_matches, note_tag_record,
+  last_launch, note_last_launch}`: they exist only to validate
+  `Module.tag_base` tags. `tag_base`, the `lower.rs` tag fill, the
+  `Lw/IfNonZero` wrap, `tag_cb` and the codec field are gone; **drop**.
+- `alloc_interleaved`'s `handle_gen.push`, `dram_write`'s
+  `bump_handle_gen`: tag bookkeeping only; **drop**.
+- `runtime::begin`'s written-address bumps and `note_last_launch`: feed the
+  same tags; **drop**.
+- `run_begin`'s tag-zero replacement: replaces the install-fingerprint
+  zeroing that §108 removed by ruling. Re-adding it would revive the deleted
+  machinery; **drop**, not because it is wrong but because its subject no
+  longer exists. `Device::installed` is still written
+  (`note_installed`/`forget_installed`) and **never read**, so no
+  install-fingerprint decision can zero or re-stage anything today.
+
+The branch's performance effect was removing the **per-launch tag-page
+zeroing**: 1024 words x 4 B x 160 tiles = 640 KiB of host window writes per
+non-dispatchable launch, which at the window's measured ~80 MB/s is ~1.7 ms --
+the recorded 1.84 ms/launch. That traffic is already absent on main. **On
+current main the port is empty and cannot change the tax**; the recorded
+208.45 + 27.65 ms predates §108.
+
+**Measurement attempt (card, board clear at start).** One process, release
+`.so` (`target/release`, commit `93fdda13e`), `scripts/card_run.sh --timeout
+70`, prebuilt outside the wrapper:
+`suite_elem gates_normscale_bf16_budget --exact --nocapture`, with
+`LD_LIBRARY_PATH` at the current release build. It **wedged at tile (1, 2),
+generation 264**, before printing an exec number:
+
+```
+wait await_word (ack or ring done)
+word 0x4152c   value 0x000000ef
+status 0x57470001  panic 0  progress 0x13e9b2c8
+samples 0x13e9b2c8 (x26)
+```
+
+`0x4152c` is ring slot 2's done word (§114's slot map: ring base 0x40000,
+stride 0x710 -> slot 0 0x4070c, slot 1 0x40e1c, slot 2 0x4152c), static at
+0xef = 239 (a stale generation, not this run's), status RUNNING, progress not
+moving. Same ring-slot-done-word family as §114/§117, now on the norm gate's
+own 20-launch loop (whose answer downloads are <=640 KiB, single-chunk and
+unaffected by the §110 chunk fix), with no portfolio download between
+generations in our control. The wedge was written by the library
+(`/tmp/opencode/card.wedged`, pid 20088; session pid 20088 remains), so the
+card refuses open. Card use stopped; no reset, no clear, no retry, no after
+number, no port.
+
+**Open question for the owner.** With the tag machinery deleted the branch
+has nothing to port; the 236.10 ms attributed to it is already gone on paper.
+The observed 1.84 ms/launch in the step must therefore be something else
+(module-switch re-install / per-tile descriptor+args staging), or the step
+datum was taken on a pre-§108 artifact. The norm gate cannot be the before
+measurement until this wedge is understood: it is the same ring-slot class,
+not a tax.
