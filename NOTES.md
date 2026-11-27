@@ -6410,3 +6410,69 @@ The observed 1.84 ms/launch in the step must therefore be something else
 datum was taken on a pre-§108 artifact. The norm gate cannot be the before
 measurement until this wedge is understood: it is the same ring-slot class,
 not a tax.
+
+## 119. The norm-gate relaunch wedge: the awaited generation was never published; 239 != 264 (2026-11-27, host-only; no card)
+
+**The marker's two numbers do not agree with "done word already at the awaited
+generation".** `await_word`'s marker records `generation` = the generation it
+is waiting for and `value` = what the word holds (`src/device.rs:4056`,
+`note_stall(..., Some(at), Some(held), generation, ...)`). The datum is
+`generation 264` and `word 0x4152c value 0x000000ef = 239`; 239 is **not** 264.
+Slot 2's done word still holds a *previous fill's* generation, and the host is
+waiting for 264. So the recorded signature is not "published early": **B never
+published done for the generation it is running.**
+
+**Publish ordering is correct.** In `corpus::run_exec` the done word is written
+by `dispatch::write_done(mb, slot, generation)` only after `report`,
+`l1_write32(status, DONE)`, `l1_write32(ack, generation)`, `publish`, and only
+when `dispatch && ring_active`; the ACK precedes it and `join`/`join_workers`
+precede both. A tile that later sits at status RUNNING is the *next*
+generation's state (`run_exec`'s idle loop writes `status::RUNNING` after it
+breaks). So RUNNING with `done != awaited` means B is inside the awaited
+generation, before `write_done`.
+
+**What the ring does with a generation that does not finish.**
+`dispatch::ring_next` (`firmware/src/dispatch.rs:602`) consumes the slot at
+first sight: it checks `wptr - rptr`, reads the slot generation, and
+**advances `RING_RPTR` before the generation runs** (`put(mb, RING_RPTR,
+rptr+1)`). `write_done` comes at the end. A generation that stalls between the
+two leaves the ring claiming the slot consumed while its done word still holds
+the previous fill — exactly the observed word/value — and the host's later
+reuse check (`runtime::dispatch_launch`, `await_done(previous)`) can then wait
+on a generation whose done will never be written. That is a bookkeeping defect
+that turns one stalled generation into a blind 60 s wait and, with `depth 24`,
+a slot that looks free when it is not. It does not by itself explain the first
+stall.
+
+**What the first stall cannot be.** The download path is not in this loop: the
+gate warms once and then runs twenty `forward`s with the answers downloaded
+outside the timed loop (one `to(Dev::C)` after), and the norm answer is <= 640
+KiB, single-chunk. `fan_out`'s drain is `noc::wait(TXN 5)`, not the
+write-ack equality `replicate_images` uses, so a late host-write ack cannot
+overshoot a fan-out fence. Progress (`PROGRESS`) is static, so no role
+advanced: B is before the roles' first publish, i.e. in `noc::reset`,
+`load_module`, `point_roles`, `fan_out`'s block/tag/generation writes and
+drain, `install_iface`, `run_setup` (T0 ack), or the release of the roles.
+
+**Why this needs one more datum rather than a guess.** The stall dump prints
+the status, the done word and the roles' CB counters, but not **where B is**
+inside `run_exec`. The phase cannot be inferred from the marker: "B stuck in
+`fan_out`'s `noc::wait`" and "B stuck in `run_setup`'s T0 ack" and "B stuck
+before the fan-out" all produce RUNNING + static progress + stale done. The
+next measurement is a single phase word B writes before each of those steps,
+dumped on stall (a `dispatch`-side word in B's dump block, host dump line
+added; no MirOp/encoding change), then the same gate on the card. That names
+the exact instruction the standing rule asks for.
+
+**Check for the bookkeeping half (statically determinable, proposed).** The
+class "rptr advanced, done never written" is visible to the host without a
+new device word: at the launch wait, read the descriptor's `RING_RPTR`
+(firmware owns it) and the awaited slot; if `rptr` has passed the awaited slot
+and the slot's done still holds a different nonzero generation, refuse at once
+naming the slot, awaited generation, held value, and both pointers, instead of
+waiting the 60 s. That check is not written yet: it belongs with the phase word
+so one change closes both the naming and the alarm, and the ring half's fix
+(advance rptr only with done, or keep the slot's last-done in a second word) is
+a firmware change that needs the sim gate first.
+
+No card used. The board was reset by the owner; nothing was opened.
