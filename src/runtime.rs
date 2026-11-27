@@ -1541,7 +1541,8 @@ fn run_begin(
                     outstanding_count,
                 );
                 let started = std::time::Instant::now();
-                if let Err(status) = device.await_done(mb, ring_done_at(previous, slot), generation, None)
+                if let Err(status) =
+                    device.await_done(mb, ring_done_at(previous, slot), generation, None)
                 {
                     eprintln!(
                         "libskamandros: {status}: module {:#x} cannot install on the ring of tile ({}, {}): slot {slot} generation {generation} was never acknowledged (done word {done}) after {:?}",
@@ -2039,6 +2040,11 @@ fn run_begin(
     } else {
         device.forget_installed();
     }
+    // The module's own plan is in the tiles' L1 either way (a host-started
+    // launch stages the programs and the cbs just as the dispatcher does), so a
+    // bulk transfer must stage above it in both cases. Recorded after the
+    // branch, because `forget_installed` clears the record with the ring.
+    device.note_staging(module.staging_at, module.staging_bytes);
     if debug_enabled() {
         eprintln!(
             "[launch] install done: {} tiles, ring {}, head {}",

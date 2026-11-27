@@ -1308,6 +1308,14 @@ pub struct Device {
     /// the host. Cleared whenever the tiles are reset or their executors
     /// restart.
     installed: Option<u64>,
+    /// The host-DMA staging region `(first byte, bytes)` on the transfer tile:
+    /// the installed module's own
+    /// ([`crate::module::Module::staging_at`]), recorded by every install.
+    /// `None` until a module has been staged, and again after the tile's L1 is
+    /// reset (`Device::staging_region` then answers with the whole arena, which
+    /// nothing has planned). A download that ignored it would stage its chunk
+    /// on the module's cbs and interface tables (NOTES §119).
+    staging: Option<(u64, u64)>,
     /// The CB interface table's L1 address, from the launch's arguments, so a
     /// timed-out launch can say which buffer each role is waiting on.
     iface_at: u32,
@@ -1428,6 +1436,7 @@ impl Device {
             configured: Vec::new(),
             dram_dirty: false,
             installed: None,
+            staging: None,
             iface_at: 0,
             movers: None,
             program_cache: crate::program_cache::ProgramCache::default(),
@@ -2961,6 +2970,31 @@ impl Device {
         self.installed = Some(fingerprint);
     }
 
+    /// Record where the module now staged on this device's tiles leaves room
+    /// for a bulk host transfer ([`crate::module::Module::staging_at`]).
+    ///
+    /// Written by every install, dispatchable or not: a host-started launch
+    /// (`SKAM_NO_DISPATCH=1`) also leaves its cbs and interface tables in L1,
+    /// so a download after it must stay above them even though
+    /// [`Self::forget_installed`] has dropped the ring bookkeeping.
+    pub fn note_staging(&mut self, at: u32, bytes: u32) {
+        self.staging = Some((u64::from(at), u64::from(bytes)));
+    }
+
+    /// The host-DMA staging region on the transfer tile: `(first byte, bytes)`.
+    ///
+    /// A module's own plan owns L1 from its `program_end` up to its last planned
+    /// region, so a transfer may only begin above that. Before any module is
+    /// staged nothing has planned L1 and the whole arena is free, so the
+    /// default is the arena's floor, aligned the way the mover requires
+    /// ([`crate::alloc::staging_base`] of the floor).
+    pub(crate) fn staging_region(&self) -> (u64, u64) {
+        self.staging.unwrap_or_else(|| {
+            let at = crate::alloc::staging_base(l1::DATA.base as u32);
+            (at, l1::DATA.end - at)
+        })
+    }
+
     /// The DRAM record for `module`, written the first time this device sees it.
     /// `cores` is the set this device runs: `Module::cores` on the simulator,
     /// `Module::silicon_cores` on the card.
@@ -2990,6 +3024,7 @@ impl Device {
     pub fn forget_installed(&mut self) {
         self.installed = None;
         self.installed_ring = None;
+        self.staging = None;
     }
 
     /// Is `tile`'s dispatcher descriptor staged in the grid-independent form?
@@ -3401,6 +3436,7 @@ impl Device {
         self.staged.clear();
         self.configured.clear();
         self.installed = None;
+        self.staging = None;
         // The core that consumed the ring is held in reset: the ring is gone,
         // and no slot it left pending will ever be acknowledged.
         self.installed_ring = None;
@@ -3550,6 +3586,7 @@ impl Device {
             // The tile booted again, so nothing of a module is staged on it,
             // including the descriptor the launch messages were written beside.
             self.installed = None;
+            self.staging = None;
             self.configured.retain(|t| *t != tile);
             self.exec_started.push(self.tile);
             // The executors now stand where the movers were: a later bulk
@@ -3716,6 +3753,7 @@ impl Device {
         let (x, y) = (tile.x(), tile.y());
         self.staged.retain(|&(sx, sy, _), _| (sx, sy) != (x, y));
         self.installed = None;
+        self.staging = None;
     }
 
     /// Load NC's image at `at` and leave NC held, with the jump that starts it
@@ -4036,9 +4074,10 @@ impl Device {
                     let past = rptr.wrapping_sub(expected);
                     if past != 0 && past < 0x8000_0000 {
                         let phase = self
-                            .read32(tt_isa::arch::blackhole::dm::Mover::B.at(
-                                tt_isa::arch::blackhole::dm::PHASE,
-                            ))
+                            .read32(
+                                tt_isa::arch::blackhole::dm::Mover::B
+                                    .at(tt_isa::arch::blackhole::dm::PHASE),
+                            )
                             .unwrap_or(0);
                         let refused = ttStatus::TT_ERROR_PROGRAM_REFUSED;
                         eprintln!(
@@ -4097,9 +4136,10 @@ impl Device {
                     let state = self.read32(mb.status())?;
                     let panic = self.read32(mb.panic_code())?;
                     let phase = self
-                        .read32(tt_isa::arch::blackhole::dm::Mover::B.at(
-                            tt_isa::arch::blackhole::dm::PHASE,
-                        ))
+                        .read32(
+                            tt_isa::arch::blackhole::dm::Mover::B
+                                .at(tt_isa::arch::blackhole::dm::PHASE),
+                        )
                         .unwrap_or(0);
                     self.wedged = true;
                     eprintln!(
@@ -5110,6 +5150,7 @@ impl Device {
         self.backend_released.clear();
         self.configured.clear();
         self.installed = None;
+        self.staging = None;
         first
     }
 }

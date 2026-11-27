@@ -31,11 +31,6 @@ use tt_isa::tensix::Core;
 /// Host bytes pinned for the movers. One list stages at most this much.
 const HOST_BYTES: usize = 1 << 20;
 
-/// Where a list stages the host bytes in L1: the data arena's floor, which
-/// nothing else holds while a transfer runs (a module's own buffers begin at
-/// its arena, above this).
-const STAGING_AT: u64 = l1::DATA.base;
-
 /// The most write entries one list carries: [`dm::LIST_MAX`] minus room for the
 /// host-read entries beside them.
 const MAX_WRITES: usize = 400;
@@ -99,6 +94,21 @@ fn download_plan(total: usize, chunk_bytes: usize) -> Vec<(usize, usize, usize)>
         out_at += take;
     }
     plan
+}
+
+/// Pages one download chunk holds: whole pages only, and no more than the
+/// module's staging room, one list's pinned host buffer, or one list's entry
+/// budget allows.
+///
+/// Zero means no chunk can be formed (a page larger than the staging room), and
+/// the caller reads through the window instead: chunking below a page is
+/// useless, so there is no smaller shape to fall back to on the mover path.
+fn download_pages_per_chunk(page: usize, staging_bytes: u64) -> usize {
+    if page == 0 {
+        return 0;
+    }
+    let pages_of_staging = (staging_bytes / page as u64) as usize;
+    pages_of_staging.min(HOST_BYTES / page).min(MAX_WRITES)
 }
 
 /// Whether a download of `len` bytes takes the card's DMA.
@@ -236,11 +246,20 @@ impl Device {
     /// Read a striped tensor's bytes back through the movers.
     ///
     /// One `B` list per staging chunk: a `READ` entry per page places it in L1
-    /// at the page's own index (`STAGING_AT + k * page`), so the staging order
-    /// is the host's byte order; a `WAIT` orders those reads ahead of the one
-    /// `HOST_WRITE` that sends the whole chunk to pinned memory. The card then
-    /// writes the host buffer at NoC rate instead of the host loading each
-    /// page through the uncached BAR window (99.6 us per 4 KiB page, flat).
+    /// at the page's own index (the module's staging base plus `k * page`), so
+    /// the staging order is the host's byte order; a `WAIT` orders those reads
+    /// ahead of the one `HOST_WRITE` that sends the whole chunk to pinned
+    /// memory. The card then writes the host buffer at NoC rate instead of the
+    /// host loading each page through the uncached BAR window (99.6 us per
+    /// 4 KiB page, flat).
+    ///
+    /// The chunk is sized by the room the installed module leaves
+    /// ([`Device::staging_region`]), never by a fixed arena floor: the floor is
+    /// below the module's own cbs, so a chunk staged there overwrote the CB
+    /// interface and the module's buffers, and the reader stalled on its third
+    /// launch (NOTES §119). A module that leaves less room than one page reads
+    /// through the window instead, because a chunk below a page cannot be
+    /// formed.
     ///
     /// This is the read-side twin of [`Self::mover_write_interleaved`]: the
     /// destination arithmetic is `dram_read_interleaved`'s, batched. A page
@@ -261,11 +280,13 @@ impl Device {
             }
         };
         let channels = base.len();
-        let pages_per_chunk = (HOST_BYTES / page.max(1)).min(MAX_WRITES);
+        let (staging_at, staging_bytes) = self.staging_region();
+        let pages_per_chunk = download_pages_per_chunk(page, staging_bytes);
         if page == 0 || pages_per_chunk == 0 {
             eprintln!(
-                "libskamandros: a {page}-byte page does not fit the {HOST_BYTES}-byte mover \
-                 staging area; reading through the window"
+                "libskamandros: a {page}-byte page does not fit the {staging_bytes}-byte staging \
+                 area above this module's plan ({staging_at:#x}..{:#x}); reading through the window",
+                l1::DATA.end
             );
             return self.dram_read_interleaved(handle, out);
         }
@@ -278,6 +299,23 @@ impl Device {
         // the HOST_WRITE was at `host_at + done` while the copy read offset 0,
         // aliasing every chunk after the first on a >1 MiB read.
         for (out_at, staged_offset, take) in download_plan(out.len(), chunk_bytes) {
+            // A chunk that would run off the arena is refused, naming both
+            // ranges: with the module's own staging this cannot happen, and it
+            // is here so a fixed base or a stale record fails loudly instead of
+            // writing past L1.
+            let staged_end = staging_at + take as u64;
+            if staged_end > l1::DATA.end {
+                let status = ttStatus::TT_ERROR_L1_ARENA;
+                eprintln!(
+                    "libskamandros: {status}: a {take}-byte download chunk would be staged at \
+                     [{staging_at:#x}, {staged_end:#x}), past the top of L1 {:#x} (the arena is \
+                     [{:#x}, {:#x}))",
+                    l1::DATA.end,
+                    l1::DATA.base,
+                    l1::DATA.end
+                );
+                return Err(status);
+            }
             // Before the first launch the mover image runs the list; after it,
             // the resident executor's B does (no re-image).
             if self.launches_started() {
@@ -301,7 +339,7 @@ impl Device {
                 let len = page.min(take - from);
                 // Page `p`'s place in the host's byte order, not its place on
                 // its channel: one HOST_WRITE then sends the chunk as-is.
-                let l1 = STAGING_AT + from as u64;
+                let l1 = staging_at + from as u64;
                 entries.push([
                     dm::op::READ,
                     bank as u32,
@@ -321,7 +359,7 @@ impl Device {
                 (host_at + staged_offset as u64) as u32,
                 ((host_at + staged_offset as u64) >> 32) as u32,
                 0,
-                STAGING_AT as u32,
+                staging_at as u32,
                 take as u32,
                 0,
                 0,
@@ -418,6 +456,11 @@ impl Device {
             let movers = self.movers.as_ref().expect("started above");
             (movers.tile, movers.host.noc_address())
         };
+        // The module's own staging base, exactly as the read side uses it. A
+        // write is only admitted before the first launch ([`admits`]), where no
+        // module has planned L1 and this is the arena's floor; sharing the one
+        // source keeps the two paths from drifting to two regions.
+        let staging_at = self.staging_region().0;
         {
             let movers = self.movers.as_mut().expect("started above");
             let host = movers.host.as_mut_slice();
@@ -441,7 +484,7 @@ impl Device {
             let host = host_at + done as u64;
             let room = (1u64 << 32) - (host & 0xffff_ffff);
             let len = (body - done).min(room as usize);
-            let staging = STAGING_AT + done as u64;
+            let staging = staging_at + done as u64;
             if (host & 63) != (staging & 63) {
                 eprintln!(
                     "libskamandros: mover_transfer: host address {host:#x} and staging address {staging:#x} are not 64-byte congruent"
@@ -465,7 +508,7 @@ impl Device {
         let mut writes: Vec<[u32; 8]> = Vec::with_capacity(dests.len());
         let mut at = 0usize;
         for &(channel, offset, len) in &dests {
-            let staging = STAGING_AT + at as u64;
+            let staging = staging_at + at as u64;
             if len == 0 || (offset & 15) != (staging & 15) {
                 eprintln!(
                     "libskamandros: mover_transfer: destination {channel}:{offset:#x} of {len} bytes starts at L1 {staging:#x}, which is not 16-byte congruent"
@@ -743,10 +786,56 @@ mod tests {
             buffer[staged..staged + take].copy_from_slice(&src[out_at..out_at + take]);
             out[out_at..out_at + take].copy_from_slice(&buffer[staged..staged + take]);
         }
-        assert_eq!(out, src, "a >1 MiB download must not repeat its first chunk");
+        assert_eq!(
+            out, src,
+            "a >1 MiB download must not repeat its first chunk"
+        );
         // And the aliased form the old code produced would differ.
         let mut aliased = src.clone();
         aliased[chunk..2 * chunk].copy_from_slice(&src[..chunk]);
         assert_ne!(aliased, src, "the source distinguishes the alias");
+    }
+
+    /// The chunk follows the module's staging room, not the pinned buffer's
+    /// size: a module whose plan leaves two pieces of a page and a fraction
+    /// stages two pages per list, and the round trip is still the whole source.
+    /// This is the shape that matters — the norm band leaves about 500 KiB above
+    /// its plan, less than the 1 MiB a list can hold — and a chunk sized by the
+    /// buffer instead would be staged past the module's last planned byte.
+    #[test]
+    fn a_download_chunks_by_the_staging_room_the_module_leaves() {
+        let page = 4096usize;
+        let room = 2 * page as u64 + 1000; // two whole pages, then a tail
+        assert_eq!(
+            download_pages_per_chunk(page, room),
+            2,
+            "a chunk is whole pages, floored by the module's room"
+        );
+        assert_eq!(
+            download_pages_per_chunk(page, page as u64 - 1),
+            0,
+            "less than a page of room cannot form a chunk; the caller reads through the window"
+        );
+        assert_eq!(
+            download_pages_per_chunk(page, 8 << 20),
+            HOST_BYTES / page,
+            "a bigger room is still bounded by one list's pinned buffer"
+        );
+
+        let chunk = page * download_pages_per_chunk(page, room);
+        let total = 7 * page;
+        let plan = download_plan(total, chunk);
+        assert_eq!(plan.len(), 4, "7 pages in 2-page chunks is four lists");
+        let src: Vec<u8> = (0..total).map(|i| (i.wrapping_mul(191)) as u8).collect();
+        let mut out = vec![0u8; total];
+        for (out_at, staged, take) in plan {
+            assert!(
+                u64::try_from(take).unwrap() <= room,
+                "no chunk exceeds the room"
+            );
+            out[out_at..out_at + take].copy_from_slice(&src[out_at..out_at + take]);
+            assert_eq!(staged, 0, "staging is chunk-local");
+        }
+        assert_eq!(out, src, "a room-sized chunk carries every byte once");
     }
 }

@@ -131,6 +131,18 @@ pub struct Module {
     /// `max(1 KiB, packed programs)` plus the lists, so it is dense rather than
     /// a fixed reserve.
     pub program_end: u32,
+    /// First byte of this module's host-DMA staging region on a tile: the
+    /// 64-byte-aligned end of every region `plan_cbs` placed
+    /// ([`crate::alloc::staging_base`]). A bulk transfer into or out of DRAM
+    /// reads its chunk through this byte, because everything below it belongs
+    /// to the module (the cbs, the interface tables, the multicast sites, the
+    /// coordinate table and the L1 semaphores) and the fixed arena floor the
+    /// old constant used cut straight through them.
+    pub staging_at: u32,
+    /// Bytes from [`Module::staging_at`] to the top of L1: the room a staging
+    /// chunk may occupy. `staging_at + staging_bytes` is
+    /// [`tt_isa::arch::blackhole::l1::DATA`]`.end` for every module.
+    pub staging_bytes: u32,
     /// The CB interface table the host writes before the launch.
     pub iface: u32,
     /// Byte address of the first multicast site's control block, zero when the

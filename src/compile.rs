@@ -267,6 +267,45 @@ pub fn render(m: &MachineKernel, program_end: u32) -> Result<Module, ttStatus> {
     }
     let args_words = crate::mover::ARG_HEAD as u32 + module_params_words(&m.params);
     let mcast_base = m.mcast.first().map_or(0, |site| site.base);
+    // Where a bulk host transfer may stage on this module's tiles: after the
+    // last region `plan_cbs` placed, never at a fixed arena floor. The floor
+    // (`l1::DATA.base`) is below the module's own cbs, so a transfer staged
+    // there overwrote the CB interface and the band's buffers — the reader then
+    // stalled on its third launch (NOTES §119).
+    let planned_end = crate::alloc::plan_end(m);
+    let staging_at = crate::alloc::staging_base(planned_end);
+    // The staging base may not reach into the module's planned bytes: refused
+    // by name rather than run, so a future fixed address or a plan that places
+    // a region after the carrier fails here instead of on a tile.
+    let aligned_end = u64::from(planned_end).div_ceil(u64::from(crate::alloc::ALIGN))
+        * u64::from(crate::alloc::ALIGN);
+    if staging_at < aligned_end {
+        let status = ttStatus::TT_ERROR_L1_ARENA;
+        eprintln!(
+            "libskamandros: {status}: the host-DMA staging base {staging_at:#x} reaches into this module's planned bytes [{program_end:#x}, {planned_end:#x}) (aligned end {aligned_end:#x}); a transfer staged there would overwrite the cbs, the interface tables or the plan's tables"
+        );
+        return Err(status);
+    }
+    // The plan must leave a staging base under the top of L1; a plan that
+    // reaches it has no room for a transfer at all, and the mover would stage
+    // past the arena. Refused by name here, before any launch.
+    let top = tt_isa::arch::blackhole::l1::DATA.end;
+    if staging_at > top {
+        let status = ttStatus::TT_ERROR_L1_ARENA;
+        eprintln!(
+            "libskamandros: {status}: this module's plan ends at {planned_end:#x}, so its host-DMA staging base {staging_at:#x} is above the top of L1 {top:#x}"
+        );
+        return Err(status);
+    }
+    let staging_bytes = top - staging_at;
+    let Ok(staging_bytes) = u32::try_from(staging_bytes) else {
+        let status = ttStatus::TT_ERROR_L1_ARENA;
+        eprintln!(
+            "libskamandros: {status}: the host-DMA staging region [{staging_at:#x}, {top:#x}) does not fit the {} bytes a staging field holds",
+            top - staging_at
+        );
+        return Err(status);
+    };
     let mut module = Module {
         grid: m.grid.clone(),
         params: m.params.clone(),
@@ -286,6 +325,8 @@ pub fn render(m: &MachineKernel, program_end: u32) -> Result<Module, ttStatus> {
         program_area: u32::try_from(tt_isa::arch::blackhole::l1::KERNEL_CONFIG.base)
             .map_err(|_| ttStatus::TT_ERROR_PROGRAM_AREA_SIZE)?,
         program_end,
+        staging_at: staging_at as u32,
+        staging_bytes,
         iface,
         cbs,
         iface_words,
@@ -325,6 +366,8 @@ fn module_params_words(params: &[ParamKind]) -> u32 {
 fn module_hash(module: &Module) -> u64 {
     let mut words: Vec<u32> = vec![
         module.program_end,
+        module.staging_at,
+        module.staging_bytes,
         module.iface,
         module.params.len() as u32,
         module.mcast_base,
@@ -772,6 +815,59 @@ copy 32,32 %out [0] = %bo [0]
     fn compiled(text: &str) -> Module {
         let k = Kernel::parse(text).expect("the program parses");
         compile(&k).expect("the program compiles")
+    }
+
+    /// The host-DMA staging region is the module's own: it begins at the end of
+    /// the plan (rounded to 64 bytes) and runs to the top of L1, and every byte
+    /// the module owns — every cb, the live CB interface table and its pristine
+    /// copy — is below it.
+    ///
+    /// This is the regression gate for NOTES §119: the staging used to be the
+    /// fixed arena floor `l1::DATA.base`, which is *below* the first cb, so a
+    /// chunk staged there overwrote the interface and the norm band's reader
+    /// stalled on its third launch.
+    #[test]
+    fn the_staging_region_begins_after_the_module_s_plan() {
+        use tt_isa::arch::blackhole::l1;
+        let module = compiled(COPY);
+        assert_eq!(
+            u64::from(module.staging_at) % 64,
+            0,
+            "the staging base is 64-byte aligned, as the movers' congruence check requires"
+        );
+        assert_eq!(
+            u64::from(module.staging_at) + u64::from(module.staging_bytes),
+            l1::DATA.end,
+            "the staging region runs to the top of L1"
+        );
+        for cb in &module.cbs {
+            let end = u64::from(cb.base) + u64::from(cb.page_bytes) * u64::from(cb.len);
+            assert!(
+                end <= u64::from(module.staging_at),
+                "cb at {:#x} ends at {end:#x}, inside the staging region at {:#x}",
+                cb.base,
+                module.staging_at
+            );
+        }
+        let table = crate::riscv::cb::COUNT * crate::riscv::cb::STRIDE;
+        assert!(
+            u64::from(module.iface) + 2 * u64::from(table) <= u64::from(module.staging_at),
+            "the live and pristine interface tables at {:#x} reach into the staging region at {:#x}",
+            module.iface,
+            module.staging_at
+        );
+        assert!(
+            u64::from(module.staging_at) > u64::from(module.program_end),
+            "the staging base {:#x} is above this module's arena start {:#x}",
+            module.staging_at,
+            module.program_end
+        );
+        assert!(
+            u64::from(module.staging_at) < l1::DATA.end,
+            "the staging base {:#x} is below the top of L1 {:#x}",
+            module.staging_at,
+            l1::DATA.end
+        );
     }
 
     /// A `Bf8` page is a `Src` operand the Matrix Unit reads, never a `Dst`

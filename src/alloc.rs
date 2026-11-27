@@ -27,7 +27,7 @@ use crate::status::ttStatus;
 pub const LREGS: u8 = 8;
 /// Alignment every cb starts at: the NoC requires the two addresses of a
 /// request to be congruent, and every copy's L1 side is a page start.
-const ALIGN: u32 = 64;
+pub(crate) const ALIGN: u32 = 64;
 
 /// Bring the machine kernel's `Dst` registers and lane registers inside the
 /// hardware's limits, in place.
@@ -1234,6 +1234,15 @@ pub fn plan_cbs(m: &mut MachineKernel, data_base: u32) -> Result<(), ttStatus> {
         return Err(ttStatus::TT_ERROR_L1_ARENA);
     }
     m.l1_sem_base = l1_sems;
+    // The carrier is the last region this planner places, which is what
+    // [`plan_end`] reads and what the host-DMA staging base is derived from. A
+    // region added after it would move the module's last byte without moving
+    // `plan_end`, and the staging would land on it; this is the cross-check.
+    debug_assert_eq!(
+        plan_end(m),
+        l1_end,
+        "the L1-semaphore carrier is the last region `plan_cbs` places"
+    );
     for (k, (_, info)) in infos.iter_mut().enumerate() {
         let stride = u32::try_from(k)
             .ok()
@@ -1248,6 +1257,30 @@ pub fn plan_cbs(m: &mut MachineKernel, data_base: u32) -> Result<(), ttStatus> {
         m.cbs[id] = info;
     }
     Ok(())
+}
+
+/// The first byte past every region [`plan_cbs`] places on a module: the
+/// L1-semaphore carrier's end, which is the module's last planned byte.
+///
+/// The cbs, the live interface table and its pristine copy, the multicast
+/// sites, the coordinate table and the carrier are placed in that order and
+/// nothing is placed after the carrier, so its end is the boundary between the
+/// module's own bytes and the tile's free L1. L1 above it belongs to no module
+/// and is where a host-DMA transfer stages ([`staging_base`]).
+pub fn plan_end(m: &MachineKernel) -> u32 {
+    m.l1_sem_base + u32::from(crate::lower::L1_SEMS) * 4
+}
+
+/// The first byte a module's host-DMA staging may occupy: the plan's end,
+/// rounded up to `ALIGN`.
+///
+/// The rounding is load-bearing, not cosmetic: a `HOST_READ`/`HOST_WRITE` entry
+/// pairs the pinned host page (page-aligned) with this L1 address and the mover
+/// requires both sides congruent mod 64 (`crate::host_dma::mover_transfer`), so
+/// a raw carrier end (`l1_sem_base + 8 * 4`, a multiple of 4) would be refused
+/// by the mover instead of staged.
+pub fn staging_base(planned_end: u32) -> u64 {
+    u64::from(planned_end).div_ceil(u64::from(ALIGN)) * u64::from(ALIGN)
 }
 
 #[cfg(test)]
