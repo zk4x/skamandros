@@ -80,6 +80,27 @@ pub(crate) fn admits(device: &Device, len: usize) -> bool {
     std::env::var_os("TT_HOST_DMA").as_deref() != Some(std::ffi::OsStr::new("0"))
 }
 
+/// The `(out_at, staged_offset, take)` plan for one chunked download.
+///
+/// Staging is **chunk-local**: the pinned buffer holds one chunk, and each
+/// chunk is copied to `out` before the next list runs, so `staged_offset` is
+/// always 0 and only `out_at` advances. One plan feeds the `HOST_WRITE`
+/// address, the L1 page offset and the copy, which is the invariant a >1 MiB
+/// read broke: the write staged at `host_at + done` while the copy read
+/// offset 0, so every chunk after the first repeated the first (measured as a
+/// 1 MiB period, `f9e52669`).
+#[allow(dead_code)]
+fn download_plan(total: usize, chunk_bytes: usize) -> Vec<(usize, usize, usize)> {
+    let mut plan = Vec::new();
+    let mut out_at = 0usize;
+    while out_at < total {
+        let take = chunk_bytes.min(total - out_at);
+        plan.push((out_at, 0usize, take));
+        out_at += take;
+    }
+    plan
+}
+
 /// Whether a download of `len` bytes takes the card's DMA.
 ///
 /// Both before and after a launch, the bytes go through a mover list: before
@@ -249,10 +270,14 @@ impl Device {
             return self.dram_read_interleaved(handle, out);
         }
         let chunk_bytes = page * pages_per_chunk;
-        let mut done = 0usize;
         let mut entries: Vec<[u32; 8]> = Vec::with_capacity(pages_per_chunk + 2);
-        while done < out.len() {
-            let take = chunk_bytes.min(out.len() - done);
+        // `(out_at, staged_offset, take)`: staging is chunk-local (offset 0 in
+        // the pinned buffer) and only the output offset advances. One plan
+        // drives the HOST_WRITE address, the L1 staging address and the copy,
+        // so the write offset and the copy offset cannot diverge -- they did:
+        // the HOST_WRITE was at `host_at + done` while the copy read offset 0,
+        // aliasing every chunk after the first on a >1 MiB read.
+        for (out_at, staged_offset, take) in download_plan(out.len(), chunk_bytes) {
             // Before the first launch the mover image runs the list; after it,
             // the resident executor's B does (no re-image).
             if self.launches_started() {
@@ -269,7 +294,7 @@ impl Device {
             entries.clear();
             let pages = take.div_ceil(page);
             for k in 0..pages {
-                let p = (done / page) + k;
+                let p = (out_at / page) + k;
                 let bank = p % channels;
                 let at = base[bank] + (p / channels) as u64 * page as u64;
                 let from = k * page;
@@ -293,28 +318,35 @@ impl Device {
             entries.push([dm::op::WAIT, 0, 0, 0, 0, 0, 0, 0]);
             entries.push([
                 dm::op::HOST_WRITE,
-                (host_at + done as u64) as u32,
-                ((host_at + done as u64) >> 32) as u32,
+                (host_at + staged_offset as u64) as u32,
+                ((host_at + staged_offset as u64) >> 32) as u32,
                 0,
                 STAGING_AT as u32,
                 take as u32,
                 0,
                 0,
             ]);
-            self.run_download_list(&entries, take, &mut out[done..done + take])?;
-            done += take;
+            self.run_download_list(
+                &entries,
+                staged_offset,
+                take,
+                &mut out[out_at..out_at + take],
+            )?;
         }
         Ok(())
     }
 
     /// Run one `B` download list and copy its staged bytes to `out`.
     ///
-    /// `start_movers` has run, so the pinned buffer holds the result once the
-    /// list's `DONE` is published (`run_list` waits for it), which is after
-    /// the mover's final `noc::wait`.
+    /// `start_movers`/`ensure_host_buffer` has run, so the pinned buffer holds
+    /// the result once the list's `DONE` is published (`run_list` waits for it),
+    /// which is after the mover's final `noc::wait`. `staged_offset` is the same
+    /// value the list's `HOST_WRITE` used, so the copy cannot read a different
+    /// chunk than the one the card just wrote.
     fn run_download_list(
         &mut self,
         entries: &[[u32; 8]],
+        staged_offset: usize,
         take: usize,
         out: &mut [u8],
     ) -> Result<(), ttStatus> {
@@ -339,9 +371,9 @@ impl Device {
             .expect("a host buffer is allocated")
             .host
             .as_slice();
-        let Some(staged) = host.get(..take) else {
+        let Some(staged) = host.get(staged_offset..staged_offset.saturating_add(take)) else {
             eprintln!(
-                "libskamandros: run_download_list: a {take}-byte body does not fit the {}-byte host DMA buffer",
+                "libskamandros: run_download_list: a {take}-byte body at staged offset {staged_offset} does not fit the {}-byte host DMA buffer",
                 host.len()
             );
             return Err(ttStatus::TT_ERROR_DRAM_RANGE);
@@ -672,5 +704,49 @@ impl Device {
             "libskamandros: mover_read_interleaved needs the device firmware, which this build does not have"
         );
         Err(ttStatus::TT_ERROR_UNSUPPORTED)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The regression gate for the >1 MiB alias (`f9e52669`): a
+    /// position-dependent source over **three** chunks, staged at the plan's
+    /// offsets and copied back at its output offsets, must round-trip exactly.
+    /// The old code staged chunk `n` at `host_at + out_at` while the copy read
+    /// offset 0, so chunks 2.. repeated chunk 1; a plan whose staged offset is
+    /// not chunk-local overflows this one-chunk buffer and fails here.
+    #[test]
+    fn a_download_stages_every_chunk_at_zero_and_copies_it_at_its_output_offset() {
+        let page = 4096usize;
+        let total = 600 * page; // 2.34 MiB: 1 MiB + 1 MiB + the rest
+        let chunk = HOST_BYTES;
+        assert!(
+            total > 2 * chunk,
+            "the gate needs at least three chunks, got {total} bytes in {chunk}-byte chunks"
+        );
+        let plan = download_plan(total, chunk);
+        assert_eq!(plan.len(), 3, "600 pages in 256-page chunks is three lists");
+
+        // Position-dependent in 4-byte words: a repeated chunk cannot pass.
+        let src: Vec<u8> = (0..total / 4)
+            .flat_map(|word| {
+                let word = word as u32;
+                (word ^ (word << 11) ^ 0x5a5a_5a5a).to_le_bytes()
+            })
+            .collect();
+        let mut buffer = vec![0u8; chunk];
+        let mut out = vec![0u8; total];
+        for (out_at, staged, take) in plan {
+            assert_eq!(staged, 0, "staging is chunk-local");
+            buffer[staged..staged + take].copy_from_slice(&src[out_at..out_at + take]);
+            out[out_at..out_at + take].copy_from_slice(&buffer[staged..staged + take]);
+        }
+        assert_eq!(out, src, "a >1 MiB download must not repeat its first chunk");
+        // And the aliased form the old code produced would differ.
+        let mut aliased = src.clone();
+        aliased[chunk..2 * chunk].copy_from_slice(&src[..chunk]);
+        assert_ne!(aliased, src, "the source distinguishes the alias");
     }
 }

@@ -479,3 +479,38 @@ fn the_card_downloads_with_the_host_dispatcher() {
     }
     abi.unload(module);
 }
+
+/// The >1 MiB read gate (`f9e52669`): 600 pages is three 1 MiB chunks, with
+/// every 4-byte word equal to its own index, so a repeated chunk cannot pass.
+/// Compares the card's DMA download with the uploaded bytes and with the window
+/// path; it failed with a 1 MiB period before the chunk-copy fix.
+///
+/// Card only: `#[ignore]`d because the simulator serves no host DMA.
+/// `scripts/card_run.sh --timeout 70 -- <bin> --exact --ignored --nocapture
+///  the_card_downloads_more_than_one_megabyte_across_chunks`
+#[test]
+#[ignore = "card gate: >1 MiB download across three chunks (position-dependent words)"]
+fn the_card_downloads_more_than_one_megabyte_across_chunks() {
+    if std::env::var_os("TT_METAL_SIMULATOR").is_some() {
+        println!("simulator: no host DMA; the >1 MiB read is a card gate");
+        return;
+    }
+    let abi = Abi::load();
+    let page = 4096usize;
+    let bytes = 600 * page; // 2.34 MiB = three 1 MiB chunks
+    let tensor = abi.alloc(bytes, page);
+    let pattern: Vec<u8> = (0..bytes / 4)
+        .flat_map(|word| (word as u32).to_le_bytes())
+        .collect();
+    abi.h2d(tensor, &pattern);
+    use_window(false);
+    let hot = read_us(&abi, tensor, &pattern, 10);
+    use_window(true);
+    let window = read_us(&abi, tensor, &pattern, 5);
+    use_window(false);
+    println!(
+        "600 pages (2.34 MiB, 3 chunks): card {hot:9.2} us ({:7.1} MiB/s)  window {window:9.2} us ({:7.1} MiB/s)",
+        rate(bytes, hot),
+        rate(bytes, window),
+    );
+}

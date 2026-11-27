@@ -6306,3 +6306,45 @@ exit 2; marker ⇒ exit 2; `skam card-clear` ⇒ both files gone and the next ru
 **Gate.** `cargo test --lib`: **211 passed, 0 failed, 3 ignored** (with
 `TT_METAL_SIMULATOR=vendor/libttsim_bh.so`, the two card-path tests also pass).
 e2e on the newest sim: **122 passed, 0 failed, 45 ignored, 38.21 s**.
+
+### §110 fix: the chunked D2H read repeated its first 1 MiB (2026-11-27, host + sim green; card gate added)
+
+Datum (`f9e52669`): a head answer dump was self-identical as `page mod 256`
+(page 256 == page 0, 300 == 44, 1000 == 232, max delta 0.000000); 256 x 4096 B
+= 1 MiB to the byte. In `host_dma::mover_read_interleaved` the `HOST_WRITE`
+staged chunk `c` at `host_at + done`, but `run_download_list` copied
+`host.get(..take)` — offset 0 — so every chunk after the first re-read the
+first. `chunk_bytes = page * min(1 MiB/page, 400) = 1 MiB`, the measured
+period.
+
+**Fix.** One `download_plan(total, chunk_bytes)` returns
+`(out_at, staged_offset = 0, take)`; the same tuple drives the `HOST_WRITE`
+address (`host_at + staged_offset`), the pages' L1 staging offsets and the
+copy (`host[staged_offset..staged_offset+take]` into `out[out_at..]`).
+Staging is chunk-local: the pinned buffer is one chunk and each chunk is
+copied out before the next list runs. `run_download_list` now takes
+`staged_offset` explicitly, so the copy offset and the write offset are one
+value by construction. Holds for both the mover-image and executor-list paths
+(they share this function and buffer).
+
+**Gate (host, no device needed for the arithmetic).**
+`host_dma::tests::a_download_stages_every_chunk_at_zero_and_copies_it_at_its_output_offset`:
+600 pages (2.34 MiB) in three 1 MiB chunks, source words = their index, staged
+and copied per plan, must round-trip exactly; a non-chunk-local staged offset
+overflows the one-chunk buffer and fails. It passes after the fix and encodes
+the old form's alias as a distinguishable wrong answer.
+`cargo test --lib` **212 passed / 0 failed / 3 ignored**; `cargo test --test
+e2e` on the newest sim **122 passed / 0 failed / 45 ignored**.
+
+Card gate (`tests/host_read_rate.rs`, ignored; no card taken — it is the GEMM
+lane's): `scripts/card_run.sh --timeout 70 -- <bin> --exact --ignored
+--nocapture the_card_downloads_more_than_one_megabyte_across_chunks` — 600
+pages, words = index, card vs uploaded bytes vs window, rate printed.
+
+**Blast radius: every recorded D2H comparison above 1 MiB is aliased and must
+be re-taken.** The re-take list: the head answer dump and any head sampled
+value gate that reads more than 1 MiB (the 30.3 MiB answer path); the fixture
+suite where a returned answer exceeds 1 MiB; the head E1/E2 bit diff, whose
+tiles 0-255 = 8192 of 248,320 rows stand only for that range until the dump is
+retaken. Measurements at or below 0.949 MiB (1 page, 192 pages, 0.949 MiB) are
+single-chunk and unaffected, so the read-rate rows above stand.
