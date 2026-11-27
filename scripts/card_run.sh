@@ -4,6 +4,12 @@
 #
 # The one way to run on the card.
 #
+# Simulator first is a protocol rule, not a wrapper feature (owner order
+# 2026-11-27, zyx2 AGENTS.md `4a9a8c32`): run the same binary with
+# TT_METAL_SIMULATOR set and TT_HARDWARE unset, read the output, then run it here.
+# The card is attempted only after a sim pass or a named sim gap; there is no sim
+# mode, no recording and no sim refusal in this script.
+#
 # Every silicon run goes through this script. It takes the card lock, refuses a
 # board a previous run wedged, bounds the run, records a result line, and records
 # a wedge itself when the run is killed instead of returning. The library half is

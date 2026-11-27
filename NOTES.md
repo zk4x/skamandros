@@ -6599,3 +6599,17 @@ the oldest gone); `card_status_lists_the_run_logs` (newest first, by path).
 `cargo test --test e2e` on the newest sim: **122 passed, 0 failed, 45 ignored,
 2.68 s**. `cargo test --test card_run_wrapper`: **4 passed**. Host-side only; no
 card run.
+
+## 118. Simulator first is protocol, not a wrapper feature (2026-11-27, owner ruling; no code)
+
+**`zyx2 AGENTS.md` `4a9a8c32`:** simulator first, always — set the sim env var and
+run it, then run with `TT_HARDWARE`; the card is attempted only after a sim pass
+or a **named** sim gap; no wrapper mode, no recording, no special script.
+
+A short-lived `scripts/sim_run.sh` with `sim.results` keying and a card-wrapper
+refusal for a missing sim datum was written and reverted before commit: the owner
+rejected it explicitly, because the rule is the env var and the run, not a
+mechanism. `card_run.sh` keeps only its own job — lock, marker check, `timeout 70`,
+full per-run log, failure extract, killed-run marker and tail, log prune — and
+carries one comment saying sim-first is protocol, so nobody re-adds a sim mode to
+it.
