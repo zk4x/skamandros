@@ -559,6 +559,12 @@ const DESC_RING_DEPTH: u32 = 12;
 const DESC_RING_STRIDE: u32 = 13;
 /// The writer's array, as a byte offset from a slot's reader array.
 const DESC_RING_WRITER_OFFSET: u32 = 14;
+/// L1 address of this grid's fan-out multicast rectangles (the workers as
+/// maximal rectangles, `[x_start, y_start, x_end, y_end]` word-packed), the
+/// same partition the executor images use. The list's first word is its
+/// rectangle count. Zero when the launch is not dispatchable (the host starts
+/// every tile).
+const DESC_FAN_RECTS: u32 = 15;
 /// The module's DRAM record id, what the dispatcher compares with the one it
 /// last loaded (`firmware/src/dispatch.rs`, `MODULE_ID`). Zero never loads.
 const DESC_MODULE_ID: u32 = 17;
@@ -1431,6 +1437,36 @@ fn run_begin(
         .skip(1)
         .map(|(_, tile)| endpoint_of(*tile))
         .collect();
+    // The same worker set as maximal rectangles, for the fan-out's multicasts:
+    // one word per rectangle, `x_end | y_end << 6 | x_start << 12 | y_start << 18`
+    // (tt-metal's `NOC_MULTICAST_COORD`). The workers are not a rectangle when
+    // the dispatcher is inside the grid's first row (it is excluded here), so a
+    // 12x10 grid is two rectangles, not one.
+    let fan_workers: Vec<NocCoord> = tiles.iter().skip(1).map(|(_, tile)| *tile).collect();
+    let fan_rects = crate::device::worker_rectangles(&fan_workers);
+    // One word of count, then one word per rectangle: the descriptor has a
+    // single free word (`RING_SLOT` owns 16), so the count lives in the list.
+    let mut fan_rect_words: Vec<u32> = Vec::with_capacity(1 + fan_rects.len());
+    fan_rect_words.push(fan_rects.len() as u32);
+    fan_rect_words.extend(fan_rects.iter().map(|[x0, y0, x1, y1]| {
+        u32::from(*x1)
+            | (u32::from(*y1) << 6)
+            | (u32::from(*x0) << 12)
+            | (u32::from(*y0) << 18)
+    }));
+    if fan_rect_words.len() as u64 * 4 + u64::from(GROUPS_STRIDE)
+        > u64::from(crate::device::GROUPS_BYTES)
+    {
+        eprintln!(
+            "libskamandros: the {} fan-out rectangles of grid {}x{} need {} bytes after the {GROUPS_STRIDE}-byte list, more than the {}-byte list region",
+            fan_rects.len(),
+            grid[0],
+            grid[1],
+            fan_rect_words.len() * 4,
+            crate::device::GROUPS_BYTES,
+        );
+        return Err(ttStatus::TT_ERROR_PROGRAM_AREA_SIZE);
+    }
     timing.add("grid plan", mark);
     if u64::from(GROUPS_STRIDE) > u64::from(crate::device::GROUPS_BYTES) {
         eprintln!(
@@ -1793,6 +1829,11 @@ fn run_begin(
         desc[DESC_SETUP_ADDR as usize] = setup.0;
         desc[DESC_SETUP_WORDS as usize] = setup.1;
         desc[DESC_BLOCKS as usize] = 1 + u32::from(!module.writer.is_empty());
+        desc[DESC_FAN_RECTS as usize] = if dispatchable && !fan_rects.is_empty() {
+            groups_at + GROUPS_STRIDE
+        } else {
+            0
+        };
         desc[DESC_SELF as usize] = endpoint_of(*tile);
         // Zero on the root: it reports to nobody, and a tile that reports
         // increments its parent's completion counter.
@@ -1878,6 +1919,10 @@ fn run_begin(
                 u64::from(groups_at + list_slot as u32 * GROUPS_STRIDE),
                 list,
             )?;
+            // The fan-out rectangles ride beside the worker list, after its
+            // `GROUPS_STRIDE`-byte slot. Only the root fans out, so only it
+            // holds them.
+            device.stage_words(u64::from(groups_at + GROUPS_STRIDE), &fan_rect_words)?;
         }
         timing.add("tile tables+list", mark);
 
@@ -1962,12 +2007,38 @@ fn run_begin(
             );
             return Err(ttStatus::TT_ERROR_PROGRAM_AREA_SIZE);
         }
+        if fan_rect_words.len() as u64 * 4 + u64::from(GROUPS_STRIDE)
+            > u64::from(crate::device::GROUPS_BYTES)
+        {
+            eprintln!(
+                "libskamandros: the {} fan-out rectangles of grid {}x{} need {} bytes after the {GROUPS_STRIDE}-byte list, more than the {}-byte list region",
+                fan_rects.len(),
+                grid[0],
+                grid[1],
+                fan_rect_words.len() * 4,
+                crate::device::GROUPS_BYTES,
+            );
+            return Err(ttStatus::TT_ERROR_PROGRAM_AREA_SIZE);
+        }
         device.select(dispatcher);
         let mark = timing.started();
         device.stage_words(u64::from(groups_at), &worker_list)?;
         device.stage_words(
             descriptor_at(DESC_WORKERS),
             &[groups_at, worker_list.len() as u32],
+        )?;
+        // The worker set changes with the grid even when the ring does not, so
+        // the fan-out rectangles are restaged beside the list: a 1x1 launch
+        // installs none, and the next grid's root would otherwise keep its
+        // empty list and fan out to nobody.
+        device.stage_words(u64::from(groups_at + GROUPS_STRIDE), &fan_rect_words)?;
+        device.stage_words(
+            descriptor_at(DESC_FAN_RECTS),
+            &[if fan_rects.is_empty() {
+                0
+            } else {
+                groups_at + GROUPS_STRIDE
+            }],
         )?;
         timing.add("root list", mark);
         timing.finish("grid prepare");

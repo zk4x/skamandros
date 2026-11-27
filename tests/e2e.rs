@@ -14371,11 +14371,13 @@ fn the_program_cache_cuts_host_bytes_to_arguments_and_generation() {
 
     // One argument block: the eight head words plus eighteen words per tensor
     // parameter (`Module::args_words`), two blocks (reader and writer), the
-    // slot's two-word tag, the generation word, the host's write pointer and
-    // the root's worker-list address/count pair. No barrier word: the host
-    // window orders those stores, so the launch has no host poll.
+    // slot's two-word tag, the generation word, the host's write pointer, the
+    // root's worker-list address/count pair, and the fan-out rectangles' count
+    // and address (the list changes with the grid, so a reused ring restages it
+    // beside the worker list). No barrier word: the host window orders those
+    // stores, so the launch has no host poll.
     let args_words = 8 + 2 * 18;
-    let bound = 2 * args_words * 4 + 8 + 4 + 4 + 8;
+    let bound = 2 * args_words * 4 + 8 + 4 + 4 + 8 + 8;
     let full = after_full - before_full;
     let cached = after_cached - after_full;
     let tiles = source
@@ -14391,13 +14393,13 @@ fn the_program_cache_cuts_host_bytes_to_arguments_and_generation() {
         cached_us / tiles as f64,
     );
     eprintln!(
-        "program cache bytes: full launch {full} (DRAM {}), cached launch {cached} (arguments {} + tag 8, generation 4, write pointer 4 and root list/count 8); bound {bound}",
+        "program cache bytes: full launch {full} (DRAM {}), cached launch {cached} (arguments {} + tag 8, generation 4, write pointer 4, root list/count 8 and fan-out rects 8); bound {bound}",
         after_dram - before_dram,
         2 * args_words * 4,
     );
     assert!(
         cached <= bound as u64,
-        "a cached launch wrote {cached} bytes, more than the {bound} an argument block, a tag, a generation, a write pointer and the root list/count need"
+        "a cached launch wrote {cached} bytes, more than the {bound} an argument block, a tag, a generation, a write pointer, the root list/count and the fan-out rectangles need"
     );
     assert!(
         full > 4 * cached,
@@ -16545,4 +16547,94 @@ fn one_page_publish_shape_runs_96_pages_of_32_rows() {
 #[test]
 fn one_page_publish_shape_runs_96_pages_at_row_offset_3() {
     tap_publish_run(96, 32, 3);
+}
+
+// ---------------------------------------------------------------------------
+// The launch floor, per site: the multicast fan-out
+// ---------------------------------------------------------------------------
+
+/// One page in, one page out, one page a site: the launch body whose wall is
+/// the dispatch path alone.
+///
+/// Each site copies its own input page to its own output page, so the body
+/// exercises the one thing the multicast fan-out must get right besides the
+/// generation: the worker's **own** packed NoC coordinate in its argument
+/// block, which the mover reads as the local end of the transfer. A worker that
+/// kept the dispatcher's word reads page 0, and the value gate below fails on
+/// every site but the root.
+const ONE_PAGE_A_SITE: &str = "\
+%nx = param i32 0
+%ny = param i32 0
+%in = param f32 393216
+%out = param f32 393216
+%b = buffer f32 32,32
+%x = grid.x
+%y = grid.y
+%row = mul %y %nx
+%t = add %row %x
+copy 32,32 %b [0] = %in [%t]
+copy 32,32 %out [%t] = %b [0]
+grid %nx,%ny
+";
+
+/// The empty-kernel floor at 1, 12, 24, 48 and 120 sites, hot, with the value
+/// of every site's page checked bit for bit.
+///
+/// The five site counts are the datum points the `Bcast` lane measured before
+/// the multicast fan-out (`NOTES.md` zyx2, `ff2c81cd`: 17.81, 23.19, 32.33,
+/// 47.71, 100.33 us), so this run's numbers are directly comparable: the
+/// fan-out used to write three unicast requests a worker, and it now sends
+/// three multicasts per worker rectangle. Each row is one warm launch, then 20
+/// timed launches on the same compiled module and buffers.
+///
+/// `TT_METAL_SIMULATOR=$PWD/vendor/libttsim_bh.so cargo test --release --test
+/// e2e the_launch_floor_at_each_site_count -- --exact --ignored --nocapture`
+/// `SKAM_CARD_WRAPPER=1 scripts/card_run.sh --timeout 70 -- cargo test --release
+/// --test e2e the_launch_floor_at_each_site_count -- --exact --ignored --nocapture`
+#[test]
+#[ignore = "card only: measures the dispatch floor at 1/12/24/48/120 sites"]
+fn the_launch_floor_at_each_site_count() {
+    const LAUNCHES: usize = 20;
+    const PAGE: usize = 1024;
+    const MAX_SITES: usize = 120;
+    let input: Vec<f32> = (0..MAX_SITES * PAGE)
+        .map(|i| {
+            let page = i / PAGE;
+            let within = i % PAGE;
+            // A distinct value a page: a worker holding another site's tile
+            // word copies another page, so the comparison names the wrong site.
+            page as f32 * 65536.0 + within as f32 * 0.25 - 7.0
+        })
+        .collect();
+    let bytes: Vec<u8> = input.iter().flat_map(|v| v.to_le_bytes()).collect();
+    let out_bytes = MAX_SITES * PAGE * 4;
+    for (nx, ny) in [(1usize, 1usize), (3, 4), (4, 6), (6, 8), (12, 10)] {
+        let sites = nx * ny;
+        let (back, elapsed) = run_kernel_launches(
+            ONE_PAGE_A_SITE,
+            &[nx as u64, ny as u64],
+            &[&bytes],
+            &[],
+            out_bytes,
+            LAUNCHES,
+        );
+        let got: Vec<f32> = back
+            .chunks_exact(4)
+            .map(|c| f32::from_le_bytes(c.try_into().unwrap()))
+            .collect();
+        for t in 0..sites {
+            for i in 0..PAGE {
+                assert_eq!(
+                    got[t * PAGE + i].to_bits(),
+                    input[t * PAGE + i].to_bits(),
+                    "grid {nx}x{ny}: site {t} datum {i} is not site {t}'s own page"
+                );
+            }
+        }
+        let us = elapsed.as_secs_f64() * 1.0e6 / LAUNCHES as f64;
+        eprintln!(
+            "launch floor: {sites:>3} sites ({nx}x{ny}): {us:.2} us a launch over {LAUNCHES} hot launches, {:.3} us a site",
+            us / sites as f64
+        );
+    }
 }

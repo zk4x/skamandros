@@ -1085,9 +1085,9 @@ fn executor_images() -> [(u32, u32); 5] {
 /// unicast; a larger one is one multicast, exactly the split tt-metal makes
 /// for a kernel group's core ranges (`ProgramBinaryCommandGenerator`,
 /// `tt_metal/impl/program/dispatch.cpp:1735-1785`).
-#[cfg(feature = "firmware")]
-fn worker_rectangles(workers: &[NocCoord]) -> Vec<[u8; 4]> {
-    use std::collections::BTreeMap;
+///
+/// Unconditional: both the image copy and the launch fan-out use it.
+pub(crate) fn worker_rectangles(workers: &[NocCoord]) -> Vec<[u8; 4]> {    use std::collections::BTreeMap;
     let mut rows: BTreeMap<u8, Vec<u8>> = BTreeMap::new();
     for w in workers {
         rows.entry(w.y()).or_default().push(w.x());

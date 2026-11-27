@@ -135,6 +135,12 @@ pub const DISPATCHER: u32 = 8;
 /// How many argument blocks the module has: the reader's, plus the writer's
 /// when it has one.
 pub const BLOCKS: u32 = 9;
+/// L1 address of the fan-out multicast rectangles (the workers as maximal
+/// rectangles, word-packed as tt-metal's `NOC_MULTICAST_COORD`). The list's
+/// first word is its rectangle count; the two live together so the descriptor
+/// spends one word, not two (`RING_SLOT` owns 16). Zero when the launch is not
+/// dispatchable.
+pub const FAN_RECTS: u32 = 15;
 /// L1 address of the pristine CB interface table this worker installs its live
 /// table from. The table cannot ride in the dump block: sixteen CBs fit there,
 /// and this firmware carries 128 (`riscv::cb::COUNT`; tt-metal's
@@ -542,6 +548,12 @@ pub fn replicate_images(mb: Mailbox) {
 /// whose launches are one slot or are staged by the host on every tile.
 pub fn ring_active(mb: Mailbox) -> bool {
     get(mb, RING_BASE) != 0
+}
+
+/// Whether this tile was started by another tile's fan-out rather than by the
+/// host: its descriptor names the dispatcher it reports to.
+pub fn is_worker(mb: Mailbox) -> bool {
+    get(mb, DISPATCHER) != 0
 }
 
 /// The L1 address of `slot`'s reader argument array.
@@ -955,6 +967,106 @@ pub fn run_setup(mb: Mailbox, generation: u32) {
 /// word that lets a worker read its arguments. `slot` is the ring slot the
 /// blocks belong to, which each worker's B needs to point its own roles at the
 /// same arrays; [`RING_NONE`] when the module has no ring.
+/// One fan-out message to every worker: one multicast per rectangle (a
+/// one-tile rectangle is a unicast, as tt-metal sends a single-core kernel
+/// group), then a wait for every acknowledgement. The rectangles are the
+/// host-staged maximal partition of the worker set, the same one the executor
+/// images use, so a grid whose dispatcher sits in its first row fans out as two
+/// multicasts instead of 119 unicast writes.
+fn fan_send(mb: Mailbox, src: u32, len: u32, fail: u32) {
+    let rects = get(mb, FAN_RECTS);
+    if rects == 0 {
+        fail_in(mb, fail);
+    }
+    // SAFETY: the list's count word, which the host staged with the rectangles.
+    let count = unsafe { l1_read32(u64::from(rects)) };
+    if count == 0 {
+        fail_in(mb, fail);
+    }
+    let me = crate::noc::me(Niu::Noc0);
+    let me_hi = u32::from(me.0) | (u32::from(me.1) << 6);
+    let mut target = wr_acks();
+    for r in 0..count {
+        // SAFETY: word `r` of the rectangle list the host staged, whose length
+        // is `count`, after the list's count word.
+        let rect = unsafe { l1_read32(u64::from(rects) + 4 * (u64::from(r) + 1)) };
+        let dests = rect_tiles(rect);
+        if dests == 0 {
+            fail_in(mb, fail);
+        }
+        if dests == 1 {
+            let x = ((rect >> 12) & 0x3F) as u8;
+            let y = ((rect >> 18) & 0x3F) as u8;
+            if noc::issue(
+                Niu::Noc0,
+                &Command::Write {
+                    from_local: src,
+                    to: Endpoint { x, y, addr: src },
+                    len,
+                },
+                me,
+                TXN_IMAGES,
+            )
+            .is_err()
+            {
+                fail_in(mb, fail);
+            }
+            target = target.wrapping_add(1);
+        } else {
+            mcast(src, src, len, rect, me_hi);
+            target = target.wrapping_add(dests);
+        }
+    }
+    // Every acknowledgement, not merely "accepted": the generation that
+    // follows is the release, so every byte must have landed. Wrap-safe: the
+    // hardware counter and the target are both 32-bit and advance together.
+    loop {
+        publish();
+        if wr_acks() == target {
+            break;
+        }
+    }
+}
+
+/// Every B patches this tile's packed NoC coordinate into its own argument
+/// block(s): the word the mover reads as its transaction's local end. The
+/// fan-out multicasts one args block to every worker, so the per-worker word is
+/// patched here, in the worker's own L1, before any role is released.
+pub fn patch_args_tile(mb: Mailbox) {
+    let blocks = get(mb, BLOCKS);
+    if blocks == 0 {
+        return;
+    }
+    // SAFETY: the arguments pointer the host staged in this tile's mailbox.
+    let args_at = unsafe { l1_read32(mb.args()) };
+    if args_at == 0 {
+        return;
+    }
+    let me = crate::noc::me(Niu::Noc0);
+    let word = u32::from(me.0) | (u32::from(me.1) << 6);
+    let tile_at = u64::from(args_at) + 4 * u64::from(ARGS_TILE_WORD);
+    // SAFETY: the reader's block, the host staged it (or the multicast wrote
+    // it) in this L1.
+    unsafe { l1_write32(tile_at, word) };
+    if blocks > 1 {
+        let writer_offset = get(mb, WRITER_OFFSET);
+        let writer_at = u64::from(args_at.wrapping_add(writer_offset))
+            + 4 * u64::from(ARGS_TILE_WORD);
+        // SAFETY: as above, the writer's block.
+        unsafe { l1_write32(writer_at, word) };
+    }
+    publish();
+}
+
+/// Fan this launch out to the workers: their argument blocks, then the ring
+/// tag, then the generation, each as multicasts over the worker rectangles.
+///
+/// Returns how many workers were started, which is what [`join_workers`] waits
+/// for. Each pass is acknowledged before the next, so a worker cannot read a
+/// half-written block: the generation is the word that lets it read its
+/// arguments. The per-worker tile word is not sent (one block goes to all); each
+/// worker patches its own in [`patch_args_tile`]. `slot` is the ring slot the
+/// blocks belong to; [`RING_NONE`] when the module has no ring.
 pub fn fan_out(mb: Mailbox, slot: u32) -> u32 {
     let count = get(mb, COUNT);
     if count == 0 {
@@ -966,7 +1078,6 @@ pub fn fan_out(mb: Mailbox, slot: u32) -> u32 {
         fail_in(mb, code::FANOUT_ARGS);
     }
     let writer_offset = get(mb, WRITER_OFFSET);
-    let me = endpoint(get(mb, SELF));
     // SAFETY: the arguments word of this tile's mailbox.
     let args_at = unsafe { l1_read32(mb.args()) };
     // This launch's counter starts empty: anything an earlier launch's workers
@@ -989,39 +1100,7 @@ pub fn fan_out(mb: Mailbox, slot: u32) -> u32 {
             } else {
                 args_at.wrapping_add(writer_offset)
             };
-            // The patched copy: the block's own tile word differs per worker.
-            for k in 0..args_words {
-                // SAFETY: the block the host staged at `args_at`, and the same
-                // number of words of the scratch region.
-                let value = unsafe { l1_read32(u64::from(block) + 4 * u64::from(k)) };
-                put(mb, SCRATCH_AT + k, value);
-            }
-            for i in 0..count {
-                // SAFETY: as above.
-                let worker = unsafe { l1_read32(list + 4 * u64::from(i)) };
-                if worker == get(mb, SELF) {
-                    continue;
-                }
-                let (x, y) = endpoint(worker);
-                put(mb, SCRATCH_AT + ARGS_TILE_WORD, u32::from(x) | (u32::from(y) << 6));
-                publish();
-                if !issue(
-                    &Command::Write {
-                        from_local: at(mb, SCRATCH_AT),
-                        to: Endpoint {
-                            x,
-                            y,
-                            addr: block,
-                        },
-                        len: 4 * args_words,
-                    },
-                    me,
-                ) {
-                    fail_in(mb, code::FANOUT_BLOCK);
-                }
-            }
-            // Before the scratch region is reused for the next block.
-            drain();
+            fan_send(mb, block, 4 * args_words, code::FANOUT_BLOCK);
         }
     }
     // The slot index and the module tag, before any generation: each worker's
@@ -1031,57 +1110,18 @@ pub fn fan_out(mb: Mailbox, slot: u32) -> u32 {
     if slot != RING_NONE && ring_active(mb) {
         put(mb, RING_SLOT, slot);
         publish();
-        for i in 0..count {
-            // SAFETY: as above.
-            let worker = unsafe { l1_read32(list + 4 * u64::from(i)) };
-            if worker == get(mb, SELF) {
-                continue;
-            }
-            let (x, y) = endpoint(worker);
-            if !issue(
-                &Command::Write {
-                    from_local: at(mb, RING_SLOT),
-                    to: Endpoint {
-                        x,
-                        y,
-                        addr: at(mb, RING_SLOT),
-                    },
-                    len: 16,
-                },
-                me,
-            ) {
-                fail_in(mb, code::FANOUT_TAG);
-            }
-        }
-        drain();
+        fan_send(mb, at(mb, RING_SLOT), 16, code::FANOUT_TAG);
     }
     // The generation each worker is to see is the one this launch put in this
     // tile's own mailbox, so the NoC reads it from there: an L1 copy's two
     // addresses must be congruent mod 16, and the mailbox word is both the
     // source and the target offset.
-    for i in 0..count {
-        // SAFETY: as above.
-        let worker = unsafe { l1_read32(list + 4 * u64::from(i)) };
-        if worker == get(mb, SELF) {
-            continue;
-        }
-        let (x, y) = endpoint(worker);
-        if !issue(
-            &Command::Write {
-                from_local: Mailbox::b().generation() as u32,
-                to: Endpoint {
-                    x,
-                    y,
-                    addr: Mailbox::b().generation() as u32,
-                },
-                len: 4,
-            },
-            me,
-        ) {
-            fail_in(mb, code::FANOUT_GENERATION);
-        }
-    }
-    drain();
+    fan_send(
+        mb,
+        Mailbox::b().generation() as u32,
+        4,
+        code::FANOUT_GENERATION,
+    );
     started
 }
 

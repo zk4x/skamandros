@@ -139,6 +139,15 @@ pub fn run_exec(mb: Mailbox, icache_mask: u32) -> ! {
                 unsafe { l1_write32(mb.generation(), generation) };
                 publish();
             }
+            // The fan-out multicasts one argument block to every worker, so
+            // the block's per-worker word -- this tile's packed NoC coordinate,
+            // which the mover reads as its transaction's local end -- is the
+            // dispatcher's until each worker patches its own here, before any
+            // role reads the block (`firmware/src/dispatch.rs`,
+            // `patch_args_tile`).
+            if crate::dispatch::is_worker(mb) {
+                crate::dispatch::patch_args_tile(mb);
+            }
             let enables = unsafe { l1_read32(mb.enables()) };
             let program = unsafe { l1_read32(mb.program_addr()) } as u64;
             let words = unsafe { l1_read32(mb.program_len()) };

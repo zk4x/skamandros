@@ -6701,3 +6701,64 @@ between every pair, outside the timed window).
 two 20-launch gates, and the read-rate gates (192 pages, the >1 MiB three-chunk
 test). So the chunking's throughput cost is **not yet measured**, and the
 "clear RESIDENT_HI/LO after a download" fallback was never reached.
+
+## The fan-out is three multicasts a worker rectangle, and each worker patches its own tile word (2026-11-27, this lane)
+
+**What changed.** `firmware/src/dispatch.rs::fan_out` no longer issues three
+unicast NoC writes **a worker** (args blocks, ring tag, generation). It sends
+one multicast **a worker rectangle** per pass — the same maximal-rectangle
+partition `src/device.rs::worker_rectangles` already builds for the executor
+images (`replicate_images`) — and waits on the NIU's
+`WR_ACK_RECEIVED` count for every recipient before the next pass. A one-tile
+rectangle is a unicast, as tt-metal sends a single-core kernel group
+(`program/dispatch.cpp:1735-1785`). The multicast form is the existing
+`dispatch.rs::mcast` (tt-metal's `ncrisc_noc_fast_write` with `mcast`,
+`noc_nonblocking_api.h:635-636`; `NOC_MULTICAST_COORD`,
+`noc/noc_parameters.h:348-350`).
+
+**The per-worker word is why it could not be one block before.** The argument
+block's word 3 is the tile's packed NoC coordinate (`x | y << 6`), which the
+mover reads as the local end of its transaction; a multicast delivers the
+dispatcher's word to every worker. The workers now patch their own: each B, on
+its first pass through a generation, calls `patch_args_tile` (both blocks, the
+reader's and the writer's) from `noc::me(Niu::Noc0)` — the NIU's own
+`NOC_ID_LOGICAL`, not `grid.x/grid.y` (that reads the host-written logical
+`core_info`, which is the wrong field). The patch lands after the fan-out's
+acknowledgement and before any role runs, because the generation is the release.
+The dispatcher's own block is host-staged and is not sent to itself.
+
+**The descriptor collision this exposed, and the fix.** The fan-out list needs a
+count and an address, and `src/runtime.rs`'s descriptor has exactly **one** free
+word: `RING_SLOT` owns 16, the scratch and the completion word own 24..252, the
+ring pointers own 253..255. A first cut put the count at 16 and overwrote
+`RING_SLOT`, so the args pass read the host's slot count as its rectangle count
+and the tag pass then read 0 (`panic code 0x1f`, tile `1,2`, before any program
+ran). The list now carries its own count word and the descriptor spends one word,
+15, on the list's address. A reused ring also restages the list beside the worker
+list every launch: a 1x1 launch installs none, and the next grid's root would
+otherwise fan out to nobody (`panic code 0x1e` on the 2x2 launch). The cached
+launch's host-byte bound moved **376 -> 384** bytes for the two extra words
+(`tests/e2e.rs::the_program_cache_cuts_host_bytes_to_arguments_and_generation`).
+
+**Gates (host + newest simulator, green).** lib **217 passed / 0 failed / 3
+ignored**; e2e **122 passed / 0 failed / 45 ignored** on
+`vendor/libttsim_bh.so`. `pull_vs_push` (push/pull bit-for-bit at 2 sites)
+green. New card gate `tests/e2e.rs::the_launch_floor_at_each_site_count` at
+grids 1x1, 3x4, 4x6, 6x8, 12x10, each site copying **its own** page (a worker
+keeping the dispatcher's word reads page 0 and fails the bit compare on every
+other site), 1 warm + 20 hot launches a grid. Sim: all five site counts pass
+the value gate.
+
+**Card: not taken.** The first card attempt ran the test *through* `cargo test`
+inside `scripts/card_run.sh`, and cargo spent 50.71 s rebuilding the test binary
+inside the 70 s wrapper, so the wrapper killed the process before the first grid
+printed. Marker verbatim (`/tmp/opencode/card.wedged`):
+`wait wrapper (timeout 70s)` / `test cargo test --release --test e2e
+the_launch_floor_at_each_site_count -- --exact --ignored --nocapture`; log tail
+`running 1 test` and nothing after. **No stall was observed and no launch was
+reported**, but the script's rule marked the board wedged: card use stopped, no
+reset, no clear, no retry. The lesson for the next card batch (the form the other
+lanes' result lines already show) is to run the built **test binary** directly,
+never `cargo test`, so compilation cannot eat the run's budget. The per-site
+curve and the re-derived `floor(sites)` are therefore **not yet measured by this
+lane**; zyx2's floor table stays provisional exactly as it was.
