@@ -8388,10 +8388,11 @@ fn copy_to(
     let index = *param.get(&argument).ok_or(ttStatus::TT_ERROR_COPY_ENDS)?;
     // The index is in access units, so one step is the unit's bytes: the
     // request's length (`bytes`). [`interleaved_address`] derives the parameter
-    // page and the byte inside it from the index. A bf8 unit is a whole tile
-    // with its exponent block; every other dtype's unit is `datums * bytes`
-    // even when the unit is a row run, which has no `RegShape` of its own.
-    let bytes = if dtype == crate::ir::DType::Bf8 {
+    // page and the byte inside it from the index. A packed unit is a whole tile
+    // with its exponent block (bf8) or forced exponent (bf4); every other
+    // dtype's unit is `datums * bytes` even when the unit is a row run, which
+    // has no `RegShape` of its own.
+    let bytes = if dtype.is_packed() {
         crate::ir::unit_of(access, dtype)?.2
     } else {
         (access[0] * access[1])
@@ -11571,10 +11572,10 @@ fn cast_lanes(from: DType, to: DType, a: LReg, d: LReg, t: LReg) -> Result<Vec<M
             );
             return Err(ttStatus::TT_ERROR_DATAPATH_DTYPE);
         }
-        (DType::Bf8, _) | (_, DType::Bf8) => {
+        (DType::Bf8, _) | (_, DType::Bf8) | (DType::Bf4, _) | (_, DType::Bf4) => {
             let _ = (a, d, t);
             eprintln!(
-                "libskamandros: {}: cast {from:?} -> {to:?}: bf8 is an L1 page the unpacker expands, not a lane datum",
+                "libskamandros: {}: cast {from:?} -> {to:?}: a packed page is expanded by the unpacker, not a lane datum",
                 ttStatus::TT_ERROR_DATAPATH_DTYPE
             );
             return Err(ttStatus::TT_ERROR_DATAPATH_DTYPE);

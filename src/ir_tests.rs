@@ -197,6 +197,48 @@ copy 32,32 %o [0] = %b [0]
     assert_eq!(DType::Bf8.name(), "bf8");
 }
 
+/// `bf4` is the recorded Bf4 contract's IR spelling (`bfp4` accepted as the
+/// deprecated one): a 512-byte page of sign-magnitude nibbles with no exponent
+/// section, so `tile_bytes` is the page, not `1024 * bytes()`. Before the page
+/// size existed a `bf4` parameter would have been staged as 1024 bytes and read
+/// as a bf8 page.
+#[test]
+fn bf4_is_canonical_bfp4_the_deprecated_spelling_and_the_page_is_512_bytes() {
+    const PROGRAM: &str = "\
+grid 1,1
+%p = param bf4 512
+%o = param bf4 512
+%b = buffer bf4 32,32
+copy 32,32 %b [0] = %p [0]
+copy 32,32 %o [0] = %b [0]
+";
+    let canonical = Kernel::parse(PROGRAM).expect("param bf4 parses");
+    let deprecated =
+        Kernel::parse(&PROGRAM.replace("bf4", "bfp4")).expect("param bfp4 is still accepted");
+    for k in [&canonical, &deprecated] {
+        let of = |name: &str| {
+            *k.names
+                .iter()
+                .find(|(_, n)| n.as_str() == name)
+                .map(|(id, _)| id)
+                .expect("the program names it")
+        };
+        assert_eq!(k.dtype(of("p")), DType::Bf4);
+        assert_eq!(k.dtype(of("b")), DType::Bf4);
+        assert_eq!(
+            compile::parameter_kinds(k),
+            vec![
+                ParamKind::Tensor { page: 512 },
+                ParamKind::Tensor { page: 512 }
+            ]
+        );
+    }
+    assert_eq!(DType::Bf4.bytes(), 1);
+    assert_eq!(DType::Bf4.tile_bytes(), 512);
+    assert_eq!(DType::Bf4.name(), "bf4");
+    assert!(DType::Bf4.is_packed() && DType::Bf8.is_packed());
+}
+
 #[test]
 fn a_bf16_constant_is_the_high_half_of_its_literal() {
     // zyx's `bf16::from_f32`: `(x.to_bits() >> 16) as u16`. The datum is the

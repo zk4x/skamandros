@@ -98,6 +98,14 @@ pub enum DType {
     /// `Src` register, so like `tf32` it is never a lane value, and only a
     /// whole tile has the exponent block its layout needs.
     Bf8,
+    /// A 4-bit `Src` operand: the recorded `Bf4` contract
+    /// (`examples/qwen3.8-27b-tenstorrent/tests/bf4_repack_analysis.md` §6.6) —
+    /// a 512-byte page of sign-magnitude nibbles, no exponent section
+    /// (descriptor bit 5, `NoBFPExpSection`), the unpacker's forced shared
+    /// exponent 129, and the Q4_0 f32 scale page as the only per-block scale.
+    /// Like `Bf8` it is an L1 page layout the Matrix Unit's unpacker expands:
+    /// there is no `Dst` form and no SFPU conversion into or out of it.
+    Bf4,
     /// A 32-bit `Src` operand: the page holds `f32` bits and the unpacker
     /// truncates them to ten mantissa bits as it writes the `Src` register
     /// (`Tf32`, tt-metal's `DataFormat::Tf32`). It has no `Dst` mode and no L1
@@ -117,7 +125,9 @@ impl DType {
             // datum: a 32x32 tile is 1024 bytes of mantissas plus 64 bytes of
             // exponents (`Bfp8_b`, `tt_metal/impl/data_format/tile.cpp`'s
             // `tile_hw + aligned_exp_size`).
-            DType::Bf8 => 1,
+            // One mantissa byte (bf8) or half of one (bf4): neither is a
+            // datum width. `tile_bytes` is the page authority.
+            DType::Bf8 | DType::Bf4 => 1,
         }
     }
 
@@ -131,12 +141,26 @@ impl DType {
     pub const fn tile_bytes(self) -> u32 {
         match self {
             DType::Bf8 => 1024 + 64,
+            // 512 datum bytes and **no** exponent section: the forced shared
+            // exponent (129) replaces it (`bf4_repack_analysis.md` §6.6, the
+            // 576-byte `tile_hw/2 + 64` file page is the rich form the card
+            // does not use here).
+            DType::Bf4 => 512,
             _ => 1024 * self.bytes(),
         }
     }
 
+    /// A packed `Src`-only page: the exponent (bf8) or forced exponent (bf4)
+    /// lives in the page layout, not in a lane, so only the unpacker reads it.
+    pub const fn is_packed(self) -> bool {
+        matches!(self, DType::Bf8 | DType::Bf4)
+    }
+
     pub const fn is_float(self) -> bool {
-        matches!(self, DType::F32 | DType::Tf32 | DType::Bf16 | DType::Bf8)
+        matches!(
+            self,
+            DType::F32 | DType::Tf32 | DType::Bf16 | DType::Bf8 | DType::Bf4
+        )
     }
 
     pub fn name(self) -> &'static str {
@@ -144,6 +168,7 @@ impl DType {
             DType::F32 => "f32",
             DType::Bf16 => "bf16",
             DType::Bf8 => "bf8",
+            DType::Bf4 => "bf4",
             DType::Tf32 => "tf32",
             DType::I32 => "i32",
             DType::Bool => "bool",
@@ -1250,9 +1275,14 @@ pub fn unit_of(shape: [Dim; 2], dtype: DType) -> Result<(RegShape, u32, u32), tt
     // separate shared-exponent block. Only a page's worth of whole tiles has
     // that layout, so a row, column or scalar of `bf8` is refused here.
     let bytes = match (dtype, reg) {
-        (DType::Bf8, RegShape::Tile | RegShape::Block { .. }) => units * dtype.tile_bytes(),
-        (DType::Bf8, _) => {
-            eprintln!("libskamandros: buffer unit shape {a},{b} of bf8 is not a tile page");
+        (d, RegShape::Tile | RegShape::Block { .. }) if d.is_packed() => {
+            units * dtype.tile_bytes()
+        }
+        (d, _) if d.is_packed() => {
+            eprintln!(
+                "libskamandros: buffer unit shape {a},{b} of {} is not a tile page",
+                dtype.name()
+            );
             return Err(ttStatus::TT_ERROR_BUFFER_SHAPE);
         }
         _ => a * b * dtype.bytes(),
@@ -1265,11 +1295,11 @@ pub fn unit_of(shape: [Dim; 2], dtype: DType) -> Result<(RegShape, u32, u32), tt
 /// A `bf8` page is a whole 32x32 tile: `unit_of` has already refused every
 /// other shape, so the page's own exponent block is the only layout.
 pub fn page_bytes(dtype: DType, page: [Dim; 2]) -> u32 {
-    if dtype == DType::Bf8 {
+    if dtype.is_packed() {
         debug_assert_eq!(
             page,
             [32, 32],
-            "a bf8 page is one 32x32 tile; the verifier refuses any other shape"
+            "a packed page is one 32x32 tile; the verifier refuses any other shape"
         );
         dtype.tile_bytes()
     } else {
@@ -1695,8 +1725,11 @@ impl Kernel {
                     // A bf8 page is a whole tile with its own exponent block:
                     // a row of it is not a slice of the page, so only a tile
                     // moves.
-                    if self.dtype(buffer) == DType::Bf8 && unit != RegShape::Tile {
-                        eprintln!("libskamandros: copy {id} bf8 unit {unit:?} is not a tile");
+                    if self.dtype(buffer).is_packed() && unit != RegShape::Tile {
+                        eprintln!(
+                            "libskamandros: copy {id} {} unit {unit:?} is not a tile",
+                            self.dtype(buffer).name()
+                        );
                         return Err(ttStatus::TT_ERROR_COPY_UNIT);
                     }
                     let lanes = self.expect_offset(param_offset, at)?;
@@ -1746,13 +1779,14 @@ impl Kernel {
                     // A bf8 page is read by the Matrix Unit's unpacker only:
                     // it has no `Dst` form, so a load that seeds an
                     // accumulator or lands in `Dst` is refused.
-                    if b.dtype == DType::Bf8 {
+                    if b.dtype.is_packed() {
                         let unit = access_shape(shape)?;
                         if into.is_some()
                             || !matches!(unit, RegShape::Tile | RegShape::Block { .. })
                         {
                             eprintln!(
-                                "libskamandros: load {id} of bf8 {buffer} unit {unit:?} is not a whole-tile Src load"
+                                "libskamandros: load {id} of {} {buffer} unit {unit:?} is not a whole-tile Src load",
+                                b.dtype.name()
                             );
                             return Err(ttStatus::TT_ERROR_DATAPATH_DTYPE);
                         }
@@ -1826,8 +1860,11 @@ impl Kernel {
                     // The packer writes `f32`/`bf16`/`i32`; a bf8 page's
                     // exponent block is the host's to build, so a store of one
                     // (or into one) is never a datapath write.
-                    if v.dtype == DType::Bf8 || b.dtype == DType::Bf8 {
-                        eprintln!("libskamandros: store {id} writes bf8 {src} -> {buffer}");
+                    if v.dtype.is_packed() || b.dtype.is_packed() {
+                        eprintln!(
+                            "libskamandros: store {id} writes {} {src} -> {buffer}",
+                            v.dtype.name()
+                        );
                         return Err(ttStatus::TT_ERROR_DATAPATH_DTYPE);
                     }
                     let unit = access_shape(shape)?;
@@ -1974,14 +2011,14 @@ impl Kernel {
                     }
                     // bf8 is an L1 page layout the unpacker expands; there is
                     // no SFPU conversion into or out of it.
-                    if s.dtype == DType::Bf8 || dtype == DType::Bf8 {
+                    if s.dtype.is_packed() || dtype.is_packed() {
                         eprintln!("libskamandros: cast {id} {:?} -> {dtype:?}", s.dtype);
                         return Err(ttStatus::TT_ERROR_DATAPATH_DTYPE);
                     }
                 }
                 Op::Bitcast { src, dtype } => {
-                    if self.info(src).dtype == DType::Bf8 || dtype == DType::Bf8 {
-                        eprintln!("libskamandros: bitcast {id} of bf8");
+                    if self.info(src).dtype.is_packed() || dtype.is_packed() {
+                        eprintln!("libskamandros: bitcast {id} of a packed page");
                         return Err(ttStatus::TT_ERROR_DATAPATH_DTYPE);
                     }
                     if self.dtype(src).bytes() != dtype.bytes() {
@@ -1999,8 +2036,11 @@ impl Kernel {
                         eprintln!("libskamandros: transpose {id} operand {src} is tf32");
                         return Err(ttStatus::TT_ERROR_DATAPATH_DTYPE);
                     }
-                    if s.dtype == DType::Bf8 {
-                        eprintln!("libskamandros: transpose {id} operand {src} is bf8");
+                    if s.dtype.is_packed() {
+                        eprintln!(
+                            "libskamandros: transpose {id} operand {src} is {}",
+                            s.dtype.name()
+                        );
                         return Err(ttStatus::TT_ERROR_DATAPATH_DTYPE);
                     }
                 }
@@ -2013,8 +2053,11 @@ impl Kernel {
                         eprintln!("libskamandros: unary at op {id} operand {a} is tf32");
                         return Err(ttStatus::TT_ERROR_DATAPATH_DTYPE);
                     }
-                    if self.info(a).dtype == DType::Bf8 {
-                        eprintln!("libskamandros: unary at op {id} operand {a} is bf8");
+                    if self.info(a).dtype.is_packed() {
+                        eprintln!(
+                            "libskamandros: unary at op {id} operand {a} is {}",
+                            self.info(a).dtype.name()
+                        );
                         return Err(ttStatus::TT_ERROR_DATAPATH_DTYPE);
                     }
                 }
@@ -2098,8 +2141,11 @@ impl Kernel {
                         eprintln!("libskamandros: binary {op:?} at {id} reads tf32 {a}/{b}");
                         return Err(ttStatus::TT_ERROR_DATAPATH_DTYPE);
                     }
-                    if ia.dtype == DType::Bf8 {
-                        eprintln!("libskamandros: binary {op:?} at {id} reads bf8 {a}/{b}");
+                    if ia.dtype.is_packed() {
+                        eprintln!(
+                            "libskamandros: binary {op:?} at {id} reads {} {a}/{b}",
+                            ia.dtype.name()
+                        );
                         return Err(ttStatus::TT_ERROR_DATAPATH_DTYPE);
                     }
                 }
@@ -2128,8 +2174,11 @@ impl Kernel {
                         eprintln!("libskamandros: sel at op {id} arms are tf32");
                         return Err(ttStatus::TT_ERROR_DATAPATH_DTYPE);
                     }
-                    if self.dtype(if_true) == DType::Bf8 {
-                        eprintln!("libskamandros: sel at op {id} arms are bf8");
+                    if self.dtype(if_true).is_packed() {
+                        eprintln!(
+                            "libskamandros: sel at op {id} arms are {}",
+                            self.dtype(if_true).name()
+                        );
                         return Err(ttStatus::TT_ERROR_DATAPATH_DTYPE);
                     }
                 }
@@ -2170,8 +2219,8 @@ impl Kernel {
                     let da = self.info(a).dtype;
                     let db = self.info(b).dtype;
                     let dacc = self.info(acc).dtype;
-                    if !matches!(da, DType::Tf32 | DType::Bf16 | DType::Bf8)
-                        || !matches!(db, DType::Tf32 | DType::Bf16 | DType::Bf8)
+                    if !matches!(da, DType::Tf32 | DType::Bf16 | DType::Bf8 | DType::Bf4)
+                        || !matches!(db, DType::Tf32 | DType::Bf16 | DType::Bf8 | DType::Bf4)
                         || !matches!(dacc, DType::F32 | DType::Bf16)
                         || ((da == DType::Tf32 || db == DType::Tf32) && dacc == DType::Bf16)
                     {
@@ -3491,8 +3540,8 @@ fn literal(dtype: DType, bits: u32) -> Result<String, ttStatus> {
                 Ok(format!("{v}"))
             }
         }
-        DType::Bf8 => Err(crate::status::internal_bug(
-            "a bf8 constant reached the printer",
+        DType::Bf8 | DType::Bf4 => Err(crate::status::internal_bug(
+            "a packed-page constant reached the printer",
         )),
         DType::Bool => Err(crate::status::internal_bug(
             "a bool constant reached the printer",
@@ -3734,8 +3783,10 @@ impl<'a> Tokens<'a> {
             Some("f32") => Ok(DType::F32),
             Some("bf16") => Ok(DType::Bf16),
             Some("bf8") => Ok(DType::Bf8),
+            Some("bf4") => Ok(DType::Bf4),
             // Deprecated spelling: the same variant, not a second dtype.
             Some("bfp8") => Ok(DType::Bf8),
+            Some("bfp4") => Ok(DType::Bf4),
             Some("tf32") => Ok(DType::Tf32),
             Some("i32") => Ok(DType::I32),
             Some("bool") => Ok(DType::Bool),
@@ -3771,9 +3822,10 @@ impl<'a> Tokens<'a> {
                 .parse::<f32>()
                 .map(|v| (v.to_bits() >> 16) & 0xffff)
                 .map_err(|_| ttStatus::TT_ERROR_PARSE),
-            DType::Bf8 => {
+            DType::Bf8 | DType::Bf4 => {
                 eprintln!(
-                    "libskamandros: a bf8 constant has no scalar form; its exponent is shared by a page"
+                    "libskamandros: a {} constant has no scalar form; its scale is shared by a page",
+                    dtype.name()
                 );
                 Err(ttStatus::TT_ERROR_DATAPATH_DTYPE)
             }

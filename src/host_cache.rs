@@ -162,6 +162,7 @@ impl Enc {
             DType::Tf32 => 3,
             DType::I32 => 4,
             DType::Bool => 5,
+            DType::Bf4 => 6,
         });
     }
     fn grid_term(&mut self, g: &GridTerm) {
@@ -327,6 +328,7 @@ impl<'a> Dec<'a> {
             3 => Some(DType::Tf32),
             4 => Some(DType::I32),
             5 => Some(DType::Bool),
+            6 => Some(DType::Bf4),
             _ => None,
         }
     }

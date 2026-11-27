@@ -1536,7 +1536,9 @@ fn lane_format(dtype: DType) -> u32 {
         DType::F32 | DType::Tf32 => tt_isa::arch::blackhole::sfpu::mod0_fmt::FP32,
         DType::I32 | DType::Bool => tt_isa::arch::blackhole::sfpu::mod0_fmt::INT32,
         DType::Bf16 => tt_isa::arch::blackhole::sfpu::mod0_fmt::BF16,
-        DType::Bf8 => todo!("a bf8 datum has no lane format: only the unpacker expands it"),
+        DType::Bf8 | DType::Bf4 => {
+            todo!("a packed datum has no lane format: only the unpacker expands it")
+        }
     }
 }
 
@@ -1546,6 +1548,7 @@ fn l1_format(dtype: DType) -> u32 {
     match dtype {
         DType::Bf16 => DATA_FORMAT_BF16,
         DType::Bf8 => DATA_FORMAT_BFP8_B,
+        DType::Bf4 => DATA_FORMAT_BFP4_B,
         _ => DATA_FORMAT_FP32,
     }
 }
@@ -1612,6 +1615,11 @@ const DATA_FORMAT_BF16: u32 = 5;
 /// OutDataFormat). The actual register content is TF32 (when
 /// fp32_dest_acc_en, SrcA/SrcB) or BF16 (otherwise)").
 const DATA_FORMAT_BFP8_B: u32 = 6;
+/// `DataFormat::Bfp4_b`: 4-bit sign-magnitude nibbles, no exponent section
+/// (`bf4_repack_analysis.md` §6.6; tt-metal's `tile.cpp:141` sizes the rich
+/// page `tile_hw/2 + 64`, the card form here is the 512-byte block with the
+/// forced shared exponent 129 and descriptor bit 5 `NoBFPExpSection`).
+const DATA_FORMAT_BFP4_B: u32 = 7;
 const DATA_FORMAT_INT32: u32 = 8;
 
 /// The unpacker's tile descriptor, tt-metal's `unpack_tile_descriptor_t`
@@ -1649,10 +1657,11 @@ fn unpack_config(
     ch1_z_stride: u32,
     tail: bool,
 ) -> Result<(), ttStatus> {
-    if dtype == DType::Bf8 {
+    if dtype.is_packed() {
         let status = ttStatus::TT_ERROR_DATAPATH_DTYPE;
         eprintln!(
-            "libskamandros: {status}: a bf8 page has no unpack-to-Dst arm; it is a Src operand the Matrix Unit reads"
+            "libskamandros: {status}: a {} page has no unpack-to-Dst arm; it is a Src operand the Matrix Unit reads",
+            dtype.name()
         );
         return Err(status);
     }
@@ -1739,6 +1748,7 @@ fn src_unpack_config(
         // expands it to `BF16`/`TF32` in `Src` itself, which is why no SFPU
         // step is needed between the unpack and the Matrix Unit.
         DType::Bf8 => DATA_FORMAT_BFP8_B,
+        DType::Bf4 => DATA_FORMAT_BFP4_B,
         _ => {
             let _ = dtype;
             let status = ttStatus::TT_ERROR_DATAPATH_DTYPE;
@@ -1750,7 +1760,15 @@ fn src_unpack_config(
     };
     let haloize = u32::from(haloize);
     let add_dest_cntr = u32::from(add_dest_cntr);
-    let descriptor = tile_descriptor(l1_format(dtype), 16, 16, 4);
+    // A bf4 page carries no exponent section: bit 5 (`NoBFPExpSection`) and
+    // the forced shared exponent 129 replace it (`bf4_repack_analysis.md`
+    // §6.6; `UNPACR_Regular.md:133,675` — with `Force_shared_exp` set the
+    // exponent stream is not walked at all, so the 512-byte block is the whole
+    // page). The exponent is the power-of-two scale the nibbles recover to.
+    let mut descriptor = tile_descriptor(l1_format(dtype), 16, 16, 4);
+    if dtype == DType::Bf4 {
+        descriptor[0] |= 1 << 5;
+    }
     let span = match unit {
         0 => {
             config_set(words, thcon::THCON_SEC0_REG7_Offset_address, 0)?;
@@ -1759,6 +1777,10 @@ fn src_unpack_config(
             config_set(words, thcon::THCON_SEC0_REG2_Unpack_if_sel_cntx0, 0)?;
             config_set(words, thcon::THCON_SEC0_REG2_Disable_zero_compress_cntx0, 1)?;
             config_set(words, thcon::THCON_SEC0_REG2_Haloize_mode, haloize)?;
+            if dtype == DType::Bf4 {
+                config_set(words, thcon::THCON_SEC0_REG2_Force_shared_exp, 1)?;
+                config_set(words, unpack0::UNP0_FORCED_SHARED_EXP_shared_exp, 129)?;
+            }
             config_set(words, thcon::THCON_SEC0_REG5_Dest_cntx0_address, 64)?;
             config_set(
                 words,
@@ -1780,6 +1802,10 @@ fn src_unpack_config(
             config_set(words, thcon::THCON_SEC1_REG2_Out_data_format, out)?;
             config_set(words, thcon::THCON_SEC1_REG2_Disable_zero_compress_cntx0, 1)?;
             config_set(words, thcon::THCON_SEC1_REG2_Haloize_mode, haloize)?;
+            if dtype == DType::Bf4 {
+                config_set(words, thcon::THCON_SEC1_REG2_Force_shared_exp, 1)?;
+                config_set(words, unpack1::UNP1_FORCED_SHARED_EXP_shared_exp, 129)?;
+            }
             if add_dest_cntr != 0 {
                 config_set(
                     words,
@@ -2773,9 +2799,12 @@ fn pack_config(
     dst_is_16_bit: bool,
     mask: PackMask,
 ) -> Result<(), ttStatus> {
-    if dtype == DType::Bf8 {
+    if dtype.is_packed() {
         let status = ttStatus::TT_ERROR_DATAPATH_DTYPE;
-        eprintln!("libskamandros: {status}: the packer writes no bf8 page");
+        eprintln!(
+            "libskamandros: {status}: the packer writes no {} page",
+            dtype.name()
+        );
         return Err(status);
     }
     // `Out_data_format` is the L1 datum's own format; `In_data_format` is the
@@ -4760,6 +4789,41 @@ pub fn quasar_programs(m: &MachineKernel) -> Result<crate::module::QuasarProgram
 mod tests {
     use super::*;
     use crate::mir::LReg;
+
+    /// A `bf4` `Src` unpack carries its whole scale in the config: the forced
+    /// shared exponent 129 with `REG2_Force_shared_exp` set, and descriptor
+    /// bit 5 (`NoBFPExpSection`) on, because the 512-byte page has no exponent
+    /// block (`bf4_repack_analysis.md` §6.6). A missing `Force_shared_exp`
+    /// would make the unpacker walk an exponent stream that is not there, and
+    /// a missing bit 5 is the same page read as if it had one.
+    #[test]
+    fn a_bf4_src_unpack_forces_the_shared_exponent_and_has_no_exp_section() {
+        let mut words = ConfigWords::new();
+        src_unpack_config(&mut words, 0, DType::Bf4, false, false, 0, true)
+            .expect("a bf4 Src config");
+        let at = |addr: u16| {
+            words
+                .words()
+                .iter()
+                .find(|(a, _)| *a == addr)
+                .map(|(_, v)| *v)
+        };
+        let force = at(thcon::THCON_SEC0_REG2_Force_shared_exp.addr32())
+            .expect("the forced-exponent enable is written");
+        assert_ne!(
+            force & 0x100,
+            0,
+            "REG2_Force_shared_exp is not set: the unpacker would read an exponent stream"
+        );
+        let exp = at(unpack0::UNP0_FORCED_SHARED_EXP_shared_exp.addr32())
+            .expect("the forced shared exponent is written");
+        assert_eq!(exp & 0xff, 129, "the recorded forced exponent is 129");
+        let desc = at(thcon::THCON_SEC0_REG0_TileDescriptor.addr32())
+            .expect("the tile descriptor's first word is written");
+        assert_eq!(desc & 0xf, DATA_FORMAT_BFP4_B, "the descriptor names Bfp4_b");
+        assert_ne!(desc & (1 << 5), 0, "NoBFPExpSection (bit 5) is not set");
+        assert_ne!(desc & (1 << 4), 0, "IsUncompressed (bit 4) is not set");
+    }
 
     /// A math stream with one `Repeat` row body (load, lane move, store) run
     /// 32 times, and its unrolled equivalent with baked trip rows.

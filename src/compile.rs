@@ -947,6 +947,43 @@ copy 32,32 %out [0] = %bo [0]
         }
     }
 
+    /// The same path for `Bf4`: a 512-byte nibble page with no exponent
+    /// section is a `Src` operand too, and its least-surprising failure would
+    /// be a `Dst` unpack (the encoder refuses one) or a page sized as
+    /// `1024 * bytes()` (512 here, not 1024). `programs/bf4_gemm.ir` is the
+    /// `bfp8` body with the weight page's dtype changed, which is what the
+    /// example's `bfp4::gemm_fused_program` will be.
+    #[test]
+    fn a_bf4_gemm_page_is_a_src_operand_and_never_a_dst_unpack() {
+        const TEXT: &str = include_str!("../programs/bf4_gemm.ir");
+        let k = Kernel::parse(TEXT).expect("the program parses");
+        compile_uncached(&k).expect("the program compiles for Blackhole");
+        let m = lowered(TEXT);
+        let (mut src_unpacks, mut dst_unpacks, mut mvmuls) = (0, 0, 0);
+        for (_, op) in &m.ops {
+            match op {
+                crate::mir::MirOp::UnpackConfig {
+                    to_src,
+                    dtype: crate::ir::DType::Bf4,
+                    ..
+                } => {
+                    if *to_src {
+                        src_unpacks += 1;
+                    } else {
+                        dst_unpacks += 1;
+                    }
+                }
+                crate::mir::MirOp::Mvmul { .. } => mvmuls += 1,
+                _ => {}
+            }
+        }
+        assert!(src_unpacks > 0, "the bf4 page is never unpacked into `Src`");
+        assert_eq!(dst_unpacks, 0, "the bf4 page is unpacked into `Dst`, which the encoder refuses");
+        assert!(mvmuls > 0, "no `MVMUL` reads the bf4 `Src` operand");
+        let page = crate::ir::DType::Bf4.tile_bytes();
+        assert_eq!(page, 512, "a bf4 page is the 512-byte block, no exp section");
+    }
+
     /// The machine program after the virtual passes and the lowering, without
     /// the machine passes (the barrier structure is already final).
     fn lowered(text: &str) -> crate::mir::MachineKernel {

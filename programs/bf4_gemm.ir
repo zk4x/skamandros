@@ -1,0 +1,47 @@
+grid 1,1
+%pa = param bf16 1024
+%pw = param bf4 1024
+%pc = param f32 1024
+%pdum = param_mut bf16 1024
+%ba = buffer bf16 32,32
+%bw = buffer bf4 32,32
+%bo = buffer f32 32,32
+%bd = buffer bf16 32,32
+%acc = acc f32 32,32
+%zero = const f32 0
+%nkb = const i32 1
+%nx = const i32 1
+%sites = const i32 1
+%one = const i32 1
+%izero = const i32 0
+%gx = grid.x
+%gy = grid.y
+%srow = mul %gy %nx
+%site = add %srow %gx
+%nitems = const i32 1
+%base = div %nitems %sites
+%rem = mod %nitems %sites
+%lt = cmplt %site %rem
+%binc = sel %lt %one %izero
+%per = add %base %binc
+%bst0 = mul %base %site
+%bmn = sel %lt %site %rem
+%start = add %bst0 %bmn
+%s = loop %per
+  %t = add %start %s
+  %pgn = mul %t %nkb
+  store 32,32 %acc = %zero
+  %k = loop %nkb
+    %page = add %pgn %k
+    copy 32,32 %ba [0] = %pa [%k]
+    copy 32,32 %bw [0] = %pw [%page]
+    load 32,32 %a = %ba [0]
+    load 32,32 %w = %bw [0]
+    matmul %acc %a %w
+  endloop
+  %o = add %acc %zero
+  store 32,32 %bo [0] = %o
+  copy 32,32 %pc [%t] = %bo [0]
+endloop
+copy 32,32 %bd [0] = %pa [0]
+copy 32,32 %pdum [0] = %bd [0]

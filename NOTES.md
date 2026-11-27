@@ -6791,3 +6791,41 @@ Marker/log: `card-20261127T074129-176382.log`, `exit=0`, no stall. The previous
 attempt's wrapper-kill marker (no device was opened; log ended at `running 1
 test`) was cleared with `skam card-clear` under the owner's order to measure;
 **no board reset was performed**, because no run had reached the device.
+
+## `Bf4` enters the IR: 512 bytes a page, forced exponent 129, descriptor bit 5, `Src` only (2026-11-27, this lane)
+
+Owner ruling (`zyx2 7f0c38d0`) and the recorded contract
+(`examples/qwen3.8-27b-tenstorrent/tests/bf4_repack_analysis.md` §6.6). This is
+the IR half only: no repack, no example body, no card datum yet.
+
+**`src/ir.rs`.** `DType::Bf4`, `tile_bytes() = 512` (datum block only: the
+forced shared exponent replaces the 64-byte section, so this is not the
+`tile_hw/2 + 64 = 576` rich page), `bytes() = 1` as bf8's is — one mantissa
+byte is a placeholder, never a datum width — `name() = "bf4"`, `"bf4"`/`"bfp4"`
+parse to it, `is_float`, no constant/printer form. A new
+`DType::is_packed()` is the one predicate for "a page layout the unpacker
+expands" and every refusal that read `== DType::Bf8` now reads it: a narrow
+`copy`, a `load` into `Dst`, a `store`, `cast`, `bitcast`, `transpose`, unary,
+binary, `sel`, and the parameter unit's page (which now takes `tile_bytes`, so a
+bf4 parameter is staged as 512 bytes a page). `matmul` admits `Bf4` beside
+`Bf8`/`Bf16`/`Tf32` with an `f32`/`bf16` accumulator.
+
+**`src/encode.rs`.** `DATA_FORMAT_BFP4_B = 7`; `l1_format` and the `Src` unpack's
+`Out_data_format` name it; the descriptor's word 0 gets bit 5
+(`NoBFPExpSection`) beside bit 4 (`IsUncompressed`); `REG2_Force_shared_exp` is
+set with `UNP0/UNP1_FORCED_SHARED_EXP_shared_exp = 129`. With the force on, the
+unpacker does not walk an exponent stream at all (`UNPACR_Regular.md:133`), which
+is what makes the 512-byte page whole. `unpack_config` (the `Dst` form) and
+`pack_config` refuse every packed dtype, and `lane_format` is `todo!()` for it:
+there is no lane value. The Quasar encoder refuses `Bf4` the way it refuses
+`Bf8` (no Src register format / page size), and the compiler records the
+optional variant as not built; the Blackhole program is the card path.
+
+**`src/host_cache.rs`.** Dtype tag 6, so a cached program's format string
+distinguishes bf4 from bf8 pages.
+
+**Gates.** `cargo test --lib` **220 passed / 0 failed / 3 ignored** (three new:
+the parse/page/`is_packed` gate, the forced-exponent + descriptor-bit config
+gate, and `programs/bf4_gemm.ir` compiling with a `Src` unpack of `Bf4`, no
+`Dst` unpack, and an `MVMUL` reading it). e2e on
+`vendor/libttsim_bh.so` **122 passed / 0 failed / 46 ignored**. No card run.
