@@ -107,6 +107,7 @@ pub fn run_exec(mb: Mailbox, icache_mask: u32) -> ! {
             // publishes `DONE` only after its own wait, and this covers the
             // error path and any ack that outlived it.
             if dispatch {
+                crate::dispatch::phase(1);
                 if let Some(txn) = tt_isa::arch::blackhole::noc::niu::TxnId::new(
                     tt_isa::arch::blackhole::dm::TXN_DOWNLOAD,
                 ) {
@@ -120,11 +121,13 @@ pub fn run_exec(mb: Mailbox, icache_mask: u32) -> ! {
             // tt-metal's relayed program, `cq_commands.hpp:18-39`). Before the
             // ring is read, because the record carries the ring's layout.
             if dispatch {
+                crate::dispatch::phase(2);
                 crate::dispatch::load_module(mb);
             }
             // The ring queues generations; only this one runs. Point every role
             // at this generation's argument arrays before anything reads them.
             if dispatch && crate::dispatch::ring_active(mb) {
+                crate::dispatch::phase(3);
                 if !from_ring {
                     slot = crate::dispatch::slot_from_parent(mb);
                 }
@@ -171,9 +174,13 @@ pub fn run_exec(mb: Mailbox, icache_mask: u32) -> ! {
                 // interface (tt-metal's worker firmware installs it from its own
                 // copy, so a launch does not carry it) and the semaphore setup,
                 // both before any subordinate starts.
+                crate::dispatch::phase(4);
                 workers = crate::dispatch::fan_out(mb, slot);
+                crate::dispatch::phase(5);
                 crate::dispatch::install_iface(mb);
+                crate::dispatch::phase(6);
                 crate::dispatch::run_setup(mb, generation);
+                crate::dispatch::phase(7);
                 for (enable, subordinate) in SUBORDINATES {
                     if enables & enable != 0 {
                         // SAFETY: a fixed aligned mailbox word of another core
@@ -193,6 +200,9 @@ pub fn run_exec(mb: Mailbox, icache_mask: u32) -> ! {
                 };
             }
             if runs_own {
+                if dispatch {
+                    crate::dispatch::phase(8);
+                }
                 // SAFETY: the range was checked above, and the host published
                 // the words before writing this generation.
                 unsafe {
@@ -202,10 +212,13 @@ pub fn run_exec(mb: Mailbox, icache_mask: u32) -> ! {
                 publish();
             }
             if dispatch {
+                crate::dispatch::phase(9);
                 join(mb, generation, enables);
                 // The workers this launch started over the NoC, each of which
                 // reports one increment when its own join is done.
+                crate::dispatch::phase(10);
                 crate::dispatch::join_workers(mb, workers);
+                crate::dispatch::phase(11);
             }
             // Tell the dispatcher this tile is done, if one is waiting. Before
             // the ACK, not after: a report still in flight when the host sees
@@ -223,6 +236,7 @@ pub fn run_exec(mb: Mailbox, icache_mask: u32) -> ! {
             // next slot the moment it appears.
             if dispatch && crate::dispatch::ring_active(mb) {
                 crate::dispatch::write_done(mb, slot, generation);
+                crate::dispatch::phase(12);
             }
         }
         loop {

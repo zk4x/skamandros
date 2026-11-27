@@ -827,6 +827,10 @@ enum Cell {
         tile: NocCoord,
         at: u32,
         generation: u32,
+        /// B's read pointer after it consumes this slot: the host refuses at
+        /// once if B has already passed the slot while its done word still
+        /// holds a different generation (the lost-done class, `NOTES.md` §119).
+        slot_after: u32,
     },
 }
 
@@ -873,11 +877,12 @@ impl Pending {
 
     /// A launch the dispatcher consumed from ring `slot`: its done word is where
     /// the host hears about it.
-    fn slot(tile: NocCoord, at: u32, generation: u32) -> Self {
+    fn slot(tile: NocCoord, at: u32, generation: u32, slot_after: u32) -> Self {
         Self::new(vec![Cell::Done {
             tile,
             at,
             generation,
+            slot_after,
         }])
     }
 
@@ -909,6 +914,7 @@ impl Pending {
                     tile,
                     at,
                     generation,
+                    ..
                 } => {
                     device.select(tile);
                     if device.read32(u64::from(at))? != generation {
@@ -947,6 +953,7 @@ impl Pending {
                     tile,
                     at,
                     generation,
+                    slot_after,
                 } => {
                     device.select(tile);
                     let mb = mailbox::launch::Mailbox::b();
@@ -958,7 +965,7 @@ impl Pending {
                         );
                         debug_niu(device, "before");
                     }
-                    device.await_done(mb, at, generation)?;
+                    device.await_done(mb, at, generation, Some(slot_after))?;
                     if debug_enabled() {
                         debug_niu(device, "after");
                     }
@@ -1534,7 +1541,7 @@ fn run_begin(
                     outstanding_count,
                 );
                 let started = std::time::Instant::now();
-                if let Err(status) = device.await_done(mb, ring_done_at(previous, slot), generation)
+                if let Err(status) = device.await_done(mb, ring_done_at(previous, slot), generation, None)
                 {
                     eprintln!(
                         "libskamandros: {status}: module {:#x} cannot install on the ring of tile ({}, {}): slot {slot} generation {generation} was never acknowledged (done word {done}) after {:?}",
@@ -2017,7 +2024,7 @@ fn run_begin(
             device.l1_fence()?;
             device.stage_words(descriptor_at(DESC_RING_WPTR), &[1])?;
             device.advance_ring(1);
-            Pending::slot(dispatcher, ring_done_at(ring, 0), generation)
+            Pending::slot(dispatcher, ring_done_at(ring, 0), generation, 1)
         } else {
             let generation = device.start(mb)?;
             Pending::acks(vec![(dispatcher, generation)])
@@ -2116,7 +2123,7 @@ fn dispatch_launch(
             device.ring_head(),
             device.read32(descriptor_at(DESC_RING_RPTR))?,
         );
-        if let Err(status) = device.await_done(mb, done_at, previous) {
+        if let Err(status) = device.await_done(mb, done_at, previous, None) {
             eprintln!(
                 "libskamandros: {status}: module {:#x} cannot reuse ring slot {slot} of {depth}: generation {previous} was never acknowledged (done word {done}, write pointer {}, read pointer {}) after {:?}",
                 module.hash,
@@ -2164,7 +2171,7 @@ fn dispatch_launch(
     device.forget_staged_except(dispatcher);
     timing.lap("cache invalidation");
     timing.finish("cached submit");
-    Ok(Pending::slot(dispatcher, done_at, generation))
+    Ok(Pending::slot(dispatcher, done_at, generation, written))
 }
 
 /// The enables bit of each role, in thread order.

@@ -646,6 +646,16 @@ pub fn point_roles(mb: Mailbox, slot: u32) {
     publish();
 }
 
+/// The pre-role phase B last entered, for the host's stall dump
+/// (`tt_isa::arch::blackhole::dm::PHASE`). One write per generation; the host
+/// reads the word only when a launch stalls, so the phase names the step B was
+/// in before it released any role.
+pub fn phase(n: u32) {
+    // SAFETY: the mover mailbox's phase word, inside this tile's L1. B owns it;
+    // no image reads it.
+    unsafe { l1_write32(tt_isa::arch::blackhole::dm::Mover::B.at(tt_isa::arch::blackhole::dm::PHASE), n) };
+}
+
 /// Record that `slot`'s generation has finished: the host polls this word
 /// instead of the mailbox's `ACK`, which the next generation overwrites.
 pub fn write_done(mb: Mailbox, slot: u32, generation: u32) {

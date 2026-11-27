@@ -3890,7 +3890,7 @@ impl Device {
         mb: mailbox::launch::Mailbox,
         generation: u32,
     ) -> Result<(), ttStatus> {
-        self.await_word(mb, mb.ack(), generation)
+        self.await_word(mb, mb.ack(), generation, None)
     }
 
     /// Wait for a ring slot's done word, or report the dispatcher's panic or a
@@ -3900,8 +3900,9 @@ impl Device {
         mb: mailbox::launch::Mailbox,
         at: u32,
         generation: u32,
+        slot_after: Option<u32>,
     ) -> Result<(), ttStatus> {
-        self.await_word(mb, u64::from(at), generation)
+        self.await_word(mb, u64::from(at), generation, slot_after)
     }
 
     /// Record a stall in the persistent marker, before its error returns.
@@ -3987,6 +3988,7 @@ impl Device {
         mb: mailbox::launch::Mailbox,
         at: u64,
         generation: u32,
+        slot_after: Option<u32>,
     ) -> Result<(), ttStatus> {
         let mut waited = 0u64;
         let started = std::time::Instant::now();
@@ -4016,6 +4018,49 @@ impl Device {
         loop {
             if self.read32(at)? == generation {
                 return Ok(());
+            }
+            // The lost-done class (NOTES §119): B consumes a ring slot by
+            // advancing its read pointer before the generation runs, and
+            // publishes `done = generation` at the end. If the read pointer has
+            // already moved past the slot while its done word still holds a
+            // different (nonzero) generation, the generation was consumed and
+            // never completed: refuse at once, naming the slot pair, instead of
+            // waiting the whole outer bound for a word that cannot change.
+            if let Some(expected) = slot_after {
+                let held = self.read32(at)?;
+                if held != 0 && held != generation {
+                    // Words 253/254 of B's dump block: the host's write pointer
+                    // and B's read pointer (`firmware/src/dispatch.rs`).
+                    let wptr = self.read32(mailbox::launch::Mailbox::b().dump_offset(15, 13))?;
+                    let rptr = self.read32(mailbox::launch::Mailbox::b().dump_offset(15, 14))?;
+                    let past = rptr.wrapping_sub(expected);
+                    if past != 0 && past < 0x8000_0000 {
+                        let phase = self
+                            .read32(tt_isa::arch::blackhole::dm::Mover::B.at(
+                                tt_isa::arch::blackhole::dm::PHASE,
+                            ))
+                            .unwrap_or(0);
+                        let refused = ttStatus::TT_ERROR_PROGRAM_REFUSED;
+                        eprintln!(
+                            "libskamandros: {refused}: tile ({}, {}) ring slot done word {at:#x} holds generation {held}, not the awaited {generation}; B's read pointer {rptr} has passed the slot (write pointer {wptr}, phase {phase}) — the generation was consumed and its done word never written",
+                            self.tile.x(),
+                            self.tile.y()
+                        );
+                        self.note_stall(
+                            "ring done word lost: rptr passed the slot".into(),
+                            Some(at),
+                            Some(held),
+                            generation,
+                            vec![
+                                ("read pointer".into(), rptr.to_string()),
+                                ("write pointer".into(), wptr.to_string()),
+                                ("phase".into(), phase.to_string()),
+                            ],
+                            &[],
+                        );
+                        return Err(refused);
+                    }
+                }
             }
             if self.read32(mb.status())? == status::PANICKED {
                 let code = self.read32(mb.panic_code())?;
@@ -4051,9 +4096,14 @@ impl Device {
                     let held = self.read32(at)?;
                     let state = self.read32(mb.status())?;
                     let panic = self.read32(mb.panic_code())?;
+                    let phase = self
+                        .read32(tt_isa::arch::blackhole::dm::Mover::B.at(
+                            tt_isa::arch::blackhole::dm::PHASE,
+                        ))
+                        .unwrap_or(0);
                     self.wedged = true;
                     eprintln!(
-                        "libskamandros: {refused}: tile ({}, {}) generation {generation} made no progress for {stalled:?}: {at:#x} is static at {held:#010x}, status {state:#010x} panic {panic}, progress counter {now:#010x} unmoved (samples every {STALL_SAMPLE_INTERVAL:?}); the outer bound is {limit:?}",
+                        "libskamandros: {refused}: tile ({}, {}) generation {generation} made no progress for {stalled:?}: {at:#x} is static at {held:#010x}, status {state:#010x} panic {panic}, B phase {phase}, progress counter {now:#010x} unmoved (samples every {STALL_SAMPLE_INTERVAL:?}); the outer bound is {limit:?}",
                         self.tile.x(),
                         self.tile.y()
                     );
@@ -4067,6 +4117,7 @@ impl Device {
                         vec![
                             ("status".into(), format!("{state:#010x}")),
                             ("panic".into(), panic.to_string()),
+                            ("phase".into(), phase.to_string()),
                             ("progress".into(), format!("{now:#010x}")),
                             ("outer".into(), format!("{limit:?}")),
                         ],

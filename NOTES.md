@@ -6476,3 +6476,76 @@ so one change closes both the naming and the alarm, and the ring half's fix
 a firmware change that needs the sim gate first.
 
 No card used. The board was reset by the owner; nothing was opened.
+
+### §119 phase word + immediate refusal: B is inside its own program at the stall (2026-11-27, card; board wedged, no retry)
+
+**Earlier run's text, quoted (not a re-run).** The first `gates_normscale_bf16_budget`
+attempt that produced `exit=101` captured this and nothing else as the failure:
+
+```
+libskamandros: TT_ERROR_FIRMWARE_TIMEOUT: ttWaitForEvents: a launch in the list failed
+Error: BackendError(BackendError { status: KernelLaunch, context: "tenstorrent: TT_ERROR_FIRMWARE_TIMEOUT" })
+test gates_normscale_bf16_budget ... FAILED
+```
+
+It is a returned `Err`, not an assertion or a panic, so it has no `file:line`;
+the stall line above it (tile 1,2, generation 264, word 0x4152c, value 239) is
+the datum. No re-run was made to recover it.
+
+**What landed (this commit).**
+- `dm::PHASE` (`tt-isa`, B's mover mailbox 0xF4) and
+  `dispatch::phase(n)`: B writes one word before each pre-role step — 1 reset,
+  2 load_module, 3 point_roles, 4 fan_out, 5 install_iface, 6 run_setup,
+  7 release, 8 own program (`call_with`), 9 join, 10 join_workers, 11 report,
+  12 done. One write per generation; no MirOp/encoding/pass-order change.
+- `Device::await_word` prints the phase in the stall line and the marker, and
+  the **immediate refusal**: when awaiting a ring slot's done word, if B's
+  `RING_RPTR` has moved strictly past the slot while the word holds a
+  different nonzero generation, it refuses at once with the slot word, awaited
+  generation, held value, write pointer, read pointer and phase, and records
+  it in the marker — no 60 s wait. (`Cell::Done`/`Pending::slot` carry the
+  slot's expected read pointer; the reuse-check waits pass `None`.)
+
+**Sim.** `cargo test --lib` 212/0/3; `cargo test --test e2e` on the newest sim
+122/0/45.
+
+**Card, one process, prebuilt, `scripts/card_run.sh --timeout 70`, full log
+kept** (`/tmp/opencode/card-20261127T052722-27489.log`):
+
+```
+normscale_band_bf16 160: real weight blk.0.attn_norm.weight (Linear block 0), eps 1e-6
+libskamandros: TT_ERROR_FIRMWARE_TIMEOUT: tile (1, 2) generation 3 made no
+progress for 5s: 0x4152c is static at 0x00000000, status 0x57470001 panic 0,
+B phase 8, progress counter 0x00000e3b unmoved (samples every 200ms); the
+outer bound is 60s
+Error: BackendError(BackendError { status: KernelLaunch, context:
+"tenstorrent: TT_ERROR_FIRMWARE_TIMEOUT" })
+test result: FAILED. 0 passed; 1 failed
+```
+
+Marker verbatim: tile 1,2, generation 3, word 0x4152c, value 0x0, status
+0x57470001, panic 0, **phase 8**, progress 0xe3b static, 26 samples.
+
+**Mechanism, now named.** Phase 8 is written immediately before
+`call_with(program, args)` — B's **own program**, which for this module is the
+reader role (`compile::render`: `reader` runs on B; T0 is the setup, T1 math,
+T2 packer, NC writer). The launch path itself completed: reset, module load,
+point_roles, fan-out, interface install, setup and subordinate release all
+returned (phases 1-7), and B entered the reader program on the third launch and
+never left it; progress (the reader's page counter) never moved. So this is
+**not** fan-out, install, join or the transport: the reader's body stalls
+across a same-module relaunch, the class the band's second-page/relaunch record
+already names. The immediate refusal correctly did **not** fire: `value 0` and
+B's read pointer is at (not past) the slot, i.e. the generation is in progress,
+not consumed-and-lost.
+
+**Ring repair (still right, not this stall).** Advancing `RING_RPTR` only with
+the done word (or keeping a second last-done word) closes the
+consumed-not-done class the refusal can now name, but phase 8 shows the
+current stall is inside the role body with the pointer correctly at its slot.
+It is not written: the wedge stops card use, and its own card gate is the same
+20-launch norm gate, which the reader-body defect blocks independently.
+
+Board wedged; marker + session remain; card use stopped, no reset, no clear.
+(`target/release/skam card-status` itself aborted with a core dump when read
+after the wedge; the files above are the state.)
