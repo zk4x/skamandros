@@ -100,6 +100,20 @@ fn download_plan(total: usize, chunk_bytes: usize) -> Vec<(usize, usize, usize)>
 /// module's staging room, one list's pinned host buffer, or one list's entry
 /// budget allows.
 ///
+/// Whether a bulk transfer staged at `at` would reach the bytes the installed
+/// module owns, `[program_end, plan_end)`, on the transfer tile.
+///
+/// `None` (no module staged) can reach nothing: nothing has planned L1. This is
+/// the library-level gate for the phase-8 class (NOTES §119/§121): the staging
+/// base is the module's own plan end, so a base below it is a stale record.
+fn download_reaches_module(at: u64, plan: Option<(u64, u64)>) -> bool {
+    plan.is_some_and(|(program_end, plan_end)| at >= program_end && at < plan_end)
+}
+
+/// Pages one download chunk holds: whole pages only, and no more than the
+/// module's staging room, one list's pinned host buffer, or one list's entry
+/// budget allows.
+///
 /// Zero means no chunk can be formed (a page larger than the staging room), and
 /// the caller reads through the window instead: chunking below a page is
 /// useless, so there is no smaller shape to fall back to on the mover path.
@@ -281,6 +295,32 @@ impl Device {
         };
         let channels = base.len();
         let (staging_at, staging_bytes) = self.staging_region();
+        // The base must clear the module the record describes. The record is the
+        // module's own plan end, so a base *below* `plan_end` is a record that no
+        // longer describes this tile (a reused ring used to skip the note) and
+        // the pages would land on the module's cbs and interface tables -- the
+        // clobber the firmware does not repair on a same-module relaunch
+        // (NOTES §119/§121). Refused here, before the list is staged and before
+        // any core runs it, naming both ranges and the module. The check is one
+        // compare against the recorded plan: no device cost.
+        if let Some(plan) = self.staged_module() {
+            if download_reaches_module(staging_at, Some((plan.program_end, plan.plan_end))) {
+                let status = ttStatus::TT_ERROR_L1_ARENA;
+                let tile = self.movers.as_ref().map(|movers| movers.tile);
+                eprintln!(
+                    "libskamandros: {status}: a bulk host download on tile {:?} would stage \
+                     [{staging_at:#x}, {:#x}) inside module {:#x}'s own bytes [{:#x}, {:#x}) \
+                     there; the record's base is stale (a reused ring or a displaced plan), so \
+                     the download is refused before the mover runs it",
+                    tile.map(|t| (t.x(), t.y())),
+                    staging_at.saturating_add(out.len() as u64),
+                    plan.module,
+                    plan.program_end,
+                    plan.plan_end,
+                );
+                return Err(status);
+            }
+        }
         let pages_per_chunk = download_pages_per_chunk(page, staging_bytes);
         if page == 0 || pages_per_chunk == 0 {
             eprintln!(
@@ -837,5 +877,33 @@ mod tests {
             assert_eq!(staged, 0, "staging is chunk-local");
         }
         assert_eq!(out, src, "a room-sized chunk carries every byte once");
+    }
+
+    /// The gate for the phase-8 class (NOTES §119/§121): a download whose staged
+    /// base is below the installed module's plan end lands on the module's cbs
+    /// and pristine interface table, which the firmware does not re-read on a
+    /// same-module relaunch. The stale record is what a reused ring used to
+    /// leave behind: the band's 640 KiB staged at `0x51400` (the arena floor,
+    /// which the record answered when it did not name the band) against the
+    /// band's own `[0x51400, 0x5b420)`.
+    #[test]
+    fn a_download_inside_the_installed_modules_bytes_is_reached_and_refused() {
+        let band = Some((0x51400u64, 0x5b420u64));
+        assert!(
+            download_reaches_module(0x51400, band),
+            "the recorded card base 0x51400 is inside the band's own bytes"
+        );
+        assert!(
+            !download_reaches_module(0x5b420, band),
+            "the module's own plan end is the first byte a transfer may use"
+        );
+        assert!(
+            !download_reaches_module(0x5b440, band),
+            "the plan-based base (what the record holds after the fix) is clear"
+        );
+        assert!(
+            !download_reaches_module(0x51400, None),
+            "nothing is planned before the first install, so nothing is reached"
+        );
     }
 }

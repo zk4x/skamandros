@@ -1161,6 +1161,32 @@ pub(crate) struct Ring {
     pub grid: [u32; 2],
 }
 
+/// What an installation left in L1 on every tile of its grid
+/// ([`Device::note_staging`]): where a bulk host transfer may stage, and the
+/// bytes the module itself owns.
+///
+/// The base is the module's own plan end (`Module::staging_at`), so a transfer
+/// that honours it cannot reach the module's bytes. The record exists because
+/// the *base* is only as good as the module it was derived from: the record is
+/// refreshed by every installation (a ring reuse included), and
+/// [`crate::host_dma`] refuses a transfer whose base is below `plan_end` rather
+/// than run it (NOTES §119/§121).
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct StagedModule {
+    /// The first byte a bulk host transfer may occupy on a tile
+    /// (`Module::staging_at`), and the bytes free above it.
+    pub staging_at: u64,
+    pub staging_bytes: u64,
+    /// The module's own bytes on every tile of its grid,
+    /// `[program_end, plan_end)`: programs, cbs, the live CB interface table,
+    /// its pristine copy, the multicast sites and the L1-semaphore carrier.
+    /// `plan_end` is `staging_at` before its alignment.
+    pub program_end: u64,
+    pub plan_end: u64,
+    /// The module the record describes (`Module::hash`).
+    pub module: u64,
+}
+
 /// One unfinished launch's written DRAM buffers: the addresses its parameters
 /// name that the program writes, the cell that reports its completion, and the
 /// module it launched (for the message). A later launch that writes one of
@@ -1315,7 +1341,7 @@ pub struct Device {
     /// reset (`Device::staging_region` then answers with the whole arena, which
     /// nothing has planned). A download that ignored it would stage its chunk
     /// on the module's cbs and interface tables (NOTES §119).
-    staging: Option<(u64, u64)>,
+    module_plan: Option<StagedModule>,
     /// The CB interface table's L1 address, from the launch's arguments, so a
     /// timed-out launch can say which buffer each role is waiting on.
     iface_at: u32,
@@ -1436,7 +1462,7 @@ impl Device {
             configured: Vec::new(),
             dram_dirty: false,
             installed: None,
-            staging: None,
+            module_plan: None,
             iface_at: 0,
             movers: None,
             program_cache: crate::program_cache::ProgramCache::default(),
@@ -2977,8 +3003,14 @@ impl Device {
     /// (`SKAM_NO_DISPATCH=1`) also leaves its cbs and interface tables in L1,
     /// so a download after it must stay above them even though
     /// [`Self::forget_installed`] has dropped the ring bookkeeping.
-    pub fn note_staging(&mut self, at: u32, bytes: u32) {
-        self.staging = Some((u64::from(at), u64::from(bytes)));
+    pub fn note_staging(&mut self, at: u32, bytes: u32, program_end: u32, module: u64) {
+        self.module_plan = Some(StagedModule {
+            staging_at: u64::from(at),
+            staging_bytes: u64::from(bytes),
+            program_end: u64::from(program_end),
+            plan_end: u64::from(at),
+            module,
+        });
     }
 
     /// The host-DMA staging region on the transfer tile: `(first byte, bytes)`.
@@ -2989,10 +3021,24 @@ impl Device {
     /// default is the arena's floor, aligned the way the mover requires
     /// ([`crate::alloc::staging_base`] of the floor).
     pub(crate) fn staging_region(&self) -> (u64, u64) {
-        self.staging.unwrap_or_else(|| {
-            let at = crate::alloc::staging_base(l1::DATA.base as u32);
-            (at, l1::DATA.end - at)
-        })
+        self.module_plan
+            .map(|plan| (plan.staging_at, plan.staging_bytes))
+            .unwrap_or_else(|| {
+                let at = crate::alloc::staging_base(l1::DATA.base as u32);
+                (at, l1::DATA.end - at)
+            })
+    }
+
+    /// The bytes the installed module owns on every tile of its grid, and the
+    /// module itself: `(program_end, plan_end, module)`. `None` before any
+    /// module is staged.
+    ///
+    /// A bulk host transfer stages above `plan_end` (the record's
+    /// [`StagedModule::staging_at`]); a base below it is a record that no longer
+    /// describes the tile, and [`crate::host_dma`] refuses that transfer instead
+    /// of running it (NOTES §119/§121).
+    pub(crate) fn staged_module(&self) -> Option<StagedModule> {
+        self.module_plan
     }
 
     /// The DRAM record for `module`, written the first time this device sees it.
@@ -3024,7 +3070,7 @@ impl Device {
     pub fn forget_installed(&mut self) {
         self.installed = None;
         self.installed_ring = None;
-        self.staging = None;
+        self.module_plan = None;
     }
 
     /// Is `tile`'s dispatcher descriptor staged in the grid-independent form?
@@ -3436,7 +3482,7 @@ impl Device {
         self.staged.clear();
         self.configured.clear();
         self.installed = None;
-        self.staging = None;
+        self.module_plan = None;
         // The core that consumed the ring is held in reset: the ring is gone,
         // and no slot it left pending will ever be acknowledged.
         self.installed_ring = None;
@@ -3586,7 +3632,7 @@ impl Device {
             // The tile booted again, so nothing of a module is staged on it,
             // including the descriptor the launch messages were written beside.
             self.installed = None;
-            self.staging = None;
+            self.module_plan = None;
             self.configured.retain(|t| *t != tile);
             self.exec_started.push(self.tile);
             // The executors now stand where the movers were: a later bulk
@@ -3753,7 +3799,7 @@ impl Device {
         let (x, y) = (tile.x(), tile.y());
         self.staged.retain(|&(sx, sy, _), _| (sx, sy) != (x, y));
         self.installed = None;
-        self.staging = None;
+        self.module_plan = None;
     }
 
     /// Load NC's image at `at` and leave NC held, with the jump that starts it
@@ -5150,7 +5196,7 @@ impl Device {
         self.backend_released.clear();
         self.configured.clear();
         self.installed = None;
-        self.staging = None;
+        self.module_plan = None;
         first
     }
 }

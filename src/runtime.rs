@@ -1971,6 +1971,21 @@ fn run_begin(
         )?;
         timing.add("root list", mark);
         timing.finish("grid prepare");
+        // The ring is reused, so nothing of this module is staged -- but the
+        // *plan* on these tiles is this module's (the cbs and interface tables
+        // were written by the loop above), and a bulk host transfer must stage
+        // above it. Recording it here and not only on the path below is the
+        // fix for the phase-8 class: a reused ring skipped this call, so a
+        // download kept the *previous* module's base and landed inside this
+        // one's arena (the band's 0x51400 against a plan ending at 0x58660),
+        // overwriting the cbs and the pristine interface table the firmware
+        // does not re-read on a same-module relaunch (NOTES §119/§121).
+        device.note_staging(
+            module.staging_at,
+            module.staging_bytes,
+            module.program_end,
+            module.hash,
+        );
         return dispatch_launch(device, module, params, grid, dispatcher, record, ring);
     }
     // Every tile is staged: start the grid from the root, or from every tile
@@ -2044,7 +2059,12 @@ fn run_begin(
     // launch stages the programs and the cbs just as the dispatcher does), so a
     // bulk transfer must stage above it in both cases. Recorded after the
     // branch, because `forget_installed` clears the record with the ring.
-    device.note_staging(module.staging_at, module.staging_bytes);
+    device.note_staging(
+        module.staging_at,
+        module.staging_bytes,
+        module.program_end,
+        module.hash,
+    );
     if debug_enabled() {
         eprintln!(
             "[launch] install done: {} tiles, ring {}, head {}",

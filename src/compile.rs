@@ -273,7 +273,24 @@ pub fn render(m: &MachineKernel, program_end: u32) -> Result<Module, ttStatus> {
     // there overwrote the CB interface and the band's buffers — the reader then
     // stalled on its third launch (NOTES §119).
     let planned_end = crate::alloc::plan_end(m);
-    let staging_at = crate::alloc::staging_base(planned_end);
+    // The device-wide command ring is at [`crate::device::PROGRAM_AREA`] on
+    // every tile, at the widest stride, whether or not this module is the one
+    // that installed it: `dispatch_launch` writes slots there and an installed
+    // B reads generation and done words there. A module whose own plan ends
+    // below the ring therefore derives a staging base *inside* the ring's
+    // slots, and a download staged there would overwrite another module's
+    // queued generation and its done word (NOTES §117, §121). The floor costs
+    // nothing -- it only moves a region that was never allowed to be that low.
+    let ring_at = u64::from(crate::device::PROGRAM_AREA);
+    let ring_end = ring_at
+        + u64::from(crate::device::ring_bytes(
+            crate::device::RING_MAX_ARGS_WORDS,
+        ));
+    let staging_at = crate::alloc::staging_base(planned_end).max(ring_end);
+    debug_assert!(
+        staging_at >= ring_end,
+        "the staging base {staging_at:#x} is inside the device-wide ring [{ring_at:#x}, {ring_end:#x})"
+    );
     // The staging base may not reach into the module's planned bytes: refused
     // by name rather than run, so a future fixed address or a plan that places
     // a region after the carrier fails here instead of on a tile.
