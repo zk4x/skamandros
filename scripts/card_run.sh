@@ -84,18 +84,63 @@ refuse() {
     exit 2
 }
 
+now() { date -u +%Y-%m-%dT%H:%M:%SZ; }
+
 # The lock: one card run at a time, across every worktree and lane.
 exec 9>"$LOCK" || { echo "card_run: cannot open $LOCK" >&2; exit 2; }
 if ! flock -w 600 9; then
     refuse "another card run holds $LOCK"
 fi
 
-# The floor: a wedge marker or a session file refuses before the chip is touched.
+# The floor: a wedge marker refuses before the chip is touched, and nothing here
+# ever removes it — that is `skam card-clear`, after the owner resets the board.
 [ -e "$WEDGED" ] && refuse "$WEDGED records a wedge"$'\n'"$(cat "$WEDGED")"
-[ -e "$SESSION" ] && refuse "$SESSION says a previous run did not close the device"$'\n'"$(cat "$SESSION")"
+
+# A session whose process is gone and with no wedge marker beside it is not
+# evidence of a wedge: the run returned an error (or was killed before it could
+# open) and the board is healthy. Reaping it is what keeps an ordinary failed
+# test from costing the next lane an owner round trip. A session whose pid is
+# alive still refuses.
+skam_bin() {
+    if [ -n "${SKAM_BIN:-}" ] && [ -x "$SKAM_BIN" ]; then echo "$SKAM_BIN"; return; fi
+    if command -v skam >/dev/null 2>&1; then command -v skam; return; fi
+    for c in ./target/release/skam ./target/debug/skam "$(dirname "$0")/../target/release/skam" "$(dirname "$0")/../target/debug/skam"; do
+        [ -x "$c" ] && { echo "$c"; return; }
+    done
+    echo ""
+}
+
+session_pid() { awk '$1=="pid" {print $2; exit}' "$1" 2>/dev/null; }
+pid_alive() { case "$1" in ''|unknown|0) return 1 ;; *) kill -0 "$1" 2>/dev/null ;; esac; }
+
+reap_one() { # file, label
+    [ -e "$1" ] || return 0
+    [ -e "$WEDGED" ] && return 0        # evidence: never touched
+    local p; p=$(session_pid "$1")
+    pid_alive "$p" && return 0          # a live owner keeps the record
+    local bin; bin=$(skam_bin)
+    if [ -n "$bin" ]; then
+        SKAM_CARD_DIR="$DIR" "$bin" card-reap >/dev/null 2>&1 || true
+    fi
+    # The binary may be missing or built before this fix; the decision is small
+    # enough to repeat here, and it is the same rule: dead pid, no marker, gone.
+    if [ -e "$1" ] && [ ! -e "$WEDGED" ] && ! pid_alive "$p"; then
+        rm -f "$1"
+    fi
+    if [ ! -e "$1" ]; then
+        local line="stale session from exited pid ${p:-unknown}, no wedge marker: cleared"
+        echo "card_run: $line ($1)" >&2
+        echo "$(now) $line file=$1" >> "$RESULTS"
+    fi
+}
+
+reap_one "$SESSION"
+reap_one "$RUNNER"
+
+[ -e "$SESSION" ] && refuse "$SESSION says a previous run is still holding the device"$'\n'"$(cat "$SESSION")"
 [ -e "$RUNNER" ] && refuse "$RUNNER says another card run is live (or died without cleanup)"$'\n'"$(cat "$RUNNER")"
 
-now() { date -u +%Y-%m-%dT%H:%M:%SZ; }
+
 printf 'pid %s\nstarted %s\ncommand %s\n' "$$" "$(now)" "$*" > "$RUNNER" || refuse "cannot write $RUNNER"
 
 echo "card_run: $(now) running: $*" >&2

@@ -27,12 +27,15 @@ fn main() -> ExitCode {
     match command.as_deref() {
         Some("card-status") | Some("status") if extra.is_empty() => status(&state),
         Some("card-clear") | Some("clear") if extra.is_empty() => clear(&state),
+        Some("card-reap") | Some("reap") if extra.is_empty() => reap(&state),
         _ => {
             eprintln!(
-                "usage: skam card-status | skam card-clear\n\
+                "usage: skam card-status | skam card-reap | skam card-clear\n\
                  \n\
                  state directory: {} (override with SKAM_CARD_DIR)\n\
                  card-status  read-only: print the wedge marker, the session file and the runner record\n\
+                 card-reap    remove a session left by a process that is gone, when no wedge marker stands beside it.\n\
+                 \x20            Never touches the marker: that is for card-clear.\n\
                  card-clear   owner-confirmed: delete all three, printing the datum each carried.\n\
                  \x20            Run it only after the owner has reset the board.",
                 state.dir().display()
@@ -99,4 +102,31 @@ fn clear(state: &State) -> ExitCode {
     );
     println!("the datum above is what the refused runs carried: keep it in the session record");
     ExitCode::SUCCESS
+}
+
+/// The safe automatic action: a session whose process is gone, with no wedge
+/// marker, is not evidence of anything. The marker is never touched.
+fn reap(state: &State) -> ExitCode {
+    match state.reap_session() {
+        Some((path, line)) => {
+            println!("{line} ({})", path.display());
+            ExitCode::SUCCESS
+        }
+        None => {
+            if state.wedged_path().exists() {
+                println!(
+                    "not reaping: {} records a wedge (only `skam card-clear`, after the owner resets the board, removes it)",
+                    state.wedged_path().display()
+                );
+            } else if state.session_path().exists() {
+                println!(
+                    "not reaping: the session at {} names a process that is still alive",
+                    state.session_path().display()
+                );
+            } else {
+                println!("no session to reap in {}", state.dir().display());
+            }
+            ExitCode::SUCCESS
+        }
+    }
 }

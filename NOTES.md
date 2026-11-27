@@ -6239,3 +6239,70 @@ No code was changed for this entry: R1 changes the block layout every module is
 lowered against, and whether the non-dispatchable path may keep its own
 placement (or must reserve the ring) is a layout decision, not an encoder
 detail. R2 is an assert. Both wait on the owner.
+
+## 116. A returned error is not a wedge: the session cannot block the next run (2026-11-27, host-only; sim gates green)
+
+**The defect, with its datum.** Twice tonight a test returned `Err(...)` after
+opening the device and left `card.session` behind (pids **9007** and **9879**)
+with **no** `card.wedged`. Nothing was wedged — the process ended of a returned
+error, the board was healthy — but §115's wrapper correctly refused, so the lane
+could not iterate on its own instrument and every such bug became an owner round
+trip (the owner cleared both with `skam card-clear`). A returned error is not
+evidence of a wedged board, so it must not outlive the process.
+
+**Root cause.** Not the guard: `Session`'s `Drop` does remove the file. The
+device lives in `runtime::DEVICE`, a `static Mutex<Option<Device>>`, and a
+`static` is **never dropped at process exit**. `ttRelease` runs the guard, but a
+test that simply returns an error never calls it, so the guard never drops. §115
+was validated on the sim (which writes no session) and on a normal run that
+exits through `release`, which is exactly why this hole survived.
+
+**Fix 1, the library: the exit path that actually runs.** `card_state::begin_session`
+now registers an `atexit` handler (`clear_session_at_exit`, via `libc::atexit`)
+pointing at the session path. It removes the session unless
+- a stall sealed it (`Session::seal` sets a process-global `SEALED`), or
+- `card.wedged` stands beside it.
+
+`atexit` runs on every normal `exit` and after `main` returns, so a returned
+`Err` that ends the process, and a panic that unwinds and then exits, both leave
+nothing behind. `Session::drop` still covers an explicit close. A SIGKILL or
+`panic = "abort"` never reaches the hook; the wrapper's dead-pid reap covers
+those, which is why both halves are needed.
+
+`State::refuse` also reaps *before* refusing: a session whose pid is gone and
+that has no marker beside it is deleted and logged
+(`stale session from exited pid N, no wedge marker: cleared`), then the open
+proceeds. A session whose pid is **alive** still returns
+`TT_ERROR_DEVICE_WEDGED`, and a wedge marker is checked first and is never
+touched by any automatic path.
+
+**Fix 2, the wrapper.** `scripts/card_run.sh` no longer refuses a session blindly.
+After the wedge-marker check (which refuses unconditionally) it reaps, per file:
+a dead pid with no marker ⇒ remove, log one line
+`stale session from exited pid N, no wedge marker: cleared` to stderr and to
+`card.results`; a live pid ⇒ refuse (the board is in use); marker present ⇒
+refuse and touch nothing. The same rule covers `card.runner` (the wrapper's own
+record from a run that died), so the wrapper cannot block itself either. A run of
+this wrapper that exits 124/137/143 still writes `card.wedged` plus a session
+witness: that is the killed case the marker exists for. `skam card-reap` is the
+same decision in the CLI, so a wrapper without a built binary still reaps through
+a small fallback; `card.wedged` remains clearable only by owner-confirmed
+`skam card-clear`.
+
+**Tests (host-only; no card).** `card_state::tests`:
+`a_stale_session_from_a_dead_pid_is_reaped_unless_a_marker_stands_beside_it`
+(dead pid + no marker ⇒ cleared; dead pid + marker ⇒ refused and kept; live pid ⇒
+refused and kept), `the_exit_hook_removes_a_leaked_session_and_keeps_a_wedged_one`
+(`mem::forget` stands in for the never-dropped static guard; no marker ⇒ removed,
+marker ⇒ kept, sealed ⇒ kept), `a_returned_error_after_open_leaves_no_session`
+(the error path through a guard), `a_session_left_behind_by_a_live_pid_refuses_the_next_open`,
+`a_sealed_session_is_kept` (marker + session, both cleared by `clear`).
+`device::tests::the_card_open_refuses_markers_and_an_unwrapped_run` now uses this
+process's live pid for the "session refuses" step (a dead pid is reaped, by
+design). Wrapper, exercised by hand in a scratch `SKAM_CARD_DIR`: dead-pid
+session ⇒ `stale session ... cleared` and the command ran; live-pid session ⇒
+exit 2; marker ⇒ exit 2; `skam card-clear` ⇒ both files gone and the next run ran.
+
+**Gate.** `cargo test --lib`: **211 passed, 0 failed, 3 ignored** (with
+`TT_METAL_SIMULATOR=vendor/libttsim_bh.so`, the two card-path tests also pass).
+e2e on the newest sim: **122 passed, 0 failed, 45 ignored, 38.21 s**.

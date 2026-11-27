@@ -5720,12 +5720,15 @@ mod tests {
         );
 
         std::fs::remove_file(state.wedged_path()).expect("clear the marker by hand");
-        std::fs::write(state.session_path(), "pid 4242\nstarted 1795362000\n")
-            .expect("session file");
+        std::fs::write(
+            state.session_path(),
+            format!("pid {}\nstarted 1795362000\n", std::process::id()),
+        )
+        .expect("session file");
         assert_eq!(
             Device::open_hardware().err(),
             Some(ttStatus::TT_ERROR_DEVICE_WEDGED),
-            "a session file left by a process that did not close refuses the card"
+            "a session whose process is still alive refuses the card"
         );
         std::fs::remove_file(state.session_path()).expect("clear the session by hand");
 

@@ -31,6 +31,8 @@
 
 use std::io::Write;
 use std::path::{Path, PathBuf};
+use std::sync::OnceLock;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use crate::status::ttStatus;
 
@@ -130,6 +132,13 @@ impl State {
     /// Both are read and quoted; nothing on the chip is touched. A marker names
     /// the wait that stalled and how to clear it; a session names the process
     /// that did not close the device.
+    ///
+    /// A session whose process is **gone** and that has no wedge marker beside
+    /// it is not evidence of anything: the run returned an error (or panicked,
+    /// or was killed) and the board was never wedged. It is reaped here and
+    /// logged, so an ordinary failed test cannot cost the next lane a round
+    /// trip. A session whose pid is still alive stays refused, and a wedge
+    /// marker is never touched by any automatic path.
     pub fn refuse(&self) -> Result<(), ttStatus> {
         let wedged = self.wedged_path();
         if let Ok(body) = std::fs::read_to_string(&wedged) {
@@ -144,6 +153,9 @@ impl State {
             );
             return Err(status);
         }
+        if let Some((_, line)) = self.reap_session() {
+            eprintln!("libskamandros: {line}");
+        }
         let session = self.session_path();
         if let Ok(body) = std::fs::read_to_string(&session) {
             let status = ttStatus::TT_ERROR_DEVICE_WEDGED;
@@ -153,11 +165,40 @@ impl State {
                 quote(&body, 5)
             );
             eprintln!(
-                "libskamandros: a session file left behind is evidence of a process killed without closing the card; the owner checks the board and clears it with `skam card-clear`"
+                "libskamandros: its process is still alive, so the board is in use; a session file left behind by a dead process is reaped automatically, and a wedge marker is cleared only by `skam card-clear`"
             );
             return Err(status);
         }
         Ok(())
+    }
+
+    /// Remove a session file left by a process that is gone, when no wedge
+    /// marker stands beside it.
+    ///
+    /// Returns the removed path and the line to log. A wedge marker makes the
+    /// session evidence, so it is left alone; a live pid means another run owns
+    /// the board, so the session is left to refuse that run.
+    pub fn reap_session(&self) -> Option<(PathBuf, String)> {
+        if self.wedged_path().exists() {
+            return None;
+        }
+        let path = self.session_path();
+        let body = std::fs::read_to_string(&path).ok()?;
+        let pid = body
+            .lines()
+            .find_map(|line| line.strip_prefix("pid "))
+            .map(str::trim)
+            .unwrap_or("");
+        let alive = pid.parse::<u32>().is_ok_and(process_alive);
+        if alive {
+            return None;
+        }
+        let shown = if pid.is_empty() { "unknown" } else { pid };
+        std::fs::remove_file(&path).ok()?;
+        Some((
+            path,
+            format!("stale session from exited pid {shown}, no wedge marker: cleared"),
+        ))
     }
 
     /// Start a session: refuse if one is open or a wedge is recorded, then write
@@ -184,6 +225,7 @@ impl State {
             );
             return Err(status);
         }
+        register_exit_hook(&path);
         Ok(Session {
             path,
             sealed: false,
@@ -310,6 +352,7 @@ impl Session {
     /// clean (a stall latched the device), and the file is evidence.
     pub fn seal(&mut self) {
         self.sealed = true;
+        SEALED.store(true, Ordering::Relaxed);
     }
 
     pub fn path(&self) -> &Path {
@@ -323,6 +366,63 @@ impl Drop for Session {
             let _ = std::fs::remove_file(&self.path);
         }
     }
+}
+
+/// The session file this process opened, for [`clear_session_at_exit`].
+static SESSION_PATH: OnceLock<PathBuf> = OnceLock::new();
+/// Set when a stall sealed the session: the exit hook then leaves it as evidence.
+static SEALED: AtomicBool = AtomicBool::new(false);
+/// The hook is registered once per process.
+static HOOK: std::sync::Once = std::sync::Once::new();
+
+/// Remove this process's session file at exit, unless a stall sealed it.
+///
+/// `Session`'s `Drop` covers an explicit close and an unwinding error path, but
+/// not the one this driver actually uses: the device lives in a `static` for the
+/// process's lifetime (`runtime::DEVICE`), and a `static` is never dropped at
+/// exit. A run that returns an error and lets the process end would leave the
+/// session behind and refuse the next lane, though nothing was wedged — the
+/// defect that cost two owner round trips (zyx2 `NOTES.md`, the datum is pids
+/// 9007 and 9879). `atexit` runs on every normal `exit` (and after `main`
+/// returns), so this is the exit path that actually executes.
+///
+/// It never touches the wedge marker: a sealed session, or one with a marker
+/// beside it, is kept. A SIGKILL or `panic = "abort"` never reaches here; the
+/// wrapper's reap of a dead pid covers those.
+extern "C" fn clear_session_at_exit() {
+    let Some(path) = SESSION_PATH.get() else {
+        return;
+    };
+    clear_session_at(SEALED.load(Ordering::Relaxed), path);
+}
+
+/// The hook's body, by value, so a test can call it without the process globals.
+fn clear_session_at(sealed: bool, path: &Path) {
+    if sealed {
+        return;
+    }
+    if path.with_file_name(WEDGED_FILE).exists() {
+        return;
+    }
+    let _ = std::fs::remove_file(path);
+}
+
+/// Register [`clear_session_at_exit`] once, with this process's session path.
+fn register_exit_hook(path: &Path) {
+    let _ = SESSION_PATH.set(path.to_path_buf());
+    HOOK.call_once(|| {
+        // SAFETY: the hook only removes one file and reads two statics; it runs
+        // after `main` and after normal unwinding, which is exactly `atexit`'s
+        // contract. A failed registration is not fatal: `Session::drop` still
+        // covers an explicit close, and the wrapper reaps a dead pid.
+        unsafe { libc::atexit(clear_session_at_exit) };
+    });
+}
+
+/// Is `pid` a live process? Linux's `/proc` is the answer the wrapper's
+/// `kill -0` gives, with no signal and no unsafe call.
+fn process_alive(pid: u32) -> bool {
+    Path::new(&format!("/proc/{pid}")).exists()
 }
 
 /// Unix seconds; no date formatting dependency, and a person reads a timestamp
@@ -426,8 +526,8 @@ mod tests {
     }
 
     #[test]
-    fn a_session_left_behind_refuses_the_next_open_and_a_clean_drop_clears_it() {
-        let state = scratch("session");
+    fn a_session_left_behind_by_a_live_pid_refuses_the_next_open() {
+        let state = scratch("session-live");
         // A clean session removes its own file.
         {
             let session = state.begin_session().expect("session");
@@ -436,9 +536,11 @@ mod tests {
         }
         assert!(!state.session_path().exists(), "a clean drop clears it");
 
-        // A session that died without dropping is evidence: keep it by hand, as
-        // the process kill does, and the next open must refuse with the pid.
-        let body = format!("pid 4242\nstarted 1795362000\nprogram /x/test\n");
+        // A session whose pid is this live process: another run owns the board.
+        let body = format!(
+            "pid {}\nstarted 1795362000\nprogram /x/test\n",
+            std::process::id()
+        );
         std::fs::write(state.session_path(), &body).expect("session file");
         assert_eq!(state.refuse(), Err(ttStatus::TT_ERROR_DEVICE_WEDGED));
         assert_eq!(
@@ -447,28 +549,111 @@ mod tests {
         );
         let cleared = state.clear();
         assert_eq!(cleared.len(), 1, "only the session was left");
-        assert!(
-            cleared[0]
-                .1
-                .as_deref()
-                .is_some_and(|b| b.contains("pid 4242"))
-        );
+        assert!(cleared[0].1.as_deref().is_some_and(|b| b.contains("pid ")));
         assert!(!state.session_path().exists());
         assert!(state.refuse().is_ok());
     }
 
+    /// The defect this repairs: a returned error killed the process, nothing was
+    /// wedged, and a session with a dead pid refused the next lane (pids 9007 and
+    /// 9879). A dead pid with no marker is reaped; a marker, or a live pid, is
+    /// kept.
+    #[test]
+    fn a_stale_session_from_a_dead_pid_is_reaped_unless_a_marker_stands_beside_it() {
+        let state = scratch("reap");
+        let dead = "pid 4294967295\nstarted 1795362000\nprogram /x/test\n";
+        std::fs::write(state.session_path(), dead).expect("session file");
+        assert!(state.refuse().is_ok(), "a dead-pid session must not refuse");
+        assert!(
+            !state.session_path().exists(),
+            "the dead-pid session is reaped"
+        );
+
+        // The same dead pid with a wedge marker is evidence, not stale state.
+        std::fs::write(state.session_path(), dead).expect("session file");
+        state.write_wedge(&datum()).expect("marker");
+        assert_eq!(state.refuse(), Err(ttStatus::TT_ERROR_DEVICE_WEDGED));
+        assert!(
+            state.session_path().exists(),
+            "the marker keeps the session"
+        );
+        assert!(state.wedged_path().exists(), "the marker is never reaped");
+
+        // A live pid is refused even without a marker.
+        state.clear();
+        let live = format!("pid {}\nstarted 1795362000\n", std::process::id());
+        std::fs::write(state.session_path(), &live).expect("session file");
+        assert_eq!(state.refuse(), Err(ttStatus::TT_ERROR_DEVICE_WEDGED));
+        assert!(
+            state.session_path().exists(),
+            "a live run keeps its session"
+        );
+        state.clear();
+    }
+
+    /// The exit hook is what covers the real shape: the device lives in a
+    /// `static` and is never dropped, so a returned error that ends the process
+    /// leaves the session unless `atexit` removes it. `mem::forget` stands in
+    /// for the never-dropped guard.
+    #[test]
+    fn the_exit_hook_removes_a_leaked_session_and_keeps_a_wedged_one() {
+        let state = scratch("exit-hook");
+        let session = state.begin_session().expect("session");
+        std::mem::forget(session); // the static device: the guard never drops
+        clear_session_at(false, &state.session_path());
+        assert!(
+            !state.session_path().exists(),
+            "atexit removes a session no marker stands beside"
+        );
+
+        // With a marker, the session and the marker both stay.
+        std::fs::write(state.session_path(), "pid 1\n").expect("session");
+        state.write_wedge(&datum()).expect("marker");
+        clear_session_at(false, &state.session_path());
+        assert!(state.session_path().exists(), "a wedged session is kept");
+        assert!(state.wedged_path().exists(), "the marker is never touched");
+
+        // Sealed by a stall, even with no marker file: kept.
+        state.clear();
+        std::fs::write(state.session_path(), "pid 1\n").expect("session");
+        clear_session_at(true, &state.session_path());
+        assert!(state.session_path().exists(), "a sealed session is kept");
+        state.clear();
+    }
+
+    /// A returned `Err` from a function that opened the device drops the guard
+    /// and leaves no session file behind.
+    #[test]
+    fn a_returned_error_after_open_leaves_no_session() {
+        let state = scratch("error-path");
+        fn open_then_fail(state: &State) -> Result<(), &'static str> {
+            let _session = state.begin_session().expect("session");
+            Err("the body refused the program")
+        }
+        assert!(open_then_fail(&state).is_err());
+        assert!(
+            !state.session_path().exists(),
+            "an error return is not evidence of a wedge"
+        );
+        assert!(state.refuse().is_ok(), "the next open proceeds");
+        state.clear();
+    }
+
+    /// A run that wedged seals the session *and* writes the marker; the marker
+    /// alone is what the next open names, and the session is kept beside it.
     #[test]
     fn a_sealed_session_is_kept() {
         let state = scratch("sealed");
         let mut session = state.begin_session().expect("session");
         session.seal();
+        state.write_wedge(&datum()).expect("marker");
         drop(session);
         assert!(
             state.session_path().exists(),
             "evidence survives a wedge close"
         );
         assert_eq!(state.refuse(), Err(ttStatus::TT_ERROR_DEVICE_WEDGED));
-        state.clear();
+        assert_eq!(state.clear().len(), 2, "marker and session both cleared");
     }
 
     #[test]
