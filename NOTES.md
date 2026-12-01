@@ -6898,3 +6898,34 @@ card stall, which is open. zyx2 NOTES carries both wedge reports verbatim.
 The cache itself is now a named hazard for any card verdict: a "cache hit" line
 in a card log means the module under test was compiled by some other library
 state, and a card gate must run with `SKAM_NO_CACHE=1`.
+
+## 2026-12-01: `module.hash` is not determined by the module's content
+
+Found while comparing the module a card run executed against a fresh compile of
+the same sources: both artifacts are 112 496 bytes and `cmp -l` reports **8**
+differing bytes, offsets 9..16 — the hash field alone. Every encoded program, the
+CB plan and the interface tables are byte-identical.
+
+Two compiles of the same sources *today* agree with each other
+(`4c4eb984fb851792`, from two fresh cache dirs), so the lowering is
+reproducible run to run; the earlier artifact from the same sources carries
+`432d39b38fbaff01`. `module_hash` (`src/compile.rs:420`) folds
+`program_end, staging_at, staging_bytes, iface, params.len(), mcast_base,
+mcast_sites, coords` and the encoded programs; the payload holds the programs,
+the CB plan and the tables, so the varying input is one of the fields the
+artifact does not carry (`program_end`, `staging_at`, `staging_bytes`,
+`mcast_base`, `mcast_sites`, `coords`). **Which one is not identified here** —
+that is the next measurement, a print of those seven values from two compiles,
+not a guess.
+
+Two costs, both real:
+
+- The host compile cache is keyed by this hash, so it can never hit across a
+  rebuild of the compiler: every rebuild recompiles every kernel.
+- A stall dump's `program <hash>` (and the `hash.rotate_left(17) ^ (gy<<32) ^ gx`
+  fingerprint NOTES' wedge-matching method inverts) does not match a module
+  compiled by a different build, so the method only works within one build.
+
+No behaviour is claimed from it: the card stall this came from is the launch's,
+not the program's (`zyx2` NOTES: the two artifacts are byte-identical apart from
+that field, and the same program completed once and stalled twice).
