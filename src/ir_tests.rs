@@ -510,6 +510,80 @@ endloop
     );
 }
 
+/// A page read and then written **with the value it was read as** is legal:
+/// the cb hand-off chain (reader copy → cb → compute → cb → packer store → cb →
+/// writer copy) makes the write wait for the read (owner ruling 2026-12-01).
+#[test]
+fn a_page_read_then_written_from_that_read_is_allowed() {
+    const PROGRAM: &str = "\
+grid 1,1
+%px = param_mut f32 2048
+%bi = buffer f32 32,32
+%bo = buffer f32 32,32
+%c1 = const f32 1
+copy 32,32 %bi [0] = %px [0]
+load 32,32 %x = %bi [0]
+%y = add %x %c1
+store 32,32 %bo [0] = %y
+copy 32,32 %px [0] = %bo [0]
+";
+    let k = Kernel::parse(PROGRAM).expect("the update body parses");
+    compile::compile(&k).expect("a dependent in-place update is ordered by the hand-offs");
+}
+
+/// The same order with a value that does **not** come from the read: nothing
+/// orders the writer mover against the reader mover, so the read may see the
+/// write. Refused.
+#[test]
+fn a_page_read_then_written_from_something_else_is_refused() {
+    const PROGRAM: &str = "\
+grid 1,1
+%px = param_mut f32 2048
+%pw = param f32 2048
+%bi = buffer f32 32,32
+%bo = buffer f32 32,32
+copy 32,32 %bi [0] = %px [0]
+load 32,32 %x = %bi [0]
+copy 32,32 %bo [0] = %pw [0]
+load 32,32 %w = %bo [0]
+store 32,32 %px [0] = %w
+";
+    let k = Kernel::parse(PROGRAM).expect("the body parses");
+    assert_eq!(
+        compile::compile(&k).err(),
+        Some(ttStatus::TT_ERROR_PARAM_WRITE_READ),
+        "an unrelated write cannot be ordered after the read"
+    );
+}
+
+/// Read-then-write inside a loop that repeats with the page standing still is a
+/// write-then-read across trips: trip `i`'s write precedes trip `i+1`'s read,
+/// whatever the body's order. This is `gdn_chunk::scan_all_tiles`'s carry.
+#[test]
+fn a_page_read_then_written_inside_a_loop_is_refused() {
+    const PROGRAM: &str = "\
+grid 1,1
+%px = param_mut f32 2048
+%bi = buffer f32 32,32
+%bo = buffer f32 32,32
+%c1 = const f32 1
+%c4 = const i32 4
+%k = loop %c4
+  copy 32,32 %bi [0] = %px [0]
+  load 32,32 %x = %bi [0]
+  %y = add %x %c1
+  store 32,32 %bo [0] = %y
+  copy 32,32 %px [0] = %bo [0]
+endloop
+";
+    let k = Kernel::parse(PROGRAM).expect("the carry body parses");
+    assert_eq!(
+        compile::compile(&k).err(),
+        Some(ttStatus::TT_ERROR_PARAM_WRITE_READ),
+        "a loop carries trip i's write into trip i+1's read"
+    );
+}
+
 /// The control: the same body, but the read names a page the launch did not
 /// write. It still compiles — the refusal counts pages, it does not reject the
 /// parameter.

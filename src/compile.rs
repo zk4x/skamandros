@@ -3,7 +3,6 @@
 
 //! Rendering a machine kernel into the module a launch runs.
 
-use std::collections::BTreeMap;
 
 use crate::encode;
 use crate::ir::{BOp, Kernel, Op, OpId, RegShape};
@@ -522,7 +521,7 @@ pub fn written_params(k: &Kernel) -> Vec<u32> {
 /// page, so its page is the row index divided by 32; the division is only
 /// taken when the row's page can be read off the index expression (a constant,
 /// `p * 32 + r` with `r < 32`, or `p * 32`), never guessed.
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Debug)]
 enum Page {
     Const(i32),
     Expr(OpId),
@@ -644,56 +643,87 @@ fn same_page(k: &Kernel, a: Page, b: Page) -> bool {
     }
 }
 
-/// Refuse a program that writes a `param_mut` page and reads the same page
-/// back inside one launch.
-///
-/// The writer mover performs the write and the reader mover the read, and the
-/// two roles run concurrently: there is no fence op in this IR and no cb
-/// hand-off that carries DRAM write visibility from one to the other (the
-/// cb counters only order page ownership, and the staging cb of a `store` and
-/// of a `load` are distinct layouts). So a read of a page this launch wrote
-/// can issue before the write has drained.
-///
-/// Datum: the loader's conv-tap deinterleave body wrote a `param_mut` DRAM page
-/// and then read a row of it in the same launch; the card reported
-/// `TT_ERROR_FIRMWARE_TIMEOUT: tile (1, 2) did not acknowledge generation
-/// 179362 at 0x4152c within 60s`. The repair is a separate launch (write, then
-/// read), never a fence inserted here: a fence is a scheduling decision the
-/// program owns.
-///
-/// The check runs before `add_movers`, where the program's own loops are still
-/// one list, so a write and a read in one loop body name the same induction.
-/// It compares pages, not parameters: writing page 0 and reading page 1 is
-/// legal and compiles.
-fn check_param_write_read(k: &Kernel) -> Result<(), ttStatus> {
-    let mut ordinal = BTreeMap::new();
-    let mut next = 0u32;
-    for (id, op) in k.ops() {
-        if matches!(op, Op::Param { .. } | Op::Variable { .. }) {
-            ordinal.insert(id, next);
-            next += 1;
-        }
+/// Whether an expression mentions a loop's induction value.
+fn mentions(k: &Kernel, value: OpId, loop_op: OpId) -> bool {
+    if value == loop_op {
+        return true;
     }
-    let mut writes: BTreeMap<OpId, Vec<(OpId, Page)>> = BTreeMap::new();
-    let mut reads: BTreeMap<OpId, Vec<(OpId, Page)>> = BTreeMap::new();
+    match *k.at(value) {
+        Op::Const { .. } | Op::Variable { .. } | Op::Param { .. } | Op::GridCoord { .. } => false,
+        _ => k.at(value).parameters().any(|id| mentions(k, id, loop_op)),
+    }
+}
+
+/// Refuse the page orderings a single launch cannot make safe (owner ruling
+/// 2026-12-01).
+///
+/// A parameter page may be:
+/// - **read only** — an input;
+/// - **written only** — an output;
+/// - **read, then written** — an in-place update, **and only when the value
+///   written depends on the value read**. The cb hand-off chain (reader copy →
+///   cb → compute → cb → packer store → cb → writer copy) is the only ordering
+///   between the two movers there is: it makes the write wait for the read, so
+///   no read afterwards and no reordering can see a half-updated page. A write
+///   whose value does *not* come from the read has no such chain, and the
+///   writer mover can overtake the reader mover.
+/// - **never written, then read** — a write followed by a read of the same page
+///   is unordered *in every case*: the two movers are separate RISCs with
+///   separate queues, no fence op exists and no cb hand-off carries DRAM write
+///   visibility from the writer to the reader. That is the shape that wedged
+///   the card at tile (1, 2) `0x4152c` (the conv-tap body) and again at
+///   `0x4070c` (`gdn_chunk::scan_all_tiles`'s state carry, `zyx2` NOTES A2).
+///
+/// Program order is not enough for the same reason: a read and a write inside
+/// the same loop touch the same page on different trips when the page does not
+/// move with the induction, so the write of trip `i` is followed by the read of
+/// trip `i+1` whatever the body's order. The check records each access with its
+/// enclosing loops and its page expression, and a page that does not move with
+/// a loop's induction is one page for that loop.
+///
+/// Cross-launch reuse is untouched: the KV cache reads pages one launch wrote
+/// another, and the launch handshake (the first-write stall) is what orders
+/// those, not this rule.
+fn check_param_write_read(k: &Kernel) -> Result<(), ttStatus> {
+    /// `(parameter, page)` a value or a cb page came from.
+    type Deps = std::collections::BTreeSet<(OpId, Page)>;
+
+    #[derive(Clone, Copy, PartialEq, Eq)]
+    enum Kind {
+        Read,
+        Write,
+    }
+
+    struct Access {
+        at: OpId,
+        kind: Kind,
+        param: OpId,
+        page: Page,
+        /// The enclosing loops, outermost first.
+        loops: Vec<OpId>,
+        /// For a write: the parameter pages its value comes from.
+        deps: Deps,
+    }
+
+    let report = std::env::var_os("SKAM_LOG_WRITE_READ").is_some();
+    let mut accesses: Vec<Access> = Vec::new();
+    let mut vals: std::collections::BTreeMap<OpId, Deps> = std::collections::BTreeMap::new();
+    let mut locs: std::collections::BTreeMap<(OpId, Page), Deps> = std::collections::BTreeMap::new();
+    let mut loop_stack: Vec<OpId> = Vec::new();
+
+    let deps_of = |vals: &std::collections::BTreeMap<OpId, Deps>, id: OpId| -> Deps {
+        vals.get(&id).cloned().unwrap_or_default()
+    };
+    let loc_of = |locs: &std::collections::BTreeMap<(OpId, Page), Deps>, buffer: OpId, page: Page| -> Deps {
+        locs.get(&(buffer, page)).cloned().unwrap_or_default()
+    };
+
     for (at, op) in k.ops() {
-        // A `copy` moves a page through a mover, so its destination is a DRAM
-        // write **whatever the declaration says**: a read of that page in this
-        // launch races it. A `store` is the packer's: into a `param_mut` it is
-        // the same DRAM write, and into a read-only `param` it only fills the
-        // page in L1 (a `copy` of the same page is what publishes it —
-        // `gdn_chunk`'s state carry is the shape this check missed while it
-        // required `param_mut`; `zyx2` `NOTES.md` A2).
-        let mutable = |id: OpId| matches!(*k.at(id), Op::Param { mutable: true, .. });
-        let is_param = |id: OpId| matches!(*k.at(id), Op::Param { .. } | Op::Variable { .. });
-        let site = |sites: &mut BTreeMap<OpId, Vec<(OpId, Page)>>, param, offset, shape| {
-            if is_param(param)
-                && let Some(page) = param_page(k, offset, shape)
-            {
-                sites.entry(param).or_default().push((at, page));
-            }
-        };
         match *op {
+            Op::Loop { .. } => loop_stack.push(at),
+            Op::EndLoop => {
+                loop_stack.pop();
+            }
             Op::Copy {
                 dst,
                 src,
@@ -702,17 +732,65 @@ fn check_param_write_read(k: &Kernel) -> Result<(), ttStatus> {
                 shape,
                 ..
             } => {
-                site(&mut writes, dst, dst_offset, shape);
-                site(&mut reads, src, src_offset, shape);
+                let dst_page = param_page(k, dst_offset, shape);
+                let src_page = param_page(k, src_offset, shape);
+                let src_deps = match (k.info(src).kind, src_page) {
+                    (crate::ir::ValueKind::Param, Some(page)) => {
+                        // A reader copy: the cb page now holds that parameter
+                        // page.
+                        let mut d = Deps::new();
+                        d.insert((src, page));
+                        if let (crate::ir::ValueKind::Buffer, Some(dp)) = (k.info(dst).kind, dst_page) {
+                            locs.insert((dst, dp), d.clone());
+                        }
+                        accesses.push(Access {
+                            at,
+                            kind: Kind::Read,
+                            param: src,
+                            page,
+                            loops: loop_stack.clone(),
+                            deps: Deps::new(),
+                        });
+                        d
+                    }
+                    (crate::ir::ValueKind::Buffer, Some(page)) => loc_of(&locs, src, page),
+                    _ => Deps::new(),
+                };
+                match (k.info(dst).kind, dst_page) {
+                    (crate::ir::ValueKind::Buffer, Some(page)) => {
+                        locs.insert((dst, page), src_deps.clone());
+                    }
+                    (crate::ir::ValueKind::Param, Some(page)) => accesses.push(Access {
+                        at,
+                        kind: Kind::Write,
+                        param: dst,
+                        page,
+                        loops: loop_stack.clone(),
+                        deps: src_deps,
+                    }),
+                    _ => {}
+                }
             }
             Op::Store {
+                src,
                 buffer,
                 offset,
                 shape,
-                ..
             } => {
-                if mutable(buffer) {
-                    site(&mut writes, buffer, offset, shape);
+                let page = param_page(k, offset, shape);
+                match (k.info(buffer).kind, page) {
+                    (crate::ir::ValueKind::Buffer, Some(page)) => {
+                        locs.insert((buffer, page), deps_of(&vals, src));
+                    }
+                    (crate::ir::ValueKind::Param, Some(page)) => accesses.push(Access {
+                        at,
+                        kind: Kind::Write,
+                        param: buffer,
+                        page,
+                        loops: loop_stack.clone(),
+                        deps: deps_of(&vals, src),
+                    }),
+                    _ => {}
                 }
             }
             Op::Load {
@@ -720,26 +798,151 @@ fn check_param_write_read(k: &Kernel) -> Result<(), ttStatus> {
                 offset,
                 shape,
                 ..
-            } => site(&mut reads, buffer, offset, shape),
-            _ => {}
+            } => {
+                let page = param_page(k, offset, shape);
+                match (k.info(buffer).kind, page) {
+                    (crate::ir::ValueKind::Param, Some(page)) => {
+                        let mut d = Deps::new();
+                        d.insert((buffer, page));
+                        vals.insert(at, d);
+                        accesses.push(Access {
+                            at,
+                            kind: Kind::Read,
+                            param: buffer,
+                            page,
+                            loops: loop_stack.clone(),
+                            deps: Deps::new(),
+                        });
+                    }
+                    (crate::ir::ValueKind::Buffer, Some(page)) => {
+                        let d = loc_of(&locs, buffer, page);
+                        vals.insert(at, d);
+                    }
+                    _ => {}
+                }
+            }
+            _ => {
+                let mut d = Deps::new();
+                for operand in k.at(at).parameters() {
+                    if let Some(from) = vals.get(&operand) {
+                        d.extend(from.iter().copied());
+                    }
+                }
+                if !d.is_empty() {
+                    vals.insert(at, d);
+                }
+            }
         }
     }
-    for (param, writes) in writes {
-        let Some(reads) = reads.get(&param) else {
-            continue;
-        };
-        for &(write, write_page) in &writes {
-            for &(read, read_page) in reads {
-                if !same_page(k, write_page, read_page) {
-                    continue;
+
+    // The trip count of a loop, when it is a constant; a non-constant bound is
+    // a loop that may run more than once.
+    let trips = |loop_op: OpId| -> i64 {
+        match *k.at(loop_op) {
+            Op::Loop { bound, .. } => k.const_i32(bound).map(i64::from).unwrap_or(2),
+            _ => 2,
+        }
+    };
+    let page_expr = |page: Page| -> Option<OpId> {
+        match page {
+            Page::Const(_) => None,
+            Page::Expr(id) => Some(id),
+        }
+    };
+    // Whether a read is ordered after a write by the program alone: either the
+    // write is earlier in the straight line, or the two sit inside a loop that
+    // repeats with the page standing still (trip i's write precedes trip i+1's
+    // read).
+    let read_after_write = |w: &Access, r: &Access| -> Option<Option<OpId>> {
+        if w.at < r.at {
+            return Some(None);
+        }
+        for &w_loop in &w.loops {
+            if !r.loops.contains(&w_loop) || trips(w_loop) <= 1 {
+                continue;
+            }
+            let moves = match page_expr(w.page) {
+                Some(expr) => mentions(k, expr, w_loop),
+                None => false,
+            };
+            if !moves {
+                return Some(Some(w_loop));
+            }
+        }
+        None
+    };
+
+    let name = |param: OpId| {
+        k.names
+            .get(&param)
+            .map(String::as_str)
+            .map(|name| format!("%{name}"))
+            .unwrap_or_else(|| format!("%{param}"))
+    };
+    let ordinal = |param: OpId| -> u32 {
+        let mut n = 0u32;
+        for (id, op) in k.ops() {
+            if matches!(op, Op::Param { .. } | Op::Variable { .. }) {
+                if id == param {
+                    return n;
+                }
+                n += 1;
+            }
+        }
+        u32::MAX
+    };
+
+    for w in accesses.iter().filter(|a| a.kind == Kind::Write) {
+        for r in accesses.iter().filter(|a| a.kind == Kind::Read) {
+            if w.param != r.param || !same_page(k, w.page, r.page) {
+                continue;
+            }
+            if let Some(loop_op) = read_after_write(w, r) {
+                if report {
+                    eprintln!(
+                        "libskamandros: write@{} read@{} param {} page {:?} loop {loop_op:?}",
+                        w.at, r.at, w.param, w.page
+                    );
                 }
                 let status = ttStatus::TT_ERROR_PARAM_WRITE_READ;
-                let name = k.names.get(&param).map(String::as_str).unwrap_or("?");
-                let ordinal = ordinal.get(&param).copied().unwrap_or(u32::MAX);
                 eprintln!(
-                    "libskamandros: {status}: parameter {ordinal} ({name}, {param:?}) is written at op {write:?} and read back at op {read:?} in the same launch on the same page; no fence or hand-off separates the writer mover's write from the reader mover's read. Split the write and the read into two launches."
+                    "libskamandros: {status}: parameter {} ({}, {:?}) is written at op {w:?} and read back at op {r:?} in the same launch on the same page{}; no fence or hand-off separates the writer mover's write from the reader mover's read. Split the write and the read into two launches.",
+                    ordinal(w.param),
+                    name(w.param),
+                    w.param,
+                    match loop_op {
+                        None => String::new(),
+                        Some(id) => format!(" (both inside loop {id:?}, whose page does not move with the induction, so trip i's write precedes trip i+1's read)"),
+                    },
+                    w = w.at,
+                    r = r.at,
                 );
                 return Err(status);
+            }
+            // Read then write: legal only when the write's value comes from
+            // that read, i.e. the cb hand-off chain orders them.
+            if w.at > r.at {
+                let sourced = w.deps.iter().any(|&(param, page)| {
+                    param == r.param && same_page(k, page, r.page)
+                });
+                if report {
+                    eprintln!(
+                        "libskamandros: read@{} write@{} param {} page {:?} sourced {sourced}",
+                        r.at, w.at, w.param, w.page
+                    );
+                }
+                if !sourced {
+                    let status = ttStatus::TT_ERROR_PARAM_WRITE_READ;
+                    eprintln!(
+                        "libskamandros: {status}: parameter {} ({}, {:?}) is read at op {r:?} and written later at op {w:?} on the same page, but the value written does not come from that read; with no cb hand-off between the reader mover's load and the writer mover's store, nothing orders them, so the read may see the written page. Either write a value computed from the read, or use a different page.",
+                        ordinal(w.param),
+                        name(w.param),
+                        w.param,
+                        r = r.at,
+                        w = w.at,
+                    );
+                    return Err(status);
+                }
             }
         }
     }

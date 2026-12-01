@@ -16728,3 +16728,117 @@ fn a_loop_body_whose_last_op_is_a_store_lands_it() {
         "the loop body's tail store did not land: {bad_loop} of 2048 (page 0: {page0_loop}, page 1: {page1_loop})"
     );
 }
+
+// ---------------------------------------------------------------------------
+// A1's bisect: which part of the shape loses the loop body's last store?
+// ---------------------------------------------------------------------------
+//
+// Every fixture below is an **identity** body (page p of the output must equal
+// page p of the input) except the `k_dec` pair, which is compared against its
+// own twin with the store moved off the body's tail. `zk4x`'s `k_dec_t` lost
+// exactly the last of four pages per head in 31 of 32 sub-chunks where the body
+// ended in a transpose store at a runtime page base.
+
+const TAIL_FOLDED_ONE_LEVEL: &str = "\
+grid 1,1
+%in = param f32 4096
+%out = param_mut f32 4096
+%bi = buffer f32 32,32
+%c4 = const i32 4
+%k = loop %c4
+  copy 32,32 %bi [0] = %in [%k]
+  load 32,32 %v = %bi [0]
+  store 32,32 %out [%k] = %v
+endloop
+";
+
+const TAIL_RUNTIME_ONE_LEVEL: &str = "\
+grid 2,1
+%in = param f32 8192
+%out = param_mut f32 8192
+%bi = buffer f32 32,32
+%c4 = const i32 4
+%x = grid.x
+%xb = mul %x %c4
+%k = loop %c4
+  %p = add %xb %k
+  copy 32,32 %bi [0] = %in [%p]
+  load 32,32 %v = %bi [0]
+  store 32,32 %out [%p] = %v
+endloop
+";
+
+const TAIL_RUNTIME_TWO_LEVEL: &str = "\
+grid 2,1
+%in = param f32 16384
+%out = param_mut f32 16384
+%bi = buffer f32 32,32
+%c2 = const i32 2
+%c4 = const i32 4
+%c8 = const i32 8
+%x = grid.x
+%xb = mul %x %c8
+%s = loop %c2
+  %sb = mul %s %c4
+  %b0 = add %xb %sb
+  %k = loop %c4
+    %p = add %b0 %k
+    copy 32,32 %bi [0] = %in [%p]
+    load 32,32 %v = %bi [0]
+    store 32,32 %out [%p] = %v
+  endloop
+endloop
+";
+
+fn distinct_pages(f32_pages: usize) -> Vec<u8> {
+    let mut out = Vec::with_capacity(f32_pages * 1024 * 4);
+    for p in 0..f32_pages {
+        for i in 0..1024 {
+            let v = (p * 1024 + i) as f32 * 0.25 - 3.0;
+            out.extend_from_slice(&v.to_le_bytes());
+        }
+    }
+    out
+}
+
+fn run_pages(program: &str, pages: usize) -> Vec<f32> {
+    let bytes = distinct_pages(pages);
+    let (got, _) = run_kernel_launches(program, &[], &[&bytes], &[], bytes.len(), 1);
+    got.chunks_exact(4)
+        .map(|c| f32::from_le_bytes(c.try_into().unwrap()))
+        .collect()
+}
+
+fn bad_pages(got: &[f32], want: &[f32], pages: usize, label: &str) -> Vec<usize> {
+    let mut bad = Vec::new();
+    for p in 0..pages {
+        if got[p * 1024..(p + 1) * 1024]
+            .iter()
+            .zip(&want[p * 1024..(p + 1) * 1024])
+            .any(|(a, b)| a.to_bits() != b.to_bits())
+        {
+            bad.push(p);
+        }
+    }
+    eprintln!("  {label}: {} of {pages} pages differ {bad:?}", bad.len());
+    bad
+}
+
+fn identity_mismatch(program: &str, pages: usize, label: &str) -> Vec<usize> {
+    let want: Vec<f32> = distinct_pages(pages)
+        .chunks_exact(4)
+        .map(|c| f32::from_le_bytes(c.try_into().unwrap()))
+        .collect();
+    let got = run_pages(program, pages);
+    bad_pages(&got, &want, pages, label)
+}
+
+#[test]
+fn the_loop_tail_store_bisect() {
+    let folded = identity_mismatch(TAIL_FOLDED_ONE_LEVEL, 4, "folded, one level");
+    let one = identity_mismatch(TAIL_RUNTIME_ONE_LEVEL, 8, "runtime base, one level");
+    let two = identity_mismatch(TAIL_RUNTIME_TWO_LEVEL, 16, "runtime base, two levels");
+    assert_eq!(folded.len(), 0, "the folded control is wrong: {folded:?}");
+    assert_eq!(one.len(), 0, "one level at a runtime base is wrong: {one:?}");
+    assert_eq!(two.len(), 0, "two levels at a runtime base is wrong: {two:?}");
+}
