@@ -2472,6 +2472,40 @@ impl Kernel {
         self.insert_accesses(&mut p)?;
         self.coalesce_bodies(&mut p)?;
         self.apply_edits(p)?;
+        if std::env::var_os("SKAM_LOG_SYNC").is_some() {
+            // The hand-offs as they stand after coalescing: one line per cb
+            // access and per wait/reserve/push/pop, in program order.
+            for (id, op) in self.ops() {
+                match *op {
+                    Op::Wait { cb, n } | Op::Reserve { cb, n } | Op::Push { cb, n } | Op::Pop { cb, n } => {
+                        eprintln!(
+                            "sync_cbs: {id} {op:?} ({:?})",
+                            self.names.get(&cb)
+                        );
+                    }
+                    Op::Loop { bound, .. } => eprintln!(
+                        "sync_cbs: {id} LOOP bound {:?}",
+                        self.const_i32(bound)
+                    ),
+                    Op::EndLoop => eprintln!("sync_cbs: {id} ENDLOOP"),
+                    Op::Load { buffer, .. } | Op::Store { buffer, .. } => {
+                        eprintln!(
+                            "sync_cbs: {id} {op:?} ({:?})",
+                            self.names.get(&buffer)
+                        );
+                    }
+                    Op::Copy { dst, src, dst_offset, .. } => {
+                        eprintln!(
+                            "sync_cbs: {id} {op:?} ({:?} -> {:?})",
+                            self.names.get(&src),
+                            self.names.get(&dst)
+                        );
+                        let _ = dst_offset;
+                    }
+                    _ => {}
+                }
+            }
+        }
         Ok(())
     }
 }

@@ -16842,3 +16842,129 @@ fn the_loop_tail_store_bisect() {
     assert_eq!(one.len(), 0, "one level at a runtime base is wrong: {one:?}");
     assert_eq!(two.len(), 0, "two levels at a runtime base is wrong: {two:?}");
 }
+
+// ---------------------------------------------------------------------------
+// The loop-carried L1 region (`gdn_chunk::scan_all_tiles`'s delta state)
+// ---------------------------------------------------------------------------
+//
+// The region is filled through a one-page staging cb (the reader's copy, then
+// the pack's store, so no page has two producer roles), carried through a loop
+// whose bodies read and rewrite pages of it, and published once after the loop.
+// The block the hand-offs use is the region's own page count, so each body
+// waits and pops the whole region and reserves it again -- the shape
+// `sync_cbs` emits for `%bsall`.
+
+fn carry_pages(program: &str) -> (Vec<u8>, Vec<u8>) {
+    let n = 4;
+    let bytes = distinct_pages(n);
+    let (got, _) = run_kernel_launches(program, &[], &[&bytes], &[], bytes.len(), 1);
+    (bytes, got)
+}
+
+fn carry_program(region_pages: usize) -> String {
+    let mut s = String::from("grid 1,1\n%ps = param f32 4096\n%po = param_mut f32 4096\n%bi = buffer f32 32,32\n");
+    s.push_str(&format!("%bs = buffer f32 32,{}\n", 32 * region_pages));
+    s.push_str("%bo = buffer f32 32,32\n");
+    s.push_str("%c1 = const f32 1\n%c4 = const i32 4\n%c2 = const i32 2\n");
+    for page in 0..4 {
+        s.push_str(&format!("copy 32,32 %bi [0] = %ps [{page}]\n"));
+        s.push_str(&format!("load 32,32 %v{page} = %bi [0]\n"));
+        s.push_str(&format!("store 32,32 %bs [{page}] = %v{page}\n"));
+    }
+    s.push_str("%k = loop %c2\n  %p = mul %k %c2\n  load 32,32 %x = %bs [%p]\n  %y = add %x %c1\n  store 32,32 %bs [%p] = %y\nendloop\n");
+    for page in 0..4 {
+        s.push_str(&format!("load 32,32 %w{page} = %bs [{page}]\n"));
+        s.push_str(&format!("store 32,32 %bo [0] = %w{page}\n"));
+        s.push_str(&format!("copy 32,32 %po [{page}] = %bo [0]\n"));
+    }
+    s
+}
+
+#[test]
+fn a_loop_carried_region_publishes_the_carried_pages() {
+    let (input, got) = carry_pages(&carry_program(4));
+    let want: Vec<f32> = input
+        .chunks_exact(4)
+        .map(|c| f32::from_le_bytes(c.try_into().unwrap()))
+        .collect();
+    let got: Vec<f32> = got
+        .chunks_exact(4)
+        .map(|c| f32::from_le_bytes(c.try_into().unwrap()))
+        .collect();
+    assert_eq!(got.len(), want.len(), "the publish wrote {} values", got.len());
+    for page in 0..4 {
+        let bumped = page % 2 == 0;
+        for i in 0..1024 {
+            let at = page * 1024 + i;
+            let expect = if bumped { want[at] + 1.0 } else { want[at] };
+            assert_eq!(
+                got[at], expect,
+                "page {page} element {i}: got {} want {expect}",
+                got[at]
+            );
+        }
+    }
+}
+
+/// The chunk's own carry shape, scaled to one head and one addition: a
+/// 16-page region, filled page by page through the staging cb, four sub-chunk
+/// trips each walking the four columns, each body reading its column's four
+/// pages (`kk * vt + n`) and rewriting them, and a publish of all sixteen after
+/// the loop. The block the hand-offs use is the region's 16 pages.
+fn carry_panel_program() -> String {
+    let mut s = String::from(
+        "grid 1,1\n%ps = param f32 16384\n%po = param_mut f32 16384\n%bi = buffer f32 32,32\n%bo = buffer f32 32,32\n%bs = buffer f32 32,512\n%c1 = const f32 1\n%c4 = const i32 4\n",
+    );
+    for page in 0..16 {
+        s.push_str(&format!("copy 32,32 %bi [0] = %ps [{page}]\n"));
+        s.push_str(&format!("load 32,32 %v{page} = %bi [0]\n"));
+        s.push_str(&format!("store 32,32 %bs [{page}] = %v{page}\n"));
+    }
+    for kk in 0..4 {
+        s.push_str(&format!("%k{kk} = const i32 {kk}\n"));
+    }
+    s.push_str("%sf = loop %c4\n  %n = loop %c4\n");
+    for kk in 0..4 {
+        s.push_str(&format!("    %i{kk} = mul %c4 %k{kk}\n"));
+        s.push_str(&format!("    %x{kk}a = add %i{kk} %n\n"));
+        s.push_str(&format!("    load 32,32 %r{kk}a = %bs [%x{kk}a]\n"));
+        s.push_str(&format!("    %y{kk}a = add %r{kk}a %c1\n"));
+        s.push_str(&format!("    store 32,32 %bs [%x{kk}a] = %y{kk}a\n"));
+    }
+    s.push_str("  endloop\nendloop\n");
+    for page in 0..16 {
+        s.push_str(&format!("load 32,32 %w{page} = %bs [{page}]\n"));
+        s.push_str(&format!("store 32,32 %bo [0] = %w{page}\n"));
+        s.push_str(&format!("copy 32,32 %po [{page}] = %bo [0]\n"));
+    }
+    s
+}
+
+/// A carried region whose hand-off block is the **whole region** (16 pages of
+/// 16) cannot be double-buffered: the pack's `Reserve(16)` for the pages it is
+/// about to rewrite needs the same body's `Pop(16)`, which sits after the
+/// matmuls that consumed the loaded pages. The roles' waits form a cycle, and
+/// the compiler refuses the program (`TT_ERROR_PACING_DEADLOCK`) instead of
+/// launching it. This is the shape `gdn_chunk::scan_all_tiles` had when it
+/// stalled the simulator (and, earlier, the card): a region with no headroom
+/// over its block.
+#[test]
+fn a_loop_carried_panel_with_no_headroom_is_refused() {
+    // Compile only: the refusal is the datum, so the program never reaches a
+    // launch.
+    let text = carry_panel_program();
+    let lib = library();
+    let compile: Symbol<Compile> = unsafe { lib.get(b"ttCompile\0") }.expect("ttCompile");
+    let free: Symbol<Free> = unsafe { lib.get(b"ttFree\0") }.expect("ttFree");
+    let mut module: *mut c_void = std::ptr::null_mut();
+    let mut err: *mut c_char = std::ptr::null_mut();
+    let code = unsafe { compile(text.as_ptr().cast(), text.len(), &mut module, &mut err) };
+    assert_ne!(code, TT_OK, "the carried panel with no headroom must not compile");
+    assert!(
+        unsafe { std::ffi::CStr::from_ptr(err) }
+            .to_string_lossy()
+            .contains("TT_ERROR_PACING_DEADLOCK"),
+        "the refusal names the cycle: {}",
+        take_error(&free, err)
+    );
+}
