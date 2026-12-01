@@ -4379,9 +4379,9 @@ impl Device {
                 if self.link.is_simulated() {
                     eprintln!(
                         "libskamandros: {status}: tile ({}, {}) did not acknowledge generation {generation} at {at:#x} within the simulator's {} simulated-cycle launch budget: the word is static at {held:#010x}, status {state:#010x} panic {panic}; this is a budget, not a wall clock — a body this long cannot be gated on the simulator",
-                        budget(),
                         self.tile.x(),
-                        self.tile.y()
+                        self.tile.y(),
+                        budget()
                     );
                 } else {
                     eprintln!(
