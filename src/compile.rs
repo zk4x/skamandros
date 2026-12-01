@@ -605,6 +605,19 @@ fn param_page(k: &Kernel, offset: OpId, shape: [crate::ir::Dim; 2]) -> Option<Pa
     }
 }
 
+/// The accumulator an op writes, if it writes one: `matmul %acc a b` and its
+/// siblings compute into `%acc`, so after the op both it and the op itself
+/// carry the result's dependencies.
+fn written_acc(op: &crate::ir::Op) -> Option<OpId> {
+    match *op {
+        crate::ir::Op::Matmul { acc, .. }
+        | crate::ir::Op::AccBinary { acc, .. }
+        | crate::ir::Op::Sum { acc, .. }
+        | crate::ir::Op::Max { acc, .. } => Some(acc),
+        _ => None,
+    }
+}
+
 /// Do two page expressions name the same page? Equal ids are the common case
 /// (one loop induction); constants compare by value; otherwise the expression
 /// trees are compared structurally, with a loop induction's bound standing in
@@ -866,7 +879,18 @@ fn check_param_write_read(k: &Kernel) -> Result<(), ttStatus> {
                     }
                 }
                 if !d.is_empty() {
-                    vals.insert(at, d);
+                    vals.insert(at, d.clone());
+                }
+                // An accumulator is written by the op that names it, so it
+                // holds that op's result: it carries the same dependencies.
+                // Without this a `store ... = %acc` loses the chain the read
+                // established (the chunked scan's read-then-write of `%ps` —
+                // `nkd @ S`, `dl @ S`, `k_dec_t @ v_new` — is refused as
+                // unsourced even though every term derives from the read).
+                if let Some(acc) = written_acc(k.at(at)) {
+                    if !d.is_empty() {
+                        vals.insert(acc, d);
+                    }
                 }
             }
         }
