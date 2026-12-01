@@ -6829,3 +6829,54 @@ the parse/page/`is_packed` gate, the forced-exponent + descriptor-bit config
 gate, and `programs/bf4_gemm.ir` compiling with a `Src` unpack of `Bf4`, no
 `Dst` unpack, and an `MVMUL` reading it). e2e on
 `vendor/libttsim_bh.so` **122 passed / 0 failed / 46 ignored**. No card run.
+
+## Session 2026-12-01: a mover's scratch pool held the mover's own loop counters; and the loop-carried release
+
+Two changes in the compiler, both found by making the chunked delta scan
+(`zyx2`'s `gdn_chunk::scan_all_tiles`) one launch with the state in L1.
+
+**1. `Pool::mover`: a mover index never resolves on a mover loop counter
+(`src/lower.rs`).** `SCRATCH` (the bound/domain pool) and `STAGE_POOL` (the
+unpack role's computed-scalar pool) both contain `A3`/`A4`, and those are
+`MOVER_PAIRS[1]` — a mover's depth-1 loop *index* and *limit*, because `t5` is
+the movers' NIU base so the movers count in `a1`/`a2` then `a3`/`a4`. `SCRATCH`
+is documented as disjoint from the **compute** pairs (`t4`/`t5`, `a7`/`a1`,
+`s0..s9`), which it is; it is not disjoint from the movers'. A page index
+resolved with it inside a nested mover loop could therefore take the enclosing
+loop's own counter as scratch. `Pool::mover(regs)` filters every `MOVER_PAIRS`
+register and is now used by the `Load` arm (Unpack), the `Store` arm (Pack) and
+`stage_computed_scalar`; `copy_to` already used `MOVER_POOL`, which is disjoint
+by construction. Test `lower::tests::a_mover_scratch_pool_never_hands_out_a_loop_counter`.
+
+Boundary, measured: this is a **latent** hazard, not the cause of the wrong
+values that led here. Reverting the filter (`Pool::mover` = `Pool::new`) leaves
+the production-shape gate green — `o 0 of 786432` differ, state `0 of 786432`
+differ — because `Pool::take` pops from the end and a shallow index expression
+only ever reaches `T3`/`A5`. A deeper expression (three live temporaries) would
+reach `A3`. The filter costs nothing at run time and closes the class.
+
+**2. `sync_cbs`: a loop-carried cb's release belongs inside the trip
+(`src/sync_cbs.rs`, `insert_accesses`).** For a block cb whose pages the body
+itself rewrites, the pop was hoisted to the loop's end — i.e. to *after* the
+trip's own push — so `available` was 0 when the next trip waited and the
+epilogue read found the pages freed. Measured on the 4-page carry
+(`cb 43`, `%bsup`, `tt=4`, `ct=1`): `TT_ERROR_CB_UNBALANCED`, `-48 pages
+monomial []`, i.e. a 16-page leak per launch (4 per column). The rule now is:
+`above_body && the cb is written at the read's own stack` ⇒ the pop is anchored
+at the read's last `Src` reader, not at `end_of(the reading loop)`.
+Boundary: the shipped body carries the state in **1-page** cbs, one a K tile,
+which take the pass's *existing* per-access path and its `pages == 1`
+loop-carried-spill rule; this change is therefore not exercised by the final
+launch and its necessity was measured only on the block form. It is kept
+because it is the recorded repair for that form and because the owner ordered
+the pair.
+
+**`SKAM_CB_DUMP` now names the cb.** `decl {id}` prints `k.names.get(&id)` when
+the kernel carries a name (it is usually `None` after the rewrites, but the
+line costs nothing and a named decl is what a reader needs first).
+
+**e2e is RED for an environment reason, not a change:** `cargo test --test e2e`
+ends in 1.15 s with 17 passed / 109 failed, every failure being
+`error: profile 75ccc860b347b0e8 is not defined` — a nested-cargo profile name
+that does not exist in this workspace, before any device work. `cargo test
+--lib` is green: 232 passed, 0 failed, 3 ignored (including the new test).

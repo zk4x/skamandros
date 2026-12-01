@@ -170,6 +170,35 @@ impl Pool {
         }
     }
 
+    /// A **mover** role's scratch: the given registers minus every mover loop
+    /// counter.
+    ///
+    /// [`SCRATCH`] and [`STAGE_POOL`] are disjoint from the *compute* roles'
+    /// pairs (`t4`/`t5`, `a7`/`a1`, then the callee-saved bank), but a mover
+    /// counts in `a1`/`a2` and then `a3`/`a4` ([`MOVER_PAIRS`]) because `t5` is
+    /// its NIU base. `a3` and `a4` are in both `SCRATCH` and `STAGE_POOL`, so a
+    /// mover that resolved an index with either handed out its own depth-1
+    /// induction register as a scratch: the loop counter was overwritten and
+    /// every later trip — and every later read of the induction — computed with
+    /// the wrong value. That is how a nested mover loop's page indices went
+    /// wrong (the chunked scan's `gdn_chunk::scan_all_tiles`: all 768 output
+    /// pages wrong, and right as soon as the inner page index was a constant).
+    /// The invariant is by construction here, not by the caller remembering
+    /// which table is disjoint from which.
+    fn mover(regs: &[u8]) -> Pool {
+        let counters: Vec<u8> = MOVER_PAIRS
+            .iter()
+            .flat_map(|(index, limit)| [*index, *limit])
+            .collect();
+        Pool {
+            free: regs
+                .iter()
+                .copied()
+                .filter(|reg| !counters.contains(reg))
+                .collect(),
+        }
+    }
+
     fn take(&mut self) -> Result<u8, ttStatus> {
         self.free
             .pop()
@@ -1669,7 +1698,7 @@ fn lower_with(k: &Kernel, data_base: u32, target: Target) -> Result<MachineKerne
                         );
                         return Err(ttStatus::TT_INTERNAL_BUG);
                     }
-                    let mut scratch = Pool::new(&SCRATCH);
+                    let mut scratch = Pool::mover(&MOVER_POOL);
                     if let Some((_, site, _)) = arrival {
                         let mut words = Vec::new();
                         let sbase = site_base(&mut words, &mut scratch, site)?;
@@ -1907,7 +1936,7 @@ fn lower_with(k: &Kernel, data_base: u32, target: Target) -> Result<MachineKerne
                 // The page the store names inside the cb's block: the
                 // packer's base is the write pointer, and a block's pages are
                 // contiguous from it, exactly as the unpacker's read side is.
-                let mut scratch = Pool::new(&SCRATCH);
+                let mut scratch = Pool::mover(&MOVER_POOL);
                 let (page_offset, page_extra) = page_offset(
                     &mut m,
                     k,
@@ -5702,7 +5731,7 @@ fn stage_computed_scalar(
     // The value register is taken first out of `STAGE_POOL`, so it is `A2`:
     // the CB encodings scratch `T0`/`T1`/`T2`/`T6`, and the value must survive
     // every op below. The temporaries live only inside the evaluation.
-    let mut pool = Pool::new(&STAGE_POOL);
+    let mut pool = Pool::mover(&STAGE_POOL);
     let dest = pool.take()?;
     let mut ops = Vec::new();
     scalar_with(
@@ -11974,6 +12003,40 @@ fn cast_lanes(from: DType, to: DType, a: LReg, d: LReg, t: LReg) -> Result<Vec<M
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A mover role resolves its page indices with a scratch pool, and the
+    /// movers count their loops in `a1`/`a2` then `a3`/`a4` ([`MOVER_PAIRS`]).
+    /// `a3` was in both `SCRATCH` and `STAGE_POOL`, so a page index resolved
+    /// inside a nested mover loop took the loop's own index register and
+    /// overwrote it: every later trip of that loop, and every later read of the
+    /// induction, used the clobbered value. The chunked scan
+    /// (`gdn_chunk::scan_all_tiles`) came out with all 768 output pages wrong
+    /// and its state carry broken, and was bit-exact as soon as the inner index
+    /// was a constant. `Pool::mover` is what keeps this from coming back.
+    #[test]
+    fn a_mover_scratch_pool_never_hands_out_a_loop_counter() {
+        for regs in [&MOVER_POOL[..], &SCRATCH[..], &STAGE_POOL[..]] {
+            let pool = Pool::mover(regs);
+            for (index, limit) in MOVER_PAIRS {
+                assert!(
+                    !pool.free.contains(&index),
+                    "a mover scratch pool handed out the loop index {index}"
+                );
+                assert!(
+                    !pool.free.contains(&limit),
+                    "a mover scratch pool handed out the loop limit {limit}"
+                );
+            }
+        }
+        // Filtering must not empty a pool a mover actually resolves with. It
+        // does leave `SCRATCH` too small (`a2` is the movers' depth-0 limit),
+        // which is the second reason a mover never shares it: the mover call
+        // sites resolve with [`MOVER_POOL`], whose ten registers are all outside
+        // [`MOVER_PAIRS`].
+        assert_eq!(Pool::mover(&MOVER_POOL).free.len(), MOVER_POOL.len());
+        assert!(Pool::mover(&STAGE_POOL).free.len() >= 3);
+        assert!(Pool::mover(&SCRATCH).free.len() * 4 < SCRATCH.len() * 3);
+    }
 
     /// A writer copy draining an expand-delivered page is refused at
     /// lowering with `TT_TODO_COLLECTIVE`: the drain path cannot be paced

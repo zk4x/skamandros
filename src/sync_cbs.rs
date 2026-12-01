@@ -1711,19 +1711,35 @@ impl Kernel {
                 // scope (its stack is deeper than the shared prefix): such a
                 // partial read re-reads resident pages and shares the group.
                 let above_body = consumer.stack.len() > producer_depth;
+                // A **carried** cb: the body itself rewrites the pages it reads
+                // (a loop-carried spill at any width, `zyx2` NOTES "the carry").
+                // Its hand-off belongs inside the trip: the release goes right
+                // after the last read, and the body's own write reserves the
+                // pages the release frees. Hoisting the release to the loop's end
+                // puts it *after* the trip's push, so `available` is 0 when the
+                // next trip waits and the epilogue read (the publish) finds the
+                // pages already freed: the recorded deadlock
+                // (`TT_ERROR_CB_UNBALANCED`, cb 43 `%bsup`, 16 pages).
+                let carried = above_body
+                    && p.write_info.values().any(|(cb, stack, _, _)| {
+                        *cb == consumer.cb
+                            && stack.len() >= consumer.stack.len()
+                            && stack[..consumer.stack.len()] == consumer.stack[..]
+                    });
                 // The block's one wait goes before the first read of the body and
                 // its one pop after the last use. A read below the body is anchored
                 // at the outermost loop below it, so the wait/pop sit at the body's
                 // edge and the loops re-read the pages.
-                let wait_anchor = if above_body {
+                let wait_anchor = if above_body && !carried {
                     consumer.stack[producer_depth]
                 } else {
                     consumer.at
                 };
                 // The last use of the page: the block's last `Src` reader, or the
                 // read itself when the load took the page into `Dst`. A read that
-                // repeats in a loop is released after that loop.
-                let pop_anchor = if above_body {
+                // repeats in a loop is released after that loop, unless the loop
+                // rewrites the pages (then it is released inside the trip).
+                let pop_anchor = if above_body && !carried {
                     let Some(&end) = p.end_of.get(&consumer.stack[producer_depth]) else {
                         eprintln!("libskamandros: sync_cbs: a read's loop has no end");
                         return Err(ttStatus::TT_INTERNAL_BUG);
@@ -1759,8 +1775,11 @@ impl Kernel {
                 // the peeled prologue, every k body, and the epilogue each have
                 // their own wait/pop even when they share the same enclosing loop.
                 // A read directly in the body belongs to the producer's own loop,
-                // and a top-level read to its straight-line region.
-                let body_loop = if above_body {
+                // and a top-level read to its straight-line region. A carried read
+                // is its own trip: the body that rewrites the pages releases them.
+                let body_loop = if carried {
+                    consumer.stack.last().copied()
+                } else if above_body {
                     Some(consumer.stack[producer_depth])
                 } else if producer_depth > 0 {
                     consumer.stack.get(producer_depth - 1).copied()
@@ -2766,7 +2785,10 @@ fn check_cbs_balanced(k: &Kernel, rings: &BTreeMap<OpId, Ring>) -> Result<(), tt
                                 eprintln!("sync_cbs:   access {op:?} {id}");
                             }
                             Op::Cb { .. } if id == cb => {
-                                eprintln!("sync_cbs:   decl {id} {op:?}");
+                                eprintln!(
+                                    "sync_cbs:   decl {id} ({:?}) {op:?}",
+                                    k.names.get(&id)
+                                );
                             }
                             _ => {}
                         }
