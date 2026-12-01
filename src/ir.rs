@@ -3667,10 +3667,18 @@ impl<'a> Tokens<'a> {
 
     fn value(&mut self, symbols: &BTreeMap<String, OpId>) -> Result<OpId, ttStatus> {
         let name = self.name()?;
-        symbols
-            .get(&name)
-            .copied()
-            .ok_or(ttStatus::TT_ERROR_VALUE_UNDEFINED)
+        // A refusal has to name its cause: the text is several KiB and a bare
+        // status leaves the caller with nothing to fix. This is the only
+        // `TT_ERROR_VALUE_UNDEFINED` site in the parser, and it is a *program*
+        // error (a name used before it is defined), never a device one.
+        let Some(&id) = symbols.get(&name) else {
+            eprintln!(
+                "libskamandros: value {name:?} is used before it is defined ({} bytes into the program text)",
+                self.at
+            );
+            return Err(ttStatus::TT_ERROR_VALUE_UNDEFINED);
+        };
+        Ok(id)
     }
 
     fn number(&mut self) -> Result<u32, ttStatus> {
