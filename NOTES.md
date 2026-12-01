@@ -6956,3 +6956,33 @@ changes across builds defeats the cache and the `program <hash>` fingerprint),
 but they are conditional now, not established. `SKAM_LOG_MODULE_INPUTS` stays:
 it is one env-gated `eprintln!`, off by default, and it is what turned this from
 guesswork into a printed field list.
+
+## 2026-12-01: the wedge marker now names the role waits, so a stall can be classified
+
+The zyx2 chunked-scan stall could not be classified from its marker: `status
+0x57470001` is `RUNNING`, which the firmware also writes when a tile goes idle
+(`firmware/src/corpus.rs:284`), `phase 8` is one write per generation read only
+at a stall (`corpus.rs:213`), `PROGRESS` (`src/device.rs:537`) is a leftover-
+readable L1 word, and the awaited generation is a seed from leftover done words
+by design. So "started and stuck" and "never started" read the same.
+
+Two additions, both on the stall path only (no poll-path cost, no behaviour
+change):
+
+1. `await_word`'s stall branch records two more fields in the marker —
+   `mover wait` and `roles (batch/wait)` — read on the waited-at tile:
+   `dataflow::WAIT_REASON` for the mover, and for each Tensors role
+   `dataflow::ROLE_PROGRESS + role*4` (the last batch it retired,
+   `firmware/src/dataflow.rs::record_batch`) with
+   `WAIT_REASON + (role+1)*4` (`1+action+band` for a buffer wait at `:97`,
+   `24+which` for a release at `:145`, `32` for a batch join at `:164`).
+   A role that never started leaves `0/0`; a role waiting on a peer names the
+   wait. Seven reads, once, only when a five-second stall has already fired.
+2. `dump_stall` prints the same set for every tile (`SKAM_STALL ... dataflow
+   [last batch, wait reason]: mover wait .. T0 .. T1 .. T2 ..`), beside the
+   barrier and NIU words it already printed.
+
+`cargo test --lib`: 232 passed, 0 failed, 3 ignored. Not exercised: the path
+needs a card stall, and a stall is never produced on purpose. The reads are
+guarded like every other word in the dump (`stall_word` answers `?` on a failed
+read and the marker write still happens first).

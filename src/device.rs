@@ -4266,6 +4266,36 @@ impl Device {
                     );
                     // The marker first, then the dump and the error: a process
                     // killed between them still leaves the wedge on disk.
+                    // The dataflow words, so the marker separates the two
+                    // classes it otherwise cannot: `ROLE_PROGRESS` is the last
+                    // batch each Tensors role retired and `WAIT_REASON` is the
+                    // word written before a wait and cleared when it ends
+                    // (`firmware/src/dataflow.rs`). A role that never started
+                    // leaves its batch at 0 with reason 0; a role waiting on a
+                    // peer names the wait. Seven reads on the stall path, none
+                    // on the poll path.
+                    let mover_wait = match self
+                        .read32(tt_isa::arch::blackhole::dataflow::WAIT_REASON)
+                    {
+                        Ok(word) => format!("{word:#x}"),
+                        Err(_) => "?".into(),
+                    };
+                    let mut roles = String::new();
+                    for role in 0..3u64 {
+                        let batch = match self
+                            .read32(tt_isa::arch::blackhole::dataflow::ROLE_PROGRESS + role * 4)
+                        {
+                            Ok(word) => format!("{word:#x}"),
+                            Err(_) => "?".into(),
+                        };
+                        let wait = match self.read32(
+                            tt_isa::arch::blackhole::dataflow::WAIT_REASON + (role + 1) * 4,
+                        ) {
+                            Ok(word) => format!("{word:#x}"),
+                            Err(_) => "?".into(),
+                        };
+                        roles.push_str(&format!("T{role} {batch}/{wait} "));
+                    }
                     self.note_stall(
                         "await_word (ack or ring done)".into(),
                         Some(at),
@@ -4277,6 +4307,8 @@ impl Device {
                             ("phase".into(), phase.to_string()),
                             ("progress".into(), format!("{now:#010x}")),
                             ("outer".into(), format!("{limit:?}")),
+                            ("mover wait".into(), mover_wait),
+                            ("roles (batch/wait)".into(), roles.trim_end().to_string()),
                         ],
                         &samples,
                     );
@@ -4601,6 +4633,36 @@ impl Device {
                     words.join(" ")
                 );
             }
+            // The dataflow words (`tt_isa::arch::blackhole::dataflow`), which
+            // are what separates a role that never started from one waiting on
+            // a peer: `ROLE_PROGRESS` holds the last batch a role retired
+            // (`firmware/src/dataflow.rs::record_batch`), and `WAIT_REASON` is
+            // written before every wait and cleared when it ends — `1 + action
+            // + band` for a buffer wait (`:97`), `24 + which` for a release
+            // (`:145`), `32` for a batch join (`:164`). The mover's own reason
+            // is slot 0, the three Tensors roles are slots 1..3.
+            let roles: Vec<String> = (0..3)
+                .map(|role: u64| {
+                    format!(
+                        "T{role} batch {} wait {}",
+                        stall_word(
+                            self,
+                            tt_isa::arch::blackhole::dataflow::ROLE_PROGRESS + role * 4
+                        ),
+                        stall_word(
+                            self,
+                            tt_isa::arch::blackhole::dataflow::WAIT_REASON + (role + 1) * 4
+                        ),
+                    )
+                })
+                .collect();
+            eprintln!(
+                "SKAM_STALL tile ({}, {}) dataflow [last batch, wait reason]: mover wait {} {}",
+                tile.x(),
+                tile.y(),
+                stall_word(self, tt_isa::arch::blackhole::dataflow::WAIT_REASON),
+                roles.join(" "),
+            );
             eprintln!(
                 "SKAM_STALL tile ({}, {}) barrier [counter {} poll {} ret {}]",
                 tile.x(),
