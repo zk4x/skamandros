@@ -16638,3 +16638,93 @@ fn the_launch_floor_at_each_site_count() {
         );
     }
 }
+
+/// A loop whose body **ends** in a `store` into the output parameter at a
+/// runtime page index (the index adds a `const` declared inside the loop, and
+/// the stored value is a `transpose`, which is the shape the chunked delta prep
+/// uses).
+///
+/// Origin: in `prep_all_tiles` (`zyx2 252cdbc3`, 2026-12-01) the `k_dec_t`
+/// hand-off lost **only its last page**, for every head and every sub-chunk,
+/// while the identical statement two slots earlier landed; moving that loop off
+/// the body's tail made the whole body bit-exact, and `prep_all` (the same body
+/// without a loop) was always correct.
+///
+/// **This test does not reproduce it, and that is its datum.** At two
+/// iterations on one site the loop body's tail store lands correctly, with and
+/// without the `transpose` and the in-loop `const`. So the class is **not** "the
+/// last store of a loop body" in isolation; something else in the real body
+/// (a band-derived page base, the `Kt`-long store run before it, a body this
+/// size) is part of the trigger. Kept as a passing regression and as the
+/// negative half of the record, so nobody re-derives it as the explanation.
+const NEG_LOOP_TAIL_STORE: &str = "\
+grid 1,1
+%in = param f32 2048
+%out = param_mut f32 2048
+%bi = buffer f32 32,64
+%two = const i32 2
+%step = const i32 1
+%i = loop %two
+%zero = const i32 0
+%o = mul %i %step
+%idx = add %o %zero
+copy 32,32 %bi [0] = %in [%o]
+load 32,32 %x = %bi [0]
+%y = transpose %x
+store 32,32 %out [%idx] = %y
+endloop
+";
+
+/// The same two pages written without a loop: the control. If this is right and
+/// [`NEG_LOOP_TAIL_STORE`] is wrong at page 1, the loop body's tail store is
+/// the defect, not the store's own lowering.
+const NEG_FLAT_TAIL_STORE: &str = "\
+grid 1,1
+%in = param f32 2048
+%out = param_mut f32 2048
+%bi = buffer f32 32,64
+copy 32,32 %bi [0] = %in [0]
+load 32,32 %x = %bi [0]
+%y = transpose %x
+store 32,32 %out [0] = %y
+copy 32,32 %bi [0] = %in [1]
+load 32,32 %x2 = %bi [0]
+%y2 = transpose %x2
+store 32,32 %out [1] = %y2
+";
+
+/// [`NEG_LOOP_TAIL_STORE`] against [`NEG_FLAT_TAIL_STORE`], page for page.
+#[test]
+fn a_loop_body_whose_last_op_is_a_store_lands_it() {
+    let host: Vec<f32> = (0..2048)
+        .map(|i| {
+            let v = (i as f32 - 1024.0) * 0.125;
+            if i % 7 == 0 { -v } else { v }
+        })
+        .collect();
+    let bytes: Vec<u8> = host.iter().flat_map(|v| v.to_le_bytes()).collect();
+    let flat = run_kernel_launches(NEG_FLAT_TAIL_STORE, &[], &[&bytes], &[], 2048 * 4, 1).0;
+    let looped = run_kernel_launches(NEG_LOOP_TAIL_STORE, &[], &[&bytes], &[], 2048 * 4, 1).0;
+    let f: Vec<f32> = flat
+        .chunks_exact(4)
+        .map(|c| f32::from_le_bytes(c.try_into().unwrap()))
+        .collect();
+    let l: Vec<f32> = looped
+        .chunks_exact(4)
+        .map(|c| f32::from_le_bytes(c.try_into().unwrap()))
+        .collect();
+    // The oracle is the loop-free spelling of the same two pages, not a host
+    // transpose: a page's layout is the ISA's, so a row-major transpose of the
+    // input is not what `transpose` produces. Page for page, the loop must not
+    // change an answer.
+    let want: Vec<f32> = f.clone();
+    let bad_flat = f.iter().zip(&want).filter(|(a, b)| a.to_bits() != b.to_bits()).count();
+    let bad_loop = l.iter().zip(&want).filter(|(a, b)| a.to_bits() != b.to_bits()).count();
+    let page0_loop = l[..1024].iter().zip(&want[..1024]).filter(|(a, b)| a.to_bits() != b.to_bits()).count();
+    let page1_loop = l[1024..].iter().zip(&want[1024..]).filter(|(a, b)| a.to_bits() != b.to_bits()).count();
+    assert_eq!(bad_flat, 0, "the loop-free control is wrong: {bad_flat} of 2048");
+    assert_eq!(
+        bad_loop, 0,
+        "the loop body's tail store did not land: {bad_loop} of 2048 (page 0: {page0_loop}, page 1: {page1_loop})"
+    );
+}
