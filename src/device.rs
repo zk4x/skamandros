@@ -409,6 +409,30 @@ const CONFIG_POLLS: u32 = 1000;
 /// `core_control.rs:489-521`).
 pub const BUDGET: u64 = 400_000;
 
+/// [`BUDGET`], settable for a diagnostic run: `SKAM_SIM_BUDGET` overrides the
+/// 400 000 simulated cycles.
+///
+/// The fixed constant makes every body longer than a few hundred thousand
+/// simulated cycles ungateable on the simulator, which is how a compiler defect
+/// (`zyx2` `NOTES.md`, `k_dec_t`) and two chunk-path gates ended up with no
+/// device-free reproducer at all — every attempt had to spend a card run on a
+/// shape that a wedge could take with it. The budget is a *hang detector*, not
+/// a correctness bound: raising it cannot make a wrong answer right, it only
+/// lets a long body finish. On silicon this number is nanoseconds and floored
+/// at [`SILICON_MIN_WAIT`] (`SILICON_LAUNCH_TIMEOUT` bounds a launch there), so
+/// the override is read here and used by the same sites.
+#[must_use]
+pub fn budget() -> u64 {
+    static OVERRIDE: OnceLock<u64> = OnceLock::new();
+    *OVERRIDE.get_or_init(|| {
+        std::env::var("SKAM_SIM_BUDGET")
+            .ok()
+            .and_then(|value| value.parse::<u64>().ok())
+            .filter(|&cycles| cycles > 0)
+            .unwrap_or(BUDGET)
+    })
+}
+
 /// The shortest wall-clock wait on silicon, whatever the budget says.
 ///
 /// A budget is written in simulated cycles, and converted at a nominal 1 GHz —
@@ -3375,7 +3399,7 @@ impl Device {
     ) -> Result<u32, ttStatus> {
         let mut waited = 0u64;
         let started = std::time::Instant::now();
-        let limit = std::time::Duration::from_nanos(BUDGET).max(SILICON_MIN_WAIT);
+        let limit = std::time::Duration::from_nanos(budget()).max(SILICON_MIN_WAIT);
         loop {
             let value = self.read32(address)?;
             if predicate(value) {
@@ -3392,7 +3416,7 @@ impl Device {
                 return Err(refused);
             }
             let expired = if self.link.is_simulated() {
-                waited >= BUDGET
+                waited >= budget()
             } else {
                 let elapsed = started.elapsed();
                 // tt-metal's cadence: tight for the first millisecond, then a
@@ -3739,7 +3763,7 @@ impl Device {
         let ready = u64::from(image_ready_at());
         let mut waited = 0u64;
         let started = std::time::Instant::now();
-        let limit = std::time::Duration::from_nanos(BUDGET).max(SILICON_MIN_WAIT);
+        let limit = std::time::Duration::from_nanos(budget()).max(SILICON_MIN_WAIT);
         loop {
             if self.read32(ready)? == IMAGE_READY_MAGIC {
                 return Ok(());
@@ -3756,7 +3780,7 @@ impl Device {
                 return Err(refused);
             }
             let expired = if self.link.is_simulated() {
-                waited >= BUDGET
+                waited >= budget()
             } else {
                 let elapsed = started.elapsed();
                 if elapsed > POLL_BUSY_WINDOW {
@@ -4078,7 +4102,7 @@ impl Device {
         let started = std::time::Instant::now();
         // A launch's bound is its own: see `SILICON_LAUNCH_TIMEOUT`, and
         // `SKAM_LAUNCH_TIMEOUT_MS` for a diagnostic run.
-        let limit = std::time::Duration::from_nanos(BUDGET).max(launch_timeout());
+        let limit = std::time::Duration::from_nanos(budget()).max(launch_timeout());
         // Never inner > outer: the named stall has to be the error that comes
         // back when a diagnostic run has shortened the outer bound to fit a
         // harness cap.
@@ -4216,7 +4240,7 @@ impl Device {
                 }
             }
             let expired = if self.link.is_simulated() {
-                waited >= BUDGET
+                waited >= budget()
             } else {
                 elapsed >= limit
             };
@@ -4354,7 +4378,8 @@ impl Device {
                 // verifies when `BUDGET` is raised). Name the budget instead.
                 if self.link.is_simulated() {
                     eprintln!(
-                        "libskamandros: {status}: tile ({}, {}) did not acknowledge generation {generation} at {at:#x} within the simulator's {BUDGET} simulated-cycle launch budget: the word is static at {held:#010x}, status {state:#010x} panic {panic}; this is a budget, not a wall clock — a body this long cannot be gated on the simulator",
+                        "libskamandros: {status}: tile ({}, {}) did not acknowledge generation {generation} at {at:#x} within the simulator's {} simulated-cycle launch budget: the word is static at {held:#010x}, status {state:#010x} panic {panic}; this is a budget, not a wall clock — a body this long cannot be gated on the simulator",
+                        budget(),
                         self.tile.x(),
                         self.tile.y()
                     );
@@ -5095,7 +5120,7 @@ impl Device {
     pub fn quasar_await(&mut self, generation: u32) -> Result<(), ttStatus> {
         let mut waited = 0u64;
         let started = std::time::Instant::now();
-        let limit = std::time::Duration::from_nanos(BUDGET).max(SILICON_MIN_WAIT);
+        let limit = std::time::Duration::from_nanos(budget()).max(SILICON_MIN_WAIT);
         loop {
             if self.read32(quasar_mailbox::ACK)? == generation {
                 return Ok(());
@@ -5111,7 +5136,7 @@ impl Device {
                 return Err(refused);
             }
             let expired = if self.link.is_simulated() {
-                waited >= BUDGET
+                waited >= budget()
             } else {
                 let elapsed = started.elapsed();
                 if elapsed > POLL_BUSY_WINDOW {
