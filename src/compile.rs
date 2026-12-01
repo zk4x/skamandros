@@ -677,9 +677,17 @@ fn check_param_write_read(k: &Kernel) -> Result<(), ttStatus> {
     let mut writes: BTreeMap<OpId, Vec<(OpId, Page)>> = BTreeMap::new();
     let mut reads: BTreeMap<OpId, Vec<(OpId, Page)>> = BTreeMap::new();
     for (at, op) in k.ops() {
+        // A `copy` moves a page through a mover, so its destination is a DRAM
+        // write **whatever the declaration says**: a read of that page in this
+        // launch races it. A `store` is the packer's: into a `param_mut` it is
+        // the same DRAM write, and into a read-only `param` it only fills the
+        // page in L1 (a `copy` of the same page is what publishes it —
+        // `gdn_chunk`'s state carry is the shape this check missed while it
+        // required `param_mut`; `zyx2` `NOTES.md` A2).
         let mutable = |id: OpId| matches!(*k.at(id), Op::Param { mutable: true, .. });
-        let mut site = |sites: &mut BTreeMap<OpId, Vec<(OpId, Page)>>, param, offset, shape| {
-            if mutable(param)
+        let is_param = |id: OpId| matches!(*k.at(id), Op::Param { .. } | Op::Variable { .. });
+        let site = |sites: &mut BTreeMap<OpId, Vec<(OpId, Page)>>, param, offset, shape| {
+            if is_param(param)
                 && let Some(page) = param_page(k, offset, shape)
             {
                 sites.entry(param).or_default().push((at, page));
@@ -702,7 +710,11 @@ fn check_param_write_read(k: &Kernel) -> Result<(), ttStatus> {
                 offset,
                 shape,
                 ..
-            } => site(&mut writes, buffer, offset, shape),
+            } => {
+                if mutable(buffer) {
+                    site(&mut writes, buffer, offset, shape);
+                }
+            }
             Op::Load {
                 buffer,
                 offset,

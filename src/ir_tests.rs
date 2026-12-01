@@ -482,6 +482,34 @@ endloop
     );
 }
 
+/// The same write-then-read shape through a **read-only** `param`: a `copy`
+/// into it is a mover's DRAM write whatever the declaration says, so a read of
+/// that page in the same launch races it exactly like a `param_mut` one. The
+/// check used to require `param_mut` and missed this shape; the model's
+/// `gdn_chunk::scan_all_tiles` carries its delta state this way (`zyx2`
+/// `NOTES.md` A2).
+#[test]
+fn a_copy_into_a_read_only_param_written_and_read_back_is_refused() {
+    const PROGRAM: &str = "\
+grid 1,1
+%src = param f32 4096
+%tmp = param f32 4096
+%bin = buffer f32 32,32
+%np = const i32 4
+%p = loop %np
+  copy 32,32 %bin [0] = %src [%p]
+  copy 32,32 %tmp [%p] = %bin [0]
+  copy 32,32 %bin [0] = %tmp [%p]
+endloop
+";
+    let k = Kernel::parse(PROGRAM).expect("the carry body parses");
+    assert_eq!(
+        compile::compile(&k).err(),
+        Some(ttStatus::TT_ERROR_PARAM_WRITE_READ),
+        "a copy into a read-only param is a write, and the read races it"
+    );
+}
+
 /// The control: the same body, but the read names a page the launch did not
 /// write. It still compiles — the refusal counts pages, it does not reject the
 /// parameter.
