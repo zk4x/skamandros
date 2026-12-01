@@ -4218,7 +4218,26 @@ impl Device {
             detail.push(("awaited generation".into(), generation.to_string()));
         }
         let previous = self.tile;
-        let tiles = self.tiles.clone();
+        // Only the tiles this launch fans out to: the device's Tensix tiles
+        // inside the launch's grid rectangle, whose corner is the dispatcher.
+        // Counting every tile of the device (an earlier version did) reports
+        // the rows the launch never names as "behind".
+        let (origin, extent) = match trail.last() {
+            Some(record) => (record.tile, record.grid),
+            None => ((0, 0), [0, 0]),
+        };
+        let tiles: Vec<NocCoord> = self
+            .tiles
+            .iter()
+            .copied()
+            .filter(|tile| {
+                tile.x() >= origin.0
+                    && u32::from(tile.x()) < u32::from(origin.0) + extent[0]
+                    && tile.y() >= origin.1
+                    && u32::from(tile.y()) < u32::from(origin.1) + extent[1]
+            })
+            .collect();
+        let expected = tiles.len();
         let mut on = 0usize;
         let mut behind: Vec<String> = Vec::new();
         let mut panicked: Vec<String> = Vec::new();
@@ -4245,8 +4264,24 @@ impl Device {
             if state == status::PANICKED {
                 panicked.push(format!("({},{})panic{panic}", tile.x(), tile.y()));
             }
+            // Each Tensix role's program identity: the address and length its
+            // launch message carries and the first word at that address. A role
+            // that finished without doing any of the body's work (status DONE
+            // with the cbs untouched) looks the same as one that ran it, unless
+            // the word it was told to run is read: this is that word.
+            let mut programs = String::new();
+            for role in 0..3u32 {
+                let role_mb = mailbox::launch::Mailbox::of(role);
+                let at = self.read32(role_mb.program_addr()).unwrap_or(0);
+                let len = self.read32(role_mb.program_len()).unwrap_or(0);
+                let word = self.read32(u64::from(at)).unwrap_or(0);
+                programs.push_str(&format!(
+                    " T{role} prog {at:#x}/{len} w0 {word:#010x} args {:#x}",
+                    self.read32(role_mb.args()).unwrap_or(0)
+                ));
+            }
             eprintln!(
-                "SKAM_STALL tile ({}, {}) B [gen {reached} status {state:#010x} panic {panic}] {}",
+                "SKAM_STALL tile ({}, {}) B [gen {reached} status {state:#010x} panic {panic}] {}{programs}",
                 tile.x(),
                 tile.y(),
                 if reached == generation {
@@ -4258,9 +4293,15 @@ impl Device {
         }
         self.select(previous);
         eprintln!(
-            "SKAM_STALL class: {} of {} tiles carry generation {generation}; behind: {}; panicked: {}",
+            "SKAM_STALL class: launch #{} module {:#x} grid {}x{} at ({}, {}): {} of {} tiles carry generation {generation}; behind: {}; panicked: {}",
+            trail.last().map(|r| r.seq).unwrap_or(0),
+            trail.last().map(|r| r.module).unwrap_or(0),
+            extent[0],
+            extent[1],
+            origin.0,
+            origin.1,
             on,
-            self.tiles.len(),
+            expected,
             if behind.is_empty() {
                 "none".to_string()
             } else {
@@ -4274,7 +4315,7 @@ impl Device {
         );
         detail.push((
             "tiles on this generation".into(),
-            format!("{on} of {}", self.tiles.len()),
+            format!("{on} of {expected}"),
         ));
         detail.push((
             "tiles behind".into(),
