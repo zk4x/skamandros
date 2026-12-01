@@ -6880,3 +6880,21 @@ ends in 1.15 s with 17 passed / 109 failed, every failure being
 `error: profile 75ccc860b347b0e8 is not defined` — a nested-cargo profile name
 that does not exist in this workspace, before any device work. `cargo test
 --lib` is green: 232 passed, 0 failed, 3 ignored (including the new test).
+
+## 2026-12-01: correction — the `sync_cbs` in-trip release does not separate working from stalling
+
+The entry above claims the loop-carried release is "load-bearing" for the zyx2
+chunked-scan body. That claim came from comparing a card run that passed against
+one that stalled. The passing run was a **host compile cache hit**
+(`host compile cache hit "…/skamandros/26ed0157562f69a0-432d39b38fbaff01.bin"`),
+so it executed a module this library had not compiled. With `SKAM_NO_CACHE=1`
+the body stalls on the card in B phase 8 with both this change and its revert:
+markers `0x4070c = 0x0000001e`, progress `0x0049d568` (reverted) and
+`0x4070c = 0x00000000`, progress `0x000f72c8` (this change). So the change is
+kept for the reason it was written — the 4-page carry's release measured as
+`TT_ERROR_CB_UNBALANCED -48 pages` — and **not** as the explanation of the
+card stall, which is open. zyx2 NOTES carries both wedge reports verbatim.
+
+The cache itself is now a named hazard for any card verdict: a "cache hit" line
+in a card log means the module under test was compiled by some other library
+state, and a card gate must run with `SKAM_NO_CACHE=1`.
