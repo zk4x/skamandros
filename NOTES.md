@@ -6986,3 +6986,37 @@ change):
 needs a card stall, and a stall is never produced on purpose. The reads are
 guarded like every other word in the dump (`stall_word` answers `?` on a failed
 read and the marker write still happens first).
+
+## 2026-12-01: a stall now names its launch, and every tile's generation against it
+
+The zyx2 block run stalled with a marker that named the tile, the generation and
+the role waits, and none of them identifies the kernel: the generation is a
+**seed** taken from leftover done words (`seed_generation`, by design), `status
+RUNNING` is also the idle status, and `PROGRESS` is cumulative L1 that survives a
+process. Three wedges in one session, none answerable from its marker.
+
+Two always-on additions on the stall path (no poll-path cost):
+
+1. **The launch trail** (`device::note_launch`, `device::launch_trail`,
+   `LAUNCH_TRAIL = 24` entries): every launch the host issues records its
+   sequence number, `Module::hash`, grid, dispatcher tile, ring slot, generation
+   and whether the ring was reused. Wired at the three launch sites in
+   `runtime::install` (slot-0 install, direct start, per-tile start) and in
+   `runtime::dispatch_launch` (the ring fill). One lock and a push per launch —
+   the launch path already does device I/O — and `SKAM_LOG_LAUNCH_TRAIL=1` prints
+   each one as it happens.
+2. **`Device::stall_class`**, called from `await_word`'s stall branch before the
+   marker is written: prints the last four trail entries, then for **every** tile
+   its B mailbox `[gen status panic]` and whether that generation is the awaited
+   one, and records `launch`, `awaited generation`, `tiles on this generation`,
+   `tiles behind` and `panicked` in the marker. The generation a worker's B
+   mailbox holds is the one `dispatch::fan_out` wrote to it
+   (`firmware/src/dispatch.rs:1119`), so **a tile behind the awaited generation
+   never got this launch** — the launch/install class — while a grid that all
+   carries it is a body that started and stuck. That is the datum every marker so
+   far lacked.
+
+`cargo test --lib`: 232 passed, 0 failed, 3 ignored. Not exercised on the card:
+it needs a stall, and a stall is never produced on purpose; the reads are the
+same guarded `read32` path the dump already uses, and the marker is still
+written before the dump.

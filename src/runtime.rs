@@ -1991,6 +1991,21 @@ fn run_begin(
         }
     }
     timing.lap("install loop overhead");
+    // A launch the host started on each tile directly (no dispatcher, no ring)
+    // still enters the trail, so a stall on one of them names its module.
+    if !dispatchable {
+        if let Some(&(tile, generation)) = launched.first() {
+            crate::device::note_launch(crate::device::LaunchRecord {
+                seq: 0,
+                module: module.hash,
+                grid,
+                tile: (tile.x(), tile.y()),
+                slot: u32::MAX,
+                generation,
+                reuse: false,
+            });
+        }
+    }
     // A reused ring needs no grid start at all: the root is already installed,
     // and this launch only names the grid's workers and count before the ring
     // slot carries it. Both stores are on the root, so the host cost is one
@@ -2111,9 +2126,27 @@ fn run_begin(
             device.l1_fence()?;
             device.stage_words(descriptor_at(DESC_RING_WPTR), &[1])?;
             device.advance_ring(1);
+            crate::device::note_launch(crate::device::LaunchRecord {
+                seq: 0,
+                module: module.hash,
+                grid,
+                tile: (dispatcher.x(), dispatcher.y()),
+                slot: 0,
+                generation,
+                reuse: false,
+            });
             Pending::slot(dispatcher, ring_done_at(ring, 0), generation, 1)
         } else {
             let generation = device.start(mb)?;
+            crate::device::note_launch(crate::device::LaunchRecord {
+                seq: 0,
+                module: module.hash,
+                grid,
+                tile: (dispatcher.x(), dispatcher.y()),
+                slot: u32::MAX,
+                generation,
+                reuse: false,
+            });
             Pending::acks(vec![(dispatcher, generation)])
         };
     }
@@ -2268,6 +2301,17 @@ fn dispatch_launch(
     device.forget_staged_except(dispatcher);
     timing.lap("cache invalidation");
     timing.finish("cached submit");
+    // The trail entry for this launch: the stall report names the kernel it
+    // was waiting on from here (`device::stall_class`).
+    crate::device::note_launch(crate::device::LaunchRecord {
+        seq: 0,
+        module: module.hash,
+        grid,
+        tile: (dispatcher.x(), dispatcher.y()),
+        slot,
+        generation,
+        reuse: true,
+    });
     Ok(Pending::slot(dispatcher, done_at, generation, written))
 }
 

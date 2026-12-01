@@ -1258,6 +1258,73 @@ pub struct StagedModule {
     pub module: u64,
 }
 
+/// One launched generation, kept in process-wide order so a stall can name the
+/// kernel it was waiting on instead of only the tile
+/// ([`note_launch`], [`launch_trail`]).
+#[derive(Clone, Copy, Debug)]
+pub struct LaunchRecord {
+    /// Host-side launch number, counted from the process's first launch.
+    pub seq: u64,
+    /// The module's hash (`Module::hash`).
+    pub module: u64,
+    /// The grid the launch fanned out over.
+    pub grid: [u32; 2],
+    /// The tile whose B consumes the launch (the dispatcher, or the tile the
+    /// host started directly on the non-dispatch path).
+    pub tile: (u8, u8),
+    /// The ring slot, or `u32::MAX` for a launch the host started per tile.
+    pub slot: u32,
+    /// The generation this launch carries.
+    pub generation: u32,
+    /// Whether the ring was reused (the module was not restaged).
+    pub reuse: bool,
+}
+
+/// The launch trail: the last [`LAUNCH_TRAIL`] launches, oldest first.
+static TRAIL: std::sync::Mutex<Vec<LaunchRecord>> = std::sync::Mutex::new(Vec::new());
+static LAUNCH_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// How many launches the trail keeps: enough to cover a ring's depth and the
+/// few launches around it.
+pub const TRAIL_LEN: usize = 24;
+
+/// Record one launch, returning its sequence number. One lock and a push per
+/// launch: the launch path already does device I/O, and this is what makes a
+/// stall name its kernel.
+pub fn note_launch(mut record: LaunchRecord) -> u64 {
+    record.seq = LAUNCH_SEQ.fetch_add(1, Ordering::Relaxed);
+    if let Ok(mut trail) = TRAIL.lock() {
+        if trail.len() == TRAIL_LEN {
+            trail.remove(0);
+        }
+        trail.push(record);
+    }
+    if std::env::var_os("SKAM_LOG_LAUNCH_TRAIL").is_some() {
+        eprintln!(
+            "libskamandros: launch #{} module {:#x} grid {}x{} tile ({}, {}) slot {} generation {} reuse {}",
+            record.seq,
+            record.module,
+            record.grid[0],
+            record.grid[1],
+            record.tile.0,
+            record.tile.1,
+            record.slot,
+            record.generation,
+            record.reuse,
+        );
+    }
+    record.seq
+}
+
+/// The launches the process has issued, oldest first (at most
+/// [`LAUNCH_TRAIL`]).
+pub fn launch_trail() -> Vec<LaunchRecord> {
+    TRAIL
+        .lock()
+        .map(|trail| trail.clone())
+        .unwrap_or_default()
+}
+
 /// One unfinished launch's written DRAM buffers: the addresses its parameters
 /// name that the program writes, the cell that reports its completion, and the
 /// module it launched (for the message). A later launch that writes one of
@@ -4106,6 +4173,128 @@ impl Device {
         }
     }
 
+    /// Name a stall's class, on the stall path only.
+    ///
+    /// Two questions, both cheap (one lock and a few words a tile, once, after
+    /// the five-second bound has already fired):
+    ///
+    /// - **Which launch was being awaited.** The last few entries of the
+    ///   process's launch trail ([`launch_trail`]): sequence number, module
+    ///   hash, grid and ring slot. The stall report otherwise names only the
+    ///   tile and the generation, and the generation is a seed from leftover
+    ///   done words, so it identifies nothing.
+    /// - **Whether the generation reached the grid.** Every tile's B mailbox
+    ///   holds the last generation delivered to it — the host writes the
+    ///   dispatcher's, and `dispatch::fan_out` copies the dispatcher's own word
+    ///   to every worker (`firmware/src/dispatch.rs:1119`) — so a worker still
+    ///   behind the awaited generation never got this launch, which is the
+    ///   launch/install class, while a grid that all carries it is a body stuck
+    ///   after it started.
+    fn stall_class(&mut self, generation: u32) -> Vec<(String, String)> {
+        let mut detail = Vec::new();
+        let trail = launch_trail();
+        for record in trail.iter().rev().take(4) {
+            eprintln!(
+                "SKAM_STALL launch #{} module {:#x} grid {}x{} tile ({}, {}) slot {} generation {} reuse {}",
+                record.seq,
+                record.module,
+                record.grid[0],
+                record.grid[1],
+                record.tile.0,
+                record.tile.1,
+                record.slot,
+                record.generation,
+                record.reuse,
+            );
+        }
+        if let Some(last) = trail.last() {
+            detail.push((
+                "launch".into(),
+                format!(
+                    "#{} module {:#x} grid {}x{} slot {} reuse {}",
+                    last.seq, last.module, last.grid[0], last.grid[1], last.slot, last.reuse
+                ),
+            ));
+            detail.push(("awaited generation".into(), generation.to_string()));
+        }
+        let previous = self.tile;
+        let tiles = self.tiles.clone();
+        let mut on = 0usize;
+        let mut behind: Vec<String> = Vec::new();
+        let mut panicked: Vec<String> = Vec::new();
+        for tile in tiles {
+            self.select(tile);
+            let mb = mailbox::launch::Mailbox::b();
+            let (Ok(reached), Ok(state), Ok(panic)) = (
+                self.read32(mb.generation()),
+                self.read32(mb.status()),
+                self.read32(mb.panic_code()),
+            ) else {
+                eprintln!(
+                    "SKAM_STALL tile ({}, {}) B: generation/status unreadable",
+                    tile.x(),
+                    tile.y()
+                );
+                continue;
+            };
+            if reached == generation {
+                on += 1;
+            } else {
+                behind.push(format!("({},{}) gen{reached}", tile.x(), tile.y()));
+            }
+            if state == status::PANICKED {
+                panicked.push(format!("({},{})panic{panic}", tile.x(), tile.y()));
+            }
+            eprintln!(
+                "SKAM_STALL tile ({}, {}) B [gen {reached} status {state:#010x} panic {panic}] {}",
+                tile.x(),
+                tile.y(),
+                if reached == generation {
+                    "on this generation"
+                } else {
+                    "behind"
+                }
+            );
+        }
+        self.select(previous);
+        eprintln!(
+            "SKAM_STALL class: {} of {} tiles carry generation {generation}; behind: {}; panicked: {}",
+            on,
+            self.tiles.len(),
+            if behind.is_empty() {
+                "none".to_string()
+            } else {
+                behind.join(" ")
+            },
+            if panicked.is_empty() {
+                "none".to_string()
+            } else {
+                panicked.join(" ")
+            },
+        );
+        detail.push((
+            "tiles on this generation".into(),
+            format!("{on} of {}", self.tiles.len()),
+        ));
+        detail.push((
+            "tiles behind".into(),
+            if behind.is_empty() {
+                "none".into()
+            } else {
+                behind.join(" ")
+            },
+        ));
+        detail.push((
+            "panicked".into(),
+            if panicked.is_empty() {
+                "none".into()
+            } else {
+                panicked.join(" ")
+            },
+        ));
+        detail
+    }
+
     /// The launch's progress, the sum of every tile's [`PROGRESS`] counter.
     ///
     /// Every role bumps its tile's counter at each cb page hand-off
@@ -4280,6 +4469,9 @@ impl Device {
                         Ok(word) => format!("{word:#x}"),
                         Err(_) => "?".into(),
                     };
+                    // The trail and the per-tile generation: which launch this
+                    // is, and whether it ever reached the grid.
+                    let mut class = self.stall_class(generation);
                     let mut roles = String::new();
                     for role in 0..3u64 {
                         let batch = match self
@@ -4309,7 +4501,10 @@ impl Device {
                             ("outer".into(), format!("{limit:?}")),
                             ("mover wait".into(), mover_wait),
                             ("roles (batch/wait)".into(), roles.trim_end().to_string()),
-                        ],
+                        ]
+                        .into_iter()
+                        .chain(class.drain(..))
+                        .collect::<Vec<_>>(),
                         &samples,
                     );
                     if stall_dump_enabled() {
