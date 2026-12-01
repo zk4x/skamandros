@@ -1323,6 +1323,8 @@ impl Kernel {
                     let first_stack = write_info[&first].1.clone();
                     let mut level = first_stack.clone();
                     let mut extent = 0u32;
+                    // At least one write of this run names no page.
+                    let mut run_time_page = false;
                     let (publish, next) = {
                         let mut next = at;
                         loop {
@@ -1332,8 +1334,19 @@ impl Kernel {
                                 level = stack.clone();
                             }
                             let moved = access_pages(self, id)?;
-                            if let Some(page) = page {
-                                extent = extent.max(page.saturating_add(moved));
+                            match page {
+                                Some(page) => extent = extent.max(page.saturating_add(moved)),
+                                // A write at a run-time page names no extent, but
+                                // it still moves `moved` pages: a run of such
+                                // writes covers them by counting. That is the
+                                // shape a kernel-owned L1 region has -- the fill
+                                // and the per-trip updates together cover the
+                                // block (`gdn_chunk::scan_all_tiles`'s carried
+                                // delta-state panel).
+                                None => {
+                                    run_time_page = true;
+                                    extent = extent.saturating_add(moved);
+                                }
                             }
                             if matches!(*self.at(id), Op::Expand { .. } | Op::ExpandPull { .. }) {
                                 break (id, next + 1);
@@ -1350,6 +1363,15 @@ impl Kernel {
                             next += 1;
                             if next >= list.len() {
                                 if extent < pages {
+                                    if run_time_page {
+                                        // The writes walk run-time pages, so the
+                                        // extent is the program's business: a
+                                        // partial run is a per-trip update of a
+                                        // block an earlier run already published
+                                        // (a kernel-owned L1 region's carry), not
+                                        // a fill that falls short.
+                                        break (id, next);
+                                    }
                                     // The program's writes do not add up to the
                                     // block it states.
                                     eprintln!("libskamandros: cb {cb} writes {extent}/{pages}");
