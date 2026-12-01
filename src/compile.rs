@@ -22,11 +22,14 @@ pub fn compile(k: &Kernel) -> Result<Module, ttStatus> {
     // The canonical text is the key: two spellings of one program share the
     // entry, and the key is stable across processes.
     let text = k.to_string();
-    if let Some(module) = crate::host_cache::load(&text) {
-        return Ok(module);
-    }
-    let module = compile_uncached(k)?;
-    crate::host_cache::store(&text, &module);
+    let module = if let Some(module) = crate::host_cache::load(&text) {
+        module
+    } else {
+        let module = compile_uncached(k)?;
+        crate::host_cache::store(&text, &module);
+        module
+    };
+    log_program(&module);
     Ok(module)
 }
 
@@ -380,6 +383,41 @@ fn module_params_words(params: &[ParamKind]) -> u32 {
 
 /// A hash of everything a launch stages on a tile, apart from the resolved
 /// grid (`Module::hash`).
+/// Print the module's launch fingerprint (`runtime.rs`'s install identity) when
+/// `SKAM_LOG_PROGRAM` is set, so a wedge marker's `program <hash>` can be
+/// matched to the program text that produced it without a card run.
+///
+/// The fingerprint is `hash.rotate_left(17) ^ (gy << 32) ^ gx`; a grid term
+/// that is a scalar parameter is not known at compile, so the line says so
+/// rather than printing a fingerprint that could not match.
+fn log_program(module: &Module) {
+    if std::env::var_os("SKAM_LOG_PROGRAM").is_none() {
+        return;
+    }
+    let grid: Vec<String> = module
+        .grid
+        .iter()
+        .map(|term| match term {
+            GridTerm::Const(n) => n.to_string(),
+            other => format!("{other:?}"),
+        })
+        .collect();
+    match (&module.grid[0], &module.grid[1]) {
+        (GridTerm::Const(gx), GridTerm::Const(gy)) => {
+            let fingerprint = module.hash.rotate_left(17) ^ (u64::from(*gy) << 32) ^ u64::from(*gx);
+            eprintln!(
+                "libskamandros: program {fingerprint:#x} hash {:#x} grid {},{}",
+                module.hash, gx, gy
+            );
+        }
+        _ => eprintln!(
+            "libskamandros: program hash {:#x} grid {} (resolved at launch)",
+            module.hash,
+            grid.join(",")
+        ),
+    }
+}
+
 fn module_hash(module: &Module) -> u64 {
     let mut words: Vec<u32> = vec![
         module.program_end,
