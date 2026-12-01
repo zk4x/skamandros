@@ -2516,6 +2516,49 @@ endloop
     );
 }
 
+/// A page index over the tile grid is **verified**, not skipped: the band
+/// kernel's base is `%site * pages`, and a constant `grid` line bounds the
+/// coordinate. One page too few is a compile-time refusal (`NOTES.md` A4).
+#[test]
+fn a_grid_coordinate_page_index_is_checked_against_the_declaration() {
+    const PROGRAM: &str = "\
+grid 2,1
+%px = param f32 1024
+%po = param f32 2048
+%bo = buffer f32 32,32
+%x = grid.x
+copy 32,32 %bo [0] = %px [%x]
+copy 32,32 %po [0] = %bo [0]
+";
+    let k = Kernel::parse(PROGRAM).expect("the program parses");
+    assert_eq!(
+        compile::compile(&k).expect_err("page 1 of a one-page tensor"),
+        ttStatus::TT_ERROR_PARAM_OFFSET_OVERFLOW,
+        "a tile coordinate is a known interval, so the index is proved"
+    );
+}
+
+/// An index whose bound is not exact is **not** refused, even when the loose
+/// bound crosses the declaration: two tile coordinates summed are individually
+/// known but their sum's end is not the sum's end (one site's `%x` is not the
+/// other's). The check skips what it cannot decide (owner ruling 2026-12-01,
+/// `NOTES.md` A4) instead of refusing a program that never leaves its tensor.
+#[test]
+fn an_inexact_page_index_over_its_pages_is_skipped_not_refused() {
+    const PROGRAM: &str = "\
+grid 2,1
+%px = param f32 2048
+%po = param f32 2048
+%bo = buffer f32 32,32
+%x = grid.x
+%y = add %x %x
+copy 32,32 %bo [0] = %px [%y]
+copy 32,32 %po [0] = %bo [0]
+";
+    let k = Kernel::parse(PROGRAM).expect("the program parses");
+    compile::compile(&k).expect("an inexact bound is skipped, not refused");
+}
+
 /// The same body with a 32-page declaration is inside its tensor: the loop
 /// induction folds to its last trip, and its step is folded in too.
 #[test]

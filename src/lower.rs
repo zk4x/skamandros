@@ -8015,51 +8015,352 @@ fn param_elements(k: &Kernel, param: OpId) -> Option<u64> {
 /// runs `0..trips`, so the bound is the trip count times its step. A bound that
 /// does not fold is left to the runtime and counted, never guessed.
 pub(crate) fn check_param_pages(k: &Kernel) -> Result<(), ttStatus> {
-    /// The interval a page-index expression can take, `None` when it cannot be
-    /// bounded. A loop induction the walk did not unroll is one of its known
-    /// intervals; an expression that names a run-time bound is never bounded.
-    fn bounds(
-        k: &Kernel,
-        value: OpId,
-        induction: &BTreeMap<OpId, (i64, i64)>,
-    ) -> Option<(i64, i64)> {
-        match *k.at(value) {
-            Op::Const {
-                dtype: DType::I32,
-                bits,
-            } => Some((i64::from(bits as i32), i64::from(bits as i32))),
-            Op::Loop { .. } => induction.get(&value).copied(),
-            Op::Binary { op, a, b } => {
-                let (a0, a1) = bounds(k, a, induction)?;
-                let (b0, b1) = bounds(k, b, induction)?;
-                match op {
-                    BOp::Add => Some((a0.checked_add(b0)?, a1.checked_add(b1)?)),
-                    BOp::Sub => Some((a0.checked_sub(b1)?, a1.checked_sub(b0)?)),
-                    BOp::Mul => {
-                        let products = [
-                            a0.checked_mul(b0)?,
-                            a0.checked_mul(b1)?,
-                            a1.checked_mul(b0)?,
-                            a1.checked_mul(b1)?,
-                        ];
-                        Some((*products.iter().min()?, *products.iter().max()?))
+    /// An interval, and whether it is the expression's exact reachable set.
+    ///
+    /// A refusal needs `exact`. An over-approximation whose end crosses the
+    /// parameter's last page would refuse a program that never leaves it, and a
+    /// false refusal is a broken gate. The measured case is the band prologue:
+    /// `start` and `per` are each exact but their *sum* is not, because the
+    /// site with the larger `per` has the smaller `start` (`NOTES.md` A4). An
+    /// inexact over-reach is counted with the unbounded indices — the check
+    /// skips what it cannot decide, per the owner's 2026-12-01 ruling.
+    #[derive(Clone, Copy)]
+    struct Iv {
+        lo: i64,
+        hi: i64,
+        exact: bool,
+    }
+
+    impl Iv {
+        fn point(v: i64) -> Iv {
+            Iv {
+                lo: v,
+                hi: v,
+                exact: true,
+            }
+        }
+
+        fn is_point(&self) -> bool {
+            self.lo == self.hi
+        }
+
+        fn union(self, other: Iv) -> Iv {
+            Iv {
+                lo: self.lo.min(other.lo),
+                hi: self.hi.max(other.hi),
+                exact: self.exact && other.exact,
+            }
+        }
+    }
+
+    /// The bound analysis for one access: the program, the loop inductions
+    /// already known, the grid extents, and the guard conditions of the loops
+    /// the access sits inside (`%ih = loop %ishead` means `item < heads` holds
+    /// in the body).
+    struct Ctx<'a> {
+        k: &'a Kernel,
+        induction: &'a BTreeMap<OpId, Iv>,
+        grid: Option<(i64, i64)>,
+        /// `(a <op> b)` that holds at this point, from the enclosing guard
+        /// loops, innermost last.
+        guards: Vec<(BOp, OpId, OpId)>,
+    }
+
+    impl Ctx<'_> {
+        /// The interval, narrowed by the guard conditions that name the value.
+        fn bounds(&self, value: OpId) -> Option<Iv> {
+            self.bounds_at(value, 0)
+        }
+
+        fn bounds_at(&self, value: OpId, depth: usize) -> Option<Iv> {
+            if depth > 256 {
+                // A bound analysis that recurses for ever is a defect, not a
+                // bound: stop and leave the index unverified, loudly.
+                eprintln!(
+                    "libskamandros: bound analysis recursed past 256 levels at {value}; the page index is left unverified"
+                );
+                return None;
+            }
+            let raw = self.raw(value, depth)?;
+            let mut out = raw;
+            for &(op, a, b) in &self.guards {
+                let (other_is_a, other) = if value == a {
+                    (false, b)
+                } else if value == b {
+                    (true, a)
+                } else {
+                    continue;
+                };
+                let Some(other) = self.raw(other, depth + 1) else {
+                    continue;
+                };
+                match (op, other_is_a) {
+                    (BOp::Cmplt, false) => out.hi = out.hi.min(other.hi - 1),
+                    (BOp::Cmplt, true) => out.lo = out.lo.max(other.lo + 1),
+                    (BOp::Cmpgt, false) => out.lo = out.lo.max(other.lo + 1),
+                    (BOp::Cmpgt, true) => out.hi = out.hi.min(other.hi - 1),
+                    (BOp::Cmpge, false) => out.lo = out.lo.max(other.lo),
+                    (BOp::Cmpge, true) => out.hi = out.hi.min(other.hi),
+                    (BOp::Eq, _) => {
+                        out.lo = out.lo.max(other.lo);
+                        out.hi = out.hi.min(other.hi);
                     }
-                    // A non-negative dividend and a positive divisor: the
-                    // quotient's ends are the ends' quotients, and a remainder
-                    // never reaches the divisor.
-                    BOp::Div if a0 >= 0 && b0 > 0 => {
-                        Some((a0.checked_div(b0)?, a1.checked_div(b1)?))
-                    }
-                    BOp::Mod if a0 >= 0 && b0 > 0 => Some((0, a1.checked_rem(b1)?.min(b1 - 1))),
-                    _ => None,
+                    _ => {}
                 }
             }
-            _ => None,
+            Some(out)
         }
+
+        fn raw(&self, value: OpId, depth: usize) -> Option<Iv> {
+            match *self.k.at(value) {
+                Op::Const {
+                    dtype: DType::I32,
+                    bits,
+                } => Some(Iv::point(i64::from(bits as i32))),
+                Op::Loop { .. } => self.induction.get(&value).copied(),
+                // A tile's coordinate is in `0..extent-1` when the program's
+                // `grid` line is constant, which is every band kernel this
+                // library emits: a page base of the form `%site * pages` is
+                // bounded, not unknown. Without this a band program's every
+                // page index was left unverified and counted (`NOTES.md` A4).
+                Op::GridCoord { axis } => {
+                    let (gx, gy) = self.grid?;
+                    let extent = if axis == 0 { gx } else { gy };
+                    Some(Iv {
+                        lo: 0,
+                        hi: extent - 1,
+                        exact: true,
+                    })
+                }
+                // A comparison's value is a boolean word.
+                Op::Binary {
+                    op:
+                        BOp::Cmplt
+                        | BOp::Cmpgt
+                        | BOp::Cmpge
+                        | BOp::Eq
+                        | BOp::NotEq
+                        | BOp::And
+                        | BOp::Or,
+                    ..
+                } => Some(Iv {
+                    lo: 0,
+                    hi: 1,
+                    exact: self.truth(value) == Some(true) || self.truth(value) == Some(false),
+                }),
+                // A select is one of its arms: their union, and when the
+                // condition's truth follows from the arms' intervals (the band
+                // prologue's `sel(site < rem, site, rem)` with `rem` a
+                // constant) it is just the arm taken.
+                Op::Select {
+                    cond,
+                    if_true,
+                    if_false,
+                } => match self.truth(cond) {
+                    Some(true) => self.bounds_at(if_true, depth + 1),
+                    Some(false) => self.bounds_at(if_false, depth + 1),
+                    None => {
+                        // Each arm also uses the condition when the arm *is*
+                        // one of the compared values: `sel(a < b, a, b)` has
+                        // `a <= b - 1` in its true arm even when `a` alone is
+                        // unbounded.
+                        let ti = self.bounds_at(if_true, depth + 1)?;
+                        let fi = self.bounds_at(if_false, depth + 1)?;
+                        let (t0, t1) = self.refine(cond, if_true, true, (ti.lo, ti.hi));
+                        let (f0, f1) = self.refine(cond, if_false, false, (fi.lo, fi.hi));
+                        let mut out = ti.union(fi);
+                        out.lo = t0.min(f0);
+                        out.hi = t1.max(f1);
+                        // The two arms are reached at different sites, so the
+                        // union is the value's own range but says nothing about
+                        // the sum it appears in.
+                        out.exact = false;
+                        Some(out)
+                    }
+                },
+                Op::Binary { op, a, b } => {
+                    let a = self.bounds_at(a, depth + 1)?;
+                    let b = self.bounds_at(b, depth + 1)?;
+                    match op {
+                        BOp::Add => Some(Iv {
+                            lo: a.lo.checked_add(b.lo)?,
+                            hi: a.hi.checked_add(b.hi)?,
+                            exact: a.exact && b.exact && (a.is_point() || b.is_point()),
+                        }),
+                        BOp::Sub => Some(Iv {
+                            lo: a.lo.checked_sub(b.hi)?,
+                            hi: a.hi.checked_sub(b.lo)?,
+                            exact: a.exact && b.exact && (a.is_point() || b.is_point()),
+                        }),
+                        BOp::Mul => {
+                            let products = [
+                                a.lo.checked_mul(b.lo)?,
+                                a.lo.checked_mul(b.hi)?,
+                                a.hi.checked_mul(b.lo)?,
+                                a.hi.checked_mul(b.hi)?,
+                            ];
+                            Some(Iv {
+                                lo: *products.iter().min()?,
+                                hi: *products.iter().max()?,
+                                exact: a.exact && b.exact && (a.is_point() || b.is_point()),
+                            })
+                        }
+                        // A non-negative dividend and a positive divisor: the
+                        // quotient's ends are the ends' quotients, and a
+                        // remainder never reaches the divisor.
+                        BOp::Div if a.lo >= 0 && b.lo > 0 => Some(Iv {
+                            lo: a.lo.checked_div(b.lo)?,
+                            hi: a.hi.checked_div(b.hi)?,
+                            exact: a.exact && b.exact && b.is_point(),
+                        }),
+                        BOp::Mod if a.lo >= 0 && b.lo > 0 => Some(Iv {
+                            lo: 0,
+                            hi: a.hi.checked_rem(b.hi)?.min(b.hi - 1),
+                            exact: a.exact && b.exact && b.is_point() && a.is_point(),
+                        }),
+                        _ => None,
+                    }
+                }
+                _ => None,
+            }
+        }
+
+        /// Whether a comparison is statically true or false, from its arms'
+        /// intervals. `None` is "either": the caller then takes the union.
+        fn truth(&self, cond: OpId) -> Option<bool> {
+            let Op::Binary { op, a, b } = *self.k.at(cond) else {
+                return None;
+            };
+            let a = self.bounds(a)?;
+            let b = self.bounds(b)?;
+            match op {
+                BOp::Cmplt if a.hi < b.lo => Some(true),
+                BOp::Cmplt if a.lo >= b.hi => Some(false),
+                BOp::Cmpgt if a.lo > b.hi => Some(true),
+                BOp::Cmpgt if a.hi <= b.lo => Some(false),
+                BOp::Cmpge if a.lo >= b.hi => Some(true),
+                BOp::Cmpge if a.hi < b.lo => Some(false),
+                BOp::Eq if a.is_point() && b.is_point() && a.lo == b.lo => Some(true),
+                BOp::Eq if a.hi < b.lo || b.hi < a.lo => Some(false),
+                BOp::NotEq if a.hi < b.lo || b.hi < a.lo => Some(true),
+                BOp::NotEq if a.is_point() && b.is_point() && a.lo == b.lo => Some(false),
+                _ => None,
+            }
+        }
+
+        /// Narrow a select arm's interval with the condition it is taken
+        /// under, when the arm is one of the condition's own operands. Every
+        /// step is implied by the comparison, so this is sound.
+        fn refine(
+            &self,
+            cond: OpId,
+            arm: OpId,
+            taken: bool,
+            (mut lo, mut hi): (i64, i64),
+        ) -> (i64, i64) {
+            let Op::Binary { op, a, b } = *self.k.at(cond) else {
+                return (lo, hi);
+            };
+            // The comparison is `x <op> y`, and the arm is `x` (left) or `y`.
+            let (Some(x), Some(y)) = (self.bounds(a), self.bounds(b)) else {
+                return (lo, hi);
+            };
+            let left = arm == a;
+            let right = arm == b;
+            if !left && !right {
+                return (lo, hi);
+            }
+            match (op, taken, left) {
+                (BOp::Cmplt, true, true) => hi = hi.min(y.hi - 1),
+                (BOp::Cmplt, true, false) => lo = lo.max(x.lo + 1),
+                (BOp::Cmplt, false, true) => lo = lo.max(y.lo),
+                (BOp::Cmplt, false, false) => hi = hi.min(x.hi),
+                (BOp::Cmpgt, true, true) => lo = lo.max(y.lo + 1),
+                (BOp::Cmpgt, true, false) => hi = hi.min(x.hi - 1),
+                (BOp::Cmpgt, false, true) => hi = hi.min(y.hi),
+                (BOp::Cmpgt, false, false) => lo = lo.max(x.lo),
+                (BOp::Cmpge, true, true) => lo = lo.max(y.lo),
+                (BOp::Cmpge, true, false) => hi = hi.min(x.hi),
+                (BOp::Cmpge, false, true) => hi = hi.min(y.hi - 1),
+                (BOp::Cmpge, false, false) => lo = lo.max(x.lo + 1),
+                (BOp::Eq, true, _) => {
+                    lo = lo.max(y.lo);
+                    hi = hi.min(y.hi);
+                }
+                _ => {}
+            }
+            (lo, hi)
+        }
+
+        /// Print the expression tree under an index, with each term's interval.
+        fn trace(&self, value: OpId, depth: usize) {
+            let interval = self.bounds(value);
+            let name = self
+                .k
+                .names
+                .get(&value)
+                .map(String::as_str)
+                .map(|name| format!(" %{name}"))
+                .unwrap_or_default();
+            match interval {
+                Some(iv) => eprintln!(
+                    "libskamandros:   {}{value}{name} {:?} bound {:#?}",
+                    "  ".repeat(depth),
+                    self.k.at(value),
+                    (iv.lo, iv.hi, iv.exact)
+                ),
+                None => eprintln!(
+                    "libskamandros:   {}{value}{name} {:?} bound None",
+                    "  ".repeat(depth),
+                    self.k.at(value)
+                ),
+            }
+            if depth >= 8 {
+                return;
+            }
+            match *self.k.at(value) {
+                Op::Binary { a, b, .. } => {
+                    self.trace(a, depth + 1);
+                    self.trace(b, depth + 1);
+                }
+                Op::Select {
+                    if_true, if_false, ..
+                } => {
+                    self.trace(if_true, depth + 1);
+                    self.trace(if_false, depth + 1);
+                }
+                _ => {}
+            }
+        }
+    }
+
+    /// The guard conditions the `loops` stack implies: `%i = loop %c` with `%c`
+    /// a comparison (or a cast of one) means the comparison holds in the body.
+    fn guards_of(k: &Kernel, loops: &[OpId]) -> Vec<(BOp, OpId, OpId)> {
+        let mut out = Vec::new();
+        for loop_op in loops {
+            let Op::Loop { bound, .. } = *k.at(*loop_op) else {
+                continue;
+            };
+            let cond = match *k.at(bound) {
+                Op::Cast { src, .. } => src,
+                _ => bound,
+            };
+            if let Op::Binary { op, a, b } = *k.at(cond)
+                && matches!(op, BOp::Cmplt | BOp::Cmpgt | BOp::Cmpge | BOp::Eq)
+            {
+                out.push((op, a, b));
+            }
+        }
+        out
     }
 
     /// Fold the index at `offset` and refuse a maximum page past the
     /// parameter's declaration. `moved` is the pages one access names.
+    ///
+    /// Only an **exact** interval is refused. An inexact over-reach is counted
+    /// (`unfolded`), exactly like an index the analysis cannot bound at all:
+    /// the check refuses what it proves and skips what it cannot decide.
     fn check_one(
         k: &Kernel,
         at: OpId,
@@ -8068,44 +8369,122 @@ pub(crate) fn check_param_pages(k: &Kernel) -> Result<(), ttStatus> {
         moved: i64,
         loops: &[OpId],
         unfolded: &mut u32,
+        grid: Option<(i64, i64)>,
     ) -> Result<(), ttStatus> {
         let Some(pages) = param_pages(k, param) else {
             return Ok(());
         };
-        let mut induction: BTreeMap<OpId, (i64, i64)> = BTreeMap::new();
+        let mut induction: BTreeMap<OpId, Iv> = BTreeMap::new();
         for loop_op in loops {
             let Op::Loop { bound, .. } = *k.at(*loop_op) else {
                 continue;
             };
-            if let Some(trips) = k.const_i32(bound)
-                && trips >= 0
-            {
-                induction.insert(*loop_op, (0, i64::from(trips) - 1));
+            // A loop's trip index is in `0..trips-1`. A literal bound is the
+            // usual case; a band loop's bound is `%per = base + (site < rem)`,
+            // which is not a literal but has a known upper end, and using it
+            // is sound. Without this every band loop's induction was unknown
+            // and so was every page index it fed (`NOTES.md` A4).
+            let base = Ctx {
+                k,
+                induction: &induction,
+                grid,
+                guards: Vec::new(),
+            };
+            let upper = match k.const_i32(bound) {
+                Some(trips) if trips >= 0 => Some(i64::from(trips)),
+                Some(_) => None,
+                None => base.bounds(bound).map(|iv| iv.hi),
+            };
+            if let Some(upper) = upper.filter(|&hi| hi >= 1) {
+                induction.insert(
+                    *loop_op,
+                    Iv {
+                        lo: 0,
+                        hi: upper - 1,
+                        exact: true,
+                    },
+                );
             }
         }
-        let Some((_, last)) = bounds(k, offset, &induction) else {
-            *unfolded += 1;
-            return Ok(());
+        let ctx = Ctx {
+            k,
+            induction: &induction,
+            grid,
+            guards: guards_of(k, loops),
         };
-        let last_page = last.saturating_add(moved).saturating_sub(1);
-        if last_page >= i64::from(pages) {
-            let elements = param_elements(k, param).unwrap_or(0);
-            let name = k
-                .names
+        let name = |param: OpId| {
+            k.names
                 .get(&param)
                 .map(String::as_str)
                 .map(|name| format!("%{name}"))
-                .unwrap_or_else(|| format!("%{param}"));
+                .unwrap_or_else(|| format!("%{param}"))
+        };
+        let Some(last) = ctx.bounds(offset) else {
+            *unfolded += 1;
+            if std::env::var_os("SKAM_LOG_FOLD").is_some() {
+                eprintln!(
+                    "libskamandros: unfolded page index: parameter {} at op {at}, offset {} = {:?}",
+                    name(param),
+                    offset,
+                    k.at(offset),
+                );
+                ctx.trace(offset, 1);
+            }
+            return Ok(());
+        };
+        let last_page = last.hi.saturating_add(moved).saturating_sub(1);
+        if last_page >= i64::from(pages) {
+            if !last.exact {
+                // In range or not is not decidable here (the band prologue's
+                // `start + per <= items` is the measured case): skip, count,
+                // and say so under `SKAM_LOG_FOLD`.
+                *unfolded += 1;
+                if std::env::var_os("SKAM_LOG_FOLD").is_some() {
+                    eprintln!(
+                        "libskamandros: unverifiable page index: parameter {} at op {at}, offset {} = {:?} bound {:#?} (inexact)",
+                        name(param),
+                        offset,
+                        k.at(offset),
+                        (last.lo, last.hi),
+                    );
+                    ctx.trace(offset, 1);
+                }
+                return Ok(());
+            }
+            let elements = param_elements(k, param).unwrap_or(0);
             eprintln!(
-                "libskamandros: {}: parameter {name} declares {elements} element(s) = {pages} page(s), but page index {:?} at op {at} reaches page {last_page}",
+                "libskamandros: {}: parameter {} declares {elements} element(s) = {pages} page(s), but page index {:?} at op {at} reaches page {last_page}",
                 ttStatus::TT_ERROR_PARAM_OFFSET_OVERFLOW,
+                name(param),
                 k.at(offset),
             );
             return Err(ttStatus::TT_ERROR_PARAM_OFFSET_OVERFLOW);
         }
+        if std::env::var_os("SKAM_LOG_FOLD").is_some() && !last.exact {
+            eprintln!(
+                "libskamandros: page index: parameter {} at op {at} bound {:#?} (inexact, in range)",
+                name(param),
+                (last.lo, last.hi)
+            );
+        }
         Ok(())
     }
 
+    // The program's tile extents, when its `grid` line is constant: the bound
+    // that makes `grid.x`/`grid.y` a known interval instead of an unknown.
+    let grid = {
+        let mut extents = None;
+        for (_, op) in k.ops() {
+            if let Op::Grid { x, y } = *op {
+                extents = match (k.const_i32(x), k.const_i32(y)) {
+                    (Some(x), Some(y)) => Some((i64::from(x), i64::from(y))),
+                    _ => None,
+                };
+                break;
+            }
+        }
+        extents
+    };
     let mut loops: Vec<OpId> = Vec::new();
     let mut unfolded = 0u32;
     for (at, op) in k.ops() {
@@ -8134,7 +8513,7 @@ pub(crate) fn check_param_pages(k: &Kernel) -> Result<(), ttStatus> {
                     // page: `narrow_pair` divides it by the page's rows.
                     _ => continue,
                 };
-                check_one(k, at, param, offset, moved, &loops, &mut unfolded)?;
+                check_one(k, at, param, offset, moved, &loops, &mut unfolded, grid)?;
             }
             Op::Load {
                 buffer,
@@ -8147,7 +8526,7 @@ pub(crate) fn check_param_pages(k: &Kernel) -> Result<(), ttStatus> {
                     RegShape::Block { m, n } => i64::from(m) * i64::from(n),
                     _ => continue,
                 };
-                check_one(k, at, buffer, offset, moved, &loops, &mut unfolded)?;
+                check_one(k, at, buffer, offset, moved, &loops, &mut unfolded, grid)?;
             }
             _ => {}
         }
