@@ -1539,8 +1539,12 @@ impl Kernel {
                     };
                     if same_page {
                         eprintln!(
-                            "libskamandros: cb {} read before {load} release",
-                            consumer.cb
+                            "libskamandros: cb {} ({:?}) {:?} read at {} before {load} release; load page {load_page:?}, read page {:?}",
+                            consumer.cb,
+                            self.names.get(&consumer.cb),
+                            self.at(consumer.cb),
+                            consumer.at,
+                            consumer.page,
                         );
                         return Err(ttStatus::TT_TODO_CB_READ_BEFORE_RELEASE);
                     }

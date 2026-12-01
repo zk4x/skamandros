@@ -685,8 +685,14 @@ fn mentions(k: &Kernel, value: OpId, loop_op: OpId) -> bool {
 /// another, and the launch handshake (the first-write stall) is what orders
 /// those, not this rule.
 fn check_param_write_read(k: &Kernel) -> Result<(), ttStatus> {
-    /// `(parameter, page)` a value or a cb page came from.
-    type Deps = std::collections::BTreeSet<(OpId, Page)>;
+    /// `(parameter, page, the read's op)` a value or a cb page came from.
+    ///
+    /// The third field is what makes the ordering argument work across a loop
+    /// that fills a carry buffer and a later loop that reads it with a
+    /// different index expression: a dependency on a read that is **later in
+    /// program order** than the access being ordered proves the store that
+    /// carries it happens after that access too.
+    type Deps = std::collections::BTreeSet<(OpId, Page, OpId)>;
 
     #[derive(Clone, Copy, PartialEq, Eq)]
     enum Kind {
@@ -709,13 +715,32 @@ fn check_param_write_read(k: &Kernel) -> Result<(), ttStatus> {
     let mut accesses: Vec<Access> = Vec::new();
     let mut vals: std::collections::BTreeMap<OpId, Deps> = std::collections::BTreeMap::new();
     let mut locs: std::collections::BTreeMap<(OpId, Page), Deps> = std::collections::BTreeMap::new();
+    // A cb page written and read at *non-constant* page indices, each in its own
+    // loop, cannot be matched page-by-page: the two loops have different
+    // induction operands, so `(buffer, page)` never lines up even though both
+    // walk the same pages in the same order. The bucket unions everything a
+    // buffer holds at a run-time page, and a load at a run-time page reads it.
+    // Only run-time-page loads consult it, so a constant-page access keeps its
+    // exact dependency; the extra edges can only *add* a dependency, which is
+    // the direction the check needs to prove ordering.
+    let mut dyn_locs: std::collections::BTreeMap<OpId, Deps> = std::collections::BTreeMap::new();
     let mut loop_stack: Vec<OpId> = Vec::new();
 
     let deps_of = |vals: &std::collections::BTreeMap<OpId, Deps>, id: OpId| -> Deps {
         vals.get(&id).cloned().unwrap_or_default()
     };
-    let loc_of = |locs: &std::collections::BTreeMap<(OpId, Page), Deps>, buffer: OpId, page: Page| -> Deps {
-        locs.get(&(buffer, page)).cloned().unwrap_or_default()
+    let loc_of = |locs: &std::collections::BTreeMap<(OpId, Page), Deps>,
+                  dyn_locs: &std::collections::BTreeMap<OpId, Deps>,
+                  buffer: OpId,
+                  page: Page|
+     -> Deps {
+        let mut d = locs.get(&(buffer, page)).cloned().unwrap_or_default();
+        if matches!(page, Page::Expr(_)) {
+            if let Some(extra) = dyn_locs.get(&buffer) {
+                d.extend(extra.iter().copied());
+            }
+        }
+        d
     };
 
     for (at, op) in k.ops() {
@@ -739,9 +764,12 @@ fn check_param_write_read(k: &Kernel) -> Result<(), ttStatus> {
                         // A reader copy: the cb page now holds that parameter
                         // page.
                         let mut d = Deps::new();
-                        d.insert((src, page));
+                        d.insert((src, page, at));
                         if let (crate::ir::ValueKind::Buffer, Some(dp)) = (k.info(dst).kind, dst_page) {
                             locs.insert((dst, dp), d.clone());
+                            if matches!(dp, Page::Expr(_)) {
+                                dyn_locs.entry(dst).or_default().extend(d.iter().copied());
+                            }
                         }
                         accesses.push(Access {
                             at,
@@ -753,12 +781,17 @@ fn check_param_write_read(k: &Kernel) -> Result<(), ttStatus> {
                         });
                         d
                     }
-                    (crate::ir::ValueKind::Buffer, Some(page)) => loc_of(&locs, src, page),
+                    (crate::ir::ValueKind::Buffer, Some(page)) => {
+                        loc_of(&locs, &dyn_locs, src, page)
+                    }
                     _ => Deps::new(),
                 };
                 match (k.info(dst).kind, dst_page) {
                     (crate::ir::ValueKind::Buffer, Some(page)) => {
                         locs.insert((dst, page), src_deps.clone());
+                        if matches!(page, Page::Expr(_)) {
+                            dyn_locs.entry(dst).or_default().extend(src_deps.iter().copied());
+                        }
                     }
                     (crate::ir::ValueKind::Param, Some(page)) => accesses.push(Access {
                         at,
@@ -780,7 +813,11 @@ fn check_param_write_read(k: &Kernel) -> Result<(), ttStatus> {
                 let page = param_page(k, offset, shape);
                 match (k.info(buffer).kind, page) {
                     (crate::ir::ValueKind::Buffer, Some(page)) => {
-                        locs.insert((buffer, page), deps_of(&vals, src));
+                        let d = deps_of(&vals, src);
+                        locs.insert((buffer, page), d.clone());
+                        if matches!(page, Page::Expr(_)) {
+                            dyn_locs.entry(buffer).or_default().extend(d);
+                        }
                     }
                     (crate::ir::ValueKind::Param, Some(page)) => accesses.push(Access {
                         at,
@@ -803,7 +840,7 @@ fn check_param_write_read(k: &Kernel) -> Result<(), ttStatus> {
                 match (k.info(buffer).kind, page) {
                     (crate::ir::ValueKind::Param, Some(page)) => {
                         let mut d = Deps::new();
-                        d.insert((buffer, page));
+                        d.insert((buffer, page, at));
                         vals.insert(at, d);
                         accesses.push(Access {
                             at,
@@ -815,7 +852,7 @@ fn check_param_write_read(k: &Kernel) -> Result<(), ttStatus> {
                         });
                     }
                     (crate::ir::ValueKind::Buffer, Some(page)) => {
-                        let d = loc_of(&locs, buffer, page);
+                        let d = loc_of(&locs, &dyn_locs, buffer, page);
                         vals.insert(at, d);
                     }
                     _ => {}
@@ -922,8 +959,9 @@ fn check_param_write_read(k: &Kernel) -> Result<(), ttStatus> {
             // Read then write: legal only when the write's value comes from
             // that read, i.e. the cb hand-off chain orders them.
             if w.at > r.at {
-                let sourced = w.deps.iter().any(|&(param, page)| {
-                    param == r.param && same_page(k, page, r.page)
+                let sourced = w.deps.iter().any(|&(param, page, read_at)| {
+                    param == r.param
+                        && (same_page(k, page, r.page) || read_at >= r.at)
                 });
                 if report {
                     eprintln!(

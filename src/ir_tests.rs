@@ -584,6 +584,119 @@ endloop
     );
 }
 
+/// The carry buffer the chunk path needs: a prologue loop copies the panel out
+/// of the parameter into an L1 buffer, the body carries it there, and a
+/// publish loop copies it back. The two loops' page indices are different
+/// operands, so the page-by-page match cannot line them up; the buffer's
+/// run-time-page bucket supplies the dependency, and the read that supplies it
+/// is at or before the read being ordered, which is what proves the publish
+/// follows the read (a single reader mover walks its copies in program order).
+#[test]
+fn a_carry_buffer_published_after_its_fill_is_allowed() {
+    const PROGRAM: &str = "\
+grid 1,1
+%px = param_mut f32 2048
+%bs = buffer f32 32,64
+%c2 = const i32 2
+%fill = loop %c2
+  copy 32,32 %bs [%fill] = %px [%fill]
+endloop
+%pub = loop %c2
+  copy 32,32 %px [%pub] = %bs [%pub]
+endloop
+";
+    let k = Kernel::parse(PROGRAM).expect("the carry body parses");
+    compile::compile(&k).expect("a filled carry buffer published after the fill is ordered");
+}
+
+/// A loop-carried L1 value: the pack fills a one-page cb, the body reads it at
+/// its top and rewrites it at its bottom, and the writer publishes it after the
+/// loop. This is the only carry shape the hand-off model supports
+/// (`sync_cbs::check_hazards`'s spill path), and it works at a run-time page
+/// index because one page names itself.
+#[test]
+fn a_one_page_carry_is_allowed() {
+    const PROGRAM: &str = "\
+grid 1,1
+%px = param_mut f32 2048
+%bs = buffer f32 32,32
+%c1 = const f32 1
+%c2 = const i32 2
+load 32,32 %v0 = %px [0]
+store 32,32 %bs [0] = %v0
+%k = loop %c2
+  load 32,32 %x = %bs [0]
+  %y = add %x %c1
+  store 32,32 %bs [0] = %y
+endloop
+copy 32,32 %px [0] = %bs [0]
+";
+    let k = Kernel::parse(PROGRAM).expect("the one-page carry parses");
+    compile::compile(&k).expect("a one-page carried cb compiles");
+}
+
+/// The same carry over a **two-page** cb, each trip at its own run-time page:
+/// refused by `TT_ERROR_COPY_CB_PAGE`, because the publish copy names no
+/// constant page and the cb is read in more than one segment, so the writer
+/// would drain whichever page the fifo front holds. This is the boundary that
+/// stops `gdn_chunk::scan_all_tiles`'s `Kt * Vt`-page carry (`zyx2`
+/// `NOTES.md` A2).
+#[test]
+fn a_carry_of_more_than_one_page_at_a_run_time_index_is_refused() {
+    const PROGRAM: &str = "\
+grid 1,1
+%px = param_mut f32 4096
+%bs = buffer f32 32,64
+%c1 = const f32 1
+%c2 = const i32 2
+%fill = loop %c2
+  load 32,32 %v0 = %px [%fill]
+  store 32,32 %bs [%fill] = %v0
+endloop
+%k = loop %c2
+  load 32,32 %x = %bs [%k]
+  %y = add %x %c1
+  store 32,32 %bs [%k] = %y
+endloop
+%pub = loop %c2
+  copy 32,32 %px [%pub] = %bs [%pub]
+endloop
+";
+    let k = Kernel::parse(PROGRAM).expect("the two-page carry parses");
+    assert_eq!(
+        compile::compile(&k).err(),
+        Some(ttStatus::TT_ERROR_COPY_CB_PAGE),
+        "a multi-page carry published at a run-time page is refused"
+    );
+}
+
+/// A cb page filled by the reader mover (`copy`) cannot also be written by the
+/// pack (`store`): one page has one producer role. The carry's fill therefore
+/// has to be a `load` + `store`, not a `copy`.
+#[test]
+fn a_cb_page_with_two_producer_roles_is_refused() {
+    const PROGRAM: &str = "\
+grid 1,1
+%px = param_mut f32 2048
+%bs = buffer f32 32,32
+%c1 = const f32 1
+%c2 = const i32 2
+copy 32,32 %bs [0] = %px [0]
+%k = loop %c2
+  load 32,32 %x = %bs [0]
+  %y = add %x %c1
+  store 32,32 %bs [0] = %y
+endloop
+copy 32,32 %px [0] = %bs [0]
+";
+    let k = Kernel::parse(PROGRAM).expect("the mixed-producer carry parses");
+    assert_eq!(
+        compile::compile(&k).err(),
+        Some(ttStatus::TT_ERROR_CB_BLOCK),
+        "a page the reader fills and the pack rewrites is refused"
+    );
+}
+
 /// The control: the same body, but the read names a page the launch did not
 /// write. It still compiles — the refusal counts pages, it does not reject the
 /// parameter.
