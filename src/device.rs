@@ -433,6 +433,53 @@ pub fn budget() -> u64 {
     })
 }
 
+/// What an expired launch wait means, read from the two words the tile holds.
+///
+/// The two cases used to share one message that called both "a budget, not a
+/// wall clock", and that misnaming is what made a launch-path wedge look like a
+/// body that outran a budget (`zyx2` NOTES, the 2026-12-01 chunk suite: the
+/// awaited word static at 0, the tile in `RUNNING`, and the body bit-exact in
+/// its own process). A core still in [`status::RUNNING`] with the awaited word
+/// at 0 was never *given* this generation — no budget would have finished it.
+#[derive(Copy, Clone, Debug, Eq, PartialEq)]
+pub(crate) enum Expiry {
+    /// The awaited word was never written and the firmware has only reached
+    /// `RUNNING`: the launch did not reach the core. The launch/dispatch path,
+    /// not the body.
+    NeverStarted,
+    /// The firmware is past `RUNNING` (working, done, or mid-word) and the body
+    /// has not finished: a budget, not a wall clock.
+    BodyOutranBudget,
+}
+
+impl Expiry {
+    /// The sentence both the simulator and the silicon timeout reports append.
+    #[must_use]
+    pub(crate) fn why(self) -> &'static str {
+        match self {
+            Expiry::NeverStarted => {
+                "the launch never reached the core: the awaited word is still 0 and the tile is \
+                 in RUNNING, so no budget would have completed it — this is the launch/dispatch \
+                 path, not a body that outran a budget"
+            }
+            Expiry::BodyOutranBudget => {
+                "the tile is past RUNNING and the body has not finished: this is a budget, not a \
+                 wall clock — a body this long cannot be gated on the simulator"
+            }
+        }
+    }
+}
+
+/// [`Expiry`] from the awaited word and the tile's status word.
+#[must_use]
+pub(crate) fn classify_expiry(held: u32, state: u32) -> Expiry {
+    if held == 0 && state == status::RUNNING {
+        Expiry::NeverStarted
+    } else {
+        Expiry::BodyOutranBudget
+    }
+}
+
 /// The shortest wall-clock wait on silicon, whatever the budget says.
 ///
 /// A budget is written in simulated cycles, and converted at a nominal 1 GHz —
@@ -4376,18 +4423,21 @@ impl Device {
                 // (zyx2 `tests/conv_taps.md` §4: a 320-page stream of 64
                 // publishes a page, `0x4070c`, tile (1,2), that runs and
                 // verifies when `BUDGET` is raised). Name the budget instead.
+                let expiry = classify_expiry(held, state);
                 if self.link.is_simulated() {
                     eprintln!(
-                        "libskamandros: {status}: tile ({}, {}) did not acknowledge generation {generation} at {at:#x} within the simulator's {} simulated-cycle launch budget: the word is static at {held:#010x}, status {state:#010x} panic {panic}; this is a budget, not a wall clock — a body this long cannot be gated on the simulator",
+                        "libskamandros: {status}: tile ({}, {}) did not acknowledge generation {generation} at {at:#x} within the simulator's {} simulated-cycle launch budget: the word is static at {held:#010x}, status {state:#010x} panic {panic}; {}",
                         self.tile.x(),
                         self.tile.y(),
-                        budget()
+                        budget(),
+                        expiry.why()
                     );
                 } else {
                     eprintln!(
-                        "libskamandros: {status}: tile ({}, {}) did not acknowledge generation {generation} at {at:#x} within the outer bound {limit:?}: the word is static at {held:#010x}, status {state:#010x} panic {panic}",
+                        "libskamandros: {status}: tile ({}, {}) did not acknowledge generation {generation} at {at:#x} within the outer bound {limit:?}: the word is static at {held:#010x}, status {state:#010x} panic {panic}; {}",
                         self.tile.x(),
-                        self.tile.y()
+                        self.tile.y(),
+                        expiry.why()
                     );
                 }
                 self.note_stall(
@@ -5815,6 +5865,29 @@ mod tests {
         LOCK.get_or_init(|| std::sync::Mutex::new(()))
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
+
+    /// A core that never saw the generation is not a slow body. Both used to
+    /// reach one message that called them "a budget, not a wall clock", and the
+    /// chunk suite's launch-path wedge was read for hours as a body that
+    /// outran the budget (`zyx2` NOTES, 2026-12-01).
+    #[test]
+    fn an_expired_wait_that_never_started_the_body_is_not_a_budget() {
+        assert_eq!(classify_expiry(0, status::RUNNING), Expiry::NeverStarted);
+        // Anything the firmware has moved past `RUNNING` is work in progress.
+        assert_eq!(classify_expiry(0, status::DONE), Expiry::BodyOutranBudget);
+        assert_eq!(
+            classify_expiry(7, status::RUNNING),
+            Expiry::BodyOutranBudget,
+            "a partial word means the core did see the launch"
+        );
+        assert_eq!(
+            classify_expiry(0, status::PANICKED),
+            Expiry::BodyOutranBudget,
+            "a panicked core is reported by its own path, not as never-started"
+        );
+        assert!(!Expiry::NeverStarted.why().contains("budget, not a wall clock"));
+        assert!(Expiry::BodyOutranBudget.why().contains("budget"));
     }
 
     #[test]
