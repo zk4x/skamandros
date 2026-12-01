@@ -418,6 +418,22 @@ fn log_program(module: &Module) {
 }
 
 fn module_hash(module: &Module) -> u64 {
+    // `SKAM_LOG_MODULE_INPUTS=1` prints the seven fields the hash folds before
+    // the encoded programs, so a hash that differs between builds of identical
+    // content names its own input instead of being compared by guesswork.
+    if std::env::var_os("SKAM_LOG_MODULE_INPUTS").is_some() {
+        eprintln!(
+            "libskamandros: module inputs program_end {:#x} staging_at {:#x} staging_bytes {:#x} iface {:#x} params {} mcast_base {:#x} mcast_sites {} coords {:#x}",
+            module.program_end,
+            module.staging_at,
+            module.staging_bytes,
+            module.iface,
+            module.params.len(),
+            module.mcast_base,
+            module.mcast_sites,
+            module.coords,
+        );
+    }
     let mut words: Vec<u32> = vec![
         module.program_end,
         module.staging_at,

@@ -6929,3 +6929,30 @@ Two costs, both real:
 No behaviour is claimed from it: the card stall this came from is the launch's,
 not the program's (`zyx2` NOTES: the two artifacts are byte-identical apart from
 that field, and the same program completed once and stalled twice).
+
+## 2026-12-01: correction — `module.hash` is stable across a rebuild; the 432d artifact is not reproducible
+
+Superseding the entry above ("`module.hash` is not determined by the module's
+content"), in the same turn the contradicting datum arrived:
+
+- `cargo build` of the same sources, then the same kernel compiled into a fresh
+  cache dir, gives the **same** module hash again (`4c4eb984fb851792`), so the
+  hash is stable across a rebuild in the current tree.
+- `SKAM_LOG_MODULE_INPUTS=1` (new, in `module_hash`) prints the seven folded
+  fields. For the fused scan module at the production shape:
+  `program_end 0x5dc80 staging_at 0x7ccc0 staging_bytes 0x103340 iface 0x79c80
+  params 11 mcast_base 0x0 mcast_sites 0 coords 0x0` — every one of them is a
+  function of the plan, and the plan is what the artifact carries.
+
+So the 8-byte difference against the 18:10:37 artifact is **not** a nondeterminism
+I can reproduce: with the same sources the hash is stable, and the payload is
+byte-identical. Either that build was made from a source state I have not been
+able to reconstruct, or the variation has gone. What remains recorded is the
+measurement, not a claim: `432d39b38fbaff01` (passing card artifact) vs
+`4c4eb984fb851792` (current), payloads identical.
+
+The two costs named above are still real *if* the variation recurs (a hash that
+changes across builds defeats the cache and the `program <hash>` fingerprint),
+but they are conditional now, not established. `SKAM_LOG_MODULE_INPUTS` stays:
+it is one env-gated `eprintln!`, off by default, and it is what turned this from
+guesswork into a printed field list.
