@@ -7020,3 +7020,59 @@ Two always-on additions on the stall path (no poll-path cost):
 it needs a stall, and a stall is never produced on purpose; the reads are the
 same guarded `read32` path the dump already uses, and the marker is still
 written before the dump.
+
+## 2026-12-01: THE PHASE-8 WEDGE IS CLOSED — a launch generation above the firmware's setup bit collapses the setup run and the role run into one
+
+`firmware/src/dispatch.rs:109-112` states the invariant in words:
+
+```rust
+/// The setup run's generation is the launch's with this bit set, so T0 sees a
+/// value different from both the role generation that follows and the one the
+/// previous launch acknowledged. The host keeps its generations below the bit.
+const SETUP_GENERATION: u32 = 0x8000_0000;
+```
+
+and `run_setup` uses it as `let run = generation | SETUP_GENERATION;` (`:931`).
+`Device::seed_generation` broke that invariant: it raised the launch counter to
+the **maximum raw word** a previous process left in a ring's done words, and a
+leftover word at or above the bit (instruction or data bytes that happen to sit
+at those offsets) put every later generation above the bit too. Then
+`generation | SETUP_GENERATION == generation`, so the setup run and the role run
+carry the *same* value, T0 wakes once, runs the setup program, acknowledges that
+value — and never sees a new one, so **its role body never runs**. The card shows
+exactly that: T0 `status DONE` with `ack == the launch's generation`, the reader's
+panel `acked 0 received 4` (filled, never consumed), the reader blocked on its
+next reserve, the math and pack threads stuck on data the body never produced,
+and the dispatcher spinning in `join` at phase 8.
+
+**The correlation across this session's cards is total:**
+
+| run | generation | result |
+|---|---|---|
+| zyx2 tt=4 gate, `sync_cbs` reverted | `0xFFE403B8` | WEDGE |
+| zyx2 tt=4 gate, `sync_cbs` in place | `0xFFE403B8` | WEDGE |
+| zyx2 model run 1 | `0xFE63E2E4` | WEDGE |
+| zyx2 model run 2 (instrumented) | `0xFE63E2E4` | WEDGE |
+| zyx2 model run 3 (grid class + role programs) | `0xFE63E2E4` | WEDGE |
+| zyx2 tt=4 gate, 4 runs after the instruments | `1` (fresh process, ring words zero) | PASS ×4 |
+| zyx2 model run 4, **after this fix** | below the bit | **PASS, exit 0** |
+
+**The repair, by construction rather than by a check at run time**
+(`src/device.rs`): `seed_floor(seq, seen)` adopts a leftover only when
+`seen < SETUP_GENERATION` (a word at or above the bit cannot be a generation this
+driver issued, so the host cannot collide with it), and `next_generation_from`
+keeps every issued generation below the bit, wrapping inside the range rather
+than crossing it. `SETUP_GENERATION` is defined in `src/device.rs` with a comment
+naming the firmware constant it must equal. Test
+`device::tests::a_generation_stays_below_the_firmware_setup_bit` pins both doors
+(the two marker values, `u32::MAX`, a real stale generation still raised above,
+and the wrap). `cargo test --lib`: 233 passed, 0 failed, 3 ignored.
+
+**Boundary of the claim.** This closes the wedge class this session hit four
+times (the one whose markers were `0x4070c`-static with `B phase 8`, `panic 0`,
+frozen `PROGRESS`). It does not say every phase-8 stall is this class: the
+recorded staging-record class (`ee5f299bb`) and the two-producer-page refusal
+(`ce947641c`) are separate and stay closed by their own checks. What is new is
+that the *generation* can now be excluded at a glance — a marker with
+`generation >= 0x8000_0000` was this defect by construction, and no marker can
+carry one any more.

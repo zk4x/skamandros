@@ -1232,6 +1232,45 @@ pub(crate) struct Ring {
     pub grid: [u32; 2],
 }
 
+/// The next launch generation from the counter `seq`.
+///
+/// Every generation the host issues stays **below** [`SETUP_GENERATION`]: the
+/// firmware starts the setup role with `generation | SETUP_GENERATION` so that
+/// the value differs from the role generation that follows
+/// (`firmware/src/dispatch.rs:109-112`, "the host keeps its generations below
+/// the bit"). A generation at or above the bit makes the two runs one and the
+/// same — `generation | bit == generation` — so the role thread never sees a new
+/// value after the setup run, its role body does not run, and the tile stalls
+/// with the unpack thread "done" and the reader blocked on a page nothing
+/// consumes. Measured on the card (2026-12-01): four wedges, every one with a
+/// generation above the bit (`0xFFE403B8`, `0xFE63E2E4` in the markers), every
+/// passing run with one below it.
+fn next_generation_from(seq: u32) -> u32 {
+    let next = seq.wrapping_add(1).max(1);
+    if next >= SETUP_GENERATION { 1 } else { next }
+}
+
+/// The counter a leftover done word `seen` may raise: only a word **below**
+/// [`SETUP_GENERATION`] can be a generation this driver ever issued, so only
+/// such a word is adopted.
+///
+/// A leftover at or above the bit is instruction or data bytes that happen to
+/// sit in a ring's done words; adopting it — which this once did — put the
+/// process's generations above the bit as well, and the host cannot collide with
+/// a value it never issues, so ignoring it loses nothing.
+fn seed_floor(seq: u32, seen: u32) -> u32 {
+    if seen < SETUP_GENERATION {
+        seq.max(seen)
+    } else {
+        seq
+    }
+}
+
+/// The bit the firmware ORs into the setup run's generation
+/// (`firmware/src/dispatch.rs::SETUP_GENERATION`, which carries the same value):
+/// every generation the host issues must stay below it.
+pub const SETUP_GENERATION: u32 = 0x8000_0000;
+
 /// What an installation left in L1 on every tile of its grid
 /// ([`Device::note_staging`]): where a bulk host transfer may stage, and the
 /// bytes the module itself owns.
@@ -4057,7 +4096,7 @@ impl Device {
     /// launch's generation is written to the slot's own word, not to B's
     /// mailbox.
     pub fn next_generation(&mut self) -> u32 {
-        self.launch_seq = self.launch_seq.wrapping_add(1).max(1);
+        self.launch_seq = next_generation_from(self.launch_seq);
         self.launch_seq
     }
 
@@ -4069,7 +4108,7 @@ impl Device {
     /// generation above every stale done word makes that await unable to pass
     /// early (`runtime::run_begin` reads them on the dispatcher).
     pub fn seed_generation(&mut self, seen: u32) {
-        self.launch_seq = self.launch_seq.max(seen);
+        self.launch_seq = seed_floor(self.launch_seq, seen);
     }
 
     /// The next ring slot a launch of the installed module fills.
@@ -6163,6 +6202,36 @@ mod tests {
         LOCK.get_or_init(|| std::sync::Mutex::new(()))
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
+
+
+    /// A generation at or above the firmware's setup bit collapses the setup
+    /// run and the role run into one (`generation | SETUP_GENERATION ==
+    /// generation`), and the role body then never runs: the card stalls with the
+    /// unpack thread "done" and the reader blocked on a page nothing consumes.
+    /// Both doors into the counter are closed: the seed never adopts a word at
+    /// or above the bit, and the counter itself never issues one.
+    #[test]
+    fn a_generation_stays_below_the_firmware_setup_bit() {
+        // The two markers this session's wedges carried, and a word that is
+        // plainly not a generation.
+        for leftover in [0xFFE4_03B8u32, 0xFE63_E2E4, u32::MAX] {
+            let seeded = seed_floor(0, leftover);
+            assert_eq!(seeded, 0, "a left-over word at or above the bit is not a generation");
+            assert!(next_generation_from(seeded) < SETUP_GENERATION);
+        }
+        // A real stale generation is still raised above, so a done word cannot
+        // make the next wait pass early.
+        assert_eq!(seed_floor(0, 7), 7);
+        assert_eq!(seed_floor(9, 7), 9);
+        assert_eq!(next_generation_from(7), 8);
+        // And the counter wraps inside the allowed range instead of crossing it.
+        assert_eq!(next_generation_from(SETUP_GENERATION - 1), 1);
+        assert_eq!(next_generation_from(0), 1);
+        for seq in [0u32, 1, 5, SETUP_GENERATION - 1] {
+            assert!(next_generation_from(seq) < SETUP_GENERATION);
+            assert_ne!(next_generation_from(seq), 0);
+        }
     }
 
     /// A core that never saw the generation is not a slow body. Both used to
