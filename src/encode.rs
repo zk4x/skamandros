@@ -1040,7 +1040,8 @@ fn encode_unpack(
                 // bank itself is cached: a `Dst` unpack between two `Src`
                 // unpacks clears it, and the second `Src` unpack would
                 // otherwise read a page through an override it never enabled.
-                if state.override_set != Some(to_src) {
+                let toggled = state.override_set != Some(to_src);
+                if toggled {
                     out.push(thread_entry(
                         thread::SRCA_SET_SetOvrdWithAddr,
                         u16::from(to_src),
@@ -1048,6 +1049,23 @@ fn encode_unpack(
                     state.override_set = Some(to_src);
                 }
                 if state.cfg[u] == Some(cfg) {
+                    // The toggle is a config-unit write and the unpacker reads
+                    // it when the `UNPACR` executes, so it must land before the
+                    // next unpack. When the bank is rewritten below, the stall
+                    // after its program commits both writes; with a cached bank
+                    // (`continue`) nothing else would, and the next `Dst`
+                    // unpack then reads the page through the *previous*
+                    // override: ttsim refuses it as
+                    // `tensix_unpacr: unpack_to_dst: SRCA_SET_SetOvrdWithAddr=1`,
+                    // and the card reads a stale L1 address (the per-trip drift
+                    // of a fold whose `Src`-staged operand is followed by a
+                    // `Dst` page read).
+                    if toggled {
+                        out.push(stallwait(
+                            block::UNPACKER | block::CONFIG,
+                            cond::CONFIG_BUSY,
+                        )?);
+                    }
                     continue;
                 }
                 let mut words = ConfigWords::new();
@@ -4820,7 +4838,11 @@ mod tests {
         assert_eq!(exp & 0xff, 129, "the recorded forced exponent is 129");
         let desc = at(thcon::THCON_SEC0_REG0_TileDescriptor.addr32())
             .expect("the tile descriptor's first word is written");
-        assert_eq!(desc & 0xf, DATA_FORMAT_BFP4_B, "the descriptor names Bfp4_b");
+        assert_eq!(
+            desc & 0xf,
+            DATA_FORMAT_BFP4_B,
+            "the descriptor names Bfp4_b"
+        );
         assert_ne!(desc & (1 << 5), 0, "NoBFPExpSection (bit 5) is not set");
         assert_ne!(desc & (1 << 4), 0, "IsUncompressed (bit 4) is not set");
     }
@@ -4886,6 +4908,58 @@ mod tests {
             }
         }
         (tensix, riscv)
+    }
+
+    /// `SRCA_SET_SetOvrdWithAddr` is a config-unit write the unpacker reads
+    /// when the `UNPACR` executes, so the toggle must be committed before the
+    /// next unpack even when the *config bank* is unchanged. The sequence
+    /// below alternates unpackers so the third config toggles the bit back
+    /// under a cached bank: without the commit stall the `Dst` unpack reads
+    /// through the previous override (`ttsim`: `unpack_to_dst:
+    /// SRCA_SET_SetOvrdWithAddr=1`) and the card reads a stale address.
+    #[test]
+    fn a_cached_unpack_config_still_commits_the_override_toggle() {
+        let cfg = |unit: u8, to_src: bool| MirOp::UnpackConfig {
+            unit,
+            to_src,
+            // A `Src` unpack has no `f32` register format; `Dst` takes the page.
+            dtype: if to_src { DType::Tf32 } else { DType::F32 },
+            haloize: false,
+            add_dest_cntr: false,
+            ch1_z_stride: 0,
+        };
+        let config_busy = |ops: &[MirOp]| -> usize {
+            let mut out = Stream::default();
+            encode_unpack(ops, &mut out, false, 0, false).expect("the unpack program encodes");
+            out.rendered()
+                .iter()
+                .filter(|e| match e {
+                    Elem::Tensix(i) => {
+                        let def = i.def();
+                        def.mnemonic() == "STALLWAIT"
+                            && def
+                                .fields()
+                                .iter()
+                                .any(|f| f.name() == "ConditionMask" && f.extract(i.word()) == 4096)
+                    }
+                    Elem::Riscv(_) => false,
+                })
+                .count()
+        };
+        // `Dst` on unit 0, `Src` on unit 1: the bank of unit 0 is cached and
+        // the second config's toggle is the only thing between them.
+        let first = [cfg(0, false), cfg(1, true)];
+        // The third op is the same `Dst` config again: its bank is cached, so
+        // only the toggle's own commit can order it.
+        let mut repeat = first.to_vec();
+        repeat.push(cfg(0, false));
+        let before = config_busy(&first);
+        let after = config_busy(&repeat);
+        assert_eq!(
+            after - before,
+            1,
+            "the cached config's override toggle is not committed (stalls {before} -> {after})"
+        );
     }
 
     /// A `Repeat` is a loop around its body, not 32 copies of it: one body
