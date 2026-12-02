@@ -16,7 +16,7 @@
 //! never measured.
 //!
 //! `TT_METAL_SIMULATOR=$PWD/../tt-sim/libttsim_bh.so \
-//!   INSTALL_GRID=12x10 cargo test --release --test install_cost -- --nocapture`
+//!   INSTALL_GRID=12x10 cargo test --test install_cost -- --nocapture`
 
 use std::ffi::{CStr, c_char, c_int, c_void};
 use std::path::{Path, PathBuf};

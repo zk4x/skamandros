@@ -15,7 +15,7 @@
 //! One process, one device. The default path is the card's; `TT_HOST_DMA=0`
 //! restores the window path for the "before" column and the equality check.
 //!
-//! `TT_HARDWARE=1 cargo test --release --test host_read_rate -- --nocapture`
+//! `TT_HARDWARE=1 cargo test --test host_read_rate -- --nocapture`
 
 use std::ffi::{CStr, c_char, c_int, c_void};
 use std::path::{Path, PathBuf};

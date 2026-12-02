@@ -10,8 +10,8 @@
 //! 128-byte image only fills the first face row and the second half reads
 //! back zero whatever the kernel does.
 //!
-//! ttsim: `TT_METAL_SIMULATOR=<fresh> cargo test --release --test neg_row_probe`
-//! card: `TT_HARDWARE=1 cargo test --release --test neg_row_probe` under
+//! ttsim: `TT_METAL_SIMULATOR=<fresh> cargo test --test neg_row_probe`
+//! card: `TT_HARDWARE=1 cargo test --test neg_row_probe` under
 //! `flock -w 600 /tmp/opencode/card.lock`, `timeout 70`.
 
 use std::ffi::{CStr, c_char, c_int, c_void};

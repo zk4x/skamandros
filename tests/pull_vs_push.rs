@@ -241,7 +241,7 @@ fn pull_matches_push_bit_for_bit() {
 /// Wall comparison: the same fan-out pushed and pulled, timed over
 /// repeated launches. Values are gated too, so a faster wrong answer
 /// cannot pass. Card: `flock -w 600 /tmp/opencode/card.lock timeout 70
-/// TT_HARDWARE=1 cargo test --release --test pull_vs_push pull_wall --
+/// TT_HARDWARE=1 cargo test --test pull_vs_push pull_wall --
 /// --exact --nocapture`. On the simulator the times are model time, not
 /// a rate — only the value gates matter there.
 #[test]

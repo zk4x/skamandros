@@ -7127,3 +7127,66 @@ The gate is permanent. The gather direction (a parameter read row by row into an
 L1 page and written out whole) is still refused: reading the cb outside the loop
 that filled it is `TT_TODO_CB_READ_OUTSIDE_LOOP`, so a loud compile-time
 refusal, not a silent path. The cache append needs only the outbound scatter.
+
+## Session 2026-12-02 (cont.): a cached unpack config skipped the override commit; the l2 band drift is not that
+
+**Every test in this tree is DEBUG** (owner order, written into
+`../zyx2/AGENTS.md`): `cargo test`, `cargo test --lib`, `cargo test --test e2e`
+— `--release` on a test is forbidden, including in doc-comment commands. The
+live commands in this repo (`tests/e2e.rs`, `tests/{install_cost,neg_row_probe,
+launch_hot,host_read_rate,gemm_loop_scale,pull_vs_push}.rs`, `scripts/card_run.sh`,
+`README.md`) were rewritten to `cargo test`; the card runs below used
+`LD_LIBRARY_PATH=$PWD/target/debug` because the harness builds and loads the
+`.so` in the profile of the test binary. `cargo test --lib` debug: **234
+passed, 0 failed, 3 ignored**; `cargo test --test e2e` debug on the simulator:
+**128 passed, 0 failed, 47 ignored**.
+
+**The defect.** `encode_unpack` writes `SRCA_SET_SetOvrdWithAddr` when the
+unpack's Src/Dst role flips, then `continue`s when the config *bank* is already
+cached. The override word is a config-unit write that the unpacker reads when
+the `UNPACR` executes, so with a cached bank nothing ordered it against the next
+unpack: a `Dst` unpack issued after a `Src` one ran through the previous
+override. ttsim refuses it by name (`tensix_unpacr: unpack_to_dst:
+SRCA_SET_SetOvrdWithAddr=1`); the card silently read the wrong L1 address.
+The cached path now emits `stallwait(block::UNPACKER | block::CONFIG,
+cond::CONFIG_BUSY)` when (and only when) it toggled. Pinned by
+`encode::tests::a_cached_unpack_config_still_commits_the_override_toggle`:
+the three-config sequence (Dst unit 0, Src unit 1, Dst unit 0) has 2 commit
+stalls with the fix removed (`stalls 2 -> 2`, the assert fires) and 3 with it —
+the cached config's own toggle is the added one. **Card effect on the l2 band:
+none.** `blocks::l2_norm band vs host` still `1.456990e-1 at 945` and band vs
+serial `2047 of 10240 differ, max 0.145691` (zyx2's gate, debug, card), so this
+was a separate defect fixed, not the l2 cause.
+
+**l2_band_matches_every_trip** (card only, `tests/e2e.rs`; 4 pages an item, 2
+items on 1 site, identical pages each item, so item 1 must equal item 0). The
+loop bound is the only thing that changes between variants:
+
+| variant | item1 − item0 | item1 implied denominator |
+|---|---|---|
+| literal 2 trips | 0.000000 | 92.5573 |
+| `per = base + (site < rem)` (the band's) | 0.021667 | 133.3138 |
+| `one + one` | 0.000000 | 92.5573 |
+| launch-argument bound | 0.021667 | 133.3138 |
+| launch-argument bound, inner 0/1 loop removed | 0.021667 | 133.3138 |
+| `sel` bound, inner loop removed | 0.021667 | 133.3138 |
+
+So the trigger is a **run-time trip count**, not the band arithmetic and not
+the conditional body; the drift grows with the trip count (1 site × 4 items:
+`0.021667 / 0.047760 / 0.087929`). Virtual IR and machine MIR are identical
+apart from the bound's own evaluation (`div`/`rem`/`slt`/`cmov` vs `loop 2`),
+and `SKAM_LOG_SYNC` shows the same hand-offs with `LOOP bound None` instead of
+`Some(N)`. The simulator refuses the body (`unpack_to_dst:
+SRCA_SET_SetOvrdWithAddr=1`), so the card is the only oracle for it.
+
+**Two recorded probes, removed from the tree** (card only, debug):
+`BAND_PROLOGUE_VALUES` never compiled (`TT_ERROR_COPY_ENDS` — the prologue's
+index values were staged through pages of a 64-page param, and the copy's
+source page went past it), so it produced nothing and is not evidence.
+`RUNTIME_BOUND_FOLD` (a 4-page `32,1` fold whose ones page is rebuilt from the
+same `%bacc` the sums are stored to) drifted `92.5 -> 94` on trip 1 with a
+**literal** two-trip bound as well as with a launch-argument bound. That is a
+second, bound-independent defect: the ones page read back from a buffer the
+body also writes the answer into. `blocks::l2_norm`'s head body still has that
+shape (the ones page and the sum share `%bacc`); every other fold in the
+example was moved to `%bzone`. It is the next thing to test, not yet fixed.

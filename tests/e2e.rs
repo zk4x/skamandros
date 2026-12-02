@@ -193,12 +193,15 @@ const TT_ERROR_DEVICE_WEDGED: c_int = 201;
 fn library_path() -> PathBuf {
     let exe = std::env::current_exe().expect("the test binary's path");
     let dir = exe.parent().expect("the test binary's directory");
-    let profile = dir.ancestors().find(|d| d.join("deps").is_dir()).unwrap_or_else(|| {
-        panic!(
-            "no profile directory (a `target/<profile>` with `deps`) above {}",
-            exe.display()
-        )
-    });
+    let profile = dir
+        .ancestors()
+        .find(|d| d.join("deps").is_dir())
+        .unwrap_or_else(|| {
+            panic!(
+                "no profile directory (a `target/<profile>` with `deps`) above {}",
+                exe.display()
+            )
+        });
     profile.join(format!("{}skamandros.so", std::env::consts::DLL_PREFIX))
 }
 
@@ -2148,7 +2151,7 @@ grid %nx,%ny
 /// Card only: the second launch is fanned out from the root tile over the NoC
 /// of the whole part, which is the card's own transport, not ttsim's.
 ///
-/// `TT_HARDWARE=1 cargo test --release --test e2e a_full_grid_repeat_launch_is_fanned_out_on_the_card -- --exact --nocapture`
+/// `TT_HARDWARE=1 cargo test --test e2e a_full_grid_repeat_launch_is_fanned_out_on_the_card -- --exact --nocapture`
 #[test]
 #[ignore = "card only: needs the board; see the doc comment for the command"]
 fn a_full_grid_repeat_launch_is_fanned_out_on_the_card() {
@@ -2798,7 +2801,7 @@ fn bring_up_one_page(program: &str) -> Vec<u8> {
 /// launch path. One page, one launch, no kernel marker: if the card hangs, the
 /// last printed marker is the blocking call.
 ///
-/// `SKAM_DEBUG=1 TT_HARDWARE=1 cargo test --release --test e2e the_bring_up_marks_every_step_of_a_one_page_launch -- --exact --nocapture`
+/// `SKAM_DEBUG=1 TT_HARDWARE=1 cargo test --test e2e the_bring_up_marks_every_step_of_a_one_page_launch -- --exact --nocapture`
 #[test]
 fn the_bring_up_marks_every_step_of_a_one_page_launch() {
     let back = bring_up_one_page(BRINGUP_ONE_PAGE);
@@ -2817,7 +2820,7 @@ fn the_bring_up_marks_every_step_of_a_one_page_launch() {
 /// to run without it, so the marker sequence cannot silently measure the
 /// fenced program.
 ///
-/// `SKAM_NO_FENCE=1 SKAM_DEBUG=1 TT_HARDWARE=1 cargo test --release --test e2e the_bring_up_without_the_fence_marks_every_step -- --exact --nocapture`
+/// `SKAM_NO_FENCE=1 SKAM_DEBUG=1 TT_HARDWARE=1 cargo test --test e2e the_bring_up_without_the_fence_marks_every_step -- --exact --nocapture`
 #[test]
 #[ignore = "red 2026-11-25: value mismatch; fix-owned, un-ignore on green gate"]
 fn the_bring_up_without_the_fence_marks_every_step() {
@@ -4393,7 +4396,7 @@ copy 32,32 %out [0] = %bo [0]
 /// Card only: the 160-page loop depth is the subject (rms_norm_factors' fold),
 /// so the page count is not shrunk.
 ///
-/// `TT_HARDWARE=1 cargo test --release --test e2e sum_row_of_a_160_page_loop_runs_on_the_simulator -- --exact --nocapture`
+/// `TT_HARDWARE=1 cargo test --test e2e sum_row_of_a_160_page_loop_runs_on_the_simulator -- --exact --nocapture`
 #[test]
 #[ignore = "card only: needs the board; see the doc comment for the command"]
 fn sum_row_of_a_160_page_loop_runs_on_the_simulator() {
@@ -4452,6 +4455,226 @@ fn sum_row_of_a_160_page_loop_runs_on_the_simulator() {
                 );
             }
         }
+    }
+}
+
+/// The `l2_norm` head body's fold with the model's computed scaler: an outer
+/// loop whose every trip **rebuilds** the all-ones page from a page it zeroed
+/// through the accumulator (`store page = acc`, `load`, `+1`), then folds four
+/// pages into a fresh accumulator with `sum %acc %sq %ones` where both operands
+/// are `Dst`-born (`cast` of a computation) and therefore staged. The first
+/// trip of the outer loop is the reference; every later trip must equal it.
+const L2_BAND_PER_TRIP: &str = "\
+grid 2,1
+%px = param f32 16384
+%po = param f32 16384
+%bx = buffer f32 32,32
+%bacc = buffer f32 32,32
+%bf = buffer f32 32,32
+%bo = buffer f32 32,32
+%acc = acc f32 32,1
+%zero = const f32 0
+%unit = const f32 1
+%eps = const f32 0.000001
+%c1 = const i32 1
+%c2 = const i32 2
+%c3 = const i32 3
+%c4 = const i32 4
+%nh = const i32 4
+%nitems = const i32 4
+%nx = const i32 2
+%sites = const i32 2
+%one = const i32 1
+%izero = const i32 0
+%gx = grid.x
+%gy = grid.y
+%srow = mul %gy %nx
+%site = add %srow %gx
+%base = div %nitems %sites
+%rem = mod %nitems %sites
+%lt = cmplt %site %rem
+%binc = sel %lt %one %izero
+%per = add %base %binc
+%bst0 = mul %base %site
+%bmn = sel %lt %site %rem
+%start = add %bst0 %bmn
+%j = loop %per
+  %item = add %start %j
+  %isheadb = cmplt %item %nh
+  %ishead = cast %isheadb to i32
+  %ih = loop %ishead
+  %h = add %item %izero
+  store 32,32 %acc = %zero
+  store 32,32 %bacc [0] = %acc
+  load 32,32 %zpad = %bacc [0]
+  %ones = add %zpad %unit
+  %onest = cast %ones to tf32
+  %hp = mul %h %c4
+  %ip1 = add %hp %c1
+  %ip2 = add %hp %c2
+  %ip3 = add %hp %c3
+  copy 32,32 %bx [0] = %px [%hp]
+  load 32,32 %x0 = %bx [0]
+  %sq0 = mul %x0 %x0
+  %sqt0 = cast %sq0 to tf32
+  sum %acc %sqt0 %onest
+  copy 32,32 %bx [0] = %px [%ip1]
+  load 32,32 %x1 = %bx [0]
+  %sq1 = mul %x1 %x1
+  %sqt1 = cast %sq1 to tf32
+  sum %acc %sqt1 %onest
+  copy 32,32 %bx [0] = %px [%ip2]
+  load 32,32 %x2 = %bx [0]
+  %sq2 = mul %x2 %x2
+  %sqt2 = cast %sq2 to tf32
+  sum %acc %sqt2 %onest
+  copy 32,32 %bx [0] = %px [%ip3]
+  load 32,32 %x3 = %bx [0]
+  %sq3 = mul %x3 %x3
+  %sqt3 = cast %sq3 to tf32
+  sum %acc %sqt3 %onest
+  store 32,32 %bacc [0] = %acc
+  load 32,32 %st = %bacc [0]
+  %ze = mul %st %zero
+  %epsv = add %ze %eps
+  %s = sqrt %st
+  %d = max %s %epsv
+  %r = reciprocal %d
+  store 32,32 %bf [0] = %r
+  load 32,1 %rr = %bf [0]
+  %rrt = cast %rr to tf32
+  copy 32,32 %bx [0] = %px [%hp]
+  load 32,32 %xa0 = %bx [0]
+  %xa0t = cast %xa0 to tf32
+  %y0 = mul %xa0t %rrt
+  %yf0 = cast %y0 to f32
+  store 32,32 %bo [0] = %yf0
+  copy 32,32 %po [%hp] = %bo [0]
+  copy 32,32 %bx [0] = %px [%ip1]
+  load 32,32 %xa1 = %bx [0]
+  %xa1t = cast %xa1 to tf32
+  %y1 = mul %xa1t %rrt
+  %yf1 = cast %y1 to f32
+  store 32,32 %bo [0] = %yf1
+  copy 32,32 %po [%ip1] = %bo [0]
+  copy 32,32 %bx [0] = %px [%ip2]
+  load 32,32 %xa2 = %bx [0]
+  %xa2t = cast %xa2 to tf32
+  %y2 = mul %xa2t %rrt
+  %yf2 = cast %y2 to f32
+  store 32,32 %bo [0] = %yf2
+  copy 32,32 %po [%ip2] = %bo [0]
+  copy 32,32 %bx [0] = %px [%ip3]
+  load 32,32 %xa3 = %bx [0]
+  %xa3t = cast %xa3 to tf32
+  %y3 = mul %xa3t %rrt
+  %yf3 = cast %y3 to f32
+  store 32,32 %bo [0] = %yf3
+  copy 32,32 %po [%ip3] = %bo [0]
+  endloop
+  %istailb = cmpge %item %nh
+  %istail = cast %istailb to i32
+  %it = loop %istail
+  %tail = sub %item %nh
+  copy 32,32 %bx [0] = %px [%tail]
+  copy 32,32 %po [%tail] = %bx [0]
+  endloop
+endloop
+";
+
+/// Card only: [`L2_BAND_PER_TRIP`] variants, all with two items on one site
+/// and the same four pages in each, so item 1's answer must equal item 0's.
+/// The control is a literal trip count; every run-time-bound variant is the
+/// open defect this fixture exists for (`2026-12-02`: item 1's printed sum is
+/// 133.3138 against 92.5573, and the drift grows with the trip count).
+///
+/// `TT_HARDWARE=1 cargo test --test e2e l2_band_matches_every_trip -- --exact --ignored --nocapture`
+#[test]
+#[ignore = "card only: the run-time-bound fold drift is on the card; see the doc comment"]
+fn l2_band_matches_every_trip() {
+    let base = L2_BAND_PER_TRIP
+        .replace("%nitems = const i32 4", "%nitems = const i32 2")
+        .replace("%nx = const i32 2", "%nx = const i32 1")
+        .replace("%sites = const i32 2", "%sites = const i32 1")
+        .replace("grid 2,1", "grid 1,1")
+        .replace("%nh = const i32 4", "%nh = const i32 2");
+    let variants = [
+        // A literal trip count: the control, exact per trip.
+        (
+            "literal 2",
+            base.replace("%j = loop %per", "%j = loop %n").replace(
+                "%nitems = const i32 2",
+                "%nitems = const i32 2\n%n = const i32 2",
+            ),
+        ),
+        // The band's own bound: `per = base + (site < rem)`.
+        ("band bound", base.clone()),
+        // A launch-argument bound, with the inner 0/1 loop removed: the
+        // trigger is the run-time bound, not the band arithmetic or the
+        // conditional body.
+        (
+            "param bound, no inner loop",
+            base.replace("%j = loop %per", "%j = loop %pn")
+                .replace(
+                    "%px = param f32 16384",
+                    "%pn = param i32 0\n%px = param f32 16384",
+                )
+                .replace("%ih = loop %ishead\n", "")
+                .replace("\n  endloop\n  %istailb", "\n  %istailb"),
+        ),
+    ];
+    for (label, program) in variants {
+        let mut x = vec![0f32; 16384];
+        for item in 0..2 {
+            for q in 0..4 {
+                let at = (item * 4 + q) * 1024;
+                for l in 0..32 {
+                    x[at + tile_index(0, l)] = 0.25 + 0.5 * ((q + l) % 3) as f32;
+                }
+            }
+        }
+        let bytes: Vec<u8> = x.iter().flat_map(|v| v.to_le_bytes()).collect();
+        let out = if program.contains("%pn = param i32 0") {
+            run_kernel_scalars(&program, &[2], &[&bytes], 16384 * 4)
+        } else {
+            run_kernel_tensors(&program, &[&bytes], 16384 * 4)
+        };
+        let got: Vec<f32> = out
+            .chunks_exact(4)
+            .map(|c| f32::from_le_bytes(c.try_into().unwrap()))
+            .collect();
+        let mut worst = 0f32;
+        let mut at = (0usize, 0usize);
+        for q in 0..4 {
+            for l in 0..32 {
+                let want = got[q * 1024 + tile_index(0, l)];
+                let have = got[(4 + q) * 1024 + tile_index(0, l)];
+                if (have - want).abs() > worst {
+                    worst = (have - want).abs();
+                    at = (q, l);
+                }
+            }
+        }
+        // The kernel's own denominator for item 1, from `(x / out)^2` at the
+        // first lane of page 0.
+        // Page 0 lane 0 carries `0.25 + 0.5 * (0 % 3)`.
+        let v = 0.25f32;
+        let o = got[4 * 1024 + tile_index(0, 0)];
+        let implied = if o == 0.0 {
+            f64::NAN
+        } else {
+            (f64::from(v) / f64::from(o)).powi(2)
+        };
+        eprintln!(
+            "l2 trip variant {label}: item1 vs item0 {worst:.6} at page {} lane {}, item1 den {implied:.4}",
+            at.0, at.1
+        );
+        assert!(
+            worst <= 2e-3,
+            "{label}: item 1 differs from item 0 by {worst} at page {} lane {}",
+            at.0,
+            at.1
+        );
     }
 }
 
@@ -5734,7 +5957,7 @@ endloop
 /// 0's own width and the 96-tile walk is the loop under test, so the shape is
 /// not shrunk.
 ///
-/// `TT_HARDWARE=1 cargo test --release --test e2e rms_norm_runs_on_the_simulator -- --exact --nocapture`
+/// `TT_HARDWARE=1 cargo test --test e2e rms_norm_runs_on_the_simulator -- --exact --nocapture`
 #[test]
 #[ignore = "card only: needs the board; see the doc comment for the command"]
 fn rms_norm_runs_on_the_simulator() {
@@ -6178,7 +6401,7 @@ fn tiled(rows: usize, cols: usize, values: &[f32]) -> Vec<f32> {
 /// Card only: the whole 12 x 10 grid over two output tiles per site, sized so
 /// every site is busy; on ttsim the same launch is minutes of model time.
 ///
-/// `TT_HARDWARE=1 cargo test --release --test e2e gate_proj_runs_over_a_full_grid -- --exact --nocapture`
+/// `TT_HARDWARE=1 cargo test --test e2e gate_proj_runs_over_a_full_grid -- --exact --nocapture`
 #[test]
 #[ignore = "card only: needs the board; see the doc comment for the command"]
 fn gate_proj_runs_over_a_full_grid() {
@@ -6259,7 +6482,7 @@ fn gate_proj_runs_over_a_full_grid() {
 /// Card only: 20 timed launches over 12 x 10 cores; the number is silicon's,
 /// and ttsim's model time is not a rate.
 ///
-/// `TT_HARDWARE=1 cargo test --release --test e2e gate_proj_throughput -- --exact --nocapture`
+/// `TT_HARDWARE=1 cargo test --test e2e gate_proj_throughput -- --exact --nocapture`
 #[test]
 #[ignore = "card only: needs the board; see the doc comment for the command"]
 fn gate_proj_throughput() {
@@ -6442,7 +6665,7 @@ grid %nx,%ny
 /// Card only: 12 x 10 cores and three timed launches; on the simulator the
 /// same program is minutes of model time, which says nothing about the kernel.
 ///
-/// `TT_HARDWARE=1 cargo test --release --test e2e a_big_matmul_runs_on_the_card -- --exact --nocapture`
+/// `TT_HARDWARE=1 cargo test --test e2e a_big_matmul_runs_on_the_card -- --exact --nocapture`
 #[test]
 #[ignore = "card only: needs the board; see the doc comment for the command"]
 fn a_big_matmul_runs_on_the_card() {
@@ -6509,7 +6732,7 @@ fn a_big_matmul_runs_on_the_card() {
 /// 137 GFLOP with the K block in flight; the simulator cannot run it in any
 /// budget a test can hold.
 ///
-/// `TT_HARDWARE=1 cargo test --release --test e2e a_blocked_matmul_issues_a_block -- --exact --nocapture`
+/// `TT_HARDWARE=1 cargo test --test e2e a_blocked_matmul_issues_a_block -- --exact --nocapture`
 #[test]
 #[ignore = "card only: needs the board; see the doc comment for the command"]
 fn a_blocked_matmul_issues_a_block() {
@@ -8646,7 +8869,7 @@ fn the_benchmark_program_compiles_and_fits() {
 /// Card only: the benchmark shape *is* the subject (20480 x 24576 x 24576 over
 /// the 12x10 grid); shrinking it would stop it being the benchmark.
 ///
-/// `TT_HARDWARE=1 cargo test --release --test e2e the_benchmark_shape_runs_on_the_card -- --exact --nocapture`
+/// `TT_HARDWARE=1 cargo test --test e2e the_benchmark_shape_runs_on_the_card -- --exact --nocapture`
 #[test]
 #[ignore = "card only: needs the board; see the doc comment for the command"]
 fn the_benchmark_shape_runs_on_the_card() {
@@ -9453,7 +9676,7 @@ grid %nx,%ny
 /// Card only: a launch-rate measurement over 12 x 10 cores; ttsim's model
 /// time is not a rate.
 ///
-/// `TT_HARDWARE=1 cargo test --release --test e2e fan_out_perf -- --exact --nocapture`
+/// `TT_HARDWARE=1 cargo test --test e2e fan_out_perf -- --exact --nocapture`
 #[test]
 #[ignore = "card only: needs the board; see the doc comment for the command"]
 fn fan_out_perf() {
@@ -12172,7 +12395,7 @@ fn a_multicast_matmul_is_the_same_product() {
 /// Card only: silicon timing of the same program; the simulator's model time
 /// is not a rate and the run is minutes long at this K.
 ///
-/// `TT_HARDWARE=1 cargo test --release --test e2e a_multicast_matmul_runs_on_the_card -- --exact --nocapture`
+/// `TT_HARDWARE=1 cargo test --test e2e a_multicast_matmul_runs_on_the_card -- --exact --nocapture`
 #[test]
 #[ignore = "card only: needs the board; see the doc comment for the command"]
 fn a_multicast_matmul_runs_on_the_card() {
@@ -13258,7 +13481,7 @@ fn rate_rungs_for(grid: &str, per: u64) -> (Vec<(u64, u64)>, u64) {
 /// and synchronous reads, so the number it prints there is the model's, not the
 /// part's.
 ///
-/// `TT_HARDWARE=1 cargo test --release --test e2e a_weight_stream_reads_at_the_cards_rate -- --exact --nocapture`
+/// `TT_HARDWARE=1 cargo test --test e2e a_weight_stream_reads_at_the_cards_rate -- --exact --nocapture`
 #[test]
 #[ignore = "card only: the rate is the card's channels and NoC; see the doc comment for the command"]
 fn a_weight_stream_reads_at_the_cards_rate() {
@@ -13271,7 +13494,7 @@ fn a_weight_stream_reads_at_the_cards_rate() {
 /// The same rungs, eight tiles a hand-off: the block's pages are laid
 /// channel-major, which is the shape only a real channel run rewards.
 ///
-/// `TT_HARDWARE=1 cargo test --release --test e2e a_blocked_weight_stream_reads_at_the_cards_rate -- --exact --nocapture`
+/// `TT_HARDWARE=1 cargo test --test e2e a_blocked_weight_stream_reads_at_the_cards_rate -- --exact --nocapture`
 #[test]
 #[ignore = "card only: the rate is the card's channels and NoC; see the doc comment for the command"]
 fn a_blocked_weight_stream_reads_at_the_cards_rate() {
@@ -13289,7 +13512,7 @@ fn a_blocked_weight_stream_reads_at_the_cards_rate() {
 /// Card only, and against a library whose launch path is the plain one: the
 /// figure is the reader's, not the dispatcher's.
 ///
-/// `TT_HARDWARE=1 cargo test --release --test e2e the_read_rate_a_block_size_gives -- --exact --ignored --nocapture`
+/// `TT_HARDWARE=1 cargo test --test e2e the_read_rate_a_block_size_gives -- --exact --ignored --nocapture`
 #[test]
 #[ignore = "card only: the page rate is the card's DRAM and NoC"]
 fn the_read_rate_a_block_size_gives() {
@@ -13307,7 +13530,7 @@ fn the_read_rate_a_block_size_gives() {
 /// reads whole blocks, so the tiles a site reads must divide evenly: 336 is 28
 /// blocks of 12.
 ///
-/// `TT_HARDWARE=1 cargo test --release --test e2e the_read_rate_of_an_uneven_block_gives -- --exact --ignored --nocapture`
+/// `TT_HARDWARE=1 cargo test --test e2e the_read_rate_of_an_uneven_block_gives -- --exact --ignored --nocapture`
 #[test]
 #[ignore = "card only: the page rate is the card's DRAM and NoC"]
 fn the_read_rate_of_an_uneven_block_gives() {
@@ -15226,8 +15449,8 @@ grid 1,1
 /// read into L1 and written out: 4 352 row copies (8 results a trip over 272
 /// trips).
 ///
-/// `TT_METAL_SIMULATOR=$PWD/vendor/libttsim_bh.so cargo test --release --test e2e i32_divide_and_remainder_are_exact_at_band_values -- --exact --nocapture`
-/// `TT_HARDWARE=1 cargo test --release --test e2e i32_divide_and_remainder_are_exact_at_band_values -- --exact --nocapture`
+/// `TT_METAL_SIMULATOR=$PWD/vendor/libttsim_bh.so cargo test --test e2e i32_divide_and_remainder_are_exact_at_band_values -- --exact --nocapture`
+/// `TT_HARDWARE=1 cargo test --test e2e i32_divide_and_remainder_are_exact_at_band_values -- --exact --nocapture`
 const BAND_DIVIDE: &str = "\
 %nx = param i32 0
 %ny = param i32 0
@@ -15378,8 +15601,8 @@ fn i32_divide_and_remainder_are_exact_at_band_values() {
 /// over 3 and 15 over 4; every item is one page, and the 27 items issue 54
 /// page moves (one in and one out each).
 ///
-/// `TT_METAL_SIMULATOR=$PWD/vendor/libttsim_bh.so cargo test --release --test e2e the_band_prologue_covers_every_item_once -- --exact --nocapture`
-/// `TT_HARDWARE=1 cargo test --release --test e2e the_band_prologue_covers_every_item_once -- --exact --nocapture`
+/// `TT_METAL_SIMULATOR=$PWD/vendor/libttsim_bh.so cargo test --test e2e the_band_prologue_covers_every_item_once -- --exact --nocapture`
+/// `TT_HARDWARE=1 cargo test --test e2e the_band_prologue_covers_every_item_once -- --exact --nocapture`
 const BAND_COVER: &str = "\
 %nx = param i32 0
 %ny = param i32 0
@@ -15476,8 +15699,8 @@ fn the_band_prologue_covers_every_item_once() {
 /// The cross-trip body: a page out of the one cb page, then the next trip's page
 /// into that same cb page.
 ///
-/// `TT_METAL_SIMULATOR=$PWD/vendor/libttsim_bh.so cargo test --release --test e2e a_cross_trip_page_hand_off_is_exact -- --exact --ignored --nocapture`
-/// `TT_HARDWARE=1 cargo test --release --test e2e a_cross_trip_page_hand_off_is_exact -- --exact --ignored --nocapture`
+/// `TT_METAL_SIMULATOR=$PWD/vendor/libttsim_bh.so cargo test --test e2e a_cross_trip_page_hand_off_is_exact -- --exact --ignored --nocapture`
+/// `TT_HARDWARE=1 cargo test --test e2e a_cross_trip_page_hand_off_is_exact -- --exact --ignored --nocapture`
 const CROSS_TRIP_COPY: &str = "\
 grid 1,1
 %n = param i32 0
@@ -15513,8 +15736,8 @@ fn cross_trip_pattern(pages: usize) -> Vec<u8> {
 /// run at 2 000 moves is clean only about 7 % of the time — the probe's measured
 /// rate, against a naive `(1 - 1/1000)^2000` of already only 13.5 %.
 ///
-/// `TT_HARDWARE=1 cargo test --release --test e2e a_cross_trip_page_hand_off_is_exact -- --exact --ignored --nocapture`
-/// `TT_METAL_SIMULATOR=$PWD/vendor/libttsim_bh.so cargo test --release --test e2e a_cross_trip_page_hand_off_is_exact -- --exact --ignored --nocapture`
+/// `TT_HARDWARE=1 cargo test --test e2e a_cross_trip_page_hand_off_is_exact -- --exact --ignored --nocapture`
+/// `TT_METAL_SIMULATOR=$PWD/vendor/libttsim_bh.so cargo test --test e2e a_cross_trip_page_hand_off_is_exact -- --exact --ignored --nocapture`
 #[test]
 #[ignore = "card only: the cross-trip hand-off fault is on the card; the simulator is exact"]
 fn a_cross_trip_page_hand_off_is_exact() {
@@ -15551,7 +15774,7 @@ fn a_cross_trip_page_hand_off_is_exact() {
 /// at `tile_index(j, ..)`, not at `j * 32`. The reference is `m` separate
 /// `1,32` copies, one per row, each read back as its own page's row 0.
 ///
-/// `TT_METAL_SIMULATOR=$PWD/vendor/libttsim_bh.so cargo test --release --test e2e a_row_run_moves_the_same_bytes_as_its_rows -- --exact --nocapture`
+/// `TT_METAL_SIMULATOR=$PWD/vendor/libttsim_bh.so cargo test --test e2e a_row_run_moves_the_same_bytes_as_its_rows -- --exact --nocapture`
 #[test]
 fn a_row_run_moves_the_same_bytes_as_its_rows() {
     const PAGE: usize = 1024;
@@ -16778,9 +17001,9 @@ grid %nx,%ny
 /// three multicasts per worker rectangle. Each row is one warm launch, then 20
 /// timed launches on the same compiled module and buffers.
 ///
-/// `TT_METAL_SIMULATOR=$PWD/vendor/libttsim_bh.so cargo test --release --test
+/// `TT_METAL_SIMULATOR=$PWD/vendor/libttsim_bh.so cargo test --test
 /// e2e the_launch_floor_at_each_site_count -- --exact --ignored --nocapture`
-/// `SKAM_CARD_WRAPPER=1 scripts/card_run.sh --timeout 70 -- cargo test --release
+/// `SKAM_CARD_WRAPPER=1 scripts/card_run.sh --timeout 70 -- cargo test
 /// --test e2e the_launch_floor_at_each_site_count -- --exact --ignored --nocapture`
 #[test]
 #[ignore = "card only: measures the dispatch floor at 1/12/24/48/120 sites"]
@@ -16909,11 +17132,30 @@ fn a_loop_body_whose_last_op_is_a_store_lands_it() {
     // input is not what `transpose` produces. Page for page, the loop must not
     // change an answer.
     let want: Vec<f32> = f.clone();
-    let bad_flat = f.iter().zip(&want).filter(|(a, b)| a.to_bits() != b.to_bits()).count();
-    let bad_loop = l.iter().zip(&want).filter(|(a, b)| a.to_bits() != b.to_bits()).count();
-    let page0_loop = l[..1024].iter().zip(&want[..1024]).filter(|(a, b)| a.to_bits() != b.to_bits()).count();
-    let page1_loop = l[1024..].iter().zip(&want[1024..]).filter(|(a, b)| a.to_bits() != b.to_bits()).count();
-    assert_eq!(bad_flat, 0, "the loop-free control is wrong: {bad_flat} of 2048");
+    let bad_flat = f
+        .iter()
+        .zip(&want)
+        .filter(|(a, b)| a.to_bits() != b.to_bits())
+        .count();
+    let bad_loop = l
+        .iter()
+        .zip(&want)
+        .filter(|(a, b)| a.to_bits() != b.to_bits())
+        .count();
+    let page0_loop = l[..1024]
+        .iter()
+        .zip(&want[..1024])
+        .filter(|(a, b)| a.to_bits() != b.to_bits())
+        .count();
+    let page1_loop = l[1024..]
+        .iter()
+        .zip(&want[1024..])
+        .filter(|(a, b)| a.to_bits() != b.to_bits())
+        .count();
+    assert_eq!(
+        bad_flat, 0,
+        "the loop-free control is wrong: {bad_flat} of 2048"
+    );
     assert_eq!(
         bad_loop, 0,
         "the loop body's tail store did not land: {bad_loop} of 2048 (page 0: {page0_loop}, page 1: {page1_loop})"
@@ -17030,8 +17272,16 @@ fn the_loop_tail_store_bisect() {
     let one = identity_mismatch(TAIL_RUNTIME_ONE_LEVEL, 8, "runtime base, one level");
     let two = identity_mismatch(TAIL_RUNTIME_TWO_LEVEL, 16, "runtime base, two levels");
     assert_eq!(folded.len(), 0, "the folded control is wrong: {folded:?}");
-    assert_eq!(one.len(), 0, "one level at a runtime base is wrong: {one:?}");
-    assert_eq!(two.len(), 0, "two levels at a runtime base is wrong: {two:?}");
+    assert_eq!(
+        one.len(),
+        0,
+        "one level at a runtime base is wrong: {one:?}"
+    );
+    assert_eq!(
+        two.len(),
+        0,
+        "two levels at a runtime base is wrong: {two:?}"
+    );
 }
 
 // ---------------------------------------------------------------------------
@@ -17053,7 +17303,9 @@ fn carry_pages(program: &str) -> (Vec<u8>, Vec<u8>) {
 }
 
 fn carry_program(region_pages: usize) -> String {
-    let mut s = String::from("grid 1,1\n%ps = param f32 4096\n%po = param_mut f32 4096\n%bi = buffer f32 32,32\n");
+    let mut s = String::from(
+        "grid 1,1\n%ps = param f32 4096\n%po = param_mut f32 4096\n%bi = buffer f32 32,32\n",
+    );
     s.push_str(&format!("%bs = buffer f32 32,{}\n", 32 * region_pages));
     s.push_str("%bo = buffer f32 32,32\n");
     s.push_str("%c1 = const f32 1\n%c4 = const i32 4\n%c2 = const i32 2\n");
@@ -17082,7 +17334,12 @@ fn a_loop_carried_region_publishes_the_carried_pages() {
         .chunks_exact(4)
         .map(|c| f32::from_le_bytes(c.try_into().unwrap()))
         .collect();
-    assert_eq!(got.len(), want.len(), "the publish wrote {} values", got.len());
+    assert_eq!(
+        got.len(),
+        want.len(),
+        "the publish wrote {} values",
+        got.len()
+    );
     for page in 0..4 {
         let bumped = page % 2 == 0;
         for i in 0..1024 {
@@ -17150,7 +17407,10 @@ fn a_loop_carried_panel_with_no_headroom_is_refused() {
     let mut module: *mut c_void = std::ptr::null_mut();
     let mut err: *mut c_char = std::ptr::null_mut();
     let code = unsafe { compile(text.as_ptr().cast(), text.len(), &mut module, &mut err) };
-    assert_ne!(code, TT_OK, "the carried panel with no headroom must not compile");
+    assert_ne!(
+        code, TT_OK,
+        "the carried panel with no headroom must not compile"
+    );
     assert!(
         unsafe { std::ffi::CStr::from_ptr(err) }
             .to_string_lossy()

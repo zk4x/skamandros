@@ -19,7 +19,7 @@
 //! Nothing here times compile, allocation, upload or the first use.
 //!
 //! `LD_LIBRARY_PATH=<skamandros>/target/release TT_HARDWARE=1 \
-//!   cargo test --release --test launch_hot -- --nocapture`
+//!   cargo test --test launch_hot -- --nocapture`
 //!
 //! `SKAM_LAUNCH_TIMING=1` adds the library's per-phase submit breakdown.
 

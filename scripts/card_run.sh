@@ -18,7 +18,7 @@
 #
 # Usage:
 #   scripts/card_run.sh -- <command> [args...]
-#   scripts/card_run.sh --timeout 70 -- cargo test --release --test e2e one_test -- --exact
+#   scripts/card_run.sh --timeout 70 -- cargo test --test e2e one_test -- --exact
 #   scripts/card_run.sh --timeout 0  -- <a step-level run the owner supervises>
 #   scripts/card_run.sh --status
 #

@@ -21,7 +21,7 @@
 //!  cargo test --test gemm_loop_scale -- --nocapture`
 //!
 //! Card (one process, the wrapper, release `.so` only):
-//! `cargo test --release --test gemm_loop_scale --no-run`; then
+//! `cargo test --test gemm_loop_scale --no-run`; then
 //! `BIN=$(ls -t target/release/deps/gemm_loop_scale-* | grep -v '\.d$' | head -1)`
 //! `scripts/card_run.sh --timeout 70 -- $BIN --exact --ignored --nocapture
 //!  the_between_generation_download_scale_ladder`

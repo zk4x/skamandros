@@ -172,7 +172,7 @@ Every card run goes through `scripts/card_run.sh`. It takes the card lock
 the run is killed instead of returning:
 
 ```bash
-scripts/card_run.sh -- cargo test --release --test e2e one_test -- --exact
+scripts/card_run.sh -- cargo test --test e2e one_test -- --exact
 scripts/card_run.sh --timeout 0 -- <a step-level run the owner supervises>
 scripts/card_run.sh --status              # read the state, touch nothing
 ```
