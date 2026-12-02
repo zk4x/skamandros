@@ -8990,10 +8990,50 @@ fn copy_to(
                 RegShape::RowRun { m } => m,
                 _ => 1,
             };
-            narrow_pair(
-                &mut ops, &mut pool, inbound, cb, block, dtype, page_unit, run, value, None,
+            // The cb side of a row unit is the *row inside the cb's page*, and
+            // a dynamic row (a loop induction, e.g. a cache scatter writing
+            // token `t` from row `t` of a 32-row tile) must be turned into that
+            // row's byte. It used to be dropped — `None` below — so every
+            // request read (or wrote) row 0 and a looped `copy 1,32 dst[%d] =
+            // cb[%t]` copied row 0 into all 32 rows, silently
+            // (`tests/e2e.rs::a_dynamic_row_copy_reads_every_row`). Only a
+            // single-page cb can be addressed this way: `row_within` keeps the
+            // row's low five bits, so a page index on top would be lost.
+            let cb_lane = match k.const_i32(page_offset) {
+                Some(_) => None,
+                None => {
+                    if !matches!(*k.at(buffer), Op::Cb { block: None, .. }) {
+                        eprintln!(
+                            "libskamandros: {}: copy of {src} -> {dst}: row unit at dynamic page offset {page_offset:?} of a multi-page cb: the row's page cannot be named",
+                            ttStatus::TT_TODO_MULTI_LANE
+                        );
+                        return Err(ttStatus::TT_TODO_MULTI_LANE);
+                    }
+                    let lane = pool.take()?;
+                    scalar_with(
+                        k,
+                        types,
+                        &mut ops,
+                        param,
+                        loops,
+                        page_offset,
+                        lane,
+                        &mut pool,
+                        &MOVER_INDEX,
+                        plan,
+                        &m.cbs,
+                    )?;
+                    Some(lane)
+                }
+            };
+            let narrowed = narrow_pair(
+                &mut ops, &mut pool, inbound, cb, block, dtype, page_unit, run, value, cb_lane,
                 m.target, planned,
-            )?;
+            );
+            if let Some(lane) = cb_lane {
+                pool.give(lane);
+            }
+            narrowed?;
         } else {
             // `value` is the access's unit index (a tile here); the parameter
             // page it names is derived in [`interleaved_address`] from the

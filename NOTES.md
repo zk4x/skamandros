@@ -7097,3 +7097,33 @@ destination arithmetic and the NoC write drop nothing at the model's loop
 count. The model's unwritten pages are therefore not a lost trip — see zyx2's
 NOTES entry of the same date: the chunk's page grid carries two layout
 conventions at once.
+
+## Session 2026-12-02 (cont.): a `1,32` copy dropped the cb-side dynamic row
+
+`lower::copy_to`'s scalar row branch called
+`narrow_pair(..., value, None, ...)`: the **cb side** of a row unit was always
+row 0. For the outbound form the example's chunk cache append uses —
+`copy 1,32 %param[%da] = %cb[%t]` with `%t` the token loop — every request
+therefore read row 0 of the L1 page, and a 128-token chunk's k/v scatter wrote
+token 0's values into all 32 rows of every page. The dynamic `page_offset` was
+also excluded from `page_index` (`match k.const_i32(..) { Some(0) => None,
+Some(n) => Some(n), None => None }`), so nothing else consumed it either: a
+silent wrong answer, not a refusal.
+
+The fix materialises the dynamic `page_offset` through `scalar_with` and passes
+it to `narrow_pair` as `lane`, which `row_within` turns into `((r%32)/16)*2*face
++ ((r%32)%16)*row_bytes` — the tiled order's byte for row `r` of the page. A
+multi-page cb is refused (`TT_TODO_MULTI_LANE`), because `row_within` keeps only
+the low five bits and a page index on top would be lost.
+
+**Measured**, `tests/e2e.rs::a_dynamic_row_copy_reads_every_row` (card, f32,
+`%da` a bare loop induction, rows distinct `r*100+l`):
+
+| | before | after |
+|---|---|---|
+| rows wrong of 32 (outbound) | 32 (row 1 read `[0,1,2,3]`, want `[100,101,102,103]`) | 0 |
+
+The gate is permanent. The gather direction (a parameter read row by row into an
+L1 page and written out whole) is still refused: reading the cb outside the loop
+that filled it is `TT_TODO_CB_READ_OUTSIDE_LOOP`, so a loud compile-time
+refusal, not a silent path. The cache append needs only the outbound scatter.

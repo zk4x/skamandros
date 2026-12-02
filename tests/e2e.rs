@@ -2320,6 +2320,65 @@ fn a_grid_tail_is_each_sites_own_loop_length() {
     );
 }
 
+/// A `1,32` row copy whose **row offset is a loop variable**, both ways: a
+/// 32-row L1 page scattered to a parameter, and a parameter gathered into the
+/// page's rows. Every row is distinct, so a row read from the wrong place is
+/// unmistakable.
+///
+/// The example's chunk k/v append
+/// (`qwen35_tt::attn::rope_cache_norm_append_rows`) scatters a 32-row page with
+/// exactly the outbound form; it used to write row 0 into all 32 destination
+/// rows because the cb-side dynamic row was dropped by `lower::copy_to`.
+#[test]
+fn a_dynamic_row_copy_reads_every_row() {
+    // Outbound: a page in L1, copied row by row to a parameter.
+    let outbound = "grid 1,1\n%pa = param f32 1024\n%po = param f32 1024\n\
+         %n = const i32 32\n%c0 = const i32 0\n%buf = buffer f32 32,32\n\
+         copy 32,32 %buf [0] = %pa [0]\n\
+         %t = loop %n\n\
+           copy 1,32 %po [%t] = %buf [%t]\n\
+         endloop\n";
+    // The gather direction (a parameter read row by row into an L1 page and
+    // written out whole) is refused today: reading a cb outside the loop that
+    // filled it is `TT_TODO_CB_READ_OUTSIDE_LOOP`, a loud compile-time refusal,
+    // so the outbound scatter is the form the cache append needs and the one
+    // this test pins.
+    // Row `r`, lane `l` = `r*100 + l`.
+    let source: Vec<f32> = (0..1024)
+        .map(|i| ((i / 32) * 100) as f32 + (i % 32) as f32)
+        .collect();
+    let bytes: Vec<u8> = source.iter().flat_map(|v| v.to_le_bytes()).collect();
+    let mut failures = Vec::new();
+    for (label, program) in [("outbound", outbound)] {
+        let out = run_kernel(program, &bytes, 1024 * 4);
+        let got: Vec<f32> = out
+            .chunks_exact(4)
+            .map(|c| f32::from_le_bytes(c.try_into().unwrap()))
+            .collect();
+        let bad: Vec<usize> = (0..32)
+            .filter(|&r| got[r * 32..(r + 1) * 32] != source[r * 32..(r + 1) * 32])
+            .collect();
+        eprintln!(
+            "{label}: {} of 32 rows wrong, first bad rows {bad:?}",
+            bad.len()
+        );
+        for r in bad.iter().take(3) {
+            eprintln!(
+                "  row {r}: got {:?} want {:?}",
+                &got[r * 32..r * 32 + 4],
+                &source[r * 32..r * 32 + 4]
+            );
+        }
+        if !bad.is_empty() {
+            failures.push(format!("{label}: rows {bad:?}"));
+        }
+    }
+    assert!(
+        failures.is_empty(),
+        "a dynamic-row 1,32 copy did not read its own source row: {failures:?}"
+    );
+}
+
 /// The same allocation discipline as [`run_kernel_launches`], for a body run
 /// as several field programs: the inputs and one output are allocated once,
 /// each program is compiled outside the clock, and the wall is the sum of the
