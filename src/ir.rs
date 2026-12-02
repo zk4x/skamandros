@@ -1275,9 +1275,7 @@ pub fn unit_of(shape: [Dim; 2], dtype: DType) -> Result<(RegShape, u32, u32), tt
     // separate shared-exponent block. Only a page's worth of whole tiles has
     // that layout, so a row, column or scalar of `bf8` is refused here.
     let bytes = match (dtype, reg) {
-        (d, RegShape::Tile | RegShape::Block { .. }) if d.is_packed() => {
-            units * dtype.tile_bytes()
-        }
+        (d, RegShape::Tile | RegShape::Block { .. }) if d.is_packed() => units * dtype.tile_bytes(),
         (d, _) if d.is_packed() => {
             eprintln!(
                 "libskamandros: buffer unit shape {a},{b} of {} is not a tile page",

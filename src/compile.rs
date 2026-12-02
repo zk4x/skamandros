@@ -3,7 +3,6 @@
 
 //! Rendering a machine kernel into the module a launch runs.
 
-
 use crate::encode;
 use crate::ir::{BOp, Kernel, Op, OpId, RegShape};
 use crate::mir::{CbInfo, MachineKernel};
@@ -743,7 +742,8 @@ fn check_param_write_read(k: &Kernel) -> Result<(), ttStatus> {
     let report = std::env::var_os("SKAM_LOG_WRITE_READ").is_some();
     let mut accesses: Vec<Access> = Vec::new();
     let mut vals: std::collections::BTreeMap<OpId, Deps> = std::collections::BTreeMap::new();
-    let mut locs: std::collections::BTreeMap<(OpId, Page), Deps> = std::collections::BTreeMap::new();
+    let mut locs: std::collections::BTreeMap<(OpId, Page), Deps> =
+        std::collections::BTreeMap::new();
     // A cb page written and read at *non-constant* page indices, each in its own
     // loop, cannot be matched page-by-page: the two loops have different
     // induction operands, so `(buffer, page)` never lines up even though both
@@ -794,7 +794,9 @@ fn check_param_write_read(k: &Kernel) -> Result<(), ttStatus> {
                         // page.
                         let mut d = Deps::new();
                         d.insert((src, page, at));
-                        if let (crate::ir::ValueKind::Buffer, Some(dp)) = (k.info(dst).kind, dst_page) {
+                        if let (crate::ir::ValueKind::Buffer, Some(dp)) =
+                            (k.info(dst).kind, dst_page)
+                        {
                             locs.insert((dst, dp), d.clone());
                             if matches!(dp, Page::Expr(_)) {
                                 dyn_locs.entry(dst).or_default().extend(d.iter().copied());
@@ -819,7 +821,10 @@ fn check_param_write_read(k: &Kernel) -> Result<(), ttStatus> {
                     (crate::ir::ValueKind::Buffer, Some(page)) => {
                         locs.insert((dst, page), src_deps.clone());
                         if matches!(page, Page::Expr(_)) {
-                            dyn_locs.entry(dst).or_default().extend(src_deps.iter().copied());
+                            dyn_locs
+                                .entry(dst)
+                                .or_default()
+                                .extend(src_deps.iter().copied());
                         }
                     }
                     (crate::ir::ValueKind::Param, Some(page)) => accesses.push(Access {
@@ -989,7 +994,9 @@ fn check_param_write_read(k: &Kernel) -> Result<(), ttStatus> {
                     w.param,
                     match loop_op {
                         None => String::new(),
-                        Some(id) => format!(" (both inside loop {id:?}, whose page does not move with the induction, so trip i's write precedes trip i+1's read)"),
+                        Some(id) => format!(
+                            " (both inside loop {id:?}, whose page does not move with the induction, so trip i's write precedes trip i+1's read)"
+                        ),
                     },
                     w = w.at,
                     r = r.at,
@@ -1000,8 +1007,7 @@ fn check_param_write_read(k: &Kernel) -> Result<(), ttStatus> {
             // that read, i.e. the cb hand-off chain orders them.
             if w.at > r.at {
                 let sourced = w.deps.iter().any(|&(param, page, read_at)| {
-                    param == r.param
-                        && (same_page(k, page, r.page) || read_at >= r.at)
+                    param == r.param && (same_page(k, page, r.page) || read_at >= r.at)
                 });
                 if report {
                     eprintln!(
@@ -1309,10 +1315,16 @@ copy 32,32 %out [0] = %bo [0]
             }
         }
         assert!(src_unpacks > 0, "the bf4 page is never unpacked into `Src`");
-        assert_eq!(dst_unpacks, 0, "the bf4 page is unpacked into `Dst`, which the encoder refuses");
+        assert_eq!(
+            dst_unpacks, 0,
+            "the bf4 page is unpacked into `Dst`, which the encoder refuses"
+        );
         assert!(mvmuls > 0, "no `MVMUL` reads the bf4 `Src` operand");
         let page = crate::ir::DType::Bf4.tile_bytes();
-        assert_eq!(page, 512, "a bf4 page is the 512-byte block, no exp section");
+        assert_eq!(
+            page, 512,
+            "a bf4 page is the 512-byte block, no exp section"
+        );
     }
 
     /// The machine program after the virtual passes and the lowering, without

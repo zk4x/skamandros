@@ -2496,24 +2496,25 @@ impl Kernel {
             // access and per wait/reserve/push/pop, in program order.
             for (id, op) in self.ops() {
                 match *op {
-                    Op::Wait { cb, n } | Op::Reserve { cb, n } | Op::Push { cb, n } | Op::Pop { cb, n } => {
-                        eprintln!(
-                            "sync_cbs: {id} {op:?} ({:?})",
-                            self.names.get(&cb)
-                        );
+                    Op::Wait { cb, n }
+                    | Op::Reserve { cb, n }
+                    | Op::Push { cb, n }
+                    | Op::Pop { cb, n } => {
+                        eprintln!("sync_cbs: {id} {op:?} ({:?})", self.names.get(&cb));
                     }
-                    Op::Loop { bound, .. } => eprintln!(
-                        "sync_cbs: {id} LOOP bound {:?}",
-                        self.const_i32(bound)
-                    ),
+                    Op::Loop { bound, .. } => {
+                        eprintln!("sync_cbs: {id} LOOP bound {:?}", self.const_i32(bound))
+                    }
                     Op::EndLoop => eprintln!("sync_cbs: {id} ENDLOOP"),
                     Op::Load { buffer, .. } | Op::Store { buffer, .. } => {
-                        eprintln!(
-                            "sync_cbs: {id} {op:?} ({:?})",
-                            self.names.get(&buffer)
-                        );
+                        eprintln!("sync_cbs: {id} {op:?} ({:?})", self.names.get(&buffer));
                     }
-                    Op::Copy { dst, src, dst_offset, .. } => {
+                    Op::Copy {
+                        dst,
+                        src,
+                        dst_offset,
+                        ..
+                    } => {
                         eprintln!(
                             "sync_cbs: {id} {op:?} ({:?} -> {:?})",
                             self.names.get(&src),
@@ -2785,10 +2786,7 @@ fn check_cbs_balanced(k: &Kernel, rings: &BTreeMap<OpId, Ring>) -> Result<(), tt
                                 eprintln!("sync_cbs:   access {op:?} {id}");
                             }
                             Op::Cb { .. } if id == cb => {
-                                eprintln!(
-                                    "sync_cbs:   decl {id} ({:?}) {op:?}",
-                                    k.names.get(&id)
-                                );
+                                eprintln!("sync_cbs:   decl {id} ({:?}) {op:?}", k.names.get(&id));
                             }
                             _ => {}
                         }

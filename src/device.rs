@@ -1158,7 +1158,8 @@ fn executor_images() -> [(u32, u32); 5] {
 /// `tt_metal/impl/program/dispatch.cpp:1735-1785`).
 ///
 /// Unconditional: both the image copy and the launch fan-out use it.
-pub(crate) fn worker_rectangles(workers: &[NocCoord]) -> Vec<[u8; 4]> {    use std::collections::BTreeMap;
+pub(crate) fn worker_rectangles(workers: &[NocCoord]) -> Vec<[u8; 4]> {
+    use std::collections::BTreeMap;
     let mut rows: BTreeMap<u8, Vec<u8>> = BTreeMap::new();
     for w in workers {
         rows.entry(w.y()).or_default().push(w.x());
@@ -1358,10 +1359,7 @@ pub fn note_launch(mut record: LaunchRecord) -> u64 {
 /// The launches the process has issued, oldest first (at most
 /// [`LAUNCH_TRAIL`]).
 pub fn launch_trail() -> Vec<LaunchRecord> {
-    TRAIL
-        .lock()
-        .map(|trail| trail.clone())
-        .unwrap_or_default()
+    TRAIL.lock().map(|trail| trail.clone()).unwrap_or_default()
 }
 
 /// One unfinished launch's written DRAM buffers: the addresses its parameters
@@ -4543,12 +4541,11 @@ impl Device {
                     // leaves its batch at 0 with reason 0; a role waiting on a
                     // peer names the wait. Seven reads on the stall path, none
                     // on the poll path.
-                    let mover_wait = match self
-                        .read32(tt_isa::arch::blackhole::dataflow::WAIT_REASON)
-                    {
-                        Ok(word) => format!("{word:#x}"),
-                        Err(_) => "?".into(),
-                    };
+                    let mover_wait =
+                        match self.read32(tt_isa::arch::blackhole::dataflow::WAIT_REASON) {
+                            Ok(word) => format!("{word:#x}"),
+                            Err(_) => "?".into(),
+                        };
                     // The trail and the per-tile generation: which launch this
                     // is, and whether it ever reached the grid.
                     let mut class = self.stall_class(generation);
@@ -4560,9 +4557,9 @@ impl Device {
                             Ok(word) => format!("{word:#x}"),
                             Err(_) => "?".into(),
                         };
-                        let wait = match self.read32(
-                            tt_isa::arch::blackhole::dataflow::WAIT_REASON + (role + 1) * 4,
-                        ) {
+                        let wait = match self
+                            .read32(tt_isa::arch::blackhole::dataflow::WAIT_REASON + (role + 1) * 4)
+                        {
                             Ok(word) => format!("{word:#x}"),
                             Err(_) => "?".into(),
                         };
@@ -6204,7 +6201,6 @@ mod tests {
             .unwrap_or_else(|poisoned| poisoned.into_inner())
     }
 
-
     /// A generation at or above the firmware's setup bit collapses the setup
     /// run and the role run into one (`generation | SETUP_GENERATION ==
     /// generation`), and the role body then never runs: the card stalls with the
@@ -6217,7 +6213,10 @@ mod tests {
         // plainly not a generation.
         for leftover in [0xFFE4_03B8u32, 0xFE63_E2E4, u32::MAX] {
             let seeded = seed_floor(0, leftover);
-            assert_eq!(seeded, 0, "a left-over word at or above the bit is not a generation");
+            assert_eq!(
+                seeded, 0,
+                "a left-over word at or above the bit is not a generation"
+            );
             assert!(next_generation_from(seeded) < SETUP_GENERATION);
         }
         // A real stale generation is still raised above, so a done word cannot
@@ -6253,7 +6252,11 @@ mod tests {
             Expiry::BodyOutranBudget,
             "a panicked core is reported by its own path, not as never-started"
         );
-        assert!(!Expiry::NeverStarted.why().contains("budget, not a wall clock"));
+        assert!(
+            !Expiry::NeverStarted
+                .why()
+                .contains("budget, not a wall clock")
+        );
         assert!(Expiry::BodyOutranBudget.why().contains("budget"));
     }
 

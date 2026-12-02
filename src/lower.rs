@@ -8164,13 +8164,7 @@ pub(crate) fn check_param_pages(k: &Kernel) -> Result<(), ttStatus> {
                 // A comparison's value is a boolean word.
                 Op::Binary {
                     op:
-                        BOp::Cmplt
-                        | BOp::Cmpgt
-                        | BOp::Cmpge
-                        | BOp::Eq
-                        | BOp::NotEq
-                        | BOp::And
-                        | BOp::Or,
+                        BOp::Cmplt | BOp::Cmpgt | BOp::Cmpge | BOp::Eq | BOp::NotEq | BOp::And | BOp::Or,
                     ..
                 } => Some(Iv {
                     lo: 0,

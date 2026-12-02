@@ -1449,10 +1449,7 @@ fn run_begin(
     let mut fan_rect_words: Vec<u32> = Vec::with_capacity(1 + fan_rects.len());
     fan_rect_words.push(fan_rects.len() as u32);
     fan_rect_words.extend(fan_rects.iter().map(|[x0, y0, x1, y1]| {
-        u32::from(*x1)
-            | (u32::from(*y1) << 6)
-            | (u32::from(*x0) << 12)
-            | (u32::from(*y0) << 18)
+        u32::from(*x1) | (u32::from(*y1) << 6) | (u32::from(*x0) << 12) | (u32::from(*y0) << 18)
     }));
     if fan_rect_words.len() as u64 * 4 + u64::from(GROUPS_STRIDE)
         > u64::from(crate::device::GROUPS_BYTES)

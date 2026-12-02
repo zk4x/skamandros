@@ -59,8 +59,7 @@ fn library() -> &'static Library {
     static LIB: OnceLock<Library> = OnceLock::new();
     LIB.get_or_init(|| {
         let path = library_path();
-        unsafe { Library::new(&path) }
-            .unwrap_or_else(|e| panic!("dlopen {}: {e}", path.display()))
+        unsafe { Library::new(&path) }.unwrap_or_else(|e| panic!("dlopen {}: {e}", path.display()))
     })
 }
 
@@ -76,7 +75,9 @@ fn take_error(free: &Symbol<Free>, err: *mut c_char) -> String {
     if err.is_null() {
         return String::new();
     }
-    let text = unsafe { CStr::from_ptr(err) }.to_string_lossy().into_owned();
+    let text = unsafe { CStr::from_ptr(err) }
+        .to_string_lossy()
+        .into_owned();
     unsafe { free(err.cast()) };
     text
 }
@@ -160,7 +161,11 @@ impl Case {
             .iter()
             .map(|v| if self.abs { v.abs() } else { -v })
             .collect();
-        one.iter().copied().cycle().take(self.out_pages * 1024).collect()
+        one.iter()
+            .copied()
+            .cycle()
+            .take(self.out_pages * 1024)
+            .collect()
     }
 }
 
@@ -343,11 +348,17 @@ fn no_generated_program_stalls_or_miscomputes() {
         if unsafe { alloc(bytes, 4096, &mut input, &mut err) } != TT_OK
             || unsafe { alloc(out_bytes, 4096, &mut output, &mut err) } != TT_OK
         {
-            findings.push(format!("case {seed}: alloc failed: {}", take_error(&free, err)));
+            findings.push(format!(
+                "case {seed}: alloc failed: {}",
+                take_error(&free, err)
+            ));
             continue;
         }
         if unsafe { h2d(input, host_bytes.as_ptr(), host_bytes.len(), &mut err) } != TT_OK {
-            findings.push(format!("case {seed}: upload failed: {}", take_error(&free, err)));
+            findings.push(format!(
+                "case {seed}: upload failed: {}",
+                take_error(&free, err)
+            ));
             continue;
         }
         let params = [input, output];
