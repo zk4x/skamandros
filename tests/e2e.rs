@@ -183,13 +183,23 @@ const TT_ERROR_FIRMWARE_TIMEOUT: c_int = 123;
 const TT_ERROR_DEVICE_WEDGED: c_int = 201;
 
 /// The `libskamandros.so` this test binary was built next to.
+///
+/// A plain `cargo test` leaves the binary in `target/<profile>/deps/<test>`, but
+/// this cargo gives every unit an output directory of its own, so the test
+/// binary can land in `target/<profile>/build/<pkg>/<hash>/out/<test>`. The
+/// profile is therefore the nearest ancestor that holds the target directory's
+/// `deps` folder — the same `target/<profile>` that `cargo build --lib` uplifts
+/// the cdylib into.
 fn library_path() -> PathBuf {
     let exe = std::env::current_exe().expect("the test binary's path");
     let dir = exe.parent().expect("the test binary's directory");
-    // `target/<profile>/deps/<test>` -> `target/<profile>/libskamandros.so`
-    dir.parent()
-        .expect("the profile directory")
-        .join(format!("{}skamandros.so", std::env::consts::DLL_PREFIX))
+    let profile = dir.ancestors().find(|d| d.join("deps").is_dir()).unwrap_or_else(|| {
+        panic!(
+            "no profile directory (a `target/<profile>` with `deps`) above {}",
+            exe.display()
+        )
+    });
+    profile.join(format!("{}skamandros.so", std::env::consts::DLL_PREFIX))
 }
 
 /// The artifact, loaded once per test process.
@@ -15672,6 +15682,128 @@ grid 1,1
             TT_OK
         );
         assert_eq!(back, bytes, "launch {i} did not write its own arguments");
+    }
+    assert_eq!(unsafe { unload(module, &mut err) }, TT_OK);
+}
+
+/// A 320-trip body writes every page it names. The model's M-row conv
+/// (`conv::conv_silu_rows`, `pages = 320`) is `loop 320 { copy in, load, …,
+/// store, copy out }`, and the card left a couple of its output pages holding
+/// the buffer's previous content — bit-identical across two launches with
+/// different inputs, which is only possible if those pages were never written
+/// (`zyx2` NOTES, 2026-12-02: the conv output's pages 124 and 271 identical
+/// between two token tiles). A dropped trip is timing dependent and a clean
+/// output buffer hides it, so the test launches repeatedly with *different*
+/// inputs and requires every page to carry the launch's own answer each time.
+#[test]
+fn a_three_hundred_and_twenty_trip_body_writes_every_page() {
+    const PROGRAM: &str = "\
+grid 1,1
+%px = param f32 327680
+%po = param f32 327680
+%bx = buffer f32 32,32
+%bo = buffer f32 32,32
+%n = const i32 320
+%one = const i32 1
+%p = loop %n
+  %o = mul %p %one
+  copy 32,32 %bx [0] = %px [%o]
+  load 32,32 %x = %bx [0]
+  %y = neg %x
+  store 32,32 %bo [0] = %y
+  copy 32,32 %po [%o] = %bo [0]
+endloop
+";
+    const PAGES: usize = 320;
+    /// Datums in one 32x32 `f32` page.
+    const PAGE_DATUMS: usize = 1024;
+    const BYTES: usize = PAGES * PAGE_DATUMS * 4;
+    let _device = device();
+    let lib = library();
+    let init: Symbol<Init> = unsafe { lib.get(b"ttInit\0") }.expect("ttInit");
+    let free: Symbol<Free> = unsafe { lib.get(b"ttFree\0") }.expect("ttFree");
+    let compile: Symbol<Compile> = unsafe { lib.get(b"ttCompile\0") }.expect("ttCompile");
+    let unload: Symbol<ModuleUnload> =
+        unsafe { lib.get(b"ttModuleUnload\0") }.expect("ttModuleUnload");
+    let alloc: Symbol<MemAlloc> = unsafe { lib.get(b"ttMemAlloc\0") }.expect("ttMemAlloc");
+    let h2d: Symbol<MemcpyH2D> = unsafe { lib.get(b"ttMemcpyH2D\0") }.expect("ttMemcpyH2D");
+    let d2h: Symbol<MemcpyD2H> = unsafe { lib.get(b"ttMemcpyD2H\0") }.expect("ttMemcpyD2H");
+    let launch: Symbol<Launch> = unsafe { lib.get(b"ttLaunch\0") }.expect("ttLaunch");
+
+    let mut err: *mut c_char = std::ptr::null_mut();
+    assert_eq!(
+        unsafe { init(&mut err) },
+        TT_OK,
+        "ttInit: {}",
+        take_error(&free, err)
+    );
+    let mut module: *mut c_void = std::ptr::null_mut();
+    assert_eq!(
+        unsafe {
+            compile(
+                PROGRAM.as_ptr().cast(),
+                PROGRAM.len(),
+                &mut module,
+                &mut err,
+            )
+        },
+        TT_OK,
+        "compile: {}",
+        take_error(&free, err)
+    );
+    let (mut input, mut output) = (0u64, 0u64);
+    assert_eq!(
+        unsafe { alloc(BYTES, 4096, &mut input, &mut err) },
+        TT_OK,
+        "{}",
+        take_error(&free, err)
+    );
+    assert_eq!(
+        unsafe { alloc(BYTES, 4096, &mut output, &mut err) },
+        TT_OK,
+        "{}",
+        take_error(&free, err)
+    );
+    let params = [input, output];
+    // Alternating inputs, so a page a launch does not write still holds the
+    // previous launch's answer and the comparison names it.
+    for launch_index in 0..20u32 {
+        let sign = if launch_index % 2 == 0 { 1.0 } else { -1.0 };
+        let want: Vec<f32> = (0..PAGES * 1024)
+            .map(|i| sign * ((i % PAGE_DATUMS) as f32 * 0.25 + 1.0))
+            .collect();
+        let bytes: Vec<u8> = want.iter().flat_map(|v| v.to_le_bytes()).collect();
+        assert_eq!(
+            unsafe { h2d(input, bytes.as_ptr(), BYTES, &mut err) },
+            TT_OK,
+            "{}",
+            take_error(&free, err)
+        );
+        assert_eq!(
+            unsafe { launch(module, params.as_ptr(), params.len(), &mut err) },
+            TT_OK,
+            "launch {launch_index}: {}",
+            take_error(&free, err)
+        );
+        let mut back = vec![0u8; BYTES];
+        assert_eq!(
+            unsafe { d2h(back.as_mut_ptr(), output, BYTES, &mut err) },
+            TT_OK,
+            "{}",
+            take_error(&free, err)
+        );
+        for page in 0..PAGES {
+            let got = &back[page * 4096..(page + 1) * 4096];
+            for datum in 0..PAGE_DATUMS {
+                let x = f32::from_le_bytes(got[datum * 4..datum * 4 + 4].try_into().unwrap());
+                let w = -want[page * PAGE_DATUMS + datum];
+                assert_eq!(
+                    x.to_bits(),
+                    w.to_bits(),
+                    "launch {launch_index} page {page} datum {datum}: {x}, want {w} (the page kept an earlier answer)"
+                );
+            }
+        }
     }
     assert_eq!(unsafe { unload(module, &mut err) }, TT_OK);
 }

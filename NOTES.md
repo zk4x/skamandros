@@ -7076,3 +7076,24 @@ recorded staging-record class (`ee5f299bb`) and the two-producer-page refusal
 that the *generation* can now be excluded at a glance — a marker with
 `generation >= 0x8000_0000` was this defect by construction, and no marker can
 carry one any more.
+
+## Session 2026-12-02: the e2e harness finds its library again, and the 320-trip body writes every page
+
+`tests/e2e.rs::library_path` derived the profile from `current_exe`'s parent's
+parent, which assumed the plain `target/<profile>/deps/<test>` layout. This
+cargo gives each unit its own output directory, so the binary lands in
+`target/<profile>/build/<pkg>/<hash>/out/<test>` and the derived "profile" was
+the output hash (`cargo build --lib failed for 75ccc860b347b0e8: error: profile
+'75ccc860b347b0e8' is not defined`, `tests/e2e.rs:242`). The profile is now the
+nearest ancestor that holds the target directory's `deps` folder — the same
+`target/<profile>` that `cargo build --lib` uplifts `libskamandros.so` into.
+
+New gate: `a_three_hundred_and_twenty_trip_body_writes_every_page`, a
+`loop 320 { copy in; load; neg; store; copy out }` body, compiled once, 20
+launches with alternating inputs, every page of every launch required to equal
+that launch's own answer. **Green on the simulator** (1.00 s) and **green on the
+card** (1.20 s, `/tmp/opencode/e2e_320_card1.txt`), so the writer's loop, its
+destination arithmetic and the NoC write drop nothing at the model's loop
+count. The model's unwritten pages are therefore not a lost trip — see zyx2's
+NOTES entry of the same date: the chunk's page grid carries two layout
+conventions at once.
