@@ -4582,15 +4582,19 @@ grid 2,1
 endloop
 ";
 
-/// Card only: [`L2_BAND_PER_TRIP`] variants, all with two items on one site
-/// and the same four pages in each, so item 1's answer must equal item 0's.
-/// The control is a literal trip count; every run-time-bound variant is the
-/// open defect this fixture exists for (`2026-12-02`: item 1's printed sum is
-/// 133.3138 against 92.5573, and the drift grows with the trip count).
+/// [`L2_BAND_PER_TRIP`] variants, all with two items on one site and the same
+/// four pages in each, so item 1's answer must equal item 0's. The regression
+/// gate for the loop-head cache defect (`encode_unpack`/`encode_pack` forgot the
+/// runtime config state for a literal `Loop` but not for `LoopReg`, so a
+/// run-time-bounded fold drifted from its second trip: item 1's sum was
+/// 133.3138 against 92.5573 with a band bound and exact with a literal one).
+/// Every variant is exact at `0.000000` since that fix; the simulator now
+/// accepts this body too.
 ///
+/// `TT_METAL_SIMULATOR=vendor/libttsim_bh.so cargo test --test e2e l2_band_matches_every_trip -- --exact --nocapture`
 /// `TT_HARDWARE=1 cargo test --test e2e l2_band_matches_every_trip -- --exact --ignored --nocapture`
 #[test]
-#[ignore = "card only: the run-time-bound fold drift is on the card; see the doc comment"]
+#[ignore = "card only gate kept for the card; the simulator run above is green too"]
 fn l2_band_matches_every_trip() {
     let base = L2_BAND_PER_TRIP
         .replace("%nitems = const i32 4", "%nitems = const i32 2")

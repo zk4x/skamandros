@@ -7190,3 +7190,65 @@ second, bound-independent defect: the ones page read back from a buffer the
 body also writes the answer into. `blocks::l2_norm`'s head body still has that
 shape (the ones page and the sum share `%bacc`); every other fold in the
 example was moved to `%bzone`. It is the next thing to test, not yet fixed.
+
+## Session 2026-12-03: a run-time-bounded loop head did not forget the encoder's config state — the l2 defect
+
+**The defect.** `encode_unpack` forgets its runtime config cache (`state.cfg`,
+`override_set`, `base`) at a loop head because the listing position before a
+loop is not the runtime predecessor — the previous execution is the loop's own
+tail. `encode_pack` does the same for `last_config`/`last_offset`. Both forgets
+sat inside the `MirOp::Loop { count }` match arm, and `MirOp::LoopReg` is
+consumed earlier by `encode_int`, so **a run-time-bounded loop kept the stale
+cache**: its body's first `Dst` unpack was emitted without the
+`SRCA_SET_SetOvrdWithAddr` clear, and at runtime it ran through the `Src`
+override the previous trip's tail left set. ttsim names it exactly —
+`tensix_unpacr: unpack_to_dst: SRCA_SET_SetOvrdWithAddr=1` — and the card reads
+the Src address instead of the page.
+
+**How it was found, and the lesson.** Virtual IR and `MachineKernel` are
+identical between the failing and the passing program; the *encoded words* are
+not. Diffing `SKAM_IR=1`'s encoded per-role programs showed the unpacker body
+differing by **exactly one word**, `SETC16 CfgIndex=5 NewValue=0` — present in
+the literal-bound program, absent in the run-time-bound one; everything else
+was a 28-word prologue plus branch targets shifted by 28. The mnemonics printed
+by the machine listing hide no quantites but they do hide *this*, because the
+programs differ by an instruction the MIR says nothing about. See `AGENTS.md`'s
+debugging section: diff the layer that differs.
+
+**The fix.** The forget is hoisted above `encode_int`, so both loop forms go
+through it (`src/encode.rs`). Pinned by
+`encode::tests::a_runtime_bounded_loop_head_forgets_the_unpack_toggle`: a
+`Dst`-config / `Loop` / `Dst`-config program must write the toggle twice (the
+`thread_config` clear plus the body's re-clear) and a `LoopReg` head must emit
+the same count as a literal one; without the hoist it is 1 vs 2.
+
+**Measured** (`tests/e2e.rs::l2_band_matches_every_trip`, 4 pages an item, 2
+items on 1 site, identical pages, so item 1 must equal item 0):
+
+| variant | before | after |
+|---|---|---|
+| literal 2 trips | 0.000000, den 92.5573 | 0.000000, den 92.5573 |
+| band bound (`per = base + (site < rem)`) | 0.021667, den 133.3138 | 0.000000, den 92.5573 |
+| launch-argument bound, no inner loop | 0.021667, den 133.3138 | 0.000000, den 92.5573 |
+
+Simulator (green, 0.93 s) and card (green, 1.24 s,
+`/tmp/opencode/l2_fixed_card.txt`). The body the simulator used to refuse with
+`SRCA_SET_SetOvrdWithAddr=1` now runs there.
+
+**Model gates, card, debug.** zyx2 `blocks::band_tests::
+l2_norm_band_model_12_10_is_bit_exact`: before `2047 of 10240 differ, max
+0.145691`, band-vs-host `1.456990e-1 at 945` against serial-vs-host
+`2.342463e-4 at 3903`; after **0 differ**, and both forms report the same
+`2.342463e-4 at 3903` against the host. zyx2
+`qwen_bcast_l2norm::l2norm_matches_the_cpu_reference_at_the_production_shape`:
+before `worst 1.5247583e-2 at 3722 of peak 0.77 (tol 7.7e-3)`; after
+`worst 2.3502111e-4 at 4024 of peak 1000 (tol 10)`, and every other class
+(zeros, single-lane, alternating, tiny) reports 0 heads over half the
+tolerance.
+
+**Gates.** `cargo test --lib` **235 passed, 0 failed, 3 ignored**;
+`cargo test --test e2e` on the simulator **128 passed, 47 ignored**; both debug.
+
+**Open, recorded not changed.** `encode_pack`'s `EndLoop` does not forget its
+two caches while `encode_unpack`'s does; the same zero-trip argument applies.
+Not touched here (one fix per question) and not observed failing.
