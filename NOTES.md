@@ -7252,3 +7252,81 @@ tolerance.
 **Open, recorded not changed.** `encode_pack`'s `EndLoop` does not forget its
 two caches while `encode_unpack`'s does; the same zero-trip argument applies.
 Not touched here (one fix per question) and not observed failing.
+
+## Session 2026-12-03 (2): the loop-head forget is the unpacker's only; the packer's re-emission at a run-time-bounded head wedged the card, and the cache identity could be the simulator's
+
+### The delta value gate's wedge, and what the program difference was
+
+`zyx2/examples/qwen3.8-27b-tenstorrent/tests/qwen_delta.rs::delta_model_shape_value_vs_zyx_cpu`
+wedged the card at the 70 s wrapper cap (exit 124, marker `tile unknown`; the
+verbatim report is in `zyx2/NOTES.md`, 2026-12-03). The program was the delta
+step (`delta::delta(48,16,128)`, band `12,10`).
+
+The A/B, device-free (all on the simulator unless noted):
+
+| library | compile | sim | card |
+|---|---|---|---|
+| this session's fix (unpack **and** pack forget at `LoopReg` heads) | fresh | **green**, 4.1 s, exact (`y 1.786438e11` of `6.548416e14`, state `2.0303053e8` of `7.263419e11`) | **wedge**, exit 124 |
+| the same fix, cached module (`SKAM_IR` off) | cache hit | **hung** at 13:44 (the entry was written by the same `.so`) | — |
+| pre-session encoder (forget inside the `Loop` arm only) | fresh | green, 4.15–60.4 s | green 2026-11-27 |
+| **unpack hoist only, pack arm restored** (this commit) | fresh + cached | **green**, 4.43 s | **green**, 2.34 s; cached hits 1.00 / 0.87 s |
+
+The only difference between the wedging program and the green one is the 44-word
+**packer-config re-emission at the run-time-bounded loop head** (`SETDMAREG` ×2 +
+`WRCFG` ×20 + `STALLWAIT BlockMask=132 ConditionMask=4096`, i.e.
+`PACKER|CONFIG`, `CONFIG_BUSY`), plus the 1-word `SETC16 CfgIndex=5 NewValue=0`
+the unpacker needs. Encoded per role (fresh compile, `SKAM_IR=1`):
+
+| role | pre-session | wedging | shipped |
+|---|---:|---:|---:|
+| reader | 3473 | 3473 | 3473 |
+| unpack | 4760 | 4761 | 4761 |
+| math | 7071 | 7071 | 7071 |
+| pack | 1881 | **1925** | 1881 |
+| writer | 1106 | 1106 | 1106 |
+
+Every branch relocation in the wedging program is a consistent `+44` (checked
+hunk by hunk), so the encoding was well-formed; the wedge is the re-emission
+itself. **The packer is not reconfigured inside a loop body on this silicon**:
+the re-emission is a no-op rewrite of the same `Config` bank, yet it is the one
+thing that wedges. The pack cache therefore keeps its pre-session rule (forget
+at a literal `Loop` head only).
+
+**Open, recorded with its mechanism.** At a loop head the runtime predecessor of
+a cache is the loop's *own last write*, which is statically known from the
+body's stream — so the correct general rule is to set the head's cache from the
+body's final state, not to forget it and not to re-emit. Doing that needs a
+backward walk of the body in `encode_pack`/`encode_unpack` (the same walk the
+`AGENTS.md` debugging section asks for as a verifier). Until it exists, a body
+whose pack `Config` differs between the listing before the loop and the loop's
+last write is mis-encoded (it elides a needed write); no such body is known in
+the tree, and the model path's pack config is constant across a trip.
+
+### The cache identity could be the simulator's, and is mapping-order dependent
+
+`own_library_path` took the first `r-xp` mapping whose **path contained**
+`skamandros` and ended in `.so`. Under the simulator the process maps both
+`…/skamandros/target/debug/libskamandros.so` and
+`…/skamandros/vendor/libttsim_bh.so`, and `/proc/self/maps` order is address
+order, which ASLR varies — so the compiler identity was whichever came first.
+Measured: `fnv(libskamandros.so)` = `da1f1f1efb1336ff`, `fnv(libttsim_bh.so)` =
+`4c4eb984fb851792`, and the sim's cache filenames carried **either** one across
+runs of one build (e.g. `…-4c4eb984fb851792.bin` at 13:44/13:52). Consequences:
+two builds share a sim key (a sim run can be served another build's module), and
+a card-written entry can be opened *and deleted* as "another build's" by a sim
+run that happened to pick the compiler's id.
+
+**Fix:** the identity is the file **name**, `libskamandros.so`
+(`is_compiler_library`), never a directory match; the statically linked
+`deps/skamandros-*` test executable stays the fallback. Pinned by
+`host_cache::tests::the_simulator_is_not_the_compiler_identity`.
+
+### Gates
+
+`cargo test --lib` **236 passed, 0 failed, 3 ignored**; `cargo test --test e2e`
+on the simulator **128 passed, 47 ignored** (both debug). Card, debug library,
+one process per run through `scripts/card_run.sh --timeout 70`, the owner having
+reset the board and `skam card-clear` run:
+`qwen_delta` value **green** (2.34 s fresh, 1.00 s and 0.87 s on cache hits,
+values exact); `qwen_delta` wall **red with its number** (hot median 258.32 us,
+3-launch average 492.26 us, first sample 945.52 us, bound 106.6808 us).

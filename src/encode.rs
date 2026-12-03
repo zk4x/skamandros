@@ -2684,21 +2684,15 @@ fn encode_pack(
     let mut last_offset: Option<(Dst, u32)> = None;
     let mut loops = Vec::new();
     for op in ops {
-        // A loop head forgets both caches for the same reason the unpacker's
-        // `UnpackState.cfg` does, and for *both* loop forms: a `LoopReg`
-        // arrives through `encode_int`, so a forget only in the `Loop` arm
-        // would leave a run-time-bounded loop's body packing through the
-        // config the listing left before it rather than the one the previous
-        // iteration ended with.
-        if matches!(*op, MirOp::Loop { .. } | MirOp::LoopReg { .. }) {
-            last_config = None;
-            last_offset = None;
-        }
         if encode_int(op, out, &mut loops, &COMPUTE_PAIRS, core_info)? {
             continue;
         }
         match *op {
-            MirOp::Loop { count } => open_loop(out, &mut loops, count)?,
+            MirOp::Loop { count } => {
+                last_config = None;
+                last_offset = None;
+                open_loop(out, &mut loops, count)?;
+            }
             MirOp::EndLoop => close_loop(out, &mut loops)?,
             MirOp::SemWait { sem, .. } => {
                 out.extend(sync::take(semaphore(sem)?, Before::EVERYTHING));

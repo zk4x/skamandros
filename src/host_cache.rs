@@ -77,14 +77,41 @@ fn own_library_path() -> Option<PathBuf> {
         if !path.contains("skamandros") {
             continue;
         }
-        if path.contains(".so") {
-            return Some(PathBuf::from(path));
+        if path.ends_with(".so") {
+            // Only the compiler's own library: the simulator's
+            // `vendor/libttsim_bh.so` lives under the same tree and is mapped
+            // in every sim run, so a directory match would key the cache by
+            // the simulator's bytes instead of this build's.
+            if is_compiler_library(path) {
+                return Some(PathBuf::from(path));
+            }
+            continue;
         }
+        // The statically linked test executable (`deps/skamandros-<hash>`):
+        // its bytes still identify the compiler under test.
         if fallback.is_none() {
             fallback = Some(PathBuf::from(path));
         }
     }
     fallback
+}
+
+/// Whether `path` is the compiler's own shared library, the file whose bytes
+/// are this build's identity.
+///
+/// The name, not the directory: under the simulator the process maps
+/// `vendor/libttsim_bh.so` too, and its path contains `skamandros` as well. A
+/// directory match therefore keyed the whole compile cache by the *simulator's*
+/// bytes under the simulator — two compiler builds produced one key, so a sim
+/// run could serve a module compiled by another build, and a legitimate
+/// card-compiled entry was deleted as "another build's" by the next sim run
+/// (`2026-12-03`: the delta value gate hung on a cached module, the sim passed
+/// on the fresh compile of the same text, and the card's entry was gone).
+fn is_compiler_library(path: &str) -> bool {
+    std::path::Path::new(path)
+        .file_name()
+        .and_then(|n| n.to_str())
+        .is_some_and(|n| n == "libskamandros.so")
 }
 
 /// Whether the cache is consulted at all. Mirrors the C backend's
@@ -635,6 +662,26 @@ copy 32,32 %out [0] = %b [0]
             let cached = load(&text).expect("warm cache hits");
             assert_eq!(cached, fresh, "the cached module is the fresh module");
         });
+    }
+
+    /// Under the simulator the process maps the compiler's `.so` and the
+    /// simulator's, and both live under a path containing `skamandros`. Only
+    /// the compiler's own file may name the build: the simulator's bytes would
+    /// key every build to one identity, so a sim run could serve another
+    /// build's module and would delete a card-compiled entry as stale.
+    #[test]
+    fn the_simulator_is_not_the_compiler_identity() {
+        assert!(is_compiler_library(
+            "/home/x/Dev/rust/skamandros/target/debug/libskamandros.so"
+        ));
+        assert!(is_compiler_library("libskamandros.so"));
+        assert!(!is_compiler_library(
+            "/home/x/Dev/rust/skamandros/vendor/libttsim_bh.so"
+        ));
+        assert!(!is_compiler_library("/tmp/other/libskamandros.so.1"));
+        assert!(!is_compiler_library(
+            "/home/x/Dev/rust/zyx2/examples/target/debug/build/qwen35-tt/x/qwen_delta-abc"
+        ));
     }
 
     /// A format version from another codec is refused loudly (deleted,
