@@ -930,25 +930,32 @@ fn encode_unpack(
     };
     let mut loops = Vec::new();
     for op in ops {
+        // The unpacker's config bank is runtime state and the cache below is
+        // straight-line: at a loop head the previous execution is the loop's
+        // own tail, not the instruction before it in the stream, so every
+        // config in the body is rewritten on entry. A body that ends with a
+        // `Src` unpack and starts with a `Dst` one is how this went wrong: the
+        // second iteration's first `Dst` write was elided and
+        // `SRCA_SET_SetOvrdWithAddr` stayed *set* under an unpack to `Dst`,
+        // which ttsim refuses (`unpack_to_dst: SRCA_SET_SetOvrdWithAddr=1`)
+        // and which the card reads as the wrong L1 address. The toggle is the
+        // same runtime state, so it is forgotten with the bank.
+        //
+        // This sits before `encode_int` because that is what consumes
+        // `LoopReg`: with the forget only in the `Loop` arm, every
+        // run-time-bounded loop kept the stale bank and toggle, so a fold
+        // whose body starts with a `Dst` unpack drifted from its second trip
+        // on while the same body under a literal bound was exact.
+        if matches!(*op, MirOp::Loop { .. } | MirOp::LoopReg { .. }) {
+            state.cfg = [None, None];
+            state.override_set = None;
+            state.base = [None, None];
+        }
         if encode_int(op, out, &mut loops, &COMPUTE_PAIRS, core_info)? {
             continue;
         }
         match *op {
-            MirOp::Loop { count } => {
-                // The unpacker's config bank is runtime state and the cache
-                // below is straight-line: at a loop head the previous execution
-                // is the loop's own tail, not the instruction before it in the
-                // stream, so every config in the body is rewritten on entry. A
-                // body that ends with a `Src` unpack and starts with a `Dst` one
-                // is how this went wrong: the second iteration's first `Src`
-                // write was elided and `SRCA_SET_SetOvrdWithAddr` stayed clear
-                // under an unpack to `Src`, which ttsim refuses. The toggle is
-                // the same runtime state, so it is forgotten with the bank.
-                state.cfg = [None, None];
-                state.override_set = None;
-                state.base = [None, None];
-                open_loop(out, &mut loops, count)?;
-            }
+            MirOp::Loop { count } => open_loop(out, &mut loops, count)?,
             MirOp::EndLoop => {
                 // The loop may run zero times, so nothing its body configured
                 // is in effect after it: the bank, the `Src` override and the
@@ -2677,15 +2684,21 @@ fn encode_pack(
     let mut last_offset: Option<(Dst, u32)> = None;
     let mut loops = Vec::new();
     for op in ops {
+        // A loop head forgets both caches for the same reason the unpacker's
+        // `UnpackState.cfg` does, and for *both* loop forms: a `LoopReg`
+        // arrives through `encode_int`, so a forget only in the `Loop` arm
+        // would leave a run-time-bounded loop's body packing through the
+        // config the listing left before it rather than the one the previous
+        // iteration ended with.
+        if matches!(*op, MirOp::Loop { .. } | MirOp::LoopReg { .. }) {
+            last_config = None;
+            last_offset = None;
+        }
         if encode_int(op, out, &mut loops, &COMPUTE_PAIRS, core_info)? {
             continue;
         }
         match *op {
-            MirOp::Loop { count } => {
-                last_config = None;
-                last_offset = None;
-                open_loop(out, &mut loops, count)?;
-            }
+            MirOp::Loop { count } => open_loop(out, &mut loops, count)?,
             MirOp::EndLoop => close_loop(out, &mut loops)?,
             MirOp::SemWait { sem, .. } => {
                 out.extend(sync::take(semaphore(sem)?, Before::EVERYTHING));
@@ -4959,6 +4972,62 @@ mod tests {
             after - before,
             1,
             "the cached config's override toggle is not committed (stalls {before} -> {after})"
+        );
+    }
+
+    /// A run-time-bounded loop (`LoopReg`) is the same loop head as a literal
+    /// one and must forget the unpacker's runtime config state there too. It
+    /// arrives through `encode_int`, so a forget placed only in the
+    /// `MirOp::Loop` arm left the cache describing the listing before the loop
+    /// while the card entered it from the body's tail: the first `Dst` unpack of
+    /// trip 2 was emitted without the `SRCA_SET_SetOvrdWithAddr` clear, ran
+    /// through the `Src` override the body left set, and read the Src address
+    /// (ttsim: `unpack_to_dst: SRCA_SET_SetOvrdWithAddr=1`; the card: the l2
+    /// fold's per-trip drift, exact under a literal bound).
+    #[test]
+    fn a_runtime_bounded_loop_head_forgets_the_unpack_toggle() {
+        let dst = MirOp::UnpackConfig {
+            unit: 0,
+            to_src: false,
+            dtype: DType::F32,
+            haloize: false,
+            add_dest_cntr: false,
+            ch1_z_stride: 0,
+        };
+        // The `SRCA_SET_SetOvrdWithAddr` writes: `CfgIndex` 5, whatever the
+        // value, including the one `thread_config` makes before anything runs.
+        let toggles = |ops: &[MirOp]| -> usize {
+            let mut out = Stream::default();
+            encode_unpack(ops, &mut out, false, 0, false).expect("the unpack program encodes");
+            out.rendered()
+                .iter()
+                .filter(|e| match e {
+                    Elem::Tensix(i) => {
+                        let def = i.def();
+                        def.mnemonic() == "SETC16"
+                            && def
+                                .fields()
+                                .iter()
+                                .any(|f| f.name() == "CfgIndex" && f.extract(i.word()) == 5)
+                    }
+                    Elem::Riscv(_) => false,
+                })
+                .count()
+        };
+        let program = |head: MirOp| -> Vec<MirOp> { vec![dst, head, dst, MirOp::EndLoop] };
+        let konst = toggles(&program(MirOp::Loop { count: 2 }));
+        let runtime = toggles(&program(MirOp::LoopReg { reg: 3 }));
+        assert_eq!(
+            runtime, konst,
+            "a run-time-bounded loop head forgets less than a literal one \
+             (toggle writes {runtime} vs {konst})"
+        );
+        // `thread_config`'s prologue clear, then the body's `Dst` after the head
+        // forgot the cache. The `Dst` before the loop writes nothing, which is
+        // exactly the elision that became stale at the head.
+        assert_eq!(
+            konst, 2,
+            "the loop body's `Dst` did not re-clear the toggle"
         );
     }
 
