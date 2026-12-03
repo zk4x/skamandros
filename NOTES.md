@@ -7330,3 +7330,29 @@ reset the board and `skam card-clear` run:
 `qwen_delta` value **green** (2.34 s fresh, 1.00 s and 0.87 s on cache hits,
 values exact); `qwen_delta` wall **red with its number** (hot median 258.32 us,
 3-launch average 492.26 us, first sample 945.52 us, bound 106.6808 us).
+
+## 2026-12-03: the fixtures for the deleted Qwen bodies are gone; the e2e suite is green
+
+Owner: "You can delete any useless tests and useless code. We need only the
+kernels that run prefill and decode step on the card."
+
+The zyx2 sweep (`a10e60cb`) removed nineteen `ProgramKey` variants nothing
+constructed, among them `GdnPrepHead`/`GdnScanHead` (the chunk launches
+`GdnPrepAllTiles`/`GdnScanAllTiles`), `RowPick` (the chunk head is
+`RowPickRange`), `OToTile`, `PlaceRow`, `RingRow` and `Stitch`. Their fast-suite
+fixtures are deleted here:
+
+`programs/qwen_gdn_prep_head.{ir,fx}`, `qwen_gdn_scan_head.{ir,fx}`,
+`qwen_prefill_row_pick.{ir,fx}`, `qwen_step_o_to_tile.{ir,fx}`,
+`qwen_step_place_row.{ir,fx}`, `qwen_step_ring_row.{ir,fx}` — twelve files — and
+the two `sim_gap` branches in `tests/qwen_small_e2e.rs` that named the per-head
+gdn bodies.
+
+`tests/e2e.rs` on the newest simulator, debug: **128 passed, 0 failed, 47
+ignored**.
+
+`tests/qwen_small_e2e.rs` cannot run in this tree for a reason that predates this
+change: it derives the cargo profile from its own binary's path, and the binary
+lands under `target/debug/build/skamandros/<hash>/out/`, so it runs
+`cargo build --profile <hash>` and dies with `error: profile 915e8abf0c279eac is
+not defined`. Reported, not repaired here.

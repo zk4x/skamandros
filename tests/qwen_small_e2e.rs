@@ -428,12 +428,6 @@ fn sim_gap(name: &str) -> Option<&'static str> {
     if name.contains("embed_gather") {
         return Some("Bf8 Src unpack is a simulator gap");
     }
-    if name.contains("gdn_prep_head") {
-        return Some("sim refuses the prep body (TT_ERROR_CB_UNBALANCED)");
-    }
-    if name.contains("gdn_scan_head") {
-        return Some("sim scan value differs from the host reference; card-only");
-    }
     None
 }
 fn run_fixture(ir: &Path) -> (usize, usize) {
