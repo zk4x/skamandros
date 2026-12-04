@@ -4768,15 +4768,14 @@ fn page_offset(
                 .ok_or(ttStatus::TT_ERROR_PARAM_OFFSET_OVERFLOW)
         }
         _ => {
-            // A run-time index places the page only when the hand-off states a
-            // block: inside a block the reservation's base does not move
-            // between pages, so the index is the page. Without a block each
-            // push/pop moves the pointer to the page, and adding the index
-            // would count the page twice — the same rule [`copy_to`] states for
-            // a copy's cb side.
-            if !matches!(*k.at(buffer), Op::Cb { block: Some(_), .. }) {
-                return Ok((0, None));
-            }
+            // A cb operand's index is an index into the cb, in units of the
+            // access's own shape (`NOTES` (28), the owner's rule): `%cb [2]`
+            // with a `32,32` access is the cb's third tile, with a `1,32`
+            // access its third row. It is the same for a register as for a
+            // constant — nothing in program text is decorative, and the
+            // translator never drops an operand. Whatever makes the pointer
+            // contribute as well is the encoder's to fix, not this function's
+            // to hide.
             // A run-time index: `tile_index * page_units`, in the unpack role, as
             // tt-metal's `get_tile_l1_byte_address` does for its own argument.
             // The index register stays taken: two operands of one op need two
