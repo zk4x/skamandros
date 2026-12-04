@@ -17,6 +17,7 @@ mod add_cbs;
 mod alloc;
 mod compile;
 mod debug;
+mod deadlock;
 mod device;
 mod encode;
 mod fuse_matmul_transpose;

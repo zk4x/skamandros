@@ -97,6 +97,11 @@ pub fn compile_uncached(k: &Kernel) -> Result<Module, ttStatus> {
             u32::try_from(base + u64::from(block)).map_err(|_| ttStatus::TT_ERROR_L1_ARENA)?;
         let mut machine = k.lower_at(data_base)?;
         passes(&mut machine)?;
+        // The schedule check: the five role programs must be able to finish
+        // together on the cbs, sems and carrier words this plan hands them.
+        // A pipeline that can only deadlock is refused here, before a launch,
+        // not diagnosed on a wedged card (`src/deadlock.rs`).
+        crate::deadlock::check(&machine)?;
         let mut module = machine.render(data_base)?;
         module.written = written.clone();
         // One argument block holds the launch's argument arrays, on either
@@ -186,7 +191,7 @@ pub fn compile_uncached(k: &Kernel) -> Result<Module, ttStatus> {
 /// allocate on the lowering's order, derive the hand-offs from the physical
 /// slots, add the `Dst` locks, check the pacing, fuse the cross-core order, and
 /// check the result.
-fn passes(machine: &mut MachineKernel) -> Result<(), ttStatus> {
+pub(crate) fn passes(machine: &mut MachineKernel) -> Result<(), ttStatus> {
     // The row bodies are fused before the hand-offs are derived: a value that
     // stays in a lane register has no `Dst` for a seam to carry.
     crate::alloc::fuse_bodies(machine)?;

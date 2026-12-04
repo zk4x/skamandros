@@ -1833,8 +1833,16 @@ fn run_begin(
         };
         desc[DESC_SELF as usize] = endpoint_of(*tile);
         // Zero on the root: it reports to nobody, and a tile that reports
-        // increments its parent's completion counter.
-        desc[DESC_DISPATCHER as usize] = parent;
+        // increments its parent's completion counter. **Zero on every tile of a
+        // host-started launch**: there is no dispatcher and no fan-out, the host
+        // wrote each tile's own argument block, and a nonzero value makes the
+        // firmware thread the tile as a dispatcher worker -- `patch_args_tile`
+        // patches the argument array at the ring writer offset
+        // (`slot_writer_offset(args_words)`), while a host-started module's
+        // writer array sits a whole `ARGS_BLOCK` above the reader's
+        // (`runtime::non_ring_writer`) -- and `report` increments a counter no
+        // one awaits.
+        desc[DESC_DISPATCHER as usize] = if dispatchable { parent } else { 0 };
         // This module's DRAM record: the id the dispatcher compares and the
         // record's own endpoint and channel offset. The resident tag is zeroed
         // so a fresh installation reloads the programs even if they happen to
