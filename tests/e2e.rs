@@ -1035,6 +1035,15 @@ fn ring_wrong_pages(program: &str, label: &str) {
         .filter(|(_, (g, w))| g != w)
         .map(|(i, (g, w))| (i, *g, *w))
         .collect();
+    if !wrong.is_empty() {
+        for page in 0..4 {
+            eprintln!(
+                "{label}: page {page}: got {:?} want {:?}",
+                &got[page * 1024..page * 1024 + 2],
+                &host[page * 1024..page * 1024 + 2]
+            );
+        }
+    }
     assert!(
         wrong.is_empty(),
         "{label}: {} of {} datums came back wrong, first {:?}",
