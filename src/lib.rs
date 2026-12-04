@@ -18,6 +18,7 @@ mod alloc;
 mod compile;
 mod debug;
 mod device;
+mod elide;
 mod encode;
 mod fuse_matmul_transpose;
 mod host_cache;

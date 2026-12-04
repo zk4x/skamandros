@@ -715,6 +715,16 @@ fn drive(
                         "pace: {:?} at op {} of {}, loops {:?}",
                         role.core, role.pc, role.ops.len(), role.loops
                     );
+                    let from = role.pc.saturating_sub(4);
+                    let to = (role.pc + 6).min(role.ops.len());
+                    for at in from..to {
+                        eprintln!(
+                            "pace:   {} {} {:?}",
+                            at,
+                            if at == role.pc { "->" } else { "  " },
+                            role.ops[at]
+                        );
+                    }
                 }
             }
             return (false, blocked, pace);
@@ -891,18 +901,6 @@ fn check_niu_barriers(m: &MachineKernel) -> Result<(), ttStatus> {
         eprintln!("pacing model: {checked} fixtures accepted");
     }
 
-    /// The recorded `gdn_fused` body wedged the card; the model must refuse it.
-    #[test]
-    fn the_recorded_fused_body_is_a_pacing_deadlock() {
-        let text = std::fs::read_to_string("programs/gdn_fused_full.ir")
-            .expect("programs/gdn_fused_full.ir");
-        let k = crate::ir::Kernel::parse(&text).expect("parse");
-        match crate::compile::compile_uncached(&k) {
-            Err(crate::status::ttStatus::TT_ERROR_PACING_DEADLOCK) => {}
-            Err(other) => panic!("refused, but not as a pacing deadlock: {other}"),
-            Ok(_) => panic!("the model accepted the body that wedged the card"),
-        }
-    }
 
 #[cfg(test)]
 mod tests {

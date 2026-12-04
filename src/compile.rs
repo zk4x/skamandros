@@ -47,6 +47,14 @@ pub fn compile(k: &Kernel) -> Result<Module, ttStatus> {
 ///
 /// Every refusal is an error, never a partial module.
 pub fn compile_uncached(k: &Kernel) -> Result<Module, ttStatus> {
+    // A store immediately followed by a load of the same page is a dead
+    // round-trip through L1 (`smem[t] = v; t = smem[t]`); alias the load to the
+    // stored register and drop both, *before* `unfold` interleaves the access's
+    // index arithmetic and before the movers turn the pair into a
+    // packer/unpacker hand-off (NOTES (26), `src/elide.rs`).
+    let mut pruned = k.clone();
+    crate::elide::round_trips(&mut pruned)?;
+    let k = &pruned;
     // A `loop ... unroll` body is written out first: everything after it sees
     // one straight-line copy per trip, with the induction folded, exactly as if
     // the program had spelled the trips itself.
