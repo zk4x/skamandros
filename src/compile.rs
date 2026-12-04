@@ -10,32 +10,18 @@ use crate::status::ttStatus;
 
 pub use crate::module::{GridTerm, Module, ParamKind};
 
-/// Compile one program, through the host compile cache
-/// (`crate::host_cache`): a hit returns the stored module without compiling,
-/// a miss (or a loudly refused stale entry) compiles fresh and stores the
-/// result.
+/// Compile one program.
 ///
 /// Every refusal is an error, never a partial module.
 pub fn compile(k: &Kernel) -> Result<Module, ttStatus> {
-    // The canonical text is the key: two spellings of one program share the
-    // entry, and the key is stable across processes.
-    let text = k.to_string();
-    let module = if let Some(module) = crate::host_cache::load(&text) {
-        module
-    } else {
-        let module = compile_uncached(k)?;
-        crate::host_cache::store(&text, &module);
-        module
-    };
+    let module = compile_uncached(k)?;
     log_program(&module);
     Ok(module)
 }
 
-/// Compile one program without consulting the host compile cache: the
-/// virtual passes, their check, the lowering, the machine passes, the
-/// allocation and the render — in that order, and nothing else.
-///
-/// [`compile`] is the entry point; this is the pipeline it runs on a miss.
+/// The pipeline a compile runs: the virtual passes, their check, the
+/// lowering, the machine passes, the allocation and the render — in that
+/// order, and nothing else.
 ///
 /// The kernel config block is the reserved minimum
 /// ([`tt_isa::arch::blackhole::l1::KERNEL_CONFIG_MIN`]) unless the module's
