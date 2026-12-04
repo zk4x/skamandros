@@ -134,6 +134,33 @@ const MOVER_POOL: [u8; 10] = [
     reg::S4,
 ];
 
+/// Registers a **compute** role's cb page offset is computed in, before the
+/// encoder folds it into the base write.
+///
+/// `take` pops from the end, so the value lands on `A5` and the pointer
+/// cancellation uses `A4`/`A3`/`A2`: `A2`..`A5` are the registers the encoder
+/// never clobbers (`STAGE_POOL`), and none of them is a compute loop counter
+/// (`COMPUTE_PAIRS`) or an induction register (`COMPUTE_INDEX`), so an index
+/// over loop variables cannot clobber the register its own expression reads.
+/// `s2` is `COMPUTE_INDEX[3]` and `(s2, s3)` is the depth-3 counter, which is
+/// why this must not be a [`MOVER_POOL`]-filtered pool: that hands those out
+/// first once `a5` is gone.
+///
+/// The `t` registers back a deeper cone. They are the encoder's own scratch
+/// (`T0`/`T1`/`T2`/`T6`), which is safe here because a cone is plain RISC-V
+/// with no hand-off encoding inside it; only the result register has to survive
+/// the `Set{Pack,Unpack}Config`/`Base` words, and that is `A5`.
+const PAGE_POOL: [u8; 8] = [
+    reg::T0,
+    reg::T1,
+    reg::T2,
+    reg::T6,
+    reg::A2,
+    reg::A3,
+    reg::A4,
+    reg::A5,
+];
+
 /// Registers the unpack role owns while publishing a computed scalar
 /// (`stage_computed_scalar`). The value register is taken first and must
 /// survive the CB hand-off encodings, which scratch `T0`/`T1`/`T2`/`T6`
@@ -1698,7 +1725,7 @@ fn lower_with(k: &Kernel, data_base: u32, target: Target) -> Result<MachineKerne
                         );
                         return Err(ttStatus::TT_INTERNAL_BUG);
                     }
-                    let mut scratch = Pool::mover(&MOVER_POOL);
+                    let mut scratch = Pool::new(&PAGE_POOL);
                     if let Some((_, site, _)) = arrival {
                         let mut words = Vec::new();
                         let sbase = site_base(&mut words, &mut scratch, site)?;
@@ -1936,7 +1963,7 @@ fn lower_with(k: &Kernel, data_base: u32, target: Target) -> Result<MachineKerne
                 // The page the store names inside the cb's block: the
                 // packer's base is the write pointer, and a block's pages are
                 // contiguous from it, exactly as the unpacker's read side is.
-                let mut scratch = Pool::mover(&MOVER_POOL);
+                let mut scratch = Pool::new(&PAGE_POOL);
                 let (page_offset, page_extra) = page_offset(
                     &mut m,
                     k,
@@ -4755,6 +4782,39 @@ fn page_offset(
         );
         return Err(ttStatus::TT_ERROR_BUFFER_OFFSET_OVERFLOW);
     }
+    let cb = *plan
+        .cb
+        .get(&buffer)
+        .ok_or(ttStatus::TT_ERROR_BUFFER_NOT_PLACED)?;
+    // The address form depends on whether the cb's pages are handed off
+    // together or one at a time:
+    //
+    // * a **block** (`Op::Cb { block: Some(_) }`, derived by `sync_cbs`) holds
+    //   a reservation's pages at a fixed base while they are filled, so the
+    //   fifo pointer *is* the reservation's base and `pointer + index` names
+    //   the page. Keep the original form.
+    // * a cb handed off **one page per push/pop** advances its fifo pointer on
+    //   every hand-off (`riscv::cb::advance`), and the encoder adds that
+    //   pointer to every page offset. The operand is an index into the cb
+    //   (`NOTES` (28), the owner's rule), so the address must be the cb's base
+    //   plus the index; the pointer only paces. `cancel_fifo_pointer` subtracts
+    //   the pointer's distance past the base from the offset register.
+    // * a **one-page** cb cannot move between pages (`advance` wraps at
+    //   `fifo_limit`), so its pointer is its base and the constant form already
+    //   names the page -- no register and no cancellation.
+    let blockless = !matches!(*k.at(buffer), Op::Cb { block: Some(_), .. });
+    let cancel = blockless && m.cbs.get(cb).map(|info| info.len).unwrap_or(1) > 1;
+    let field = match core {
+        Core::Pack => crate::riscv::cb::WR_PTR,
+        Core::Unpack => crate::riscv::cb::RD_PTR,
+        _ => {
+            eprintln!(
+                "libskamandros: {}: page offset of buffer {buffer} in role {core:?}, which has no fifo pointer",
+                ttStatus::TT_INTERNAL_BUG
+            );
+            return Err(ttStatus::TT_INTERNAL_BUG);
+        }
+    };
     match k.const_i32(offset) {
         Some(n) if n >= 0 => {
             // A constant page index is a byte offset, which is what
@@ -4763,9 +4823,23 @@ fn page_offset(
             let n = u32::try_from(n)
                 .ok()
                 .ok_or(ttStatus::TT_ERROR_PARAM_OFFSET_OVERFLOW)?;
-            n.checked_mul(page_bytes)
-                .map(|bytes| (bytes, None))
-                .ok_or(ttStatus::TT_ERROR_PARAM_OFFSET_OVERFLOW)
+            if cancel {
+                // The cb advances its pointer, so the page's offset is a
+                // register even for a constant index: `index * units` then
+                // minus the pointer's distance past the base.
+                let reg = scratch.take()?;
+                let units = n
+                    .checked_mul(page_bytes)
+                    .ok_or(ttStatus::TT_ERROR_PARAM_OFFSET_OVERFLOW)?
+                    / 16;
+                m.push(core, MirOp::Li { reg, value: units });
+                cancel_fifo_pointer(m, core, scratch, reg, cb, field)?;
+                Ok((0, Some(reg)))
+            } else {
+                n.checked_mul(page_bytes)
+                    .map(|bytes| (bytes, None))
+                    .ok_or(ttStatus::TT_ERROR_PARAM_OFFSET_OVERFLOW)
+            }
         }
         _ => {
             // A cb operand's index is an index into the cb, in units of the
@@ -4773,9 +4847,7 @@ fn page_offset(
             // with a `32,32` access is the cb's third tile, with a `1,32`
             // access its third row. It is the same for a register as for a
             // constant — nothing in program text is decorative, and the
-            // translator never drops an operand. Whatever makes the pointer
-            // contribute as well is the encoder's to fix, not this function's
-            // to hide.
+            // translator never drops an operand.
             // A run-time index: `tile_index * page_units`, in the unpack role, as
             // tt-metal's `get_tile_l1_byte_address` does for its own argument.
             // The index register stays taken: two operands of one op need two
@@ -4813,9 +4885,101 @@ fn page_offset(
                 m.push(core, op);
             }
             scratch.give(scale);
+            if cancel {
+                cancel_fifo_pointer(m, core, scratch, index, cb, field)?;
+            }
             Ok((0, Some(index)))
         }
     }
+}
+
+/// Turn a page-scaled index register into an offset the encoder's
+/// `pointer + offset` lands on the cb's `index`-th page: subtract the fifo
+/// pointer's distance past the cb's base, in the word's 16-byte units.
+///
+/// The pointer is a byte address in `[base, base + size)`, and `advance`
+/// (`riscv.rs`) only ever moves it by whole pages and wraps it at `fifo_limit`,
+/// so `pointer - base` is an exact multiple of 16. The interface already holds
+/// the base as `fifo_limit - fifo_size` (`riscv::cb::interface` sets
+/// `limit = base + size`), so this reads the two words instead of the compiler
+/// tracking pushes and pops across loops and later passes.
+fn cancel_fifo_pointer(
+    m: &mut MachineKernel,
+    core: Core,
+    scratch: &mut Pool,
+    index: u8,
+    cb: Cb,
+    field: i32,
+) -> Result<(), ttStatus> {
+    let base = scratch.take()?;
+    let ptr = scratch.take()?;
+    let at = u32::from(cb.0) as i32 * crate::riscv::cb::STRIDE as i32;
+    // base = fifo_limit - fifo_size
+    m.push(
+        core,
+        MirOp::Lw {
+            reg: base,
+            base: reg::A6,
+            at: at + crate::riscv::cb::LIMIT,
+        },
+    );
+    m.push(
+        core,
+        MirOp::Lw {
+            reg: ptr,
+            base: reg::A6,
+            at: at + crate::riscv::cb::SIZE,
+        },
+    );
+    m.push(
+        core,
+        MirOp::IArith {
+            op: IOp::Sub,
+            d: base,
+            a: base,
+            b: ptr,
+        },
+    );
+    // ptr = the pointer the base write will add, in 16-byte units past base
+    m.push(
+        core,
+        MirOp::Lw {
+            reg: ptr,
+            base: reg::A6,
+            at: at + field,
+        },
+    );
+    m.push(
+        core,
+        MirOp::IArith {
+            op: IOp::Sub,
+            d: ptr,
+            a: ptr,
+            b: base,
+        },
+    );
+    m.push(core, MirOp::Li { reg: base, value: 4 });
+    m.push(
+        core,
+        MirOp::IArith {
+            op: IOp::Srl,
+            d: ptr,
+            a: ptr,
+            b: base,
+        },
+    );
+    m.push(
+        core,
+        MirOp::IArith {
+            op: IOp::Sub,
+            d: index,
+            a: index,
+            b: ptr,
+        },
+    );
+    scratch.give(base);
+    scratch.give(ptr);
+    Ok(())
 }
 
 /// `SrcA op SrcB -> Dst` with `SrcB` broadcast: tt-metal's

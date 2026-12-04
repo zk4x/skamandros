@@ -915,6 +915,15 @@ fn encode_unpack(
     if ops.is_empty() {
         return Ok(());
     }
+    // The lowering hands the page offset registers from the callee-saved bank
+    // (`lower::PAGE_POOL` / `MOVER_POOL` hand out `s2`..`s4` once the
+    // caller-saved ones are gone), and the launch calls this program as a leaf
+    // (`corpus::run_exec`: "uses the caller-saved registers only"). A program
+    // that uses one without saving it corrupts the runner's frame: the card
+    // answered a runtime cb page index with a firmware panic (code 1) until
+    // this bracket existed. The movers already bracket the same bank
+    // (`encode_mover`).
+    out.keep_callee(&[reg::S2, reg::S3, reg::S4]);
     // The `ThreadConfig` entries come first, as at the start of every tt-metal
     // kernel: `CFG_STATE_ID` decides which `Config` bank later writes land in, so
     // no config store may race with them.
@@ -1391,9 +1400,10 @@ fn cb_base(
     }
     let offset = (offset / 16) as i32;
     if std::env::var_os("SKAM_CB_BASE").is_some() {
-        // Temporary: the address words of a cb base write, constant vs register
-        // page. (NOTES (28a): the two forms must differ only in how the page
-        // number reaches the word.)
+        // `SKAM_CB_BASE=1` prints every cb base write: the cb, the fifo pointer
+        // word, the constant offset, the register-valued page and the words
+        // emitted. It is how a page that names the wrong address is read from
+        // the encoding instead of guessed at on the card (`NOTES` (28b)).
         eprintln!(
             "SKAM_CB_BASE cb {} field {field} offset {offset} extra {:?}",
             u32::from(cb),
@@ -2683,6 +2693,9 @@ fn encode_pack(
     if ops.is_empty() {
         return Ok(());
     }
+    // Same reason as `encode_unpack`: the page offset pool reaches into the
+    // callee-saved bank, and the launch calls this program as a leaf.
+    out.keep_callee(&[reg::S2, reg::S3, reg::S4]);
     // The `ThreadConfig` entries come first, as at the start of every tt-metal
     // kernel: `CFG_STATE_ID` decides which `Config` bank later writes land in, so
     // no config store may race with them.
@@ -3488,6 +3501,9 @@ fn encode_unpack_quasar(
     if ops.is_empty() {
         return Ok(());
     }
+    // Same reason as `encode_unpack`: the page offset pool reaches into the
+    // callee-saved bank, and the launch calls this program as a leaf.
+    out.keep_callee(&[reg::S2, reg::S3, reg::S4]);
     // `a0` = the launch arguments; word 2 is the CB interface table.
     out.rv(rv::lw(reg::A6, reg::A0, crate::mover::ARG_IFACE as i32 * 4));
     quasar_seed(out, m)?;
@@ -4620,6 +4636,8 @@ fn encode_pack_quasar(m: &MachineKernel, ops: &[MirOp], out: &mut Stream) -> Res
     if ops.is_empty() {
         return Ok(());
     }
+    // Same reason as `encode_unpack`.
+    out.keep_callee(&[reg::S2, reg::S3, reg::S4]);
     out.rv(rv::lw(reg::A6, reg::A0, crate::mover::ARG_IFACE as i32 * 4));
     quasar_await_ready(out)?;
     let idle = quasar_idle(Core::Pack);
