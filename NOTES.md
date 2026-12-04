@@ -7356,3 +7356,47 @@ change: it derives the cargo profile from its own binary's path, and the binary
 lands under `target/debug/build/skamandros/<hash>/out/`, so it runs
 `cargo build --profile <hash>` and dies with `error: profile 915e8abf0c279eac is
 not defined`. Reported, not repaired here.
+
+## 2026-12-04: a card run must not load a stale library — `card_run.sh` refuses one and records the build id
+
+### The datum that made this a defect
+
+`zyx2` measured the same single decode step six times through
+`LD_LIBRARY_PATH=…/skamandros/target/debug`: peaks 9.895, 13.837, 9.435, 6.863,
+16.894 for one (token, position), three different argmaxes, and a trace that
+diverged from llama.cpp at block 4 while blocks 0..3 matched at 0.9999. Every one
+of those was the *binary's* answer, not the tree's: rebuilding
+`libskamandros.so` with **no source change** (the diagnostic edit added and then
+reverted, `git status` clean at `13f8b22bc`) turned the same step into
+corr 0.999347 against llama.cpp, repeatably, and the control build with the edit
+reverted gave the identical value. `target/debug/libskamandros.so` is a hardlink
+cargo refreshes on build (nlink 2); the copy those runs loaded predated the tree
+by enough to answer with different arithmetic.
+
+That cost a lane six card runs, a phantom diagnosis (a "first-use visibility
+race"), and a written fix against it. Patching the habit is not enough, so the
+one entry point every silicon run goes through now checks:
+
+- **before the chip**: if the library `LD_LIBRARY_PATH` would load is older than
+  any of `src/**`, `firmware/src/**`, `Cargo.toml`, `Cargo.lock`, `build.rs`,
+  the run is refused with the library path, its build id, the newer source, and
+  `(cd <tree> && cargo build)`; `SKAM_ALLOW_STALE_LIB=1` runs it anyway and the
+  run's log records the choice. A missing library is not refused — the
+  command's own dlopen error names it.
+- **on every run line**: `card.results` now carries `lib=<path>@<sha256[0..12]>`
+  and the run log's header names the same, so "what was measured for shape X"
+  can name the binary as well as the commit. That is the AGENTS rule "archive
+  every run machine-readably … library hash" with a mechanism.
+
+### Why not the simulator
+
+The check is in the card runner only: the simulator path loads the same library,
+so a stale build fools it identically, but the runner is where a run that costs
+card time is admitted. `SKAM_ALLOW_STALE_LIB=1` is deliberate: a stale binary is
+sometimes the thing being compared.
+
+### Measured after the change
+
+The 128-token chunk gate, started after this edit (see the run line in
+`/tmp/opencode/card.results`): `lib=/home/x/Dev/rust/skamandros/target/debug/libskamandros.so@…`,
+and the call refuses with exit 2 when pointed at a stale copy.

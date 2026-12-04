@@ -151,6 +151,52 @@ reap_one "$RUNNER"
 [ -e "$SESSION" ] && refuse "$SESSION says a previous run is still holding the device"$'\n'"$(cat "$SESSION")"
 [ -e "$RUNNER" ] && refuse "$RUNNER says another card run is live (or died without cleanup)"$'\n'"$(cat "$RUNNER")"
 
+# ── the library the run will load has to be the tree's ──────────────────────
+# A stale `libskamandros.so` does not announce itself: it answers with the
+# behaviour of the commit it was built from, so a session diagnoses a defect the
+# tree already contains the fix for. That happened (`zyx2` NOTES 2026-12-03
+# (16)): six card runs, a read-back written against a phantom race, and a
+# `TT_HOST_DMA=0` control that "fixed" it — the rebuild was the fix, and the
+# sources had never changed. The library's build id is recorded on every run
+# line for the same reason, so a result can always name the binary it came from.
+lib_of_run() {
+    local dir
+    local IFS=:
+    for dir in ${LD_LIBRARY_PATH:-}; do
+        [ -n "$dir" ] && [ -f "$dir/libskamandros.so" ] && { printf '%s\n' "$dir/libskamandros.so"; return; }
+    done
+}
+# The newest source file newer than the library, or nothing.
+newer_than_lib() {
+    local lib=$1 root f found
+    root=$(cd "$(dirname "$0")/.." && pwd)
+    found=$(find "$root/src" "$root/firmware/src" -type f -name '*.rs' -newer "$lib" 2>/dev/null | head -1)
+    if [ -z "$found" ]; then
+        for f in "$root/Cargo.toml" "$root/Cargo.lock" "$root/build.rs"; do
+            if [ -e "$f" ] && [ "$f" -nt "$lib" ]; then found=$f; break; fi
+        done
+    fi
+    [ -n "$found" ] && printf '%s\n' "$found"
+}
+LIB=$(lib_of_run)
+LIB_ID=none
+if [ -n "${LIB:-}" ]; then
+    LIB_ID=$(sha256sum "$LIB" 2>/dev/null | cut -c1-12)
+    LIB_ID="${LIB_ID:-unknown}"
+    NEWER=$(newer_than_lib "$LIB")
+    if [ -n "${NEWER:-}" ]; then
+        if [ "${SKAM_ALLOW_STALE_LIB:-}" = "1" ]; then
+            echo "card_run: WARNING $LIB (id $LIB_ID) is older than $NEWER; SKAM_ALLOW_STALE_LIB=1, the run's log records it" >&2
+        else
+            echo "card_run: refusing to run: the library this run would load is older than the tree" >&2
+            echo "  library: $LIB (id $LIB_ID)" >&2
+            echo "  newer:   $NEWER" >&2
+            echo "  build it: (cd $(cd "$(dirname "$0")/.." && pwd) && cargo build) — or set SKAM_ALLOW_STALE_LIB=1 to run a stale binary on purpose" >&2
+            exit 2
+        fi
+    fi
+fi
+
 
 printf 'pid %s\nstarted %s\ncommand %s\n' "$$" "$(now)" "$*" > "$RUNNER" || refuse "cannot write $RUNNER"
 
@@ -174,7 +220,7 @@ prune_logs() {
 prune_logs
 
 echo "card_run: $(now) running: $*" | tee -a "$LOG" >&2
-echo "card_run: state dir $DIR, timeout ${TIMEOUT}s, log $LOG" | tee -a "$LOG" >&2
+echo "card_run: state dir $DIR, timeout ${TIMEOUT}s, log $LOG, library ${LIB:-none} (id $LIB_ID)" | tee -a "$LOG" >&2
 
 started=$(date +%s)
 export TT_HARDWARE=1
@@ -192,7 +238,7 @@ else
     rc=${PIPESTATUS[0]}
 fi
 elapsed=$(( $(date +%s) - started ))
-line="$(now) exit=$rc elapsed=${elapsed}s timeout=${TIMEOUT}s log=$LOG cmd=$*"
+line="$(now) exit=$rc elapsed=${elapsed}s timeout=${TIMEOUT}s log=$LOG lib=${LIB:-none}@${LIB_ID} cmd=$*"
 echo "$line" >> "$RESULTS"
 echo "card_run: $line" >&2
 
