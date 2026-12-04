@@ -955,6 +955,107 @@ fn a_constant_loop_runs_on_the_simulator() {
     );
 }
 
+/// A four-page scratch cb read back page by page: the ring the fused
+/// `gdn_fused` body relies on (NOTES (26)). Each page is stored once and read
+/// once; the constant form names the pages, the runtime form computes them as
+/// `%gzp + i` with `%gzp = div grid.x 128`, a runtime zero.
+const RING_FOUR_PAGES_CONST: &str = "\
+grid 1,1
+%in = param f32 4096
+%out = param f32 4096
+%bc = buffer f32 32,128
+%bx = buffer f32 32,32
+%bo = buffer f32 32,32
+copy 32,32 %bx [0] = %in [0]
+load 32,32 %v0 = %bx [0]
+store 32,32 %bc [0] = %v0
+copy 32,32 %bx [0] = %in [1]
+load 32,32 %v1 = %bx [0]
+store 32,32 %bc [1] = %v1
+copy 32,32 %bx [0] = %in [2]
+load 32,32 %v2 = %bx [0]
+store 32,32 %bc [2] = %v2
+copy 32,32 %bx [0] = %in [3]
+load 32,32 %v3 = %bx [0]
+store 32,32 %bc [3] = %v3
+load 32,32 %w0 = %bc [0]
+store 32,32 %bo [0] = %w0
+copy 32,32 %out [0] = %bo [0]
+load 32,32 %w1 = %bc [1]
+store 32,32 %bo [0] = %w1
+copy 32,32 %out [1] = %bo [0]
+load 32,32 %w2 = %bc [2]
+store 32,32 %bo [0] = %w2
+copy 32,32 %out [2] = %bo [0]
+load 32,32 %w3 = %bc [3]
+store 32,32 %bo [0] = %w3
+copy 32,32 %out [3] = %bo [0]
+";
+
+/// [`RING_FOUR_PAGES_CONST`] with the page indices computed at run time.
+const RING_FOUR_PAGES_RUNTIME: &str = "\
+grid 1,1
+%in = param f32 4096
+%out = param f32 4096
+%bc = buffer f32 32,128
+%bx = buffer f32 32,32
+%bo = buffer f32 32,32
+%gx = grid.x
+%c4 = const i32 4
+%c128 = const i32 128
+%gzp = div %gx %c128
+%i = loop %c4
+%io = add %gzp %i
+copy 32,32 %bx [0] = %in [%i]
+load 32,32 %v = %bx [0]
+store 32,32 %bc [%io] = %v
+endloop
+%j = loop %c4
+%jo = add %gzp %j
+load 32,32 %w = %bc [%jo]
+store 32,32 %bo [0] = %w
+copy 32,32 %out [%j] = %bo [0]
+endloop
+";
+
+/// Each page holds its own constant, so a page delivered under the wrong index
+/// shows in one datum.
+fn ring_wrong_pages(program: &str, label: &str) {
+    let host: Vec<f32> = (0..4096).map(|i| (i / 1024) as f32 + 0.5).collect();
+    let bytes: Vec<u8> = host.iter().flat_map(|v| v.to_le_bytes()).collect();
+    let (back, _) = run_kernel_launches(program, &[], &[&bytes], &[], 4096 * 4, 1);
+    let got: Vec<f32> = back
+        .chunks_exact(4)
+        .map(|c| f32::from_le_bytes(c.try_into().unwrap()))
+        .collect();
+    let wrong: Vec<(usize, f32, f32)> = got
+        .iter()
+        .zip(&host)
+        .enumerate()
+        .filter(|(_, (g, w))| g != w)
+        .map(|(i, (g, w))| (i, *g, *w))
+        .collect();
+    assert!(
+        wrong.is_empty(),
+        "{label}: {} of {} datums came back wrong, first {:?}",
+        wrong.len(),
+        got.len(),
+        &wrong[..wrong.len().min(8)]
+    );
+}
+
+#[test]
+fn a_ring_returns_each_page_for_a_constant_index() {
+    ring_wrong_pages(RING_FOUR_PAGES_CONST, "constant index");
+}
+
+/// The runtime page index selects the page too: this is the form the fused
+/// `gdn_fused` body uses, and it is what fails today.
+#[test]
+fn a_runtime_indexed_ring_returns_each_page() {
+    ring_wrong_pages(RING_FOUR_PAGES_RUNTIME, "runtime index");
+}
+
 /// [`NEG_THREE_DEEP`] without a compute body: a copy in and a copy out under
 /// three loops, which exercises the movers' third counter pair alone.
 const COPY_THREE_DEEP: &str = "\
