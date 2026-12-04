@@ -992,7 +992,10 @@ store 32,32 %bo [0] = %w3
 copy 32,32 %out [3] = %bo [0]
 ";
 
-/// [`RING_FOUR_PAGES_CONST`] with the page indices computed at run time.
+/// [`RING_FOUR_PAGES_CONST`] with the cb page index computed at run time. The
+/// parameter accesses stay at constant pages, so this is the cb index path
+/// alone; a dynamic DRAM page is a separate, recorded simulator gap
+/// (`noc_cmd_ctrl`).
 const RING_FOUR_PAGES_RUNTIME: &str = "\
 grid 1,1
 %in = param f32 4096
@@ -1001,21 +1004,40 @@ grid 1,1
 %bx = buffer f32 32,32
 %bo = buffer f32 32,32
 %gx = grid.x
-%c4 = const i32 4
+%c0 = const i32 0
+%c1 = const i32 1
+%c2 = const i32 2
+%c3 = const i32 3
 %c128 = const i32 128
 %gzp = div %gx %c128
-%i = loop %c4
-%io = add %gzp %i
-copy 32,32 %bx [0] = %in [%i]
-load 32,32 %v = %bx [0]
-store 32,32 %bc [%io] = %v
-endloop
-%j = loop %c4
-%jo = add %gzp %j
-load 32,32 %w = %bc [%jo]
-store 32,32 %bo [0] = %w
-copy 32,32 %out [%j] = %bo [0]
-endloop
+%o0 = add %gzp %c0
+%o1 = add %gzp %c1
+%o2 = add %gzp %c2
+%o3 = add %gzp %c3
+copy 32,32 %bx [0] = %in [0]
+load 32,32 %v0 = %bx [0]
+store 32,32 %bc [%o0] = %v0
+copy 32,32 %bx [0] = %in [1]
+load 32,32 %v1 = %bx [0]
+store 32,32 %bc [%o1] = %v1
+copy 32,32 %bx [0] = %in [2]
+load 32,32 %v2 = %bx [0]
+store 32,32 %bc [%o2] = %v2
+copy 32,32 %bx [0] = %in [3]
+load 32,32 %v3 = %bx [0]
+store 32,32 %bc [%o3] = %v3
+load 32,32 %w0 = %bc [%o0]
+store 32,32 %bo [0] = %w0
+copy 32,32 %out [0] = %bo [0]
+load 32,32 %w1 = %bc [%o1]
+store 32,32 %bo [0] = %w1
+copy 32,32 %out [1] = %bo [0]
+load 32,32 %w2 = %bc [%o2]
+store 32,32 %bo [0] = %w2
+copy 32,32 %out [2] = %bo [0]
+load 32,32 %w3 = %bc [%o3]
+store 32,32 %bo [0] = %w3
+copy 32,32 %out [3] = %bo [0]
 ";
 
 /// Each page holds its own constant, so a page delivered under the wrong index
