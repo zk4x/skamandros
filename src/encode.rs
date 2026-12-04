@@ -1390,6 +1390,17 @@ fn cb_base(
         return Err(status);
     }
     let offset = (offset / 16) as i32;
+    if std::env::var_os("SKAM_CB_BASE").is_some() {
+        // Temporary: the address words of a cb base write, constant vs register
+        // page. (NOTES (28a): the two forms must differ only in how the page
+        // number reaches the word.)
+        eprintln!(
+            "SKAM_CB_BASE cb {} field {field} offset {offset} extra {:?}",
+            u32::from(cb),
+            extra
+        );
+    }
+    let mark = out.elems.len();
     out.asm(|a| {
         // The address is built in `T0`, and a caller may have named `T0` as the
         // page register itself (the lowering's per-tile offsets use `T0`/`T6`).
@@ -1445,6 +1456,9 @@ fn cb_base(
         a.word(rv::sw(reg::T1, reg::T2, 0));
         Ok(())
     })?;
+    if std::env::var_os("SKAM_CB_BASE").is_some() {
+        eprintln!("SKAM_CB_BASE words {:?}", &out.elems[mark..]);
+    }
     // The Scalar Unit fills the GPR; `WRCFG` reads it. `WRCFG.md` also wants a
     // non-consumer after the write, which the trailing NOP gives it.
     out.push(
