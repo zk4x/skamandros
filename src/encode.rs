@@ -1252,6 +1252,18 @@ fn encode_unpack(
             }
             MirOp::CbPush { cb, n } => {
                 state.base = [None, None];
+                // The count this push publishes says the page is *readable*.
+                // `PACR` only enqueues it: the packer retires it later, so the
+                // push has to wait for the pipeline to drain first, exactly as
+                // `SemPost` does below ("the data a post announces must have
+                // *finished*, not merely been issued"). Without the drain a
+                // consumer's `cb_wait_front` can pass on the count and its
+                // `UNPACR` read the page before the packer wrote it, which is
+                // a value that moves between runs (zyx2 NOTES (28i)).
+                out.push(
+                    wait_for_packer(Before::EVERYTHING)
+                        .map_err(|_| ttStatus::TT_ERROR_STALLWAIT)?,
+                );
                 out.asm(|a| {
                     rv::cb::push_back(
                         a,
