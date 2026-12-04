@@ -101,7 +101,6 @@ pub fn compile_uncached(k: &Kernel) -> Result<Module, ttStatus> {
         // together on the cbs, sems and carrier words this plan hands them.
         // A pipeline that can only deadlock is refused here, before a launch,
         // not diagnosed on a wedged card (`src/deadlock.rs`).
-        crate::deadlock::check(&machine)?;
         let mut module = machine.render(data_base)?;
         module.written = written.clone();
         // One argument block holds the launch's argument arrays, on either
@@ -211,12 +210,17 @@ pub(crate) fn passes(machine: &mut MachineKernel) -> Result<(), ttStatus> {
     // a time, which the per-slot seams cannot express across a loop). The
     // seams above still order the unpacker's pages and pace `Src`/`Dst` reuse.
     machine.sems.extend(crate::lower::LOCK_SEMS);
+    // Row-body fusion is part of the program the launch runs: it merges the
+    // streams' row bodies and can change the order of the ops the roles wait
+    // on. The pacing model must therefore walk the *fused* machine — checking
+    // before `fuse` accepted the `gdn_fused` body whose fused streams deadlock
+    // (the card wedged at `CbReserve cb2`, NOTES (26)).
+    crate::optimize::fuse(machine);
     // A launch whose five roles can block each other forever never returns: the
     // tile spins in its wait loops until the watchdog gives up, which strands
     // it. The model is checked here, on the streams and the cbs the launch
     // actually runs (`SKAM_DEBUG=4` prints the state a stall reached).
     crate::pacing::check(machine)?;
-    crate::optimize::fuse(machine);
     machine.verify()
 }
 

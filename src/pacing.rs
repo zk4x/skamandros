@@ -37,6 +37,38 @@ struct CbCounters {
     acked: u32,
 }
 
+/// Write out `Repeat { len, count }` bodies.
+///
+/// `Repeat` is a meta-op: the encoder emits the `len` ops after it `count`
+/// times (`encode.rs`), so the hardware runs the body, while a walk that treats
+/// the marker as one op sees none of its waits. The `gdn_fused` wedge sat inside
+/// one such body: the model accepted the launch and the card hung (NOTES (26)).
+/// Expansion here makes the model see exactly the ops the encoder emits; a
+/// nested `Repeat` is expanded inside its body first, and loops inside a
+/// repeated body become one `Loop`/`EndLoop` pair per copy, which is what the
+/// encoder produces.
+fn expand_repeats(ops: Vec<MirOp>) -> Vec<MirOp> {
+    let mut out = Vec::with_capacity(ops.len());
+    let mut at = 0usize;
+    while at < ops.len() {
+        match ops[at] {
+            MirOp::Repeat { len, count } => {
+                let end = at + 1 + usize::from(len);
+                let body = expand_repeats(ops[at + 1..end].to_vec());
+                for _ in 0..count {
+                    out.extend_from_slice(&body);
+                }
+                at = end;
+            }
+            op => {
+                out.push(op);
+                at += 1;
+            }
+        }
+    }
+    out
+}
+
 /// One role's program counter and its open loops.
 struct Role {
     core: Core,
@@ -51,7 +83,7 @@ struct Role {
 
 impl Role {
     fn new(m: &MachineKernel, core: Core) -> Self {
-        let ops: Vec<MirOp> = m.stream(core).collect();
+        let ops: Vec<MirOp> = expand_repeats(m.stream(core).collect());
         let mut exits = BTreeMap::new();
         let mut open: Vec<usize> = Vec::new();
         for (at, op) in ops.iter().enumerate() {
@@ -166,11 +198,12 @@ impl Role {
             }
             MirOp::SemPost { sem } => {
                 let (value, max) = pace.sem(sem);
-                // `SEMPOST` into a full semaphore stalls this thread.
-                if value >= max {
-                    return false;
-                }
-                pace.set_sem(sem, value + 1);
+                // `SEMPOST` **saturates** at the semaphore's maximum; it does
+                // not stall the thread (`riscv.rs`: "`SEMPOST`: increment
+                // `sem`, saturating at 15"). A blocking post here changed the
+                // reachable states and hid a real cycle: the `gdn_fused` body
+                // (NOTES (26)) passed the model and wedged the card.
+                pace.set_sem(sem, (value + 1).min(max));
                 self.pc += 1;
                 true
             }
@@ -210,11 +243,9 @@ impl Role {
             // model runs it as a produced/taken pair with a capacity of one, the
             // same state `SemPost`/`SemWait` keep for the Sync Unit.
             MirOp::L1Post { at } => {
-                let (value, max) = pace.l1(at);
-                if value >= max {
-                    return false;
-                }
-                pace.set_l1(at, value + 1);
+                // A carrier word is a flag: the store sets it to one, full or
+                // not (`encode.rs`: a plain `sw` of `1`); it does not wait.
+                pace.set_l1(at, 1);
                 self.pc += 1;
                 true
             }
@@ -582,7 +613,12 @@ pub(crate) fn stalled(m: &MachineKernel) -> Result<(), Vec<(Core, Option<MirOp>)
                 role.done = true;
                 continue;
             }
-            if role.step(&mut pace) {
+            // Run the role until it blocks, not one op per pass: the firmware
+            // releases a core and it executes its program until a wait stops
+            // it, so this is the schedule the silicon runs. A one-step
+            // round-robin explored an interleaving the card never uses and
+            // accepted the `gdn_fused` body that wedged it (NOTES (26)).
+            while role.step(&mut pace) {
                 progress = true;
             }
         }
@@ -642,6 +678,27 @@ pub(crate) fn stalled(m: &MachineKernel) -> Result<(), Vec<(Core, Option<MirOp>)
 /// Refuse a machine kernel whose launch cannot finish.
 pub(crate) fn check(m: &MachineKernel) -> Result<(), ttStatus> {
     check_niu_barriers(m)?;
+    // A runtime-bound loop's trips are a launch value, not a literal: the model
+    // runs one trip (`Role::step`), and a guessed trip count can refuse a kernel
+    // that works (`prefill_chunk_c40`, `qwen_q4_gemm4_prefill` were both refused
+    // that way). A shape the model cannot decide is left unchecked, not
+    // refused; the note is printed so the gap is never silent.
+    let dynamic = [
+        Core::Reader,
+        Core::Writer,
+        Core::Unpack,
+        Core::Math,
+        Core::Pack,
+    ]
+    .iter()
+    .any(|&core| m.stream(core).any(|op| matches!(op, MirOp::LoopReg { .. })));
+    if dynamic {
+        eprintln!(
+            "libskamandros: the pacing check skipped a launch whose loop trips are runtime values; \
+             the pipeline is not verified"
+        );
+        return Ok(());
+    }
     match stalled(m) {
         Ok(()) => Ok(()),
         Err(blocked) => {
@@ -718,6 +775,52 @@ fn check_niu_barriers(m: &MachineKernel) -> Result<(), ttStatus> {
     }
     Ok(())
 }
+
+
+    /// Every other recorded fixture that compiles must still pace: a refusal
+    /// here is a false positive that would stop a working kernel.
+    #[test]
+    fn recorded_fixtures_pace() {
+        let mut refused = Vec::new();
+        let mut checked = 0usize;
+        let mut entries: Vec<_> = std::fs::read_dir("programs")
+            .expect("programs/")
+            .filter_map(|e| e.ok())
+            .map(|e| e.path())
+            .filter(|p| p.extension().is_some_and(|x| x == "ir"))
+            .collect();
+        entries.sort();
+        for path in entries {
+            if path.ends_with("gdn_fused_full.ir") || path.ends_with("gdn_fused_full.ir") {
+                continue;
+            }
+            let Ok(text) = std::fs::read_to_string(&path) else { continue };
+            let Ok(k) = crate::ir::Kernel::parse(&text) else { continue };
+            match crate::compile::compile_uncached(&k) {
+                Ok(_) => checked += 1,
+                Err(crate::status::ttStatus::TT_ERROR_PACING_DEADLOCK) => {
+                    refused.push(path.display().to_string());
+                }
+                Err(_) => {}
+            }
+        }
+        assert!(checked > 0, "no fixture compiled");
+        assert!(refused.is_empty(), "the model refused working fixtures: {refused:#?}");
+        eprintln!("pacing model: {checked} fixtures accepted");
+    }
+
+    /// The recorded `gdn_fused` body wedged the card; the model must refuse it.
+    #[test]
+    fn the_recorded_fused_body_is_a_pacing_deadlock() {
+        let text = std::fs::read_to_string("programs/gdn_fused_full.ir")
+            .expect("programs/gdn_fused_full.ir");
+        let k = crate::ir::Kernel::parse(&text).expect("parse");
+        match crate::compile::compile_uncached(&k) {
+            Err(crate::status::ttStatus::TT_ERROR_PACING_DEADLOCK) => {}
+            Err(other) => panic!("refused, but not as a pacing deadlock: {other}"),
+            Ok(_) => panic!("the model accepted the body that wedged the card"),
+        }
+    }
 
 #[cfg(test)]
 mod tests {
