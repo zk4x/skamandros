@@ -888,6 +888,9 @@ fn check_niu_barriers(m: &MachineKernel) -> Result<(), ttStatus> {
             }
             let Ok(text) = std::fs::read_to_string(&path) else { continue };
             let Ok(k) = crate::ir::Kernel::parse(&text) else { continue };
+            if std::env::var("SKAM_EDGES").is_ok() {
+                eprintln!("SKAM_EDGES fixture {}", path.display());
+            }
             match crate::compile::compile_uncached(&k) {
                 Ok(_) => checked += 1,
                 Err(crate::status::ttStatus::TT_ERROR_PACING_DEADLOCK) => {

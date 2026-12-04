@@ -110,6 +110,38 @@ pub fn round_trips(k: &mut Kernel) -> Result<(), ttStatus> {
             pairs.push((*store, *load, *src));
         }
     }
+    // An interior op (the index arithmetic the parser emits between the two
+    // statements) may be shared with an access outside the pair: unlinking the
+    // span would then leave a live op reading a value nothing computes. Keep
+    // only the pairs whose whole span is private.
+    let position: BTreeMap<OpId, usize> = order
+        .iter()
+        .enumerate()
+        .map(|(i, id)| (*id, i))
+        .collect();
+    let mut private: Vec<(OpId, OpId, OpId)> = Vec::new();
+    for (store, load, src) in &pairs {
+        let (from, to) = (position[store], position[load]);
+        let inside: BTreeSet<OpId> = order[from + 1..=to].iter().copied().collect();
+        let mut used_outside = false;
+        for (at, (id, op)) in k.ops().enumerate() {
+            if inside.contains(&id) || id == *store {
+                continue;
+            }
+            let _ = at;
+            for param in op.parameters() {
+                // The load's own result is what the aliasing rewrites; only an
+                // interior value read from outside the span makes it private.
+                if inside.contains(&param) && param != *load {
+                    used_outside = true;
+                }
+            }
+        }
+        if !used_outside {
+            private.push((*store, *load, *src));
+        }
+    }
+    let pairs = private;
     if pairs.is_empty() {
         return Ok(());
     }

@@ -47,13 +47,30 @@ pub fn compile(k: &Kernel) -> Result<Module, ttStatus> {
 ///
 /// Every refusal is an error, never a partial module.
 pub fn compile_uncached(k: &Kernel) -> Result<Module, ttStatus> {
+    // The round-trip elision is a repair for a program that cannot schedule as
+    // written (the one-launch `gdn_fused` body, NOTES (26)); it is not applied
+    // to a program that already compiles. Removing a store/load pair also
+    // removes uses `alloc` had used to bound a `Dst` section, and a program
+    // tuned to fit exactly can then exhaust the slots — or, worse, lose a
+    // hand-off it relied on. So: compile the program as written first, and only
+    // when the schedule itself refuses does the elided form get built.
+    match compile_pruned(k, false) {
+        Err(ttStatus::TT_ERROR_PACING_DEADLOCK) => compile_pruned(k, true),
+        other => other,
+    }
+}
+
+/// [`compile_uncached`] with the round-trip elision on or off.
+fn compile_pruned(k: &Kernel, elide: bool) -> Result<Module, ttStatus> {
     // A store immediately followed by a load of the same page is a dead
     // round-trip through L1 (`smem[t] = v; t = smem[t]`); alias the load to the
     // stored register and drop both, *before* `unfold` interleaves the access's
     // index arithmetic and before the movers turn the pair into a
     // packer/unpacker hand-off (NOTES (26), `src/elide.rs`).
     let mut pruned = k.clone();
-    crate::elide::round_trips(&mut pruned)?;
+    if elide {
+        crate::elide::round_trips(&mut pruned)?;
+    }
     let k = &pruned;
     // A `loop ... unroll` body is written out first: everything after it sees
     // one straight-line copy per trip, with the induction folded, exactly as if
