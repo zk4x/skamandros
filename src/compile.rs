@@ -248,7 +248,6 @@ pub(crate) fn passes(machine: &mut MachineKernel) -> Result<(), ttStatus> {
     // First give a loop-carried cb the pages its schedule needs (the plan sizes
     // it from the body, and a body that publishes inside a loop carries a page
     // per trip); then refuse a launch that still cannot finish.
-    crate::pacing::fit(machine)?;
     crate::pacing::check(machine)?;
     machine.verify()
 }
