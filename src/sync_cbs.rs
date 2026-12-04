@@ -426,7 +426,18 @@ impl Kernel {
                     // moves its access's page count, and the two sides must agree
                     // on it or the read and write pointers drift.
                     (None, None) => {
-                        if write_moves == 0 || read_moves == 0 || write_moves != read_moves {
+                        // One side can be **absent**, not merely unnamed: a
+                        // truncated body's tail stage writes pages nothing
+                        // reads yet (`fused_upto(v, 1|2)` after its publish), or
+                        // a copy-only page is read and never written. A page
+                        // set with no reader has no hand-off to place, so it
+                        // takes no block; refusing it made every prefix body
+                        // uncompilable (`cb 53 walks pages by a loop value on
+                        // both sides with 1/0 pages per access`).
+                        if read_moves == 0 || write_moves == 0 {
+                            continue;
+                        }
+                        if write_moves != read_moves {
                             eprintln!(
                                 "libskamandros: cb {cb} walks pages by a loop value on both sides with {write_moves}/{read_moves} pages per access"
                             );
