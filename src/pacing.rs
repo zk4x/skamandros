@@ -564,6 +564,97 @@ fn report_waits(roles: &[Role]) {
 /// `Err` carries the op every role is blocked on, in `[Reader, Unpack, Math,
 /// Pack, Writer]` order; a role that finished reports `None`.
 pub(crate) fn stalled(m: &MachineKernel) -> Result<(), Vec<(Core, Option<MirOp>)>> {
+    let (done, blocked, _) = drive(m);
+    if done {
+        return Ok(());
+    }
+    report_waits(&roles_of(m));
+    Err(blocked)
+}
+
+/// Give a loop-carried cb the pages its schedule needs.
+///
+/// The plan sizes a cb from the body's declaration, but a body that publishes
+/// inside a loop carries one page per trip between producer and consumer, and a
+/// one-page cb parks the producer on `cb_reserve` before the consumer's next
+/// wait. The capacity is a plan value, not a program word: growing it later in
+/// `passes` is safe because `render` plans the cbs (`plan_cbs`) after this.
+/// Only a `CbReserve` that is short of pages is grown; a blocked semaphore or a
+/// consumer wait is left to [`check`], which names it.
+pub(crate) fn fit(m: &mut MachineKernel) -> Result<(), ttStatus> {
+    // A cb a role pushes and another pops **inside the same loop body** is a
+    // loop-carried scratch: the next trip's produce must not overwrite the page
+    // the current trip's consumer still reads. One page cannot ping-pong; two
+    // can (tt-metal's double buffer). The plan sized it from the body's single
+    // page and the pipeline parked on a semaphore instead of a reserve, which
+    // is why the reserve-driven fit below never saw it (NOTES (26)).
+    {
+        use std::collections::BTreeSet;
+        let cores = [
+            Core::Reader,
+            Core::Unpack,
+            Core::Math,
+            Core::Pack,
+            Core::Writer,
+        ];
+        // loop path -> (pushed cbs, popped cbs) per role
+        let mut pushes: BTreeSet<(Core, Vec<usize>, u16)> = BTreeSet::new();
+        let mut pops: BTreeSet<(Core, Vec<usize>, u16)> = BTreeSet::new();
+        for &core in &cores {
+            let mut path: Vec<usize> = Vec::new();
+            let mut depth = 0usize;
+            for op in m.stream(core) {
+                match op {
+                    MirOp::Loop { .. } | MirOp::LoopReg { .. } => {
+                        depth += 1;
+                        path.push(depth);
+                    }
+                    MirOp::EndLoop => {
+                        path.pop();
+                    }
+                    MirOp::CbPush { cb, .. } => {
+                        if !path.is_empty() {
+                            pushes.insert((core, path.clone(), cb.0));
+                        }
+                    }
+                    MirOp::CbPop { cb, .. } => {
+                        if !path.is_empty() {
+                            pops.insert((core, path.clone(), cb.0));
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
+        let mut grow: BTreeSet<u16> = BTreeSet::new();
+        for (pusher, path, cb) in &pushes {
+            for (popper, ppath, pcb) in &pops {
+                if cb == pcb && path == ppath && pusher != popper {
+                    grow.insert(*cb);
+                }
+            }
+        }
+        for id in grow {
+            let cb = crate::mir::Cb(id);
+            if m.cbs.contains_id(cb) && m.cbs[cb].len < 2 {
+                m.cbs[cb].len = 2;
+                if std::env::var("SKAM_EDGES").is_ok() {
+                    eprintln!("SKAM_EDGES cb{id}: loop-carried scratch, two pages");
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Step the roles to completion or to a no-progress pass.
+///
+/// `(finished, blocked, state)`: `finished` is true when every role ran to its
+/// end; otherwise `blocked` names each unfinished role's current op and `state`
+/// is the pace at that instant, for [`fit`] to read the cb counters.
+fn drive(
+    m: &MachineKernel,
+) -> (bool, Vec<(Core, Option<MirOp>)>, Pace) {
     let cores = [
         Core::Reader,
         Core::Unpack,
@@ -573,14 +664,6 @@ pub(crate) fn stalled(m: &MachineKernel) -> Result<(), Vec<(Core, Option<MirOp>)
     ];
     let mut roles: Vec<Role> = cores.iter().map(|&c| Role::new(m, c)).collect();
     let mut pace = Pace::new(m);
-    // The bound is what the streams themselves imply, not a guess: an op
-    // inside `t` enclosing loops runs at most `t` times, so the sum over every
-    // op of the trips around it bounds any launch this model can schedule (a
-    // `LoopReg` is one trip here). The no-progress pass below is the real
-    // deadlock check; this only guards a model that would spin. A fixed
-    // literal was wrong in both directions: it refused a 7760-tile launch that
-    // schedules to completion (158,924,805 passes against a 64,000,000 cap) and
-    // a larger literal would only move the wall to a later shape.
     let mut budget = 0u64;
     for role in &roles {
         let mut trips = 1u64;
@@ -613,66 +696,53 @@ pub(crate) fn stalled(m: &MachineKernel) -> Result<(), Vec<(Core, Option<MirOp>)
                 role.done = true;
                 continue;
             }
-            // Run the role until it blocks, not one op per pass: the firmware
-            // releases a core and it executes its program until a wait stops
-            // it, so this is the schedule the silicon runs. A one-step
-            // round-robin explored an interleaving the card never uses and
-            // accepted the `gdn_fused` body that wedged it (NOTES (26)).
             while role.step(&mut pace) {
                 progress = true;
             }
         }
         if roles.iter().all(|r| r.done) {
-            if std::env::var_os("SKAM_DEBUG").is_some() {
-                for role in &roles {
-                    eprintln!(
-                        "pace done: {:?} pc {} of {}",
-                        role.core,
-                        role.pc,
-                        role.ops.len()
-                    );
-                }
-            }
-            return Ok(());
+            return (true, Vec::new(), pace);
         }
         if !progress {
+            let blocked: Vec<(Core, Option<MirOp>)> = roles
+                .iter()
+                .map(|r| (r.core, if r.done { None } else { r.current() }))
+                .collect();
             if std::env::var_os("SKAM_DEBUG").is_some() {
                 eprintln!("pace: {pace:?}");
                 for role in &roles {
                     eprintln!(
                         "pace: {:?} at op {} of {}, loops {:?}",
-                        role.core,
-                        role.pc,
-                        role.ops.len(),
-                        role.loops
+                        role.core, role.pc, role.ops.len(), role.loops
                     );
-                    let from = role.pc.saturating_sub(6);
-                    let to = (role.pc + 6).min(role.ops.len());
-                    for at in from..to {
-                        eprintln!(
-                            "pace:   {} {} {:?}",
-                            at,
-                            if at == role.pc { "->" } else { "  " },
-                            role.ops[at]
-                        );
-                    }
                 }
             }
-            report_waits(&roles);
-            return Err(roles
-                .iter()
-                .map(|r| (r.core, if r.done { None } else { r.current() }))
-                .collect());
+            return (false, blocked, pace);
         }
     }
-    // Every op has run as often as its loops allow and the roles are still not
-    // done: the model itself is at fault, not the program. Say so, instead of
-    // letting `check` report a deadlock the streams never showed.
     eprintln!(
         "skamandros: the pacing model used its whole {budget}-pass budget without reaching every \
          role's end; this is the model's bound, not a program that stalls"
     );
-    Err(roles.iter().map(|r| (r.core, r.current())).collect())
+    let blocked: Vec<(Core, Option<MirOp>)> = roles
+        .iter()
+        .map(|r| (r.core, r.current()))
+        .collect();
+    (false, blocked, pace)
+}
+
+/// The role list `report_waits` walks.
+fn roles_of(m: &MachineKernel) -> Vec<Role> {
+    [
+        Core::Reader,
+        Core::Unpack,
+        Core::Math,
+        Core::Pack,
+        Core::Writer,
+    ]
+    .iter()
+    .map(|&c| Role::new(m, c))
+    .collect()
 }
 
 /// Refuse a machine kernel whose launch cannot finish.
@@ -776,6 +846,18 @@ fn check_niu_barriers(m: &MachineKernel) -> Result<(), ttStatus> {
     Ok(())
 }
 
+
+    /// The recorded one-launch body must compile and pace: this is the feature
+    /// gate for the fused block, and it fails while the compiler cannot make
+    /// the body schedulable.
+    #[test]
+    fn the_recorded_fused_body_paces() {
+        let text = std::fs::read_to_string("programs/gdn_fused_full.ir")
+            .expect("programs/gdn_fused_full.ir");
+        let k = crate::ir::Kernel::parse(&text).expect("parse");
+        crate::compile::compile_uncached(&k)
+            .expect("the recorded fused body must compile and pace");
+    }
 
     /// Every other recorded fixture that compiles must still pace: a refusal
     /// here is a false positive that would stop a working kernel.

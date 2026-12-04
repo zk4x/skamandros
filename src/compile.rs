@@ -220,6 +220,10 @@ pub(crate) fn passes(machine: &mut MachineKernel) -> Result<(), ttStatus> {
     // tile spins in its wait loops until the watchdog gives up, which strands
     // it. The model is checked here, on the streams and the cbs the launch
     // actually runs (`SKAM_DEBUG=4` prints the state a stall reached).
+    // First give a loop-carried cb the pages its schedule needs (the plan sizes
+    // it from the body, and a body that publishes inside a loop carries a page
+    // per trip); then refuse a launch that still cannot finish.
+    crate::pacing::fit(machine)?;
     crate::pacing::check(machine)?;
     machine.verify()
 }
