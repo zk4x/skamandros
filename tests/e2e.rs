@@ -1181,8 +1181,10 @@ fn a_pack_written_rmw_ring_returns_each_page() {
 /// cb of [`RING_FOUR_PAGES_RMW`], but each trip read-modify-writes one page with
 /// a value that comes out of a `matmul` accumulator the page's own `load`
 /// shares a `Dst` slot with (`xq = new * qf`, then `yn = y + xq`). Page `r`
-/// holds the constant `(r+1)`, `q` is the identity, so the fold-free answer for
-/// page `r` is `8 * (r+1)^2`; a page that returns another's is a wrong page.
+/// holds the constant `(r+1)`, `q` is the identity, so with **one** trip the
+/// answer for page `r` is `2 * (r+1)^2`; a page that returns another's is a
+/// wrong page. One trip isolates the r=3-returns-r=0 defect (C9) without the
+/// accumulation smearing it across every page.
 const RING_FOUR_RMW_MATMUL: &str = "\
 grid 1,1
 %pn = param f32 4096
@@ -1192,7 +1194,7 @@ grid 1,1
 %bo = buffer f32 32,32
 %acc = acc f32 32,32
 %zero = const f32 0
-%c4 = const i32 4
+%c4 = const i32 1
 %c0 = const i32 0
 %c1 = const i32 1
 %c2 = const i32 2
@@ -1283,8 +1285,9 @@ copy 32,32 %out [3] = %bo [0]
 
 ";
 
-/// The `c`-loop RMW with a `matmul` in the addend: page `r` must fold its own
-/// `(r+1)` four times, `8*(r+1)^2`, never another page's.
+/// The `c`-loop RMW with a `matmul` in the addend, one trip: page `r` must
+/// return its own `2*(r+1)^2`, never another page's. Card C9 is page 3
+/// returning page 0's (pages 0,1,2 exact).
 #[test]
 fn a_pack_written_rmw_ring_with_a_matmul_addend_returns_each_page() {
     let mut pn = vec![0f32; 4096];
@@ -1313,7 +1316,7 @@ fn a_pack_written_rmw_ring_with_a_matmul_addend_returns_each_page() {
         .collect();
     let mut bad = Vec::new();
     for page in 0..4 {
-        let want = 8.0 * ((page + 1) as f32) * ((page + 1) as f32);
+        let want = 2.0 * ((page + 1) as f32) * ((page + 1) as f32);
         let g = got[page * 1024];
         eprintln!("rmw-matmul page {page}: got {g} want {want}");
         if (g - want).abs() > 1e-2 * want.abs().max(1.0) {
