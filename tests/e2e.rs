@@ -1333,6 +1333,7 @@ grid 1,1
 %bx = buffer f32 32,32
 %bo = buffer f32 32,32
 %bacc = buffer f32 32,32
+%bcarry = buffer f32 32,32
 %acc = acc f32 32,1
 %zero = const f32 0
 %unit = const f32 1
@@ -1345,28 +1346,36 @@ load 32,32 %zpad = %bacc [0]
 %onest = cast %ones to tf32
 copy 32,32 %bx [0] = %px [0]
 load 32,32 %t0 = %bx [0]
-%t0t = cast %t0 to tf32
+store 32,32 %bcarry [0] = %t0
+load 32,32 %t0b = %bcarry [0]
+%t0t = cast %t0b to tf32
 store 32,32 %acc = %zero
 sum %acc %t0t %onest
 store 32,32 %bo [0] = %acc
 copy 32,32 %po [0] = %bo [0]
 copy 32,32 %bx [0] = %px [1]
 load 32,32 %t1 = %bx [0]
-%t1t = cast %t1 to tf32
+store 32,32 %bcarry [0] = %t1
+load 32,32 %t1b = %bcarry [0]
+%t1t = cast %t1b to tf32
 store 32,32 %acc = %zero
 sum %acc %t1t %onest
 store 32,32 %bo [0] = %acc
 copy 32,32 %po [1] = %bo [0]
 copy 32,32 %bx [0] = %px [2]
 load 32,32 %t2 = %bx [0]
-%t2t = cast %t2 to tf32
+store 32,32 %bcarry [0] = %t2
+load 32,32 %t2b = %bcarry [0]
+%t2t = cast %t2b to tf32
 store 32,32 %acc = %zero
 sum %acc %t2t %onest
 store 32,32 %bo [0] = %acc
 copy 32,32 %po [2] = %bo [0]
 copy 32,32 %bx [0] = %px [3]
 load 32,32 %t3 = %bx [0]
-%t3t = cast %t3 to tf32
+store 32,32 %bcarry [0] = %t3
+load 32,32 %t3b = %bcarry [0]
+%t3t = cast %t3b to tf32
 store 32,32 %acc = %zero
 sum %acc %t3t %onest
 store 32,32 %bo [0] = %acc
