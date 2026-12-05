@@ -2527,6 +2527,55 @@ fn a_collective_that_moves_nothing_is_refused() {
     );
 }
 
+/// An unnamed constant is printed as its own literal, in its own dtype.
+///
+/// Every pass that rebuilds the op list drops the user's names, so the IR the
+/// printer shows *after* a pass is the unnamed form. The reference of a
+/// constant used to be printed with `const_i32(..).unwrap_or_default()`, which
+/// is `None` for every f32 constant: `0`, `0.5` and `1e-6` all printed `0`.
+/// That is the class bug C6 hid in (`%ones = add %accf %zero` instead of
+/// `%unit`: every use of an f32 constant read `0` in the post-pass IR).
+#[test]
+fn an_unnamed_constant_prints_its_own_literal() {
+    const PROGRAM: &str = "\
+grid 1,1
+%p = param f32 1024
+%b = buffer f32 32,32
+%zero = const f32 0
+%half = const f32 0.5
+%eps = const f32 0.000001
+%n = const i32 3
+copy 32,32 %b [0] = %p [0]
+load 32,32 %x = %b [0]
+%y = mul %x %half
+%z = add %y %eps
+%w = mul %z %zero
+";
+    let mut k = Kernel::parse(PROGRAM).expect("the constants parse");
+    k.names.clear();
+    let text = k.to_string();
+    let line = |needle: &str| {
+        text.lines()
+            .find(|l| l.contains(needle))
+            .unwrap_or_else(|| panic!("no `{needle}` line:\n{text}"))
+            .to_owned()
+    };
+    assert!(
+        line("= mul %").ends_with(" 0.5"),
+        "an f32 0.5 use prints 0.5, not 0: {text}"
+    );
+    assert!(
+        line("= add %").ends_with(" 0.000001"),
+        "an f32 1e-6 use prints its f32 image, not 0: {text}"
+    );
+    assert!(
+        text.lines()
+            .filter(|l| l.contains("= mul %"))
+            .any(|l| l.ends_with(" 0.0")),
+        "an f32 0.0 use prints 0.0: {text}"
+    );
+}
+
 /// A copy's span names the cores whose L1 holds the cb page, and it
 /// round-trips: the whole-grid form is implicit, every narrower one is printed.
 #[test]

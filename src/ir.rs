@@ -3219,7 +3219,18 @@ impl Printer<'_, '_> {
         match self.k.names.get(&value) {
             Some(name) => format!("%{name}"),
             None => match *self.k.at(value) {
-                Op::Const { .. } => format!("{}", self.k.const_i32(value).unwrap_or_default()),
+                // An unnamed constant is written as its own literal, in its own
+                // dtype. It used to print `const_i32(..).unwrap_or_default()`,
+                // which is `None` for every f32 constant: `%scale` (0.0883),
+                // `%eps` (1e-6) and `%zero` (0.0) all printed `0`, so the
+                // post-pass IR could not distinguish a wrong f32 constant from
+                // a right one (the class C6's `%ones = add %accf %zero` hid
+                // in). The declaration already uses this `literal`, so the use
+                // and the declaration now agree.
+                Op::Const { dtype, bits } => match literal(dtype, bits) {
+                    Ok(text) => text,
+                    Err(_) => format!("%{value}"),
+                },
                 _ => format!("%{value}"),
             },
         }
