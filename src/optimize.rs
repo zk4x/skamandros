@@ -445,22 +445,31 @@ pub fn reg_sync(m: &mut MachineKernel) -> Result<(), ttStatus> {
     let mut seams: Vec<(Edge, usize, usize)> = Vec::new();
     for events in &touches {
         // One epoch per write: the data an epoch publishes is what the reads
-        // that follow it (before the next write) consume.
+        // that follow it (before the next write) consume. Every reader is
+        // recorded, including one on the writer's own thread: the reuse seam
+        // below must see a math read of a slot the math thread itself last
+        // wrote (the in-place `transpose` writes its `Dst` back on the math
+        // thread), or the next unpacker write overwrites the slot while that
+        // read is still in flight. Only the data seam needs the reader on a
+        // different thread.
         let mut epochs: Vec<((Core, usize), Vec<(Core, usize, usize)>)> = Vec::new();
         for &Access { at, role, write } in events {
             if write {
                 epochs.push(((role, at), Vec::new()));
-            } else if let Some(((writer, _), readers)) = epochs.last_mut() {
-                if *writer != role {
-                    match readers.iter_mut().find(|r| r.0 == role) {
-                        Some(r) => r.2 = at,
-                        None => readers.push((role, at, at)),
-                    }
+            } else if let Some((_, readers)) = epochs.last_mut() {
+                match readers.iter_mut().find(|r| r.0 == role) {
+                    Some(r) => r.2 = at,
+                    None => readers.push((role, at, at)),
                 }
             }
         }
         for (n, ((writer, write_at), readers)) in epochs.iter().enumerate() {
             for &(reader, first, _) in readers {
+                if reader == *writer {
+                    // A read on the writer's own thread is ordered by that
+                    // stream and needs no hand-off.
+                    continue;
+                }
                 let post = hoist_end(*write_at, first);
                 data.push((
                     Edge {
@@ -1779,6 +1788,114 @@ copy 32,32 %out [0] = %b0 [0]
                 }
             }
         }
+    }
+
+    /// A `Dst` slot the math thread read after writing it in place must still
+    /// be paced before the unpacker writes it again. The transpose lowers to
+    /// an unpack into `Dst` followed by `MOVD2B`/`MOVB2D`/`MOVA2D` that read
+    /// and write the same rows on the math thread, so the epoch immediately
+    /// before the next unpack write has a `Math` writer and only `Math`
+    /// readers. `reg_sync` only recorded cross-role readers, so no
+    /// `Math -> Unpack` reuse seam was emitted and the next `sumt` unpack
+    /// overwrote the transposed tile while the math thread was still reading
+    /// it: the fused linear-attention body's `del[r]` came out exactly zero
+    /// for `r = 0,1,2` and right for `r = 3` (the last iteration reuses no
+    /// row). The seam is one post (after the math read) and one take (before
+    /// the unpack write), on the `Math -> Unpack` edge.
+    #[test]
+    fn a_math_read_after_an_in_place_write_paces_the_next_unpack_write() {
+        use crate::ir::DType;
+        use crate::mir::{Dst, DstInfo};
+        let mut m = MachineKernel::default();
+        m.dsts.push(DstInfo {
+            dtype: DType::F32,
+            shape: [32, 32],
+        });
+        let d = Dst(0);
+        let unpack = |m: &mut MachineKernel, count: u32| {
+            m.push(Core::Unpack, MirOp::Setdst { reg: d });
+            m.push(
+                Core::Unpack,
+                MirOp::UnpackConfig {
+                    unit: 0,
+                    to_src: false,
+                    dtype: DType::F32,
+                    haloize: false,
+                    add_dest_cntr: true,
+                    ch1_z_stride: 0,
+                },
+            );
+            m.push(
+                Core::Unpack,
+                MirOp::Unpacr {
+                    unit: 0,
+                    count,
+                    flip: false,
+                },
+            );
+        };
+        // The transpose's own unpack, then the math thread's in-place
+        // read/write/read of the same rows.
+        unpack(&mut m, 256);
+        m.push(
+            Core::Math,
+            MirOp::Movd2b {
+                use_dst32b_lo: true,
+                src_row: 16,
+                addr_mod: 1,
+                move4_rows: true,
+                transpose: false,
+                reg: d,
+                at: 0,
+            },
+        );
+        m.push(
+            Core::Math,
+            MirOp::Movb2d {
+                use_dst32b_lo: false,
+                src_row: 16,
+                addr_mod: 1,
+                move8_rows: false,
+                move4_rows: true,
+                reg: d,
+                at: 0,
+            },
+        );
+        m.push(
+            Core::Math,
+            MirOp::Sfpload {
+                lreg: LReg(0),
+                reg: d,
+                at: 0,
+                dtype: DType::F32,
+            },
+        );
+        // The next iteration's `sumt` load reuses the slot.
+        unpack(&mut m, 1024);
+
+        reg_sync(&mut m).expect("the hand-offs are derivable");
+
+        let math_posts: Vec<u8> = m
+            .ops
+            .iter()
+            .filter_map(|(role, op)| match op {
+                MirOp::SemWaitFree { sem } if *role == Core::Math => Some(*sem),
+                _ => None,
+            })
+            .collect();
+        let unpack_takes: Vec<u8> = m
+            .ops
+            .iter()
+            .filter_map(|(role, op)| match op {
+                MirOp::SemWait { sem, .. } if *role == Core::Unpack => Some(*sem),
+                _ => None,
+            })
+            .collect();
+        assert!(
+            math_posts.iter().any(|sem| unpack_takes.contains(sem)),
+            "the math read's hand-off must have an unpack take before the reuse: \
+             math posts {math_posts:?}, unpack takes {unpack_takes:?}"
+        );
     }
 
     /// The M-row bfp8 gather writes its row-0 mask once, before both loops,
