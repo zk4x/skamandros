@@ -1177,6 +1177,152 @@ fn a_pack_written_rmw_ring_returns_each_page() {
     assert!(bad.is_empty(), "rmw-ring wrong pages: {bad:?}");
 }
 
+/// The `gdn_fused` `c`-loop shape: the pack-written, runtime-indexed four-page
+/// cb of [`RING_FOUR_PAGES_RMW`], but each trip read-modify-writes one page with
+/// a value that comes out of a `matmul` accumulator the page's own `load`
+/// shares a `Dst` slot with (`xq = new * qf`, then `yn = y + xq`). Page `r`
+/// holds the constant `(r+1)`, `q` is the identity, so the fold-free answer for
+/// page `r` is `8 * (r+1)^2`; a page that returns another's is a wrong page.
+const RING_FOUR_RMW_MATMUL: &str = "\
+grid 1,1
+%pn = param f32 4096
+%pq = param tf32 1024
+%out = param f32 4096
+%by = buffer f32 32,128
+%bo = buffer f32 32,32
+%acc = acc f32 32,32
+%zero = const f32 0
+%c4 = const i32 4
+%c0 = const i32 0
+%c1 = const i32 1
+%c2 = const i32 2
+%c3 = const i32 3
+%c128 = const i32 128
+%gx = grid.x
+%gzp = div %gx %c128
+%o0 = add %gzp %c0
+%o1 = add %gzp %c1
+%o2 = add %gzp %c2
+%o3 = add %gzp %c3
+load 32,32 %zt = %pn [%o0]
+%z = mul %zt %zero
+store 32,32 %by [%o0] = %z
+store 32,32 %by [%o1] = %z
+store 32,32 %by [%o2] = %z
+store 32,32 %by [%o3] = %z
+%lc = loop %c4
+load 32,32 %n0 = %pn [%o0]
+load 32,32 %q0 = %pq [0]
+%nt0 = cast %n0 to tf32
+store 32,32 %acc = %zero
+matmul %acc %nt0 %q0
+%u0 = add %acc %zero
+%new0 = add %n0 %u0
+store 32,32 %acc = %zero
+matmul %acc %nt0 %q0
+%qf0 = add %acc %zero
+%xq0 = mul %new0 %qf0
+load 32,32 %y0 = %by [%o0]
+%yn0 = add %y0 %xq0
+store 32,32 %by [%o0] = %yn0
+load 32,32 %n1 = %pn [%o1]
+load 32,32 %q1 = %pq [0]
+%nt1 = cast %n1 to tf32
+store 32,32 %acc = %zero
+matmul %acc %nt1 %q1
+%u1 = add %acc %zero
+%new1 = add %n1 %u1
+store 32,32 %acc = %zero
+matmul %acc %nt1 %q1
+%qf1 = add %acc %zero
+%xq1 = mul %new1 %qf1
+load 32,32 %y1 = %by [%o1]
+%yn1 = add %y1 %xq1
+store 32,32 %by [%o1] = %yn1
+load 32,32 %n2 = %pn [%o2]
+load 32,32 %q2 = %pq [0]
+%nt2 = cast %n2 to tf32
+store 32,32 %acc = %zero
+matmul %acc %nt2 %q2
+%u2 = add %acc %zero
+%new2 = add %n2 %u2
+store 32,32 %acc = %zero
+matmul %acc %nt2 %q2
+%qf2 = add %acc %zero
+%xq2 = mul %new2 %qf2
+load 32,32 %y2 = %by [%o2]
+%yn2 = add %y2 %xq2
+store 32,32 %by [%o2] = %yn2
+load 32,32 %n3 = %pn [%o3]
+load 32,32 %q3 = %pq [0]
+%nt3 = cast %n3 to tf32
+store 32,32 %acc = %zero
+matmul %acc %nt3 %q3
+%u3 = add %acc %zero
+%new3 = add %n3 %u3
+store 32,32 %acc = %zero
+matmul %acc %nt3 %q3
+%qf3 = add %acc %zero
+%xq3 = mul %new3 %qf3
+load 32,32 %y3 = %by [%o3]
+%yn3 = add %y3 %xq3
+store 32,32 %by [%o3] = %yn3
+endloop
+load 32,32 %w0 = %by [%o0]
+store 32,32 %bo [0] = %w0
+copy 32,32 %out [0] = %bo [0]
+load 32,32 %w1 = %by [%o1]
+store 32,32 %bo [0] = %w1
+copy 32,32 %out [1] = %bo [0]
+load 32,32 %w2 = %by [%o2]
+store 32,32 %bo [0] = %w2
+copy 32,32 %out [2] = %bo [0]
+load 32,32 %w3 = %by [%o3]
+store 32,32 %bo [0] = %w3
+copy 32,32 %out [3] = %bo [0]
+
+";
+
+/// The `c`-loop RMW with a `matmul` in the addend: page `r` must fold its own
+/// `(r+1)` four times, `8*(r+1)^2`, never another page's.
+#[test]
+fn a_pack_written_rmw_ring_with_a_matmul_addend_returns_each_page() {
+    let mut pn = vec![0f32; 4096];
+    for page in 0..4 {
+        for i in 0..1024 {
+            pn[page * 1024 + i] = (page + 1) as f32;
+        }
+    }
+    let pn_bytes: Vec<u8> = pn.iter().flat_map(|v| v.to_le_bytes()).collect();
+    let mut q = vec![0f32; 1024];
+    for i in 0..32 {
+        q[tile_index(i, i)] = 1.0;
+    }
+    let q_bytes: Vec<u8> = q.iter().flat_map(|v| v.to_le_bytes()).collect();
+    let (back, _) = run_kernel_launches(
+        RING_FOUR_RMW_MATMUL,
+        &[],
+        &[&pn_bytes, &q_bytes],
+        &[],
+        4096 * 4,
+        1,
+    );
+    let got: Vec<f32> = back
+        .chunks_exact(4)
+        .map(|c| f32::from_le_bytes(c.try_into().unwrap()))
+        .collect();
+    let mut bad = Vec::new();
+    for page in 0..4 {
+        let want = 8.0 * ((page + 1) as f32) * ((page + 1) as f32);
+        let g = got[page * 1024];
+        eprintln!("rmw-matmul page {page}: got {g} want {want}");
+        if (g - want).abs() > 1e-2 * want.abs().max(1.0) {
+            bad.push((page, g, want));
+        }
+    }
+    assert!(bad.is_empty(), "rmw-matmul wrong pages: {bad:?}");
+}
+
 /// [`NEG_THREE_DEEP`] without a compute body: a copy in and a copy out under
 /// three loops, which exercises the movers' third counter pair alone.
 const COPY_THREE_DEEP: &str = "\
