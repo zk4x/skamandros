@@ -912,10 +912,16 @@ fn alloc_dsts_inner(m: &mut MachineKernel, extend_packer_drained: bool) -> Resul
     order.sort_by_key(|(_, (_, first, last))| (*first, *last));
 
     let mut slot_of: BTreeMap<usize, Dst> = BTreeMap::new();
-    // Each physical register's end of life, by physical id.
+    // Each physical register's end of life, by physical id, and the shape of
+    // its last occupant. A `32,1` reduce accumulator reusing a `32,32` tile's
+    // slot merges two unrelated live ranges into one giant `Dst` section, which
+    // hides hand-offs from `reg_sync`; prefer a same-shape free slot so the
+    // accumulator keeps to itself when the budget allows.
     let mut ends: Vec<Option<usize>> = vec![None; slots];
+    let mut slot_shape: Vec<Option<[u32; 2]>> = vec![None; slots];
     let all = order.clone();
     let role_at = |at: usize| m.ops.get(at).map(|(core, _)| *core);
+    let shape_of = |id: Dst| m.dsts.get(id).map(|info| info.shape);
     for (segment, (id, first, last)) in order {
         // A version the write half of the loop rule folded into an earlier
         // one is that register, not a slot of its own: the earlier version's
@@ -934,16 +940,21 @@ fn alloc_dsts_inner(m: &mut MachineKernel, extend_packer_drained: bool) -> Resul
         // hand-off, and when another slot is free there is no reason to spend
         // a semaphore on one. A never-used slot is a free same-role choice.
         let first_role = role_at(first);
+        let this_shape = shape_of(id);
         let free = ends
             .iter()
             .enumerate()
             .filter(|(_, end)| end.map(|end| end < first).unwrap_or(true))
             .min_by_key(|(slot, end)| {
+                let same_shape = match end {
+                    None => true,
+                    Some(_) => slot_shape[*slot] == this_shape,
+                };
                 let same = match end {
                     None => true,
                     Some(end) => role_at(*end) == first_role,
                 };
-                (u8::from(!same), *slot)
+                (u8::from(!same_shape), u8::from(!same), *slot)
             })
             .map(|(slot, _)| slot);
         let Some(slot) = free else {
@@ -954,6 +965,7 @@ fn alloc_dsts_inner(m: &mut MachineKernel, extend_packer_drained: bool) -> Resul
             return Err(ttStatus::TT_ERROR_DST_SLOTS_EXHAUSTED);
         };
         ends[slot] = Some(last);
+        slot_shape[slot] = this_shape;
         slot_of.insert(segment, Dst(slot as u16));
     }
 
