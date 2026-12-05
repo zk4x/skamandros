@@ -1080,11 +1080,101 @@ fn a_ring_returns_each_page_for_a_constant_index() {
     ring_wrong_pages(RING_FOUR_PAGES_CONST, "constant index");
 }
 
+/// The fused `gdn_fused` y accumulation: the same pack-written, runtime-indexed
+/// four-page cb, but **read-modify-written inside a `loop`** (`load` then
+/// `store` of the same page), which [`RING_FOUR_PAGES_RUNTIME`] never does. Each
+/// page starts at its own value and every trip adds one, so after four trips
+/// page `r` must hold `r + 5`, whatever the loop order. A page that resolves to
+/// another is a wrong page.
+const RING_FOUR_PAGES_RMW: &str = "\
+grid 1,1
+%in = param f32 4096
+%out = param f32 4096
+%bc = buffer f32 32,128
+%bx = buffer f32 32,32
+%bo = buffer f32 32,32
+%gx = grid.x
+%c0 = const i32 0
+%c1 = const i32 1
+%c2 = const i32 2
+%c3 = const i32 3
+%c4 = const i32 4
+%c128 = const i32 128
+%unit = const f32 1
+%gzp = div %gx %c128
+%o0 = add %gzp %c0
+%o1 = add %gzp %c1
+%o2 = add %gzp %c2
+%o3 = add %gzp %c3
+copy 32,32 %bx [0] = %in [0]
+load 32,32 %v0 = %bx [0]
+store 32,32 %bc [%o0] = %v0
+copy 32,32 %bx [0] = %in [1]
+load 32,32 %v1 = %bx [0]
+store 32,32 %bc [%o1] = %v1
+copy 32,32 %bx [0] = %in [2]
+load 32,32 %v2 = %bx [0]
+store 32,32 %bc [%o2] = %v2
+copy 32,32 %bx [0] = %in [3]
+load 32,32 %v3 = %bx [0]
+store 32,32 %bc [%o3] = %v3
+%k = loop %c4
+load 32,32 %a0 = %bc [%o0]
+%b0 = add %a0 %unit
+store 32,32 %bc [%o0] = %b0
+load 32,32 %a1 = %bc [%o1]
+%b1 = add %a1 %unit
+store 32,32 %bc [%o1] = %b1
+load 32,32 %a2 = %bc [%o2]
+%b2 = add %a2 %unit
+store 32,32 %bc [%o2] = %b2
+load 32,32 %a3 = %bc [%o3]
+%b3 = add %a3 %unit
+store 32,32 %bc [%o3] = %b3
+endloop
+load 32,32 %w0 = %bc [%o0]
+store 32,32 %bo [0] = %w0
+copy 32,32 %out [0] = %bo [0]
+load 32,32 %w1 = %bc [%o1]
+store 32,32 %bo [0] = %w1
+copy 32,32 %out [1] = %bo [0]
+load 32,32 %w2 = %bc [%o2]
+store 32,32 %bo [0] = %w2
+copy 32,32 %out [2] = %bo [0]
+load 32,32 %w3 = %bc [%o3]
+store 32,32 %bo [0] = %w3
+copy 32,32 %out [3] = %bo [0]
+";
+
 /// The runtime page index selects the page too: this is the form the fused
 /// `gdn_fused` body uses, and it is what fails today.
 #[test]
 fn a_runtime_indexed_ring_returns_each_page() {
     ring_wrong_pages(RING_FOUR_PAGES_RUNTIME, "runtime index");
+}
+
+/// The fused `gdn_fused` shape: the pack-written, runtime-indexed four-page cb
+/// read-modify-written inside a `loop`. Page `r` starts at `r + 0.5` and every
+/// trip adds one, so it must end at `r + 4.5`.
+#[test]
+fn a_pack_written_rmw_ring_returns_each_page() {
+    let host: Vec<f32> = (0..4096).map(|i| (i / 1024) as f32 + 0.5).collect();
+    let bytes: Vec<u8> = host.iter().flat_map(|v| v.to_le_bytes()).collect();
+    let (back, _) = run_kernel_launches(RING_FOUR_PAGES_RMW, &[], &[&bytes], &[], 4096 * 4, 1);
+    let got: Vec<f32> = back
+        .chunks_exact(4)
+        .map(|c| f32::from_le_bytes(c.try_into().unwrap()))
+        .collect();
+    let mut bad = Vec::new();
+    for page in 0..4 {
+        let want = page as f32 + 0.5 + 4.0;
+        let g = got[page * 1024];
+        eprintln!("rmw-ring page {page}: got {g} want {want}");
+        if (g - want).abs() > 1e-3 {
+            bad.push((page, g, want));
+        }
+    }
+    assert!(bad.is_empty(), "rmw-ring wrong pages: {bad:?}");
 }
 
 /// [`NEG_THREE_DEEP`] without a compute body: a copy in and a copy out under
