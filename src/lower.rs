@@ -4751,6 +4751,85 @@ fn fpu_page(
 /// zero (and looked correct only because the write pointer had advanced by the
 /// same page).
 #[allow(clippy::too_many_arguments)]
+
+/// Expand the `SetUnpackBase`/`SetPackBase` pseudo-ops into the real ISA
+/// sequence they stand for on Blackhole: drain the unit, build the cb page
+/// address in `T0`, stage it with `SETDMAREG`, write it with `WRCFG`, and (for
+/// the unpacker) stall until the config write lands before the `UNPACR` that
+/// reads it. Quasar expresses the same page as a buffer-descriptor tile index
+/// through its own ops, so it keeps the pseudo-ops and its encoder.
+pub fn expand_cb_bases(m: &mut MachineKernel) -> Result<(), ttStatus> {
+    if m.target != crate::mir::Target::Blackhole {
+        return Ok(());
+    }
+    use crate::mir::{Core, MirOp};
+    use tt_isa::arch::blackhole::backend::{block, cond};
+    use tt_isa::cfg::blackhole::thcon;
+    let mut out: Vec<(Core, MirOp)> = Vec::with_capacity(m.ops.len() + 64);
+    for (core, op) in m.ops.iter().copied() {
+        match op {
+            MirOp::SetUnpackBase { cb, unit, offset, extra } => {
+                let cfg = match unit {
+                    0 => thcon::THCON_SEC0_REG3_Base_address.addr32(),
+                    1 => thcon::THCON_SEC1_REG3_Base_address.addr32(),
+                    _ => return Err(ttStatus::TT_ERROR_UNPACR),
+                };
+                emit_cb_base(&mut out, core, cb, crate::riscv::cb::RD_PTR, cfg, offset, extra, Some(unit))?;
+                out.push((core, MirOp::Stallwait { block: block::UNPACKER | block::CONFIG, cond: cond::CONFIG_BUSY }));
+            }
+            MirOp::SetPackBase { cb, offset, extra } => {
+                let cfg = thcon::THCON_SEC0_REG1_L1_Dest_addr.addr32();
+                emit_cb_base(&mut out, core, cb, crate::riscv::cb::WR_PTR, cfg, offset, extra, None)?;
+            }
+            other => out.push((core, other)),
+        }
+    }
+    m.ops = out;
+    Ok(())
+}
+
+#[allow(clippy::too_many_arguments)]
+fn emit_cb_base(
+    out: &mut Vec<(Core, MirOp)>,
+    core: Core,
+    cb: Cb,
+    field: i32,
+    cfg: u16,
+    offset: u32,
+    extra: Option<u8>,
+    unpack_unit: Option<u8>,
+) -> Result<(), ttStatus> {
+    use crate::mir::{Core, IOp, MirOp};
+    use crate::riscv::reg;
+    if offset % 16 != 0 {
+        return Err(ttStatus::TT_ERROR_BUFFER_OFFSET_OVERFLOW);
+    }
+    let units = offset / 16;
+    let at = u32::from(cb.0) as i32 * crate::riscv::cb::STRIDE as i32 + field;
+    match unpack_unit {
+        Some(unit) => out.push((core, MirOp::WaitUnpacker { unit })),
+        None => out.push((core, MirOp::WaitPacker)),
+    }
+    out.push((core, MirOp::Lw { reg: reg::T0, base: reg::A6, at }));
+    out.push((core, MirOp::Li { reg: reg::T1, value: 4 }));
+    out.push((core, MirOp::IArith { op: IOp::Srl, d: reg::T0, a: reg::T0, b: reg::T1 }));
+    out.push((core, MirOp::Li { reg: reg::T1, value: 1 }));
+    out.push((core, MirOp::IArith { op: IOp::Sub, d: reg::T0, a: reg::T0, b: reg::T1 }));
+    if units != 0 {
+        out.push((core, MirOp::Li { reg: reg::T1, value: units }));
+        out.push((core, MirOp::IArith { op: IOp::Add, d: reg::T0, a: reg::T0, b: reg::T1 }));
+    }
+    if let Some(extra) = extra {
+        out.push((core, MirOp::IArith { op: IOp::Add, d: reg::T0, a: reg::T0, b: extra }));
+    }
+    out.push((core, MirOp::SetDmaReg { value: reg::T0, high: false }));
+    out.push((core, MirOp::SetDmaReg { value: reg::T0, high: true }));
+    out.push((core, MirOp::Stallwait { block: tt_isa::arch::blackhole::backend::block::CONFIG, cond: tt_isa::arch::blackhole::backend::cond::SCALAR_OUTSTANDING }));
+    out.push((core, MirOp::Wrcfg { input: crate::encode::BASE_GPR as u8, cfg }));
+    out.push((core, MirOp::Nop));
+    Ok(())
+}
+
 fn page_offset(
     m: &mut MachineKernel,
     k: &Kernel,

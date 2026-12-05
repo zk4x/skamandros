@@ -637,7 +637,7 @@ pub enum MirOp {
     /// `WRCFG`: write the `Config` word `cfg` from GPR `input`.
     Wrcfg { input: u8, cfg: u16 },
     /// `STALLWAIT`: hold `block` until `cond` clears.
-    Stallwait { block: u16, cond: u16 },
+    Stallwait { block: u32, cond: u32 },
     /// The `STALLWAIT` that drains the unpacker (tt-metal's
     /// `wait_for_unpacker0`, plus `wait_for_unpacker1` for unit 1).
     WaitUnpacker { unit: u8 },

@@ -1116,6 +1116,40 @@ fn encode_unpack(
                 state.cfg[u] = Some(cfg);
                 continue;
             }
+            MirOp::SetDmaReg { value, high } => {
+                out.asm(|a| {
+                    if high {
+                        a.word(rv::srli(reg::T1, value, 16));
+                        a.word(rv::slli(reg::T1, reg::T1, 8));
+                    } else {
+                        a.word(rv::slli(reg::T1, value, 16));
+                        a.word(rv::srli(reg::T1, reg::T1, 16));
+                        a.word(rv::slli(reg::T1, reg::T1, 8));
+                    }
+                    a.li(reg::T2, SETDMAREG);
+                    a.word(rv::or(reg::T1, reg::T1, reg::T2));
+                    a.word(rv::ori(reg::T1, reg::T1, (BASE_GPR * 2) as i32 + i32::from(high as u8)));
+                    a.li(reg::T2, INSTRN_BUF);
+                    a.word(rv::sw(reg::T1, reg::T2, 0));
+                    Ok(())
+                })?;
+            }
+            MirOp::Wrcfg { input, cfg } => {
+                out.push(backend::write_word(u32::from(input), cfg).map_err(|_| ttStatus::TT_ERROR_STALLWAIT)?);
+            }
+            MirOp::Stallwait { block, cond } => {
+                out.push(backend::stallwait(block, cond).map_err(|_| ttStatus::TT_ERROR_STALLWAIT)?);
+            }
+            MirOp::WaitUnpacker { unit } => {
+                out.push(wait_for_unpacker0(Before::EVERYTHING).map_err(|_| ttStatus::TT_ERROR_STALLWAIT)?);
+                if unit == 1 {
+                    out.push(tt_isa::arch::blackhole::backend::wait_for_unpacker1(Before::EVERYTHING).map_err(|_| ttStatus::TT_ERROR_STALLWAIT)?);
+                }
+            }
+            MirOp::WaitPacker => {
+                out.push(wait_for_packer(Before::EVERYTHING).map_err(|_| ttStatus::TT_ERROR_STALLWAIT)?);
+            }
+            MirOp::Nop => out.push(backend::nop()),
             MirOp::SetUnpackBase {
                 cb,
                 unit,
@@ -1320,7 +1354,7 @@ fn encode_unpack(
 
 /// The Tensix GPR the cb base is staged through before its `WRCFG`. GPR *n*
 /// is 16-bit halves `2n` and `2n + 1` (`SETDMAREG_Immediate.md`).
-const BASE_GPR: u32 = 24;
+pub(crate) const BASE_GPR: u32 = 24;
 /// `SETDMAREG`'s opcode, fixed bits and field positions (`SETDMAREG_Immediate`):
 /// `(0x45 << 24) | (NewValue << 8) | ResultHalfReg`.
 const SETDMAREG: u32 = 0x4500_0000;
@@ -2762,6 +2796,40 @@ fn encode_pack(
                     )
                 })?;
             }
+            MirOp::SetDmaReg { value, high } => {
+                out.asm(|a| {
+                    if high {
+                        a.word(rv::srli(reg::T1, value, 16));
+                        a.word(rv::slli(reg::T1, reg::T1, 8));
+                    } else {
+                        a.word(rv::slli(reg::T1, value, 16));
+                        a.word(rv::srli(reg::T1, reg::T1, 16));
+                        a.word(rv::slli(reg::T1, reg::T1, 8));
+                    }
+                    a.li(reg::T2, SETDMAREG);
+                    a.word(rv::or(reg::T1, reg::T1, reg::T2));
+                    a.word(rv::ori(reg::T1, reg::T1, (BASE_GPR * 2) as i32 + i32::from(high as u8)));
+                    a.li(reg::T2, INSTRN_BUF);
+                    a.word(rv::sw(reg::T1, reg::T2, 0));
+                    Ok(())
+                })?;
+            }
+            MirOp::Wrcfg { input, cfg } => {
+                out.push(backend::write_word(u32::from(input), cfg).map_err(|_| ttStatus::TT_ERROR_STALLWAIT)?);
+            }
+            MirOp::Stallwait { block, cond } => {
+                out.push(backend::stallwait(block, cond).map_err(|_| ttStatus::TT_ERROR_STALLWAIT)?);
+            }
+            MirOp::WaitUnpacker { unit } => {
+                out.push(wait_for_unpacker0(Before::EVERYTHING).map_err(|_| ttStatus::TT_ERROR_STALLWAIT)?);
+                if unit == 1 {
+                    out.push(tt_isa::arch::blackhole::backend::wait_for_unpacker1(Before::EVERYTHING).map_err(|_| ttStatus::TT_ERROR_STALLWAIT)?);
+                }
+            }
+            MirOp::WaitPacker => {
+                out.push(wait_for_packer(Before::EVERYTHING).map_err(|_| ttStatus::TT_ERROR_STALLWAIT)?);
+            }
+            MirOp::Nop => out.push(backend::nop()),
             MirOp::SetPackBase { cb, offset, extra } => {
                 // The destination is the cb's write pointer, converted to
                 // 16-byte units minus the header unit the packer adds.
