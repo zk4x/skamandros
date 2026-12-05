@@ -235,7 +235,6 @@ pub(crate) fn passes(machine: &mut MachineKernel) -> Result<(), ttStatus> {
     // it from the body, and a body that publishes inside a loop carries a page
     // per trip); then refuse a launch that still cannot finish.
     crate::pacing::check(machine)?;
-    crate::lower::expand_cb_bases(machine)?;
     machine.verify()
 }
 

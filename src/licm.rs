@@ -48,8 +48,6 @@ enum State {
     SrcAFormat,
     PackCfg,
     PackOffset,
-    PackBase,
-    UnpackBase(u8),
     UnpackDst,
 }
 
@@ -70,13 +68,6 @@ fn write_state(op: &MirOp) -> Option<State> {
         MirOp::SetPackConfig { .. } => Some(State::PackCfg),
         MirOp::SetPackOffset { .. } => Some(State::PackOffset),
         MirOp::Setdst { .. } => Some(State::UnpackDst),
-        // A run-time page index is a scalar register read. The op is only
-        // invariant when the index is a constant page, so the `extra` form is
-        // not on the list.
-        MirOp::SetUnpackBase {
-            unit, extra: None, ..
-        } => Some(State::UnpackBase(unit)),
-        MirOp::SetPackBase { extra: None, .. } => Some(State::PackBase),
         _ => None,
     }
 }

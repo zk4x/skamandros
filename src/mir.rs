@@ -423,7 +423,7 @@ pub enum MirOp {
         /// adds per destination face.
         ch1_z_stride: u32,
     },
-    /// `UNPACR`: the page [`MirOp::SetUnpackBase`] names into `unit`'s
+    /// `UNPACR`: the page [`MirOp::QuasarUnpackBase`] names into `unit`'s
     /// configured destination.
     Unpacr { unit: u8, count: u32, flip: bool },
     /// `UNPACR_NOP` with `SET_DVALID` and `UNP_ZEROSRC`: tt-metal's
@@ -600,11 +600,13 @@ pub enum MirOp {
     WaitSrcValid,
     /// The base `Dst` register an unpack writes to.
     Setdst { reg: Dst },
-    /// The packer's L1 destination: the page [`MirOp::CbReserve`] reserved.
-    SetPackBase {
+    /// The packer's L1 destination on Quasar: the page [`MirOp::CbReserve`]
+    /// reserved, named as a buffer-descriptor tile index rather than the
+    /// Blackhole `SETDMAREG`/`WRCFG` base-address sequence (`lower::push_pack_base`).
+    QuasarPackBase {
         cb: Cb,
         /// The page's byte offset from the cb's write pointer, as on
-        /// [`MirOp::SetUnpackBase`].
+        /// [`MirOp::QuasarUnpackBase`].
         offset: u32,
         /// A run-time page index, already scaled to the interface's units.
         extra: Option<u8>,
@@ -623,7 +625,7 @@ pub enum MirOp {
     /// unpack reads -- tt-metal's `get_tile_l1_byte_address`, `fifo_rd_ptr +
     /// fifo_page_size * tile_index` (`cb_api.h:143-151`), where `tile_index` is
     /// `matmul_tiles`' run-time argument, not a constant.
-    SetUnpackBase {
+    QuasarUnpackBase {
         cb: Cb,
         unit: u8,
         offset: u32,
@@ -1417,8 +1419,8 @@ fn write_op(f: &mut dyn fmt::Write, op: &MirOp) -> fmt::Result {
         MirOp::WaitMatrix => write!(f, "wait_matrix"),
         MirOp::WaitSrcValid => write!(f, "wait_src_valid"),
         MirOp::Setdst { reg } => write!(f, "setdst dst{}", reg.0),
-        MirOp::SetPackBase { cb, offset, extra } => {
-            write!(f, "setpackbase {} +{offset}", cb_name(cb))?;
+        MirOp::QuasarPackBase { cb, offset, extra } => {
+            write!(f, "quasarpackbase {} +{offset}", cb_name(cb))?;
             match extra {
                 Some(reg) => write!(f, " +r{reg}"),
                 None => Ok(()),
@@ -1431,13 +1433,13 @@ fn write_op(f: &mut dyn fmt::Write, op: &MirOp) -> fmt::Result {
         MirOp::PackRows { rows, last } => {
             write!(f, "packrows {rows}{}", if last { " last" } else { "" })
         }
-        MirOp::SetUnpackBase {
+        MirOp::QuasarUnpackBase {
             cb,
             unit,
             offset,
             extra,
         } => {
-            write!(f, "setunpackbase {} u{unit} +{offset}", cb_name(cb))?;
+            write!(f, "quasarunpackbase {} u{unit} +{offset}", cb_name(cb))?;
             match extra {
                 Some(reg) => write!(f, " +r{reg}"),
                 None => Ok(()),

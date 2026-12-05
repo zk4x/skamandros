@@ -1787,7 +1787,7 @@ fn lower_with(k: &Kernel, data_base: u32, target: Target) -> Result<MachineKerne
                         if wide && dtype == crate::ir::DType::Bf16 {
                             widen_tile(&mut m, cb, dtype, per_tile, po, pe, reg)?;
                         } else {
-                            unpack_tile(&mut m, cb, dtype, per_tile, po, pe, reg);
+                            unpack_tile(&mut m, cb, dtype, per_tile, po, pe, reg)?;
                         }
                     }
                     // An expand arrival consumed here: the unpack above ran,
@@ -1991,14 +1991,7 @@ fn lower_with(k: &Kernel, data_base: u32, target: Target) -> Result<MachineKerne
                 let (_, _, page_bytes) = unit_of(page, dtype)?;
                 for t in 0..bm * bn {
                     let (po, pe) = tile_page(page_offset, page_extra, t, page_bytes);
-                    m.push(
-                        Core::Pack,
-                        MirOp::SetPackBase {
-                            cb,
-                            offset: po,
-                            extra: pe,
-                        },
-                    );
+                    push_pack_base(&mut m, cb, po, pe)?;
                     m.push(
                         Core::Pack,
                         MirOp::SetPackOffset {
@@ -2070,14 +2063,7 @@ fn lower_with(k: &Kernel, data_base: u32, target: Target) -> Result<MachineKerne
                         mask: PackMask::None,
                     },
                 );
-                m.push(
-                    Core::Pack,
-                    MirOp::SetPackBase {
-                        cb: fill,
-                        offset: 0,
-                        extra: None,
-                    },
-                );
+                push_pack_base(&mut m, fill, 0, None)?;
                 m.push(Core::Pack, MirOp::SetPackOffset { reg, at: 0 });
                 m.push(
                     Core::Pack,
@@ -2849,15 +2835,7 @@ fn lower_with(k: &Kernel, data_base: u32, target: Target) -> Result<MachineKerne
                                 ch1_z_stride: face_bytes,
                             },
                         );
-                        m.push(
-                            Core::Unpack,
-                            MirOp::SetUnpackBase {
-                                cb,
-                                unit: 0,
-                                offset: page + src_face * face_bytes,
-                                extra: page_extra,
-                            },
-                        );
+                        push_unpack_base(&mut m, cb, 0, page + src_face * face_bytes, page_extra)?;
                         m.push(
                             Core::Unpack,
                             MirOp::Unpacr {
@@ -2912,15 +2890,7 @@ fn lower_with(k: &Kernel, data_base: u32, target: Target) -> Result<MachineKerne
                                 ch1_z_stride: face_bytes,
                             },
                         );
-                        m.push(
-                            Core::Unpack,
-                            MirOp::SetUnpackBase {
-                                cb,
-                                unit: 0,
-                                offset: page + src_face * face_bytes,
-                                extra: page_extra,
-                            },
-                        );
+                        push_unpack_base(&mut m, cb, 0, page + src_face * face_bytes, page_extra)?;
                         m.push(
                             Core::Unpack,
                             MirOp::Unpacr {
@@ -3588,15 +3558,7 @@ fn lower_with(k: &Kernel, data_base: u32, target: Target) -> Result<MachineKerne
                                     z1: Some(0),
                                 },
                             );
-                            m.push(
-                                Core::Unpack,
-                                MirOp::SetUnpackBase {
-                                    cb: cb_x,
-                                    unit: 0,
-                                    offset: page_x,
-                                    extra: extra_x,
-                                },
-                            );
+                            push_unpack_base(&mut m, cb_x, 0, page_x, extra_x)?;
                             m.push(
                                 Core::Unpack,
                                 MirOp::Unpacr {
@@ -3620,15 +3582,7 @@ fn lower_with(k: &Kernel, data_base: u32, target: Target) -> Result<MachineKerne
                                     z1: Some(0),
                                 },
                             );
-                            m.push(
-                                Core::Unpack,
-                                MirOp::SetUnpackBase {
-                                    cb: cb_b,
-                                    unit: 1,
-                                    offset: page_b,
-                                    extra: extra_b,
-                                },
-                            );
+                            push_unpack_base(&mut m, cb_b, 1, page_b, extra_b)?;
                             m.push(
                                 Core::Unpack,
                                 MirOp::Unpacr {
@@ -3932,15 +3886,7 @@ fn lower_with(k: &Kernel, data_base: u32, target: Target) -> Result<MachineKerne
                                 ch1_z_stride: 0,
                             },
                         );
-                        m.push(
-                            Core::Unpack,
-                            MirOp::SetUnpackBase {
-                                cb: cb_x,
-                                unit: 0,
-                                offset: page_x,
-                                extra: extra_x,
-                            },
-                        );
+                        push_unpack_base(&mut m, cb_x, 0, page_x, extra_x)?;
                         m.push(
                             Core::Unpack,
                             MirOp::Unpacr {
@@ -3972,15 +3918,7 @@ fn lower_with(k: &Kernel, data_base: u32, target: Target) -> Result<MachineKerne
                                 ch1_z_stride: 0,
                             },
                         );
-                        m.push(
-                            Core::Unpack,
-                            MirOp::SetUnpackBase {
-                                cb: cb_b,
-                                unit: 1,
-                                offset: page_b,
-                                extra: extra_b,
-                            },
-                        );
+                        push_unpack_base(&mut m, cb_b, 1, page_b, extra_b)?;
                         m.push(
                             Core::Unpack,
                             MirOp::Unpacr {
@@ -4551,15 +4489,7 @@ fn quasar_matmul(
                 ch1_z_stride: 0,
             },
         );
-        m.push(
-            Core::Unpack,
-            MirOp::SetUnpackBase {
-                cb,
-                unit,
-                offset: 0,
-                extra: None,
-            },
-        );
+        push_unpack_base(m, cb, unit, 0, None)?;
         m.push(
             Core::Unpack,
             MirOp::Unpacr {
@@ -4750,47 +4680,14 @@ fn fpu_page(
 /// pack's index in the unpack role is how a `store ... [i]` once read a stale
 /// zero (and looked correct only because the write pointer had advanced by the
 /// same page).
-#[allow(clippy::too_many_arguments)]
-
-/// Expand the `SetUnpackBase`/`SetPackBase` pseudo-ops into the real ISA
-/// sequence they stand for on Blackhole: drain the unit, build the cb page
-/// address in `T0`, stage it with `SETDMAREG`, write it with `WRCFG`, and (for
-/// the unpacker) stall until the config write lands before the `UNPACR` that
-/// reads it. Quasar expresses the same page as a buffer-descriptor tile index
-/// through its own ops, so it keeps the pseudo-ops and its encoder.
-pub fn expand_cb_bases(m: &mut MachineKernel) -> Result<(), ttStatus> {
-    if m.target != crate::mir::Target::Blackhole {
-        return Ok(());
-    }
-    use crate::mir::{Core, MirOp};
-    use tt_isa::arch::blackhole::backend::{block, cond};
-    use tt_isa::cfg::blackhole::thcon;
-    let mut out: Vec<(Core, MirOp)> = Vec::with_capacity(m.ops.len() + 64);
-    for (core, op) in m.ops.iter().copied() {
-        match op {
-            MirOp::SetUnpackBase { cb, unit, offset, extra } => {
-                let cfg = match unit {
-                    0 => thcon::THCON_SEC0_REG3_Base_address.addr32(),
-                    1 => thcon::THCON_SEC1_REG3_Base_address.addr32(),
-                    _ => return Err(ttStatus::TT_ERROR_UNPACR),
-                };
-                emit_cb_base(&mut out, core, cb, crate::riscv::cb::RD_PTR, cfg, offset, extra, Some(unit))?;
-                out.push((core, MirOp::Stallwait { block: block::UNPACKER | block::CONFIG, cond: cond::CONFIG_BUSY }));
-            }
-            MirOp::SetPackBase { cb, offset, extra } => {
-                let cfg = thcon::THCON_SEC0_REG1_L1_Dest_addr.addr32();
-                emit_cb_base(&mut out, core, cb, crate::riscv::cb::WR_PTR, cfg, offset, extra, None)?;
-            }
-            other => out.push((core, other)),
-        }
-    }
-    m.ops = out;
-    Ok(())
-}
-
+/// Write a cb page into a `Config` word with the real Blackhole instruction
+/// sequence: drain the unit, build the address in `T0`, stage it with
+/// `SETDMAREG`, write it with `WRCFG`, and (for the unpacker) stall until the
+/// config write lands before the `UNPACR` that reads it. Quasar names the same
+/// page as a buffer-descriptor tile index through its own ops.
 #[allow(clippy::too_many_arguments)]
 fn emit_cb_base(
-    out: &mut Vec<(Core, MirOp)>,
+    m: &mut MachineKernel,
     core: Core,
     cb: Cb,
     field: i32,
@@ -4799,35 +4696,204 @@ fn emit_cb_base(
     extra: Option<u8>,
     unpack_unit: Option<u8>,
 ) -> Result<(), ttStatus> {
-    use crate::mir::{Core, IOp, MirOp};
-    use crate::riscv::reg;
+    use tt_isa::arch::blackhole::backend::{block, cond};
     if offset % 16 != 0 {
         return Err(ttStatus::TT_ERROR_BUFFER_OFFSET_OVERFLOW);
     }
     let units = offset / 16;
-    let at = u32::from(cb.0) as i32 * crate::riscv::cb::STRIDE as i32 + field;
+    let at = i32::from(cb.0) * crate::riscv::cb::STRIDE as i32 + field;
     match unpack_unit {
-        Some(unit) => out.push((core, MirOp::WaitUnpacker { unit })),
-        None => out.push((core, MirOp::WaitPacker)),
+        Some(unit) => m.push(core, MirOp::WaitUnpacker { unit }),
+        None => m.push(core, MirOp::WaitPacker),
     }
-    out.push((core, MirOp::Lw { reg: reg::T0, base: reg::A6, at }));
-    out.push((core, MirOp::Li { reg: reg::T1, value: 4 }));
-    out.push((core, MirOp::IArith { op: IOp::Srl, d: reg::T0, a: reg::T0, b: reg::T1 }));
-    out.push((core, MirOp::Li { reg: reg::T1, value: 1 }));
-    out.push((core, MirOp::IArith { op: IOp::Sub, d: reg::T0, a: reg::T0, b: reg::T1 }));
-    if units != 0 {
-        out.push((core, MirOp::Li { reg: reg::T1, value: units }));
-        out.push((core, MirOp::IArith { op: IOp::Add, d: reg::T0, a: reg::T0, b: reg::T1 }));
-    }
+    // A run-time page index names a register the caller may also have named as
+    // the address accumulator, so copy it to `T1` first. The address build
+    // below uses only `T0` (accumulator) and `T2` (immediates).
     if let Some(extra) = extra {
-        out.push((core, MirOp::IArith { op: IOp::Add, d: reg::T0, a: reg::T0, b: extra }));
+        if extra != reg::T1 {
+            m.push(
+                core,
+                MirOp::IArith {
+                    op: IOp::Or,
+                    d: reg::T1,
+                    a: extra,
+                    b: reg::ZERO,
+                },
+            );
+        }
     }
-    out.push((core, MirOp::SetDmaReg { value: reg::T0, high: false }));
-    out.push((core, MirOp::SetDmaReg { value: reg::T0, high: true }));
-    out.push((core, MirOp::Stallwait { block: tt_isa::arch::blackhole::backend::block::CONFIG, cond: tt_isa::arch::blackhole::backend::cond::SCALAR_OUTSTANDING }));
-    out.push((core, MirOp::Wrcfg { input: crate::encode::BASE_GPR as u8, cfg }));
-    out.push((core, MirOp::Nop));
+    m.push(
+        core,
+        MirOp::Lw {
+            reg: reg::T0,
+            base: reg::A6,
+            at,
+        },
+    );
+    m.push(
+        core,
+        MirOp::Li {
+            reg: reg::T2,
+            value: 4,
+        },
+    );
+    m.push(
+        core,
+        MirOp::IArith {
+            op: IOp::Srl,
+            d: reg::T0,
+            a: reg::T0,
+            b: reg::T2,
+        },
+    );
+    m.push(
+        core,
+        MirOp::Li {
+            reg: reg::T2,
+            value: 1,
+        },
+    );
+    m.push(
+        core,
+        MirOp::IArith {
+            op: IOp::Sub,
+            d: reg::T0,
+            a: reg::T0,
+            b: reg::T2,
+        },
+    );
+    if units != 0 {
+        m.push(
+            core,
+            MirOp::Li {
+                reg: reg::T2,
+                value: units,
+            },
+        );
+        m.push(
+            core,
+            MirOp::IArith {
+                op: IOp::Add,
+                d: reg::T0,
+                a: reg::T0,
+                b: reg::T2,
+            },
+        );
+    }
+    if extra.is_some() {
+        m.push(
+            core,
+            MirOp::IArith {
+                op: IOp::Add,
+                d: reg::T0,
+                a: reg::T0,
+                b: reg::T1,
+            },
+        );
+    }
+    m.push(
+        core,
+        MirOp::SetDmaReg {
+            value: reg::T0,
+            high: false,
+        },
+    );
+    m.push(
+        core,
+        MirOp::SetDmaReg {
+            value: reg::T0,
+            high: true,
+        },
+    );
+    m.push(
+        core,
+        MirOp::Stallwait {
+            block: block::CONFIG,
+            cond: cond::SCALAR_OUTSTANDING,
+        },
+    );
+    m.push(
+        core,
+        MirOp::Wrcfg {
+            input: crate::encode::BASE_GPR as u8,
+            cfg,
+        },
+    );
+    m.push(core, MirOp::Nop);
+    if unpack_unit.is_some() {
+        m.push(
+            core,
+            MirOp::Stallwait {
+                block: block::UNPACKER | block::CONFIG,
+                cond: cond::CONFIG_BUSY,
+            },
+        );
+    }
     Ok(())
+}
+
+/// Point the unpacker at a cb page: the Blackhole instruction sequence, or
+/// Quasar's buffer-descriptor form.
+pub(crate) fn push_unpack_base(
+    m: &mut MachineKernel,
+    cb: Cb,
+    unit: u8,
+    offset: u32,
+    extra: Option<u8>,
+) -> Result<(), ttStatus> {
+    use tt_isa::cfg::blackhole::thcon;
+    if m.target == Target::Quasar {
+        m.push(
+            Core::Unpack,
+            MirOp::QuasarUnpackBase {
+                cb,
+                unit,
+                offset,
+                extra,
+            },
+        );
+        return Ok(());
+    }
+    let cfg = match unit {
+        0 => thcon::THCON_SEC0_REG3_Base_address.addr32(),
+        1 => thcon::THCON_SEC1_REG3_Base_address.addr32(),
+        _ => return Err(ttStatus::TT_ERROR_UNPACR),
+    };
+    emit_cb_base(
+        m,
+        Core::Unpack,
+        cb,
+        crate::riscv::cb::RD_PTR,
+        cfg,
+        offset,
+        extra,
+        Some(unit),
+    )
+}
+
+/// Point the packer at a cb page: the Blackhole instruction sequence, or
+/// Quasar's buffer-descriptor form.
+pub(crate) fn push_pack_base(
+    m: &mut MachineKernel,
+    cb: Cb,
+    offset: u32,
+    extra: Option<u8>,
+) -> Result<(), ttStatus> {
+    use tt_isa::cfg::blackhole::thcon;
+    if m.target == Target::Quasar {
+        m.push(Core::Pack, MirOp::QuasarPackBase { cb, offset, extra });
+        return Ok(());
+    }
+    emit_cb_base(
+        m,
+        Core::Pack,
+        cb,
+        crate::riscv::cb::WR_PTR,
+        thcon::THCON_SEC0_REG1_L1_Dest_addr.addr32(),
+        offset,
+        extra,
+        None,
+    )
 }
 
 fn page_offset(
@@ -4896,9 +4962,8 @@ fn page_offset(
     };
     match k.const_i32(offset) {
         Some(n) if n >= 0 => {
-            // A constant page index is a byte offset, which is what
-            // [`MirOp::SetUnpackBase`] carries: the encoder scales it to the
-            // interface's units.
+            // A constant page index is a byte offset: `push_unpack_base` /
+            // `push_pack_base` scale it to the interface's units.
             let n = u32::try_from(n)
                 .ok()
                 .ok_or(ttStatus::TT_ERROR_PARAM_OFFSET_OVERFLOW)?;
@@ -5037,7 +5102,13 @@ fn cancel_fifo_pointer(
             b: base,
         },
     );
-    m.push(core, MirOp::Li { reg: base, value: 4 });
+    m.push(
+        core,
+        MirOp::Li {
+            reg: base,
+            value: 4,
+        },
+    );
     m.push(
         core,
         MirOp::IArith {
@@ -5329,15 +5400,7 @@ fn fpu_broadcast(
                     ch1_z_stride: 0,
                 },
             );
-            m.push(
-                Core::Unpack,
-                MirOp::SetUnpackBase {
-                    cb: cb_a,
-                    unit: 0,
-                    offset: page_a,
-                    extra: extra_a,
-                },
-            );
+            push_unpack_base(m, cb_a, 0, page_a, extra_a)?;
             m.push(
                 Core::Unpack,
                 MirOp::Unpacr {
@@ -5408,15 +5471,7 @@ fn fpu_broadcast(
                         ch1_z_stride: 0,
                     },
                 );
-                m.push(
-                    Core::Unpack,
-                    MirOp::SetUnpackBase {
-                        cb: cb_b,
-                        unit: 1,
-                        offset: page_b,
-                        extra: extra_b,
-                    },
-                );
+                push_unpack_base(m, cb_b, 1, page_b, extra_b)?;
                 m.push(
                     Core::Unpack,
                     MirOp::Unpacr {
@@ -5618,15 +5673,7 @@ fn fpu_broadcast(
                     ch1_z_stride: 0,
                 },
             );
-            m.push(
-                Core::Unpack,
-                MirOp::SetUnpackBase {
-                    cb: cb_a,
-                    unit: 0,
-                    offset: page_a,
-                    extra: extra_a,
-                },
-            );
+            push_unpack_base(m, cb_a, 0, page_a, extra_a)?;
             m.push(
                 Core::Unpack,
                 MirOp::Unpacr {
@@ -5670,15 +5717,7 @@ fn fpu_broadcast(
                     ch1_z_stride: 0,
                 },
             );
-            m.push(
-                Core::Unpack,
-                MirOp::SetUnpackBase {
-                    cb: cb_b,
-                    unit: 1,
-                    offset: page_b,
-                    extra: extra_b,
-                },
-            );
+            push_unpack_base(m, cb_b, 1, page_b, extra_b)?;
             m.push(
                 Core::Unpack,
                 MirOp::Unpacr {
@@ -5799,14 +5838,7 @@ fn stage(
     let id = owner(k, value);
     let dtype = types.of(id).dtype;
     m.push(Core::Pack, MirOp::CbReserve { cb, n: 1 });
-    m.push(
-        Core::Pack,
-        MirOp::SetPackBase {
-            cb,
-            offset: 0,
-            extra: None,
-        },
-    );
+    push_pack_base(m, cb, 0, None)?;
     m.push(
         Core::Pack,
         MirOp::SetPackConfig {
@@ -5931,7 +5963,7 @@ fn lower_scalar_page(
     // so every later use reads it without another hand-off.
     let reg = dst_reg(alloc, value)?;
     m.push(Core::Unpack, MirOp::CbWait { cb, n: 1 });
-    unpack_tile(m, cb, info.dtype, TILE_DATUMS, 0, None, reg);
+    unpack_tile(m, cb, info.dtype, TILE_DATUMS, 0, None, reg)?;
     Ok(())
 }
 
@@ -6014,7 +6046,7 @@ fn stage_computed_scalar(
     m.push(Core::Unpack, MirOp::CbPush { cb, n: 1 });
     m.push(Core::Unpack, MirOp::CbWait { cb, n: 1 });
     let home = dst_reg(alloc, owner(k, value))?;
-    unpack_tile(m, cb, info.dtype, TILE_DATUMS, 0, None, home);
+    unpack_tile(m, cb, info.dtype, TILE_DATUMS, 0, None, home)?;
     m.push(Core::Unpack, MirOp::CbPop { cb, n: 1 });
     Ok(())
 }
@@ -12799,15 +12831,7 @@ fn matmul_tile(
                     ch1_z_stride: 0,
                 },
             );
-            m.push(
-                Core::Unpack,
-                MirOp::SetUnpackBase {
-                    cb: cb_a,
-                    unit: 1,
-                    offset: page_a,
-                    extra: extra_a,
-                },
-            );
+            push_unpack_base(m, cb_a, 1, page_a, extra_a)?;
             m.push(
                 Core::Unpack,
                 MirOp::Unpacr {
@@ -12844,15 +12868,7 @@ fn matmul_tile(
                     ch1_z_stride: 0,
                 },
             );
-            m.push(
-                Core::Unpack,
-                MirOp::SetUnpackBase {
-                    cb: cb_b,
-                    unit: 0,
-                    offset: page_b,
-                    extra: extra_b,
-                },
-            );
+            push_unpack_base(m, cb_b, 0, page_b, extra_b)?;
             m.push(
                 Core::Unpack,
                 MirOp::Unpacr {
@@ -12887,15 +12903,7 @@ fn matmul_tile(
                     z1: None,
                 },
             );
-            m.push(
-                Core::Unpack,
-                MirOp::SetUnpackBase {
-                    cb: cb_b,
-                    unit: 0,
-                    offset: page_b,
-                    extra: extra_b,
-                },
-            );
+            push_unpack_base(m, cb_b, 0, page_b, extra_b)?;
             m.push(
                 Core::Unpack,
                 MirOp::Unpacr {
@@ -12990,7 +12998,7 @@ fn unpack_tile(
     page_offset: u32,
     page_extra: Option<u8>,
     reg: Dst,
-) {
+) -> Result<(), ttStatus> {
     m.push(Core::Unpack, MirOp::Setdst { reg });
     m.push(
         Core::Unpack,
@@ -13020,15 +13028,7 @@ fn unpack_tile(
             ch1_z_stride: 0,
         },
     );
-    m.push(
-        Core::Unpack,
-        MirOp::SetUnpackBase {
-            cb,
-            unit: 0,
-            offset: page_offset,
-            extra: page_extra,
-        },
-    );
+    push_unpack_base(m, cb, 0, page_offset, page_extra)?;
     m.push(
         Core::Unpack,
         MirOp::Unpacr {
@@ -13037,6 +13037,7 @@ fn unpack_tile(
             flip: false,
         },
     );
+    Ok(())
 }
 
 /// A bf16 tile into a 32-bit `Dst`: the page enters `SrcA` as bf16 and
@@ -13073,15 +13074,7 @@ fn widen_tile(
             ch1_z_stride: 0,
         },
     );
-    m.push(
-        Core::Unpack,
-        MirOp::SetUnpackBase {
-            cb,
-            unit: 0,
-            offset: page_offset,
-            extra: page_extra,
-        },
-    );
+    push_unpack_base(m, cb, 0, page_offset, page_extra)?;
     m.push(
         Core::Unpack,
         MirOp::Unpacr {

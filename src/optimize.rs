@@ -1330,8 +1330,8 @@ pub fn verify(m: &MachineKernel) -> Result<(), ttStatus> {
                         return Err(ttStatus::TT_ERROR_REPEAT_BODY);
                     }
                 }
-                MirOp::SetUnpackBase { cb, .. }
-                | MirOp::SetPackBase { cb, .. }
+                MirOp::QuasarUnpackBase { cb, .. }
+                | MirOp::QuasarPackBase { cb, .. }
                 | MirOp::CbWait { cb, .. }
                 | MirOp::CbPop { cb, .. }
                 | MirOp::CbReserve { cb, .. }

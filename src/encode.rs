@@ -891,13 +891,6 @@ struct UnpackState {
     x1: [u32; 2],
     /// Per unpacker: the `Config` bank in effect.
     cfg: [Option<UnpackCfg>; 2],
-    /// Per unpacker: the page the base-address word holds, as `(cb, offset,
-    /// extra)`. `UNPACR` reads the word; it does not move it, so a second read
-    /// of the same page needs no new write -- tt-metal's `llk_unpack_AB_matmul`
-    /// configures both operand addresses once and then issues its `TTI_UNPACR`s
-    /// (`llk_unpack_AB_matmul.h:374-379`). A hand-off moves a pointer, so every
-    /// `cb_wait`/`cb_pop` forgets it.
-    base: [Option<(Cb, u32, Option<u8>)>; 2],
     /// The `SRCA_SET_SetOvrdWithAddr` word as last written. It is its own
     /// runtime state, not part of an unpacker's config bank: a `Dst` unpack
     /// clears it, so a `Src` unpack that reuses a cached config still has to
@@ -949,7 +942,6 @@ fn encode_unpack(
         if matches!(*op, MirOp::Loop { .. } | MirOp::LoopReg { .. }) {
             state.cfg = [None, None];
             state.override_set = None;
-            state.base = [None, None];
         }
         if encode_int(op, out, &mut loops, &COMPUTE_PAIRS, core_info)? {
             continue;
@@ -966,7 +958,6 @@ fn encode_unpack(
                 // `is_uncompressed=0`.
                 state.cfg = [None, None];
                 state.override_set = None;
-                state.base = [None, None];
                 close_loop(out, &mut loops)?;
             }
             MirOp::Setdst { reg } => state.dst_row = u32::from(reg) * Dst::ROWS,
@@ -1128,80 +1119,46 @@ fn encode_unpack(
                     }
                     a.li(reg::T2, SETDMAREG);
                     a.word(rv::or(reg::T1, reg::T1, reg::T2));
-                    a.word(rv::ori(reg::T1, reg::T1, (BASE_GPR * 2) as i32 + i32::from(high as u8)));
+                    a.word(rv::ori(
+                        reg::T1,
+                        reg::T1,
+                        (BASE_GPR * 2) as i32 + i32::from(high as u8),
+                    ));
                     a.li(reg::T2, INSTRN_BUF);
                     a.word(rv::sw(reg::T1, reg::T2, 0));
                     Ok(())
                 })?;
             }
             MirOp::Wrcfg { input, cfg } => {
-                out.push(backend::write_word(u32::from(input), cfg).map_err(|_| ttStatus::TT_ERROR_STALLWAIT)?);
+                out.push(
+                    backend::write_word(u32::from(input), cfg)
+                        .map_err(|_| ttStatus::TT_ERROR_STALLWAIT)?,
+                );
             }
             MirOp::Stallwait { block, cond } => {
-                out.push(backend::stallwait(block, cond).map_err(|_| ttStatus::TT_ERROR_STALLWAIT)?);
+                out.push(
+                    backend::stallwait(block, cond).map_err(|_| ttStatus::TT_ERROR_STALLWAIT)?,
+                );
             }
             MirOp::WaitUnpacker { unit } => {
-                out.push(wait_for_unpacker0(Before::EVERYTHING).map_err(|_| ttStatus::TT_ERROR_STALLWAIT)?);
+                out.push(
+                    wait_for_unpacker0(Before::EVERYTHING)
+                        .map_err(|_| ttStatus::TT_ERROR_STALLWAIT)?,
+                );
                 if unit == 1 {
-                    out.push(tt_isa::arch::blackhole::backend::wait_for_unpacker1(Before::EVERYTHING).map_err(|_| ttStatus::TT_ERROR_STALLWAIT)?);
+                    out.push(
+                        tt_isa::arch::blackhole::backend::wait_for_unpacker1(Before::EVERYTHING)
+                            .map_err(|_| ttStatus::TT_ERROR_STALLWAIT)?,
+                    );
                 }
             }
             MirOp::WaitPacker => {
-                out.push(wait_for_packer(Before::EVERYTHING).map_err(|_| ttStatus::TT_ERROR_STALLWAIT)?);
+                out.push(
+                    wait_for_packer(Before::EVERYTHING)
+                        .map_err(|_| ttStatus::TT_ERROR_STALLWAIT)?,
+                );
             }
             MirOp::Nop => out.push(backend::nop()),
-            MirOp::SetUnpackBase {
-                cb,
-                unit,
-                offset,
-                extra,
-            } => {
-                // The page is at the cb's read pointer, not a compile-time L1
-                // address: write that pointer into the unpacker's base register
-                // after draining the previous unpack. `offset` is the page's
-                // byte offset past the pointer, tt-metal's
-                // `get_tile_l1_byte_address` (`cb_api.h:143-151`).
-                //
-                // The drain is unconditional; the write is not. `UNPACR` reads
-                // the base word without moving it (the face walk is the address
-                // counters'), so several unpacks of one page share it -- tt-metal
-                // configures the addresses once per `llk_unpack_AB_matmul` and
-                // issues its `TTI_UNPACR`s after (`llk_unpack_AB_matmul.h`).
-                cb_base_wait(out, unit)?;
-                let slot = usize::from(unit);
-                // A register-valued page offset may hold a *different* value
-                // than it did at the previous call even though the op names the
-                // same register, so only a constant offset may be elided.
-                if extra.is_none() && state.base[slot] == Some((cb, offset, extra)) {
-                    continue;
-                }
-                let config = match unit {
-                    0 => thcon::THCON_SEC0_REG3_Base_address.addr32(),
-                    1 => thcon::THCON_SEC1_REG3_Base_address.addr32(),
-                    _ => {
-                        let _ = unit;
-                        let status = ttStatus::TT_ERROR_UNPACR;
-                        eprintln!(
-                            "libskamandros: {status}: SetUnpackBase for cb {} names unpacker {unit}, which is not 0 or 1",
-                            u32::from(cb)
-                        );
-                        return Err(status);
-                    }
-                };
-                cb_base(out, cb, rv::cb::RD_PTR, config, offset, extra)?;
-                // tt-metal stalls the unpacker until the config write has
-                // completed before the unpacks that read it:
-                // `_llk_unpack_configure_addresses_` writes the base words and
-                // `llk_unpack_AB.h:334` follows with
-                // `TTI_STALLWAIT(p_stall::STALL_UNPACK, p_stall::TRISC_CFG)`.
-                // `cb_base` ends at the `WRCFG` and a `NOP`; without this the
-                // next `UNPACR` may read the previous base.
-                out.push(stallwait(
-                    block::UNPACKER | block::CONFIG,
-                    cond::CONFIG_BUSY,
-                )?);
-                state.base[slot] = Some((cb, offset, extra));
-            }
             MirOp::Unpacr { unit, count, flip } => {
                 if count == 0 {
                     let status = ttStatus::TT_ERROR_UNPACK_ZERO_DATUMS;
@@ -1240,13 +1197,11 @@ fn encode_unpack(
             MirOp::CbWait { cb, n } => {
                 // A hand-off can move a cb's pointer; the base words no longer
                 // name the pages they were computed from.
-                state.base = [None, None];
                 out.asm(|a| {
                     rv::cb::wait_front(a, reg::A6, u32::from(cb), n, [reg::T0, reg::T1, reg::T2])
                 })?;
             }
             MirOp::CbPop { cb, n } => {
-                state.base = [None, None];
                 // The page is only free once both unpackers have read it.
                 out.push(
                     wait_for_unpacker0(Before::EVERYTHING)
@@ -1279,13 +1234,11 @@ fn encode_unpack(
                 // name the pages they were computed from. The unpacker is the
                 // producer here: it evaluates a computed scalar itself and
                 // publishes one page per trip (`stage_computed_scalar`).
-                state.base = [None, None];
                 out.asm(|a| {
                     rv::cb::reserve_back(a, reg::A6, u32::from(cb), n, [reg::T0, reg::T1, reg::T2])
                 })?;
             }
             MirOp::CbPush { cb, n } => {
-                state.base = [None, None];
                 // The count this push publishes says the page is *readable*.
                 // `PACR` only enqueues it: the packer retires it later, so the
                 // push has to wait for the pipeline to drain first, exactly as
@@ -1362,163 +1315,6 @@ const SETDMAREG: u32 = 0x4500_0000;
 /// T0/T1/T2 all push their own thread through this address
 /// (`PushTensixInstruction.md`); a `.ttinsn` is the same store.
 const INSTRN_BUF: u32 = Blackhole::INSTRN_BUF_BASE as u32;
-
-/// Drain an unpacker before its next base write or read: every earlier
-/// `UNPACR` of this thread must have left the pipeline.
-fn cb_base_wait(out: &mut Stream, unit: u8) -> Result<(), ttStatus> {
-    if unit > 1 {
-        let _ = unit;
-        let status = ttStatus::TT_ERROR_UNPACR;
-        eprintln!(
-            "libskamandros: {status}: the unpacker base write names unpacker {unit}, which is not 0 or 1"
-        );
-        return Err(status);
-    }
-    out.push(wait_for_unpacker0(Before::EVERYTHING).map_err(|_| ttStatus::TT_ERROR_STALLWAIT)?);
-    if unit == 1 {
-        out.push(
-            tt_isa::arch::blackhole::backend::wait_for_unpacker1(Before::EVERYTHING)
-                .map_err(|_| ttStatus::TT_ERROR_STALLWAIT)?,
-        );
-    }
-    Ok(())
-}
-
-/// The packer's output base: the cb's write pointer plus the page's byte
-/// offset, same 16-byte conversion as the unpacker's read side.
-fn cb_base_pack(out: &mut Stream, cb: Cb, offset: u32, extra: Option<u8>) -> Result<(), ttStatus> {
-    out.push(wait_for_packer(Before::EVERYTHING).map_err(|_| ttStatus::TT_ERROR_STALLWAIT)?);
-    cb_base(
-        out,
-        cb,
-        rv::cb::WR_PTR,
-        thcon::THCON_SEC0_REG1_L1_Dest_addr.addr32(),
-        offset,
-        extra,
-    )
-}
-
-/// Write the cb page into a `Config` word from a Tensix GPR, never from a
-/// RISC-V `sw` into `Config`.
-///
-/// A plain `sw` to `Config` is processed by the LSU, not the Tensix instruction
-/// FIFO, so it overtakes the `UNPACR`/`PACR` already reading the same word.
-/// tt-metal's own unpacker writes the base that way
-/// (`_llk_unpack_configure_addresses_`) and holds the unpacker with
-/// `TTI_STALLWAIT(STALL_UNPACK, TRISC_CFG)` (C10, "the RISC-V core's `Config`
-/// write has not been processed"); on this card that store still overtakes the
-/// `UNPACR` and the page lags by one, so the write is a pushed instruction
-/// instead: `SETDMAREG` stages the dynamic value, then `WRCFG` copies it, in
-/// FIFO order with the backend. This is tt-metal's `program_packer_destination`
-/// (`SETDMAREG` x 2, `STALLWAIT(STALL_CFG, THCON)`, `WRCFG`, `DMANOP`).
-///
-/// The caller's `wait_for_unpacker0`/`wait_for_packer` now reaches the write:
-/// because the write is a pushed instruction, `STALLWAIT`'s CONFIG block holds
-/// it until the previous unit has drained.
-fn cb_base(
-    out: &mut Stream,
-    cb: Cb,
-    field: i32,
-    config: u16,
-    offset: u32,
-    extra: Option<u8>,
-) -> Result<(), ttStatus> {
-    // The config word is in 16-byte units, and so is the page offset the caller
-    // named: tt-metal's `get_tile_l1_byte_address` adds `fifo_page_size *
-    // tile_index` to `fifo_rd_ptr` before the whole address is shifted into the
-    // interface's units.
-    if offset % 16 != 0 {
-        let status = ttStatus::TT_ERROR_BUFFER_OFFSET_OVERFLOW;
-        eprintln!(
-            "libskamandros: {status}: cb {} page offset {offset} is not a multiple of 16 bytes",
-            u32::from(cb)
-        );
-        return Err(status);
-    }
-    let offset = (offset / 16) as i32;
-    if std::env::var_os("SKAM_CB_BASE").is_some() {
-        // `SKAM_CB_BASE=1` prints every cb base write: the cb, the fifo pointer
-        // word, the constant offset, the register-valued page and the words
-        // emitted. It is how a page that names the wrong address is read from
-        // the encoding instead of guessed at on the card (`NOTES` (28b)).
-        eprintln!(
-            "SKAM_CB_BASE cb {} field {field} offset {offset} extra {:?}",
-            u32::from(cb),
-            extra
-        );
-    }
-    let mark = out.elems.len();
-    out.asm(|a| {
-        // The address is built in `T0`, and a caller may have named `T0` as the
-        // page register itself (the lowering's per-tile offsets use `T0`/`T6`).
-        // Stage the index first, or `add T0, T0, T0` would double the base
-        // instead of adding the page.
-        let extra = extra.map(|index| {
-            a.word(rv::addi(reg::T1, index, 0));
-            reg::T1
-        });
-        a.word(rv::lw(
-            reg::T0,
-            reg::A6,
-            (u32::from(cb) * rv::cb::STRIDE) as i32 + field,
-        ));
-        a.word(rv::srli(reg::T0, reg::T0, 4));
-        a.word(rv::addi(reg::T0, reg::T0, -1));
-        if offset != 0 {
-            // `ADDI`'s immediate is twelve *signed* bits, so a page further than
-            // 32 KiB into its cb does not fit: `(32 KiB / 16)` is 2048, one
-            // past the largest positive immediate, and the encoder's mask would
-            // wrap it to -2048. A 24-page f32 cb names page 8 at exactly
-            // 2048, which put the unpacker a whole 64 KiB below the page it
-            // meant (into the operand cb's data).
-            if (-2048..=2047).contains(&offset) {
-                a.word(rv::addi(reg::T0, reg::T0, offset));
-            } else {
-                a.li(reg::T2, offset as u32);
-                a.word(rv::add(reg::T0, reg::T0, reg::T2));
-            }
-        }
-        // A run-time page index (tt-metal's `matmul_tiles` argument) has already
-        // been scaled to the word's 16-byte units by the lowering.
-        if let Some(index) = extra {
-            a.word(rv::add(reg::T0, reg::T0, index));
-        }
-        // `SETDMAREG` with a run-time immediate: the word is built here and
-        // pushed through the instruction FIFO, exactly as tt-metal's
-        // `TT_SETDMAREG` macro does (`instrn_buffer[0] = ...`).
-        a.word(rv::slli(reg::T1, reg::T0, 16));
-        a.word(rv::srli(reg::T1, reg::T1, 16));
-        a.word(rv::slli(reg::T1, reg::T1, 8));
-        a.li(reg::T2, SETDMAREG);
-        a.word(rv::or(reg::T1, reg::T1, reg::T2));
-        a.word(rv::ori(reg::T1, reg::T1, (BASE_GPR * 2) as i32));
-        a.li(reg::T2, INSTRN_BUF);
-        a.word(rv::sw(reg::T1, reg::T2, 0));
-        a.word(rv::srli(reg::T1, reg::T0, 16));
-        a.word(rv::slli(reg::T1, reg::T1, 8));
-        a.li(reg::T2, SETDMAREG);
-        a.word(rv::or(reg::T1, reg::T1, reg::T2));
-        a.word(rv::ori(reg::T1, reg::T1, (BASE_GPR * 2 + 1) as i32));
-        a.li(reg::T2, INSTRN_BUF);
-        a.word(rv::sw(reg::T1, reg::T2, 0));
-        Ok(())
-    })?;
-    if std::env::var_os("SKAM_CB_BASE").is_some() {
-        eprintln!("SKAM_CB_BASE words {:?}", &out.elems[mark..]);
-    }
-    // The Scalar Unit fills the GPR; `WRCFG` reads it. `WRCFG.md` also wants a
-    // non-consumer after the write, which the trailing NOP gives it.
-    out.push(
-        backend::stallwait(block::CONFIG, cond::SCALAR_OUTSTANDING)
-            .map_err(|_| ttStatus::TT_ERROR_STALLWAIT)?,
-    );
-    out.push(backend::write_word(BASE_GPR, config).map_err(|e| {
-        let _ = e;
-        ttStatus::TT_ERROR_STALLWAIT
-    })?);
-    out.push(backend::nop());
-    Ok(())
-}
 
 /// `ALU_ACC_CTRL`: the `Dst` width the whole program is built for, written
 /// before any unit runs. `Fp32_enabled` is the 32-bit bank; a bf16 kernel clears
@@ -2808,33 +2604,46 @@ fn encode_pack(
                     }
                     a.li(reg::T2, SETDMAREG);
                     a.word(rv::or(reg::T1, reg::T1, reg::T2));
-                    a.word(rv::ori(reg::T1, reg::T1, (BASE_GPR * 2) as i32 + i32::from(high as u8)));
+                    a.word(rv::ori(
+                        reg::T1,
+                        reg::T1,
+                        (BASE_GPR * 2) as i32 + i32::from(high as u8),
+                    ));
                     a.li(reg::T2, INSTRN_BUF);
                     a.word(rv::sw(reg::T1, reg::T2, 0));
                     Ok(())
                 })?;
             }
             MirOp::Wrcfg { input, cfg } => {
-                out.push(backend::write_word(u32::from(input), cfg).map_err(|_| ttStatus::TT_ERROR_STALLWAIT)?);
+                out.push(
+                    backend::write_word(u32::from(input), cfg)
+                        .map_err(|_| ttStatus::TT_ERROR_STALLWAIT)?,
+                );
             }
             MirOp::Stallwait { block, cond } => {
-                out.push(backend::stallwait(block, cond).map_err(|_| ttStatus::TT_ERROR_STALLWAIT)?);
+                out.push(
+                    backend::stallwait(block, cond).map_err(|_| ttStatus::TT_ERROR_STALLWAIT)?,
+                );
             }
             MirOp::WaitUnpacker { unit } => {
-                out.push(wait_for_unpacker0(Before::EVERYTHING).map_err(|_| ttStatus::TT_ERROR_STALLWAIT)?);
+                out.push(
+                    wait_for_unpacker0(Before::EVERYTHING)
+                        .map_err(|_| ttStatus::TT_ERROR_STALLWAIT)?,
+                );
                 if unit == 1 {
-                    out.push(tt_isa::arch::blackhole::backend::wait_for_unpacker1(Before::EVERYTHING).map_err(|_| ttStatus::TT_ERROR_STALLWAIT)?);
+                    out.push(
+                        tt_isa::arch::blackhole::backend::wait_for_unpacker1(Before::EVERYTHING)
+                            .map_err(|_| ttStatus::TT_ERROR_STALLWAIT)?,
+                    );
                 }
             }
             MirOp::WaitPacker => {
-                out.push(wait_for_packer(Before::EVERYTHING).map_err(|_| ttStatus::TT_ERROR_STALLWAIT)?);
+                out.push(
+                    wait_for_packer(Before::EVERYTHING)
+                        .map_err(|_| ttStatus::TT_ERROR_STALLWAIT)?,
+                );
             }
             MirOp::Nop => out.push(backend::nop()),
-            MirOp::SetPackBase { cb, offset, extra } => {
-                // The destination is the cb's write pointer, converted to
-                // 16-byte units minus the header unit the packer adds.
-                cb_base_pack(out, cb, offset, extra)?;
-            }
             MirOp::SetPackConfig { dtype, mask } => {
                 // A bf16 page out of a 32-bit `Dst` is the packer's own early
                 // conversion (`pack_fmt_conv_mode = 0x105`, tt-metal's
@@ -3057,7 +2866,7 @@ fn pack_config(
 }
 
 /// Pack `rows` rows of `Dst` from the offset [`MirOp::SetPackOffset`] set, to
-/// the page [`MirOp::SetPackBase`] named.
+/// the page the base write named.
 ///
 /// The address generators' per-program setup (`ADDR_MOD_PACK_*_YsrcIncr`,
 /// `SETADCXX`) is in `encode_pack`'s prologue, like every other invariant
@@ -3162,10 +2971,10 @@ fn unpack_done() -> Result<Instruction, ttStatus> {
 /// read the same word: `TENSIX_TRISC_SYNC[n]`'s `DISABLETRACKGLOBALCFG` resets to
 /// zero, i.e. tracking is on, and `ckernel.h:270-288` says so
 /// (`t6_debug_map.h:874-886`). Blackhole has no such tracking, which is why its
-/// page pointer has to be pushed as `SETDMAREG`+`WRCFG` (`cb_base`).
+/// page pointer has to be pushed as `SETDMAREG`+`WRCFG` (`lower::emit_cb_base`).
 const QUASAR_CFG: u32 = Quasar::TENSIX_CFG_BASE as u32;
 /// `IBUFFER_BASE`: the store target that pushes a Tensix instruction
-/// (`tt_t6_trisc_map.h:21`), as `cb_base` uses it.
+/// (`tt_t6_trisc_map.h:21`), as `lower::emit_cb_base` uses it.
 const QUASAR_INSTRN_BUF: u32 = Quasar::INSTRN_BUF_BASE as u32;
 /// `BUFFER_DESCRIPTOR_TABLE_REG0_L1_BASE_ADDR_ADDR32`: the table's first word;
 /// one descriptor is four words of which three are written
@@ -3434,7 +3243,7 @@ fn quasar_bd(out: &mut Stream, id: u32, base: u32, format: u32) -> Result<(), tt
 /// into it, `(pointer - base) / page_bytes`. `opcode_base` is the instruction
 /// word with every field but the counter already placed: the counter is a
 /// run-time value, so the word is built in a register and pushed, the same way
-/// `cb_base` pushes `SETDMAREG` on Blackhole.
+/// `lower::emit_cb_base` pushes `SETDMAREG` on Blackhole.
 fn quasar_page(
     out: &mut Stream,
     opcode_base: u32,
@@ -3675,7 +3484,7 @@ fn encode_unpack_quasar(
                     state.reg0[u] = Some(word);
                 }
             }
-            MirOp::SetUnpackBase {
+            MirOp::QuasarUnpackBase {
                 cb,
                 unit,
                 offset,
@@ -4728,7 +4537,7 @@ fn encode_pack_quasar(m: &MachineKernel, ops: &[MirOp], out: &mut Stream) -> Res
                     rv::cb::reserve_back(a, reg::A6, u32::from(cb), n, [reg::T0, reg::T1, reg::T2])
                 })?;
             }
-            MirOp::SetPackBase { cb, offset, extra } => {
+            MirOp::QuasarPackBase { cb, offset, extra } => {
                 let info = &m.cbs[cb];
                 let format = quasar_l1_format(info.dtype);
                 if bd != Some((cb, format)) {
@@ -5164,14 +4973,7 @@ mod tests {
         for pack in 0..count {
             let at = u32::from(pack) * 2;
             m.push(Core::Pack, MirOp::CbReserve { cb: Cb(0), n: 1 });
-            m.push(
-                Core::Pack,
-                MirOp::SetPackBase {
-                    cb: Cb(0),
-                    offset: 0,
-                    extra: None,
-                },
-            );
+            crate::lower::push_pack_base(&mut m, Cb(0), 0, None).expect("the packer base encodes");
             m.push(
                 Core::Pack,
                 MirOp::SetPackConfig {
