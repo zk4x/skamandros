@@ -796,6 +796,23 @@ fn loop_spans(m: &MachineKernel) -> Result<Vec<(usize, usize)>, ttStatus> {
 /// The slab is rebuilt so that its ids *are* the physical registers; `alloc` is
 /// the only step that makes a `Dst` id mean a hardware register.
 fn alloc_dsts(m: &mut MachineKernel) -> Result<(), ttStatus> {
+    // The packer-drained extension below can push a tight body past the eight
+    // `Dst` slots. It only *adds* safety for the cross-role unpack replay (C9);
+    // a body it does not fit keeps the previous plan, so try it first and fall
+    // back to plain liveness when it does not fit. Bodies with room (the fused
+    // `gdn_fused` one) take the extension.
+    match alloc_dsts_inner(m, true) {
+        Err(ttStatus::TT_ERROR_DST_SLOTS_EXHAUSTED) => {
+            if std::env::var_os("SKAM_DEBUG").is_some() {
+                eprintln!("alloc: packer-drained extension exhausted `Dst`; falling back");
+            }
+            alloc_dsts_inner(m, false)
+        }
+        other => other,
+    }
+}
+
+fn alloc_dsts_inner(m: &mut MachineKernel, extend_packer_drained: bool) -> Result<(), ttStatus> {
     let (mut segments, refs) = dst_segments(m);
     // A value that stays live across a loop's back edge is live on every trip,
     // not just the one body the linear order can see: the back edge re-executes
@@ -809,6 +826,47 @@ fn alloc_dsts(m: &mut MachineKernel) -> Result<(), ttStatus> {
         for (_, first, last) in segments.values_mut() {
             if *first < *start && *start <= *last && *last < *end {
                 *last = *end;
+            }
+        }
+    }
+    // A `Dst` slot the packer drains is reused only after the packer has
+    // released it (tt-metal `tile_regs_release`, skamandros NOTES §35: "a slot
+    // is reused only across sections, and only after the packer's release").
+    // The linear liveness scan cannot see that release: it ends the slot at the
+    // packer's `SetPackOffset` read, which is correct only if the packer has
+    // already run by the time the next writer starts. Inside one loop body the
+    // roles overlap, so the unpacker can reach the slot while the packer is
+    // still draining it -- C9: `page 3` of the fused `gdn_fused` `c` loop
+    // returned `page 0`'s value because `r = 3`'s `y` unpack (`Setdst`) took
+    // the slot `r = 0`'s `yn` still occupied. Keep such a slot alive to the end
+    // of its body so that later unpack never takes it; the section hand-offs
+    // then pace the cross-body reuse. Only a slot a later unpack would take
+    // needs this, so the `Dst` budget of a body that never does is untouched.
+    for (start, end) in &spans {
+        if !extend_packer_drained {
+            break;
+        }
+        for (_, first, last) in segments.values_mut() {
+            if !(*start <= *first && *first <= *end)
+                || !matches!(
+                    m.ops.get(*last),
+                    Some((Core::Pack, MirOp::SetPackOffset { .. }))
+                )
+            {
+                continue;
+            }
+            let later_unpack = m
+                .ops
+                .iter()
+                .take((*end).min(m.ops.len()))
+                .enumerate()
+                .skip(*last + 1)
+                .find(|(_, (role, op))| {
+                    *role == Core::Unpack && matches!(op, MirOp::Setdst { .. })
+                })
+                .map(|(at, _)| at);
+            if let Some(at) = later_unpack {
+                *last = (*last).max(at);
             }
         }
     }
