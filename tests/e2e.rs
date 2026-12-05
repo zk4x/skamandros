@@ -1326,6 +1326,68 @@ fn a_pack_written_rmw_ring_with_a_matmul_addend_returns_each_page() {
     assert!(bad.is_empty(), "rmw-matmul wrong pages: {bad:?}");
 }
 
+const PER_R_SUM_FOUR: &str = "\
+grid 1,1
+%px = param f32 4096
+%po = param f32 4096
+%bx = buffer f32 32,32
+%bo = buffer f32 32,32
+%bacc = buffer f32 32,32
+%acc = acc f32 32,1
+%zero = const f32 0
+%unit = const f32 1
+copy 32,32 %bx [0] = %px [0]
+load 32,32 %x0 = %bx [0]
+store 32,32 %acc = %zero
+store 32,32 %bacc [0] = %acc
+load 32,32 %zpad = %bacc [0]
+%ones = add %zpad %unit
+%onest = cast %ones to tf32
+copy 32,32 %bx [0] = %px [0]
+load 32,32 %t0 = %bx [0]
+%t0t = cast %t0 to tf32
+store 32,32 %acc = %zero
+sum %acc %t0t %onest
+store 32,32 %bo [0] = %acc
+copy 32,32 %po [0] = %bo [0]
+copy 32,32 %bx [0] = %px [1]
+load 32,32 %t1 = %bx [0]
+%t1t = cast %t1 to tf32
+store 32,32 %acc = %zero
+sum %acc %t1t %onest
+store 32,32 %bo [0] = %acc
+copy 32,32 %po [1] = %bo [0]
+copy 32,32 %bx [0] = %px [2]
+load 32,32 %t2 = %bx [0]
+%t2t = cast %t2 to tf32
+store 32,32 %acc = %zero
+sum %acc %t2t %onest
+store 32,32 %bo [0] = %acc
+copy 32,32 %po [2] = %bo [0]
+copy 32,32 %bx [0] = %px [3]
+load 32,32 %t3 = %bx [0]
+%t3t = cast %t3 to tf32
+store 32,32 %acc = %zero
+sum %acc %t3t %onest
+store 32,32 %bo [0] = %acc
+copy 32,32 %po [3] = %bo [0]
+
+";
+
+#[test]
+fn four_per_r_sums_keep_their_own_column() {
+    let host: Vec<f32> = (0..4096).map(|i| (i / 1024) as f32 + 1.0 + (i % 7) as f32 * 0.01).collect();
+    let bytes: Vec<u8> = host.iter().flat_map(|v| v.to_le_bytes()).collect();
+    let (back, _) = run_kernel_launches(PER_R_SUM_FOUR, &[], &[&bytes], &[], 4096 * 4, 1);
+    let got: Vec<f32> = back.chunks_exact(4).map(|c| f32::from_le_bytes(c.try_into().unwrap())).collect();
+    let p = |r: usize| -> Vec<f32> { (0..1024).map(|i| got[r*1024+i]).collect() };
+    for a in [[0usize,3],[1,3],[0,1]] {
+        let same = p(a[0]).iter().zip(p(a[1]).iter()).all(|(x,y)| x.to_bits()==y.to_bits());
+        eprintln!("per_r_sum page{}==page{} bits {same}", a[0], a[1]);
+    }
+    assert!(!p(0).iter().zip(p(3).iter()).all(|(x,y)| x.to_bits()==y.to_bits()), "page3 == page0");
+}
+
 /// [`NEG_THREE_DEEP`] without a compute body: a copy in and a copy out under
 /// three loops, which exercises the movers' third counter pair alone.
 const COPY_THREE_DEEP: &str = "\
