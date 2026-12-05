@@ -629,6 +629,22 @@ pub enum MirOp {
         offset: u32,
         extra: Option<u8>,
     },
+    /// `SETDMAREG`: stage a 32-bit GPR value into the `Config` bank's
+    /// `NewValue` half-register pair (`ResultHalfReg`), `high` selecting the
+    /// upper 16 bits. The instruction word is built from `value` and pushed
+    /// through the instruction FIFO, exactly as tt-metal's `TT_SETDMAREG`.
+    SetDmaReg { value: u8, high: bool },
+    /// `WRCFG`: write the `Config` word `cfg` from GPR `input`.
+    Wrcfg { input: u8, cfg: u16 },
+    /// `STALLWAIT`: hold `block` until `cond` clears.
+    Stallwait { block: u16, cond: u16 },
+    /// The `STALLWAIT` that drains the unpacker (tt-metal's
+    /// `wait_for_unpacker0`, plus `wait_for_unpacker1` for unit 1).
+    WaitUnpacker { unit: u8 },
+    /// The `STALLWAIT` that drains the packer (`wait_for_packer`).
+    WaitPacker,
+    /// `NOP`: the non-consumer `WRCFG.md` wants after the write.
+    Nop,
     /// `cb_wait_front`: wait for `n` pages to be published on this cb.
     CbWait { cb: Cb, n: u32 },
     /// `cb_pop_front`: release the `n` pages [`MirOp::CbWait`] waited for.
@@ -1427,6 +1443,14 @@ fn write_op(f: &mut dyn fmt::Write, op: &MirOp) -> fmt::Result {
                 None => Ok(()),
             }
         }
+        MirOp::SetDmaReg { value, high } => {
+            write!(f, "setdmareg r{value} {}", if high { "hi" } else { "lo" })
+        }
+        MirOp::Wrcfg { input, cfg } => write!(f, "wrcfg r{input} cfg{cfg}"),
+        MirOp::Stallwait { block, cond } => write!(f, "stallwait {block} {cond}"),
+        MirOp::WaitUnpacker { unit } => write!(f, "waitunpacker u{unit}"),
+        MirOp::WaitPacker => write!(f, "waitpacker"),
+        MirOp::Nop => write!(f, "nop"),
         MirOp::CbWait { cb, n } => write!(f, "cbwait {} {}", cb_name(cb), n),
         MirOp::CbPop { cb, n } => write!(f, "cbpop {} {}", cb_name(cb), n),
         MirOp::CbReserve { cb, n } => write!(f, "cbreserve {} {}", cb_name(cb), n),

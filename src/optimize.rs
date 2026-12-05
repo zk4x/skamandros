@@ -1268,6 +1268,12 @@ pub fn verify(m: &MachineKernel) -> Result<(), ttStatus> {
                     }
                 }
                 MirOp::SfpEncc { .. } => {}
+                MirOp::SetDmaReg { .. }
+                | MirOp::Wrcfg { .. }
+                | MirOp::Stallwait { .. }
+                | MirOp::WaitUnpacker { .. }
+                | MirOp::WaitPacker
+                | MirOp::Nop => {}
                 MirOp::Zerosrc { .. } => {}
                 MirOp::Increment { .. }
                 | MirOp::NiuReadsFlushed { .. }
