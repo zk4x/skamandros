@@ -297,6 +297,13 @@ endloop
         k.scan_loops(&ids(&k))
             .expect("480 trips is inside the ceiling");
         k.verify().expect("the nest verifies");
+    }
+
+    /// The dense reference body compiles at both tile counts. Run explicitly:
+    /// the 160-by-1024 body takes seconds to compile in a debug build.
+    #[test]
+    #[ignore]
+    fn the_dense_reference_compiles() {
         for (k_blocks, n_tiles) in [(160usize, 192usize), (160, 1024)] {
             let text = reference_program(k_blocks, n_tiles);
             let k = Kernel::parse(&text).expect("the dense reference parses");

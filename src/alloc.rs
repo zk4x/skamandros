@@ -1537,9 +1537,11 @@ copy 32,32 %out [0] = %bo [0]
     fn an_arena_overfill_is_refused() {
         let mut text =
             String::from("grid 1,1\n%in = param f32 1048576\n%out = param f32 1048576\n");
-        for i in 0..400 {
+        // 64 buffers of 32 KiB each exceed the L1 data arena; the page shape is
+        // wider than the 32x32 tile the copies move, which a cb page allows.
+        for i in 0..32 {
             text.push_str(&format!(
-                "%b{i} = buffer f32 32,32\n%o{i} = buffer f32 32,32\ncopy 32,32 %b{i} [0] = %in [{i}]\nload 32,32 %x{i} = %b{i} [0]\n%y{i} = neg %x{i}\nstore 32,32 %o{i} [0] = %y{i}\ncopy 32,32 %out [{i}] = %o{i} [0]\n"
+                "%b{i} = buffer f32 32,256\n%o{i} = buffer f32 32,256\ncopy 32,32 %b{i} [0] = %in [{i}]\nload 32,32 %x{i} = %b{i} [0]\n%y{i} = neg %x{i}\nstore 32,32 %o{i} [0] = %y{i}\ncopy 32,32 %out [{i}] = %o{i} [0]\n"
             ));
         }
         let k = crate::ir::Kernel::parse(&text).expect("parses");
@@ -1549,19 +1551,19 @@ copy 32,32 %out [0] = %bo [0]
     }
 
     /// Capacity audit: more circular buffers than the firmware interface
-    /// table holds is a compile-time refusal. Two hundred tiny row pages fit
-    /// the data arena, so `plan_cbs` places them — and the encoder then has
-    /// no interface entry for the 193rd buffer and refuses loudly instead of
-    /// staging a table the firmware would read past. Pinned as a loud refusal
-    /// (`is_err`): the reason class is the caller's call — a caller-caused
-    /// overrun arguably deserves its own `TT_ERROR_` reason at `plan_cbs`
-    /// time rather than the post-pass `TT_INTERNAL_BUG` the encoder answers
-    /// with today.
+    /// table holds is a compile-time refusal. Ninety-seven pairs of tiny row
+    /// pages (194 buffers) fit the data arena, so `plan_cbs` places them — and
+    /// the encoder then has no interface entry for the 193rd buffer and refuses
+    /// loudly instead of staging a table the firmware would read past. Pinned
+    /// as a loud refusal (`is_err`): the reason class is the caller's call — a
+    /// caller-caused overrun arguably deserves its own `TT_ERROR_` reason at
+    /// `plan_cbs` time rather than the post-pass `TT_INTERNAL_BUG` the encoder
+    /// answers with today.
     #[test]
     fn more_buffers_than_the_interface_table_is_refused() {
         let mut text =
             String::from("grid 1,1\n%in = param f32 1048576\n%out = param f32 1048576\n");
-        for i in 0..200 {
+        for i in 0..97 {
             text.push_str(&format!(
                 "%b{i} = buffer f32 1,32\n%o{i} = buffer f32 1,32\ncopy 1,32 %b{i} [0] = %in [{i}]\nload 1,32 %x{i} = %b{i} [0]\n%y{i} = neg %x{i}\nstore 1,32 %o{i} [0] = %y{i}\ncopy 1,32 %out [{i}] = %o{i} [0]\n"
             ));
