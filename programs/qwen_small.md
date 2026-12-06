@@ -11,6 +11,13 @@ The suite is a correctness+launch gate, not a perf gate. Expected card time is
 **well under 60 s** (53 fixtures, one small launch each, device opened once);
 the card run is the oracle for every fixture, including the sim skips below.
 
+**The card is the oracle; the simulator is only a cheap pre-check.** The sim
+exists so a kernel that would wedge the card is not run on it (and the board is
+not reset over and over). A sim red, a sim refusal and a sim value gap are not
+acceptance results: only the card run decides whether a fixture passes. The
+`sim` column below records the simulator's status by name so the suite can run
+without the board; a red there is not a regression to chase.
+
 Sim run (`TT_METAL_SIMULATOR=vendor/libttsim_bh.so`):
 `cargo test --test qwen_small_e2e` is green, **4 run / 49 skipped**.
 `cargo test --lib` 201 passed; `cargo test --test e2e` 117 passed, 0 failed,

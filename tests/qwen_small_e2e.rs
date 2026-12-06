@@ -20,6 +20,9 @@
 //!
 //! Simulator gaps are skipped by fixture name with the exact refusal text in
 //! the ledger (`programs/qwen_small.md`); the card is the oracle for those.
+//! The simulator is only a cheap pre-check: a sim red, refusal or value gap is
+//! not acceptance, so it is recorded as a gap and never chased. Only the card
+//! run decides whether a fixture passes.
 
 use std::cell::RefCell;
 use std::ffi::{CStr, c_char, c_int, c_void};
