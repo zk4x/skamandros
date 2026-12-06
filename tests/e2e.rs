@@ -18032,10 +18032,15 @@ copy 32,32 %out [0] = %c [0]
 ";
     let host: Vec<f32> = (0..1024).map(|i| i as f32 * 0.5).collect();
     let bytes: Vec<u8> = host.iter().flat_map(|v| v.to_le_bytes()).collect();
-    let out = run_kernel_launches(P, &[], &[&bytes], &[], 1024 * 4, 1).0;
+    const LAUNCHES: usize = 5000;
+    let (out, elapsed) = run_kernel_launches(P, &[], &[&bytes], &[], 1024 * 4, LAUNCHES);
     let got: Vec<f32> = out
         .chunks_exact(4)
         .map(|c| f32::from_le_bytes(c.try_into().unwrap()))
         .collect();
     assert_eq!(got, host, "the page the store wrote is what the load reads");
+    eprintln!(
+        "a_store_then_load_pair_roundtrips: {elapsed:?} / {LAUNCHES} launches = {:?}/launch",
+        elapsed / LAUNCHES as u32
+    );
 }
