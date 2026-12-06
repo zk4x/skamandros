@@ -504,7 +504,7 @@ pub fn parameter_kinds(k: &Kernel) -> Vec<ParamKind> {
             // mover access names, and the size a contiguous buffer is
             // described with.
             crate::ir::Op::Param { dtype, mutable, .. } => {
-                // The page is the dtype's own tile size, not `TILE_DATUMS *
+                // The page is the dtype's own tile size, not `TILE_ELEMENTS *
                 // bytes()`: a bf8 page carries its 64 exponent bytes after
                 // the mantissas (1088, not 1024), and `tile_bytes` is the one
                 // place that knows it.

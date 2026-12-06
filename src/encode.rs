@@ -1019,7 +1019,7 @@ fn encode_unpack(
                         .filter(|elements| *elements != 0)
                         .ok_or_else(|| {
                             let _ = (unit, u);
-                            ttStatus::TT_ERROR_UNPACK_ZERO_DATUMS
+                            ttStatus::TT_ERROR_UNPACK_ZERO_ELEMENTS
                         })?;
                     UnpackCfg::Dst {
                         dtype,
@@ -1161,7 +1161,7 @@ fn encode_unpack(
             MirOp::Nop => out.push(backend::nop()),
             MirOp::Unpacr { unit, count, flip } => {
                 if count == 0 {
-                    let status = ttStatus::TT_ERROR_UNPACK_ZERO_DATUMS;
+                    let status = ttStatus::TT_ERROR_UNPACK_ZERO_ELEMENTS;
                     eprintln!("libskamandros: {status}: Unpacr on unit {unit} has count 0");
                     return Err(status);
                 }
@@ -3000,13 +3000,13 @@ const QUASAR_ENGINE_UNP_A: u32 = 0;
 const QUASAR_ENGINE_UNP_B: u32 = 1;
 const QUASAR_ENGINE_PACK0: u32 = 3;
 /// Elements in one `Dst` tile: `UNPACR_DEST_TILE_INC` moves exactly one tile.
-const QUASAR_TILE_DATUMS: u32 = 32 * 32;
+const QUASAR_TILE_ELEMENTS: u32 = 32 * 32;
 /// Elements in one face: a 32x32 tile is four 16x16 faces, and a `Src` unpack
 /// may move one at a time (`UNPACR{0,1}_FACE`).
-const QUASAR_FACE_DATUMS: u32 = 16 * 16;
+const QUASAR_FACE_ELEMENTS: u32 = 16 * 16;
 /// Elements in one face row: the `UNPACR{0,1}_ROW` run, and the scaler the
 /// AB-reduce math reads (`llk_unpack_reduce.h`'s per-face scaler unpack).
-const QUASAR_ROW_DATUMS: u32 = 16;
+const QUASAR_ROW_ELEMENTS: u32 = 16;
 /// The address-modifier slot the SFPU's `Src`/`Dst` accesses name: `ADDR_MOD_7`,
 /// which `_sfpu_configure_addrmod_` (`ckernel_sfpu.h:32-45`) leaves with every
 /// counter increment at zero.
@@ -3073,7 +3073,7 @@ fn quasar_unpack_src(
     let bd = quasar_unpack_bd(unit);
     let dvalid = u32::from(set_dvalid);
     match count {
-        QUASAR_FACE_DATUMS => {
+        QUASAR_FACE_ELEMENTS => {
             let i = match unit {
                 0 => qencode::Unpacr0Face::ZERO
                     .dst_face_idx(dst_face)
@@ -3105,7 +3105,7 @@ fn quasar_unpack_src(
         // takes one row per face hands the `Src` bank back between faces
         // (tt-metal's reduce clears both banks after every face), so each face's
         // row lands where that reader addresses it — row 0.
-        QUASAR_ROW_DATUMS => {
+        QUASAR_ROW_ELEMENTS => {
             let i = match unit {
                 0 => qencode::Unpacr0Row::ZERO
                     .dst_row_idx(0)
@@ -3130,14 +3130,14 @@ fn quasar_unpack_src(
             };
             out.push(i.map_err(quasar_unusable)?);
         }
-        QUASAR_TILE_DATUMS if !transpose => {
+        QUASAR_TILE_ELEMENTS if !transpose => {
             let i = match unit {
                 0 => qencode::unpacr0_tile_inc(0, 1, bd, dvalid),
                 _ => qencode::unpacr1_tile_inc(0, 1, bd, dvalid),
             };
             out.push(i.map_err(quasar_unusable)?);
         }
-        QUASAR_TILE_DATUMS => {
+        QUASAR_TILE_ELEMENTS => {
             return Err(quasar_shape(
                 "a whole-tile transposing unpack (the faces must be permuted one at a time)",
             ));
@@ -3410,7 +3410,7 @@ fn encode_unpack_quasar(
                 // A descriptor-decoded unpack covers its own x/y/z: one whole
                 // tile from element 0. A narrower run would need a descriptor per
                 // shape, which nothing lowers yet.
-                if unit != 0 || first != 0 || count != QUASAR_TILE_DATUMS {
+                if unit != 0 || first != 0 || count != QUASAR_TILE_ELEMENTS {
                     return Err(quasar_shape("an element run narrower than a tile"));
                 }
             }
@@ -3538,7 +3538,7 @@ fn encode_unpack_quasar(
                         state.bd[u].is_some(),
                     )?;
                 } else {
-                    if unit != 0 || flip || count != QUASAR_TILE_DATUMS {
+                    if unit != 0 || flip || count != QUASAR_TILE_ELEMENTS {
                         return Err(quasar_shape("an unpack that is not one tile into `Dst`"));
                     }
                     // `_llk_unpack_unary_operand_to_dest_mop_config_`: both the
@@ -4580,11 +4580,11 @@ fn encode_pack_quasar(m: &MachineKernel, ops: &[MirOp], out: &mut Stream) -> Res
                     // writes whole words, so the zeros of the untouched fields
                     // are part of the value written here.
                     let (mask0, mask1) = match mask {
-                        // `EDGE_MASK_ROW_DATUMS_NONE`: the pass-through mask
+                        // `EDGE_MASK_ROW_ELEMENTS_NONE`: the pass-through mask
                         // `_llk_pack_reduce_mask_clear_` writes.
                         PackMask::None => (0x0000, 0x0000),
                         PackMask::Col => (0xFFFF, 0x0000),
-                        // `EDGE_MASK_ROW_DATUMS_EXCEPT_0`: column 0 survives.
+                        // `EDGE_MASK_ROW_ELEMENTS_EXCEPT_0`: column 0 survives.
                         PackMask::Row => (0xFFFF, 0xFFFE),
                     };
                     let select = match mask {

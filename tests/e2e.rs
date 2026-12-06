@@ -2879,8 +2879,8 @@ fn a_grid_tail_is_each_sites_own_loop_length() {
     const NX: u64 = 2;
     const NY: u64 = 1;
     const TILES: u64 = 3;
-    const DATUMS: usize = 1024;
-    let input: Vec<f32> = (0..TILES as usize * DATUMS)
+    const ELEMENTS: usize = 1024;
+    let input: Vec<f32> = (0..TILES as usize * ELEMENTS)
         .map(|i| i as f32 * 0.5 - 3.0)
         .collect();
     let bytes: Vec<u8> = input.iter().flat_map(|v| v.to_le_bytes()).collect();
@@ -16586,8 +16586,8 @@ endloop
 ";
     const PAGES: usize = 320;
     /// Elements in one 32x32 `f32` page.
-    const PAGE_DATUMS: usize = 1024;
-    const BYTES: usize = PAGES * PAGE_DATUMS * 4;
+    const PAGE_ELEMENTS: usize = 1024;
+    const BYTES: usize = PAGES * PAGE_ELEMENTS * 4;
     let _device = device();
     let lib = library();
     let init: Symbol<Init> = unsafe { lib.get(b"ttInit\0") }.expect("ttInit");
@@ -16640,7 +16640,7 @@ endloop
     for launch_index in 0..20u32 {
         let sign = if launch_index % 2 == 0 { 1.0 } else { -1.0 };
         let want: Vec<f32> = (0..PAGES * 1024)
-            .map(|i| sign * ((i % PAGE_DATUMS) as f32 * 0.25 + 1.0))
+            .map(|i| sign * ((i % PAGE_ELEMENTS) as f32 * 0.25 + 1.0))
             .collect();
         let bytes: Vec<u8> = want.iter().flat_map(|v| v.to_le_bytes()).collect();
         assert_eq!(
@@ -16664,9 +16664,9 @@ endloop
         );
         for page in 0..PAGES {
             let got = &back[page * 4096..(page + 1) * 4096];
-            for element in 0..PAGE_DATUMS {
+            for element in 0..PAGE_ELEMENTS {
                 let x = f32::from_le_bytes(got[element * 4..element * 4 + 4].try_into().unwrap());
-                let w = -want[page * PAGE_DATUMS + element];
+                let w = -want[page * PAGE_ELEMENTS + element];
                 assert_eq!(
                     x.to_bits(),
                     w.to_bits(),

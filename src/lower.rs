@@ -57,9 +57,9 @@ pub const L1_SEMS_RESERVED: u8 = 0;
 /// `Dst` rows one 32x32 F32 tile occupies (`tt_isa`'s SFPU row is 16 elements).
 pub const DST_ROWS: u32 = 64;
 /// Elements in one 32x32 tile.
-pub const TILE_DATUMS: u32 = 1024;
+pub const TILE_ELEMENTS: u32 = 1024;
 /// Elements in one 16x16 face: one `Src` unpack's run.
-pub const FACE_DATUMS: u32 = TILE_DATUMS / 4;
+pub const FACE_ELEMENTS: u32 = TILE_ELEMENTS / 4;
 
 /// The RISC-V registers a loop counts in, by nesting depth: the index counts up
 /// from zero and the body may use it as a value. `encode` opens the loop with
@@ -3585,7 +3585,7 @@ fn lower_with(k: &Kernel, data_base: u32, target: Target) -> Result<MachineKerne
                                 Core::Unpack,
                                 MirOp::Unpacr {
                                     unit: 0,
-                                    count: FACE_DATUMS,
+                                    count: FACE_ELEMENTS,
                                     flip: true,
                                 },
                             );
@@ -3913,7 +3913,7 @@ fn lower_with(k: &Kernel, data_base: u32, target: Target) -> Result<MachineKerne
                             Core::Unpack,
                             MirOp::Unpacr {
                                 unit: 0,
-                                count: FACE_DATUMS,
+                                count: FACE_ELEMENTS,
                                 flip: true,
                             },
                         );
@@ -4516,7 +4516,7 @@ fn quasar_matmul(
             Core::Unpack,
             MirOp::Unpacr {
                 unit,
-                count: TILE_DATUMS,
+                count: TILE_ELEMENTS,
                 flip: true,
             },
         );
@@ -5292,7 +5292,7 @@ fn fpu_broadcast(
                 Core::Unpack,
                 MirOp::Unpacr {
                     unit: 0,
-                    count: FACE_DATUMS,
+                    count: FACE_ELEMENTS,
                     // `flip_src` is `SrcB`'s face order: tt-metal's AB MOP passes
                     // it clear and lets the z field choose the face
                     // (`llk_unpack_AB.h:82-83`).
@@ -5366,7 +5366,7 @@ fn fpu_broadcast(
                         // The page's faces hold the row's two halves, one per
                         // face (`srcb_face_index`, the LLK's row-broadcast case),
                         // so a face's unpack is a whole face's elements.
-                        count: FACE_DATUMS,
+                        count: FACE_ELEMENTS,
                         flip: true,
                     },
                 );
@@ -5565,7 +5565,7 @@ fn fpu_broadcast(
                 Core::Unpack,
                 MirOp::Unpacr {
                     unit: 0,
-                    count: FACE_DATUMS,
+                    count: FACE_ELEMENTS,
                     flip: true,
                 },
             );
@@ -5609,7 +5609,7 @@ fn fpu_broadcast(
                 Core::Unpack,
                 MirOp::Unpacr {
                     unit: 1,
-                    count: FACE_DATUMS,
+                    count: FACE_ELEMENTS,
                     flip: true,
                 },
             );
@@ -5850,7 +5850,7 @@ fn lower_scalar_page(
     // so every later use reads it without another circular-buffer operation.
     let reg = dst_reg(alloc, value)?;
     m.push(Core::Unpack, MirOp::CbWait { cb, n: 1 });
-    unpack_tile(m, cb, info.dtype, TILE_DATUMS, 0, None, reg)?;
+    unpack_tile(m, cb, info.dtype, TILE_ELEMENTS, 0, None, reg)?;
     Ok(())
 }
 
@@ -5933,7 +5933,7 @@ fn stage_computed_scalar(
     m.push(Core::Unpack, MirOp::CbPush { cb, n: 1 });
     m.push(Core::Unpack, MirOp::CbWait { cb, n: 1 });
     let home = dst_reg(alloc, owner(k, value))?;
-    unpack_tile(m, cb, info.dtype, TILE_DATUMS, 0, None, home)?;
+    unpack_tile(m, cb, info.dtype, TILE_ELEMENTS, 0, None, home)?;
     m.push(Core::Unpack, MirOp::CbPop { cb, n: 1 });
     Ok(())
 }
@@ -8181,7 +8181,7 @@ fn param_pages(k: &Kernel, param: OpId) -> Option<u32> {
     };
     let dims = k.shape(shape).ok()?;
     let elements: u64 = dims.iter().map(|&dim| u64::from(dim)).product();
-    u32::try_from(elements.div_ceil(u64::from(TILE_DATUMS))).ok()
+    u32::try_from(elements.div_ceil(u64::from(TILE_ELEMENTS))).ok()
 }
 
 /// A tensor parameter's declared element count, for a refusal that names both
@@ -12757,7 +12757,7 @@ fn matmul_tile(
                 Core::Unpack,
                 MirOp::Unpacr {
                     unit: 1,
-                    count: FACE_DATUMS,
+                    count: FACE_ELEMENTS,
                     flip: true,
                 },
             );
@@ -12794,7 +12794,7 @@ fn matmul_tile(
                 Core::Unpack,
                 MirOp::Unpacr {
                     unit: 0,
-                    count: FACE_DATUMS,
+                    count: FACE_ELEMENTS,
                     flip: true,
                 },
             );
@@ -12829,7 +12829,7 @@ fn matmul_tile(
                 Core::Unpack,
                 MirOp::Unpacr {
                     unit: 0,
-                    count: FACE_DATUMS,
+                    count: FACE_ELEMENTS,
                     flip: true,
                 },
             );

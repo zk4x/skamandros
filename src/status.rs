@@ -321,7 +321,7 @@ pub enum ttStatus {
     /// An unpack's X range is empty.
     TT_ERROR_UNPACK_ZERO_RANGE = 142,
     /// An unpack of zero elements.
-    TT_ERROR_UNPACK_ZERO_DATUMS = 143,
+    TT_ERROR_UNPACK_ZERO_ELEMENTS = 143,
     /// A pack of zero rows.
     TT_ERROR_PACK_ZERO_ROWS = 144,
     /// A loop bound is not a constant, so it cannot become a RISC-V trip count.
@@ -700,7 +700,7 @@ impl ttStatus {
             ttStatus::TT_ERROR_TOO_MANY_PARAMETERS => "TT_ERROR_TOO_MANY_PARAMETERS",
             ttStatus::TT_ERROR_EMPTY_MODULE => "TT_ERROR_EMPTY_MODULE",
             ttStatus::TT_ERROR_UNPACK_ZERO_RANGE => "TT_ERROR_UNPACK_ZERO_RANGE",
-            ttStatus::TT_ERROR_UNPACK_ZERO_DATUMS => "TT_ERROR_UNPACK_ZERO_DATUMS",
+            ttStatus::TT_ERROR_UNPACK_ZERO_ELEMENTS => "TT_ERROR_UNPACK_ZERO_ELEMENTS",
             ttStatus::TT_ERROR_PACK_ZERO_ROWS => "TT_ERROR_PACK_ZERO_ROWS",
             ttStatus::TT_ERROR_LOOP_BOUND_SYMBOLIC => "TT_ERROR_LOOP_BOUND_SYMBOLIC",
             ttStatus::TT_TODO_LOOP_DEPTH => "TT_TODO_LOOP_DEPTH",

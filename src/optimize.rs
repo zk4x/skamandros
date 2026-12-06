@@ -1357,7 +1357,7 @@ pub fn verify(m: &MachineKernel) -> Result<(), ttStatus> {
                 MirOp::Unpacr { unit, count, .. } => {
                     if count == 0 {
                         eprintln!("libskamandros: {name} {at}: UNPACR unit {unit} has count 0");
-                        return Err(ttStatus::TT_ERROR_UNPACK_ZERO_DATUMS);
+                        return Err(ttStatus::TT_ERROR_UNPACK_ZERO_ELEMENTS);
                     }
                 }
                 MirOp::SetPackConfig { .. } => {}
