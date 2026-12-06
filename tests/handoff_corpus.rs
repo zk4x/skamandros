@@ -1,8 +1,13 @@
 // Copyright (C) 2026 zk4x
 // SPDX-License-Identifier: Apache-2.0
 
-//! A contract test over program text (owner order 2026-12-06; see `AGENTS.md`,
-//! "a wedge is a miscompilation"): no hang, no wedge, no wrong value.
+//! A corpus of hand-off and carry shapes written in the text language, each
+//! compiled through the C ABI and (if accepted) run on the simulator against a
+//! host reference. It is a fixed corpus, not a fuzzer: the pure-carried-page
+//! shapes, the adjacent store/load pair, the direct post-loop writer read and
+//! the two independent runtime bounds. Every case must be refused with a named
+//! status or produce the host value (owner order 2026-12-06: a wedge is a
+//! miscompilation).
 //!
 //! Every program here is written in the text language and fed through the C ABI
 //! on the simulator. Each case ends in exactly one of the two outcomes the order
@@ -343,7 +348,7 @@ endloop
 }
 
 #[test]
-fn every_text_is_refused_or_runs_correctly() {
+fn the_handoff_corpus_is_refused_or_correct() {
     if std::env::var_os("TT_HARDWARE").is_some() {
         panic!(
             "this contract test is simulator-only: a stalling launch strands a tile and every \
@@ -487,7 +492,7 @@ fn every_text_is_refused_or_runs_correctly() {
     }
 
     eprintln!(
-        "program contract: {} cases, {ran} ran, {refused} refused at compile time, {} findings",
+        "handoff corpus: {} cases, {ran} ran, {refused} refused at compile time, {} findings",
         cases.len(),
         findings.len()
     );
