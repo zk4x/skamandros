@@ -1,8 +1,8 @@
 // Copyright (C) 2026 zk4x
 // SPDX-License-Identifier: Apache-2.0
 
-//! The no-hang/no-wedge/no-wrong-value contract over program text (owner order
-//! 2026-12-06; see `AGENTS.md`, "a wedge is a miscompilation").
+//! A contract test over program text (owner order 2026-12-06; see `AGENTS.md`,
+//! "a wedge is a miscompilation"): no hang, no wedge, no wrong value.
 //!
 //! Every program here is written in the text language and fed through the C ABI
 //! on the simulator. Each case ends in exactly one of the two outcomes the order
@@ -346,12 +346,12 @@ endloop
 fn every_text_is_refused_or_runs_correctly() {
     if std::env::var_os("TT_HARDWARE").is_some() {
         panic!(
-            "the contract fuzzer is simulator-only: a stalling launch strands a tile and every \
+            "this contract test is simulator-only: a stalling launch strands a tile and every \
              later case is meaningless. Unset TT_HARDWARE (set TT_METAL_SIMULATOR instead)"
         );
     }
     if std::env::var_os("TT_METAL_SIMULATOR").is_none() {
-        eprintln!("no simulator requested (TT_METAL_SIMULATOR unset): nothing to fuzz");
+        eprintln!("no simulator requested (TT_METAL_SIMULATOR unset): no contract cases run");
         return;
     }
 
@@ -487,7 +487,7 @@ fn every_text_is_refused_or_runs_correctly() {
     }
 
     eprintln!(
-        "contract fuzz: {} cases, {ran} ran, {refused} refused at compile time, {} findings",
+        "program contract: {} cases, {ran} ran, {refused} refused at compile time, {} findings",
         cases.len(),
         findings.len()
     );
