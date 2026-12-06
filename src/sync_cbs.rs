@@ -1641,6 +1641,36 @@ impl Kernel {
                 );
                 return Err(ttStatus::TT_TODO_CB_READ_OUTSIDE_LOOP);
             };
+            // A mover that reads a cb after every loop cannot be ordered after
+            // the loop's last publish: its `wait` for one page is satisfied by
+            // the first push, it pops the page, and the loop's next trip then
+            // waits for a push that already went to the writer (AGENTS: a
+            // post-loop consumer reads a page published after the loop). The
+            // static form is also caught by the deadlock model; this check is
+            // independent of the trip count, so a launch-scalar bound (whose
+            // pipeline the model skips) is refused the same way.
+            // A second consumer is what makes it a race: the writer and the
+            // compute role then pop the same shared read pointer, so the
+            // writer's wait for one page can be satisfied by the publish the
+            // loop's trip 0 needs. A cb the writer alone drains one page per
+            // publish (page k popped once, in order) is not this shape.
+            let also_read_in_its_loop = p
+                .consumers
+                .iter()
+                .any(|c| c.cb == consumer.cb && !c.writer && !c.stack.is_empty());
+            if consumer.writer
+                && consumer.stack.is_empty()
+                && also_read_in_its_loop
+                && paths.iter().any(|path| !path.is_empty())
+            {
+                eprintln!(
+                    "libskamandros: cb {} ({:?}) is read by the writer at {} after a loop that writes it; a post-loop consumer must read a page published after the loop (store it to its own cb in the loop's role), not the loop-carried page: the one-page counter lets the writer pop the page the loop is still rewriting",
+                    consumer.cb,
+                    self.names.get(&consumer.cb),
+                    consumer.at
+                );
+                return Err(ttStatus::TT_ERROR_CB_BLOCK);
+            }
             let producer_depth = (0..=read_keys.len()).rev().find(|depth| {
                 paths
                     .iter()
