@@ -1,6 +1,6 @@
 Qwen fixture value ranges, derived from the real checkpoint files once
 (examples/models/Qwen3.5-27B-Q4_0.gguf, Qwen3.5-27B-Q4_0.pages.gguf,
-Qwen3.5-27B-bfp8T.pages.gguf; measured with gguf + numpy).
+Qwen3.5-27B-bfp8T.pages.gguf; measured with gguf + numpy, 2026-11-26).
 
 Q4_0 blk.0.attn_qkv.weight (raw Q4_0 blocks, 5120x10240):
   dequantised weights  min -0.3359  max 0.4512  mean ~0  sigma 0.0154

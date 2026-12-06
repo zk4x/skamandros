@@ -2,6 +2,7 @@ grid 4,1
 %px = param f32 4096
 %po = param f32 4096
 %bx = buffer f32 32,32
+%bt = buffer f32 32,32
 %bacc = buffer f32 32,32
 %bf = buffer f32 32,32
 %bo = buffer f32 32,32
@@ -68,7 +69,7 @@ grid 4,1
   %it = loop %istail
   %tail = sub %item %nh
   %qo = add %tail %nstart
-  copy 32,32 %bx [0] = %px [%qo]
-  copy 32,32 %po [%qo] = %bx [0]
+  copy 32,32 %bt [0] = %px [%qo]
+  copy 32,32 %po [%qo] = %bt [0]
   endloop
 endloop

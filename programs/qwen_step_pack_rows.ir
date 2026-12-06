@@ -1,5 +1,5 @@
 grid 1,1
-%px = param f32 2048
+%px = param f32 32768
 %psel = param f32 32768
 %po = param f32 1024
 %bx = buffer f32 32,32
