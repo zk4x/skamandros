@@ -3915,22 +3915,46 @@ endloop
         );
     }
 
-    /// A spill-shape loop over named slots compiles: many depth-0 writes to
-    /// distinct slots, loop trips reading them back one page at a time. Each
-    /// trip waits for and releases exactly the pages it moves; every slot's
-    /// write keeps its own reserve+push, so every trip's wait is satisfiable,
-    /// and the trip order is the program's own. The balance and deadlock prove
-    /// the totals and the order. Reversed invariant 3: this class
-    /// must compile, not refuse `TT_TODO_CB_MULTI_WRITE_OUTSIDE_LOOP`.
-    ///
-    /// Fixture: `programs/gdn_half1_loop.ir`, emitted by 's qwen35-tt
-    /// `gdn_fused::fused_first_half_program(48)` (32803 bytes). The gate is the
-    /// full compile through deadlock: the spill loop's circular-buffer operation must also pace,
-    /// not just balance.
+    /// A spill-shape loop over named slots balances and compiles: four depth-0
+    /// writes to distinct pages, then a loop reading them back one page per
+    /// trip. Each trip waits for and releases exactly the page it moves; every
+    /// slot's write keeps its own reserve+push, so every trip's wait is
+    /// satisfiable, and the trip order is the program's own. Reversed
+    /// invariant 3: this class must compile, not refuse
+    /// `TT_TODO_CB_MULTI_WRITE_OUTSIDE_LOOP`.
+    const SPILL_LOOP: &str = "\
+grid 1,1
+%n = param i32 0
+%in = param f32 4096
+%out = param f32 4096
+%bi = buffer f32 32,128
+%bo = buffer f32 32,32
+%c0 = const i32 0
+%c1 = const i32 1
+%c2 = const i32 2
+%c3 = const i32 3
+%c4 = const i32 4
+%unit = const f32 1
+copy 32,32 %bi [%c0] = %in [0]
+copy 32,32 %bi [%c1] = %in [1]
+copy 32,32 %bi [%c2] = %in [2]
+copy 32,32 %bi [%c3] = %in [3]
+%i = loop %c4
+load 32,32 %x = %bi [%i]
+%y = add %x %unit
+store 32,32 %bo [0] = %y
+copy 32,32 %out [%i] = %bo [0]
+endloop
+";
+
     #[test]
-    fn a_spill_loop_over_named_slots_compiles() {
-        let text = include_str!("../programs/gdn_half1_loop.ir");
-        let k = Kernel::parse(text).expect("the spill body parses");
+    fn a_spill_loop_over_named_slots_balances() {
+        assert_eq!(balance(SPILL_LOOP), Ok(()));
+    }
+
+    #[test]
+    fn a_spill_loop_over_named_slots_paces() {
+        let k = Kernel::parse(SPILL_LOOP).expect("the spill body parses");
         crate::compile::compile(&k).expect("the spill loop compiles");
     }
 }

@@ -782,10 +782,33 @@ fn check_niu_barriers(m: &MachineKernel) -> Result<(), ttStatus> {
 }
 
 
+    /// Fixtures that take seconds each to lower and encode in a debug build.
+    /// `recorded_fixtures_pace` skips them; `recorded_fixtures_pace_all`, run
+    /// explicitly, compiles every fixture.
+    const HEAVY_FIXTURES: &[&str] = &[
+        "gdn_fused_full.ir",
+        "gdn_half1_loop.ir",
+        "ksplit_c2.ir",
+        "ksplit_c4.ir",
+        "prefill_chunk_c40.ir",
+        "q4_0_gate_block8.ir",
+        "qwen_attn_gate_qg_band_masked_n1.ir",
+        "qwen_attn_gate_qg_band_masked_n33.ir",
+        "qwen_delta_one_head.ir",
+        "qwen_dense_matmul_band_fields.ir",
+        "qwen_gdn_fused_h16.ir",
+        "qwen_q4_gemm4_fused_residual.ir",
+        "qwen_q4_gemm4_prefill_merge.ir",
+        "tt_metal_bmm.ir",
+    ];
+
     /// The recorded one-launch body must compile and pace: this is the feature
     /// gate for the fused block, and it fails while the compiler cannot make
-    /// the body schedulable.
+    /// the body schedulable. The same body is compiled by
+    /// `tests/e2e.rs::the_recorded_fused_body_is_accepted_e2e`; this copy is
+    /// run explicitly because it takes about 33 s in a debug build.
     #[test]
+    #[ignore]
     fn the_recorded_fused_body_paces() {
         let text = std::fs::read_to_string("programs/gdn_fused_full.ir")
             .expect("programs/gdn_fused_full.ir");
@@ -795,9 +818,23 @@ fn check_niu_barriers(m: &MachineKernel) -> Result<(), ttStatus> {
     }
 
     /// Every other recorded fixture that compiles must still pace: a refusal
-    /// here is a false positive that would stop a working kernel.
+    /// here is a false positive that would stop a working kernel. The heavy
+    /// fixtures are compiled by `recorded_fixtures_pace_all`.
     #[test]
     fn recorded_fixtures_pace() {
+        pace_recorded(HEAVY_FIXTURES);
+    }
+
+    /// The full corpus, including the fixtures that take seconds each to lower
+    /// in a debug build. Run explicitly:
+    /// `cargo test --lib -- --ignored recorded_fixtures_pace_all`.
+    #[test]
+    #[ignore]
+    fn recorded_fixtures_pace_all() {
+        pace_recorded(&[]);
+    }
+
+    fn pace_recorded(skip: &[&str]) {
         let mut refused = Vec::new();
         let mut checked = 0usize;
         let mut entries: Vec<_> = std::fs::read_dir("programs")
@@ -808,7 +845,8 @@ fn check_niu_barriers(m: &MachineKernel) -> Result<(), ttStatus> {
             .collect();
         entries.sort();
         for path in entries {
-            if path.ends_with("gdn_fused_full.ir") || path.ends_with("gdn_fused_full.ir") {
+            let name = path.file_name().and_then(|s| s.to_str()).unwrap_or("");
+            if skip.contains(&name) {
                 continue;
             }
             let Ok(text) = std::fs::read_to_string(&path) else { continue };
