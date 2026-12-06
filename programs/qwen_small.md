@@ -416,14 +416,26 @@ const form against `semwait 3`/`semwaitfree 5,sempost 5` in the loop form), and
 the loop form sets seven unpack semaphores where the const form sets one. The
 seam wiring is symmetric on paper; the mechanism is not yet named.
 
-Status: **OPEN** (compiler). Not a fixture defect — the const form of the same
-body is exact on the card, so the loop/runtime-index form is a miscompilation.
+### Named and fixed (`skamandros 379e8ebd0`)
 
-Card, whole suite after every fixture fix: **58 fixtures run, 64 checked
-parameters green, 3 red, 1 compile refusal**, 2.16 s. Reds:
-`qwen_prefill_gdn_gate` p4 (above), `qwen_gdn_fused_h16` p15/p16 (7.263e0 of
-6.995e0). Refused: `qwen_bfp8_prefill_mcast` (`TT_INTERNAL_BUG`, expand
-arrival).
+The `Dst` split is the defect. tt-metal's 32-bit transpose is **in place at one
+`dst_index`** (`llk_math_transpose_dest.h`: `MOVD2B` Dst->SrcB, `TRNSPSRCB`,
+`MOVB2D` back into the same Dst, then `MOVA2D` for the low halves), but
+`alloc.rs::dst_segments` opened a new segment at the first `MOVB2D` (a write
+after reads), so one virtual `Dst` became five lifetimes. Constant indices put
+all five on slot 0 (accidentally right); inside a loop the loop extension keeps
+slot 0 busy and the write half takes slot 1, so the transpose reads `dst0` and
+writes `dst1` and faces 1..3's hi reads follow the write half: exactly the
+right-face region above. `Movb2d`/`Mova2d` now join the in-place set, one
+lifetime. Gate: `alloc::tests::an_in_place_transpose_is_one_dst_lifetime_and_one_slot`
+(5 lifetimes before, 1 after).
+
+Card: `qwen_prefill_gdn_gate.ir` p4 **VALUE-GREEN**, worst 1.565e-4 of
+2.685e-1 (tol 2.685e-4), 0 over — previously 992 of 2048 lanes over.
+
+Card, whole suite: **58 fixtures run, 65 checked parameters green, 2 red, 1
+compile refusal**. Reds: `qwen_gdn_fused_h16` p15/p16 (7.263e0 of 6.995e0).
+Refused: `qwen_bfp8_prefill_mcast` (`TT_INTERNAL_BUG`, expand arrival).
 
 Harness additions used by the above (kept, they are the "a failing gate prints
 the artifact" rule): `QWEN_DUMP=<n>` prints the first `n` mismatching lanes, and
