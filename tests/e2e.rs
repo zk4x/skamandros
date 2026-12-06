@@ -18060,6 +18060,7 @@ grid 1,1
 %px = param f32 2048
 %po = param_mut f32 1024
 %bs = buffer f32 32,32
+%bo = buffer f32 32,32
 %c1 = const f32 1
 %c2 = const i32 2
 load 32,32 %v0 = %px [0]
@@ -18069,7 +18070,9 @@ store 32,32 %bs [0] = %v0
   %y = add %x %c1
   store 32,32 %bs [0] = %y
 endloop
-copy 32,32 %po [0] = %bs [0]
+load 32,32 %z = %bs [0]
+store 32,32 %bo [0] = %z
+copy 32,32 %po [0] = %bo [0]
 ";
     let host: Vec<f32> = (0..2048).map(|i| i as f32 * 0.25).collect();
     let bytes: Vec<u8> = host.iter().flat_map(|v| v.to_le_bytes()).collect();
