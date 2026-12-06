@@ -451,8 +451,6 @@ impl Mover<'_> {
                 dtype: info.dtype,
                 page,
                 len: 1,
-                // The compiler's staged page is handed off one at a time.
-                block: None,
             },
         ));
         self.names.push((cb, name));

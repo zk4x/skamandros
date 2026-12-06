@@ -469,21 +469,6 @@ impl Kernel {
                 }
             }
         }
-        // The lowering places a loop's page index inside the block, so the derived
-        // number goes back into the cb op.
-        for (cb, pages) in &*block {
-            if let Op::Cb {
-                dtype, page, len, ..
-            } = *self.at(*cb)
-            {
-                self.ops[*cb].op = Op::Cb {
-                    dtype,
-                    page,
-                    len,
-                    block: Some(*pages),
-                };
-            }
-        }
         Ok(())
     }
 
@@ -866,17 +851,6 @@ impl Kernel {
             // named (the steady state wraps inside it) and place per-access
             // hand-offs instead.
             p.block.remove(&cb);
-            if let Op::Cb {
-                dtype, page, len, ..
-            } = *self.at(cb)
-            {
-                self.ops[cb].op = Op::Cb {
-                    dtype,
-                    page,
-                    len,
-                    block: None,
-                };
-            }
             p.rings.insert(
                 cb,
                 Ring {
@@ -1287,22 +1261,6 @@ impl Kernel {
                     }
                 }
                 for (cb, (pages, first, last, scope)) in decided {
-                    if let Op::Cb {
-                        dtype, page, len, ..
-                    } = *self.at(cb)
-                    {
-                        // One reservation holds every page, so the write pointer
-                        // does not advance between them and the page index must
-                        // place each page inside the reservation (`lower`: a stated
-                        // block whose page index is a loop value is scaled by the
-                        // page).
-                        self.ops[cb].op = Op::Cb {
-                            dtype,
-                            page,
-                            len,
-                            block: Some(pages),
-                        };
-                    }
                     block.insert(cb, pages);
                     let mut first_stack = scope.clone();
                     first_stack.push(first);
@@ -2603,32 +2561,25 @@ fn dedup_pushes(k: &mut Kernel) -> Result<(), ttStatus> {
     Ok(())
 }
 
-/// Prove that every read of a block cb happens while its block is visible.
-///
-/// The block is made visible by its one `Wait` and released by its one `Pop`;
-/// a read between them sees the whole block, and every page of it may be read
-/// as often as the body likes. A read after the pop has no page to index, so it
-/// is refused here. The check is a linear walk in program order: the loops below
-/// a hoisted wait re-read the same visible pages, and a body that opens its own
-/// wait does so before its first read.
-/// Prove that no read of a block cb happens while its pages are unhanded.
+/// Prove that no read of a cb happens while its pages are unhanded.
 ///
 /// A whole-block read is covered by its body's one wait: every page of the
 /// block must be visible. A partial read keeps its own per-access hand-off,
 /// so it is covered by exactly the pages it moves. Either way a read after
 /// its pop is refused here, linearly in program order.
 fn check_block_reads(k: &Kernel) -> Result<(), ttStatus> {
+    // The hand-off width of each cb is on its `Wait`/`Pop`, the ops the
+    // compiler itself inserted: a hand-off of more than one page is a block,
+    // and a whole-block read needs all of it visible.
     let mut blocks: BTreeMap<OpId, u32> = BTreeMap::new();
-    for (id, op) in k.ops() {
-        if let Op::Cb {
-            block: Some(pages), ..
-        } = *op
-        {
-            blocks.insert(id, pages);
+    for (_, op) in k.ops() {
+        if let Op::Wait { cb, n } | Op::Pop { cb, n } = *op {
+            if n > 1 {
+                let entry = blocks.entry(cb).or_insert(0);
+                *entry = (*entry).max(n);
+            }
         }
     }
-    // The pages a read needs visible: the whole block for a whole-block
-    // read, exactly its own pages for a per-access partial read.
     let needed = |k: &Kernel, at: OpId, cb: OpId| -> Result<u32, ttStatus> {
         let pages = blocks[&cb];
         let moved = access_pages(k, at)?;

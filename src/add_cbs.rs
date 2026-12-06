@@ -72,7 +72,6 @@ pub fn add_cbs(k: &mut Kernel) -> Result<(), ttStatus> {
                 dtype,
                 page: [32, 32],
                 len: 1,
-                block: None,
             },
         );
         k.names.insert(cb, format!("cb{n}"));

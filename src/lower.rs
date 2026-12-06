@@ -4712,7 +4712,6 @@ fn emit_cb_base(
     m: &mut MachineKernel,
     core: Core,
     cb: Cb,
-    field: i32,
     cfg: u16,
     offset: u32,
     extra: Option<u8>,
@@ -4723,7 +4722,7 @@ fn emit_cb_base(
         return Err(ttStatus::TT_ERROR_BUFFER_OFFSET_OVERFLOW);
     }
     let units = offset / 16;
-    let at = i32::from(cb.0) * crate::riscv::cb::STRIDE as i32 + field;
+    let cb_at = i32::from(cb.0) * crate::riscv::cb::STRIDE as i32;
     match unpack_unit {
         Some(unit) => m.push(core, MirOp::WaitUnpacker { unit }),
         None => m.push(core, MirOp::WaitPacker),
@@ -4744,12 +4743,34 @@ fn emit_cb_base(
             );
         }
     }
+    // The page's base is the buffer's own base, not the moving fifo pointer:
+    // `LIMIT - SIZE` is page zero (`riscv::cb::interface` sets `limit =
+    // base + size`). The program's index is an absolute page of the buffer
+    // (`load 32,32 %x = %cb[4]` is the fifth 32x32 tile), so this is the only
+    // base that can make it so.
     m.push(
         core,
         MirOp::Lw {
             reg: reg::T0,
             base: reg::A6,
-            at,
+            at: cb_at + crate::riscv::cb::LIMIT,
+        },
+    );
+    m.push(
+        core,
+        MirOp::Lw {
+            reg: reg::T2,
+            base: reg::A6,
+            at: cb_at + crate::riscv::cb::SIZE,
+        },
+    );
+    m.push(
+        core,
+        MirOp::IArith {
+            op: IOp::Sub,
+            d: reg::T0,
+            a: reg::T0,
+            b: reg::T2,
         },
     );
     m.push(
@@ -4881,16 +4902,7 @@ pub(crate) fn push_unpack_base(
         1 => thcon::THCON_SEC1_REG3_Base_address.addr32(),
         _ => return Err(ttStatus::TT_ERROR_UNPACR),
     };
-    emit_cb_base(
-        m,
-        Core::Unpack,
-        cb,
-        crate::riscv::cb::RD_PTR,
-        cfg,
-        offset,
-        extra,
-        Some(unit),
-    )
+    emit_cb_base(m, Core::Unpack, cb, cfg, offset, extra, Some(unit))
 }
 
 /// Point the packer at a cb page: the Blackhole instruction sequence, or
@@ -4910,7 +4922,6 @@ pub(crate) fn push_pack_base(
         m,
         Core::Pack,
         cb,
-        crate::riscv::cb::WR_PTR,
         thcon::THCON_SEC0_REG1_L1_Dest_addr.addr32(),
         offset,
         extra,
@@ -4949,39 +4960,12 @@ fn page_offset(
         );
         return Err(ttStatus::TT_ERROR_BUFFER_OFFSET_OVERFLOW);
     }
-    let cb = *plan
-        .cb
-        .get(&buffer)
-        .ok_or(ttStatus::TT_ERROR_BUFFER_NOT_PLACED)?;
-    // The address form depends on whether the cb's pages are handed off
-    // together or one at a time:
-    //
-    // * a **block** (`Op::Cb { block: Some(_) }`, derived by `sync_cbs`) holds
-    //   a reservation's pages at a fixed base while they are filled, so the
-    //   fifo pointer *is* the reservation's base and `pointer + index` names
-    //   the page. Keep the original form.
-    // * a cb handed off **one page per push/pop** advances its fifo pointer on
-    //   every hand-off (`riscv::cb::advance`), and the encoder adds that
-    //   pointer to every page offset. The operand is an index into the cb
-    //   (`NOTES` (28), the owner's rule), so the address must be the cb's base
-    //   plus the index; the pointer only paces. `cancel_fifo_pointer` subtracts
-    //   the pointer's distance past the base from the offset register.
-    // * a **one-page** cb cannot move between pages (`advance` wraps at
-    //   `fifo_limit`), so its pointer is its base and the constant form already
-    //   names the page -- no register and no cancellation.
-    let blockless = !matches!(*k.at(buffer), Op::Cb { block: Some(_), .. });
-    let cancel = blockless && m.cbs.get(cb).map(|info| info.len).unwrap_or(1) > 1;
-    let field = match core {
-        Core::Pack => crate::riscv::cb::WR_PTR,
-        Core::Unpack => crate::riscv::cb::RD_PTR,
-        _ => {
-            eprintln!(
-                "libskamandros: {}: page offset of buffer {buffer} in role {core:?}, which has no fifo pointer",
-                ttStatus::TT_INTERNAL_BUG
-            );
-            return Err(ttStatus::TT_INTERNAL_BUG);
-        }
-    };
+    // The page's base is the buffer's own base (`emit_cb_base` reads
+    // `LIMIT - SIZE`), and the index is an absolute page of the buffer, in
+    // units of the access's own shape (`load 32,32 %x = %cb[4]` is the fifth
+    // 32x32 tile; `load 1,32 %x = %cb[4]` is its fifth row). There is one
+    // address form: `base + index * unit_bytes`. The fifo pointer paces the
+    // hand-offs; it does not address.
     match k.const_i32(offset) {
         Some(n) if n >= 0 => {
             // A constant page index is a byte offset: `push_unpack_base` /
@@ -4989,33 +4973,12 @@ fn page_offset(
             let n = u32::try_from(n)
                 .ok()
                 .ok_or(ttStatus::TT_ERROR_PARAM_OFFSET_OVERFLOW)?;
-            if cancel {
-                // The cb advances its pointer, so the page's offset is a
-                // register even for a constant index: `index * units` then
-                // minus the pointer's distance past the base.
-                let reg = scratch.take()?;
-                let units = n
-                    .checked_mul(page_bytes)
-                    .ok_or(ttStatus::TT_ERROR_PARAM_OFFSET_OVERFLOW)?
-                    / 16;
-                m.push(core, MirOp::Li { reg, value: units });
-                cancel_fifo_pointer(m, core, scratch, reg, cb, field)?;
-                Ok((0, Some(reg)))
-            } else {
-                n.checked_mul(page_bytes)
-                    .map(|bytes| (bytes, None))
-                    .ok_or(ttStatus::TT_ERROR_PARAM_OFFSET_OVERFLOW)
-            }
+            n.checked_mul(page_bytes)
+                .map(|bytes| (bytes, None))
+                .ok_or(ttStatus::TT_ERROR_PARAM_OFFSET_OVERFLOW)
         }
         _ => {
-            // A cb operand's index is an index into the cb, in units of the
-            // access's own shape (`NOTES` (28), the owner's rule): `%cb [2]`
-            // with a `32,32` access is the cb's third tile, with a `1,32`
-            // access its third row. It is the same for a register as for a
-            // constant — nothing in program text is decorative, and the
-            // translator never drops an operand.
-            // A run-time index: `tile_index * page_units`, in the unpack role, as
-            // tt-metal's `get_tile_l1_byte_address` does for its own argument.
+            // A run-time index: `index * page_units`, added to the same base.
             // The index register stays taken: two operands of one op need two
             // distinct pages, and the caller's pool is what keeps them apart.
             let index = scratch.take()?;
@@ -5051,107 +5014,9 @@ fn page_offset(
                 m.push(core, op);
             }
             scratch.give(scale);
-            if cancel {
-                cancel_fifo_pointer(m, core, scratch, index, cb, field)?;
-            }
             Ok((0, Some(index)))
         }
     }
-}
-
-/// Turn a page-scaled index register into an offset the encoder's
-/// `pointer + offset` lands on the cb's `index`-th page: subtract the fifo
-/// pointer's distance past the cb's base, in the word's 16-byte units.
-///
-/// The pointer is a byte address in `[base, base + size)`, and `advance`
-/// (`riscv.rs`) only ever moves it by whole pages and wraps it at `fifo_limit`,
-/// so `pointer - base` is an exact multiple of 16. The interface already holds
-/// the base as `fifo_limit - fifo_size` (`riscv::cb::interface` sets
-/// `limit = base + size`), so this reads the two words instead of the compiler
-/// tracking pushes and pops across loops and later passes.
-fn cancel_fifo_pointer(
-    m: &mut MachineKernel,
-    core: Core,
-    scratch: &mut Pool,
-    index: u8,
-    cb: Cb,
-    field: i32,
-) -> Result<(), ttStatus> {
-    let base = scratch.take()?;
-    let ptr = scratch.take()?;
-    let at = u32::from(cb.0) as i32 * crate::riscv::cb::STRIDE as i32;
-    // base = fifo_limit - fifo_size
-    m.push(
-        core,
-        MirOp::Lw {
-            reg: base,
-            base: reg::A6,
-            at: at + crate::riscv::cb::LIMIT,
-        },
-    );
-    m.push(
-        core,
-        MirOp::Lw {
-            reg: ptr,
-            base: reg::A6,
-            at: at + crate::riscv::cb::SIZE,
-        },
-    );
-    m.push(
-        core,
-        MirOp::IArith {
-            op: IOp::Sub,
-            d: base,
-            a: base,
-            b: ptr,
-        },
-    );
-    // ptr = the pointer the base write will add, in 16-byte units past base
-    m.push(
-        core,
-        MirOp::Lw {
-            reg: ptr,
-            base: reg::A6,
-            at: at + field,
-        },
-    );
-    m.push(
-        core,
-        MirOp::IArith {
-            op: IOp::Sub,
-            d: ptr,
-            a: ptr,
-            b: base,
-        },
-    );
-    m.push(
-        core,
-        MirOp::Li {
-            reg: base,
-            value: 4,
-        },
-    );
-    m.push(
-        core,
-        MirOp::IArith {
-            op: IOp::Srl,
-            d: ptr,
-            a: ptr,
-            b: base,
-        },
-    );
-    m.push(
-        core,
-        MirOp::IArith {
-            op: IOp::Sub,
-            d: index,
-            a: index,
-            b: ptr,
-        },
-    );
-    scratch.give(base);
-    scratch.give(ptr);
-    Ok(())
 }
 
 /// `SrcA op SrcB -> Dst` with `SrcB` broadcast: tt-metal's
@@ -8869,7 +8734,7 @@ fn strip_blocks(k: &Kernel, banks: u32) -> Result<(Option<Kernel>, Strips), ttSt
         let Op::Cb {
             dtype,
             page,
-            block: Some(pages),
+            len: pages,
             ..
         } = *op
         else {
@@ -9195,42 +9060,11 @@ fn copy_to(
     }
     let value = pool.take()?;
     // The cb side's offset names a page: `copy 32,32 %ba [i]` fills page `i`
-    // of the reservation, which is how eight reads land in eight pages before
-    // one `push 8` publishes them (tt-metal's `reader_bmm_tile_layout.cpp:76-113`,
-    // where the write offset advances by a tile within one `cb_reserve_back`).
-    //
-    // A constant index is honoured, because that is what `sync_cbs` derives the
-    // block from: those pages are reserved and published together, so the write
-    // pointer does not move between them and the index is the only thing that
-    // places the page. A dynamic index names no block (its count would change
-    // per iteration), the cb keeps one page per publish, and the pointer
-    // already places it -- adding the index there would count the page twice.
-    //
-    // That last sentence is true only when one segment reads the cb. A
-    // writer copy drains the page the fifo read pointer names, so a dynamic
-    // src page on a non-block cb is silently dropped here and the DMA reads
-    // the fifo front whatever the index names. When the writer segment is
-    // the cb's only reader the front is the intended page: each pop takes
-    // what the single producer just published, in program order (the deep
-    // mover copies, the band div/mod body). When another segment reads the
-    // same cb — the compute segment's loads beside the writer's spill
-    // copies in the fused split's run-4 shape — the pops interleave across
-    // cores with no cross-segment ordering (no Pack→Writer seam edge;
-    // pacing is per-stream), so the front is whichever consumer lost the
-    // race: wrong values even when it completes, and the wedge the split
-    // hung on. A block cb's dynamic index is placed by `cb_page_reg` below
-    // instead, so only the shared-fifo non-block writer shape refuses.
-    if !inbound
-        && k.const_i32(page_offset).is_none()
-        && !matches!(*k.at(buffer), Op::Cb { block: Some(_), .. })
-        && cb_read_segments(k, buffer).count_ones() > 1
-    {
-        eprintln!(
-            "libskamandros: {}: copy of {src} -> {dst}: the cb page {page_offset:?} is not a constant, and the cb is read in more than one segment, so the writer drains whichever page the fifo front holds",
-            ttStatus::TT_ERROR_COPY_CB_PAGE
-        );
-        return Err(ttStatus::TT_ERROR_COPY_CB_PAGE);
-    }
+    // of the buffer, which is how eight reads land in eight pages before one
+    // `push 8` publishes them (tt-metal's `reader_bmm_tile_layout.cpp:76-113`).
+    // A constant page is placed by `cb_page` and a run-time one by
+    // `cb_page_reg`; the address is the buffer's base plus that page, so the
+    // fifo pointer's position never enters it.
     let page_index = match k.const_i32(page_offset) {
         Some(0) => None,
         Some(_) => Some(page_offset),
@@ -9289,16 +9123,12 @@ fn copy_to(
             // (`tests/e2e.rs::a_dynamic_row_copy_reads_every_row`). Only a
             // single-page cb can be addressed this way: `row_within` keeps the
             // row's low five bits, so a page index on top would be lost.
-            let cb_lane = match k.const_i32(page_offset) {
+            let cb_row = k
+                .const_i32(page_offset)
+                .and_then(|n| u32::try_from(n).ok());
+            let cb_lane = match cb_row {
                 Some(_) => None,
                 None => {
-                    if !matches!(*k.at(buffer), Op::Cb { block: None, .. }) {
-                        eprintln!(
-                            "libskamandros: {}: copy of {src} -> {dst}: row unit at dynamic page offset {page_offset:?} of a multi-page cb: the row's page cannot be named",
-                            ttStatus::TT_TODO_MULTI_LANE
-                        );
-                        return Err(ttStatus::TT_TODO_MULTI_LANE);
-                    }
                     let lane = pool.take()?;
                     scalar_with(
                         k,
@@ -9317,8 +9147,8 @@ fn copy_to(
                 }
             };
             let narrowed = narrow_pair(
-                &mut ops, &mut pool, inbound, cb, block, dtype, page_unit, run, value, cb_lane,
-                m.target, planned,
+                &mut ops, &mut pool, inbound, cb, block, dtype, page_unit, page_bytes, run, value,
+                cb_lane, cb_row, m.target, planned,
             );
             if let Some(lane) = cb_lane {
                 pool.give(lane);
@@ -9338,9 +9168,7 @@ fn copy_to(
             // `noc_async_read_page` per tile of `cb_reserve_back`'s block
             // (`reader_bmm_tile_layout.cpp`).
             let mut cb_page_reg = None;
-            if k.const_i32(page_offset).is_none()
-                && matches!(*k.at(buffer), Op::Cb { block: Some(_), .. })
-            {
+            if k.const_i32(page_offset).is_none() {
                 let off = pool.take()?;
                 scalar_with(
                     k,
@@ -9439,9 +9267,11 @@ fn copy_to(
                 block,
                 dtype,
                 page_unit,
+                page_bytes,
                 run,
                 value,
                 Some(counter),
+                None,
                 m.target,
                 planned,
             )?;
@@ -10675,12 +10505,7 @@ fn expand_to(
     // unchanged, so the leader still cannot overwrite a page a receiver
     // has not consumed.
     if !pull {
-        let page_addr = pool.take()?;
-        ops.push(MirOp::Lw {
-            reg: page_addr,
-            base: reg::A6,
-            at: (u32::from(cb.0) * crate::riscv::cb::STRIDE) as i32 + crate::riscv::cb::WR_PTR,
-        });
+        let page_addr = push_cb_base(&mut ops, &mut pool, cb)?;
         for chunk in 0..chunks {
             if chunk > 0 {
                 let step = per
@@ -10868,12 +10693,7 @@ fn expand_to(
     // the leader's endpoint is already in `lead`. One read barrier for
     // the block, before the unpacker consumes it.
     if pull {
-        let page_addr = pool.take()?;
-        ops.push(MirOp::Lw {
-            reg: page_addr,
-            base: reg::A6,
-            at: (u32::from(cb.0) * crate::riscv::cb::STRIDE) as i32 + crate::riscv::cb::WR_PTR,
-        });
+        let page_addr = push_cb_base(&mut ops, &mut pool, cb)?;
         for chunk in 0..chunks {
             if chunk > 0 {
                 let step = per
@@ -11276,9 +11096,11 @@ fn narrow_pair(
     block: i32,
     dtype: crate::ir::DType,
     page_unit: RegShape,
+    page_bytes: u32,
     run: crate::ir::Dim,
     value: u8,
     lane: Option<u8>,
+    cb_row: Option<u32>,
     target: Target,
     plan: Option<&RequestPlan>,
 ) -> Result<(), ttStatus> {
@@ -11413,17 +11235,77 @@ fn narrow_pair(
         a: within,
         b: second,
     });
-    // The cb side: contiguous in a row page, and the tile's own row in a tile
-    // page — the lane's row, or row 0 for a single unit.
+    // The cb side's offset counts rows. Fold it into one byte offset from the
+    // buffer's base: `page * page_bytes + row_byte`. A tile page holds 32 rows,
+    // a row page one. Keeping it in one register leaves the mover's pool as
+    // free as it was before the page was named.
+    let rows_per_page: u32 = if page_unit == RegShape::Tile { 32 } else { 1 };
     let cb_reg = pool.take()?;
-    match (page_unit, lane) {
-        (RegShape::Tile, Some(counter)) => {
-            row_within(ops, pool, counter, cb_reg, 2 * face, row_bytes)?;
+    match lane {
+        Some(counter) => {
+            if rows_per_page == 1 {
+                let s = pool.take()?;
+                ops.push(MirOp::Li {
+                    reg: s,
+                    value: page_bytes,
+                });
+                ops.push(MirOp::IArith {
+                    op: IOp::Mul,
+                    d: cb_reg,
+                    a: counter,
+                    b: s,
+                });
+                pool.give(s);
+            } else {
+                row_within(ops, pool, counter, cb_reg, 2 * face, row_bytes)?;
+                let d = pool.take()?;
+                let s = pool.take()?;
+                ops.push(MirOp::Li {
+                    reg: s,
+                    value: rows_per_page,
+                });
+                ops.push(MirOp::IArith {
+                    op: IOp::Div,
+                    d: d,
+                    a: counter,
+                    b: s,
+                });
+                ops.push(MirOp::Li {
+                    reg: s,
+                    value: page_bytes,
+                });
+                ops.push(MirOp::IArith {
+                    op: IOp::Mul,
+                    d: d,
+                    a: d,
+                    b: s,
+                });
+                ops.push(MirOp::IArith {
+                    op: IOp::Add,
+                    d: cb_reg,
+                    a: cb_reg,
+                    b: d,
+                });
+                pool.give(s);
+                pool.give(d);
+            }
         }
-        _ => ops.push(MirOp::Li {
-            reg: cb_reg,
-            value: 0,
-        }),
+        None => {
+            let n = cb_row.unwrap_or(0);
+            let byte = if rows_per_page == 1 {
+                n.saturating_mul(page_bytes)
+            } else {
+                let row = n % rows_per_page;
+                let within = (row / 16) * (2 * face) + (row % 16) * row_bytes;
+                (n / rows_per_page)
+                    .saturating_mul(page_bytes)
+                    .saturating_add(within)
+            };
+            ops.push(MirOp::Li {
+                reg: cb_reg,
+                value: byte,
+            });
+        }
     }
     emit_request(
         ops,
@@ -11681,6 +11563,36 @@ fn interleaved_address(
     Ok((lo, hi))
 }
 
+/// Take a register holding the cb's page-zero address: `LIMIT - SIZE`, the
+/// buffer's own base. The fifo pointer paces hand-offs; it does not address.
+/// `LOAD`/`STORE` build the same base in `emit_cb_base`, and `expand`/`copy`
+/// use this one, so every emitter names a page the one way the IR means it:
+/// `base + index * unit_bytes`.
+fn push_cb_base(ops: &mut Vec<MirOp>, pool: &mut Pool, cb: Cb) -> Result<u8, ttStatus> {
+    use crate::riscv::cb::{LIMIT, SIZE, STRIDE};
+    let base = pool.take()?;
+    let size = pool.take()?;
+    let at = (u32::from(cb.0) * STRIDE) as i32;
+    ops.push(MirOp::Lw {
+        reg: base,
+        base: reg::A6,
+        at: at + LIMIT,
+    });
+    ops.push(MirOp::Lw {
+        reg: size,
+        base: reg::A6,
+        at: at + SIZE,
+    });
+    ops.push(MirOp::IArith {
+        op: IOp::Sub,
+        d: base,
+        a: base,
+        b: size,
+    });
+    pool.give(size);
+    Ok(base)
+}
+
 /// One NoC request as the mover's own program: the parameter's range base plus
 /// the access unit index in `page` (whose parameter page and inside byte
 /// [`interleaved_address`] resolves), the cb's page pointer, the ten initiator
@@ -11712,7 +11624,6 @@ fn emit_request(
             ops, pool, inbound, cb, block, bytes, page, within, cb_offset,
         );
     }
-    use crate::riscv::cb::{RD_PTR, STRIDE, WR_PTR};
     use tt_isa::arch::blackhole::noc::niu::{CMD_RD, CMD_WR, RESP_MARKED, STATIC_VC_1, initiator};
     if bytes == 0 || bytes > tt_isa::arch::blackhole::noc::niu::MAX_REQUEST_BYTES {
         eprintln!(
@@ -11725,15 +11636,10 @@ fn emit_request(
     // Every parameter is a table of channel bases, a count and a page: one
     // entry per DRAM channel, always.
     let (lo, hi) = interleaved_address(ops, pool, block, page, bytes, within, plan)?;
-    let page = pool.take()?;
-    // A read from DRAM publishes into the cb (its write pointer); a write to
-    // DRAM drains the page the cb's read pointer names.
-    let field = if inbound { WR_PTR } else { RD_PTR };
-    ops.push(MirOp::Lw {
-        reg: page,
-        base: reg::A6,
-        at: (u32::from(cb.0) * STRIDE) as i32 + field,
-    });
+    // A read from DRAM publishes into the cb; a write to DRAM drains it. Both
+    // start at the buffer's own page-zero base; the index the copy names is an
+    // absolute page of that buffer.
+    let page = push_cb_base(ops, pool, cb)?;
     if let Some(offset) = cb_offset {
         ops.push(MirOp::IArith {
             op: IOp::Add,
@@ -11891,7 +11797,6 @@ fn emit_request_quasar(
     use crate::quasar_mover::{
         MISC_WRITE, READ_BUFFER, REQ_VC, RESP_VC_READ, RESP_VC_WRITE, WRITE_BUFFER, register,
     };
-    use crate::riscv::cb::{RD_PTR, STRIDE, WR_PTR};
     if bytes == 0 || bytes > crate::quasar_mover::Mover::MAX_BYTES {
         eprintln!(
             "libskamandros: {}: Quasar request of {bytes} bytes from cb {cb:?} (block {block}, page register {page}) is outside 1..={}",
@@ -11942,13 +11847,7 @@ fn emit_request_quasar(
     // Every parameter is a table of channel bases: the address is resolved on
     // the core from the page index. See [`interleaved_address`].
     let (lo, hi) = interleaved_address(ops, pool, block, page, bytes, within, None)?;
-    let page = pool.take()?;
-    let field = if inbound { WR_PTR } else { RD_PTR };
-    ops.push(MirOp::Lw {
-        reg: page,
-        base: reg::A6,
-        at: (u32::from(cb.0) * STRIDE) as i32 + field,
-    });
+    let page = push_cb_base(ops, pool, cb)?;
     if let Some(offset) = cb_offset {
         ops.push(MirOp::IArith {
             op: IOp::Add,

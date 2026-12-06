@@ -635,12 +635,12 @@ copy 32,32 %px [0] = %bs [0]
     compile::compile(&k).expect("a one-page carried cb compiles");
 }
 
-/// The same carry over a **two-page** cb, each trip at its own run-time page:
-/// refused by `TT_ERROR_COPY_CB_PAGE`, because the publish copy names no
-/// constant page and the cb is read in more than one segment, so the writer
-/// would drain whichever page the fifo front holds. This is the boundary that
-/// stops `gdn_chunk::scan_all_tiles`'s `Kt * Vt`-page carry (`zyx2`
-/// `NOTES.md` A2).
+/// The same carry over a **two-page** cb, each trip at its own run-time page.
+/// The page is no longer a refusal: `%bs [%k]` names the k-th page of the
+/// buffer under the one address form, so a run-time writer page is placed by
+/// its index. What still refuses this body is its role cycle (the pack fills
+/// the page the body then rewrites, with no headroom), which the pacing model
+/// reports as `TT_ERROR_PACING_DEADLOCK` — the same known B1 carry shape.
 #[test]
 fn a_carry_of_more_than_one_page_at_a_run_time_index_is_refused() {
     const PROGRAM: &str = "\
@@ -665,8 +665,8 @@ endloop
     let k = Kernel::parse(PROGRAM).expect("the two-page carry parses");
     assert_eq!(
         compile::compile(&k).err(),
-        Some(ttStatus::TT_ERROR_COPY_CB_PAGE),
-        "a multi-page carry published at a run-time page is refused"
+        Some(ttStatus::TT_ERROR_PACING_DEADLOCK),
+        "the page is allowed; the carry's role cycle is the refusal"
     );
 }
 
@@ -2863,13 +2863,14 @@ endloop
     compile::compile(&k).expect("a run-time index is not refused");
 }
 
-/// A writer copy whose cb page is a run-time value is refused: the request
-/// drains the page the fifo read pointer names, so the named page is silently
-/// dropped and the DMA reads the fifo front. The fused split's run-4 spill
-/// (unrolled `copy DRAM[dyn] = CB[dyn]`) passed every check in that shape and
-/// hung the writer, starving the compute segment's own pops of the same fifo.
+/// A writer copy whose cb page is a run-time value. The page is no longer a
+/// refusal: the request starts at the buffer's base and adds `index *
+/// page_bytes`, so `%bo [%k]` drains the page it names, not whatever the fifo
+/// front holds. This body still has a role cycle (the pack writes pages the
+/// same loop reads), which the pacing model refuses as
+/// `TT_ERROR_PACING_DEADLOCK`; that is the remaining boundary, not the page.
 #[test]
-fn a_dynamic_writer_cb_page_is_refused() {
+fn a_dynamic_writer_cb_page_reaches_the_pacing_model() {
     const PROGRAM: &str = "\
 grid 1,1
 %in = param f32 2048
@@ -2892,8 +2893,8 @@ endloop
 ";
     let k = Kernel::parse(PROGRAM).expect("the program parses");
     assert_eq!(
-        compile::compile(&k).expect_err("a dynamic writer cb page"),
-        ttStatus::TT_ERROR_COPY_CB_PAGE
+        compile::compile(&k).expect_err("the body's role cycle"),
+        ttStatus::TT_ERROR_PACING_DEADLOCK
     );
 }
 

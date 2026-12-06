@@ -120,16 +120,11 @@ fn plan(k: &Kernel) -> Vec<Resident> {
         if disqualified.get(buffer).copied().unwrap_or(false) {
             continue;
         }
-        // The declaration: only an unblocked single-shape page qualifies.
+        // The declaration: a single-shape page qualifies. (The block flag this
+        // used to test is gone: `reside` runs before `sync_cbs` derives the
+        // hand-off widths, so it was never set here anyway.)
         let (page, len) = match *k.at(*buffer) {
-            Op::Cb {
-                page, len, block, ..
-            } => {
-                if block.is_some() {
-                    continue;
-                }
-                (page, len)
-            }
+            Op::Cb { page, len, .. } => (page, len),
             _ => continue,
         };
         let _ = (page, len);
@@ -263,7 +258,6 @@ fn apply(k: &mut Kernel, plans: &[Resident]) -> Result<(), ttStatus> {
                     dtype,
                     page,
                     len,
-                    block: None,
                 },
             );
             k.names.insert(cb, name);

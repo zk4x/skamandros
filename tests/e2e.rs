@@ -1553,7 +1553,7 @@ grid 1,1
 %o = mul %i %step
 %j = loop %one
 %k = loop %one
-copy 32,32 %bi [0] = %in [%o]
+copy 32,32 %bi [%o] = %in [%o]
 copy 32,32 %out [%o] = %bi [%o]
 endloop
 endloop
@@ -1577,7 +1577,7 @@ grid 1,1
 %k = loop %one
 %l = loop %one
 %m = loop %one
-copy 32,32 %bi [0] = %in [%o]
+copy 32,32 %bi [%o] = %in [%o]
 copy 32,32 %out [%o] = %bi [%o]
 endloop
 endloop

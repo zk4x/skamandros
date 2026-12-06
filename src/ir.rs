@@ -527,11 +527,6 @@ pub enum Op {
         page: [Dim; 2],
         /// Pages in the cb.
         len: Dim,
-        /// Pages handed off together: the cb's block. Not program text --
-        /// `sync_cbs` derives it from the pages the accesses name (a `copy`
-        /// moves one page, a block `load`/`store` moves its `m * n`), and the
-        /// lowering reads it to place a loop's page index inside the block.
-        block: Option<u32>,
     },
     /// A named accumulator: one `Dst` region that `matmul`, `sum`/`max` and
     /// `store_to` write, read back by `store_to` into a buffer. It is mutable —
@@ -1625,12 +1620,7 @@ impl Kernel {
                         return Err(ttStatus::TT_TODO_BOOL_PARAMETER);
                     }
                 }
-                Op::Cb {
-                    dtype,
-                    page,
-                    len,
-                    block,
-                } => {
+                Op::Cb { dtype, page, len } => {
                     if dtype == DType::Bool {
                         eprintln!("libskamandros: buffer {id} is bool");
                         return Err(ttStatus::TT_TODO_BOOL_BUFFER);
@@ -1640,19 +1630,6 @@ impl Kernel {
                         return Err(ttStatus::TT_ERROR_ZERO_DIMENSION);
                     }
                     unit_of(page, dtype)?;
-                    match block {
-                        Some(0) => {
-                            eprintln!("libskamandros: buffer {id} block is zero pages");
-                            return Err(ttStatus::TT_ERROR_ZERO_DIMENSION);
-                        }
-                        // A block larger than the cb could never be handed
-                        // off.
-                        Some(n) if n > len => {
-                            eprintln!("libskamandros: buffer {id} block {n} > {len} pages");
-                            return Err(ttStatus::TT_ERROR_CB_BLOCK);
-                        }
-                        _ => {}
-                    }
                 }
                 Op::Acc { dtype, shape } => {
                     acc_reg_shape_checked(shape, at, dtype)?;
@@ -2938,7 +2915,6 @@ impl Parser {
             dtype,
             page: [32, 32],
             len: 1,
-            block: None,
         });
         let at = self.ops.len();
         self.define(format!("ones{at}"), at)?;
@@ -3070,14 +3046,7 @@ impl Parser {
                 let (page, len) = cb_pages([a, b], dtype)?;
                 let id = self.ops.len();
                 self.define(name, id)?;
-                self.push(Op::Cb {
-                    dtype,
-                    page,
-                    len,
-                    // Derived from the accesses by `sync_cbs`; never written by
-                    // the program.
-                    block: None,
-                });
+                self.push(Op::Cb { dtype, page, len });
             }
             "acc" => {
                 let dtype = t.dtype()?;
