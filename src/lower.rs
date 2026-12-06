@@ -1293,7 +1293,15 @@ fn lower_with(k: &Kernel, data_base: u32, target: Target) -> Result<MachineKerne
                     },
                 );
             }
-            // `tile_regs_release`: hand `Dst` back to math.
+            // `tile_regs_release`: hand `Dst` back to math. **The wait is
+            // still missing.** tt-metal's `_llk_pack_dest_section_done_` first
+            // issues `TTI_STALLWAIT(p_stall::STALL_MATH, p_stall::PACK)` --
+            // "wait for pack to finish" (`llk_pack_common.h:66-70`) -- because
+            // the `PACR`s are asynchronous and the `SEMGET` alone releases the
+            // section while the packer is still reading it. A `WaitPacker`
+            // before the get compiles and is neutral on the ring fixture but
+            // is not encoded on the Quasar pack path, so it is not emitted
+            // here yet (NOTES 29o-17).
             Op::PackUnlock => {
                 m.push(Core::Pack, MirOp::SemGet { sem: SEM_MATH_PACK });
             }

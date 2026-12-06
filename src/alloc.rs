@@ -846,7 +846,8 @@ fn alloc_dsts_inner(m: &mut MachineKernel, extend_packer_drained: bool) -> Resul
         if !extend_packer_drained {
             break;
         }
-        for (_, first, last) in segments.values_mut() {
+        for (reg, first, last) in segments.values_mut() {
+            let reg = *reg;
             if !(*start <= *first && *first <= *end)
                 || !matches!(
                     m.ops.get(*last),
@@ -855,17 +856,27 @@ fn alloc_dsts_inner(m: &mut MachineKernel, extend_packer_drained: bool) -> Resul
             {
                 continue;
             }
-            let later_unpack = m
+            // The next *writer* of this slot, whatever role it is. The packer
+            // overlaps the next trip's unpacker (the C9 case), but it also
+            // overlaps the *same* trip's math: a body whose four `yn` values
+            // all take one slot has `yn0` overwritten by `yn1`'s SFPU write
+            // before the packer has read `yn0`, because the section lock lets
+            // four sections in flight (NOTES 29o-17: the ring's page 0 came
+            // back as the last item's value). Extending past a later unpack
+            // alone missed the later math write.
+            let later_write = m
                 .ops
                 .iter()
                 .take((*end).min(m.ops.len()))
                 .enumerate()
                 .skip(*last + 1)
-                .find(|(_, (role, op))| {
-                    *role == Core::Unpack && matches!(op, MirOp::Setdst { .. })
+                .find(|(_, (role, op))| match op {
+                    MirOp::Setdst { .. } => *role == Core::Unpack,
+                    MirOp::Sfpstore { reg: r, .. } | MirOp::Mvmul { reg: r, .. } => *r == reg,
+                    _ => false,
                 })
                 .map(|(at, _)| at);
-            if let Some(at) = later_unpack {
+            if let Some(at) = later_write {
                 *last = (*last).max(at);
             }
         }

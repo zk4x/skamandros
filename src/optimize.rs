@@ -271,7 +271,13 @@ pub fn reg_sync(m: &mut MachineKernel) -> Result<(), ttStatus> {
     // One bucket per section, filled in program order.
     let mut touches: Vec<Vec<Access>> = vec![Vec::new(); sections.len()];
     for (at, (role, op)) in ops.iter().enumerate() {
-        let mut touched: Vec<(Dst, bool)> = Vec::new();
+        // Each entry is `(reg, write, position)`. The position is where the
+        // access *completes* for the other thread: a Matrix Unit write is not
+        // in flight at its own `MVMUL` but until the next `WAIT_MATRIX` that
+        // drains the unit, so a consumer released at the `MVMUL` can read a
+        // `Dst` the unit is still writing (the pack of a `sum`/matmul that
+        // follows a loop read the loop's last tile; NOTES 29o-9..16).
+        let mut touched: Vec<(Dst, bool, usize)> = Vec::new();
         match *op {
             MirOp::Setdst { reg } => target = Some(reg),
             MirOp::UnpackConfig {
@@ -284,11 +290,11 @@ pub fn reg_sync(m: &mut MachineKernel) -> Result<(), ttStatus> {
                             "reg_sync: an unpack has no destination register",
                         ));
                     };
-                    touched.push((reg, true));
+                    touched.push((reg, true, at));
                 }
             }
-            MirOp::Sfpstore { reg, .. } => touched.push((reg, true)),
-            MirOp::Sfpload { reg, .. } => touched.push((reg, false)),
+            MirOp::Sfpstore { reg, .. } => touched.push((reg, true, at)),
+            MirOp::Sfpload { reg, .. } => touched.push((reg, false, at)),
             // The Matrix Unit's accumulator: `MVMUL` carries the register it
             // accumulates into. It reads the rows it writes -- that is what
             // `accumulate` means, and it is how a page the unpacker seeded into
@@ -297,16 +303,26 @@ pub fn reg_sync(m: &mut MachineKernel) -> Result<(), ttStatus> {
             // before the write, so the hand-off is the seed's write edge, not
             // the unit's own.
             MirOp::Mvmul { reg, .. } => {
-                touched.push((reg, false));
-                touched.push((reg, true));
+                // The seed read happens at the `MVMUL` itself.
+                touched.push((reg, false, at));
+                // The write is complete only when the unit drains. The
+                // nearest `WAIT_MATRIX` after this instruction (there is one
+                // at the end of every product) is that point; a program
+                // without one keeps the instruction's own index.
+                let drain = ops[at..]
+                    .iter()
+                    .position(|(r, o)| *r == Core::Math && matches!(o, MirOp::WaitMatrix))
+                    .map(|k| at + k)
+                    .unwrap_or(at);
+                touched.push((reg, true, drain));
             }
             MirOp::Elw { reg, .. }
             | MirOp::Gapool { reg, .. }
             | MirOp::Gmpool { reg, .. }
             | MirOp::Mova2d { reg, .. }
-            | MirOp::Movb2d { reg, .. } => touched.push((reg, true)),
+            | MirOp::Movb2d { reg, .. } => touched.push((reg, true, at)),
             // `MOVD2B` reads `Dst` into `SrcB`.
-            MirOp::Movd2b { reg, .. } => touched.push((reg, false)),
+            MirOp::Movd2b { reg, .. } => touched.push((reg, false, at)),
             // `SetPackOffset` only names the register; the transfer that reads
             // it is the `PACR`s of `PackRows`, and that is where the read
             // completes (so the release seam goes after them, not after the
@@ -318,11 +334,11 @@ pub fn reg_sync(m: &mut MachineKernel) -> Result<(), ttStatus> {
                         "reg_sync: a pack has no source register",
                     ));
                 };
-                touched.push((reg, false));
+                touched.push((reg, false, at));
             }
             _ => {}
         }
-        for (reg, write) in touched {
+        for (reg, write, at) in touched {
             let section = *section_of.get(&reg).ok_or_else(|| {
                 crate::status::internal_bug(format_args!(
                     "reg_sync: `Dst` {reg:?} is in no section"
