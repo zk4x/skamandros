@@ -1141,9 +1141,28 @@ fn dst_segments(
         // `tensix_matmul_op`), exactly as `MVMUL` does. Treating the write as
         // fresh would open a new segment, so the fold would land on another
         // physical register than the accumulator it was seeded or loaded into.
+        //
+        // `MOVB2D`/`MOVA2D` continue the tile they write. tt-metal's 32-bit
+        // transpose is in place at one `dst_index` (`llk_math_transpose_dest.h`:
+        // "Transpose a tile in place at dest index 0"; `transpose_dest_32b`
+        // moves a face's high halves `Dst -> SrcB -> TRNSPSRCB -> Dst` and then
+        // writes the whole tile's low halves `SrcA -> Dst`, all on the same
+        // tile), and `reduce_row_perform_transpose` is the same read/modify/write
+        // shape. So the `MOVD2B` reads and the `MOVB2D`/`MOVA2D` writes of one
+        // lowering are one `Dst` lifetime, not a read version and a write
+        // version: splitting them lets the allocator hand the write half a
+        // second physical slot, and the in-place sequence then transposes the
+        // source tile but writes the result into an unrelated one. C10 is
+        // exactly that split inside a loop body (transpose reads `dst0`, writes
+        // `dst1`): the tile's left half stayed exact and its right faces came
+        // back as another stage's value (`NOTES.md` (29o-44)).
         let in_place = matches!(
             op,
-            MirOp::Mvmul { .. } | MirOp::Gapool { .. } | MirOp::Gmpool { .. }
+            MirOp::Mvmul { .. }
+                | MirOp::Gapool { .. }
+                | MirOp::Gmpool { .. }
+                | MirOp::Movb2d { .. }
+                | MirOp::Mova2d { .. }
         );
         let mut at_refs = Vec::new();
         for (reg, write) in dst_touches(op) {
@@ -1731,6 +1750,129 @@ copy 32,32 %out [0] = %bo [0]
         assert_eq!(
             m.dsts.iter().next().expect("one register").1.shape,
             [32, 32]
+        );
+    }
+
+    /// tt-metal's 32-bit transpose is in place at one `dst_index`
+    /// (`llk_math_transpose_dest.h`: `MOVD2B` `Dst -> SrcB`, `TRNSPSRCB`, then
+    /// `MOVB2D` back into the same `Dst`, and `MOVA2D` for the low halves). A
+    /// write that continues that tile is one `Dst` lifetime, not a second
+    /// version: if the allocator opens a segment at the first `MOVB2D`, the
+    /// read half and the write half can be given two physical slots and the
+    /// sequence transposes the source tile into an unrelated one. C10
+    /// (`NOTES.md` (29o-44)) is the loop-body shape where that happened.
+    #[test]
+    fn an_in_place_transpose_is_one_dst_lifetime_and_one_slot() {
+        let mut m = MachineKernel::default();
+        let tile = m.dsts.push(DstInfo {
+            dtype: DType::F32,
+            shape: [32, 32],
+        });
+        m.push(Core::Math, MirOp::Loop { count: 1 });
+        m.push(Core::Unpack, MirOp::Setdst { reg: tile });
+        // A second unpack write in the body, so a slot freed inside the body
+        // is not simply the answer.
+        let other = m.dsts.push(DstInfo {
+            dtype: DType::F32,
+            shape: [32, 32],
+        });
+        m.push(Core::Unpack, MirOp::Setdst { reg: other });
+        for face in 0..4u32 {
+            for i in 0..4u32 {
+                m.push(
+                    Core::Math,
+                    MirOp::Movd2b {
+                        use_dst32b_lo: true,
+                        src_row: 16 + 4 * i,
+                        addr_mod: 1,
+                        move4_rows: true,
+                        transpose: false,
+                        reg: tile,
+                        at: face * 16 + 4 * i,
+                    },
+                );
+            }
+            m.push(Core::Math, MirOp::Trnspsrcb);
+            for i in 0..4u32 {
+                m.push(
+                    Core::Math,
+                    MirOp::Movd2b {
+                        use_dst32b_lo: false,
+                        src_row: 16 + 4 * i,
+                        addr_mod: 1,
+                        move4_rows: true,
+                        transpose: false,
+                        reg: tile,
+                        at: face * 16 + 4 * i,
+                    },
+                );
+            }
+            for i in 0..4u32 {
+                m.push(
+                    Core::Math,
+                    MirOp::Movb2d {
+                        use_dst32b_lo: false,
+                        src_row: 16 + 4 * i,
+                        addr_mod: 1,
+                        move8_rows: false,
+                        move4_rows: true,
+                        reg: tile,
+                        at: face * 16 + 4 * i,
+                    },
+                );
+            }
+        }
+        for band in 0..8u32 {
+            m.push(
+                Core::Math,
+                MirOp::Mova2d {
+                    use_dst32b_lo: true,
+                    src_row: 8 * band,
+                    addr_mod: 1,
+                    move8_rows: true,
+                    reg: tile,
+                    at: 8 * band,
+                },
+            );
+        }
+        m.push(Core::Math, MirOp::EndLoop);
+        let (segments, refs) = dst_segments(&m);
+        let in_place: Vec<usize> = refs
+            .iter()
+            .zip(m.ops.iter())
+            .filter(|(_, (_, op))| {
+                matches!(
+                    op,
+                    MirOp::Movd2b { reg, .. }
+                        | MirOp::Movb2d { reg, .. }
+                        | MirOp::Mova2d { reg, .. }
+                        if *reg == tile
+                )
+            })
+            .flat_map(|(at_refs, _)| at_refs.iter().map(|(_, segment)| *segment))
+            .collect();
+        let distinct: BTreeSet<usize> = in_place.iter().copied().collect();
+        assert_eq!(
+            distinct.len(),
+            1,
+            "the in-place transpose is {} lifetimes: {segments:?}",
+            distinct.len()
+        );
+        alloc(&mut m).expect("two tiles fit");
+        let transpose_slots: BTreeSet<u16> = m
+            .ops
+            .iter()
+            .filter_map(|(_, op)| match op {
+                MirOp::Movd2b { reg, .. }
+                | MirOp::Movb2d { reg, .. }
+                | MirOp::Mova2d { reg, .. } => Some(reg.0),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(
+            transpose_slots.len(),
+            1,
+            "the transpose reads and writes one slot, got {transpose_slots:?}"
         );
     }
 }
