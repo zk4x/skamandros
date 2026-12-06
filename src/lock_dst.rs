@@ -146,8 +146,31 @@ pub fn lock_dst(k: &mut Kernel) -> Result<(), ttStatus> {
                             // unpack -> pack copy; its page is already ordered
                             // by the cb operations, so it takes no `Dst` lock.
                             if has_math {
+                                // A cone that opened at or before a loop which
+                                // packs per trip has relocked at the loop's top
+                                // each iteration; its commit after the loop has
+                                // no acquire of its own. `SEM_MATH_PACK` is a
+                                // one-token lock: the last trip's post and this
+                                // commit both try to set it, the post saturates
+                                // away, and the packer's wait after the loop
+                                // takes the trip's token (measured:
+                                // `sum_row_of_a_nested_fold_packs_every_key`,
+                                // `Pack: SemWaitNoGet sem6`, math finished, the
+                                // epilogue `cb4` never pushed). tt-metal's
+                                // `tile_regs_acquire` before `tile_regs_commit`
+                                // is the acquire that is missing here.
+                                // The commit sits outside a loop that packed
+                                // per trip: that loop's last trip released
+                                // `SEM_MATH_PACK` with its own post, and this
+                                // commit must take the lock again. The loop's
+                                // relock is inside its body; there is no
+                                // acquire out here.
+                                let commit_relock = relock.iter().any(|r| !loops.contains(r));
                                 if let Some(start) = pending.take() {
                                     edits.push((start, Op::MathLock));
+                                }
+                                if commit_relock {
+                                    edits.push((id, Op::MathLock));
                                 }
                                 // The math thread commits the section the pack
                                 // reads, even when the last writer was a loop
