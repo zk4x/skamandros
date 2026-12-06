@@ -532,11 +532,19 @@ pub fn reg_sync(m: &mut MachineKernel) -> Result<(), ttStatus> {
                     if scope(last) == scope(*next_write) {
                         semaphores.push((edge, last + 1, *next_write));
                     } else {
-                        semaphores.push((
-                            edge,
-                            hoist_end(last, *next_write),
-                            hoist_begin(last, *next_write),
-                        ));
+                        // A cross-body epoch: the reader is inside a loop and
+                        // the next writer follows it. Emit the edge only when
+                        // the post and the take run the same number of times.
+                        // An unequal pair leaves a counting semaphore
+                        // unbalanced, and one take can spend another trip's
+                        // token. The ring's epilogue writer is at the top
+                        // level, so both run once; a writer inside an outer
+                        // loop keeps the previous placement.
+                        let post = hoist_end(last, *next_write);
+                        let take = hoist_begin(last, *next_write);
+                        if executions(&ops, post, reader) == executions(&ops, take, *next_writer) {
+                            semaphores.push((edge, post, take));
+                        }
                     }
                 }
             }
