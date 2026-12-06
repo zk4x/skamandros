@@ -399,6 +399,10 @@ fn check(name: &str, param: usize, got: &[f64], c: &Check) -> bool {
             over += 1;
         }
     }
+    let dump_show = std::env::var("QWEN_DUMP")
+        .ok()
+        .and_then(|v| v.parse::<usize>().ok())
+        .unwrap_or(8);
     if std::env::var_os("QWEN_DUMP").is_some() && over > 0 {
         let mut shown = 0;
         for (i, (&lane, &w)) in c.idx.iter().zip(&c.want).enumerate() {
@@ -407,11 +411,41 @@ fn check(name: &str, param: usize, got: &[f64], c: &Check) -> bool {
             if (c.rel == 0.0 && g.to_bits() != w.to_bits()) || (c.rel != 0.0 && e > tol) {
                 eprintln!("  DUMP {name} p{param} lane {lane} got {g:.6e} want {w:.6e}");
                 shown += 1;
-                if shown == 8 {
+                if shown >= dump_show {
                     break;
                 }
             }
         }
+        // Which 32-lane rows of a page are wrong, and by how much: a defect
+        // that is a face or a row shows up here, one that is a single lane does
+        // not.
+        let mut rows: std::collections::BTreeMap<usize, (usize, f64, usize)> =
+            std::collections::BTreeMap::new();
+        for (&lane, &w) in c.idx.iter().zip(&c.want) {
+            let g = got[lane as usize];
+            let e = (g - w).abs();
+            let outside = if c.rel == 0.0 {
+                g.to_bits() != w.to_bits()
+            } else {
+                e > tol
+            };
+            if outside {
+                let row = lane as usize / 32;
+                let entry = rows.entry(row).or_insert((0, 0.0f64, lane as usize % 32));
+                entry.0 += 1;
+                entry.1 = entry.1.max(e);
+            }
+        }
+        let bad: Vec<String> = rows
+            .iter()
+            .map(|(row, (n, worst, col))| format!("row{row}:c{col}/{n}/{worst:.2e}"))
+            .collect();
+        eprintln!(
+            "  DUMP-ROWS {name} p{param} {} of {} rows: {}",
+            rows.len(),
+            c.idx.iter().map(|l| *l as usize / 32).max().unwrap_or(0) + 1,
+            bad.join(" ")
+        );
     }
     let green = over == 0 && nonfinite == 0;
     eprintln!(

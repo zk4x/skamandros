@@ -379,3 +379,53 @@ Card (whole suite): 58 fixtures run, 64 checked parameters green, **3 red**,
 1 compile refusal. The three reds are `qwen_gdn_fused_h16` p15/p16 (7.263e0 of
 6.995e0) and `qwen_prefill_gdn_gate` p4 (2.289e-2 of 1.368e-1); the refusal is
 `qwen_bfp8_prefill_mcast`.
+
+## `qwen_prefill_gdn_gate` is a compiler defect: a runtime page index in a loop makes a pack read a later stage's value
+
+The fixture is now a **valid** token-major chunk: `alpha` is `[tokens][heads]`
+(32 tokens, 2 heads, row = token, column = head) and the reference is page `h` =
+head `h`'s gate for every token (`g(alpha[c][h])`, the same value on all 32
+rows). The old fixture put one token's heads in row 0 (off-diagonal faces
+zero), which could not exercise a second 16-wide face column.
+
+Card, valid fixture: `p4` red, worst 1.088e-1 of 2.685e-1, **992 of 2048 lanes
+over**, and `DUMP-ROWS` names the region exactly: **columns 16..31 of every row
+of both pages** (the tile's two right faces). The left half is exact.
+
+A probe pair isolates it (`tests/e2e.rs`, both `#[ignore]`):
+
+- `prefill_gate_const_probe` — the same gate body (`load` → `transpose` →
+  `store` → `load` → `cast tf32` → `matmul` with the selector page → `add dt` →
+  `exp2/log2` softplus → `mul a_log`), writing `r`, `r+dt`, `softplus` and `g`
+  to four pages, with **constant** page indices: **correct on the card**, every
+  column, every stage.
+- `prefill_gate_loop_probe` — the identical body inside a one-trip `loop %h`
+  with `%p = div %h %c32` / `%j = mod %h %c32` page indices: **wrong on the
+  card**, and the wrong stage is the *first* one. `r`'s right half is
+  `a_log * (r_correct + dt)` — a value a **later** stage computes — while `r`'s
+  left half is exact. `r + dt`, `softplus` and `g` are then self-consistent
+  with that wrong `r`, so the defect is in the pack of the `r` tile, not in the
+  SFPU chain.
+
+Machine IR artifacts for the diff: `/tmp/opencode/loop_probe_ir.txt`,
+`/tmp/opencode/const_probe_ir.txt` (`SKAM_IR=1 SKAM_WORDS=1`), and the
+`math:`/`unpack:`/`pack:` streams in `loop_compute.txt` / `const_compute.txt`.
+The two differ in `Dst` slot assignment (acc `dst2` in both, transpose `dst0` vs
+`dst1`) and in the pack's seam ids (`semwait 1`/`semwaitfree 2,sempost 2` in the
+const form against `semwait 3`/`semwaitfree 5,sempost 5` in the loop form), and
+the loop form sets seven unpack semaphores where the const form sets one. The
+seam wiring is symmetric on paper; the mechanism is not yet named.
+
+Status: **OPEN** (compiler). Not a fixture defect — the const form of the same
+body is exact on the card, so the loop/runtime-index form is a miscompilation.
+
+Card, whole suite after every fixture fix: **58 fixtures run, 64 checked
+parameters green, 3 red, 1 compile refusal**, 2.16 s. Reds:
+`qwen_prefill_gdn_gate` p4 (above), `qwen_gdn_fused_h16` p15/p16 (7.263e0 of
+6.995e0). Refused: `qwen_bfp8_prefill_mcast` (`TT_INTERNAL_BUG`, expand
+arrival).
+
+Harness additions used by the above (kept, they are the "a failing gate prints
+the artifact" rule): `QWEN_DUMP=<n>` prints the first `n` mismatching lanes, and
+every red also prints `DUMP-ROWS` — which 32-lane rows are wrong, their first
+bad column, count and worst error.

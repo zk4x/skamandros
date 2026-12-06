@@ -18210,3 +18210,167 @@ fn the_recorded_fused_body_is_accepted_e2e() {
         take_error(&free, err)
     );
 }
+
+/// PROBE (temporary, `#[ignore]`): the gate body with a **runtime** page index
+/// inside a one-trip loop — the shape that goes wrong.
+#[test]
+#[ignore]
+fn prefill_gate_loop_probe() {
+    const GATE: &str = "\
+grid 1,1
+%px = param f32 1024
+%psel = param f32 32768
+%pdt = param f32 1024
+%pal = param f32 1024
+%po = param f32 4096
+%bx = buffer f32 32,32
+%bt = buffer f32 32,32
+%bsel = buffer f32 32,32
+%bdt = buffer f32 32,32
+%bal = buffer f32 32,32
+%bo = buffer f32 32,32
+%acc = acc f32 32,32
+%zero = const f32 0
+%one = const f32 1
+%log2e = const f32 1.442695
+%ln2 = const f32 0.6931472
+%c32 = const i32 32
+%nh = const i32 1
+%ci0 = const i32 0
+%ci1 = const i32 1
+%ci2 = const i32 2
+%ci3 = const i32 3
+%h = loop %nh
+  %p = div %h %c32
+  %j = mod %h %c32
+  copy 32,32 %bx [0] = %px [%p]
+  load 32,32 %x = %bx [0]
+  %xt = transpose %x
+  store 32,32 %bt [0] = %xt
+  load 32,32 %xtl = %bt [0]
+  %xtlt = cast %xtl to tf32
+  copy 32,32 %bsel [0] = %psel [%j]
+  load 32,32 %s = %bsel [0]
+  %st = cast %s to tf32
+  store 32,32 %acc = %zero
+  matmul %acc %st %xtlt
+  %r = add %acc %zero
+  store 32,32 %bo [0] = %r
+  copy 32,32 %po [%ci0] = %bo [0]
+  copy 32,32 %bdt [0] = %pdt [%h]
+  load 32,32 %dt = %bdt [0]
+  %sp = add %r %dt
+  store 32,32 %bo [0] = %sp
+  copy 32,32 %po [%ci1] = %bo [0]
+  %spe = mul %sp %log2e
+  %sx = exp2 %spe
+  %sx1 = add %sx %one
+  %sl = log2 %sx1
+  %soft = mul %sl %ln2
+  store 32,32 %bo [0] = %soft
+  copy 32,32 %po [%ci2] = %bo [0]
+  copy 32,32 %bal [0] = %pal [%h]
+  load 32,32 %al = %bal [0]
+  %g = mul %al %soft
+  store 32,32 %bo [0] = %g
+  copy 32,32 %po [%ci3] = %bo [0]
+endloop
+";
+    let x = vec![0.1f32; 1024];
+    let sel = vec![0.1f32; 32 * 1024];
+    let dt = vec![2.79f32; 1024];
+    let al = vec![-0.048f32; 1024];
+    let bytes = |v: &[f32]| -> Vec<u8> { v.iter().flat_map(|x| x.to_le_bytes()).collect() };
+    let _ = run_kernel_tensors(GATE, &[&bytes(&x), &bytes(&sel), &bytes(&dt), &bytes(&al)], 4096 * 4);
+}
+
+/// PROBE (temporary, `#[ignore]`): the same gate body with **constant**
+/// indices (the working reference for the loop probe).
+#[test]
+#[ignore]
+fn prefill_gate_const_probe() {
+    const GATE: &str = "\
+grid 1,1
+%px = param f32 1024
+%psel = param f32 32768
+%pdt = param f32 1024
+%pal = param f32 1024
+%po = param f32 4096
+%bx = buffer f32 32,32
+%bt = buffer f32 32,32
+%bsel = buffer f32 32,32
+%bdt = buffer f32 32,32
+%bal = buffer f32 32,32
+%bo = buffer f32 32,32
+%acc = acc f32 32,32
+%zero = const f32 0
+%one = const f32 1
+%log2e = const f32 1.442695
+%ln2 = const f32 0.6931472
+%c32 = const i32 32
+%ci0 = const i32 0
+%ci1 = const i32 1
+%ci2 = const i32 2
+%ci3 = const i32 3
+copy 32,32 %bx [0] = %px [%ci0]
+load 32,32 %x = %bx [0]
+%xt = transpose %x
+store 32,32 %bt [0] = %xt
+load 32,32 %xtl = %bt [0]
+%xtlt = cast %xtl to tf32
+copy 32,32 %bsel [0] = %psel [%ci0]
+load 32,32 %s = %bsel [0]
+%st = cast %s to tf32
+store 32,32 %acc = %zero
+matmul %acc %st %xtlt
+%r = add %acc %zero
+store 32,32 %bo [0] = %r
+copy 32,32 %po [%ci0] = %bo [0]
+copy 32,32 %bdt [0] = %pdt [%ci0]
+load 32,32 %dt = %bdt [0]
+%sp = add %r %dt
+store 32,32 %bo [0] = %sp
+copy 32,32 %po [%ci1] = %bo [0]
+%spe = mul %sp %log2e
+%sx = exp2 %spe
+%sx1 = add %sx %one
+%sl = log2 %sx1
+%soft = mul %sl %ln2
+store 32,32 %bo [0] = %soft
+copy 32,32 %po [%ci2] = %bo [0]
+copy 32,32 %bal [0] = %pal [%ci0]
+load 32,32 %al = %bal [0]
+%g = mul %al %soft
+store 32,32 %bo [0] = %g
+copy 32,32 %po [%ci3] = %bo [0]
+";
+    let mut x = vec![0f32; 1024];
+    for row in 0..32 {
+        for column in 0..32 {
+            x[tile_index(row, column)] = row as f32 + 0.25 * column as f32;
+        }
+    }
+    let mut sel = vec![0f32; 32 * 1024];
+    for page in 0..32 {
+        for row in 0..32 {
+            sel[page * 1024 + tile_index(row, page)] = 1.0;
+        }
+    }
+    let dt = vec![2.79f32; 1024];
+    let al = vec![-0.048f32; 1024];
+    let bytes = |v: &[f32]| -> Vec<u8> { v.iter().flat_map(|x| x.to_le_bytes()).collect() };
+    let out = run_kernel_tensors(GATE, &[&bytes(&x), &bytes(&sel), &bytes(&dt), &bytes(&al)], 4096 * 4);
+    let got: Vec<f32> = out
+        .chunks_exact(4)
+        .map(|c| f32::from_le_bytes(c.try_into().unwrap()))
+        .collect();
+    let names = ["r", "r+dt", "softplus", "g"];
+    for page in 0..4 {
+        for row in (0..32).step_by(8) {
+            let line: Vec<String> = (0..32)
+                .map(|column| format!("{:10.5}", got[page * 1024 + tile_index(row, column)]))
+                .collect();
+            eprintln!("{:<9} row {row:2}: {}", names[page], line.join(" "));
+        }
+    }
+}
