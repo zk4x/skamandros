@@ -2019,7 +2019,7 @@ copy 32,32 %out [0] = %b0 [0]
     /// ten words do not fit the eight the carrier holds, and the refusal names
     /// the true counts — the edges over, the words needed, the capacity.
     #[test]
-    fn ten_words_do_not_fit_eight() {
+    fn seventeen_words_do_not_fit_sixteen() {
         use Core::{Math, Pack, Unpack};
         let edges = [
             (Unpack, Math, EdgeKind::Seam),
@@ -2042,14 +2042,15 @@ copy 32,32 %out [0] = %b0 [0]
                 stream: 0,
             };
             edge_list.push(edge);
-            // Five hand-offs on every edge, so no edge takes the old
-            // single-hand-off rule and the two cheapest still need ten words.
-            for k in 0..5 {
+            // Nine hand-offs on every edge, so no edge takes the old
+            // single-hand-off rule and the two cheapest still need eighteen
+            // words, past the sixteen the carrier holds.
+            for k in 0..9 {
                 seams.push((edge, 100 * i + 2 * k, 100 * i + 2 * k + 1));
             }
         }
         let err = select_carrier(&edge_list, &seams, &[], 7, &|p| p, &|t| t)
-            .expect_err("ten words do not fit eight");
+            .expect_err("eighteen words do not fit sixteen");
         assert_eq!(
             err,
             ttStatus::TT_INTERNAL_BUG,

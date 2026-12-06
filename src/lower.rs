@@ -46,7 +46,11 @@ pub const LOCK_SEMS: [(u8, u8); 1] = [(SEM_MATH_PACK, 0)];
 /// its dispatcher allocate none of them — the message carries programs,
 /// arguments and the interface table (`firmware/src/dispatch.rs:88-165`), and
 /// a completion is a Sync Unit semaphore — so the reserve here is zero.
-pub const L1_SEMS: u8 = 8;
+// The carrier is one 4-byte word per carried hand-off entry. Eight words held
+// every body that fit until the per-write `Math -> Unpack` reuse seams (one
+// per unpack-written `Dst` a body packs) pushed the fused linear-attention body
+// to nine; sixteen keeps the arena's own 4-byte granularity (NOTES 29o-19).
+pub const L1_SEMS: u8 = 16;
 /// Host L1 semaphore ids this launch already uses. None: see [`L1_SEMS`].
 pub const L1_SEMS_RESERVED: u8 = 0;
 

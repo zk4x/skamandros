@@ -881,6 +881,44 @@ fn alloc_dsts_inner(m: &mut MachineKernel, extend_packer_drained: bool) -> Resul
             }
         }
     }
+    // Two unpack writes inside one body must not take the same slot: the
+    // unpacker runs ahead of math, and the linear order (role-grouped) puts
+    // both writes before the math reads, so it cannot see the hazard. Extend
+    // each unpack-written range to the next unpack write in the same body, so
+    // consecutive ones overlap and allocation gives them different slots
+    // (NOTES 29o-19: the ring's per-item `y` loads all took `dst1` and a later
+    // one overwrote an earlier one before math read it). A body that cannot fit
+    // the extra slots falls back to the previous plan.
+    for (start, end) in &spans {
+        if !extend_packer_drained {
+            break;
+        }
+        let unpacks: Vec<usize> = m
+            .ops
+            .iter()
+            .enumerate()
+            .filter(|(at, (role, op))| {
+                *start <= *at && *at <= *end && *role == Core::Unpack
+                    && matches!(op, MirOp::Setdst { .. })
+            })
+            .map(|(at, _)| at)
+            .collect();
+        let mut next_unpack: BTreeMap<usize, usize> = BTreeMap::new();
+        for pair in unpacks.windows(2) {
+            next_unpack.insert(pair[0], pair[1]);
+        }
+        for (_, first, last) in segments.values_mut() {
+            if !(*start <= *first && *first <= *end) {
+                continue;
+            }
+            if !matches!(m.ops.get(*first), Some((Core::Unpack, MirOp::Setdst { .. }))) {
+                continue;
+            }
+            if let Some(next) = next_unpack.get(first) {
+                *last = (*last).max(*next);
+            }
+        }
+    }
     // One `Dst`, one register across the back edge: the version a body's first
     // read sees at the top of a trip and the version the body writes below it
     // are one physical register, so the next trip's read returns what the
