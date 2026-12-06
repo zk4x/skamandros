@@ -20,14 +20,15 @@ grid 1,1
 %h = loop %nh
   %hp = mul %h %pph
   store 32,32 %acc = %zero
+  store 32,32 %bacc [0] = %acc
+  load 32,32 %zpad = %bacc [0]
+  %ones = add %zpad %unit
+  %onest = cast %ones to tf32
   copy 32,32 %bx [0] = %px [%hp]
   load 32,32 %x0 = %bx [0]
   %sq0 = mul %x0 %x0
-  %z0 = mul %x0 %zero
-  %ones0 = add %z0 %unit
   %sqt0 = cast %sq0 to tf32
-  %onest0 = cast %ones0 to tf32
-  sum %acc %sqt0 %onest0
+  sum %acc %sqt0 %onest
   store 32,32 %bacc [0] = %acc
   load 32,32 %st = %bacc [0]
   %mean = mul %st %inv

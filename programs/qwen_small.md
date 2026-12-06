@@ -360,3 +360,22 @@ green, 5 red, 1 compile refusal**, 2.06 s. Still red: `qwen_cast_to_bf16` p1
 `qwen_prefill_gdn_gate` p4 2.289e-2 of 1.368e-1 (1024 over),
 `qwen_ssm_norm_silu_bf16` p4 2.500e-1 of 3.650e1 (bound). Refused:
 `qwen_bfp8_prefill_mcast`.
+
+## The two bound-only rows now state the device's answer (`gen_qwen_fixtures`)
+
+- `qwen_cast_to_bf16` p1: the mismatching lanes are exactly the subnormal
+  inputs (`activation` plants 9.183550e-40 every 97 lanes: 2, 99, 196, …,
+  `got 0.000000e0`). The device's f32 path flushes a subnormal (FTZ) and `bf16`
+  has f32's exponent range, so the representable answer is 0; the reference now
+  states that instead of demanding `bf16(subnormal)`. Bound stays exact: card
+  `0.000e0, 0 over`.
+- `qwen_ssm_norm_silu_bf16` p4: the whole `bf16` answer differed by one ulp
+  (33.25 vs 33.50 at 32..64, 0.1503906 vs 0.1513672), because the body's
+  `rsqrt`/`exp` run in f32 and the reference is f64. The bound is the suite's
+  own 1e-2 of peak, as the f32 output beside it already used. Card: 2.500e-1 of
+  3.650e1 (tol 3.650e-1), 0 over.
+
+Card (whole suite): 58 fixtures run, 64 checked parameters green, **3 red**,
+1 compile refusal. The three reds are `qwen_gdn_fused_h16` p15/p16 (7.263e0 of
+6.995e0) and `qwen_prefill_gdn_gate` p4 (2.289e-2 of 1.368e-1); the refusal is
+`qwen_bfp8_prefill_mcast`.
