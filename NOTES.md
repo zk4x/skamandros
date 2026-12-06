@@ -3,11 +3,11 @@
 Notes for the next session, in the order they bit. Each entry: what happened,
 what the compiler did, and where the fault is.
 
-## 0. The pacing model does not catch every stall (open)
+## 0. The deadlock model does not catch every stall (open)
 
-`pacing::check` runs in `compile::passes` and refuses a launch whose five role
-streams can block each other forever (unit tests in `src/pacing.rs`: a cycle is
-refused, an ordered hand-off and a `sum` fold inside a loop finish). It is a
+`deadlock::check` runs in `compile::passes` and refuses a launch whose five role
+streams can block each other forever (unit tests in `src/deadlock.rs`: a cycle is
+refused, an ordered circular-buffer operation and a `sum` fold inside a loop finish). It is a
 reachability model over the *streams it is given*, so it inherits two blind
 spots of the IR it reads:
 
@@ -19,7 +19,7 @@ spots of the IR it reads:
   consumer reads stops being the page it was handed (entry 1). A balance check
   over the staging CBs has to be added separately — `check_cbs_balanced` runs
   on the IR, before `lower` mints the staging CBs, so nothing counts them.
-- **`Dst` hand-offs are only the IR locks.** The per-slot `Src`/`Dst` seams
+- **`Dst` circular-buffer operations are only the IR locks.** The per-slot `Src`/`Dst` semaphores
   `reg_sync` inserts and the `Dst` section semaphores are in the model; the
   timing between the packer's drain and the next `Sfpload` is not a wait at all,
   so a race there cannot be seen.
@@ -72,7 +72,7 @@ the lowering, and the staging CBs are minted *by* the lowering
 (`lower::stage`, `lower::fpu_page`), so no check ever counts their pages.
 
 **Why the priming copy helps.** Unknown, and that is the open part. It is not a
-reachability deadlock: `pacing.rs` models the five role streams against the
+reachability deadlock: `deadlock.rs` models the five role streams against the
 CBs and semaphores with the hardware's wrapping counters and both variants
 finish. The remaining suspects are the CB pointer arithmetic once a CB's
 counter runs negative (the read pointer advances twice per written page, so the
@@ -143,7 +143,7 @@ built 2026-09-15, before the 2026-10-07 source drop; it refused
 
 **State after the fix.** On the rebuilt Blackhole simulator 96 of the 106 e2e
 tests pass. The remaining reds are the two narrow-broadcast tests (entry 5 and
-the value bug below), the pacing model's false `TT_ERROR_PACING_DEADLOCK` on the
+the value bug below), the deadlock model's false `TT_ERROR_CB_DEADLOCK` on the
 benchmark shape, and `zz_bf16_neg_probe`, whose program is not IR (`version 9`
 is not a directive; `Kernel::parse` refuses it, so it is red on every target).
 
@@ -179,15 +179,15 @@ The model that landed is one, not two:
   last **read before the next write**, so an accumulator written again in the
   next section frees its register between sections;
 - `passes` allocates on that order (`fuse_bodies → alloc → reg_sync → locks →
-  pacing → fuse`) and `reg_sync` then derives the seams from the **physical
+  deadlock → fuse`) and `reg_sync` then derives the semaphores from the **physical
   slots**, so every reuse the segments allow is one the roles pace;
 - a value defined before a loop and read in its body is extended to the loop's
   end; one defined inside is redefined each trip.
 
-The earlier attempt — per-role ranges while `reg_sync` still keyed seams off the
+The earlier attempt — per-role ranges while `reg_sync` still keyed semaphores off the
 role-grouped listing — compiled and allocated and produced **wrong values**,
 which is what proved the two models cannot be separate: the reuse the ranges
-allowed was not the reuse a seam paced.
+allowed was not the reuse a semaphore paced.
 
 Measured: the delta program now allocates 55 segments into 7 slots (3 after the
 CB fix), the attention program 3, and both launch. `rms_norm`, `delta` and the
@@ -207,7 +207,7 @@ head before. It is now a per-value loop depth, compared at the use.
 
 ## 8. A cached program placement outlived the write that displaced it
 
-**Symptom.** `a_narrow_multiply_keeps_every_datum` ran three kernels in one
+**Symptom.** `a_narrow_multiply_keeps_every_element` ran three kernels in one
 process: mul, add, mul. The third hung the tile (and on the simulator the pack
 hart died at `lw t0, 84(a6)` with `a6 = 1`, address `0x55`).
 
@@ -227,7 +227,7 @@ overlaps, exactly as it prunes `staged`. `device.rs`, `forget_overlapping`.
 **Why it matters.** This is the shape of every "accepted program that wedges the
 tile" this log has been chasing: the tile ran a stale image whose first
 instructions were not a prologue, so a hart spun or a corner (packer/unpacker)
-waited on a hand-off nobody would post. It is invisible in the IR and in the
+waited on a circular-buffer operation nobody would post. It is invisible in the IR and in the
 per-module word listing, because both describe the module that *should* run. A
 test that launches more than one module in a process is what exposes it; a
 single-kernel bench would never show it.
@@ -284,7 +284,7 @@ both holes: it declares `%bs = buffer f32 32,32` (`qwen3.8-27b/src/q4_0.rs:137`,
 and its scale row gathers correctly on the card (`1.609375, 1.6191406, ...` =
 row 5 to bf16).
 
-## 10. The `Dst` lock spans the reduction; the seam semaphore spans one body
+## 10. The `Dst` lock spans the reduction; the semaphore semaphore spans one body
 
 **The lock (tt-metal's four `tile_regs_*`).** `lock_dst` places `MathLock` at
 the cone's first `Dst` write, `MathUnlock` + `PackLock` at the pack that drains
@@ -317,16 +317,16 @@ section between the clear and the accumulation of the same trip: math's
 `semwaitfree 6` sits at the top of the outer body, before the clear, and
 `q4_0::gemm_chunk` is bit-exact at 8/16/24/320 tiles.
 
-**The seam semaphore.** `reg_sync` keys a hand-off by
+**The semaphore semaphore.** `reg_sync` keys a circular-buffer operation by
 `(producer, consumer, kind, stream)`, `stream` being the innermost loop body the
-seam runs in (`levels` index + 1, 0 outside every body); it used to key by
+semaphore runs in (`levels` index + 1, 0 outside every body); it used to key by
 `(producer, consumer, kind)` with `resource` hardcoded 0. A counting semaphore's
 tokens are interchangeable only when one body paces both ends, and the rank
 bookkeeping is per body, so two bodies with different trip counts must not share
-one counter. The seam semaphores also skip `lower::LOCK_SEMS`'s reserved
-`SEM_MATH_PACK` (index 6): before, an eight-edge kernel laid a seam over the
-IR lock's counter and the pacing check refused it. `q4_acc` now uses 6 edges
-(credits 0/1/0/0/1/1), `dense42` 2, and the pacing check accepts both.
+one counter. The semaphore semaphores also skip `lower::LOCK_SEMS`'s reserved
+`SEM_MATH_PACK` (index 6): before, an eight-edge kernel laid a semaphore over the
+IR lock's counter and the deadlock check refused it. `q4_acc` now uses 6 edges
+(credits 0/1/0/0/1/1), `dense42` 2, and the deadlock check accepts both.
 
 **A cone that packs inside a loop takes the lock once, not once a trip.**
 `lock_dst` placed `MathLock` before the enclosing `Loop`, so the body's `pack`
@@ -367,7 +367,7 @@ descriptor fields, scratch and completion word.
 ## 12. The language and the compiler's forms are not the same set
 
 A program text is the portable input. Anything a pass derives — the fused
-matmul operand (`matmulT`), the CB hand-offs (`wait`/`reserve`/`push`/`pop`), the
+matmul operand (`matmulT`), the CB circular-buffer operations (`wait`/`reserve`/`push`/`pop`), the
 role section ends (`endreader`/`endcompute`), the `Dst` locks
 (`mathlock`/`mathunlock`/`packlock`/`packunlock`) — must not be writable, or the
 language becomes one compiler's internal machine form and stops being portable.
@@ -382,9 +382,9 @@ CB-taking words), so a parser arm cannot come back silently.
 
 ## 13. The f32 transpose's stallwait, which only silicon needed
 
-**Symptom on the card.** The 32-bit `transpose` returned every datum with its low
+**Symptom on the card.** The 32-bit `transpose` returned every element with its low
 16 bits cleared (`-999` -> `-996`), in exactly the first-processed `Dst` face
-(512 of 2048 datums); reordering the faces moved the failure. ttsim was
+(512 of 2048 elements); reordering the faces moved the failure. ttsim was
 bit-exact, so the simulator could not show it.
 
 **Cause.** `MOVB2A` does not wait for `SrcA[MatrixUnit.SrcABank]` and `MOVD2B`
@@ -592,7 +592,7 @@ simulator's DRAM floor (host side 2.30 GB, was ~24.8 GB; the attempt that OOM'd
 the machine peaked at 58.6 GB). 499 tensors and 24.16 GiB on the card, unchanged;
 checkpoint 17.18 → 25.97 GB because the dense formats and the embedding plane are
 dequantized once at repack time. `tests/page_image.rs` proves the layout on an
-11 MB file: old path and page image datum-identical, one `gemm2` bit-identical
+11 MB file: old path and page image element-identical, one `gemm2` bit-identical
 over both, a page-image tensor's `to(C)` refused with a named reason.
 
 **Where it stands.** Every kernel is green on the card with ranges except
@@ -627,7 +627,7 @@ is the compiled program, not the silicon.
 
 **What the workaround is.** The program reads `%fmaxT` before `%st`
 (`src/attn.rs`, `attention_program`, the denominator block). That is the whole
-of it: no extra page, no extra hand-off, no compiler change.
+of it: no extra page, no extra circular-buffer operation, no compiler change.
 
 **What has been ruled out**, each by measurement rather than argument:
 - L1 collision between the two cbs: `alloc::plan_cbs` walks cb ids in order and
@@ -676,7 +676,7 @@ nothing, and the pass that adds pack/unpack sections to the same loop is what
 exposes it. The reader gets the page index the writer did not use, so the owner
 is `src/sync_cbs.rs`'s placement for a CB whose producer is inside a loop body
 and whose consumer is after it (`pending`/`last_src` hoisting), not the `Dst`
-hand-off. The workaround stands until that rule is fixed: a program whose second
+circular-buffer operation. The workaround stands until that rule is fixed: a program whose second
 loop body consumes the first body's output is a bug, and the split into two
 launches is the workaround.
 
@@ -697,7 +697,7 @@ not in the arithmetic.
   `sigmoid(dt_bias[h])` for every head — the gate's own `%dt` page, not the
   beta crossing's tile (`6.22e-1` of peak `0.9994`). Split into two launches,
   both are exact (`g` `1.52e-3`, `beta` `2.81e-4`).
-- Two loop bodies in one program show the same hand-off.
+- Two loop bodies in one program show the same circular-buffer operation.
 
 **What is not the cause.** Distinct page buffers per write, distinct `Dst`
 accumulators, re-loading the shared `Src` page: none of them moved the number.
@@ -833,12 +833,12 @@ already placed the section's `tile_regs_commit`/`wait`, so the packer drained
 `add_movers`) mints `Op::Cb` + `Op::Store` + `Op::Load` for a value that crosses
 SFPU → FPU or is used in two places, and points every FPU read at the load. It
 inserts no `Reserve`/`Push`/`Wait`/`Pop` — `sync_cbs` refuses a program that
-places them itself and places the four hand-offs; `lock_dst` then brackets the
+places them itself and places the four circular-buffer operations; `lock_dst` then brackets the
 explicit store. `stage()` survives for non-`Tile` shapes, block operands and
 scalar launch arguments. With the pass, `prep_all` compiles at `1,1` and `2,2`
 with **7 edges** and `SKAM_EDGES` is identical at both widths.
 
-## 30. `reg_sync`'s `Math→Pack` seam: three predicates, one accepted
+## 30. `reg_sync`'s `Math→Pack` semaphore: three predicates, one accepted
 
 - **broad** (`locked`: the machine contains any `SEM_MATH_PACK` post/get) —
   `prep_all` compiles, but it **zeroes the attention output** (`attention_all`
@@ -847,7 +847,7 @@ with **7 edges** and `SKAM_EDGES` is identical at both widths.
   `4.87e-2` of peak `17.6` = 2.8e-3 relative at `9c060bd`). Reverted.
 - **per-edge** (`lock_orders`: a Math post and a Pack wait between the slot's
   write and the pack that reads it) — fixes the 4-tile Q4_0 shard to exact but
-  **compiles `attention_all` into a pacing deadlock** (`Math: SemWaitFree {6}`,
+  **compiles `attention_all` into a deadlock deadlock** (`Math: SemWaitFree {6}`,
   `Pack: SemWait {2}`).
 - **position-aware** (the accepted one): `p <= take`, `w < take`, `take < g`, and
   matching loop-trip chains. Attention `4.009e-2` of peak `2.825e1`,
@@ -899,7 +899,7 @@ and no automatic grid optimization.
   `worst |err| 0`. Two loops with `sel`-gated bounds give one core one body and
   another core the other. Constraints: counts stay non-negative (a `-1` bound is
   the known ~4.29e9-trip hang); a post or CB push the take expects must sit under
-  the same predicate; a cross-tile hand-off (`McastSite` credit, `Roll`+add
+  the same predicate; a cross-tile circular-buffer operation (`McastSite` credit, `Roll`+add
   all-reduce — the only cross-core construct that exists) must be driven by that
   predicate or the idle cores deadlock.
 - The fan-out copies **one** argument block to every worker and patches only
@@ -975,7 +975,7 @@ tt-metal's answer, in its own kernels:
   acquire/commit/wait/release pair sits **inside** the innermost (subblock) loop,
   so a section never spans a back edge and the next trip cannot acquire until the
   previous trip's packer released. That is the rule for our loop-wrap case
-  (§25/§29): a `Dst` hand-off across a back edge is not a section, and the extra
+  (§25/§29): a `Dst` circular-buffer operation across a back edge is not a section, and the extra
   lock at the boundary must not supply credit ahead of the pack's wait.
 
 **Consequence for our lowering.** A value born in `Dst` and consumed by an FPU op
@@ -983,7 +983,7 @@ must get a page through `cb_operands` (which `sync_cbs` then brackets), not thro
 `stage`'s synthesised pack. `stage` packed a `Dst` region that `lock_dst` had
 already closed, so the packer drained `Dst` with nothing having waited for math —
 the seven straight-line e2e failures (`%n = add %x %x; cast tf32; mul` giving `x`
-for 466/1024 datums). The pass now covers that class. The loop-wrap case (a body
+for 466/1024 elements). The pass now covers that class. The loop-wrap case (a body
 whose pack reads before that trip's math write, one trip correct and two wrong,
 with an identical static edge table) is still open.
 
@@ -1284,13 +1284,13 @@ to the `sync_cbs` owner, not to this sweep.
 ## 41. The row page is the shift, and the ring is not (card, 2026-11-24)
 
 The `zyx` control of `32_tape_assign.rs` (`x + 1` over a `[32,32]` page, no
-store into a view) reads `datum 16` as 33 on this tree: every 16-lane half is
+store into a view) reads `element 16` as 33 on this tree: every 16-lane half is
 one face row late. The first attribution — the command ring / program-in-DRAM
 work re-applied after the two reverts `f94ff291`/`41ae1dee` — is **rejected**.
 
-The killing datum: on `69636e3fd`, with the ring forced off (`dispatchable =
+The killing element: on `69636e3fd`, with the ring forced off (`dispatchable =
 false` in `runtime::launch`; every tile staged and started by the host, no
-ring, no fan-out), the control still reads `datum 16 = 33`. `SKAM_NO_DISPATCH`
+ring, no fan-out), the control still reads `element 16 = 33`. `SKAM_NO_DISPATCH`
 alone does not prove this: it only disables the cached path, the ring is still
 installed. The page shift is therefore in the lowering, not the launch.
 
@@ -1312,13 +1312,13 @@ rejects (`TT_ERROR_PARSE`, 441 bytes).
 
 So the page-shift fix belongs to the row-page staging/pack (`mover.rs`,
 `lower.rs`, `encode.rs`), not to `runtime.rs`/`device.rs`/`queue.rs`. A second,
-separate datum from the same session — two `--device-step` runs of one binary
+separate element from the same session — two `--device-step` runs of one binary
 disagreeing on a logit (19.037722 vs 13.326265 at position 2, same argmax) — is
 a buffer read while written, and is still open.
 
-## 42. The row-page datum was a C-path artifact (card, 2026-11-24)
+## 42. The row-page element was a C-path artifact (card, 2026-11-24)
 
-Section 41's `datum 16 = 33` was **not** a TT kernel. Without `ZYX_DEV=tt` the
+Section 41's `element 16 = 33` was **not** a TT kernel. Without `ZYX_DEV=tt` the
 `32_tape_assign` control never enqueues the TT kernel: instrumenting
 `ttInit`/`ttCompile`/`ttEnqueueLaunch`/`ttLaunch` in the library prints
 `ttInit`, `ttMemcpyH2D`, `ttCompile`, `ttMemcpyD2H` and no launch, and the
@@ -1346,7 +1346,7 @@ The behavioral split (TODO step 1: insert per access + coalesce from producer
 runs, `cb 22` fixed by the expand rule) lived only on `wip-operand-lower-1124`
 and is now on `main`, cherry by cherry: `232c665bb` (insert per access,
 conflicts resolved by taking the split side in all five hunks — the old
-`group.4 != n` check, `n: 1` hand-offs), `48b15e348` (drop tracing),
+`group.4 != n` check, `n: 1` circular-buffer operations), `48b15e348` (drop tracing),
 `ee0f34033` (expands never publish), `532abe77` (stray conflict marker),
 plus the `a_block_store_and_load` gate test ported over. Lib on main: 143
 passed (branch had 148; the other 5 are coordinate-table and operand-staging
@@ -1361,10 +1361,10 @@ green (143/143), so behavior is identical by construction plus gate.
 Remaining: coalesce_bodies + apply_edits methods are written; the driver
 still runs the old inline tail behind a reconstruct/move-back shim, and the
 driver-to-method plus call-site updates are next. The `Placement` struct
-carries the maps between phases; `check_cbs_balanced` and pacing are
+carries the maps between phases; `check_cbs_balanced` and deadlock are
 untouched, still the final proofs.
 
-Measured datum: lib green before and after every phase move (143 passed,
+Measured element: lib green before and after every phase move (143 passed,
 0 failed); no card run was spent on the refactor itself — card time goes to
 the four GEMM measurement agents instead.
 
@@ -1380,24 +1380,24 @@ cherry-pick of `7226a1daf` lost it — that hunk came from the unported parent
 `590fdc34e`, and main's base never had the line. The `if matches!(op,
 Op::Expand { .. }) { continue; }` is restored in `insert_accesses`, in the
 branch's position (after the prologue-fill check, before `access_pages`).
-The projection-baselines agent's `TT_ERROR_PACING_DEADLOCK` on the silu
+The projection-baselines agent's `TT_ERROR_CB_DEADLOCK` on the silu
 epilogue variant is suspected the same gap (spurious expand publishes);
 both re-measure against the fixed `.so`.
 
-## 45. K-split-2 on main matches the branch datum (card, 2026-11-24)
+## 45. K-split-2 on main matches the branch element (card, 2026-11-24)
 With the expand-skip restored, chunks=2 passes `sync_cbs` and refuses in
-`reg_sync`: 9 seam hand-off edges do not fit the Sync Unit's 7 semaphores
+`reg_sync`: 9 semaphore circular-buffer operation edges do not fit the Sync Unit's 7 semaphores
 (`TT_INTERNAL_BUG` at `ttCompile`, same 6246-byte program, board clean).
 This is exactly the branch-recorded frontier (past balance, refused at the
-seam). The port is now faithful; the way past is fewer cross-core edges per
-leg (body restructure: fewer expands per leg) or machine-level seam
+semaphore). The port is now faithful; the way past is fewer cross-core edges per
+leg (body restructure: fewer expands per leg) or machine-level semaphore
 capacity — both TODO step 2 work, not the pass's. chunks=4 unmeasured
 (protocol stops at the first red).
 
 ## 46. The silu deadlock is not the expand-skip (card, 2026-11-24)
 
 The price-test agent re-ran `gemm4_fused_bf16_silu(160, 544)` against the
-fixed `.so`: byte-identical `TT_ERROR_PACING_DEADLOCK` (Unpack sem1 <->
+fixed `.so`: byte-identical `TT_ERROR_CB_DEADLOCK` (Unpack sem1 <->
 Math sem0, 5295-byte program). The same-root-as-K-split hypothesis is
 rejected — the expand fix moved K-split past balance but changed nothing
 here. The residual fold refuses too (`gemm4_fused_residual(544, 160)`,
@@ -1408,16 +1408,16 @@ unmeasurable on main. Plain pairs measured: (160,544) 1.982 ms at
 the branch lib too (split-caused) or is main-only (port-caused) — needs a
 branch-`.so` A/B, ordered next.
 
-## 48. Norm carrier: counting fixed, ordering refused (card, 2026-11-24)
+## 48. Norm l1_semaphore: counting fixed, ordering refused (card, 2026-11-24)
 The one-launch norm agent reports the `cb 14 imbalance 120` refusal is
 gone on the fixed lib — the store+`expand` double-count fix cleared it with
-no body change. What refuses now is `pacing`: a 2-edge Unpack<->Pack cycle
-on the `%bc` carrier (`Unpack[149] CbWait cb 3` vs `Pack[65] SemWait sem1`
+no body change. What refuses now is `deadlock`: a 2-edge Unpack<->Pack cycle
+on the `%bc` l1_semaphore (`Unpack[149] CbWait cb 3` vs `Pack[65] SemWait sem1`
 posted behind Unpack's cb wait), identical at 4 tiles and 160 tiles, so it
-is seam ordering, not capacity or expand count. Recorded rule delta: the
-expand's receiver `wait` / sender `push` of the carrier page must be
+is semaphore ordering, not capacity or expand count. Recorded rule delta: the
+expand's receiver `wait` / sender `push` of the l1_semaphore page must be
 ordered consistently with that expand's `reg_sync` take/post handshake.
-That is three pacing cycles with one shape (silu, residual, norm carrier);
+That is three deadlock cycles with one shape (silu, residual, norm l1_semaphore);
 the IR-dump A/B against the branch `.so` names whether the order changed
 in the port.
 
@@ -1431,27 +1431,27 @@ ported), which means the divergence is either in the method restructure
 (verbatim moves, lib-green, but unproven on this IR shape) or in main's
 other files versus the branch base (main removed 55 lines from `ir.rs`
 and 5 from `mir.rs` relative to the split base, plus its own
-lower/mover/pacing evolution). Next: same-program IR dumps on both libs
+lower/mover/deadlock evolution). Next: same-program IR dumps on both libs
 to name the diverging stage.
 
 ## 49. Balance counts the product of the trip counts, not the scope (2026-11-24)
 
 **Rule.** `check_cbs_balanced` (`src/sync_cbs.rs`) used to key every
-hand-off by the multiset of its enclosing loop-bound labels, so a push and a
+circular-buffer operation by the multiset of its enclosing loop-bound labels, so a push and a
 pop only cancelled when their loop nests matched. It now contributes pages
 times the PRODUCT of the provable (folded constant) trip counts, keyed by the
 multiset of the unprovable (run-time) bounds (`weighted`, next to
 `monomial`). An unrolled multi-page producer's 44 pushes at depth 0 cancel a
-looped consumer's pops when 44 = 4 x 11 for that edge; the pass sizes and
+loop consumer's pops when 44 = 4 x 11 for that edge; the pass sizes and
 blocks the cb from that accounting instead of requiring the producer inside
 the consumer's loop nest. A bound that folds to a non-positive count proves
 nothing (a `-1` bound is the ~4.29e9-trip hang) and stays symbolic, as does
 any run-time bound. The refusal line is unchanged
 (`cb {cb} imbalance {left} pages monomial {monomial:?} depth {depth}`), now
-with the symbolic remainder only; `SKAM_CB_DUMP=1` prints each hand-off's
+with the symbolic remainder only; `SKAM_CB_DUMP=1` prints each circular-buffer operation's
 monomial and its constant factor.
 
-**Refusal datum that forced it.** The 4-stage fused GDN body
+**Refusal element that forced it.** The 4-stage fused GDN body
 (`zyx2/examples/qwen3.8-27b-tenstorrent`, `src/gdn_fused.rs`,
 `tests/gdn_fused.rs`) stopped in `sync_cbs` with
 `cb 53 imbalance -11 pages monomial [0] depth 88`. After the rule, stages 1
@@ -1474,12 +1474,12 @@ K-split/step compiles on silicon) are the parent's: subagents are ttsim-only.
 
 ## 50. The silu/residual deadlock is reg_sync's lost Wrap-take hoist (2026-11-24, compile-only, no fix)
 
-**Datum.** `gemm4_fused_bf16_silu(160, 544)` refuses on main with
-`TT_ERROR_PACING_DEADLOCK` (Unpack sem1 <-> Math sem0, 5295-byte program);
+**Element.** `gemm4_fused_bf16_silu(160, 544)` refuses on main with
+`TT_ERROR_CB_DEADLOCK` (Unpack sem1 <-> Math sem0, 5295-byte program);
 `gemm4_fused_residual(544, 160)` refuses the same way (4355 bytes). Both launch
 from branch `7226a1daf`. The post-`sync_cbs` virtual IR is byte-identical
 between main and branch (499-line dumps), so the divergence is downstream:
-`lower` → machine passes → `reg_sync` → pacing.
+`lower` → machine passes → `reg_sync` → deadlock.
 
 **Method.** Program texts were rebuilt from the price agent's builders
 (`ksplit-7sem` worktree's `q4_0.rs`: `gemm4_fused_bf16_silu_program`,
@@ -1487,16 +1487,16 @@ between main and branch (499-line dumps), so the divergence is downstream:
 rebuilt byte sizes match exactly: 5295 and 4355). A temporary `#[cfg(test)]`
 harness replicated `compile()` stage by stage
 (`lower_at` → `fuse_bodies` → `licm` → `alloc` → `reg_sync` → `LOCK_SEMS` →
-`pacing::check`) on main HEAD (`8baedb381`) and on a scratch worktree at
+`deadlock::check`) on main HEAD (`8baedb381`) and on a scratch worktree at
 `7226a1daf`, dumping the `MachineKernel` Display after each stage. Harness
 removed afterwards; both trees pristine (main keeps only another agent's
-in-flight `SKAM_OPS` eprintln in `pacing.rs`, not mine).
+in-flight `SKAM_OPS` eprintln in `deadlock.rs`, not mine).
 
-**First divergence: `reg_sync`, one seam.** `virtual` dumps are identical;
+**First divergence: `reg_sync`, one semaphore.** `virtual` dumps are identical;
 `m_lower` already differs, but only in the matmul emission (`lower.rs`
 evolution since the branch: `unpacr u0/u1 1024` → chunked `256` with extra
 `setadczw`/`unpack_config`/`setunpackbase`, a different `mvmul` schedule and
-`threadword` values). The seam tables are otherwise identical: filtering the
+`threadword` values). The semaphore tables are otherwise identical: filtering the
 `m_regsync` diff to non-matmul lines leaves exactly one hunk, the `sem1`
 take on Unpack:
 
@@ -1505,7 +1505,7 @@ take on Unpack:
 - main (line 1228): the same op **inside** the loop body, after
   `unpack: semwait 4 before 0`, just before `unpacr`/`sempost 0`.
 
-Main's pacing cycle is the consequence: `Unpack[26] SemWait sem1` needs
+Main's deadlock cycle is the consequence: `Unpack[26] SemWait sem1` needs
 `Math[1005] SemPost sem1`, while `Math[156] SemWait sem0` needs
 `Unpack[29] SemPost sem0` — and `Unpack[29]` sits behind `Unpack[26]` in the
 same trip. The residual program shows the same 2-edge cycle
@@ -1518,14 +1518,14 @@ write inside the loop. Branch (from `6f0aa7b6c` "reg_sync: count a Wrap take
 and its post") hoisted the take out of the innermost body holding the take but
 not the post while `executions(take) > executions(post)`, and refused on a
 count mismatch. `1da38fb9e` ("Carry an eighth edge on an L1 word when the Sync
-Unit is full") rewrote the seam selection and dropped that hoist; `e8f691fc9`
-(touching only `sync_cbs`/`compile`/`ir_tests`/`pacing`) and `8baedb381`
+Unit is full") rewrote the semaphore selection and dropped that hoist; `e8f691fc9`
+(touching only `sync_cbs`/`compile`/`ir_tests`/`deadlock`) and `8baedb381`
 (`sync_cbs` only) are clean.
 
 **Causation experiment (reverted).** Restoring the branch Wrap arm
 (`executions` + hoist loop, take `take_at(w.at)` → hoisted, post
 `post_at(r.at + 1)`) in main moves the take to line 1217 — the branch position
-— pacing returns `Ok(())`, and the resulting `m_regsync` is byte-identical to
+— deadlock returns `Ok(())`, and the resulting `m_regsync` is byte-identical to
 the branch's apart from the matmul-emission lines. So the hoist removal is the
 sufficient cause; the `lower.rs` matmul evolution is a co-divergence, not the
 deadlock. This also answers the open question in §47: the divergence is NOT in
@@ -1533,44 +1533,44 @@ deadlock. This also answers the open question in §47: the divergence is NOT in
 
 **Fix owed (parent's).** Reinstating a count-based Wrap-take hoist must be
 weighed against whatever `1da38fb9e`'s rewrite intended for the eighth edge
-(the L1-word seams); that trade-off is a design decision and was left
+(the L1-word semaphores); that trade-off is a design decision and was left
 untouched — diagnosis only. Repro: `/tmp/opencode/silu_160_544_f0.ir` +
 `/tmp/opencode/res_544_160_f0.ir` (rebuilt texts), harness recipe above;
 scratch worktree `/tmp/opencode/branch-7226` (pristine `7226a1daf`) still
 checked out. Lib on this HEAD: 144 passed, 0 failed, 3 ignored.
 
-## 51. Wrap-take hoist restored alongside the L1-word seams (2026-11-24, fix)
+## 51. Wrap-take hoist restored alongside the L1-word semaphores (2026-11-24, fix)
 
 **Change.** `src/optimize.rs`: ported `6f0aa7b6c`'s Wrap arm verbatim onto
 main — the `executions` counter (product of enclosing `Loop` trip counts per
-role, `LoopReg` as one trip, same convention as `pacing::stalled`), the
+role, `LoopReg` as one trip, same convention as `deadlock::stalled`), the
 count-driven hoist of the take out of bodies holding it but not the post, and
-the count-mismatch refusal. The L1-word carrier selection below it
+the count-mismatch refusal. The L1-word l1_semaphore selection below it
 (`1da38fb9e`) is untouched: the two coexist by construction (the hoist only
-moves a Wrap take's position; the carrier only admits `Seam` edges, and the
+moves a Wrap take's position; the l1_semaphore only admits `Semaphore` edges, and the
 `reuse` initial-token count keys on edge+post, never on the take).
 
 **Correction to §50's archaeology.** `1da38fb9e` never touched the Wrap arm —
 `6f0aa7b6c` was simply never merged to main (`NOT-ANCESTOR`), so main's arm
-is the older unconditional `seams.push((edge, r.at + 1, w.at))`. Nothing was
+is the older unconditional `semaphores.push((edge, r.at + 1, w.at))`. Nothing was
 "rewritten"; the hoist just never arrived.
 
 **Evidence (compile-only, ttsim-free, device-free).** Temporary in-tree
-harness (full `compile::compile`, which runs `reg_sync` then `pacing::check`;
+harness (full `compile::compile`, which runs `reg_sync` then `deadlock::check`;
 removed afterwards) over four texts — the §50 pair plus two K-split texts
 generated by machine-extracting `gemm_legs_program` + `band::{extent,
 prologue}` from the ksplit-7sem worktree (`/tmp/ksplit_text`, sed-extracted,
 no hand transcription) called as `(544, 160, 0, 4, true, true, true,
 k_chunks)`:
 
-- post-fix: silu + residual compile past pacing (`Ok`, modules emitted);
-  `ksplit_544_160_c2.ir` (5059 B) compiles past pacing; `ksplit_544_160_c4.ir`
-  (7654 B) refuses with `TT_INTERNAL_BUG` at the seam-capacity check only
+- post-fix: silu + residual compile past deadlock (`Ok`, modules emitted);
+  `ksplit_544_160_c2.ir` (5059 B) compiles past deadlock; `ksplit_544_160_c4.ir`
+  (7654 B) refuses with `TT_INTERNAL_BUG` at the semaphore-capacity check only
   ("2 edge(s) over the Sync Unit's 7 could not be carried ... only 0 such
-  edge(s) exist") — no pacing cycle, no count-mismatch refusal.
+  edge(s) exist") — no deadlock cycle, no count-mismatch refusal.
 - pre-fix control (pristine-HEAD worktree `/tmp/opencode/verify-prefix`,
   same harness): silu, residual AND ksplit-c2 all refuse with
-  `TT_ERROR_PACING_DEADLOCK`; ksplit-c4 refuses `TT_INTERNAL_BUG`.
+  `TT_ERROR_CB_DEADLOCK`; ksplit-c4 refuses `TT_INTERNAL_BUG`.
 
 So the hoist is load-bearing for K-split-2 as well, not only the epilogue
 folds. `SKAM_EDGES=1` shows the Wrap takes at loop-head positions
@@ -1586,9 +1586,9 @@ still needs a run against this fix.
 
 **Collision note.** While editing, a concurrent agent inserted a `SKAM_OPS`
 debug block (with a syntax error: bare struct literal in `==`) into
-`reg_sync`'s carrier section and later removed it again, along with their
-`pacing.rs` `SKAM_OPS` eprintln (both gone from the final tree; `git status`
-at start showed only their `pacing.rs` hunk). I had paren-fixed their block
+`reg_sync`'s l1_semaphore section and later removed it again, along with their
+`deadlock.rs` `SKAM_OPS` eprintln (both gone from the final tree; `git status`
+at start showed only their `deadlock.rs` hunk). I had paren-fixed their block
 to keep verifying; the repair left with their revert. Final tree holds only
 this fix: `git diff --stat` = `src/optimize.rs +82/-1`.
 
@@ -1609,7 +1609,7 @@ shapes + exact text: zyx2 `NOTES.md` prefill-residency entries and
 `TT_ERROR_CB_UNBALANCED cb 17 -1120 pages monomial [10]`; `blocked n_sub 4` →
 `TT_ERROR_L1_ARENA` (arena end 1643520, ~200 KiB over 1.39 MiB arena);
 `blocked n_sub 2/1` → `TT_TODO_BROADCAST_SFPU` (computed `i32` shift);
-`chunked` (all shapes) → `DST_SLOTS_EXHAUSTED` / `PACING_DEADLOCK`
+`chunked` (all shapes) → `DST_SLOTS_EXHAUSTED` / `CB_DEADLOCK`
 (2-edge Math↔Pack sem1↔sem6); `param mut` → `TT_ERROR_PARSE` (expected).
 
 **Findings (reads only, nothing built beyond the existing release lib).**
@@ -1659,7 +1659,7 @@ exactly one constant-offset store and 2+ constant-offset loads of the same
 slot and shape, all in the store's own generation after it, no copies/fills
 touching it. Anything else is left for the later passes and their reasons.
 
-**Measured datum (the move).** The prefill L1-partials body (rebuilt
+**Measured element (the move).** The prefill L1-partials body (rebuilt
 `/tmp/l1.ir` from `gemm4_prefill_l1_program`, 160×544×32, 448 lines):
 before, `cb 17 imbalance -1120 pages monomial [10] depth 1`
 (`TT_ERROR_CB_UNBALANCED`: `%bv` published once per K trip, read by all 8
@@ -1670,9 +1670,9 @@ refuses one pass later in `reg_sync` with a NEW, narrower reason:
 `a Wrap take runs 1 time(s) at 1693 and its post runs 160 time(s) at 6388`
 (`Pack→Math Wrap`, same `Dst(0)` section: the 32 zeroing `Sfpstore`s before
 the K loop against the last `PackRows` 160 trips in). The inner K level's
-own 160/160 seam exists and paces every trip; the open question is whether
+own 160/160 semaphore exists and paces every trip; the open question is whether
 the outer edge (next-trip zeroing vs last drain) is subsumed by it or needs
-its own count — a `reg_sync` rule question, handed over with this datum, not
+its own count — a `reg_sync` rule question, handed over with this element, not
 decided here. No `sync_cbs` file was touched.
 
 **Gates.** `AGENT=1 cargo test --release --lib`: **149 passed, 0 failed,
@@ -1697,14 +1697,14 @@ expressions (`strip_addends` peels const/loop-induction adds, `trace_ring_slot`
 peels the `* R` and the `mod D`); the producer and consumer must count the
 same trips (bound keys, not op ids — the movers rebuild every loop per
 segment) and the lead must be exactly `(cp - cc) mod D == D - 1`, else
-`TT_ERROR_CB_BLOCK` (two live entries would overlap). The hand-offs are per
+`TT_ERROR_CB_BLOCK` (two live entries would overlap). The circular-buffer operations are per
 access; the balance skips exactly the pushes that publish the prologue
 (`is_prologue_publish`: a push immediately after a constant-page write into
 the same cb, total must equal the prologue) and the steady state must cancel
 exactly. `insert_accesses` and `build_runs` skip ring cbs; `check_block_reads`
 never sees them (their block is removed).
 
-**The datum that forced the second half.** The rule first shipped with
+**The element that forced the second half.** The rule first shipped with
 per-write reserve/push for every write and the card answered tiles 0..3 at
 roughly half the host sum (live_rows=1: 320/624, 448/1120, 1056/1824,
 1472/2624 — tile 0 predicted exactly by the model below). Cause, read off
@@ -1742,7 +1742,7 @@ No further card use until the user resets; the re-run localizes by its
 progress lines.
 
 **Re-run after the reset (p100a, same `.so`).** Shape 544 is fully green:
-**0 of 557056 datums differ** vs `gemm4` bit-for-bit, **55.519 ms/launch,
+**0 of 557056 elements differ** vs `gemm4` bit-for-bit, **55.519 ms/launch,
 0.9 GB/s over 47.45 MB** (median of 5 timed launches after 1 warm-up).
 Shape 1024 then hung on its rolling **warm** launch — progress shows
 "both kernels compiled" and "reference launch done", no "warm launch
@@ -1808,74 +1808,74 @@ KERNELS.md chunks=2 wall cell fills. The 1920 `TT_ERROR_GRID
 (12..15, y)` lines per launch are `tile_at`'s own print on the
 guarded coordinate-table fill (`runtime.rs:1802`, `if let Ok`) — noise,
 not signal; left as is so the next reader does not chase it.
-## 54. The L1-word carrier holds N edges, one word per hand-off (2026-11-24, landed)
+## 54. The L1-word l1_semaphore holds N edges, one word per circular-buffer operation (2026-11-24, landed)
 
-**Change** (`src/optimize.rs`, `select_carrier` extracted from `reg_sync`).
+**Change** (`src/optimize.rs`, `select_l1_semaphore` extracted from `reg_sync`).
 
-- Selection: the old rule first, in the old order (one Seam, one post, one
-  take, no data — a body the old carrier moved keeps its edge and its single
+- Selection: the old rule first, in the old order (one Semaphore, one post, one
+  take, no data — a body the old l1_semaphore moved keeps its edge and its single
   word bit for bit); past that any edge may be carried, cheapest first, one
-  word per seam entry and one per data entry. Words are counted, not edges:
+  word per semaphore entry and one per data entry. Words are counted, not edges:
   refusal names the true counts (`{excess} edge(s) over the Sync Unit's {7}
   need {words} L1 words, more than the {8} ...`), and the cap is still
   `L1_SEMS - RESERVED` = 8.
-- Mechanics per carried hand-off: post = `L1WaitFree` + `TensixSync` +
+- Mechanics per carried circular-buffer operation: post = `L1WaitFree` + `TensixSync` +
   `L1Post` on its own word, take = one `L1Wait` on that word. Posts run in
   the producer's stream order and earlier takes already waited on earlier
   words, so one wait replaces the Sync Unit's batched rank. Init per word:
-  take site before post site starts at 1. `verify` and the pacing model
-  already key words by address, so both cover N words unchanged; `pacing`
+  take site before post site starts at 1. `verify` and the deadlock model
+  already key words by address, so both cover N words unchanged; `deadlock`
   stays the final proof.
-- Why one word per hand-off and not per edge: tokens on a shared counter are
-  fungible, so a take could spend another slot's token; a word per hand-off
+- Why one word per circular-buffer operation and not per edge: tokens on a shared counter are
+  fungible, so a take could spend another slot's token; a word per circular-buffer operation
   keeps take-consumes-own-post identity with the same discipline the Sync
   Unit's per-slot ranks enforce.
 
 **Measured (host-side, this tree).** K-split chunks=4 (8 edges, 1 over) was
 refused `1 edge(s) over ... only 0 such edge(s) exist` and now compiles, its
-one hand-off (`Math -> Unpack` Wrap) on one word. The fused 48-head body (9
+one circular-buffer operation (`Math -> Unpack` Wrap) on one word. The fused 48-head body (9
 edges, 2 over) was refused `2 edge(s) over ... only 1 such edge(s) exist`
-and now passes `reg_sync` with two words and passes `pacing::check`; its
+and now passes `reg_sync` with two words and passes `deadlock::check`; its
 full `compile` stops one step later at the CB arena (`cb arena ends at
-1597376, past L1`, `TT_ERROR_L1_ARENA`) — a capacity refusal, not a seam
-one, and pre-existing (the body never reached the arena while the seams
+1597376, past L1`, `TT_ERROR_L1_ARENA`) — a capacity refusal, not a semaphore
+one, and pre-existing (the body never reached the arena while the semaphores
 refused it). No real 2-over body that fits L1 exists in the corpus: the
 ordered 6246-byte K-split program of §51 is unreproducible (every exact
 builder variant yields ~5060 B / 1-over or fewer).
 
 **Gates.** `cargo test --release --lib`: 147 passed + 4 new (151 total), 0
-failed. New: `one_over_edge_rides_one_l1_word` (c4 fixture, 1 word, pacing
-Ok), `two_over_edges_ride_two_l1_words` (fused fixture, 2 words, pacing Ok),
-`two_over_single_handoffs_need_two_words` + `ten_words_do_not_fit_eight`
-(`select_carrier` directly: 9×1 → 2 words; 9×5 → refused naming 10 words
+failed. New: `one_over_edge_rides_one_l1_word` (c4 fixture, 1 word, deadlock
+Ok), `two_over_edges_ride_two_l1_words` (fused fixture, 2 words, deadlock Ok),
+`two_over_single_circular-buffer operations_need_two_words` + `ten_words_do_not_fit_eight`
+(`select_l1_semaphore` directly: 9×1 → 2 words; 9×5 → refused naming 10 words
 over 8). Fixtures `programs/ksplit_c4.ir` (from
 `q4_0::gemm4_fused_bf16_program(544, 160, 0, 4)`) and
 `programs/gdn_fused_full.ir` (from `gdn_fused::fused_program(48)`).
 `SKAM_EDGES=1` edge sets byte-identical pre/post on silu, residual, dense
 band, ksplit-c1 and ksplit-c2 (five diffs, all empty).
 
-## 55. Widen the L1-word seam carrier from one Seam edge to N (PARTIAL — diagnosis only, no code change)
+## 55. Widen the L1-word semaphore l1_semaphore from one Semaphore edge to N (PARTIAL — diagnosis only, no code change)
 
-**Ordered.** `reg_sync`'s carrier holds one Seam edge (one post, one take);
+**Ordered.** `reg_sync`'s l1_semaphore holds one Semaphore edge (one post, one take);
 K-split chunks=2 needs 2 over 7, the fused linear-attention body 1 over in
-non-Seam shape. Each carried edge needs its own L1 word(s) so
-take-consumes-own-post identity holds; `pacing` stays the final proof and
+non-Semaphore shape. Each carried edge needs its own L1 word(s) so
+take-consumes-own-post identity holds; `deadlock` stays the final proof and
 the refusal must keep naming the true over-capacity count.
 
 **Found (read-only).** The N-word structure already exists:
-`carrier_edges: Vec<Edge>` (`optimize.rs:566`), one `l1_at` word per edge
-(`:615`), `m.l1_sem_count = carrier_edges.len()` (`:879`), per-address
-one-token flags in pacing (`pacing.rs:208-237, 264-306`). The "one" limit is
+`l1_semaphore_edges: Vec<Edge>` (`optimize.rs:566`), one `l1_at` word per edge
+(`:615`), `m.l1_sem_count = l1_semaphore_edges.len()` (`:879`), per-address
+one-token flags in deadlock (`deadlock.rs:208-237, 264-306`). The "one" limit is
 only the eligibility filter (`optimize.rs:568-577`): a carried edge must be
-`EdgeKind::Seam` with exactly one seam hand-off and no data hand-off on that
+`EdgeKind::Semaphore` with exactly one semaphore circular-buffer operation and no data circular-buffer operation on that
 edge; the refusal names `excess` vs `candidates.len()` (`:590`). Recorded
 frontiers: ksplit-c4 refuses with excess=2/candidates=0 (§51); the fused
-body refuses with 2 over and only 1 carrierable (`gdn_fused.rs:198`). So the
-work is admitting non-Seam edges (Wrap / data / multi-hand-off Seam), each
+body refuses with 2 over and only 1 l1_semaphoreable (`gdn_fused.rs:198`). So the
+work is admitting non-Semaphore edges (Wrap / data / multi-circular-buffer operation Semaphore), each
 with its own word(s); the open design question is the counting discipline —
-an L1 flag holds one token while a Wrap/data edge paces counted hand-offs
+an L1 flag holds one token while a Wrap/data edge paces counted circular-buffer operations
 (the rank/batch logic at `:675-833`), so a carried counted edge needs either
-one word per hand-off or a count-preserving encoding, and the `l1_sem_init`
+one word per circular-buffer operation or a count-preserving encoding, and the `l1_sem_init`
 take-before-post rule (`:888-906`) must extend per word.
 
 **Repro paths (not run).** zyx `compile()` is host-side
@@ -1891,7 +1891,7 @@ the_k_split_is_the_whole_k_answer` + `the_fused_body_compiles_and_reports_its_ed
 one `flock` process, `timeout 70`, stop at first non-zero, no resets.
 
 **Next step.** Decide the carried-counted-edge encoding (one word per
-hand-off vs counted flag), implement in `reg_sync` + `verify` + pacing
+circular-buffer operation vs counted flag), implement in `reg_sync` + `verify` + deadlock
 model, add the two new tests (2-over carried cleanly, over-wide refused with
 the true count) plus `SKAM_EDGES=1` byte-identical checks on silu/residual/
 dense band, then the card proofs above.
@@ -1910,7 +1910,7 @@ per-request path (`None`: its request bytes vary per chunk, and one
 request already covers a channel run). The Quasar arm is unplanned.
 This is metalium W2's `dm::ReadPlan` ("checks once, per-entry minimal":
 `ReadPlan::request`); the `ReadBatch` half needs nothing here — the
-mover already drains once per block at the cb hand-off
+mover already drains once per block at the cb circular-buffer operation
 (`drain_niu`), not per request. `s10`/`s11` (x26/x27) are named in no
 other emitter (`S10`/`S11` absent from `src/` before this) and the
 mover's bracket now saves/restores them (`encode.rs::keep_callee`);
@@ -1931,7 +1931,7 @@ units vary per call.
 token grid: BEFORE 36.044 ms / 5.064, AFTER 35.443 then 35.622 ms
 (5.150/5.124). `l1 partials` refused both ways (`TT_ERROR_CB_UNBALANCED`,
 pre-existing). `the_prefill_chunk_is_the_per_token_launches_bit_for_bit`
-(AFTER): **0 of 16384 differ**. So: bit-exact over 17.8M datums, wall
+(AFTER): **0 of 16384 differ**. So: bit-exact over 17.8M elements, wall
 within run-to-run noise (±1.5%) — no regression, no measurable win at
 this shape, where the kernel is GDDR-bound and the saving is ~1 `Lw` +
 `Li` + `Div` per request. Full lib suite green on AFTER (147/0/3);
@@ -1974,7 +1974,7 @@ equivalent of the per-entry decode is `src/lower.rs::emit_request` +
 page_bytes/banks, units-per-page Div, page Div/Rem, stripe Mul/Add,
 channel-table Lw×2 — the hoistable invariant is page_bytes/banks/units
 per (block, dtype, access), i.e. the `ReadPlan`. The batching half
-already holds: completion drains once per block at the cb hand-off
+already holds: completion drains once per block at the cb circular-buffer operation
 (`drain_niu`), not per request. The firmware-side equivalent is
 `firmware/src/mover.rs::record_entry`/`run_record` (`:1052`: general
 path "a third of a gathered tile's cost"), served by the shared
@@ -1991,20 +1991,20 @@ byte-identical, then zyx2 `tests/prefill_proj.rs` before/after wall +
 0 differing with this worktree's own `.so` (flock, timeout 70, first
 non-zero stops, no resets). No card run started this turn.
 
-## 58. Carrier exonerated from the chunks-2 divergence (2026-11-25, card datum)
+## 58. L1Semaphore exonerated from the chunks-2 divergence (2026-11-25, card element)
 
 `the_k_split_is_the_whole_k_answer` chunks=2 on the merged stack
-(within + carrier + gather + residency, `.so` 12:30) fails the value
+(within + l1_semaphore + gather + residency, `.so` 12:30) fails the value
 gate (worst 944 of peak 2160, budget 21.6) — but `SKAM_EDGES=1` shows
-5 distinct edges (Unpack→Math Seam, Math→Pack Seam, Pack→Unpack Wrap,
-Pack→Math Seam, Pack→Math Wrap), all on sem0–sem4, carrier engaged
-for none. The widened carrier did not cause this. Standing explanation
+5 distinct edges (Unpack→Math Semaphore, Math→Pack Semaphore, Pack→Unpack Wrap,
+Pack→Math Semaphore, Pack→Math Wrap), all on sem0–sem4, l1_semaphore engaged
+for none. The widened l1_semaphore did not cause this. Standing explanation
 remains the undiagnosed expand-path race (async greens vs depth-1
 1184-vs-21.6 divergence, `703cbfb9`): chunks=1 on the same binary is
 exact, so it is split-specific, not backend-global.
 
 ## 59. Residency does not cover the ring's `per > 1` case (2026-11-25, read off the code, no code change)
-## 60. Walk+pack: the row page is whole on silicon (2026-11-25, card datum)
+## 60. Walk+pack: the row page is whole on silicon (2026-11-25, card element)
 
 **Ordered.** `sfp_rows(Row)` over `[0, 2]`; the pack moves two rows. Gate: the
 `neg` row probe fully green.
@@ -2043,7 +2043,7 @@ ignores.
 (`TT_TODO_ACCESS_SHAPE`, half-row not 64-congruent), so no narrow-kernel pack
 changes shape; the `!narrow` gate is what keeps that true by construction.
 
-## 59. The datum-width lever is dead; the row page needs an even+odd walk and a 2-row pack (2026-11-25, ttsim datum)
+## 59. The element-width lever is dead; the row page needs an even+odd walk and a 2-row pack (2026-11-25, ttsim element)
 
 **Question (zyx2 order).** Whether the landed residency planner
 (`src/residency.rs`, §53) already covers ring residency across
@@ -2107,7 +2107,7 @@ different bodies, and `reg_sync`'s Wrap count refuses take-N vs post-N×K
 with no post-hoist repair (the original authors explicitly refused that
 shape). The publish therefore sits at the **innermost loop enclosing all
 lane uses** (`staged_publish_at`): write and every read share one body,
-so their hand-off counts match by construction. A scalar whose uses span
+so their circular-buffer operation counts match by construction. A scalar whose uses span
 bodies publishes at its definition's loop and keeps the loud refusal.
 No extra loop marker is emitted anywhere, so `reg_sync`'s cross-role loop
 pairing is untouched; `licm`'s whitelist never names the new ops;
@@ -2122,13 +2122,13 @@ encoded `Sw` (now in the shared `encode_int`, plain RISC-V, valid on every
 core). Quasar is best-effort (`quasar_refusal`), so no Quasar arm was
 needed.
 
-**Measured datum (this session).** New regression tests
+**Measured element (this session).** New regression tests
 (`a_computed_scalar_shift_amount_takes_the_lane_path`,
 `a_computed_scalar_addend_takes_the_lane_path`,
 `a_computed_scalar_stages_once_per_use_trip`: the last is def-outer /
 use-inner, the shape that refused): each runs the full pipeline
 (parse → movers → `sync_cbs` → lower → fuse → licm → alloc → `reg_sync`
-→ pacing → render). `AGENT=1 cargo test --lib` on
+→ deadlock → render). `AGENT=1 cargo test --lib` on
 `skamandros 3ddc3d8e0` + this change: **158 passed, 0 failed, 3 ignored**
 (also green on `TT_METAL_SIMULATOR=~/Dev/cpp/ttsim/src/_out/release_bh/libttsim.so`,
 the Nov 21 build per the standing order; the tests are compile-only, so no
@@ -2136,7 +2136,7 @@ sim behavior is exercised). zyx2 consumer gate
 (`the_accumulator_routes_compile_at_ffn_gate`, ttsim, device-free):
 **`blocked n_sub 2` and `n_sub 1` compile** (were
 `TT_TODO_BROADCAST_SFPU`); `blocked n_sub 4` still `TT_ERROR_L1_ARENA`
-(capacity, untouched); the chunked/pacing rows unchanged. An outer-loop
+(capacity, untouched); the chunked/deadlock rows unchanged. An outer-loop
 publish was measured first and refused in `reg_sync` (write-outer /
 read-inner Wrap count, take-1× vs post-160×, no post-hoist repair by
 design); the use-loop publish replaced it.
@@ -2189,11 +2189,11 @@ other agents' uncommitted work in the same file.
   and §35, a `Dst`-born value consumed by an FPU op travels through an
   explicit `Cb` op the balance counts, never through `stage`'s
   synthesised pack — the seven straight-line e2e failures it fixed are
-  the datum.
+  the element.
 - **CB depth vs fill (block wider than the ring).** Refused at the
   earliest point: the access check (`src/ir.rs:1780,1890`) refuses any
   load/store naming more pages than the cb holds with
-  `TT_ERROR_ACCESS_SHAPE`, before any hand-off is placed. **New pinning
+  `TT_ERROR_ACCESS_SHAPE`, before any circular-buffer operation is placed. **New pinning
   test this entry:** `sync_cbs::tests::a_block_wider_than_its_cb_is_
   refused_at_parse` (8-page block over a 1-page cb). Fills that fit page-
   by-page but exceed depth are refused by the balance (`a_fill_deeper_
@@ -2202,8 +2202,8 @@ other agents' uncommitted work in the same file.
   `a_ring_wrap_one_ahead_is_refused`).
 - **Take-before-post / unconsumed takes.** Refused twice: `reg_sync`'s
   count-mismatch refusal on Wrap takes vs posts (§50, the silu/residual
-  datum) and `verify`'s `l1_sem_init` length-and-`<= 1` check
-  (`src/optimize.rs:1119`); `pacing::check` is the final proof on the
+  element) and `verify`'s `l1_sem_init` length-and-`<= 1` check
+  (`src/optimize.rs:1119`); `deadlock::check` is the final proof on the
   streams the launch runs. Unconsumed expand arrivals are refused in the
   lowering (`src/lower.rs:3833`, "never consumed by a load").
 - **Register clobber across roles (loop counters, `a7`, stage pools).**
@@ -2248,7 +2248,7 @@ other agents' uncommitted work in the same file.
   `ARITHMETIC`, 3 `GATHERING_STILL_ON` (`tt-isa/.../mailbox.rs:511`);
   there is no code 24 in the record or the firmware — B-side assertions
   are runtime by nature, and each one's compile-time analog is the
-  specific check named above. If a "code 24" datum exists elsewhere, it
+  specific check named above. If a "code 24" element exists elsewhere, it
   needs its site before a refusal can be written for it.
 
 **Gates.** `AGENT=1 cargo test --lib` on HEAD + this hunk alone
@@ -2257,17 +2257,17 @@ other agents' uncommitted work in the same file.
 compiles (nothing to confirm on silicon) or refuses at compile (nothing
 to launch); per the card rule no silicon was spent on a compile-only
 proof.
-## 59. The K-split chunks=2 value race is two missing cross-role hand-offs in `expand_to` (fix landed in worktree, card-blocked on a wedge)
+## 59. The K-split chunks=2 value race is two missing cross-role circular-buffer operations in `expand_to` (fix landed in worktree, card-blocked on a wedge)
 
-**Datum.** `zyx2 the_k_split_is_the_whole_k_answer`, `Q4_K=544 Q4_TILES=160
+**Element.** `zyx2 the_k_split_is_the_whole_k_answer`, `Q4_K=544 Q4_TILES=160
 Q4_CHUNKS=2`: async greens were timing-dependent (32/163840, worst 16.0 ≤
 21.6); `ZYX_TT_QUEUE_DEPTH=1` FAILS (worst 1184 vs 21.6); on the merged
 stack async fails too (worst 944). chunks=1 exact everywhere →
-split-specific. Carrier exonerated (5 edges, sem0–sem4, none carried, §58).
+split-specific. L1Semaphore exonerated (5 edges, sem0–sem4, none carried, §58).
 
 **Diagnosis (host-side, no re-derivation needed).** The sender/receiver
 sets are correct (`within` fix + zyx2 span fix both hold) and `%acc` is
-not shared across sites. What is missing is pacing, on both sides of
+not shared across sites. What is missing is deadlock, on both sides of
 every `expand`, by construction:
 
 - The leader's NIU multicast (Reader/B) has no wait on the packer's fill
@@ -2278,16 +2278,16 @@ every `expand`, by construction:
   which is polled on B: T0's `CbWait` is satisfied by the *local* packer's
   push, so T0 unpacks whenever it wins the race against the multicast —
   reading its own just-packed partial or a torn page. This is why the
-  async numbers were near-exact with a few datums off (32/163840, worst
+  async numbers were near-exact with a few elements off (32/163840, worst
   16.0): the usual interleaving wins, the lost ones tear.
 - `reg_sync` has no Reader edges (all 5 edges are Unpack/Math/Pack), and
-  `expand_to` emits no Cb hand-off of its own, so nothing orders any of
+  `expand_to` emits no Cb circular-buffer operation of its own, so nothing orders any of
   the three cores against each other. The CB counters look sufficient in
   a single-stream reading but run on three cores.
 
 Evidence: `SKAM_EDGES=1` on the chunks=2 text (5 edges above, none
 carried, before and after); full machine-kernel dumps of the Reader
-(flag poll, no Cb/sem), Unpack (`CbWait` on the carrier, no flag wait)
+(flag poll, no Cb/sem), Unpack (`CbWait` on the l1_semaphore, no flag wait)
 and Pack streams; the `k2.ir` text (5926 bytes) with the
 store/expand/load tail. The `within` lower-bound and zyx2 span fixes are
 both necessary halves and both stand — this entry is the third half.
@@ -2296,7 +2296,7 @@ both necessary halves and both stand — this entry is the third half.
 order/signature change).** Four trip-counted words per expand site in the
 site block's spare words (`SITE_PACKED=20`, `SITE_GOT=24`, `SITE_DONE=28`,
 `SITE_TRIP=92`; geometry scratch is 32..91, `McastSite::BYTES` unchanged):
-`PACKED` (T2 increments after each carrier push, emitted at the Push op
+`PACKED` (T2 increments after each l1_semaphore push, emitted at the Push op
 so list order puts it after the push it counts; the leader's send waits
 for trip count), `GOT` (B writes after polling the arrival flag; T0
 waits for it unconditionally before unpacking, then clears it — the
@@ -2315,7 +2315,7 @@ and packer programs refused them only because no program had asked) —
 not new instructions, not a design change.
 
 **Proof status: PARTIAL (host-green, card-blocked).** `cargo test --lib`
-155 passed, 0 failed; `pacing::check` accepts the chunks=2 program (the
+155 passed, 0 failed; `deadlock::check` accepts the chunks=2 program (the
 final proof, unchanged); chunks=1 machine kernel byte-identical before
 and after (both machine kernels + 5 edge sets, `SKAM_EDGES=1`); chunks=2
 SKAM_EDGES byte-identical (5 edges, none carried). **Card: BLOCKED, no
@@ -2327,11 +2327,11 @@ sibling's dequant run immediately before is the likely wedger (same tile
 and exit as every historical pre-reset wedge). Per protocol no further
 card use until the user resets. Next: post-reset, depth-1 fenced run,
 then async, both must pass; chunks=4 unmeasured (still 1-over on the old
-counting, new words do not change seam budget).
+counting, new words do not change semaphore budget).
 
 ## 59b. The fenced hang was the fix's own register bug, not board state (corrected same session, host proof only)
 
-**Contradicting datum (parent, card, clean board):** chunks=1 fenced
+**Contradicting element (parent, card, clean board):** chunks=1 fenced
 GREEN and exact (0/163840); chunks=2 fenced hangs the FIRST launch
 (tile 1,2 no-ack) on the same board immediately after. The §59 "board
 state" reading is withdrawn: a byte-identical chunks=1 kernel cannot hang
@@ -2346,7 +2346,7 @@ is replaced by a deterministic wedge — in the fix itself.
 whose counter lives in `A7`; four transient takes (`S4,S3,S2,A7`) reach
 it and destroy the loop. Pack never finishes the tail, the tile never
 acknowledges. Deterministic on silicon, invisible host-side (pools are
-just numbers; pacing does not model registers), and it explains why
+just numbers; deadlock does not model registers), and it explains why
 chunks=1 — which never enters the hook — stayed green.
 
 **Fix (this worktree):** the hook selects the scratch pool by core —
@@ -2372,7 +2372,7 @@ run 3); firmware defines panic codes 1-3 only, so no refusal could target it.
 
 **Site found (no card needed).** 24 decimal is `0x18` = `code::ARGS_WORDS`
 in `firmware/src/dispatch.rs`: `load_module` refused a record whose
-`args_words` exceeds `SCRATCH_CAPACITY` (224). The zyx2 datum fits exactly:
+`args_words` exceeds `SCRATCH_CAPACITY` (224). The zyx2 element fits exactly:
 half A had 20 params = `8 + 18 x 20` = **368 arg words**, over
 `RING_MAX_ARGS_WORDS = 224`, so the host correctly routed it to the
 host-started path (`device::program_block_bytes`: wide modules get no ring,
@@ -2478,7 +2478,7 @@ accounting — while the per-channel check refuses.
 the steady **1810.145 ms, 1374 launches** BEFORE on the split library with
 `skamandros c02a17a7f` (and 1.981 s / 1718 launches on an older tree).
 Since `c02a17a7f` this repo landed, all compiler/firmware-side: the
-residency merges, the L1-word carrier, the cheaper-gather read plan, the
+residency merges, the L1-word l1_semaphore, the cheaper-gather read plan, the
 one-root-message launch refactor, the CB table 64 → 192 entries
 (`0f5d40a72`), and panic-24's deletion (`0d1c5693f`, HEAD `f82d8003c`).
 Driver/firmware outside the repo is unchanged as far as read-only probes
@@ -2515,7 +2515,7 @@ pages = 87,040 pages over 7 channels. Before: 7 × 50,933,760 =
 waste removed is bounded by 6 × 4,096 = 24,576 B; over ~499 tensors that is
 at most ~12.3 MB device-wide, concentrated on channels 1–6.
 
-**Boundary (the datum that stops this lever).** Channel 0's cursor is
+**Boundary (the element that stops this lever).** Channel 0's cursor is
 byte-identical before and after: it always held `ceil` (`floor + (rem > 0)`
 = `ceil`), and the savings land on channels `rem..6`. Proven by replaying a
 499-tensor synthetic upload through both formulas: channel-0 totals equal
@@ -2552,7 +2552,7 @@ staging, which this probe does not touch; `flock`, `timeout 70`,
 `TT_HARDWARE=1`, log `/tmp/opencode/negrow_postmerge2.log`): neg,
 identity, copy-only **0 of 32 lanes wrong each, 3 passed** — the
 `sfp_rows(Row) [0,2]` + 2-row `Col` pack holds on silicon after the
-expand/pacing/code-24 merges. Board left clean (26.59 s all-in, no wedge).
+expand/deadlock/code-24 merges. Board left clean (26.59 s all-in, no wedge).
 
 ## 66. The dequant wall wedge is runtime-only: no static cause, no new check (2026-11-25, host-only, no card)
 
@@ -2564,7 +2564,7 @@ virtual IR of the wall launch, then machine IR/streams, no card.
 1. The program (`q4_0::dequant_scaled_program(160, 544, 0, false)`,
    `grid 12,6` = 72 sites over 68 groups, `%nkb = 160`, `%pn`/`%pc`
    11141120 words, `%ps` 2785280) compiles green through `verify`,
-   `pacing::check` and ttsim encode (`SKAM_IR=1` dump; temp harness since
+   `deadlock::check` and ttsim encode (`SKAM_IR=1` dump; temp harness since
    removed). Max nibble/answer page `10879 < 10880`, max scale row `85919 <
    87040` — every parameter index is in range. All four CBs are x1 with
    exact per-trip push/pop balance on every stream; the reader/writer tails
@@ -2575,7 +2575,7 @@ virtual IR of the wall launch, then machine IR/streams, no card.
    `expand`, no multicast and no cross-site wait at all — that mechanism
    cannot exist in it. Different class by construction.
 3. `tile (1, 2) @ 0x4070c` is the runtime's poll endpoint, not a worker
-   datum: the host awaits the ring slot's done word on `tiles[0]`, the
+   element: the host awaits the ring slot's done word on `tiles[0]`, the
    grid's first tile (`runtime.rs:1388`, `Pending::slot`), and
    `tt-isa noc.rs:1473-1474` puts the first worker at (1,2)
    (`TENSIX_ROWS = 2..=11`, columns from 1). Every launch of every kernel
@@ -2609,7 +2609,7 @@ touch NOTES.md only). No card run was made: there is no new body to gate,
 and launching anything else would contend the lock the sibling agents hold.
 
 Lever 11 remainder (firmware `PlannedReads`/`Sink::read` on the record
-path): INAPPLICABLE, killed by one datum. The lowering half already
+path): INAPPLICABLE, killed by one element. The lowering half already
 landed (§56, `RequestPlan`, `cb23b3f`, bit-exact, no win at prefill
 shape). The firmware half cheapens `run_record`'s per-entry
 `Descriptor::decode` — but no Q4_0 traffic reaches it: `grep record::`
@@ -2621,7 +2621,7 @@ unreachable from any host queue on our path: there is no per-entry
 decode left to remove. Do-not-retry class: unless copies lower to dm
 records, which is a lowering redesign, not a mover tweak. (The
 `READ_ENCODED`/`run_encoded_reads` host-encode path exists in the image
-but nothing on the host encodes; same dead end by the same datum.)
+but nothing on the host encodes; same dead end by the same element.)
 
 Lever 9 remainder (residency `Plan::make`/`make_within` proper):
 NEEDS USER DESIGN — stopped with the two exact decisions. What is
@@ -2655,13 +2655,13 @@ no implementation. The applicable principle — gate the send on receiver
 readiness, never on local completion — is what `expand_to` already does:
 the send waits on the receiver credit batch and the `PACKED` fill count
 only (`lower.rs:9225-9296`); no edge runs from the sender's own output
-cb hand-off into the send, and trip t+1 rides on deposits chained behind
+cb circular-buffer operation into the send, and trip t+1 rides on deposits chained behind
 `DONE(t)` (receiver consumption). The remainder (writer-list
 interleaving model, cross-unit transfer stream) is session/firmware
 machinery with no analog in our per-program three-segment structure.
 Nothing to gate, so no ttsim/card run.
 
-Lever 13 (prefetch): DO NOT IMPLEMENT, killed by upstream's own datum:
+Lever 13 (prefetch): DO NOT IMPLEMENT, killed by upstream's own element:
 products -3.6 ms but small-op waits +4.6 ms, net ~0 at best (perf-log
 W2). Do-not-retry class: measured ~zero upstream on their own stack;
 porting session/firmware prefetch machinery for a ~zero lever is not
@@ -2730,7 +2730,7 @@ would need 9.2x that slack: it does not exist.
 without the named decision):**
 
 - (a) Repeat-as-loop instruction-sequence change (saves ~536 KB:
-  bodies emitted once + looped instead of x32). The row is an imm10
+  bodies emitted once + loop instead of x32). The row is an imm10
   baked per iteration (`dst_row(reg, at, row_delta)`,
   `encode_math_op`'s `Sfpstore`/`Sfpload` arms; `SFPLOAD` def
   `tt-isa/.../blackhole.rs:1224`, `AddrMod` 3 bits, increment
@@ -2739,13 +2739,13 @@ without the named decision):**
   need card proof, which this workstream is forbidden. STOPPED for
   the user's word.
 - (b) Example-side body shrink: closed by the fused-edge enumeration
-  (`07194cc5`), which also records the new bind (arena, not seams).
+  (`07194cc5`), which also records the new bind (arena, not semaphores).
 - (c) CB liveness overlay by program-order disjointness: UNSOUND
   under concurrent roles (a producer races ahead while another role
   still drains); sound only with model-backed happens-before, i.e. a
   new design. Not attempted.
 - Also rejected: table right-sizing alone (measured 10752 of 99208,
-  insufficient, unlanded — a change with no fit datum stays out);
+  insufficient, unlanded — a change with no fit element stays out);
   encoder peephole / licm-extension hunt (est. tens of KB at most,
   still short, and stage-4 values unprovable host-side). No arena
   rule was implemented; nothing was re-run to confirm.
@@ -2767,9 +2767,9 @@ launch).
 
 ## 69. K-split PACKED hook ownership: k-th expand pairs with k-th push (2026-11-25, fix + test + card)
 
-**Datum (zyx2 KERNELS.md 286fee68).** `the_k_split_is_the_whole_k_answer`
+**Element (zyx2 KERNELS.md 286fee68).** `the_k_split_is_the_whole_k_answer`
 chunks=2 wedged tile (1,2) on trip 1: 8 sequential expands of one
-carrier cb (sites 0..7) against 16 required hook consumptions — the
+l1_semaphore cb (sites 0..7) against 16 required hook consumptions — the
 `CbPush` hook (`lower.rs`) and the `Dst`-load arm both `remove`d from
 the single FIFO `expand_arrival`, so pushes stole the even sites'
 arrivals and loads got the odd ones: 4 PACKED increments for 8 B-side
@@ -2797,9 +2797,9 @@ refusal that already ends `lower_with`.
 5926-byte chunks=2 text (all 8 sites: Pack PACKED-incr 1 vs Reader
 PACKED-wait 1; Reader GOT-write 3 (leader/receiver/outside) vs Unpack
 GOT-wait 1; Unpack DONE-incr 1 vs Reader DONE-wait 1; Reader TRIP-incr
-3; `pacing::check` green throughout). chunks=1: all 5 role streams
+3; `deadlock::check` green throughout). chunks=1: all 5 role streams
 byte-identical pre/post, SKAM_EDGES sets identical. chunks=2:
-SEAM sets and semaphore assignment identical pre/post (only
+SEMAPHORE sets and semaphore assignment identical pre/post (only
 post@/take@ positions shift where the new hook words land); seed is
 `programs/ksplit_c2.ir` (new fixture, from
 `q4_0::gemm4_fused_bf16_program(544, 160, 0, 2)`).
@@ -2809,7 +2809,7 @@ post@/take@ positions shift where the new hook words land); seed is
 
 **Regression test (landed).**
 `optimize::tests::ksplit_push_hook_covers_every_site`: `paced()` the
-fixture (the seam-budget proof stays green) and asserts every site
+fixture (the semaphore-budget proof stays green) and asserts every site
 0..7 owns a PACKED increment sequence on Pack. Pre-fix it fails (odd
 sites uncovered); post-fix green.
 
@@ -2832,30 +2832,30 @@ in `/tmp` (`pre/post/re_c{1,2}.*.ops`), not in the repo.
 
 ## 70. Fused-split spill-copy wedge: dynamic writer cb page refused at lowering (2026-11-25, check + test, host-side only)
 
-**Datum (zyx2 KERNELS.md two-launch split, runs 4-5).** Run 4 (slim
+**Element (zyx2 KERNELS.md two-launch split, runs 4-5).** Run 4 (slim
 11/12-param halves, dispatcher path): serials launch; the first-half
 launch hangs the writer — `tile (1,2) no-ack gen 5 in 60 s`,
 `TT_ERROR_FIRMWARE_TIMEOUT`, exit 101, 62.5 s. Spill spelling: 40
 unrolled `copy DRAM[dyn] = CB[dyn]` (both ends dynamic, unrolled, from
-9e1c0bb0). Run 5 (fresh board, looped load+store spill): the compile
+9e1c0bb0). Run 5 (fresh board, loop load+store spill): the compile
 refuses `TT_TODO_CB_MULTI_WRITE_OUTSIDE_LOOP`, board clean. The tree
-keeps the looped form.
+keeps the loop form.
 
 **Virtual IR first.** Reconstructed the run-4 spelling host-side (no
-card): the current `fused_first_half_program` with its three looped
+card): the current `fused_first_half_program` with its three loop
 spill blocks replaced by the 9e1c0bb0 unrolled dynamic-src copies
-(`/tmp/opencode/spill_hang.ir`, 38427 B) against the tree's looped
-form (`spill_looped.ir`, 32803 B).
+(`/tmp/opencode/spill_hang.ir`, 38427 B) against the tree's loop
+form (`spill_loop.ir`, 32803 B).
 
 **Machine IR/streams** (`paced()`: parse, unroll, unfold,
 fuse_matmul_transpose, add_movers, sync_cbs, lock_dst, verify, lower,
-fuse_bodies, licm, alloc, reg_sync, LOCK_SEMS, pacing::check, fuse,
+fuse_bodies, licm, alloc, reg_sync, LOCK_SEMS, deadlock::check, fuse,
 verify; device-free):
 
 | spelling | result |
 |---|---|
 | hang (unrolled dynamic-src copies) | **paced OK**, 23657 machine ops (Reader 8208 / Writer 2216 / Unpack 3143 / Math 9613 / Pack 477): the 40 spill copies land on the Writer as `CbWait`/`CbPop` + DMA. Every check green — the shape the card hung on |
-| looped (tree form) | **REFUSED `TT_TODO_CB_MULTI_WRITE_OUTSIDE_LOOP`** — the same safe refusal as run 5's card record |
+| loop (tree form) | **REFUSED `TT_TODO_CB_MULTI_WRITE_OUTSIDE_LOOP`** — the same safe refusal as run 5's card record |
 
 **Found (code reading, no guessing).** `copy_to` (`lower.rs`) builds
 the cb-side address as the fifo base (`RD_PTR` outbound) plus
@@ -2867,9 +2867,9 @@ pointer "already places it" — true only on the reader side, where the
 front is the 1-page reservation). Two consequences in the spill
 shape: the wrong page moves whenever the cb holds more than its
 front, and the Writer's ~40 pops share the ring fifo with Unpack's
-compute pops with no cross-segment ordering — the SKAM_EDGES seam set
-is 6 edges on sem0-5 (Unpack→Math, Math→Pack, Pack→Unpack seam+wrap,
-Pack→Math seam+wrap), no Pack→Writer edge exists, and pacing::check
+compute pops with no cross-segment ordering — the SKAM_EDGES semaphore set
+is 6 edges on sem0-5 (Unpack→Math, Math→Pack, Pack→Unpack semaphore+wrap,
+Pack→Math semaphore+wrap), no Pack→Writer edge exists, and deadlock::check
 is per-stream. That is the hang; the dropped index alone is already a
 miscompile.
 
@@ -2899,7 +2899,7 @@ independently, no duplication.
 failed, 3 ignored** (includes the 2 new tests). Full
 `compile::compile` on the reconstructed 38 KB hanging program: now
 **REFUSED `TT_ERROR_COPY_CB_PAGE`** (was: paced OK → wedge on
-silicon). Looped form: still
+silicon). Loop form: still
 `TT_TODO_CB_MULTI_WRITE_OUTSIDE_LOOP`. ttsim, host-side (Nov-21 sim
 `.so`, release `.so` rebuilt with the check):
 `the_split_halves_compile` — first half refuses
@@ -2977,7 +2977,7 @@ from leader L1 into their own cb page, credit protocol unchanged —
 needs **no new `MirOp`**: the authorized set change proved unnecessary,
 and the smaller surface is taken (recorded here so it is not
 re-litigated). A pull keeps its own site (flag + credit words) and the
-same hand-off counting, which is why the spelling mirrors `Expand`
+same circular-buffer operation counting, which is why the spelling mirrors `Expand`
 everywhere. Variant (a) hooks after `reside` in `compile()`
 (`:43-48`): reserve top-of-`DATA` in `alloc`, tag word per resident
 page + generation in launch args, `IfNonZero` skip around the DRAM
@@ -3022,7 +3022,7 @@ must be a compile-time refusal. Both headline checks nominally existed
 (`TT_ERROR_L1_ARENA`, proved on the fused frame at 1597440; `DST_SLOTS_EXHAUSTED`,
 proved on `gemm4_prefill_chunk`), so this is a coverage audit: enumerate
 every path by which CB-arena / program-block / tables / interface or
-slots / live-ranges / pinned body-ends / seam capacity can be exceeded,
+slots / live-ranges / pinned body-ends / semaphore capacity can be exceeded,
 prove each with a test, add the missing check where a path compiles
 through.
 
@@ -3074,12 +3074,12 @@ through.
   tiles, eight slots). Lane-register pressure instead spills through
   Dst (`a_body_over_eight_lanes_spills_through_a_dst`) — refusal is
   only for tiles, by design.
-- Seam capacity over the Sync Unit's seven semaphores → the L1-word
-  carrier (`select_carrier`, tested both directions:
+- Semaphore capacity over the Sync Unit's seven semaphores → the L1-word
+  l1_semaphore (`select_l1_semaphore`, tested both directions:
   `one_over_edge_rides_one_l1_word`,
-  `two_over_edges_ride_two_l1_words`, `two_over_single_handoffs`,
-  `ten_words_do_not_fit_eight` refusing `TT_INTERNAL_BUG`); carrier
-  words are arena-placed by `plan_cbs`, so an oversized carrier is the
+  `two_over_edges_ride_two_l1_words`, `two_over_single_circular-buffer operations`,
+  `ten_words_do_not_fit_eight` refusing `TT_INTERNAL_BUG`); l1_semaphore
+  words are arena-placed by `plan_cbs`, so an oversized l1_semaphore is the
   arena refusal, not a second path. Wrap-take counts past the 4-bit
   semaphore start value → `reg_sync` refuses loudly naming the edge
   and the count (covered by code; no triggering test — building a
@@ -3098,7 +3098,7 @@ through.
 **Gates (this tree).** `AGENT=1 cargo test --lib`: **172 passed, 0
 failed, 3 ignored** (168 pre-existing + 4 new). `tests/error_reasons`
 fails identically with and without this slice (13 bare sites, all in
-the sibling's in-flight `abi`/`lower`/`pacing`/`sync_cbs` hunks) —
+the sibling's in-flight `abi`/`lower`/`deadlock`/`sync_cbs` hunks) —
 pre-existing, not this change. No card: every property is static.
 
 **Collision note.** This slice touches only `src/alloc.rs` (tests),
@@ -3110,7 +3110,7 @@ owner once the in-flight work lands.
 
 ## 73. COPY_CB_PAGE narrowed to the shared fifo (2026-11-25, check fix, host-side + sim)
 
-**Datum (merge gate).** §70's check as landed refused any outbound
+**Element (merge gate).** §70's check as landed refused any outbound
 cb→param mover copy with a non-constant cb page on a non-block cb —
 including safe green corpus programs. Stale-binary e2e log
 (`/tmp/opencode/e2e_main.log`): `a_five_deep_copy_runs_on_the_simulator`,
@@ -3125,7 +3125,7 @@ one static reader, fifo lockstep per trip — the front always is the
 just-pushed page), the band body's 8 reader pushes + 8 writer pops per
 trip with no compute load of the same cb. The §70 wedge instead reads
 its ring in two segments (44 compute loads + 36 writer spill copies),
-unordered across cores with no Pack→Writer seam edge. One segment =
+unordered across cores with no Pack→Writer semaphore edge. One segment =
 program-ordered pops, front == intended page; two = the race. The
 landed predicate (dynamic page alone) was over-broad.
 
@@ -3133,7 +3133,7 @@ landed predicate (dynamic page alone) was over-broad.
 walks the segmented program (reader text, `EndReader`, compute text,
 `EndCompute`, writer text) and returns the bitmask of segments holding
 a cb read (load out of it, copy out of it, collective over it; writes
-are the ordered handoff and do not compete). The refusal now fires
+are the ordered circular-buffer operation and do not compete). The refusal now fires
 only when the mask has more than one bit set — single-reader shapes
 compile as before, the shared-fifo shape still refuses. Comment and
 message updated to say so; no MirOp / pass-order / signature change.
@@ -3160,7 +3160,7 @@ ordering, which the suite's value gates cover.
 
 ## 74. Wrap-take inward repair: a take outside its posts' loop is re-emitted inside it (2026-11-25, fix, card-green)
 
-**Datum (zyx2 KERNELS.md, commit ec44f35c).** The blocked prefill body
+**Element (zyx2 KERNELS.md, commit ec44f35c).** The blocked prefill body
 (`gemm4_prefill_blocked`, n_sub 2/1) fills once per site-block (phase 1,
 `%k` loop in `%s`) and consumes 32x (phase 2, `%m` loop in `%s`). The
 shared `Dst` section's Wrap take hoists `%k` -> `%s` (160 > 32, stops at
@@ -3169,7 +3169,7 @@ shared `Dst` section's Wrap take hoists `%k` -> `%s` (160 > 32, stops at
 (`Pack -> Math`). Owner-picked option B: re-emit the take inside the post
 loop, once per trip, instead of refusing.
 
-**Change (`src/optimize.rs`, two hunks, seam-placement code untouched).**
+**Change (`src/optimize.rs`, two hunks, semaphore-placement code untouched).**
 (1) The loop-body construction records every compute role's own `Loop`
 marker per loop ordinal (`markers`), alongside `levels` — additive, no
 behavior change. (2) In the Wrap arm, after the outward hoist, when the
@@ -3177,13 +3177,13 @@ take still runs fewer times than its post: the deepest body holding the
 post but not the take is the post's own loop, and the take moves to the
 consumer's own marker for that body plus one — the first position in the
 consumer's stream that runs once per trip, before the trip's first write.
-With the one hand-off credit the edge starts with, the k-th take consumes
+With the one circular-buffer operation credit the edge starts with, the k-th take consumes
 the (k-1)-th post, so each trip's first write waits for the previous
 trip's last drain. A take with no such body, or with no marker of its own,
 keeps the old refusal with both counts and nests. The take sits at the
 head by construction (a take precedes the consumer's next access); the
 tail would trail the writes it paces. Same-trip cycle is impossible by the
-one-behind consumption, and `pacing::check` (in the same pipeline) would
+one-behind consumption, and `deadlock::check` (in the same pipeline) would
 refuse a deadlock rather than hang silicon.
 
 **Soundness caveat, retired by silicon.** The edge's own hazard is the
@@ -3196,7 +3196,7 @@ bit-exact on the card (below), so the race does not manifest — but a
 future body with the same lever and different lock coverage re-opens it.
 
 **Gates (in parent order).** Transcribed the ec44f35c builder verbatim
-into a temporary harness; the pre-fix refusal reproduced datum-for-datum
+into a temporary harness; the pre-fix refusal reproduced element-for-element
 (take 1 at 460, post 32 at 2215, read 2214, write 1288, both n_sub), which
 proves byte-identity (3023/2176-byte texts). Post-fix, harness removed:
 - `AGENT=1 cargo test --lib`: 172 passed, 0 failed, 3 ignored (drift
@@ -3220,8 +3220,8 @@ proves byte-identity (3023/2176-byte texts). Post-fix, harness removed:
 **Boundary.** The inward move fires only when a strictly deeper body
 holds the post but not the take; equal counts (the token-inner shape,
 take 8 = post 8) never touch it. The repair shares the file with the
-pacing agent's Math sem1<->Pack sem6 seam-cycle work; hunks are disjoint
-(markers + Wrap-count block here, seam placement there) — verified in the
+deadlock agent's Math sem1<->Pack sem6 semaphore-cycle work; hunks are disjoint
+(markers + Wrap-count block here, semaphore placement there) — verified in the
 diff before committing.
 
 ## 75. Retargeted blocked prefill: 32/64 live accs cannot fit 8 Dst slots (2026-11-25, bound proved, stop)
@@ -3236,7 +3236,7 @@ the discipline needs a MirOp/pass-order/signature change, write the
 decision and stop; if 32 accs provably cannot fit, prove the slot math
 and stop.
 
-**Datum correction (in place).** The brief says "31 Dst slots". This
+**Element correction (in place).** The brief says "31 Dst slots". This
 tree has **8 f32 slots (16 bf16)** (`mir.rs::dst_slots`, `alloc.rs`
 linear scan over `m.dst_slots()`), and the allocator's own refusal
 names the 9th live value, not the 32nd — so the file holds 8. The "31"
@@ -3252,9 +3252,9 @@ text-gate assertions (no `%m` loop, `matmul` count = tokens x n_sub,
 spill after the walk, `grid 12,10`), so a drift fails loudly here, not
 as a wrong count:
 - wall n_sub=2 (160,544,32,2): `TT_ERROR_DST_SLOTS_EXHAUSTED`, failing
-  segment `Dst(8) 2052..13800` — datum-for-datum the parent's
+  segment `Dst(8) 2052..13800` — element-for-element the parent's
   `/tmp/opencode/blocked_dst.txt` line;
-- wall n_sub=1: same reason, `Dst(8) 1922..7764` — same datum match;
+- wall n_sub=1: same reason, `Dst(8) 1922..7764` — same element match;
 - small (16,16,1,1): compiles. Capacity, not the body.
 
 **Slot math (exact).** Each `%acc{m}_{j}` is zeroed before the `%k`
@@ -3266,14 +3266,14 @@ acc is **one segment spanning the whole walk** — a true dependence
 n=2: 64 pairwise-overlapping segments (`Dst` 0..63, machine 1788..14625);
 segments 0..7 take all 8 slots and the **9th acc already fails, before
 scratch is even reached**. Wall n=1: 32 overlapping segments, same 9th
-failure. Small tok=4 n=2 (parent datum): 8 acc segments fill the file
+failure. Small tok=4 n=2 (parent element): 8 acc segments fill the file
 and the 9th (streaming/scratch, 957..1211) fails. No sectioning rule
 inside the allocator can shorten a loop-carried segment without
 changing the value; any shortening is a recompute or a spill.
 
 **Why no allocator spill was built.** Two independent bars. (1) The
 owner constraint: an allocator-inserted spill is implicit by definition
-— `alloc` runs after `lower`, after `sync_cbs` placed the CB hand-offs,
+— `alloc` runs after `lower`, after `sync_cbs` placed the CB circular-buffer operations,
 so inserted spill traffic would bypass the balance accounting: unsound
 and silent. (2) The lane-pressure spill (`fuse_bodies` through `Dst`)
 is orthogonal and untouched (row bodies, not acc files; its tests
@@ -3308,7 +3308,7 @@ failed, 3 ignored** (172 + the 4 new bound tests). ttsim compile: the
 small body compiles through `compile()`; wall bodies refuse, so there
 is nothing to launch. Bit-exact/card wall: the parent's — subagents
 are ttsim-only (§22), the board state is unknown, and no wall-scale
-shape compiles; the 9cda25ef small-shape card datum (0/32768) stands
+shape compiles; the 9cda25ef small-shape card element (0/32768) stands
 and is untouched by this change (cfg(test)-only addition: the release
 `.so` is byte-identical by construction and was not rebuilt).
 
@@ -3401,7 +3401,7 @@ n_sub=1 `cb 19 block 32 > 1 pages`, small 8/8/2-n1 `cb 19 block 2 >
 derivation site (previously: wall 4/2 `INTERNAL_BUG` via verify,
 n_sub=1/smalls the old hazards message). Unchanged neighbours: `l1
 partials` still `CB_UNBALANCED`, `token grid` still compiles, chunked
-still `PACING_DEADLOCK` (reg_sync territory, not this step), `param
+still `CB_DEADLOCK` (reg_sync territory, not this step), `param
 mut` still `TT_ERROR_PARSE` (negative control). The shapes are
 multi-slot-on-one-CB, which pointer-relative addressing
 (`fifo_rd_ptr + index`) cannot carry regardless of the checks — that
@@ -3480,7 +3480,7 @@ address. Push bodies are byte-identical: the flag path only adds
   this lever, not pursued; unrolled-constant variant also refused
   (`block 16 > 1 pages`: the cb needs block depth for 16 resident
   pages). Pull's remaining case is partial consumption (only some
-  receivers need the page), which has no Q4_0 carrier today.
+  receivers need the page), which has no Q4_0 l1_semaphore today.
 
 **Next.** Variant (a) persistent region (region + tag + skip), then
 the (a)-vs-(b) wall and the keep/delete. The pull emitter is kept
@@ -3582,10 +3582,10 @@ fix needed on either side.
 **Gates.**
 - `cargo test --lib`: 181 passed, 0 failed (spill pins green).
 - Compile GREEN (all past the arrival wall): the_bfp8_prefill_mcast_body_compiles, the_benchmark_program_compiles_and_fits, a_tt_metal_kernel_matmuls_one_band (reaches ttInit), a_tt_metal_mcast_kernel_matmuls_a_band (reaches launch).
-- Value: a_tt_metal_kernel_matmuls_one_band runs on card but mismatches nondeterministically (run 1: datum (6,0); run 2: (6,8) got 672.0 vs 1152.0; run 3: got 800.0 vs 1152.0). That program (`programs/tt_metal_bmm.ir`) contains NO expand op — this change cannot affect it; routed as latent band-value bug in virgin post-balance territory, not this entry's scope.
+- Value: a_tt_metal_kernel_matmuls_one_band runs on card but mismatches nondeterministically (run 1: element (6,0); run 2: (6,8) got 672.0 vs 1152.0; run 3: got 800.0 vs 1152.0). That program (`programs/tt_metal_bmm.ir`) contains NO expand op — this change cannot affect it; routed as latent band-value bug in virgin post-balance territory, not this entry's scope.
 - a_small_band_scratch still refuses `TT_ERROR_CB_UNBALANCED` (`cb 13 imbalance -4 pages monomial [] depth 8`): reproduced IDENTICALLY on a clean worktree of `fix-mcast-cb-kind-assign`, so pre-existing and not this change (kind-assignment closed the -8/depth-16 band shape, not this -4/depth-8 one). sync_cbs hunks are the kind-assignment owner's — not edited; their call whether this shape is the same class or a new one.
 
-**CARD WALL (datum, all card use stopped).**
+**CARD WALL (element, all card use stopped).**
 `a_tt_metal_mcast_kernel_matmuls_a_band` warm-up launch:
 `TT_ERROR_FIRMWARE_TIMEOUT` (61 s, `timeout 70`, `flock` card.lock,
 `TT_HARDWARE=1`, one process). No value, no wedge message beyond the
@@ -3690,7 +3690,7 @@ restage entry, commit `c981a7bdf`.
 inside the group trip and each K trip fills one depth-1 `%ba` A page serving
 all four tiles. `ffn_gate` A traffic 5.7 -> 1.43 GB, total 6.0 -> 1.7 GB.
 
-**Killing datum (card, `flock`, `timeout 70`).** Bit-exact (0 of 17825792
+**Killing element (card, `flock`, `timeout 70`).** Bit-exact (0 of 17825792
 differ vs the per-token band) but **34.972 / 34.903 ms vs the landed 21.5 ms**
 — 1.6x slower with 3.6x less traffic. Traffic is not the bind: the per-K
 four-page B strip plus the token-inside-trip nesting costs more than the
@@ -3704,10 +3704,10 @@ beside the landed body; card gates stay on the landed body.
 **Source.** zyx2 KERNELS.md fused section + commit `07194cc5`.
 
 **What changed.** Enumeration only (compile/sim gates, `skamandros 6348b206c`,
-`zyx2 286fee68`): 9 distinct role edges, 7 on semaphores (5–69 hand-offs
-each), 2 singleton Math→Unpack on L1-carrier words; zero `SKAM_EDGES_OVER`
+`zyx2 286fee68`): 9 distinct role edges, 7 on semaphores (5–69 circular-buffer operations
+each), 2 singleton Math→Unpack on L1-l1_semaphore words; zero `SKAM_EDGES_OVER`
 lines; refusal `TT_ERROR_L1_ARENA` (arena ends at 1597440). The old "7
-semaphores + 1 carrier" bind the 9→8 task was set against no longer exists —
+semaphores + 1 l1_semaphore" bind the 9→8 task was set against no longer exists —
 `reg_sync` already carries both singletons.
 
 **Families closed, each with its reason:** the 7 semaphore edges (removing
@@ -3739,7 +3739,7 @@ whole +25.2 ms/launch (~79 us per expand per K trip: credit poll + 2
 multicasts + arrival wait, a full barrier at depth-1 `%ba`); the fetch
 pattern is noise (-0.3 ms/pair).
 
-**Killing datum.** Savings ceiling ~0.77 ms/launch of reread vs 25.2 ms of
+**Killing element.** Savings ceiling ~0.77 ms/launch of reread vs 25.2 ms of
 handshake — fundamental at decode shapes. Mechanism is the library's
 collective inside the K loop with no overlap; a bulk pre-publish would need
 ~640 KiB resident staging and still save <= 0.77 ms/launch.
@@ -3754,12 +3754,12 @@ Verified against zyx2 NOTES ~3213 and this file: the take-repair walls
 (25.992 / 36.361 ms, n_sub=2/1, bit-exact, §74) and the hook-ownership proof
 (§69: PACKED wedge mechanism, regression test, card bit-exact 0/163840 twice
 plus chunks=1 reference) plus the load-side refusal (§71) are all recorded
-with commit, datum, mechanism and boundary. Nothing material is missing, so
+with commit, element, mechanism and boundary. Nothing material is missing, so
 no corrigenda — this entry is the check itself.
 ## 83. `a_scale_loop` gate red was a transient dirty-tree build, not the narrow-spill commits (2026-11-25, diagnosis only, no code change)
 
 **Symptom in the gate log.** Two consecutive gate runs (18:02:40, 18:03:49
-CET, `HEAD=f42592f46`) failed `a_scale_loop_keeps_every_datum` at COMPILE:
+CET, `HEAD=f42592f46`) failed `a_scale_loop_keeps_every_element` at COMPILE:
 `TT_ERROR_VALUE_UNDEFINED: ttCompile: parsing 697 bytes of program text`,
 ten runs before and the `bf16`-only reds around them passed it. The ten
 prior runs at the same HEAD passed it, so the narrow-spill commits
@@ -3782,7 +3782,7 @@ prior runs at the same HEAD passed it, so the narrow-spill commits
   10 000 times (8 threads x 1250) — 10 000/10 000 `Ok` (probe removed after);
   `AGENT=1 cargo test --lib` 180 passed 0 failed (all 23 `sync_cbs` tests,
   both spill pins, all narrow pins); sim
-  `cargo test --test e2e a_scale_loop_keeps_every_datum` green here AND in
+  `cargo test --test e2e a_scale_loop_keeps_every_element` green here AND in
   the current dirty main tree. Nothing to fix; the narrow-spill refusal pins
   are untouched.
 
@@ -3808,7 +3808,7 @@ lock; everything below is the debug test binary
 recorded sim gap, not a loosening; the card run is this gate's real
 proof). `sum_col_runs_on_the_simulator` and
 `sum_col_of_a_nonuniform_page_runs_on_the_simulator` run fully: exact
-`assert_eq` per datum (integers through tf32 / computed `mul` / seeded
+`assert_eq` per element (integers through tf32 / computed `mul` / seeded
 acc / narrow `32,1` broadcast), zero tolerance. The gates were read
 before running: `tile_index`/`tile_rc` are the face-major mapping, the
 col oracle folds into row 0 — consistent, nothing to fix in the math.
@@ -3818,7 +3818,7 @@ Sibling uncommitted work in this tree (`expand_pull`, spill,
 (3 pre-existing ignores).
 
 **Card (debug binary, `flock -w 600 /tmp/opencode/card.lock`,
-`timeout 70`, one gate a process): BLOCKED, no value datum.**
+`timeout 70`, one gate a process): BLOCKED, no value element.**
 `bf16_arithmetic_runs_on_the_simulator` wedged on its first launch:
 `TT_ERROR_FIRMWARE_TIMEOUT: tile (1, 2) did not acknowledge generation
 7784 at 0x4070c within 60s`, `ttLaunch` 123 vs 0, exit 101, 60.11 s.
@@ -3920,7 +3920,7 @@ track; no waiting on it. The measurement body will use plain copies
 only (no expand), so the pairing rework is not on its gate path; what
 is gated host-side is gated, the rest is said plainly.
 
-**Premise, verified by reading (the datum that lets this exist).**
+**Premise, verified by reading (the element that lets this exist).**
 Per-launch staging writes only args blocks, the live iface table
 (reinstalled from its pristine copy), semaphores and ring slots
 (`runtime.rs` descriptor staging; `plan_cbs` lays out CBs → iface →
@@ -3952,11 +3952,11 @@ texts), records `Plan.resident: OpId -> tag slot` + `Plan.tag_cb`.
 `copy_to` consults the mark: `miss = tag - (ordinal+1)`;
 `IfNonZero(miss) { <existing request emission>; tag = ordinal+1 }`.
 The tag address comes from the tag cb's iface `WR_PTR` (stable: the
-tag cb never joins hand-offs, so its fifo never moves — same
-uniformity argument as the push page address). Hand-off counts are
+tag cb never joins circular-buffer operations, so its fifo never moves — same
+uniformity argument as the push page address). Circular-buffer operation counts are
 untouched (Reserve/Push/Wait/Pop all still execute; only the NoC
 issue is conditional), and `S5` stays consistent (the skipped issue
-skips its own increment; the unconditional hand-off drain still
+skips its own increment; the unconditional circular-buffer operation drain still
 balances). One resident page per copy; a second copy sharing a page
 is refused loudly, never aliased.
 
@@ -3971,7 +3971,7 @@ skipped DRAM bytes. (4) Keep faster vs variant (b)'s tie numbers,
 delete the loser (one step of generalization).
 
 **Open at implementation (named, not designed around).** Whether
-`MachineKernel::verify` accepts a cb that never joins hand-offs (the
+`MachineKernel::verify` accepts a cb that never joins circular-buffer operations (the
 tag cb); if it refuses, the tag word moves into a spare word of an
 existing reservation instead of its own cb — same protocol, decided
 at build time from the refusal text.
@@ -3981,9 +3981,9 @@ at build time from the refusal text.
 The `SKAM_DEBUG=1` timeout dump in `device.rs::await_word` (`:3489-3606`) is the
 localization instrument for the dequant-wall install-time wedge (zyx2
 `tests/dequant_standalone.rs::dequant_scaled_wall_at_ffn_gate`, K=160 x 544, tile
-(1,2) @ 0x4070c, compile green, no expand/multicast/seam waits). Fields, in read
+(1,2) @ 0x4070c, compile green, no expand/multicast/semaphore waits). Fields, in read
 order: mover-B heartbeat-pair (mover vs executor) → per-CB acked/received (which
-ring side never arrived) → semaphores 0..8 (unposted seam token) → NIU
+ring side never arrived) → semaphores 0..8 (unposted semaphore token) → NIU
 wr_ack/outgoing (NoC completion) → iface live-vs-pristine (install vs compile).
 Known non-discriminator: tile (1,2) @ 0x4070c is `tiles[0]`'s ring done word
 (`runtime.rs:1388`), identical for every wedge class. Non-debug path skips all of
@@ -4002,7 +4002,7 @@ The 2 new `encode::tests` stay the unit pins (90 Tensix words saved per
 
 ## 78, cont.: tiny Repeat discriminator BLOCKED — dirty tree does not compile (2026-11-25)
 
-Order (owner, post-reset): run the tiny looped-Repeat discriminator —
+Order (owner, post-reset): run the tiny loop-Repeat discriminator —
 hang = the `Setrwc`+loop+`INCRWC` construct is at fault on silicon
 (report tile/gen/addr, stop, no retry), green = the fault is in the
 48-head frame (proceed to the frame value gate). Debug binary,
@@ -4049,7 +4049,7 @@ switch also covers an address alias with the outgoing module's pages;
 non-dispatchable launches forget the install and miss every time,
 documented boundary).
 
-**Why install-time zeroing (datum).** Bring-up quiesces cores and
+**Why install-time zeroing (element).** Bring-up quiesces cores and
 clears launch state but does NOT zero L1 DATA (`device.rs`
 `bring_up_blackhole`), so tags cannot rely on power-on state; and a
 cold garbage tag equal to filled would be a silent wrong answer, never
@@ -4064,9 +4064,9 @@ since, see gates.)
 `a_dynamic_param_page_stays_plain`) + full suite green (count below).
 Sim (`tests/persistent.rs`, new harness): same module launched twice
 with different inputs — launch 2 returns launch 1's answer on all
-1024 datums, proving the skip AND cross-launch L1 survival in one
+1024 elements, proving the skip AND cross-launch L1 survival in one
 shot; 3/3 processes green. One honest anomaly: the very first sim run
-failed at datum 0 (launch 2 re-read B) and never reproduced across 5
+failed at element 0 (launch 2 re-read B) and never reproduced across 5
 subsequent runs of identical binaries; suspected stale `.so` from the
 concurrent background build, not chased. The tag check is also
 visible in the `SKAM_IR=1` dump (tag-base Lw, tag Lw, `sub`, `if`,
@@ -4084,23 +4084,23 @@ commit. The pairing hold stands.
 
 ## 88. `reg_sync` release-first + `sync_cbs` spill fall-through (2026-11-25, two fixes + two tests, host + ttsim)
 
-**Owns the `reg_sync` seam from the §74 handover.** `da9a597ad` verified
+**Owns the `reg_sync` semaphore from the §74 handover.** `da9a597ad` verified
 in ancestry (not redone). Two of the three handed items land here as
 bodies/helpers-only changes (no MirOp, encoding, or pass-order change);
 the third (Math<->Pack sem1/sem6, second site) and the staged + half2
 shapes are diagnosed and reported with the exact decision needed —
 nothing there is guessed.
 
-**Fix 1 — a seam guard+post never sits immediately before its own role's
-lock-release (`optimize.rs::reg_sync`, seam-post and data-post loops).**
-Datum: the chunked prefill (`q4_0::gemm4_prefill_chunk_program(160, 544,
+**Fix 1 — a semaphore guard+post never sits immediately before its own role's
+lock-release (`optimize.rs::reg_sync`, semaphore-post and data-post loops).**
+Element: the chunked prefill (`q4_0::gemm4_prefill_chunk_program(160, 544,
 32, 4, 40, 0)`, fixture `programs/prefill_chunk_c40.ir`) refused
-`TT_ERROR_PACING_DEADLOCK`: a 2-edge Math sem1 <-> Pack sem6 cycle —
+`TT_ERROR_CB_DEADLOCK`: a 2-edge Math sem1 <-> Pack sem6 cycle —
 Math's `SemWaitFree sem1` guard needs Pack's `SemWait sem1` take while
 Pack's `SemWaitNoGet sem6` lock-wait needs Math's `SemPost sem6`
 unlock-post, and the unlock-post sat immediately behind the guard
 (MachineKernel Math[265] post, [266] unlock pre-fix). With 15 lock-free
-seam posts filling the 4-bit sem1, the guard blocks, the unlock never
+semaphore posts filling the 4-bit sem1, the guard blocks, the unlock never
 runs, Pack's lock-wait never clears, and the takes behind it never
 drain the semaphore — a true ring, reachable on hardware. The consumer
 takes are self-gating but the producer guard is not: moving the takes
@@ -4114,30 +4114,30 @@ never a loop boundary); the guard still gates the post, and the
 overwrite stays gated by the acquire and the guard. Post-fix the locked
 unit reads unlock, guard, post; the first stall is gone.
 Regression test
-`optimize::tests::no_seam_post_sits_before_a_lock_release` (new
-`synced()` helper = `paced()` without the pacing gate, for bodies that
+`optimize::tests::no_semaphore_post_sits_before_a_lock_release` (new
+`synced()` helper = `paced()` without the deadlock gate, for bodies that
 still refuse): fails pre-fix (the adjacent triple, recorded), passes
 post-fix.
 
 **Fix 2 — below-scope reads of a multi-write cb fall through to the
-per-read hand-off (`sync_cbs.rs`, the hoist branch).** Datum: the fused
-first half's looped spill (`gdn_fused::fused_first_half_program(48)`,
-fixture `programs/gdn_half1_looped.ir`) refused
+per-read circular-buffer operation (`sync_cbs.rs`, the hoist branch).** Element: the fused
+first half's loop spill (`gdn_fused::fused_first_half_program(48)`,
+fixture `programs/gdn_half1_loop.ir`) refused
 `TT_TODO_CB_MULTI_WRITE_OUTSIDE_LOOP` (`cb 35 writes outside loop,
-count != 1`: 40 depth-0 slot writes, looped reads from depth 1). The
-hoist demands one write; the spill has 40, so the hand-off is per trip:
+count != 1`: 40 depth-0 slot writes, loop reads from depth 1). The
+hoist demands one write; the spill has 40, so the circular-buffer operation is per trip:
 each trip waits for and releases exactly the pages it moves. Every
 slot's write keeps its own reserve+push (insert_accesses), so every
 trip's wait is satisfiable; the trip order is the program's own; the
-balance and pacing prove the totals and the order. Single-write bodies
+balance and deadlock prove the totals and the order. Single-write bodies
 take the hoist bit-for-bit as before (zero behavior change there, hence
 zero regressions by construction). Reversed invariant 3 (zyx2 NOTES)
 orders this class to compile. Regression test
 `sync_cbs::tests::a_spill_loop_over_named_slots_compiles` (full
-`compile()` through pacing): fails pre-fix with the recorded refusal
+`compile()` through deadlock): fails pre-fix with the recorded refusal
 (proven on a pristine worktree), passes post-fix.
 
-**Gates (this entry).** Worktree `/tmp/opencode/skam-seam` at
+**Gates (this entry).** Worktree `/tmp/opencode/skam-semaphore` at
 `7c9044e42` + these hunks: `AGENT=1 cargo test --lib` **192 passed, 0
 failed, 3 ignored** (190 pre-existing + the 2 new). ttsim compile gate
 (Nov-21 sim, worktree release `.so` md5 `79cc6994…`): zyx2
@@ -4157,27 +4157,27 @@ there before any wall is quoted.
    once-a-trip lock-wait. No placement within trip counts fixes it (a
    15-ahead transient while Pack is CB-stuck binds permanently, same on
    k_chunk 8/20 — size-independent, verified). The fix is either
-   suppressing the Math->Pack seam where the Dst lock provably covers
+   suppressing the Math->Pack semaphore where the Dst lock provably covers
    the section (the `reg_sync` comment anticipates exactly this) or
    per-trip lock pairing (lock_dst change). Both are pass-behavior
-   design: which sections may drop their seam (the coverage rule), or
+   design: which sections may drop their semaphore (the coverage rule), or
    approval to re-cone the lock. A moved-takes variant was measured to
    mirror-deadlock, so placement-only is closed.
 2. Dense staged fill (`dense_prefill_staged_program` 16/8/8/4): now
-   refuses in `derive_blocks`, not pacing — `cb 11 filled with 128
+   refuses in `derive_blocks`, not deadlock — `cb 11 filled with 128
    pages into len 64`. The fill rule multiplies by all enclosing loops
    by OpId identity, but add_movers duplicated the %tg loop (producer
    OpId 48 bound OpId(19) vs consumer OpId 132 bound OpId(19) — same
    bound, common=0, so 2x16x4=128 instead of per-trip 64). The repair
    is structural loop identity (the sibling's Bounds/trip_keys
-   machinery), then the recorded pacing gap behind it (fill granularity
-   vs depth-1 CB, KERNELS.md staged row — a new pacing rule, design).
+   machinery), then the recorded deadlock gap behind it (fill granularity
+   vs depth-1 CB, KERNELS.md staged row — a new deadlock rule, design).
    Not implemented: overlaps the sibling's in-flight work and reaches
-   no green without the pacing half.
+   no green without the deadlock half.
 3. Fused second half refill: pre-existing, independent —
    `TT_TODO_CB_READ_OUTSIDE_LOOP` (`cb 39 read at 553` at depth 0 with
    the only write in a 74-trip loop, dynamic index) on pristine HEAD
-   too. A loop-to-straightline multi-page handoff: needs a fill or
+   too. A loop-to-straightline multi-page circular-buffer operation: needs a fill or
    per-access rule for top-level reads of loop-published pages, or a
    verdict that the refill shape is example-side invalid. Needs the
    owner: which mechanism carries it (and the card value gate after,
@@ -4206,8 +4206,8 @@ is legitimate 1:1:1 at expand rate and now admits. `%bb`
 loops (`[3424(34),3425(80)]`-shaped nests, 2720 executions) while its
 Pop sits in the sibling consume loop — the receiver's fill-loop trip
 1 waits `DONE≥1` before the consume loop ever runs, a genuine runtime
-deadlock the check must keep refusing. Pacing `%bb` needs its expand
-co-looped with its consumer: a bodies/pass-placement change in the
+deadlock the check must keep refusing. Deadlock `%bb` needs its expand
+co-loop with its consumer: a bodies/pass-placement change in the
 kind-assignment owner's domain, not lowering's.
 
 **Writer-drain reconsideration (ruled, host-side MIR probe, temp test
@@ -4221,7 +4221,7 @@ is already the status quo — no change exists there; (b) exempting the
 drain path breaks the 1:1 counts (the arrival would trip the leftover
 refusal; removing that collapses the invariant the protocol rests on)
 and would not unblock a receiver arrival-wait anyway — it converts a
-hang into an unpaced read. The tiny-first datum
+hang into an unpaced read. The tiny-first element
 (`FIRMWARE_TIMEOUT: tile (1,2) did not acknowledge generation 903`,
 warm-up launch, 60 s) matches the sibling branch's pre-existing
 two-core hang on the same shape (`ce556d629`: "receiver at arrival
@@ -4240,7 +4240,7 @@ owner's; no card use from this session until reported clean.
 
 ## 90. Clean-board tiny-first: row fanout hangs identically (2026-11-25, card, STOPPED)
 
-Datum on a freshly reset board:
+Element on a freshly reset board:
 `TT_ERROR_FIRMWARE_TIMEOUT: tile (1, 2) did not acknowledge generation
 885 at 0x4070c within 60s`, warm-up launch, `timeout 70`, `flock`,
 one process. Different generation than the pre-reset hang (903) but
@@ -4257,12 +4257,12 @@ session until reported clean. No un-ignores (red stays ignored).
 
 **Sim gates (release, `TT_METAL_SIMULATOR`, 3/3 processes green).**
 `tests/persistent.rs`: value test (launch 2 with different input
-returns launch 1's answer on all 1024 datums) green; new
+returns launch 1's answer on all 1024 elements) green; new
 `resident_wall` (same input, 20 launches): launch 1 (miss) **2.085
 ms**, launches 2..20 (hit) **0.214 ms/launch** — the skip works and
 cross-launch L1 survival holds on sim (model time, direction only).
 One honest anomaly stands from the build turn: the very first sim run
-failed at datum 0 (launch 2 re-read B) and never reproduced across 5+
+failed at element 0 (launch 2 re-read B) and never reproduced across 5+
 identical-binary runs; suspected stale `.so` from the concurrent
 background build, not chased.
 
@@ -4322,13 +4322,13 @@ tiny-first (`flock -w 600 /tmp/opencode/card.lock`, `timeout 70`, one
 process, stop on anything). No un-ignores until green; record + commit per
 step.
 
-**Datum 1 (build): GREEN.** `cargo test --test e2e --no-run` (debug)
+**Element 1 (build): GREEN.** `cargo test --test e2e --no-run` (debug)
 builds clean: `Executable tests/e2e.rs (target/debug/deps/e2e-6c50a5cd22f9c850)`,
 15 warnings only. The `zz_temp_widen_face` delimiter blocker from §92 is
 gone (sibling fixed). Release build killed per owner order (debug for all
 e2e gates, release only for full step timings).
 
-**Datum 2 (compile proof): RED — stop, no card touched.**
+**Element 2 (compile proof): RED — stop, no card touched.**
 `the_bfp8_prefill_mcast_body_compiles` (`--exact --ignored`, debug binary,
 host-side `ttCompile`, no device): **FAILED**, `TT_INTERNAL_BUG` (188, want
 `TT_OK` 0) at `tests/e2e.rs:7399`. The library's own line:
@@ -4346,11 +4346,11 @@ as the card-side red gates (9056ff range, `a_small_band_scratch`,
 hunk changes nothing here (this body's drains name no expanded cb, as §92
 reasoned); the failure is the arrival/Done-count pairing itself on Cb(1).
 The second compile gate (`the_benchmark_program_compiles_and_fits`) did
-not run — stop-on-anything parks it behind this datum. No card gate ran
+not run — stop-on-anything parks it behind this element. No card gate ran
 (board clean per the parent's tiny gate, untouched by this session); no
 un-ignore (nothing green).
 
-**Tree this datum was taken on:** skamandros `2d5a12337` + dirty
+**Tree this element was taken on:** skamandros `2d5a12337` + dirty
 (`src/ir.rs`, `src/lower.rs` incl. the §92 refusal hunk, `src/optimize.rs`,
 `src/sync_cbs.rs`, `tests/e2e.rs`, this NOTES.md; untracked
 `programs/zz_controlA.ir`, `programs/zz_controlB.ir`, `programs/fp8_gather_f0.ir`,
@@ -4376,7 +4376,7 @@ in the sibling consume nest.
 
 **Same class, and the refusal is correct — no fix in this scope.**
 Releasing on bound-vector equality would admit it (both nests are
-(34,80)), but rate equality is not the pacing condition here:
+(34,80)), but rate equality is not the deadlock condition here:
 sequencing is. All 2720 fill-loop sends precede all consume-loop reads;
 the receiver's fill-loop trip 1 waits `DONE≥1` before the consume loop
 ever runs, so it wedges on generation 1 with certainty (same
@@ -4469,11 +4469,11 @@ sibling work (lower.rs: expand/writer-drain rework; NOTES.md: staged
 (`zz_fp8_stage_probe`, `zz_control_probe`, `zz_*` fixtures) were
 removed after their numbers landed here.
 
-## 96. tt-metal lock/CB reference + seam-stack audit (2026-11-25, read-only; no code touched)
+## 96. tt-metal lock/CB reference + semaphore-stack audit (2026-11-25, read-only; no code touched)
 
 **Order** (subagent, parent session): read tt-metal's CB/semaphore
 discipline from source, write it as a dated reference, then audit our
-seam stack against it (stricter / looser / different per item). No
+semaphore stack against it (stricter / looser / different per item). No
 implementation; this entry is the deliverable.
 
 **Path note.** The ordered path `tt-metal/tt_metal/hw/inc/dataflow_api.h`
@@ -4484,7 +4484,7 @@ all cites below are from the tree that exists. Our ordered
 `skamandros/src/sync_cbs.rs` (Push/Pop placement),
 `skamandros/src/lower.rs` (core assignment + lock lowering),
 `skamandros/src/optimize.rs::reg_sync`,
-`skamandros/src/pacing.rs::check`,
+`skamandros/src/deadlock.rs::check`,
 `skamandros/src/lock_dst.rs::lock_dst`.
 
 **tt-metal guarantees (reference).**
@@ -4542,13 +4542,13 @@ all cites below are from the tree that exists. Our ordered
   first write, PackUnlock after the last, loop-boundary close only when
   the packer holds Dst — the `long_matmul` acquire-outside/commit-after
   shape. **Same (safe).**
-- `reg_sync` (`optimize.rs:216`): per-Dst-section seams, one semaphore
+- `reg_sync` (`optimize.rs:216`): per-Dst-section semaphores, one semaphore
   per ordered edge against a 7-semaphore budget. tt-metal compute uses
   one hardware semaphore (`UNPACK_OPERAND_SYNC`); our roles are
   separate cores/programs, so the multi-semaphore census is structural,
   not a relaxation. **Merely different (needs the reason, recorded
   here).**
-- `pacing::check` (`pacing.rs:644-660` + `check_niu_barriers`): static
+- `deadlock::check` (`deadlock.rs:644-660` + `check_niu_barriers`): static
   deadlock refusal over the roles' waits. tt-metal has only runtime
   watcher asserts for the same shapes. **Stricter (safe).**
 - Open, not a verdict: the cumulative-wait rule of (1) constrains
@@ -4574,22 +4574,22 @@ no `MirOp`/pass-order/signature change (bodies/helpers/tests only):
   every Wait finds zero pages unpopped — i.e. each Wait's pages are popped
   before the next Wait on that CB, so the cumulative premise never arises
   from our emission (one Wait per read site, one Pop per read).
-- **Counting half** (`pacing::tests::cumulative_waits_without_a_pop_finish`,
-  `src/pacing.rs`): hand-builds the totals-rule stream directly at the
-  `MirOp` level (text-level hand-offs are refused by the parser, §12) —
+- **Counting half** (`deadlock::tests::cumulative_waits_without_a_pop_finish`,
+  `src/deadlock.rs`): hand-builds the totals-rule stream directly at the
+  `MirOp` level (text-level circular-buffer operations are refused by the parser, §12) —
   Reader Reserve(2)/Push(2), Unpack Wait(1), Wait(2), Pop(2) on a 4-page CB
-  — and `pacing::check` accepts it. The counters only see paired push/pop
+  — and `deadlock::check` accepts it. The counters only see paired push/pop
   totals, so a conformant stream finishes; nothing downstream would refuse
   a cumulative emission.
 
 **Why no sim run.** ttsim is not modelable here: placement never emits a
 repeated-Wait shape for any corpus program, so there is no compilable
-body to launch; the pacing model is the executable semantics of the CB
+body to launch; the deadlock model is the executable semantics of the CB
 counters (it wraps `received - acked` exactly like the silicon, §0), and
 both halves above run against it host-side. No card needed: nothing new
 compiles that did not compile before.
 
-**Datum that bounds the probe.** Two transient shapes were measured
+**Element that bounds the probe.** Two transient shapes were measured
 against the assertion while staging it (scratch test, reverted): two
 loads of one CB per trip emit Wait/Pop interleaved per read (and refuse
 in the balance at −1 page, one push against two pops — correctly); the
@@ -4600,18 +4600,18 @@ Wait,Wait,Pop,Pop — it refuses earlier in the fill rule
 (`TT_TODO_CB_READ_OUTSIDE_LOOP`) today, and the new test would name it
 (file+line, cb, wait/pop counts) if it ever compiles. No redesign owed:
 the rule is satisfied by construction (paired emission) plus proof
-(balance totals, pacing acceptance).
+(balance totals, deadlock acceptance).
 
 **Gates (this tree).** `AGENT=1 cargo test --lib`: **193 passed, 0 failed,
 3 ignored** (191 pre-existing on this HEAD + the 2 new). Siblings'
 in-flight hunks in the same files untouched: this commit stages only the
-two probe hunks (`src/sync_cbs.rs`, `src/pacing.rs`) plus this entry.
+two probe hunks (`src/sync_cbs.rs`, `src/deadlock.rs`) plus this entry.
 
-## 98. Dense-staged fill: bound-keyed scoping fixes both blocks; no pacing-rule change (2026-11-25, fix + sim value gate, card wall owed)
+## 98. Dense-staged fill: bound-keyed scoping fixes both blocks; no deadlock-rule change (2026-11-25, fix + sim value gate, card wall owed)
 
 **Order (owner).** Try BOTH solutions for the dense-staged fill and keep
 what works: (1) fix the loop-identity keying so producer/consumer resolve
-to the same loop; (2) a pacing rule covering multi-page fills. Gates: lib
+to the same loop; (2) a deadlock rule covering multi-page fills. Gates: lib
 green, ttsim compiles, card wall under the standard protocol, tiny-first.
 No `MirOp`/encoding/pass-order change (none needed; none made).
 
@@ -4619,7 +4619,7 @@ No `MirOp`/encoding/pass-order change (none needed; none made).
 tokens, group 4).** The token group is the outer loop; its 32 `A` pages
 fill once per group trip into `%baAll` and the site's tile walk consumes
 the resident pages. Recorded blocks: (a) the whole-fill version deadlocks
-in pacing (`Reader: CbReserve(cb1, 1)` vs `Unpack: CbWait(cb0, 32)` —
+in deadlock (`Reader: CbReserve(cb1, 1)` vs `Unpack: CbWait(cb0, 32)` —
 waits all 32 fill pages at once while the depth-1 CB publishes one at a
 time); (b) the OpId-identity question — `add_movers` duplicates the loop
 (producer OpId 48 vs consumer OpId 132, same bound OpId 19), so the fill
@@ -4629,7 +4629,7 @@ rule trips on identity.
 rule's common-scope walk (`build_runs`) compared loop `OpId`s. `add_movers`
 rebuilds every loop per segment, so a producer loop and its consumer never
 share an `OpId`: the common prefix is always `[]`, the fill is scoped to
-the whole program, and one 32-page hand-off spans all trips. Pre-fix
+the whole program, and one 32-page circular-buffer operation spans all trips. Pre-fix
 streams on the byte-identical text (probed in a clean worktree, removed
 after):
 
@@ -4641,9 +4641,9 @@ after):
 The deadlock is genuine: the Reader's per-trip cb1 reserve needs the
 Unpacker's cb1 pop, the Unpacker is stuck at `Wait(0,32)`, and the
 `Push(0,32)` it waits for sits after every trip including the cb1 traffic
-that blocks it. Pacing is right to refuse — a placement that publishes
+that blocks it. Deadlock is right to refuse — a placement that publishes
 after the traffic that needs the wait is unpaceable at any CB depth, so
-no pacing-model change can admit it. That closes solution (2): refused
+no deadlock-model change can admit it. That closes solution (2): refused
 by mechanism, not by tuning. What already guards a fill larger than its
 CB stays (`pages > len` → `TT_ERROR_CB_UNBALANCED`).
 
@@ -4658,16 +4658,16 @@ proven equal trips), so
 the fill scopes to `[%tg]`: per-trip `Reserve(0,32)` → fills →
 `Push(0,32)` on the Reader against per-trip `Wait(0,32)` … cb1 traffic …
 `Pop(0,32)` on the Unpack — publish-before-wait inside every trip, no
-foreign reservation between a fill and its push. `pacing::check` accepts
-the identical text it refused before; no pacing file touched.
+foreign reservation between a fill and its push. `deadlock::check` accepts
+the identical text it refused before; no deadlock file touched.
 
 **Gates (this tree, with siblings' in-flight hunks present).**
 `AGENT=1 cargo test --lib`: **193 passed, 0 failed, 3 ignored**.
 `dense_staged_a_fill_is_bit_exact_on_the_simulator` (new, `tests/e2e.rs`,
 Nov-21 ttsim, release): the staged body against a host tile reference,
-**all 32768 datums bit-exact** (bf16-exact small ints, f32 accumulate).
-Pre-fix pin: the same 2576-byte text gives `sync_cbs Ok` + pacing
-`TT_ERROR_PACING_DEADLOCK` with the exact `Reader[235] CbReserve(cb1,1)`
+**all 32768 elements bit-exact** (bf16-exact small ints, f32 accumulate).
+Pre-fix pin: the same 2576-byte text gives `sync_cbs Ok` + deadlock
+`TT_ERROR_CB_DEADLOCK` with the exact `Reader[235] CbReserve(cb1,1)`
 / `Unpack[0] CbWait(cb0,32)` cycle the zyx2 record names (clean-worktree
 probe, removed after). The interleaved 4-tile variant stays rejected
 (35 vs 21.5 ms, zyx2 KERNELS.md — untouched by this change).
@@ -4690,13 +4690,13 @@ only on its own green gate with margin, fix bodies/helpers only, lib
 green, gates green on sim and card. `probe_bf16_row_fold` excluded
 (documented red probe).
 
-**Datum 1 (the leak).** `sum_col_runs_on_the_simulator` on the card:
-factor 1 exact on row 0, but datum 16 (tile row 1, col 0) read
+**Element 1 (the leak).** `sum_col_runs_on_the_simulator` on the card:
+factor 1 exact on row 0, but element 16 (tile row 1, col 0) read
 `3727.8125`, then run-varying small residue (`3.04`, `-4.53`, ...) on
 repeat runs — pool scratch where the oracle wants 0. Same binary on
 ttsim passes (sim's scratch rows read 0).
 
-**Index math first.** The output tile's row 1 is linear datums 16..31
+**Index math first.** The output tile's row 1 is linear elements 16..31
 and 272..287 (mapping index `(i/16)&15` = 0,1 with the mask's row-set
 mapping `[1,1,...]`). A fill probe (constant 7.0 into the acc home,
 Col-mask pack) shows the mask keeps exactly tile rows 0, 8, 16, 24 on
@@ -4714,12 +4714,12 @@ row value needs the second Dst row passed through) is wrong: the row's
 second half comes from the remapped `Dst` row (pack groups 16, 32, ...
 read Dst rows 16, 32, ...), never from `Dst` row 1. The lib test that
 pinned the old value (`mapping_1 == 1` for 32-bit) is corrected in the
-same commit with this datum, not loosened: a contradicting card datum
+same commit with this element, not loosened: a contradicting card element
 corrects the test in place.
 
 **Gates with the fix (debug binary + debug `.so`, `flock`, `timeout
 70`, one process).** `sum_col` factor 1 alone: exact, 0 off-row-0
-datums, card. `sum_col` factor 2 alone: exact, 0 off-row-0, card.
+elements, card. `sum_col` factor 2 alone: exact, 0 off-row-0, card.
 `max_col_runs_on_the_simulator` (same Col mask, GMPOOL): green on card
 — the mask change breaks nothing that was green. `bf16_reduces`
 (16-bit `Dst`) untouched by construction (`narrow` never set the extra
@@ -4728,7 +4728,7 @@ mapping). Lib: 187 passed, 0 failed, 3 ignored (worktree at
 commit — siblings' in-flight `lower.rs` E0277, not this change, which
 touches only `encode.rs`).
 
-**Datum 2 (blocker, NOT fixed here): same-module relaunches read the
+**Element 2 (blocker, NOT fixed here): same-module relaunches read the
 first launch's inputs.** `sum_col` as written (factors 1.0 then 2.0 in
 one process) fails factor 2 with exactly factor 1's output — on card
 *and* sim. Isolated: a two-launch pure-mover loopback
@@ -4744,7 +4744,7 @@ all in the runtime/firmware launch path, none in a pass body or helper.
 The joint gates stay `#[ignore]`d behind this blocker; no gate was
 loosened and none un-ignored.
 
-**Datum 3 (not fixed): `bf16_arithmetic` and the nonuniform seeded fold
+**Element 3 (not fixed): `bf16_arithmetic` and the nonuniform seeded fold
 are separate compiler bugs, same worktree evidence.** `add(x,y)` output
 is bit-for-bit `trunc(a)` (910/1022 lanes; `mul` gives 0, `max` mostly
 0) while `add(x,x)` and `add(y,y)` are bit-exact and both unpacks land
@@ -4887,7 +4887,7 @@ value gate was the Q4_0 dequant chain (compile-only
 (my file, my commit — `e2e.rs` carries other agents' in-flight dirt, not
 touched): `q4_nibble_dequant_matches_the_host_at_small_shape`, 1024 lanes,
 nibbles 0..15 cycling, dyadic scales incl. negatives and zero, bit-for-bit
-host equality. Datum: the sim refuses mixed-dtype tensor inputs in one
+host equality. Element: the sim refuses mixed-dtype tensor inputs in one
 launch (`tensix_pacr: read_intf_sel=15`, UnimplementedFunctionality) —
 bisected on `libttsim_bh.so`: the cast-then-store shape is sim-green and
 pure-f32 sub/mul is sim-green, adding a second input param of the other
@@ -4941,17 +4941,17 @@ under different ids (debug `693e658582d650e6`, previous release
 misses old entries, never hits them. No card run: nothing below `load`'s
 return changed, and §102 already proved a served module green on silicon.
 
-## 105. The wedge is the multi-page expand transport, not fusion or pacing (2026-11-26, sim bisection, no card use)
+## 105. The wedge is the multi-page expand transport, not fusion or deadlock (2026-11-26, sim bisection, no card use)
 
 Taken from the fusion-race worktree commit `728c57747` (its §103; main's
 §103 is the cache entry, and the staleness rebase claims §104, so this
 lands as §105). The keeper reproducer
 `zz_expand_two_pages_runs_on_the_simulator` is in that worktree's
 `tests/e2e.rs` and cannot be cherry-picked onto main until the
-uncommitted `tests/e2e.rs` hunks there commit; the datum and the
+uncommitted `tests/e2e.rs` hunks there commit; the element and the
 diagnosis are recorded here in full meanwhile.
 
-**Datum.** A 2-page `expand` wedges the transport at generation 1 on the
+**Element.** A 2-page `expand` wedges the transport at generation 1 on the
 simulator with zero loops, zero fusion, and block forms throughout; a
 1-page `expand` in the identical skeleton runs bit-exact. The minimal
 reproducer is `zz_expand_two_pages_runs_on_the_simulator` (kept,
@@ -4965,13 +4965,13 @@ error, so the timeout length is sim-build dispatch, not evidence depth).
 The one-axis-smaller controls all run: single row-expand + matmul, two
 sequential 1-page expands, grid 8x8 1-page expands (`worst |err| 0`).
 
-**Bisection path (intermediates deleted, datums kept here).** One-phase
+**Bisection path (intermediates deleted, elements kept here).** One-phase
 only (single nb+k nest + drain) wedges; no-loop two-2-page-expands
 wedges; single 2-page expand wedges. The shared-param-page confound was
 closed first (two copies from distinct param pages wedge identically).
 `sync_cbs` accepts the minimal unfused two-phase text (`Ok(())` at lib
-level with correct fused hand-offs), so placement is exonerated; the
-pacing model is never reached — generation 1 is arrival transport.
+level with correct fused circular-buffer operations), so placement is exonerated; the
+deadlock model is never reached — generation 1 is arrival transport.
 
 **Consequence for the race.** Every gate shape needs 16-page expands;
 no multi-page expand has ever produced values on sim or card in this
@@ -5044,7 +5044,7 @@ pieces, not one**: the `Bfp8` arm in `src_register_format` and 1088-byte page
 support in the Quasar descriptor path. Both are Quasar encoding work on a chip
 this card is not, so per the order the arm was **reverted** — no encoding in the
 tree changed. If Quasar ever carries bfp8 weights, those two are the work and
-the probe datum above is the next failure.
+the probe element above is the next failure.
 
 **Changes.** `programs/bfp8_gather.ir` is `gather_bfp8_program(128, 512)`
 verbatim (the card gate's tiny shape); `compile::tests::
@@ -5074,9 +5074,9 @@ test bfp8_gather_matches_the_host_rows ... ok
 All 32 lanes of 8 token rows exact, rows 1..31 zero. No wedge, one process,
 no retry. The M-row gate (`bfp8_gather_rows_matches_the_host_rows`) is **not**
 green and was not in this order: its program compiles through `sync_cbs` and
-then refuses `TT_ERROR_PACING_DEADLOCK` at the machine passes (`rows compiles`
+then refuses `TT_ERROR_CB_DEADLOCK` at the machine passes (`rows compiles`
 probe, `src/zz_gather_probe.rs`, removed). That is a separate body (§25 class,
-two loop bodies / nested hand-off) and is recorded here so it is not mistaken
+two loop bodies / nested circular-buffer operation) and is recorded here so it is not mistaken
 for this fix.
 
 **Boundary.** The dead end is closed as: a bfp8 `Src` page compiles on
@@ -5088,7 +5088,7 @@ Blackhole construct can produce the `src_register_format` line.
 
 **Order (owner).** `DType::Bf8` is the canonical bf8 dtype with full fan-out
 across `skamandros`, `zyx` and the Qwen example's bf8 files. The semantics are
-today's `DType::Bfp8`: one mantissa byte per datum, a 32x32 page of 1024
+today's `DType::Bfp8`: one mantissa byte per element, a 32x32 page of 1024
 mantissa bytes + 64 exponent bytes = 1088 (`Bfp8_b`, tt-metal
 `DataFormat::Bfp8_b`, `cunpack_common.h:427-462`: unpack to BF16 always, TF32
 on `Src` with fp32 dest acc). This is a naming/type-system change, not a new
@@ -5163,7 +5163,7 @@ shared memory is per-block and undefined between launches; cross-launch
 reuse there is a hardware cache (transparent, coherent) or a persistent
 kernel that loops inside one launch. Ours was neither, so when an input
 changed the program silently read another launch's page. That is the
-datum class this record already carries four times: `RopeCacheNormAppend`
+element class this record already carries four times: `RopeCacheNormAppend`
 13/1024, the norms banded zero factor (153740 at (0,25)), `SsmNormSilu`
 launches 1-6, and the prefill chunk's `[5120,5120,5120,5120]` relaunch.
 A fixed tag scheme (per-handle generations) would have kept the elision
@@ -5210,7 +5210,7 @@ backlog, in the order they block model-shaped bodies:
 1. fused linear single launch — `TT_ERROR_L1_ARENA` (arena budget, not
    the math);
 2. the two-launch split's second half — `TT_TODO_CB_READ_OUTSIDE_LOOP`
-   (the looped refill seam, mirror of the run-5 spill refusal);
+   (the loop refill semaphore, mirror of the run-5 spill refusal);
 3. multi-page `expand` — §105: a 2-page expand wedges the transport at
    generation 1 on the sim with no loops and no fusion (arrival
    packetization in `lower.rs::expand_to`);
@@ -5228,12 +5228,12 @@ kernel on the same install against the ~18 us dispatch floor), DRAM at
 the card's recorded draw, Matrix Unit work from the machine IR's MVMUL
 count and fidelity phase, and host plumbing — with the dominant term and
 its arithmetic stated. Fix lanes are split by subsystem so two agents
-cannot edit the same lines: dispatch/runtime/queue/device/pacing vs
+cannot edit the same lines: dispatch/runtime/queue/device/deadlock vs
 `lower.rs` collectives/`expand_to`. A fix is recorded with before/after
 hot times and the mechanism, never with a moved bar.
 
 **Dtype.** `DType::Bf8` is the canonical 8-bit block-float dtype (§107):
-one mantissa byte per datum, 1088-byte 32x32 page, a pure `Src` operand
+one mantissa byte per element, 1088-byte 32x32 page, a pure `Src` operand
 unpacked to BF16 (or TF32 with fp32 dest acc) per tt-metal
 `cunpack_common.h:427-462`; `bfp8` is only a deprecated text spelling.
 The Quasar variant's 1088-byte page descriptor gap is a Quasar-only
@@ -5287,7 +5287,7 @@ the loader is unaffected; the test uses a page-multiple 0.949 MiB.
 
 **Post-launch is NOT measured green, and is gated.** A model's answer exists
 only after its kernels run, so the read side was extended to `admits_download`
-without `launches_started`. Datums, in order, no retry:
+without `launches_started`. Elements, in order, no retry:
 1. First attempt, a 192-page read after a `grid 1,1` launch: did not return
    within the harness's 70 s cap (killed, exit 124, no
    `TT_ERROR_FIRMWARE_TIMEOUT` print). Card use stopped.
@@ -5295,7 +5295,7 @@ without `launches_started`. Datums, in order, no retry:
    `TT_ERROR_FIRMWARE_TIMEOUT: tile (1, 2) did not acknowledge generation
    179362 at 0x4152c within 60s`. That generation cannot be this test's (one
    launch, generation 1), so it is not attributable to the read path; recorded
-   as the owner's datum.
+   as the owner's element.
 3. After the owner's reset, the re-run was interrupted by a harness restart and
    the next run produced no output; the owner then reported a board hardware
    event (power spike, host reboot), under investigation. All card use held.
@@ -5329,7 +5329,7 @@ is blocked at compile. Report it, do not edit `device.rs` here.
 
 The shared working tree (this commit + sibling commits `023052d2c`,
 `c9040d16b` + uncommitted WIP) runs **117 passed, 1 failed, 44 ignored**. The
-failure is `zz_looped_two_page_expand_runs_on_the_simulator`, a sibling's
+failure is `zz_loop_two_page_expand_runs_on_the_simulator`, a sibling's
 uncommitted test (+121 lines in `tests/e2e.rs`): compile returns
 `188 TT_INTERNAL_BUG`, "an expand arrival on Cb(0) was waited for but its
 done count never ran...". **Proven pre-existing on the parent:** the same
@@ -5344,7 +5344,7 @@ not this change.
 in the stall-dump lane, and the tree compiles without local edits.
 `TT_METAL_SIMULATOR=/home/x/Dev/rust/skamandros/vendor/libttsim_bh.so
 cargo test --test e2e` at that HEAD: **117 passed, 1 failed, 44 ignored** —
-the one failure is the same `zz_looped_two_page_expand_runs_on_the_simulator`
+the one failure is the same `zz_loop_two_page_expand_runs_on_the_simulator`
 (`188 TT_INTERNAL_BUG`, absent at HEAD, pre-existing on the parent as above).
 So the D2H read change is e2e-gated: 116/0/44 clean, plus the one known
 sibling red in the shared working tree.
@@ -5385,14 +5385,14 @@ Bf8 GEMM agent.
 
 **e2e at `94f5743c3` (2026-11-26, newest sim).** That merge brings the
 expand lane's WIP onto main and marks the previously-red
-`zz_looped_two_page_expand_runs_on_the_simulator` `#[ignore]`d (the reproducer
+`zz_loop_two_page_expand_runs_on_the_simulator` `#[ignore]`d (the reproducer
 stays). `cargo test --test e2e` at that HEAD: **117 passed, 0 failed,
 45 ignored** — the skamandros e2e gate is green for this change; the
 "1 failed" rows above are the state of their own commits, before the ignore.
 
 ## 111. A param page written and read back in one launch is refused at compile (2026-11-26, host-only; no card)
 
-**Datum (card, owner reset, loader lane).**
+**Element (card, owner reset, loader lane).**
 `TT_ERROR_FIRMWARE_TIMEOUT: tile (1, 2) did not acknowledge generation 179362
 at 0x4152c within 60s` — the conv-tap deinterleave loader body wrote a
 `param_mut` DRAM page and then read a row of that same page inside the same
@@ -5411,15 +5411,15 @@ parameter. A write and a read that name the same page are refused with
 ```text
 libskamandros: TT_ERROR_PARAM_WRITE_READ: parameter 1 (tmp, OpId(8)) is
 written at op OpId(17) and read back at op OpId(19) in the same launch on the
-same page; no fence or hand-off separates the writer mover's write from the
+same page; no fence or circular-buffer operation separates the writer mover's write from the
 reader mover's read. Split the write and the read into two launches.
 ```
 
 **Why no boundary is allowed here.** The write is the writer mover's copy and
 the read the reader mover's copy; the five roles run concurrently, and this IR
-has no fence op. A cb hand-off orders page ownership, not DRAM write
+has no fence op. A cb circular-buffer operation orders page ownership, not DRAM write
 visibility, and the staging cbs of a `store` and a `load` are distinct layouts
-(`mover::page_of`), so no pacing edge carries the write to the read. A fence is
+(`mover::page_of`), so no deadlock edge carries the write to the read. A fence is
 a scheduling decision the program owns; the compiler does not insert one and
 does not accept the body silently.
 
@@ -5455,10 +5455,10 @@ state is the owner's.
 with this change (`023052d2c`) and the tree's uncommitted sibling work:
 `TT_METAL_SIMULATOR=/home/x/Dev/rust/skamandros/vendor/libttsim_bh.so cargo
 test --test e2e` -> **117 passed, 1 failed, 44 ignored, 36.93 s**. The one
-failure is `zz_looped_two_page_expand_runs_on_the_simulator`, and it is not
+failure is `zz_loop_two_page_expand_runs_on_the_simulator`, and it is not
 this change's: the test is uncommitted sibling work (`git grep` finds it in
 neither `HEAD` nor `c507df7e1`), and it fails at compile, before any launch.
-Datum (tests/e2e.rs:2544):
+Element (tests/e2e.rs:2544):
 
 ```text
 assertion `left == right` failed: compile: TT_INTERNAL_BUG
@@ -5479,7 +5479,7 @@ the uncommitted expand-arrival/lower work, not the param check, and it is left
 alone. `cargo test --lib` stays green (200 passed) but is reported only as the
 smoke check it is.
 
-## 112. Chip power policy: one owner, busy on open, idle on drop (2026-11-26, metalium-rs adopted; host + sim green, card settle datum owed)
+## 112. Chip power policy: one owner, busy on open, idle on drop (2026-11-26, metalium-rs adopted; host + sim green, card settle element owed)
 
 **Why.** The board produced a power spike and hard host reboot. metalium-rs had
 already recorded the power rules this driver was missing: one `Device` per chip
@@ -5512,13 +5512,13 @@ Unit's `Src` reads are unreliable (`docs/learnings/silicon-operating-notes.md`,
   calls the explicit idle first (lane 1's file), and `busy` is cleared on
   success so the drop does not send the message twice.
 
-**Settle datum.** No card was granted this session, so the measured transition
-for our board is owed. The policy's reference datum is metalium-rs
+**Settle element.** No card was granted this session, so the measured transition
+for our board is owed. The policy's reference element is metalium-rs
 `2d657ac` (2026-11-19), `docs/learnings/silicon-operating-notes.md:1841-1843`:
 AICLK busy settle, 14 polls 5 ms apart, ~72 ms; AICLK idle settle, 7 polls,
 ~36 ms; `set_busy` measured 30-66 ms on p150a. Our `set_power_state` prints the
 before/after AICLK and VCORE and the elapsed milliseconds on every silicon
-transition, so the next card run's open/close line is the datum to enter here.
+transition, so the next card run's open/close line is the element to enter here.
 
 **Gate (targeted + lib + e2e).** `TT_METAL_SIMULATOR=vendor/libttsim_bh.so
 cargo test --lib`: 201 passed, 0 failed, 3 ignored. The simulator short-circuits
@@ -5546,10 +5546,10 @@ own clean e2e run.
 **e2e re-run at HEAD `491e83366` (clean worktree, same newest sim; the
 stall-dump lane committed the `device.rs` hunks that blocked compile).**
 `cargo test --test e2e` -> **116 passed, 0 failed, 44 ignored, 2.56 s**. The
-expected extra red is not a test at this HEAD: `zz_looped_two_page_expand_runs_on_the_simulator`
+expected extra red is not a test at this HEAD: `zz_loop_two_page_expand_runs_on_the_simulator`
 is absent from `tests/e2e.rs` at `491e83366` (`grep` finds nothing; `HEAD` has
 160 `#[test]` entries, not 161). It exists only as uncommitted sibling work in
-the main working tree (`tests/e2e.rs:16382`). The 117/1/44 datum recorded in
+the main working tree (`tests/e2e.rs:16382`). The 117/1/44 element recorded in
 the sibling note `f979f1639` is that uncommitted patch, whose one red is
 `left: 188, right: 0` / `TT_INTERNAL_BUG` at compile; with it absent, the HEAD
 e2e result is exactly 116/0/44 and there is no failing test to name. Nothing
@@ -5569,18 +5569,18 @@ same L1 offset on every tile: first free word after the single-core mailbox's
 header (`0x00..0x78`), the host's barrier word (`0x7C`) and `mir::CORE_INFO`
 (`0x100`), below the dump area (`0x2000`). Every role bumps it in
 `riscv::cb::push_back`/`pop_front` (`src/riscv.rs`), i.e. **once per completed cb
-page hand-off** — the reader's publish, each consumer's release, the writer's and
+page circular-buffer operation** — the reader's publish, each consumer's release, the writer's and
 packer's publish. It is not bumped in a wait loop: a counter moving while a role
 is blocked is no evidence of progress. Lost updates from concurrent roles are
 harmless: the host compares for *change*, never for a count.
 
-**Cost.** Six instructions and one `fence` (`0x0ff0_000f`) per hand-off:
+**Cost.** Six instructions and one `fence` (`0x0ff0_000f`) per circular-buffer operation:
 `lui`/`addi` build 0x20080, `lw`/`addi`/`sw` increment. The fence is required:
 without it a core's L0 data cache can serve its own stale line, so the core would
 rewrite the same value forever and look stalled while it worked (the same
-`invalidate_l1_cache` word `reserve_back` polls with). A hand-off moves >= 1 KiB
+`invalidate_l1_cache` word `reserve_back` polls with). A circular-buffer operation moves >= 1 KiB
 over DRAM/NoC, hundreds of cycles at the least, so this is estimated under 1% of
-a hand-off. **Estimate, not a measurement**: no card was granted. The next card
+a circular-buffer operation. **Estimate, not a measurement**: no card was granted. The next card
 run reads it from the launch timing (`SKAM_LAUNCH_TIMING=1`) and the existing
 per-kernel suites.
 
@@ -5597,7 +5597,7 @@ working sim role from a stuck one; the sim keeps the outer bound alone.
 **Why the lm head cannot false-abort.** The reader hands off at least one page per
 DRAM page — the documented lm head launch is 1.24 M page pairs — so the grid sum
 moves thousands of times a second for its whole duration; the 5 s inner bound is
-~4 orders of magnitude above the inter-hand-off gap. Compute roles hand off at
+~4 orders of magnitude above the inter-circular-buffer operation gap. Compute roles hand off at
 both ends of every kernel. A launch whose roles never hand off a page does not
 exist in this compiler: every lowered body's operands and results cross CBs.
 
@@ -5618,7 +5618,7 @@ heartbeat/list, boot waits) prints the same dump and names its static word.
 
 **Gate.** `cargo test --lib`: 201 passed, 0 failed, 3 ignored. e2e on the newest
 sim (`vendor/libttsim_bh.so`): **117 passed, 1 failed, 44 ignored** — the failure
-is a sibling's uncommitted test `zz_looped_two_page_expand_runs_on_the_simulator`
+is a sibling's uncommitted test `zz_loop_two_page_expand_runs_on_the_simulator`
 (`tests/e2e.rs:2544`, `compile: TT_INTERNAL_BUG` 188), raised by the sibling
 `src/lower.rs` hunk "an expand arrival ... never ran" at compile time, before any
 program is encoded; my change cannot reach it (`git show HEAD:tests/e2e.rs` has
@@ -5718,7 +5718,7 @@ writer's DRAM write never drains (`ncrisc`/mover writes on the same NIU). The
 this counter for") is the same failure mode one level down.
 
 **Boundary under which the verdict could differ.** Nothing at compile time
-distinguishes these launches (`SKAM_IR` text identical, `verify`/`pacing`
+distinguishes these launches (`SKAM_IR` text identical, `verify`/`deadlock`
 green, the install and the first launch of A green); the same text completes on
 119 tiles of the same launch, so the body is not the cause. A run with the
 download only *after* the third launch, and a run with `SKAM_NO_DISPATCH=1`
@@ -5855,7 +5855,7 @@ directory, so the marker and the lock have one audience and one lifecycle.
 wrapper), the wait's extra words, and `samples`: the last **40** grid-wide
 `PROGRESS` sums, sampled every **200 ms** (§113's `STALL_SAMPLE_INTERVAL`), i.e.
 8 s of history before the stall. The samples are the "how fast was it going
-before it stopped" datum the process would otherwise take with it.
+before it stopped" element the process would otherwise take with it.
 
 **Open refuses, without touching the chip.** `Device::open_hardware` first calls
 `card_state::State::refuse`: a `card.wedged` or `card.session` file returns
@@ -5905,7 +5905,7 @@ skam card-clear                     # owner-confirmed only, after the board is r
 ```
 
 **Clearing is the owner's.** `skam card-clear` deletes the three files and prints
-each one's datum. Nothing in the library, the wrapper or a test calls `clear`,
+each one's element. Nothing in the library, the wrapper or a test calls `clear`,
 and no path resets the card: the refusal touches no device, the marker is a file
 write, and a stall only aborts and reports (owner ruling 2026-11-26). Recovery is
 the owner's.
@@ -5935,7 +5935,7 @@ progress bump (A/B, same `tile (1,2) did not acknowledge generation 1`,
 `status 0x57470001`), so it is the sibling's in-flight expand threshold probe —
 `zz_probe` is documented "not a gate" — not this change.
 
-### §114 scale fixture: a looped GEMM with the grid and K as constants, and the held boundary experiment (2026-11-26, host + newest sim; card owed)
+### §114 scale fixture: a loop GEMM with the grid and K as constants, and the held boundary experiment (2026-11-26, host + newest sim; card owed)
 
 `tests/gemm_loop_scale.rs` builds the same body as
 `programs/qwen_bfp8_gemm_fused.ir` — per-site item loop, K loop with two page
@@ -5948,12 +5948,12 @@ through `12x10` and `K = 1` through `K = 192`.
 
 **Sim (vendor `libttsim_bh`, newest):** compiles and launches `1x1 K=1`
 (2.8 ms), `2x2 K=8` (15.8), `4x2 K=16` (54.1), **`12x10 K=192` (9 168 ms)** —
-the real-size looped body runs clean. The Quasar variant declines
+the real-size loop body runs clean. The Quasar variant declines
 (`TT_ERROR_DATAPATH_DTYPE`), which the compiler states is not a compile
 failure; the Blackhole program is what ran. The simulator **cannot reproduce
 the download family**: `admits_download` is false for a simulated device (no
 host DMA), so there is no between-generation host list there. The sim result
-is therefore "the looped body is not intrinsically wedging at the real size",
+is therefore "the loop body is not intrinsically wedging at the real size",
 not "the family is not reproduced by loops".
 
 **Card ladder, held for a grant** (one test, one process, three launches at each
@@ -5964,7 +5964,7 @@ size with a 768 KiB answer download between them, ascending by
 error and the size.
 
 **Prediction (falsifiable, from the surviving timing class; also written into
-the test's own doc comment before the datum).** The download is a fixed
+the test's own doc comment before the element).** The download is a fixed
 768 KiB; the only code mechanism left is its traffic shifting the previous
 generation's multi-destination drain against the next `run_begin` /
 `noc::reset`. If the flip is on total generation publish bytes
@@ -5980,12 +5980,12 @@ is the known red (perf lane, tile `(1,2)`, generation 70, `0x40e1c` static at
 **Pre-committed no-red outcome.** If the ladder reaches `12x10x192` with no
 red at any point, that is the strongest result and it changes the question:
 the wedge then needs the real body's **publish shape**, not its size, and the
-next step is a byte-for-byte comparison of this looped body's `sync_cbs`
+next step is a byte-for-byte comparison of this loop body's `sync_cbs`
 blocks against `bfp8::gemm_fused`'s — not more card runs. Recorded now, before
 the run.
 
 The sim's green at `12x10 K=192` is the narrower claim: it establishes only
-that **the looped body is not intrinsically wedging at the real size**, not
+that **the loop body is not intrinsically wedging at the real size**, not
 that the ladder is safe (the sim cannot reproduce the download family).
 
 **BUDGET correction.** `src/device.rs:410` is still
@@ -6031,7 +6031,7 @@ the scan, `qwen_small_e2e::sim_gap`). Its machine IR: 13 cbs, 8 Dst, and the
 writer publishes **one** page per `sync_cbs` block (`cbwait cbN 1` → one
 `increment x21` → `writesflushed ... == x21` → `cbpop`), 7 unrolled sites. The
 tap publishes 64 per block. So the two bodies share neither the shape nor the
-failure: the scan's `gen 4294083220` datum is two orders of magnitude away from
+failure: the scan's `gen 4294083220` element is two orders of magnitude away from
 a normal generation and is the *seeding* path (a stale done word raises the
 expected generation above anything the firmware writes), not a body property —
 it needs its own reproduction and is not this class.
@@ -6040,7 +6040,7 @@ it needs its own reproduction and is not this class.
 - `device.rs::await_word`: the timeout line is simulator-aware — on the sim it
   names the `BUDGET` in simulated cycles and says it is a budget, not a wall
   clock. A long body reported there has twice been read as a wedge (this
-  session, and the scan's datum above); the message is the only thing that
+  session, and the scan's element above); the message is the only thing that
   changed, no bound and no behaviour.
 - `tests/e2e.rs`: `tap_publish_shape` + `page_row_bytes` + `tap_publish_run`,
   gated by `one_page_publish_shape_runs_{1_row,32_rows,32_pages_of_32_rows,
@@ -6058,7 +6058,7 @@ it needs its own reproduction and is not this class.
 - "N publishes per `sync_cbs` block from one reader fill wedges": the N sweep
   passes at 1..64 rows and up to 3 072 publishes, and the same body verifies at
   the production shape with a raised budget. The class as stated does not
-  exist; the datum that killed it is the 4 000 000-budget run.
+  exist; the element that killed it is the 4 000 000-budget run.
 - "The conv tap and the scan are one mechanism": the scan's writer drains one
   page per block from 7 cbs and runs on the sim; it cannot be the tap's shape.
 - Raising `BUDGET` in the tree: it is a sim-only convenience, and the value is
@@ -6068,7 +6068,7 @@ it needs its own reproduction and is not this class.
 
 ### §114 ladder result: the flip is K trips per site, not tiles or total bytes (2026-11-26, card; wedged at the first mixed point)
 
-One process, release `.so`, `scripts/card_run.sh --timeout 70`, the looped body
+One process, release `.so`, `scripts/card_run.sh --timeout 70`, the loop body
 of `tests/gemm_loop_scale.rs`. Rungs in ladder order (three launches per size, a
 768 KiB download between them):
 
@@ -6114,7 +6114,7 @@ samples 0x000012fa (x26)
 
 `await_word` at `0x4780c` (below `DATA.base` = 0x51400, i.e. in the kernel
 config/ring block), static at `0x3c3c3c3c` — the body's bf8 weight fill byte,
-not a download byte. That is a new, specific datum: the word the dispatcher
+not a download byte. That is a new, specific element: the word the dispatcher
 waits on holds **kernel data**, so the long-K body plus a between-generation
 download leaves the ring/slot word aliased or overwritten, not merely an NIU
 counter short. Card use stopped at this wedge; the board is the owner's, no
@@ -6122,7 +6122,7 @@ clear, no retry.
 
 ### §114 K bisect: 24 trips green, 32 trips panic (not a no-ack), and the staging overlaps the interface (2026-11-26, card)
 
-One process, release `.so`, `scripts/card_run.sh --timeout 70`, the looped body
+One process, release `.so`, `scripts/card_run.sh --timeout 70`, the loop body
 at `1x1` ascending, a 768 KiB download between generations:
 
 | K at 1x1 | ack (ms) | download (us) | verdict |
@@ -6182,7 +6182,7 @@ dense programs     = from 0x4C980
 cbs / operands     = from program_end = 0x40000 + block
 ```
 
-So both datums are **slot k's done word** of the device-wide ring, at slot 0
+So both elements are **slot k's done word** of the device-wide ring, at slot 0
 (the first launch after a fresh install) and slot 16 (`ring_head % 24`). This is
 not a coincidence of the low byte: `stride - 4 = 0x70C` on every slot.
 
@@ -6226,7 +6226,7 @@ modules, so the next launch on it waits on a done word a kernel overwrote.
 **What this does *not* explain, stated plainly.** Nothing static scales with a
 *runtime* publish count: the ring's span, the slot count, the block size and the
 cb base are functions of argument words, cb/iface words and packed program size
-only. A looped publish costs nothing static, and an *unrolled* one moves
+only. A loop publish costs nothing static, and an *unrolled* one moves
 `program_end` **up**, away from the ring. So the ladder's 8-vs-192 boundary
 cannot come from this aliasing arithmetic; it is a runtime resource in the
 writer/flush accounting (or an in-flight/arrival cap). That makes **two
@@ -6242,7 +6242,7 @@ detail. R2 is an assert. Both wait on the owner.
 
 ## 116. A returned error is not a wedge: the session cannot block the next run (2026-11-27, host-only; sim gates green)
 
-**The defect, with its datum.** Twice tonight a test returned `Err(...)` after
+**The defect, with its element.** Twice tonight a test returned `Err(...)` after
 opening the device and left `card.session` behind (pids **9007** and **9879**)
 with **no** `card.wedged`. Nothing was wedged — the process ended of a returned
 error, the board was healthy — but §115's wrapper correctly refused, so the lane
@@ -6309,7 +6309,7 @@ e2e on the newest sim: **122 passed, 0 failed, 45 ignored, 38.21 s**.
 
 ### §110 fix: the chunked D2H read repeated its first 1 MiB (2026-11-27, host + sim green; card gate added)
 
-Datum (`f9e52669`): a head answer dump was self-identical as `page mod 256`
+Element (`f9e52669`): a head answer dump was self-identical as `page mod 256`
 (page 256 == page 0, 300 == 44, 1000 == 232, max delta 0.000000); 256 x 4096 B
 = 1 MiB to the byte. In `host_dma::mover_read_interleaved` the `HOST_WRITE`
 staged chunk `c` at `host_at + done`, but `run_download_list` copied
@@ -6407,7 +6407,7 @@ number, no port.
 has nothing to port; the 236.10 ms attributed to it is already gone on paper.
 The observed 1.84 ms/launch in the step must therefore be something else
 (module-switch re-install / per-tile descriptor+args staging), or the step
-datum was taken on a pre-§108 artifact. The norm gate cannot be the before
+element was taken on a pre-§108 artifact. The norm gate cannot be the before
 measurement until this wedge is understood: it is the same ring-slot class,
 not a tax.
 
@@ -6416,7 +6416,7 @@ not a tax.
 **The marker's two numbers do not agree with "done word already at the awaited
 generation".** `await_word`'s marker records `generation` = the generation it
 is waiting for and `value` = what the word holds (`src/device.rs:4056`,
-`note_stall(..., Some(at), Some(held), generation, ...)`). The datum is
+`note_stall(..., Some(at), Some(held), generation, ...)`). The element is
 `generation 264` and `word 0x4152c value 0x000000ef = 239`; 239 is **not** 264.
 Slot 2's done word still holds a *previous fill's* generation, and the host is
 waiting for 264. So the recorded signature is not "published early": **B never
@@ -6454,7 +6454,7 @@ advanced: B is before the roles' first publish, i.e. in `noc::reset`,
 `load_module`, `point_roles`, `fan_out`'s block/tag/generation writes and
 drain, `install_iface`, `run_setup` (T0 ack), or the release of the roles.
 
-**Why this needs one more datum rather than a guess.** The stall dump prints
+**Why this needs one more element rather than a guess.** The stall dump prints
 the status, the done word and the roles' CB counters, but not **where B is**
 inside `run_exec`. The phase cannot be inferred from the marker: "B stuck in
 `fan_out`'s `noc::wait`" and "B stuck in `run_setup`'s T0 ack" and "B stuck
@@ -6490,7 +6490,7 @@ test gates_normscale_bf16_budget ... FAILED
 
 It is a returned `Err`, not an assertion or a panic, so it has no `file:line`;
 the stall line above it (tile 1,2, generation 264, word 0x4152c, value 239) is
-the datum. No re-run was made to recover it.
+the element. No re-run was made to recover it.
 
 **What landed (this commit).**
 - `dm::PHASE` (`tt-isa`, B's mover mailbox 0xF4) and
@@ -6556,7 +6556,7 @@ after the wedge; the files above are the state.)
 output — the failing assertion's text with its left/right values, the panic line
 with `file:line`, the kernel's printed numbers — in the invocation that fails.
 "Exit 101" is not a result, and a second run to rediscover what the first already
-printed is forbidden: it burns the card and hides the datum. Agents forget, so
+printed is forbidden: it burns the card and hides the element. Agents forget, so
 the wrapper enforces it.
 
 **What the wrapper does now** (`scripts/card_run.sh`):
@@ -6607,7 +6607,7 @@ run it, then run with `TT_HARDWARE`; the card is attempted only after a sim pass
 or a **named** sim gap; no wrapper mode, no recording, no special script.
 
 A short-lived `scripts/sim_run.sh` with `sim.results` keying and a card-wrapper
-refusal for a missing sim datum was written and reverted before commit: the owner
+refusal for a missing sim element was written and reverted before commit: the owner
 rejected it explicitly, because the rule is the env var and the run, not a
 mechanism. `card_run.sh` keeps only its own job — lock, marker check, `timeout 70`,
 full per-run log, failure extract, killed-run marker and tail, log prune — and
@@ -6628,13 +6628,13 @@ relaunch.
 
 **The change (`2628cf097`).**
 - `alloc::plan_end(m)` = the end of the last region `plan_cbs` places (the
-  L1-semaphore carrier, `l1_sem_base + 8*4`; a `debug_assert` in `plan_cbs`
+  L1-semaphore l1_semaphore, `l1_sem_base + 8*4`; a `debug_assert` in `plan_cbs`
   ties it to the planner's own `l1_end`), and `alloc::staging_base(end)` =
   that end rounded up to 64 (the movers require the L1 side congruent with the
   page-aligned pinned host address, `host_dma.rs::mover_transfer`).
 - `Module` carries `staging_at` / `staging_bytes = DATA.end - staging_at`.
   Planning order is unchanged: cbs, live iface, pristine iface, mcast sites,
-  coords table, carrier, then free L1.
+  coords table, l1_semaphore, then free L1.
 - `Device.staging: Option<(u64, u64)>` is written by **every** install
   (`note_staging`, after the `dispatchable` branch, because a host-started
   launch leaves the same plan in L1), cleared wherever the tile's L1 is reset
@@ -6664,7 +6664,7 @@ tables end at or below `staging_at`, the region ends at `DATA.end`, the base is
 (2 pages + a tail floors to 2-page chunks; less than a page is 0; the round trip
 over 4 chunks is exact).
 
-**Card datum (the class is NOT closed).** Reproducer
+**Card element (the class is NOT closed).** Reproducer
 `norm_band_relaunch::norm_scale_band_download_between_launches_is_the_library_defect`
 (its `#[ignore]` lifted; 3 launches, a download between each), one process
 through `scripts/card_run.sh`:
@@ -6678,7 +6678,7 @@ counter 0x000025f3 unmoved`. Marker verbatim: tile `1,2`, generation `8`, word
 `0x25f3` (26 identical samples). Log
 `/tmp/opencode/card-20261127T060059-48856.log`.
 
-Against §119's datum (generation 3, word value 0, progress `0xe3b`) the reader
+Against §119's element (generation 3, word value 0, progress `0xe3b`) the reader
 now runs **further** (3643 → 9715 counts) and the stalled word holds `3`, not
 `0`: this is a *different* stopping point in the same phase. The staging
 placement is right by construction and its refusal guards hold, but phase 8
@@ -6796,12 +6796,12 @@ test`) was cleared with `skam card-clear` under the owner's order to measure;
 
 Owner ruling (`zyx2 7f0c38d0`) and the recorded contract
 (`examples/qwen3.8-27b-tenstorrent/tests/bf4_repack_analysis.md` §6.6). This is
-the IR half only: no repack, no example body, no card datum yet.
+the IR half only: no repack, no example body, no card element yet.
 
-**`src/ir.rs`.** `DType::Bf4`, `tile_bytes() = 512` (datum block only: the
+**`src/ir.rs`.** `DType::Bf4`, `tile_bytes() = 512` (element block only: the
 forced shared exponent replaces the 64-byte section, so this is not the
 `tile_hw/2 + 64 = 576` rich page), `bytes() = 1` as bf8's is — one mantissa
-byte is a placeholder, never a datum width — `name() = "bf4"`, `"bf4"`/`"bfp4"`
+byte is a placeholder, never a element width — `name() = "bf4"`, `"bf4"`/`"bfp4"`
 parse to it, `is_float`, no constant/printer form. A new
 `DType::is_packed()` is the one predicate for "a page layout the unpacker
 expands" and every refusal that read `== DType::Bf8` now reads it: a narrow
@@ -6933,7 +6933,7 @@ that field, and the same program completed once and stalled twice).
 ## 2026-12-01: correction — `module.hash` is stable across a rebuild; the 432d artifact is not reproducible
 
 Superseding the entry above ("`module.hash` is not determined by the module's
-content"), in the same turn the contradicting datum arrived:
+content"), in the same turn the contradicting element arrived:
 
 - `cargo build` of the same sources, then the same kernel compiled into a fresh
   cache dir, gives the **same** module hash again (`4c4eb984fb851792`), so the
@@ -7013,7 +7013,7 @@ Two always-on additions on the stall path (no poll-path cost):
    mailbox holds is the one `dispatch::fan_out` wrote to it
    (`firmware/src/dispatch.rs:1119`), so **a tile behind the awaited generation
    never got this launch** — the launch/install class — while a grid that all
-   carries it is a body that started and stuck. That is the datum every marker so
+   carries it is a body that started and stuck. That is the element every marker so
    far lacked.
 
 `cargo test --lib`: 232 passed, 0 failed, 3 ignored. Not exercised on the card:
@@ -7175,7 +7175,7 @@ So the trigger is a **run-time trip count**, not the band arithmetic and not
 the conditional body; the drift grows with the trip count (1 site × 4 items:
 `0.021667 / 0.047760 / 0.087929`). Virtual IR and machine MIR are identical
 apart from the bound's own evaluation (`div`/`rem`/`slt`/`cmov` vs `loop 2`),
-and `SKAM_LOG_SYNC` shows the same hand-offs with `LOOP bound None` instead of
+and `SKAM_LOG_SYNC` shows the same circular-buffer operations with `LOOP bound None` instead of
 `Some(N)`. The simulator refuses the body (`unpack_to_dst:
 SRCA_SET_SetOvrdWithAddr=1`), so the card is the only oracle for it.
 
@@ -7359,7 +7359,7 @@ not defined`. Reported, not repaired here.
 
 ## 2026-12-04: a card run must not load a stale library — `card_run.sh` refuses one and records the build id
 
-### The datum that made this a defect
+### The element that made this a defect
 
 `zyx2` measured the same single decode step six times through
 `LD_LIBRARY_PATH=…/skamandros/target/debug`: peaks 9.895, 13.837, 9.435, 6.863,

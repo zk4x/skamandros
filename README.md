@@ -73,7 +73,7 @@ The caller writes SSA over DRAM parameters, L1 buffers and register values, and 
 lane register, semaphore, unpacker, packer or Tensix word. A shape is a comma-separated list of terms, each a literal
 or an `i32` value; a scalar parameter is the shape `0`, and a buffer is two constant dimensions, each `1` or a multiple of 32.
 Every `load`, `store` and `copy` names its unit — `32,32` a tile, `1,32` a row, `32,1` a column, `1,1` one
-datum — and its index counts those units. There is no implicit dtype conversion: `cast` converts with the C type's rounding,
+element — and its index counts those units. There is no implicit dtype conversion: `cast` converts with the C type's rounding,
 `bitcast` renames the same bits, and the dtypes are `f32`, `bf16`, `i32` and `bool`. The ops are [zyx's](https://github.com/zk4x/zyx) `UOp` and
 `BOp` plus `matmul`, `sum`, `max` and `transpose`; there is no `relu`/`elu`/`sigmoid` - these can be written manually using other
 primitive ops and *skamandros automatically optimizes memory allocation around them* (that is automatic **fusion**, no llks,
@@ -198,7 +198,7 @@ cleared by hand:
 
 ```bash
 skam card-status     # what is recorded, and the last runs
-skam card-clear      # delete both markers, printing the datum each carried
+skam card-clear      # delete both markers, printing the element each carried
 ```
 
 `/tmp` is deliberate: a marker must survive the process, the shell and the
@@ -230,7 +230,7 @@ Working end to end through the C ABI:
 - [x] a symbolic loop bound,
 - [x] a symbolic grid,
 - [x] a gather,
-- [x] a `gate_proj`-shaped GEMM over the whole grid (240 tiles, every datum checked),
+- [x] a `gate_proj`-shaped GEMM over the whole grid (240 tiles, every element checked),
 - [x] `Dst` reuse by liveness, so a kernel's *values* may outnumber the bank's slots: `softmax` needs eleven live values
   in eight slots,
 - [ ] mcast and multi device are not working yet.

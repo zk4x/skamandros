@@ -242,7 +242,7 @@ line="$(now) exit=$rc elapsed=${elapsed}s timeout=${TIMEOUT}s log=$LOG lib=${LIB
 echo "$line" >> "$RESULTS"
 echo "card_run: $line" >&2
 
-# The datum in the summary file as well as in the per-run log: from the panic's
+# The value in the summary file as well as in the per-run log: from the panic's
 # file:line and the assertion that follows it to the end, bounded to 20 lines so
 # the extract carries the left/right values without swallowing the log.
 extract() {
