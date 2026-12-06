@@ -11,7 +11,7 @@ The suite is a correctness+launch gate, not a perf gate. Expected card time is
 **well under 60 s** (53 fixtures, one small launch each, device opened once);
 the card run is the oracle for every fixture, including the sim skips below.
 
-Sim run (`TT_METAL_SIMULATOR=vendor/libttsim_bh.so`, 2026-11-26):
+Sim run (`TT_METAL_SIMULATOR=vendor/libttsim_bh.so`):
 `cargo test --test qwen_small_e2e` is green, **4 run / 49 skipped**.
 `cargo test --lib` 201 passed; `cargo test --test e2e` 117 passed, 0 failed,
 45 ignored.
@@ -95,7 +95,7 @@ layout, and the f64 comparison on this simulator. A red card fixture is
 reported with the builder, the parameter index and the measured error; no
 fixture is removed to get green.
 
-## Card run (2026-11-26, `TT_HARDWARE=1`, one process, `timeout 70`)
+## Card run (`TT_HARDWARE=1`, one process, `timeout 70`)
 
 Batch: **53 fixtures run, 29.06 s**, no timeout/no-ack, no wedge. 12 checked parameters green, 49 red; 2 fixtures refused at compile time, 0 launch-failed. Of the **49 card-only fixtures** (all except the four sim-run ones): **6 value-green, 41 value-red, 2 compile-failed, 0 launch-failed**.
 
@@ -163,7 +163,7 @@ The two compile refusals are exact:
 No fixture was removed or tolerance-relaxed to get a green; the red table is the card result at the fixture's stated `1e-2`-of-peak bound.
 
 
-## Red triage (host-side, after the 2026-11-26 card batch)
+## Red triage (host-side, after the card batch)
 
 The card column is the pre-fix card measurement from the batch table above; the sim column is the pre-fix simulator measurement. `FIXTURE-REFERENCE (fixed)` means the fixture was wrong and is now sim-green (38 fixtures run, 45 checked parameters green, 0 red on the simulator). The KERNEL rows are card-only suspects: the simulator cannot run that op (or cannot validate its inputs), so the card red has no sim counter-measurement.
 
@@ -220,7 +220,7 @@ Worst genuine kernel red: `qwen_q4_gemm4_fused` card p3 worst 1.393e1 of peak 1.
 Compile refusals kept loud, unchanged: `qwen_bfp8_prefill_mcast` (`TT_INTERNAL_BUG: an expand arrival on Cb(1) was waited for but its done count never ran`) and `qwen_gdn_prep_head` (`TT_ERROR_CB_UNBALANCED`).
 
 
-## Card re-run after the host triage (2026-11-26, `scripts/card_run.sh`, `timeout 70`)
+## Card re-run after the host triage (`scripts/card_run.sh`, `timeout 70`)
 
 **53 fixtures run in 58.63 s**, 49 checked parameters green, 12 red; 2 compile
 refusals, 0 launch-failed, no timeout/no-ack. Card status afterwards:

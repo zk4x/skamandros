@@ -223,7 +223,7 @@ copy 32,32 %out [0] = %bo [0]
 ///
 /// Card-only, by a simulator element, not by choice: the sim refuses any launch
 /// with mixed-dtype tensor inputs (`tensix_pacr: read_intf_sel=15`,
-/// `UnimplementedFunctionality`). Bisected 2026-11-26 on `libttsim_bh.so`:
+/// `UnimplementedFunctionality`). Bisected on `libttsim_bh.so`:
 /// the `cast i32 to f32` + store shape is sim-green (`casts_and_bitcasts`),
 /// pure-f32 sub/mul is sim-green, but adding a second input param of the
 /// other dtype (even an unused one) fires the refusal. The dequant chain

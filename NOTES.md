@@ -101,7 +101,7 @@ fixed:
   costs a packer loop per K-block.
 - `alloc`'s live ranges are positions in `m.ops`, which is grouped *by role*.
   The packer's ops for the whole kernel body sit at the end, so any value the
-  packer reads looks live across every pass. With four sibling loop nests (one
+  packer reads looks live across every pass. With four concurrent loop nests (one
   per nibble field) the pins all overlap: `passes × per-pass values` must fit in
   eight slots.
 
@@ -135,7 +135,7 @@ before writing the register (`TTSimTlbHandle::configure`,
 simulator (`SIM_TLB_CFG2_UNMODELLED`), and writes the full word on the card.
 
 **Second fault, same symptom.** The `libttsim_bh.so` in `~/Dev/cpp/tt-sim` was
-built 2026-09-15, before the 2026-10-07 source drop; it refused
+built, before the source drop; it refused
 `tensix_pacr: read_intf_sel=15`, which the current source accepts
 (`ttsim/src/tensix.cpp:2110`). The simulator has to be rebuilt from
 `~/Dev/cpp/ttsim` (`./make.py :build` → `src/_out/release_bh/libttsim.so`) and
@@ -668,7 +668,7 @@ fold-and-scale loop in one body is the minimal reproducer.
 
 ## 25. A page handed from one loop body to a later one comes back stale (open, traced to `sync_cbs`)
 
-**2026-11-22 — traced.** A `prep_all` program (one `loop` over the heads) whose
+** — traced.** A `prep_all` program (one `loop` over the heads) whose
 body writes the 4-page user buffer `%bkdec` inside an inner `b` loop and reads it
 after that loop returns **block 2's page where block 3 is due**, for the *first*
 body iteration (head 0). 1 head is exact, 2 heads is wrong, `len: 2` changes
@@ -710,7 +710,7 @@ repeated write alone is not the fault.
 loop body consumes the first body's output is a bug, and the split into two
 launches is the workaround.
 
-## 26. What a decode step costs, and where it goes (card, 2026-11-22)
+## 26. What a decode step costs, and where it goes (card)
 
 The card is a **p100a: 7 DRAM channels** (`dram mask 0xf7`), not the p150a the
 reference numbers below come from. Scale a p150a number by ~7/8; do not read it
@@ -1221,7 +1221,7 @@ shape taken is `head_norm_qg` + `rope` + `attention_all_gate_qg`, which removes
 the `deinterleave` launch and its 98 304 B and is green at 3.420e-3 / 4.009e-2
 on peaks 1.740 / 2.825e1.
 
-## 41. The warning backlog: dead code deleted, not annotated (2026-11-24)
+## 41. The warning backlog: dead code deleted, not annotated
 
 **What this is.** A sweep of `cargo build --release --all-targets` dead-code
 warnings on `wip-operand-lower-1124` (base `6f0aa7b6c`, rebased onto `2a6aea498`;
@@ -1281,7 +1281,7 @@ on the last green tip `2a6aea498`, where the 147 pass; the four failures belong
 to the `sync_cbs` owner, not to this sweep.
 
 
-## 41. The row page is the shift, and the ring is not (card, 2026-11-24)
+## 41. The row page is the shift, and the ring is not (card)
 
 The `zyx` control of `32_tape_assign.rs` (`x + 1` over a `[32,32]` page, no
 store into a view) reads `element 16` as 33 on this tree: every 16-lane half is
@@ -1316,7 +1316,7 @@ separate element from the same session — two `--device-step` runs of one binar
 disagreeing on a logit (19.037722 vs 13.326265 at position 2, same argmax) — is
 a buffer read while written, and is still open.
 
-## 42. The row-page element was a C-path artifact (card, 2026-11-24)
+## 42. The row-page element was a C-path artifact (card)
 
 Section 41's `element 16 = 33` was **not** a TT kernel. Without `ZYX_DEV=tt` the
 `32_tape_assign` control never enqueues the TT kernel: instrumenting
@@ -1340,7 +1340,7 @@ address configuration for a row page (`encode.rs`'s pack/unpack address mods
 and the Dst row each half lands in), i.e. frozen instruction configuration:
 stopped for the user's word.
 
-## 43. The split is ported to main and becoming Kernel methods (2026-11-24)
+## 43. The split is ported to main and becoming Kernel methods
 
 The behavioral split (TODO step 1: insert per access + coalesce from producer
 runs, `cb 22` fixed by the expand rule) lived only on `wip-operand-lower-1124`
@@ -1368,7 +1368,7 @@ Measured element: lib green before and after every phase move (143 passed,
 0 failed); no card run was spent on the refactor itself — card time goes to
 the four GEMM measurement agents instead.
 
-## 44. The port dropped the expand-skip; the K-split refusal says so (card, 2026-11-24)
+## 44. The port dropped the expand-skip; the K-split refusal says so (card)
 
 The K-split agent's chunks=2 run on main refused at compile with
 `cb 22 imbalance 8 pages monomial [10] depth 1` — the exact signature the
@@ -1384,7 +1384,7 @@ The projection-baselines agent's `TT_ERROR_CB_DEADLOCK` on the silu
 epilogue variant is suspected the same gap (spurious expand publishes);
 both re-measure against the fixed `.so`.
 
-## 45. K-split-2 on main matches the branch element (card, 2026-11-24)
+## 45. K-split-2 on main matches the branch element (card)
 With the expand-skip restored, chunks=2 passes `sync_cbs` and refuses in
 `reg_sync`: 9 semaphore circular-buffer operation edges do not fit the Sync Unit's 7 semaphores
 (`TT_INTERNAL_BUG` at `ttCompile`, same 6246-byte program, board clean).
@@ -1394,7 +1394,7 @@ leg (body restructure: fewer expands per leg) or machine-level semaphore
 capacity — both TODO step 2 work, not the pass's. chunks=4 unmeasured
 (protocol stops at the first red).
 
-## 46. The silu deadlock is not the expand-skip (card, 2026-11-24)
+## 46. The silu deadlock is not the expand-skip (card)
 
 The price-test agent re-ran `gemm4_fused_bf16_silu(160, 544)` against the
 fixed `.so`: byte-identical `TT_ERROR_CB_DEADLOCK` (Unpack sem1 <->
@@ -1408,7 +1408,7 @@ unmeasurable on main. Plain pairs measured: (160,544) 1.982 ms at
 the branch lib too (split-caused) or is main-only (port-caused) — needs a
 branch-`.so` A/B, ordered next.
 
-## 48. Norm l1_semaphore: counting fixed, ordering refused (card, 2026-11-24)
+## 48. Norm l1_semaphore: counting fixed, ordering refused (card)
 The one-launch norm agent reports the `cb 14 imbalance 120` refusal is
 gone on the fixed lib — the store+`expand` double-count fix cleared it with
 no body change. What refuses now is `deadlock`: a 2-edge Unpack<->Pack cycle
@@ -1421,7 +1421,7 @@ That is three deadlock cycles with one shape (silu, residual, norm l1_semaphore)
 the IR-dump A/B against the branch `.so` names whether the order changed
 in the port.
 
-## 47. The silu deadlock is main-only (card, 2026-11-24)
+## 47. The silu deadlock is main-only (card)
 
 Branch split lib `7226a1daf` runs the price test clean (silu fold
 4000.3 us, residual 10199.9 us) while main deadlocks on the identical
@@ -1434,7 +1434,7 @@ and 5 from `mir.rs` relative to the split base, plus its own
 lower/mover/deadlock evolution). Next: same-program IR dumps on both libs
 to name the diverging stage.
 
-## 49. Balance counts the product of the trip counts, not the scope (2026-11-24)
+## 49. Balance counts the product of the trip counts, not the scope
 
 **Rule.** `check_cbs_balanced` (`src/sync_cbs.rs`) used to key every
 circular-buffer operation by the multiset of its enclosing loop-bound labels, so a push and a
@@ -1472,7 +1472,7 @@ run on ttsim are green: `gdn_fused::the_fused_body_is_the_sum_of_its_stages`,
 this rule. Card gates (`gdn_fused_card`, the norm band bit-exact gate, the
 K-split/step compiles on silicon) are the parent's: subagents are ttsim-only.
 
-## 50. The silu/residual deadlock is reg_sync's lost Wrap-take hoist (2026-11-24, compile-only, no fix)
+## 50. The silu/residual deadlock is reg_sync's lost Wrap-take hoist (compile-only, no fix)
 
 **Element.** `gemm4_fused_bf16_silu(160, 544)` refuses on main with
 `TT_ERROR_CB_DEADLOCK` (Unpack sem1 <-> Math sem0, 5295-byte program);
@@ -1539,7 +1539,7 @@ untouched — diagnosis only. Repro: `/tmp/opencode/silu_160_544_f0.ir` +
 scratch worktree `/tmp/opencode/branch-7226` (pristine `7226a1daf`) still
 checked out. Lib on this HEAD: 144 passed, 0 failed, 3 ignored.
 
-## 51. Wrap-take hoist restored alongside the L1-word semaphores (2026-11-24, fix)
+## 51. Wrap-take hoist restored alongside the L1-word semaphores (fix)
 
 **Change.** `src/optimize.rs`: ported `6f0aa7b6c`'s Wrap arm verbatim onto
 main — the `executions` counter (product of enclosing `Loop` trip counts per
@@ -1594,7 +1594,7 @@ this fix: `git diff --stat` = `src/optimize.rs +82/-1`.
 
 **Gates.** `AGENT=1 cargo test --lib`: 144 passed, 0 failed, 3 ignored.
 
-## 53. Cross-chunk residency planning (PARTIAL — investigation only, no code change, 2026-11-24)
+## 53. Cross-chunk residency planning (PARTIAL — investigation only, no code change)
 
 **Task (parent-ordered).** Implement cross-chunk residency planning so weight
 pages stay resident across chunks (generation-keyed, miss = reload, never
@@ -1777,7 +1777,7 @@ documented `read_intf_sel=15` pack gap (§4), so its gate is card-only.
 `.so` rebuilt from this commit (`target/release/libskamandros.so`,
 sha256 prefix `e76b383734f2f61e`) for the zyx2 runs.
 
-## 53. `within` lower bound was unenforced — phantom expand receivers hung every first launch (2026-11-24, fix + test, PARTIAL proof)
+## 53. `within` lower bound was unenforced — phantom expand receivers hung every first launch (fix + test, PARTIAL proof)
 
 **Change (this commit, `src/lower.rs::within` + `lower::tests::within_checks_both_bounds`).**
 `within` promises `1 when lo <= v <= hi` but emitted only the upper
@@ -1808,7 +1808,7 @@ KERNELS.md chunks=2 wall cell fills. The 1920 `TT_ERROR_GRID
 (12..15, y)` lines per launch are `tile_at`'s own print on the
 guarded coordinate-table fill (`runtime.rs:1802`, `if let Ok`) — noise,
 not signal; left as is so the next reader does not chase it.
-## 54. The L1-word l1_semaphore holds N edges, one word per circular-buffer operation (2026-11-24, landed)
+## 54. The L1-word l1_semaphore holds N edges, one word per circular-buffer operation (landed)
 
 **Change** (`src/optimize.rs`, `select_l1_semaphore` extracted from `reg_sync`).
 
@@ -1949,7 +1949,7 @@ per-request cut.
 ## 57. Cheaper gather (PARTIAL — survey and mapping only, no code change)
 
 **Task.** Port metalium's cheaper gather (metalium-rs perf-log W2,
-2026-11-14: 386 → 260 cycles/2 KiB tile; 1.7B prefill +11/+10/+7% at
+ : 386 → 260 cycles/2 KiB tile; 1.7B prefill +11/+10/+7% at
 32/128/256 tokens; zyx2 NOTES lever-survey row 11, UNAPPLIED,
 compiler-side) for the zyx2 Q4_0 prefill/decode dequant gather path.
 
@@ -1991,7 +1991,7 @@ byte-identical, then zyx2 `tests/prefill_proj.rs` before/after wall +
 0 differing with this worktree's own `.so` (flock, timeout 70, first
 non-zero stops, no resets). No card run started this turn.
 
-## 58. L1Semaphore exonerated from the chunks-2 divergence (2026-11-25, card element)
+## 58. L1Semaphore exonerated from the chunks-2 divergence (card element)
 
 `the_k_split_is_the_whole_k_answer` chunks=2 on the merged stack
 (within + l1_semaphore + gather + residency, `.so` 12:30) fails the value
@@ -2003,8 +2003,8 @@ remains the undiagnosed expand-path race (async greens vs depth-1
 1184-vs-21.6 divergence, `703cbfb9`): chunks=1 on the same binary is
 exact, so it is split-specific, not backend-global.
 
-## 59. Residency does not cover the ring's `per > 1` case (2026-11-25, read off the code, no code change)
-## 60. Walk+pack: the row page is whole on silicon (2026-11-25, card element)
+## 59. Residency does not cover the ring's `per > 1` case (read off the code, no code change)
+## 60. Walk+pack: the row page is whole on silicon (card element)
 
 **Ordered.** `sfp_rows(Row)` over `[0, 2]`; the pack moves two rows. Gate: the
 `neg` row probe fully green.
@@ -2043,7 +2043,7 @@ ignores.
 (`TT_TODO_ACCESS_SHAPE`, half-row not 64-congruent), so no narrow-kernel pack
 changes shape; the `!narrow` gate is what keeps that true by construction.
 
-## 59. The element-width lever is dead; the row page needs an even+odd walk and a 2-row pack (2026-11-25, ttsim element)
+## 59. The element-width lever is dead; the row page needs an even+odd walk and a 2-row pack (ttsim element)
 
 **Question (zyx2 order).** Whether the landed residency planner
 (`src/residency.rs`, §53) already covers ring residency across
@@ -2072,7 +2072,7 @@ halves 102.238/103.114 ms), 544 whole-launch control green
 per trip, §52's owed fix) is unneeded and not implemented. `.so`
 rebuilt from this tree before those runs; lib untouched by this entry.
 
-## 60. Computed-scalar SFPU broadcast lowering (2026-11-25, landed)
+## 60. Computed-scalar SFPU broadcast lowering (landed)
 
 **Order (zyx2 parent).** Priority lever 1 of 4: lower a variable-`i32`-shift
 SFPU broadcast (`TT_TODO_BROADCAST_SFPU`, blocks prefill `n_sub` scaling;
@@ -2170,7 +2170,7 @@ keeps its loud refusal.
 only; the tree carries concurrent uncommitted work in the same files that
 is left untouched).
 
-## 61. Wedge-signature audit: what is already a compile-time refusal (2026-11-25)
+## 61. Wedge-signature audit: what is already a compile-time refusal
 
 **Order.** Every hardware wedge class in the record, checked against main
 (`f853a9fd9`): for each, either the refusal that already exists plus the
@@ -2323,7 +2323,7 @@ verdict.** First depth-1 fenced run (`ZYX_TT_QUEUE_DEPTH=1`, chunks=2)
 hung on its FIRST launch — generation 467, `tile (1, 2) did not
 acknowledge ... at 0x4070c within 60s`, exit 101 — which is a chunks=1
 launch of a byte-identical kernel, so not attributable to this fix; the
-sibling's dequant run immediately before is the likely wedger (same tile
+concurrent dequant run immediately before is the likely wedger (same tile
 and exit as every historical pre-reset wedge). Per protocol no further
 card use until the user resets. Next: post-reset, depth-1 fenced run,
 then async, both must pass; chunks=4 unmeasured (still 1-over on the old
@@ -2364,7 +2364,7 @@ before/after (re-dumped post-fix); chunks=2 edges unchanged (5, none
 carried). No card run — the board is stranded from the hang. Next:
 post-reset `ZYX_TT_QUEUE_DEPTH=1` chunks=2, then async chunks=2.
 
-## 62. Panic code 24 was `load_module`'s scratch-width check (found, deleted, 2026-11-25)
+## 62. Panic code 24 was `load_module`'s scratch-width check (found, deleted)
 
 **Order (zyx2 parent).** Delete panic code 24 or solve however appropriate:
 a split-half launch panicked tile (1,2) B with code 24 (zyx2 `gdn_split`
@@ -2414,7 +2414,7 @@ stop before any launch, on silicon as on sim. The 206/224-word halves from
 the zyx2 arg-strip fix are dispatchable by width, but width was never their
 blocker now — the multi-write rule is.
 
-## 63. The 356 MB striped refusal is host-side bookkeeping, not KMD and not board leftover (2026-11-25, read-only + builds, no card use)
+## 63. The 356 MB striped refusal is host-side bookkeeping, not KMD and not board leftover (read-only + builds, no card use)
 
 **Correction to the established framing.** Both refusal lines are produced
 in-process, from empty per-process books. Neither comes from KMD, and the
@@ -2490,7 +2490,7 @@ and the embedding plane (checkpoint 17.18 → 25.97 GB), so the upload that
 used to fit no longer does. Post-reset, if `DRAM_FULL` reproduces on a
 clean board it is this footprint, not leftover.
 
-## 64. Striped booking is exact per channel now — and channel 0 is invariant under it (2026-11-25, fix + boundary, host-only)
+## 64. Striped booking is exact per channel now — and channel 0 is invariant under it (fix + boundary, host-only)
 
 **Change (this commit).** `Device::alloc_interleaved` (`src/device.rs`) books
 each channel exactly the pages that land on it — `striped_share(pages,
@@ -2544,7 +2544,7 @@ only `dispose` credits, and load frees nothing).
 HEAD), 0 failed, 3 ignored. No sim run: the shapes here are allocator
 arithmetic, proven by the unit test, not launches.
 
-## 65. Walk+pack re-proof on silicon, post-merge (2026-11-25, card)
+## 65. Walk+pack re-proof on silicon, post-merge (card)
 
 `tests/neg_row_probe.rs` on the reset board, merged main (`6348b206c`,
 `.so` md5 `163bf997` — predates this HEAD by source only in `lower.rs`
@@ -2554,7 +2554,7 @@ identity, copy-only **0 of 32 lanes wrong each, 3 passed** — the
 `sfp_rows(Row) [0,2]` + 2-row `Col` pack holds on silicon after the
 expand/deadlock/code-24 merges. Board left clean (26.59 s all-in, no wedge).
 
-## 66. The dequant wall wedge is runtime-only: no static cause, no new check (2026-11-25, host-only, no card)
+## 66. The dequant wall wedge is runtime-only: no static cause, no new check (host-only, no card)
 
 The `dequant_scaled_wall_at_ffn_gate` hang (`tile (1, 2) did not acknowledge
 generation 3 at 0x4070c`, `/tmp/opencode/dequant_wall.log`, third occurrence
@@ -2595,18 +2595,18 @@ virtual IR of the wall launch, then machine IR/streams, no card.
    without that dump; no workaround. Kernel-side record is `zyx2`
    `KERNELS.md` Task-1.
 
-## 67. Metalium levers 9-13: close-out (2026-11-25, read-only + host evidence, no card)
+## 67. Metalium levers 9-13: close-out (read-only + host evidence, no card)
 
 Task (parent): rows 9-13 of the zyx2 lever survey (gather, residency,
 subblocks, send-ahead, prefetch) were UNAPPLIED with no follow-through;
 priority gather -> residency -> subblocks/send-ahead/prefetch. Reference
 is metalium-rs at `~/Dev/rust/metalium-rs` (`tt-kernels`, `tt-isa`,
-`tt-firmware`, perf-log W2 2026-11-14) — read, not modified. This tree is
+`tt-firmware`, perf-log W2) — read, not modified. This tree is
 `a545d94`; the uncommitted `M src/lib.rs, M src/lower.rs` + `?? zz_*`
-are a sibling agent's in-flight expand work, left untouched throughout
+are a concurrent run's in-flight expand work, left untouched throughout
 (no file mutated before this entry was written; this entry + its commit
 touch NOTES.md only). No card run was made: there is no new body to gate,
-and launching anything else would contend the lock the sibling agents hold.
+and launching anything else would contend the lock the concurrent runs hold.
 
 Lever 11 remainder (firmware `PlannedReads`/`Sink::read` on the record
 path): INAPPLICABLE, killed by one element. The lowering half already
@@ -2668,14 +2668,14 @@ porting session/firmware prefetch machinery for a ~zero lever is not
 taken. No analog exists here and none is built.
 
 Tree state for the record: `AGENT=1 cargo test --lib` on this HEAD does
-not build — pre-existing red in the sibling's untracked
+not build — pre-existing red in the concurrent untracked
 `src/zz_tmp.rs` (`E0603` private `encode::encode_math_op`, `E0599` no
 `Stream::new`), wired in by their uncommitted `mod zz_tmp`. Untouched,
 unfixed, not folded into this entry. My entries above rest on
 host-side evidence (grep over the tree + the cited source lines) and
 need no build.
 
-## 68. The fused GDN body is 99 KiB over L1, and no placement rule closes it (2026-11-25, host-side probe, no fix, no card use)
+## 68. The fused GDN body is 99 KiB over L1, and no placement rule closes it (host-side probe, no fix, no card use)
 
 Task (parent): the fused linear-attention body refuses
 `TT_ERROR_L1_ARENA: cb arena ends at 1597440, past L1` (frame: 88+4 ring
@@ -2689,7 +2689,7 @@ proved.** No tree change: every probe was reverted (in-crate `zz_tmp`
 frame dump, `ZZ_REPEAT_COST` encode instrumentation, the `mod zz_tmp`
 line, and the zyx2 `zz_dump_fused` text emitter). This entry + its
 commit touch NOTES.md only; the uncommitted `M src/*` + `?? src/zz_spill.rs`
-are siblings' in-flight work, left untouched.
+are concurrent in-flight work, left untouched.
 
 **Byte-exact frame** (text `fused_program(48)`, 42537 B, emitted
 device-free in zyx2; parsed + lowered + full pass pipeline host-side in
@@ -2759,13 +2759,13 @@ body or rule cutting ~99 KB from block+frame (~12% of programs or
 ~17% of CB data); anything smaller still refuses.
 
 **Gates.** `AGENT=1 cargo test --lib` was red on arrival from
-siblings' in-flight probes (`zz_hook` errors, then a missing-file
+concurrent in-flight probes (`zz_hook` errors, then a missing-file
 `zz_spill` line) and while this probe ran; all of that is theirs,
 untouched. This entry rests on host-side measurement only (parse +
 lower + passes + encode, no device, no ttsim: nothing here needed a
 launch).
 
-## 69. K-split PACKED hook ownership: k-th expand pairs with k-th push (2026-11-25, fix + test + card)
+## 69. K-split PACKED hook ownership: k-th expand pairs with k-th push (fix + test + card)
 
 **Element (zyx2 KERNELS.md 286fee68).** `the_k_split_is_the_whole_k_answer`
 chunks=2 wedged tile (1,2) on trip 1: 8 sequential expands of one
@@ -2830,7 +2830,7 @@ card-proven build (all 5 streams × c1/c2 vs saved dumps). The final
 commit below is the reconstructed tree; the verification dumps are
 in `/tmp` (`pre/post/re_c{1,2}.*.ops`), not in the repo.
 
-## 70. Fused-split spill-copy wedge: dynamic writer cb page refused at lowering (2026-11-25, check + test, host-side only)
+## 70. Fused-split spill-copy wedge: dynamic writer cb page refused at lowering (check + test, host-side only)
 
 **Element (zyx2 KERNELS.md two-launch split, runs 4-5).** Run 4 (slim
 11/12-param halves, dispatcher path): serials launch; the first-half
@@ -2915,7 +2915,7 @@ cb, the generalization is `index * page_bytes + RD_PTR` in `copy_to`
 — which needs the fifo-coincidence proof or its own ordering, i.e. a
 design ruling, not an example-side spelling.
 
-## 71. K-split load side: a load with no expand arrival is refused at lowering (2026-11-25, check + test, host-side only)
+## 71. K-split load side: a load with no expand arrival is refused at lowering (check + test, host-side only)
 
 §69 repaired the Push-hook half (k-th pairing, PACKED posts cover every
 site, card-proven 0/163840). This entry closes the load-arm half with the
@@ -2938,13 +2938,13 @@ runtime coordinates, not a static count).
 `optimize::tests::a_load_without_an_expand_arrival_is_refused`: the c2
 fixture minus its first expand (8 loads / 7 expands) lowers to `Err` with
 the new message; every pre-lower pass accepts it, so the refusal is the
-new check, and the intact fixture still lowers (the §69 sibling test
+new check, and the intact fixture still lowers (the §69 concurrent test
 pins the Pack side). `AGENT=1 cargo test --lib`: **171 passed, 0
 failed, 3 ignored**. No card: the property is static emission counts.
 
-## 70. Residency variants ordered: baseline green, pull spelling landed (2026-11-25, host-only)
+## 70. Residency variants ordered: baseline green, pull spelling landed (host-only)
 
-**Order (owner).** Build BOTH residency variants, measure, keep the
+**Order.** Build BOTH residency variants, measure, keep the
 faster, delete the loser: (a) cross-launch persistent L1 region +
 generation/tag protocol; (b) receiver-pull inter-tile read spelling
 (consumer-pullable `Expand` analog; owner authorized the MirOp-set
@@ -2959,9 +2959,9 @@ measure yet.
 failed, 3 ignored** (28.33 s; the §69 entry's 171 + the 2 new below).
 The two `alloc::tests::probe_*` failures seen mid-turn are load flake,
 not signal: each passes in isolation and the full suite passes on
-rerun; they are the sibling's temporary audit probes, untouched. Tree
+rerun; they are the concurrent temporary audit probes, untouched. Tree
 claim this turn: `src/ir.rs`, `src/mover.rs`, `src/lower.rs`,
-`src/sync_cbs.rs` (committed regions only). Untouched: the sibling's
+`src/sync_cbs.rs` (committed regions only). Untouched: the concurrent
 uncommitted `src/ir_tests.rs`, `src/status.rs`, `src/alloc.rs` (audit
 probes + `TT_ERROR_COPY_CB_PAGE`).
 
@@ -2997,7 +2997,7 @@ pairing. The lowering emitter is `todo!()` (at the `Roll` arm): loud,
 so a body using the spelling fails at compile, never silently as a
 push. No existing body can name the op, so every prior text is
 byte-identical by construction. New tests (`ir::expand_pull_tests` in
-`ir.rs`, NOT in the sibling's `ir_tests.rs`): round-trip + pick
+`ir.rs`, NOT in the concurrent `ir_tests.rs`): round-trip + pick
 refusal, 2 passed.
 
 **Next.** The pull emitter (`emit_pull_request` modeled on
@@ -3007,17 +3007,17 @@ push-vs-pull wall on a working expand body (tiny gate first, standard
 protocol). Then variant (a). Then keep the faster, delete the loser.
 
 **Correction (same turn).** The first commit of this entry swept a
-sibling's already-staged `src/optimize.rs` (+38) into this entry's
+concurrent already-staged `src/optimize.rs` (+38) into this entry's
 commit. Repaired by resetting the commit and re-committing only
 `NOTES.md` + the four files of this slice (`ir.rs`, `mover.rs`,
 `lower.rs`, `sync_cbs.rs` — the last staged hunk-selectively so the
-sibling's new unstaged `SKAM_CB_DUMP` lines stayed in their worktree).
-No sibling content was lost or altered; attribution is as the tree
+concurrent new unstaged `SKAM_CB_DUMP` lines stayed in their worktree).
+No concurrent content was lost or altered; attribution is as the tree
 shows it.
 
-## 72. L1/DST capacity audit: every overrun path refuses at compile time (2026-11-25, one new check + four tests, host-side only)
+## 72. L1/DST capacity audit: every overrun path refuses at compile time (one new check + four tests, host-side only)
 
-**Order (owner).** ANY program using more L1 or more DST than available
+**Order.** ANY program using more L1 or more DST than available
 must be a compile-time refusal. Both headline checks nominally existed
 (`TT_ERROR_L1_ARENA`, proved on the fused frame at 1597440; `DST_SLOTS_EXHAUSTED`,
 proved on `gemm4_prefill_chunk`), so this is a coverage audit: enumerate
@@ -3098,7 +3098,7 @@ through.
 **Gates (this tree).** `AGENT=1 cargo test --lib`: **172 passed, 0
 failed, 3 ignored** (168 pre-existing + 4 new). `tests/error_reasons`
 fails identically with and without this slice (13 bare sites, all in
-the sibling's in-flight `abi`/`lower`/`deadlock`/`sync_cbs` hunks) —
+the concurrent in-flight `abi`/`lower`/`deadlock`/`sync_cbs` hunks) —
 pre-existing, not this change. No card: every property is static.
 
 **Collision note.** This slice touches only `src/alloc.rs` (tests),
@@ -3108,7 +3108,7 @@ ownership), the `Op` set (`ExpandPull`), the pass lists and the
 tinycbs reason-class question above is the one item that needs the
 owner once the in-flight work lands.
 
-## 73. COPY_CB_PAGE narrowed to the shared fifo (2026-11-25, check fix, host-side + sim)
+## 73. COPY_CB_PAGE narrowed to the shared fifo (check fix, host-side + sim)
 
 **Element (merge gate).** §70's check as landed refused any outbound
 cb→param mover copy with a non-constant cb page on a non-block cb —
@@ -3147,7 +3147,7 @@ passed, 0 failed, 3 ignored**. Fresh full e2e on sim: 117 passed, 14
 failed, 28 ignored — **zero `COPY_CB_PAGE` occurrences in the log**;
 the 14 carry other codes (7× `TT_INTERNAL_BUG` expand-arrival, 4×
 `TT_ERROR_CB_UNBALANCED`, 2× sim value, 1× bring_up), all in
-siblings' in-flight hunks or sim-only behavior, none from this
+concurrent in-flight hunks or sim-only behavior, none from this
 check (a refusal this check never emits cannot fail a test). The
 reconstructed 38 KB run-4 spill still refuses
 `TT_ERROR_COPY_CB_PAGE` (re-verified post-narrowing, then the probe
@@ -3158,7 +3158,7 @@ cb is read in more than one segment. Single-segment dynamic pages
 stay legal; the fifo-coincidence proof for them is the program's own
 ordering, which the suite's value gates cover.
 
-## 74. Wrap-take inward repair: a take outside its posts' loop is re-emitted inside it (2026-11-25, fix, card-green)
+## 74. Wrap-take inward repair: a take outside its posts' loop is re-emitted inside it (fix, card-green)
 
 **Element (zyx2 KERNELS.md, commit ec44f35c).** The blocked prefill body
 (`gemm4_prefill_blocked`, n_sub 2/1) fills once per site-block (phase 1,
@@ -3200,7 +3200,7 @@ into a temporary harness; the pre-fix refusal reproduced element-for-element
 (take 1 at 460, post 32 at 2215, read 2214, write 1288, both n_sub), which
 proves byte-identity (3023/2176-byte texts). Post-fix, harness removed:
 - `AGENT=1 cargo test --lib`: 172 passed, 0 failed, 3 ignored (drift
-  from 173 is siblings' in-flight test add/remove, not this change: this
+  from 173 is concurrent in-flight test add/remove, not this change: this
   diff adds no test and only turns a refusal into a compile).
 - ttsim compile: `blocked n_sub 2/1: compiles` (stale `prefill_proj`
   binary + rebuilt `.so`, `TT_METAL_SIMULATOR` current Nov-21 build; the
@@ -3224,7 +3224,7 @@ deadlock agent's Math sem1<->Pack sem6 semaphore-cycle work; hunks are disjoint
 (markers + Wrap-count block here, semaphore placement there) — verified in the
 diff before committing.
 
-## 75. Retargeted blocked prefill: 32/64 live accs cannot fit 8 Dst slots (2026-11-25, bound proved, stop)
+## 75. Retargeted blocked prefill: 32/64 live accs cannot fit 8 Dst slots (bound proved, stop)
 
 **Order.** Dst/sectioning rule and/or spill discipline in the allocator for
 the 9cda25ef retarget (`gemm4_prefill_blocked`: outer `%k` stages one
@@ -3245,7 +3245,7 @@ matches nothing here (closest: the 31 private residency copies in the
 values fit neither 8 nor 31.
 
 **Reproduction on this tree.** Verbatim copy of the 9cda25ef builder in
-`src/zz_dstproof.rs` (own file + one `mod` line; sibling `§73`/`§74`
+`src/zz_dstproof.rs` (own file + one `mod` line; concurrent `§73`/`§74`
 hunks in `lower.rs`/`optimize.rs`/`sync_cbs.rs` untouched — the `alloc`
 path is theirs-free). Transcription fidelity is pinned by zyx2's own
 text-gate assertions (no `%m` loop, `matmul` count = tokens x n_sub,
@@ -3296,7 +3296,7 @@ body restructure, or approve a new sectioning pass and its place in
 (pack/unpack and the CB ops already name it) — recorded so it is not
 re-litigated.
 
-**Relation to §74 (sibling, coordinated).** Different body, different
+**Relation to §74 (concurrent, coordinated).** Different body, different
 mechanism, no shared hunks: §74 repaired the phase-split body (n_sub
 accs reused per `%m` trip; now card-green 26.0/36.4 ms bit-exact); this
 entry is the unrolled-token retarget (64/32 accs, no `%m` loop), which
@@ -3317,7 +3317,7 @@ holding at most ~7 accs plus streaming/scratch live at once (4-acc
 groups measured fitting), or the approved explicit-spill sectioning
 above. Anything smaller than that still refuses.
 
-## 76. Narrow-spill: `check_hazards` narrowed to self-wait/simultaneous-liveness, fusion refuses blocks it cannot hand off (2026-11-25, fix + 5 tests, host-side only)
+## 76. Narrow-spill: `check_hazards` narrowed to self-wait/simultaneous-liveness, fusion refuses blocks it cannot hand off (fix + 5 tests, host-side only)
 
 **Order (parent handover on zyx2 `613d0b3c`).** (1) `sync_cbs::check_hazards`
 over-fires on the valid single-page loop-carried spill — narrow its "two
@@ -3390,7 +3390,7 @@ ignored**. Release `.so` rebuilt from this tree
 (`target/release/libskamandros.so`, sha256 prefix `b428a3bc21431d0d`)
 for the parent's ttsim corpus run.
 
-**Corpus status (measured 2026-11-25, ttsim compile via
+**Corpus status (measured, ttsim compile via
 `the_accumulator_routes_compile_at_ffn_gate` against `.so`
 `b428a3bc21431d0d`).** All six explicit-spill shapes still refuse —
 none is silently widened, and no `INTERNAL_BUG` remains: wall n_sub=4
@@ -3410,7 +3410,7 @@ here was widened to admit it. Isolation proof: worktree at this
 commit alone, `AGENT=1 cargo test --lib sync_cbs` → 23 passed, 0
 failed (scratch worktree removed afterwards).
 
-**Tree-state note (2026-11-25, crash recovery).** Two server restarts
+**Tree-state note (crash recovery).** Two server restarts
 landed mid-step: the second left `refs/heads/main` pointing at a 0-byte
 object (a commit that died at 17:09:51) plus four more 0-byte objects,
 blocking all git ops. Recovery, verified against `.git/logs`: removed
@@ -3419,15 +3419,15 @@ reflog-recorded tip `c4cc83334`, `git reset` to clear the crashed
 commit's staging (a NUL-garbage line it had staged into NOTES.md, also
 present in the worktree). Pre-crash `status` shape restored
 bit-for-bit; this §76 entry is rewritten (its first write was lost
-with the page cache). No stash, branch or sibling hunk touched.
+with the page cache). No stash, branch or concurrent hunk touched.
 
-**Collision note.** Siblings' in-flight hunks (`src/lower.rs`,
+**Collision note.** Concurrents' in-flight hunks (`src/lower.rs`,
 `src/optimize.rs`, `src/sync_cbs.rs` coalesce region ~1844+,
 `tests/e2e.rs`) untouched: my hunks are `derive_blocks` (~428),
 `check_hazards` (~1280-1420) and the tests tail (~3236+), verified
 disjoint via `git diff` hunk headers before committing.
 
-## 77. Pull emitter landed: flag-multicast + receiver-side reads, bit-exact, transport tie on card (2026-11-25, host + sim + card)
+## 77. Pull emitter landed: flag-multicast + receiver-side reads, bit-exact, transport tie on card (host + sim + card)
 
 **Order (owner, resumed after halt + repo repair).** Variant (b) pull
 emitter → ttsim pull-vs-push bit-exact → card wall → variant (a) →
@@ -3456,7 +3456,7 @@ address. Push bodies are byte-identical: the flag path only adds
 - `AGENT=1 cargo test --lib`: **182 passed, 0 failed, 3 ignored** (the
   3 new `expand_pull` tests incl. `expand_pull_compiles`: a 2-tile
   fan-out with load/neg/store compiles end to end). A bare copy-out
-  fan-out (no load) still refuses with the sibling's `TT_INTERNAL_BUG`
+  fan-out (no load) still refuses with the concurrent `TT_INTERNAL_BUG`
   expand-arrival pairing — that is their owned pairing question (their
   ignored e2e gates), not this emitter's: this body consumes via load
   and does not ask it. Recorded so it is not re-litigated.
@@ -3487,7 +3487,7 @@ the (a)-vs-(b) wall and the keep/delete. The pull emitter is kept
 regardless of that verdict until then: it is bit-exact, gated, and the
 only receiver-driven transport in the tree.
 
-## 79. DONE rides the Pop: sibling `ce556d629` ported, prefill/benchmark refuse at the owed-Pop nest check (2026-11-25, port + probe, host-only, STOPPED — design question, no commit)
+## 79. DONE rides the Pop: concurrent `ce556d629` ported, prefill/benchmark refuse at the owed-Pop nest check (port + probe, host-only, STOPPED — design question, no commit)
 
 **Ruling adopted (option b).** Load-arm DONE counted the page done
 before its consumer reads it — the race itself. Evidence from §78's
@@ -3515,7 +3515,7 @@ k-th-push (`pair_expand_pushes`) untouched; per-site consume ≤ arrivals
 by FIFO move; leftover + missing + owed refusals close all three sides.
 
 **Gates.** Lib `189 passed / 0 failed` (twice stable; one earlier
-`186+2 failed` run coincided with a sibling's concurrent build of this
+`186+2 failed` run coincided with a concurrent concurrent build of this
 tree — flake, not signal). mcast_band COMPILES under the port (reaches
 device init; no arrival refusal). small_band still `CB_UNBALANCED
 (cb 13 imbalance -4 pages monomial [] depth 8)`, reproduced identically
@@ -3538,19 +3538,19 @@ wrong cb discipline) or the wait hoisted out (wrong: it must precede
 the first read, which is inside). The minimal refinement is to record
 the EXPAND's nest with the arrival and compare expand-rate vs Pop-rate
 instead of wait-nest vs Pop-nest — but the recorded nest's meaning is
-the sibling design's core invariant, so this stops here rather than
+the concurrent design's core invariant, so this stops here rather than
 re-cutting it.
 
-**Question for the owner/sibling.** Keep the nest-equality check and
+**Question for the owner.** Keep the nest-equality check and
 declare expand-outside-consumer-loop (+ pop-outside) out of scope, or
 take the expand-nest refinement (arrival carries its `loops`, owed
 compares expand-nest vs Pop-nest)? Card wall for the mcast band is
 reachable only after this is decided (compile refuses first). No
-un-ignores (no value gate green), no commit (not green + sibling
+un-ignores (no value gate green), no commit (not green + concurrent
 landing concurrently: §77 in-tree, `encode.rs` broke and self-repaired
 mid-session).
 
-## 78. Src loads join the GOT/DONE protocol in the load arm (2026-11-25, fix, host-green, CARD WALL — stopped, no card use until owner answers)
+## 78. Src loads join the GOT/DONE protocol in the load arm (fix, host-green, CARD WALL — stopped, no card use until owner answers)
 
 **Order.** Owner-ruled general approach: no exemption carve-out — an
 Src-consumed expand (matmul operand straight out of the cb) pairs 1:1
@@ -3601,7 +3601,7 @@ DONE-at-load counts the page done before the Matrix Unit reads it
 ~9589) covers depth ≥ 2, but the counted-DONE lets the leader's next
 send run ahead of the read, and the static 1:1 (leftover + missing
 refusals) does not imply dynamic 1:1 across peeled/loop bodies —
-trip-rate equality stays runtime per §69. The sibling branch's
+trip-rate equality stays runtime per §69. The concurrent branch's
 `ce556d629` (not in this tree) puts the wait at the FIRST MATMUL and
 rides DONE on the POP — i.e. DONE-after-consume. The timeout is the
 signal the load-arm DONE may not hold; forcing it further would be
@@ -3610,10 +3610,10 @@ re-cutting their design, so this stops here.
 **Un-ignore status.** None: no value gate is green. All ignores stay.
 
 **Tree notes.** Two server restarts mid-session: first left
-`refs/heads/main` on a 0-byte object (recovered by the §76 sibling:
+`refs/heads/main` on a 0-byte object (recovered by the §76 concurrent:
 repointed at `c4cc83334`, since advanced to `86786fae0` §77) and a
 corrupt `target/debug/libskamandros.so` (invalid ELF — deleted,
-rebuilt, valid). A sibling session builds/runs concurrently in this
+rebuilt, valid). A concurrent session builds/runs concurrently in this
 tree (their `lead`-scoping breakage appeared and was repaired
 mid-session; `src/lib.rs`, `src/zz_repro.rs`, pull hunks are theirs —
 untouched). Scratch worktree `/tmp/opencode/kindassign` (pristine
@@ -3624,7 +3624,7 @@ the leader's send behind the matmul read — depth bound, or an extra
 wait), or move to matmul-wait/Pop-DONE per `ce556d629`, landing that
 branch's hunks instead of these?
 
-## 78. Repeat-as-loop: 127 unrolled Repeat x32 bodies become one copy in a RISC-V loop (2026-11-25, encode-only, host-side green)
+## 78. Repeat-as-loop: 127 unrolled Repeat x32 bodies become one copy in a RISC-V loop (encode-only, host-side green)
 
 **Order (parent).** Own the fused linear-attention frame (§68: frame end
 1671072 vs L1 1572864, 99208 B over; ~536 KiB prize in 127 unrolled
@@ -3681,7 +3681,7 @@ is byte-identical to the unrolled form). Release `.so` rebuilt from this
 tree. Frame fit, ttsim compile, sim value and card proof are the zyx2
 side (the fused body lives there) and are recorded there, not here.
 
-## 79. Dense prefill A-reuse across tiles: traffic cut 3.6x, wall worse (2026-11-25, rejected example-side, no skamandros change)
+## 79. Dense prefill A-reuse across tiles: traffic cut 3.6x, wall worse (rejected example-side, no skamandros change)
 
 **Source.** zyx2 KERNELS.md "Dense prefill tile-shared A-reuse" + tile-shared
 restage entry, commit `c981a7bdf`.
@@ -3699,7 +3699,7 @@ saved A re-reads; the landed tile-outer body already streams at ~277 GB/s.
 **Class closed:** A-traffic reduction at this shape. Stays as text + gates
 beside the landed body; card gates stay on the landed body.
 
-## 80. Fused 9→8 edge squeeze: no example-side path; the bind moved reg_sync→L1_ARENA (2026-11-25, families closed, no change)
+## 80. Fused 9→8 edge squeeze: no example-side path; the bind moved reg_sync→L1_ARENA (families closed, no change)
 
 **Source.** zyx2 KERNELS.md fused section + commit `07194cc5`.
 
@@ -3726,7 +3726,7 @@ stated.
 **Class closed:** example-side 9→8. Next is a compiler-side arena rule or
 the owner's ruling to gate the block as two launches.
 
-## 81. A-share publish kill at decode shapes (2026-11-25, rejected, no example-side fix)
+## 81. A-share publish kill at decode shapes (rejected, no example-side fix)
 
 **Source.** zyx2 NOTES/KERNELS A-share entry (`skamandros e6f827a1e`).
 
@@ -3748,7 +3748,7 @@ collective inside the K loop with no overlap; a bulk pre-publish would need
 pipelined (depth>1) collective primitive. Shared bodies stay behind the
 bit-exact gate, unwired.
 
-## 82. Corrigenda check on the take-repair walls and hook proof (2026-11-25, complete, no edit)
+## 82. Corrigenda check on the take-repair walls and hook proof (complete, no edit)
 
 Verified against zyx2 NOTES ~3213 and this file: the take-repair walls
 (25.992 / 36.361 ms, n_sub=2/1, bit-exact, §74) and the hook-ownership proof
@@ -3756,7 +3756,7 @@ Verified against zyx2 NOTES ~3213 and this file: the take-repair walls
 plus chunks=1 reference) plus the load-side refusal (§71) are all recorded
 with commit, element, mechanism and boundary. Nothing material is missing, so
 no corrigenda — this entry is the check itself.
-## 83. `a_scale_loop` gate red was a transient dirty-tree build, not the narrow-spill commits (2026-11-25, diagnosis only, no code change)
+## 83. `a_scale_loop` gate red was a transient dirty-tree build, not the narrow-spill commits (diagnosis only, no code change)
 
 **Symptom in the gate log.** Two consecutive gate runs (18:02:40, 18:03:49
 CET, `HEAD=f42592f46`) failed `a_scale_loop_keeps_every_element` at COMPILE:
@@ -3792,7 +3792,7 @@ carried extra `SCALE_LOOP` lines, reverted with `ir.rs` — unrecoverable
 now, and immaterial since the current text parses. The `bf16_rms_norm`
 red is the standing pre-existing failure, owned elsewhere.
 
-## 85. bf16 value gates: sim green on debug, card blocked on a launch wedge (2026-11-25, debug builds, no fix)
+## 85. bf16 value gates: sim green on debug, card blocked on a launch wedge (debug builds, no fix)
 
 Owner order: DEBUG builds for all e2e gates (release only for full step
 timings). A queued release-binary card run was killed before it took the
@@ -3812,7 +3812,7 @@ proof). `sum_col_runs_on_the_simulator` and
 acc / narrow `32,1` broadcast), zero tolerance. The gates were read
 before running: `tile_index`/`tile_rc` are the face-major mapping, the
 col oracle folds into row 0 — consistent, nothing to fix in the math.
-Sibling uncommitted work in this tree (`expand_pull`, spill,
+Concurrent uncommitted work in this tree (`expand_pull`, spill,
 `check_hazards` across `src/ir.rs`/`lower.rs`/`optimize.rs`/
 `sync_cbs.rs`) touches none of these paths. Lib: 182 passed, 0 failed
 (3 pre-existing ignores).
@@ -3823,7 +3823,7 @@ Sibling uncommitted work in this tree (`expand_pull`, spill,
 `TT_ERROR_FIRMWARE_TIMEOUT: tile (1, 2) did not acknowledge generation
 7784 at 0x4070c within 60s`, `ttLaunch` 123 vs 0, exit 101, 60.11 s.
 Same tile/address signature as every recorded board-state wedge; the
-high generation number points at leftover state (a sibling held the
+high generation number points at leftover state (a concurrent held the
 lock immediately before). Per the stranded-cores rule no further card
 use was made: the two `sum_col` card gates never launched, nothing was
 retried, no un-ignore landed.
@@ -3834,7 +3834,7 @@ debug command, one process each), un-ignoring each only on its own
 green with the exact asserts as the margin. `probe_bf16_row_fold`
 stays excluded (documented red probe).
 
-## 78. Repeat-as-loop, corrected in place: INCRWC per-trip stepping, not slot programming (2026-11-25)
+## 78. Repeat-as-loop, corrected in place: INCRWC per-trip stepping, not slot programming
 
 **Correction to the §78 entry above (same turn, before any card run).**
 The slot-stepping mechanism that entry landed (last-SFP-op on a
@@ -3874,7 +3874,7 @@ pins the loud refusal). Release `.so` rebuilt from this tree. Frame
 fit, ttsim compile, sim value and card proof are the zyx2 side (the
 fused body lives there) and are recorded there, not here.
 
-## 84. Pull shapes join the expand pairing scan — PROVEN IN WORKTREE, HELD, NOT COMMITTED (2026-11-25, host-only)
+## 84. Pull shapes join the expand pairing scan — PROVEN IN WORKTREE, HELD, NOT COMMITTED (host-only)
 
 **Hole (sync-CB verification).** The `expanded_cbs` pre-scan in
 `lower.rs` matched `Op::Expand` only, so a pull fan-out never entered
@@ -3890,14 +3890,14 @@ as a reader-segment read of its cb, like a push. New
 ksplit_c2 fixture with all 8 pushes rewritten as pulls lowers, and with
 the first pull deleted it refuses. Mutation-checked both directions:
 with the scan arm reverted the test fails (broken pull compiles
-silently); restored, it refuses. Sibling's push-flavor test still
+silently); restored, it refuses. Concurrent's push-flavor test still
 green targeted. `AGENT=1 cargo test --lib`: **190 passed, 0 failed, 3
 ignored** with fix + test in the worktree.
 
 **Why it is not committed (exact reason, not forced).**
 `git log -S expanded_cbs` is empty: the entire pairing machinery — the
-pre-scan, the arrival check, the sibling's own refusal test — is
-uncommitted sibling rework in this same worktree (their pairing
+pre-scan, the arrival check, the concurrent own refusal test — is
+uncommitted concurrent rework in this same worktree (their pairing
 rework, hundreds of lines across `lower.rs`/`optimize.rs`/
 `sync_cbs.rs`). My one-line arm sits inside their uncommitted block
 and my test is red without it, so there is no committable unit that is
@@ -3908,14 +3908,14 @@ machinery as a pull-only path is forbidden duplication. The proven fix
 their commit. The `cb_read_segments` arm is likewise held (it belongs
 with the same unit, not scattered across commits).
 
-**ONE decision needed (owner).** Order the sibling to commit their
+**ONE decision needed.** Order the concurrent to commit their
 pairing rework first — my line + test land immediately after, verified
 against it — or reassign the whole pairing (push + pull) to one owner.
 Until ruled, no further pairing edits from this side.
 
-## 86. Variant (a) design: same-module cross-launch residency via install-zeroed tags (2026-11-25, design, no code yet)
+## 86. Variant (a) design: same-module cross-launch residency via install-zeroed tags (design, no code yet)
 
-**Order (owner).** Build variant (a) in parallel with the pairing
+**Order.** Build variant (a) in parallel with the pairing
 track; no waiting on it. The measurement body will use plain copies
 only (no expand), so the pairing rework is not on its gate path; what
 is gated host-side is gated, the rest is said plainly.
@@ -3976,7 +3976,7 @@ tag cb); if it refuses, the tag word moves into a spare word of an
 existing reservation instead of its own cb — same protocol, decided
 at build time from the refusal text.
 
-## 2026-11-25: install-time wedge dump contract (zyx2 subagent's capture plan)
+## install-time wedge dump contract (zyx2 subagent's capture plan)
 
 The `SKAM_DEBUG=1` timeout dump in `device.rs::await_word` (`:3489-3606`) is the
 localization instrument for the dequant-wall install-time wedge (zyx2
@@ -3989,18 +3989,18 @@ Known non-discriminator: tile (1,2) @ 0x4070c is `tiles[0]`'s ring done word
 (`runtime.rs:1388`), identical for every wedge class. Non-debug path skips all of
 it — the post-reset re-run must carry `SKAM_DEBUG=1` or the hang teaches nothing.
 
-## 78, cont.: sim e2e green on the INCRWC tree; no refusal anywhere in the corpus (2026-11-25)
+## 78, cont.: sim e2e green on the INCRWC tree; no refusal anywhere in the corpus
 
 Full sim e2e on the clean worktree at `b7b32a1c5` (this entry's commit):
 **113 passed, 0 failed, 46 ignored** (927.50 s, November sim binary).
 Zero `TT_ERROR_MATH_REPEAT_BODY` occurrences — the loud refusal for
 non-row Repeat bodies fires nowhere in the corpus, so the loop covers
 every Repeat the passes mint, and the 14 failures seen on the dirty main
-tree in the same window are siblings' in-flight hunks, not this change.
+tree in the same window are concurrent in-flight hunks, not this change.
 The 2 new `encode::tests` stay the unit pins (90 Tensix words saved per
 3-word body, Elw-body refusal).
 
-## 78, cont.: tiny Repeat discriminator BLOCKED — dirty tree does not compile (2026-11-25)
+## 78, cont.: tiny Repeat discriminator BLOCKED — dirty tree does not compile
 
 Order (owner, post-reset): run the tiny loop-Repeat discriminator —
 hang = the `Setrwc`+loop+`INCRWC` construct is at fault on silicon
@@ -4018,17 +4018,17 @@ current tree at test time, so any run measures the dirty tree.
 BLOCKED before any launch, board untouched: the dirty-tree debug lib
 does not compile — `src/compile.rs:234: .tag_cb` on `MachineKernel`
 (`E0609`, no such field; `mir.rs` untouched). `compile.rs` and
-`module.rs` went dirty mid-turn (sibling mid-edit, half landed: use
+`module.rs` went dirty mid-turn (concurrent mid-edit, half landed: use
 without the field). No binary was built, nothing launched, no wedge
 created. `main` tip `d256c9893`.
 
-ONE decision needed (owner): (a) run the discriminator from a clean-
+ONE decision needed: (a) run the discriminator from a clean-
 main worktree now — the construct is committed (`encode.rs`,
 `alloc.rs` clean) and the tiny neg body (no expands, no spills, no
 wraps) touches none of the dirty paths — or (b) hold until the
-sibling's tree compiles.
+concurrent tree compiles.
 
-## 87. Variant (a) implemented: install-zeroed tags skip the DRAM re-read (2026-11-25, host + sim)
+## 87. Variant (a) implemented: install-zeroed tags skip the DRAM re-read (host + sim)
 
 **What landed (worktree; commit with this entry).** `residency.rs`:
 `plan_persistent` marks reader-segment copies of a constant page of a
@@ -4055,7 +4055,7 @@ clears launch state but does NOT zero L1 DATA (`device.rs`
 cold garbage tag equal to filled would be a silent wrong answer, never
 a probabilistic sentinel. Host zeroing once per install is the exact
 mechanism (precedent: `DESC_RESIDENT`), ~7 us on sim for 1 tile,
-zero steady-state cost. (The sibling's §78-cont. red was their build
+zero steady-state cost. (The concurrent §78-cont. red was their build
 racing my half-landed edits — `compile.rs` referencing the field
 before the `mir.rs` edit landed in the same minute; the tree is green
 since, see gates.)
@@ -4077,12 +4077,12 @@ stay uncommitted in the worktree (documented there); the §70/§77
 committed work is untouched. Next: card wall (resident vs plain, tiny
 gate first), then the (a)-vs-(b) wall and keep/delete.
 
-**Correction (landing).** This entry committed inside the sibling's
+**Correction (landing).** This entry committed inside the concurrent
 `082c63206` (worktree sweep, not the implementer's commit); the
 implementation itself lands in the implementer's own follow-up
 commit. The pairing hold stands.
 
-## 88. `reg_sync` release-first + `sync_cbs` spill fall-through (2026-11-25, two fixes + two tests, host + ttsim)
+## 88. `reg_sync` release-first + `sync_cbs` spill fall-through (two fixes + two tests, host + ttsim)
 
 **Owns the `reg_sync` semaphore from the §74 handover.** `da9a597ad` verified
 in ancestry (not redone). Two of the three handed items land here as
@@ -4144,7 +4144,7 @@ failed, 3 ignored** (190 pre-existing + the 2 new). ttsim compile gate
 `gdn_fused::the_split_halves_compile` → **first half compiled** (was
 the MULTI_WRITE refusal), second half still refuses (next paragraph).
 Card: not run — value proof needs the stitched `gdn_split` gate on a
-reset board under `flock`; the board state is unknown and siblings hold
+reset board under `flock`; the board state is unknown and concurrent hold
 the lock. The per-access ordering coincidence (trip order == slot
 order) is proven by construction here and must be proven on silicon
 there before any wall is quoted.
@@ -4169,10 +4169,10 @@ there before any wall is quoted.
    by OpId identity, but add_movers duplicated the %tg loop (producer
    OpId 48 bound OpId(19) vs consumer OpId 132 bound OpId(19) — same
    bound, common=0, so 2x16x4=128 instead of per-trip 64). The repair
-   is structural loop identity (the sibling's Bounds/trip_keys
+   is structural loop identity (the concurrent Bounds/trip_keys
    machinery), then the recorded deadlock gap behind it (fill granularity
    vs depth-1 CB, KERNELS.md staged row — a new deadlock rule, design).
-   Not implemented: overlaps the sibling's in-flight work and reaches
+   Not implemented: overlaps the concurrent in-flight work and reaches
    no green without the deadlock half.
 3. Fused second half refill: pre-existing, independent —
    `TT_TODO_CB_READ_OUTSIDE_LOOP` (`cb 39 read at 553` at depth 0 with
@@ -4185,14 +4185,14 @@ there before any wall is quoted.
 
 **Collision note.** My hunks: `optimize.rs` post-insert sites + tests
 tail, `sync_cbs.rs` hoist branch (~1695) + tests tail, two new
-`programs/` fixtures. Siblings' in-flight hunks (`lower.rs` pull
+`programs/` fixtures. Concurrents' in-flight hunks (`lower.rs` pull
 emitter, `sync_cbs.rs` coalesce 1905+, `optimize.rs` §71 test,
 `tests/e2e.rs`, `tests/pull_vs_push.rs`) untouched; verified disjoint
 via `git diff` hunk headers. The 4 `ir_tests` staging failures on the
-main tree at commit time are sibling dirt (pristine HEAD worktree:
+main tree at commit time are concurrent dirt (pristine HEAD worktree:
 66/66 green) — reported, not folded.
 
-## 89. Expand-nest refinement + writer-drain reconsideration (2026-11-25, fix + MIR probe, host-green, CARD WALL — stopped, board needs reset)
+## 89. Expand-nest refinement + writer-drain reconsideration (fix + MIR probe, host-green, CARD WALL — stopped, board needs reset)
 
 **Refinement rationale (ruled, landed in `082c63206` with the port).**
 The arrival now carries its expand's loop nest (`pending` entries are
@@ -4204,7 +4204,7 @@ the consumer loop, Pop outside at the same rate, 2:2:2 per program)
 is legitimate 1:1:1 at expand rate and now admits. `%bb`
 (streaming W) still refuses, correctly: its expands run inside fill
 loops (`[3424(34),3425(80)]`-shaped nests, 2720 executions) while its
-Pop sits in the sibling consume loop — the receiver's fill-loop trip
+Pop sits in the concurrent consume loop — the receiver's fill-loop trip
 1 waits `DONE≥1` before the consume loop ever runs, a genuine runtime
 deadlock the check must keep refusing. Deadlock `%bb` needs its expand
 co-loop with its consumer: a bodies/pass-placement change in the
@@ -4223,7 +4223,7 @@ refusal; removing that collapses the invariant the protocol rests on)
 and would not unblock a receiver arrival-wait anyway — it converts a
 hang into an unpaced read. The tiny-first element
 (`FIRMWARE_TIMEOUT: tile (1,2) did not acknowledge generation 903`,
-warm-up launch, 60 s) matches the sibling branch's pre-existing
+warm-up launch, 60 s) matches the concurrent branch's pre-existing
 two-core hang on the same shape (`ce556d629`: "receiver at arrival
 wait suspected") — root cause sits in the shared `expand_to`
 transport (credit/arrival multicast), upstream of any consumer-side
@@ -4238,7 +4238,7 @@ launch). RED by verdict, not by bug: prefill + benchmark (correct
 un-ignores. Board wedged again by the 60 s timeout — reset is the
 owner's; no card use from this session until reported clean.
 
-## 90. Clean-board tiny-first: row fanout hangs identically (2026-11-25, card, STOPPED)
+## 90. Clean-board tiny-first: row fanout hangs identically (card, STOPPED)
 
 Element on a freshly reset board:
 `TT_ERROR_FIRMWARE_TIMEOUT: tile (1, 2) did not acknowledge generation
@@ -4248,12 +4248,12 @@ same tile, same address, same 60 s signature: the wedge is
 deterministic, not board-state fallout. Writer-drain path (GOT wait on
 Writer → DMA → DONE → Pop, all present in the MIR dump of §89) never
 pairs on silicon; the receiver arrival-wait in the shared `expand_to`
-transport remains the prime suspect (same as the sibling branch's
+transport remains the prime suspect (same as the concurrent branch's
 pre-existing two-core hang). Board presumed wedged again by this
 60 s launch — reset is the owner's; no further card use from this
 session until reported clean. No un-ignores (red stays ignored).
 
-## 91. Variant (a) sim wall green; card wall blocked (no device) (2026-11-25, host + sim; card STOPPED)
+## 91. Variant (a) sim wall green; card wall blocked (no device) (host + sim; card STOPPED)
 
 **Sim gates (release, `TT_METAL_SIMULATOR`, 3/3 processes green).**
 `tests/persistent.rs`: value test (launch 2 with different input
@@ -4269,7 +4269,7 @@ background build, not chased.
 **Card: STOPPED before any launch.** First post-reset contact
 (`flock`, `timeout 70`, `TT_HARDWARE=1`, one process) failed in
 `ttInit`: `TT_ERROR_DEVICE: the ARC's boot-status word did not
-answer`. No launch issued, no wedge created by this session. Sibling
+answer`. No launch issued, no wedge created by this session. Concurrent
 §90 shows the same post-reset board hanging deterministically on
 expand bodies — the board is unusable right now regardless of cause.
 No card use from this session until the owner reports clean; no
@@ -4280,7 +4280,7 @@ committed with this entry; the (a)-vs-(b) keep/delete measurement
 runs the moment the board is clean (tiny value gate first, per
 protocol).
 
-## 92. Writer-drain expands refused at compile (2026-11-25, authorized scope cut, host-green, e2e/card BLOCKED)
+## 92. Writer-drain expands refused at compile (authorized scope cut, host-green, e2e/card BLOCKED)
 
 **Authorized scope:** GOT/DONE is matmul-consumers only. The writer-copy
 arm no longer consumes arrivals or owes DONE: a writer copy draining a
@@ -4300,7 +4300,7 @@ consumed by matmul arms first in walk order) — full e2e compile proof
 blocked, see below.
 
 **Blockers (not mine, reported not worked around).** (1) e2e target does
-not build: sibling in-flight `zz_temp_widen_face` (`tests/e2e.rs:9974`)
+not build: concurrent in-flight `zz_temp_widen_face` (`tests/e2e.rs:9974`)
 unclosed delimiter — every e2e gate (compile proofs, card runs)
 waits on their fix; their hunk untouched. (2) Card: board state
 unknown since the gen-885 wedge (no reset reported); matmul-side
@@ -4309,12 +4309,12 @@ reported clean AND the e2e target builds.
 
 **Ready-to-land (uncommitted per sequencing discipline):**
 `src/lower.rs` writer-arm refusal hunk + owed-comment updates +
-regression test (rest of file's diff is sibling fp8 work, not mine);
+regression test (rest of file's diff is concurrent fp8 work, not mine);
 `NOTES.md` §§92 here (§§78-80,89-90 already in `082c63206`). No
 un-ignores (nothing value-green).
 
 
-## 93. Mcast-band e2e compile proof RED at the first gate (2026-11-25, debug, host-side, STOPPED)
+## 93. Mcast-band e2e compile proof RED at the first gate (debug, host-side, STOPPED)
 
 **Order** (subagent, parent session): debug `cargo test --test e2e --no-run`
 for everything, then the mcast-band e2e compile proof, then all card gates
@@ -4325,7 +4325,7 @@ step.
 **Element 1 (build): GREEN.** `cargo test --test e2e --no-run` (debug)
 builds clean: `Executable tests/e2e.rs (target/debug/deps/e2e-6c50a5cd22f9c850)`,
 15 warnings only. The `zz_temp_widen_face` delimiter blocker from §92 is
-gone (sibling fixed). Release build killed per owner order (debug for all
+gone (concurrent fixed). Release build killed (debug for all
 e2e gates, release only for full step timings).
 
 **Element 2 (compile proof): RED — stop, no card touched.**
@@ -4354,7 +4354,7 @@ un-ignore (nothing green).
 (`src/ir.rs`, `src/lower.rs` incl. the §92 refusal hunk, `src/optimize.rs`,
 `src/sync_cbs.rs`, `tests/e2e.rs`, this NOTES.md; untracked
 `programs/zz_controlA.ir`, `programs/zz_controlB.ir`, `programs/fp8_gather_f0.ir`,
-`programs/zz_constoff.ir`, `programs/zz_ns1.ir`). The sibling fp8 hunks
+`programs/zz_constoff.ir`, `programs/zz_ns1.ir`). The concurrent fp8 hunks
 are in the tree and not mine; the refusal hunk is §92's, still uncommitted.
 
 **Boundary under which the verdict differs:** a compiler change that makes
@@ -4364,15 +4364,15 @@ reason it cannot be known statically). Then the sequence resumes: the
 benchmark compile gate, then the card gates tiny-first from
 `a_row_fans_out_from_its_leader`.
 
-## 94. Prefill Cb(1) refusal re-verified: same %bb class, correctly refused, no bodies fix (2026-11-25, probe + deadlock proof, host-only)
+## 94. Prefill Cb(1) refusal re-verified: same %bb class, correctly refused, no bodies fix (probe + deadlock proof, host-only)
 
 **Diagnosis (temp SKAM_PROBE_POPS run, fully reverted after).**
 Owed: `Cb(1) site 1 nest [3424,3425]`, `site 3 nest [5368,5369]`
 (fill loops, bounds 34/80 each); Pops of `Cb(1)` at `[5726,5730]` and
-`[6066,6070]` (sibling consume loops, same bounds, different OpIds).
-Bit-identical to the §89 shape on the current tree (sibling commits
+`[6066,6070]` (concurrent consume loops, same bounds, different OpIds).
+Bit-identical to the §89 shape on the current tree (concurrent commits
 since did not reshape it): the expand lives in the fill nest, its Pop
-in the sibling consume nest.
+in the concurrent consume nest.
 
 **Same class, and the refusal is correct — no fix in this scope.**
 Releasing on bound-vector equality would admit it (both nests are
@@ -4393,7 +4393,7 @@ gate stays red-ignored by verdict, not by bug — it is the proof the
 check holds. No un-ignores. No commit (sequencing discipline); staged
 below, ready to land.
 
-## 95. Staged scalars admit f32 page reads: the packed fp8 gather compiles (2026-11-25, fix + fixture + test, host + ttsim; no card)
+## 95. Staged scalars admit f32 page reads: the packed fp8 gather compiles (fix + fixture + test, host + ttsim; no card)
 
 **Order (parent).** Extend `scalar_stagable` (§60's predicate) to f32
 page-read scalars feeding lane ops — same treatment, no new MirOp, no
@@ -4464,12 +4464,12 @@ the sim (face-0-only delivery, §42 class); the card gate checks all 32.
 
 **Commit.** This entry with `src/lower.rs` (the `Load` arm + the test)
 and `programs/fp8_gather_f0.ir`. Both files also carry in-flight
-sibling work (lower.rs: expand/writer-drain rework; NOTES.md: staged
+concurrent work (lower.rs: expand/writer-drain rework; NOTES.md: staged
 §94); my hunks are the ones this entry names. Temporary sim probes
 (`zz_fp8_stage_probe`, `zz_control_probe`, `zz_*` fixtures) were
 removed after their numbers landed here.
 
-## 96. tt-metal lock/CB reference + semaphore-stack audit (2026-11-25, read-only; no code touched)
+## 96. tt-metal lock/CB reference + semaphore-stack audit (read-only; no code touched)
 
 **Order** (subagent, parent session): read tt-metal's CB/semaphore
 discipline from source, write it as a dated reference, then audit our
@@ -4559,7 +4559,7 @@ all cites below are from the tree that exists. Our ordered
 
 No code changed in this task; no gates run (reference-only).
 
-## 97. Cumulative-wait probe landed: placement never stages the shape, counting accepts the rule (2026-11-25, probe + tests, host-only)
+## 97. Cumulative-wait probe landed: placement never stages the shape, counting accepts the rule (probe + tests, host-only)
 
 **Order (§96 open item).** The cumulative-wait rule (tt-metal
 `dataflow_api.h`, `cb_wait_front` doc: repeated waits without an
@@ -4603,13 +4603,13 @@ the rule is satisfied by construction (paired emission) plus proof
 (balance totals, deadlock acceptance).
 
 **Gates (this tree).** `AGENT=1 cargo test --lib`: **193 passed, 0 failed,
-3 ignored** (191 pre-existing on this HEAD + the 2 new). Siblings'
+3 ignored** (191 pre-existing on this HEAD + the 2 new). Concurrents'
 in-flight hunks in the same files untouched: this commit stages only the
 two probe hunks (`src/sync_cbs.rs`, `src/deadlock.rs`) plus this entry.
 
-## 98. Dense-staged fill: bound-keyed scoping fixes both blocks; no deadlock-rule change (2026-11-25, fix + sim value gate, card wall owed)
+## 98. Dense-staged fill: bound-keyed scoping fixes both blocks; no deadlock-rule change (fix + sim value gate, card wall owed)
 
-**Order (owner).** Try BOTH solutions for the dense-staged fill and keep
+**Order.** Try BOTH solutions for the dense-staged fill and keep
 what works: (1) fix the loop-identity keying so producer/consumer resolve
 to the same loop; (2) a deadlock rule covering multi-page fills. Gates: lib
 green, ttsim compiles, card wall under the standard protocol, tiny-first.
@@ -4661,7 +4661,7 @@ the fill scopes to `[%tg]`: per-trip `Reserve(0,32)` → fills →
 foreign reservation between a fill and its push. `deadlock::check` accepts
 the identical text it refused before; no deadlock file touched.
 
-**Gates (this tree, with siblings' in-flight hunks present).**
+**Gates (this tree, with concurrent in-flight hunks present).**
 `AGENT=1 cargo test --lib`: **193 passed, 0 failed, 3 ignored**.
 `dense_staged_a_fill_is_bit_exact_on_the_simulator` (new, `tests/e2e.rs`,
 Nov-21 ttsim, release): the staged body against a host tile reference,
@@ -4674,15 +4674,15 @@ probe, removed after). The interleaved 4-tile variant stays rejected
 
 **Owed to the parent.** The card wall comparison against the landed
 21.5 ms body (zyx2 harness, model shapes): the card was held by a
-sibling's `flock` e2e run throughout this turn, so no silicon was spent;
+concurrent `flock` e2e run throughout this turn, so no silicon was spent;
 the tiny-shape silicon proof (compile + one launch, standard protocol)
-and the zyx2-side wall gate are the next runs. Siblings' dirty hunks
+and the zyx2-side wall gate are the next runs. Concurrents' dirty hunks
 (`src/ir.rs`, `src/lower.rs`, `src/optimize.rs`, the coalesce region of
 `src/sync_cbs.rs`, `tests/e2e.rs` areas outside this entry's two hunks)
 untouched: this commit stages only the `sync_cbs.rs` fix, the new e2e
 test, and this entry.
 
-## 99. Col-pack edge mask kept two rows; pool scratch leaked into row 1 (2026-11-26, fix + card solo-gates; joint gates blocked by a relaunch bug)
+## 99. Col-pack edge mask kept two rows; pool scratch leaked into row 1 (fix + card solo-gates; joint gates blocked by a relaunch bug)
 
 **Order.** Own the 3 bf16 value gates (`bf16_arithmetic`, `sum_col`,
 `sum_col_of_a_nonuniform_page`, all `#[ignore]`d red): un-ignore each
@@ -4725,7 +4725,7 @@ elements, card. `sum_col` factor 2 alone: exact, 0 off-row-0, card.
 (16-bit `Dst`) untouched by construction (`narrow` never set the extra
 mapping). Lib: 187 passed, 0 failed, 3 ignored (worktree at
 `00d9aad4f` + this fix; the real tree's lib does not build at this
-commit — siblings' in-flight `lower.rs` E0277, not this change, which
+commit — concurrent in-flight `lower.rs` E0277, not this change, which
 touches only `encode.rs`).
 
 **Element 2 (blocker, NOT fixed here): same-module relaunches read the
@@ -4756,7 +4756,7 @@ nonuniform seeded fold reads seed for cols 16-31 but zeros for cols
 `Dst` rows). Both need the compiler owner + tt-metal reference, not a
 body edit.
 
-**ONE decision needed (owner).** Assign the cross-launch input
+**ONE decision needed.** Assign the cross-launch input
 staleness (reproducer: `zz_twice_copy`, two launches, same program,
 different data — second output equals the first, sim and card) and the
 two compiler-side reads (`SFPLOAD` of a second 16-bit `Dst` home;
@@ -4765,11 +4765,11 @@ stay ignored and no further edits land from this side. This commit
 stages only the `encode.rs` mask fix, its lib-test correction, and this
 entry.
 
-## 100. bf16 sum/rms gates green on card: f32 acc + widen_tile SEC0 identity restore (2026-11-26, release e2e binary, card oracle)
+## 100. bf16 sum/rms gates green on card: f32 acc + widen_tile SEC0 identity restore (release e2e binary, card oracle)
 
-Pre-existing failures reproduced on clean pre-hook main on card: sum got 20864 vs want 18438.25 (rel 0.13); rms got -0.765625 vs -0.859375 (err 0.094). Root causes, both sim-faithful: (a) bf16-Dst MVMUL accumulation carries per-op round-half-up bias at 11 bits, data/regime-dependent — proved by exact f32 fold vs 20864-reproducing bf16 fold on sim; (b) `widen_tile`'s `MOVA2D` ran under a stale `ADDR_MOD_AB_SEC0_SrcAIncr=8` left by the FPU broadcast threadwords, advancing Src RWC so band 1+ read zeros — sim refused with `tensix_mova2d: invalid src_a_row=64`, silicon returned face-1 zeros (tail token 0 col 16 got 0). Fix is bodies only: both gates rewritten to `acc f32` with bf16 I/O (oracles unchanged/tightened, never loosened), and `widen_tile` re-establishes the SEC0 identity section (SrcA/SrcB Incr/Clear/CR = 0) before `mova2d`. Measured on card (this tree, release e2e): `bf16_sum_row_over_many_tiles` worst error 6.25 vs 256 tolerance; `bf16_rms_norm_runs_on_the_simulator` worst error 0.015625 vs 0.03125 tolerance (2x margin); `AGENT=1 cargo test --lib` 193 passed 0 failed 3 ignored. Temp probes (`zz_temp_widen_face`, `zz_temp_tail_only`, `zz_temp_tail_square`) removed; rms skip restored. Code changes (src/lower.rs, tests/e2e.rs) share files with sibling uncommitted edits and are left uncommitted for the owner to stage; this entry commits alone.
+Pre-existing failures reproduced on clean pre-hook main on card: sum got 20864 vs want 18438.25 (rel 0.13); rms got -0.765625 vs -0.859375 (err 0.094). Root causes, both sim-faithful: (a) bf16-Dst MVMUL accumulation carries per-op round-half-up bias at 11 bits, data/regime-dependent — proved by exact f32 fold vs 20864-reproducing bf16 fold on sim; (b) `widen_tile`'s `MOVA2D` ran under a stale `ADDR_MOD_AB_SEC0_SrcAIncr=8` left by the FPU broadcast threadwords, advancing Src RWC so band 1+ read zeros — sim refused with `tensix_mova2d: invalid src_a_row=64`, silicon returned face-1 zeros (tail token 0 col 16 got 0). Fix is bodies only: both gates rewritten to `acc f32` with bf16 I/O (oracles unchanged/tightened, never loosened), and `widen_tile` re-establishes the SEC0 identity section (SrcA/SrcB Incr/Clear/CR = 0) before `mova2d`. Measured on card (this tree, release e2e): `bf16_sum_row_over_many_tiles` worst error 6.25 vs 256 tolerance; `bf16_rms_norm_runs_on_the_simulator` worst error 0.015625 vs 0.03125 tolerance (2x margin); `AGENT=1 cargo test --lib` 193 passed 0 failed 3 ignored. Temp probes (`zz_temp_widen_face`, `zz_temp_tail_only`, `zz_temp_tail_square`) removed; rms skip restored. Code changes (src/lower.rs, tests/e2e.rs) share files with concurrent uncommitted edits and are left uncommitted for the owner to stage; this entry commits alone.
 
-## 101. `ttMemFree`: per-allocation device-DRAM free (2026-11-26, owner-ordered; sim gate green, no card)
+## 101. `ttMemFree`: per-allocation device-DRAM free (; sim gate green, no card)
 
 **Order.** zyx OOM follow-up needs a `ttMemFree` ABI entry so the Tenstorrent
 backend's `dispose` can reclaim instead of forgetting (zyx NOTES `e9851d37`:
@@ -4823,7 +4823,7 @@ bytes. Note the pool-side precondition this ABI does not check: launches are
 synchronous, so a chunk freed at a death is safe — but only because nothing
 is queued; a future async dispatch would need the CUDA-style drain fence.
 
-## 102. Host compile cache: program text to encoded module, on disk (2026-11-26, host + sim gates green; card owed)
+## 102. Host compile cache: program text to encoded module, on disk (host + sim gates green; card owed)
 
 **Change.** New `src/host_cache.rs` (`load`/`store`), hooked in front of the
 pipeline in `compile::compile` (the old body is `compile_uncached`), plus
@@ -4868,9 +4868,9 @@ key, `295 program words`, same byte-identical assert green).
 
 **Owed.** One card run of the same copy test with the cache warm: the launch
 must log the hit and come back byte-identical. One tiny gate max, queued via
-`flock`, after the sibling card jobs drain.
+`flock`, after the concurrent card jobs drain.
 
-**Card (2026-11-26, p100a, one gate).**
+**Card (p100a, one gate).**
 `flock -w 600 /tmp/opencode/card.lock` +
 `TT_HARDWARE=1 timeout 70 e2e a_copy_kernel_runs_on_the_simulator --exact`:
 **ok, 31.50 s**, logging `host compile cache hit ...
@@ -4879,7 +4879,7 @@ stored — and the test's own `assert_eq!(back, host)` over the 8 KiB
 DRAM→L1→DRAM round trip holds on silicon. Cold step (compile+install) is now
 warm step (hit+install) with no recompile.
 
-## Small-suite qwen flank: nibble-dequant value gate (2026-11-26, qwen gate owner)
+## Small-suite qwen flank: nibble-dequant value gate (qwen gate)
 
 `tests/e2e.rs` is the small suite; the one qwen-used op with no small-shape
 value gate was the Q4_0 dequant chain (compile-only
@@ -4893,12 +4893,12 @@ bisected on `libttsim_bh.so`: the cast-then-store shape is sim-green and
 pure-f32 sub/mul is sim-green, adding a second input param of the other
 dtype (even unused, even dead code) fires the refusal; so the test is
 card-only `#[ignore]`, no sim spelling exists. Boundary: a sim unpack of
-mixed-dtype inputs re-opens it. Card 2026-11-26, `TT_HARDWARE=1`, flock,
+mixed-dtype inputs re-opens it. Card, `TT_HARDWARE=1`, flock,
 fresh board state unknown but tiny-first: PASS, 1024/1024 lanes exact,
 0.06 s, no wedge. Nothing else in skamandros touched (no passes, no MirOp,
 no encodings).
 
-## 103. Host compile cache keyed on the compiler's own bytes (2026-11-26, host-only; no card run)
+## 103. Host compile cache keyed on the compiler's own bytes (host-only; no card run)
 
 **The bug.** §102's key was text plus a manual `COMPILE_CACHE_VERSION`. The
 rope fix shipped while its entry was warm and the cache served the stale
@@ -4941,7 +4941,7 @@ under different ids (debug `693e658582d650e6`, previous release
 misses old entries, never hits them. No card run: nothing below `load`'s
 return changed, and §102 already proved a served module green on silicon.
 
-## 105. The wedge is the multi-page expand transport, not fusion or deadlock (2026-11-26, sim bisection, no card use)
+## 105. The wedge is the multi-page expand transport, not fusion or deadlock (sim bisection, no card use)
 
 Taken from the fusion-race worktree commit `728c57747` (its §103; main's
 §103 is the cache entry, and the staleness rebase claims §104, so this
@@ -4992,7 +4992,7 @@ was touched this session.
 - Same-param-page fill aliasing as the wedge cause: distinct param
   pages wedge identically.
 
-## 106. The bf8 gather's "refusal" is the Quasar variant; `%w` never leaves the `Src` path (2026-11-26, diagnosis + test + one stderr line; card gate green)
+## 106. The bf8 gather's "refusal" is the Quasar variant; `%w` never leaves the `Src` path (diagnosis + test + one stderr line; card gate green)
 
 **Order (parent).** Root-cause and fix the bf8 embedding gather
 (`qwen3.8-27b-tenstorrent/src/embed.rs::gather_bfp8_program`) "refused at
@@ -5084,9 +5084,9 @@ Blackhole for both the gather and the fused GEMM; only the optional Quasar
 image refuses, for a register-format arm *and* a page-size reason, and no
 Blackhole construct can produce the `src_register_format` line.
 
-## 107. `DType::Bf8` is canonical; `Bfp8` becomes the deprecated text spelling (2026-11-26, rename, no encoding change; host + card gates green)
+## 107. `DType::Bf8` is canonical; `Bfp8` becomes the deprecated text spelling (rename, no encoding change; host + card gates green)
 
-**Order (owner).** `DType::Bf8` is the canonical bf8 dtype with full fan-out
+**Order.** `DType::Bf8` is the canonical bf8 dtype with full fan-out
 across `skamandros`, `zyx` and the Qwen example's bf8 files. The semantics are
 today's `DType::Bfp8`: one mantissa byte per element, a 32x32 page of 1024
 mantissa bytes + 64 exponent bytes = 1088 (`Bfp8_b`, tt-metal
@@ -5144,7 +5144,7 @@ tt-metal's format names rather than this enum variant; the example's
 A future reader looking for the old enum name should read `Bf8`; the `bfp8`
 text spelling remains accepted only for compatibility.
 
-## 108. Owner ruling: no cross-launch L1 persistence; reuse comes from fusion (2026-11-26)
+## 108.no cross-launch L1 persistence; reuse comes from fusion
 
 **Decision.** Cross-launch L1 persistence is removed: `plan_persistent`,
 the per-copy tag slots and the tag cb it minted, the install-fingerprint
@@ -5185,7 +5185,7 @@ bandwidth-bound kernels (Q4 73.5-98.0 GB/s over true traffic) that is a
 real cost, paid back only by the fusion work above — not by another
 cross-launch trick. No fused body is claimed to exist until it launches.
 
-**Deleted (2026-11-26):** `Persistent`/`plan_persistent` and its tests,
+**Deleted:** `Persistent`/`plan_persistent` and its tests,
 `Plan.persistent`, `MachineKernel::tag_cb`, `Module.tag_base`, the cache
 tag field (codec version 2), the install-fingerprint tag zeroing, the
 `Lw`/`IfNonZero`/`Sw`/`EndIf` tag blocks around the tile copy (unstaged
@@ -5194,7 +5194,7 @@ three `ir_tests` staging tests that had absorbed the tag page are deleted
 with it; the `NEGATED` count is back to four cbs. `cargo test --lib`
 (196 passed) and `cargo test --test e2e --no-run` are green.
 
-## 109. Compiler design: fusion instead of state, and how perf work is run (2026-11-26, owner direction)
+## 109. Compiler design: fusion instead of state, and how perf work is run 
 
 **No cross-launch persistence (§108).** The launch path guarantees
 nothing survives a launch in L1: every launch reads what its text says
@@ -5240,7 +5240,7 @@ The Quasar variant's 1088-byte page descriptor gap is a Quasar-only
 boundary (§106) — the Blackhole program compiles and runs.
 
 
-## 110. Host read path: the card's mover carries D2H at DRAM rate (2026-11-26, pre-launch measured; post-launch held)
+## 110. Host read path: the card's mover carries D2H at DRAM rate (pre-launch measured; post-launch held)
 
 The write side already lets the card's data movers move bulk bytes into DRAM
 (`host_dma::mover_write_interleaved`, NOTES §27 / `host_dma.rs`). The read side
@@ -5314,7 +5314,7 @@ tiny-first (64 pages before 192). zyx needs no change: `Tensor::to(Dev::C)` /
 the step's packing work calls that on the packed logits instead of the answer
 pages.
 
-**e2e gate (2026-11-26, vendor sim `vendor/libttsim_bh.so`, no card).**
+**e2e gate (vendor sim `vendor/libttsim_bh.so`, no card).**
 `cargo test --test e2e` in a clean worktree at `c507df7e1` **with the two
 `device.rs` hunks this change needs applied** (lane 1's file; reported, not
 committed by this change) is **116 passed, 0 failed, 44 ignored**. The parent
@@ -5327,19 +5327,19 @@ visibility and the `admits_download` entry are in that uncommitted
 hunks in its own commit; until that commit exists the e2e gate on the commit
 is blocked at compile. Report it, do not edit `device.rs` here.
 
-The shared working tree (this commit + sibling commits `023052d2c`,
+The shared working tree (this commit + concurrent commits `023052d2c`,
 `c9040d16b` + uncommitted WIP) runs **117 passed, 1 failed, 44 ignored**. The
-failure is `zz_loop_two_page_expand_runs_on_the_simulator`, a sibling's
+failure is `zz_loop_two_page_expand_runs_on_the_simulator`, a concurrent
 uncommitted test (+121 lines in `tests/e2e.rs`): compile returns
 `188 TT_INTERNAL_BUG`, "an expand arrival on Cb(0) was waited for but its
 done count never ran...". **Proven pre-existing on the parent:** the same
 test file copied onto `0096e3540` (no other change) fails identically
 (`0 passed, 1 failed`, code 188), and the message is in `src/lower.rs` at
 both commits. The test does not exist at `c507df7e1` or `0096e3540`
-(`git grep` empty), so it is the sibling's WIP tripping an older refusal,
+(`git grep` empty), so it is the concurrent WIP tripping an older refusal,
 not this change.
 
-**e2e re-run at the landing commit (2026-11-26).** `491e83366` lands the two
+**e2e re-run at the landing commit.** `491e83366` lands the two
 `device.rs` hunks above (visibility + `admits_download`/`mover_read_interleaved`)
 in the stall-dump lane, and the tree compiles without local edits.
 `TT_METAL_SIMULATOR=/home/x/Dev/rust/skamandros/vendor/libttsim_bh.so
@@ -5347,10 +5347,10 @@ cargo test --test e2e` at that HEAD: **117 passed, 1 failed, 44 ignored** —
 the one failure is the same `zz_loop_two_page_expand_runs_on_the_simulator`
 (`188 TT_INTERNAL_BUG`, absent at HEAD, pre-existing on the parent as above).
 So the D2H read change is e2e-gated: 116/0/44 clean, plus the one known
-sibling red in the shared working tree.
+concurrent red in the shared working tree.
 
-**Post-launch D2H: the executor's own B runs the list (owner ruling
-2026-11-26, host + sim green; card gate ready, not run).** The launch replaces
+**Post-launch D2H: the executor's own B runs the list (
+, host + sim green; card gate ready, not run).** The launch replaces
 the mover image on its tile, and re-booting that image after a launch is the
 swap the board has not survived, so the resident executor B now services the
 download list itself. `firmware/src/corpus.rs::service_downloads` reads
@@ -5373,7 +5373,7 @@ host's `wait_for` on `DONE` is the bounded abort that names an unserviced list.
 
 Gates: skamandros `cargo test --lib` 201 passed/0 failed/3 ignored; zyx 56/0;
 `cargo test --test e2e` on the newest sim (vendor `libttsim_bh`) **117 passed,
-1 failed, 44 ignored**, the one failure the same sibling red above (the firmware
+1 failed, 44 ignored**, the one failure the same concurrent red above (the firmware
 change is exercised by every sim launch through the new idle-loop call). The
 sim serves no host DMA, so the post-launch path itself is a card gate:
 `TT_HARDWARE=1 LD_LIBRARY_PATH=target/release
@@ -5383,14 +5383,14 @@ then 192, then 0.949 MiB), bit-exact against the uploaded pattern and
 re-read through the window, rate printed. Not run: the card is held by the
 Bf8 GEMM agent.
 
-**e2e at `94f5743c3` (2026-11-26, newest sim).** That merge brings the
+**e2e at `94f5743c3` (newest sim).** That merge brings the
 expand lane's WIP onto main and marks the previously-red
 `zz_loop_two_page_expand_runs_on_the_simulator` `#[ignore]`d (the reproducer
 stays). `cargo test --test e2e` at that HEAD: **117 passed, 0 failed,
 45 ignored** — the skamandros e2e gate is green for this change; the
 "1 failed" rows above are the state of their own commits, before the ignore.
 
-## 111. A param page written and read back in one launch is refused at compile (2026-11-26, host-only; no card)
+## 111. A param page written and read back in one launch is refused at compile (host-only; no card)
 
 **Element (card, owner reset, loader lane).**
 `TT_ERROR_FIRMWARE_TIMEOUT: tile (1, 2) did not acknowledge generation 179362
@@ -5452,11 +5452,11 @@ strings and never reach this check. No card use in this session; the board
 state is the owner's.
 
 **e2e gate (owner correction: the lib suite is not a gate).** On `c9040d16b`
-with this change (`023052d2c`) and the tree's uncommitted sibling work:
+with this change (`023052d2c`) and the tree's uncommitted concurrent work:
 `TT_METAL_SIMULATOR=/home/x/Dev/rust/skamandros/vendor/libttsim_bh.so cargo
 test --test e2e` -> **117 passed, 1 failed, 44 ignored, 36.93 s**. The one
 failure is `zz_loop_two_page_expand_runs_on_the_simulator`, and it is not
-this change's: the test is uncommitted sibling work (`git grep` finds it in
+this change's: the test is uncommitted concurrent work (`git grep` finds it in
 neither `HEAD` nor `c507df7e1`), and it fails at compile, before any launch.
 Element (tests/e2e.rs:2544):
 
@@ -5470,7 +5470,7 @@ it, and the next trip's done wait would hang
 ```
 
 Pre-existing proof, not assumed: in a scratch worktree of `c9040d16b` with the
-same uncommitted sibling patch (`src/device.rs`, `src/lower.rs`,
+same uncommitted concurrent patch (`src/device.rs`, `src/lower.rs`,
 `src/optimize.rs`, `src/runtime.rs`, `tests/e2e.rs`), the test fails with the
 identical panic and `left: 188`; restoring only `src/compile.rs`,
 `src/status.rs` and `src/ir_tests.rs` to `c507df7e1` (this change removed) and
@@ -5479,7 +5479,7 @@ the uncommitted expand-arrival/lower work, not the param check, and it is left
 alone. `cargo test --lib` stays green (200 passed) but is reported only as the
 smoke check it is.
 
-## 112. Chip power policy: one owner, busy on open, idle on drop (2026-11-26, metalium-rs adopted; host + sim green, card settle element owed)
+## 112. Chip power policy: one owner, busy on open, idle on drop (metalium-rs adopted; host + sim green, card settle element owed)
 
 **Why.** The board produced a power spike and hard host reboot. metalium-rs had
 already recorded the power rules this driver was missing: one `Device` per chip
@@ -5514,7 +5514,7 @@ Unit's `Src` reads are unreliable (`docs/learnings/silicon-operating-notes.md`,
 
 **Settle element.** No card was granted this session, so the measured transition
 for our board is owed. The policy's reference element is metalium-rs
-`2d657ac` (2026-11-19), `docs/learnings/silicon-operating-notes.md:1841-1843`:
+`2d657ac`, `docs/learnings/silicon-operating-notes.md:1841-1843`:
 AICLK busy settle, 14 polls 5 ms apart, ~72 ms; AICLK idle settle, 7 polls,
 ~36 ms; `set_busy` measured 30-66 ms on p150a. Our `set_power_state` prints the
 before/after AICLK and VCORE and the elapsed milliseconds on every silicon
@@ -5534,13 +5534,13 @@ test: `error[E0624]: method dram_read_interleaved is private` from
 `src/host_dma.rs:259` (the mover D2H path from `c507df7e1` calls
 `Device::dram_read_interleaved`, private in `src/device.rs`). The same command
 on the parent `023052d2c` fails identically (`src/host_dma.rs:259` ->
-`src/device.rs:2406`), so this is a pre-existing sibling defect in the host
+`src/device.rs:2406`), so this is a pre-existing concurrent defect in the host
 read path, not this change. In a scratch copy of `c9040d16b` with only that
-sibling one-line visibility fix (`fn` -> `pub(crate) fn`) applied,
+concurrent one-line visibility fix (`fn` -> `pub(crate) fn`) applied,
 `cargo test --test e2e` is green: **116 passed, 0 failed, 44 ignored, 2.71 s**.
 No e2e test failed in this change's own paths. The library-only gate is no
 longer reported as sufficient: a commit whose e2e has not compiled is not
-gated, and this one waits for the sibling visibility fix to land before its
+gated, and this one waits for the concurrent visibility fix to land before its
 own clean e2e run.
 
 **e2e re-run at HEAD `491e83366` (clean worktree, same newest sim; the
@@ -5548,14 +5548,14 @@ stall-dump lane committed the `device.rs` hunks that blocked compile).**
 `cargo test --test e2e` -> **116 passed, 0 failed, 44 ignored, 2.56 s**. The
 expected extra red is not a test at this HEAD: `zz_loop_two_page_expand_runs_on_the_simulator`
 is absent from `tests/e2e.rs` at `491e83366` (`grep` finds nothing; `HEAD` has
-160 `#[test]` entries, not 161). It exists only as uncommitted sibling work in
+160 `#[test]` entries, not 161). It exists only as uncommitted concurrent work in
 the main working tree (`tests/e2e.rs:16382`). The 117/1/44 element recorded in
-the sibling note `f979f1639` is that uncommitted patch, whose one red is
+the concurrent note `f979f1639` is that uncommitted patch, whose one red is
 `left: 188, right: 0` / `TT_INTERNAL_BUG` at compile; with it absent, the HEAD
 e2e result is exactly 116/0/44 and there is no failing test to name. Nothing
 in this change's paths failed.
 
-## 113. Launch wait: a dense per-tile progress word, an inner stall bound, and a stall dump (2026-11-26, host + firmware-section 1; sim gated, card owed)
+## 113. Launch wait: a dense per-tile progress word, an inner stall bound, and a stall dump (host + firmware-section 1; sim gated, card owed)
 
 **Why.** A wedge was `TT_ERROR_FIRMWARE_TIMEOUT ... within 60s` and nothing else:
 the 60 s bound is the launch's total time, so it cannot also be the no-progress
@@ -5618,15 +5618,15 @@ heartbeat/list, boot waits) prints the same dump and names its static word.
 
 **Gate.** `cargo test --lib`: 201 passed, 0 failed, 3 ignored. e2e on the newest
 sim (`vendor/libttsim_bh.so`): **117 passed, 1 failed, 44 ignored** — the failure
-is a sibling's uncommitted test `zz_loop_two_page_expand_runs_on_the_simulator`
-(`tests/e2e.rs:2544`, `compile: TT_INTERNAL_BUG` 188), raised by the sibling
+is a concurrent uncommitted test `zz_loop_two_page_expand_runs_on_the_simulator`
+(`tests/e2e.rs:2544`, `compile: TT_INTERNAL_BUG` 188), raised by the concurrent
 `src/lower.rs` hunk "an expand arrival ... never ran" at compile time, before any
 program is encoded; my change cannot reach it (`git show HEAD:tests/e2e.rs` has
-neither new test). With the sibling's own tree that pair is 116+2 tests. The
+neither new test). With the concurrent own tree that pair is 116+2 tests. The
 stall dump itself is exercised only when a wait fails, so it is **card-exercised
 later**; the sim cannot provoke it by design (it is gated out).
 
-**No reset on this path (owner ruling 2026-11-26).** Everything above is
+**No reset on this path.** Everything above is
 report-only: `await_word` reads words, samples the progress sum, sets the
 `wedged` latch (which only makes later launches return
 `TT_ERROR_DEVICE_WEDGED`) and returns `Err(TT_ERROR_FIRMWARE_TIMEOUT)`; the
@@ -5641,7 +5641,7 @@ the tree needed to compile; they are authored by that lane and disclosed in the
 commit message.
 
 
-## 114. Repeat launch: the ring advances and the root's body stalls after a host list ran between generations (2026-11-26, card; board wedged at the first reproduction)
+## 114. Repeat launch: the ring advances and the root's body stalls after a host list ran between generations (card; board wedged at the first reproduction)
 
 **The probe.** `bfp8_repeat_launch_ack_192x160` (`zyx2`
 `examples/qwen3.8-27b-tenstorrent/tests/bfp8_wall.rs`), the model's own
@@ -5744,7 +5744,7 @@ stall dump (it prints only the NIU totals today), which separates "the writer's
 write is unanswered" from "the writer waits on a semaphore", plus the two runs
 named under Boundary.
 
-### §114 repair: a disjoint download ID, and reads drained on their own counter (2026-11-26, host + sim green; card runs owed)
+### §114 repair: a disjoint download ID, and reads drained on their own counter (host + sim green; card runs owed)
 
 The candidate above is now narrowed by the code, not asserted. L1 content is
 excluded: attempt 2 ran on the surviving wedge with a **fresh install**, which
@@ -5800,7 +5800,7 @@ board is the owner's reset and the card is with the conv-tap re-test); a wedge
 in either run stops card use and is reported with word, generation and tile,
 no retry.
 
-**Card, the grant after the repair (2026-11-26; board reset, this lane alone,
+**Card, the grant after the repair ( ; board reset, this lane alone,
 release `.so`, one process per run, `flock`, `timeout 70`, no wedge):**
 
 - (a) `the_card_downloads_only_after_the_last_launch` — **green**. Three
@@ -5823,7 +5823,7 @@ release `.so`, one process per run, `flock`, `timeout 70`, no wedge):**
 No timeout, no no-ack, no reset. The repair keeps the post-launch read at
 mover rate (~4.5 GiB/s) on both the dispatcher and the host-started path.
 
-## 115. A wedge outlives its process: marker, refusing open, owner-confirmed clear, one wrapper (2026-11-26, host + sim; card owed)
+## 115. A wedge outlives its process: marker, refusing open, owner-confirmed clear, one wrapper (host + sim; card owed)
 
 **The defect** (zyx2 `NOTES.md` `56b85ee7`): two fan events tonight were wedge
 aftermaths that no lane reported. The process was gone before the owner noticed,
@@ -5907,7 +5907,7 @@ skam card-clear                     # owner-confirmed only, after the board is r
 **Clearing is the owner's.** `skam card-clear` deletes the three files and prints
 each one's element. Nothing in the library, the wrapper or a test calls `clear`,
 and no path resets the card: the refusal touches no device, the marker is a file
-write, and a stall only aborts and reports (owner ruling 2026-11-26). Recovery is
+write, and a stall only aborts and reports. Recovery is
 the owner's.
 
 **Tests.** `card_state::tests`: atomic write and read-back (no temp file left),
@@ -5928,14 +5928,14 @@ covered host-side, and the wrapper's kill path is exercised host-side with
 **Gate.** `cargo test --lib`: **208 passed, 0 failed, 3 ignored**. e2e on the
 newest sim (`vendor/libttsim_bh.so`): **118 passed, 0 failed, 45 ignored,
 2.57 s**. One e2e run in the middle of this work failed
-`tap_publish_pages320_tap0`, a transient sibling regeneration of the
+`tap_publish_pages320_tap0`, a transient concurrent regeneration of the
 `zz_probe` sweep (6 extra tests in that tree); `PROBE_KIND=tap PROBE_PAGES=320
 cargo test --test e2e zz_probe` wedges on the sim **with and without** the §113
 progress bump (A/B, same `tile (1,2) did not acknowledge generation 1`,
-`status 0x57470001`), so it is the sibling's in-flight expand threshold probe —
+`status 0x57470001`), so it is the concurrent in-flight expand threshold probe —
 `zz_probe` is documented "not a gate" — not this change.
 
-### §114 scale fixture: a loop GEMM with the grid and K as constants, and the held boundary experiment (2026-11-26, host + newest sim; card owed)
+### §114 scale fixture: a loop GEMM with the grid and K as constants, and the held boundary experiment (host + newest sim; card owed)
 
 `tests/gemm_loop_scale.rs` builds the same body as
 `programs/qwen_bfp8_gemm_fused.ir` — per-site item loop, K loop with two page
@@ -5993,9 +5993,9 @@ that the ladder is safe (the sim cannot reproduce the download family).
 change disclosed in `980026a7d` is **not in the tree**, so it is not carried
 and is not described as carried here or by this change.
 
-## 116. The conv-tap "simulator wedge" is the sim's launch budget, not a defect; the scan is not the same shape (2026-11-26, host/sim only, no card)
+## 116. The conv-tap "simulator wedge" is the sim's launch budget, not a defect; the scan is not the same shape (host/sim only, no card)
 
-Chased from zyx2's conv-tap diagnosis (`zyx2 NOTES.md` 2026-11-26, "conv tap
+Chased from zyx2's conv-tap diagnosis (`zyx2 NOTES.md`, "conv tap
 re-test"). Two bodies were reported wedging the simulator at
 `TT_ERROR_FIRMWARE_TIMEOUT ... 0x4070c, tile (1,2)`: `conv_tap_program`
 (320 pages, one reader fill published into 32 destination rows) and
@@ -6066,7 +6066,7 @@ it needs its own reproduction and is not this class.
   as a budget that bounds which shapes the sim can gate, which is why the
   production shape is a card gate.
 
-### §114 ladder result: the flip is K trips per site, not tiles or total bytes (2026-11-26, card; wedged at the first mixed point)
+### §114 ladder result: the flip is K trips per site, not tiles or total bytes (card; wedged at the first mixed point)
 
 One process, release `.so`, `scripts/card_run.sh --timeout 70`, the loop body
 of `tests/gemm_loop_scale.rs`. Rungs in ladder order (three launches per size, a
@@ -6120,7 +6120,7 @@ download leaves the ring/slot word aliased or overwritten, not merely an NIU
 counter short. Card use stopped at this wedge; the board is the owner's, no
 clear, no retry.
 
-### §114 K bisect: 24 trips green, 32 trips panic (not a no-ack), and the staging overlaps the interface (2026-11-26, card)
+### §114 K bisect: 24 trips green, 32 trips panic (not a no-ack), and the staging overlaps the interface (card)
 
 One process, release `.so`, `scripts/card_run.sh --timeout 70`, the loop body
 at `1x1` ascending, a 768 KiB download between generations:
@@ -6159,7 +6159,7 @@ descriptor at that rung: ring base 0x40000 depth 24 stride 1808, program base
 `/tmp/opencode/card.session` remains (pid 7239) and the wrapper's runner with
 it, so the card refuses to open. Card use stopped; no clear, no reset, no retry.
 
-## 117. Both "0x4070c / 0x4780c" stall words are ring-slot done words; the non-dispatchable path stages kernel data over the ring (2026-11-26, host-only; no card, nothing implemented)
+## 117. Both "0x4070c / 0x4780c" stall words are ring-slot done words; the non-dispatchable path stages kernel data over the ring (host-only; no card, nothing implemented)
 
 Read from the image constants and the two layout functions, prompted by the Bf8
 ladder's `0x4780c` (zyx2 `5b906e8f`) and the conv tap's `0x4070c`.
@@ -6240,7 +6240,7 @@ lowered against, and whether the non-dispatchable path may keep its own
 placement (or must reserve the ring) is a layout decision, not an encoder
 detail. R2 is an assert. Both wait on the owner.
 
-## 116. A returned error is not a wedge: the session cannot block the next run (2026-11-27, host-only; sim gates green)
+## 116. A returned error is not a wedge: the session cannot block the next run (host-only; sim gates green)
 
 **The defect, with its element.** Twice tonight a test returned `Err(...)` after
 opening the device and left `card.session` behind (pids **9007** and **9879**)
@@ -6307,7 +6307,7 @@ exit 2; marker ⇒ exit 2; `skam card-clear` ⇒ both files gone and the next ru
 `TT_METAL_SIMULATOR=vendor/libttsim_bh.so`, the two card-path tests also pass).
 e2e on the newest sim: **122 passed, 0 failed, 45 ignored, 38.21 s**.
 
-### §110 fix: the chunked D2H read repeated its first 1 MiB (2026-11-27, host + sim green; card gate added)
+### §110 fix: the chunked D2H read repeated its first 1 MiB (host + sim green; card gate added)
 
 Element (`f9e52669`): a head answer dump was self-identical as `page mod 256`
 (page 256 == page 0, 300 == 44, 1000 == 232, max delta 0.000000); 256 x 4096 B
@@ -6349,10 +6349,10 @@ tiles 0-255 = 8192 of 248,320 rows stand only for that range until the dump is
 retaken. Measurements at or below 0.949 MiB (1 page, 192 pages, 0.949 MiB) are
 single-chunk and unaffected, so the read-rate rows above stand.
 
-## 118. The relaunch-tax port and its first measurement: the norm gate wedges before the number (2026-11-27, host analysis + card; board wedged, no port applied)
+## 118. The relaunch-tax port and its first measurement: the norm gate wedges before the number (host analysis + card; board wedged, no port applied)
 
 **Port decision, per hunk of `d25e68ea3`.** Every code hunk depends on the
-cross-launch residency tag machinery that `0096e3540` (§108, owner ruling "no
+cross-launch residency tag machinery that `0096e3540` (§108, "no
 cross-launch L1 persistence") deleted:
 
 - `Device::{handle_gen, tag_last, last_launch}` fields and
@@ -6411,7 +6411,7 @@ element was taken on a pre-§108 artifact. The norm gate cannot be the before
 measurement until this wedge is understood: it is the same ring-slot class,
 not a tax.
 
-## 119. The norm-gate relaunch wedge: the awaited generation was never published; 239 != 264 (2026-11-27, host-only; no card)
+## 119. The norm-gate relaunch wedge: the awaited generation was never published; 239 != 264 (host-only; no card)
 
 **The marker's two numbers do not agree with "done word already at the awaited
 generation".** `await_word`'s marker records `generation` = the generation it
@@ -6477,7 +6477,7 @@ a firmware change that needs the sim gate first.
 
 No card used. The board was reset by the owner; nothing was opened.
 
-### §119 phase word + immediate refusal: B is inside its own program at the stall (2026-11-27, card; board wedged, no retry)
+### §119 phase word + immediate refusal: B is inside its own program at the stall (card; board wedged, no retry)
 
 **Earlier run's text, quoted (not a re-run).** The first `gates_normscale_bf16_budget`
 attempt that produced `exit=101` captured this and nothing else as the failure:
@@ -6550,7 +6550,7 @@ Board wedged; marker + session remain; card use stopped, no reset, no clear.
 (`target/release/skam card-status` itself aborted with a core dump when read
 after the wedge; the files above are the state.)
 
-## 117. One card run yields the whole diagnosis, enforced by the wrapper (2026-11-27, host-only; sim gates green)
+## 117. One card run yields the whole diagnosis, enforced by the wrapper (host-only; sim gates green)
 
 **The order** (zyx2 `AGENTS.md` `ba19baaa`): a run must capture its complete
 output — the failing assertion's text with its left/right values, the panic line
@@ -6600,7 +6600,7 @@ the oldest gone); `card_status_lists_the_run_logs` (newest first, by path).
 2.68 s**. `cargo test --test card_run_wrapper`: **4 passed**. Host-side only; no
 card run.
 
-## 118. Simulator first is protocol, not a wrapper feature (2026-11-27, owner ruling; no code)
+## 118. Simulator first is protocol, not a wrapper feature (; no code)
 
 **`zyx2 AGENTS.md` `4a9a8c32`:** simulator first, always — set the sim env var and
 run it, then run with `TT_HARDWARE`; the card is attempted only after a sim pass
@@ -6614,7 +6614,7 @@ full per-run log, failure extract, killed-run marker and tail, log prune — and
 carries one comment saying sim-first is protocol, so nobody re-adds a sim mode to
 it.
 
-## 120. The host-DMA staging region is the module's own plan, not the arena floor (2026-11-27, code + sim; card wedged again, class open)
+## 120. The host-DMA staging region is the module's own plan, not the arena floor (code + sim; card wedged again, class open)
 
 **The defect (from §119's reader stall).** A post-launch D2H staged its chunk at
 `l1::DATA.base` (`host_dma.rs`'s `STAGING_AT`). That byte is the *arena floor*,
@@ -6702,7 +6702,7 @@ two 20-launch gates, and the read-rate gates (192 pages, the >1 MiB three-chunk
 test). So the chunking's throughput cost is **not yet measured**, and the
 "clear RESIDENT_HI/LO after a download" fallback was never reached.
 
-## The fan-out is three multicasts a worker rectangle, and each worker patches its own tile word (2026-11-27, this lane)
+## The fan-out is three multicasts a worker rectangle, and each worker patches its own tile word (this lane)
 
 **What changed.** `firmware/src/dispatch.rs::fan_out` no longer issues three
 unicast NoC writes **a worker** (args blocks, ring tag, generation). It sends
@@ -6763,7 +6763,7 @@ never `cargo test`, so compilation cannot eat the run's budget. The per-site
 curve and the re-derived `floor(sites)` are therefore **not yet measured by this
 lane**; zyx2's floor table stays provisional exactly as it was.
 
-**Card curve (2026-11-27, 07:41, card 0, AICLK 1350 MHz, one process through
+**Card curve (07:41, card 0, AICLK 1350 MHz, one process through
 `scripts/card_run.sh --timeout 70` running the built binary directly, 1 warm +
 20 hot launches a grid, one page in and one page out a site).**
 
@@ -6792,9 +6792,9 @@ attempt's wrapper-kill marker (no device was opened; log ended at `running 1
 test`) was cleared with `skam card-clear` under the owner's order to measure;
 **no board reset was performed**, because no run had reached the device.
 
-## `Bf4` enters the IR: 512 bytes a page, forced exponent 129, descriptor bit 5, `Src` only (2026-11-27, this lane)
+## `Bf4` enters the IR: 512 bytes a page, forced exponent 129, descriptor bit 5, `Src` only (this lane)
 
-Owner ruling (`zyx2 7f0c38d0`) and the recorded contract
+(`zyx2 7f0c38d0`) and the recorded contract
 (`examples/qwen3.8-27b-tenstorrent/tests/bf4_repack_analysis.md` §6.6). This is
 the IR half only: no repack, no example body, no card element yet.
 
@@ -6830,7 +6830,7 @@ gate, and `programs/bf4_gemm.ir` compiling with a `Src` unpack of `Bf4`, no
 `Dst` unpack, and an `MVMUL` reading it). e2e on
 `vendor/libttsim_bh.so` **122 passed / 0 failed / 46 ignored**. No card run.
 
-## Session 2026-12-01: a mover's scratch pool held the mover's own loop counters; and the loop-carried release
+## Session: a mover's scratch pool held the mover's own loop counters; and the loop-carried release
 
 Two changes in the compiler, both found by making the chunked delta scan
 (`zyx2`'s `gdn_chunk::scan_all_tiles`) one launch with the state in L1.
@@ -6868,7 +6868,7 @@ Boundary: the shipped body carries the state in **1-page** cbs, one a K tile,
 which take the pass's *existing* per-access path and its `pages == 1`
 loop-carried-spill rule; this change is therefore not exercised by the final
 launch and its necessity was measured only on the block form. It is kept
-because it is the recorded repair for that form and because the owner ordered
+because it is the recorded repair for that form and because the
 the pair.
 
 **`SKAM_CB_DUMP` now names the cb.** `decl {id}` prints `k.names.get(&id)` when
@@ -6881,7 +6881,7 @@ ends in 1.15 s with 17 passed / 109 failed, every failure being
 that does not exist in this workspace, before any device work. `cargo test
 --lib` is green: 232 passed, 0 failed, 3 ignored (including the new test).
 
-## 2026-12-01: correction — the `sync_cbs` in-trip release does not separate working from stalling
+## correction — the `sync_cbs` in-trip release does not separate working from stalling
 
 The entry above claims the loop-carried release is "load-bearing" for the zyx2
 chunked-scan body. That claim came from comparing a card run that passed against
@@ -6899,7 +6899,7 @@ The cache itself is now a named hazard for any card verdict: a "cache hit" line
 in a card log means the module under test was compiled by some other library
 state, and a card gate must run with `SKAM_NO_CACHE=1`.
 
-## 2026-12-01: `module.hash` is not determined by the module's content
+## `module.hash` is not determined by the module's content
 
 Found while comparing the module a card run executed against a fresh compile of
 the same sources: both artifacts are 112 496 bytes and `cmp -l` reports **8**
@@ -6930,7 +6930,7 @@ No behaviour is claimed from it: the card stall this came from is the launch's,
 not the program's (`zyx2` NOTES: the two artifacts are byte-identical apart from
 that field, and the same program completed once and stalled twice).
 
-## 2026-12-01: correction — `module.hash` is stable across a rebuild; the 432d artifact is not reproducible
+## correction — `module.hash` is stable across a rebuild; the 432d artifact is not reproducible
 
 Superseding the entry above ("`module.hash` is not determined by the module's
 content"), in the same turn the contradicting element arrived:
@@ -6957,7 +6957,7 @@ but they are conditional now, not established. `SKAM_LOG_MODULE_INPUTS` stays:
 it is one env-gated `eprintln!`, off by default, and it is what turned this from
 guesswork into a printed field list.
 
-## 2026-12-01: the wedge marker now names the role waits, so a stall can be classified
+## the wedge marker now names the role waits, so a stall can be classified
 
 The zyx2 chunked-scan stall could not be classified from its marker: `status
 0x57470001` is `RUNNING`, which the firmware also writes when a tile goes idle
@@ -6987,7 +6987,7 @@ needs a card stall, and a stall is never produced on purpose. The reads are
 guarded like every other word in the dump (`stall_word` answers `?` on a failed
 read and the marker write still happens first).
 
-## 2026-12-01: a stall now names its launch, and every tile's generation against it
+## a stall now names its launch, and every tile's generation against it
 
 The zyx2 block run stalled with a marker that named the tile, the generation and
 the role waits, and none of them identifies the kernel: the generation is a
@@ -7021,7 +7021,7 @@ it needs a stall, and a stall is never produced on purpose; the reads are the
 same guarded `read32` path the dump already uses, and the marker is still
 written before the dump.
 
-## 2026-12-01: THE PHASE-8 WEDGE IS CLOSED — a launch generation above the firmware's setup bit collapses the setup run and the role run into one
+## THE PHASE-8 WEDGE IS CLOSED — a launch generation above the firmware's setup bit collapses the setup run and the role run into one
 
 `firmware/src/dispatch.rs:109-112` states the invariant in words:
 
@@ -7077,7 +7077,7 @@ that the *generation* can now be excluded at a glance — a marker with
 `generation >= 0x8000_0000` was this defect by construction, and no marker can
 carry one any more.
 
-## Session 2026-12-02: the e2e harness finds its library again, and the 320-trip body writes every page
+## Session: the e2e harness finds its library again, and the 320-trip body writes every page
 
 `tests/e2e.rs::library_path` derived the profile from `current_exe`'s parent's
 parent, which assumed the plain `target/<profile>/deps/<test>` layout. This
@@ -7098,7 +7098,7 @@ count. The model's unwritten pages are therefore not a lost trip — see zyx2's
 NOTES entry of the same date: the chunk's page grid carries two layout
 conventions at once.
 
-## Session 2026-12-02 (cont.): a `1,32` copy dropped the cb-side dynamic row
+## Session (cont.): a `1,32` copy dropped the cb-side dynamic row
 
 `lower::copy_to`'s scalar row branch called
 `narrow_pair(..., value, None, ...)`: the **cb side** of a row unit was always
@@ -7128,9 +7128,9 @@ L1 page and written out whole) is still refused: reading the cb outside the loop
 that filled it is `TT_TODO_CB_READ_OUTSIDE_LOOP`, so a loud compile-time
 refusal, not a silent path. The cache append needs only the outbound scatter.
 
-## Session 2026-12-02 (cont.): a cached unpack config skipped the override commit; the l2 band drift is not that
+## Session (cont.): a cached unpack config skipped the override commit; the l2 band drift is not that
 
-**Every test in this tree is DEBUG** (owner order, written into
+**Every test in this tree is DEBUG** (, written into
 `../zyx2/AGENTS.md`): `cargo test`, `cargo test --lib`, `cargo test --test e2e`
 — `--release` on a test is forbidden, including in doc-comment commands. The
 live commands in this repo (`tests/e2e.rs`, `tests/{install_cost,neg_row_probe,
@@ -7191,7 +7191,7 @@ body also writes the answer into. `blocks::l2_norm`'s head body still has that
 shape (the ones page and the sum share `%bacc`); every other fold in the
 example was moved to `%bzone`. It is the next thing to test, not yet fixed.
 
-## Session 2026-12-03: a run-time-bounded loop head did not forget the encoder's config state — the l2 defect
+## Session: a run-time-bounded loop head did not forget the encoder's config state — the l2 defect
 
 **The defect.** `encode_unpack` forgets its runtime config cache (`state.cfg`,
 `override_set`, `base`) at a loop head because the listing position before a
@@ -7253,13 +7253,13 @@ tolerance.
 two caches while `encode_unpack`'s does; the same zero-trip argument applies.
 Not touched here (one fix per question) and not observed failing.
 
-## Session 2026-12-03 (2): the loop-head forget is the unpacker's only; the packer's re-emission at a run-time-bounded head wedged the card, and the cache identity could be the simulator's
+## Session (2): the loop-head forget is the unpacker's only; the packer's re-emission at a run-time-bounded head wedged the card, and the cache identity could be the simulator's
 
 ### The delta value gate's wedge, and what the program difference was
 
 `zyx2/examples/qwen3.8-27b-tenstorrent/tests/qwen_delta.rs::delta_model_shape_value_vs_zyx_cpu`
 wedged the card at the 70 s wrapper cap (exit 124, marker `tile unknown`; the
-verbatim report is in `zyx2/NOTES.md`, 2026-12-03). The program was the delta
+verbatim report is in `zyx2/NOTES.md`). The program was the delta
 step (`delta::delta(48,16,128)`, band `12,10`).
 
 The A/B, device-free (all on the simulator unless noted):
@@ -7268,7 +7268,7 @@ The A/B, device-free (all on the simulator unless noted):
 |---|---|---|---|
 | this session's fix (unpack **and** pack forget at `LoopReg` heads) | fresh | **green**, 4.1 s, exact (`y 1.786438e11` of `6.548416e14`, state `2.0303053e8` of `7.263419e11`) | **wedge**, exit 124 |
 | the same fix, cached module (`SKAM_IR` off) | cache hit | **hung** at 13:44 (the entry was written by the same `.so`) | — |
-| pre-session encoder (forget inside the `Loop` arm only) | fresh | green, 4.15–60.4 s | green 2026-11-27 |
+| pre-session encoder (forget inside the `Loop` arm only) | fresh | green, 4.15–60.4 s | green |
 | **unpack hoist only, pack arm restored** (this commit) | fresh + cached | **green**, 4.43 s | **green**, 2.34 s; cached hits 1.00 / 0.87 s |
 
 The only difference between the wedging program and the green one is the 44-word
@@ -7331,7 +7331,7 @@ reset the board and `skam card-clear` run:
 values exact); `qwen_delta` wall **red with its number** (hot median 258.32 us,
 3-launch average 492.26 us, first sample 945.52 us, bound 106.6808 us).
 
-## 2026-12-03: the fixtures for the deleted Qwen bodies are gone; the e2e suite is green
+## the fixtures for the deleted Qwen bodies are gone; the e2e suite is green
 
 Owner: "You can delete any useless tests and useless code. We need only the
 kernels that run prefill and decode step on the card."
@@ -7357,7 +7357,7 @@ lands under `target/debug/build/skamandros/<hash>/out/`, so it runs
 `cargo build --profile <hash>` and dies with `error: profile 915e8abf0c279eac is
 not defined`. Reported, not repaired here.
 
-## 2026-12-04: a card run must not load a stale library — `card_run.sh` refuses one and records the build id
+## a card run must not load a stale library — `card_run.sh` refuses one and records the build id
 
 ### The element that made this a defect
 

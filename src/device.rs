@@ -437,7 +437,7 @@ pub fn budget() -> u64 {
 ///
 /// The two cases used to share one message that called both "a budget, not a
 /// wall clock", and that misnaming is what made a launch-path wedge look like a
-/// body that outran a budget (`zyx2` NOTES, the 2026-12-01 chunk suite: the
+/// body that outran a budget (`zyx2` NOTES, the chunk suite: the
 /// awaited word static at 0, the tile in `RUNNING`, and the body bit-exact in
 /// its own process). A core still in [`status::RUNNING`] with the awaited word
 /// at 0 was never *given* this generation — no budget would have finished it.
@@ -1243,7 +1243,7 @@ pub(crate) struct Ring {
 /// same — `generation | bit == generation` — so the role thread never sees a new
 /// value after the setup run, its role body does not run, and the tile stalls
 /// with the unpack thread "done" and the reader blocked on a page nothing
-/// consumes. Measured on the card (2026-12-01): four wedges, every one with a
+/// consumes. Measured on the card: four wedges, every one with a
 /// generation above the bit (`0xFFE403B8`, `0xFE63E2E4` in the markers), every
 /// passing run with one below it.
 fn next_generation_from(seq: u32) -> u32 {
@@ -6236,7 +6236,7 @@ mod tests {
     /// A core that never saw the generation is not a slow body. Both used to
     /// reach one message that called them "a budget, not a wall clock", and the
     /// chunk suite's launch-path wedge was read for hours as a body that
-    /// outran the budget (`zyx2` NOTES, 2026-12-01).
+    /// outran the budget (`zyx2` NOTES).
     #[test]
     fn an_expired_wait_that_never_started_the_body_is_not_a_budget() {
         assert_eq!(classify_expiry(0, status::RUNNING), Expiry::NeverStarted);

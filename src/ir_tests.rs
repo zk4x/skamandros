@@ -512,7 +512,7 @@ endloop
 
 /// A page read and then written **with the value it was read as** is legal:
 /// the cb circular-buffer operation chain (reader copy → cb → compute → cb → packer store → cb →
-/// writer copy) makes the write wait for the read (owner ruling 2026-12-01).
+/// writer copy) makes the write wait for the read.
 #[test]
 fn a_page_read_then_written_from_that_read_is_allowed() {
     const PROGRAM: &str = "\
@@ -2780,7 +2780,7 @@ copy 32,32 %po [0] = %bo [0]
 /// An index whose bound is not exact is **not** refused, even when the loose
 /// bound crosses the declaration: two tile coordinates summed are individually
 /// known but their sum's end is not the sum's end (one site's `%x` is not the
-/// other's). The check skips what it cannot decide (owner ruling 2026-12-01,
+/// other's). The check skips what it cannot decide (
 /// `NOTES.md` A4) instead of refusing a program that never leaves its tensor.
 #[test]
 fn an_inexact_page_index_over_its_pages_is_skipped_not_refused() {

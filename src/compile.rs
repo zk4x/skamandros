@@ -704,8 +704,8 @@ fn mentions(k: &Kernel, value: OpId, loop_op: OpId) -> bool {
     }
 }
 
-/// Refuse the page orderings a single launch cannot make safe (owner ruling
-/// 2026-12-01).
+/// Refuse the page orderings a single launch cannot make safe (
+///).
 ///
 /// A parameter page may be:
 /// - **read only** — an input;

@@ -4,7 +4,7 @@
 //! A program-text fuzzer: no text a user can write may reach the board
 //! unchecked.
 //!
-//! The order this file serves (owner, 2026-12-01): **no program written in the
+//! The order this file serves (owner): **no program written in the
 //! skamandros text language can wedge the board**, so every generated case must
 //! end in exactly one of two ways — **refused at compile time** (a `ttCompile`
 //! error, which is a correct answer for an unsupported shape) or **run to

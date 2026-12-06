@@ -6,7 +6,7 @@
 //! host reference. It is a fixed corpus, not a fuzzer: the pure-carried-page
 //! shapes, the adjacent store/load pair, the direct post-loop writer read and
 //! the two independent runtime bounds. Every case must be refused with a named
-//! status or produce the host value (owner order 2026-12-06: a wedge is a
+//! status or produce the host value (a wedge is a
 //! miscompilation).
 //!
 //! Every program here is written in the text language and fed through the C ABI

@@ -4,8 +4,8 @@
 #
 # The one way to run on the card.
 #
-# Simulator first is a protocol rule, not a wrapper feature (owner order
-# 2026-11-27, zyx2 AGENTS.md `4a9a8c32`): run the same binary with
+# Simulator first is a protocol rule, not a wrapper feature (
+#, zyx2 AGENTS.md `4a9a8c32`): run the same binary with
 # TT_METAL_SIMULATOR set and TT_HARDWARE unset, read the output, then run it here.
 # The card is attempted only after a sim pass or a named sim gap; there is no sim
 # mode, no recording and no sim refusal in this script.
@@ -154,7 +154,7 @@ reap_one "$RUNNER"
 # ── the library the run will load has to be the tree's ──────────────────────
 # A stale `libskamandros.so` does not announce itself: it answers with the
 # behaviour of the commit it was built from, so a session diagnoses a defect the
-# tree already contains the fix for. That happened (`zyx2` NOTES 2026-12-03
+# tree already contains the fix for. That happened (`zyx2` NOTES
 # (16)): six card runs, a read-back written against a phantom race, and a
 # `TT_HOST_DMA=0` control that "fixed" it — the rebuild was the fix, and the
 # sources had never changed. The library's build id is recorded on every run

@@ -7,7 +7,7 @@
 //! In-process diagnostics die with the process, and a lane that kills its own
 //! run (or is killed) leaves a wedged board and no trace: the next lane then
 //! launches into a dead device and reads its own timeout as a body defect. Two
-//! fan events on 2026-11-26 were exactly that (zyx2 `NOTES.md` `56b85ee7`).
+//! fan events were exactly that (zyx2 `NOTES.md` `56b85ee7`).
 //!
 //! So the driver keeps three files in one directory, beside the card lock every
 //! run already takes:

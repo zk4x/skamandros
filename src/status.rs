@@ -77,7 +77,7 @@ pub enum ttStatus {
     TT_ERROR_VALUE_UNNAMED = 26,
     /// A bf16 constant is not exact; bf16 is written as f32 and cast.
     ///
-    /// **Reserved, no longer produced (2026-11-14):** `Op::Const { Bf16 }` is
+    /// **Reserved, no longer produced:** `Op::Const { Bf16 }` is
     /// legal now. The literal is truncated into the sixteen bits the element is
     /// (zyx's `bf16::from_f32`, `(x.to_bits() >> 16) as u16`), the way the
     /// SFPU's own `BF16` store truncates, and a `const f32` followed by
@@ -352,7 +352,7 @@ pub enum ttStatus {
     /// `tt_llk_*/common/inc/cunpack_common.h` and `cpack_common.h`), so the
     /// conversion was refused here until the `SrcA` route landed.
     ///
-    /// **Reserved, no longer produced (2026-11-14):** `lower`'s load path now
+    /// **Reserved, no longer produced:** `lower`'s load path now
     /// takes a bf16 page into a 32-bit `Dst` through `SrcA` and `MOVA2D` (the
     /// move tt-lang's `copy_tile` makes for `typecast bf16 -> f32`), which is
     /// an exact widening. The code stays only because ABI v1's error table
@@ -443,7 +443,7 @@ pub enum ttStatus {
     TT_ERROR_REGISTERS_EXHAUSTED = 179,
     /// A 32-bit `Dst` is packed into a `bf16` page.
     ///
-    /// **Retired, no longer produced (2026-11-14):** the packer's early
+    /// **Retired, no longer produced:** the packer's early
     /// conversion is written now (`pack_fmt_conv_mode=0x105`, tt-metal's
     /// `is_packer_to_L1_early_conversion_supported`: `Float32 -> Float16_b`), so
     /// the program compiles and the silicon path exists. `ttsim` still refuses
@@ -555,7 +555,7 @@ pub enum ttStatus {
     /// mover's copy and the reader mover's copy are separate roles: the write
     /// can still be in flight when the read issues, and on the card this
     /// wedges the tile (`TT_ERROR_FIRMWARE_TIMEOUT`, loader lane, conv-tap
-    /// deinterleave, 2026-11-26). Split the write and the read into two
+    /// deinterleave). Split the write and the read into two
     /// launches; the compiler does not insert a fence on the program's behalf.
     TT_ERROR_PARAM_WRITE_READ = 204,
 }

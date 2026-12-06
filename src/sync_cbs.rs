@@ -483,7 +483,7 @@ impl Kernel {
     /// `src/kernels/blocks.rs`'s `dense_band_residual_program` states it —
     /// "an unpack-read then pack-write of one slot is the CB circular-buffer operation this
     /// compiler deadlocks on" — and it is what the conv de-interleave's
-    /// transpose body hit on the card (2026-11-27: `TT_ERROR_FIRMWARE_TIMEOUT`,
+    /// transpose body hit on the card (`TT_ERROR_FIRMWARE_TIMEOUT`,
     /// tile (1,2), generation 2580, ack `0x4070c` static at the previous
     /// generation, `status 0xb97e0000` and panic `0x3d010000` **not** in
     /// `mailbox::status` / `mailbox::panic_code`, i.e. the tile never ran the
@@ -3082,7 +3082,7 @@ endloop
     /// filled by the reader (`copy`), read by the unpacker (`load`), **written
     /// back by the pack** (`store`) and read out by the reader (`copy`). Two
     /// producer roles on one page is not describable by the one-reserve/one-push
-    /// circular-buffer operation and is the recorded deadlock; it wedged the card on 2026-11-27
+    /// circular-buffer operation and is the recorded deadlock; it wedged the card
     /// (tile (1,2), generation 2580, ack static at the previous generation,
     /// status/panic words undefined). The repair is the pack's own page, and
     /// the refusal is what makes the next body of this shape a compile error
@@ -3507,7 +3507,7 @@ endloop
     /// (`qwen35-tt::conv_transpose_program`, scaled to four pages): a page
     /// filled by the mover, read by the unpacker, **written back by the pack**
     /// in the same loop trip and read out by the mover. This is the body that
-    /// wedged the card on 2026-11-27; it is a program-text fixture here so the
+    /// wedged the card; it is a program-text fixture here so the
     /// refusal is proved without a device.
     #[test]
     fn the_conv_transpose_body_is_refused() {

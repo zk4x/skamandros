@@ -8213,7 +8213,7 @@ pub(crate) fn check_param_pages(k: &Kernel) -> Result<(), ttStatus> {
     /// `start` and `per` are each exact but their *sum* is not, because the
     /// site with the larger `per` has the smaller `start` (`NOTES.md` A4). An
     /// inexact over-reach is counted with the unbounded indices — the check
-    /// skips what it cannot decide, per the owner's 2026-12-01 ruling.
+    /// skips what it cannot decide
     #[derive(Clone, Copy)]
     struct Iv {
         lo: i64,
