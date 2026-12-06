@@ -118,11 +118,20 @@ extern "C" fn release_at_exit() {
 }
 
 fn library_path() -> PathBuf {
+    // The test binary can be emitted under `target/<profile>/build/<hash>/out`,
+    // so the profile directory is the ancestor that holds `deps`, not
+    // `current_exe().parent().parent()` (which lands on the build-script hash).
     let exe = std::env::current_exe().expect("the test binary's path");
-    let dir = exe.parent().expect("the test binary's directory");
-    dir.parent()
-        .expect("the profile directory")
-        .join(format!("{}skamandros.so", std::env::consts::DLL_PREFIX))
+    let profile = exe
+        .ancestors()
+        .find(|d| d.join("deps").is_dir())
+        .unwrap_or_else(|| {
+            panic!(
+                "no profile directory (a `target/<profile>` with `deps`) above {}",
+                exe.display()
+            )
+        });
+    profile.join(format!("{}skamandros.so", std::env::consts::DLL_PREFIX))
 }
 
 fn library() -> &'static Library {
@@ -424,6 +433,9 @@ fn sim_gap(name: &str) -> Option<&'static str> {
     }
     if name.contains("silu_gate_bf16") || name.contains("ssm_norm_silu_bf16") {
         return Some("bf16 L1 pack is a simulator gap");
+    }
+    if name.contains("gdn_fused") {
+        return Some("pacr pack_fmt_conv_mode=0x105: the bf16 y pack is a simulator gap");
     }
     if name.contains("embed_gather") {
         return Some("Bf8 Src unpack is a simulator gap");
