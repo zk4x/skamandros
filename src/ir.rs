@@ -1408,12 +1408,16 @@ impl Kernel {
                 Op::Load { buffer, .. } => at = buffer,
                 Op::Store { buffer, .. } => at = buffer,
                 Op::Binary { op, a, b } => {
-                    // `max`/`min` writes back into an accumulator operand; a
-                    // comparison's value is a bool. There is no implicit cast,
-                    // so the other operand has the same dtype.
-                    if let Some(acc) = self.acc_operand(a, b) {
-                        at = acc;
-                        continue;
+                    // Only `max`/`min` writes back into an accumulator operand;
+                    // every other binary reads the accumulator as an ordinary
+                    // operand and keeps its own layout. A comparison's value is
+                    // a bool. There is no implicit cast, so the other operand has
+                    // the same dtype.
+                    if matches!(op, BOp::Max | BOp::Min) {
+                        if let Some(acc) = self.acc_operand(a, b) {
+                            at = acc;
+                            continue;
+                        }
                     }
                     if op.returns_bool() {
                         return DType::Bool;
@@ -1478,9 +1482,14 @@ impl Kernel {
                 | Op::Max { acc, .. } => at = acc,
                 Op::Select { if_true, .. } => at = if_true,
                 Op::Binary { op, a, b } => {
-                    if let Some(acc) = self.acc_operand(a, b) {
-                        at = acc;
-                        continue;
+                    // Only `max`/`min` writes back into an accumulator operand;
+                    // its result is that accumulator's layout. Any other binary
+                    // over an accumulator follows the element-wise shape union.
+                    if matches!(op, BOp::Max | BOp::Min) {
+                        if let Some(acc) = self.acc_operand(a, b) {
+                            at = acc;
+                            continue;
+                        }
                     }
                     let _ = op;
                     let sa = self.shape_of(a, memo);
