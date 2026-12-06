@@ -430,11 +430,11 @@ grid 1,1
 %step = const i32 1
 %i = loop %two
 %o = mul %i %step
-copy 32,32 %bi [0] = %in [%o]
-load 32,32 %x = %bi [0]
+copy 32,32 %bi [%o] = %in [%o]
+load 32,32 %x = %bi [%o]
 %y = neg %x
-store 32,32 %bo [0] = %y
-copy 32,32 %out [%o] = %bo [0]
+store 32,32 %bo [%o] = %y
+copy 32,32 %out [%o] = %bo [%o]
 endloop
 ";
 
@@ -455,11 +455,11 @@ grid 1,1
 %o = mul %i %step
 %j = loop %one
 %k = loop %one
-copy 32,32 %bi [0] = %in [%o]
-load 32,32 %x = %bi [0]
+copy 32,32 %bi [%o] = %in [%o]
+load 32,32 %x = %bi [%o]
 %y = neg %x
-store 32,32 %bo [0] = %y
-copy 32,32 %out [%o] = %bo [0]
+store 32,32 %bo [%o] = %y
+copy 32,32 %out [%o] = %bo [%o]
 endloop
 endloop
 endloop
@@ -1618,11 +1618,11 @@ grid 1,1
 %k = loop %one
 %l = loop %one
 %m = loop %one
-copy 32,32 %bi [0] = %in [%o]
-load 32,32 %x = %bi [0]
+copy 32,32 %bi [%o] = %in [%o]
+load 32,32 %x = %bi [%o]
 %y = neg %x
-store 32,32 %bo [0] = %y
-copy 32,32 %out [%o] = %bo [0]
+store 32,32 %bo [%o] = %y
+copy 32,32 %out [%o] = %bo [%o]
 endloop
 endloop
 endloop
@@ -2260,11 +2260,11 @@ grid 1,1
 %step = const i32 1
 %i = loop %n
 %o = mul %i %step
-copy 32,32 %bi [0] = %in [%o]
-load 32,32 %x = %bi [0]
+copy 32,32 %bi [%o] = %in [%o]
+load 32,32 %x = %bi [%o]
 %y = neg %x
-store 32,32 %bo [0] = %y
-copy 32,32 %out [%o] = %bo [0]
+store 32,32 %bo [%o] = %y
+copy 32,32 %out [%o] = %bo [%o]
 endloop
 ";
 
