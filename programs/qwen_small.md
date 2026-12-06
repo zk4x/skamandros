@@ -300,3 +300,37 @@ Still red (all non-bf8, all pre-existing): `qwen_q4_gemm4_fused` (p3 1.159e1 of
 `qwen_prefill_gdn_gate` (p4 2.289e-2 of 1.368e-1), plus the two bound-only rows
 above (`qwen_cast_to_bf16` p1 9.184e-40, `qwen_ssm_norm_silu_bf16` p4 2.500e-1).
 Still refused: `qwen_bfp8_prefill_mcast` (`TT_INTERNAL_BUG`, expand arrival).
+
+## The q4 GEMM fixtures asked for the other field launch's answer (`gen_qwen_fixtures`)
+
+A `Q4_0` weight projection is **two** launches of the same builder,
+`gemm4_fused(k_blocks, tiles, field_base)` with `field_base` 0 and 4, writing
+one answer buffer at page `g*8 + field` (`model.rs`'s `project_dev` doc, and the
+builder's own `field_base + legs <= BLOCKS_PER_PAGE` check with `legs = 4`).
+Each fixture ran **one** launch and checked **all eight** pages of the group, so
+tiles 4..7 were demanded from a launch that never writes them. The card datum
+was exact: `qwen_q4_gemm4_fused` p3 lane 4096 (tile 4) `got 0.000000e0`, tiles
+0..3 within tolerance.
+
+Two changes to the generator:
+
+1. The check covers the launch's own leg window — `leg_check` picks page `t`
+   only when `t % BLOCKS_PER_PAGE` is in `field_base .. field_base + 4`.
+2. Both halves are fixtures: `qwen_q4_gemm4_fused{,_bf16,_residual,_prefill}`
+   (field 0) and the `_f4` pair (field 4), since the model launches both.
+
+The checked-in q4 `.ir` files were also stale: the current builder stages the
+K block through `%btA`/`%btB` (`%ba = buffer bf16 32,64`), which the fixtures did
+not contain. They are regenerated from the builder in the same run.
+
+Card, whole suite (`TT_HARDWARE=1`, `timeout 120`): **52 fixtures run, 54 checked
+parameters green, 7 red, 1 compile refusal**, 1.88 s. Green now:
+`qwen_q4_gemm4_fused`, `qwen_q4_gemm4_fused_bf16`, `qwen_q4_gemm4_fused_residual`
+and all three `_f4` fixtures (the residual included).
+
+Still red: `qwen_q4_gemm4_prefill` p3 9.427e0 of 1.099e1 (11277 over) and
+`qwen_q4_gemm4_prefill_f4` p3 1.112e1 of 1.112e1 (11390 over) — the prefill
+builder's own value bug, now measured against the current program text;
+`qwen_gdn_fused_h16` p15/p16 7.263e0 of 6.995e0; `qwen_prefill_gdn_gate` p4
+2.289e-2 of 1.368e-1; and the two bound-only rows (`qwen_cast_to_bf16` p1,
+`qwen_ssm_norm_silu_bf16` p4). Refused: `qwen_bfp8_prefill_mcast`.

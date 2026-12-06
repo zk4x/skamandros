@@ -4,7 +4,7 @@ grid 1,1
 %ps = param f32 8192
 %pc = param f32 8192
 %pdum = param bf16 1024
-%ba = buffer bf16 32,32
+%ba = buffer bf16 32,64
 %bn = buffer i32 32,32
 %bs0 = buffer f32 32,32
 %bs1 = buffer f32 32,32
@@ -48,6 +48,9 @@ grid 1,1
 %bst0 = mul %base %site
 %bmn = sel %lt %site %rem
 %start = add %bst0 %bmn
+%bf = loop %nkb
+  copy 32,32 %ba [%bf] = %pa [%bf]
+endloop
 %s = loop %per
   %g = add %start %s
   %g8 = mul %g %tpp
@@ -70,9 +73,8 @@ grid 1,1
   store 32,32 %acc3 = %zero
   %k = loop %nkb
     %page = add %pgn %k
-    copy 32,32 %ba [0] = %pa [%k]
+    load 32,32 %a = %ba [%k]
     copy 32,32 %bn [0] = %pn [%page]
-    load 32,32 %a = %ba [0]
     load 32,32 %w = %bn [0]
     %hi = div %k %c32
     %lo = mod %k %c32

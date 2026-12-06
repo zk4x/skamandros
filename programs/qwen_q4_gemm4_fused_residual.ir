@@ -5,7 +5,9 @@ grid 1,1
 %pr = param f32 8192
 %pc = param f32 8192
 %pdum = param f32 1024
-%ba = buffer f32 32,32
+%ba = buffer bf16 32,64
+%btA = buffer f32 32,32
+%btB = buffer f32 32,32
 %bn = buffer i32 32,32
 %bs0 = buffer f32 32,32
 %bs1 = buffer f32 32,32
@@ -25,6 +27,8 @@ grid 1,1
 %eight = const f32 8
 %c15 = const i32 15
 %c32 = const i32 32
+%c1 = const i32 1
+%c2 = const i32 2
 %tpp = const i32 8
 %nkb = const i32 2
 %spn = const i32 1
@@ -53,6 +57,18 @@ grid 1,1
 %bst0 = mul %base %site
 %bmn = sel %lt %site %rem
 %start = add %bst0 %bmn
+%kp = loop 1
+  %k0 = mul %kp %c2
+  %k1 = add %k0 %c1
+  copy 32,32 %btA [0] = %pa [%k0]
+  copy 32,32 %btB [0] = %pa [%k1]
+  load 32,32 %afiA = %btA [0]
+  %afbA = cast %afiA to bf16
+  store 32,32 %ba [%k0] = %afbA
+  load 32,32 %afiB = %btB [0]
+  %afbB = cast %afiB to bf16
+  store 32,32 %ba [%k1] = %afbB
+endloop
 %s = loop %per
   %g = add %start %s
   %g8 = mul %g %tpp
@@ -75,10 +91,8 @@ grid 1,1
   store 32,32 %acc3 = %zero
   %k = loop %nkb
     %page = add %pgn %k
-    copy 32,32 %ba [0] = %pa [%k]
+    load 32,32 %a = %ba [%k]
     copy 32,32 %bn [0] = %pn [%page]
-    load 32,32 %af = %ba [0]
-    %a = cast %af to bf16
     load 32,32 %w = %bn [0]
     %hi = div %k %c32
     %lo = mod %k %c32
