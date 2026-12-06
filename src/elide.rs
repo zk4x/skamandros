@@ -1,22 +1,22 @@
 // Copyright (C) 2026 zk4x
 // SPDX-License-Identifier: Apache-2.0
 
-//! Elide a `store` immediately followed by a `load` of the same page.
+//! Give a `store` immediately followed by a `load` of the same page its own
+//! circular buffer: tt-metal's roundtrip, not an elision.
 //!
 //! `store 32,32 %b [0] = %v; load 32,32 %t = %b [0]` is a `Dst -> L1 -> Dst`
-//! round-trip with nothing between the two ends. In CUDA it is
-//! `smem[t] = v; t = smem[t];` and the compiler deletes it. Here the store is a
-//! packer write and the load an unpacker read, so the pair becomes a
-//! packer->unpacker semaphore; two of those inside one loop body close a cycle
-//! through the packer and the model refuses the launch (the `gdn_fused` wedge,
-//! NOTES (26)). No capacity or credit can repair a spill that was never needed:
-//! the value is already a register.
+//! roundtrip. tt-metal expresses it as `pack_tile` + `CircularBuffer(o).push_back`
+//! then `wait_front` + unpack + `pop_front` (`chunk_gdn_math.hpp:1093-1095`:
+//! "the next block's unpacker must not run ahead of this block's packer").
+//! On the buffer the pair shared, the load's `wait_front` and the another
+//! access's `push_back` on the same page form a packer/unpacker cycle, and the
+//! deadlock check refuses the launch.
 //!
-//! The pair is elided by aliasing the load's result to the stored value and
-//! unlinking both ops. This is a local dead-store elimination: the store's only
-//! reader is the immediately following load, so no other op can observe the
-//! page write it removes. A load that reads a page written further back is left
-//! alone.
+//! This pass keeps both ops and moves them to a fresh one-page `Op::Cb`, so
+//! `sync_cbs` places a `reserve`/`push` on the store and a `wait`/`pop` on the
+//! load of that buffer: the consumer's unpack waits for the producer's pack,
+//! and neither waits on a page another access holds. A load that reads a page
+//! written further back is left alone.
 
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -145,57 +145,46 @@ pub fn round_trips(k: &mut Kernel) -> Result<(), ttStatus> {
     if pairs.is_empty() {
         return Ok(());
     }
-    let dead_len = pairs.len();
-    let mut map: BTreeMap<OpId, OpId> = BTreeMap::new();
-    let mut dead: Vec<(OpId, OpId)> = Vec::new();
+    // Materialise the roundtrip as tt-metal does: the value goes to a circular
+    // buffer (`pack_tile` + `push_back`) and is read back (`wait_front` +
+    // unpack + `pop_front`). A dedicated one-page buffer for the pair is what
+    // makes that legal: on the shared buffer the load waits for a push on a
+    // page another access is still holding, which is the packer/unpacker cycle
+    // this pass exists to remove. The store and load stay in the program, so
+    // `sync_cbs` derives the `reserve`/`push` and `wait`/`pop` around them.
+    let mut moved = 0usize;
     for (store, load, src) in pairs {
-        let mut value = src;
-        while let Some(next) = map.get(&value).copied() {
-            value = next;
+        let Op::Store { shape, .. } = k.ops[store].op else {
+            continue;
+        };
+        let dtype = k.info(src).dtype;
+        let cb = k.insert_before(
+            k.head,
+            Op::Cb {
+                dtype,
+                page: shape,
+                len: 1,
+            },
+        );
+        let zero = k.insert_before(
+            k.head,
+            Op::Const {
+                dtype: crate::ir::INDEX,
+                bits: 0,
+            },
+        );
+        if let Op::Store { buffer, offset, .. } = &mut k.ops[store].op {
+            *buffer = cb;
+            *offset = zero;
         }
-        map.insert(load, value);
-        dead.push((store, load));
-    }
-    let mut id = k.head;
-    while !id.is_null() {
-        let next = k.ops[id].next;
-        // A sparse substitution, not `ir::renumber`: that one builds a full
-        // translation for a copied program and refuses any id it is not given.
-        for param in k.ops[id].op.parameters_mut() {
-            if let Some(to) = map.get(param).copied() {
-                *param = to;
-            }
+        if let Op::Load { buffer, offset, .. } = &mut k.ops[load].op {
+            *buffer = cb;
+            *offset = zero;
         }
-        id = next;
-    }
-    // Splice each pair out as one unit: the store and the load may hold
-    // unrelated index ops between them in the list, so the two are *not*
-    // adjacent and unlinking them one at a time strands those ops. The pair is
-    // a value copy, so the whole span from the store to the load is dead only
-    // when the between-ops have no other use; the check above already required
-    // the buffer's every load to be covered, and the between-ops are scalar
-    // arithmetic of this program. Relink across both ends and leave the
-    // interior reachable from no head.
-    for (store, load) in dead {
-        let prev = k.ops[store].prev;
-        let next = k.ops[load].next;
-        if prev.is_null() {
-            k.head = next;
-        } else {
-            k.ops[prev].next = next;
-        }
-        if next.is_null() {
-            k.tail = prev;
-        } else {
-            k.ops[next].prev = prev;
-        }
-        k.ops[store].prev = OpId::NULL;
-        k.ops[store].next = OpId::NULL;
-        k.ops[load].prev = OpId::NULL;
-        k.ops[load].next = OpId::NULL;
+        moved += 1;
     }
     if std::env::var("SKAM_EDGES").is_ok() {
-        eprintln!("SKAM_EDGES elide: {dead_len} store/load round-trip(s) removed");
+        eprintln!("SKAM_EDGES roundtrip: {moved} store/load pair(s) moved to their own circular buffer");
     }
     Ok(())
 }

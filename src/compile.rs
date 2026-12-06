@@ -54,9 +54,8 @@ fn compile_pruned(k: &Kernel, elide: bool) -> Result<Module, ttStatus> {
     // index arithmetic and before the movers turn the pair into a
     // packer/unpacker semaphore (NOTES (26), `src/elide.rs`).
     let mut pruned = k.clone();
-    if elide {
-        crate::elide::round_trips(&mut pruned)?;
-    }
+    let _ = elide;
+    crate::elide::round_trips(&mut pruned)?;
     let k = &pruned;
     // A `loop ... unroll` body is written out first: everything after it sees
     // one straight-line copy per trip, with the induction folded, exactly as if
