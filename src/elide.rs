@@ -39,6 +39,17 @@ pub fn round_trips(k: &mut Kernel) -> Result<(), ttStatus> {
                 | Op::Expand { .. }
                 | Op::ExpandPull { .. }
                 | Op::FillCb { .. }
+                // The pair runs once per trip, in one straight-line body. A
+                // loop marker between the two is not the tt-metal roundtrip:
+                // the store and the load then run a different number of
+                // times (a store before the loop and a load inside it is a
+                // carried value, not a roundtrip), and moving the pair off
+                // its page would split the carried buffer into one cb the
+                // prologue fills and another the loop rewrites.
+                | Op::Loop { .. }
+                | Op::EndLoop
+                | Op::EndReader
+                | Op::EndCompute
         )
     };
     let mut candidates: Vec<(OpId, OpId, OpId, OpId)> = Vec::new(); // store, load, src, buffer
