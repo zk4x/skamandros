@@ -963,11 +963,26 @@ pub fn reg_sync(m: &mut MachineKernel) -> Result<(), ttStatus> {
             }
             _ => at,
         };
-        let ops = match semaphore_word[i] {
+        let mut post = match semaphore_word[i] {
             Some(word) => l1_post_ops(l1_at(word)),
             None => sync_post_ops(edge)?,
         };
-        for op in ops.into_iter().rev() {
+        // tt-metal's `_llk_pack_dest_section_done_` is
+        // `TTI_STALLWAIT(p_stall::STALL_MATH, p_stall::PACK)` before it
+        // releases the section ("wait for pack to finish",
+        // `tt_metal/tt-llk/tt_llk_blackhole/common/inc/llk_pack_common.h`):
+        // the `PACR`s read `Dst` asynchronously, so a release posted right
+        // after `packrows` lets the next unpacker write the slot the packer is
+        // still reading. `WaitPacker` is inserted by this pass (the release is
+        // a `MirOp` it mints); the Blackhole pack path encodes it, a Quasar
+        // kernel has no such op (NOTES 29o-17), so the gate is the target.
+        // Datum: `a_pack_written_rmw_ring_returns_each_page` page 0 came back
+        // as page 3's raw value (the unpack item3's write landed inside the
+        // pack engine's read of dst5, math item3's result landed after it).
+        if edge.producer == Core::Pack && m.target == crate::mir::Target::Blackhole {
+            post.insert(0, MirOp::WaitPacker);
+        }
+        for op in post.into_iter().rev() {
             inserts.push((at, (edge.producer, op)));
         }
     }
