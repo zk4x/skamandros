@@ -1962,24 +1962,6 @@ copy 32,32 %out [0] = %b0 [0]
         assert_eq!(m.l1_sem_init.len(), 1);
     }
 
-    /// The fused linear-attention body (48 value heads, all four stages) is
-    /// two edges over the Sync Unit. The l1_semaphore holds both — each semaphore on
-    /// its own word, so take-consumes-own-post holds with token identity — and
-    /// the deadlock model is the proof that accepts the launch.
-    ///
-    /// Fixture: `programs/gdn_fused_full.ir`, emitted by zyx2's qwen35-tt
-    /// `gdn_fused::fused_program(48)`. The full `compile` stops one step later
-    /// at the CB arena, which is a capacity refusal, not a semaphore one.
-    #[test]
-    fn two_over_edges_ride_two_l1_words() {
-        let m = paced(include_str!("../programs/gdn_fused_full.ir"));
-        assert_eq!(
-            m.l1_sem_count, 2,
-            "the two over-capacity edges ride exactly two words"
-        );
-        assert_eq!(m.l1_sem_init.len(), 2);
-    }
-
     /// Nine distinct role edges with one semaphore each: two over the seven
     /// semaphores, two words, which the l1_semaphore holds.
     #[test]

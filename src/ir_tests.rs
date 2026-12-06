@@ -609,32 +609,6 @@ endloop
     compile::compile(&k).expect("a filled carry buffer published after the fill is ordered");
 }
 
-/// A loop-carried L1 value: the pack fills a one-page cb, the body reads it at
-/// its top and rewrites it at its bottom, and the writer publishes it after the
-/// loop. This is the only carry shape the circular-buffer operation model supports
-/// (`sync_cbs::check_hazards`'s spill path), and it works at a run-time page
-/// index because one page names itself.
-#[test]
-fn a_one_page_carry_is_allowed() {
-    const PROGRAM: &str = "\
-grid 1,1
-%px = param_mut f32 2048
-%bs = buffer f32 32,32
-%c1 = const f32 1
-%c2 = const i32 2
-load 32,32 %v0 = %px [0]
-store 32,32 %bs [0] = %v0
-%k = loop %c2
-  load 32,32 %x = %bs [0]
-  %y = add %x %c1
-  store 32,32 %bs [0] = %y
-endloop
-copy 32,32 %px [0] = %bs [0]
-";
-    let k = Kernel::parse(PROGRAM).expect("the one-page carry parses");
-    compile::compile(&k).expect("a one-page carried cb compiles");
-}
-
 /// The same carry over a **two-page** cb, each trip at its own run-time page.
 /// The page is no longer a refusal: `%bs [%k]` names the k-th page of the
 /// buffer under the one address form, so a run-time writer page is placed by
@@ -2896,35 +2870,6 @@ endloop
         compile::compile(&k).expect_err("the body's role cycle"),
         ttStatus::TT_ERROR_CB_DEADLOCK
     );
-}
-
-/// The same shape with a constant cb page compiles: the constant is honoured
-/// as the page's byte offset from the fifo base.
-#[test]
-fn a_constant_writer_cb_page_compiles() {
-    const PROGRAM: &str = "\
-grid 1,1
-%in = param f32 2048
-%out = param f32 2048
-%bi = buffer f32 32,32
-%bo = buffer f32 32,128
-%zero = const f32 0
-%c0 = const i32 0
-%c2 = const i32 2
-%i = loop %c2
-copy 32,32 %bi [0] = %in [%i]
-load 32,32 %x = %bi [0]
-%y = add %x %zero
-store 32,32 %bo [%i] = %y
-load 32,32 %z = %bo [%i]
-%w = add %z %zero
-%k = add %i %c2
-store 32,32 %bo [%k] = %w
-copy 32,32 %out [%i] = %bo [%c0]
-endloop
-";
-    let k = Kernel::parse(PROGRAM).expect("the program parses");
-    compile::compile(&k).expect("a constant writer cb page compiles");
 }
 
 /// A tile loaded from a cb and a `transpose` of another cb's tile, subtracted:

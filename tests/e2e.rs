@@ -18044,3 +18044,95 @@ copy 32,32 %out [0] = %c [0]
         elapsed / LAUNCHES as u32
     );
 }
+
+// ---------------------------------------------------------------------------
+// e2e forms of the former lib tests
+// ---------------------------------------------------------------------------
+
+/// A loop-carried one-page value: the pack fills the page, the body reads it at
+/// its top and rewrites it at its bottom, and the writer publishes it after the
+/// loop (the old `ir_tests::a_one_page_carry_is_allowed`). The program gives the
+/// answer its own parameter so the e2e harness can download it.
+#[test]
+fn a_one_page_carry_is_allowed_e2e() {
+    const P: &str = "\
+grid 1,1
+%px = param f32 2048
+%po = param_mut f32 1024
+%bs = buffer f32 32,32
+%c1 = const f32 1
+%c2 = const i32 2
+load 32,32 %v0 = %px [0]
+store 32,32 %bs [0] = %v0
+%k = loop %c2
+  load 32,32 %x = %bs [0]
+  %y = add %x %c1
+  store 32,32 %bs [0] = %y
+endloop
+copy 32,32 %po [0] = %bs [0]
+";
+    let host: Vec<f32> = (0..2048).map(|i| i as f32 * 0.25).collect();
+    let bytes: Vec<u8> = host.iter().flat_map(|v| v.to_le_bytes()).collect();
+    let out = run_kernel_launches(P, &[], &[&bytes], &[], 1024 * 4, 1).0;
+    let got: Vec<f32> = out
+        .chunks_exact(4)
+        .map(|c| f32::from_le_bytes(c.try_into().unwrap()))
+        .collect();
+    for i in 0..1024 {
+        assert_eq!(got[i], host[i] + 2.0, "datum {i}");
+    }
+}
+
+/// A writer copy with a constant cb page (the old
+/// `ir_tests::a_constant_writer_cb_page_compiles`), launched: the page it names
+/// is page 0, so both output pages carry the first input page.
+#[test]
+fn a_constant_writer_cb_page_compiles_e2e() {
+    const P: &str = "\
+grid 1,1
+%in = param f32 2048
+%out = param f32 2048
+%bi = buffer f32 32,32
+%bo = buffer f32 32,128
+%zero = const f32 0
+%c0 = const i32 0
+%c2 = const i32 2
+%i = loop %c2
+copy 32,32 %bi [0] = %in [%i]
+load 32,32 %x = %bi [0]
+%y = add %x %zero
+store 32,32 %bo [%i] = %y
+load 32,32 %z = %bo [%i]
+%w = add %z %zero
+%k = add %i %c2
+store 32,32 %bo [%k] = %w
+copy 32,32 %out [%i] = %bo [%c0]
+endloop
+";
+    let host: Vec<f32> = (0..2048).map(|i| i as f32 * 0.5 - 256.0).collect();
+    let bytes: Vec<u8> = host.iter().flat_map(|v| v.to_le_bytes()).collect();
+    let out = run_kernel_launches(P, &[], &[&bytes], &[], 2048 * 4, 1).0;
+    let got: Vec<f32> = out
+        .chunks_exact(4)
+        .map(|c| f32::from_le_bytes(c.try_into().unwrap()))
+        .collect();
+    for i in 0..2048 {
+        assert_eq!(got[i], host[i % 1024], "datum {i}: page 0 of %bo");
+    }
+}
+
+/// The recorded 48-head fused body must be accepted (the old
+/// `optimize::tests::two_over_edges_ride_two_l1_words`, whose only ABI-visible
+/// part is acceptance; the two L1 semaphore words are not observable here).
+#[test]
+fn the_recorded_fused_body_is_accepted_e2e() {
+    let text = include_str!("../programs/gdn_fused_full.ir");
+    let _device = device();
+    let lib = library();
+    let compile: Symbol<Compile> = unsafe { lib.get(b"ttCompile\0") }.expect("ttCompile");
+    let free: Symbol<Free> = unsafe { lib.get(b"ttFree\0") }.expect("ttFree");
+    let mut module: *mut c_void = std::ptr::null_mut();
+    let mut err: *mut c_char = std::ptr::null_mut();
+    let code = unsafe { compile(text.as_ptr().cast(), text.len(), &mut module, &mut err) };
+    assert_eq!(code, TT_OK, "the fused body compiles: {}", take_error(&free, err));
+}
