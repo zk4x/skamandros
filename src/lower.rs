@@ -4744,14 +4744,47 @@ fn emit_cb_base(
             );
         }
     }
-    m.push(
-        core,
-        MirOp::Lw {
-            reg: reg::T0,
-            base: reg::A6,
-            at,
-        },
-    );
+    if extra.is_some() {
+        // A blockless cb's page index is absolute (`NOTES 29o-21`): the base
+        // is `LIMIT - SIZE`, not the moving fifo pointer, so the page does not
+        // drift as the loop pushes and pops. `page_offset` no longer cancels
+        // the pointer, so `extra` is the page's unit offset directly.
+        let cb_at = u32::from(cb.0) as i32 * crate::riscv::cb::STRIDE as i32;
+        m.push(
+            core,
+            MirOp::Lw {
+                reg: reg::T0,
+                base: reg::A6,
+                at: cb_at + crate::riscv::cb::LIMIT,
+            },
+        );
+        m.push(
+            core,
+            MirOp::Lw {
+                reg: reg::T2,
+                base: reg::A6,
+                at: cb_at + crate::riscv::cb::SIZE,
+            },
+        );
+        m.push(
+            core,
+            MirOp::IArith {
+                op: IOp::Sub,
+                d: reg::T0,
+                a: reg::T0,
+                b: reg::T2,
+            },
+        );
+    } else {
+        m.push(
+            core,
+            MirOp::Lw {
+                reg: reg::T0,
+                base: reg::A6,
+                at,
+            },
+        );
+    }
     m.push(
         core,
         MirOp::Li {
@@ -4768,22 +4801,24 @@ fn emit_cb_base(
             b: reg::T2,
         },
     );
-    m.push(
-        core,
-        MirOp::Li {
-            reg: reg::T2,
-            value: 1,
-        },
-    );
-    m.push(
-        core,
-        MirOp::IArith {
-            op: IOp::Sub,
-            d: reg::T0,
-            a: reg::T0,
-            b: reg::T2,
-        },
-    );
+    if extra.is_none() {
+        m.push(
+            core,
+            MirOp::Li {
+                reg: reg::T2,
+                value: 1,
+            },
+        );
+        m.push(
+            core,
+            MirOp::IArith {
+                op: IOp::Sub,
+                d: reg::T0,
+                a: reg::T0,
+                b: reg::T2,
+            },
+        );
+    }
     if units != 0 {
         m.push(
             core,
@@ -4990,16 +5025,15 @@ fn page_offset(
                 .ok()
                 .ok_or(ttStatus::TT_ERROR_PARAM_OFFSET_OVERFLOW)?;
             if cancel {
-                // The cb advances its pointer, so the page's offset is a
-                // register even for a constant index: `index * units` then
-                // minus the pointer's distance past the base.
+                // A blockless cb's page is absolute (`emit_cb_base` uses
+                // `LIMIT - SIZE`), so the offset is just `index * units`; the
+                // moving fifo pointer is not cancelled (NOTES 29o-21).
                 let reg = scratch.take()?;
                 let units = n
                     .checked_mul(page_bytes)
                     .ok_or(ttStatus::TT_ERROR_PARAM_OFFSET_OVERFLOW)?
                     / 16;
                 m.push(core, MirOp::Li { reg, value: units });
-                cancel_fifo_pointer(m, core, scratch, reg, cb, field)?;
                 Ok((0, Some(reg)))
             } else {
                 n.checked_mul(page_bytes)
@@ -5051,9 +5085,7 @@ fn page_offset(
                 m.push(core, op);
             }
             scratch.give(scale);
-            if cancel {
-                cancel_fifo_pointer(m, core, scratch, index, cb, field)?;
-            }
+            let _ = (cancel, field);
             Ok((0, Some(index)))
         }
     }
