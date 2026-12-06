@@ -334,3 +334,29 @@ builder's own value bug, now measured against the current program text;
 `qwen_gdn_fused_h16` p15/p16 7.263e0 of 6.995e0; `qwen_prefill_gdn_gate` p4
 2.289e-2 of 1.368e-1; and the two bound-only rows (`qwen_cast_to_bf16` p1,
 `qwen_ssm_norm_silu_bf16` p4). Refused: `qwen_bfp8_prefill_mcast`.
+
+## A prefill launch is one field, not four (`gen_qwen_fixtures`)
+
+`gemm4_prefill(k_blocks, tiles, field, tokens, legs = 1, tokens_per_group = 4)`
+is called **once per field** (`fields = q4_0::BLOCKS_PER_PAGE` in
+`model.rs`'s prefill arm), and each call writes page `m*tiles + field` for its
+four tokens (`%ct0 = %cm0 + %t0`, then `+ %cmt1/2/3 = 8/16/24`, i.e. the next
+token's group). The fixture checked four *tiles* of one launch, so it demanded
+pages that launch never writes: `qwen_q4_gemm4_prefill` p3 lane 1024 (token 0,
+tile 1) `got 0.000000e0`.
+
+The generator now emits one fixture per field (0..7; `qwen_q4_gemm4_prefill`
+is field 0, `_f1`..`_f7` the rest) and checks only `m*tiles + field`.
+`leg_check` takes the leg count, so the decode half keeps `Q4_LEGS = 4` and the
+prefill passes 1.
+
+All eight are green on the card, e.g. field 0 p3 1.908e-2 of 1.099e1, field 3
+2.238e-2 of 9.418e0, field 7 2.869e-2 of 1.077e1 — the prefill builder was
+right; the fixture was.
+
+Card, whole suite (`timeout 120`): **58 fixtures run, 62 checked parameters
+green, 5 red, 1 compile refusal**, 2.06 s. Still red: `qwen_cast_to_bf16` p1
+9.184e-40 (bound), `qwen_gdn_fused_h16` p15/p16 7.263e0 of 6.995e0,
+`qwen_prefill_gdn_gate` p4 2.289e-2 of 1.368e-1 (1024 over),
+`qwen_ssm_norm_silu_bf16` p4 2.500e-1 of 3.650e1 (bound). Refused:
+`qwen_bfp8_prefill_mcast`.
