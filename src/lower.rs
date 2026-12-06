@@ -1303,6 +1303,16 @@ fn lower_with(k: &Kernel, data_base: u32, target: Target) -> Result<MachineKerne
             // is not encoded on the Quasar pack path, so it is not emitted
             // here yet (NOTES 29o-17).
             Op::PackUnlock => {
+                // tt-metal's `_llk_pack_dest_section_done_` waits for the
+                // packer to finish before its `SEMGET` ("wait for pack to
+                // finish", `llk_pack_common.h:66-70`): the `PACR`s are
+                // asynchronous, so the get alone hands the section back while
+                // the packer may still be reading `Dst`. The Quasar pack path
+                // has no `WaitPacker` encoding yet (NOTES 29o-17), so the
+                // Blackhole form carries it.
+                if target == Target::Blackhole {
+                    m.push(Core::Pack, MirOp::WaitPacker);
+                }
                 m.push(Core::Pack, MirOp::SemGet { sem: SEM_MATH_PACK });
             }
             Op::EndCompute => {
