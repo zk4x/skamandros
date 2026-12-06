@@ -34,7 +34,7 @@ pub fn compile(k: &Kernel) -> Result<Module, ttStatus> {
 /// Every refusal is an error, never a partial module.
 pub fn compile_uncached(k: &Kernel) -> Result<Module, ttStatus> {
     // The round-trip elision is a repair for a program that cannot schedule as
-    // written (the one-launch `gdn_fused` body, NOTES (26)); it is not applied
+    // written (the one-launch `gdn_fused` body); it is not applied
     // to a program that already compiles. Removing a store/load pair also
     // removes uses `alloc` had used to bound a `Dst` section, and a program
     // tuned to fit exactly can then exhaust the slots — or, worse, lose a
@@ -52,7 +52,7 @@ fn compile_pruned(k: &Kernel, elide: bool) -> Result<Module, ttStatus> {
     // round-trip through L1 (`smem[t] = v; t = smem[t]`); alias the load to the
     // stored register and drop both, *before* `unfold` interleaves the access's
     // index arithmetic and before the movers turn the pair into a
-    // packer/unpacker semaphore (NOTES (26), `src/elide.rs`).
+    // packer/unpacker semaphore (`src/elide.rs`).
     let mut pruned = k.clone();
     let _ = elide;
     crate::elide::round_trips(&mut pruned)?;
@@ -224,7 +224,7 @@ pub(crate) fn passes(machine: &mut MachineKernel) -> Result<(), ttStatus> {
     // streams' row bodies and can change the order of the ops the roles wait
     // on. The deadlock model must therefore walk the *fused* machine — checking
     // before `fuse` accepted the `gdn_fused` body whose fused streams deadlock
-    // (the card wedged at `CbReserve cb2`, NOTES (26)).
+    // (the card wedged at `CbReserve cb2`).
     crate::optimize::fuse(machine);
     // A launch whose five roles can block each other forever never returns: the
     // tile spins in its wait loops until the watchdog gives up, which strands
@@ -294,7 +294,7 @@ pub fn render(m: &MachineKernel, program_end: u32) -> Result<Module, ttStatus> {
     // last region `plan_cbs` placed, never at a fixed arena floor. The floor
     // (`l1::DATA.base`) is below the module's own cbs, so a transfer staged
     // there overwrote the CB interface and the band's buffers — the reader then
-    // stalled on its third launch (NOTES §119).
+    // stalled on its third launch.
     let planned_end = crate::alloc::plan_end(m);
     // The device-wide command ring is at [`crate::device::PROGRAM_AREA`] on
     // every tile, at the widest stride, whether or not this module is the one
@@ -302,7 +302,7 @@ pub fn render(m: &MachineKernel, program_end: u32) -> Result<Module, ttStatus> {
     // B reads generation and done words there. A module whose own plan ends
     // below the ring therefore derives a staging base *inside* the ring's
     // slots, and a download staged there would overwrite another module's
-    // queued generation and its done word (NOTES §117, §121). The floor costs
+    // queued generation and its done word. The floor costs
     // nothing -- it only moves a region that was never allowed to be that low.
     let ring_at = u64::from(crate::device::PROGRAM_AREA);
     let ring_end = ring_at
@@ -722,7 +722,7 @@ fn mentions(k: &Kernel, value: OpId, loop_op: OpId) -> bool {
 ///   separate queues, no fence op exists and no cb circular-buffer operation carries DRAM write
 ///   visibility from the writer to the reader. That is the shape that wedged
 ///   the card at tile (1, 2) `0x4152c` (the conv-tap body) and again at
-///   `0x4070c` (`gdn_chunk::scan_all_tiles`'s state carry, `zyx2` NOTES A2).
+///   `0x4070c`.
 ///
 /// Program order is not enough for the same reason: a read and a write inside
 /// the same loop touch the same page on different trips when the page does not
@@ -1198,7 +1198,7 @@ copy 32,32 %out [0] = %bo [0]
     /// the module owns — every cb, the live CB interface table and its pristine
     /// copy — is below it.
     ///
-    /// This is the regression gate for NOTES §119: the staging used to be the
+    /// This is the regression gate for: the staging used to be the
     /// fixed arena floor `l1::DATA.base`, which is *below* the first cb, so a
     /// chunk staged there overwrote the interface and the norm band's reader
     /// stalled on its third launch.
@@ -1263,7 +1263,7 @@ copy 32,32 %out [0] = %bo [0]
     /// `TT_ERROR_DATAPATH_DTYPE` class a lowering change could reintroduce.
     /// The Quasar variant of the same machine kernel still refuses (its
     /// register-format table and its buffer-descriptor page size do not carry a
-    /// 1088-byte page), and that refusal is recorded in `NOTES.md`; it is not
+    /// 1088-byte page), and that refusal is recorded; it is not
     /// this program's card path and no assertion here covers it.
     #[test]
     fn a_bfp8_gather_page_is_a_src_operand() {

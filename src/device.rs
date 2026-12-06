@@ -414,7 +414,7 @@ pub const BUDGET: u64 = 400_000;
 ///
 /// The fixed constant makes every body longer than a few hundred thousand
 /// simulated cycles ungateable on the simulator, which is how a compiler defect
-/// (`zyx2` `NOTES.md`, `k_dec_t`) and two chunk-path gates ended up with no
+/// and two chunk-path gates ended up with no
 /// device-free reproducer at all — every attempt had to spend a card run on a
 /// shape that a wedge could take with it. The budget is a *hang detector*, not
 /// a correctness bound: raising it cannot make a wrong answer right, it only
@@ -437,7 +437,7 @@ pub fn budget() -> u64 {
 ///
 /// The two cases used to share one message that called both "a budget, not a
 /// wall clock", and that misnaming is what made a launch-path wedge look like a
-/// body that outran a budget (`zyx2` NOTES, the chunk suite: the
+/// body that outran a budget (the chunk suite: the
 /// awaited word static at 0, the tile in `RUNNING`, and the body bit-exact in
 /// its own process). A core still in [`status::RUNNING`] with the awaited word
 /// at 0 was never *given* this generation — no budget would have finished it.
@@ -1281,7 +1281,7 @@ pub const SETUP_GENERATION: u32 = 0x8000_0000;
 /// the *base* is only as good as the module it was derived from: the record is
 /// refreshed by every installation (a ring reuse included), and
 /// [`crate::host_dma`] refuses a transfer whose base is below `plan_end` rather
-/// than run it (NOTES §119/§121).
+/// than run it.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct StagedModule {
     /// The first byte a bulk host transfer may occupy on a tile
@@ -1396,8 +1396,7 @@ impl ChipClaim {
             let status = ttStatus::TT_ERROR_DEVICE;
             eprintln!(
                 "libskamandros: {status}: {chip} is already open in this process; a second handle \
-                 would return the chip to its idle operating point under the first (one owner per \
-                 chip)"
+                 would return the chip to its idle operating point under the first (one holder per chip)"
             );
             return Err(status);
         }
@@ -1515,7 +1514,7 @@ pub struct Device {
     /// `None` until a module has been staged, and again after the tile's L1 is
     /// reset (`Device::staging_region` then answers with the whole arena, which
     /// nothing has planned). A download that ignored it would stage its chunk
-    /// on the module's cbs and interface tables (NOTES §119).
+    /// on the module's cbs and interface tables.
     module_plan: Option<StagedModule>,
     /// The CB interface table's L1 address, from the launch's arguments, so a
     /// timed-out launch can say which buffer each role is waiting on.
@@ -1549,7 +1548,7 @@ pub struct Device {
     /// explicit idle, so `ttRelease`'s own idle and the drop do not send the
     /// message twice.
     busy: bool,
-    /// This process's single owner of the chip's power state. Dropped with the
+    /// This process's single holder of the chip's power state. Dropped with the
     /// device, which is what lets a later `open` claim the chip again.
     _claim: ChipClaim,
     /// The card session this handle opened (`card.session`), removed when the
@@ -1560,7 +1559,7 @@ pub struct Device {
 
 /// Return the chip to its idle operating point if [`Device::open`] raised it.
 ///
-/// **One owner per chip.** Busy/idle is chip-wide ARC state with no reference
+/// **The chip power state is held once.** Busy/idle is chip-wide ARC state with no reference
 /// count: if two handles hold the same chip, the first to drop idles it under
 /// the other, which then computes where the Matrix Unit's `Src` reads are
 /// unreliable (metalium-rs `device.rs`, `Drop for Device`). [`ChipClaim`] makes
@@ -1787,7 +1786,7 @@ impl Device {
     /// a session file left by a process that did not close the device refuses the
     /// open with [`ttStatus::TT_ERROR_DEVICE_WEDGED`], quoting the file, and no
     /// device access happens. A refusal is not a reset; only `skam card-clear`,
-    /// after the owner confirms the board was reset, removes the markers.
+    /// after the board is reset, removes the markers.
     pub fn open_hardware() -> Result<Device, ttStatus> {
         let state = crate::card_state::State::resolve();
         state.refuse()?;
@@ -2378,7 +2377,7 @@ impl Device {
     /// consecutive 5 ms samples agree. A pair that never settles within
     /// [`POWER_SETTLE_TIMEOUT`] is refused rather than assumed, because the
     /// caller cannot tell busy from idle otherwise. The measured transition is
-    /// printed: this is the element the NOTES entry records.
+    /// printed: this is the element the entry records.
     ///
     /// Nothing here resets the board: no `RESET_DEVICE` ioctl, no ARC reset
     /// message, no backend pulse. It only moves the clock.
@@ -3211,7 +3210,7 @@ impl Device {
     /// A bulk host transfer stages above `plan_end` (the record's
     /// [`StagedModule::staging_at`]); a base below it is a record that no longer
     /// describes the tile, and [`crate::host_dma`] refuses that transfer instead
-    /// of running it (NOTES §119/§121).
+    /// of running it.
     pub(crate) fn staged_module(&self) -> Option<StagedModule> {
         self.module_plan
     }
@@ -4168,8 +4167,8 @@ impl Device {
     ///
     /// The marker outlives this process on purpose: an in-process stderr line
     /// dies with the shell that ran it, and the next lane then launches into a
-    /// wedged board and reads its own timeout as a body defect (zyx2 `NOTES.md`
-    /// `56b85ee7`). Cleared only by `skam card-clear`, after the owner says the
+    /// wedged board and reads its own timeout as a body defect (
+    /// `56b85ee7`). Cleared only by `skam card-clear`, after the
     /// board was reset; this method never clears and never resets.
     ///
     /// Simulated devices do not mark: a simulator deadline is not a card wedge,
@@ -4200,7 +4199,7 @@ impl Device {
         let state = crate::card_state::State::resolve();
         match state.write_wedge(&element) {
             Ok(path) => eprintln!(
-                "libskamandros: the wedge is recorded at {}: the next open refuses this card until the owner resets the board and clears it with `skam card-clear`",
+                "libskamandros: the wedge is recorded at {}: the next open refuses this card until the board is reset and clears it with `skam card-clear`",
                 path.display()
             ),
             Err(_) => eprintln!(
@@ -4383,7 +4382,7 @@ impl Device {
     /// and a refused read must not itself look like a stall.
     ///
     /// Called only when the inner bound expires, once per [`STALL_PROGRESS_TIMEOUT`],
-    /// so the `tiles.len()` window retargets it costs are not on the poll path.
+    /// so the `tiles.len` window retargets it costs are not on the poll path.
     fn launch_progress(&mut self) -> u64 {
         let previous = self.tile;
         let tiles = self.tiles.clone();
@@ -4441,7 +4440,7 @@ impl Device {
             if self.read32(at)? == generation {
                 return Ok(());
             }
-            // The lost-done class (NOTES §119): B consumes a ring slot by
+            // The lost-done class: B consumes a ring slot by
             // advancing its read pointer before the generation runs, and
             // publishes `done = generation` at the end. If the read pointer has
             // already moved past the slot while its done word still holds a
@@ -4724,7 +4723,7 @@ impl Device {
                 // [`BUDGET`]. Saying "the outer bound 60s" there is wrong in the
                 // one way that matters — a body whose simulated work exceeds
                 // the budget is reported as a wedge, and has been read as one
-                // (zyx2 `tests/conv_taps.md` §4: a 320-page stream of 64
+                // (`tests/conv_taps.md`: a 320-page stream of 64
                 // publishes a page, `0x4070c`, tile (1,2), that runs and
                 // verifies when `BUDGET` is raised). Name the budget instead.
                 let expiry = classify_expiry(held, state);
@@ -6236,7 +6235,7 @@ mod tests {
     /// A core that never saw the generation is not a slow body. Both used to
     /// reach one message that called them "a budget, not a wall clock", and the
     /// chunk suite's launch-path wedge was read for hours as a body that
-    /// outran the budget (`zyx2` NOTES).
+    /// outran the budget.
     #[test]
     fn an_expired_wait_that_never_started_the_body_is_not_a_budget() {
         assert_eq!(classify_expiry(0, status::RUNNING), Expiry::NeverStarted);
@@ -6400,7 +6399,7 @@ mod tests {
     /// the guard for the path that actually uses the scratch.
     #[test]
     fn a_module_wider_than_the_ring_still_sizes_a_host_started_block() {
-        // Half A of the zyx2 split: 368 arg words, over RING_MAX_ARGS_WORDS.
+        // Half A of the split: 368 arg words, over RING_MAX_ARGS_WORDS.
         let bytes =
             program_block_bytes(&[10], 368, 8).expect("wide args take the host-started path");
         assert!(bytes > 0);
@@ -6416,13 +6415,13 @@ mod tests {
     /// (a 1-page tensor booked 4096 bytes on each of the 7 channels, 28672
     /// total, while the uploader debits 4096 once), and over ~500 tensors
     /// the cursors run ~10 MB ahead of the accounted bytes until a tensor
-    /// that fits the flat pool is refused by channel 0's cursor (§63).
+    /// that fits the flat pool is refused by channel 0's cursor.
     #[test]
     fn a_striped_allocation_books_only_the_pages_each_channel_holds() {
         // One page lands on channel 0 alone: 1 page booked, not 7.
         let shares: Vec<usize> = (0..7).map(|p| striped_share(1, 7, p)).collect();
         assert_eq!(shares, vec![1, 0, 0, 0, 0, 0, 0]);
-        // The §63 head chunk: 356,515,848 bytes in 4096-byte pages = 87040
+        // The head chunk: 356,515,848 bytes in 4096-byte pages = 87040
         // pages over 7 channels: 12435, 12435, then 12434 five times.
         let shares: Vec<usize> = (0..7).map(|p| striped_share(87040, 7, p)).collect();
         assert_eq!(
@@ -6470,13 +6469,13 @@ mod tests {
     }
 
     #[test]
-    #[ignore = "needs the qsr simulator: TT_METAL_SIMULATOR=vendor/quasar/libttsim_qsr.so"]
+    #[ignore]
     fn a_quasar_mover_boots_and_acknowledges_a_launch() {
         quasar_hart_boots_and_acknowledges(Core::Dm(0));
     }
 
     #[test]
-    #[ignore = "needs the qsr simulator: TT_METAL_SIMULATOR=vendor/quasar/libttsim_qsr.so"]
+    #[ignore]
     fn a_quasar_trisc_boots_and_acknowledges_a_launch() {
         quasar_hart_boots_and_acknowledges(Core::Math {
             engine: 0,
@@ -6537,7 +6536,7 @@ mod tests {
     /// This is what a Quasar reader and writer will be built from; it runs the
     /// words [`crate::quasar_mover::Mover`] emits, not a hand-written program.
     #[test]
-    #[ignore = "needs the qsr simulator: TT_METAL_SIMULATOR=vendor/quasar/libttsim_qsr.so"]
+    #[ignore]
     fn a_quasar_mover_moves_dram_through_l1_with_rocc() {
         use crate::quasar_mover::{Mover, Target};
         use tt_isa::arch::quasar::noc::Endpoint;

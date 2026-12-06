@@ -16,7 +16,7 @@
 //! are the header's; `KMd` never passes an address the driver has not reported.
 //!
 //! What is deliberately absent: `TENSTORRENT_IOCTL_RESET_DEVICE`. Resets are the
-//! owner's, always, and a reset here would be an unsupervised ASIC power cycle —
+//! caller's, always, and a reset here would be an unsupervised ASIC power cycle —
 //! the same event that has tripped a host PSU.
 //!
 //! What the driver does for us that the simulator does not need:
@@ -320,7 +320,7 @@ fn call<T>(fd: BorrowedFd<'_>, request: u64, arg: &mut T) -> std::io::Result<()>
 /// One mmap'd PCI BAR, unmapped on drop.
 ///
 /// The only `unsafe` in this module, together with [`call`]: an MMIO aperture has
-/// no Rust-level owner, so every access goes through a volatile pointer and the
+/// no owning Rust object, so every access goes through a volatile pointer and the
 /// mapping's length is checked before it is used.
 pub struct Bar {
     ptr: *mut u8,
@@ -358,7 +358,7 @@ impl Bar {
         })
     }
 
-    /// Copy `dst.len()` bytes out of the aperture at `offset`.
+    /// Copy `dst.len` bytes out of the aperture at `offset`.
     ///
     /// Volatile and, where alignment allows, dword-at-a-time. Neither is an
     /// optimisation: these are device registers, so the compiler may not elide,
@@ -383,7 +383,7 @@ impl Bar {
         }
     }
 
-    /// Copy `dst.len()` bytes out of a TLB window at `offset`.
+    /// Copy `dst.len` bytes out of a TLB window at `offset`.
     ///
     /// A window maps L1 or DRAM, not a register: no dword ordering applies and
     /// no access may be elided, but a dword-at-a-time loop throws the bus away
@@ -999,7 +999,7 @@ impl Kmd {
             );
             return Err(ttStatus::TT_ERROR_ARGUMENT);
         }
-        // SAFETY: `src.len() <= dma.size`, and the mapping is at least that big.
+        // SAFETY: `src.len <= dma.size`, and the mapping is at least that big.
         unsafe {
             std::ptr::copy_nonoverlapping(src.as_ptr(), dma.buffer, src.len());
         }
@@ -1079,7 +1079,7 @@ impl Kmd {
         Ok(())
     }
 
-    /// Read `out.len()` bytes of BAR0 at `offset`, uncached.
+    /// Read `out.len` bytes of BAR0 at `offset`, uncached.
     pub fn bar0_read(&self, offset: u64, out: &mut [u8]) -> Result<(), ttStatus> {
         let end = offset
             .checked_add(out.len() as u64)
@@ -1123,7 +1123,7 @@ impl Kmd {
         Ok(())
     }
 
-    /// Read `out.len()` bytes of the window aperture at `offset`. Reads of
+    /// Read `out.len` bytes of the window aperture at `offset`. Reads of
     /// write-combined memory are not cached, so they see the card.
     pub fn window_read(&self, offset: u64, out: &mut [u8]) -> Result<(), ttStatus> {
         let end = offset

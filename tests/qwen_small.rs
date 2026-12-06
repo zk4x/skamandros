@@ -230,7 +230,7 @@ copy 32,32 %out [0] = %bo [0]
 /// needs i32 words AND f32 scales in one launch, so no sim spelling exists.
 /// Boundary: a sim unpack of mixed-dtype inputs re-opens it.
 #[test]
-#[ignore = "card only: the sim refuses mixed-dtype tensor inputs (read_intf_sel=15)"]
+#[ignore]
 fn q4_nibble_dequant_matches_the_host_at_small_shape() {
     let _device = device();
     let lib = library();

@@ -7,7 +7,7 @@
 //! In-process diagnostics die with the process, and a lane that kills its own
 //! run (or is killed) leaves a wedged board and no trace: the next lane then
 //! launches into a dead device and reads its own timeout as a body defect. Two
-//! fan events were exactly that (zyx2 `NOTES.md` `56b85ee7`).
+//! fan events were exactly that.
 //!
 //! So the driver keeps three files in one directory, beside the card lock every
 //! run already takes:
@@ -15,8 +15,8 @@
 //! - `card.wedged` — written (atomically: temp file, then rename) *before* a
 //!   stall returns its error, carrying the wait's word, value, generation, tile,
 //!   program, pid, time and the last progress samples. Nothing removes it except
-//!   [`State::clear`], which the `skam card-clear` command runs only after the
-//!   owner confirms the board was reset.
+//!   [`State::clear`], which the `skam card-clear` command runs only after the board is reset
+//!   and the reset is confirmed.
 //! - `card.session` — the session in progress: the pid and start time of the
 //!   process that opened the card, written on open and removed on a clean close.
 //!   Left behind it is evidence of a process that died without closing, which is
@@ -149,7 +149,7 @@ impl State {
                 quote(&body, 9)
             );
             eprintln!(
-                "libskamandros: the board is wedged until a person resets it; after the owner confirms the reset, clear the marker with `skam card-clear` (never from a test, never automatically)"
+                "libskamandros: the board is wedged until a person resets it; after the reset, clear the marker with `skam card-clear` (never from a test, never automatically)"
             );
             return Err(status);
         }
@@ -260,7 +260,7 @@ impl State {
 
     /// Delete both markers, printing what was cleared and the element it carried.
     ///
-    /// The owner-confirmed clear: `skam card-clear`. No timeout, no test and no
+    /// The manual clear: `skam card-clear`. No timeout, no test and no
     /// "it looks fine now" calls this.
     pub fn clear(&self) -> Vec<(PathBuf, Option<String>)> {
         let mut cleared = Vec::new();
@@ -382,7 +382,7 @@ static HOOK: std::sync::Once = std::sync::Once::new();
 /// process's lifetime (`runtime::DEVICE`), and a `static` is never dropped at
 /// exit. A run that returns an error and lets the process end would leave the
 /// session behind and refuse the next lane, though nothing was wedged — the
-/// defect that cost two owner round trips (zyx2 `NOTES.md`, the element is pids
+/// defect that cost two round trips (the element is pids
 /// 9007 and 9879). `atexit` runs on every normal `exit` (and after `main`
 /// returns), so this is the exit path that actually executes.
 ///

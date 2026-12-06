@@ -36,7 +36,7 @@ fn device() -> MutexGuard<'static, ()> {
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner());
     // Every test starts on the device a fresh process would open, but a test
-    // that calls `device()` many times keeps the device it opened. `libttsim`
+    // that calls `device` many times keeps the device it opened. `libttsim`
     // is initialised once per process and cannot be initialised again, but
     // `ttRelease` only drops the `Device`; the next `ttInit` reopens over the
     // same simulator and its bring-up holds every core and clears the launch
@@ -956,7 +956,7 @@ fn a_constant_loop_runs_on_the_simulator() {
 }
 
 /// A four-page scratch cb read back page by page: the ring the fused
-/// `gdn_fused` body relies on (NOTES (26)). Each page is stored once and read
+/// `gdn_fused` body relies on. Each page is stored once and read
 /// once; the constant form names the pages, the runtime form computes them as
 /// `%gzp + i` with `%gzp = div grid.x 128`, a runtime zero.
 const RING_FOUR_PAGES_CONST: &str = "\
@@ -2737,7 +2737,7 @@ grid %nx,%ny
 ///
 /// `TT_HARDWARE=1 cargo test --test e2e a_full_grid_repeat_launch_is_fanned_out_on_the_card -- --exact --nocapture`
 #[test]
-#[ignore = "card only: needs the board; see the doc comment for the command"]
+#[ignore]
 fn a_full_grid_repeat_launch_is_fanned_out_on_the_card() {
     let _device = device();
     let lib = library();
@@ -3066,14 +3066,14 @@ fn run_kernel(program: &str, input: &[u8], out_bytes: usize) -> Vec<u8> {
     run_kernel_tensors(program, &[input], out_bytes)
 }
 
-/// The same launch with `inputs.len()` tensor parameters, in order, followed by
+/// The same launch with `inputs.len` tensor parameters, in order, followed by
 /// the output parameter.
 fn run_kernel_tensors(program: &str, inputs: &[&[u8]], out_bytes: usize) -> Vec<u8> {
     run_kernel_scalars(program, &[], inputs, out_bytes)
 }
 
 /// A launch with leading scalar arguments (`%n = param i32 0`, in program
-/// order), then `inputs.len()` tensor parameters, then the output parameter.
+/// order), then `inputs.len` tensor parameters, then the output parameter.
 fn run_kernel_scalars(
     program: &str,
     scalars: &[u64],
@@ -3265,7 +3265,7 @@ fn bring_up_status(what: &str, code: c_int, free: &Symbol<Free>, err: *mut c_cha
 /// A direct `ttLaunch` does both in one call, so a marker cannot sit between
 /// them.
 fn bring_up_one_page(program: &str) -> Vec<u8> {
-    // The first marker has to be before `device()`: that call reaches `library()`,
+    // The first marker has to be before `device`: that call reaches `library`,
     // which builds and dlopens the cdylib, so a marker after it never prints if
     // the process stops there.
     eprintln!("[bringup] enter: before the device guard");
@@ -3406,7 +3406,7 @@ fn the_bring_up_marks_every_step_of_a_one_page_launch() {
 ///
 /// `SKAM_NO_FENCE=1 SKAM_DEBUG=1 TT_HARDWARE=1 cargo test --test e2e the_bring_up_without_the_fence_marks_every_step -- --exact --nocapture`
 #[test]
-#[ignore = "red: value mismatch; fix-owned, un-ignore on green gate"]
+#[ignore]
 fn the_bring_up_without_the_fence_marks_every_step() {
     assert!(
         std::env::var_os("SKAM_NO_FENCE").is_some(),
@@ -3603,7 +3603,7 @@ fn truncate_to_bf16(value: f32) -> u16 {
 /// column — so the column comes back as the untransposed row. Nothing else on
 /// the chip transposes a computed `Dst` row (the unpacker's `TRANSPOSE` works
 /// on a page being unpacked, not on `Dst`), which makes this the simulator's
-/// gap rather than the lowering's. Reported in zyx2's TODO.md; the lowering is
+/// gap rather than the lowering's. Reported in 's TODO.md; the lowering is
 /// tt-metal's sequence and runs on silicon.
 fn quasar_row_reduce_skip(what: &str) -> bool {
     if !on_quasar() {
@@ -3626,7 +3626,7 @@ fn on_simulator() -> bool {
 }
 
 /// A program the simulator cannot run: prints why and answers whether the test
-/// must stop. The card runs these; libttsim's gaps are recorded in NOTES.md
+/// must stop. The card runs these; libttsim's gaps are recorded in .md
 /// entry 4 with the exact `TTSIM_VERIFY` that refuses them.
 fn simulator_gap(what: &str, why: &str) -> bool {
     if !on_simulator() {
@@ -3690,7 +3690,7 @@ copy 32,32 %out [0] = %bo [0]
 ";
 
 #[test]
-#[ignore = "red: value mismatch; fix-owned, un-ignore on green gate"]
+#[ignore]
 fn bf16_arithmetic_runs_on_the_simulator() {
     if bf16_to_dst_skip("bf16 arithmetic") {
         return;
@@ -4982,7 +4982,7 @@ copy 32,32 %out [0] = %bo [0]
 ///
 /// `TT_HARDWARE=1 cargo test --test e2e sum_row_of_a_160_page_loop_runs_on_the_simulator -- --exact --nocapture`
 #[test]
-#[ignore = "card only: needs the board; see the doc comment for the command"]
+#[ignore]
 fn sum_row_of_a_160_page_loop_runs_on_the_simulator() {
     const TILES: usize = 160;
     let x: Vec<f32> = (0..TILES * 1024)
@@ -5178,7 +5178,7 @@ endloop
 /// `TT_METAL_SIMULATOR=vendor/libttsim_bh.so cargo test --test e2e l2_band_matches_every_trip -- --exact --nocapture`
 /// `TT_HARDWARE=1 cargo test --test e2e l2_band_matches_every_trip -- --exact --ignored --nocapture`
 #[test]
-#[ignore = "card only gate kept for the card; the simulator run above is green too"]
+#[ignore]
 fn l2_band_matches_every_trip() {
     let base = L2_BAND_PER_TRIP
         .replace("%nitems = const i32 4", "%nitems = const i32 2")
@@ -5590,7 +5590,7 @@ fn bf16_reduces_run_on_the_simulator() {
 }
 
 #[test]
-#[ignore = "red: value mismatch; fix-owned, un-ignore on green gate"]
+#[ignore]
 fn sum_col_runs_on_the_simulator() {
     // Integers: exact through the four fidelity phases and the accumulator.
     let x: Vec<f32> = (0..1024).map(|i| (i % 23) as f32 - 11.0).collect();
@@ -5703,7 +5703,7 @@ copy 32,32 %out [0] = %bo [0]
 ";
 
 #[test]
-#[ignore = "red: value mismatch; fix-owned, un-ignore on green gate"]
+#[ignore]
 fn sum_col_of_a_nonuniform_page_runs_on_the_simulator() {
     let count = 1024usize;
     // Integers: exact through TF32 and the fold.
@@ -6547,7 +6547,7 @@ endloop
 ///
 /// `TT_HARDWARE=1 cargo test --test e2e rms_norm_runs_on_the_simulator -- --exact --nocapture`
 #[test]
-#[ignore = "card only: needs the board; see the doc comment for the command"]
+#[ignore]
 fn rms_norm_runs_on_the_simulator() {
     const HIDDEN: usize = 3072;
     const COLS: usize = HIDDEN / 32;
@@ -6991,7 +6991,7 @@ fn tiled(rows: usize, cols: usize, values: &[f32]) -> Vec<f32> {
 ///
 /// `TT_HARDWARE=1 cargo test --test e2e gate_proj_runs_over_a_full_grid -- --exact --nocapture`
 #[test]
-#[ignore = "card only: needs the board; see the doc comment for the command"]
+#[ignore]
 fn gate_proj_runs_over_a_full_grid() {
     // The part's own extent: the Blackhole simulator enables twelve columns
     // and ten rows, the Quasar one eight and four. `gate_proj` splits its
@@ -7072,7 +7072,7 @@ fn gate_proj_runs_over_a_full_grid() {
 ///
 /// `TT_HARDWARE=1 cargo test --test e2e gate_proj_throughput -- --exact --nocapture`
 #[test]
-#[ignore = "card only: needs the board; see the doc comment for the command"]
+#[ignore]
 fn gate_proj_throughput() {
     const NX: u64 = 12;
     const NY: u64 = 10;
@@ -7127,7 +7127,7 @@ fn gate_proj_throughput() {
 /// one request in flight.
 ///
 /// [`GATE_PROJ`] publishes one page per `copy`, so the mover's NoC barrier --
-/// tt-metal's `noc_async_read_barrier()` before `push_back` -- has nothing
+/// tt-metal's `noc_async_read_barrier` before `push_back` -- has nothing
 /// outstanding to overlap: each 2 KiB read is issued and waited for alone. One
 /// 2 KiB page per core in flight is, by Little's law, `120 * 2 KiB / 2.35 us` =
 /// 105 GB/s, which is exactly the measured rate on the big shape.
@@ -7255,7 +7255,7 @@ grid %nx,%ny
 ///
 /// `TT_HARDWARE=1 cargo test --test e2e a_big_matmul_runs_on_the_card -- --exact --nocapture`
 #[test]
-#[ignore = "card only: needs the board; see the doc comment for the command"]
+#[ignore]
 fn a_big_matmul_runs_on_the_card() {
     const NX: u64 = 12;
     const NY: u64 = 10;
@@ -7322,7 +7322,7 @@ fn a_big_matmul_runs_on_the_card() {
 ///
 /// `TT_HARDWARE=1 cargo test --test e2e a_blocked_matmul_issues_a_block -- --exact --nocapture`
 #[test]
-#[ignore = "card only: needs the board; see the doc comment for the command"]
+#[ignore]
 fn a_blocked_matmul_issues_a_block() {
     const NX: u64 = 12;
     const NY: u64 = 10;
@@ -8332,7 +8332,7 @@ fn the_bfp8_residency_body_uses_the_model_dtypes() {
 }
 
 #[test]
-#[ignore = "red: CB_UNBALANCED; fix-owned, un-ignore on green gate"]
+#[ignore]
 fn the_bfp8_prefill_mcast_body_compiles() {
     let text = prefill_mcast_program(160, 544, 32, "bfp8");
     let lib = library();
@@ -8353,7 +8353,7 @@ fn the_bfp8_prefill_mcast_body_compiles() {
 }
 
 #[test]
-#[ignore = "card only: the residency prefill body at ffn_gate"]
+#[ignore]
 fn the_bfp8_residency_prefill_runs_on_the_card() {
     const M: usize = 1024;
     const N: usize = 17408;
@@ -8431,7 +8431,7 @@ fn the_bfp8_residency_prefill_runs_on_the_card() {
 /// the 70 s test cap can never be mistaken for a launch; the first launch is
 /// then one process with `SKAM_DEBUG=1`.
 #[test]
-#[ignore = "step-level: the residency body's first card launch"]
+#[ignore]
 fn the_residency_first_launch() {
     const M: usize = 1024;
     const N: usize = 17408;
@@ -8677,7 +8677,7 @@ fn a_bfp8_tile_round_trips_through_its_page() {
 /// 5120-wide wave at the model's measured residual peak (`~200`); its rows are
 /// scaled by `1 + 0.01 r` so a row misplaced in the tile shows up.
 #[test]
-#[ignore = "card only: the bfp8 unpacker has no simulator model"]
+#[ignore]
 fn a_bfp8_ffn_gate_projection_is_inside_the_tensor_budget() {
     // The grid is the 12x10 launch the benchmark program is written for; each
     // core owns one 32x32 output tile. The 32 output rows of the checkpoint
@@ -8824,7 +8824,7 @@ fn a_bfp8_ffn_gate_projection_is_inside_the_tensor_budget() {
 /// and grid with the weight as bf16 and as bfp8. The activation stays bf16, so
 /// the only change is the weight page and its bytes read.
 #[test]
-#[ignore = "card only: the bfp8 unpacker has no simulator model"]
+#[ignore]
 fn a_bfp8_prefill_projection_runs_beside_bf16() {
     const M: usize = 1024;
     const N: usize = 17408;
@@ -8919,7 +8919,7 @@ fn a_bfp8_prefill_projection_runs_beside_bf16() {
 /// `Dst`, same epilogue and token-major answer pages; only the weight operand
 /// changed. The bf16-weight run is the no-dequant control at the same shape.
 #[test]
-#[ignore = "card only: the bfp8 prefill body"]
+#[ignore]
 fn a_bfp8_prefill_body_drops_the_dequant_chain() {
     const M: usize = 1024;
     const N: usize = 17408;
@@ -9068,7 +9068,7 @@ fn a_bfp8_prefill_body_drops_the_dequant_chain() {
 /// 1088 bytes and the parameter's page is 1088, so a page index is a byte
 /// stride on the parameter and a whole page in L1.
 #[test]
-#[ignore = "card only: the bfp8 unpacker has no simulator model"]
+#[ignore]
 fn a_bfp8_weight_tile_matmuls_on_the_card() {
     const PROGRAM: &str = "\
 grid 1,1
@@ -9144,7 +9144,7 @@ copy 32,32 %pc [0] = %bc [0]
 /// writes `%interm` and the epilogue recomputes block 0 into `%acc`, adding it
 /// again, and `%kloop = kblocks - 2` is `-1`, a ~4.29e9-trip hang.
 #[test]
-#[ignore = "red: CB_UNBALANCED; fix-owned, un-ignore on green gate"]
+#[ignore]
 fn a_tt_metal_kernel_matmuls_one_band() {
     const OBH: u32 = 4;
     const OBW: u32 = 4;
@@ -9320,7 +9320,7 @@ fn mcast_bmm_tiled(
 /// tt-metal's 16-bit `Dst`, and every partial sum here is a multiple of 32
 /// below 2048, which bf16 holds exactly.
 #[test]
-#[ignore = "red: CB_UNBALANCED; fix-owned, un-ignore on green gate"]
+#[ignore]
 fn a_tt_metal_mcast_kernel_matmuls_a_band() {
     if bf16_late_pack_skip("the tt-metal mcast matmul band") {
         return;
@@ -9400,7 +9400,7 @@ fn a_tt_metal_mcast_kernel_matmuls_a_band() {
 /// (`get_multi_dim_per_core_factor`'s all-DRAM branch). At 16 the cbs alone
 /// are 1280 KiB, the whole region above the kernel config block.
 #[test]
-#[ignore = "red: CB_UNBALANCED; fix-owned, un-ignore on green gate"]
+#[ignore]
 fn the_benchmark_program_compiles_and_fits() {
     const M: usize = 20480;
     const N: usize = 24576;
@@ -9459,7 +9459,7 @@ fn the_benchmark_program_compiles_and_fits() {
 ///
 /// `TT_HARDWARE=1 cargo test --test e2e the_benchmark_shape_runs_on_the_card -- --exact --nocapture`
 #[test]
-#[ignore = "card only: needs the board; see the doc comment for the command"]
+#[ignore]
 fn the_benchmark_shape_runs_on_the_card() {
     const TOLERANCE: f64 = 0.001;
     // `SKAM_KT` shrinks K, keeping every other size and the whole per-core
@@ -9591,7 +9591,7 @@ fn the_benchmark_shape_runs_on_the_card() {
 /// `UnimplementedFunctionality: tensix_unpacr: unpack_to_dst=1 in_data_format=5`
 /// — it models no BF16 unpack to `Dst` (ttsim-divergence row 31), and that
 /// refusal is fatal, so it cannot sit in a simulator sweep.
-#[ignore = "card only: ttsim refuses BF16 UnpackToDst and exits the process (divergence row 31)"]
+#[ignore]
 #[test]
 fn metalium_rs_h1_product_runs_on_the_card() {
     const TOLERANCE: f64 = 0.001;
@@ -9940,7 +9940,7 @@ fn a_blocked_matmul_runs_on_one_tile() {
 /// request, wait or pack of the block protocol is left outstanding on the
 /// simulator, so the difference is something only the card enforces. Parked
 /// until the card can bisect it; the 1x1 blocked program runs at 36.8 ms.
-#[ignore = "hangs on the first block on silicon; sim is green"]
+#[ignore]
 #[test]
 fn a_block_matmul_runs_on_one_tile() {
     const M: usize = 64;
@@ -9988,7 +9988,7 @@ fn a_block_matmul_runs_on_one_tile() {
 /// cb the card already runs; at (2, 2, 2) it is the hanging one. Every element
 /// is checked, so a variant that runs also says whether its pages are right.
 /// The grid is 1x1: whatever the block does is one tile's protocol.
-#[ignore = "driven by hand on the card while bisecting the 2x2 block"]
+#[ignore]
 #[test]
 fn a_block_protocol_bisect() {
     let env_of = |name: &str, default: u32| -> u32 {
@@ -10040,7 +10040,7 @@ fn a_block_protocol_bisect() {
 
 /// The reuse block's rate on the card, against the same product as the other
 /// two big-matmul tests.
-#[ignore = "hangs on the first block on silicon; sim is green"]
+#[ignore]
 #[test]
 fn a_block_matmul_runs_on_the_card() {
     const NX: u64 = 12;
@@ -10111,7 +10111,7 @@ fn a_block_matmul_runs_on_the_card() {
 /// movement's. Without this split a GMAC/s figure cannot say which of the three
 /// to attack.
 #[test]
-#[ignore = "red: INTERNAL_BUG expand-arrival; fix-owned, un-ignore on green gate"]
+#[ignore]
 fn matmul_breakdown() {
     if simulator_gap(
         "the matmul breakdown",
@@ -10205,7 +10205,7 @@ grid %nx,%ny
 /// axis and the whole row as its part of the span, so the request count is one
 /// per row and every other core is a receiver.
 #[test]
-#[ignore = "red: INTERNAL_BUG expand-arrival; fix-owned, un-ignore on green gate"]
+#[ignore]
 fn a_row_fans_out_from_its_leader() {
     // Two cores in one row: the smallest grid with a receiver beside the row's
     // leader. Every output element is still compared.
@@ -10266,7 +10266,7 @@ grid %nx,%ny
 ///
 /// `TT_HARDWARE=1 cargo test --test e2e fan_out_perf -- --exact --nocapture`
 #[test]
-#[ignore = "card only: needs the board; see the doc comment for the command"]
+#[ignore]
 fn fan_out_perf() {
     const NX: u64 = 12;
     const NY: u64 = 10;
@@ -10333,7 +10333,7 @@ grid %nx,%ny
 /// test makes — every core ends with its row leader's page — but here the only
 /// core that ever saw DRAM is the leader.
 #[test]
-#[ignore = "red: INTERNAL_BUG expand-arrival; fix-owned, un-ignore on green gate"]
+#[ignore]
 fn only_the_leaders_read_the_parameter() {
     // Two cores in one row: one leader reads, one receiver gets the page only
     // by multicast. Every output element is still compared.
@@ -10383,7 +10383,7 @@ grid %nx,%ny
 /// The fan-out down a column: `from [.., 0]` pins the pick on the row, so the
 /// leaders are row 0 and each owns its column.
 #[test]
-#[ignore = "red: INTERNAL_BUG expand-arrival; fix-owned, un-ignore on green gate"]
+#[ignore]
 fn a_column_fans_out_from_its_leader() {
     // Two cores in one column: the smallest grid with a receiver below the
     // column's leader. Every output element is still compared.
@@ -10433,7 +10433,7 @@ grid %nx,%ny
 /// A single leader for the whole grid: both pick axes are scalars, so one core
 /// owns the span and one request carries it to every other core.
 #[test]
-#[ignore = "red: INTERNAL_BUG expand-arrival; fix-owned, un-ignore on green gate"]
+#[ignore]
 fn one_leader_fills_the_grid() {
     // 2x1 is the smallest grid with a receiver: the leader is (1, 0).
     const NX: u64 = 2;
@@ -11174,7 +11174,7 @@ endloop
 }
 
 #[test]
-#[ignore = "a probe, not a gate: it is red on the card (f32 acc over 2 tiles is 390.5, not 396.5) and skipped on the simulator for the bf16-to-Dst gap; kept for the investigation it was written for"]
+#[ignore]
 fn probe_bf16_row_fold() {
     if bf16_to_dst_skip("the bf16 row fold probe") {
         return;
@@ -12927,7 +12927,7 @@ fn gate_proj_mcast(h: u32, w: u32, kb: u32) -> String {
 /// each row band's A pages read once and fanned out along the row and each
 /// column band's B pages fanned out down the column.
 #[test]
-#[ignore = "red: INTERNAL_BUG expand-arrival; fix-owned, un-ignore on green gate"]
+#[ignore]
 fn a_multicast_matmul_is_the_same_product() {
     const NX: u64 = 2;
     const NY: u64 = 2;
@@ -12985,7 +12985,7 @@ fn a_multicast_matmul_is_the_same_product() {
 ///
 /// `TT_HARDWARE=1 cargo test --test e2e a_multicast_matmul_runs_on_the_card -- --exact --nocapture`
 #[test]
-#[ignore = "card only: needs the board; see the doc comment for the command"]
+#[ignore]
 fn a_multicast_matmul_runs_on_the_card() {
     const NX: u64 = 12;
     const NY: u64 = 10;
@@ -13386,7 +13386,7 @@ fn gate_proj_mcast_band(h: u32, w: u32, kb: u32) -> String {
 /// slots, so the band can only cross the k loop in L1.
 #[test]
 #[allow(non_snake_case)]
-#[ignore = "red: CB_UNBALANCED; fix-owned, un-ignore on green gate"]
+#[ignore]
 fn a_small_band_scratch() {
     const NX: u64 = 1;
     const NY: u64 = 1;
@@ -13440,7 +13440,7 @@ fn a_small_band_scratch() {
 }
 
 #[test]
-#[ignore = "red: INTERNAL_BUG expand-arrival; fix-owned, un-ignore on green gate"]
+#[ignore]
 fn a_banded_multicast_matmul_is_the_same_product() {
     const NX: u64 = 2;
     const NY: u64 = 2;
@@ -14064,14 +14064,14 @@ fn rate_rungs_for(grid: &str, per: u64) -> (Vec<(u64, u64)>, u64) {
     (rungs, per)
 }
 
-/// The per-site read rate, walked over `rate_rungs()`: the card's own DRAM
+/// The per-site read rate, walked over `rate_rungs`: the card's own DRAM
 /// channels and NoC set the slope, and ttsim has no channel model, no timing
 /// and synchronous reads, so the number it prints there is the model's, not the
 /// part's.
 ///
 /// `TT_HARDWARE=1 cargo test --test e2e a_weight_stream_reads_at_the_cards_rate -- --exact --nocapture`
 #[test]
-#[ignore = "card only: the rate is the card's channels and NoC; see the doc comment for the command"]
+#[ignore]
 fn a_weight_stream_reads_at_the_cards_rate() {
     let (rungs, per) = rate_rungs();
     for (nx, ny) in rungs {
@@ -14084,7 +14084,7 @@ fn a_weight_stream_reads_at_the_cards_rate() {
 ///
 /// `TT_HARDWARE=1 cargo test --test e2e a_blocked_weight_stream_reads_at_the_cards_rate -- --exact --nocapture`
 #[test]
-#[ignore = "card only: the rate is the card's channels and NoC; see the doc comment for the command"]
+#[ignore]
 fn a_blocked_weight_stream_reads_at_the_cards_rate() {
     let (rungs, per) = rate_rungs();
     for (nx, ny) in rungs {
@@ -14102,7 +14102,7 @@ fn a_blocked_weight_stream_reads_at_the_cards_rate() {
 ///
 /// `TT_HARDWARE=1 cargo test --test e2e the_read_rate_a_block_size_gives -- --exact --ignored --nocapture`
 #[test]
-#[ignore = "card only: the page rate is the card's DRAM and NoC"]
+#[ignore]
 fn the_read_rate_a_block_size_gives() {
     let (rungs, per) = rate_rungs_for("1,1;12,10", 128);
     for (nx, ny) in rungs {
@@ -14120,7 +14120,7 @@ fn the_read_rate_a_block_size_gives() {
 ///
 /// `TT_HARDWARE=1 cargo test --test e2e the_read_rate_of_an_uneven_block_gives -- --exact --ignored --nocapture`
 #[test]
-#[ignore = "card only: the page rate is the card's DRAM and NoC"]
+#[ignore]
 fn the_read_rate_of_an_uneven_block_gives() {
     let (rungs, per) = rate_rungs_for("1,1;12,10", 336);
     for (nx, ny) in rungs {
@@ -15231,7 +15231,7 @@ fn the_program_cache_cuts_host_bytes_to_arguments_and_generation() {
         value
     }
     let params = [input, output];
-    // `device()` opened this test on a device with no installed ring, so this
+    // `device` opened this test on a device with no installed ring, so this
     // first launch is the full installation and the second is the ring reuse.
     // A ring is no longer tied to a grid: the descriptors name a tile's own
     // coordinate and the root, so any grid reuses the same installed ring.
@@ -16182,7 +16182,7 @@ fn i32_divide_and_remainder_are_exact_at_band_values() {
 /// `start = base*site + sel(site < rem, site, rem)`.
 ///
 /// Each site copies its own identity into every item its band names, and the
-/// whole output is read back: every item must hold exactly its owner's value
+/// whole output is read back: every item must hold exactly its caller's value
 /// (written as `site + 1`, so an untouched page cannot read as site 0), which
 /// is full coverage and no overlap at once — a missing item is zero and a
 /// doubled one leaves another zero. Three launches, 5 items over 2 sites, 7
@@ -16327,7 +16327,7 @@ fn cross_trip_pattern(pages: usize) -> Vec<u8> {
 /// `TT_HARDWARE=1 cargo test --test e2e a_cross_trip_page_cb_operation_is_exact -- --exact --ignored --nocapture`
 /// `TT_METAL_SIMULATOR=$PWD/vendor/libttsim_bh.so cargo test --test e2e a_cross_trip_page_cb_operation_is_exact -- --exact --ignored --nocapture`
 #[test]
-#[ignore = "card only: the cross-trip circular-buffer operation fault is on the card; the simulator is exact"]
+#[ignore]
 fn a_cross_trip_page_cb_operation_is_exact() {
     const TRIPS: usize = 2000;
     let want = cross_trip_pattern(TRIPS);
@@ -16561,7 +16561,7 @@ grid 1,1
 /// store, copy out }`, and the card left a couple of its output pages holding
 /// the buffer's previous content — bit-identical across two launches with
 /// different inputs, which is only possible if those pages were never written
-/// (`zyx2` NOTES, : the conv output's pages 124 and 271 identical
+/// (the conv output's pages 124 and 271 identical
 /// between two token tiles). A dropped trip is timing dependent and a clean
 /// output buffer hides it, so the test launches repeatedly with *different*
 /// inputs and requires every page to carry the launch's own answer each time.
@@ -16746,7 +16746,7 @@ endloop
 /// The last test in name order: the long launch is still running when the
 /// bound fires, and the process is not reused after it.
 #[test]
-#[ignore = "red: zz scratch probe, fails; owner removes on landing"]
+#[ignore]
 fn zz_the_install_wait_is_bounded_and_names_the_slot() {
     const SHORT: &str = "\
 %in = param f32 1024
@@ -17005,7 +17005,7 @@ grid 1,1
 /// card; `ttRelease` drops the wedged device (without touching the card) and
 /// the `ttInit` reopen is the only clear, so a fresh launch succeeds.
 #[test]
-#[ignore = "red: zz scratch probe, fails; owner removes on landing"]
+#[ignore]
 fn zz_a_timeout_latches_the_device_until_a_reopen() {
     const LONG: &str = "\
 %in = param f32 2048
@@ -17137,7 +17137,7 @@ grid 1,1
     }
 }
 
-/// The zyx2 dense staged-A shape (8 K-blocks x 8 tiles x 4 tokens, group 4):
+/// The dense staged-A shape (8 K-blocks x 8 tiles x 4 tokens, group 4):
 /// the token group is the outer loop, its 32 `A` pages fill once per group
 /// trip, and the site's tile walk consumes the resident pages. Before the
 /// bound-keyed fill scoping this refused in deadlock (`Reader: CbReserve(cb1)`
@@ -17317,7 +17317,7 @@ fn dense_staged_a_fill_is_bit_exact_on_the_simulator() {
 /// and two matmuls read the two delivered pages. It compiles clean. History:
 /// a 1-page expand in the identical skeleton was bit-exact while the 2-page
 /// form wedged the transport at generation 1 with no loops to blame
-/// (NOTES §105). **Resolved (NOTES §116):** on the newest
+///. **Resolved:** on the newest
 /// simulator this test is green in the ordinary `cargo test --test e2e` run,
 /// i.e. the 2-page expand no longer wedges; the launch-path fix closed it.
 /// The multi-page send is still the only axis changed from the green control.
@@ -17386,7 +17386,7 @@ copy 32,32 %pc [%gx] = %bo [0]
 }
 
 #[test]
-#[ignore = "WIP: multi-page expand arrival (NOTES §105); TT_INTERNAL_BUG 188 at compile — the body stays committed with its gate and runs when the transport is fixed"]
+#[ignore]
 fn zz_loop_two_page_expand_runs_on_the_simulator() {
     let text = "\
 grid 2,1
@@ -17537,7 +17537,7 @@ fn one_page_publish_shape_runs_32_pages_of_32_rows() {
 /// The largest stream the simulator's 400 000-simulated-cycle launch budget
 /// admits: 96 pages x 32 rows = 3 072 publishes. The production tap is 320
 /// pages (10 240 publishes) and cannot be reached on the simulator at all —
-/// at a raised budget it runs and verifies (NOTES), and the real shape is
+/// at a raised budget it runs and verifies, and the real shape is
 /// gated on the card by `qwen3.8-27b-tenstorrent/tests/conv_taps.rs`.
 #[test]
 fn one_page_publish_shape_runs_96_pages_of_32_rows() {
@@ -17583,7 +17583,7 @@ grid %nx,%ny
 /// of every site's page checked bit for bit.
 ///
 /// The five site counts are the element points the `Bcast` lane measured before
-/// the multicast fan-out (`NOTES.md` zyx2, `ff2c81cd`: 17.81, 23.19, 32.33,
+/// the multicast fan-out (17.81, 23.19, 32.33,
 /// 47.71, 100.33 us), so this run's numbers are directly comparable: the
 /// fan-out used to write three unicast requests a worker, and it now sends
 /// three multicasts per worker rectangle. Each row is one warm launch, then 20
@@ -17594,7 +17594,7 @@ grid %nx,%ny
 /// `SKAM_CARD_WRAPPER=1 scripts/card_run.sh --timeout 70 -- cargo test
 /// --test e2e the_launch_floor_at_each_site_count -- --exact --ignored --nocapture`
 #[test]
-#[ignore = "card only: measures the dispatch floor at 1/12/24/48/120 sites"]
+#[ignore]
 fn the_launch_floor_at_each_site_count() {
     const LAUNCHES: usize = 20;
     const PAGE: usize = 1024;
@@ -17646,7 +17646,7 @@ fn the_launch_floor_at_each_site_count() {
 /// the stored value is a `transpose`, which is the shape the chunked delta prep
 /// uses).
 ///
-/// Origin: in `prep_all_tiles` (`zyx2 252cdbc3`) the `k_dec_t`
+/// Origin: in `prep_all_tiles` the `k_dec_t`
 /// circular-buffer operation lost **only its last page**, for every head and every sub-chunk,
 /// while the identical statement two slots earlier landed; moving that loop off
 /// the body's tail made the whole body bit-exact, and `prep_all` (the same body

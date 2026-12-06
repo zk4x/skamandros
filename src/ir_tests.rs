@@ -486,8 +486,7 @@ endloop
 /// into it is a mover's DRAM write whatever the declaration says, so a read of
 /// that page in the same launch races it exactly like a `param_mut` one. The
 /// check used to require `param_mut` and missed this shape; the model's
-/// `gdn_chunk::scan_all_tiles` carries its delta state this way (`zyx2`
-/// `NOTES.md` A2).
+/// `gdn_chunk::scan_all_tiles` carries its delta state this way.
 #[test]
 fn a_copy_into_a_read_only_param_written_and_read_back_is_refused() {
     const PROGRAM: &str = "\
@@ -2757,7 +2756,7 @@ endloop
 
 /// A page index over the tile grid is **verified**, not skipped: the band
 /// kernel's base is `%site * pages`, and a constant `grid` line bounds the
-/// coordinate. One page too few is a compile-time refusal (`NOTES.md` A4).
+/// coordinate. One page too few is a compile-time refusal.
 #[test]
 fn a_grid_coordinate_page_index_is_checked_against_the_declaration() {
     const PROGRAM: &str = "\
@@ -2780,8 +2779,8 @@ copy 32,32 %po [0] = %bo [0]
 /// An index whose bound is not exact is **not** refused, even when the loose
 /// bound crosses the declaration: two tile coordinates summed are individually
 /// known but their sum's end is not the sum's end (one site's `%x` is not the
-/// other's). The check skips what it cannot decide (
-/// `NOTES.md` A4) instead of refusing a program that never leaves its tensor.
+/// other's). The check skips what it cannot decide instead of refusing a
+/// program that never leaves its tensor.
 #[test]
 fn an_inexact_page_index_over_its_pages_is_skipped_not_refused() {
     const PROGRAM: &str = "\

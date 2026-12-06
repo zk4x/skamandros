@@ -99,7 +99,7 @@ pub enum DType {
     /// whole tile has the exponent block its layout needs.
     Bf8,
     /// A 4-bit `Src` operand: the recorded `Bf4` contract
-    /// (`examples/qwen3.8-27b-tenstorrent/tests/bf4_repack_analysis.md` §6.6) —
+    /// —
     /// a 512-byte page of sign-magnitude nibbles, no exponent section
     /// (descriptor bit 5, `NoBFPExpSection`), the unpacker's forced shared
     /// exponent 129, and the Q4_0 f32 scale page as the only per-block scale.
@@ -142,7 +142,7 @@ impl DType {
         match self {
             DType::Bf8 => 1024 + 64,
             // 512 element bytes and **no** exponent section: the forced shared
-            // exponent (129) replaces it (`bf4_repack_analysis.md` §6.6, the
+            // exponent (129) replaces it (`bf4_repack_analysis.md`.6, the
             // 576-byte `tile_hw/2 + 64` file page is the rich form the card
             // does not use here).
             DType::Bf4 => 512,

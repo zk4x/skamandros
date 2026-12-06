@@ -830,7 +830,7 @@ fn alloc_dsts_inner(m: &mut MachineKernel, extend_packer_drained: bool) -> Resul
         }
     }
     // A `Dst` slot the packer drains is reused only after the packer has
-    // released it (tt-metal `tile_regs_release`, skamandros NOTES §35: "a slot
+    // released it (tt-metal `tile_regs_release`, skamandros: "a slot
     // is reused only across sections, and only after the packer's release").
     // The linear liveness scan cannot see that release: it ends the slot at the
     // packer's `SetPackOffset` read, which is correct only if the packer has
@@ -861,7 +861,7 @@ fn alloc_dsts_inner(m: &mut MachineKernel, extend_packer_drained: bool) -> Resul
             // overlaps the *same* trip's math: a body whose four `yn` values
             // all take one slot has `yn0` overwritten by `yn1`'s SFPU write
             // before the packer has read `yn0`, because the section lock lets
-            // four sections in flight (NOTES 29o-17: the ring's page 0 came
+            // four sections in flight (o-17: the ring's page 0 came
             // back as the last item's value). Extending past a later unpack
             // alone missed the later math write.
             let later_write = m
@@ -886,7 +886,7 @@ fn alloc_dsts_inner(m: &mut MachineKernel, extend_packer_drained: bool) -> Resul
     // both writes before the math reads, so it cannot see the hazard. Extend
     // each unpack-written range to the next unpack write in the same body, so
     // consecutive ones overlap and allocation gives them different slots
-    // (NOTES 29o-19: the ring's per-item `y` loads all took `dst1` and a later
+    // (o-19: the ring's per-item `y` loads all took `dst1` and a later
     // one overwrote an earlier one before math read it). A body that cannot fit
     // the extra slots falls back to the previous plan.
     for (start, end) in &spans {
@@ -1553,7 +1553,7 @@ copy 32,32 %out [0] = %bo [0]
     /// the data arena, so `plan_cbs` places them — and the encoder then has
     /// no interface entry for the 193rd buffer and refuses loudly instead of
     /// staging a table the firmware would read past. Pinned as a loud refusal
-    /// (`is_err`): the reason class is the owner's call — a caller-caused
+    /// (`is_err`): the reason class is the caller's call — a caller-caused
     /// overrun arguably deserves its own `TT_ERROR_` reason at `plan_cbs`
     /// time rather than the post-pass `TT_INTERNAL_BUG` the encoder answers
     /// with today.

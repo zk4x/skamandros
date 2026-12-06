@@ -350,7 +350,7 @@ fn the_loop_gemm_compiles_and_runs_at_scale() {
 /// `#[ignore]` because the simulator serves no host DMA; run on the card through
 /// the wrapper (one process, `timeout 70`).
 #[test]
-#[ignore = "card gate: between-generation download scale ladder (one process)"]
+#[ignore]
 fn the_between_generation_download_scale_ladder() {
     if simulated() {
         println!("simulator: no host DMA; the scale ladder is a card gate");
@@ -446,7 +446,7 @@ fn the_between_generation_download_scale_ladder() {
 /// `scripts/card_run.sh --timeout 70 -- <bin> --exact --ignored --nocapture
 ///  the_k_bisect_ladder`
 #[test]
-#[ignore = "card gate: K-per-site bisect at one site then 4x4 (one process)"]
+#[ignore]
 fn the_k_bisect_ladder() {
     if simulated() {
         println!("simulator: no host DMA; the K bisect is a card gate");

@@ -42,7 +42,7 @@ struct CbCounters {
 /// `Repeat` is a meta-op: the encoder emits the `len` ops after it `count`
 /// times (`encode.rs`), so the hardware runs the body, while a walk that treats
 /// the marker as one op sees none of its waits. The `gdn_fused` wedge sat inside
-/// one such body: the model accepted the launch and the card hung (NOTES (26)).
+/// one such body: the model accepted the launch and the card hung.
 /// Expansion here makes the model see exactly the ops the encoder emits; a
 /// nested `Repeat` is expanded inside its body first, and loops inside a
 /// repeated body become one `Loop`/`EndLoop` pair per copy, which is what the
@@ -202,7 +202,7 @@ impl Role {
                 // not stall the thread (`riscv.rs`: "`SEMPOST`: increment
                 // `sem`, saturating at 15"). A blocking post here changed the
                 // reachable states and hid a real cycle: the `gdn_fused` body
-                // (NOTES (26)) passed the model and wedged the card.
+                //  passed the model and wedged the card.
                 pace.set_sem(sem, (value + 1).min(max));
                 self.pc += 1;
                 true
@@ -888,7 +888,7 @@ mod tests {
         check(&m).expect("this circular-buffer operation completes");
     }
 
-    /// §96 cumulative-wait probe (counting half): tt-metal requires repeated
+    /// cumulative-wait probe (counting half): tt-metal requires repeated
     /// `cb_wait_front`s without an intervening pop to carry cumulative totals
     /// (`dataflow_api.h`, `cb_wait_front` doc: 8, 16, 24, 32, then one pop).
     /// This stages exactly that — Wait(1), Wait(2), Pop(2) over two pushed

@@ -5,7 +5,7 @@
 # The one way to run on the card.
 #
 # Simulator first is a protocol rule, not a wrapper feature (
-#, zyx2 AGENTS.md `4a9a8c32`): run the same binary with
+#,  `4a9a8c32`): run the same binary with
 # TT_METAL_SIMULATOR set and TT_HARDWARE unset, read the output, then run it here.
 # The card is attempted only after a sim pass or a named sim gap; there is no sim
 # mode, no recording and no sim refusal in this script.
@@ -19,23 +19,23 @@
 # Usage:
 #   scripts/card_run.sh -- <command> [args...]
 #   scripts/card_run.sh --timeout 70 -- cargo test --test e2e one_test -- --exact
-#   scripts/card_run.sh --timeout 0  -- <a step-level run the owner supervises>
+#   scripts/card_run.sh --timeout 0  -- <a step-level run is run>
 #   scripts/card_run.sh --status
 #
 # Exit codes: the command's own; 2 refused before running (lock, marker, session);
 # 124 the command timed out.
 #
 # Files, all in $SKAM_CARD_DIR (default /tmp/opencode, beside card.lock):
-#   card.wedged    written by the library on a stall, or by this script on
+#   card.wedged written by the library on a stall, or by this script on
 #                  timeout/signal; cleared only by `skam card-clear`
-#   card.session   written by the library on open, removed on a clean close
-#   card.runner    written by this script, removed when the run left neither of
+#   card.session written by the library on open, removed on a clean close
+#   card.runner written by this script, removed when the run left neither of
 #                  the two above behind
-#   card.results   one line per run (with the run log's path), plus the failure
+#   card.results one line per run (with the run log's path), plus the failure
 #                  extract and, for a killed run, the log tail
 #   card-<run>.log the run's complete stdout+stderr, live through `tee`; the
 #                  newest 200 are kept
-#   card.lock      the flock every run holds
+#   card.lock the flock every run holds
 
 set -uo pipefail
 
@@ -65,7 +65,7 @@ while [ $# -gt 0 ]; do
             ;;
         --timeout)
             shift
-            [ $# -gt 0 ] || { echo "card_run: --timeout needs seconds (0 = the owner's uncapped step run)" >&2; exit 2; }
+            [ $# -gt 0 ] || { echo "card_run: --timeout needs seconds (0 = an uncapped step run)" >&2; exit 2; }
             TIMEOUT="$1"
             ;;
         --)
@@ -91,7 +91,7 @@ fi
 
 refuse() {
     echo "card_run: refusing to run: $*" >&2
-    echo "card_run: the board belongs to the owner until it is reset and cleared with \`skam card-clear\`" >&2
+    echo "card_run: the board is busy until it is reset and cleared with \`skam card-clear\`" >&2
     exit 2
 }
 
@@ -104,13 +104,13 @@ if ! flock -w 600 9; then
 fi
 
 # The floor: a wedge marker refuses before the chip is touched, and nothing here
-# ever removes it — that is `skam card-clear`, after the owner resets the board.
+# ever removes it — that is `skam card-clear`, after the board is reset.
 [ -e "$WEDGED" ] && refuse "$WEDGED records a wedge"$'\n'"$(cat "$WEDGED")"
 
 # A session whose process is gone and with no wedge marker beside it is not
 # evidence of a wedge: the run returned an error (or was killed before it could
 # open) and the board is healthy. Reaping it is what keeps an ordinary failed
-# test from costing the next lane an owner round trip. A session whose pid is
+# test from costing the next run a round trip. A session whose pid is
 # alive still refuses.
 skam_bin() {
     if [ -n "${SKAM_BIN:-}" ] && [ -x "$SKAM_BIN" ]; then echo "$SKAM_BIN"; return; fi
@@ -128,7 +128,7 @@ reap_one() { # file, label
     [ -e "$1" ] || return 0
     [ -e "$WEDGED" ] && return 0        # evidence: never touched
     local p; p=$(session_pid "$1")
-    pid_alive "$p" && return 0          # a live owner keeps the record
+    pid_alive "$p" && return 0          # a live process keeps the record
     local bin; bin=$(skam_bin)
     if [ -n "$bin" ]; then
         SKAM_CARD_DIR="$DIR" "$bin" card-reap >/dev/null 2>&1 || true
@@ -154,7 +154,7 @@ reap_one "$RUNNER"
 # ── the library the run will load has to be the tree's ──────────────────────
 # A stale `libskamandros.so` does not announce itself: it answers with the
 # behaviour of the commit it was built from, so a session diagnoses a defect the
-# tree already contains the fix for. That happened (`zyx2` NOTES
+# tree already contains the fix for. That happened (
 # (16)): six card runs, a read-back written against a phantom race, and a
 # `TT_HOST_DMA=0` control that "fixed" it — the rebuild was the fix, and the
 # sources had never changed. The library's build id is recorded on every run
@@ -204,7 +204,7 @@ printf 'pid %s\nstarted %s\ncommand %s\n' "$$" "$(now)" "$*" > "$RUNNER" || refu
 # per-run log while the caller still sees it live, and the summary in
 # `card.results` names that log. A failing assertion's text, its left/right
 # values and the panic's file:line are then in the invocation that failed — a
-# second run to rediscover them is forbidden (zyx2 AGENTS.md, ba19baaa).
+# second run to rediscover them is forbidden.
 RUN_ID="$(date -u +%Y%m%dT%H%M%S)-$$"
 LOG="$DIR/card-$RUN_ID.log"
 : > "$LOG" || refuse "cannot write the run log $LOG"
@@ -290,7 +290,7 @@ if [ $rc -eq 124 ] || [ $rc -eq 137 ] || [ $rc -eq 143 ]; then
         echo "killed-run tail (last 40 lines of $LOG):"
         tail -40 "$LOG" | sed 's/^/  /'
     } >> "$RESULTS"
-    echo "card_run: the run was killed; $WEDGED now refuses the card until the owner resets it and runs \`skam card-clear\`" >&2
+    echo "card_run: the run was killed; $WEDGED now refuses the card until it is reset and runs \`skam card-clear\`" >&2
 fi
 
 # The runner record is removed only when the run left no evidence behind: a

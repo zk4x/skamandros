@@ -7,7 +7,7 @@
 //! `ttLaunch`, the transfers beside them). Everything else is private except
 //! [`card_state`], the card's persistent wedge state, which the `skam` binary
 //! and the card wrapper use to refuse a wedged board and to clear it only on the
-//! owner's confirmation.
+//! caller's confirmation.
 #![allow(non_snake_case)] // the C ABI's names are the caller's, not Rust's.
 
 pub mod abi;

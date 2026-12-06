@@ -774,7 +774,7 @@ pub fn setup(
         }
         out.extend(a.finish().map_err(|_| ttStatus::TT_ERROR_ENCODE)?);
     }
-    // A program is RISC-V code ending in `ret` (NOTES, "Role programs are
+    // A program is RISC-V code ending in `ret` ("Role programs are
     // RISC-V code"); the setup run is called by T0's executor like any other.
     out.push(crate::riscv::ret());
     Ok(out)
@@ -1246,7 +1246,7 @@ fn encode_unpack(
                 // *finished*, not merely been issued"). Without the drain a
                 // consumer's `cb_wait_front` can pass on the count and its
                 // `UNPACR` read the page before the packer wrote it, which is
-                // a value that moves between runs (zyx2 NOTES (28i)).
+                // a value that moves between runs.
                 out.push(
                     wait_for_packer(Before::EVERYTHING)
                         .map_err(|_| ttStatus::TT_ERROR_STALLWAIT)?,
@@ -1498,7 +1498,7 @@ const DATA_FORMAT_BF16: u32 = 5;
 /// fp32_dest_acc_en, SrcA/SrcB) or BF16 (otherwise)").
 const DATA_FORMAT_BFP8_B: u32 = 6;
 /// `DataFormat::Bfp4_b`: 4-bit sign-magnitude nibbles, no exponent section
-/// (`bf4_repack_analysis.md` §6.6; tt-metal's `tile.cpp:141` sizes the rich
+/// (`bf4_repack_analysis.md`.6; tt-metal's `tile.cpp:141` sizes the rich
 /// page `tile_hw/2 + 64`, the card form here is the 512-byte block with the
 /// forced shared exponent 129 and descriptor bit 5 `NoBFPExpSection`).
 const DATA_FORMAT_BFP4_B: u32 = 7;
@@ -1644,7 +1644,7 @@ fn src_unpack_config(
     let add_dest_cntr = u32::from(add_dest_cntr);
     // A bf4 page carries no exponent section: bit 5 (`NoBFPExpSection`) and
     // the forced shared exponent 129 replace it (`bf4_repack_analysis.md`
-    // §6.6; `UNPACR_Regular.md:133,675` — with `Force_shared_exp` set the
+    //.6; `UNPACR_Regular.md:133,675` — with `Force_shared_exp` set the
     // exponent stream is not walked at all, so the 512-byte block is the whole
     // page). The exponent is the power-of-two scale the nibbles recover to.
     let mut descriptor = tile_descriptor(l1_format(dtype), 16, 16, 4);
@@ -4722,7 +4722,7 @@ mod tests {
     /// A `bf4` `Src` unpack carries its whole scale in the config: the forced
     /// shared exponent 129 with `REG2_Force_shared_exp` set, and descriptor
     /// bit 5 (`NoBFPExpSection`) on, because the 512-byte page has no exponent
-    /// block (`bf4_repack_analysis.md` §6.6). A missing `Force_shared_exp`
+    /// block. A missing `Force_shared_exp`
     /// would make the unpacker walk an exponent stream that is not there, and
     /// a missing bit 5 is the same page read as if it had one.
     #[test]

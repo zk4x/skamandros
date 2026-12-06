@@ -7,7 +7,7 @@
 //! inline and ends in `ret`.
 //!
 //! This replaces the staged-program pusher (`role_t0`) for a compiler that
-//! emits the RISC-V itself, as zyx's NOTES describes and tt-metal does.
+//! emits the RISC-V itself, as zyx's describes and tt-metal does.
 
 #![no_std]
 #![no_main]

@@ -103,7 +103,7 @@ pub fn run_exec(mb: Mailbox, icache_mask: u32) -> ! {
             // The download list's ID is drained first: `CLEAR_OUTSTANDING` under
             // a request that is still in flight underflows the 8-bit counter
             // (it wraps silently) and wedges that ID for good -- the class a
-            // host list between generations exposed (NOTES §114). A download
+            // host list between generations exposed. A download
             // publishes `DONE` only after its own wait, and this covers the
             // error path and any ack that outlived it.
             if dispatch {
@@ -321,7 +321,7 @@ fn service_downloads() {
     // outstanding counter the wait drains (`tt_isa::…::niu`), so the list's
     // reads are counted and drained explicitly before DONE: a read response
     // still in flight when the next generation's `noc::reset` clears this ID
-    // would decrement a zero 8-bit counter and wedge it (NOTES §114).
+    // would decrement a zero 8-bit counter and wedge it.
     let read_base = crate::noc::read_responses();
     let mut reads_issued = 0u32;
     let mut code = 0u32;

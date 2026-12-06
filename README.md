@@ -173,7 +173,7 @@ the run is killed instead of returning:
 
 ```bash
 scripts/card_run.sh -- cargo test --test e2e one_test -- --exact
-scripts/card_run.sh --timeout 0 -- <a step-level run the owner supervises>
+scripts/card_run.sh --timeout 0 -- <a step-level run is run>
 scripts/card_run.sh --status              # read the state, touch nothing
 ```
 
@@ -193,7 +193,7 @@ The state lives in `$SKAM_CARD_DIR` (default `/tmp/opencode`, beside
 
 `ttInit` returns `TT_ERROR_DEVICE_WEDGED` while either `card.wedged` or
 `card.session` exists, quoting the file and touching no device. A refusal is not
-a reset. After a person has reset the board, the owner confirms and the state is
+a reset. After a person has reset the board, the reset is confirmed and the state is
 cleared by hand:
 
 ```bash

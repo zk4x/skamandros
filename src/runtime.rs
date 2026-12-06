@@ -835,7 +835,7 @@ enum Cell {
         generation: u32,
         /// B's read pointer after it consumes this slot: the host refuses at
         /// once if B has already passed the slot while its done word still
-        /// holds a different generation (the lost-done class, `NOTES.md` §119).
+        /// holds a different generation.
         slot_after: u32,
     },
 }
@@ -2070,7 +2070,7 @@ fn run_begin(
         // download kept the *previous* module's base and landed inside this
         // one's arena (the band's 0x51400 against a plan ending at 0x58660),
         // overwriting the cbs and the pristine interface table the firmware
-        // does not re-read on a same-module relaunch (NOTES §119/§121).
+        // does not re-read on a same-module relaunch.
         device.note_staging(
             module.staging_at,
             module.staging_bytes,

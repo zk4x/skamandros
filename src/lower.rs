@@ -49,7 +49,7 @@ pub const LOCK_SEMS: [(u8, u8); 1] = [(SEM_MATH_PACK, 0)];
 // The l1_semaphore is one 4-byte word per carried circular-buffer operation entry. Eight words held
 // every body that fit until the per-write `Math -> Unpack` reuse semaphores (one
 // per unpack-written `Dst` a body packs) pushed the fused linear-attention body
-// to nine; sixteen keeps the arena's own 4-byte granularity (NOTES 29o-19).
+// to nine; sixteen keeps the arena's own 4-byte granularity.
 pub const L1_SEMS: u8 = 16;
 /// Host L1 semaphore ids this launch already uses. None: see [`L1_SEMS`].
 pub const L1_SEMS_RESERVED: u8 = 0;
@@ -693,7 +693,7 @@ fn prepare(k: &Kernel, data_base: u32) -> Result<(Plan, MachineKernel, Alloc), t
     // arrival-flag multicast and the credit protocol): the words its
     // leaders and receivers share. Nothing is detected — a copy the
     // program wrote local stays local, and only an `expand` fans out
-    // (AGENTS.md, "One lowering per op").
+    // ("One lowering per op").
     for (at, op) in k.ops() {
         if matches!(op, Op::Expand { .. } | Op::ExpandPull { .. }) {
             plan.expand.insert(at, plan.expand.len());
@@ -1102,9 +1102,9 @@ fn lower_with(k: &Kernel, data_base: u32, target: Target) -> Result<MachineKerne
     // would emit no GOT wait and no DONE count, and the next trip's DONE
     // wait would hang. Refused loudly; the silent skip is never correct.
     // (The per-site consumption <= arrival count holds structurally — a
-    // consumption moves an appended entry — and `loops.len()` is the trip
+    // consumption moves an appended entry — and `loops.len` is the trip
     // index: same static body means same trip template. Cross-loop trip-rate
-    // equality stays runtime, per §69.)
+    // equality stays runtime, per.)
     let mut expanded_cbs: BTreeSet<Cb> = BTreeSet::new();
     for (_, op) in k.ops() {
         if let Op::Expand { src, .. } | Op::ExpandPull { src, .. } = *op {
@@ -1305,14 +1305,14 @@ fn lower_with(k: &Kernel, data_base: u32, target: Target) -> Result<MachineKerne
             // section while the packer is still reading it. A `WaitPacker`
             // before the get compiles and is neutral on the ring fixture but
             // is not encoded on the Quasar pack path, so it is not emitted
-            // here yet (NOTES 29o-17).
+            // here yet.
             Op::PackUnlock => {
                 // tt-metal's `_llk_pack_dest_section_done_` waits for the
                 // packer to finish before its `SEMGET` ("wait for pack to
                 // finish", `llk_pack_common.h:66-70`): the `PACR`s are
                 // asynchronous, so the get alone hands the section back while
                 // the packer may still be reading `Dst`. The Quasar pack path
-                // has no `WaitPacker` encoding yet (NOTES 29o-17), so the
+                // has no `WaitPacker` encoding yet, so the
                 // Blackhole form carries it.
                 if target == Target::Blackhole {
                     m.push(Core::Pack, MirOp::WaitPacker);
@@ -2416,7 +2416,7 @@ fn lower_with(k: &Kernel, data_base: u32, target: Target) -> Result<MachineKerne
                     // The bit and shift ops are raw 32-bit words, and the
                     // comparisons order sign-magnitude, which an `i32` lane is
                     // only where its element is non-negative (the integer-
-                    // comparison gap zyx2's `TODO.md` records). The unfold's
+                    // comparison gap (`TODO.md` records). The unfold's
                     // `!= 0` tests a masked 0/1, so that is exact.
                     crate::ir::DType::I32
                         if matches!(
@@ -4197,7 +4197,7 @@ fn transpose_dst(m: &mut MachineKernel, reg: Dst) -> Result<(), ttStatus> {
     m.push(Core::Math, MirOp::WaitSrcValid);
     let hold = 1u32;
     // The low 16 bits of every face go to `SrcA`, transposed. tt-metal's
-    // `ckernel_template::run()` walks the four faces; the `srca` operand steps
+    // `ckernel_template::run` walks the four faces; the `srca` operand steps
     // by sixteen per face.
     m.push(Core::Math, MirOp::SrcAFormat { format: 5 });
     for face in 0..4u32 {
@@ -6311,7 +6311,7 @@ fn sfp_ge(role: &mut Vec<MirOp>, a: LReg, b: LReg, d: LReg) {
     });
 }
 
-/// `d = cond != 0 ? t : f`, lanewise. `d = f` first, then the lane flags from
+/// `d = cond != 0 ? t: f`, lanewise. `d = f` first, then the lane flags from
 /// the condition (a lane bool is `-1`/`0`, and `SFPGT` against the zero lane
 /// turns `-1` into a set flag), then `d = t` only where the flag is set.
 fn sfp_select(role: &mut Vec<MirOp>, cond: LReg, t: LReg, f: LReg, d: LReg) {
@@ -6328,7 +6328,7 @@ fn sfp_select(role: &mut Vec<MirOp>, cond: LReg, t: LReg, f: LReg, d: LReg) {
     role.push(SFPENCC_OFF);
 }
 
-/// `d = a > b ? a : b`. With the flags set to `a > b`, the destination takes
+/// `d = a > b ? a: b`. With the flags set to `a > b`, the destination takes
 /// `b` everywhere and `a` where the flag holds.
 fn sfp_max(role: &mut Vec<MirOp>, a: LReg, b: LReg, d: LReg) {
     role.push(MirOp::SfpMov { a: b, d });
@@ -6343,7 +6343,7 @@ fn sfp_max(role: &mut Vec<MirOp>, a: LReg, b: LReg, d: LReg) {
     role.push(SFPENCC_OFF);
 }
 
-/// `d = a < b ? a : b`, the mirror: the destination takes `b` everywhere and
+/// `d = a < b ? a: b`, the mirror: the destination takes `b` everywhere and
 /// `a` where `b > a`, i.e. where `a` is the smaller.
 fn sfp_min(role: &mut Vec<MirOp>, a: LReg, b: LReg, d: LReg) {
     role.push(MirOp::SfpMov { a: b, d });
@@ -6398,7 +6398,7 @@ fn convert_image(from: crate::ir::DType, to: crate::ir::DType, bits: u32) -> Opt
         (a, b) if a == b => Some(bits),
         // A bf16 element is already the f32 image (it widened to reach the lane).
         (crate::ir::DType::Bf16, crate::ir::DType::F32) => Some(bits),
-        // zyx's `bf16::from_f32`: `(x.to_bits() >> 16) as u16`, widened back.
+        // zyx's `bf16::from_f32`: `(x.to_bits >> 16) as u16`, widened back.
         (crate::ir::DType::F32, crate::ir::DType::Bf16) => Some((bits >> 16) << 16),
         _ => None,
     }
@@ -7510,7 +7510,7 @@ fn sin_cos_body(
             d: n,
         });
         sfp_gt(role, n, zero, n);
-        // `base = odd ? odd_core : even_core`, then `out = neg ? -base : base`.
+        // `base = odd ? odd_core: even_core`, then `out = neg ? -base: base`.
         let (odd_core, even_core) = if cos { (rest, tmp) } else { (tmp, rest) };
         sfp_select(role, nf, odd_core, even_core, r);
         role.push(MirOp::LaneConst {
@@ -8211,7 +8211,7 @@ pub(crate) fn check_param_pages(k: &Kernel) -> Result<(), ttStatus> {
     /// parameter's last page would refuse a program that never leaves it, and a
     /// false refusal is a broken gate. The measured case is the band prologue:
     /// `start` and `per` are each exact but their *sum* is not, because the
-    /// site with the larger `per` has the smaller `start` (`NOTES.md` A4). An
+    /// site with the larger `per` has the smaller `start`. An
     /// inexact over-reach is counted with the unbounded indices — the check
     /// skips what it cannot decide
     #[derive(Clone, Copy)]
@@ -8312,7 +8312,7 @@ pub(crate) fn check_param_pages(k: &Kernel) -> Result<(), ttStatus> {
                 // `grid` line is constant, which is every band kernel this
                 // library emits: a page base of the form `%site * pages` is
                 // bounded, not unknown. Without this a band program's every
-                // page index was left unverified and counted (`NOTES.md` A4).
+                // page index was left unverified and counted.
                 Op::GridCoord { axis } => {
                     let (gx, gy) = self.grid?;
                     let extent = if axis == 0 { gx } else { gy };
@@ -8567,7 +8567,7 @@ pub(crate) fn check_param_pages(k: &Kernel) -> Result<(), ttStatus> {
             // usual case; a band loop's bound is `%per = base + (site < rem)`,
             // which is not a literal but has a known upper end, and using it
             // is sound. Without this every band loop's induction was unknown
-            // and so was every page index it fed (`NOTES.md` A4).
+            // and so was every page index it fed.
             let base = Ctx {
                 k,
                 induction: &induction,
@@ -9704,13 +9704,13 @@ fn site_addr(
 /// push hook increments PACKED for exactly its paired sites, and the load
 /// arm keeps the arrival FIFO to itself — one arrival per expand, consumed
 /// once by its load. Sharing one FIFO between the two hooks starved half
-/// the sites (zyx2 KERNELS.md 286fee68: 8 arrivals against 16 required
+/// the sites ( KERNELS.md 286fee68: 8 arrivals against 16 required
 /// consumptions, odd-site PACKED waits unsatisfiable on trip 1). A cb with
 /// unequal expand/push counts pairs the first of each in order and leaves
 /// the rest unclaimed (status quo for those shapes: an unpaired expand's
 /// PACKED wait is only satisfiable when its leader path never runs with a
 /// non-zero remote count, which depends on runtime coordinates, so no
-/// compile-time refusal can name it — see NOTES).
+/// compile-time refusal can name it — see ).
 fn pair_expand_pushes(
     k: &Kernel,
     cb_of: &BTreeMap<OpId, Cb>,
@@ -11896,10 +11896,10 @@ fn emit_request_quasar(
 }
 
 /// The mover's NoC barrier: wait until every request this core issued has
-/// completed. It is tt-metal's `noc_async_read_barrier()` before `push_back`
+/// completed. It is tt-metal's `noc_async_read_barrier` before `push_back`
 /// (`reader_bmm_tile_layout.cpp:110`) and before a multicast send
 /// (`reader_bmm_tile_layout_in0_sender_padding_metal2.cpp:352-353`), and its
-/// `noc_async_write_barrier()` before `pop_front`: a page changes hands only
+/// `noc_async_write_barrier` before `pop_front`: a page changes hands only
 /// when the NoC is done with it.
 ///
 /// That is why a request is not drained when it is issued. Issuing several and
@@ -11911,7 +11911,7 @@ fn drain_niu(m: &mut MachineKernel, core: Core) {
     let op = match core {
         // The unpacker's cb is filled by the reader's DRAM reads, so the page
         // may only be published once those reads have answered: tt-metal's
-        // `noc.async_read_barrier()` before `push_back`
+        // `noc.async_read_barrier` before `push_back`
         // (`reader_bmm_tile_layout_in0_sender_padding_metal2.cpp:352`).
         Core::Reader => niu_drain(),
         // The writer's pages are released only once its DRAM writes have been
@@ -12536,7 +12536,7 @@ endloop
     /// A packed-scale page-read scalar (`load 1,1`) feeding a lane op stages
     /// like a computed scalar: the unpacker evaluates the read per trip of
     /// the use loop and replicates the word. Fixture:
-    /// `programs/fp8_gather_f0.ir`, emitted verbatim by zyx2 qwen35-tt's
+    /// `programs/fp8_gather_f0.ir`, emitted verbatim by qwen35-tt's
     /// `embed::gather_fp8_program(4, 5120, 0)` (field 0 of the fp8
     /// embedding gather: `%sc` is lane `(v%8)*4` of the packed scale row,
     /// `%sv = mul %vv %sc` its lane use).

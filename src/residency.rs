@@ -25,7 +25,7 @@
 //! is not in the consumers' trip, is not this shape and is left untouched for
 //! the later passes to refuse with their own reasons. The shared-resident
 //! form (one publish, N free re-reads) needs the block rule to stop a `Load`
-//! from consuming (§37 of NOTES.md); until that lands this is the form.
+//! from consuming; until that lands this is the form.
 
 use std::collections::BTreeMap;
 
@@ -348,7 +348,7 @@ endloop
         // Full-compile proof lives on the real body: /tmp/l1.ir (the
         // prefill L1-partials program) passes `sync_cbs`, `lock_dst`,
         // `verify`, lowering, `fuse_bodies`, `licm` and `alloc` with this
-        // pass, refusing only in `reg_sync` (see NOTES §53).
+        // pass, refusing only in `reg_sync`.
     }
 
     #[test]

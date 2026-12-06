@@ -276,7 +276,7 @@ pub fn reg_sync(m: &mut MachineKernel) -> Result<(), ttStatus> {
         // in flight at its own `MVMUL` but until the next `WAIT_MATRIX` that
         // drains the unit, so a consumer released at the `MVMUL` can read a
         // `Dst` the unit is still writing (the pack of a `sum`/matmul that
-        // follows a loop read the loop's last tile; NOTES 29o-9..16).
+        // follows a loop read the loop's last tile; o-9..16).
         let mut touched: Vec<(Dst, bool, usize)> = Vec::new();
         match *op {
             MirOp::Setdst { reg } => target = Some(reg),
@@ -513,7 +513,7 @@ pub fn reg_sync(m: &mut MachineKernel) -> Result<(), ttStatus> {
             // while the loop still needs its last trip's value. tt-metal's
             // `tile_regs_release` before the next `tile_regs_acquire`
             // (`tt_metal/hw/inc/api/compute/reg_api.h`): the release is posted
-            // once the section is drained, and the next owner waits for it.
+            // once the section is drained, and the next writer waits for it.
             // Datum: `a_pack_written_rmw_ring_returns_each_page` -- page 0 (the
             // epilogue's `dst0`) came back as page 2's value because the
             // epilogue's unpack wrote `dst0` while the loop's last trip still
@@ -996,7 +996,7 @@ pub fn reg_sync(m: &mut MachineKernel) -> Result<(), ttStatus> {
         // after `packrows` lets the next unpacker write the slot the packer is
         // still reading. `WaitPacker` is inserted by this pass (the release is
         // a `MirOp` it mints); the Blackhole pack path encodes it, a Quasar
-        // kernel has no such op (NOTES 29o-17), so the gate is the target.
+        // kernel has no such op, so the gate is the target.
         // Datum: `a_pack_written_rmw_ring_returns_each_page` page 0 came back
         // as page 3's raw value (the unpack item3's write landed inside the
         // pack engine's read of dst5, math item3's result landed after it).
@@ -1813,7 +1813,7 @@ copy 32,32 %out [0] = %b0 [0]
     /// Pack sem6). `reg_sync` lays the release first; the guard still gates
     /// the post.
     ///
-    /// Fixture: `programs/prefill_chunk_c40.ir`, emitted by zyx2's qwen35-tt
+    /// Fixture: `programs/prefill_chunk_c40.ir`, emitted by 's qwen35-tt
     /// `q4_0::gemm4_prefill_chunk_program(160, 544, 32, 4, 40, 0)` (5072
     /// bytes). The body still refuses in deadlock (a second, loop-nested site
     /// with the same shape, reported separately), so this test pins the
@@ -1962,7 +1962,7 @@ copy 32,32 %out [0] = %b0 [0]
     /// hoisted before the *outer* loop: hoisting it to the inner body's start
     /// ran it once per token, so the second token waited on sem0 with the
     /// unpacker already finished (`TT_ERROR_CB_DEADLOCK`). Fixture:
-    /// `programs/bfp8_gather_rows.ir` is zyx2's qwen35-tt
+    /// `programs/bfp8_gather_rows.ir` is 's qwen35-tt
     /// `embed::gather_rows_bfp8_program(128, 512, 5)` verbatim (1022 bytes).
     #[test]
     fn a_loop_invariant_unpack_reads_its_post_once_outside_both_loops() {
@@ -1986,7 +1986,7 @@ copy 32,32 %out [0] = %b0 [0]
     /// over the Sync Unit's seven semaphores. The l1_semaphore holds that edge's
     /// single semaphore on its own word and the deadlock model accepts the launch.
     ///
-    /// Fixture: `programs/ksplit_c4.ir`, emitted by zyx2's qwen35-tt
+    /// Fixture: `programs/ksplit_c4.ir`, emitted by 's qwen35-tt
     /// `q4_0::gemm4_fused_bf16_program(544, 160, 0, 4)`.
     #[test]
     fn one_over_edge_rides_one_l1_word() {
@@ -2081,13 +2081,13 @@ copy 32,32 %out [0] = %b0 [0]
     /// filled by 8 pushes in a later loop. The k-th expand pairs with the
     /// k-th push in program order, so the packer increments every site's
     /// PACKED word once per trip. The shared-FIFO form starved the odd
-    /// sites (their PACKED waits never met: the tile-(1,2) wedge, zyx2
+    /// sites (their PACKED waits never met: the tile-(1,2) wedge,
     /// KERNELS.md 286fee68); this form emits one PACKED increment per site
     /// on Pack. The site_base triple (LoadArg MCAST_SITES, Li site*96, Add)
     /// names the site, the site_addr triple (Add d,s,Zero, Li 20, Add d,d,c)
     /// names the word. `paced` already proves the semaphore budget green.
     ///
-    /// Fixture: `programs/ksplit_c2.ir`, emitted by zyx2's qwen35-tt
+    /// Fixture: `programs/ksplit_c2.ir`, emitted by 's qwen35-tt
     /// `q4_0::gemm4_fused_bf16_program(544, 160, 0, 2)` (5926 bytes).
     #[test]
     fn ksplit_push_hook_covers_every_site() {
@@ -2136,7 +2136,7 @@ copy 32,32 %out [0] = %b0 [0]
     /// lowering: the c2 fixture with its first expand deleted has eight loads
     /// against seven expands, so the last load finds an empty FIFO and would
     /// emit no GOT wait and no DONE count while the reader's next-trip DONE
-    /// wait stands (zyx2 KERNELS.md 286fee68: the old shared FIFO hid this as
+    /// wait stands ( KERNELS.md 286fee68: the old shared FIFO hid this as
     /// a silent skip). The intact fixture still lowers — the sibling test
     /// above pins the Pack side, this one pins the load side.
     #[test]

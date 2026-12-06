@@ -7,8 +7,8 @@
 //! is compiled once and installed by one untimed launch, then the timed loop
 //! runs `SKAM_PERF_LAUNCHES` (default 20) hot launches and prints every one.
 //!
-//! Two shapes of the same measurement, because the two halves have different
-//! owners:
+//! Two shapes of the same measurement, because the two halves take different
+//! paths:
 //!
 //! - `sync`: `ttLaunch` (stage + start + wait the completion), the shipped
 //!   synchronous path;

@@ -4,7 +4,7 @@
 //! The card wrapper's host-side contract, exercised without a card.
 //!
 //! `scripts/card_run.sh` is the only way a run reaches the board, so the parts
-//! an agent relies on when a run fails are tested here: the run's complete
+//! a caller relies on when a run fails are tested here: the run's complete
 //! output is kept in a per-run log, the summary line names that log, the
 //! failure extract is in `card.results` beside it, a killed run still writes the
 //! wedge marker and its log tail, and the log directory stays bounded. None of

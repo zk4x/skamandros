@@ -49,7 +49,7 @@ fn main() {
             tt_isa::arch::blackhole::mailbox::launch::BASE + t * tt_isa::arch::blackhole::mailbox::launch::STRIDE,
         );
     }
-    // The role executors (NOTES "Role programs are RISC-V code"): the same
+    // The role executors: the same
     // slots the pushers took, each with its own role mailbox.
     for (bin, script, t) in [
         ("exec_t0", "link_role_t0.x", 0),

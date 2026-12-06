@@ -3,7 +3,7 @@
 
 //! The host's read rate off a striped tensor, through the shipped C ABI.
 //!
-//! The measured law this gates (`zyx/NOTES.md`, "Perf attribution of the
+//! The measured law this gates ("Perf attribution of the
 //! ~19-20.6 ms fenced class"): a D2H copy through the BAR window costs
 //! 99.6 us per 4 KiB interleave page, flat from 1 to 256 pages (41.1 MB/s),
 //! because every page is an uncached host load through a retargeted TLB
@@ -346,7 +346,7 @@ fn the_card_reads_back_after_a_launch() {
     }
 }
 
-/// The green-direction control for NOTES §114: three launches with **no** host
+/// The green-direction control for: three launches with **no** host
 /// list between them, then the answer download. A wedge here is the launch
 /// path, not a download between generations.
 ///
@@ -354,7 +354,7 @@ fn the_card_reads_back_after_a_launch() {
 /// `TT_HARDWARE=1 LD_LIBRARY_PATH=target/release timeout 70 <bin> --exact
 /// the_card_downloads_only_after_the_last_launch --nocapture`
 #[test]
-#[ignore = "card gate: download only after the last launch (NOTES §114)"]
+#[ignore]
 fn the_card_downloads_only_after_the_last_launch() {
     if std::env::var_os("TT_METAL_SIMULATOR").is_some() {
         println!("simulator: no host DMA");
@@ -395,7 +395,7 @@ fn the_card_downloads_only_after_the_last_launch() {
     assert!(hot < 10_000.0, "the post-batch read is not the DMA path");
 }
 
-/// The wedge reproducer from NOTES §114, on this harness: three launches on the
+/// The wedge reproducer from, on this harness: three launches on the
 /// **on-card dispatcher** with a 192-page download after each, which is the
 /// case that wedged twice on the Bf8 `192x160` body. Green here is the element
 /// that the repair flips the failure, not merely that the control stays green.
@@ -404,7 +404,7 @@ fn the_card_downloads_only_after_the_last_launch() {
 /// `TT_HARDWARE=1 LD_LIBRARY_PATH=target/release timeout 70 <bin> --exact
 /// --ignored the_card_downloads_between_generations --nocapture`
 #[test]
-#[ignore = "card gate: download between generations, unchanged dispatcher (NOTES §114 reproducer)"]
+#[ignore]
 fn the_card_downloads_between_generations() {
     if std::env::var_os("TT_METAL_SIMULATOR").is_some() {
         println!("simulator: no host DMA");
@@ -436,7 +436,7 @@ fn the_card_downloads_between_generations() {
     abi.unload(module);
 }
 
-/// The second deciding run for NOTES §114: `SKAM_NO_DISPATCH=1` (the host
+/// The second deciding run for: `SKAM_NO_DISPATCH=1` (the host
 /// starts every tile; no on-card ring) with the same download between
 /// generations. Green here and red with the dispatcher points at the ring
 /// path, not the download list's transaction id.
@@ -445,7 +445,7 @@ fn the_card_downloads_between_generations() {
 /// `SKAM_NO_DISPATCH=1 TT_HARDWARE=1 LD_LIBRARY_PATH=target/release timeout 70
 /// <bin> --exact the_card_downloads_with_the_host_dispatcher --nocapture`
 #[test]
-#[ignore = "card gate: SKAM_NO_DISPATCH=1 with a download between generations (NOTES §114)"]
+#[ignore]
 fn the_card_downloads_with_the_host_dispatcher() {
     if std::env::var_os("TT_METAL_SIMULATOR").is_some() {
         println!("simulator: no host DMA");
@@ -489,7 +489,7 @@ fn the_card_downloads_with_the_host_dispatcher() {
 /// `scripts/card_run.sh --timeout 70 -- <bin> --exact --ignored --nocapture
 ///  the_card_downloads_more_than_one_megabyte_across_chunks`
 #[test]
-#[ignore = "card gate: >1 MiB download across three chunks (position-dependent words)"]
+#[ignore]
 fn the_card_downloads_more_than_one_megabyte_across_chunks() {
     if std::env::var_os("TT_METAL_SIMULATOR").is_some() {
         println!("simulator: no host DMA; the >1 MiB read is a card gate");

@@ -3,7 +3,7 @@
 //! # What this runtime does not have
 //!
 //! * **No `ebreak` on panic.** `ebreak` halts the core and requires an external
-//!   agent to resume it, so it cannot back Rust's abort path — a panicking core
+//!   debugger to resume it, so it cannot back Rust's abort path — a panicking core
 //!   would simply stop, indistinguishable from one that never started. Instead
 //!   [`panic`] publishes [`status::PANICKED`] and a code to the L1 mailbox, then
 //!   spins, so the host can report *why* rather than timing out.
@@ -210,7 +210,7 @@ pub fn cycles() -> u32 {
 /// Halt without halting the core.
 ///
 /// A real halt would need `ebreak`, which cannot be resumed without an external
-/// agent. Spinning keeps the core in a state the host can still inspect.
+/// debugger. Spinning keeps the core in a state the host can still inspect.
 ///
 /// Deliberately *not* `core::hint::spin_loop()`. On RISC-V that emits `pause`,
 /// which is Zihintpause — an extension `InstructionSet.md` does not list among

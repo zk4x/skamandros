@@ -216,7 +216,7 @@ fn row_lanes(tile: &[f32]) -> Vec<f32> {
 }
 
 #[test]
-#[ignore = "red until the even+odd lane walk and the 2-row pack land"]
+#[ignore]
 fn neg_row_probe() {
     let host = row_tile();
     let got = run_text(NEG_ROW, &host);
@@ -236,7 +236,7 @@ fn neg_row_probe() {
 }
 
 #[test]
-#[ignore = "row-page round-trip twin of the neg gate"]
+#[ignore]
 fn neg_row_identity() {
     let host = row_tile();
     let got = run_text(NEG_ROW_IDENTITY, &host);
@@ -253,7 +253,7 @@ fn neg_row_identity() {
 }
 
 #[test]
-#[ignore = "copy-only twin: reader+writer without unpack/pack"]
+#[ignore]
 fn neg_row_copyonly() {
     let host = row_tile();
     let got = run_text(NEG_ROW_COPYONLY, &host);

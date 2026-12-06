@@ -104,7 +104,7 @@ fn download_plan(total: usize, chunk_bytes: usize) -> Vec<(usize, usize, usize)>
 /// module owns, `[program_end, plan_end)`, on the transfer tile.
 ///
 /// `None` (no module staged) can reach nothing: nothing has planned L1. This is
-/// the library-level gate for the phase-8 class (NOTES §119/§121): the staging
+/// the library-level gate for the phase-8 class: the staging
 /// base is the module's own plan end, so a base below it is a stale record.
 fn download_reaches_module(at: u64, plan: Option<(u64, u64)>) -> bool {
     plan.is_some_and(|(program_end, plan_end)| at >= program_end && at < plan_end)
@@ -271,7 +271,7 @@ impl Device {
     /// ([`Device::staging_region`]), never by a fixed arena floor: the floor is
     /// below the module's own cbs, so a chunk staged there overwrote the CB
     /// interface and the module's buffers, and the reader stalled on its third
-    /// launch (NOTES §119). A module that leaves less room than one page reads
+    /// launch. A module that leaves less room than one page reads
     /// through the window instead, because a chunk below a page cannot be
     /// formed.
     ///
@@ -300,7 +300,7 @@ impl Device {
         // longer describes this tile (a reused ring used to skip the note) and
         // the pages would land on the module's cbs and interface tables -- the
         // clobber the firmware does not repair on a same-module relaunch
-        // (NOTES §119/§121). Refused here, before the list is staged and before
+        //. Refused here, before the list is staged and before
         // any core runs it, naming both ranges and the module. The check is one
         // compare against the recorded plan: no device cost.
         if let Some(plan) = self.staged_module() {
@@ -879,7 +879,7 @@ mod tests {
         assert_eq!(out, src, "a room-sized chunk carries every byte once");
     }
 
-    /// The gate for the phase-8 class (NOTES §119/§121): a download whose staged
+    /// The gate for the phase-8 class: a download whose staged
     /// base is below the installed module's plan end lands on the module's cbs
     /// and pristine interface table, which the firmware does not re-read on a
     /// same-module relaunch. The stale record is what a reused ring used to

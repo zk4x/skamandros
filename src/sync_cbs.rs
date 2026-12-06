@@ -1709,7 +1709,7 @@ impl Kernel {
                 // partial read re-reads resident pages and shares the group.
                 let above_body = consumer.stack.len() > producer_depth;
                 // A **carried** cb: the body itself rewrites the pages it reads
-                // (a loop-carried spill at any width, `zyx2` NOTES "the carry").
+                //.
                 // Its circular-buffer operation belongs inside the trip: the release goes right
                 // after the last read, and the body's own write reserves the
                 // pages the release frees. Hoisting the release to the loop's end
@@ -1875,7 +1875,7 @@ impl Kernel {
             // loop over named slots: every slot's write keeps its own
             // reserve+push, so every trip's wait is satisfiable, and the trip
             // order is the program's own — the balance and deadlock prove the
-            // totals and the order). Reversed invariant 3 (zyx2 NOTES): this
+            // totals and the order). Reversed invariant 3: this
             // class must compile, not refuse `TT_TODO_CB_MULTI_WRITE_OUTSIDE_LOOP`.
             // A cb without a stated block keeps a circular-buffer operation per read, and so does a
             // partial read of a block cb. The circular-buffer operation is the pages the read
@@ -1985,7 +1985,7 @@ impl Kernel {
                     .is_some_and(|paths| paths.contains(&empty))
                 && p.taken_over.contains_key(&cb);
             if prologue_fill {
-                // The fill is the owner's prologue only while it precedes the
+                // The fill is the producing prologue only while it precedes the
                 // scope that pushes and pops the page. The same copy after that
                 // scope is a second producer: the page it writes was handed back,
                 // and the loop's own push/pop already rotated it, so its data is
@@ -3298,7 +3298,7 @@ copy 32,32 %out [0] = %bo [0]
         );
     }
 
-    /// §96 cumulative-wait probe: tt-metal's CB contract
+    /// cumulative-wait probe: tt-metal's CB contract
     /// (`tt_metal/hw/inc/api/dataflow/dataflow_api.h`, `cb_wait_front` doc)
     /// requires repeated waits without an intervening pop to carry cumulative
     /// totals (8, 16, 24, 32, then one pop of 32 — never 8, 8, 8, 8).
@@ -3920,10 +3920,10 @@ endloop
     /// trip waits for and releases exactly the pages it moves; every slot's
     /// write keeps its own reserve+push, so every trip's wait is satisfiable,
     /// and the trip order is the program's own. The balance and deadlock prove
-    /// the totals and the order. Reversed invariant 3 (zyx2 NOTES): this class
+    /// the totals and the order. Reversed invariant 3: this class
     /// must compile, not refuse `TT_TODO_CB_MULTI_WRITE_OUTSIDE_LOOP`.
     ///
-    /// Fixture: `programs/gdn_half1_loop.ir`, emitted by zyx2's qwen35-tt
+    /// Fixture: `programs/gdn_half1_loop.ir`, emitted by 's qwen35-tt
     /// `gdn_fused::fused_first_half_program(48)` (32803 bytes). The gate is the
     /// full compile through deadlock: the spill loop's circular-buffer operation must also pace,
     /// not just balance.
