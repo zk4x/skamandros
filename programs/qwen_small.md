@@ -266,3 +266,37 @@ Bound-only reds, not kernel suspects:
 Compile refusals kept loud: `qwen_bfp8_prefill_mcast`
 (`TT_INTERNAL_BUG: an expand arrival on Cb(1) was waited for but its done count
 never ran`) and `qwen_gdn_prep_head` (`TT_ERROR_CB_UNBALANCED`).
+
+## The bf8 reds were the test harness's page size, not the kernel (`tests/qwen_small_e2e.rs`)
+
+Every parameter was allocated with `alloc(size, 4096)`. The launch hands the
+kernel that page size and `lower::interleaved_address` divides it by the copy's
+unit (`page_bytes / unit_bytes`) to map a page index to `(channel, offset)`.
+For a `bf8` tensor the tile page is 1088, so `4096/1088 = 3`: the kernel maps
+tiles 0..2 into the first allocated page (offsets 0, 1088, 2176) and tile 3 to
+the **next channel's offset 0**, which holds file byte 4096 — but tile 3 is file
+bytes 3264..4352. Pages 0..2 are right, page 3 and later are wrong.
+
+That is exactly the observed shape of the reds: `qwen_bfp8_gemm_fused` had output
+page 0 (site 0, W tiles 0/1) green and page 1 (site 1, W tiles 2/3) `inf`, and
+`qwen_embed_gather_bfp8` had output page 0 (W tile 2) green and page 1 (W tile
+3) wrong. The `inf`/`1e38` values are mantissa bytes read where the shared
+exponent section is (`QBEN_DUMP`: got `-1.848e38`, `inf` for wanted `~1e-1`).
+
+Fix: allocate each parameter at its own tile page — `f32`/`i32` 4096, `bf16`
+2048, `bool` 1024, `bf8` 1088 — with `size = ceil(bytes / page) * page`. The
+compiler was right; the harness was handing it a page the program never asked
+for.
+
+Card, one process, whole suite (`TT_HARDWARE=1`, `timeout 90`):
+**48 fixtures run, 48 checked parameters green, 9 red, 1 compile refusal**,
+1.73 s. Greened by this fix: `qwen_bfp8_gemm_fused` (p2 4.320e-4 of 9.844e-1),
+`qwen_bfp8_gemm_fused_residual` (p2 4.320e-4 of 7.706e0), `qwen_embed_gather_bfp8`
+(p4 exact), `qwen_embed_gather_rows_bfp8` (p4 exact).
+
+Still red (all non-bf8, all pre-existing): `qwen_q4_gemm4_fused` (p3 1.159e1 of
+1.159e1, 3803 over), `_bf16` (p3 1.162e1), `_residual` (p4 1.159e1), `_prefill`
+(p3 1.112e1, 26415 over), `qwen_gdn_fused_h16` (p15/p16 7.263e0 of 6.995e0),
+`qwen_prefill_gdn_gate` (p4 2.289e-2 of 1.368e-1), plus the two bound-only rows
+above (`qwen_cast_to_bf16` p1 9.184e-40, `qwen_ssm_norm_silu_bf16` p4 2.500e-1).
+Still refused: `qwen_bfp8_prefill_mcast` (`TT_INTERNAL_BUG`, expand arrival).

@@ -496,25 +496,36 @@ fn run_fixture(ir: &Path) -> (usize, usize) {
             handles.push(word);
             continue;
         }
-        if p.dt == Dt::Bf8 && (name.contains("bfp8") || name.contains("embed")) {
-            let pages = p.bytes.len() / 1088;
-            let mut maxe = 0u8;
-            let mut mine = 255u8;
-            for page in 0..pages {
-                for b in 0..64 {
-                    let e = p.bytes[page * 1088 + b];
-                    maxe = maxe.max(e);
-                    mine = mine.min(e);
-                }
-            }
-            eprintln!("{name} param {i}: Bf8 pages {pages}, exponent byte min {mine} max {maxe}");
-        }
-        let size = p.bytes.len().max(4).div_ceil(4096) * 4096;
+        // The tensor is striped in the *program's own* tile pages: the launch
+        // hands the kernel this page size and its address arithmetic divides it
+        // by the copy's unit (`lower::interleaved_address`'s
+        // `page_bytes / unit_bytes`), so a page that is not the tile's own makes
+        // the kernel read past the tensor's first pages. A 4096-byte page over
+        // 1088-byte `bf8` tiles, for example, is 3.76 tiles: the kernel maps
+        // tiles 0..2 into the first allocated page and tile 3 to the next
+        // bank's offset 0, which holds file byte 4096 instead of 3264
+        // (`qwen_bfp8_gemm_fused`'s second output tile, both embed fixtures'
+        // second K block).
+        let page = match p.dt {
+            Dt::F32 | Dt::I32 => 4096,
+            Dt::Bf16 => 2048,
+            Dt::Bool => 1024,
+            Dt::Bf8 => 1088,
+        };
+        // A parameter narrower than one tile (an index row) is one page with a
+        // zero tail; anything larger must be whole pages, or the kernel would
+        // divide the launch page into units that do not line up with the bytes.
+        assert!(
+            p.bytes.len() <= page || p.bytes.len() % page == 0,
+            "{name} param {i}: {} bytes are not whole {page}-byte pages",
+            p.bytes.len()
+        );
+        let size = p.bytes.len().div_ceil(page) * page;
         let mut ptr = 0u64;
         assert_eq!(
-            unsafe { alloc(size, 4096, &mut ptr, &mut err) },
+            unsafe { alloc(size, page, &mut ptr, &mut err) },
             TT_OK,
-            "{name} param {i} alloc {size}: {}",
+            "{name} param {i} alloc {size} in {page}-byte pages: {}",
             take_error(&free, err)
         );
         if !p.bytes.is_empty() {
