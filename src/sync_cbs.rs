@@ -163,7 +163,9 @@ impl Kernel {
                     p.cbs.insert(id);
                 }
                 Op::Wait { .. } | Op::Reserve { .. } | Op::Push { .. } | Op::Pop { .. } => {
-                    eprintln!("libskamandros: circular-buffer operations already present at op {id}");
+                    eprintln!(
+                        "libskamandros: circular-buffer operations already present at op {id}"
+                    );
                     return Err(ttStatus::TT_INTERNAL_BUG);
                 }
                 _ => {}
@@ -174,7 +176,7 @@ impl Kernel {
         // The loads whose page a later `Src` reader still needs, and the loop
         // stack the reader sits in (so a read that repeats is released after
         // its loop, not once per iteration).
-        let mut pending: Vec<(OpId, u8)> = Vec::new();
+        let mut pending: BTreeSet<OpId> = BTreeSet::new();
         let mut region = 0u32;
         let mut section = 0u8;
         // The load that most recently seeded each accumulator. A later seed
@@ -185,50 +187,58 @@ impl Kernel {
             p.position.insert(at, p.position.len());
             p.op_section.insert(at, section);
             p.region_of.insert(at, region);
-            for (load, load_section) in &pending {
-                let load = *load;
-                // A `load ... into %acc` seeds an accumulator instead of defining
-                // a value of its own: the page it read is still in use until the
-                // op that consumes that accumulator (`matmul`, a fold, or an
-                // in-place max/min). Its last reader is that op, exactly as a
-                // matmul operand's last reader is the matmul.
-                let seeded = match *self.at(load) {
-                    Op::Load {
-                        into: Some(acc), ..
-                    } => Some(acc),
-                    _ => None,
-                };
-                let reads_seed = seeded.is_some_and(|acc| {
-                    seed_of_acc.get(&acc) == Some(&load)
-                        && matches!(
-                            *op,
-                            Op::Matmul { acc: a, .. }
-                                | Op::Sum { acc: a, .. }
-                                | Op::Max { acc: a, .. }
-                                | Op::AccBinary { acc: a, .. }
-                                if a == acc
-                        )
-                });
-                if *load_section == section
-                    && (reads_source(self, op, load)
-                        || reads_seed
-                        // An FPU broadcast reads both operands from `Src` pages, so
-                        // its op is the page's last reader even though the IR names
-                        // it as an ordinary binary op. Without this the pop lands at
-                        // the load, before the unpack, and the producer may refill
-                        // the page under the unpacker.
-                        || crate::ir::broadcast_pair(self, op).is_some_and(|(tile, narrow)| {
-                            // A narrow operand that is a scalar immediate is a lane
-                            // constant, not a page (the same rule `lower::scalar_const`
-                            // folds): the op reads no `Src` page of its own.
-                            (crate::ir::alias_source(self, tile) == load
-                                || crate::ir::alias_source(self, narrow) == load)
-                                && !is_scalar_immediate(self, narrow)
-                        }))
-                {
+            // The loads this op reads from `Src`, by operand. There are only a
+            // handful per op, so checking them against `pending` costs
+            // O(operands) instead of the inverse, which is O(pending) for every
+            // op and quadratic on a large body.
+            let mut reads: Vec<OpId> = Vec::new();
+            match *op {
+                Op::Matmul { a, b, .. } => {
+                    reads.push(crate::ir::alias_source(self, a));
+                    reads.push(crate::ir::alias_source(self, b));
+                }
+                Op::Sum { x, s, .. } => {
+                    reads.push(crate::ir::alias_source(self, x));
+                    reads.push(crate::ir::alias_source(self, s));
+                }
+                Op::Max { x, .. } => reads.push(crate::ir::alias_source(self, x)),
+                Op::Transpose { src } => reads.push(crate::ir::alias_source(self, src)),
+                _ => {}
+            }
+            // A `load ... into %acc` seeds an accumulator instead of defining a
+            // value of its own: the page it read is still in use until the op
+            // that consumes that accumulator (`matmul`, a fold, or an in-place
+            // max/min). Its last reader is that op, exactly as a matmul
+            // operand's last reader is the matmul.
+            if let Some(acc) = match *op {
+                Op::Matmul { acc, .. }
+                | Op::Sum { acc, .. }
+                | Op::Max { acc, .. }
+                | Op::AccBinary { acc, .. } => Some(acc),
+                _ => None,
+            } {
+                if let Some(load) = seed_of_acc.get(&acc) {
+                    reads.push(*load);
+                }
+            }
+            // An FPU broadcast reads both operands from `Src` pages, so its op
+            // is the page's last reader even though the IR names it as an
+            // ordinary binary op. Without this the pop lands at the load, before
+            // the unpack, and the producer may refill the page under the
+            // unpacker. A narrow operand that is a scalar immediate is a lane
+            // constant, not a page (the same rule `lower::scalar_const` folds).
+            if let Some((tile, narrow)) = crate::ir::broadcast_pair(self, op) {
+                if !is_scalar_immediate(self, narrow) {
+                    reads.push(crate::ir::alias_source(self, tile));
+                    reads.push(crate::ir::alias_source(self, narrow));
+                }
+            }
+            for load in reads {
+                if pending.contains(&load) {
                     p.last_src.insert(load, (at, loops.clone()));
                 }
             }
+            let section_before = section;
             match *op {
                 Op::EndReader => {
                     section = 1;
@@ -299,7 +309,7 @@ impl Kernel {
                         writer: false,
                         page: self.const_i32(offset).and_then(|n| u32::try_from(n).ok()),
                     });
-                    pending.push((at, section));
+                    pending.insert(at);
                 }
                 Op::Store { buffer, offset, .. } if p.cbs.contains(&buffer) => {
                     p.producer_depths
@@ -318,7 +328,11 @@ impl Kernel {
                 }
                 _ => {}
             }
-            pending.retain(|(_, load_section)| *load_section == section);
+            if section != section_before {
+                // Loads belong to the compute section only; a section boundary
+                // ends every pending read.
+                pending.clear();
+            }
             if let Op::Load {
                 into: Some(acc), ..
             } = *op
@@ -1652,14 +1666,8 @@ impl Kernel {
             // skip the pipeline, which is why this check is structural and does
             // not depend on a trip count). A cb is consumed by one role; the
             // writer's page must be published to its own cb.
-            let read_by_compute = p
-                .consumers
-                .iter()
-                .any(|c| c.cb == consumer.cb && !c.writer);
-            let read_by_writer = p
-                .consumers
-                .iter()
-                .any(|c| c.cb == consumer.cb && c.writer);
+            let read_by_compute = p.consumers.iter().any(|c| c.cb == consumer.cb && !c.writer);
+            let read_by_writer = p.consumers.iter().any(|c| c.cb == consumer.cb && c.writer);
             if read_by_compute && read_by_writer {
                 eprintln!(
                     "libskamandros: cb {} ({:?}) is read by the compute role and by the writer (at {}): a circular buffer has one consumer (`cb_wait_front`/`cb_pop_front` advance one `pages_acked` word, dataflow_api.h), so two reader roles share one read pointer. Publish the writer's page to its own cb in the producing role (store it there, copy it from that cb)",
@@ -3013,7 +3021,7 @@ fn write_cb(op: &Op, cbs: &BTreeSet<OpId>) -> Option<OpId> {
 /// `cast`/`bitcast` chain ending at one (the lowering folds the cast into the
 /// immediate).
 fn is_scalar_immediate(k: &Kernel, value: OpId) -> bool {
-    if k.info(value).shape != crate::ir::RegShape::Scalar {
+    if k.shape(value) != crate::ir::RegShape::Scalar {
         return false;
     }
     let mut at = value;

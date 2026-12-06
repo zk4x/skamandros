@@ -63,7 +63,7 @@ pub fn add_cbs(k: &mut Kernel) -> Result<(), ttStatus> {
     let mut n = 0usize;
     for (consumer, operand) in consumers {
         let value = owner(k, operand);
-        let dtype = k.info(value).dtype;
+        let dtype = k.dtype(value);
         // The page the unpacker fills is one tile: `SrcA`/`SrcB` take a tile and
         // a reduce's scaler is a page whose row 0 is the factor.
         let cb = k.insert_before(
@@ -78,8 +78,7 @@ pub fn add_cbs(k: &mut Kernel) -> Result<(), ttStatus> {
         // A scalar operand is a page filled with it; anything computed is
         // packed into the page. Both writes are the compiler's, so both go
         // through the same circular-buffer operation path.
-        let info = k.info(value);
-        if info.kind == crate::ir::ValueKind::Const && info.shape == crate::ir::RegShape::Scalar {
+        if k.is_const(value) && k.shape(value) == crate::ir::RegShape::Scalar {
             k.insert_before(consumer, Op::FillCb { cb, value });
         } else {
             k.insert_before(

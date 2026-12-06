@@ -195,7 +195,7 @@ pub(crate) fn alias_source(k: &Kernel, value: OpId) -> OpId {
     loop {
         match *k.at(at) {
             Op::Bitcast { src, .. } => at = src,
-            Op::Cast { src, dtype } if tf32_cast_is_alias(k.info(src).dtype, dtype) => at = src,
+            Op::Cast { src, dtype } if tf32_cast_is_alias(k.dtype(src), dtype) => at = src,
             _ => return at,
         }
     }
@@ -343,33 +343,6 @@ impl ReduceDim {
             RegShape::Tile | RegShape::RowRun { .. } | RegShape::Block { .. } => return None,
         })
     }
-}
-
-/// What a value names.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum ValueKind {
-    /// A DRAM parameter. Mutable, not SSA.
-    Param,
-    /// An L1 buffer. Mutable, not SSA.
-    Buffer,
-    /// A literal.
-    Const,
-    /// A loop's induction value.
-    Induction,
-    /// A register value.
-    Register,
-    /// A named accumulator: mutable, one `Dst` tile region.
-    Acc,
-    /// A shape: its members are extents.
-    Shape,
-}
-
-/// Everything the compiler knows about one value, recomputed on demand.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct ValueInfo {
-    pub kind: ValueKind,
-    pub dtype: DType,
-    pub shape: RegShape,
 }
 
 /// The binary operations the unified program has, the same set as zyx's `BOp`.
@@ -1153,13 +1126,13 @@ pub(crate) fn broadcast_pair(k: &Kernel, op: &Op) -> Option<(OpId, OpId)> {
     if !matches!(op, BOp::Add | BOp::Sub | BOp::Mul) {
         return None;
     }
-    let (x, y) = (k.info(a), k.info(b));
-    if !matches!(x.dtype, DType::F32 | DType::Bf16 | DType::Tf32)
-        || !matches!(y.dtype, DType::F32 | DType::Bf16 | DType::Tf32)
+    let (x, y) = (k.dtype(a), k.dtype(b));
+    if !matches!(x, DType::F32 | DType::Bf16 | DType::Tf32)
+        || !matches!(y, DType::F32 | DType::Bf16 | DType::Tf32)
     {
         return None;
     }
-    let (tile, narrow) = match (x.shape, y.shape) {
+    let (tile, narrow) = match (k.shape(a), k.shape(b)) {
         (RegShape::Tile, RegShape::Row | RegShape::Column | RegShape::Scalar) => (a, b),
         (RegShape::Row | RegShape::Column | RegShape::Scalar, RegShape::Tile) => (b, a),
         _ => return None,
@@ -1177,7 +1150,7 @@ pub(crate) fn broadcast_pair(k: &Kernel, op: &Op) -> Option<(OpId, OpId)> {
 /// Is `value` a scalar an op takes as a lane immediate: a constant, or a scalar
 /// launch argument? Both are read by the RISC-V movers, never through `Src`.
 fn is_scalar_immediate(k: &Kernel, value: OpId) -> bool {
-    k.info(value).shape == RegShape::Scalar
+    k.shape(value) == RegShape::Scalar
         && matches!(
             *k.at(k.cast_source(value)),
             Op::Const { .. } | Op::Variable { .. }
@@ -1407,119 +1380,156 @@ impl Kernel {
     /// that is read many times (`silu`'s `x`, `gelu`'s `x`) would otherwise be
     /// re-derived once per use and the cost would be exponential in the chain's
     /// depth.
-    pub fn info(&self, value: OpId) -> ValueInfo {
-        use Op::*;
-        let mut memo: Vec<Option<ValueInfo>> = vec![None; usize::from(self.ops.max_id()) + 1];
-        for (id, op) in self.ops() {
-            let of = |v: OpId| -> ValueInfo {
-                memo[usize::from(v)].expect("a value's operand is defined before it")
-            };
-            let (kind, dtype, shape) = match *op {
-                Const { dtype, .. } => (ValueKind::Const, dtype, RegShape::Scalar),
-                Shape(_) => (ValueKind::Shape, INDEX, RegShape::Scalar),
-                Param { dtype, .. } => (ValueKind::Param, dtype, RegShape::Tile),
-                Variable { dtype } => (ValueKind::Param, dtype, RegShape::Scalar),
-                Cb { dtype, .. } => (ValueKind::Buffer, dtype, RegShape::Tile),
-                Acc { dtype, shape } => (ValueKind::Acc, dtype, acc_reg_shape(shape)),
-                GridCoord { .. } | Loop { .. } => (ValueKind::Induction, INDEX, RegShape::Scalar),
-                MathLock | MathUnlock | PackLock | PackUnlock => {
-                    (ValueKind::Const, INDEX, RegShape::Scalar)
-                }
-                FillCb { cb, .. } => (ValueKind::Const, of(cb).dtype, RegShape::Scalar),
-                Load { buffer, shape, .. } => (
-                    ValueKind::Register,
-                    of(buffer).dtype,
-                    access_shape(shape).unwrap_or(RegShape::Tile),
-                ),
-                Cast { dtype, .. } | Bitcast { dtype, .. } => {
-                    (ValueKind::Register, dtype, of(self.cast_source(id)).shape)
-                }
-                Unary { a, .. } => (ValueKind::Register, of(a).dtype, of(a).shape),
-                Transpose { src } => (ValueKind::Register, of(src).dtype, of(src).shape),
-                AccBinary { acc, .. } => (ValueKind::Acc, of(acc).dtype, of(acc).shape),
-                Binary { op, a, b } => {
-                    let ia = of(a);
-                    let ib = of(b);
-                    // An elementwise `max`/`min` with an accumulator operand
-                    // writes back into that accumulator: tt-metal's
-                    // `binary_max_tile` overwrites `reduce_dst_idx` in place
-                    // (`compute_common.hpp:255-303`), and the running max is
-                    // that same Dst tile across key chunks.
-                    if matches!(op, BOp::Max | BOp::Min)
-                        && (ia.kind == ValueKind::Acc || ib.kind == ValueKind::Acc)
-                    {
-                        let acc = if ia.kind == ValueKind::Acc { a } else { b };
-                        (ValueKind::Acc, of(acc).dtype, of(acc).shape)
-                    } else {
-                        let dtype = if op.returns_bool() {
-                            DType::Bool
-                        } else {
-                            ia.dtype
-                        };
-                        let sa = ia.shape;
-                        let sb = ib.shape;
-                        let shape = if sa == sb {
-                            sa
-                        } else if sb == RegShape::Scalar {
-                            sa
-                        } else if sa == RegShape::Scalar {
-                            sb
-                        } else {
-                            RegShape::Tile
-                        };
-                        (ValueKind::Register, dtype, shape)
+    /// The dtype of the value `value` names.
+    ///
+    /// A tiny forwarding walk to the op that declares the dtype, as zyx does:
+    /// there is no type table. A conversion is always written out (`cast` /
+    /// `bitcast`), so a binary's operands already share one dtype and the walk
+    /// follows one of them.
+    pub fn dtype(&self, value: OpId) -> DType {
+        let mut at = value;
+        loop {
+            match *self.at(at) {
+                Op::Const { dtype, .. }
+                | Op::Param { dtype, .. }
+                | Op::Variable { dtype }
+                | Op::Cb { dtype, .. }
+                | Op::Acc { dtype, .. }
+                | Op::Cast { dtype, .. }
+                | Op::Bitcast { dtype, .. } => return dtype,
+                Op::Unary { a, .. } => at = a,
+                Op::Transpose { src } => at = src,
+                Op::AccBinary { acc, .. }
+                | Op::Matmul { acc, .. }
+                | Op::Sum { acc, .. }
+                | Op::Max { acc, .. } => at = acc,
+                Op::Select { if_true, .. } => at = if_true,
+                Op::FillCb { cb, .. } => at = cb,
+                Op::Load { buffer, .. } => at = buffer,
+                Op::Store { buffer, .. } => at = buffer,
+                Op::Binary { op, a, b } => {
+                    // `max`/`min` writes back into an accumulator operand; a
+                    // comparison's value is a bool. There is no implicit cast,
+                    // so the other operand has the same dtype.
+                    if let Some(acc) = self.acc_operand(a, b) {
+                        at = acc;
+                        continue;
                     }
+                    if op.returns_bool() {
+                        return DType::Bool;
+                    }
+                    at = a;
                 }
-                Select {
-                    if_true, if_false, ..
-                } => {
-                    let shape = of(if_true).shape;
-                    let _ = if_false;
-                    (ValueKind::Register, of(if_true).dtype, shape)
-                }
-                Matmul { acc, .. } | Sum { acc, .. } | Max { acc, .. } => {
-                    (ValueKind::Acc, of(acc).dtype, of(acc).shape)
-                }
-                Store { buffer, .. } => (ValueKind::Buffer, of(buffer).dtype, RegShape::Tile),
-                Grid { .. } => (ValueKind::Shape, INDEX, RegShape::Scalar),
-                Copy { .. }
-                | Expand { .. }
-                | ExpandPull { .. }
-                | Roll { .. }
-                | EndLoop
-                | EndReader
-                | EndCompute
-                | Wait { .. }
-                | Reserve { .. }
-                | Push { .. }
-                | Pop { .. } => {
-                    let _ = id;
-                    (ValueKind::Register, INDEX, RegShape::Scalar)
-                }
-            };
-            memo[usize::from(id)] = Some(ValueInfo { kind, dtype, shape });
-            if id == value {
-                break;
+                Op::Shape(_)
+                | Op::Grid { .. }
+                | Op::GridCoord { .. }
+                | Op::Loop { .. }
+                | Op::MathLock
+                | Op::MathUnlock
+                | Op::PackLock
+                | Op::PackUnlock
+                | Op::Copy { .. }
+                | Op::Expand { .. }
+                | Op::ExpandPull { .. }
+                | Op::Roll { .. }
+                | Op::EndLoop
+                | Op::EndReader
+                | Op::EndCompute
+                | Op::Wait { .. }
+                | Op::Reserve { .. }
+                | Op::Push { .. }
+                | Op::Pop { .. } => return INDEX,
             }
         }
-        memo[usize::from(value)].expect("the value being asked about is defined")
     }
 
-    /// The dtype of `value`.
-    pub fn dtype(&self, value: OpId) -> DType {
-        self.info(value).dtype
-    }
-
-    /// The shape of `value`, in dimensions. A register value has one or two; a
-    /// scalar and a shape value have none.
+    /// The register shape of the value `value` names: a tile, a row, a column,
+    /// a scalar, a row run, or a block, as its defining op declares it.
     ///
-    /// A `Shape` op's own value is its members, so [`Kernel::shape`] of one is
-    /// that list, resolved to numbers: a symbolic term folds through
-    /// [`Kernel::const_i32`]. A term that does not fold is this compiler's own
-    /// bug, not a user program: [`Kernel::verify`] admits only constant terms
-    /// where a consumer needs numbers, so the failure is reported and returned.
-    #[allow(dead_code)]
-    pub fn shape(&self, value: OpId) -> Result<Cow<'_, [Dim]>, ttStatus> {
+    /// A forwarding walk like [`Kernel::dtype`]. Only a binary needs both
+    /// operands (an element-wise op over two shapes), so it recurses with a
+    /// small per-call memo over the visited ops: a value read on several paths
+    /// (a `x*x` chain) would otherwise be re-walked once per path.
+    pub fn shape(&self, value: OpId) -> RegShape {
+        let mut memo: BTreeMap<OpId, RegShape> = BTreeMap::new();
+        self.shape_of(value, &mut memo)
+    }
+
+    fn shape_of(&self, value: OpId, memo: &mut BTreeMap<OpId, RegShape>) -> RegShape {
+        if let Some(shape) = memo.get(&value) {
+            return *shape;
+        }
+        let mut at = value;
+        let shape = loop {
+            if let Some(shape) = memo.get(&at) {
+                break *shape;
+            }
+            match *self.at(at) {
+                Op::Param { .. } | Op::Cb { .. } => break RegShape::Tile,
+                Op::Acc { shape, .. } => break acc_reg_shape(shape),
+                Op::Load { shape, .. } => break access_shape(shape).unwrap_or(RegShape::Tile),
+                Op::Store { .. } => break RegShape::Tile,
+                Op::Cast { .. } | Op::Bitcast { .. } => at = self.cast_source(at),
+                Op::Unary { a, .. } => at = a,
+                Op::Transpose { src } => at = src,
+                Op::AccBinary { acc, .. }
+                | Op::Matmul { acc, .. }
+                | Op::Sum { acc, .. }
+                | Op::Max { acc, .. } => at = acc,
+                Op::Select { if_true, .. } => at = if_true,
+                Op::Binary { op, a, b } => {
+                    if let Some(acc) = self.acc_operand(a, b) {
+                        at = acc;
+                        continue;
+                    }
+                    let _ = op;
+                    let sa = self.shape_of(a, memo);
+                    let sb = self.shape_of(b, memo);
+                    break if sa == sb {
+                        sa
+                    } else if sb == RegShape::Scalar {
+                        sa
+                    } else if sa == RegShape::Scalar {
+                        sb
+                    } else {
+                        RegShape::Tile
+                    };
+                }
+                Op::Const { .. }
+                | Op::Variable { .. }
+                | Op::Shape(_)
+                | Op::Grid { .. }
+                | Op::GridCoord { .. }
+                | Op::Loop { .. }
+                | Op::MathLock
+                | Op::MathUnlock
+                | Op::PackLock
+                | Op::PackUnlock
+                | Op::FillCb { .. }
+                | Op::Copy { .. }
+                | Op::Expand { .. }
+                | Op::ExpandPull { .. }
+                | Op::Roll { .. }
+                | Op::EndLoop
+                | Op::EndReader
+                | Op::EndCompute
+                | Op::Wait { .. }
+                | Op::Reserve { .. }
+                | Op::Push { .. }
+                | Op::Pop { .. } => break RegShape::Scalar,
+            }
+        };
+        memo.insert(value, shape);
+        shape
+    }
+
+    /// The dimensions a `shape` op declares, resolved to numbers.
+    ///
+    /// A `Shape` op's own value is its members, so this is that list: a term
+    /// folds through [`Kernel::const_i32`]. A term that does not fold is this
+    /// compiler's own bug, not a user program: [`Kernel::verify`] admits only
+    /// constant terms where a consumer needs numbers.
+    pub fn dims(&self, value: OpId) -> Result<Cow<'_, [Dim]>, ttStatus> {
         Ok(match *self.at(value) {
             Op::Shape(ref ops) => {
                 let mut dims: Vec<Dim> = Vec::with_capacity(ops.len());
@@ -1538,7 +1548,7 @@ impl Kernel {
                 }
                 Cow::Owned(dims)
             }
-            Op::Param { shape, .. } => self.shape(shape)?,
+            Op::Param { shape, .. } => self.dims(shape)?,
             Op::Cb { page, .. } => Cow::Owned(page.to_vec()),
             Op::Acc { shape, .. } => Cow::Owned(shape.to_vec()),
             Op::Load { shape, .. } => Cow::Owned(shape.to_vec()),
@@ -1554,13 +1564,113 @@ impl Kernel {
         }
     }
 
+    /// Is `value` a DRAM parameter (a buffer pointer or a launch scalar)?
+    pub fn is_param(&self, value: OpId) -> bool {
+        matches!(*self.at(value), Op::Param { .. } | Op::Variable { .. })
+    }
+
+    /// Is `value` an L1 circular buffer?
+    pub fn is_buffer(&self, value: OpId) -> bool {
+        matches!(*self.at(value), Op::Cb { .. })
+    }
+
+    /// Is `value` a literal?
+    pub fn is_const(&self, value: OpId) -> bool {
+        matches!(*self.at(value), Op::Const { .. })
+    }
+
+    /// Is `value` a loop or grid induction value?
+    pub fn is_induction(&self, value: OpId) -> bool {
+        matches!(*self.at(value), Op::GridCoord { .. } | Op::Loop { .. })
+    }
+
+    /// Is `value` a shape (a grid or a shape list)?
+    pub fn is_shape(&self, value: OpId) -> bool {
+        matches!(*self.at(value), Op::Shape(_) | Op::Grid { .. })
+    }
+
+    /// Is `value` an accumulator? An `acc` op is one; a `matmul`/`sum`/`max`/
+    /// `acc_binary` writes one; and an element-wise `max`/`min` against an
+    /// accumulator writes back into that accumulator (tt-metal's
+    /// `binary_max_tile` overwrites `reduce_dst_idx` in place,
+    /// `compute_common.hpp:255-303`), so it is that accumulator too.
+    pub fn is_acc(&self, value: OpId) -> bool {
+        match *self.at(value) {
+            Op::Acc { .. }
+            | Op::Matmul { .. }
+            | Op::Sum { .. }
+            | Op::Max { .. }
+            | Op::AccBinary { .. } => true,
+            Op::Binary {
+                op: BOp::Max | BOp::Min,
+                a,
+                b,
+            } => self.is_acc(a) || self.is_acc(b),
+            _ => false,
+        }
+    }
+
+    /// Is `value` a plain register value (not a parameter, buffer, literal,
+    /// induction value, shape or accumulator)?
+    pub fn is_register(&self, value: OpId) -> bool {
+        match *self.at(value) {
+            Op::Load { .. }
+            | Op::Cast { .. }
+            | Op::Bitcast { .. }
+            | Op::Unary { .. }
+            | Op::Transpose { .. }
+            | Op::Select { .. }
+            | Op::Copy { .. }
+            | Op::Expand { .. }
+            | Op::ExpandPull { .. }
+            | Op::Roll { .. }
+            | Op::EndLoop
+            | Op::EndReader
+            | Op::EndCompute
+            | Op::Wait { .. }
+            | Op::Reserve { .. }
+            | Op::Push { .. }
+            | Op::Pop { .. } => true,
+            Op::Binary { .. } => !self.is_acc(value),
+            _ => false,
+        }
+    }
+
+    /// A short name for what `value` is, for a verifier message.
+    pub(crate) fn kind_name(&self, value: OpId) -> &'static str {
+        if self.is_acc(value) {
+            "acc"
+        } else {
+            match *self.at(value) {
+                Op::Param { .. } | Op::Variable { .. } => "param",
+                Op::Cb { .. } => "buffer",
+                Op::Const { .. } => "const",
+                Op::GridCoord { .. } | Op::Loop { .. } => "induction",
+                Op::Shape(_) | Op::Grid { .. } => "shape",
+                _ => "register",
+            }
+        }
+    }
+
+    /// The accumulator an element-wise `max`/`min` writes back into, if either
+    /// operand is one.
+    fn acc_operand(&self, a: OpId, b: OpId) -> Option<OpId> {
+        if self.is_acc(a) {
+            Some(a)
+        } else if self.is_acc(b) {
+            Some(b)
+        } else {
+            None
+        }
+    }
+
     /// Everything a text program can get wrong: its references, scopes,
     /// dtypes, shapes and its grid. [`Kernel::parse`] is the caller that
     /// reports these as the caller's errors; [`Kernel::verify`] runs the same
     /// checks after the passes, where a failure is this compiler's own bug.
     pub(crate) fn check(&self) -> Result<(), ttStatus> {
         let slots = usize::from(self.ops.max_id());
-        let mut values: Vec<Option<ValueInfo>> = vec![None; slots];
+        let mut defined: Vec<bool> = vec![false; slots];
         let mut visible: Vec<bool> = vec![false; slots];
         // The loop depth a value was defined at. Ids are not positions — a pass
         // that inserts at the head mints ids above every loop's — so leaving a
@@ -1573,7 +1683,7 @@ impl Kernel {
             let at: usize = id.into();
             for v in op.parameters() {
                 let slot = usize::from(v);
-                if values.get(slot).and_then(|v| *v).is_none() {
+                if !defined.get(slot).copied().unwrap_or(false) {
                     eprintln!("libskamandros: value {v} used at op {at} is undefined");
                     return Err(ttStatus::TT_ERROR_VALUE_UNDEFINED);
                 }
@@ -1671,17 +1781,19 @@ impl Kernel {
                     // is meaningful, and one that pins no axis is every core.
                     span: _,
                 } => {
-                    let d = self.info(dst);
-                    let s = self.info(src);
-                    let (buffer, param, buffer_offset, param_offset) = match (d.kind, s.kind) {
-                        (ValueKind::Buffer, ValueKind::Param) => (dst, src, dst_offset, src_offset),
-                        (ValueKind::Param, ValueKind::Buffer) => (src, dst, src_offset, dst_offset),
-                        _ => {
-                            eprintln!("libskamandros: copy {id} ends {:?}/{:?}", d.kind, s.kind);
-                            return Err(ttStatus::TT_ERROR_COPY_ENDS);
-                        }
+                    let (buffer, param, buffer_offset, param_offset) = if self.is_buffer(dst)
+                        && self.is_param(src)
+                    {
+                        (dst, src, dst_offset, src_offset)
+                    } else if self.is_param(dst) && self.is_buffer(src) {
+                        (src, dst, src_offset, dst_offset)
+                    } else {
+                        eprintln!(
+                            "libskamandros: copy {id} endpoints {dst}/{src} are not a cb/param pair"
+                        );
+                        return Err(ttStatus::TT_ERROR_COPY_ENDS);
                     };
-                    if self.info(param).shape == RegShape::Scalar {
+                    if self.shape(param) == RegShape::Scalar {
                         eprintln!("libskamandros: copy {id} param {param} is scalar");
                         return Err(ttStatus::TT_ERROR_COPY_SCALAR_PARAM);
                     }
@@ -1750,18 +1862,17 @@ impl Kernel {
                     shape,
                     into,
                 } => {
-                    let b = self.info(buffer);
                     // A bf8 page is read by the Matrix Unit's unpacker only:
                     // it has no `Dst` form, so a load that seeds an
                     // accumulator or lands in `Dst` is refused.
-                    if b.dtype.is_packed() {
+                    if self.dtype(buffer).is_packed() {
                         let unit = access_shape(shape)?;
                         if into.is_some()
                             || !matches!(unit, RegShape::Tile | RegShape::Block { .. })
                         {
                             eprintln!(
                                 "libskamandros: load {id} of {} {buffer} unit {unit:?} is not a whole-tile Src load",
-                                b.dtype.name()
+                                self.dtype(buffer).name()
                             );
                             return Err(ttStatus::TT_ERROR_DATAPATH_DTYPE);
                         }
@@ -1775,17 +1886,20 @@ impl Kernel {
                         return Err(ttStatus::TT_TODO_MULTI_LANE);
                     }
                     let elements = shape[0] * shape[1];
-                    if b.kind == ValueKind::Param {
+                    if self.is_param(buffer) {
                         // A parameter is a tiled plane; the unit may be narrower
                         // than its page, and the staging cb holds one unit per
                         // page, so the access's offset is the unit's own index.
-                        if b.shape != RegShape::Tile {
-                            eprintln!("libskamandros: load {id} {buffer} {:?}", b.shape);
+                        if self.shape(buffer) != RegShape::Tile {
+                            eprintln!(
+                                "libskamandros: load {id} {buffer} shape {:?}",
+                                self.shape(buffer)
+                            );
                             return Err(ttStatus::TT_ERROR_LOAD_PARAM_NOT_TILE);
                         }
                     } else {
-                        if b.kind != ValueKind::Buffer {
-                            eprintln!("libskamandros: load {id} {buffer} {:?}", b.kind);
+                        if !self.is_buffer(buffer) {
+                            eprintln!("libskamandros: load {id} {buffer} is not a cb");
                             return Err(ttStatus::TT_ERROR_NOT_A_BUFFER);
                         }
                         let (page, len) = match *self.at(buffer) {
@@ -1797,7 +1911,7 @@ impl Kernel {
                         };
                         // A tile is one page and a block is `m * n` of them: a
                         // block load moves the pages after the one it names.
-                        let (unit_shape, _, _) = unit_of(page, b.dtype)?;
+                        let (unit_shape, _, _) = unit_of(page, self.dtype(buffer))?;
                         let pages = match access_shape(shape)? {
                             RegShape::Block { m, n } => m * n,
                             _ => 1,
@@ -1823,22 +1937,20 @@ impl Kernel {
                     offset,
                     shape,
                 } => {
-                    let v = self.info(src);
-                    let b = self.info(buffer);
                     // A `tf32` value is a `Src` operand: it exists only as the
                     // unpacker's view of an `f32` page. The packer has no such
                     // format, so a store of one is never a datapath value.
-                    if v.dtype == DType::Tf32 {
+                    if self.dtype(src) == DType::Tf32 {
                         eprintln!("libskamandros: store {id} writes tf32 value {src}");
                         return Err(ttStatus::TT_ERROR_DATAPATH_DTYPE);
                     }
                     // The packer writes `f32`/`bf16`/`i32`; a bf8 page's
                     // exponent block is the host's to build, so a store of one
                     // (or into one) is never a datapath write.
-                    if v.dtype.is_packed() || b.dtype.is_packed() {
+                    if self.dtype(src).is_packed() || self.dtype(buffer).is_packed() {
                         eprintln!(
                             "libskamandros: store {id} writes {} {src} -> {buffer}",
-                            v.dtype.name()
+                            self.dtype(src).name()
                         );
                         return Err(ttStatus::TT_ERROR_DATAPATH_DTYPE);
                     }
@@ -1848,12 +1960,12 @@ impl Kernel {
                         return Err(ttStatus::TT_TODO_MULTI_LANE);
                     }
                     let elements = shape[0] * shape[1];
-                    if b.kind == ValueKind::Acc {
+                    if self.is_acc(buffer) {
                         // A narrow accumulator still occupies a whole `Dst` tile
                         // region, and a block names its tiles: a block `m x n`
                         // is filled by `store m,n`, everything else by `32,32`.
-                        let wanted = match b.shape {
-                            RegShape::Block { .. } => b.shape,
+                        let wanted = match self.shape(buffer) {
+                            RegShape::Block { .. } => self.shape(buffer),
                             _ => RegShape::Tile,
                         };
                         if unit != wanted {
@@ -1864,36 +1976,42 @@ impl Kernel {
                             eprintln!("libskamandros: store {id} acc {buffer} offset {offset}");
                             return Err(ttStatus::TT_ERROR_ACC_OFFSET);
                         }
-                        if v.kind != ValueKind::Const || v.dtype != b.dtype {
+                        if !self.is_const(src) || self.dtype(src) != self.dtype(buffer) {
                             eprintln!("libskamandros: store {id} acc {buffer} fill {src}");
                             return Err(ttStatus::TT_TODO_ACC_STORE);
                         }
                         continue;
                     }
-                    if v.kind != ValueKind::Register && v.kind != ValueKind::Acc {
-                        eprintln!("libskamandros: store {id} {src} {:?}", v.kind);
+                    if !(self.is_register(src) || self.is_acc(src)) {
+                        eprintln!("libskamandros: store {id} {src} {:?}", self.kind_name(src));
                         return Err(ttStatus::TT_ERROR_STORE_VALUE_NOT_REGISTER);
                     }
-                    if b.kind == ValueKind::Param {
+                    if self.is_param(buffer) {
                         // As with a load: the unit names a part of a page, and
                         // `mover` turns the one unit index into the page it
                         // lives in and the row or column inside it.
-                        if b.shape != RegShape::Tile {
-                            eprintln!("libskamandros: store {id} {buffer} {:?}", b.shape);
+                        if self.shape(buffer) != RegShape::Tile {
+                            eprintln!(
+                                "libskamandros: store {id} {buffer} {:?}",
+                                self.shape(buffer)
+                            );
                             return Err(ttStatus::TT_ERROR_STORE_PARAM_NOT_TILE);
                         }
-                        if v.dtype != b.dtype {
+                        if self.dtype(src) != self.dtype(buffer) {
                             eprintln!("libskamandros: store {id} {src} {buffer} dtypes differ");
                             return Err(ttStatus::TT_ERROR_STORE_PARAM_CAST);
                         }
-                        if v.shape != unit && v.kind != ValueKind::Acc {
-                            eprintln!("libskamandros: store {id} {src} {:?}", v.shape);
+                        if self.shape(src) != unit && !self.is_acc(src) {
+                            eprintln!("libskamandros: store {id} {src} {:?}", self.shape(src));
                             return Err(ttStatus::TT_ERROR_STORE_PARAM_VALUE_NOT_TILE);
                         }
                         continue;
                     }
-                    if b.kind != ValueKind::Buffer {
-                        eprintln!("libskamandros: store {id} {buffer} {:?}", b.kind);
+                    if !self.is_buffer(buffer) {
+                        eprintln!(
+                            "libskamandros: store {id} {buffer} {:?}",
+                            self.kind_name(buffer)
+                        );
                         return Err(ttStatus::TT_ERROR_NOT_A_BUFFER);
                     }
                     // The packer converts a 32-bit `Dst` to a `bf16` page
@@ -1901,7 +2019,9 @@ impl Kernel {
                     // 32-bit one and converts, which is how a bf16 buffer is
                     // written out of an f32 Dst"), so an f32 accumulator's
                     // store narrows to the model's bf16 activation page.
-                    if v.dtype != b.dtype && !(v.dtype == DType::F32 && b.dtype == DType::Bf16) {
+                    if self.dtype(src) != self.dtype(buffer)
+                        && !(self.dtype(src) == DType::F32 && self.dtype(buffer) == DType::Bf16)
+                    {
                         eprintln!("libskamandros: store {id} {src} {buffer} dtypes differ");
                         return Err(ttStatus::TT_ERROR_STORE_BUFFER_CAST);
                     }
@@ -1912,7 +2032,7 @@ impl Kernel {
                             return Err(ttStatus::TT_ERROR_NOT_A_BUFFER);
                         }
                     };
-                    let (unit_shape, _, _) = unit_of(page, b.dtype)?;
+                    let (unit_shape, _, _) = unit_of(page, self.dtype(buffer))?;
                     let pages = match unit {
                         RegShape::Block { m, n } => m * n,
                         _ => 1,
@@ -1931,10 +2051,13 @@ impl Kernel {
                     // A narrow accumulator is a whole tile's region, so it
                     // packs as one tile whatever its fold; a block names its
                     // `m x n` pages.
-                    let narrow_acc = v.kind == ValueKind::Acc
-                        && matches!(v.shape, RegShape::Row | RegShape::Column | RegShape::Scalar)
+                    let narrow_acc = self.is_acc(src)
+                        && matches!(
+                            self.shape(src),
+                            RegShape::Row | RegShape::Column | RegShape::Scalar
+                        )
                         && unit == RegShape::Tile;
-                    if v.shape != unit && !narrow_acc {
+                    if self.shape(src) != unit && !narrow_acc {
                         eprintln!("libskamandros: store {id} {src} -> {buffer} {unit:?}");
                         return Err(ttStatus::TT_ERROR_STORE_BUFFER_SHAPE);
                     }
@@ -1942,35 +2065,29 @@ impl Kernel {
                 Op::FillCb { cb, value } => {
                     // The page is the compiler's: a declared buffer is only
                     // ever written by the program's own `store`/`copy`.
-                    let b = self.info(cb);
-                    if b.kind != ValueKind::Buffer {
-                        eprintln!("libskamandros: fill {id} {cb} {:?}", b.kind);
+                    if !self.is_buffer(cb) {
+                        eprintln!("libskamandros: fill {id} {cb} is not a cb");
                         return Err(ttStatus::TT_ERROR_NOT_A_BUFFER);
                     }
-                    let v = self.info(value);
-                    if v.kind != ValueKind::Const || v.shape != RegShape::Scalar {
+                    if !self.is_const(value) || self.shape(value) != RegShape::Scalar {
                         eprintln!("libskamandros: fill {cb} value {value} is no const");
                         return Err(ttStatus::TT_ERROR_FILL_VALUE);
                     }
-                    if v.dtype != b.dtype {
-                        eprintln!("libskamandros: fill {cb} {value} {:?}", v.dtype);
+                    if self.dtype(value) != self.dtype(cb) {
+                        eprintln!("libskamandros: fill {cb} {value} {:?}", self.dtype(value));
                         return Err(ttStatus::TT_ERROR_FILL_CAST);
                     }
                 }
                 Op::Cast { src, dtype } => {
-                    let s = self.info(src);
                     // An accumulator is a `Dst` region, so its rows cast like
                     // any register value: the SFPU reads the accumulator's
                     // register and writes the cast's own (a reduce's result is
                     // handed to the datapath this way).
-                    if !matches!(
-                        s.kind,
-                        ValueKind::Register | ValueKind::Const | ValueKind::Acc
-                    ) {
-                        eprintln!("libskamandros: cast {id} {src} {:?}", s.kind);
+                    if !(self.is_register(src) || self.is_const(src) || self.is_acc(src)) {
+                        eprintln!("libskamandros: cast {id} {src} is {}", self.kind_name(src));
                         return Err(ttStatus::TT_ERROR_CAST_SOURCE);
                     }
-                    if s.dtype.bytes() == 0 || dtype.bytes() == 0 {
+                    if self.dtype(src).bytes() == 0 || dtype.bytes() == 0 {
                         eprintln!("libskamandros: cast {id} {dtype:?} from {src} zero width");
                         return Err(ttStatus::TT_ERROR_CAST_SOURCE);
                     }
@@ -1978,21 +2095,27 @@ impl Kernel {
                     // `f32` pair is a rename. Every other cast involving it
                     // would need an instruction that reads a `Src`-only value
                     // in `Dst`, which no lane has.
-                    if (s.dtype == DType::Tf32 || dtype == DType::Tf32)
-                        && !tf32_cast_is_alias(s.dtype, dtype)
+                    if (self.dtype(src) == DType::Tf32 || dtype == DType::Tf32)
+                        && !tf32_cast_is_alias(self.dtype(src), dtype)
                     {
-                        eprintln!("libskamandros: cast {id} {:?} -> {dtype:?}", s.dtype);
+                        eprintln!(
+                            "libskamandros: cast {id} {:?} -> {dtype:?}",
+                            self.dtype(src)
+                        );
                         return Err(ttStatus::TT_ERROR_DATAPATH_DTYPE);
                     }
                     // bf8 is an L1 page layout the unpacker expands; there is
                     // no SFPU conversion into or out of it.
-                    if s.dtype.is_packed() || dtype.is_packed() {
-                        eprintln!("libskamandros: cast {id} {:?} -> {dtype:?}", s.dtype);
+                    if self.dtype(src).is_packed() || dtype.is_packed() {
+                        eprintln!(
+                            "libskamandros: cast {id} {:?} -> {dtype:?}",
+                            self.dtype(src)
+                        );
                         return Err(ttStatus::TT_ERROR_DATAPATH_DTYPE);
                     }
                 }
                 Op::Bitcast { src, dtype } => {
-                    if self.info(src).dtype.is_packed() || dtype.is_packed() {
+                    if self.dtype(src).is_packed() || dtype.is_packed() {
                         eprintln!("libskamandros: bitcast {id} of a packed page");
                         return Err(ttStatus::TT_ERROR_DATAPATH_DTYPE);
                     }
@@ -2002,89 +2125,92 @@ impl Kernel {
                     }
                 }
                 Op::Transpose { src } => {
-                    let s = self.info(src);
-                    if !is_value(&s) || s.shape != RegShape::Tile {
-                        eprintln!("libskamandros: transpose {id} {src} {:?}", s.shape);
+                    if !is_value(self, src) || self.shape(src) != RegShape::Tile {
+                        eprintln!("libskamandros: transpose {id} {src} {:?}", self.shape(src));
                         return Err(ttStatus::TT_ERROR_TRANSPOSE_OPERAND);
                     }
-                    if s.dtype == DType::Tf32 {
+                    if self.dtype(src) == DType::Tf32 {
                         eprintln!("libskamandros: transpose {id} operand {src} is tf32");
                         return Err(ttStatus::TT_ERROR_DATAPATH_DTYPE);
                     }
-                    if s.dtype.is_packed() {
+                    if self.dtype(src).is_packed() {
                         eprintln!(
                             "libskamandros: transpose {id} operand {src} is {}",
-                            s.dtype.name()
+                            self.dtype(src).name()
                         );
                         return Err(ttStatus::TT_ERROR_DATAPATH_DTYPE);
                     }
                 }
                 Op::Unary { a, .. } => {
-                    if !is_value(&self.info(a)) {
+                    if !is_value(self, a) {
                         eprintln!("libskamandros: unary {id} operand {a} is no value");
                         return Err(ttStatus::TT_ERROR_UNARY_OPERAND);
                     }
-                    if self.info(a).dtype == DType::Tf32 {
+                    if self.dtype(a) == DType::Tf32 {
                         eprintln!("libskamandros: unary at op {id} operand {a} is tf32");
                         return Err(ttStatus::TT_ERROR_DATAPATH_DTYPE);
                     }
-                    if self.info(a).dtype.is_packed() {
+                    if self.dtype(a).is_packed() {
                         eprintln!(
                             "libskamandros: unary at op {id} operand {a} is {}",
-                            self.info(a).dtype.name()
+                            self.dtype(a).name()
                         );
                         return Err(ttStatus::TT_ERROR_DATAPATH_DTYPE);
                     }
                 }
                 Op::AccBinary { op, acc, x } => {
-                    let ia = self.info(acc);
-                    let ix = self.info(x);
-                    if ia.kind != ValueKind::Acc {
+                    if !self.is_acc(acc) {
                         eprintln!(
-                            "libskamandros: in-place {op:?} {id} destination {acc} is {:?}, not an accumulator",
-                            ia.kind
+                            "libskamandros: in-place {op:?} {id} destination {acc} is {}, not an accumulator",
+                            self.kind_name(acc)
                         );
                         return Err(ttStatus::TT_ERROR_BINARY_OPERANDS);
                     }
-                    if !is_value(&ix) {
+                    if !is_value(self, x) {
                         eprintln!("libskamandros: in-place {op:?} {id} operand {x} is no value");
                         return Err(ttStatus::TT_ERROR_BINARY_OPERANDS);
                     }
-                    if ia.dtype != ix.dtype || ia.shape != ix.shape {
+                    if self.dtype(acc) != self.dtype(x) || self.shape(acc) != self.shape(x) {
                         eprintln!(
                             "libskamandros: in-place {op:?} {id} {acc}:{:?}/{:?} against {x}:{:?}/{:?}",
-                            ia.dtype, ia.shape, ix.dtype, ix.shape
+                            self.dtype(acc),
+                            self.shape(acc),
+                            self.dtype(x),
+                            self.shape(x)
                         );
                         return Err(ttStatus::TT_ERROR_BINARY_OPERANDS);
                     }
-                    if !matches!(ia.dtype, DType::F32 | DType::Bf16) {
+                    if !matches!(self.dtype(acc), DType::F32 | DType::Bf16) {
                         eprintln!(
                             "libskamandros: in-place {op:?} {id} takes f32/bf16 lanes, got {:?}",
-                            ia.dtype
+                            self.dtype(acc)
                         );
                         return Err(ttStatus::TT_ERROR_DATAPATH_DTYPE);
                     }
                 }
                 Op::Binary { op, a, b } => {
-                    let (ia, ib) = (self.info(a), self.info(b));
-                    if !is_value(&ia) || !is_value(&ib) {
+                    if !is_value(self, a) || !is_value(self, b) {
                         eprintln!("libskamandros: binary {op:?} {id} {a}/{b} no value");
                         return Err(ttStatus::TT_ERROR_BINARY_OPERANDS);
                     }
                     if matches!(op, BOp::Max | BOp::Min)
-                        && (!matches!(ia.dtype, DType::F32 | DType::Bf16)
-                            || !matches!(ib.dtype, DType::F32 | DType::Bf16))
+                        && (!matches!(self.dtype(a), DType::F32 | DType::Bf16)
+                            || !matches!(self.dtype(b), DType::F32 | DType::Bf16))
                     {
                         eprintln!(
                             "libskamandros: elementwise {op:?} {id} takes f32/bf16 lanes, got {:?}/{:?}",
-                            ia.dtype, ib.dtype
+                            self.dtype(a),
+                            self.dtype(b)
                         );
                         return Err(ttStatus::TT_ERROR_DATAPATH_DTYPE);
                     }
-                    if op.is_logical() && (ia.dtype != DType::Bool || ib.dtype != DType::Bool) {
+                    if op.is_logical()
+                        && (self.dtype(a) != DType::Bool || self.dtype(b) != DType::Bool)
+                    {
                         eprintln!(
                             "libskamandros: logical {op:?} dtypes {:?}/{:?}",
-                            ia.dtype, ib.dtype
+                            self.dtype(a),
+                            self.dtype(b)
                         );
                         return Err(ttStatus::TT_ERROR_BINARY_LOGICAL_NOT_BOOL);
                     }
@@ -2095,31 +2221,35 @@ impl Kernel {
                     let as_binary = Op::Binary { op, a, b };
                     let broadcast = broadcast_pair(self, &as_binary).is_some();
                     if broadcast {
-                        if !matches!(ia.dtype, DType::Tf32 | DType::Bf16) || ia.dtype != ib.dtype {
+                        if !matches!(self.dtype(a), DType::Tf32 | DType::Bf16)
+                            || self.dtype(a) != self.dtype(b)
+                        {
                             eprintln!(
                                 "libskamandros: broadcast dtypes {:?}/{:?}",
-                                ia.dtype, ib.dtype
+                                self.dtype(a),
+                                self.dtype(b)
                             );
                             return Err(ttStatus::TT_ERROR_DATAPATH_DTYPE);
                         }
                     }
-                    if ia.dtype != ib.dtype {
+                    if self.dtype(a) != self.dtype(b) {
                         eprintln!(
                             "libskamandros: binary {op:?} dtypes {:?}/{:?}",
-                            ia.dtype, ib.dtype
+                            self.dtype(a),
+                            self.dtype(b)
                         );
                         return Err(ttStatus::TT_ERROR_NO_IMPLICIT_CAST);
                     }
                     // The lane path has no `tf32` element: `Dst` is `f32` or a
                     // 16-bit format, and the truncation belongs to `Src`.
-                    if !broadcast && ia.dtype == DType::Tf32 {
+                    if !broadcast && self.dtype(a) == DType::Tf32 {
                         eprintln!("libskamandros: binary {op:?} at {id} reads tf32 {a}/{b}");
                         return Err(ttStatus::TT_ERROR_DATAPATH_DTYPE);
                     }
-                    if ia.dtype.is_packed() {
+                    if self.dtype(a).is_packed() {
                         eprintln!(
                             "libskamandros: binary {op:?} at {id} reads {} {a}/{b}",
-                            ia.dtype.name()
+                            self.dtype(a).name()
                         );
                         return Err(ttStatus::TT_ERROR_DATAPATH_DTYPE);
                     }
@@ -2139,7 +2269,7 @@ impl Kernel {
                         );
                         return Err(ttStatus::TT_ERROR_SELECT_CAST);
                     }
-                    if self.info(if_true).shape != self.info(if_false).shape {
+                    if self.shape(if_true) != self.shape(if_false) {
                         eprintln!(
                             "libskamandros: sel {id} arms {if_true}/{if_false} shapes differ"
                         );
@@ -2159,8 +2289,8 @@ impl Kernel {
                 }
                 Op::Matmul { acc, a, b, .. } => {
                     let (acc_shape, a_shape, b_shape) =
-                        (self.info(acc).shape, self.info(a).shape, self.info(b).shape);
-                    if self.info(acc).kind != ValueKind::Acc
+                        (self.shape(acc), self.shape(a), self.shape(b));
+                    if !self.is_acc(acc)
                         || !matches!(acc_shape, RegShape::Tile | RegShape::Block { .. })
                     {
                         eprintln!("libskamandros: matmul {id} acc {acc} {acc_shape:?}");
@@ -2191,9 +2321,9 @@ impl Kernel {
                     // the unpacker config is per operand. The accumulator is
                     // `f32` or `bf16`; a `Tf32` operand needs the 32-bit bank
                     // because the unpacker only produces TF32 there.
-                    let da = self.info(a).dtype;
-                    let db = self.info(b).dtype;
-                    let dacc = self.info(acc).dtype;
+                    let da = self.dtype(a);
+                    let db = self.dtype(b);
+                    let dacc = self.dtype(acc);
                     if !matches!(da, DType::Tf32 | DType::Bf16 | DType::Bf8 | DType::Bf4)
                         || !matches!(db, DType::Tf32 | DType::Bf16 | DType::Bf8 | DType::Bf4)
                         || !matches!(dacc, DType::F32 | DType::Bf16)
@@ -2286,7 +2416,9 @@ impl Kernel {
                 | Op::Push { cb, .. }
                 | Op::Pop { cb, .. } => {
                     if !matches!(*self.at(cb), Op::Cb { .. }) {
-                        eprintln!("libskamandros: circular-buffer operation {op:?} at op {id} names {cb}, not a cb");
+                        eprintln!(
+                            "libskamandros: circular-buffer operation {op:?} at op {id} names {cb}, not a cb"
+                        );
                         return Err(ttStatus::TT_ERROR_NOT_A_BUFFER);
                     }
                 }
@@ -2297,7 +2429,7 @@ impl Kernel {
                 | Op::PackLock
                 | Op::PackUnlock => {}
             }
-            if let Some(slot) = values.get_mut(at) {
+            if at < slots {
                 if !matches!(
                     *op,
                     Op::Copy { .. }
@@ -2322,7 +2454,7 @@ impl Kernel {
                         | Op::Push { .. }
                         | Op::Pop { .. }
                 ) {
-                    *slot = Some(self.info(id));
+                    defined[at] = true;
                     visible[at] = true;
                     depth[at] = u8::try_from(loops.len()).unwrap_or(u8::MAX);
                 }
@@ -2346,24 +2478,19 @@ impl Kernel {
     /// An index: a value of the index dtype, whose shape is how many lanes it
     /// names (a row or a column is 32 bases, a tile 1024).
     fn expect_offset(&self, value: OpId, at: usize) -> Result<u32, ttStatus> {
-        let info = self.info(value);
-        if info.dtype != INDEX {
-            eprintln!(
-                "libskamandros: offset {value} at {at} dtype {:?}",
-                info.dtype
-            );
+        let dtype = self.dtype(value);
+        let shape = self.shape(value);
+        if dtype != INDEX {
+            eprintln!("libskamandros: offset {value} at {at} dtype {dtype:?}");
             return Err(ttStatus::TT_ERROR_OFFSET_NOT_INDEX);
         }
-        Ok(match info.shape {
+        Ok(match shape {
             RegShape::Scalar => 1,
             RegShape::Row | RegShape::Column => 32,
             RegShape::Tile => 1024,
             // An index is one page or one lane, never a run or a whole block.
             RegShape::RowRun { .. } | RegShape::Block { .. } => {
-                eprintln!(
-                    "libskamandros: offset {value} run or block shape {:?}",
-                    info.shape
-                );
+                eprintln!("libskamandros: offset {value} run or block shape {shape:?}");
                 return Err(ttStatus::TT_ERROR_OFFSET_NOT_INDEX);
             }
         })
@@ -2372,12 +2499,9 @@ impl Kernel {
     /// A shape term must be a scalar of the index dtype.
     fn expect_index_scalar(&self, value: OpId, at: usize) -> Result<(), ttStatus> {
         let _ = at;
-        let info = self.info(value);
-        if info.dtype != INDEX || info.shape != RegShape::Scalar {
-            eprintln!(
-                "libskamandros: term {value} at {at}: {:?} {:?}",
-                info.dtype, info.shape
-            );
+        let (dtype, shape) = (self.dtype(value), self.shape(value));
+        if dtype != INDEX || shape != RegShape::Scalar {
+            eprintln!("libskamandros: term {value} at {at}: {dtype:?} {shape:?}");
             return Err(ttStatus::TT_ERROR_DIMENSION_NOT_INDEX);
         }
         Ok(())
@@ -2387,30 +2511,31 @@ impl Kernel {
     /// region, its shape picking the axis (see [`ReduceDim::of`]), and the
     /// operand is a tile of the accumulator's dtype.
     fn expect_reduce(&self, acc: OpId, x: OpId, at: usize) -> Result<(), ttStatus> {
-        let a = self.info(acc);
-        if a.kind != ValueKind::Acc {
-            eprintln!("libskamandros: reduce {at} acc {acc} kind {:?}", a.kind);
+        let a_dtype = self.dtype(acc);
+        let a_shape = self.shape(acc);
+        if !self.is_acc(acc) {
+            eprintln!("libskamandros: reduce {at} acc {acc} is not an accumulator");
             return Err(ttStatus::TT_ERROR_REDUCE_ACC);
         }
-        if ReduceDim::of(a.shape).is_none() {
-            eprintln!("libskamandros: reduce {at} acc {acc} shape {:?}", a.shape);
+        if ReduceDim::of(a_shape).is_none() {
+            eprintln!("libskamandros: reduce {at} acc {acc} shape {a_shape:?}");
             return Err(ttStatus::TT_ERROR_REDUCE_ACC_SHAPE);
         }
-        let x = self.info(x);
-        if x.shape != RegShape::Tile {
-            eprintln!("libskamandros: reduce {at} operand shape {:?}", x.shape);
+        let x_dtype = self.dtype(x);
+        if self.shape(x) != RegShape::Tile {
+            eprintln!(
+                "libskamandros: reduce {at} operand shape {:?}",
+                self.shape(x)
+            );
             return Err(ttStatus::TT_ERROR_REDUCE_OPERAND);
         }
         // The operand is a `Src` page: `Tf32` for a 32-bit page or `Bf16`. The
         // accumulator folds into `f32` or the operand's own dtype, never a
         // narrower one.
-        if !matches!(x.dtype, DType::Tf32 | DType::Bf16)
-            || (x.dtype != a.dtype && a.dtype != DType::F32)
+        if !matches!(x_dtype, DType::Tf32 | DType::Bf16)
+            || (x_dtype != a_dtype && a_dtype != DType::F32)
         {
-            eprintln!(
-                "libskamandros: reduce {at} dtypes {:?}/{:?}",
-                x.dtype, a.dtype
-            );
+            eprintln!("libskamandros: reduce {at} dtypes {x_dtype:?}/{a_dtype:?}");
             return Err(ttStatus::TT_ERROR_REDUCE_DTYPE);
         }
         Ok(())
@@ -2436,15 +2561,15 @@ impl Kernel {
 /// The values the datapath may take as an operand: a literal, a loop index, a
 /// grid coordinate or a register value. Parameters, buffers, accumulators and
 /// shapes are named by their own ops and never flow through the datapath.
-fn is_value(info: &ValueInfo) -> bool {
-    match info.kind {
-        ValueKind::Const | ValueKind::Induction | ValueKind::Register => true,
+fn is_value(k: &Kernel, value: OpId) -> bool {
+    match *k.at(value) {
         // A scalar parameter carries its value, so the movers can compute with
         // it, and an accumulator is a `Dst` region the datapath reads like any
         // value (a reduce's result is broadcast back over the tile).
-        ValueKind::Param => info.shape == RegShape::Scalar,
-        ValueKind::Acc => true,
-        ValueKind::Buffer | ValueKind::Shape => false,
+        Op::Param { .. } | Op::Variable { .. } => k.shape(value) == RegShape::Scalar,
+        Op::Cb { .. } | Op::Store { .. } | Op::Shape(_) | Op::Grid { .. } => false,
+        // Every other op yields a register value (or an accumulator).
+        _ => true,
     }
 }
 
@@ -3916,7 +4041,10 @@ grid %nx,%ny
     #[test]
     fn pull_pairing_covers_pull_expands() {
         let full = include_str!("../programs/ksplit_c2.ir");
-        assert!(full.contains("expand %l1_semaphore"), "the fixture fans out");
+        assert!(
+            full.contains("expand %l1_semaphore"),
+            "the fixture fans out"
+        );
         let pulled = full.replace("expand %l1_semaphore", "expand_pull %l1_semaphore");
         let k = Kernel::parse(&pulled).expect("the pull fixture parses");
         crate::compile::compile(&k).expect("the intact pull fixture lowers");

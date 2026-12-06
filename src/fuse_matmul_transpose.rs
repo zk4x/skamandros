@@ -109,7 +109,7 @@ pub fn fuse_matmul_transpose(k: &Kernel) -> Result<Kernel, ttStatus> {
         let Op::Cast { src: t, dtype } = *k.at(b) else {
             continue;
         };
-        if !ir::tf32_cast_is_alias(k.info(t).dtype, dtype) {
+        if !ir::tf32_cast_is_alias(k.dtype(t), dtype) {
             continue;
         }
         let Op::Transpose { src } = *k.at(t) else {

@@ -85,8 +85,8 @@ pub fn round_trips(k: &mut Kernel) -> Result<(), ttStatus> {
                 // Only a tile-for-tile round-trip: the alias must keep the
                 // value's register shape, and a row/column page's value is a
                 // different register shape from the store's source.
-                let same_dtype = k.info(src).dtype == k.info(buffer).dtype
-                    && k.info(src).shape == crate::ir::RegShape::Tile;
+                let same_dtype =
+                    k.dtype(src) == k.dtype(buffer) && k.shape(src) == crate::ir::RegShape::Tile;
                 if same_dtype
                     && load_buffer == buffer
                     && load_shape == shape
@@ -113,7 +113,12 @@ pub fn round_trips(k: &mut Kernel) -> Result<(), ttStatus> {
         .collect();
     let every_load_covered: BTreeMap<OpId, bool> = loads_of
         .iter()
-        .map(|(buffer, loads)| (*buffer, loads.iter().all(|l| covered.contains(&(*buffer, *l)))))
+        .map(|(buffer, loads)| {
+            (
+                *buffer,
+                loads.iter().all(|l| covered.contains(&(*buffer, *l))),
+            )
+        })
         .collect();
     let mut pairs: Vec<(OpId, OpId, OpId)> = Vec::new();
     for (store, load, src, buffer) in &candidates {
@@ -125,11 +130,8 @@ pub fn round_trips(k: &mut Kernel) -> Result<(), ttStatus> {
     // statements) may be shared with an access outside the pair: unlinking the
     // span would then leave a live op reading a value nothing computes. Keep
     // only the pairs whose whole span is private.
-    let position: BTreeMap<OpId, usize> = order
-        .iter()
-        .enumerate()
-        .map(|(i, id)| (*id, i))
-        .collect();
+    let position: BTreeMap<OpId, usize> =
+        order.iter().enumerate().map(|(i, id)| (*id, i)).collect();
     let mut private: Vec<(OpId, OpId, OpId)> = Vec::new();
     for (store, load, src) in &pairs {
         let (from, to) = (position[store], position[load]);
@@ -168,7 +170,7 @@ pub fn round_trips(k: &mut Kernel) -> Result<(), ttStatus> {
         let Op::Store { shape, .. } = k.ops[store].op else {
             continue;
         };
-        let dtype = k.info(src).dtype;
+        let dtype = k.dtype(src);
         let cb = k.insert_before(
             k.head,
             Op::Cb {
@@ -195,7 +197,9 @@ pub fn round_trips(k: &mut Kernel) -> Result<(), ttStatus> {
         moved += 1;
     }
     if std::env::var("SKAM_EDGES").is_ok() {
-        eprintln!("SKAM_EDGES roundtrip: {moved} store/load pair(s) moved to their own circular buffer");
+        eprintln!(
+            "SKAM_EDGES roundtrip: {moved} store/load pair(s) moved to their own circular buffer"
+        );
     }
     Ok(())
 }

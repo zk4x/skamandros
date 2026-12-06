@@ -114,24 +114,47 @@ enum EdgeKind {
 /// attention band is the case in point (a depth-1 take and a depth-2 post whose
 /// inner loop runs once per take).
 fn executions(ops: &[(Core, MirOp)], at: usize, role: Core) -> u128 {
-    let mut stack: Vec<u128> = Vec::new();
-    for (i, (r, op)) in ops.iter().enumerate() {
-        if i >= at {
-            break;
-        }
-        if *r != role {
-            continue;
-        }
-        match *op {
-            MirOp::Loop { count } => stack.push(u128::from(count).max(1)),
-            MirOp::LoopReg { .. } => stack.push(1),
-            MirOp::EndLoop => {
-                stack.pop();
+    exec_profile(ops)[&role][at]
+}
+
+/// The execution count of a position, per role, in one pass.
+///
+/// `executions(ops, at, role)` is the product of the trip counts of the loops
+/// `role` has opened before `at`, which a caller that asks for many positions
+/// would otherwise walk to `at` for each -- quadratic on a large body. This
+/// records every position's product in one walk per role, so each lookup is an
+/// index.
+fn exec_profile(ops: &[(Core, MirOp)]) -> BTreeMap<Core, Vec<u128>> {
+    let mut profile: BTreeMap<Core, Vec<u128>> = BTreeMap::new();
+    for role in [
+        Core::Reader,
+        Core::Unpack,
+        Core::Math,
+        Core::Pack,
+        Core::Writer,
+    ] {
+        let mut at = Vec::with_capacity(ops.len() + 1);
+        let mut stack: Vec<u128> = Vec::new();
+        let mut cur = 1u128;
+        for (r, op) in ops {
+            at.push(cur);
+            if *r != role {
+                continue;
             }
-            _ => {}
+            match *op {
+                MirOp::Loop { count } => {
+                    stack.push(cur);
+                    cur *= u128::from(count).max(1);
+                }
+                MirOp::LoopReg { .. } => stack.push(cur),
+                MirOp::EndLoop => cur = stack.pop().unwrap_or(1),
+                _ => {}
+            }
         }
+        at.push(cur);
+        profile.insert(role, at);
     }
-    stack.iter().product()
+    profile
 }
 
 /// Which over-capacity edges the L1-word l1_semaphore holds, and the word each of
@@ -458,6 +481,8 @@ pub fn reg_sync(m: &mut MachineKernel) -> Result<(), ttStatus> {
     let mut data: Vec<(Edge, usize, usize, usize)> = Vec::new();
     // `(edge, post position, take position)`: a post after the slot's last
     // reader and the take before the same slot's next writer.
+    // One execution-count table for every edge this pass reasons about.
+    let exec = exec_profile(&ops);
     let mut semaphores: Vec<(Edge, usize, usize)> = Vec::new();
     for events in &touches {
         // One epoch per write: the data an epoch publishes is what the reads
@@ -542,7 +567,7 @@ pub fn reg_sync(m: &mut MachineKernel) -> Result<(), ttStatus> {
                         // loop keeps the previous placement.
                         let post = hoist_end(last, *next_write);
                         let take = hoist_begin(last, *next_write);
-                        if executions(&ops, post, reader) == executions(&ops, take, *next_writer) {
+                        if exec[&reader][post] == exec[&*next_writer][take] {
                             semaphores.push((edge, post, take));
                         }
                     }
@@ -602,7 +627,7 @@ pub fn reg_sync(m: &mut MachineKernel) -> Result<(), ttStatus> {
             let post = post_at(r.at + 1);
             let mut take = take_at(w.at);
             loop {
-                if executions(&ops, take, w.role) <= executions(&ops, post, r.role) {
+                if exec[&w.role][take] <= exec[&r.role][post] {
                     break;
                 }
                 let Some((start, _)) = levels
@@ -615,7 +640,7 @@ pub fn reg_sync(m: &mut MachineKernel) -> Result<(), ttStatus> {
                 };
                 take = *start;
             }
-            if executions(&ops, take, w.role) < executions(&ops, post, r.role) {
+            if exec[&w.role][take] < exec[&r.role][post] {
                 let target = levels
                     .iter()
                     .enumerate()
@@ -628,8 +653,8 @@ pub fn reg_sync(m: &mut MachineKernel) -> Result<(), ttStatus> {
                     }
                 }
             }
-            let take_count = executions(&ops, take, w.role);
-            let post_count = executions(&ops, post, r.role);
+            let take_count = exec[&w.role][take];
+            let post_count = exec[&r.role][post];
             if take_count != post_count {
                 let nests = |at: usize| -> Vec<(usize, usize)> {
                     levels

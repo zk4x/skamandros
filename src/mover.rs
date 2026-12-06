@@ -22,7 +22,7 @@
 
 use std::collections::BTreeMap;
 
-use crate::ir::{Kernel, Op, OpId, RegShape, ValueKind};
+use crate::ir::{Kernel, Op, OpId, RegShape};
 use crate::module::ParamKind;
 use crate::status::ttStatus;
 use tt_isa::arch::blackhole::noc::niu::TxnId;
@@ -173,7 +173,7 @@ fn src_only(k: &Kernel, value: OpId) -> bool {
             }
             if let Op::Cast { src, dtype } = *op
                 && v == src
-                && crate::ir::tf32_cast_is_alias(k.info(src).dtype, dtype)
+                && crate::ir::tf32_cast_is_alias(k.dtype(src), dtype)
             {
                 roots.insert(id);
                 continue;
@@ -279,8 +279,8 @@ impl Mover<'_> {
                     shape,
                     span,
                 } => {
-                    let reader = self.old.info(src).kind == ValueKind::Param;
-                    let writer = self.old.info(dst).kind == ValueKind::Param;
+                    let reader = self.old.is_param(src);
+                    let writer = self.old.is_param(dst);
                     if reader == writer {
                         let _ = (dst, src);
                         let status = ttStatus::TT_ERROR_COPY_ENDS;
@@ -353,12 +353,12 @@ impl Mover<'_> {
                     offset,
                     shape,
                     ..
-                } if self.old.info(buffer).kind == ValueKind::Param => {
+                } if self.old.is_param(buffer) => {
                     // A lane's own index is an assembly, which fills the tile's
                     // rows; a single unit an `Src` reader consumes keeps the
                     // tile's layout; anything else lands in `Dst`.
                     let src_layout =
-                        self.old.info(offset).shape != RegShape::Scalar || src_only(self.old, id);
+                        self.old.shape(offset) != RegShape::Scalar || src_only(self.old, id);
                     let page = page_of(shape, src_layout)?;
                     let cb = self.stage(buffer, page)?;
                     let zero = self.zero()?;
@@ -391,7 +391,7 @@ impl Mover<'_> {
                     buffer,
                     offset,
                     shape,
-                } if self.old.info(buffer).kind == ValueKind::Param => {
+                } if self.old.is_param(buffer) => {
                     // The cb is written by the packer before the copy runs, so
                     // it holds the value contiguous whatever its consumer.
                     let page = page_of(shape, false)?;
@@ -432,13 +432,12 @@ impl Mover<'_> {
         if let Some(cb) = self.staged_of.get(&(param, page)).copied() {
             return Ok(cb);
         }
-        let info = self.old.info(param);
-        if info.shape != crate::ir::RegShape::Tile {
+        if self.old.shape(param) != crate::ir::RegShape::Tile {
             let _ = param;
             let status = ttStatus::TT_TODO_SCALAR_PARAMETER;
             eprintln!(
                 "libskamandros: {status}: parameter {param:?} is a {:?}, not a tile",
-                info.shape
+                self.old.shape(param)
             );
             return Err(status);
         }
@@ -448,7 +447,7 @@ impl Mover<'_> {
         self.prologue.push((
             cb,
             Op::Cb {
-                dtype: info.dtype,
+                dtype: self.old.dtype(param),
                 page,
                 len: 1,
             },

@@ -47,6 +47,7 @@ pub fn compile_uncached(k: &Kernel) -> Result<Module, ttStatus> {
 }
 
 /// [`compile_uncached`] with the round-trip elision on or off.
+
 fn compile_pruned(k: &Kernel, elide: bool) -> Result<Module, ttStatus> {
     // A store immediately followed by a load of the same page is a dead
     // round-trip through L1 (`smem[t] = v; t = smem[t]`); alias the load to the
@@ -234,7 +235,8 @@ pub(crate) fn passes(machine: &mut MachineKernel) -> Result<(), ttStatus> {
     // it from the body, and a body that publishes inside a loop carries a page
     // per trip); then refuse a launch that still cannot finish.
     crate::deadlock::check(machine)?;
-    machine.verify()
+    let r = machine.verify();
+    r
 }
 
 /// Render one machine kernel: the five programs as words, the setup program
@@ -810,54 +812,48 @@ fn check_param_write_read(k: &Kernel) -> Result<(), ttStatus> {
             } => {
                 let dst_page = param_page(k, dst_offset, shape);
                 let src_page = param_page(k, src_offset, shape);
-                let src_deps = match (k.info(src).kind, src_page) {
-                    (crate::ir::ValueKind::Param, Some(page)) => {
-                        // A reader copy: the cb page now holds that parameter
-                        // page.
-                        let mut d = Deps::new();
-                        d.insert((src, page, at));
-                        if let (crate::ir::ValueKind::Buffer, Some(dp)) =
-                            (k.info(dst).kind, dst_page)
-                        {
-                            locs.insert((dst, dp), d.clone());
-                            if matches!(dp, Page::Expr(_)) {
-                                dyn_locs.entry(dst).or_default().extend(d.iter().copied());
-                            }
+                let src_deps = if let (true, Some(page)) = (k.is_param(src), src_page) {
+                    // A reader copy: the cb page now holds that parameter
+                    // page.
+                    let mut d = Deps::new();
+                    d.insert((src, page, at));
+                    if let (true, Some(dp)) = (k.is_buffer(dst), dst_page) {
+                        locs.insert((dst, dp), d.clone());
+                        if matches!(dp, Page::Expr(_)) {
+                            dyn_locs.entry(dst).or_default().extend(d.iter().copied());
                         }
-                        accesses.push(Access {
-                            at,
-                            kind: Kind::Read,
-                            param: src,
-                            page,
-                            loops: loop_stack.clone(),
-                            deps: Deps::new(),
-                        });
-                        d
                     }
-                    (crate::ir::ValueKind::Buffer, Some(page)) => {
-                        loc_of(&locs, &dyn_locs, src, page)
-                    }
-                    _ => Deps::new(),
+                    accesses.push(Access {
+                        at,
+                        kind: Kind::Read,
+                        param: src,
+                        page,
+                        loops: loop_stack.clone(),
+                        deps: Deps::new(),
+                    });
+                    d
+                } else if let (true, Some(page)) = (k.is_buffer(src), src_page) {
+                    loc_of(&locs, &dyn_locs, src, page)
+                } else {
+                    Deps::new()
                 };
-                match (k.info(dst).kind, dst_page) {
-                    (crate::ir::ValueKind::Buffer, Some(page)) => {
-                        locs.insert((dst, page), src_deps.clone());
-                        if matches!(page, Page::Expr(_)) {
-                            dyn_locs
-                                .entry(dst)
-                                .or_default()
-                                .extend(src_deps.iter().copied());
-                        }
+                if let (true, Some(page)) = (k.is_buffer(dst), dst_page) {
+                    locs.insert((dst, page), src_deps.clone());
+                    if matches!(page, Page::Expr(_)) {
+                        dyn_locs
+                            .entry(dst)
+                            .or_default()
+                            .extend(src_deps.iter().copied());
                     }
-                    (crate::ir::ValueKind::Param, Some(page)) => accesses.push(Access {
+                } else if let (true, Some(page)) = (k.is_param(dst), dst_page) {
+                    accesses.push(Access {
                         at,
                         kind: Kind::Write,
                         param: dst,
                         page,
                         loops: loop_stack.clone(),
                         deps: src_deps,
-                    }),
-                    _ => {}
+                    });
                 }
             }
             Op::Store {
@@ -867,23 +863,21 @@ fn check_param_write_read(k: &Kernel) -> Result<(), ttStatus> {
                 shape,
             } => {
                 let page = param_page(k, offset, shape);
-                match (k.info(buffer).kind, page) {
-                    (crate::ir::ValueKind::Buffer, Some(page)) => {
-                        let d = deps_of(&vals, src);
-                        locs.insert((buffer, page), d.clone());
-                        if matches!(page, Page::Expr(_)) {
-                            dyn_locs.entry(buffer).or_default().extend(d);
-                        }
+                if let (true, Some(page)) = (k.is_buffer(buffer), page) {
+                    let d = deps_of(&vals, src);
+                    locs.insert((buffer, page), d.clone());
+                    if matches!(page, Page::Expr(_)) {
+                        dyn_locs.entry(buffer).or_default().extend(d);
                     }
-                    (crate::ir::ValueKind::Param, Some(page)) => accesses.push(Access {
+                } else if let (true, Some(page)) = (k.is_param(buffer), page) {
+                    accesses.push(Access {
                         at,
                         kind: Kind::Write,
                         param: buffer,
                         page,
                         loops: loop_stack.clone(),
                         deps: deps_of(&vals, src),
-                    }),
-                    _ => {}
+                    });
                 }
             }
             Op::Load {
@@ -893,25 +887,21 @@ fn check_param_write_read(k: &Kernel) -> Result<(), ttStatus> {
                 ..
             } => {
                 let page = param_page(k, offset, shape);
-                match (k.info(buffer).kind, page) {
-                    (crate::ir::ValueKind::Param, Some(page)) => {
-                        let mut d = Deps::new();
-                        d.insert((buffer, page, at));
-                        vals.insert(at, d);
-                        accesses.push(Access {
-                            at,
-                            kind: Kind::Read,
-                            param: buffer,
-                            page,
-                            loops: loop_stack.clone(),
-                            deps: Deps::new(),
-                        });
-                    }
-                    (crate::ir::ValueKind::Buffer, Some(page)) => {
-                        let d = loc_of(&locs, &dyn_locs, buffer, page);
-                        vals.insert(at, d);
-                    }
-                    _ => {}
+                if let (true, Some(page)) = (k.is_param(buffer), page) {
+                    let mut d = Deps::new();
+                    d.insert((buffer, page, at));
+                    vals.insert(at, d);
+                    accesses.push(Access {
+                        at,
+                        kind: Kind::Read,
+                        param: buffer,
+                        page,
+                        loops: loop_stack.clone(),
+                        deps: Deps::new(),
+                    });
+                } else if let (true, Some(page)) = (k.is_buffer(buffer), page) {
+                    let d = loc_of(&locs, &dyn_locs, buffer, page);
+                    vals.insert(at, d);
                 }
             }
             _ => {

@@ -527,7 +527,8 @@ store 32,32 %bo [0] = %y
 copy 32,32 %px [0] = %bo [0]
 ";
     let k = Kernel::parse(PROGRAM).expect("the update body parses");
-    compile::compile(&k).expect("a dependent in-place update is ordered by the circular-buffer operations");
+    compile::compile(&k)
+        .expect("a dependent in-place update is ordered by the circular-buffer operations");
 }
 
 /// The same order with a value that does **not** come from the read: nothing
@@ -956,12 +957,12 @@ load 1,32 %y = %ib [0]
             .unwrap_or_else(|| panic!("`{name}` is defined"))
     };
     assert_eq!(
-        k.info(value("x")).shape,
+        k.shape(value("x")),
         RegShape::Scalar,
         "a `1,1` access is one element"
     );
     assert_eq!(
-        k.info(value("y")).shape,
+        k.shape(value("y")),
         RegShape::Row,
         "a `1,32` access is the whole row"
     );

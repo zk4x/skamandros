@@ -45,7 +45,7 @@ fn is_math(k: &Kernel, id: OpId, op: &Op) -> bool {
         | Op::Unary { .. }
         | Op::Binary { .. }
         | Op::Select { .. }
-        | Op::Transpose { .. } => k.info(id).shape == crate::ir::RegShape::Tile,
+        | Op::Transpose { .. } => k.shape(id) == crate::ir::RegShape::Tile,
         _ => false,
     }
 }

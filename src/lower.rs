@@ -18,8 +18,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use crate::ir::{
-    BOp, DType, Dim, Extent, Kernel, Op, OpId, RegShape, Span, UOp, ValueInfo, ValueKind,
-    access_shape, unit_of,
+    BOp, DType, Dim, Extent, Kernel, Op, OpId, RegShape, Span, UOp, access_shape, unit_of,
 };
 use crate::mir::{
     Bcast, BinarySfpOp, Cb, Core, Dst, ElwOp, IOp, LReg, MachineKernel, MirOp, PackMask, Target,
@@ -241,18 +240,6 @@ impl Pool {
     }
 }
 
-/// What the program means, recomputed from the op that defines each value.
-/// Lowering reads `dtype`/`shape` through here and never builds a table.
-struct Types<'a> {
-    k: &'a Kernel,
-}
-
-impl Types<'_> {
-    fn of(&self, value: OpId) -> ValueInfo {
-        self.k.info(value)
-    }
-}
-
 /// The simplest allocation: a `Dst` register per value and a lane-register
 /// pair per value, minted in program order with no reuse.
 struct Alloc {
@@ -317,7 +304,7 @@ struct Plan {
 /// bool/i32 casts and selects). Anything else keeps the old refusal, which
 /// names the missing lowering instead of staging half a value.
 fn scalar_stagable(k: &Kernel, value: crate::ir::OpId) -> bool {
-    if k.info(value).shape != RegShape::Scalar {
+    if k.shape(value) != RegShape::Scalar {
         return false;
     }
     match *k.at(value) {
@@ -331,7 +318,7 @@ fn scalar_stagable(k: &Kernel, value: crate::ir::OpId) -> bool {
         }
         Op::Cast { src, dtype } => {
             matches!(
-                (k.info(src).dtype, dtype),
+                (k.dtype(src), dtype),
                 (DType::Bool, DType::Bool)
                     | (DType::Bool, DType::I32)
                     | (DType::I32, DType::Bool)
@@ -353,7 +340,7 @@ fn scalar_stagable(k: &Kernel, value: crate::ir::OpId) -> bool {
         // refusal, which names the missing lowering instead of staging
         // half a value.
         Op::Load { buffer, offset, .. } => {
-            k.info(value).dtype == DType::F32
+            k.dtype(value) == DType::F32
                 && matches!(*k.at(buffer), Op::Cb { .. })
                 && scalar_stagable(k, offset)
         }
@@ -383,11 +370,11 @@ fn prepare(k: &Kernel, data_base: u32) -> Result<(Plan, MachineKernel, Alloc), t
         let Op::Binary { a, b, .. } = *op else {
             continue;
         };
-        if k.info(at).shape == RegShape::Scalar {
+        if k.shape(at) == RegShape::Scalar {
             continue;
         }
         for v in [a, b] {
-            if k.info(v).shape == RegShape::Scalar && matches!(*k.at(v), Op::Variable { .. }) {
+            if k.shape(v) == RegShape::Scalar && matches!(*k.at(v), Op::Variable { .. }) {
                 scalar_operands.insert(v);
             }
         }
@@ -407,7 +394,7 @@ fn prepare(k: &Kernel, data_base: u32) -> Result<(Plan, MachineKernel, Alloc), t
         let Op::Binary { a, b, .. } = *op else {
             continue;
         };
-        if k.info(at).shape == RegShape::Scalar {
+        if k.shape(at) == RegShape::Scalar {
             continue;
         }
         if crate::ir::broadcast_pair(k, &op).is_some() {
@@ -415,11 +402,11 @@ fn prepare(k: &Kernel, data_base: u32) -> Result<(Plan, MachineKernel, Alloc), t
         }
         for v in [a, b] {
             let other = if v == a { b } else { a };
-            if k.info(v).shape != RegShape::Scalar {
+            if k.shape(v) != RegShape::Scalar {
                 continue;
             }
             // The lane path walks one tile (or one row) per sweep.
-            if !matches!(k.info(other).shape, RegShape::Tile | RegShape::Row) {
+            if !matches!(k.shape(other), RegShape::Tile | RegShape::Row) {
                 continue;
             }
             if scalar_const(k, v).is_some() {
@@ -513,7 +500,7 @@ fn prepare(k: &Kernel, data_base: u32) -> Result<(Plan, MachineKernel, Alloc), t
         // A type-level `tf32` cast names the source's register: it has no
         // `Dst` region and no lane of its own.
         if let Op::Cast { src, dtype } = *op
-            && crate::ir::tf32_cast_is_alias(k.info(src).dtype, dtype)
+            && crate::ir::tf32_cast_is_alias(k.dtype(src), dtype)
         {
             continue;
         }
@@ -522,14 +509,14 @@ fn prepare(k: &Kernel, data_base: u32) -> Result<(Plan, MachineKernel, Alloc), t
         // `acc` is the exception: a `1,1` acc still folds in a whole `Dst` tile
         // region and is packed from it. A computed scalar feeding a lane op is
         // the other exception: the unpacker stages it in `Dst` per trip.
-        if k.info(id).shape == RegShape::Scalar
+        if k.shape(id) == RegShape::Scalar
             && !scalar_operands.contains(&id)
             && !staged_scalars.contains(&id)
             && !matches!(*op, Op::Acc { .. } | Op::FillCb { .. })
         {
             continue;
         }
-        let dtype = k.info(id).dtype;
+        let dtype = k.dtype(id);
         // A `fill` writes a page from a constant and never overlaps another
         // fill (the packer drains one page before the next fill's rows, in
         // program order), so every fill shares one `Dst` region. Giving each
@@ -556,7 +543,7 @@ fn prepare(k: &Kernel, data_base: u32) -> Result<(Plan, MachineKernel, Alloc), t
             continue;
         }
         // A block is `m * n` tile regions, each with its own liveness.
-        let (tm, tn) = k.info(id).shape.tiles();
+        let (tm, tn) = k.shape(id).tiles();
         let count = (tm * tn) as usize;
         let mut regs: Vec<Dst> = Vec::with_capacity(count);
         for _ in 0..count {
@@ -584,7 +571,7 @@ fn prepare(k: &Kernel, data_base: u32) -> Result<(Plan, MachineKernel, Alloc), t
     // is a 32-bit `f32` in `Dst`, so it counts as wide.
     let wide = place
         .keys()
-        .any(|v| matches!(k.info(*v).dtype, DType::F32 | DType::Tf32 | DType::I32));
+        .any(|v| matches!(k.dtype(*v), DType::F32 | DType::Tf32 | DType::I32));
     m.dst_is_16_bit = !wide;
 
     let mut plan = Plan {
@@ -721,8 +708,7 @@ fn page_operands(k: &Kernel, op: &Op) -> Vec<OpId> {
         // the tile beside it takes the lane path through `Dst`. Neither is a
         // `Src` page, so neither is staged here (the CB would be minted and
         // never read).
-        let immediate =
-            k.info(narrow).shape == RegShape::Scalar && scalar_const(k, narrow).is_some();
+        let immediate = k.shape(narrow) == RegShape::Scalar && scalar_const(k, narrow).is_some();
         if immediate {
             return Vec::new();
         }
@@ -746,7 +732,7 @@ fn owner(k: &Kernel, value: OpId) -> OpId {
             // `cast x to tf32` and `cast tf32 to f32` are type-level: the
             // value stays in the source's register, so its consumers own the
             // same `Dst` region.
-            Op::Cast { src, dtype } if crate::ir::tf32_cast_is_alias(k.info(src).dtype, dtype) => {
+            Op::Cast { src, dtype } if crate::ir::tf32_cast_is_alias(k.dtype(src), dtype) => {
                 at = src;
             }
             // An elementwise `max`/`min` against an accumulator writes back
@@ -757,14 +743,8 @@ fn owner(k: &Kernel, value: OpId) -> OpId {
                 op: BOp::Max | BOp::Min,
                 a,
                 b,
-            } if k.info(a).kind == crate::ir::ValueKind::Acc
-                || k.info(b).kind == crate::ir::ValueKind::Acc =>
-            {
-                let acc = if k.info(a).kind == crate::ir::ValueKind::Acc {
-                    a
-                } else {
-                    b
-                };
+            } if k.is_acc(a) || k.is_acc(b) => {
+                let acc = if k.is_acc(a) { a } else { b };
                 if acc == at {
                     return at;
                 }
@@ -835,8 +815,6 @@ fn lower_with(k: &Kernel, data_base: u32, target: Target) -> Result<MachineKerne
     };
     let k = rewritten.as_ref().unwrap_or(k);
     let strips = &strips;
-    let types = Types { k };
-    let types = &types;
     let (plan, mut m, alloc) = prepare(k, data_base)?;
     m.target = target;
     // Where this core's logical grid coordinate is staged. The two chips'
@@ -909,7 +887,7 @@ fn lower_with(k: &Kernel, data_base: u32, target: Target) -> Result<MachineKerne
     let mut acc_mask: BTreeMap<crate::ir::OpId, PackMask> = k
         .ops()
         .map(|(id, _)| {
-            let mask = match types.of(id).shape {
+            let mask = match k.shape(id) {
                 RegShape::Row => PackMask::Col,
                 RegShape::Column => PackMask::Row,
                 _ => PackMask::None,
@@ -934,7 +912,7 @@ fn lower_with(k: &Kernel, data_base: u32, target: Target) -> Result<MachineKerne
         // A type-level `tf32` cast names no page and no register of its own:
         // its source is the value every consumer sees.
         let transparent = match *op {
-            Op::Cast { src, dtype } => crate::ir::tf32_cast_is_alias(k.info(src).dtype, dtype),
+            Op::Cast { src, dtype } => crate::ir::tf32_cast_is_alias(k.dtype(src), dtype),
             _ => false,
         };
         for v in op.parameters() {
@@ -957,7 +935,7 @@ fn lower_with(k: &Kernel, data_base: u32, target: Target) -> Result<MachineKerne
                 // page in `Dst` and the tile operand enters `Dst` beside it, so
                 // this is not an FPU broadcast either. A staged computed scalar
                 // is the third such lane operand.
-                let immediate = k.info(narrow).shape == RegShape::Scalar
+                let immediate = k.shape(narrow) == RegShape::Scalar
                     && (scalar_const(k, narrow).is_some()
                         || plan.scalar_page.contains_key(&narrow)
                         || plan.staged_scalar.contains_key(&narrow));
@@ -1122,7 +1100,7 @@ fn lower_with(k: &Kernel, data_base: u32, target: Target) -> Result<MachineKerne
         // needs that same `32,32`.
         let reduce_dim = match *op {
             Op::Sum { acc, .. } | Op::Max { acc, .. } => {
-                let Some(dim) = crate::ir::ReduceDim::of(types.of(acc).shape) else {
+                let Some(dim) = crate::ir::ReduceDim::of(k.shape(acc)) else {
                     return Err(crate::status::internal_bug(
                         "lower: a reduce accumulator has no fold",
                     ));
@@ -1153,7 +1131,7 @@ fn lower_with(k: &Kernel, data_base: u32, target: Target) -> Result<MachineKerne
             | Op::Unary { .. }
             | Op::Binary { .. }
             | Op::Select { .. }
-                if types.of(value).shape == RegShape::Scalar =>
+                if k.shape(value) == RegShape::Scalar =>
             {
                 if let Some(cb) = plan.staged_scalar.get(&value).copied() {
                     // A scalar published per trip of a loop is emitted at that
@@ -1165,9 +1143,7 @@ fn lower_with(k: &Kernel, data_base: u32, target: Target) -> Result<MachineKerne
                         .flatten()
                         .is_none()
                     {
-                        stage_computed_scalar(
-                            &mut m, k, types, &plan, &param, &loops, &alloc, value, cb,
-                        )?;
+                        stage_computed_scalar(&mut m, k, &plan, &param, &loops, &alloc, value, cb)?;
                     }
                 }
             }
@@ -1185,7 +1161,6 @@ fn lower_with(k: &Kernel, data_base: u32, target: Target) -> Result<MachineKerne
                             let mut scratch = Pool::new(&MOVER_POOL);
                             scalar_with(
                                 k,
-                                types,
                                 &mut ops,
                                 &param,
                                 &loops,
@@ -1226,7 +1201,6 @@ fn lower_with(k: &Kernel, data_base: u32, target: Target) -> Result<MachineKerne
                             let mut scratch = Pool::new(&SCRATCH);
                             scalar_with(
                                 k,
-                                types,
                                 &mut ops,
                                 &param,
                                 &loops,
@@ -1259,7 +1233,7 @@ fn lower_with(k: &Kernel, data_base: u32, target: Target) -> Result<MachineKerne
                     }
                 }
                 for (v, cb) in publish {
-                    stage_computed_scalar(&mut m, k, types, &plan, &param, &loops, &alloc, v, cb)?;
+                    stage_computed_scalar(&mut m, k, &plan, &param, &loops, &alloc, v, cb)?;
                 }
             }
             Op::EndLoop => {
@@ -1448,7 +1422,7 @@ fn lower_with(k: &Kernel, data_base: u32, target: Target) -> Result<MachineKerne
                         );
                         return Err(ttStatus::TT_ERROR_COLLECTIVE_PLACEMENT);
                     }
-                    strip_to(k, types, &plan, &param, &loops, &mut m, strip, access)?;
+                    strip_to(k, &plan, &param, &loops, &mut m, strip, access)?;
                     continue;
                 }
                 if let Some(core) = mover {
@@ -1497,7 +1471,7 @@ fn lower_with(k: &Kernel, data_base: u32, target: Target) -> Result<MachineKerne
                         return Err(ttStatus::TT_TODO_COLLECTIVE);
                     }
                     copy_to(
-                        k, types, &plan, &param, &loops, &mut m, core, at, dst, src, dst_offset,
+                        k, &plan, &param, &loops, &mut m, core, at, dst, src, dst_offset,
                         src_offset, access, span,
                     )?;
                     if ordered {
@@ -1527,7 +1501,6 @@ fn lower_with(k: &Kernel, data_base: u32, target: Target) -> Result<MachineKerne
                     .ok_or_else(|| crate::status::internal_bug("lower: an expand has no site"))?;
                 expand_to(
                     k,
-                    types,
                     &plan,
                     &param,
                     &loops,
@@ -1561,7 +1534,6 @@ fn lower_with(k: &Kernel, data_base: u32, target: Target) -> Result<MachineKerne
                 })?;
                 expand_to(
                     k,
-                    types,
                     &plan,
                     &param,
                     &loops,
@@ -1601,7 +1573,7 @@ fn lower_with(k: &Kernel, data_base: u32, target: Target) -> Result<MachineKerne
                     // A scalar load is an index read: the mover evaluates it
                     // from the page it copied, in RISC-V (see
                     // `mover::eval_value`).
-                    if types.of(value).shape == RegShape::Scalar {
+                    if k.shape(value) == RegShape::Scalar {
                         continue;
                     }
                     // A vector load no datapath op reads is the mover's lane
@@ -1613,7 +1585,6 @@ fn lower_with(k: &Kernel, data_base: u32, target: Target) -> Result<MachineKerne
                         continue;
                     }
                 }
-                let info = types.of(buffer);
                 let dtype = match k.at(buffer) {
                     Op::Cb { dtype, .. } => *dtype,
                     _ => {
@@ -1783,7 +1754,6 @@ fn lower_with(k: &Kernel, data_base: u32, target: Target) -> Result<MachineKerne
                     let (page_offset, page_extra) = page_offset(
                         &mut m,
                         k,
-                        &types,
                         &plan,
                         &param,
                         &loops,
@@ -1831,7 +1801,6 @@ fn lower_with(k: &Kernel, data_base: u32, target: Target) -> Result<MachineKerne
                 }
                 // A `matmul` operand's page is waited for and released by its
                 // own `wait`/`pop` ops.
-                let _ = info;
                 let _ = rows;
                 let _ = offset;
             }
@@ -1845,10 +1814,10 @@ fn lower_with(k: &Kernel, data_base: u32, target: Target) -> Result<MachineKerne
                 // only form the verifier admits is a fill from a constant of
                 // the accumulator's own dtype, and the SFPU writes it row by
                 // row.
-                if types.of(buffer).kind == crate::ir::ValueKind::Acc {
+                if k.is_acc(buffer) {
                     // A narrow accumulator still fills a whole tile region; a
                     // block names its `m x n` tiles and is filled tile by tile.
-                    let acc_shape = types.of(buffer).shape;
+                    let acc_shape = k.shape(buffer);
                     let wanted = match acc_shape {
                         RegShape::Block { .. } => acc_shape,
                         _ => RegShape::Tile,
@@ -1873,7 +1842,7 @@ fn lower_with(k: &Kernel, data_base: u32, target: Target) -> Result<MachineKerne
                             return Err(ttStatus::TT_TODO_ACC_STORE);
                         }
                     };
-                    let acc_dtype = types.of(buffer).dtype;
+                    let acc_dtype = k.dtype(buffer);
                     if from != acc_dtype {
                         let _ = (from, acc_dtype);
                         eprintln!(
@@ -1989,7 +1958,6 @@ fn lower_with(k: &Kernel, data_base: u32, target: Target) -> Result<MachineKerne
                 let (page_offset, page_extra) = page_offset(
                     &mut m,
                     k,
-                    &types,
                     &plan,
                     &param,
                     &loops,
@@ -2099,11 +2067,11 @@ fn lower_with(k: &Kernel, data_base: u32, target: Target) -> Result<MachineKerne
             Op::Cast { src, dtype } => {
                 // `tf32` is a `Src` view of `f32` bits: neither direction
                 // changes the `Dst` element, so there is nothing to emit.
-                if crate::ir::tf32_cast_is_alias(types.of(src).dtype, dtype) {
+                if crate::ir::tf32_cast_is_alias(k.dtype(src), dtype) {
                     continue;
                 }
-                let from = types.of(src).dtype;
-                let shape = types.of(src).shape;
+                let from = k.dtype(src);
+                let shape = k.shape(src);
                 let rows = sfp_rows(shape, at)?;
                 let s = dst_reg(alloc, owner(k, src))?;
                 let out = dst_reg(alloc, owner(k, value))?;
@@ -2147,12 +2115,12 @@ fn lower_with(k: &Kernel, data_base: u32, target: Target) -> Result<MachineKerne
             // A bitcast is resolved, not lowered: every reader reads the source.
             Op::Bitcast { .. } => {}
             Op::Unary { op, a } => {
-                let shape = types.of(a).shape;
+                let shape = k.shape(a);
                 let rows = sfp_rows(shape, at)?;
                 let src = dst_reg(alloc, owner(k, a))?;
                 let out = dst_reg(alloc, owner(k, value))?;
                 let (la, ld) = alloc.lreg[&owner(k, value)];
-                let dtype = storage(types.of(a).dtype);
+                let dtype = storage(k.dtype(a));
                 // `exp2` is the one transcendental no IR op spells: its
                 // exponent assembly is `SFPEXEXP`/`SFPSETEXP`, so it is a body
                 // here rather than a line in `src/unfold.rs`.
@@ -2191,7 +2159,7 @@ fn lower_with(k: &Kernel, data_base: u32, target: Target) -> Result<MachineKerne
                 if op == UOp::Reciprocal {
                     // One Newton step per element width: a bf16 value carries
                     // seven mantissa bits, so the quadratic estimate needs one.
-                    let steps = usize::from(types.of(a).dtype != crate::ir::DType::Bf16) + 1;
+                    let steps = usize::from(k.dtype(a) != crate::ir::DType::Bf16) + 1;
                     let mut body = Vec::new();
                     reciprocal_body(&mut body, src, out, &rows, la, steps, dtype);
                     for op in body {
@@ -2234,30 +2202,30 @@ fn lower_with(k: &Kernel, data_base: u32, target: Target) -> Result<MachineKerne
                 // accumulator's own `Dst` rows are read, maxed and written
                 // (`compute_common.hpp:255-303`,
                 // `binary_max_min.h:126` → `calculate_binary_max_min`).
-                let left = types.of(acc);
-                let right = types.of(x);
-                if left.shape != right.shape {
+                if k.shape(acc) != k.shape(x) {
                     eprintln!(
                         "libskamandros: in-place {op:?} of {acc}:{:?} and {x}:{:?} needs the same shape",
-                        left.shape, right.shape
+                        k.shape(acc),
+                        k.shape(x)
                     );
                     return Err(ttStatus::TT_ERROR_BINARY_OPERANDS);
                 }
-                if !matches!(left.dtype, DType::F32 | DType::Bf16)
-                    || !matches!(right.dtype, DType::F32 | DType::Bf16)
+                if !matches!(k.dtype(acc), DType::F32 | DType::Bf16)
+                    || !matches!(k.dtype(x), DType::F32 | DType::Bf16)
                 {
                     eprintln!(
                         "libskamandros: in-place {op:?} takes f32/bf16 lanes, got {:?}/{:?}",
-                        left.dtype, right.dtype
+                        k.dtype(acc),
+                        k.dtype(x)
                     );
                     return Err(ttStatus::TT_ERROR_DATAPATH_DTYPE);
                 }
-                let rows = sfp_rows(left.shape, at)?;
+                let rows = sfp_rows(k.shape(acc), at)?;
                 let out = dst_reg(alloc, owner(k, acc))?;
                 let src = dst_reg(alloc, owner(k, x))?;
                 let (la, ld) = alloc.lreg[&owner(k, acc)];
                 let lb = LReg(2);
-                let dtype = storage(left.dtype);
+                let dtype = storage(k.dtype(acc));
                 for row in rows {
                     m.push(
                         Core::Math,
@@ -2298,8 +2266,6 @@ fn lower_with(k: &Kernel, data_base: u32, target: Target) -> Result<MachineKerne
                 }
             }
             Op::Binary { op, a, b } => {
-                let left = types.of(a);
-                let right = types.of(b);
                 // A scalar constant operand is a lane immediate, not a tile:
                 // every coefficient and mask `src/unfold.rs` writes is a
                 // literal, and a lane load is two instructions where a filled
@@ -2314,23 +2280,23 @@ fn lower_with(k: &Kernel, data_base: u32, target: Target) -> Result<MachineKerne
                 // is staged per trip instead of once, but reads the same way.
                 let ra = plan.scalar_page.contains_key(&a) || plan.staged_scalar.contains_key(&a);
                 let rb = plan.scalar_page.contains_key(&b) || plan.staged_scalar.contains_key(&b);
-                if left.shape != right.shape
-                    && !(left.shape == RegShape::Scalar && (ca.is_some() || ra))
-                    && !(right.shape == RegShape::Scalar && (cb.is_some() || rb))
+                if k.shape(a) != k.shape(b)
+                    && !(k.shape(a) == RegShape::Scalar && (ca.is_some() || ra))
+                    && !(k.shape(b) == RegShape::Scalar && (cb.is_some() || rb))
                 {
                     // A broadcast is an FPU op, and the FPU's `Src` path takes
                     // `f32` and `bf16` only. Anything else (`i32`, `bool`) needs
                     // the SFPU route, which is not lowered: say so rather than
                     // report the FPU form as merely pending.
-                    if !matches!(left.dtype, DType::F32 | DType::Tf32 | DType::Bf16)
-                        || !matches!(right.dtype, DType::F32 | DType::Tf32 | DType::Bf16)
+                    if !matches!(k.dtype(a), DType::F32 | DType::Tf32 | DType::Bf16)
+                        || !matches!(k.dtype(b), DType::F32 | DType::Tf32 | DType::Bf16)
                     {
-                        let _ = (left.dtype, right.dtype);
+                        let _ = (k.dtype(a), k.dtype(b));
                         eprintln!(
                             "libskamandros: {}: binary {op:?} of {a}:{:?} and {b}:{:?} needs an FPU broadcast, which takes f32/bf16 only",
                             ttStatus::TT_TODO_BROADCAST_SFPU,
-                            left.dtype,
-                            right.dtype
+                            k.dtype(a),
+                            k.dtype(b)
                         );
                         return Err(ttStatus::TT_TODO_BROADCAST_SFPU);
                     }
@@ -2339,25 +2305,25 @@ fn lower_with(k: &Kernel, data_base: u32, target: Target) -> Result<MachineKerne
                     // scalar. Both come from pages, so each is a `load`'s page
                     // or the compiler's staged one.
                     if !matches!(op, BOp::Add | BOp::Sub | BOp::Mul) {
-                        let _ = (op, left.shape, right.shape);
+                        let _ = (op, k.shape(a), k.shape(b));
                         eprintln!(
                             "libskamandros: {}: binary {op:?} between {:?} and {:?} operands: only add/sub/mul have a SrcB broadcast",
                             ttStatus::TT_TODO_BROADCAST,
-                            left.shape,
-                            right.shape
+                            k.shape(a),
+                            k.shape(b)
                         );
                         return Err(ttStatus::TT_TODO_BROADCAST);
                     }
-                    let (tile, narrow) = match (left.shape, right.shape) {
+                    let (tile, narrow) = match (k.shape(a), k.shape(b)) {
                         (RegShape::Tile, _) => (a, b),
                         (_, RegShape::Tile) => (b, a),
                         _ => {
-                            let _ = (left.shape, right.shape);
+                            let _ = (k.shape(a), k.shape(b));
                             eprintln!(
                                 "libskamandros: {}: binary {op:?} between {:?} and {:?} operands: neither is a tile to broadcast from",
                                 ttStatus::TT_TODO_BROADCAST,
-                                left.shape,
-                                right.shape
+                                k.shape(a),
+                                k.shape(b)
                             );
                             return Err(ttStatus::TT_TODO_BROADCAST);
                         }
@@ -2373,7 +2339,7 @@ fn lower_with(k: &Kernel, data_base: u32, target: Target) -> Result<MachineKerne
                         );
                         return Err(ttStatus::TT_TODO_BROADCAST);
                     }
-                    let bcast = match types.of(narrow).shape {
+                    let bcast = match k.shape(narrow) {
                         RegShape::Row => Bcast::Row,
                         RegShape::Column => Bcast::Col,
                         RegShape::Scalar => Bcast::Scalar,
@@ -2395,24 +2361,24 @@ fn lower_with(k: &Kernel, data_base: u32, target: Target) -> Result<MachineKerne
                     };
                     let target = m.target;
                     fpu_broadcast(
-                        &mut m, k, types, &plan, alloc, &acc_mask, &param, &loops, value, op, tile,
+                        &mut m, k, &plan, alloc, &acc_mask, &param, &loops, value, op, tile,
                         narrow, bcast, at, target,
                     )?;
                     // A page whose last reader this broadcast was is released
                     // here; `continue` skips the common block below.
                     continue;
                 }
-                let shape = if left.shape == RegShape::Scalar {
-                    right.shape
+                let shape = if k.shape(a) == RegShape::Scalar {
+                    k.shape(b)
                 } else {
-                    left.shape
+                    k.shape(a)
                 };
-                let dtype = match left.dtype {
+                let dtype = match k.dtype(a) {
                     // bf16 runs the same lane ops as f32: in 16-bit mode the
                     // SFPU widens on load and the store truncates, so each op
                     // lands at bf16 precision; in 32-bit mode the value is the
                     // f32 it widens to and the packer rounds at the buffer.
-                    crate::ir::DType::F32 | crate::ir::DType::Bf16 => storage(left.dtype),
+                    crate::ir::DType::F32 | crate::ir::DType::Bf16 => storage(k.dtype(a)),
                     // The bit and shift ops are raw 32-bit words, and the
                     // comparisons order sign-magnitude, which an `i32` lane is
                     // only where its element is non-negative (the integer-
@@ -2541,7 +2507,7 @@ fn lower_with(k: &Kernel, data_base: u32, target: Target) -> Result<MachineKerne
                 // arm), whose comment gives the decomposition: the low and
                 // high 23-bit products plus the two cross terms with the
                 // operands' `>> 23`, assembled at bit 23.
-                if op == BOp::Mul && left.dtype == crate::ir::DType::I32 {
+                if op == BOp::Mul && k.dtype(a) == crate::ir::DType::I32 {
                     for &row in &rows {
                         match ca {
                             Some(bits) => m.push(
@@ -2737,7 +2703,7 @@ fn lower_with(k: &Kernel, data_base: u32, target: Target) -> Result<MachineKerne
                                 // An `i32` lane is a raw 32-bit word, so its add and
                                 // subtract are the integer instruction rather than
                                 // `SFPMAD`'s float ones.
-                                op: if left.dtype == crate::ir::DType::I32 {
+                                op: if k.dtype(a) == crate::ir::DType::I32 {
                                     match op {
                                         BOp::Add => BinarySfpOp::IAdd,
                                         BOp::Sub => BinarySfpOp::ISub,
@@ -2771,7 +2737,7 @@ fn lower_with(k: &Kernel, data_base: u32, target: Target) -> Result<MachineKerne
             // transposed face. The SrcA format/FP32 switches are the ones
             // tt-metal uses to keep the two halves apart (Blackhole issue #449).
             Op::Transpose { src } => {
-                let shape = types.of(src).shape;
+                let shape = k.shape(src);
                 if shape != RegShape::Tile {
                     let _ = (at, shape);
                     eprintln!(
@@ -2780,7 +2746,7 @@ fn lower_with(k: &Kernel, data_base: u32, target: Target) -> Result<MachineKerne
                     );
                     return Err(ttStatus::TT_ERROR_TRANSPOSE_OPERAND);
                 }
-                let dtype = types.of(src).dtype;
+                let dtype = k.dtype(src);
                 let out = dst_reg(alloc, owner(k, value))?;
                 // The page the tile comes from: a `load`'s own, or the
                 // compiler's staged copy of a computed value.
@@ -2788,7 +2754,6 @@ fn lower_with(k: &Kernel, data_base: u32, target: Target) -> Result<MachineKerne
                 let (cb, staged, page, page_extra) = fpu_page(
                     &mut m,
                     k,
-                    &types,
                     &plan,
                     &param,
                     &loops,
@@ -2798,7 +2763,7 @@ fn lower_with(k: &Kernel, data_base: u32, target: Target) -> Result<MachineKerne
                     &mut scratch,
                 )?;
                 if staged {
-                    stage(&mut m, k, &types, alloc, &acc_mask, src, cb)?;
+                    stage(&mut m, k, alloc, &acc_mask, src, cb)?;
                     m.push(Core::Unpack, MirOp::CbWait { cb, n: 1 });
                 }
                 // tt-metal's `transpose_tile` has two paths. A 32-bit `Dst`
@@ -3005,7 +2970,7 @@ fn lower_with(k: &Kernel, data_base: u32, target: Target) -> Result<MachineKerne
                 if_true,
                 if_false,
             } => {
-                let shape = types.of(if_true).shape;
+                let shape = k.shape(if_true);
                 let rows = sfp_rows(shape, at)?;
                 let sc = dst_reg(alloc, owner(k, cond))?;
                 let st = dst_reg(alloc, owner(k, if_true))?;
@@ -3015,12 +2980,12 @@ fn lower_with(k: &Kernel, data_base: u32, target: Target) -> Result<MachineKerne
                 let lc = LReg(3);
                 let lt = LReg(0);
                 let lf = LReg(2);
-                if types.of(cond).dtype != crate::ir::DType::Bool {
+                if k.dtype(cond) != crate::ir::DType::Bool {
                     let _ = at;
                     eprintln!(
                         "libskamandros: {}: select {value} has condition {cond} of {:?}, not bool",
                         ttStatus::TT_ERROR_CONDITION_NOT_BOOL,
-                        types.of(cond).dtype
+                        k.dtype(cond)
                     );
                     return Err(ttStatus::TT_ERROR_CONDITION_NOT_BOOL);
                 }
@@ -3040,7 +3005,7 @@ fn lower_with(k: &Kernel, data_base: u32, target: Target) -> Result<MachineKerne
                             lreg: lt,
                             reg: st,
                             at: row,
-                            dtype: storage(types.of(if_true).dtype),
+                            dtype: storage(k.dtype(if_true)),
                         },
                     );
                     m.push(
@@ -3049,7 +3014,7 @@ fn lower_with(k: &Kernel, data_base: u32, target: Target) -> Result<MachineKerne
                             lreg: lf,
                             reg: sf,
                             at: row,
-                            dtype: storage(types.of(if_false).dtype),
+                            dtype: storage(k.dtype(if_false)),
                         },
                     );
                     let mut pick = Vec::new();
@@ -3063,7 +3028,7 @@ fn lower_with(k: &Kernel, data_base: u32, target: Target) -> Result<MachineKerne
                             lreg: ld,
                             reg: out,
                             at: row,
-                            dtype: storage(types.of(value).dtype),
+                            dtype: storage(k.dtype(value)),
                         },
                     );
                 }
@@ -3090,18 +3055,18 @@ fn lower_with(k: &Kernel, data_base: u32, target: Target) -> Result<MachineKerne
                         ));
                     }
                 };
-                if types.of(acc).kind != crate::ir::ValueKind::Acc {
+                if !k.is_acc(acc) {
                     let _ = at;
                     eprintln!(
                         "libskamandros: {}: matmul accumulator {acc} is {:?}, not an acc",
                         ttStatus::TT_ERROR_MATMUL_ACC,
-                        types.of(acc).kind
+                        k.kind_name(acc)
                     );
                     return Err(ttStatus::TT_ERROR_MATMUL_ACC);
                 }
-                let dt_a = types.of(a).dtype;
-                let dt_b = types.of(b).dtype;
-                let dtype = types.of(acc).dtype;
+                let dt_a = k.dtype(a);
+                let dt_b = k.dtype(b);
+                let dtype = k.dtype(acc);
                 // Each operand is a `Src` register format; the two may differ
                 // (a bf8 weight times a bf16 activation). The accumulator may
                 // be wider than either, never narrower; `tf32` needs the
@@ -3134,7 +3099,6 @@ fn lower_with(k: &Kernel, data_base: u32, target: Target) -> Result<MachineKerne
                 let (cb_a, stage_a, page_a, extra_a) = fpu_page(
                     &mut m,
                     k,
-                    &types,
                     &plan,
                     &param,
                     &loops,
@@ -3146,7 +3110,6 @@ fn lower_with(k: &Kernel, data_base: u32, target: Target) -> Result<MachineKerne
                 let (cb_b, stage_b, page_b, extra_b) = fpu_page(
                     &mut m,
                     k,
-                    &types,
                     &plan,
                     &param,
                     &loops,
@@ -3158,10 +3121,10 @@ fn lower_with(k: &Kernel, data_base: u32, target: Target) -> Result<MachineKerne
                 // A computed operand has no page: the compiler packs it into its
                 // own and the Matrix Unit reads that.
                 if stage_a {
-                    stage(&mut m, k, &types, alloc, &acc_mask, a, cb_a)?;
+                    stage(&mut m, k, alloc, &acc_mask, a, cb_a)?;
                 }
                 if stage_b {
-                    stage(&mut m, k, &types, alloc, &acc_mask, b, cb_b)?;
+                    stage(&mut m, k, alloc, &acc_mask, b, cb_b)?;
                 }
                 // Expand arrivals these operands deliver: a Dst load already
                 // took the ones it unpacks itself, so anything still pending
@@ -3207,9 +3170,9 @@ fn lower_with(k: &Kernel, data_base: u32, target: Target) -> Result<MachineKerne
                 // `for i in out_subblock_h: for j in out_subblock_w: for kt in
                 // in0_block_w: matmul_tiles(...)`).
                 let acc_regs = dst_regs(alloc, acc)?;
-                let (m_tiles, n_tiles) = types.of(acc).shape.tiles();
-                let (a_m, a_k) = types.of(a).shape.tiles();
-                let (b_k, b_n) = types.of(b).shape.tiles();
+                let (m_tiles, n_tiles) = k.shape(acc).tiles();
+                let (a_m, a_k) = k.shape(a).tiles();
+                let (b_k, b_n) = k.shape(b).tiles();
                 if a_m != m_tiles || b_n != n_tiles || a_k != b_k {
                     let _ = (a_m, a_k, b_k, b_n);
                     eprintln!(
@@ -3406,8 +3369,8 @@ fn lower_with(k: &Kernel, data_base: u32, target: Target) -> Result<MachineKerne
                 // `max` needs a `SrcB` row of exactly 1.0 (`GMPOOL` scales by
                 // the exponent). It names no scaler, so the compiler's own
                 // page (`plan.ones`) is the operand.
-                let dt_x = types.of(x).dtype;
-                let dtype = types.of(acc).dtype;
+                let dt_x = k.dtype(x);
+                let dtype = k.dtype(acc);
                 if dtype == crate::ir::DType::Bf16 && wide {
                     let _ = at;
                     eprintln!(
@@ -3420,7 +3383,6 @@ fn lower_with(k: &Kernel, data_base: u32, target: Target) -> Result<MachineKerne
                 let (cb_x, stage_x, page_x, extra_x) = fpu_page(
                     &mut m,
                     k,
-                    &types,
                     &plan,
                     &param,
                     &loops,
@@ -3431,7 +3393,7 @@ fn lower_with(k: &Kernel, data_base: u32, target: Target) -> Result<MachineKerne
                 )?;
                 let (cb_b, stage_b, page_b, extra_b, dt_b) = match scaler {
                     Some(scaler) => {
-                        let dt_s = types.of(scaler).dtype;
+                        let dt_s = k.dtype(scaler);
                         if dt_s != dt_x {
                             let _ = (dt_s, dt_x);
                             eprintln!(
@@ -3443,7 +3405,6 @@ fn lower_with(k: &Kernel, data_base: u32, target: Target) -> Result<MachineKerne
                         let (cb, staged, page, extra) = fpu_page(
                             &mut m,
                             k,
-                            &types,
                             &plan,
                             &param,
                             &loops,
@@ -3469,21 +3430,21 @@ fn lower_with(k: &Kernel, data_base: u32, target: Target) -> Result<MachineKerne
                 // A computed operand has no page: the compiler stages it, and
                 // the unpacker waits for that page before the first face.
                 if stage_x {
-                    stage(&mut m, k, &types, alloc, &acc_mask, x, cb_x)?;
+                    stage(&mut m, k, alloc, &acc_mask, x, cb_x)?;
                     m.push(Core::Unpack, MirOp::CbWait { cb: cb_x, n: 1 });
                 }
                 if stage_b {
                     if let Some(scaler) = scaler {
-                        stage(&mut m, k, &types, alloc, &acc_mask, scaler, cb_b)?;
+                        stage(&mut m, k, alloc, &acc_mask, scaler, cb_b)?;
                     }
                     m.push(Core::Unpack, MirOp::CbWait { cb: cb_b, n: 1 });
                 }
-                if types.of(acc).kind != crate::ir::ValueKind::Acc {
+                if !k.is_acc(acc) {
                     let _ = at;
                     eprintln!(
                         "libskamandros: {}: reduce destination {acc} is {:?}, not an acc",
                         ttStatus::TT_ERROR_REDUCE_ACC,
-                        types.of(acc).kind
+                        k.kind_name(acc)
                     );
                     return Err(ttStatus::TT_ERROR_REDUCE_ACC);
                 }
@@ -4628,7 +4589,6 @@ fn thread_word(fields: &[(tt_isa::cfg::ThreadConfigField, u16)]) -> Result<MirOp
 fn fpu_page(
     m: &mut MachineKernel,
     k: &Kernel,
-    types: &Types,
     plan: &Plan,
     param: &BTreeMap<OpId, u32>,
     loops: &[OpId],
@@ -4658,7 +4618,6 @@ fn fpu_page(
         let (offset, extra) = page_offset(
             m,
             k,
-            types,
             plan,
             param,
             loops,
@@ -4932,7 +4891,6 @@ pub(crate) fn push_pack_base(
 fn page_offset(
     m: &mut MachineKernel,
     k: &Kernel,
-    types: &Types,
     plan: &Plan,
     param: &BTreeMap<OpId, u32>,
     loops: &[OpId],
@@ -4985,7 +4943,6 @@ fn page_offset(
             let mut ops = Vec::new();
             scalar_with(
                 k,
-                types,
                 &mut ops,
                 param,
                 loops,
@@ -5032,7 +4989,6 @@ fn page_offset(
 fn fpu_broadcast(
     m: &mut MachineKernel,
     k: &Kernel,
-    types: &Types,
     plan: &Plan,
     alloc: &Alloc,
     acc_mask: &BTreeMap<OpId, PackMask>,
@@ -5050,7 +5006,6 @@ fn fpu_broadcast(
     let (cb_a, stage_a, page_a, extra_a) = fpu_page(
         m,
         k,
-        types,
         plan,
         param,
         loops,
@@ -5062,7 +5017,6 @@ fn fpu_broadcast(
     let (cb_b, stage_b, page_b, extra_b) = fpu_page(
         m,
         k,
-        types,
         plan,
         param,
         loops,
@@ -5072,13 +5026,13 @@ fn fpu_broadcast(
         &mut scratch,
     )?;
     if stage_a {
-        stage(m, k, types, alloc, acc_mask, tile, cb_a)?;
+        stage(m, k, alloc, acc_mask, tile, cb_a)?;
     }
     if stage_b {
-        stage(m, k, types, alloc, acc_mask, narrow, cb_b)?;
+        stage(m, k, alloc, acc_mask, narrow, cb_b)?;
     }
-    let dt_a = types.of(tile).dtype;
-    let dt_b = types.of(narrow).dtype;
+    let dt_a = k.dtype(tile);
+    let dt_b = k.dtype(narrow);
     let out = dst_reg(alloc, owner(k, value))?;
     // The `Src` banks are filled from the pages the unpacker owns.
     for (cb, staged) in [(cb_a, stage_a), (cb_b, stage_b)] {
@@ -5716,14 +5670,13 @@ fn fpu_broadcast(
 fn stage(
     m: &mut MachineKernel,
     k: &Kernel,
-    types: &Types,
     alloc: &Alloc,
     acc_mask: &BTreeMap<OpId, PackMask>,
     value: crate::ir::OpId,
     cb: Cb,
 ) -> Result<(), ttStatus> {
     let id = owner(k, value);
-    let dtype = types.of(id).dtype;
+    let dtype = k.dtype(id);
     m.push(Core::Pack, MirOp::CbReserve { cb, n: 1 });
     push_pack_base(m, cb, 0, None)?;
     m.push(
@@ -5880,7 +5833,6 @@ fn lower_scalar_page(
 fn stage_computed_scalar(
     m: &mut MachineKernel,
     k: &Kernel,
-    types: &Types,
     plan: &Plan,
     param: &BTreeMap<OpId, u32>,
     loops: &[crate::ir::OpId],
@@ -5897,7 +5849,6 @@ fn stage_computed_scalar(
     let mut ops = Vec::new();
     scalar_with(
         k,
-        types,
         &mut ops,
         param,
         loops,
@@ -5952,7 +5903,6 @@ fn bound_const(k: &Kernel, bound: OpId) -> Option<u32> {
 #[allow(clippy::too_many_arguments)]
 fn scalar_with(
     k: &Kernel,
-    types: &Types,
     role: &mut Vec<MirOp>,
     param: &BTreeMap<OpId, u32>,
     loops: &[crate::ir::OpId],
@@ -5964,7 +5914,7 @@ fn scalar_with(
     cbs: &crate::slab::Slab<Cb, crate::mir::CbInfo>,
 ) -> Result<(), ttStatus> {
     eval(
-        k, types, role, param, loops, dim, dest, scratch, counters, plan, cbs,
+        k, role, param, loops, dim, dest, scratch, counters, plan, cbs,
     )
 }
 
@@ -5973,7 +5923,6 @@ fn scalar_with(
 #[allow(clippy::too_many_arguments)]
 fn eval(
     k: &Kernel,
-    types: &Types,
     role: &mut Vec<MirOp>,
     param: &BTreeMap<OpId, u32>,
     loops: &[crate::ir::OpId],
@@ -6025,12 +5974,10 @@ fn eval(
         // which is `1`/`0` in a GPR (a datapath lane is `-1`/`0`), so the
         // cast to an index is a rename and the branch is a plain `beq`.
         Op::Binary { op, a, b, .. } if op.returns_bool() => {
-            eval(
-                k, types, role, param, loops, a, dest, scratch, counters, plan, cbs,
-            )?;
+            eval(k, role, param, loops, a, dest, scratch, counters, plan, cbs)?;
             let right = scratch.take()?;
             eval(
-                k, types, role, param, loops, b, right, scratch, counters, plan, cbs,
+                k, role, param, loops, b, right, scratch, counters, plan, cbs,
             )?;
             match op {
                 BOp::Cmplt => role.push(MirOp::IArith {
@@ -6086,12 +6033,10 @@ fn eval(
         }
         Op::Binary { op, a, b, .. } => {
             let op = int_op(op).ok_or(ttStatus::TT_TODO_LOOP_ADDRESS)?;
-            eval(
-                k, types, role, param, loops, a, dest, scratch, counters, plan, cbs,
-            )?;
+            eval(k, role, param, loops, a, dest, scratch, counters, plan, cbs)?;
             let right = scratch.take()?;
             eval(
-                k, types, role, param, loops, b, right, scratch, counters, plan, cbs,
+                k, role, param, loops, b, right, scratch, counters, plan, cbs,
             )?;
             role.push(MirOp::IArith {
                 op,
@@ -6104,9 +6049,9 @@ fn eval(
         }
         Op::Cast { src, dtype } => {
             eval(
-                k, types, role, param, loops, src, dest, scratch, counters, plan, cbs,
+                k, role, param, loops, src, dest, scratch, counters, plan, cbs,
             )?;
-            match (k.info(src).dtype, dtype) {
+            match (k.dtype(src), dtype) {
                 // A bool scalar is already `1`/`0`.
                 (DType::Bool, DType::Bool) | (DType::Bool, DType::I32) => {}
                 // `(bool)x` is `x != 0`, exactly the datapath's cast.
@@ -6134,15 +6079,13 @@ fn eval(
             if_false,
         } => {
             let c = scratch.take()?;
-            eval(
-                k, types, role, param, loops, cond, c, scratch, counters, plan, cbs,
-            )?;
+            eval(k, role, param, loops, cond, c, scratch, counters, plan, cbs)?;
             let f = scratch.take()?;
             eval(
-                k, types, role, param, loops, if_false, f, scratch, counters, plan, cbs,
+                k, role, param, loops, if_false, f, scratch, counters, plan, cbs,
             )?;
             eval(
-                k, types, role, param, loops, if_true, dest, scratch, counters, plan, cbs,
+                k, role, param, loops, if_true, dest, scratch, counters, plan, cbs,
             )?;
             role.push(MirOp::Cmov {
                 cond: c,
@@ -6206,7 +6149,7 @@ fn eval(
                         value: cb.base,
                     });
                     eval(
-                        k, types, role, param, loops, offset, off, scratch, counters, plan, cbs,
+                        k, role, param, loops, offset, off, scratch, counters, plan, cbs,
                     )?;
                     if el != 1 {
                         let scale = scratch.take()?;
@@ -6411,7 +6354,7 @@ fn scalar_const(k: &Kernel, v: crate::ir::OpId) -> Option<u32> {
         // reach the same immediate: `const bf16 0.3`, and `const f32 0.3`
         // followed by `cast ... to bf16`.
         Op::Cast { src, dtype } => {
-            let from = k.info(src).dtype;
+            let from = k.dtype(src);
             scalar_const(k, src).and_then(|bits| convert_image(from, dtype, bits))
         }
         _ => None,
@@ -8179,7 +8122,7 @@ fn param_pages(k: &Kernel, param: OpId) -> Option<u32> {
     let Op::Param { shape, .. } = *k.at(param) else {
         return None;
     };
-    let dims = k.shape(shape).ok()?;
+    let dims = k.dims(shape).ok()?;
     let elements: u64 = dims.iter().map(|&dim| u64::from(dim)).product();
     u32::try_from(elements.div_ceil(u64::from(TILE_ELEMENTS))).ok()
 }
@@ -8190,7 +8133,7 @@ fn param_elements(k: &Kernel, param: OpId) -> Option<u64> {
     let Op::Param { shape, .. } = *k.at(param) else {
         return None;
     };
-    let dims = k.shape(shape).ok()?;
+    let dims = k.dims(shape).ok()?;
     Some(dims.iter().map(|&dim| u64::from(dim)).product())
 }
 
@@ -8685,10 +8628,12 @@ pub(crate) fn check_param_pages(k: &Kernel) -> Result<(), ttStatus> {
                 shape,
                 ..
             } => {
-                let (param, offset) = match (k.info(dst).kind, k.info(src).kind) {
-                    (ValueKind::Buffer, ValueKind::Param) => (src, src_offset),
-                    (ValueKind::Param, ValueKind::Buffer) => (dst, dst_offset),
-                    _ => continue,
+                let (param, offset) = if k.is_buffer(dst) && k.is_param(src) {
+                    (src, src_offset)
+                } else if k.is_param(dst) && k.is_buffer(src) {
+                    (dst, dst_offset)
+                } else {
+                    continue;
                 };
                 let moved = match crate::ir::access_shape(shape)? {
                     RegShape::Tile => 1,
@@ -8704,7 +8649,7 @@ pub(crate) fn check_param_pages(k: &Kernel) -> Result<(), ttStatus> {
                 offset,
                 shape,
                 ..
-            } if k.info(buffer).kind == ValueKind::Param => {
+            } if k.is_param(buffer) => {
                 let moved = match crate::ir::access_shape(shape)? {
                     RegShape::Tile => 1,
                     RegShape::Block { m, n } => i64::from(m) * i64::from(n),
@@ -8913,7 +8858,6 @@ fn cb_read_segments(k: &Kernel, cb: OpId) -> u32 {
 
 fn copy_to(
     k: &Kernel,
-    types: &Types,
     plan: &Plan,
     param: &BTreeMap<OpId, u32>,
     loops: &[OpId],
@@ -8964,7 +8908,7 @@ fn copy_to(
     };
     // A vector index is one base per element: one request per lane, each base read
     // out of the page the index load copied.
-    let lanes = match types.of(offset).shape {
+    let lanes = match k.shape(offset) {
         RegShape::Scalar => 1,
         RegShape::Row | RegShape::Column => 32,
         RegShape::Tile => 1024,
@@ -8974,7 +8918,7 @@ fn copy_to(
             eprintln!(
                 "libskamandros: {}: copy of {src} -> {dst}: index {offset} is {:?}, and a copy names one lane",
                 ttStatus::TT_TODO_MULTI_LANE,
-                types.of(offset).shape
+                k.shape(offset)
             );
             return Err(ttStatus::TT_TODO_MULTI_LANE);
         }
@@ -9051,9 +8995,7 @@ fn copy_to(
     // this core's own coordinate, because the program is one text; a whole-grid
     // span emits no test at all, which is what every copy that does not name one
     // gets. See [`span_cond`].
-    let inside = span_cond(
-        k, types, &plan, &param, &loops, &m.cbs, &mut ops, &mut pool, span,
-    )?;
+    let inside = span_cond(k, &plan, &param, &loops, &m.cbs, &mut ops, &mut pool, span)?;
     if let Some(cond) = inside {
         ops.push(MirOp::IfNonZero { cond });
         pool.give(cond);
@@ -9088,7 +9030,6 @@ fn copy_to(
     if lanes == 1 {
         scalar_with(
             k,
-            types,
             &mut ops,
             param,
             loops,
@@ -9123,16 +9064,13 @@ fn copy_to(
             // (`tests/e2e.rs::a_dynamic_row_copy_reads_every_row`). Only a
             // single-page cb can be addressed this way: `row_within` keeps the
             // row's low five bits, so a page index on top would be lost.
-            let cb_row = k
-                .const_i32(page_offset)
-                .and_then(|n| u32::try_from(n).ok());
+            let cb_row = k.const_i32(page_offset).and_then(|n| u32::try_from(n).ok());
             let cb_lane = match cb_row {
                 Some(_) => None,
                 None => {
                     let lane = pool.take()?;
                     scalar_with(
                         k,
-                        types,
                         &mut ops,
                         param,
                         loops,
@@ -9172,7 +9110,6 @@ fn copy_to(
                 let off = pool.take()?;
                 scalar_with(
                     k,
-                    types,
                     &mut ops,
                     param,
                     loops,
@@ -9321,7 +9258,6 @@ fn copy_to(
 #[allow(clippy::too_many_arguments)]
 fn strip_to(
     k: &Kernel,
-    types: &Types,
     plan: &Plan,
     param: &BTreeMap<OpId, u32>,
     loops: &[OpId],
@@ -9356,7 +9292,6 @@ fn strip_to(
     let first = pool.take()?;
     scalar_with(
         k,
-        types,
         &mut ops,
         param,
         loops,
@@ -9425,7 +9360,6 @@ fn strip_to(
 
 fn span_cond(
     k: &Kernel,
-    types: &Types,
     plan: &Plan,
     param: &BTreeMap<OpId, u32>,
     loops: &[OpId],
@@ -9447,7 +9381,6 @@ fn span_cond(
                 let picked = pool.take()?;
                 scalar_with(
                     k,
-                    types,
                     ops,
                     param,
                     loops,
@@ -9471,7 +9404,6 @@ fn span_cond(
                 let bound = pool.take()?;
                 scalar_with(
                     k,
-                    types,
                     ops,
                     param,
                     loops,
@@ -9500,7 +9432,6 @@ fn span_cond(
                 let bound = pool.take()?;
                 scalar_with(
                     k,
-                    types,
                     ops,
                     param,
                     loops,
@@ -9883,7 +9814,6 @@ fn within(
 #[allow(clippy::too_many_arguments)]
 fn extent_bounds(
     k: &Kernel,
-    types: &Types,
     plan: &Plan,
     param: &BTreeMap<OpId, u32>,
     loops: &[OpId],
@@ -9918,52 +9848,16 @@ fn extent_bounds(
         }
         Extent::At(v) => {
             let r = pool.take()?;
-            scalar_with(
-                k,
-                types,
-                ops,
-                param,
-                loops,
-                v,
-                r,
-                pool,
-                &MOVER_INDEX,
-                plan,
-                cbs,
-            )?;
+            scalar_with(k, ops, param, loops, v, r, pool, &MOVER_INDEX, plan, cbs)?;
             store_at(ops, base, lo_at, r);
             store_at(ops, base, hi_at, r);
             pool.give(r);
         }
         Extent::Range(a, b) => {
             let r = pool.take()?;
-            scalar_with(
-                k,
-                types,
-                ops,
-                param,
-                loops,
-                a,
-                r,
-                pool,
-                &MOVER_INDEX,
-                plan,
-                cbs,
-            )?;
+            scalar_with(k, ops, param, loops, a, r, pool, &MOVER_INDEX, plan, cbs)?;
             store_at(ops, base, lo_at, r);
-            scalar_with(
-                k,
-                types,
-                ops,
-                param,
-                loops,
-                b,
-                r,
-                pool,
-                &MOVER_INDEX,
-                plan,
-                cbs,
-            )?;
+            scalar_with(k, ops, param, loops, b, r, pool, &MOVER_INDEX, plan, cbs)?;
             let one = pool.take()?;
             ops.push(MirOp::Li { reg: one, value: 1 });
             ops.push(MirOp::IArith {
@@ -10015,7 +9909,6 @@ fn extent_bounds(
 #[allow(clippy::too_many_arguments)]
 fn expand_to(
     k: &Kernel,
-    types: &Types,
     plan: &Plan,
     param: &BTreeMap<OpId, u32>,
     loops: &[OpId],
@@ -10095,12 +9988,12 @@ fn expand_to(
         pool.give(y);
     }
     extent_bounds(
-        k, types, plan, param, loops, &m.cbs, &mut ops, &mut pool, sbase, span.x, SITE_LO_X,
-        SITE_HI_X, ARG_GRID_X,
+        k, plan, param, loops, &m.cbs, &mut ops, &mut pool, sbase, span.x, SITE_LO_X, SITE_HI_X,
+        ARG_GRID_X,
     )?;
     extent_bounds(
-        k, types, plan, param, loops, &m.cbs, &mut ops, &mut pool, sbase, span.y, SITE_LO_Y,
-        SITE_HI_Y, ARG_GRID_Y,
+        k, plan, param, loops, &m.cbs, &mut ops, &mut pool, sbase, span.y, SITE_LO_Y, SITE_HI_Y,
+        ARG_GRID_Y,
     )?;
 
     // inside := the span holds me on both axes.
@@ -10141,7 +10034,6 @@ fn expand_to(
                 let picked = pool.take()?;
                 scalar_with(
                     k,
-                    types,
                     &mut ops,
                     param,
                     loops,
