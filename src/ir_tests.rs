@@ -610,11 +610,12 @@ endloop
 }
 
 /// The same carry over a **two-page** cb, each trip at its own run-time page.
-/// The page is no longer a refusal: `%bs [%k]` names the k-th page of the
-/// buffer under the one address form, so a run-time writer page is placed by
-/// its index. What still refuses this body is its role cycle (the pack fills
-/// the page the body then rewrites, with no headroom), which the deadlock model
-/// reports as `TT_ERROR_CB_DEADLOCK` — the same known B1 carry shape.
+/// The page is not the refusal: `%bs [%k]` names the k-th page under the one
+/// address form. What refuses this body is the circular buffer's single
+/// consumer (`dataflow_api.h::cb_wait_front`/`cb_pop_front`): the loop's
+/// `load` and the publishing `copy` are two reader roles on one `pages_acked`
+/// word, so they share the read pointer and one can spend the credit the
+/// other's wait counted on. The writer's page must be published to its own cb.
 #[test]
 fn a_carry_of_more_than_one_page_at_a_run_time_index_is_refused() {
     const PROGRAM: &str = "\
@@ -639,8 +640,8 @@ endloop
     let k = Kernel::parse(PROGRAM).expect("the two-page carry parses");
     assert_eq!(
         compile::compile(&k).err(),
-        Some(ttStatus::TT_ERROR_CB_DEADLOCK),
-        "the page is allowed; the carry's role cycle is the refusal"
+        Some(ttStatus::TT_ERROR_CB_BLOCK),
+        "the page is allowed; two consumer roles on one cb is the refusal"
     );
 }
 
@@ -2837,12 +2838,12 @@ endloop
     compile::compile(&k).expect("a run-time index is not refused");
 }
 
-/// A writer copy whose cb page is a run-time value. The page is no longer a
-/// refusal: the request starts at the buffer's base and adds `index *
-/// page_bytes`, so `%bo [%k]` drains the page it names, not whatever the fifo
-/// front holds. This body still has a role cycle (the pack writes pages the
-/// same loop reads), which the deadlock model refuses as
-/// `TT_ERROR_CB_DEADLOCK`; that is the remaining boundary, not the page.
+/// A writer copy whose cb page is a run-time value, of a cb the loop's compute
+/// role also reads. The page is not the refusal (the request adds `index *
+/// page_bytes`, so `%bo [%k]` drains the page it names); the two consumer roles
+/// on one circular buffer are (`dataflow_api.h::cb_wait_front`/`cb_pop_front`
+/// advance one `pages_acked` word). The writer's page must be published to its
+/// own cb.
 #[test]
 fn a_dynamic_writer_cb_page_reaches_the_deadlock_model() {
     const PROGRAM: &str = "\
@@ -2867,8 +2868,8 @@ endloop
 ";
     let k = Kernel::parse(PROGRAM).expect("the program parses");
     assert_eq!(
-        compile::compile(&k).expect_err("the body's role cycle"),
-        ttStatus::TT_ERROR_CB_DEADLOCK
+        compile::compile(&k).expect_err("two consumer roles on one cb"),
+        ttStatus::TT_ERROR_CB_BLOCK
     );
 }
 
