@@ -76,7 +76,7 @@ Sim run (`TT_METAL_SIMULATOR=vendor/libttsim_bh.so`, 2026-11-26):
 
 ## Card-only list and reasons
 
-The 49 sim skips are the card batch. Three classes, each with its datum:
+The 49 sim skips are the card batch. Three classes, each with its measurement:
 
 1. **Simulator-unsupported**: `q4_gemm4_fused*` (`pack_fmt_conv_mode=0x105`),
    all `bfp8`/`embed`/`cast`/`bf16` pages (Bf8 Src unpack / bf16 L1 pack),
@@ -99,7 +99,7 @@ fixture is removed to get green.
 
 Batch: **53 fixtures run, 29.06 s**, no timeout/no-ack, no wedge. 12 checked parameters green, 49 red; 2 fixtures refused at compile time, 0 launch-failed. Of the **49 card-only fixtures** (all except the four sim-run ones): **6 value-green, 41 value-red, 2 compile-failed, 0 launch-failed**.
 
-| fixture | card | datum (worst |err| / peak, tol) |
+| fixture | card | measurement (worst |err| / peak, tol) |
 |---|---|---|
 | `qwen_assemble_n` | VALUE-GREEN | p2 green 0.000e0/9.400e0 (tol 0.000e0) |
 | `qwen_attn_gate_qg_band_masked_n1` | VALUE-RED | p9 red 1.462e0/1.462e0 (tol 1.462e-2) |
@@ -165,7 +165,7 @@ No fixture was removed or tolerance-relaxed to get a green; the red table is the
 
 ## Red triage (host-side, after the 2026-11-26 card batch)
 
-The card column is the pre-fix card datum from the batch table above; the sim column is the pre-fix simulator datum. `FIXTURE-REFERENCE (fixed)` means the fixture was wrong and is now sim-green (38 fixtures run, 45 checked parameters green, 0 red on the simulator). The KERNEL rows are card-only suspects: the simulator cannot run that op (or cannot validate its inputs), so the card red has no sim counter-datum.
+The card column is the pre-fix card measurement from the batch table above; the sim column is the pre-fix simulator measurement. `FIXTURE-REFERENCE (fixed)` means the fixture was wrong and is now sim-green (38 fixtures run, 45 checked parameters green, 0 red on the simulator). The KERNEL rows are card-only suspects: the simulator cannot run that op (or cannot validate its inputs), so the card red has no sim counter-measurement.
 
 | fixture | sim err/peak | card err/peak | same? | verdict |
 |---|---|---|---|---|
@@ -213,7 +213,7 @@ The card column is the pre-fix card datum from the batch table above; the sim co
 
 Fixed by the triage (all now sim-green): page-data was uploaded row-major instead of in the face-order page image (the mass red), scalar `param <dt> 0` arguments were passed as DRAM addresses instead of value words (pos/mask/rope/row_pick/place/history/ring/embed/gdn), and several checks compared whole pages where the contract is page row 0 or only the written pages.
 
-Bounds changed: `conv_conv_silu_rows` 2e-3 -> 5e-3 (single lane 1.068e-3 of peak 5.164e-1, the f32/tf32 seam); `step_bcast_fields` 1e-2 -> 1e-6 with the subnormal operand stated as the device's zero (flush); `cast_to_bf16` exact -> 1e-6 of peak (bf16-max/subnormal lanes are not bit-representable by both sides).
+Bounds changed: `conv_conv_silu_rows` 2e-3 -> 5e-3 (single lane 1.068e-3 of peak 5.164e-1, the f32/tf32 boundary); `step_bcast_fields` 1e-2 -> 1e-6 with the subnormal operand stated as the device's zero (flush); `cast_to_bf16` exact -> 1e-6 of peak (bf16-max/subnormal lanes are not bit-representable by both sides).
 
 Worst genuine kernel red: `qwen_q4_gemm4_fused` card p3 worst 1.393e1 of peak 1.159e1 (7572 lanes over); `qwen_bfp8_gemm_fused` p2 `inf` of peak 9.844e-1 (991 over, 101 non-finite); `qwen_embed_gather_bfp8` p4 worst 1.475e5 of peak 3.857e-2 at the second K-block. These stay card-only suspects.
 
@@ -226,7 +226,7 @@ Compile refusals kept loud, unchanged: `qwen_bfp8_prefill_mcast` (`TT_INTERNAL_B
 refusals, 0 launch-failed, no timeout/no-ack. Card status afterwards:
 `card.wedged` none, `card.session` none, `card.runner` none.
 
-| fixture | card datum (worst / peak, tol) | verdict |
+| fixture | card measurement (worst / peak, tol) | verdict |
 |---|---|---|
 | `qwen_q4_gemm4_fused` | p3 **1.159e1 / 1.159e1** (tol 1.159e-1), 3803 over | KERNEL suspect; sim cannot run (pacr) |
 | `qwen_q4_gemm4_fused_bf16` | p3 **1.162e1 / 1.162e1** (tol 1.162e-1), 3801 over | KERNEL suspect; sim cannot run |
@@ -251,7 +251,7 @@ page order matches `plane_pages`/`decode_row`; the suspect is the kernel's
 
 Bound-only reds, not kernel suspects:
 
-| fixture | card datum | bound finding |
+| fixture | card measurement | bound finding |
 |---|---|---|
 | `qwen_cast_to_bf16` | p1 **9.184e-40 / 3.390e38** exact, 22 over | use 1e-6 of peak; bf16-max/subnormal not bit-representable |
 | `qwen_ssm_norm_silu_bf16` | p4 **2.500e-1 / 3.650e1** exact, 759 over | use 1e-2 of peak; bf16 pack rounding on an f32-green body |

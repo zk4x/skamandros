@@ -7,7 +7,7 @@
 //! round-trip with nothing between the two ends. In CUDA it is
 //! `smem[t] = v; t = smem[t];` and the compiler deletes it. Here the store is a
 //! packer write and the load an unpacker read, so the pair becomes a
-//! packer->unpacker hand-off; two of those inside one loop body close a cycle
+//! packer->unpacker semaphore; two of those inside one loop body close a cycle
 //! through the packer and the model refuses the launch (the `gdn_fused` wedge,
 //! NOTES (26)). No capacity or credit can repair a spill that was never needed:
 //! the value is already a register.

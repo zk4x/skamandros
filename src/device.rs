@@ -505,13 +505,13 @@ pub const SILICON_LAUNCH_TIMEOUT: std::time::Duration = std::time::Duration::fro
 /// The outer bound ([`SILICON_LAUNCH_TIMEOUT`]) has to cover the longest launch,
 /// so a wedge inside it is a bare `TT_ERROR_FIRMWARE_TIMEOUT` sixty seconds
 /// later. This is the inner bound: every role bumps its tile's [`PROGRESS`]
-/// counter at each cb page hand-off, and a wait whose sum across the grid has
+/// counter at each cb page circular-buffer operation, and a wait whose sum across the grid has
 /// not moved for this long is stalled, whatever the launch's total time.
 ///
-/// Five seconds is far longer than the gap between two page hand-offs of any
+/// Five seconds is far longer than the gap between two page circular-buffer operations of any
 /// launch this compiler emits — the reader and writer hand off at least one page
 /// per DRAM page (>= 1 KiB, tens of microseconds), and the compute roles'
-/// hand-offs bracket every kernel — and far shorter than the sixty-second outer
+/// circular-buffer operations bracket every kernel — and far shorter than the sixty-second outer
 /// bound it is meant to pre-empt. tt-metal's own watchdog fires around one
 /// second; this sits above that so it reports *our* wait with the words that
 /// matter rather than racing the firmware.
@@ -526,7 +526,7 @@ pub const STALL_PROGRESS_TIMEOUT: std::time::Duration = std::time::Duration::fro
 pub const STALL_SAMPLE_INTERVAL: std::time::Duration = std::time::Duration::from_millis(200);
 
 /// The per-tile progress counter the role programs bump at every cb page
-/// hand-off (`riscv::cb::push_back`/`pop_front`, `src/riscv.rs`).
+/// circular-buffer operation (`riscv::cb::push_back`/`pop_front`, `src/riscv.rs`).
 ///
 /// One word in the tile's mailbox page, at the same L1 offset on every tile, so
 /// the host reads it with the plain [`Device::read32`] it already uses and no
@@ -1290,7 +1290,7 @@ pub struct StagedModule {
     pub staging_bytes: u64,
     /// The module's own bytes on every tile of its grid,
     /// `[program_end, plan_end)`: programs, cbs, the live CB interface table,
-    /// its pristine copy, the multicast sites and the L1-semaphore carrier.
+    /// its pristine copy, the multicast sites and the L1-semaphore l1_semaphore.
     /// `plan_end` is `staging_at` before its alignment.
     pub program_end: u64,
     pub plan_end: u64,
@@ -2378,7 +2378,7 @@ impl Device {
     /// consecutive 5 ms samples agree. A pair that never settles within
     /// [`POWER_SETTLE_TIMEOUT`] is refused rather than assumed, because the
     /// caller cannot tell busy from idle otherwise. The measured transition is
-    /// printed: this is the datum the NOTES entry records.
+    /// printed: this is the element the NOTES entry records.
     ///
     /// Nothing here resets the board: no `RESET_DEVICE` ioctl, no ARC reset
     /// message, no backend pulse. It only moves the clock.
@@ -4187,7 +4187,7 @@ impl Device {
             return;
         }
         let start = samples.len().saturating_sub(crate::card_state::SAMPLES);
-        let datum = crate::card_state::WedgeDatum {
+        let element = crate::card_state::WedgeStatus {
             wait,
             word,
             value,
@@ -4198,7 +4198,7 @@ impl Device {
             samples: samples[start..].to_vec(),
         };
         let state = crate::card_state::State::resolve();
-        match state.write_wedge(&datum) {
+        match state.write_wedge(&element) {
             Ok(path) => eprintln!(
                 "libskamandros: the wedge is recorded at {}: the next open refuses this card until the owner resets the board and clears it with `skam card-clear`",
                 path.display()
@@ -4375,7 +4375,7 @@ impl Device {
 
     /// The launch's progress, the sum of every tile's [`PROGRESS`] counter.
     ///
-    /// Every role bumps its tile's counter at each cb page hand-off
+    /// Every role bumps its tile's counter at each cb page circular-buffer operation
     /// (`riscv::cb::push_back`/`pop_front`), so any tile still working moves the
     /// sum: a waiting dispatcher whose workers are moving pages still counts as
     /// progress. A tile whose word cannot be read contributes nothing — the
@@ -4672,7 +4672,7 @@ impl Device {
                     // Every word the roles read, as they read it: the live CB
                     // interface (eight words an entry) and the descriptor block
                     // B installs it from, plus the Sync-Unit semaphores the
-                    // seams wait on. A seam waiting for a token that was never
+                    // semaphores wait on. A semaphore waiting for a token that was never
                     // posted shows here as a zero counter.
                     if iface != 0 {
                         let mut raw = Vec::new();
@@ -4818,7 +4818,7 @@ impl Device {
     ///   `QUEUE_ERROR_AT`, `TRACE_PROGRESS`) and the barrier words;
     /// - the two NIUs' cumulative write-ack and read-response counters;
     /// - on the tile the wait was on, every non-empty CB's `pages`, `acked`
-    ///   and `received` counters, the hand-off that a role can be stuck on.
+    ///   and `received` counters, the circular-buffer operation that a role can be stuck on.
     ///
     /// The CB table is the only expensive part (three reads a CB over 192
     /// entries), so it stays on the wait's own tile; the rest is cheap.
@@ -6308,7 +6308,7 @@ mod tests {
         let state = crate::card_state::State::resolve();
         assert_eq!(state.dir(), dir.as_path(), "the scratch dir is used");
         state
-            .write_wedge(&crate::card_state::WedgeDatum {
+            .write_wedge(&crate::card_state::WedgeStatus {
                 wait: "the test's wait".into(),
                 word: Some(0x4_152c),
                 value: Some(0),

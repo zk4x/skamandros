@@ -4,7 +4,7 @@
 //! Machine IR to Tensix instructions.
 //!
 //! One [`MirOp`] is one or two instructions: a lane-register load is one
-//! `SFPLOAD`, a hand-off is `SEMWAIT`+`SEMGET` or a drain wait + `SEMPOST`, and a
+//! `SFPLOAD`, a circular-buffer operation is `SEMWAIT`+`SEMGET` or a drain wait + `SEMPOST`, and a
 //! [`MirOp::Repeat`] is a RISC-V loop around its body with one `INCRWC`
 //! stepping `Dst` two rows per trip (tt-metal's runtime counter step,
 //! `llk_math_eltwise_binary.h:297`).
@@ -679,7 +679,7 @@ fn encode_mover(
                 let here = out.len();
                 out.rv(rv::bne(reg, reg::ZERO, ((top as i32) - (here as i32)) * 4));
             }
-            // The cb hand-offs are ordinary ops of the machine kernel: the
+            // The cb operations are ordinary ops of the machine kernel: the
             // lowering puts each one on the core that performs it. (The L1
             // polls live in `encode_int` for the same reason.)
             MirOp::CbReserve { cb, n } => out.asm(|a| {
@@ -745,8 +745,8 @@ fn encode_mover(
 /// three TRISCs. Initialising from one core *before* the others start is what
 /// makes it race-free; a `SEMINIT` issued by a role itself could reset a value
 /// another role has already posted. The table is the machine IR's `Semset` ops,
-/// which `reg_sync` derives with the seams: an edge that paces a loop starts with
-/// one token per hand-off the body performs, every other edge at zero.
+/// which `reg_sync` derives with the semaphores: an edge that paces a loop starts with
+/// one token per circular-buffer operation the body performs, every other edge at zero.
 pub fn setup(
     sems: &[(u8, u8)],
     l1_sem_base: u32,
@@ -761,7 +761,7 @@ pub fn setup(
             })
         })
         .collect::<Result<_, _>>()?;
-    // The L1 carrier's words are a run's own state, not a semaphore the Sync
+    // The L1 l1_semaphore's words are a run's own state, not a semaphore the Sync
     // Unit resets: seed them here, on the one hart that runs before the roles
     // are released, so the next launch starts from the same values this one
     // did.
@@ -813,10 +813,10 @@ fn semaphore_init(sems: &[(u8, u8)]) -> Result<Vec<Instruction>, ttStatus> {
         let sem = semaphore(index)?;
         // The `Dst` lock is a one-token semaphore: `MathLock` waits until it is
         // below its maximum, and the packer's release is the get that takes it
-        // back to zero. Every other seam is only a counter.
+        // back to zero. Every other semaphore is only a counter.
         // The `Dst` lock is a one-token semaphore: `MathLock` waits until it is
         // below its maximum, and the packer's release is the get that takes it
-        // back to zero. Every other seam is only a counter.
+        // back to zero. Every other semaphore is only a counter.
         let max = if index == crate::lower::SEM_MATH_PACK {
             1
         } else {
@@ -869,7 +869,7 @@ enum UnpackCfg {
     },
     Dst {
         dtype: DType,
-        datums: u32,
+        elements: u32,
         row: u32,
         dst_is_16_bit: bool,
         add_dest_cntr: bool,
@@ -885,7 +885,7 @@ struct UnpackState {
     /// The `Dst` row an unpack with `to_src` clear lands in.
     dst_row: u32,
     /// Per unpacker (0 = `SrcA`, 1 = `SrcB`): the face `SETADCZW` chose and the
-    /// datum run `SETADCX` chose.
+    /// element run `SETADCX` chose.
     face: [u32; 2],
     x0: [u32; 2],
     x1: [u32; 2],
@@ -1010,20 +1010,20 @@ fn encode_unpack(
                         ch1_z_stride,
                     }
                 } else {
-                    // A `Dst` config bakes the page's datum count and landing
+                    // A `Dst` config bakes the page's element count and landing
                     // row into the descriptor, so both come from the `SETADCX`
                     // and `SETDST` in effect.
-                    let datums = state.x1[u]
+                    let elements = state.x1[u]
                         .checked_sub(state.x0[u])
                         .and_then(|span| span.checked_add(1))
-                        .filter(|datums| *datums != 0)
+                        .filter(|elements| *elements != 0)
                         .ok_or_else(|| {
                             let _ = (unit, u);
                             ttStatus::TT_ERROR_UNPACK_ZERO_DATUMS
                         })?;
                     UnpackCfg::Dst {
                         dtype,
-                        datums,
+                        elements,
                         row: state.dst_row,
                         dst_is_16_bit,
                         add_dest_cntr,
@@ -1083,14 +1083,14 @@ fn encode_unpack(
                         tail,
                     )?,
                     UnpackCfg::Dst {
-                        datums,
+                        elements,
                         row,
                         add_dest_cntr,
                         ch1_z_stride,
                         ..
                     } => unpack_config(
                         &mut words,
-                        datums,
+                        elements,
                         row,
                         dtype,
                         dst_is_16_bit,
@@ -1195,7 +1195,7 @@ fn encode_unpack(
                 out.push(Instruction::new(nop.word() | (1 << 8), nop.def()));
             }
             MirOp::CbWait { cb, n } => {
-                // A hand-off can move a cb's pointer; the base words no longer
+                // A circular-buffer operation can move a cb's pointer; the base words no longer
                 // name the pages they were computed from.
                 out.asm(|a| {
                     rv::cb::wait_front(a, reg::A6, u32::from(cb), n, [reg::T0, reg::T1, reg::T2])
@@ -1230,7 +1230,7 @@ fn encode_unpack(
                 })?;
             }
             MirOp::CbReserve { cb, n } => {
-                // A hand-off can move a cb's pointer; the base words no longer
+                // A circular-buffer operation can move a cb's pointer; the base words no longer
                 // name the pages they were computed from. The unpacker is the
                 // producer here: it evaluates a computed scalar itself and
                 // publishes one page per trip (`stage_computed_scalar`).
@@ -1411,7 +1411,7 @@ fn stallwait(block_mask: u32, condition: u32) -> Result<Instruction, ttStatus> {
     })
 }
 
-/// The `SFPLOAD`/`SFPSTORE` lane format of one datum: the conversion the lane
+/// The `SFPLOAD`/`SFPSTORE` lane format of one element: the conversion the lane
 /// makes on the way in or out.
 fn lane_format(dtype: DType) -> u32 {
     match dtype {
@@ -1419,13 +1419,13 @@ fn lane_format(dtype: DType) -> u32 {
         DType::I32 | DType::Bool => tt_isa::arch::blackhole::sfpu::mod0_fmt::INT32,
         DType::Bf16 => tt_isa::arch::blackhole::sfpu::mod0_fmt::BF16,
         DType::Bf8 | DType::Bf4 => {
-            todo!("a packed datum has no lane format: only the unpacker expands it")
+            todo!("a packed element has no lane format: only the unpacker expands it")
         }
     }
 }
 
-/// The L1 format of one buffer datum: a bf16 datum is two bytes in L1, every
-/// other datum is carried as 32 opaque bits.
+/// The L1 format of one buffer element: a bf16 element is two bytes in L1, every
+/// other element is carried as 32 opaque bits.
 fn l1_format(dtype: DType) -> u32 {
     match dtype {
         DType::Bf16 => DATA_FORMAT_BF16,
@@ -1435,7 +1435,7 @@ fn l1_format(dtype: DType) -> u32 {
     }
 }
 
-/// The L1 format of a Quasar datum.
+/// The L1 format of a Quasar element.
 ///
 /// An `i32` body keeps the hardware's integer format on Quasar: the packer's
 /// `In_data_format` for an `Int32` buffer is `Int32`
@@ -1466,7 +1466,7 @@ fn quasar_dst_format(dtype: DType, dst_is_16_bit: bool) -> u32 {
     }
 }
 
-/// The `Dst` format of the whole kernel: the 16-bit bank is a bf16 datum
+/// The `Dst` format of the whole kernel: the 16-bit bank is a bf16 element
 /// (`DST_ACCUM_MODE`'s 16-bit half), the 32-bit bank is an opaque 32-bit one.
 /// The unpacker's `Out_data_format`, the packer's `In_data_format` and the
 /// packer's 16-bit read path all follow it.
@@ -1527,11 +1527,11 @@ fn tile_descriptor(in_data_format: u32, x_dim: u16, y_dim: u16, z_dim: u16) -> [
 }
 
 /// The unpacker's `Config` for one unit: base, destination, X dimension, FP32
-/// in and out. The base is `base/16 - 1` because L1 holds the datum block with
+/// in and out. The base is `base/16 - 1` because L1 holds the element block with
 /// no 16-byte tile header, while the unpacker adds one unconditionally.
 fn unpack_config(
     words: &mut ConfigWords,
-    datums: u32,
+    elements: u32,
     dst_row: u32,
     dtype: DType,
     dst_is_16_bit: bool,
@@ -1547,13 +1547,13 @@ fn unpack_config(
         );
         return Err(status);
     }
-    // `In_data_format` is the L1 datum's own format; the `Dst` side is the
+    // `In_data_format` is the L1 element's own format; the `Dst` side is the
     // kernel's one width. The lane's format (`SFPLOAD`/`SFPSTORE`) is the third
     // choice and lives in the ops.
     let fmt = l1_format(dtype);
     let dst = dst_format(dst_is_16_bit);
     config_set(words, thcon::THCON_SEC0_REG7_Offset_address, 0)?;
-    config_set(words, thcon::THCON_SEC0_REG5_Tile_x_dim_cntx0, datums)?;
+    config_set(words, thcon::THCON_SEC0_REG5_Tile_x_dim_cntx0, elements)?;
     config_set(words, thcon::THCON_SEC0_REG2_Out_data_format, dst)?;
     config_set(words, thcon::THCON_SEC0_REG2_Ovrd_data_format, 0)?;
     config_set(words, thcon::THCON_SEC0_REG2_Unpack_if_sel_cntx0, 1)?;
@@ -1584,7 +1584,7 @@ fn unpack_config(
         unpack0::UNP0_ADD_DEST_ADDR_CNTR_add_dest_addr_cntr,
         u32::from(add_dest_cntr),
     )?;
-    let descriptor = tile_descriptor(fmt, datums as u16, 1, 0);
+    let descriptor = tile_descriptor(fmt, elements as u16, 1, 0);
     // Words 0 and 1 always; 2 and 3 only when they carry something — or when
     // `tail` says the card is the target, which needs the whole four-word
     // descriptor written because `Config` survives the program that wrote it.
@@ -1713,7 +1713,7 @@ fn src_unpack_config(
     Ok(())
 }
 
-/// The `REG5_Dest_cntx0_address` that lands an unpack's first datum in `Dst`
+/// The `REG5_Dest_cntx0_address` that lands an unpack's first element in `Dst`
 /// row `row`: `Dst` row is `OutAddr / 16 - 4`.
 pub const fn dst_address(row: u32) -> u32 {
     (row + 4) * 16
@@ -1776,11 +1776,11 @@ fn unpack_instruction(unit: u8, flip: bool) -> Result<Instruction, ttStatus> {
 }
 
 // ---------------------------------------------------------------------------
-/// A [`MirOp::Repeat`] body the looped replay can walk: an `Sfpload`/`Sfpstore`
+/// A [`MirOp::Repeat`] body the loop replay can walk: an `Sfpload`/`Sfpstore`
 /// whose two-row step the trip `INCRWC` provides, or a lane op with no row.
 /// This is exactly the set the two producers mint (`alloc::parse_sweeps`
 /// rows run `Sfpload` to `Sfpstore`, `optimize::triple` is load/op/store):
-/// an FPU op names its `Dst` row absolutely, and a hand-off or a nested loop
+/// an FPU op names its `Dst` row absolutely, and a semaphore or a nested loop
 /// would break the counter bracket, so anything else is refused rather than
 /// replayed wrong. tt-metal steps those rows through `addr_mod`
 /// auto-increment instead (`llk_math_eltwise_unary_sfpu.h`); this compiler's
@@ -1837,8 +1837,8 @@ fn encode_math(
                     let _ = at;
                     ttStatus::TT_ERROR_MATH_REPEAT_BODY
                 })?;
-                // Looped replay with per-iteration row stepping. tt-metal
-                // steps rows across looped replays through the shared `Dst`
+                // Loop replay with per-iteration row stepping. tt-metal
+                // steps rows across loop replays through the shared `Dst`
                 // counter: the effective row is counter + baked offset, and a
                 // runtime `INCRWC` moves the counter between replays
                 // (`TTI_INCRWC(p_setrwc::CR_D, ...)` between face MOP runs,
@@ -2228,7 +2228,7 @@ fn encode_math_op(op: &MirOp, row_delta: u32, out: &mut Stream) -> Result<(), tt
         } => {
             // The two broadcast bits are the instruction's: a row broadcast
             // reads `SrcB`'s row 0, a column broadcast its column 0, and both
-            // together are the one-datum scalar broadcast.
+            // together are the one-element scalar broadcast.
             let row = dst_row(reg, at, row_delta);
             let (brow, col) = match bcast {
                 Bcast::None => (0, 0),
@@ -2736,9 +2736,9 @@ fn pack_config(
         );
         return Err(status);
     }
-    // `Out_data_format` is the L1 datum's own format; `In_data_format` is the
+    // `Out_data_format` is the L1 element's own format; `In_data_format` is the
     // kernel's `Dst` width. In 16-bit mode the packer reads a 16-bit `Dst` (two
-    // bytes per datum, so half the row stride) and its conversion is the
+    // bytes per element, so half the row stride) and its conversion is the
     // identity; in 32-bit mode it reads a 32-bit one and converts, which is how
     // a bf16 buffer is written out of an f32 `Dst`.
     let out = l1_format(dtype);
@@ -2805,7 +2805,7 @@ fn pack_config(
         match mask {
             PackMask::None => 0xFFFF,
             PackMask::Col => 0xFFFF,
-            // tt-metal's `REDUCE_ROW`: only datum 0 of the row survives.
+            // tt-metal's `REDUCE_ROW`: only element 0 of the row survives.
             PackMask::Row => 0x0001,
         },
     )?;
@@ -2831,7 +2831,7 @@ fn pack_config(
             // comes from the remapped `Dst` row (groups 16, 32, ... read Dst
             // rows 16, 32, ...), never from `Dst` row 1. Keeping row 1 leaked
             // pool scratch into output row 1 on the card (a `sum_col` gate
-            // read 3727.8 / run-varying residue at datum 16 instead of 0,
+            // read 3727.8 / run-varying residue at element 16 instead of 0,
             // while solo factor runs stayed exact). The 1x32-row mapping
             // `0x5` is the Untilize mode, not this Default pack.
             PackMask::Col => 1,
@@ -2985,7 +2985,7 @@ const QUASAR_UNPACK_BD: u32 = 0;
 /// The pack TRISC's, `[16, 24)`.
 const QUASAR_PACK_BD: u32 = 16;
 /// A 32x32 tile's descriptor: `x=16, y=16, z=4` is the only shape the table
-/// calls a tile, and a face is 16 datums by 16 rows (`llk_bfd_alloc.h:62-90`).
+/// calls a tile, and a face is 16 elements by 16 rows (`llk_bfd_alloc.h:62-90`).
 const QUASAR_BD_X: u32 = 16;
 const QUASAR_BD_Y: u32 = 16;
 const QUASAR_BD_Z: u32 = 4;
@@ -2999,12 +2999,12 @@ const QUASAR_TILE_SEL: u32 = 0;
 const QUASAR_ENGINE_UNP_A: u32 = 0;
 const QUASAR_ENGINE_UNP_B: u32 = 1;
 const QUASAR_ENGINE_PACK0: u32 = 3;
-/// Datums in one `Dst` tile: `UNPACR_DEST_TILE_INC` moves exactly one tile.
+/// Elements in one `Dst` tile: `UNPACR_DEST_TILE_INC` moves exactly one tile.
 const QUASAR_TILE_DATUMS: u32 = 32 * 32;
-/// Datums in one face: a 32x32 tile is four 16x16 faces, and a `Src` unpack
+/// Elements in one face: a 32x32 tile is four 16x16 faces, and a `Src` unpack
 /// may move one at a time (`UNPACR{0,1}_FACE`).
 const QUASAR_FACE_DATUMS: u32 = 16 * 16;
-/// Datums in one face row: the `UNPACR{0,1}_ROW` run, and the scaler the
+/// Elements in one face row: the `UNPACR{0,1}_ROW` run, and the scaler the
 /// AB-reduce math reads (`llk_unpack_reduce.h`'s per-face scaler unpack).
 const QUASAR_ROW_DATUMS: u32 = 16;
 /// The address-modifier slot the SFPU's `Src`/`Dst` accesses name: `ADDR_MOD_7`,
@@ -3408,10 +3408,10 @@ fn encode_unpack_quasar(
             }
             MirOp::Setadcx { unit, first, count } => {
                 // A descriptor-decoded unpack covers its own x/y/z: one whole
-                // tile from datum 0. A narrower run would need a descriptor per
+                // tile from element 0. A narrower run would need a descriptor per
                 // shape, which nothing lowers yet.
                 if unit != 0 || first != 0 || count != QUASAR_TILE_DATUMS {
-                    return Err(quasar_shape("a datum run narrower than a tile"));
+                    return Err(quasar_shape("an element run narrower than a tile"));
                 }
             }
             MirOp::Setadczw { u0, u1, z0, z1 } => {
@@ -3685,7 +3685,7 @@ fn encode_math_quasar(m: &MachineKernel, ops: &[MirOp], out: &mut Stream) -> Res
                     let _ = at;
                     ttStatus::TT_ERROR_MATH_REPEAT_BODY
                 })?;
-                // Looped replay, same contract as the Blackhole arm above:
+                // Loop replay, same contract as the Blackhole arm above:
                 // the body once at its base rows, a RISC-V loop around it,
                 // one `INCRWC` stepping `Dst` two rows per trip, `Setrwc`
                 // zeroes containing the counter on both sides.
@@ -4426,7 +4426,7 @@ fn quasar_math_op(
             // `STALLWAIT(STALL_SFPU, 0, 0, MATH)`, exactly what
             // `_llk_math_sfpu_start_` issues before the SFPU touches rows the
             // Matrix Unit has just written (`ckernel_sfpu.h:49-56`). The class
-            // mask is held back until the unit drains; a semaphore hand-off
+            // mask is held back until the unit drains; a semaphore circular-buffer operation
             // after this one adds its own `STALLWAIT(STALL_SYNC, MATH)`.
             out.push(
                 qbackend::stallwait(qbackend::block::SFPU, &[qbackend::res::MATH])
@@ -4572,8 +4572,8 @@ fn encode_pack_quasar(m: &MachineKernel, ops: &[MirOp], out: &mut Stream) -> Res
                 }
                 // `_llk_pack_reduce_mask_config_`/`_llk_pack_reduce_mask_clear_`
                 // (`llk_pack_common.h:176-239`): a reduce packs a partial tile by
-                // masking datums to zero. Mask0 covers every datum of a row and
-                // mask1 the datums that survive, selected per face-row by the
+                // masking elements to zero. Mask0 covers every element of a row and
+                // mask1 the elements that survive, selected per face-row by the
                 // two-bit-per-row fields in words 56..59.
                 if pack_mask != Some(mask) {
                     // Words 52 and 54 also hold the pack strides; the pack path
@@ -4598,7 +4598,7 @@ fn encode_pack_quasar(m: &MachineKernel, ops: &[MirOp], out: &mut Stream) -> Res
                         out,
                         &[
                             (52, mask0 | (mask1 << 16)),
-                            // `EDGE_MASK_MODE_ZERO`: masked datums pack as
+                            // `EDGE_MASK_MODE_ZERO`: masked elements pack as
                             // zero (`cpack_common.h:55`). The rest of the word
                             // is the untilize strides, which stay 0.
                             (54, 0),
@@ -4780,11 +4780,11 @@ mod tests {
                 dtype: DType::F32,
             },
         ];
-        let mut looped = vec![MirOp::Repeat {
+        let mut repeated = vec![MirOp::Repeat {
             len: body.len() as u16,
             count: 32,
         }];
-        looped.extend(body);
+        repeated.extend(body);
         let mut unrolled = Vec::new();
         for k in 0..32u32 {
             unrolled.push(MirOp::Sfpload {
@@ -4804,7 +4804,7 @@ mod tests {
                 dtype: DType::F32,
             });
         }
-        (looped, unrolled)
+        (repeated, unrolled)
     }
 
     fn math_tensix_riscv(ops: &[MirOp]) -> (usize, usize) {
@@ -5069,7 +5069,7 @@ mod tests {
     /// tiled `REDUCE_COL` mask is mapping `0x1` (`llk_pack_common.h`), and a
     /// second-row pass-through leaked the pool's scratch rows into output
     /// row 1 on the card (a `sum_col` gate read 3727.8 / run-varying residue
-    /// at datum 16 instead of 0, while solo factor runs stayed exact). The
+    /// at element 16 instead of 0, while solo factor runs stayed exact). The
     /// 1x32-row mapping `0x5` is the Untilize mode, not this Default pack:
     /// the row's second half comes from the remapped `Dst` row.
     #[test]

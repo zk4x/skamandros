@@ -92,7 +92,7 @@ pub enum DType {
     F32,
     Bf16,
     /// A block-floating-point 8-bit `Src` operand: a 32x32 page holds one
-    /// shared 8-bit exponent per sixteen datums followed by 1024 mantissa
+    /// shared 8-bit exponent per sixteen elements followed by 1024 mantissa
     /// bytes (`Bfp8_b`, tt-metal's `DataFormat::Bfp8_b`). The unpacker converts
     /// it to `BF16` (16-bit `Dst`) or `TF32` (32-bit `Dst`) as it writes the
     /// `Src` register, so like `tf32` it is never a lane value, and only a
@@ -116,17 +116,17 @@ pub enum DType {
 }
 
 impl DType {
-    /// Bytes of one datum.
+    /// Bytes of one element.
     pub const fn bytes(self) -> u32 {
         match self {
             DType::F32 | DType::Tf32 | DType::I32 => 4,
             DType::Bf16 | DType::Bool => 2,
             // One mantissa byte. The shared exponent block is per page, not per
-            // datum: a 32x32 tile is 1024 bytes of mantissas plus 64 bytes of
+            // element: a 32x32 tile is 1024 bytes of mantissas plus 64 bytes of
             // exponents (`Bfp8_b`, `tt_metal/impl/data_format/tile.cpp`'s
             // `tile_hw + aligned_exp_size`).
             // One mantissa byte (bf8) or half of one (bf4): neither is a
-            // datum width. `tile_bytes` is the page authority.
+            // element width. `tile_bytes` is the page authority.
             DType::Bf8 | DType::Bf4 => 1,
         }
     }
@@ -134,14 +134,14 @@ impl DType {
     /// Bytes of one 32x32 tile page.
     ///
     /// A `Bfp8_b` page is not `1024 * bytes()`: its exponents are a separate
-    /// block at the front of the page, one shared exponent per sixteen datums.
+    /// block at the front of the page, one shared exponent per sixteen elements.
     /// With four 16x16 faces that is `4 * 16 = 64` exponent bytes, so the page
     /// is 1088 (`tt_metal/api/tt-metalium/tt_backend_api_types.hpp`'s
     /// `tile_size`: `(256 * 4) + (16 * 4)`).
     pub const fn tile_bytes(self) -> u32 {
         match self {
             DType::Bf8 => 1024 + 64,
-            // 512 datum bytes and **no** exponent section: the forced shared
+            // 512 element bytes and **no** exponent section: the forced shared
             // exponent (129) replaces it (`bf4_repack_analysis.md` §6.6, the
             // 576-byte `tile_hw/2 + 64` file page is the rich form the card
             // does not use here).
@@ -275,28 +275,28 @@ fn span_operands(span: Span) -> [Option<OpId>; 4] {
 /// The shape of a register value.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum RegShape {
-    /// One datum.
+    /// One element.
     Scalar,
-    /// 32 datums in a column.
+    /// 32 elements in a column.
     Column,
-    /// 32 datums in a row.
+    /// 32 elements in a row.
     Row,
     /// A 32x32 tile.
     Tile,
-    /// `m` consecutive rows of a tile page, `m` in `2..32`: `m * 32` datums
+    /// `m` consecutive rows of a tile page, `m` in `2..32`: `m * 32` elements
     /// that a parameter's face layout gathers as two contiguous face runs
     /// (one per face half of the rows). A single row is [`RegShape::Row`], a
     /// whole page is [`RegShape::Tile`].
     RowRun { m: Dim },
     /// A block of `m` x `n` tiles: tt-metal's `out_subblock_h x
     /// out_subblock_w`, tt-lang's `ttl.block`. The shape is the block's tile
-    /// counts, not datums.
+    /// counts, not elements.
     Block { m: Dim, n: Dim },
 }
 
 impl RegShape {
-    /// Datums in one value of this shape.
-    pub const fn datums(self) -> u32 {
+    /// Elements in one value of this shape.
+    pub const fn elements(self) -> u32 {
         match self {
             RegShape::Scalar => 1,
             RegShape::Column | RegShape::Row => 32,
@@ -333,7 +333,7 @@ impl ReduceDim {
     /// The fold an accumulator's shape asks for. An `acc` is one `Dst` tile
     /// region whatever its shape; the shape says which part is the result, so
     /// it is also the fold: a `1,32` row is one value per column, a `32,1`
-    /// column one per row, a `1,1` datum the whole tile. `32,32` names no
+    /// column one per row, a `1,1` element the whole tile. `32,32` names no
     /// fold — it is the matmul accumulator, and a reduce over it is refused.
     pub fn of(shape: RegShape) -> Option<ReduceDim> {
         Some(match shape {
@@ -558,13 +558,13 @@ pub enum Op {
     /// (x) or 1 (y), written by the host before the launch.
     GridCoord { axis: u8 },
     /// DRAM into L1, or L1 into DRAM: exactly one side is a parameter, the other
-    /// a buffer. Each side has its own datum offset, because a circular buffer
+    /// a buffer. Each side has its own element offset, because a circular buffer
     /// names its page by the cb pointer while the parameter names the access's
     /// own index (zyx's `Op::Copy` carries `src_idx`/`dst_idx`). `shape` is the
     /// unit one base moves: `32,32` a tile, `1,32` a row, `32,1` a column, `1,1`
-    /// one datum. A copy's unit has to be a whole NoC request, so it is a tile
+    /// one element. A copy's unit has to be a whole NoC request, so it is a tile
     /// or a row and nothing narrower. A vector index on the parameter side names
-    /// one base per datum, and the lanes fill the buffer's page: a `1,32` copy
+    /// one base per element, and the lanes fill the buffer's page: a `1,32` copy
     /// with 32 bases is 32 rows, one `32,32` page.
     Copy {
         dst: OpId,
@@ -648,7 +648,7 @@ pub enum Op {
     },
     /// L1 buffer into a register value. `shape` is the unit the index's base
     /// names; the result has that shape. The offset counts units of that shape
-    /// — a page for a tile, a row for `1,32`, a column for `32,1`, a datum for
+    /// — a page for a tile, a row for `1,32`, a column for `32,1`, an element for
     /// `1,1` — so a narrow access names one unit of a tiled page without a
     /// second index.
     /// `load` into a fresh register, or into an accumulator when `into` is
@@ -672,7 +672,7 @@ pub enum Op {
         offset: OpId,
         shape: [Dim; 2],
     },
-    /// Fill every datum of `cb`'s next page with `value`, a scalar constant of
+    /// Fill every element of `cb`'s next page with `value`, a scalar constant of
     /// the page's dtype: `fill %ones = %one`.
     ///
     /// The compiler owns a few pages whose contents it makes rather than reads:
@@ -691,8 +691,8 @@ pub enum Op {
     Cast { dtype: DType, src: OpId },
     /// The same bits under another name, between dtypes of equal width.
     Bitcast { dtype: DType, src: OpId },
-    /// A 32x32 tile's transpose: `%y = transpose %x`. Datum `(r, c)` of the
-    /// result is datum `(c, r)` of the source, in the same page layout, and the
+    /// A 32x32 tile's transpose: `%y = transpose %x`. Element `(r, c)` of the
+    /// result is element `(c, r)` of the source, in the same page layout, and the
     /// dtype is unchanged.
     Transpose { src: OpId },
     /// One unary register op.
@@ -774,7 +774,7 @@ pub enum Op {
     /// The four below are the compiler's, not the language's: `lock_dst` places
     /// them on the `Dst` sections it finds, the printer names them in a dump,
     /// and the parser has no word for any of them. A program that wrote one
-    /// would be describing another program's `Dst` hand-offs.
+    /// would be describing another program's `Dst` semaphores.
     ///
     /// The math thread takes `Dst` back from the packer.
     MathLock,
@@ -1144,7 +1144,7 @@ impl Kernel {
 }
 
 /// The two operands of an FPU broadcast, in `(tile, narrow)` order: an `add`,
-/// `sub` or `mul` of a tile with a row, a column or a datum goes through the
+/// `sub` or `mul` of a tile with a row, a column or an element goes through the
 /// FPU's `BroadcastType`, and both sides come from `Src` pages.
 pub(crate) fn broadcast_pair(k: &Kernel, op: &Op) -> Option<(OpId, OpId)> {
     let Op::Binary { op, a, b } = *op else {
@@ -1166,7 +1166,7 @@ pub(crate) fn broadcast_pair(k: &Kernel, op: &Op) -> Option<(OpId, OpId)> {
     };
     // A scalar constant (or a scalar launch argument) is the binary lane op's
     // immediate, not a `SrcB` page: `lower` keeps the tile in `Dst` and writes
-    // the datum into the lane. It is not an FPU broadcast and has no `Src`
+    // the element into the lane. It is not an FPU broadcast and has no `Src`
     // format to check.
     if is_scalar_immediate(k, narrow) {
         return None;
@@ -1264,9 +1264,9 @@ pub fn unit_of(shape: [Dim; 2], dtype: DType) -> Result<(RegShape, u32, u32), tt
         eprintln!("libskamandros: buffer unit shape {a},{b} is no tile shape");
         return Err(ttStatus::TT_ERROR_BUFFER_SHAPE);
     };
-    let datums = reg.datums();
-    let units = (a * b) / datums;
-    // A `Bfp8_b` tile is not four mantissa bytes per datum: its page carries a
+    let elements = reg.elements();
+    let units = (a * b) / elements;
+    // A `Bfp8_b` tile is not four mantissa bytes per element: its page carries a
     // separate shared-exponent block. Only a page's worth of whole tiles has
     // that layout, so a row, column or scalar of `bf8` is refused here.
     let bytes = match (dtype, reg) {
@@ -1587,11 +1587,11 @@ impl Kernel {
             }
             match *op {
                 Op::Const { dtype, .. } => {
-                    // A `bf16` constant is one datum of the format, the way
+                    // A `bf16` constant is one element of the format, the way
                     // zyx's `Constant::BF16` is: the 16 bits of the value (a
                     // decimal literal is truncated into them, `bf16::from_f32`'s
                     // `(x.to_bits() >> 16) as u16`), widened to the f32 image
-                    // wherever a lane reads it. A `bool` has no datum to write.
+                    // wherever a lane reads it. A `bool` has no element to write.
                     if dtype == DType::Bool {
                         eprintln!("libskamandros: const {id} is bool");
                         return Err(ttStatus::TT_ERROR_CONST_BOOL);
@@ -1724,7 +1724,7 @@ impl Kernel {
                     let moved = lanes
                         .checked_mul(shape[0] * shape[1])
                         .ok_or(ttStatus::TT_ERROR_COPY_LANES)?;
-                    let held = unit_shape.datums();
+                    let held = unit_shape.elements();
                     // A narrow unit moves through a page that holds it: its own
                     // page (one unit) or a tile page (one tile row per lane, as
                     // an assembly fills the tile, or the value's one row).
@@ -1774,7 +1774,7 @@ impl Kernel {
                         eprintln!("libskamandros: load {id} offset {offset} spans multiple lanes");
                         return Err(ttStatus::TT_TODO_MULTI_LANE);
                     }
-                    let datums = shape[0] * shape[1];
+                    let elements = shape[0] * shape[1];
                     if b.kind == ValueKind::Param {
                         // A parameter is a tiled plane; the unit may be narrower
                         // than its page, and the staging cb holds one unit per
@@ -1812,7 +1812,7 @@ impl Kernel {
                             eprintln!(
                                 "libskamandros: load {id} {pages} pages, cb {buffer} holds {len}"
                             );
-                            let _ = datums;
+                            let _ = elements;
                             return Err(ttStatus::TT_ERROR_ACCESS_SHAPE);
                         }
                     }
@@ -1847,7 +1847,7 @@ impl Kernel {
                         eprintln!("libskamandros: store {id} offset {offset} spans multiple lanes");
                         return Err(ttStatus::TT_TODO_MULTI_LANE);
                     }
-                    let datums = shape[0] * shape[1];
+                    let elements = shape[0] * shape[1];
                     if b.kind == ValueKind::Acc {
                         // A narrow accumulator still occupies a whole `Dst` tile
                         // region, and a block names its tiles: a block `m x n`
@@ -1925,7 +1925,7 @@ impl Kernel {
                         eprintln!(
                             "libskamandros: store {id} {pages} pages, cb {buffer} holds {len}"
                         );
-                        let _ = datums;
+                        let _ = elements;
                         return Err(ttStatus::TT_ERROR_ACCESS_SHAPE);
                     }
                     // A narrow accumulator is a whole tile's region, so it
@@ -2110,7 +2110,7 @@ impl Kernel {
                         );
                         return Err(ttStatus::TT_ERROR_NO_IMPLICIT_CAST);
                     }
-                    // The lane path has no `tf32` datum: `Dst` is `f32` or a
+                    // The lane path has no `tf32` element: `Dst` is `f32` or a
                     // 16-bit format, and the truncation belongs to `Src`.
                     if !broadcast && ia.dtype == DType::Tf32 {
                         eprintln!("libskamandros: binary {op:?} at {id} reads tf32 {a}/{b}");
@@ -2286,7 +2286,7 @@ impl Kernel {
                 | Op::Push { cb, .. }
                 | Op::Pop { cb, .. } => {
                     if !matches!(*self.at(cb), Op::Cb { .. }) {
-                        eprintln!("libskamandros: hand-off {op:?} at op {id} names {cb}, not a cb");
+                        eprintln!("libskamandros: circular-buffer operation {op:?} at op {id} names {cb}, not a cb");
                         return Err(ttStatus::TT_ERROR_NOT_A_BUFFER);
                     }
                 }
@@ -2790,7 +2790,7 @@ impl Parser {
         }
         let k = self.take()?;
         k.check()?;
-        // The cb hand-offs are the compiler's, not the program's: `sync_cbs`
+        // The cb operations are the compiler's, not the program's: `sync_cbs`
         // places them after it has split the program into its roles, and a text
         // program that names one has stepped into the machine representation.
         // Refuse it as the caller error it is, at the boundary the caller
@@ -2801,7 +2801,7 @@ impl Parser {
                 Op::Wait { .. } | Op::Reserve { .. } | Op::Push { .. } | Op::Pop { .. }
             )
         }) {
-            eprintln!("libskamandros: text names a compiler hand-off");
+            eprintln!("libskamandros: text names a compiler circular-buffer operation");
             return Err(ttStatus::TT_ERROR_PROGRAM);
         }
         Ok(k)
@@ -3257,7 +3257,7 @@ impl Printer<'_, '_> {
             Op::Cb {
                 dtype, page, len, ..
             } => {
-                // The hand-off block is derived, not written: it is not part of
+                // The circular-buffer operation block is derived, not written: it is not part of
                 // the program.
                 writeln!(
                     self.f,
@@ -3487,7 +3487,7 @@ impl Printer<'_, '_> {
     }
 }
 
-/// A hand-off's page count as text: omitted when it is one page, the common
+/// A circular-buffer operation's page count as text: omitted when it is one page, the common
 /// case.
 fn pages(n: Dim) -> String {
     if n == 1 {
@@ -3509,7 +3509,7 @@ fn literal(dtype: DType, bits: u32) -> Result<String, ttStatus> {
             }
         }
         DType::Bf16 => {
-            // The 16-bit datum is the f32 it widens to; printing that image
+            // The 16-bit element is the f32 it widens to; printing that image
             // truncates back to the same sixteen bits.
             let v = f32::from_bits((bits & 0xffff) << 16);
             if v.fract() == 0.0 {
@@ -3803,7 +3803,7 @@ impl<'a> Tokens<'a> {
                 .map(|v| v.to_bits())
                 .map_err(|_| ttStatus::TT_ERROR_PARSE),
             // zyx's `bf16::from_f32`: the high half of the literal's f32 bits,
-            // kept as the bf16 datum itself (the op's own two bytes).
+            // kept as the bf16 element itself (the op's own two bytes).
             DType::Bf16 => word
                 .parse::<f32>()
                 .map(|v| (v.to_bits() >> 16) & 0xffff)
@@ -3877,7 +3877,7 @@ grid %gx,%gy
     }
 
     /// A two-tile fan-out with the pull spelling compiles through the
-    /// whole pipeline: the pairing, hand-offs and lowering treat the
+    /// whole pipeline: the pairing, circular-buffer operations and lowering treat the
     /// pull as the same page flow with different transport. The page is
     /// consumed by a load (the unpacker's DONE accounting pairs arrivals
     /// with loads); a bare copy-out fan-out is the sibling's pairing
@@ -3916,15 +3916,15 @@ grid %nx,%ny
     #[test]
     fn pull_pairing_covers_pull_expands() {
         let full = include_str!("../programs/ksplit_c2.ir");
-        assert!(full.contains("expand %carrier"), "the fixture fans out");
-        let pulled = full.replace("expand %carrier", "expand_pull %carrier");
+        assert!(full.contains("expand %l1_semaphore"), "the fixture fans out");
+        let pulled = full.replace("expand %l1_semaphore", "expand_pull %l1_semaphore");
         let k = Kernel::parse(&pulled).expect("the pull fixture parses");
         crate::compile::compile(&k).expect("the intact pull fixture lowers");
         let mut dropped = false;
         let broken: String = pulled
             .lines()
             .filter(|l| {
-                if !dropped && l.trim_start().starts_with("expand_pull %carrier") {
+                if !dropped && l.trim_start().starts_with("expand_pull %l1_semaphore") {
                     dropped = true;
                     false
                 } else {

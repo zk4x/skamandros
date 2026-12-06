@@ -9,7 +9,7 @@
 //! left to do after the machine IR exists is the row body: the lowering emits
 //! one load/op/store triple per `Dst` row, and fusion collapses a run of them
 //! into one body plus a repeat, which is what the hardware's replay expander and
-//! row-address modifier execute. The hand-offs between the three roles are
+//! row-address modifier execute. The semaphores between the three roles are
 //! derived here too ([`reg_sync`]), from the accesses themselves.
 
 use std::collections::{BTreeMap, BTreeSet};
@@ -37,28 +37,28 @@ struct Access {
 }
 
 /// An ordered `(producer, consumer)` role edge: one Sync Unit semaphore carries
-/// every seam between those two roles of one kind.
+/// every semaphore between those two roles of one kind.
 ///
-/// `kind` separates the two kinds of reuse seam a role pair can have. A *loop
-/// wrap* seam's take is the first write of a loop body and its post the last
-/// read, so its semaphore starts with one credit per hand-off the bodies
+/// `kind` separates the two kinds of reuse semaphore a role pair can have. A *loop
+/// wrap* semaphore's take is the first write of a loop body and its post the last
+/// read, so its semaphore starts with one credit per semaphore the bodies
 /// perform: the first iteration overwrites nothing. That credit is fungible
-/// with any token on the same counter, and a straight-line seam's take would
+/// with any token on the same counter, and a straight-line semaphore's take would
 /// spend it: the peeled last block's second subblock then skipped waiting for
 /// its own first subblock's pack, and the packer read an accumulator the
 /// unpacker had already reseeded. Those credits must therefore never share a
-/// counter with a seam that has none, so the wrap seams of a role pair get
+/// counter with a semaphore that has none, so the wrap semaphores of a role pair get
 /// their own semaphore.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 struct Edge {
     producer: Core,
     consumer: Core,
     kind: EdgeKind,
-    /// Which hand-off stream the edge carries. `reg_sync` keys edges by role
+    /// Which semaphore stream the edge carries. `reg_sync` keys edges by role
     /// pair and kind alone, so this is always 0 and stays in the type for the
     /// debug print: a counting semaphore's tokens carry no identity, and every
     /// section of a body leaves through the same pair, so another body's
-    /// sections are the same hand-off continued — tt-lang coalesces them into
+    /// sections are the same semaphore continued — tt-lang coalesces them into
     /// one cumulative acquire (`TTLCoalesceDFBAcquires.cpp:9-28`). Keying by
     /// body was what multiplied a program's edges by its loop count and pushed
     /// a fold-and-scale norm to ten against the seven the Sync Unit leaves.
@@ -67,39 +67,39 @@ struct Edge {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 enum EdgeKind {
-    /// A data or straight-line reuse seam, which starts at zero.
-    Seam,
-    /// A loop-wrap seam, whose semaphore starts with the hand-off credit.
+    /// A data or straight-line reuse semaphore, which starts at zero.
+    Semaphore,
+    /// A loop-wrap semaphore, whose semaphore starts with the semaphore credit.
     Wrap,
 }
 
-/// The role hand-offs over the `Dst` slots.
+/// The role semaphores over the `Dst` slots.
 ///
 /// The hardware has no `Dst` lock: the Sync Unit holds eight flat 4-bit
 /// counters, and the only ordering between the unpacker, the math thread and
 /// the packer is one `SEMPOST`/`SEMWAIT` per direction. So the pass derives,
 /// per physical slot, who writes it and who reads it, in program order, and
-/// emits the seams that are actually needed:
+/// emits the semaphores that are actually needed:
 ///
-/// - a **data** seam when a reader in another role follows a writer: the writer
+/// - a **data** semaphore when a reader in another role follows a writer: the writer
 ///   posts after its last write, the reader takes before its first read;
-/// - a **reuse** seam when a later epoch overwrites a slot some other role read:
+/// - a **reuse** semaphore when a later epoch overwrites a slot some other role read:
 ///   the reader posts after its last read, the next writer takes before its
 ///   first write;
-/// - a **loop** seam when both ends are in the same loop body: the body runs
+/// - a **loop** semaphore when both ends are in the same loop body: the body runs
 ///   `count` times, so the writer may not overwrite the slot until the reader
 ///   has taken the previous iteration's. Such an edge starts with one token per
-///   hand-off the body performs, so the first iteration's writes have nothing to
+///   semaphore the body performs, so the first iteration's writes have nothing to
 ///   wait for.
 ///
-/// All three are counting hand-offs, so one semaphore serves one ordered edge —
+/// All three are counting semaphores, so one semaphore serves one ordered edge —
 /// every slot and epoch on that edge shares it. A counting semaphore's tokens
 /// carry no identity, so the k-th take consumes the k-th post and a take that
 /// arrives before its own post would spend somebody else's token. Both take
 /// kinds therefore wait for the post of the slot they need: a reading consumer
 /// takes as many tokens as there are posts up to the slot it reads, and a
-/// writing consumer (a loop or reuse seam) takes as many as the rank of its own
-/// slot's post. Reads by the role that wrote the slot need no seam: they are
+/// writing consumer (a loop or reuse semaphore) takes as many as the rank of its own
+/// slot's post. Reads by the role that wrote the slot need no semaphore: they are
 /// the same stream. Initial values are zero unless the edge paces a loop; a
 /// producer always posts before any take of its edge.
 ///
@@ -108,8 +108,8 @@ enum EdgeKind {
 /// How many times the op at `at` in `role`'s stream runs in one pass of the
 /// program: the product of the trip counts of that role's loops before it.
 ///
-/// A runtime bound counts as one trip, which is the convention the pacing model
-/// uses (`pacing::stalled`), because the register's value is not known here. The
+/// A runtime bound counts as one trip, which is the convention the deadlock model
+/// uses (`deadlock::stalled`), because the register's value is not known here. The
 /// count is what decides a Wrap take's pairing; nesting depth does not, and the
 /// attention band is the case in point (a depth-1 take and a depth-2 post whose
 /// inner loop runs once per take).
@@ -134,63 +134,63 @@ fn executions(ops: &[(Core, MirOp)], at: usize, role: Core) -> u128 {
     stack.iter().product()
 }
 
-/// Which over-capacity edges the L1-word carrier holds, and the word each of
-/// their hand-offs owns: `(edge, post site, take site)`, the sites being the
+/// Which over-capacity edges the L1-word l1_semaphore holds, and the word each of
+/// their semaphores owns: `(edge, post site, take site)`, the sites being the
 /// `post_at`/`take_at` insert positions.
 ///
-/// The old rule runs first, in the old order: a body the one-word carrier
+/// The old rule runs first, in the old order: a body the one-word l1_semaphore
 /// moved keeps its edge (and its single word) bit for bit. Past that, any
-/// edge may be carried, cheapest first: one word per seam entry and one per
+/// edge may be carried, cheapest first: one word per semaphore entry and one per
 /// data entry it performs. A refusal names the true counts: the edges over
-/// the Sync Unit, the words they need, and the carrier's capacity.
-fn select_carrier(
+/// the Sync Unit, the words they need, and the l1_semaphore's capacity.
+fn select_l1_semaphore(
     edges: &[Edge],
-    seams: &[(Edge, usize, usize)],
+    semaphores: &[(Edge, usize, usize)],
     data: &[(Edge, usize, usize, usize)],
     free_len: usize,
     post_at: &dyn Fn(usize) -> usize,
     take_at: &dyn Fn(usize) -> usize,
 ) -> Result<(Vec<Edge>, Vec<(Edge, usize, usize)>), ttStatus> {
     let excess = edges.len().saturating_sub(free_len);
-    let mut carrier_edges: Vec<Edge> = Vec::new();
+    let mut l1_semaphore_edges: Vec<Edge> = Vec::new();
     let mut carries: Vec<(Edge, usize, usize)> = Vec::new();
     if excess == 0 {
-        return Ok((carrier_edges, carries));
+        return Ok((l1_semaphore_edges, carries));
     }
     for edge in edges {
-        if carrier_edges.len() >= excess {
+        if l1_semaphore_edges.len() >= excess {
             break;
         }
-        if edge.kind == EdgeKind::Seam
-            && seams.iter().filter(|(e, _, _)| e == edge).count() == 1
+        if edge.kind == EdgeKind::Semaphore
+            && semaphores.iter().filter(|(e, _, _)| e == edge).count() == 1
             && !data.iter().any(|(e, _, _, _)| e == edge)
         {
-            carrier_edges.push(*edge);
+            l1_semaphore_edges.push(*edge);
         }
     }
-    if carrier_edges.len() < excess {
+    if l1_semaphore_edges.len() < excess {
         let words_on = |edge: &Edge| -> usize {
-            seams.iter().filter(|(e, _, _)| e == edge).count()
+            semaphores.iter().filter(|(e, _, _)| e == edge).count()
                 + data.iter().filter(|(e, _, _, _)| e == edge).count()
         };
         let mut rest: Vec<(usize, Edge)> = edges
             .iter()
             .copied()
-            .filter(|edge| !carrier_edges.contains(edge))
+            .filter(|edge| !l1_semaphore_edges.contains(edge))
             .map(|edge| (words_on(&edge), edge))
             .collect();
         rest.sort_unstable();
-        for (_, edge) in rest.into_iter().take(excess - carrier_edges.len()) {
-            carrier_edges.push(edge);
+        for (_, edge) in rest.into_iter().take(excess - l1_semaphore_edges.len()) {
+            l1_semaphore_edges.push(edge);
         }
     }
-    for &(edge, post, take) in seams {
-        if carrier_edges.contains(&edge) {
+    for &(edge, post, take) in semaphores {
+        if l1_semaphore_edges.contains(&edge) {
             carries.push((edge, post_at(post), take_at(take)));
         }
     }
     for &(edge, post, take, _) in data {
-        if carrier_edges.contains(&edge) {
+        if l1_semaphore_edges.contains(&edge) {
             carries.push((edge, post_at(post), take_at(take)));
         }
     }
@@ -199,8 +199,8 @@ fn select_carrier(
         for (i, e) in edges.iter().enumerate() {
             eprintln!("SKAM_EDGES_OVER sem{i} = {e:?}");
         }
-        for (edge, post, take) in seams {
-            eprintln!("SKAM_EDGES_OVER seam {edge:?} post@{post} take@{take}");
+        for (edge, post, take) in semaphores {
+            eprintln!("SKAM_EDGES_OVER semaphore {edge:?} post@{post} take@{take}");
         }
         for (edge, post, take, epoch) in data {
             eprintln!("SKAM_EDGES_OVER data {edge:?} post@{post} take@{take} epoch@{epoch}");
@@ -210,16 +210,16 @@ fn select_carrier(
             carries.len()
         )));
     }
-    Ok((carrier_edges, carries))
+    Ok((l1_semaphore_edges, carries))
 }
 
 pub fn reg_sync(m: &mut MachineKernel) -> Result<(), ttStatus> {
-    // The pass inserts hand-offs between ops, so it works on the order as a
+    // The pass inserts semaphores between ops, so it works on the order as a
     // vector and rebuilds the slab at the end.
     let mut ops: Vec<(Core, MirOp)> = m.ops.clone();
-    // A fused body is one unit: a seam whose end is an op inside a `Repeat`
+    // A fused body is one unit: a semaphore whose end is an op inside a `Repeat`
     // must sit outside the whole body, never between the marker and its ops
-    // (that would put the hand-off in the repeated region and run it 32 times).
+    // (that would put the semaphore in the repeated region and run it 32 times).
     let mut repeats: Vec<(usize, usize)> = Vec::new();
     for (at, (_, op)) in ops.iter().enumerate() {
         if let MirOp::Repeat { len, .. } = *op {
@@ -246,9 +246,9 @@ pub fn reg_sync(m: &mut MachineKernel) -> Result<(), ttStatus> {
     // `Src`: an `UNPACR` writes `Dst` only when its unit is on the `Dst` path.
     let mut target: Option<Dst> = None;
     let mut to_src = [false; 2];
-    // The hand-off is per `Dst` section, not per register: a block value's
+    // The semaphore is per `Dst` section, not per register: a block value's
     // tiles are one unit, so math and pack hand the whole section over with one
-    // pair of hand-offs, exactly tt-metal's `tile_regs_commit` and
+    // pair of semaphores, exactly tt-metal's `tile_regs_commit` and
     // `tile_regs_wait` around a whole `out_subblock_num_tiles`
     // (`bmm_large_block_zm.cpp:55-110`). A register that is not part of a block
     // is a section of its own.
@@ -300,7 +300,7 @@ pub fn reg_sync(m: &mut MachineKernel) -> Result<(), ttStatus> {
             // `accumulate` means, and it is how a page the unpacker seeded into
             // `Dst` (tt-metal's `copy_tile` reload of the partial sum,
             // `bmm_large_block_zm.cpp:56-68`) reaches the unit: the read comes
-            // before the write, so the hand-off is the seed's write edge, not
+            // before the write, so the semaphore is the seed's write edge, not
             // the unit's own.
             MirOp::Mvmul { reg, .. } => {
                 // The seed read happens at the `MVMUL` itself.
@@ -325,7 +325,7 @@ pub fn reg_sync(m: &mut MachineKernel) -> Result<(), ttStatus> {
             MirOp::Movd2b { reg, .. } => touched.push((reg, false, at)),
             // `SetPackOffset` only names the register; the transfer that reads
             // it is the `PACR`s of `PackRows`, and that is where the read
-            // completes (so the release seam goes after them, not after the
+            // completes (so the release semaphore goes after them, not after the
             // setting).
             MirOp::SetPackOffset { reg, .. } => target = Some(reg),
             MirOp::PackRows { .. } => {
@@ -392,7 +392,7 @@ pub fn reg_sync(m: &mut MachineKernel) -> Result<(), ttStatus> {
             _ => {}
         }
     }
-    // A data seam whose two ends are in different bodies happens once for the
+    // A data semaphore whose two ends are in different bodies happens once for the
     // whole loop, not once per iteration: the post goes after the innermost body
     // that holds the writer but not the reader, the take before the innermost
     // body that holds the reader but not the writer. Positions are `insert`
@@ -429,7 +429,7 @@ pub fn reg_sync(m: &mut MachineKernel) -> Result<(), ttStatus> {
         // unpacker already finished). When the writer is inside an enclosing
         // body, every body above it holds the writer too and is filtered out,
         // so the outermost remaining body is still the one nested directly in
-        // the writer's body -- the once-per-hand-off placement it always had.
+        // the writer's body -- the once-per-semaphore placement it always had.
         bodies.sort_by(|a, b| a.0.cmp(&b.0));
         match bodies
             .into_iter()
@@ -448,25 +448,25 @@ pub fn reg_sync(m: &mut MachineKernel) -> Result<(), ttStatus> {
             .copied()
     };
     // Edges are keyed by role pair and kind alone: see `Edge::stream`. Every
-    // section of every body of one pair is the same counting hand-off.
+    // section of every body of one pair is the same counting semaphore.
     let stream_of = |_at: usize| -> u8 { 0 };
-    // A seam names the ordered edge it carries; the semaphore index is assigned
-    // once all edges are known. A data seam counts its posts, because the
-    // consumer's take count must match them (see below); a reuse or pacing seam
+    // A semaphore names the ordered edge it carries; the semaphore index is assigned
+    // once all edges are known. A data semaphore counts its posts, because the
+    // consumer's take count must match them (see below); a reuse or deadlock semaphore
     // is one post and one take, in role order, and its take waits for the post
     // of its own slot (see below).
     let mut data: Vec<(Edge, usize, usize, usize)> = Vec::new();
     // `(edge, post position, take position)`: a post after the slot's last
     // reader and the take before the same slot's next writer.
-    let mut seams: Vec<(Edge, usize, usize)> = Vec::new();
+    let mut semaphores: Vec<(Edge, usize, usize)> = Vec::new();
     for events in &touches {
         // One epoch per write: the data an epoch publishes is what the reads
         // that follow it (before the next write) consume. Every reader is
-        // recorded, including one on the writer's own thread: the reuse seam
+        // recorded, including one on the writer's own thread: the reuse semaphore
         // below must see a math read of a slot the math thread itself last
         // wrote (the in-place `transpose` writes its `Dst` back on the math
         // thread), or the next unpacker write overwrites the slot while that
-        // read is still in flight. Only the data seam needs the reader on a
+        // read is still in flight. Only the data semaphore needs the reader on a
         // different thread.
         let mut epochs: Vec<((Core, usize), Vec<(Core, usize, usize)>)> = Vec::new();
         for &Access { at, role, write } in events {
@@ -483,7 +483,7 @@ pub fn reg_sync(m: &mut MachineKernel) -> Result<(), ttStatus> {
             for &(reader, first, _) in readers {
                 if reader == *writer {
                     // A read on the writer's own thread is ordered by that
-                    // stream and needs no hand-off.
+                    // stream and needs no semaphore.
                     continue;
                 }
                 let post = hoist_end(*write_at, first);
@@ -491,7 +491,7 @@ pub fn reg_sync(m: &mut MachineKernel) -> Result<(), ttStatus> {
                     Edge {
                         producer: *writer,
                         consumer: reader,
-                        kind: EdgeKind::Seam,
+                        kind: EdgeKind::Semaphore,
                         stream: stream_of(post),
                     },
                     post,
@@ -502,15 +502,15 @@ pub fn reg_sync(m: &mut MachineKernel) -> Result<(), ttStatus> {
             // The reuse edge: a slot written again in the next epoch must not be
             // overwritten while this epoch's readers still need it. Only within
             // one body: a next write in another body is the loop wrap, which the
-            // pacing seam below covers once per iteration.
+            // deadlock semaphore below covers once per iteration.
             if let Some(((next_writer, next_write), _)) = epochs.get(n + 1) {
                 for &(reader, _, last) in readers {
                     if reader != *next_writer && scope(last) == scope(*next_write) {
-                        seams.push((
+                        semaphores.push((
                             Edge {
                                 producer: reader,
                                 consumer: *next_writer,
-                                kind: EdgeKind::Seam,
+                                kind: EdgeKind::Semaphore,
                                 stream: stream_of(*next_write),
                             },
                             last + 1,
@@ -547,7 +547,7 @@ pub fn reg_sync(m: &mut MachineKernel) -> Result<(), ttStatus> {
             // once per take (card-green, bit-exact at 24 heads). So the check
             // is the execution count -- the product of the trip counts of the
             // loops each op sits in, the accounting `sync_cbs`'s balance uses,
-            // with a runtime bound one trip as the pacing model runs it --
+            // with a runtime bound one trip as the deadlock model runs it --
             // and it is the count, not the shape, that decides.
             //
             // The repair is justified by the same count. A take that runs more
@@ -561,10 +561,10 @@ pub fn reg_sync(m: &mut MachineKernel) -> Result<(), ttStatus> {
             // but not the take is the post's own loop, and the consumer's own
             // `Loop` marker for that body plus one is the first position in
             // the consumer's stream that runs once per trip. Re-emitting the
-            // take there pairs the counts trip by trip: with the one hand-off
+            // take there pairs the counts trip by trip: with the one semaphore
             // credit the edge starts with, the k-th take consumes the (k-1)-th
             // post, so each trip's first write waits for the previous trip's
-            // last drain -- the packed-section hand-off, one trip at a time.
+            // last drain -- the packed-section semaphore, one trip at a time.
             // The take sits before the trip's first write, never after it: a
             // take is a wait before the consumer's next access, and at the
             // tail it would trail the writes it paces. A take with no such
@@ -617,36 +617,36 @@ pub fn reg_sync(m: &mut MachineKernel) -> Result<(), ttStatus> {
                     w.at
                 )));
             }
-            seams.push((edge, r.at + 1, take));
+            semaphores.push((edge, r.at + 1, take));
         }
     }
-    // One hand-off, however many bodies name it. Nested loops report the same
+    // One semaphore, however many bodies name it. Nested loops report the same
     // first write and last read for each level that contains the section, and
-    // only the innermost body actually runs the hand-off; counting the levels
+    // only the innermost body actually runs the semaphore; counting the levels
     // separately started the semaphore with tokens no post would ever match,
     // and the consumer then ran a whole section ahead of its producer.
-    seams.sort_unstable();
-    seams.dedup();
-    // Nested bodies that share a take are one runtime hand-off too, even when
+    semaphores.sort_unstable();
+    semaphores.dedup();
+    // Nested bodies that share a take are one runtime semaphore too, even when
     // their last reads differ: the take is the body's first write, and the post
     // that pairs with it is the one the same body performs after its own last
     // read. An enclosing body reports the same first write but its last read is
     // a later one (the out-block body's section is read again in its epilogue),
     // so it adds a second post per iteration with no second take; the count then
-    // grows by one hand-off per iteration, and the four-bit semaphore stops the
+    // grows by one semaphore per iteration, and the four-bit semaphore stops the
     // producer a few iterations in. Sorted by post, the innermost body's post is
     // the first of the group, and that is the one `take_at`/`post_at` keep.
     let mut paired: BTreeSet<(Edge, usize)> = BTreeSet::new();
-    seams.retain(|(edge, _, take)| paired.insert((*edge, *take)));
+    semaphores.retain(|(edge, _, take)| paired.insert((*edge, *take)));
     // Edges are keyed by role pair and kind alone (see `Edge::stream`), which
     // is metalium-rs's channel: a counting semaphore per pair whose credits are
     // the sections in flight (`crates/tt-kernels/src/channel.rs:1-30`, and
     // `DstPlan::HALF`'s `free = 2` at `tile_op/dst.rs:44-48`). Keying by loop
     // body multiplied one program's edges by its body count and refused a
     // fold-and-scale norm for want of semaphores the hardware does not need.
-    // The `Math`<->`Pack` seams stay until the `Dst` lock is proven to order
+    // The `Math`<->`Pack` semaphores stay until the `Dst` lock is proven to order
     // every shape they cover (`lower.rs`'s `a_dst_write_after_a_post_waits_for_the_packer`).
-    // A pacing semaphore starts with one token per hand-off the body performs.
+    // A deadlock semaphore starts with one token per semaphore the body performs.
     //
     // Every `take` of a body must be covered, not only the takes that precede
     // the producer's first post in the *pre-fusion* order: the five roles are
@@ -657,9 +657,9 @@ pub fn reg_sync(m: &mut MachineKernel) -> Result<(), ttStatus> {
     // that unblocks the packer — each role waiting for the other's next
     // instruction, a true deadlock (measured: `l2`, `ssm_norm`, `rms_norm`).
     //
-    // Running a body ahead is safe because `reg_sync` derives these seams from
+    // Running a body ahead is safe because `reg_sync` derives these semaphores from
     // the *allocated* slots: `alloc_dsts` reuses a slot across sections once
-    // the previous section has read it, and the seam between those two sections
+    // the previous section has read it, and the semaphore between those two sections
     // is what paces the reuse. The interleaving to keep in mind is math writing
     // section `n+1` while the packer still reads section `n`: the `SemWaitFree`
     // on the next `MathLock` (the one-token `SEM_MATH_PACK`) holds math at the
@@ -668,7 +668,7 @@ pub fn reg_sync(m: &mut MachineKernel) -> Result<(), ttStatus> {
     // posts. A body with more live sections than `Dst` slots is refused in
     // allocation instead.
     let mut reuse: Vec<(Edge, usize, u8)> = Vec::new();
-    for &(edge, post, _) in &seams {
+    for &(edge, post, _) in &semaphores {
         if edge.kind != EdgeKind::Wrap {
             continue;
         }
@@ -677,7 +677,7 @@ pub fn reg_sync(m: &mut MachineKernel) -> Result<(), ttStatus> {
             None => reuse.push((edge, post, 1)),
         }
     }
-    if data.is_empty() && seams.is_empty() {
+    if data.is_empty() && semaphores.is_empty() {
         return Ok(());
     }
     let mut edges: Vec<Edge> = Vec::new();
@@ -686,14 +686,14 @@ pub fn reg_sync(m: &mut MachineKernel) -> Result<(), ttStatus> {
             edges.push(edge);
         }
     }
-    for &(edge, _, _) in &seams {
+    for &(edge, _, _) in &semaphores {
         if !edges.contains(&edge) {
             edges.push(edge);
         }
     }
     edges.sort_unstable();
     // The IR-level `Dst` locks keep `SEM_MATH_PACK` for the whole-section
-    // hand-off (`lower::LOCK_SEMS`), so no seam may be laid over it.
+    // semaphore (`lower::LOCK_SEMS`), so no semaphore may be laid over it.
     let reserved = crate::lower::LOCK_SEMS;
     let mut free: Vec<u8> = Vec::new();
     for candidate in 0..tt_isa::arch::blackhole::sync::Semaphore::COUNT as u8 {
@@ -702,7 +702,7 @@ pub fn reg_sync(m: &mut MachineKernel) -> Result<(), ttStatus> {
         }
     }
     // The edges the Sync Unit cannot hold are carried by the L1-word handshake.
-    // Every carried hand-off gets its own word — one per seam entry and one
+    // Every carried semaphore gets its own word — one per semaphore entry and one
     // per data entry — so take-consumes-own-post holds with token identity:
     // each word is posted once and taken once per pass, exactly like one
     // token on its own counter, and the Sync Unit's rank/batch counting is
@@ -711,26 +711,26 @@ pub fn reg_sync(m: &mut MachineKernel) -> Result<(), ttStatus> {
     // inside a loop body cycles its word once a trip, with the guard as the
     // backpressure. Posts on one edge run in the producer's stream order and
     // takes in the consumer's, so waiting on the word of the take's own post
-    // implies every earlier post ran: one wait per hand-off replaces the
-    // batched waits. The selection prefers the edges with the fewest hand-offs
+    // implies every earlier post ran: one wait per semaphore replaces the
+    // batched waits. The selection prefers the edges with the fewest semaphores
     // so the cheapest edge is the one moved.
     let excess = edges.len().saturating_sub(free.len());
-    let (carrier_edges, carries) =
-        select_carrier(&edges, &seams, &data, free.len(), &post_at, &take_at)?;
+    let (l1_semaphore_edges, carries) =
+        select_l1_semaphore(&edges, &semaphores, &data, free.len(), &post_at, &take_at)?;
     if excess > 0 && m.l1_sem_base == 0 {
         return Err(crate::status::internal_bug(
-            "reg_sync: an edge needs the L1 carrier, but the arena never placed its words",
+            "reg_sync: an edge needs the L1 l1_semaphore, but the arena never placed its words",
         ));
     }
     let sync_edges: Vec<Edge> = edges
         .iter()
         .copied()
-        .filter(|edge| !carrier_edges.contains(edge))
+        .filter(|edge| !l1_semaphore_edges.contains(edge))
         .collect();
     let l1_at = |index: u8| m.l1_sem_base + u32::from(index) * 4;
-    // The word each carried seam entry and each carried data entry owns, by
-    // position in `seams`/`data`; `None` rides the Sync Unit.
-    let mut seam_word: Vec<Option<u8>> = vec![None; seams.len()];
+    // The word each carried semaphore entry and each carried data entry owns, by
+    // position in `semaphores`/`data`; `None` rides the Sync Unit.
+    let mut semaphore_word: Vec<Option<u8>> = vec![None; semaphores.len()];
     let mut data_word: Vec<Option<u8>> = vec![None; data.len()];
     {
         let mut at_word = |edge: Edge, post: usize, take: usize| -> u8 {
@@ -738,15 +738,15 @@ pub fn reg_sync(m: &mut MachineKernel) -> Result<(), ttStatus> {
                 .iter()
                 .position(|&(e, p, t)| e == edge && p == post && t == take)
                 .map(|i| i as u8)
-                .expect("a carried hand-off owns a carrier word")
+                .expect("a carried semaphore owns a l1_semaphore word")
         };
-        for (i, &(edge, post, take)) in seams.iter().enumerate() {
-            if carrier_edges.contains(&edge) {
-                seam_word[i] = Some(at_word(edge, post_at(post), take_at(take)));
+        for (i, &(edge, post, take)) in semaphores.iter().enumerate() {
+            if l1_semaphore_edges.contains(&edge) {
+                semaphore_word[i] = Some(at_word(edge, post_at(post), take_at(take)));
             }
         }
         for (i, &(edge, post, take, _)) in data.iter().enumerate() {
-            if carrier_edges.contains(&edge) {
+            if l1_semaphore_edges.contains(&edge) {
                 data_word[i] = Some(at_word(edge, post_at(post), take_at(take)));
             }
         }
@@ -758,8 +758,8 @@ pub fn reg_sync(m: &mut MachineKernel) -> Result<(), ttStatus> {
         for (i, &(e, _, _)) in carries.iter().enumerate() {
             eprintln!("SKAM_EDGES l1{i} at {:#x} = {e:?}", l1_at(i as u8));
         }
-        for (edge, post, take) in &seams {
-            eprintln!("SKAM_EDGES seam {edge:?} post@{post} take@{take}");
+        for (edge, post, take) in &semaphores {
+            eprintln!("SKAM_EDGES semaphore {edge:?} post@{post} take@{take}");
         }
         for (edge, post, take, epoch) in &data {
             eprintln!("SKAM_EDGES data {edge:?} post@{post} take@{take} epoch@{epoch}");
@@ -769,7 +769,7 @@ pub fn reg_sync(m: &mut MachineKernel) -> Result<(), ttStatus> {
         match sync_edges.iter().position(|e| *e == edge) {
             Some(index) => Ok(free[index]),
             None => Err(crate::status::internal_bug(
-                "reg_sync: a seam's edge is not in the edge set",
+                "reg_sync: a semaphore's edge is not in the edge set",
             )),
         }
     };
@@ -790,7 +790,7 @@ pub fn reg_sync(m: &mut MachineKernel) -> Result<(), ttStatus> {
             before: 0,
         })
     };
-    // One carrier word's post: the guard first, as above; the `TensixSync`
+    // One l1_semaphore word's post: the guard first, as above; the `TensixSync`
     // orders the producer's engine work before the flag the consumer polls.
     let l1_post_ops = |at: u32| -> Vec<MirOp> {
         vec![
@@ -799,14 +799,14 @@ pub fn reg_sync(m: &mut MachineKernel) -> Result<(), ttStatus> {
             MirOp::L1Post { at },
         ]
     };
-    // One carrier word's take: the poll is a wait and a clear.
+    // One l1_semaphore word's take: the poll is a wait and a clear.
     let l1_take_op = |at: u32| -> MirOp { MirOp::L1Wait { at } };
-    // A counting hand-off pairs posts with takes in the producer's order, but a
+    // A counting semaphore pairs posts with takes in the producer's order, but a
     // consumer can read a slot the producer wrote *second* before one it wrote
     // first: `div` reads the divisor (the second page) to form the reciprocal
     // before it reads the dividend. So a take needs as many tokens as there are
     // posts up to the one it needs, and the takes are batched at the read that
-    // needs them. Within one body the ranks are local; a seam whose ends are in
+    // needs them. Within one body the ranks are local; a semaphore whose ends are in
     // different bodies is a single shot (`hoist_end`/`hoist_begin` have already
     // moved it out), so one token is its whole count.
     //
@@ -849,7 +849,7 @@ pub fn reg_sync(m: &mut MachineKernel) -> Result<(), ttStatus> {
     let mut inserts: Vec<(usize, (Core, MirOp))> = Vec::new();
     for &di in &data_order {
         let (edge, post, take, epoch) = data[di];
-        // A carried hand-off owns its word: one wait on the word of the take's
+        // A carried semaphore owns its word: one wait on the word of the take's
         // own post. Posts on the edge run in the producer's stream order and
         // earlier takes already waited on earlier words, so one wait covers
         // the batched rank the Sync Unit would count.
@@ -880,7 +880,7 @@ pub fn reg_sync(m: &mut MachineKernel) -> Result<(), ttStatus> {
         }
         *seen = (*seen).max(need);
     }
-    // A seam's post and take sit on one counting semaphore shared by the whole
+    // A semaphore's post and take sit on one counting semaphore shared by the whole
     // edge, and a counting semaphore's tokens carry no identity: the k-th take
     // consumes the k-th post. That is wrong when the body releases the slots in
     // a different order than it writes them -- `div` releases the divisor (the
@@ -890,14 +890,14 @@ pub fn reg_sync(m: &mut MachineKernel) -> Result<(), ttStatus> {
     // take waits for the post of *its own* slot: as many tokens as that post's
     // rank among the body's posts on the edge. The takes are handled in program
     // order, so an early take that waits for a later post covers the takes
-    // before it, and the initial value `reuse` recorded (one token per hand-off
+    // before it, and the initial value `reuse` recorded (one token per semaphore
     // the body performs) still lets the first iteration through.
-    let mut post_rank = vec![0usize; seams.len()];
-    let mut post_order: Vec<usize> = (0..seams.len()).collect();
-    post_order.sort_by_key(|i| seams[*i].1);
+    let mut post_rank = vec![0usize; semaphores.len()];
+    let mut post_order: Vec<usize> = (0..semaphores.len()).collect();
+    post_order.sort_by_key(|i| semaphores[*i].1);
     let mut paced_counts: Vec<(Edge, Option<(usize, usize)>, usize)> = Vec::new();
     for &i in &post_order {
-        let (edge, post, _) = seams[i];
+        let (edge, post, _) = semaphores[i];
         let at = scope(post);
         post_rank[i] = match paced_counts
             .iter()
@@ -913,12 +913,12 @@ pub fn reg_sync(m: &mut MachineKernel) -> Result<(), ttStatus> {
             }
         };
     }
-    let mut take_order: Vec<usize> = (0..seams.len()).collect();
-    take_order.sort_by_key(|i| seams[*i].2);
+    let mut take_order: Vec<usize> = (0..semaphores.len()).collect();
+    take_order.sort_by_key(|i| semaphores[*i].2);
     let mut paced_seen: Vec<(Edge, Option<(usize, usize)>, usize)> = Vec::new();
     for &i in &take_order {
-        let (edge, _, take) = seams[i];
-        if let Some(word) = seam_word[i] {
+        let (edge, _, take) = semaphores[i];
+        if let Some(word) = semaphore_word[i] {
             inserts.push((take_at(take), (edge.consumer, l1_take_op(l1_at(word)))));
             continue;
         }
@@ -940,7 +940,7 @@ pub fn reg_sync(m: &mut MachineKernel) -> Result<(), ttStatus> {
         }
         *seen = (*seen).max(need);
     }
-    for (i, &(edge, at, _)) in seams.iter().enumerate() {
+    for (i, &(edge, at, _)) in semaphores.iter().enumerate() {
         // Inserted in this order because `insert(at, ..)` puts the new op in
         // front of what is already there: the post goes in first, so the guard
         // ends up before it.
@@ -963,7 +963,7 @@ pub fn reg_sync(m: &mut MachineKernel) -> Result<(), ttStatus> {
             }
             _ => at,
         };
-        let ops = match seam_word[i] {
+        let ops = match semaphore_word[i] {
             Some(word) => l1_post_ops(l1_at(word)),
             None => sync_post_ops(edge)?,
         };
@@ -995,7 +995,7 @@ pub fn reg_sync(m: &mut MachineKernel) -> Result<(), ttStatus> {
             }
             _ => at,
         };
-        // A carried hand-off posts its own word: no collapsing, so the take
+        // A carried semaphore posts its own word: no collapsing, so the take
         // consumes exactly the post it names.
         if let Some(word) = data_word[di] {
             for op in l1_post_ops(l1_at(word)).into_iter().rev() {
@@ -1020,7 +1020,7 @@ pub fn reg_sync(m: &mut MachineKernel) -> Result<(), ttStatus> {
     // the run's semaphore inits, before any role is released.
     let mut inits: Vec<(Core, MirOp)> = Vec::new();
     for (index, edge) in sync_edges.iter().enumerate() {
-        // One token per hand-off the *whole* program performs before it posts:
+        // One token per semaphore the *whole* program performs before it posts:
         // every nested body that paces on this edge contributes its own, and a
         // single iteration takes all of them before the first post. Taking the
         // largest body alone under-counts a nested program and deadlocks on its
@@ -1033,7 +1033,7 @@ pub fn reg_sync(m: &mut MachineKernel) -> Result<(), ttStatus> {
             .sum();
         if value > u32::from(tt_isa::arch::blackhole::sync::MAX_VALUE) {
             return Err(crate::status::internal_bug(format_args!(
-                "reg_sync: edge {edge:?} performs {value} loop hand-offs per iteration, more than the {} a semaphore can start with",
+                "reg_sync: edge {edge:?} performs {value} loop semaphores per iteration, more than the {} a semaphore can start with",
                 tt_isa::arch::blackhole::sync::MAX_VALUE
             )));
         }
@@ -1059,7 +1059,7 @@ pub fn reg_sync(m: &mut MachineKernel) -> Result<(), ttStatus> {
     m.l1_sem_count = u8::try_from(carries.len()).map_err(|_| {
         crate::status::internal_bug("reg_sync: more L1-semaphore words than a u8 can name")
     })?;
-    // A carried hand-off whose take sits before its post releases the epoch
+    // A carried semaphore whose take sits before its post releases the epoch
     // before the body's first write, so that word must start with one token;
     // otherwise the first take would wait for a post that is itself gated on
     // the write it is about to perform. The mask edge (`Math -> Unpack`) is
@@ -1424,7 +1424,7 @@ pub fn verify(m: &MachineKernel) -> Result<(), ttStatus> {
                     addr_mod,
                     ..
                 } => {
-                    // `SrcB` is 64 rows of 16 datums.
+                    // `SrcB` is 64 rows of 16 elements.
                     if src_row >= 64 {
                         eprintln!("libskamandros: {name} {at}: src_row {src_row} >= 64");
                         return Err(ttStatus::TT_ERROR_SRC_ROW);
@@ -1447,7 +1447,7 @@ pub fn verify(m: &MachineKernel) -> Result<(), ttStatus> {
                     src_b_row,
                     ..
                 } => {
-                    // `SrcA` and `SrcB` are 64 rows of 16 datums.
+                    // `SrcA` and `SrcB` are 64 rows of 16 elements.
                     if src_a_row >= 64 || src_b_row >= 64 {
                         eprintln!("libskamandros: {name} {at}: Src rows {src_a_row}/{src_b_row}");
                         return Err(ttStatus::TT_ERROR_SRC_ROW);
@@ -1590,7 +1590,7 @@ copy 32,32 %out [0] = %b0 [0]
         let k = crate::unfold::unfold(&k).unwrap();
         let k = crate::mover::add_movers(&k).unwrap();
         let mut m = k.lower().unwrap();
-        // The same order `compile` uses: the seams are derived from the
+        // The same order `compile` uses: the semaphores are derived from the
         // accesses, the allocations are brought inside the hardware's limits,
         // then fusion collapses the row bodies around them.
         reg_sync(&mut m);
@@ -1619,7 +1619,7 @@ copy 32,32 %out [0] = %b0 [0]
         let mut m = machine();
         let before = math(&m).len();
         fuse(&mut m);
-        // One repeat marker plus the body, around the two hand-offs and the
+        // One repeat marker plus the body, around the two semaphores and the
         // packer drain wait.
         assert_eq!(math(&m).len(), 7, "got {:?}", math(&m));
         assert!(matches!(math(&m)[1], MirOp::Repeat { len: 3, count: 32 }));
@@ -1636,7 +1636,7 @@ copy 32,32 %out [0] = %b0 [0]
     }
 
     #[test]
-    fn a_hand_off_breaks_a_run() {
+    fn a_semaphore_breaks_a_run() {
         let mut m = machine();
         // Cut the body: a semaphore in the middle must stop fusion across it.
         let at = math_at(&m, 3 * 16);
@@ -1648,7 +1648,7 @@ copy 32,32 %out [0] = %b0 [0]
             .iter()
             .filter(|op| matches!(op, MirOp::Repeat { .. }))
             .count();
-        assert_eq!(repeats, 2, "one repeat on each side of the hand-off");
+        assert_eq!(repeats, 2, "one repeat on each side of the semaphore");
     }
 
     #[test]
@@ -1738,17 +1738,17 @@ copy 32,32 %out [0] = %b0 [0]
     }
 
     /// One program through the machine passes `compile` runs, up to the
-    /// pacing proof (the render and its block-growth loop are `compile`'s).
+    /// deadlock proof (the render and its block-growth loop are `compile`'s).
     fn paced(text: &str) -> MachineKernel {
         let mut m = synced(text);
-        crate::pacing::check(&m).unwrap();
+        crate::deadlock::check(&m).unwrap();
         fuse(&mut m);
         m.verify().unwrap();
         m
     }
 
-    /// The pipeline through `reg_sync`, without the pacing gate: for bodies
-    /// that refuse in pacing, so a test can still pin their seam placement.
+    /// The pipeline through `reg_sync`, without the deadlock gate: for bodies
+    /// that refuse in deadlock, so a test can still pin their semaphore placement.
     fn synced(text: &str) -> MachineKernel {
         let k = Kernel::parse(text).unwrap();
         let k = crate::unroll::unroll(&k).unwrap();
@@ -1768,22 +1768,22 @@ copy 32,32 %out [0] = %b0 [0]
         m
     }
 
-    /// No seam guard+post sits immediately before its own role's
+    /// No semaphore guard+post sits immediately before its own role's
     /// lock-release. The consumer's lock-wait precedes its takes, so a guard
     /// that blocks on a full semaphore strands the release behind it and the
     /// lock-wait behind the release: the chunked prefill filled sem1 with 15
     /// lock-free Math->Pack posts while Pack waited for Math's unlock-post
-    /// behind Math's guard (`TT_ERROR_PACING_DEADLOCK`, Math sem1 <->
+    /// behind Math's guard (`TT_ERROR_CB_DEADLOCK`, Math sem1 <->
     /// Pack sem6). `reg_sync` lays the release first; the guard still gates
     /// the post.
     ///
     /// Fixture: `programs/prefill_chunk_c40.ir`, emitted by zyx2's qwen35-tt
     /// `q4_0::gemm4_prefill_chunk_program(160, 544, 32, 4, 40, 0)` (5072
-    /// bytes). The body still refuses in pacing (a second, loop-nested site
+    /// bytes). The body still refuses in deadlock (a second, loop-nested site
     /// with the same shape, reported separately), so this test pins the
-    /// placement through `synced`, not the pacing gate.
+    /// placement through `synced`, not the deadlock gate.
     #[test]
-    fn no_seam_post_sits_before_a_lock_release() {
+    fn no_semaphore_post_sits_before_a_lock_release() {
         use crate::mir::MirOp;
         let m = synced(include_str!("../programs/prefill_chunk_c40.ir"));
         let reserved = crate::lower::LOCK_SEMS;
@@ -1805,7 +1805,7 @@ copy 32,32 %out [0] = %b0 [0]
                 {
                     assert!(
                         g != p || !is_reserved(r),
-                        "{role:?}: seam guard+post on sem{g} sits immediately before the role's lock-release on sem{r}"
+                        "{role:?}: semaphore guard+post on sem{g} sits immediately before the role's lock-release on sem{r}"
                     );
                 }
             }
@@ -1818,11 +1818,11 @@ copy 32,32 %out [0] = %b0 [0]
     /// and write the same rows on the math thread, so the epoch immediately
     /// before the next unpack write has a `Math` writer and only `Math`
     /// readers. `reg_sync` only recorded cross-role readers, so no
-    /// `Math -> Unpack` reuse seam was emitted and the next `sumt` unpack
+    /// `Math -> Unpack` reuse semaphore was emitted and the next `sumt` unpack
     /// overwrote the transposed tile while the math thread was still reading
     /// it: the fused linear-attention body's `del[r]` came out exactly zero
     /// for `r = 0,1,2` and right for `r = 3` (the last iteration reuses no
-    /// row). The seam is one post (after the math read) and one take (before
+    /// row). The semaphore is one post (after the math read) and one take (before
     /// the unpack write), on the `Math -> Unpack` edge.
     #[test]
     fn a_math_read_after_an_in_place_write_paces_the_next_unpack_write() {
@@ -1895,7 +1895,7 @@ copy 32,32 %out [0] = %b0 [0]
         // The next iteration's `sumt` load reuses the slot.
         unpack(&mut m, 1024);
 
-        reg_sync(&mut m).expect("the hand-offs are derivable");
+        reg_sync(&mut m).expect("the semaphores are derivable");
 
         let math_posts: Vec<u8> = m
             .ops
@@ -1915,17 +1915,17 @@ copy 32,32 %out [0] = %b0 [0]
             .collect();
         assert!(
             math_posts.iter().any(|sem| unpack_takes.contains(sem)),
-            "the math read's hand-off must have an unpack take before the reuse: \
+            "the math read's semaphore must have an unpack take before the reuse: \
              math posts {math_posts:?}, unpack takes {unpack_takes:?}"
         );
     }
 
     /// The M-row bfp8 gather writes its row-0 mask once, before both loops,
-    /// and math reads that `Dst` section inside the inner loop. The data seam's
+    /// and math reads that `Dst` section inside the inner loop. The data semaphore's
     /// post is therefore once for the whole program, and its take must be
     /// hoisted before the *outer* loop: hoisting it to the inner body's start
     /// ran it once per token, so the second token waited on sem0 with the
-    /// unpacker already finished (`TT_ERROR_PACING_DEADLOCK`). Fixture:
+    /// unpacker already finished (`TT_ERROR_CB_DEADLOCK`). Fixture:
     /// `programs/bfp8_gather_rows.ir` is zyx2's qwen35-tt
     /// `embed::gather_rows_bfp8_program(128, 512, 5)` verbatim (1022 bytes).
     #[test]
@@ -1935,7 +1935,7 @@ copy 32,32 %out [0] = %b0 [0]
         let wait = math
             .iter()
             .position(|op| matches!(op, MirOp::SemWait { .. }))
-            .expect("the mask hand-off reaches math");
+            .expect("the mask semaphore reaches math");
         let first_loop = math
             .iter()
             .position(|op| matches!(op, MirOp::Loop { .. }))
@@ -1947,8 +1947,8 @@ copy 32,32 %out [0] = %b0 [0]
     }
 
     /// The K-split with four chunks (544 K-blocks over 160 tiles) is one edge
-    /// over the Sync Unit's seven semaphores. The carrier holds that edge's
-    /// single hand-off on its own word and the pacing model accepts the launch.
+    /// over the Sync Unit's seven semaphores. The l1_semaphore holds that edge's
+    /// single semaphore on its own word and the deadlock model accepts the launch.
     ///
     /// Fixture: `programs/ksplit_c4.ir`, emitted by zyx2's qwen35-tt
     /// `q4_0::gemm4_fused_bf16_program(544, 160, 0, 4)`.
@@ -1963,13 +1963,13 @@ copy 32,32 %out [0] = %b0 [0]
     }
 
     /// The fused linear-attention body (48 value heads, all four stages) is
-    /// two edges over the Sync Unit. The carrier holds both — each hand-off on
+    /// two edges over the Sync Unit. The l1_semaphore holds both — each semaphore on
     /// its own word, so take-consumes-own-post holds with token identity — and
-    /// the pacing model is the proof that accepts the launch.
+    /// the deadlock model is the proof that accepts the launch.
     ///
     /// Fixture: `programs/gdn_fused_full.ir`, emitted by zyx2's qwen35-tt
     /// `gdn_fused::fused_program(48)`. The full `compile` stops one step later
-    /// at the CB arena, which is a capacity refusal, not a seam one.
+    /// at the CB arena, which is a capacity refusal, not a semaphore one.
     #[test]
     fn two_over_edges_ride_two_l1_words() {
         let m = paced(include_str!("../programs/gdn_fused_full.ir"));
@@ -1980,23 +1980,23 @@ copy 32,32 %out [0] = %b0 [0]
         assert_eq!(m.l1_sem_init.len(), 2);
     }
 
-    /// Nine distinct role edges with one hand-off each: two over the seven
-    /// semaphores, two words, which the carrier holds.
+    /// Nine distinct role edges with one semaphore each: two over the seven
+    /// semaphores, two words, which the l1_semaphore holds.
     #[test]
-    fn two_over_single_handoffs_need_two_words() {
+    fn two_over_single_semaphores_need_two_words() {
         use Core::{Math, Pack, Unpack};
         let edges = [
-            (Unpack, Math, EdgeKind::Seam),
+            (Unpack, Math, EdgeKind::Semaphore),
             (Unpack, Math, EdgeKind::Wrap),
-            (Unpack, Pack, EdgeKind::Seam),
+            (Unpack, Pack, EdgeKind::Semaphore),
             (Unpack, Pack, EdgeKind::Wrap),
-            (Math, Unpack, EdgeKind::Seam),
-            (Math, Pack, EdgeKind::Seam),
-            (Pack, Unpack, EdgeKind::Seam),
+            (Math, Unpack, EdgeKind::Semaphore),
+            (Math, Pack, EdgeKind::Semaphore),
+            (Pack, Unpack, EdgeKind::Semaphore),
             (Pack, Unpack, EdgeKind::Wrap),
-            (Pack, Math, EdgeKind::Seam),
+            (Pack, Math, EdgeKind::Semaphore),
         ];
-        let (edge_list, seams): (Vec<Edge>, Vec<(Edge, usize, usize)>) = edges
+        let (edge_list, semaphores): (Vec<Edge>, Vec<(Edge, usize, usize)>) = edges
             .into_iter()
             .enumerate()
             .map(|(i, (producer, consumer, kind))| {
@@ -2009,31 +2009,31 @@ copy 32,32 %out [0] = %b0 [0]
                 (edge, (edge, 10 * i, 10 * i + 1))
             })
             .unzip();
-        let (carrier, carries) =
-            select_carrier(&edge_list, &seams, &[], 7, &|p| p, &|t| t).unwrap();
-        assert_eq!(carrier.len(), 2);
+        let (l1_semaphore, carries) =
+            select_l1_semaphore(&edge_list, &semaphores, &[], 7, &|p| p, &|t| t).unwrap();
+        assert_eq!(l1_semaphore.len(), 2);
         assert_eq!(carries.len(), 2);
     }
 
-    /// The same nine edges, but the two cheapest carry five hand-offs each:
-    /// ten words do not fit the eight the carrier holds, and the refusal names
+    /// The same nine edges, but the two cheapest carry five semaphores each:
+    /// ten words do not fit the eight the l1_semaphore holds, and the refusal names
     /// the true counts — the edges over, the words needed, the capacity.
     #[test]
     fn seventeen_words_do_not_fit_sixteen() {
         use Core::{Math, Pack, Unpack};
         let edges = [
-            (Unpack, Math, EdgeKind::Seam),
+            (Unpack, Math, EdgeKind::Semaphore),
             (Unpack, Math, EdgeKind::Wrap),
-            (Unpack, Pack, EdgeKind::Seam),
+            (Unpack, Pack, EdgeKind::Semaphore),
             (Unpack, Pack, EdgeKind::Wrap),
-            (Math, Unpack, EdgeKind::Seam),
-            (Math, Pack, EdgeKind::Seam),
-            (Pack, Unpack, EdgeKind::Seam),
+            (Math, Unpack, EdgeKind::Semaphore),
+            (Math, Pack, EdgeKind::Semaphore),
+            (Pack, Unpack, EdgeKind::Semaphore),
             (Pack, Unpack, EdgeKind::Wrap),
-            (Pack, Math, EdgeKind::Seam),
+            (Pack, Math, EdgeKind::Semaphore),
         ];
         let mut edge_list = Vec::new();
-        let mut seams = Vec::new();
+        let mut semaphores = Vec::new();
         for (i, (producer, consumer, kind)) in edges.into_iter().enumerate() {
             let edge = Edge {
                 producer,
@@ -2042,14 +2042,14 @@ copy 32,32 %out [0] = %b0 [0]
                 stream: 0,
             };
             edge_list.push(edge);
-            // Nine hand-offs on every edge, so no edge takes the old
-            // single-hand-off rule and the two cheapest still need eighteen
-            // words, past the sixteen the carrier holds.
+            // Nine semaphores on every edge, so no edge takes the old
+            // single-semaphore rule and the two cheapest still need eighteen
+            // words, past the sixteen the l1_semaphore holds.
             for k in 0..9 {
-                seams.push((edge, 100 * i + 2 * k, 100 * i + 2 * k + 1));
+                semaphores.push((edge, 100 * i + 2 * k, 100 * i + 2 * k + 1));
             }
         }
-        let err = select_carrier(&edge_list, &seams, &[], 7, &|p| p, &|t| t)
+        let err = select_l1_semaphore(&edge_list, &semaphores, &[], 7, &|p| p, &|t| t)
             .expect_err("eighteen words do not fit sixteen");
         assert_eq!(
             err,
@@ -2059,7 +2059,7 @@ copy 32,32 %out [0] = %b0 [0]
     }
 
     /// The K-split with two chunks (544 K-blocks over 160 tiles): 8
-    /// sequential expands of one carrier cb (one site each, sites 0..7)
+    /// sequential expands of one l1_semaphore cb (one site each, sites 0..7)
     /// filled by 8 pushes in a later loop. The k-th expand pairs with the
     /// k-th push in program order, so the packer increments every site's
     /// PACKED word once per trip. The shared-FIFO form starved the odd
@@ -2067,7 +2067,7 @@ copy 32,32 %out [0] = %b0 [0]
     /// KERNELS.md 286fee68); this form emits one PACKED increment per site
     /// on Pack. The site_base triple (LoadArg MCAST_SITES, Li site*96, Add)
     /// names the site, the site_addr triple (Add d,s,Zero, Li 20, Add d,d,c)
-    /// names the word. `paced` already proves the seam budget green.
+    /// names the word. `paced` already proves the semaphore budget green.
     ///
     /// Fixture: `programs/ksplit_c2.ir`, emitted by zyx2's qwen35-tt
     /// `q4_0::gemm4_fused_bf16_program(544, 160, 0, 2)` (5926 bytes).
@@ -2128,7 +2128,7 @@ copy 32,32 %out [0] = %b0 [0]
         let broken: String = full
             .lines()
             .filter(|l| {
-                if !dropped && l.trim_start().starts_with("expand %carrier") {
+                if !dropped && l.trim_start().starts_with("expand %l1_semaphore") {
                     dropped = true;
                     false
                 } else {

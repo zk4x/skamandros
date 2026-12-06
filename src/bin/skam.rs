@@ -8,7 +8,7 @@
 //! - `skam card-status` reads the persistent wedge state and prints it. It is
 //!   read-only; it never opens the device.
 //! - `skam card-clear` deletes the wedge marker, the session file and the
-//!   wrapper's runner record, printing each one's datum first. It is the
+//!   wrapper's runner record, printing each one's element first. It is the
 //!   owner-confirmed clear: run it only after a person has reset the board.
 //!   Nothing in the library, the wrapper or a test calls it.
 //!
@@ -36,7 +36,7 @@ fn main() -> ExitCode {
                  card-status  read-only: print the wedge marker, the session file and the runner record\n\
                  card-reap    remove a session left by a process that is gone, when no wedge marker stands beside it.\n\
                  \x20            Never touches the marker: that is for card-clear.\n\
-                 card-clear   owner-confirmed: delete all three, printing the datum each carried.\n\
+                 card-clear   owner-confirmed: delete all three, printing the element each carried.\n\
                  \x20            Run it only after the owner has reset the board.",
                 state.dir().display()
             );
@@ -124,7 +124,7 @@ fn clear(state: &State) -> ExitCode {
         cleared.len(),
         state.dir().display()
     );
-    println!("the datum above is what the refused runs carried: keep it in the session record");
+    println!("the element above is what the refused runs carried: keep it in the session record");
     ExitCode::SUCCESS
 }
 

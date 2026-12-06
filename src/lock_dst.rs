@@ -4,7 +4,7 @@
 //! The four `Dst` locks, placed on the virtual IR.
 //!
 //! The math thread and the packer share the `Dst` register file, and tt-metal
-//! gives them four hand-offs: `tile_regs_acquire` (math takes it back),
+//! gives them four circular-buffer operations: `tile_regs_acquire` (math takes it back),
 //! `tile_regs_commit` (math hands its section over), `tile_regs_wait` (the
 //! packer waits for that section) and `tile_regs_release` (the packer hands
 //! `Dst` back). They are [`Op::MathLock`], [`Op::MathUnlock`], [`Op::PackLock`]
@@ -13,7 +13,7 @@
 //! Placement is lazy, as in zyx's `tt_lock_dst`: the math cone opens at its
 //! first compute op, the packer replaces it at a store to a cb, and a cone
 //! that never packs emits no lock at all (a load into `Dst` that only the math
-//! thread reads needs no hand-off). A cone is the section's live range, so it
+//! thread reads needs no circular-buffer operation). A cone is the section's live range, so it
 //! spans the loop bodies that write it: `MathLock` goes before the first write
 //! -- for an accumulation, before the reduction loop -- and `MathUnlock` with
 //! the packer's wait after the last one, which is tt-metal's
@@ -61,7 +61,7 @@ fn is_pack(k: &Kernel, op: &Op) -> bool {
     }
 }
 
-/// Insert the four locks into `k`, which must already have its cb hand-offs.
+/// Insert the four locks into `k`, which must already have its cb operations.
 pub fn lock_dst(k: &mut Kernel) -> Result<(), ttStatus> {
     let mut in_compute = false;
     let mut state = State::Unlocked;
@@ -144,7 +144,7 @@ pub fn lock_dst(k: &mut Kernel) -> Result<(), ttStatus> {
                         State::Unlocked => {
                             // A cone that has done no compute is a straight
                             // unpack -> pack copy; its page is already ordered
-                            // by the cb hand-offs, so it takes no `Dst` lock.
+                            // by the cb operations, so it takes no `Dst` lock.
                             if has_math {
                                 if let Some(start) = pending.take() {
                                     edits.push((start, Op::MathLock));
@@ -186,7 +186,7 @@ pub fn lock_dst(k: &mut Kernel) -> Result<(), ttStatus> {
     // opened before the loop posts once per trip while the packer's get is the
     // only release, and the one-token `SEM_MATH_PACK` overflows (ttsim:
     // `tensix_sempost: sem=1 sem_max=1`; the card saturates and then the
-    // hand-off no longer orders anything). The take goes *inside* the body: a
+    // circular-buffer operation no longer orders anything). The take goes *inside* the body: a
     // lock before the `Loop` runs once, not once per trip.
     // Inserting from the back means a `MathLock` before `pending` and a
     // `MathUnlock` before the pack are both applied after later edits, so the

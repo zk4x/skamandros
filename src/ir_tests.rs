@@ -99,7 +99,7 @@ fn a_zero_dimension_is_not_the_way_to_write_a_tensor() {
 #[test]
 fn an_f32_accumulator_stores_to_a_bf16_page() {
     // The model's accumulators are f32 and its activations bf16.  The packer
-    // converts the 32-bit Dst datum to the bf16 page
+    // converts the 32-bit Dst element to the bf16 page
     // (`encode::pack_config`: "in 32-bit mode it reads a 32-bit one and
     // converts"), so the store is a pack, not a lane cast.
     const PROGRAM: &str = "\
@@ -131,7 +131,7 @@ copy 32,32 %o [0] = %b [0]
 ";
     let k = Kernel::parse(PROGRAM).expect("a bf8 tile copy parses");
     // The parameter's page is 1088: 1024 mantissa bytes and 64 shared-exponent
-    // bytes, not `1024 * datum_bytes`.
+    // bytes, not `1024 * element_bytes`.
     assert_eq!(
         compile::parameter_kinds(&k),
         vec![
@@ -160,7 +160,7 @@ store 32,32 %b [0] = %x
 }
 
 /// `bf8` is the canonical spelling and `bfp8` is the deprecated one: both
-/// parse to the one `DType::Bf8` variant, one mantissa byte per datum and
+/// parse to the one `DType::Bf8` variant, one mantissa byte per element and
 /// one 1088-byte page per 32x32 tile.
 #[test]
 fn bf8_is_canonical_and_bfp8_is_the_deprecated_spelling() {
@@ -241,7 +241,7 @@ copy 32,32 %o [0] = %b [0]
 
 #[test]
 fn a_bf16_constant_is_the_high_half_of_its_literal() {
-    // zyx's `bf16::from_f32`: `(x.to_bits() >> 16) as u16`. The datum is the
+    // zyx's `bf16::from_f32`: `(x.to_bits() >> 16) as u16`. The element is the
     // sixteen bits, and the text form is the f32 image they widen to, so the
     // printer and the parser round trip.
     for (literal, bits) in [
@@ -263,7 +263,7 @@ fn a_bf16_constant_is_the_high_half_of_its_literal() {
             },
             "{literal}"
         );
-        // The printed form is the datum's f32 image; parsing it truncates back
+        // The printed form is the element's f32 image; parsing it truncates back
         // to the same sixteen bits.
         let image = f32::from_bits(bits << 16);
         let decimal = if image.fract() == 0.0 {
@@ -291,7 +291,7 @@ fn a_bf16_constant_is_the_high_half_of_its_literal() {
 
 #[test]
 fn a_bf16_constant_is_not_its_f32_literal() {
-    // `0.1` is neither a bf16 nor an f32 datum: the constant keeps the high
+    // `0.1` is neither a bf16 nor an f32 element: the constant keeps the high
     // half, which is a different number.
     let text = "%c = const bf16 0.1\ngrid 1,1\n";
     let k = Kernel::parse(text).expect("it parses");
@@ -511,7 +511,7 @@ endloop
 }
 
 /// A page read and then written **with the value it was read as** is legal:
-/// the cb hand-off chain (reader copy → cb → compute → cb → packer store → cb →
+/// the cb circular-buffer operation chain (reader copy → cb → compute → cb → packer store → cb →
 /// writer copy) makes the write wait for the read (owner ruling 2026-12-01).
 #[test]
 fn a_page_read_then_written_from_that_read_is_allowed() {
@@ -528,7 +528,7 @@ store 32,32 %bo [0] = %y
 copy 32,32 %px [0] = %bo [0]
 ";
     let k = Kernel::parse(PROGRAM).expect("the update body parses");
-    compile::compile(&k).expect("a dependent in-place update is ordered by the hand-offs");
+    compile::compile(&k).expect("a dependent in-place update is ordered by the circular-buffer operations");
 }
 
 /// The same order with a value that does **not** come from the read: nothing
@@ -611,7 +611,7 @@ endloop
 
 /// A loop-carried L1 value: the pack fills a one-page cb, the body reads it at
 /// its top and rewrites it at its bottom, and the writer publishes it after the
-/// loop. This is the only carry shape the hand-off model supports
+/// loop. This is the only carry shape the circular-buffer operation model supports
 /// (`sync_cbs::check_hazards`'s spill path), and it works at a run-time page
 /// index because one page names itself.
 #[test]
@@ -639,8 +639,8 @@ copy 32,32 %px [0] = %bs [0]
 /// The page is no longer a refusal: `%bs [%k]` names the k-th page of the
 /// buffer under the one address form, so a run-time writer page is placed by
 /// its index. What still refuses this body is its role cycle (the pack fills
-/// the page the body then rewrites, with no headroom), which the pacing model
-/// reports as `TT_ERROR_PACING_DEADLOCK` — the same known B1 carry shape.
+/// the page the body then rewrites, with no headroom), which the deadlock model
+/// reports as `TT_ERROR_CB_DEADLOCK` — the same known B1 carry shape.
 #[test]
 fn a_carry_of_more_than_one_page_at_a_run_time_index_is_refused() {
     const PROGRAM: &str = "\
@@ -665,7 +665,7 @@ endloop
     let k = Kernel::parse(PROGRAM).expect("the two-page carry parses");
     assert_eq!(
         compile::compile(&k).err(),
-        Some(ttStatus::TT_ERROR_PACING_DEADLOCK),
+        Some(ttStatus::TT_ERROR_CB_DEADLOCK),
         "the page is allowed; the carry's role cycle is the refusal"
     );
 }
@@ -958,11 +958,11 @@ grid 1,1
     );
 }
 
-/// A vector buffer's unit is 32 datums, but a `1,1` access selects one datum:
+/// A vector buffer's unit is 32 elements, but a `1,1` access selects one element:
 /// that is how a mover reads an index out of a row it copied. A `1,32` access
 /// still reads the whole vector.
 #[test]
-fn a_symbolic_offset_into_a_row_buffer_reads_one_datum() {
+fn a_symbolic_offset_into_a_row_buffer_reads_one_element() {
     const ROW: &str = "\
 grid 1,1
 %ids = param i32 1024
@@ -984,7 +984,7 @@ load 1,32 %y = %ib [0]
     assert_eq!(
         k.info(value("x")).shape,
         RegShape::Scalar,
-        "a `1,1` access is one datum"
+        "a `1,1` access is one element"
     );
     assert_eq!(
         k.info(value("y")).shape,
@@ -995,7 +995,7 @@ load 1,32 %y = %ib [0]
 
 /// One offset, one meaning: it counts units of the access shape, so the same
 /// index names a page for a `32,32` tile, a row for a `1,32`, a column for a
-/// `32,1` and a datum for a `1,1`. Nothing else tells a narrow access which part
+/// `32,1` and an element for a `1,1`. Nothing else tells a narrow access which part
 /// of the page it means.
 #[test]
 fn the_offset_counts_units_of_the_access_shape() {
@@ -1110,7 +1110,7 @@ copy 1,1 %b [0] = %p [0]
 "
         ),
         S::TT_ERROR_COPY_UNIT,
-        "one datum is not a NoC request"
+        "one element is not a NoC request"
     );
     assert_eq!(
         refused(
@@ -1124,7 +1124,7 @@ copy 16,16 %b [0] = %p [0]
         S::TT_ERROR_ACCESS_SHAPE,
         "`16,16` is not one of the four units"
     );
-    // One base per datum of a vector index, one request per lane: the lanes
+    // One base per element of a vector index, one request per lane: the lanes
     // fill the page exactly, so 32 rows of a tile-sized buffer gather in 32
     // requests.
     const GATHER: &str = "\
@@ -1259,7 +1259,7 @@ endloop
         S::TT_ERROR_ACCESS_SHAPE,
         "24..39 crosses the page that ends at row 32"
     );
-    // The run is one `copy`, so it stays one write into one page: the hand-off
+    // The run is one `copy`, so it stays one write into one page: the circular-buffer operation
     // is one reserve and one push, exactly as a tile copy has.
     let text = "\
 grid 1,1
@@ -1274,7 +1274,7 @@ copy 32,32 %o [0] = %b [0]
     let k = crate::unfold::unfold(&k).expect("no unfolded op");
     let k = crate::fuse_matmul_transpose::fuse_matmul_transpose(&k).expect("no transpose");
     let mut k = crate::mover::add_movers(&k).expect("the run stages");
-    k.sync_cbs().expect("the run's hand-off");
+    k.sync_cbs().expect("the run's circular-buffer operation");
     let (mut reserves, mut pushes) = (0, 0);
     for (_, op) in k.ops() {
         match *op {
@@ -1291,9 +1291,9 @@ copy 32,32 %o [0] = %b [0]
 }
 
 /// A narrow `load`/`store` names the page that holds its unit: a `1,32` page is
-/// the value, so the run is sixteen datums to a `Dst` row. A tile-holding page
+/// the value, so the run is sixteen elements to a `Dst` row. A tile-holding page
 /// read as a narrow value is loud `TT_TODO_ACCESS_SHAPE` when the value lands in
-/// `Dst` — the run would name another tile row's datums — but an `Src` reader
+/// `Dst` — the run would name another tile row's elements — but an `Src` reader
 /// takes it as it is, because the FPU's broadcast reads row 0 of each face and
 /// that is what a tile page holds. A column is refused everywhere it would need
 /// a lane layout. The one narrow load that runs without a datapath is the
@@ -1310,7 +1310,7 @@ fn a_narrow_access_names_a_page_of_its_own_unit() {
         assert_eq!(err, want, "{what}");
     };
     // A tile-holding page cannot be read into `Dst` as a row or a column: the
-    // value is not the page, so the run would name another tile row's datums.
+    // value is not the page, so the run would name another tile row's elements.
     for shape in ["1,32", "32,1"] {
         let text = format!(
             "\
@@ -1366,7 +1366,7 @@ copy 1,32 %o [0] = %vo [0]
     .expect("a 1,32 row through a 1,32 page compiles");
     // The page follows the consumer (`mover::page_of`), and neither layout
     // serves the other reader. A declared row page cannot feed the broadcast:
-    // its second sixteen datums sit at the next face row of one face, while the
+    // its second sixteen elements sit at the next face row of one face, while the
     // broadcast reads them at the next face -- past a 128-byte page.
     case(
         "a declared row page feeding the broadcast",
@@ -2379,7 +2379,7 @@ endloop
     );
 }
 
-/// The cb hand-offs, the section ends and the `Dst` locks are the compiler's.
+/// The cb operations, the section ends and the `Dst` locks are the compiler's.
 /// `sync_cbs`, `add_movers` and `lock_dst` place them after the program is split
 /// into its roles, so a word for one is not part of the language at all: it does
 /// not parse. The printer still names them, because a dump of the machine
@@ -2628,8 +2628,8 @@ fn an_accumulator_is_a_tile_or_a_block_of_tiles() {
 }
 
 /// The console programme that wedges the card (`tests/e2e.rs`'s
-/// `a_narrow_multiply_keeps_every_datum`): a tile times a row, one page each.
-/// This prints each core's pages per cb, so an unbalanced hand-off is visible
+/// `a_narrow_multiply_keeps_every_element`): a tile times a row, one page each.
+/// This prints each core's pages per cb, so an unbalanced circular-buffer operation is visible
 /// without a launch.
 #[test]
 fn probe_a_narrow_multiply_page_traffic() {
@@ -2867,10 +2867,10 @@ endloop
 /// refusal: the request starts at the buffer's base and adds `index *
 /// page_bytes`, so `%bo [%k]` drains the page it names, not whatever the fifo
 /// front holds. This body still has a role cycle (the pack writes pages the
-/// same loop reads), which the pacing model refuses as
-/// `TT_ERROR_PACING_DEADLOCK`; that is the remaining boundary, not the page.
+/// same loop reads), which the deadlock model refuses as
+/// `TT_ERROR_CB_DEADLOCK`; that is the remaining boundary, not the page.
 #[test]
-fn a_dynamic_writer_cb_page_reaches_the_pacing_model() {
+fn a_dynamic_writer_cb_page_reaches_the_deadlock_model() {
     const PROGRAM: &str = "\
 grid 1,1
 %in = param f32 2048
@@ -2894,7 +2894,7 @@ endloop
     let k = Kernel::parse(PROGRAM).expect("the program parses");
     assert_eq!(
         compile::compile(&k).expect_err("the body's role cycle"),
-        ttStatus::TT_ERROR_PACING_DEADLOCK
+        ttStatus::TT_ERROR_CB_DEADLOCK
     );
 }
 

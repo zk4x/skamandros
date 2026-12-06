@@ -475,21 +475,21 @@ pub mod cb {
     }
 
     /// Bump this tile's progress counter (`crate::device::PROGRESS`) once, at a
-    /// completed page hand-off.
+    /// completed page circular-buffer operation.
     ///
     /// The host's launch wait samples the sum of these words across the grid and
     /// declares a stall when it stops moving (`Device::await_word`). The bump is
-    /// here, on the hand-off, and not in a wait loop: a counter that moved while
+    /// here, on the circular-buffer operation, and not in a wait loop: a counter that moved while
     /// a role was blocked would be no evidence of progress at all.
     ///
-    /// Cost, per hand-off: six instructions and one `fence`. `lui`/`addi` build
+    /// Cost, per circular-buffer operation: six instructions and one `fence`. `lui`/`addi` build
     /// the word's address, `lw`/`addi`/`sw` increment it, and the `fence`
     /// (`0x0ff0_000f`, the same word `reserve_back` polls with) invalidates the
     /// L0 data cache so the load reads L1 rather than the core's own stale copy
     /// — without it, a core whose line never invalidates would rewrite the same
-    /// value forever and look stalled while it worked. A hand-off moves at least
+    /// value forever and look stalled while it worked. A circular-buffer operation moves at least
     /// one page (>= 1 KiB) over DRAM or the NoC, hundreds of cycles at the least,
-    /// so this is well under one percent of a hand-off; it is an estimate, not a
+    /// so this is well under one percent of a circular-buffer operation; it is an estimate, not a
     /// measurement, until the card runs it.
     fn bump_progress(a: &mut Asm, t: u8, u: u8) {
         a.word(0x0ff0_000f);

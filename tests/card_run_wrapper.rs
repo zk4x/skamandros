@@ -57,7 +57,7 @@ fn logs(dir: &Path) -> Vec<PathBuf> {
 }
 
 /// A failing run keeps its whole output, and `card.results` carries the path and
-/// the failure extract (left/right and the panic's file:line), so the datum is
+/// the failure extract (left/right and the panic's file:line), so the element is
 /// in the invocation that failed.
 #[test]
 fn a_failing_run_keeps_its_log_and_the_extract_in_the_summary() {
@@ -146,7 +146,7 @@ fn a_killed_run_writes_the_marker_and_the_log_tail() {
     );
     assert!(
         results.contains("the kernel was here"),
-        "the tail carries the printed datum: {results}"
+        "the tail carries the printed element: {results}"
     );
     let _ = std::fs::remove_dir_all(&dir);
 }

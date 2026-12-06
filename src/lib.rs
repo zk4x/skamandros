@@ -31,7 +31,7 @@ mod mir;
 mod module;
 mod mover;
 mod optimize;
-mod pacing;
+mod deadlock;
 mod program_cache;
 mod quasar_mover;
 mod queue;

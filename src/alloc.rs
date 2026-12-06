@@ -11,7 +11,7 @@
 //! `Dst` or lane register, by liveness over the lowering's order (a section's
 //! write before its reads, not the role-grouped order `fuse` makes later), and
 //! places the circular buffers in L1. `reg_sync` runs after this pass so the
-//! hand-offs are derived from the physical `Dst` slots, which is what paces
+//! circular-buffer operations are derived from the physical `Dst` slots, which is what paces
 //! every reuse the liveness allowed.
 //!
 //! Nothing here runs in the virtual IR: the SSA program has no allocation at
@@ -65,7 +65,7 @@ const VIRTUAL: u16 = 16;
 /// silently unfused cone.
 ///
 /// It runs before [`crate::optimize::reg_sync`]: removing an interior `Dst`
-/// removes the hand-off it would have needed, and the seams are derived from
+/// removes the circular-buffer operation it would have needed, and the semaphores are derived from
 /// the fused stream.
 pub fn fuse_bodies(m: &mut MachineKernel) -> Result<(), ttStatus> {
     let entries = m.ops.clone();
@@ -91,7 +91,7 @@ pub fn fuse_bodies(m: &mut MachineKernel) -> Result<(), ttStatus> {
     let mut at = 0usize;
     while at < entries.len() {
         // A section is a maximal run of row-body ops on the math core; every
-        // hand-off, `Loop`, FPU op and mover op ends it.
+        // circular-buffer operation, `Loop`, FPU op and mover op ends it.
         let start = at;
         while at < entries.len() && entries[at].0 == Core::Math && is_row_op(&entries[at].1) {
             at += 1;
@@ -742,7 +742,7 @@ fn dst_touches(op: &MirOp) -> Vec<(Dst, bool)> {
 
 /// The loop bodies of the machine order, one span per IR loop: the n-th loop a
 /// role opens is the n-th loop every other role opens, the same pairing
-/// `optimize::reg_sync` uses for its seams.
+/// `optimize::reg_sync` uses for its semaphores.
 fn loop_spans(m: &MachineKernel) -> Result<Vec<(usize, usize)>, ttStatus> {
     let slot = |role: Core| match role {
         Core::Unpack => Some(0),
@@ -790,8 +790,8 @@ fn loop_spans(m: &MachineKernel) -> Result<Vec<(usize, usize)>, ttStatus> {
 /// last touch: between two sections the register is dead and another section
 /// may use it. Each such definition is a segment, and the linear scan hands a
 /// physical register to the next segment whose predecessor it has outlived.
-/// `reg_sync` then derives the hand-offs from the physical registers, so every
-/// reuse the segments allowed is paced by a seam.
+/// `reg_sync` then derives the circular-buffer operations from the physical registers, so every
+/// reuse the segments allowed is paced by a semaphore.
 ///
 /// The slab is rebuilt so that its ids *are* the physical registers; `alloc` is
 /// the only step that makes a `Dst` id mean a hardware register.
@@ -839,7 +839,7 @@ fn alloc_dsts_inner(m: &mut MachineKernel, extend_packer_drained: bool) -> Resul
     // still draining it -- C9: `page 3` of the fused `gdn_fused` `c` loop
     // returned `page 0`'s value because `r = 3`'s `y` unpack (`Setdst`) took
     // the slot `r = 0`'s `yn` still occupied. Keep such a slot alive to the end
-    // of its body so that later unpack never takes it; the section hand-offs
+    // of its body so that later unpack never takes it; the section semaphores
     // then pace the cross-body reuse. Only a slot a later unpack would take
     // needs this, so the `Dst` budget of a body that never does is untouched.
     for (start, end) in &spans {
@@ -964,7 +964,7 @@ fn alloc_dsts_inner(m: &mut MachineKernel, extend_packer_drained: bool) -> Resul
     // Each physical register's end of life, by physical id, and the shape of
     // its last occupant. A `32,1` reduce accumulator reusing a `32,32` tile's
     // slot merges two unrelated live ranges into one giant `Dst` section, which
-    // hides hand-offs from `reg_sync`; prefer a same-shape free slot so the
+    // hides circular-buffer operations from `reg_sync`; prefer a same-shape free slot so the
     // accumulator keeps to itself when the budget allows.
     let mut ends: Vec<Option<usize>> = vec![None; slots];
     let mut slot_shape: Vec<Option<[u32; 2]>> = vec![None; slots];
@@ -975,10 +975,10 @@ fn alloc_dsts_inner(m: &mut MachineKernel, extend_packer_drained: bool) -> Resul
         // A version the write half of the loop rule folded into an earlier
         // one is that register, not a slot of its own: the earlier version's
         // extended range already covers the loop.
-        let carrier = outermost(segment);
-        if carrier != segment {
+        let l1_semaphore = outermost(segment);
+        if l1_semaphore != segment {
             let slot = slot_of
-                .get(&carrier)
+                .get(&l1_semaphore)
                 .copied()
                 .ok_or_else(|| crate::status::internal_bug("alloc: a carried `Dst` has no slot"))?;
             slot_of.insert(segment, slot);
@@ -986,7 +986,7 @@ fn alloc_dsts_inner(m: &mut MachineKernel, extend_packer_drained: bool) -> Resul
         }
         // Prefer a free slot whose previous occupant had the same role as this
         // segment's writer: reusing a slot across roles is a Sync-Unit
-        // hand-off, and when another slot is free there is no reason to spend
+        // circular-buffer operation, and when another slot is free there is no reason to spend
         // a semaphore on one. A never-used slot is a free same-role choice.
         let first_role = role_at(first);
         let this_shape = shape_of(id);
@@ -1056,7 +1056,7 @@ fn alloc_dsts_inner(m: &mut MachineKernel, extend_packer_drained: bool) -> Resul
     // even when two of them were handed the same slots. Split each virtual
     // section by the live ranges of its segments and map every lifetime to the
     // physical slots it occupies; two lifetimes with the same slots are one
-    // section because the hand-off is the same physical registers.
+    // section because the circular-buffer operation is the same physical registers.
     let virtual_sections = std::mem::take(&mut m.sections);
     let mut physical: Vec<Vec<Dst>> = Vec::new();
     for group in &virtual_sections {
@@ -1336,11 +1336,11 @@ pub fn plan_cbs(m: &mut MachineKernel, data_base: u32) -> Result<(), ttStatus> {
         m.coords = at;
         arena_end = end;
     }
-    // The L1-semaphore carrier's words follow every placed region, so a kernel
+    // The L1-semaphore l1_semaphore's words follow every placed region, so a kernel
     // that never uses one ends exactly where it did before (its program text is
     // unchanged), and the block can never move a cb, the interface table, a
     // multicast site or the coordinate table. The count is `reg_sync`'s: the
-    // arena reserves the whole carrier here because the edges are not known
+    // arena reserves the whole l1_semaphore here because the edges are not known
     // until after this plan.
     let l1_sems = arena_end.div_ceil(ALIGN) * ALIGN;
     let l1_bytes = u32::from(crate::lower::L1_SEMS) * 4;
@@ -1353,14 +1353,14 @@ pub fn plan_cbs(m: &mut MachineKernel, data_base: u32) -> Result<(), ttStatus> {
         return Err(ttStatus::TT_ERROR_L1_ARENA);
     }
     m.l1_sem_base = l1_sems;
-    // The carrier is the last region this planner places, which is what
+    // The l1_semaphore is the last region this planner places, which is what
     // [`plan_end`] reads and what the host-DMA staging base is derived from. A
     // region added after it would move the module's last byte without moving
     // `plan_end`, and the staging would land on it; this is the cross-check.
     debug_assert_eq!(
         plan_end(m),
         l1_end,
-        "the L1-semaphore carrier is the last region `plan_cbs` places"
+        "the L1-semaphore l1_semaphore is the last region `plan_cbs` places"
     );
     for (k, (_, info)) in infos.iter_mut().enumerate() {
         let stride = u32::try_from(k)
@@ -1379,11 +1379,11 @@ pub fn plan_cbs(m: &mut MachineKernel, data_base: u32) -> Result<(), ttStatus> {
 }
 
 /// The first byte past every region [`plan_cbs`] places on a module: the
-/// L1-semaphore carrier's end, which is the module's last planned byte.
+/// L1-semaphore l1_semaphore's end, which is the module's last planned byte.
 ///
 /// The cbs, the live interface table and its pristine copy, the multicast
-/// sites, the coordinate table and the carrier are placed in that order and
-/// nothing is placed after the carrier, so its end is the boundary between the
+/// sites, the coordinate table and the l1_semaphore are placed in that order and
+/// nothing is placed after the l1_semaphore, so its end is the boundary between the
 /// module's own bytes and the tile's free L1. L1 above it belongs to no module
 /// and is where a host-DMA transfer stages ([`staging_base`]).
 pub fn plan_end(m: &MachineKernel) -> u32 {
@@ -1396,7 +1396,7 @@ pub fn plan_end(m: &MachineKernel) -> u32 {
 /// The rounding is load-bearing, not cosmetic: a `HOST_READ`/`HOST_WRITE` entry
 /// pairs the pinned host page (page-aligned) with this L1 address and the mover
 /// requires both sides congruent mod 64 (`crate::host_dma::mover_transfer`), so
-/// a raw carrier end (`l1_sem_base + 8 * 4`, a multiple of 4) would be refused
+/// a raw l1_semaphore end (`l1_sem_base + 8 * 4`, a multiple of 4) would be refused
 /// by the mover instead of staged.
 pub fn staging_base(planned_end: u32) -> u64 {
     u64::from(planned_end).div_ceil(u64::from(ALIGN)) * u64::from(ALIGN)
@@ -1506,7 +1506,7 @@ copy 32,32 %out [0] = %bo [0]
         k.verify().expect("the moved program verifies");
         let mut m = k.lower().expect("the lowering");
         fuse_bodies(&mut m).expect("the fusion");
-        crate::optimize::reg_sync(&mut m).expect("the seams");
+        crate::optimize::reg_sync(&mut m).expect("the semaphores");
         crate::optimize::fuse(&mut m);
         m.alloc().expect("the registers fit");
         m

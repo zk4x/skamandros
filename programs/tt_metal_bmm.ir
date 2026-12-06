@@ -23,7 +23,7 @@
 #   needs; our `load` names a block, and a block is its tiles row-major.
 # - `%interm` (tt-metal's `intermed0`) and `%bc` (`out_dfb`) are handed off one
 #   subblock at a time, `block out_subblock_num_tiles` pages, and a store or
-#   reload names page 0 of that hand-off -- `pack_tile(i, dfb)`/`copy_tile(i, i)`
+#   reload names page 0 of that circular-buffer operation -- `pack_tile(i, dfb)`/`copy_tile(i, i)`
 #   with `i` inside `reserve_back(out_subblock_num_tiles)`.
 #
 # Two ends are peeled because this IR has no runtime `if`, and tt-metal's kernel
@@ -31,7 +31,7 @@
 # `last_out` for block `num_blocks - 1`.  The peeled first block computes into
 # `interm` without a reload; the peeled last block reloads and packs to the
 # output ring.  The loop between them covers `1 .. num_blocks-2`, and the reader
-# mirrors that structure so a ring's hand-off is one block per body.
+# mirrors that structure so a ring's circular-buffer operation is one block per body.
 #
 # Every tile of the band is walked by the codes as tt-metal walks it: the
 # subblock nest (`in0_subblock`/`in1_subblock`) is the `%si`/`%sj` loop pair,

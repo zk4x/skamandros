@@ -316,7 +316,7 @@ fn text_params(text: &str) -> Vec<TextParam> {
     out
 }
 
-/// The bytes a declared parameter occupies: a `bf8` param counts datums but
+/// The bytes a declared parameter occupies: a `bf8` param counts elements but
 /// stores a 1088-byte tile page per 1024.
 fn expect_bytes(p: TextParam) -> usize {
     if p.dt == Dt::Bf8 {

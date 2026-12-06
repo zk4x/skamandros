@@ -397,7 +397,7 @@ fn the_card_downloads_only_after_the_last_launch() {
 
 /// The wedge reproducer from NOTES §114, on this harness: three launches on the
 /// **on-card dispatcher** with a 192-page download after each, which is the
-/// case that wedged twice on the Bf8 `192x160` body. Green here is the datum
+/// case that wedged twice on the Bf8 `192x160` body. Green here is the element
 /// that the repair flips the failure, not merely that the control stays green.
 ///
 /// Card only: `#[ignore]`d because the simulator serves no host DMA.

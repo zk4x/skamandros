@@ -38,10 +38,10 @@ pub fn compile_uncached(k: &Kernel) -> Result<Module, ttStatus> {
     // to a program that already compiles. Removing a store/load pair also
     // removes uses `alloc` had used to bound a `Dst` section, and a program
     // tuned to fit exactly can then exhaust the slots — or, worse, lose a
-    // hand-off it relied on. So: compile the program as written first, and only
+    // circular-buffer operation it relied on. So: compile the program as written first, and only
     // when the schedule itself refuses does the elided form get built.
     match compile_pruned(k, false) {
-        Err(ttStatus::TT_ERROR_PACING_DEADLOCK) => compile_pruned(k, true),
+        Err(ttStatus::TT_ERROR_CB_DEADLOCK) => compile_pruned(k, true),
         other => other,
     }
 }
@@ -52,7 +52,7 @@ fn compile_pruned(k: &Kernel, elide: bool) -> Result<Module, ttStatus> {
     // round-trip through L1 (`smem[t] = v; t = smem[t]`); alias the load to the
     // stored register and drop both, *before* `unfold` interleaves the access's
     // index arithmetic and before the movers turn the pair into a
-    // packer/unpacker hand-off (NOTES (26), `src/elide.rs`).
+    // packer/unpacker semaphore (NOTES (26), `src/elide.rs`).
     let mut pruned = k.clone();
     if elide {
         crate::elide::round_trips(&mut pruned)?;
@@ -79,7 +79,7 @@ fn compile_pruned(k: &Kernel, elide: bool) -> Result<Module, ttStatus> {
     // device-visible boundary between them (see `check_param_write_read`).
     check_param_write_read(k)?;
     let mut k = crate::mover::add_movers(k)?;
-    // Cross-chunk residency before the hand-offs are placed: a page one trip
+    // Cross-chunk residency before the circular-buffer operations are placed: a page one trip
     // publishes and several chunk consumers read is dealt a private resident
     // copy per consumer, so every buffer is published and consumed once per
     // generation and the counters stay exact.
@@ -109,7 +109,7 @@ fn compile_pruned(k: &Kernel, elide: bool) -> Result<Module, ttStatus> {
         let mut machine = k.lower_at(data_base)?;
         passes(&mut machine)?;
         // The schedule check: the five role programs must be able to finish
-        // together on the cbs, sems and carrier words this plan hands them.
+        // together on the cbs, sems and l1_semaphore words this plan hands them.
         // A pipeline that can only deadlock is refused here, before a launch,
         // not diagnosed on a wedged card (`src/deadlock.rs`).
         let mut module = machine.render(data_base)?;
@@ -198,32 +198,32 @@ fn compile_pruned(k: &Kernel, elide: bool) -> Result<Module, ttStatus> {
 }
 
 /// The machine passes, in the one order that is correct: fuse the row bodies,
-/// allocate on the lowering's order, derive the hand-offs from the physical
-/// slots, add the `Dst` locks, check the pacing, fuse the cross-core order, and
+/// allocate on the lowering's order, derive the circular-buffer operations from the physical
+/// slots, add the `Dst` locks, check the deadlock, fuse the cross-core order, and
 /// check the result.
 pub(crate) fn passes(machine: &mut MachineKernel) -> Result<(), ttStatus> {
-    // The row bodies are fused before the hand-offs are derived: a value that
-    // stays in a lane register has no `Dst` for a seam to carry.
+    // The row bodies are fused before the circular-buffer operations are derived: a value that
+    // stays in a lane register has no `Dst` for a semaphore to carry.
     crate::alloc::fuse_bodies(machine)?;
     // Invariant configuration writes move out of the loops before `alloc`
-    // reads the loop positions for `Dst` liveness and before `pacing` walks
+    // reads the loop positions for `Dst` liveness and before `deadlock` walks
     // the same loops. Nothing this pass touches names a `Dst` or a lane.
     machine.licm()?;
     // Allocation runs on the lowering's own order, where a section's read
     // follows its write, so a `Dst` slot is reused across sections. `reg_sync`
-    // then derives the hand-offs from the physical slots, so every reuse the
+    // then derives the circular-buffer operations from the physical slots, so every reuse the
     // ranges allowed is one the roles pace.
     machine.alloc()?;
-    // The hand-offs are derived from the accesses, before fusion replaces the
+    // The circular-buffer operations are derived from the accesses, before fusion replaces the
     // cross-core order with the per-core streams.
     crate::optimize::reg_sync(machine)?;
-    // The IR locks carry tt-metal's `Dst` section hand-off (a whole section at
-    // a time, which the per-slot seams cannot express across a loop). The
-    // seams above still order the unpacker's pages and pace `Src`/`Dst` reuse.
+    // The IR locks carry tt-metal's `Dst` section circular-buffer operation (a whole section at
+    // a time, which the per-slot semaphores cannot express across a loop). The
+    // semaphores above still order the unpacker's pages and pace `Src`/`Dst` reuse.
     machine.sems.extend(crate::lower::LOCK_SEMS);
     // Row-body fusion is part of the program the launch runs: it merges the
     // streams' row bodies and can change the order of the ops the roles wait
-    // on. The pacing model must therefore walk the *fused* machine — checking
+    // on. The deadlock model must therefore walk the *fused* machine — checking
     // before `fuse` accepted the `gdn_fused` body whose fused streams deadlock
     // (the card wedged at `CbReserve cb2`, NOTES (26)).
     crate::optimize::fuse(machine);
@@ -234,7 +234,7 @@ pub(crate) fn passes(machine: &mut MachineKernel) -> Result<(), ttStatus> {
     // First give a loop-carried cb the pages its schedule needs (the plan sizes
     // it from the body, and a body that publishes inside a loop carries a page
     // per trip); then refuse a launch that still cannot finish.
-    crate::pacing::check(machine)?;
+    crate::deadlock::check(machine)?;
     machine.verify()
 }
 
@@ -317,7 +317,7 @@ pub fn render(m: &MachineKernel, program_end: u32) -> Result<Module, ttStatus> {
     );
     // The staging base may not reach into the module's planned bytes: refused
     // by name rather than run, so a future fixed address or a plan that places
-    // a region after the carrier fails here instead of on a tile.
+    // a region after the l1_semaphore fails here instead of on a tile.
     let aligned_end = u64::from(planned_end).div_ceil(u64::from(crate::alloc::ALIGN))
         * u64::from(crate::alloc::ALIGN);
     if staging_at < aligned_end {
@@ -712,7 +712,7 @@ fn mentions(k: &Kernel, value: OpId, loop_op: OpId) -> bool {
 /// - **read only** — an input;
 /// - **written only** — an output;
 /// - **read, then written** — an in-place update, **and only when the value
-///   written depends on the value read**. The cb hand-off chain (reader copy →
+///   written depends on the value read**. The cb circular-buffer operation chain (reader copy →
 ///   cb → compute → cb → packer store → cb → writer copy) is the only ordering
 ///   between the two movers there is: it makes the write wait for the read, so
 ///   no read afterwards and no reordering can see a half-updated page. A write
@@ -720,7 +720,7 @@ fn mentions(k: &Kernel, value: OpId, loop_op: OpId) -> bool {
 ///   writer mover can overtake the reader mover.
 /// - **never written, then read** — a write followed by a read of the same page
 ///   is unordered *in every case*: the two movers are separate RISCs with
-///   separate queues, no fence op exists and no cb hand-off carries DRAM write
+///   separate queues, no fence op exists and no cb circular-buffer operation carries DRAM write
 ///   visibility from the writer to the reader. That is the shape that wedged
 ///   the card at tile (1, 2) `0x4152c` (the conv-tap body) and again at
 ///   `0x4070c` (`gdn_chunk::scan_all_tiles`'s state carry, `zyx2` NOTES A2).
@@ -1011,7 +1011,7 @@ fn check_param_write_read(k: &Kernel) -> Result<(), ttStatus> {
                 }
                 let status = ttStatus::TT_ERROR_PARAM_WRITE_READ;
                 eprintln!(
-                    "libskamandros: {status}: parameter {} ({}, {:?}) is written at op {w:?} and read back at op {r:?} in the same launch on the same page{}; no fence or hand-off separates the writer mover's write from the reader mover's read. Split the write and the read into two launches.",
+                    "libskamandros: {status}: parameter {} ({}, {:?}) is written at op {w:?} and read back at op {r:?} in the same launch on the same page{}; no fence or circular-buffer operation separates the writer mover's write from the reader mover's read. Split the write and the read into two launches.",
                     ordinal(w.param),
                     name(w.param),
                     w.param,
@@ -1027,7 +1027,7 @@ fn check_param_write_read(k: &Kernel) -> Result<(), ttStatus> {
                 return Err(status);
             }
             // Read then write: legal only when the write's value comes from
-            // that read, i.e. the cb hand-off chain orders them.
+            // that read, i.e. the cb circular-buffer operation chain orders them.
             if w.at > r.at {
                 let sourced = w.deps.iter().any(|&(param, page, read_at)| {
                     param == r.param && (same_page(k, page, r.page) || read_at >= r.at)
@@ -1041,7 +1041,7 @@ fn check_param_write_read(k: &Kernel) -> Result<(), ttStatus> {
                 if !sourced {
                     let status = ttStatus::TT_ERROR_PARAM_WRITE_READ;
                     eprintln!(
-                        "libskamandros: {status}: parameter {} ({}, {:?}) is read at op {r:?} and written later at op {w:?} on the same page, but the value written does not come from that read; with no cb hand-off between the reader mover's load and the writer mover's store, nothing orders them, so the read may see the written page. Either write a value computed from the read, or use a different page.",
+                        "libskamandros: {status}: parameter {} ({}, {:?}) is read at op {r:?} and written later at op {w:?} on the same page, but the value written does not come from that read; with no cb circular-buffer operation between the reader mover's load and the writer mover's store, nothing orders them, so the read may see the written page. Either write a value computed from the read, or use a different page.",
                         ordinal(w.param),
                         name(w.param),
                         w.param,

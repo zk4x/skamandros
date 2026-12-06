@@ -4,7 +4,7 @@
 //! Minimal `neg`-over-a-row-page probes: input `x[i] = 1000 + i` must come back
 //! whole, no alternation, second half from the row page.
 //!
-//! A parameter is a tiled plane: a `1,32` row is sixteen datums in each of the
+//! A parameter is a tiled plane: a `1,32` row is sixteen elements in each of the
 //! page's first two faces (tile offsets `0..16` and `256..272`, i.e. bytes
 //! `+0` and `+1024`). The upload and the download below honor that; a linear
 //! 128-byte image only fills the first face row and the second half reads
@@ -210,7 +210,7 @@ fn run_text(text: &str, host: &[f32]) -> Vec<f32> {
     got
 }
 
-/// The row's 32 datums in lane order: face 0 row first, then face 1 row.
+/// The row's 32 elements in lane order: face 0 row first, then face 1 row.
 fn row_lanes(tile: &[f32]) -> Vec<f32> {
     HALF0.chain(HALF1).map(|o| tile[o]).collect()
 }

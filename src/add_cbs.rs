@@ -9,7 +9,7 @@
 //! computed lives in `Dst` and has no page, so without this pass the lowering
 //! invents one: it packs the value into a CB of its own and places the wait and
 //! the pop by hand, after [`crate::sync_cbs`] has already run. That is a
-//! hand-off no pass can see, and it is what let a page be pushed once and popped
+//! circular-buffer operation no pass can see, and it is what let a page be pushed once and popped
 //! twice.
 //!
 //! This pass mints that CB in the kernel, one page per *consumer* — a value read
@@ -25,7 +25,7 @@
 //! and the wait/pop around the load, from those accesses, on this kernel, and
 //! [`crate::lock_dst`] places the `Dst` locks around the store. That is the
 //! point of the pass — after it, every CB a launch reads or writes is an
-//! `Op::Cb` in the program, so every hand-off is placed by those two passes and
+//! `Op::Cb` in the program, so every circular-buffer operation is placed by those two passes and
 //! checked by `sync_cbs`' balance proof before the lowering runs.
 
 use crate::ir::{Kernel, Op, OpId};
@@ -50,7 +50,7 @@ pub fn add_cbs(k: &mut Kernel) -> Result<(), ttStatus> {
         return Ok(());
     }
     // The declarations go at the head of the program, not beside their uses: a
-    // page read inside a loop can have its hand-off hoisted above that loop by
+    // page read inside a loop can have its circular-buffer operation hoisted above that loop by
     // `sync_cbs`, and a value defined inside a loop is not visible outside it.
     let zero = k.insert_before(
         k.head,
@@ -77,7 +77,7 @@ pub fn add_cbs(k: &mut Kernel) -> Result<(), ttStatus> {
         k.names.insert(cb, format!("cb{n}"));
         // A scalar operand is a page filled with it; anything computed is
         // packed into the page. Both writes are the compiler's, so both go
-        // through the same hand-off path.
+        // through the same circular-buffer operation path.
         let info = k.info(value);
         if info.kind == crate::ir::ValueKind::Const && info.shape == crate::ir::RegShape::Scalar {
             k.insert_before(consumer, Op::FillCb { cb, value });

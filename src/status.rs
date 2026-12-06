@@ -78,13 +78,13 @@ pub enum ttStatus {
     /// A bf16 constant is not exact; bf16 is written as f32 and cast.
     ///
     /// **Reserved, no longer produced (2026-11-14):** `Op::Const { Bf16 }` is
-    /// legal now. The literal is truncated into the sixteen bits the datum is
+    /// legal now. The literal is truncated into the sixteen bits the element is
     /// (zyx's `bf16::from_f32`, `(x.to_bits() >> 16) as u16`), the way the
     /// SFPU's own `BF16` store truncates, and a `const f32` followed by
     /// `cast ... to bf16` reaches the same immediate. The code stays because
     /// ABI v1's error table publishes it.
     TT_ERROR_CONST_BF16 = 27,
-    /// A bool constant is not a datum; a bool is produced by a comparison.
+    /// A bool constant is not an element; a bool is produced by a comparison.
     TT_ERROR_CONST_BOOL = 28,
     /// A parameter dimension is not an i32 scalar.
     TT_ERROR_DIMENSION_NOT_INDEX = 29,
@@ -320,7 +320,7 @@ pub enum ttStatus {
     TT_ERROR_EMPTY_MODULE = 141,
     /// An unpack's X range is empty.
     TT_ERROR_UNPACK_ZERO_RANGE = 142,
-    /// An unpack of zero datums.
+    /// An unpack of zero elements.
     TT_ERROR_UNPACK_ZERO_DATUMS = 143,
     /// A pack of zero rows.
     TT_ERROR_PACK_ZERO_ROWS = 144,
@@ -347,7 +347,7 @@ pub enum ttStatus {
     /// or more columns than the part has).
     TT_ERROR_TELEMETRY = 152,
     /// A bf16 value has to cross the `Dst` boundary into or out of a 32-bit
-    /// datum. The unpacker cannot widen bf16 into a 32-bit `Dst`, and a 16-bit
+    /// element. The unpacker cannot widen bf16 into a 32-bit `Dst`, and a 16-bit
     /// `Dst` cannot pack `f32`/`i32` (`Unpackers/FormatConversion.md`,
     /// `tt_llk_*/common/inc/cunpack_common.h` and `cpack_common.h`), so the
     /// conversion was refused here until the `SrcA` route landed.
@@ -409,21 +409,21 @@ pub enum ttStatus {
     /// A reduce form that is not lowered yet.
     TT_TODO_REDUCE = 169,
     /// A machine `MOVD2B` names a `SrcB` row the bank does not have (64 rows of
-    /// 16 datums).
+    /// 16 elements).
     TT_ERROR_SRC_ROW = 170,
     /// An access's shape is not one of `1,1`, `1,32`, `32,1`, `32,32`.
     TT_ERROR_ACCESS_SHAPE = 171,
-    /// A `copy` unit is not 64-byte congruent: a datum or a column cannot be a
+    /// A `copy` unit is not 64-byte congruent: an element or a column cannot be a
     /// NoC request.
     TT_ERROR_COPY_UNIT = 172,
     /// A shaped index on the L1 side of a copy (one page per base) is not
     /// lowered yet.
     TT_TODO_MULTI_LANE = 173,
-    /// A `load`/`store` unit that is not a tile (a row, a column, one datum) is
+    /// A `load`/`store` unit that is not a tile (a row, a column, one element) is
     /// not lowered yet.
     TT_TODO_ACCESS_SHAPE = 174,
     /// A copy's lanes do not fill one L1 page: every lane moves one unit, and
-    /// `lanes` units have to be exactly the page's datums.
+    /// `lanes` units have to be exactly the page's elements.
     TT_ERROR_COPY_LANES = 175,
     /// A broadcast whose dtype the FPU's `Src` path cannot take (`i32`), so it
     /// needs the SFPU route, which is not lowered yet. The FPU takes `f32` and
@@ -453,15 +453,15 @@ pub enum ttStatus {
 
     // -- Remaining unimplemented forms -----------------------------------------
     /// A `bool` parameter (or a `bool` variable) reaches the verifier: a `bool`
-    /// is a `Dst`-register datum, and a parameter has no page to load it from.
+    /// is a `Dst`-register element, and a parameter has no page to load it from.
     TT_TODO_BOOL_PARAMETER = 181,
     /// A `bool` buffer reaches the verifier: a `buffer` is an L1 cb of pages,
     /// and a `bool` page has no layout this build can place.
     TT_TODO_BOOL_BUFFER = 182,
     /// A cb is read while a page an earlier `load` of that cb still feeds to
-    /// a `Src` reader is unreleased: that placement has no hand-off yet.
+    /// a `Src` reader is unreleased: that placement has no circular-buffer operation yet.
     TT_TODO_CB_READ_BEFORE_RELEASE = 183,
-    /// A cb is read both inside and outside a loop. The hoisted-page hand-off
+    /// A cb is read both inside and outside a loop. The hoisted-page circular-buffer operation
     /// covers one scope, not the two this needs.
     TT_TODO_CB_IN_AND_OUT_OF_LOOP = 184,
     /// A cb written more than once is read outside its writing loop: a hoisted
@@ -511,17 +511,17 @@ pub enum ttStatus {
     TT_ERROR_COLLECTIVE_PLACEMENT = 195,
     /// A cb's stated block (`buffer ... block n`) is larger than the cb, or
     /// a page index the program names does not fit the block it is handed off
-    /// in. The block is the pages one hand-off moves, so a page outside it has
+    /// in. The block is the pages one circular-buffer operation moves, so a page outside it has
     /// no address.
     TT_ERROR_CB_BLOCK = 196,
     /// The five roles' waits form a cycle: a role waits for a page or a
     /// semaphore token that only a role it is holding can produce. On silicon
     /// every core sits in its wait loop until the firmware's watchdog gives up,
-    /// which strands the tile; `pacing::check` is what refuses the program
+    /// which strands the tile; `deadlock::check` is what refuses the program
     /// instead.
-    TT_ERROR_PACING_DEADLOCK = 197,
+    TT_ERROR_CB_DEADLOCK = 197,
     /// A `fill`'s value is not a scalar constant: the page the compiler fills
-    /// holds one datum repeated, so the value has to be a `const` of the page's
+    /// holds one element repeated, so the value has to be a `const` of the page's
     /// dtype, not a register value.
     TT_ERROR_FILL_VALUE = 198,
     /// A `fill`'s value is a different width than the page it fills.
@@ -753,7 +753,7 @@ impl ttStatus {
             ttStatus::TT_TODO_COLLECTIVE => "TT_TODO_COLLECTIVE",
             ttStatus::TT_ERROR_COLLECTIVE_PLACEMENT => "TT_ERROR_COLLECTIVE_PLACEMENT",
             ttStatus::TT_ERROR_CB_BLOCK => "TT_ERROR_CB_BLOCK",
-            ttStatus::TT_ERROR_PACING_DEADLOCK => "TT_ERROR_PACING_DEADLOCK",
+            ttStatus::TT_ERROR_CB_DEADLOCK => "TT_ERROR_CB_DEADLOCK",
             ttStatus::TT_ERROR_FILL_VALUE => "TT_ERROR_FILL_VALUE",
             ttStatus::TT_ERROR_FILL_CAST => "TT_ERROR_FILL_CAST",
             ttStatus::TT_ERROR_QUEUE_FULL => "TT_ERROR_QUEUE_FULL",

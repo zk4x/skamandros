@@ -35,7 +35,7 @@
 # The nesting is tt-metal's: `bh`, `bw`, the k block, then the operand's row and
 # k tile (readers) or the subblock's row and column (compute).  The writer's
 # last two loops are `unroll`ed, as the tiling constants they are, so its ring
-# hand-off stays one per subblock.
+# circular-buffer operation stays one per subblock.
 #
 # Rings and why they are laid out this way:
 #
@@ -47,7 +47,7 @@
 #   needs; our `load` names a block, and a block is its tiles row-major.
 # - `%interm` (tt-metal's `intermed0`) and `%bc` (`out_dfb`) are handed off one
 #   subblock at a time, `block out_subblock_num_tiles` pages, and a store or
-#   reload names page 0 of that hand-off -- `pack_tile(i, dfb)`/`copy_tile(i, i)`
+#   reload names page 0 of that circular-buffer operation -- `pack_tile(i, dfb)`/`copy_tile(i, i)`
 #   with `i` inside `reserve_back(out_subblock_num_tiles)`.
 #
 # Two ends are peeled inside each out block because this IR has no runtime `if`,
@@ -56,7 +56,7 @@
 # computes into `interm` without a reload; the peeled last block reloads, packs
 # to the output ring, and the writer stores that block before the next one
 # starts.  The loop between them covers `1 .. num_blocks-2`, and the reader
-# mirrors that structure so a ring's hand-off is one block per body.
+# mirrors that structure so a ring's circular-buffer operation is one block per body.
 #
 # Every tile of the band is walked by the codes as tt-metal walks it: the
 # subblock nest (`in0_subblock`/`in1_subblock`) is the `%sis`/`%sjs` loop pair,

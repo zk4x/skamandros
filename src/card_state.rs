@@ -27,7 +27,7 @@
 //!
 //! [`State::refuse`] is called before anything touches the chip: the open
 //! returns [`ttStatus::TT_ERROR_DEVICE_WEDGED`] naming the file and quoting its
-//! datum, and performs no device access. A refusal is not a reset.
+//! element, and performs no device access. A refusal is not a reset.
 
 use std::io::Write;
 use std::path::{Path, PathBuf};
@@ -236,7 +236,7 @@ impl State {
     ///
     /// Atomic (temp file, `sync_all`, rename): a process killed mid-write leaves
     /// the temp file, never a half marker that reads as evidence it is not.
-    pub fn write_wedge(&self, datum: &WedgeDatum) -> Result<PathBuf, ttStatus> {
+    pub fn write_wedge(&self, element: &WedgeStatus) -> Result<PathBuf, ttStatus> {
         if let Err(error) = std::fs::create_dir_all(&self.dir) {
             let status = ttStatus::TT_ERROR_DEVICE;
             eprintln!(
@@ -246,7 +246,7 @@ impl State {
             return Err(status);
         }
         let path = self.wedged_path();
-        if let Err(error) = atomic_write(&path, &datum.body()) {
+        if let Err(error) = atomic_write(&path, &element.body()) {
             // The error already names the wedge; a marker that will not write is
             // reported beside it and the stall is still returned.
             eprintln!(
@@ -258,7 +258,7 @@ impl State {
         Ok(path)
     }
 
-    /// Delete both markers, printing what was cleared and the datum it carried.
+    /// Delete both markers, printing what was cleared and the element it carried.
     ///
     /// The owner-confirmed clear: `skam card-clear`. No timeout, no test and no
     /// "it looks fine now" calls this.
@@ -289,7 +289,7 @@ impl State {
 
 /// What a wedge marker records: the wait's own words and the evidence around it.
 #[derive(Clone, Debug, Default)]
-pub struct WedgeDatum {
+pub struct WedgeStatus {
     /// The wait that failed, by name (`await_launch (ack)`, `wait_for`, ...).
     pub wait: String,
     /// The word waited on, and what it last read.
@@ -305,7 +305,7 @@ pub struct WedgeDatum {
     pub samples: Vec<u32>,
 }
 
-impl WedgeDatum {
+impl WedgeStatus {
     /// The marker's text: stable `key value` lines a person and a grep both read.
     pub fn body(&self) -> String {
         let mut out = String::new();
@@ -382,7 +382,7 @@ static HOOK: std::sync::Once = std::sync::Once::new();
 /// process's lifetime (`runtime::DEVICE`), and a `static` is never dropped at
 /// exit. A run that returns an error and lets the process end would leave the
 /// session behind and refuse the next lane, though nothing was wedged — the
-/// defect that cost two owner round trips (zyx2 `NOTES.md`, the datum is pids
+/// defect that cost two owner round trips (zyx2 `NOTES.md`, the element is pids
 /// 9007 and 9879). `atexit` runs on every normal `exit` (and after `main`
 /// returns), so this is the exit path that actually executes.
 ///
@@ -469,8 +469,8 @@ mod tests {
         State::at(dir)
     }
 
-    fn datum() -> WedgeDatum {
-        WedgeDatum {
+    fn status() -> WedgeStatus {
+        WedgeStatus {
             wait: "await_launch (ack)".into(),
             word: Some(0x4_152c),
             value: Some(0),
@@ -485,7 +485,7 @@ mod tests {
     #[test]
     fn a_marker_is_written_atomically_and_read_back() {
         let state = scratch("write");
-        let path = state.write_wedge(&datum()).expect("marker");
+        let path = state.write_wedge(&status()).expect("marker");
         let body = std::fs::read_to_string(&path).expect("marker body");
         assert!(body.starts_with("skamandros card wedge marker\n"));
         assert!(body.contains("tile 1, 2\n"));
@@ -508,7 +508,7 @@ mod tests {
     fn open_refuses_while_a_wedge_marker_exists_and_the_clear_removes_it() {
         let state = scratch("wedged");
         assert!(state.refuse().is_ok(), "no marker, no refusal");
-        state.write_wedge(&datum()).expect("marker");
+        state.write_wedge(&status()).expect("marker");
         assert_eq!(state.refuse(), Err(ttStatus::TT_ERROR_DEVICE_WEDGED));
         let cleared = state.clear();
         assert_eq!(cleared.len(), 1, "one marker cleared");
@@ -571,7 +571,7 @@ mod tests {
 
         // The same dead pid with a wedge marker is evidence, not stale state.
         std::fs::write(state.session_path(), dead).expect("session file");
-        state.write_wedge(&datum()).expect("marker");
+        state.write_wedge(&status()).expect("marker");
         assert_eq!(state.refuse(), Err(ttStatus::TT_ERROR_DEVICE_WEDGED));
         assert!(
             state.session_path().exists(),
@@ -608,7 +608,7 @@ mod tests {
 
         // With a marker, the session and the marker both stay.
         std::fs::write(state.session_path(), "pid 1\n").expect("session");
-        state.write_wedge(&datum()).expect("marker");
+        state.write_wedge(&status()).expect("marker");
         clear_session_at(false, &state.session_path());
         assert!(state.session_path().exists(), "a wedged session is kept");
         assert!(state.wedged_path().exists(), "the marker is never touched");
@@ -646,7 +646,7 @@ mod tests {
         let state = scratch("sealed");
         let mut session = state.begin_session().expect("session");
         session.seal();
-        state.write_wedge(&datum()).expect("marker");
+        state.write_wedge(&status()).expect("marker");
         drop(session);
         assert!(
             state.session_path().exists(),

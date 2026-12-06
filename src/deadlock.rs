@@ -1,7 +1,7 @@
 // Copyright (C) 2026 zk4x
 // SPDX-License-Identifier: Apache-2.0
 
-//! The pacing model: can a launch of this machine kernel finish?
+//! The deadlock model: can a launch of this machine kernel finish?
 //!
 //! A launch runs five programs at once — the reader and writer on their movers,
 //! the unpacker, math and packer on Tensix's three threads — and they wait on
@@ -238,12 +238,12 @@ impl Role {
                 self.pc += 1;
                 true
             }
-            // The L1 carrier is one flag per excess edge: the producer sets it
+            // The L1 l1_semaphore is one flag per excess edge: the producer sets it
             // after its engine work, the consumer polls it and clears it. The
             // model runs it as a produced/taken pair with a capacity of one, the
             // same state `SemPost`/`SemWait` keep for the Sync Unit.
             MirOp::L1Post { at } => {
-                // A carrier word is a flag: the store sets it to one, full or
+                // A l1_semaphore word is a flag: the store sets it to one, full or
                 // not (`encode.rs`: a plain `sw` of `1`); it does not wait.
                 pace.set_l1(at, 1);
                 self.pc += 1;
@@ -292,7 +292,7 @@ impl Role {
 struct Pace {
     cbs: BTreeMap<u16, CbCounters>,
     sems: BTreeMap<u8, (u32, u32)>,
-    /// The L1 carrier's words, by address: `(value, max)`, a one-token flag.
+    /// The L1 l1_semaphore's words, by address: `(value, max)`, a one-token flag.
     l1: BTreeMap<u32, (u32, u32)>,
 }
 
@@ -388,7 +388,7 @@ impl Waits {
     }
 }
 
-/// What the op is waiting for, if it is a blocking hand-off.
+/// What the op is waiting for, if it is a blocking circular-buffer operation.
 fn waits(op: &MirOp) -> Option<Waits> {
     match *op {
         MirOp::CbReserve { cb, .. } => Some(Waits::Pop(cb.0)),
@@ -477,7 +477,7 @@ fn report_waits(roles: &[Role]) {
             }
         }
     }
-    eprintln!("pacing: the roles' waits, and the op that would satisfy each:");
+    eprintln!("deadlock: the roles' waits, and the op that would satisfy each:");
     for (waiter, role) in roles.iter().enumerate() {
         if role.done {
             continue;
@@ -487,7 +487,7 @@ fn report_waits(roles: &[Role]) {
         };
         let Some(want) = waits(&op) else {
             eprintln!(
-                "  {:?}[{}] {op:?} is not a hand-off wait",
+                "  {:?}[{}] {op:?} is not a circular-buffer operation wait",
                 role.core, role.pc
             );
             continue;
@@ -538,7 +538,7 @@ fn report_waits(roles: &[Role]) {
             continue;
         }
         seen.push(key);
-        eprintln!("pacing cycle ({} edges):", cycle.len());
+        eprintln!("deadlock cycle ({} edges):", cycle.len());
         for &(waiter, provider, at, wrapped, want) in cycle {
             eprintln!(
                 "  {wcore:?}[{wpc}] {wop:?} --needs {want}--> {pcore:?}[{at}] {prov:?}{wrapped}",
@@ -554,7 +554,7 @@ fn report_waits(roles: &[Role]) {
         }
     }
     if cycles.is_empty() {
-        eprintln!("pacing: no cycle: a role waits for an op that is not ahead of it");
+        eprintln!("deadlock: no cycle: a role waits for an op that is not ahead of it");
     }
 }
 
@@ -656,7 +656,7 @@ fn drive(
         }
     }
     eprintln!(
-        "skamandros: the pacing model used its whole {budget}-pass budget without reaching every \
+        "skamandros: the deadlock model used its whole {budget}-pass budget without reaching every \
          role's end; this is the model's bound, not a program that stalls"
     );
     let blocked: Vec<(Core, Option<MirOp>)> = roles
@@ -699,7 +699,7 @@ pub(crate) fn check(m: &MachineKernel) -> Result<(), ttStatus> {
     .any(|&core| m.stream(core).any(|op| matches!(op, MirOp::LoopReg { .. })));
     if dynamic {
         eprintln!(
-            "libskamandros: the pacing check skipped a launch whose loop trips are runtime values; \
+            "libskamandros: the deadlock check skipped a launch whose loop trips are runtime values; \
              the pipeline is not verified"
         );
         return Ok(());
@@ -707,7 +707,7 @@ pub(crate) fn check(m: &MachineKernel) -> Result<(), ttStatus> {
     match stalled(m) {
         Ok(()) => Ok(()),
         Err(blocked) => {
-            eprintln!("skamandros: pacing deadlock, every core is blocked:");
+            eprintln!("skamandros: deadlock deadlock, every core is blocked:");
             for (core, op) in blocked {
                 match op {
                     Some(op) => eprintln!("  {core:?}: {op:?}"),
@@ -715,7 +715,7 @@ pub(crate) fn check(m: &MachineKernel) -> Result<(), ttStatus> {
                 }
             }
             eprintln!("libskamandros: the roles' waits form a cycle");
-            Err(ttStatus::TT_ERROR_PACING_DEADLOCK)
+            Err(ttStatus::TT_ERROR_CB_DEADLOCK)
         }
     }
 }
@@ -763,7 +763,7 @@ fn check_niu_barriers(m: &MachineKernel) -> Result<(), ttStatus> {
                         eprintln!(
                             "skamandros: NIU barrier deadlock: {core:?}: {op:?} counts an issue the NIU was never asked for, so its target never moves"
                         );
-                        return Err(ttStatus::TT_ERROR_PACING_DEADLOCK);
+                        return Err(ttStatus::TT_ERROR_CB_DEADLOCK);
                     }
                 }
                 MirOp::NiuWritesFlushed { issued: r, .. } => {
@@ -771,7 +771,7 @@ fn check_niu_barriers(m: &MachineKernel) -> Result<(), ttStatus> {
                         eprintln!(
                             "skamandros: NIU barrier deadlock: {core:?}: {op:?} counts an issue the NIU was never asked for, so its target never moves"
                         );
-                        return Err(ttStatus::TT_ERROR_PACING_DEADLOCK);
+                        return Err(ttStatus::TT_ERROR_CB_DEADLOCK);
                     }
                 }
                 _ => {}
@@ -818,7 +818,7 @@ fn check_niu_barriers(m: &MachineKernel) -> Result<(), ttStatus> {
             }
             match crate::compile::compile_uncached(&k) {
                 Ok(_) => checked += 1,
-                Err(crate::status::ttStatus::TT_ERROR_PACING_DEADLOCK) => {
+                Err(crate::status::ttStatus::TT_ERROR_CB_DEADLOCK) => {
                     refused.push(path.display().to_string());
                 }
                 Err(_) => {}
@@ -826,7 +826,7 @@ fn check_niu_barriers(m: &MachineKernel) -> Result<(), ttStatus> {
         }
         assert!(checked > 0, "no fixture compiled");
         assert!(refused.is_empty(), "the model refused working fixtures: {refused:#?}");
-        eprintln!("pacing model: {checked} fixtures accepted");
+        eprintln!("deadlock model: {checked} fixtures accepted");
     }
 
 
@@ -866,15 +866,15 @@ mod tests {
         m.push(Core::Unpack, MirOp::SemPost { sem: 0 });
         assert_eq!(
             check(&m).expect_err("the cycle must be refused"),
-            ttStatus::TT_ERROR_PACING_DEADLOCK
+            ttStatus::TT_ERROR_CB_DEADLOCK
         );
     }
 
-    /// The same hand-off with the producer's reserve *after* its post: the
+    /// The same circular-buffer operation with the producer's reserve *after* its post: the
     /// consumer's wait is satisfied, the page is released, the next producer
     /// runs.
     #[test]
-    fn a_hand_off_that_orders_the_post_first_finishes() {
+    fn a_cb_operation_that_orders_the_post_first_finishes() {
         let mut m = MachineKernel::default();
         let cb = new_cb(&mut m, 1);
         m.sems = vec![(0, 0)];
@@ -885,7 +885,7 @@ mod tests {
         m.push(Core::Unpack, MirOp::SemWait { sem: 0, before: 0 });
         m.push(Core::Unpack, MirOp::CbPop { cb, n: 1 });
         m.push(Core::Math, MirOp::CbReserve { cb, n: 1 });
-        check(&m).expect("this hand-off completes");
+        check(&m).expect("this circular-buffer operation completes");
     }
 
     /// §96 cumulative-wait probe (counting half): tt-metal requires repeated
@@ -946,7 +946,7 @@ copy 32,32 %po [0] = %bo [0]
         let mut k = crate::mover::add_movers(&k).expect("movers");
         k.sync_cbs().expect("cbs");
         let mut m = k.lower().expect("lower");
-        crate::optimize::reg_sync(&mut m).expect("seams");
+        crate::optimize::reg_sync(&mut m).expect("semaphores");
         m.sems.extend(crate::lower::LOCK_SEMS);
         check(&m).expect("a fold in a loop completes");
     }
@@ -972,7 +972,7 @@ copy 32,32 %po [0] = %bo [0]
                     as i32,
             },
         );
-        assert_eq!(check(&m), Err(ttStatus::TT_ERROR_PACING_DEADLOCK));
+        assert_eq!(check(&m), Err(ttStatus::TT_ERROR_CB_DEADLOCK));
     }
 
     /// A barrier with no new count is legal: its target is the seed's value,

@@ -8,7 +8,7 @@ grid 12,7
 %bn = buffer i32 32,32
 %bs = buffer f32 32,32
 %bo = buffer f32 32,32
-%carrier = buffer f32 32,32
+%l1_semaphore = buffer f32 32,32
 %bd = buffer bf16 32,32
 %acc0 = acc f32 32,32
 %acc1 = acc f32 32,32
@@ -161,84 +161,84 @@ grid 12,7
   endloop
   %zerot0 = mul %acc0 %zero
   %tot0x0 = add %zerot0 %zerot0
-  store 32,32 %carrier [0] = %acc0
-  expand %carrier [1] [%gx0..%gx1, %grow] from [%pick0, %grow]
-  load 32,32 %rc0x0 = %carrier [0]
+  store 32,32 %l1_semaphore [0] = %acc0
+  expand %l1_semaphore [1] [%gx0..%gx1, %grow] from [%pick0, %grow]
+  load 32,32 %rc0x0 = %l1_semaphore [0]
   %tot0x1 = add %tot0x0 %rc0x0
-  store 32,32 %carrier [0] = %acc0
-  expand %carrier [1] [%gx0..%gx1, %grow] from [%pick1, %grow]
-  load 32,32 %rc0x1 = %carrier [0]
+  store 32,32 %l1_semaphore [0] = %acc0
+  expand %l1_semaphore [1] [%gx0..%gx1, %grow] from [%pick1, %grow]
+  load 32,32 %rc0x1 = %l1_semaphore [0]
   %tot0x2 = add %tot0x1 %rc0x1
-  store 32,32 %carrier [0] = %acc0
-  expand %carrier [1] [%gx0..%gx1, %grow] from [%pick2, %grow]
-  load 32,32 %rc0x2 = %carrier [0]
+  store 32,32 %l1_semaphore [0] = %acc0
+  expand %l1_semaphore [1] [%gx0..%gx1, %grow] from [%pick2, %grow]
+  load 32,32 %rc0x2 = %l1_semaphore [0]
   %tot0x3 = add %tot0x2 %rc0x2
-  store 32,32 %carrier [0] = %acc0
-  expand %carrier [1] [%gx0..%gx1, %grow] from [%pick3, %grow]
-  load 32,32 %rc0x3 = %carrier [0]
+  store 32,32 %l1_semaphore [0] = %acc0
+  expand %l1_semaphore [1] [%gx0..%gx1, %grow] from [%pick3, %grow]
+  load 32,32 %rc0x3 = %l1_semaphore [0]
   %tot0x4 = add %tot0x3 %rc0x3
   %o0 = add %tot0x4 %zero
   store 32,32 %bo [0] = %o0
   copy 32,32 %pc [%tg0] = %bo [0]
   %zerot1 = mul %acc1 %zero
   %tot1x0 = add %zerot1 %zerot1
-  store 32,32 %carrier [0] = %acc1
-  expand %carrier [1] [%gx0..%gx1, %grow] from [%pick0, %grow]
-  load 32,32 %rc1x0 = %carrier [0]
+  store 32,32 %l1_semaphore [0] = %acc1
+  expand %l1_semaphore [1] [%gx0..%gx1, %grow] from [%pick0, %grow]
+  load 32,32 %rc1x0 = %l1_semaphore [0]
   %tot1x1 = add %tot1x0 %rc1x0
-  store 32,32 %carrier [0] = %acc1
-  expand %carrier [1] [%gx0..%gx1, %grow] from [%pick1, %grow]
-  load 32,32 %rc1x1 = %carrier [0]
+  store 32,32 %l1_semaphore [0] = %acc1
+  expand %l1_semaphore [1] [%gx0..%gx1, %grow] from [%pick1, %grow]
+  load 32,32 %rc1x1 = %l1_semaphore [0]
   %tot1x2 = add %tot1x1 %rc1x1
-  store 32,32 %carrier [0] = %acc1
-  expand %carrier [1] [%gx0..%gx1, %grow] from [%pick2, %grow]
-  load 32,32 %rc1x2 = %carrier [0]
+  store 32,32 %l1_semaphore [0] = %acc1
+  expand %l1_semaphore [1] [%gx0..%gx1, %grow] from [%pick2, %grow]
+  load 32,32 %rc1x2 = %l1_semaphore [0]
   %tot1x3 = add %tot1x2 %rc1x2
-  store 32,32 %carrier [0] = %acc1
-  expand %carrier [1] [%gx0..%gx1, %grow] from [%pick3, %grow]
-  load 32,32 %rc1x3 = %carrier [0]
+  store 32,32 %l1_semaphore [0] = %acc1
+  expand %l1_semaphore [1] [%gx0..%gx1, %grow] from [%pick3, %grow]
+  load 32,32 %rc1x3 = %l1_semaphore [0]
   %tot1x4 = add %tot1x3 %rc1x3
   %o1 = add %tot1x4 %zero
   store 32,32 %bo [0] = %o1
   copy 32,32 %pc [%tg1] = %bo [0]
   %zerot2 = mul %acc2 %zero
   %tot2x0 = add %zerot2 %zerot2
-  store 32,32 %carrier [0] = %acc2
-  expand %carrier [1] [%gx0..%gx1, %grow] from [%pick0, %grow]
-  load 32,32 %rc2x0 = %carrier [0]
+  store 32,32 %l1_semaphore [0] = %acc2
+  expand %l1_semaphore [1] [%gx0..%gx1, %grow] from [%pick0, %grow]
+  load 32,32 %rc2x0 = %l1_semaphore [0]
   %tot2x1 = add %tot2x0 %rc2x0
-  store 32,32 %carrier [0] = %acc2
-  expand %carrier [1] [%gx0..%gx1, %grow] from [%pick1, %grow]
-  load 32,32 %rc2x1 = %carrier [0]
+  store 32,32 %l1_semaphore [0] = %acc2
+  expand %l1_semaphore [1] [%gx0..%gx1, %grow] from [%pick1, %grow]
+  load 32,32 %rc2x1 = %l1_semaphore [0]
   %tot2x2 = add %tot2x1 %rc2x1
-  store 32,32 %carrier [0] = %acc2
-  expand %carrier [1] [%gx0..%gx1, %grow] from [%pick2, %grow]
-  load 32,32 %rc2x2 = %carrier [0]
+  store 32,32 %l1_semaphore [0] = %acc2
+  expand %l1_semaphore [1] [%gx0..%gx1, %grow] from [%pick2, %grow]
+  load 32,32 %rc2x2 = %l1_semaphore [0]
   %tot2x3 = add %tot2x2 %rc2x2
-  store 32,32 %carrier [0] = %acc2
-  expand %carrier [1] [%gx0..%gx1, %grow] from [%pick3, %grow]
-  load 32,32 %rc2x3 = %carrier [0]
+  store 32,32 %l1_semaphore [0] = %acc2
+  expand %l1_semaphore [1] [%gx0..%gx1, %grow] from [%pick3, %grow]
+  load 32,32 %rc2x3 = %l1_semaphore [0]
   %tot2x4 = add %tot2x3 %rc2x3
   %o2 = add %tot2x4 %zero
   store 32,32 %bo [0] = %o2
   copy 32,32 %pc [%tg2] = %bo [0]
   %zerot3 = mul %acc3 %zero
   %tot3x0 = add %zerot3 %zerot3
-  store 32,32 %carrier [0] = %acc3
-  expand %carrier [1] [%gx0..%gx1, %grow] from [%pick0, %grow]
-  load 32,32 %rc3x0 = %carrier [0]
+  store 32,32 %l1_semaphore [0] = %acc3
+  expand %l1_semaphore [1] [%gx0..%gx1, %grow] from [%pick0, %grow]
+  load 32,32 %rc3x0 = %l1_semaphore [0]
   %tot3x1 = add %tot3x0 %rc3x0
-  store 32,32 %carrier [0] = %acc3
-  expand %carrier [1] [%gx0..%gx1, %grow] from [%pick1, %grow]
-  load 32,32 %rc3x1 = %carrier [0]
+  store 32,32 %l1_semaphore [0] = %acc3
+  expand %l1_semaphore [1] [%gx0..%gx1, %grow] from [%pick1, %grow]
+  load 32,32 %rc3x1 = %l1_semaphore [0]
   %tot3x2 = add %tot3x1 %rc3x1
-  store 32,32 %carrier [0] = %acc3
-  expand %carrier [1] [%gx0..%gx1, %grow] from [%pick2, %grow]
-  load 32,32 %rc3x2 = %carrier [0]
+  store 32,32 %l1_semaphore [0] = %acc3
+  expand %l1_semaphore [1] [%gx0..%gx1, %grow] from [%pick2, %grow]
+  load 32,32 %rc3x2 = %l1_semaphore [0]
   %tot3x3 = add %tot3x2 %rc3x2
-  store 32,32 %carrier [0] = %acc3
-  expand %carrier [1] [%gx0..%gx1, %grow] from [%pick3, %grow]
-  load 32,32 %rc3x3 = %carrier [0]
+  store 32,32 %l1_semaphore [0] = %acc3
+  expand %l1_semaphore [1] [%gx0..%gx1, %grow] from [%pick3, %grow]
+  load 32,32 %rc3x3 = %l1_semaphore [0]
   %tot3x4 = add %tot3x3 %rc3x3
   %o3 = add %tot3x4 %zero
   store 32,32 %bo [0] = %o3

@@ -1881,7 +1881,7 @@ fn run_begin(
         // before it releases the TRISCs. It runs on every launch, not once per
         // tile: a launch does not necessarily leave every semaphore at the
         // value the setup wrote, and re-initialising is what puts the next
-        // launch's pacing back (skipping it measured a kernel ~20% slower, as
+        // launch's deadlock back (skipping it measured a kernel ~20% slower, as
         // well as relying on an end state no code guarantees).
 
         let mark = timing.started();

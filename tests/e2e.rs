@@ -441,7 +441,7 @@ endloop
 /// Three nested loops in a compute role, the depth tt-metal's matmul body uses
 /// (k-block, output subblock, `inner_dim`; `bmm_large_block_zm.cpp:46-118`).
 /// The inner two run once here so the test is about the counters, not the math:
-/// the third pair is `s0`/`s1`, and a clobber would show as a wrong datum.
+/// the third pair is `s0`/`s1`, and a clobber would show as a wrong element.
 const NEG_THREE_DEEP: &str = "\
 grid 1,1
 %in = param f32 2048
@@ -683,7 +683,7 @@ fn an_elementwise_kernel_runs_on_the_simulator() {
         .map(|c| f32::from_le_bytes(c.try_into().unwrap()))
         .collect();
     for (i, (x, y)) in host.iter().zip(&got).enumerate() {
-        assert_eq!(*y, -*x, "datum {i}: {x} negated is {}", -*x);
+        assert_eq!(*y, -*x, "element {i}: {x} negated is {}", -*x);
     }
 
     assert_eq!(
@@ -770,7 +770,7 @@ fn two_live_values_pack_from_their_own_dst_rows() {
         .map(|c| f32::from_le_bytes(c.try_into().unwrap()))
         .collect();
     for (i, (x, y)) in host.iter().zip(&got).enumerate() {
-        assert_eq!(*y, -*x, "datum {i}: {x} negated is {}", -*x);
+        assert_eq!(*y, -*x, "element {i}: {x} negated is {}", -*x);
     }
 
     assert_eq!(
@@ -851,7 +851,7 @@ fn a_direct_parameter_kernel_runs_on_the_simulator() {
         .map(|c| f32::from_le_bytes(c.try_into().unwrap()))
         .collect();
     for (i, (x, y)) in host.iter().zip(&got).enumerate() {
-        assert_eq!(*y, -*x, "datum {i}: {x} negated is {}", -*x);
+        assert_eq!(*y, -*x, "element {i}: {x} negated is {}", -*x);
     }
 
     assert_eq!(
@@ -944,7 +944,7 @@ fn a_constant_loop_runs_on_the_simulator() {
         .map(|c| f32::from_le_bytes(c.try_into().unwrap()))
         .collect();
     for (i, (x, y)) in host.iter().zip(&got).enumerate() {
-        assert_eq!(*y, -*x, "datum {i}: {x} negated is {}", -*x);
+        assert_eq!(*y, -*x, "element {i}: {x} negated is {}", -*x);
     }
 
     assert_eq!(
@@ -1041,7 +1041,7 @@ copy 32,32 %out [3] = %bo [0]
 ";
 
 /// Each page holds its own constant, so a page delivered under the wrong index
-/// shows in one datum.
+/// shows in one element.
 fn ring_wrong_pages(program: &str, label: &str) {
     let host: Vec<f32> = (0..4096).map(|i| (i / 1024) as f32 + 0.5).collect();
     let bytes: Vec<u8> = host.iter().flat_map(|v| v.to_le_bytes()).collect();
@@ -1068,7 +1068,7 @@ fn ring_wrong_pages(program: &str, label: &str) {
     }
     assert!(
         wrong.is_empty(),
-        "{label}: {} of {} datums came back wrong, first {:?}",
+        "{label}: {} of {} elements came back wrong, first {:?}",
         wrong.len(),
         got.len(),
         &wrong[..wrong.len().min(8)]
@@ -1602,7 +1602,7 @@ fn a_five_deep_copy_runs_on_the_simulator() {
 }
 
 /// [`NEG_THREE_DEEP`] under five loops: the compute roles' fourth and fifth
-/// counter pairs, with the `Dst` hand-off inside them.
+/// counter pairs, with the `Dst` semaphore inside them.
 const NEG_FIVE_DEEP: &str = "\
 grid 1,1
 %in = param f32 2048
@@ -1645,12 +1645,12 @@ fn a_five_deep_loop_runs_on_the_simulator() {
         .map(|c| f32::from_le_bytes(c.try_into().unwrap()))
         .collect();
     for (i, (x, y)) in host.iter().zip(&got).enumerate() {
-        assert_eq!(*y, -*x, "datum {i}: {x} negated is {}", -*x);
+        assert_eq!(*y, -*x, "element {i}: {x} negated is {}", -*x);
     }
 }
 
 /// The movers under three loops: if this runs, the third counter pair is sound
-/// and a failure of [`NEG_THREE_DEEP`] is the `Dst` hand-off's placement.
+/// and a failure of [`NEG_THREE_DEEP`] is the `Dst` semaphore's placement.
 #[test]
 fn a_three_deep_copy_runs_on_the_simulator() {
     let host: Vec<f32> = (0..2048).map(|i| i as f32 * 0.5).collect();
@@ -1680,7 +1680,7 @@ fn a_three_deep_loop_runs_on_the_simulator() {
         .map(|c| f32::from_le_bytes(c.try_into().unwrap()))
         .collect();
     for (i, (x, y)) in host.iter().zip(&got).enumerate() {
-        assert_eq!(*y, -*x, "datum {i}: {x} negated is {}", -*x);
+        assert_eq!(*y, -*x, "element {i}: {x} negated is {}", -*x);
     }
 }
 
@@ -1791,7 +1791,7 @@ copy 32,32 %out [0] = %bo [0]
         let want = expected(&host);
         assert_eq!(got.len(), want.len());
         for (i, (x, y)) in want.iter().zip(&got).enumerate() {
-            assert_eq!(*y, *x, "{program}: datum {i}: got {y}, want {x}");
+            assert_eq!(*y, *x, "{program}: element {i}: got {y}, want {x}");
         }
         assert_eq!(
             unsafe { unload(module, &mut err) },
@@ -2092,7 +2092,7 @@ copy 32,32 %out [0] = %bo [0]
             .collect();
         for (i, y) in got.iter().enumerate() {
             let want = expected(host[i], host[1024 + i]);
-            assert_eq!(*y, want, "datum {i}: got {y}, want {want}");
+            assert_eq!(*y, want, "element {i}: got {y}, want {want}");
         }
         assert_eq!(
             unsafe { unload(module, &mut err) },
@@ -2224,7 +2224,7 @@ copy 32,32 %out [0] = %bo [0]
             } else {
                 expected(host[i], 0)
             };
-            assert_eq!(*y, want, "datum {i}: got {y}, want {want}");
+            assert_eq!(*y, want, "element {i}: got {y}, want {want}");
         }
         assert_eq!(
             unsafe { unload(module, &mut err) },
@@ -2342,7 +2342,7 @@ fn a_symbolic_loop_bound_runs_on_the_simulator() {
         .map(|c| f32::from_le_bytes(c.try_into().unwrap()))
         .collect();
     for (i, (x, y)) in host.iter().zip(&got).enumerate() {
-        assert_eq!(*y, -*x, "datum {i}: {x} negated is {}", -*x);
+        assert_eq!(*y, -*x, "element {i}: {x} negated is {}", -*x);
     }
 
     assert_eq!(
@@ -2450,7 +2450,7 @@ fn a_symbolic_grid_runs_each_tiles_own_slice() {
         .map(|c| f32::from_le_bytes(c.try_into().unwrap()))
         .collect();
     for (i, (x, y)) in host.iter().zip(&got).enumerate() {
-        assert_eq!(*y, -*x, "datum {i}: {x} negated is {}", -*x);
+        assert_eq!(*y, -*x, "element {i}: {x} negated is {}", -*x);
     }
 
     assert_eq!(
@@ -2571,7 +2571,7 @@ fn a_grid_switch_reuses_the_installed_ring() {
             .zip(&got)
             .enumerate()
         {
-            assert_eq!(*y, -*x, "grid {nx}x{ny} datum {i}: {x} negated is {}", -*x);
+            assert_eq!(*y, -*x, "grid {nx}x{ny} element {i}: {x} negated is {}", -*x);
         }
     }
     // The final one-site launch is a ring launch: arguments, tag, generation,
@@ -2696,7 +2696,7 @@ grid %nx,%ny
             .map(|c| f32::from_le_bytes(c.try_into().unwrap()))
             .collect();
         for (i, (x, y)) in host.iter().zip(&got).enumerate() {
-            assert_eq!(*y, -*x, "round {round}, datum {i}: {x} negated is {}", -*x);
+            assert_eq!(*y, -*x, "round {round}, element {i}: {x} negated is {}", -*x);
         }
     }
 
@@ -2825,7 +2825,7 @@ fn a_full_grid_repeat_launch_is_fanned_out_on_the_card() {
             assert_eq!(
                 *y,
                 -*x,
-                "round {round}, datum {i} (page {}): {x} negated is {}",
+                "round {round}, element {i} (page {}): {x} negated is {}",
                 i / 1024,
                 -*x
             );
@@ -2899,7 +2899,7 @@ fn a_grid_tail_is_each_sites_own_loop_length() {
         .collect();
     assert!(
         bad.is_empty(),
-        "{} of {} datums differ, first {:?}, last {:?}",
+        "{} of {} elements differ, first {:?}, last {:?}",
         bad.len(),
         input.len(),
         bad.first(),
@@ -3491,7 +3491,7 @@ fn casts_and_bitcasts_run_on_the_simulator() {
     let out = run_kernel(CAST_F32_TO_I32, &f32_bytes, count * 4);
     for (i, v) in floats.iter().enumerate() {
         let got = i32::from_le_bytes(out[4 * i..4 * i + 4].try_into().unwrap());
-        assert_eq!(got, *v as i32, "f32 to i32, datum {i}: {v}");
+        assert_eq!(got, *v as i32, "f32 to i32, element {i}: {v}");
     }
 
     // `(float)i` rounds to nearest even.
@@ -3500,27 +3500,27 @@ fn casts_and_bitcasts_run_on_the_simulator() {
     let out = run_kernel(CAST_I32_TO_F32, &i32_bytes, count * 4);
     for (i, v) in ints.iter().enumerate() {
         let got = f32::from_le_bytes(out[4 * i..4 * i + 4].try_into().unwrap());
-        assert_eq!(got, *v as f32, "i32 to f32, datum {i}: {v}");
+        assert_eq!(got, *v as f32, "i32 to f32, element {i}: {v}");
     }
 
     // A bitcast leaves every bit alone.
     let out = run_kernel(BITCAST_F32_TO_I32, &f32_bytes, count * 4);
     for (i, v) in floats.iter().enumerate() {
         let got = i32::from_le_bytes(out[4 * i..4 * i + 4].try_into().unwrap());
-        assert_eq!(got, v.to_bits() as i32, "bitcast, datum {i}: {v}");
+        assert_eq!(got, v.to_bits() as i32, "bitcast, element {i}: {v}");
     }
 
     // A bool lane is `-1`/`0`; the C value is one or zero.
     let out = run_kernel(CAST_BOOL_TO_I32, &f32_bytes, count * 4);
     for (i, v) in floats.iter().enumerate() {
         let got = i32::from_le_bytes(out[4 * i..4 * i + 4].try_into().unwrap());
-        assert_eq!(got, i32::from(*v < 0.0), "bool to i32, datum {i}: {v}");
+        assert_eq!(got, i32::from(*v < 0.0), "bool to i32, element {i}: {v}");
     }
 }
 
 /// bf16 through the same datapath: the unpacker reads a 16-bit page into a
 /// 16-bit `Dst` (`Bf16` in and out), the lane widens to FP32 for the op, and
-/// the packer writes 16-bit datums back. A negation only flips the sign bit, so
+/// the packer writes 16-bit elements back. A negation only flips the sign bit, so
 /// every pattern -- zeros, subnormals, infinities, NaN payloads -- is exact.
 const NEG_BF16: &str = "\
 grid 1,1
@@ -3580,11 +3580,11 @@ fn bf16_runs_on_the_simulator() {
             // Blackhole's SFPU flushes every zero-exponent value to +0.
             0
         };
-        assert_eq!(got, want, "bf16 neg, datum {i}: {h:#06x}");
+        assert_eq!(got, want, "bf16 neg, element {i}: {h:#06x}");
     }
 }
 
-/// The bf16 datum a lane value truncates to: the SFPU's `BF16` store keeps the
+/// The bf16 element a lane value truncates to: the SFPU's `BF16` store keeps the
 /// high half (`0x43058000` becomes `0x4305`), so bf16 arithmetic lands at bf16
 /// precision after every op, which is what a 16-bit `Dst` kernel is for.
 fn truncate_to_bf16(value: f32) -> u16 {
@@ -3659,7 +3659,7 @@ fn bf16_late_pack_skip(what: &str) -> bool {
     )
 }
 
-/// A bf16 datum widened into the 32-bit lane. The SFPU flushes a datum whose
+/// A bf16 element widened into the 32-bit lane. The SFPU flushes an element whose
 /// exponent is zero (a subnormal, or a zero of either sign).
 fn widen_bf16(bits: u16) -> f32 {
     if bits & 0x7f80 != 0 {
@@ -3672,7 +3672,7 @@ fn widen_bf16(bits: u16) -> f32 {
     }
 }
 
-/// bf16 arithmetic in the 16-bit `Dst`: two tiles in, one out, every datum the
+/// bf16 arithmetic in the 16-bit `Dst`: two tiles in, one out, every element the
 /// SFPU's widening and truncating round trip.
 const BF16_TWO_LOAD: &str = "\
 grid 1,1
@@ -3773,7 +3773,7 @@ fn bf16_arithmetic_runs_on_the_simulator() {
             .collect();
         let want = expected(&seen);
         for (i, x) in want.iter().enumerate() {
-            assert_eq!(got[i], *x, "{program}: datum {i}");
+            assert_eq!(got[i], *x, "{program}: element {i}");
         }
         assert_eq!(
             unsafe { unload(module, &mut err) },
@@ -3931,7 +3931,7 @@ fn bf16_casts_run_on_the_simulator() {
     let out = run_kernel(CAST_BF16_TO_BF16, &bf16_bytes, count * 2);
     for (i, h) in patterns.iter().enumerate() {
         let got = u16::from_le_bytes(out[2 * i..2 * i + 2].try_into().unwrap());
-        assert_eq!(got, *h, "bf16 to bf16, datum {i}: {h:#06x}");
+        assert_eq!(got, *h, "bf16 to bf16, element {i}: {h:#06x}");
     }
 
     // A comparison's `bool` and a `sel` over bf16, in the same 16-bit `Dst`:
@@ -3945,7 +3945,7 @@ fn bf16_casts_run_on_the_simulator() {
         let (a, b) = (widen_bf16(pairs[i]), widen_bf16(pairs[i + 1024]));
         let want = truncate_to_bf16(if a < b { a } else { b });
         let got = u16::from_le_bytes(out[2 * i..2 * i + 2].try_into().unwrap());
-        assert_eq!(got, want, "bf16 cmplt and sel, datum {i}");
+        assert_eq!(got, want, "bf16 cmplt and sel, element {i}");
     }
 }
 
@@ -3984,7 +3984,7 @@ fn an_f32_dst_packs_into_a_bf16_page() {
 }
 
 /// bf16 into a 32-bit `Dst`: the widening is the `SrcA` -> `MOVA2D` move
-/// tt-lang's `copy_tile` makes, not an unpacker conversion. Every datum must
+/// tt-lang's `copy_tile` makes, not an unpacker conversion. Every element must
 /// come out the exact f32 its bf16 widens to, including the two zeros, the
 /// subnormals (the Matrix Unit flushes them) and the infinities.
 #[test]
@@ -4014,16 +4014,16 @@ fn bf16_widens_through_srca_into_a_32_bit_dst() {
         assert_eq!(
             got.to_bits(),
             want.to_bits(),
-            "bf16 to f32, datum {i}: {h:#06x}"
+            "bf16 to f32, element {i}: {h:#06x}"
         );
     }
 }
 
 /// A bf16 constant in a 16-bit kernel, in both spellings the format allows:
-/// `const bf16 <literal>` (the literal truncated into the datum, zyx's
+/// `const bf16 <literal>` (the literal truncated into the element, zyx's
 /// `bf16::from_f32`) and `const f32 <literal>` then `cast ... to bf16` (the
 /// documented way, and the one a caller reaches for when the coefficient is
-/// already f32). Both must reach the same lane immediate, and every datum is
+/// already f32). Both must reach the same lane immediate, and every element is
 /// the bf16 of the product.
 #[test]
 fn a_bf16_constant_multiplies_in_both_spellings() {
@@ -4071,7 +4071,7 @@ copy 32,32 %out [0] = %bo [0]
                 } else {
                     truncate_to_bf16(product)
                 };
-                assert_eq!(got, want, "{spelling} {literal}: datum {i}");
+                assert_eq!(got, want, "{spelling} {literal}: element {i}");
             }
         }
     }
@@ -4101,7 +4101,7 @@ copy 32,32 %out [0] = %bo [0]
             let got = f32::from_le_bytes(out[4 * i..4 * i + 4].try_into().unwrap());
             let product = v * c;
             let want = if product == 0.0 { 0.0 } else { product };
-            assert_eq!(got, want, "f32 const {literal}: datum {i}");
+            assert_eq!(got, want, "f32 const {literal}: element {i}");
         }
     }
 }
@@ -4155,8 +4155,8 @@ copy 32,32 %out [0] = %bo [0]
 
 /// A bf16 kernel with no widening: `log2`, `sin`, `cos`, `reciprocal`, `sqrt`
 /// and `div` are lane bodies in `lower`, and a lane is 32 bits whatever the
-/// `Dst` holds. The datum widens on `SFPLOAD` and narrows on `SFPSTORE`, so the
-/// result is the f32 answer truncated to bf16 — every datum.
+/// `Dst` holds. The element widens on `SFPLOAD` and narrows on `SFPSTORE`, so the
+/// result is the f32 answer truncated to bf16 — every element.
 #[test]
 fn bf16_transcendentals_run_in_the_lane() {
     if bf16_to_dst_skip("bf16 transcendentals") {
@@ -4184,7 +4184,7 @@ fn bf16_transcendentals_run_in_the_lane() {
             let delta = got.wrapping_sub(want).min(want.wrapping_sub(got));
             assert!(
                 delta <= ulps,
-                "{name}: datum {i} of {x}: {got:#06x} vs {want:#06x}"
+                "{name}: element {i} of {x}: {got:#06x} vs {want:#06x}"
             );
         }
     };
@@ -4196,7 +4196,7 @@ fn bf16_transcendentals_run_in_the_lane() {
     unary("sin", &angles, &f32::sin, 0);
     unary("cos", &angles, &f32::cos, 0);
 
-    // `div`: a bf16 numerator over a bf16 divisor, every datum.
+    // `div`: a bf16 numerator over a bf16 divisor, every element.
     const DIV: &str = "\
 grid 1,1
 %in = param bf16 2048
@@ -4229,13 +4229,13 @@ copy 32,32 %out [0] = %bo [0]
         assert!(
             got.wrapping_sub(want).min(want.wrapping_sub(got)) <= slack
                 || (got & 0x7fff) == (want & 0x7fff),
-            "div: datum {i}: {a} / {b} = {got:#06x}, wanted {want:#06x}"
+            "div: element {i}: {a} / {b} = {got:#06x}, wanted {want:#06x}"
         );
     }
 }
 
-/// The `(row, column)` of a 32x32 matrix that L1 datum `index` holds. A tile in
-/// L1 is four 16x16 faces; each face is 256 contiguous datums, row-major.
+/// The `(row, column)` of a 32x32 matrix that L1 element `index` holds. A tile in
+/// L1 is four 16x16 faces; each face is 256 contiguous elements, row-major.
 fn tile_rc(index: usize) -> (usize, usize) {
     let (face, within) = (index / 256, index % 256);
     let (fr, fc) = (face / 2, face % 2);
@@ -4283,7 +4283,7 @@ fn matmul_runs_on_the_simulator() {
     let b: Vec<f32> = (0..1024).map(|i| (i % 23) as f32 - 11.0).collect();
     let got = run(&a, &b);
     for i in 0..1024 {
-        assert_eq!(got[i], b[i], "identity x B, datum {i}");
+        assert_eq!(got[i], b[i], "identity x B, element {i}");
     }
 
     // A whole product: every value is an integer, so TF32 reads it exactly and
@@ -4296,7 +4296,7 @@ fn matmul_runs_on_the_simulator() {
         let (row, column) = tile_rc(i);
         assert_eq!(
             got[i], want[i],
-            "a x b, datum {i} at ({row}, {column}): got {}, want {}",
+            "a x b, element {i} at ({row}, {column}): got {}, want {}",
             got[i], want[i]
         );
     }
@@ -4311,7 +4311,7 @@ fn matmul_runs_on_the_simulator() {
         .map(|c| f32::from_le_bytes(c.try_into().unwrap()))
         .collect();
     for i in 0..1024 {
-        assert_eq!(got[i], want[i], "a x b with a shared page, datum {i}");
+        assert_eq!(got[i], want[i], "a x b with a shared page, element {i}");
     }
 }
 
@@ -4365,7 +4365,7 @@ copy 32,32 %out [0] = %bo [0]
 ";
 
 /// A computed operand is staged into a page the compiler owns: the product is
-/// the one `(-a) x b` and every datum is exact.
+/// the one `(-a) x b` and every element is exact.
 #[test]
 fn a_computed_matmul_operand_is_staged_into_a_page() {
     let a: Vec<f32> = (0..1024).map(|i| (i % 7) as f32 - 3.0).collect();
@@ -4396,7 +4396,7 @@ fn a_computed_matmul_operand_is_staged_into_a_page() {
             let (row, column) = tile_rc(i);
             assert_eq!(
                 got[i], want[i],
-                "{what}, datum {i} at ({row}, {column}): got {}, want {}",
+                "{what}, element {i} at ({row}, {column}): got {}, want {}",
                 got[i], want[i]
             );
         }
@@ -4468,7 +4468,7 @@ fn bf16_matmul_runs_on_the_simulator() {
         .map(|c| f32::from_le_bytes(c.try_into().unwrap()))
         .collect();
     for i in 0..1024 {
-        assert_eq!(got[i], want[i], "bf16 operands, f32 accumulator, datum {i}");
+        assert_eq!(got[i], want[i], "bf16 operands, f32 accumulator, element {i}");
     }
 
     let out = run_kernel_tensors(MATMUL_BF16, &[&a_bytes, &b_bytes], 2048);
@@ -4480,7 +4480,7 @@ fn bf16_matmul_runs_on_the_simulator() {
         assert_eq!(
             got[i],
             truncate_to_bf16(*v),
-            "bf16 operands, bf16 accumulator, datum {i}"
+            "bf16 operands, bf16 accumulator, element {i}"
         );
     }
 }
@@ -4612,7 +4612,7 @@ fn rope_interleaved_runs_on_the_simulator() {
     // Small integers: exact in TF32, so the accumulator store rounds nothing.
     let x: Vec<f32> = (0..TOKENS * DIM).map(|i| (i % 7) as f32 - 3.0).collect();
     // bf16 tables, as tt-metal ships them. Truncated here too, so every later
-    // product is exact in f32 and the rotation is asserted datum by datum.
+    // product is exact in f32 and the rotation is asserted element by element.
     let table = |f: fn(f32) -> f32| -> Vec<f32> {
         (0..TOKENS * DIM)
             .map(|i| {
@@ -4802,7 +4802,7 @@ copy 32,32 %out [0] = %bo [0]
 
 #[test]
 fn sum_row_runs_on_the_simulator() {
-    // Integers: exact through TF32 and the accumulator, so every datum of the
+    // Integers: exact through TF32 and the accumulator, so every element of the
     // output can be compared exactly.
     let x: Vec<f32> = (0..1024).map(|i| (i % 7) as f32 - 3.0).collect();
     let x_bytes: Vec<u8> = x.iter().flat_map(|v| v.to_le_bytes()).collect();
@@ -4841,7 +4841,7 @@ fn sum_row_runs_on_the_simulator() {
             let (row, column) = tile_rc(i);
             assert_eq!(
                 got[i], want[i],
-                "sum row, scaler {factor}, datum {i} at ({row}, {column})"
+                "sum row, scaler {factor}, element {i} at ({row}, {column})"
             );
         }
     }
@@ -4889,7 +4889,7 @@ store 32,32 %bo [0] = %acc
 copy 32,32 %out [0] = %bo [0]
 ";
 
-/// The same, seeded above every datum: the accumulator is the fold's other
+/// The same, seeded above every element: the accumulator is the fold's other
 /// operand, so every column keeps the seed.
 const REDUCE_MAX_COL_SEEDED: &str = "\
 grid 1,1
@@ -4907,7 +4907,7 @@ store 32,32 %bo [0] = %acc
 copy 32,32 %out [0] = %bo [0]
 ";
 
-/// The same, seeded below every datum: the accumulator is the fold's other
+/// The same, seeded below every element: the accumulator is the fold's other
 /// operand, so every row's own maximum survives.
 const REDUCE_MAX_ROW: &str = "\
 grid 1,1
@@ -4925,7 +4925,7 @@ store 32,32 %bo [0] = %acc
 copy 32,32 %out [0] = %bo [0]
 ";
 
-/// The same with a seed above every datum.
+/// The same with a seed above every element.
 const REDUCE_MAX_ROW_SEEDED: &str = "\
 grid 1,1
 %px = param tf32 1024
@@ -5020,9 +5020,9 @@ fn sum_row_of_a_160_page_loop_runs_on_the_simulator() {
     eprintln!("160-tile row fold: worst |err| {worst:.3e}");
     // A `32,1` accumulator's page carries its value in column 0 (the IR's
     // `ReduceDim::Row` contract, and what `rms_norm_scale`'s `load 32,1`
-    // reads). The pack's face mask also keeps column 16 — the first datum of
+    // reads). The pack's face mask also keeps column 16 — the first element of
     // the second column face — because the all-ones scaler fills every column;
-    // every other datum stays zero.
+    // every other element stays zero.
     for row in 0..32 {
         for column in 1..32 {
             let value = got[tile_index(row, column)];
@@ -5372,7 +5372,7 @@ fn sum_row_of_a_nested_fold_packs_every_key() {
     );
 }
 
-/// The `row` result: column 0 holds one fold per row, every other datum zero.
+/// The `row` result: column 0 holds one fold per row, every other element zero.
 fn row_reduce_oracle(input: &[f32]) -> Vec<f32> {
     let mut out = vec![0.0f32; 1024];
     for row in 0..32 {
@@ -5385,7 +5385,7 @@ fn row_reduce_oracle(input: &[f32]) -> Vec<f32> {
     out
 }
 
-/// The `col` result: row 0 holds one fold per column, every other datum zero.
+/// The `col` result: row 0 holds one fold per column, every other element zero.
 fn col_reduce_oracle(input: &[f32], max: bool, scaler: Option<f32>) -> Vec<f32> {
     let mut out = vec![0.0f32; 1024];
     for column in 0..32 {
@@ -5405,7 +5405,7 @@ fn col_reduce_oracle(input: &[f32], max: bool, scaler: Option<f32>) -> Vec<f32> 
 
 /// The four reduce forms in a 16-bit `Dst`: `sum row` (the Matrix Unit's
 /// `x @ scaler`), `sum col` and `max col` (`GAPOOL`/`GMPOOL`), and `max row`.
-/// Every datum is an integer, so bf16 carries each fold exactly.
+/// Every element is an integer, so bf16 carries each fold exactly.
 const REDUCE_SUM_ROW_BF16: &str = "\
 grid 1,1
 %px = param bf16 1024
@@ -5481,7 +5481,7 @@ store 32,32 %bo [0] = %acc
 copy 32,32 %out [0] = %bo [0]
 ";
 
-/// Every datum of a bf16 page, as the `u16` it is.
+/// Every element of a bf16 page, as the `u16` it is.
 fn bf16_pages(bytes: &[u8]) -> Vec<u16> {
     bytes
         .chunks_exact(2)
@@ -5557,19 +5557,19 @@ fn bf16_reduces_run_on_the_simulator() {
             assert_eq!(
                 got[i],
                 truncate_to_bf16(want[i]),
-                "bf16 sum col, factor {factor}: datum {i}"
+                "bf16 sum col, factor {factor}: element {i}"
             );
         }
     }
 
-    // `max col`, seeded below every datum.
+    // `max col`, seeded below every element.
     let got = bf16_pages(&run_kernel(REDUCE_MAX_COL_BF16, &x_bytes, count * 2));
     let want = col_reduce_oracle(&widened, true, None);
     for i in 0..count {
-        assert_eq!(got[i], truncate_to_bf16(want[i]), "bf16 max col: datum {i}");
+        assert_eq!(got[i], truncate_to_bf16(want[i]), "bf16 max col: element {i}");
     }
 
-    // `max row`, seeded below every datum: column 0 of every row holds the
+    // `max row`, seeded below every element: column 0 of every row holds the
     // row's fold, and the 16-bit transpose is what lands it there.
     let got = bf16_pages(&run_kernel(REDUCE_MAX_ROW_BF16, &x_bytes, count * 2));
     let want = row_reduce_oracle(&widened);
@@ -5615,7 +5615,7 @@ fn sum_col_runs_on_the_simulator() {
             let (row, column) = tile_rc(i);
             assert_eq!(
                 got[i], want[i],
-                "sum col, scaler {factor}, datum {i} at ({row}, {column})"
+                "sum col, scaler {factor}, element {i} at ({row}, {column})"
             );
         }
     }
@@ -5786,7 +5786,7 @@ fn sum_col_of_a_nonuniform_page_runs_on_the_simulator() {
     }
 }
 
-/// The seed page's row-0 datum, which is what a seeded `1,32` fold carries.
+/// The seed page's row-0 element, which is what a seeded `1,32` fold carries.
 fn fold_seed(seed: &[f32], column: usize) -> f32 {
     seed[tile_index(0, column)]
 }
@@ -5806,10 +5806,10 @@ fn max_col_runs_on_the_simulator() {
         .collect();
     for i in 0..1024 {
         let (row, column) = tile_rc(i);
-        assert_eq!(got[i], want[i], "max col, datum {i} at ({row}, {column})");
+        assert_eq!(got[i], want[i], "max col, element {i} at ({row}, {column})");
     }
 
-    // The accumulator is the fold's seed: a seed above every datum survives in
+    // The accumulator is the fold's seed: a seed above every element survives in
     // every column, while faces 2 and 3 are still zero.
     let out = run_kernel_tensors(REDUCE_MAX_COL_SEEDED, &[&x_bytes], 4096);
     let got: Vec<f32> = out
@@ -5821,7 +5821,7 @@ fn max_col_runs_on_the_simulator() {
         let want = if row == 0 { 1000.0 } else { 0.0 };
         assert_eq!(
             got[i], want,
-            "seeded max col, datum {i} at ({row}, {column})"
+            "seeded max col, element {i} at ({row}, {column})"
         );
     }
 }
@@ -5851,11 +5851,11 @@ fn max_row_runs_on_the_simulator() {
         .collect();
     for i in 0..1024 {
         let (row, column) = tile_rc(i);
-        assert_eq!(got[i], want[i], "max row, datum {i} at ({row}, {column})");
+        assert_eq!(got[i], want[i], "max row, element {i} at ({row}, {column})");
     }
 
-    // The accumulator is the fold's seed: a seed above every datum survives in
-    // every row, and the masked datums are still zero.
+    // The accumulator is the fold's seed: a seed above every element survives in
+    // every row, and the masked elements are still zero.
     let out = run_kernel_tensors(REDUCE_MAX_ROW_SEEDED, &[&x_bytes], 4096);
     let got: Vec<f32> = out
         .chunks_exact(4)
@@ -5866,7 +5866,7 @@ fn max_row_runs_on_the_simulator() {
         let want = if column == 0 { 1000.0 } else { 0.0 };
         assert_eq!(
             got[i], want,
-            "seeded max row, datum {i} at ({row}, {column})"
+            "seeded max row, element {i} at ({row}, {column})"
         );
     }
 }
@@ -5906,7 +5906,7 @@ fn a_buffer_a_store_wrote_a_load_reads() {
         let (row, column) = tile_rc(i);
         assert_eq!(
             got[i], x[i],
-            "round trip, datum {i} at ({row}, {column}): got {}, want {}",
+            "round trip, element {i} at ({row}, {column}): got {}, want {}",
             got[i], x[i]
         );
     }
@@ -6025,7 +6025,7 @@ copy 32,32 %out [0] = %bo [0]
 
 /// A `32,1` value whose page the *packer* wrote (`store %br = %n`) rather than
 /// a copy from a parameter: the narrow read names column 0 of faces 0 and 2,
-/// and every row of the tile is multiplied by its own row's first datum.
+/// and every row of the tile is multiplied by its own row's first element.
 const BROADCAST_COL_FROM_PACK: &str = "\
 grid 1,1
 %px = param f32 1024
@@ -6051,7 +6051,7 @@ copy 32,32 %out [0] = %bo [0]
 ";
 
 /// A row and a column broadcast: `ELWADD`/`ELWMUL` with `SrcB`'s row 0, and
-/// `ELWSUB` with its column 0. Every datum is an integer, exact in TF32 and in
+/// `ELWSUB` with its column 0. Every element is an integer, exact in TF32 and in
 /// the FPU's 32-bit `Dst`, so each result compares equal to the host's.
 #[test]
 fn a_broadcast_reads_its_narrow_page() {
@@ -6145,7 +6145,7 @@ fn a_broadcast_reads_its_narrow_page() {
             let label = if staged { "staged A" } else { what };
             assert_eq!(
                 got[i], want,
-                "{what} ({label}), datum {i} at ({row}, {column}): got {}, want {want}",
+                "{what} ({label}), element {i} at ({row}, {column}): got {}, want {want}",
                 got[i]
             );
         }
@@ -6154,7 +6154,7 @@ fn a_broadcast_reads_its_narrow_page() {
 
 /// The `rms_norm` second loop in miniature: a per-row factor (a packed `32,1`)
 /// and a per-tile scale, walked by a `loop` whose index is the copy's offset.
-/// `out[j] = x[j] · m · s[j]`, every datum.
+/// `out[j] = x[j] · m · s[j]`, every element.
 const SCALE_LOOP: &str = "\
 grid 1,1
 %px = param f32 2048
@@ -6192,7 +6192,7 @@ endloop
 /// The same operands, straight line: if this passes, the `loop` is what breaks
 /// the tile operand.
 #[test]
-fn a_scale_straight_line_keeps_every_datum() {
+fn a_scale_straight_line_keeps_every_element() {
     let x: Vec<f32> = (0..2048)
         .map(|i| {
             let (row, column) = tile_rc(i % 1024);
@@ -6230,7 +6230,7 @@ fn a_scale_straight_line_keeps_every_datum() {
             assert_eq!(
                 got[j * 1024 + i],
                 want,
-                "tile {j}, datum {i} at ({row}, {column}): got {}, want {want}",
+                "tile {j}, element {i} at ({row}, {column}): got {}, want {want}",
                 got[j * 1024 + i]
             );
         }
@@ -6240,7 +6240,7 @@ fn a_scale_straight_line_keeps_every_datum() {
 /// The loop that `rms_norm` uses to walk the hidden tiles, with the same three
 /// operands: a tile, a per-row factor and a per-tile scale.
 #[test]
-fn a_scale_loop_keeps_every_datum() {
+fn a_scale_loop_keeps_every_element() {
     let x: Vec<f32> = (0..2048)
         .map(|i| {
             let (row, column) = tile_rc(i % 1024);
@@ -6278,7 +6278,7 @@ fn a_scale_loop_keeps_every_datum() {
             assert_eq!(
                 got[j * 1024 + i],
                 want,
-                "tile {j}, datum {i} at ({row}, {column}): got {}, want {want}",
+                "tile {j}, element {i} at ({row}, {column}): got {}, want {want}",
                 got[j * 1024 + i]
             );
         }
@@ -6361,7 +6361,7 @@ fn a_broadcast_reads_a_packed_narrow_page() {
         let want = x[i] * -t[tile_index(row, 0)];
         assert_eq!(
             got[i], want,
-            "column mul from a packed page, datum {i} at ({row}, {column}): got {}, want {want}",
+            "column mul from a packed page, element {i} at ({row}, {column}): got {}, want {want}",
             got[i]
         );
     }
@@ -6416,7 +6416,7 @@ store 32,32 %bo [0] = %y
 copy 32,32 %out [0] = %bo [0]
 ";
 
-/// The whole softmax kernel on one tile: every datum against the host's
+/// The whole softmax kernel on one tile: every element against the host's
 /// `exp(x - max) / sum(exp(x - max))` down each column, and every column sums to
 /// one. The arithmetic is the hardware's — TF32 into the FPU, the SFPU's exp2
 /// body and reciprocal, the Matrix Unit's fold — so the comparison is a
@@ -6462,7 +6462,7 @@ fn softmax_runs_on_the_simulator() {
         let (row, column) = tile_rc(i);
         assert!(
             (got[i] - want[i]).abs() <= 2e-3,
-            "softmax, datum {i} at ({row}, {column}): got {}, want {}",
+            "softmax, element {i} at ({row}, {column}): got {}, want {}",
             got[i],
             want[i]
         );
@@ -6538,7 +6538,7 @@ endloop
 ";
 
 /// The whole `rms_norm` kernel at layer 0's shape: two tokens over the real
-/// hidden size (3072 = 96 tiles), every datum against the host's
+/// hidden size (3072 = 96 tiles), every element against the host's
 /// `x · rsqrt(mean(x²) + eps) · scale` with the config's `eps`. The factor goes
 /// through a packed accumulator and a `32,1` page, so the comparison is a
 /// tolerance, not an equality. The hidden size is the subject: 3072 is layer
@@ -6599,7 +6599,7 @@ fn rms_norm_runs_on_the_simulator() {
 
     // The arithmetic is the hardware's — TF32 into the FPU, the SFPU's
     // reciprocal, the Matrix Unit's fold — so this is a tolerance: the
-    // measured worst error is 1.8e-3 on datums of magnitude 4 or less, and
+    // measured worst error is 1.8e-3 on elements of magnitude 4 or less, and
     // 5e-3 catches a regression without hiding one.
     let mut worst = 0.0f32;
     let mut worst_at = (0usize, 0usize);
@@ -6630,12 +6630,12 @@ fn rms_norm_runs_on_the_simulator() {
 }
 
 /// A dense tile through a narrow operand: the row broadcast multiplies every
-/// row by the page's first row, and `ELWMUL` reproduces each datum exactly.
+/// row by the page's first row, and `ELWMUL` reproduces each element exactly.
 /// The Matrix Unit's multiply is sliced — one fidelity pass takes the top four
 /// mantissa bits of each operand — so a single pass is a five-bit product; the
 /// lowering runs tt-metal's `HiFi4`'s four phases and this pins all of them.
 #[test]
-fn a_narrow_multiply_keeps_every_datum() {
+fn a_narrow_multiply_keeps_every_element() {
     let ramp: Vec<f32> = (0..1024).map(|i| (i as f32 + 1.0) / 1024.0).collect();
     let ramp_bytes: Vec<u8> = ramp.iter().flat_map(|v| v.to_le_bytes()).collect();
     let mut narrow = vec![0.0f32; 1024];
@@ -6670,7 +6670,7 @@ copy 32,32 %out [0] = %bo [0]
     for i in 0..1024 {
         assert_eq!(
             got[i], ramp[i],
-            "narrow multiply, datum {i}: got {}, want {}",
+            "narrow multiply, element {i}: got {}, want {}",
             got[i], ramp[i]
         );
     }
@@ -6706,7 +6706,7 @@ copy 32,32 %out [0] = %bo [0]
     for i in 0..1024 {
         assert_eq!(
             got[i], ramp[i],
-            "narrow add, datum {i}: got {}, want {}",
+            "narrow add, element {i}: got {}, want {}",
             got[i], ramp[i]
         );
     }
@@ -6744,7 +6744,7 @@ copy 32,32 %out [0] = %bo [0]
     // operand leaves a zero tile: nothing of an earlier value survives the
     // phases.
     for (i, value) in got.iter().enumerate() {
-        assert_eq!(*value, 0.0, "multiply by zero, datum {i}: {value:e}");
+        assert_eq!(*value, 0.0, "multiply by zero, element {i}: {value:e}");
     }
 }
 
@@ -6795,7 +6795,7 @@ fn matmul_accumulates_into_one_dst() {
         assert_eq!(
             got[i],
             want_ab[i] + want_bc[i],
-            "a x b + b x c, datum {i} at ({row}, {column})"
+            "a x b + b x c, element {i} at ({row}, {column})"
         );
     }
 }
@@ -6852,7 +6852,7 @@ fn a_matmul_accumulates_over_a_k_loop() {
         assert_eq!(
             got[i],
             want_k0[i] + want_k1[i],
-            "k loop, datum {i} at ({row}, {column})"
+            "k loop, element {i} at ({row}, {column})"
         );
     }
 }
@@ -6909,8 +6909,8 @@ fn an_acc_is_reused_after_it_has_been_packed() {
         .map(|c| f32::from_le_bytes(c.try_into().unwrap()))
         .collect();
     for i in 0..1024 {
-        assert_eq!(got[i], want_ab[i], "first product, datum {i}");
-        assert_eq!(got[1024 + i], want_ac[i], "second product, datum {i}");
+        assert_eq!(got[i], want_ab[i], "first product, element {i}");
+        assert_eq!(got[1024 + i], want_ac[i], "second product, element {i}");
     }
 }
 
@@ -7049,7 +7049,7 @@ fn gate_proj_runs_over_a_full_grid() {
                 assert_eq!(
                     got[at],
                     want[at],
-                    "gate_proj tile ({m}, {n}), datum {i} at {:?}",
+                    "gate_proj tile ({m}, {n}), element {i} at {:?}",
                     tile_rc(i)
                 );
             }
@@ -7134,7 +7134,7 @@ fn gate_proj_throughput() {
 ///
 /// This program is tt-metal's block (`reader_bmm_tile_layout.cpp:76-113`)
 /// written out: eight reads with no wait between them and one barrier for all
-/// of them. The program does not name the hand-offs -- they are the compiler's
+/// of them. The program does not name the circular-buffer operations -- they are the compiler's
 /// -- it names the *pages*: `copy 32,32 %ba [3] = ...` fills page 3 of
 /// `%ba`, whose `buffer bf16 32,256` is eight 32x32 pages, and `sync_cbs`
 /// derives one `reserve 8` and one `push 8` around the run. The compute walks
@@ -7147,7 +7147,7 @@ fn gate_proj_throughput() {
 /// block and the math of the block before it overlap. One block deep, the two
 /// alternate and nothing is hidden.
 ///
-/// The eight reads are unrolled instead of looped because a mover has two loop
+/// The eight reads are unrolled instead of loop because a mover has two loop
 /// counters (`MOVER_PAIRS`) and the tile loop and the K-block loop are both
 /// real; the ROSCs' third nest would have no counter.
 fn gate_proj_blocked() -> String {
@@ -7246,7 +7246,7 @@ grid %nx,%ny
 /// A[2048,2048] bf16 times B[2048,16384] bf16 into a `f32` accumulator, over the
 /// whole 12x10 grid.
 ///
-/// Every page is `1.0`, so each output datum is exactly `K` and the result is
+/// Every page is `1.0`, so each output element is exactly `K` and the result is
 /// checked rather than just timed. The program is [`GATE_PROJ`] with the six
 /// sizes it is written against: `M` and `N` in tiles, `K` in k-steps, and `N` in
 /// tiles per row.
@@ -7401,7 +7401,7 @@ fn gate_proj_block(h: u32, w: u32) -> String {
 ///
 /// Two tiles is tt-metal's smallest useful `in0_block_w` here: one `wait`/`pop`
 /// per block over `h + w` reads for `h * w` MVMULs. A block of one tile is the
-/// control for the hand-off: it is the single-page cb that already runs on
+/// control for the circular-buffer operation: it is the single-page cb that already runs on
 /// the card.
 fn gate_proj_block_kb(h: u32, w: u32, kb: u32) -> String {
     let pages_a = kb * h;
@@ -7669,9 +7669,9 @@ fn unpack_bfp8_tile(page: &[u8]) -> Vec<f32> {
                 let base = row * 32 + tc * 16;
                 let exp = u32::from(page[(tr * 2 + tc) * 16 + i]);
                 for j in 0..16 {
-                    let datum = page[64 + (tr * 2 + tc) * 256 + i * 16 + j];
-                    let sign = u32::from(datum >> 7);
-                    let man = u32::from(datum & 0x7f);
+                    let element = page[64 + (tr * 2 + tc) * 256 + i * 16 + j];
+                    let sign = u32::from(element >> 7);
+                    let man = u32::from(element & 0x7f);
                     if man == 0 {
                         continue;
                     }
@@ -7710,7 +7710,7 @@ fn tilize_tile(values: &[f32]) -> Vec<f32> {
     out
 }
 
-/// The bf16 datum the compiler's `bf16::from_f32` writes: the high half of the
+/// The bf16 element the compiler's `bf16::from_f32` writes: the high half of the
 /// literal's f32 bits.
 fn pack_bf16(values: &[f32]) -> Vec<u8> {
     values
@@ -8319,7 +8319,7 @@ fn the_bfp8_residency_body_uses_the_model_dtypes() {
         "the 8 tiles are one section"
     );
     for forbidden in ["acc bf16", "param f32", "buffer f32", "buffer tf32"] {
-        assert!(!text.contains(forbidden), "no {forbidden:?} datum");
+        assert!(!text.contains(forbidden), "no {forbidden:?} element");
     }
     assert!(
         text.contains("expand %ba [%apages] [.., ..] from [0, ..]"),
@@ -8658,12 +8658,12 @@ fn a_bfp8_tile_round_trips_through_its_page() {
     let peak = w.iter().fold(0f32, |m, v| m.max(v.abs()));
     let mut worst = 0f32;
     for (i, (x, y)) in w.iter().zip(&read).enumerate() {
-        assert!(y.is_finite(), "datum {i}: {y}");
+        assert!(y.is_finite(), "element {i}: {y}");
         let err = (x - y).abs();
         worst = worst.max(err);
         // The shared exponent costs one bit of the group's peak, and the
         // mantissa rounds to seven bits.
-        assert!(err <= peak / 128.0, "datum {i}: {x} -> {y}, error {err}");
+        assert!(err <= peak / 128.0, "element {i}: {x} -> {y}, error {err}");
     }
     eprintln!("bfp8 round trip: worst |err| {worst:.3e}, peak {peak:.3e}");
 }
@@ -8673,7 +8673,7 @@ fn a_bfp8_tile_round_trips_through_its_page() {
 /// weight as bf16 and once as bfp8, on the same bf16 activation.
 ///
 /// The fixture is the checkpoint's first 32 output rows, dequantised to the
-/// bf16 datum the compiler's `bf16::from_f32` writes. The activation is a
+/// bf16 element the compiler's `bf16::from_f32` writes. The activation is a
 /// 5120-wide wave at the model's measured residual peak (`~200`); its rows are
 /// scaled by `1 + 0.01 r` so a row misplaced in the tile shows up.
 #[test]
@@ -8770,7 +8770,7 @@ fn a_bfp8_ffn_gate_projection_is_inside_the_tensor_budget() {
         .map(|c| f32::from_le_bytes(c.try_into().unwrap()))
         .collect();
     // The output is one page per tile, `m_tile * ncols + n_tile`; each page is
-    // in L1 face order, so `tile_rc` names the logical datum.
+    // in L1 face order, so `tile_rc` names the logical element.
     let mut exact = vec![0f64; M * ROWS];
     let mut peak = 0f64;
     for m_tile in 0..M / 32 {
@@ -9168,7 +9168,7 @@ fn a_tt_metal_kernel_matmuls_one_band() {
     // A's k tile `j` of every row is the bf16 value `j+1`, so each k block
     // contributes a different amount: a block that is lost, doubled or read
     // from the wrong page cannot add up to the answer. B is all ones, so an
-    // output datum is `32 * sum(j+1)`, the whole K sum.
+    // output element is `32 * sum(j+1)`, the whole K sum.
     let mut a: Vec<u8> = Vec::with_capacity(m * k * 2);
     for page in 0..m * k / 1024 {
         let bits = (((page % kt) + 1) as f32).to_bits() >> 16;
@@ -9448,7 +9448,7 @@ fn the_benchmark_program_compiles_and_fits() {
 /// tiles.
 ///
 /// A is all ones; B's tile column `n` is one when `n` is even and two when it
-/// is odd.  An output datum is therefore `32 * kt` or `64 * kt` by its column:
+/// is odd.  An output element is therefore `32 * kt` or `64 * kt` by its column:
 /// B read as `[N, K]` pairs the k tiles with the wrong columns and misses both
 /// values by orders of magnitude.
 ///
@@ -9711,14 +9711,14 @@ fn metalium_rs_h1_product_runs_on_the_card() {
 ///
 /// The big one is a card measurement: at 137 GFLOP it is far past the
 /// simulator's cycle budget, and a timeout there would say nothing about the
-/// kernel. This one walks one eight-page k block and checks every datum, which
+/// kernel. This one walks one eight-page k block and checks every element, which
 /// is what proves the pages of a block are the ones the compute reads.
 #[test]
 fn a_blocked_matmul_is_the_same_product() {
     const NX: u64 = 1;
     const NY: u64 = 1;
     // One output tile on one site: the blocked body still walks its eight-page
-    // block, and every datum of the product is checked.
+    // block, and every element of the product is checked.
     const M: usize = 32;
     const N: usize = 32;
     const K: usize = 256;
@@ -9759,16 +9759,16 @@ fn a_blocked_matmul_is_the_same_product() {
     for (m, n) in (0..mt).flat_map(|m| (0..nt).map(move |n| (m, n))) {
         for i in 0..1024 {
             let at = (m * nt + n) * 1024 + i;
-            assert_eq!(got[at], K as f32, "tile ({m}, {n}) datum {i}");
+            assert_eq!(got[at], K as f32, "tile ({m}, {n}) element {i}");
         }
     }
 }
 
-/// The reuse block's arithmetic, every datum checked.
+/// The reuse block's arithmetic, every element checked.
 ///
 /// The grid is dealt whole blocks here (four of them on four sites), so no
 /// output tile is left to a core that does not exist, which is what lets the
-/// test check every datum rather than tile 0.
+/// test check every element rather than tile 0.
 /// The reuse block's arithmetic on the simulator: `load ... = %ba [p]` names
 /// each page of the block, and `sync_cbs` derives one `wait`/`pop` of the whole
 /// block from the pages the body reads.
@@ -9777,7 +9777,7 @@ fn a_block_matmul_is_the_same_product() {
     const NX: u64 = 1;
     const NY: u64 = 1;
     // One 2x2 block on one site: the block's arithmetic, the page order and
-    // every output datum are unchanged.
+    // every output element are unchanged.
     const M: usize = 64;
     const N: usize = 64;
     const K: usize = 64;
@@ -9819,14 +9819,14 @@ fn a_block_matmul_is_the_same_product() {
     for (m, n) in (0..mt).flat_map(|m| (0..nt).map(move |n| (m, n))) {
         for i in 0..1024 {
             let at = (m * nt + n) * 1024 + i;
-            assert_eq!(got[at], K as f32, "tile ({m}, {n}) datum {i}");
+            assert_eq!(got[at], K as f32, "tile ({m}, {n}) element {i}");
         }
     }
 }
 
 /// One `acc f32 64,64` block: the accumulator, the operand loads and the spill
 /// are block ops, repeated per tile in `lower` (a tile is the 1x1 case). A
-/// 2x2-tile product with `in0_block_w = 4`, every datum checked.
+/// 2x2-tile product with `in0_block_w = 4`, every element checked.
 #[test]
 fn a_block_accumulator_matmuls_two_by_two() {
     const M: usize = 64;
@@ -9932,7 +9932,7 @@ fn a_blocked_matmul_runs_on_one_tile() {
 /// so one tile exercises the whole cb protocol: two cbs two blocks deep, a
 /// block `wait`/`pop` of four pages, four `Dst` accumulators and four packs to
 /// the output cb. The grid is 1x1 and the work is one block, so a deadlock
-/// costs one tile, not the 12x10 dispatcher, and every datum of the 64x64
+/// costs one tile, not the 12x10 dispatcher, and every element of the 64x64
 /// product is checked. This is the shape to debug a protocol on; the big test
 /// is only the rate.
 /// The 2x2 program is simulator-correct and address-clean (`nblocks` counts
@@ -9985,7 +9985,7 @@ fn a_block_matmul_runs_on_one_tile() {
 ///
 /// `SKAM_BH`, `SKAM_BW` and `SKAM_BKB` are the block's rows, its columns and
 /// its k width (`in0_block_w`). At (1, 1, 1) the program is the single-page
-/// cb the card already runs; at (2, 2, 2) it is the hanging one. Every datum
+/// cb the card already runs; at (2, 2, 2) it is the hanging one. Every element
 /// is checked, so a variant that runs also says whether its pages are right.
 /// The grid is 1x1: whatever the block does is one tile's protocol.
 #[ignore = "driven by hand on the card while bisecting the 2x2 block"]
@@ -10033,7 +10033,7 @@ fn a_block_protocol_bisect() {
     for (m, n) in (0..mt).flat_map(|m| (0..nt).map(move |n| (m, n))) {
         for i in 0..1024 {
             let at = (m * nt + n) * 1024 + i;
-            assert_eq!(got[at], K as f32, "tile ({m}, {n}) datum {i}");
+            assert_eq!(got[at], K as f32, "tile ({m}, {n}) element {i}");
         }
     }
 }
@@ -10102,7 +10102,7 @@ fn a_block_matmul_runs_on_the_card() {
 ///
 /// - *full*: the gate projection as written;
 /// - *movement*: the same, with the `matmul` replaced by an add, so the page
-///   loads, the cb hand-offs and the DRAM traffic are all still there but the
+///   loads, the cb operations and the DRAM traffic are all still there but the
 ///   FPU does nothing;
 /// - *floor*: one page written per core and nothing else, which is the cost of
 ///   the launch machinery itself (barriers, argument staging, dispatch).
@@ -10208,7 +10208,7 @@ grid %nx,%ny
 #[ignore = "red 2026-11-25: INTERNAL_BUG expand-arrival; fix-owned, un-ignore on green gate"]
 fn a_row_fans_out_from_its_leader() {
     // Two cores in one row: the smallest grid with a receiver beside the row's
-    // leader. Every output datum is still compared.
+    // leader. Every output element is still compared.
     const NX: u64 = 2;
     const NY: u64 = 1;
     const EXPAND: &str = "\
@@ -10230,8 +10230,8 @@ grid %nx,%ny
     // Page order, one tile per core: the copy moves a page whole, so the
     // reference needs no layout of its own.
     let mut input = vec![0f32; ntiles * 1024];
-    for (at, datum) in input.iter_mut().enumerate() {
-        *datum = at as f32;
+    for (at, element) in input.iter_mut().enumerate() {
+        *element = at as f32;
     }
     let bytes: Vec<u8> = input.iter().flat_map(|v| v.to_le_bytes()).collect();
     let out = run_kernel_scalars(EXPAND, &[], &[&bytes], ntiles * 1024 * 4);
@@ -10247,7 +10247,7 @@ grid %nx,%ny
                 assert_eq!(
                     got[at + i],
                     input[leader * 1024 + i],
-                    "core ({x},{y}) datum {i} is not its row leader's page"
+                    "core ({x},{y}) element {i} is not its row leader's page"
                 );
             }
         }
@@ -10336,7 +10336,7 @@ grid %nx,%ny
 #[ignore = "red 2026-11-25: INTERNAL_BUG expand-arrival; fix-owned, un-ignore on green gate"]
 fn only_the_leaders_read_the_parameter() {
     // Two cores in one row: one leader reads, one receiver gets the page only
-    // by multicast. Every output datum is still compared.
+    // by multicast. Every output element is still compared.
     const NX: u64 = 2;
     const NY: u64 = 1;
     const LEADERS_READ: &str = "\
@@ -10356,8 +10356,8 @@ grid %nx,%ny
 ";
     let ntiles = (NX * NY) as usize;
     let mut input = vec![0f32; ntiles * 1024];
-    for (at, datum) in input.iter_mut().enumerate() {
-        *datum = at as f32;
+    for (at, element) in input.iter_mut().enumerate() {
+        *element = at as f32;
     }
     let bytes: Vec<u8> = input.iter().flat_map(|v| v.to_le_bytes()).collect();
     let out = run_kernel_scalars(LEADERS_READ, &[], &[&bytes], ntiles * 1024 * 4);
@@ -10373,7 +10373,7 @@ grid %nx,%ny
                 assert_eq!(
                     got[at + i],
                     input[leader * 1024 + i],
-                    "core ({x},{y}) datum {i} is not its row leader's page"
+                    "core ({x},{y}) element {i} is not its row leader's page"
                 );
             }
         }
@@ -10386,7 +10386,7 @@ grid %nx,%ny
 #[ignore = "red 2026-11-25: INTERNAL_BUG expand-arrival; fix-owned, un-ignore on green gate"]
 fn a_column_fans_out_from_its_leader() {
     // Two cores in one column: the smallest grid with a receiver below the
-    // column's leader. Every output datum is still compared.
+    // column's leader. Every output element is still compared.
     const NX: u64 = 1;
     const NY: u64 = 2;
     const EXPAND: &str = "\
@@ -10406,8 +10406,8 @@ grid %nx,%ny
 ";
     let ntiles = (NX * NY) as usize;
     let mut input = vec![0f32; ntiles * 1024];
-    for (at, datum) in input.iter_mut().enumerate() {
-        *datum = at as f32;
+    for (at, element) in input.iter_mut().enumerate() {
+        *element = at as f32;
     }
     let bytes: Vec<u8> = input.iter().flat_map(|v| v.to_le_bytes()).collect();
     let out = run_kernel_scalars(EXPAND, &[], &[&bytes], ntiles * 1024 * 4);
@@ -10423,7 +10423,7 @@ grid %nx,%ny
                 assert_eq!(
                     got[at + i],
                     input[leader * 1024 + i],
-                    "core ({x},{y}) datum {i} is not its column leader's page"
+                    "core ({x},{y}) element {i} is not its column leader's page"
                 );
             }
         }
@@ -10455,8 +10455,8 @@ grid %nx,%ny
 ";
     let ntiles = (NX * NY) as usize;
     let mut input = vec![0f32; ntiles * 1024];
-    for (at, datum) in input.iter_mut().enumerate() {
-        *datum = at as f32;
+    for (at, element) in input.iter_mut().enumerate() {
+        *element = at as f32;
     }
     let bytes: Vec<u8> = input.iter().flat_map(|v| v.to_le_bytes()).collect();
     let out = run_kernel_scalars(EXPAND, &[], &[&bytes], ntiles * 1024 * 4);
@@ -10471,7 +10471,7 @@ grid %nx,%ny
             assert_eq!(
                 got[t * 1024 + i],
                 input[leader * 1024 + i],
-                "tile {t} datum {i} is not the grid leader's page"
+                "tile {t} element {i} is not the grid leader's page"
             );
         }
     }
@@ -10546,7 +10546,7 @@ endloop
             assert_eq!(
                 got[at],
                 want[i],
-                "page {page}, datum {i} at {:?}",
+                "page {page}, element {i} at {:?}",
                 tile_rc(i)
             );
         }
@@ -10583,12 +10583,12 @@ copy 32,32 %out [0] = %bo [0]
         let err = (y - want).abs() / want.abs().max(1.0);
         assert!(
             err < 1e-5,
-            "datum {i}: 2^{x} = {y}, wanted {want} (rel {err})"
+            "element {i}: 2^{x} = {y}, wanted {want} (rel {err})"
         );
     }
 }
 
-/// One loaded tile through a unary op and back, every datum compared against a
+/// One loaded tile through a unary op and back, every element compared against a
 /// host reference within `tol` relative error (denominated by `max(1, |want|)`).
 fn check_unary(program: &str, host: &[f32], want: impl Fn(f32) -> f32, tol: f32, what: &str) {
     let input: Vec<u8> = host.iter().flat_map(|v| v.to_le_bytes()).collect();
@@ -10602,7 +10602,7 @@ fn check_unary(program: &str, host: &[f32], want: impl Fn(f32) -> f32, tol: f32,
         let err = (y - want).abs() / want.abs().max(1.0);
         assert!(
             err <= tol,
-            "{what}: datum {i}: f({x}) = {y}, wanted {want} (rel {err} > {tol})"
+            "{what}: element {i}: f({x}) = {y}, wanted {want} (rel {err} > {tol})"
         );
     }
 }
@@ -10699,7 +10699,7 @@ copy 32,32 %out [0] = %bo [0]
         let err = (y - want).abs() / want.abs().max(1.0);
         assert!(
             err <= 1e-6,
-            "div: datum {i} = {y}, wanted {want} (rel {err})"
+            "div: element {i} = {y}, wanted {want} (rel {err})"
         );
     }
 }
@@ -10837,7 +10837,7 @@ fn gelu_runs_on_the_simulator() {
 
 /// The same chains in a bf16 kernel: the constants at the tile's dtype, a
 /// 16-bit `Dst`, and every stage stored as bf16 — so the oracle is the f32 rule
-/// on the widened input and the comparison is a tolerance (one bf16 datum per
+/// on the widened input and the comparison is a tolerance (one bf16 element per
 /// stage is 2^-7 relative).
 fn bf16_activation_program(chain: &str) -> String {
     format!(
@@ -10877,7 +10877,7 @@ fn check_bf16_activation(name: &str, chain: &str, want: impl Fn(f32) -> f32, tol
         worst = worst.max(err);
         assert!(
             err <= tol,
-            "{name}: datum {i} of {x}: got {got}, want {expect} (rel {err} > {tol})"
+            "{name}: element {i} of {x}: got {got}, want {expect} (rel {err} > {tol})"
         );
     }
     eprintln!("bf16 {name}: worst relative error {worst}");
@@ -11052,7 +11052,7 @@ fn bf16_sum_row_over_many_tiles() {
         .chunks_exact(2)
         .map(|c| widen_bf16(u16::from_le_bytes(c.try_into().unwrap())))
         .collect();
-    // The oracle mirrors the datapath: each lane's square is a bf16 datum
+    // The oracle mirrors the datapath: each lane's square is a bf16 element
     // (the SFPU's truncating store), the 96-tile fold accumulates in f32
     // (the Matrix Unit's `fp32_acc` path, exact here), and only the final
     // pack rounds to bf16. Tolerance is two bf16 ulps of the want.
@@ -11421,7 +11421,7 @@ fn probe_bf16_row_fold() {
         assert_eq!(v, want, "f32 computed n1 row {row}");
     }
     eprintln!(
-        "f32 first datums: {:?}",
+        "f32 first elements: {:?}",
         out[0..32]
             .chunks_exact(4)
             .map(|c| f32::from_le_bytes(c.try_into().unwrap()))
@@ -11469,7 +11469,7 @@ fn probe_bf16_row_fold() {
         .map(|c| f32::from_le_bytes(c.try_into().unwrap()))
         .collect();
     for i in 0..1024 {
-        assert_eq!(stored[i], tiled_sq[i], "the packed square at datum {i}");
+        assert_eq!(stored[i], tiled_sq[i], "the packed square at element {i}");
     }
 }
 
@@ -11624,7 +11624,7 @@ copy 32,32 %out [0] = %bo [0]
 ";
 
 /// `softmax` down a tile's columns in a bf16 kernel: the fold is 32 terms, so
-/// the truncations stay small; every datum is checked against the host's
+/// the truncations stay small; every element is checked against the host's
 /// column softmax of the widened input, and each column sums to one.
 #[test]
 fn bf16_softmax_runs_on_the_simulator() {
@@ -11672,7 +11672,7 @@ fn bf16_softmax_runs_on_the_simulator() {
         // bf16 data between instructions. Measured worst is 7.6e-4.
         assert!(
             error <= 2e-3,
-            "bf16 softmax, datum {i} at ({row}, {column}): got {}, want {}",
+            "bf16 softmax, element {i} at ({row}, {column}): got {}, want {}",
             got[i],
             want[i]
         );
@@ -11693,7 +11693,7 @@ fn bf16_softmax_runs_on_the_simulator() {
 /// drains. No compute role runs.
 ///
 /// A parameter is a tiled plane, so a row is not contiguous in it: row `r` of
-/// page `p` is sixteen datums in each of the page's first two faces, and the
+/// page `p` is sixteen elements in each of the page's first two faces, and the
 /// gather moves those two halves. That is also why the ids page is written the
 /// way a tile holds row 0.
 const GATHER: &str = "\
@@ -11712,10 +11712,10 @@ copy 32,32 %out [0] = %wb [0]
 #[test]
 fn a_gather_is_pure_data_movement() {
     // A token's embedding is one 32x32 tile, so its row base is `token * 32`
-    // rows of 32 datums; the weight is 32 tiles of rows.
+    // rows of 32 elements; the weight is 32 tiles of rows.
     let tokens: Vec<i32> = (0..32).map(|lane| ((lane * 7 + 3) % 32) as i32).collect();
     let rows: Vec<i32> = tokens.iter().map(|token| token * 32).collect();
-    // The ids are row 0 of one tiled page: sixteen datums in each of its first
+    // The ids are row 0 of one tiled page: sixteen elements in each of its first
     // two faces.
     let mut ids_page = vec![0i32; 1024];
     ids_page[..16].copy_from_slice(&rows[..16]);
@@ -11735,7 +11735,7 @@ fn a_gather_is_pure_data_movement() {
             assert_eq!(
                 got[tile_index(lane, column)],
                 w[token as usize * 1024 + tile_index(0, column)],
-                "lane {lane} datum {column}"
+                "lane {lane} element {column}"
             );
         }
     }
@@ -11743,9 +11743,9 @@ fn a_gather_is_pure_data_movement() {
 
 /// The scatter half of a narrow parameter access: a row read out of one page is
 /// written back into another at a row of its own. A parameter is tile-major, so
-/// the write is two face rows too, sixteen datums each — and a write needs only
+/// the write is two face rows too, sixteen elements each — and a write needs only
 /// its two addresses congruent mod 16, which is why the scatter is the half that
-/// a 16-bit datum can do.
+/// a 16-bit element can do.
 ///
 /// The output page is seeded from a zero page first: a reader copy runs before
 /// the writer's, so a page the writer touches has to be filled by the writer
@@ -11792,12 +11792,12 @@ fn a_row_scatter_writes_a_parameter_in_the_tile_layout() {
     }
 }
 
-/// `%y = transpose %x`: datum `(row, column)` of the result is datum
+/// `%y = transpose %x`: element `(row, column)` of the result is element
 /// `(column, row)` of the source, and the four 16x16 faces move with the
 /// elements (face `(fr, fc)` becomes face `(fc, fr)`). This is tt-metal's
 /// `transpose_tile` for a 16-bit source: the unpacker does the whole transpose
-/// while it fills `SrcA`, and the datacopy into `Dst` widens the bf16 datum
-/// exactly. The transpose is a bit move, so every datum must match exactly.
+/// while it fills `SrcA`, and the datacopy into `Dst` widens the bf16 element
+/// exactly. The transpose is a bit move, so every element must match exactly.
 #[test]
 fn transpose_runs_on_the_simulator() {
     if bf16_to_dst_skip("the bf16 transpose") {
@@ -11833,7 +11833,7 @@ copy 32,32 %pout [0] = %bout [0]
             assert_eq!(
                 got[tile_index(row, column)],
                 x[tile_index(column, row)],
-                "datum ({row}, {column})"
+                "element ({row}, {column})"
             );
         }
     }
@@ -11842,7 +11842,7 @@ copy 32,32 %pout [0] = %bout [0]
 /// The standalone 32-bit transpose, two pages: tt-metal's `transpose_tile`
 /// 32-bit arm (`hw/inc/api/compute/transpose.h:129-134`) — unpack each face to
 /// `Dst` with `transpose_of_faces`, publish the dummy `SrcB`/`SrcA` valid, then
-/// `transpose_dest_32b<false>` in place. `f32` is a raw 32-bit datum, so the
+/// `transpose_dest_32b<false>` in place. `f32` is a raw 32-bit element, so the
 /// integer page must come back exactly; the full-mantissa page measures whether
 /// the half-pass leaves the value bit-exact or tf32-rounded.
 #[test]
@@ -11881,14 +11881,14 @@ endloop
         y
     };
 
-    // Integers: the transpose is a bit move, so every datum is exact.
+    // Integers: the transpose is a bit move, so every element is exact.
     let x: Vec<f32> = (0..2048).map(|i| (i % 2001) as f32 - 1000.0).collect();
     let want = transposed(&x);
     let got = run(&x);
     for i in 0..x.len() {
         assert_eq!(
             got[i], want[i],
-            "integer datum {i}: got {}, want {}",
+            "integer element {i}: got {}, want {}",
             got[i], want[i]
         );
     }
@@ -12160,7 +12160,7 @@ copy 32,32 %pout [0] = %bo [0]
         let (row, column) = tile_rc(i);
         assert_eq!(
             got[i], want[i],
-            "integer q @ kᵀ, datum {i} at ({row}, {column}): got {}, want {}",
+            "integer q @ kᵀ, element {i} at ({row}, {column}): got {}, want {}",
             got[i], want[i]
         );
     }
@@ -12528,7 +12528,7 @@ fn softmax_then_attention_times_v_runs_on_the_simulator() {
     for (i, expected) in want.iter().enumerate() {
         assert!(
             (got[i] - expected).abs() <= 5e-3 * expected.abs().max(1.0),
-            "attention times V, datum {i}: got {}, want {expected}",
+            "attention times V, element {i}: got {}, want {expected}",
             got[i]
         );
     }
@@ -12627,7 +12627,7 @@ fn swiglu_runs_on_the_simulator() {
     for (i, expected) in want.iter().enumerate() {
         assert!(
             (got[i] - expected).abs() <= 2e-2 * expected.abs().max(1.0),
-            "swiglu, datum {i}: got {}, want {expected}",
+            "swiglu, element {i}: got {}, want {expected}",
             got[i]
         );
     }
@@ -12638,7 +12638,7 @@ fn swiglu_runs_on_the_simulator() {
 ///
 /// It is refused, and the refusal is the point. A NoC read needs its two
 /// addresses congruent mod 64 (tt-isa's `dm::error::ALIGNMENT`, `dram::ALIGN`:
-/// a write needs only mod 16). A row's half is sixteen datums — 64 bytes of
+/// a write needs only mod 16). A row's half is sixteen elements — 64 bytes of
 /// f32, but 32 bytes of bf16 — and an odd bf16 row sits at a 32-byte offset in
 /// its page, which no fixed L1 placement can match. So `copy 1,32` of a bf16
 /// parameter is `TT_TODO_ACCESS_SHAPE`, not an undefined request. A bf16 row
@@ -12923,7 +12923,7 @@ fn gate_proj_mcast(h: u32, w: u32, kb: u32) -> String {
     s
 }
 
-/// The multicast reuse matmul: every output datum is `K`, over four sites, with
+/// The multicast reuse matmul: every output element is `K`, over four sites, with
 /// each row band's A pages read once and fanned out along the row and each
 /// column band's B pages fanned out down the column.
 #[test]
@@ -12935,7 +12935,7 @@ fn a_multicast_matmul_is_the_same_product() {
     // Four sites is the smallest grid with a multicast group real: A is read
     // by a row's leader and fanned to its row, B by a column's leader and
     // fanned to its column, so every site but the leader reads another core's
-    // page. Every output datum is still compared.
+    // page. Every output element is still compared.
     const M: usize = 32 * 2 * 2;
     const N: usize = 32 * 2 * 2;
     // One k tile: one k block of the program's one tile.
@@ -12970,7 +12970,7 @@ fn a_multicast_matmul_is_the_same_product() {
     for (m, n) in (0..mt).flat_map(|m| (0..nt).map(move |n| (m, n))) {
         for i in 0..1024 {
             let at = (m * nt + n) * 1024 + i;
-            assert_eq!(got[at], K as f32, "tile ({m}, {n}) datum {i}");
+            assert_eq!(got[at], K as f32, "tile ({m}, {n}) element {i}");
         }
     }
 }
@@ -13035,7 +13035,7 @@ fn a_multicast_matmul_runs_on_the_card() {
     for (m, n) in (0..mt).flat_map(|m| (0..nt).map(move |n| (m, n))) {
         for i in 0..1024 {
             let at = (m * nt + n) * 1024 + i;
-            assert_eq!(got[at], k as f32, "tile ({m}, {n}) datum {i}");
+            assert_eq!(got[at], k as f32, "tile ({m}, {n}) element {i}");
         }
     }
     let per = elapsed / u32::try_from(launches).unwrap_or(1);
@@ -13088,7 +13088,7 @@ copy 32,32 %out [0] = %bc [0]
 /// The block accumulator crossing a k loop through L1: the same spill as
 /// [`a_spilled_accumulator_keeps_the_whole_k_sum`], with `acc f32 64,64` and
 /// block operands. The four tiles are one section, so the reload, the math and
-/// the pack move them as one hand-off per iteration.
+/// the pack move them as one circular-buffer operation per iteration.
 const BLOCK_SPILL_K_LOOP: &str = "\
 grid 1,1
 %in = param bf16 16384
@@ -13145,8 +13145,8 @@ fn a_block_accumulator_crosses_a_k_loop() {
         distinct
     );
     eprintln!("first 8: {:?}", &got[..8]);
-    for (i, datum) in got.iter().enumerate() {
-        assert_eq!(*datum, 256.0, "datum {i} is the whole K sum");
+    for (i, element) in got.iter().enumerate() {
+        assert_eq!(*element, 256.0, "element {i} is the whole K sum");
     }
 }
 
@@ -13161,8 +13161,8 @@ fn a_spilled_accumulator_keeps_the_whole_k_sum() {
         .chunks_exact(4)
         .map(|c| f32::from_le_bytes(c.try_into().unwrap()))
         .collect();
-    for (i, datum) in got.iter().enumerate() {
-        assert_eq!(*datum, 64.0, "datum {i} is the whole K sum");
+    for (i, element) in got.iter().enumerate() {
+        assert_eq!(*element, 64.0, "element {i} is the whole K sum");
     }
 }
 
@@ -13381,7 +13381,7 @@ fn gate_proj_mcast_band(h: u32, w: u32, kb: u32) -> String {
     s
 }
 /// The 4x4 band with the spill, on the simulator: each core reads its four 2x2
-/// subblocks' partials back from L1 and every output datum is still the whole K
+/// subblocks' partials back from L1 and every output element is still the whole K
 /// sum. A 4x4 band already asks for 16 accumulators, twice the eight `Dst`
 /// slots, so the band can only cross the k loop in L1.
 #[test]
@@ -13434,7 +13434,7 @@ fn a_small_band_scratch() {
     for (m, n) in (0..mt).flat_map(|m| (0..nt).map(move |n| (m, n))) {
         for i in 0..1024 {
             let at = (m * nt + n) * 1024 + i;
-            assert_eq!(got[at], K as f32, "tile ({m}, {n}) datum {i}");
+            assert_eq!(got[at], K as f32, "tile ({m}, {n}) element {i}");
         }
     }
 }
@@ -13446,7 +13446,7 @@ fn a_banded_multicast_matmul_is_the_same_product() {
     const NY: u64 = 2;
     // Bands of 2x2 tiles per core on the smallest grid with a real multicast
     // group: each row's band is read once and fanned along the row, each
-    // column's down the column. Every output datum is still compared.
+    // column's down the column. Every output element is still compared.
     const M: usize = 32 * 2 * 2;
     const N: usize = 32 * 2 * 2;
     let k: usize = std::env::var("SKAM_K")
@@ -13504,7 +13504,7 @@ fn a_banded_multicast_matmul_is_the_same_product() {
     for (m, n) in (0..mt).flat_map(|m| (0..nt).map(move |n| (m, n))) {
         for i in 0..1024 {
             let at = (m * nt + n) * 1024 + i;
-            assert_eq!(got[at], K as f32, "tile ({m}, {n}) datum {i}");
+            assert_eq!(got[at], K as f32, "tile ({m}, {n}) element {i}");
         }
     }
 }
@@ -13651,7 +13651,7 @@ copy 32,32 %out [0] = %bo [0]
         "upload next pages: {}",
         take_error(&free, err)
     );
-    // Every A datum is 1, so a tile of ones against a tile of ones is 32.
+    // Every A element is 1, so a tile of ones against a tile of ones is 32.
     let ones: Vec<u8> = one.iter().cycle().take(1024 * 2).copied().collect();
     assert_eq!(
         unsafe { h2d(activation, ones.as_ptr(), ones.len(), &mut err) },
@@ -13735,7 +13735,7 @@ copy 32,32 %out [0] = %bo [0]
         assert_eq!(
             *value,
             32.0,
-            "datum {i}: tile {T} (page {P}, half 1, byte offset {}) read {value}, not 32; \
+            "element {i}: tile {T} (page {P}, half 1, byte offset {}) read {value}, not 32; \
              one page low is {low_bits:#x} x 32, one page high is {high_bits:#x} x 32",
             T * 2048,
         );
@@ -13838,9 +13838,9 @@ copy 32,32 %out [0] = %bo [0]
     // reads name.
     let mut pages = vec![0u8; NEXT_PAGES * PAGE];
     for page in 0..NEXT_PAGES {
-        let datum = truncate_to_bf16((page + 1) as f32).to_le_bytes();
+        let element = truncate_to_bf16((page + 1) as f32).to_le_bytes();
         for half in pages[page * PAGE + PAGE / 2..(page + 1) * PAGE].chunks_exact_mut(2) {
-            half.copy_from_slice(&datum);
+            half.copy_from_slice(&element);
         }
     }
     assert_eq!(
@@ -13892,7 +13892,7 @@ copy 32,32 %out [0] = %bo [0]
             assert_eq!(
                 value,
                 want,
-                "page {page} (byte offset {}) datum {i} read {value}, not {want}",
+                "page {page} (byte offset {}) element {i} read {value}, not {want}",
                 page * PAGE
             );
         }
@@ -13906,7 +13906,7 @@ copy 32,32 %out [0] = %bo [0]
     );
 }
 
-/// One site's weight stream. `block` is how many tiles one hand-off moves: one
+/// One site's weight stream. `block` is how many tiles one circular-buffer operation moves: one
 /// is the shape a `load` against a parameter produces today (a page a request,
 /// a publish a page), and eight is tt-metal's reader block
 /// (`reader_bmm_tile_layout.cpp:76-113`), written out the way
@@ -13994,7 +13994,7 @@ fn weight_stream_sites(block: u32, nx: u64, ny: u64, per: u64) -> (String, Vec<u
     (program, scalars, out)
 }
 
-/// One weight stream, `block` tiles a hand-off, over the sites the grid names.
+/// One weight stream, `block` tiles a circular-buffer operation, over the sites the grid names.
 ///
 /// The launch's fixed cost (firmware start, staging) is removed by measuring two
 /// lengths and taking the difference: `per` tiles a site and twice that, so the
@@ -14079,7 +14079,7 @@ fn a_weight_stream_reads_at_the_cards_rate() {
     }
 }
 
-/// The same rungs, eight tiles a hand-off: the block's pages are laid
+/// The same rungs, eight tiles a circular-buffer operation: the block's pages are laid
 /// channel-major, which is the shape only a real channel run rewards.
 ///
 /// `TT_HARDWARE=1 cargo test --test e2e a_blocked_weight_stream_reads_at_the_cards_rate -- --exact --nocapture`
@@ -14211,7 +14211,7 @@ copy 32,32 %out [15] = %cb [15]
             assert_eq!(
                 got[page * 1024 + i],
                 want,
-                "page {page}, datum {i} is not the page the reader named"
+                "page {page}, element {i} is not the page the reader named"
             );
         }
     }
@@ -14269,7 +14269,7 @@ grid 1,1
             assert_eq!(
                 got[(3 + page) * 1024 + i],
                 want,
-                "block page {page} (tensor page {}), datum {i} is not the page the reader named",
+                "block page {page} (tensor page {}), element {i} is not the page the reader named",
                 3 + page
             );
         }
@@ -14297,13 +14297,13 @@ fn a_sixteen_page_block_reads_the_same_values_as_one_page() {
         let mut program = format!(
             "\
 grid 1,1
-%in = param bf16 {datums}
-%out = param bf16 {datums}
+%in = param bf16 {elements}
+%out = param bf16 {elements}
 %cb = buffer bf16 32,{tile_rows}
 %one = const i32 1
 %p0 = const i32 0
 ",
-            datums = PAGES * 1024,
+            elements = PAGES * 1024,
             tile_rows = 32 * block
         );
         let mut previous = "%p0".to_string();
@@ -14329,7 +14329,7 @@ grid 1,1
                 assert_eq!(
                     got[page * 1024 + i],
                     want,
-                    "block {block}, page {page}, datum {i} is not the page the reader named"
+                    "block {block}, page {page}, element {i} is not the page the reader named"
                 );
             }
         }
@@ -15016,7 +15016,7 @@ fn a_repeat_launch_points_every_worker_at_its_own_ring_slot() {
         for (i, (x, y)) in host.iter().zip(&got).enumerate() {
             assert_eq!(
                 *y, -*x,
-                "launch {launch_index} datum {i}: {x} negated is {}",
+                "launch {launch_index} element {i}: {x} negated is {}",
                 -*x
             );
         }
@@ -15421,7 +15421,7 @@ fn the_ring_switches_modules_with_outstanding_slots() {
             .collect();
         for (i, (x, y)) in host.iter().zip(&got).enumerate() {
             let want = if which == 0 { -*x } else { *x + 1.5 };
-            assert_eq!(*y, want, "module {which}, slot {slot}, datum {i}");
+            assert_eq!(*y, want, "module {which}, slot {slot}, element {i}");
         }
     }
 
@@ -15606,11 +15606,11 @@ grid %nx,%ny
             take_error(&free, err)
         );
         for (page, chunk) in back.chunks_exact(4096).enumerate() {
-            for (datum, word) in chunk.chunks_exact(4).enumerate() {
+            for (element, word) in chunk.chunks_exact(4).enumerate() {
                 let got = f32::from_le_bytes(word.try_into().unwrap());
                 assert_eq!(
                     got, constants[which],
-                    "module {which} on {nx}x{ny}, page {page}, datum {datum}: another module's program ran on this tile"
+                    "module {which} on {nx}x{ny}, page {page}, element {element}: another module's program ran on this tile"
                 );
             }
         }
@@ -15657,11 +15657,11 @@ grid %nx,%ny
             take_error(&free, err)
         );
         for (page, chunk) in back.chunks_exact(4096).enumerate() {
-            for (datum, word) in chunk.chunks_exact(4).enumerate() {
+            for (element, word) in chunk.chunks_exact(4).enumerate() {
                 let got = f32::from_le_bytes(word.try_into().unwrap());
                 assert_eq!(
                     got, constants[which],
-                    "control module {which} on {nx}x{ny}, page {page}, datum {datum}: the full path did not run this module"
+                    "control module {which} on {nx}x{ny}, page {page}, element {element}: the full path did not run this module"
                 );
             }
         }
@@ -15806,7 +15806,7 @@ fn glue_probe_source(k: usize, t: usize) -> usize {
     }
 }
 
-/// The glue probe at ttsim: one launch, every output datum compared with its
+/// The glue probe at ttsim: one launch, every output element compared with its
 /// source page. A page that arrives one trip late is the next trip's source.
 #[test]
 fn a_copy_index_page_stays_in_its_trip() {
@@ -16029,9 +16029,9 @@ grid 1,1
 /// A band's quotient and remainder decide which item every site owns, so one
 /// wrong value is a lost item or an item two sites write. This pins the scalar
 /// `div`/`mod` for the divisors a band uses (`4`, `6`, `8`, `32`) over
-/// `t = 0..272`, split between two sites, and compares every written datum bit
+/// `t = 0..272`, split between two sites, and compares every written element bit
 /// for bit (`to_bits`) against the host. The quotient is the row index the card
-/// reads, so its value is the datum that comes back; a row unit (32 datums) is
+/// reads, so its value is the element that comes back; a row unit (32 elements) is
 /// the smallest narrow access a parameter copy moves, so each computed value is
 /// written as one row and every lane of it is checked. 2 176 result rows, each
 /// read into L1 and written out: 4 352 row copies (8 results a trip over 272
@@ -16170,7 +16170,7 @@ fn i32_divide_and_remainder_are_exact_at_band_values() {
         .collect();
     assert!(
         bad.is_empty(),
-        "{} of {} datums differ from the host's div/mod, first {:?}",
+        "{} of {} elements differ from the host's div/mod, first {:?}",
         bad.len(),
         got.len(),
         bad.first()
@@ -16227,8 +16227,8 @@ fn the_band_prologue_covers_every_item_once() {
 
     let mut input = vec![0f32; MAX_SITES * PAGE];
     for site in 0..MAX_SITES {
-        for datum in &mut input[site * PAGE..(site + 1) * PAGE] {
-            *datum = (site + 1) as f32;
+        for element in &mut input[site * PAGE..(site + 1) * PAGE] {
+            *element = (site + 1) as f32;
         }
     }
     let bytes: Vec<u8> = input.iter().flat_map(|v| v.to_le_bytes()).collect();
@@ -16273,11 +16273,11 @@ fn the_band_prologue_covers_every_item_once() {
                 "{items}/{sites}: item {t} is in no band"
             );
             let want = (owner[t] + 1) as f32;
-            for datum in 0..PAGE {
-                let got = got[t * PAGE + datum];
+            for element in 0..PAGE {
+                let got = got[t * PAGE + element];
                 assert_eq!(
                     got, want,
-                    "{items}/{sites}: item {t} datum {datum} holds {got}, want site {want}"
+                    "{items}/{sites}: item {t} element {element} holds {got}, want site {want}"
                 );
             }
         }
@@ -16287,8 +16287,8 @@ fn the_band_prologue_covers_every_item_once() {
 /// The cross-trip body: a page out of the one cb page, then the next trip's page
 /// into that same cb page.
 ///
-/// `TT_METAL_SIMULATOR=$PWD/vendor/libttsim_bh.so cargo test --test e2e a_cross_trip_page_hand_off_is_exact -- --exact --ignored --nocapture`
-/// `TT_HARDWARE=1 cargo test --test e2e a_cross_trip_page_hand_off_is_exact -- --exact --ignored --nocapture`
+/// `TT_METAL_SIMULATOR=$PWD/vendor/libttsim_bh.so cargo test --test e2e a_cross_trip_page_cb_operation_is_exact -- --exact --ignored --nocapture`
+/// `TT_HARDWARE=1 cargo test --test e2e a_cross_trip_page_cb_operation_is_exact -- --exact --ignored --nocapture`
 const CROSS_TRIP_COPY: &str = "\
 grid 1,1
 %n = param i32 0
@@ -16301,21 +16301,21 @@ copy 32,32 %po [%i] = %bo [0]
 endloop
 ";
 
-/// The page pattern the cross-trip tests move: page `p`, datum `j` is the
-/// little-endian word `p * 1024 + j`, so every page and every datum differs.
+/// The page pattern the cross-trip tests move: page `p`, element `j` is the
+/// little-endian word `p * 1024 + j`, so every page and every element differs.
 fn cross_trip_pattern(pages: usize) -> Vec<u8> {
     let mut bytes = Vec::with_capacity(pages * 4096);
     for page in 0..pages {
-        for datum in 0..1024 {
-            bytes.extend_from_slice(&((page * 1024 + datum) as u32).to_le_bytes());
+        for element in 0..1024 {
+            bytes.extend_from_slice(&((page * 1024 + element) as u32).to_le_bytes());
         }
     }
     bytes
 }
 
-/// The cross-trip page hand-off, at 2 000 trips: each trip copies a page out of
+/// The cross-trip page circular-buffer operation, at 2 000 trips: each trip copies a page out of
 /// one cb page while the next trip copies into that same page. Every page is a
-/// distinct pattern and the result must be datum-exact. This is the failure the
+/// distinct pattern and the result must be element-exact. This is the failure the
 /// card shows at about one corrupt page in 1 000 moves; the simulator is exact,
 /// so a green simulator run here is the divergence, not the gate.
 ///
@@ -16324,11 +16324,11 @@ fn cross_trip_pattern(pages: usize) -> Vec<u8> {
 /// run at 2 000 moves is clean only about 7 % of the time — the probe's measured
 /// rate, against a naive `(1 - 1/1000)^2000` of already only 13.5 %.
 ///
-/// `TT_HARDWARE=1 cargo test --test e2e a_cross_trip_page_hand_off_is_exact -- --exact --ignored --nocapture`
-/// `TT_METAL_SIMULATOR=$PWD/vendor/libttsim_bh.so cargo test --test e2e a_cross_trip_page_hand_off_is_exact -- --exact --ignored --nocapture`
+/// `TT_HARDWARE=1 cargo test --test e2e a_cross_trip_page_cb_operation_is_exact -- --exact --ignored --nocapture`
+/// `TT_METAL_SIMULATOR=$PWD/vendor/libttsim_bh.so cargo test --test e2e a_cross_trip_page_cb_operation_is_exact -- --exact --ignored --nocapture`
 #[test]
-#[ignore = "card only: the cross-trip hand-off fault is on the card; the simulator is exact"]
-fn a_cross_trip_page_hand_off_is_exact() {
+#[ignore = "card only: the cross-trip circular-buffer operation fault is on the card; the simulator is exact"]
+fn a_cross_trip_page_cb_operation_is_exact() {
     const TRIPS: usize = 2000;
     let want = cross_trip_pattern(TRIPS);
     let out = run_kernel_launches(
@@ -16420,18 +16420,18 @@ copy 32,32 %o [0] = %b [0]
 
         for j in 0..m {
             for column in 0..32 {
-                let run_datum = got[tile_index(j, column)];
-                let row_datum = want[j * PAGE + tile_index(0, column)];
+                let run_element = got[tile_index(j, column)];
+                let row_element = want[j * PAGE + tile_index(0, column)];
                 assert_eq!(
-                    run_datum.to_bits(),
-                    row_datum.to_bits(),
-                    "{m},32 at row {base}: run row {j} column {column} is {run_datum}, separate rows hold {row_datum}"
+                    run_element.to_bits(),
+                    row_element.to_bits(),
+                    "{m},32 at row {base}: run row {j} column {column} is {run_element}, separate rows hold {row_element}"
                 );
                 let source = ((base + j) * 32 + column) as f32;
                 assert_eq!(
-                    run_datum.to_bits(),
+                    run_element.to_bits(),
                     source.to_bits(),
-                    "{m},32 at row {base}: run row {j} column {column} is {run_datum}, want source {source}"
+                    "{m},32 at row {base}: run row {j} column {column} is {run_element}, want source {source}"
                 );
             }
         }
@@ -16585,7 +16585,7 @@ grid 1,1
 endloop
 ";
     const PAGES: usize = 320;
-    /// Datums in one 32x32 `f32` page.
+    /// Elements in one 32x32 `f32` page.
     const PAGE_DATUMS: usize = 1024;
     const BYTES: usize = PAGES * PAGE_DATUMS * 4;
     let _device = device();
@@ -16664,13 +16664,13 @@ endloop
         );
         for page in 0..PAGES {
             let got = &back[page * 4096..(page + 1) * 4096];
-            for datum in 0..PAGE_DATUMS {
-                let x = f32::from_le_bytes(got[datum * 4..datum * 4 + 4].try_into().unwrap());
-                let w = -want[page * PAGE_DATUMS + datum];
+            for element in 0..PAGE_DATUMS {
+                let x = f32::from_le_bytes(got[element * 4..element * 4 + 4].try_into().unwrap());
+                let w = -want[page * PAGE_DATUMS + element];
                 assert_eq!(
                     x.to_bits(),
                     w.to_bits(),
-                    "launch {launch_index} page {page} datum {datum}: {x}, want {w} (the page kept an earlier answer)"
+                    "launch {launch_index} page {page} element {element}: {x}, want {w} (the page kept an earlier answer)"
                 );
             }
         }
@@ -16721,7 +16721,7 @@ endloop
         assert_eq!(
             f32::from_le_bytes(chunk.try_into().unwrap()),
             7.0,
-            "zero trips, datum {i}: the pre-loop sentinel is unchanged"
+            "zero trips, element {i}: the pre-loop sentinel is unchanged"
         );
     }
 
@@ -16731,7 +16731,7 @@ endloop
         assert_eq!(
             f32::from_le_bytes(got.try_into().unwrap()),
             f32::from_le_bytes(want.try_into().unwrap()),
-            "one trip, datum {i}: the reader and writer both ran"
+            "one trip, element {i}: the reader and writer both ran"
         );
     }
 }
@@ -17140,7 +17140,7 @@ grid 1,1
 /// The zyx2 dense staged-A shape (8 K-blocks x 8 tiles x 4 tokens, group 4):
 /// the token group is the outer loop, its 32 `A` pages fill once per group
 /// trip, and the site's tile walk consumes the resident pages. Before the
-/// bound-keyed fill scoping this refused in pacing (`Reader: CbReserve(cb1)`
+/// bound-keyed fill scoping this refused in deadlock (`Reader: CbReserve(cb1)`
 /// vs `Unpack: CbWait(cb0, 32)`); after it the fill publishes per group trip
 /// and paces. Bit-exact on the simulator against a host tile reference.
 fn dense_staged_small_text() -> String {
@@ -17303,7 +17303,7 @@ fn dense_staged_a_fill_is_bit_exact_on_the_simulator() {
                 let at = (p * nt + s) * 1024 + i;
                 assert_eq!(
                     got[at], want[i],
-                    "token {p} tile {s} datum {i}: got {}, want {}",
+                    "token {p} tile {s} element {i}: got {}, want {}",
                     got[at], want[i]
                 );
             }
@@ -17364,7 +17364,7 @@ copy 32,32 %pc [%gx] = %bo [0]
     // out), and both write it: page x of %pc is core x's result. Every input
     // is an exact bf16 integer and the accumulator is f32, so the two matmuls
     // are bit-exact: acc[r][c] = sum_k (A[r][k] + A[r][32+k]) * B[k][c]. A
-    // tile leaves `Dst` in the Matrix Unit's face order, so the datum sits at
+    // tile leaves `Dst` in the Matrix Unit's face order, so the element sits at
     // `tile_index(r, c)` of the page.
     let mut worst = 0f32;
     for page in 0..2 {
@@ -17387,7 +17387,7 @@ copy 32,32 %pc [%gx] = %bo [0]
 
 #[test]
 #[ignore = "WIP: multi-page expand arrival (NOTES §105); TT_INTERNAL_BUG 188 at compile — the body stays committed with its gate and runs when the transport is fixed"]
-fn zz_looped_two_page_expand_runs_on_the_simulator() {
+fn zz_loop_two_page_expand_runs_on_the_simulator() {
     let text = "\
 grid 2,1
 %pa = param bf16 4096
@@ -17433,7 +17433,7 @@ endloop
         .collect();
     let b_pages = pack_bf16_rows(&b, 32, 1);
     let (out, _) = run_kernel_launches(&text, &[], &[&a_pages, &b_pages], &[], 8192, 1);
-    eprintln!("looped expand-2-pages ran OK, {} bytes", out.len());
+    eprintln!("loop expand-2-pages ran OK, {} bytes", out.len());
 }
 
 /// The conv tap's publish shape, `qwen3.8-27b-tenstorrent/src/lib.rs::
@@ -17582,7 +17582,7 @@ grid %nx,%ny
 /// The empty-kernel floor at 1, 12, 24, 48 and 120 sites, hot, with the value
 /// of every site's page checked bit for bit.
 ///
-/// The five site counts are the datum points the `Bcast` lane measured before
+/// The five site counts are the element points the `Bcast` lane measured before
 /// the multicast fan-out (`NOTES.md` zyx2, `ff2c81cd`: 17.81, 23.19, 32.33,
 /// 47.71, 100.33 us), so this run's numbers are directly comparable: the
 /// fan-out used to write three unicast requests a worker, and it now sends
@@ -17629,7 +17629,7 @@ fn the_launch_floor_at_each_site_count() {
                 assert_eq!(
                     got[t * PAGE + i].to_bits(),
                     input[t * PAGE + i].to_bits(),
-                    "grid {nx}x{ny}: site {t} datum {i} is not site {t}'s own page"
+                    "grid {nx}x{ny}: site {t} element {i} is not site {t}'s own page"
                 );
             }
         }
@@ -17647,12 +17647,12 @@ fn the_launch_floor_at_each_site_count() {
 /// uses).
 ///
 /// Origin: in `prep_all_tiles` (`zyx2 252cdbc3`, 2026-12-01) the `k_dec_t`
-/// hand-off lost **only its last page**, for every head and every sub-chunk,
+/// circular-buffer operation lost **only its last page**, for every head and every sub-chunk,
 /// while the identical statement two slots earlier landed; moving that loop off
 /// the body's tail made the whole body bit-exact, and `prep_all` (the same body
 /// without a loop) was always correct.
 ///
-/// **This test does not reproduce it, and that is its datum.** At two
+/// **This test does not reproduce it, and that is its element.** At two
 /// iterations on one site the loop body's tail store lands correctly, with and
 /// without the `transpose` and the in-loop `const`. So the class is **not** "the
 /// last store of a loop body" in isolation; something else in the real body
@@ -17706,12 +17706,12 @@ fn a_loop_body_whose_last_op_is_a_store_lands_it() {
         .collect();
     let bytes: Vec<u8> = host.iter().flat_map(|v| v.to_le_bytes()).collect();
     let flat = run_kernel_launches(NEG_FLAT_TAIL_STORE, &[], &[&bytes], &[], 2048 * 4, 1).0;
-    let looped = run_kernel_launches(NEG_LOOP_TAIL_STORE, &[], &[&bytes], &[], 2048 * 4, 1).0;
+    let in_loop = run_kernel_launches(NEG_LOOP_TAIL_STORE, &[], &[&bytes], &[], 2048 * 4, 1).0;
     let f: Vec<f32> = flat
         .chunks_exact(4)
         .map(|c| f32::from_le_bytes(c.try_into().unwrap()))
         .collect();
-    let l: Vec<f32> = looped
+    let l: Vec<f32> = in_loop
         .chunks_exact(4)
         .map(|c| f32::from_le_bytes(c.try_into().unwrap()))
         .collect();
@@ -17879,7 +17879,7 @@ fn the_loop_tail_store_bisect() {
 // The region is filled through a one-page staging cb (the reader's copy, then
 // the pack's store, so no page has two producer roles), carried through a loop
 // whose bodies read and rewrite pages of it, and published once after the loop.
-// The block the hand-offs use is the region's own page count, so each body
+// The block the circular-buffer operations use is the region's own page count, so each body
 // waits and pops the whole region and reserves it again -- the shape
 // `sync_cbs` emits for `%bsall`.
 
@@ -17946,7 +17946,7 @@ fn a_loop_carried_region_publishes_the_carried_pages() {
 /// 16-page region, filled page by page through the staging cb, four sub-chunk
 /// trips each walking the four columns, each body reading its column's four
 /// pages (`kk * vt + n`) and rewriting them, and a publish of all sixteen after
-/// the loop. The block the hand-offs use is the region's 16 pages.
+/// the loop. The block the circular-buffer operations use is the region's 16 pages.
 fn carry_panel_program() -> String {
     let mut s = String::from(
         "grid 1,1\n%ps = param f32 16384\n%po = param_mut f32 16384\n%bi = buffer f32 32,32\n%bo = buffer f32 32,32\n%bs = buffer f32 32,512\n%c1 = const f32 1\n%c4 = const i32 4\n",
@@ -17976,17 +17976,17 @@ fn carry_panel_program() -> String {
     s
 }
 
-/// A carried region whose hand-off block is the **whole region** (16 pages of
+/// A carried region whose circular-buffer operation block is the **whole region** (16 pages of
 /// 16) cannot be double-buffered: the pack's `Reserve(16)` for the pages it is
 /// about to rewrite needs the same body's `Pop(16)`, which sits after the
 /// matmuls that consumed the loaded pages. The roles' waits form a cycle, and
-/// the compiler refuses the program (`TT_ERROR_PACING_DEADLOCK`) instead of
+/// the compiler refuses the program (`TT_ERROR_CB_DEADLOCK`) instead of
 /// launching it. This is the shape `gdn_chunk::scan_all_tiles` had when it
 /// stalled the simulator (and, earlier, the card): a region with no headroom
 /// over its block.
 #[test]
 fn a_loop_carried_panel_with_no_headroom_is_refused() {
-    // Compile only: the refusal is the datum, so the program never reaches a
+    // Compile only: the refusal is the element, so the program never reaches a
     // launch.
     let text = carry_panel_program();
     let lib = library();
@@ -18002,7 +18002,7 @@ fn a_loop_carried_panel_with_no_headroom_is_refused() {
     assert!(
         unsafe { std::ffi::CStr::from_ptr(err) }
             .to_string_lossy()
-            .contains("TT_ERROR_PACING_DEADLOCK"),
+            .contains("TT_ERROR_CB_DEADLOCK"),
         "the refusal names the cycle: {}",
         take_error(&free, err)
     );

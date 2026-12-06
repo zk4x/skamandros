@@ -80,7 +80,7 @@ pub fn unfold(k: &Kernel) -> Result<Kernel, ttStatus> {
                     }
                     // `x / y = x * (1/y)`, the reciprocal being the lane body
                     // in `lower` (tt-metal's `_sfpu_reciprocal_`: a quadratic
-                    // estimate and one Newton step per datum width).
+                    // estimate and one Newton step per element width).
                     (BOp::Div, true) => {
                         let r = b.un(UOp::Reciprocal, y, "div_recip");
                         b.bin(BOp::Mul, x, r, "div_mul")

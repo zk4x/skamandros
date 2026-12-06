@@ -22,7 +22,7 @@
 //! `Setrwc`/`Incrwc` are not in it: they reset or advance the row counters the
 //! Matrix Unit and the SFPU mutate as they run, so the value a later iteration
 //! starts from is *not* the value the op writes. The same goes for semaphores,
-//! cb hand-offs, NoC requests and polls, L1/DRAM stores, and every op that
+//! cb operations, NoC requests and polls, L1/DRAM stores, and every op that
 //! writes a `Dst` or a lane register. Anything not in the whitelist is left in
 //! place; a missed hoist is free.
 

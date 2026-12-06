@@ -1,7 +1,7 @@
 // Copyright (C) 2026 zk4x
 // SPDX-License-Identifier: Apache-2.0
 
-//! A looped bf8 GEMM whose **grid tile count and K-trip count are constants of
+//! A loop bf8 GEMM whose **grid tile count and K-trip count are constants of
 //! the program text**, so one fixture covers `1x1` through `12x10` tiles and
 //! `K = 1` through `K = 192`.
 //!
@@ -26,7 +26,7 @@
 //! `scripts/card_run.sh --timeout 70 -- $BIN --exact --ignored --nocapture
 //!  the_between_generation_download_scale_ladder`
 //!
-//! # Prediction, recorded before the datum
+//! # Prediction, recorded before the element
 //!
 //! The download is a fixed 768 KiB; the only surviving code mechanism is its
 //! traffic shifting the previous generation's multi-destination drain against
@@ -44,12 +44,12 @@
 //! If the ladder reaches `12x10 x 192` with **no red at any point**, that is
 //! the strongest result and it changes the question: the wedge then needs the
 //! *real* body's publish shape, not its size, and the next step is a
-//! byte-for-byte comparison of this looped body's `sync_cbs` blocks against
+//! byte-for-byte comparison of this loop body's `sync_cbs` blocks against
 //! `bfp8::gemm_fused`'s — not more card runs. Recorded here before the run.
 //!
 //! The simulator's green at `12x10 K=192` is a narrower claim: the sim cannot
 //! reproduce the download family (`admits_download` is false for a simulated
-//! device — no host DMA), so it establishes only that the looped body is not
+//! device — no host DMA), so it establishes only that the loop body is not
 //! intrinsically wedging at the real size, not that the ladder is safe.
 
 use std::ffi::{CStr, c_char, c_int, c_void};
@@ -72,8 +72,8 @@ type Launch = unsafe extern "C" fn(*mut c_void, *const u64, usize, *mut *mut c_c
 
 const TT_OK: c_int = 0;
 
-/// The looped body. `{}` slots: grid x, grid y, K trips, A datums, W datums,
-/// C datums, and the four integer constants.
+/// The loop body. `{}` slots: grid x, grid y, K trips, A elements, W elements,
+/// C elements, and the four integer constants.
 fn gemm_text(x: u32, y: u32, k: u32) -> String {
     format!(
         "\
@@ -127,7 +127,7 @@ copy 32,32 %pdum [0] = %bd [0]
 ",
         sites = x * y,
         pa = 1024 * k,
-        // `param bf8` counts datums; a 32x32 bf8 page is 1024 datums (1088 B
+        // `param bf8` counts elements; a 32x32 bf8 page is 1024 elements (1088 B
         // with its header), so one page per (item, K trip).
         pw = 1024 * x * y * k,
         pc = 1024 * x * y,
@@ -314,7 +314,7 @@ fn simulated() -> bool {
 }
 
 #[test]
-fn the_looped_gemm_compiles_and_runs_at_scale() {
+fn the_loop_gemm_compiles_and_runs_at_scale() {
     let abi = Abi::load();
     // Small ladder on the simulator; the real 12x10 x 192 body is compiled and
     // run once because that is the shape the card experiment scales to.

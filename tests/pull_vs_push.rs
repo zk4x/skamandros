@@ -232,7 +232,7 @@ fn pull_matches_push_bit_for_bit() {
             assert_eq!(
                 got[t * 1024 + i],
                 -input[i],
-                "tile {t} datum {i} is not the negated leader page"
+                "tile {t} element {i} is not the negated leader page"
             );
         }
     }

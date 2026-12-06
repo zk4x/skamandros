@@ -102,10 +102,10 @@ const _: () = assert!(CORE_INFO as u64 >= tt_isa::arch::blackhole::mailbox::BARR
 /// the cbs and the ready flag (`runtime::QUASAR_CORE_INFO`).
 pub const QUASAR_CORE_INFO: u32 = 0x10_0010;
 
-/// The edge mask a pack applies: which datums of each 32x32 tile survive.
+/// The edge mask a pack applies: which elements of each 32x32 tile survive.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum PackMask {
-    /// Every datum of the tile.
+    /// Every element of the tile.
     None,
     /// Only row 0: one value per column, the rest zero.
     Col,
@@ -198,7 +198,7 @@ pub enum Core {
 
 /// What a `Dst` register holds, and how big it is. The rows a value occupies
 /// are on the op ([`MirOp::Sfpload`]'s `at` and so on); this is the register's
-/// own datum and shape.
+/// own element and shape.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct DstInfo {
     pub dtype: DType,
@@ -439,7 +439,7 @@ pub enum MirOp {
         z0: Option<u32>,
         z1: Option<u32>,
     },
-    /// `SETADCX`: the datum run the unpacker walks.
+    /// `SETADCX`: the element run the unpacker walks.
     Setadcx { unit: u8, first: u32, count: u32 },
     /// `MVMUL`: `Dst` rows starting at `at` accumulate `SrcA * SrcB`.
     Mvmul {
@@ -458,7 +458,7 @@ pub enum MirOp {
         b_transpose: bool,
         /// The `Src` banks this instruction reads: bit 0 `SrcA`, bit 1 `SrcB`,
         /// the encoding `clear_dvalid` uses. The ISA names both banks as
-        /// operands; a hand-off over a bank needs the same name here, or a
+        /// operands; a circular-buffer operation over a bank needs the same name here, or a
         /// reader cannot be told from one that only hands a bank back.
         src_banks: u8,
     },
@@ -532,7 +532,7 @@ pub enum MirOp {
     ///
     /// Nothing emits this since the 32-bit row reduce stopped parking its low
     /// halves in `SrcA`: this silicon's `MOVB2D`/`MOVA2D` with the 32-bit low
-    /// operand replaces a whole datum rather than merging into its low half, so
+    /// operand replaces a whole element rather than merging into its low half, so
     /// the wide arm transposes the high halves only (`lower.rs`). The op stays
     /// for the exact low-half path when that gets a merge of its own.
     #[allow(dead_code)]
@@ -570,7 +570,7 @@ pub enum MirOp {
     /// `ALU_FORMAT_SPEC_REG0_SrcA`, through the override bit.
     ///
     /// `format` is the ISA's `DataFormat` number: `0` fp32, `4` tf32, `5`
-    /// bf16. The transpose switches between them because a 32-bit `Dst` datum
+    /// bf16. The transpose switches between them because a 32-bit `Dst` element
     /// is transposed as two 16-bit halves.
     SrcAFormat { format: u32 },
     /// `SETRWC`: the `SrcA`/`SrcB`/`Dst` row counters and the fidelity phase.
@@ -936,14 +936,14 @@ pub struct MachineKernel {
     pub dst_is_16_bit: bool,
     /// The semaphore table, in index order: `(index, initial value)`.
     pub sems: Vec<(u8, u8)>,
-    /// Byte address of the L1-semaphore carrier's words, placed by
+    /// Byte address of the L1-semaphore l1_semaphore's words, placed by
     /// [`MachineKernel::plan_cbs`] at the end of the cb arena. Zero when the
-    /// arena was planned before a carrier was needed.
+    /// arena was planned before a l1_semaphore was needed.
     pub l1_sem_base: u32,
-    /// How many carrier words [`crate::optimize::reg_sync`] handed to the
-    /// carrier. The setup program seeds this many words at every launch.
+    /// How many l1_semaphore words [`crate::optimize::reg_sync`] handed to the
+    /// l1_semaphore. The setup program seeds this many words at every launch.
     pub l1_sem_count: u8,
-    /// The initial value of each carrier word, in index order. A word starts at
+    /// The initial value of each l1_semaphore word, in index order. A word starts at
     /// one when its edge's first take precedes its first post (the take
     /// releases the epoch before the body's first write); every other word
     /// starts free at zero.

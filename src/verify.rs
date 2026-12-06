@@ -12,7 +12,7 @@
 //! its own code.
 //!
 //! The second half is the cb FIFO: it simulates each cb's
-//! reserve/push/wait/pop traffic and proves the hand-offs `sync_cbs` placed
+//! reserve/push/wait/pop traffic and proves the circular-buffer operations `sync_cbs` placed
 //! cannot deadlock on the board. A loop is analysed by its body, not by
 //! multiplying a trip count: the body is walked once from the state the loop is
 //! entered with, and
@@ -67,7 +67,7 @@ const MAX_LOOP_TRIPS: u64 = 1_048_576;
 
 impl Kernel {
     /// Check the program the passes produced: the parse-level invariants still
-    /// hold, and the cb hand-offs can complete.
+    /// hold, and the cb operations can complete.
     pub fn verify(&self) -> Result<(), ttStatus> {
         if let Err(status) = self.check() {
             return Err(internal_bug(format_args!(
@@ -343,10 +343,10 @@ grid 1,1
 // The cb FIFO
 // ---------------------------------------------------------------------------
 
-/// One cb's counters, as the hand-offs move them.
+/// One cb's counters, as the circular-buffer operations move them.
 ///
 /// `reserved` is pages a producer reserved and has not published; `waited` is
-/// pages a consumer waited for and has not released. Both are open hand-offs
+/// pages a consumer waited for and has not released. Both are open circular-buffer operations
 /// and must be zero wherever the scope that opened them ends. `received` and
 /// `acked` are the cb's two hardware counters: the pages pushed, and the
 /// pages popped.
@@ -439,7 +439,7 @@ impl Fifo {
         Ok(())
     }
 
-    /// A section ended: the core that owns an open hand-off is in another
+    /// A section ended: the core that owns an open semaphore is in another
     /// section, so nothing would ever complete it.
     fn section_end(&self) -> Result<(), &'static str> {
         for pages in self.cbs.values() {
@@ -482,7 +482,7 @@ impl Fifo {
     }
 }
 
-/// Walk `ids[from..to]`, applying every hand-off and following every loop.
+/// Walk `ids[from..to]`, applying every circular-buffer operation and following every loop.
 ///
 /// `ends[i]` is the matching `endloop` of the loop at `i`. A literal trip count
 /// is exact at the two ends of the iteration range; any other count walks the
@@ -527,7 +527,7 @@ fn walk(
                 }
                 _ => {
                     // A count this build cannot read as a literal — a symbolic
-                    // bound, or a negative datum the lowering also treats
+                    // bound, or a negative element the lowering also treats
                     // symbolically: walk the body once. Every iteration starts
                     // from the state the body leaves behind, and two loops of
                     // one cb only have to agree on their per-iteration
@@ -555,6 +555,6 @@ fn walk(
 fn cb_depth(k: &Kernel, cb: OpId) -> Result<i64, &'static str> {
     match *k.at(cb) {
         Op::Cb { len, .. } => Ok(i64::from(len)),
-        _ => Err("a hand-off names a value that is not a cb"),
+        _ => Err("a circular-buffer operation names a value that is not a cb"),
     }
 }

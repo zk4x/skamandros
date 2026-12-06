@@ -317,7 +317,7 @@ fn check_f32_pages(got: &[u8], want: &[f32], tol: f32, what: &str) {
         let err = (g - w).abs() / w.abs().max(1.0);
         assert!(
             err <= tol,
-            "{what}: datum {i}: got {g}, want {w} (rel {err} > {tol})"
+            "{what}: element {i}: got {g}, want {w} (rel {err} > {tol})"
         );
     }
 }
@@ -329,18 +329,18 @@ fn check_i32_pages(got: &[u8], want: &[i32], what: &str) {
         .collect();
     assert_eq!(got.len(), want.len(), "{what}: output size");
     for (i, (g, w)) in got.iter().zip(want).enumerate() {
-        assert_eq!(g, w, "{what}: datum {i}");
+        assert_eq!(g, w, "{what}: element {i}");
     }
 }
 
-/// The bf16 datum a lane value truncates to: the SFPU's `BF16` store keeps the
+/// The bf16 element a lane value truncates to: the SFPU's `BF16` store keeps the
 /// high half of the f32 (`0x43058000` becomes `0x4305`), so a 16-bit `Dst`
 /// kernel computes at f32 precision and lands at bf16 precision at the store.
 fn truncate_to_bf16(value: f32) -> u16 {
     (value.to_bits() >> 16) as u16
 }
 
-/// A bf16 datum widened into the 32-bit lane. The SFPU flushes a datum whose
+/// A bf16 element widened into the 32-bit lane. The SFPU flushes an element whose
 /// exponent is zero (a subnormal, or a zero of either sign).
 fn widen_bf16(bits: u16) -> f32 {
     if bits & 0x7f80 == 0 {
@@ -351,7 +351,7 @@ fn widen_bf16(bits: u16) -> f32 {
 }
 
 /// The same positive, bounded values the f32 matrix uses, carried as the bf16
-/// datums a caller would hand in.
+/// elements a caller would hand in.
 fn bf16_values(count: usize, seed: usize) -> Vec<u16> {
     f32_values(count, seed)
         .iter()
@@ -363,7 +363,7 @@ fn bf16_bytes(values: &[u16]) -> Vec<u8> {
     values.iter().flat_map(|h| h.to_le_bytes()).collect()
 }
 
-/// Every datum of a bf16 kernel against the widen/op/truncate rule: the input
+/// Every element of a bf16 kernel against the widen/op/truncate rule: the input
 /// is the exact f32 a bf16 widens to, the op runs in the f32 lane, and the
 /// store truncates. A case with a tolerance is an instruction the SFPU
 /// approximates, so the check allows two bf16 ulps; `tol == 0` is exact.
@@ -375,7 +375,7 @@ fn check_bf16_pages(got: &[u8], want: &[f32], tol: f32, what: &str) {
         if tol == 0.0 {
             assert_eq!(
                 g, expect,
-                "{what}: datum {i}: got {g:#06x}, want {expect:#06x} ({w})"
+                "{what}: element {i}: got {g:#06x}, want {expect:#06x} ({w})"
             );
         } else {
             let (gv, wv) = (widen_bf16(g), *w);
@@ -383,14 +383,14 @@ fn check_bf16_pages(got: &[u8], want: &[f32], tol: f32, what: &str) {
             let allowed = 0.008f32.max(tol);
             assert!(
                 err <= allowed,
-                "{what}: datum {i}: got {gv}, want {wv} (rel {err} > {allowed})"
+                "{what}: element {i}: got {gv}, want {wv} (rel {err} > {allowed})"
             );
         }
     }
 }
 
 /// `pages` pages through one cb in a loop, one unary op in the body.
-fn unary_looped(dtype: &str, op: &str, pages: usize, bound: &str, scalars: &str) -> String {
+fn unary_loop(dtype: &str, op: &str, pages: usize, bound: &str, scalars: &str) -> String {
     let size = pages * 1024;
     format!(
         "\
@@ -411,7 +411,7 @@ endloop
 }
 
 /// The same in a two-operand body; `body` names `%x` and `%c` and defines `%y`.
-fn binary_looped(dtype: &str, body: &str, pages: usize, bound: &str, scalars: &str) -> String {
+fn binary_loop(dtype: &str, body: &str, pages: usize, bound: &str, scalars: &str) -> String {
     let size = pages * 1024;
     format!(
         "\
@@ -618,7 +618,7 @@ fn every_unary_op_runs_in_a_loop() {
     let x = f32_values(3072, 0);
     let input = f32_bytes(&x);
     for &(op, want, tol) in UNARY_CASES {
-        let program = unary_looped("f32", op, 3, "3", "");
+        let program = unary_loop("f32", op, 3, "3", "");
         let out = run_kernel_scalars(&program, &[], &[&input], 3072 * 4);
         let expect: Vec<f32> = x.iter().map(|v| want(*v)).collect();
         check_f32_pages(&out, &expect, tol, op);
@@ -630,7 +630,7 @@ fn every_unary_op_runs_in_a_symbolic_loop() {
     let x = f32_values(3072, 0);
     let input = f32_bytes(&x);
     for &(op, want, tol) in UNARY_CASES {
-        let program = unary_looped("f32", op, 3, "%n", "%n = param i32 0\n");
+        let program = unary_loop("f32", op, 3, "%n", "%n = param i32 0\n");
         let out = run_kernel_scalars(&program, &[3], &[&input], 3072 * 4);
         let expect: Vec<f32> = x.iter().map(|v| want(*v)).collect();
         check_f32_pages(&out, &expect, tol, op);
@@ -671,7 +671,7 @@ fn every_binary_op_runs_in_a_loop() {
     let c = f32_values(3072, 1);
     let (bx, bc) = (f32_bytes(&x), f32_bytes(&c));
     for &(body, want, tol) in BINARY_CASES {
-        let program = binary_looped("f32", body, 3, "3", "");
+        let program = binary_loop("f32", body, 3, "3", "");
         let out = run_kernel_scalars(&program, &[], &[&bx, &bc], 3072 * 4);
         let expect: Vec<f32> = x.iter().zip(&c).map(|(a, b)| want(*a, *b)).collect();
         check_f32_pages(&out, &expect, tol, body);
@@ -684,7 +684,7 @@ fn every_binary_op_runs_in_a_symbolic_loop() {
     let c = f32_values(3072, 1);
     let (bx, bc) = (f32_bytes(&x), f32_bytes(&c));
     for &(body, want, tol) in BINARY_CASES {
-        let program = binary_looped("f32", body, 3, "%n", "%n = param i32 0\n");
+        let program = binary_loop("f32", body, 3, "%n", "%n = param i32 0\n");
         let out = run_kernel_scalars(&program, &[3], &[&bx, &bc], 3072 * 4);
         let expect: Vec<f32> = x.iter().zip(&c).map(|(a, b)| want(*a, *b)).collect();
         check_f32_pages(&out, &expect, tol, body);
@@ -727,13 +727,13 @@ fn every_i32_op_runs_in_a_loop() {
     let c: Vec<i32> = (0..3072).map(|i| (i % 7) as i32 + 1).collect();
     let (bx, bc) = (i32_bytes(&x), i32_bytes(&c));
     for &(op, want) in I32_UNARY_CASES {
-        let program = unary_looped("i32", op, 3, "3", "");
+        let program = unary_loop("i32", op, 3, "3", "");
         let out = run_kernel_scalars(&program, &[], &[&bx], 3072 * 4);
         let expect: Vec<i32> = x.iter().map(|v| want(*v)).collect();
         check_i32_pages(&out, &expect, op);
     }
     for &(body, want) in I32_BINARY_CASES {
-        let program = binary_looped("i32", body, 3, "3", "");
+        let program = binary_loop("i32", body, 3, "3", "");
         let out = run_kernel_scalars(&program, &[], &[&bx, &bc], 3072 * 4);
         let expect: Vec<i32> = x.iter().zip(&c).map(|(a, b)| want(*a, *b)).collect();
         check_i32_pages(&out, &expect, body);
@@ -746,13 +746,13 @@ fn every_i32_op_runs_in_a_symbolic_loop() {
     let c: Vec<i32> = (0..3072).map(|i| (i % 7) as i32 + 1).collect();
     let (bx, bc) = (i32_bytes(&x), i32_bytes(&c));
     for &(op, want) in I32_UNARY_CASES {
-        let program = unary_looped("i32", op, 3, "%n", "%n = param i32 0\n");
+        let program = unary_loop("i32", op, 3, "%n", "%n = param i32 0\n");
         let out = run_kernel_scalars(&program, &[3], &[&bx], 3072 * 4);
         let expect: Vec<i32> = x.iter().map(|v| want(*v)).collect();
         check_i32_pages(&out, &expect, op);
     }
     for &(body, want) in I32_BINARY_CASES {
-        let program = binary_looped("i32", body, 3, "%n", "%n = param i32 0\n");
+        let program = binary_loop("i32", body, 3, "%n", "%n = param i32 0\n");
         let out = run_kernel_scalars(&program, &[3], &[&bx, &bc], 3072 * 4);
         let expect: Vec<i32> = x.iter().zip(&c).map(|(a, b)| want(*a, *b)).collect();
         check_i32_pages(&out, &expect, body);
@@ -801,7 +801,7 @@ fn every_i32_op_runs_in_a_loop_on_a_symbolic_grid() {
 // bf16, four contexts
 // ---------------------------------------------------------------------------
 //
-// The bf16 column of the matrix. A 16-bit `Dst` kernel stores every datum as
+// The bf16 column of the matrix. A 16-bit `Dst` kernel stores every element as
 // bf16, so the op runs at f32 lane precision and the store truncates; the
 // oracle widens the bf16 input, applies the f32 rule, and truncates, which is
 // exact for every non-approximated instruction.
@@ -812,7 +812,7 @@ fn widened(values: &[u16]) -> Vec<f32> {
 }
 
 /// The bf16 matrix's unary set: the instructions the SFPU lane runs on a 16-bit
-/// `Dst`. The lane is 32 bits, so a bf16 datum widens on `SFPLOAD` and the store
+/// `Dst`. The lane is 32 bits, so a bf16 element widens on `SFPLOAD` and the store
 /// truncates — the transcendentals included, exactly as the f32 row runs them.
 /// `floor`/`trunc` are absent: they still round through an `i32` value in the
 /// IR, which makes the module 32-bit, and the bf16 page out of that `Dst` is the
@@ -871,7 +871,7 @@ fn every_unary_op_runs_in_a_loop_in_bf16() {
     let input = bf16_bytes(&bits);
     let x = widened(&bits);
     for &(op, want, tol) in BF16_UNARY_CASES {
-        let program = unary_looped("bf16", op, 3, "3", "");
+        let program = unary_loop("bf16", op, 3, "3", "");
         let out = run_kernel_scalars(&program, &[], &[&input], 3072 * 2);
         let expect: Vec<f32> = x.iter().map(|v| want(*v)).collect();
         check_bf16_pages(&out, &expect, tol, op);
@@ -884,7 +884,7 @@ fn every_binary_op_runs_in_a_loop_in_bf16() {
     let (bx, bc) = (bf16_bytes(&xb), bf16_bytes(&cb));
     let (x, c) = (widened(&xb), widened(&cb));
     for &(body, want, tol) in BF16_BINARY_CASES {
-        let program = binary_looped("bf16", body, 3, "3", "");
+        let program = binary_loop("bf16", body, 3, "3", "");
         let out = run_kernel_scalars(&program, &[], &[&bx, &bc], 3072 * 2);
         let expect: Vec<f32> = x.iter().zip(&c).map(|(a, b)| want(*a, *b)).collect();
         check_bf16_pages(&out, &expect, tol, body);
@@ -897,7 +897,7 @@ fn every_unary_op_runs_in_a_symbolic_loop_in_bf16() {
     let input = bf16_bytes(&bits);
     let x = widened(&bits);
     for &(op, want, tol) in BF16_UNARY_CASES {
-        let program = unary_looped("bf16", op, 3, "%n", "%n = param i32 0\n");
+        let program = unary_loop("bf16", op, 3, "%n", "%n = param i32 0\n");
         let out = run_kernel_scalars(&program, &[3], &[&input], 3072 * 2);
         let expect: Vec<f32> = x.iter().map(|v| want(*v)).collect();
         check_bf16_pages(&out, &expect, tol, op);
@@ -910,7 +910,7 @@ fn every_binary_op_runs_in_a_symbolic_loop_in_bf16() {
     let (bx, bc) = (bf16_bytes(&xb), bf16_bytes(&cb));
     let (x, c) = (widened(&xb), widened(&cb));
     for &(body, want, tol) in BF16_BINARY_CASES {
-        let program = binary_looped("bf16", body, 3, "%n", "%n = param i32 0\n");
+        let program = binary_loop("bf16", body, 3, "%n", "%n = param i32 0\n");
         let out = run_kernel_scalars(&program, &[3], &[&bx, &bc], 3072 * 2);
         let expect: Vec<f32> = x.iter().zip(&c).map(|(a, b)| want(*a, *b)).collect();
         check_bf16_pages(&out, &expect, tol, body);

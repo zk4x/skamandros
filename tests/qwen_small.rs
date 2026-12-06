@@ -221,7 +221,7 @@ copy 32,32 %out [0] = %bo [0]
 /// `q4_0_page_unpack_round_trips` pins the layout round-trip host-side. This
 /// pins the arithmetic on silicon-shaped lanes.
 ///
-/// Card-only, by a simulator datum, not by choice: the sim refuses any launch
+/// Card-only, by a simulator element, not by choice: the sim refuses any launch
 /// with mixed-dtype tensor inputs (`tensix_pacr: read_intf_sel=15`,
 /// `UnimplementedFunctionality`). Bisected 2026-11-26 on `libttsim_bh.so`:
 /// the `cast i32 to f32` + store shape is sim-green (`casts_and_bitcasts`),

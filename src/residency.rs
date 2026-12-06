@@ -7,14 +7,14 @@
 //! A weight-derived page that one trip publishes and several chunk consumers
 //! read (the prefill L1-partials body stage `%bv`: one dequantised field page
 //! read by every token group of the K trip) cannot share one circular buffer
-//! under the hand-off counting: one push against N pops runs the counters
+//! under the circular-buffer operation counting: one push against N pops runs the counters
 //! negative, and `check_cbs_balanced` refuses the program. The resident form
 //! the counters can express is one resident copy per consumer generation:
 //! each chunk consumer holds its own page for the generation, reloaded
 //! device-side every generation (the re-store below), never re-staged by the
 //! host (weights are DRAM parameters; the host stages nothing per chunk).
 //!
-//! `reside` plans that form before `sync_cbs` places hand-offs: a buffer with
+//! `reside` plans that form before `sync_cbs` places circular-buffer operations: a buffer with
 //! exactly one constant-offset store and two or more constant-offset loads of
 //! the same slot in the same loop trip keeps its first load and deals every
 //! further load a private buffer, stored from the same value in the same trip.
@@ -33,7 +33,7 @@ use crate::ir::{Kernel, Op, OpId};
 use crate::status::ttStatus;
 
 /// Plan and apply the resident copies. Runs on the `add_movers` program,
-/// before `sync_cbs` places hand-offs.
+/// before `sync_cbs` places circular-buffer operations.
 pub fn reside(k: &mut Kernel) -> Result<(), ttStatus> {
     let plans = plan(k);
     if std::env::var_os("SKAM_RESIDENCY").is_some() {
@@ -104,7 +104,7 @@ fn plan(k: &Kernel) -> Vec<Resident> {
                 });
             }
             Op::Copy { dst, src, .. } => {
-                // A copy moves a page through the hand-offs on its own; a
+                // A copy moves a page through the circular-buffer operations on its own; a
                 // buffer a copy touches keeps its own counting.
                 disqualified.insert(dst, true);
                 disqualified.insert(src, true);
@@ -122,7 +122,7 @@ fn plan(k: &Kernel) -> Vec<Resident> {
         }
         // The declaration: a single-shape page qualifies. (The block flag this
         // used to test is gone: `reside` runs before `sync_cbs` derives the
-        // hand-off widths, so it was never set here anyway.)
+        // circular-buffer operation widths, so it was never set here anyway.)
         let (page, len) = match *k.at(*buffer) {
             Op::Cb { page, len, .. } => (page, len),
             _ => continue,

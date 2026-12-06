@@ -11,7 +11,7 @@
 //!
 //! The same pass splits the one list into three segments — the reader's ops,
 //! the compute ops, the writer's — with `Op::EndReader`/`Op::EndCompute`. The
-//! cb hand-offs (`Op::Wait`/`Reserve`/`Push`/`Pop`) are not this pass's:
+//! cb operations (`Op::Wait`/`Reserve`/`Push`/`Pop`) are not this pass's:
 //! [`crate::sync_cbs`] places them, on the assembled program, before lowering.
 //!
 //! The segments are *copies* of the program's loops, not a reordering: a copy
@@ -133,11 +133,11 @@ struct Copy {
 /// The page a staging cb holds for a row a parameter access names.
 ///
 /// A tile is its own page. A row that lands in `Dst` gets a page of its own —
-/// the value contiguous, sixteen datums to a face row. A row an `Src` reader
+/// the value contiguous, sixteen elements to a face row. A row an `Src` reader
 /// consumes, or one lane of an assembly, is staged into a tile page: the FPU's
 /// broadcast reads row 0 of each face and an assembly fills one tile row per
 /// lane, so both read the tile's own layout and neither needs an unpack. A
-/// column is not staged from a parameter at all: its thirty-two datums are one
+/// column is not staged from a parameter at all: its thirty-two elements are one
 /// lane column of a tile, not a run the NoC can gather.
 fn page_of(shape: [crate::ir::Dim; 2], src_only: bool) -> Result<[crate::ir::Dim; 2], ttStatus> {
     match crate::ir::access_shape(shape)? {
@@ -201,7 +201,7 @@ fn src_only(k: &Kernel, value: OpId) -> bool {
 }
 
 /// Stage every parameter access, split the list into the three segments, and
-/// insert the cb hand-offs.
+/// insert the cb operations.
 pub fn add_movers(k: &Kernel) -> Result<Kernel, ttStatus> {
     let mut m = Mover {
         old: k,
@@ -427,7 +427,7 @@ impl Mover<'_> {
     }
 
     /// Define the staging cb of a parameter access, one page of the
-    /// parameter's datum in the layout the access names.
+    /// parameter's element in the layout the access names.
     fn stage(&mut self, param: OpId, page: [crate::ir::Dim; 2]) -> Result<OpId, ttStatus> {
         if let Some(cb) = self.staged_of.get(&(param, page)).copied() {
             return Ok(cb);
@@ -537,7 +537,7 @@ impl Mover<'_> {
     /// in1 reads, the multicasts, `cb_push_back`, all in one `block` iteration).
     /// Reopening the k loop per nest would read every A block before any B
     /// block and publish them all after, which is neither that order nor a
-    /// hand-off the cbs can hold.
+    /// circular-buffer operation the cbs can hold.
     ///
     /// A peeled prologue and a peeled epilogue share the empty path but the k
     /// loop sits between them, so the nesting is still closed around it: the
@@ -669,7 +669,7 @@ impl Mover<'_> {
             // The producer reserves a free page and publishes it; the consumer
             // waits for a published page and releases it (tt-metal's
             // `writer_unary_1.cpp` is `cb_wait_front`/`cb_pop_front`). Those
-            // hand-offs are `sync_cbs`'s: this pass only places the copy.
+            // circular-buffer operations are `sync_cbs`'s: this pass only places the copy.
             into.push(Op::Copy {
                 dst,
                 src,
