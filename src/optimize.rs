@@ -500,21 +500,42 @@ pub fn reg_sync(m: &mut MachineKernel) -> Result<(), ttStatus> {
                 ));
             }
             // The reuse edge: a slot written again in the next epoch must not be
-            // overwritten while this epoch's readers still need it. Only within
-            // one body: a next write in another body is the loop wrap, which the
-            // deadlock semaphore below covers once per iteration.
+            // overwritten while this epoch's readers still need it. A next write
+            // in the *same* body is a straight-line reuse. A next write in
+            // another body would be the loop wrap, which the deadlock semaphore
+            // below covers once per iteration -- but a next write *after* the
+            // body (the body's enclosing loop has exited, and an epilogue
+            // reuses the slot) is not covered by the wrap at all: the wrap's
+            // take is the body's first write, and there is no first write after
+            // the loop to take it. That epoch needs its own edge, whose post
+            // runs once after the loop exits (not once per trip) so the single
+            // epilogue take cannot spend one trip's token and overwrite the slot
+            // while the loop still needs its last trip's value. tt-metal's
+            // `tile_regs_release` before the next `tile_regs_acquire`
+            // (`tt_metal/hw/inc/api/compute/reg_api.h`): the release is posted
+            // once the section is drained, and the next owner waits for it.
+            // Datum: `a_pack_written_rmw_ring_returns_each_page` -- page 0 (the
+            // epilogue's `dst0`) came back as page 2's value because the
+            // epilogue's unpack wrote `dst0` while the loop's last trip still
+            // owed its `dst0` to the packer.
             if let Some(((next_writer, next_write), _)) = epochs.get(n + 1) {
                 for &(reader, _, last) in readers {
-                    if reader != *next_writer && scope(last) == scope(*next_write) {
+                    if reader == *next_writer {
+                        continue;
+                    }
+                    let edge = Edge {
+                        producer: reader,
+                        consumer: *next_writer,
+                        kind: EdgeKind::Semaphore,
+                        stream: stream_of(*next_write),
+                    };
+                    if scope(last) == scope(*next_write) {
+                        semaphores.push((edge, last + 1, *next_write));
+                    } else {
                         semaphores.push((
-                            Edge {
-                                producer: reader,
-                                consumer: *next_writer,
-                                kind: EdgeKind::Semaphore,
-                                stream: stream_of(*next_write),
-                            },
-                            last + 1,
-                            *next_write,
+                            edge,
+                            hoist_end(last, *next_write),
+                            hoist_begin(last, *next_write),
                         ));
                     }
                 }
