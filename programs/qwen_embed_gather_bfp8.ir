@@ -1,36 +1,49 @@
-grid 1,1
+grid 2,1
 %pw = param bf8 4096
 %psel = param bf16 32768
 %pm = param f32 1024
 %tok = param i32 0
 %po = param f32 2048
-%pdum = param_mut f32 1024
 %bw = buffer bf8 32,32
 %bsel = buffer bf16 32,32
 %bm = buffer f32 32,32
 %bo = buffer f32 32,32
-%bd = buffer f32 32,32
 %acc = acc f32 32,32
 %zero = const f32 0
 %c32 = const i32 32
 %n = const i32 2
 %tr = mod %tok %c32
-%q = div %tok %c32
-%base = mul %q %n
+%tq = div %tok %c32
+%tbase = mul %tq %n
 copy 32,32 %bsel [0] = %psel [%tr]
 load 32,32 %s = %bsel [0]
 copy 32,32 %bm [0] = %pm [0]
 load 32,32 %m = %bm [0]
-%k = loop %n
-  %page = add %base %k
-  copy 32,32 %bw [0] = %pw [%page]
-  load 32,32 %w = %bw [0]
-  store 32,32 %acc = %zero
-  matmul %acc %s %w
-  %o = add %acc %zero
-  %om = mul %o %m
-  store 32,32 %bo [0] = %om
-  copy 32,32 %po [%k] = %bo [0]
-endloop
-copy 32,32 %bd [0] = %po [0]
-copy 32,32 %pdum [0] = %bd [0]
+%nx = const i32 2
+%sites = const i32 2
+%one = const i32 1
+%izero = const i32 0
+%gx = grid.x
+%gy = grid.y
+%srow = mul %gy %nx
+%site = add %srow %gx
+%nitems = const i32 2
+%base = div %nitems %sites
+%rem = mod %nitems %sites
+%lt = cmplt %site %rem
+%binc = sel %lt %one %izero
+%per = add %base %binc
+%bst0 = mul %base %site
+%bmn = sel %lt %site %rem
+%start = add %bst0 %bmn
+%ck0 = const i32 0
+%pk0 = add %start %ck0
+%page0 = add %tbase %pk0
+copy 32,32 %bw [0] = %pw [%page0]
+load 32,32 %w0 = %bw [0]
+store 32,32 %acc = %zero
+matmul %acc %s %w0
+%o0 = add %acc %zero
+%om0 = mul %o0 %m
+store 32,32 %bo [0] = %om0
+copy 32,32 %po [%pk0] = %bo [0]
