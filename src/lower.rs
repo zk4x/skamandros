@@ -12343,7 +12343,8 @@ endloop
             .count();
         assert_eq!(loads, 32, "a staged shift amount reloads per row");
         // And through the whole pipeline: the staged publish's semaphores must pace.
-        crate::compile::compile(&k).expect("the staged program compiles");
+        crate::compile::compile(&k, crate::mir::Target::Blackhole)
+            .expect("the staged program compiles");
     }
 
     /// The publish is general: any reader-cloneable cone feeding any lane op,
@@ -12390,7 +12391,8 @@ endloop
             })
             .count();
         assert_eq!(loads, 1, "a staged addend hoists to one row-0 load");
-        crate::compile::compile(&k).expect("the staged program compiles");
+        crate::compile::compile(&k, crate::mir::Target::Blackhole)
+            .expect("the staged program compiles");
     }
 
     /// The publish sits at the innermost loop enclosing every lane use, so a
@@ -12422,7 +12424,8 @@ endloop
         k.verify().expect("it verifies");
         let k = crate::mover::add_movers(&k).expect("the movers are added");
         k.lower().expect("a nested computed shift amount stages");
-        crate::compile::compile(&k).expect("the staged program compiles");
+        crate::compile::compile(&k, crate::mir::Target::Blackhole)
+            .expect("the staged program compiles");
     }
 
     /// A packed-scale page-read scalar (`load 1,1`) feeding a lane op stages
@@ -12438,7 +12441,8 @@ endloop
         let k = Kernel::parse(text).expect("it parses");
         k.verify().expect("it verifies");
         let k = crate::mover::add_movers(&k).expect("the movers are added");
-        crate::compile::compile(&k).expect("the packed-scale gather compiles");
+        crate::compile::compile(&k, crate::mir::Target::Blackhole)
+            .expect("the packed-scale gather compiles");
     }
     /// `within` is the span-membership test every `expand` leader and receiver
     /// runs: `1` when `lo <= v <= hi`. It used to check only the upper bound,

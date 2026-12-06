@@ -8,13 +8,14 @@ use crate::ir::{BOp, Kernel, Op, OpId, RegShape};
 use crate::mir::{CbInfo, MachineKernel};
 use crate::status::ttStatus;
 
-pub use crate::module::{GridTerm, Module, ParamKind};
+use crate::module::BlackholePrograms;
+pub use crate::module::{GridTerm, Module, ModulePrograms, ParamKind};
 
 /// Compile one program.
 ///
 /// Every refusal is an error, never a partial module.
-pub fn compile(k: &Kernel) -> Result<Module, ttStatus> {
-    let module = compile_uncached(k)?;
+pub fn compile(k: &Kernel, target: crate::mir::Target) -> Result<Module, ttStatus> {
+    let module = compile_uncached(k, target)?;
     log_program(&module);
     Ok(module)
 }
@@ -32,7 +33,7 @@ pub fn compile(k: &Kernel) -> Result<Module, ttStatus> {
 /// fit (`bh_hal_tensix.cpp:44,57,71`).
 ///
 /// Every refusal is an error, never a partial module.
-pub fn compile_uncached(k: &Kernel) -> Result<Module, ttStatus> {
+pub fn compile_uncached(k: &Kernel, target: crate::mir::Target) -> Result<Module, ttStatus> {
     // The round-trip elision is a repair for a program that cannot schedule as
     // written (the one-launch `gdn_fused` body); it is not applied
     // to a program that already compiles. Removing a store/load pair also
@@ -40,15 +41,15 @@ pub fn compile_uncached(k: &Kernel) -> Result<Module, ttStatus> {
     // tuned to fit exactly can then exhaust the slots — or, worse, lose a
     // circular-buffer operation it relied on. So: compile the program as written first, and only
     // when the schedule itself refuses does the elided form get built.
-    match compile_pruned(k, false) {
-        Err(ttStatus::TT_ERROR_CB_DEADLOCK) => compile_pruned(k, true),
+    match compile_pruned(k, target, false) {
+        Err(ttStatus::TT_ERROR_CB_DEADLOCK) => compile_pruned(k, target, true),
         other => other,
     }
 }
 
 /// [`compile_uncached`] with the round-trip elision on or off.
 
-fn compile_pruned(k: &Kernel, elide: bool) -> Result<Module, ttStatus> {
+fn compile_pruned(k: &Kernel, target: crate::mir::Target, elide: bool) -> Result<Module, ttStatus> {
     // A store immediately followed by a load of the same page is a dead
     // round-trip through L1 (`smem[t] = v; t = smem[t]`); alias the load to the
     // stored register and drop both, *before* `unfold` interleaves the access's
@@ -106,7 +107,7 @@ fn compile_pruned(k: &Kernel, elide: bool) -> Result<Module, ttStatus> {
     for _ in 0..16 {
         let data_base =
             u32::try_from(base + u64::from(block)).map_err(|_| ttStatus::TT_ERROR_L1_ARENA)?;
-        let mut machine = k.lower_at(data_base)?;
+        let mut machine = k.lower_at_for(data_base, target)?;
         passes(&mut machine)?;
         // The schedule check: the five role programs must be able to finish
         // together on the cbs, sems and l1_semaphore words this plan hands them.
@@ -133,15 +134,26 @@ fn compile_pruned(k: &Kernel, elide: bool) -> Result<Module, ttStatus> {
         // Both encodings of the compute programs count: the card stages
         // `silicon_cores` and the simulator `cores`, and the block must hold
         // whichever the target runs.
-        let needed = crate::device::program_block_bytes(
-            &[
-                module.reader.len(),
-                module.writer.len(),
-                module.setup.len(),
-                module.cores[0].len().max(module.silicon_cores[0].len()),
-                module.cores[1].len().max(module.silicon_cores[1].len()),
-                module.cores[2].len().max(module.silicon_cores[2].len()),
+        let lengths = match &module.programs {
+            ModulePrograms::Blackhole(p) => [
+                p.reader.len(),
+                p.writer.len(),
+                p.setup.len(),
+                p.cores[0].len().max(p.silicon_cores[0].len()),
+                p.cores[1].len().max(p.silicon_cores[1].len()),
+                p.cores[2].len().max(p.silicon_cores[2].len()),
             ],
+            ModulePrograms::Quasar(q) => [
+                q.reader.len(),
+                q.writer.len(),
+                q.unpack.len(),
+                q.math.len(),
+                q.pack.len(),
+                0,
+            ],
+        };
+        let needed = crate::device::program_block_bytes(
+            &lengths,
             module.args_words,
             module.iface_words.len() as u32,
         )?
@@ -156,32 +168,6 @@ fn compile_pruned(k: &Kernel, elide: bool) -> Result<Module, ttStatus> {
                     end - u64::from(data_base),
                     end - u64::from(data_base)
                 );
-            }
-            // The Quasar programs: the two movers a launch runs, and the three
-            // compute harts when this kernel has datapath work. The datapath is
-            // lowered for Quasar separately from Blackhole's (a page is a buffer
-            // descriptor tile index there, not a base address), so a shape it
-            // cannot express leaves the module without a Quasar program and a
-            // launch on that chip is refused with the reason rather than run
-            // with the wrong one.
-            let quasar = k.lower_for(crate::mir::Target::Quasar).and_then(|mut q| {
-                passes(&mut q)?;
-                crate::encode::quasar_programs(&q)
-            });
-            match quasar {
-                Ok(program) => module.quasar = Some(program),
-                Err(reason) => {
-                    // The module is complete for the chip it was lowered for:
-                    // the Quasar variant is the optional second image, and a
-                    // refusal here must not read as a failed `ttCompile`. The
-                    // encoder has already printed its own reason (with a
-                    // `ttStatus` prefix), so name the consequence before the
-                    // caller sees only that line.
-                    eprintln!(
-                        "libskamandros: the optional Quasar variant of this module was not built ({reason:?}); the Blackhole program is compiled and this is not a compile failure"
-                    );
-                    module.quasar_refusal = Some(reason);
-                }
             }
             module.hash = module_hash(&module);
             return Ok(module);
@@ -250,29 +236,48 @@ pub(crate) fn passes(machine: &mut MachineKernel) -> Result<(), ttStatus> {
 /// the registers, the grid and the parameters) was decided before it.
 pub fn render(m: &MachineKernel, program_end: u32) -> Result<Module, ttStatus> {
     crate::debug::machine(m);
-    let sim = encode::encode(m, false)?;
-    // The card's variant: the unpacker's tile-descriptor tail written. Only
-    // the unpack program (T0) can differ; the other two are encoded anyway and
-    // discarded so the two sets are produced by one function.
-    let card = encode::encode(m, true)?;
-    let words = sim.words()?;
-    crate::debug::programs(&sim);
-    // The raw words, for comparing this core's encoding with another's; the
-    // listing above is what to read.
-    let card_words = card.words()?;
-    if std::env::var_os("SKAM_WORDS").is_some() {
-        let silicon = &card_words;
-        for (i, w) in words.iter().enumerate() {
-            eprintln!("role {i}: {} words", w.len());
+    // The programs the target architecture runs. The layout below (the cbs, the
+    // interface table, the staging base) is the same computation for both.
+    let programs = match m.target {
+        crate::mir::Target::Blackhole => {
+            let sim = encode::encode(m, false)?;
+            // The card's variant: the unpacker's tile-descriptor tail written.
+            // Only the unpack program (T0) can differ; the other two are
+            // encoded anyway and discarded so the two sets are produced by one
+            // function.
+            let card = encode::encode(m, true)?;
+            let words = sim.words()?;
+            crate::debug::programs(&sim);
+            // The raw words, for comparing this core's encoding with another's;
+            // the listing above is what to read.
+            let card_words = card.words()?;
+            if std::env::var_os("SKAM_WORDS").is_some() {
+                let silicon = &card_words;
+                for (i, w) in words.iter().enumerate() {
+                    eprintln!("role {i}: {} words", w.len());
+                }
+                for core in 0..3 {
+                    eprintln!("core {core} sim:  {:08x?}", words[core + 1]);
+                    eprintln!("core {core} card: {:08x?}", silicon[core + 1]);
+                }
+                eprintln!("reader sim:  {:08x?}", words[0]);
+                eprintln!("writer sim:  {:08x?}", words[4]);
+            }
+            let setup = encode::setup(&m.sems, m.l1_sem_base, &m.l1_sem_init)?;
+            ModulePrograms::Blackhole(BlackholePrograms {
+                reader: words[0].clone(),
+                writer: words[4].clone(),
+                cores: [words[1].clone(), words[2].clone(), words[3].clone()],
+                silicon_cores: [
+                    card_words[1].clone(),
+                    card_words[2].clone(),
+                    card_words[3].clone(),
+                ],
+                setup,
+            })
         }
-        for core in 0..3 {
-            eprintln!("core {core} sim:  {:08x?}", words[core + 1]);
-            eprintln!("core {core} card: {:08x?}", silicon[core + 1]);
-        }
-        eprintln!("reader sim:  {:08x?}", words[0]);
-        eprintln!("writer sim:  {:08x?}", words[4]);
-    }
-    let setup = encode::setup(&m.sems, m.l1_sem_base, &m.l1_sem_init)?;
+        crate::mir::Target::Quasar => ModulePrograms::Quasar(encode::quasar_programs(m)?),
+    };
     let mut cbs: Vec<CbInfo> = m.cbs.iter().map(|(_, info)| *info).collect();
     cbs.sort_by_key(|info| info.base);
     let iface = m
@@ -355,15 +360,6 @@ pub fn render(m: &MachineKernel, program_end: u32) -> Result<Module, ttStatus> {
         mcast_base,
         mcast_sites: m.mcast.len() as u32,
         coords: m.coords,
-        reader: words[0].clone(),
-        writer: words[4].clone(),
-        cores: [words[1].clone(), words[2].clone(), words[3].clone()],
-        silicon_cores: [
-            card_words[1].clone(),
-            card_words[2].clone(),
-            card_words[3].clone(),
-        ],
-        setup,
         program_area: u32::try_from(tt_isa::arch::blackhole::l1::KERNEL_CONFIG.base)
             .map_err(|_| ttStatus::TT_ERROR_PROGRAM_AREA_SIZE)?,
         program_end,
@@ -373,16 +369,24 @@ pub fn render(m: &MachineKernel, program_end: u32) -> Result<Module, ttStatus> {
         cbs,
         iface_words,
         args_words,
-        quasar: None,
-        quasar_refusal: None,
         hash: 0,
+        programs,
     };
     module.hash = module_hash(&module);
-    if module.reader.is_empty()
-        && module.writer.is_empty()
-        && module.cores.iter().all(Vec::is_empty)
-    {
-        eprintln!("libskamandros: render produced no reader, writer or core program");
+    let empty = match &module.programs {
+        ModulePrograms::Blackhole(p) => {
+            p.reader.is_empty() && p.writer.is_empty() && p.cores.iter().all(Vec::is_empty)
+        }
+        ModulePrograms::Quasar(q) => {
+            q.reader.is_empty()
+                && q.writer.is_empty()
+                && q.unpack.is_empty()
+                && q.math.is_empty()
+                && q.pack.is_empty()
+        }
+    };
+    if empty {
+        eprintln!("libskamandros: render produced no program for this module");
         return Err(ttStatus::TT_ERROR_EMPTY_MODULE);
     }
     Ok(module)
@@ -467,27 +471,25 @@ fn module_hash(module: &Module) -> u64 {
         module.mcast_sites,
         module.coords,
     ];
-    for program in [&module.reader, &module.writer, &module.setup] {
-        words.push(program.len() as u32);
-        words.extend_from_slice(program);
-    }
-    if let Some(quasar) = &module.quasar {
-        for program in [
-            &quasar.reader,
-            &quasar.writer,
-            &quasar.unpack,
-            &quasar.math,
-            &quasar.pack,
-        ] {
-            words.push(program.len() as u32);
-            words.extend_from_slice(program);
+    match &module.programs {
+        ModulePrograms::Blackhole(p) => {
+            for program in [&p.reader, &p.writer, &p.setup] {
+                words.push(program.len() as u32);
+                words.extend_from_slice(program);
+            }
+            for cores in [&p.cores, &p.silicon_cores] {
+                words.push(cores.len() as u32);
+                for program in cores {
+                    words.push(program.len() as u32);
+                    words.extend_from_slice(program);
+                }
+            }
         }
-    }
-    for cores in [&module.cores, &module.silicon_cores] {
-        words.push(cores.len() as u32);
-        for program in cores {
-            words.push(program.len() as u32);
-            words.extend_from_slice(program);
+        ModulePrograms::Quasar(q) => {
+            for program in [&q.reader, &q.writer, &q.unpack, &q.math, &q.pack] {
+                words.push(program.len() as u32);
+                words.extend_from_slice(program);
+            }
         }
     }
     for cb in &module.cbs {
@@ -1179,8 +1181,15 @@ copy 32,32 %out [0] = %bo [0]
 ";
 
     fn compiled(text: &str) -> Module {
-        let k = Kernel::parse(text).expect("the program parses");
-        compile(&k).expect("the program compiles")
+        compile(&k_of(text), crate::mir::Target::Blackhole).expect("the program compiles")
+    }
+
+    fn compiled_for(text: &str, target: crate::mir::Target) -> Module {
+        compile(&k_of(text), target).expect("the program compiles")
+    }
+
+    fn k_of(text: &str) -> Kernel {
+        Kernel::parse(text).expect("the program parses")
     }
 
     /// The host-DMA staging region is the module's own: it begins at the end of
@@ -1262,7 +1271,8 @@ copy 32,32 %out [0] = %bo [0]
             ("gemm", include_str!("../programs/bfp8_gemm.ir")),
         ] {
             let k = Kernel::parse(text).expect("the program parses");
-            compile_uncached(&k).expect("the program compiles for Blackhole");
+            compile_uncached(&k, crate::mir::Target::Blackhole)
+                .expect("the program compiles for Blackhole");
             let m = lowered(text);
             let mut src_unpacks = 0;
             let mut dst_unpacks = 0;
@@ -1306,7 +1316,8 @@ copy 32,32 %out [0] = %bo [0]
     fn a_bf4_gemm_page_is_a_src_operand_and_never_a_dst_unpack() {
         const TEXT: &str = include_str!("../programs/bf4_gemm.ir");
         let k = Kernel::parse(TEXT).expect("the program parses");
-        compile_uncached(&k).expect("the program compiles for Blackhole");
+        compile_uncached(&k, crate::mir::Target::Blackhole)
+            .expect("the program compiles for Blackhole");
         let m = lowered(TEXT);
         let (mut src_unpacks, mut dst_unpacks, mut mvmuls) = (0, 0, 0);
         for (_, op) in &m.ops {
@@ -1367,12 +1378,12 @@ copy 32,32 %out [0] = %bo [0]
                 .count()
         };
         assert_eq!(
-            seed(&module.writer, niu::WR_ACK_RECEIVED),
+            seed(&module.blackhole().writer, niu::WR_ACK_RECEIVED),
             1,
             "the writer's ack count is seeded once"
         );
         assert_eq!(
-            seed(&module.reader, niu::RD_RESP_RECEIVED),
+            seed(&module.blackhole().reader, niu::RD_RESP_RECEIVED),
             1,
             "the reader's issued-read count is seeded once"
         );
@@ -1436,11 +1447,16 @@ copy 32,32 %out [0] = %bo [0]
     /// carries their programs; its Blackhole programs are untouched beside them.
     #[test]
     fn a_copy_kernel_carries_a_quasar_program() {
-        let module = compiled(COPY);
-        let quasar = module.quasar.as_ref().expect("a Quasar program");
+        let module = compiled_for(COPY, crate::mir::Target::Quasar);
+        let quasar = module.quasar().expect("a Quasar program");
+        let blackhole = compiled(COPY);
         assert!(!quasar.reader.is_empty(), "the reader's program");
         assert!(!quasar.writer.is_empty(), "the writer's program");
-        assert_ne!(module.reader, quasar.reader, "the request is not the same");
+        assert_ne!(
+            blackhole.blackhole().reader,
+            quasar.reader,
+            "the request is not the same"
+        );
         // The Quasar request fires the read buffer through RoCC; the Blackhole
         // one stores a trigger into the initiator's block and never issues.
         let issue = tt_isa::arch::quasar::issue::cmdbuf_issue(1);
@@ -1448,7 +1464,7 @@ copy 32,32 %out [0] = %bo [0]
             quasar.reader.contains(&issue),
             "the reader stages and fires its read command buffer"
         );
-        assert!(!module.reader.contains(&issue));
+        assert!(!blackhole.blackhole().reader.contains(&issue));
     }
 
     /// A kernel whose datapath the Quasar backend can lower carries the three
@@ -1456,8 +1472,8 @@ copy 32,32 %out [0] = %bo [0]
     /// unpack, math and pack harts.
     #[test]
     fn a_compute_kernel_carries_quasar_compute_programs() {
-        let module = compiled(NEG);
-        let quasar = module.quasar.as_ref().expect("a Quasar program");
+        let module = compiled_for(NEG, crate::mir::Target::Quasar);
+        let quasar = module.quasar().expect("a Quasar program");
         assert!(!quasar.unpack.is_empty(), "the unpack hart's program");
         assert!(!quasar.math.is_empty(), "the math hart's program");
         assert!(!quasar.pack.is_empty(), "the pack hart's program");
@@ -1477,12 +1493,11 @@ copy 32,32 %out [0] = %bo [0]
     /// them with the Matrix Unit, so it now has a Quasar program.
     #[test]
     fn a_matmul_carries_quasar_compute_programs() {
-        let module = compiled(DOT);
-        let quasar = module.quasar.as_ref().expect("a Quasar program");
+        let module = compiled_for(DOT, crate::mir::Target::Quasar);
+        let quasar = module.quasar().expect("a Quasar program");
         assert!(!quasar.unpack.is_empty(), "the unpack hart's program");
         assert!(!quasar.math.is_empty(), "the math hart's program");
         assert!(!quasar.pack.is_empty(), "the pack hart's program");
-        assert!(module.quasar_refusal.is_none());
     }
 
     /// A row reduce transposes through `TRNSPSRCB` on Blackhole; Quasar has no
@@ -1490,10 +1505,9 @@ copy 32,32 %out [0] = %bo [0]
     /// carries a Quasar program where it used to be refused.
     #[test]
     fn a_row_reduce_carries_a_quasar_program() {
-        let module = compiled(REDUCE_ROW);
-        let quasar = module.quasar.as_ref().expect("a Quasar program");
+        let module = compiled_for(REDUCE_ROW, crate::mir::Target::Quasar);
+        let quasar = module.quasar().expect("a Quasar program");
         assert!(!quasar.math.is_empty(), "the math hart's program");
-        assert!(module.quasar_refusal.is_none());
     }
 
     /// A pack that would convert between formats has no Quasar arm (the
@@ -1514,12 +1528,9 @@ load 32,32 %x = %bi [0]
 store 32,32 %bo [0] = %c
 copy 32,32 %out [0] = %bo [0]
 ";
-        let module = compiled(WIDENING_PACK);
-        assert!(module.quasar.is_none());
-        assert_eq!(
-            module.quasar_refusal,
-            Some(crate::status::ttStatus::TT_ERROR_UNSUPPORTED)
-        );
+        let err = compile(&k_of(WIDENING_PACK), crate::mir::Target::Quasar)
+            .expect_err("a pack with no Quasar arm is refused for a Quasar target");
+        assert_eq!(err, crate::status::ttStatus::TT_ERROR_UNSUPPORTED);
     }
 
     /// Capacity audit: more argument words than one `ARGS_BLOCK` holds is a
@@ -1552,7 +1563,8 @@ copy 32,32 %out [0] = %bo [0]
             N - 1
         ));
         let k = Kernel::parse(&text).expect("the program parses");
-        let err = compile(&k).expect_err("1286 argument words in a 1024-word block must refuse");
+        let err = compile(&k, crate::mir::Target::Blackhole)
+            .expect_err("1286 argument words in a 1024-word block must refuse");
         eprintln!("argument-block overrun refuses: {err}");
         assert_eq!(err, crate::status::ttStatus::TT_ERROR_TOO_MANY_PARAMETERS);
     }

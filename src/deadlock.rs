@@ -577,9 +577,7 @@ pub(crate) fn stalled(m: &MachineKernel) -> Result<(), Vec<(Core, Option<MirOp>)
 /// `(finished, blocked, state)`: `finished` is true when every role ran to its
 /// end; otherwise `blocked` names each unfinished role's current op and `state`
 /// is the pace at that instant, for [`fit`] to read the cb counters.
-fn drive(
-    m: &MachineKernel,
-) -> (bool, Vec<(Core, Option<MirOp>)>, Pace) {
+fn drive(m: &MachineKernel) -> (bool, Vec<(Core, Option<MirOp>)>, Pace) {
     let cores = [
         Core::Reader,
         Core::Unpack,
@@ -638,7 +636,10 @@ fn drive(
                 for role in &roles {
                     eprintln!(
                         "pace: {:?} at op {} of {}, loops {:?}",
-                        role.core, role.pc, role.ops.len(), role.loops
+                        role.core,
+                        role.pc,
+                        role.ops.len(),
+                        role.loops
                     );
                     let from = role.pc.saturating_sub(4);
                     let to = (role.pc + 6).min(role.ops.len());
@@ -659,10 +660,7 @@ fn drive(
         "skamandros: the deadlock model used its whole {budget}-pass budget without reaching every \
          role's end; this is the model's bound, not a program that stalls"
     );
-    let blocked: Vec<(Core, Option<MirOp>)> = roles
-        .iter()
-        .map(|r| (r.core, r.current()))
-        .collect();
+    let blocked: Vec<(Core, Option<MirOp>)> = roles.iter().map(|r| (r.core, r.current())).collect();
     (false, blocked, pace)
 }
 
@@ -781,92 +779,97 @@ fn check_niu_barriers(m: &MachineKernel) -> Result<(), ttStatus> {
     Ok(())
 }
 
+/// Fixtures that take seconds each to lower and encode in a debug build.
+/// `recorded_fixtures_pace` skips them; `recorded_fixtures_pace_all`, run
+/// explicitly, compiles every fixture.
+const HEAVY_FIXTURES: &[&str] = &[
+    "gdn_fused_full.ir",
+    "gdn_half1_loop.ir",
+    "ksplit_c2.ir",
+    "ksplit_c4.ir",
+    "prefill_chunk_c40.ir",
+    "q4_0_gate_block8.ir",
+    "qwen_attn_gate_qg_band_masked_n1.ir",
+    "qwen_attn_gate_qg_band_masked_n33.ir",
+    "qwen_delta_one_head.ir",
+    "qwen_dense_matmul_band_fields.ir",
+    "qwen_gdn_fused_h16.ir",
+    "qwen_q4_gemm4_fused_residual.ir",
+    "qwen_q4_gemm4_prefill_merge.ir",
+    "tt_metal_bmm.ir",
+];
 
-    /// Fixtures that take seconds each to lower and encode in a debug build.
-    /// `recorded_fixtures_pace` skips them; `recorded_fixtures_pace_all`, run
-    /// explicitly, compiles every fixture.
-    const HEAVY_FIXTURES: &[&str] = &[
-        "gdn_fused_full.ir",
-        "gdn_half1_loop.ir",
-        "ksplit_c2.ir",
-        "ksplit_c4.ir",
-        "prefill_chunk_c40.ir",
-        "q4_0_gate_block8.ir",
-        "qwen_attn_gate_qg_band_masked_n1.ir",
-        "qwen_attn_gate_qg_band_masked_n33.ir",
-        "qwen_delta_one_head.ir",
-        "qwen_dense_matmul_band_fields.ir",
-        "qwen_gdn_fused_h16.ir",
-        "qwen_q4_gemm4_fused_residual.ir",
-        "qwen_q4_gemm4_prefill_merge.ir",
-        "tt_metal_bmm.ir",
-    ];
+/// The recorded one-launch body must compile and pace: this is the feature
+/// gate for the fused block, and it fails while the compiler cannot make
+/// the body schedulable. The same body is compiled by
+/// `tests/e2e.rs::the_recorded_fused_body_is_accepted_e2e`; this copy is
+/// run explicitly because it takes about 33 s in a debug build.
+#[test]
+#[ignore]
+fn the_recorded_fused_body_paces() {
+    let text =
+        std::fs::read_to_string("programs/gdn_fused_full.ir").expect("programs/gdn_fused_full.ir");
+    let k = crate::ir::Kernel::parse(&text).expect("parse");
+    crate::compile::compile_uncached(&k, crate::mir::Target::Blackhole)
+        .expect("the recorded fused body must compile and pace");
+}
 
-    /// The recorded one-launch body must compile and pace: this is the feature
-    /// gate for the fused block, and it fails while the compiler cannot make
-    /// the body schedulable. The same body is compiled by
-    /// `tests/e2e.rs::the_recorded_fused_body_is_accepted_e2e`; this copy is
-    /// run explicitly because it takes about 33 s in a debug build.
-    #[test]
-    #[ignore]
-    fn the_recorded_fused_body_paces() {
-        let text = std::fs::read_to_string("programs/gdn_fused_full.ir")
-            .expect("programs/gdn_fused_full.ir");
-        let k = crate::ir::Kernel::parse(&text).expect("parse");
-        crate::compile::compile_uncached(&k)
-            .expect("the recorded fused body must compile and pace");
-    }
+/// Every other recorded fixture that compiles must still pace: a refusal
+/// here is a false positive that would stop a working kernel. The heavy
+/// fixtures are compiled by `recorded_fixtures_pace_all`.
+#[test]
+fn recorded_fixtures_pace() {
+    pace_recorded(HEAVY_FIXTURES);
+}
 
-    /// Every other recorded fixture that compiles must still pace: a refusal
-    /// here is a false positive that would stop a working kernel. The heavy
-    /// fixtures are compiled by `recorded_fixtures_pace_all`.
-    #[test]
-    fn recorded_fixtures_pace() {
-        pace_recorded(HEAVY_FIXTURES);
-    }
+/// The full corpus, including the fixtures that take seconds each to lower
+/// in a debug build. Run explicitly:
+/// `cargo test --lib -- --ignored recorded_fixtures_pace_all`.
+#[test]
+#[ignore]
+fn recorded_fixtures_pace_all() {
+    pace_recorded(&[]);
+}
 
-    /// The full corpus, including the fixtures that take seconds each to lower
-    /// in a debug build. Run explicitly:
-    /// `cargo test --lib -- --ignored recorded_fixtures_pace_all`.
-    #[test]
-    #[ignore]
-    fn recorded_fixtures_pace_all() {
-        pace_recorded(&[]);
-    }
-
-    fn pace_recorded(skip: &[&str]) {
-        let mut refused = Vec::new();
-        let mut checked = 0usize;
-        let mut entries: Vec<_> = std::fs::read_dir("programs")
-            .expect("programs/")
-            .filter_map(|e| e.ok())
-            .map(|e| e.path())
-            .filter(|p| p.extension().is_some_and(|x| x == "ir"))
-            .collect();
-        entries.sort();
-        for path in entries {
-            let name = path.file_name().and_then(|s| s.to_str()).unwrap_or("");
-            if skip.contains(&name) {
-                continue;
-            }
-            let Ok(text) = std::fs::read_to_string(&path) else { continue };
-            let Ok(k) = crate::ir::Kernel::parse(&text) else { continue };
-            if std::env::var("SKAM_EDGES").is_ok() {
-                eprintln!("SKAM_EDGES fixture {}", path.display());
-            }
-            match crate::compile::compile_uncached(&k) {
-                Ok(_) => checked += 1,
-                Err(crate::status::ttStatus::TT_ERROR_CB_DEADLOCK) => {
-                    refused.push(path.display().to_string());
-                }
-                Err(_) => {}
-            }
+fn pace_recorded(skip: &[&str]) {
+    let mut refused = Vec::new();
+    let mut checked = 0usize;
+    let mut entries: Vec<_> = std::fs::read_dir("programs")
+        .expect("programs/")
+        .filter_map(|e| e.ok())
+        .map(|e| e.path())
+        .filter(|p| p.extension().is_some_and(|x| x == "ir"))
+        .collect();
+    entries.sort();
+    for path in entries {
+        let name = path.file_name().and_then(|s| s.to_str()).unwrap_or("");
+        if skip.contains(&name) {
+            continue;
         }
-        assert!(checked > 0, "no fixture compiled");
-        assert!(refused.is_empty(), "the model refused working fixtures: {refused:#?}");
-        eprintln!("deadlock model: {checked} fixtures accepted");
+        let Ok(text) = std::fs::read_to_string(&path) else {
+            continue;
+        };
+        let Ok(k) = crate::ir::Kernel::parse(&text) else {
+            continue;
+        };
+        if std::env::var("SKAM_EDGES").is_ok() {
+            eprintln!("SKAM_EDGES fixture {}", path.display());
+        }
+        match crate::compile::compile_uncached(&k, crate::mir::Target::Blackhole) {
+            Ok(_) => checked += 1,
+            Err(crate::status::ttStatus::TT_ERROR_CB_DEADLOCK) => {
+                refused.push(path.display().to_string());
+            }
+            Err(_) => {}
+        }
     }
-
+    assert!(checked > 0, "no fixture compiled");
+    assert!(
+        refused.is_empty(),
+        "the model refused working fixtures: {refused:#?}"
+    );
+    eprintln!("deadlock model: {checked} fixtures accepted");
+}
 
 #[cfg(test)]
 mod tests {

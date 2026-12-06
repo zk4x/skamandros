@@ -898,7 +898,9 @@ fn alloc_dsts_inner(m: &mut MachineKernel, extend_packer_drained: bool) -> Resul
             .iter()
             .enumerate()
             .filter(|(at, (role, op))| {
-                *start <= *at && *at <= *end && *role == Core::Unpack
+                *start <= *at
+                    && *at <= *end
+                    && *role == Core::Unpack
                     && matches!(op, MirOp::Setdst { .. })
             })
             .map(|(at, _)| at)
@@ -911,7 +913,10 @@ fn alloc_dsts_inner(m: &mut MachineKernel, extend_packer_drained: bool) -> Resul
             if !(*start <= *first && *first <= *end) {
                 continue;
             }
-            if !matches!(m.ops.get(*first), Some((Core::Unpack, MirOp::Setdst { .. }))) {
+            if !matches!(
+                m.ops.get(*first),
+                Some((Core::Unpack, MirOp::Setdst { .. }))
+            ) {
                 continue;
             }
             if let Some(next) = next_unpack.get(first) {
@@ -1545,7 +1550,8 @@ copy 32,32 %out [0] = %bo [0]
             ));
         }
         let k = crate::ir::Kernel::parse(&text).expect("parses");
-        let err = crate::compile::compile(&k).expect_err("an arena overfill must refuse");
+        let err = crate::compile::compile(&k, crate::mir::Target::Blackhole)
+            .expect_err("an arena overfill must refuse");
         eprintln!("arena overfill refuses: {err}");
         assert_eq!(err, crate::status::ttStatus::TT_ERROR_L1_ARENA);
     }
@@ -1569,8 +1575,8 @@ copy 32,32 %out [0] = %bo [0]
             ));
         }
         let k = crate::ir::Kernel::parse(&text).expect("parses");
-        let err =
-            crate::compile::compile(&k).expect_err("overrunning the interface table must refuse");
+        let err = crate::compile::compile(&k, crate::mir::Target::Blackhole)
+            .expect_err("overrunning the interface table must refuse");
         eprintln!("interface-table overrun refuses: {err}");
     }
 
@@ -1594,8 +1600,8 @@ copy 32,32 %out [0] = %bo [0]
             "%bo = buffer f32 32,32\nstore 32,32 %bo [0] = %s9\ncopy 32,32 %out [0] = %bo [0]\n",
         );
         let k = crate::ir::Kernel::parse(&text).expect("parses");
-        let err =
-            crate::compile::compile(&k).expect_err("ten live tiles in eight slots must refuse");
+        let err = crate::compile::compile(&k, crate::mir::Target::Blackhole)
+            .expect_err("ten live tiles in eight slots must refuse");
         eprintln!("dst-live overrun refuses: {err}");
         assert_eq!(err, crate::status::ttStatus::TT_ERROR_DST_SLOTS_EXHAUSTED);
     }

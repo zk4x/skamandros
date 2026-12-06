@@ -4029,7 +4029,7 @@ copy 32,32 %out [%t] = %bo [0]
 grid %nx,%ny
 ";
         let k = Kernel::parse(PULL).expect("the pull body parses");
-        crate::compile::compile(&k).expect("the pull body compiles");
+        crate::compile::compile(&k, crate::mir::Target::Blackhole).expect("the pull body compiles");
     }
 
     /// The pairing scan sees pull expands: the ksplit fixture with every
@@ -4047,7 +4047,8 @@ grid %nx,%ny
         );
         let pulled = full.replace("expand %l1_semaphore", "expand_pull %l1_semaphore");
         let k = Kernel::parse(&pulled).expect("the pull fixture parses");
-        crate::compile::compile(&k).expect("the intact pull fixture lowers");
+        crate::compile::compile(&k, crate::mir::Target::Blackhole)
+            .expect("the intact pull fixture lowers");
         let mut dropped = false;
         let broken: String = pulled
             .lines()
@@ -4064,7 +4065,7 @@ grid %nx,%ny
         assert!(dropped, "the fixture must contain a pull to delete");
         let k = Kernel::parse(&broken).expect("the broken pull parses");
         assert!(
-            crate::compile::compile(&k).is_err(),
+            crate::compile::compile(&k, crate::mir::Target::Blackhole).is_err(),
             "seven pulls cannot feed eight loads: the last load has no arrival"
         );
     }

@@ -270,15 +270,10 @@ fn quasar_launch(
     params: &[u64],
     grid: [u32; 2],
 ) -> Result<(), ttStatus> {
-    let Some(program) = &module.quasar else {
-        let reason = match module.quasar_refusal {
-            Some(ttStatus::TT_ERROR_UNSUPPORTED) => {
-                "a part of its datapath has no Quasar lowering".to_string()
-            }
-            Some(reason) => format!("the lowering was refused: {reason:?}"),
-            None => "none was compiled".to_string(),
-        };
-        eprintln!("libskamandros: this module has no Quasar program: {reason}");
+    let Some(program) = module.quasar() else {
+        eprintln!(
+            "libskamandros: this module was compiled for Blackhole, so a Quasar launch has no program to run; compile it with a Quasar device open"
+        );
         return Err(ttStatus::TT_ERROR_UNSUPPORTED);
     };
     if program.reader.is_empty() && program.writer.is_empty() {
@@ -639,9 +634,9 @@ impl Slots {
     /// writer, setup, T0, T1, T2), each at the next 16-byte boundary.
     fn offsets(module: &Module, cores: &[Vec<u32>; 3]) -> Result<[u32; 6], ttStatus> {
         let sizes = [
-            module.reader.len(),
-            module.writer.len(),
-            module.setup.len(),
+            module.blackhole().reader.len(),
+            module.blackhole().writer.len(),
+            module.blackhole().setup.len(),
             cores[0].len(),
             cores[1].len(),
             cores[2].len(),
@@ -796,9 +791,9 @@ pub fn launch(module: &Module, params: &[u64]) -> Result<(), ttStatus> {
         return Err(ttStatus::TT_ERROR_ARGUMENT);
     }
     let grid = resolve_grid(module, params)?;
-    if module.reader.is_empty()
-        && module.writer.is_empty()
-        && module.cores.iter().all(Vec::is_empty)
+    if module.blackhole().reader.is_empty()
+        && module.blackhole().writer.is_empty()
+        && module.blackhole().cores.iter().all(Vec::is_empty)
     {
         eprintln!(
             "libskamandros: the module has no reader, no writer and no compute program, so there is nothing to launch"
@@ -1296,9 +1291,9 @@ fn run_begin(
     // tile-descriptor program tail, which `ttsim` refuses, so the compiler
     // emitted both sets and the launch picks one (`Module::silicon_cores`).
     let cores = if device.is_simulated() {
-        &module.cores
+        &module.blackhole().cores
     } else {
-        &module.silicon_cores
+        &module.blackhole().silicon_cores
     };
     let compute = cores.iter().any(|words| !words.is_empty());
     let mut timing = LaunchTiming::new(grid[0] * grid[1]);
@@ -1372,10 +1367,10 @@ fn run_begin(
     // Which processors the launch starts. Only RISCV B reads it: it starts the
     // reader's and the writer's cores and the three Tensors threads itself.
     let mut enables = 0u32;
-    if !module.reader.is_empty() {
+    if !module.blackhole().reader.is_empty() {
         enables |= mailbox::launch::ENABLE_B;
     }
-    if !module.writer.is_empty() {
+    if !module.blackhole().writer.is_empty() {
         enables |= mailbox::launch::ENABLE_NC;
     }
     for (thread, words) in cores.iter().enumerate() {
@@ -1406,9 +1401,14 @@ fn run_begin(
             module.iface,
             iface_pristine(module),
             args_words,
-            module.reader.len(),
-            module.writer.len(),
-            module.cores.iter().map(Vec::len).collect::<Vec<_>>(),
+            module.blackhole().reader.len(),
+            module.blackhole().writer.len(),
+            module
+                .blackhole()
+                .cores
+                .iter()
+                .map(Vec::len)
+                .collect::<Vec<_>>(),
             module.program_end,
         );
     }
@@ -1638,9 +1638,9 @@ fn run_begin(
     timing.add("slot plan", mark);
     // The dense staging area must end before the data arena.
     let packed = crate::device::packed_programs(&[
-        module.reader.len(),
-        module.writer.len(),
-        module.setup.len(),
+        module.blackhole().reader.len(),
+        module.blackhole().writer.len(),
+        module.blackhole().setup.len(),
         cores[0].len(),
         cores[1].len(),
         cores[2].len(),
@@ -1795,8 +1795,11 @@ fn run_begin(
             (usize::MAX, root)
         };
         let list = if index == 0 { Some(&worker_list) } else { None };
-        let setup = if compute && !module.setup.is_empty() {
-            (slots[SLOT_SETUP as usize], module.setup.len() as u32)
+        let setup = if compute && !module.blackhole().setup.is_empty() {
+            (
+                slots[SLOT_SETUP as usize],
+                module.blackhole().setup.len() as u32,
+            )
         } else {
             (0, 0)
         };
@@ -1825,7 +1828,7 @@ fn run_begin(
         }
         desc[DESC_SETUP_ADDR as usize] = setup.0;
         desc[DESC_SETUP_WORDS as usize] = setup.1;
-        desc[DESC_BLOCKS as usize] = 1 + u32::from(!module.writer.is_empty());
+        desc[DESC_BLOCKS as usize] = 1 + u32::from(!module.blackhole().writer.is_empty());
         desc[DESC_FAN_RECTS as usize] = if dispatchable && !fan_rects.is_empty() {
             groups_at + GROUPS_STRIDE
         } else {
@@ -1938,19 +1941,19 @@ fn run_begin(
         // once and starts the enabled cores itself; the reader on B and the
         // writer on NC therefore run with the compute cores, not before or
         // after them.
-        if !module.reader.is_empty() {
+        if !module.blackhole().reader.is_empty() {
             device.prepare(
                 mailbox::launch::Mailbox::b(),
                 slots[SLOT_READER as usize],
-                module.reader.len() as u32,
+                module.blackhole().reader.len() as u32,
                 reader_at,
             )?;
         }
-        if !module.writer.is_empty() {
+        if !module.blackhole().writer.is_empty() {
             device.prepare(
                 mailbox::launch::Mailbox::nc(),
                 slots[SLOT_WRITER as usize],
-                module.writer.len() as u32,
+                module.blackhole().writer.len() as u32,
                 writer_at,
             )?;
         }
@@ -1972,10 +1975,13 @@ fn run_begin(
         // dispatcher never rewrites it, so a tile started over the NoC runs the
         // same message the host staged.
         let mb = mailbox::launch::Mailbox::b();
-        let (text, words) = if module.reader.is_empty() {
+        let (text, words) = if module.blackhole().reader.is_empty() {
             (0, 0)
         } else {
-            (slots[SLOT_READER as usize], module.reader.len() as u32)
+            (
+                slots[SLOT_READER as usize],
+                module.blackhole().reader.len() as u32,
+            )
         };
         device.prepare(mb, text, words, reader_at)?;
         device.stage_words(mb.enables(), &[enables])?;
@@ -2389,6 +2395,16 @@ fn me_hi(tile: NocCoord) -> u32 {
 
 fn lock() -> Result<std::sync::MutexGuard<'static, Option<Device>>, ttStatus> {
     DEVICE.lock().map_err(|_| ttStatus::TT_ERROR_DEVICE_LOCK)
+}
+
+/// The architecture of the open device. Compilation is architecture-specific
+/// and refuses without one, as a module load needs a context.
+pub(crate) fn architecture() -> Result<crate::device::Architecture, ttStatus> {
+    let device = lock()?;
+    device
+        .as_ref()
+        .map(|device| device.architecture())
+        .ok_or(ttStatus::TT_ERROR_NO_DEVICE)
 }
 
 fn with_device<T>(f: impl FnOnce(&mut Device) -> Result<T, ttStatus>) -> Result<T, ttStatus> {

@@ -139,7 +139,21 @@ pub unsafe extern "C" fn ttCompile(
             );
         }
     };
-    let module = match compile::compile(&kernel) {
+    // Compilation is architecture-specific and needs an open device, as
+    // `cudaLoadModule` needs a context: the target is whichever chip the device
+    // was opened as.
+    let target = match crate::runtime::architecture() {
+        Ok(crate::device::Architecture::Blackhole) => crate::mir::Target::Blackhole,
+        Ok(crate::device::Architecture::Quasar) => crate::mir::Target::Quasar,
+        Err(e) => {
+            return fail_reason(
+                e,
+                err,
+                "ttCompile: compiling needs an open device (ttInit); the architecture is read from it",
+            );
+        }
+    };
+    let module = match compile::compile(&kernel, target) {
         Ok(m) => m,
         Err(e) => {
             return fail_reason(

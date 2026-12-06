@@ -76,8 +76,8 @@ pub struct QuasarProgram {
     pub pack: Vec<u32>,
 }
 
-/// One compiled kernel: the mover programs, the three compute programs, the
-/// grid they run over, and the parameters the launch supplies.
+/// One compiled kernel: the launch metadata every architecture shares, and the
+/// programs the one architecture this module was compiled for runs.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct Module {
     /// The grid extents, in tiles along x and y.
@@ -85,63 +85,23 @@ pub struct Module {
     /// One launch argument per parameter, in program order.
     pub params: Vec<ParamKind>,
     /// The ordinals (into [`Module::params`]) of the parameters this program
-    /// writes, derived from its body after the movers are staged: a `Copy`
-    /// whose destination is a parameter, or a `Store` into one. The set is
-    /// derived, never declared, because that is the only direction that does
-    /// not reject the 500-odd existing programs that say `param` and write it.
-    /// A launch records the DRAM addresses behind these ordinals so the next
-    /// launch that writes one waits for it (tt-metal's first-write stall,
-    /// `impl/buffers/dispatch.cpp:83-84`, `:730-751`).
+    /// writes, derived from its body after the movers are staged: a `Copy` whose
+    /// destination is a parameter, or a `Store` into one.
     pub written: Vec<u32>,
-    /// The inbound mover program (DRAM into L1), words.
-    pub reader: Vec<u32>,
-    /// The outbound mover program (L1 into DRAM), words.
-    pub writer: Vec<u32>,
-    /// The three compute programs, T0/T1/T2, words.
-    pub cores: [Vec<u32>; 3],
-    /// The same three programs as the card needs them: the unpacker's
-    /// tile-descriptor tail (words 2 and 3, both zero for an uncompressed
-    /// tile) is written, which `ttsim` refuses to model. tt-metal writes the
-    /// whole four-word descriptor every configure (`unpack_tile_descriptor_u`,
-    /// `tt_llk_blackhole/common/inc/cunpack_common.h:812-828`), and `Config`
-    /// outlives the program that wrote it, so the tail must not be left at
-    /// whatever an earlier kernel put there. The launch picks this set on the
-    /// card and [`Module::cores`] on the simulator.
-    pub silicon_cores: [Vec<u32>; 3],
-    /// The setup program thread 0 runs before the three roles are released: the
-    /// semaphore initialisation, sized to the `Dst` slots this kernel uses.
-    pub setup: Vec<u32>,
-    /// The movers' programs for a Quasar launch, when this kernel has no
-    /// datapath work (a Quasar launch runs those two harts and nothing else).
-    pub quasar: Option<QuasarProgram>,
-    /// Why this module has no Quasar program, when the lowering got that far.
-    /// A launch on a Quasar reports it instead of guessing: the module is still
-    /// valid, and a Blackhole launch runs it exactly as before.
-    pub quasar_refusal: Option<crate::status::ttStatus>,
-    /// First byte of the kernel config block
-    /// (`tt_isa::arch::blackhole::l1::KERNEL_CONFIG`): the device-wide command
-    /// ring sits at this base, and the module's programs are staged densely
-    /// after it when it is dispatched (they live in DRAM between dispatches,
+    /// First byte of the kernel config block: the device-wide command ring sits
+    /// at this base, and the module's programs are staged densely after it when
+    /// it is dispatched (they live in DRAM between dispatches,
     /// `crate::program_cache`).
     pub program_area: u32,
     /// First byte past the dense staging block, where this module's data arena
-    /// begins. The block runs from [`Module::program_area`] to here and holds
-    /// the device-wide ring, the six staged programs, their argument arrays and
-    /// the fan-out lists; it is sized to the ring in use plus
-    /// `max(1 KiB, packed programs)` plus the lists, so it is dense rather than
-    /// a fixed reserve.
+    /// begins.
     pub program_end: u32,
     /// First byte of this module's host-DMA staging region on a tile: the
     /// 64-byte-aligned end of every region `plan_cbs` placed
-    /// ([`crate::alloc::staging_base`]). A bulk transfer into or out of DRAM
-    /// reads its chunk through this byte, because everything below it belongs
-    /// to the module (the cbs, the interface tables, the multicast sites, the
-    /// coordinate table and the L1 semaphores) and the fixed arena floor the
-    /// old constant used cut straight through them.
+    /// ([`crate::alloc::staging_base`]).
     pub staging_at: u32,
     /// Bytes from [`Module::staging_at`] to the top of L1: the room a staging
-    /// chunk may occupy. `staging_at + staging_bytes` is
-    /// [`tt_isa::arch::blackhole::l1::DATA`]`.end` for every module.
+    /// chunk may occupy.
     pub staging_bytes: u32,
     /// The CB interface table the host writes before the launch.
     pub iface: u32,
@@ -151,12 +111,12 @@ pub struct Module {
     /// How many multicast sites follow [`Module::mcast_base`].
     pub mcast_sites: u32,
     /// Byte address of the coordinate table every tile holds: one packed NoC
-    /// coordinate per logical `(x, y)` ([`crate::mir::COORDS_WORDS`] words),
-    /// zero when the program has no collective.
+    /// coordinate per logical `(x, y)` (`crate::COORDS_WORDS` words), zero when
+    /// the program has no collective.
     pub coords: u32,
     /// The cbs the table describes, in base-address order.
     pub cbs: Vec<crate::mir::CbInfo>,
-    /// The CB interface words every tile's B installs from its own L1
+    /// The CB interface words every tile installs from its own L1
     /// (`riscv::cb::interface` of `cbs`), computed once because they are the
     /// same for every tile of every launch of this module.
     pub iface_words: Vec<u32>,
@@ -164,9 +124,66 @@ pub struct Module {
     /// per parameter (eighteen for a striped tensor, which carries its per-bank
     /// page bases).
     pub args_words: u32,
-    /// A hash of everything a launch stages on a tile -- the programs, the
-    /// cbs, the interface, the parameters -- without the resolved grid, which
-    /// a launch adds. Two launches with the same fingerprint can reuse the
+    /// A hash of everything a launch stages on a tile -- the programs, the cbs,
+    /// the interface, the parameters -- without the resolved grid, which a
+    /// launch adds. Two launches with the same fingerprint can reuse the
     /// installation on every tile.
     pub hash: u64,
+    /// The programs the target architecture runs.
+    pub programs: ModulePrograms,
+}
+
+/// The programs a module runs, for the one architecture it was compiled for.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ModulePrograms {
+    Blackhole(BlackholePrograms),
+    Quasar(QuasarProgram),
+}
+
+impl Default for ModulePrograms {
+    fn default() -> Self {
+        ModulePrograms::Blackhole(BlackholePrograms::default())
+    }
+}
+
+/// The five role programs a Blackhole launch runs, and the card's variant of the
+/// three compute programs.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct BlackholePrograms {
+    /// The inbound mover program (DRAM into L1), words.
+    pub reader: Vec<u32>,
+    /// The outbound mover program (L1 into DRAM), words.
+    pub writer: Vec<u32>,
+    /// The three compute programs, T0/T1/T2, words.
+    pub cores: [Vec<u32>; 3],
+    /// The same three programs as the card needs them: the unpacker's
+    /// tile-descriptor tail (words 2 and 3, both zero for an uncompressed
+    /// tile) is written, which `ttsim` refuses to model. The launch picks this
+    /// set on the card and [`BlackholePrograms::cores`] on the simulator.
+    pub silicon_cores: [Vec<u32>; 3],
+    /// The setup program thread 0 runs before the three roles are released: the
+    /// semaphore initialisation, sized to the `Dst` slots this kernel uses.
+    pub setup: Vec<u32>,
+}
+
+impl Module {
+    /// The Blackhole programs. A Blackhole launch only ever runs a module
+    /// compiled for Blackhole, so a Quasar variant here is a compiler bug.
+    pub fn blackhole(&self) -> &BlackholePrograms {
+        match &self.programs {
+            ModulePrograms::Blackhole(p) => p,
+            ModulePrograms::Quasar(_) => {
+                panic!("a Blackhole launch got a module compiled for Quasar")
+            }
+        }
+    }
+
+    /// The Quasar programs, or `None` when this module was compiled for
+    /// Blackhole.
+    pub fn quasar(&self) -> Option<&QuasarProgram> {
+        match &self.programs {
+            ModulePrograms::Quasar(p) => Some(p),
+            ModulePrograms::Blackhole(_) => None,
+        }
+    }
 }

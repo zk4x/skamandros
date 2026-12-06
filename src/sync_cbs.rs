@@ -3963,6 +3963,6 @@ endloop
     #[test]
     fn a_spill_loop_over_named_slots_paces() {
         let k = Kernel::parse(SPILL_LOOP).expect("the spill body parses");
-        crate::compile::compile(&k).expect("the spill loop compiles");
+        crate::compile::compile(&k, crate::mir::Target::Blackhole).expect("the spill loop compiles");
     }
 }

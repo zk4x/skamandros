@@ -282,6 +282,7 @@ fn take_error(free: &Symbol<Free>, err: *mut c_char) -> String {
 
 #[test]
 fn the_so_compiles_a_program_through_the_c_abi() {
+    let _device = device();
     let lib = library();
     let version: Symbol<AbiVersion> = unsafe { lib.get(b"ttAbiVersion\0") }.expect("ttAbiVersion");
     let compile: Symbol<Compile> = unsafe { lib.get(b"ttCompile\0") }.expect("ttCompile");
@@ -306,6 +307,7 @@ fn the_so_compiles_a_program_through_the_c_abi() {
 
 #[test]
 fn a_refused_program_comes_back_as_an_error_not_a_crash() {
+    let _device = device();
     let lib = library();
     let compile: Symbol<Compile> = unsafe { lib.get(b"ttCompile\0") }.expect("ttCompile");
     let free: Symbol<Free> = unsafe { lib.get(b"ttFree\0") }.expect("ttFree");
@@ -324,6 +326,7 @@ fn a_refused_program_comes_back_as_an_error_not_a_crash() {
 
 #[test]
 fn the_error_codes_are_the_documented_ones() {
+    let _device = device();
     let lib = library();
     let compile: Symbol<Compile> = unsafe { lib.get(b"ttCompile\0") }.expect("ttCompile");
     let unload: Symbol<ModuleUnload> =
@@ -1385,16 +1388,30 @@ copy 32,32 %po [3] = %bo [0]
 
 #[test]
 fn four_per_r_sums_keep_their_own_column() {
-    let host: Vec<f32> = (0..4096).map(|i| (i / 1024) as f32 + 1.0 + (i % 7) as f32 * 0.01).collect();
+    let host: Vec<f32> = (0..4096)
+        .map(|i| (i / 1024) as f32 + 1.0 + (i % 7) as f32 * 0.01)
+        .collect();
     let bytes: Vec<u8> = host.iter().flat_map(|v| v.to_le_bytes()).collect();
     let (back, _) = run_kernel_launches(PER_R_SUM_FOUR, &[], &[&bytes], &[], 4096 * 4, 1);
-    let got: Vec<f32> = back.chunks_exact(4).map(|c| f32::from_le_bytes(c.try_into().unwrap())).collect();
-    let p = |r: usize| -> Vec<f32> { (0..1024).map(|i| got[r*1024+i]).collect() };
-    for a in [[0usize,3],[1,3],[0,1]] {
-        let same = p(a[0]).iter().zip(p(a[1]).iter()).all(|(x,y)| x.to_bits()==y.to_bits());
+    let got: Vec<f32> = back
+        .chunks_exact(4)
+        .map(|c| f32::from_le_bytes(c.try_into().unwrap()))
+        .collect();
+    let p = |r: usize| -> Vec<f32> { (0..1024).map(|i| got[r * 1024 + i]).collect() };
+    for a in [[0usize, 3], [1, 3], [0, 1]] {
+        let same = p(a[0])
+            .iter()
+            .zip(p(a[1]).iter())
+            .all(|(x, y)| x.to_bits() == y.to_bits());
         eprintln!("per_r_sum page{}==page{} bits {same}", a[0], a[1]);
     }
-    assert!(!p(0).iter().zip(p(3).iter()).all(|(x,y)| x.to_bits()==y.to_bits()), "page3 == page0");
+    assert!(
+        !p(0)
+            .iter()
+            .zip(p(3).iter())
+            .all(|(x, y)| x.to_bits() == y.to_bits()),
+        "page3 == page0"
+    );
 }
 
 const RING_FOUR_RMW_FOLD: &str = "\
@@ -1524,19 +1541,44 @@ copy 32,32 %out [3] = %bo [0]
 #[test]
 fn a_pack_written_rmw_ring_folded_keeps_each_column() {
     let mut pn = vec![0f32; 4096];
-    for page in 0..4 { for i in 0..1024 { pn[page*1024+i] = (page+1) as f32; } }
+    for page in 0..4 {
+        for i in 0..1024 {
+            pn[page * 1024 + i] = (page + 1) as f32;
+        }
+    }
     let pn_bytes: Vec<u8> = pn.iter().flat_map(|v| v.to_le_bytes()).collect();
     let mut q = vec![0f32; 1024];
-    for i in 0..32 { q[tile_index(i,i)] = 1.0; }
-    let q_bytes: Vec<u8> = q.iter().flat_map(|v| v.to_le_bytes()).collect();
-    let (back,_) = run_kernel_launches(RING_FOUR_RMW_FOLD, &[], &[&pn_bytes,&q_bytes], &[], 4096*4, 1);
-    let got: Vec<f32> = back.chunks_exact(4).map(|c| f32::from_le_bytes(c.try_into().unwrap())).collect();
-    let pg=|r:usize| -> Vec<f32> { (0..1024).map(|i| got[r*1024+i]).collect() };
-    for a in [[0usize,3],[1,3],[2,3]] {
-        let same = pg(a[0]).iter().zip(pg(a[1]).iter()).all(|(x,y)| x.to_bits()==y.to_bits());
-        eprintln!("rmw_fold page{}==page{} bits {same}", a[0],a[1]);
+    for i in 0..32 {
+        q[tile_index(i, i)] = 1.0;
     }
-    assert!(!pg(0).iter().zip(pg(3).iter()).all(|(x,y)| x.to_bits()==y.to_bits()), "page3 == page0 after fold");
+    let q_bytes: Vec<u8> = q.iter().flat_map(|v| v.to_le_bytes()).collect();
+    let (back, _) = run_kernel_launches(
+        RING_FOUR_RMW_FOLD,
+        &[],
+        &[&pn_bytes, &q_bytes],
+        &[],
+        4096 * 4,
+        1,
+    );
+    let got: Vec<f32> = back
+        .chunks_exact(4)
+        .map(|c| f32::from_le_bytes(c.try_into().unwrap()))
+        .collect();
+    let pg = |r: usize| -> Vec<f32> { (0..1024).map(|i| got[r * 1024 + i]).collect() };
+    for a in [[0usize, 3], [1, 3], [2, 3]] {
+        let same = pg(a[0])
+            .iter()
+            .zip(pg(a[1]).iter())
+            .all(|(x, y)| x.to_bits() == y.to_bits());
+        eprintln!("rmw_fold page{}==page{} bits {same}", a[0], a[1]);
+    }
+    assert!(
+        !pg(0)
+            .iter()
+            .zip(pg(3).iter())
+            .all(|(x, y)| x.to_bits() == y.to_bits()),
+        "page3 == page0 after fold"
+    );
 }
 
 /// [`NEG_THREE_DEEP`] without a compute body: a copy in and a copy out under
@@ -2571,7 +2613,11 @@ fn a_grid_switch_reuses_the_installed_ring() {
             .zip(&got)
             .enumerate()
         {
-            assert_eq!(*y, -*x, "grid {nx}x{ny} element {i}: {x} negated is {}", -*x);
+            assert_eq!(
+                *y, -*x,
+                "grid {nx}x{ny} element {i}: {x} negated is {}",
+                -*x
+            );
         }
     }
     // The final one-site launch is a ring launch: arguments, tag, generation,
@@ -2696,7 +2742,11 @@ grid %nx,%ny
             .map(|c| f32::from_le_bytes(c.try_into().unwrap()))
             .collect();
         for (i, (x, y)) in host.iter().zip(&got).enumerate() {
-            assert_eq!(*y, -*x, "round {round}, element {i}: {x} negated is {}", -*x);
+            assert_eq!(
+                *y, -*x,
+                "round {round}, element {i}: {x} negated is {}",
+                -*x
+            );
         }
     }
 
@@ -3959,6 +4009,7 @@ fn bf16_casts_run_on_the_simulator() {
 /// cast takes and stops there; a launch belongs to silicon.
 #[test]
 fn an_f32_dst_packs_into_a_bf16_page() {
+    let _device = device();
     let lib = library();
     let compile: Symbol<Compile> = unsafe { lib.get(b"ttCompile\0") }.expect("ttCompile");
     let unload: Symbol<ModuleUnload> =
@@ -4468,7 +4519,10 @@ fn bf16_matmul_runs_on_the_simulator() {
         .map(|c| f32::from_le_bytes(c.try_into().unwrap()))
         .collect();
     for i in 0..1024 {
-        assert_eq!(got[i], want[i], "bf16 operands, f32 accumulator, element {i}");
+        assert_eq!(
+            got[i], want[i],
+            "bf16 operands, f32 accumulator, element {i}"
+        );
     }
 
     let out = run_kernel_tensors(MATMUL_BF16, &[&a_bytes, &b_bytes], 2048);
@@ -5566,7 +5620,11 @@ fn bf16_reduces_run_on_the_simulator() {
     let got = bf16_pages(&run_kernel(REDUCE_MAX_COL_BF16, &x_bytes, count * 2));
     let want = col_reduce_oracle(&widened, true, None);
     for i in 0..count {
-        assert_eq!(got[i], truncate_to_bf16(want[i]), "bf16 max col: element {i}");
+        assert_eq!(
+            got[i],
+            truncate_to_bf16(want[i]),
+            "bf16 max col: element {i}"
+        );
     }
 
     // `max row`, seeded below every element: column 0 of every row holds the
@@ -8334,6 +8392,7 @@ fn the_bfp8_residency_body_uses_the_model_dtypes() {
 #[test]
 #[ignore]
 fn the_bfp8_prefill_mcast_body_compiles() {
+    let _device = device();
     let text = prefill_mcast_program(160, 544, 32, "bfp8");
     let lib = library();
     let compile: Symbol<Compile> = unsafe { lib.get(b"ttCompile\0") }.expect("ttCompile");
@@ -9402,6 +9461,7 @@ fn a_tt_metal_mcast_kernel_matmuls_a_band() {
 #[test]
 #[ignore]
 fn the_benchmark_program_compiles_and_fits() {
+    let _device = device();
     const M: usize = 20480;
     const N: usize = 24576;
     const K: usize = 24576;
@@ -12662,6 +12722,7 @@ copy 32,32 %out [0] = %bo [0]
 
 #[test]
 fn a_bf16_row_gather_is_refused_by_the_alignment_rule() {
+    let _device = device();
     let lib = library();
     let compile: Symbol<Compile> = unsafe { lib.get(b"ttCompile\0") }.expect("ttCompile");
     let free: Symbol<Free> = unsafe { lib.get(b"ttFree\0") }.expect("ttFree");
@@ -14342,6 +14403,7 @@ grid 1,1
 /// refuses it instead of wrapping.
 #[test]
 fn a_strip_past_its_tensor_is_refused() {
+    let _device = device();
     let lib = library();
     let compile: Symbol<Compile> = unsafe { lib.get(b"ttCompile\0") }.expect("ttCompile");
     let free: Symbol<Free> = unsafe { lib.get(b"ttFree\0") }.expect("ttFree");
@@ -16448,6 +16510,7 @@ copy 32,32 %o [0] = %b [0]
 /// No card: the gate is that `ttCompile` builds the module.
 #[test]
 fn the_eight_page_nibble_block_compiles() {
+    let _device = device();
     let program = include_str!("../programs/q4_0_gate_block8.ir");
     let lib = library();
     let compile: Symbol<Compile> = unsafe { lib.get(b"ttCompile\0") }.expect("ttCompile");
@@ -17986,6 +18049,7 @@ fn carry_panel_program() -> String {
 /// over its block.
 #[test]
 fn a_loop_carried_panel_with_no_headroom_is_refused() {
+    let _device = device();
     // Compile only: the refusal is the element, so the program never reaches a
     // launch.
     let text = carry_panel_program();
@@ -18139,5 +18203,10 @@ fn the_recorded_fused_body_is_accepted_e2e() {
     let mut module: *mut c_void = std::ptr::null_mut();
     let mut err: *mut c_char = std::ptr::null_mut();
     let code = unsafe { compile(text.as_ptr().cast(), text.len(), &mut module, &mut err) };
-    assert_eq!(code, TT_OK, "the fused body compiles: {}", take_error(&free, err));
+    assert_eq!(
+        code,
+        TT_OK,
+        "the fused body compiles: {}",
+        take_error(&free, err)
+    );
 }

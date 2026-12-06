@@ -116,7 +116,7 @@ store 32,32 %bo [0] = %acc
 copy 32,32 %pc [0] = %bo [0]
 ";
     let k = Kernel::parse(PROGRAM).expect("an f32 accumulator into a bf16 page parses");
-    compile::compile(&k).expect("the f32 -> bf16 pack lowers");
+    compile::compile(&k, crate::mir::Target::Blackhole).expect("the f32 -> bf16 pack lowers");
 }
 
 #[test]
@@ -139,7 +139,7 @@ copy 32,32 %o [0] = %b [0]
             ParamKind::Tensor { page: 1088 }
         ]
     );
-    compile::compile(&k).expect("the bf8 tile copy lowers");
+    compile::compile(&k, crate::mir::Target::Blackhole).expect("the bf8 tile copy lowers");
 
     // A row of bf8 is not a slice of the page: the exponent block is per tile.
     let row = PROGRAM.replace("copy 32,32 %b [0] = %p [0]", "copy 1,32 %b [0] = %p [0]");
@@ -385,7 +385,7 @@ copy 32,32 %out [1] = %b0 [1]
 grid 1,1
 ";
     let k = Kernel::parse(COPY).expect("the copy kernel parses");
-    let m = compile::compile(&k).expect("the copy kernel compiles");
+    let m = compile::compile(&k, crate::mir::Target::Blackhole).expect("the copy kernel compiles");
     assert_eq!(
         m.params,
         vec![
@@ -393,9 +393,9 @@ grid 1,1
             ParamKind::Tensor { page: 4096 }
         ]
     );
-    assert!(!m.reader.is_empty(), "two inbound copies");
-    assert!(!m.writer.is_empty(), "two outbound copies");
-    assert!(m.cores.iter().all(Vec::is_empty), "no compute");
+    assert!(!m.blackhole().reader.is_empty(), "two inbound copies");
+    assert!(!m.blackhole().writer.is_empty(), "two outbound copies");
+    assert!(m.blackhole().cores.iter().all(Vec::is_empty), "no compute");
 }
 
 /// A tensor parameter names pages and nothing else: the launch hands the
@@ -418,7 +418,7 @@ grid 1,1
         text.contains("%w = param f32 4096\n"),
         "the declaration is the dtype and the count: {text}"
     );
-    let m = compile::compile(&k).expect("it compiles");
+    let m = compile::compile(&k, crate::mir::Target::Blackhole).expect("it compiles");
     assert_eq!(
         m.params,
         vec![
@@ -441,7 +441,8 @@ copy 32,32 %out [0] = %b [0]
 grid 1,1
 ";
     let k = Kernel::parse(PROGRAM).expect("param_mut parses");
-    let m = compile::compile(&k).expect("a written param_mut compiles");
+    let m =
+        compile::compile(&k, crate::mir::Target::Blackhole).expect("a written param_mut compiles");
     assert_eq!(
         m.params,
         vec![
@@ -476,7 +477,7 @@ endloop
 ";
     let k = Kernel::parse(PROGRAM).expect("the deinterleave body parses");
     assert_eq!(
-        compile::compile(&k).err(),
+        compile::compile(&k, crate::mir::Target::Blackhole).err(),
         Some(ttStatus::TT_ERROR_PARAM_WRITE_READ),
         "a write then a read of one param page in one launch is refused"
     );
@@ -503,7 +504,7 @@ endloop
 ";
     let k = Kernel::parse(PROGRAM).expect("the carry body parses");
     assert_eq!(
-        compile::compile(&k).err(),
+        compile::compile(&k, crate::mir::Target::Blackhole).err(),
         Some(ttStatus::TT_ERROR_PARAM_WRITE_READ),
         "a copy into a read-only param is a write, and the read races it"
     );
@@ -527,7 +528,7 @@ store 32,32 %bo [0] = %y
 copy 32,32 %px [0] = %bo [0]
 ";
     let k = Kernel::parse(PROGRAM).expect("the update body parses");
-    compile::compile(&k)
+    compile::compile(&k, crate::mir::Target::Blackhole)
         .expect("a dependent in-place update is ordered by the circular-buffer operations");
 }
 
@@ -550,7 +551,7 @@ store 32,32 %px [0] = %w
 ";
     let k = Kernel::parse(PROGRAM).expect("the body parses");
     assert_eq!(
-        compile::compile(&k).err(),
+        compile::compile(&k, crate::mir::Target::Blackhole).err(),
         Some(ttStatus::TT_ERROR_PARAM_WRITE_READ),
         "an unrelated write cannot be ordered after the read"
     );
@@ -578,7 +579,7 @@ endloop
 ";
     let k = Kernel::parse(PROGRAM).expect("the carry body parses");
     assert_eq!(
-        compile::compile(&k).err(),
+        compile::compile(&k, crate::mir::Target::Blackhole).err(),
         Some(ttStatus::TT_ERROR_PARAM_WRITE_READ),
         "a loop carries trip i's write into trip i+1's read"
     );
@@ -606,7 +607,8 @@ endloop
 endloop
 ";
     let k = Kernel::parse(PROGRAM).expect("the carry body parses");
-    compile::compile(&k).expect("a filled carry buffer published after the fill is ordered");
+    compile::compile(&k, crate::mir::Target::Blackhole)
+        .expect("a filled carry buffer published after the fill is ordered");
 }
 
 /// The same carry over a **two-page** cb, each trip at its own run-time page.
@@ -639,7 +641,7 @@ endloop
 ";
     let k = Kernel::parse(PROGRAM).expect("the two-page carry parses");
     assert_eq!(
-        compile::compile(&k).err(),
+        compile::compile(&k, crate::mir::Target::Blackhole).err(),
         Some(ttStatus::TT_ERROR_CB_BLOCK),
         "the page is allowed; two consumer roles on one cb is the refusal"
     );
@@ -666,7 +668,7 @@ copy 32,32 %px [0] = %bs [0]
 ";
     let k = Kernel::parse(PROGRAM).expect("the mixed-producer carry parses");
     assert_eq!(
-        compile::compile(&k).err(),
+        compile::compile(&k, crate::mir::Target::Blackhole).err(),
         Some(ttStatus::TT_ERROR_CB_BLOCK),
         "a page the reader fills and the pack rewrites is refused"
     );
@@ -692,7 +694,8 @@ load 1,32 %r = %tmp [%c32]
 store 1,32 %row [0] = %r
 ";
     let k = Kernel::parse(PROGRAM).expect("a different-page body parses");
-    compile::compile(&k).expect("writing page 0 and reading page 1 compiles");
+    compile::compile(&k, crate::mir::Target::Blackhole)
+        .expect("writing page 0 and reading page 1 compiles");
 }
 
 /// The loader's F32 norm page grid (`weight_page_program`): it writes every
@@ -716,7 +719,7 @@ grid 1,1
 endloop
 ";
     let k = Kernel::parse(PROGRAM).expect("the weight page grid parses");
-    compile::compile(&k).expect("a write-only page grid compiles");
+    compile::compile(&k, crate::mir::Target::Blackhole).expect("a write-only page grid compiles");
 }
 
 /// A `param_mut` the body never writes is refused by name, not silently treated
@@ -732,7 +735,7 @@ grid 1,1
 ";
     let k = Kernel::parse(PROGRAM).expect("param_mut parses");
     assert_eq!(
-        compile::compile(&k).err(),
+        compile::compile(&k, crate::mir::Target::Blackhole).err(),
         Some(ttStatus::TT_ERROR_PARAM_MUT_UNWRITTEN),
         "an unwritten param_mut is a declaration error"
     );
@@ -751,7 +754,7 @@ copy 32,32 %out [0] = %b [0]
 grid 1,1
 ";
     let k = Kernel::parse(PROGRAM).expect("param parses");
-    let m = compile::compile(&k).expect("a written param compiles");
+    let m = compile::compile(&k, crate::mir::Target::Blackhole).expect("a written param compiles");
     assert_eq!(m.params[1], ParamKind::Tensor { page: 4096 });
     assert_eq!(m.written, vec![1], "the write set does not need param_mut");
 }
@@ -769,14 +772,14 @@ copy 32,32 %out [0] = %b [0]
 grid 1,1
 ";
     let k = Kernel::parse(PROGRAM).expect("the program parses");
-    let m = compile::compile(&k).expect("it compiles");
+    let m = compile::compile(&k, crate::mir::Target::Blackhole).expect("it compiles");
     assert_eq!(m.written, vec![1], "out is written");
     let read_only = PROGRAM.replace(
         "copy 32,32 %out [0] = %b [0]\n",
         "load 32,32 %v = %b [0]\n%n = neg %v\nstore 32,32 %b [0] = %n\n",
     );
     let k = Kernel::parse(&read_only).expect("the read-only program parses");
-    let m = compile::compile(&k).expect("it compiles");
+    let m = compile::compile(&k, crate::mir::Target::Blackhole).expect("it compiles");
     assert!(
         m.written.is_empty(),
         "no parameter is written: {:?}",
@@ -801,7 +804,7 @@ copy 32,32 %out1 [0] = %b [0]
 grid 1,1
 ";
     let k = Kernel::parse(PROGRAM).expect("the program parses");
-    let m = compile::compile(&k).expect("the program compiles");
+    let m = compile::compile(&k, crate::mir::Target::Blackhole).expect("the program compiles");
     assert_eq!(m.written, vec![1, 2], "out0 and out1, once each");
 }
 
@@ -849,10 +852,16 @@ copy 32,32 %out [0] = %b [0]
 grid 1,1
 ";
     let mutable = READ_ONLY.replace("%out = param f32", "%out = param_mut f32");
-    let tensor =
-        compile::compile(&Kernel::parse(READ_ONLY).expect("param parses")).expect("param compiles");
-    let tensor_mut = compile::compile(&Kernel::parse(&mutable).expect("param_mut parses"))
-        .expect("param_mut compiles");
+    let tensor = compile::compile(
+        &Kernel::parse(READ_ONLY).expect("param parses"),
+        crate::mir::Target::Blackhole,
+    )
+    .expect("param compiles");
+    let tensor_mut = compile::compile(
+        &Kernel::parse(&mutable).expect("param_mut parses"),
+        crate::mir::Target::Blackhole,
+    )
+    .expect("param_mut compiles");
     assert_eq!(
         crate::mover::arg_words(ParamKind::Tensor { page: 4096 }),
         crate::mover::arg_words(ParamKind::TensorMut { page: 4096 })
@@ -877,11 +886,12 @@ copy 32,32 %out [0] = %bo [0]
 grid 1,1
 ";
     let k = Kernel::parse(NEG).expect("the elementwise kernel parses");
-    let m = compile::compile(&k).expect("the elementwise kernel compiles");
-    assert!(!m.reader.is_empty());
-    assert!(!m.writer.is_empty());
+    let m = compile::compile(&k, crate::mir::Target::Blackhole)
+        .expect("the elementwise kernel compiles");
+    assert!(!m.blackhole().reader.is_empty());
+    assert!(!m.blackhole().writer.is_empty());
     assert!(
-        m.cores.iter().all(|c| !c.is_empty()),
+        m.blackhole().cores.iter().all(|c| !c.is_empty()),
         "unpack, math and pack"
     );
 }
@@ -924,11 +934,12 @@ grid 1,1
         "the staged load reads its buffer at zero"
     );
     // The same program still compiles to all five programs.
-    let m = compile::compile(&k).expect("the direct kernel compiles");
-    assert!(!m.reader.is_empty(), "the staged inbound copy");
-    assert!(!m.writer.is_empty(), "the staged outbound copy");
+    let m =
+        compile::compile(&k, crate::mir::Target::Blackhole).expect("the direct kernel compiles");
+    assert!(!m.blackhole().reader.is_empty(), "the staged inbound copy");
+    assert!(!m.blackhole().writer.is_empty(), "the staged outbound copy");
     assert!(
-        m.cores.iter().all(|c| !c.is_empty()),
+        m.blackhole().cores.iter().all(|c| !c.is_empty()),
         "unpack, math and pack"
     );
 }
@@ -1118,8 +1129,12 @@ copy 32,32 %out [0] = %wb [0]
     // of the page it copied: a compile-time L1 address, which `plan_cbs` places
     // before the lowering so the mover can name it.
     let k = Kernel::parse(GATHER).expect("the vector index is 32 lanes");
-    let m = compile::compile(&k).expect("the gather is data movement");
-    assert!(!m.reader.is_empty(), "the gather is data movement");
+    let m =
+        compile::compile(&k, crate::mir::Target::Blackhole).expect("the gather is data movement");
+    assert!(
+        !m.blackhole().reader.is_empty(),
+        "the gather is data movement"
+    );
 
     // A tile per lane would need 32 pages, not one.
     assert_eq!(
@@ -1164,7 +1179,9 @@ copy 1,32 %b [%i] = %w [%i]
 #[test]
 fn a_row_run_stays_inside_one_face_band() {
     use ttStatus as S;
-    let compile = |text: &str| Kernel::parse(text).and_then(|k| compile::compile(&k));
+    let compile = |text: &str| {
+        Kernel::parse(text).and_then(|k| compile::compile(&k, crate::mir::Target::Blackhole))
+    };
     for (shape, base) in [
         ("4,32", 0),
         ("4,32", 4),
@@ -1199,7 +1216,8 @@ copy 32,32 %o [0] = %b [0]
 "
         );
         match Kernel::parse(&text) {
-            Ok(k) => compile::compile(&k).expect_err("the run crosses a face band"),
+            Ok(k) => compile::compile(&k, crate::mir::Target::Blackhole)
+                .expect_err("the run crosses a face band"),
             Err(e) => e,
         }
     };
@@ -1279,7 +1297,7 @@ fn a_narrow_access_names_a_page_of_its_own_unit() {
     use ttStatus as S;
     let case = |what: &str, text: &str, want: S| {
         let err = match Kernel::parse(text) {
-            Ok(k) => compile::compile(&k).expect_err(what),
+            Ok(k) => compile::compile(&k, crate::mir::Target::Blackhole).expect_err(what),
             Err(e) => e,
         };
         assert_eq!(err, want, "{what}");
@@ -1319,7 +1337,7 @@ store 32,32 %bo [0] = %yf
 copy 32,32 %o [0] = %bo [0]
 ",
     )
-    .and_then(|k| compile::compile(&k))
+    .and_then(|k| compile::compile(&k, crate::mir::Target::Blackhole))
     .expect("a row of a tile page feeds the FPU's broadcast");
     // A row page holds the value: the load runs, the body walks row pair zero,
     // and the pack writes the two rows back.
@@ -1337,7 +1355,7 @@ store 1,32 %vo [0] = %y
 copy 1,32 %o [0] = %vo [0]
 ",
     )
-    .and_then(|k| compile::compile(&k))
+    .and_then(|k| compile::compile(&k, crate::mir::Target::Blackhole))
     .expect("a 1,32 row through a 1,32 page compiles");
     // The page follows the consumer (`mover::page_of`), and neither layout
     // serves the other reader. A declared row page cannot feed the broadcast:
@@ -1462,13 +1480,13 @@ endloop
 grid 1,1
 ";
     let k = Kernel::parse(LOOP_TWO).expect("the loop kernel parses");
-    let m = compile::compile(&k).expect("the loop kernel compiles");
-    assert!(!m.reader.is_empty() && !m.writer.is_empty());
-    assert!(m.cores.iter().all(|c| !c.is_empty()));
+    let m = compile::compile(&k, crate::mir::Target::Blackhole).expect("the loop kernel compiles");
+    assert!(!m.blackhole().reader.is_empty() && !m.blackhole().writer.is_empty());
+    assert!(m.blackhole().cores.iter().all(|c| !c.is_empty()));
     // Both movers branch backwards: one body, run twice.
-    assert!(has_backward_jump(&m.reader), "the reader loops");
-    assert!(has_backward_jump(&m.writer), "the writer loops");
-    for (role, words) in ["t0", "t1", "t2"].into_iter().zip(&m.cores) {
+    assert!(has_backward_jump(&m.blackhole().reader), "the reader loops");
+    assert!(has_backward_jump(&m.blackhole().writer), "the writer loops");
+    for (role, words) in ["t0", "t1", "t2"].into_iter().zip(&m.blackhole().cores) {
         assert!(has_backward_jump(words), "{role} loops");
     }
 }
@@ -1506,10 +1524,10 @@ endloop
 grid 1,1
 ";
     let k = Kernel::parse(DYNAMIC).expect("the dynamic loop parses");
-    let m = compile::compile(&k).expect("a dynamic loop is lowered");
-    assert!(has_backward_jump(&m.reader), "the reader loops");
-    assert!(has_backward_jump(&m.writer), "the writer loops");
-    for (role, words) in ["t0", "t1", "t2"].into_iter().zip(&m.cores) {
+    let m = compile::compile(&k, crate::mir::Target::Blackhole).expect("a dynamic loop is lowered");
+    assert!(has_backward_jump(&m.blackhole().reader), "the reader loops");
+    assert!(has_backward_jump(&m.blackhole().writer), "the writer loops");
+    for (role, words) in ["t0", "t1", "t2"].into_iter().zip(&m.blackhole().cores) {
         assert!(has_backward_jump(words), "{role} loops");
     }
 }
@@ -1534,10 +1552,14 @@ grid 1,1
 ";
     let k = Kernel::parse(SCALED).expect("the scalar operand parses");
     k.verify().expect("the scalar operand verifies");
-    let m = compile::compile(&k).expect("a scalar launch argument is lowered");
-    assert!(!m.reader.is_empty(), "the reader stages the scalar page");
+    let m = compile::compile(&k, crate::mir::Target::Blackhole)
+        .expect("a scalar launch argument is lowered");
     assert!(
-        m.cores.iter().all(|core| !core.is_empty()),
+        !m.blackhole().reader.is_empty(),
+        "the reader stages the scalar page"
+    );
+    assert!(
+        m.blackhole().cores.iter().all(|core| !core.is_empty()),
         "the compute programs stage and read the scalar"
     );
 }
@@ -1565,7 +1587,8 @@ copy 32,32 %out [%o2] = %bo [0]
 grid %nx,%ny
 ";
     let k = Kernel::parse(SYMBOLIC).expect("the symbolic grid parses");
-    let m = compile::compile(&k).expect("the symbolic grid compiles");
+    let m =
+        compile::compile(&k, crate::mir::Target::Blackhole).expect("the symbolic grid compiles");
     assert_eq!(
         m.params,
         vec![
@@ -1627,16 +1650,17 @@ copy 32,32 %out [0] = %bo [0]
 grid 1,1
 ";
     let k = Kernel::parse(SAME).expect("a bitcast between 32-bit dtypes");
-    let m = compile::compile(&k).expect("a bitcast lowers to nothing");
+    let m =
+        compile::compile(&k, crate::mir::Target::Blackhole).expect("a bitcast lowers to nothing");
     // The unpacker copies the page into `Dst` and the packer reads it back out;
     // a bitcast issues no instruction of its own, so no math program exists —
     // and the runtime does not start a role it has no words for.
     assert!(
-        !m.cores[0].is_empty() && !m.cores[2].is_empty(),
+        !m.blackhole().cores[0].is_empty() && !m.blackhole().cores[2].is_empty(),
         "unpack and pack"
     );
     assert!(
-        m.cores[1].is_empty(),
+        m.blackhole().cores[1].is_empty(),
         "a bitcast is a copy, not a math program"
     );
 
@@ -1677,7 +1701,8 @@ copy 32,32 %out [0] = %bo [0]
 #[test]
 fn a_matmul_compiles_to_the_matrix_unit() {
     let k = Kernel::parse(MATMUL).expect("it parses");
-    let m = compile::compile(&k).unwrap_or_else(|e| panic!("it compiles: {e}"));
+    let m = compile::compile(&k, crate::mir::Target::Blackhole)
+        .unwrap_or_else(|e| panic!("it compiles: {e}"));
     assert_eq!(m.params.len(), 3);
 }
 
@@ -1686,7 +1711,7 @@ fn a_matmul_is_refused_for_what_the_matrix_unit_cannot_take() {
     use ttStatus as S;
     let case = |what: &str, text: &str, want: S| {
         let err = match Kernel::parse(text) {
-            Ok(k) => compile::compile(&k).expect_err(what),
+            Ok(k) => compile::compile(&k, crate::mir::Target::Blackhole).expect_err(what),
             Err(e) => e,
         };
         assert_eq!(err, want, "{what}");
@@ -1717,7 +1742,8 @@ store 32,32 %bo [0] = %m
 copy 32,32 %out [0] = %bo [0]
 ";
     let k = Kernel::parse(NEGATED).expect("a negated operand parses");
-    let m = compile::compile(&k).expect("a negated operand is staged");
+    let m =
+        compile::compile(&k, crate::mir::Target::Blackhole).expect("a negated operand is staged");
     assert_eq!(m.cbs.len(), 4, "three buffers and the staging page");
 
     // The destination is not an accumulator. Only an `acc` is written in place
@@ -2096,28 +2122,32 @@ store 32,32 %bo [0] = %m
 copy 32,32 %out [0] = %bo [0]
 ";
     let k = Kernel::parse(PROGRAM).expect("the bf16 tile into an f32 acc parses");
-    let m = compile::compile(&k).unwrap_or_else(|e| panic!("it compiles: {e}"));
+    let m = compile::compile(&k, crate::mir::Target::Blackhole)
+        .unwrap_or_else(|e| panic!("it compiles: {e}"));
     assert_eq!(m.params.len(), 3);
 }
 
 #[test]
 fn a_sum_row_compiles_to_the_matrix_unit() {
     let k = Kernel::parse(&reduce_program("32,1", "sum %m %x %s", true)).expect("it parses");
-    let m = compile::compile(&k).unwrap_or_else(|e| panic!("it compiles: {e}"));
+    let m = compile::compile(&k, crate::mir::Target::Blackhole)
+        .unwrap_or_else(|e| panic!("it compiles: {e}"));
     assert_eq!(m.params.len(), 3);
 }
 
 #[test]
 fn a_sum_col_compiles_to_the_gapool() {
     let k = Kernel::parse(&reduce_program("1,32", "sum %m %x %s", true)).expect("it parses");
-    let m = compile::compile(&k).unwrap_or_else(|e| panic!("it compiles: {e}"));
+    let m = compile::compile(&k, crate::mir::Target::Blackhole)
+        .unwrap_or_else(|e| panic!("it compiles: {e}"));
     assert_eq!(m.params.len(), 3);
 }
 
 #[test]
 fn a_max_col_compiles_to_the_gmpool() {
     let k = Kernel::parse(&reduce_program("1,32", "max %m %x", false)).expect("it parses");
-    let m = compile::compile(&k).unwrap_or_else(|e| panic!("it compiles: {e}"));
+    let m = compile::compile(&k, crate::mir::Target::Blackhole)
+        .unwrap_or_else(|e| panic!("it compiles: {e}"));
     // The compiler owns one extra page for `max`'s 1.0 `SrcB`.
     assert_eq!(m.params.len(), 2);
 }
@@ -2125,7 +2155,8 @@ fn a_max_col_compiles_to_the_gmpool() {
 #[test]
 fn a_max_row_compiles_to_the_gmpool_and_the_transposes() {
     let k = Kernel::parse(&reduce_program("32,1", "max %m %x", false)).expect("it parses");
-    let m = compile::compile(&k).unwrap_or_else(|e| panic!("it compiles: {e}"));
+    let m = compile::compile(&k, crate::mir::Target::Blackhole)
+        .unwrap_or_else(|e| panic!("it compiles: {e}"));
     assert_eq!(m.params.len(), 2);
 }
 
@@ -2134,7 +2165,7 @@ fn a_reduce_is_refused_for_what_the_src_path_cannot_take() {
     use ttStatus as S;
     let case = |what: &str, text: &str, want: S| {
         let err = match Kernel::parse(text) {
-            Ok(k) => compile::compile(&k).expect_err(what),
+            Ok(k) => compile::compile(&k, crate::mir::Target::Blackhole).expect_err(what),
             Err(e) => e,
         };
         assert_eq!(err, want, "{what}");
@@ -2149,7 +2180,7 @@ fn a_reduce_is_refused_for_what_the_src_path_cannot_take() {
         true,
     ))
     .expect("a negated operand parses");
-    compile::compile(&k).expect("a negated operand is staged");
+    compile::compile(&k, crate::mir::Target::Blackhole).expect("a negated operand is staged");
     // The destination is not an accumulator.
     case(
         "a buffer where the accumulator goes",
@@ -2239,7 +2270,7 @@ copy 32,32 %pout [0] = %bout [0]
     let k = Kernel::parse(PROGRAM).expect("a bf16 transpose parses");
     let text = k.to_string();
     assert!(text.contains("transpose %x"), "the op round-trips: {text}");
-    compile::compile(&k).expect("the bf16 transpose lowers");
+    compile::compile(&k, crate::mir::Target::Blackhole).expect("the bf16 transpose lowers");
 
     // tt-metal's 32-bit arm: unpack to `Dst` with `transpose_of_faces`, then
     // `transpose_dest_32b<false>` in place.
@@ -2256,7 +2287,7 @@ store 32,32 %bout [0] = %y
 copy 32,32 %pout [0] = %bout [0]
 ";
     let k = Kernel::parse(F32).expect("an f32 transpose parses");
-    compile::compile(&k).expect("the f32 transpose lowers");
+    compile::compile(&k, crate::mir::Target::Blackhole).expect("the f32 transpose lowers");
 
     // A row is not a square: the op names one whole tile.
     const ROW: &str = "\
@@ -2319,8 +2350,9 @@ copy 32,32 %pout [0] = %bo [0]
     assert!(!text.contains("transpose"), "no transpose is left: {text}");
     // The bf16 transpose lowers on its own; the fused product reads the page
     // the matmul already needed.
-    compile::compile(&explicit).expect("the explicit bf16 product is fused before lowering");
-    compile::compile(&fused).expect("the fused bf16 product lowers");
+    compile::compile(&explicit, crate::mir::Target::Blackhole)
+        .expect("the explicit bf16 product is fused before lowering");
+    compile::compile(&fused, crate::mir::Target::Blackhole).expect("the fused bf16 product lowers");
 }
 
 /// A cb written under one symbolic bound and read under another: nothing
@@ -2349,7 +2381,8 @@ endloop
 ";
     let k = Kernel::parse(PROGRAM).expect("the program parses");
     assert_eq!(
-        compile::compile(&k).expect_err("the two bounds are not comparable"),
+        compile::compile(&k, crate::mir::Target::Blackhole)
+            .expect_err("the two bounds are not comparable"),
         ttStatus::TT_ERROR_CB_UNBALANCED
     );
 }
@@ -2627,7 +2660,7 @@ copy 32,32 %out [0] = %bo [0]
 ";
     let k = Kernel::parse(PROGRAM).expect("parses");
     k.verify().expect("verifies");
-    let _module = compile::compile(&k).expect("compiles");
+    let _module = compile::compile(&k, crate::mir::Target::Blackhole).expect("compiles");
 }
 
 /// A staging page is freed by `CbPop`, and `2e0287a` shares it only because
@@ -2726,7 +2759,8 @@ endloop
 endloop
 ";
     let k = Kernel::parse(PROGRAM).expect("the program parses");
-    compile::compile(&k).expect("the conditional bound is one bound in every segment");
+    compile::compile(&k, crate::mir::Target::Blackhole)
+        .expect("the conditional bound is one bound in every segment");
 }
 
 /// Every parameter page index must lie inside the parameter's declared pages.
@@ -2749,7 +2783,8 @@ endloop
 ";
     let k = Kernel::parse(PROGRAM).expect("the program parses");
     assert_eq!(
-        compile::compile(&k).expect_err("a one-page tensor addressed as 32 pages"),
+        compile::compile(&k, crate::mir::Target::Blackhole)
+            .expect_err("a one-page tensor addressed as 32 pages"),
         ttStatus::TT_ERROR_PARAM_OFFSET_OVERFLOW,
         "the declaration and the index are compared"
     );
@@ -2771,7 +2806,8 @@ copy 32,32 %po [0] = %bo [0]
 ";
     let k = Kernel::parse(PROGRAM).expect("the program parses");
     assert_eq!(
-        compile::compile(&k).expect_err("page 1 of a one-page tensor"),
+        compile::compile(&k, crate::mir::Target::Blackhole)
+            .expect_err("page 1 of a one-page tensor"),
         ttStatus::TT_ERROR_PARAM_OFFSET_OVERFLOW,
         "a tile coordinate is a known interval, so the index is proved"
     );
@@ -2795,7 +2831,8 @@ copy 32,32 %bo [0] = %px [%y]
 copy 32,32 %po [0] = %bo [0]
 ";
     let k = Kernel::parse(PROGRAM).expect("the program parses");
-    compile::compile(&k).expect("an inexact bound is skipped, not refused");
+    compile::compile(&k, crate::mir::Target::Blackhole)
+        .expect("an inexact bound is skipped, not refused");
 }
 
 /// The same body with a 32-page declaration is inside its tensor: the loop
@@ -2816,7 +2853,8 @@ copy 32,32 %pv [%o] = %bo [0]
 endloop
 ";
     let k = Kernel::parse(PROGRAM).expect("the program parses");
-    compile::compile(&k).expect("a 32-page tensor's index reaches page 31");
+    compile::compile(&k, crate::mir::Target::Blackhole)
+        .expect("a 32-page tensor's index reaches page 31");
 }
 
 /// A run-time trip count names no maximum page, so the index is left to the
@@ -2835,7 +2873,7 @@ copy 32,32 %pv [%i] = %bo [0]
 endloop
 ";
     let k = Kernel::parse(PROGRAM).expect("the program parses");
-    compile::compile(&k).expect("a run-time index is not refused");
+    compile::compile(&k, crate::mir::Target::Blackhole).expect("a run-time index is not refused");
 }
 
 /// A writer copy whose cb page is a run-time value, of a cb the loop's compute
@@ -2868,7 +2906,8 @@ endloop
 ";
     let k = Kernel::parse(PROGRAM).expect("the program parses");
     assert_eq!(
-        compile::compile(&k).expect_err("two consumer roles on one cb"),
+        compile::compile(&k, crate::mir::Target::Blackhole)
+            .expect_err("two consumer roles on one cb"),
         ttStatus::TT_ERROR_CB_BLOCK
     );
 }

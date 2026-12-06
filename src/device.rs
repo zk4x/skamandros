@@ -1592,6 +1592,11 @@ impl Drop for Device {
 }
 
 impl Device {
+    /// The architecture this device was opened as.
+    pub(crate) fn architecture(&self) -> Architecture {
+        self.arch
+    }
+
     /// Open whichever target is present.
     ///
     /// `$TT_METAL_SIMULATOR` names a simulator shared object and takes

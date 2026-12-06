@@ -307,7 +307,8 @@ endloop
         for (k_blocks, n_tiles) in [(160usize, 192usize), (160, 1024)] {
             let text = reference_program(k_blocks, n_tiles);
             let k = Kernel::parse(&text).expect("the dense reference parses");
-            crate::compile::compile(&k).expect("the dense reference compiles");
+            crate::compile::compile(&k, crate::mir::Target::Blackhole)
+                .expect("the dense reference compiles");
         }
     }
 

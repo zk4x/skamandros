@@ -155,9 +155,9 @@ impl ProgramCache {
         }
         let l1_offsets = crate::runtime::program_l1_offsets(module, cores)?;
         let programs: [&[u32]; 6] = [
-            &module.reader,
-            &module.writer,
-            &module.setup,
+            &module.blackhole().reader,
+            &module.blackhole().writer,
+            &module.blackhole().setup,
             &cores[0],
             &cores[1],
             &cores[2],
@@ -214,9 +214,9 @@ impl ProgramCache {
             let at = 4 * index as usize;
             bytes[at..at + 4].copy_from_slice(&value.to_le_bytes());
         };
-        let flags = u32::from(!module.reader.is_empty())
-            | (u32::from(!module.writer.is_empty()) << 1)
-            | (u32::from(!module.setup.is_empty()) << 2)
+        let flags = u32::from(!module.blackhole().reader.is_empty())
+            | (u32::from(!module.blackhole().writer.is_empty()) << 1)
+            | (u32::from(!module.blackhole().setup.is_empty()) << 2)
             | cores
                 .iter()
                 .enumerate()
@@ -224,10 +224,10 @@ impl ProgramCache {
                     flags | (u32::from(!words.is_empty()) << (3 + thread))
                 });
         let mut enables = 0u32;
-        if !module.reader.is_empty() {
+        if !module.blackhole().reader.is_empty() {
             enables |= tt_isa::arch::blackhole::mailbox::launch::ENABLE_B;
         }
-        if !module.writer.is_empty() {
+        if !module.blackhole().writer.is_empty() {
             enables |= tt_isa::arch::blackhole::mailbox::launch::ENABLE_NC;
         }
         for (thread, words) in cores.iter().enumerate() {
@@ -260,7 +260,11 @@ impl ProgramCache {
         );
         word(&mut bytes, H_IFACE_WORDS, module.iface_words.len() as u32);
         word(&mut bytes, H_SETUP_L1, l1_offsets[2]);
-        word(&mut bytes, H_SETUP_WORDS, module.setup.len() as u32);
+        word(
+            &mut bytes,
+            H_SETUP_WORDS,
+            module.blackhole().setup.len() as u32,
+        );
         word(&mut bytes, H_MCAST_BASE, module.mcast_base);
         word(&mut bytes, H_MCAST_SITES, module.mcast_sites);
         word(&mut bytes, H_COORDS, module.coords);
