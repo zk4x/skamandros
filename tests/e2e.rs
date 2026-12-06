@@ -18007,3 +18007,35 @@ fn a_loop_carried_panel_with_no_headroom_is_refused() {
         take_error(&free, err)
     );
 }
+
+/// The e2e vehicle for the roundtrip change: a page written by the packer and
+/// read back by the unpacker, with the producing pipeline on a separate page.
+/// The value is the same under both compilations; the generated program is
+/// compared across the roundtrip and elided source builds via `SKAM_IR`.
+#[test]
+fn a_store_then_load_pair_roundtrips() {
+    const P: &str = "\
+grid 1,1
+%in = param f32 1024
+%out = param f32 1024
+%a = buffer f32 32,32
+%b = buffer f32 32,32
+%c = buffer f32 32,32
+%zero = const f32 0
+copy 32,32 %a [0] = %in [0]
+load 32,32 %v = %a [0]
+%y = add %v %zero
+store 32,32 %b [0] = %y
+load 32,32 %t = %b [0]
+store 32,32 %c [0] = %t
+copy 32,32 %out [0] = %c [0]
+";
+    let host: Vec<f32> = (0..1024).map(|i| i as f32 * 0.5).collect();
+    let bytes: Vec<u8> = host.iter().flat_map(|v| v.to_le_bytes()).collect();
+    let out = run_kernel_launches(P, &[], &[&bytes], &[], 1024 * 4, 1).0;
+    let got: Vec<f32> = out
+        .chunks_exact(4)
+        .map(|c| f32::from_le_bytes(c.try_into().unwrap()))
+        .collect();
+    assert_eq!(got, host, "the page the store wrote is what the load reads");
+}
