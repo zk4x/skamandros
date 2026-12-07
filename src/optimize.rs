@@ -236,6 +236,29 @@ fn select_l1_semaphore(
     Ok((l1_semaphore_edges, carries))
 }
 
+/// The initial credit a loop-wrap semaphore needs: the largest number of takes
+/// on its edge inside any one loop body (plus the takes outside every loop).
+///
+/// One counting semaphore carries every body of a role pair, so seeding it with
+/// the whole program's take count gives each later body the earlier bodies'
+/// untouched credits; its reuse takes then stop waiting for its own producer and
+/// a looped body reads a `Dst` before the packer has drained it (the h16 `%c4`
+/// stage-4 scale race, NOTES 29o-48/49). Each body's first iteration takes only
+/// its own takes before its first post, so the largest such count is what the
+/// semaphore must start with. A nested body's inner takes are inside the outer
+/// body's span, so the max still covers its first iteration.
+fn wrap_preseed(takes: &[usize], levels: &[(usize, usize)]) -> u32 {
+    let mut best = takes
+        .iter()
+        .filter(|&&t| !levels.iter().any(|&(start, end)| start < t && t < end))
+        .count();
+    for &(start, end) in levels {
+        let in_body = takes.iter().filter(|&&t| start < t && t < end).count();
+        best = best.max(in_body);
+    }
+    best as u32
+}
+
 pub fn reg_sync(m: &mut MachineKernel) -> Result<(), ttStatus> {
     // The pass inserts semaphores between ops, so it works on the order as a
     // vector and rebuilds the slab at the end.
@@ -1095,11 +1118,19 @@ pub fn reg_sync(m: &mut MachineKernel) -> Result<(), ttStatus> {
         // largest body alone under-counts a nested program and deadlocks on its
         // first iteration (a two-deep body takes two tokens and a one-token
         // semaphore has one).
-        let value: u32 = reuse
-            .iter()
-            .filter(|(e, _, _)| e == edge)
-            .map(|(_, _, count)| u32::from(*count))
-            .sum();
+        // A wrap semaphore starts with the largest body's take count, not the
+        // whole program's (see `wrap_preseed`); a data/straight-line semaphore
+        // starts at zero.
+        let value: u32 = if edge.kind == EdgeKind::Wrap {
+            let takes: Vec<usize> = semaphores
+                .iter()
+                .filter(|(e, _, _)| e == edge)
+                .map(|(_, _, take)| *take)
+                .collect();
+            wrap_preseed(&takes, &levels)
+        } else {
+            0
+        };
         if value > u32::from(tt_isa::arch::blackhole::sync::MAX_VALUE) {
             return Err(crate::status::internal_bug(format_args!(
                 "reg_sync: edge {edge:?} performs {value} loop semaphores per iteration, more than the {} a semaphore can start with",
@@ -1652,6 +1683,24 @@ load 32,32 %x = %b0 [0]
 store 32,32 %b0 [0] = %y
 copy 32,32 %out [0] = %b0 [0]
 ";
+
+    /// The wrap pre-seed is the largest body's take count, not the whole
+    /// program's: two sequential loops each take one token before their first
+    /// post, and seeding the sum (2) would let the second loop's take skip its
+    /// producer (the h16 `%c4` scale race, NOTES 29o-49).
+    #[test]
+    fn a_wrap_semaphore_starts_with_the_largest_body_not_the_sum() {
+        // Two sequential loops: takes at 11 and 31, each body spans 10..20 and
+        // 30..40. The old whole-program count was 2; each body needs 1.
+        assert_eq!(wrap_preseed(&[11, 31], &[(10, 20), (30, 40)]), 1);
+        // One body with three takes before its first post needs three.
+        assert_eq!(wrap_preseed(&[11, 12, 13], &[(10, 20)]), 3);
+        // A nested body's inner takes are inside the outer span: the outer
+        // first iteration takes all of them.
+        assert_eq!(wrap_preseed(&[12, 22], &[(10, 30), (11, 21)]), 2);
+        // A take outside every loop runs once and is counted whole.
+        assert_eq!(wrap_preseed(&[5, 12], &[(10, 20)]), 1);
+    }
 
     fn machine() -> MachineKernel {
         let k = Kernel::parse(NEG).unwrap();
