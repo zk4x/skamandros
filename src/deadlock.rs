@@ -564,20 +564,22 @@ fn report_waits(roles: &[Role]) {
 /// `Err` carries the op every role is blocked on, in `[Reader, Unpack, Math,
 /// Pack, Writer]` order; a role that finished reports `None`.
 pub(crate) fn stalled(m: &MachineKernel) -> Result<(), Vec<(Core, Option<MirOp>)>> {
-    let (done, blocked, _) = drive(m);
+    let (done, blocked, _, roles) = drive(m);
     if done {
         return Ok(());
     }
-    report_waits(&roles_of(m));
+    report_waits(&roles);
     Err(blocked)
 }
 
 /// Step the roles to completion or to a no-progress pass.
 ///
-/// `(finished, blocked, state)`: `finished` is true when every role ran to its
-/// end; otherwise `blocked` names each unfinished role's current op and `state`
-/// is the pace at that instant, for [`fit`] to read the cb counters.
-fn drive(m: &MachineKernel) -> (bool, Vec<(Core, Option<MirOp>)>, Pace) {
+/// `(finished, blocked, state, roles)`: `finished` is true when every role ran
+/// to its end; otherwise `blocked` names each unfinished role's current op,
+/// `state` is the pace at that instant, and `roles` are the stalled role
+/// programs (the pc every role stopped at, which is what [`report_waits`] must
+/// read — a fresh [`Role::new`] sits at pc 0 and names the wrong ops).
+fn drive(m: &MachineKernel) -> (bool, Vec<(Core, Option<MirOp>)>, Pace, Vec<Role>) {
     let cores = [
         Core::Reader,
         Core::Unpack,
@@ -624,7 +626,7 @@ fn drive(m: &MachineKernel) -> (bool, Vec<(Core, Option<MirOp>)>, Pace) {
             }
         }
         if roles.iter().all(|r| r.done) {
-            return (true, Vec::new(), pace);
+            return (true, Vec::new(), pace, roles);
         }
         if !progress {
             let blocked: Vec<(Core, Option<MirOp>)> = roles
@@ -653,7 +655,7 @@ fn drive(m: &MachineKernel) -> (bool, Vec<(Core, Option<MirOp>)>, Pace) {
                     }
                 }
             }
-            return (false, blocked, pace);
+            return (false, blocked, pace, roles);
         }
     }
     eprintln!(
@@ -661,21 +663,7 @@ fn drive(m: &MachineKernel) -> (bool, Vec<(Core, Option<MirOp>)>, Pace) {
          role's end; this is the model's bound, not a program that stalls"
     );
     let blocked: Vec<(Core, Option<MirOp>)> = roles.iter().map(|r| (r.core, r.current())).collect();
-    (false, blocked, pace)
-}
-
-/// The role list `report_waits` walks.
-fn roles_of(m: &MachineKernel) -> Vec<Role> {
-    [
-        Core::Reader,
-        Core::Unpack,
-        Core::Math,
-        Core::Pack,
-        Core::Writer,
-    ]
-    .iter()
-    .map(|&c| Role::new(m, c))
-    .collect()
+    (false, blocked, pace, roles)
 }
 
 /// Refuse a machine kernel whose launch cannot finish.
@@ -812,6 +800,24 @@ fn the_recorded_fused_body_paces() {
     let k = crate::ir::Kernel::parse(&text).expect("parse");
     crate::compile::compile_uncached(&k, crate::mir::Target::Blackhole)
         .expect("the recorded fused body must compile and pace");
+}
+
+/// The 64-token last chunk's chunked scan: its sub-chunk `loop` runs **one**
+/// trip, and the wrap semaphore's take must pair with its post inside that
+/// body. Keyed on execution counts alone, the take (left in the peel) and the
+/// post (inside the one-trip body) both counted once per outer trip and the
+/// counts agreed, so the take stayed outside the body and the Math/Pack roles
+/// cycled over `sem2`/`sem6` — the launch was refused `TT_ERROR_CB_DEADLOCK`
+/// while the same body at two and three trips compiled. The rule is the nest
+/// (`optimize.rs::reg_sync`), not the counts. Fixture is the example's
+/// `gdn_chunk::scan_all_tiles_program(2, 1, 48, 128)` verbatim.
+#[test]
+fn the_short_chunks_one_trip_loop_paces() {
+    let text = std::fs::read_to_string("programs/qwen_gdn_scan_tt2.ir")
+        .expect("programs/qwen_gdn_scan_tt2.ir");
+    let k = crate::ir::Kernel::parse(&text).expect("parse");
+    crate::compile::compile_uncached(&k, crate::mir::Target::Blackhole)
+        .expect("a one-trip sub-chunk loop must pace");
 }
 
 /// Every other recorded fixture that compiles must still pace: a refusal

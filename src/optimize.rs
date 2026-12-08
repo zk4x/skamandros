@@ -649,35 +649,39 @@ pub fn reg_sync(m: &mut MachineKernel) -> Result<(), ttStatus> {
             // there), keeps the refusal below, with both counts and nests.
             let post = post_at(r.at + 1);
             let mut take = take_at(w.at);
-            loop {
-                if exec[&w.role][take] <= exec[&r.role][post] {
-                    break;
-                }
-                let Some((start, _)) = levels
-                    .iter()
-                    .filter(|(start, end)| *start < take && take <= *end)
-                    .filter(|(start, end)| !(*start < post && post <= *end))
-                    .max_by_key(|(start, _)| *start)
-                else {
-                    break;
-                };
+            // The take must pair with the post *trip by trip*, so it belongs in
+            // the same loop nest. Keying this on the execution counts alone is
+            // wrong for a body that runs once: a take left in an outer body and
+            // a post inside a one-trip inner body count the same, yet the
+            // outer take pairs with a different iteration than the post does
+            // (measured: the 64-token chunk's sub-chunk loop, one trip, was
+            // refused as a Math<->Pack cycle over `sem2`/`sem6`; two trips
+            // happened to be repaired by the count comparison and compiled).
+            // So key on the nest, not the counts: hoist the take out of every
+            // body the post is not in, then move it into the innermost body
+            // that holds the post.
+            while let Some((start, _)) = levels
+                .iter()
+                .filter(|(start, end)| *start < take && take <= *end)
+                .filter(|(start, end)| !(*start < post && post <= *end))
+                .max_by_key(|(start, _)| *start)
+            {
                 take = *start;
             }
-            if exec[&w.role][take] < exec[&r.role][post] {
-                let target = levels
-                    .iter()
-                    .enumerate()
-                    .filter(|(_, (start, end))| *start < post && post <= *end)
-                    .filter(|(_, (start, end))| !(*start < take && take <= *end))
-                    .max_by_key(|(_, (start, _))| *start);
-                if let Some((o, _)) = target {
-                    if let Some(marker) = compute_slot(w.role).and_then(|s| markers[o][s]) {
-                        take = take_at(marker + 1);
-                    }
+            let target = levels
+                .iter()
+                .enumerate()
+                .filter(|(_, (start, end))| *start < post && post <= *end)
+                .filter(|(_, (start, end))| !(*start < take && take <= *end))
+                .max_by_key(|(_, (start, _))| *start);
+            if let Some((o, _)) = target {
+                if let Some(marker) = compute_slot(w.role).and_then(|s| markers[o][s]) {
+                    take = take_at(marker + 1);
                 }
             }
             let take_count = exec[&w.role][take];
             let post_count = exec[&r.role][post];
+
             if take_count != post_count {
                 let nests = |at: usize| -> Vec<(usize, usize)> {
                     levels
