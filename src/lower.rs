@@ -8118,7 +8118,7 @@ fn strip_slot(layout: &StripLayout, page: u32) -> u32 {
 /// A tensor parameter's page count, from the element count the program declares
 /// and the tile page the host allocates it in (`ttMemAlloc`'s page, one tile of
 /// the parameter's dtype).
-fn param_pages(k: &Kernel, param: OpId) -> Option<u32> {
+pub(crate) fn param_pages(k: &Kernel, param: OpId) -> Option<u32> {
     let Op::Param { shape, .. } = *k.at(param) else {
         return None;
     };

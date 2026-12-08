@@ -463,6 +463,13 @@ pub unsafe extern "C" fn ttLaunch(
             ),
         );
     }
+    // Each tensor argument must hold the parameter it binds: the declaration
+    // and the allocation are known here and nowhere else (an address carries
+    // no length), and a short one makes the body walk past the caller's buffer
+    // — the wedge class, not a wrong value.
+    if let Err(reason) = runtime::check_param_capacity(m, addresses) {
+        return fail_reason(ttStatus::TT_ERROR_ARGUMENT, err, &format!("ttLaunch: {reason}"));
+    }
     match runtime::launch(m, addresses) {
         Ok(()) => ttStatus::TT_OK,
         // The failure is the status itself: a watchdog timeout reaches the
@@ -670,6 +677,15 @@ pub unsafe extern "C" fn ttEnqueueLaunch(
                 m.params.len(),
                 addresses.len()
             ),
+        );
+    }
+    // The same capacity contract as `ttLaunch`: the enqueue path must not be a
+    // way around the refusal, and the reason travels with the status.
+    if let Err(reason) = runtime::check_param_capacity(m, addresses) {
+        return fail_reason(
+            ttStatus::TT_ERROR_ARGUMENT,
+            err,
+            &format!("ttEnqueueLaunch: {reason}"),
         );
     }
     match q.enqueue_launch(m, addresses, &events) {

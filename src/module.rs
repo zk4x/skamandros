@@ -84,6 +84,18 @@ pub struct Module {
     pub grid: [GridTerm; 2],
     /// One launch argument per parameter, in program order.
     pub params: Vec<ParamKind>,
+    /// The bytes one launch argument must hold for each parameter, in program
+    /// order: the declaration's element count rounded up to tile pages, times
+    /// one page of the parameter's dtype (the page `ttMemAlloc` allocates it
+    /// in), and `0` for a scalar, whose argument is its value rather than an
+    /// address.
+    ///
+    /// The launch compares this with the striped allocation the argument
+    /// names ([`crate::runtime::check_param_capacity`]). An address carries no
+    /// length, so a buffer shorter than the declaration is not visible
+    /// anywhere else: without this the body reads or writes past the caller's
+    /// allocation, which on the card is a wedge.
+    pub param_bytes: Vec<u64>,
     /// The ordinals (into [`Module::params`]) of the parameters this program
     /// writes, derived from its body after the movers are staged: a `Copy` whose
     /// destination is a parameter, or a `Store` into one.

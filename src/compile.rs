@@ -98,6 +98,11 @@ fn compile_pruned(k: &Kernel, target: crate::mir::Target, elide: bool) -> Result
     // name, because the declaration promised a write.
     let written = written_params(k);
     check_param_mut(k, &written)?;
+    // The bytes each launch argument must hold: the declaration, in the page
+    // unit the host allocates it in. The launch side compares it with the
+    // allocation the argument names (`runtime::check_param_capacity`), which
+    // is the only place the two facts meet — an address carries no length.
+    let param_bytes = param_bytes(k)?;
     if std::env::var_os("SKAM_IR").is_some() {
         eprintln!("--- virtual kernel ---\n{k}");
     }
@@ -115,6 +120,19 @@ fn compile_pruned(k: &Kernel, target: crate::mir::Target, elide: bool) -> Result
         // not diagnosed on a wedged card (`src/deadlock.rs`).
         let mut module = machine.render(data_base)?;
         module.written = written.clone();
+        module.param_bytes = param_bytes.clone();
+        // The two lists are built from the same parameter ops, so a mismatch
+        // is a compiler defect, not a program's: refuse it by name rather than
+        // let the launch check compare the wrong pair.
+        if module.param_bytes.len() != module.params.len() {
+            let status = ttStatus::TT_ERROR_ARGUMENT;
+            eprintln!(
+                "libskamandros: {status}: the module declares {} parameters but {} parameter sizes; a launch's arguments cannot be checked against the declaration",
+                module.params.len(),
+                module.param_bytes.len()
+            );
+            return Err(status);
+        }
         // One argument block holds the launch's argument arrays, on either
         // path: the ring carries at most `RING_MAX_ARGS_WORDS` and the
         // host-started path stages both arrays out of one `ARGS_BLOCK` each
@@ -356,6 +374,7 @@ pub fn render(m: &MachineKernel, program_end: u32) -> Result<Module, ttStatus> {
     let mut module = Module {
         grid: m.grid.clone(),
         params: m.params.clone(),
+        param_bytes: Vec::new(),
         written: Vec::new(),
         mcast_base,
         mcast_sites: m.mcast.len() as u32,
@@ -523,6 +542,38 @@ pub fn parameter_kinds(k: &Kernel) -> Vec<ParamKind> {
         }
     }
     kinds
+}
+
+/// The bytes each parameter's launch argument must hold, in program order.
+///
+/// The declaration is the element count the program wrote; the host allocates
+/// it in tile pages ([`crate::lower::param_pages`], tt-metal's `ttMemAlloc`
+/// page, one page of the parameter's dtype), so the capacity is
+/// `pages * dtype.tile_bytes()`. A scalar (`variable`) parameter's argument is
+/// its value, not an address, and holds no buffer: `0`.
+///
+/// This is the declaration half of the launch-time check
+/// [`crate::runtime::check_param_capacity`]; the allocation half is the
+/// device's striped-tensor table, and the two meet only at a launch.
+pub fn param_bytes(k: &Kernel) -> Result<Vec<u64>, ttStatus> {
+    let mut bytes = Vec::new();
+    for (id, op) in k.ops() {
+        match *op {
+            crate::ir::Op::Param { dtype, .. } => {
+                let Some(pages) = crate::lower::param_pages(k, id) else {
+                    let status = ttStatus::TT_ERROR_ARGUMENT;
+                    eprintln!(
+                        "libskamandros: {status}: parameter {id} has a shape whose element count does not fold, so the bytes its launch argument must hold are unknown"
+                    );
+                    return Err(status);
+                };
+                bytes.push(u64::from(pages) * u64::from(dtype.tile_bytes()));
+            }
+            crate::ir::Op::Variable { .. } => bytes.push(0),
+            _ => {}
+        }
+    }
+    Ok(bytes)
 }
 
 /// The ordinals (into [`parameter_kinds`]) of the parameters this program
@@ -1567,5 +1618,52 @@ copy 32,32 %out [0] = %bo [0]
             .expect_err("1286 argument words in a 1024-word block must refuse");
         eprintln!("argument-block overrun refuses: {err}");
         assert_eq!(err, crate::status::ttStatus::TT_ERROR_TOO_MANY_PARAMETERS);
+    }
+
+    /// Every parameter's launch argument must hold the declaration: the bytes
+    /// are the element count rounded up to tile pages, one page per dtype, and
+    /// a scalar (`variable`) parameter's argument is its value, so `0`.
+    ///
+    /// This is the declaration half of `runtime::check_param_capacity`, and
+    /// the datum the wedge that motivated it was missing: a caller bound a
+    /// one-page buffer to a `param f32 786432` (768 pages) and the launch had
+    /// nothing to compare against.
+    #[test]
+    fn param_bytes_are_the_declaration_in_tile_pages() {
+        let text = "\
+grid 1,1
+%a = param f32 2048
+%b = param f32 1024
+%c = param bf8 1024
+%d = param i32 1024
+%e = param i32 0
+%f = param_mut f32 2048
+%out = param f32 1024
+%ba = buffer f32 32,32
+%bo = buffer f32 32,32
+copy 32,32 %ba [0] = %a [0]
+copy 32,32 %f [0] = %ba [0]
+copy 32,32 %bo [0] = %b [0]
+copy 32,32 %out [0] = %bo [0]
+";
+        let bytes = param_bytes(&k_of(text)).expect("every shape folds");
+        assert_eq!(
+            bytes,
+            vec![
+                2048 * 4, // %a: two f32 pages
+                1024 * 4, // %b
+                1088,     // %c: one bf8 page (1024 mantissas + 64 exponent bytes)
+                1024 * 4, // %d
+                0,        // %e: a scalar argument is a value
+                2048 * 4, // %f
+                1024 * 4, // %out
+            ],
+            "each parameter's launch argument size is its declaration in tile pages"
+        );
+        // And the compiled module carries the same list, so the launch side has
+        // it: the two are built from one parameter list.
+        let module = compiled(text);
+        assert_eq!(module.param_bytes, bytes);
+        assert_eq!(module.param_bytes.len(), module.params.len());
     }
 }

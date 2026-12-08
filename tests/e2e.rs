@@ -16253,12 +16253,20 @@ fn i32_divide_and_remainder_are_exact_at_band_values() {
 ///
 /// `TT_METAL_SIMULATOR=$PWD/vendor/libttsim_bh.so cargo test --test e2e the_band_prologue_covers_every_item_once -- --exact --nocapture`
 /// `TT_HARDWARE=1 cargo test --test e2e the_band_prologue_covers_every_item_once -- --exact --nocapture`
-const BAND_COVER: &str = "\
+///
+/// `%out` declares exactly the pages this launch's caller allocates: the
+/// declaration is the caller's buffer size (`Op::Param`'s shape), and the
+/// launch refuses an argument shorter than it
+/// (`runtime::check_param_capacity`), so a program that named the largest
+/// item count while its caller allocated the smallest would be refused.
+fn band_cover_program(items: usize) -> String {
+    format!(
+        "\
 %nx = param i32 0
 %ny = param i32 0
 %items = param i32 0
 %in = param f32 4096
-%out = param f32 15360
+%out = param f32 {}
 %bo = buffer f32 32,128
 %x = grid.x
 %y = grid.y
@@ -16279,7 +16287,71 @@ copy 32,32 %bo [%i] = %in [%site]
 copy 32,32 %out [%t] = %bo [%i]
 endloop
 grid %nx,%ny
+",
+        items * 1024
+    )
+}
+
+/// A launch argument shorter than the parameter it binds is refused by name,
+/// before any core is released.
+///
+/// The program declares two pages for `%in` and reads only page 0, so this
+/// launch is *safe* if the check were absent — the value would still be
+/// correct. That is deliberate: the wedge that motivated the check (a caller
+/// bound a one-page buffer to the 768-page `%po` of `gdn_chunk::scan_all_tiles`
+/// and the launch timed out with no wrong value to point at) must never be
+/// launched again to "confirm" the refusal. Here the refusal itself is what is
+/// asserted, and the declaration is what makes it certain.
+#[test]
+fn a_parameter_argument_shorter_than_its_declaration_is_refused() {
+    /// `%in` holds two pages; the body names page 0 of it only.
+    const TEXT: &str = "\
+grid 1,1
+%in = param f32 2048
+%out = param f32 1024
+%b = buffer f32 32,32
+copy 32,32 %b [0] = %in [0]
+copy 32,32 %out [0] = %b [0]
 ";
+    let lib = library();
+    let compile: Symbol<Compile> = unsafe { lib.get(b"ttCompile\0") }.expect("ttCompile");
+    let unload: Symbol<ModuleUnload> =
+        unsafe { lib.get(b"ttModuleUnload\0") }.expect("ttModuleUnload");
+    let free: Symbol<Free> = unsafe { lib.get(b"ttFree\0") }.expect("ttFree");
+    let init: Symbol<Init> = unsafe { lib.get(b"ttInit\0") }.expect("ttInit");
+    let alloc: Symbol<MemAlloc> = unsafe { lib.get(b"ttMemAlloc\0") }.expect("ttMemAlloc");
+    let launch: Symbol<Launch> = unsafe { lib.get(b"ttLaunch\0") }.expect("ttLaunch");
+
+    let mut err: *mut c_char = std::ptr::null_mut();
+    assert_eq!(unsafe { init(&mut err) }, TT_OK, "ttInit: {}", take_error(&free, err));
+
+    let mut module: *mut c_void = std::ptr::null_mut();
+    assert_eq!(
+        unsafe { compile(TEXT.as_ptr().cast(), TEXT.len(), &mut module, &mut err) },
+        TT_OK,
+        "compile: {}",
+        take_error(&free, err)
+    );
+
+    // One page for each: `%in` declares two (8192 bytes) and gets 4096.
+    let mut input_at = 0u64;
+    assert_eq!(unsafe { alloc(4096, 4096, &mut input_at, &mut err) }, TT_OK, "input: {}", take_error(&free, err));
+    let mut out_at = 0u64;
+    assert_eq!(unsafe { alloc(4096, 4096, &mut out_at, &mut err) }, TT_OK, "out: {}", take_error(&free, err));
+
+    let params = [input_at, out_at];
+    let code = unsafe { launch(module, params.as_ptr(), params.len(), &mut err) };
+    let status_name = take_error(&free, err);
+    // The ABI's `err` out-parameter carries the status name, and the reason —
+    // "parameter 0 declares 8192 bytes (2 of its 4096 byte pages), but the
+    // launch's striped allocation holds 4096 bytes" — is printed to stderr,
+    // exactly as every other refusal in this library is (`abi::fail_reason`).
+    assert_eq!(
+        code, TT_ERROR_ARGUMENT,
+        "a 4096-byte argument for a 8192-byte parameter must refuse, got {code}: {status_name}"
+    );
+    assert_eq!(unsafe { unload(module, &mut err) }, TT_OK, "unload: {}", take_error(&free, err));
+}
 
 #[test]
 fn the_band_prologue_covers_every_item_once() {
@@ -16299,7 +16371,7 @@ fn the_band_prologue_covers_every_item_once() {
         let sites = nx * ny;
         let out_bytes = items * PAGE * 4;
         let out = run_kernel_launches(
-            BAND_COVER,
+            &band_cover_program(items),
             &[nx as u64, ny as u64, items as u64],
             &[&bytes],
             &[],

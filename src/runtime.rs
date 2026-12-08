@@ -1038,6 +1038,9 @@ pub fn begin(
     // A device a timeout left stranded refuses before any card access; the
     // latch's only clear is a reopen (`runtime::init`).
     device.refuse_if_wedged()?;
+    // The launch argument's capacity was checked against the parameter's
+    // declaration by the ABI's entry (`runtime::check_param_capacity`), before
+    // anything was touched, so its refusal carries the reason.
     // The addresses this launch writes, from the compiler's body-derived set.
     // A launch that would write one an unfinished launch wrote waits for that
     // launch first: two launches racing one answer buffer are invisible to a
@@ -1070,6 +1073,96 @@ pub fn begin(
             Ok(pending)
         }
         Err(status) => Err(status),
+    }
+}
+
+/// Refuse a launch argument that cannot hold the parameter it binds, naming
+/// the parameter and both sizes.
+///
+/// The two facts live apart: the program declares an element count
+/// ([`crate::compile::param_bytes`], rounded to the tile pages the host
+/// allocates in), and the caller passes a striped-tensor handle whose byte
+/// count the device books ([`crate::device::Device::interleaved_at`]). A
+/// launch argument is one word — an address — so nothing else compares them.
+/// A buffer shorter than the declaration is the wedge class: the body walks
+/// pages past the end of the caller's allocation, the NoC write is never
+/// acknowledged, and the launch times out with no wrong value to point at.
+///
+/// The caller (the ABI's launch entry) runs this before it touches any state,
+/// so the refusal carries its reason; a handle that is not a live allocation
+/// is left to `args_for`'s own refusal, which names that one cause.
+pub fn check_param_capacity(module: &Module, params: &[u64]) -> Result<(), String> {
+    // No open device means no launch: the launch path reports that by itself.
+    let Ok(scan) = with_device(|device| Ok(capacity_scan(device, module, params))) else {
+        return Ok(());
+    };
+    scan.map_err(|message| {
+        eprintln!("libskamandros: {}: {message}", ttStatus::TT_ERROR_ARGUMENT);
+        message
+    })
+}
+
+/// The scan behind [`check_param_capacity`]: the first argument that cannot
+/// hold its declared parameter, as the refusal's message.
+fn capacity_scan(device: &Device, module: &Module, params: &[u64]) -> Result<(), String> {
+    for (index, kind) in module.params.iter().enumerate() {
+        let (crate::compile::ParamKind::Tensor { .. }
+        | crate::compile::ParamKind::TensorMut { .. }) = *kind
+        else {
+            continue;
+        };
+        let Some(&declared) = module.param_bytes.get(index) else {
+            return Err(format!(
+                "parameter {index} is a tensor, but the module carries no declared size for it ({} sizes for {} parameters)",
+                module.param_bytes.len(),
+                module.params.len()
+            ));
+        };
+        let Some(live) = device.interleaved_at(params[index]) else {
+            continue;
+        };
+        if let Some(message) = capacity_error(index, declared, live.bytes as u64, live.page) {
+            return Err(message);
+        }
+    }
+    Ok(())
+}
+
+/// The refusal for a parameter whose allocation cannot hold its declaration,
+/// or `None` when it can. Split from [`check_param_capacity`] so the decision
+/// is testable without a device: the launch path's only input it needs is the
+/// allocation's byte count and page.
+fn capacity_error(index: usize, declared: u64, allocated: u64, page: u32) -> Option<String> {
+    (allocated < declared).then(|| {
+        format!(
+            "parameter {index} declares {declared} bytes ({} of its {page} byte pages), but the launch's striped allocation holds {allocated} bytes; the body would read or write past the caller's buffer",
+            declared.div_ceil(u64::from(page))
+        )
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::capacity_error;
+
+    /// A launch argument shorter than the parameter it binds is the wedge the
+    /// card took: the body walked pages past the caller's allocation and the
+    /// NoC write was never acknowledged. It must be a refusal that names the
+    /// parameter and both sizes, and an argument that holds the declaration
+    /// (or more than it) must still launch.
+    #[test]
+    fn a_short_parameter_argument_refuses() {
+        let declared = 768 * 4096; // the scan's `%po = param f32 786432`
+        assert!(capacity_error(9, declared, declared, 4096).is_none(), "an argument that holds the declaration launches");
+        assert!(
+            capacity_error(9, declared, declared + 4096, 4096).is_none(),
+            "a larger allocation that holds the parameter launches"
+        );
+        let refusal = capacity_error(9, declared, 4096, 4096).expect("a one-page argument for a 768-page parameter refuses");
+        assert!(refusal.contains("parameter 9"), "the refusal names the parameter: {refusal}");
+        assert!(refusal.contains(&format!("declares {declared} bytes")), "the refusal names the declaration: {refusal}");
+        assert!(refusal.contains("holds 4096 bytes"), "the refusal names the argument: {refusal}");
+        assert!(refusal.contains("768 of its 4096 byte pages"), "the refusal names the pages: {refusal}");
     }
 }
 
