@@ -1093,18 +1093,20 @@ pub fn begin(
 /// is left to `args_for`'s own refusal, which names that one cause.
 pub fn check_param_capacity(module: &Module, params: &[u64]) -> Result<(), String> {
     // No open device means no launch: the launch path reports that by itself.
-    let Ok(scan) = with_device(|device| Ok(capacity_scan(device, module, params))) else {
+    let Ok(refusals) = with_device(|device| Ok(capacity_scan(device, module, params))) else {
         return Ok(());
     };
-    scan.map_err(|message| {
-        eprintln!("libskamandros: {}: {message}", ttStatus::TT_ERROR_ARGUMENT);
-        message
-    })
+    let Some(first) = refusals.first().cloned() else {
+        return Ok(());
+    };
+    eprintln!("libskamandros: {}: {first}", ttStatus::TT_ERROR_ARGUMENT);
+    Err(first)
 }
 
-/// The scan behind [`check_param_capacity`]: the first argument that cannot
-/// hold its declared parameter, as the refusal's message.
-fn capacity_scan(device: &Device, module: &Module, params: &[u64]) -> Result<(), String> {
+/// The scan behind [`check_param_capacity`]: every argument that cannot hold
+/// its declared parameter, as the refusal's message.
+fn capacity_scan(device: &Device, module: &Module, params: &[u64]) -> Vec<String> {
+    let mut refusals = Vec::new();
     for (index, kind) in module.params.iter().enumerate() {
         let (crate::compile::ParamKind::Tensor { .. }
         | crate::compile::ParamKind::TensorMut { .. }) = *kind
@@ -1112,31 +1114,42 @@ fn capacity_scan(device: &Device, module: &Module, params: &[u64]) -> Result<(),
             continue;
         };
         let Some(&declared) = module.param_bytes.get(index) else {
-            return Err(format!(
+            refusals.push(format!(
                 "parameter {index} is a tensor, but the module carries no declared size for it ({} sizes for {} parameters)",
                 module.param_bytes.len(),
                 module.params.len()
             ));
+            continue;
         };
         let Some(live) = device.interleaved_at(params[index]) else {
             continue;
         };
         if let Some(message) = capacity_error(index, declared, live.bytes as u64, live.page) {
-            return Err(message);
+            refusals.push(message);
         }
     }
-    Ok(())
+    refusals
 }
 
 /// The refusal for a parameter whose allocation cannot hold its declaration,
 /// or `None` when it can. Split from [`check_param_capacity`] so the decision
 /// is testable without a device: the launch path's only input it needs is the
 /// allocation's byte count and page.
+///
+/// The allocation is padded to its tile layout before the comparison: a
+/// logical shape occupies whole pages (`ttMemAlloc` books them), so a caller
+/// that asks for 136 bytes of a 4096-byte page still holds the page the
+/// program declares. The declaration is compared in the same unit the program
+/// declares it — bytes of whole pages — so a program that names 17 pages needs
+/// 17 pages, however small the logical shape of its caller's tensor.
 fn capacity_error(index: usize, declared: u64, allocated: u64, page: u32) -> Option<String> {
-    (allocated < declared).then(|| {
+    let page = u64::from(page).max(1);
+    let padded = allocated.div_ceil(page) * page;
+    (padded < declared).then(|| {
         format!(
-            "parameter {index} declares {declared} bytes ({} of its {page} byte pages), but the launch's striped allocation holds {allocated} bytes; the body would read or write past the caller's buffer",
-            declared.div_ceil(u64::from(page))
+            "parameter {index} declares {declared} bytes ({} of its {page} byte pages), but the launch's striped allocation holds {allocated} bytes ({} whole pages); the body would read or write past the caller's buffer",
+            declared.div_ceil(page),
+            padded / page
         )
     })
 }
@@ -1150,6 +1163,9 @@ mod tests {
     /// NoC write was never acknowledged. It must be a refusal that names the
     /// parameter and both sizes, and an argument that holds the declaration
     /// (or more than it) must still launch.
+    ///
+    /// The allocation counts in whole pages: a logical shape is padded to its
+    /// tile layout, so 136 bytes asked of a 4096-byte page holds that page.
     #[test]
     fn a_short_parameter_argument_refuses() {
         let declared = 768 * 4096; // the scan's `%po = param f32 786432`
@@ -1157,6 +1173,14 @@ mod tests {
         assert!(
             capacity_error(9, declared, declared + 4096, 4096).is_none(),
             "a larger allocation that holds the parameter launches"
+        );
+        assert!(
+            capacity_error(9, 4096, 136, 4096).is_none(),
+            "a one-page declaration is held by a one-page allocation however small its logical shape"
+        );
+        assert!(
+            capacity_error(9, 2 * 4096, 4096 + 8, 4096).is_none(),
+            "two declared pages are held by two allocated pages"
         );
         let refusal = capacity_error(9, declared, 4096, 4096).expect("a one-page argument for a 768-page parameter refuses");
         assert!(refusal.contains("parameter 9"), "the refusal names the parameter: {refusal}");
