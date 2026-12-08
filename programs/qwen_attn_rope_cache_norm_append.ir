@@ -48,8 +48,9 @@ load 32,32 %post = %bp [0]
   copy 32,32 %bx0 [0] = %pk [%hp]
   load 32,32 %x0 = %bx0 [0]
   %sq0 = mul %x0 %x0
-  %z0 = mul %x0 %zero
-  %ones = add %z0 %unit
+  store 32,32 %bacc [0] = %acc
+  load 32,32 %zpad = %bacc [0]
+  %ones = add %zpad %unit
   %sq0t = cast %sq0 to tf32
   %onest = cast %ones to tf32
   sum %acc %sq0t %onest

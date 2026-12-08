@@ -9,7 +9,6 @@ grid 2,1
 %qr = param i32 0
 %len = param i32 0
 %pout = param f32 2048
-%psc = param f32 8192
 %bsm = buffer f32 32,64
 %bsmd = buffer f32 32,32
 %bden = buffer f32 32,32
@@ -31,6 +30,7 @@ grid 2,1
 %bres = buffer f32 64,32
 %bout = buffer f32 32,32
 %bog = buffer f32 32,32
+%bz = buffer f32 32,32
 %bdg = buffer f32 32,32
 %bg = buffer f32 32,32
 %sacc = acc f32 32,1
@@ -59,6 +59,7 @@ copy 32,32 %bones [0] = %pones [0]
 load 32,32 %ones = %bones [0]
 %onest = cast %ones to tf32
 %nbig = const f32 -1e30
+%zeroT = mul %ones %zero
 %nx = const i32 2
 %sites = const i32 2
 %one = const i32 1
@@ -204,5 +205,7 @@ load 32,32 %vV0 = %bvV [0]
   %sg0 = reciprocal %sden0
   %og0 = mul %on0 %sg0
   store 32,32 %bog [0] = %og0
+  store 32,32 %bz [0] = %zeroT
+  copy 32,32 %pout [%gp0] = %bz [0]
   copy 1,32 %pout [%gpr0] = %bog [0]
 endloop

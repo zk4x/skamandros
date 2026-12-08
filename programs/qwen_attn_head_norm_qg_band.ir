@@ -17,6 +17,8 @@ grid 2,1
 %npt = const i32 2
 %inv = const f32 0.015625
 %eps = const f32 0.000001
+%tin = const i32 0
+%tout = const i32 0
 %nx = const i32 2
 %sites = const i32 2
 %one = const i32 1
@@ -36,15 +38,18 @@ grid 2,1
 %start = add %bst0 %bmn
 %hi = loop %per
   %h = add %start %hi
-  %hp = mul %h %npt
-  %hp2 = mul %hp %two
+  %hpout = mul %h %npt
+  %hp = add %hpout %tout
+  %hp2raw = mul %hpout %two
+  %hp2 = add %hp2raw %tin
   %ip1 = add %hp2 %c1
   store 32,32 %acc = %zero
   copy 32,32 %bx0 [0] = %px [%hp2]
   load 32,32 %x0 = %bx0 [0]
   %sq0 = mul %x0 %x0
-  %z0 = mul %x0 %zero
-  %ones = add %z0 %unit
+  store 32,32 %bacc [0] = %acc
+  load 32,32 %zpad = %bacc [0]
+  %ones = add %zpad %unit
   %sq0t = cast %sq0 to tf32
   %onest = cast %ones to tf32
   sum %acc %sq0t %onest

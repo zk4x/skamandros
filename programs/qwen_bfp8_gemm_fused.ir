@@ -1,16 +1,17 @@
-grid 2,1
+grid 1,2
 %pa = param bf16 2048
 %pw = param bf8 4096
 %pc = param f32 2048
 %pdum = param_mut bf16 1024
-%ba = buffer bf16 32,32
-%bw = buffer bf8 32,32
+%ba = buffer bf16 32,64
+%bw = buffer bf8 32,128
 %bo = buffer f32 32,32
 %bd = buffer bf16 32,32
 %acc = acc f32 32,32
 %zero = const f32 0
 %nkb = const i32 2
-%nx = const i32 2
+%cd = const i32 4
+%nx = const i32 1
 %sites = const i32 2
 %one = const i32 1
 %izero = const i32 0
@@ -27,16 +28,18 @@ grid 2,1
 %bst0 = mul %base %site
 %bmn = sel %lt %site %rem
 %start = add %bst0 %bmn
+copy 32,32 %ba [0] = %pa [0]
+copy 32,32 %ba [1] = %pa [1]
 %s = loop %per
   %t = add %start %s
   %pgn = mul %t %nkb
   store 32,32 %acc = %zero
   %k = loop %nkb
     %page = add %pgn %k
-    copy 32,32 %ba [0] = %pa [%k]
-    copy 32,32 %bw [0] = %pw [%page]
-    load 32,32 %a = %ba [0]
-    load 32,32 %w = %bw [0]
+    %slot = mod %k %cd
+    copy 32,32 %bw [%slot] = %pw [%page]
+    load 32,32 %a = %ba [%k]
+    load 32,32 %w = %bw [%slot]
     matmul %acc %a %w
   endloop
   %o = add %acc %zero

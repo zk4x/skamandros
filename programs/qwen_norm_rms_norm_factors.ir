@@ -1,31 +1,39 @@
 grid 1,1
 %px = param f32 2048
 %pf = param f32 1024
-%bx = buffer f32 32,32
+%bx0x0 = buffer f32 32,32
+%bx0x1 = buffer f32 32,32
 %bacc = buffer f32 32,32
+%bzone = buffer f32 32,32
 %bf = buffer f32 32,32
-%acc = acc f32 32,1
+%acc0 = acc f32 32,1
 %zero = const f32 0
 %unit = const f32 1
 %one = const i32 1
-%n = const i32 2
+%izero = const i32 0
+%n = const i32 1
 %inv = const f32 0.015625
 %eps = const f32 0.000001
-store 32,32 %acc = %zero
+store 32,32 %acc0 = %zero
+store 32,32 %bzone [0] = %acc0
+load 32,32 %zone = %bzone [0]
+%ones = add %zone %unit
+%onest = cast %ones to tf32
+copy 32,32 %bx0x0 [0] = %px [0]
+copy 32,32 %bx0x1 [0] = %px [1]
 %i = loop %n
-  %oi = mul %i %one
-  copy 32,32 %bx [0] = %px [%oi]
-  load 32,32 %x = %bx [0]
-  %sq = mul %x %x
-  %z = mul %x %zero
-  %ones = add %z %unit
-  %sqt = cast %sq to tf32
-  %onest = cast %ones to tf32
-  sum %acc %sqt %onest
+  %ci = mul %i %one
+  load 32,32 %x0x0 = %bx0x0 [%ci]
+  %sq0x0 = mul %x0x0 %x0x0
+  load 32,32 %x0x1 = %bx0x1 [%ci]
+  %sq0x1 = mul %x0x1 %x0x1
+%g0x1 = add %sq0x0 %sq0x1
+  %sqt0 = cast %g0x1 to tf32
+  sum %acc0 %sqt0 %onest
 endloop
-store 32,32 %bacc [0] = %acc
-load 32,32 %st = %bacc [0]
-%mean = mul %st %inv
+store 32,32 %bacc [0] = %acc0
+load 32,32 %s0 = %bacc [0]
+%mean = mul %s0 %inv
 %a = add %mean %eps
 %r = rsqrt %a
 store 32,32 %bf [0] = %r
