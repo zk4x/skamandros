@@ -427,8 +427,26 @@ impl Kernel {
                 let (read, read_moves) = read_pages.get(&cb).copied().unwrap_or((None, 0));
                 let pages = match (written, read) {
                     // Both sides name pages: the same block on both, or the two
-                    // pointers would advance by different amounts.
+                    // pointers would advance by different amounts. A **ring** is
+                    // the one form that legitimately names two extents: its
+                    // write side is the constant prologue (`d - 1` entries) and
+                    // its read side is an epilogue that sweeps the whole ring, so
+                    // the two differ by construction (`write block 3 != read 4`,
+                    // card 2026-12-09). `ring_shape` is the rule that owns that
+                    // shape; ask it before refusing, and let its prologue extent
+                    // be the block `fold_ring_wraps` then consumes.
                     (Some(a), Some(b)) if a != b => {
+                        let ring = match *self.at(cb) {
+                            Op::Cb { len, .. } => {
+                                self.ring_shape(cb, a, len, write_info)?
+                                    .or(self.ring_shape(cb, b, len, write_info)?)
+                            }
+                            _ => None,
+                        };
+                        if let Some(ring) = ring {
+                            block.insert(cb, ring.prologue);
+                            continue;
+                        }
                         eprintln!("libskamandros: cb {cb}: write block {a} != read {b}");
                         return Err(ttStatus::TT_ERROR_CB_BLOCK);
                     }
@@ -2466,7 +2484,7 @@ impl Kernel {
         }
         dedup_pushes(self)?;
         check_block_reads(self)?;
-        check_cbs_balanced(self, &p.rings)?;
+        check_cbs_balanced(self)?;
         Ok(())
     }
 
@@ -2676,15 +2694,16 @@ fn check_block_reads(k: &Kernel) -> Result<(), ttStatus> {
 /// depth — a producer one page ahead of its consumer is a pipeline, not a leak
 /// — which is the same allowance `verify`'s FIFO makes.
 ///
-/// A ring cb (`rings`, placed by `fold_ring_wraps`) is exempt in exactly one
-/// place: the pushes that publish its prologue. Those pages are the ring's
-/// permanent residency — every entry step publishes `r` pages and consumes
-/// `r` pages, so the steady state cancels exactly and only the prologue is
-/// left, bounded by the ring-shape capacity check (`(d-1)*r < d*r`), not by
-/// the trip counts. The exemption is structural, not positional: a push
-/// counts as a prologue publish only when it sits immediately after a
-/// constant-page write into the same cb, and the skipped total must equal the
-/// prologue exactly.
+/// A ring cb needs **no** exemption here, and giving it one is what made the
+/// first ring body refuse `cb 18 imbalance -3 pages monomial [10] depth 4`
+/// (card 2026-12-09). A ring with `d` entries of `r` pages publishes `d-1`
+/// prologue entries and then, over `n` trips, `n` entries while consuming
+/// `n`; the epilogue drains the `d-1` entries still resident. Pushes are
+/// `(d-1) + n`, pops are `n + (d-1)`: they cancel for every `n`, and the
+/// prologue's residency is counted by the constant term, which the `left >=
+/// 0 && left <= depth` rule already permits (`(d-1)*r < d*r`). Skipping the
+/// prologue's pushes leaves the epilogue's pops unmatched and refuses a
+/// balanced ring.
 ///
 /// A page count is a sum of weighted monomials: every circular-buffer operation contributes its
 /// pages times the product of the trip counts it can prove (the folded
@@ -2696,13 +2715,11 @@ fn check_block_reads(k: &Kernel) -> Result<(), ttStatus> {
 /// This is the guarantee, not a diagnostic. It is a compile-time refusal: a
 /// program that gets past it cannot have a role waiting for a page that is
 /// never published.
-fn check_cbs_balanced(k: &Kernel, rings: &BTreeMap<OpId, Ring>) -> Result<(), ttStatus> {
+fn check_cbs_balanced(k: &Kernel) -> Result<(), ttStatus> {
     let mut bounds = Bounds::default();
     let mut labels: Vec<(u32, Option<i32>)> = Vec::new();
     let mut traffic: BTreeMap<OpId, BTreeMap<Vec<u32>, i64>> = BTreeMap::new();
     let mut depth: BTreeMap<OpId, i64> = BTreeMap::new();
-    let mut skipped: BTreeMap<OpId, u64> = BTreeMap::new();
-    let mut prev: Option<OpId> = None;
     for (id, op) in k.ops() {
         match *op {
             Op::Cb { len, .. } => {
@@ -2717,15 +2734,11 @@ fn check_cbs_balanced(k: &Kernel, rings: &BTreeMap<OpId, Ring>) -> Result<(), tt
                 }
             }
             Op::Push { cb, n } => {
-                if rings.contains_key(&cb) && is_prologue_publish(k, prev, cb) {
-                    *skipped.entry(cb).or_default() += u64::from(n);
-                } else {
-                    let (monomial, factor) = weighted(&labels);
-                    let pages = i64::from(n)
-                        .checked_mul(factor)
-                        .ok_or(ttStatus::TT_ERROR_PARAM_OFFSET_OVERFLOW)?;
-                    *traffic.entry(cb).or_default().entry(monomial).or_default() += pages;
-                }
+                let (monomial, factor) = weighted(&labels);
+                let pages = i64::from(n)
+                    .checked_mul(factor)
+                    .ok_or(ttStatus::TT_ERROR_PARAM_OFFSET_OVERFLOW)?;
+                *traffic.entry(cb).or_default().entry(monomial).or_default() += pages;
             }
             Op::Pop { cb, n } => {
                 let (monomial, factor) = weighted(&labels);
@@ -2736,7 +2749,6 @@ fn check_cbs_balanced(k: &Kernel, rings: &BTreeMap<OpId, Ring>) -> Result<(), tt
             }
             _ => {}
         }
-        prev = Some(id);
     }
     for (cb, monomials) in traffic {
         let depth = depth.get(&cb).copied().unwrap_or(0);
@@ -2796,34 +2808,7 @@ fn check_cbs_balanced(k: &Kernel, rings: &BTreeMap<OpId, Ring>) -> Result<(), tt
             }
         }
     }
-    // The ring exemption is exact: the skipped pushes must publish the whole
-    // prologue and nothing else.
-    for (cb, ring) in rings {
-        let got = skipped.get(cb).copied().unwrap_or(0);
-        if got != u64::from(ring.prologue) {
-            return Err(crate::status::internal_bug(
-                "sync_cbs: a ring cb skipped its prologue twice or not at all",
-            ));
-        }
-    }
     Ok(())
-}
-
-/// Whether a push publishes a ring cb's prologue: it sits immediately after a
-/// constant-page write into the same cb. Steady-state writes name no page
-/// (their slot wraps), so position plus constness identifies the prologue
-/// without carrying ids across `dedup_pushes`' rebuild.
-fn is_prologue_publish(k: &Kernel, prev: Option<OpId>, cb: OpId) -> bool {
-    let Some(w) = prev else {
-        return false;
-    };
-    match *k.at(w) {
-        Op::Copy {
-            dst, dst_offset, ..
-        } if dst == cb => k.const_i32(dst_offset).is_some(),
-        Op::Store { buffer, offset, .. } if buffer == cb => k.const_i32(offset).is_some(),
-        _ => false,
-    }
 }
 
 /// A product of trip counts as the multiset of the bounds it multiplies: the
