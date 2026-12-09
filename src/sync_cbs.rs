@@ -265,7 +265,7 @@ impl Kernel {
                             at,
                             stack: loops.clone(),
                             writer: true,
-                            page: cb_page(self, shape, src_offset),
+                            page: cb_page(self, src, shape, src_offset),
                         });
                     } else if p.cbs.contains(&dst) {
                         p.producer_depths
@@ -273,7 +273,7 @@ impl Kernel {
                             .or_default()
                             .insert(loops.len());
                         *p.writes.entry(dst).or_default() += 1;
-                        let page = cb_page(self, shape, dst_offset);
+                        let page = cb_page(self, dst, shape, dst_offset);
                         p.write_info.insert(at, (dst, loops.clone(), page, true));
                     }
                 }
@@ -309,7 +309,7 @@ impl Kernel {
                         at,
                         stack: loops.clone(),
                         writer: false,
-                        page: cb_page(self, shape, offset),
+                        page: cb_page(self, buffer, shape, offset),
                     });
                     pending.insert(at);
                 }
@@ -319,7 +319,7 @@ impl Kernel {
                         .or_default()
                         .insert(loops.len());
                     *p.writes.entry(buffer).or_default() += 1;
-                    let page = cb_page(self, shape, offset);
+                    let page = cb_page(self, buffer, shape, offset);
                     p.write_info
                         .insert(at, (buffer, loops.clone(), page, false));
                 }
@@ -3012,10 +3012,28 @@ fn scope_key(k: &Kernel, loop_op: OpId) -> Result<Option<i32>, ttStatus> {
 /// card 2026-12-09) — the analysis and the lowering must agree or the
 /// circular-buffer operations are placed for a different page than the copy
 /// fills.
-fn cb_page(k: &Kernel, shape: [crate::ir::Dim; 2], offset: OpId) -> Option<u32> {
+/// The page a cb access names, when its offset is a constant.
+///
+/// A `Tile` (or block) offset is already a page index. A narrow unit's offset
+/// counts *rows*, and a row index is a page only after dividing by the rows in
+/// that cb's page — a tile page holds 32, a row page one (the lowering's
+/// `rows_per_page`). Dividing by a hardcoded 32 put every offset below 32 on
+/// page 0 of a row page, so a block of thirty-two one-row pages looked like one
+/// page written thirty-two times.
+fn cb_page(k: &Kernel, cb: OpId, shape: [crate::ir::Dim; 2], offset: OpId) -> Option<u32> {
     let n = u32::try_from(k.const_i32(offset)?).ok()?;
     Some(match crate::ir::access_shape(shape).ok()? {
-        crate::ir::RegShape::Row | crate::ir::RegShape::RowRun { .. } => n / 32,
+        crate::ir::RegShape::Row | crate::ir::RegShape::RowRun { .. } => {
+            let page = match *k.at(cb) {
+                Op::Cb { page, .. } => page,
+                _ => return None,
+            };
+            let rows = page[0];
+            if rows == 0 {
+                return None;
+            }
+            n / rows
+        }
         _ => n,
     })
 }
