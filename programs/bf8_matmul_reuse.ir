@@ -1,0 +1,113 @@
+grid 12,10
+%pa = param bf8 655360
+%pb = param bf8 1572864
+%pc = param f32 983040
+%pdum = param_mut bf8 1024
+%ba = buffer bf8 32,128
+%bb = buffer bf8 32,256
+%bo = buffer f32 32,256
+%bd = buffer bf8 32,32
+%acc0 = acc f32 32,32
+%acc1 = acc f32 32,32
+%acc2 = acc f32 32,32
+%acc3 = acc f32 32,32
+%acc4 = acc f32 32,32
+%acc5 = acc f32 32,32
+%acc6 = acc f32 32,32
+%acc7 = acc f32 32,32
+%zero = const f32 0
+%c0 = const i32 0
+%c1 = const i32 1
+%c2 = const i32 2
+%c3 = const i32 3
+%c4 = const i32 4
+%c32 = const i32 32
+%c48 = const i32 48
+%gx = grid.x
+%gy = grid.y
+%mt = mul %gy %c2
+%ncol = mul %gx %c4
+%arow = mul %mt %c32
+%kt = const i32 32
+store 32,32 %acc0 = %zero
+store 32,32 %acc1 = %zero
+store 32,32 %acc2 = %zero
+store 32,32 %acc3 = %zero
+store 32,32 %acc4 = %zero
+store 32,32 %acc5 = %zero
+store 32,32 %acc6 = %zero
+store 32,32 %acc7 = %zero
+%b = loop %kt
+  %slot = mod %b %c2
+  %sba = mul %slot %c2
+  %sbb = mul %slot %c4
+  %f = loop %c2
+    %ap = add %sba %f
+    %fj = mul %f %c32
+    %as = add %arow %fj
+    %ai = add %as %b
+    copy 32,32 %ba [%ap] = %pa [%ai]
+  endloop
+  %g = loop %c4
+    %bp = add %sbb %g
+    %bk = mul %b %c48
+    %bc = add %bk %ncol
+    %bi = add %bc %g
+    copy 32,32 %bb [%bp] = %pb [%bi]
+  endloop
+  load 32,32 %a0 = %ba [%sba]
+  %ar1 = add %sba %c1
+  load 32,32 %a1 = %ba [%ar1]
+  load 32,32 %b0 = %bb [%sbb]
+  %br1 = add %sbb %c1
+  load 32,32 %b1 = %bb [%br1]
+  %br2 = add %sbb %c2
+  load 32,32 %b2 = %bb [%br2]
+  %br3 = add %sbb %c3
+  load 32,32 %b3 = %bb [%br3]
+  matmul %acc0 %a0 %b0
+  matmul %acc1 %a0 %b1
+  matmul %acc2 %a0 %b2
+  matmul %acc3 %a0 %b3
+  matmul %acc4 %a1 %b0
+  matmul %acc5 %a1 %b1
+  matmul %acc6 %a1 %b2
+  matmul %acc7 %a1 %b3
+endloop
+%crow = mul %mt %c48
+%o0 = add %acc0 %zero
+store 32,32 %bo [0] = %o0
+%r0 = add %crow %ncol
+%ci0 = add %r0 %c0
+copy 32,32 %pc [%ci0] = %bo [0]
+%o1 = add %acc1 %zero
+store 32,32 %bo [1] = %o1
+%ci1 = add %ci0 %c1
+copy 32,32 %pc [%ci1] = %bo [1]
+%o2 = add %acc2 %zero
+store 32,32 %bo [2] = %o2
+%ci2 = add %ci1 %c1
+copy 32,32 %pc [%ci2] = %bo [2]
+%o3 = add %acc3 %zero
+store 32,32 %bo [3] = %o3
+%ci3 = add %ci2 %c1
+copy 32,32 %pc [%ci3] = %bo [3]
+%o4 = add %acc4 %zero
+store 32,32 %bo [4] = %o4
+%r1 = add %crow %c48
+%ci4 = add %r1 %ncol
+copy 32,32 %pc [%ci4] = %bo [4]
+%o5 = add %acc5 %zero
+store 32,32 %bo [5] = %o5
+%ci5 = add %ci4 %c1
+copy 32,32 %pc [%ci5] = %bo [5]
+%o6 = add %acc6 %zero
+store 32,32 %bo [6] = %o6
+%ci6 = add %ci5 %c1
+copy 32,32 %pc [%ci6] = %bo [6]
+%o7 = add %acc7 %zero
+store 32,32 %bo [7] = %o7
+%ci7 = add %ci6 %c1
+copy 32,32 %pc [%ci7] = %bo [7]
+copy 32,32 %bd [0] = %pa [0]
+copy 32,32 %pdum [0] = %bd [0]

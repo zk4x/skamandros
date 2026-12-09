@@ -1,0 +1,248 @@
+// Copyright (C) 2026 zk4x
+// SPDX-License-Identifier: Apache-2.0
+
+//! One `Bfp8_b` matmul, blocked like tt-metal's optimised 2-D matmul example
+//! (`tt_metal/programming_examples/matmul/matmul_multicore_reuse`): the
+//! reader walks a block of `in0_block_h` row tiles by `in0_block_w` K tiles of
+//! A and `in0_block_w` K tiles by `in1_block_w` column tiles of B into
+//! consecutive circular-buffer pages, publishes the block with one
+//! `push n`, and the compute waits the block once and runs the
+//! `out_subblock_h x out_subblock_w` matmuls on it
+//! (`reader_bmm_tile_layout.cpp:76-113`, `bmm_large_block_zm.cpp:46-126`).
+//!
+//! `programs/bf8_matmul_reuse.ir` is the body: `M = 640`, `N = 1536`,
+//! `K = 1024`, a `12x10` grid of sites, `2x4` output tiles and
+//! `in0_block_w = 2` a site. Every `Bfp8_b` page of the synthetic input is
+//! exponent `0x7f` and mantissa `0x40`, i.e. every datum is exactly 1.0, so
+//! the answer is `K = 1024` in every lane; this test checks that and then
+//! times three hot launches and reports TFLOP/s.
+//!
+//! Card only: with `TT_HARDWARE` unset it prints a skip and returns.
+
+use std::ffi::{CStr, c_char, c_int, c_void};
+use std::path::{Path, PathBuf};
+use std::sync::OnceLock;
+use std::time::Instant;
+
+use libloading::{Library, Symbol};
+
+type AbiVersion = unsafe extern "C" fn() -> u32;
+type Compile =
+    unsafe extern "C" fn(*const c_char, usize, *mut *mut c_void, *mut *mut c_char) -> c_int;
+type Free = unsafe extern "C" fn(*mut c_void);
+type Init = unsafe extern "C" fn(*mut *mut c_char) -> c_int;
+type MemAlloc = unsafe extern "C" fn(usize, usize, *mut u64, *mut *mut c_char) -> c_int;
+type MemcpyH2D = unsafe extern "C" fn(u64, *const u8, usize, *mut *mut c_char) -> c_int;
+type MemcpyD2H = unsafe extern "C" fn(*mut u8, u64, usize, *mut *mut c_char) -> c_int;
+type Launch = unsafe extern "C" fn(*mut c_void, *const u64, usize, *mut *mut c_char) -> c_int;
+
+const TT_OK: c_int = 0;
+
+const BODY: &str = include_str!("../programs/bf8_matmul_reuse.ir");
+
+/// `M = 20` A row tiles (two a site), `N = 48` column tiles (four a site),
+/// `K = 32` pages.
+const M_TILES: usize = 20;
+const N_TILES: usize = 48;
+const K_TILES: usize = 32;
+const PAGE: usize = 1088;
+const SITES: usize = 12 * 10;
+
+/// The release library: a throughput number is only a number from
+/// `skamandros/target/release` (`cargo build --release`), whatever profile the
+/// test binary itself was built with.
+fn library_path() -> PathBuf {
+    Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("target/release")
+        .join(format!("{}skamandros.so", std::env::consts::DLL_PREFIX))
+}
+
+fn library() -> &'static Library {
+    static LIB: OnceLock<Library> = OnceLock::new();
+    LIB.get_or_init(|| {
+        let path = library_path();
+        unsafe { Library::new(&path) }.unwrap_or_else(|e| panic!("dlopen {}: {e}", path.display()))
+    })
+}
+
+fn take_error(free: &Symbol<Free>, err: *mut c_char) -> String {
+    if err.is_null() {
+        return String::from("<no message>");
+    }
+    let msg = unsafe { CStr::from_ptr(err) }
+        .to_string_lossy()
+        .into_owned();
+    unsafe { free(err as *mut c_void) };
+    msg
+}
+
+struct Abi {
+    compile: Symbol<'static, Compile>,
+    free: Symbol<'static, Free>,
+    init: Symbol<'static, Init>,
+    alloc: Symbol<'static, MemAlloc>,
+    h2d: Symbol<'static, MemcpyH2D>,
+    d2h: Symbol<'static, MemcpyD2H>,
+    launch: Symbol<'static, Launch>,
+}
+
+impl Abi {
+    fn load() -> Self {
+        let lib = library();
+        unsafe {
+            let version: Symbol<AbiVersion> = lib.get(b"ttAbiVersion\0").expect("ttAbiVersion");
+            assert_eq!(version(), 1, "the ABI version");
+            let abi = Self {
+                compile: lib.get(b"ttCompile\0").expect("ttCompile"),
+                free: lib.get(b"ttFree\0").expect("ttFree"),
+                init: lib.get(b"ttInit\0").expect("ttInit"),
+                alloc: lib.get(b"ttMemAlloc\0").expect("ttMemAlloc"),
+                h2d: lib.get(b"ttMemcpyH2D\0").expect("ttMemcpyH2D"),
+                d2h: lib.get(b"ttMemcpyD2H\0").expect("ttMemcpyD2H"),
+                launch: lib.get(b"ttLaunch\0").expect("ttLaunch"),
+            };
+            let mut err: *mut c_char = std::ptr::null_mut();
+            assert_eq!(
+                (abi.init)(&mut err),
+                TT_OK,
+                "ttInit: {}",
+                take_error(&abi.free, err)
+            );
+            abi
+        }
+    }
+
+    fn compile(&self, text: &str) -> Result<*mut c_void, String> {
+        let mut module: *mut c_void = std::ptr::null_mut();
+        let mut err: *mut c_char = std::ptr::null_mut();
+        let code =
+            unsafe { (self.compile)(text.as_ptr().cast(), text.len(), &mut module, &mut err) };
+        if code == TT_OK {
+            Ok(module)
+        } else {
+            Err(take_error(&self.free, err))
+        }
+    }
+
+    /// Allocate `bytes` striped in `page`-byte DRAM pages. The interleave page
+    /// is the dtype's own page: a `Bfp8_b` page is 1088 bytes and an `f32`
+    /// tile 4096, which is how the model allocates a page blob
+    /// (`zyx/src/backend/tenstorrent.rs::page_blob_transfer`); a 4096-byte
+    /// stripe for a 1088-byte page resolves tile 1 onto the wrong channel.
+    fn alloc(&self, bytes: usize, page: usize) -> u64 {
+        let mut at = 0u64;
+        let mut err: *mut c_char = std::ptr::null_mut();
+        let code = unsafe { (self.alloc)(bytes, page, &mut at, &mut err) };
+        assert_eq!(code, TT_OK, "ttMemAlloc: {}", take_error(&self.free, err));
+        at
+    }
+
+    fn h2d(&self, at: u64, bytes: &[u8]) {
+        let mut err: *mut c_char = std::ptr::null_mut();
+        let code = unsafe { (self.h2d)(at, bytes.as_ptr(), bytes.len(), &mut err) };
+        assert_eq!(code, TT_OK, "ttMemcpyH2D: {}", take_error(&self.free, err));
+    }
+
+    fn d2h(&self, at: u64, out: &mut [u8]) {
+        let mut err: *mut c_char = std::ptr::null_mut();
+        let code = unsafe { (self.d2h)(out.as_mut_ptr(), at, out.len(), &mut err) };
+        assert_eq!(code, TT_OK, "ttMemcpyD2H: {}", take_error(&self.free, err));
+    }
+
+    fn launch(&self, module: *mut c_void, params: &[u64]) {
+        let mut err: *mut c_char = std::ptr::null_mut();
+        let code = unsafe { (self.launch)(module, params.as_ptr(), params.len(), &mut err) };
+        assert_eq!(code, TT_OK, "ttLaunch: {}", take_error(&self.free, err));
+    }
+}
+
+fn pages(count: usize) -> Vec<u8> {
+    // Every `Bfp8_b` page: 64 shared-exponent bytes 0x7f (2^0) and 1024
+    // mantissa bytes 0x40 (1.0), so every datum decodes to exactly 1.0 and a
+    // K-long dot product is K.
+    let mut out = Vec::with_capacity(count * 1088);
+    for _ in 0..count {
+        out.extend(std::iter::repeat_n(0x7fu8, 64));
+        out.extend(std::iter::repeat_n(0x40u8, 1024));
+    }
+    out
+}
+
+#[test]
+fn one_bf8_matmul_at_the_tt_metal_block_shape() {
+    if std::env::var_os("TT_HARDWARE").is_none() {
+        eprintln!("skip: one_bf8_matmul_at_the_tt_metal_block_shape needs the card (TT_HARDWARE)");
+        return;
+    }
+    let abi = Abi::load();
+    let module = abi
+        .compile(BODY)
+        .unwrap_or_else(|e| panic!("bf8_matmul_reuse: ttCompile: {e}"));
+
+    let a = pages(M_TILES * K_TILES);
+    let b = pages(K_TILES * N_TILES);
+    let c_len = M_TILES * N_TILES * 1024 * 4;
+    let c = vec![0u8; c_len];
+    let pdum = vec![0u8; 1088];
+    let mut params = Vec::with_capacity(4);
+    for (bytes, page) in [(&a, 1088usize), (&b, 1088), (&c, 4096), (&pdum, 1088)] {
+        let at = abi.alloc(bytes.len().max(4), page);
+        abi.h2d(at, bytes);
+        params.push(at);
+    }
+
+    abi.launch(module, &params);
+    let mut out = vec![0u8; c_len];
+    abi.d2h(params[2], &mut out);
+    let first = out.clone();
+    abi.launch(module, &params);
+    abi.d2h(params[2], &mut out);
+    assert!(
+        first == out,
+        "two launches of one matmul agree (first lanes {:?} vs {:?})",
+        &first[..16],
+        &out[..16]
+    );
+
+    // Hot: three launches, the smallest is the number (the first carries the
+    // launch's own warm-up).
+    let mut best = f64::INFINITY;
+    for _ in 0..3 {
+        let at = Instant::now();
+        abi.launch(module, &params);
+        best = best.min(at.elapsed().as_secs_f64());
+    }
+    let flops = 2.0 * (M_TILES * 32) as f64 * (N_TILES * 32) as f64 * (K_TILES * 32) as f64;
+    let tflops = flops / best / 1e12;
+    // DRAM read per site: two A row blocks and four B column blocks of
+    // `K_TILES` pages each; the output is `M_TILES * N_TILES` f32 tiles.
+    let pages_read = SITES * (2 + 4) * K_TILES;
+    let bytes = (pages_read * PAGE + M_TILES * N_TILES * 4096) as f64;
+    eprintln!(
+        "bf8 matmul {}x{}x{}: {:.3} ms, {tflops:.1} TFLOP/s, {:.0} GB/s ({} sites, 2x4 tiles a site, K {} pages)",
+        M_TILES * 32,
+        N_TILES * 32,
+        K_TILES * 32,
+        best * 1e3,
+        bytes / best / 1e9,
+        SITES,
+        K_TILES
+    );
+
+    let values: Vec<f32> = out
+        .chunks_exact(4)
+        .map(|w| f32::from_le_bytes(w.try_into().unwrap()))
+        .collect();
+    let want = (K_TILES * 32) as f32;
+    let first_lane = values[0];
+    let worst = values
+        .iter()
+        .fold(0f32, |acc, v| acc.max((v - want).abs()));
+    eprintln!(
+        "bf8 matmul {M_TILES}x{N_TILES} tiles, K {K_TILES} pages: lane0 {first_lane}, want {want}, worst |diff| {worst}"
+    );
+    assert!(
+        worst < 1.0,
+        "every lane is K * 1.0 * 1.0; worst |diff| {worst}"
+    );
+}

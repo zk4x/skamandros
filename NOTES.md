@@ -7400,3 +7400,27 @@ sometimes the thing being compared.
 The 128-token chunk gate, started after this edit (see the run line in
 `/tmp/opencode/card.results`): `lib=/home/x/Dev/rust/skamandros/target/debug/libskamandros.so@…`,
 and the call refuses with exit 2 when pointed at a stale copy.
+
+## a tile's unpack base is written once, not once a face (card; value green)
+
+`Bf8Fused`/bf8 and Q4 bodies re-wrote the unpacker's base word before *every*
+face of a 32x32x32 product: 12 `push_unpack_base` calls a tile over one A page
+and one B page, ten of them the same word, each two `SetDmaReg`, a `Wrcfg`, a
+`WaitUnpacker` and two `CONFIG_BUSY` stalls. tt-metal programs the base once per
+tile and walks the faces with the address modifier
+(`llk_unpack_AB_matmul.h:261-330`). `unpack_base_cached` remembers the page each
+unit is pointed at within `matmul_tile` and writes only on a change.
+
+Datum, card p100a, `Dev::C` value gate:
+
+| body | value | hot (us) | TFLOP/s |
+|---|---|---|---|
+| `tests/bf8_matmul_tflops` 640x1536x1024 before | 1024 every lane | 176 | 11.4 |
+| the same after | 1024 every lane | 122 | 16.5 |
+| `gates_mix` bf8 head 160x7760 before | 0 over, worst 7.05e-3 of peak 20.75 | 22360 | — |
+| the same after | 0 over, same worst | 6824 | — |
+
+Q4 `gates_gemm` 160x320: value 0 over, 1669 -> 1606 us. lib 232/232; sim e2e
+139/139. The remaining per-face stream is `Setadczw` + `Unpacr`; the fidelity
+is still HiFi4 (64 MVMULs a 32x32x32 tile against tt-metal's 16 at LoFi), which
+is a numerics decision, not a missing instruction.

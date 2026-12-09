@@ -4837,6 +4837,30 @@ fn emit_cb_base(
     Ok(())
 }
 
+/// [`push_unpack_base`] only when the page the unpacker is pointed at changes.
+///
+/// The base is the unit's own `Config` word, and the face is
+/// `SETADCZW`'s: a tile's four A faces and eight B faces all read one page, so
+/// the plain sequence rewrote the same base (two `SETDMAREG`s, a `WRCFG` and
+/// two `CONFIG_BUSY` stalls) ten times per 32x32x32 product. tt-metal's
+/// `_llk_unpack_AB_matmul_` programs the base once per tile and walks the faces
+/// with the address modifier (`llk_unpack_AB_matmul.h:261-330`).
+fn unpack_base_cached(
+    m: &mut MachineKernel,
+    cache: &mut [Option<(Cb, u32, Option<u8>)>; 2],
+    cb: Cb,
+    unit: u8,
+    offset: u32,
+    extra: Option<u8>,
+) -> Result<(), ttStatus> {
+    let key = (cb, offset, extra);
+    if cache[usize::from(unit)] != Some(key) {
+        push_unpack_base(m, cb, unit, offset, extra)?;
+        cache[usize::from(unit)] = Some(key);
+    }
+    Ok(())
+}
+
 /// Point the unpacker at a cb page: the Blackhole instruction sequence, or
 /// Quasar's buffer-descriptor form.
 pub(crate) fn push_unpack_base(
@@ -12697,6 +12721,8 @@ fn matmul_tile(
     // Scratch for `mvmul_group`, which emits a run of math ops: the
     // run is appended to the one IR as it is produced.
     let mut math_scratch: Vec<MirOp> = Vec::new();
+    // The page each unpacker is already pointed at (unit 1 = A, unit 0 = B).
+    let mut base_cache: [Option<(Cb, u32, Option<u8>)>; 2] = [None, None];
     // The Matrix Unit writes the accumulator's rows; `reg_sync`
     // places the wait for a packer that still reads them.
     // The Matrix Unit's address modifiers, fidelity phase and row
@@ -12793,7 +12819,7 @@ fn matmul_tile(
                     ch1_z_stride: 0,
                 },
             );
-            push_unpack_base(m, cb_a, 1, page_a, extra_a)?;
+            unpack_base_cached(m, &mut base_cache, cb_a, 1, page_a, extra_a)?;
             m.push(
                 Core::Unpack,
                 MirOp::Unpacr {
@@ -12830,7 +12856,7 @@ fn matmul_tile(
                     ch1_z_stride: 0,
                 },
             );
-            push_unpack_base(m, cb_b, 0, page_b, extra_b)?;
+            unpack_base_cached(m, &mut base_cache, cb_b, 0, page_b, extra_b)?;
             m.push(
                 Core::Unpack,
                 MirOp::Unpacr {
@@ -12865,7 +12891,7 @@ fn matmul_tile(
                     z1: None,
                 },
             );
-            push_unpack_base(m, cb_b, 0, page_b, extra_b)?;
+            unpack_base_cached(m, &mut base_cache, cb_b, 0, page_b, extra_b)?;
             m.push(
                 Core::Unpack,
                 MirOp::Unpacr {
