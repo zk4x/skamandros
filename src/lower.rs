@@ -4066,7 +4066,26 @@ const MATMUL_AM_FI: u32 = 4;
 /// One `MVMUL` group into `Dst` rows `base..base + 16`: both `SrcB` halves and
 /// every fidelity phase, all but the group's last multiply, which the caller
 /// issues with its flips.
-fn mvmul_group(role: &mut Vec<MirOp>, reg: Dst, at: u32, b_transpose: bool) {
+fn mvmul_group(role: &mut Vec<MirOp>, reg: Dst, at: u32, b_transpose: bool, lofi: bool) {
+    // A packed operand runs LoFi, as tt-metal's BFLOAT8_B rows do
+    // (`GEMM_FLOPS.md:281`, `MathFidelity.LoFi`): one MVMUL per face product
+    // instead of the `fidelity` phases, which the phase's address-modifier
+    // word replays (`llk_math_matmul.h:482`, `inner_loops = high_fidelity ?
+    // fidelity : 1`). The phases' words only increment the fidelity counter
+    // (they are the same word -- `MVMUL` with `ADDR_MOD_1`), so the product is
+    // their terminal's word alone, which clears the counter again.
+    if lofi {
+        role.push(MirOp::Mvmul {
+            reg,
+            at,
+            addr_mod: MATMUL_AM_HALF,
+            flip_a: false,
+            flip_b: false,
+            b_transpose,
+            src_banks: 3,
+        });
+        return;
+    }
     for half in 0..2u32 {
         let phases = if half == 0 { 4 } else { 3 };
         for phase in 0..phases {
@@ -12723,6 +12742,12 @@ fn matmul_tile(
     let mut math_scratch: Vec<MirOp> = Vec::new();
     // The page each unpacker is already pointed at (unit 1 = A, unit 0 = B).
     let mut base_cache: [Option<(Cb, u32, Option<u8>)>; 2] = [None, None];
+    // Both operands packed (`Bfp8_b`/`Bfp4_b`) is tt-metal's BFLOAT8_B row:
+    // LoFi, one fidelity phase, not four (`GEMM_FLOPS.md:281`). A mixed
+    // product (a `bf16` activation by an `bf8` weight) is not that row: the
+    // single phase would truncate the wider operand's mantissa, so it keeps
+    // HiFi4.
+    let lofi = dt_a.is_packed() && dt_b.is_packed();
     // The Matrix Unit writes the accumulator's rows; `reg_sync`
     // places the wait for a packer that still reads them.
     // The Matrix Unit's address modifiers, fidelity phase and row
@@ -12865,7 +12890,7 @@ fn matmul_tile(
                     flip: true,
                 },
             );
-            mvmul_group(&mut math_scratch, acc_reg, 0, b_transpose);
+            mvmul_group(&mut math_scratch, acc_reg, 0, b_transpose, lofi);
             for op in math_scratch.drain(..) {
                 m.push(Core::Math, op);
             }
@@ -12900,7 +12925,7 @@ fn matmul_tile(
                     flip: true,
                 },
             );
-            mvmul_group(&mut math_scratch, acc_reg, 16, b_transpose);
+            mvmul_group(&mut math_scratch, acc_reg, 16, b_transpose, lofi);
             for op in math_scratch.drain(..) {
                 m.push(Core::Math, op);
             }

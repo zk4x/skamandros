@@ -7455,3 +7455,33 @@ Also: the `skamandros` git object store has empty loose objects
 (`.git/objects/19/02ee…`, `0b/9cc5…`, `44/fe99…`, `e1/55f0…`); `git fsck` fails
 on them and any history walk through them aborts. HEAD, status, add and commit
 work. Not repaired here.
+
+## bf8 x bf8 runs LoFi; the demo's wall is its traffic, not its math (card)
+
+tt-metal's BFLOAT8_B rows are `MathFidelity.LoFi` (`GEMM_FLOPS.md:281`): one
+fidelity phase, `inner_loops = high_fidelity ? fidelity : 1`
+(`llk_math_matmul.h:482`). `matmul_tile` now runs LoFi when **both** operands
+are packed (`Bfp8_b`/`Bfp4_b`): `mvmul_group` emits the product's terminal
+phase word alone (the dropped three are the same word, `MVMUL` with
+`ADDR_MOD_1`, which only increments the fidelity counter).
+
+Datum, card p100a, `Dev::C` value gate on `tests/bf8_matmul_tflops`:
+640x1536x1024 bf8 x bf8, 111 us, 18.2 TFLOP/s, value 1024 every lane (was 120
+us at HiFi4). A mixed product (bf16 activation x bf8 weight) stays HiFi4: LoFi
+there truncated the bf16 mantissa and the lm-head gate went from worst 7.05e-3
+to 3.92e-1 of peak (41 of 7.9M lanes over); with the both-packed rule the head
+is 7.05e-3, 0 over again, and the Q4 gemm family is unchanged (its weights are
+dequantized to bf16, so it was never a packed product).
+
+**Why the demo cannot reach the benchmark row by this route.** At 120 unicast
+sites of 2x4 tiles, B is read ten times and A twelve: 25 MB of operand reads
+plus 3.9 MB of f32 output for 2.01 GFLOP. The measured 262 GB/s of useful
+traffic is 58% of the 448 GB/s peak, and the per-trip time (6 pages through a
+120-core ring) is already near the DRAM bound. The benchmark's 139.82 TFLOP/s
+row is the ttnn 2D multicast kernel: each matrix read from DRAM once (8.3 MB
+for 3.54 GFLOP) and a bf8 output (1.06 MB, not 3.9). The same program in this
+tree is `programs/tt_metal_mcast_bmm.ir`; its band test is red (card firmware
+timeout, NOTES §78; the simulator skips it: the late-conversion pack is a
+named libttsim gap). The unicast `matmul_multicore_reuse` example at this shape
+would use 12 cores (per_core 20x4, subblock 4x2) and read A 12 times itself,
+so it is not the benchmark's program either.
