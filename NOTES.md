@@ -7557,3 +7557,43 @@ of three runs — 768 wrong elements, one 32-element output row in each of three
 groups of 8 tiles (two cores each), values consistent with the first and last
 k tile of that row contributing zero; a one-hot run at the same shape was exact
 every time.  Rare and nondeterministic; needs its own seam test, not this one.
+
+## multicast: the expand index lands; the residual loss is one A row of the first in-loop trip
+
+Correcting the entry above: a deeper operand ring *is* expressible now.  The
+owner settled the surface as `[]` = page indices, `<>` = cores, and `expand`/
+`expand_pull` take a page index before the count (`360320bfc`): the fan-out
+starts at the cb's page `[index]` on the leader's source and on every
+receiver's landing page, which is `cb.get_write_ptr()`.  The band names its
+block slot again (`404815331`), so pages 0..7 and 8..15 alternate as tt-metal's
+do, and `SKAM_DEPTH=2 SKAM_KBLOCKS=2` is exact (320).
+
+**Still red, and not the ring.**  At kblocks 3..5 (i.e. whenever the middle
+k loop runs; kblocks 2 has no middle trip and is always exact) a few elements
+lose block 1's contribution, at depth 1 and 2 alike:
+
+- the loss is exactly one k block's worth (originally `-7` in k-tile units —
+  tiles 3+4 — invariant over kt; with a per-block A value the wrong element is
+  512 instead of 640, i.e. block 1 contributes zero, not another block's data);
+- it is one 32-element output row per affected tile, across the whole 128-column
+  out block: 256 cells per (row, core), so one *A row* per affected core;
+- the affected cores are always two adjacent columns and never column 0 —
+  x in {2,3}, {6,7}, {10,11} — so receivers, not leaders;
+- it is the *first* trip of the middle loop every time; later trips never show
+  it, with the same slot reused (depth 1) or not (depth 2).
+
+Ruled out: slot aliasing (depth 1, one slot, still loses it); the `%interm`/
+`%bc` handoff (the pack waits with `waitpacker` before every push and the
+reload's `cbwait`/`cbpop` are page-counted, and a page-granular handoff cannot
+lose 32 of 1024 elements, though a *row* can); the arrival control word (now
+byte for byte tt-metal's: payload 0x81F2 with `NOC_CMD_VC_LINKED`, flag 0x81B2
+unlinked, `mcast_pipe.inl` + `noc_nonblocking_api.h:635`); the unlinked flag
+alone (setting the bit changed nothing measurable).
+
+Not pinned: why only the first in-loop trip.  The remaining hypotheses are
+(i) the flag still beating the page's last 64-byte word on the deepest
+receivers, which needs the payload's acknowledgements before the flag (a round
+trip per block, the "stronger" option `expand_to` declined) and a per-kernel
+register seeded from `WR_ACK_RECEIVED` because `s5` is the reader's *read*
+count; or (ii) something that only the first trip pays, e.g. the first write
+into a fresh L1 slot.  The next measurement is a barrier before the flag.
