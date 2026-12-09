@@ -23,8 +23,8 @@
 # that estimate tile for tile: A and B `out_block * in0_block_w` two deep,
 # `interm0` and `out` `out_block_tiles` once.
 #
-# A's block is read from DRAM by the cores in column 0 (`cores [0, ..]`) and
-# fanned out along each row; B's by the cores in row 0 (`cores [.., 0]`) and
+# A's block is read from DRAM by the cores in column 0 (`cores <0, ..>`) and
+# fanned out along each row; B's by the cores in row 0 (`cores <.., 0>`) and
 # fanned down each column.  B arrives `[K, N]` (`in1_tensor_stride_w = 1`,
 # `in1_tensor_stride_h = N`, factory :608-612).
 #
@@ -112,6 +112,21 @@
 %ow = loop %nobw
 %on = mul %ow %obw
 %onc = add %n0 %on
+# The operand rings are `%depth` blocks deep and a block names its slot: the
+# index is the page the block occupies, as tt-metal's `cb_push_back` advances
+# the write pointer by one block per push. The counter is the whole walk's
+# expand trip, `(out block) * kblocks + k`.
+%depth = const i32 2
+%blk0 = mul %oh %nobw
+%blk1 = add %blk0 %ow
+%blkn = mul %blk1 %kblocks
+%b0d0 = mod %blkn %depth
+%asl0 = mul %b0d0 %apages
+%bsl0 = mul %b0d0 %bpages
+%b0lm = add %blkn %kmid
+%b0ld = mod %b0lm %depth
+%asll = mul %b0ld %apages
+%bsll = mul %b0ld %bpages
 %ahf = loop %obh
 %ahrf = add %omr %ahf
 %aif = mul %ahrf %kt
@@ -119,7 +134,8 @@
 %awf = loop %kb
 %akf = add %aif %awf
 %apwf = add %apf %awf
-copy 32,32 %ba [%apwf] cores [0, ..] = %pa [%akf]
+%apws = add %apwf %asl0
+copy 32,32 %ba [%apws] cores <0, ..> = %pa [%akf]
 endloop
 endloop
 %bcf = loop %obw
@@ -134,17 +150,20 @@ endloop
 %bpf = add %b0f %biif
 %bnif = mul %bkf %ncols
 %bixf = add %bnif %bnf
-copy 32,32 %bb [%bpf] cores [.., 0] = %pw [%bixf]
+%bpws = add %bpf %bsl0
+copy 32,32 %bb [%bpws] cores <.., 0> = %pw [%bixf]
 endloop
 endloop
-expand %ba [%apages] [.., ..] from [0, ..]
-expand %bb [%bpages] [.., ..] from [.., 0]
+expand %ba [%asl0] [%apages] <.., ..> from <0, ..>
+expand %bb [%bsl0] [%bpages] <.., ..> from <.., 0>
 %sis = loop %nisub
 %sir = mul %sis %sbh
-%sas = mul %sir %kb
+%sas0 = mul %sir %kb
+%sas = add %sas0 %asl0
 %sjs = loop %njsub
 %sjc = mul %sjs %sbw
-%sbs = mul %sjc %kb
+%sbs0 = mul %sjc %kb
+%sbs = add %sbs0 %bsl0
 %sif0 = mul %sis %njsub
 %sub0 = add %sif0 %sjs
 %sp0 = mul %sub0 %sbt
@@ -159,6 +178,10 @@ endloop
 %kn = add %kk %tile
 %k0 = mul %kn %kb
 %k0n = mul %k0 %ncols
+%b0mm = add %blkn %kn
+%b0md = mod %b0mm %depth
+%aslm = mul %b0md %apages
+%bslm = mul %b0md %bpages
 %ahm = loop %obh
 %ahrm = add %omr %ahm
 %aim = mul %ahrm %kt
@@ -167,7 +190,8 @@ endloop
 %awm = loop %kb
 %akm = add %aimk %awm
 %apwm = add %apm %awm
-copy 32,32 %ba [%apwm] cores [0, ..] = %pa [%akm]
+%apwms = add %apwm %aslm
+copy 32,32 %ba [%apwms] cores <0, ..> = %pa [%akm]
 endloop
 endloop
 %bcm = loop %obw
@@ -183,17 +207,20 @@ endloop
 %bnim = mul %bkm %ncols
 %bnimk = add %bnim %k0n
 %bixm = add %bnimk %bnm
-copy 32,32 %bb [%bpm] cores [.., 0] = %pw [%bixm]
+%bpms = add %bpm %bslm
+copy 32,32 %bb [%bpms] cores <.., 0> = %pw [%bixm]
 endloop
 endloop
-expand %ba [%apages] [.., ..] from [0, ..]
-expand %bb [%bpages] [.., ..] from [.., 0]
+expand %ba [%aslm] [%apages] <.., ..> from <0, ..>
+expand %bb [%bslm] [%bpages] <.., ..> from <.., 0>
 %sim = loop %nisub
 %sirm = mul %sim %sbh
-%sasm = mul %sirm %kb
+%sasm0 = mul %sirm %kb
+%sasm = add %sasm0 %aslm
 %sjm = loop %njsub
 %sjcm = mul %sjm %sbw
-%sbsm = mul %sjcm %kb
+%sbsm0 = mul %sjcm %kb
+%sbsm = add %sbsm0 %bslm
 %simf = mul %sim %njsub
 %subm = add %simf %sjm
 %spm = mul %subm %sbt
@@ -213,7 +240,8 @@ endloop
 %awl = loop %kb
 %akl = add %ailk %awl
 %apwl = add %apl %awl
-copy 32,32 %ba [%apwl] cores [0, ..] = %pa [%akl]
+%apwls = add %apwl %asll
+copy 32,32 %ba [%apwls] cores <0, ..> = %pa [%akl]
 endloop
 endloop
 %bcx = loop %obw
@@ -229,17 +257,20 @@ endloop
 %bnil = mul %bil %ncols
 %bnilk = add %bnil %klastn
 %bixl = add %bnilk %bnl
-copy 32,32 %bb [%bpl] cores [.., 0] = %pw [%bixl]
+%bpls = add %bpl %bsll
+copy 32,32 %bb [%bpls] cores <.., 0> = %pw [%bixl]
 endloop
 endloop
-expand %ba [%apages] [.., ..] from [0, ..]
-expand %bb [%bpages] [.., ..] from [.., 0]
+expand %ba [%asll] [%apages] <.., ..> from <0, ..>
+expand %bb [%bsll] [%bpages] <.., ..> from <.., 0>
 %sil = loop %nisub
 %silr = mul %sil %sbh
-%sil_a = mul %silr %kb
+%sil_a0 = mul %silr %kb
+%sil_a = add %sil_a0 %asll
 %sjl = loop %njsub
 %sjlc = mul %sjl %sbw
-%sjlb = mul %sjlc %kb
+%sjlb0 = mul %sjlc %kb
+%sjlb = add %sjlb0 %bsll
 %silf = mul %sil %njsub
 %subl = add %silf %sjl
 %spl = mul %subl %sbt
