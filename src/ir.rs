@@ -2708,7 +2708,14 @@ impl Parser {
                         t.word();
                         let shape = t.shape2()?;
                         let dst = self.value(&mut t)?;
-                        let dst_offset = t.bracket(self)?;
+                        // An accumulator is a buffer from the program's side,
+                        // so its page offset may be left out and defaults to
+                        // page 0, as a `store`'s does.
+                        let dst_offset = if t.peek_char() == Some('[') {
+                            t.bracket(self)?
+                        } else {
+                            self.intern_i32(0)
+                        };
                         // `cores [span]` qualifies the local side of the copy:
                         // the cb page exists only on those cores, and only
                         // they issue the request. Without it, every core does.
@@ -2731,6 +2738,58 @@ impl Parser {
                         }
                         let span = span.unwrap_or(Span::WHOLE);
                         t.end()?;
+                        // `copy` between an accumulator and a buffer is
+                        // tt-metal's `Dst` spill pair: `pack_tile(i, c_24)`
+                        // writes the accumulator to an L1 page and
+                        // `copy_tile(c_24, i, i)` reloads it before the next
+                        // block's matmuls (`bmm_large_block_zm.cpp:60-120`).
+                        // Those are the existing seed-a-load and store-a-cb
+                        // ops, so the mover, the `Dst` locks and the cb
+                        // operations are the ones those forms already have.
+                        let dst_acc = matches!(self.ops[usize::from(dst)], Op::Acc { .. });
+                        let src_acc = matches!(self.ops[usize::from(src)], Op::Acc { .. });
+                        if dst_acc || src_acc {
+                            if dst_acc && src_acc {
+                                eprintln!(
+                                    "libskamandros: copy {line:?} has an accumulator at both ends"
+                                );
+                                return Err(ttStatus::TT_ERROR_COPY_ENDS);
+                            }
+                            if span != Span::WHOLE {
+                                eprintln!(
+                                    "libskamandros: copy {line:?} of an accumulator names a core span"
+                                );
+                                return Err(ttStatus::TT_ERROR_PARSE);
+                            }
+                            if dst_acc {
+                                if !matches!(self.ops[usize::from(src)], Op::Cb { .. }) {
+                                    eprintln!(
+                                        "libskamandros: copy {line:?} of accumulator {dst} reads {src}, not a buffer"
+                                    );
+                                    return Err(ttStatus::TT_ERROR_COPY_ENDS);
+                                }
+                                self.push(Op::Load {
+                                    buffer: src,
+                                    offset: src_offset,
+                                    shape,
+                                    into: Some(dst),
+                                });
+                            } else {
+                                if !matches!(self.ops[usize::from(dst)], Op::Cb { .. }) {
+                                    eprintln!(
+                                        "libskamandros: copy {line:?} of accumulator {src} writes {dst}, not a buffer"
+                                    );
+                                    return Err(ttStatus::TT_ERROR_COPY_ENDS);
+                                }
+                                self.push(Op::Store {
+                                    src,
+                                    buffer: dst,
+                                    offset: dst_offset,
+                                    shape,
+                                });
+                            }
+                            continue;
+                        }
                         self.push(Op::Copy {
                             dst,
                             src,

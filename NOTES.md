@@ -7424,3 +7424,34 @@ Q4 `gates_gemm` 160x320: value 0 over, 1669 -> 1606 us. lib 232/232; sim e2e
 139/139. The remaining per-face stream is `Setadczw` + `Unpacr`; the fidelity
 is still HiFi4 (64 MVMULs a 32x32x32 tile against tt-metal's 16 at LoFi), which
 is a numerics decision, not a missing instruction.
+
+## a page copies back into the accumulator (`copy`, sim green + card probe)
+
+tt-metal's `bmm_large_block_zm.cpp:60-120` spills a `Dst` sub-block's partial
+sums to an L1 page between k blocks and reloads them before the next block's
+matmuls. The IR already had both directions as `load ... %acc = %page` (seed)
+and `store %page = %acc`; the owner ruled that the program spells them with
+`copy`, an accumulator being a buffer to the program. The parser now turns
+`copy M,N %acc = %page` into the seed load and `copy M,N %page = %acc` into the
+store, so the mover routing, the `lock_dst` section and the cb operations are
+the ones those two ops already have. `[page]` is optional on an accumulator
+side (default 0), so `copy 32,32 %acc = %buffer1` parses.
+
+Datum: `tests/e2e.rs::a_page_copies_back_into_the_accumulator` (never ignored),
+four k trips of a real 32x32x32 matmul, each trip spills, clears the
+accumulator with `store %acc = %zero`, then reloads: every lane is
+`4*32*(i+1)*(j+1)` exactly on the simulator; without the reload it would be one
+trip, and a wrong spill would not match. Card probe (grid 1x1, 32 trips, same
+spill/clear/reload each trip): lane 0 is 1024.0 = 32*32, one launch.
+`cargo test --lib` 232/232; sim e2e 140/140.
+
+Not run on the card in this session: `e2e::a_tt_metal_kernel_matmuls_one_band`
+(known-latent band value, NOTES §78) was run on the card to check the spill
+program and the process hit the 70 s timeout with no output, so no further card
+access was taken. Its simulator value (4032 vs 1152) is identical with the
+`load`/`store` spelling and with `copy`, so the red is not the spelling.
+
+Also: the `skamandros` git object store has empty loose objects
+(`.git/objects/19/02ee…`, `0b/9cc5…`, `44/fe99…`, `e1/55f0…`); `git fsck` fails
+on them and any history walk through them aborts. HEAD, status, add and commit
+work. Not repaired here.

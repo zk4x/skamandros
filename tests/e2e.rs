@@ -9192,6 +9192,77 @@ copy 32,32 %pc [0] = %bc [0]
     );
 }
 
+/// `copy` reads an accumulator's spill page back into `Dst`.
+///
+/// tt-metal keeps an output block larger than the `Dst` sub-block by spilling
+/// the sub-block's partial sums to an L1 page and reloading them before the
+/// next k block's matmuls (`bmm_large_block_zm.cpp:60-120`: `pack_tile(i,
+/// c_24)`, then `copy_tile(c_24, i, i)`). The IR spells both with `copy`, the
+/// accumulator being a buffer to the program: `copy 32x32 %page = %acc` and
+/// `copy 32x32 %acc = %page`. This program spills every k trip, clears the
+/// accumulator, and reloads it, so a reload that did nothing gives one trip's
+/// product instead of four, and a spill that packed the wrong rows gives the
+/// wrong one.
+#[test]
+fn a_page_copies_back_into_the_accumulator() {
+    const TRIPS: usize = 4;
+    const PROGRAM: &str = "\
+grid 1,1
+%pa = param bf16 1024
+%pw = param bf16 1024
+%pc = param f32 1024
+%ba = buffer bf16 32,32
+%bb = buffer bf16 32,32
+%sp = buffer f32 32,32
+%bo = buffer f32 32,32
+%acc = acc f32 32,32
+%zero = const f32 0
+%c4 = const i32 4
+copy 32,32 %ba [0] = %pa [0]
+copy 32,32 %bb [0] = %pw [0]
+store 32,32 %acc = %zero
+%k = loop %c4
+load 32,32 %a = %ba [0]
+load 32,32 %b = %bb [0]
+matmul %acc %a %b
+copy 32,32 %sp [0] = %acc
+store 32,32 %acc = %zero
+copy 32,32 %acc = %sp [0]
+endloop
+%o = add %acc %zero
+store 32,32 %bo [0] = %o
+copy 32,32 %pc [0] = %bo [0]
+";
+    // A's row `i` is `i + 1` and B's column `j` is `j + 1`, both exact in
+    // bf16, so a lane is `TRIPS * 32 * (i + 1) * (j + 1)` exactly. Both pages
+    // are the Matrix Unit's face layout, and the answer is read back in it.
+    let mut a_values = vec![0f32; 1024];
+    let mut b_values = vec![0f32; 1024];
+    for i in 0..32 {
+        for k in 0..32 {
+            a_values[i * 32 + k] = (i + 1) as f32;
+            b_values[k * 32 + i] = (i + 1) as f32;
+        }
+    }
+    let a = pack_bf16(&tilize_tile(&a_values));
+    let b = pack_bf16(&tilize_tile(&b_values));
+    let out = run_kernel_launches(PROGRAM, &[], &[&a, &b], &[2048, 2048], 32 * 32 * 4, 1).0;
+    let got: Vec<f32> = out
+        .chunks_exact(4)
+        .map(|c| f32::from_le_bytes(c.try_into().unwrap()))
+        .collect();
+    for i in 0..32 {
+        for j in 0..32 {
+            let want = (TRIPS * 32 * (i + 1) * (j + 1)) as f32;
+            assert_eq!(
+                got[tile_index(i, j)],
+                want,
+                "lane ({i}, {j}) after {TRIPS} spills and reloads"
+            );
+        }
+    }
+}
+
 /// tt-metal's large-block kernel, the program as text: `programs/tt_metal_bmm.ir`.
 ///
 /// One core owns a 4x4 band of output tiles walked in 2x2 subblocks with
