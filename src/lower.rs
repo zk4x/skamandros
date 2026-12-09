@@ -9012,20 +9012,31 @@ fn copy_to(
         Some(_) => Some(page_offset),
         None => None,
     };
-    let cb_page = match page_index {
-        Some(index) => match k.const_i32(index) {
-            Some(n) if n > 0 => {
-                let n = u32::try_from(n)
-                    .ok()
-                    .ok_or(ttStatus::TT_ERROR_PARAM_OFFSET_OVERFLOW)?;
-                Some(
-                    n.checked_mul(page_bytes)
-                        .ok_or(ttStatus::TT_ERROR_PARAM_OFFSET_OVERFLOW)?,
-                )
-            }
-            _ => None,
-        },
-        None => None,
+    // A **row** unit's offset is the row *inside* the cb (possibly in a later
+    // page), and [`row_within`]'s own byte computation already derives the page
+    // from it (`n / rows_per_page`). Treating the same offset as a page here
+    // made every row past 31 a page offset, so a row unit on a multi-page cb
+    // was refused as "two faces inside one page offset". The two readers of
+    // `page_offset` must agree on its unit: rows for a row unit, pages for a
+    // tile or block.
+    let cb_page = if matches!(unit, RegShape::Row | RegShape::RowRun { .. }) {
+        None
+    } else {
+        match page_index {
+            Some(index) => match k.const_i32(index) {
+                Some(n) if n > 0 => {
+                    let n = u32::try_from(n)
+                        .ok()
+                        .ok_or(ttStatus::TT_ERROR_PARAM_OFFSET_OVERFLOW)?;
+                    Some(
+                        n.checked_mul(page_bytes)
+                            .ok_or(ttStatus::TT_ERROR_PARAM_OFFSET_OVERFLOW)?,
+                    )
+                }
+                _ => None,
+            },
+            None => None,
+        }
     };
     if lanes == 1 {
         scalar_with(
@@ -9041,16 +9052,6 @@ fn copy_to(
             &m.cbs,
         )?;
         if matches!(unit, RegShape::Row | RegShape::RowRun { .. }) {
-            if cb_page.is_some() {
-                // A row unit is gathered from two faces of the page, and its
-                // cb side is already an offset inside one; a page index on
-                // top of that has no caller yet.
-                eprintln!(
-                    "libskamandros: {}: copy of {src} -> {dst}: row unit at page offset {cb_page:?} would gather two faces inside one page offset",
-                    ttStatus::TT_TODO_MULTI_LANE
-                );
-                return Err(ttStatus::TT_TODO_MULTI_LANE);
-            }
             let run = match unit {
                 RegShape::RowRun { m } => m,
                 _ => 1,
