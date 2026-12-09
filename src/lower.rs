@@ -859,6 +859,11 @@ fn lower_with(k: &Kernel, data_base: u32, target: Target) -> Result<MachineKerne
     // The induction value of every loop being lowered, innermost last: a bound
     // may name an outer loop's index, whose value is its counter register.
     let mut loops: Vec<crate::ir::OpId> = Vec::new();
+    // Where each compute loop's `Unpack` head starts in the machine stream,
+    // by depth. A consumer below the expand's nest inserts the arrival wait
+    // here rather than in its own body: the arrival's rate is the expand's
+    // nest, and the consumer can run once per deeper trip.
+    let mut compute_loop_at: Vec<usize> = Vec::new();
     // An expand arrival the unpacker has not consumed yet, per page: the
     // expand op lowered it, the next load of the same cb consumes it (the
     // unpacker's wait, then its done count). The arrival carries the
@@ -1186,6 +1191,7 @@ fn lower_with(k: &Kernel, data_base: u32, target: Target) -> Result<MachineKerne
                 let (_, limit) = *COMPUTE_PAIRS
                     .get(depth)
                     .ok_or(ttStatus::TT_TODO_LOOP_DEPTH)?;
+                compute_loop_at.push(m.ops.len());
                 match bound_const(k, bound) {
                     Some(count) => {
                         m.push(Core::Unpack, MirOp::Loop { count });
@@ -1238,6 +1244,7 @@ fn lower_with(k: &Kernel, data_base: u32, target: Target) -> Result<MachineKerne
             }
             Op::EndLoop => {
                 loops.pop();
+                compute_loop_at.pop();
                 if let Some(core) = mover {
                     m.push(core, MirOp::EndLoop);
                     continue;
@@ -1725,34 +1732,10 @@ fn lower_with(k: &Kernel, data_base: u32, target: Target) -> Result<MachineKerne
                         );
                         return Err(ttStatus::TT_INTERNAL_BUG);
                     }
-                    let mut scratch = Pool::new(&PAGE_POOL);
-                    if let Some((_, site, _)) = arrival {
-                        let mut words = Vec::new();
-                        let sbase = site_base(&mut words, &mut scratch, site)?;
-                        // The unpacker's wait for the wake-up word B writes
-                        // once this trip's arrival is certain. Unconditional:
-                        // the unpack role has no branch, so B writes the word
-                        // on every path (leader, receiver, and outside), and
-                        // this wait pairs with exactly one write per trip.
-                        let got = scratch.take()?;
-                        site_addr(&mut words, &mut scratch, got, sbase, SITE_GOT)?;
-                        let word = scratch.take()?;
-                        words.push(MirOp::L1PollNonZero {
-                            base: got,
-                            reg: word,
-                        });
-                        words.push(MirOp::Sw {
-                            value: reg::ZERO,
-                            base: got,
-                            at: 0,
-                        });
-                        scratch.give(word);
-                        scratch.give(got);
-                        scratch.give(sbase);
-                        for op in words {
-                            m.push(Core::Unpack, op);
-                        }
+                    if let Some((_, site, nest)) = arrival.as_ref() {
+                        arrival_wait(&mut m, *site, nest.len(), &mut compute_loop_at)?;
                     }
+                    let mut scratch = Pool::new(&PAGE_POOL);
                     // The page this load names inside the cb's block: a reuse
                     // block keeps several pages live at once, so the unpacker
                     // cannot simply take the read pointer's page. It is
@@ -3147,27 +3130,10 @@ fn lower_with(k: &Kernel, data_base: u32, target: Target) -> Result<MachineKerne
                 for cb in [cb_a, cb_b] {
                     if let Some(pos) = expand_arrival.iter().position(|(c, _, _)| *c == cb) {
                         let (_, site, nest) = expand_arrival.remove(pos);
-                        let mut words = Vec::new();
-                        let mut scratch = Pool::new(&SCRATCH);
-                        let sbase = site_base(&mut words, &mut scratch, site)?;
-                        let got = scratch.take()?;
-                        site_addr(&mut words, &mut scratch, got, sbase, SITE_GOT)?;
-                        let word = scratch.take()?;
-                        words.push(MirOp::L1PollNonZero {
-                            base: got,
-                            reg: word,
-                        });
-                        words.push(MirOp::Sw {
-                            value: reg::ZERO,
-                            base: got,
-                            at: 0,
-                        });
-                        scratch.give(word);
-                        scratch.give(got);
-                        scratch.give(sbase);
-                        for op in words {
-                            m.push(Core::Unpack, op);
-                        }
+                        // The wait runs at the arrival's own rate; what is
+                        // still owed here is the DONE count, paid at the Pop
+                        // after the last read.
+                        arrival_wait(&mut m, site, nest.len(), &mut compute_loop_at)?;
                         expand_done_owed.push((cb, site, nest));
                     }
                 }
@@ -4636,7 +4602,12 @@ fn fpu_page(
             ttStatus::TT_ERROR_BUFFER_NOT_PLACED
         })?);
         let (buffer, page, access) = match *k.at(id) {
-            Op::Load { buffer, offset, shape, .. } => (buffer, offset, shape),
+            Op::Load {
+                buffer,
+                offset,
+                shape,
+                ..
+            } => (buffer, offset, shape),
             _ => {
                 return Err(crate::status::internal_bug(
                     "lower: a page offset was asked of a value that is not a load",
@@ -4971,15 +4942,22 @@ fn page_offset(
     // arithmetic on the copy side). Reading the index as a whole page scaled
     // every row past 7 out of the block (`load 1,32 %cb[32]` named page 32).
     let unit = crate::ir::access_shape(access)?;
-    let narrow = matches!(unit, crate::ir::RegShape::Row | crate::ir::RegShape::RowRun { .. });
+    let narrow = matches!(
+        unit,
+        crate::ir::RegShape::Row | crate::ir::RegShape::RowRun { .. }
+    );
     let rows_per_page: u32 = if page_unit == crate::ir::RegShape::Tile {
         32
     } else {
         1
     };
     let el = u32::from(dtype.bytes());
-    let face = 256u32.checked_mul(el).ok_or(ttStatus::TT_ERROR_PARAM_OFFSET_OVERFLOW)?;
-    let row_bytes = 16u32.checked_mul(el).ok_or(ttStatus::TT_ERROR_PARAM_OFFSET_OVERFLOW)?;
+    let face = 256u32
+        .checked_mul(el)
+        .ok_or(ttStatus::TT_ERROR_PARAM_OFFSET_OVERFLOW)?;
+    let row_bytes = 16u32
+        .checked_mul(el)
+        .ok_or(ttStatus::TT_ERROR_PARAM_OFFSET_OVERFLOW)?;
     let row_byte = |n: u32| -> Result<u32, ttStatus> {
         if rows_per_page == 1 {
             return n
@@ -9892,6 +9870,61 @@ fn site_base(ops: &mut Vec<MirOp>, pool: &mut Pool, site: usize) -> Result<u8, t
     });
     pool.give(off);
     Ok(base)
+}
+
+/// The unpacker's wait for one expand trip's wake-up word.
+///
+/// The wait belongs at the arrival's own rate, the `expand`'s loop nest, not
+/// at the consumer's: one `matmul` statement inside tt-metal's subblock nest
+/// is four reads of one arrival, and the producer posts GOT once per expand
+/// trip. When the consumer sits below the expand's nest, the wait is placed
+/// at the head of the first loop the consumer adds (`loop_at[nest]`), so it
+/// runs once per expand trip; at the same nest it is emitted in place.
+fn arrival_wait(
+    m: &mut MachineKernel,
+    site: usize,
+    nest: usize,
+    loop_at: &mut [usize],
+) -> Result<(), ttStatus> {
+    let mut ops: Vec<MirOp> = Vec::new();
+    let mut scratch = Pool::new(&PAGE_POOL);
+    // B writes the word on every path (leader, receiver, outside), so the
+    // unpack role's wait is unconditional and pairs with exactly one write
+    // per trip.
+    let sbase = site_base(&mut ops, &mut scratch, site)?;
+    let got = scratch.take()?;
+    site_addr(&mut ops, &mut scratch, got, sbase, SITE_GOT)?;
+    let word = scratch.take()?;
+    ops.push(MirOp::L1PollNonZero {
+        base: got,
+        reg: word,
+    });
+    ops.push(MirOp::Sw {
+        value: reg::ZERO,
+        base: got,
+        at: 0,
+    });
+    scratch.give(word);
+    scratch.give(got);
+    scratch.give(sbase);
+    if nest < loop_at.len() {
+        // The first loop below the expand's nest: insert before its head so
+        // every trip of the expand waits once, then every subblock reads.
+        let at = loop_at[nest];
+        let added = ops.len();
+        m.ops
+            .splice(at..at, ops.into_iter().map(|op| (Core::Unpack, op)));
+        for slot in loop_at.iter_mut() {
+            if *slot >= at {
+                *slot += added;
+            }
+        }
+    } else {
+        for op in ops {
+            m.push(Core::Unpack, op);
+        }
+    }
+    Ok(())
 }
 
 /// `*addr += 1`, where `addr` is a site-block word address in a register: the
