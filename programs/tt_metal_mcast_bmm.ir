@@ -85,6 +85,10 @@
 %sbw = const i32 4
 %nisub = const i32 4
 %njsub = const i32 2
+# One subblock's page slot in `%interm`/`%bc`: `out_subblock_num_tiles` pages.
+# `load`/`store` name that page from the buffer's base; the fifo paces the
+# hand-off but does not move the base, so every subblock needs its own slot.
+%sbt = mul %sbh %sbw
 %nobh = const i32 8
 %nobw = const i32 8
 %pm = const i32 64
@@ -141,11 +145,14 @@ expand %bb [%bpages] [.., ..] from [.., 0]
 %sjs = loop %njsub
 %sjc = mul %sjs %sbw
 %sbs = mul %sjc %kb
+%sif0 = mul %sis %njsub
+%sub0 = add %sif0 %sjs
+%sp0 = mul %sub0 %sbt
 store 64,128 %acc = %zero
 load 64,256 %sa = %ba [%sas]
 load 256,128 %sb = %bb [%sbs]
 matmul %acc %sa %sb
-store 64,128 %interm [%izero] = %acc
+store 64,128 %interm [%sp0] = %acc
 endloop
 endloop
 %kk = loop %kloop
@@ -187,11 +194,14 @@ expand %bb [%bpages] [.., ..] from [.., 0]
 %sjm = loop %njsub
 %sjcm = mul %sjm %sbw
 %sbsm = mul %sjcm %kb
-load 64,128 %acc = %interm [%izero]
+%simf = mul %sim %njsub
+%subm = add %simf %sjm
+%spm = mul %subm %sbt
+load 64,128 %acc = %interm [%spm]
 load 64,256 %am = %ba [%sasm]
 load 256,128 %bm = %bb [%sbsm]
 matmul %acc %am %bm
-store 64,128 %interm [%izero] = %acc
+store 64,128 %interm [%spm] = %acc
 endloop
 endloop
 endloop
@@ -230,11 +240,14 @@ expand %bb [%bpages] [.., ..] from [.., 0]
 %sjl = loop %njsub
 %sjlc = mul %sjl %sbw
 %sjlb = mul %sjlc %kb
-load 64,128 %acc = %interm [%izero]
+%silf = mul %sil %njsub
+%subl = add %silf %sjl
+%spl = mul %subl %sbt
+load 64,128 %acc = %interm [%spl]
 load 64,256 %al = %ba [%sil_a]
 load 256,128 %bl = %bb [%sjlb]
 matmul %acc %al %bl
-store 64,128 %bc [%izero] = %acc
+store 64,128 %bc [%spl] = %acc
 endloop
 endloop
 # tt-metal's writer walks the subblock's `out_subblock_h x out_subblock_w`
@@ -251,7 +264,11 @@ endloop
 %wrr = add %wsr %wr
 %wrpi = mul %wrr %ncols
 %wc = loop %sbw unroll
-%bci = add %wrp %wc
+%wsif = mul %wsi %njsub
+%wsub = add %wsif %wsj
+%wbase = mul %wsub %sbt
+%wcell = add %wrp %wc
+%bci = add %wbase %wcell
 %wcc = add %wsc %wc
 %widx = add %wrpi %wcc
 copy 32,32 %pc [%widx] = %bc [%bci]
