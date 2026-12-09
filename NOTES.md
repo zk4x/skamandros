@@ -7485,3 +7485,37 @@ timeout, NOTES §78; the simulator skips it: the late-conversion pack is a
 named libttsim gap). The unicast `matmul_multicore_reuse` example at this shape
 would use 12 cores (per_core 20x4, subblock 4x2) and read A 12 times itself,
 so it is not the benchmark's program either.
+
+## multicast: the expand DONE's nest is a scope, not ids (sim reaches the unpack)
+
+The multicast band (`e2e::a_tt_metal_mcast_kernel_matmuls_a_band`,
+`programs/tt_metal_mcast_bmm.ir`) refused to compile:
+`TT_INTERNAL_BUG: an expand arrival on Cb(0) was waited for but its done count
+never ran`. The arrival records the *expand's* loop nest (the reader segment's
+loop ids) and the DONE is paid at the consumer's `Pop` (the compute segment's
+cloned loop ids). `add_movers` rebuilds every loop per segment, so the two ids
+can never be equal, and the exact-id test only passed for a top-level expand
+(the qwen prefill body). `lower::same_nest` now compares the nests by depth and
+each loop's folded bound, the way `sync_cbs::same_scope` already pairs the
+segments' clones. The body compiles and the simulator executes it.
+
+The recorded pack skip (`bf16_late_pack_skip`) was stale: this body's
+accumulator is bf16, so the module is 16-bit (`mode = 16-bit`), the pack's
+`In_data_format` is its output format, and the simulator accepts it. The skip is
+removed; the band now runs and fails later.
+
+Next failure, simulator only (no card access was taken for this body):
+`UndefinedBehavior: tensix_unpacr: out of bounds sram_addr=0x7ef240`. The
+address is `(Base_address + Offset + 1) << 4` (`ttsim/src/tensix.cpp:2876`), so
+a 5.2e5-unit base or offset; the cbs are 16 tile pages (32 KiB each), so the
+fault is a computed page index or base feeding the unpacker, not the cb layout.
+Diagnosis is host-side from the printed machine kernel (the artifact-first rule
+for this program).
+
+Also measured, reverted: naming the pack's output format as `In_data_format`
+when the `Dst` is 32-bit (the ISA's `IntermediateFormat == LateFromFormat`
+reading) makes the model's bf16 packs wrong on the card -- `gates_gemm` Q4
+decode went from value 0 over to 9932 over (worst 1.22e1 of peak 8.996).
+The `Dst`-width form is the card's behaviour and is restored; the simulator's
+`intermediate_format=0 mismatches late_from_format=5` is therefore a 32-bit-pack
+divergence to record, not a compiler bug to "fix" that way.

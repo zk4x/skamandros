@@ -1328,9 +1328,16 @@ fn lower_with(k: &Kernel, data_base: u32, target: Target) -> Result<MachineKerne
                 // other nest would count the wrong number of DONEs for these
                 // arrivals.
                 if matches!(op, MirOp::CbPop { .. })
-                    && let Some(pos) = expand_done_owed
-                        .iter()
-                        .position(|(c, _, nest)| *c == cb && *nest == loops)
+                    && let Some(pos) = {
+                        let mut found = None;
+                        for (i, (c, _, nest)) in expand_done_owed.iter().enumerate() {
+                            if *c == cb && same_nest(k, nest, &loops)? {
+                                found = Some(i);
+                                break;
+                            }
+                        }
+                        found
+                    }
                 {
                     let (_, site, _) = expand_done_owed.remove(pos);
                     let mut words = Vec::new();
@@ -12012,6 +12019,37 @@ fn drain_niu(m: &mut MachineKernel, core: Core) {
         }
     };
     m.push(core, op);
+}
+
+/// Do two loop nests name the same scope? The mover rebuilds every loop per
+/// segment, so an expansion's arrival in the reader and its `DONE` count at
+/// the compute's `Pop` never share ids. The nests are the same when they are
+/// as deep and every pair of loops folds to the same bound -- a run-time bound
+/// is the same scope on both sides, exactly as [`crate::sync_cbs`]'s
+/// `same_scope` reads the clones.
+fn same_nest(k: &Kernel, a: &[OpId], b: &[OpId]) -> Result<bool, ttStatus> {
+    if a.len() != b.len() {
+        return Ok(false);
+    }
+    for (x, y) in a.iter().zip(b) {
+        if x == y {
+            continue;
+        }
+        let (Op::Loop { bound: ba, .. }, Op::Loop { bound: bb, .. }) = (k.at(*x), k.at(*y)) else {
+            return Err(crate::status::internal_bug(
+                "lower: a recorded expand nest is not a loop",
+            ));
+        };
+        let same = match (k.const_i32(*ba), k.const_i32(*bb)) {
+            (Some(p), Some(q)) => p == q,
+            (None, None) => true,
+            _ => false,
+        };
+        if !same {
+            return Ok(false);
+        }
+    }
+    Ok(true)
 }
 
 /// [`drain_niu`] as a machine op, for the sites that emit into an `ops` list

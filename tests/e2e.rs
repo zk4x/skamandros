@@ -9452,9 +9452,10 @@ fn mcast_bmm_tiled(
 #[test]
 #[ignore]
 fn a_tt_metal_mcast_kernel_matmuls_a_band() {
-    if bf16_late_pack_skip("the tt-metal mcast matmul band") {
-        return;
-    }
+    // The recorded pack skip was stale: this body's accumulator is bf16, so
+    // the module packs from a 16-bit `Dst` and the pack's `In_data_format` is
+    // its output format -- the configuration the simulator accepts. The body
+    // runs, and the failing seam is past the pack (an unpack address).
     const NX: u64 = 12;
     const NY: u64 = 10;
     const OBH: u32 = 4;
