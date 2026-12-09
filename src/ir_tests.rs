@@ -2457,8 +2457,8 @@ fn a_collective_names_its_cores() {
 %gx = const i32 8
 %gy = const i32 8
 %zero = const i32 0
-expand %a [%one] [%five..%seven, ..] from [%six, ..]
-roll %a [.., %two..%six] by [%one, %neg]
+expand %a [%zero] [%one] <%five..%seven, ..> from <%six, ..>
+roll %a <.., %two..%six> by [%one, %neg]
 grid %gx,%gy
 ";
     let k = Kernel::parse(PROGRAM).expect("the collective parses");
@@ -2500,36 +2500,36 @@ fn a_collective_that_moves_nothing_is_refused() {
     // `..` on every axis is the receiver's own page: the pick is not narrower
     // than the span, so no axis fans out.
     assert_eq!(
-        refused(&program("expand %a [1] [5..7, ..] from [.., ..]")),
+        refused(&program("expand %a [0] [1] <5..7, ..> from <.., ..>")),
         S::TT_ERROR_EXPAND_PICK,
         "a pick that is `..` everywhere is not a leader set"
     );
     // A range in the pick has no meaning: a pick axis is one cell or `..`.
     assert_eq!(
-        refused(&program("expand %a [1] [5..7, ..] from [5..7, ..]")),
+        refused(&program("expand %a [0] [1] <5..7, ..> from <5..7, ..>")),
         S::TT_ERROR_EXPAND_PICK,
         "a pick is a cell or the receiver's own, never a run"
     );
     // A pinned axis names one cell, so both sides must name the same one.
     assert_eq!(
-        refused(&program("expand %a [1] [5..7, 6] from [6, 8]")),
+        refused(&program("expand %a [0] [1] <5..7, 6> from <6, 8>")),
         S::TT_ERROR_EXPAND_PICK,
         "the pick must lie in the span"
     );
     // A shift of zero is not a movement.
     assert_eq!(
-        refused(&program("roll %a [.., ..] by [0, 0]")),
+        refused(&program("roll %a <.., ..> by [0, 0]")),
         S::TT_ERROR_ROLL_SHIFT,
         "a roll of nothing is refused"
     );
     // Both collectives move a buffer: a parameter has no cores to fan out from.
     assert_eq!(
-        refused(&program("expand %p [1] [.., ..] from [0, 0]")),
+        refused(&program("expand %p [0] [1] <.., ..> from <0, 0>")),
         S::TT_ERROR_NOT_A_BUFFER,
         "a parameter is not an L1 buffer"
     );
     assert_eq!(
-        refused(&program("roll %p [.., ..] by [1, 0]")),
+        refused(&program("roll %p <.., ..> by [1, 0]")),
         S::TT_ERROR_NOT_A_BUFFER,
         "a parameter is not an L1 buffer"
     );
@@ -2593,20 +2593,20 @@ fn a_copy_span_round_trips() {
 %b0 = buffer f32 32,32
 %x = grid.x
 %y = grid.y
-copy 32,32 %b0 [0] cores [0, ..] = %in [%x]
-copy 32,32 %b0 [0] cores [1..3, %y] = %in [%x]
+copy 32,32 %b0 [0] cores <0, ..> = %in [%x]
+copy 32,32 %b0 [0] cores <1..3, %y> = %in [%x]
 copy 32,32 %b0 [0] = %in [%x]
 grid 4,2
 ";
     let k = Kernel::parse(PROGRAM).expect("a spanned copy parses");
     let text = k.to_string();
     assert!(
-        text.contains("cores [0, ..]") && text.contains("cores [1..3, %"),
+        text.contains("cores <0, ..>") && text.contains("cores <1..3, %"),
         "a narrowed span round-trips: {text}"
     );
     // The whole-grid span is every core, so it is left implicit: exactly two
     // of the three copies print a `cores` clause.
-    assert_eq!(text.matches(" cores [").count(), 2, "{text}");
+    assert_eq!(text.matches(" cores <").count(), 2, "{text}");
     k.verify().expect("a spanned copy verifies");
 }
 

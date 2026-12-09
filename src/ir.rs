@@ -553,11 +553,12 @@ pub enum Op {
         /// reads on every core.
         span: Span,
     },
-    /// `expand %a [span] from [pick]`: every core in `span` ends with the page
-    /// the `pick` cores hold, the pick cores being the group's leaders.
+    /// `expand %a [8] [4] <.., ..> from <0, ..>`: every core in the span ends
+    /// with pages 8..12, the ones the `from` cores hold, the pick cores being
+    /// the group's leaders.
     ///
-    /// The rule is `torch.expand`'s: per axis `pick` is either one coordinate
-    /// (`[5, 6]`) or `..`, meaning "the coordinate this receiver already has".
+    /// The rule is `torch.expand`'s: per axis the pick is either one coordinate
+    /// (`5, 6`) or `..`, meaning "the coordinate this receiver already has".
     /// So `pick` is `..` on every axis where it is *not* narrower than `span`,
     /// and a coordinate where it is. The group is partitioned among the pick
     /// cells along the axes where `pick` is narrower, and each pick cell
@@ -570,38 +571,38 @@ pub enum Op {
     /// of its group), and it must be narrower than `span` on at least one axis
     /// (else the op is an identity).
     ///
-    /// `pages` is how many pages of the buffer's reservation are sent, from
-    /// its write pointer up: `expand %ba [4] [.., ..] from [0, ..]` fans out the
-    /// four pages the block reserved, the way tt-metal's reader multicasts a
-    /// whole block in one `send` (`in0_block_size_bytes`,
-    /// `reader_bmm_tile_layout_in0_sender_padding_metal2.cpp:407`). Every core's
-    /// cb advances in step, so the block starts at the same address on the
-    /// sender and on all its receivers.
+    /// `offset` is the first page sent and `pages` how many: `expand %ba [8]
+    /// [4] <.., ..> from <0, ..>` fans out pages 8..12. The index is a page of
+    /// the buffer, the same unit `load`/`store`/`copy` name, so a block that
+    /// reserves its pages in one go is written and sent at `offset` and lands at
+    /// the same page on every receiver — the address is tt-metal's
+    /// `cb.get_write_ptr()`, which is why a ring deeper than one block needs the
+    /// index named rather than assumed zero (`reader_bmm_tile_layout_in0_sender_padding_metal2.cpp:311,407`).
     ///
     /// Both sides are the same buffer, so no destination is named; a fan-out
     /// that has to land in a different buffer aliases it first.
     Expand {
         src: OpId,
+        offset: OpId,
         pages: OpId,
         span: Span,
         from: Span,
     },
     /// `expand_pull`: the receiver-pull analog of `expand`. Same shape —
-    /// the same buffer, page count, span and leader pick — but the page
-    /// moves by the receivers reading it out of the leaders' L1 instead of
+    /// the same buffer, page index, page count, span and leader pick — but the
+    /// page moves by the receivers reading it out of the leaders' L1 instead of
     /// the leaders multicasting it into the receivers'. The leaders still
     /// multicast the 4-byte arrival flag, and the credit protocol is
     /// unchanged: only the page-sized multicast becomes receiver-side
-    /// unicast reads. Spelling only in this slice: the lowering refuses it
-    /// loudly until the pull emitter lands, so no existing body changes
-    /// text.
+    /// unicast reads.
     ExpandPull {
         src: OpId,
+        offset: OpId,
         pages: OpId,
         span: Span,
         from: Span,
     },
-    /// `roll %a [span] by [dx, dy]`: the page each core in `span` holds moves
+    /// `roll %a <span> by [dx, dy]`: the page each core in `span` holds moves
     /// to `core + (dx, dy)`. One unicast per cell.
     ///
     /// `Whole` on an axis is a cb — the page leaving the far end arrives at
@@ -806,12 +807,14 @@ impl Op {
             // are walked in field order after the buffer.
             Op::Expand {
                 src,
+                offset,
                 pages,
                 span,
                 from,
             }
             | Op::ExpandPull {
                 src,
+                offset,
                 pages,
                 span,
                 from,
@@ -820,6 +823,7 @@ impl Op {
                 let f = span_operands(from);
                 [
                     Some(src),
+                    Some(offset),
                     Some(pages),
                     s[0],
                     s[1],
@@ -2352,19 +2356,21 @@ impl Kernel {
                 }
                 Op::Expand {
                     src,
+                    offset,
                     pages,
                     span,
                     from,
                 }
                 | Op::ExpandPull {
                     src,
+                    offset,
                     pages,
                     span,
                     from,
                 } => {
-                    // The count is a plain scalar, like a `copy`'s cb side: a
-                    // count of pages, not a buffer.
-                    let _ = pages;
+                    // The index and the count are plain scalars, like a
+                    // `copy`'s cb side: pages of the buffer, not buffers.
+                    let _ = (offset, pages);
                     if !matches!(*self.at(src), Op::Cb { .. }) {
                         eprintln!("libskamandros: expand {id} source {src}, not a cb");
                         return Err(ttStatus::TT_ERROR_NOT_A_BUFFER);
@@ -2716,7 +2722,7 @@ impl Parser {
                         } else {
                             self.intern_i32(0)
                         };
-                        // `cores [span]` qualifies the local side of the copy:
+                        // `cores <span>` qualifies the local side of the copy:
                         // the cb page exists only on those cores, and only
                         // they issue the request. Without it, every core does.
                         let mut span = self.cores(&mut t)?;
@@ -2803,8 +2809,9 @@ impl Parser {
                     "expand" => {
                         t.word();
                         let src = self.value(&mut t)?;
-                        // The count, as on a `copy`'s cb side: one bracket
-                        // of its own, before the span.
+                        // The page index, then the count: as on a `copy`'s cb
+                        // side, one bracket each, before the span.
+                        let offset = t.bracket(self)?;
                         let pages = t.bracket(self)?;
                         let span = t.span(self)?;
                         if t.word() != Some("from") {
@@ -2815,6 +2822,7 @@ impl Parser {
                         t.end()?;
                         self.push(Op::Expand {
                             src,
+                            offset,
                             pages,
                             span,
                             from,
@@ -2826,6 +2834,7 @@ impl Parser {
                         let src = self.value(&mut t)?;
                         // Same brackets as `expand`: a pull is the same
                         // fan-out with the page moved by the receivers.
+                        let offset = t.bracket(self)?;
                         let pages = t.bracket(self)?;
                         let span = t.span(self)?;
                         if t.word() != Some("from") {
@@ -2836,6 +2845,7 @@ impl Parser {
                         t.end()?;
                         self.push(Op::ExpandPull {
                             src,
+                            offset,
                             pages,
                             span,
                             from,
@@ -3170,7 +3180,7 @@ impl Parser {
         self.term(t)
     }
 
-    /// An optional `cores [span]` on a copy's local side.
+    /// An optional `cores <span>` on a copy's local side.
     fn cores(&mut self, t: &mut Tokens<'_>) -> Result<Option<Span>, ttStatus> {
         if t.peek_word() != Some("cores") {
             return Ok(None);
@@ -3407,7 +3417,7 @@ impl Printer<'_, '_> {
                 Extent::Range(a, b) => format!("{}..{}", p.name(a), p.name(b)),
             }
         }
-        format!("[{}, {}]", axis(self, span.x), axis(self, span.y))
+        format!("<{}, {}>", axis(self, span.x), axis(self, span.y))
     }
 
     fn op(&mut self, id: OpId, op: &Op) -> fmt::Result {
@@ -3522,26 +3532,30 @@ impl Printer<'_, '_> {
             ),
             Op::Expand {
                 src,
+                offset,
                 pages,
                 span,
                 from,
             } => writeln!(
                 self.f,
-                "expand {} [{}] {} from {}",
+                "expand {} [{}] [{}] {} from {}",
                 self.name(src),
+                self.name(offset),
                 self.name(pages),
                 self.span(span),
                 self.span(from)
             ),
             Op::ExpandPull {
                 src,
+                offset,
                 pages,
                 span,
                 from,
             } => writeln!(
                 self.f,
-                "expand_pull {} [{}] {} from {}",
+                "expand_pull {} [{}] [{}] {} from {}",
                 self.name(src),
+                self.name(offset),
                 self.name(pages),
                 self.span(span),
                 self.span(from)
@@ -3799,7 +3813,14 @@ impl<'a> Tokens<'a> {
         let rest = self.rest();
         let end = rest
             .find(|c: char| {
-                c.is_whitespace() || c == ',' || c == '[' || c == ']' || c == '=' || c == '.'
+                c.is_whitespace()
+                    || c == ','
+                    || c == '['
+                    || c == ']'
+                    || c == '<'
+                    || c == '>'
+                    || c == '='
+                    || c == '.'
             })
             .unwrap_or(rest.len());
         if end == 0 { None } else { Some(&rest[..end]) }
@@ -3940,13 +3961,13 @@ impl<'a> Tokens<'a> {
         Ok(Extent::At(first))
     }
 
-    /// `[x, y]`: the cores a collective names.
+    /// `<x, y>`: the cores a collective names.
     fn span(&mut self, p: &mut Parser) -> Result<Span, ttStatus> {
-        self.char('[')?;
+        self.char('<')?;
         let x = self.extent(p)?;
         self.comma()?;
         let y = self.extent(p)?;
-        self.char(']')?;
+        self.char('>')?;
         Ok(Span { x, y })
     }
 
@@ -4040,7 +4061,8 @@ mod expand_pull_tests {
 %one = const i32 1
 %gx = const i32 8
 %gy = const i32 8
-expand_pull %a [%one] [%five..%seven, ..] from [%six, ..]
+%zero = const i32 0
+expand_pull %a [%zero] [%one] <%five..%seven, ..> from <%six, ..>
 grid %gx,%gy
 ";
 
@@ -4063,7 +4085,7 @@ grid %gx,%gy
     fn expand_pull_refuses_a_pick_that_fans_nothing() {
         let program = |body: &str| format!("%a = buffer bf16 32,32\n{body}\ngrid 8,8\n");
         assert_eq!(
-            Kernel::parse(&program("expand_pull %a [1] [5..7, ..] from [.., ..]")).err(),
+            Kernel::parse(&program("expand_pull %a [0] [1] <5..7, ..> from <.., ..>")).err(),
             Some(ttStatus::TT_ERROR_EXPAND_PICK),
             "a pick that is `..` everywhere fans nothing"
         );
@@ -4089,7 +4111,7 @@ grid %gx,%gy
 %row = mul %y %nx
 %t = add %row %x
 copy 32,32 %b [0] = %in [%t]
-expand_pull %b [1] [.., ..] from [0, ..]
+expand_pull %b [0] [1] <.., ..> from <0, ..>
 load 32,32 %x0 = %b [0]
 %neg = neg %x0
 store 32,32 %bo [0] = %neg

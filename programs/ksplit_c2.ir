@@ -158,11 +158,11 @@ grid 12,4
   %zerot0 = mul %acc0 %zero
   %tot0x0 = add %zerot0 %zerot0
   store 32,32 %l1_semaphore [0] = %acc0
-  expand %l1_semaphore [1] [%gx0..%gx1, %grow] from [%pick0, %grow]
+  expand %l1_semaphore [0] [1] <%gx0..%gx1, %grow> from <%pick0, %grow>
   load 32,32 %rc0x0 = %l1_semaphore [0]
   %tot0x1 = add %tot0x0 %rc0x0
   store 32,32 %l1_semaphore [0] = %acc0
-  expand %l1_semaphore [1] [%gx0..%gx1, %grow] from [%pick1, %grow]
+  expand %l1_semaphore [0] [1] <%gx0..%gx1, %grow> from <%pick1, %grow>
   load 32,32 %rc0x1 = %l1_semaphore [0]
   %tot0x2 = add %tot0x1 %rc0x1
   %o0 = add %tot0x2 %zero
@@ -171,11 +171,11 @@ grid 12,4
   %zerot1 = mul %acc1 %zero
   %tot1x0 = add %zerot1 %zerot1
   store 32,32 %l1_semaphore [0] = %acc1
-  expand %l1_semaphore [1] [%gx0..%gx1, %grow] from [%pick0, %grow]
+  expand %l1_semaphore [0] [1] <%gx0..%gx1, %grow> from <%pick0, %grow>
   load 32,32 %rc1x0 = %l1_semaphore [0]
   %tot1x1 = add %tot1x0 %rc1x0
   store 32,32 %l1_semaphore [0] = %acc1
-  expand %l1_semaphore [1] [%gx0..%gx1, %grow] from [%pick1, %grow]
+  expand %l1_semaphore [0] [1] <%gx0..%gx1, %grow> from <%pick1, %grow>
   load 32,32 %rc1x1 = %l1_semaphore [0]
   %tot1x2 = add %tot1x1 %rc1x1
   %o1 = add %tot1x2 %zero
@@ -184,11 +184,11 @@ grid 12,4
   %zerot2 = mul %acc2 %zero
   %tot2x0 = add %zerot2 %zerot2
   store 32,32 %l1_semaphore [0] = %acc2
-  expand %l1_semaphore [1] [%gx0..%gx1, %grow] from [%pick0, %grow]
+  expand %l1_semaphore [0] [1] <%gx0..%gx1, %grow> from <%pick0, %grow>
   load 32,32 %rc2x0 = %l1_semaphore [0]
   %tot2x1 = add %tot2x0 %rc2x0
   store 32,32 %l1_semaphore [0] = %acc2
-  expand %l1_semaphore [1] [%gx0..%gx1, %grow] from [%pick1, %grow]
+  expand %l1_semaphore [0] [1] <%gx0..%gx1, %grow> from <%pick1, %grow>
   load 32,32 %rc2x1 = %l1_semaphore [0]
   %tot2x2 = add %tot2x1 %rc2x1
   %o2 = add %tot2x2 %zero
@@ -197,11 +197,11 @@ grid 12,4
   %zerot3 = mul %acc3 %zero
   %tot3x0 = add %zerot3 %zerot3
   store 32,32 %l1_semaphore [0] = %acc3
-  expand %l1_semaphore [1] [%gx0..%gx1, %grow] from [%pick0, %grow]
+  expand %l1_semaphore [0] [1] <%gx0..%gx1, %grow> from <%pick0, %grow>
   load 32,32 %rc3x0 = %l1_semaphore [0]
   %tot3x1 = add %tot3x0 %rc3x0
   store 32,32 %l1_semaphore [0] = %acc3
-  expand %l1_semaphore [1] [%gx0..%gx1, %grow] from [%pick1, %grow]
+  expand %l1_semaphore [0] [1] <%gx0..%gx1, %grow> from <%pick1, %grow>
   load 32,32 %rc3x1 = %l1_semaphore [0]
   %tot3x2 = add %tot3x1 %rc3x1
   %o3 = add %tot3x2 %zero

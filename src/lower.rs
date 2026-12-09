@@ -1498,6 +1498,7 @@ fn lower_with(k: &Kernel, data_base: u32, target: Target) -> Result<MachineKerne
             // segment filled. Anywhere else the program has no page to move.
             Op::Expand {
                 src,
+                offset,
                 pages,
                 span,
                 from,
@@ -1521,6 +1522,7 @@ fn lower_with(k: &Kernel, data_base: u32, target: Target) -> Result<MachineKerne
                     &mut m,
                     site,
                     src,
+                    offset,
                     pages,
                     span,
                     from,
@@ -1532,6 +1534,7 @@ fn lower_with(k: &Kernel, data_base: u32, target: Target) -> Result<MachineKerne
             }
             Op::ExpandPull {
                 src,
+                offset,
                 pages,
                 span,
                 from,
@@ -1554,6 +1557,7 @@ fn lower_with(k: &Kernel, data_base: u32, target: Target) -> Result<MachineKerne
                     &mut m,
                     site,
                     src,
+                    offset,
                     pages,
                     span,
                     from,
@@ -9163,7 +9167,7 @@ fn copy_to(
     // every request below, including the lane loop's.
     let requests = RequestPlan::setup(&mut ops, block, bytes);
     let planned = Some(&requests);
-    // `cores [span]` says which cores issue the request. It is a runtime test over
+    // `cores <span>` says which cores issue the request. It is a runtime test over
     // this core's own coordinate, because the program is one text; a whole-grid
     // span emits no test at all, which is what every copy that does not name one
     // gets. See [`span_cond`].
@@ -10143,6 +10147,7 @@ fn expand_to(
     m: &mut MachineKernel,
     site: usize,
     src: OpId,
+    offset: OpId,
     pages: OpId,
     span: Span,
     from: Span,
@@ -10602,10 +10607,10 @@ fn expand_to(
         pool.give(rect);
     }
 
-    // The block: the cb's write pointer, which is the address every
-    // receiver's write pointer already holds — the program is uniform and the
-    // cbs advance in step. A block reserves its pages in one go, so they are
-    // contiguous from that pointer, and the program says how many by `pages`
+    // The block: the cb's page `offset`, `pages` of them, and every receiver's
+    // landing page is the same index — the program is uniform, so both sides
+    // name it the same way. A block reserves its pages in one go, so they are
+    // contiguous from that page, and the program says how many by `pages`
     // (tt-metal's `in0_block_size_bytes`, one `send` for the whole block).
     let count = k
         .const_i32(pages)
@@ -10625,7 +10630,9 @@ fn expand_to(
     // unchanged, so the leader still cannot overwrite a page a receiver
     // has not consumed.
     if !pull {
-        let page_addr = push_cb_base(&mut ops, &mut pool, cb)?;
+        let page_addr = expand_block_addr(
+            k, plan, param, loops, &mut ops, &mut pool, cb, offset, page_bytes, &m.cbs,
+        )?;
         for chunk in 0..chunks {
             if chunk > 0 {
                 let step = per
@@ -10647,7 +10654,7 @@ fn expand_to(
                 pool.give(at_reg);
             }
             let len = (count - chunk * per).min(per) * page_bytes;
-            emit_mcast_request(&mut ops, &mut pool, sbase, page_addr, page_addr, len)?;
+            emit_mcast_request(&mut ops, &mut pool, sbase, page_addr, page_addr, len, true)?;
         }
         pool.give(page_addr);
     }
@@ -10658,7 +10665,7 @@ fn expand_to(
         site_addr(&mut ops, &mut pool, one, sbase, SITE_ONE)?;
         let arrive = pool.take()?;
         site_addr(&mut ops, &mut pool, arrive, sbase, SITE_ARRIVE)?;
-        emit_mcast_request(&mut ops, &mut pool, sbase, one, arrive, 4)?;
+        emit_mcast_request(&mut ops, &mut pool, sbase, one, arrive, 4, false)?;
         pool.give(arrive);
         pool.give(one);
     }
@@ -10813,7 +10820,9 @@ fn expand_to(
     // the leader's endpoint is already in `lead`. One read barrier for
     // the block, before the unpacker consumes it.
     if pull {
-        let page_addr = push_cb_base(&mut ops, &mut pool, cb)?;
+        let page_addr = expand_block_addr(
+            k, plan, param, loops, &mut ops, &mut pool, cb, offset, page_bytes, &m.cbs,
+        )?;
         for chunk in 0..chunks {
             if chunk > 0 {
                 let step = per
@@ -10931,9 +10940,19 @@ fn expand_to(
 /// The control word and the rectangle are read from the site's scratch, which
 /// keeps them off the mover's six registers. The word itself is tt-metal's
 /// `ncrisc_noc_fast_write` with `mcast` set (`noc_nonblocking_api.h:635-636`):
-/// `BRCST_PACKET`, `PATH_RESERVE`, `RESP_MARKED`, and the multicast class on the
-/// static virtual channel (`NOC_MULTICAST_WRITE_VC` = 4,
-/// `dataflow_api_common.h:58`).
+/// `BRCST_PACKET`, `PATH_RESERVE`, `RESP_MARKED`, `VC_LINKED` on the payload,
+/// and the multicast class on the static virtual channel
+/// (`NOC_MULTICAST_WRITE_VC` = 4, `dataflow_api_common.h:58`).
+///
+/// `linked` is the ordering between the page and the arrival flag, and it is
+/// tt-metal's own: a readiness `Flag` makes the payload a **linked** write
+/// sequence (`mcast_pipe.inl`: `linked = DATA_READY_SIGNAL == Flag`, passed to
+/// `async_write_multicast`), and the flag is the **unlinked** write that
+/// terminates it (`signal_ready_`: `set_multicast(..., linked=false)`). Without
+/// the bit the two requests are merely on the same static channel, and a
+/// receiver's flag poll can overtake the last rows of the page: measured as
+/// zero rows in the block's page on the card, one 32-element row per page in a
+/// few receivers, whenever the page's trip was the first one inside a loop.
 fn emit_mcast_request(
     ops: &mut Vec<MirOp>,
     pool: &mut Pool,
@@ -10941,6 +10960,7 @@ fn emit_mcast_request(
     src: u8,
     dest: u8,
     len: u32,
+    linked: bool,
 ) -> Result<(), ttStatus> {
     use tt_isa::arch::blackhole::noc::niu::initiator;
     /// `CMD_WR | RESP_MARKED | BRCST_PACKET | VC_STATIC | PATH_RESERVE |
@@ -10954,7 +10974,8 @@ fn emit_mcast_request(
     /// shape and not its recipients, and ttsim refuses the bit outright
     /// (`noc_cmd_ctrl: noc_ctrl=0x181b2`). The shape is a routing choice to
     /// revisit when the simulator models it.
-    const CTRL: u32 = 2 | (1 << 4) | (1 << 5) | (1 << 7) | (1 << 8) | (1 << 15);
+    let ctrl: u32 =
+        2 | (1 << 4) | (1 << 5) | if linked { 1 << 6 } else { 0 } | (1 << 7) | (1 << 8) | (1 << 15);
     let rect = pool.take()?;
     load_at(ops, rect, sbase, SITE_RECT);
     for (at, value) in [
@@ -10982,7 +11003,7 @@ fn emit_mcast_request(
         at: initiator::PACKET_TAG as i32,
     });
     for (value, at) in [
-        (CTRL, initiator::CTRL),
+        (ctrl, initiator::CTRL),
         (len, initiator::AT_LEN_BE),
         (0, initiator::AT_DATA),
         (1, initiator::CMD_CTRL),
@@ -11713,6 +11734,83 @@ fn push_cb_base(ops: &mut Vec<MirOp>, pool: &mut Pool, cb: Cb) -> Result<u8, ttS
     Ok(base)
 }
 
+/// The byte address an `expand`/`expand_pull` moves: the cb's page `offset`,
+/// which is the page `load`/`store`/`copy` name (`base + index * unit_bytes`),
+/// on both the leader's source and every receiver's landing page. A constant
+/// index folds to one add; a run-time one is evaluated on this mover's own loop
+/// counters, so `offset` may be a loop expression (a block slot).
+fn expand_block_addr(
+    k: &Kernel,
+    plan: &Plan,
+    param: &BTreeMap<OpId, u32>,
+    loops: &[OpId],
+    ops: &mut Vec<MirOp>,
+    pool: &mut Pool,
+    cb: Cb,
+    offset: OpId,
+    page_bytes: u32,
+    cbs: &crate::slab::Slab<Cb, crate::mir::CbInfo>,
+) -> Result<u8, ttStatus> {
+    let addr = push_cb_base(ops, pool, cb)?;
+    match k.const_i32(offset) {
+        Some(n) if n >= 0 => {
+            let bytes = u32::try_from(n)
+                .ok()
+                .and_then(|n| n.checked_mul(page_bytes))
+                .ok_or(ttStatus::TT_ERROR_PARAM_OFFSET_OVERFLOW)?;
+            if bytes != 0 {
+                let at = pool.take()?;
+                ops.push(MirOp::Li {
+                    reg: at,
+                    value: bytes,
+                });
+                ops.push(MirOp::IArith {
+                    op: IOp::Add,
+                    d: addr,
+                    a: addr,
+                    b: at,
+                });
+                pool.give(at);
+            }
+        }
+        _ => {
+            let index = pool.take()?;
+            scalar_with(
+                k,
+                ops,
+                param,
+                loops,
+                offset,
+                index,
+                pool,
+                &MOVER_INDEX,
+                plan,
+                cbs,
+            )?;
+            let scale = pool.take()?;
+            ops.push(MirOp::Li {
+                reg: scale,
+                value: page_bytes,
+            });
+            ops.push(MirOp::IArith {
+                op: IOp::Mul,
+                d: index,
+                a: index,
+                b: scale,
+            });
+            ops.push(MirOp::IArith {
+                op: IOp::Add,
+                d: addr,
+                a: addr,
+                b: index,
+            });
+            pool.give(scale);
+            pool.give(index);
+        }
+    }
+    Ok(addr)
+}
+
 /// One NoC request as the mover's own program: the parameter's range base plus
 /// the access unit index in `page` (whose parameter page and inside byte
 /// [`interleaved_address`] resolves), the cb's page pointer, the ten initiator
@@ -12434,8 +12532,8 @@ mod tests {
 %y = grid.y
 %row = mul %y %nx
 %t = add %row %x
-copy 32,32 %b [0] = %in [%t] cores [0, ..]
-expand %b [1] [.., ..] from [0, ..]
+copy 32,32 %b [0] = %in [%t] cores <0, ..>
+expand %b [0] [1] <.., ..> from <0, ..>
 copy 32,32 %out [%t] = %b [0]
 grid %nx,%ny
 ";

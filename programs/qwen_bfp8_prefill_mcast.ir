@@ -43,14 +43,14 @@ grid 8,8
 %ab3 = mul %m0 %nkb
 %abp3 = add %ab3 %c6
 %asrc0_0_0 = add %abp0 %ko0
-copy 32,32 %ba [0] = %pa [%asrc0_0_0] cores [0, ..]
+copy 32,32 %ba [0] = %pa [%asrc0_0_0] cores <0, ..>
 %asrc1_0_0 = add %abp1 %ko0
-copy 32,32 %ba [1] = %pa [%asrc1_0_0] cores [0, ..]
+copy 32,32 %ba [1] = %pa [%asrc1_0_0] cores <0, ..>
 %asrc2_0_0 = add %abp2 %ko0
-copy 32,32 %ba [2] = %pa [%asrc2_0_0] cores [0, ..]
+copy 32,32 %ba [2] = %pa [%asrc2_0_0] cores <0, ..>
 %asrc3_0_0 = add %abp3 %ko0
-copy 32,32 %ba [3] = %pa [%asrc3_0_0] cores [0, ..]
-expand %ba [%apages] [.., ..] from [0, ..]
+copy 32,32 %ba [3] = %pa [%asrc3_0_0] cores <0, ..>
+expand %ba [0] [%apages] <.., ..> from <0, ..>
 %nb0 = loop %nblocks
   %nb20 = mul %nb0 %two
   %nbase0 = add %n0 %nb20
@@ -60,13 +60,13 @@ expand %ba [%apages] [.., ..] from [0, ..]
     %wpi0_0 = mul %wp0_0 %nkb
     %wpk0_0 = add %wpi0_0 %k0
     %wpkg0_0 = add %wpk0_0 %choff0
-    copy 32,32 %bb [0] = %pw [%wpkg0_0] cores [.., 0]
+    copy 32,32 %bb [0] = %pw [%wpkg0_0] cores <.., 0>
     %wp1_0 = add %nbase0 %c1
     %wpi1_0 = mul %wp1_0 %nkb
     %wpk1_0 = add %wpi1_0 %k0
     %wpkg1_0 = add %wpk1_0 %choff0
-    copy 32,32 %bb [1] = %pw [%wpkg1_0] cores [.., 0]
-    expand %bb [%bp2] [.., ..] from [.., 0]
+    copy 32,32 %bb [1] = %pw [%wpkg1_0] cores <.., 0>
+    expand %bb [0] [%bp2] <.., ..> from <.., 0>
     %arow0 = mul %k0 %perrow
     load 128,32 %a0 = %ba [%arow0]
     load 32,64 %v0 = %bb [0]
@@ -75,14 +75,14 @@ expand %ba [%apages] [.., ..] from [0, ..]
   store 128,64 %bp [0] = %acc
 endloop
 %asrc0_1_0 = add %abp0 %ko1
-copy 32,32 %ba [0] = %pa [%asrc0_1_0] cores [0, ..]
+copy 32,32 %ba [0] = %pa [%asrc0_1_0] cores <0, ..>
 %asrc1_1_0 = add %abp1 %ko1
-copy 32,32 %ba [1] = %pa [%asrc1_1_0] cores [0, ..]
+copy 32,32 %ba [1] = %pa [%asrc1_1_0] cores <0, ..>
 %asrc2_1_0 = add %abp2 %ko1
-copy 32,32 %ba [2] = %pa [%asrc2_1_0] cores [0, ..]
+copy 32,32 %ba [2] = %pa [%asrc2_1_0] cores <0, ..>
 %asrc3_1_0 = add %abp3 %ko1
-copy 32,32 %ba [3] = %pa [%asrc3_1_0] cores [0, ..]
-expand %ba [%apages] [.., ..] from [0, ..]
+copy 32,32 %ba [3] = %pa [%asrc3_1_0] cores <0, ..>
+expand %ba [0] [%apages] <.., ..> from <0, ..>
 %nb1 = loop %nblocks
   %nb21 = mul %nb1 %two
   %nbase1 = add %n0 %nb21
@@ -92,13 +92,13 @@ expand %ba [%apages] [.., ..] from [0, ..]
     %wpi0_1 = mul %wp0_1 %nkb
     %wpk0_1 = add %wpi0_1 %k1
     %wpkg0_1 = add %wpk0_1 %choff1
-    copy 32,32 %bb [0] = %pw [%wpkg0_1] cores [.., 0]
+    copy 32,32 %bb [0] = %pw [%wpkg0_1] cores <.., 0>
     %wp1_1 = add %nbase1 %c1
     %wpi1_1 = mul %wp1_1 %nkb
     %wpk1_1 = add %wpi1_1 %k1
     %wpkg1_1 = add %wpk1_1 %choff1
-    copy 32,32 %bb [1] = %pw [%wpkg1_1] cores [.., 0]
-    expand %bb [%bp2] [.., ..] from [.., 0]
+    copy 32,32 %bb [1] = %pw [%wpkg1_1] cores <.., 0>
+    expand %bb [0] [%bp2] <.., ..> from <.., 0>
     %arow1 = mul %k1 %perrow
     load 128,32 %a1 = %ba [%arow1]
     load 32,64 %v1 = %bb [0]

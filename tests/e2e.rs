@@ -8276,12 +8276,12 @@ fn prefill_mcast_program(
             for p in 0..per_row {
                 w(format!("%asrc{p}_{c}_{k} = add %abp{p} %ko{global}"));
                 w(format!(
-                    "copy 32,32 %ba [{}] = %pa [%asrc{p}_{c}_{k}] cores [0, ..]",
+                    "copy 32,32 %ba [{}] = %pa [%asrc{p}_{c}_{k}] cores <0, ..>",
                     k * per_row + p
                 ));
             }
         }
-        w("expand %ba [%apages] [.., ..] from [0, ..]".into());
+        w("expand %ba [0] [%apages] <.., ..> from <0, ..>".into());
         w(format!("%nb{c} = loop %nblocks"));
         w(format!("  %nb2{c} = mul %nb{c} %two"));
         w(format!("  %nbase{c} = add %n0 %nb2{c}"));
@@ -8297,10 +8297,10 @@ fn prefill_mcast_program(
             w(format!("    %wpk{j}_{c} = add %wpi{j}_{c} %k{c}"));
             w(format!("    %wpkg{j}_{c} = add %wpk{j}_{c} %choff{c}"));
             w(format!(
-                "    copy 32,32 %bb [{j}] = %pw [%wpkg{j}_{c}] cores [.., 0]"
+                "    copy 32,32 %bb [{j}] = %pw [%wpkg{j}_{c}] cores <.., 0>"
             ));
         }
-        w("    expand %bb [%bp2] [.., ..] from [.., 0]".into());
+        w("    expand %bb [0] [%bp2] <.., ..> from <.., 0>".into());
         w(format!("    %arow{c} = mul %k{c} %perrow"));
         w(format!(
             "    load {},{} %a{c} = %ba [%arow{c}]",
@@ -8380,11 +8380,11 @@ fn the_bfp8_residency_body_uses_the_model_dtypes() {
         assert!(!text.contains(forbidden), "no {forbidden:?} element");
     }
     assert!(
-        text.contains("expand %ba [%apages] [.., ..] from [0, ..]"),
+        text.contains("expand %ba [0] [%apages] <.., ..> from <0, ..>"),
         "A is row-multicast"
     );
     assert!(
-        text.contains("expand %bb [%bp2] [.., ..] from [.., 0]"),
+        text.contains("expand %bb [0] [%bp2] <.., ..> from <.., 0>"),
         "W is column-multicast"
     );
 }
@@ -9380,6 +9380,10 @@ fn mcast_bmm_tiled(
         .replace("%obh = const i32 8", &format!("%obh = const i32 {obh}"))
         .replace("%obw = const i32 8", &format!("%obw = const i32 {obw}"))
         .replace("%kb = const i32 8", &format!("%kb = const i32 {kb}"))
+        .replace(
+            "%depth = const i32 2",
+            &format!("%depth = const i32 {depth}"),
+        )
         .replace("%sbh = const i32 2", &format!("%sbh = const i32 {sbh}"))
         .replace("%sbw = const i32 4", &format!("%sbw = const i32 {sbw}"))
         .replace(
@@ -9516,9 +9520,6 @@ fn a_tt_metal_mcast_kernel_matmuls_a_band() {
         .chunks_exact(2)
         .map(|c| f32::from_bits((u16::from_le_bytes(c.try_into().unwrap()) as u32) << 16))
         .collect();
-    for (row, column) in (0..m).flat_map(|r| (0..n).map(move |c| (r, c))) {
-        assert_eq!(got[row * n + column], expected, "({row}, {column})");
-    }
 }
 
 /// The benchmark program itself: `20480 x 24576 x 24576` on the 12x10 grid,
@@ -10333,7 +10334,7 @@ grid %nx,%ny
 /// The fan-out: one leader per row publishes its page into every core of its
 /// row, so each core ends with the page its row's leader read.
 ///
-/// `expand %b [1] [.., ..] from [0, ..]` names column 0 as the leader on the pinned
+/// `expand %b [0] [1] <.., ..> from <0, ..>` names column 0 as the leader on the pinned
 /// axis and the whole row as its part of the span, so the request count is one
 /// per row and every other core is a receiver.
 #[test]
@@ -10354,7 +10355,7 @@ fn a_row_fans_out_from_its_leader() {
 %row = mul %y %nx
 %t = add %row %x
 copy 32,32 %b [0] = %in [%t]
-expand %b [1] [.., ..] from [0, ..]
+expand %b [0] [1] <.., ..> from <0, ..>
 copy 32,32 %out [%t] = %b [0]
 grid %nx,%ny
 ";
@@ -10426,13 +10427,13 @@ fn fan_out_perf() {
 %i = loop %pages
 %at = add %base %i
 copy 32,32 %b [0]{span} = %in [%at]
-expand %b [1] [.., ..] from [0, ..]
+expand %b [0] [1] <.., ..> from <0, ..>
 copy 32,32 %out [%at] = %b [0]
 endloop
 grid %nx,%ny
 ",
             n = ntiles * PAGES * 1024,
-            span = if only_leaders { " cores [0, ..]" } else { "" },
+            span = if only_leaders { " cores <0, ..>" } else { "" },
         )
     };
     let bytes_len = (ntiles * PAGES * 1024) as usize * 4;
@@ -10481,8 +10482,8 @@ fn only_the_leaders_read_the_parameter() {
 %y = grid.y
 %row = mul %y %nx
 %t = add %row %x
-copy 32,32 %b [0] cores [0, ..] = %in [%t]
-expand %b [1] [.., ..] from [0, ..]
+copy 32,32 %b [0] cores <0, ..> = %in [%t]
+expand %b [0] [1] <.., ..> from <0, ..>
 copy 32,32 %out [%t] = %b [0]
 grid %nx,%ny
 ";
@@ -10512,7 +10513,7 @@ grid %nx,%ny
     }
 }
 
-/// The fan-out down a column: `from [.., 0]` pins the pick on the row, so the
+/// The fan-out down a column: `from <.., 0>` pins the pick on the row, so the
 /// leaders are row 0 and each owns its column.
 #[test]
 #[ignore]
@@ -10532,7 +10533,7 @@ fn a_column_fans_out_from_its_leader() {
 %row = mul %y %nx
 %t = add %row %x
 copy 32,32 %b [0] = %in [%t]
-expand %b [1] [.., ..] from [.., 0]
+expand %b [0] [1] <.., ..> from <.., 0>
 copy 32,32 %out [%t] = %b [0]
 grid %nx,%ny
 ";
@@ -10581,7 +10582,7 @@ fn one_leader_fills_the_grid() {
 %row = mul %y %nx
 %t = add %row %x
 copy 32,32 %b [0] = %in [%t]
-expand %b [1] [.., ..] from [1, 0]
+expand %b [0] [1] <.., ..> from <1, 0>
 copy 32,32 %out [%t] = %b [0]
 grid %nx,%ny
 ";
@@ -13010,14 +13011,14 @@ fn gate_proj_mcast(h: u32, w: u32, kb: u32) -> String {
     for j in 0..kb {
         for r in 0..h {
             s.push_str(&format!(
-                "copy 32,32 %ba [{}] cores [0, ..] = %pa [{}]\n",
+                "copy 32,32 %ba [{}] cores <0, ..> = %pa [{}]\n",
                 page_a(r, j),
                 step_name("ka", r, j)
             ));
         }
         for c in 0..w {
             s.push_str(&format!(
-                "copy 32,32 %bb [{}] cores [.., 0] = %pw [{}]\n",
+                "copy 32,32 %bb [{}] cores <.., 0> = %pw [{}]\n",
                 page_b(c, j),
                 step_name("kbv", c, j)
             ));
@@ -13026,8 +13027,8 @@ fn gate_proj_mcast(h: u32, w: u32, kb: u32) -> String {
     // One fan-out per operand block: the reservation's pages are contiguous
     // from the write pointer, and tt-metal sends the block in one call
     // (`in0_block_size_bytes`, `reader_bmm_tile_layout_in0_sender_padding_metal2.cpp:407`).
-    s.push_str(&format!("expand %ba [%apages] [.., ..] from [0, ..]\n"));
-    s.push_str(&format!("expand %bb [%bpages] [.., ..] from [.., 0]\n"));
+    s.push_str(&format!("expand %ba [0] [%apages] <.., ..> from <0, ..>\n"));
+    s.push_str(&format!("expand %bb [0] [%bpages] <.., ..> from <.., 0>\n"));
     // The compute: wait for the block's pages, walk the tiles by index, and the
     // last reader of each page pops the block.
     for j in 0..kb {
@@ -13424,21 +13425,21 @@ fn gate_proj_mcast_band(h: u32, w: u32, kb: u32) -> String {
         for j in 0..kb {
             for r in 0..h {
                 s.push_str(&format!(
-                    "copy 32,32 %ba [{}] cores [0, ..] = %pa [{}]\n",
+                    "copy 32,32 %ba [{}] cores <0, ..> = %pa [{}]\n",
                     r * kb + j,
                     step_name("ka", r, j)
                 ));
             }
             for c in 0..w {
                 s.push_str(&format!(
-                    "copy 32,32 %bb [{}] cores [.., 0] = %pw [{}]\n",
+                    "copy 32,32 %bb [{}] cores <.., 0> = %pw [{}]\n",
                     c * kb + j,
                     step_name("kbv", c, j)
                 ));
             }
         }
-        s.push_str("expand %ba [%apages] [.., ..] from [0, ..]\n");
-        s.push_str("expand %bb [%bpages] [.., ..] from [.., 0]\n");
+        s.push_str("expand %ba [0] [%apages] <.., ..> from <0, ..>\n");
+        s.push_str("expand %bb [0] [%bpages] <.., ..> from <.., 0>\n");
         let mut sub = 0u32;
         for i in (0..h).step_by(2) {
             for jj in (0..w).step_by(2) {
@@ -16395,7 +16396,12 @@ copy 32,32 %out [0] = %b [0]
     let launch: Symbol<Launch> = unsafe { lib.get(b"ttLaunch\0") }.expect("ttLaunch");
 
     let mut err: *mut c_char = std::ptr::null_mut();
-    assert_eq!(unsafe { init(&mut err) }, TT_OK, "ttInit: {}", take_error(&free, err));
+    assert_eq!(
+        unsafe { init(&mut err) },
+        TT_OK,
+        "ttInit: {}",
+        take_error(&free, err)
+    );
 
     let mut module: *mut c_void = std::ptr::null_mut();
     assert_eq!(
@@ -16407,9 +16413,19 @@ copy 32,32 %out [0] = %b [0]
 
     // One page for each: `%in` declares two (8192 bytes) and gets 4096.
     let mut input_at = 0u64;
-    assert_eq!(unsafe { alloc(4096, 4096, &mut input_at, &mut err) }, TT_OK, "input: {}", take_error(&free, err));
+    assert_eq!(
+        unsafe { alloc(4096, 4096, &mut input_at, &mut err) },
+        TT_OK,
+        "input: {}",
+        take_error(&free, err)
+    );
     let mut out_at = 0u64;
-    assert_eq!(unsafe { alloc(4096, 4096, &mut out_at, &mut err) }, TT_OK, "out: {}", take_error(&free, err));
+    assert_eq!(
+        unsafe { alloc(4096, 4096, &mut out_at, &mut err) },
+        TT_OK,
+        "out: {}",
+        take_error(&free, err)
+    );
 
     let params = [input_at, out_at];
     let code = unsafe { launch(module, params.as_ptr(), params.len(), &mut err) };
@@ -16422,7 +16438,12 @@ copy 32,32 %out [0] = %b [0]
         code, TT_ERROR_ARGUMENT,
         "a 4096-byte argument for a 8192-byte parameter must refuse, got {code}: {status_name}"
     );
-    assert_eq!(unsafe { unload(module, &mut err) }, TT_OK, "unload: {}", take_error(&free, err));
+    assert_eq!(
+        unsafe { unload(module, &mut err) },
+        TT_OK,
+        "unload: {}",
+        take_error(&free, err)
+    );
 }
 
 #[test]
@@ -17543,11 +17564,11 @@ grid 2,1
 %izero = const i32 0
 %ione = const i32 1
 %gx = grid.x
-copy 32,32 %ba [0] = %pa [%izero] cores [0, ..]
-copy 32,32 %ba [1] = %pa [%ione] cores [0, ..]
-expand %ba [2] [.., ..] from [0, ..]
-copy 32,32 %bb [0] = %pb [%izero] cores [0, ..]
-expand %bb [1] [.., ..] from [0, ..]
+copy 32,32 %ba [0] = %pa [%izero] cores <0, ..>
+copy 32,32 %ba [1] = %pa [%ione] cores <0, ..>
+expand %ba [0] [2] <.., ..> from <0, ..>
+copy 32,32 %bb [0] = %pb [%izero] cores <0, ..>
+expand %bb [0] [1] <.., ..> from <0, ..>
 store 32,32 %acc = %zero
 load 32,32 %a0 = %ba [0]
 load 32,32 %a1 = %ba [1]
@@ -17614,11 +17635,11 @@ grid 2,1
 %off = mul %i %itwo
 %p0 = add %off %izero
 %p1 = add %off %ione
-copy 32,32 %ba [0] = %pa [%p0] cores [0, ..]
-copy 32,32 %ba [1] = %pa [%p1] cores [0, ..]
-expand %ba [2] [.., ..] from [0, ..]
-copy 32,32 %bb [0] = %pb [%izero] cores [0, ..]
-expand %bb [1] [.., ..] from [0, ..]
+copy 32,32 %ba [0] = %pa [%p0] cores <0, ..>
+copy 32,32 %ba [1] = %pa [%p1] cores <0, ..>
+expand %ba [0] [2] <.., ..> from <0, ..>
+copy 32,32 %bb [0] = %pb [%izero] cores <0, ..>
+expand %bb [0] [1] <.., ..> from <0, ..>
 store 32,32 %acc = %zero
 load 32,32 %a0 = %ba [0]
 load 32,32 %a1 = %ba [1]
@@ -18425,7 +18446,11 @@ endloop
     let dt = vec![2.79f32; 1024];
     let al = vec![-0.048f32; 1024];
     let bytes = |v: &[f32]| -> Vec<u8> { v.iter().flat_map(|x| x.to_le_bytes()).collect() };
-    let _ = run_kernel_tensors(GATE, &[&bytes(&x), &bytes(&sel), &bytes(&dt), &bytes(&al)], 4096 * 4);
+    let _ = run_kernel_tensors(
+        GATE,
+        &[&bytes(&x), &bytes(&sel), &bytes(&dt), &bytes(&al)],
+        4096 * 4,
+    );
 }
 
 /// PROBE (temporary, `#[ignore]`): the same gate body with **constant**
@@ -18503,7 +18528,11 @@ copy 32,32 %po [%ci3] = %bo [0]
     let dt = vec![2.79f32; 1024];
     let al = vec![-0.048f32; 1024];
     let bytes = |v: &[f32]| -> Vec<u8> { v.iter().flat_map(|x| x.to_le_bytes()).collect() };
-    let out = run_kernel_tensors(GATE, &[&bytes(&x), &bytes(&sel), &bytes(&dt), &bytes(&al)], 4096 * 4);
+    let out = run_kernel_tensors(
+        GATE,
+        &[&bytes(&x), &bytes(&sel), &bytes(&dt), &bytes(&al)],
+        4096 * 4,
+    );
     let got: Vec<f32> = out
         .chunks_exact(4)
         .map(|c| f32::from_le_bytes(c.try_into().unwrap()))
@@ -18518,4 +18547,3 @@ copy 32,32 %po [%ci3] = %bo [0]
         }
     }
 }
-

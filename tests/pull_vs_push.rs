@@ -201,7 +201,7 @@ fn fan_out(op: &str) -> String {
     for p in 0..pages {
         text.push_str(&format!("copy 32,32 %b [{p}] = %in [%s{p}]\n"));
     }
-    text.push_str(&format!("{op} %b [%P] [.., ..] from [0, ..]\n"));
+    text.push_str(&format!("{op} %b [0] [%P] <.., ..> from <0, ..>\n"));
     for p in 0..pages {
         text.push_str(&format!("load 32,32 %x{p} = %b [{p}]\n"));
         text.push_str(&format!("%n{p} = neg %x{p}\n"));

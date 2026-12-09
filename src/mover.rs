@@ -309,6 +309,7 @@ impl Mover<'_> {
                 // place in the segment is the same.
                 Op::Expand {
                     src,
+                    offset,
                     pages,
                     span,
                     from,
@@ -317,6 +318,7 @@ impl Mover<'_> {
                         path: self.loops.clone(),
                         op: Op::Expand {
                             src,
+                            offset,
                             pages,
                             span,
                             from,
@@ -326,6 +328,7 @@ impl Mover<'_> {
                 }
                 Op::ExpandPull {
                     src,
+                    offset,
                     pages,
                     span,
                     from,
@@ -334,6 +337,7 @@ impl Mover<'_> {
                         path: self.loops.clone(),
                         op: Op::ExpandPull {
                             src,
+                            offset,
                             pages,
                             span,
                             from,
@@ -599,30 +603,35 @@ impl Mover<'_> {
             match copy.op.clone() {
                 Op::Expand {
                     src,
+                    offset,
                     pages,
                     span,
                     from,
                 }
                 | Op::ExpandPull {
                     src,
+                    offset,
                     pages,
                     span,
                     from,
                 } => {
                     self.new_cb(src)?;
                     let src = self.clone_value(into, src)?;
+                    let offset = self.clone_value(into, offset)?;
                     let pages = self.clone_value(into, pages)?;
                     let span = self.clone_span(into, span)?;
                     let from = self.clone_span(into, from)?;
                     match &copy.op {
                         Op::Expand { .. } => into.push(Op::Expand {
                             src,
+                            offset,
                             pages,
                             span,
                             from,
                         }),
                         _ => into.push(Op::ExpandPull {
                             src,
+                            offset,
                             pages,
                             span,
                             from,
