@@ -313,7 +313,12 @@ impl Kernel {
                     });
                     pending.insert(at);
                 }
-                Op::Store { buffer, offset, shape, .. } if p.cbs.contains(&buffer) => {
+                Op::Store {
+                    buffer,
+                    offset,
+                    shape,
+                    ..
+                } if p.cbs.contains(&buffer) => {
                     p.producer_depths
                         .entry(buffer)
                         .or_default()
@@ -437,10 +442,9 @@ impl Kernel {
                     // be the block `fold_ring_wraps` then consumes.
                     (Some(a), Some(b)) if a != b => {
                         let ring = match *self.at(cb) {
-                            Op::Cb { len, .. } => {
-                                self.ring_shape(cb, a, len, write_info)?
-                                    .or(self.ring_shape(cb, b, len, write_info)?)
-                            }
+                            Op::Cb { len, .. } => self
+                                .ring_shape(cb, a, len, write_info)?
+                                .or(self.ring_shape(cb, b, len, write_info)?),
                             _ => None,
                         };
                         if let Some(ring) = ring {
@@ -472,10 +476,25 @@ impl Kernel {
                             continue;
                         }
                         if write_moves != read_moves {
-                            eprintln!(
-                                "libskamandros: cb {cb} walks pages by a loop value on both sides with {write_moves}/{read_moves} pages per access"
-                            );
-                            return Err(ttStatus::TT_ERROR_CB_BLOCK);
+                            // The producer's block is the unit even when its
+                            // page index is a loop value: a 4-page `store` of
+                            // a subblock is read by four 1-page writer copies
+                            // from the same slot, exactly as the constant-index
+                            // form (where `(Some, None)` already takes the
+                            // producer's extent). One reserve/push of
+                            // `write_moves` and one wait/pop of the same count
+                            // keep the pointers together; only a producer that
+                            // moves fewer pages than the reader cannot work.
+                            if write_moves == 0
+                                || read_moves == 0
+                                || write_moves < read_moves
+                                || write_moves % read_moves != 0
+                            {
+                                eprintln!(
+                                    "libskamandros: cb {cb} walks pages by a loop value on both sides with {write_moves}/{read_moves} pages per access"
+                                );
+                                return Err(ttStatus::TT_ERROR_CB_BLOCK);
+                            }
                         }
                         write_moves
                     }
@@ -1234,15 +1253,10 @@ impl Kernel {
                         // The fill must end before the first read: the reading loop
                         // when the read is nested below the block's scope, the read
                         // itself when the read sits directly in it.
-                        let read_at = consumer
-                            .stack
-                            .get(common)
-                            .copied()
-                            .unwrap_or(consumer.at);
-                        let (Some(&after), Some(&before)) = (
-                            position.get(&publish),
-                            position.get(&read_at),
-                        ) else {
+                        let read_at = consumer.stack.get(common).copied().unwrap_or(consumer.at);
+                        let (Some(&after), Some(&before)) =
+                            (position.get(&publish), position.get(&read_at))
+                        else {
                             return Err(ttStatus::TT_INTERNAL_BUG);
                         };
                         if after >= before {
@@ -4004,6 +4018,7 @@ endloop
     #[test]
     fn a_spill_loop_over_named_slots_paces() {
         let k = Kernel::parse(SPILL_LOOP).expect("the spill body parses");
-        crate::compile::compile(&k, crate::mir::Target::Blackhole).expect("the spill loop compiles");
+        crate::compile::compile(&k, crate::mir::Target::Blackhole)
+            .expect("the spill loop compiles");
     }
 }
