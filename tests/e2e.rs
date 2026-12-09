@@ -18446,3 +18446,130 @@ copy 32,32 %po [%ci3] = %bo [0]
         }
     }
 }
+
+/// One 32x32 page is thirty-two 32-element rows: `copy 32,32` at index `p` fills
+/// it, and `load 1,32` at index `r` is the 32 elements at `r * 32`, so the
+/// thirty-two rows of the page are read with `r = 0..31`. The check needs no
+/// layout: the same computation runs in the per-row form (`copy 1,32` per row,
+/// `load [0]`) and the page form, and the outputs must be byte-identical.
+#[test]
+fn rows_of_one_page_match_the_row_copy_form() {
+    const KNOWN: &str = "\
+grid 1,1
+%scales = param f32 4096
+%tile = param f32 1024
+%out = param f32 4096
+%bt = buffer f32 32,32
+%b = buffer f32 32,32
+%np = const i32 4
+%c32 = const i32 32
+%c4 = const i32 4
+%c2 = const i32 2
+%c1 = const i32 1
+copy 32,32 %bt [0] = %tile [0]
+load 32,32 %t = %bt [0]
+%tt = cast %t to tf32
+%p = loop %np
+  %pbase = mul %p %c32
+  %r = loop %c32
+    %si = add %pbase %r
+    copy 1,32 %b [0] = %scales [%si]
+    load 1,32 %s = %b [0]
+    %st = cast %s to tf32
+    %prod = mul %tt %st
+    %f = cast %prod to f32
+    %at = mul %p %c4
+    %q = add %at %c2
+    %at2 = add %q %c1
+    %at3 = add %at2 %c1
+    store 32,32 %out [%si] = %f
+  endloop
+endloop
+";
+    const PAGE: &str = "\
+grid 1,1
+%scales = param f32 4096
+%tile = param f32 1024
+%out = param f32 4096
+%bt = buffer f32 32,32
+%b = buffer f32 32,32
+%np = const i32 4
+%c32 = const i32 32
+copy 32,32 %bt [0] = %tile [0]
+load 32,32 %t = %bt [0]
+%tt = cast %t to tf32
+%p = loop %np
+  %pbase = mul %p %c32
+  copy 32,32 %b [0] = %scales [%p]
+  %r = loop %c32
+    load 1,32 %s = %b [%r]
+    %st = cast %s to tf32
+    %prod = mul %tt %st
+    %f = cast %prod to f32
+    store 32,32 %out [%r] = %f
+  endloop
+endloop
+";
+    let scales: Vec<f32> = (0..4096).map(|i| (i * 3 + 1) as f32 / 32.0).collect();
+    let tile: Vec<f32> = (0..1024).map(|i| (i + 1) as f32 / 64.0).collect();
+    let scale_bytes: Vec<u8> = scales.iter().flat_map(|v| v.to_le_bytes()).collect();
+    let tile_bytes: Vec<u8> = tile.iter().flat_map(|v| v.to_le_bytes()).collect();
+    let known = run_kernel_tensors(KNOWN, &[&scale_bytes, &tile_bytes], 4096 * 4);
+    let page = run_kernel_tensors(PAGE, &[&scale_bytes, &tile_bytes], 4096 * 4);
+    let bad: Vec<usize> = (0..4)
+        .filter(|&i| known[i * 4096..(i + 1) * 4096] != page[i * 4096..(i + 1) * 4096])
+        .collect();
+    eprintln!("page rows: {bad:?} of 4 pages differ");
+    for i in bad.iter().take(1) {
+        let off = i * 4096;
+        let kf: Vec<f32> = known[off..off + 64]
+            .chunks_exact(4)
+            .map(|c| f32::from_le_bytes(c.try_into().unwrap()))
+            .collect();
+        let pf: Vec<f32> = page[off..off + 64]
+            .chunks_exact(4)
+            .map(|c| f32::from_le_bytes(c.try_into().unwrap()))
+            .collect();
+        eprintln!("  known {:?}", &kf[..6]);
+        eprintln!("  page  {:?}", &pf[..6]);
+    }
+    assert!(bad.is_empty(), "page rows differ: pages {bad:?}");
+}
+
+/// A page copied in whole and read back row by row is the page again: `copy
+/// 32,32` at index 0 fills the buffer's 1024 elements, and `copy 1,32` at index
+/// `r` moves the 32 elements at `r * 32` back out. No arithmetic and no FPU, so
+/// this pins the buffer side's indexing alone.
+#[test]
+fn a_page_read_back_row_by_row_is_the_page() {
+    const PROGRAM: &str = "\
+grid 1,1
+%src = param f32 4096
+%out = param f32 4096
+%b = buffer f32 32,32
+%c32 = const i32 32
+copy 32,32 %b [0] = %src [0]
+%r = loop %c32
+  copy 1,32 %out [%r] = %b [%r]
+endloop
+";
+    let src: Vec<f32> = (0..4096).map(|i| (i + 1) as f32 / 8.0).collect();
+    let bytes: Vec<u8> = src.iter().flat_map(|v| v.to_le_bytes()).collect();
+    let out = run_kernel(PROGRAM, &bytes, 4096 * 4);
+    let got: Vec<f32> = out
+        .chunks_exact(4)
+        .map(|c| f32::from_le_bytes(c.try_into().unwrap()))
+        .collect();
+    let bad: Vec<usize> = (0..32)
+        .filter(|&r| got[r * 32..(r + 1) * 32] != src[r * 32..(r + 1) * 32])
+        .collect();
+    eprintln!("row readback: {} of 32 rows wrong, first {:?}", bad.len(), bad);
+    for r in bad.iter().take(2) {
+        eprintln!(
+            "  row {r}: got {:?} want {:?}",
+            &got[r * 32..r * 32 + 4],
+            &src[r * 32..r * 32 + 4]
+        );
+    }
+    assert!(bad.is_empty(), "row readback differs: rows {bad:?}");
+}
