@@ -927,7 +927,26 @@ impl Kernel {
                 } else {
                     flush(&mut run, &mut p.edits);
                     p.edits.push((at, Op::Reserve { cb, n }, true));
-                    p.edits.push((at, Op::Push { cb, n }, false));
+                    // A steady write publishes one body later, at the end of
+                    // the loop it feeds. The push is the read barrier: placed
+                    // at the copy it waits for that read before the body's
+                    // compute has run, so a ring's prefetch buys nothing (the
+                    // launch is then one DRAM round trip per K step). At the
+                    // body's end the same barrier waits for the page that was
+                    // issued before this body's compute, which is tt-metal's
+                    // reader-ahead-by-one-stage: `cb_reserve_back`,
+                    // `noc_async_read` for the next block, the compute of the
+                    // current one, then `noc_async_read_barrier` +
+                    // `cb_push_back` (`reader_bmm_tile_layout.cpp`).
+                    let end = p
+                        .write_info
+                        .get(&at)
+                        .and_then(|(_, stack, _, _)| stack.last().copied())
+                        .and_then(|inner| p.end_of.get(&inner).copied());
+                    match end {
+                        Some(end) => p.edits.push((end, Op::Push { cb, n }, true)),
+                        None => p.edits.push((at, Op::Push { cb, n }, false)),
+                    }
                 }
             }
             flush(&mut run, &mut p.edits);
