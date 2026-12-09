@@ -1760,6 +1760,7 @@ fn lower_with(k: &Kernel, data_base: u32, target: Target) -> Result<MachineKerne
                         Core::Unpack,
                         buffer,
                         offset,
+                        access,
                         &mut scratch,
                     )?;
                     // A block is one unpack per tile: the pages after the
@@ -1964,6 +1965,7 @@ fn lower_with(k: &Kernel, data_base: u32, target: Target) -> Result<MachineKerne
                     Core::Pack,
                     buffer,
                     offset,
+                    access,
                     &mut scratch,
                 )?;
                 m.push(
@@ -4607,8 +4609,8 @@ fn fpu_page(
             let _ = buffer;
             ttStatus::TT_ERROR_BUFFER_NOT_PLACED
         })?);
-        let (buffer, page) = match *k.at(id) {
-            Op::Load { buffer, offset, .. } => (buffer, offset),
+        let (buffer, page, access) = match *k.at(id) {
+            Op::Load { buffer, offset, shape, .. } => (buffer, offset, shape),
             _ => {
                 return Err(crate::status::internal_bug(
                     "lower: a page offset was asked of a value that is not a load",
@@ -4624,6 +4626,7 @@ fn fpu_page(
             Core::Unpack,
             buffer,
             page,
+            access,
             scratch,
         )?;
         return Ok((cb, false, offset, extra));
@@ -4897,6 +4900,7 @@ fn page_offset(
     core: Core,
     buffer: OpId,
     offset: OpId,
+    access: [crate::ir::Dim; 2],
     scratch: &mut Pool,
 ) -> Result<(u32, Option<u8>), ttStatus> {
     let (dtype, page) = match *k.at(buffer) {
@@ -4910,7 +4914,39 @@ fn page_offset(
             return Err(ttStatus::TT_ERROR_NOT_A_BUFFER);
         }
     };
-    let (_, _, page_bytes) = crate::ir::unit_of(page, dtype)?;
+    let (page_unit, page_elems, page_bytes) = crate::ir::unit_of(page, dtype)?;
+    // A **row** unit's index is a row of the buffer, and a tile page holds
+    // thirty-two of them: the page is `index / 32` and the byte inside it is
+    // the tiled order's placement (`narrow_pair`'s `row_within`, the same
+    // arithmetic on the copy side). Reading the index as a whole page scaled
+    // every row past 7 out of the block (`load 1,32 %cb[32]` named page 32).
+    let unit = crate::ir::access_shape(access)?;
+    let narrow = matches!(unit, crate::ir::RegShape::Row | crate::ir::RegShape::RowRun { .. });
+    let rows_per_page: u32 = if page_unit == crate::ir::RegShape::Tile {
+        32
+    } else {
+        1
+    };
+    let el = u32::from(dtype.bytes());
+    let face = 256u32.checked_mul(el).ok_or(ttStatus::TT_ERROR_PARAM_OFFSET_OVERFLOW)?;
+    let row_bytes = 16u32.checked_mul(el).ok_or(ttStatus::TT_ERROR_PARAM_OFFSET_OVERFLOW)?;
+    let row_byte = |n: u32| -> Result<u32, ttStatus> {
+        if rows_per_page == 1 {
+            return n
+                .checked_mul(page_bytes)
+                .ok_or(ttStatus::TT_ERROR_PARAM_OFFSET_OVERFLOW);
+        }
+        let row = n % rows_per_page;
+        let within = (row / 16)
+            .checked_mul(2 * face)
+            .and_then(|b| b.checked_add((row % 16).checked_mul(row_bytes)?))
+            .ok_or(ttStatus::TT_ERROR_PARAM_OFFSET_OVERFLOW)?;
+        (n / rows_per_page)
+            .checked_mul(page_bytes)
+            .and_then(|b| b.checked_add(within))
+            .ok_or(ttStatus::TT_ERROR_PARAM_OFFSET_OVERFLOW)
+    };
+    let _ = page_elems;
     if page_bytes % 16 != 0 {
         eprintln!(
             "libskamandros: {}: buffer {buffer} page {page:?} of {dtype:?} is {page_bytes} bytes, not a multiple of 16",
@@ -4931,9 +4967,13 @@ fn page_offset(
             let n = u32::try_from(n)
                 .ok()
                 .ok_or(ttStatus::TT_ERROR_PARAM_OFFSET_OVERFLOW)?;
-            n.checked_mul(page_bytes)
-                .map(|bytes| (bytes, None))
-                .ok_or(ttStatus::TT_ERROR_PARAM_OFFSET_OVERFLOW)
+            if narrow {
+                row_byte(n).map(|bytes| (bytes, None))
+            } else {
+                n.checked_mul(page_bytes)
+                    .map(|bytes| (bytes, None))
+                    .ok_or(ttStatus::TT_ERROR_PARAM_OFFSET_OVERFLOW)
+            }
         }
         _ => {
             // A run-time index: `index * page_units`, added to the same base.
@@ -4957,16 +4997,120 @@ fn page_offset(
             // into the interface's 16-byte units, so the register holds the
             // index scaled by the page's units.
             let scale = scratch.take()?;
-            ops.push(MirOp::Li {
-                reg: scale,
-                value: page_bytes / 16,
-            });
-            ops.push(MirOp::IArith {
-                op: IOp::Mul,
-                d: index,
-                a: index,
-                b: scale,
-            });
+            if narrow && rows_per_page > 1 {
+                // The row's byte inside its page, then its page's bytes:
+                // `row_within` over the low five bits, as on the copy side.
+                let row = scratch.take()?;
+                ops.push(MirOp::Li {
+                    reg: scale,
+                    value: rows_per_page,
+                });
+                ops.push(MirOp::IArith {
+                    op: IOp::Rem,
+                    d: row,
+                    a: index,
+                    b: scale,
+                });
+                let page_index = scratch.take()?;
+                ops.push(MirOp::IArith {
+                    op: IOp::Div,
+                    d: page_index,
+                    a: index,
+                    b: scale,
+                });
+                ops.push(MirOp::Li {
+                    reg: scale,
+                    value: page_bytes,
+                });
+                ops.push(MirOp::IArith {
+                    op: IOp::Mul,
+                    d: page_index,
+                    a: page_index,
+                    b: scale,
+                });
+                // `row_within`: ((row % 32) / 16) * (2 * face) + (row % 16) * row_bytes.
+                let sixteen = scratch.take()?;
+                ops.push(MirOp::Li {
+                    reg: sixteen,
+                    value: 16,
+                });
+                let pair = scratch.take()?;
+                ops.push(MirOp::IArith {
+                    op: IOp::Div,
+                    d: pair,
+                    a: row,
+                    b: sixteen,
+                });
+                ops.push(MirOp::Li {
+                    reg: sixteen,
+                    value: 2 * face,
+                });
+                ops.push(MirOp::IArith {
+                    op: IOp::Mul,
+                    d: pair,
+                    a: pair,
+                    b: sixteen,
+                });
+                ops.push(MirOp::Li {
+                    reg: sixteen,
+                    value: 16,
+                });
+                let low = scratch.take()?;
+                ops.push(MirOp::IArith {
+                    op: IOp::Rem,
+                    d: low,
+                    a: row,
+                    b: sixteen,
+                });
+                ops.push(MirOp::Li {
+                    reg: sixteen,
+                    value: row_bytes,
+                });
+                ops.push(MirOp::IArith {
+                    op: IOp::Mul,
+                    d: low,
+                    a: low,
+                    b: sixteen,
+                });
+                ops.push(MirOp::IArith {
+                    op: IOp::Add,
+                    d: low,
+                    a: low,
+                    b: pair,
+                });
+                ops.push(MirOp::IArith {
+                    op: IOp::Add,
+                    d: index,
+                    a: low,
+                    b: page_index,
+                });
+                scratch.give(low);
+                scratch.give(pair);
+                scratch.give(sixteen);
+                scratch.give(row);
+                scratch.give(page_index);
+                ops.push(MirOp::Li {
+                    reg: scale,
+                    value: 16,
+                });
+                ops.push(MirOp::IArith {
+                    op: IOp::Div,
+                    d: index,
+                    a: index,
+                    b: scale,
+                });
+            } else {
+                ops.push(MirOp::Li {
+                    reg: scale,
+                    value: page_bytes / 16,
+                });
+                ops.push(MirOp::IArith {
+                    op: IOp::Mul,
+                    d: index,
+                    a: index,
+                    b: scale,
+                });
+            }
             for op in ops {
                 m.push(core, op);
             }

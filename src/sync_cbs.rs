@@ -1212,7 +1212,11 @@ impl Kernel {
                             }
                             common += 1;
                         }
-                        if common >= stack.len() || common >= consumer.stack.len() {
+                        // The write must be in a loop below the shared scope; the
+                        // read may sit directly in that scope, which is tt-metal's
+                        // compute side (`cb_wait_front(cb, block_tiles)` then
+                        // `block_w` unrolled tile reads, `bmm_large_block_zm.cpp:46-126`).
+                        if common >= stack.len() {
                             not_a_fill = Some("a write is not in a loop below the read's scope");
                             continue;
                         }
@@ -1227,9 +1231,17 @@ impl Kernel {
                             not_a_fill = Some("the producer loop has no end");
                             continue;
                         };
+                        // The fill must end before the first read: the reading loop
+                        // when the read is nested below the block's scope, the read
+                        // itself when the read sits directly in it.
+                        let read_at = consumer
+                            .stack
+                            .get(common)
+                            .copied()
+                            .unwrap_or(consumer.at);
                         let (Some(&after), Some(&before)) = (
                             position.get(&publish),
-                            position.get(&consumer.stack[common]),
+                            position.get(&read_at),
                         ) else {
                             return Err(ttStatus::TT_INTERNAL_BUG);
                         };
@@ -2982,8 +2994,13 @@ fn same_scope(k: &Kernel, a: OpId, b: OpId) -> Result<bool, ttStatus> {
     if ba == bb {
         return Ok(true);
     }
+    // Two run-time bounds are the same scope: the mover rebuilds every loop per
+    // segment, so a producer loop and its consumer never share an id, but a
+    // run-time bound folds to `None` on both sides and the rest of this pass
+    // already keys scopes that way (`read_keys`/`producer_paths`, `scope_key`).
     Ok(match (k.const_i32(*ba), k.const_i32(*bb)) {
         (Some(x), Some(y)) => x == y,
+        (None, None) => true,
         _ => false,
     })
 }
@@ -3726,10 +3743,10 @@ copy 32,32 %out [0] = %bo [0]
     }
 
     /// No publish before the body: trip 0's read waits for a push only the
-    /// trip's own write makes. The fill rule refuses the fully prologue-less
-    /// shape first (`TT_TODO_CB_READ_OUTSIDE_LOOP`: no producing loop ends
-    /// before the read); `check_hazards` is the backstop for the page-specific
-    /// remainder, pinned next.
+    /// trip's own write makes. The fill rule now owns the outside-the-loop read
+    /// (the write loop ends before it, so the block is the writes' trip count)
+    /// and refuses it on capacity: four trips into a one-page cb
+    /// (`TT_ERROR_CB_UNBALANCED`, "a fill is written once and must fit").
     #[test]
     fn a_loop_carried_spill_without_a_prologue_is_refused() {
         let text = "\
@@ -3754,7 +3771,7 @@ copy 32,32 %out [0] = %bo [0]
 ";
         assert_eq!(
             balance(text),
-            Err(ttStatus::TT_TODO_CB_READ_OUTSIDE_LOOP),
+            Err(ttStatus::TT_ERROR_CB_UNBALANCED),
             "trip 0 self-waits with no prologue publish"
         );
     }
