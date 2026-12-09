@@ -7519,3 +7519,41 @@ decode went from value 0 over to 9932 over (worst 1.22e1 of peak 8.996).
 The `Dst`-width form is the card's behaviour and is restored; the simulator's
 `intermediate_format=0 mismatches late_from_format=5` is therefore a 32-bit-pack
 divergence to record, not a compiler bug to "fix" that way.
+
+## multicast: the operand ring cannot be deeper than one block — `expand` fans out from the cb base, tt-metal from its write pointer
+
+The band (`e2e::a_tt_metal_mcast_kernel_matmuls_a_band`,
+`programs/tt_metal_mcast_bmm.ir`) now runs to completion on the card
+(`b31afdae3`: the expand arrival wait runs at the expand's own nest; lib
+232/232) and its value is exact for a **one-block** operand ring:
+
+    SKAM_DEPTH=1 SKAM_KBLOCKS=2 -> every element 320 = 32*sum(1..4)
+    SKAM_DEPTH=1 SKAM_KBLOCKS=4 -> 1152 = 32*sum(1..8)
+
+At depth 2 the same text returns 448 at kblocks 2, and a one-hot A (one k tile
+= 1) shows the split exactly: the 21 leader cores get 32, the other 99 get
+6176/6144 — never-written L1 pages.  The cause is the fan-out address, not the
+program:
+
+- `lower::push_cb_base` is `LIMIT - SIZE`, page zero, for both the leader's
+  source and every receiver's destination (`expand_to`, "the block: the cb's
+  write pointer" comment there is stale); the only operand is `pages`
+  (`ir.rs:2803` has no offset, `Op::Expand { src, pages, span, from }`).
+- tt-metal multicasts from `dfb_in0.get_write_ptr()`, which advances one block
+  per `cb_push_back`
+  (`reader_bmm_tile_layout_in0_sender_padding_metal2.cpp:311,357,407`), with
+  `MCAST_INPUT_BUFFERING_DEPTH = 2`.
+- Naming the slot in the program cannot close the gap: `load`/`store`/`copy`
+  honour the index (base fixed, `lower.rs:4706`), `expand` ignores it, so the
+  two disagree by one block at depth 2.  Measured: the slot-named program at
+  depth 2 is the 99-core garbage above.
+
+Open, owner's call (IR/MirOp surface): give `Op::Expand`/`ExpandPull` a source
+page offset, or keep the multicast operand ring one block deep (no reader
+read-ahead).
+
+Separate, not yet pinned: at depth 1, kblocks 3 gave 448 instead of 672 in one
+of three runs — 768 wrong elements, one 32-element output row in each of three
+groups of 8 tiles (two cores each), values consistent with the first and last
+k tile of that row contributing zero; a one-hot run at the same shape was exact
+every time.  Rare and nondeterministic; needs its own seam test, not this one.
