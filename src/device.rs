@@ -865,6 +865,15 @@ impl Link {
         }
     }
 
+    /// The window the launch path polls a completion through (its own on the
+    /// card, kept configured for the read; on the simulator the one window).
+    fn poll_window(&self) -> u16 {
+        match self {
+            Link::Sim(_) => WINDOW,
+            Link::Driver(kmd) => kmd.poll_window() as u16,
+        }
+    }
+
     fn is_simulated(&self) -> bool {
         matches!(self, Link::Sim(_))
     }
@@ -1436,9 +1445,17 @@ pub struct Device {
     /// Which chip this is. Chosen by [`Device::open`] from the identity the
     /// target reports, never assumed.
     arch: Architecture,
-    /// The configuration the window is known to hold. The registers are
-    /// write-only, so this is the only record of the current mapping.
-    shadow: Option<(u32, [u32; 3])>,
+    /// The configuration the main TLB window is known to hold. The registers
+    /// are write-only, so this is the only record of the current mapping.
+    ///
+    /// The poll window has its own record below: the launch writes through the
+    /// main window and polls through the poll window, and one shared record
+    /// would be clobbered by the alternation, reconfiguring both every launch.
+    /// The DMA window shares this record, as it did before the poll window
+    /// existed; a DMA transfer is not on the launch path.
+    shadow: Option<(u16, [u32; 3])>,
+    /// The configuration the poll window is known to hold; see [`Device::shadow`].
+    poll_shadow: Option<(u16, [u32; 3])>,
     /// The tile the low-level L1 accessors currently target. Everything is
     /// per tile, so a caller selects one before a per-tile step.
     tile: NocCoord,
@@ -1487,6 +1504,10 @@ pub struct Device {
     /// The next ring slot a launch of the installed module fills
     /// (`runtime::dispatch_launch`): `slot = ring_head % depth`.
     ring_head: u32,
+    /// The grid whose worker list and fan-out rectangles this dispatcher's L1
+    /// already holds, so a later launch of the same grid writes none of them.
+    /// Cleared by a new installation, whose staging overwrites the region.
+    root_plan: Option<[u32; 2]>,
     /// The generation last written into each ring slot, and the last one the
     /// host saw acknowledged (0 = none). A slot whose two words agree was
     /// filled and waited for, so it is reusable without a device read; a slot
@@ -1669,6 +1690,7 @@ impl Device {
             link,
             arch,
             shadow: None,
+            poll_shadow: None,
             tile: NocCoord::new(0, 0).expect("(0, 0) is a NoC coordinate"),
             tiles: Vec::new(),
             columns: 0,
@@ -1682,6 +1704,7 @@ impl Device {
             images: None,
             launch_seq: 0,
             ring_head: 0,
+            root_plan: None,
             ring_filled: Vec::new(),
             ring_acked: Vec::new(),
             placed: Vec::new(),
@@ -3496,6 +3519,17 @@ impl Device {
         Ok(u32::from_le_bytes(b))
     }
 
+    /// Read one dword through the poll window, so a launch's read of its
+    /// completion does not reconfigure the window its record is written
+    /// through. On the simulator this is the one window.
+    pub(crate) fn read32_poll(&mut self, address: u64) -> Result<u32, ttStatus> {
+        let mut b = [0u8; 4];
+        let tile = self.tile;
+        let window = self.link.poll_window();
+        self.window_read_in(window, tile, address, &mut b)?;
+        Ok(u32::from_le_bytes(b))
+    }
+
     /// Write one dword to the tile (an L1 word or a core register).
     pub fn write32(&mut self, address: u64, value: u32) -> Result<(), ttStatus> {
         self.host_l1_bytes = self.host_l1_bytes.saturating_add(4);
@@ -4274,8 +4308,20 @@ impl Device {
     /// Forget the ring's position: the next installation starts at slot 0.
     pub fn reset_ring(&mut self) {
         self.ring_head = 0;
+        self.root_plan = None;
         self.ring_filled.clear();
         self.ring_acked.clear();
+    }
+
+    /// The grid whose worker list and fan-out rectangles are staged.
+    pub fn root_plan(&self) -> Option<[u32; 2]> {
+        self.root_plan
+    }
+
+    /// Record that the worker list and rectangles for `grid` are staged on the
+    /// dispatcher; a later launch of the same grid need not write them again.
+    pub fn note_root_plan(&mut self, grid: [u32; 2]) {
+        self.root_plan = Some(grid);
     }
 
     /// Record that `slot` now holds `generation`, written by this host.
@@ -4624,7 +4670,8 @@ impl Device {
         // Asked once: the loop runs per poll and must stay two reads.
         let debug = crate::runtime::debug_enabled();
         loop {
-            if self.read32(at)? == generation {
+            let word = self.read32_poll(at)?;
+            if word == generation {
                 return Ok(());
             }
             // The lost-done class: B consumes a ring slot by
@@ -4634,13 +4681,21 @@ impl Device {
             // different (nonzero) generation, the generation was consumed and
             // never completed: refuse at once, naming the slot pair, instead of
             // waiting the whole outer bound for a word that cannot change.
+            // `word` is this poll's read; re-reading the same word would only
+            // add a round trip.
             if let Some(expected) = slot_after {
-                let held = self.read32(at)?;
+                let held = word;
                 if held != 0 && held != generation {
                     // Words 253/254 of B's dump block: the host's write pointer
                     // and B's read pointer (`firmware/src/dispatch.rs`).
-                    let wptr = self.read32(mailbox::launch::Mailbox::b().dump_offset(15, 13))?;
-                    let rptr = self.read32(mailbox::launch::Mailbox::b().dump_offset(15, 14))?;
+                    // Through the poll window: this runs on every wait poll
+                    // while the previous slot's done word is still there, and
+                    // a main-window read here would flip the record window to
+                    // read configuration for the next launch's record.
+                    let wptr =
+                        self.read32_poll(mailbox::launch::Mailbox::b().dump_offset(15, 13))?;
+                    let rptr =
+                        self.read32_poll(mailbox::launch::Mailbox::b().dump_offset(15, 14))?;
                     let past = rptr.wrapping_sub(expected);
                     if past != 0 && past < 0x8000_0000 {
                         let phase = self
@@ -4671,7 +4726,7 @@ impl Device {
                     }
                 }
             }
-            if self.read32(mb.status())? == status::PANICKED {
+            if self.read32_poll(mb.status())? == status::PANICKED {
                 let code = self.read32(mb.panic_code())?;
                 let refused = ttStatus::TT_ERROR_PROGRAM_REFUSED;
                 eprintln!(
@@ -5895,7 +5950,11 @@ impl Device {
         } else {
             words
         };
-        if self.shadow == Some((u32::from(window), words)) {
+        // The poll window is compared against its own record, so writing
+        // through one window never invalidates the other's.
+        let poll = window == self.link.poll_window();
+        let current = if poll { self.poll_shadow } else { self.shadow };
+        if current == Some((window, words)) {
             return Ok(());
         }
         // The configuration array is 12 bytes per window on Blackhole
@@ -5908,7 +5967,12 @@ impl Device {
         for (i, word) in words.iter().enumerate() {
             self.bar_write32(base + 4 * i as u64, *word)?;
         }
-        self.shadow = Some((u32::from(window), words));
+        let programmed = Some((window, words));
+        if poll {
+            self.poll_shadow = programmed;
+        } else {
+            self.shadow = programmed;
+        }
         Ok(())
     }
 
@@ -5952,6 +6016,20 @@ impl Device {
         address: u64,
         out: &mut [u8],
     ) -> Result<(), ttStatus> {
+        let window = self.link.window();
+        self.window_read_in(window, tile, address, out)
+    }
+
+    /// [`Device::window_read`] through a named window: the launch path polls
+    /// the completion through its own read-configured window, so the one the
+    /// record is written through keeps the write configuration.
+    fn window_read_in(
+        &mut self,
+        window: u16,
+        tile: NocCoord,
+        address: u64,
+        out: &mut [u8],
+    ) -> Result<(), ttStatus> {
         if self.arch != Architecture::Blackhole {
             return self.link.tile_read(tile, address, out);
         }
@@ -5961,8 +6039,8 @@ impl Device {
             let base = at & !(WINDOW_SIZE - 1);
             let offset = at - base;
             let here = (out.len() - done).min((WINDOW_SIZE - offset) as usize);
-            self.retarget(tile, base, false, STRICT_AXI)?;
-            let bar = self.window_bar_offset() + offset;
+            self.retarget_in(window, tile, base, false, STRICT_AXI)?;
+            let bar = u64::from(window) * WINDOW_SIZE + offset;
             check_bar0(bar, here)?;
             self.link
                 .bulk_read(BAR0_BASE + bar, &mut out[done..done + here]);

@@ -8372,3 +8372,46 @@ cached submit        5.45 us     3.8  us
 ```
 
 The two reads were ~0.9 us each. Sim e2e 141, lib 237, no wedge.
+
+## every launch-path read polls through its own window; zero retargets per launch (card)
+
+A TLB window's configuration names the direction, so a read of the completion
+through the window the record is written through reconfigures it, and the next
+launch's record reconfigures it back. Two things read the main window inside a
+launch and each flipped it: `Pending::is_complete` (called after every submit to
+register the launch's written buffers) read the done word, and `await_word`'s
+lost-done check read B's write and read pointers (`dump_offset(15,13/14)`) on
+every poll while the previous slot's done word was still in the slot. `await_word`
+alone was not the whole flip, which is why a second window with only the done
+read moved nothing.
+
+**The fix is a third TLB window kept in read configuration** (`Kmd::poll_window`,
+Blackhole has 202 2 MiB windows and this uses three). Every read on the launch
+path goes through it: the done word and status in `await_word`, the lost-done
+write/read pointers, and `Pending::is_complete`. The record still goes through
+the main window in write configuration. Each window has its own shadow record
+(`shadow` / `poll_shadow`), because one shared record is clobbered by the
+alternation; a `HashMap`-keyed single record was measured and cost ~0.45 us on
+the record path, so two explicit `Option`s are used.
+
+**Datum: zero TLB programs per launch after the first.** With an instrumented
+counter, the row's timed launches went from 2 configurations per launch (the
+record's write plus one launch-path read) to **0**: "tlb programs so far" is
+constant across every launch once the poll window holds the done word's page.
+All launch-path addresses (done word `0x4..`, status `0x20000`, B's dump words)
+are in the same 2 MiB page of the dispatcher's L1, so the poll window is
+programmed once for the life of the ring.
+
+**Card datums.**
+
+```
+                                  before        after
+row record window                 3.28-3.40 us  2.68-2.74 us
+row cached submit                 4.0-4.2 us    3.48-3.51 us
+ring cached submit (wrapped)      3.73-3.85 us  3.16-3.32 us
+ring record window                3.03-3.18 us  2.45-2.52 us
+row wall                          0.172 ms      0.169 ms   (17.9 TFLOP/s)
+```
+
+Forcing a retarget on every record write (a diagnostic switch, removed) cost
+0.55 us, which is the size of the saving. Sim e2e 141, lib 237, no wedge.

@@ -647,6 +647,13 @@ pub struct Kmd {
     /// The window the PCIe DMA engine hands its destination address in; see
     /// [`Kmd`]'s construction.
     dma_window: u32,
+    /// The window the launch path polls a launch's completion through. A
+    /// window's configuration names the direction (read or write), so polling
+    /// through the one the record is written through retargets it twice per
+    /// launch. This window stays configured for the read: the done word of
+    /// every ring slot is in the same 2 MiB page of the dispatcher's L1, so
+    /// after the first launch it is never reconfigured.
+    poll_window: u32,
 }
 
 impl Kmd {
@@ -816,6 +823,24 @@ impl Kmd {
             );
             return Err(ttStatus::TT_ERROR_DEVICE);
         }
+        // A third window for polling a launch's completion. The launch writes
+        // its record through `tlb`, and a window's configuration also names
+        // the direction, so a poll through `tlb` would reconfigure it for a
+        // read and the next record would put it back. Polling through its own
+        // read-configured window leaves the write window alone.
+        let mut poll = abi::AllocateTlb {
+            in_size: 2 * 1024 * 1024,
+            ..Default::default()
+        };
+        call(fd.as_fd(), abi::ALLOCATE_TLB, &mut poll)
+            .map_err(|e| failed("allocating the poll's TLB window", e))?;
+        if poll.out_id >= NUM_2MIB_WINDOWS {
+            eprintln!(
+                "libskamandros: the driver handed out poll TLB window {}, which is a 4 GiB window in BAR4; this driver maps BAR0 only",
+                poll.out_id
+            );
+            return Err(ttStatus::TT_ERROR_DEVICE);
+        }
 
         Ok(Kmd {
             bar0,
@@ -824,6 +849,7 @@ impl Kmd {
             fd,
             window: tlb.out_id,
             dma_window: dma.out_id,
+            poll_window: poll.out_id,
         })
     }
 
@@ -835,6 +861,12 @@ impl Kmd {
     /// The window the PCIe DMA engine writes through, allocated for it alone.
     pub fn dma_window(&self) -> u32 {
         self.dma_window
+    }
+
+    /// The window the launch path polls a completion through, allocated for it
+    /// alone and kept configured for the read.
+    pub fn poll_window(&self) -> u32 {
+        self.poll_window
     }
 
     /// Allocate a pinned host buffer the PCIe DMA engine can read.

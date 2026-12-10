@@ -963,7 +963,7 @@ impl Pending {
                 Cell::Ack { tile, generation } => {
                     device.select(tile);
                     let mb = mailbox::launch::Mailbox::b();
-                    if device.read32(mb.ack())? != generation {
+                    if device.read32_poll(mb.ack())? != generation {
                         return Ok(false);
                     }
                 }
@@ -974,7 +974,7 @@ impl Pending {
                     ..
                 } => {
                     device.select(tile);
-                    if device.read32(u64::from(at))? != generation {
+                    if device.read32_poll(u64::from(at))? != generation {
                         return Ok(false);
                     }
                 }
@@ -2314,24 +2314,32 @@ fn run_begin(
         }
         device.select(dispatcher);
         let mark = timing.started();
-        device.stage_words(u64::from(groups_at), &worker_list)?;
-        device.stage_words(
-            descriptor_at(DESC_WORKERS),
-            &[groups_at, worker_list.len() as u32],
-        )?;
-        // The worker set changes with the grid even when the ring does not, so
-        // the fan-out rectangles are restaged beside the list: a 1x1 launch
-        // installs none, and the next grid's root would otherwise keep its
-        // empty list and fan out to nobody.
-        device.stage_words(u64::from(groups_at + GROUPS_STRIDE), &fan_rect_words)?;
-        device.stage_words(
-            descriptor_at(DESC_FAN_RECTS),
-            &[if fan_rect_words[0] == 0 {
-                0
-            } else {
-                groups_at + GROUPS_STRIDE
-            }],
-        )?;
+        // The list and rectangles are a function of the grid, and the staging
+        // cache compares them word by word when they are unchanged. The
+        // comparison is the whole cost here (the writes are zero bytes), so a
+        // launch of the grid the dispatcher already holds the plan for skips
+        // it. A new installation stages them and records the grid.
+        if device.root_plan() != Some(grid) {
+            device.stage_words(u64::from(groups_at), &worker_list)?;
+            device.stage_words(
+                descriptor_at(DESC_WORKERS),
+                &[groups_at, worker_list.len() as u32],
+            )?;
+            // The worker set changes with the grid even when the ring does not,
+            // so the fan-out rectangles are restaged beside the list: a 1x1
+            // launch installs none, and the next grid's root would otherwise
+            // keep its empty list and fan out to nobody.
+            device.stage_words(u64::from(groups_at + GROUPS_STRIDE), &fan_rect_words)?;
+            device.stage_words(
+                descriptor_at(DESC_FAN_RECTS),
+                &[if fan_rect_words[0] == 0 {
+                    0
+                } else {
+                    groups_at + GROUPS_STRIDE
+                }],
+            )?;
+            device.note_root_plan(grid);
+        }
         timing.add("root list", mark);
         timing.finish("grid prepare");
         // The ring is reused, so nothing of this module is staged -- but the
@@ -2405,6 +2413,7 @@ fn run_begin(
             )?;
             device.l1_fence()?;
             device.stage_words(descriptor_at(DESC_RING_WPTR), &[1])?;
+            device.note_root_plan(grid);
             device.advance_ring(1);
             crate::device::note_launch(crate::device::LaunchRecord {
                 seq: 0,
@@ -2620,7 +2629,9 @@ fn dispatch_launch(
         reuse: true,
     });
     device.note_slot_filled(slot, generation);
-    Ok(Pending::slot(dispatcher, done_at, generation, written, slot))
+    Ok(Pending::slot(
+        dispatcher, done_at, generation, written, slot,
+    ))
 }
 
 /// The enables bit of each role, in thread order.
