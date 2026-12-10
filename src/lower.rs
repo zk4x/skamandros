@@ -4992,6 +4992,37 @@ fn page_offset(
     // 32x32 tile; `load 1,32 %x = %cb[4]` is its fifth row). There is one
     // address form: `base + index * unit_bytes`. The fifo pointer paces the
     // circular-buffer operations; it does not address.
+    //
+    // A unit narrower than a page names one element (`1,1`) or one column
+    // (`32,1`) *inside* the page, so its byte offset is `index * element_bytes`
+    // and the page is `index * unit_elements / page_elements`; the byte inside
+    // a tile page is the tiled order's (`llk_unpack_A.h` reads the page's own
+    // placement, and `cb_page` in `sync_cbs` counts pages the same way).
+    let scalar = unit == crate::ir::RegShape::Scalar;
+    let column = unit == crate::ir::RegShape::Column;
+    let unit_byte = |n: u32| -> Result<u32, ttStatus> {
+        let bytes = if scalar && page_unit == crate::ir::RegShape::Tile {
+            // Element `n` is row `n/32`, column `n%32`, of the tiled page.
+            row_byte(n / 32)?.checked_add(
+                (n % 32)
+                    .checked_mul(el)
+                    .ok_or(ttStatus::TT_ERROR_PARAM_OFFSET_OVERFLOW)?,
+            )
+        } else if scalar {
+            // A row or column page is a linear run of elements.
+            n.checked_mul(el)
+        } else if column && page_unit == crate::ir::RegShape::Tile {
+            // Column `n` starts in face `(n%32)/16`, element column `n%16`.
+            (n / 32)
+                .checked_mul(page_bytes)
+                .and_then(|b| b.checked_add(((n % 32) / 16).checked_mul(face)?))
+                .and_then(|b| b.checked_add((n % 16).checked_mul(el)?))
+        } else {
+            // A column page holds one column a page, so the index is the page.
+            n.checked_mul(page_bytes)
+        };
+        bytes.ok_or(ttStatus::TT_ERROR_PARAM_OFFSET_OVERFLOW)
+    };
     match k.const_i32(offset) {
         Some(n) if n >= 0 => {
             // A constant page index is a byte offset: `push_unpack_base` /
@@ -4999,13 +5030,19 @@ fn page_offset(
             let n = u32::try_from(n)
                 .ok()
                 .ok_or(ttStatus::TT_ERROR_PARAM_OFFSET_OVERFLOW)?;
-            if narrow {
-                row_byte(n).map(|bytes| (bytes, None))
-            } else {
-                n.checked_mul(page_bytes)
-                    .map(|bytes| (bytes, None))
-                    .ok_or(ttStatus::TT_ERROR_PARAM_OFFSET_OVERFLOW)
+            let bytes = if narrow { row_byte(n)? } else { unit_byte(n)? };
+            // The unpacker and packer name L1 in 16-byte units, so a byte
+            // offset they cannot express is not a page at all: element 1 of a
+            // 4-byte page row is 4 bytes, and the hardware would read element 0.
+            if (scalar || column) && bytes % 16 != 0 {
+                eprintln!(
+                    "libskamandros: {}: a {} access names {n} of a {dtype:?} page, byte {bytes}, which is not a multiple of the 16-byte unit the unpacker addresses; the element is not placeable",
+                    ttStatus::TT_ERROR_BUFFER_OFFSET_OVERFLOW,
+                    if scalar { "scalar" } else { "column" },
+                );
+                return Err(ttStatus::TT_ERROR_BUFFER_OFFSET_OVERFLOW);
             }
+            Ok((bytes, None))
         }
         _ => {
             // A run-time index: `index * page_units`, added to the same base.
@@ -5131,6 +5168,50 @@ fn page_offset(
                     a: index,
                     b: scale,
                 });
+            } else if scalar && page_unit != crate::ir::RegShape::Tile {
+                // A scalar index names elements, so the byte offset is
+                // `index * element_bytes`; the register counts 16-byte units,
+                // so it is expressible only when that offset is a multiple of
+                // sixteen. `Kernel::alignment` proves it from the index's
+                // stride (`%ln = %v * 4` of 4-byte elements is 16 a step) and
+                // refuses a bare induction variable.
+                let stride = k.alignment(offset).saturating_mul(el);
+                if stride % 16 != 0 {
+                    eprintln!(
+                        "libskamandros: {}: a scalar access names an element of a {dtype:?} page whose byte offset is a multiple of only {stride}, not the 16 bytes the unpacker addresses; the element is not placeable",
+                        ttStatus::TT_ERROR_BUFFER_OFFSET_OVERFLOW,
+                    );
+                    return Err(ttStatus::TT_ERROR_BUFFER_OFFSET_OVERFLOW);
+                }
+                ops.push(MirOp::Li {
+                    reg: scale,
+                    value: el,
+                });
+                ops.push(MirOp::IArith {
+                    op: IOp::Mul,
+                    d: index,
+                    a: index,
+                    b: scale,
+                });
+                ops.push(MirOp::Li {
+                    reg: scale,
+                    value: 16,
+                });
+                ops.push(MirOp::IArith {
+                    op: IOp::Div,
+                    d: index,
+                    a: index,
+                    b: scale,
+                });
+            } else if scalar || column && page_unit == crate::ir::RegShape::Tile {
+                // An element or column inside a tile page sits at the tiled
+                // order's byte; nothing names one at a run-time index yet.
+                eprintln!(
+                    "libskamandros: {}: a run-time {} index into a tile page has no byte placement yet",
+                    ttStatus::TT_TODO_ACCESS_SHAPE,
+                    if scalar { "scalar" } else { "column" },
+                );
+                return Err(ttStatus::TT_TODO_ACCESS_SHAPE);
             } else {
                 ops.push(MirOp::Li {
                     reg: scale,
@@ -12939,6 +13020,7 @@ endloop
         crate::compile::compile(&k, crate::mir::Target::Blackhole)
             .expect("the packed-scale gather compiles");
     }
+
     /// `within` is the span-membership test every `expand` leader and receiver
     /// runs: `1` when `lo <= v <= hi`. It used to check only the upper bound,
     /// so a core below `lo` counted as inside: it then waited as a receiver

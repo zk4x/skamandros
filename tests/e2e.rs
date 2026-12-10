@@ -9422,10 +9422,7 @@ fn mcast_bmm_tiled(
         )
         .replace(
             "%interm = buffer bf16 32,2048",
-            &format!(
-                "%interm = buffer bf16 32,{}",
-                32 * in_pages
-            ),
+            &format!("%interm = buffer bf16 32,{}", 32 * in_pages),
         )
         .replace(
             "%bc = buffer bf16 32,2048",

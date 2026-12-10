@@ -7851,3 +7851,62 @@ Open compiler hole this exposed (not yet closed): the compiler accepted
 The indexing model makes the index a page of the buffer, so an index that can
 reach past `num_pages` must be refused by name at compile time (or the shape
 made inexpressible), never written out of range.
+
+### §band: a page index past its cb is refused at compile time (`sync_cbs::check_page_bounds`)
+
+The wedge's *mechanism* is now a compile-time refusal, not a value that is
+later written out of range. tt-metal has the same check as a run-time assert:
+`cb_access_within_bounds` is
+`fifo_rd_ptr + (start_tile_index + num_tiles) * fifo_page_size <= fifo_limit`
+(`tt_metal/hw/inc/internal/circular_buffer_interface.h:132`), called from
+`llk_unpack_A_api.h:105` as `LLK_ASSERT(cb_access_within_bounds(...), "Indexed
+tile read exceeds CB boundary")` -- a run-time assert only because tt-metal's
+index is a run-time value. Here the index is an IR value, so the same bound is
+proved at compile time.
+
+Where: `sync_cbs::check_page_bounds`, beside `check_block_reads` and
+`check_cbs_balanced` in `apply_edits` -- one walk of the loop nest, the check's
+bound from interval arithmetic (`range_of`): an induction variable is
+`0..bound-1`, `%x % c` is `0..c-1`, add/sub/mul and a division by an exact
+positive constant are interval arithmetic, and anything else is
+"unprovable". Every `load`/`store`/`copy`/`expand` cb side must satisfy
+`page + pages_moved <= len`, else `TT_ERROR_CB_BLOCK` -- the status whose own
+doc already said "a page index the program names does not fit the block".
+
+Two rules the corpus pinned:
+
+- **The index counts the page when the unit is a page or larger, and a
+  row/element/column inside the page when it is narrower.** `load 32,32 %cb[4]`
+  is the fifth tile and `load 64,64 %cb[4]` the fifth *block of pages* (the
+  band's `%sp0 = subl * %sbt` is a page count), while `load 1,32 %cb[4]` is the
+  fifth row and `load 1,1 %b[4]` the fifth element (`1 * 4 / 32` pages,
+  `32 * 4 / 1024`). `check_page_bounds` divides by
+  `page_elements / unit_elements` only for a narrower unit; otherwise the index
+  *is* the page. Both readings are the same statement: the index is the offset
+  measured in the access's own unit, and a unit of one page or more steps whole
+  pages.
+- **An index the program does not bound is the launch's.** A grid-derived index
+  (`%o0 = grid.x / 128 + 0`, `RING_FOUR_PAGES_RUNTIME`) is in range for the
+  grid its launch names and the compiler cannot know the grid: it is skipped,
+  like tt-metal's run-time assert. Only a bound the program *proves* and that
+  reaches past the cb is refused.
+
+Datum: the band's old tail (`store 64,128 %bc [%spl]`, `%spl` reaches 28 of a
+16-page cb) is refused with
+`cb 13 (None) access at 351 reaches page 48 for 4 page(s) of a 16-page cb`; the
+committed tail (`[%spl0]`, 12 + 4 = 16) compiles and is exact on the card at
+kblocks 2..6 and the default. `cargo test --lib` 235 green,
+`cargo test --test e2e` on the vendored simulator 141 green.
+
+`check_page_bounds` and the 16-byte unit. The unpacker and packer name L1 in
+16-byte units (`_llk_unpack_A_` writes `fifo_rd_ptr - 1` straight into
+`THCON_SEC0_REG3_Base_address`, `llk_unpack_A.h:439-446`), so a *constant*
+offset that is not a multiple of 16 has no address; `emit_cb_base` already
+refused it, and `page_offset` now places a scalar unit at
+`index * element_bytes` (it used to scale the whole page: `%ln * 128` instead
+of `%ln * 4`) and refuses an unprovable 16-congruence with `Kernel::alignment`
+(a divisibility fact, not an interval: `%ln = %v * 4` of f32 is 16 bytes a
+step). There is **no 64-byte requirement on an L1 read**; the 64-byte
+congruence is the NoC/DRAM request rule (`lower.rs`, "A request's two
+addresses must be congruent mod 64 for a read"), i.e. `copy`, not
+`load`/`store`.

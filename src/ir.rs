@@ -1377,6 +1377,46 @@ impl Kernel {
         }
     }
 
+    /// The largest power of two that divides every value `value` can take; 1
+    /// when nothing proves more.
+    ///
+    /// A cb access's index is a byte offset in the unpacker's and packer's
+    /// 16-byte units, so an index that names an *element* or a *column* rather
+    /// than a whole page (a `1,1` or `32,1` unit) has a byte offset of
+    /// `index * element_bytes`, which the hardware can only express when it is
+    /// a multiple of sixteen. This is the fact that proves it: `%ln = %v * 4`
+    /// of 4-byte elements is sixteen bytes a step, so `%ln * 4` is 16-aligned;
+    /// a bare induction variable is not, and the access is refused.
+    pub fn alignment(&self, value: OpId) -> u32 {
+        // Deep enough for any congruence a 16-byte unit needs, and small enough
+        // that the products below never overflow.
+        const CAP: u32 = 1 << 20;
+        match self.op(value) {
+            Some(Op::Const {
+                dtype: DType::I32,
+                bits,
+            }) => {
+                let n = (*bits as i32).unsigned_abs();
+                if n == 0 {
+                    return CAP;
+                }
+                (1u32 << n.trailing_zeros()).min(CAP)
+            }
+            Some(Op::Binary { op, a, b }) => match op {
+                BOp::Mul => self
+                    .alignment(*a)
+                    .saturating_mul(self.alignment(*b))
+                    .min(CAP),
+                // `a + b` and `a - b` are as divisible as the less divisible of
+                // the two; both are powers of two, so the minimum is the gcd.
+                BOp::Add | BOp::Sub => self.alignment(*a).min(self.alignment(*b)),
+                _ => 1,
+            },
+            Some(Op::Cast { src, .. } | Op::Bitcast { src, .. }) => self.alignment(*src),
+            _ => 1,
+        }
+    }
+
     /// What `value` is, recomputed from its defining op.
     ///
     /// The walk is bottom-up over the ops in program order, so a chain of `n`

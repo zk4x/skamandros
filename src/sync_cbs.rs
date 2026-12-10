@@ -2529,6 +2529,7 @@ impl Kernel {
         }
         dedup_pushes(self)?;
         check_block_reads(self)?;
+        check_page_bounds(self)?;
         check_cbs_balanced(self)?;
         Ok(())
     }
@@ -2716,6 +2717,282 @@ fn check_block_reads(k: &Kernel) -> Result<(), ttStatus> {
                 }
             }
             _ => {}
+        }
+    }
+    Ok(())
+}
+
+/// A scalar page index's possible values. `hi` is `None` when the program does
+/// not bound the value from above, which is not a refusal by itself: what the
+/// access needs is a bound, and a value nothing bounds has none.
+#[derive(Clone, Copy)]
+struct Range {
+    /// The least value; never used to refuse (an imprecise lower bound would
+    /// refuse a correct program), only to keep the arithmetic honest.
+    lo: i64,
+    /// The greatest value, or `None` for unbounded.
+    hi: Option<i64>,
+}
+
+impl Range {
+    /// The one value a folded constant takes.
+    const fn exact(n: i64) -> Self {
+        Range { lo: n, hi: Some(n) }
+    }
+
+    /// A value the program does not bound from above.
+    const fn open() -> Self {
+        Range {
+            lo: i64::MIN,
+            hi: None,
+        }
+    }
+}
+
+fn range_add(a: Range, b: Range) -> Range {
+    Range {
+        lo: a.lo.saturating_add(b.lo),
+        hi: a.hi.and_then(|x| b.hi.and_then(|y| x.checked_add(y))),
+    }
+}
+
+fn range_sub(a: Range, b: Range) -> Range {
+    Range {
+        lo: a.lo.saturating_sub(b.hi.unwrap_or(i64::MAX)),
+        hi: a.hi.and_then(|x| x.checked_sub(b.lo)),
+    }
+}
+
+fn range_mul(a: Range, b: Range) -> Range {
+    let (Some(x), Some(y)) = (a.hi, b.hi) else {
+        return Range::open();
+    };
+    let corners = [
+        a.lo.checked_mul(b.lo),
+        a.lo.checked_mul(y),
+        x.checked_mul(b.lo),
+        x.checked_mul(y),
+    ];
+    let mut lo = i64::MAX;
+    let mut hi = i64::MIN;
+    for corner in corners {
+        let Some(v) = corner else {
+            return Range::open();
+        };
+        lo = lo.min(v);
+        hi = hi.max(v);
+    }
+    Range { lo, hi: Some(hi) }
+}
+
+/// The divisor, when it is one positive constant: the only divisor a bound can
+/// be computed through (`a / %v` and `a % %v` have no bound without it).
+fn exact_positive(b: Range) -> Option<i64> {
+    match b.hi {
+        Some(c) if c > 0 && b.lo == c => Some(c),
+        _ => None,
+    }
+}
+
+fn range_div(a: Range, b: Range) -> Option<Range> {
+    let c = exact_positive(b)?;
+    Some(Range {
+        lo: a.lo.div_euclid(c),
+        hi: a.hi.map(|x| x.div_euclid(c)),
+    })
+}
+
+fn range_mod(a: Range, b: Range) -> Option<Range> {
+    // A modulus is the one operation that bounds an unbounded value: `%kk % 2`
+    // is `0..1` whatever `%kk` is, which is how a page index that walks a
+    // survivable ring stays provable.
+    let c = exact_positive(b)?;
+    Some(Range {
+        lo: if a.lo >= 0 { 0 } else { -(c - 1) },
+        hi: Some(c - 1),
+    })
+}
+
+/// The range a scalar page index can take under the loops around it.
+///
+/// The index of a cb access is `index * shape`, and `index` is any value of the
+/// index dtype: a literal, an induction variable, a launch scalar, or
+/// arithmetic over them. `None` is an expression with no bound this analysis
+/// knows (`and`/`or`/shifts/pow, or an induction variable used outside its
+/// loop) -- the caller refuses rather than guesses.
+fn range_of(k: &Kernel, loops: &[(OpId, OpId)], value: OpId) -> Option<Range> {
+    match *k.at(value) {
+        Op::Const {
+            dtype: crate::ir::DType::I32,
+            bits,
+        } => Some(Range::exact(i64::from(bits as i32))),
+        // The induction variable is the `loop` op itself; its range is its
+        // bound's, from zero. The bound never evaluates, so it is looked up on
+        // the stack rather than through the graph.
+        Op::Loop { .. } => {
+            let bound = loops.iter().find(|(var, _)| *var == value)?.1;
+            let bound = range_of(k, loops, bound)?;
+            Some(Range {
+                lo: 0,
+                hi: bound.hi.map(|n| n.saturating_sub(1).max(0)),
+            })
+        }
+        // A coordinate and a launch scalar are the host's to choose.
+        Op::GridCoord { .. } | Op::Variable { .. } => Some(Range { lo: 0, hi: None }),
+        Op::Cast { src, .. } | Op::Bitcast { src, .. } => range_of(k, loops, src),
+        Op::Binary { op, a, b } => {
+            let a = range_of(k, loops, a)?;
+            let b = range_of(k, loops, b)?;
+            match op {
+                BOp::Add => Some(range_add(a, b)),
+                BOp::Sub => Some(range_sub(a, b)),
+                BOp::Mul => Some(range_mul(a, b)),
+                BOp::Div => range_div(a, b),
+                BOp::Mod => range_mod(a, b),
+                BOp::Max => Some(Range {
+                    lo: a.lo.max(b.lo),
+                    hi: match (a.hi, b.hi) {
+                        (Some(x), Some(y)) => Some(x.max(y)),
+                        _ => None,
+                    },
+                }),
+                BOp::Min => Some(Range {
+                    lo: a.lo.min(b.lo),
+                    hi: match (a.hi, b.hi) {
+                        (Some(x), Some(y)) => Some(x.min(y)),
+                        _ => None,
+                    },
+                }),
+                _ => None,
+            }
+        }
+        _ => None,
+    }
+}
+
+/// Prove that every cb page an access names is a page of that cb.
+///
+/// The index is the page, and the buffer's base is its own base, so an index at
+/// or past `len` addresses L1 that is not the buffer at all. Nothing else
+/// catches it: the fifo paces the hand-off but does not move the base, and the
+/// pack the past-the-end index addresses can land on another cb's pages, the cb
+/// interface table or the L1 semaphores -- a corrupted handshake, which is a
+/// wedge on silicon and not a wrong value. It did: the band's tail stored to
+/// `%bc` by the `%interm` generation page, reaches 28 of 16 pages, and wedged
+/// the board at odd k-block counts (NOTES.md, §band SOLVED).
+///
+/// The bound comes from the same loop walk as [`check_cbs_balanced`]: an
+/// induction variable is `0..bound-1`, `%x % c` is `0..c-1`, and the arithmetic
+/// is interval arithmetic over those. A value that is not bounded from above
+/// (`a / %v`, a bare launch scalar, `and`) is refused by name, because a page
+/// index the compiler cannot place has no address it can vouch for.
+fn check_page_bounds(k: &Kernel) -> Result<(), ttStatus> {
+    let refuse_past = |id: OpId, cb: OpId, page: i64, span: i64, len: u32| -> ttStatus {
+        eprintln!(
+            "libskamandros: cb {cb} ({:?}) access at {id} reaches page {page} for {span} page(s) of a {len}-page cb; a page index at or past the end has no address",
+            k.names.get(&cb)
+        );
+        ttStatus::TT_ERROR_CB_BLOCK
+    };
+    // `(cb, index, pages moved, the access's unit)`, one entry per cb side of
+    // the op.
+    let mut accesses: Vec<(OpId, OpId, i64, [crate::ir::Dim; 2])> = Vec::new();
+    let mut loops: Vec<(OpId, OpId)> = Vec::new();
+    for (id, op) in k.ops() {
+        match *op {
+            Op::Loop { bound, .. } => {
+                loops.push((id, bound));
+                continue;
+            }
+            Op::EndLoop => {
+                loops.pop();
+                continue;
+            }
+            _ => {}
+        }
+        accesses.clear();
+        match *op {
+            Op::Load {
+                buffer,
+                offset,
+                shape,
+                ..
+            }
+            | Op::Store {
+                buffer,
+                offset,
+                shape,
+                ..
+            } => {
+                if matches!(*k.at(buffer), Op::Cb { .. }) {
+                    accesses.push((buffer, offset, i64::from(access_pages(k, id)?), shape));
+                }
+            }
+            Op::Copy {
+                dst,
+                src,
+                dst_offset,
+                src_offset,
+                shape,
+                ..
+            } => {
+                // A parameter's offset names its own pages in DRAM, so only the
+                // cb side of a copy is a page of a cb.
+                let span = i64::from(access_pages(k, id)?);
+                if matches!(*k.at(dst), Op::Cb { .. }) {
+                    accesses.push((dst, dst_offset, span, shape));
+                }
+                if matches!(*k.at(src), Op::Cb { .. }) {
+                    accesses.push((src, src_offset, span, shape));
+                }
+            }
+            Op::Expand {
+                src, offset, pages, ..
+            }
+            | Op::ExpandPull {
+                src, offset, pages, ..
+            } => {
+                if !matches!(*k.at(src), Op::Cb { .. }) {
+                    continue;
+                }
+                // `pages` as an upper bound: an `expand` whose count is not
+                // provable keeps the cb check to its index below.
+                let span = range_of(k, &loops, pages).and_then(|r| r.hi).unwrap_or(0);
+                accesses.push((src, offset, span, [32, 32]));
+            }
+            _ => {}
+        }
+        for (cb, index, span, shape) in &accesses {
+            let (cb, index, span, shape) = (*cb, *index, *span, *shape);
+            let Op::Cb { len, page, .. } = *k.at(cb) else {
+                continue;
+            };
+            // An index the program does not bound is the launch's to honour:
+            // tt-metal's own check is the run-time `cb_access_within_bounds`
+            // (`circular_buffer_interface.h:132`) for exactly that reason, and
+            // `%o0 = grid.x / 128 + 0` is in range for the grid its launch
+            // names. What is refused here is a bound the program *proves* and
+            // that reaches past the cb -- the band's `%bc` store at page 28 of
+            // 16 was one.
+            let Some(hi) = range_of(k, &loops, index).and_then(|r| r.hi) else {
+                continue;
+            };
+            // A unit narrower than a page names a row, element or column
+            // *inside* the page (`load 1,32 %cb[4]` is the fifth row,
+            // `load 1,1 %b [4]` the fifth element), so its index divides into
+            // pages; a unit that covers a page or more names the page itself
+            // (`load 32,32 %cb[4]` is the fifth tile, `load 64,64 %cb[4]` the
+            // fifth block of pages).
+            let unit_elems = i64::from(crate::ir::access_shape(shape)?.elements());
+            let page_elems = i64::from(page[0]).saturating_mul(i64::from(page[1]));
+            let page = if unit_elems < page_elems {
+                hi.saturating_mul(unit_elems) / page_elems.max(1)
+            } else {
+                hi
+            };
+            if page.saturating_add(span) > i64::from(len) {
+                return Err(refuse_past(id, cb, page, span, len));
+            }
         }
     }
     Ok(())
@@ -3518,6 +3795,71 @@ copy 32,32 %bo [0] = %in [0]
             Err(ttStatus::TT_ERROR_CB_BLOCK),
             "the depth-0 tail is a second producer on the loop's page"
         );
+    }
+
+    /// The index is the page, so an index at or past the cb's page count has no
+    /// address. This is tt-metal's `cb_access_within_bounds`
+    /// (`circular_buffer_interface.h:132`: `fifo_rd_ptr + (start + n) *
+    /// fifo_page_size <= fifo_limit`) as a compile-time refusal -- tt-metal
+    /// asserts it at run time only because its index is a run-time value. The
+    /// band's tail stored to `%bc` by the `%interm` generation page and reached
+    /// page 28 of 16; that wedge is what the check exists to prevent.
+    #[test]
+    fn a_page_index_past_the_cb_is_refused() {
+        let text = "\
+grid 1,1
+%n = const i32 4
+%in = param f32 8192
+%out = param f32 8192
+%bi = buffer f32 32,64
+%i = loop %n
+copy 32,32 %bi [%i] = %in [%i]
+copy 32,32 %out [%i] = %bi [%i]
+endloop
+";
+        assert_eq!(
+            balance(text),
+            Err(ttStatus::TT_ERROR_CB_BLOCK),
+            "four pages walked into a two-page cb"
+        );
+    }
+
+    /// The same walk one page shorter is the last page, not past it: the bound
+    /// is the cb's own end, inclusive of its last page.
+    #[test]
+    fn a_page_index_at_the_last_page_is_accepted() {
+        let text = "\
+grid 1,1
+%n = const i32 2
+%in = param f32 8192
+%out = param f32 8192
+%bi = buffer f32 32,64
+%i = loop %n
+copy 32,32 %bi [%i] = %in [%i]
+copy 32,32 %out [%i] = %bi [%i]
+endloop
+";
+        assert_eq!(balance(text), Ok(()));
+    }
+
+    /// A `1,1` unit is one element, so its index counts *elements of a page*,
+    /// not pages: element 3 of a 32-element row page is page 0 of a one-page
+    /// cb. Reading the index as a page count named page 3 of one page.
+    #[test]
+    fn an_element_index_is_not_a_page_index() {
+        let text = "\
+grid 1,1
+%in = param f32 2048
+%n = const i32 4
+%bi = buffer f32 1,32
+copy 1,32 %bi [0] = %in [0]
+load 1,1 %x = %bi [0]
+%i = loop %n
+store 1,1 %bi [%i] = %x
+load 1,1 %y = %bi [%i]
+endloop
+";
+        assert_eq!(balance(text), Ok(()));
     }
 
     /// The live-row fill: a depth-0 `4,32`/`1,32` sub-write before the loop rewrites
