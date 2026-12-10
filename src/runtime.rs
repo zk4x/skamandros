@@ -2623,8 +2623,8 @@ fn dispatch_launch(
     timing.lap("record window");
     device.advance_ring(1);
     timing.finish("cached submit");
-    // The trail entry for this launch: the stall report names the kernel it
-    // was waiting on from here (`device::stall_class`).
+    // The trail entry for this launch, so a report can name the kernel a
+    // launch was running when it stopped answering.
     crate::device::note_launch(crate::device::LaunchRecord {
         seq: 0,
         module: module.hash,

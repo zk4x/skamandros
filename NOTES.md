@@ -8447,3 +8447,32 @@ The write pointer stays. Removing it needs a design change: how B's read
 pointer is reset/reconciled with the host's ring position on every install and
 reuse, so `rptr % depth` is guaranteed to name the slot the host filled next.
 Saving would be one 4-byte strict-ordered store per launch (~0.2-0.3 us).
+
+## The 1x10 wedge stops the card answering, and the dump held the host while the supply died
+
+The 1x10 grid (`SKAM_NX=1 SKAM_NY=10`) wedges on every run: `await_word (ack or
+ring done)`, generation 1, tile (1,2), `0x4073c` static at 0, status
+`0x57470001` (RUNNING), B phase 10, `PROGRESS` unmoved at `0x208`. Three runs
+took the machine down, and the boot log says when:
+
+```
+run 20:13:46Z  wedge 20:13:51Z  boot ended 20:14:37Z  (46 s after the marker)
+run 20:21:06Z  wedge 20:21:12Z  boot ended 20:22:01Z  (49 s after the marker)
+```
+
+The second run's log shows what those 46 s were: the stall dump, still printing
+at `20:21:58Z`. From the third tile on, every read is `0xffffffff` — the card
+has stopped answering MMIO, so each read blocks instead of failing, and the host
+stays inside the dump with every core still spinning at the busy clock
+(`AICLK 800 -> 1350 MHz, VCORE 728 -> 815 mV`, 21.3 ms settle). The wedge is not
+one role waiting on one word: by the time the dump reaches it, the card is gone.
+
+**Two fixes.** The dump is bounded and the hold comes before it: a timed-out
+launch holds the five cores on every tile (`Device::hold_after_timeout` ->
+`quiesce`), which is tt-metal's `assert_risc_reset(RiscType::ALL)` at
+`LocalChip::close_device` moved to the give-up. **Datum:** the third run ended
+in 7.85 s, printed `the five cores are held in reset on every tile`, and the
+machine stayed up (boot unchanged). `cargo test --lib` 238; sim e2e 141.
+
+The wedge itself is still open, and this dump does not name it: the semaphores
+and site words that would name the wait are the words that read `0xffffffff`.
