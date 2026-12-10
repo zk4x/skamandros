@@ -7965,3 +7965,12 @@ the_benchmark_program_compiles_and_fits (--ignored): ok
 
 `cargo test --lib` 235 green; `cargo test --test e2e` on the vendored
 simulator 141 green.
+
+Timing, same card/run: `the_benchmark_shape_runs_on_the_card` at
+`SKAM_KT=256 SKAM_NOBH=1 SKAM_NOBW=1` is exact (worst relative error 0) and
+reports **0.19 TFLOP/s over 670.470 ms** (3.84 s including the host build and
+the download). That figure is the harness's launch rate, not the kernel's, as
+the earlier entry says. The full K (`SKAM_KT=768`, 96 k blocks) is the recorded
+`KT > 256` value red, unchanged: `(0, 0): 8192 for 24576` -- 256 of 768 tiles,
+the same 256-tile cap that gives 2/3 at 48 blocks -- so it yields no timing and
+is not used to locate anything. No wedge either run.
