@@ -9457,10 +9457,15 @@ fn mcast_bmm_tiled(
 /// fanned out along each row, B read by row 0 and fanned down each column --
 /// the reuse-mcast reader pair, with the block-accumulator compute. K is the
 /// `%kt` launch scalar, so the same text runs any number of k blocks; A's k
-/// tile `j` is the value `j+1` and B is all ones, so a lost, doubled or
-/// misplaced block cannot add up to `32 * sum(1..kt)`.  The accumulator is
-/// tt-metal's 16-bit `Dst`, and every partial sum here is a multiple of 32
-/// below 2048, which bf16 holds exactly.
+/// tile `j` is the power of two `2^(j / in0_block_w)` and B is all ones, so a
+/// lost, doubled or misplaced k block cannot add up to the expected sum.
+/// One value per k block, not per tile, is deliberate: the accumulator is
+/// tt-metal's 16-bit `Dst` (`fp32_dest_acc_en = False`), so the Matrix Unit
+/// rounds to bf16 as it accumulates, and the tile's value must keep *every*
+/// partial exactly representable. A power of two does. The old per-tile `j+1`
+/// is exact only while the partials stay below 2048; the production tiling
+/// (`in0_block_w = 8`, 24 k tiles) reaches 9600, where bf16's unit is 64, and
+/// the card returns 9728 -- the correctly rounded value, not a wiring error.
 ///
 /// It asserts the value. It did not for a while: the run only had to return,
 /// so "the band is exact" was a claim about the launch. With the assertion the
@@ -9521,15 +9526,20 @@ fn a_tt_metal_mcast_kernel_matmuls_a_band() {
     let kt = k / 32;
 
     const ONE_BF16: [u8; 2] = 0x3F80u16.to_le_bytes();
+    // `in0_block_w` tiles share one value and the value doubles per k block:
+    // 1, 2, 4, ... Every partial sum is a multiple of the smallest bf16 unit
+    // it reaches, so a 16-bit `Dst` accumulates it without rounding whatever
+    // k-block count or tile size the launch asks for.
+    let tile_value = |j: usize| -> f32 { (1u32 << (j / kb as usize)) as f32 };
     let mut a: Vec<u8> = Vec::with_capacity(m * k * 2);
     for page in 0..m * k / 1024 {
-        let bits = (((page % kt) + 1) as f32).to_bits() >> 16;
+        let bits = tile_value(page % kt).to_bits() >> 16;
         for _ in 0..1024 {
             a.extend_from_slice(&(bits as u16).to_le_bytes());
         }
     }
     let b: Vec<u8> = ONE_BF16.iter().cycle().take(n * k * 2).copied().collect();
-    let expected = 32.0 * (1..=kt).map(|j| j as f32).sum::<f32>();
+    let expected = 32.0 * (0..kt).map(tile_value).sum::<f32>();
 
     let program = mcast_bmm_tiled(obh, obw, kb, sbh, sbw, nobh, nobw)
         .replace(
@@ -9553,7 +9563,7 @@ fn a_tt_metal_mcast_kernel_matmuls_a_band() {
     // The writer stores `%pc` page by page: page = tile row * ncols + tile
     // column, and a page is its 32x32 tile row-major
     // (`writer_bmm_tile_layout.cpp`). Every element is the whole K sum because
-    // B is all ones and A's tile `j` is `j + 1`.
+    // B is all ones and A's tile `j` is `2^(j / in0_block_w)`.
     let ncols = n / 32;
     for tr in 0..m / 32 {
         for tc in 0..ncols {

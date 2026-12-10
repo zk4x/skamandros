@@ -7910,3 +7910,58 @@ step). There is **no 64-byte requirement on an L1 read**; the 64-byte
 congruence is the NoC/DRAM request rule (`lower.rs`, "A request's two
 addresses must be congruent mod 64 for a read"), i.e. `copy`, not
 `load`/`store`.
+
+### §band production tiling: the red was the 16-bit `Dst`'s rounding, and the test's `j+1` data
+
+The production tiling the benchmark runs -- out block 8x8, subblock 2x4,
+`in0_block_w = 8`, one out block per core on the 12x10 grid -- was red on the
+card at k-block counts >= 3 while 4x4/2x2/`kb=2` was green:
+
+```
+SKAM_OBH=8 SKAM_OBW=8 SKAM_SBH=2 SKAM_SBW=4 SKAM_KB=8 SKAM_KBLOCKS=3 \
+  TT_HARDWARE=1 scripts/card_run.sh --timeout 70 -- \
+  cargo test --test e2e a_tt_metal_mcast_kernel_matmuls_a_band -- --nocapture
+band: 2560x3072x768, tiling 8x8 sub 2x4, 3 k blocks of 8
+  assertion at tests/e2e.rs:9562: (0, 0): left 9728.0, right 9600.0
+```
+
+All 7,864,320 elements were exactly `+128` (`hist {128: ...}`), so it was a
+k-level term, not M/N wiring. Bisection (each a card run): `kb=4` exact,
+`kb=8` red; the subblock shape is irrelevant (sub 4x4 and sub 8x2 both
+`+128`). With all-ones A it is exact; with A = a single nonzero tile it is exact
+for every one of the 24 tiles (each is read exactly once); it scales with the
+data (constant 7 -> `+192`, constant 100 -> `-1024`). So it is arithmetic, not
+addressing: the value is the **correctly rounded bf16 value** of the 16-bit
+`Dst`.
+
+Model that matches the card term for term: round the accumulator to bf16 after
+each 16-element `MVMUL` half, half away from zero -- a 32x32 tile's k reduction
+is two 16-element faces (`_llk_math_matmul_`; `math_fidelity_schedule<HiFi4>(
+Float16_b, Float16_b).phase_count == 1`, so the fidelity phases add nothing,
+but each k face is one `Dst` write). Predicted vs measured: tiles 1..24 ->
+9728; constant 7, 3 blocks -> 5568; constant 100, 3 blocks -> 75776; constant
+100, 2 blocks -> 51200 (exact). This is tt-metal's own configuration:
+`fp32_dest_acc_en = False` in the benchmark (program header,
+`test_benchmark.py:440-530`), i.e. a 16-bit `Dst` that rounds as it accumulates.
+The kernel was right; the **test's data** was not: `j+1` keeps every partial
+below 2048 only at the small tiling. At production the sum is 9600, whose bf16
+unit is 64.
+
+Fix (`tests/e2e.rs`): A's k tile `j` is `2^(j / in0_block_w)` -- one power of
+two per k block -- and the expected sum is `32 * sum` of those. Every partial is
+then a multiple of the smallest unit it reaches, checked under round-to-nearest-
+even, ties-away and truncation for `kb` 2/4/8 and 2..6 k blocks. A lost,
+doubled or misplaced k block still changes the sum (each block has a distinct
+power of two); a permutation of tiles *inside* one block is no longer visible,
+which the recorded failure class (a whole k block) does not need.
+
+Datum, all on the card (`scripts/card_run.sh --timeout 70`, no wedge marker):
+
+```
+production 8x8/2x4/kb=8, kblocks 2..6:  2560x3072x512 .. 1536: exact
+default    4x4/2x2/kb=2,  kblocks 2..6:  1280x1536x128 .. 384: exact
+the_benchmark_program_compiles_and_fits (--ignored): ok
+```
+
+`cargo test --lib` 235 green; `cargo test --test e2e` on the vendored
+simulator 141 green.
