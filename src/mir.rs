@@ -611,9 +611,14 @@ pub enum MirOp {
         /// A run-time page index, already scaled to the interface's units.
         extra: Option<u8>,
     },
-    /// The packer's `Config` bank: the fields a pack's formats and edge mask
-    /// decide.
-    SetPackConfig { dtype: DType, mask: PackMask },
+    /// The packer's `Config` bank: the fields a pack's formats, edge mask and
+    /// L1-accumulate mode decide. `l1_acc` is `Pack_L1_Acc`: the pack adds into
+    /// the destination page instead of overwriting it.
+    SetPackConfig {
+        dtype: DType,
+        mask: PackMask,
+        l1_acc: bool,
+    },
     /// `DEST_TARGET_REG_CFG_PACK_SEC0_Offset`: the `Dst` register and row the
     /// next pack reads its first row from.
     SetPackOffset { reg: Dst, at: u32 },
@@ -1433,8 +1438,18 @@ fn write_op(f: &mut dyn fmt::Write, op: &MirOp) -> fmt::Result {
                 None => Ok(()),
             }
         }
-        MirOp::SetPackConfig { dtype, mask } => {
-            write!(f, "setpackconfig {} {}", dtype.name(), mask_name(mask))
+        MirOp::SetPackConfig {
+            dtype,
+            mask,
+            l1_acc,
+        } => {
+            write!(
+                f,
+                "setpackconfig {} {}{}",
+                dtype.name(),
+                mask_name(mask),
+                if l1_acc { " l1_acc" } else { "" }
+            )
         }
         MirOp::SetPackOffset { reg, at } => write!(f, "setpackoffset {}", dst_addr(reg, at)),
         MirOp::PackRows { rows, last } => {

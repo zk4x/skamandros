@@ -9371,15 +9371,11 @@ fn mcast_bmm_tiled(
         .ok()
         .and_then(|v| v.parse().ok())
         .unwrap_or(1);
-    // `%interm` holds two generations of the block (tt-metal's `intermed0` is
-    // one, and its address follows the cb pointer; here the index names the
-    // page, so the generation is part of the index). The knob names an exact
-    // page count, to walk the ring one page at a time.
+    // tt-metal's `intermed0` is one out block. The middle k blocks add their
+    // partial into it with the packer's L1 accumulate (`store ... += %acc`), so
+    // there is one generation of pages, not a ping-pong.
     let out_block = obh * obw;
-    let in_pages: u32 = std::env::var("SKAM_INTERM_PAGES")
-        .ok()
-        .and_then(|v| v.parse().ok())
-        .unwrap_or(2 * out_block);
+    let in_pages = out_block;
     let (ah, aw) = (sbh * 32, sbw * 32);
     let bk = kb * 32;
     include_str!("../programs/tt_metal_mcast_bmm.ir")
@@ -9456,16 +9452,18 @@ fn mcast_bmm_tiled(
 /// One out block per core (4x4 tiles) over 12x10 cores, A read by column 0 and
 /// fanned out along each row, B read by row 0 and fanned down each column --
 /// the reuse-mcast reader pair, with the block-accumulator compute. K is the
-/// `%kt` launch scalar, so the same text runs any number of k blocks; A's k
-/// tile `j` is the power of two `2^(j / in0_block_w)` and B is all ones, so a
-/// lost, doubled or misplaced k block cannot add up to the expected sum.
-/// One value per k block, not per tile, is deliberate: the accumulator is
-/// tt-metal's 16-bit `Dst` (`fp32_dest_acc_en = False`), so the Matrix Unit
-/// rounds to bf16 as it accumulates, and the tile's value must keep *every*
-/// partial exactly representable. A power of two does. The old per-tile `j+1`
-/// is exact only while the partials stay below 2048; the production tiling
-/// (`in0_block_w = 8`, 24 k tiles) reaches 9600, where bf16's unit is 64, and
-/// the card returns 9728 -- the correctly rounded value, not a wiring error.
+/// `%kt` launch scalar, so the same text runs any number of k blocks. A's k
+/// tile is 1, except the last k block's, which is 32; B is all ones. The middle
+/// blocks accumulate in L1 (`store ... += %acc`, tt-metal's `packer_l1_acc`),
+/// one bf16 add per k block, while the last block is added in the 16-bit `Dst`
+/// after the reload (tt-metal's `enable_reload`) -- so its per-`MVMUL`
+/// increment, `16 * tile`, must stay above the ulp of the accumulated total,
+/// which is why that block is 32 and not 1: with all-ones data the last
+/// block's increments are 16 and are rounded away at 24320, and the result
+/// would be 24576 - 256, indistinguishable from a dropped block. A lost or
+/// doubled k block changes the sum by its own contribution (`32 * in0_block_w`
+/// for a middle block, `32 * 32 * in0_block_w` for the last), so the expected
+/// value is exact and a lost block cannot hide.
 ///
 /// It asserts the value. It did not for a while: the run only had to return,
 /// so "the band is exact" was a claim about the launch. With the assertion the
@@ -9526,20 +9524,20 @@ fn a_tt_metal_mcast_kernel_matmuls_a_band() {
     let kt = k / 32;
 
     const ONE_BF16: [u8; 2] = 0x3F80u16.to_le_bytes();
-    // `in0_block_w` tiles share one value and the value doubles per k block:
-    // 1, 2, 4, ... Every partial sum is a multiple of the smallest bf16 unit
-    // it reaches, so a 16-bit `Dst` accumulates it without rounding whatever
-    // k-block count or tile size the launch asks for.
-    let tile_value = |j: usize| -> f32 { (1u32 << (j / kb as usize)) as f32 };
+    const LAST: [u8; 2] = 0x4200u16.to_le_bytes(); // 32.0
     let mut a: Vec<u8> = Vec::with_capacity(m * k * 2);
     for page in 0..m * k / 1024 {
-        let bits = tile_value(page % kt).to_bits() >> 16;
+        let tile = if page % kt >= kt - kb as usize {
+            &LAST
+        } else {
+            &ONE_BF16
+        };
         for _ in 0..1024 {
-            a.extend_from_slice(&(bits as u16).to_le_bytes());
+            a.extend_from_slice(tile);
         }
     }
     let b: Vec<u8> = ONE_BF16.iter().cycle().take(n * k * 2).copied().collect();
-    let expected = 32.0 * (0..kt).map(tile_value).sum::<f32>();
+    let expected = 32.0 * ((kt - kb as usize) as f32 + 32.0 * kb as f32);
 
     let program = mcast_bmm_tiled(obh, obw, kb, sbh, sbw, nobh, nobw)
         .replace(
@@ -9563,7 +9561,7 @@ fn a_tt_metal_mcast_kernel_matmuls_a_band() {
     // The writer stores `%pc` page by page: page = tile row * ncols + tile
     // column, and a page is its 32x32 tile row-major
     // (`writer_bmm_tile_layout.cpp`). Every element is the whole K sum because
-    // B is all ones and A's tile `j` is `2^(j / in0_block_w)`.
+    // A and B are all ones.
     let ncols = n / 32;
     for tr in 0..m / 32 {
         for tc in 0..ncols {
@@ -9697,15 +9695,36 @@ fn the_benchmark_shape_runs_on_the_card() {
     const ONE: [u8; 2] = 0x3F80u16.to_le_bytes();
     const TWO: [u8; 2] = 0x4000u16.to_le_bytes();
 
-    let a: Vec<u8> = ONE.iter().cycle().take(m * k * 2).copied().collect();
-    let mut b: Vec<u8> = Vec::with_capacity(n * k * 2);
-    for _ in 0..kt {
-        for column in 0..n / 32 {
-            let value = if column % 2 == 0 { ONE } else { TWO };
-            for _ in 0..1024 {
-                b.extend_from_slice(&value);
-            }
+    // The middle k blocks accumulate in L1 (one bf16 add per block); the last
+    // block is added in the 16-bit `Dst` after the reload (tt-metal's
+    // `enable_reload`), so its per-`MVMUL` increment must stay above the ulp of
+    // the accumulated total. All-ones data loses the last block at this K; the
+    // last block's tile is 32 so the value is exact (see the band test).
+    const LAST: [u8; 2] = 0x4200u16.to_le_bytes(); // 32.0
+    let mut a: Vec<u8> = Vec::with_capacity(m * k * 2);
+    for page in 0..m * k / 1024 {
+        let tile = if page % kt >= kt - kb as usize {
+            &LAST
+        } else {
+            &ONE
+        };
+        for _ in 0..1024 {
+            a.extend_from_slice(tile);
         }
+    }
+    let mut b: Vec<u8> = Vec::with_capacity(n * k * 2);
+    // One k tile row (every column tile of that k) repeated for every k tile:
+    // the page order is `k * ncols + column`, so the matrix is that row kt
+    // times.
+    let mut row: Vec<u8> = Vec::with_capacity(n * 2);
+    for column in 0..n / 32 {
+        let value = if column % 2 == 0 { ONE } else { TWO };
+        for _ in 0..1024 {
+            row.extend_from_slice(&value);
+        }
+    }
+    for _ in 0..kt {
+        b.extend_from_slice(&row);
     }
 
     let program = mcast_bmm_tiled(ob, ob, kb, sbh, sbw, nobh as u32, nobw as u32)
@@ -9728,33 +9747,53 @@ fn the_benchmark_shape_runs_on_the_card() {
     // The output is tt-metal's tiled tensor: page = tile row times the row's
     // tile count plus the tile column, and a page is its 32x32 tile row-major
     // (`writer_bmm_tile_layout.cpp` writes `out_tensor` page by page). Reading
-    // the bytes as a flat row-major image would mix tiles.
+    // the bytes as a flat row-major image would mix tiles. Each page is one
+    // value repeated (A is per-k-tile constant and B is per-column constant),
+    // so the full output is checked page against a 2 KiB image: the same
+    // assertion over all `m * n` elements, at memory speed.
     let ncols = n / 32;
+    let tally = (kt - kb as usize) as f64 + 32.0 * kb as f64;
+    let page_of = |value: f64| -> Vec<u8> {
+        let bits = ((value as f32).to_bits() >> 16) as u16;
+        let mut page = Vec::with_capacity(2048);
+        for _ in 0..1024 {
+            page.extend_from_slice(&bits.to_le_bytes());
+        }
+        page
+    };
+    let even = page_of(32.0 * tally);
+    let odd = page_of(64.0 * tally);
+    let mut pages = out.chunks_exact(2048);
     let mut worst = 0.0f64;
     for tr in 0..m / 32 {
         for tc in 0..ncols {
-            let want = if tc % 2 == 0 {
-                32.0 * kt as f64
+            let page = pages.next().expect("the output has every page");
+            let (want_page, want) = if tc % 2 == 0 {
+                (&even, 32.0 * tally)
             } else {
-                64.0 * kt as f64
+                (&odd, 64.0 * tally)
             };
-            for i in 0..1024 {
-                let row = tr * 32 + i / 32;
-                let column = tc * 32 + i % 32;
-                let at = ((tr * ncols + tc) * 1024 + i) * 2;
-                let got = f32::from_bits((u16::from_le_bytes([out[at], out[at + 1]]) as u32) << 16)
-                    as f64;
-                let error = (got - want).abs() / want;
-                if error > worst {
-                    worst = error;
+            if page != want_page.as_slice() {
+                for i in 0..1024 {
+                    let at = i * 2;
+                    let got =
+                        f32::from_bits((u16::from_le_bytes([page[at], page[at + 1]]) as u32) << 16)
+                            as f64;
+                    let error = (got - want).abs() / want;
+                    if error > worst {
+                        worst = error;
+                    }
+                    assert!(
+                        error <= TOLERANCE,
+                        "({}, {}): {got} for {want}, relative error {error}",
+                        tr * 32 + i / 32,
+                        tc * 32 + i % 32
+                    );
                 }
-                assert!(
-                    error <= TOLERANCE,
-                    "({row}, {column}): {got} for {want}, relative error {error}"
-                );
             }
         }
     }
+    assert!(pages.next().is_none(), "the output has no extra page");
     let flops = 2.0 * (m * n * k) as f64;
     eprintln!(
         "the benchmark shape (kt {kt}): worst relative error {worst} of {TOLERANCE}, \
@@ -9778,10 +9817,10 @@ fn the_benchmark_shape_runs_on_the_card() {
 /// the benchmark shape.
 ///
 /// The figure is the harness's, so it is the *launch* rate: `ttLaunch` is on
-/// the clock, install and staging are not. On the card the measured time did not
-/// scale with `SKAM_NW` (one out block a core 82.7 ms, eight 94.4 ms over ten
-/// launches), so a fixed per-launch cost dominates that figure; the kernel's own
-/// rate needs the timestamper, not this loop.
+/// the clock, install and staging are not. At the full shape with the middle k
+/// blocks accumulating in L1 it is 17.67 TFLOP/s over 1.40 s; one out block per
+/// core at the same K is 0.69 TFLOP/s over 0.56 s, so the fixed per-launch cost
+/// still dominates the small shape.
 ///
 /// Card only: the program compiles now, and ttsim then exits the process with
 /// `UnimplementedFunctionality: tensix_unpacr: unpack_to_dst=1 in_data_format=5`

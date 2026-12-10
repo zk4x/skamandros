@@ -645,6 +645,11 @@ pub enum Op {
         buffer: OpId,
         offset: OpId,
         shape: [Dim; 2],
+        /// `+=`: the packer adds the value into the page already in L1 instead
+        /// of overwriting it, tt-metal's `packer_l1_acc`
+        /// (`llk_pack_common.h:225-231`). The page is added in the buffer's
+        /// dtype, once per pack; the program must have written it first.
+        add: bool,
     },
     /// Fill every element of `cb`'s next page with `value`, a scalar constant of
     /// the page's dtype: `fill %ones = %one`.
@@ -1989,6 +1994,7 @@ impl Kernel {
                     buffer,
                     offset,
                     shape,
+                    ..
                 } => {
                     // A `tf32` value is a `Src` operand: it exists only as the
                     // unpacker's view of an `f32` page. The packer has no such
@@ -2832,6 +2838,7 @@ impl Parser {
                                     buffer: dst,
                                     offset: dst_offset,
                                     shape,
+                                    add: false,
                                 });
                             }
                             continue;
@@ -2922,7 +2929,7 @@ impl Parser {
                         } else {
                             self.intern_i32(0)
                         };
-                        t.eq()?;
+                        let add = t.assign()?;
                         let src = self.value(&mut t)?;
                         t.end()?;
                         self.push(Op::Store {
@@ -2930,6 +2937,7 @@ impl Parser {
                             buffer,
                             offset,
                             shape,
+                            add,
                         });
                         continue;
                     }
@@ -3629,13 +3637,15 @@ impl Printer<'_, '_> {
                 buffer,
                 offset,
                 shape,
+                add,
             } => writeln!(
                 self.f,
-                "store {},{} {} [{}] = {}",
+                "store {},{} {} [{}] {} {}",
                 shape[0],
                 shape[1],
                 self.name(buffer),
                 self.name(offset),
+                if add { "+=" } else { "=" },
                 self.name(src)
             ),
             Op::FillCb { cb, value } => {
@@ -3956,6 +3966,27 @@ impl<'a> Tokens<'a> {
         }
         self.at += 1;
         Ok(())
+    }
+
+    /// A `store`'s assignment: `=` overwrites the destination page, `+=` adds
+    /// the packed value into it (the packer's L1 accumulate).
+    fn assign(&mut self) -> Result<bool, ttStatus> {
+        self.skip_space();
+        if self.peek_char() == Some('+') {
+            self.at += 1;
+            self.skip_space();
+            if self.peek_char() != Some('=') {
+                eprintln!(
+                    "libskamandros: `+=` is missing its `=` at {:?}",
+                    self.rest()
+                );
+                return Err(ttStatus::TT_ERROR_PARSE);
+            }
+            self.at += 1;
+            return Ok(true);
+        }
+        self.eq()?;
+        Ok(false)
     }
 
     fn bracket(&mut self, p: &mut Parser) -> Result<OpId, ttStatus> {

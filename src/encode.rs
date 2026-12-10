@@ -2521,7 +2521,7 @@ fn encode_pack(
     // dropped at a loop head, where the previous execution is the loop's own
     // tail rather than the instruction before it (the unpacker's
     // `UnpackState.cfg` keeps the same rule).
-    let mut last_config: Option<(DType, PackMask)> = None;
+    let mut last_config: Option<(DType, PackMask, bool)> = None;
     let mut last_offset: Option<(Dst, u32)> = None;
     let mut loops = Vec::new();
     for op in ops {
@@ -2628,7 +2628,11 @@ fn encode_pack(
                 );
             }
             MirOp::Nop => out.push(backend::nop()),
-            MirOp::SetPackConfig { dtype, mask } => {
+            MirOp::SetPackConfig {
+                dtype,
+                mask,
+                l1_acc,
+            } => {
                 // A bf16 page out of a 32-bit `Dst` is the packer's own early
                 // conversion (`pack_fmt_conv_mode = 0x105`, tt-metal's
                 // `is_packer_to_L1_early_conversion_supported`: `Float32` ->
@@ -2638,14 +2642,14 @@ fn encode_pack(
                 // list has no `0x105`), so a launch would abort there. The
                 // compiler still emits it: the silicon path exists and only the
                 // simulator cannot run it.
-                if last_config == Some((dtype, mask)) {
+                if last_config == Some((dtype, mask, l1_acc)) {
                     continue;
                 }
                 let mut words = ConfigWords::new();
-                pack_config(&mut words, dtype, dst_is_16_bit, mask)?;
+                pack_config(&mut words, dtype, dst_is_16_bit, mask, l1_acc)?;
                 out.extend(config_program(&words)?);
                 out.push(stallwait(block::PACKER | block::CONFIG, cond::CONFIG_BUSY)?);
-                last_config = Some((dtype, mask));
+                last_config = Some((dtype, mask, l1_acc));
             }
             MirOp::SetPackOffset { reg, at } => {
                 if last_offset == Some((reg, at)) {
@@ -2711,6 +2715,7 @@ fn pack_config(
     dtype: DType,
     dst_is_16_bit: bool,
     mask: PackMask,
+    l1_acc: bool,
 ) -> Result<(), ttStatus> {
     if dtype.is_packed() {
         let status = ttStatus::TT_ERROR_DATAPATH_DTYPE;
@@ -2739,7 +2744,14 @@ fn pack_config(
     config_set(words, thcon::THCON_SEC0_REG1_Downsample_rate, 0)?;
     config_set(words, thcon::THCON_SEC0_REG1_Downsample_mask, 0)?;
     config_set(words, thcon::THCON_SEC0_REG1_Exp_threshold_en, 0)?;
-    config_set(words, thcon::THCON_SEC0_REG1_Pack_L1_Acc, 0)?;
+    // `Pack_L1_Acc`: the pack adds into the destination page's existing
+    // content (an L1 bank atomic) instead of overwriting it -- tt-metal's
+    // `packer_l1_acc` (`_llk_pack_reconfig_l1_acc_`, `llk_pack_common.h:225`).
+    // tt-metal also sets `PACK_GLOBAL_CFG_CTL_pack_disable_fast_tile_end_drain`
+    // with it; that is a throughput bit for the accumulating writes, and
+    // `ttsim` aborts on any access to that register, so it is not written here
+    // (correctness does not depend on it).
+    config_set(words, thcon::THCON_SEC0_REG1_Pack_L1_Acc, u32::from(l1_acc))?;
     config_set(words, thcon::THCON_SEC0_REG1_pack_start_intf_pos, 0)?;
     config_set(words, pack0::PCK0_ADDR_BASE_REG_1_Base, 0)?;
     config_set(words, pack0::PCK0_ADDR_CTRL_XY_REG_1_Ystride, 0)?;
@@ -4536,7 +4548,14 @@ fn encode_pack_quasar(m: &MachineKernel, ops: &[MirOp], out: &mut Stream) -> Res
                     rv::cb::WR_PTR,
                 )?;
             }
-            MirOp::SetPackConfig { dtype, mask } => {
+            MirOp::SetPackConfig {
+                dtype,
+                mask,
+                l1_acc,
+            } => {
+                if l1_acc {
+                    return Err(quasar_shape("an L1-accumulating pack"));
+                }
                 // The packer's input is the math `Dst`; its L1 output format is
                 // the descriptor's (`llk_pack_common.h:105-124`). The input is
                 // the bank's own format for the value's dtype — `Int32` for an
@@ -4963,6 +4982,7 @@ mod tests {
                 MirOp::SetPackConfig {
                     dtype: DType::F32,
                     mask: PackMask::None,
+                    l1_acc: false,
                 },
             );
             m.push(Core::Pack, MirOp::SetPackOffset { reg: Dst(0), at });
@@ -5010,7 +5030,7 @@ mod tests {
     /// the `SETDMAREG` pairs are counted.
     fn pack_config_words() -> usize {
         let mut words = ConfigWords::new();
-        pack_config(&mut words, DType::F32, false, PackMask::None);
+        pack_config(&mut words, DType::F32, false, PackMask::None, false);
         words.program_len()
     }
 
@@ -5028,7 +5048,14 @@ mod tests {
             [(false, DATA_FORMAT_FP32, 1), (true, DATA_FORMAT_BF16, 0)]
         {
             let mut words = ConfigWords::new();
-            pack_config(&mut words, DType::Bf16, dst_is_16_bit, PackMask::None).unwrap();
+            pack_config(
+                &mut words,
+                DType::Bf16,
+                dst_is_16_bit,
+                PackMask::None,
+                false,
+            )
+            .unwrap();
             let read = |field: tt_isa::cfg::ConfigField| {
                 let (_, word) = words
                     .words()
@@ -5049,6 +5076,27 @@ mod tests {
         }
     }
 
+    /// `Pack_L1_Acc` is the packer's accumulate bit (tt-metal's
+    /// `packer_l1_acc`): set only by `store ... += %acc`, and part of the
+    /// config's identity, so a `+=` after a `=` with the same format rewrites
+    /// it instead of being skipped by the config cache.
+    #[test]
+    fn a_pack_accumulates_only_when_asked() {
+        for l1_acc in [false, true] {
+            let mut words = ConfigWords::new();
+            pack_config(&mut words, DType::Bf16, true, PackMask::None, l1_acc).unwrap();
+            let (_, word) = words
+                .words()
+                .iter()
+                .find(|(at, _)| *at == thcon::THCON_SEC0_REG1_Pack_L1_Acc.addr32())
+                .expect("pack_config writes the accumulate bit");
+            assert_eq!(
+                thcon::THCON_SEC0_REG1_Pack_L1_Acc.extract(*word),
+                u32::from(l1_acc)
+            );
+        }
+    }
+
     /// A row pack's edge mask keeps only the first row: tt-metal's Default
     /// tiled `REDUCE_COL` mask is mapping `0x1` (`llk_pack_common.h`), and a
     /// second-row pass-through leaked the pool's scratch rows into output
@@ -5060,7 +5108,7 @@ mod tests {
     fn a_row_pack_passes_as_many_rows_as_the_bank_holds() {
         for dst_is_16_bit in [false, true] {
             let mut words = ConfigWords::new();
-            pack_config(&mut words, DType::F32, dst_is_16_bit, PackMask::Col).unwrap();
+            pack_config(&mut words, DType::F32, dst_is_16_bit, PackMask::Col, false).unwrap();
             let read = |field: tt_isa::cfg::ConfigField| {
                 let (_, word) = words
                     .words()

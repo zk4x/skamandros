@@ -269,6 +269,7 @@ fn apply(k: &mut Kernel, plans: &[Resident]) -> Result<(), ttStatus> {
                     buffer: cb,
                     offset,
                     shape,
+                    add: false,
                 },
             );
             match &mut k.ops[*load].op {

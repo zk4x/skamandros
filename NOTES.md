@@ -7974,3 +7974,74 @@ the earlier entry says. The full K (`SKAM_KT=768`, 96 k blocks) is the recorded
 `KT > 256` value red, unchanged: `(0, 0): 8192 for 24576` -- 256 of 768 tiles,
 the same 256-tile cap that gives 2/3 at 48 blocks -- so it yields no timing and
 is not used to locate anything. No wedge either run.
+
+### §band: the packer's L1 accumulate (`store ... += %acc`) -- the full tt-metal configuration
+
+The benchmark's compute config is `fp32_dest_acc_en = False, packer_l1_acc = True`
+(`tests/ttnn/unit_tests/benchmarks/test_benchmark.py:495-500`), and its kernel
+accumulates the middle k blocks **in L1 with the packer**, not in the 16-bit
+`Dst`: `pack_reconfig_l1_acc(0)` on block 0, `pack_reconfig_l1_acc(1)` from
+block 1, and `enable_reload` only after `block == num_blocks_inner_dim - 2`
+(`bmm_large_block_zm_fused_bias_activation.cpp:439-455, 474-484`). The packer's
+`Pack_L1_Acc` makes a `PACR` a read-modify-write add into the destination L1
+tile (`_llk_pack_reconfig_l1_acc_`: "Non-zero to accumulate packed output into
+existing L1 data, zero to overwrite", `llk_pack_common.h:225-231`; BH REG1/REG8
+bit 19, mask `0x80000`).
+
+skamandros had no such mode, so the band reloaded `%interm` into the `Dst` every
+block and accumulated there. At the exact configuration that is wrong: with
+all-ones data at K=768 the per-`MVMUL` increment (16) falls under the ulp of
+the running total and the accumulator **saturates at 8192**
+(`9600 + 128`-class data gave the same saturation), while the L1-per-block model
+gives 24576 exactly. The k loop was never short -- 96 blocks execute -- the
+accumulation level was.
+
+**The op (owner-approved).** `store M,N %cb[page] += %acc`, `Op::Store { add }`,
+`MirOp::SetPackConfig { l1_acc }`. The encoder already wrote the field
+(`pack_config` wrote `THCON_SEC0_REG1_Pack_L1_Acc` as 0), so the bit is one
+parameter; the config cache key now includes `l1_acc` (a `+=` after a `=` with
+the same format must rewrite it). `sync_cbs` places **no** Reserve/Push for an
+accumulating store: the page it adds into is already resident -- its one push is
+the overwrite that initialized it, its one pop is the load that consumes it.
+The Blackhole companion `PACK_GLOBAL_CFG_CTL_pack_disable_fast_tile_end_drain`
+is not written: `ttsim` aborts on that register, and it is a throughput bit, not
+a correctness one. The Quasar arm refuses an accumulating pack by name.
+
+**The program.** `%interm` is one generation of `out_block` pages (the
+`SKAM_INTERM_PAGES` knob is gone; there is no ring). The peeled first block
+overwrites it, every middle block clears the `Dst`, matmuls its own block and
+does `store ... += %acc`, and the last block reloads the running total, adds its
+block in the `Dst` (tt-metal's `enable_reload`) and packs `%bc` overwrite.
+
+That last block is the one place the 16-bit `Dst` still accumulates after the
+reload, so its per-`MVMUL` increment must clear the ulp of the total. With
+all-ones data it does not: the card returns **24320** for a true 24576 (the last
+block's 256 rounded away), which is indistinguishable from a dropped block. The
+tests therefore make the last k block's tile **32** (its increments are 16x
+larger): the value is exact and any lost block changes it. A middle block
+changes it by `32 * in0_block_w`, the last by `32 * 32 * in0_block_w`.
+
+**Datums, all on the card** (`scripts/card_run.sh --timeout 70`, no wedge):
+
+```
+band 8x8/2x4/kb=8, kblocks 2..6 and 96:  exact   (96 = tt-metal's K loop)
+benchmark 20480x24576x24576, 8x8 out blocks/core, KT=768:
+    worst relative error 0 of 1e-3, 17.67 TFLOP/s over 1.400 s
+benchmark same M/N at KT=256:              8.83 TFLOP/s over 934 ms
+benchmark 2560x3072x24576, NOBH=NOBW=1:    0.69 TFLOP/s over 562 ms
+metalium H1 2048x16384x2048 on 8x8 cores:  exact, 0.77 TFLOP/s (20 launches)
+```
+
+`cargo test --lib` 238 green (including `an_accumulating_store_packs_into_the_page`,
+`an_accumulating_store_refuses_a_non_accumulator`,
+`a_pack_accumulates_only_when_asked`); `cargo test --test e2e` on the vendored
+simulator 141 green. Before this change the same benchmark's one-out-block
+figure was 0.19 TFLOP/s (670 ms at KT=256).
+
+**Remaining gap.** tt-metal's benchmark is 139.82 TFLOP/s. The largest known
+factor is fidelity: `math_fidelity_schedule<HiFi4>(Float16_b, Float16_b).
+phase_count == 1`, while `mvmul_group` emits the 4+3 fidelity phases for every
+tile (`NOTES` "a tile's unpack base...": 64 MVMULs a tile against tt-metal's 16
+at LoFi). Collapsing the phases for a `Float16_b x Float16_b` product is a
+numerics decision (the recorded LoFi rule is packed operands only), so it is not
+changed here.

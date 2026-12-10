@@ -317,16 +317,24 @@ impl Kernel {
                     buffer,
                     offset,
                     shape,
+                    add,
                     ..
                 } if p.cbs.contains(&buffer) => {
-                    p.producer_depths
-                        .entry(buffer)
-                        .or_default()
-                        .insert(loops.len());
-                    *p.writes.entry(buffer).or_default() += 1;
-                    let page = cb_page(self, shape, offset);
-                    p.write_info
-                        .insert(at, (buffer, loops.clone(), page, false));
+                    // `+=` is the packer adding into a page the cb already
+                    // holds: no page is reserved or published, so it places no
+                    // circular-buffer operation. The page's one push is the
+                    // overwrite that initialized it and its one pop is the
+                    // read that consumes it (`packer_l1_acc`).
+                    if !add {
+                        p.producer_depths
+                            .entry(buffer)
+                            .or_default()
+                            .insert(loops.len());
+                        *p.writes.entry(buffer).or_default() += 1;
+                        let page = cb_page(self, shape, offset);
+                        p.write_info
+                            .insert(at, (buffer, loops.clone(), page, false));
+                    }
                 }
                 Op::FillCb { cb, .. } if p.cbs.contains(&cb) => {
                     p.producer_depths.entry(cb).or_default().insert(loops.len());

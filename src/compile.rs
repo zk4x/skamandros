@@ -914,6 +914,7 @@ fn check_param_write_read(k: &Kernel) -> Result<(), ttStatus> {
                 buffer,
                 offset,
                 shape,
+                ..
             } => {
                 let page = param_page(k, offset, shape);
                 if let (true, Some(page)) = (k.is_buffer(buffer), page) {

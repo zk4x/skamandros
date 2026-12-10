@@ -59,6 +59,7 @@ pub fn round_trips(k: &mut Kernel) -> Result<(), ttStatus> {
             buffer,
             offset,
             shape,
+            ..
         } = k.ops[*id].op
         else {
             continue;

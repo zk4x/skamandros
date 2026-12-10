@@ -383,6 +383,7 @@ impl Mover<'_> {
                     buffer,
                     offset,
                     shape,
+                    ..
                 } if self.old.is_param(buffer) => {
                     // The cb is written by the packer before the copy runs, so
                     // it holds the value contiguous whatever its consumer.
@@ -409,6 +410,7 @@ impl Mover<'_> {
                             buffer: cb,
                             offset: zero,
                             shape,
+                            add: false,
                         },
                     ));
                 }

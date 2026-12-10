@@ -88,6 +88,7 @@ pub fn add_cbs(k: &mut Kernel) -> Result<(), ttStatus> {
                     buffer: cb,
                     offset: zero,
                     shape: [32, 32],
+                    add: false,
                 },
             );
         }

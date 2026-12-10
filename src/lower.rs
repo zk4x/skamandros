@@ -1804,12 +1804,24 @@ fn lower_with(k: &Kernel, data_base: u32, target: Target) -> Result<MachineKerne
                 buffer,
                 offset,
                 shape: access,
+                add,
             } => {
                 // An accumulator is written in place in `Dst`, not packed: the
                 // only form the verifier admits is a fill from a constant of
                 // the accumulator's own dtype, and the SFPU writes it row by
                 // row.
                 if k.is_acc(buffer) {
+                    // `+=` is the packer adding into a cb page; an accumulator
+                    // is written in `Dst` by the SFPU, which has no accumulate
+                    // form here.
+                    if add {
+                        let _ = (at, src);
+                        eprintln!(
+                            "libskamandros: {}: store += into accumulator {buffer} does not exist: an accumulator is filled from a constant in Dst, not accumulated",
+                            ttStatus::TT_TODO_ACC_STORE
+                        );
+                        return Err(ttStatus::TT_TODO_ACC_STORE);
+                    }
                     // A narrow accumulator still fills a whole tile region; a
                     // block names its `m x n` tiles and is filled tile by tile.
                     let acc_shape = k.shape(buffer);
@@ -1879,6 +1891,18 @@ fn lower_with(k: &Kernel, data_base: u32, target: Target) -> Result<MachineKerne
                     // this instruction was the last reader of is released here
                     // exactly like the packed path's.
                     continue;
+                }
+                // `+=` is the packer's L1 accumulate: it adds the value in
+                // `Dst` into the page. Only an accumulator is a defined value
+                // for it; a store of anything else is an overwrite.
+                if add && !k.is_acc(src) {
+                    let _ = at;
+                    eprintln!(
+                        "libskamandros: {}: store += from {src} ({:?}), which is not an accumulator; only the packer's accumulated store writes a Dst value into L1",
+                        ttStatus::TT_TODO_ACC_STORE,
+                        k.at(src)
+                    );
+                    return Err(ttStatus::TT_TODO_ACC_STORE);
                 }
                 let dtype = match k.at(buffer) {
                     Op::Cb { dtype, .. } => *dtype,
@@ -1969,6 +1993,7 @@ fn lower_with(k: &Kernel, data_base: u32, target: Target) -> Result<MachineKerne
                         // A pack of a reduced accumulator carries the reduce's
                         // edge mask; every other pack keeps the whole tile.
                         mask: acc_mask[&owner(k, src)],
+                        l1_acc: add,
                     },
                 );
                 // One page per tile of the access: `m * n` pages for a block,
@@ -2047,6 +2072,7 @@ fn lower_with(k: &Kernel, data_base: u32, target: Target) -> Result<MachineKerne
                     MirOp::SetPackConfig {
                         dtype,
                         mask: PackMask::None,
+                        l1_acc: false,
                     },
                 );
                 push_pack_base(&mut m, fill, 0, None)?;
@@ -5941,6 +5967,7 @@ fn stage(
         MirOp::SetPackConfig {
             dtype,
             mask: acc_mask[&id],
+            l1_acc: false,
         },
     );
     m.push(

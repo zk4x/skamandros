@@ -89,15 +89,12 @@
 # `load`/`store` name that page from the buffer's base; the fifo paces the
 # hand-off but does not move the base, so every subblock needs its own slot.
 %sbt = mul %sbh %sbw
-# tt-metal's `intermed0` is one generation deep and its address follows the cb
-# write pointer. This model's `store`/`load` index is the offset from the
-# buffer's base and the fifo paces the hand-off without moving it, so one
-# generation of pages is reused by the next and a wait's credit can come from
-# the previous generation's push. Two generations of pages make the hand-off
-# distinct: generation g lives at `(g % 2) * %ob`, and the k-block that writes
-# it and the k-block that reads it name the same offset.
+# tt-metal's `intermed0`: one out block, addressed by its subblock's page slot.
+# The middle k blocks add their partial into it with the packer's L1 accumulate
+# (`store ... += %acc`, tt-metal's `packer_l1_acc`), so there is one generation,
+# not a ping-pong: the first peeled block initializes the slot, every middle
+# block adds into it, and the last block reloads it into `Dst`.
 %ob = mul %obh %obw
-%two = const i32 2
 %nobh = const i32 8
 %nobw = const i32 8
 %pm = const i32 64
@@ -107,10 +104,7 @@
 %kblocks = div %kt %kb
 %kmid = sub %kblocks %tile
 %kloop = sub %kmid %tile
-# The last block reads the generation the final middle block wrote.
-%kgen = sub %kmid %tile
-%kgenp = mod %kgen %two
-%kgenoff = mul %kgenp %ob
+# The last block reads the running total the middle blocks accumulated.
 %klast = mul %kmid %kb
 # B is `[K, N]`, so a k tile's page is its k offset times the row's tile
 # count. `%klast` and `%k0` are k offsets; they stride by `%ncols`.
@@ -237,17 +231,14 @@ expand %bb [%bslm] [%bpages] <.., ..> from <.., 0>
 %simf = mul %sim %njsub
 %subm = add %simf %sjm
 %spm0 = mul %subm %sbt
-%kkp = mod %kk %two
-%kkmoff = mul %kkp %ob
-%spm = add %spm0 %kkmoff
-%knp = mod %kn %two
-%knmoff = mul %knp %ob
-%spw = add %spm0 %knmoff
-load 64,128 %acc = %interm [%spm]
+# The block's own partial only: the `Dst` is cleared and the packer adds it
+# into `%interm`, so the accumulation across k blocks is one bf16 add per block
+# in L1, not a 16-bit `Dst` running total.
+store 64,128 %acc = %zero
 load 64,256 %am = %ba [%sasm]
 load 256,128 %bm = %bb [%sbsm]
 matmul %acc %am %bm
-store 64,128 %interm [%spw] = %acc
+store 64,128 %interm [%spm0] += %acc
 endloop
 endloop
 endloop
@@ -293,8 +284,9 @@ expand %bb [%bsll] [%bpages] <.., ..> from <.., 0>
 %silf = mul %sil %njsub
 %subl = add %silf %sjl
 %spl0 = mul %subl %sbt
-%spl = add %spl0 %kgenoff
-load 64,128 %acc = %interm [%spl]
+# The last block reloads the running total, adds its own block in the `Dst`
+# (tt-metal's `enable_reload` for the last iteration), and packs the result out.
+load 64,128 %acc = %interm [%spl0]
 load 64,256 %al = %ba [%sil_a]
 load 256,128 %bl = %bb [%sjlb]
 matmul %acc %al %bl

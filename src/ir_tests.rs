@@ -119,6 +119,64 @@ copy 32,32 %pc [0] = %bo [0]
     compile::compile(&k, crate::mir::Target::Blackhole).expect("the f32 -> bf16 pack lowers");
 }
 
+/// `store ... += %acc` is the packer's L1 accumulate (tt-metal's
+/// `packer_l1_acc`): the pack adds the `Dst` value into the page that is
+/// already in L1 instead of overwriting it. The page must have been published
+/// first -- the overwrite next to it is what the balance counts -- and only an
+/// accumulator is a defined value for it.
+#[test]
+fn an_accumulating_store_packs_into_the_page() {
+    const PROGRAM: &str = "\
+grid 1,1
+%pa = param bf16 1024
+%pc = param bf16 1024
+%ba = buffer bf16 32,32
+%bo = buffer bf16 32,32
+%acc = acc bf16 32,32
+%zero = const bf16 0
+copy 32,32 %ba [0] = %pa [0]
+store 32,32 %acc = %zero
+store 32,32 %bo [0] = %acc
+store 32,32 %bo [0] += %acc
+copy 32,32 %pc [0] = %bo [0]
+";
+    let k = Kernel::parse(PROGRAM).expect("the accumulating store parses");
+    assert_eq!(
+        k.ops()
+            .filter(|(_, op)| matches!(op, Op::Store { add: true, .. }))
+            .count(),
+        1,
+        "the `+=` store is the only accumulating one"
+    );
+    compile::compile(&k, crate::mir::Target::Blackhole)
+        .expect("the accumulating store lowers to the packer's L1 accumulate");
+}
+
+/// `+=` from anything but an accumulator is refused by name: only the packer's
+/// accumulated store writes a `Dst` value into L1, and a value the program
+/// loaded is not that.
+#[test]
+fn an_accumulating_store_refuses_a_non_accumulator() {
+    const PROGRAM: &str = "\
+grid 1,1
+%pa = param bf16 1024
+%pc = param bf16 1024
+%ba = buffer bf16 32,32
+%bo = buffer bf16 32,32
+copy 32,32 %ba [0] = %pa [0]
+load 32,32 %x = %ba [0]
+store 32,32 %bo [0] = %x
+store 32,32 %bo [0] += %x
+copy 32,32 %pc [0] = %bo [0]
+";
+    let k = Kernel::parse(PROGRAM).expect("it parses");
+    assert_eq!(
+        compile::compile(&k, crate::mir::Target::Blackhole),
+        Err(ttStatus::TT_TODO_ACC_STORE),
+        "an accumulate from a loaded value has no packer form"
+    );
+}
+
 #[test]
 fn a_bf8_page_is_one_tile_with_its_exponent_block() {
     const PROGRAM: &str = "\
