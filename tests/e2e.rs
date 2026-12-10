@@ -35,62 +35,18 @@ fn device() -> MutexGuard<'static, ()> {
         })
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner());
-    // Every test starts on the device a fresh process would open, but a test
-    // that calls `device` many times keeps the device it opened. `libttsim`
-    // is initialised once per process and cannot be initialised again, but
-    // `ttRelease` only drops the `Device`; the next `ttInit` reopens over the
-    // same simulator and its bring-up holds every core and clears the launch
-    // state (`Device::bring_up_blackhole`, `src/device.rs`). That discards the
-    // previous test's installed ring, ring head, program cache, DRAM cursors,
-    // generations and queue, which are otherwise device-wide and survive a
-    // module unload.
-    if new_test_on_this_thread() {
+    // The card is opened once for the whole process: its open is a VRM
+    // transition, and cycling it per test has tripped the PSU. A simulator has
+    // no power state and is cheap to reopen, and it needs the reopen: the
+    // installed ring, program cache, DRAM cursors and generations are
+    // device-wide, and a test that inherits another's leaves the suite failing
+    // at random. So the simulator gets the clean device a fresh process would
+    // open, and the card gets one open and one close.
+    if on_simulator() && new_test_on_this_thread() {
         restart_device();
     }
+    open_device();
     guard
-}
-
-thread_local! {
-    /// The test this thread has been running, from libtest's thread name. A
-    /// libtest thread is named after its test (also at `--test-threads=1`), so
-    /// a name change — or no name yet — is a test boundary. `None` around the
-    /// name means nothing has been seen on this thread yet.
-    static TEST_ON_THREAD: RefCell<Option<Option<String>>> = const { RefCell::new(None) };
-}
-
-/// Is this the first [`device`] of a test on this thread?
-fn new_test_on_this_thread() -> bool {
-    let test = std::thread::current().name().map(str::to_owned);
-    TEST_ON_THREAD.with(|seen| {
-        let mut seen = seen.borrow_mut();
-        let fresh = seen.as_ref() != Some(&test);
-        if fresh {
-            *seen = Some(test);
-        }
-        fresh
-    })
-}
-
-/// Drop the open device and open it again, so this test's first launch sees a
-/// device with no installed ring, no program record and no allocation.
-fn restart_device() {
-    let lib = library();
-    let release: Symbol<Release> = unsafe { lib.get(b"ttRelease\0") }.expect("ttRelease");
-    let init: Symbol<Init> = unsafe { lib.get(b"ttInit\0") }.expect("ttInit");
-    let free: Symbol<Free> = unsafe { lib.get(b"ttFree\0") }.expect("ttFree");
-    let mut err: *mut c_char = std::ptr::null_mut();
-    assert_eq!(
-        unsafe { release(&mut err) },
-        TT_OK,
-        "ttRelease: {}",
-        take_error(&free, err)
-    );
-    assert_eq!(
-        unsafe { init(&mut err) },
-        TT_OK,
-        "ttInit after ttRelease: {}",
-        take_error(&free, err)
-    );
 }
 
 /// Whether the run is against the Quasar simulator.
@@ -156,6 +112,72 @@ fn close_at_exit() {
         // functions of a library that outlives `atexit`.
         unsafe { libc::atexit(release_at_exit) };
     });
+}
+
+/// Open the device once for the whole process.
+///
+/// The card's open transitions the VRM (AICLK/VCORE), and the library refuses
+/// a second `ttInit` inside one second. Every test shares this one open; the
+/// `atexit` release in [`close_at_exit`] is the one close. A test that needs a
+/// clean ring or programme cache unloads its module; it never re-opens the
+/// card.
+fn open_device() {
+    static OPEN: OnceLock<()> = OnceLock::new();
+    OPEN.get_or_init(|| {
+        let lib = library();
+        let init: Symbol<Init> = unsafe { lib.get(b"ttInit\0") }.expect("ttInit");
+        let free: Symbol<Free> = unsafe { lib.get(b"ttFree\0") }.expect("ttFree");
+        let mut err: *mut c_char = std::ptr::null_mut();
+        assert_eq!(
+            unsafe { init(&mut err) },
+            TT_OK,
+            "ttInit: {}",
+            take_error(&free, err)
+        );
+    });
+}
+
+thread_local! {
+    /// The test this thread has been running, from libtest's thread name. A
+    /// libtest thread is named after its test (also at `--test-threads=1`), so
+    /// a name change — or no name yet — is a test boundary.
+    static TEST_ON_THREAD: RefCell<Option<Option<String>>> = const { RefCell::new(None) };
+}
+
+/// Is this the first [`device`] of a test on this thread?
+fn new_test_on_this_thread() -> bool {
+    let test = std::thread::current().name().map(str::to_owned);
+    TEST_ON_THREAD.with(|seen| {
+        let mut seen = seen.borrow_mut();
+        let fresh = seen.as_ref() != Some(&test);
+        if fresh {
+            *seen = Some(test);
+        }
+        fresh
+    })
+}
+
+/// Close and reopen the device, so this test's first launch sees the device a
+/// new process would open. Only the simulator takes this path; the card is
+/// opened once per process because every open is a VRM transition.
+fn restart_device() {
+    let lib = library();
+    let release: Symbol<Release> = unsafe { lib.get(b"ttRelease\0") }.expect("ttRelease");
+    let init: Symbol<Init> = unsafe { lib.get(b"ttInit\0") }.expect("ttInit");
+    let free: Symbol<Free> = unsafe { lib.get(b"ttFree\0") }.expect("ttFree");
+    let mut err: *mut c_char = std::ptr::null_mut();
+    assert_eq!(
+        unsafe { release(&mut err) },
+        TT_OK,
+        "ttRelease: {}",
+        take_error(&free, err)
+    );
+    assert_eq!(
+        unsafe { init(&mut err) },
+        TT_OK,
+        "ttInit after ttRelease: {}",
+        take_error(&free, err)
+    );
 }
 
 type AbiVersion = unsafe extern "C" fn() -> u32;
@@ -510,19 +532,13 @@ fn a_copy_kernel_runs_on_the_simulator() {
     let unload: Symbol<ModuleUnload> =
         unsafe { lib.get(b"ttModuleUnload\0") }.expect("ttModuleUnload");
     let free: Symbol<Free> = unsafe { lib.get(b"ttFree\0") }.expect("ttFree");
-    let init: Symbol<Init> = unsafe { lib.get(b"ttInit\0") }.expect("ttInit");
     let alloc: Symbol<MemAlloc> = unsafe { lib.get(b"ttMemAlloc\0") }.expect("ttMemAlloc");
     let h2d: Symbol<MemcpyH2D> = unsafe { lib.get(b"ttMemcpyH2D\0") }.expect("ttMemcpyH2D");
     let d2h: Symbol<MemcpyD2H> = unsafe { lib.get(b"ttMemcpyD2H\0") }.expect("ttMemcpyD2H");
     let launch: Symbol<Launch> = unsafe { lib.get(b"ttLaunch\0") }.expect("ttLaunch");
 
     let mut err: *mut c_char = std::ptr::null_mut();
-    assert_eq!(
-        unsafe { init(&mut err) },
-        TT_OK,
-        "ttInit: {}",
-        take_error(&free, err)
-    );
+    open_device();
 
     let (mut input, mut output) = (0u64, 0u64);
     assert_eq!(
@@ -615,19 +631,13 @@ fn an_elementwise_kernel_runs_on_the_simulator() {
     let unload: Symbol<ModuleUnload> =
         unsafe { lib.get(b"ttModuleUnload\0") }.expect("ttModuleUnload");
     let free: Symbol<Free> = unsafe { lib.get(b"ttFree\0") }.expect("ttFree");
-    let init: Symbol<Init> = unsafe { lib.get(b"ttInit\0") }.expect("ttInit");
     let alloc: Symbol<MemAlloc> = unsafe { lib.get(b"ttMemAlloc\0") }.expect("ttMemAlloc");
     let h2d: Symbol<MemcpyH2D> = unsafe { lib.get(b"ttMemcpyH2D\0") }.expect("ttMemcpyH2D");
     let d2h: Symbol<MemcpyD2H> = unsafe { lib.get(b"ttMemcpyD2H\0") }.expect("ttMemcpyD2H");
     let launch: Symbol<Launch> = unsafe { lib.get(b"ttLaunch\0") }.expect("ttLaunch");
 
     let mut err: *mut c_char = std::ptr::null_mut();
-    assert_eq!(
-        unsafe { init(&mut err) },
-        TT_OK,
-        "ttInit: {}",
-        take_error(&free, err)
-    );
+    open_device();
 
     let bytes = 1024 * 4;
     let (mut input, mut output) = (0u64, 0u64);
@@ -707,19 +717,13 @@ fn two_live_values_pack_from_their_own_dst_rows() {
     let unload: Symbol<ModuleUnload> =
         unsafe { lib.get(b"ttModuleUnload\0") }.expect("ttModuleUnload");
     let free: Symbol<Free> = unsafe { lib.get(b"ttFree\0") }.expect("ttFree");
-    let init: Symbol<Init> = unsafe { lib.get(b"ttInit\0") }.expect("ttInit");
     let alloc: Symbol<MemAlloc> = unsafe { lib.get(b"ttMemAlloc\0") }.expect("ttMemAlloc");
     let h2d: Symbol<MemcpyH2D> = unsafe { lib.get(b"ttMemcpyH2D\0") }.expect("ttMemcpyH2D");
     let d2h: Symbol<MemcpyD2H> = unsafe { lib.get(b"ttMemcpyD2H\0") }.expect("ttMemcpyD2H");
     let launch: Symbol<Launch> = unsafe { lib.get(b"ttLaunch\0") }.expect("ttLaunch");
 
     let mut err: *mut c_char = std::ptr::null_mut();
-    assert_eq!(
-        unsafe { init(&mut err) },
-        TT_OK,
-        "ttInit: {}",
-        take_error(&free, err)
-    );
+    open_device();
 
     let bytes = 2048 * 4;
     let (mut input, mut output) = (0u64, 0u64);
@@ -794,19 +798,13 @@ fn a_direct_parameter_kernel_runs_on_the_simulator() {
     let unload: Symbol<ModuleUnload> =
         unsafe { lib.get(b"ttModuleUnload\0") }.expect("ttModuleUnload");
     let free: Symbol<Free> = unsafe { lib.get(b"ttFree\0") }.expect("ttFree");
-    let init: Symbol<Init> = unsafe { lib.get(b"ttInit\0") }.expect("ttInit");
     let alloc: Symbol<MemAlloc> = unsafe { lib.get(b"ttMemAlloc\0") }.expect("ttMemAlloc");
     let h2d: Symbol<MemcpyH2D> = unsafe { lib.get(b"ttMemcpyH2D\0") }.expect("ttMemcpyH2D");
     let d2h: Symbol<MemcpyD2H> = unsafe { lib.get(b"ttMemcpyD2H\0") }.expect("ttMemcpyD2H");
     let launch: Symbol<Launch> = unsafe { lib.get(b"ttLaunch\0") }.expect("ttLaunch");
 
     let mut err: *mut c_char = std::ptr::null_mut();
-    assert_eq!(
-        unsafe { init(&mut err) },
-        TT_OK,
-        "ttInit: {}",
-        take_error(&free, err)
-    );
+    open_device();
 
     let bytes = 1024 * 4;
     let (mut input, mut output) = (0u64, 0u64);
@@ -875,19 +873,13 @@ fn a_constant_loop_runs_on_the_simulator() {
     let unload: Symbol<ModuleUnload> =
         unsafe { lib.get(b"ttModuleUnload\0") }.expect("ttModuleUnload");
     let free: Symbol<Free> = unsafe { lib.get(b"ttFree\0") }.expect("ttFree");
-    let init: Symbol<Init> = unsafe { lib.get(b"ttInit\0") }.expect("ttInit");
     let alloc: Symbol<MemAlloc> = unsafe { lib.get(b"ttMemAlloc\0") }.expect("ttMemAlloc");
     let h2d: Symbol<MemcpyH2D> = unsafe { lib.get(b"ttMemcpyH2D\0") }.expect("ttMemcpyH2D");
     let d2h: Symbol<MemcpyD2H> = unsafe { lib.get(b"ttMemcpyD2H\0") }.expect("ttMemcpyD2H");
     let launch: Symbol<Launch> = unsafe { lib.get(b"ttLaunch\0") }.expect("ttLaunch");
 
     let mut err: *mut c_char = std::ptr::null_mut();
-    assert_eq!(
-        unsafe { init(&mut err) },
-        TT_OK,
-        "ttInit: {}",
-        take_error(&free, err)
-    );
+    open_device();
 
     let count = 2048;
     let bytes = count * 4;
@@ -1763,19 +1755,13 @@ copy 32,32 %out [0] = %bo [0]
     let unload: Symbol<ModuleUnload> =
         unsafe { lib.get(b"ttModuleUnload\0") }.expect("ttModuleUnload");
     let free: Symbol<Free> = unsafe { lib.get(b"ttFree\0") }.expect("ttFree");
-    let init: Symbol<Init> = unsafe { lib.get(b"ttInit\0") }.expect("ttInit");
     let alloc: Symbol<MemAlloc> = unsafe { lib.get(b"ttMemAlloc\0") }.expect("ttMemAlloc");
     let h2d: Symbol<MemcpyH2D> = unsafe { lib.get(b"ttMemcpyH2D\0") }.expect("ttMemcpyH2D");
     let d2h: Symbol<MemcpyD2H> = unsafe { lib.get(b"ttMemcpyD2H\0") }.expect("ttMemcpyD2H");
     let launch: Symbol<Launch> = unsafe { lib.get(b"ttLaunch\0") }.expect("ttLaunch");
 
     let mut err: *mut c_char = std::ptr::null_mut();
-    assert_eq!(
-        unsafe { init(&mut err) },
-        TT_OK,
-        "ttInit: {}",
-        take_error(&free, err)
-    );
+    open_device();
 
     let (mut input, mut output) = (0u64, 0u64);
     assert_eq!(
@@ -1907,19 +1893,13 @@ copy 32,32 %out [0] = %bo [0]
     let unload: Symbol<ModuleUnload> =
         unsafe { lib.get(b"ttModuleUnload\0") }.expect("ttModuleUnload");
     let free: Symbol<Free> = unsafe { lib.get(b"ttFree\0") }.expect("ttFree");
-    let init: Symbol<Init> = unsafe { lib.get(b"ttInit\0") }.expect("ttInit");
     let alloc: Symbol<MemAlloc> = unsafe { lib.get(b"ttMemAlloc\0") }.expect("ttMemAlloc");
     let h2d: Symbol<MemcpyH2D> = unsafe { lib.get(b"ttMemcpyH2D\0") }.expect("ttMemcpyH2D");
     let d2h: Symbol<MemcpyD2H> = unsafe { lib.get(b"ttMemcpyD2H\0") }.expect("ttMemcpyD2H");
     let launch: Symbol<Launch> = unsafe { lib.get(b"ttLaunch\0") }.expect("ttLaunch");
 
     let mut err: *mut c_char = std::ptr::null_mut();
-    assert_eq!(
-        unsafe { init(&mut err) },
-        TT_OK,
-        "ttInit: {}",
-        take_error(&free, err)
-    );
+    open_device();
 
     let mut input = 0u64;
     let mut output = 0u64;
@@ -2065,19 +2045,13 @@ copy 32,32 %out [0] = %bo [0]
     let unload: Symbol<ModuleUnload> =
         unsafe { lib.get(b"ttModuleUnload\0") }.expect("ttModuleUnload");
     let free: Symbol<Free> = unsafe { lib.get(b"ttFree\0") }.expect("ttFree");
-    let init: Symbol<Init> = unsafe { lib.get(b"ttInit\0") }.expect("ttInit");
     let alloc: Symbol<MemAlloc> = unsafe { lib.get(b"ttMemAlloc\0") }.expect("ttMemAlloc");
     let h2d: Symbol<MemcpyH2D> = unsafe { lib.get(b"ttMemcpyH2D\0") }.expect("ttMemcpyH2D");
     let d2h: Symbol<MemcpyD2H> = unsafe { lib.get(b"ttMemcpyD2H\0") }.expect("ttMemcpyD2H");
     let launch: Symbol<Launch> = unsafe { lib.get(b"ttLaunch\0") }.expect("ttLaunch");
 
     let mut err: *mut c_char = std::ptr::null_mut();
-    assert_eq!(
-        unsafe { init(&mut err) },
-        TT_OK,
-        "ttInit: {}",
-        take_error(&free, err)
-    );
+    open_device();
 
     let (mut input, mut output) = (0u64, 0u64);
     for (bytes, addr, name) in [
@@ -2197,19 +2171,13 @@ copy 32,32 %out [0] = %bo [0]
     let unload: Symbol<ModuleUnload> =
         unsafe { lib.get(b"ttModuleUnload\0") }.expect("ttModuleUnload");
     let free: Symbol<Free> = unsafe { lib.get(b"ttFree\0") }.expect("ttFree");
-    let init: Symbol<Init> = unsafe { lib.get(b"ttInit\0") }.expect("ttInit");
     let alloc: Symbol<MemAlloc> = unsafe { lib.get(b"ttMemAlloc\0") }.expect("ttMemAlloc");
     let h2d: Symbol<MemcpyH2D> = unsafe { lib.get(b"ttMemcpyH2D\0") }.expect("ttMemcpyH2D");
     let d2h: Symbol<MemcpyD2H> = unsafe { lib.get(b"ttMemcpyD2H\0") }.expect("ttMemcpyD2H");
     let launch: Symbol<Launch> = unsafe { lib.get(b"ttLaunch\0") }.expect("ttLaunch");
 
     let mut err: *mut c_char = std::ptr::null_mut();
-    assert_eq!(
-        unsafe { init(&mut err) },
-        TT_OK,
-        "ttInit: {}",
-        take_error(&free, err)
-    );
+    open_device();
 
     let (mut input, mut output) = (0u64, 0u64);
     for (bytes, addr, name) in [
@@ -2318,19 +2286,13 @@ fn a_symbolic_loop_bound_runs_on_the_simulator() {
     let unload: Symbol<ModuleUnload> =
         unsafe { lib.get(b"ttModuleUnload\0") }.expect("ttModuleUnload");
     let free: Symbol<Free> = unsafe { lib.get(b"ttFree\0") }.expect("ttFree");
-    let init: Symbol<Init> = unsafe { lib.get(b"ttInit\0") }.expect("ttInit");
     let alloc: Symbol<MemAlloc> = unsafe { lib.get(b"ttMemAlloc\0") }.expect("ttMemAlloc");
     let h2d: Symbol<MemcpyH2D> = unsafe { lib.get(b"ttMemcpyH2D\0") }.expect("ttMemcpyH2D");
     let d2h: Symbol<MemcpyD2H> = unsafe { lib.get(b"ttMemcpyD2H\0") }.expect("ttMemcpyD2H");
     let launch: Symbol<Launch> = unsafe { lib.get(b"ttLaunch\0") }.expect("ttLaunch");
 
     let mut err: *mut c_char = std::ptr::null_mut();
-    assert_eq!(
-        unsafe { init(&mut err) },
-        TT_OK,
-        "ttInit: {}",
-        take_error(&free, err)
-    );
+    open_device();
 
     let count = 2048;
     let bytes = count * 4;
@@ -2426,19 +2388,13 @@ fn a_symbolic_grid_runs_each_tiles_own_slice() {
     let unload: Symbol<ModuleUnload> =
         unsafe { lib.get(b"ttModuleUnload\0") }.expect("ttModuleUnload");
     let free: Symbol<Free> = unsafe { lib.get(b"ttFree\0") }.expect("ttFree");
-    let init: Symbol<Init> = unsafe { lib.get(b"ttInit\0") }.expect("ttInit");
     let alloc: Symbol<MemAlloc> = unsafe { lib.get(b"ttMemAlloc\0") }.expect("ttMemAlloc");
     let h2d: Symbol<MemcpyH2D> = unsafe { lib.get(b"ttMemcpyH2D\0") }.expect("ttMemcpyH2D");
     let d2h: Symbol<MemcpyD2H> = unsafe { lib.get(b"ttMemcpyD2H\0") }.expect("ttMemcpyD2H");
     let launch: Symbol<Launch> = unsafe { lib.get(b"ttLaunch\0") }.expect("ttLaunch");
 
     let mut err: *mut c_char = std::ptr::null_mut();
-    assert_eq!(
-        unsafe { init(&mut err) },
-        TT_OK,
-        "ttInit: {}",
-        take_error(&free, err)
-    );
+    open_device();
 
     let count = 4096;
     let bytes = count * 4;
@@ -2517,7 +2473,6 @@ fn a_grid_switch_reuses_the_installed_ring() {
     let unload: Symbol<ModuleUnload> =
         unsafe { lib.get(b"ttModuleUnload\0") }.expect("ttModuleUnload");
     let free: Symbol<Free> = unsafe { lib.get(b"ttFree\0") }.expect("ttFree");
-    let init: Symbol<Init> = unsafe { lib.get(b"ttInit\0") }.expect("ttInit");
     let alloc: Symbol<MemAlloc> = unsafe { lib.get(b"ttMemAlloc\0") }.expect("ttMemAlloc");
     let h2d: Symbol<MemcpyH2D> = unsafe { lib.get(b"ttMemcpyH2D\0") }.expect("ttMemcpyH2D");
     let d2h: Symbol<MemcpyD2H> = unsafe { lib.get(b"ttMemcpyD2H\0") }.expect("ttMemcpyD2H");
@@ -2525,12 +2480,7 @@ fn a_grid_switch_reuses_the_installed_ring() {
     let host_l1: Symbol<HostBytes> = unsafe { lib.get(b"ttHostL1Bytes\0") }.expect("ttHostL1Bytes");
 
     let mut err: *mut c_char = std::ptr::null_mut();
-    assert_eq!(
-        unsafe { init(&mut err) },
-        TT_OK,
-        "ttInit: {}",
-        take_error(&free, err)
-    );
+    open_device();
 
     let count = 4096;
     let bytes = count * 4;
@@ -2647,19 +2597,13 @@ fn a_repeat_launch_is_fanned_out_on_the_card() {
     let unload: Symbol<ModuleUnload> =
         unsafe { lib.get(b"ttModuleUnload\0") }.expect("ttModuleUnload");
     let free: Symbol<Free> = unsafe { lib.get(b"ttFree\0") }.expect("ttFree");
-    let init: Symbol<Init> = unsafe { lib.get(b"ttInit\0") }.expect("ttInit");
     let alloc: Symbol<MemAlloc> = unsafe { lib.get(b"ttMemAlloc\0") }.expect("ttMemAlloc");
     let h2d: Symbol<MemcpyH2D> = unsafe { lib.get(b"ttMemcpyH2D\0") }.expect("ttMemcpyH2D");
     let d2h: Symbol<MemcpyD2H> = unsafe { lib.get(b"ttMemcpyD2H\0") }.expect("ttMemcpyD2H");
     let launch: Symbol<Launch> = unsafe { lib.get(b"ttLaunch\0") }.expect("ttLaunch");
 
     let mut err: *mut c_char = std::ptr::null_mut();
-    assert_eq!(
-        unsafe { init(&mut err) },
-        TT_OK,
-        "ttInit: {}",
-        take_error(&free, err)
-    );
+    open_device();
 
     // Two cores in one row: the smallest grid the dispatch fan-out can start
     // more than one worker on.
@@ -2795,19 +2739,13 @@ fn a_full_grid_repeat_launch_is_fanned_out_on_the_card() {
     let unload: Symbol<ModuleUnload> =
         unsafe { lib.get(b"ttModuleUnload\0") }.expect("ttModuleUnload");
     let free: Symbol<Free> = unsafe { lib.get(b"ttFree\0") }.expect("ttFree");
-    let init: Symbol<Init> = unsafe { lib.get(b"ttInit\0") }.expect("ttInit");
     let alloc: Symbol<MemAlloc> = unsafe { lib.get(b"ttMemAlloc\0") }.expect("ttMemAlloc");
     let h2d: Symbol<MemcpyH2D> = unsafe { lib.get(b"ttMemcpyH2D\0") }.expect("ttMemcpyH2D");
     let d2h: Symbol<MemcpyD2H> = unsafe { lib.get(b"ttMemcpyD2H\0") }.expect("ttMemcpyD2H");
     let launch: Symbol<Launch> = unsafe { lib.get(b"ttLaunch\0") }.expect("ttLaunch");
 
     let mut err: *mut c_char = std::ptr::null_mut();
-    assert_eq!(
-        unsafe { init(&mut err) },
-        TT_OK,
-        "ttInit: {}",
-        take_error(&free, err)
-    );
+    open_device();
 
     // The part's own extent: the Blackhole simulator enables twelve columns
     // and ten rows, the Quasar one eight and four. The kernel gives every site
@@ -3034,18 +2972,12 @@ fn run_field_programs(
     let unload: Symbol<ModuleUnload> =
         unsafe { lib.get(b"ttModuleUnload\0") }.expect("ttModuleUnload");
     let free: Symbol<Free> = unsafe { lib.get(b"ttFree\0") }.expect("ttFree");
-    let init: Symbol<Init> = unsafe { lib.get(b"ttInit\0") }.expect("ttInit");
     let alloc: Symbol<MemAlloc> = unsafe { lib.get(b"ttMemAlloc\0") }.expect("ttMemAlloc");
     let h2d: Symbol<MemcpyH2D> = unsafe { lib.get(b"ttMemcpyH2D\0") }.expect("ttMemcpyH2D");
     let d2h: Symbol<MemcpyD2H> = unsafe { lib.get(b"ttMemcpyD2H\0") }.expect("ttMemcpyD2H");
     let launch: Symbol<Launch> = unsafe { lib.get(b"ttLaunch\0") }.expect("ttLaunch");
     let mut err: *mut c_char = std::ptr::null_mut();
-    assert_eq!(
-        unsafe { init(&mut err) },
-        TT_OK,
-        "ttInit: {}",
-        take_error(&free, err)
-    );
+    open_device();
     let mut tensors: Vec<u64> = Vec::new();
     for (i, input) in inputs.iter().enumerate() {
         let page = pages[i];
@@ -3203,19 +3135,13 @@ fn run_kernel_launches_warm(
     let unload: Symbol<ModuleUnload> =
         unsafe { lib.get(b"ttModuleUnload\0") }.expect("ttModuleUnload");
     let free: Symbol<Free> = unsafe { lib.get(b"ttFree\0") }.expect("ttFree");
-    let init: Symbol<Init> = unsafe { lib.get(b"ttInit\0") }.expect("ttInit");
     let alloc: Symbol<MemAlloc> = unsafe { lib.get(b"ttMemAlloc\0") }.expect("ttMemAlloc");
     let h2d: Symbol<MemcpyH2D> = unsafe { lib.get(b"ttMemcpyH2D\0") }.expect("ttMemcpyH2D");
     let d2h: Symbol<MemcpyD2H> = unsafe { lib.get(b"ttMemcpyD2H\0") }.expect("ttMemcpyD2H");
     let launch: Symbol<Launch> = unsafe { lib.get(b"ttLaunch\0") }.expect("ttLaunch");
 
     let mut err: *mut c_char = std::ptr::null_mut();
-    assert_eq!(
-        unsafe { init(&mut err) },
-        TT_OK,
-        "ttInit: {}",
-        take_error(&free, err)
-    );
+    open_device();
     // Every tensor is allocated the way a launch hands one over: in pages,
     // striped across the DRAM channels. The page is the program's own -- one
     // 32x32 tile of the parameter's dtype -- unless the test overrides it.
@@ -3340,7 +3266,6 @@ fn bring_up_one_page(program: &str) -> Vec<u8> {
     eprintln!("[bringup] enter: the device guard is held");
     eprintln!("[bringup] step 0/11: library");
     let lib = library();
-    let init: Symbol<Init> = unsafe { lib.get(b"ttInit\0") }.expect("ttInit");
     let compile: Symbol<Compile> = unsafe { lib.get(b"ttCompile\0") }.expect("ttCompile");
     let unload: Symbol<ModuleUnload> =
         unsafe { lib.get(b"ttModuleUnload\0") }.expect("ttModuleUnload");
@@ -3359,7 +3284,8 @@ fn bring_up_one_page(program: &str) -> Vec<u8> {
 
     let mut err: *mut c_char = std::ptr::null_mut();
     eprintln!("[bringup] step 1/11: open device (ttInit)");
-    let code = unsafe { init(&mut err) };
+    open_device();
+    let code = TT_OK;
     bring_up_status("step 1/11: open device (ttInit)", code, &free, err);
 
     // `ttCompile` is the module in the ABI: there is no separate install call.
@@ -3768,19 +3694,13 @@ fn bf16_arithmetic_runs_on_the_simulator() {
     let unload: Symbol<ModuleUnload> =
         unsafe { lib.get(b"ttModuleUnload\0") }.expect("ttModuleUnload");
     let free: Symbol<Free> = unsafe { lib.get(b"ttFree\0") }.expect("ttFree");
-    let init: Symbol<Init> = unsafe { lib.get(b"ttInit\0") }.expect("ttInit");
     let alloc: Symbol<MemAlloc> = unsafe { lib.get(b"ttMemAlloc\0") }.expect("ttMemAlloc");
     let h2d: Symbol<MemcpyH2D> = unsafe { lib.get(b"ttMemcpyH2D\0") }.expect("ttMemcpyH2D");
     let d2h: Symbol<MemcpyD2H> = unsafe { lib.get(b"ttMemcpyD2H\0") }.expect("ttMemcpyD2H");
     let launch: Symbol<Launch> = unsafe { lib.get(b"ttLaunch\0") }.expect("ttLaunch");
 
     let mut err: *mut c_char = std::ptr::null_mut();
-    assert_eq!(
-        unsafe { init(&mut err) },
-        TT_OK,
-        "ttInit: {}",
-        take_error(&free, err)
-    );
+    open_device();
     let (mut input, mut output) = (0u64, 0u64);
     assert_eq!(
         unsafe { alloc(4096, 4096, &mut input, &mut err) },
@@ -8555,7 +8475,6 @@ fn the_residency_first_launch() {
     );
 
     let lib = library();
-    let init: Symbol<Init> = unsafe { lib.get(b"ttInit\0") }.expect("ttInit");
     let compile: Symbol<Compile> = unsafe { lib.get(b"ttCompile\0") }.expect("ttCompile");
     let free: Symbol<Free> = unsafe { lib.get(b"ttFree\0") }.expect("ttFree");
     let alloc: Symbol<MemAlloc> = unsafe { lib.get(b"ttMemAlloc\0") }.expect("ttMemAlloc");
@@ -8596,12 +8515,7 @@ fn the_residency_first_launch() {
 
     let _device = device();
     let host = std::time::Instant::now();
-    assert_eq!(
-        unsafe { init(&mut err) },
-        TT_OK,
-        "ttInit: {}",
-        take_error(&free, err)
-    );
+    open_device();
     let out_bytes = TOK * NT * 1024 * 2;
     let mut a_at = 0u64;
     assert_eq!(
@@ -9489,6 +9403,17 @@ fn mcast_bmm_tiled(
 /// the class the benchmark's `SKAM_KT` sweep shows at scale.
 #[test]
 fn a_tt_metal_mcast_kernel_matmuls_a_band() {
+    if simulator_gap(
+        "a_tt_metal_mcast_kernel_matmuls_a_band",
+        "an expand's receiver drains its credit atomics before the kernel returns \
+         (tt-metal's `noc.async_atomic_barrier`, `NIU_MST_ATOMIC_RESP_RECEIVED` \
+         against the issued count), and libttsim executes the atomic without \
+         advancing that counter: the stall dump reads `atom_resp 0x00000000` on \
+         a tile whose credit the leader already consumed, so the drain spins \
+         forever on the simulator",
+    ) {
+        return;
+    }
     // The recorded pack skip was stale: this body's accumulator is bf16, so
     // the module packs from a 16-bit `Dst` and the pack's `In_data_format` is
     // its output format -- the configuration the simulator accepts. The body
@@ -9853,8 +9778,18 @@ fn the_benchmark_shape_runs_on_the_card() {
 #[ignore]
 #[test]
 fn the_benchmark_row_runs_at_its_own_tiling() {
-    const NX: u64 = 12;
-    const NY: u64 = 10;
+    // The production grid is 12x10. `SKAM_NX`/`SKAM_NY` shrink it so one run
+    // can separate the multicast legs from the read: a 1x1 grid has no
+    // recipients, 12x1 multicasts A only, and 1x10 multicasts B only. Every
+    // core's out block is the same, so the value is exact at any grid.
+    let env_u64 = |name: &str, default: u64| {
+        std::env::var(name)
+            .ok()
+            .and_then(|v| v.parse().ok())
+            .unwrap_or(default)
+    };
+    let NX: u64 = env_u64("SKAM_NX", 12);
+    let NY: u64 = env_u64("SKAM_NY", 10);
     // The row's tiling.
     let (obh, obw, kb, sbh, sbw) = (2u32, 4u32, 4u32, 2u32, 4u32);
     let nobh = 1usize;
@@ -9898,6 +9833,13 @@ fn the_benchmark_row_runs_at_its_own_tiling() {
     // intermediate stays `bf16` (a `bf8` block load back into `Dst` is not
     // expressible yet); the observable output is `bf8`.
     let program = mcast_bmm_tiled(obh, obw, kb, sbh, sbw, nobh as u32, nobw as u32)
+        // The declaration is a capacity, and the default (the full shape's) is
+        // larger than a shrunken grid's A, B or output. Name this grid's real
+        // bytes before the dtype rewrite so the capacity check passes at any
+        // `SKAM_NX`/`SKAM_NY`.
+        .replace("%pa = param bf16 16384", &format!("%pa = param bf8 {}", m * k))
+        .replace("%pw = param bf16 245760", &format!("%pw = param bf8 {}", n * k))
+        .replace("%pc = param bf16 245760", &format!("%pc = param bf8 {}", m * n))
         .replace("%pa = param bf16", "%pa = param bf8")
         .replace("%pw = param bf16", "%pw = param bf8")
         .replace("%pc = param bf16", "%pc = param bf8")
@@ -9942,7 +9884,7 @@ fn the_benchmark_row_runs_at_its_own_tiling() {
 
     let flops = 2.0 * (m * n * k) as f64;
     eprintln!(
-        "tt-metal row at its tiling (12 columns): {m}x{n}x{k}, bf8 LoFi, \
+        "tt-metal row at its tiling ({NX}x{NY} columns): {m}x{n}x{k}, bf8 LoFi, \
          out block {obh}x{obw} sub {sbh}x{sbw}, in0_block_w {kb}: {:.3} ms, {:.2} TFLOP/s",
         each.as_secs_f64() * 1e3,
         flops / each.as_secs_f64() / 1e12
@@ -13950,19 +13892,13 @@ copy 32,32 %out [0] = %bo [0]
     let unload: Symbol<ModuleUnload> =
         unsafe { lib.get(b"ttModuleUnload\0") }.expect("ttModuleUnload");
     let free: Symbol<Free> = unsafe { lib.get(b"ttFree\0") }.expect("ttFree");
-    let init: Symbol<Init> = unsafe { lib.get(b"ttInit\0") }.expect("ttInit");
     let alloc: Symbol<MemAlloc> = unsafe { lib.get(b"ttMemAlloc\0") }.expect("ttMemAlloc");
     let h2d: Symbol<MemcpyH2D> = unsafe { lib.get(b"ttMemcpyH2D\0") }.expect("ttMemcpyH2D");
     let d2h: Symbol<MemcpyD2H> = unsafe { lib.get(b"ttMemcpyD2H\0") }.expect("ttMemcpyD2H");
     let launch: Symbol<Launch> = unsafe { lib.get(b"ttLaunch\0") }.expect("ttLaunch");
 
     let mut err: *mut c_char = std::ptr::null_mut();
-    assert_eq!(
-        unsafe { init(&mut err) },
-        TT_OK,
-        "ttInit: {}",
-        take_error(&free, err)
-    );
+    open_device();
 
     // The weight first, then the tensor whose base is one page past its end on
     // every channel: `next`'s page 0 is weight page `P`.
@@ -14163,19 +14099,13 @@ copy 32,32 %out [0] = %bo [0]
     let unload: Symbol<ModuleUnload> =
         unsafe { lib.get(b"ttModuleUnload\0") }.expect("ttModuleUnload");
     let free: Symbol<Free> = unsafe { lib.get(b"ttFree\0") }.expect("ttFree");
-    let init: Symbol<Init> = unsafe { lib.get(b"ttInit\0") }.expect("ttInit");
     let alloc: Symbol<MemAlloc> = unsafe { lib.get(b"ttMemAlloc\0") }.expect("ttMemAlloc");
     let h2d: Symbol<MemcpyH2D> = unsafe { lib.get(b"ttMemcpyH2D\0") }.expect("ttMemcpyH2D");
     let d2h: Symbol<MemcpyD2H> = unsafe { lib.get(b"ttMemcpyD2H\0") }.expect("ttMemcpyD2H");
     let launch: Symbol<Launch> = unsafe { lib.get(b"ttLaunch\0") }.expect("ttLaunch");
 
     let mut err: *mut c_char = std::ptr::null_mut();
-    assert_eq!(
-        unsafe { init(&mut err) },
-        TT_OK,
-        "ttInit: {}",
-        take_error(&free, err)
-    );
+    open_device();
 
     let mut weight = 0u64;
     assert_eq!(
@@ -14786,7 +14716,6 @@ type SetUserEventStatus = unsafe extern "C" fn(*mut c_void, *mut *mut c_char) ->
 fn the_queue_enqueues_in_order_and_its_events_gate_launches() {
     let _guard = device();
     let lib = library();
-    let init: Symbol<Init> = unsafe { lib.get(b"ttInit\0") }.expect("ttInit");
     let free: Symbol<Free> = unsafe { lib.get(b"ttFree\0") }.expect("ttFree");
     let compile: Symbol<Compile> = unsafe { lib.get(b"ttCompile\0") }.expect("ttCompile");
     let unload: Symbol<ModuleUnload> =
@@ -14811,12 +14740,7 @@ fn the_queue_enqueues_in_order_and_its_events_gate_launches() {
         unsafe { lib.get(b"ttReleaseCommandQueue\0") }.expect("ttReleaseCommandQueue");
 
     let mut err: *mut c_char = std::ptr::null_mut();
-    assert_eq!(
-        unsafe { init(&mut err) },
-        TT_OK,
-        "ttInit: {}",
-        take_error(&free, err)
-    );
+    open_device();
     let mut queue: *mut c_void = std::ptr::null_mut();
     assert_eq!(
         unsafe { create_queue(&mut queue, &mut err) },
@@ -15000,7 +14924,6 @@ fn the_queue_enqueues_in_order_and_its_events_gate_launches() {
 fn a_deep_queue_runs_every_launch_with_its_own_arguments() {
     let _guard = device();
     let lib = library();
-    let init: Symbol<Init> = unsafe { lib.get(b"ttInit\0") }.expect("ttInit");
     let free: Symbol<Free> = unsafe { lib.get(b"ttFree\0") }.expect("ttFree");
     let compile: Symbol<Compile> = unsafe { lib.get(b"ttCompile\0") }.expect("ttCompile");
     let unload: Symbol<ModuleUnload> =
@@ -15022,12 +14945,7 @@ fn a_deep_queue_runs_every_launch_with_its_own_arguments() {
         unsafe { lib.get(b"ttReleaseCommandQueue\0") }.expect("ttReleaseCommandQueue");
 
     let mut err: *mut c_char = std::ptr::null_mut();
-    assert_eq!(
-        unsafe { init(&mut err) },
-        TT_OK,
-        "ttInit: {}",
-        take_error(&free, err)
-    );
+    open_device();
     let mut queue: *mut c_void = std::ptr::null_mut();
     assert_eq!(
         unsafe { create_queue(&mut queue, &mut err) },
@@ -15163,7 +15081,6 @@ fn a_deep_queue_runs_every_launch_with_its_own_arguments() {
 fn the_ring_drains_a_full_lap_and_runs_one_more() {
     let _guard = device();
     let lib = library();
-    let init: Symbol<Init> = unsafe { lib.get(b"ttInit\0") }.expect("ttInit");
     let free: Symbol<Free> = unsafe { lib.get(b"ttFree\0") }.expect("ttFree");
     let compile: Symbol<Compile> = unsafe { lib.get(b"ttCompile\0") }.expect("ttCompile");
     let unload: Symbol<ModuleUnload> =
@@ -15182,12 +15099,7 @@ fn the_ring_drains_a_full_lap_and_runs_one_more() {
         unsafe { lib.get(b"ttReleaseCommandQueue\0") }.expect("ttReleaseCommandQueue");
 
     let mut err: *mut c_char = std::ptr::null_mut();
-    assert_eq!(
-        unsafe { init(&mut err) },
-        TT_OK,
-        "ttInit: {}",
-        take_error(&free, err)
-    );
+    open_device();
     let mut queue: *mut c_void = std::ptr::null_mut();
     assert_eq!(
         unsafe { create_queue(&mut queue, &mut err) },
@@ -15298,7 +15210,6 @@ fn the_ring_drains_a_full_lap_and_runs_one_more() {
 fn a_repeat_launch_points_every_worker_at_its_own_ring_slot() {
     let _guard = device();
     let lib = library();
-    let init: Symbol<Init> = unsafe { lib.get(b"ttInit\0") }.expect("ttInit");
     let free: Symbol<Free> = unsafe { lib.get(b"ttFree\0") }.expect("ttFree");
     let compile: Symbol<Compile> = unsafe { lib.get(b"ttCompile\0") }.expect("ttCompile");
     let unload: Symbol<ModuleUnload> =
@@ -15309,12 +15220,7 @@ fn a_repeat_launch_points_every_worker_at_its_own_ring_slot() {
     let launch: Symbol<Launch> = unsafe { lib.get(b"ttLaunch\0") }.expect("ttLaunch");
 
     let mut err: *mut c_char = std::ptr::null_mut();
-    assert_eq!(
-        unsafe { init(&mut err) },
-        TT_OK,
-        "ttInit: {}",
-        take_error(&free, err)
-    );
+    open_device();
 
     // Two launches of a 2x2 grid, each on its own input and output, so the
     // second cannot pass by reading the first's arguments.
@@ -15434,19 +15340,13 @@ fn the_dram_program_cache_switches_modules_round_robin() {
     let unload: Symbol<ModuleUnload> =
         unsafe { lib.get(b"ttModuleUnload\0") }.expect("ttModuleUnload");
     let free: Symbol<Free> = unsafe { lib.get(b"ttFree\0") }.expect("ttFree");
-    let init: Symbol<Init> = unsafe { lib.get(b"ttInit\0") }.expect("ttInit");
     let alloc: Symbol<MemAlloc> = unsafe { lib.get(b"ttMemAlloc\0") }.expect("ttMemAlloc");
     let h2d: Symbol<MemcpyH2D> = unsafe { lib.get(b"ttMemcpyH2D\0") }.expect("ttMemcpyH2D");
     let d2h: Symbol<MemcpyD2H> = unsafe { lib.get(b"ttMemcpyD2H\0") }.expect("ttMemcpyD2H");
     let launch: Symbol<Launch> = unsafe { lib.get(b"ttLaunch\0") }.expect("ttLaunch");
 
     let mut err: *mut c_char = std::ptr::null_mut();
-    assert_eq!(
-        unsafe { init(&mut err) },
-        TT_OK,
-        "ttInit: {}",
-        take_error(&free, err)
-    );
+    open_device();
 
     let count = 1024;
     let bytes = count * 4;
@@ -15552,7 +15452,6 @@ fn the_program_cache_cuts_host_bytes_to_arguments_and_generation() {
     let unload: Symbol<ModuleUnload> =
         unsafe { lib.get(b"ttModuleUnload\0") }.expect("ttModuleUnload");
     let free: Symbol<Free> = unsafe { lib.get(b"ttFree\0") }.expect("ttFree");
-    let init: Symbol<Init> = unsafe { lib.get(b"ttInit\0") }.expect("ttInit");
     let alloc: Symbol<MemAlloc> = unsafe { lib.get(b"ttMemAlloc\0") }.expect("ttMemAlloc");
     let h2d: Symbol<MemcpyH2D> = unsafe { lib.get(b"ttMemcpyH2D\0") }.expect("ttMemcpyH2D");
     let d2h: Symbol<MemcpyD2H> = unsafe { lib.get(b"ttMemcpyD2H\0") }.expect("ttMemcpyD2H");
@@ -15562,12 +15461,7 @@ fn the_program_cache_cuts_host_bytes_to_arguments_and_generation() {
         unsafe { lib.get(b"ttHostDramBytes\0") }.expect("ttHostDramBytes");
 
     let mut err: *mut c_char = std::ptr::null_mut();
-    assert_eq!(
-        unsafe { init(&mut err) },
-        TT_OK,
-        "ttInit: {}",
-        take_error(&free, err)
-    );
+    open_device();
 
     let source = cache_kernel("%y = neg %x");
     let bytes = 4096;
@@ -15688,7 +15582,6 @@ fn the_ring_switches_modules_with_outstanding_slots() {
     let unload: Symbol<ModuleUnload> =
         unsafe { lib.get(b"ttModuleUnload\0") }.expect("ttModuleUnload");
     let free: Symbol<Free> = unsafe { lib.get(b"ttFree\0") }.expect("ttFree");
-    let init: Symbol<Init> = unsafe { lib.get(b"ttInit\0") }.expect("ttInit");
     let alloc: Symbol<MemAlloc> = unsafe { lib.get(b"ttMemAlloc\0") }.expect("ttMemAlloc");
     let h2d: Symbol<MemcpyH2D> = unsafe { lib.get(b"ttMemcpyH2D\0") }.expect("ttMemcpyH2D");
     let d2h: Symbol<MemcpyD2H> = unsafe { lib.get(b"ttMemcpyD2H\0") }.expect("ttMemcpyD2H");
@@ -15704,12 +15597,7 @@ fn the_ring_switches_modules_with_outstanding_slots() {
         unsafe { lib.get(b"ttFinish\0") }.expect("ttFinish");
 
     let mut err: *mut c_char = std::ptr::null_mut();
-    assert_eq!(
-        unsafe { init(&mut err) },
-        TT_OK,
-        "ttInit: {}",
-        take_error(&free, err)
-    );
+    open_device();
     let mut queue: *mut c_void = std::ptr::null_mut();
     assert_eq!(
         unsafe { create_queue(&mut queue, &mut err) },
@@ -15835,7 +15723,6 @@ fn a_cached_module_switch_runs_the_second_module_on_every_tile() {
     let unload: Symbol<ModuleUnload> =
         unsafe { lib.get(b"ttModuleUnload\0") }.expect("ttModuleUnload");
     let free: Symbol<Free> = unsafe { lib.get(b"ttFree\0") }.expect("ttFree");
-    let init: Symbol<Init> = unsafe { lib.get(b"ttInit\0") }.expect("ttInit");
     let alloc: Symbol<MemAlloc> = unsafe { lib.get(b"ttMemAlloc\0") }.expect("ttMemAlloc");
     let h2d: Symbol<MemcpyH2D> = unsafe { lib.get(b"ttMemcpyH2D\0") }.expect("ttMemcpyH2D");
     let d2h: Symbol<MemcpyD2H> = unsafe { lib.get(b"ttMemcpyD2H\0") }.expect("ttMemcpyD2H");
@@ -15851,12 +15738,7 @@ fn a_cached_module_switch_runs_the_second_module_on_every_tile() {
         unsafe { lib.get(b"ttFinish\0") }.expect("ttFinish");
 
     let mut err: *mut c_char = std::ptr::null_mut();
-    assert_eq!(
-        unsafe { init(&mut err) },
-        TT_OK,
-        "ttInit: {}",
-        take_error(&free, err)
-    );
+    open_device();
     let mut queue: *mut c_void = std::ptr::null_mut();
     assert_eq!(
         unsafe { create_queue(&mut queue, &mut err) },
@@ -16317,7 +16199,6 @@ grid 1,1
 ";
     let _device = device();
     let lib = library();
-    let init: Symbol<Init> = unsafe { lib.get(b"ttInit\0") }.expect("ttInit");
     let free: Symbol<Free> = unsafe { lib.get(b"ttFree\0") }.expect("ttFree");
     let compile: Symbol<Compile> = unsafe { lib.get(b"ttCompile\0") }.expect("ttCompile");
     let unload: Symbol<ModuleUnload> =
@@ -16328,12 +16209,7 @@ grid 1,1
     let launch: Symbol<Launch> = unsafe { lib.get(b"ttLaunch\0") }.expect("ttLaunch");
 
     let mut err: *mut c_char = std::ptr::null_mut();
-    assert_eq!(
-        unsafe { init(&mut err) },
-        TT_OK,
-        "ttInit: {}",
-        take_error(&free, err)
-    );
+    open_device();
     let bytes: Vec<u8> = (0..1024u32)
         .flat_map(|i| (i.wrapping_mul(37) ^ (i >> 3)).to_le_bytes())
         .collect();
@@ -16632,17 +16508,11 @@ copy 32,32 %out [0] = %b [0]
     let unload: Symbol<ModuleUnload> =
         unsafe { lib.get(b"ttModuleUnload\0") }.expect("ttModuleUnload");
     let free: Symbol<Free> = unsafe { lib.get(b"ttFree\0") }.expect("ttFree");
-    let init: Symbol<Init> = unsafe { lib.get(b"ttInit\0") }.expect("ttInit");
     let alloc: Symbol<MemAlloc> = unsafe { lib.get(b"ttMemAlloc\0") }.expect("ttMemAlloc");
     let launch: Symbol<Launch> = unsafe { lib.get(b"ttLaunch\0") }.expect("ttLaunch");
 
     let mut err: *mut c_char = std::ptr::null_mut();
-    assert_eq!(
-        unsafe { init(&mut err) },
-        TT_OK,
-        "ttInit: {}",
-        take_error(&free, err)
-    );
+    open_device();
 
     let mut module: *mut c_void = std::ptr::null_mut();
     assert_eq!(
@@ -16958,7 +16828,6 @@ grid 1,1
 ";
     let _device = device();
     let lib = library();
-    let init: Symbol<Init> = unsafe { lib.get(b"ttInit\0") }.expect("ttInit");
     let free: Symbol<Free> = unsafe { lib.get(b"ttFree\0") }.expect("ttFree");
     let compile: Symbol<Compile> = unsafe { lib.get(b"ttCompile\0") }.expect("ttCompile");
     let unload: Symbol<ModuleUnload> =
@@ -16969,12 +16838,7 @@ grid 1,1
     let launch: Symbol<Launch> = unsafe { lib.get(b"ttLaunch\0") }.expect("ttLaunch");
 
     let mut err: *mut c_char = std::ptr::null_mut();
-    assert_eq!(
-        unsafe { init(&mut err) },
-        TT_OK,
-        "ttInit: {}",
-        take_error(&free, err)
-    );
+    open_device();
     let mut module: *mut c_void = std::ptr::null_mut();
     assert_eq!(
         unsafe {
@@ -17059,7 +16923,6 @@ endloop
     const BYTES: usize = PAGES * PAGE_ELEMENTS * 4;
     let _device = device();
     let lib = library();
-    let init: Symbol<Init> = unsafe { lib.get(b"ttInit\0") }.expect("ttInit");
     let free: Symbol<Free> = unsafe { lib.get(b"ttFree\0") }.expect("ttFree");
     let compile: Symbol<Compile> = unsafe { lib.get(b"ttCompile\0") }.expect("ttCompile");
     let unload: Symbol<ModuleUnload> =
@@ -17070,12 +16933,7 @@ endloop
     let launch: Symbol<Launch> = unsafe { lib.get(b"ttLaunch\0") }.expect("ttLaunch");
 
     let mut err: *mut c_char = std::ptr::null_mut();
-    assert_eq!(
-        unsafe { init(&mut err) },
-        TT_OK,
-        "ttInit: {}",
-        take_error(&free, err)
-    );
+    open_device();
     let mut module: *mut c_void = std::ptr::null_mut();
     assert_eq!(
         unsafe {
@@ -17246,7 +17104,6 @@ grid 2,1
 ";
     let _device = device();
     let lib = library();
-    let init: Symbol<Init> = unsafe { lib.get(b"ttInit\0") }.expect("ttInit");
     let free: Symbol<Free> = unsafe { lib.get(b"ttFree\0") }.expect("ttFree");
     let compile: Symbol<Compile> = unsafe { lib.get(b"ttCompile\0") }.expect("ttCompile");
     let alloc: Symbol<MemAlloc> = unsafe { lib.get(b"ttMemAlloc\0") }.expect("ttMemAlloc");
@@ -17259,12 +17116,7 @@ grid 2,1
     let finish: Symbol<Finish> = unsafe { lib.get(b"ttFinish\0") }.expect("ttFinish");
 
     let mut err: *mut c_char = std::ptr::null_mut();
-    assert_eq!(
-        unsafe { init(&mut err) },
-        TT_OK,
-        "ttInit: {}",
-        take_error(&free, err)
-    );
+    open_device();
     let mut queue: *mut c_void = std::ptr::null_mut();
     assert_eq!(unsafe { create_queue(&mut queue, &mut err) }, TT_OK);
 
@@ -17362,7 +17214,6 @@ grid 1,1
 ";
     let _device = device();
     let lib = library();
-    let init: Symbol<Init> = unsafe { lib.get(b"ttInit\0") }.expect("ttInit");
     let free: Symbol<Free> = unsafe { lib.get(b"ttFree\0") }.expect("ttFree");
     let compile: Symbol<Compile> = unsafe { lib.get(b"ttCompile\0") }.expect("ttCompile");
     let unload: Symbol<ModuleUnload> =
@@ -17383,12 +17234,7 @@ grid 1,1
         unsafe { lib.get(b"ttReleaseCommandQueue\0") }.expect("ttReleaseCommandQueue");
 
     let mut err: *mut c_char = std::ptr::null_mut();
-    assert_eq!(
-        unsafe { init(&mut err) },
-        TT_OK,
-        "ttInit: {}",
-        take_error(&free, err)
-    );
+    open_device();
     let mut queue: *mut c_void = std::ptr::null_mut();
     assert_eq!(unsafe { create_queue(&mut queue, &mut err) }, TT_OK);
     let mut module: *mut c_void = std::ptr::null_mut();
@@ -17500,7 +17346,6 @@ grid 1,1
 ";
     let _device = device();
     let lib = library();
-    let init: Symbol<Init> = unsafe { lib.get(b"ttInit\0") }.expect("ttInit");
     let release: Symbol<Release> = unsafe { lib.get(b"ttRelease\0") }.expect("ttRelease");
     let free: Symbol<Free> = unsafe { lib.get(b"ttFree\0") }.expect("ttFree");
     let compile: Symbol<Compile> = unsafe { lib.get(b"ttCompile\0") }.expect("ttCompile");
@@ -17511,12 +17356,7 @@ grid 1,1
     let launch: Symbol<Launch> = unsafe { lib.get(b"ttLaunch\0") }.expect("ttLaunch");
 
     let mut err: *mut c_char = std::ptr::null_mut();
-    assert_eq!(
-        unsafe { init(&mut err) },
-        TT_OK,
-        "ttInit: {}",
-        take_error(&free, err)
-    );
+    open_device();
     let mut long: *mut c_void = std::ptr::null_mut();
     assert_eq!(
         unsafe { compile(LONG.as_ptr().cast(), LONG.len(), &mut long, &mut err) },
@@ -17569,12 +17409,7 @@ grid 1,1
         "release: {}",
         take_error(&free, err)
     );
-    assert_eq!(
-        unsafe { init(&mut err) },
-        TT_OK,
-        "reopen: {}",
-        take_error(&free, err)
-    );
+    open_device();
 
     let mut short: *mut c_void = std::ptr::null_mut();
     assert_eq!(
@@ -17792,6 +17627,17 @@ fn dense_staged_a_fill_is_bit_exact_on_the_simulator() {
 /// The multi-page send is still the only axis changed from the green control.
 #[test]
 fn zz_expand_two_pages_runs_on_the_simulator() {
+    if simulator_gap(
+        "zz_expand_two_pages_runs_on_the_simulator",
+        "an expand's receiver drains its credit atomics before the kernel returns \
+         (tt-metal's `noc.async_atomic_barrier`, `NIU_MST_ATOMIC_RESP_RECEIVED` \
+         against the issued count), and libttsim executes the atomic without \
+         advancing that counter: the stall dump reads `atom_resp 0x00000000` on \
+         a tile whose credit the leader already consumed, so the drain spins \
+         forever on the simulator",
+    ) {
+        return;
+    }
     let text = "\
 grid 2,1
 %pa = param bf16 2048

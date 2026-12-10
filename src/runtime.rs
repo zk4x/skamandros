@@ -778,6 +778,12 @@ pub fn init() -> Result<(), ttStatus> {
 /// at open and `Kmd::hold_on_close` at descriptor close), so nothing here
 /// repeats it.
 pub fn release() -> Result<(), ttStatus> {
+    // The close lowers the VRM the open raised; spacing the two transitions
+    // keeps the supply from spiking (a burst has tripped the PSU). A simulator
+    // has no power state, so it pays nothing.
+    if std::env::var_os(crate::device::LIB_PATH_ENV).is_none() {
+        std::thread::sleep(std::time::Duration::from_millis(500));
+    }
     let mut device = lock()?;
     let result = match device.as_mut() {
         // A wedged device is not touched: the clock change would be a card
