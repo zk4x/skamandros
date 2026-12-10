@@ -1231,6 +1231,11 @@ pub(crate) struct Ring {
     pub args_words: u32,
     /// The grid the descriptor's worker lists were staged for.
     pub grid: [u32; 2],
+    /// The module whose L1 tables (mcast sites, coordinate table) this
+    /// installation staged. Those tables are host-written once and live
+    /// outside the DRAM program record, so a ring may carry a module that has
+    /// them only if the module is the one that staged them.
+    pub module: u64,
 }
 
 /// The next launch generation from the counter `seq`.

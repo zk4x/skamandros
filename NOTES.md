@@ -8045,3 +8045,63 @@ tile (`NOTES` "a tile's unpack base...": 64 MVMULs a tile against tt-metal's 16
 at LoFi). Collapsing the phases for a `Float16_b x Float16_b` product is a
 numerics decision (the recorded LoFi rule is packed operands only), so it is not
 changed here.
+
+### §band: a multicast module re-installed 120 tiles every launch -- the ring now carries it
+
+The rate reported in the section above was the **install**, not the kernel. A
+`ttLaunch` of the multicast benchmark showed `install submit` at 312-554 ms and
+`await` at 13.3 ms; the reported 0.69 TFLOP/s at one out block per core, and
+17.67 TFLOP/s at the full shape, were host staging. The cause is in
+`runtime::run_begin`'s ring-compatibility test (`a0331b0b6`: "A module with a
+collective also needs its per-tile tables staged, which a cached switch does not
+do"). It refused `module.mcast_sites != 0 || module.coords != 0` unconditionally,
+so every launch of this program took the full install: 120 tiles, each staged
+through `tile core config`, `tile args`, `tile descriptor`, `tile
+prepares+enables`, `tile start executors`. The tables that test existed for --
+the mcast site block and the coordinate table -- are **host-written once**, live
+outside the DRAM program record, and the install that writes them is the only
+thing that writes them, so a ring can carry such a module provided it is the
+*same* module that staged them.
+
+**The change.** `device::Ring` carries `module: u64` (the install fingerprint,
+`module.hash` rotated with the grid). `compatible` is
+`args_words <= ring.args_words && ((mcast_sites == 0 && coords == 0) || ring.module == fingerprint)`.
+A different multicast module (or any full install) still replaces the ring and
+re-stages; a non-multicast module keeps the old device-wide reuse and does not
+change `ring.module`, so the multicast module that owns the tables can still
+reuse the ring after it. The tables persist in L1 because a completed launch
+returns the sites to their initial words (credits drained, receiver data words
+cleared), and the coordinate table is a chip property.
+
+**Datums, card, `scripts/card_run.sh --timeout 70`, no wedge:**
+
+```
+1 out block/core, 2560x3072x24576, KT=768:
+  before: install 545 ms + await 13.3 ms per launch -> 0.69 TFLOP/s
+  after : warm install untimed; reuse submit 0.93 ms + await 12.7 ms
+          -> 28.30 TFLOP/s over 13.66 ms, exact
+full 20480x24576x24576, 8x8 out blocks/core, 96 k blocks:
+  before: 17.67 TFLOP/s over 1.40 s   (550 ms of it staging)
+  after : 29.31 TFLOP/s over 844 ms, exact
+band 2560x3072x24576, 96 k blocks: exact
+```
+
+`cargo test --lib` 238 green; sim e2e 141 green.
+
+**What the remaining gap is not.** Three candidates were measured and ruled
+out, each on the card at 1 out block/core, KT=768 (await is the kernel):
+
+- The accumulator-clear SFPU sweep (64 `SFPSTORE` per tile vs one `ZEROACC`):
+  skipping it entirely changed await 12.70 -> 12.61 ms. Not the cost.
+- Deeper operand rings (`SKAM_DEPTH`): 2 -> 12.70 ms, 3 -> 12.62 ms; 4 does not
+  fit.
+- Fidelity: forcing the single-phase `lofi` path gives 43.30 TFLOP/s over
+  8.93 ms (1.53x), exact on this data. The remaining ~2x to the same-phase
+  number is math; the recorded rule keeps LoFi for packed operands only, so
+  this is a numerics decision and is not taken here.
+
+The per-k-block cost after the staging fix is ~17 us at 1 out block/core; with
+the single phase it is ~11.6 us. Per block a core receives `64 + 64` operand
+tiles (256 KiB) through the multicast rings, so the residual is the
+read/expand/unpack path at ~15 GB/s per core, not launch or accumulator
+synchronization.

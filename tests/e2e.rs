@@ -9817,10 +9817,13 @@ fn the_benchmark_shape_runs_on_the_card() {
 /// the benchmark shape.
 ///
 /// The figure is the harness's, so it is the *launch* rate: `ttLaunch` is on
-/// the clock, install and staging are not. At the full shape with the middle k
-/// blocks accumulating in L1 it is 17.67 TFLOP/s over 1.40 s; one out block per
-/// core at the same K is 0.69 TFLOP/s over 0.56 s, so the fixed per-launch cost
-/// still dominates the small shape.
+/// the clock, install and staging are not. With the ring reused (the same
+/// multicast module that staged the L1 tables), the full shape with the middle
+/// k blocks accumulating in L1 is 29.31 TFLOP/s over 844 ms; one out block per
+/// core at the same K is 28.30 TFLOP/s over 13.66 ms. Before the ring carried a
+/// multicast module the same launches re-installed 120 tiles each time: the
+/// fixed cost was ~550 ms, so the one-out-block run read 0.69 TFLOP/s and the
+/// full shape 17.67 TFLOP/s.
 ///
 /// Card only: the program compiles now, and ttsim then exits the process with
 /// `UnimplementedFunctionality: tensix_unpacr: unpack_to_dst=1 in_data_format=5`

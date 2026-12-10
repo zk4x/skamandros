@@ -1601,13 +1601,18 @@ fn run_begin(
         && args_words as u32 <= DESC_SCRATCH_CAPACITY;
     // The device-wide ring is one region at the staging base; a module needs
     // its argument width to fit the installed slots, and a module with a
-    // collective needs its per-tile tables staged, which a ring launch does not
-    // do. The grid is *not* part of the test: a tile's descriptor names its own
-    // coordinate and the root, so the same installed ring carries every grid
-    // over tiles that are already configured. A grid that reaches a tile not
-    // yet configured stages that tile once, in the loop below.
+    // collective or a coordinate table needs the L1 tables staged beside its
+    // programs. Those tables are host-written once, outside the DRAM record,
+    // so the ring may carry such a module only when it is the module that
+    // staged them (`ring.module`); another module over the same ring has no
+    // tables of its own. The grid is *not* part of the test: a tile's
+    // descriptor names its own coordinate and the root, so the same installed
+    // ring carries every grid over tiles that are already configured. A grid
+    // that reaches a tile not yet configured stages that tile once, in the
+    // loop below.
     let compatible = |ring: crate::device::Ring| {
-        (args_words as u32) <= ring.args_words && module.mcast_sites == 0 && module.coords == 0
+        (args_words as u32) <= ring.args_words
+            && ((module.mcast_sites == 0 && module.coords == 0) || ring.module == fingerprint)
     };
     let ring_reuse = dispatchable && !dispatch_disabled() && device.ring().is_some_and(compatible);
     // Only one full installation's ring/descriptor may exist at a time. A
@@ -1723,6 +1728,7 @@ fn run_begin(
                 args_words as u32
             },
             grid,
+            module: fingerprint,
         };
         if debug_enabled() {
             eprintln!(
