@@ -9371,7 +9371,15 @@ fn mcast_bmm_tiled(
         .ok()
         .and_then(|v| v.parse().ok())
         .unwrap_or(1);
+    // `%interm` holds two generations of the block (tt-metal's `intermed0` is
+    // one, and its address follows the cb pointer; here the index names the
+    // page, so the generation is part of the index). The knob names an exact
+    // page count, to walk the ring one page at a time.
     let out_block = obh * obw;
+    let in_pages: u32 = std::env::var("SKAM_INTERM_PAGES")
+        .ok()
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(2 * out_block);
     let (ah, aw) = (sbh * 32, sbw * 32);
     let bk = kb * 32;
     include_str!("../programs/tt_metal_mcast_bmm.ir")
@@ -9414,7 +9422,10 @@ fn mcast_bmm_tiled(
         )
         .replace(
             "%interm = buffer bf16 32,2048",
-            &format!("%interm = buffer bf16 32,{}", 32 * out_block * od),
+            &format!(
+                "%interm = buffer bf16 32,{}",
+                32 * in_pages
+            ),
         )
         .replace(
             "%bc = buffer bf16 32,2048",

@@ -7795,3 +7795,59 @@ operands, not the reload, and not the section handshake. `%interm` cannot be
 read back through the ABI (`ttMemcpyD2H` is DRAM only; no L1 read export), so
 the next step needs either an L1 readback or a card run of the asserting band
 to say whether the simulator is the only place this happens.
+
+### §band SOLVED: the wedge was the output store's page, not the `%interm` read
+
+Datum, all on the card (`tests/e2e.rs::a_tt_metal_mcast_kernel_matmuls_a_band`,
+`scripts/card_run.sh --timeout 70`, after the owner's board reset):
+
+```
+SKAM_KBLOCKS=2  band: 1280x1536x128, tiling 4x4 sub 2x2, 2 k blocks of 2: exact
+SKAM_KBLOCKS=3  band: 1280x1536x192, tiling 4x4 sub 2x2, 3 k blocks of 2: exact
+SKAM_KBLOCKS=4  band: 1280x1536x256, tiling 4x4 sub 2x2, 4 k blocks of 2: exact
+SKAM_KBLOCKS=5  band: 1280x1536x320, tiling 4x4 sub 2x2, 5 k blocks of 2: exact
+SKAM_KBLOCKS=6  band: 1280x1536x384, tiling 4x4 sub 2x2, 6 k blocks of 2: exact
+```
+
+Before the fix, 3 and 5 wedged the board (`TT_ERROR_FIRMWARE_TIMEOUT`, 100/100
+tiles at one generation, progress counter frozen, every role waiting on a
+semaphore) while 2, 4 and 6 were exact. The one-line change:
+
+```
+-store 64,128 %bc [%spl] = %acc      # %spl carries the %interm generation
++store 64,128 %bc [%spl0] = %acc
+```
+
+The tail's `%spl = %spl0 + %kgenoff` is the `%interm` *generation* page. The
+same expression was also the page of the `%bc` store. `%bc` is
+`out_block * od` pages (16 in the test's 4x4 tiling) and `%spl` reaches
+`12 + 16 = 28`, so on the odd k-block counts the packer wrote pages 16..28 of a
+16-page buffer: past `%bc`'s end, over the cb interface table and the L1
+semaphores. `%bc`'s page is the subblock's own slot, the one the writer reads
+(`%wbase = %wsub * %sbt`) -- no generation belongs in it.
+
+The bisection that named it, each step a simulator run:
+
+1. The module is byte-identical for kblocks 2..6 (`SKAM_WORDS`, all three roles,
+   `ndiff=0`), so the trigger is a runtime value, not a second code path.
+2. `%kgenp = const 0` (tail page 0) makes kblocks 3 *complete* with the expected
+   wrong value, 448 vs 672 -- the middle block's contribution is simply absent.
+3. `%kgenp = const 1` (tail page 16 always) makes kblocks **2** fail as well, so
+   it is the tail's page, not "after the loop", and the page's *content* is
+   irrelevant (page 16 was never written at kblocks 2).
+4. `%kgenoff = %kgenp * %sbt` (tail page 4) makes every count complete: the code
+   path is fine, only page >= 16 -- the address past `%bc`'s 16 pages -- is the
+   corruption.
+5. The simulator's silence on the *mechanism* is now explained: ttsim executes
+   any fetched word with `inst & 3 != 3` as a Tensix instruction
+   (`src/riscv_impl.h`, `RV_XLEN_PREFIX(tti)`), so its
+   `MOP_CFG inst=0x3fc0000` was not a mistranslated instruction but the PC in
+   bf16 operand data -- a fifo pointer overwritten by the out-of-range pack.
+   The card's deadlock is the same corruption landing on the semaphores and the
+   cb interface instead.
+
+Open compiler hole this exposed (not yet closed): the compiler accepted
+`store ... [%spl]` where `%spl`'s runtime range exceeds the buffer's page count.
+The indexing model makes the index a page of the buffer, so an index that can
+reach past `num_pages` must be refused by name at compile time (or the shape
+made inexpressible), never written out of range.

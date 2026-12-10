@@ -89,6 +89,15 @@
 # `load`/`store` name that page from the buffer's base; the fifo paces the
 # hand-off but does not move the base, so every subblock needs its own slot.
 %sbt = mul %sbh %sbw
+# tt-metal's `intermed0` is one generation deep and its address follows the cb
+# write pointer. This model's `store`/`load` index is the offset from the
+# buffer's base and the fifo paces the hand-off without moving it, so one
+# generation of pages is reused by the next and a wait's credit can come from
+# the previous generation's push. Two generations of pages make the hand-off
+# distinct: generation g lives at `(g % 2) * %ob`, and the k-block that writes
+# it and the k-block that reads it name the same offset.
+%ob = mul %obh %obw
+%two = const i32 2
 %nobh = const i32 8
 %nobw = const i32 8
 %pm = const i32 64
@@ -98,6 +107,10 @@
 %kblocks = div %kt %kb
 %kmid = sub %kblocks %tile
 %kloop = sub %kmid %tile
+# The last block reads the generation the final middle block wrote.
+%kgen = sub %kmid %tile
+%kgenp = mod %kgen %two
+%kgenoff = mul %kgenp %ob
 %klast = mul %kmid %kb
 # B is `[K, N]`, so a k tile's page is its k offset times the row's tile
 # count. `%klast` and `%k0` are k offsets; they stride by `%ncols`.
@@ -223,12 +236,18 @@ expand %bb [%bslm] [%bpages] <.., ..> from <.., 0>
 %sbsm = add %sbsm0 %bslm
 %simf = mul %sim %njsub
 %subm = add %simf %sjm
-%spm = mul %subm %sbt
+%spm0 = mul %subm %sbt
+%kkp = mod %kk %two
+%kkmoff = mul %kkp %ob
+%spm = add %spm0 %kkmoff
+%knp = mod %kn %two
+%knmoff = mul %knp %ob
+%spw = add %spm0 %knmoff
 load 64,128 %acc = %interm [%spm]
 load 64,256 %am = %ba [%sasm]
 load 256,128 %bm = %bb [%sbsm]
 matmul %acc %am %bm
-store 64,128 %interm [%spm] = %acc
+store 64,128 %interm [%spw] = %acc
 endloop
 endloop
 endloop
@@ -273,12 +292,13 @@ expand %bb [%bsll] [%bpages] <.., ..> from <.., 0>
 %sjlb = add %sjlb0 %bsll
 %silf = mul %sil %njsub
 %subl = add %silf %sjl
-%spl = mul %subl %sbt
+%spl0 = mul %subl %sbt
+%spl = add %spl0 %kgenoff
 load 64,128 %acc = %interm [%spl]
 load 64,256 %al = %ba [%sil_a]
 load 256,128 %bl = %bb [%sjlb]
 matmul %acc %al %bl
-store 64,128 %bc [%spl] = %acc
+store 64,128 %bc [%spl0] = %acc
 endloop
 endloop
 # tt-metal's writer walks the subblock's `out_subblock_h x out_subblock_w`
