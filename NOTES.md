@@ -8415,3 +8415,35 @@ row wall                          0.172 ms      0.169 ms   (17.9 TFLOP/s)
 
 Forcing a retarget on every record write (a diagnostic switch, removed) cost
 0.55 us, which is the size of the saving. Sim e2e 141, lib 237, no wedge.
+
+## step 4 (drop the 4-byte write pointer) is blocked: generation-only consumption fails in-suite (sim)
+
+Tried again on top of the poll-window work: drop `DESC_RING_WPTR`, make
+`write_record` the only publication (the record's last word is the generation),
+and let `ring_next` take `rptr % depth` whenever its generation is ahead of the
+last consumed one.
+
+`a_copy_index_page_stays_in_its_trip` passes alone (1.0 s, twice) and fails
+deterministically in the full sim suite:
+
+```
+tile (1, 2) did not acknowledge generation 37 at 0x40e7c within 400000
+simulated cycles: the word is static at 0x00000022 (34), status 0x57470001
+(RUNNING), panic 0; the tile is past RUNNING and the body has not finished
+```
+
+So the consumer did start a body (RUNNING) but it did not finish and never
+wrote the done word. Restoring the write pointer makes the same suite green
+(141). Store ordering is not the cause: on the simulator host writes are
+applied synchronously, so the generation cannot land before its arrays. The
+one difference the pointer supplies is the reconciliation of the host's fill
+position with B's read pointer across a ring install/reuse; without it their
+positions can diverge and B runs the wrong slot's arguments. This matches the
+earlier rejection (`§the launch record is one 32-byte burst`), whose cause was
+left unestablished; it is now narrowed to pointer/position reconciliation, not
+ordering.
+
+The write pointer stays. Removing it needs a design change: how B's read
+pointer is reset/reconciled with the host's ring position on every install and
+reuse, so `rptr % depth` is guaranteed to name the slot the host filled next.
+Saving would be one 4-byte strict-ordered store per launch (~0.2-0.3 us).
