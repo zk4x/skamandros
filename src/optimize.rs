@@ -1396,6 +1396,7 @@ pub fn verify(m: &MachineKernel) -> Result<(), ttStatus> {
                 | MirOp::Nop => {}
                 MirOp::Zerosrc { .. } => {}
                 MirOp::Increment { .. }
+                | MirOp::Addi { .. }
                 | MirOp::NiuReadsFlushed { .. }
                 | MirOp::NiuWritesFlushed { .. } => {}
                 MirOp::Incrwc { .. } => {}
@@ -1639,7 +1640,7 @@ pub fn verify(m: &MachineKernel) -> Result<(), ttStatus> {
                 | MirOp::LoadCoord { .. }
                 | MirOp::Lw { .. }
                 | MirOp::Sw { .. }
-                | MirOp::NiuPoll { .. }
+                | MirOp::Bne { .. }
                 | MirOp::NiuReadsFlushed { .. }
                 | MirOp::NiuWritesFlushed { .. }
                 | MirOp::CmdbufWrReg { .. }

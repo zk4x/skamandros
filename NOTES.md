@@ -7646,3 +7646,40 @@ base/buffer field to poll a buffer other than `T5`'s. Both are encoding/MirOp
 changes. Tools left in the tree: `SKAM_NO_LINKED`, `SKAM_NO_MCAST_FENCE`,
 `SKAM_STAGES`, `SKAM_KB`, and the stall dump's per-site words, stage word and
 per-NIU `out0`/`req0`/`req1`.
+
+## The Movers' MirOps are hardware instructions; reads get their own command buffer
+
+`MirOp::NiuPoll` is gone. It was never an instruction: it expanded to `lw` and
+`bne` and fixed its own base at `t5`, so it could only ever poll buffer 0. The
+spin is now exactly what the hardware executes — `Lw` + `Bne` (`bne a, b, imm`,
+the ISA's 12-bit PC-relative branch) — placed by the lowerer, and
+`MirOp::Addi { d, s, imm }` was added for the same reason: the mover needs the
+real `addi` to move its NIU base and put it back.
+
+The command-buffer split that needed those two ops is in: reads on buffer 1,
+credit atomics on 3, the multicast and the writer's DRAM writes on 0
+(tt-metal's `BRISC_RD_CMD_BUF` / `AT` / `WR`). The base is not an extra
+register: a copy's mover pool has none to give (the narrow path's
+`interleaved_address` runs at its exact limit — instrumented, then shaved by
+folding `off` into `stripe`), so `add_imm(t5, +0x800)` biases the NIU base with
+two `addi 1024` and restores it with two `addi -1024`. Cost: 4 instructions per
+read request, 12 per credit atomic (0x1800), 0 per write.
+
+**Datum — the wedge is gone.** `SKAM_KB=8 SKAM_KBLOCKS=3` (four 16 KiB requests
+in the loop, the case that wedged on every run) now passes 3/3 on the card, as
+do `kblocks=2/4` and `SKAM_DEPTH=1/2` (7/7 total, ~1.33 s each; previously a
+wedge every time). That localises the race to the reader sharing initiator 0
+with the multicast writes it sends *from the same core* — exactly what
+tt-metal's separate read buffer avoids. The benchmark program is exact at
+`SKAM_KT=256` (32 k blocks) at 0.23 TFLOP/s.
+
+**New failure, reported not fixed.** `SKAM_KT=384` (48 k blocks) no longer
+wedges but returns 2/3 of the K sum: `(0, 0): 8192 for 12288, relative error
+0.3333`. It is a wrong value at a K trip the band does not reproduce, so it
+needs its own individual test before any fix; the benchmark is not to be used to
+locate it.
+
+Still true: `NiuReadsFlushed`'s `CMD_CTRL` read-back names buffer 0 (its
+`at` is `t5`-relative and the barrier is emitted with the base unbiased). The
+two counter barriers are tt-metal's own and do no such read-back, so this is a
+belt-and-braces read whose buffer is now wrong, not a proven hazard. Open.

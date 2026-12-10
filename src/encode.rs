@@ -571,27 +571,10 @@ fn encode_mover(
                 let forward = ((out.len() as i32) - (at as i32)) * 4;
                 out.patch(at, rv::jal(reg::ZERO, forward));
             }
-            // A word store, and the NoC's spin: one instruction and one fixed
-            // pair, so neither is a macro op. (`Sw` and the two L1 polls live
-            // in `encode_int`: every role encodes the same RISC-V.)
-            MirOp::NiuPoll { reg, field } => {
-                // `Counters.md:42-43`: a counter read after `NOC_CMD_CTRL` must
-                // be ordered behind that write by reading `CMD_CTRL` back
-                // first. Without it the poll can see the counter's stale zero
-                // and return while the request is still reading its L1 source.
-                // `SKAM_NO_FENCE` is the control that omits it (see `fence`).
-                if fence {
-                    out.rv(rv::lw(
-                        reg,
-                        reg::T5,
-                        tt_isa::arch::blackhole::noc::niu::initiator::CMD_CTRL as i32,
-                    ));
-                }
-                let top = out.len();
-                out.rv(rv::lw(reg, reg::T5, field));
-                let here = out.len();
-                out.rv(rv::bne(reg, reg::ZERO, ((top as i32) - (here as i32)) * 4));
-            }
+            // `bne a, b, imm`: the back edge of a spin (a `Lw` then this).
+            // One instruction, so it is the hardware's, not a macro op; the
+            // L1 polls' `fence`/`lw`/`bne` triples live in `encode_int`.
+            MirOp::Bne { a, b, imm } => out.rv(rv::bne(a, b, imm)),
             // tt-metal's `ncrisc_noc_reads_flushed`: every read issued has
             // answered. The counter is cumulative from reset and `issued` was
             // seeded from it when the program started, so the comparison holds
@@ -661,6 +644,7 @@ fn encode_mover(
                 );
             }
             MirOp::Increment { reg } => out.rv(rv::addi(reg, reg, 1)),
+            MirOp::Addi { d, s, imm } => out.rv(rv::addi(d, s, imm)),
             // A Quasar mover's NoC: the command buffer is written through RoCC
             // instructions, and the completion test is the overlay's own counter.
             MirOp::CmdbufWrReg {

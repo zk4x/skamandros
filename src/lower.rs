@@ -9947,12 +9947,12 @@ fn arrival_wait(
 fn mcast_drain(ops: &mut Vec<MirOp>, pool: &mut Pool) -> Result<(), ttStatus> {
     let untagged =
         tt_isa::arch::blackhole::noc::niu::TxnId::new(0).expect("transaction id 0 exists");
-    let word = pool.take()?;
-    ops.push(MirOp::NiuPoll {
-        reg: word,
-        field: tt_isa::arch::blackhole::noc::niu::write_reqs_outgoing(untagged) as i32,
-    });
-    pool.give(word);
+    niu_wait_zero(
+        ops,
+        pool,
+        reg::T5,
+        tt_isa::arch::blackhole::noc::niu::write_reqs_outgoing(untagged) as i32,
+    )?;
     Ok(())
 }
 
@@ -10994,6 +10994,71 @@ fn expand_to(
     Ok(())
 }
 
+/// tt-metal's four NIU command buffers (`noc_nonblocking_api.h:61-64`):
+/// `BRISC_WR_CMD_BUF` 0 for large writes, `RD` 1 for all reads, `WR_REG` 2 for
+/// small writes (registers, semaphores), `AT` 3 for atomics. A buffer starts
+/// one `initiator::STRIDE` past the one before it, so its registers are at
+/// `t5 + buffer * STRIDE + register`. tt-metal materializes that whole address
+/// (`noc_nonblocking_api.h:176`: `(buf << NOC_CMD_BUF_OFFSET_BIT) + addr`);
+/// here the program's NIU base in `t5` is biased instead, because a copy's
+/// mover pool has no register to spare and `addi` needs none.
+const CMD_BUF_WRITE: u32 = 0;
+const CMD_BUF_READ: u32 = 1;
+const CMD_BUF_AT: u32 = 3;
+
+/// A command buffer's offset from the NIU base.
+fn cmd_buf_bias(buffer: u32) -> i32 {
+    (buffer * tt_isa::arch::blackhole::noc::niu::initiator::STRIDE as u32) as i32
+}
+
+/// `reg += delta` with the hardware's 12-bit `addi`, in as many instructions as
+/// the constant needs (a bias of `0x800` is two `addi 1024`). The split is why
+/// a command buffer costs no register: the alternative, an `li` of the offset
+/// and an `add`, would hold one across the whole request and a narrow copy has
+/// none to give.
+fn add_imm(ops: &mut Vec<MirOp>, reg: u8, delta: i32) {
+    let step = if delta < 0 { -1024 } else { 1024 };
+    let mut left = delta;
+    while left != 0 {
+        let now = if left.abs() > 1024 { step } else { left };
+        ops.push(MirOp::Addi {
+            d: reg,
+            s: reg,
+            imm: now,
+        });
+        left -= now;
+    }
+}
+
+/// Spin until the word at `at(base)` reads zero: `lw`, then `bne` back to it.
+/// These are the hardware's own two instructions, so the same spin serves a
+/// request's `CMD_CTRL` on any command buffer and a status counter on `t5`.
+/// The `lw` of `CMD_CTRL` first is the ordering `Counters.md:42-43` asks for
+/// between an issue and the counters it feeds; `SKAM_NO_FENCE` is the
+/// test-only control that omits it.
+fn niu_wait_zero(ops: &mut Vec<MirOp>, pool: &mut Pool, base: u8, at: i32) -> Result<(), ttStatus> {
+    let word = pool.take()?;
+    if std::env::var_os("SKAM_NO_FENCE").is_none() {
+        ops.push(MirOp::Lw {
+            reg: word,
+            base,
+            at: tt_isa::arch::blackhole::noc::niu::initiator::CMD_CTRL as i32,
+        });
+    }
+    ops.push(MirOp::Lw {
+        reg: word,
+        base,
+        at,
+    });
+    ops.push(MirOp::Bne {
+        a: word,
+        b: reg::ZERO,
+        imm: -4,
+    });
+    pool.give(word);
+    Ok(())
+}
+
 /// One multicast write: the initiator's registers, then `CMD_CTRL`. It waits for
 /// the NIU to accept the request, not for its acknowledgements, so the second
 /// request of an `expand` can follow immediately.
@@ -11085,10 +11150,7 @@ fn emit_mcast_request(
         });
     }
     // Accepted, not completed: the initiator is free for the next request.
-    ops.push(MirOp::NiuPoll {
-        reg: word,
-        field: initiator::CMD_CTRL as i32,
-    });
+    niu_wait_zero(ops, pool, reg::T5, initiator::CMD_CTRL as i32)?;
     pool.give(word);
     pool.give(rect);
     Ok(())
@@ -11111,6 +11173,8 @@ fn emit_pull_request(
     len: u32,
 ) -> Result<(), ttStatus> {
     use tt_isa::arch::blackhole::noc::niu::{CMD_RD, RESP_MARKED, STATIC_VC_1, initiator};
+    let bias = cmd_buf_bias(CMD_BUF_READ);
+    add_imm(ops, reg::T5, bias);
     if len == 0 || len > tt_isa::arch::blackhole::noc::niu::MAX_REQUEST_BYTES {
         eprintln!(
             "libskamandros: {}: pull read of {len} bytes is outside 1..={}",
@@ -11155,10 +11219,7 @@ fn emit_pull_request(
         base: reg::T5,
         at: initiator::AT_DATA as i32,
     });
-    ops.push(MirOp::NiuPoll {
-        reg: word,
-        field: initiator::CMD_CTRL as i32,
-    });
+    niu_wait_zero(ops, pool, reg::T5, initiator::CMD_CTRL as i32)?;
     ops.push(MirOp::Li {
         reg: word,
         value: 1,
@@ -11169,6 +11230,7 @@ fn emit_pull_request(
         at: initiator::CMD_CTRL as i32,
     });
     pool.give(word);
+    add_imm(ops, reg::T5, -bias);
     Ok(())
 }
 
@@ -11193,6 +11255,8 @@ fn emit_atomic_increment(
     ofs: u32,
 ) -> Result<(), ttStatus> {
     use tt_isa::arch::blackhole::noc::niu::{RESP_MARKED, STATIC_VC_1, initiator};
+    let bias = cmd_buf_bias(CMD_BUF_AT);
+    add_imm(ops, reg::T5, bias);
     const CMD_AT: u32 = 1;
     const AT_INCREMENT: u32 = 1 << 12;
     let word = pool.take()?;
@@ -11228,16 +11292,14 @@ fn emit_atomic_increment(
             at: at as i32,
         });
     }
-    ops.push(MirOp::NiuPoll {
-        reg: word,
-        field: initiator::CMD_CTRL as i32,
-    });
+    niu_wait_zero(ops, pool, reg::T5, initiator::CMD_CTRL as i32)?;
     ops.push(MirOp::Lw {
         reg: word,
         base: reg::T5,
         at: initiator::CMD_CTRL as i32,
     });
     pool.give(word);
+    add_imm(ops, reg::T5, -bias);
     Ok(())
 }
 
@@ -11707,23 +11769,25 @@ fn interleaved_address(
         a: page_id,
         b: banks,
     });
-    let off = pool.take()?;
+    // `stripe` becomes the in-channel byte offset in place: `*= page_bytes`,
+    // then `+= inside`. Reusing it is what keeps this vector one register
+    // short of the mover pool's limit, which a request's command-buffer base
+    // needs.
     ops.push(MirOp::IArith {
         op: IOp::Mul,
-        d: off,
+        d: stripe,
         a: stripe,
         b: page_bytes,
     });
     ops.push(MirOp::IArith {
         op: IOp::Add,
-        d: off,
-        a: off,
+        d: stripe,
+        a: stripe,
         b: inside,
     });
-    // The page, its inside byte, the stripe, the argument page and the bank
-    // count are spent; only the channel and the in-channel offset remain.
-    // A planned page register belongs to the plan, not the pool.
-    pool.give(stripe);
+    // The page, its inside byte, the argument page and the bank count are
+    // spent; only the channel and the in-channel offset remain. A planned
+    // page register belongs to the plan, not the pool.
     pool.give(banks);
     if !planned {
         pool.give(page_bytes);
@@ -11766,10 +11830,10 @@ fn interleaved_address(
         op: IOp::Add,
         d: lo,
         a: lo,
-        b: off,
+        b: stripe,
     });
     pool.give(bank);
-    pool.give(off);
+    pool.give(stripe);
     Ok((lo, hi))
 }
 
@@ -11920,6 +11984,21 @@ fn emit_request(
         );
         return Err(ttStatus::TT_ERROR_NOC_REQUEST_BYTES);
     }
+    // The command buffer is polled *before* it is assembled, as tt-metal does
+    // (`ncrisc_noc_fast_read`: `while (!noc_cmd_buf_ready(noc, cmd_buf));`,
+    // then the TARG/RET/CTRL/LEN stores, `NOC_CMD_CTRL` last, no poll after;
+    // `noc_nonblocking_api.h`). Writing the registers first and polling after
+    // races the previous request: while it is still unaccepted the NIU reads
+    // its TARG/RET words, and a back-to-back copy re-writes them, so that
+    // request is answered somewhere else or never answered at all -- the
+    // `niu_drain` then waits for a response nothing will send.
+    let bias = if inbound {
+        cmd_buf_bias(CMD_BUF_READ)
+    } else {
+        0
+    };
+    add_imm(ops, reg::T5, bias);
+    niu_wait_zero(ops, pool, reg::T5, initiator::CMD_CTRL as i32)?;
     // Every parameter is a table of channel bases, a count and a page: one
     // entry per DRAM channel, always.
     let (lo, hi) = interleaved_address(ops, pool, block, page, bytes, within, plan)?;
@@ -11954,7 +12033,7 @@ fn emit_request(
         pool.give(step);
     }
     // The page a block's copy fills, when the index is a loop value: the page
-    // must be placed by `index * page_bytes` on top of the reservation's base,
+    // must be placed by `index * page_bytes` on top of the reservation's reg::T5,
     // because the base only moves per circular-buffer operation. tt-metal's reader walks a block
     // exactly this way (`cb_reserve_back(in0_block_num_tiles)` then one
     // `noc_async_read_page` per tile, `reader_bmm_tile_layout.cpp`).
@@ -11988,20 +12067,6 @@ fn emit_request(
             (initiator::RET_ADDR_HI, hi),
         ]
     };
-    // The command buffer is polled *before* it is assembled, as tt-metal does
-    // (`ncrisc_noc_fast_read`: `while (!noc_cmd_buf_ready(noc, cmd_buf));`,
-    // then the TARG/RET/CTRL/LEN stores, `NOC_CMD_CTRL` last, no poll after;
-    // `noc_nonblocking_api.h`). Writing the registers first and polling after
-    // races the previous request: while it is still unaccepted the NIU reads
-    // its TARG/RET words, and a back-to-back copy re-writes them, so that
-    // request is answered somewhere else or never answered at all -- the
-    // `niu_drain` then waits for a response nothing will send.
-    let free = pool.take()?;
-    ops.push(MirOp::NiuPoll {
-        reg: free,
-        field: initiator::CMD_CTRL as i32,
-    });
-    pool.give(free);
     for (at, value) in stores {
         ops.push(MirOp::Sw {
             value,
@@ -12055,6 +12120,7 @@ fn emit_request(
     // together (tt-metal's `reader_bmm_tile_layout.cpp`: issue a block, one
     // barrier, one push).
     pool.give(page);
+    add_imm(ops, reg::T5, -bias);
     Ok(())
 }
 

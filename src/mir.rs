@@ -709,9 +709,12 @@ pub enum MirOp {
     /// `*(base + at) = value`: a word stored to L1 — one of the NoC initiator
     /// registers, or a value the program asked for.
     Sw { value: u8, base: u8, at: i32 },
-    /// Wait until the NoC word at `field(t5)` reads zero: `lw` then `bne` back.
-    /// A spin has no trip count, so it is not a [`MirOp::Loop`].
-    NiuPoll { reg: u8, field: i32 },
+    /// `bne a, b, imm`: branch by `imm` bytes when the two registers differ.
+    /// This is the hardware instruction, so a spin is written as the two
+    /// instructions it is — a `Lw` and a `Bne` back to it — rather than as a
+    /// macro op that fixes its own base register. A spin has no trip count, so
+    /// it is not a [`MirOp::Loop`].
+    Bne { a: u8, b: u8, imm: i32 },
     /// The mover's read barrier, tt-metal's `noc_async_read_barrier`
     /// (`ncrisc_noc_reads_flushed`): poll this NIU's read-response counter until
     /// it equals the number of reads the program has issued, which `issued`
@@ -737,6 +740,10 @@ pub enum MirOp {
     /// `ADDI reg, reg, 1`: tt-metal's `noc_reads_num_issued[noc] += 1` /
     /// `noc_nonposted_writes_acked[noc] += 1`.
     Increment { reg: u8 },
+    /// `addi d, s, imm`: the hardware's 12-bit immediate add. A mover uses it
+    /// to bias its NIU base onto another command buffer and back, which costs
+    /// no register.
+    Addi { d: u8, s: u8, imm: i32 },
     /// `tt.rocc.cmdbuf_wr_reg`: write `value` into command-buffer `buffer`'s
     /// register `register` (`tt_rocc_accel_reg.h` indices, the low six bits of
     /// the RoCC `funct7`). A Quasar mover programs an overlay command buffer
@@ -1494,14 +1501,8 @@ fn write_op(f: &mut dyn fmt::Write, op: &MirOp) -> fmt::Result {
             rx(crate::riscv::reg::T5),
         ),
         MirOp::Increment { reg } => write!(f, "increment {}", rx(reg)),
-        MirOp::NiuPoll { reg, field } => {
-            write!(
-                f,
-                "poll {}, {field}({})",
-                rx(reg),
-                rx(crate::riscv::reg::T5)
-            )
-        }
+        MirOp::Addi { d, s, imm } => write!(f, "addi {}, {}, {imm}", rx(d), rx(s)),
+        MirOp::Bne { a, b, imm } => write!(f, "bne {}, {}, {imm}", rx(a), rx(b)),
         MirOp::L1PollNonZero { base, reg } => {
             write!(f, "poll ({}) != 0 -> {}", rx(base), rx(reg))
         }
