@@ -34,23 +34,11 @@ pub const TXN: TxnId = match TxnId::new(1) {
     None => panic!("transaction id 1 exists"),
 };
 
-/// The transaction ID a collective's requests use. A multicast's acknowledgements
-/// are not waited for — the receivers' credits pace the sender, and they can only
-/// arrive after the page — so its counter is never read and must not be shared
-/// with the copies', whose drain it would disturb.
-pub const TXN_MCAST: TxnId = match TxnId::new(2) {
-    Some(txn) => txn,
-    None => panic!("transaction id 2 exists"),
-};
-
 /// The download list's ID (`firmware/src/corpus.rs::service_downloads`) must
 /// be disjoint from the copies' and the collectives': the next generation's
 /// `noc::reset` clears every ID's outstanding counter, and a shared or late
 /// ID is the counter-underflow wedge class (`tt_isa::…::dm::TXN_DOWNLOAD`).
-const _: () = assert!(
-    tt_isa::arch::blackhole::dm::TXN_DOWNLOAD != TXN.index() as u8
-        && tt_isa::arch::blackhole::dm::TXN_DOWNLOAD != TXN_MCAST.index() as u8
-);
+const _: () = assert!(tt_isa::arch::blackhole::dm::TXN_DOWNLOAD != TXN.index() as u8);
 
 /// The words of the launch argument block's head: the grid, the CB interface
 /// table, this tile's NOC word, and the collective tables.

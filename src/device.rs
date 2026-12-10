@@ -1519,6 +1519,11 @@ pub struct Device {
     /// The CB interface table's L1 address, from the launch's arguments, so a
     /// timed-out launch can say which buffer each role is waiting on.
     iface_at: u32,
+    /// The multicast site block's L1 address, so a timed-out launch can print
+    /// the protocol words (arrival, credit, done, trip) each core is stopped on.
+    site_at: u32,
+    /// How many sites that block holds: one per expanded cb pair.
+    site_count: u32,
     /// The tile's data movers, once a bulk host transfer has started them.
     /// `None` until then, and always on the simulator, which serves no host
     /// DMA.
@@ -1643,6 +1648,8 @@ impl Device {
             installed: None,
             module_plan: None,
             iface_at: 0,
+            site_at: 0,
+            site_count: 0,
             movers: None,
             program_cache: crate::program_cache::ProgramCache::default(),
             host_l1_bytes: 0,
@@ -3242,6 +3249,13 @@ impl Device {
     /// print what each buffer's counters say.
     pub fn note_iface(&mut self, at: u32) {
         self.iface_at = at;
+    }
+
+    /// Remember where the multicast site block lives, so a timeout can print
+    /// the protocol words the expanded kernel waits on.
+    pub fn note_site(&mut self, at: u32, count: u32) {
+        self.site_at = at;
+        self.site_count = count;
     }
 
     /// The tiles no longer hold a complete installation: the next launch has to
@@ -4948,14 +4962,26 @@ impl Device {
                 stall_word(self, tt_isa::arch::blackhole::dm::BARRIER_RET),
             );
             use tt_isa::arch::blackhole::noc::niu;
+            // The two counters a send can stop on: writes not yet out of the
+            // NIU (the source-reuse fence) and the per-ID outstanding level.
+            // Transaction id 0 is the multicast's (untagged), 1 the copies'.
+            let untagged = niu::TxnId::new(0).expect("transaction id 0 exists");
+            let copy = niu::TxnId::new(1).expect("transaction id 1 exists");
             eprintln!(
-                "SKAM_STALL tile ({}, {}) niu Noc0 [wr_ack {} rd_resp {}] Noc1 [wr_ack {} rd_resp {}]",
+                "SKAM_STALL tile ({}, {}) niu Noc0 [wr_ack {} rd_resp {} out0 {} req0 {} req1 {}] \
+                 Noc1 [wr_ack {} rd_resp {} out0 {} req0 {} req1 {}]",
                 tile.x(),
                 tile.y(),
                 stall_word(self, niu::NOC0_BASE + niu::WR_ACK_RECEIVED),
                 stall_word(self, niu::NOC0_BASE + niu::RD_RESP_RECEIVED),
+                stall_word(self, niu::NOC0_BASE + niu::write_reqs_outgoing(untagged)),
+                stall_word(self, niu::NOC0_BASE + niu::reqs_outstanding(untagged)),
+                stall_word(self, niu::NOC0_BASE + niu::reqs_outstanding(copy)),
                 stall_word(self, niu::NOC1_BASE + niu::WR_ACK_RECEIVED),
                 stall_word(self, niu::NOC1_BASE + niu::RD_RESP_RECEIVED),
+                stall_word(self, niu::NOC1_BASE + niu::write_reqs_outgoing(untagged)),
+                stall_word(self, niu::NOC1_BASE + niu::reqs_outstanding(untagged)),
+                stall_word(self, niu::NOC1_BASE + niu::reqs_outstanding(copy)),
             );
             if tile == waited_at && self.iface_at != 0 {
                 let iface = u64::from(self.iface_at);
@@ -4989,6 +5015,41 @@ impl Device {
                         tile.x(),
                         tile.y(),
                         live.join("; ")
+                    );
+                }
+            }
+            if self.site_at != 0 {
+                for site in 0..self.site_count {
+                    let base = u64::from(self.site_at) + u64::from(site) * 96;
+                    let mut words = [0u32; 96 / 4];
+                    for (i, word) in words.iter_mut().enumerate() {
+                        if let Ok(value) = self.read32(base + (i as u64) * 4) {
+                            *word = value;
+                        }
+                    }
+                    eprintln!(
+                        "SKAM_STALL tile ({}, {}) site {site} {base:#x}: arrive {} credit {} ret {} \
+                         one {} packed {} got {} done {} trip {} rx {} lead ({}, {}) remote {} \
+                         words [{}]",
+                        tile.x(),
+                        tile.y(),
+                        words[0],
+                        words[1],
+                        words[2],
+                        words[4],
+                        words[5],
+                        words[6],
+                        words[7],
+                        words[23],
+                        words[17],
+                        words[14],
+                        words[15],
+                        words[18],
+                        words
+                            .iter()
+                            .map(|word| format!("{word:#x}"))
+                            .collect::<Vec<_>>()
+                            .join(" "),
                     );
                 }
             }

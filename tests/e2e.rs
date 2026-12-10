@@ -9464,7 +9464,13 @@ fn a_tt_metal_mcast_kernel_matmuls_a_band() {
     const NY: u64 = 10;
     const OBH: u32 = 4;
     const OBW: u32 = 4;
-    const KB: u32 = 2;
+    // The block's k tiles, so the same fingerprint can be asked for a block
+    // bigger than one NOC request (`SKAM_KB` > 8 splits it into more than one
+    // 16384-byte multicast, the case the benchmark program's 64-page block is).
+    let kb: u32 = std::env::var("SKAM_KB")
+        .ok()
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(2);
     let kblocks: u32 = std::env::var("SKAM_KBLOCKS")
         .ok()
         .and_then(|v| v.parse().ok())
@@ -9486,7 +9492,7 @@ fn a_tt_metal_mcast_kernel_matmuls_a_band() {
     let (m, n, k) = (
         32 * OBH as usize * nobh as usize * NY as usize,
         32 * OBW as usize * nobw as usize * NX as usize,
-        32 * KB as usize * kblocks as usize,
+        32 * kb as usize * kblocks as usize,
     );
     let kt = k / 32;
 
@@ -9501,7 +9507,7 @@ fn a_tt_metal_mcast_kernel_matmuls_a_band() {
     let b: Vec<u8> = ONE_BF16.iter().cycle().take(n * k * 2).copied().collect();
     let expected = 32.0 * (1..=kt).map(|j| j as f32).sum::<f32>();
 
-    let program = mcast_bmm_tiled(OBH, OBW, KB, 2, 2, nobh, nobw)
+    let program = mcast_bmm_tiled(OBH, OBW, kb, 2, 2, nobh, nobw)
         .replace(
             "%pa = param bf16 16384",
             &format!("%pa = param bf16 {}", m * k),

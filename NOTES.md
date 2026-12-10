@@ -7597,3 +7597,52 @@ trip per block, the "stronger" option `expand_to` declined) and a per-kernel
 register seeded from `WR_ACK_RECEIVED` because `s5` is the reader's *read*
 count; or (ii) something that only the first trip pays, e.g. the first write
 into a fresh L1 slot.  The next measurement is a barrier before the flag.
+
+## multicast: tt-metal's fence, the first correct benchmark value, and the wedge is the reader's copy
+
+The ack fence was ours, not tt-metal's, and is gone. tt-metal's multicast is
+**untagged** (`noc.h`, `async_write_multicast`: "Mcasts with transaction id are
+not supported yet") and its post-send fence is `wait_write_sources_read`
+(`mcast_pipe.inl:99`, `pipe_common.hpp:21-31`) = `NIU_MST_WRITE_REQS_OUTGOING_ID(0)
+== 0` (`ncrisc_noc_nonposted_write_with_transaction_id_sent`,
+`noc_nonblocking_api.h:754`). `emit_mcast_request` now writes `PACKET_TAG = 0`
+and `mcast_drain` is that outgoing-count poll, after payload + flag. The
+`MCAST_ACKS` register, `mcast_account`, `TXN_MCAST` and the GP seed are deleted:
+the ack count held at `NOBH=1` (it spins when `WR_ACK_RECEIVED` passes the
+software total), and nothing in tt-metal counts a multicast's acks.
+
+**Datum.** The benchmark program (`the_benchmark_shape_runs_on_the_card`) is
+**exact for the first time**: `SKAM_KT=256 SKAM_NOBH=1 SKAM_NOBW=1` (32 k blocks,
+the production 64-page block = four 16 KiB requests, subblock 2x4, grid 12x10),
+worst relative error 0, **0.21 TFLOP/s** over 628 ms. `SKAM_KT=512` (64 blocks)
+completes with exactly half the K sum, `SKAM_KT=384` wedges. The band gained
+`SKAM_KB` and is exact at `KB=8 kblocks=2` (peel + epilogue, four chunks each)
+and at `KB=3/4/6 kblocks=3` (2-3 chunks in the loop); `KB=8 kblocks=3` (four
+chunks in the loop) wedges, as does the same with `SKAM_DEPTH=1`,
+`SKAM_NO_LINKED=1` or `SKAM_NO_MCAST_FENCE=1` — so neither the ring, the link
+nor the fence is the mechanism. The simulator runs the failing case to an exact
+result in 40 s: this is a silicon timing race, not a miscompile.
+
+**Where it stops.** A stage beacon (`SKAM_STAGES`, site word 12) shows every
+leader reaching stage 7 (past the flag and the fence) for peel and middle, and
+the epilogue never starting: the grid stops in the reader's **copy**, not in any
+expand. The site dump confirms one core with `out0 0`, `req1 1` and its expand
+geometry words still zero, its column waiting for that flag while the row's
+A-middle leader sits at 10 of 11 credits. One read (or its atomic, same
+transaction id) never completes.
+
+Fixed on the way: `emit_request` wrote the initiator registers and only then
+polled `CMD_CTRL`; tt-metal polls **before** assembling (`ncrisc_noc_fast_read`:
+`while (!noc_cmd_buf_ready(...));` then the stores, `NOC_CMD_CTRL` last). Writing
+the registers first races the previous request's in-flight TARG/RET words.
+
+**Deferred, needs the owner's `MirOp` decision.** tt-metal keeps four command
+buffers (`noc_nonblocking_api.h:61-64`: `BRISC_WR_CMD_BUF` 0, `RD` 1,
+`WR_REG` 2, `AT` 3); this compiler puts reads, multicast writes and credit
+atomics on initiator 0. Splitting them was implemented and reverted: buffer 1's
+registers are at `+2048..+2112`, beyond the 12-bit `lw`/`sw` immediate (the
+encoder wraps them to `-2048(t5)`, `0xFFB1F840`), and `MirOp::NiuPoll` has no
+base/buffer field to poll a buffer other than `T5`'s. Both are encoding/MirOp
+changes. Tools left in the tree: `SKAM_NO_LINKED`, `SKAM_NO_MCAST_FENCE`,
+`SKAM_STAGES`, `SKAM_KB`, and the stall dump's per-site words, stage word and
+per-NIU `out0`/`req0`/`req1`.

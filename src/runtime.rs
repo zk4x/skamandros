@@ -2024,6 +2024,7 @@ fn run_begin(
                 words.extend_from_slice(&site);
             }
             device.stage_words(u64::from(module.mcast_base), &words)?;
+            device.note_site(module.mcast_base, module.mcast_sites);
             // The logical-to-physical map a rectangle or a neighbour is named
             // from. It is a property of the chip, not of the launch, so it is
             // staged with the programs; a coordinate the grid cannot hold

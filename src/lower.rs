@@ -9701,6 +9701,9 @@ const SITE_FAR: u32 = 88;
 // - TRIP is B's own trip count for the site, the absolute bound both of
 //   B's waits name.
 const SITE_PACKED: u32 = 20;
+/// The leader body's step beacon, for the stall dump only (`SKAM_STAGES`): a
+/// spare word between `ret` and `one` that no protocol touches.
+const SITE_STAGE: u32 = 12;
 const SITE_GOT: u32 = 24;
 const SITE_DONE: u32 = 28;
 const SITE_TRIP: u32 = 92;
@@ -9928,6 +9931,44 @@ fn arrival_wait(
             m.push(Core::Unpack, op);
         }
     }
+    Ok(())
+}
+
+/// The sender's post-send fence, exactly tt-metal's: `send_rectangle_`
+/// dispatches payload then flag and `send` then calls `fence_`
+/// (`mcast_pipe.inl:145-146,99`), whose default guard waits
+/// `wait_write_sources_read` (`pipe_common.hpp:21-31`) -- on Blackhole
+/// `async_writes_flushed<TXN_ID>({trid = 0})`, that is
+/// `NIU_MST_WRITE_REQS_OUTGOING_ID(0) == 0`
+/// (`ncrisc_noc_nonposted_write_with_transaction_id_sent`,
+/// `noc_nonblocking_api.h:754`). It is a source-reuse barrier: the payload's
+/// landing is ordered by the linked sequence and paced by the receivers'
+/// credits, which is why no acknowledgement is counted here.
+fn mcast_drain(ops: &mut Vec<MirOp>, pool: &mut Pool) -> Result<(), ttStatus> {
+    let untagged =
+        tt_isa::arch::blackhole::noc::niu::TxnId::new(0).expect("transaction id 0 exists");
+    let word = pool.take()?;
+    ops.push(MirOp::NiuPoll {
+        reg: word,
+        field: tt_isa::arch::blackhole::noc::niu::write_reqs_outgoing(untagged) as i32,
+    });
+    pool.give(word);
+    Ok(())
+}
+
+/// Write a step number into the site's spare stage word, so a timed-out launch
+/// can say which step of the expand each core reached. `SKAM_STAGES` only.
+fn stage_mark(ops: &mut Vec<MirOp>, pool: &mut Pool, sbase: u8, step: u32) -> Result<(), ttStatus> {
+    if std::env::var_os("SKAM_STAGES").is_none() {
+        return Ok(());
+    }
+    let word = pool.take()?;
+    ops.push(MirOp::Li {
+        reg: word,
+        value: step,
+    });
+    store_at(ops, sbase, SITE_STAGE, word);
+    pool.give(word);
     Ok(())
 }
 
@@ -10337,7 +10378,9 @@ fn expand_to(
     // sure the reads are done", then `sender->send(...)`, line 407). The cb's circular-buffer operation
     // drains after the send ([`drain_niu`]), which is too late for a fan-out
     // that reads the same pages.
+    stage_mark(&mut ops, &mut pool, sbase, 1)?;
     ops.push(niu_drain());
+    stage_mark(&mut ops, &mut pool, sbase, 2)?;
 
     // Its rectangle: the span's whole extent on an axis the pick pins to one
     // cell (a scalar pick is one value for the whole group), and its own
@@ -10410,6 +10453,7 @@ fn expand_to(
             b: one,
         });
         store_at(&mut ops, sbase, SITE_REMOTE, cells);
+        stage_mark(&mut ops, &mut pool, sbase, 3)?;
         pool.give(one);
         pool.give(height);
         pool.give(other);
@@ -10447,6 +10491,7 @@ fn expand_to(
             base: credit,
             at: 0,
         });
+        stage_mark(&mut ops, &mut pool, sbase, 4)?;
         pool.give(value);
         pool.give(credit);
     }
@@ -10657,6 +10702,7 @@ fn expand_to(
             emit_mcast_request(&mut ops, &mut pool, sbase, page_addr, page_addr, len, true)?;
         }
         pool.give(page_addr);
+        stage_mark(&mut ops, &mut pool, sbase, 5)?;
     }
     // The arrival flag: four bytes from this site's `one` to the same word in
     // every receiver.
@@ -10666,9 +10712,24 @@ fn expand_to(
         let arrive = pool.take()?;
         site_addr(&mut ops, &mut pool, arrive, sbase, SITE_ARRIVE)?;
         emit_mcast_request(&mut ops, &mut pool, sbase, one, arrive, 4, false)?;
+        stage_mark(&mut ops, &mut pool, sbase, 6)?;
         pool.give(arrive);
         pool.give(one);
     }
+    // The barrier's placement is tt-metal's, not a choice of ours: payload and
+    // then flag are both dispatched, and only after them does the sender fence
+    // (`mcast_pipe.inl`: `send_rectangle_` calls `send_data_` then
+    // `signal_ready_`, lines 145-146; `send` calls `fence_`, line 99). Nothing
+    // sits between the payload and its flag — the flag is the unlinked
+    // terminator of the payload's linked sequence (`mcast_pipe.inl:240-248`),
+    // and that link is what orders the two. The drain is the source-read fence
+    // (`pipe_common.hpp::wait_write_sources_read`): every untagged write has
+    // left the NIU. `SKAM_NO_MCAST_FENCE` is the test-only control that drops
+    // it, so one binary can run the same program with and without it.
+    if std::env::var_os("SKAM_NO_MCAST_FENCE").is_none() {
+        mcast_drain(&mut ops, &mut pool)?;
+    }
+    stage_mark(&mut ops, &mut pool, sbase, 7)?;
     // The requests' completion is the receivers' credits, not an
     // acknowledgement: a credit can only be deposited after the page was
     // consumed, which is after the NIU drained it out of this core's L1. So
@@ -10974,6 +11035,9 @@ fn emit_mcast_request(
     /// shape and not its recipients, and ttsim refuses the bit outright
     /// (`noc_cmd_ctrl: noc_ctrl=0x181b2`). The shape is a routing choice to
     /// revisit when the simulator models it.
+    // Test-only, like `SKAM_NO_FENCE`: dropping the link is the control that
+    // tells a linked-chain stall from every other wait in the send.
+    let linked = linked && std::env::var_os("SKAM_NO_LINKED").is_none();
     let ctrl: u32 =
         2 | (1 << 4) | (1 << 5) | if linked { 1 << 6 } else { 0 } | (1 << 7) | (1 << 8) | (1 << 15);
     let rect = pool.take()?;
@@ -10992,10 +11056,15 @@ fn emit_mcast_request(
             at: at as i32,
         });
     }
+    // Untagged, as tt-metal's multicast is: `noc.h`'s `async_write_multicast`
+    // static_asserts "Mcasts with transaction id are not supported yet", and
+    // its source-reuse fence waits the untagged writes' outgoing queue. The
+    // field is written explicitly so a copy's tag on this initiator cannot be
+    // inherited.
     let word = pool.take()?;
     ops.push(MirOp::Li {
         reg: word,
-        value: (crate::mover::TXN_MCAST.index() as u32) << 10,
+        value: 0,
     });
     ops.push(MirOp::Sw {
         value: word,
@@ -11919,6 +11988,20 @@ fn emit_request(
             (initiator::RET_ADDR_HI, hi),
         ]
     };
+    // The command buffer is polled *before* it is assembled, as tt-metal does
+    // (`ncrisc_noc_fast_read`: `while (!noc_cmd_buf_ready(noc, cmd_buf));`,
+    // then the TARG/RET/CTRL/LEN stores, `NOC_CMD_CTRL` last, no poll after;
+    // `noc_nonblocking_api.h`). Writing the registers first and polling after
+    // races the previous request: while it is still unaccepted the NIU reads
+    // its TARG/RET words, and a back-to-back copy re-writes them, so that
+    // request is answered somewhere else or never answered at all -- the
+    // `niu_drain` then waits for a response nothing will send.
+    let free = pool.take()?;
+    ops.push(MirOp::NiuPoll {
+        reg: free,
+        field: initiator::CMD_CTRL as i32,
+    });
+    pool.give(free);
     for (at, value) in stores {
         ops.push(MirOp::Sw {
             value,
@@ -11957,17 +12040,6 @@ fn emit_request(
         value: reg::ZERO,
         base: reg::T5,
         at: initiator::AT_DATA as i32,
-    });
-    // The command buffer must be free before it is rewritten, and tt-metal polls
-    // it there -- `while (!ncrisc_noc_read_cmd_buf_ready(noc, cmd_buf));` before
-    // every issue (`noc_nonblocking_api.h`, `ncrisc_noc_read`), with the issue
-    // path itself writing `NOC_CMD_CTRL` last and no poll after it
-    // (`ncrisc_noc_fast_read`). Polling *after* the write instead waits for the
-    // NIU to take each command before the next is even assembled, which is one
-    // request at a time.
-    ops.push(MirOp::NiuPoll {
-        reg: page,
-        field: initiator::CMD_CTRL as i32,
     });
     ops.push(MirOp::Li {
         reg: page,
