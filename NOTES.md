@@ -7683,3 +7683,39 @@ Still true: `NiuReadsFlushed`'s `CMD_CTRL` read-back names buffer 0 (its
 `at` is `t5`-relative and the barrier is emitted with the base unbiased). The
 two counter barriers are tt-metal's own and do no such read-back, so this is a
 belt-and-braces read whose buffer is now wrong, not a proven hazard. Open.
+
+## The band test asserted nothing; with an oracle it loses one k block
+
+`a_tt_metal_mcast_kernel_matmuls_a_band` built `expected` and `got` and never
+compared them. Every "the band is exact" datum recorded against it (and every
+`SKAM_KB`/`SKAM_KBLOCKS`/`SKAM_DEPTH` claim resting on that) was a claim that
+the launch returned, not that the value was right.
+
+The comparison is now there (the writer's page order: page = tile row * ncols
++ tile column, a page being its 32x32 tile row-major), the test is no longer
+`#[ignore]`d, and it is **red**:
+
+- kb=2, kblocks=4, ob 4x4, sub 2x2, depth 2: **800 for 1152**. With the probe
+  "A tile j is 2^j" the missing tiles are 4 and 5, i.e. k block 2 -- the last
+  middle-loop iteration.
+- kblocks=6: 1888 for 2496 (block 4 lost); kblocks=8: 3488 for 4352 (block 6
+  lost). Always the last middle iteration.
+- `SKAM_DEPTH=1`: with the same probe, 7776 for 8160 -- the *first* middle
+  iteration is the one lost.
+- The whole sim suite is 140 passed, 1 failed, 48 ignored, serial
+  (`--test-threads=1`). The default thread count is not usable as a gate here:
+  device-sharing makes unrelated compute tests fail at random
+  (`a_blocked_matmul_runs_on_one_tile`, `a_block_accumulator_crosses_a_k_loop`
+  both pass alone, both are green with the parent commit's src and this tests
+  file).
+
+The card benchmark's `SKAM_KT` sweep (264/288/320/336/384/512 all return 8192
+for `32*kt`) is a larger loss of the same class -- a k block that contributes
+nothing -- but its data (A=1, B alternating by column tile) cannot say *which*
+blocks are missing, which is what the band's fingerprint is for. The two are
+not yet reduced to one seam.
+
+Tiling knobs were added to the band (`SKAM_OBH`, `SKAM_OBW`, `SKAM_SBH`,
+`SKAM_SBW`) so the benchmark's 8x8 / 2x4 tiling is the same test; at that
+tiling the linear fingerprint `32*sum(1..kt)` leaves bf16's exact range above
+kt 16, so a long K there needs a scaled fingerprint.

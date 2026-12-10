@@ -9453,8 +9453,13 @@ fn mcast_bmm_tiled(
 /// misplaced block cannot add up to `32 * sum(1..kt)`.  The accumulator is
 /// tt-metal's 16-bit `Dst`, and every partial sum here is a multiple of 32
 /// below 2048, which bf16 holds exactly.
+///
+/// It asserts the value. It did not for a while: the run only had to return,
+/// so "the band is exact" was a claim about the launch. With the assertion the
+/// band loses one whole k block -- the last middle-loop iteration -- at every
+/// ring depth (`SKAM_DEPTH=1` loses the first middle one instead), which is
+/// the class the benchmark's `SKAM_KT` sweep shows at scale.
 #[test]
-#[ignore]
 fn a_tt_metal_mcast_kernel_matmuls_a_band() {
     // The recorded pack skip was stale: this body's accumulator is bf16, so
     // the module packs from a 16-bit `Dst` and the pack's `In_data_format` is
@@ -9462,8 +9467,19 @@ fn a_tt_metal_mcast_kernel_matmuls_a_band() {
     // runs, and the failing seam is past the pack (an unpack address).
     const NX: u64 = 12;
     const NY: u64 = 10;
-    const OBH: u32 = 4;
-    const OBW: u32 = 4;
+    // The tiling. The defaults are the band's own; the benchmark's is
+    // `SKAM_OBH=8 SKAM_OBW=8 SKAM_SBH=2 SKAM_SBW=4`, the 64x128 subblock
+    // accumulator its K sweep runs.
+    let env_u32 = |name: &str, default: u32| {
+        std::env::var(name)
+            .ok()
+            .and_then(|v| v.parse().ok())
+            .unwrap_or(default)
+    };
+    let obh = env_u32("SKAM_OBH", 4);
+    let obw = env_u32("SKAM_OBW", 4);
+    let sbh = env_u32("SKAM_SBH", 2);
+    let sbw = env_u32("SKAM_SBW", 2);
     // The block's k tiles, so the same fingerprint can be asked for a block
     // bigger than one NOC request (`SKAM_KB` > 8 splits it into more than one
     // 16384-byte multicast, the case the benchmark program's 64-page block is).
@@ -9490,8 +9506,8 @@ fn a_tt_metal_mcast_kernel_matmuls_a_band() {
         .and_then(|v| v.parse().ok())
         .unwrap_or(1);
     let (m, n, k) = (
-        32 * OBH as usize * nobh as usize * NY as usize,
-        32 * OBW as usize * nobw as usize * NX as usize,
+        32 * obh as usize * nobh as usize * NY as usize,
+        32 * obw as usize * nobw as usize * NX as usize,
         32 * kb as usize * kblocks as usize,
     );
     let kt = k / 32;
@@ -9507,7 +9523,7 @@ fn a_tt_metal_mcast_kernel_matmuls_a_band() {
     let b: Vec<u8> = ONE_BF16.iter().cycle().take(n * k * 2).copied().collect();
     let expected = 32.0 * (1..=kt).map(|j| j as f32).sum::<f32>();
 
-    let program = mcast_bmm_tiled(OBH, OBW, kb, 2, 2, nobh, nobw)
+    let program = mcast_bmm_tiled(obh, obw, kb, sbh, sbw, nobh, nobw)
         .replace(
             "%pa = param bf16 16384",
             &format!("%pa = param bf16 {}", m * k),
@@ -9526,6 +9542,29 @@ fn a_tt_metal_mcast_kernel_matmuls_a_band() {
         .chunks_exact(2)
         .map(|c| f32::from_bits((u16::from_le_bytes(c.try_into().unwrap()) as u32) << 16))
         .collect();
+    // The writer stores `%pc` page by page: page = tile row * ncols + tile
+    // column, and a page is its 32x32 tile row-major
+    // (`writer_bmm_tile_layout.cpp`). Every element is the whole K sum because
+    // B is all ones and A's tile `j` is `j + 1`.
+    let ncols = n / 32;
+    for tr in 0..m / 32 {
+        for tc in 0..ncols {
+            for i in 0..1024 {
+                let at = (tr * ncols + tc) * 1024 + i;
+                assert_eq!(
+                    got[at],
+                    expected,
+                    "({}, {})",
+                    tr * 32 + i / 32,
+                    tc * 32 + i % 32
+                );
+            }
+        }
+    }
+    eprintln!(
+        "band: {m}x{n}x{k}, tiling {obh}x{obw} sub {sbh}x{sbw}, \
+         {kblocks} k blocks of {kb}: exact"
+    );
 }
 
 /// The benchmark program itself: `20480 x 24576 x 24576` on the 12x10 grid,
