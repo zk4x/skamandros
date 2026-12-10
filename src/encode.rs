@@ -538,6 +538,26 @@ fn encode_mover(
                 tt_isa::arch::blackhole::noc::niu::RD_RESP_RECEIVED
             };
             a.word(rv::lw(reg::S5, reg::T5, seeded as i32));
+            // The receiver's credit atomics are non-posted and the program
+            // drains them before it returns, against the absolute
+            // `ATOMIC_RESP_RECEIVED` value they will reach. That value is
+            // seeded here, as `noc_local_state_init` seeds the two counters
+            // above, into the site block's atomic word, which every issue
+            // steps (`crate::lower::SITE_ATOMIC`). Only the reader issues
+            // them; the writer seeding the same word would race it.
+            if !outbound && !m.mcast.is_empty() {
+                a.word(rv::lw(
+                    reg::T6,
+                    reg::A0,
+                    crate::mover::ARG_MCAST_SITES as i32 * 4,
+                ));
+                a.word(rv::lw(
+                    reg::T4,
+                    reg::T5,
+                    tt_isa::arch::blackhole::noc::niu::ATOMIC_RESP_RECEIVED as i32,
+                ));
+                a.word(rv::sw(reg::T4, reg::T6, crate::lower::SITE_ATOMIC as i32));
+            }
         }
         a.word(rv::lw(reg::A6, reg::A0, crate::mover::ARG_IFACE as i32 * 4));
         Ok(())

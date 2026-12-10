@@ -4055,6 +4055,39 @@ fn lower_with(k: &Kernel, data_base: u32, target: Target) -> Result<MachineKerne
         );
         return Err(ttStatus::TT_INTERNAL_BUG);
     }
+    // The receiver's credit atomics are non-posted, and tt-metal drains them
+    // before the kernel returns (`reader_bmm_tile_layout_in0_receiver.cpp`'s
+    // last line, `noc_async_atomic_barrier` = `NIU_MST_ATOMIC_RESP_RECEIVED`
+    // against `noc_nonposted_atomics_acked`, `noc_nonblocking_api.h:771`), so a
+    // role's exit cannot leave one in flight over a site block the next launch
+    // re-arms. The expected value is the absolute counter the prologue seeded
+    // `SITE_ATOMIC` with, stepped once per issue.
+    if !m.mcast.is_empty() {
+        use tt_isa::arch::blackhole::noc::niu;
+        for op in [
+            MirOp::LoadArg {
+                reg: reg::T6,
+                arg: crate::mover::ARG_MCAST_SITES,
+            },
+            MirOp::Lw {
+                reg: reg::T4,
+                base: reg::T5,
+                at: niu::ATOMIC_RESP_RECEIVED as i32,
+            },
+            MirOp::Lw {
+                reg: reg::T3,
+                base: reg::T6,
+                at: SITE_ATOMIC as i32,
+            },
+            MirOp::Bne {
+                a: reg::T4,
+                b: reg::T3,
+                imm: -8,
+            },
+        ] {
+            m.push(Core::Reader, op);
+        }
+    }
     Ok(m)
 }
 
@@ -9815,6 +9848,15 @@ const SITE_STAGE: u32 = 12;
 const SITE_GOT: u32 = 24;
 const SITE_DONE: u32 = 28;
 const SITE_TRIP: u32 = 92;
+/// This role's credit-atomics issued, as the absolute `ATOMIC_RESP_RECEIVED`
+/// value the NIU will reach when they have all answered: seeded from that
+/// counter when the program starts and stepped once per credit atomic. It is
+/// tt-metal's `noc_nonposted_atomics_acked`, whose receiver drains it at the
+/// kernel's exit (`reader_bmm_tile_layout_in0_receiver.cpp`, last line:
+/// "Drain the receiver's ready atomics before returning, so no non-posted
+/// atomic is in flight at kernel exit"). The word is spare in the site block:
+/// `near`/`far` end at 88 and `trip` is 92.
+pub(crate) const SITE_ATOMIC: u32 = 80;
 
 fn store_at(ops: &mut Vec<MirOp>, base: u8, at: u32, value: u8) {
     ops.push(MirOp::Sw {
@@ -10962,6 +11004,22 @@ fn expand_to(
             ret,
             (SITE_CREDIT >> 2) & 3,
         )?;
+        // The atomic is in flight: count it, so the program's exit can drain
+        // it (tt-metal's `noc_nonposted_atomics_acked`, `noc_fast_atomic_increment`
+        // stepping it after the issue, and `noc_async_atomic_barrier` waiting
+        // for `NIU_MST_ATOMIC_RESP_RECEIVED` to reach it). Site 0 holds the
+        // count for the whole reader program; the drain compares the absolute
+        // value, so every site's issue is covered by one word.
+        {
+            let count_at = pool.take()?;
+            ops.push(MirOp::Addi {
+                d: count_at,
+                s: sbase,
+                imm: -(site as i32) * crate::mir::McastSite::BYTES as i32,
+            });
+            incr_word(&mut ops, &mut pool, count_at)?;
+            pool.give(count_at);
+        }
         // `lead` stays live: a pull reads the page through it below.
         pool.give(ret);
         pool.give(credit);
