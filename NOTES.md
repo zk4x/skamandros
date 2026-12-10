@@ -7719,3 +7719,46 @@ Tiling knobs were added to the band (`SKAM_OBH`, `SKAM_OBW`, `SKAM_SBH`,
 `SKAM_SBW`) so the benchmark's 8x8 / 2x4 tiling is the same test; at that
 tiling the linear fingerprint `32*sum(1..kt)` leaves bf16's exact range above
 kt 16, so a long K there needs a scaled fingerprint.
+
+## the asserting band narrows the loss to the middle block's `%interm` page
+
+With the band's own comparison in place (`b0e380e81`), the earlier datum ("one
+A row of the first in-loop trip, receivers only, 32 elements") does not hold;
+the loss is whole tiles and on every core. Measured with the simulator and the
+default tiling (ob 4x4, sub 2x2, kb 2):
+
+- **uniform A = B = 1**: the band is exact everywhere except 240 of 1920
+  output tiles, which read `4` where the whole K sums to `6` (kt = 6). So the
+  missing contribution is exactly one k block's two tiles — the *middle* block
+  — and the page is not stale (`3` would be the first block's) and not doubled
+  (`8`).
+- **where**: tile `(wr = 0, wc = 0)` of each subblock, and only in the first
+  subblock *column* (`sjs = 0`) — i.e. the first page of every `sis`
+  iteration's first subblock: pages 0 and 8 of a 16-page `%interm`. With
+  `sbh = 4` (`nisub = 1`) it is exactly one tile per out block; with
+  `sbw = 4`/`obw = 2` (`njsub = 1`) the band is **exact**.
+- **which trip**: depth 2 and depth 3 both lose the *last* middle trip; depth 1
+  loses the *first* middle trip. That is the same "one k block" datum as
+  before, now located on the producer's `interm` page instead of an operand.
+- A/B are not the seam: a probe that keeps only one k block of one operand
+  nonzero shows 0 at exactly those 240 tiles for A *and* for B, and the
+  `interm` slot arithmetic is the same expression on the pack and on the
+  reload (`(sis*njsub + sjs)*sbt`). The middle's matmul result is what does not
+  reach its page.
+
+The emitted Dst handshake is sound in the current build: the math ends every
+subblock with `wait_matrix; semwaitfree 1; sempost 1; semwaitfree 6; sempost 6`
+and the packer waits `semwaitn 6` and releases with `semget 6`, so the section
+is serialized and the FPU is drained before the post (`post_after_drained`,
+tt-metal's `t6_semaphore_post<p_stall::MATH | p_stall::WAIT_SFPU>`).
+
+Also measured and to be remembered: **the packer's Dst-tile order is not
+free.** Packing a block's tiles in reverse (`t = 3,2,1,0` instead of `0..4`)
+changes the band's values (3, 27 and 219 appear where 219 is correct). The
+packer's Dst offset selection is not a pure per-page set; do not use a
+reordered pack as a race probe.
+
+Next seam to test: the middle's `store %interm` for the *first* subblock of an
+`sis` iteration. The first block's store of the same pages is correct (its
+contribution is always present), so the difference between the two stores is
+the middle block's position inside the k loop, not the page arithmetic.
