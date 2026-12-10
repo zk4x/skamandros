@@ -880,6 +880,9 @@ enum Cell {
         tile: NocCoord,
         at: u32,
         generation: u32,
+        /// The ring slot the launch filled, so completing it retires that slot
+        /// on the host without a later launch reading its words.
+        slot: u32,
         /// B's read pointer after it consumes this slot: the host refuses at
         /// once if B has already passed the slot while its done word still
         /// holds a different generation.
@@ -930,11 +933,12 @@ impl Pending {
 
     /// A launch the dispatcher consumed from ring `slot`: its done word is where
     /// the host hears about it.
-    fn slot(tile: NocCoord, at: u32, generation: u32, slot_after: u32) -> Self {
+    fn slot(tile: NocCoord, at: u32, generation: u32, slot_after: u32, slot: u32) -> Self {
         Self::new(vec![Cell::Done {
             tile,
             at,
             generation,
+            slot,
             slot_after,
         }])
     }
@@ -1006,6 +1010,7 @@ impl Pending {
                     tile,
                     at,
                     generation,
+                    slot,
                     slot_after,
                 } => {
                     device.select(tile);
@@ -1019,6 +1024,7 @@ impl Pending {
                         debug_niu(device, "before");
                     }
                     device.await_done(mb, at, generation, Some(slot_after))?;
+                    device.note_slot_acked(slot, generation);
                     if debug_enabled() {
                         debug_niu(device, "after");
                     }
@@ -2409,7 +2415,8 @@ fn run_begin(
                 generation,
                 reuse: false,
             });
-            Pending::slot(dispatcher, ring_done_at(ring, 0), generation, 1)
+            device.note_slot_filled(0, generation);
+            Pending::slot(dispatcher, ring_done_at(ring, 0), generation, 1, 0)
         } else {
             let generation = device.start(mb)?;
             crate::device::note_launch(crate::device::LaunchRecord {
@@ -2511,37 +2518,31 @@ fn dispatch_launch(
     // at install), the host overwrites them before publishing the slot, and B
     // never reads an unpublished slot. `ring_head` counts the fills since the
     // ring was installed, so the first `depth` fills are always free.
-    // The first `depth` fills are free: the slot has not been filled since the
-    // ring was installed, so the read cannot find a launch to wait for (the
-    // install cleared the generation words and B's read pointer starts at 0).
-    // Skipping the reads here is what keeps a steady launch from paying a
-    // window retarget and two PCIe reads.
-    let (previous, done) = if device.ring_head() >= depth {
-        let previous = device.read32(u64::from(generation_at))?;
-        let done = device.read32(u64::from(done_at))?;
-        if debug_enabled() {
-            eprintln!("[launch] ring slot {slot}/{depth}: generation {previous} done {done}");
-        }
-        (previous, done)
-    } else {
-        (0, 0)
-    };
-    if device.ring_head() >= depth && previous != 0 && done != previous {
+    // A slot whose launch this host filled and already waited for is free: the
+    // two generations the host keeps agree, so there is nothing to read. Only
+    // a slot still in flight (a `Pending` the caller has not awaited) needs the
+    // device: wait on its known generation, one word, not a scan of the slot.
+    //
+    // A slot not filled since the ring was installed is free too: the install
+    // cleared the generation words and B's read pointer starts at 0, so the
+    // first `depth` fills never read the device.
+    if let Some(previous) = device.unacked_slot(slot) {
         let started = std::time::Instant::now();
         eprintln!(
-            "libskamandros: launch of module {:#x}: ring slot {slot} of {depth} still holds generation {previous} (done word {done}); waiting for the dispatcher (read pointer {})",
+            "libskamandros: launch of module {:#x}: ring slot {slot} of {depth} still holds generation {previous}; waiting for the dispatcher (read pointer {})",
             module.hash,
             device.read32(descriptor_at(DESC_RING_RPTR))?,
         );
         if let Err(status) = device.await_done(mb, done_at, previous, None) {
             eprintln!(
-                "libskamandros: {status}: module {:#x} cannot reuse ring slot {slot} of {depth}: generation {previous} was never acknowledged (done word {done}, read pointer {}) after {:?}",
+                "libskamandros: {status}: module {:#x} cannot reuse ring slot {slot} of {depth}: generation {previous} was never acknowledged (read pointer {}) after {:?}",
                 module.hash,
                 device.read32(descriptor_at(DESC_RING_RPTR))?,
                 started.elapsed(),
             );
             return Err(status);
         }
+        device.note_slot_acked(slot, previous);
     }
     timing.lap("reuse check");
     let slot_at = ring_slot_at(ring, slot);
@@ -2618,7 +2619,8 @@ fn dispatch_launch(
         generation,
         reuse: true,
     });
-    Ok(Pending::slot(dispatcher, done_at, generation, written))
+    device.note_slot_filled(slot, generation);
+    Ok(Pending::slot(dispatcher, done_at, generation, written, slot))
 }
 
 /// The enables bit of each role, in thread order.

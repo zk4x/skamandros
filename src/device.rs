@@ -1487,6 +1487,14 @@ pub struct Device {
     /// The next ring slot a launch of the installed module fills
     /// (`runtime::dispatch_launch`): `slot = ring_head % depth`.
     ring_head: u32,
+    /// The generation last written into each ring slot, and the last one the
+    /// host saw acknowledged (0 = none). A slot whose two words agree was
+    /// filled and waited for, so it is reusable without a device read; a slot
+    /// still in flight is waited for by its known generation. This replaces
+    /// the two reads (generation and done) that every wrapped launch used to
+    /// pay, which cost more than the launch's whole payload.
+    ring_filled: Vec<u32>,
+    ring_acked: Vec<u32>,
     /// Programs already placed at their L1 address: `(tile, address, words,
     /// hash)`. The program cache is per tile, and a launch only names the
     /// address; an identical program on the same tile is not rewritten.
@@ -1674,6 +1682,8 @@ impl Device {
             images: None,
             launch_seq: 0,
             ring_head: 0,
+            ring_filled: Vec::new(),
+            ring_acked: Vec::new(),
             placed: Vec::new(),
             staged: std::collections::HashMap::new(),
             barrier_flag: L1_BARRIER_SET,
@@ -4264,6 +4274,40 @@ impl Device {
     /// Forget the ring's position: the next installation starts at slot 0.
     pub fn reset_ring(&mut self) {
         self.ring_head = 0;
+        self.ring_filled.clear();
+        self.ring_acked.clear();
+    }
+
+    /// Record that `slot` now holds `generation`, written by this host.
+    pub fn note_slot_filled(&mut self, slot: u32, generation: u32) {
+        let slot = slot as usize;
+        if self.ring_filled.len() <= slot {
+            self.ring_filled.resize(slot + 1, 0);
+            self.ring_acked.resize(slot + 1, 0);
+        }
+        self.ring_filled[slot] = generation;
+    }
+
+    /// The generation a filled ring slot still has in flight, if any: the host
+    /// filled it and has not yet seen the consumer's acknowledgement. `None`
+    /// is a free slot, so the reuse check needs no device access.
+    pub fn unacked_slot(&self, slot: u32) -> Option<u32> {
+        let slot = slot as usize;
+        let filled = *self.ring_filled.get(slot)?;
+        if filled != 0 && self.ring_acked.get(slot).copied() != Some(filled) {
+            Some(filled)
+        } else {
+            None
+        }
+    }
+
+    /// Record that the consumer acknowledged `generation` in `slot`.
+    pub fn note_slot_acked(&mut self, slot: u32, generation: u32) {
+        let slot = slot as usize;
+        if self.ring_acked.len() <= slot {
+            self.ring_acked.resize(slot + 1, 0);
+        }
+        self.ring_acked[slot] = generation;
     }
 
     /// Write one launch message and start it: the text address, its length, the

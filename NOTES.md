@@ -8345,3 +8345,30 @@ tensors, six scalars) goes 74 → 35 words, record 608 → 320 B. Card row
 (0.172-0.184 ms, 16.56-17.54); cached submit 5.9-6.3 us, also inside the
 5.1-6.3 band. Changing a tensor's handle now costs 8 bytes of arguments, not
 72. Sim e2e 141, lib 237.
+
+## a filled-and-acked ring slot is reused with no device read (card)
+
+The reuse check read two words (the slot's generation and its done word) on
+every launch after the first lap of the 24-slot ring, to decide whether the
+slot could be overwritten. That cost more than the launch's payload: a wrapped
+launch's `reuse check` phase was 1.84-1.86 us.
+
+The host fills a slot, so it already knows the generation in it. It also hears
+the acknowledgement: `Pending::await_all` waits on the done word, and now
+records `(slot, generation)` on the device when it returns. A slot is free when
+the generation the host filled equals the generation it saw acknowledged; the
+launch reads nothing. Only a slot still in flight (a `Pending` the caller has
+not awaited, e.g. the queue's) needs the device: one `await_done` on the known
+generation, and no generation read. `reset_ring` (a new installation) clears
+both words.
+
+**Datum, card**, `the_ring_drains_a_full_lap_and_runs_one_more` (wraps the
+24-slot ring), one tile:
+
+```
+                      before      after
+reuse check          1.85 us     0.15 us
+cached submit        5.45 us     3.8  us
+```
+
+The two reads were ~0.9 us each. Sim e2e 141, lib 237, no wedge.
