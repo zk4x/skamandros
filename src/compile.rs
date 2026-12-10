@@ -413,8 +413,9 @@ pub fn render(m: &MachineKernel, program_end: u32) -> Result<Module, ttStatus> {
 
 /// Words one argument block holds for `params` (`Module::args_words`).
 fn module_params_words(params: &[ParamKind]) -> u32 {
-    // A tensor names every channel's page base, then the count and the page:
-    // the shape `args_for` writes.
+    // A tensor names one 32-bit base (the same in every channel) and its page;
+    // the channel count and endpoints are in the head (`mover::ARG_BANKS`
+    // and `mover::ARG_BANK_HI`). This is the shape `args_for` writes.
     params
         .iter()
         .map(|kind| match kind {
@@ -1586,15 +1587,15 @@ copy 32,32 %out [0] = %bo [0]
     }
 
     /// Capacity audit: more argument words than one `ARGS_BLOCK` holds is a
-    /// compile-time refusal. Seventy tensor parameters need 8 head words
-    /// plus 70 × 18 words = 1268, past the 1024 one block stages; before
+    /// compile-time refusal. Five hundred four tensor parameters need 17 head
+    /// words plus 504 × 2 words = 1025, past the 1024 one block stages; before
     /// this check the module compiled and `launch_begin` refused it only
     /// after opening the device (`runtime::args_for`). The refusal is
     /// `TT_ERROR_TOO_MANY_PARAMETERS`: the program names more parameters
     /// than a launch can pass.
     #[test]
     fn more_argument_words_than_one_block_is_refused() {
-        const N: usize = 70;
+        const N: usize = 504;
         let mut text = String::from("grid 1,1\n");
         for i in 0..N {
             text.push_str(&format!("%p{i} = param f32 1024\n"));
@@ -1616,7 +1617,7 @@ copy 32,32 %out [0] = %bo [0]
         ));
         let k = Kernel::parse(&text).expect("the program parses");
         let err = compile(&k, crate::mir::Target::Blackhole)
-            .expect_err("1286 argument words in a 1024-word block must refuse");
+            .expect_err("1025 argument words in a 1024-word block must refuse");
         eprintln!("argument-block overrun refuses: {err}");
         assert_eq!(err, crate::status::ttStatus::TT_ERROR_TOO_MANY_PARAMETERS);
     }

@@ -526,7 +526,7 @@ fn encode_mover(
             // `t5` is the initiator's register block, `t3` this tile's own NoC
             // word; a Quasar mover has neither, so it only reads its cb table.
             a.li(reg::T5, niu.base() as u32);
-            a.word(rv::lw(reg::T3, reg::A0, 12));
+            a.word(rv::lw(reg::T3, reg::A0, crate::mover::ARG_TILE as i32 * 4));
             // `s5` starts where this NIU's own completion counter stands: for
             // the reader `RD_RESP_RECEIVED` (tt-metal's
             // `noc_reads_num_issued`), for the writer `WR_ACK_RECEIVED`

@@ -8292,3 +8292,56 @@ bytes** (the worker list and fan rects are unchanged), but its four
 `stage_words` calls still cost 2.7 us comparing 120 words in the debug build;
 that scan is the next removable host cost, not the PCIe transfer. The transfer
 is one contiguous block and one window write, at the BAR's measured bulk rate.
+
+## one 32-bit base per tensor: the allocator gives every bank the same offset (card)
+
+A launch tensor argument was 72 bytes: eight per-channel address pairs, the
+channel count and the page. The pairs existed only because the allocator placed
+each channel's run at its own offset (`Interleaved::base: Vec<u64>`). tt-metal
+carries one `bank_base_address` per buffer and adds a compile-time
+`bank_to_dram_offset[bank]` (`dataflow_api_addrgen.h:281-305,55-61`); its
+allocator reserves one offset in every bank. The same invariant removes the
+table here.
+
+**Allocator.** `alloc_interleaved` now books `ceil(pages / channels)` pages on
+**every** channel at one 64-aligned base: a freed uniform extent first
+(`striped_free`), else the highest per-channel cursor. A channel whose cursor
+was below that base gets its gap back in its own free list, so a
+single-channel allocation still uses it. `Interleaved` is
+`{ base: u32, page, bytes, live }`; the base fits because a channel is under
+4 GiB (`0xFF00_0000` Blackhole, `1 GiB` Quasar). The price is up to
+`(channels - 1) * page` unused bytes per tensor when the page count is not a
+multiple of the channel count, which is exactly tt-metal's over-booking.
+
+**Launch.** The head grows from 8 to 17 words: the channel endpoint table
+(one word per channel), the channel count, then the old eight grid/interface
+words. A tensor's block is now **two words**: its 32-bit base and its page.
+The mover resolves `bank = page % banks`, `lo = base + (page / banks) * page +
+inside`, and reads the endpoint from `A0 + 4 * bank`. The head's first word is
+the table, so the pointer needs no extra base add and a request costs the same
+six instructions as the old pair table.
+
+**The reorder exposed two hardcoded argument words, both now named.**
+`firmware/src/dispatch.rs::install_iface` read args word 2 (the old interface
+address) and wrote the pristine CB table there; with the table first that word
+is channel 2's endpoint (`0x491`), and the sim refused the store as unaligned
+(`rv32_mem_wr: unaligned addr=0x491 size=4`) on the 96-page publish test. It
+now reads `ARGS_IFACE_WORD` (11). The mover's tile word was hardcoded at byte
+12 in `encode.rs` (prologue) and `lower.rs` (expand), and the firmware patched
+word 3; both are now `mover::ARG_TILE` / `ARGS_TILE_WORD` (12).
+
+**Sim budget datum.** With the endpoint table at words 9..16 (the first
+layout), resolving it cost two extra instructions per request; the 96-page
+publish shape (3072 requests) needs 400 000..420 000 simulated cycles at the
+old instruction count and overran the 400 000 budget. Moving the table to the
+head's first word restored the six-instruction sequence, and
+`one_page_publish_shape_runs_96_pages_*` is green at the default budget again.
+
+**Datums.** A two-tensor module's arguments go 44 → 21 words and its cached
+record 384 → 224 B (cached host L1 380 → 240 B). The row's module (three
+tensors, six scalars) goes 74 → 35 words, record 608 → 320 B. Card row
+(`the_benchmark_row_runs_at_its_own_tiling`, exact, no wedge): 0.179 ms,
+16.90 TFLOP/s — inside the run-to-run band measured before the change
+(0.172-0.184 ms, 16.56-17.54); cached submit 5.9-6.3 us, also inside the
+5.1-6.3 band. Changing a tensor's handle now costs 8 bytes of arguments, not
+72. Sim e2e 141, lib 237.

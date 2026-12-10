@@ -150,7 +150,7 @@ impl Device {
     /// Write a striped tensor's bytes through the movers.
     ///
     /// The layout is the allocator's (`Interleaved`): page `p` lives on channel
-    /// `p % channels` at `base[channel] + (p / channels) * page`, so the bytes of
+    /// `p % channels` at `base + (p / channels) * page`, so the bytes of
     /// one staging chunk become one `HOST_READ` (the chunk as a whole) and one
     /// `op::WRITE` per page (each page on its own channel). That is the same
     /// destination arithmetic as `dram_write_interleaved`, batched.
@@ -160,7 +160,7 @@ impl Device {
         bytes: &[u8],
     ) -> Result<(), ttStatus> {
         let (page, base) = match self.interleaved_at(handle) {
-            Some(layout) => (layout.page as usize, layout.base.clone()),
+            Some(layout) => (layout.page as usize, u64::from(layout.base)),
             None => {
                 eprintln!(
                     "libskamandros: mover_write_interleaved: handle {handle:#x} is not a live interleaved DRAM allocation (freed handles name nothing)"
@@ -168,7 +168,7 @@ impl Device {
                 return Err(ttStatus::TT_ERROR_ARGUMENT);
             }
         };
-        let channels = base.len();
+        let channels = self.dram_channel_ids()?.len();
         // Pages a chunk holds: whole pages only, and few enough that the write
         // entries stay inside one list.
         let pages_per_chunk = (HOST_BYTES / page.max(1)).min(MAX_WRITES);
@@ -216,7 +216,7 @@ impl Device {
                     run += len;
                 }
                 if let Some(p) = first {
-                    let channel_at = base[channel] + (p / channels) as u64 * page as u64;
+                    let channel_at = base + (p / channels) as u64 * page as u64;
                     dests.push((channel as u8, channel_at, run));
                 }
             }
@@ -285,7 +285,7 @@ impl Device {
         out: &mut [u8],
     ) -> Result<(), ttStatus> {
         let (page, base) = match self.interleaved_at(handle) {
-            Some(layout) => (layout.page as usize, layout.base.clone()),
+            Some(layout) => (layout.page as usize, u64::from(layout.base)),
             None => {
                 eprintln!(
                     "libskamandros: mover_read_interleaved: handle {handle:#x} is not a live interleaved DRAM allocation (freed handles name nothing)"
@@ -293,7 +293,7 @@ impl Device {
                 return Err(ttStatus::TT_ERROR_ARGUMENT);
             }
         };
-        let channels = base.len();
+        let channels = self.dram_channel_ids()?.len();
         let (staging_at, staging_bytes) = self.staging_region();
         // The base must clear the module the record describes. The record is the
         // module's own plan end, so a base *below* `plan_end` is a record that no
@@ -374,7 +374,7 @@ impl Device {
             for k in 0..pages {
                 let p = (out_at / page) + k;
                 let bank = p % channels;
-                let at = base[bank] + (p / channels) as u64 * page as u64;
+                let at = base + (p / channels) as u64 * page as u64;
                 let from = k * page;
                 let len = page.min(take - from);
                 // Page `p`'s place in the host's byte order, not its place on

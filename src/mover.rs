@@ -42,43 +42,57 @@ const _: () = assert!(tt_isa::arch::blackhole::dm::TXN_DOWNLOAD != TXN.index() a
 
 /// The words of the launch argument block's head: the grid, the CB interface
 /// table, this tile's NOC word, and the collective tables.
-pub const ARG_HEAD: usize = 8;
+pub const ARG_HEAD: usize = 8 + 1 + MAX_BANKS;
+/// The launch argument word that holds this tile's own packed NoC coordinate.
+/// The mover frames the local L1 end of a NoC request from it; the dispatcher
+/// patches it per worker (`firmware/src/dispatch.rs::ARGS_TILE_WORD`).
+pub const ARG_TILE: usize = 12;
 /// The launch argument word that holds the CB interface table's address.
-pub const ARG_IFACE: usize = 2;
+pub const ARG_IFACE: usize = 11;
 
 /// The multicast sites' base: the four-word block each `expand` owns in every
 /// tile. The site index is a compile-time constant, so the lowering adds its
 /// offset to this base instead of the base being baked into the program.
-pub const ARG_MCAST_SITES: i32 = 4 * 4;
+pub const ARG_MCAST_SITES: i32 = 13 * 4;
 /// The coordinate table's base: one packed NoC coordinate per logical
 /// `(x, y)`, so a rectangle or a neighbour can be named in the coordinates the
 /// NoC actually routes on.
-pub const ARG_COORDS: i32 = 5 * 4;
+pub const ARG_COORDS: i32 = 14 * 4;
 /// The launch grid's extents, for the wrap a `roll` over a whole axis takes.
-pub const ARG_GRID_X: i32 = 6 * 4;
-pub const ARG_GRID_Y: i32 = 7 * 4;
+pub const ARG_GRID_X: i32 = 15 * 4;
+pub const ARG_GRID_Y: i32 = 16 * 4;
 
 /// The most channels a parameter can be striped over: every channel a
 /// Blackhole can have.
 pub const MAX_BANKS: usize = tt_isa::arch::blackhole::dram::CHANNELS as usize;
 
-/// Words an interleaved parameter's block occupies: a pair per channel, then
-/// the channel count and the page size.
-pub const INTERLEAVED_WORDS: usize = 2 * MAX_BANKS + 2;
+/// The launch head's channel count, one word after the eight grid/interface
+/// words.
+pub const ARG_BANKS: i32 = 8 * 4;
+/// The launch head's channel endpoint table: one word per channel, so a
+/// tensor's bank needs only its endpoint looked up, not carried. It is the
+/// head's first word, so the mover's table pointer is `A0 + 4 * bank`, the
+/// same three instructions the old per-tensor pair table took.
+pub const ARG_BANK_HI: i32 = 0;
+
+/// Words an interleaved parameter's block occupies: its 32-bit base and its
+/// page size. The base is the same in every channel, so the channel table the
+/// block used to carry is now one table in the head ([`ARG_BANK_HI`]) and the
+/// channel count one word ([`ARG_BANKS`]).
+pub const INTERLEAVED_WORDS: usize = 2;
 
 /// Words one parameter's argument block occupies.
 ///
-/// A scalar and a contiguous tensor take one `(offset, endpoint)` pair. An
-/// interleaved tensor takes [`INTERLEAVED_WORDS`], which is what lets the mover
-/// resolve a page's channel on the core (tt-metal's `InterleavedAddrGen` /
-/// `get_noc_addr_from_bank_id`). The width is a function of the parameter's
-/// kind, so the layout is still a function of the parameter's index alone on
-/// both the compiler's side and the runtime's — without making every ordinary
-/// parameter pay for the striped case's channel table.
+/// A scalar takes a value and a reserved word. An interleaved tensor takes its
+/// 32-bit base and page: every bank starts the tensor at the same base, so the
+/// mover resolves a page's channel on the core from those two words, the
+/// head's channel count and the head's endpoint table (tt-metal's
+/// `InterleavedAddrGen` / `get_noc_addr_from_bank_id`). The width is a
+/// function of the parameter's kind, so the layout is still a function of the
+/// parameter's index alone on both the compiler's side and the runtime's.
 pub const fn arg_words(kind: ParamKind) -> usize {
     match kind {
         ParamKind::Scalar => 2,
-        // A tensor's block is the channel table plus the count and the page.
         // `param_mut` is the same tensor with a declared write, so it takes
         // the same width.
         ParamKind::Tensor { .. } | ParamKind::TensorMut { .. } => INTERLEAVED_WORDS,
@@ -97,14 +111,10 @@ pub fn arg_blocks(params: &[ParamKind]) -> Vec<i32> {
     blocks
 }
 
-/// The byte offset, inside a parameter's block, of its channel count and its
-/// page size.
-pub const fn interleaved_banks() -> i32 {
-    (2 * MAX_BANKS * 4) as i32
-}
-
+/// The byte offset, inside a parameter's block, of its page size. The base is
+/// at offset 0; the channel count and the endpoints live in the head.
 pub const fn interleaved_page() -> i32 {
-    interleaved_banks() + 4
+    4
 }
 
 /// One operand of a copy, with the loops it lives under.

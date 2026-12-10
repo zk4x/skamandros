@@ -357,7 +357,10 @@ const _: () = assert!(READ_DONE < mailbox::DUMP_MAX_ROWS * mailbox::DUMP_ROW_WOR
 
 /// The last word of an argument block: this tile's own NoC high word
 /// (`x | y << 6`), which `args_for` places there and which differs per worker.
-const ARGS_TILE_WORD: u32 = 3;
+const ARGS_TILE_WORD: u32 = 12;
+/// The arguments word holding the CB interface's address: the launch head's
+/// eleventh word (`mover::ARG_IFACE`, a byte offset of 44).
+const ARGS_IFACE_WORD: u32 = 11;
 
 fn at(mb: Mailbox, k: u32) -> u32 {
     mb.dump_offset(k / DUMP_ROW_WORDS, k % DUMP_ROW_WORDS) as u32
@@ -894,12 +897,12 @@ pub fn install_iface(mb: Mailbox) {
     if words > IFACE_CAPACITY || pristine == 0 {
         fail_in(mb, code::INSTALL_IFACE);
     }
-    // The arguments' third word is the address the compiler gave the CB
-    // interface (`args_for` in `src/runtime.rs`).
-    // SAFETY: the arguments word of this tile's mailbox, and word 2 of the
-    // block it names.
+    // The launch head's interface word is the address the compiler gave the
+    // CB interface (`args_for` in `src/runtime.rs`).
+    // SAFETY: the arguments word of this tile's mailbox, and the interface
+    // word of the block it names.
     let base = unsafe { l1_read32(mb.args()) };
-    let interface = unsafe { l1_read32(u64::from(base) + 8) };
+    let interface = unsafe { l1_read32(u64::from(base) + 4 * u64::from(ARGS_IFACE_WORD)) };
     for k in 0..words {
         // SAFETY: the pristine table is the region the allocator reserved after
         // the live one (`src/alloc.rs`, `plan_cbs`), and the live table is the

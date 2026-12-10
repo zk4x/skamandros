@@ -11794,11 +11794,13 @@ fn interleaved_address(
             (page_bytes, false)
         }
     };
+    // The channel count is one word of the launch head, shared by every
+    // parameter, not a per-tensor block word.
     let banks = pool.take()?;
     ops.push(MirOp::Lw {
         reg: banks,
         base: reg::A0,
-        at: block + crate::mover::interleaved_banks(),
+        at: crate::mover::ARG_BANKS,
     });
     // The tensor page and the byte inside it.
     let (page_id, inside, owned) = match within {
@@ -11904,16 +11906,19 @@ fn interleaved_address(
         pool.give(inside);
         pool.give(page_id);
     }
-    let index = pool.take()?;
+    // The bank's endpoint is one word of the head's channel table, at offset
+    // `4 * bank` from A0; the low word is the tensor's one base plus the
+    // in-bank offset.
+    let four = pool.take()?;
     ops.push(MirOp::Li {
-        reg: index,
-        value: 8,
+        reg: four,
+        value: 4,
     });
     ops.push(MirOp::IArith {
         op: IOp::Mul,
         d: bank,
         a: bank,
-        b: index,
+        b: four,
     });
     ops.push(MirOp::IArith {
         op: IOp::Add,
@@ -11921,18 +11926,18 @@ fn interleaved_address(
         a: reg::A0,
         b: bank,
     });
-    pool.give(index);
-    let lo = pool.take()?;
+    pool.give(four);
     let hi = pool.take()?;
-    ops.push(MirOp::Lw {
-        reg: lo,
-        base: bank,
-        at: block,
-    });
     ops.push(MirOp::Lw {
         reg: hi,
         base: bank,
-        at: block + 4,
+        at: 0,
+    });
+    let lo = pool.take()?;
+    ops.push(MirOp::Lw {
+        reg: lo,
+        base: reg::A0,
+        at: block,
     });
     ops.push(MirOp::IArith {
         op: IOp::Add,
@@ -12107,8 +12112,8 @@ fn emit_request(
     };
     add_imm(ops, reg::T5, bias);
     niu_wait_zero(ops, pool, reg::T5, initiator::CMD_CTRL as i32)?;
-    // Every parameter is a table of channel bases, a count and a page: one
-    // entry per DRAM channel, always.
+    // A parameter is one base and one page; the head's channel count and
+    // endpoint table resolve the bank. See [`interleaved_address`].
     let (lo, hi) = interleaved_address(ops, pool, block, page, bytes, within, plan)?;
     // A read from DRAM publishes into the cb; a write to DRAM drains it. Both
     // start at the buffer's own page-zero base; the index the copy names is an
@@ -12308,8 +12313,9 @@ fn emit_request_quasar(
         if inbound { RESP_VC_READ } else { RESP_VC_WRITE },
     )?;
     let (lo_arg, hi_arg) = (block, block + 4);
-    // Every parameter is a table of channel bases: the address is resolved on
-    // the core from the page index. See [`interleaved_address`].
+    // A parameter is one base and one page: the address is resolved on the
+    // core from the page index and the head's channel table. See
+    // [`interleaved_address`].
     let (lo, hi) = interleaved_address(ops, pool, block, page, bytes, within, None)?;
     let page = push_cb_base(ops, pool, cb)?;
     if let Some(offset) = cb_offset {

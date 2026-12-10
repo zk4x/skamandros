@@ -15622,15 +15622,20 @@ fn the_program_cache_cuts_host_bytes_to_arguments_and_generation() {
     let cached_us = cached_started.elapsed().as_secs_f64() * 1.0e6;
     let after_cached = read(&host_l1, &mut err, &free);
 
-    // One argument block: the eight head words plus eighteen words per tensor
-    // parameter (`Module::args_words`), two blocks (reader and writer), the
-    // slot's two-word tag, the generation word, the host's write pointer, the
-    // root's worker-list address/count pair, and the fan-out rectangles' count
-    // and address (the list changes with the grid, so a reused ring restages it
-    // beside the worker list). The record (arrays, tag and generation) is one
-    // 32-byte-rounded write; the write pointer is written after its fence.
-    let args_words = 8 + 2 * 18;
-    let record: u64 = (2 * args_words as u64 * 4 + 12).div_ceil(32) * 32;
+    // One argument block: the 17 head words (eight grid/interface words, the
+    // channel count and eight channel endpoints) plus two words per tensor
+    // parameter (`Module::args_words`: one 32-bit base and the page size), two
+    // blocks (reader and writer), the slot's two-word tag, the generation word,
+    // the host's write pointer, the root's worker-list address/count pair, and
+    // the fan-out rectangles' count and address (the list changes with the
+    // grid, so a reused ring restages it beside the worker list). The record
+    // (arrays, tag and generation) is one 32-byte-rounded write; the write
+    // pointer is written after its fence.
+    let args_words = 17 + 2 * 2;
+    // The writer array starts at the 16-byte-aligned width of the reader
+    // array, so a word count that is not a multiple of four grows it.
+    let array = (args_words as u64 * 4).div_ceil(16) * 16;
+    let record: u64 = (2 * array + 12).div_ceil(32) * 32;
     let bound = record + 4 + 8 + 8;
     let full = after_full - before_full;
     let cached = after_cached - after_full;
@@ -16256,14 +16261,11 @@ endloop
     }
 }
 
-/// The smallest launch that needs the widened dispatcher scratch: seven tensor
-/// parameters plus the two grid extents, `ARG_HEAD 8 + 2 x 2 + 7 x
-/// INTERLEAVED_WORDS 18` = **138 words** (552 B), one page a site on a `2x1`
-/// grid. That is well past the old 64-word scratch, so before the raise this
-/// module took the host-started path; now it installs a `24 x 1120`-byte ring
-/// and the second launch is the cached repeat, which is what makes the fan-out
-/// carry a 552-byte array and an 1120-byte slot. Two launches, both checked:
-/// the install's and the repeat's.
+/// A cached repeat with seven tensor parameters plus the two grid extents on a
+/// `2x1` grid: `ARG_HEAD 17 + 2 x 2 + 7 x INTERLEAVED_WORDS 2` = **35 words**
+/// (140 B). The ring is a device structure (`RING_SLOT_BYTES`), so the fan-out
+/// carries a 140-byte array in a 1856-byte slot. Two launches, both checked:
+/// the install's and the cached repeat's.
 #[test]
 fn a_repeat_launch_carries_a_wide_argument_block_on_two_tiles() {
     let count = 2048;

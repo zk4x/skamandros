@@ -1421,18 +1421,32 @@ fn args_for(
 ) -> Result<[(Niu, Vec<u32>); 2], ttStatus> {
     let mut arrays = [(Niu::Noc0, Vec::new()), (Niu::Noc1, Vec::new())];
     // These are per launch, not per site: the reader and writer words differ
-    // only in the NoC their DRAM endpoints name. Read the channel width once
-    // and borrow each layout instead of cloning its channel bases: the words
-    // are composed, the allocation table is not copied.
+    // only in the NoC their DRAM endpoints name. The channel endpoints are
+    // resolved once into the head, and a tensor contributes one base and one
+    // page.
     let channel_bytes = device.dram_channel_bytes()?;
+    let channels = device.dram_channel_ids()?;
     let tile_word = me_hi(tile);
     for (niu, args) in arrays.iter_mut() {
-        args.reserve(8 + module.params.len() * (2 * crate::mover::MAX_BANKS + 2));
+        args.reserve(
+            crate::mover::ARG_HEAD + module.params.len() * crate::mover::INTERLEAVED_WORDS,
+        );
         // The collective tables: the sites every `expand` owns, and the
         // logical-to-physical coordinate map a rectangle or a neighbour is
         // named from. Neither depends on the tile, but both are per-tile
         // addresses staged in L1, so they ride with the launch arguments the
         // movers already read.
+        // The channel endpoint table and count come first: one endpoint word
+        // per channel, because every bank starts a tensor at the same base, so
+        // the endpoint is the only per-bank word a launch needs, and it is one
+        // table for the launch rather than one table per tensor. It sits at
+        // the head's first word so the mover indexes it with `4 * bank`.
+        let mut endpoints = [0u32; crate::mover::MAX_BANKS];
+        for (position, channel) in channels.iter().enumerate() {
+            endpoints[position] = device.dram_hi(u64::from(*channel) * channel_bytes, *niu)?;
+        }
+        args.extend_from_slice(&endpoints);
+        args.push(channels.len() as u32);
         args.extend_from_slice(&[
             grid[0],
             grid[1],
@@ -1452,32 +1466,22 @@ fn args_for(
                 args.push(0);
                 continue;
             };
-            // A tensor is a table of channel bases, then the count and the
-            // page: exactly what the mover's address arithmetic reads. Every
-            // DRAM tensor is allocated striped, so the handle always names its
-            // table; a tensor argument that is not an allocation is refused,
-            // never given a one-channel table it does not have.
+            // A tensor is one base, the same in every channel, and its page:
+            // exactly what the mover's address arithmetic reads. Every DRAM
+            // tensor is allocated striped, so the handle always names an
+            // allocation; a tensor argument that is not one is refused, never
+            // given a layout it does not have.
             let Some(layout) = device.interleaved_at(word) else {
                 eprintln!(
                     "libskamandros: parameter {index} is tensor address {word:#x}, which is not a live interleaved DRAM allocation (freed handles name nothing)"
                 );
                 return Err(ttStatus::TT_ERROR_ARGUMENT);
             };
-            let channels = layout.base.len() as u32;
-            let page = layout.page;
-            let mut pairs = 0u32;
-            for base in &layout.base {
-                let flat = u64::from(pairs) * channel_bytes + base;
-                args.push((flat % channel_bytes) as u32);
-                args.push(device.dram_hi(flat, *niu)?);
-                pairs += 1;
-            }
-            for _ in pairs..crate::mover::MAX_BANKS as u32 {
-                args.push(0);
-                args.push(0);
-            }
-            args.push(channels);
-            args.push(page);
+            // One base, the same in every channel, and the page size. The
+            // bank, its endpoint and the in-bank offset are the mover's to
+            // resolve from the head's table.
+            args.push(layout.base);
+            args.push(layout.page);
         }
     }
     Ok(arrays)

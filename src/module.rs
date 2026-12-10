@@ -10,11 +10,12 @@ use crate::ir::BOp;
 pub enum ParamKind {
     /// A scalar parameter: the argument is its value.
     Scalar,
-    /// A tensor parameter. Its argument block is the per-channel page bases,
-    /// the channel count and the page size, so the program resolves a page's
-    /// channel itself — the device-side half of tt-metal's address generator
-    /// (`InterleavedAddrGen` / `get_noc_addr_from_bank_id`). Every DRAM tensor
-    /// is allocated striped, so the block always has one entry per channel.
+    /// A tensor parameter. Its argument block is one 32-bit base, the same in
+    /// every channel, and the page size; the launch head carries the channel
+    /// count and one endpoint word per channel, so the program resolves a
+    /// page's channel and endpoint itself — the device-side half of tt-metal's
+    /// address generator (`InterleavedAddrGen` / `get_noc_addr_from_bank_id`).
+    /// Every DRAM tensor is allocated striped at one base on every channel.
     Tensor {
         /// One page's byte size, from the parameter's dtype (a 32x32 tile).
         page: u32,
