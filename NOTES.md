@@ -7762,3 +7762,36 @@ Next seam to test: the middle's `store %interm` for the *first* subblock of an
 `sis` iteration. The first block's store of the same pages is correct (its
 contribution is always present), so the difference between the two stores is
 the middle block's position inside the k loop, not the page arithmetic.
+
+### §band: the Dst handshake is airtight, so the lost page is inside the pack
+
+Measured after the entry above, all in the simulator:
+
+- The emitted per-subblock chain is fully serialized and drains every producer:
+  math `semwaitfree 6` (section acquire) → `semwait 0` (the reload's Dst seed
+  has landed) → four `MVMUL` tile walks (dst0..dst3 in order) → `wait_matrix` →
+  `semwaitfree 1; sempost 1` → `semwaitfree 6; sempost 6`; pack `semwaitn 6`
+  (section) → four `PACR`s → `waitpacker; semwaitfree 2; sempost 2; cbpush;
+  waitpacker; semget 6`; unpack `semwait 2` before its first reload
+  `UNPACR`. `post_after_drained` is what implements each post's drain, so the
+  FPU and both unpackers are idle before any post. Nothing in that chain lets
+  the pack read a Dst the math has not written.
+- A `WaitPacker` added before every `SetPackConfig` (tt-metal's
+  `STALLWAIT(STALL_CFG, PACK)` around a packer reconfiguration) changes
+  nothing: still 800 for 1152.
+- The page addresses on both sides are the same expression
+  (`(sis*njsub + sjs)*sbt`, base `LIMIT - SIZE`, `-1` for the config's
+  `(value+1)<<4`), and every *other* page of the same group lands, so the
+  middle's four-page store is executed and addresses correctly for t = 1..3 and
+  not for t = 0.
+- After the middle block, *every* page of the 16-page `%interm` holds
+  first + middle (each group overwrote its own 4 pages), so a *wrong-page*
+  reload would still read a correct value. Only "the t = 0 PACR of each group
+  never lands" produces the measured 4-of-6.
+
+Consequence: the term to attack next is the first `PACR` after a group's
+`setpackconfig`/`setpackoffset dst0`/`semwait 1`, not the multicast, not the
+operands, not the reload, and not the section handshake. `%interm` cannot be
+read back through the ABI (`ttMemcpyD2H` is DRAM only; no L1 read export), so
+the next step needs either an L1 readback or a card run of the asserting band
+to say whether the simulator is the only place this happens.
