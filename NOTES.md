@@ -8144,3 +8144,52 @@ tt-metal's ~2 us for the same block; the block's math is 32 LoFi MVMULs (~0.3
 us). A deeper ring (`SKAM_DEPTH` 3) does not change it, and the accumulator
 clear sweep does not (`+0.1 ms` without it), so the cost is the reader/expand
 protocol, not math or accumulator synchronization.
+
+### §band: the host submit, and what metalium-rs already learned about it
+
+With three warm-ups the row's steady `ttLaunch` was 0.266 ms (11.37 TFLOP/s):
+118 us device and ~148 us host. The host submit, per steady launch, was
+
+```
+grid prepare   95.7 us   install loop 66.7 (is_configured over a Vec: O(n^2))
+                         grid plan 23.6 (worker_rectangles every launch)
+                 + executor images 43.7 (exec_started over a Vec: O(n^2))
+cached submit  37.2 us   dispatcher args 11.8, stage args+tag 16.7, fence 1.6,
+                         write pointer 1.4, reuse check 1.9, invalidation 4.1
+```
+
+Four holes, each closed by making a per-launch structure per-process:
+
+- `configured` and `exec_started` are `HashSet<NocCoord>`, not `Vec`: the
+  per-tile checks were 120x120 comparisons.
+- The worker list and fan-out rectangles are cached per grid
+  (`Device::grid_plan`), so `worker_rectangles` runs once, not every launch.
+- `all_configured` short-circuits the per-tile staging walk when the reused
+  ring already covers the grid, and skips `note_executor_images` (which was
+  rebuilding the same rectangles).
+- The slot tag and the generation are the three adjacent words before the done
+  word, so they are one store (one BAR retarget) instead of two.
+
+Measured after (card, `the_benchmark_row_runs_at_its_own_tiling`, 3 warm-ups +
+5 launches, exact, no wedge): **0.200 ms, 15.09 TFLOP/s**, submit 78 us
+(grid prepare 5.6, cached submit 36.6: dispatcher args 11.7, stage args 14.5,
+tag+generation 1.6, fence 1.6, write pointer 1.4, reuse check 1.9). The device
+await is unchanged at 117 us.
+
+**The metalium-rs precedent** (`docs/learnings/performance-log.md`, W9). Their
+replay start had the same shape: three stores a unit, ~0.29 us each, 100 us at
+120 units, and it was also the card's start skew. Their fix: the start records
+live in **pinned host memory**, written once; one `START_GO` store on unit 0's
+B is multicast by the card, and each unit reads its own 32-byte record — issue
+**10 us at 120 units, six PCIe writes**. Separately, the sync polls one word a
+unit (`QUEUE_DONE`) instead of five uncached reads: 341 -> 121 us. Replay+sync
+140 vs 222 us.
+
+The mapping to here: the remaining host cost is the dispatcher's L1 writes
+(`stage args` 14.5 us is one BAR window write of the slot; the dispatcher then
+patches every worker's coordinate into it, so it cannot be skipped on a repeat)
+and the args composition (11.7 us). Closing those to ~10 us means the start
+record must be host-pinned and read by the card, one small store from the host,
+not L1 written per launch — the metalium go, on this dispatcher. That is a
+runtime/firmware change (the dispatcher reads the record instead of the host
+writing the slot), not a pass.

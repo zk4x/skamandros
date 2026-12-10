@@ -3181,6 +3181,22 @@ fn run_kernel_launches(
     out_bytes: usize,
     launches: usize,
 ) -> (Vec<u8>, std::time::Duration) {
+    run_kernel_launches_warm(program, scalars, inputs, pages, out_bytes, 1, launches)
+}
+
+/// As [`run_kernel_launches`], with an explicit number of untimed warm-up
+/// launches. The first reuse of a ring is not steady state, so a measurement
+/// that wants the steady-state launch warms past it.
+#[allow(clippy::too_many_arguments)]
+fn run_kernel_launches_warm(
+    program: &str,
+    scalars: &[u64],
+    inputs: &[&[u8]],
+    pages: &[usize],
+    out_bytes: usize,
+    warmups: usize,
+    launches: usize,
+) -> (Vec<u8>, std::time::Duration) {
     let _device = device();
     let lib = library();
     let compile: Symbol<Compile> = unsafe { lib.get(b"ttCompile\0") }.expect("ttCompile");
@@ -3252,16 +3268,17 @@ fn run_kernel_launches(
     let mut params: Vec<u64> = scalars.to_vec();
     params.extend_from_slice(&tensors);
     params.push(output_at);
-    // One untimed launch first: the module is installed on the card by its
-    // first launch, and the install (staging every tile's programs) would
-    // otherwise sit inside the timed loop and swamp a short kernel.
-    let code = unsafe { launch(module, params.as_ptr(), params.len(), &mut err) };
-    assert_eq!(
-        code,
-        TT_OK,
-        "ttLaunch (warm-up): {}",
-        take_error(&free, err)
-    );
+    // Untimed launches first: the module is installed on the card by its
+    // first launch, and the first ring reuse is not steady state either.
+    for _ in 0..warmups {
+        let code = unsafe { launch(module, params.as_ptr(), params.len(), &mut err) };
+        assert_eq!(
+            code,
+            TT_OK,
+            "ttLaunch (warm-up): {}",
+            take_error(&free, err)
+        );
+    }
     let clock = std::time::Instant::now();
     for _ in 0..launches {
         let code = unsafe { launch(module, params.as_ptr(), params.len(), &mut err) };
@@ -9890,12 +9907,13 @@ fn the_benchmark_row_runs_at_its_own_tiling() {
     let scalars = [NX, NY, kt as u64, (n / 32) as u64];
     let launches = 5;
     let out_pages = (m / 32) * (n / 32);
-    let (out, elapsed) = run_kernel_launches(
+    let (out, elapsed) = run_kernel_launches_warm(
         &program,
         &scalars,
         &[&a, &b],
         &[0, 0],
         out_pages * 1088,
+        3,
         launches,
     );
     let each = elapsed / launches as u32;

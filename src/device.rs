@@ -22,6 +22,7 @@
 //! directory. It is initialized once per process; [`Device`] can be dropped and
 //! reopened without re-initializing it.
 
+use std::collections::HashSet;
 use std::ffi::{OsStr, c_void};
 use std::path::PathBuf;
 use std::sync::OnceLock;
@@ -1458,7 +1459,7 @@ pub struct Device {
     /// order. A tagged address names one of these.
     interleaved: Vec<Interleaved>,
     /// Is `exec_b` resident and looping on the tile?
-    exec_started: Vec<NocCoord>,
+    exec_started: HashSet<NocCoord>,
     /// Where the executor images stand and which tiles are to receive them
     /// over the NoC (`ImageCopy`). Set by `runtime::run_begin` for a full
     /// installation and consumed tile by tile by `start_executors`.
@@ -1500,7 +1501,13 @@ pub struct Device {
     /// of its own. A path that stages a different descriptor shape (a
     /// non-dispatchable launch, or a ring replacement that clears the
     /// descriptors) clears this.
-    configured: Vec<NocCoord>,
+    configured: HashSet<NocCoord>,
+    /// The grid-dependent part of a launch's plan: every worker's packed NoC
+    /// endpoint and the fan-out rectangles. Both are a function of the grid
+    /// alone, so a repeated grid (the steady state of a benchmark) reuses
+    /// them instead of rebuilding the list and calling `worker_rectangles`
+    /// every launch.
+    grid_plan: Option<([u32; 2], Vec<u32>, Vec<u32>)>,
     /// Has the host written DRAM since the last barrier? A launch only needs
     /// the DRAM barrier if it has: the barrier exists to make posted host
     /// writes visible to the device, and a launch after no host write has
@@ -1639,7 +1646,7 @@ impl Device {
             dram_free: Vec::new(),
             dma: None,
             interleaved: Vec::new(),
-            exec_started: Vec::new(),
+            exec_started: HashSet::new(),
             images: None,
             launch_seq: 0,
             ring_head: 0,
@@ -1648,7 +1655,8 @@ impl Device {
             barrier_flag: L1_BARRIER_SET,
             installed_ring: None,
             backend_released: Vec::new(),
-            configured: Vec::new(),
+            configured: HashSet::new(),
+            grid_plan: None,
             dram_dirty: false,
             installed: None,
             module_plan: None,
@@ -3279,9 +3287,31 @@ impl Device {
     /// Record that `tile` now holds the grid-independent descriptor, so a later
     /// launch of any grid over it stages nothing on it.
     pub(crate) fn note_configured(&mut self, tile: NocCoord) {
-        if !self.configured.contains(&tile) {
-            self.configured.push(tile);
-        }
+        self.configured.insert(tile);
+    }
+
+    /// Every tile of `tiles` already holds the grid-independent descriptor.
+    pub(crate) fn all_configured(&self, tiles: &[((u32, u32), NocCoord)]) -> bool {
+        tiles.iter().all(|(_, tile)| self.configured.contains(tile))
+    }
+
+    /// The cached worker list and fan-out rectangle words for `grid`, if this
+    /// process last built them for the same grid.
+    pub(crate) fn grid_plan(&self, grid: [u32; 2]) -> Option<(&[u32], &[u32])> {
+        self.grid_plan
+            .as_ref()
+            .filter(|(g, _, _)| *g == grid)
+            .map(|(_, workers, rects)| (workers.as_slice(), rects.as_slice()))
+    }
+
+    /// Remember the grid-dependent plan for `grid`.
+    pub(crate) fn note_grid_plan(
+        &mut self,
+        grid: [u32; 2],
+        workers: Vec<u32>,
+        rects: Vec<u32>,
+    ) {
+        self.grid_plan = Some((grid, workers, rects));
     }
 
     /// The descriptors are no longer known to be the grid-independent form:
@@ -3732,11 +3762,7 @@ impl Device {
         }
         #[cfg(feature = "firmware")]
         {
-            if self
-                .exec_started
-                .iter()
-                .any(|t| t.x() == self.tile.x() && t.y() == self.tile.y())
-            {
+            if self.exec_started.contains(&self.tile) {
                 return Ok(());
             }
             let tile = self.tile;
@@ -3832,7 +3858,7 @@ impl Device {
             self.installed = None;
             self.module_plan = None;
             self.configured.retain(|t| *t != tile);
-            self.exec_started.push(self.tile);
+            self.exec_started.insert(self.tile);
             // The executors now stand where the movers were: a later bulk
             // transfer loads and starts them again.
             if self
@@ -3873,13 +3899,13 @@ impl Device {
         let workers: Vec<NocCoord> = workers
             .iter()
             .copied()
-            .filter(|w| !self.exec_started.iter().any(|t| t == w))
+            .filter(|w| !self.exec_started.contains(w))
             .collect();
         // The dispatcher copies the images once, while it is being booted. A
         // source that is already running cannot be made to copy again (its boot
         // has passed `replicate_images`), so a tile booted later gets the bytes
         // from the host instead: the same images, no second boot protocol.
-        if self.exec_started.iter().any(|t| *t == source) {
+        if self.exec_started.contains(&source) {
             self.images = None;
             return;
         }
@@ -3991,7 +4017,7 @@ impl Device {
     /// The data movers replace `exec_b` and `exec_nc` on the tile, so whatever
     /// the executors had staged there is gone.
     pub(crate) fn forget_tile_firmware(&mut self, tile: NocCoord) {
-        self.exec_started.retain(|&t| t != tile);
+        self.exec_started.retain(|t| *t != tile);
         self.configured.retain(|&t| t != tile);
         self.placed.retain(|&(t, _, _, _)| t != tile);
         let (x, y) = (tile.x(), tile.y());

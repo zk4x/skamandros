@@ -1169,7 +1169,10 @@ mod tests {
     #[test]
     fn a_short_parameter_argument_refuses() {
         let declared = 768 * 4096; // the scan's `%po = param f32 786432`
-        assert!(capacity_error(9, declared, declared, 4096).is_none(), "an argument that holds the declaration launches");
+        assert!(
+            capacity_error(9, declared, declared, 4096).is_none(),
+            "an argument that holds the declaration launches"
+        );
         assert!(
             capacity_error(9, declared, declared + 4096, 4096).is_none(),
             "a larger allocation that holds the parameter launches"
@@ -1182,11 +1185,24 @@ mod tests {
             capacity_error(9, 2 * 4096, 4096 + 8, 4096).is_none(),
             "two declared pages are held by two allocated pages"
         );
-        let refusal = capacity_error(9, declared, 4096, 4096).expect("a one-page argument for a 768-page parameter refuses");
-        assert!(refusal.contains("parameter 9"), "the refusal names the parameter: {refusal}");
-        assert!(refusal.contains(&format!("declares {declared} bytes")), "the refusal names the declaration: {refusal}");
-        assert!(refusal.contains("holds 4096 bytes"), "the refusal names the argument: {refusal}");
-        assert!(refusal.contains("768 of its 4096 byte pages"), "the refusal names the pages: {refusal}");
+        let refusal = capacity_error(9, declared, 4096, 4096)
+            .expect("a one-page argument for a 768-page parameter refuses");
+        assert!(
+            refusal.contains("parameter 9"),
+            "the refusal names the parameter: {refusal}"
+        );
+        assert!(
+            refusal.contains(&format!("declares {declared} bytes")),
+            "the refusal names the declaration: {refusal}"
+        );
+        assert!(
+            refusal.contains("holds 4096 bytes"),
+            "the refusal names the argument: {refusal}"
+        );
+        assert!(
+            refusal.contains("768 of its 4096 byte pages"),
+            "the refusal names the pages: {refusal}"
+        );
     }
 }
 
@@ -1549,38 +1565,54 @@ fn run_begin(
     // which is what a NoC request names, not the logical grid a module sees.
     let mark = timing.started();
     let root = endpoint_of(tiles[0].1);
-    let worker_list: Vec<u32> = tiles
-        .iter()
-        .skip(1)
-        .map(|(_, tile)| endpoint_of(*tile))
-        .collect();
-    // The same worker set as maximal rectangles, for the fan-out's multicasts:
-    // one word per rectangle, `x_end | y_end << 6 | x_start << 12 | y_start << 18`
-    // (tt-metal's `NOC_MULTICAST_COORD`). The workers are not a rectangle when
-    // the dispatcher is inside the grid's first row (it is excluded here), so a
-    // 12x10 grid is two rectangles, not one.
-    let fan_workers: Vec<NocCoord> = tiles.iter().skip(1).map(|(_, tile)| *tile).collect();
-    let fan_rects = crate::device::worker_rectangles(&fan_workers);
-    // One word of count, then one word per rectangle: the descriptor has a
-    // single free word (`RING_SLOT` owns 16), so the count lives in the list.
-    let mut fan_rect_words: Vec<u32> = Vec::with_capacity(1 + fan_rects.len());
-    fan_rect_words.push(fan_rects.len() as u32);
-    fan_rect_words.extend(fan_rects.iter().map(|[x0, y0, x1, y1]| {
-        u32::from(*x1) | (u32::from(*y1) << 6) | (u32::from(*x0) << 12) | (u32::from(*y0) << 18)
-    }));
-    if fan_rect_words.len() as u64 * 4 + u64::from(GROUPS_STRIDE)
-        > u64::from(crate::device::GROUPS_BYTES)
-    {
-        eprintln!(
-            "libskamandros: the {} fan-out rectangles of grid {}x{} need {} bytes after the {GROUPS_STRIDE}-byte list, more than the {}-byte list region",
-            fan_rects.len(),
-            grid[0],
-            grid[1],
-            fan_rect_words.len() * 4,
-            crate::device::GROUPS_BYTES,
-        );
-        return Err(ttStatus::TT_ERROR_PROGRAM_AREA_SIZE);
-    }
+    // The worker list and fan-out rectangles are a function of the grid alone,
+    // so a repeated grid reuses the ones this process built last.
+    let cached_plan = device
+        .grid_plan(grid)
+        .map(|(workers, rects)| (workers.to_vec(), rects.to_vec()));
+    let (worker_list, fan_rect_words) = match cached_plan {
+        Some(plan) => plan,
+        None => {
+            let workers: Vec<u32> = tiles
+                .iter()
+                .skip(1)
+                .map(|(_, tile)| endpoint_of(*tile))
+                .collect();
+            // The same worker set as maximal rectangles, for the fan-out's multicasts:
+            // one word per rectangle, `x_end | y_end << 6 | x_start << 12 | y_start << 18`
+            // (tt-metal's `NOC_MULTICAST_COORD`). The workers are not a rectangle when
+            // the dispatcher is inside the grid's first row (it is excluded here), so a
+            // 12x10 grid is two rectangles, not one.
+            let fan_workers: Vec<NocCoord> =
+                tiles.iter().skip(1).map(|(_, tile)| *tile).collect();
+            let fan_rects = crate::device::worker_rectangles(&fan_workers);
+            // One word of count, then one word per rectangle: the descriptor has a
+            // single free word (`RING_SLOT` owns 16), so the count lives in the list.
+            let mut rects: Vec<u32> = Vec::with_capacity(1 + fan_rects.len());
+            rects.push(fan_rects.len() as u32);
+            rects.extend(fan_rects.iter().map(|[x0, y0, x1, y1]| {
+                u32::from(*x1)
+                    | (u32::from(*y1) << 6)
+                    | (u32::from(*x0) << 12)
+                    | (u32::from(*y0) << 18)
+            }));
+            if rects.len() as u64 * 4 + u64::from(GROUPS_STRIDE)
+                > u64::from(crate::device::GROUPS_BYTES)
+            {
+                eprintln!(
+                    "libskamandros: the {} fan-out rectangles of grid {}x{} need {} bytes after the {GROUPS_STRIDE}-byte list, more than the {}-byte list region",
+                    fan_rects.len(),
+                    grid[0],
+                    grid[1],
+                    rects.len() * 4,
+                    crate::device::GROUPS_BYTES,
+                );
+                return Err(ttStatus::TT_ERROR_PROGRAM_AREA_SIZE);
+            }
+            device.note_grid_plan(grid, workers.clone(), rects.clone());
+            (workers, rects)
+        }
+    };
     timing.add("grid plan", mark);
     if u64::from(GROUPS_STRIDE) > u64::from(crate::device::GROUPS_BYTES) {
         eprintln!(
@@ -1800,11 +1832,17 @@ fn run_begin(
     // copied from there to every other tile over the NoC before any worker is
     // released (`device::start_executors`). The per-tile staging below writes
     // only the config beside them.
+    // A reused ring over a grid whose every tile is already configured has no
+    // tile to stage, so the per-tile walk is skipped whole rather than
+    // re-checked 120 times.
+    let skip_staging = ring_reuse && device.all_configured(&tiles);
+    let mark = timing.started();
     #[cfg(feature = "firmware")]
-    if device.arch() == crate::device::Architecture::Blackhole {
+    if device.arch() == crate::device::Architecture::Blackhole && !skip_staging {
         let workers: Vec<NocCoord> = tiles.iter().skip(1).map(|(_, tile)| *tile).collect();
         device.note_executor_images(dispatcher, &workers);
     }
+    timing.add("executor images", mark);
 
     // Every tile is staged. Then the grid is started from one tile, which fans
     // the launch out over the NoC to the rest (`firmware/src/dispatch.rs`);
@@ -1812,6 +1850,9 @@ fn run_begin(
     // tile by the host instead.
     let mut launched: Vec<(NocCoord, u32)> = Vec::new();
     for (index, ((x, y), tile)) in tiles.iter().enumerate() {
+        if skip_staging {
+            break;
+        }
         // A tile whose descriptor and launch messages are already the unified,
         // grid-independent shape takes no host store for this launch. That is
         // the per-site cost going to zero: the launch is one root message and
@@ -1952,7 +1993,7 @@ fn run_begin(
         desc[DESC_SETUP_ADDR as usize] = setup.0;
         desc[DESC_SETUP_WORDS as usize] = setup.1;
         desc[DESC_BLOCKS as usize] = 1 + u32::from(!module.blackhole().writer.is_empty());
-        desc[DESC_FAN_RECTS as usize] = if dispatchable && !fan_rects.is_empty() {
+        desc[DESC_FAN_RECTS as usize] = if dispatchable && fan_rect_words[0] > 0 {
             groups_at + GROUPS_STRIDE
         } else {
             0
@@ -2162,7 +2203,7 @@ fn run_begin(
         {
             eprintln!(
                 "libskamandros: the {} fan-out rectangles of grid {}x{} need {} bytes after the {GROUPS_STRIDE}-byte list, more than the {}-byte list region",
-                fan_rects.len(),
+                fan_rect_words[0],
                 grid[0],
                 grid[1],
                 fan_rect_words.len() * 4,
@@ -2184,7 +2225,7 @@ fn run_begin(
         device.stage_words(u64::from(groups_at + GROUPS_STRIDE), &fan_rect_words)?;
         device.stage_words(
             descriptor_at(DESC_FAN_RECTS),
-            &[if fan_rects.is_empty() {
+            &[if fan_rect_words[0] == 0 {
                 0
             } else {
                 groups_at + GROUPS_STRIDE
@@ -2409,20 +2450,21 @@ fn dispatch_launch(
     slot_words.resize(writer as usize / 4, 0);
     slot_words.extend_from_slice(&writer_args);
     device.write_words(u64::from(slot_at), &slot_words)?;
-    // The slot's module tag: where the dispatcher finds this launch's record.
+    timing.lap("stage args");
+    let generation = device.next_generation();
+    // The slot's module tag and its generation are the three adjacent words
+    // before the done word, so they leave in one store: the dispatcher finds
+    // this launch's record by the tag, and the generation publishes the
+    // arguments and the tag together. One read after them is the fence: a host
+    // read cannot pass the earlier posted stores to this tile, so when it
+    // returns the arguments, tag and generation are in L1. Only then is the
+    // write pointer written, so B cannot consume a slot whose arguments are
+    // still in flight.
     device.write_words(
         u64::from(ring_tag_hi_at(ring, slot)),
-        &[record.endpoint, record.offset as u32],
+        &[record.endpoint, record.offset as u32, generation],
     )?;
-    timing.lap("stage args+tag");
-    let generation = device.next_generation();
-    // The arguments and tag are published by the generation, and the generation
-    // by the write pointer. One read after the generation is the fence: a host
-    // read cannot pass the earlier posted stores to this tile, so when it
-    // returns the arguments and tag are in L1. Only then is the write pointer
-    // written, so B cannot consume a slot whose arguments are still in flight.
-    device.write32(u64::from(generation_at), generation)?;
-    timing.lap("generation");
+    timing.lap("tag+generation");
     device.l1_fence()?;
     timing.lap("generation fence");
     let written = device.ring_head() + 1;
