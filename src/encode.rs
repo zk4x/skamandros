@@ -2717,7 +2717,7 @@ fn pack_config(
     mask: PackMask,
     l1_acc: bool,
 ) -> Result<(), ttStatus> {
-    if dtype.is_packed() {
+    if dtype.is_packed() && dtype != DType::Bf8 {
         let status = ttStatus::TT_ERROR_DATAPATH_DTYPE;
         eprintln!(
             "libskamandros: {status}: the packer writes no {} page",
@@ -2739,7 +2739,15 @@ fn pack_config(
     config_set(words, thcon::THCON_SEC0_REG1_Disable_zero_compress, 1)?;
     config_set(words, thcon::THCON_SEC0_REG1_Add_l1_dest_addr_offset, 0)?;
     config_set(words, thcon::THCON_SEC0_REG1_Enable_out_fifo, 0)?;
-    config_set(words, thcon::THCON_SEC0_REG1_Exp_section_size, 0)?;
+    // A `Bfp8_b` output writes a shared-exponent section before the mantissas:
+    // four faces of 16 exponents is 64 bytes (`set_packer_config`'s
+    // `exp_section_size = num_faces`, `cpack_common.h:435-439`), and the page
+    // is 1088 bytes instead of 2048. Every other format writes no section.
+    config_set(
+        words,
+        thcon::THCON_SEC0_REG1_Exp_section_size,
+        if dtype == DType::Bf8 { 4 } else { 0 },
+    )?;
     config_set(words, thcon::THCON_SEC0_REG1_Row_start_section_size, 0)?;
     config_set(words, thcon::THCON_SEC0_REG1_Downsample_rate, 0)?;
     config_set(words, thcon::THCON_SEC0_REG1_Downsample_mask, 0)?;

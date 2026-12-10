@@ -3149,7 +3149,7 @@ fn tensor_pages(program: &str) -> Vec<usize> {
             }
             let page = match dtype {
                 "bf16" => 2048,
-                "bfp8" => 1088,
+                "bf8" | "bfp8" => 1088,
                 "f32" | "tf32" | "i32" => 4096,
                 _ => return None,
             };
@@ -9816,6 +9816,121 @@ fn the_benchmark_shape_runs_on_the_card() {
 /// simulator, whose cycle budget is far below this product's; the card run is
 /// the benchmark shape.
 ///
+/// tt-metal's 139.82 TFLOP/s row at its own tiling: `640 x 1664 x 1664`,
+/// `BFLOAT8_B`, `LoFi`, out block `2x4` tiles, subblock `2x4`, `in0_block_w 4`,
+/// `fp32_dest_acc_en=False`, `packer_l1_acc=True`, every tensor in DRAM
+/// (`tech_reports/GEMM_FLOPS/GEMM_FLOPS.md:281`, P150 out of box, 13x10).
+///
+/// The board here is 12 columns, so dividing by 13 and multiplying by 12 gives
+/// `640 x 1536 x 1536` with the same per-core tiling (`per_core_M=2`,
+/// `per_core_N=4`, `in0_block_w=4`). The operands are `Bfp8_b` and the math is
+/// LoFi; the accumulator, the L1 intermediate and the output are `bf16` --
+/// skamandros cannot pack a `bf8` page yet, so this is the tiling/dtype/math
+/// measurement first, and the `bf8` output pack is the next change.
+///
+/// A is 1 except the last k block's 32, so the bf16 accumulation chain is
+/// exact: `32 * ((kt - kb) + 32 * kb)`. The figure is five hot `ttLaunch`
+/// calls after the install (the harness's untimed first launch); the install
+/// is not in the number.
+/// `SKAM_KT` is the only knob and defaults to the full row.
+#[ignore]
+#[test]
+fn the_benchmark_row_runs_at_its_own_tiling() {
+    const NX: u64 = 12;
+    const NY: u64 = 10;
+    // The row's tiling.
+    let (obh, obw, kb, sbh, sbw) = (2u32, 4u32, 4u32, 2u32, 4u32);
+    let nobh = 1usize;
+    let nobw = 1usize;
+    let kblocks = 12u32; // 1664 / 32 / 4 rounds to 12 at 12 columns
+    let (m, n) = (
+        32 * obh as usize * nobh * NY as usize,
+        32 * obw as usize * nobw * NX as usize,
+    );
+    let kt = kb as usize * kblocks as usize;
+    let k = 32 * kt;
+
+    // A `Bfp8_b` page: 64 shared-exponent bytes then 1024 mantissa bytes. A
+    // mantissa of 0x40 with exponent 0x7f is 1.0; the same mantissa with
+    // exponent 0x84 is 32.0. B is all ones.
+    let page = |exponent: u8| -> Vec<u8> {
+        let mut out = Vec::with_capacity(1088);
+        out.extend(std::iter::repeat_n(exponent, 64));
+        out.extend(std::iter::repeat_n(0x40u8, 1024));
+        out
+    };
+    let a_pages = m * k / 1024;
+    let mut a: Vec<u8> = Vec::with_capacity(a_pages * 1088);
+    for p in 0..a_pages {
+        // A page is `row tile * kt + k tile`, so `p % kt` is the k tile.
+        a.extend_from_slice(&page(if p % kt >= kt - kb as usize {
+            0x84
+        } else {
+            0x7f
+        }));
+    }
+    let b_pages = n * k / 1024;
+    let mut b: Vec<u8> = Vec::with_capacity(b_pages * 1088);
+    for _ in 0..b_pages {
+        b.extend_from_slice(&page(0x7f));
+    }
+    let expected = 32.0 * ((kt - kb as usize) as f32 + 32.0 * kb as f32);
+
+    // The row's operands and output are `Bfp8_b`; the accumulator is `bf16`
+    // (the row's `fp32_dest_acc_en=False` 16-bit `Dst`), and the L1
+    // intermediate stays `bf16` (a `bf8` block load back into `Dst` is not
+    // expressible yet); the observable output is `bf8`.
+    let program = mcast_bmm_tiled(obh, obw, kb, sbh, sbw, nobh as u32, nobw as u32)
+        .replace("%pa = param bf16", "%pa = param bf8")
+        .replace("%pw = param bf16", "%pw = param bf8")
+        .replace("%pc = param bf16", "%pc = param bf8")
+        .replace("%ba = buffer bf16", "%ba = buffer bf8")
+        .replace("%bb = buffer bf16", "%bb = buffer bf8")
+        .replace("%bc = buffer bf16", "%bc = buffer bf8");
+    let scalars = [NX, NY, kt as u64, (n / 32) as u64];
+    let launches = 5;
+    let out_pages = (m / 32) * (n / 32);
+    let (out, elapsed) = run_kernel_launches(
+        &program,
+        &scalars,
+        &[&a, &b],
+        &[0, 0],
+        out_pages * 1088,
+        launches,
+    );
+    let each = elapsed / launches as u32;
+
+    // Every output element is the whole K sum; a page is uniform because A is
+    // per-k-tile constant and B is per-column constant. `Bfp8_b` writes a
+    // 64-byte shared-exponent section (0x8b = 2^12) then 1024 mantissa bytes
+    // (0x56 = 86/64, so 1.34375 * 2^12 = 5504).
+    let mut want = Vec::with_capacity(1088);
+    want.extend(std::iter::repeat_n(0x8bu8, 64));
+    want.extend(std::iter::repeat_n(0x56u8, 1024));
+    let mut pages = out.chunks_exact(1088);
+    for tr in 0..m / 32 {
+        for tc in 0..n / 32 {
+            let got = pages.next().expect("the output has every page");
+            assert!(
+                got == want.as_slice(),
+                "({}, {}): page {} is not {expected}",
+                tr * 32,
+                tc * 32,
+                tr * (n / 32) + tc
+            );
+        }
+    }
+    assert!(pages.next().is_none(), "the output has no extra page");
+
+    let flops = 2.0 * (m * n * k) as f64;
+    eprintln!(
+        "tt-metal row at its tiling (12 columns): {m}x{n}x{k}, bf8 LoFi, \
+         out block {obh}x{obw} sub {sbh}x{sbw}, in0_block_w {kb}: {:.3} ms, {:.2} TFLOP/s",
+        each.as_secs_f64() * 1e3,
+        flops / each.as_secs_f64() / 1e12
+    );
+}
+
 /// The figure is the harness's, so it is the *launch* rate: `ttLaunch` is on
 /// the clock, install and staging are not. With the ring reused (the same
 /// multicast module that staged the L1 tables), the full shape with the middle

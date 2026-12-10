@@ -8105,3 +8105,42 @@ the single phase it is ~11.6 us. Per block a core receives `64 + 64` operand
 tiles (256 KiB) through the multicast rings, so the residual is the
 read/expand/unpack path at ~15 GB/s per core, not launch or accumulator
 synchronization.
+
+### §band: the packer writes a `Bfp8_b` page, and tt-metal's row at its own tiling
+
+The GEMM_FLOPS row the multicast kernel is measured against is
+`640 x 1664 x 1664`, `BFLOAT8_B`, `LoFi`, in/out DRAM, grid 13x10, 25.35 us,
+139.82 TFLOP/s (`tech_reports/GEMM_FLOPS/GEMM_FLOPS.md:281`). Its tiling from
+`matmul_program_config.cpp`'s all-DRAM branch is `per_core_M=2`,
+`per_core_N=4`, out block `2x4`, subblock `2x4`, `in0_block_w=4`,
+`fp32_dest_acc_en=False`, `packer_l1_acc=True`. On this 12-column board the same
+per-core tiling is `640 x 1536 x 1536`.
+
+**The packer writes bf8.** The verifier said a packed destination was "the
+host's to build" (`ir.rs`); it is not: `set_packer_config` sets
+`Out_data_format = Bfp8_b` with `Exp_section_size = num_faces` and the packer
+emits the 64-byte shared-exponent section plus the 1024 mantissa bytes
+(`cpack_common.h:430-460`); `data_format_derive.h` derives `Bfp8_b` as the L1
+pack format. `pack_config` now maps `DType::Bf8` to `DATA_FORMAT_BFP8_B` and
+sets `Exp_section_size=4`; the verifier allows a store into a bf8 page from an
+accumulator (not from a packed value, and bf4 still has no packer form); the
+store-cast check allows `bf16 -> bf8` and `f32 -> bf8`.
+
+**Datum, card, no wedge:** `the_benchmark_row_runs_at_its_own_tiling` at
+`640x1536x1536`, bf8 operands and bf8 output, LoFi, out block 2x4 sub 2x4,
+`in0_block_w 4`, 12 k blocks: value exact (uniform `Bfp8_b` page exp 0x8b,
+mantissa 0x56 = 5504), five hot `ttLaunch` calls average **0.399 ms,
+7.57 TFLOP/s**. `SKAM_LAUNCH_TIMING` splits it: host submit 151 us, device
+await 118 us (25.6 TFLOP/s device-only). `cargo test --lib` 238; sim e2e 141.
+
+The `%interm` L1 intermediate stays `bf16`: a `bf8` *block* load back into
+`Dst` (the last block's reload) is refused ("not a whole-tile Src load"), so
+the output dtype is bf8 but the intermediate is not tt-metal's bf8 `mm_partials`.
+The observable dtypes match; the internal one is the next fidelity step.
+
+**Where the 5.5x is.** Same tiling is now 118 us device vs tt-metal's 25 us.
+Per k block a core moves A 8 + B 16 pages (24 pages) in ~9.8 us, against
+tt-metal's ~2 us for the same block; the block's math is 32 LoFi MVMULs (~0.3
+us). A deeper ring (`SKAM_DEPTH` 3) does not change it, and the accumulator
+clear sweep does not (`+0.1 ms` without it), so the cost is the reader/expand
+protocol, not math or accumulator synchronization.

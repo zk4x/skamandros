@@ -2003,13 +2003,25 @@ impl Kernel {
                         eprintln!("libskamandros: store {id} writes tf32 value {src}");
                         return Err(ttStatus::TT_ERROR_DATAPATH_DTYPE);
                     }
-                    // The packer writes `f32`/`bf16`/`i32`; a bf8 page's
-                    // exponent block is the host's to build, so a store of one
-                    // (or into one) is never a datapath write.
-                    if self.dtype(src).is_packed() || self.dtype(buffer).is_packed() {
+                    // The packer reads `Dst` and writes `f32`/`bf16`; a `bf8`
+                    // destination is the one packed page it can also write,
+                    // from an accumulator, with the shared-exponent section its
+                    // `Out_data_format` produces (`set_packer_config`,
+                    // `cpack_common.h:430-460`). A packed *value* is still
+                    // never a datapath one, and bf4 has no packer form here.
+                    if self.dtype(src).is_packed() {
                         eprintln!(
                             "libskamandros: store {id} writes {} {src} -> {buffer}",
                             self.dtype(src).name()
+                        );
+                        return Err(ttStatus::TT_ERROR_DATAPATH_DTYPE);
+                    }
+                    if self.dtype(buffer).is_packed()
+                        && (self.dtype(buffer) != DType::Bf8 || !self.is_acc(src))
+                    {
+                        eprintln!(
+                            "libskamandros: store {id} writes {} {src} -> {buffer}",
+                            self.dtype(buffer).name()
                         );
                         return Err(ttStatus::TT_ERROR_DATAPATH_DTYPE);
                     }
@@ -2077,10 +2089,16 @@ impl Kernel {
                     // (`encode::pack_config`: "in 32-bit mode it reads a
                     // 32-bit one and converts, which is how a bf16 buffer is
                     // written out of an f32 Dst"), so an f32 accumulator's
-                    // store narrows to the model's bf16 activation page.
-                    if self.dtype(src) != self.dtype(buffer)
-                        && !(self.dtype(src) == DType::F32 && self.dtype(buffer) == DType::Bf16)
-                    {
+                    // store narrows to the model's bf16 activation page. It
+                    // also converts a 16- or 32-bit `Dst` to `Bfp8_b`, whose
+                    // page carries the packer's shared-exponent section.
+                    let converts = matches!(
+                        (self.dtype(src), self.dtype(buffer)),
+                        (DType::F32, DType::Bf16)
+                            | (DType::Bf16, DType::Bf8)
+                            | (DType::F32, DType::Bf8)
+                    );
+                    if self.dtype(src) != self.dtype(buffer) && !converts {
                         eprintln!("libskamandros: store {id} {src} {buffer} dtypes differ");
                         return Err(ttStatus::TT_ERROR_STORE_BUFFER_CAST);
                     }
