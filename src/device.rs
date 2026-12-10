@@ -1230,6 +1230,15 @@ pub(crate) struct Ring {
     pub stride: u32,
     /// Words in one argument array of the slots (the capacity every slot has).
     pub args_words: u32,
+    /// Words in one argument array of the module that installed the ring. The
+    /// slot's tag and generation sit after that module's two arrays, so its
+    /// queued slots are read at its record's offsets, not the ring's width.
+    pub record_words: u32,
+    /// The part of the descriptor and of the L1 tables that a cached launch
+    /// does not restage: argument width, writer offset, CB plan, interface
+    /// table, setup program and program lengths. A reused ring may carry only
+    /// a module with the same value; anything else reinstalls.
+    pub descriptor: u64,
     /// The grid the descriptor's worker lists were staged for.
     pub grid: [u32; 2],
     /// The module whose L1 tables (mcast sites, coordinate table) this
@@ -1508,6 +1517,12 @@ pub struct Device {
     /// them instead of rebuilding the list and calling `worker_rectangles`
     /// every launch.
     grid_plan: Option<([u32; 2], Vec<u32>, Vec<u32>)>,
+    /// The last composed launch record: the module, parameters, grid and
+    /// dispatcher tile it was built for, and its words with a zero generation.
+    /// A record is the same words every launch -- the dispatcher patches each
+    /// worker's own coordinate, and the generation is patched in per launch --
+    /// so only the first launch of a (module, params, grid, tile) composes it.
+    slot_image: Option<(u64, Vec<u64>, [u32; 2], (u8, u8), Vec<u32>)>,
     /// Has the host written DRAM since the last barrier? A launch only needs
     /// the DRAM barrier if it has: the barrier exists to make posted host
     /// writes visible to the device, and a launch after no host write has
@@ -1657,6 +1672,7 @@ impl Device {
             backend_released: Vec::new(),
             configured: HashSet::new(),
             grid_plan: None,
+            slot_image: None,
             dram_dirty: false,
             installed: None,
             module_plan: None,
@@ -3304,13 +3320,39 @@ impl Device {
             .map(|(_, workers, rects)| (workers.as_slice(), rects.as_slice()))
     }
 
-    /// Remember the grid-dependent plan for `grid`.
-    pub(crate) fn note_grid_plan(
-        &mut self,
+    /// The launch record already composed for exactly this module, parameter
+    /// list, grid and dispatcher tile, with its generation word zeroed.
+    pub(crate) fn cached_slot_image(
+        &self,
+        module: u64,
+        params: &[u64],
         grid: [u32; 2],
-        workers: Vec<u32>,
-        rects: Vec<u32>,
+        tile: NocCoord,
+    ) -> Option<Vec<u32>> {
+        self.slot_image
+            .as_ref()
+            .filter(|(m, p, g, t, _)| {
+                *m == module && p.as_slice() == params && *g == grid && *t == (tile.x(), tile.y())
+            })
+            .map(|(_, _, _, _, words)| words.clone())
+    }
+
+    /// Remember a composed launch record. The generation is not part of it: a
+    /// launch patches that word in, so the image is reusable until the module,
+    /// its parameters, its grid or its dispatcher changes.
+    pub(crate) fn note_slot_image(
+        &mut self,
+        module: u64,
+        params: &[u64],
+        grid: [u32; 2],
+        tile: NocCoord,
+        words: Vec<u32>,
     ) {
+        self.slot_image = Some((module, params.to_vec(), grid, (tile.x(), tile.y()), words));
+    }
+
+    /// Remember the grid-dependent plan for `grid`.
+    pub(crate) fn note_grid_plan(&mut self, grid: [u32; 2], workers: Vec<u32>, rects: Vec<u32>) {
         self.grid_plan = Some((grid, workers, rects));
     }
 
@@ -3461,6 +3503,50 @@ impl Device {
         self.staged.remove(&(tile.x(), tile.y(), at));
         let bytes: Vec<u8> = words.iter().flat_map(|w| w.to_le_bytes()).collect();
         self.l1_write_uncached(at, &bytes)
+    }
+
+    /// Write one launch record and the ring's write pointer as one
+    /// strict-ordered sequence.
+    ///
+    /// The record is 32-byte aligned and padded to a 32-byte multiple, so the
+    /// host writes whole 32-byte stores: the arrays, the tag and the
+    /// generation, instead of four stores across a byte-aligned head. The write
+    /// pointer follows in the same TLB configuration and ordering, so the card
+    /// applies it after the record and the launch needs neither a host fence
+    /// nor a second window retarget (both addresses are in the same window).
+    pub fn write_record_and_pointer(
+        &mut self,
+        at: u64,
+        words: &[u32],
+        pointer_at: u64,
+        pointer: u32,
+    ) -> Result<(), ttStatus> {
+        if words.is_empty() {
+            return Ok(());
+        }
+        self.refuse_if_wedged()?;
+        let tile = self.tile;
+        self.staged.remove(&(tile.x(), tile.y(), at));
+        self.staged.remove(&(tile.x(), tile.y(), pointer_at));
+        let mut bytes: Vec<u8> = words.iter().flat_map(|w| w.to_le_bytes()).collect();
+        bytes.resize(bytes.len().next_multiple_of(32), 0);
+        self.l1_write_ordered(at, &bytes, STRICT_AXI)?;
+        self.l1_write_ordered(pointer_at, &pointer.to_le_bytes(), STRICT_AXI)
+    }
+
+    /// Write `bytes` through the host window with `ordering`: strict for a
+    /// sequence whose later stores publish earlier ones.
+    fn l1_write_ordered(
+        &mut self,
+        address: u64,
+        bytes: &[u8],
+        ordering: u64,
+    ) -> Result<(), ttStatus> {
+        self.refuse_if_wedged()?;
+        self.check_l1(address, bytes.len())?;
+        self.host_l1_bytes = self.host_l1_bytes.saturating_add(bytes.len() as u64);
+        let tile = self.tile;
+        self.window_write_ordered(tile, address, bytes, ordering)
     }
 
     /// Write one dword after dropping any staged claim on it, so a later
@@ -5776,6 +5862,18 @@ impl Device {
     }
 
     fn window_write(&mut self, tile: NocCoord, address: u64, bytes: &[u8]) -> Result<(), ttStatus> {
+        self.window_write_ordered(tile, address, bytes, RELAXED_AXI)
+    }
+
+    /// [`Device::window_write`] with the AXI ordering the card must apply to
+    /// the stores.
+    fn window_write_ordered(
+        &mut self,
+        tile: NocCoord,
+        address: u64,
+        bytes: &[u8],
+        ordering: u64,
+    ) -> Result<(), ttStatus> {
         // Quasar has no host TLB window in this driver (see `Link::tile_write`):
         // the tile coordinate and the address inside it are the whole access.
         if self.arch != Architecture::Blackhole {
@@ -5787,7 +5885,7 @@ impl Device {
             let base = at & !(WINDOW_SIZE - 1);
             let offset = at - base;
             let here = (bytes.len() - done).min((WINDOW_SIZE - offset) as usize);
-            self.retarget(tile, base, true, RELAXED_AXI)?;
+            self.retarget(tile, base, true, ordering)?;
             let bar = self.window_bar_offset() + offset;
             check_bar0(bar, here)?;
             self.link
@@ -6135,6 +6233,14 @@ fn place(words: &mut [u32; 3], first_bit: u32, count: u32, value: u64) {
 /// arena; this is where every program lives in L1, named by its launch message.
 pub const PROGRAM_AREA: u64 = l1::KERNEL_CONFIG.base;
 
+/// The ring's first byte: [`PROGRAM_AREA`] rounded up to the 32 bytes a host
+/// burst writes. `KERNEL_CONFIG.base` is 16-byte aligned, so without the round
+/// every slot record would begin with a byte-wise head before its 32-byte
+/// stores. The 16 bytes of padding under the ring are unused.
+pub const fn ring_base() -> u64 {
+    (PROGRAM_AREA + 31) & !31
+}
+
 /// Bytes reserved for one mover's argument array: the widest array the model
 /// builds. The 24-head `stitch` takes 25 tensor parameters, and a parameter is
 /// `INTERLEAVED_WORDS = 18` words plus the 8 head words (458 words = 1832
@@ -6181,11 +6287,14 @@ pub const fn slot_writer_offset(args_words: u32) -> u32 {
     array_bytes(args_words)
 }
 
-/// Bytes one slot occupies: the reader array, the writer array, then the
-/// generation word and the done word (`firmware/src/dispatch.rs` reads the last
-/// two as `stride - 8` and `stride - 4`).
+/// Bytes one slot occupies: the reader array, the writer array and the
+/// record's tag and generation (twelve bytes at `2 * array_bytes`), rounded to
+/// the 32 bytes the host writes, then a whole 32-byte block for the done word
+/// at `stride - 4`. The done word must not fall inside the record's rounding:
+/// at the widest argument array the record's last 32-byte store would otherwise
+/// overwrite it with padding.
 pub const fn slot_bytes(args_words: u32) -> u32 {
-    (2 * array_bytes(args_words) + 8).next_multiple_of(16)
+    (2 * array_bytes(args_words) + 12).next_multiple_of(32) + 32
 }
 
 /// Bytes reserved above the argument arrays for the fan-out lists; they grow up
@@ -6224,6 +6333,13 @@ pub const RING_SLOT_BYTES: u32 = slot_bytes(RING_MAX_ARGS_WORDS);
 pub const fn ring_bytes(args_words: u32) -> u32 {
     assert!(args_words <= RING_MAX_ARGS_WORDS);
     (RING_DEPTH * RING_SLOT_BYTES).next_multiple_of(64)
+}
+
+/// The ring's bytes measured from [`PROGRAM_AREA`], including the padding up
+/// to [`ring_base`]. A module's block starts at `PROGRAM_AREA`, so this is the
+/// room the ring takes from it; the launch and the compile agree on it.
+pub const fn ring_extent(args_words: u32) -> u32 {
+    (ring_base() as u32 - PROGRAM_AREA as u32) + ring_bytes(args_words)
 }
 
 /// Bytes the six programs occupy, packed from the block's base, each starting on
@@ -6267,7 +6383,7 @@ pub fn program_block_bytes(
     let programs = packed_programs(sizes)?;
     let dispatchable = args_words <= RING_MAX_ARGS_WORDS && iface_words <= IFACE_WORDS_MAX;
     let (ring, args) = if dispatchable {
-        (u64::from(ring_bytes(args_words)), 0)
+        (u64::from(ring_extent(args_words)), 0)
     } else {
         // The host-started path keeps both argument arrays in the block, above
         // the dense programs and below the data arena.

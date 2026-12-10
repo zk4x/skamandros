@@ -15627,10 +15627,11 @@ fn the_program_cache_cuts_host_bytes_to_arguments_and_generation() {
     // slot's two-word tag, the generation word, the host's write pointer, the
     // root's worker-list address/count pair, and the fan-out rectangles' count
     // and address (the list changes with the grid, so a reused ring restages it
-    // beside the worker list). No barrier word: the host window orders those
-    // stores, so the launch has no host poll.
+    // beside the worker list). The record (arrays, tag and generation) is one
+    // 32-byte-rounded write; the write pointer is written after its fence.
     let args_words = 8 + 2 * 18;
-    let bound = 2 * args_words * 4 + 8 + 4 + 4 + 8 + 8;
+    let record: u64 = (2 * args_words as u64 * 4 + 12).div_ceil(32) * 32;
+    let bound = record + 4 + 8 + 8;
     let full = after_full - before_full;
     let cached = after_cached - after_full;
     let tiles = source
@@ -15646,13 +15647,13 @@ fn the_program_cache_cuts_host_bytes_to_arguments_and_generation() {
         cached_us / tiles as f64,
     );
     eprintln!(
-        "program cache bytes: full launch {full} (DRAM {}), cached launch {cached} (arguments {} + tag 8, generation 4, write pointer 4, root list/count 8 and fan-out rects 8); bound {bound}",
+        "program cache bytes: full launch {full} (DRAM {}), cached launch {cached} (record {} including tag 8 and generation 4, write pointer 4, root list/count 8 and fan-out rects 8); bound {bound}",
         after_dram - before_dram,
-        2 * args_words * 4,
+        record,
     );
     assert!(
         cached <= bound as u64,
-        "a cached launch wrote {cached} bytes, more than the {bound} an argument block, a tag, a generation, a write pointer, the root list/count and the fan-out rectangles need"
+        "a cached launch wrote {cached} bytes, more than the {bound} a 32-byte-rounded record, a write pointer, the root list/count and the fan-out rectangles need"
     );
     assert!(
         full > 4 * cached,

@@ -434,31 +434,84 @@ fn ring_slot_at(ring: crate::device::Ring, slot: u32) -> u32 {
     ring.base + slot * ring.stride
 }
 
-/// A ring slot's generation word, the last word but one.
-fn ring_generation_at(ring: crate::device::Ring, slot: u32) -> u32 {
-    ring_slot_at(ring, slot) + ring.stride - 8
+/// The byte offset of a slot's launch record: the record is the reader array,
+/// the writer array, then the two tag words and the generation word, so a
+/// launch writes all of it as one burst.
+fn ring_record_at(ring: crate::device::Ring, slot: u32) -> u32 {
+    ring_slot_at(ring, slot)
 }
 
-/// A ring slot's done word, the last word.
+/// Bytes of one slot's launch record, before its 32-byte rounding.
+fn ring_record_bytes(words: u32) -> u32 {
+    2 * writer_offset(words) + 12
+}
+
+/// A ring slot's generation word: the record's last word, after the tag. The
+/// record's offsets follow the module whose slot this is, not the width the
+/// ring was placed at: a module's record is its own two arrays and its tag. A
+/// ring installed by another module is read at that module's width (see
+/// `Ring::record_words`) while its queued slots drain.
+fn ring_generation_at(ring: crate::device::Ring, slot: u32, words: u32) -> u32 {
+    ring_record_at(ring, slot) + 2 * writer_offset(words) + 8
+}
+
+/// A ring slot's done word, the last word of the slot.
 fn ring_done_at(ring: crate::device::Ring, slot: u32) -> u32 {
     ring_slot_at(ring, slot) + ring.stride - 4
 }
 
-/// A ring slot's module tag: the record's DRAM endpoint, in the first of the
-/// two free words before the generation word.
-fn ring_tag_hi_at(ring: crate::device::Ring, slot: u32) -> u32 {
-    ring_slot_at(ring, slot) + ring.stride - 16
+/// A ring slot's module tag: the record's DRAM endpoint, the first word after
+/// the two argument arrays.
+fn ring_tag_hi_at(ring: crate::device::Ring, slot: u32, words: u32) -> u32 {
+    ring_record_at(ring, slot) + 2 * writer_offset(words)
 }
 
-/// A ring slot's module tag: the record's channel offset, in the second free
-/// word.
-fn ring_tag_lo_at(ring: crate::device::Ring, slot: u32) -> u32 {
-    ring_slot_at(ring, slot) + ring.stride - 12
+/// A ring slot's module tag: the record's channel offset, the second word
+/// after the arrays.
+fn ring_tag_lo_at(ring: crate::device::Ring, slot: u32, words: u32) -> u32 {
+    ring_tag_hi_at(ring, slot, words) + 4
 }
 
 /// The writer's array, as a byte offset from a slot's reader array.
 fn writer_offset(args_words: u32) -> u32 {
     crate::device::slot_writer_offset(args_words)
+}
+
+/// What a cached launch does not restage: the descriptor's module-dependent
+/// fields and the L1 tables the install wrote beside them. Two modules with the
+/// same value can share an installed ring (their difference is the slot's tag,
+/// which reloads the programs); a different value needs a full installation,
+/// because the interface table, the CB plan and the setup program are resident
+/// per install and are not part of a launch.
+fn descriptor_id(module: &Module, cores: &[Vec<u32>]) -> u64 {
+    const FNV: u64 = 0x1000_0000_01b3;
+    let mut h = 0xcbf2_9ce4_8422_2325u64;
+    let mut mix = |v: u64| h = (h ^ v).wrapping_mul(FNV);
+    mix(u64::from(module.args_words));
+    mix(u64::from(writer_offset(module.args_words)));
+    mix(u64::from(module.iface));
+    mix(module.iface_words.len() as u64);
+    mix(u64::from(iface_pristine(module)));
+    mix(1 + u64::from(!module.blackhole().writer.is_empty()));
+    // The role mailboxes name the program slots, so the slot plan is part of
+    // what a cached launch does not restage: the six program lengths in pack
+    // order, and the roles' presence.
+    let mut mix_role = |words: &[u32]| {
+        mix(words.len() as u64);
+        mix(u64::from(!words.is_empty()));
+    };
+    mix_role(&module.blackhole().reader);
+    mix_role(&module.blackhole().writer);
+    mix_role(&module.blackhole().setup);
+    for words in cores {
+        mix_role(words);
+    }
+    for cb in &module.cbs {
+        mix(u64::from(cb.base));
+        mix(u64::from(cb.page_bytes));
+        mix(u64::from(cb.iface_entry));
+    }
+    h
 }
 
 /// The Quasar path has no dispatcher ring: its argument arrays sit in the
@@ -577,17 +630,16 @@ const DESC_PROGRAM_BASE: u32 = 21;
 /// be compared with the resident module.
 const DESC_RESIDENT_HI: u32 = 22;
 const DESC_RESIDENT_LO: u32 = 23;
-/// The host's write pointer into the ring: the number of slots it has filled
-/// since the installation. B consumes slots strictly in this order at its own
-/// read pointer, so a generation whose store is still in flight is waited for
-/// rather than skipped (tt-metal's `launch_msg_wptr`/`launch_msg_rd_ptr`).
+/// The host's write pointer: the number of slots it has filled. The consumer
+/// takes a slot only when this is ahead of its read pointer, so a launch record
+/// still in flight is waited for.
 const DESC_RING_WPTR: u32 = 253;
 /// B's read pointer: the number of slots it has consumed. B owns this word.
 const DESC_RING_RPTR: u32 = 254;
-/// Words staged by the host at installation. The two ring pointers are the last
-/// two words of B's dump block, after the refused read's record; the region
-/// between the descriptor's 24 words and the completion word is the fan-out's
-/// scratch and is staged as zero.
+/// Words staged by the host at installation. B's read pointer is the last word
+/// of its dump block, after the refused read's record; the region between the
+/// descriptor's 24 words and the completion word is the fan-out's scratch and
+/// is staged as zero.
 const DESC_FIELDS: u32 = 255;
 /// Words an argument block may hold for the dispatcher path: the fan-out's
 /// scratch region in B's dump block (`firmware/src/dispatch.rs`,
@@ -1339,6 +1391,23 @@ fn args_at(module: &Module, niu: Niu) -> u32 {
     }
 }
 
+/// Are every tensor parameter's handles live? A cached launch record is only
+/// reused while the tensors it names exist; a launch after a free composes and
+/// refuses through `args_for` as before. A handle never names a different
+/// tensor later (`device::Interleaved`'s tombstone), so this is the one
+/// refusal the cache could otherwise skip.
+fn tensors_live(device: &Device, module: &Module, params: &[u64]) -> bool {
+    module
+        .params
+        .iter()
+        .zip(params)
+        .all(|(kind, word)| match *kind {
+            crate::compile::ParamKind::Tensor { .. }
+            | crate::compile::ParamKind::TensorMut { .. } => device.interleaved_at(*word).is_some(),
+            crate::compile::ParamKind::Scalar => true,
+        })
+}
+
 /// The two argument arrays for one tile: a DRAM endpoint is a NoC coordinate,
 /// and the reader on B and the writer on NC use opposite NoCs (tt-metal's
 /// BRISC NoC #0, NCRISC NoC #1). The compute cores read the reader's array;
@@ -1583,8 +1652,7 @@ fn run_begin(
             // (tt-metal's `NOC_MULTICAST_COORD`). The workers are not a rectangle when
             // the dispatcher is inside the grid's first row (it is excluded here), so a
             // 12x10 grid is two rectangles, not one.
-            let fan_workers: Vec<NocCoord> =
-                tiles.iter().skip(1).map(|(_, tile)| *tile).collect();
+            let fan_workers: Vec<NocCoord> = tiles.iter().skip(1).map(|(_, tile)| *tile).collect();
             let fan_rects = crate::device::worker_rectangles(&fan_workers);
             // One word of count, then one word per rectangle: the descriptor has a
             // single free word (`RING_SLOT` owns 16), so the count lives in the list.
@@ -1642,8 +1710,10 @@ fn run_begin(
     // ring carries every grid over tiles that are already configured. A grid
     // that reaches a tile not yet configured stages that tile once, in the
     // loop below.
+    let descriptor = descriptor_id(module, cores);
     let compatible = |ring: crate::device::Ring| {
         (args_words as u32) <= ring.args_words
+            && ring.descriptor == descriptor
             && ((module.mcast_sites == 0 && module.coords == 0) || ring.module == fingerprint)
     };
     let ring_reuse = dispatchable && !dispatch_disabled() && device.ring().is_some_and(compatible);
@@ -1694,13 +1764,17 @@ fn run_begin(
             // was installed.
             let filled = device.ring_head().min(previous.depth);
             for slot in 0..filled {
-                let generation = device.read32(u64::from(ring_generation_at(previous, slot)))?;
+                let generation = device.read32(u64::from(ring_generation_at(
+                    previous,
+                    slot,
+                    previous.record_words,
+                )))?;
                 let done = device.read32(u64::from(ring_done_at(previous, slot)))?;
                 if debug_enabled() {
                     eprintln!(
                         "[launch] previous slot {slot}/{}: generation_at {:#x} done_at {:#x} generation {generation} done {done}{}",
                         previous.depth,
-                        ring_generation_at(previous, slot),
+                        ring_generation_at(previous, slot, previous.record_words),
                         ring_done_at(previous, slot),
                         if generation != 0 && generation != done {
                             " -> awaiting the consumer"
@@ -1744,7 +1818,7 @@ fn run_begin(
         }
         let ring = crate::device::Ring {
             dispatcher,
-            base: PROGRAM_AREA,
+            base: crate::device::ring_base() as u32,
             depth: if dispatchable {
                 crate::device::RING_DEPTH
             } else {
@@ -1759,6 +1833,8 @@ fn run_begin(
             } else {
                 args_words as u32
             },
+            record_words: args_words as u32,
+            descriptor: descriptor_id(module, cores),
             grid,
             module: fingerprint,
         };
@@ -1920,8 +1996,8 @@ fn run_begin(
         };
         // Both arrays before the first core starts, not only as a side effect of
         // a mover run. Staged: a repeat launch writes only the words that differ.
-        device.stage_words(u64::from(reader_at), &args)?;
-        device.stage_words(u64::from(writer_at), &writer_args)?;
+        device.write_words(u64::from(reader_at), &args)?;
+        device.write_words(u64::from(writer_at), &writer_args)?;
         let iface = device.read32(u64::from(reader_at) + 8)?;
         device.note_iface(iface);
         timing.add("tile args", mark);
@@ -1936,8 +2012,8 @@ fn run_begin(
         // record tag is staged here, before `RING_BASE` makes the ring visible.
         let mark = timing.started();
         if dispatchable {
-            device.stage_words(
-                u64::from(ring_tag_hi_at(ring, 0)),
+            device.write_words(
+                u64::from(ring_tag_hi_at(ring, 0, args_words as u32)),
                 &[record.endpoint, record.offset as u32],
             )?;
             // The descriptor below turns the ring on, and the tag is ordered
@@ -2033,9 +2109,24 @@ fn run_begin(
         // installation's.
         let mark = timing.started();
         if dispatchable {
+            // Clear every slot's generation word *before* the ring is visible.
+            // L1 still holds whatever the previous installation left at these
+            // offsets, and the consumer reads a slot's generation as soon as its
+            // write pointer names it; a stale word must not be queued work. The
+            // offset follows the record's layout, so every slot's word is
+            // cleared rather than slot 0's alone.
+            if index == 0 {
+                for slot in 0..ring.depth {
+                    device.write32(
+                        u64::from(ring_generation_at(ring, slot, args_words as u32)),
+                        0,
+                    )?;
+                }
+            }
             // `RING_BASE` turns the ring on. One read of the descriptor word it
-            // overwrites is the fence for the block and the slot tag staged
-            // above, so B cannot see `RING_BASE` while they are in flight.
+            // overwrites is the fence for the block, the slot tag and the
+            // cleared generation words staged above, so B cannot see
+            // `RING_BASE` while any of them is in flight.
             device.l1_fence()?;
             device.write32(descriptor_at(DESC_RING_BASE), ring.base)?;
             // The staged-word cache still says word 11 is the block's zero.
@@ -2271,9 +2362,7 @@ fn run_begin(
         // stands between the last tile's staging and the root's start.
         pending = if dispatchable {
             // Slot 0 is this installation's launch: its generation word is the
-            // signal, and the host hears back through its done word. The write
-            // pointer is published after the generation, so B consumes a whole
-            // slot and never a half-written one.
+            // signal, and the host hears back through its done word.
             //
             // A stale done word can only make that await pass early if it
             // equals the generation about to be written. Generations are
@@ -2292,13 +2381,18 @@ fn run_begin(
                 eprintln!(
                     "[launch] install slot 0/{}: generation_at {:#x} done_at {:#x} -> generation {generation}",
                     ring.depth,
-                    ring_generation_at(ring, 0),
+                    ring_generation_at(ring, 0, args_words as u32),
                     ring_done_at(ring, 0),
                 );
             }
-            device.write32(u64::from(ring_generation_at(ring, 0)), generation)?;
-            // The generation is the publication: one read of it fences the
-            // slot before the write pointer names it, with no host poll.
+            // The generation words were cleared before `RING_BASE` became
+            // visible; the fence flushes the staged argument, tag and descriptor
+            // and the publication is the slot 0 generation written after it.
+            device.l1_fence()?;
+            device.write32(
+                u64::from(ring_generation_at(ring, 0, args_words as u32)),
+                generation,
+            )?;
             device.l1_fence()?;
             device.stage_words(descriptor_at(DESC_RING_WPTR), &[1])?;
             device.advance_ring(1);
@@ -2388,14 +2482,11 @@ fn dispatch_launch(
         );
     }
     let mut timing = LaunchTiming::new(grid[0] * grid[1]);
-    let mark = timing.started();
-    let [args, writer_args] = args_for(device, module, params, grid, dispatcher)?.map(|(_, v)| v);
-    timing.add("dispatcher args", mark);
     let writer = writer_offset(module.args_words);
     let depth = ring.depth;
     let mb = mailbox::launch::Mailbox::b();
     let slot = device.ring_head() % depth;
-    let generation_at = ring_generation_at(ring, slot);
+    let generation_at = ring_generation_at(ring, slot, module.args_words);
     let done_at = ring_done_at(ring, slot);
     if debug_enabled() {
         eprintln!(
@@ -2416,24 +2507,32 @@ fn dispatch_launch(
     // at install), the host overwrites them before publishing the slot, and B
     // never reads an unpublished slot. `ring_head` counts the fills since the
     // ring was installed, so the first `depth` fills are always free.
-    let previous = device.read32(u64::from(generation_at))?;
-    let done = device.read32(u64::from(done_at))?;
-    if debug_enabled() {
-        eprintln!("[launch] ring slot {slot}/{depth}: generation {previous} done {done}");
-    }
+    // The first `depth` fills are free: the slot has not been filled since the
+    // ring was installed, so the read cannot find a launch to wait for (the
+    // install cleared the generation words and B's read pointer starts at 0).
+    // Skipping the reads here is what keeps a steady launch from paying a
+    // window retarget and two PCIe reads.
+    let (previous, done) = if device.ring_head() >= depth {
+        let previous = device.read32(u64::from(generation_at))?;
+        let done = device.read32(u64::from(done_at))?;
+        if debug_enabled() {
+            eprintln!("[launch] ring slot {slot}/{depth}: generation {previous} done {done}");
+        }
+        (previous, done)
+    } else {
+        (0, 0)
+    };
     if device.ring_head() >= depth && previous != 0 && done != previous {
         let started = std::time::Instant::now();
         eprintln!(
-            "libskamandros: launch of module {:#x}: ring slot {slot} of {depth} still holds generation {previous} (done word {done}); waiting for the dispatcher (write pointer {}, read pointer {})",
+            "libskamandros: launch of module {:#x}: ring slot {slot} of {depth} still holds generation {previous} (done word {done}); waiting for the dispatcher (read pointer {})",
             module.hash,
-            device.ring_head(),
             device.read32(descriptor_at(DESC_RING_RPTR))?,
         );
         if let Err(status) = device.await_done(mb, done_at, previous, None) {
             eprintln!(
-                "libskamandros: {status}: module {:#x} cannot reuse ring slot {slot} of {depth}: generation {previous} was never acknowledged (done word {done}, write pointer {}, read pointer {}) after {:?}",
+                "libskamandros: {status}: module {:#x} cannot reuse ring slot {slot} of {depth}: generation {previous} was never acknowledged (done word {done}, read pointer {}) after {:?}",
                 module.hash,
-                device.ring_head(),
                 device.read32(descriptor_at(DESC_RING_RPTR))?,
                 started.elapsed(),
             );
@@ -2442,41 +2541,63 @@ fn dispatch_launch(
     }
     timing.lap("reuse check");
     let slot_at = ring_slot_at(ring, slot);
-    // The reader and writer arrays are one contiguous slot region: compose
-    // them once and write the slot as one burst, with the alignment gap (when
-    // the reader width is not a multiple of 16) zero-filled.
-    let mut slot_words = Vec::with_capacity(writer as usize / 4 + writer_args.len());
-    slot_words.extend_from_slice(&args);
-    slot_words.resize(writer as usize / 4, 0);
-    slot_words.extend_from_slice(&writer_args);
-    device.write_words(u64::from(slot_at), &slot_words)?;
-    timing.lap("stage args");
+    // One launch record: the reader and writer arrays, then the module tag and
+    // the generation. Its words do not change between launches of the same
+    // module, parameters, grid and dispatcher (the dispatcher patches every
+    // worker's coordinate on the card), so the composed image is kept and only
+    // the generation word differs. A freed tensor's handle is never reused and
+    // a cached image is only used while every tensor it names is live, so a
+    // launch after a free still composes and refuses through `args_for`.
+    let mark = timing.started();
     let generation = device.next_generation();
-    // The slot's module tag and its generation are the three adjacent words
-    // before the done word, so they leave in one store: the dispatcher finds
-    // this launch's record by the tag, and the generation publishes the
-    // arguments and the tag together. One read after them is the fence: a host
-    // read cannot pass the earlier posted stores to this tile, so when it
-    // returns the arguments, tag and generation are in L1. Only then is the
-    // write pointer written, so B cannot consume a slot whose arguments are
-    // still in flight.
-    device.write_words(
-        u64::from(ring_tag_hi_at(ring, slot)),
-        &[record.endpoint, record.offset as u32, generation],
-    )?;
-    timing.lap("tag+generation");
-    device.l1_fence()?;
-    timing.lap("generation fence");
+    let mut record_words = None;
+    if tensors_live(device, module, params) {
+        record_words = device.cached_slot_image(module.hash, params, grid, dispatcher);
+    }
+    let mut words = match record_words.take() {
+        Some(words) => words,
+        None => {
+            let [args, writer_args] =
+                args_for(device, module, params, grid, dispatcher)?.map(|(_, v)| v);
+            let mut words = Vec::with_capacity(2 * writer as usize / 4 + 3);
+            words.extend_from_slice(&args);
+            // The reader array's padding to the writer's offset, and the
+            // writer array's padding to the record's tag, are part of the one
+            // burst.
+            words.resize(writer as usize / 4, 0);
+            words.extend_from_slice(&writer_args);
+            words.resize(2 * writer as usize / 4, 0);
+            words.push(record.endpoint);
+            words.push(record.offset as u32);
+            // The generation is patched per launch; the image is cached with
+            // it zeroed.
+            words.push(0);
+            device.note_slot_image(module.hash, params, grid, dispatcher, words.clone());
+            words
+        }
+    };
+    *words
+        .last_mut()
+        .expect("a launch record ends in its generation word") = generation;
+    timing.add("dispatcher args", mark);
+    debug_assert_eq!(
+        (words.len() * 4) as u32,
+        ring_record_bytes(module.args_words),
+        "the record's tag and generation sit at the slot's record offset"
+    );
+    // The record and the write pointer are one strict-ordered sequence: the
+    // pointer cannot be applied before the record it publishes, so the launch
+    // needs no fence read, and both addresses are in one window so the second
+    // store costs no retarget.
     let written = device.ring_head() + 1;
-    device.write32_uncached(descriptor_at(DESC_RING_WPTR), written)?;
-    timing.lap("write pointer");
+    device.write_record_and_pointer(
+        u64::from(slot_at),
+        &words,
+        descriptor_at(DESC_RING_WPTR),
+        written,
+    )?;
+    timing.lap("stage record");
     device.advance_ring(1);
-    // The workers' argument blocks were written by the dispatcher, behind the
-    // staging cache's back, so what it claims to have staged is no longer
-    // guaranteed to be in L1. The dispatcher's own tile is the exception: its
-    // blocks are the ones written here.
-    device.forget_staged_except(dispatcher);
-    timing.lap("cache invalidation");
     timing.finish("cached submit");
     // The trail entry for this launch: the stall report names the kernel it
     // was waiting on from here (`device::stall_class`).

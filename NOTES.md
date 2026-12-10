@@ -8193,3 +8193,63 @@ record must be host-pinned and read by the card, one small store from the host,
 not L1 written per launch — the metalium go, on this dispatcher. That is a
 runtime/firmware change (the dispatcher reads the record instead of the host
 writing the slot), not a pass.
+
+## the launch record is one 32-byte burst; the cached host submit is 15 us (card)
+
+Each ring slot was a reader array, a writer array, then a zero gap up to
+`stride - 16`, where the tag sat, the generation at `stride - 8` and the done
+word at `stride - 4`: four separate host stores across a byte-aligned head, plus
+a fence read, a write-pointer store and a full staging-cache invalidation --
+37 us of host time on every cached launch.
+
+The slot is now one record: `[reader][writer][tag hi][tag lo][generation]` from
+the slot base, 32-byte aligned and padded to a 32-byte multiple, with the done
+word still the slot's last word. `device::ring_base` rounds `PROGRAM_AREA` up
+to 32 and `device::slot_bytes` sizes a slot as `(2 * array_bytes + 12)` rounded
+up to 32 plus one 32-byte block for the done word (stride 1856 = 0x740 at the
+224-word maximum). The host composes the record once per (module, params, grid,
+dispatcher) -- `Device::slot_image` -- because the dispatcher patches each
+worker's coordinate on the card; a cached record is used only while every
+tensor it names is live (`tensors_live`), and a free makes the next launch
+recompose and refuse through `args_for` as before. The generation is patched in
+per launch, and `write_record_and_pointer` writes the record and the ring's
+write pointer as one strict-ordered sequence in one window: no fence read, no
+second retarget and no `forget_staged_except` (the install now writes its arrays
+and tag with `write_words`, which drops the staged claim).
+
+**A cached launch cannot be published by the record's last word alone.**
+Generation-only consumption was tried first: the consumer took the slot at its
+read pointer as soon as the generation word was nonzero, with no write pointer.
+Sim, 12x10 cached repeat: `a_copy_index_page_stays_in_its_trip` hung, generation
+45 never acknowledged at slot 1 (`0x40e7c` static at 0x2b, status 0x57470001,
+ack 44, program 0x4ce00 len 1564, cb 11 garbage while cb 0..10 acked 3 and
+received 3); the install launch of the same module was green and the base
+commit's full sim suite was green, so the regression was the consume rule, not
+the record. A 32-byte burst is still several posted stores on the card's AXI,
+and the generation can land before the arrays it publishes. The write pointer
+(word 253) is restored as the filled signal -- the consumer takes slot
+`rptr % depth` only when `wptr != rptr` -- and it is written in the same strict
+sequence after the record. Sim e2e 141, lib 238.
+
+The install path zeroes every slot's generation before publishing `RING_BASE`
+(previous installations leave words at those offsets), and the ring's
+`record_words` remembers the width of the module that filled the slots, so a
+drain of the previous installation reads its generations at its own offsets.
+Ring reuse also requires an equal `descriptor_id`: the fields a cached launch
+does not restage (argument width, writer offset, interface, pristine address,
+role presence and program lengths, CB plan).
+
+**Datum, card** (`the_benchmark_row_runs_at_its_own_tiling`, 120 tiles, exact,
+no wedge): 0.182-0.184 ms, **16.43-16.56 TFLOP/s** (from 15.09). Cached submit
+**15.0 us** (reuse check 0.1, dispatcher args 0.3, stage record 14.5) against
+36.6 before; grid prepare 5.6 (root list 2.7, stage slots 1.25, slot plan 0.85,
+program record 0.32); device await 121 us. The printed `submit` (~55 us) still
+carries ~34 us of the timing `eprintln`s, so the host work in `begin` is ~21 us.
+
+**What the remaining 14.5 us is.** The record is 508 bytes, rounded to 512: 16
+posted 32-byte stores at ~0.9 us each (`avx2_store` into the WC window), plus
+the write pointer. That is the per-store floor measured for this BAR, not a
+bulk rate, so ~5 us is not reachable by writing the record harder: it needs the
+metalium-rs W9 shape recorded above -- the record in pinned host memory, one
+small go store, the card reads it -- or a firmware path that reads the record
+over the NoC.

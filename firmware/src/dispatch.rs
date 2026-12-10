@@ -299,12 +299,9 @@ pub const SCRATCH_AT: u32 = 24;
 /// wider one, `device::RING_MAX_ARGS_WORDS`): 224 words carries 12 tensor
 /// parameters, and the model's widest launch, `delta`, is 7 (134 words).
 pub const SCRATCH_CAPACITY: u32 = 224;
-/// The host's write pointer into the ring: how many slots it has filled since
-/// the installation. B consumes slot `RING_RPTR % depth` only when
-/// `RING_RPTR < RING_WPTR`, so a generation whose store is still in flight is
-/// waited for, never skipped (tt-metal's `launch_msg_wptr` and
-/// `launch_msg_rd_ptr`). The two counters sit after the refused read's four
-/// words, in the dump block's last free pair.
+/// The host's write pointer: the slots it has filled. The host advances it
+/// after the launch record, so a generation whose store is still in flight is
+/// waited for and never skipped.
 pub const RING_WPTR: u32 = 253;
 /// B's read pointer: the slots consumed. B owns this word; the host does not
 /// read it.
@@ -314,7 +311,7 @@ pub const RING_RPTR: u32 = 254;
 ///
 /// It shares the block with nothing: the descriptor ends at 23, the scratch at
 /// 247, the completion word at 248, the refused read's record at 249..252 and
-/// the ring's two pointers at 253 and 254, so this is the last free word.
+/// `RING_RPTR` at 254, so this is the last free word.
 pub const IMAGES_READY: u32 = 255;
 /// The word a worker's completion atomic leaves its old value in.
 pub const RET_AT: u32 = 15;
@@ -562,9 +559,17 @@ fn slot_at(mb: Mailbox, slot: u32) -> u32 {
         .wrapping_add(slot.wrapping_mul(get(mb, RING_STRIDE)))
 }
 
-/// The generation word of `slot`, the last word but one.
+/// The record's tag and generation sit after this module's two argument
+/// arrays, so the host writes the whole launch record as one burst.
+fn record_at(mb: Mailbox, slot: u32) -> u32 {
+    slot_at(mb, slot)
+        .wrapping_add(2u32.wrapping_mul(get(mb, RING_WRITER_OFFSET)))
+}
+
+/// The generation word of `slot`: the record's last word, which the host writes
+/// after the arrays and the tag.
 fn slot_generation_at(mb: Mailbox, slot: u32) -> u32 {
-    slot_at(mb, slot) + get(mb, RING_STRIDE) - 8
+    record_at(mb, slot).wrapping_add(8)
 }
 
 /// The done word of `slot`, the last word.
@@ -593,8 +598,8 @@ pub fn slot_tag(mb: Mailbox, slot: u32) {
     if slot == RING_NONE {
         return;
     }
-    let at = slot_at(mb, slot) + get(mb, RING_STRIDE) - 16;
-    // SAFETY: the slot's two free words, inside this tile's kernel config block.
+    let at = record_at(mb, slot);
+    // SAFETY: the record's two tag words, inside this tile's kernel config block.
     let hi = unsafe { l1_read32(u64::from(at)) };
     let lo = unsafe { l1_read32(u64::from(at) + 4) };
     put(mb, MODULE_ID, 1);

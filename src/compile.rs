@@ -329,7 +329,7 @@ pub fn render(m: &MachineKernel, program_end: u32) -> Result<Module, ttStatus> {
     // slots, and a download staged there would overwrite another module's
     // queued generation and its done word. The floor costs
     // nothing -- it only moves a region that was never allowed to be that low.
-    let ring_at = u64::from(crate::device::PROGRAM_AREA);
+    let ring_at = crate::device::ring_base();
     let ring_end = ring_at
         + u64::from(crate::device::ring_bytes(
             crate::device::RING_MAX_ARGS_WORDS,
