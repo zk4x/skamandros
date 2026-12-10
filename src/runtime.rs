@@ -2542,20 +2542,23 @@ fn dispatch_launch(
     timing.lap("reuse check");
     let slot_at = ring_slot_at(ring, slot);
     // One launch record: the reader and writer arrays, then the module tag and
-    // the generation. Its words do not change between launches of the same
+    // the generation. Its bytes do not change between launches of the same
     // module, parameters, grid and dispatcher (the dispatcher patches every
-    // worker's coordinate on the card), so the composed image is kept and only
-    // the generation word differs. A freed tensor's handle is never reused and
-    // a cached image is only used while every tensor it names is live, so a
-    // launch after a free still composes and refuses through `args_for`.
+    // worker's coordinate on the card), so the composed image is kept as the
+    // exact bytes the window write sends and only the generation word differs.
+    // A freed tensor's handle is never reused and a cached image is only used
+    // while every tensor it names is live, so a launch after a free still
+    // composes and refuses through `args_for`.
     let mark = timing.started();
     let generation = device.next_generation();
-    let mut record_words = None;
-    if tensors_live(device, module, params) {
-        record_words = device.cached_slot_image(module.hash, params, grid, dispatcher);
-    }
-    let mut words = match record_words.take() {
-        Some(words) => words,
+    let generation_at = (ring_record_bytes(module.args_words) - 4) as usize;
+    let cached = if tensors_live(device, module, params) {
+        device.cached_slot_image(module.hash, params, grid, dispatcher)
+    } else {
+        None
+    };
+    let mut bytes = match cached {
+        Some(bytes) => bytes,
         None => {
             let [args, writer_args] =
                 args_for(device, module, params, grid, dispatcher)?.map(|(_, v)| v);
@@ -2570,19 +2573,19 @@ fn dispatch_launch(
             words.push(record.endpoint);
             words.push(record.offset as u32);
             // The generation is patched per launch; the image is cached with
-            // it zeroed.
+            // it zeroed, so the clone kept here stays a template.
             words.push(0);
-            device.note_slot_image(module.hash, params, grid, dispatcher, words.clone());
-            words
+            let mut bytes: Vec<u8> = words.iter().flat_map(|w| w.to_le_bytes()).collect();
+            bytes.resize(bytes.len().next_multiple_of(32), 0);
+            device.note_slot_image(module.hash, params, grid, dispatcher, bytes.clone());
+            bytes
         }
     };
-    *words
-        .last_mut()
-        .expect("a launch record ends in its generation word") = generation;
+    bytes[generation_at..generation_at + 4].copy_from_slice(&generation.to_le_bytes());
     timing.add("dispatcher args", mark);
     debug_assert_eq!(
-        (words.len() * 4) as u32,
-        ring_record_bytes(module.args_words),
+        bytes.len() as u32,
+        ring_record_bytes(module.args_words).next_multiple_of(32),
         "the record's tag and generation sit at the slot's record offset"
     );
     // The record and the write pointer are one strict-ordered sequence: the
@@ -2590,13 +2593,14 @@ fn dispatch_launch(
     // needs no fence read, and both addresses are in one window so the second
     // store costs no retarget.
     let written = device.ring_head() + 1;
+    timing.lap("record prepare");
     device.write_record_and_pointer(
         u64::from(slot_at),
-        &words,
+        &bytes,
         descriptor_at(DESC_RING_WPTR),
         written,
     )?;
-    timing.lap("stage record");
+    timing.lap("record window");
     device.advance_ring(1);
     timing.finish("cached submit");
     // The trail entry for this launch: the stall report names the kernel it

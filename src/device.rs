@@ -1518,11 +1518,12 @@ pub struct Device {
     /// every launch.
     grid_plan: Option<([u32; 2], Vec<u32>, Vec<u32>)>,
     /// The last composed launch record: the module, parameters, grid and
-    /// dispatcher tile it was built for, and its words with a zero generation.
-    /// A record is the same words every launch -- the dispatcher patches each
-    /// worker's own coordinate, and the generation is patched in per launch --
-    /// so only the first launch of a (module, params, grid, tile) composes it.
-    slot_image: Option<(u64, Vec<u64>, [u32; 2], (u8, u8), Vec<u32>)>,
+    /// dispatcher tile it was built for, and the bytes the window write sends,
+    /// with a zero generation. A record is the same bytes every launch -- the
+    /// dispatcher patches each worker's own coordinate, and the generation is
+    /// patched in per launch -- so only the first launch of a (module, params,
+    /// grid, tile) composes it.
+    slot_image: Option<(u64, Vec<u64>, [u32; 2], (u8, u8), Vec<u8>)>,
     /// Has the host written DRAM since the last barrier? A launch only needs
     /// the DRAM barrier if it has: the barrier exists to make posted host
     /// writes visible to the device, and a launch after no host write has
@@ -3321,34 +3322,42 @@ impl Device {
     }
 
     /// The launch record already composed for exactly this module, parameter
-    /// list, grid and dispatcher tile, with its generation word zeroed.
+    /// list, grid and dispatcher tile, as the bytes the window write sends,
+    /// with its generation word zeroed.
+    ///
+    /// The bytes, not the words: converting 147 words to little-endian and
+    /// padding the buffer was the largest per-launch cost left (10.5 us in the
+    /// debug test build, against 3.6 us to push the block through the window).
+    /// The record is fixed for a (module, params, grid, dispatcher), so it is
+    /// converted once and only its generation word is patched.
     pub(crate) fn cached_slot_image(
         &self,
         module: u64,
         params: &[u64],
         grid: [u32; 2],
         tile: NocCoord,
-    ) -> Option<Vec<u32>> {
+    ) -> Option<Vec<u8>> {
         self.slot_image
             .as_ref()
             .filter(|(m, p, g, t, _)| {
                 *m == module && p.as_slice() == params && *g == grid && *t == (tile.x(), tile.y())
             })
-            .map(|(_, _, _, _, words)| words.clone())
+            .map(|(_, _, _, _, bytes)| bytes.clone())
     }
 
-    /// Remember a composed launch record. The generation is not part of it: a
-    /// launch patches that word in, so the image is reusable until the module,
-    /// its parameters, its grid or its dispatcher changes.
+    /// Remember a composed launch record, as the exact bytes of the window
+    /// write. The generation is not part of it: a launch patches that word in,
+    /// so the image is reusable until the module, its parameters, its grid or
+    /// its dispatcher changes.
     pub(crate) fn note_slot_image(
         &mut self,
         module: u64,
         params: &[u64],
         grid: [u32; 2],
         tile: NocCoord,
-        words: Vec<u32>,
+        bytes: Vec<u8>,
     ) {
-        self.slot_image = Some((module, params.to_vec(), grid, (tile.x(), tile.y()), words));
+        self.slot_image = Some((module, params.to_vec(), grid, (tile.x(), tile.y()), bytes));
     }
 
     /// Remember the grid-dependent plan for `grid`.
@@ -3517,20 +3526,18 @@ impl Device {
     pub fn write_record_and_pointer(
         &mut self,
         at: u64,
-        words: &[u32],
+        bytes: &[u8],
         pointer_at: u64,
         pointer: u32,
     ) -> Result<(), ttStatus> {
-        if words.is_empty() {
+        if bytes.is_empty() {
             return Ok(());
         }
         self.refuse_if_wedged()?;
         let tile = self.tile;
         self.staged.remove(&(tile.x(), tile.y(), at));
         self.staged.remove(&(tile.x(), tile.y(), pointer_at));
-        let mut bytes: Vec<u8> = words.iter().flat_map(|w| w.to_le_bytes()).collect();
-        bytes.resize(bytes.len().next_multiple_of(32), 0);
-        self.l1_write_ordered(at, &bytes, STRICT_AXI)?;
+        self.l1_write_ordered(at, bytes, STRICT_AXI)?;
         self.l1_write_ordered(pointer_at, &pointer.to_le_bytes(), STRICT_AXI)
     }
 

@@ -8225,11 +8225,14 @@ Sim, 12x10 cached repeat: `a_copy_index_page_stays_in_its_trip` hung, generation
 ack 44, program 0x4ce00 len 1564, cb 11 garbage while cb 0..10 acked 3 and
 received 3); the install launch of the same module was green and the base
 commit's full sim suite was green, so the regression was the consume rule, not
-the record. A 32-byte burst is still several posted stores on the card's AXI,
-and the generation can land before the arrays it publishes. The write pointer
-(word 253) is restored as the filled signal -- the consumer takes slot
-`rptr % depth` only when `wptr != rptr` -- and it is written in the same strict
-sequence after the record. Sim e2e 141, lib 238.
+the record. The write pointer (word 253) is restored as the filled signal --
+the consumer takes slot `rptr % depth` only when `wptr != rptr` -- and it is
+written in the same strict sequence after the record. Sim e2e 141, lib 238.
+The exact reason generation-only consumption hung is **not** established:
+strict ordering was already in effect then (the burst was `STRICT_AXI` when it
+failed), so "the generation landed before the arrays" is not supported by that
+experiment and is not the recorded cause. The write pointer is the fix; the
+cause is an open question for the firmware poll.
 
 The install path zeroes every slot's generation before publishing `RING_BASE`
 (previous installations leave words at those offsets), and the ring's
@@ -8246,10 +8249,46 @@ no wedge): 0.182-0.184 ms, **16.43-16.56 TFLOP/s** (from 15.09). Cached submit
 program record 0.32); device await 121 us. The printed `submit` (~55 us) still
 carries ~34 us of the timing `eprintln`s, so the host work in `begin` is ~21 us.
 
-**What the remaining 14.5 us is.** The record is 508 bytes, rounded to 512: 16
-posted 32-byte stores at ~0.9 us each (`avx2_store` into the WC window), plus
-the write pointer. That is the per-store floor measured for this BAR, not a
-bulk rate, so ~5 us is not reachable by writing the record harder: it needs the
-metalium-rs W9 shape recorded above -- the record in pinned host memory, one
-small go store, the card reads it -- or a firmware path that reads the record
-over the NoC.
+**The remaining 14.5 us was not the stores** -- see the next entry: the window
+write was 3.6 us (0.65 retarget + 2.95 store) and 10.5 us was the debug build
+converting 147 words to little-endian and padding the buffer on every launch.
+Caching those bytes takes the cached submit to 5.1 us.
+
+## the 15 us was the debug build's byte buffer, not the window; cached submit 5.1 us (card)
+
+The launch phase called `stage record` (15.0 us) timed `write_record_and_pointer`,
+and the window write inside it is 3.5 us. Splitting the phase put the rest
+outside the window: building the byte buffer.
+
+```
+record window  15.3 us   = build 10.5 + write 4.4
+  build                   words -> little-endian bytes + 32-byte pad, every launch
+  write 4.4               = TLB retarget 0.65 + store 2.95 + wrappers 0.8
+```
+
+The store is 608 bytes in 2.95 us, **206 MB/s**, i.e. at metalium-rs' best
+measured 32-byte non-temporal rate (152 MB/s), not at a per-store floor. The
+TLB retarget is 3 posted dword writes and 0.65 us; it is one reconfiguration
+per launch (the window is 2 MB, so every L1 address and the descriptor share
+one base; the only difference from the ring is the ordering and write bits).
+
+The fix is the one the design already implies: a record is fixed for a
+(module, params, grid, dispatcher), so `slot_image` keeps the exact bytes the
+window write sends, not the words. A launch clones those bytes, patches the
+4-byte generation at `ring_record_bytes - 4`, and writes them. The clone is a
+600-byte memcpy inside `dispatcher args` (0.35 us), so no per-launch conversion
+remains.
+
+**Datum, card** (same row, 120 tiles, exact, no wedge): cached submit **5.1
+us** (reuse check 0.11, dispatcher args 0.37, record prepare 0.10, record
+window 4.42), from 15.0 after the record fusion and 36.6 before it; grid
+prepare 5.6; device await 121 us; **0.172 ms, 17.54 TFLOP/s** (from 0.177 /
+17.02, and 0.200 / 15.09 before the record work).
+
+What is left in the record window is 0.65 retarget + 2.85 store + ~0.9 us of
+debug-build wrappers (`refuse_if_wedged`, `check_l1`, `host_l1_bytes`, two
+`staged.remove`s per write). A steady launch's root-list staging writes **0
+bytes** (the worker list and fan rects are unchanged), but its four
+`stage_words` calls still cost 2.7 us comparing 120 words in the debug build;
+that scan is the next removable host cost, not the PCIe transfer. The transfer
+is one contiguous block and one window write, at the BAR's measured bulk rate.
