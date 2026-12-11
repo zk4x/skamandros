@@ -429,22 +429,26 @@ fn ring_bytes_for(args_words: u32) -> u32 {
     crate::device::ring_bytes(args_words)
 }
 
-/// Slot `slot`'s reader array in the device-wide ring.
-fn ring_slot_at(ring: crate::device::Ring, slot: u32) -> u32 {
+/// The header of a ring slot: the module tag and the generation, before the
+/// argument arrays, so it names the module before the module's width is known.
+fn ring_header_at(ring: crate::device::Ring, slot: u32) -> u32 {
     ring.base + slot * ring.stride
 }
 
-/// Bytes of a module's two argument arrays in a slot, before the 32-byte
-/// rounding: the reader's array at the slot, the writer's above it.
-fn ring_arrays_bytes(words: u32) -> u32 {
-    2 * writer_offset(words)
+/// A ring slot's reader array, after its header.
+fn ring_slot_at(ring: crate::device::Ring, slot: u32) -> u32 {
+    ring_header_at(ring, slot) + crate::device::RING_HEADER_BYTES
 }
 
-/// A ring slot's module tag: the record's DRAM endpoint, at the ring's own
-/// offset ([`crate::device::RING_TAG_OFFSET_BYTES`]), so it names the module
-/// before the module's argument width is known.
+/// Bytes of one slot's launch record, before its 32-byte rounding: the header,
+/// then this module's two argument arrays.
+fn ring_record_bytes(words: u32) -> u32 {
+    crate::device::RING_HEADER_BYTES + 2 * writer_offset(words)
+}
+
+/// A ring slot's module tag: the record's DRAM endpoint, at the slot's header.
 fn ring_tag_hi_at(ring: crate::device::Ring, slot: u32) -> u32 {
-    ring_slot_at(ring, slot) + crate::device::RING_TAG_OFFSET_BYTES
+    ring_header_at(ring, slot)
 }
 
 /// A ring slot's module tag: the record's channel offset.
@@ -452,14 +456,14 @@ fn ring_tag_lo_at(ring: crate::device::Ring, slot: u32) -> u32 {
     ring_tag_hi_at(ring, slot) + 4
 }
 
-/// A ring slot's generation word, after the tag.
+/// A ring slot's generation word, in the header after the tag.
 fn ring_generation_at(ring: crate::device::Ring, slot: u32) -> u32 {
     ring_tag_hi_at(ring, slot) + 8
 }
 
 /// A ring slot's done word, the last word of the slot.
 fn ring_done_at(ring: crate::device::Ring, slot: u32) -> u32 {
-    ring_slot_at(ring, slot) + ring.stride - 4
+    ring_header_at(ring, slot) + ring.stride - 4
 }
 
 /// The writer's array, as a byte offset from a slot's reader array.
@@ -1611,11 +1615,13 @@ fn run_begin(
     let (worker_list, fan_rect_words) = match cached_plan {
         Some(plan) => plan,
         None => {
-            let workers: Vec<u32> = tiles
-                .iter()
-                .skip(1)
-                .map(|(_, tile)| endpoint_of(*tile))
-                .collect();
+            // The list's first word is its length, so the descriptor carries
+            // only its address and a grid change is one store, not three: the
+            // root reads the count from the list itself (tt-metal's kernel
+            // group is a count beside its cores for the same reason).
+            let mut workers: Vec<u32> = Vec::with_capacity(tiles.len());
+            workers.push((tiles.len() - 1) as u32);
+            workers.extend(tiles.iter().skip(1).map(|(_, tile)| endpoint_of(*tile)));
             // The same worker set as maximal rectangles, for the fan-out's multicasts:
             // one word per rectangle, `x_end | y_end << 6 | x_start << 12 | y_start << 18`
             // (tt-metal's `NOC_MULTICAST_COORD`). The workers are not a rectangle when
@@ -2009,15 +2015,10 @@ fn run_begin(
             (0, 0)
         };
         let mut desc = vec![0u32; DESC_FIELDS as usize];
-        desc[DESC_WORKERS as usize] =
-            list.map_or(0, |_| groups_at + list_slot as u32 * GROUPS_STRIDE);
-        // Zero when the host starts every tile itself: then no tile fans out,
-        // and a launch the host has not finished staging is never started.
-        desc[DESC_COUNT as usize] = if dispatchable {
-            list.map_or(0, |list| list.len() as u32)
-        } else {
-            0
-        };
+        // The root's worker list is at a fixed L1 address; the list carries
+        // its own length, so the descriptor never changes with the grid. A
+        // worker tile has no list.
+        desc[DESC_WORKERS as usize] = if index == 0 { groups_at } else { 0 };
         desc[DESC_ARGS_WORDS as usize] = args_words as u32;
         desc[DESC_WRITER_OFFSET as usize] = writer_offset(args_words as u32);
         desc[DESC_IFACE_WORDS as usize] = interface.len() as u32;
@@ -2034,7 +2035,9 @@ fn run_begin(
         desc[DESC_SETUP_ADDR as usize] = setup.0;
         desc[DESC_SETUP_WORDS as usize] = setup.1;
         desc[DESC_BLOCKS as usize] = 1 + u32::from(!module.blackhole().writer.is_empty());
-        desc[DESC_FAN_RECTS as usize] = if dispatchable && fan_rect_words[0] > 0 {
+        // A fixed address too; the list's first word is the rectangle count,
+        // and a one-tile grid's list holds zero so `fan_out` never reads it.
+        desc[DESC_FAN_RECTS as usize] = if dispatchable {
             groups_at + GROUPS_STRIDE
         } else {
             0
@@ -2272,24 +2275,11 @@ fn run_begin(
         // launch of the grid the dispatcher already holds the plan for skips
         // it. A new installation stages them and records the grid.
         if device.root_plan() != Some(grid) {
+            // The list carries its own count and the descriptor's two
+            // addresses are fixed, so a grid change is these two stores and
+            // no descriptor write.
             device.stage_words(u64::from(groups_at), &worker_list)?;
-            device.stage_words(
-                descriptor_at(DESC_WORKERS),
-                &[groups_at, worker_list.len() as u32],
-            )?;
-            // The worker set changes with the grid even when the ring does not,
-            // so the fan-out rectangles are restaged beside the list: a 1x1
-            // launch installs none, and the next grid's root would otherwise
-            // keep its empty list and fan out to nobody.
             device.stage_words(u64::from(groups_at + GROUPS_STRIDE), &fan_rect_words)?;
-            device.stage_words(
-                descriptor_at(DESC_FAN_RECTS),
-                &[if fan_rect_words[0] == 0 {
-                    0
-                } else {
-                    groups_at + GROUPS_STRIDE
-                }],
-            )?;
             device.note_root_plan(grid);
         }
         timing.add("root list", mark);
@@ -2503,6 +2493,7 @@ fn dispatch_launch(
         device.note_slot_acked(slot, previous);
     }
     timing.lap("reuse check");
+    let record_at = ring_header_at(ring, slot);
     let slot_at = ring_slot_at(ring, slot);
     // One launch record: the reader and writer arrays, then the module tag and
     // the generation. Its bytes do not change between launches of the same
@@ -2514,6 +2505,8 @@ fn dispatch_launch(
     // composes and refuses through `args_for`.
     let mark = timing.started();
     let generation = device.next_generation();
+    // The generation is the header's third word (after the two tag words).
+    let generation_at = (crate::device::RING_HEADER_BYTES - 8) as usize;
     let cached = if tensors_live(device, module, params) {
         device.cached_slot_image(module.hash, params, grid, dispatcher)
     } else {
@@ -2524,36 +2517,37 @@ fn dispatch_launch(
         None => {
             let [args, writer_args] =
                 args_for(device, module, params, grid, dispatcher)?.map(|(_, v)| v);
-            // The launch image is the slot's two argument arrays, with the
-            // reader's padding to the writer's offset; the tag and generation
-            // are written beside it at the ring's fixed slot offset.
-            let mut words = Vec::with_capacity(2 * writer as usize / 4);
+            // One launch record: the header (module tag and a zero generation,
+            // patched per launch), then the two argument arrays with the
+            // reader's padding to the writer's offset.
+            let mut words =
+                Vec::with_capacity((crate::device::RING_HEADER_BYTES + 2 * writer) as usize / 4);
+            words.extend_from_slice(&[record.endpoint, record.offset as u32, 0, 0]);
             words.extend_from_slice(&args);
-            words.resize(writer as usize / 4, 0);
+            words.resize(4 + writer as usize / 4, 0);
             words.extend_from_slice(&writer_args);
-            words.resize(2 * writer as usize / 4, 0);
+            words.resize(4 + 2 * writer as usize / 4, 0);
             let mut bytes: Vec<u8> = words.iter().flat_map(|w| w.to_le_bytes()).collect();
             bytes.resize(bytes.len().next_multiple_of(32), 0);
             device.note_slot_image(module.hash, params, grid, dispatcher, bytes.clone());
             bytes
         }
     };
+    bytes[generation_at..generation_at + 4].copy_from_slice(&generation.to_le_bytes());
     timing.add("dispatcher args", mark);
     debug_assert_eq!(
         bytes.len() as u32,
-        ring_arrays_bytes(module.args_words).next_multiple_of(32),
-        "the launch image is the slot's two argument arrays"
+        ring_record_bytes(module.args_words).next_multiple_of(32),
+        "the record is the slot header and its two argument arrays"
     );
-    // The arrays, the tag and the write pointer are one strict-ordered
-    // sequence: the pointer cannot be applied before the slot it publishes, so
-    // the launch needs no fence read, and every address is in one window.
+    // The record and the write pointer are one strict-ordered sequence: the
+    // pointer cannot be applied before the slot it publishes, and both
+    // addresses are in one window.
     let written = device.ring_head() + 1;
     timing.lap("record prepare");
-    device.write_slot_record(
-        u64::from(slot_at),
+    device.write_record_and_pointer(
+        u64::from(record_at),
         &bytes,
-        u64::from(tag_at),
-        &[record.endpoint, record.offset as u32, generation],
         descriptor_at(DESC_RING_WPTR),
         written,
     )?;

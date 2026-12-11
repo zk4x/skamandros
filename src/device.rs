@@ -3557,36 +3557,31 @@ impl Device {
         self.l1_write_uncached(at, &bytes)
     }
 
-    /// Write a slot's two argument arrays, its module tag and generation, then
-    /// the ring's write pointer, as one strict-ordered sequence.
+    /// Write one slot record (its tag and generation, then its two argument
+    /// arrays) and the ring's write pointer as one strict-ordered sequence.
     ///
-    /// The arrays are 32-byte aligned and padded to a 32-byte multiple, so the
-    /// host writes whole 32-byte stores. The tag and generation sit at the
-    /// ring's fixed slot offset ([`RING_TAG_OFFSET_BYTES`]), not after this
-    /// module's arrays, so the same ring carries modules of different argument
-    /// widths and the consumer can read the tag before it knows the width. All
-    /// three addresses are in the same window, and the write pointer is last:
-    /// the card applies the slot before the pointer publishes it.
-    pub fn write_slot_record(
+    /// The record is 32-byte aligned and padded to a 32-byte multiple, so the
+    /// host writes whole 32-byte stores. The tag comes first, at the slot's
+    /// own header, not after this module's arrays: the same ring therefore
+    /// carries modules of different argument widths, and the consumer reads
+    /// the tag before it knows the width. The write pointer follows in the
+    /// same window and ordering, so the card applies the record before the
+    /// pointer publishes it.
+    pub fn write_record_and_pointer(
         &mut self,
         at: u64,
-        arrays: &[u8],
-        tag_at: u64,
-        tag: &[u32; 3],
+        bytes: &[u8],
         pointer_at: u64,
         pointer: u32,
     ) -> Result<(), ttStatus> {
-        if arrays.is_empty() {
+        if bytes.is_empty() {
             return Ok(());
         }
         self.refuse_if_wedged()?;
         let tile = self.tile;
-        for address in [at, tag_at, pointer_at] {
-            self.staged.remove(&(tile.x(), tile.y(), address));
-        }
-        self.l1_write_ordered(at, arrays, STRICT_AXI)?;
-        let tag: Vec<u8> = tag.iter().flat_map(|w| w.to_le_bytes()).collect();
-        self.l1_write_ordered(tag_at, &tag, STRICT_AXI)?;
+        self.staged.remove(&(tile.x(), tile.y(), at));
+        self.staged.remove(&(tile.x(), tile.y(), pointer_at));
+        self.l1_write_ordered(at, bytes, STRICT_AXI)?;
         self.l1_write_ordered(pointer_at, &pointer.to_le_bytes(), STRICT_AXI)
     }
 
@@ -5906,17 +5901,16 @@ pub const GROUPS_BYTES: u32 = 0x2000;
 /// `tt_metal/impl/program/dispatch.cpp:2208-2221,2942-2948`).
 pub const RING_SLOT_BYTES: u32 = slot_bytes(RING_MAX_ARGS_WORDS);
 
-/// Byte offset of a slot's module tag and generation from the slot's reader
-/// array: immediately after the widest two arrays the ring can carry, never
-/// after the two arrays of the module that happens to fill the slot.
+/// Bytes of a ring slot's header before its two argument arrays: the module
+/// tag (two words) and the generation, plus a word of padding so the arrays
+/// start 16-byte aligned.
 ///
-/// The tag must be readable before the module is known (it names the module),
-/// so its offset cannot follow the module's argument width; a ring that placed
-/// it there could carry only same-width modules, and a width the consumer has
-/// not learned yet would make it read a padding word as the generation. This
-/// is `firmware/src/dispatch.rs`'s `SLOT_RECORD_AT`; the two files must change
+/// The header comes first because the tag names the module, so the consumer
+/// must read it before it knows the module's argument width; placing it after
+/// the arrays would make a ring carry only same-width modules. This is
+/// `firmware/src/dispatch.rs`'s `SLOT_HEADER_BYTES`; the two files must change
 /// together.
-pub const RING_TAG_OFFSET_BYTES: u32 = 2 * array_bytes(RING_MAX_ARGS_WORDS);
+pub const RING_HEADER_BYTES: u32 = 16;
 
 /// The device-wide ring's bytes: [`RING_DEPTH`] slots of [`RING_SLOT_BYTES`],
 /// rounded so the dense program staging after it starts on a 64-byte boundary

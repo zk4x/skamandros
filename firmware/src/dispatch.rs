@@ -556,23 +556,26 @@ pub fn is_worker(mb: Mailbox) -> bool {
     get(mb, DISPATCHER) != 0
 }
 
-/// The L1 address of `slot`'s reader argument array.
+/// The L1 address of `slot`'s reader argument array, after its header.
 fn slot_at(mb: Mailbox, slot: u32) -> u32 {
-    get(mb, RING_BASE)
-        .wrapping_add(slot.wrapping_mul(get(mb, RING_STRIDE)))
+    slot_header_at(mb, slot).wrapping_add(SLOT_HEADER_BYTES)
 }
 
-/// Words in one of a slot's two argument arrays at the ring's widest: the ring
-/// is placed for the widest module (`device::RING_MAX_ARGS_WORDS`), so a slot's
-/// tag and generation are at the same offset for every module. It must equal
-/// that constant; the two files change together (`device::RING_TAG_OFFSET_BYTES`).
-const SLOT_ARRAY_WORDS: u32 = 224;
+/// Bytes of a ring slot's header before its two argument arrays: the module tag
+/// and the generation, plus a word of padding so the arrays are 16-byte
+/// aligned. It must equal `device::RING_HEADER_BYTES`; the two files change
+/// together.
+const SLOT_HEADER_BYTES: u32 = 16;
 
-/// The slot's tag: after the widest pair of argument arrays, not after the two
-/// arrays of this slot's module. B reads it before it knows the module (the tag
-/// names it), so it cannot depend on the module's argument width.
+/// The header of a slot: the tag names the module, so it is read before the
+/// module's argument width is known and cannot follow the arrays.
+fn slot_header_at(mb: Mailbox, slot: u32) -> u32 {
+    get(mb, RING_BASE).wrapping_add(slot.wrapping_mul(get(mb, RING_STRIDE)))
+}
+
+/// The slot's record: the header, then the two argument arrays.
 fn record_at(mb: Mailbox, slot: u32) -> u32 {
-    slot_at(mb, slot).wrapping_add(8u32.wrapping_mul(SLOT_ARRAY_WORDS))
+    slot_header_at(mb, slot)
 }
 
 /// The generation word of `slot`: the record's last word, which the host writes
@@ -583,7 +586,7 @@ fn slot_generation_at(mb: Mailbox, slot: u32) -> u32 {
 
 /// The done word of `slot`, the last word.
 fn slot_done_at(mb: Mailbox, slot: u32) -> u32 {
-    slot_at(mb, slot) + get(mb, RING_STRIDE) - 4
+    slot_header_at(mb, slot) + get(mb, RING_STRIDE) - 4
 }
 
 /// The generation a slot's launch was given, zero when the slot has never been
@@ -1087,11 +1090,19 @@ pub fn patch_args_tile(mb: Mailbox) {
 /// worker patches its own in [`patch_args_tile`]. `slot` is the ring slot the
 /// blocks belong to; [`RING_NONE`] when the module has no ring.
 pub fn fan_out(mb: Mailbox, slot: u32) -> u32 {
-    let count = get(mb, COUNT);
+    // The list's first word is its length, so the descriptor carries only the
+    // list's address and a grid change never rewrites the descriptor. A
+    // one-tile grid's list is a zero count and fans out to nobody.
+    let list = u64::from(get(mb, WORKERS));
+    if list == 0 {
+        return 0;
+    }
+    // SAFETY: the list's count word, staged by the host (or by this core on a
+    // previous grid) inside this tile's kernel config block.
+    let count = unsafe { l1_read32(list) };
     if count == 0 {
         return 0;
     }
-    let list = u64::from(get(mb, WORKERS));
     let args_words = get(mb, ARGS_WORDS);
     if args_words > SCRATCH_CAPACITY {
         fail_in(mb, code::FANOUT_ARGS);
@@ -1105,9 +1116,9 @@ pub fn fan_out(mb: Mailbox, slot: u32) -> u32 {
     publish();
     let mut started = 0u32;
     for i in 0..count {
-        // SAFETY: word `i` of the worker list the host staged, whose length is
-        // `count`.
-        let worker = unsafe { l1_read32(list + 4 * u64::from(i)) };
+        // SAFETY: worker `i` of the list, after its count word; the host
+        // staged `count` workers.
+        let worker = unsafe { l1_read32(list + 4 * (u64::from(i) + 1)) };
         if worker != get(mb, SELF) {
             started += 1;
         }
