@@ -9033,3 +9033,18 @@ use `HostDma` — the pinned host mapping is *not* the engine and stays
 Datum: +4 / −447 (`device.rs` −179, `kmd.rs` −268). `cargo build
 --all-targets` 0 warnings; sim `--tests` 238/20/4/1 green (`error_reasons` 16
 unchanged).
+
+**Card after the diagnostics and engine cuts** (one process, one `ttInit`,
+`tests/module_change`, 200 module switches, bar 30 us): passed.
+
+```
+ttLaunch (install+start+wait): min 16.032, median 20.879, mean 21.137, max 29.899 us
+enqueue (install+start):       median  8.653 us
+wait (device):                 median 12.587 us
+```
+
+The split moved against the submit: enqueue 5.984 → 8.653 median while the
+device wait fell 14.756 → 12.587, total 20.358 → 20.879. Same AICLK (1350 MHz),
+same test. Nothing on the submit path was made longer deliberately and no
+submit-side code changed in these units; the difference is not explained and
+needs its own probe before it is called a regression.
