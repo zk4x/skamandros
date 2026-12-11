@@ -9070,3 +9070,52 @@ Datum: +410 / −638 in the eight files plus 42 for `fail.rs` = **−186 net**
 excluded). `cargo build --all-targets` 0 warnings; sim `--tests`
 238/20/4/1 green; `error_reasons` 16 unchanged (abi.rs `fail_reason`, the
 pre-existing red).
+
+### The card's full e2e suite wedges on its first record read (open)
+
+One process, one `ttInit`/`ttFree`, `scripts/card_run.sh --timeout 1800 -- cargo
+test --tests -- --test-threads=1`, HEAD `76d0c51b0` (the print-refactor commit;
+the run is that commit's card datum, and its subject is not changed by it — the
+firmware and the record/ring path are untouched by a host macro).
+
+**Result.** Every unit-test binary green (238/6, 0, 1, 4, 20). The e2e binary's
+first failure is `a_pack_written_rmw_ring_returns_each_page` (`tests/e2e.rs:3201`):
+
+```
+TT_ERROR_PROGRAM_REFUSED: tile (1, 2) wrote PANICKED while the launch waited
+for generation 1080264331, with panic code 16
+```
+
+16 = `firmware/src/dispatch.rs::code::READ` (0x10): a `dram_read` in
+`load_module` was refused by `noc::check_copy` (source/destination not congruent
+mod 16, or an address at/over `MMIO_START`, or a zero/oversized request). The
+four reads are header (`lo` → `program_base`, 240 B), body (`lo+256` →
+`program_base`), interface and coordinate map; every one is congruent by
+construction (`lo` is 64-aligned, `BODY_START`/`ring_bytes` are 64-aligned, and
+`program_cache::place` carries `l1 % 64` into the record offset). So the refusal
+means a word the firmware trusted was not the host's: the slot tag,
+`PROGRAM_BASE`, or the record itself.
+
+**The first element was lost.** The marker outlives the process, but every later
+launch that observed the same stale `PANICKED` status rewrote it. The final
+marker named `program 0x292b77e703dcdd70`
+(`two_live_values_pack_from_their_own_dst_rows`), a test that ran long after the
+wedge, so the marker no longer names the module that panicked. `note_stall` must
+not replace an element that already exists: the first panic is the evidence.
+
+**The datum that would name the read is not printed.** `dram_read` writes
+`READ_AT`, `READ_TO`, `READ_LEN`, `READ_DONE` into the mailbox before
+`fail_in(READ)` precisely so the host can say which request was refused. The
+host's panic dump that printed them was deleted in `e2d13bfcf` along with the
+tile walk. Restoring just those four words (five mailbox reads at the refusal,
+not a walk of the board) is what the next card run needs.
+
+**Artifact check.** `SKAM_IR=1` on the failing test and on its working sibling
+`a_pack_written_rmw_ring_folded_keeps_each_column`: both compile and run green on
+the simulator and the virtual kernels/machine MIR/encoded programs are the
+expected shapes (4-page runtime-indexed RMW cb with `mathlock`/`packlock` around
+each read-modify-write). This is not a compiler-artifact defect.
+
+**State.** Owner reset the board; `skam card-clear` removed the marker. No card
+access since. Next run should carry the four read words and a first-element-wins
+marker, one launch, before any retry of the suite.
