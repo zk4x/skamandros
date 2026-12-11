@@ -216,12 +216,11 @@ impl State {
         );
         let path = self.session_path();
         if let Err(error) = atomic_write(&path, &body) {
-            let status = ttStatus::TT_ERROR_DEVICE;
-            eprintln!(
-                "libskamandros: {status}: cannot record the card session at {}: {error}",
+            fail!(
+                ttStatus::TT_ERROR_DEVICE,
+                "cannot record the card session at {}: {error}",
                 path.display()
-            );
-            return Err(status);
+            )
         }
         register_exit_hook(&path);
         Ok(Session {
@@ -236,22 +235,21 @@ impl State {
     /// the temp file, never a half marker that reads as evidence it is not.
     pub fn write_wedge(&self, element: &WedgeStatus) -> Result<PathBuf, ttStatus> {
         if let Err(error) = std::fs::create_dir_all(&self.dir) {
-            let status = ttStatus::TT_ERROR_DEVICE;
-            eprintln!(
-                "libskamandros: {status}: cannot create the card state directory {}: {error}",
+            fail!(
+                ttStatus::TT_ERROR_DEVICE,
+                "cannot create the card state directory {}: {error}",
                 self.dir.display()
-            );
-            return Err(status);
+            )
         }
         let path = self.wedged_path();
         if let Err(error) = atomic_write(&path, &element.body()) {
             // The error already names the wedge; a marker that will not write is
             // reported beside it and the stall is still returned.
-            eprintln!(
-                "libskamandros: TT_ERROR_DEVICE: the wedge marker {} could not be written: {error}",
+            refuse!(
+                ttStatus::TT_ERROR_DEVICE,
+                "TT_ERROR_DEVICE: the wedge marker {} could not be written: {error}",
                 path.display()
             );
-            return Err(ttStatus::TT_ERROR_DEVICE);
         }
         Ok(path)
     }

@@ -10,6 +10,9 @@
 //! caller's confirmation.
 #![allow(non_snake_case)] // the C ABI's names are the caller's, not Rust's.
 
+#[macro_use]
+mod fail;
+
 pub mod abi;
 pub mod card_state;
 

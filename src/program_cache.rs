@@ -134,25 +134,19 @@ impl ProgramCache {
         for (i, (offset, program)) in offsets.iter_mut().zip(programs).enumerate() {
             let at = u64::from(BODY_START) + u64::from(l1_offsets[i]);
             *offset = u32::try_from(at).map_err(|_| {
-                let status = ttStatus::TT_ERROR_PROGRAM_AREA_SIZE;
-                eprintln!("libskamandros: {status}: module program layout passes 4 GiB");
-                status
+                failv!(ttStatus::TT_ERROR_PROGRAM_AREA_SIZE, "module program layout passes 4 GiB")
             })?;
             body_bytes = body_bytes.max(u64::from(l1_offsets[i]) + 4 * program.len() as u64);
         }
         let body_bytes = u32::try_from(body_bytes).map_err(|_| {
-            let status = ttStatus::TT_ERROR_PROGRAM_AREA_SIZE;
-            eprintln!("libskamandros: {status}: module program area passes 4 GiB");
-            status
+            failv!(ttStatus::TT_ERROR_PROGRAM_AREA_SIZE, "module program area passes 4 GiB")
         })?;
         let mut cursor = u64::from(BODY_START) + u64::from(body_bytes);
         let place =
             |cursor: u64, l1: u32| -> u64 { cursor.next_multiple_of(64) + u64::from(l1 % 64) };
         let iface_offset = u32::try_from(place(cursor, crate::runtime::iface_pristine(module)))
             .map_err(|_| {
-                let status = ttStatus::TT_ERROR_PROGRAM_AREA_SIZE;
-                eprintln!("libskamandros: {status}: the CB interface offset passes 4 GiB");
-                status
+                failv!(ttStatus::TT_ERROR_PROGRAM_AREA_SIZE, "the CB interface offset passes 4 GiB")
             })?;
         let iface_bytes = 4 * module.iface_words.len() as u64;
         // The device map follows the interface, at this module's coordinate
@@ -160,18 +154,12 @@ impl ProgramCache {
         // from the launch's grid and this table.
         cursor = iface_offset as u64 + iface_bytes;
         let map_offset = u32::try_from(place(cursor, module.coords)).map_err(|_| {
-            let status = ttStatus::TT_ERROR_PROGRAM_AREA_SIZE;
-            eprintln!("libskamandros: {status}: the coordinate map offset passes 4 GiB");
-            status
+            failv!(ttStatus::TT_ERROR_PROGRAM_AREA_SIZE, "the coordinate map offset passes 4 GiB")
         })?;
         let map_bytes = (crate::mir::COORDS_WORDS as u64) * 4;
         let record_bytes = u64::from(map_offset) + map_bytes;
         if record_bytes > RECORD_STRIDE {
-            let status = ttStatus::TT_ERROR_PROGRAM_AREA_SIZE;
-            eprintln!(
-                "libskamandros: {status}: module's programs and interface need {record_bytes} bytes, more than the {RECORD_STRIDE}-byte record"
-            );
-            return Err(status);
+            fail!(ttStatus::TT_ERROR_PROGRAM_AREA_SIZE, "module's programs and interface need {record_bytes} bytes, more than the {RECORD_STRIDE}-byte record")
         }
         let id = self.next_id;
         self.next_id = self.next_id.wrapping_add(1).max(1);

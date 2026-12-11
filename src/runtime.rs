@@ -260,16 +260,13 @@ fn quasar_launch(
     grid: [u32; 2],
 ) -> Result<(), ttStatus> {
     let Some(program) = module.quasar() else {
-        eprintln!(
-            "libskamandros: this module was compiled for Blackhole, so a Quasar launch has no program to run; compile it with a Quasar device open"
+        refuse!(
+            ttStatus::TT_ERROR_UNSUPPORTED,
+            "this module was compiled for Blackhole, so a Quasar launch has no program to run; compile it with a Quasar device open"
         );
-        return Err(ttStatus::TT_ERROR_UNSUPPORTED);
     };
     if program.reader.is_empty() && program.writer.is_empty() {
-        eprintln!(
-            "libskamandros: this Quasar program has no reader and no writer, so a launch has no movers to run"
-        );
-        return Err(ttStatus::TT_ERROR_EMPTY_MODULE);
+        refuse!(ttStatus::TT_ERROR_EMPTY_MODULE, "this Quasar program has no reader and no writer, so a launch has no movers to run");
     }
     // The logical grid the module asks for, as physical tiles, row-major. Each
     // tile runs the whole program against its own argument block: no dispatch
@@ -319,12 +316,12 @@ fn quasar_launch(
             let ack = harts.last().map(|(h, _)| *h) == Some(*hart);
             let image = quasar_finish(words.clone(), ack);
             if 4 * image.len() as u32 > QUASAR_IMAGE_STRIDE {
-                eprintln!(
-                    "libskamandros: a mover's image is {} words; a Quasar image slot holds {} words",
+                refuse!(
+                    ttStatus::TT_ERROR_PROGRAM_AREA_SIZE,
+                    "a mover's image is {} words; a Quasar image slot holds {} words",
                     image.len(),
                     QUASAR_IMAGE_STRIDE / 4
                 );
-                return Err(ttStatus::TT_ERROR_PROGRAM_AREA_SIZE);
             }
             device.stage_words(u64::from(*at), &image)?;
         }
@@ -344,12 +341,12 @@ fn quasar_launch(
             let at = QUASAR_COMPUTE_BASE + QUASAR_TRISC_IMAGE_STRIDE * u32::from(trisc);
             let image = quasar_compute_image(words, module.program_area);
             if 4 * image.len() as u32 > QUASAR_TRISC_IMAGE_STRIDE {
-                eprintln!(
-                    "libskamandros: TRISC{trisc}'s image is {} words; a Quasar TRISC image slot holds {} words",
+                refuse!(
+                    ttStatus::TT_ERROR_PROGRAM_AREA_SIZE,
+                    "TRISC{trisc}'s image is {} words; a Quasar TRISC image slot holds {} words",
                     image.len(),
                     QUASAR_TRISC_IMAGE_STRIDE / 4
                 );
-                return Err(ttStatus::TT_ERROR_PROGRAM_AREA_SIZE);
             }
             device.stage_words(u64::from(at), &image)?;
             triscs.push((core, at));
@@ -534,11 +531,7 @@ pub(crate) fn program_slots_at(
             .checked_add(offset)
             .ok_or(ttStatus::TT_ERROR_PROGRAM_AREA_SIZE)?;
         if *slot > end {
-            let status = ttStatus::TT_ERROR_PROGRAM_AREA_SIZE;
-            eprintln!(
-                "libskamandros: {status}: a program slot at {slot:#x} passes the data arena at {end:#x}"
-            );
-            return Err(status);
+            fail!(ttStatus::TT_ERROR_PROGRAM_AREA_SIZE, "a program slot at {slot:#x} passes the data arena at {end:#x}")
         }
     }
     Ok(slots)
@@ -640,22 +633,19 @@ pub fn host_dram_bytes() -> Result<u64, ttStatus> {
 /// and no string error.
 pub fn launch(module: &Module, params: &[u64]) -> Result<(), ttStatus> {
     if module.params.len() != params.len() {
-        eprintln!(
-            "libskamandros: the launch passed {} parameters; the module declares {}",
+        refuse!(
+            ttStatus::TT_ERROR_ARGUMENT,
+            "the launch passed {} parameters; the module declares {}",
             params.len(),
             module.params.len()
         );
-        return Err(ttStatus::TT_ERROR_ARGUMENT);
     }
     let grid = resolve_grid(module, params)?;
     if module.blackhole().reader.is_empty()
         && module.blackhole().writer.is_empty()
         && module.blackhole().cores.iter().all(Vec::is_empty)
     {
-        eprintln!(
-            "libskamandros: the module has no reader, no writer and no compute program, so there is nothing to launch"
-        );
-        return Err(ttStatus::TT_ERROR_UNSUPPORTED);
+        refuse!(ttStatus::TT_ERROR_UNSUPPORTED, "the module has no reader, no writer and no compute program, so there is nothing to launch");
     }
     with_device(|device| {
         let started = launch_timing_enabled().then(std::time::Instant::now);
@@ -1097,11 +1087,11 @@ fn grid_eval(
         GridTerm::Param(index) => {
             let index = *index as usize;
             if module.params.get(index) != Some(&crate::compile::ParamKind::Scalar) {
-                eprintln!(
-                    "libskamandros: a grid term names parameter {index}, which is {:?}; only a scalar parameter can be a grid extent",
+                refuse!(
+                    ttStatus::TT_ERROR_GRID,
+                    "a grid term names parameter {index}, which is {:?}; only a scalar parameter can be a grid extent",
                     module.params.get(index)
                 );
-                return Err(ttStatus::TT_ERROR_GRID);
             }
             let word = *params.get(index).ok_or(ttStatus::TT_ERROR_ARGUMENT)?;
             // A scalar is an `i32`: its low word, read as one.
@@ -1131,10 +1121,7 @@ fn grid_eval(
                     .checked_shr(u32::try_from(b).map_err(|_| ttStatus::TT_ERROR_GRID)?)
                     .ok_or(ttStatus::TT_ERROR_GRID)?,
                 _ => {
-                    eprintln!(
-                        "libskamandros: grid expression uses {op:?}, which has no grid evaluation"
-                    );
-                    return Err(ttStatus::TT_ERROR_GRID);
+                    refuse!(ttStatus::TT_ERROR_GRID, "grid expression uses {op:?}, which has no grid evaluation");
                 }
             }
         }
@@ -1233,10 +1220,10 @@ fn args_for(
             // allocation; a tensor argument that is not one is refused, never
             // given a layout it does not have.
             let Some(layout) = device.interleaved_at(word) else {
-                eprintln!(
-                    "libskamandros: parameter {index} is tensor address {word:#x}, which is not a live interleaved DRAM allocation (freed handles name nothing)"
+                refuse!(
+                    ttStatus::TT_ERROR_ARGUMENT,
+                    "parameter {index} is tensor address {word:#x}, which is not a live interleaved DRAM allocation (freed handles name nothing)"
                 );
-                return Err(ttStatus::TT_ERROR_ARGUMENT);
             };
             // One base, the same in every channel, and the page size. The
             // bank, its endpoint and the in-bank offset are the mover's to
@@ -1310,11 +1297,11 @@ fn run_begin(
                     }
                     polls += 1;
                     if polls == BARRIER_POLLS {
-                        eprintln!(
-                            "libskamandros: the DRAM barrier word at offset {DRAM_BARRIER:#x} of channel {channel} still reads {:#010x}, not {flag:#010x}: the host's writes are not reaching that channel",
+                        refuse!(
+                            ttStatus::TT_ERROR_DEVICE,
+                            "the DRAM barrier word at offset {DRAM_BARRIER:#x} of channel {channel} still reads {:#010x}, not {flag:#010x}: the host's writes are not reaching that channel",
                             u32::from_le_bytes(back)
                         );
-                        return Err(ttStatus::TT_ERROR_DEVICE);
                     }
                 }
             }
@@ -1380,11 +1367,11 @@ fn run_begin(
         );
     }
     if args_words as u32 > crate::device::RING_MAX_ARGS_WORDS {
-        eprintln!(
-            "libskamandros: the launch declares {args_words} argument words, more than the {} a ring slot carries",
+        refuse!(
+            ttStatus::TT_ERROR_TOO_MANY_PARAMETERS,
+            "the launch declares {args_words} argument words, more than the {} a ring slot carries",
             crate::device::RING_MAX_ARGS_WORDS,
         );
-        return Err(ttStatus::TT_ERROR_TOO_MANY_PARAMETERS);
     }
     // The root is the grid's first tile. The worker set is not built here:
     // the launch message carries the grid, and the dispatcher derives every
@@ -1565,15 +1552,14 @@ fn run_begin(
     ])?;
     let staging_end = program_base + crate::device::STAGE_MIN.max(packed);
     if staging_end > module.program_end {
-        let status = ttStatus::TT_ERROR_PROGRAM_AREA_SIZE;
-        eprintln!(
-            "libskamandros: {status}: ring {} bytes at {:#x} plus {} bytes of dense staging ends at {staging_end:#x}, past the data arena at {:#x}",
+        fail!(
+            ttStatus::TT_ERROR_PROGRAM_AREA_SIZE,
+            "ring {} bytes at {:#x} plus {} bytes of dense staging ends at {staging_end:#x}, past the data arena at {:#x}",
             crate::device::ring_bytes(ring.args_words),
             ring.base,
             crate::device::STAGE_MIN.max(packed),
             module.program_end,
-        );
-        return Err(status);
+        )
     }
     // A new installation starts its ring at slot 0; a reuse keeps the ring and
     // its descriptors, and only a tile this grid reaches for the first time is
@@ -2155,12 +2141,12 @@ fn stage_at(
     // use every byte between its address and the launch arguments.
     let room = u64::from(program_end - text);
     if words.is_empty() || 4 * words.len() as u64 > room {
-        eprintln!(
-            "libskamandros: role {thread}'s program is {} words ({} bytes), but {room:#x} bytes separate {text:#x} from the launch arguments",
+        refuse!(
+            ttStatus::TT_ERROR_ROLE_PROGRAM_SIZE,
+            "role {thread}'s program is {} words ({} bytes), but {room:#x} bytes separate {text:#x} from the launch arguments",
             words.len(),
             4 * words.len()
         );
-        return Err(ttStatus::TT_ERROR_ROLE_PROGRAM_SIZE);
     }
     let mb = mailbox::launch::Mailbox::of(thread as u32);
     // The words are the module's DRAM record's; only the launch message is

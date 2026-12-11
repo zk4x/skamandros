@@ -9048,3 +9048,25 @@ device wait fell 14.756 → 12.587, total 20.358 → 20.879. Same AICLK (1350 MH
 same test. Nothing on the submit path was made longer deliberately and no
 submit-side code changed in these units; the difference is not explained and
 needs its own probe before it is called a regression.
+
+### The refusal is one line
+
+Every refusal was spelled as `let status = <code>; eprintln!("libskamandros:
+{status}: ..."); return Err(status);` — four to eight lines, and the same
+three-line ceremony 150 times. The ceremony is now `src/fail.rs`, four
+macros (`fail!`, `failv!` for the expression form, `refuse!` for the sites
+that already print their own sentence), and each site is one call. The
+message text is unchanged, including the sites whose line names the status
+inside the sentence (`refuse!`), so stderr is byte-identical.
+
+149 sites converted (device 90, runtime 14, host_dma 14, kmd 17,
+program_cache 5, mover 5, card_state 3, quasar_mover 1): 67 `fail!`, 51
+`failv!`, 32 `refuse!`. The `error_reasons` scanner sees a macro call as no
+`Err(` construction, which is true: the macro is the only constructor, so a
+bare `return Err` is still flagged and a `fail!` site cannot be silent.
+
+Datum: +410 / −638 in the eight files plus 42 for `fail.rs` = **−186 net**
+(driver non-test 11,166 → 10,993; total 16,004 → 15,831 with debug.rs
+excluded). `cargo build --all-targets` 0 warnings; sim `--tests`
+238/20/4/1 green; `error_reasons` 16 unchanged (abi.rs `fail_reason`, the
+pre-existing red).
