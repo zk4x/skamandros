@@ -8578,3 +8578,46 @@ same module, changed args:                      min  34.619, median  65.472 us
 The bar is 30 us, and tt-metal's own 12x10 mcast kernel is 25 us end to end, so
 the bar is not a device limit: it is the launch path. The test is red and stays
 in the suite; the measurement is the first half of this task.
+
+### The module-change launch is 29.7 us, under the 30 us gate (card)
+
+Two things made a module switch reinstall, and both were host state that does
+not belong to a launch:
+
+1. **The slot record's tag and generation followed the instaling module's two
+   argument arrays.** B reads the tag to learn the module, so it read the tag
+   at the *current* module's width before it knew the new one; only a same-width
+   module could be recognised. The tag and generation are now a 16-byte header
+   *before* the arrays (`device::RING_HEADER_BYTES` = `firmware::
+   SLOT_HEADER_BYTES` = 16), so one ring carries every argument width and the
+   launch record is one contiguous window store (`write_record_and_pointer`)
+   instead of three. The dispatcher's `load_module` already repointed the
+   descriptor (args width, writer offset, interface, setup) from the DRAM record
+   it reads on a slot-tag change; the only per-module descriptor word missing
+   was `BLOCKS`, now set there too.
+2. **The single-entry composed-image cache.** The model alternates kernels, so
+   the one image was always a different module's and every launch paid
+   `args_for` + compose + clone (17.9 us on the simulator's dispatcher-args
+   phase). It is now keyed by (module, params, grid, dispatcher), 256 entries,
+   FIFO eviction.
+
+Also: the root's worker list carries its own length as word 0, and the
+descriptor's `WORKERS`/`FAN_RECTS` are fixed addresses (the rectangles list
+already carried its count). A grid change is two list stores, no descriptor
+write. `fan_out` reads the count from the list.
+
+Card, release library, `tests/module_change.rs` (200 launches, no
+`SKAM_LAUNCH_TIMING`, one run):
+
+```
+module change, ttLaunch: min 21.593, median 29.700, max 38.755 us   PASS (<30)
+module change, queue submit (install+start): median 15.639 us
+module change, queue wait (device):          median 14.771 us
+```
+
+The wall is the submit plus the device half; the submit fell from ~125 us to
+15.6 us. (The queue loop's wait is inflated by the test's two reused output
+buffers -- the launch's written-buffer conflict stall -- so the wall is the
+number to read.) Sim e2e 141/0 and lib 238/0 before the card run; the earlier
+instrumented card run is not the datum (each timing `eprintln!` costs several
+microseconds on the launch path).
