@@ -1103,12 +1103,10 @@ pub(crate) fn hash_words(words: &[u32]) -> u64 {
 pub(crate) struct ImageCopy {
     /// Where the host wrote the bytes; its B does the copying.
     pub source: Option<NocCoord>,
-    /// Every other tile of the grid, which must not have them host-written.
+    /// Every other tile of the grid, which must not have them host-written and
+    /// which receives them as a multicast per maximal rectangle
+    /// ([`worker_rectangles`], computed when the plan is staged).
     pub workers: Vec<NocCoord>,
-    /// The workers as maximal rectangles, `[x_start, y_start, x_end, y_end]`,
-    /// so one image travels as one multicast per rectangle (a one-tile
-    /// rectangle is a unicast, as tt-metal sends a single-core kernel group).
-    pub rects: Vec<[u8; 4]>,
 }
 
 // The image plan's words and magics are the wire layout (`crate::wire`),
@@ -1301,6 +1299,15 @@ pub struct StagedModule {
     pub module: u64,
 }
 
+/// A ring slot's host-side generations: the one the host last wrote and the one
+/// the consumer last acknowledged. Both live in one record because a slot's
+/// state is the relation between them, not two independent facts.
+#[derive(Clone, Copy, Default)]
+struct SlotState {
+    filled: u32,
+    acked: u32,
+}
+
 /// One launched generation, kept in process-wide order so a stall can name the
 /// kernel it was waiting on instead of only the tile
 /// ([`note_launch`], [`launch_trail`]).
@@ -1483,14 +1490,12 @@ pub struct Device {
     /// The next ring slot a launch of the installed module fills
     /// (`runtime::dispatch_launch`): `slot = ring_head % depth`.
     ring_head: u32,
-    /// The generation last written into each ring slot, and the last one the
-    /// host saw acknowledged (0 = none). A slot whose two words agree was
-    /// filled and waited for, so it is reusable without a device read; a slot
-    /// still in flight is waited for by its known generation. This replaces
-    /// the two reads (generation and done) that every wrapped launch used to
-    /// pay, which cost more than the launch's whole payload.
-    ring_filled: Vec<u32>,
-    ring_acked: Vec<u32>,
+    /// Each ring slot's last filled and last acknowledged generation. One
+    /// record per slot, because the two words only mean anything together: a
+    /// slot whose words agree was filled and waited for, so it is reusable
+    /// without a device read, and a slot still in flight is waited for by its
+    /// known generation.
+    ring_slots: Vec<SlotState>,
     /// Programs already placed at their L1 address: `(tile, address, words,
     /// hash)`. The program cache is per tile, and a launch only names the
     /// address; an identical program on the same tile is not rewritten.
@@ -1534,13 +1539,6 @@ pub struct Device {
     /// writes visible to the device, and a launch after no host write has
     /// nothing to flush.
     dram_dirty: bool,
-    /// The module whose programs, arguments, CB interface template and
-    /// dispatcher descriptor are staged on every tile of its grid
-    /// (`Module::hash` with the resolved grid). A launch of that same module
-    /// again can be fanned out on the card from one tile instead of staged from
-    /// the host. Cleared whenever the tiles are reset or their executors
-    /// restart.
-    installed: Option<u64>,
     /// The host-DMA staging region `(first byte, bytes)` on the transfer tile:
     /// the installed module's own
     /// ([`crate::module::Module::staging_at`]), recorded by every install.
@@ -1630,11 +1628,6 @@ impl Drop for Device {
 }
 
 impl Device {
-    /// The architecture this device was opened as.
-    pub(crate) fn architecture(&self) -> Architecture {
-        self.arch
-    }
-
     /// Open whichever target is present.
     ///
     /// `$TT_METAL_SIMULATOR` names a simulator shared object and takes
@@ -1673,8 +1666,7 @@ impl Device {
             images: None,
             launch_seq: 0,
             ring_head: 0,
-            ring_filled: Vec::new(),
-            ring_acked: Vec::new(),
+            ring_slots: Vec::new(),
             placed: Vec::new(),
             staged: std::collections::HashMap::new(),
             barrier_flag: L1_BARRIER_SET,
@@ -1683,7 +1675,6 @@ impl Device {
             configured: HashSet::new(),
             slot_images: Vec::new(),
             dram_dirty: false,
-            installed: None,
             module_plan: None,
             iface_at: 0,
             site_at: 0,
@@ -2613,12 +2604,6 @@ impl Device {
     /// `ChannelAllocator` picks a bank — `free_size` per bank and the largest
     /// first (`allocator.cpp:57-100`, `bank_manager.cpp:417-446`). No range is
     /// ever freed here, so "most free" is "least used".
-    /// Reserve `bytes` of DRAM in `page`-sized pages, striped across the
-    /// channels, and return the tagged handle a launch names it by.
-    pub fn alloc(&mut self, bytes: usize, page: usize) -> Result<u64, ttStatus> {
-        self.alloc_interleaved(bytes, page)
-    }
-
     pub fn alloc_dram(&mut self, bytes: usize) -> Result<u64, ttStatus> {
         if bytes == 0 {
             let status = ttStatus::TT_ERROR_ALLOC_ZERO;
@@ -3108,7 +3093,7 @@ impl Device {
         // range: the cache may only claim what is actually in L1. A staging
         // range and a later partial write of the same words overlap, so every
         // entry the write touches goes, not just one at the same address.
-        self.forget_overlapping(address, bytes.len() as u64);
+        self.forget_staged(address, bytes.len() as u64);
         self.l1_write_uncached(address, bytes)
     }
 
@@ -3120,10 +3105,6 @@ impl Device {
     /// table and set the ready flag, so the next launch must send its own zeros
     /// over them rather than trust what it staged last time.
     pub fn forget_staged(&mut self, at: u64, len: u64) {
-        self.forget_overlapping(at, len);
-    }
-
-    fn forget_overlapping(&mut self, at: u64, len: u64) {
         let tile = self.tile;
         self.staged.retain(|&(x, y, address), words| {
             let end = address + 4 * words.len() as u64;
@@ -3193,7 +3174,7 @@ impl Device {
         }
         self.staged.remove(&key);
         // A partial write leaves the rest of an overlapping range unknown.
-        self.forget_overlapping(at, 4 * words.len() as u64);
+        self.forget_staged(at, 4 * words.len() as u64);
         for (start, end) in runs {
             let bytes: Vec<u8> = words[start..end]
                 .iter()
@@ -3203,12 +3184,6 @@ impl Device {
         }
         self.staged.insert(key, words.to_vec());
         Ok(())
-    }
-
-    /// Record that `fingerprint`'s module is staged on every tile of its grid,
-    /// so its next launch can be fanned out on the card.
-    pub fn note_installed(&mut self, fingerprint: u64) {
-        self.installed = Some(fingerprint);
     }
 
     /// Record where the module now staged on this device's tiles leaves room
@@ -3780,7 +3755,6 @@ impl Device {
         // semaphores are no longer known to hold the setup program's values.
         self.staged.clear();
         self.configured.clear();
-        self.installed = None;
         self.module_plan = None;
         // The core that consumed the ring is held in reset: the ring is gone,
         // and no slot it left pending will ever be acknowledged.
@@ -4027,7 +4001,6 @@ impl Device {
                 .retain(|&(x, y, _), _| (x, y) != (tile.x(), tile.y()));
             // The tile booted again, so nothing of a module is staged on it,
             // including the descriptor the launch messages were written beside.
-            self.installed = None;
             self.module_plan = None;
             self.configured.retain(|t| *t != tile);
             self.exec_started.insert(self.tile);
@@ -4086,7 +4059,6 @@ impl Device {
         }
         self.images = Some(ImageCopy {
             source: Some(source),
-            rects: worker_rectangles(&workers),
             workers,
         });
     }
@@ -4101,15 +4073,16 @@ impl Device {
             status
         })?;
         let images = executor_images();
-        let mut words: Vec<u32> = Vec::with_capacity(3 + 2 * images.len() + copy.rects.len());
+        let rects = worker_rectangles(&copy.workers);
+        let mut words: Vec<u32> = Vec::with_capacity(3 + 2 * images.len() + rects.len());
         words.push(IMAGE_PLAN_MAGIC);
-        words.push(copy.rects.len() as u32);
+        words.push(rects.len() as u32);
         words.push(images.len() as u32);
         for (at, len) in images {
             words.push(at);
             words.push(len);
         }
-        for [x0, y0, x1, y1] in &copy.rects {
+        for [x0, y0, x1, y1] in &rects {
             // tt-metal's `NOC_MULTICAST_COORD`: far corner in the low half, near
             // corner in the high half (`noc/noc_parameters.h:348-350`).
             words.push(
@@ -4180,7 +4153,10 @@ impl Device {
     /// B (after the movers) cannot replay a stale copy.
     #[cfg(feature = "firmware")]
     fn clear_image_plan(&mut self) -> Result<(), ttStatus> {
-        let rects = self.images.as_ref().map_or(0, |copy| copy.rects.len());
+        let rects = self
+            .images
+            .as_ref()
+            .map_or(0, |copy| worker_rectangles(&copy.workers).len());
         self.write32(u64::from(image_plan_at(0)), 0)?;
         self.forget_staged(u64::from(image_plan_at(0)), 4 * (3 + 10 + rects as u64));
         Ok(())
@@ -4197,7 +4173,6 @@ impl Device {
         self.placed.retain(|&(t, _, _, _)| t != tile);
         let (x, y) = (tile.x(), tile.y());
         self.staged.retain(|&(sx, sy, _), _| (sx, sy) != (x, y));
-        self.installed = None;
         self.module_plan = None;
     }
 
@@ -4346,40 +4321,33 @@ impl Device {
     /// Forget the ring's position: the next installation starts at slot 0.
     pub fn reset_ring(&mut self) {
         self.ring_head = 0;
-        self.ring_filled.clear();
-        self.ring_acked.clear();
+        self.ring_slots.clear();
     }
 
     /// Record that `slot` now holds `generation`, written by this host.
     pub fn note_slot_filled(&mut self, slot: u32, generation: u32) {
-        let slot = slot as usize;
-        if self.ring_filled.len() <= slot {
-            self.ring_filled.resize(slot + 1, 0);
-            self.ring_acked.resize(slot + 1, 0);
-        }
-        self.ring_filled[slot] = generation;
+        self.ring_slot_mut(slot).filled = generation;
     }
 
     /// The generation a filled ring slot still has in flight, if any: the host
     /// filled it and has not yet seen the consumer's acknowledgement. `None`
     /// is a free slot, so the reuse check needs no device access.
     pub fn unacked_slot(&self, slot: u32) -> Option<u32> {
-        let slot = slot as usize;
-        let filled = *self.ring_filled.get(slot)?;
-        if filled != 0 && self.ring_acked.get(slot).copied() != Some(filled) {
-            Some(filled)
-        } else {
-            None
-        }
+        let state = self.ring_slots.get(slot as usize)?;
+        (state.filled != 0 && state.acked != state.filled).then_some(state.filled)
     }
 
     /// Record that the consumer acknowledged `generation` in `slot`.
     pub fn note_slot_acked(&mut self, slot: u32, generation: u32) {
+        self.ring_slot_mut(slot).acked = generation;
+    }
+
+    fn ring_slot_mut(&mut self, slot: u32) -> &mut SlotState {
         let slot = slot as usize;
-        if self.ring_acked.len() <= slot {
-            self.ring_acked.resize(slot + 1, 0);
+        if self.ring_slots.len() <= slot {
+            self.ring_slots.resize(slot + 1, SlotState::default());
         }
-        self.ring_acked[slot] = generation;
+        &mut self.ring_slots[slot]
     }
 
     /// Write one launch message and start it: the text address, its length, the
@@ -4451,7 +4419,7 @@ impl Device {
             value,
             generation,
             tile: (self.tile.x(), self.tile.y()),
-            program: self.installed,
+            program: self.module_plan.map(|plan| plan.module),
             detail,
             samples: samples[start..].to_vec(),
         };
@@ -5287,7 +5255,6 @@ impl Device {
         self.staged.clear();
         self.backend_released.clear();
         self.configured.clear();
-        self.installed = None;
         self.module_plan = None;
         first
     }

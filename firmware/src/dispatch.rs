@@ -488,11 +488,6 @@ fn slot_header_at(mb: Mailbox, slot: u32) -> u32 {
     get(mb, RING_BASE).wrapping_add(slot.wrapping_mul(get(mb, RING_STRIDE)))
 }
 
-/// The slot's record: the header, then the two argument arrays.
-fn record_at(mb: Mailbox, slot: u32) -> u32 {
-    slot_header_at(mb, slot)
-}
-
 /// Bytes of one slot's launch record: the header, the two argument arrays,
 /// then the generation word as the last word (`runtime::ring_record_bytes`; the
 /// two files must change together). The width is the ring's, so the generation
@@ -527,7 +522,7 @@ pub fn slot_tag(mb: Mailbox, slot: u32) {
     if slot == RING_NONE {
         return;
     }
-    let at = record_at(mb, slot);
+    let at = slot_header_at(mb, slot);
     // SAFETY: the record's two tag words, inside this tile's kernel config block.
     let hi = unsafe { l1_read32(u64::from(at)) };
     let lo = unsafe { l1_read32(u64::from(at) + 4) };
@@ -1129,7 +1124,7 @@ pub fn fan_out(mb: Mailbox, slot: u32) -> u32 {
     if slot == RING_NONE || is_worker(mb) || !ring_active(mb) {
         return 0;
     }
-    let record = record_at(mb, slot);
+    let record = slot_header_at(mb, slot);
     // SAFETY: the launch record's grid words, inside this tile's kernel
     // config block and published by the slot's generation.
     let (grid_x, grid_y) = unsafe {

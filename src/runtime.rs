@@ -489,54 +489,46 @@ fn endpoint_of(tile: NocCoord) -> u32 {
     u32::from(tile.x()) | (u32::from(tile.y()) << 8)
 }
 
-/// This launch's program slots, packed from the bottom of the program cache.
+/// The six programs' offsets from the staging base, in the order (reader,
+/// writer, setup, T0, T1, T2), each at the next 16-byte boundary.
 ///
 /// The address goes through the role's launch message, so a slot need not be
 /// fixed or of a fixed size: each program gets the room it actually needs, and
-/// the five together may use the whole cache below the arguments. tt-metal has
+/// the six together may use the whole cache below the arguments. tt-metal has
 /// no per-role slot either — a kernel binary is bounded by the L1 program
-/// region (`MEM_MAX_KERNEL_SIZE` is 1497 KiB on Blackhole,
-/// `dev_mem_map.h:79-80`) and shares L1 with the CBs at run time — so a fixed
-/// 32 KiB slot would be a limit of this driver, not of the hardware.
-struct Slots;
-
-impl Slots {
-    /// The six programs' offsets from the staging base, in the order (reader,
-    /// writer, setup, T0, T1, T2), each at the next 16-byte boundary.
-    fn offsets(module: &Module, cores: &[Vec<u32>; 3]) -> Result<[u32; 6], ttStatus> {
-        let sizes = [
-            module.blackhole().reader.len(),
-            module.blackhole().writer.len(),
-            module.blackhole().setup.len(),
-            cores[0].len(),
-            cores[1].len(),
-            cores[2].len(),
-        ];
-        let mut at = [0u32; 6];
-        let mut next = 0u32;
-        for (slot, words) in at.iter_mut().zip(sizes) {
-            *slot = next;
-            let bytes = u32::try_from(words)
-                .ok()
-                .and_then(|n| n.checked_mul(4))
-                .ok_or(ttStatus::TT_ERROR_PROGRAM_AREA_SIZE)?;
-            next = next
-                .checked_add(bytes)
-                .map(|end| end.div_ceil(16) * 16)
-                .ok_or(ttStatus::TT_ERROR_PROGRAM_AREA_SIZE)?;
-        }
-        Ok(at)
-    }
-}
-
-/// The six programs' offsets from the staging base, for the DRAM record
-/// (`crate::program_cache`): the dispatcher adds the staging base the descriptor
-/// names, so the record does not depend on where this launch stages them.
+/// region (`MEM_MAX_KERNEL_SIZE` is 1497 KiB on Blackhole, `dev_mem_map.h:79-80`)
+/// and shares L1 with the CBs at run time — so a fixed 32 KiB slot would be a
+/// limit of this driver, not of the hardware.
+///
+/// The DRAM record stores these same offsets (`crate::program_cache`): the
+/// dispatcher adds the staging base the descriptor names, so the record does
+/// not depend on where a launch stages the programs.
 pub(crate) fn program_l1_offsets(
     module: &Module,
     cores: &[Vec<u32>; 3],
 ) -> Result<[u32; 6], ttStatus> {
-    Slots::offsets(module, cores)
+    let sizes = [
+        module.blackhole().reader.len(),
+        module.blackhole().writer.len(),
+        module.blackhole().setup.len(),
+        cores[0].len(),
+        cores[1].len(),
+        cores[2].len(),
+    ];
+    let mut at = [0u32; 6];
+    let mut next = 0u32;
+    for (slot, words) in at.iter_mut().zip(sizes) {
+        *slot = next;
+        let bytes = u32::try_from(words)
+            .ok()
+            .and_then(|n| n.checked_mul(4))
+            .ok_or(ttStatus::TT_ERROR_PROGRAM_AREA_SIZE)?;
+        next = next
+            .checked_add(bytes)
+            .map(|end| end.div_ceil(16) * 16)
+            .ok_or(ttStatus::TT_ERROR_PROGRAM_AREA_SIZE)?;
+    }
+    Ok(at)
 }
 
 /// The six programs' L1 slots at `base`, refusing a launch whose programs would
@@ -546,7 +538,7 @@ pub(crate) fn program_slots_at(
     cores: &[Vec<u32>; 3],
     base: u32,
 ) -> Result<[u32; 6], ttStatus> {
-    let offsets = Slots::offsets(module, cores)?;
+    let offsets = program_l1_offsets(module, cores)?;
     let end = module.program_end;
     let mut slots = [0u32; 6];
     for (slot, offset) in slots.iter_mut().zip(offsets) {
@@ -620,7 +612,7 @@ pub fn release() -> Result<(), ttStatus> {
 /// Reserve `bytes` of DRAM in `page`-sized pages, striped across the channels,
 /// and return its handle.
 pub fn alloc(bytes: usize, page: usize) -> Result<u64, ttStatus> {
-    with_device(|d| d.alloc(bytes, page))
+    with_device(|d| d.alloc_interleaved(bytes, page))
 }
 
 /// Return the striped tensor `handle` names to the device's free lists.
@@ -1859,7 +1851,7 @@ fn run_begin(
             if words.is_empty() {
                 continue;
             }
-            stage_role(
+            stage_at(
                 device,
                 thread,
                 slots[ROLE_SLOT[thread] as usize],
@@ -1975,7 +1967,6 @@ fn run_begin(
     // A launch of this module can now be fanned out on the card: every tile has
     // its descriptor, its arguments and its interface template; the programs
     // come from the module's DRAM record on the first generation.
-    device.note_installed(fingerprint);
     device.note_ring(ring);
     device.note_staging(
         module.staging_at,
@@ -2166,17 +2157,6 @@ const ROLE_ENABLE: [u32; 3] = [
 
 /// Place `words` in `thread`'s launch program slot and name it in that role's
 /// launch message, with no generation: RISCV B writes the one that starts it.
-fn stage_role(
-    device: &mut Device,
-    thread: usize,
-    at: u32,
-    words: &[u32],
-    args_at: u32,
-    program_end: u32,
-) -> Result<(), ttStatus> {
-    stage_at(device, thread, at, words, args_at, program_end)
-}
-
 /// [`stage_role`], at an explicit program-block address.
 fn stage_at(
     device: &mut Device,
@@ -2234,7 +2214,7 @@ pub(crate) fn architecture() -> Result<crate::device::Architecture, ttStatus> {
     let device = lock()?;
     device
         .as_ref()
-        .map(|device| device.architecture())
+        .map(|device| device.arch())
         .ok_or(ttStatus::TT_ERROR_NO_DEVICE)
 }
 

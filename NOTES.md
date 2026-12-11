@@ -8905,3 +8905,29 @@ Datum: `cargo build --lib` 0 warnings, `--all-targets` 0; sim `--tests`
 238/20/4/1 green (`error_reasons` 16 unchanged, red). No behaviour change: every
 constant keeps its value, and the firmware images are built from the same
 numbers.
+
+### Duplicate device state: one slot record, one module record, no aliases
+
+Three places recorded the same fact twice and had to be kept in step by hand:
+
+- `Device::ring_filled` and `ring_acked` were two `Vec<u32>` indexed by slot,
+  resized independently (`note_slot_acked` grew one without the other, so the
+  pair could desync) and only meaningful as a relation. They are one
+  `Vec<SlotState>`; `unacked_slot` is the relation and the two notes write to
+  one record.
+- `Device::installed` held the module hash that `StagedModule.module` already
+  holds, set and cleared beside it at every site. Deleted; the wedge report
+  reads `module_plan.map(|p| p.module)` and `note_installed` is gone.
+- `ImageCopy::rects` was `worker_rectangles(&workers)` stored beside the worker
+  list. Deleted; the plan staging and the cleanup derive it from `workers`.
+
+Aliases deleted (one definition each): `Device::alloc` (→ `alloc_interleaved`;
+the two stacked doc comments it carried actually belonged to `alloc_dram` and
+`alloc_interleaved`, so each function now has its own), `Device::architecture`
+(→ `arch`), `forget_overlapping` (the body is `forget_staged`),
+`runtime::stage_role` (→ `stage_at`), and the never-used `Slots` unit struct
+whose only method was `program_l1_offsets`, plus `dispatch::record_at` (→
+`slot_header_at`).
+
+Datum: `cargo build --lib` 0 warnings; sim `--tests` 238/20/4/1 green
+(`error_reasons` 16 unchanged).
