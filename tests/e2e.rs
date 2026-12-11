@@ -15441,9 +15441,11 @@ fn the_dram_program_cache_switches_modules_round_robin() {
     }
 }
 
-/// The full installation stages programs; a launch of the same module after it
-/// writes only the argument blocks, the generation and the barrier. The
-/// counters are the host's own L1 and DRAM writes, read through the ABI.
+/// A module's programs are uploaded once, by `ttCompile`, to its DRAM record;
+/// every launch then writes only the slot record, the generation and the
+/// barrier, and the first launch differs from a cached one only by the root
+/// list. The counters are the host's own L1 and DRAM writes, read through the
+/// ABI.
 #[test]
 fn the_program_cache_cuts_host_bytes_to_arguments_and_generation() {
     let _device = device();
@@ -15498,6 +15500,27 @@ fn the_program_cache_cuts_host_bytes_to_arguments_and_generation() {
         value
     }
     let params = [input, output];
+    // The executor images are a device-wide, one-time staging, not a per-launch
+    // cost: on the card a previous test in this process has already staged
+    // them, in a fresh process it has not, and the simulator's per-test reopen
+    // forgets them. One installation here, then `ttModuleUnload`, leaves the
+    // images staged and the ring and module gone, so the counters below measure
+    // this module's installation, not process init.
+    assert_eq!(
+        unsafe { launch(module, params.as_ptr(), params.len(), &mut err) },
+        TT_OK,
+        "warm-up install: {}",
+        take_error(&free, err)
+    );
+    assert_eq!(
+        unsafe { unload(module, &mut err) },
+        TT_OK,
+        "warm-up unload: {}",
+        take_error(&free, err)
+    );
+    let mut module: *mut c_void = std::ptr::null_mut();
+    let code = unsafe { compile(source.as_ptr().cast(), source.len(), &mut module, &mut err) };
+    assert_eq!(code, TT_OK, "recompile: {}", take_error(&free, err));
     // `device` opened this test on a device with no installed ring, so this
     // first launch is the full installation and the second is the ring reuse.
     // A ring is no longer tied to a grid: the descriptors name a tile's own
@@ -15554,9 +15577,12 @@ fn the_program_cache_cuts_host_bytes_to_arguments_and_generation() {
         cached <= bound as u64,
         "a cached launch wrote {cached} bytes, more than the {bound} a 32-byte-rounded record, a write pointer, the root list/count and the fan-out rectangles need"
     );
+    // The programs are in the module's DRAM record, written by `ttCompile`, so
+    // neither launch writes a program word to L1: the full installation differs
+    // from the cached launch only by the reused ring's root list (8 bytes).
     assert!(
-        full > 4 * cached,
-        "the full installation wrote {full} bytes and a cached launch {cached}: the programs were not the difference"
+        full >= cached && full - cached <= 8,
+        "the full installation wrote {full} bytes and a cached launch {cached}: a module's programs come from its DRAM record, so only the root list (8 bytes) may differ"
     );
 
     let mut back = vec![0u8; bytes];
