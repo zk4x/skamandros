@@ -9202,3 +9202,39 @@ with the base written into the other context
 (`cunpack_common.h:163-180`, `llk_unpack_AB_matmul.h:389-427`). Reproducing it
 needs the unpacker's context counter, which the sim does not model; it is a card
 experiment, and it must be validated on a non-uniform program, never the row.
+
+### Following it further: the store works once the write targets the *inactive* context
+
+tt-metal's store is only half the sequence. `switch_config_context` selects a
+context and `_llk_unpack_configure_addresses_` writes whichever base register
+that context names (`..._Base_address` or `..._Base_cntx1_address`); the
+`UNPACR` reads `Base_cntx1` only when `Set OvrdThreadId` is set *and* the
+thread's `UNPACK_MISC_CFG_CfgContextOffset` is 1 (ttsim `tensix.cpp:2798-2803`,
+`2893-2897`).
+
+Datum: with the store, `ThreadWord { addr: 41, value: 0x0101 }` (SETC16
+`UNPACK_MISC_CFG_CfgContextOffset_0`, `cunpack_common.h:170-181`) and the base
+written to `THCON_SEC0_REG3_Base_cntx1_address`, ttsim stops reading the stale
+active-context word and refuses by name:
+`tensix_unpacr: is_uncompressed=0` — it is now reading context 1's REG2 word,
+which this encoder never programs. So the store mechanism is right; the config
+bank is not.
+
+What the full form still needs, all of it in the encoder, not a pass:
+
+- `UnpackConfig` must program both contexts, as tt-metal's
+  `_llk_unpack_hw_configure_` does (`cunpack_common.h:899-919`):
+  `REG5_Tile_x_dim = face_dim | face_dim << 16`,
+  `REG5_Dest = cntx0 | cntx1 << 16`, and the separate
+  `REG7_Offset_cntx1_address`, `REG2_Disable_zero_compress_cntx1`,
+  `REG2_Unpack_if_sel_cntx1` (tt-isa has every twin field).
+- `ThreadWord` is refused by the role encoders (`encode_int`): wiring it there
+  is what lets the pass emit the `SETC16` context switch.
+- The pass must alternate the context **per page**, not per base write: one
+  `CfgContextOffset` word selects both unpackers, so A's and B's base writes of
+  one page share a context. Only then can the per-page `WaitUnpacker` become
+  one drain per context reuse (the safe stand-in for tt-metal's
+  `wait_for_next_context(2)`).
+
+Tree reverted to `f8406304e` + this note; no pass or encoder change is left in
+place.
