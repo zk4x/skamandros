@@ -4,3 +4,6 @@ AGENTS.md
 
 # Local session notes (never committed)
 NOTES.md
+
+# Generated fixture parameters (`cargo run --bin gen_qwen_fixtures`)
+programs/*.fx

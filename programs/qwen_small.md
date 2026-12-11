@@ -2,10 +2,10 @@
 
 `tests/qwen_small_e2e.rs` compiles and launches every `programs/qwen_*.ir`
 through the C ABI and checks the returned tensors against the host `f64`
-reference carried in the sibling `qwen_*.fx`. The fixtures are emitted by
-`examples/qwen3.8-27b-tenstorrent/src/bin/gen_qwen_fixtures.rs` from the exact
-builders the model calls, at small shapes, with real-checkpoint value ranges
-(`qwen_stats.txt`). No model file is read by the test.
+reference carried in the sibling `qwen_*.fx`. The `.fx` files are generated,
+not committed: `cargo run --bin gen_qwen_fixtures` in this crate writes them
+from the tracked `.ir` text, at small shapes, with real-checkpoint value
+ranges (`qwen_stats.txt`). No model file and no model tree is read.
 
 The suite is a correctness+launch gate, not a perf gate. Expected card time is
 **well under 60 s** (53 fixtures, one small launch each, device opened once);

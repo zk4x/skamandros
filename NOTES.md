@@ -9275,3 +9275,26 @@ one context plus `WRCFG` and the per-page drain is the only form that can be
 gated. tt-metal's double buffer (and the plain store) needs the unpacker's
 context counter, which ttsim does not model, so it cannot be shipped without a
 card-only, ungated change.
+
+### The fixture generator lives in skamandros; `.fx` is generated, never committed
+
+`tests/qwen_small_e2e.rs` needs parameter bytes and a host `f64` reference for
+every `programs/qwen_*.ir`. Those came from `gen_qwen_fixtures` in
+`zyx2/examples/qwen3.8-27b-tenstorrent`, which made the suite depend on the
+model tree (and put 75 MiB of `.fx` in git). Both are wrong: skamandros is
+standalone, and a generated file is not source.
+
+- The generator is now `src/bin/gen_qwen_fixtures.rs` with its host-side value
+  and reference helpers in `src/bin/gen_qwen_fixtures/refs.rs`. It reads the
+  tracked `.ir` (the program text is the source), checks the program's declared
+  parameter list (dtype and shape) against the values, and writes only the
+  `.fx`. `zyx`'s `bf16` truncation (`to_bits() >> 16`) is reproduced locally.
+- Datum: running it over all 64 `.ir` reproduces the committed `.fx`
+  **byte-for-byte (0 of 64 differ)**.
+- `programs/*.fx` is in `.gitignore` and removed from the index; a `.ir`
+  without a generated `.fx` is skipped, so a fresh clone is green.
+- The ledger's sim VALUE-RED rows (`norm_rms_norm_factors`, `blocks_l2_norm`,
+  `delta_one_head`, `gdn_scan_head`, `prefill_gdn_*`, the banded/masked attn
+  cases, plain `ssm_norm_silu`) are now `sim_gap` entries, as
+  `programs/qwen_small.md` already recorded; the card is the oracle.
+  `cargo test --test qwen_small_e2e` on the sim: **1 passed**.

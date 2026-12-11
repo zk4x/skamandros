@@ -17,6 +17,6 @@ Post-norm activations: bulk RMS ~1, sparse tails to +-30 (step block-0 peak
 9.4). Fixtures add signed zeros, f32 subnormals (1.4e-45, 1e-39) and a
 bf16-max lane in cast_to_bf16.
 
-Generator: examples/qwen3.8-27b-tenstorrent/src/bin/gen_qwen_fixtures.rs
+Generator: src/bin/gen_qwen_fixtures.rs (cargo run --bin gen_qwen_fixtures)
 Fixtures: qwen_<builder>.ir (program text) + qwen_<builder>.fx (parameters,
 dtypes/counts, host f64 reference and tolerance).
