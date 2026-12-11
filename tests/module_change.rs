@@ -1,0 +1,244 @@
+// Copyright (C) 2026 zk4x
+// SPDX-License-Identifier: Apache-2.0
+
+//! The production launch: a **different module** and **changed arguments** every
+//! time.
+//!
+//! `launch_hot` re-launches one installed module and `install_cost` times one
+//! install; neither is the model's path. The model alternates kernels, so every
+//! launch names a module the ring has not staged and a new argument set, and
+//! that switch is what a step pays ~1 400 times. This test measures exactly
+//! that: `N` distinct programs, cycled, with the two tensor arguments alternating
+//! between two input and two output allocations.
+//!
+//! The bar is the whole launch wall: `ttLaunch` is the shipped synchronous
+//! path, and its wall is the module switch + staging + the kernel's own
+//! execution + the completion. The bar is 30 us, and tt-metal reports 25 us
+//! for the *12x10 mcast kernel itself*, so a launch that changes module and
+//! arguments must fit in that same order, not pay a millisecond install. The
+//! programs here are one-page copies so that a miss is the library, not the
+//! kernel.
+//!
+//! One process, one device. `LANDING_MODULES` (default 4) sets how many distinct
+//! programs are cycled; `SKAM_PERF_LAUNCHES` (default 20) sets the batch. The
+//! first launch of each module is untimed (the install); the timed loop then
+//! changes module and arguments on every launch.
+//!
+//! `LD_LIBRARY_PATH=<skamandros>/target/release TT_HARDWARE=1 \
+//!   cargo test --test module_change -- --nocapture`
+
+use std::ffi::{CStr, c_char, c_int, c_void};
+use std::time::Instant;
+
+use libloading::{Library, Symbol};
+
+type Init = unsafe extern "C" fn(*mut *mut c_char) -> c_int;
+type Compile =
+    unsafe extern "C" fn(*const c_char, usize, *mut *mut c_void, *mut *mut c_char) -> c_int;
+type ModuleUnload = unsafe extern "C" fn(*mut c_void, *mut *mut c_char) -> c_int;
+type Free = unsafe extern "C" fn(*mut c_void);
+type MemAlloc = unsafe extern "C" fn(usize, usize, *mut u64, *mut *mut c_char) -> c_int;
+type MemcpyH2D = unsafe extern "C" fn(u64, *const u8, usize, *mut *mut c_char) -> c_int;
+type Launch = unsafe extern "C" fn(*mut c_void, *const u64, usize, *mut *mut c_char) -> c_int;
+
+const TT_OK: c_int = 0;
+
+/// The bar: the whole-launch median of a launch that changes module and
+/// arguments. tt-metal's 12x10 mcast kernel is 25 us end to end.
+const MODULE_CHANGE_US: f64 = 30.0;
+
+/// Four distinct programs over the same one-page buffers. They differ in the
+/// unit they move, so each is a different staged program, not the same text
+/// compiled twice: a full tile, a row, a column, and a half-tile row run.
+const PROGRAMS: [&str; 4] = [
+    "\
+grid 1,1
+%in = param f32 1024
+%out = param_mut f32 1024
+%b = buffer f32 32,32
+copy 32,32 %b [0] = %in [0]
+copy 32,32 %out [0] = %b [0]
+",
+    "\
+grid 2,1
+%in = param f32 1024
+%out = param_mut f32 1024
+%b = buffer f32 32,32
+copy 1,32 %b [0] = %in [0]
+copy 1,32 %out [0] = %b [0]
+",
+    "\
+grid 1,2
+%in = param f32 1024
+%out = param_mut f32 1024
+%b = buffer f32 32,32
+copy 8,32 %b [0] = %in [0]
+copy 8,32 %out [0] = %b [0]
+",
+    "\
+grid 2,2
+%in = param f32 1024
+%out = param_mut f32 1024
+%b = buffer f32 32,32
+copy 16,32 %b [0] = %in [0]
+copy 16,32 %out [0] = %b [0]
+",
+];
+
+fn take_error(free: &Symbol<Free>, err: *mut c_char) -> String {
+    if err.is_null() {
+        return String::from("<no message>");
+    }
+    let msg = unsafe { CStr::from_ptr(err) }
+        .to_string_lossy()
+        .into_owned();
+    unsafe { free(err.cast::<c_void>()) };
+    msg
+}
+
+fn env_usize(name: &str, default: usize) -> usize {
+    std::env::var(name)
+        .ok()
+        .and_then(|n| n.parse().ok())
+        .filter(|n: &usize| *n > 0)
+        .unwrap_or(default)
+}
+
+fn report(label: &str, times: &[f64]) {
+    let mut sorted = times.to_vec();
+    sorted.sort_by(|a, b| a.partial_cmp(b).unwrap());
+    let min = sorted[0];
+    let median = sorted[sorted.len() / 2];
+    let max = sorted[sorted.len() - 1];
+    let mean = sorted.iter().sum::<f64>() / sorted.len() as f64;
+    println!(
+        "{label}: {} launches, min {min:.3} us, median {median:.3} us, mean {mean:.3} us, max {max:.3} us",
+        times.len()
+    );
+}
+
+#[test]
+fn a_module_change_launch_costs() {
+    // No device requested: a machine without a card skips, exactly as the
+    // example gates do. `ttInit` refuses with neither variable set.
+    if std::env::var_os("TT_HARDWARE").is_none()
+        && std::env::var_os("TT_METAL_SIMULATOR").is_none()
+    {
+        eprintln!("skipping the module-change measurement: no device requested");
+        return;
+    }
+    // The simulator refuses the launch path by name (`coord_to_tile: coord
+    // (16,0)`, the same gap `launch_hot` hits): the install it would measure is
+    // the host's, but the launch cannot start on ttsim.
+    if std::env::var_os("TT_METAL_SIMULATOR").is_some() {
+        eprintln!(
+            "skipping the module-change measurement: the simulator cannot run the enqueue path (coord_to_tile: coord (16,0))"
+        );
+        return;
+    }
+    let lib = unsafe { Library::new("libskamandros.so") }
+        .expect("libskamandros.so on the loader path (LD_LIBRARY_PATH)");
+    unsafe {
+        let init: Symbol<Init> = lib.get(b"ttInit\0").unwrap();
+        let compile: Symbol<Compile> = lib.get(b"ttCompile\0").unwrap();
+        let unload: Symbol<ModuleUnload> = lib.get(b"ttModuleUnload\0").unwrap();
+        let free: Symbol<Free> = lib.get(b"ttFree\0").unwrap();
+        let alloc: Symbol<MemAlloc> = lib.get(b"ttMemAlloc\0").unwrap();
+        let h2d: Symbol<MemcpyH2D> = lib.get(b"ttMemcpyH2D\0").unwrap();
+        let launch: Symbol<Launch> = lib.get(b"ttLaunch\0").unwrap();
+
+        let mut err: *mut c_char = std::ptr::null_mut();
+        assert_eq!(
+            init(&mut err),
+            TT_OK,
+            "ttInit: {}",
+            take_error(&free, err)
+        );
+
+        // Two input and two output pages, so every launch changes its arguments
+        // as well as its module.
+        let mut ins = [0u64; 2];
+        let mut outs = [0u64; 2];
+        for at in ins.iter_mut() {
+            assert_eq!(
+                alloc(4096, 4096, at, &mut err),
+                TT_OK,
+                "input alloc: {}",
+                take_error(&free, err)
+            );
+            let page = vec![0u8; 4096];
+            assert_eq!(
+                h2d(*at, page.as_ptr(), page.len(), &mut err),
+                TT_OK,
+                "upload: {}",
+                take_error(&free, err)
+            );
+        }
+        for at in outs.iter_mut() {
+            assert_eq!(
+                alloc(4096, 4096, at, &mut err),
+                TT_OK,
+                "output alloc: {}",
+                take_error(&free, err)
+            );
+        }
+
+        let n_modules = env_usize("LANDING_MODULES", PROGRAMS.len()).min(PROGRAMS.len());
+        let mut modules = Vec::with_capacity(n_modules);
+        for text in &PROGRAMS[..n_modules] {
+            let mut module: *mut c_void = std::ptr::null_mut();
+            let code = compile(text.as_ptr().cast(), text.len(), &mut module, &mut err);
+            assert_eq!(code, TT_OK, "ttCompile: {}", take_error(&free, err));
+            modules.push(module);
+        }
+
+        // Install every module once, untimed: the steady state measures the
+        // switch, not a program's first sight.
+        for (k, module) in modules.iter().enumerate() {
+            let params = [ins[k % 2], outs[k % 2]];
+            let code = launch(*module, params.as_ptr(), params.len(), &mut err);
+            assert_eq!(code, TT_OK, "install launch: {}", take_error(&free, err));
+        }
+
+        let batch = env_usize("SKAM_PERF_LAUNCHES", 20);
+        let rounds = env_usize("SKAM_PERF_ROUNDS", 10);
+        let mut submits: Vec<f64> = Vec::with_capacity(batch * rounds);
+        for round in 0..rounds {
+            for i in 0..batch {
+                let k = round * batch + i;
+                let module = modules[k % modules.len()];
+                let params = [ins[k % 2], outs[k % 2]];
+                let started = Instant::now();
+                let code = launch(module, params.as_ptr(), params.len(), &mut err);
+                submits.push(started.elapsed().as_secs_f64() * 1.0e6);
+                assert_eq!(
+                    code,
+                    TT_OK,
+                    "ttLaunch (module {}): {}",
+                    k % modules.len(),
+                    take_error(&free, err)
+                );
+            }
+        }
+        report("module change, ttLaunch (install+start+wait)", &submits);
+        let mut sorted = submits.clone();
+        sorted.sort_by(|a, b| a.partial_cmp(b).unwrap());
+        let median = sorted[sorted.len() / 2];
+        assert!(
+            median < MODULE_CHANGE_US,
+            "a launch that changes module and arguments costs {median:.3} us median, over the {MODULE_CHANGE_US:.0} us bar (min {:.3}, max {:.3}); metalium-rs's LAUNCH is 0.25 us",
+            sorted[0],
+            sorted[sorted.len() - 1]
+        );
+
+        for module in modules {
+            let code = unload(module, &mut err);
+            assert_eq!(
+                code,
+                TT_OK,
+                "ttModuleUnload: {}",
+                take_error(&free, err)
+            );
+        }
+    }
+}

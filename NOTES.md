@@ -8561,3 +8561,20 @@ page unit, and applies the same `/32` rule it already had for a row. Datum:
 `gates_norm`'s `gates_normscale_rows_160_tt4_{f32,bf16}` compile and value
 green. The zyx2 kernel text (`%bf[1..3]` → `[32]`, `[64]`, `[96]`) ships beside
 this, since the text was the side that used the other model.
+
+### A module-change launch is 131 us on the card; the gate is `tests/module_change.rs`
+
+The production path is not `launch_hot`'s cached re-launch and not
+`install_cost`'s one install: it is a different module and changed arguments
+every time. `tests/module_change.rs` cycles four distinct one-page programs
+(different grids and copy units) with two input and two output allocations, and
+`ttLaunch` (install + start + wait) is timed. Card, release library:
+
+```
+module change, ttLaunch: 200 launches, min 117.268, median 131.433, max 220.627 us
+same module, changed args:                      min  34.619, median  65.472 us
+```
+
+The bar is 30 us, and tt-metal's own 12x10 mcast kernel is 25 us end to end, so
+the bar is not a device limit: it is the launch path. The test is red and stays
+in the suite; the measurement is the first half of this task.
