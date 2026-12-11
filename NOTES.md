@@ -9238,3 +9238,40 @@ What the full form still needs, all of it in the encoder, not a pass:
 
 Tree reverted to `f8406304e` + this note; no pass or encoder change is left in
 place.
+
+### The double buffer cannot be gated: the context switch overtakes the UNPACR (sim)
+
+Implemented tt-metal's full form with the owner's approval that `UnpackConfig`
+may program both contexts:
+
+- `encode.rs`: `unpack_config`/`src_unpack_config` write the `_cntx1` twins
+  (`REG5_Tile_x_dim = face | face<<16`, `REG5_Dest = cntx0 | cntx1<<16`,
+  `REG7_Offset_cntx1_address`, `REG2_Unpack_if_sel_cntx1`,
+  `REG2_Disable_zero_compress_cntx1`).
+- `encode_int`: accepts `ThreadWord` on the compute roles (the `SETC16` switch).
+- `optimize::unpack_context`: alternates the base word per page between
+  `REG3_Base_address` and `REG3_Base_cntx1_address`, emits
+  `ThreadWord(CfgContextOffset_0, 0x0101/0)`, and keeps the per-page
+  `WaitUnpacker`.
+
+Datum, sim `--tests --test-threads=1`: **e2e 118 passed, 23 failed**, values
+exactly halved (`a_block_accumulator_crosses_a_k_loop` 128 vs 256,
+`a_block_matmul_is_the_same_product` 32 vs 64, `a_blocked_matmul_runs_on_one_tile`
+128 vs 256): half the K tiles' operand read as zero. The focused non-uniform
+tests (`an_f32_transpose_runs_on_the_simulator`,
+`a_loop_body_whose_last_op_is_a_store_lands_it`) pass, so the failure is in the
+per-page switch itself, not the config twins.
+
+Cause: the unpacker reads the context when the `UNPACR` executes, and this model
+does not implement tt-metal's `t6_semaphore_get`/`wait_for_next_context(2)`
+(the unpacker context counter, `semaphore::UNPACK_SYNC = 5`,
+`cunpack_common.h:163-181`), so the switch for page i+1 lands before page i's
+`UNPACR` reads. A `WaitUnpacker` per page does not substitute for it in this
+model — with one context the same drain is enough because no word changes
+under the in-flight unpack; with two, the selected word does.
+
+Reverted to `c18d165f1`. Validated conclusion: with the ops this model exposes,
+one context plus `WRCFG` and the per-page drain is the only form that can be
+gated. tt-metal's double buffer (and the plain store) needs the unpacker's
+context counter, which ttsim does not model, so it cannot be shipped without a
+card-only, ungated change.
