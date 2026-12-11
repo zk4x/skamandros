@@ -562,11 +562,17 @@ fn slot_at(mb: Mailbox, slot: u32) -> u32 {
         .wrapping_add(slot.wrapping_mul(get(mb, RING_STRIDE)))
 }
 
-/// The record's tag and generation sit after this module's two argument
-/// arrays, so the host writes the whole launch record as one burst.
+/// Words in one of a slot's two argument arrays at the ring's widest: the ring
+/// is placed for the widest module (`device::RING_MAX_ARGS_WORDS`), so a slot's
+/// tag and generation are at the same offset for every module. It must equal
+/// that constant; the two files change together (`device::RING_TAG_OFFSET_BYTES`).
+const SLOT_ARRAY_WORDS: u32 = 224;
+
+/// The slot's tag: after the widest pair of argument arrays, not after the two
+/// arrays of this slot's module. B reads it before it knows the module (the tag
+/// names it), so it cannot depend on the module's argument width.
 fn record_at(mb: Mailbox, slot: u32) -> u32 {
-    slot_at(mb, slot)
-        .wrapping_add(2u32.wrapping_mul(get(mb, RING_WRITER_OFFSET)))
+    slot_at(mb, slot).wrapping_add(8u32.wrapping_mul(SLOT_ARRAY_WORDS))
 }
 
 /// The generation word of `slot`: the record's last word, which the host writes
@@ -856,6 +862,11 @@ pub fn load_module(mb: Mailbox) {
     put(mb, IFACE_ADDR, iface_addr);
     put(mb, SETUP_ADDR, setup_l1);
     put(mb, SETUP_WORDS, setup_words);
+    // The number of argument blocks moves with the module (a writer or none),
+    // and `patch_args_tile`/`fan_out` read it per launch. The module switch
+    // arrives in the ring slot's tag, so this core repoints its own descriptor
+    // here, from the record it just read, instead of the host restaging it.
+    put(mb, BLOCKS, if flags & FLAG_WRITER != 0 { 2 } else { 1 });
     // The launch messages name the programs that are now in L1. The host
     // staged the same addresses for its full install; on a module switch they
     // are the only words that change.

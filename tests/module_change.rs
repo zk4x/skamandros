@@ -40,6 +40,20 @@ type Free = unsafe extern "C" fn(*mut c_void);
 type MemAlloc = unsafe extern "C" fn(usize, usize, *mut u64, *mut *mut c_char) -> c_int;
 type MemcpyH2D = unsafe extern "C" fn(u64, *const u8, usize, *mut *mut c_char) -> c_int;
 type Launch = unsafe extern "C" fn(*mut c_void, *const u64, usize, *mut *mut c_char) -> c_int;
+type CreateQueue = unsafe extern "C" fn(*mut *mut c_void, *mut *mut c_char) -> c_int;
+type EnqueueLaunch = unsafe extern "C" fn(
+    *mut c_void,
+    *mut c_void,
+    *const u64,
+    usize,
+    *const *mut c_void,
+    usize,
+    *mut *mut c_void,
+    *mut *mut c_char,
+) -> c_int;
+type WaitForEvents = unsafe extern "C" fn(*const *mut c_void, usize, *mut *mut c_char) -> c_int;
+type ReleaseEvent = unsafe extern "C" fn(*mut c_void);
+type ReleaseQueue = unsafe extern "C" fn(*mut c_void);
 
 const TT_OK: c_int = 0;
 
@@ -121,8 +135,7 @@ fn report(label: &str, times: &[f64]) {
 fn a_module_change_launch_costs() {
     // No device requested: a machine without a card skips, exactly as the
     // example gates do. `ttInit` refuses with neither variable set.
-    if std::env::var_os("TT_HARDWARE").is_none()
-        && std::env::var_os("TT_METAL_SIMULATOR").is_none()
+    if std::env::var_os("TT_HARDWARE").is_none() && std::env::var_os("TT_METAL_SIMULATOR").is_none()
     {
         eprintln!("skipping the module-change measurement: no device requested");
         return;
@@ -146,14 +159,14 @@ fn a_module_change_launch_costs() {
         let alloc: Symbol<MemAlloc> = lib.get(b"ttMemAlloc\0").unwrap();
         let h2d: Symbol<MemcpyH2D> = lib.get(b"ttMemcpyH2D\0").unwrap();
         let launch: Symbol<Launch> = lib.get(b"ttLaunch\0").unwrap();
+        let create_queue: Symbol<CreateQueue> = lib.get(b"ttCreateCommandQueue\0").unwrap();
+        let enqueue: Symbol<EnqueueLaunch> = lib.get(b"ttEnqueueLaunch\0").unwrap();
+        let wait_events: Symbol<WaitForEvents> = lib.get(b"ttWaitForEvents\0").unwrap();
+        let release_event: Symbol<ReleaseEvent> = lib.get(b"ttReleaseEvent\0").unwrap();
+        let release_queue: Symbol<ReleaseQueue> = lib.get(b"ttReleaseCommandQueue\0").unwrap();
 
         let mut err: *mut c_char = std::ptr::null_mut();
-        assert_eq!(
-            init(&mut err),
-            TT_OK,
-            "ttInit: {}",
-            take_error(&free, err)
-        );
+        assert_eq!(init(&mut err), TT_OK, "ttInit: {}", take_error(&free, err));
 
         // Two input and two output pages, so every launch changes its arguments
         // as well as its module.
@@ -221,6 +234,54 @@ fn a_module_change_launch_costs() {
             }
         }
         report("module change, ttLaunch (install+start+wait)", &submits);
+
+        // The split: the same alternation through the queue, so the submit
+        // (install + start) and the device wait are separate numbers.
+        let mut queue: *mut c_void = std::ptr::null_mut();
+        assert_eq!(
+            create_queue(&mut queue, &mut err),
+            TT_OK,
+            "ttCreateCommandQueue: {}",
+            take_error(&free, err)
+        );
+        let mut enqueues: Vec<f64> = Vec::with_capacity(batch * rounds);
+        let mut waits: Vec<f64> = Vec::with_capacity(batch * rounds);
+        for round in 0..rounds {
+            for i in 0..batch {
+                let k = round * batch + i;
+                let module = modules[k % modules.len()];
+                let params = [ins[k % 2], outs[k % 2]];
+                let mut event: *mut c_void = std::ptr::null_mut();
+                let started = Instant::now();
+                let code = enqueue(
+                    queue,
+                    module,
+                    params.as_ptr(),
+                    params.len(),
+                    std::ptr::null(),
+                    0,
+                    &mut event,
+                    &mut err,
+                );
+                enqueues.push(started.elapsed().as_secs_f64() * 1.0e6);
+                assert_eq!(
+                    code,
+                    TT_OK,
+                    "ttEnqueueLaunch (module {}): {}",
+                    k % modules.len(),
+                    take_error(&free, err)
+                );
+                let started = Instant::now();
+                let code = wait_events(&event as *const *mut c_void, 1, &mut err);
+                waits.push(started.elapsed().as_secs_f64() * 1.0e6);
+                assert_eq!(code, TT_OK, "ttWaitForEvents: {}", take_error(&free, err));
+                release_event(event);
+            }
+        }
+        report("module change, enqueue (install+start)", &enqueues);
+        report("module change, wait (device)", &waits);
+        release_queue(queue);
+
         let mut sorted = submits.clone();
         sorted.sort_by(|a, b| a.partial_cmp(b).unwrap());
         let median = sorted[sorted.len() / 2];
@@ -233,12 +294,7 @@ fn a_module_change_launch_costs() {
 
         for module in modules {
             let code = unload(module, &mut err);
-            assert_eq!(
-                code,
-                TT_OK,
-                "ttModuleUnload: {}",
-                take_error(&free, err)
-            );
+            assert_eq!(code, TT_OK, "ttModuleUnload: {}", take_error(&free, err));
         }
     }
 }

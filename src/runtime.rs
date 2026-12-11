@@ -434,25 +434,27 @@ fn ring_slot_at(ring: crate::device::Ring, slot: u32) -> u32 {
     ring.base + slot * ring.stride
 }
 
-/// The byte offset of a slot's launch record: the record is the reader array,
-/// the writer array, then the two tag words and the generation word, so a
-/// launch writes all of it as one burst.
-fn ring_record_at(ring: crate::device::Ring, slot: u32) -> u32 {
-    ring_slot_at(ring, slot)
+/// Bytes of a module's two argument arrays in a slot, before the 32-byte
+/// rounding: the reader's array at the slot, the writer's above it.
+fn ring_arrays_bytes(words: u32) -> u32 {
+    2 * writer_offset(words)
 }
 
-/// Bytes of one slot's launch record, before its 32-byte rounding.
-fn ring_record_bytes(words: u32) -> u32 {
-    2 * writer_offset(words) + 12
+/// A ring slot's module tag: the record's DRAM endpoint, at the ring's own
+/// offset ([`crate::device::RING_TAG_OFFSET_BYTES`]), so it names the module
+/// before the module's argument width is known.
+fn ring_tag_hi_at(ring: crate::device::Ring, slot: u32) -> u32 {
+    ring_slot_at(ring, slot) + crate::device::RING_TAG_OFFSET_BYTES
 }
 
-/// A ring slot's generation word: the record's last word, after the tag. The
-/// record's offsets follow the module whose slot this is, not the width the
-/// ring was placed at: a module's record is its own two arrays and its tag. A
-/// ring installed by another module is read at that module's width (see
-/// `Ring::record_words`) while its queued slots drain.
-fn ring_generation_at(ring: crate::device::Ring, slot: u32, words: u32) -> u32 {
-    ring_record_at(ring, slot) + 2 * writer_offset(words) + 8
+/// A ring slot's module tag: the record's channel offset.
+fn ring_tag_lo_at(ring: crate::device::Ring, slot: u32) -> u32 {
+    ring_tag_hi_at(ring, slot) + 4
+}
+
+/// A ring slot's generation word, after the tag.
+fn ring_generation_at(ring: crate::device::Ring, slot: u32) -> u32 {
+    ring_tag_hi_at(ring, slot) + 8
 }
 
 /// A ring slot's done word, the last word of the slot.
@@ -460,58 +462,9 @@ fn ring_done_at(ring: crate::device::Ring, slot: u32) -> u32 {
     ring_slot_at(ring, slot) + ring.stride - 4
 }
 
-/// A ring slot's module tag: the record's DRAM endpoint, the first word after
-/// the two argument arrays.
-fn ring_tag_hi_at(ring: crate::device::Ring, slot: u32, words: u32) -> u32 {
-    ring_record_at(ring, slot) + 2 * writer_offset(words)
-}
-
-/// A ring slot's module tag: the record's channel offset, the second word
-/// after the arrays.
-fn ring_tag_lo_at(ring: crate::device::Ring, slot: u32, words: u32) -> u32 {
-    ring_tag_hi_at(ring, slot, words) + 4
-}
-
 /// The writer's array, as a byte offset from a slot's reader array.
 fn writer_offset(args_words: u32) -> u32 {
     crate::device::slot_writer_offset(args_words)
-}
-
-/// What a cached launch does not restage: the descriptor's module-dependent
-/// fields and the L1 tables the install wrote beside them. Two modules with the
-/// same value can share an installed ring (their difference is the slot's tag,
-/// which reloads the programs); a different value needs a full installation,
-/// because the interface table, the CB plan and the setup program are resident
-/// per install and are not part of a launch.
-fn descriptor_id(module: &Module, cores: &[Vec<u32>]) -> u64 {
-    const FNV: u64 = 0x1000_0000_01b3;
-    let mut h = 0xcbf2_9ce4_8422_2325u64;
-    let mut mix = |v: u64| h = (h ^ v).wrapping_mul(FNV);
-    mix(u64::from(module.args_words));
-    mix(u64::from(writer_offset(module.args_words)));
-    mix(u64::from(module.iface));
-    mix(module.iface_words.len() as u64);
-    mix(u64::from(iface_pristine(module)));
-    mix(1 + u64::from(!module.blackhole().writer.is_empty()));
-    // The role mailboxes name the program slots, so the slot plan is part of
-    // what a cached launch does not restage: the six program lengths in pack
-    // order, and the roles' presence.
-    let mut mix_role = |words: &[u32]| {
-        mix(words.len() as u64);
-        mix(u64::from(!words.is_empty()));
-    };
-    mix_role(&module.blackhole().reader);
-    mix_role(&module.blackhole().writer);
-    mix_role(&module.blackhole().setup);
-    for words in cores {
-        mix_role(words);
-    }
-    for cb in &module.cbs {
-        mix(u64::from(cb.base));
-        mix(u64::from(cb.page_bytes));
-        mix(u64::from(cb.iface_entry));
-    }
-    h
 }
 
 /// The Quasar path has no dispatcher ring: its argument arrays sit in the
@@ -1726,10 +1679,12 @@ fn run_begin(
     // ring carries every grid over tiles that are already configured. A grid
     // that reaches a tile not yet configured stages that tile once, in the
     // loop below.
-    let descriptor = descriptor_id(module, cores);
+    // A module switch is the ring's slot tag, not a re-install: the tile's B
+    // reads the new record and points its own descriptor at the programs
+    // (`firmware/src/dispatch.rs::load_module`). The slot's layout is the
+    // installed ring's, so a module fits it when its argument width does.
     let compatible = |ring: crate::device::Ring| {
         (args_words as u32) <= ring.args_words
-            && ring.descriptor == descriptor
             && ((module.mcast_sites == 0 && module.coords == 0) || ring.module == fingerprint)
     };
     let ring_reuse = dispatchable && !dispatch_disabled() && device.ring().is_some_and(compatible);
@@ -1780,17 +1735,13 @@ fn run_begin(
             // was installed.
             let filled = device.ring_head().min(previous.depth);
             for slot in 0..filled {
-                let generation = device.read32(u64::from(ring_generation_at(
-                    previous,
-                    slot,
-                    previous.record_words,
-                )))?;
+                let generation = device.read32(u64::from(ring_generation_at(previous, slot)))?;
                 let done = device.read32(u64::from(ring_done_at(previous, slot)))?;
                 if debug_enabled() {
                     eprintln!(
                         "[launch] previous slot {slot}/{}: generation_at {:#x} done_at {:#x} generation {generation} done {done}{}",
                         previous.depth,
-                        ring_generation_at(previous, slot, previous.record_words),
+                        ring_generation_at(previous, slot),
                         ring_done_at(previous, slot),
                         if generation != 0 && generation != done {
                             " -> awaiting the consumer"
@@ -1849,8 +1800,6 @@ fn run_begin(
             } else {
                 args_words as u32
             },
-            record_words: args_words as u32,
-            descriptor: descriptor_id(module, cores),
             grid,
             module: fingerprint,
         };
@@ -2029,7 +1978,7 @@ fn run_begin(
         let mark = timing.started();
         if dispatchable {
             device.write_words(
-                u64::from(ring_tag_hi_at(ring, 0, args_words as u32)),
+                u64::from(ring_tag_hi_at(ring, 0)),
                 &[record.endpoint, record.offset as u32],
             )?;
             // The descriptor below turns the ring on, and the tag is ordered
@@ -2133,10 +2082,7 @@ fn run_begin(
             // cleared rather than slot 0's alone.
             if index == 0 {
                 for slot in 0..ring.depth {
-                    device.write32(
-                        u64::from(ring_generation_at(ring, slot, args_words as u32)),
-                        0,
-                    )?;
+                    device.write32(u64::from(ring_generation_at(ring, slot)), 0)?;
                 }
             }
             // `RING_BASE` turns the ring on. One read of the descriptor word it
@@ -2405,7 +2351,7 @@ fn run_begin(
                 eprintln!(
                     "[launch] install slot 0/{}: generation_at {:#x} done_at {:#x} -> generation {generation}",
                     ring.depth,
-                    ring_generation_at(ring, 0, args_words as u32),
+                    ring_generation_at(ring, 0),
                     ring_done_at(ring, 0),
                 );
             }
@@ -2413,10 +2359,7 @@ fn run_begin(
             // visible; the fence flushes the staged argument, tag and descriptor
             // and the publication is the slot 0 generation written after it.
             device.l1_fence()?;
-            device.write32(
-                u64::from(ring_generation_at(ring, 0, args_words as u32)),
-                generation,
-            )?;
+            device.write32(u64::from(ring_generation_at(ring, 0)), generation)?;
             device.l1_fence()?;
             device.stage_words(descriptor_at(DESC_RING_WPTR), &[1])?;
             device.note_root_plan(grid);
@@ -2512,11 +2455,11 @@ fn dispatch_launch(
     let depth = ring.depth;
     let mb = mailbox::launch::Mailbox::b();
     let slot = device.ring_head() % depth;
-    let generation_at = ring_generation_at(ring, slot, module.args_words);
+    let tag_at = ring_tag_hi_at(ring, slot);
     let done_at = ring_done_at(ring, slot);
     if debug_enabled() {
         eprintln!(
-            "[launch] ring slot {slot}/{depth}: generation_at {generation_at:#x} done_at {done_at:#x} head {} base {:#x} stride {}",
+            "[launch] ring slot {slot}/{depth}: tag_at {tag_at:#x} done_at {done_at:#x} head {} base {:#x} stride {}",
             device.ring_head(),
             ring.base,
             ring.stride,
@@ -2571,7 +2514,6 @@ fn dispatch_launch(
     // composes and refuses through `args_for`.
     let mark = timing.started();
     let generation = device.next_generation();
-    let generation_at = (ring_record_bytes(module.args_words) - 4) as usize;
     let cached = if tensors_live(device, module, params) {
         device.cached_slot_image(module.hash, params, grid, dispatcher)
     } else {
@@ -2582,41 +2524,36 @@ fn dispatch_launch(
         None => {
             let [args, writer_args] =
                 args_for(device, module, params, grid, dispatcher)?.map(|(_, v)| v);
-            let mut words = Vec::with_capacity(2 * writer as usize / 4 + 3);
+            // The launch image is the slot's two argument arrays, with the
+            // reader's padding to the writer's offset; the tag and generation
+            // are written beside it at the ring's fixed slot offset.
+            let mut words = Vec::with_capacity(2 * writer as usize / 4);
             words.extend_from_slice(&args);
-            // The reader array's padding to the writer's offset, and the
-            // writer array's padding to the record's tag, are part of the one
-            // burst.
             words.resize(writer as usize / 4, 0);
             words.extend_from_slice(&writer_args);
             words.resize(2 * writer as usize / 4, 0);
-            words.push(record.endpoint);
-            words.push(record.offset as u32);
-            // The generation is patched per launch; the image is cached with
-            // it zeroed, so the clone kept here stays a template.
-            words.push(0);
             let mut bytes: Vec<u8> = words.iter().flat_map(|w| w.to_le_bytes()).collect();
             bytes.resize(bytes.len().next_multiple_of(32), 0);
             device.note_slot_image(module.hash, params, grid, dispatcher, bytes.clone());
             bytes
         }
     };
-    bytes[generation_at..generation_at + 4].copy_from_slice(&generation.to_le_bytes());
     timing.add("dispatcher args", mark);
     debug_assert_eq!(
         bytes.len() as u32,
-        ring_record_bytes(module.args_words).next_multiple_of(32),
-        "the record's tag and generation sit at the slot's record offset"
+        ring_arrays_bytes(module.args_words).next_multiple_of(32),
+        "the launch image is the slot's two argument arrays"
     );
-    // The record and the write pointer are one strict-ordered sequence: the
-    // pointer cannot be applied before the record it publishes, so the launch
-    // needs no fence read, and both addresses are in one window so the second
-    // store costs no retarget.
+    // The arrays, the tag and the write pointer are one strict-ordered
+    // sequence: the pointer cannot be applied before the slot it publishes, so
+    // the launch needs no fence read, and every address is in one window.
     let written = device.ring_head() + 1;
     timing.lap("record prepare");
-    device.write_record_and_pointer(
+    device.write_slot_record(
         u64::from(slot_at),
         &bytes,
+        u64::from(tag_at),
+        &[record.endpoint, record.offset as u32, generation],
         descriptor_at(DESC_RING_WPTR),
         written,
     )?;

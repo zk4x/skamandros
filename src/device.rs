@@ -1234,15 +1234,6 @@ pub(crate) struct Ring {
     pub stride: u32,
     /// Words in one argument array of the slots (the capacity every slot has).
     pub args_words: u32,
-    /// Words in one argument array of the module that installed the ring. The
-    /// slot's tag and generation sit after that module's two arrays, so its
-    /// queued slots are read at its record's offsets, not the ring's width.
-    pub record_words: u32,
-    /// The part of the descriptor and of the L1 tables that a cached launch
-    /// does not restage: argument width, writer offset, CB plan, interface
-    /// table, setup program and program lengths. A reused ring may carry only
-    /// a module with the same value; anything else reinstalls.
-    pub descriptor: u64,
     /// The grid the descriptor's worker lists were staged for.
     pub grid: [u32; 2],
     /// The module whose L1 tables (mcast sites, coordinate table) this
@@ -3549,30 +3540,36 @@ impl Device {
         self.l1_write_uncached(at, &bytes)
     }
 
-    /// Write one launch record and the ring's write pointer as one
-    /// strict-ordered sequence.
+    /// Write a slot's two argument arrays, its module tag and generation, then
+    /// the ring's write pointer, as one strict-ordered sequence.
     ///
-    /// The record is 32-byte aligned and padded to a 32-byte multiple, so the
-    /// host writes whole 32-byte stores: the arrays, the tag and the
-    /// generation, instead of four stores across a byte-aligned head. The write
-    /// pointer follows in the same TLB configuration and ordering, so the card
-    /// applies it after the record and the launch needs neither a host fence
-    /// nor a second window retarget (both addresses are in the same window).
-    pub fn write_record_and_pointer(
+    /// The arrays are 32-byte aligned and padded to a 32-byte multiple, so the
+    /// host writes whole 32-byte stores. The tag and generation sit at the
+    /// ring's fixed slot offset ([`RING_TAG_OFFSET_BYTES`]), not after this
+    /// module's arrays, so the same ring carries modules of different argument
+    /// widths and the consumer can read the tag before it knows the width. All
+    /// three addresses are in the same window, and the write pointer is last:
+    /// the card applies the slot before the pointer publishes it.
+    pub fn write_slot_record(
         &mut self,
         at: u64,
-        bytes: &[u8],
+        arrays: &[u8],
+        tag_at: u64,
+        tag: &[u32; 3],
         pointer_at: u64,
         pointer: u32,
     ) -> Result<(), ttStatus> {
-        if bytes.is_empty() {
+        if arrays.is_empty() {
             return Ok(());
         }
         self.refuse_if_wedged()?;
         let tile = self.tile;
-        self.staged.remove(&(tile.x(), tile.y(), at));
-        self.staged.remove(&(tile.x(), tile.y(), pointer_at));
-        self.l1_write_ordered(at, bytes, STRICT_AXI)?;
+        for address in [at, tag_at, pointer_at] {
+            self.staged.remove(&(tile.x(), tile.y(), address));
+        }
+        self.l1_write_ordered(at, arrays, STRICT_AXI)?;
+        let tag: Vec<u8> = tag.iter().flat_map(|w| w.to_le_bytes()).collect();
+        self.l1_write_ordered(tag_at, &tag, STRICT_AXI)?;
         self.l1_write_ordered(pointer_at, &pointer.to_le_bytes(), STRICT_AXI)
     }
 
@@ -3879,7 +3876,10 @@ impl Device {
                 word(self, mailbox::launch::Mailbox::b().generation()),
                 word(self, mailbox::launch::Mailbox::b().ack()),
                 word(self, mailbox::launch::Mailbox::b().status()),
-                word(self, tt_isa::arch::blackhole::dm::Mover::B.at(tt_isa::arch::blackhole::dm::PHASE)),
+                word(
+                    self,
+                    tt_isa::arch::blackhole::dm::Mover::B.at(tt_isa::arch::blackhole::dm::PHASE)
+                ),
                 word(self, PROGRESS),
             );
             line.push_str(&format!(
@@ -3903,7 +3903,9 @@ impl Device {
                 ));
             }
             {
-                let args = self.read32_model(mailbox::launch::Mailbox::b().args()).unwrap_or(0);
+                let args = self
+                    .read32_model(mailbox::launch::Mailbox::b().args())
+                    .unwrap_or(0);
                 let iface = self
                     .read32_model(u64::from(args) + 4 * crate::mover::ARG_IFACE as u64)
                     .unwrap_or(0);
@@ -5886,6 +5888,18 @@ pub const GROUPS_BYTES: u32 = 0x2000;
 /// or resized (`tt_metal/hw/inc/hostdev/dev_msgs.h:478,484-490`;
 /// `tt_metal/impl/program/dispatch.cpp:2208-2221,2942-2948`).
 pub const RING_SLOT_BYTES: u32 = slot_bytes(RING_MAX_ARGS_WORDS);
+
+/// Byte offset of a slot's module tag and generation from the slot's reader
+/// array: immediately after the widest two arrays the ring can carry, never
+/// after the two arrays of the module that happens to fill the slot.
+///
+/// The tag must be readable before the module is known (it names the module),
+/// so its offset cannot follow the module's argument width; a ring that placed
+/// it there could carry only same-width modules, and a width the consumer has
+/// not learned yet would make it read a padding word as the generation. This
+/// is `firmware/src/dispatch.rs`'s `SLOT_RECORD_AT`; the two files must change
+/// together.
+pub const RING_TAG_OFFSET_BYTES: u32 = 2 * array_bytes(RING_MAX_ARGS_WORDS);
 
 /// The device-wide ring's bytes: [`RING_DEPTH`] slots of [`RING_SLOT_BYTES`],
 /// rounded so the dense program staging after it starts on a 64-byte boundary
