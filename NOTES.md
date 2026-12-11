@@ -9139,3 +9139,23 @@ tests after the panic). `note_stall` returns when `card.wedged` already exists.
 
 Datum: sim `--tests` 238/20/4/1 green, `error_reasons` 16 unchanged. The next
 card run is the one that names the refused read.
+
+### A ring replacement turns the ring off before it rewrites it
+
+The install rewrites slot 0's header, the two argument arrays and the
+descriptor in place, then turns the ring on with a store to `RING_BASE`. But
+`RING_BASE` is a device constant (`ring_base()`), so the previous ring is still
+on while the host rewrites it. B polls the slot at its read pointer using the
+previous width's generation offset; the rewrite of a slot of a different width
+can leave a word there that B reads as a new generation, and it consumes a
+torn record. The panic is `code::READ` from `load_module`, but by the time the
+host reads the dump block the descriptor staging has zeroed `READ_AT..DONE`, so
+the marker's `read` line is all zeros; only the code tells the class.
+
+Fix: after the outstanding slots of the previous ring are acknowledged, the
+dispatcher's `RING_BASE` is written to zero and fenced before the first slot
+word is staged; the existing end-of-install fence and `RING_BASE = ring.base`
+turn it on once every word is in. The first install of a process is unaffected
+(the boot already left the ring off).
+
+Datum: sim `--tests` 238/20/4/1 green, `error_reasons` 16 unchanged.

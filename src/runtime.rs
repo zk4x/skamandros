@@ -1608,6 +1608,18 @@ fn run_begin(
         // but the dispatcher and the movers write their own words: a fresh
         // installation forgets this tile's cache first.
         device.forget_staged(0, u64::MAX);
+        // A replacement rewrites the slot layout and the descriptor in place.
+        // `RING_BASE` is a device constant, so the base store at the end of the
+        // install does not turn the previous ring off on the way in: B keeps
+        // polling the previous width's generation offset inside the slot the
+        // host is now rewriting, and a torn word there is a launch it consumes
+        // and a record read it cannot make (panic code 0x10). Turn the ring off
+        // first, after the outstanding slots are acknowledged above; the
+        // install turns it on once every word is in.
+        if !ring_reuse && *tile == dispatcher {
+            device.write32(crate::device::dump_word(DESC_RING_BASE), 0)?;
+            device.l1_fence()?;
+        }
         // This core's logical coordinate, host-written like tt-metal's
         // `core_info`: `%x = grid.x` and `%y = grid.y` read it.
         device.stage_words(u64::from(crate::mir::CORE_INFO), &[*x, *y])?;
