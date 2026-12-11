@@ -3467,7 +3467,7 @@ impl Device {
                 eprintln!(
                     "libskamandros: {status}: no answer at {address:#x} on tile ({x}, {y}) after {limit:?}: the word is static at {value:#010x}"
                 );
-                self.note_stall("wait_for".into(), Some(address), Some(value), self.launch_seq);
+                self.note_stall("wait_for".into(), Some(address), Some(value), self.launch_seq, None);
                 return Err(status);
             }
             self.clock(CYCLES_PER_POLL);
@@ -4061,8 +4061,22 @@ impl Device {
     ///
     /// Simulated devices do not mark: a simulator deadline is not a card wedge,
     /// and a marker would refuse the real card for a run that never touched it.
-    fn note_stall(&self, wait: String, word: Option<u64>, value: Option<u32>, generation: u32) {
+    fn note_stall(
+        &self,
+        wait: String,
+        word: Option<u64>,
+        value: Option<u32>,
+        generation: u32,
+        read: Option<[u32; 4]>,
+    ) {
         if self.link.is_simulated() {
+            return;
+        }
+        let state = crate::card_state::State::resolve();
+        // The first element is the evidence: once a marker exists the board is
+        // wedged, and every later launch that only re-observes the same stale
+        // `PANICKED` status must not replace it with a later module's name.
+        if state.wedged_path().exists() {
             return;
         }
         let element = crate::card_state::WedgeStatus {
@@ -4072,8 +4086,8 @@ impl Device {
             generation,
             tile: (self.tile.x(), self.tile.y()),
             program: self.module_plan.map(|plan| plan.module),
+            read,
         };
-        let state = crate::card_state::State::resolve();
         match state.write_wedge(&element) {
             Ok(path) => eprintln!(
                 "libskamandros: the wedge is recorded at {}: the next open refuses this card until the board is reset and clears it with `skam card-clear`",
@@ -4135,6 +4149,7 @@ impl Device {
                             Some(at),
                             Some(held),
                             generation,
+                            None,
                         );
                         return Err(refused);
                     }
@@ -4142,17 +4157,39 @@ impl Device {
             }
             if self.read32_poll(mb.status())? == status::PANICKED {
                 let code = self.read32(mb.panic_code())?;
+                // A refused record read leaves its four arguments in the dump
+                // block's tail; they are the whole diagnosis of the refusal,
+                // and they are read here, beside the code, not by walking a
+                // board that has stopped answering.
+                let read = if code == crate::wire::PANIC_READ {
+                    Some([
+                        self.read32(crate::device::dump_word(crate::wire::READ_AT))?,
+                        self.read32(crate::device::dump_word(crate::wire::READ_TO))?,
+                        self.read32(crate::device::dump_word(crate::wire::READ_LEN))?,
+                        self.read32(crate::device::dump_word(crate::wire::READ_DONE))?,
+                    ])
+                } else {
+                    None
+                };
                 let refused = ttStatus::TT_ERROR_PROGRAM_REFUSED;
-                eprintln!(
-                    "libskamandros: {refused}: tile ({}, {}) wrote PANICKED while the launch waited for generation {generation}, with panic code {code}",
-                    self.tile.x(),
-                    self.tile.y()
-                );
+                match read {
+                    Some([at, to, len, done]) => eprintln!(
+                        "libskamandros: {refused}: tile ({}, {}) wrote PANICKED while the launch waited for generation {generation}, with panic code {code}: refused read at {at:#x} to {to:#x} len {len} offset {done}",
+                        self.tile.x(),
+                        self.tile.y()
+                    ),
+                    None => eprintln!(
+                        "libskamandros: {refused}: tile ({}, {}) wrote PANICKED while the launch waited for generation {generation}, with panic code {code}",
+                        self.tile.x(),
+                        self.tile.y()
+                    ),
+                }
                 self.note_stall(
                     "await_word (panic)".into(),
                     Some(mb.status()),
                     Some(status::PANICKED),
                     generation,
+                    read,
                 );
                 return Err(refused);
             }
@@ -4180,6 +4217,7 @@ impl Device {
                     Some(at),
                     Some(word),
                     generation,
+                    None,
                 );
                 return Err(status);
             }
@@ -4476,6 +4514,7 @@ impl Device {
                     Some(quasar_mailbox::ACK),
                     Some(ack),
                     generation,
+                    None,
                 );
                 return Err(status);
             }
@@ -5100,6 +5139,7 @@ mod tests {
                 generation: 903,
                 tile: (1, 2),
                 program: None,
+                read: None,
             })
             .expect("marker");
         assert_eq!(

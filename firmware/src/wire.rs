@@ -216,3 +216,16 @@ pub const IMAGE_READY_AT: u32 = 255;
 pub const IMAGE_PLAN_MAGIC: u32 = 0x494D_4701;
 /// What B leaves in `IMAGE_READY_AT` once every acknowledgement has come back.
 pub const IMAGE_READY_MAGIC: u32 = 0x5245_4144;
+/// Words of the fan-out scratch at [`IMAGE_PLAN_AT`].
+pub const SCRATCH_CAPACITY: u32 = 224;
+/// The dispatcher's completion word: one past that scratch.
+pub const DONE_AT: u32 = IMAGE_PLAN_AT + SCRATCH_CAPACITY;
+/// The refused DRAM read's four arguments, which `dram_read` leaves for the
+/// host before it panics: the channel offset it asked for, the L1 destination,
+/// the length, and the byte offset within this read.
+pub const READ_AT: u32 = DONE_AT + 1;
+pub const READ_TO: u32 = DONE_AT + 2;
+pub const READ_LEN: u32 = DONE_AT + 3;
+pub const READ_DONE: u32 = DONE_AT + 4;
+/// The dispatcher's panic code for that refusal (`dispatch::code::READ`).
+pub const PANIC_READ: u32 = 0x10;

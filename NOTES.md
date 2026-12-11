@@ -9119,3 +9119,23 @@ each read-modify-write). This is not a compiler-artifact defect.
 **State.** Owner reset the board; `skam card-clear` removed the marker. No card
 access since. Next run should carry the four read words and a first-element-wins
 marker, one launch, before any retry of the suite.
+
+### The wedge marker carries the refused read, and keeps the first element
+
+`dram_read` writes `READ_AT`, `READ_TO`, `READ_LEN`, `READ_DONE` into the dump
+block's tail before it panics with `code::READ`, and its comment has always said
+the host prints them. The print was deleted with the stall dump (`e2d13bfcf`),
+so the last card run's `panic code 16` named no address. The four word indices
+now live in `firmware/src/wire.rs` (with `SCRATCH_CAPACITY`, `DONE_AT` and
+`PANIC_READ`), the dispatcher re-exports them, and `Device::await_word` reads
+them beside the panic code — five mailbox words at the refusal, not a walk of a
+board that has stopped answering. They print in the refusal and are recorded in
+the marker as `read at to len done`.
+
+The marker also stopped overwriting itself: the first refusal is the evidence,
+and the later launches that only re-observe the same stale `PANICKED` status no
+longer replace the module name (the last run's marker named a test from forty
+tests after the panic). `note_stall` returns when `card.wedged` already exists.
+
+Datum: sim `--tests` 238/20/4/1 green, `error_reasons` 16 unchanged. The next
+card run is the one that names the refused read.

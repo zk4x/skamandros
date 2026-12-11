@@ -153,7 +153,7 @@ pub mod code {
     /// A NoC read in [`super::dram_read`] did not issue (`check_copy` refused
     /// it: source and destination not congruent mod 16, or a length of zero or
     /// more than 16 KiB after the split).
-    pub const READ: u32 = 0x10;
+    pub const READ: u32 = crate::wire::PANIC_READ;
     /// The word `load_module` read at the record's header is not
     /// [`super::RECORD_MAGIC`].
     pub const HEADER_MAGIC: u32 = 0x11;
@@ -225,10 +225,6 @@ pub const IFACE_CAPACITY: u32 = 192 * 8;
 /// never used for `Dst` dumps here (`dump_row_count` is zero), so the rows the
 /// scratch needs are free.
 pub use crate::wire::IMAGE_PLAN_AT as SCRATCH_AT;
-/// Words the image-replication plan may hold in B's dump block. It is the same
-/// 24..DONE region the argument copy once used; the argument width is no longer
-/// bounded by it (the copy reads the ring slot), but the plan still is.
-pub const SCRATCH_CAPACITY: u32 = 224;
 /// Where B leaves the proof that the executor images reached every tile: the
 /// host's `start_executors` polls it before it releases a worker's cores.
 ///
@@ -264,16 +260,9 @@ const PLAN_HEADER_WORDS: u32 = 3;
 /// The most images one plan may carry. The host stages five; the cap is what
 /// fits the scratch beside the rectangles.
 const PLAN_MAX_IMAGES: u32 = 8;
-/// How many workers have finished this launch's work. One past the scratch.
-pub const DONE_AT: u32 = SCRATCH_AT + SCRATCH_CAPACITY;
-/// Where a refused DRAM read leaves its four arguments, so the host can print
-/// them (`src/device.rs`, "refused read"): the channel offset it asked for, the
-/// L1 destination, the length and the byte offset within this read. Four words
-/// of the block's tail, unused by anything else.
-pub const READ_AT: u32 = DONE_AT + 1;
-pub const READ_TO: u32 = DONE_AT + 2;
-pub const READ_LEN: u32 = DONE_AT + 3;
-pub const READ_DONE: u32 = DONE_AT + 4;
+// The scratch's size, the completion word and the refused read's record are the
+// block's layout, shared with the host that reads them (`crate::wire`).
+pub use crate::wire::{DONE_AT, READ_AT, READ_DONE, READ_LEN, READ_TO, SCRATCH_CAPACITY};
 // The scratch, the completion word and the refused read's record must stay
 // inside B's dump block.
 const _: () = assert!(READ_DONE < mailbox::DUMP_MAX_ROWS * mailbox::DUMP_ROW_WORDS);
