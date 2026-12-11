@@ -2533,6 +2533,11 @@ impl Device {
     }
 
     /// Tensix rows in the logical grid (`grid.y` runs `0..rows`).
+    /// The chip's logical columns of usable tiles.
+    pub fn columns(&self) -> usize {
+        self.columns
+    }
+
     pub fn rows(&self) -> usize {
         self.tiles.len() / self.columns
     }
@@ -4925,6 +4930,14 @@ impl Device {
                         u64::from(iface) + iface_bytes,
                         tt_isa::arch::blackhole::l1::program_fits(u64::from(iface), iface_bytes),
                     );
+                    eprintln!(
+                        "libskamandros:   coords {:#x} (record header {:#x}), map offset {:#x} words {}, fits {}",
+                        header[17],
+                        header[17],
+                        header[38],
+                        header[39],
+                        tt_isa::arch::blackhole::l1::program_fits(u64::from(header[17]), 4 * u64::from(header[39])),
+                    );
                 }
                 Err(status) => eprintln!(
                     "libskamandros: the record at {address:#x} (channel {channel}) could not be read back: {status}"
@@ -5902,15 +5915,14 @@ pub const GROUPS_BYTES: u32 = 0x2000;
 pub const RING_SLOT_BYTES: u32 = slot_bytes(RING_MAX_ARGS_WORDS);
 
 /// Bytes of a ring slot's header before its two argument arrays: the module
-/// tag (two words) and the generation, plus a word of padding so the arrays
-/// start 16-byte aligned.
+/// tag (two words), the generation, the grid's two dimensions, and padding to
+/// a 32-byte boundary.
 ///
 /// The header comes first because the tag names the module, so the consumer
-/// must read it before it knows the module's argument width; placing it after
-/// the arrays would make a ring carry only same-width modules. This is
-/// `firmware/src/dispatch.rs`'s `SLOT_HEADER_BYTES`; the two files must change
-/// together.
-pub const RING_HEADER_BYTES: u32 = 16;
+/// reads it before it knows the module's argument width, and the grid lets it
+/// derive the worker set on the card. This is `firmware/src/dispatch.rs`'s
+/// `SLOT_HEADER_BYTES`; the two files must change together.
+pub const RING_HEADER_BYTES: u32 = 32;
 
 /// The device-wide ring's bytes: [`RING_DEPTH`] slots of [`RING_SLOT_BYTES`],
 /// rounded so the dense program staging after it starts on a 64-byte boundary

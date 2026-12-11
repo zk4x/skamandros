@@ -86,6 +86,10 @@ pub const H_PROG_OFFSET: u32 = 20;
 pub const H_PROG_WORDS: u32 = 26;
 /// Six program L1 addresses.
 pub const H_PROG_L1: u32 = 32;
+/// The device coordinate map's offset from the record's first byte.
+pub const H_MAP_OFFSET: u32 = 38;
+/// Words in the coordinate map ([`crate::mir::COORDS_WORDS`]).
+pub const H_MAP_WORDS: u32 = 39;
 
 /// Where one module's record lives, and the id it is known by.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -195,7 +199,17 @@ impl ProgramCache {
                 status
             })?;
         let iface_bytes = 4 * module.iface_words.len() as u64;
-        let record_bytes = u64::from(iface_offset) + iface_bytes;
+        // The device map follows the interface, at this module's coordinate
+        // table. Every module gets one: the dispatcher derives the worker set
+        // from the launch's grid and this table.
+        cursor = iface_offset as u64 + iface_bytes;
+        let map_offset = u32::try_from(place(cursor, module.coords)).map_err(|_| {
+            let status = ttStatus::TT_ERROR_PROGRAM_AREA_SIZE;
+            eprintln!("libskamandros: {status}: the coordinate map offset passes 4 GiB");
+            status
+        })?;
+        let map_bytes = (crate::mir::COORDS_WORDS as u64) * 4;
+        let record_bytes = u64::from(map_offset) + map_bytes;
         if record_bytes > RECORD_STRIDE {
             let status = ttStatus::TT_ERROR_PROGRAM_AREA_SIZE;
             eprintln!(
@@ -269,6 +283,8 @@ impl ProgramCache {
         word(&mut bytes, H_MCAST_SITES, module.mcast_sites);
         word(&mut bytes, H_COORDS, module.coords);
         word(&mut bytes, H_IFACE_OFFSET, iface_offset);
+        word(&mut bytes, H_MAP_OFFSET, map_offset);
+        word(&mut bytes, H_MAP_WORDS, crate::mir::COORDS_WORDS as u32);
         word(&mut bytes, H_RECORD_BYTES, record_bytes as u32);
         for (i, (offset, program)) in offsets.iter().zip(programs).enumerate() {
             word(&mut bytes, H_PROG_OFFSET + i as u32, *offset);
@@ -286,6 +302,19 @@ impl ProgramCache {
         for (j, value) in module.iface_words.iter().enumerate() {
             let at = at + 4 * j;
             bytes[at..at + 4].copy_from_slice(&value.to_le_bytes());
+        }
+        // The device's logical-to-physical coordinate map, one packed endpoint
+        // per `(x, y)`; a harvested coordinate is zero and never named.
+        for y in 0..device.rows() as u32 {
+            for x in 0..device.columns() as u32 {
+                let at = map_offset as usize
+                    + 4 * ((y * crate::mir::COORD_COLUMNS + x) as usize);
+                let value = device
+                    .tile_at(x, y)
+                    .map(|tile| u32::from(tile.packed()))
+                    .unwrap_or(0);
+                bytes[at..at + 4].copy_from_slice(&value.to_le_bytes());
+            }
         }
         device.dram_write(address, &bytes)?;
         let record = Record {

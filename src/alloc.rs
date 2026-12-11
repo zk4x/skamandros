@@ -1346,7 +1346,11 @@ pub fn plan_cbs(m: &mut MachineKernel, data_base: u32) -> Result<(), ttStatus> {
     // logical columns are not its physical ones, so a rectangle cannot be
     // computed from the logical span alone.
     let mut arena_end = mcast_end;
-    if !m.mcast.is_empty() {
+    {
+        // Every module carries the device's logical-to-physical map, not only
+        // a multicast one: the dispatcher derives a launch's worker set from
+        // the grid in the launch message and this table, so the host never
+        // sends a worker list.
         let at = mcast_end.div_ceil(ALIGN) * ALIGN;
         let bytes = crate::mir::COORDS_WORDS as u32 * 4;
         let end = at

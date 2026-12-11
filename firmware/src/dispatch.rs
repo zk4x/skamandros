@@ -113,10 +113,10 @@ const SETUP_GENERATION: u32 = 0x8000_0000;
 
 // --- the descriptor's fields, from the start of B's dump block ---------------
 
-/// L1 address of the worker list; the list's first word is its length, so the
-/// descriptor never changes with the grid. (Word 1 held that length before the
-/// module switch reused a ring; it is unused.)
-pub const WORKERS: u32 = 0;
+/// L1 address of this module's logical-to-physical coordinate map, set by
+/// `load_module` from the record. The dispatcher derives a launch's worker
+/// tiles from its grid and this map; no worker list crosses PCIe.
+pub const COORDS: u32 = 0;
 /// Words in each argument block.
 pub const ARGS_WORDS: u32 = 2;
 /// The writer's block, as a byte offset from the arguments base.
@@ -135,12 +135,7 @@ pub const DISPATCHER: u32 = 8;
 /// How many argument blocks the module has: the reader's, plus the writer's
 /// when it has one.
 pub const BLOCKS: u32 = 9;
-/// L1 address of the fan-out multicast rectangles (the workers as maximal
-/// rectangles, word-packed as tt-metal's `NOC_MULTICAST_COORD`). The list's
-/// first word is its rectangle count; the two live together so the descriptor
-/// spends one word, not two (`RING_SLOT` owns 16). Zero when the launch is not
-/// dispatchable.
-pub const FAN_RECTS: u32 = 15;
+
 /// L1 address of the pristine CB interface table this worker installs its live
 /// table from. The table cannot ride in the dump block: sixteen CBs fit there,
 /// and this firmware carries 128 (`riscv::cb::COUNT`; tt-metal's
@@ -199,8 +194,11 @@ const H_IFACE_ADDR: u32 = 11;
 const H_IFACE_WORDS: u32 = 12;
 const H_SETUP_L1: u32 = 13;
 const H_SETUP_WORDS: u32 = 14;
+const H_COORDS: u32 = 17;
 const H_IFACE_OFFSET: u32 = 18;
 const H_RECORD_BYTES: u32 = 19;
+const H_MAP_OFFSET: u32 = 38;
+const H_MAP_WORDS: u32 = 39;
 const H_PROG_OFFSET: u32 = 20;
 const H_PROG_WORDS: u32 = 26;
 const H_PROG_L1: u32 = 32;
@@ -273,6 +271,13 @@ pub mod code {
     pub const REPLICATE_IMAGE: u32 = 0x22;
     /// A unicast image write did not issue, or a multicast rectangle is empty.
     pub const REPLICATE_ISSUE: u32 = 0x23;
+    /// The record's coordinate map does not fit the module's L1 table, or the
+    /// map's name for a tile in the launch's grid is zero.
+    pub const MAP_FITS: u32 = 0x24;
+    /// The dispatcher's fan-out pass has no map or an empty grid.
+    pub const MAP_PASS: u32 = 0x25;
+    /// The map's name for a tile the launch's grid names is zero.
+    pub const MAP_TILE: u32 = 0x26;
 }
 
 // --- the regions of the same block ------------------------------------------
@@ -565,7 +570,7 @@ fn slot_at(mb: Mailbox, slot: u32) -> u32 {
 /// and the generation, plus a word of padding so the arrays are 16-byte
 /// aligned. It must equal `device::RING_HEADER_BYTES`; the two files change
 /// together.
-const SLOT_HEADER_BYTES: u32 = 16;
+const SLOT_HEADER_BYTES: u32 = 32;
 
 /// The header of a slot: the tag names the module, so it is read before the
 /// module's argument width is known and cannot follow the arrays.
@@ -828,6 +833,10 @@ pub fn load_module(mb: Mailbox) {
         .unwrap_or_else(|| fail_in(mb, code::SETUP_OVERFLOW));
     let setup_words = header(H_SETUP_WORDS);
     let iface_offset = header(H_IFACE_OFFSET);
+    // Parsed before the programs overwrite the header in L1.
+    let coords = header(H_COORDS);
+    let map_offset = header(H_MAP_OFFSET);
+    let map_words = header(H_MAP_WORDS);
     if iface_words > IFACE_CAPACITY {
         fail_in(mb, code::IFACE_WORDS);
     }
@@ -855,6 +864,14 @@ pub fn load_module(mb: Mailbox) {
     if iface_words != 0 {
         dram_read(mb, hi, lo.wrapping_add(iface_offset), iface_addr, 4 * iface_words);
     }
+    // The device's logical-to-physical map, from which the dispatcher derives
+    // the worker set of every launch.
+    if map_words != 0 && coords == 0 {
+        fail_in(mb, code::MAP_FITS);
+    }
+    if map_words != 0 {
+        dram_read(mb, hi, lo.wrapping_add(map_offset), coords, 4 * map_words);
+    }
     // The descriptor's per-module constants. The ring's base/depth/stride are
     // the device-wide install's and are not touched; only the writer offset
     // (which follows this module's argument width) moves with the module.
@@ -870,6 +887,7 @@ pub fn load_module(mb: Mailbox) {
     // arrives in the ring slot's tag, so this core repoints its own descriptor
     // here, from the record it just read, instead of the host restaging it.
     put(mb, BLOCKS, if flags & FLAG_WRITER != 0 { 2 } else { 1 });
+    put(mb, COORDS, coords);
     // The launch messages name the programs that are now in L1. The host
     // staged the same addresses for its full install; on a module switch they
     // are the only words that change.
@@ -989,41 +1007,85 @@ pub fn run_setup(mb: Mailbox, generation: u32) {
 /// word that lets a worker read its arguments. `slot` is the ring slot the
 /// blocks belong to, which each worker's B needs to point its own roles at the
 /// same arrays; [`RING_NONE`] when the module has no ring.
-/// One fan-out message to every worker: one multicast per rectangle (a
-/// one-tile rectangle is a unicast, as tt-metal sends a single-core kernel
-/// group), then a wait for every acknowledgement. The rectangles are the
-/// host-staged maximal partition of the worker set, the same one the executor
-/// images use, so a grid whose dispatcher sits in its first row fans out as two
-/// multicasts instead of 119 unicast writes.
-fn fan_send(mb: Mailbox, src: u32, len: u32, fail: u32) {
-    let rects = get(mb, FAN_RECTS);
-    if rects == 0 {
-        fail_in(mb, fail);
+/// One fan-out pass: write `len` bytes from `src` in this tile's L1 to `src`
+/// on every tile of the launch's grid. The grid is logical; the physical
+/// endpoint comes from this module's coordinate map (`load_module`), so the
+/// host sends a grid, never a worker list. The root (logical `(0,0)`) is this
+/// tile and is skipped. The pass returns only after every write has been
+/// acknowledged, so the pass that follows cannot outrun the bytes it reads.
+///
+/// The destinations are regrouped into maximal runs of contiguous physical x
+/// in one physical row, and each run is one multicast (a one-tile run is a
+/// unicast) -- the same split the host's `worker_rectangles` makes, and the
+/// form tt-metal's dispatch uses for a kernel group's core ranges
+/// (`ProgramBinaryCommandGenerator`, `tt_metal/impl/program/dispatch.cpp:1735`).
+/// The map is a permutation, so a logical row is not necessarily a physical
+/// row; sorting the endpoints and merging adjacent ones is what makes the
+/// split independent of how the chip was mapped.
+fn fan_pass(mb: Mailbox, src: u32, len: u32, grid_x: u32, grid_y: u32, fail: u32) {
+    /// Columns in the coordinate map (`crate::mir::COORD_COLUMNS`).
+    const MAP_COLUMNS: u32 = 16;
+    /// The largest grid on Blackhole is 12x10; one slot of headroom.
+    const MAX_TILES: usize = 121;
+    let map = get(mb, COORDS);
+    if map == 0 || grid_x == 0 || grid_y == 0 {
+        fail_in(mb, code::MAP_PASS);
     }
-    // SAFETY: the list's count word, which the host staged with the rectangles.
-    let count = unsafe { l1_read32(u64::from(rects)) };
-    if count == 0 {
-        fail_in(mb, fail);
+    let count = grid_x.wrapping_mul(grid_y);
+    if count > MAX_TILES as u32 {
+        fail_in(mb, code::MAP_PASS);
+    }
+    // The launch's physical endpoints, minus this tile (the root).
+    let mut tiles = [0u32; MAX_TILES];
+    let mut n = 0usize;
+    for y in 0..grid_y {
+        for x in 0..grid_x {
+            if x == 0 && y == 0 {
+                continue;
+            }
+            // SAFETY: one word of the map this module loaded into its own L1.
+            let packed = unsafe { l1_read32(u64::from(map) + 4 * u64::from(y * MAP_COLUMNS + x)) };
+            if packed == 0 {
+                fail_in(mb, code::MAP_TILE);
+            }
+            tiles[n] = packed;
+            n += 1;
+        }
+    }
+    // Insertion sort by the packed `x | y << 6`: rows in order, then x.
+    for i in 1..n {
+        let value = tiles[i];
+        let mut j = i;
+        while j > 0 && tiles[j - 1] > value {
+            tiles[j] = tiles[j - 1];
+            j -= 1;
+        }
+        tiles[j] = value;
     }
     let me = crate::noc::me(Niu::Noc0);
     let me_hi = u32::from(me.0) | (u32::from(me.1) << 6);
     let mut target = wr_acks();
-    for r in 0..count {
-        // SAFETY: word `r` of the rectangle list the host staged, whose length
-        // is `count`, after the list's count word.
-        let rect = unsafe { l1_read32(u64::from(rects) + 4 * (u64::from(r) + 1)) };
-        let dests = rect_tiles(rect);
-        if dests == 0 {
-            fail_in(mb, fail);
+    let mut i = 0usize;
+    while i < n {
+        let (x0, y0) = (tiles[i] & 0x3F, (tiles[i] >> 6) & 0x3F);
+        let mut j = i + 1;
+        while j < n
+            && (tiles[j] >> 6) & 0x3F == y0
+            && tiles[j] & 0x3F == (tiles[j - 1] & 0x3F) + 1
+        {
+            j += 1;
         }
-        if dests == 1 {
-            let x = ((rect >> 12) & 0x3F) as u8;
-            let y = ((rect >> 18) & 0x3F) as u8;
+        let x1 = tiles[j - 1] & 0x3F;
+        if j - i == 1 {
             if noc::issue(
                 Niu::Noc0,
                 &Command::Write {
                     from_local: src,
-                    to: Endpoint { x, y, addr: src },
+                    to: Endpoint {
+                        x: x0 as u8,
+                        y: y0 as u8,
+                        addr: src,
+                    },
                     len,
                 },
                 me,
@@ -1033,15 +1095,13 @@ fn fan_send(mb: Mailbox, src: u32, len: u32, fail: u32) {
             {
                 fail_in(mb, fail);
             }
-            target = target.wrapping_add(1);
         } else {
+            let rect = x1 | (y0 << 6) | (x0 << 12) | (y0 << 18);
             mcast(src, src, len, rect, me_hi);
-            target = target.wrapping_add(dests);
         }
+        target = target.wrapping_add((j - i) as u32);
+        i = j;
     }
-    // Every acknowledgement, not merely "accepted": the generation that
-    // follows is the release, so every byte must have landed. Wrap-safe: the
-    // hardware counter and the target are both 32-bit and advance together.
     loop {
         publish();
         if wr_acks() == target {
@@ -1080,28 +1140,29 @@ pub fn patch_args_tile(mb: Mailbox) {
     publish();
 }
 
-/// Fan this launch out to the workers: their argument blocks, then the ring
-/// tag, then the generation, each as multicasts over the worker rectangles.
+/// Fan this launch out to the tiles of its grid: the argument blocks, the
+/// slot-and-module tag, then the generation. The grid is in the launch record
+/// (`{kernel address, grid, args}`); the worker tiles are derived on this core
+/// from the module's coordinate map. Every pass is drained before the next, so
+/// the generation is the word that lets a worker read its arguments.
 ///
 /// Returns how many workers were started, which is what [`join_workers`] waits
-/// for. Each pass is acknowledged before the next, so a worker cannot read a
-/// half-written block: the generation is the word that lets it read its
-/// arguments. The per-worker tile word is not sent (one block goes to all); each
-/// worker patches its own in [`patch_args_tile`]. `slot` is the ring slot the
-/// blocks belong to; [`RING_NONE`] when the module has no ring.
+/// for. A one-tile grid starts nobody: this core is the kernel.
 pub fn fan_out(mb: Mailbox, slot: u32) -> u32 {
-    // The list's first word is its length, so the descriptor carries only the
-    // list's address and a grid change never rewrites the descriptor. A
-    // one-tile grid's list is a zero count and fans out to nobody.
-    let list = u64::from(get(mb, WORKERS));
-    if list == 0 {
+    // Only the dispatcher starts the grid. A worker's descriptor names the same
+    // device-wide ring and it can name the slot the fan-out gave it, so the
+    // ring's presence is not the test; being somebody's worker is.
+    if slot == RING_NONE || is_worker(mb) || !ring_active(mb) {
         return 0;
     }
-    // SAFETY: the list's count word, staged by the host (or by this core on a
-    // previous grid) inside this tile's kernel config block.
-    let count = unsafe { l1_read32(list) };
-    if count == 0 {
-        return 0;
+    let record = record_at(mb, slot);
+    // SAFETY: the launch record's grid words, inside this tile's kernel
+    // config block and published by the slot's generation.
+    let (grid_x, grid_y) = unsafe {
+        (l1_read32(u64::from(record) + 12), l1_read32(u64::from(record) + 16))
+    };
+    if grid_x == 0 || grid_y == 0 {
+        fail_in(mb, code::MAP_PASS);
     }
     let args_words = get(mb, ARGS_WORDS);
     if args_words > SCRATCH_CAPACITY {
@@ -1114,15 +1175,6 @@ pub fn fan_out(mb: Mailbox, slot: u32) -> u32 {
     // reported is cleared here, before this fan-out can start one.
     put(mb, DONE_AT, 0);
     publish();
-    let mut started = 0u32;
-    for i in 0..count {
-        // SAFETY: worker `i` of the list, after its count word; the host
-        // staged `count` workers.
-        let worker = unsafe { l1_read32(list + 4 * (u64::from(i) + 1)) };
-        if worker != get(mb, SELF) {
-            started += 1;
-        }
-    }
     if args_words != 0 {
         for block_index in 0..get(mb, BLOCKS) {
             let block = if block_index == 0 {
@@ -1130,29 +1182,26 @@ pub fn fan_out(mb: Mailbox, slot: u32) -> u32 {
             } else {
                 args_at.wrapping_add(writer_offset)
             };
-            fan_send(mb, block, 4 * args_words, code::FANOUT_BLOCK);
+            fan_pass(mb, block, 4 * args_words, grid_x, grid_y, code::FANOUT_BLOCK);
         }
     }
     // The slot index and the module tag, before any generation: each worker's
-    // B repoints its own roles at the same per-generation arrays and loads the
-    // module the slot belongs to. Words 16..19 are the ring slot, the module id
-    // and the record's endpoint/offset, contiguous and 16-byte aligned.
-    if slot != RING_NONE && ring_active(mb) {
-        put(mb, RING_SLOT, slot);
-        publish();
-        fan_send(mb, at(mb, RING_SLOT), 16, code::FANOUT_TAG);
-    }
+    // B repoints its own roles at the same arrays and loads the module the slot
+    // belongs to. Words 16..19 are contiguous and 16-byte aligned.
+    put(mb, RING_SLOT, slot);
+    publish();
+    fan_pass(mb, at(mb, RING_SLOT), 16, grid_x, grid_y, code::FANOUT_TAG);
     // The generation each worker is to see is the one this launch put in this
-    // tile's own mailbox, so the NoC reads it from there: an L1 copy's two
-    // addresses must be congruent mod 16, and the mailbox word is both the
-    // source and the target offset.
-    fan_send(
+    // tile's own mailbox; an L1 copy's two addresses must be congruent mod 16.
+    fan_pass(
         mb,
         Mailbox::b().generation() as u32,
         4,
+        grid_x,
+        grid_y,
         code::FANOUT_GENERATION,
     );
-    started
+    grid_x.wrapping_mul(grid_y).wrapping_sub(1)
 }
 
 /// Wait until `target` workers have reported this launch complete.

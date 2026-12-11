@@ -530,10 +530,6 @@ const GROUPS_STRIDE: u32 = 0x200;
 // executor never writes, because it has no `Dst` to dump. `firmware/src/
 // dispatch.rs` holds the same field numbers and the regions of the block; the
 // two must be changed together.
-/// L1 address of this tile's fan-out list ([`groups_at`]); the list's first
-/// word is its length, so a grid change never rewrites the descriptor. (Word 1
-/// held that length before the module switch reused a ring; it is unused.)
-const DESC_WORKERS: u32 = 0;
 /// Words in each argument block.
 const DESC_ARGS_WORDS: u32 = 2;
 /// The writer's block, as a byte offset from [`args_reader`].
@@ -564,12 +560,6 @@ const DESC_RING_DEPTH: u32 = 12;
 const DESC_RING_STRIDE: u32 = 13;
 /// The writer's array, as a byte offset from a slot's reader array.
 const DESC_RING_WRITER_OFFSET: u32 = 14;
-/// L1 address of this grid's fan-out multicast rectangles (the workers as
-/// maximal rectangles, `[x_start, y_start, x_end, y_end]` word-packed), the
-/// same partition the executor images use. The list's first word is its
-/// rectangle count. Zero when the launch is not dispatchable (the host starts
-/// every tile).
-const DESC_FAN_RECTS: u32 = 15;
 /// The module's DRAM record id, what the dispatcher compares with the one it
 /// last loaded (`firmware/src/dispatch.rs`, `MODULE_ID`). Zero never loads.
 const DESC_MODULE_ID: u32 = 17;
@@ -1611,76 +1601,11 @@ fn run_begin(
         );
         return Err(ttStatus::TT_ERROR_PROGRAM_AREA_SIZE);
     }
-    // One fan-out list: every non-root tile, started by the root and reporting
-    // to it. A single level is the general rule -- a site's descriptor names its
-    // own coordinate and the grid's root, and nothing about it depends on the
-    // grid -- so the same tile stays configured across a grid change. The cost
-    // is one core issuing every worker's block and generation: ~40 us of NoC
-    // issues at 120 tiles on card 0, against a launch that runs 1.4-2.3 ms, and
-    // it is paid by the dispatcher, not by the host per site.
-    //
-    // The list is packed NoC endpoints (`endpoint_of`): physical coordinates,
-    // which is what a NoC request names, not the logical grid a module sees.
-    let mark = timing.started();
+    // The root is the grid's first tile. The worker set is not built here:
+    // the launch message carries the grid, and the dispatcher derives every
+    // worker from the module's coordinate map (`firmware/src/dispatch.rs`,
+    // `fan_pass`).
     let root = endpoint_of(tiles[0].1);
-    // The worker list and fan-out rectangles are a function of the grid alone,
-    // so a repeated grid reuses the ones this process built last.
-    let cached_plan = device
-        .grid_plan(grid)
-        .map(|(workers, rects)| (workers.to_vec(), rects.to_vec()));
-    let (worker_list, fan_rect_words) = match cached_plan {
-        Some(plan) => plan,
-        None => {
-            // The list's first word is its length, so the descriptor carries
-            // only its address and a grid change is one store, not three: the
-            // root reads the count from the list itself (tt-metal's kernel
-            // group is a count beside its cores for the same reason).
-            let mut workers: Vec<u32> = Vec::with_capacity(tiles.len());
-            workers.push((tiles.len() - 1) as u32);
-            workers.extend(tiles.iter().skip(1).map(|(_, tile)| endpoint_of(*tile)));
-            // The same worker set as maximal rectangles, for the fan-out's multicasts:
-            // one word per rectangle, `x_end | y_end << 6 | x_start << 12 | y_start << 18`
-            // (tt-metal's `NOC_MULTICAST_COORD`). The workers are not a rectangle when
-            // the dispatcher is inside the grid's first row (it is excluded here), so a
-            // 12x10 grid is two rectangles, not one.
-            let fan_workers: Vec<NocCoord> = tiles.iter().skip(1).map(|(_, tile)| *tile).collect();
-            let fan_rects = crate::device::worker_rectangles(&fan_workers);
-            // One word of count, then one word per rectangle: the descriptor has a
-            // single free word (`RING_SLOT` owns 16), so the count lives in the list.
-            let mut rects: Vec<u32> = Vec::with_capacity(1 + fan_rects.len());
-            rects.push(fan_rects.len() as u32);
-            rects.extend(fan_rects.iter().map(|[x0, y0, x1, y1]| {
-                u32::from(*x1)
-                    | (u32::from(*y1) << 6)
-                    | (u32::from(*x0) << 12)
-                    | (u32::from(*y0) << 18)
-            }));
-            if rects.len() as u64 * 4 + u64::from(GROUPS_STRIDE)
-                > u64::from(crate::device::GROUPS_BYTES)
-            {
-                eprintln!(
-                    "libskamandros: the {} fan-out rectangles of grid {}x{} need {} bytes after the {GROUPS_STRIDE}-byte list, more than the {}-byte list region",
-                    fan_rects.len(),
-                    grid[0],
-                    grid[1],
-                    rects.len() * 4,
-                    crate::device::GROUPS_BYTES,
-                );
-                return Err(ttStatus::TT_ERROR_PROGRAM_AREA_SIZE);
-            }
-            device.note_grid_plan(grid, workers.clone(), rects.clone());
-            (workers, rects)
-        }
-    };
-    timing.add("grid plan", mark);
-    if u64::from(GROUPS_STRIDE) > u64::from(crate::device::GROUPS_BYTES) {
-        eprintln!(
-            "libskamandros: the fan-out list needs {} bytes, more than the {}-byte list region",
-            GROUPS_STRIDE,
-            crate::device::GROUPS_BYTES
-        );
-        return Err(ttStatus::TT_ERROR_PROGRAM_AREA_SIZE);
-    }
     // The tile whose B fans the next launch out from: the grid's first tile,
     // whose B is resident like every other tile's. It costs no tile of the
     // grid, which is the point -- tt-metal's dispatcher takes a whole column,
@@ -1691,12 +1616,14 @@ fn run_begin(
     let dispatchable = interface.len() as u32 <= IFACE_TABLE_BYTES / 4
         && args_words as u32 <= DESC_SCRATCH_CAPACITY;
     // The device-wide ring is one region at the staging base; a module needs
-    // its argument width to fit the installed slots, and a module with a
-    // collective or a coordinate table needs the L1 tables staged beside its
-    // programs. Those tables are host-written once, outside the DRAM record,
-    // so the ring may carry such a module only when it is the module that
-    // staged them (`ring.module`); another module over the same ring has no
-    // tables of its own. The grid is *not* part of the test: a tile's
+    // its argument width to fit the installed slots, and a module with
+    // multicast sites needs those L1 tables staged beside its programs. Those
+    // tables are host-written once, outside the DRAM record, so the ring may
+    // carry such a module only when it is the module that staged them
+    // (`ring.module`); another module over the same ring has no sites of its
+    // own. The coordinate table is in the DRAM record and `load_module` reads
+    // it per module, so it does not tie the ring to a module. The grid is
+    // *not* part of the test: a tile's
     // descriptor names its own coordinate and the root, so the same installed
     // ring carries every grid over tiles that are already configured. A grid
     // that reaches a tile not yet configured stages that tile once, in the
@@ -1707,7 +1634,7 @@ fn run_begin(
     // installed ring's, so a module fits it when its argument width does.
     let compatible = |ring: crate::device::Ring| {
         (args_words as u32) <= ring.args_words
-            && ((module.mcast_sites == 0 && module.coords == 0) || ring.module == fingerprint)
+            && (module.mcast_sites == 0 || ring.module == fingerprint)
     };
     let ring_reuse = dispatchable && !dispatch_disabled() && device.ring().is_some_and(compatible);
     // Only one full installation's ring/descriptor may exist at a time. A
@@ -1999,9 +1926,12 @@ fn run_begin(
         // record tag is staged here, before `RING_BASE` makes the ring visible.
         let mark = timing.started();
         if dispatchable {
+            // The whole slot header: module tag, a zero generation (written
+            // last, after `RING_BASE`), and the grid the dispatcher derives
+            // its worker set from.
             device.write_words(
                 u64::from(ring_tag_hi_at(ring, 0)),
-                &[record.endpoint, record.offset as u32],
+                &[record.endpoint, record.offset as u32, 0, grid[0], grid[1], 0, 0, 0],
             )?;
             // The descriptor below turns the ring on, and the tag is ordered
             // before it by the fence before `RING_BASE` below: no host poll is
@@ -2013,15 +1943,9 @@ fn run_begin(
         // CB interface table. It lives in B's dump block, which its executor
         // never writes (`firmware/src/dispatch.rs` has the same field numbers).
         let mark = timing.started();
-        // The root is the grid's first tile and fans out to every worker; every
-        // other tile fans out to nobody and reports to the root. That shape is
-        // the same for every grid, which is what lets a tile stay configured.
-        let (list_slot, parent) = if index == 0 {
-            (0usize, 0u32)
-        } else {
-            (usize::MAX, root)
-        };
-        let list = if index == 0 { Some(&worker_list) } else { None };
+        // The root reports to nobody; every other tile reports to it. The
+        // worker set itself is the dispatcher's, from the grid and the map.
+        let parent = if index == 0 { 0u32 } else { root };
         let setup = if compute && !module.blackhole().setup.is_empty() {
             (
                 slots[SLOT_SETUP as usize],
@@ -2031,10 +1955,6 @@ fn run_begin(
             (0, 0)
         };
         let mut desc = vec![0u32; DESC_FIELDS as usize];
-        // The root's worker list is at a fixed L1 address; the list carries
-        // its own length, so the descriptor never changes with the grid. A
-        // worker tile has no list.
-        desc[DESC_WORKERS as usize] = if index == 0 { groups_at } else { 0 };
         desc[DESC_ARGS_WORDS as usize] = args_words as u32;
         desc[DESC_WRITER_OFFSET as usize] = writer_offset(args_words as u32);
         desc[DESC_IFACE_WORDS as usize] = interface.len() as u32;
@@ -2051,13 +1971,6 @@ fn run_begin(
         desc[DESC_SETUP_ADDR as usize] = setup.0;
         desc[DESC_SETUP_WORDS as usize] = setup.1;
         desc[DESC_BLOCKS as usize] = 1 + u32::from(!module.blackhole().writer.is_empty());
-        // A fixed address too; the list's first word is the rectangle count,
-        // and a one-tile grid's list holds zero so `fan_out` never reads it.
-        desc[DESC_FAN_RECTS as usize] = if dispatchable {
-            groups_at + GROUPS_STRIDE
-        } else {
-            0
-        };
         desc[DESC_SELF as usize] = endpoint_of(*tile);
         // Zero on the root: it reports to nobody, and a tile that reports
         // increments its parent's completion counter. **Zero on every tile of a
@@ -2144,32 +2057,11 @@ fn run_begin(
             }
             device.stage_words(u64::from(module.mcast_base), &words)?;
             device.note_site(module.mcast_base, module.mcast_sites);
-            // The logical-to-physical map a rectangle or a neighbour is named
-            // from. It is a property of the chip, not of the launch, so it is
-            // staged with the programs; a coordinate the grid cannot hold
-            // reads zero and is never named by a verified program.
-            let mut table = vec![0u32; crate::mir::COORDS_WORDS];
-            for y in 0..crate::mir::COORD_ROWS {
-                for x in 0..crate::mir::COORD_COLUMNS {
-                    let at = (y * crate::mir::COORD_COLUMNS + x) as usize;
-                    if let Ok(tile) = device.tile_at(x, y) {
-                        table[at] = u32::from(tile.packed());
-                    }
-                }
-            }
-            device.stage_words(u64::from(module.coords), &table)?;
+            // The coordinate map is in the module's DRAM record now and is
+            // loaded with the programs (`load_module`); the host stages only
+            // the multicast sites.
         }
-        if let Some(list) = list {
-            device.stage_words(
-                u64::from(groups_at + list_slot as u32 * GROUPS_STRIDE),
-                list,
-            )?;
-            // The fan-out rectangles ride beside the worker list, after its
-            // `GROUPS_STRIDE`-byte slot. Only the root fans out, so only it
-            // holds them.
-            device.stage_words(u64::from(groups_at + GROUPS_STRIDE), &fan_rect_words)?;
-        }
-        timing.add("tile tables+list", mark);
+        timing.add("tile tables", mark);
 
         let mark = timing.started();
         // Name every program of the launch. The words themselves come from the
@@ -2260,45 +2152,7 @@ fn run_begin(
     // site's, not one per site, and the fan-out writes every worker's arguments
     // and generation over the NoC.
     if ring_reuse {
-        if worker_list.len() as u64 * 4 > u64::from(GROUPS_STRIDE) {
-            eprintln!(
-                "libskamandros: the {} workers of grid {}x{} need {} bytes of list, more than the {GROUPS_STRIDE}-byte list region",
-                worker_list.len(),
-                grid[0],
-                grid[1],
-                worker_list.len() * 4,
-            );
-            return Err(ttStatus::TT_ERROR_PROGRAM_AREA_SIZE);
-        }
-        if fan_rect_words.len() as u64 * 4 + u64::from(GROUPS_STRIDE)
-            > u64::from(crate::device::GROUPS_BYTES)
-        {
-            eprintln!(
-                "libskamandros: the {} fan-out rectangles of grid {}x{} need {} bytes after the {GROUPS_STRIDE}-byte list, more than the {}-byte list region",
-                fan_rect_words[0],
-                grid[0],
-                grid[1],
-                fan_rect_words.len() * 4,
-                crate::device::GROUPS_BYTES,
-            );
-            return Err(ttStatus::TT_ERROR_PROGRAM_AREA_SIZE);
-        }
         device.select(dispatcher);
-        let mark = timing.started();
-        // The list and rectangles are a function of the grid, and the staging
-        // cache compares them word by word when they are unchanged. The
-        // comparison is the whole cost here (the writes are zero bytes), so a
-        // launch of the grid the dispatcher already holds the plan for skips
-        // it. A new installation stages them and records the grid.
-        if device.root_plan() != Some(grid) {
-            // The list carries its own count and the descriptor's two
-            // addresses are fixed, so a grid change is these two stores and
-            // no descriptor write.
-            device.stage_words(u64::from(groups_at), &worker_list)?;
-            device.stage_words(u64::from(groups_at + GROUPS_STRIDE), &fan_rect_words)?;
-            device.note_root_plan(grid);
-        }
-        timing.add("root list", mark);
         timing.finish("grid prepare");
         // The ring is reused, so nothing of this module is staged -- but the
         // *plan* on these tiles is this module's (the cbs and interface tables
@@ -2325,10 +2179,11 @@ fn run_begin(
         device.select(dispatcher);
         if debug_enabled() {
             eprintln!(
-                "libskamandros: staging launch from root ({}, {}): {} workers, dispatchable {}",
+                "libskamandros: staging launch from root ({}, {}): grid {}x{}, dispatchable {}",
                 dispatcher.x(),
                 dispatcher.y(),
-                worker_list.len(),
+                grid[0],
+                grid[1],
                 dispatchable
             );
         }
@@ -2368,7 +2223,6 @@ fn run_begin(
             device.write32(u64::from(ring_generation_at(ring, 0)), generation)?;
             device.l1_fence()?;
             device.stage_words(descriptor_at(DESC_RING_WPTR), &[1])?;
-            device.note_root_plan(grid);
             device.advance_ring(1);
             crate::device::note_launch(crate::device::LaunchRecord {
                 seq: 0,
@@ -2522,7 +2376,7 @@ fn dispatch_launch(
     let mark = timing.started();
     let generation = device.next_generation();
     // The generation is the header's third word (after the two tag words).
-    let generation_at = (crate::device::RING_HEADER_BYTES - 8) as usize;
+    let generation_at = 8;
     let cached = if tensors_live(device, module, params) {
         device.cached_slot_image(module.hash, params, grid, dispatcher)
     } else {
@@ -2533,16 +2387,25 @@ fn dispatch_launch(
         None => {
             let [args, writer_args] =
                 args_for(device, module, params, grid, dispatcher)?.map(|(_, v)| v);
-            // One launch record: the header (module tag and a zero generation,
-            // patched per launch), then the two argument arrays with the
-            // reader's padding to the writer's offset.
+            // One launch record: the header (module tag, a zero generation
+            // patched per launch, and the grid), then the two argument arrays
+            // with the reader's padding to the writer's offset.
             let mut words =
                 Vec::with_capacity((crate::device::RING_HEADER_BYTES + 2 * writer) as usize / 4);
-            words.extend_from_slice(&[record.endpoint, record.offset as u32, 0, 0]);
+            words.extend_from_slice(&[
+                record.endpoint,
+                record.offset as u32,
+                0,
+                grid[0],
+                grid[1],
+                0,
+                0,
+                0,
+            ]);
             words.extend_from_slice(&args);
-            words.resize(4 + writer as usize / 4, 0);
+            words.resize(8 + writer as usize / 4, 0);
             words.extend_from_slice(&writer_args);
-            words.resize(4 + 2 * writer as usize / 4, 0);
+            words.resize(8 + 2 * writer as usize / 4, 0);
             let mut bytes: Vec<u8> = words.iter().flat_map(|w| w.to_le_bytes()).collect();
             bytes.resize(bytes.len().next_multiple_of(32), 0);
             device.note_slot_image(module.hash, params, grid, dispatcher, bytes.clone());
