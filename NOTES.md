@@ -9168,3 +9168,37 @@ no `PANICKED`, no refused read, no wedge marker. Both tests that had failed —
 `a_striped_page_past_two_gibibytes_is_addressed_by_its_page_index` — pass. The
 only red is `error_reasons`, the known 16 `abi.rs` `fail_reason` sites, which
 was red on the simulator before this run.
+
+## The row's uniform data hides a stale config base, and tt-metal's plain store is not the removable sync (sim)
+
+The per-page cost is the unpack stream: two `STALLWAIT`s and a `WaitUnpacker`
+drain per tile of every `load` (`emit_cb_base`). tt-metal writes the same
+unpacker base word with a plain store, not `WRCFG`: `get_cfg_pointer()` hands
+the thread the backend bank at `TENSIX_CFG_BASE` (`ckernel.h:369-377`;
+`tensix.h:73`) and `_llk_unpack_configure_addresses_` is
+`cfg[THCON_SEC0_REG3_Base_address_ADDR32] = address_a`
+(`llk_unpack_common.h:361-380`). A pass (`optimize::config_store`) rewrote the
+`SETDMAREG` lo/hi, scalar drain, `WRCFG`, `Nop`, `CONFIG_BUSY` group into
+`Li TENSIX_CFG_BASE` + `Sw` and kept one `STALLWAIT` (C10, tt-metal's
+`TRISC_CFG`, `ckernel_instr_params.h:291`).
+
+**The simulator rejects it on non-uniform data.** `an_f32_transpose_runs_on_the_simulator`
+got 280 where 24 is wanted, first at element 1024: the second loop iteration
+unpacked from the previous face's base (+1 KiB, 64 16 B units), i.e. the store
+did not reach the word the unpacker read. `a_loop_body_whose_last_op_is_a_store_lands_it`
+loses 768 of 2048. The benchmark row stayed **exact** because every A page in a
+row is identical and B is all ones, so a stale base reads the same value except
+at the last k block: **the row cannot validate a config-write change**, and the
+earlier "row exact with the store" datum proves nothing. Reverted; `WRCFG`
+stays. Whether the Tensix thread's scalar store reaches the bank on silicon is
+unsettled (tt-metal does it, ttsim does not model it), and it cannot be gated.
+
+The per-tile synchronization difference that remains is the context pair, not
+the write mechanism: `wait_for_next_context(2)` and
+`semaphore_post`/`t6_semaphore_get(UNPACK_SYNC = 5)` around one `UNPACR` + MOP,
+with the base written into the other context
+(`THCON_SEC0/1_REG3_Base_cntx1_address`) and selected by
+`SETC16 UNPACK_MISC_CFG_CfgContextOffset_0 = 0x0101` / `0x0000`
+(`cunpack_common.h:163-180`, `llk_unpack_AB_matmul.h:389-427`). Reproducing it
+needs the unpacker's context counter, which the sim does not model; it is a card
+experiment, and it must be validated on a non-uniform program, never the row.
