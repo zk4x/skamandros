@@ -8621,3 +8621,48 @@ buffers -- the launch's written-buffer conflict stall -- so the wall is the
 number to read.) Sim e2e 141/0 and lib 238/0 before the card run; the earlier
 instrumented card run is not the datum (each timing `eprintln!` costs several
 microseconds on the launch path).
+
+### The launch message is one store: the write pointer is gone, 23.5 us (card)
+
+The one per-launch PCIe message is now literally one store. The record's
+generation is its last word, in the same store as the kernel address, the grid
+and the two argument arrays, so its arrival is the publication and there is no
+second store to say the slot is full. `device::write_record_and_pointer` and
+`DESC_RING_WPTR`/`RING_WPTR` are deleted; the install no longer seeds a write
+pointer; `ring_next` polls the slot's generation word instead.
+
+Two conditions make it correct:
+
+1. **The generation's offset is fixed per ring.** The record's width is the
+   width of the module that installed the ring (`compatible` now requires
+   equality, not `<=`), so the card finds a slot's generation at `header +
+   ring_record_bytes(width) - 4` before it trusts any slot word. Changing the
+   module's width installs a new ring.
+2. **Only the dispatcher consumes the ring.** The write pointer was the guard
+   that stopped a tile from reading its own L1 copy of a slot; without it, in a
+   process that had run an earlier module, a worker's slot word (old arrays,
+   old width) looked filled and it replayed a launch with the dispatcher's
+   argument block. The pair test failed deterministically with
+   `noc_cmd_ctrl: write: src_tile_id=0x0` -- the worker (2,2) framing its NoC
+   write from (1,2), the dispatcher's coordinate, because its own
+   `patch_args_tile` had run before the fan-out's multicast overwrote it. A
+   worker now wakes only on the fan-out generation (`!is_worker` in the idle
+   loop's ring branch). A fresh install also rewrites the card-owned descriptor
+   words (`COORDS`, `RESIDENT`, `RESIDENT_HI/LO`) uncached: the staged-write
+   shadow sees only the host's old zero, not the card's write, so a ring
+   replacement used to keep the previous module's resident tag and map.
+
+Datum: sim e2e 141/0/49 ignored; `a_repeat_launch` 3/0 (red before the seam
+fix); the byte gate full 256 B == cached 256 B (one record).
+Card, debug library, `tests/module_change.rs` (200 launches, one process):
+
+```
+module change, ttLaunch (install+start+wait): min 14.308, median 23.467, mean 22.000, max 27.772 us
+module change, queue submit (install+start): median  6.259 us
+module change, queue wait (device):          median 15.393 us
+```
+
+23.467 us against the 30 us bar, down from 24.195 after unit 2 and 29.700 at
+the first gate. The record is 32 B larger (the 32-byte header versus the old
+12-byte tag+generation at the slot base), but it is one store and one fence
+fewer; the submit fell from 6.83 to 6.26 us.

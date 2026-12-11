@@ -631,11 +631,12 @@ pub fn slot_tag(mb: Mailbox, slot: u32) {
     publish();
 }
 
-/// The next queued slot, if any: the slot at B's own read pointer, once the
-/// host's write pointer says it has been filled. The ring is consumed in the
-/// order the host filled it, so a generation whose store is still in flight is
-/// waited for and never skipped; a scan for the smallest visible generation
-/// could take a later slot and then treat the earlier ones as already run.
+/// The next queued slot, if any: the slot at B's own read pointer, once its
+/// generation word (the record's last word) is newer than the generation B last
+/// ran. The ring is consumed in the order the host filled it, so a slot whose
+/// store is still in flight (its last word not yet visible) is waited for and
+/// never skipped; a scan for the smallest visible generation could take a later
+/// slot and then treat the earlier ones as already run.
 ///
 /// tt-metal's consumer advances `launch_msg_rd_ptr` the same way
 /// (`tt_metal/hw/firmware/src/tt-1xx/brisc.cc:536-545,572-573`).

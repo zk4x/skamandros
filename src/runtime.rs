@@ -1925,7 +1925,7 @@ fn run_begin(
         // The ring's own words before the descriptor that turns the ring on.
         // Nothing is zeroed: a slot's generation word is only read once the
         // host publishes that slot (B's read pointer reaches it only after the
-        // write pointer does, and the write pointer is staged to zero here),
+        // host wrote the slot's record, whose last word is the generation),
         // so a stale generation is never consumed. The generation the host
         // writes into slot 0 is made higher than every done word the
         // dispatcher's ring still holds (`seed_generation` below), so a stale
@@ -2028,7 +2028,7 @@ fn run_begin(
             // Clear every slot's generation word *before* the ring is visible.
             // L1 still holds whatever the previous installation left at these
             // offsets, and the consumer reads a slot's generation as soon as its
-            // write pointer names it; a stale word must not be queued work. The
+            // read pointer names it; a stale word must not be queued work. The
             // offset follows the record's layout, so every slot's word is
             // cleared rather than slot 0's alone.
             if index == 0 {
