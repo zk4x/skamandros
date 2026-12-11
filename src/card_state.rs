@@ -14,7 +14,7 @@
 //!
 //! - `card.wedged` — written (atomically: temp file, then rename) *before* a
 //!   stall returns its error, carrying the wait's word, value, generation, tile,
-//!   program, pid, time and the last progress samples. Nothing removes it except
+//!   program, pid and time. Nothing removes it except
 //!   [`State::clear`], which the `skam card-clear` command runs only after the board is reset
 //!   and the reset is confirmed.
 //! - `card.session` — the session in progress: the pid and start time of the
@@ -55,8 +55,6 @@ pub const RUNNER_FILE: &str = "card.runner";
 /// One line per card run, appended by the wrapper.
 pub const RESULTS_FILE: &str = "card.results";
 
-/// How many progress samples a marker carries, oldest first.
-pub const SAMPLES: usize = 40;
 
 /// Where the state lives unless [`DIR_ENV`] says otherwise.
 ///
@@ -299,10 +297,6 @@ pub struct WedgeStatus {
     pub tile: (u8, u8),
     /// The installed module's hash, when one is known.
     pub program: Option<u64>,
-    /// Free `key value` lines (`status`, `panic`, `ring`, ...).
-    pub detail: Vec<(String, String)>,
-    /// The last [`SAMPLES`] progress-counter samples, oldest first.
-    pub samples: Vec<u32>,
 }
 
 impl WedgeStatus {
@@ -327,15 +321,6 @@ impl WedgeStatus {
         if let Ok(test) = std::env::var(TEST_ENV) {
             out.push_str(&format!("test {test}\n"));
         }
-        for (key, value) in &self.detail {
-            out.push_str(&format!("{key} {value}\n"));
-        }
-        let samples: Vec<String> = self
-            .samples
-            .iter()
-            .map(|value| format!("{value:#010x}"))
-            .collect();
-        out.push_str(&format!("samples {}\n", samples.join(" ")));
         out
     }
 }
@@ -477,8 +462,6 @@ mod tests {
             generation: 903,
             tile: (1, 2),
             program: Some(0xa1b2c3d4),
-            detail: vec![("status".into(), "0x00000001".into())],
-            samples: vec![1, 2, 3],
         }
     }
 
@@ -493,7 +476,6 @@ mod tests {
         assert!(body.contains("wait await_launch (ack)\n"));
         assert!(body.contains("word 0x4152c\n"));
         assert!(body.contains("value 0x00000000\n"));
-        assert!(body.contains("samples 0x00000001 0x00000002 0x00000003\n"));
         // Atomic: no temp file survives a completed write.
         let leftovers: Vec<_> = std::fs::read_dir(state.dir())
             .expect("dir")

@@ -510,42 +510,6 @@ pub const SILICON_LAUNCH_TIMEOUT: std::time::Duration = std::time::Duration::fro
 /// once per word.
 static WEDGED_REPORTED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
-/// How long a launch may make no progress before it is named as stalled.
-///
-/// The outer bound ([`SILICON_LAUNCH_TIMEOUT`]) has to cover the longest launch,
-/// so a wedge inside it is a bare `TT_ERROR_FIRMWARE_TIMEOUT` sixty seconds
-/// later. This is the inner bound: every role bumps its tile's [`PROGRESS`]
-/// counter at each cb page circular-buffer operation, and a wait whose sum across the grid has
-/// not moved for this long is stalled, whatever the launch's total time.
-///
-/// Five seconds is far longer than the gap between two page circular-buffer operations of any
-/// launch this compiler emits — the reader and writer hand off at least one page
-/// per DRAM page (>= 1 KiB, tens of microseconds), and the compute roles'
-/// circular-buffer operations bracket every kernel — and far shorter than the sixty-second outer
-/// bound it is meant to pre-empt. tt-metal's own watchdog fires around one
-/// second; this sits above that so it reports *our* wait with the words that
-/// matter rather than racing the firmware.
-pub const STALL_PROGRESS_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(5);
-
-/// How often a launch wait samples the grid's [`PROGRESS`] sum while it waits.
-///
-/// [`STALL_PROGRESS_TIMEOUT`] is 25 samples at this cadence, and the last 40 are
-/// kept for the wedge marker: eight seconds of history, the stretch just before a
-/// stall. A sample is one read per tile, five times a second, which is nothing
-/// beside the wait's own poll loop and runs only on silicon.
-pub const STALL_SAMPLE_INTERVAL: std::time::Duration = std::time::Duration::from_millis(200);
-
-/// The per-tile progress counter the role programs bump at every cb page
-/// circular-buffer operation (`riscv::cb::push_back`/`pop_front`, `src/riscv.rs`).
-///
-/// One word in the tile's mailbox page, at the same L1 offset on every tile, so
-/// the host reads it with the plain [`Device::read32`] it already uses and no
-/// launch message has to name it. `0x80` is the first free word after the
-/// single-core mailbox's header (`0x00..0x78`), the host's barrier word
-/// (`0x7C`) and the core-info block (`0x100`, `src/mir.rs`), and below the dump
-/// area (`0x2000`).
-pub const PROGRESS: u64 = mailbox::MAILBOX_BASE + 0x80;
-
 /// The launch bound a diagnostic run asks for, `SKAM_LAUNCH_TIMEOUT_MS`.
 ///
 /// The default has to cover the longest kernel, which puts a stuck one past a
@@ -1548,14 +1512,6 @@ pub struct Device {
     /// nothing has planned). A download that ignored it would stage its chunk
     /// on the module's cbs and interface tables.
     module_plan: Option<StagedModule>,
-    /// The CB interface table's L1 address, from the launch's arguments, so a
-    /// timed-out launch can say which buffer each role is waiting on.
-    iface_at: u32,
-    /// The multicast site block's L1 address, so a timed-out launch can print
-    /// the protocol words (arrival, credit, done, trip) each core is stopped on.
-    site_at: u32,
-    /// How many sites that block holds: one per expanded cb pair.
-    site_count: u32,
     /// The tile's data movers, once a bulk host transfer has started them.
     /// `None` until then, and always on the simulator, which serves no host
     /// DMA.
@@ -1677,9 +1633,6 @@ impl Device {
             slot_images: Vec::new(),
             dram_dirty: false,
             module_plan: None,
-            iface_at: 0,
-            site_at: 0,
-            site_count: 0,
             movers: None,
             program_cache: crate::program_cache::ProgramCache::default(),
             host_l1_bytes: 0,
@@ -3248,19 +3201,6 @@ impl Device {
         result
     }
 
-    /// Remember where this launch's CB interface table lives, so a timeout can
-    /// print what each buffer's counters say.
-    pub fn note_iface(&mut self, at: u32) {
-        self.iface_at = at;
-    }
-
-    /// Remember where the multicast site block lives, so a timeout can print
-    /// the protocol words the expanded kernel waits on.
-    pub fn note_site(&mut self, at: u32, count: u32) {
-        self.site_at = at;
-        self.site_count = count;
-    }
-
     /// Is `tile`'s dispatcher descriptor staged in the grid-independent form?
     pub(crate) fn is_configured(&self, tile: NocCoord) -> bool {
         self.configured.contains(&tile)
@@ -3690,14 +3630,7 @@ impl Device {
                 eprintln!(
                     "libskamandros: {status}: no answer at {address:#x} on tile ({x}, {y}) after {limit:?}: the word is static at {value:#010x}"
                 );
-                self.note_stall(
-                    "wait_for".into(),
-                    Some(address),
-                    Some(value),
-                    self.launch_seq,
-                    vec![("bound".into(), format!("{limit:?}"))],
-                    &[],
-                );
+                self.note_stall("wait_for".into(), Some(address), Some(value), self.launch_seq);
                 return Err(status);
             }
             self.clock(CYCLES_PER_POLL);
@@ -3761,107 +3694,6 @@ impl Device {
         // and no slot it left pending will ever be acknowledged.
         self.installed_ring = None;
         first
-    }
-
-    /// One dword of the simulator's model, read through the window without
-    /// [`Device::refuse_if_wedged`]: that latch protects silicon that has
-    /// stopped answering, and the model has nothing to protect. Only the
-    /// simulator's stall dump calls this.
-    fn read32_model(&mut self, at: u64) -> Option<u32> {
-        if !self.link.is_simulated() {
-            return None;
-        }
-        let mut b = [0u8; 4];
-        let tile = self.tile;
-        let window = self.link.poll_window();
-        self.window_read_in(window, tile, at, &mut b).ok()?;
-        Some(u32::from_le_bytes(b))
-    }
-
-    /// A stalled launch on the *simulator*, where reading the model's L1 is
-    /// free: nothing here runs on the card, and the card's rule (no access
-    /// after a wedge) is about silicon that stops answering.
-    fn dump_stall_sim(&mut self, why: &str) {
-        if !self.link.is_simulated() {
-            return;
-        }
-        use tt_isa::arch::blackhole::dataflow;
-        eprintln!("SKAM_SIM {why}: every tile's state, read from the model");
-        let tiles = self.tiles.clone();
-        let site_at = u64::from(self.site_at);
-        let site_count = self.site_count;
-        for tile in tiles {
-            self.select(tile);
-            let word = |d: &mut Device, at: u64| d.read32_model(at).unwrap_or(u32::MAX);
-            let mut line = format!(
-                "SKAM_SIM tile ({}, {}) gen {} status {:#010x} phase {} progress {:#010x}",
-                tile.x(),
-                tile.y(),
-                word(self, mailbox::launch::Mailbox::b().generation()),
-                word(self, mailbox::launch::Mailbox::b().status()),
-                word(
-                    self,
-                    tt_isa::arch::blackhole::dm::Mover::B.at(tt_isa::arch::blackhole::dm::PHASE)
-                ),
-                word(self, PROGRESS),
-            );
-            line.push_str(&format!(
-                " statuses [B {} NC {} T0 {} T1 {} T2 {}]",
-                word(self, mailbox::launch::Mailbox::b().status()),
-                word(self, mailbox::launch::Mailbox::nc().status()),
-                word(self, mailbox::launch::Mailbox::of(0).status()),
-                word(self, mailbox::launch::Mailbox::of(1).status()),
-                word(self, mailbox::launch::Mailbox::of(2).status()),
-            ));
-            line.push_str(&format!(
-                " mover {} {}",
-                word(self, dataflow::ROLE_PROGRESS),
-                word(self, dataflow::WAIT_REASON)
-            ));
-            for role in 0..3u64 {
-                line.push_str(&format!(
-                    " T{role} {}:{}",
-                    word(self, dataflow::ROLE_PROGRESS + role * 4),
-                    word(self, dataflow::WAIT_REASON + (role + 1) * 4)
-                ));
-            }
-            {
-                let args = self
-                    .read32_model(mailbox::launch::Mailbox::b().args())
-                    .unwrap_or(0);
-                let iface = self
-                    .read32_model(u64::from(args) + 4 * crate::mover::ARG_IFACE as u64)
-                    .unwrap_or(0);
-                if iface != 0 {
-                    let mut cbs = String::new();
-                    for cb in 0..crate::riscv::cb::COUNT {
-                        let at = u64::from(iface) + u64::from(cb * crate::riscv::cb::STRIDE);
-                        let pages = self.read32_model(at + 12).unwrap_or(u32::MAX);
-                        let counters = self.read32_model(at + 24).unwrap_or(u32::MAX);
-                        cbs.push_str(&format!(
-                            " cb{cb} {pages}/{}/{}",
-                            counters & 0xFFFF,
-                            counters >> 16
-                        ));
-                    }
-                    line.push_str(&format!(" cbs{cbs}"));
-                }
-            }
-            for site in 0..site_count {
-                let base = site_at + u64::from(site) * u64::from(crate::mir::McastSite::BYTES);
-                line.push_str(&format!(
-                    " site{site} [a{} c{} g{} d{} t{} p{} s{}]",
-                    word(self, base),
-                    word(self, base + 4),
-                    word(self, base + 24),
-                    word(self, base + 28),
-                    word(self, base + 92),
-                    word(self, base + 20),
-                    word(self, base + 12),
-                ));
-            }
-            eprintln!("{line}");
-        }
     }
 
     /// The five launch mailboxes: RISCV B, NC and the three Tensix threads.
@@ -4395,25 +4227,16 @@ impl Device {
     ///
     /// The marker outlives this process on purpose: an in-process stderr line
     /// dies with the shell that ran it, and the next lane then launches into a
-    /// wedged board and reads its own timeout as a body defect (
-    /// `56b85ee7`). Cleared only by `skam card-clear`, after the
-    /// board was reset; this method never clears and never resets.
+    /// wedged board and reads its own timeout as a body defect (`56b85ee7`).
+    /// Cleared only by `skam card-clear`, after the board was reset; this method
+    /// never clears and never resets.
     ///
     /// Simulated devices do not mark: a simulator deadline is not a card wedge,
     /// and a marker would refuse the real card for a run that never touched it.
-    fn note_stall(
-        &self,
-        wait: String,
-        word: Option<u64>,
-        value: Option<u32>,
-        generation: u32,
-        detail: Vec<(String, String)>,
-        samples: &[u32],
-    ) {
+    fn note_stall(&self, wait: String, word: Option<u64>, value: Option<u32>, generation: u32) {
         if self.link.is_simulated() {
             return;
         }
-        let start = samples.len().saturating_sub(crate::card_state::SAMPLES);
         let element = crate::card_state::WedgeStatus {
             wait,
             word,
@@ -4421,8 +4244,6 @@ impl Device {
             generation,
             tile: (self.tile.x(), self.tile.y()),
             program: self.module_plan.map(|plan| plan.module),
-            detail,
-            samples: samples[start..].to_vec(),
         };
         let state = crate::card_state::State::resolve();
         match state.write_wedge(&element) {
@@ -4437,38 +4258,14 @@ impl Device {
         }
     }
 
-    /// The launch's progress, the sum of every tile's [`PROGRESS`] counter.
-    ///
-    /// Every role bumps its tile's counter at each cb page circular-buffer operation
-    /// (`riscv::cb::push_back`/`pop_front`), so any tile still working moves the
-    /// sum: a waiting dispatcher whose workers are moving pages still counts as
-    /// progress. A tile whose word cannot be read contributes nothing — the
-    /// counter is evidence for the timeout message, never the thing waited for,
-    /// and a refused read must not itself look like a stall.
-    ///
-    /// Called only when the inner bound expires, once per [`STALL_PROGRESS_TIMEOUT`],
-    /// so the `tiles.len` window retargets it costs are not on the poll path.
-    fn launch_progress(&mut self) -> u64 {
-        let previous = self.tile;
-        let tiles = self.tiles.clone();
-        let mut sum = 0u64;
-        for tile in tiles {
-            self.select(tile);
-            if let Ok(value) = self.read32(PROGRESS) {
-                sum += u64::from(value);
-            }
-        }
-        self.select(previous);
-        sum
-    }
-
     /// Wait for `at` to read `generation`, or for the tile to panic, or for the
-    /// budget to expire.
+    /// outer bound to expire.
     ///
-    /// Two bounds: [`STALL_PROGRESS_TIMEOUT`] of a [`PROGRESS`] counter that
-    /// does not move names the stall, and [`SILICON_LAUNCH_TIMEOUT`] stays the
-    /// outer backstop for a launch that keeps inching forward (a ring replay, or
-    /// a stream so slow that each page crosses the inner bound).
+    /// Two bounds, both about the wait itself: the hook's cycle budget on the
+    /// simulator, and [`SILICON_MIN_WAIT`]/[`SILICON_LAUNCH_TIMEOUT`] on silicon.
+    /// There is no progress sampling: after a timeout the card is not read again,
+    /// so the report is the awaited word and the persistent marker, never a walk
+    /// of a board that has stopped answering.
     pub fn await_word(
         &mut self,
         mb: mailbox::launch::Mailbox,
@@ -4478,65 +4275,30 @@ impl Device {
     ) -> Result<(), ttStatus> {
         let mut waited = 0u64;
         let started = std::time::Instant::now();
-        // A launch's bound is its own: see `SILICON_LAUNCH_TIMEOUT`, and
-        // `SKAM_LAUNCH_TIMEOUT_MS` for a diagnostic run.
         let limit = std::time::Duration::from_nanos(budget()).max(launch_timeout());
-        // Never inner > outer: the named stall has to be the error that comes
-        // back when a diagnostic run has shortened the outer bound to fit a
-        // harness cap.
-        let inner = STALL_PROGRESS_TIMEOUT.min(limit);
-        // Progress is only sampled on silicon: the simulator's device time
-        // advances only through `clock`, so its launch bound is already a cycle
-        // budget and the host could not tell a working sim role from a stuck
-        // one by a wall clock. The sim keeps the outer bound alone.
-        let sampled = !self.link.is_simulated();
-        // Every sample is the grid-wide sum of `PROGRESS`, and the window keeps
-        // the last [`crate::card_state::SAMPLES`] of them for the wedge marker: at
-        // `STALL_SAMPLE_INTERVAL` that is eight seconds of history, the stretch
-        // before a stall. A stalled launch is named once the sum has stood still
-        // for `inner`, so the first sample costs one window, not two.
-        let mut samples: Vec<u32> = Vec::new();
-        let mut progress: Option<u64> = None;
-        let mut stalled = std::time::Duration::ZERO;
-        let mut sample_at = std::time::Instant::now();
         loop {
             let word = self.read32_poll(at)?;
             if word == generation {
                 return Ok(());
             }
-            // The lost-done class: B consumes a ring slot by
-            // advancing its read pointer before the generation runs, and
-            // publishes `done = generation` at the end. If the read pointer has
-            // already moved past the slot while its done word still holds a
-            // different (nonzero) generation, the generation was consumed and
-            // never completed: refuse at once, naming the slot pair, instead of
-            // waiting the whole outer bound for a word that cannot change.
-            // `word` is this poll's read; re-reading the same word would only
-            // add a round trip.
+            // The lost-done class: B consumes a ring slot by moving its read
+            // pointer before the generation runs and publishes `done` at the
+            // end. If the read pointer has passed the slot while its done word
+            // holds a different generation, the generation was consumed and
+            // never completed: refuse at once instead of waiting the whole bound
+            // for a word that cannot change.
             if let Some(expected) = slot_after {
                 let held = word;
                 if held != 0 && held != generation {
-                    // Words 253/254 of B's dump block: the host's write pointer
-                    // and B's read pointer (`firmware/src/dispatch.rs`).
-                    // Through the poll window: this runs on every wait poll
-                    // while the previous slot's done word is still there, and
-                    // a main-window read here would flip the record window to
-                    // read configuration for the next launch's record.
                     let wptr =
                         self.read32_poll(mailbox::launch::Mailbox::b().dump_offset(15, 13))?;
                     let rptr =
                         self.read32_poll(mailbox::launch::Mailbox::b().dump_offset(15, 14))?;
                     let past = rptr.wrapping_sub(expected);
                     if past != 0 && past < 0x8000_0000 {
-                        let phase = self
-                            .read32(
-                                tt_isa::arch::blackhole::dm::Mover::B
-                                    .at(tt_isa::arch::blackhole::dm::PHASE),
-                            )
-                            .unwrap_or(0);
                         let refused = ttStatus::TT_ERROR_PROGRAM_REFUSED;
                         eprintln!(
-                            "libskamandros: {refused}: tile ({}, {}) ring slot done word {at:#x} holds generation {held}, not the awaited {generation}; B's read pointer {rptr} has passed the slot (write pointer {wptr}, phase {phase}) — the generation was consumed and its done word never written",
+                            "libskamandros: {refused}: tile ({}, {}) ring slot done word {at:#x} holds generation {held}, not the awaited {generation}; B's read pointer {rptr} has passed the slot (write pointer {wptr}) — the generation was consumed and its done word never written",
                             self.tile.x(),
                             self.tile.y()
                         );
@@ -4545,12 +4307,6 @@ impl Device {
                             Some(at),
                             Some(held),
                             generation,
-                            vec![
-                                ("read pointer".into(), rptr.to_string()),
-                                ("write pointer".into(), wptr.to_string()),
-                                ("phase".into(), phase.to_string()),
-                            ],
-                            &[],
                         );
                         return Err(refused);
                     }
@@ -4564,64 +4320,26 @@ impl Device {
                     self.tile.x(),
                     self.tile.y()
                 );
-                self.report_panic(mb);
+                self.note_stall(
+                    "await_word (panic)".into(),
+                    Some(mb.status()),
+                    Some(status::PANICKED),
+                    generation,
+                );
                 return Err(refused);
             }
-            let elapsed = started.elapsed();
-            // As in `wait_for`: tt-metal's busy window, then its interval.
-            if !self.link.is_simulated() && elapsed > POLL_BUSY_WINDOW {
+            if !self.link.is_simulated() && started.elapsed() > POLL_BUSY_WINDOW {
                 std::thread::sleep(POLL_INTERVAL);
-            }
-            if sampled && sample_at.elapsed() >= STALL_SAMPLE_INTERVAL {
-                sample_at = std::time::Instant::now();
-                let now = self.launch_progress();
-                if samples.len() == crate::card_state::SAMPLES {
-                    samples.remove(0);
-                }
-                samples.push(now as u32);
-                if progress == Some(now) {
-                    stalled += STALL_SAMPLE_INTERVAL;
-                } else {
-                    progress = Some(now);
-                    stalled = std::time::Duration::ZERO;
-                }
-                if stalled >= inner {
-                    // Nothing is read from the card after this point. A wedged
-                    // launch stops answering partway through any walk of its
-                    // L1: the reads block instead of failing, and the host stays
-                    // pinned in one while every core still spins (measured: three
-                    // runs read ~40 s into a dead card and the machine went down
-                    // each time). The wait's own last sample is what the report
-                    // carries.
-                    let refused = ttStatus::TT_ERROR_FIRMWARE_TIMEOUT;
-                    self.wedged = true;
-                    eprintln!(
-                        "libskamandros: {refused}: tile ({}, {}) generation {generation} made no progress for {stalled:?}: {at:#x} has not answered and the progress counter is stuck at {now:#010x} (samples every {STALL_SAMPLE_INTERVAL:?}); the outer bound is {limit:?}. The card is not read again",
-                        self.tile.x(),
-                        self.tile.y()
-                    );
-                    self.dump_stall_sim("the launch wait made no progress");
-                    self.note_stall(
-                        "await_word (ack or ring done)".into(),
-                        Some(at),
-                        None,
-                        generation,
-                        vec![
-                            ("progress".into(), format!("{now:#010x}")),
-                            ("outer".into(), format!("{limit:?}")),
-                        ],
-                        &samples,
-                    );
-                    return Err(refused);
-                }
             }
             let expired = if self.link.is_simulated() {
                 waited >= budget()
             } else {
-                elapsed >= limit
+                started.elapsed() >= limit
             };
             if expired {
-                // The card is not read after this: see the progress bound above.
+                // The card is not read after this: a wedged tile stops
+                // answering partway through any walk of its L1 and the host
+                // stays pinned in the read while every core spins.
                 let status = ttStatus::TT_ERROR_FIRMWARE_TIMEOUT;
                 self.wedged = true;
                 eprintln!(
@@ -4629,256 +4347,16 @@ impl Device {
                     self.tile.x(),
                     self.tile.y()
                 );
-                self.dump_stall_sim("the launch wait exhausted its outer bound");
                 self.note_stall(
                     "await_word (outer bound)".into(),
                     Some(at),
-                    None,
+                    Some(word),
                     generation,
-                    vec![("outer".into(), format!("{limit:?}"))],
-                    &samples,
                 );
                 return Err(status);
             }
             self.clock(CYCLES_PER_POLL);
             waited += u64::from(CYCLES_PER_POLL);
-        }
-    }
-
-    /// On a panic, print what the dispatcher decided with: the record words its
-    /// descriptor carries and the first words of the DRAM record they name, so
-    /// a card-only failure says whether the record is where the descriptor says
-    /// and what the record holds. A diagnostic only: every read that fails is
-    /// reported and ends the dump.
-    fn report_panic(&mut self, mb: mailbox::launch::Mailbox) {
-        self.report_mailboxes("the panicking tile's mailboxes");
-        // Words 11..23 of B's descriptor, by their `DESC_*` number
-        // (`src/runtime.rs`; the firmware has the same in
-        // `firmware/src/dispatch.rs`). The slice starts at 11, so word `k` is
-        // `words[k - 11]`: words 15 and 16 are the fan-out's return word and the
-        // ring slot, not record fields.
-        let mut words = [0u32; 13];
-        for (k, word) in (11u32..24).zip(words.iter_mut()) {
-            match self
-                .read32(mb.dump_offset(k / mailbox::DUMP_ROW_WORDS, k % mailbox::DUMP_ROW_WORDS))
-            {
-                Ok(value) => *word = value,
-                Err(status) => {
-                    eprintln!(
-                        "libskamandros: the dispatcher's descriptor could not be read: {status}"
-                    );
-                    return;
-                }
-            }
-        }
-        let w = |k: u32| words[(k - 11) as usize];
-        eprintln!(
-            "libskamandros: tile ({}, {}) B descriptor: ring base {:#x} depth {} stride {} writer offset {:#x}",
-            self.tile.x(),
-            self.tile.y(),
-            w(11),
-            w(12),
-            w(13),
-            w(14),
-        );
-        eprintln!(
-            "libskamandros: tile ({}, {}) B descriptor: ret {:#x} ring slot {} module id {} record hi {:#010x} lo {:#010x} resident {} resident hi {:#010x} lo {:#010x} program base {:#x}",
-            self.tile.x(),
-            self.tile.y(),
-            w(15),
-            w(16),
-            w(17),
-            w(18),
-            w(19),
-            w(20),
-            w(22),
-            w(23),
-            w(21),
-        );
-        // The block's tail: the completion counter (248) and, when a DMEM read
-        // was refused, its four numbers (`firmware/src/dispatch.rs`, `READ_AT`
-        // .. `READ_DONE`). `check_copy` refuses on congruence, length or an
-        // address past MMIO, so these are the whole diagnosis.
-        let mut tail = [0u32; 5];
-        for (k, word) in (248u32..253).zip(tail.iter_mut()) {
-            match self
-                .read32(mb.dump_offset(k / mailbox::DUMP_ROW_WORDS, k % mailbox::DUMP_ROW_WORDS))
-            {
-                Ok(value) => *word = value,
-                Err(_) => break,
-            }
-        }
-        eprintln!(
-            "libskamandros: tile ({}, {}) B block 248..252: done {} refused read at {:#x} to {:#x} len {} offset {}",
-            self.tile.x(),
-            self.tile.y(),
-            tail[0],
-            tail[1],
-            tail[2],
-            tail[3],
-            tail[4],
-        );
-        // The header `load_module` reads: from the tile's L1 at the program
-        // base, where the load puts it, and from DRAM at the record the
-        // descriptor names. Either the record did not arrive, or it did and one
-        // of the load's own checks refused it; the two reads tell those apart.
-        let program_base = w(21);
-        let mut l1 = [0u32; 8];
-        for (k, word) in l1.iter_mut().enumerate() {
-            match self.read32(u64::from(program_base) + 4 * k as u64) {
-                Ok(value) => *word = value,
-                Err(status) => {
-                    eprintln!(
-                        "libskamandros: the tile's header at program base {program_base:#x} could not be read: {status}"
-                    );
-                    return;
-                }
-            }
-        }
-        eprintln!(
-            "libskamandros: tile ({}, {}) L1 at program base {:#x}, first eight words: {l1:#010x?} (magic {:#010x}, version {})",
-            self.tile.x(),
-            self.tile.y(),
-            program_base,
-            crate::program_cache::MAGIC,
-            crate::program_cache::VERSION,
-        );
-        let (hi, lo) = (w(18), w(19));
-        if hi == 0 {
-            eprintln!("libskamandros: the dispatcher's descriptor names no DRAM record");
-            return;
-        }
-        let (x, y) = ((hi & 0x3F) as u8, ((hi >> 6) & 0x3F) as u8);
-        let channel_bytes = match self.dram_channel_bytes() {
-            Ok(bytes) => bytes,
-            Err(status) => {
-                eprintln!("libskamandros: the record's channel size could not be read: {status}");
-                return;
-            }
-        };
-        for channel in self.dram_channels() {
-            let at = match self.dram_endpoint(channel) {
-                Ok(at) => at,
-                Err(status) => {
-                    eprintln!(
-                        "libskamandros: channel {channel}'s endpoint could not be read: {status}"
-                    );
-                    return;
-                }
-            };
-            if at.x() != x || at.y() != y {
-                continue;
-            }
-            let address = u64::from(channel) * channel_bytes + u64::from(lo);
-            // The header (`program_cache::HEADER_WORDS`, the firmware's `H_*`):
-            // sixty words carry the record, the six program offsets/lengths/L1
-            // offsets and the interface table's address and length.
-            let mut raw = [0u8; 4 * 60];
-            match self.dram_read(address, &mut raw) {
-                Ok(()) => {
-                    let header: Vec<u32> = raw
-                        .chunks_exact(4)
-                        .map(|w| u32::from_le_bytes(w.try_into().expect("four bytes")))
-                        .collect();
-                    eprintln!(
-                        "libskamandros: record {address:#x} (channel {channel}): magic {:#010x} version {} id {} enables {:#x} flags {:#x} bytes {} args words {} ring writer {} iface {:#x} ({} words) setup {:#x} ({} words); expected magic {:#010x} and version {}",
-                        header[0],
-                        header[1],
-                        header[2],
-                        header[3],
-                        header[4],
-                        header[19],
-                        header[10],
-                        header[9],
-                        header[11],
-                        header[12],
-                        header[13],
-                        header[14],
-                        crate::program_cache::MAGIC,
-                        crate::program_cache::VERSION,
-                    );
-                    for i in 0..6u32 {
-                        let offset = header[(20 + i) as usize];
-                        let count = header[(26 + i) as usize];
-                        let l1_at = header[(32 + i) as usize];
-                        let destination = program_base.wrapping_add(l1_at);
-                        let bytes = 4 * u64::from(count);
-                        eprintln!(
-                            "libskamandros:   program {i}: {count} words at +{l1_at:#x} (record +{offset:#x}) -> {destination:#x}..{:#x}, fits {}",
-                            u64::from(destination) + bytes,
-                            tt_isa::arch::blackhole::l1::program_fits(
-                                u64::from(destination),
-                                bytes
-                            ),
-                        );
-                    }
-                    let iface = header[11];
-                    let iface_bytes = 4 * u64::from(header[12]);
-                    eprintln!(
-                        "libskamandros:   interface: {iface:#x}..{:#x}, fits {}",
-                        u64::from(iface) + iface_bytes,
-                        tt_isa::arch::blackhole::l1::program_fits(u64::from(iface), iface_bytes),
-                    );
-                    eprintln!(
-                        "libskamandros:   coords {:#x} (record header {:#x}), map offset {:#x} words {}, fits {}",
-                        header[17],
-                        header[17],
-                        header[38],
-                        header[39],
-                        tt_isa::arch::blackhole::l1::program_fits(
-                            u64::from(header[17]),
-                            4 * u64::from(header[39])
-                        ),
-                    );
-                }
-                Err(status) => eprintln!(
-                    "libskamandros: the record at {address:#x} (channel {channel}) could not be read back: {status}"
-                ),
-            }
-            return;
-        }
-        eprintln!(
-            "libskamandros: no DRAM channel answers at endpoint ({x}, {y}), which the record names"
-        );
-    }
-
-    /// The five launch mailboxes' status and panic code, for a panic report.
-    fn report_mailboxes(&mut self, why: &str) {
-        for (name, other) in [
-            ("B", mailbox::launch::Mailbox::b()),
-            ("NC", mailbox::launch::Mailbox::nc()),
-            ("T0", mailbox::launch::Mailbox::of(0)),
-            ("T1", mailbox::launch::Mailbox::of(1)),
-            ("T2", mailbox::launch::Mailbox::of(2)),
-        ] {
-            let status = self.read32(other.status());
-            let code = self.read32(other.panic_code());
-            match (status, code) {
-                (Ok(status), Ok(code)) => eprintln!(
-                    "libskamandros: {why}: {name} status {status:#010x} panic code {code}"
-                ),
-                (status, code) => {
-                    eprintln!("libskamandros: {why}: {name} status {status:?} panic code {code:?}")
-                }
-            }
-        }
-        // B's launch message: whether the launch it panicked in had a program,
-        // an argument base and an enable word at all. A panic inside
-        // `load_module` leaves the load's own message, not the role programs.
-        let b = mailbox::launch::Mailbox::b();
-        let message = (
-            self.read32(b.program_addr()),
-            self.read32(b.program_len()),
-            self.read32(b.args()),
-            self.read32(b.enables()),
-            self.read32(b.generation()),
-            self.read32(b.ack()),
-        );
-        match message {
-            (Ok(program), Ok(words), Ok(args), Ok(enables), Ok(generation), Ok(ack)) => eprintln!(
-                "libskamandros: {why}: B launch message program {program:#x} words {words} args {args:#x} enables {enables:#x} generation {generation} ack {ack}"
-            ),
-            _ => eprintln!("libskamandros: {why}: B's launch message could not be read"),
         }
     }
 
@@ -5195,8 +4673,6 @@ impl Device {
                     Some(quasar_mailbox::ACK),
                     Some(ack),
                     generation,
-                    vec![("bound".into(), format!("{limit:?}"))],
-                    &[],
                 );
                 return Err(status);
             }
@@ -5963,8 +5439,6 @@ mod tests {
                 generation: 903,
                 tile: (1, 2),
                 program: None,
-                detail: Vec::new(),
-                samples: vec![1, 2, 3],
             })
             .expect("marker");
         assert_eq!(
@@ -6023,7 +5497,7 @@ mod tests {
         // A word nothing writes: the sim's launch budget (400 000 simulated
         // cycles) expires after ~782 polls.
         let status = device
-            .wait_for(PROGRESS, |_| false)
+            .wait_for(mailbox::MAILBOX_BASE + 0x80, |_| false)
             .expect_err("no answer must time out");
         assert_eq!(status, ttStatus::TT_ERROR_FIRMWARE_TIMEOUT);
         assert!(

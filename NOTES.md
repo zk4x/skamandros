@@ -8981,3 +8981,31 @@ Datum for the session: driver (non-test) 12 562 → 12 376 lines, firmware
 5 408 → 4 615 (`mover.rs` 1326 → 409, `dispatch.rs` 1334 → 1239, and the
 shared 218-line wire file), total 17 970 → 16 991. `cargo build --lib`,
 `--all-targets` and `--tests --no-run`: 0 warnings.
+
+### The wedge is a marker, not a dump
+
+After a wedge the rules are: report the marker and stop, never read the board
+again. The driver was doing the opposite: `await_word` sampled a grid-wide
+progress word every 200 ms, and on a stall it walked every tile
+(`launch_progress`), decoded the panicking tile's mailboxes and descriptor
+(`report_mailboxes`/`report_panic`), and on the simulator dumped every tile's
+statuses, cb counters and multicast sites (`dump_stall_sim`). Those reads are
+exactly what pins the host inside a blocked MMIO read on silicon.
+
+Deleted: the progress sampler and its inner 5 s bound, `PROGRESS`,
+`STALL_PROGRESS_TIMEOUT`, `STALL_SAMPLE_INTERVAL`, `launch_progress`,
+`report_panic`, `report_mailboxes`, `dump_stall_sim`, `read32_model`, the
+`iface_at`/`site_at`/`site_count` fields with `note_iface`/`note_site`, and
+`card_state::WedgeStatus.detail`/`.samples`. `await_word` keeps what is
+functional: the lost-done check (read pointer passed the slot), the
+`PANICKED` fast refusal with its code, and the outer bound, which writes
+{wait, word, value, generation, tile, program} and returns. `note_stall` is
+that minimal marker.
+
+The sampler was fed by `riscv::bump_progress`, six instructions and a `fence`
+emitted into **every** circular-buffer operation of every kernel. With nothing
+reading the counter it is deleted too, so every generated program is shorter.
+
+Datum: +32 / −605 lines (device 5 838 → 5 268 non-test; `riscv.rs` −26;
+`card_state.rs` −20; `runtime.rs` −3). `cargo build --all-targets` 0 warnings;
+sim `--tests` 238/20/4/1 green (`error_reasons` 16 unchanged).

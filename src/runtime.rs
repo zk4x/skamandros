@@ -1670,8 +1670,6 @@ fn run_begin(
         // a mover run. Staged: a repeat launch writes only the words that differ.
         device.write_words(u64::from(reader_at), &args)?;
         device.write_words(u64::from(writer_at), &writer_args)?;
-        let iface = device.read32(u64::from(reader_at) + 8)?;
-        device.note_iface(iface);
         timing.add("tile args", mark);
         // The ring's own words before the descriptor that turns the ring on.
         // Nothing is zeroed: a slot's generation word is only read once the
@@ -1805,7 +1803,6 @@ fn run_begin(
                 words.extend_from_slice(&site);
             }
             device.stage_words(u64::from(module.mcast_base), &words)?;
-            device.note_site(module.mcast_base, module.mcast_sites);
             // The coordinate map is in the module's DRAM record now and is
             // loaded with the programs (`load_module`); the host stages only
             // the multicast sites.
