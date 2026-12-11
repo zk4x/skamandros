@@ -8548,3 +8548,16 @@ sim   : the same 1x10 program, 3.52 s, value exact
 The simulator's stall dump (`SKAM_SIM`, compiled only when the link is the
 simulator, so it can never touch a card) is what named the role and the cb
 counters; on silicon there is no post-wedge read at all.
+
+### NormScaleRows: a column unit's page is `offset / 32`, not `offset`
+
+`load 32,1 %bf[1]` on a four-page tile buffer names the second **column of page
+0** under index × shape, but `sync_cbs::cb_page` read a `Column` offset as the
+page itself, so the kernel's four factor-column reads named pages 0..96 of a
+4-page block (`cb 17: write block 4 != read 97`). The lowering already placed a
+column at `column n % 32` of page `n / 32`; `cb_page` now takes the cb, reads its
+page unit, and applies the same `/32` rule it already had for a row. Datum:
+`every_launched_kernel_compiles` (136 kernels) green on the sim and on the card;
+`gates_norm`'s `gates_normscale_rows_160_tt4_{f32,bf16}` compile and value
+green. The zyx2 kernel text (`%bf[1..3]` → `[32]`, `[64]`, `[96]`) ships beside
+this, since the text was the side that used the other model.

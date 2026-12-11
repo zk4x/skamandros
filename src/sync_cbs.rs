@@ -265,7 +265,7 @@ impl Kernel {
                             at,
                             stack: loops.clone(),
                             writer: true,
-                            page: cb_page(self, shape, src_offset),
+                            page: cb_page(self, src, shape, src_offset),
                         });
                     } else if p.cbs.contains(&dst) {
                         p.producer_depths
@@ -273,7 +273,7 @@ impl Kernel {
                             .or_default()
                             .insert(loops.len());
                         *p.writes.entry(dst).or_default() += 1;
-                        let page = cb_page(self, shape, dst_offset);
+                        let page = cb_page(self, dst, shape, dst_offset);
                         p.write_info.insert(at, (dst, loops.clone(), page, true));
                     }
                 }
@@ -309,7 +309,7 @@ impl Kernel {
                         at,
                         stack: loops.clone(),
                         writer: false,
-                        page: cb_page(self, shape, offset),
+                        page: cb_page(self, buffer, shape, offset),
                     });
                     pending.insert(at);
                 }
@@ -331,7 +331,7 @@ impl Kernel {
                             .or_default()
                             .insert(loops.len());
                         *p.writes.entry(buffer).or_default() += 1;
-                        let page = cb_page(self, shape, offset);
+                        let page = cb_page(self, buffer, shape, offset);
                         p.write_info
                             .insert(at, (buffer, loops.clone(), page, false));
                     }
@@ -3322,16 +3322,31 @@ fn scope_key(k: &Kernel, loop_op: OpId) -> Result<Option<i32>, ttStatus> {
 ///
 /// The offset means different things per unit, and the lowering reads it that
 /// way (`lower.rs::copy_to`'s `cb_row`): a **tile** or **block** unit's offset
-/// is a page, while a **row** unit's offset is the row *inside* a page, so its
-/// page is `offset / 32`. Reading a row offset as a page made the block extent
-/// of a block-form body 225 pages against an 8-page cb (`cb 21 block 225 > 8`,
-/// card 2026-12-09) — the analysis and the lowering must agree or the
-/// circular-buffer operations are placed for a different page than the copy
-/// fills.
-fn cb_page(k: &Kernel, shape: [crate::ir::Dim; 2], offset: OpId) -> Option<u32> {
+/// is a page, while a **row** or **column** unit's offset is the row/column
+/// *inside* a page, so its page is `offset / 32` (the lowering places index `n`
+/// at `row n % 32` of page `n / 32`). Reading a row offset as a page made the
+/// block extent of a block-form body 225 pages against an 8-page cb (`cb 21
+/// block 225 > 8`, card 2026-12-09); reading a column offset as a page made the
+/// NormScaleRows kernel's four factor-column reads name pages 0..3 as pages
+/// 0..96 (`cb 17: write block 4 != read 97`). The analysis and the lowering
+/// must agree or the circular-buffer operations are placed for a different page
+/// than the copy fills.
+fn cb_page(k: &Kernel, cb: OpId, shape: [crate::ir::Dim; 2], offset: OpId) -> Option<u32> {
     let n = u32::try_from(k.const_i32(offset)?).ok()?;
-    Some(match crate::ir::access_shape(shape).ok()? {
-        crate::ir::RegShape::Row | crate::ir::RegShape::RowRun { .. } => n / 32,
+    let unit = crate::ir::access_shape(shape).ok()?;
+    let (dtype, page) = match *k.at(cb) {
+        Op::Cb { dtype, page, .. } => (dtype, page),
+        _ => return None,
+    };
+    let page_unit = crate::ir::unit_of(page, dtype).ok()?.0;
+    Some(match unit {
+        crate::ir::RegShape::Row
+        | crate::ir::RegShape::RowRun { .. }
+        | crate::ir::RegShape::Column
+            if page_unit == crate::ir::RegShape::Tile =>
+        {
+            n / 32
+        }
         _ => n,
     })
 }
