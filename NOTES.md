@@ -8516,3 +8516,35 @@ first version (phase/sites only) happened to survive; adding the cb-interface
 and semaphore walk froze the machine instead of tripping it. The reads are gone
 with the sampler: the only word the host reads while a launch is pending is the
 one the protocol waits on.
+
+### The one-column wedge, closed: the wake-up pacing, and a credit-atomic drain that spun on a dead counter
+
+Two defects, both found by giving the 1x10 program to the simulator, which
+reproduces the card's final state exactly:
+
+1. **The unpacker's wake-up had no pacing on a leader with no receivers** (fixed
+   in `34721f775`): one boolean word per site, raised once per trip and cleared
+   by T0, so a leader that no receiver's credit paces — the `A` expand on a
+   one-column grid, where `from <0, ..>` makes every tile its own leader — could
+   raise it for trip n+1 while T0 was on n, and T0's clear destroyed it. The
+   wait is now `done >= trip`, as the receiver already did.
+2. **The credit-atomics drain spun forever.** It was added on the strength of a
+   comment in `emit_atomic_increment` claiming the atomics are drained at the
+   kernel's end; nothing ever emitted such a drain. `NIU_MST_ATOMIC_RESP_RECEIVED`
+   never advances (0 on the simulator and in every card sample) while the
+   expected word is seeded non-zero, so the reader's **last instruction** was a
+   spin — and the reader (B) was the one role RUNNING while NC, T0, T1 and T2
+   were all DONE, every cb balanced. The drain and its seed are gone.
+
+**Datum.** `the_benchmark_row_runs_at_its_own_tiling`, card, no wedge, one
+process each:
+
+```
+1x10  : 640x128x1536   0.111 ms   2.27 TFLOP/s   passed
+12x10 : 640x1536x1536  0.157 ms  19.20 TFLOP/s   passed
+sim   : the same 1x10 program, 3.52 s, value exact
+```
+
+The simulator's stall dump (`SKAM_SIM`, compiled only when the link is the
+simulator, so it can never touch a card) is what named the role and the cb
+counters; on silicon there is no post-wedge read at all.

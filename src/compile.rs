@@ -1467,75 +1467,6 @@ copy 32,32 %out [0] = %bo [0]
         );
     }
 
-    /// A multicast receiver's credit is a non-posted NoC atomic, and tt-metal
-    /// drains those before the kernel returns (`reader_bmm_tile_layout_in0_receiver.cpp`,
-    /// last line: `noc_async_atomic_barrier`, which is
-    /// `NIU_MST_ATOMIC_RESP_RECEIVED == noc_nonposted_atomics_acked`,
-    /// `noc_nonblocking_api.h:771`). The reader's program therefore seeds the
-    /// absolute counter into the site block and pops until it reaches it; the
-    /// writer issues no atomics and must not seed or drain anything.
-    #[test]
-    fn the_reader_drains_its_credit_atomics_before_it_returns() {
-        use crate::mir::{Core, MirOp};
-        use crate::riscv::reg;
-        use tt_isa::arch::blackhole::noc::niu;
-        let m = lowered(include_str!("../programs/tt_metal_mcast_bmm.ir"));
-        let ops: Vec<MirOp> = m.stream(Core::Reader).collect();
-        let tail = &ops[ops.len() - 4..];
-        assert_eq!(
-            tail[0],
-            MirOp::LoadArg {
-                reg: reg::T6,
-                arg: crate::mover::ARG_MCAST_SITES
-            },
-            "the drain names the site block: {tail:?}"
-        );
-        assert_eq!(
-            tail[1],
-            MirOp::Lw {
-                reg: reg::T4,
-                base: reg::T5,
-                at: niu::ATOMIC_RESP_RECEIVED as i32
-            },
-            "the drain polls the atomic-response counter: {tail:?}"
-        );
-        assert_eq!(
-            tail[2],
-            MirOp::Lw {
-                reg: reg::T3,
-                base: reg::T6,
-                at: crate::lower::SITE_ATOMIC as i32
-            },
-            "the drain compares against the seeded expected value: {tail:?}"
-        );
-        assert_eq!(
-            tail[3],
-            MirOp::Bne {
-                a: reg::T4,
-                b: reg::T3,
-                imm: -8
-            },
-            "the drain spins back to the counter read: {tail:?}"
-        );
-        // Every credit issue steps that word, and the atomic itself is issued
-        // in the same body.
-        let bumps = ops
-            .iter()
-            .filter(|op| matches!(op, MirOp::Increment { .. }))
-            .count();
-        assert!(bumps >= 2, "one read count and one credit count: {bumps}");
-        let module = compiled(include_str!("../programs/tt_metal_mcast_bmm.ir"));
-        let seed = crate::riscv::lw(reg::T4, reg::T5, niu::ATOMIC_RESP_RECEIVED as i32);
-        assert!(
-            module.blackhole().reader.contains(&seed),
-            "the reader seeds the atomic-response counter it will drain"
-        );
-        assert!(
-            !module.blackhole().writer.contains(&seed),
-            "the writer issues no credit atomics, so it seeds nothing"
-        );
-    }
-
     /// The writer drains before every cb pop, and every drain has a marked
     /// issue behind it. The write it counts is response-marked, so the NIU
     /// counts it under the transaction ID and the drain has a level to wait on.
@@ -1762,4 +1693,5 @@ copy 32,32 %out [0] = %bo [0]
         assert_eq!(module.param_bytes, bytes);
         assert_eq!(module.param_bytes.len(), module.params.len());
     }
+
 }

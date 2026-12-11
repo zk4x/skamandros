@@ -3842,6 +3842,103 @@ impl Device {
         first
     }
 
+    /// One dword of the simulator's model, read through the window without
+    /// [`Device::refuse_if_wedged`]: that latch protects silicon that has
+    /// stopped answering, and the model has nothing to protect. Only the
+    /// simulator's stall dump calls this.
+    fn read32_model(&mut self, at: u64) -> Option<u32> {
+        if !self.link.is_simulated() {
+            return None;
+        }
+        let mut b = [0u8; 4];
+        let tile = self.tile;
+        let window = self.link.poll_window();
+        self.window_read_in(window, tile, at, &mut b).ok()?;
+        Some(u32::from_le_bytes(b))
+    }
+
+    /// A stalled launch on the *simulator*, where reading the model's L1 is
+    /// free: nothing here runs on the card, and the card's rule (no access
+    /// after a wedge) is about silicon that stops answering.
+    fn dump_stall_sim(&mut self, why: &str) {
+        if !self.link.is_simulated() {
+            return;
+        }
+        use tt_isa::arch::blackhole::dataflow;
+        eprintln!("SKAM_SIM {why}: every tile's state, read from the model");
+        let tiles = self.tiles.clone();
+        let site_at = u64::from(self.site_at);
+        let site_count = self.site_count;
+        for tile in tiles {
+            self.select(tile);
+            let word = |d: &mut Device, at: u64| d.read32_model(at).unwrap_or(u32::MAX);
+            let mut line = format!(
+                "SKAM_SIM tile ({}, {}) gen {} ack {} status {:#010x} phase {} progress {:#010x}",
+                tile.x(),
+                tile.y(),
+                word(self, mailbox::launch::Mailbox::b().generation()),
+                word(self, mailbox::launch::Mailbox::b().ack()),
+                word(self, mailbox::launch::Mailbox::b().status()),
+                word(self, tt_isa::arch::blackhole::dm::Mover::B.at(tt_isa::arch::blackhole::dm::PHASE)),
+                word(self, PROGRESS),
+            );
+            line.push_str(&format!(
+                " statuses [B {} NC {} T0 {} T1 {} T2 {}]",
+                word(self, mailbox::launch::Mailbox::b().status()),
+                word(self, mailbox::launch::Mailbox::nc().status()),
+                word(self, mailbox::launch::Mailbox::of(0).status()),
+                word(self, mailbox::launch::Mailbox::of(1).status()),
+                word(self, mailbox::launch::Mailbox::of(2).status()),
+            ));
+            line.push_str(&format!(
+                " mover {} {}",
+                word(self, dataflow::ROLE_PROGRESS),
+                word(self, dataflow::WAIT_REASON)
+            ));
+            for role in 0..3u64 {
+                line.push_str(&format!(
+                    " T{role} {}:{}",
+                    word(self, dataflow::ROLE_PROGRESS + role * 4),
+                    word(self, dataflow::WAIT_REASON + (role + 1) * 4)
+                ));
+            }
+            {
+                let args = self.read32_model(mailbox::launch::Mailbox::b().args()).unwrap_or(0);
+                let iface = self
+                    .read32_model(u64::from(args) + 4 * crate::mover::ARG_IFACE as u64)
+                    .unwrap_or(0);
+                if iface != 0 {
+                    let mut cbs = String::new();
+                    for cb in 0..crate::riscv::cb::COUNT {
+                        let at = u64::from(iface) + u64::from(cb * crate::riscv::cb::STRIDE);
+                        let pages = self.read32_model(at + 12).unwrap_or(u32::MAX);
+                        let counters = self.read32_model(at + 24).unwrap_or(u32::MAX);
+                        cbs.push_str(&format!(
+                            " cb{cb} {pages}/{}/{}",
+                            counters & 0xFFFF,
+                            counters >> 16
+                        ));
+                    }
+                    line.push_str(&format!(" cbs{cbs}"));
+                }
+            }
+            for site in 0..site_count {
+                let base = site_at + u64::from(site) * u64::from(crate::mir::McastSite::BYTES);
+                line.push_str(&format!(
+                    " site{site} [a{} c{} g{} d{} t{} p{} s{}]",
+                    word(self, base),
+                    word(self, base + 4),
+                    word(self, base + 24),
+                    word(self, base + 28),
+                    word(self, base + 92),
+                    word(self, base + 20),
+                    word(self, base + 12),
+                ));
+            }
+            eprintln!("{line}");
+        }
+    }
+
     /// The five launch mailboxes: RISCV B, NC and the three Tensix threads.
     fn launch_mailboxes() -> [mailbox::launch::Mailbox; 5] {
         [
@@ -4595,6 +4692,7 @@ impl Device {
                         self.tile.x(),
                         self.tile.y()
                     );
+                    self.dump_stall_sim("the launch wait made no progress");
                     self.note_stall(
                         "await_word (ack or ring done)".into(),
                         Some(at),
@@ -4623,6 +4721,7 @@ impl Device {
                     self.tile.x(),
                     self.tile.y()
                 );
+                self.dump_stall_sim("the launch wait exhausted its outer bound");
                 self.note_stall(
                     "await_word (outer bound)".into(),
                     Some(at),
