@@ -208,12 +208,6 @@ const FLAG_READER: u32 = 1 << 0;
 const FLAG_WRITER: u32 = 1 << 1;
 
 
-/// The word the dispatcher hands a worker its ring slot index in, beside the
-/// generation that starts it. Not one of the descriptor's sixteen words: word
-/// 15 is [`RET_AT`]'s, where the fan-out's completion atomic leaves its old
-/// value.
-pub const RING_SLOT: u32 = 16;
-
 /// No slot: the generation the host wrote to B's mailbox itself, or a module
 /// whose launches do not use the ring.
 pub const RING_NONE: u32 = u32::MAX;
@@ -361,6 +355,10 @@ const _: () = assert!(READ_DONE < mailbox::DUMP_MAX_ROWS * mailbox::DUMP_ROW_WOR
 /// The last word of an argument block: this tile's own NoC high word
 /// (`x | y << 6`), which `args_for` places there and which differs per worker.
 const ARGS_TILE_WORD: u32 = 12;
+/// The record tag (`RECORD_HI`, `RECORD_LO`) in the argument head: the block
+/// the fan-out multicasts carries it, so a worker needs no separate tag pass.
+const ARGS_RECORD_HI: u32 = 17;
+const ARGS_RECORD_LO: u32 = 18;
 /// The arguments word holding the CB interface's address: the launch head's
 /// eleventh word (`mover::ARG_IFACE`, a byte offset of 44).
 const ARGS_IFACE_WORD: u32 = 11;
@@ -606,12 +604,6 @@ fn slot_generation(mb: Mailbox, slot: u32) -> u32 {
     // SAFETY: a slot word inside this tile's kernel config block; the host
     // writes it last, after the slot's argument arrays.
     unsafe { l1_read32(u64::from(slot_generation_at(mb, slot))) }
-}
-
-/// The slot a worker's generation came from: the dispatcher's fan-out writes it
-/// beside the generation (`fan_out`).
-pub fn slot_from_parent(mb: Mailbox) -> u32 {
-    get(mb, RING_SLOT)
 }
 
 /// Read `slot`'s module tag (the two free words before its generation word) and
@@ -1101,7 +1093,7 @@ fn grid_runs(mb: Mailbox, grid_x: u32, grid_y: u32) -> Runs {
 /// on every tile of the launch's grid. The pass returns only after every write
 /// has been acknowledged, so the pass that follows cannot outrun the bytes it
 /// reads.
-fn fan_pass(mb: Mailbox, src: u32, len: u32, runs: &Runs, fail: u32) {
+fn fan_pass(mb: Mailbox, src: u32, dst: u32, len: u32, runs: &Runs, fail: u32) {
     let me = crate::noc::me(Niu::Noc0);
     let me_hi = u32::from(me.0) | (u32::from(me.1) << 6);
     let mut target = wr_acks();
@@ -1118,7 +1110,7 @@ fn fan_pass(mb: Mailbox, src: u32, len: u32, runs: &Runs, fail: u32) {
                 Niu::Noc0,
                 &Command::Write {
                     from_local: src,
-                    to: Endpoint { x, y, addr: src },
+                    to: Endpoint { x, y, addr: dst },
                     len,
                 },
                 me,
@@ -1129,7 +1121,7 @@ fn fan_pass(mb: Mailbox, src: u32, len: u32, runs: &Runs, fail: u32) {
                 fail_in(mb, fail);
             }
         } else {
-            mcast(src, src, len, rect, me_hi);
+            mcast(src, dst, len, rect, me_hi);
         }
         target = target.wrapping_add(tiles);
     }
@@ -1171,8 +1163,28 @@ pub fn patch_args_tile(mb: Mailbox) {
     publish();
 }
 
-/// Fan this launch out to the tiles of its grid: the argument blocks, the
-/// slot-and-module tag, then the generation. The grid is in the launch record
+/// A worker's record tag rides in the argument head: copy it into this tile's
+/// descriptor before [`load_module`] compares it with what is resident. The
+/// block was multicast before the generation that woke this tile.
+pub fn adopt_record_tag(mb: Mailbox) {
+    // SAFETY: this tile's arguments pointer, staged at install and pointed at
+    // the shared block by `point_roles`/the install.
+    let base = unsafe { l1_read32(mb.args()) };
+    // SAFETY: the two tag words of the block at `base`, inside this L1.
+    let (hi, lo) = unsafe {
+        (
+            l1_read32(u64::from(base) + 4 * u64::from(ARGS_RECORD_HI)),
+            l1_read32(u64::from(base) + 4 * u64::from(ARGS_RECORD_LO)),
+        )
+    };
+    put(mb, MODULE_ID, 1);
+    put(mb, RECORD_HI, hi);
+    put(mb, RECORD_LO, lo);
+    publish();
+}
+
+/// Fan this launch out to the tiles of its grid: the argument blocks, then the
+/// generation. The grid is in the launch record
 /// (`{kernel address, grid, args}`); the worker tiles are derived on this core
 /// from the module's coordinate map. Every pass is drained before the next, so
 /// the generation is the word that lets a worker read its arguments.
@@ -1213,31 +1225,38 @@ pub fn fan_out(mb: Mailbox, slot: u32) -> u32 {
     }
     // SAFETY: the arguments word of this tile's mailbox.
     let args_at = unsafe { l1_read32(mb.args()) };
+    // Workers read the shared block at the address the host staged at install
+    // (slot 0's reader array); the dispatcher reads its own slot. The block
+    // carries the record tag in its head, so no separate tag pass is needed.
+    let worker_at = slot_at(mb, 0);
     // This launch's counter starts empty: anything an earlier launch's workers
     // reported is cleared here, before this fan-out can start one.
     put(mb, DONE_AT, 0);
     publish();
     if args_words != 0 {
         for block_index in 0..get(mb, BLOCKS) {
-            let block = if block_index == 0 {
-                args_at
+            let offset = if block_index == 0 {
+                0
             } else {
-                args_at.wrapping_add(writer_offset)
+                writer_offset
             };
-            fan_pass(mb, block, 4 * args_words, &runs, code::FANOUT_BLOCK);
+            fan_pass(
+                mb,
+                args_at.wrapping_add(offset),
+                worker_at.wrapping_add(offset),
+                4 * args_words,
+                &runs,
+                code::FANOUT_BLOCK,
+            );
         }
     }
-    // The slot index and the module tag, before any generation: each worker's
-    // B repoints its own roles at the same arrays and loads the module the slot
-    // belongs to. Words 16..19 are contiguous and 16-byte aligned.
-    put(mb, RING_SLOT, slot);
-    publish();
-    fan_pass(mb, at(mb, RING_SLOT), 16, &runs, code::FANOUT_TAG);
     // The generation each worker is to see is the one this launch put in this
     // tile's own mailbox; an L1 copy's two addresses must be congruent mod 16.
+    let generation = Mailbox::b().generation() as u32;
     fan_pass(
         mb,
-        Mailbox::b().generation() as u32,
+        generation,
+        generation,
         4,
         &runs,
         code::FANOUT_GENERATION,

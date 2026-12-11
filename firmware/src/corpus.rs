@@ -88,12 +88,9 @@ pub fn run_exec(mb: Mailbox, icache_mask: u32) -> ! {
     unsafe { l1_write32(mb.status(), status::RUNNING) };
     publish();
     let mut generation = unsafe { l1_read32(mb.generation()) };
-    // The ring slot the current generation came from: [`RING_NONE`] until one
-    // does, and `from_ring` says whether the idle loop took this generation
-    // from the ring (the dispatcher) or from the mailbox (a worker, whose slot
-    // the fan-out named beside the generation).
+    // The ring slot the current generation came from: [`RING_NONE`] on a
+    // worker, which reads the shared argument block at slot 0's address.
     let mut slot = crate::dispatch::RING_NONE;
-    let mut from_ring = false;
     loop {
         if generation != 0 {
             // A launch starts with both NIUs' transaction counters at zero, so a
@@ -122,16 +119,23 @@ pub fn run_exec(mb: Mailbox, icache_mask: u32) -> ! {
             // ring is read, because the record carries the ring's layout.
             if dispatch {
                 crate::dispatch::phase(2);
+                // A worker's record tag rides in the argument head; the
+                // dispatcher's was set by `slot_tag` from the slot itself.
+                if crate::dispatch::is_worker(mb) {
+                    crate::dispatch::adopt_record_tag(mb);
+                }
                 crate::dispatch::load_module(mb);
             }
             // The ring queues generations; only this one runs. Point every role
             // at this generation's argument arrays before anything reads them.
+            // A worker's block is the shared one at slot 0's address.
             if dispatch && crate::dispatch::ring_active(mb) {
                 crate::dispatch::phase(3);
-                if !from_ring {
-                    slot = crate::dispatch::slot_from_parent(mb);
+                if crate::dispatch::is_worker(mb) {
+                    crate::dispatch::point_roles(mb, 0);
+                } else {
+                    crate::dispatch::point_roles(mb, slot);
                 }
-                crate::dispatch::point_roles(mb, slot);
                 // The fan-out hands each worker this tile's generation word, so
                 // a generation the ring carried is made this tile's own: the
                 // workers start on it exactly as they do one the host wrote.
@@ -257,7 +261,6 @@ pub fn run_exec(mb: Mailbox, icache_mask: u32) -> ! {
             let next = unsafe { l1_read32(mb.generation()) };
             if next != 0 && next != generation {
                 generation = next;
-                from_ring = false;
                 break;
             }
             // The ring: the next slot the host filled, if any. One generation
@@ -272,7 +275,6 @@ pub fn run_exec(mb: Mailbox, icache_mask: u32) -> ! {
                 {
                     slot = next_slot;
                     generation = next_generation;
-                    from_ring = true;
                     // The slot carries the module it belongs to; make it this
                     // tile's request before `load_module` runs at the top.
                     crate::dispatch::slot_tag(mb, slot);

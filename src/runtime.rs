@@ -290,7 +290,7 @@ fn quasar_launch(
         // it, the same host-written `core_info` Blackhole's dispatch stages.
         device.forget_staged(u64::from(crate::mir::QUASAR_CORE_INFO), 8);
         device.stage_words(u64::from(crate::mir::QUASAR_CORE_INFO), &[*x, *y])?;
-        let args = args_for(device, module, params, grid, *tile)?[0].1.clone();
+        let args = args_for(device, module, params, grid, *tile, None)?[0].1.clone();
         device.stage_words(u64::from(args_reader(module)), &args)?;
         // The last launch's harts advanced this table's counters and set the
         // ready flag, so the cached words for those ranges are not what is in L1
@@ -1319,6 +1319,7 @@ fn args_for(
     params: &[u64],
     grid: [u32; 2],
     tile: NocCoord,
+    record: Option<&crate::program_cache::Record>,
 ) -> Result<[(Niu, Vec<u32>); 2], ttStatus> {
     let mut arrays = [(Niu::Noc0, Vec::new()), (Niu::Noc1, Vec::new())];
     // These are per launch, not per site: the reader and writer words differ
@@ -1348,6 +1349,11 @@ fn args_for(
         }
         args.extend_from_slice(&endpoints);
         args.push(channels.len() as u32);
+        // The record tag rides in the block: the fan-out carries it to the
+        // workers with the arguments, and `load_module` compares it. A Quasar
+        // launch has no DRAM record and never reads these words.
+        let (record_hi, record_lo) =
+            record.map_or((0, 0), |record| (record.endpoint, record.offset as u32));
         args.extend_from_slice(&[
             grid[0],
             grid[1],
@@ -1357,6 +1363,8 @@ fn args_for(
             module.coords,
             grid[0],
             grid[1],
+            record_hi,
+            record_lo,
         ]);
         for (index, kind) in module.params.iter().enumerate() {
             let word = params[index];
@@ -1800,7 +1808,8 @@ fn run_begin(
         device.start_executors()?;
         timing.add("tile start executors", mark);
         let mark = timing.started();
-        let [args, writer_args] = args_for(device, module, params, grid, *tile)?.map(|(_, v)| v);
+        let [args, writer_args] =
+            args_for(device, module, params, grid, *tile, Some(&record))?.map(|(_, v)| v);
         // The two arrays of this launch's slot: the device-wide ring.
         let slot_zero = ring_slot_at(ring, 0);
         let reader_at = slot_zero;
@@ -2227,7 +2236,7 @@ fn dispatch_launch(
         Some(bytes) => bytes,
         None => {
             let [args, writer_args] =
-                args_for(device, module, params, grid, dispatcher)?.map(|(_, v)| v);
+                args_for(device, module, params, grid, dispatcher, Some(&record))?.map(|(_, v)| v);
             // One launch record: the header (module tag, a zero generation
             // patched per launch, and the grid), then the two argument arrays
             // with the reader's padding to the writer's offset.

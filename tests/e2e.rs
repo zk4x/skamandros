@@ -15207,7 +15207,7 @@ fn the_ring_drains_a_full_lap_and_runs_one_more() {
 /// each worker the slot beside its generation -- a worker left on slot 0 would
 /// run the first launch's arguments and download the wrong negation.
 #[test]
-fn a_repeat_launch_points_every_worker_at_its_own_ring_slot() {
+fn a_repeat_launch_gives_every_worker_its_own_arguments() {
     let _guard = device();
     let lib = library();
     let free: Symbol<Free> = unsafe { lib.get(b"ttFree\0") }.expect("ttFree");
@@ -15540,11 +15540,13 @@ fn the_program_cache_cuts_host_bytes_to_arguments_and_generation() {
     let after_cached = read(&host_l1, &mut err, &free);
 
     // One message, one store: the 32-byte header (the module tag and the grid),
-    // two argument blocks of `Module::args_words` (the 17 head words plus two
-    // words per tensor parameter), and the generation as the record's last word.
-    // The generation's arrival is the publication, so there is no write pointer,
-    // no worker list and no fan-out rectangle list.
-    let args_words = 17 + 2 * 2;
+    // two argument blocks of `Module::args_words` (the 19 head words -- how
+    // many grid/interface words, the channel count, the channel endpoints and
+    // the record tag -- plus two words per tensor parameter), and the generation
+    // as the record's last word. The generation's arrival is the publication,
+    // so there is no write pointer, no worker list and no fan-out rectangle
+    // list.
+    let args_words = 19 + 2 * 2;
     // The writer array starts at the 16-byte-aligned width of the reader
     // array, so a word count that is not a multiple of four grows it.
     let array = (args_words as u64 * 4).div_ceil(16) * 16;

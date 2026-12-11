@@ -41,8 +41,15 @@ pub const TXN: TxnId = match TxnId::new(1) {
 const _: () = assert!(tt_isa::arch::blackhole::dm::TXN_DOWNLOAD != TXN.index() as u8);
 
 /// The words of the launch argument block's head: the grid, the CB interface
-/// table, this tile's NOC word, and the collective tables.
-pub const ARG_HEAD: usize = 8 + 1 + MAX_BANKS;
+/// table, this tile's NOC word, the collective tables, and the record tag. The
+/// tag rides here so the fan-out's one block carries what the worker needs to
+/// load the module; there is no separate tag pass.
+pub const ARG_HEAD: usize = 8 + 1 + MAX_BANKS + 2;
+/// The record tag's words in the block: the record's DRAM endpoint and offset,
+/// copied from the launch record by the host (`runtime::args_for`) and read by
+/// a worker before `load_module`.
+pub const ARG_RECORD_HI: usize = ARG_HEAD - 2;
+pub const ARG_RECORD_LO: usize = ARG_HEAD - 1;
 /// The launch argument word that holds this tile's own packed NoC coordinate.
 /// The mover frames the local L1 end of a NoC request from it; the dispatcher
 /// patches it per worker (`firmware/src/dispatch.rs::ARGS_TILE_WORD`).
