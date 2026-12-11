@@ -8476,3 +8476,32 @@ machine stayed up (boot unchanged). `cargo test --lib` 238; sim e2e 141.
 
 The wedge itself is still open, and this dump does not name it: the semaphores
 and site words that would name the wait are the words that read `0xffffffff`.
+
+### The one-column wedge: the unpacker's wake-up was a boolean, and a leader with no receivers outran it
+
+The sample taken while the card was healthy (the launch's own poll reads, kept in
+host memory and printed after the bound) narrowed the 1x10 wedge to the expand's
+local hand-off, and the first half of it is fixed:
+
+```
+before:  every worker  site2 done 9 / trip 10   (loop A: one trip short)
+after:   every worker  site2 done 10 / trip 10
+```
+
+`SITE_GOT` is one boolean word per site: the reader raises it once per trip, T0
+polls it and clears it. A receiver is paced (`done >= trip` before its credit)
+and a leader that has receivers is paced by their credits, but a leader with
+**none** — the `A` expand on a one-column grid, where `from <0, ..>` makes every
+tile its own leader — raised it with no pacing at all. The reader then set it
+for trip n+1 while T0 was on trip n, and T0's clear destroyed the newer wake-up.
+The fix is that missing wait (the same `done >= trip` the receiver does), and it
+is what `cb_reserve_back` gives any producer: one page of slack, never two.
+`compile::tests::every_wakeup_waits_for_the_unpacker_to_count_the_previous_trip`
+pins it. `--lib` 239, sim e2e 141, no regression.
+
+**What is still open.** The launch now completes all twelve expand trips and
+stops later: all ten tiles frozen in the body (phase 8, progress `0x34`) with the
+dispatcher in `join_workers` (phase 10) waiting for their reports, and every
+site's `done == trip`. So the next seam is the output store / role join after
+the last subblock, not the expand. Card run: 5.5 s, bound at 5 s, no card access
+after, PC up.

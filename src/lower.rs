@@ -10887,6 +10887,32 @@ fn expand_to(
     // which is also why it is a second id, so its drift cannot disturb the
     // copies' wait for their own.
     ops.push(MirOp::EndIf);
+    // The unpacker's wake-up is one boolean word per site, so this path must
+    // not raise it for a second trip before T0 has consumed the first: the
+    // second `store 1` would be the same word as the first, and T0's `store 0`
+    // would then destroy the newer wake-up while the reader ran ahead, leaving
+    // T0 waiting for a trip nobody will announce again. Measured on a
+    // one-column grid, where the A expand pins x and so has no remote
+    // receivers to pace the leader: every worker stopped at `done 9 / trip 10`.
+    // A receiver is paced by its own `done >= trip` before its credit, and a
+    // leader that has receivers is paced by their credits; this is the same
+    // wait for a leader that has none, and it is what `cb_reserve_back` gives
+    // any producer: one page of slack, never two.
+    {
+        let done = pool.take()?;
+        site_addr(&mut ops, &mut pool, done, sbase, SITE_DONE)?;
+        let trip = pool.take()?;
+        load_at(&mut ops, trip, sbase, SITE_TRIP);
+        let cur = pool.take()?;
+        ops.push(MirOp::L1PollBelow {
+            base: done,
+            reg: cur,
+            bound: trip,
+        });
+        pool.give(cur);
+        pool.give(trip);
+        pool.give(done);
+    }
     // This trip's send ran (or was correctly skipped for a one-cell span):
     // count it, the bound the next trip's waits name. Outside the remote
     // check so the count advances even when there is nobody to send to.

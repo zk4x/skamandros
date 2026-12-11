@@ -1442,6 +1442,31 @@ copy 32,32 %out [0] = %bo [0]
         );
     }
 
+    /// The unpacker's wake-up is one boolean word per site, so the hand-off
+    /// must be paced: the reader waits for T0 to count the previous trip before
+    /// it raises the next. Without that wait a leader with no remote receivers
+    /// (a one-column grid's `A` expand) runs ahead, the second `store 1` is the
+    /// same word as the first, and T0's `store 0` destroys the newer wake-up —
+    /// measured on the card as `done 9 / trip 10` on every worker.
+    #[test]
+    fn every_wakeup_waits_for_the_unpacker_to_count_the_previous_trip() {
+        use crate::mir::{Core, MirOp};
+        let m = lowered(include_str!("../programs/tt_metal_mcast_bmm.ir"));
+        let ops: Vec<MirOp> = m.stream(Core::Reader).collect();
+        // Each expand's `done` word is `sbase + SITE_DONE` (28), computed by a
+        // `Li 28` before the address adds; the wait that follows it is the
+        // pacing. The program has six expands (peel, loop and last, A and B),
+        // and each one is paced on both the receiver and the leader path.
+        let done_addresses = ops
+            .iter()
+            .filter(|op| matches!(op, MirOp::Li { value: 28, .. }))
+            .count();
+        assert_eq!(
+            done_addresses, 12,
+            "six expands, each paced on the receiver and the leader path"
+        );
+    }
+
     /// A multicast receiver's credit is a non-posted NoC atomic, and tt-metal
     /// drains those before the kernel returns (`reader_bmm_tile_layout_in0_receiver.cpp`,
     /// last line: `noc_async_atomic_barrier`, which is
