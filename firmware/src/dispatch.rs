@@ -113,10 +113,10 @@ const SETUP_GENERATION: u32 = 0x8000_0000;
 
 // --- the descriptor's fields, from the start of B's dump block ---------------
 
-/// L1 address of the worker list.
+/// L1 address of the worker list; the list's first word is its length, so the
+/// descriptor never changes with the grid. (Word 1 held that length before the
+/// module switch reused a ring; it is unused.)
 pub const WORKERS: u32 = 0;
-/// Words in the worker list.
-pub const COUNT: u32 = 1;
 /// Words in each argument block.
 pub const ARGS_WORDS: u32 = 2;
 /// The writer's block, as a byte offset from the arguments base.

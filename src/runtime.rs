@@ -530,10 +530,10 @@ const GROUPS_STRIDE: u32 = 0x200;
 // executor never writes, because it has no `Dst` to dump. `firmware/src/
 // dispatch.rs` holds the same field numbers and the regions of the block; the
 // two must be changed together.
-/// L1 address of this tile's fan-out list ([`groups_at`]).
+/// L1 address of this tile's fan-out list ([`groups_at`]); the list's first
+/// word is its length, so a grid change never rewrites the descriptor. (Word 1
+/// held that length before the module switch reused a ring; it is unused.)
 const DESC_WORKERS: u32 = 0;
-/// Words in this tile's fan-out list.
-const DESC_COUNT: u32 = 1;
 /// Words in each argument block.
 const DESC_ARGS_WORDS: u32 = 2;
 /// The writer's block, as a byte offset from [`args_reader`].
