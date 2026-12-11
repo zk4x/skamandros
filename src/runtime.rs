@@ -446,14 +446,7 @@ const DRAM_BARRIER: u64 = 0;
 /// reads it back, so every earlier write to the channel has been committed,
 /// and a value the previous barrier left behind can never be mistaken for this
 /// one because every barrier uses the other value first.
-const BARRIER_SET: u32 = 0xAA;
-const BARRIER_RESET: u32 = 0xBB;
-
-/// How many times the barrier word is read before the channel is declared not
-/// to answer. A flush is one or two PCIe round trips; a thousand reads is far
-/// past that and still bounded, so a channel that is not answering is reported
-/// rather than spun on.
-const BARRIER_POLLS: u32 = 1000;
+use crate::device::{BARRIER_POLLS, BARRIER_RESET, BARRIER_SET};
 
 /// Slot 0 and 1: RISCV B's reader and writer. 3..6: T0/T1/T2.
 const SLOT_READER: u32 = 0;

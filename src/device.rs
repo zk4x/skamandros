@@ -321,15 +321,16 @@ const ARC_READY_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(5)
 /// The interval between two reads of the ARC's boot-status word.
 const ARC_READY_POLL: std::time::Duration = std::time::Duration::from_micros(100);
 
-/// The two values a host-to-device L1 barrier alternates through, tt-metal's
+/// The two values a host-to-device barrier alternates through, tt-metal's
 /// `MemBarFlag { SET = 0xaa, RESET = 0xbb }`
-/// (`umd/device/types/cluster_types.hpp:106-109`) written to
-/// [`tt_isa::arch::blackhole::mailbox::BARRIER`].
-const L1_BARRIER_SET: u32 = 0xAA;
-const L1_BARRIER_RESET: u32 = 0xBB;
-/// How many times the L1 barrier word is read before the tile is declared not to
+/// (`umd/device/types/cluster_types.hpp:106-109`). The same protocol guards a
+/// tile's L1 barrier and a DRAM channel's barrier word
+/// (`runtime::dram_barrier`), so both take these one values.
+pub(crate) const BARRIER_SET: u32 = 0xAA;
+pub(crate) const BARRIER_RESET: u32 = 0xBB;
+/// How many times a barrier word is read before the target is declared not to
 /// answer. A flush is one or two round trips.
-const L1_BARRIER_POLLS: u32 = 1000;
+pub(crate) const BARRIER_POLLS: u32 = 1000;
 
 /// Pages of a `pages`-page striped tensor that land on the channel at
 /// `position` of `count` channels: every channel takes `pages / count`, and
@@ -1669,7 +1670,7 @@ impl Device {
             ring_slots: Vec::new(),
             placed: Vec::new(),
             staged: std::collections::HashMap::new(),
-            barrier_flag: L1_BARRIER_SET,
+            barrier_flag: BARRIER_SET,
             installed_ring: None,
             backend_released: Vec::new(),
             configured: HashSet::new(),
@@ -3043,10 +3044,10 @@ impl Device {
             Architecture::Quasar => quasar_mailbox::BARRIER,
         };
         let flag = self.barrier_flag;
-        self.barrier_flag = if flag == L1_BARRIER_SET {
-            L1_BARRIER_RESET
+        self.barrier_flag = if flag == BARRIER_SET {
+            BARRIER_RESET
         } else {
-            L1_BARRIER_SET
+            BARRIER_SET
         };
         self.write32(barrier, flag)?;
         let mut polls = 0u32;
@@ -3055,10 +3056,10 @@ impl Device {
                 break;
             }
             polls += 1;
-            if polls == L1_BARRIER_POLLS {
+            if polls == BARRIER_POLLS {
                 let status = ttStatus::TT_ERROR_DEVICE;
                 eprintln!(
-                    "libskamandros: {status}: the L1 barrier word at {barrier:#x} of tile ({}, {}) did not show {flag:#04x} in {L1_BARRIER_POLLS} reads; the host's writes are not reaching the tile",
+                    "libskamandros: {status}: the L1 barrier word at {barrier:#x} of tile ({}, {}) did not show {flag:#04x} in {BARRIER_POLLS} reads; the host's writes are not reaching the tile",
                     self.tile.x(),
                     self.tile.y()
                 );
@@ -3111,7 +3112,7 @@ impl Device {
             (x, y) != (tile.x(), tile.y()) || end <= at || at + len <= address
         });
         // A placed program is not only at risk from a write to its own words:
-        // the programs are packed by their actual lengths (`Slots::new`), so a
+        // the programs are packed by their actual lengths (`program_l1_offsets`), so a
         // *shorter* math program in the next module moves the pack slot down and
         // overwrites the previous module's pack image from below. Keeping that
         // module's `(address, len, hash)` entry would then skip the rewrite and
@@ -5262,17 +5263,6 @@ impl Device {
 
 impl Device {
     /// Point the window at `address` in `tile`, unless it already is.
-    fn retarget(
-        &mut self,
-        tile: NocCoord,
-        address: u64,
-        write: bool,
-        ordering: u64,
-    ) -> Result<(), ttStatus> {
-        let window = self.link.window();
-        self.retarget_in(window, tile, address, write, ordering)
-    }
-
     /// [`Device::retarget`] for a named window: the DMA engine writes through
     /// its own, and the host must not share the one it reconfigures per
     /// transfer.
@@ -5364,7 +5354,7 @@ impl Device {
             let base = at & !(WINDOW_SIZE - 1);
             let offset = at - base;
             let here = (bytes.len() - done).min((WINDOW_SIZE - offset) as usize);
-            self.retarget(tile, base, true, ordering)?;
+            self.retarget_in(self.link.window(), tile, base, true, ordering)?;
             let bar = self.window_bar_offset() + offset;
             check_bar0(bar, here)?;
             self.link
@@ -5801,7 +5791,7 @@ pub const fn ring_extent(args_words: u32) -> u32 {
 }
 
 /// Bytes the six programs occupy, packed from the block's base, each starting on
-/// a 16-byte boundary (`runtime::Slots` packs them the same way).
+/// a 16-byte boundary (`runtime::program_l1_offsets` packs them the same way).
 pub fn packed_programs(sizes: &[usize]) -> Result<u32, ttStatus> {
     let mut at = 0u32;
     for words in sizes {

@@ -8957,3 +8957,13 @@ path instead of three.
 
 Datum: sim `--tests` 238/20/4/1 green (`error_reasons` 16 unchanged); the sim
 download/copy tests are the ones that run `dm_b`/`dm_nc`.
+
+### One barrier protocol, one window retarget
+
+The L1 barrier (`device`) and the DRAM-channel barrier (`runtime`) had their own
+`0xAA`/`0xBB`/1000 constants: one protocol written twice. They are
+`device::{BARRIER_SET, BARRIER_RESET, BARRIER_POLLS}` and both take them.
+`Device::retarget` was a one-call forwarding wrapper over `retarget_in` with
+the default window; the call site names the window now.
+
+Datum: lib 0 warnings; sim `--tests` 238/20/4/1 green.
