@@ -163,6 +163,11 @@ pub unsafe extern "C" fn ttCompile(
             );
         }
     };
+    // The programs go to their DRAM record here, not on the first launch: a
+    // launch names a kernel address and writes no DRAM.
+    if let Err(e) = crate::runtime::upload_module(&module) {
+        return fail_reason(e, err, "ttCompile: uploading the module's programs to DRAM");
+    }
     unsafe { *out = add_module(module) };
     ttStatus::TT_OK
 }

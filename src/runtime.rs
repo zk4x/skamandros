@@ -1097,6 +1097,22 @@ pub fn begin(
     }
 }
 
+/// Upload `module`'s programs to its DRAM record, once, at `ttCompile`.
+///
+/// The launch model names a kernel address; it does not carry a program and it
+/// does not write DRAM. The record and its address therefore exist before the
+/// first launch, and the launch path's `program_record` only looks it up.
+pub fn upload_module(module: &Module) -> Result<(), ttStatus> {
+    with_device(|device| {
+        let cores = if device.is_simulated() {
+            &module.blackhole().cores
+        } else {
+            &module.blackhole().silicon_cores
+        };
+        device.program_record(module, cores).map(|_| ())
+    })
+}
+
 /// Refuse a launch argument that cannot hold the parameter it binds, naming
 /// the parameter and both sizes.
 ///
