@@ -9159,3 +9159,12 @@ turn it on once every word is in. The first install of a process is unaffected
 (the boot already left the ring off).
 
 Datum: sim `--tests` 238/20/4/1 green, `error_reasons` 16 unchanged.
+
+**Card after the ring quiesce** (one process, one `ttInit`, `scripts/card_run.sh
+--timeout 600 -- cargo test --tests -- --test-threads=1`): **e2e 141 passed, 0
+failed, 49 ignored in 6.16 s**, every unit binary green (238/0/6, 0, 1, 4, 20),
+no `PANICKED`, no refused read, no wedge marker. Both tests that had failed —
+`a_pack_written_rmw_ring_returns_each_page` and
+`a_striped_page_past_two_gibibytes_is_addressed_by_its_page_index` — pass. The
+only red is `error_reasons`, the known 16 `abi.rs` `fail_reason` sites, which
+was red on the simulator before this run.
