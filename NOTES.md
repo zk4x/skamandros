@@ -9417,3 +9417,23 @@ So the tile-granular rewrite is one unit together with `reg_sync`: the unpack
 must cover a tile in the sync graph (one post per tile per operand, one wait
 before the tile's first `MVMUL`), and only then can the four-face `UNPACR` +
 `MOP` replace the face run without stalling.
+
+### One `UNPACR` per tile runs, but the face-by-face math doubles it
+
+The face walk is not what the `UNPACR` lacks: ttsim's `x_limit` is
+`65536 / elem_bits` (`tensix.cpp:2961`), so `ch1_x` may name the whole tile, and
+one `UNPACR` with `count = TILE_ELEMENTS` (x 0..1023) moves all four face-major
+faces. tt-metal's `DataCount 0` is that range.
+
+Datum: replacing the four per-face unpacks with one whole-tile `UNPACR` per
+operand and keeping the math's 12-`MVMUL` face sequence runs (no wedge, no
+timeout) but with `identity x B, element 0 = -22` against `-11` — exactly
+double. The 12 `MVMUL`s and their `addr_mod`s are the face-by-face partner of
+the four-unpack form; with a whole tile present the same instruction sequence
+adds each product twice.
+
+So the tile-granular form is one unit of two halves: the whole-tile `UNPACR`
+above **and** tt-metal's math replay (`matmul_configure_mop`, a 16-`MVMUL`
+replay buffer run by `TT_MOP(1,0,0)`, `llk_math_matmul.h:390-520`,
+`ckernel_template.h:350-370`) in place of the 12 hand-issued `MVMUL`s. The
+unpack half alone is wrong, not slow. Reverted; matmul test green.
