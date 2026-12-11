@@ -242,8 +242,11 @@ pub fn run_exec(mb: Mailbox, icache_mask: u32) -> ! {
             publish();
             // After the ACK, and only after it: the slot's done word tells the
             // host this generation finished, and the next launch may fill the
-            // next slot the moment it appears.
-            if dispatch && crate::dispatch::ring_active(mb) {
+            // next slot the moment it appears. Only the dispatcher's word is
+            // polled (`runtime::Pending::slot` names the dispatcher tile); a
+            // worker is joined through its report, so its own copy is never
+            // read.
+            if dispatch && !crate::dispatch::is_worker(mb) && crate::dispatch::ring_active(mb) {
                 crate::dispatch::write_done(mb, slot, generation);
                 crate::dispatch::phase(12);
             }
