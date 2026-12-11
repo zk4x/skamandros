@@ -47,14 +47,17 @@ const TT_OK: c_int = 0;
 fn library_path() -> PathBuf {
     let exe = std::env::current_exe().expect("the test binary's path");
     let dir = exe.parent().expect("the test binary's directory");
-    // `target/<profile>/deps/<test>` -> `target/<profile>/libskamandros.so`.
-    // A build-directory layout that puts the binary elsewhere is not this test's
-    // business: the caller runs the binary from the profile's `deps`.
-    dir.parent()
-        .expect("the profile directory")
-        .join(format!("{}skamandros.so", std::env::consts::DLL_PREFIX))
+    let profile = dir
+        .ancestors()
+        .find(|d| d.join("deps").is_dir())
+        .unwrap_or_else(|| {
+            panic!(
+                "no profile directory (a `target/<profile>` with `deps`) above {}",
+                exe.display()
+            )
+        });
+    profile.join(format!("{}skamandros.so", std::env::consts::DLL_PREFIX))
 }
-
 fn library() -> &'static Library {
     static LIB: OnceLock<Library> = OnceLock::new();
     LIB.get_or_init(|| {

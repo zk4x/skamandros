@@ -37,9 +37,8 @@ fn library() -> &'static Library {
         let exe = std::env::current_exe().expect("test binary path");
         let path: PathBuf = exe
             .parent()
-            .expect("deps dir")
-            .parent()
-            .expect("profile dir")
+            .and_then(|dir| dir.ancestors().find(|d| d.join("deps").is_dir()))
+            .expect("the profile directory")
             .join(format!("{}skamandros.so", std::env::consts::DLL_PREFIX));
         let cargo = std::env::var("CARGO").unwrap_or_else(|_| "cargo".into());
         let out = std::process::Command::new(cargo)

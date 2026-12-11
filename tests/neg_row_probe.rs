@@ -74,11 +74,17 @@ copy 1,32 %out [0] = %bi [0]
 fn library_path() -> PathBuf {
     let exe = std::env::current_exe().expect("the test binary's path");
     let dir = exe.parent().expect("the test binary's directory");
-    dir.parent()
-        .expect("the profile directory")
-        .join(format!("{}skamandros.so", std::env::consts::DLL_PREFIX))
+    let profile = dir
+        .ancestors()
+        .find(|d| d.join("deps").is_dir())
+        .unwrap_or_else(|| {
+            panic!(
+                "no profile directory (a `target/<profile>` with `deps`) above {}",
+                exe.display()
+            )
+        });
+    profile.join(format!("{}skamandros.so", std::env::consts::DLL_PREFIX))
 }
-
 fn library() -> &'static Library {
     static LIB: OnceLock<Library> = OnceLock::new();
     LIB.get_or_init(|| {
