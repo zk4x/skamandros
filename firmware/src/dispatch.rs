@@ -127,10 +127,7 @@ pub const IFACE_WORDS: u32 = 4;
 pub const SETUP_ADDR: u32 = 5;
 /// Words in the setup program.
 pub const SETUP_WORDS: u32 = 6;
-/// This tile's endpoint, packed as [`endpoint`].
-pub const SELF: u32 = 7;
-/// The dispatcher's endpoint, packed; zero on the dispatcher itself and on a
-/// launch the host started on this tile directly.
+/// The dispatcher's endpoint, packed; zero on the dispatcher itself.
 pub const DISPATCHER: u32 = 8;
 /// How many argument blocks the module has: the reader's, plus the writer's
 /// when it has one.
@@ -153,16 +150,14 @@ pub const RING_STRIDE: u32 = 13;
 /// The writer's array, as a byte offset from the slot's reader array.
 pub const RING_WRITER_OFFSET: u32 = 14;
 
-/// The module's DRAM record id (`src/program_cache.rs`, `H_ID`), what this tile
-/// loads when it differs from [`RESIDENT`].
+/// The module's DRAM record id (`src/program_cache.rs`, `H_ID`); a tile whose
+/// slot tag named a module sets it to 1 so [`load_module`] runs.
 pub const MODULE_ID: u32 = 17;
 /// The record's DRAM endpoint, packed as `x | y << 6` (the NoC high address
 /// word, `Endpoint::hi`).
 pub const RECORD_HI: u32 = 18;
 /// The record's offset inside its DRAM channel.
 pub const RECORD_LO: u32 = 19;
-/// The module id this tile last moved into L1; zero before the first load.
-pub const RESIDENT: u32 = 20;
 /// Where the dispatcher stages this module's programs (after the device-wide
 /// ring). The record's program offsets are relative to it.
 pub const PROGRAM_BASE: u32 = 21;
@@ -676,11 +671,17 @@ pub fn point_roles(mb: Mailbox, slot: u32) {
 /// The pre-role phase B last entered, for the host's stall dump
 /// (`tt_isa::arch::blackhole::dm::PHASE`). One write per generation; the host
 /// reads the word only when a launch stalls, so the phase names the step B was
-/// in before it released any role.
+/// in before it released any role. The card wedge that took the launch path
+/// down could not be located without it, so it is not a redundant store.
 pub fn phase(n: u32) {
     // SAFETY: the mover mailbox's phase word, inside this tile's L1. B owns it;
     // no image reads it.
-    unsafe { l1_write32(tt_isa::arch::blackhole::dm::Mover::B.at(tt_isa::arch::blackhole::dm::PHASE), n) };
+    unsafe {
+        l1_write32(
+            tt_isa::arch::blackhole::dm::Mover::B.at(tt_isa::arch::blackhole::dm::PHASE),
+            n,
+        )
+    };
 }
 
 /// Record that `slot`'s generation has finished: the host polls this word
@@ -728,7 +729,7 @@ fn dram_read(mb: Mailbox, hi: u32, at: u32, to_local: u32, len: u32) {
                 to_local: to_local.wrapping_add(done),
                 len: n,
             },
-            endpoint(get(mb, SELF)),
+            crate::noc::me(Niu::Noc0),
         ) {
             // `check_copy` refused it (congruence, length or an address past
             // MMIO). Leave the four numbers for the host's panic dump before
@@ -901,7 +902,6 @@ pub fn load_module(mb: Mailbox) {
         }
         l1_write32(mb.enables(), enables);
     }
-    put(mb, RESIDENT, requested);
     put(mb, RESIDENT_HI, hi);
     put(mb, RESIDENT_LO, lo);
     publish();
@@ -1292,7 +1292,7 @@ pub fn report(mb: Mailbox) {
         return;
     }
     let (x, y) = endpoint(dispatcher);
-    let me = endpoint(get(mb, SELF));
+    let me = crate::noc::me(Niu::Noc0);
     // One atomic increment of the dispatcher's counter: the counter is in the
     // dispatcher's L1, at the same offset in every tile's dump block.
     let _ = noc::issue(

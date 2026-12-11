@@ -496,35 +496,20 @@ const BARRIER_POLLS: u32 = 1000;
 /// Slot 0 and 1: RISCV B's reader and writer. 3..6: T0/T1/T2.
 const SLOT_READER: u32 = 0;
 const SLOT_WRITER: u32 = 1;
-/// The setup program's slot. It is not one of the role slots: T0 runs both, and
-/// sharing a slot would evict the role program every launch.
-const SLOT_SETUP: u32 = 2;
 const ROLE_SLOT: [u32; 3] = [3, 4, 5];
 // The dispatcher's descriptor, in RISCV B's dump block -- which that core's
 // executor never writes, because it has no `Dst` to dump. `firmware/src/
 // dispatch.rs` holds the same field numbers and the regions of the block; the
 // two must be changed together.
-/// Words in each argument block.
-const DESC_ARGS_WORDS: u32 = 2;
-/// The writer's block, as a byte offset from [`args_reader`].
-const DESC_WRITER_OFFSET: u32 = 3;
-/// Words in the CB interface template.
-const DESC_IFACE_WORDS: u32 = 4;
-/// The semaphore setup program's address; zero for none.
-const DESC_SETUP_ADDR: u32 = 5;
-/// Words in the setup program.
-const DESC_SETUP_WORDS: u32 = 6;
-/// This tile's packed endpoint.
-const DESC_SELF: u32 = 7;
 /// The dispatcher's packed endpoint; zero on the dispatcher itself.
+///
+/// Every other per-module descriptor word (argument width, writer offset, CB
+/// interface address and width, setup address and width, block count, the
+/// record tag and the coordinate map) is written by the card from the DRAM
+/// record it reads on a slot-tag change (`firmware/src/dispatch.rs`,
+/// `load_module` and `slot_tag`), so the host stages only this tile's
+/// topology and the ring's geometry.
 const DESC_DISPATCHER: u32 = 8;
-/// How many argument blocks the module has: the reader's, plus the writer's
-/// when it has one.
-const DESC_BLOCKS: u32 = 9;
-/// L1 address of the pristine CB interface table the firmware installs this
-/// tile's live table from ([`iface_pristine`]). The dump block cannot hold a
-/// table of up to 32 CBs, so the message names it instead of carrying it.
-const DESC_IFACE_ADDR: u32 = 10;
 /// L1 address of the command ring's slot 0, zero when this module's launches do
 /// not use the ring (a depth of one).
 const DESC_RING_BASE: u32 = 11;
@@ -534,19 +519,6 @@ const DESC_RING_DEPTH: u32 = 12;
 const DESC_RING_STRIDE: u32 = 13;
 /// The writer's array, as a byte offset from a slot's reader array.
 const DESC_RING_WRITER_OFFSET: u32 = 14;
-/// The module's DRAM record id, what the dispatcher compares with the one it
-/// last loaded (`firmware/src/dispatch.rs`, `MODULE_ID`). Zero never loads.
-const DESC_MODULE_ID: u32 = 17;
-/// The record's DRAM endpoint, packed as `Endpoint::hi` (`x | y << 6`).
-const DESC_RECORD_HI: u32 = 18;
-/// The record's offset inside that DRAM channel.
-const DESC_RECORD_LO: u32 = 19;
-/// L1 address of the module's coordinate map, written by the card's
-/// `load_module` from the record.
-const DESC_COORDS: u32 = 0;
-/// The module id the dispatcher last moved into L1; zero before the first
-/// load. The host zeroes it when it installs a module afresh.
-const DESC_RESIDENT: u32 = 20;
 /// Where the dispatcher stages this module's programs, after the device-wide
 /// ring. The record's program offsets are relative to it.
 const DESC_PROGRAM_BASE: u32 = 21;
@@ -1826,7 +1798,16 @@ fn run_begin(
         // set from.
         device.write_words(
             u64::from(ring_tag_hi_at(ring, 0)),
-            &[record.endpoint, record.offset as u32, 0, grid[0], grid[1], 0, 0, 0],
+            &[
+                record.endpoint,
+                record.offset as u32,
+                0,
+                grid[0],
+                grid[1],
+                0,
+                0,
+                0,
+            ],
         )?;
         // The descriptor below turns the ring on, and the tag is ordered before
         // it by the fence before `RING_BASE` below: no host poll is needed for B
@@ -1840,56 +1821,40 @@ fn run_begin(
         // The root reports to nobody; every other tile reports to it. The
         // worker set itself is the dispatcher's, from the grid and the map.
         let parent = if index == 0 { 0u32 } else { root };
-        let setup = if compute && !module.blackhole().setup.is_empty() {
-            (
-                slots[SLOT_SETUP as usize],
-                module.blackhole().setup.len() as u32,
-            )
-        } else {
-            (0, 0)
-        };
         let mut desc = vec![0u32; DESC_FIELDS as usize];
-        desc[DESC_ARGS_WORDS as usize] = args_words as u32;
-        desc[DESC_WRITER_OFFSET as usize] = writer_offset(args_words as u32);
-        desc[DESC_IFACE_WORDS as usize] = interface.len() as u32;
-        desc[DESC_IFACE_ADDR as usize] = iface_pristine(module);
+        desc[DESC_DISPATCHER as usize] = parent;
+        // `DESC_RING_BASE` is not part of this block: it is written once,
+        // after the slot generations are cleared, the fence and the publish
+        // store below. Staging it here turned the ring on a block write early,
+        // and on the card (whose L1 still holds the previous process's words)
+        // B consumed a stale slot generation before the clear, advanced its
+        // read pointer past slot 0, and never wrote the done word the host
+        // awaited. The sim's zeroed L1 cannot show it.
         desc[DESC_RING_DEPTH as usize] = ring.depth;
         desc[DESC_RING_STRIDE as usize] = ring.stride;
         desc[DESC_RING_WRITER_OFFSET as usize] = writer_offset(args_words as u32);
         // A fresh installation starts B's read pointer at zero: it is what
         // tells B the next slot is slot 0.
         desc[DESC_RING_RPTR as usize] = 0;
-        desc[DESC_SETUP_ADDR as usize] = setup.0;
-        desc[DESC_SETUP_WORDS as usize] = setup.1;
-        desc[DESC_BLOCKS as usize] = 1 + u32::from(!module.blackhole().writer.is_empty());
-        desc[DESC_SELF as usize] = endpoint_of(*tile);
-        // Zero on the root: it reports to nobody, and a tile that reports
-        // increments its parent's completion counter.
-        desc[DESC_DISPATCHER as usize] = parent;
-        // This module's DRAM record: the id the dispatcher compares and the
-        // record's own endpoint and channel offset. The resident tag is zeroed
-        // so a fresh installation reloads the programs even if they happen to
-        // be the ones already in L1. The staging base is where this module's
-        // programs will be loaded from the record.
-        desc[DESC_MODULE_ID as usize] = record.id;
-        desc[DESC_RECORD_HI as usize] = record.endpoint;
-        desc[DESC_RECORD_LO as usize] = record.offset as u32;
-        desc[DESC_RESIDENT as usize] = 0;
         desc[DESC_PROGRAM_BASE as usize] = program_base;
+        // The resident tag is zeroed so a fresh installation reloads the
+        // programs even if they happen to be the ones already in L1. The card
+        // owns these words at run time (`load_module` writes them), so the
+        // staged-write cache's copy is not what the tile holds; a ring
+        // replacement must write them or the card believes it is still running
+        // the previous module.
         desc[DESC_RESIDENT_HI as usize] = 0;
         desc[DESC_RESIDENT_LO as usize] = 0;
+        // The ring's own publish store below is the only writer of
+        // `DESC_RING_BASE`: the block is staged before the slot generations are
+        // cleared and before the fence, so a ring turned on here would be read
+        // against the previous process's slots.
+        debug_assert_eq!(
+            desc[DESC_RING_BASE as usize], 0,
+            "the descriptor block must not turn the ring on; the publish store does"
+        );
         device.stage_words(descriptor_at(0), &desc)?;
-        // The card owns these words at run time: `load_module` writes COORDS and
-        // the resident tag, so the staged-write cache's copy (the value the host
-        // last wrote) is not what the tile holds. A ring replacement must write
-        // them, or the card believes it is still running the previous module and
-        // fans out from that module's stale map.
-        for word in [
-            DESC_COORDS,
-            DESC_RESIDENT,
-            DESC_RESIDENT_HI,
-            DESC_RESIDENT_LO,
-        ] {
+        for word in [DESC_RESIDENT_HI, DESC_RESIDENT_LO] {
             device.write32_uncached(descriptor_at(word), 0)?;
         }
         timing.add("tile descriptor", mark);
@@ -2054,48 +2019,48 @@ fn run_begin(
     // fence before `RING_BASE` ordered its staging. No host poll stands between
     // the last tile's staging and the root's start.
     let pending = {
-            // Slot 0 is this installation's launch: its generation word is the
-            // signal, and the host hears back through its done word.
-            //
-            // A stale done word can only make that await pass early if it
-            // equals the generation about to be written. Generations are
-            // device-wide and monotonic within a process, but a reopen starts
-            // the counter again over L1 that still holds the previous
-            // process's done words, so the counter is raised above every one
-            // of them first. Twenty-four reads once, instead of zeroing 48
-            // words on every tile.
-            let mut seen = 0u32;
-            for slot in 0..ring.depth {
-                seen = seen.max(device.read32(u64::from(ring_done_at(ring, slot)))?);
-            }
-            device.seed_generation(seen);
-            let generation = device.next_generation();
-            if debug_enabled() {
-                eprintln!(
-                    "[launch] install slot 0/{}: generation_at {:#x} done_at {:#x} -> generation {generation}",
-                    ring.depth,
-                    ring_generation_at(ring, 0),
-                    ring_done_at(ring, 0),
-                );
-            }
-            // The generation words were cleared before `RING_BASE` became
-            // visible; the fence flushes the staged argument, tag and descriptor
-            // and the publication is the slot 0 generation written after it.
-            device.l1_fence()?;
-            device.write32(u64::from(ring_generation_at(ring, 0)), generation)?;
-            device.l1_fence()?;
-            device.advance_ring(1);
-            crate::device::note_launch(crate::device::LaunchRecord {
-                seq: 0,
-                module: module.hash,
-                grid,
-                tile: (dispatcher.x(), dispatcher.y()),
-                slot: 0,
-                generation,
-                reuse: false,
-            });
-            device.note_slot_filled(0, generation);
-            Pending::slot(dispatcher, ring_done_at(ring, 0), generation, 1, 0)
+        // Slot 0 is this installation's launch: its generation word is the
+        // signal, and the host hears back through its done word.
+        //
+        // A stale done word can only make that await pass early if it
+        // equals the generation about to be written. Generations are
+        // device-wide and monotonic within a process, but a reopen starts
+        // the counter again over L1 that still holds the previous
+        // process's done words, so the counter is raised above every one
+        // of them first. Twenty-four reads once, instead of zeroing 48
+        // words on every tile.
+        let mut seen = 0u32;
+        for slot in 0..ring.depth {
+            seen = seen.max(device.read32(u64::from(ring_done_at(ring, slot)))?);
+        }
+        device.seed_generation(seen);
+        let generation = device.next_generation();
+        if debug_enabled() {
+            eprintln!(
+                "[launch] install slot 0/{}: generation_at {:#x} done_at {:#x} -> generation {generation}",
+                ring.depth,
+                ring_generation_at(ring, 0),
+                ring_done_at(ring, 0),
+            );
+        }
+        // The generation words were cleared before `RING_BASE` became
+        // visible; the fence flushes the staged argument, tag and descriptor
+        // and the publication is the slot 0 generation written after it.
+        device.l1_fence()?;
+        device.write32(u64::from(ring_generation_at(ring, 0)), generation)?;
+        device.l1_fence()?;
+        device.advance_ring(1);
+        crate::device::note_launch(crate::device::LaunchRecord {
+            seq: 0,
+            module: module.hash,
+            grid,
+            tile: (dispatcher.x(), dispatcher.y()),
+            slot: 0,
+            generation,
+            reuse: false,
+        });
+        device.note_slot_filled(0, generation);
+        Pending::slot(dispatcher, ring_done_at(ring, 0), generation, 1, 0)
     };
     // A launch of this module can now be fanned out on the card: every tile has
     // its descriptor, its arguments and its interface template; the programs

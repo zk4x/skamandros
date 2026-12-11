@@ -238,10 +238,16 @@ pub fn run_exec(mb: Mailbox, icache_mask: u32) -> ! {
             // the ACK would be an increment counted against the *next* launch,
             // whose dispatcher resets the counter before it fans out.
             crate::dispatch::report(mb);
-            // SAFETY: fixed aligned mailbox words inside L1.
+            // SAFETY: fixed aligned mailbox words inside L1. The ACK is the
+            // role's completion handshake: `run_setup` waits for T0's, and the
+            // dispatcher's `join` waits for every enabled role's. The
+            // dispatcher's own ACK was read by the host-started path and the
+            // stall dump, both gone, so this core skips it.
             unsafe {
                 l1_write32(mb.status(), status::DONE);
-                l1_write32(mb.ack(), generation);
+                if !dispatch {
+                    l1_write32(mb.ack(), generation);
+                }
             }
             publish();
             // After the ACK, and only after it: the slot's done word tells the

@@ -3835,11 +3835,10 @@ impl Device {
             self.select(tile);
             let word = |d: &mut Device, at: u64| d.read32_model(at).unwrap_or(u32::MAX);
             let mut line = format!(
-                "SKAM_SIM tile ({}, {}) gen {} ack {} status {:#010x} phase {} progress {:#010x}",
+                "SKAM_SIM tile ({}, {}) gen {} status {:#010x} phase {} progress {:#010x}",
                 tile.x(),
                 tile.y(),
                 word(self, mailbox::launch::Mailbox::b().generation()),
-                word(self, mailbox::launch::Mailbox::b().ack()),
                 word(self, mailbox::launch::Mailbox::b().status()),
                 word(
                     self,
@@ -4872,7 +4871,10 @@ impl Device {
                         header[17],
                         header[38],
                         header[39],
-                        tt_isa::arch::blackhole::l1::program_fits(u64::from(header[17]), 4 * u64::from(header[39])),
+                        tt_isa::arch::blackhole::l1::program_fits(
+                            u64::from(header[17]),
+                            4 * u64::from(header[39])
+                        ),
                     );
                 }
                 Err(status) => eprintln!(
@@ -5816,7 +5818,6 @@ pub const fn slot_bytes(args_words: u32) -> u32 {
     (2 * array_bytes(args_words) + 4).next_multiple_of(32) + 32
 }
 
-
 /// Bytes one ring slot occupies when the ring is placed: the widest argument
 /// block the dispatcher path carries ([`RING_MAX_ARGS_WORDS`]), not the width
 /// of the module that happens to install it.
@@ -6122,8 +6123,7 @@ mod tests {
     /// the ring plus the dense staging, and no second argument area exists.
     #[test]
     fn the_argument_bound_sizes_one_ring_block() {
-        let bytes =
-            program_block_bytes(&[10], RING_MAX_ARGS_WORDS).expect("at-bound args fit");
+        let bytes = program_block_bytes(&[10], RING_MAX_ARGS_WORDS).expect("at-bound args fit");
         assert_eq!(
             bytes,
             ring_extent(RING_MAX_ARGS_WORDS) + STAGE_MIN,

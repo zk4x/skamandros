@@ -8712,3 +8712,81 @@ module change, queue wait (device):          median 14.957 us
 ```
 
 22.820 us against the 30 us bar, down from 23.467 after the one-store landing.
+
+### The install turned the ring on inside the descriptor block: first card run wedged, 20.9 us (card)
+
+The deletions below (the tag fusion's follow-up: the host stopped staging the
+descriptor words the card derives from the DRAM record, the dispatcher's own
+ACK went, the `phase()` stores went) were green on the sim, and the first card
+run of `tests/module_change.rs` wedged on its **install launch** (module 0,
+grid 1x1, 2 parameters):
+
+```
+libskamandros: TT_ERROR_FIRMWARE_TIMEOUT: tile (1, 2) generation 1197 made no
+  progress for 5s: 0x4083c has not answered and the progress counter is stuck
+  at 0x00001910 (samples every 200ms); the outer bound is 60s.
+```
+
+Wedge marker: tile (1,2), generation 1197, word `0x4083c` (slot 0's done word),
+`PROGRESS` static. The owner reset the board; the marker was cleared with
+`skam card-clear`.
+
+**The artifact is the descriptor diff against the working sibling.** `git show
+HEAD:src/runtime.rs` stages no `DESC_RING_BASE` in the 96-byte descriptor
+block; the new body added `desc[DESC_RING_BASE] = ring.base`. The install's
+order is: stage the block (ring geometry, topology, program base, resident tag
+zeroed), clear every slot's generation, `l1_fence`, then the one 4-byte
+`RING_BASE` store that publishes. Staging `RING_BASE` in the block turned the
+ring on with that block write, *before* the clear and the fence.
+
+On the card that is fatal and on the sim it is invisible: L1 after a reset still
+holds the previous process's slot words, so B saw the ring, consumed slot 0's
+**stale generation** (the seed read 1196 from the done words, so the new
+generation was 1197), advanced its read pointer to slot 1, and waited there; the
+host then cleared the generations, filled slot 0 with 1197 and waited for slot
+0's done word, which B would never write. The sim's L1 starts zeroed, so no
+stale generation exists and the race has nothing to consume.
+
+**The fix is the deletion of that one line** (the publish store is the only
+writer of `RING_BASE`), and the invariant is now named where it lives:
+
+```rust
+debug_assert_eq!(
+    desc[DESC_RING_BASE as usize], 0,
+    "the descriptor block must not turn the ring on; the publish store does"
+);
+```
+
+**The dispatcher's ACK stays deleted; the roles' does not.** `run_exec` is the
+same function on B and on the roles, and the ACK store there is the role
+completion handshake: `run_setup` waits for T0's, and the dispatcher's `join`
+waits for every enabled role's. Only B's own ACK was dead (the host-started path
+and the stall dump read it, both deleted), so the store is now `if !dispatch`.
+
+**The phase word stays.** Deleting `dispatch::phase` was wrong: it is the only
+word that says where B stopped when a launch wedges, and this wedge could not be
+located without it. The stores are restored with that reason in the comment;
+the `Mover::B` `PHASE` word and the host's stall line/marker read it.
+
+**The descriptor shrink.** The host stages only this tile's topology
+(`DISPATCHER`), the ring geometry (`RING_DEPTH`, `RING_STRIDE`,
+`RING_WRITER_OFFSET`, `RING_RPTR`) and `PROGRAM_BASE`; every other per-module
+word (`ARGS_WORDS`, `WRITER_OFFSET`, `IFACE_ADDR/WORDS`, `SETUP_ADDR/WORDS`,
+`BLOCKS`, `COORDS`) is written by the card from the record in `load_module`,
+and the record tag (`MODULE_ID`, `RECORD_HI/LO`) by `slot_tag`/`adopt_record_tag`.
+The host still names the launch messages (program address/length, args, enables)
+and stages the args and the slot's tag; `SELF` is gone (the firmware reads its
+own NIU coordinate, `noc::me`, which the boot replication already relied on) and
+`RESIDENT` is gone (the resident tag is the record's endpoint/offset pair).
+
+Datum: sim e2e 141/0/49; the ignored 120-tile fan-out passes on the sim;
+`--tests` 238/20/4/1 with `error_reasons` 21 (pre-existing). Card, debug library,
+`tests/module_change.rs` (200 launches, one process, after the fix):
+
+```
+module change, ttLaunch (install+start+wait): min 15.396, median 20.864, mean 21.196, max 27.749 us
+module change, enqueue (install+start):       median  6.143 us
+module change, wait (device):                 median 14.865 us
+```
+
+20.864 us against the 30 us bar, down from 22.820.
