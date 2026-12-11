@@ -313,8 +313,7 @@ fn encode_int(
         // `SETC16`: one whole `ThreadConfig` word. Plain for every role, like
         // the store above; the unpacker's `CfgContextOffset` switch is one.
         MirOp::ThreadWord { addr, value } => out.push(
-            backend::set_thread_entry(addr, value)
-                .map_err(|_| ttStatus::TT_ERROR_STALLWAIT)?,
+            backend::set_thread_entry(addr, value).map_err(|_| ttStatus::TT_ERROR_STALLWAIT)?,
         ),
         // A kernel semaphore written by the NoC: tt-metal's
         // `noc_semaphore_wait` / `noc_semaphore_wait_min`, whose every poll
@@ -1160,7 +1159,12 @@ fn encode_unpack(
                 );
             }
             MirOp::Nop => out.push(backend::nop()),
-            MirOp::Unpacr { unit, count, flip } => {
+            MirOp::Unpacr {
+                unit,
+                count,
+                flip,
+                addr_mode,
+            } => {
                 if count == 0 {
                     let status = ttStatus::TT_ERROR_UNPACK_ZERO_ELEMENTS;
                     eprintln!("libskamandros: {status}: Unpacr on unit {unit} has count 0");
@@ -1173,7 +1177,7 @@ fn encode_unpack(
                 // Always named: the address counters outlive the program, so a
                 // face a previous kernel left behind would be read again.
                 out.push(set_adc_z_unpack(unit, state.face[u])?);
-                out.push(unpack_instruction(unit, flip)?);
+                out.push(unpack_instruction(unit, flip, addr_mode)?);
             }
             MirOp::UnpacrNopSetDvalid { unit } => {
                 if unit > 1 {
@@ -1777,12 +1781,16 @@ fn set_adc_z_unpack(unit: u8, face: u32) -> Result<Instruction, ttStatus> {
 
 /// `UNPACR` into `Dst` (unit 0, no `flip`) or into `SrcA`/`SrcB` (`flip` hands
 /// the bank to the Matrix Unit).
-fn unpack_instruction(unit: u8, flip: bool) -> Result<Instruction, ttStatus> {
+fn unpack_instruction(unit: u8, flip: bool, addr_mode: u8) -> Result<Instruction, ttStatus> {
     // Bit 0 is undocumented and ttsim refuses the instruction without it.
     let base = encode::UnpacrRegular::ZERO
         .which_unpacker(u32::from(unit))
         .multi_context_mode(1)
         .flip_src(u32::from(flip))
+        .ch0_z_inc(u32::from(addr_mode & 3))
+        .ch0_y_inc(u32::from((addr_mode >> 2) & 3))
+        .ch1_z_inc(u32::from((addr_mode >> 4) & 3))
+        .ch1_y_inc(u32::from((addr_mode >> 6) & 3))
         .encode()
         .map_err(|e| {
             let _ = e;
@@ -3564,7 +3572,14 @@ fn encode_unpack_quasar(
                     );
                 }
             }
-            MirOp::Unpacr { unit, count, flip } => {
+            MirOp::Unpacr {
+                unit,
+                count,
+                flip,
+                // Quasar names the faces in a buffer descriptor; the
+                // Blackhole-only address-counter step has no field there.
+                addr_mode: _,
+            } => {
                 if unit > 1 {
                     return Err(quasar_shape("an unpacker other than 0 or 1"));
                 }

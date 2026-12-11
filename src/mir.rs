@@ -425,7 +425,17 @@ pub enum MirOp {
     },
     /// `UNPACR`: the page [`MirOp::QuasarUnpackBase`] names into `unit`'s
     /// configured destination.
-    Unpacr { unit: u8, count: u32, flip: bool },
+    Unpacr {
+        unit: u8,
+        count: u32,
+        flip: bool,
+        /// The per-unpack address-counter increments (`UNPACR_Regular`'s
+        /// `Ch0ZInc`/`Ch0YInc`/`Ch1ZInc`/`Ch1YInc`, bits 0-1/2-3/4-5/6-7). A
+        /// nonzero increment walks the operand's faces across MOP replays
+        /// (`llk_unpack_AB_matmul.h:389-427`); zero leaves the counters to
+        /// `SETADCZW`.
+        addr_mode: u8,
+    },
     /// `UNPACR_NOP` with `SET_DVALID` and `UNP_ZEROSRC`: tt-metal's
     /// `_llk_unpack_set_srcb_dummy_valid_` (`llk_unpack_common.h:339`), which
     /// publishes `unit`'s source bank as valid without reading L1, so the math
@@ -651,7 +661,11 @@ pub enum MirOp {
     /// low 16 bits of the mask; the high 16 come from [`MirOp::MopCfg`]. The
     /// layout is `WormholeB0/TensixTile/TensixCoprocessor/MOP.md`, confirmed on
     /// Blackhole by `crates/tt-tests/tests/step36_mop.rs`.
-    Mop { template: u8, count: u8, mask_lo: u16 },
+    Mop {
+        template: u8,
+        count: u8,
+        mask_lo: u16,
+    },
     /// `MOP_CFG`: set the high 16 bits of the MOP expander's mask
     /// (`MOP_CFG.md`).
     #[allow(dead_code)] // Constructed by the matmul MOP lowering (next change).
@@ -1246,10 +1260,20 @@ fn write_op(f: &mut dyn fmt::Write, op: &MirOp) -> fmt::Result {
             if add_dest_cntr { " add-dest" } else { "" },
             format_args!(" {}", dtype.name())
         ),
-        MirOp::Unpacr { unit, count, flip } => write!(
+        MirOp::Unpacr {
+            unit,
+            count,
+            flip,
+            addr_mode,
+        } => write!(
             f,
-            "unpacr u{unit} {count}{}",
-            if flip { " flip" } else { "" }
+            "unpacr u{unit} {count}{}{}",
+            if flip { " flip" } else { "" },
+            if addr_mode == 0 {
+                String::new()
+            } else {
+                format!(" inc{addr_mode:#04x}")
+            }
         ),
         MirOp::UnpacrNopSetDvalid { unit } => {
             write!(f, "unpacr_nop u{unit} set-dvalid zerosrc")

@@ -515,30 +515,32 @@ pub fn reg_sync(m: &mut MachineKernel) -> Result<(), ttStatus> {
     // The post that runs as often as `take`: the placement above, or the
     // nearest body end (innermost out) whose runtime-loop depth and count
     // product match. `None` means the ends cannot be balanced.
-    let place_post =
-        |writer: usize, reader: usize, take: usize, producer: Core, consumer: Core| -> Option<usize> {
-            let innermost = hoist_end(writer, reader);
-            if runtime_depth(innermost) == runtime_depth(take)
-                && exec[&producer][innermost] == exec[&consumer][take]
-            {
-                return Some(innermost);
-            }
-            let want_depth = runtime_depth(take);
-            let want_count = exec[&consumer][take];
-            let mut bodies: Vec<(usize, usize)> = levels
-                .iter()
-                .filter(|(start, end)| *start < writer && writer < *end)
-                .copied()
-                .collect();
-            bodies.sort_by(|a, b| b.0.cmp(&a.0));
-            bodies
-                .into_iter()
-                .map(|(_, end)| end + 1)
-                .chain(std::iter::once(writer + 1))
-                .find(|at| {
-                    runtime_depth(*at) == want_depth && exec[&producer][*at] == want_count
-                })
-        };
+    let place_post = |writer: usize,
+                      reader: usize,
+                      take: usize,
+                      producer: Core,
+                      consumer: Core|
+     -> Option<usize> {
+        let innermost = hoist_end(writer, reader);
+        if runtime_depth(innermost) == runtime_depth(take)
+            && exec[&producer][innermost] == exec[&consumer][take]
+        {
+            return Some(innermost);
+        }
+        let want_depth = runtime_depth(take);
+        let want_count = exec[&consumer][take];
+        let mut bodies: Vec<(usize, usize)> = levels
+            .iter()
+            .filter(|(start, end)| *start < writer && writer < *end)
+            .copied()
+            .collect();
+        bodies.sort_by(|a, b| b.0.cmp(&a.0));
+        bodies
+            .into_iter()
+            .map(|(_, end)| end + 1)
+            .chain(std::iter::once(writer + 1))
+            .find(|at| runtime_depth(*at) == want_depth && exec[&producer][*at] == want_count)
+    };
     // The innermost body containing `at`.
     let scope = |at: usize| -> Option<(usize, usize)> {
         levels
@@ -1266,11 +1268,7 @@ pub fn unpack_context(m: &mut MachineKernel) {
     // The five ops the lowering emits for one unpack base: the staged value,
     // its drain, the `WRCFG` and the `Nop` the config bank needs.
     let base_write_at = |m: &MachineKernel, i: usize| -> Option<(u16, usize)> {
-        let MirOp::SetDmaReg {
-            value,
-            high: false,
-        } = m.ops.get(i)?.1
-        else {
+        let MirOp::SetDmaReg { value, high: false } = m.ops.get(i)?.1 else {
             return None;
         };
         let Some(MirOp::SetDmaReg {
@@ -1301,22 +1299,23 @@ pub fn unpack_context(m: &mut MachineKernel) {
         Some((cfg, i + 5))
     };
     // Rewrite the `WRCFG` of one five-op base write to the selected context.
-    let rewrite = |ops: &[(Core, MirOp)], core: Core, cfg: u16, context: u16| -> Vec<(Core, MirOp)> {
-        ops.iter()
-            .enumerate()
-            .map(|(k, &(_, op))| {
-                let op = if k == 3 {
-                    MirOp::Wrcfg {
-                        input: crate::encode::BASE_GPR as u8,
-                        cfg: cfg + context,
-                    }
-                } else {
-                    op
-                };
-                (core, op)
-            })
-            .collect()
-    };
+    let rewrite =
+        |ops: &[(Core, MirOp)], core: Core, cfg: u16, context: u16| -> Vec<(Core, MirOp)> {
+            ops.iter()
+                .enumerate()
+                .map(|(k, &(_, op))| {
+                    let op = if k == 3 {
+                        MirOp::Wrcfg {
+                            input: crate::encode::BASE_GPR as u8,
+                            cfg: cfg + context,
+                        }
+                    } else {
+                        op
+                    };
+                    (core, op)
+                })
+                .collect()
+        };
     let mut out: Vec<(Core, MirOp)> = Vec::with_capacity(m.ops.len());
     let mut i = 0;
     // The context the unpacker is reading; the prologue selects 0.
@@ -2159,6 +2158,7 @@ copy 32,32 %out [0] = %b0 [0]
                     unit: 0,
                     count,
                     flip: false,
+                    addr_mode: 0,
                 },
             );
         };

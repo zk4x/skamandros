@@ -764,7 +764,10 @@ impl Kernel {
     /// program block may be larger; the tests use this form.
     #[cfg(test)]
     pub fn lower(&self) -> Result<MachineKernel, ttStatus> {
-        self.lower_at_for(tt_isa::arch::blackhole::l1::DATA.base as u32, Target::Blackhole)
+        self.lower_at_for(
+            tt_isa::arch::blackhole::l1::DATA.base as u32,
+            Target::Blackhole,
+        )
     }
 
     /// Lower for `target` over an arena starting at `data_base` (the top of the
@@ -2016,9 +2019,7 @@ fn lower_with(k: &Kernel, data_base: u32, target: Target) -> Result<MachineKerne
                 };
                 let bits = match *k.at(value) {
                     Op::Const {
-                        bits,
-                        dtype: from,
-                        ..
+                        bits, dtype: from, ..
                     } if from == dtype => bits,
                     _ => {
                         eprintln!(
@@ -2840,6 +2841,7 @@ fn lower_with(k: &Kernel, data_base: u32, target: Target) -> Result<MachineKerne
                                 unit: 0,
                                 count: 256,
                                 flip: false,
+                                addr_mode: 0,
                             },
                         );
                     }
@@ -2895,6 +2897,7 @@ fn lower_with(k: &Kernel, data_base: u32, target: Target) -> Result<MachineKerne
                                 unit: 0,
                                 count: 256,
                                 flip: i == 3,
+                                addr_mode: 0,
                             },
                         );
                     }
@@ -3542,6 +3545,7 @@ fn lower_with(k: &Kernel, data_base: u32, target: Target) -> Result<MachineKerne
                                     unit: 0,
                                     count: FACE_ELEMENTS,
                                     flip: true,
+                                    addr_mode: 0,
                                 },
                             );
                             m.push(
@@ -3566,6 +3570,7 @@ fn lower_with(k: &Kernel, data_base: u32, target: Target) -> Result<MachineKerne
                                     unit: 1,
                                     count: 16,
                                     flip: true,
+                                    addr_mode: 0,
                                 },
                             );
                             // The first face of a pair hands both banks back
@@ -3870,6 +3875,7 @@ fn lower_with(k: &Kernel, data_base: u32, target: Target) -> Result<MachineKerne
                                 unit: 0,
                                 count: FACE_ELEMENTS,
                                 flip: true,
+                                addr_mode: 0,
                             },
                         );
                         m.push(
@@ -3902,6 +3908,7 @@ fn lower_with(k: &Kernel, data_base: u32, target: Target) -> Result<MachineKerne
                                 unit: 1,
                                 count: 16,
                                 flip: true,
+                                addr_mode: 0,
                             },
                         );
                         // Faces 0 and 2 fold into the first half of row 0, faces 1
@@ -4588,7 +4595,6 @@ fn emit_cb_base(
     }
     Ok(())
 }
-
 
 /// Emit `cfg` for its unit only when that unit's unpack config changes.
 ///
@@ -5311,6 +5317,7 @@ fn fpu_broadcast(
                     // it clear and lets the z field choose the face
                     // (`llk_unpack_AB.h:82-83`).
                     flip: false,
+                    addr_mode: 0,
                 },
             );
         }
@@ -5382,6 +5389,7 @@ fn fpu_broadcast(
                         // so a face's unpack is a whole face's elements.
                         count: FACE_ELEMENTS,
                         flip: true,
+                        addr_mode: 0,
                     },
                 );
             }
@@ -5581,6 +5589,7 @@ fn fpu_broadcast(
                     unit: 0,
                     count: FACE_ELEMENTS,
                     flip: true,
+                    addr_mode: 0,
                 },
             );
             // `SrcB`: the page face the FPU reads for `SrcA`'s face. A narrow
@@ -5625,6 +5634,7 @@ fn fpu_broadcast(
                     unit: 1,
                     count: FACE_ELEMENTS,
                     flip: true,
+                    addr_mode: 0,
                 },
             );
             // tt-metal's blackhole MOP is a phase loop whose body is the face's
@@ -13024,7 +13034,12 @@ fn matmul_tile(
     }
     for fi in 0..2u32 {
         for kk in 0..2u32 {
-            unpack_bases_together(m, &mut base_cache, (cb_a, page_a, extra_a), (cb_b, page_b, extra_b))?;
+            unpack_bases_together(
+                m,
+                &mut base_cache,
+                (cb_a, page_a, extra_a),
+                (cb_b, page_b, extra_b),
+            )?;
             m.push(
                 Core::Unpack,
                 MirOp::Setadczw {
@@ -13052,6 +13067,7 @@ fn matmul_tile(
                     unit: 1,
                     count: FACE_ELEMENTS,
                     flip: true,
+                    addr_mode: 0,
                 },
             );
             // B's first column face (`nf = 0`): with `b_transpose` the
@@ -13089,6 +13105,7 @@ fn matmul_tile(
                     unit: 0,
                     count: FACE_ELEMENTS,
                     flip: true,
+                    addr_mode: 0,
                 },
             );
             mvmul_group(&mut math_scratch, acc_reg, 0, b_transpose, lofi);
@@ -13123,6 +13140,7 @@ fn matmul_tile(
                     unit: 0,
                     count: FACE_ELEMENTS,
                     flip: true,
+                    addr_mode: 0,
                 },
             );
             mvmul_group(&mut math_scratch, acc_reg, 16, b_transpose, lofi);
@@ -13248,6 +13266,7 @@ fn unpack_tile(
             unit: 0,
             count: elements,
             flip: false,
+            addr_mode: 0,
         },
     );
     Ok(())
@@ -13299,6 +13318,7 @@ fn widen_tile(
             // `MOVA2D` waits for. Without it the Matrix
             // Unit stalls forever on an invalid bank.
             flip: true,
+            addr_mode: 0,
         },
     );
     // The `Src` row counter starts at zero, as the unpack's

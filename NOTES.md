@@ -9390,3 +9390,30 @@ So the next unit is a `lower_matmul` restructure to tile granularity: one
 `UNPACR` per operand with `Ch0ZInc=1` + `MOP(0, 3, 0)` after the faces' z base,
 the `mop_cfg[3]` word stored once per program, and the four `MVMUL`s per tile
 released with one bank handover.
+
+### Tile-granular unpack deadlocks against the face-granular sync
+
+`UNPACR_Regular`'s `Ch0ZInc`/`Ch1ZInc` are now `MirOp::Unpacr::addr_mode`
+(bits 0-1/2-3/4-5/6-7, ttsim applies them at `tensix.cpp:3150-3153`), the
+`MOP`/`MOP_CFG` encoders are in, and `unpack_bases_together` + the pass still
+give the two-context tile. The next step was measured and rejected:
+
+- Writing the tile's four faces before the first `MVMUL` (one `UNPACR` with
+  `addr_mode=0x11` plus `MOP(0,3,...)`, and with four plain unpacks as a
+  control) wedges the launch: `TT_ERROR_FIRMWARE_TIMEOUT: tile (1, 2) did not
+  acknowledge generation 1 at 0x4085c`. Same failure without MOP, so the
+  expander is not the cause.
+- Cause: `reg_sync` places the unpack/math handover **per face** (post after a
+  face, wait before the next). Queueing all four faces first makes the second
+  `UNPACR` block on `src_valid` while the math waits for the post that comes
+  after the fourth face: a real deadlock, not a wrong value. tt-metal avoids
+  it because its tile is loaded while the *previous* tile's math runs, i.e. the
+  whole tile is the pipeline unit and its semaphores are per tile.
+- Reverted to the committed lowering (`addr_mode` kept as the ISA field):
+  `matmul_runs_on_the_simulator`, `a_block_accumulator_crosses_a_k_loop`,
+  `an_f32_transpose_runs_on_the_simulator` green, lib 238.
+
+So the tile-granular rewrite is one unit together with `reg_sync`: the unpack
+must cover a tile in the sync graph (one post per tile per operand, one wait
+before the tile's first `MVMUL`), and only then can the four-face `UNPACR` +
+`MOP` replace the face run without stalling.
