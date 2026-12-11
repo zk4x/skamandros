@@ -9009,3 +9009,27 @@ reading the counter it is deleted too, so every generated program is shorter.
 Datum: +32 / −605 lines (device 5 838 → 5 268 non-test; `riscv.rs` −26;
 `card_state.rs` −20; `runtime.rs` −3). `cargo build --all-targets` 0 warnings;
 sim `--tests` 238/20/4/1 green (`error_reasons` 16 unchanged).
+
+### The PCIe DMA engine is off on this board; its driver is gone
+
+`DMA_ENABLED = false` carried the measurement (the engine never writes its
+completion word: `flag=0x0`, `en=0x1`, over the session window and a window
+allocated for the engine alone, configured `Relaxed` as UMD's
+`create_dma_tlb_config` does). Behind that constant sat a full engine driver
+compiled into every build and reachable by flipping one bool: BAR2's mapping
+and uncached register bank, `DmaBuffer` (the ALLOCATE_DMA_BUF mapping with its
+completion page), `allocate_dma`, `dma_h2d` with the whole
+`BlackholeDmaTransfer::h2d_start` register sequence, a second dedicated TLB
+window (`get_cached_dma_tlb_window`'s "must not alias" rule), the
+`Device::dma` buffer with `ensure_dma`/`dma_write`/`dma_write_chunks`, the two
+`DMA_ENABLED` branches, `CONFIG_POLLS`/`bar_read32`/`retarget_verified_in`
+(only the engine verified its window), and the ABI's
+`ALLOCATE_DMA_BUF`/`AllocateDmaBuf*`/`RESOURCE2_UC`. Deleted.
+
+What still moves bytes: the BAR0 window (the default) and the movers, which
+use `HostDma` — the pinned host mapping is *not* the engine and stays
+(`host_dma.rs` reads its NoC address).
+
+Datum: +4 / −447 (`device.rs` −179, `kmd.rs` −268). `cargo build
+--all-targets` 0 warnings; sim `--tests` 238/20/4/1 green (`error_reasons` 16
+unchanged).

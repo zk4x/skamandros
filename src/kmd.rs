@@ -91,7 +91,6 @@ pub mod abi {
     // `ioctl.h:14-31`, in numeric order.
     pub const GET_DEVICE_INFO: u64 = io(0);
     pub const QUERY_MAPPINGS: u64 = io(2);
-    pub const ALLOCATE_DMA_BUF: u64 = io(3);
     pub const GET_DRIVER_INFO: u64 = io(5);
     pub const PIN_PAGES: u64 = io(7);
     pub const LOCK_CTL: u64 = io(8);
@@ -134,14 +133,13 @@ pub mod abi {
     }
 
     /// `tenstorrent_mapping.mapping_id` (`ioctl.h:35-40`). Resource numbers are
-    /// PCI BARs 0, 2 and 4 — not array indices — and each BAR has an uncached
-    /// and a write-combining mapping. BAR0 carries every 2 MiB window and the
-    /// configuration array; BAR2 carries the PCIe DMA engine's registers, which
-    /// UMD maps uncached (`pci_device_->bar2_uc`) and no other way.
+    /// PCI BARs — not array indices — and each BAR has an uncached and a
+    /// write-combining mapping. BAR0 carries every 2 MiB window, the
+    /// configuration array and the ARC's doorbell; BAR2, the PCIe DMA engine,
+    /// is not used by this driver.
     pub mod mapping_id {
         pub const RESOURCE0_UC: u32 = 1;
         pub const RESOURCE0_WC: u32 = 2;
-        pub const RESOURCE2_UC: u32 = 5;
     }
 
     /// `TENSTORRENT_LOCK_CTL_*` at the value this module uses (`ioctl.h:212-215`).
@@ -250,39 +248,6 @@ pub mod abi {
         pub data: u64,
     }
 
-    /// `tenstorrent_allocate_dma_buf_in` (`ioctl.h:93-100`).
-    #[repr(C)]
-    #[derive(Default)]
-    pub struct AllocateDmaBufIn {
-        pub requested_size: u32,
-        pub buf_index: u8,
-        /// `TENSTORRENT_ALLOCATE_DMA_BUF_NOC_DMA` (2) asks for a NoC address.
-        pub flags: u8,
-        pub reserved0: [u8; 2],
-        pub reserved1: [u64; 2],
-    }
-
-    /// `tenstorrent_allocate_dma_buf_out` (`ioctl.h:102-111`): the physical
-    /// address the card reads from, the mmap key for the host's view, and (with
-    /// the NoC flag) the address the NoC can DMA from.
-    #[repr(C)]
-    #[derive(Default)]
-    pub struct AllocateDmaBufOut {
-        pub physical_address: u64,
-        pub mapping_offset: u64,
-        pub size: u32,
-        pub reserved0: u32,
-        pub noc_address: u64,
-        pub reserved1: u64,
-    }
-
-    /// `tenstorrent_allocate_dma_buf` (`ioctl.h:113-116`).
-    #[repr(C)]
-    #[derive(Default)]
-    pub struct AllocateDmaBuf {
-        pub input: AllocateDmaBufIn,
-        pub output: AllocateDmaBufOut,
-    }
 }
 
 /// `ioctl`'s request argument, as libc declares it: `c_ulong` in glibc,
@@ -507,50 +472,6 @@ impl Drop for Bar {
     }
 }
 
-/// The PCIe DMA engine's `RDCH_0` register bank, from
-/// `BlackholeDmaTransfer` (`blackhole_dma_transfer.cpp:18-32`). Offsets into
-/// BAR2.
-const DMA_EN: u32 = 0x100;
-const DMA_DOORBELL: u32 = 0x104;
-const DMA_XFERSIZE: u32 = 0x11C;
-const DMA_SAR_LOW: u32 = 0x120;
-const DMA_SAR_HIGH: u32 = 0x124;
-const DMA_DAR_LOW: u32 = 0x128;
-const DMA_DAR_HIGH: u32 = 0x12C;
-const DMA_INT_SETUP: u32 = 0x188;
-const DMA_MSI_STOP_LOW: u32 = 0x190;
-const DMA_MSI_STOP_HIGH: u32 = 0x194;
-const DMA_MSI_ABORT_LOW: u32 = 0x1A0;
-const DMA_MSI_ABORT_HIGH: u32 = 0x1A4;
-const DMA_MSI_MSGD: u32 = 0x1A8;
-
-/// The marker the engine writes into the completion word when a transfer
-/// finishes (`DMA_COMPLETION_VALUE`, `dma_completion.hpp`).
-const DMA_COMPLETION_VALUE: u32 = 0xfaca;
-
-/// A pinned host buffer for the PCIe DMA engine: the data area, and the one
-/// page after it that holds the completion marker.
-pub struct DmaBuffer {
-    buffer: *mut u8,
-    buffer_pa: u64,
-    /// Bytes of data area (the completion page follows it).
-    pub size: usize,
-    completion: *mut u32,
-    completion_pa: u64,
-    len: usize,
-}
-
-// The mapping is host memory owned by this descriptor, not shared state.
-unsafe impl Send for DmaBuffer {}
-
-impl Drop for DmaBuffer {
-    fn drop(&mut self) {
-        // SAFETY: the region was mapped in `Kmd::allocate_dma` with this base
-        // and length, and nothing borrows it after `drop` begins.
-        unsafe { libc::munmap(self.buffer.cast(), self.len) };
-    }
-}
-
 /// Host memory the card's own movers read and write.
 ///
 /// The bytes are an ordinary anonymous mapping pinned with `PIN_PAGES` and
@@ -632,14 +553,8 @@ pub struct Kmd {
     /// passes `TlbMapping::WC`, `tlb_manager.cpp:44`) and its registers through
     /// the uncached view (`pci_device.cpp:531-536`).
     bar0_wc: Bar,
-    /// BAR2 uncached: the PCIe DMA engine's registers (`bar2_uc`,
-    /// `pci_device.cpp`).
-    bar2: Bar,
     fd: File,
     window: u32,
-    /// The window the PCIe DMA engine hands its destination address in; see
-    /// [`Kmd`]'s construction.
-    dma_window: u32,
     /// The window the launch path polls a launch's completion through. A
     /// window's configuration names the direction (read or write), so polling
     /// through the one the record is written through retargets it twice per
@@ -748,26 +663,6 @@ impl Kmd {
             BAR0_BYTES as usize,
         )
         .map_err(|e| failed("mapping BAR0 write-combined", e))?;
-        // BAR2: the PCIe DMA engine. UMD maps it uncached (`bar2_uc`) and
-        // programs it there (`blackhole_dma_transfer.cpp:44-96`).
-        let bar2_size = mappings
-            .iter()
-            .find(|m| m.mapping_id == abi::mapping_id::RESOURCE2_UC)
-            .map(|m| m.mapping_size)
-            .ok_or(ttStatus::TT_ERROR_DEVICE)?;
-        let bar2 = Bar::new(
-            fd.as_fd(),
-            bar0_mapping(
-                &mappings,
-                abi::mapping_id::RESOURCE2_UC,
-                &path,
-                "BAR2 uncached",
-                bar2_size,
-            )?,
-            bar2_size as usize,
-        )
-        .map_err(|e| failed("mapping BAR2 uncached", e))?;
-
         // Claim the card. The lock is advisory — it cannot stop `tt-smi` — but it
         // does stop a second `libskamandros`, which is the case a session can
         // control. Held until this descriptor closes, which is when tt-kmd frees
@@ -797,25 +692,6 @@ impl Kmd {
             );
             return Err(ttStatus::TT_ERROR_DEVICE);
         }
-        // UMD gives the DMA engine a window of its own (`get_cached_dma_tlb_window`,
-        // `pcie_protocol.cpp:546-556`: "must not alias a window other traffic
-        // could reconfigure"), and window 0 is Blackhole's broadcast window
-        // (`BROADCAST_TLB_INDEX = 0`, `blackhole_implementation.hpp:176`). The
-        // engine also reads the window without being ordered behind the host's
-        // configure, so a dedicated one keeps the two roles apart.
-        let mut dma = abi::AllocateTlb {
-            in_size: 2 * 1024 * 1024,
-            ..Default::default()
-        };
-        call(fd.as_fd(), abi::ALLOCATE_TLB, &mut dma)
-            .map_err(|e| failed("allocating the DMA's TLB window", e))?;
-        if dma.out_id >= NUM_2MIB_WINDOWS {
-            eprintln!(
-                "libskamandros: the driver handed out DMA TLB window {}, which is a 4 GiB window in BAR4; this driver maps BAR0 only",
-                dma.out_id
-            );
-            return Err(ttStatus::TT_ERROR_DEVICE);
-        }
         // A third window for polling a launch's completion. The launch writes
         // its record through `tlb`, and a window's configuration also names
         // the direction, so a poll through `tlb` would reconfigure it for a
@@ -838,10 +714,8 @@ impl Kmd {
         Ok(Kmd {
             bar0,
             bar0_wc,
-            bar2,
             fd,
             window: tlb.out_id,
-            dma_window: dma.out_id,
             poll_window: poll.out_id,
         })
     }
@@ -851,64 +725,10 @@ impl Kmd {
         self.window
     }
 
-    /// The window the PCIe DMA engine writes through, allocated for it alone.
-    pub fn dma_window(&self) -> u32 {
-        self.dma_window
-    }
-
     /// The window the launch path polls a completion through, allocated for it
     /// alone and kept configured for the read.
     pub fn poll_window(&self) -> u32 {
         self.poll_window
-    }
-
-    /// Allocate a pinned host buffer the PCIe DMA engine can read.
-    ///
-    /// tt-metal/UMD's `PCIDevice::allocate_pcie_dma_buffer` (`pci_device.cpp:1010-1050`):
-    /// one `ALLOCATE_DMA_BUF` ioctl, then the host view mmapped at the key it
-    /// returns. The engine reads the *physical* address it reports, and the
-    /// last page of the buffer is the completion flag (the engine writes a
-    /// marker there when the transfer lands).
-    pub fn allocate_dma(&self, size: usize) -> Result<DmaBuffer, ttStatus> {
-        let page = 4096usize;
-        let total = size
-            .checked_add(page)
-            .ok_or(ttStatus::TT_ERROR_ALLOC_ZERO)?;
-        let mut arg = abi::AllocateDmaBuf {
-            input: abi::AllocateDmaBufIn {
-                requested_size: u32::try_from(total).map_err(|_| ttStatus::TT_ERROR_ALLOC_ZERO)?,
-                buf_index: 0,
-                flags: 0,
-                ..Default::default()
-            },
-            ..Default::default()
-        };
-        call(self.fd.as_fd(), abi::ALLOCATE_DMA_BUF, &mut arg)
-            .map_err(|e| failed("allocating a DMA buffer", e))?;
-        let mapping = unsafe {
-            libc::mmap(
-                std::ptr::null_mut(),
-                total,
-                libc::PROT_READ | libc::PROT_WRITE,
-                libc::MAP_SHARED,
-                self.fd.as_raw_fd(),
-                arg.output.mapping_offset as libc::off_t,
-            )
-        };
-        if mapping == libc::MAP_FAILED {
-            return Err(failed(
-                "mapping a DMA buffer",
-                std::io::Error::last_os_error(),
-            ));
-        }
-        Ok(DmaBuffer {
-            buffer: mapping.cast(),
-            buffer_pa: arg.output.physical_address,
-            size,
-            completion: unsafe { mapping.cast::<u8>().add(size) }.cast(),
-            completion_pa: arg.output.physical_address + size as u64,
-            len: total,
-        })
     }
 
     /// Allocate `size` bytes of host memory pinned for the card's NoC.
@@ -1005,90 +825,6 @@ impl Kmd {
         })
     }
 
-    /// Run one PCIe DMA read channel transfer: host `src` to device address
-    /// `dst`.
-    ///
-    /// `BlackholeDmaTransfer::h2d_start` (`blackhole_dma_transfer.cpp:44-96`),
-    /// transcribed: the engine is told where to write its completion marker,
-    /// enabled, given the source (host physical) and destination (card AXI)
-    /// addresses, and started by the doorbell. `h2d_is_complete` polls the
-    /// marker for `0xfaca` (`dma_completion.hpp`). Blackhole's read channel has
-    /// no device-to-host direction, which is why UMD throws there and reads
-    /// stay on the MMIO window.
-    pub fn dma_h2d(&self, dst: u32, src: &[u8], dma: &DmaBuffer) -> Result<(), ttStatus> {
-        if src.len() > dma.size {
-            eprintln!(
-                "libskamandros: dma_h2d has a {}-byte source for a {}-byte DMA buffer",
-                src.len(),
-                dma.size
-            );
-            return Err(ttStatus::TT_ERROR_ARGUMENT);
-        }
-        // SAFETY: `src.len <= dma.size`, and the mapping is at least that big.
-        unsafe {
-            std::ptr::copy_nonoverlapping(src.as_ptr(), dma.buffer, src.len());
-        }
-        // SAFETY: the completion word is inside the mapping.
-        unsafe { std::ptr::write_volatile(dma.completion, 0) };
-
-        let reg = |offset: u32, value: u32| self.bar2_write32(offset, value);
-        reg(DMA_INT_SETUP, 0x28);
-        reg(DMA_MSI_STOP_LOW, dma.completion_pa as u32);
-        reg(DMA_MSI_STOP_HIGH, (dma.completion_pa >> 32) as u32);
-        reg(DMA_MSI_ABORT_LOW, (dma.completion_pa + 4) as u32);
-        reg(DMA_MSI_ABORT_HIGH, ((dma.completion_pa + 4) >> 32) as u32);
-        reg(DMA_MSI_MSGD, DMA_COMPLETION_VALUE);
-        reg(DMA_EN, 0x1);
-        reg(DMA_SAR_LOW, dma.buffer_pa as u32);
-        reg(DMA_SAR_HIGH, (dma.buffer_pa >> 32) as u32);
-        reg(DMA_DAR_LOW, dst);
-        reg(DMA_DAR_HIGH, 0);
-        reg(DMA_XFERSIZE, src.len() as u32);
-        reg(DMA_DOORBELL, 0x1);
-
-        let deadline = std::time::Instant::now() + std::time::Duration::from_millis(500);
-        loop {
-            // SAFETY: as above; the engine writes this word.
-            if unsafe { std::ptr::read_volatile(dma.completion) } == DMA_COMPLETION_VALUE {
-                return Ok(());
-            }
-            if std::time::Instant::now() > deadline {
-                eprintln!(
-                    "libskamandros: DMA h2d timeout: dst={dst:#x} size={} sar={:#x} completion_pa={:#x} flag={:#x} en={:#x}",
-                    src.len(),
-                    dma.buffer_pa,
-                    dma.completion_pa,
-                    unsafe { std::ptr::read_volatile(dma.completion) },
-                    self.bar2_read32(DMA_EN)
-                );
-                return Err(ttStatus::TT_ERROR_FIRMWARE_TIMEOUT);
-            }
-            std::hint::spin_loop();
-        }
-    }
-
-    /// One dword of the PCIe DMA engine's register bank (BAR2, uncached).
-    fn bar2_write32(&self, offset: u32, value: u32) {
-        let at = u64::from(offset);
-        if at + 4 <= self.bar2.len as u64 {
-            // SAFETY: the offset is inside the mapped BAR2 aperture.
-            unsafe {
-                std::ptr::write_volatile(self.bar2.ptr.add(at as usize).cast::<u32>(), value)
-            };
-        }
-    }
-
-    fn bar2_read32(&self, offset: u32) -> u32 {
-        let at = u64::from(offset);
-        if at + 4 <= self.bar2.len as u64 {
-            // SAFETY: the offset is inside the mapped BAR2 aperture.
-            unsafe { std::ptr::read_volatile(self.bar2.ptr.add(at as usize).cast::<u32>()) }
-        } else {
-            0xdead_beef
-        }
-    }
-
-    /// Write `bytes` into BAR0 at `offset`, uncached.
     pub fn bar0_write(&self, offset: u64, bytes: &[u8]) -> Result<(), ttStatus> {
         let end = offset
             .checked_add(bytes.len() as u64)

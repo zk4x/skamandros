@@ -375,35 +375,6 @@ pub struct Interleaved {
     pub live: bool,
 }
 
-/// The most one PCIe DMA transfer moves: UMD's "512KB is the empirical sweet
-/// spot for per-chunk DMA throughput" (`pci_device.cpp:1045-1050`).
-const DMA_CHUNK: usize = 512 * 1024;
-
-/// Transfers at or above this many bytes go through the DMA engine. Below it
-/// the fixed cost of a doorbell and a completion poll is more than the window
-/// copy it replaces.
-const DMA_MIN: usize = 4096;
-
-/// Whether host transfers use the PCIe DMA engine.
-///
-/// The transcription of `BlackholeDmaTransfer::h2d_start` is in
-/// [`crate::kmd::Kmd::dma_h2d`] and every register write matches UMD
-/// (`blackhole_dma_transfer.cpp:44-80`), including the completion word
-/// (`0xfaca`, host memory, `dma_completion.hpp:14-20`) and the 512 KiB host
-/// buffer. What does not match is the outcome: on this board the engine never
-/// writes the completion word (`flag=0x0`, `en=0x1`, measured over both the
-/// session window and a window allocated for the engine alone, with the
-/// configuration verified and the window configured `Relaxed` as UMD's
-/// `create_dma_tlb_config` does). The destination is a 2 MiB BAR0 window's AXI
-/// address, exactly what UMD hands the engine on Blackhole
-/// (`get_dma_tlb_size` is 2 MiB, `TLB_BASE_2M = 0`, `pcie_protocol.cpp:52-61`),
-/// so the remaining difference is in the engine's bring-up, not in the address.
-const DMA_ENABLED: bool = false;
-
-/// How many times a DMA window's configuration is read back before the card is
-/// declared not to have taken it.
-const CONFIG_POLLS: u32 = 1000;
-
 /// Simulated cycles one core may take to answer before it is declared stuck.
 ///
 /// On silicon there are no simulated cycles, so the same number is read as
@@ -816,15 +787,6 @@ impl Link {
         match self {
             Link::Sim(_) => WINDOW,
             Link::Driver(kmd) => kmd.window() as u16,
-        }
-    }
-
-    /// The window the PCIe DMA engine writes through (its own, never the
-    /// host's; on the simulator the one window).
-    fn dma_window(&self) -> u16 {
-        match self {
-            Link::Sim(_) => WINDOW,
-            Link::Driver(kmd) => kmd.dma_window() as u16,
         }
     }
 
@@ -1435,10 +1397,6 @@ pub struct Device {
     /// per-channel lists because only a channel-uniform extent can hold a
     /// striped tensor; a single channel's free range cannot.
     striped_free: Vec<(u64, u64)>,
-    /// The pinned host buffer the PCIe DMA engine reads, once a bulk transfer
-    /// has needed one. `None` on the simulator, whose transfers go through the
-    /// window like a register access.
-    dma: Option<crate::kmd::DmaBuffer>,
     /// Tensors whose pages are striped across the channels, in allocation
     /// order. A tagged address names one of these.
     interleaved: Vec<Interleaved>,
@@ -1617,7 +1575,6 @@ impl Device {
             dram_used: Vec::new(),
             dram_free: Vec::new(),
             striped_free: Vec::new(),
-            dma: None,
             interleaved: Vec::new(),
             exec_started: HashSet::new(),
             images: None,
@@ -2913,16 +2870,6 @@ impl Device {
             eprintln!("libskamandros: {status}: this chip's DRAM model has no endpoint for channel {index} (write at {address:#x})");
             status
         })?;
-        if DMA_ENABLED && bytes.len() >= DMA_MIN && self.dma_write(ep, offset, bytes)? {
-            // The engine's completion flag is the transfer's witness; the window
-            // read is a second one, from the endpoint the data went out of.
-            if bytes.len() >= 4 {
-                let last = offset + bytes.len() as u64 - 4;
-                let mut word = [0u8; 4];
-                self.window_read(ep, last, &mut word)?;
-            }
-            return Ok(());
-        }
         self.window_write(ep, offset, bytes)?;
         // A write is visible through the endpoint it went out of: read the last
         // word back through it.
@@ -3082,9 +3029,6 @@ impl Device {
         self.check_l1(address, bytes.len())?;
         self.host_l1_bytes = self.host_l1_bytes.saturating_add(bytes.len() as u64);
         let tile = self.tile;
-        if DMA_ENABLED && bytes.len() >= DMA_MIN && self.dma_write(tile, address, bytes)? {
-            return Ok(());
-        }
         self.window_write(tile, address, bytes)
     }
 
@@ -4888,129 +4832,6 @@ impl Device {
         check_bar0(offset, 4)?;
         self.link
             .mem_write(BAR0_BASE + offset, &value.to_le_bytes());
-        Ok(())
-    }
-
-    fn bar_read32(&self, offset: u64) -> Result<u32, ttStatus> {
-        check_bar0(offset, 4)?;
-        let mut word = [0u8; 4];
-        self.link.mem_read(BAR0_BASE + offset, &mut word);
-        Ok(u32::from_le_bytes(word))
-    }
-
-    /// Point the window at `base` and confirm the card took it.
-    ///
-    /// A host store through the window is ordered by the CPU's own fence, but a
-    /// DMA transfer is read by the *engine*, which is not behind this core's
-    /// stores. UMD allocates its DMA window with `verify_config=true` for this
-    /// reason (`pcie_protocol.cpp:548-560`): every configure reads the words
-    /// back before the engine is started.
-    /// Point a named window at `base` and confirm the card took it.
-    fn retarget_verified_in(
-        &mut self,
-        window: u16,
-        tile: NocCoord,
-        base: u64,
-        write: bool,
-        ordering: u64,
-    ) -> Result<(), ttStatus> {
-        self.retarget_in(window, tile, base, write, ordering)?;
-        let words = tlb_words(base, tile, write, ordering)?;
-        let at = TLB_CONFIG_BASE + 12 * u64::from(window);
-        let mut read: [Option<u32>; 3] = [None; 3];
-        for attempt in 0..CONFIG_POLLS {
-            let landed = (0..3).all(|i| {
-                read[i as usize] = self.bar_read32(at + 4 * i).ok();
-                read[i as usize] == Some(words[i as usize])
-            });
-            if landed {
-                return Ok(());
-            }
-            if attempt + 1 == CONFIG_POLLS {
-                break;
-            }
-        }
-        let status = ttStatus::TT_ERROR_DEVICE;
-        eprintln!(
-            "libskamandros: {status}: window {window}'s configuration words at {at:#x} read {read:08x?} over {CONFIG_POLLS} reads, not {words:08x?} (tile ({}, {}), {write} window, base {base:#x})",
-            tile.x(),
-            tile.y()
-        );
-        Err(status)
-    }
-
-    /// The pinned DMA buffer, allocated on first use.
-    fn ensure_dma(&mut self) -> Result<(), ttStatus> {
-        if self.dma.is_some() {
-            return Ok(());
-        }
-        let Link::Driver(kmd) = &self.link else {
-            return Ok(());
-        };
-        self.dma = Some(kmd.allocate_dma(DMA_CHUNK)?);
-        Ok(())
-    }
-
-    /// Copy `bytes` to `address` on `tile` through the PCIe DMA engine.
-    ///
-    /// Returns `Ok(false)` when there is no engine (the simulator), so the
-    /// caller falls back to the window.
-    fn dma_write(&mut self, tile: NocCoord, address: u64, bytes: &[u8]) -> Result<bool, ttStatus> {
-        self.ensure_dma()?;
-        let Some(mut dma) = self.dma.take() else {
-            return Ok(false);
-        };
-        let result = self.dma_write_chunks(tile, address, bytes, &mut dma);
-        self.dma = Some(dma);
-        result.map(|()| true)
-    }
-
-    fn dma_write_chunks(
-        &mut self,
-        tile: NocCoord,
-        address: u64,
-        bytes: &[u8],
-        dma: &mut crate::kmd::DmaBuffer,
-    ) -> Result<(), ttStatus> {
-        let window = self.link.dma_window();
-        let mut done = 0usize;
-        while done < bytes.len() {
-            let at = address + done as u64;
-            let base = at & !(WINDOW_SIZE - 1);
-            let offset = at - base;
-            let room = (WINDOW_SIZE - offset) as usize;
-            let here = (bytes.len() - done).min(room).min(dma.size);
-            self.retarget_verified_in(window, tile, base, true, RELAXED_AXI)?;
-            // The engine reads the window at its AXI address, which is the
-            // window's offset in BAR0 (`architecture_tlbs.cpp:22-40`: the 2 MiB
-            // class's `bar_offset` is 0, so the address is `id * 2 MiB`).
-            let window_axi = u64::from(window) * WINDOW_SIZE + offset;
-            let axi = u32::try_from(window_axi).map_err(|_| {
-                let status = ttStatus::TT_ERROR_ARGUMENT;
-                eprintln!(
-                    "libskamandros: {status}: window {window} at offset {offset:#x} has AXI \
-                     address {window_axi:#x}, which does not fit the word the engine is given"
-                );
-                status
-            })?;
-            let outcome = match &self.link {
-                Link::Driver(kmd) => kmd.dma_h2d(axi, &bytes[done..done + here], dma),
-                Link::Sim(_) => {
-                    let status = ttStatus::TT_ERROR_UNSUPPORTED;
-                    eprintln!(
-                        "libskamandros: {status}: the DMA engine is reached only through the tt-kmd link, and this device is the simulator ({here} bytes at {at:#x})"
-                    );
-                    return Err(status);
-                }
-            };
-            if let Err(status) = outcome {
-                if status == ttStatus::TT_ERROR_FIRMWARE_TIMEOUT {
-                    self.wedged = true;
-                }
-                return Err(status);
-            }
-            done += here;
-        }
         Ok(())
     }
 
