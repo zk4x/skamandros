@@ -1111,16 +1111,9 @@ pub(crate) struct ImageCopy {
     pub rects: Vec<[u8; 4]>,
 }
 
-/// The image plan lives in B's dump block at the firmware's `SCRATCH_AT`,
-/// which a launch only uses for its fan-out scratch after this copy is done.
-/// See `firmware/src/dispatch.rs`; the constants there and here must agree.
-const IMAGE_PLAN_AT: u32 = 24;
-/// The word B publishes once every image write is acknowledged.
-const IMAGE_READY_AT: u32 = 255;
-/// The plan's first word; the firmware's `REPLICATE_MAGIC`.
-const IMAGE_PLAN_MAGIC: u32 = 0x494D_4701;
-/// What B leaves at [`IMAGE_READY_AT`]; the firmware's `IMAGES_READY_MAGIC`.
-const IMAGE_READY_MAGIC: u32 = 0x5245_4144;
+// The image plan's words and magics are the wire layout (`crate::wire`),
+// shared with the firmware that reads them.
+use crate::wire::{IMAGE_PLAN_AT, IMAGE_PLAN_MAGIC, IMAGE_READY_AT, IMAGE_READY_MAGIC};
 
 /// Word `k` of B's dump block.
 fn dump_word(k: u32) -> u64 {
@@ -1278,10 +1271,9 @@ fn seed_floor(seq: u32, seen: u32) -> u32 {
     }
 }
 
-/// The bit the firmware ORs into the setup run's generation
-/// (`firmware/src/dispatch.rs::SETUP_GENERATION`, which carries the same value):
-/// every generation the host issues must stay below it.
-pub const SETUP_GENERATION: u32 = 0x8000_0000;
+// The bit the firmware ORs into the setup run's generation; every generation
+// the host issues stays below it. One definition, in the wire layout.
+pub use crate::wire::SETUP_GENERATION;
 
 /// What an installation left in L1 on every tile of its grid
 /// ([`Device::note_staging`]): where a bulk host transfer may stage, and the
@@ -5792,7 +5784,7 @@ pub const fn slot_writer_offset(args_words: u32) -> u32 {
 /// done word must not fall inside the record: the launch's one store would
 /// otherwise overwrite the completion with padding.
 pub const fn slot_bytes(args_words: u32) -> u32 {
-    (2 * array_bytes(args_words) + 4).next_multiple_of(32) + 32
+    crate::wire::ring_record_bytes(slot_writer_offset(args_words)) + 32
 }
 
 /// Bytes one ring slot occupies when the ring is placed: the widest argument
@@ -5816,14 +5808,9 @@ pub const fn slot_bytes(args_words: u32) -> u32 {
 pub const RING_SLOT_BYTES: u32 = slot_bytes(RING_MAX_ARGS_WORDS);
 
 /// Bytes of a ring slot's header before its two argument arrays: the module
-/// tag (two words), the generation, the grid's two dimensions, and padding to
-/// a 32-byte boundary.
-///
-/// The header comes first because the tag names the module, so the consumer
-/// reads it before it knows the module's argument width, and the grid lets it
-/// derive the worker set on the card. This is `firmware/src/dispatch.rs`'s
-/// `SLOT_HEADER_BYTES`; the two files must change together.
-pub const RING_HEADER_BYTES: u32 = 32;
+/// tag, the generation and the grid, at the slot's start. One definition, in
+/// the wire layout the firmware reads.
+pub use crate::wire::RING_HEADER_BYTES;
 
 /// The device-wide ring's bytes: [`RING_DEPTH`] slots of [`RING_SLOT_BYTES`],
 /// rounded so the dense program staging after it starts on a 64-byte boundary

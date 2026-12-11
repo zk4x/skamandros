@@ -8879,3 +8879,29 @@ module change, wait (device):                 median 14.756 us
 ```
 
 20.358 us against the 30 us bar, from 20.864; the submit fell 6.143 → 5.984.
+
+### One wire layout: the host/firmware copies are gone
+
+The descriptor field numbers, the record header, the ring-slot geometry, the
+launch-argument head and the image-plan words were written twice — once in
+`src/runtime.rs`/`src/program_cache.rs`/`src/device.rs`/`src/mover.rs` and once
+in `firmware/src/dispatch.rs` — with comments saying "the two files must be
+changed together". They are one file now: `firmware/src/wire.rs`, compiled by
+the firmware as `mod wire` and by the host as `#[path =
+"../firmware/src/wire.rs"] pub mod wire` (`src/lib.rs`). The host modules
+re-export the names they used (`program_cache::H_*`, `DESC_*`, `ARG_*`,
+`SETUP_GENERATION`, `RING_HEADER_BYTES`, `IMAGE_*`), so no call site changed
+meaning and there is exactly one definition of each word.
+
+The three copies of the slot-record formula (`runtime::ring_record_bytes`,
+`device::slot_bytes`, `dispatch::slot_record_bytes`, plus the copy inside
+`fanout`) are now `wire::ring_record_bytes(writer_offset)`, and the done and
+generation offsets are `wire::ring_done_offset`/`ring_generation_offset`.
+`dispatch`'s `ARGS_TILE_WORD`/`ARGS_RECORD_HI`/`ARGS_RECORD_LO`/
+`ARGS_IFACE_WORD` were the same numbers as `mover::ARG_*` and are now that one
+definition, cast at the four call sites.
+
+Datum: `cargo build --lib` 0 warnings, `--all-targets` 0; sim `--tests`
+238/20/4/1 green (`error_reasons` 16 unchanged, red). No behaviour change: every
+constant keeps its value, and the firmware images are built from the same
+numbers.

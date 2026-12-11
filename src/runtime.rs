@@ -291,7 +291,7 @@ fn quasar_launch(
         device.forget_staged(u64::from(crate::mir::QUASAR_CORE_INFO), 8);
         device.stage_words(u64::from(crate::mir::QUASAR_CORE_INFO), &[*x, *y])?;
         let args = args_for(device, module, params, grid, *tile, None)?[0].1.clone();
-        device.stage_words(u64::from(args_reader(module)), &args)?;
+        device.stage_words(u64::from(module.program_area), &args)?;
         // The last launch's harts advanced this table's counters and set the
         // ready flag, so the cached words for those ranges are not what is in L1
         // any more.
@@ -300,7 +300,7 @@ fn quasar_launch(
         if !module.iface_words.is_empty() {
             device.stage_words(u64::from(module.iface), &module.iface_words)?;
         }
-        device.stage_words(u64::from(QUASAR_STUB), &quasar_stub(args_reader(module)))?;
+        device.stage_words(u64::from(QUASAR_STUB), &quasar_stub(module.program_area))?;
         device.stage_words(u64::from(QUASAR_READY_AT), &[0])?;
         // The mover that reports: the writer drains what the reader pushed, so
         // it finishes last; with no writer the reader is the whole launch.
@@ -342,7 +342,7 @@ fn quasar_launch(
             }
             let core = Core::Math { engine: 0, trisc };
             let at = QUASAR_COMPUTE_BASE + QUASAR_TRISC_IMAGE_STRIDE * u32::from(trisc);
-            let image = quasar_compute_image(words, args_reader(module));
+            let image = quasar_compute_image(words, module.program_area);
             if 4 * image.len() as u32 > QUASAR_TRISC_IMAGE_STRIDE {
                 eprintln!(
                     "libskamandros: TRISC{trisc}'s image is {} words; a Quasar TRISC image slot holds {} words",
@@ -412,12 +412,6 @@ fn quasar_compute_image(words: &[u32], args: u32) -> Vec<u32> {
     image
 }
 
-/// The device-wide ring's bytes for an argument width: eight slots, aligned so
-/// the dense program staging area starts on a 64-byte boundary.
-fn ring_bytes_for(args_words: u32) -> u32 {
-    crate::device::ring_bytes(args_words)
-}
-
 /// The header of a ring slot: the module tag and the generation, before the
 /// argument arrays, so it names the module before the module's width is known.
 fn ring_header_at(ring: crate::device::Ring, slot: u32) -> u32 {
@@ -426,42 +420,19 @@ fn ring_header_at(ring: crate::device::Ring, slot: u32) -> u32 {
 
 /// A ring slot's reader array, after its header.
 fn ring_slot_at(ring: crate::device::Ring, slot: u32) -> u32 {
-    ring_header_at(ring, slot) + crate::device::RING_HEADER_BYTES
+    ring_header_at(ring, slot) + crate::wire::RING_HEADER_BYTES
 }
 
-/// Bytes of one slot's launch record: the header, the ring's two argument
-/// arrays, then the generation word as the last word. The generation is the
-/// publication, in the same store as the words it publishes, so a launch needs
-/// no write pointer and no second store.
-fn ring_record_bytes(words: u32) -> u32 {
-    (crate::device::RING_HEADER_BYTES + 2 * writer_offset(words) + 4).next_multiple_of(32)
-}
-
-/// A ring slot's module tag: the record's DRAM endpoint, at the slot's header.
-fn ring_tag_hi_at(ring: crate::device::Ring, slot: u32) -> u32 {
-    ring_header_at(ring, slot)
-}
-
-/// A ring slot's module tag: the record's channel offset.
-/// A ring slot's generation word: the last word of its record, which is the
-/// word the consumer polls for a filled slot. The record's width is the ring's
-/// (a different width installs a new ring), so the offset is fixed.
+/// A ring slot's generation word: the record's last word, the one the consumer
+/// polls for a filled slot. The record's width is the ring's (a different width
+/// installs a new ring), so the offset is fixed.
 fn ring_generation_at(ring: crate::device::Ring, slot: u32) -> u32 {
-    ring_header_at(ring, slot) + ring_record_bytes(ring.args_words) - 4
+    ring_header_at(ring, slot) + crate::wire::ring_generation_offset(crate::device::slot_writer_offset(ring.args_words))
 }
 
 /// A ring slot's done word, the last word of the slot.
 fn ring_done_at(ring: crate::device::Ring, slot: u32) -> u32 {
-    ring_header_at(ring, slot) + ring.stride - 4
-}
-
-/// The writer's array, as a byte offset from a slot's reader array.
-fn writer_offset(args_words: u32) -> u32 {
-    crate::device::slot_writer_offset(args_words)
-}
-
-fn args_reader(module: &Module) -> u32 {
-    module.program_area
+    ring_header_at(ring, slot) + crate::wire::ring_done_offset(ring.stride)
 }
 
 /// The barrier word of a GDDR channel: offset 0, as tt-metal's
@@ -488,42 +459,14 @@ const BARRIER_POLLS: u32 = 1000;
 const SLOT_READER: u32 = 0;
 const SLOT_WRITER: u32 = 1;
 const ROLE_SLOT: [u32; 3] = [3, 4, 5];
-// The dispatcher's descriptor, in RISCV B's dump block -- which that core's
-// executor never writes, because it has no `Dst` to dump. `firmware/src/
-// dispatch.rs` holds the same field numbers and the regions of the block; the
-// two must be changed together.
-/// The dispatcher's packed endpoint; zero on the dispatcher itself.
-///
-/// Every other per-module descriptor word (argument width, writer offset, CB
-/// interface address and width, setup address and width, block count, the
-/// record tag and the coordinate map) is written by the card from the DRAM
-/// record it reads on a slot-tag change (`firmware/src/dispatch.rs`,
-/// `load_module` and `slot_tag`), so the host stages only this tile's
-/// topology and the ring's geometry.
-const DESC_DISPATCHER: u32 = 8;
-/// L1 address of the command ring's slot 0, zero when this module's launches do
-/// not use the ring (a depth of one).
-const DESC_RING_BASE: u32 = 11;
-/// Slots in the ring.
-const DESC_RING_DEPTH: u32 = 12;
-/// Bytes per slot.
-const DESC_RING_STRIDE: u32 = 13;
-/// The writer's array, as a byte offset from a slot's reader array.
-const DESC_RING_WRITER_OFFSET: u32 = 14;
-/// Where the dispatcher stages this module's programs, after the device-wide
-/// ring. The record's program offsets are relative to it.
-const DESC_PROGRAM_BASE: u32 = 21;
-/// The record endpoint/offset the dispatcher last loaded, so a slot's tag can
-/// be compared with the resident module.
-const DESC_RESIDENT_HI: u32 = 22;
-const DESC_RESIDENT_LO: u32 = 23;
-/// B's read pointer: the number of slots it has consumed. B owns this word.
-const DESC_RING_RPTR: u32 = 254;
-/// Words staged by the host at installation. B's read pointer is the last word
-/// of its dump block, after the refused read's record; the region between the
-/// descriptor's 24 words and the completion word is the fan-out's scratch and
-/// is staged as zero.
-const DESC_FIELDS: u32 = 255;
+// The dispatcher's descriptor is the wire layout (`crate::wire`), shared with
+// `firmware/src/dispatch.rs`. Every word the host does not stage here is
+// written by the card from the DRAM record it reads on a slot-tag change
+// (`load_module` and `slot_tag`).
+use crate::wire::{
+    DESC_DISPATCHER, DESC_FIELDS, DESC_PROGRAM_BASE, DESC_RESIDENT_HI, DESC_RESIDENT_LO,
+    DESC_RING_BASE, DESC_RING_DEPTH, DESC_RING_RPTR, DESC_RING_STRIDE, DESC_RING_WRITER_OFFSET,
+};
 /// The live CB interface table's bytes ([`crate::riscv::cb`]).
 const IFACE_TABLE_BYTES: u32 = crate::riscv::cb::COUNT * crate::riscv::cb::STRIDE;
 
@@ -1628,7 +1571,7 @@ fn run_begin(
     };
     // The ring at the block's base, then the dense programs.
     let mark = timing.started();
-    let program_base = ring.base + ring_bytes_for(ring.args_words);
+    let program_base = ring.base + crate::device::ring_bytes(ring.args_words);
     let slots = program_slots_at(module, cores, program_base)?;
     timing.add("slot plan", mark);
     // The dense staging area must end before the data arena.
@@ -1645,7 +1588,7 @@ fn run_begin(
         let status = ttStatus::TT_ERROR_PROGRAM_AREA_SIZE;
         eprintln!(
             "libskamandros: {status}: ring {} bytes at {:#x} plus {} bytes of dense staging ends at {staging_end:#x}, past the data arena at {:#x}",
-            ring_bytes_for(ring.args_words),
+            crate::device::ring_bytes(ring.args_words),
             ring.base,
             crate::device::STAGE_MIN.max(packed),
             module.program_end,
@@ -1742,7 +1685,7 @@ fn run_begin(
         // The two arrays of this launch's slot: the device-wide ring.
         let slot_zero = ring_slot_at(ring, 0);
         let reader_at = slot_zero;
-        let writer_at = slot_zero + writer_offset(args_words as u32);
+        let writer_at = slot_zero + crate::device::slot_writer_offset(args_words as u32);
         // Both arrays before the first core starts, not only as a side effect of
         // a mover run. Staged: a repeat launch writes only the words that differ.
         device.write_words(u64::from(reader_at), &args)?;
@@ -1764,7 +1707,7 @@ fn run_begin(
         // after `RING_BASE`), and the grid the dispatcher derives its worker
         // set from.
         device.write_words(
-            u64::from(ring_tag_hi_at(ring, 0)),
+            u64::from(ring_header_at(ring, 0)),
             &[
                 record.endpoint,
                 record.offset as u32,
@@ -1799,7 +1742,7 @@ fn run_begin(
         // awaited. The sim's zeroed L1 cannot show it.
         desc[DESC_RING_DEPTH as usize] = ring.depth;
         desc[DESC_RING_STRIDE as usize] = ring.stride;
-        desc[DESC_RING_WRITER_OFFSET as usize] = writer_offset(args_words as u32);
+        desc[DESC_RING_WRITER_OFFSET as usize] = crate::device::slot_writer_offset(args_words as u32);
         // A fresh installation starts B's read pointer at zero: it is what
         // tells B the next slot is slot 0.
         desc[DESC_RING_RPTR as usize] = 0;
@@ -2082,11 +2025,11 @@ fn dispatch_launch(
         );
     }
     let mut timing = LaunchTiming::new(grid[0] * grid[1]);
-    let writer = writer_offset(module.args_words);
+    let writer = crate::device::slot_writer_offset(module.args_words);
     let depth = ring.depth;
     let mb = mailbox::launch::Mailbox::b();
     let slot = device.ring_head() % depth;
-    let tag_at = ring_tag_hi_at(ring, slot);
+    let tag_at = ring_header_at(ring, slot);
     let done_at = ring_done_at(ring, slot);
     if debug_enabled() {
         eprintln!(
@@ -2147,7 +2090,7 @@ fn dispatch_launch(
     let generation = device.next_generation();
     // The generation is the record's last word: the same store publishes the
     // kernel address, the grid and the arguments.
-    let generation_at = ring_record_bytes(module.args_words) as usize - 4;
+    let generation_at = crate::wire::ring_record_bytes(crate::device::slot_writer_offset(module.args_words)) as usize - 4;
     let cached = if tensors_live(device, module, params) {
         device.cached_slot_image(module.hash, params, grid, dispatcher)
     } else {
@@ -2177,7 +2120,7 @@ fn dispatch_launch(
             words.resize(8 + writer as usize / 4, 0);
             words.extend_from_slice(&writer_args);
             // Pad up to the generation's word, which is the record's last.
-            words.resize(ring_record_bytes(module.args_words) as usize / 4 - 1, 0);
+            words.resize(crate::wire::ring_record_bytes(crate::device::slot_writer_offset(module.args_words)) as usize / 4 - 1, 0);
             words.push(0);
             let bytes: Vec<u8> = words.iter().flat_map(|w| w.to_le_bytes()).collect();
             device.note_slot_image(module.hash, params, grid, dispatcher, bytes.clone());
@@ -2188,7 +2131,7 @@ fn dispatch_launch(
     timing.add("dispatcher args", mark);
     debug_assert_eq!(
         bytes.len() as u32,
-        ring_record_bytes(module.args_words),
+        crate::wire::ring_record_bytes(crate::device::slot_writer_offset(module.args_words)),
         "the record is the slot header, its two argument arrays and the generation"
     );
     let written = device.ring_head() + 1;

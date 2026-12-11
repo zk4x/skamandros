@@ -106,109 +106,36 @@ fn drain() {
     noc::wait(TXN);
 }
 
-/// The setup run's generation is the launch's with this bit set, so T0 sees a
-/// value different from both the role generation that follows and the one the
-/// previous launch acknowledged. The host keeps its generations below the bit.
-const SETUP_GENERATION: u32 = 0x8000_0000;
+// The setup run's generation is the launch's with this bit set, so T0 sees a
+// value different from both the role generation that follows and the one the
+// previous launch acknowledged. The host keeps its generations below the bit.
+use crate::wire::SETUP_GENERATION;
 
-// --- the descriptor's fields, from the start of B's dump block ---------------
-
-/// L1 address of this module's logical-to-physical coordinate map, set by
-/// `load_module` from the record. The dispatcher derives a launch's worker
-/// tiles from its grid and this map; no worker list crosses PCIe.
-pub const COORDS: u32 = 0;
-/// Words in each argument block.
-pub const ARGS_WORDS: u32 = 2;
-/// The writer's block, as a byte offset from the arguments base.
-pub const WRITER_OFFSET: u32 = 3;
-/// Words in the CB interface template.
-pub const IFACE_WORDS: u32 = 4;
-/// The semaphore setup program's address in the program cache; zero for none.
-pub const SETUP_ADDR: u32 = 5;
-/// Words in the setup program.
-pub const SETUP_WORDS: u32 = 6;
-/// The dispatcher's endpoint, packed; zero on the dispatcher itself.
-pub const DISPATCHER: u32 = 8;
-/// How many argument blocks the module has: the reader's, plus the writer's
-/// when it has one.
-pub const BLOCKS: u32 = 9;
-
-/// L1 address of the pristine CB interface table this worker installs its live
-/// table from. The table cannot ride in the dump block: sixteen CBs fit there,
-/// and this firmware carries 128 (`riscv::cb::COUNT`; tt-metal's
-/// `NUM_CIRCULAR_BUFFERS` is 64 on Blackhole).
-pub const IFACE_ADDR: u32 = 10;
-/// L1 address of the command ring's slot 0, which is that slot's reader
-/// argument array; zero when this module's launches do not use the ring (one
-/// slot, or a launch the host stages on every tile itself).
-pub const RING_BASE: u32 = 11;
-/// Slots in the ring.
-pub const RING_DEPTH: u32 = 12;
-/// Bytes one slot occupies: the reader array, the writer array, then the
-/// generation and done words.
-pub const RING_STRIDE: u32 = 13;
-/// The writer's array, as a byte offset from the slot's reader array.
-pub const RING_WRITER_OFFSET: u32 = 14;
-
-/// The module's DRAM record id (`src/program_cache.rs`, `H_ID`); a tile whose
-/// slot tag named a module sets it to 1 so [`load_module`] runs.
-pub const MODULE_ID: u32 = 17;
-/// The record's DRAM endpoint, packed as `x | y << 6` (the NoC high address
-/// word, `Endpoint::hi`).
-pub const RECORD_HI: u32 = 18;
-/// The record's offset inside its DRAM channel.
-pub const RECORD_LO: u32 = 19;
-/// Where the dispatcher stages this module's programs (after the device-wide
-/// ring). The record's program offsets are relative to it.
-pub const PROGRAM_BASE: u32 = 21;
-/// The record endpoint/offset this tile last loaded, compared with a slot's
-/// tag.
-pub const RESIDENT_HI: u32 = 22;
-pub const RESIDENT_LO: u32 = 23;
+// The descriptor's fields are the wire layout (`crate::wire`), shared with the
+// host that stages the block.
+pub use crate::wire::{
+    DESC_ARGS_WORDS as ARGS_WORDS, DESC_BLOCKS as BLOCKS, DESC_COORDS as COORDS,
+    DESC_DISPATCHER as DISPATCHER, DESC_IFACE_ADDR as IFACE_ADDR, DESC_IFACE_WORDS as IFACE_WORDS,
+    DESC_MODULE_ID as MODULE_ID, DESC_PROGRAM_BASE as PROGRAM_BASE, DESC_RECORD_HI as RECORD_HI,
+    DESC_RECORD_LO as RECORD_LO, DESC_RESIDENT_HI as RESIDENT_HI, DESC_RESIDENT_LO as RESIDENT_LO,
+    DESC_RING_BASE as RING_BASE, DESC_RING_DEPTH as RING_DEPTH, DESC_RING_RPTR as RING_RPTR,
+    DESC_RING_STRIDE as RING_STRIDE, DESC_RING_WRITER_OFFSET as RING_WRITER_OFFSET,
+    DESC_SETUP_ADDR as SETUP_ADDR, DESC_SETUP_WORDS as SETUP_WORDS,
+    DESC_WRITER_OFFSET as WRITER_OFFSET,
+};
 
 // --- the DRAM record, shared with `src/program_cache.rs` -------------------
-//
-// The header's words are `program_cache::H_*`; the two files must be changed
-// together. The programs and the interface table follow the header, each at a
-// 16-byte boundary, and the header names every one's offset and L1 address.
-
-/// `"PCAC"`, the record's first word.
-pub const RECORD_MAGIC: u32 = 0x5043_4143;
-/// The record format this firmware reads.
-pub const RECORD_VERSION: u32 = 2;
-/// Words in the record's header (`program_cache::HEADER_WORDS`).
-pub const RECORD_HEADER_WORDS: u32 = 60;
-/// Where the program area starts in the record: the header rounded up to the
-/// NoC's 64-byte congruence. The record's program area is the L1 program area,
-/// so `RECORD_BODY_START + slot offset` addresses both
-/// (`program_cache::BODY_START`).
-pub const RECORD_BODY_START: u32 = 256;
-const H_MAGIC: u32 = 0;
-const H_VERSION: u32 = 1;
-const H_ID: u32 = 2;
-const H_ENABLES: u32 = 3;
-const H_FLAGS: u32 = 4;
-const H_RING_WRITER: u32 = 9;
-const H_ARGS_WORDS: u32 = 10;
-const H_IFACE_ADDR: u32 = 11;
-const H_IFACE_WORDS: u32 = 12;
-/// Bytes of the program area from [`RECORD_BODY_START`].
-const H_BODY_BYTES: u32 = 40;
-const H_SETUP_L1: u32 = 13;
-const H_SETUP_WORDS: u32 = 14;
-const H_COORDS: u32 = 17;
-const H_IFACE_OFFSET: u32 = 18;
-const H_RECORD_BYTES: u32 = 19;
-const H_MAP_OFFSET: u32 = 38;
-const H_MAP_WORDS: u32 = 39;
-const H_PROG_OFFSET: u32 = 20;
-const H_PROG_WORDS: u32 = 26;
-const H_PROG_L1: u32 = 32;
-/// Bit 0 of [`H_FLAGS`]: the reader program exists.
-const FLAG_READER: u32 = 1 << 0;
-/// Bit 1: the writer program exists.
-const FLAG_WRITER: u32 = 1 << 1;
-
+// The record's words are the wire layout (`crate::wire`), shared with the host
+// that writes the record. The programs and the interface table follow the
+// header, each at a 16-byte boundary, and the header names every one's offset
+// and L1 address.
+pub use crate::wire::{RECORD_BODY_START, RECORD_HEADER_WORDS, RECORD_MAGIC, RECORD_VERSION};
+use crate::wire::{
+    FLAG_READER, FLAG_WRITER, H_ARGS_WORDS, H_BODY_BYTES, H_COORDS, H_ENABLES, H_FLAGS, H_ID,
+    H_IFACE_ADDR, H_IFACE_OFFSET, H_IFACE_WORDS, H_MAGIC, H_MAP_OFFSET, H_MAP_WORDS,
+    H_PROG_L1, H_PROG_OFFSET, H_PROG_WORDS, H_RECORD_BYTES, H_RING_WRITER, H_SETUP_L1,
+    H_SETUP_WORDS, H_VERSION,
+};
 
 /// No slot: the generation the host wrote to B's mailbox itself, or a module
 /// whose launches do not use the ring.
@@ -297,23 +224,18 @@ pub const IFACE_CAPACITY: u32 = 192 * 8;
 /// completion word at 248 and the last eight words unused. B's dump rows are
 /// never used for `Dst` dumps here (`dump_row_count` is zero), so the rows the
 /// scratch needs are free.
-pub const SCRATCH_AT: u32 = 24;
+pub use crate::wire::IMAGE_PLAN_AT as SCRATCH_AT;
 /// Words the image-replication plan may hold in B's dump block. It is the same
 /// 24..DONE region the argument copy once used; the argument width is no longer
 /// bounded by it (the copy reads the ring slot), but the plan still is.
 pub const SCRATCH_CAPACITY: u32 = 224;
-/// B's read pointer: the slots consumed. B owns this word; the host does not
-/// read it. A slot is filled when its generation word (the record's last word)
-/// is newer than the generation B last ran, so the pointer alone cannot select
-/// a slot whose record is still in flight.
-pub const RING_RPTR: u32 = 254;
 /// Where B leaves the proof that the executor images reached every tile: the
 /// host's `start_executors` polls it before it releases a worker's cores.
 ///
 /// It shares the block with nothing: the descriptor ends at 23, the scratch at
 /// 247, the completion word at 248, the refused read's record at 249..252 and
 /// `RING_RPTR` at 254, so this is the last free word.
-pub const IMAGES_READY: u32 = 255;
+pub use crate::wire::IMAGE_READY_AT as IMAGES_READY;
 /// The word a worker's completion atomic leaves its old value in.
 pub const RET_AT: u32 = 15;
 
@@ -332,10 +254,10 @@ pub const RET_AT: u32 = 15;
 // fan-out overwrites it: replication runs once, at boot.
 
 /// The plan's magic word: present means "B, copy these images before you idle".
-pub const REPLICATE_MAGIC: u32 = 0x494D_4701;
+pub use crate::wire::IMAGE_PLAN_MAGIC as REPLICATE_MAGIC;
 /// The value B leaves in [`IMAGES_READY`] once every acknowledgement has come
 /// back. Distinct from zero and from any stale value a previous process left.
-pub const IMAGES_READY_MAGIC: u32 = 0x5245_4144;
+pub use crate::wire::IMAGE_READY_MAGIC as IMAGES_READY_MAGIC;
 /// Words of the plan before the images and the rectangles: magic, rectangles,
 /// images.
 const PLAN_HEADER_WORDS: u32 = 3;
@@ -356,16 +278,8 @@ pub const READ_DONE: u32 = DONE_AT + 4;
 // inside B's dump block.
 const _: () = assert!(READ_DONE < mailbox::DUMP_MAX_ROWS * mailbox::DUMP_ROW_WORDS);
 
-/// The last word of an argument block: this tile's own NoC high word
-/// (`x | y << 6`), which `args_for` places there and which differs per worker.
-const ARGS_TILE_WORD: u32 = 12;
-/// The record tag (`RECORD_HI`, `RECORD_LO`) in the argument head: the block
-/// the fan-out multicasts carries it, so a worker needs no separate tag pass.
-const ARGS_RECORD_HI: u32 = 17;
-const ARGS_RECORD_LO: u32 = 18;
-/// The arguments word holding the CB interface's address: the launch head's
-/// eleventh word (`mover::ARG_IFACE`, a byte offset of 44).
-const ARGS_IFACE_WORD: u32 = 11;
+// The head's words are the wire layout; these are their indices in the block.
+use crate::wire::{ARG_IFACE, ARG_RECORD_HI, ARG_RECORD_LO, ARG_TILE};
 
 fn at(mb: Mailbox, k: u32) -> u32 {
     mb.dump_offset(k / DUMP_ROW_WORDS, k % DUMP_ROW_WORDS) as u32
@@ -566,11 +480,7 @@ fn slot_at(mb: Mailbox, slot: u32) -> u32 {
     slot_header_at(mb, slot).wrapping_add(SLOT_HEADER_BYTES)
 }
 
-/// Bytes of a ring slot's header before its two argument arrays: the module tag
-/// and the generation, plus a word of padding so the arrays are 16-byte
-/// aligned. It must equal `device::RING_HEADER_BYTES`; the two files change
-/// together.
-const SLOT_HEADER_BYTES: u32 = 32;
+use crate::wire::RING_HEADER_BYTES as SLOT_HEADER_BYTES;
 
 /// The header of a slot: the tag names the module, so it is read before the
 /// module's argument width is known and cannot follow the arrays.
@@ -588,7 +498,7 @@ fn record_at(mb: Mailbox, slot: u32) -> u32 {
 /// two files must change together). The width is the ring's, so the generation
 /// is at a fixed offset the card can find before it trusts any slot word.
 fn slot_record_bytes(mb: Mailbox) -> u32 {
-    (SLOT_HEADER_BYTES + 2 * get(mb, RING_WRITER_OFFSET) + 4).next_multiple_of(32)
+    crate::wire::ring_record_bytes(get(mb, RING_WRITER_OFFSET))
 }
 
 /// The generation word of `slot`: the record's last word. The host writes it
@@ -948,7 +858,7 @@ pub fn install_iface(mb: Mailbox) {
     // SAFETY: the arguments word of this tile's mailbox, and the interface
     // word of the block it names.
     let base = unsafe { l1_read32(mb.args()) };
-    let interface = unsafe { l1_read32(u64::from(base) + 4 * u64::from(ARGS_IFACE_WORD)) };
+    let interface = unsafe { l1_read32(u64::from(base) + 4 * u64::from(ARG_IFACE as u32)) };
     for k in 0..words {
         // SAFETY: the pristine table is the region the allocator reserved after
         // the live one (`src/alloc.rs`, `plan_cbs`), and the live table is the
@@ -1170,14 +1080,14 @@ pub fn patch_args_tile(mb: Mailbox) {
     }
     let me = crate::noc::me(Niu::Noc0);
     let word = u32::from(me.0) | (u32::from(me.1) << 6);
-    let tile_at = u64::from(args_at) + 4 * u64::from(ARGS_TILE_WORD);
+    let tile_at = u64::from(args_at) + 4 * u64::from(ARG_TILE as u32);
     // SAFETY: the reader's block, the host staged it (or the multicast wrote
     // it) in this L1.
     unsafe { l1_write32(tile_at, word) };
     if blocks > 1 {
         let writer_offset = get(mb, WRITER_OFFSET);
         let writer_at = u64::from(args_at.wrapping_add(writer_offset))
-            + 4 * u64::from(ARGS_TILE_WORD);
+            + 4 * u64::from(ARG_TILE as u32);
         // SAFETY: as above, the writer's block.
         unsafe { l1_write32(writer_at, word) };
     }
@@ -1194,8 +1104,8 @@ pub fn adopt_record_tag(mb: Mailbox) {
     // SAFETY: the two tag words of the block at `base`, inside this L1.
     let (hi, lo) = unsafe {
         (
-            l1_read32(u64::from(base) + 4 * u64::from(ARGS_RECORD_HI)),
-            l1_read32(u64::from(base) + 4 * u64::from(ARGS_RECORD_LO)),
+            l1_read32(u64::from(base) + 4 * u64::from(ARG_RECORD_HI as u32)),
+            l1_read32(u64::from(base) + 4 * u64::from(ARG_RECORD_LO as u32)),
         )
     };
     put(mb, MODULE_ID, 1);
@@ -1240,7 +1150,7 @@ pub fn fan_out(mb: Mailbox, slot: u32) -> u32 {
     // reserves one more 32-byte block for the done word (`device::slot_bytes`).
     // A width that does not fit the installed stride is a corrupt descriptor,
     // so the guard follows the ring instead of a compiled-in bound.
-    let record = (SLOT_HEADER_BYTES + 2 * writer_offset + 4).next_multiple_of(32);
+    let record = crate::wire::ring_record_bytes(writer_offset);
     if writer_offset == 0 || record + 32 > get(mb, RING_STRIDE) {
         fail_in(mb, code::FANOUT_ARGS);
     }

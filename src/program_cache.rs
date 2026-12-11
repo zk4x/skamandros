@@ -28,24 +28,16 @@ use tt_isa::arch::blackhole::noc::niu::Endpoint;
 use crate::module::Module;
 use crate::status::ttStatus;
 
-/// The record's first word: `"PCAC"` (program cache), so a dispatcher that
-/// reads the wrong DRAM address refuses instead of running garbage.
-pub const MAGIC: u32 = 0x5043_4143;
-/// The record format this build writes and the firmware reads.
-///
-/// Version 2 lays the six programs out at the offsets their L1 slots occupy
-/// (`BODY_START + L1 offset`), so the dispatcher loads the whole program area
-/// with one read; version 1 placed each program after a `place()` cursor and
-/// needed one read per program.
-pub const VERSION: u32 = 2;
-/// Words in the record's header. The programs follow, each 16-byte aligned.
-pub const HEADER_WORDS: u32 = 60;
-/// Where the program area starts in the record: the header rounded up to the
-/// NoC's 64-byte congruence. From here the record is the L1 program area, so
-/// `BODY_START + slot offset` is both a record offset and an L1 offset.
-pub const BODY_START: u32 = 256;
-const _: () = assert!(HEADER_WORDS * 4 <= BODY_START);
-const _: () = assert!(BODY_START % 64 == 0);
+// The record format is the wire layout shared with the firmware
+// (`firmware/src/wire.rs`): one definition, so the two halves cannot disagree.
+pub use crate::wire::{
+    H_ARGS_WORDS, H_BODY_BYTES, H_COORDS, H_ENABLES, H_FLAGS, H_ID, H_IFACE_ADDR, H_IFACE_OFFSET,
+    H_IFACE_WORDS, H_MAGIC, H_MAP_OFFSET, H_MAP_WORDS, H_MCAST_BASE, H_MCAST_SITES, H_PROGRAM_END,
+    H_PROG_L1, H_PROG_OFFSET, H_PROG_WORDS, H_RECORD_BYTES, H_RING_WRITER, H_SETUP_L1,
+    H_SETUP_WORDS, H_VERSION, RECORD_BODY_START as BODY_START, RECORD_MAGIC as MAGIC,
+    RECORD_VERSION as VERSION,
+};
+
 /// Bytes one module's record is reserved for. A module's six programs cannot
 /// exceed L1 (`Blackhole::L1_SIZE`, 1.5 MiB) because they are packed into the
 /// kernel config block, so 2 MiB is a bound no compiled module can refuse.
@@ -54,55 +46,6 @@ pub const RECORD_STRIDE: u64 = 2 * 1024 * 1024;
 /// record names its own endpoint and offset, so a second chunk needs no change
 /// in the descriptor.
 pub const ARENA_RECORDS: u32 = 16;
-
-// --- header words, shared with `firmware/src/dispatch.rs` --------------------
-/// [`MAGIC`].
-pub const H_MAGIC: u32 = 0;
-/// [`VERSION`].
-pub const H_VERSION: u32 = 1;
-/// The module's id, what the descriptor names and the dispatcher compares.
-pub const H_ID: u32 = 2;
-/// The launch enables word (`mailbox::launch::ENABLE_*`).
-pub const H_ENABLES: u32 = 3;
-/// Which programs the record carries: bit 0 the reader, bit 1 the writer, bit 2
-/// the setup program, bits 3..5 T0/T1/T2.
-pub const H_FLAGS: u32 = 4;
-/// [`Module::program_end`].
-pub const H_PROGRAM_END: u32 = 5;
-/// The writer's array offset from the reader array (`slot_writer_offset`).
-pub const H_RING_WRITER: u32 = 9;
-/// [`Module::args_words`].
-pub const H_ARGS_WORDS: u32 = 10;
-/// The pristine CB interface table's L1 address.
-pub const H_IFACE_ADDR: u32 = 11;
-/// Words in the pristine CB interface table.
-pub const H_IFACE_WORDS: u32 = 12;
-/// Bytes of the program area from [`BODY_START`]: one read loads every program.
-pub const H_BODY_BYTES: u32 = 40;
-/// The setup program's L1 slot.
-pub const H_SETUP_L1: u32 = 13;
-/// Words in the setup program.
-pub const H_SETUP_WORDS: u32 = 14;
-/// [`Module::mcast_base`].
-pub const H_MCAST_BASE: u32 = 15;
-/// [`Module::mcast_sites`].
-pub const H_MCAST_SITES: u32 = 16;
-/// [`Module::coords`].
-pub const H_COORDS: u32 = 17;
-/// The interface bytes' offset from the record's first byte.
-pub const H_IFACE_OFFSET: u32 = 18;
-/// Bytes of the record that are meaningful, header and programs and interface.
-pub const H_RECORD_BYTES: u32 = 19;
-/// Six program offsets from the record's first byte.
-pub const H_PROG_OFFSET: u32 = 20;
-/// Six program lengths in words.
-pub const H_PROG_WORDS: u32 = 26;
-/// Six program L1 addresses.
-pub const H_PROG_L1: u32 = 32;
-/// The device coordinate map's offset from the record's first byte.
-pub const H_MAP_OFFSET: u32 = 38;
-/// Words in the coordinate map ([`crate::mir::COORDS_WORDS`]).
-pub const H_MAP_WORDS: u32 = 39;
 
 /// Where one module's record lives, and the id it is known by.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]

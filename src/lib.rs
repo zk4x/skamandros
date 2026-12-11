@@ -44,6 +44,11 @@ mod unfold;
 mod unroll;
 mod verify;
 
+/// The host/device wire layout, shared verbatim with the firmware (the same
+/// file, `firmware/src/wire.rs`).
+#[path = "../firmware/src/wire.rs"]
+pub mod wire;
+
 /// The hash set zyx's `Slab` keeps its free list in. zyx uses the crate's own
 /// `FHasher`; with no equivalent here the standard hasher stands in, which
 /// changes nothing the slab observes.

@@ -243,6 +243,7 @@ fn panic(info: &PanicInfo) -> ! {
 /// Pushing Tensix instructions from a baby RISC-V core.
 pub mod corpus;
 pub mod dispatch;
+pub mod wire;
 pub mod dataflow;
 pub mod hw;
 /// Run-time translation of a staged program into looping `.ttinsn` code
