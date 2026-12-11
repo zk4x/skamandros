@@ -32,9 +32,20 @@ use crate::status::ttStatus;
 /// reads the wrong DRAM address refuses instead of running garbage.
 pub const MAGIC: u32 = 0x5043_4143;
 /// The record format this build writes and the firmware reads.
-pub const VERSION: u32 = 1;
+///
+/// Version 2 lays the six programs out at the offsets their L1 slots occupy
+/// (`BODY_START + L1 offset`), so the dispatcher loads the whole program area
+/// with one read; version 1 placed each program after a `place()` cursor and
+/// needed one read per program.
+pub const VERSION: u32 = 2;
 /// Words in the record's header. The programs follow, each 16-byte aligned.
 pub const HEADER_WORDS: u32 = 60;
+/// Where the program area starts in the record: the header rounded up to the
+/// NoC's 64-byte congruence. From here the record is the L1 program area, so
+/// `BODY_START + slot offset` is both a record offset and an L1 offset.
+pub const BODY_START: u32 = 256;
+const _: () = assert!(HEADER_WORDS * 4 <= BODY_START);
+const _: () = assert!(BODY_START % 64 == 0);
 /// Bytes one module's record is reserved for. A module's six programs cannot
 /// exceed L1 (`Blackhole::L1_SIZE`, 1.5 MiB) because they are packed into the
 /// kernel config block, so 2 MiB is a bound no compiled module can refuse.
@@ -66,6 +77,8 @@ pub const H_ARGS_WORDS: u32 = 10;
 pub const H_IFACE_ADDR: u32 = 11;
 /// Words in the pristine CB interface table.
 pub const H_IFACE_WORDS: u32 = 12;
+/// Bytes of the program area from [`BODY_START`]: one read loads every program.
+pub const H_BODY_BYTES: u32 = 40;
 /// The setup program's L1 slot.
 pub const H_SETUP_L1: u32 = 13;
 /// Words in the setup program.
@@ -166,32 +179,32 @@ impl ProgramCache {
             &cores[1],
             &cores[2],
         ];
-        // The packed layout: each program at an offset whose low six bits match
-        // its L1 slot's, exactly as `runtime::Slots` places it in the kernel
-        // config block. A DRAM read needs source and destination congruent mod
-        // 64 (`tt_isa::...::dram::ALIGN`, the NoC's GDDR rule), and a program
-        // slot is only 16-byte aligned, so the record's offsets carry the
-        // slot's remainder.
-        let header = u64::from(HEADER_WORDS) * 4;
-        let place =
-            |cursor: u64, l1: u32| -> u64 { cursor.next_multiple_of(64) + u64::from(l1 % 64) };
+        // The packed layout: the record's program area *is* the L1 program
+        // area, at `BODY_START + l1 offset`. The dispatcher then reads the whole
+        // area once into the staging base and every slot lands where its launch
+        // message names it, instead of one NoC read per program. Source and
+        // destination are congruent: `BODY_START` and the record's channel
+        // offset are 64-aligned, so the read's addresses differ by a multiple
+        // of 64, the NoC's GDDR rule (`tt_isa::...::dram`).
         let mut offsets = [0u32; 6];
-        let mut cursor = header;
+        let mut body_bytes = 0u64;
         for (i, (offset, program)) in offsets.iter_mut().zip(programs).enumerate() {
-            cursor = place(cursor, l1_offsets[i]);
-            *offset = u32::try_from(cursor).map_err(|_| {
+            let at = u64::from(BODY_START) + u64::from(l1_offsets[i]);
+            *offset = u32::try_from(at).map_err(|_| {
                 let status = ttStatus::TT_ERROR_PROGRAM_AREA_SIZE;
                 eprintln!("libskamandros: {status}: module program layout passes 4 GiB");
                 status
             })?;
-            cursor = cursor
-                .checked_add(4 * program.len() as u64)
-                .ok_or_else(|| {
-                    let status = ttStatus::TT_ERROR_PROGRAM_AREA_SIZE;
-                    eprintln!("libskamandros: {status}: module program layout overflows a record");
-                    status
-                })?;
+            body_bytes = body_bytes.max(u64::from(l1_offsets[i]) + 4 * program.len() as u64);
         }
+        let body_bytes = u32::try_from(body_bytes).map_err(|_| {
+            let status = ttStatus::TT_ERROR_PROGRAM_AREA_SIZE;
+            eprintln!("libskamandros: {status}: module program area passes 4 GiB");
+            status
+        })?;
+        let mut cursor = u64::from(BODY_START) + u64::from(body_bytes);
+        let place =
+            |cursor: u64, l1: u32| -> u64 { cursor.next_multiple_of(64) + u64::from(l1 % 64) };
         let iface_offset = u32::try_from(place(cursor, crate::runtime::iface_pristine(module)))
             .map_err(|_| {
                 let status = ttStatus::TT_ERROR_PROGRAM_AREA_SIZE;
@@ -261,6 +274,7 @@ impl ProgramCache {
         word(&mut bytes, H_PROGRAM_END, module.program_end);
         // The ring is device-wide; a record no longer names one. The writer's
         // array offset is per module (it depends on `args_words`), so it stays.
+        word(&mut bytes, H_BODY_BYTES, body_bytes);
         word(
             &mut bytes,
             H_RING_WRITER,

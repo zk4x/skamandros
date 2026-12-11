@@ -175,9 +175,14 @@ pub const RESIDENT_LO: u32 = 23;
 /// `"PCAC"`, the record's first word.
 pub const RECORD_MAGIC: u32 = 0x5043_4143;
 /// The record format this firmware reads.
-pub const RECORD_VERSION: u32 = 1;
+pub const RECORD_VERSION: u32 = 2;
 /// Words in the record's header (`program_cache::HEADER_WORDS`).
 pub const RECORD_HEADER_WORDS: u32 = 60;
+/// Where the program area starts in the record: the header rounded up to the
+/// NoC's 64-byte congruence. The record's program area is the L1 program area,
+/// so `RECORD_BODY_START + slot offset` addresses both
+/// (`program_cache::BODY_START`).
+pub const RECORD_BODY_START: u32 = 256;
 const H_MAGIC: u32 = 0;
 const H_VERSION: u32 = 1;
 const H_ID: u32 = 2;
@@ -187,6 +192,8 @@ const H_RING_WRITER: u32 = 9;
 const H_ARGS_WORDS: u32 = 10;
 const H_IFACE_ADDR: u32 = 11;
 const H_IFACE_WORDS: u32 = 12;
+/// Bytes of the program area from [`RECORD_BODY_START`].
+const H_BODY_BYTES: u32 = 40;
 const H_SETUP_L1: u32 = 13;
 const H_SETUP_WORDS: u32 = 14;
 const H_COORDS: u32 = 17;
@@ -231,6 +238,8 @@ pub mod code {
     pub const PROGRAM_WORDS: u32 = 0x14;
     /// The staging base plus a program's relative address overflowed.
     pub const PROGRAM_OVERFLOW: u32 = 0x15;
+    /// A program's record offset is not `RECORD_BODY_START + its L1 offset`.
+    pub const PROGRAM_OFFSET: u32 = 0x1e;
     /// A program's L1 range is outside the program area (`program_fits`).
     pub const PROGRAM_FITS: u32 = 0x16;
     /// The staging base plus the setup program's relative address overflowed.
@@ -803,6 +812,12 @@ pub fn load_module(mb: Mailbox) {
         offset[i as usize] = header(H_PROG_OFFSET + i);
         words[i as usize] = header(H_PROG_WORDS + i);
         let relative = header(H_PROG_L1 + i);
+        // The record's program offsets must be the one-read layout: the host
+        // writes `RECORD_BODY_START + L1 offset`, and a record that does not
+        // match would land one program over another.
+        if offset[i as usize] != RECORD_BODY_START.wrapping_add(relative) {
+            fail_in(mb, code::PROGRAM_OFFSET);
+        }
         slot[i as usize] = program_base
             .checked_add(relative)
             .unwrap_or_else(|| fail_in(mb, code::PROGRAM_OVERFLOW));
@@ -842,18 +857,24 @@ pub fn load_module(mb: Mailbox) {
     {
         fail_in(mb, code::IFACE_FITS);
     }
-    // The programs, exactly where the launch messages will name them.
-    for i in 0..6 {
-        if words[i as usize] != 0 {
-            dram_read(
-                mb,
-                hi,
-                lo.wrapping_add(offset[i as usize]),
-                slot[i as usize],
-                4 * words[i as usize],
-            );
-        }
+    // The programs: the record's program area is the L1 program area, so one
+    // read at the staging base places every program where its launch message
+    // names it (`src/program_cache.rs`, `BODY_START`). The header was parsed
+    // before this overwrites it in L1.
+    let body_bytes = header(H_BODY_BYTES);
+    if body_bytes == 0
+        || body_bytes > 0x40_0000
+        || !tt_isa::arch::blackhole::l1::program_fits(u64::from(program_base), u64::from(body_bytes))
+    {
+        fail_in(mb, code::PROGRAM_FITS);
     }
+    dram_read(
+        mb,
+        hi,
+        lo.wrapping_add(RECORD_BODY_START),
+        program_base,
+        body_bytes,
+    );
     // The pristine CB interface table, which every launch installs from.
     if iface_words != 0 {
         dram_read(mb, hi, lo.wrapping_add(iface_offset), iface_addr, 4 * iface_words);

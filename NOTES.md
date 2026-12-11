@@ -8844,3 +8844,38 @@ and `module.program_end` is that module's own plan end (this module: programs
 a resident set needs the planner to reserve `N × stride` before the module's cbs
 (`iface_pristine`, `coords` and the data arena all move), and the compiler does
 not know `N` or the stride. That is a layout decision, not a deletion.
+
+### One read loads a module's programs, 20.4 us (card)
+
+A program switch used to read the record's six programs one NoC request (and
+one drain) each, plus the interface and the map: up to nine round trips. The
+record's program area is now laid out *as the L1 program area* — `BODY_START`
+(256, the header rounded to 64) plus each slot's L1 offset — so the dispatcher
+reads the whole area with one `dram_read` into the staging base and every
+program lands where its launch message names it. `H_BODY_BYTES` (a new header
+word) says how long it is; the header is parsed to the stack first because the
+read overwrites it in L1. The interface and the map stay separate (their L1
+destinations are plan tables, not the program area, and the gap between them is
+other plan data a bulk read would zero). A record whose program offsets are not
+`BODY_START + L1 offset` is refused by name (`PROGRAM_OFFSET`) instead of
+landing one program over another. Record version 2.
+
+**No L1 change.** The destinations, the module plan, `program_end` and the data
+arena are byte-for-byte what they were; only the record's DRAM layout and the
+number of reads changed. That is what makes this the right shape and the
+resident module set the wrong one: a resident set must reserve `N × stride`
+below every module's cbs, shrinking the data arena of a kernel that is never
+resident, and the compiler cannot pick `N` or the stride.
+
+Datum: sim `--tests` 238/20/4/1 green (`error_reasons` now reports 16 offenders,
+not 21: some of them were in the dead code the cleanup deleted; still red).
+Card, debug library, `tests/module_change.rs` (200 launches, every launch a
+module switch):
+
+```
+module change, ttLaunch (install+start+wait): min 13.271, median 20.358, mean 19.189, max 28.487 us
+module change, enqueue (install+start):       median  5.984 us
+module change, wait (device):                 median 14.756 us
+```
+
+20.358 us against the 30 us bar, from 20.864; the submit fell 6.143 → 5.984.
