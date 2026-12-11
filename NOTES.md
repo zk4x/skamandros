@@ -8505,3 +8505,14 @@ dispatcher in `join_workers` (phase 10) waiting for their reports, and every
 site's `done == trip`. So the next seam is the output store / role join after
 the last subblock, not the expand. Card run: 5.5 s, bound at 5 s, no card access
 after, PC up.
+
+### The poll-time sampler is gone: it read a wedged card
+
+Sampling the whole grid during a launch wait (phase, wait reasons, site words,
+then cb counters and the Sync Unit's semaphores) is post-wedge access with a
+delay: the card wedges inside the launch, the host only learns it at the bound,
+and every 200 ms walk in between reads whatever the card is doing then. The
+first version (phase/sites only) happened to survive; adding the cb-interface
+and semaphore walk froze the machine instead of tripping it. The reads are gone
+with the sampler: the only word the host reads while a launch is pending is the
+one the protocol waits on.
