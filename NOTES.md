@@ -8672,3 +8672,43 @@ A follow-up deletes the worker's slot `write_done`: the host's
 NoC report, so the worker's copy was never read. Card, same test:
 median 23.664 us (enqueue 6.296, wait 15.178), still under the bar; sim e2e
 141/0.
+
+### One ring path and one block: the tag is fused, 22.8 us (card)
+
+Two deletions, both asked for after the one-store landing.
+
+**The host-started path is gone.** It existed for a module wider than the
+ring, but the width bound was stale: a tensor parameter is a base and a page
+(`INTERLEAVED_WORDS = 2`), so the widest real module (25 parameters) is 67
+words, not the 458 the `RING_MAX_ARGS_WORDS` doc still named (that was the old
+18-word interleaved layout). `RING_MAX_ARGS_WORDS` is now 256 and is the one
+constant: the compiler refuses a wider module with
+`TT_ERROR_TOO_MANY_PARAMETERS`, the slot stride, the ring extent, the launch
+guard and the block sizing all read it, and the firmware derives its fan-out
+guard from the installed ring's stride. `ARGS_BLOCK` remains only as Quasar's
+array block. Deleted with the path: `Pending::acks`/`await_acks`, the per-tile
+`prepare`+`start`, `non_ring_reader/writer`, `SKAM_NO_DISPATCH`, `Ring.grid`,
+`root_plan`, `grid_plan`, `GROUPS_BYTES`/`GROUPS_STRIDE` (the 8 KiB gap), and
+`forget_installed`/`forget_ring`.
+
+**The slot tag is fused into the argument block.** The record endpoint and
+offset ride as `ARG_RECORD_HI/LO` (words 17, 18) in the head the fan-out
+already multicasts, so the separate 16-byte tag pass, `RING_SLOT` and
+`slot_from_parent` are gone. The workers' block lives at the install-time
+address (slot 0's reader array) every launch and `fan_pass` now takes a
+destination; the dispatcher's own roles keep its slot's arrays. A worker
+copies the two tag words into its descriptor before `load_module`; the
+generation stays the wake word.
+
+Datum: sim e2e 141/0/49; the ignored full-grid (120 tiles) fan-out passes on
+the sim and on the card; the byte gate is still one 256 B record; `--tests`
+238/20/4/1 green, `error_reasons` 21 unchanged. Card, debug library,
+`tests/module_change.rs` (200 launches):
+
+```
+module change, ttLaunch (install+start+wait): min 15.231, median 22.820, mean 21.465, max 28.071 us
+module change, queue submit (install+start): median  6.152 us
+module change, queue wait (device):          median 14.957 us
+```
+
+22.820 us against the 30 us bar, down from 23.467 after the one-store landing.

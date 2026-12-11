@@ -500,16 +500,6 @@ const SLOT_WRITER: u32 = 1;
 /// sharing a slot would evict the role program every launch.
 const SLOT_SETUP: u32 = 2;
 const ROLE_SLOT: [u32; 3] = [3, 4, 5];
-/// The fan-out list, which `launch_steps` stages: one packed endpoint per word
-/// (`endpoint_of`), `GROUPS_STRIDE` bytes apart.
-///
-/// One list holds every worker of the part's largest grid: the unified
-/// single-level fan-out from the root, 119 workers on Blackhole's 12x10, is
-/// 476 bytes, so the stride is 512. The old two-level tree never needed more
-/// than a column (40 bytes); the 8 KiB list region still has room this does not
-/// use.
-const GROUPS_STRIDE: u32 = 0x200;
-
 // The dispatcher's descriptor, in RISCV B's dump block -- which that core's
 // executor never writes, because it has no `Dst` to dump. `firmware/src/
 // dispatch.rs` holds the same field numbers and the regions of the block; the

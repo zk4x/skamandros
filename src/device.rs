@@ -1523,9 +1523,8 @@ pub struct Device {
     /// the unified, grid-independent form: the tile reports to the grid's root
     /// and fans no one out. Such a tile is staged once, when its executors are
     /// first booted, and a launch of any grid over it then costs no host store
-    /// of its own. A path that stages a different descriptor shape (a
-    /// non-dispatchable launch, or a ring replacement that clears the
-    /// descriptors) clears this.
+    /// of its own. A ring replacement, which stages a different descriptor
+    /// shape, clears this.
     configured: HashSet<NocCoord>,
     /// Composed launch records: for a (module, parameters, grid, dispatcher)
     /// tuple, the exact bytes the window write sends for the slot's two
