@@ -1414,6 +1414,12 @@ impl Drop for ChipClaim {
     }
 }
 
+/// How many composed launch records the host keeps. A model launches a fixed
+/// set of kernels with fixed tensor handles, so its steady state fits; a
+/// caller that launches more distinct (module, parameters, grid, dispatcher)
+/// tuples than this recomposes the oldest instead of growing without bound.
+const SLOT_IMAGES_MAX: usize = 256;
+
 /// One Tenstorrent chip, reached through a TLB window.
 ///
 /// The transport is one field: [`Link::Sim`] is the `dlopen`ed simulator, and
@@ -1533,13 +1539,14 @@ pub struct Device {
     /// them instead of rebuilding the list and calling `worker_rectangles`
     /// every launch.
     grid_plan: Option<([u32; 2], Vec<u32>, Vec<u32>)>,
-    /// The last composed launch record: the module, parameters, grid and
-    /// dispatcher tile it was built for, and the bytes the window write sends,
-    /// with a zero generation. A record is the same bytes every launch -- the
-    /// dispatcher patches each worker's own coordinate, and the generation is
-    /// patched in per launch -- so only the first launch of a (module, params,
-    /// grid, tile) composes it.
-    slot_image: Option<(u64, Vec<u64>, [u32; 2], (u8, u8), Vec<u8>)>,
+    /// Composed launch records: for a (module, parameters, grid, dispatcher)
+    /// tuple, the exact bytes the window write sends for the slot's two
+    /// argument arrays. A record is the same bytes every launch -- the
+    /// dispatcher patches each worker's own coordinate, and the tag and
+    /// generation are written beside the arrays -- so only the first launch of
+    /// a tuple composes it. A model alternates kernels, so one entry would
+    /// miss every launch; the cache holds every kernel's steady-state image.
+    slot_images: Vec<(u64, Vec<u64>, [u32; 2], (u8, u8), Vec<u8>)>,
     /// Has the host written DRAM since the last barrier? A launch only needs
     /// the DRAM barrier if it has: the barrier exists to make posted host
     /// writes visible to the device, and a launch after no host write has
@@ -1694,7 +1701,7 @@ impl Device {
             backend_released: Vec::new(),
             configured: HashSet::new(),
             grid_plan: None,
-            slot_image: None,
+            slot_images: Vec::new(),
             dram_dirty: false,
             installed: None,
             module_plan: None,
@@ -3350,18 +3357,17 @@ impl Device {
         grid: [u32; 2],
         tile: NocCoord,
     ) -> Option<Vec<u8>> {
-        self.slot_image
-            .as_ref()
-            .filter(|(m, p, g, t, _)| {
+        self.slot_images
+            .iter()
+            .find(|(m, p, g, t, _)| {
                 *m == module && p.as_slice() == params && *g == grid && *t == (tile.x(), tile.y())
             })
             .map(|(_, _, _, _, bytes)| bytes.clone())
     }
 
     /// Remember a composed launch record, as the exact bytes of the window
-    /// write. The generation is not part of it: a launch patches that word in,
-    /// so the image is reusable until the module, its parameters, its grid or
-    /// its dispatcher changes.
+    /// write of the slot's two argument arrays. The oldest entry is dropped
+    /// when the cache is full; a dropped image is recomposed, never wrong.
     pub(crate) fn note_slot_image(
         &mut self,
         module: u64,
@@ -3370,7 +3376,18 @@ impl Device {
         tile: NocCoord,
         bytes: Vec<u8>,
     ) {
-        self.slot_image = Some((module, params.to_vec(), grid, (tile.x(), tile.y()), bytes));
+        let key = (tile.x(), tile.y());
+        if let Some((_, _, _, _, image)) = self.slot_images.iter_mut().find(|(m, p, g, t, _)| {
+            *m == module && p.as_slice() == params && *g == grid && *t == key
+        }) {
+            *image = bytes;
+            return;
+        }
+        if self.slot_images.len() == SLOT_IMAGES_MAX {
+            self.slot_images.remove(0);
+        }
+        self.slot_images
+            .push((module, params.to_vec(), grid, key, bytes));
     }
 
     /// Remember the grid-dependent plan for `grid`.
