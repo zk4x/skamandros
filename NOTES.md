@@ -8967,3 +8967,17 @@ The L1 barrier (`device`) and the DRAM-channel barrier (`runtime`) had their own
 the default window; the call site names the window now.
 
 Datum: lib 0 warnings; sim `--tests` 238/20/4/1 green.
+
+**Card, the mover cut** (`tests/host_read_rate`, `#[ignore]`d, one process, one
+`ttInit`): `the_card_downloads_between_generations` green — three launches on
+the on-card dispatcher with a 192-page download after each:
+`0.388 / 0.043 / 0.017 ms` per launch, downloads `237.50 / 235.53 / 237.21 us`
+(3.16 GiB/s). The reduced `dm_b`/`dm_nc` run the download lists on silicon.
+
+Also: `runtime::descriptor_at` and `device::dump_word` were the same function
+(`Mailbox::b().dump_offset(k / 16, k % 16)`); the runtime uses `dump_word`.
+
+Datum for the session: driver (non-test) 12 562 → 12 376 lines, firmware
+5 408 → 4 615 (`mover.rs` 1326 → 409, `dispatch.rs` 1334 → 1239, and the
+shared 218-line wire file), total 17 970 → 16 991. `cargo build --lib`,
+`--all-targets` and `--tests --no-run`: 0 warnings.

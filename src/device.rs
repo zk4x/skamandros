@@ -1115,7 +1115,7 @@ pub(crate) struct ImageCopy {
 use crate::wire::{IMAGE_PLAN_AT, IMAGE_PLAN_MAGIC, IMAGE_READY_AT, IMAGE_READY_MAGIC};
 
 /// Word `k` of B's dump block.
-fn dump_word(k: u32) -> u64 {
+pub(crate) fn dump_word(k: u32) -> u64 {
     mailbox::launch::Mailbox::b().dump_offset(k / 16, k % 16)
 }
 

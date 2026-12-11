@@ -471,11 +471,6 @@ pub(crate) fn iface_pristine(module: &Module) -> u32 {
     module.iface + IFACE_TABLE_BYTES
 }
 
-/// Word `k` of RISCV B's descriptor, in its mailbox's dump block.
-fn descriptor_at(k: u32) -> u64 {
-    mailbox::launch::Mailbox::b().dump_offset(k / 16, k % 16)
-}
-
 /// A tile's NoC endpoint, packed into one word: the coordinate a NoC request
 /// names, not the logical grid coordinate a module sees.
 fn endpoint_of(tile: NocCoord) -> u32 {
@@ -1648,7 +1643,7 @@ fn run_begin(
         let boot_mb = mailbox::launch::Mailbox::b();
         let mark = timing.started();
         device.write32(boot_mb.generation(), 0)?;
-        device.write32(descriptor_at(DESC_RING_BASE), 0)?;
+        device.write32(crate::device::dump_word(DESC_RING_BASE), 0)?;
         timing.add("tile boot clears", mark);
         // Both stores are posted, and B is released by `start_executors` below:
         // the barrier is what makes the clear the word B reads, not a store still
@@ -1748,9 +1743,9 @@ fn run_begin(
             desc[DESC_RING_BASE as usize], 0,
             "the descriptor block must not turn the ring on; the publish store does"
         );
-        device.stage_words(descriptor_at(0), &desc)?;
+        device.stage_words(crate::device::dump_word(0), &desc)?;
         for word in [DESC_RESIDENT_HI, DESC_RESIDENT_LO] {
-            device.write32_uncached(descriptor_at(word), 0)?;
+            device.write32_uncached(crate::device::dump_word(word), 0)?;
         }
         timing.add("tile descriptor", mark);
         // The ring is enabled by its own store, after the block and the ring's
@@ -1777,9 +1772,9 @@ fn run_begin(
         // generation words staged above, so B cannot see `RING_BASE` while any
         // of them is in flight.
         device.l1_fence()?;
-        device.write32(descriptor_at(DESC_RING_BASE), ring.base)?;
+        device.write32(crate::device::dump_word(DESC_RING_BASE), ring.base)?;
         // The staged-word cache still says word 11 is the block's zero.
-        device.forget_staged(descriptor_at(DESC_RING_BASE), 4);
+        device.forget_staged(crate::device::dump_word(DESC_RING_BASE), 4);
         timing.add("tile descriptor publish", mark);
         // The semaphore setup is loaded from the module's DRAM record with the
         // other programs; the descriptor names its slot, and B runs it on T0
@@ -2047,13 +2042,13 @@ fn dispatch_launch(
         eprintln!(
             "libskamandros: launch of module {:#x}: ring slot {slot} of {depth} still holds generation {previous}; waiting for the dispatcher (read pointer {})",
             module.hash,
-            device.read32(descriptor_at(DESC_RING_RPTR))?,
+            device.read32(crate::device::dump_word(DESC_RING_RPTR))?,
         );
         if let Err(status) = device.await_done(mb, done_at, previous, None) {
             eprintln!(
                 "libskamandros: {status}: module {:#x} cannot reuse ring slot {slot} of {depth}: generation {previous} was never acknowledged (read pointer {}) after {:?}",
                 module.hash,
-                device.read32(descriptor_at(DESC_RING_RPTR))?,
+                device.read32(crate::device::dump_word(DESC_RING_RPTR))?,
                 started.elapsed(),
             );
             return Err(status);
