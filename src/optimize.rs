@@ -110,9 +110,10 @@ enum EdgeKind {
 /// A position's count is the product of the trip counts of the loops `role` has
 /// opened before it. Asking for many positions by walking to each would be
 /// quadratic on a large body; this records every position's product in one walk
-/// per role, so each lookup is an index. A runtime bound counts as one trip,
-/// which is the convention the deadlock model uses (`deadlock::stalled`),
-/// because the register's value is not known here.
+/// per role, so each lookup is an index. A runtime bound counts as one trip
+/// because the register's value is not known here; a runtime loop's *nesting*
+/// is tracked separately (`runtime_depth` in [`reg_sync`]), so two positions are
+/// only compared when they sit inside the same runtime-bound loops.
 fn exec_profile(ops: &[(Core, MirOp)]) -> BTreeMap<Core, Vec<u128>> {
     let mut profile: BTreeMap<Core, Vec<u128>> = BTreeMap::new();
     for role in [
@@ -427,11 +428,42 @@ pub fn reg_sync(m: &mut MachineKernel) -> Result<(), ttStatus> {
             _ => {}
         }
     }
-    // A data semaphore whose two ends are in different bodies happens once for the
-    // whole loop, not once per iteration: the post goes after the innermost body
-    // that holds the writer but not the reader, the take before the innermost
-    // body that holds the reader but not the writer. Positions are `insert`
-    // indices into `MachineKernel::ops`.
+    // One execution-count table for every edge this pass reasons about. Its
+    // positions are global op indices; `exec[role][at]` is how many times
+    // `role` runs the op at `at`, so a post and its take run the same number
+    // of times exactly when those two products agree.
+    let exec = exec_profile(&ops);
+    // A level is runtime-bound when any role's marker for it is a `LoopReg`: the
+    // ordinal pairing below makes the level one region, so the bound is shared.
+    let runtime_level: Vec<bool> = markers
+        .iter()
+        .map(|markers| {
+            markers
+                .iter()
+                .any(|marker| marker.is_some_and(|at| matches!(ops[at].1, MirOp::LoopReg { .. })))
+        })
+        .collect();
+    // A semaphore whose two ends are in different bodies happens once for the
+    // whole loop, not once per iteration: the take sits before the outermost
+    // body that holds the reader but not the writer, and the post goes after
+    // the innermost body that holds the writer but not the reader. Positions
+    // are `insert` indices into `MachineKernel::ops`.
+    //
+    // tt-metal's hand-off is one guard and one token per section
+    // (`wait_for_dest_available` then `unpack_to_dest_tile_done`,
+    // `cunpack_common.h:967-977`; `math_unpack_to_dest_tile_ready`,
+    // `cmath_common.h:256-260`), so the post and the take must run the same
+    // number of times. The placement above counts a runtime-bound loop as one
+    // trip (`exec_profile`), so it cannot see that a post *inside* a runtime
+    // loop and a take *outside* it diverge after the first trip. The row's
+    // Pack->Unpack `Dst` guard came out posting once per k block and taking
+    // once per out block: the four-bit semaphore saturated and the launch
+    // wedged past fifteen middle trips (`NOTES.md`, the benchmark-row entry).
+    //
+    // When the two ends sit at different runtime-loop depths the post is
+    // hoisted out of the runtime loops (innermost first) until it matches the
+    // take, and is not emitted if no body yields a matching count: an
+    // unbalanced counting semaphore lets one trip spend another trip's token.
     let hoist_end = |writer: usize, reader: usize| -> usize {
         let mut bodies: Vec<(usize, usize)> = levels
             .iter()
@@ -453,18 +485,14 @@ pub fn reg_sync(m: &mut MachineKernel) -> Result<(), ttStatus> {
             .filter(|(start, end)| *start < reader && reader < *end)
             .copied()
             .collect();
-        // Outermost first: the take must run as often as the post. The post
-        // (`hoist_end`) is hoisted out of every body that holds the writer but
-        // not the reader, so a writer outside all of the reader's loops posts
-        // once. The outermost body that holds the reader but not the writer is
-        // the first position the take can sit that runs once per post in that
-        // case; the innermost body runs once per enclosing trip instead, which
-        // left the nested M-row gather's mask take running once per token
-        // against one post for the whole program (Math waited on sem0 with the
-        // unpacker already finished). When the writer is inside an enclosing
-        // body, every body above it holds the writer too and is filtered out,
-        // so the outermost remaining body is still the one nested directly in
-        // the writer's body -- the once-per-semaphore placement it always had.
+        // Outermost first: the take must run as often as the post. The
+        // innermost body runs once per enclosing trip instead, which left the
+        // nested M-row gather's mask take running once per token against one
+        // post for the whole program (Math waited on sem0 with the unpacker
+        // already finished). When the writer is inside an enclosing body,
+        // every body above it holds the writer too and is filtered out, so the
+        // outermost remaining body is still the one nested directly in the
+        // writer's body -- the once-per-semaphore placement it always had.
         bodies.sort_by(|a, b| a.0.cmp(&b.0));
         match bodies
             .into_iter()
@@ -474,6 +502,43 @@ pub fn reg_sync(m: &mut MachineKernel) -> Result<(), ttStatus> {
             None => reader,
         }
     };
+    // How many runtime-bound loops enclose a position. A body spans
+    // `(start, end]`: `start` is the `Loop` op, so a position at `start` is
+    // before the body and `start + 1` is inside it.
+    let runtime_depth = |at: usize| -> usize {
+        levels
+            .iter()
+            .enumerate()
+            .filter(|(ordinal, (start, end))| runtime_level[*ordinal] && *start < at && at <= *end)
+            .count()
+    };
+    // The post that runs as often as `take`: the placement above, or the
+    // nearest body end (innermost out) whose runtime-loop depth and count
+    // product match. `None` means the ends cannot be balanced.
+    let place_post =
+        |writer: usize, reader: usize, take: usize, producer: Core, consumer: Core| -> Option<usize> {
+            let innermost = hoist_end(writer, reader);
+            if runtime_depth(innermost) == runtime_depth(take)
+                && exec[&producer][innermost] == exec[&consumer][take]
+            {
+                return Some(innermost);
+            }
+            let want_depth = runtime_depth(take);
+            let want_count = exec[&consumer][take];
+            let mut bodies: Vec<(usize, usize)> = levels
+                .iter()
+                .filter(|(start, end)| *start < writer && writer < *end)
+                .copied()
+                .collect();
+            bodies.sort_by(|a, b| b.0.cmp(&a.0));
+            bodies
+                .into_iter()
+                .map(|(_, end)| end + 1)
+                .chain(std::iter::once(writer + 1))
+                .find(|at| {
+                    runtime_depth(*at) == want_depth && exec[&producer][*at] == want_count
+                })
+        };
     // The innermost body containing `at`.
     let scope = |at: usize| -> Option<(usize, usize)> {
         levels
@@ -493,8 +558,6 @@ pub fn reg_sync(m: &mut MachineKernel) -> Result<(), ttStatus> {
     let mut data: Vec<(Edge, usize, usize, usize)> = Vec::new();
     // `(edge, post position, take position)`: a post after the slot's last
     // reader and the take before the same slot's next writer.
-    // One execution-count table for every edge this pass reasons about.
-    let exec = exec_profile(&ops);
     let mut semaphores: Vec<(Edge, usize, usize)> = Vec::new();
     for events in &touches {
         // One epoch per write: the data an epoch publishes is what the reads
@@ -523,18 +586,20 @@ pub fn reg_sync(m: &mut MachineKernel) -> Result<(), ttStatus> {
                     // stream and needs no semaphore.
                     continue;
                 }
-                let post = hoist_end(*write_at, first);
-                data.push((
-                    Edge {
-                        producer: *writer,
-                        consumer: reader,
-                        kind: EdgeKind::Semaphore,
-                        stream: stream_of(post),
-                    },
-                    post,
-                    hoist_begin(*write_at, first),
-                    *write_at,
-                ));
+                let take = hoist_begin(*write_at, first);
+                if let Some(post) = place_post(*write_at, first, take, *writer, reader) {
+                    data.push((
+                        Edge {
+                            producer: *writer,
+                            consumer: reader,
+                            kind: EdgeKind::Semaphore,
+                            stream: stream_of(post),
+                        },
+                        post,
+                        take,
+                        *write_at,
+                    ));
+                }
             }
             // The reuse edge: a slot written again in the next epoch must not be
             // overwritten while this epoch's readers still need it. A next write
@@ -569,17 +634,17 @@ pub fn reg_sync(m: &mut MachineKernel) -> Result<(), ttStatus> {
                     if scope(last) == scope(*next_write) {
                         semaphores.push((edge, last + 1, *next_write));
                     } else {
-                        // A cross-body epoch: the reader is inside a loop and
-                        // the next writer follows it. Emit the edge only when
-                        // the post and the take run the same number of times.
-                        // An unequal pair leaves a counting semaphore
+                        // A cross-body epoch: the reader is inside a loop
+                        // and the next writer follows it. Emit the edge only
+                        // when the post and the take run the same number of
+                        // times; an unequal pair leaves a counting semaphore
                         // unbalanced, and one take can spend another trip's
                         // token. The ring's epilogue writer is at the top
-                        // level, so both run once; a writer inside an outer
-                        // loop keeps the previous placement.
-                        let post = hoist_end(last, *next_write);
+                        // level, so both run once.
                         let take = hoist_begin(last, *next_write);
-                        if exec[&reader][post] == exec[&*next_writer][take] {
+                        if let Some(post) =
+                            place_post(last, *next_write, take, reader, *next_writer)
+                        {
                             semaphores.push((edge, post, take));
                         }
                     }
@@ -877,7 +942,7 @@ pub fn reg_sync(m: &mut MachineKernel) -> Result<(), ttStatus> {
     // before it reads the dividend. So a take needs as many tokens as there are
     // posts up to the one it needs, and the takes are batched at the read that
     // needs them. Within one body the ranks are local; a semaphore whose ends are in
-    // different bodies is a single shot (`hoist_end`/`hoist_begin` have already
+    // different bodies is a single shot (`place_post`/`hoist_begin` have already
     // moved it out), so one token is its whole count.
     //
     // The rank of each data post on its edge within its body: the n-th post of
