@@ -258,8 +258,12 @@ pub fn run_exec(mb: Mailbox, icache_mask: u32) -> ! {
                 break;
             }
             // The ring: the next slot the host filled, if any. One generation
-            // runs at a time; the ring only queues the ones behind it.
-            if dispatch && crate::dispatch::ring_active(mb) {
+            // runs at a time; the ring only queues the ones behind it. Only the
+            // dispatcher consumes it: the host fills the dispatcher's L1 copy,
+            // and a worker's copy of a slot holds whatever the previous module
+            // left there, which it would read as a filled slot. A worker is
+            // woken by the fan-out's generation, never by the ring.
+            if dispatch && !crate::dispatch::is_worker(mb) && crate::dispatch::ring_active(mb) {
                 if let Some((next_slot, next_generation)) =
                     crate::dispatch::ring_next(mb, generation)
                 {

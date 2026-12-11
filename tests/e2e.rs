@@ -15539,21 +15539,17 @@ fn the_program_cache_cuts_host_bytes_to_arguments_and_generation() {
     let cached_us = cached_started.elapsed().as_secs_f64() * 1.0e6;
     let after_cached = read(&host_l1, &mut err, &free);
 
-    // One argument block: the 17 head words (eight grid/interface words, the
-    // channel count and eight channel endpoints) plus two words per tensor
-    // parameter (`Module::args_words`: one 32-bit base and the page size), two
-    // blocks (reader and writer), the slot's two-word tag, the generation word,
-    // the host's write pointer, the root's worker-list address/count pair, and
-    // the fan-out rectangles' count and address (the list changes with the
-    // grid, so a reused ring restages it beside the worker list). The record
-    // (arrays, tag and generation) is one 32-byte-rounded write; the write
-    // pointer is written after its fence.
+    // One message, one store: the 32-byte header (the module tag and the grid),
+    // two argument blocks of `Module::args_words` (the 17 head words plus two
+    // words per tensor parameter), and the generation as the record's last word.
+    // The generation's arrival is the publication, so there is no write pointer,
+    // no worker list and no fan-out rectangle list.
     let args_words = 17 + 2 * 2;
     // The writer array starts at the 16-byte-aligned width of the reader
     // array, so a word count that is not a multiple of four grows it.
     let array = (args_words as u64 * 4).div_ceil(16) * 16;
-    let record: u64 = (2 * array + 12).div_ceil(32) * 32;
-    let bound = record + 4 + 8 + 8;
+    let record: u64 = (32 + 2 * array + 4).div_ceil(32) * 32;
+    let bound = record;
     let full = after_full - before_full;
     let cached = after_cached - after_full;
     let tiles = source
@@ -15569,20 +15565,20 @@ fn the_program_cache_cuts_host_bytes_to_arguments_and_generation() {
         cached_us / tiles as f64,
     );
     eprintln!(
-        "program cache bytes: full launch {full} (DRAM {}), cached launch {cached} (record {} including tag 8 and generation 4, write pointer 4, root list/count 8 and fan-out rects 8); bound {bound}",
+        "program cache bytes: full launch {full} (DRAM {}), cached launch {cached} (one {}B record: header, arrays and generation); bound {bound}",
         after_dram - before_dram,
         record,
     );
     assert!(
         cached <= bound as u64,
-        "a cached launch wrote {cached} bytes, more than the {bound} a 32-byte-rounded record, a write pointer, the root list/count and the fan-out rectangles need"
+        "a cached launch wrote {cached} bytes, more than the {bound} one launch record needs"
     );
     // The programs are in the module's DRAM record, written by `ttCompile`, so
-    // neither launch writes a program word to L1: the full installation differs
-    // from the cached launch only by the reused ring's root list (8 bytes).
+    // neither launch writes a program word to L1: the launch message is the same
+    // one record whether the ring is installed or reused.
     assert!(
-        full >= cached && full - cached <= 8,
-        "the full installation wrote {full} bytes and a cached launch {cached}: a module's programs come from its DRAM record, so only the root list (8 bytes) may differ"
+        full == cached,
+        "the full installation wrote {full} bytes and a cached launch {cached}: the launch message is the same record either way"
     );
 
     let mut back = vec![0u8; bytes];

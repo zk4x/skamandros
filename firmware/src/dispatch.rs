@@ -304,12 +304,10 @@ pub const SCRATCH_AT: u32 = 24;
 /// wider one, `device::RING_MAX_ARGS_WORDS`): 224 words carries 12 tensor
 /// parameters, and the model's widest launch, `delta`, is 7 (134 words).
 pub const SCRATCH_CAPACITY: u32 = 224;
-/// The host's write pointer: the slots it has filled. The host advances it
-/// after the launch record, so a generation whose store is still in flight is
-/// waited for and never skipped.
-pub const RING_WPTR: u32 = 253;
 /// B's read pointer: the slots consumed. B owns this word; the host does not
-/// read it.
+/// read it. A slot is filled when its generation word (the record's last word)
+/// is newer than the generation B last ran, so the pointer alone cannot select
+/// a slot whose record is still in flight.
 pub const RING_RPTR: u32 = 254;
 /// Where B leaves the proof that the executor images reached every tile: the
 /// host's `start_executors` polls it before it releases a worker's cores.
@@ -583,10 +581,18 @@ fn record_at(mb: Mailbox, slot: u32) -> u32 {
     slot_header_at(mb, slot)
 }
 
-/// The generation word of `slot`: the record's last word, which the host writes
-/// after the arrays and the tag.
+/// Bytes of one slot's launch record: the header, the two argument arrays,
+/// then the generation word as the last word (`runtime::ring_record_bytes`; the
+/// two files must change together). The width is the ring's, so the generation
+/// is at a fixed offset the card can find before it trusts any slot word.
+fn slot_record_bytes(mb: Mailbox) -> u32 {
+    (SLOT_HEADER_BYTES + 2 * get(mb, RING_WRITER_OFFSET) + 4).next_multiple_of(32)
+}
+
+/// The generation word of `slot`: the record's last word. The host writes it
+/// in the same store as the arrays, so its arrival publishes them.
 fn slot_generation_at(mb: Mailbox, slot: u32) -> u32 {
-    record_at(mb, slot).wrapping_add(8)
+    slot_header_at(mb, slot) + slot_record_bytes(mb) - 4
 }
 
 /// The done word of `slot`, the last word.
@@ -638,20 +644,14 @@ pub fn ring_next(mb: Mailbox, generation: u32) -> Option<(u32, u32)> {
     if depth == 0 {
         return None;
     }
-    let wptr = get(mb, RING_WPTR);
+    // The slot's generation word is the record's last word, written in the same
+    // store as the kernel address, the grid and the arguments. Seeing a new
+    // generation is therefore seeing a filled slot; there is no write pointer
+    // to poll and none crosses PCIe.
     let rptr = get(mb, RING_RPTR);
-    if wptr.wrapping_sub(rptr) == 0 {
-        return None;
-    }
-    // The host refuses to lap a slot it has not waited for, so B can never be
-    // more than a ring behind; a larger difference is a corrupted pointer.
-    if wptr.wrapping_sub(rptr) > depth {
-        fail_in(mb, code::FANOUT_ARGS);
-    }
     let slot = rptr % depth;
     let candidate = slot_generation(mb, slot);
     if candidate == 0 || candidate <= generation {
-        // The slot is next but its generation is not visible yet: wait.
         return None;
     }
     put(mb, RING_RPTR, rptr.wrapping_add(1));

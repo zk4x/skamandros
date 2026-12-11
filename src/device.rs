@@ -3562,32 +3562,24 @@ impl Device {
         self.l1_write_uncached(at, &bytes)
     }
 
-    /// Write one slot record (its tag and generation, then its two argument
-    /// arrays) and the ring's write pointer as one strict-ordered sequence.
+    /// Write one launch record: the tag and grid, the two argument arrays, then
+    /// the generation as the record's last word.
     ///
     /// The record is 32-byte aligned and padded to a 32-byte multiple, so the
-    /// host writes whole 32-byte stores. The tag comes first, at the slot's
-    /// own header, not after this module's arrays: the same ring therefore
-    /// carries modules of different argument widths, and the consumer reads
-    /// the tag before it knows the width. The write pointer follows in the
-    /// same window and ordering, so the card applies the record before the
-    /// pointer publishes it.
-    pub fn write_record_and_pointer(
-        &mut self,
-        at: u64,
-        bytes: &[u8],
-        pointer_at: u64,
-        pointer: u32,
-    ) -> Result<(), ttStatus> {
+    /// host writes whole 32-byte stores. The tag comes first, at the slot's own
+    /// header, not after this module's arrays: a ring carries one module width,
+    /// and the consumer reads the tag before it knows the width. The generation
+    /// is the last word of the same store, so its arrival publishes every word
+    /// before it; no write pointer follows it and nothing else crosses PCIe to
+    /// say the slot is full.
+    pub fn write_record(&mut self, at: u64, bytes: &[u8]) -> Result<(), ttStatus> {
         if bytes.is_empty() {
             return Ok(());
         }
         self.refuse_if_wedged()?;
         let tile = self.tile;
         self.staged.remove(&(tile.x(), tile.y(), at));
-        self.staged.remove(&(tile.x(), tile.y(), pointer_at));
-        self.l1_write_ordered(at, bytes, STRICT_AXI)?;
-        self.l1_write_ordered(pointer_at, &pointer.to_le_bytes(), STRICT_AXI)
+        self.l1_write_ordered(at, bytes, STRICT_AXI)
     }
 
     /// Write `bytes` through the host window with `ordering`: strict for a
@@ -5880,14 +5872,13 @@ pub const fn slot_writer_offset(args_words: u32) -> u32 {
     array_bytes(args_words)
 }
 
-/// Bytes one slot occupies: the reader array, the writer array and the
-/// record's tag and generation (twelve bytes at `2 * array_bytes`), rounded to
-/// the 32 bytes the host writes, then a whole 32-byte block for the done word
-/// at `stride - 4`. The done word must not fall inside the record's rounding:
-/// at the widest argument array the record's last 32-byte store would otherwise
-/// overwrite it with padding.
+/// Bytes one slot occupies: the header and the two argument arrays, the
+/// record's generation word as its last word, rounded to the 32 bytes the host
+/// writes, then a whole 32-byte block for the done word at `stride - 4`. The
+/// done word must not fall inside the record: the launch's one store would
+/// otherwise overwrite the completion with padding.
 pub const fn slot_bytes(args_words: u32) -> u32 {
-    (2 * array_bytes(args_words) + 12).next_multiple_of(32) + 32
+    (2 * array_bytes(args_words) + 4).next_multiple_of(32) + 32
 }
 
 /// Bytes reserved above the argument arrays for the fan-out lists; they grow up
