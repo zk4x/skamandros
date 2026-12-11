@@ -1007,26 +1007,43 @@ pub fn run_setup(mb: Mailbox, generation: u32) {
 /// word that lets a worker read its arguments. `slot` is the ring slot the
 /// blocks belong to, which each worker's B needs to point its own roles at the
 /// same arrays; [`RING_NONE`] when the module has no ring.
-/// One fan-out pass: write `len` bytes from `src` in this tile's L1 to `src`
-/// on every tile of the launch's grid. The grid is logical; the physical
-/// endpoint comes from this module's coordinate map (`load_module`), so the
-/// host sends a grid, never a worker list. The root (logical `(0,0)`) is this
-/// tile and is skipped. The pass returns only after every write has been
-/// acknowledged, so the pass that follows cannot outrun the bytes it reads.
+/// Columns in the coordinate map (`crate::mir::COORD_COLUMNS`).
+const MAP_COLUMNS: u32 = 16;
+/// The largest grid on Blackhole is 12x10; one slot of headroom.
+const MAX_TILES: usize = 121;
+
+/// The grid's destination runs for one launch.
 ///
-/// The destinations are regrouped into maximal runs of contiguous physical x
-/// in one physical row, and each run is one multicast (a one-tile run is a
-/// unicast) -- the same split the host's `worker_rectangles` makes, and the
-/// form tt-metal's dispatch uses for a kernel group's core ranges
+/// One run is a maximal span of contiguous physical x in one physical row,
+/// encoded as tt-metal's `NOC_MULTICAST_COORD` word (far corner low, near
+/// corner high). A one-tile run is a unicast; a longer one is one multicast --
+/// the same split the host's `worker_rectangles` made, and the form tt-metal's
+/// dispatch uses for a kernel group's core ranges
 /// (`ProgramBinaryCommandGenerator`, `tt_metal/impl/program/dispatch.cpp:1735`).
-/// The map is a permutation, so a logical row is not necessarily a physical
-/// row; sorting the endpoints and merging adjacent ones is what makes the
-/// split independent of how the chip was mapped.
-fn fan_pass(mb: Mailbox, src: u32, len: u32, grid_x: u32, grid_y: u32, fail: u32) {
-    /// Columns in the coordinate map (`crate::mir::COORD_COLUMNS`).
-    const MAP_COLUMNS: u32 = 16;
-    /// The largest grid on Blackhole is 12x10; one slot of headroom.
-    const MAX_TILES: usize = 121;
+/// Derived once per launch and reused by every fan-out pass: the sort is the
+/// expensive part and the map does not move between passes.
+struct Runs {
+    rect: [u32; MAX_TILES],
+    count: usize,
+}
+
+impl Runs {
+    fn tiles(&self, index: usize) -> u32 {
+        let rect = self.rect[index];
+        ((rect & 0x3F) - ((rect >> 12) & 0x3F)) + 1
+    }
+}
+
+/// Derive the launch's runs from the module's coordinate map. The map is a
+/// permutation, so a logical row is not necessarily a physical row: the
+/// endpoints are sorted (by the packed `x | y << 6`) and adjacent ones merged,
+/// which makes the split independent of how the chip was mapped. The root
+/// (logical `(0,0)`, this tile) is skipped.
+fn grid_runs(mb: Mailbox, grid_x: u32, grid_y: u32) -> Runs {
+    let mut runs = Runs {
+        rect: [0; MAX_TILES],
+        count: 0,
+    };
     let map = get(mb, COORDS);
     if map == 0 || grid_x == 0 || grid_y == 0 {
         fail_in(mb, code::MAP_PASS);
@@ -1035,7 +1052,6 @@ fn fan_pass(mb: Mailbox, src: u32, len: u32, grid_x: u32, grid_y: u32, fail: u32
     if count > MAX_TILES as u32 {
         fail_in(mb, code::MAP_PASS);
     }
-    // The launch's physical endpoints, minus this tile (the root).
     let mut tiles = [0u32; MAX_TILES];
     let mut n = 0usize;
     for y in 0..grid_y {
@@ -1052,7 +1068,7 @@ fn fan_pass(mb: Mailbox, src: u32, len: u32, grid_x: u32, grid_y: u32, fail: u32
             n += 1;
         }
     }
-    // Insertion sort by the packed `x | y << 6`: rows in order, then x.
+    // Insertion sort by the packed coordinate: rows in order, then x.
     for i in 1..n {
         let value = tiles[i];
         let mut j = i;
@@ -1062,9 +1078,6 @@ fn fan_pass(mb: Mailbox, src: u32, len: u32, grid_x: u32, grid_y: u32, fail: u32
         }
         tiles[j] = value;
     }
-    let me = crate::noc::me(Niu::Noc0);
-    let me_hi = u32::from(me.0) | (u32::from(me.1) << 6);
-    let mut target = wr_acks();
     let mut i = 0usize;
     while i < n {
         let (x0, y0) = (tiles[i] & 0x3F, (tiles[i] >> 6) & 0x3F);
@@ -1076,16 +1089,35 @@ fn fan_pass(mb: Mailbox, src: u32, len: u32, grid_x: u32, grid_y: u32, fail: u32
             j += 1;
         }
         let x1 = tiles[j - 1] & 0x3F;
-        if j - i == 1 {
+        runs.rect[runs.count] = x1 | (y0 << 6) | (x0 << 12) | (y0 << 18);
+        runs.count += 1;
+        i = j;
+    }
+    runs
+}
+
+/// One fan-out pass: write `len` bytes from `src` in this tile's L1 to `src`
+/// on every tile of the launch's grid. The pass returns only after every write
+/// has been acknowledged, so the pass that follows cannot outrun the bytes it
+/// reads.
+fn fan_pass(mb: Mailbox, src: u32, len: u32, runs: &Runs, fail: u32) {
+    let me = crate::noc::me(Niu::Noc0);
+    let me_hi = u32::from(me.0) | (u32::from(me.1) << 6);
+    let mut target = wr_acks();
+    for index in 0..runs.count {
+        let rect = runs.rect[index];
+        let tiles = runs.tiles(index);
+        if tiles == 0 {
+            fail_in(mb, fail);
+        }
+        if tiles == 1 {
+            let x = ((rect >> 12) & 0x3F) as u8;
+            let y = ((rect >> 18) & 0x3F) as u8;
             if noc::issue(
                 Niu::Noc0,
                 &Command::Write {
                     from_local: src,
-                    to: Endpoint {
-                        x: x0 as u8,
-                        y: y0 as u8,
-                        addr: src,
-                    },
+                    to: Endpoint { x, y, addr: src },
                     len,
                 },
                 me,
@@ -1096,11 +1128,9 @@ fn fan_pass(mb: Mailbox, src: u32, len: u32, grid_x: u32, grid_y: u32, fail: u32
                 fail_in(mb, fail);
             }
         } else {
-            let rect = x1 | (y0 << 6) | (x0 << 12) | (y0 << 18);
             mcast(src, src, len, rect, me_hi);
         }
-        target = target.wrapping_add((j - i) as u32);
-        i = j;
+        target = target.wrapping_add(tiles);
     }
     loop {
         publish();
@@ -1164,6 +1194,11 @@ pub fn fan_out(mb: Mailbox, slot: u32) -> u32 {
     if grid_x == 0 || grid_y == 0 {
         fail_in(mb, code::MAP_PASS);
     }
+    let runs = grid_runs(mb, grid_x, grid_y);
+    if runs.count == 0 {
+        // A one-tile grid starts nobody, so every pass would be an empty drain.
+        return 0;
+    }
     let args_words = get(mb, ARGS_WORDS);
     if args_words > SCRATCH_CAPACITY {
         fail_in(mb, code::FANOUT_ARGS);
@@ -1182,7 +1217,7 @@ pub fn fan_out(mb: Mailbox, slot: u32) -> u32 {
             } else {
                 args_at.wrapping_add(writer_offset)
             };
-            fan_pass(mb, block, 4 * args_words, grid_x, grid_y, code::FANOUT_BLOCK);
+            fan_pass(mb, block, 4 * args_words, &runs, code::FANOUT_BLOCK);
         }
     }
     // The slot index and the module tag, before any generation: each worker's
@@ -1190,15 +1225,14 @@ pub fn fan_out(mb: Mailbox, slot: u32) -> u32 {
     // belongs to. Words 16..19 are contiguous and 16-byte aligned.
     put(mb, RING_SLOT, slot);
     publish();
-    fan_pass(mb, at(mb, RING_SLOT), 16, grid_x, grid_y, code::FANOUT_TAG);
+    fan_pass(mb, at(mb, RING_SLOT), 16, &runs, code::FANOUT_TAG);
     // The generation each worker is to see is the one this launch put in this
     // tile's own mailbox; an L1 copy's two addresses must be congruent mod 16.
     fan_pass(
         mb,
         Mailbox::b().generation() as u32,
         4,
-        grid_x,
-        grid_y,
+        &runs,
         code::FANOUT_GENERATION,
     );
     grid_x.wrapping_mul(grid_y).wrapping_sub(1)
