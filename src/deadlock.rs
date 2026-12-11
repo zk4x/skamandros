@@ -76,13 +76,15 @@ struct Role {
     pc: usize,
     /// `(index of the `loop` op, trips left)`.
     loops: Vec<(usize, u32)>,
+    /// Trips the model gives a runtime-bound loop, see [`symbolic_trips`].
+    reg_trips: u32,
     /// The `loop` and `endloop` pairs, so a zero-trip loop can be skipped.
     exits: BTreeMap<usize, usize>,
     done: bool,
 }
 
 impl Role {
-    fn new(m: &MachineKernel, core: Core) -> Self {
+    fn new(m: &MachineKernel, core: Core, reg_trips: u32) -> Self {
         let ops: Vec<MirOp> = expand_repeats(m.stream(core).collect());
         let mut exits = BTreeMap::new();
         let mut open: Vec<usize> = Vec::new();
@@ -108,6 +110,7 @@ impl Role {
             ops,
             pc: 0,
             loops: Vec::new(),
+            reg_trips,
             exits,
             done: false,
         }
@@ -270,12 +273,14 @@ impl Role {
                 self.pc += 1;
                 true
             }
-            // A runtime-bound loop runs one trip in the model: its count is a
-            // register the model has no literal for, and one trip is what makes
-            // its `EndLoop` pop *this* frame rather than an enclosing one.
+            // A runtime-bound loop's trips are a launch value, so the model
+            // runs it the number of times a launch can make it *observably*
+            // different ([`symbolic_trips`]) instead of assuming one trip or
+            // skipping it. `reg_trips` is at least two, so the `EndLoop` pops
+            // this frame rather than an enclosing one.
             MirOp::LoopReg { reg } => {
                 let _ = reg;
-                self.loops.push((self.pc, 1));
+                self.loops.push((self.pc, self.reg_trips));
                 self.pc += 1;
                 true
             }
@@ -564,7 +569,7 @@ fn report_waits(roles: &[Role]) {
 /// `Err` carries the op every role is blocked on, in `[Reader, Unpack, Math,
 /// Pack, Writer]` order; a role that finished reports `None`.
 pub(crate) fn stalled(m: &MachineKernel) -> Result<(), Vec<(Core, Option<MirOp>)>> {
-    let (done, blocked, _, roles) = drive(m);
+    let (done, blocked, _, roles) = drive(m, symbolic_trips(m));
     if done {
         return Ok(());
     }
@@ -579,7 +584,10 @@ pub(crate) fn stalled(m: &MachineKernel) -> Result<(), Vec<(Core, Option<MirOp>)
 /// `state` is the pace at that instant, and `roles` are the stalled role
 /// programs (the pc every role stopped at, which is what [`report_waits`] must
 /// read — a fresh [`Role::new`] sits at pc 0 and names the wrong ops).
-fn drive(m: &MachineKernel) -> (bool, Vec<(Core, Option<MirOp>)>, Pace, Vec<Role>) {
+fn drive(
+    m: &MachineKernel,
+    reg_trips: u32,
+) -> (bool, Vec<(Core, Option<MirOp>)>, Pace, Vec<Role>) {
     let cores = [
         Core::Reader,
         Core::Unpack,
@@ -587,7 +595,10 @@ fn drive(m: &MachineKernel) -> (bool, Vec<(Core, Option<MirOp>)>, Pace, Vec<Role
         Core::Pack,
         Core::Writer,
     ];
-    let mut roles: Vec<Role> = cores.iter().map(|&c| Role::new(m, c)).collect();
+    let mut roles: Vec<Role> = cores
+        .iter()
+        .map(|&c| Role::new(m, c, reg_trips))
+        .collect();
     let mut pace = Pace::new(m);
     let mut budget = 0u64;
     for role in &roles {
@@ -666,30 +677,27 @@ fn drive(m: &MachineKernel) -> (bool, Vec<(Core, Option<MirOp>)>, Pace, Vec<Role
     (false, blocked, pace, roles)
 }
 
+/// Trips the model gives one runtime-bound loop.
+///
+/// Its count is a launch value the model has no literal for, but the loop
+/// cannot run for ever without the pipeline either stalling or repeating: every
+/// resource a hand-off can wait on saturates. A circular buffer holds `pages`
+/// pages, so its in-flight count cannot exceed that before a reserve waits; a
+/// sync-unit semaphore tops out at `MAX_VALUE`. A loop whose waits are still
+/// met after one more trip than the largest of those bounds has saturated every
+/// counter it can move, and a further trip reads the same state. Running that
+/// far is what makes a *runtime* bound's hand-off checked at all: one trip is
+/// the case the benchmarks at small K hid, and skipping was the hole that let a
+/// launch with an unsatisfiable hand-off reach the card and hang it.
+fn symbolic_trips(m: &MachineKernel) -> u32 {
+    let pages = m.cbs.iter().map(|(_, info)| info.len).max().unwrap_or(1);
+    let max_sem = u32::from(tt_isa::arch::blackhole::sync::MAX_VALUE);
+    u32::try_from(pages).unwrap_or(u32::MAX).max(max_sem) + 1
+}
+
 /// Refuse a machine kernel whose launch cannot finish.
 pub(crate) fn check(m: &MachineKernel) -> Result<(), ttStatus> {
     check_niu_barriers(m)?;
-    // A runtime-bound loop's trips are a launch value, not a literal: the model
-    // runs one trip (`Role::step`), and a guessed trip count can refuse a kernel
-    // that works (`prefill_chunk_c40`, `qwen_q4_gemm4_prefill` were both refused
-    // that way). A shape the model cannot decide is left unchecked, not
-    // refused; the note is printed so the gap is never silent.
-    let dynamic = [
-        Core::Reader,
-        Core::Writer,
-        Core::Unpack,
-        Core::Math,
-        Core::Pack,
-    ]
-    .iter()
-    .any(|&core| m.stream(core).any(|op| matches!(op, MirOp::LoopReg { .. })));
-    if dynamic {
-        eprintln!(
-            "libskamandros: the deadlock check skipped a launch whose loop trips are runtime values; \
-             the pipeline is not verified"
-        );
-        return Ok(());
-    }
     match stalled(m) {
         Ok(()) => Ok(()),
         Err(blocked) => {
