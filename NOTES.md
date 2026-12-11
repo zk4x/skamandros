@@ -9364,3 +9364,29 @@ instruction's `addr_mod` advancing the walk; `template=1` runs the double loop.
 Next unit: write those words for the unpack thread and replace the per-face
 `SETADCZW`+`UNPACR` run with one `UNPACR` + `MOP`, then gate it on the sim
 (ttsim models the expander) before the one card run.
+
+### The row's static program: face-granular, not tile-granular
+
+`SKAM_IR=1 SKAM_KT=1` on the row (`/tmp/opencode/row_kt1.log`) counts the
+program's static stream: **unpack 4216 instructions — 592 `unpacr` and 592
+`setadczw`** — and 2630 math instructions (768 `mvmul`, 1024 `sfpstore`), with
+94 rolled loops. tt-metal's inner loop for the same row issues one `UNPACR`
+per operand per k tile (the tile's four faces walked by the instruction's
+`Ch0ZInc`, `llk_unpack_AB_matmul.h:389-427`) and four `MVMUL`s per tile from a
+replay buffer (`llk_math_matmul.h:390-520`).
+
+The gap is structural: this lowering hands a **face** across the Src bank per
+`UNPACR`+`MVMUL` pair (`flip_src` on every face), so every 16x16x16 product
+pays a bank handover, while tt-metal loads the whole 32x32 tile, walks its
+faces with the address counter, and hands the bank back once. That is the
+~0.44 us per k tile, not the config/drain work already removed.
+
+Datums: `UNPACR`'s address increments are plain fields (`Ch0ZInc`/`Ch0YInc`/
+`Ch1ZInc`/`Ch1YInc`, `UNPACR_Regular` in tt-isa), and ttsim applies them per
+unpack (`tensix.cpp:3150-3153`); the MOP expander replays `mop_cfg[3]`/`[7]`
+per iteration (`mops`, `mop_expander`) and the nine words are plain RISC stores
+to `Arch::MOP_CFG_BASE` (`TENSIX_MOP_CFG_BASE`, routed by `tile.cpp:2212`).
+So the next unit is a `lower_matmul` restructure to tile granularity: one
+`UNPACR` per operand with `Ch0ZInc=1` + `MOP(0, 3, 0)` after the faces' z base,
+the `mop_cfg[3]` word stored once per program, and the four `MVMUL`s per tile
+released with one bank handover.
