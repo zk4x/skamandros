@@ -6,7 +6,6 @@ rust-version = "1.85"
 license = "Apache-2.0"
 authors = ["zk4x"]
 repository = "https://github.com/zk4x/skamandros"
-homepage = "https://github.com/zk4x/skamandros"
 description = "Tenstorrent kernel IR, allocator and driver. Builds libskamandros.so."
 keywords = ["tenstorrent", "compiler", "gpu", "riscv", "tensix"]
 categories = ["hardware-support", "compilers"]

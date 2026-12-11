@@ -25,9 +25,13 @@
 //!   such a tile, which is why a DRAM read is a read from the channel's
 //!   endpoint at the page's offset.
 
+#[cfg(test)]
 use crate::riscv::{addi, bne, lui, lw, reg, sw};
+#[cfg(test)]
 use crate::status::ttStatus;
+#[cfg(test)]
 use tt_isa::arch::quasar::issue;
+#[cfg(test)]
 use tt_isa::arch::quasar::noc::Endpoint;
 
 /// Command-buffer register indices, `TT_ROCC_ACCEL_TT_ROCC_CPU0_CMD_BUF_R_*_
@@ -62,27 +66,23 @@ pub const REQ_VC: u32 = 1;
 pub const RESP_VC_READ: u32 = 12;
 pub const RESP_VC_WRITE: u32 = 13;
 
+/// The largest transfer one issue moves:
+/// `NOC_OVERLAY_MAX_BYTES_IN_PACKET` (`noc_cmd_buf_common.h:74`).
+pub const MAX_BYTES: u32 = tt_isa::arch::quasar::noc::MAX_REQUEST_BYTES;
+
 /// Where a mover's program reads and writes.
+#[cfg(test)]
 #[derive(Copy, Clone, Debug, Eq, PartialEq)]
 pub enum Target {
-    /// Local L1, at a byte address.
-    L1(u32),
     /// Another tile's address space, or a DRAM channel's.
     Remote(Endpoint),
 }
 
+#[cfg(test)]
 impl Target {
     fn address(self) -> u32 {
         match self {
-            Target::L1(at) => at,
             Target::Remote(endpoint) => endpoint.addr as u32,
-        }
-    }
-
-    fn coordinate(self, local: u32) -> u32 {
-        match self {
-            Target::L1(_) => local,
-            Target::Remote(endpoint) => endpoint.hi(),
         }
     }
 }
@@ -90,7 +90,9 @@ impl Target {
 /// A Quasar mover program under construction.
 ///
 /// The scratch registers are the caller-saved pair the program owns; a mover
-/// program is a leaf, so nothing else lives in them.
+/// program is a leaf, so nothing else lives in them. Exercised by the device
+/// tests; the launch path only names [`MAX_BYTES`].
+#[cfg(test)]
 #[derive(Debug, Clone)]
 pub struct Mover {
     /// The tile whose L1 the program reads and writes, `(x, y)`, and whose
@@ -100,8 +102,10 @@ pub struct Mover {
 }
 
 /// The register a staged value passes through.
+#[cfg(test)]
 const SCRATCH: u8 = reg::T0;
 
+#[cfg(test)]
 impl Mover {
     pub fn new(tile: (u8, u8)) -> Self {
         Mover {
@@ -141,16 +145,8 @@ impl Mover {
     /// This is `ncrisc_noc_fast_read`: the source address and its coordinate,
     /// the local destination, the length, then the issue.
     pub fn read(&mut self, from: Target, l1: u32, bytes: u32) -> Result<(), ttStatus> {
-        let (coordinate, address) = match from {
-            Target::Remote(endpoint) => (endpoint.hi(), endpoint.addr as u32),
-            Target::L1(at) => {
-                let status = ttStatus::TT_ERROR_MOVER_PROGRAM;
-                eprintln!(
-                    "libskamandros: {status}: read: local L1 target {at:#x}, not a remote endpoint"
-                );
-                return Err(status);
-            }
-        };
+        let Target::Remote(endpoint) = from;
+        let (coordinate, address) = (endpoint.hi(), endpoint.addr as u32);
         self.check_length(bytes)?;
         self.stage(READ_BUFFER, register::MISC, 0);
         self.stage(READ_BUFFER, register::REQ_VC, REQ_VC);
@@ -170,16 +166,8 @@ impl Mover {
     /// `MISC` is rebuilt per transaction, the source is local, and the
     /// destination carries its coordinate.
     pub fn write(&mut self, l1: u32, to: Target, bytes: u32) -> Result<(), ttStatus> {
-        let coordinate = match to {
-            Target::Remote(endpoint) => endpoint.hi(),
-            Target::L1(_) => {
-                let status = ttStatus::TT_ERROR_MOVER_PROGRAM;
-                eprintln!(
-                    "libskamandros: {status}: write to {to:?}, which is local L1, not a remote endpoint"
-                );
-                return Err(status);
-            }
-        };
+        let Target::Remote(endpoint) = to;
+        let coordinate = endpoint.hi();
         self.check_length(bytes)?;
         self.stage(WRITE_BUFFER, register::MISC, MISC_WRITE);
         self.stage(WRITE_BUFFER, register::REQ_VC, REQ_VC);
@@ -193,16 +181,12 @@ impl Mover {
         Ok(())
     }
 
-    /// The largest transfer one issue moves:
-    /// `NOC_OVERLAY_MAX_BYTES_IN_PACKET` (`noc_cmd_buf_common.h:74`).
-    pub const MAX_BYTES: u32 = tt_isa::arch::quasar::noc::MAX_REQUEST_BYTES;
-
     fn check_length(&self, bytes: u32) -> Result<(), ttStatus> {
-        if bytes == 0 || bytes > Self::MAX_BYTES || bytes % 4 != 0 {
+        if bytes == 0 || bytes > MAX_BYTES || bytes % 4 != 0 {
             let status = ttStatus::TT_ERROR_MOVER_PROGRAM;
             eprintln!(
                 "libskamandros: {status}: a {bytes}-byte transfer; the limit is {} bytes and the length must be a multiple of 4",
-                Self::MAX_BYTES
+                MAX_BYTES
             );
             return Err(status);
         }
@@ -228,13 +212,6 @@ impl Mover {
         self.words.push(bne(reg::T1, reg::ZERO, distance));
     }
 
-    /// Write one word of local L1.
-    pub fn store(&mut self, l1: u32, value: u32) {
-        self.load_immediate_into(reg::T1, value);
-        self.load_immediate_into(SCRATCH, l1);
-        self.words.push(sw(reg::T1, SCRATCH, 0));
-    }
-
     /// Publish the launch generation: copy the word at `generation_at` to
     /// `ack_at`, which is how a Quasar hart tells the host it has finished
     /// ([`crate::device::Device::quasar_await`]).
@@ -253,10 +230,6 @@ impl Mover {
     /// The program, as RV64 words.
     pub fn words(&self) -> &[u32] {
         &self.words
-    }
-
-    pub fn into_words(self) -> Vec<u32> {
-        self.words
     }
 
     /// This tile's packed coordinate, for the local half of a transaction.
@@ -309,7 +282,7 @@ mod tests {
         let read = mover.read(Target::Remote(endpoint), 0x1000, 0);
         eprintln!("libskamandros: TT_ERROR_MOVER_PROGRAM: a read of 0 bytes");
         assert_eq!(read, Err(ttStatus::TT_ERROR_MOVER_PROGRAM));
-        let read = mover.read(Target::Remote(endpoint), 0x1000, Mover::MAX_BYTES + 4);
+        let read = mover.read(Target::Remote(endpoint), 0x1000, MAX_BYTES + 4);
         eprintln!("libskamandros: TT_ERROR_MOVER_PROGRAM: a read of MAX_BYTES + 4 bytes");
         assert_eq!(read, Err(ttStatus::TT_ERROR_MOVER_PROGRAM));
         let read = mover.read(Target::Remote(endpoint), 0x1000, 6);

@@ -105,25 +105,14 @@ enum EdgeKind {
 ///
 /// This must run before [`fuse`]: it reads the cross-role program order, which
 /// fusion replaces with the three per-role streams.
-/// How many times the op at `at` in `role`'s stream runs in one pass of the
-/// program: the product of the trip counts of that role's loops before it.
+/// The execution count of every position, per role, in one pass.
 ///
-/// A runtime bound counts as one trip, which is the convention the deadlock model
-/// uses (`deadlock::stalled`), because the register's value is not known here. The
-/// count is what decides a Wrap take's pairing; nesting depth does not, and the
-/// attention band is the case in point (a depth-1 take and a depth-2 post whose
-/// inner loop runs once per take).
-fn executions(ops: &[(Core, MirOp)], at: usize, role: Core) -> u128 {
-    exec_profile(ops)[&role][at]
-}
-
-/// The execution count of a position, per role, in one pass.
-///
-/// `executions(ops, at, role)` is the product of the trip counts of the loops
-/// `role` has opened before `at`, which a caller that asks for many positions
-/// would otherwise walk to `at` for each -- quadratic on a large body. This
-/// records every position's product in one walk per role, so each lookup is an
-/// index.
+/// A position's count is the product of the trip counts of the loops `role` has
+/// opened before it. Asking for many positions by walking to each would be
+/// quadratic on a large body; this records every position's product in one walk
+/// per role, so each lookup is an index. A runtime bound counts as one trip,
+/// which is the convention the deadlock model uses (`deadlock::stalled`),
+/// because the register's value is not known here.
 fn exec_profile(ops: &[(Core, MirOp)]) -> BTreeMap<Core, Vec<u128>> {
     let mut profile: BTreeMap<Core, Vec<u128>> = BTreeMap::new();
     for role in [
@@ -814,7 +803,7 @@ pub fn reg_sync(m: &mut MachineKernel) -> Result<(), ttStatus> {
     let mut semaphore_word: Vec<Option<u8>> = vec![None; semaphores.len()];
     let mut data_word: Vec<Option<u8>> = vec![None; data.len()];
     {
-        let mut at_word = |edge: Edge, post: usize, take: usize| -> u8 {
+        let at_word = |edge: Edge, post: usize, take: usize| -> u8 {
             carries
                 .iter()
                 .position(|&(e, p, t)| e == edge && p == post && t == take)
@@ -1641,8 +1630,6 @@ pub fn verify(m: &MachineKernel) -> Result<(), ttStatus> {
                 | MirOp::Lw { .. }
                 | MirOp::Sw { .. }
                 | MirOp::Bne { .. }
-                | MirOp::NiuReadsFlushed { .. }
-                | MirOp::NiuWritesFlushed { .. }
                 | MirOp::CmdbufWrReg { .. }
                 | MirOp::CmdbufIssue { .. }
                 | MirOp::RoccPoll { .. }
@@ -1716,7 +1703,7 @@ copy 32,32 %out [0] = %b0 [0]
         // The same order `compile` uses: the semaphores are derived from the
         // accesses, the allocations are brought inside the hardware's limits,
         // then fusion collapses the row bodies around them.
-        reg_sync(&mut m);
+        reg_sync(&mut m).expect("the syncs are placed");
         m.alloc().expect("the registers fit");
         m
     }

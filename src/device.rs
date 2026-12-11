@@ -442,6 +442,7 @@ pub fn budget() -> u64 {
 /// awaited word static at 0, the tile in `RUNNING`, and the body bit-exact in
 /// its own process). A core still in [`status::RUNNING`] with the awaited word
 /// at 0 was never *given* this generation — no budget would have finished it.
+#[cfg(test)]
 #[derive(Copy, Clone, Debug, Eq, PartialEq)]
 pub(crate) enum Expiry {
     /// The awaited word was never written and the firmware has only reached
@@ -453,6 +454,7 @@ pub(crate) enum Expiry {
     BodyOutranBudget,
 }
 
+#[cfg(test)]
 impl Expiry {
     /// The sentence both the simulator and the silicon timeout reports append.
     #[must_use]
@@ -472,6 +474,7 @@ impl Expiry {
 }
 
 /// [`Expiry`] from the awaited word and the tile's status word.
+#[cfg(test)]
 #[must_use]
 pub(crate) fn classify_expiry(held: u32, state: u32) -> Expiry {
     if held == 0 && state == status::RUNNING {
@@ -3210,12 +3213,6 @@ impl Device {
         Ok(())
     }
 
-    /// The module whose staging is complete on every tile of its grid, if any
-    /// (`Module::hash` with the resolved grid).
-    pub fn installed(&self) -> Option<u64> {
-        self.installed
-    }
-
     /// Record that `fingerprint`'s module is staged on every tile of its grid,
     /// so its next launch can be fanned out on the card.
     pub fn note_installed(&mut self, fingerprint: u64) {
@@ -3466,11 +3463,6 @@ impl Device {
     /// Forget what `stage_words` remembered about every tile but `tile`: the
     /// on-card dispatcher writes the workers' argument blocks over the NoC,
     /// while this tile's are the ones the host wrote here.
-    pub fn forget_staged_except(&mut self, tile: NocCoord) {
-        self.staged
-            .retain(|&(x, y, _), _| (x, y) == (tile.x(), tile.y()));
-    }
-
     /// Read one dword from the tile (an L1 word or a core register).
     pub fn read32(&mut self, address: u64) -> Result<u32, ttStatus> {
         let mut b = [0u8; 4];
@@ -4059,6 +4051,9 @@ impl Device {
                 }
             }
             lap!("exec bookkeeping");
+            // The last lap starts no phase: consume the instant it left so the
+            // macro's final assignment is not an unread store in a debug build.
+            let _ = last;
             if !phases.is_empty() {
                 let total: std::time::Duration = phases.iter().map(|(_, phase)| *phase).sum();
                 let mut line = format!(
@@ -4543,8 +4538,6 @@ impl Device {
         let mut progress: Option<u64> = None;
         let mut stalled = std::time::Duration::ZERO;
         let mut sample_at = std::time::Instant::now();
-        // Asked once: the loop runs per poll and must stay two reads.
-        let debug = crate::runtime::debug_enabled();
         loop {
             let word = self.read32_poll(at)?;
             if word == generation {
@@ -5487,18 +5480,7 @@ impl Device {
     /// stores. UMD allocates its DMA window with `verify_config=true` for this
     /// reason (`pcie_protocol.cpp:548-560`): every configure reads the words
     /// back before the engine is started.
-    fn retarget_verified(
-        &mut self,
-        tile: NocCoord,
-        base: u64,
-        write: bool,
-        ordering: u64,
-    ) -> Result<(), ttStatus> {
-        let window = self.link.window();
-        self.retarget_verified_in(window, tile, base, write, ordering)
-    }
-
-    /// [`Device::retarget_verified`] for a named window.
+    /// Point a named window at `base` and confirm the card took it.
     fn retarget_verified_in(
         &mut self,
         window: u16,
@@ -5770,11 +5752,6 @@ pub const PROGRAM_AREA: u64 = l1::KERNEL_CONFIG.base;
 pub const fn ring_base() -> u64 {
     (PROGRAM_AREA + 31) & !31
 }
-
-/// Bytes of one argument array on the Quasar path, whose two arrays sit in the
-/// kernel config block's staging area rather than in a ring slot. Not a launch
-/// bound: that is [`RING_MAX_ARGS_WORDS`].
-pub const ARGS_BLOCK: u32 = 0x1000;
 
 /// The one bound on a launch's argument width, in words. The compiler refuses
 /// a module wider than this by name (`compile.rs`), every ring slot is sized

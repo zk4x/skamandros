@@ -80,7 +80,6 @@ pub const ARG_BANKS: i32 = 8 * 4;
 /// tensor's bank needs only its endpoint looked up, not carried. It is the
 /// head's first word, so the mover's table pointer is `A0 + 4 * bank`, the
 /// same three instructions the old per-tensor pair table took.
-pub const ARG_BANK_HI: i32 = 0;
 
 /// Words an interleaved parameter's block occupies: its 32-bit base and its
 /// page size. The base is the same in every channel, so the channel table the

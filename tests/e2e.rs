@@ -200,7 +200,6 @@ const TT_ERROR_MODULE: c_int = 3;
 const TT_ERROR_VALUE_UNDEFINED: c_int = 14;
 const TT_ERROR_PARAM_OFFSET_OVERFLOW: c_int = 91;
 const TT_TODO_ACCESS_SHAPE: c_int = 174;
-const TT_TODO_PACK_F32_TO_BF16: c_int = 180;
 const TT_ERROR_FIRMWARE_TIMEOUT: c_int = 123;
 const TT_ERROR_DEVICE_WEDGED: c_int = 201;
 
@@ -2732,6 +2731,7 @@ grid %nx,%ny
 /// `TT_HARDWARE=1 cargo test --test e2e a_full_grid_repeat_launch_is_fanned_out_on_the_card -- --exact --nocapture`
 #[test]
 #[ignore]
+#[allow(non_snake_case)] // the shape names are the maths' (N x N)
 fn a_full_grid_repeat_launch_is_fanned_out_on_the_card() {
     let _device = device();
     let lib = library();
@@ -6987,6 +6987,7 @@ fn tiled(rows: usize, cols: usize, values: &[f32]) -> Vec<f32> {
 /// `TT_HARDWARE=1 cargo test --test e2e gate_proj_runs_over_a_full_grid -- --exact --nocapture`
 #[test]
 #[ignore]
+#[allow(non_snake_case)] // the shape names are the maths' (M, N, K)
 fn gate_proj_runs_over_a_full_grid() {
     // The part's own extent: the Blackhole simulator enables twelve columns
     // and ten rows, the Quasar one eight and four. `gate_proj` splits its
@@ -9777,6 +9778,7 @@ fn the_benchmark_shape_runs_on_the_card() {
 /// `SKAM_KT` is the only knob and defaults to the full row.
 #[ignore]
 #[test]
+#[allow(non_snake_case)] // the shape names are the maths' (NX, NY)
 fn the_benchmark_row_runs_at_its_own_tiling() {
     // The production grid is 12x10. `SKAM_NX`/`SKAM_NY` shrink it so one run
     // can separate the multicast legs from the read: a 1x1 grid has no
@@ -10303,6 +10305,7 @@ fn a_block_matmul_runs_on_one_tile() {
 /// The grid is 1x1: whatever the block does is one tile's protocol.
 #[ignore]
 #[test]
+#[allow(non_snake_case)] // the shape names are the maths' (M, N, K)
 fn a_block_protocol_bisect() {
     let env_of = |name: &str, default: u32| -> u32 {
         std::env::var(name)
@@ -13567,7 +13570,7 @@ fn gate_proj_mcast_band(h: u32, w: u32, kb: u32) -> String {
     // subblocks. `tag` separates the loop body's names from the peeled last
     // block's; `last` says whether this block's products are the answer (packed
     // out) or another partial (packed back to the spill).
-    let mut body = |s: &mut String, index: &str, tag: &str, last: bool| {
+    let body = |s: &mut String, index: &str, tag: &str, last: bool| {
         s.push_str(&format!("%k0{tag} = mul {index} %kb\n"));
         for r in 0..h {
             s.push_str(&format!("%ka{r}{tag} = add %arow{r} %k0{tag}\n"));
@@ -13755,6 +13758,7 @@ fn a_small_band_scratch() {
 
 #[test]
 #[ignore]
+#[allow(non_snake_case)] // the shape names are the maths' (M, N, K)
 fn a_banded_multicast_matmul_is_the_same_product() {
     const NX: u64 = 2;
     const NY: u64 = 2;
@@ -13856,8 +13860,6 @@ fn a_striped_page_past_two_gibibytes_is_addressed_by_its_page_index() {
     const PAGE: usize = 4096;
     // The bf16 tile `T`: page `P`, second half.
     const T: usize = 2 * P + 1;
-    // The weight's last page, second half: the tile the pre-launch writes.
-    const T_LAST: usize = 2 * (P - 1) + 1;
     const WRITE: &str = "\
 grid 1,1
 %src = param bf16 1024
@@ -17137,7 +17139,6 @@ grid 2,1
         unsafe { lib.get(b"ttCreateCommandQueue\0") }.expect("ttCreateCommandQueue");
     let enqueue: Symbol<EnqueueLaunch> =
         unsafe { lib.get(b"ttEnqueueLaunch\0") }.expect("ttEnqueueLaunch");
-    let finish: Symbol<Finish> = unsafe { lib.get(b"ttFinish\0") }.expect("ttFinish");
 
     let mut err: *mut c_char = std::ptr::null_mut();
     open_device();

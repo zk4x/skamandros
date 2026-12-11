@@ -778,6 +778,7 @@ fn check_niu_barriers(m: &MachineKernel) -> Result<(), ttStatus> {
 /// Fixtures that take seconds each to lower and encode in a debug build.
 /// `recorded_fixtures_pace` skips them; `recorded_fixtures_pace_all`, run
 /// explicitly, compiles every fixture.
+#[cfg(test)]
 const HEAVY_FIXTURES: &[&str] = &[
     "gdn_fused_full.ir",
     "gdn_half1_loop.ir",
@@ -845,6 +846,7 @@ fn recorded_fixtures_pace_all() {
     pace_recorded(&[]);
 }
 
+#[cfg(test)]
 fn pace_recorded(skip: &[&str]) {
     let mut refused = Vec::new();
     let mut checked = 0usize;

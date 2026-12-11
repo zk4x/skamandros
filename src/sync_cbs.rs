@@ -782,7 +782,7 @@ impl Kernel {
                     );
                     return Err(ttStatus::TT_ERROR_CB_BLOCK);
                 }
-                for (i, loop_op) in steady_stack.iter().enumerate() {
+                for (i, _loop_op) in steady_stack.iter().enumerate() {
                     let read_key = bounds.key(
                         self,
                         match *self.at(read.stack[i]) {
@@ -937,7 +937,7 @@ impl Kernel {
             }
             writes.sort_by_key(|(at, _, _)| p.position.get(at).copied().unwrap_or(usize::MAX));
             let mut run: Vec<(OpId, u32)> = Vec::new();
-            let mut flush = |run: &mut Vec<(OpId, u32)>, edits: &mut Vec<(OpId, Op, bool)>| {
+            let flush = |run: &mut Vec<(OpId, u32)>, edits: &mut Vec<(OpId, Op, bool)>| {
                 let total: u32 = run.iter().map(|(_, n)| n).sum();
                 if total == 0 {
                     return;
@@ -2406,7 +2406,7 @@ impl Kernel {
         };
         // One shared circular-buffer operation for the body, plus a circular-buffer operation per access for each
         // partial read the span check kept out of it.
-        let mut emit_group = |edits: &mut Vec<(OpId, Op, bool)>,
+        let emit_group = |edits: &mut Vec<(OpId, Op, bool)>,
                               cb: OpId,
                               n: u32,
                               preceding: usize,
@@ -2420,7 +2420,7 @@ impl Kernel {
             edits.push((pa, Op::Pop { cb, n: total }, false));
             Ok(())
         };
-        let mut emit_one =
+        let emit_one =
             |edits: &mut Vec<(OpId, Op, bool)>, cb: OpId, wanchor: OpId, panchor: OpId, m: u32| {
                 edits.push((wanchor, Op::Wait { cb, n: m }, true));
                 edits.push((panchor, Op::Pop { cb, n: m }, false));
@@ -2575,10 +2575,10 @@ impl Kernel {
             // access and per wait/reserve/push/pop, in program order.
             for (id, op) in self.ops() {
                 match *op {
-                    Op::Wait { cb, n }
-                    | Op::Reserve { cb, n }
-                    | Op::Push { cb, n }
-                    | Op::Pop { cb, n } => {
+                    Op::Wait { cb, .. }
+                    | Op::Reserve { cb, .. }
+                    | Op::Push { cb, .. }
+                    | Op::Pop { cb, .. } => {
                         eprintln!("sync_cbs: {id} {op:?} ({:?})", self.names.get(&cb));
                     }
                     Op::Loop { bound, .. } => {
@@ -3386,20 +3386,6 @@ fn is_scalar_immediate(k: &Kernel, value: OpId) -> bool {
             Op::Const { .. } => return true,
             _ => return false,
         }
-    }
-}
-
-/// Whether `op` reads `value`'s page straight from `Src`: the Matrix Unit's
-/// operands are unpacked by the `matmul`/reduce itself, not by the `load`.
-/// A type-level `tf32` cast between the load and the reader is transparent.
-fn reads_source(k: &Kernel, op: &Op, value: OpId) -> bool {
-    let names = |v: OpId| crate::ir::alias_source(k, v) == value;
-    match *op {
-        Op::Matmul { a, b, .. } => names(a) || names(b),
-        Op::Sum { x, s, .. } => names(x) || names(s),
-        Op::Max { x, .. } => names(x),
-        Op::Transpose { src } => names(src),
-        _ => false,
     }
 }
 

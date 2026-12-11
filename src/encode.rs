@@ -3488,12 +3488,7 @@ fn encode_unpack_quasar(
                     state.reg0[u] = Some(word);
                 }
             }
-            MirOp::QuasarUnpackBase {
-                cb,
-                unit,
-                offset,
-                extra,
-            } => {
+            MirOp::QuasarUnpackBase { cb, unit, .. } => {
                 if unit > 1 {
                     return Err(quasar_shape("an unpacker other than 0 or 1"));
                 }
@@ -4541,7 +4536,7 @@ fn encode_pack_quasar(m: &MachineKernel, ops: &[MirOp], out: &mut Stream) -> Res
                     rv::cb::reserve_back(a, reg::A6, u32::from(cb), n, [reg::T0, reg::T1, reg::T2])
                 })?;
             }
-            MirOp::QuasarPackBase { cb, offset, extra } => {
+            MirOp::QuasarPackBase { cb, .. } => {
                 let info = &m.cbs[cb];
                 let format = quasar_l1_format(info.dtype);
                 if bd != Some((cb, format)) {
@@ -5038,7 +5033,8 @@ mod tests {
     /// the `SETDMAREG` pairs are counted.
     fn pack_config_words() -> usize {
         let mut words = ConfigWords::new();
-        pack_config(&mut words, DType::F32, false, PackMask::None, false);
+        pack_config(&mut words, DType::F32, false, PackMask::None, false)
+            .expect("the pack config fits");
         words.program_len()
     }
 

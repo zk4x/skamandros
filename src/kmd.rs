@@ -131,8 +131,6 @@ pub mod abi {
         /// Map the pages for the card's NoC (through the outbound iATU) and
         /// return the NoC address that reaches them.
         pub const NOC_DMA: u32 = 2;
-        pub const NOC_TOP_DOWN: u32 = 4;
-        pub const READ_ONLY: u32 = 8;
     }
 
     /// `tenstorrent_mapping.mapping_id` (`ioctl.h:35-40`). Resource numbers are
@@ -609,11 +607,6 @@ impl HostDma {
         // SAFETY: `len` mapped bytes owned by this value, and `&self` is the
         // only borrow.
         unsafe { std::slice::from_raw_parts(self.buffer, self.len) }
-    }
-
-    /// Bytes of the buffer.
-    pub fn len(&self) -> usize {
-        self.len
     }
 
     /// Where a card mover reaches the buffer's first byte.

@@ -21,7 +21,7 @@ use std::path::Path;
 /// long message plus the values it prints can occupy a dozen lines.
 const WINDOW: usize = 20;
 
-fn offenders(path: &Path, src: &str) -> Vec<(usize, String)> {
+fn offenders(_path: &Path, src: &str) -> Vec<(usize, String)> {
     let mut out = Vec::new();
     let lines: Vec<&str> = src.lines().collect();
     // Everything from the first `#[cfg(test)]` on is test code.

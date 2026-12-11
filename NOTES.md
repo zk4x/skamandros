@@ -8790,3 +8790,57 @@ module change, wait (device):                 median 14.865 us
 ```
 
 20.864 us against the 30 us bar, down from 22.820.
+
+### Zero warnings: 614 lines of dead code gone, and the Quasar route restored
+
+The owner asked for no compiler warnings and a smaller `src` launch/driver path.
+The lib build had 86 (plus the manifest), all dead items except a handful of
+unused bindings. What went:
+
+- **`src/add_cbs.rs`** (145 lines), a pass with no caller left.
+- **device**: `Expiry`/`why`/`classify_expiry` (test-only, now `#[cfg(test)]`),
+  the `installed()` getter, `forget_staged_except`, the `retarget_verified`
+  wrapper, `ARGS_BLOCK`.
+- **lower**: `Kernel::lower_for`/`lower_at` (no caller; `lower` is the tests'
+  form and is `#[cfg(test)]`), `cb_read_segments`, `CMD_BUF_WRITE`, the
+  unreachable **Quasar matmul lowering** (`quasar_matmul`,
+  `quasar_matmul_fidelity`, and its six `QUASAR_MATMUL_*`/`FPU_ROWS`/`FACE_C`/
+  `SRC_B_ROW_STRIDE` constants): no frontend emitted it and no test covered it.
+  The Quasar *copy* path and the encoder's Quasar ops stay, tested by
+  `compile.rs`.
+- **ir/kmd/queue/riscv/mover/optimize/deadlock/sync_cbs**: `is_induction`,
+  `is_shape`, `kmd::len`, two unused ioctl flag bits, the event id and its
+  counter, `jalr`/`csrr`/`MHARTID`/`beq_label`, `ARG_BANK_HI`, `executions`,
+  `HEAVY_FIXTURES`/`pace_recorded` (now `#[cfg(test)]`), `reads_source`.
+- **runtime**: the dead `fn run` and `args_writer`/`args_at`/`ring_tag_lo_at`.
+  `ARG_RECORD_HI/LO` are now used by `args_for` (a `debug_assert` pins the tag's
+  position in the head).
+- **quasar_mover**: the image builder (`Target`, `Mover`, its methods,
+  `SCRATCH`) is what the device tests drive; it is `#[cfg(test)]`, and the one
+  production number (`MAX_BYTES`) is a free constant.
+
+**The Quasar launch route was dropped, not dead.** `launch` was refactored onto
+`begin`, and `begin` does not route by architecture, so for a Quasar device it
+would run the Blackhole ring path; the old `fn run` (the only router) had no
+caller and every Quasar constant/function hung off it. `begin` now routes a
+Quasar device to `quasar_launch` and returns `Pending::empty()` (a synchronous
+launch), calling `quasar_quiesce` on failure — the shape `fn run` had. That is
+what makes the Quasar cluster used rather than deleted.
+
+Unused bindings, `warn(unused_assignments)`, the redundant `bits:` pattern and
+the manifest `homepage` are fixed; the tests' `non_snake_case` shape names
+(`M`, `N`, `K`, `NX`, `NY`) carry an `#[allow]` with the reason.
+
+Datum: `cargo build --lib` **0 warnings**, `cargo build --all-targets` **0**,
+`cargo test --tests --no-run` **0**; sim `--tests` 238/20/4/1 green with
+`error_reasons` 21 unchanged. `src/` 58 758 → **58 146** lines; the diff is
++132 / −746.
+
+**Resident module set: blocked on the L1 plan, one decision needed.** The
+program area is a single fixed block: `program_area = KERNEL_CONFIG.base` (same
+for every module), the programs are staged at `ring.base + ring_bytes` (shared),
+and `module.program_end` is that module's own plan end (this module: programs
+`0x4c600..0x50300`, cbs from `0x59300`). Two modules' programs collide there, so
+a resident set needs the planner to reserve `N × stride` before the module's cbs
+(`iface_pristine`, `coords` and the data arena all move), and the compiler does
+not know `N` or the stride. That is a layout decision, not a deletion.

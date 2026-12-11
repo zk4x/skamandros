@@ -405,7 +405,7 @@ fn check(name: &str, param: usize, got: &[f64], c: &Check) -> bool {
         .unwrap_or(8);
     if std::env::var_os("QWEN_DUMP").is_some() && over > 0 {
         let mut shown = 0;
-        for (i, (&lane, &w)) in c.idx.iter().zip(&c.want).enumerate() {
+        for (_i, (&lane, &w)) in c.idx.iter().zip(&c.want).enumerate() {
             let g = got[lane as usize];
             let e = (g - w).abs();
             if (c.rel == 0.0 && g.to_bits() != w.to_bits()) || (c.rel != 0.0 && e > tol) {

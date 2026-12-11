@@ -49,7 +49,6 @@ struct Inner {
     /// The user event's condition variable: a `UserEvent` has no launch, so its
     /// waits block here until [`UserEvent::set_status`] is called.
     signal: Condvar,
-    id: u64,
 }
 
 /// An event: what a launch's completion is waited on, or a host-side signal.
@@ -59,31 +58,24 @@ pub struct Event {
 }
 
 impl Event {
-    fn running(id: u64, pending: runtime::Pending) -> Self {
+    fn running(pending: runtime::Pending) -> Self {
         Self {
             inner: Arc::new(Inner {
                 state: Mutex::new(State::Running(pending)),
                 signal: Condvar::new(),
-                id,
             }),
         }
     }
 
     /// A `clCreateUserEvent`: unset until [`Event::set_status`].
     #[must_use]
-    pub fn user(id: u64) -> Self {
+    pub fn user() -> Self {
         Self {
             inner: Arc::new(Inner {
                 state: Mutex::new(State::User),
                 signal: Condvar::new(),
-                id,
             }),
         }
-    }
-
-    #[must_use]
-    pub fn id(&self) -> u64 {
-        self.inner.id
     }
 
     /// `clWaitForEvents` for one event. Idempotent and safe from several
@@ -169,7 +161,6 @@ struct QueueState {
     /// Every launch this queue started and nobody has waited for yet, in
     /// enqueue order.
     outstanding: Vec<Event>,
-    next_id: u64,
 }
 
 impl CommandQueue {
@@ -180,7 +171,6 @@ impl CommandQueue {
         Ok(Self {
             state: Mutex::new(QueueState {
                 outstanding: Vec::new(),
-                next_id: 1,
             }),
         })
     }
@@ -200,16 +190,7 @@ impl CommandQueue {
             event.wait()?;
         }
         let pending = runtime::launch_begin(module, params)?;
-        let id = {
-            let mut state = self
-                .state
-                .lock()
-                .expect("the queue has no panicking holder");
-            let id = state.next_id;
-            state.next_id += 1;
-            id
-        };
-        let event = Event::running(id, pending);
+        let event = Event::running(pending);
         self.state
             .lock()
             .expect("the queue has no panicking holder")

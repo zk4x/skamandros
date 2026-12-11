@@ -443,10 +443,6 @@ fn ring_tag_hi_at(ring: crate::device::Ring, slot: u32) -> u32 {
 }
 
 /// A ring slot's module tag: the record's channel offset.
-fn ring_tag_lo_at(ring: crate::device::Ring, slot: u32) -> u32 {
-    ring_tag_hi_at(ring, slot) + 4
-}
-
 /// A ring slot's generation word: the last word of its record, which is the
 /// word the consumer polls for a filled slot. The record's width is the ring's
 /// (a different width installs a new ring), so the offset is fixed.
@@ -464,11 +460,6 @@ fn writer_offset(args_words: u32) -> u32 {
     crate::device::slot_writer_offset(args_words)
 }
 
-/// The Quasar path has no dispatcher ring: its argument arrays sit in the
-/// kernel config block's staging area.
-fn args_writer(module: &Module) -> u32 {
-    module.program_area + crate::device::ARGS_BLOCK
-}
 fn args_reader(module: &Module) -> u32 {
     module.program_area
 }
@@ -937,6 +928,17 @@ pub fn begin(
     // A device a timeout left stranded refuses before any card access; the
     // latch's only clear is a reopen (`runtime::init`).
     device.refuse_if_wedged()?;
+    // The two chips launch differently and neither path can stand in for the
+    // other: Blackhole runs its own firmware on five cores, Quasar has no such
+    // firmware and runs the two movers the module carries for it. A Quasar
+    // launch is synchronous, so it is complete before `begin` returns.
+    if device.arch() == crate::device::Architecture::Quasar {
+        if let Err(status) = quasar_launch(device, module, params, grid) {
+            device.quasar_quiesce()?;
+            return Err(status);
+        }
+        return Ok(Pending::empty());
+    }
     // The launch argument's capacity was checked against the parameter's
     // declaration by the ABI's entry (`runtime::check_param_capacity`), before
     // anything was touched, so its refusal carries the reason.
@@ -1146,34 +1148,6 @@ fn written_addresses(module: &Module, params: &[u64]) -> Vec<u64> {
     addresses
 }
 
-fn run(
-    device: &mut Device,
-    module: &Module,
-    params: &[u64],
-    grid: [u32; 2],
-) -> Result<(), ttStatus> {
-    // The two chips launch differently and neither path can stand in for the
-    // other: Blackhole runs its own firmware on five cores, Quasar has no such
-    // firmware and runs the two movers the module carries for it.
-    if device.arch() == crate::device::Architecture::Quasar {
-        let result = quasar_launch(device, module, params, grid);
-        if result.is_err() {
-            device.quasar_quiesce()?;
-        }
-        return result;
-    }
-    let result =
-        run_begin(device, module, params, grid).and_then(|pending| pending.await_all(device));
-    if result.is_err() {
-        // A failed launch is a status, not a wedged tile: stop the cores this
-        // launch started and clear the mailboxes it wrote before returning, so
-        // the next launch starts from a known state. No `ttReset` exists; this
-        // is the driver's own cleanup.
-        device.quiesce()?;
-    }
-    result
-}
-
 /// The grid extent of one axis, from the launch's scalar arguments. Zero, a
 /// value beyond the part and a malformed expression are refused.
 fn resolve_grid(module: &Module, params: &[u64]) -> Result<[u32; 2], ttStatus> {
@@ -1243,15 +1217,6 @@ fn grid_eval(
         }
     };
     Ok(value)
-}
-
-/// The arguments base of each data mover's array.
-fn args_at(module: &Module, niu: Niu) -> u32 {
-    if niu == Niu::Noc1 {
-        args_writer(module)
-    } else {
-        args_reader(module)
-    }
 }
 
 /// Are every tensor parameter's handles live? A cached launch record is only
@@ -1325,9 +1290,11 @@ fn args_for(
             module.coords,
             grid[0],
             grid[1],
-            record_hi,
-            record_lo,
         ]);
+        debug_assert_eq!(args.len(), crate::mover::ARG_RECORD_HI);
+        args.push(record_hi);
+        debug_assert_eq!(args.len(), crate::mover::ARG_RECORD_LO);
+        args.push(record_lo);
         for (index, kind) in module.params.iter().enumerate() {
             let word = params[index];
             let (crate::compile::ParamKind::Tensor { .. }
@@ -2168,7 +2135,6 @@ fn dispatch_launch(
     }
     timing.lap("reuse check");
     let record_at = ring_header_at(ring, slot);
-    let slot_at = ring_slot_at(ring, slot);
     // One launch record: the reader and writer arrays, then the module tag and
     // the generation. Its bytes do not change between launches of the same
     // module, parameters, grid and dispatcher (the dispatcher patches every

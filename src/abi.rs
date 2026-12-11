@@ -728,7 +728,7 @@ pub unsafe extern "C" fn ttCreateUserEvent(
             "ttCreateUserEvent: out is null",
         );
     }
-    unsafe { *out = boxed_event(Event::user(0)) };
+    unsafe { *out = boxed_event(Event::user()) };
     ttStatus::TT_OK
 }
 

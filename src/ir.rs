@@ -1637,16 +1637,6 @@ impl Kernel {
         matches!(*self.at(value), Op::Const { .. })
     }
 
-    /// Is `value` a loop or grid induction value?
-    pub fn is_induction(&self, value: OpId) -> bool {
-        matches!(*self.at(value), Op::GridCoord { .. } | Op::Loop { .. })
-    }
-
-    /// Is `value` a shape (a grid or a shape list)?
-    pub fn is_shape(&self, value: OpId) -> bool {
-        matches!(*self.at(value), Op::Shape(_) | Op::Grid { .. })
-    }
-
     /// Is `value` an accumulator? An `acc` op is one; a `matmul`/`sum`/`max`/
     /// `acc_binary` writes one; and an element-wise `max`/`min` against an
     /// accumulator writes back into that accumulator (tt-metal's

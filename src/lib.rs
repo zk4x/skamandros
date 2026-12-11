@@ -13,7 +13,6 @@
 pub mod abi;
 pub mod card_state;
 
-mod add_cbs;
 mod alloc;
 mod compile;
 mod debug;

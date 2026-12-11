@@ -1345,25 +1345,20 @@ pub fn plan_cbs(m: &mut MachineKernel, data_base: u32) -> Result<(), ttStatus> {
     // logical `(x, y)`, indexed `y * COORD_COLUMNS + x`. A harvested chip's
     // logical columns are not its physical ones, so a rectangle cannot be
     // computed from the logical span alone.
-    let mut arena_end = mcast_end;
-    {
-        // Every module carries the device's logical-to-physical map, not only
-        // a multicast one: the dispatcher derives a launch's worker set from
-        // the grid in the launch message and this table, so the host never
-        // sends a worker list.
-        let at = mcast_end.div_ceil(ALIGN) * ALIGN;
-        let bytes = crate::mir::COORDS_WORDS as u32 * 4;
-        let end = at
-            .checked_add(bytes)
-            .ok_or(ttStatus::TT_ERROR_L1_OVERFLOW)?;
-        if u64::from(end) > tt_isa::arch::blackhole::l1::DATA.end {
-            let _ = (at, end);
-            eprintln!("libskamandros: coords end at {end}, past L1");
-            return Err(ttStatus::TT_ERROR_L1_ARENA);
-        }
-        m.coords = at;
-        arena_end = end;
+    // Every module carries the device's logical-to-physical map, not only a
+    // multicast one: the dispatcher derives a launch's worker set from the
+    // grid in the launch message and this table, so the host never sends a
+    // worker list.
+    let at = mcast_end.div_ceil(ALIGN) * ALIGN;
+    let bytes = crate::mir::COORDS_WORDS as u32 * 4;
+    let arena_end = at
+        .checked_add(bytes)
+        .ok_or(ttStatus::TT_ERROR_L1_OVERFLOW)?;
+    if u64::from(arena_end) > tt_isa::arch::blackhole::l1::DATA.end {
+        eprintln!("libskamandros: coords end at {arena_end}, past L1");
+        return Err(ttStatus::TT_ERROR_L1_ARENA);
     }
+    m.coords = at;
     // The L1-semaphore l1_semaphore's words follow every placed region, so a kernel
     // that never uses one ends exactly where it did before (its program text is
     // unchanged), and the block can never move a cb, the interface table, a

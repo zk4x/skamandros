@@ -594,20 +594,6 @@ impl Asm {
         ));
     }
 
-    /// `beq rs1, rs2, label`, patched at `finish`.
-    pub fn beq_label(&mut self, rs1: u8, rs2: u8, label: impl Into<String>) {
-        let at = self.word(0);
-        self.fixups.push((
-            at,
-            label.into(),
-            Fixup::Branch {
-                funct3: 0,
-                rs1,
-                rs2,
-            },
-        ));
-    }
-
     pub fn bltu_label(&mut self, rs1: u8, rs2: u8, label: impl Into<String>) {
         let at = self.word(0);
         self.fixups.push((
@@ -706,10 +692,14 @@ mod tests {
     #[test]
     fn the_four_cb_syncs_assemble() {
         let mut a = Asm::default();
-        cb::reserve_back(&mut a, reg::A6, 3, 1, [reg::T0, reg::T1, reg::T2]);
-        cb::push_back(&mut a, reg::A6, 3, 1, [reg::T0, reg::T1, reg::T2, reg::T6]);
-        cb::wait_front(&mut a, reg::A6, 3, 1, [reg::T0, reg::T1, reg::T2]);
-        cb::pop_front(&mut a, reg::A6, 3, 1, [reg::T0, reg::T1, reg::T2, reg::T6]);
+        cb::reserve_back(&mut a, reg::A6, 3, 1, [reg::T0, reg::T1, reg::T2])
+            .expect("reserve_back assembles");
+        cb::push_back(&mut a, reg::A6, 3, 1, [reg::T0, reg::T1, reg::T2, reg::T6])
+            .expect("push_back assembles");
+        cb::wait_front(&mut a, reg::A6, 3, 1, [reg::T0, reg::T1, reg::T2])
+            .expect("wait_front assembles");
+        cb::pop_front(&mut a, reg::A6, 3, 1, [reg::T0, reg::T1, reg::T2, reg::T6])
+            .expect("pop_front assembles");
         let words = a.finish().expect("the syncs assemble");
         assert!(words.len() > 16);
         // The first instruction addresses entry 3 of the table: 3 * 32 = 96.
@@ -718,11 +708,13 @@ mod tests {
         // `reserve_back` flushes the L0 data cache at the top of every poll;
         // `wait_front` does not, which is tt-metal's asymmetry.
         let mut r = Asm::default();
-        cb::reserve_back(&mut r, reg::A6, 3, 1, [reg::T0, reg::T1, reg::T2]);
+        cb::reserve_back(&mut r, reg::A6, 3, 1, [reg::T0, reg::T1, reg::T2])
+            .expect("reserve_back assembles");
         let r = r.finish().expect("reserve_back assembles");
         assert_eq!(r[1], 0x0ff0_000f);
         let mut w = Asm::default();
-        cb::wait_front(&mut w, reg::A6, 3, 1, [reg::T0, reg::T1, reg::T2]);
+        cb::wait_front(&mut w, reg::A6, 3, 1, [reg::T0, reg::T1, reg::T2])
+            .expect("wait_front assembles");
         let w = w.finish().expect("wait_front assembles");
         assert_ne!(w[1], 0x0ff0_000f);
     }
@@ -737,7 +729,8 @@ mod tests {
     fn the_cb_poll_truncates_the_counter_difference() {
         let truncate = [slli(reg::T2, reg::T2, 16), srli(reg::T2, reg::T2, 16)];
         let mut r = Asm::default();
-        cb::reserve_back(&mut r, reg::A6, 3, 1, [reg::T0, reg::T1, reg::T2]);
+        cb::reserve_back(&mut r, reg::A6, 3, 1, [reg::T0, reg::T1, reg::T2])
+            .expect("reserve_back assembles");
         let r = r.finish().expect("reserve_back assembles");
         assert_eq!(r[4], sub(reg::T2, reg::T2, reg::T1));
         assert_eq!(r[5..7], truncate);
@@ -745,7 +738,8 @@ mod tests {
         assert_eq!(r[7], lw(reg::T1, reg::T0, cb::NUM_PAGES));
 
         let mut w = Asm::default();
-        cb::wait_front(&mut w, reg::A6, 3, 1, [reg::T0, reg::T1, reg::T2]);
+        cb::wait_front(&mut w, reg::A6, 3, 1, [reg::T0, reg::T1, reg::T2])
+            .expect("wait_front assembles");
         let w = w.finish().expect("wait_front assembles");
         assert_eq!(w[3], sub(reg::T2, reg::T2, reg::T1));
         assert_eq!(w[4..6], truncate);

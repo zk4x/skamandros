@@ -146,7 +146,6 @@ impl Rng {
 /// whether a refusal is acceptable (every case accepts one: a shape the compiler
 /// does not support must be refused, not run).
 struct Case {
-    seed: u64,
     text: String,
     pages: usize,
     /// How many pages the output parameter holds (the band forms write one
@@ -262,7 +261,6 @@ fn generate(seed: u64) -> Case {
         }
     }
     Case {
-        seed,
         text: t,
         pages,
         out_pages: pages * sites,

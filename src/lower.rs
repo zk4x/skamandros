@@ -757,29 +757,18 @@ fn owner(k: &Kernel, value: OpId) -> OpId {
 
 impl Kernel {
     /// Lower the verified SSA program to the machine IR, with one register per
-    /// value and no hardware limit applied.
+    /// value and no hardware limit applied, over the smallest data arena
+    /// ([`tt_isa::arch::blackhole::l1::DATA`]).
     ///
-    /// The cbs start at the smallest data arena ([`tt_isa::arch::blackhole::l1::DATA`]);
-    /// [`Kernel::lower_at`] is the form a launch uses, whose program block may
-    /// be larger.
+    /// The launch path lowers with [`Kernel::lower_at_for`] instead, because its
+    /// program block may be larger; the tests use this form.
+    #[cfg(test)]
     pub fn lower(&self) -> Result<MachineKernel, ttStatus> {
-        self.lower_for(Target::Blackhole)
+        self.lower_at_for(tt_isa::arch::blackhole::l1::DATA.base as u32, Target::Blackhole)
     }
 
-    /// Lower for `target`: the same machine kernel, with that chip's NoC
-    /// request sequence in the movers, over the smallest data arena.
-    pub fn lower_for(&self, target: Target) -> Result<MachineKernel, ttStatus> {
-        self.lower_at_for(tt_isa::arch::blackhole::l1::DATA.base as u32, target)
-    }
-
-    /// Lower with the arena starting at `data_base`: the top of the module's
-    /// kernel config block, which the caller sizes from its programs. This is
-    /// the Blackhole form; a Quasar launch names its target too.
-    pub fn lower_at(&self, data_base: u32) -> Result<MachineKernel, ttStatus> {
-        self.lower_at_for(data_base, Target::Blackhole)
-    }
-
-    /// Lower for `target` over an arena starting at `data_base`.
+    /// Lower for `target` over an arena starting at `data_base` (the top of the
+    /// module's kernel config block, which the caller sizes from its programs).
     pub fn lower_at_for(&self, data_base: u32, target: Target) -> Result<MachineKernel, ttStatus> {
         lower_with(self, data_base, target)
     }
@@ -2027,7 +2016,7 @@ fn lower_with(k: &Kernel, data_base: u32, target: Target) -> Result<MachineKerne
                 };
                 let bits = match *k.at(value) {
                     Op::Const {
-                        bits: bits,
+                        bits,
                         dtype: from,
                         ..
                     } if from == dtype => bits,
@@ -4307,273 +4296,6 @@ fn transpose_dst(m: &mut MachineKernel, reg: Dst) -> Result<(), ttStatus> {
             src_b: 0,
             dst: 0,
             flip_src_a: true,
-            flip_src_b: true,
-            dst_cr: false,
-        },
-    );
-    Ok(())
-}
-
-/// `ELTWISE_MATH_ROWS` on Quasar: the eight `Dst` rows one `MVMUL` writes
-/// (`cmath_common.h:89`, `MATH_ROWS`).
-const QUASAR_FPU_ROWS: u16 = 8;
-/// `MAX_FACE_C_DIM`: the sixteen rows one column-face step covers.
-const QUASAR_FACE_C: u16 = 16;
-/// `src_b_row_stride` for a full 32x32 operand: `face_rows * num_k_faces`
-/// (`llk_math_matmul.h`, `_llk_math_matmul_execution_geometry_`).
-const QUASAR_SRC_B_ROW_STRIDE: u16 = 32;
-/// The address modifier each of the fifteen replayed `MVMUL`s selects: one per
-/// (FPU row group, SrcA face, SrcB face) step, with the transition at the end
-/// of every face pair (`_llk_math_matmul_load_replay_`, `llk_math_matmul.h`).
-const QUASAR_MATMUL_REPLAY: [u32; 15] = [0, 1, 0, 2, 0, 1, 0, 3, 0, 1, 0, 2, 0, 1, 0];
-/// `ADDR_MOD_4`: ends a fidelity phase — both sources restart, `Dst` rewinds
-/// through its carriage return, and the fidelity counter steps.
-const QUASAR_MATMUL_AM_PHASE: u32 = 4;
-/// `ADDR_MOD_5`: ends the tile — as `ADDR_MOD_4`, but `Dst` steps to the next
-/// tile and the fidelity counter is cleared.
-const QUASAR_MATMUL_AM_TILE: u32 = 5;
-/// The fidelity phases one tile issues, and the counter step between them.
-///
-/// `math_fidelity_schedule` (`cmath_common.h:52-77`) for a `HiFi4` request:
-/// phase 1 needs low `SrcA` mantissa bits, phase 2 low `SrcB` ones and phase 3
-/// both, so a register format without them drops the phases it cannot use.
-/// `Tf32` (what an `f32` operand unpacks as) carries them; `Float16_b` (a
-/// `bf16` operand) does not, and a narrow `SrcA` has no phase 1, so its second
-/// phase is phase 2 and the counter steps by two.
-fn quasar_matmul_fidelity(wide_a: bool, wide_b: bool) -> (u32, u32) {
-    let mut phases = 1;
-    if wide_a {
-        phases += 1;
-    }
-    if wide_b {
-        phases += 1;
-    }
-    if wide_a && wide_b {
-        phases += 1;
-    }
-    let increment = if phases == 1 {
-        0
-    } else if wide_a {
-        1
-    } else {
-        2
-    };
-    (phases, increment)
-}
-
-/// One tile of `A @ B` on Quasar, transcribed from
-/// `_llk_math_matmul_addrmod_`, `_llk_math_matmul_load_replay_` and
-/// `_llk_math_matmul_tile_` (`tt_llk_quasar/llk_lib/llk_math_matmul.h`).
-///
-/// The walk is not Blackhole's. Quasar's FPU writes eight `Dst` rows per
-/// `MVMUL` (`ELTWISE_MATH_ROWS`) and does not step `Dst` on its own, so the
-/// tile's four output faces and two K faces are laid out by six address
-/// modifiers and a fixed sixteen-`MVMUL` image: eight per K face, one per
-/// (SrcB face, SrcA face, FPU row group).
-///
-/// Both operands are unpacked whole — four faces each — before the image runs,
-/// because the Matrix Unit walks the faces with its own `SrcA`/`SrcB` counters
-/// instead of the unpacker refilling one face at a time.
-fn quasar_matmul(
-    m: &mut MachineKernel,
-    base: Dst,
-    cb_a: Cb,
-    cb_b: Cb,
-    dt_a: crate::ir::DType,
-    dt_b: crate::ir::DType,
-    stage_a: bool,
-    stage_b: bool,
-) -> Result<(), ttStatus> {
-    /// Can this operand's register format feed more than one fidelity phase?
-    /// Only the formats carrying low mantissa bits can
-    /// (`math_fidelity_schedule`'s `has_low_mantissa`); a `bf16` operand
-    /// unpacks as `Float16_b`, which cannot.
-    fn wide(dtype: crate::ir::DType) -> bool {
-        dtype == crate::ir::DType::F32
-    }
-    // `SrcA` is the operand unpacker 0 loads (`cb_b`), `SrcB` the one
-    // unpacker 1 loads (`cb_a`).
-    let (phases, increment) = quasar_matmul_fidelity(wide(dt_b), wide(dt_a));
-    // `_llk_math_matmul_addrmod_` for ct_dim = rt_dim = 1: the shape has two
-    // column faces and two row faces, so all three traversal slots are live.
-    // A `MVMUL` writes the next eight `Dst` rows, so every slot that executes
-    // advances `Dst` by one FPU row group; `ADDR_MOD_3` rewinds it to the
-    // start of the tile through the carriage return instead.
-    for entry in [
-        // `ADDR_MOD_0`: the next FPU row group of the same face pair.
-        vec![
-            (thread::ADDR_MOD_AB_SEC0_SrcAIncr, 0),
-            (thread::ADDR_MOD_AB_SEC0_SrcBCR, 0),
-            (thread::ADDR_MOD_AB_SEC0_SrcBIncr, QUASAR_FPU_ROWS),
-        ],
-        vec![
-            (thread::ADDR_MOD_DST_SEC0_DestIncr, QUASAR_FPU_ROWS),
-            (thread::ADDR_MOD_DST_SEC0_DestCR, 0),
-        ],
-        // `ADDR_MOD_1`: the next column face of `SrcA`; `SrcB`'s carriage
-        // return discards the row-group step `ADDR_MOD_0` took.
-        vec![
-            (thread::ADDR_MOD_AB_SEC1_SrcAIncr, QUASAR_FACE_C),
-            (thread::ADDR_MOD_AB_SEC1_SrcBIncr, 0),
-            (thread::ADDR_MOD_AB_SEC1_SrcBCR, 1),
-        ],
-        vec![
-            (thread::ADDR_MOD_DST_SEC1_DestIncr, QUASAR_FPU_ROWS),
-            (thread::ADDR_MOD_DST_SEC1_DestCR, 0),
-        ],
-        // `ADDR_MOD_2`: the next row of the output face grid — rewind the
-        // `SrcA` column face and rebase `SrcB` one row of faces down.
-        vec![
-            (thread::ADDR_MOD_AB_SEC2_SrcAIncr, 0),
-            (thread::ADDR_MOD_AB_SEC2_SrcACR, 1),
-            (thread::ADDR_MOD_AB_SEC2_SrcBIncr, QUASAR_SRC_B_ROW_STRIDE),
-            (thread::ADDR_MOD_AB_SEC2_SrcBCR, 1),
-        ],
-        vec![
-            (thread::ADDR_MOD_DST_SEC2_DestIncr, QUASAR_FPU_ROWS),
-            (thread::ADDR_MOD_DST_SEC2_DestCR, 0),
-        ],
-        // `ADDR_MOD_3`: both sources step one K face and `Dst` rewinds to the
-        // start of the tile. `SrcB`'s step is negative (the six-bit two's
-        // complement of `src_b_row_stride - face_rows`).
-        vec![
-            (thread::ADDR_MOD_AB_SEC3_SrcAIncr, QUASAR_SRC_B_ROW_STRIDE),
-            (thread::ADDR_MOD_AB_SEC3_SrcACR, 1),
-            (
-                thread::ADDR_MOD_AB_SEC3_SrcBIncr,
-                0x3f & (16u16.wrapping_sub(QUASAR_SRC_B_ROW_STRIDE)),
-            ),
-            (thread::ADDR_MOD_AB_SEC3_SrcBCR, 1),
-        ],
-        vec![
-            (thread::ADDR_MOD_DST_SEC3_DestIncr, 0),
-            (thread::ADDR_MOD_DST_SEC3_DestCR, 1),
-        ],
-        // `ADDR_MOD_4`: ends a fidelity phase.
-        vec![
-            (thread::ADDR_MOD_AB_SEC4_SrcAClear, 1),
-            (thread::ADDR_MOD_AB_SEC4_SrcBClear, 1),
-        ],
-        vec![
-            (thread::ADDR_MOD_DST_SEC4_DestIncr, 0),
-            (thread::ADDR_MOD_DST_SEC4_DestCR, 1),
-            (thread::ADDR_MOD_DST_SEC4_FidelityIncr, increment as u16),
-        ],
-        // `ADDR_MOD_5`: ends the tile.
-        vec![
-            (thread::ADDR_MOD_AB_SEC5_SrcAClear, 1),
-            (thread::ADDR_MOD_AB_SEC5_SrcBClear, 1),
-        ],
-        vec![
-            (thread::ADDR_MOD_DST_SEC5_DestIncr, DST_ROWS as u16),
-            (thread::ADDR_MOD_DST_SEC5_DestCR, 1),
-            (thread::ADDR_MOD_DST_SEC5_FidelityClear, 1),
-        ],
-        vec![(thread::FIDELITY_BASE_Phase, 0)],
-    ] {
-        m.push(Core::Math, thread_word(&entry)?);
-    }
-    // A staged operand's page is published by the packer (T2) before the
-    // unpacker reads it.
-    for (cb, staged) in [(cb_a, stage_a), (cb_b, stage_b)] {
-        if staged {
-            m.push(Core::Unpack, MirOp::CbWait { cb, n: 1 });
-        }
-    }
-    // `_llk_unpack_matmul_mop_config_` for a full four-face tile: `SrcB`
-    // (unpacker 1) takes input 0 with no tile step, `SrcA` (unpacker 0) input
-    // 1. One `UNPACR*_TILE_INC` per operand lands all four faces, and the
-    // instruction's data-valid hands the bank to the Matrix Unit.
-    for (unit, cb, dtype) in [(1u8, cb_a, dt_a), (0u8, cb_b, dt_b)] {
-        m.push(
-            Core::Unpack,
-            MirOp::UnpackConfig {
-                unit,
-                to_src: true,
-                dtype,
-                haloize: false,
-                add_dest_cntr: false,
-                ch1_z_stride: 0,
-            },
-        );
-        push_unpack_base(m, cb, unit, 0, None)?;
-        m.push(
-            Core::Unpack,
-            MirOp::Unpacr {
-                unit,
-                count: TILE_ELEMENTS,
-                flip: true,
-            },
-        );
-    }
-    // `_llk_math_matmul_init_` ends with `_reset_counters_<SET_ABD_F>`, and
-    // `_llk_math_matmul_tile_` runs one image per fidelity phase.
-    m.push(
-        Core::Math,
-        MirOp::Setrwc {
-            src_a: 0,
-            src_b: 0,
-            dst: 0,
-            flip_src_a: false,
-            flip_src_b: false,
-            dst_cr: false,
-        },
-    );
-    for phase in 0..phases {
-        for addr_mod in QUASAR_MATMUL_REPLAY {
-            m.push(
-                Core::Math,
-                MirOp::Mvmul {
-                    reg: base,
-                    at: 0,
-                    addr_mod,
-                    flip_a: false,
-                    flip_b: false,
-                    b_transpose: false,
-                    src_banks: 3,
-                },
-            );
-        }
-        let tile_done = phase + 1 == phases;
-        m.push(
-            Core::Math,
-            MirOp::Mvmul {
-                reg: base,
-                at: 0,
-                addr_mod: if tile_done {
-                    QUASAR_MATMUL_AM_TILE
-                } else {
-                    QUASAR_MATMUL_AM_PHASE
-                },
-                // The tile's last `MVMUL` clears the `SrcA` valid
-                // (`p_setrwc::CLR_A`), letting the next unpack overwrite it.
-                flip_a: tile_done,
-                flip_b: false,
-                b_transpose: false,
-                src_banks: 3,
-            },
-        );
-    }
-    // The Matrix Unit's writes are still in flight, so the accumulator is not
-    // readable (the pack follows on T2) until it drains.
-    m.push(Core::Math, MirOp::WaitMatrix);
-    for (cb, staged) in [(cb_a, stage_a), (cb_b, stage_b)] {
-        if staged {
-            m.push(Core::Unpack, MirOp::CbPop { cb, n: 1 });
-        }
-    }
-    // `_llk_math_matmul_tile_` ends with `SETRWC(CLR_B, 0, 0, SET_ABD_F)`: the
-    // tile's last `MVMUL` cleared `SrcA`'s valid, and this clears `SrcB`'s, so
-    // the next unpack owns both banks. Without the clear a following matmul
-    // takes the bank's still-asserted valid as fresh data and reads whatever
-    // the previous tile left there.
-    m.push(
-        Core::Math,
-        MirOp::Setrwc {
-            src_a: 0,
-            src_b: 0,
-            dst: 0,
-            flip_src_a: false,
             flip_src_b: true,
             dst_cr: false,
         },
@@ -9115,31 +8837,6 @@ fn const_residue(k: &Kernel, value: OpId, modulus: i32) -> Option<i32> {
 }
 
 #[allow(clippy::too_many_arguments)]
-/// The segments that read a cb, as a bitmask (bit 0 reader, 1 compute, 2
-/// writer): the segmented program the movers emit is reader text, then
-/// `EndReader`, compute text, `EndCompute`, writer text. A read is a load
-/// out of the cb, a copy out of it, or a collective over it; writes
-/// (stores, pushes, fills, copies into it) are the ordered circular-buffer operation itself
-/// and do not compete for the front page.
-fn cb_read_segments(k: &Kernel, cb: OpId) -> u32 {
-    let mut segment = 0u32;
-    let mut mask = 0u32;
-    for (_, op) in k.ops() {
-        match *op {
-            Op::EndReader => segment = 1,
-            Op::EndCompute => segment = 2,
-            Op::Load { buffer, .. } if buffer == cb => mask |= 1 << segment,
-            Op::Copy { src, .. } if src == cb => mask |= 1 << segment,
-            Op::Expand { src, .. } | Op::ExpandPull { src, .. } if src == cb => {
-                mask |= 1 << segment
-            }
-            Op::Roll { src, .. } if src == cb => mask |= 1 << segment,
-            _ => {}
-        }
-    }
-    mask
-}
-
 fn copy_to(
     k: &Kernel,
     plan: &Plan,
@@ -9147,7 +8844,7 @@ fn copy_to(
     loops: &[OpId],
     m: &mut MachineKernel,
     core: Core,
-    at: OpId,
+    _at: OpId,
     dst: OpId,
     src: OpId,
     dst_offset: OpId,
@@ -11136,7 +10833,6 @@ fn expand_to(
 /// (`noc_nonblocking_api.h:176`: `(buf << NOC_CMD_BUF_OFFSET_BIT) + addr`);
 /// here the program's NIU base in `t5` is biased instead, because a copy's
 /// mover pool has no register to spare and `addi` needs none.
-const CMD_BUF_WRITE: u32 = 0;
 const CMD_BUF_READ: u32 = 1;
 const CMD_BUF_AT: u32 = 3;
 
@@ -11223,17 +10919,17 @@ fn emit_mcast_request(
     linked: bool,
 ) -> Result<(), ttStatus> {
     use tt_isa::arch::blackhole::noc::niu::initiator;
-    /// `CMD_WR | RESP_MARKED | BRCST_PACKET | VC_STATIC | PATH_RESERVE |
-    /// STATIC_VC(4)`: tt-metal's multicast fast write (`noc_nonblocking_api.h`,
-    /// `ncrisc_noc_fast_write` with `mcast` set), with `NOC_MULTICAST_WRITE_VC`
-    /// = 4 as the static channel (`dataflow_api_common.h:58`).
-    ///
-    /// `BRCST_XY` is left at zero — an x-major tree — for every rectangle.
-    /// tt-metal sets it from the caller's `multicast_mode`
-    /// (`firmware/src/tt-1xx/blackhole/noc.c:241`), but it picks the tree's
-    /// shape and not its recipients, and ttsim refuses the bit outright
-    /// (`noc_cmd_ctrl: noc_ctrl=0x181b2`). The shape is a routing choice to
-    /// revisit when the simulator models it.
+    // `CMD_WR | RESP_MARKED | BRCST_PACKET | VC_STATIC | PATH_RESERVE |
+    // STATIC_VC(4)`: tt-metal's multicast fast write (`noc_nonblocking_api.h`,
+    // `ncrisc_noc_fast_write` with `mcast` set), with `NOC_MULTICAST_WRITE_VC`
+    // = 4 as the static channel (`dataflow_api_common.h:58`).
+    //
+    // `BRCST_XY` is left at zero — an x-major tree — for every rectangle.
+    // tt-metal sets it from the caller's `multicast_mode`
+    // (`firmware/src/tt-1xx/blackhole/noc.c:241`), but it picks the tree's
+    // shape and not its recipients, and ttsim refuses the bit outright
+    // (`noc_cmd_ctrl: noc_ctrl=0x181b2`). The shape is a routing choice to
+    // revisit when the simulator models it.
     // Test-only, like `SKAM_NO_FENCE`: dropping the link is the control that
     // tells a linked-chain stall from every other wait in the send.
     let linked = linked && std::env::var_os("SKAM_NO_LINKED").is_none();
@@ -12292,11 +11988,11 @@ fn emit_request_quasar(
     use crate::quasar_mover::{
         MISC_WRITE, READ_BUFFER, REQ_VC, RESP_VC_READ, RESP_VC_WRITE, WRITE_BUFFER, register,
     };
-    if bytes == 0 || bytes > crate::quasar_mover::Mover::MAX_BYTES {
+    if bytes == 0 || bytes > crate::quasar_mover::MAX_BYTES {
         eprintln!(
             "libskamandros: {}: Quasar request of {bytes} bytes from cb {cb:?} (block {block}, page register {page}) is outside 1..={}",
             ttStatus::TT_ERROR_NOC_REQUEST_BYTES,
-            crate::quasar_mover::Mover::MAX_BYTES
+            crate::quasar_mover::MAX_BYTES
         );
         return Err(ttStatus::TT_ERROR_NOC_REQUEST_BYTES);
     }
@@ -12338,7 +12034,6 @@ fn emit_request_quasar(
         register::RESP_VC,
         if inbound { RESP_VC_READ } else { RESP_VC_WRITE },
     )?;
-    let (lo_arg, hi_arg) = (block, block + 4);
     // A parameter is one base and one page: the address is resolved on the
     // core from the page index and the head's channel table. See
     // [`interleaved_address`].
@@ -12865,7 +12560,7 @@ copy 32,32 %out [1] = %bo [0]
         k.verify().expect("it verifies");
         let k = crate::mover::add_movers(&k).expect("the movers are added");
         let mut m = k.lower().expect("it lowers");
-        crate::optimize::reg_sync(&mut m);
+        crate::optimize::reg_sync(&mut m).expect("the syncs are placed");
         let ops: Vec<(Core, MirOp)> = m.ops.clone();
         let pack = ops
             .iter()
