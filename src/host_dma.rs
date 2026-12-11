@@ -685,7 +685,6 @@ impl Device {
                 dm::READ_FAST,
                 dm::WRITE_NOC,
                 dm::CAPS,
-                dm::ENCODE_KEY,
             ] {
                 self.write32(mover.at(word), 0)?;
             }

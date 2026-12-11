@@ -8931,3 +8931,29 @@ whose only method was `program_l1_offsets`, plus `dispatch::record_at` (→
 
 Datum: `cargo build --lib` 0 warnings; sim `--tests` 238/20/4/1 green
 (`error_reasons` 16 unchanged).
+
+### The data mover runs the five entries the host sends
+
+`firmware/src/mover.rs` was a general data-mover interpreter: encoded reads
+(two undeclared features, so statically unreachable), paired lists, `CALL`
+trace replay with its chunker, op records expanded on the tile, kernel
+launch/wait, barriers, pokes, fills, tilize/untilize, index picks and word
+copies. This driver's host emits exactly `LIST` + `READ`/`WRITE`,
+`HOST_READ`/`HOST_WRITE` and `WAIT` (`src/host_dma.rs`; grep `dm::op::` over
+`src/`). Everything else was a second, untested mover behind the same decoder.
+
+The file is now the five entries and their two issue paths: `exec` decodes and
+runs `Move`, `Wait` and `Host`, and refuses any other `Entry` by name
+(`dm::error::OP`). Deleted with their helpers: the encoded-read path and its
+seed/guard/trace-domain flip, `PAIR`/`PAIR_CALL`, `CALL` and its chunk replay,
+record expansion (`record_entry`/`run_record`/`poke_run`), kernel
+launch/wait, barrier, poke, fill, tilize/untilize, index pick and copy-words.
+`run_list_at` lost the `PAIR`/`CALL` special cases, the main loop its
+`SHARED`/`CALL` arms, and `run_entries` its record branch (every entry is one
+entry). The host's `ENCODE_KEY` mailbox write went with the encoded read.
+
+`firmware/src/mover.rs` 1326 → 409 lines. The image is smaller and has one list
+path instead of three.
+
+Datum: sim `--tests` 238/20/4/1 green (`error_reasons` 16 unchanged); the sim
+download/copy tests are the ones that run `dm_b`/`dm_nc`.
