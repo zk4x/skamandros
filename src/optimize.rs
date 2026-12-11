@@ -14,7 +14,7 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
-use crate::mir::{Core, Dst, MachineKernel, MirOp};
+use crate::mir::{Core, Dst, MachineKernel, MirOp, Target};
 use crate::status::ttStatus;
 
 /// The three compute cores, as 0/1/2: the movers have no `Dst` accesses.
@@ -1229,6 +1229,135 @@ pub fn reg_sync(m: &mut MachineKernel) -> Result<(), ttStatus> {
         .collect();
     m.ops = inits.into_iter().chain(ops).collect();
     Ok(())
+}
+
+/// Give each unpack tile its own config context, tt-metal's double buffer.
+///
+/// tt-metal writes **both** operands' base addresses into the current context
+/// (`_llk_unpack_configure_addresses_(address_b, address_a, cfg)`,
+/// `llk_unpack_AB_matmul.h:379`), issues the tile's `UNPACR` + MOP, and only
+/// then flips the context (`switch_config_context`, `cunpack_common.h:163-181`).
+/// The two base words are `THCON_SEC{n}_REG3_Base_address` and
+/// `..._Base_cntx1_address`, and the `UNPACR` reads the second when its `Set
+/// OvrdThreadId` operand (this IR's `multi_context_mode`) is set and the
+/// thread's `UNPACK_MISC_CFG_CfgContextOffset` is 1 (ttsim
+/// `tensix.cpp:2798-2803, 2893-2897`).
+///
+/// A tile in the lowering's stream is the pair of base writes whose unpackers
+/// differ — A (unpacker 1) then B (unpacker 0) — so the pass groups exactly
+/// that pair, writes both into the same context, and switches once at the group
+/// head. The pin's drain moves with it: one full `WaitUnpacker` per tile (both
+/// units) replaces the per-page drains, because the switch must not overtake
+/// the tile's `UNPACR`s. That is tt-metal's per-tile `wait_for_next_context`,
+/// expressed with the one wait this ISA/IR has.
+///
+/// [`crate::encode`] programs both contexts of the unpack config words, so the
+/// format a tile's `UNPACR` reads is present whichever context it lands in.
+pub fn unpack_context(m: &mut MachineKernel) {
+    use tt_isa::arch::blackhole::backend::{block, cond};
+    use tt_isa::cfg::blackhole::thcon;
+    if m.target != Target::Blackhole {
+        return;
+    }
+    let bases = [
+        thcon::THCON_SEC0_REG3_Base_address.addr32(),
+        thcon::THCON_SEC1_REG3_Base_address.addr32(),
+    ];
+    // The five ops the lowering emits for one unpack base: the staged value,
+    // its drain, the `WRCFG` and the `Nop` the config bank needs.
+    let base_write_at = |m: &MachineKernel, i: usize| -> Option<(u16, usize)> {
+        let MirOp::SetDmaReg {
+            value,
+            high: false,
+        } = m.ops.get(i)?.1
+        else {
+            return None;
+        };
+        let Some(MirOp::SetDmaReg {
+            value: high_value,
+            high: true,
+        }) = m.ops.get(i + 1).map(|e| e.1)
+        else {
+            return None;
+        };
+        if high_value != value {
+            return None;
+        }
+        let Some(MirOp::Stallwait { block: b, cond: c }) = m.ops.get(i + 2).map(|e| e.1) else {
+            return None;
+        };
+        if b != block::CONFIG || c != cond::SCALAR_OUTSTANDING {
+            return None;
+        }
+        let Some(MirOp::Wrcfg { input, cfg }) = m.ops.get(i + 3).map(|e| e.1) else {
+            return None;
+        };
+        if input != crate::encode::BASE_GPR as u8 || !bases.contains(&cfg) {
+            return None;
+        }
+        if !matches!(m.ops.get(i + 4).map(|e| e.1), Some(MirOp::Nop)) {
+            return None;
+        }
+        Some((cfg, i + 5))
+    };
+    // Rewrite the `WRCFG` of one five-op base write to the selected context.
+    let rewrite = |ops: &[(Core, MirOp)], core: Core, cfg: u16, context: u16| -> Vec<(Core, MirOp)> {
+        ops.iter()
+            .enumerate()
+            .map(|(k, &(_, op))| {
+                let op = if k == 3 {
+                    MirOp::Wrcfg {
+                        input: crate::encode::BASE_GPR as u8,
+                        cfg: cfg + context,
+                    }
+                } else {
+                    op
+                };
+                (core, op)
+            })
+            .collect()
+    };
+    let mut out: Vec<(Core, MirOp)> = Vec::with_capacity(m.ops.len());
+    let mut i = 0;
+    // The context the unpacker is reading; the prologue selects 0.
+    let mut context = 0u16;
+    // The first tile writes context 0 with no switch, as tt-metal's
+    // `unp_cfg_context` starts there.
+    let mut first_tile = true;
+    while i < m.ops.len() {
+        let Some((cfg, end)) = base_write_at(m, i) else {
+            out.push(m.ops[i]);
+            i += 1;
+            continue;
+        };
+        let core = m.ops[i].0;
+        // A tile is the pair of base writes the lowering emits together
+        // (`unpack_bases_together`): `SrcB` then `SrcA`.
+        if let Some((other_cfg, end2)) = base_write_at(m, end) {
+            if first_tile {
+                first_tile = false;
+            } else {
+                context ^= 1;
+                out.push((
+                    core,
+                    MirOp::ThreadWord {
+                        addr: tt_isa::cfg::blackhole::thread::UNPACK_MISC_CFG_CfgContextOffset_0
+                            .addr32(),
+                        value: if context == 0 { 0x0000 } else { 0x0101 },
+                    },
+                ));
+            }
+            out.extend(rewrite(&m.ops[i..end], core, cfg, context));
+            out.extend(rewrite(&m.ops[end..end2], m.ops[end].0, other_cfg, context));
+            i = end2;
+            continue;
+        }
+        // A lone base write (the packer's, or a one-operand program) lands in
+        // the selected context as it is.
+        out.extend(rewrite(&m.ops[i..end], core, cfg, context));
+        i = end;
+    }
+    m.ops = out;
 }
 
 /// Collapse every run of identical consecutive row triples into one body plus a

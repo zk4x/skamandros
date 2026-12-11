@@ -206,6 +206,8 @@ pub(crate) fn passes(machine: &mut MachineKernel) -> Result<(), ttStatus> {
     // reads the loop positions for `Dst` liveness and before `deadlock` walks
     // the same loops. Nothing this pass touches names a `Dst` or a lane.
     machine.licm()?;
+    // Each unpack tile gets its own config context, tt-metal's double buffer.
+    crate::optimize::unpack_context(machine);
     // Allocation runs on the lowering's own order, where a section's read
     // follows its write, so a `Dst` slot is reused across sections. `reg_sync`
     // then derives the circular-buffer operations from the physical slots, so every reuse the

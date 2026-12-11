@@ -310,6 +310,12 @@ fn encode_int(
         // the unpacker and packer programs used to refuse it only because no
         // program had asked them to store.
         MirOp::Sw { value, base, at } => out.rv(rv::sw(value, base, at)),
+        // `SETC16`: one whole `ThreadConfig` word. Plain for every role, like
+        // the store above; the unpacker's `CfgContextOffset` switch is one.
+        MirOp::ThreadWord { addr, value } => out.push(
+            backend::set_thread_entry(addr, value)
+                .map_err(|_| ttStatus::TT_ERROR_STALLWAIT)?,
+        ),
         // A kernel semaphore written by the NoC: tt-metal's
         // `noc_semaphore_wait` / `noc_semaphore_wait_min`, whose every poll
         // invalidates the L0 data cache first (`dataflow_api.h:2114-2154`).
@@ -1537,11 +1543,15 @@ fn unpack_config(
     let fmt = l1_format(dtype);
     let dst = dst_format(dst_is_16_bit);
     config_set(words, thcon::THCON_SEC0_REG7_Offset_address, 0)?;
+    config_set(words, thcon::THCON_SEC0_REG7_Offset_cntx1_address, 0)?;
     config_set(words, thcon::THCON_SEC0_REG5_Tile_x_dim_cntx0, elements)?;
+    config_set(words, thcon::THCON_SEC0_REG5_Tile_x_dim_cntx1, elements)?;
     config_set(words, thcon::THCON_SEC0_REG2_Out_data_format, dst)?;
     config_set(words, thcon::THCON_SEC0_REG2_Ovrd_data_format, 0)?;
     config_set(words, thcon::THCON_SEC0_REG2_Unpack_if_sel_cntx0, 1)?;
+    config_set(words, thcon::THCON_SEC0_REG2_Unpack_if_sel_cntx1, 1)?;
     config_set(words, thcon::THCON_SEC0_REG2_Disable_zero_compress_cntx0, 1)?;
+    config_set(words, thcon::THCON_SEC0_REG2_Disable_zero_compress_cntx1, 1)?;
     config_set(words, thcon::THCON_SEC0_REG2_Haloize_mode, 0)?;
     config_set(words, thcon::THCON_SEC0_REG2_Tileize_mode, 0)?;
     config_set(words, thcon::THCON_SEC0_REG2_Throttle_mode, 0)?;
@@ -1552,6 +1562,11 @@ fn unpack_config(
     config_set(
         words,
         thcon::THCON_SEC0_REG5_Dest_cntx0_address,
+        dst_address(dst_row),
+    )?;
+    config_set(
+        words,
+        thcon::THCON_SEC0_REG5_Dest_cntx1_address,
         dst_address(dst_row),
     )?;
     config_set(words, unpack1::UNP0_ADDR_CTRL_XY_REG_1_Ystride, 0)?;
@@ -1638,16 +1653,21 @@ fn src_unpack_config(
     let span = match unit {
         0 => {
             config_set(words, thcon::THCON_SEC0_REG7_Offset_address, 0)?;
+            config_set(words, thcon::THCON_SEC0_REG7_Offset_cntx1_address, 0)?;
             config_set(words, thcon::THCON_SEC0_REG5_Tile_x_dim_cntx0, 16)?;
+            config_set(words, thcon::THCON_SEC0_REG5_Tile_x_dim_cntx1, 16)?;
             config_set(words, thcon::THCON_SEC0_REG2_Out_data_format, out)?;
             config_set(words, thcon::THCON_SEC0_REG2_Unpack_if_sel_cntx0, 0)?;
+            config_set(words, thcon::THCON_SEC0_REG2_Unpack_if_sel_cntx1, 0)?;
             config_set(words, thcon::THCON_SEC0_REG2_Disable_zero_compress_cntx0, 1)?;
+            config_set(words, thcon::THCON_SEC0_REG2_Disable_zero_compress_cntx1, 1)?;
             config_set(words, thcon::THCON_SEC0_REG2_Haloize_mode, haloize)?;
             if dtype == DType::Bf4 {
                 config_set(words, thcon::THCON_SEC0_REG2_Force_shared_exp, 1)?;
                 config_set(words, unpack0::UNP0_FORCED_SHARED_EXP_shared_exp, 129)?;
             }
             config_set(words, thcon::THCON_SEC0_REG5_Dest_cntx0_address, 64)?;
+            config_set(words, thcon::THCON_SEC0_REG5_Dest_cntx1_address, 64)?;
             config_set(
                 words,
                 unpack0::UNP0_ADD_DEST_ADDR_CNTR_add_dest_addr_cntr,
@@ -1667,6 +1687,7 @@ fn src_unpack_config(
             // `Offset_address` cannot be written (reset zero).
             config_set(words, thcon::THCON_SEC1_REG2_Out_data_format, out)?;
             config_set(words, thcon::THCON_SEC1_REG2_Disable_zero_compress_cntx0, 1)?;
+            config_set(words, thcon::THCON_SEC1_REG2_Disable_zero_compress_cntx1, 1)?;
             config_set(words, thcon::THCON_SEC1_REG2_Haloize_mode, haloize)?;
             if dtype == DType::Bf4 {
                 config_set(words, thcon::THCON_SEC1_REG2_Force_shared_exp, 1)?;

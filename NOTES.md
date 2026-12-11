@@ -9298,3 +9298,40 @@ standalone, and a generated file is not source.
   cases, plain `ssm_norm_silu`) are now `sim_gap` entries, as
   `programs/qwen_small.md` already recorded; the card is the oracle.
   `cargo test --test qwen_small_e2e` on the sim: **1 passed**.
+
+### tt-metal's two-context unpack: both bases per tile, no per-tile drain (card 0.166 ms)
+
+The double buffer failed before because the pass alternated a *single* base
+write, so one unit's base landed in a context the other unit was reading, and
+because the pass removed the lowering's drain on a per-unit write that shared
+the config bank. tt-metal writes **both** operands' bases, into the context the
+other tile is not unpacking from, after one drain
+(`_llk_unpack_configure_addresses_(address_b, address_a, cfg)`,
+`llk_unpack_AB_matmul.h:379,389-427`).
+
+Implemented as the lowering plus the pass:
+
+- `lower::unpack_bases_together` writes `SrcB`'s base then `SrcA`'s every time
+  either page changes, with no per-tile `WaitUnpacker`; that pair is the tile.
+- `optimize::unpack_context` toggles `UNPACK_MISC_CFG_CfgContextOffset_0`
+  (`0x0000`/`0x0101`) once per pair and writes both bases into the selected
+  context (`THCON_SEC{n}_REG3_Base_address + context`). The prologue's context
+  is 0, so the first tile needs no switch.
+- `lower::unpack_config_cached`: the unpack format bank is written once per
+  unit, not per face (`_llk_unpack_hw_configure_`, `cunpack_common.h:899-919`).
+
+Datums, same tree: sim `--tests --test-threads=1` **e2e 141 passed, 0 failed**
+(lib 238 passed; `error_reasons` is the known 16 `abi.rs` rows), focused
+`matmul_runs_on_the_simulator`, both rope cases and the transpose green. Card
+row (`the_benchmark_row_runs_at_its_own_tiling`, 640x1536x1536, 12x10):
+**0.166 ms / 18.19 TFLOP/s**, second run 0.169/17.87; before this change
+0.181 ms / 16.71 TFLOP/s. The 8-run spread is ~2%, so the gain is ~7%: the
+drain and the per-face config are real but small.
+
+The remaining gap to tt-metal's 139.82 TFLOP/s is not the unpack drain: tt-metal
+runs the tile through the MOP expander (`TT_MOP(0, ct_dim-1, ...)`,
+`llk_unpack_AB_matmul.h:453`), one `UNPACR`/`MVMUL` instruction repeated by the
+hardware, while this lowering issues every face and every tile from the RISC
+thread (~0.44 us, ~590 cycles per k tile, against a ~8-cycle math bound). The
+MOP expander is configured in the mailbox but no `MirOp`/encoding emits the
+`MOP` instruction; that is the next change, and it is a new ISA op.

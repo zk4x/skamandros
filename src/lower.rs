@@ -4427,6 +4427,7 @@ fn emit_cb_base(
     offset: u32,
     extra: Option<u8>,
     unpack_unit: Option<u8>,
+    wait: bool,
 ) -> Result<(), ttStatus> {
     use tt_isa::arch::blackhole::backend::{block, cond};
     if offset % 16 != 0 {
@@ -4434,9 +4435,11 @@ fn emit_cb_base(
     }
     let units = offset / 16;
     let cb_at = i32::from(cb.0) * crate::riscv::cb::STRIDE as i32;
-    match unpack_unit {
-        Some(unit) => m.push(core, MirOp::WaitUnpacker { unit }),
-        None => m.push(core, MirOp::WaitPacker),
+    if wait {
+        match unpack_unit {
+            Some(unit) => m.push(core, MirOp::WaitUnpacker { unit }),
+            None => m.push(core, MirOp::WaitPacker),
+        }
     }
     // A run-time page index names a register the caller may also have named as
     // the address accumulator, so copy it to `T1` first. The address build
@@ -4586,28 +4589,23 @@ fn emit_cb_base(
     Ok(())
 }
 
-/// [`push_unpack_base`] only when the page the unpacker is pointed at changes.
+
+/// Emit `cfg` for its unit only when that unit's unpack config changes.
 ///
-/// The base is the unit's own `Config` word, and the face is
-/// `SETADCZW`'s: a tile's four A faces and eight B faces all read one page, so
-/// the plain sequence rewrote the same base (two `SETDMAREG`s, a `WRCFG` and
-/// two `CONFIG_BUSY` stalls) ten times per 32x32x32 product. tt-metal's
-/// `_llk_unpack_AB_matmul_` programs the base once per tile and walks the faces
-/// with the address modifier (`llk_unpack_AB_matmul.h:261-330`).
-fn unpack_base_cached(
-    m: &mut MachineKernel,
-    cache: &mut [Option<(Cb, u32, Option<u8>)>; 2],
-    cb: Cb,
-    unit: u8,
-    offset: u32,
-    extra: Option<u8>,
-) -> Result<(), ttStatus> {
-    let key = (cb, offset, extra);
-    if cache[usize::from(unit)] != Some(key) {
-        push_unpack_base(m, cb, unit, offset, extra)?;
-        cache[usize::from(unit)] = Some(key);
+/// tt-metal configures the unpacker's format bank once
+/// (`_llk_unpack_hw_configure_`, `cunpack_common.h:899-919`) and then walks a
+/// tile with address modifiers; re-writing the bank per face is a dozen
+/// `SETDMAREG`/`WRCFG`/stall instructions per group the hardware does not ask
+/// for. The config is constant across a matmul unless the operand's dtype or
+/// the `Dst` row changes.
+fn unpack_config_cached(m: &mut MachineKernel, cache: &mut [Option<MirOp>; 2], cfg: MirOp) {
+    let MirOp::UnpackConfig { unit, .. } = cfg else {
+        return;
+    };
+    if cache[usize::from(unit)] != Some(cfg) {
+        m.push(Core::Unpack, cfg);
+        cache[usize::from(unit)] = Some(cfg);
     }
-    Ok(())
 }
 
 /// Point the unpacker at a cb page: the Blackhole instruction sequence, or
@@ -4637,7 +4635,63 @@ pub(crate) fn push_unpack_base(
         1 => thcon::THCON_SEC1_REG3_Base_address.addr32(),
         _ => return Err(ttStatus::TT_ERROR_UNPACR),
     };
-    emit_cb_base(m, Core::Unpack, cb, cfg, offset, extra, Some(unit))
+    emit_cb_base(m, Core::Unpack, cb, cfg, offset, extra, Some(unit), true)
+}
+
+/// As [`push_unpack_base`], with the drain already emitted by the caller (a
+/// tile writes both operands' bases after one drain, as tt-metal's
+/// `_llk_unpack_configure_addresses_` does).
+fn push_unpack_base_quiet(
+    m: &mut MachineKernel,
+    cb: Cb,
+    unit: u8,
+    offset: u32,
+    extra: Option<u8>,
+) -> Result<(), ttStatus> {
+    use tt_isa::cfg::blackhole::thcon;
+    let cfg = match unit {
+        0 => thcon::THCON_SEC0_REG3_Base_address.addr32(),
+        1 => thcon::THCON_SEC1_REG3_Base_address.addr32(),
+        _ => return Err(ttStatus::TT_ERROR_UNPACR),
+    };
+    emit_cb_base(m, Core::Unpack, cb, cfg, offset, extra, Some(unit), false)
+}
+
+/// Write both operands' base addresses of a tile, in tt-metal's order
+/// (`_llk_unpack_configure_addresses_(address_b, address_a, cfg)`,
+/// `llk_unpack_AB_matmul.h:379`): one drain, then `SrcB`'s base, then
+/// `SrcA`'s. The pair is written when *either* operand's page changes, so a
+/// tile never leaves one unit pointing at a stale context word.
+fn unpack_bases_together(
+    m: &mut MachineKernel,
+    cache: &mut [Option<(Cb, u32, Option<u8>)>; 2],
+    a: (Cb, u32, Option<u8>),
+    b: (Cb, u32, Option<u8>),
+) -> Result<(), ttStatus> {
+    if cache[1] == Some(a) && cache[0] == Some(b) {
+        return Ok(());
+    }
+    if m.target != Target::Blackhole {
+        // Quasar names the page in a buffer descriptor; there is no base word
+        // to pair.
+        if cache[1] != Some(a) {
+            push_unpack_base(m, a.0, 1, a.1, a.2)?;
+            cache[1] = Some(a);
+        }
+        if cache[0] != Some(b) {
+            push_unpack_base(m, b.0, 0, b.1, b.2)?;
+            cache[0] = Some(b);
+        }
+        return Ok(());
+    }
+    // No per-tile drain: the pair goes into the context the previous tile is
+    // not unpacking from, which is tt-metal's `wait_for_next_context(2)` with
+    // two contexts in flight (`llk_unpack_AB_matmul.h:389-427`).
+    push_unpack_base_quiet(m, a.0, 1, a.1, a.2)?;
+    push_unpack_base_quiet(m, b.0, 0, b.1, b.2)?;
+    cache[1] = Some(a);
+    cache[0] = Some(b);
+    Ok(())
 }
 
 /// Point the packer at a cb page: the Blackhole instruction sequence, or
@@ -4661,6 +4715,7 @@ pub(crate) fn push_pack_base(
         offset,
         extra,
         None,
+        true,
     )
 }
 
@@ -12885,6 +12940,8 @@ fn matmul_tile(
     let mut math_scratch: Vec<MirOp> = Vec::new();
     // The page each unpacker is already pointed at (unit 1 = A, unit 0 = B).
     let mut base_cache: [Option<(Cb, u32, Option<u8>)>; 2] = [None, None];
+    // The unpack config each unit is already carrying.
+    let mut cfg_cache: [Option<MirOp>; 2] = [None, None];
     // Both operands packed (`Bfp8_b`/`Bfp4_b`) is tt-metal's BFLOAT8_B row:
     // LoFi, one fidelity phase, not four (`GEMM_FLOPS.md:281`). A mixed
     // product (a `bf16` activation by an `bf8` weight) is not that row: the
@@ -12967,6 +13024,7 @@ fn matmul_tile(
     }
     for fi in 0..2u32 {
         for kk in 0..2u32 {
+            unpack_bases_together(m, &mut base_cache, (cb_a, page_a, extra_a), (cb_b, page_b, extra_b))?;
             m.push(
                 Core::Unpack,
                 MirOp::Setadczw {
@@ -12976,8 +13034,9 @@ fn matmul_tile(
                     z1: None,
                 },
             );
-            m.push(
-                Core::Unpack,
+            unpack_config_cached(
+                m,
+                &mut cfg_cache,
                 MirOp::UnpackConfig {
                     unit: 1,
                     to_src: true,
@@ -12987,7 +13046,6 @@ fn matmul_tile(
                     ch1_z_stride: 0,
                 },
             );
-            unpack_base_cached(m, &mut base_cache, cb_a, 1, page_a, extra_a)?;
             m.push(
                 Core::Unpack,
                 MirOp::Unpacr {
@@ -13013,8 +13071,9 @@ fn matmul_tile(
                     z1: None,
                 },
             );
-            m.push(
-                Core::Unpack,
+            unpack_config_cached(
+                m,
+                &mut cfg_cache,
                 MirOp::UnpackConfig {
                     unit: 0,
                     to_src: true,
@@ -13024,7 +13083,6 @@ fn matmul_tile(
                     ch1_z_stride: 0,
                 },
             );
-            unpack_base_cached(m, &mut base_cache, cb_b, 0, page_b, extra_b)?;
             m.push(
                 Core::Unpack,
                 MirOp::Unpacr {
@@ -13059,7 +13117,6 @@ fn matmul_tile(
                     z1: None,
                 },
             );
-            unpack_base_cached(m, &mut base_cache, cb_b, 0, page_b, extra_b)?;
             m.push(
                 Core::Unpack,
                 MirOp::Unpacr {
