@@ -8666,3 +8666,9 @@ module change, queue wait (device):          median 15.393 us
 the first gate. The record is 32 B larger (the 32-byte header versus the old
 12-byte tag+generation at the slot base), but it is one store and one fence
 fewer; the submit fell from 6.83 to 6.26 us.
+
+A follow-up deletes the worker's slot `write_done`: the host's
+`Pending::slot` names the dispatcher tile and a worker is joined through its
+NoC report, so the worker's copy was never read. Card, same test:
+median 23.664 us (enqueue 6.296, wait 15.178), still under the bar; sim e2e
+141/0.
