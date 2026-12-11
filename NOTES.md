@@ -9335,3 +9335,32 @@ hardware, while this lowering issues every face and every tile from the RISC
 thread (~0.44 us, ~590 cycles per k tile, against a ~8-cycle math bound). The
 MOP expander is configured in the mailbox but no `MirOp`/encoding emits the
 `MOP` instruction; that is the next change, and it is a new ISA op.
+
+### MOP is the missing op: the ISA encoders exist, MirOp now carries them
+
+tt-metal runs the matmul inner loop through the MOP expander, not from the
+RISC: `TT_MOP(0, ct_dim-1, 0)` repeats one instruction with the address
+modifier advancing the face (`llk_unpack_AB_matmul.h:453`), and the math
+loads an 8-16 `MVMUL` replay buffer and runs it with `TT_MOP(1,0,0)`
+(`ckernel_template.h:350-370`). This lowering issues every face itself, which
+is the ~0.44 us per k tile measured on the row against tt-metal's ~0.065 us.
+
+The ISA side already exists and is confirmed on silicon and ttsim
+(`tt-isa::isa::blackhole::defs::MOP`/`MOP_CFG`, test
+`step36_mop.rs::a_mop_expands_as_the_page_models_it`). Added, this turn:
+
+- `tt-isa` `backend::mop`/`backend::mop_cfg` wrappers (commit `b5d7c10`).
+- `MirOp::Mop { template, count, mask_lo }` and `MirOp::MopCfg { mask_hi }`,
+  encoded through them (`e024c6c43`). They are not constructed yet, so they
+  carry a temporary `allow(dead_code)`; the matmul lowering is their first
+  user.
+
+The expander contract the lowering must satisfy (`ttsim` `mop_expander`,
+`tile.cpp:1812-1822`): the nine words at `TENSIX_MOP_CFG_BASE` (`Arch::
+MOP_CFG_BASE`) are replayed instructions, written by plain RISC stores as
+tt-metal's `ckernel_template::program` does; simple form `template=0` replays
+`mop_cfg[3]` (mask bit 0) or `mop_cfg[7]` (bit 1) per iteration with the
+instruction's `addr_mod` advancing the walk; `template=1` runs the double loop.
+Next unit: write those words for the unpack thread and replace the per-face
+`SETADCZW`+`UNPACR` run with one `UNPACR` + `MOP`, then gate it on the sim
+(ttsim models the expander) before the one card run.
