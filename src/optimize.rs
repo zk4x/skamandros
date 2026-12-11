@@ -1574,6 +1574,8 @@ pub fn verify(m: &MachineKernel) -> Result<(), ttStatus> {
                 MirOp::SetDmaReg { .. }
                 | MirOp::Wrcfg { .. }
                 | MirOp::Stallwait { .. }
+                | MirOp::Mop { .. }
+                | MirOp::MopCfg { .. }
                 | MirOp::WaitUnpacker { .. }
                 | MirOp::WaitPacker
                 | MirOp::Nop => {}

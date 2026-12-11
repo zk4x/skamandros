@@ -1130,6 +1130,17 @@ fn encode_unpack(
                     backend::stallwait(block, cond).map_err(|_| ttStatus::TT_ERROR_STALLWAIT)?,
                 );
             }
+            MirOp::Mop {
+                template,
+                count,
+                mask_lo,
+            } => out.push(
+                backend::mop(u32::from(template), u32::from(count), u32::from(mask_lo))
+                    .map_err(|_| ttStatus::TT_ERROR_STALLWAIT)?,
+            ),
+            MirOp::MopCfg { mask_hi } => out.push(
+                backend::mop_cfg(u32::from(mask_hi)).map_err(|_| ttStatus::TT_ERROR_STALLWAIT)?,
+            ),
             MirOp::WaitUnpacker { unit } => {
                 out.push(
                     wait_for_unpacker0(Before::EVERYTHING)
@@ -2630,6 +2641,17 @@ fn encode_pack(
                     backend::stallwait(block, cond).map_err(|_| ttStatus::TT_ERROR_STALLWAIT)?,
                 );
             }
+            MirOp::Mop {
+                template,
+                count,
+                mask_lo,
+            } => out.push(
+                backend::mop(u32::from(template), u32::from(count), u32::from(mask_lo))
+                    .map_err(|_| ttStatus::TT_ERROR_STALLWAIT)?,
+            ),
+            MirOp::MopCfg { mask_hi } => out.push(
+                backend::mop_cfg(u32::from(mask_hi)).map_err(|_| ttStatus::TT_ERROR_STALLWAIT)?,
+            ),
             MirOp::WaitUnpacker { unit } => {
                 out.push(
                     wait_for_unpacker0(Before::EVERYTHING)

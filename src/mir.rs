@@ -645,6 +645,17 @@ pub enum MirOp {
     Wrcfg { input: u8, cfg: u16 },
     /// `STALLWAIT`: hold `block` until `cond` clears.
     Stallwait { block: u32, cond: u32 },
+    #[allow(dead_code)] // Constructed by the matmul MOP lowering (next change).
+    /// `MOP`: run the thread's MOP expander. `template` selects the expander
+    /// form, `count` is one less than the iteration count, and `mask_lo` is the
+    /// low 16 bits of the mask; the high 16 come from [`MirOp::MopCfg`]. The
+    /// layout is `WormholeB0/TensixTile/TensixCoprocessor/MOP.md`, confirmed on
+    /// Blackhole by `crates/tt-tests/tests/step36_mop.rs`.
+    Mop { template: u8, count: u8, mask_lo: u16 },
+    /// `MOP_CFG`: set the high 16 bits of the MOP expander's mask
+    /// (`MOP_CFG.md`).
+    #[allow(dead_code)] // Constructed by the matmul MOP lowering (next change).
+    MopCfg { mask_hi: u16 },
     /// The `STALLWAIT` that drains the unpacker (tt-metal's
     /// `wait_for_unpacker0`, plus `wait_for_unpacker1` for unit 1).
     WaitUnpacker { unit: u8 },
@@ -1472,6 +1483,12 @@ fn write_op(f: &mut dyn fmt::Write, op: &MirOp) -> fmt::Result {
         }
         MirOp::Wrcfg { input, cfg } => write!(f, "wrcfg r{input} cfg{cfg}"),
         MirOp::Stallwait { block, cond } => write!(f, "stallwait {block} {cond}"),
+        MirOp::Mop {
+            template,
+            count,
+            mask_lo,
+        } => write!(f, "mop t{template} n{count} mask {mask_lo:#06x}"),
+        MirOp::MopCfg { mask_hi } => write!(f, "mopcfg {mask_hi:#06x}"),
         MirOp::WaitUnpacker { unit } => write!(f, "waitunpacker u{unit}"),
         MirOp::WaitPacker => write!(f, "waitpacker"),
         MirOp::Nop => write!(f, "nop"),
