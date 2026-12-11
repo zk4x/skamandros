@@ -1234,8 +1234,6 @@ pub(crate) struct Ring {
     pub stride: u32,
     /// Words in one argument array of the slots (the capacity every slot has).
     pub args_words: u32,
-    /// The grid the descriptor's worker lists were staged for.
-    pub grid: [u32; 2],
     /// The module whose L1 tables (mcast sites, coordinate table) this
     /// installation staged. Those tables are host-written once and live
     /// outside the DRAM program record, so a ring may carry a module that has
@@ -1490,10 +1488,6 @@ pub struct Device {
     /// The next ring slot a launch of the installed module fills
     /// (`runtime::dispatch_launch`): `slot = ring_head % depth`.
     ring_head: u32,
-    /// The grid whose worker list and fan-out rectangles this dispatcher's L1
-    /// already holds, so a later launch of the same grid writes none of them.
-    /// Cleared by a new installation, whose staging overwrites the region.
-    root_plan: Option<[u32; 2]>,
     /// The generation last written into each ring slot, and the last one the
     /// host saw acknowledged (0 = none). A slot whose two words agree was
     /// filled and waited for, so it is reusable without a device read; a slot
@@ -1533,12 +1527,6 @@ pub struct Device {
     /// non-dispatchable launch, or a ring replacement that clears the
     /// descriptors) clears this.
     configured: HashSet<NocCoord>,
-    /// The grid-dependent part of a launch's plan: every worker's packed NoC
-    /// endpoint and the fan-out rectangles. Both are a function of the grid
-    /// alone, so a repeated grid (the steady state of a benchmark) reuses
-    /// them instead of rebuilding the list and calling `worker_rectangles`
-    /// every launch.
-    grid_plan: Option<([u32; 2], Vec<u32>, Vec<u32>)>,
     /// Composed launch records: for a (module, parameters, grid, dispatcher)
     /// tuple, the exact bytes the window write sends for the slot's two
     /// argument arrays. A record is the same bytes every launch -- the
@@ -1691,7 +1679,6 @@ impl Device {
             images: None,
             launch_seq: 0,
             ring_head: 0,
-            root_plan: None,
             ring_filled: Vec::new(),
             ring_acked: Vec::new(),
             placed: Vec::new(),
@@ -1700,7 +1687,6 @@ impl Device {
             installed_ring: None,
             backend_released: Vec::new(),
             configured: HashSet::new(),
-            grid_plan: None,
             slot_images: Vec::new(),
             dram_dirty: false,
             installed: None,
@@ -3240,10 +3226,8 @@ impl Device {
     /// Record where the module now staged on this device's tiles leaves room
     /// for a bulk host transfer ([`crate::module::Module::staging_at`]).
     ///
-    /// Written by every install, dispatchable or not: a host-started launch
-    /// (`SKAM_NO_DISPATCH=1`) also leaves its cbs and interface tables in L1,
-    /// so a download after it must stay above them even though
-    /// [`Self::forget_installed`] has dropped the ring bookkeeping.
+    /// Written by every install: the launch leaves its cbs and interface
+    /// tables in L1, so a download after it must stay above them.
     pub fn note_staging(&mut self, at: u32, bytes: u32, program_end: u32, module: u64) {
         self.module_plan = Some(StagedModule {
             staging_at: u64::from(at),
@@ -3313,14 +3297,6 @@ impl Device {
         self.site_count = count;
     }
 
-    /// The tiles no longer hold a complete installation: the next launch has to
-    /// stage it from the host again.
-    pub fn forget_installed(&mut self) {
-        self.installed = None;
-        self.installed_ring = None;
-        self.module_plan = None;
-    }
-
     /// Is `tile`'s dispatcher descriptor staged in the grid-independent form?
     pub(crate) fn is_configured(&self, tile: NocCoord) -> bool {
         self.configured.contains(&tile)
@@ -3335,15 +3311,6 @@ impl Device {
     /// Every tile of `tiles` already holds the grid-independent descriptor.
     pub(crate) fn all_configured(&self, tiles: &[((u32, u32), NocCoord)]) -> bool {
         tiles.iter().all(|(_, tile)| self.configured.contains(tile))
-    }
-
-    /// The cached worker list and fan-out rectangle words for `grid`, if this
-    /// process last built them for the same grid.
-    pub(crate) fn grid_plan(&self, grid: [u32; 2]) -> Option<(&[u32], &[u32])> {
-        self.grid_plan
-            .as_ref()
-            .filter(|(g, _, _)| *g == grid)
-            .map(|(_, workers, rects)| (workers.as_slice(), rects.as_slice()))
     }
 
     /// The launch record already composed for exactly this module, parameter
@@ -3395,11 +3362,6 @@ impl Device {
             .push((module, params.to_vec(), grid, key, bytes));
     }
 
-    /// Remember the grid-dependent plan for `grid`.
-    pub(crate) fn note_grid_plan(&mut self, grid: [u32; 2], workers: Vec<u32>, rects: Vec<u32>) {
-        self.grid_plan = Some((grid, workers, rects));
-    }
-
     /// The descriptors are no longer known to be the grid-independent form:
     /// the next launch that uses the ring stages every tile again.
     pub(crate) fn forget_configured(&mut self) {
@@ -3414,11 +3376,6 @@ impl Device {
     /// Record the ring a full installation staged.
     pub(crate) fn note_ring(&mut self, ring: Ring) {
         self.installed_ring = Some(ring);
-    }
-
-    /// This installation has no ring (its launches are host-started).
-    pub(crate) fn forget_ring(&mut self) {
-        self.installed_ring = None;
     }
 
     /// Is a timeout still latched on this device?
@@ -4404,20 +4361,8 @@ impl Device {
     /// Forget the ring's position: the next installation starts at slot 0.
     pub fn reset_ring(&mut self) {
         self.ring_head = 0;
-        self.root_plan = None;
         self.ring_filled.clear();
         self.ring_acked.clear();
-    }
-
-    /// The grid whose worker list and fan-out rectangles are staged.
-    pub fn root_plan(&self) -> Option<[u32; 2]> {
-        self.root_plan
-    }
-
-    /// Record that the worker list and rectangles for `grid` are staged on the
-    /// dispatcher; a later launch of the same grid need not write them again.
-    pub fn note_root_plan(&mut self, grid: [u32; 2]) {
-        self.root_plan = Some(grid);
     }
 
     /// Record that `slot` now holds `generation`, written by this host.
@@ -5825,26 +5770,21 @@ pub const fn ring_base() -> u64 {
     (PROGRAM_AREA + 31) & !31
 }
 
-/// Bytes reserved for one mover's argument array: the widest array the model
-/// builds. The 24-head `stitch` takes 25 tensor parameters, and a parameter is
-/// its base and page (`INTERLEAVED_WORDS = 2`) after the 17-word head (the
-/// eight grid/interface words, the channel count and the eight channel
-/// endpoints), so 67 words = 268 bytes. A ring slot is sized from the module's
-/// own array width, so this is only the width bound a launch checks against.
+/// Bytes of one argument array on the Quasar path, whose two arrays sit in the
+/// kernel config block's staging area rather than in a ring slot. Not a launch
+/// bound: that is [`RING_MAX_ARGS_WORDS`].
 pub const ARGS_BLOCK: u32 = 0x1000;
 
-/// Most words one argument array may hold on the dispatcher path: the fan-out
-/// patches a copy through the scratch region at the end of B's dump block
-/// (`firmware/src/dispatch.rs`, `SCRATCH_AT`..`DONE_AT`). The dump block is
-/// sixteen rows of sixteen words (`mailbox::DUMP_MAX_ROWS` /
-/// `DUMP_ROW_WORDS`), words 0..23 are the descriptor, and the scratch starts
-/// at 24 and ends where the completion word must sit, so 224 words (896 B) is
-/// the block's own capacity: it carries up to 12 tensor parameters
-/// (`ARG_HEAD` 8 + 12 x `INTERLEAVED_WORDS` 18 = 224), which covers the
-/// model's widest launch, `delta` at 7 parameters (134 words, 536 B). A wider
-/// module (the 25-parameter `stitch`, 458 words) still does not fit; carrying
-/// it needs the scratch outside the mailbox block.
-pub const RING_MAX_ARGS_WORDS: u32 = 224;
+/// The one bound on a launch's argument width, in words. The compiler refuses
+/// a module wider than this by name (`compile.rs`), every ring slot is sized
+/// from it, and the firmware derives its own fan-out guard from the installed
+/// ring's stride, so changing this constant changes all three.
+///
+/// A tensor parameter is its base and page (`INTERLEAVED_WORDS = 2`) after the
+/// 17-word head, so the widest module the model builds (25 parameters, `stitch`)
+/// is 67 words. 256 leaves room to add parameters without moving any layout,
+/// and the ring it sizes is `RING_DEPTH * slot_bytes(256)`.
+pub const RING_MAX_ARGS_WORDS: u32 = 256;
 
 /// Slots in the device-wide command ring. It is one region at
 /// [`PROGRAM_AREA`] shared by every module. The ring's depth is the queue's
@@ -5856,10 +5796,6 @@ pub const RING_DEPTH: u32 = 24;
 /// Smallest dense program staging reserve: a module whose packed programs are
 /// smaller than this still gets this much, so the staging area has a floor.
 pub const STAGE_MIN: u32 = 1024;
-
-/// Words the CB interface table may hold: every Blackhole CB of eight words
-/// (`crate::riscv::cb`, tt-metal's `NUM_CIRCULAR_BUFFERS`).
-pub const IFACE_WORDS_MAX: u32 = crate::riscv::cb::COUNT * crate::riscv::cb::STRIDE / 4;
 
 /// Bytes one argument array occupies in a ring slot: its words, rounded up to
 /// the 16 bytes a NoC write needs.
@@ -5881,9 +5817,6 @@ pub const fn slot_bytes(args_words: u32) -> u32 {
     (2 * array_bytes(args_words) + 4).next_multiple_of(32) + 32
 }
 
-/// Bytes reserved above the argument arrays for the fan-out lists; they grow up
-/// from `program_end - GROUPS_BYTES`.
-pub const GROUPS_BYTES: u32 = 0x2000;
 
 /// Bytes one ring slot occupies when the ring is placed: the widest argument
 /// block the dispatcher path carries ([`RING_MAX_ARGS_WORDS`]), not the width
@@ -5920,8 +5853,8 @@ pub const RING_HEADER_BYTES: u32 = 32;
 /// (`DRAM_ALIGNMENT`: a DRAM read is congruent with its L1 destination mod 64,
 /// and every program slot is placed off this base).
 ///
-/// The argument width is checked, not used: a module wider than the ring takes
-/// the host-started path and gets no ring at all. Both `compile` and the launch
+/// The argument width is checked against the one width constant, not used: the
+/// ring is device-wide at the widest stride. Both `compile` and the launch
 /// compute the block from this one expression, so a module compiled before
 /// another module installs cannot disagree with the ring the device holds.
 pub const fn ring_bytes(args_words: u32) -> u32 {
@@ -5966,28 +5899,16 @@ pub fn packed_programs(sizes: &[usize]) -> Result<u32, ttStatus> {
 /// lists. The data arena starts immediately after, so the block is the module's
 /// actual staging cost rather than a fixed reserve.
 ///
-/// A module whose argument block is too wide for the ring (or whose interface
-/// table is too wide for the pristine copy) does not use the dispatcher path;
-/// `compile` still sizes its block without a ring.
-pub fn program_block_bytes(
-    sizes: &[usize],
-    args_words: u32,
-    iface_words: u32,
-) -> Result<u32, ttStatus> {
+/// One module block: the device-wide ring, then the dense programs. Every
+/// launch is a ring slot, so there is no second argument area.
+pub fn program_block_bytes(sizes: &[usize], args_words: u32) -> Result<u32, ttStatus> {
     let programs = packed_programs(sizes)?;
-    let dispatchable = args_words <= RING_MAX_ARGS_WORDS && iface_words <= IFACE_WORDS_MAX;
-    let (ring, args) = if dispatchable {
-        (u64::from(ring_extent(args_words)), 0)
-    } else {
-        // The host-started path keeps both argument arrays in the block, above
-        // the dense programs and below the data arena.
-        (0, 2 * u64::from(ARGS_BLOCK))
-    };
+    let ring = u64::from(ring_extent(args_words));
     let staging = u64::from(STAGE_MIN.max(programs));
-    u32::try_from(ring + u64::from(GROUPS_BYTES) + staging + args).map_err(|_| {
+    u32::try_from(ring + staging).map_err(|_| {
         let status = ttStatus::TT_ERROR_PROGRAM_AREA_SIZE;
         eprintln!(
-            "libskamandros: {status}: {ring} bytes of ring plus {GROUPS_BYTES} bytes of fan-out lists, {staging} bytes of dense program staging and {args} bytes of host-started arguments overflow a word"
+            "libskamandros: {status}: {ring} bytes of ring and {staging} bytes of dense program staging overflow a word"
         );
         status
     })
@@ -6198,21 +6119,17 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
-    /// A module wider than the dispatcher path's scratch still sizes a block:
-    /// it takes the host-started path (both argument arrays in the block),
-    /// so the firmware must not panic it at load. `load_module` used to
-    /// refuse `args_words > 224` with panic code 24 (`code::ARGS_WORDS`,
-    /// 0x18); that check is deleted and `fan_out`'s `FANOUT_ARGS` remains
-    /// the guard for the path that actually uses the scratch.
+    /// Every module is one ring block now: the block at the argument bound is
+    /// the ring plus the dense staging, and no second argument area exists.
     #[test]
-    fn a_module_wider_than_the_ring_still_sizes_a_host_started_block() {
-        // Half A of the split: 368 arg words, over RING_MAX_ARGS_WORDS.
+    fn the_argument_bound_sizes_one_ring_block() {
         let bytes =
-            program_block_bytes(&[10], 368, 8).expect("wide args take the host-started path");
-        assert!(bytes > 0);
-        // The dispatchable bound itself is unchanged: at the bound the ring
-        // path applies.
-        let _ = program_block_bytes(&[10], RING_MAX_ARGS_WORDS, 8).expect("at-bound args fit");
+            program_block_bytes(&[10], RING_MAX_ARGS_WORDS).expect("at-bound args fit");
+        assert_eq!(
+            bytes,
+            ring_extent(RING_MAX_ARGS_WORDS) + STAGE_MIN,
+            "one ring block plus the dense staging"
+        );
     }
 
     #[test]

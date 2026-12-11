@@ -300,9 +300,9 @@ pub const IFACE_CAPACITY: u32 = 192 * 8;
 /// never used for `Dst` dumps here (`dump_row_count` is zero), so the rows the
 /// scratch needs are free.
 pub const SCRATCH_AT: u32 = 24;
-/// Words an argument block may hold (the host refuses the dispatcher path for a
-/// wider one, `device::RING_MAX_ARGS_WORDS`): 224 words carries 12 tensor
-/// parameters, and the model's widest launch, `delta`, is 7 (134 words).
+/// Words the image-replication plan may hold in B's dump block. It is the same
+/// 24..DONE region the argument copy once used; the argument width is no longer
+/// bounded by it (the copy reads the ring slot), but the plan still is.
 pub const SCRATCH_CAPACITY: u32 = 224;
 /// B's read pointer: the slots consumed. B owns this word; the host does not
 /// read it. A slot is filled when its generation word (the record's last word)
@@ -1201,10 +1201,16 @@ pub fn fan_out(mb: Mailbox, slot: u32) -> u32 {
         return 0;
     }
     let args_words = get(mb, ARGS_WORDS);
-    if args_words > SCRATCH_CAPACITY {
+    let writer_offset = get(mb, WRITER_OFFSET);
+    // The record is the header, both argument arrays and the generation (the
+    // record's last word), rounded to the host's 32-byte stores; the slot
+    // reserves one more 32-byte block for the done word (`device::slot_bytes`).
+    // A width that does not fit the installed stride is a corrupt descriptor,
+    // so the guard follows the ring instead of a compiled-in bound.
+    let record = (SLOT_HEADER_BYTES + 2 * writer_offset + 4).next_multiple_of(32);
+    if writer_offset == 0 || record + 32 > get(mb, RING_STRIDE) {
         fail_in(mb, code::FANOUT_ARGS);
     }
-    let writer_offset = get(mb, WRITER_OFFSET);
     // SAFETY: the arguments word of this tile's mailbox.
     let args_at = unsafe { l1_read32(mb.args()) };
     // This launch's counter starts empty: anything an earlier launch's workers

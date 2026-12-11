@@ -133,19 +133,15 @@ fn compile_pruned(k: &Kernel, target: crate::mir::Target, elide: bool) -> Result
             );
             return Err(status);
         }
-        // One argument block holds the launch's argument arrays, on either
-        // path: the ring carries at most `RING_MAX_ARGS_WORDS` and the
-        // host-started path stages both arrays out of one `ARGS_BLOCK` each
-        // (`runtime::args_for` refuses a wider module at launch, after the
-        // device is already open). A wider module is not launchable, so it is
-        // refused here, at compile time, with the count and the block.
-        if u64::from(module.args_words) * 4 > u64::from(crate::device::ARGS_BLOCK) {
+        // A launch is one ring slot, and its argument block must fit the slot
+        // stride the ring is sized from. `RING_MAX_ARGS_WORDS` is the one
+        // width constant: the ring, the slot and this refusal all read it.
+        if module.args_words > crate::device::RING_MAX_ARGS_WORDS {
             let status = ttStatus::TT_ERROR_TOO_MANY_PARAMETERS;
             eprintln!(
-                "libskamandros: {status}: one argument block is {} words ({} bytes), more than the {}-byte block",
+                "libskamandros: {status}: the launch declares {} argument words, more than the {} a ring slot carries",
                 module.args_words,
-                u64::from(module.args_words) * 4,
-                crate::device::ARGS_BLOCK
+                crate::device::RING_MAX_ARGS_WORDS,
             );
             return Err(status);
         }
@@ -170,11 +166,8 @@ fn compile_pruned(k: &Kernel, target: crate::mir::Target, elide: bool) -> Result
                 0,
             ],
         };
-        let needed = crate::device::program_block_bytes(
-            &lengths,
-            module.args_words,
-            module.iface_words.len() as u32,
-        )?
+        let needed =
+            crate::device::program_block_bytes(&lengths, module.args_words)?
         .next_multiple_of(64);
         if needed == block {
             if std::env::var_os("SKAM_WORDS").is_some() {
@@ -1611,13 +1604,12 @@ copy 32,32 %out [0] = %bo [0]
         assert_eq!(err, crate::status::ttStatus::TT_ERROR_UNSUPPORTED);
     }
 
-    /// Capacity audit: more argument words than one `ARGS_BLOCK` holds is a
+    /// Capacity audit: more argument words than a ring slot carries is a
     /// compile-time refusal. Five hundred four tensor parameters need 17 head
-    /// words plus 504 × 2 words = 1025, past the 1024 one block stages; before
-    /// this check the module compiled and `launch_begin` refused it only
-    /// after opening the device (`runtime::args_for`). The refusal is
-    /// `TT_ERROR_TOO_MANY_PARAMETERS`: the program names more parameters
-    /// than a launch can pass.
+    /// words plus 504 × 2 words = 1025, past `RING_MAX_ARGS_WORDS`; before this
+    /// check the module compiled and the launch refused it only after opening
+    /// the device. The refusal is `TT_ERROR_TOO_MANY_PARAMETERS`: the program
+    /// names more parameters than a launch can pass.
     #[test]
     fn more_argument_words_than_one_block_is_refused() {
         const N: usize = 504;
