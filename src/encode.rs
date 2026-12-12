@@ -3022,6 +3022,11 @@ fn encode_pack(
                 last_config = Some((dtype, mask, l1_acc));
             }
             MirOp::SetPackOffset { reg, at } => {
+                // The card's packer and ttsim both read the tile from
+                // `DEST_TARGET_REG_CFG_PACK_SEC0_Offset`; removing the write
+                // took the row's good pages from 1080 to 596 on the card (712
+                // pages wrong against 228), so the counter alone does not
+                // select the source tile on this silicon.
                 if last_offset == Some((reg, at)) {
                     continue;
                 }
