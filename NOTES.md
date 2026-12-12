@@ -9437,3 +9437,54 @@ above **and** tt-metal's math replay (`matmul_configure_mop`, a 16-`MVMUL`
 replay buffer run by `TT_MOP(1,0,0)`, `llk_math_matmul.h:390-520`,
 `ckernel_template.h:350-370`) in place of the 12 hand-issued `MVMUL`s. The
 unpack half alone is wrong, not slow. Reverted; matmul test green.
+
+### The tile-granular port passes the simulator and is wrong on the card
+
+Replaced the face-granular matmul tile with tt-metal's tile-granular form in one
+unit (`f15faea71`, reverted in `d380a5783`): one `UNPACR` per operand over
+`ch0 0..1023` (tt-metal's `DataCount 0`, `llk_unpack_AB_matmul.h:389-427`), the
+sixteen `MVMUL`s in `matmul_configure_mop`'s order with `ADDR_MOD_0/1/2/4/5`
+from `matmul_configure_addrmod` (`llk_math_matmul.h:52-372, 415-458`), HiFi as
+four fidelity passes and a trailing `SETRWC(CLR_AB)`; the modifiers written
+once per product (`matmul_config`) instead of per k tile. The destination is
+carried by each instruction's `DstRow` (the unit's dest fields left at zero).
+
+Simulator: `matmul_runs_on_the_simulator`, `bf16_matmul`,
+`a_block_matmul_is_the_same_product`, `a_block_accumulator_crosses_a_k_loop`,
+`a_matmul_accumulates_over_a_k_loop`, `matmul_accumulates_into_one_dst`,
+`a_blocked_matmul_runs_on_one_tile`, `a_fused_matmul_transpose`,
+`an_f32_transpose` and the benchmark row's per-page assertions (640x1536x1536)
+all green. lib 238.
+
+Card (`TT_HARDWARE=1 cargo test --tests`, one process): **wrong values**, while
+two other card tests with the same machine code pass, so the whole-tile
+`UNPACR` and the 16-`MVMUL` order do work on silicon:
+
+- green: `a_bfp8_weight_tile_matmuls_on_the_card` (bf16 x bfp8, f32 acc, one
+  tile, HiFi) worst/peak 3.6e-4.
+- green: `one_bf8_matmul_at_the_tt_metal_block_shape` (bfp8 x bfp8, LoFi, 2x4
+  out tiles, K 32 pages): lane0 1024 of 1024, worst |diff| 0, 0.097 ms,
+  20.7 TFLOP/s (was 18.19 for the row's tiling).
+
+Red datums (the datum is what a fix must reproduce):
+
+- `matmul_runs_on_the_simulator` (tf32 x tf32, f32 acc, 32x32): identity x B,
+  element 256 (face 1, row 0, col 0) is `0.0`, want `-8.0`; elements 0..255
+  (face 0) are exact.
+- `bf16_matmul_runs_on_the_simulator` (bf16 x bf16, f32 acc): element 17 is
+  `0.0`, want `1.0`.
+- `a_block_accumulator_crosses_a_k_loop`: element 0 is the whole K sum; got
+  `640.0`, want `256.0`.
+- The benchmark row: page 0 is not `5504`.
+
+Pattern: the two card-green cases each have **one packed (bfp8) operand**; every
+red case has both operands the same unpacked dtype (tf32/tf32, bf16/bf16). Face
+0 of the product is right and later faces read as if the source rows past 16
+were zero, which points at the whole-tile `UNPACR`'s face walk for a form where
+earlier code (four per-face `UNPACR`s) was card-correct, not at the `MVMUL`
+order — but the simulator models both identically, so the difference is not
+visible to `ttsim`.
+
+Next unit is to find the instruction whose silicon meaning differs from
+ttsim's for that form before another card run; the per-face unpack stays the
+card-green baseline until then.
