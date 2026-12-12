@@ -9537,3 +9537,28 @@ the unpack's publication granularity and the math's consumption granularity
 move together. A whole-tile unpack is only valid under tt-metal's tile-granular
 MOP (`matmul_configure_mop`), and that is the unit that has to be made correct;
 the face-granular math stays the card-green baseline until it is.
+
+### The tile-granular destination is the counter's, and ttsim models it
+### differently from the card; the form is parked, the patch is saved
+
+tt-metal's `MVMUL`s all pass `dst_row = 0` and the destination moves by the
+address modifiers' `dest.incr = 8` / `dest.cr`
+(`matmul_configure_addrmod`'s 32x32 non-transposed table,
+`llk_math_matmul.h:84-92,157-197`; `_llk_math_matmul_` positions the tile once
+with `set_dst_write_addr`, `:1000-1013`). The tile-granular port instead set the
+row per instruction (`at = 8 * (i & 7)`), so the second K half wrote `Dst` rows
+32..63, which the packer never reads: on the card every output row past the
+first 16 was zero, and the first 16 held only the K 0..15 products.
+
+Writing the modifiers' destination half (`SEC0/1/2 DestIncr 8`, `SEC4 DestCR`,
+`at = 0`) changes the card's values but does not make them right, and **ttsim
+then rejects the same tree**: `identity x B, element 1` comes out `-20.0` for
+`-10.0`, with odd columns of rows 0..3 and every column of rows 4..5 doubled.
+Forcing one fidelity pass (`passes = 1`) leaves the values unchanged, so the
+extra term is the face walk, not the phases. The card and ttsim therefore do not
+agree on this instruction, and the simulator cannot be used to converge it.
+
+Parked: the tile-granular tree is `dc01fe79d` plus the destination fix, saved as
+`/tmp/opencode/tile-granular-wip.patch` (it also carries an operand→bank swap
+that ttsim rejects, so the swap is not the answer either). The card-green
+baseline is `77aa10d46` and is what the tree holds.
