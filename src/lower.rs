@@ -2029,7 +2029,6 @@ fn lower_with(k: &Kernel, data_base: u32, target: Target) -> Result<MachineKerne
                 let (_, _, page_bytes) = unit_of(page, dtype)?;
                 for t in 0..bm * bn {
                     let (po, pe) = tile_page(page_offset, page_extra, t, page_bytes);
-                    push_pack_base(&mut m, cb, po, pe)?;
                     m.push(
                         Core::Pack,
                         MirOp::SetPackOffset {
@@ -2037,6 +2036,7 @@ fn lower_with(k: &Kernel, data_base: u32, target: Target) -> Result<MachineKerne
                             at: 0,
                         },
                     );
+                    push_pack_base(&mut m, cb, po, pe)?;
                     m.push(Core::Pack, MirOp::PackRows { rows, last: true });
                 }
             }
@@ -2100,8 +2100,8 @@ fn lower_with(k: &Kernel, data_base: u32, target: Target) -> Result<MachineKerne
                         l1_acc: false,
                     },
                 );
-                push_pack_base(&mut m, fill, 0, None)?;
                 m.push(Core::Pack, MirOp::SetPackOffset { reg, at: 0 });
+                push_pack_base(&mut m, fill, 0, None)?;
                 m.push(
                     Core::Pack,
                     MirOp::PackRows {
@@ -6340,7 +6340,6 @@ fn stage(
     let id = owner(k, value);
     let dtype = k.dtype(id);
     m.push(Core::Pack, MirOp::CbReserve { cb, n: 1 });
-    push_pack_base(m, cb, 0, None)?;
     m.push(
         Core::Pack,
         MirOp::SetPackConfig {
@@ -6356,6 +6355,7 @@ fn stage(
             at: 0,
         },
     );
+    push_pack_base(m, cb, 0, None)?;
     m.push(
         Core::Pack,
         MirOp::PackRows {
