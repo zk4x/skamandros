@@ -9562,3 +9562,35 @@ Parked: the tile-granular tree is `dc01fe79d` plus the destination fix, saved as
 `/tmp/opencode/tile-granular-wip.patch` (it also carries an operand→bank swap
 that ttsim rejects, so the swap is not the answer either). The card-green
 baseline is `77aa10d46` and is what the tree holds.
+
+### The card moves one 16-row set per whole-tile `UNPACR`; ttsim does not model it
+
+Three destination mappings were run on the card against the whole-tile unpack,
+and together they fix the unpack side of the tile-granular question:
+
+- `at = 8 * (i & 7)`, modifiers' `dest.incr` 0: simulator green, card red —
+  `Dst` rows 0..15 hold the K 0..15 product and rows 16..63 are **zero**
+  (`identity x B` element 256 = 0, want -8).
+- modifiers' `dest.incr = 8` / `SEC4 DestCR`, `at = 0`: card **and** ttsim red
+  with the same values (`-18` for `-10`, odd columns of rows 0..3 and all of
+  rows 4..5 doubled), so the fix that removed the divergence also exposed the
+  doubling. `passes = 1` is byte-identical, so it is the face walk, not the
+  fidelity phases.
+- `at = 8 * (i & 3) + 32 * ((i >> 2) & 1)`, `dest.incr` 0: simulator green
+  (`matmul_runs_on_the_simulator`, `bf16_matmul`, `a_block_accumulator_crosses_a_k_loop`,
+  `a_block_matmul_is_the_same_product`, `matmul_accumulates_into_one_dst`,
+  `a_matmul_accumulates_over_a_k_loop`, `a_blocked_matmul_runs_on_one_tile`,
+  `an_f32_transpose`), card red (`bf16` element 16 = `-16.0`, want `1.0`).
+
+The common cause of the card's zero rows is not the math: a single `UNPACR` over
+`ch0 0..1023` moves exactly **256 datums -- one 16x16 face** -- for a 16- or
+32-bit operand on this silicon, and the other three faces never reach `Src`.
+Four `UNPACR`s of 256 datums each fill all four faces, and that is the form the
+card-green baseline uses (`77aa10d46`). ttsim moves all 1024 in one
+instruction, which is why both tile-granular trees are sim-green.
+
+So the tile-granular math can only be card-valid on top of the face-granular
+unpack (four publications per tile), and the remaining work is that pairing:
+keep the baseline's unpack, replace only its `mvmul_group` with tt-metal's
+16-`MVMUL` order, and pick the destination mapping on the card. The tree is back
+at the card-green baseline (`77aa10d46`).
