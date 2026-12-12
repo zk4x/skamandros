@@ -10649,3 +10649,34 @@ have made the prologue exactly `lw base` + arithmetic + `sw` like tt-metal's
 word through to the reader's source address, so the base has to stay
 `LIMIT - SIZE` (three ops) for the simulator and the card to agree. Reverted to
 that; green.
+
+### The row's own tt-metal kernels, compiled and decoded: LoFi bf8, movers included
+
+The exact instructions for the benchmark row exist now. ttnn cannot open this
+board (UMD `ArcTelemetryReader::read_entry` times out at 2 ms; metalium-rs
+refuses the same table with "header or data pointer outside the CSM"; skamandros
+opens it fine, 0.128 ms / 23.57 TFLOP/s at bundle 19.14.0), but ttnn *can* use
+ttsim. With `TT_METAL_SIMULATOR=/home/x/Dev/cpp/tt-sim/libttsim_bh.so` and
+`TT_METAL_CACHE=/tmp/opencode/ttnn-cache`, the wheel opens a simulation device,
+compiles, and runs `ttnn.matmul` at the row's program config (640x1536x1536,
+bf8, 12x10 grid, in0_block_w 4, out block 2x4, subblock 2x4, LoFi,
+fp32_dest_acc_en=False, packer_l1_acc=True): output sample [-29, 25, 4, 47],
+23 kernels built in 7.8 s. (The skamandros vendored `libttsim_bh.so` is refused
+by its own `check_tile_clock_on` at 0xffb121b0; the tt-sim build runs.)
+
+The JIT cache then holds tt-metal's own ELFs for this call
+(`/tmp/opencode/ttnn-cache/tt-metal-cache7089160052086351345/kernels/`), decoded
+with `runtime/sfpi/compiler/bin/riscv-tt-elf-objdump` into
+`/tmp/opencode/gt-row-sim/`:
+
+- `bmm_large_block_zm_fused_bias_activation` trisc0/1/2 (642/585/851),
+- `reader_bmm_tile_layout_in0_sender_padding` ncrisc (336),
+- `reader_bmm_tile_layout_in1_sender_writer_padding` brisc (539),
+- `reader_bmm_tile_layout_in1_receiver_writer_padding` brisc (404, 378).
+
+Checked against what we emit: the math template is `outer=1, inner=1` (LoFi's
+single phase, not the HiFi4 the old cached ELF had), and the packer is
+`ttsetadczw 4,0,0,0,0,15` at init then `...5` per tile — the W+Z mask and the
+per-tile Z reset this session transcribed. The three dataflow kernels are the
+first bmm mover binaries on this machine; there was no reader/writer ELF to diff
+before.
