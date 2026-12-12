@@ -1140,6 +1140,20 @@ fn encode_unpack(
             MirOp::MopCfg { mask_hi } => out.push(
                 backend::mop_cfg(u32::from(mask_hi)).map_err(|_| ttStatus::TT_ERROR_STALLWAIT)?,
             ),
+            MirOp::Replay {
+                index,
+                count,
+                exec,
+                load,
+            } => out.push(
+                encode::replay(
+                    u32::from(index),
+                    u32::from(count),
+                    u32::from(exec),
+                    u32::from(load),
+                )
+                .map_err(|_| ttStatus::TT_ERROR_STALLWAIT)?,
+            ),
             MirOp::WaitUnpacker { unit } => {
                 out.push(
                     wait_for_unpacker0(Before::EVERYTHING)
@@ -1732,6 +1746,53 @@ fn src_unpack_config(
     }
     Ok(())
 }
+
+
+/// `SETRWC`'s word, for a MOP end op.
+pub(crate) fn setrwc_word(
+    src_a: u32,
+    src_b: u32,
+    dst: u32,
+    flip_src_a: bool,
+    flip_src_b: bool,
+) -> Result<u32, ttStatus> {
+    encode::Setrwc::ZERO
+        .src_a(1)
+        .src_a_val(src_a)
+        .src_b(1)
+        .src_b_val(src_b)
+        .dst(1)
+        .dst_val(dst)
+        .fidelity(1)
+        .flip_src_a(u32::from(flip_src_a))
+        .flip_src_b(u32::from(flip_src_b))
+        .dst_cr(0)
+        .encode()
+        .map_err(|_| ttStatus::TT_ERROR_STALLWAIT)
+        .map(|i| i.word())
+}
+
+/// `MOP`'s word, for a template that runs the replay buffer (`tt-metal`'s
+
+/// The nine words `ckernel_template::program` stores at `TENSIX_MOP_CFG_BASE`
+/// (`ckernel_template.h:352-364`): outer loop, inner loop, start op, the two
+/// end ops, the two loop ops, and the two last-inner/last-outer ops. The
+/// destination-independent template has a single outer iteration, the fidelity
+/// passes as its inner count, and the replay buffer as both loop ops.
+pub(crate) const fn mop_template_words(inner: u32, end0: u32, replay: u32) -> [u32; 9] {
+    [1, inner, NOP_WORD, end0, NOP_WORD, replay, replay, replay, replay]
+}
+
+/// `REPLAY`'s word: record the instructions that follow into the buffer at
+/// `index` (`load`), or execute that range (`exec`).
+pub(crate) fn replay_word(index: u32, count: u32, exec: bool, load: bool) -> Result<u32, ttStatus> {
+    encode::replay(index, count, u32::from(exec), u32::from(load))
+        .map(|i| i.word())
+        .map_err(|_| ttStatus::TT_ERROR_STALLWAIT)
+}
+
+/// A `NOP`'s word, for the template slots that do nothing.
+pub(crate) const NOP_WORD: u32 = 0x0030_0000;
 
 /// The `REG5_Dest_cntx0_address` that lands an unpack's first element in `Dst`
 /// row `row`: `Dst` row is `OutAddr / 16 - 4`.
@@ -2527,6 +2588,28 @@ fn encode_math_op(op: &MirOp, row_delta: u32, out: &mut Stream) -> Result<(), tt
             out.push(sync::wait_nonzero(semaphore(sem)?, Before::EVERYTHING));
         }
         MirOp::SemGet { sem } => out.push(sync::get(semaphore(sem)?)),
+        MirOp::Mop {
+            template,
+            count,
+            mask_lo,
+        } => out.push(
+            backend::mop(u32::from(template), u32::from(count), u32::from(mask_lo))
+                .map_err(|_| ttStatus::TT_ERROR_STALLWAIT)?,
+        ),
+        MirOp::Replay {
+            index,
+            count,
+            exec,
+            load,
+        } => out.push(
+            encode::replay(
+                u32::from(index),
+                u32::from(count),
+                u32::from(exec),
+                u32::from(load),
+            )
+            .map_err(|_| ttStatus::TT_ERROR_STALLWAIT)?,
+        ),
         other => {
             let _ = other;
             let status = ttStatus::TT_ERROR_NOT_MATH;
@@ -2659,6 +2742,20 @@ fn encode_pack(
             ),
             MirOp::MopCfg { mask_hi } => out.push(
                 backend::mop_cfg(u32::from(mask_hi)).map_err(|_| ttStatus::TT_ERROR_STALLWAIT)?,
+            ),
+            MirOp::Replay {
+                index,
+                count,
+                exec,
+                load,
+            } => out.push(
+                encode::replay(
+                    u32::from(index),
+                    u32::from(count),
+                    u32::from(exec),
+                    u32::from(load),
+                )
+                .map_err(|_| ttStatus::TT_ERROR_STALLWAIT)?,
             ),
             MirOp::WaitUnpacker { unit } => {
                 out.push(

@@ -9697,3 +9697,26 @@ probe of it costs a board reset.
 Parked with the tree back at the card-green baseline; `MirOp::Replay`, the
 template writer and the MOP tile are reverted (they are in `ce6296db1` if the
 mechanism is taken up again).
+
+### The math MOP runs on the card and is exact: 0.098 ms / 20.6 TFLOP/s, no wedge
+
+Probed behind `SKAM_MOP=1` on the bf8 card test
+(`one_bf8_matmul_at_the_tt_metal_block_shape`, single-fidelity, single tile per
+site):
+
+```
+bf8 matmul 640x1536x1024: 0.098 ms, 20.6 TFLOP/s, 297 GB/s (120 sites, 2x4 tiles a site, K 32 pages)
+test result: ok
+```
+
+The test asserts worst |diff| 0, so the replay-recorded `MVMUL`s run correctly
+through the template, and the earlier wedges were the tile-granular *sequence*
+the MOP was carrying, not the mechanism. Perf is unchanged at this shape (0.097
+without the MOP), which is expected: one tile per site leaves nothing for the
+expander to amortise.
+
+The row program does not compile behind the gate yet: `math 320: SETRWC 0/0/64`
+→ `TT_ERROR_SETRWC`. Positioning the tile with the destination counter is only
+possible inside one 64-row register (the field is six bits), while the row's
+block has several accumulators; tt-metal walks them with `INCRWC` `CR_D`
+between tiles rather than setting the counter. That is the next unit.

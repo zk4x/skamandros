@@ -1575,6 +1575,7 @@ pub fn verify(m: &MachineKernel) -> Result<(), ttStatus> {
                 | MirOp::Stallwait { .. }
                 | MirOp::Mop { .. }
                 | MirOp::MopCfg { .. }
+                | MirOp::Replay { .. }
                 | MirOp::WaitUnpacker { .. }
                 | MirOp::WaitPacker
                 | MirOp::Nop => {}
