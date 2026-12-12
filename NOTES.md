@@ -10467,3 +10467,45 @@ advances (that alone reproduced "half the k steps read tile 0", 0xff/0xc0 pages)
 Not in the tree: the block-only split was reverted because it needs the RISC-side
 wait hole plugged in the generic paths first, and a red suite is not a place to
 leave the tree. `git restore`'d to the green form (`WRCFG`, 142/0/49 on ttsim).
+
+### The scalar base store is all-or-nothing: one context sequence per unpacker
+
+Follow-up to the entry above. tt-metal has **one** unpack base-write protocol and
+uses it for both of its unpack calls — `_llk_unpack_AB_matmul_`
+(`llk_unpack_AB_matmul.h:389-460`) and the generic `_llk_unpack_AB_`
+(`llk_unpack_AB.h:320-344`) are the same six steps:
+
+```
+wait_for_next_context(2);                    // RISC spin on UNPACK_SYNC
+_llk_unpack_configure_addresses_(...);       // one scalar store per base
+semaphore_post(UNPACK_SYNC);
+TTI_STALLWAIT(p_stall::STALL_UNPACK, p_stall::TRISC_CFG);   // B3 + C10
+ckernel_template::run();                     // the MOP/UNPACR body
+t6_semaphore_get(UNPACK_SYNC);               // Tensix instr: credit held till it drains
+switch_config_context(unp_cfg_context);
+```
+
+So the RISC-side wait, not a drain, is what orders a scalar store, and the `SEMGET`
+being a *Tensix* instruction is what holds the credit until the unpacker reaches
+it. Our generic paths instead do `WaitUnpacker` (a Tensix drain) and the staged
+`SETDMAREG`/`WRCFG`.
+
+Measured on ttsim, adopting the store for the block body only (pass taught both
+forms, `stored` flag through `emit_cb_base`/`unpack_bases_together`):
+
+- `a_block_matmuls_bf8_two_by_four` green, but 3 others red —
+  `a_computed_matmul_operand_is_staged_into_a_page` (`(-a) x b` element 0: got
+  -2, want -5), `a_loop_body_whose_last_op_is_a_store_lands_it`,
+  `softmax_then_attention_times_v_runs_on_the_simulator`.
+
+The cause is structural, not a bug in the store: `unpack_context` keeps **one**
+context sequence per unpacker (`unp_cfg_context` flips once per pair), so a stored
+pair advances the parity that the staged lone writes after it inherit — and their
+`UNPACR` then reads the other context's word. There is no parity-compatible way to
+mix the two forms in one stream, which is why tt-metal has only one.
+
+Conclusion: adopting tt-metal's base write means adopting it for **every** unpack
+base write at once, which means giving the generic load/store paths tt-metal's own
+protocol above (spin + post + get + context switch) instead of the unpacker drain.
+Half of it is strictly worse than what is in the tree. Reverted to green
+(142/0/49); the experiment and both datum sets are this entry.
