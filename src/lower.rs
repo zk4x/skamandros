@@ -11286,10 +11286,14 @@ fn expand_to(
     // T0 waiting for a trip nobody will announce again. Measured on a
     // one-column grid, where the A expand pins x and so has no remote
     // receivers to pace the leader: every worker stopped at `done 9 / trip 10`.
-    // A receiver is paced by its own `done >= trip` before its credit, and a
-    // leader that has receivers is paced by their credits; this is the same
-    // wait for a leader that has none, and it is what `cb_reserve_back` gives
-    // any producer: one page of slack, never two.
+    // The leader must not wait on its own consumer: the card hung at
+    // `TT_ERROR_FIRMWARE_TIMEOUT` (tile (1,2), generation 49) with the wait
+    // removed, so the boolean wake-up word this path raises for T0 is what the
+    // wait protects. tt-metal's sender (`reader_bmm_tile_layout_in0_sender_padding.cpp`)
+    // waits only on its receivers' `sender_sem.up` credits, which the receivers
+    // deposit after `reserve_back`; its leader has no such wait because its
+    // arrival is a cb push, not a per-trip boolean. Removing this without
+    // replacing the wake-up word is not safe.
     {
         let done = pool.take()?;
         site_addr(&mut ops, &mut pool, done, sbase, SITE_DONE)?;
