@@ -968,7 +968,21 @@ fn encode_unpack(
     if ops.is_empty() {
         return Ok(());
     }
-    // The `ThreadConfig` entries come first, as at the start of every tt-metal
+    // The kernel startup zeroes both `Src` banks before the first unpack:
+    // tt-metal's decoded trisc0 begins with `ttzerosrc 0,0,1,3`
+    // (`compute_kernel_hw_startup`/`tile_regs_acquire`). It is the unpack
+    // bank's first Tensix word in the reference, so it is emitted first here.
+    out.push(
+        tt_isa::isa::blackhole::encode::Zerosrc::ZERO
+            .negative_inf_src_a(0)
+            .single_bank_matrix_unit(0)
+            .both_banks(1)
+            .clear_src_b(1)
+            .clear_src_a(1)
+            .encode()
+            .map_err(|_| ttStatus::TT_ERROR_STALLWAIT)?,
+    );
+    // The `ThreadConfig` entries come next, as at the start of every tt-metal
     // kernel: `CFG_STATE_ID` decides which `Config` bank later writes land in, so
     // no config store may race with them.
     thread_config(out)?;
