@@ -9812,3 +9812,28 @@ to come back to the card-verified per-face walk (827e1a49c: `Zstride =
 FACE_ELEMENTS * bytes / 16`, both `ch0`/`ch1` z named) before any MOP result on
 it means anything, and the MOP path must be fed by that walk (tt-metal feeds its
 math MOP from an unpack MOP, `llk_unpack_AB_matmul.h:453`).
+
+### The row is back: the per-face walk restored as the default tile, the MOP
+### behind its gate
+
+`matmul_tile` now dispatches: the per-face walk (`matmul_tile_faces`, the
+pre-`dc01fe79d` body verbatim — its own address modifiers, one `UNPACR` per
+face, the `MVMUL` groups interleaved) when `SKAM_MOP` is unset, and
+`matmul_tile_mop` (tt-metal's init-time table + recorded template) when it is
+set. `matmul_config` runs only for the MOP, because the face path writes its own
+modifiers inside the tile.
+
+Measured in ttsim, same tree:
+
+```
+the_benchmark_row_runs_at_its_own_tiling (1x1)  → ok, 52.764 ms
+matmul_runs_on_the_simulator                    → ok
+matmul_runs_on_the_simulator, SKAM_MOP=1        → ok
+```
+
+So the row's deadlock was the whole-tile `UNPACR` of `dc01fe79d` and nothing
+else: publishing one face per `UNPACR` is what lets the tile complete. The MOP
+path still rides the whole-tile unpack and is therefore not yet runnable on the
+row — feeding it the per-face walk (tt-metal feeds the math MOP from an unpack
+MOP, `llk_unpack_AB_matmul.h:453`) is the next unit, and the card row at 18.19
+TFLOP/s is the baseline it must beat.
