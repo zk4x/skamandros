@@ -10423,3 +10423,47 @@ unpack `MOP`'s own replay is also issuing `WRCFG`s into, and the
 not tt-metal's "this thread's Config writes have landed". The packer is a third
 form again in tt-metal (`REG2FLOP`, `cpack_common.h:914`), so this is per-unit, not
 one instruction.
+
+### The scalar base store is tt-metal's, and it needs tt-metal's RISC-side bound
+
+Tried the transcription of `_llk_unpack_configure_addresses_` as written: one
+scalar store `sw` of the computed base into `Config` word 76/77 (`TENSIX_CFG_BASE
++ 4*word`), then `STALLWAIT(B3, C10)`, instead of `SETDMAREG` x2 + `WRCFG` + two
+waits. The STALLWAIT answer that made this precise (qwen4, `STALLWAIT.md`): C10 is
+"the RISCV T core … has a memory read-request or write-request against Tensix GPRs
+or Tensix configuration … not yet processed", and its note is exactly this case — a
+`sw` against the configuration followed by `STALLWAIT` with C10 makes the blocked
+instructions run after that `sw`, so B3+C10 is what tt-metal's
+`TTI_STALLWAIT(p_stall::STALL_UNPACK, p_stall::TRISC_CFG)` is for.
+
+What the sim says about it (one datum each):
+
+- block body only (scalar store + `stallwait 8 1024`), everything else unchanged:
+  `a_block_matmuls_bf8_two_by_four` **green on ttsim**, and the whole suite green,
+  so the store, the address and the C10 wait are all correct.
+- the same store in `emit_cb_base` for **every** unpack base write: the matmul
+  block is green, but `a_loop_body_whose_last_op_is_a_store_lands_it` and
+  `an_f32_transpose_runs_on_the_simulator` fail (512 of 2048 values, second page),
+  and the emitted stream differs from the green one only in the write
+  (`setdmareg`/`stallwait 128 1`/`wrcfg`/`nop`/`stallwait 136 4096` →
+  `li`/`sw`/`stallwait 8 1024`; the address build, the `SETC16` context and
+  everything else are byte-identical).
+
+The mechanism those two tests expose: `WRCFG` is an **unpacker instruction**, so
+`WaitUnpacker`/`STALLWAIT` in the unpacker's FIFO order it against the `UNPACR`s
+around it. A RISC `sw` is not blocked by any Tensix stall — the drain still blocks
+the unpacker, but the store has already landed ahead of it. Only a **RISC-side**
+wait orders a scalar store, and tt-metal has one at the base write:
+`wait_for_next_context(2)` is a RISC spin (`while semaphore_read(UNPACK_SYNC) >= 2`)
+in `_llk_unpack_AB_matmul_`, which is exactly the path we model with
+`SemPollBelow`. The generic `load`/`store` lowering has no such spin (it drains the
+unpacker instead), so the scalar store is only sound where that spin exists.
+
+Also found on the way, and fixed in the reverted experiment: a pass must accept the
+odd context's word when deriving the `MOP` mask — `bases[0] + 1` as well as
+`bases[0]` — or every `MOP` keeps mask `0x0000` and the odd context's base never
+advances (that alone reproduced "half the k steps read tile 0", 0xff/0xc0 pages).
+
+Not in the tree: the block-only split was reverted because it needs the RISC-side
+wait hole plugged in the generic paths first, and a red suite is not a place to
+leave the tree. `git restore`'d to the green form (`WRCFG`, 142/0/49 on ttsim).
