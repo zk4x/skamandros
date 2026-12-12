@@ -1854,42 +1854,58 @@ fn lower_with(k: &Kernel, data_base: u32, target: Target) -> Result<MachineKerne
                     let bits = lane_image(from, bits);
                     let rows = rows_of(RegShape::Tile, at)?;
                     let regs = dst_regs(alloc, buffer)?;
-                    // The fill writes `Dst` rows; `reg_sync` places the wait
-                    // for a packer that still reads them. The tile is named by
-                    // the register (`reg * rows + row`), and `DEST_TARGET` is
-                    // added on top of that: it has to be zero here, or the fill
-                    // lands in whichever tile the last `matmul` left in the
-                    // register (`SETC16(DEST_TARGET, tile << 6)`), which is how
-                    // an accumulator kept a previous pass's value. tt-metal's
-                    // `set_dest_section_base<DstStart::StartZero>()`
-                    // (`cmath_common.h:313-323`).
-                    m.push(
-                        Core::Math,
-                        MirOp::ThreadWord {
-                            addr: DEST_TARGET_REG_CFG_MATH_OFFSET,
-                            value: 0,
-                        },
-                    );
-                    m.push(
-                        Core::Math,
-                        MirOp::LaneConst {
-                            lreg: LReg(0),
-                            bits,
-                        },
-                    );
-                    // An SFPU store covers a row pair (`SFPSTORE` refuses an odd
-                    // row and writes two), the same step the datapath uses.
-                    for reg in regs {
-                        for row in (0..rows).step_by(2) {
+                    // A clean accumulator section is one `ZEROACC` on the
+                    // Matrix Unit, not a row sweep: tt-metal's math-side arm of
+                    // the acquire/commit/release protocol
+                    // (`_llk_math_clear_dest_section_`,
+                    // `llk_math_common.h:117-136`) clears the whole `Dst` or
+                    // the active 16-bit half, and the packer's arm
+                    // (`_llk_pack_dest_section_done_`, `llk_pack_common.h:61-80`)
+                    // does the same on release. `ZEROACC` only names the whole
+                    // bank or an aligned half, so it is used when the fill's
+                    // region is exactly one of those; any other region keeps
+                    // the row-by-row `SFPSTORE` sweep, which is the
+                    // `zeroacc_face_by_row` shape (`llk_math_eltwise_binary.h:356-376`).
+                    // `reg_sync` places the wait for a packer that still reads
+                    // the region, both arms alike.
+                    let slots = u32::from(m.dst_slots());
+                    let consecutive = regs
+                        .iter()
+                        .enumerate()
+                        .all(|(i, reg)| u32::from(*reg) == u32::from(regs[0]) + i as u32);
+                    let clear = if consecutive && regs.len() == slots as usize {
+                        Some(MirOp::ZeroaccAll)
+                    } else if consecutive && regs.len() == slots as usize / 2 {
+                        Some(MirOp::ZeroaccHalf { reg: regs[0] })
+                    } else {
+                        None
+                    };
+                    match clear {
+                        Some(op) => m.push(Core::Math, op),
+                        None => {
                             m.push(
                                 Core::Math,
-                                MirOp::Sfpstore {
+                                MirOp::LaneConst {
                                     lreg: LReg(0),
-                                    reg,
-                                    at: row,
-                                    dtype: acc_dtype,
+                                    bits,
                                 },
                             );
+                            // An SFPU store covers a row pair (`SFPSTORE`
+                            // refuses an odd row and writes two), the same step
+                            // the datapath uses.
+                            for reg in regs {
+                                for row in (0..rows).step_by(2) {
+                                    m.push(
+                                        Core::Math,
+                                        MirOp::Sfpstore {
+                                            lreg: LReg(0),
+                                            reg,
+                                            at: row,
+                                            dtype: acc_dtype,
+                                        },
+                                    );
+                                }
+                            }
                         }
                     }
                     let _ = (offset, src);

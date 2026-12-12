@@ -638,6 +638,19 @@ pub enum MirOp {
     WaitSrcValid,
     /// The base `Dst` register an unpack writes to.
     Setdst { reg: Dst },
+    /// `ZEROACC` with `CLR_ALL`: tt-metal's
+    /// `TTI_ZEROACC(p_zeroacc::CLR_ALL, is_fp32_dest_acc_en, 0, ADDR_MOD_1, 0)`
+    /// (`_llk_math_clear_dest_section_`, `llk_math_common.h:117-136`;
+    /// `_llk_pack_dest_section_done_`, `llk_pack_common.h:61-80`). One
+    /// instruction on the Matrix Unit clears the whole bank, where the
+    /// row-by-row `SFPSTORE` sweep of an accumulator fill costs 32 words a
+    /// tile. Only used when the fill's region is the whole bank.
+    ZeroaccAll,
+    /// `ZEROACC` with `CLR_HALF`: the same clear on the active half of a
+    /// 16-bit `Dst` (`dest_offset_id % 2` is the `where` operand). Only used
+    /// when the fill's region is exactly one half; `reg` is the region's first
+    /// slot, the half being its slot index over half the bank.
+    ZeroaccHalf { reg: Dst },
     /// The Matrix Unit's destination base for a `MOP` run: tt-metal's
     /// `set_dst_write_addr<DstTileShape::Tile32x32, ...>` writes the tile's
     /// register, `tile << 6`, into `DEST_TARGET_REG_CFG_MATH_Offset`
@@ -1521,6 +1534,8 @@ fn write_op(f: &mut dyn fmt::Write, op: &MirOp) -> fmt::Result {
         MirOp::WaitMatrix => write!(f, "wait_matrix"),
         MirOp::WaitSrcValid => write!(f, "wait_src_valid"),
         MirOp::Setdst { reg } => write!(f, "setdst dst{}", reg.0),
+        MirOp::ZeroaccAll => write!(f, "zeroacc all"),
+        MirOp::ZeroaccHalf { reg } => write!(f, "zeroacc half of dst{}", reg.0),
         MirOp::SetDstTarget { reg } => write!(f, "setdsttarget dst{}", reg.0),
         MirOp::QuasarPackBase { cb, offset, extra } => {
             write!(f, "quasarpackbase {} +{offset}", cb_name(cb))?;

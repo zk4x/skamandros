@@ -359,6 +359,25 @@ pub fn reg_sync(m: &mut MachineKernel) -> Result<(), ttStatus> {
             | MirOp::Movb2d { reg, .. } => touched.push((reg, true, at)),
             // `MOVD2B` reads `Dst` into `SrcB`.
             MirOp::Movd2b { reg, .. } => touched.push((reg, false, at)),
+            // A section clear is one write of the whole region it names: every
+            // slot of the bank (`CLR_ALL`) or of the active half
+            // (`CLR_HALF`), not just the first slot the op carries. The
+            // sections' producers and consumers are derived from these
+            // accesses, so a clear that named one slot would leave the rest of
+            // its section without a writer.
+            MirOp::ZeroaccAll => {
+                for (reg, _) in m.dsts.iter() {
+                    touched.push((reg, true, at));
+                }
+            }
+            MirOp::ZeroaccHalf { reg } => {
+                let half = u32::from(reg) / (u32::from(m.dst_slots()) / 2);
+                for (other, _) in m.dsts.iter() {
+                    if u32::from(other) / (u32::from(m.dst_slots()) / 2) == half {
+                        touched.push((other, true, at));
+                    }
+                }
+            }
             // `SetPackOffset` only names the register; the transfer that reads
             // it is the `PACR`s of `PackRows`, and that is where the read
             // completes (so the release semaphore goes after them, not after the
@@ -1599,6 +1618,7 @@ pub fn verify(m: &MachineKernel) -> Result<(), ttStatus> {
                         return Err(ttStatus::TT_ERROR_DST_ROW);
                     }
                 }
+                MirOp::ZeroaccAll | MirOp::ZeroaccHalf { .. } => {}
                 MirOp::SetDstTarget { reg } => {
                     if reg.0 >= m.dst_slots() {
                         eprintln!(

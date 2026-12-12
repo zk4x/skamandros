@@ -10266,3 +10266,59 @@ templates. Card and ttsim agree on all three seams fixed today (block 2x, the
 What is left is only the performance bar: **19.23 TFLOP/s** measured against
 tt-metal's **139.82 TFLOP/s** at this shape (7.3x). Nothing above has been
 timed before this run, so the gap is unmeasured in its parts.
+
+### The accumulator fill is one `ZEROACC`, and it is not the critical path (card)
+
+Our `store %acc = %zero` lowered to 32 `SFPSTORE` words per 64-row tile on the
+math thread. tt-metal has no such fill: the section is cleared by one `ZEROACC`
+on the Matrix Unit — the math-side arm `_llk_math_clear_dest_section_`
+(`TTI_ZEROACC(p_zeroacc::CLR_ALL, is_fp32_dest_acc_en, 0, ADDR_MOD_1, 0)`, then
+`STALLWAIT(STALL_SFPU | STALL_SYNC, MATH)`, `llk_math_common.h:117-136`) and the
+packer-side arm `_llk_pack_dest_section_done_` (`CLR_ALL` full-sync, `CLR_HALF`
+with `dest_offset_id % 2` half-sync, `llk_pack_common.h:61-80`).
+
+`MirOp::{ZeroaccAll, ZeroaccHalf{reg}}` now clears the fill's region when that
+region is exactly the whole bank or one aligned half (`ZEROACC` names nothing
+else); any other region keeps the `SFPSTORE` sweep (`zeroacc_face_by_row`,
+`llk_math_eltwise_binary.h:356-376`). `reg_sync` treats a clear as a write of
+every slot in the region — naming only its first slot left the rest of the
+section without a writer and the benchmark's own k-loop test failed to compile
+(`TT_ERROR_CB_DEADLOCK`).
+
+Datum, one card run, same shape as before:
+
+```
+before (SFPSTORE fill)   0.157 ms   19.23 TFLOP/s
+after  (ZEROACC fill)    0.156 ms   19.37 TFLOP/s     value exact
+math stream, row:        512 SFPSTORE -> 0, +2 STALLWAIT
+```
+
+So 24,576 fill words per launch per core bought 0.7%: **the fill was never on
+the critical path** (the SFPU runs beside the Matrix Unit). The gap to 139.82 is
+in the *serialized* per-tile sequence, not in the fill.
+
+### What we still do that tt-metal does not (the row, per k step of 8 products)
+
+Measured budget: 0.156 ms = 210,600 cycles at 1.35 GHz for 384 tile-products
+=> **548 cycles per 32x32x32 product**; tt-metal's 139.82 TFLOP/s is 73.
+A product's math is ~16 cycles at the card's peak, so ~530 cycles are not math.
+
+tt-metal's per-k-step body (`bmm_large_block_zm_fused_bias_activation_metal2.cpp`
+-> `matmul_block` -> `_llk_unpack_AB_matmul_(ct_dim=4, rt_dim=2, kt_dim=4)` +
+`_llk_math_matmul_(0, 4, 2)`):
+
+- **unpack: 2 calls per k step, not 8.** `_llk_unpack_AB_matmul_` loops
+  `t_dim = rt_dim = 2` (the reuse rows): one `_llk_unpack_configure_addresses_`
+  (both bases, one drain), one `UNPACR` and **one `TT_MOP(0, ct_dim-1, ...)`**
+  that walks the `ct_dim` B tiles (`llk_unpack_AB_matmul.h:389-453`). We call it
+  per *output tile* with `MOP(0, 0, 0)` — 8 address pairs + 8 drains + 8 MOPs per
+  k step, and we re-program `SETADCZW`/`SETADCX` x2/`UnpackConfig` x2 per tile.
+- **math: `set_dst_write_addr` once per tile but the MOP covers `ct_dim`x`rt_dim`
+  through one init** (`_llk_math_matmul_(idst, ct_dim, rt_dim)`); the per-tile
+  `SETRWC` and `DEST_TARGET` restore are ours, not tt-metal's (it hands the
+  reused bank back once per reuse row).
+- `k_steps`: with one reuse row tt-metal writes the tile's `DEST_TARGET` once
+  for all k steps (`llk_math_matmul.h:966-980`).
+- Tile counters (`SETADCZW`/`SETADCX`, unpack format) are **init-time** in
+  tt-metal (`_llk_unpack_AB_matmul_init_`, `llk_unpack_AB_matmul.h:262-287`),
+  re-programmed only after a `copy_init` reload — not per k tile.

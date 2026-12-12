@@ -149,6 +149,7 @@ fn is_row_op(op: &MirOp) -> bool {
 fn named_dst(op: &MirOp) -> Option<Dst> {
     match *op {
         MirOp::Setdst { reg }
+        | MirOp::ZeroaccHalf { reg }
         | MirOp::SetDstTarget { reg }
         | MirOp::Mvmul { reg, .. }
         | MirOp::Elw { reg, .. }
@@ -734,6 +735,9 @@ fn dst_touches(op: &MirOp) -> Vec<(Dst, bool)> {
         // the MOP's accumulator had no name on the math side at all and its
         // live range ended at the fill.
         MirOp::SetDstTarget { reg } => vec![(reg, true)],
+        // A half-bank clear names the region's first slot so the rename moves
+        // with the block; the clear itself is a write of the whole half.
+        MirOp::ZeroaccHalf { reg } => vec![(reg, true)],
         MirOp::Mvmul { reg, .. } => vec![(reg, true)],
         MirOp::Elw { reg, .. }
         | MirOp::Gapool { reg, .. }
@@ -1263,6 +1267,7 @@ fn rewrite_dsts(op: &mut MirOp, rename: &BTreeMap<Dst, Dst>) {
         MirOp::Sfpload { reg, .. }
         | MirOp::Sfpstore { reg, .. }
         | MirOp::Setdst { reg }
+        | MirOp::ZeroaccHalf { reg }
         | MirOp::SetDstTarget { reg }
         | MirOp::Mvmul { reg, .. }
         | MirOp::Elw { reg, .. }

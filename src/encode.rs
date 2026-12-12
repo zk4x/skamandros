@@ -2023,12 +2023,13 @@ fn encode_math(
                         dst_cr: false,
                     },
                     0,
+                    dst_is_16_bit,
                     out,
                 )?;
                 open_loop(out, &mut loops, u32::from(count))?;
                 for op in body {
                     repeat_body_op(op)?;
-                    encode_math_op(op, 0, out)?;
+                    encode_math_op(op, 0, dst_is_16_bit, out)?;
                 }
                 encode_math_op(
                     &MirOp::Incrwc {
@@ -2037,6 +2038,7 @@ fn encode_math(
                         dst: 2,
                     },
                     0,
+                    dst_is_16_bit,
                     out,
                 )?;
                 close_loop(out, &mut loops)?;
@@ -2050,6 +2052,7 @@ fn encode_math(
                         dst_cr: false,
                     },
                     0,
+                    dst_is_16_bit,
                     out,
                 )?;
                 at += 1 + len as usize;
@@ -2065,7 +2068,7 @@ fn encode_math(
                 at += 1;
                 continue;
             }
-            op => encode_math_op(&op, 0, out)?,
+            op => encode_math_op(&op, 0, dst_is_16_bit, out)?,
         }
         at += 1;
     }
@@ -2083,7 +2086,12 @@ fn encode_math(
 /// One math op at `row_delta` (always zero now: repeats loop with a runtime
 /// `INCRWC` step instead of unrolling, so nothing steps rows at encode time
 /// anymore).
-fn encode_math_op(op: &MirOp, row_delta: u32, out: &mut Stream) -> Result<(), ttStatus> {
+fn encode_math_op(
+    op: &MirOp,
+    row_delta: u32,
+    dst_is_16_bit: bool,
+    out: &mut Stream,
+) -> Result<(), ttStatus> {
     fn bad(e: impl std::fmt::Display, op: &MirOp) -> ttStatus {
         let _ = (e, op);
         ttStatus::TT_ERROR_ENCODE
@@ -2623,6 +2631,28 @@ fn encode_math_op(op: &MirOp, row_delta: u32, out: &mut Stream) -> Result<(), tt
                     .encode()
                     .map_err(bad_isa)?,
             );
+        }
+        MirOp::ZeroaccAll | MirOp::ZeroaccHalf { .. } => {
+            // `TTI_ZEROACC(p_zeroacc::CLR_ALL | CLR_HALF,
+            // is_fp32_dest_acc_en, 0, ADDR_MOD_1, where)`
+            // (`_llk_math_clear_dest_section_`, `llk_math_common.h:129-136`;
+            // `_llk_pack_dest_section_done_`, `llk_pack_common.h:61-72`).
+            // `CLR_ALL` is mode 3 and `CLR_HALF` mode 2 (`ZEROACC.md`);
+            // `use_32_bit_mode` is the program's `Dst` mode and `addr_mod` is
+            // not read by either mode. The stall below the clear is tt-metal's
+            // own (`llk_math_common.h:135`): the SFPU and the sync unit must
+            // not run past it.
+            let slots = if dst_is_16_bit { 16 } else { 8 };
+            let (mode, where_) = match *op {
+                // `dest_offset_id % 2`: the half the region's base sits in.
+                MirOp::ZeroaccHalf { reg } => (2u32, u32::from(reg) / (slots / 2)),
+                _ => (3u32, 0u32),
+            };
+            out.push(
+                encode::zeroacc(mode, u32::from(!dst_is_16_bit), 1, where_)
+                    .map_err(|e| bad(e, op))?,
+            );
+            out.push(backend::stallwait(block::SFPU | block::SYNC, cond::MATRIX_BUSY).map_err(|e| bad(e, op))?);
         }
         MirOp::ThreadWord { addr, value } => {
             // A whole `ThreadConfig` word: `SETC16` carries the composed value
