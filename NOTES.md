@@ -9648,3 +9648,25 @@ replay buffer through `TT_MOP`, template 0) so the two sides agree on when a
 face is valid, instead of guessing from single instructions.
 
 The tree is the card-green baseline (`77aa10d46`) again.
+
+### The math MOP mechanism is in: `REPLAY`, the nine template words by
+### `Li`/`Sw`, and one `MOP` per tile; the `REPLAY` word layout is the last gap
+
+Implemented with the ops that already exist plus one: `MirOp::Replay` (the TT
+`REPLAY` instruction), and the template as tt-metal writes it — nine stores to
+`TENSIX_MOP_CFG_BASE` (`0xFFB80000`) through `MirOp::Li`/`MirOp::Sw`, because no
+instruction reaches that block. `matmul_config` now records the sixteen
+`MVMUL`s into the math replay buffer at offset 16
+(`ckernel::math::replay_buf_offset`, `cmath_common.h:29`) and programs the
+template (one outer iteration, the fidelity passes as the inner count, the
+replay range as every loop op, the HiFi hand-back as the end op); each tile is
+`SETRWC` (the tile's base row) + `MOP(1, 0, 0)`.
+
+The simulator rejects the `REPLAY` word we emit:
+`replay_expander: execute_while_loading=1 ignored without load_mode`, with
+`REPLAY { index: 16, count: 16, exec: false, load: true }`. tt-isa's own
+`REPLAY` definition is marked `UNVERIFIED` ("a Wormhole page and Blackhole has
+none, so this layout is a hypothesis"), so the field positions are the thing to
+correct against the expander — not the lowering.
+
+Gate state: build clean, `matmul_runs_on_the_simulator` red on that refusal.
