@@ -162,6 +162,18 @@ impl Stream {
         out
     }
 
+    /// The Tensix instructions in this program, in execution order, with the
+    /// RISC-V around them dropped.
+    fn tensix_words(&self) -> Vec<u32> {
+        self.elems
+            .iter()
+            .filter_map(|elem| match elem {
+                Elem::Tensix(instruction) => instruction.ttinsn_word(),
+                Elem::Riscv(_) => None,
+            })
+            .collect()
+    }
+
     /// The encoded words, ending in `ret`. An empty program stays empty: it is
     /// not started, and a lone `ret` would make it look non-empty.
     fn words(&self) -> Result<Vec<u32>, ttStatus> {
@@ -469,6 +481,22 @@ impl Words {
             self.t2.words()?,
             self.writer.words()?,
         ])
+    }
+
+    /// The Tensix instructions of the five roles, in [`crate::mir::Core`]
+    /// order, with the surrounding RISC-V dropped.
+    ///
+    /// This is the stream another compiler's binary is compared against: the
+    /// RISC-V scaffolding differs by calling convention and by which CRT is
+    /// linked, while the Tensix instructions are the kernel.
+    pub fn tensix(&self) -> [Vec<u32>; 5] {
+        [
+            self.reader.tensix_words(),
+            self.t0.tensix_words(),
+            self.t1.tensix_words(),
+            self.t2.tensix_words(),
+            self.writer.tensix_words(),
+        ]
     }
 }
 

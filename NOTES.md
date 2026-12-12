@@ -10730,3 +10730,31 @@ shipped sources nor the disassembly name, and ttsim finds it. Reading has failed
 to find it three times; the next step is a measurement, not another reading:
 instrument ttsim's `PACR` to print `pack_row` and the tile index while ttnn's
 kernel runs on it.
+
+### The comparison test exists: our Tensix stream against ttnn's row binary, and it is red
+
+`tests/ttnn_binary.rs` compiles the benchmark row (640x1536x1536, 12x10,
+`out_subblock 2x4`, `in0_block_w 4`) in-process and asserts, word for word,
+that each compute role's Tensix instruction stream equals tt-metal's own ELF
+for the same config. The reference words are
+`tests/fixtures/ttnn/{unpack,math,pack}.ttwords` (65/185/131 words), extracted
+from the ttnn-on-ttsim cache (`.../bmm_large_block_zm_fused_bias_activation/
+2149484841414897714/trisc{0,1,2}/trisc{0,1,2}.elf`) with
+`/opt/tenstorrent/sfpi/compiler/bin/riscv-tt-elf-objdump`; the README there
+records the exact command and the cache path.
+
+Scope: the Tensix stream only. The RISC-V scaffolding (CRT, calling
+convention, loop form) is not tt-metal's and is not held equal; the three
+mover ELFs contain no Tensix word at all (tt-metal's movers are pure RISC-V),
+so they have no fixture and are not compared.
+
+Datum, first run: `unpack (trisc0): our Tensix stream differs from ttnn's at
+word 0 (ours 3200 words, ttnn 65 words)`; ours starts `SETC16 0,0 / 5,0 /
+41,0`, tt-metal starts `TTZEROSRC / SETADCXY / SETADCZW`. Our unpack's 3200
+words include the card's tile-descriptor tail (the sim stream is 2864); the
+gap is per-call configuration we emit that tt-metal's loop emits once.
+
+Exposed at the same time, unrelated to this test: `cargo test --lib` does not
+compile — `src/licm.rs:436` still builds `MirOp::Setadczw` without the `w0`/
+`w1` fields that `3564a12dd` added. `cargo test --lib` is not a gate, and this
+test runs through `cargo test --test ttnn_binary`.

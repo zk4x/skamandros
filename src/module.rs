@@ -169,6 +169,11 @@ pub struct BlackholePrograms {
     pub writer: Vec<u32>,
     /// The three compute programs, T0/T1/T2, words.
     pub cores: [Vec<u32>; 3],
+    /// The Tensix instructions of the three compute programs, T0/T1/T2, with
+    /// the surrounding RISC-V dropped: the stream to compare against another
+    /// compiler's binary. The card's encoding is the one carried here, because
+    /// the card's binary is what a comparison names.
+    pub tensix_cores: [Vec<u32>; 3],
     /// The same three programs as the card needs them: the unpacker's
     /// tile-descriptor tail (words 2 and 3, both zero for an uncompressed
     /// tile) is written, which `ttsim` refuses to model. The launch picks this

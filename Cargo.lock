@@ -46,6 +46,7 @@ dependencies = [
  "libc",
  "libloading",
  "nanoserde",
+ "skamandros",
  "tt-isa",
 ]
 

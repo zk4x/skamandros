@@ -280,10 +280,12 @@ pub fn render(m: &MachineKernel, program_end: u32) -> Result<Module, ttStatus> {
                 eprintln!("writer sim:  {:08x?}", words[4]);
             }
             let setup = encode::setup(&m.sems, m.l1_sem_base, &m.l1_sem_init)?;
+            let tensix = card.tensix();
             ModulePrograms::Blackhole(BlackholePrograms {
                 reader: words[0].clone(),
                 writer: words[4].clone(),
                 cores: [words[1].clone(), words[2].clone(), words[3].clone()],
+                tensix_cores: [tensix[1].clone(), tensix[2].clone(), tensix[3].clone()],
                 silicon_cores: [
                     card_words[1].clone(),
                     card_words[2].clone(),
