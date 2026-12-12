@@ -4118,7 +4118,11 @@ fn matmul_config(m: &mut MachineKernel, b_transpose: bool, lofi: bool) -> Result
         // `ADDR_MOD_0`: `srcb += 8`, `dest += 8`.
         (
             vec![(thread::ADDR_MOD_AB_SEC0_SrcBIncr, 8)],
-            vec![],
+            // tt-metal's `ADDR_MOD_0` also steps `dest` by 8; the recorded
+            // `MVMUL`s carry their own row, so the step stays zero and the
+            // word is still written, or a stale word from an earlier program
+            // would move the counter under the rows.
+            vec![(thread::ADDR_MOD_DST_SEC0_DestIncr, 0)],
         ),
         // `ADDR_MOD_5`: both sources and the destination back to their
         // checkpoint, the fidelity phase advanced when there is one.
@@ -4142,7 +4146,7 @@ fn matmul_config(m: &mut MachineKernel, b_transpose: bool, lofi: bool) -> Result
                 (thread::ADDR_MOD_AB_SEC1_SrcAIncr, am1_srca),
                 (thread::ADDR_MOD_AB_SEC1_SrcBCR, 1),
             ],
-            vec![],
+            vec![(thread::ADDR_MOD_DST_SEC1_DestIncr, 0)],
         ),
         // `ADDR_MOD_2`: `srca` back to the checkpoint, `srcb` on its next
         // face, `dest += 8`.
@@ -4152,7 +4156,7 @@ fn matmul_config(m: &mut MachineKernel, b_transpose: bool, lofi: bool) -> Result
                 (thread::ADDR_MOD_AB_SEC2_SrcBIncr, 32),
                 (thread::ADDR_MOD_AB_SEC2_SrcBCR, 1),
             ],
-            vec![],
+            vec![(thread::ADDR_MOD_DST_SEC2_DestIncr, 0)],
         ),
         // `ADDR_MOD_4`: `SrcA` on its next face pair, `SrcB` back to 16 after
         // the wrap (`cr = 32` before, `+48` is 16), the destination reloaded
@@ -4164,7 +4168,7 @@ fn matmul_config(m: &mut MachineKernel, b_transpose: bool, lofi: bool) -> Result
                 (thread::ADDR_MOD_AB_SEC4_SrcBIncr, 48),
                 (thread::ADDR_MOD_AB_SEC4_SrcBCR, 1),
             ],
-            vec![],
+            vec![(thread::ADDR_MOD_DST_SEC4_DestIncr, 0)],
         ),
         (vec![(thread::FIDELITY_BASE_Phase, 0)], vec![]),
     ] {

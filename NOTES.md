@@ -10009,3 +10009,32 @@ every other `Dst` access in the tree, and tt-metal's
 (`cmath_common.h:274-283`), i.e. the same 64. Next: reproduce the spill/reload
 pair alone (one `acc` block, two tiles, `packer_l1_acc` off) as an individual
 test and find which side reads a one-tile-shifted window.
+
+### The per-tile 2x is inside one `MOP`: the k loop and the windows are right
+
+`a_block_matmul_is_the_same_product` runs a 2x2 output block with `in0_block_w`
+covering two k tiles, so the emitted `math` program is straight-line: eight
+`MOP`s, `DEST_TARGET` 0, 64, 128, 192 then 0, 64, 128, 192 again, the whole run
+in one loop trip. That is correct — each window takes two k tiles, i.e. `K`.
+
+Scaling A's row-tile-1 pages by 2 makes the per-tile products distinguishable
+(`p = [32,32,64,64]` per k tile, `K = 64` for row 0 and 128 for row 1), and the
+four output tiles read:
+
+```
+(0,0) 128 = 2 x (2 x 32)     want 64      (0,1) 128 = 2 x (2 x 32)   want 64
+(1,0) 256 = 2 x (2 x 64)     want 128     (1,1) 128 = 1 x (2 x 64)   want 128
+```
+
+So every window but the last receives **four** MOPs' worth instead of two, and
+the doubling is per `MOP`, not per window and not the k loop count. Writing the
+`ADDR_MOD_DST_SEC{0,1,2,4}` words explicitly as zero (tt-metal sets every field
+of every `addr_mod_t`; our table had left those words untouched) changes
+nothing, so the words were not stale. `RWC.Dst` is zeroed by the `SETRWC` on
+both sides of every `MOP` in the stream. The last window being clean says the
+second accumulation lands one window *behind* — next: dump the `Dst` rows the
+last two `MOP`s wrote (a `SKAM_IR` read of `Dst` is not available, so the
+individual test has to pack each window itself: two `store`s into two pages,
+one per tile, with `packer_l1_acc` off).
+
+Default path untouched and green: `141 passed; 0 failed; 49 ignored`.
