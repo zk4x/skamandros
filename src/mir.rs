@@ -436,6 +436,16 @@ pub enum MirOp {
         /// `SETADCZW`.
         addr_mode: u8,
     },
+    /// The bare `UNPACR` instruction with no address-counter programming: one
+    /// word, for the replay bodies and template slots transcribed verbatim
+    /// from tt-metal (`llk_unpack_AB_matmul.h:99`, the MOP's recorded
+    /// `TTI_UNPACR`). The counters and the configured bank are the ones the
+    /// last `Setadcx`/`Setadczw`/`UnpackConfig` left.
+    UnpacrWord {
+        unit: u8,
+        flip: bool,
+        addr_mode: u8,
+    },
     /// `UNPACR_NOP` with `SET_DVALID` and `UNP_ZEROSRC`: tt-metal's
     /// `_llk_unpack_set_srcb_dummy_valid_` (`llk_unpack_common.h:339`), which
     /// publishes `unit`'s source bank as valid without reading L1, so the math
@@ -451,6 +461,12 @@ pub enum MirOp {
     },
     /// `SETADCX`: the element run the unpacker walks.
     Setadcx { unit: u8, first: u32, count: u32 },
+    /// `SETADCXX`: the element run the unpacker walks, as the instruction
+    /// itself. [`MirOp::Setadcx`] only records the run for the next config
+    /// write; this one is for a program that sets the counters once and then
+    /// unpacks from a replay (`llk_unpack_AB_matmul_init_`'s
+    /// `TT_SETADCXX`, `llk_unpack_AB_matmul.h:270-281`).
+    SetadcxWord { unit: u8, first: u32, count: u32 },
     /// `MVMUL`: `Dst` rows starting at `at` accumulate `SrcA * SrcB`.
     Mvmul {
         reg: Dst,
@@ -602,6 +618,13 @@ pub enum MirOp {
     /// `MOP_CFG` words before the `MOP` that reads them (`tt-firmware`'s
     /// `load_mop_config` ends with its `publish()`, a bare `fence`).
     Fence,
+    /// `RDCFG`: a `ThreadConfig` word into the unpacker's GPR file
+    /// (`TTI_RDCFG`, `llk_unpack_AB_matmul.h:76`). `gpr` is a GPR index, not a
+    /// RISC-V register (`ckernel_gpr_map.h`).
+    RdCfg { gpr: u8, cfg: u16 },
+    /// `ADDDMAREG`: `a + b -> d` over the unpacker's GPR file (measured,
+    /// `step38_gpr_add`). GPR indices, like [`MirOp::RdCfg`].
+    AddDmaReg { d: u8, a: u8, b: u8 },
     /// One whole `SETC16` `ThreadConfig` word (address and value).
     ThreadWord { addr: u16, value: u16 },
     /// Wait until the Matrix Unit has drained.
@@ -1289,9 +1312,14 @@ fn write_op(f: &mut dyn fmt::Write, op: &MirOp) -> fmt::Result {
                 format!(" inc{addr_mode:#04x}")
             }
         ),
-        MirOp::UnpacrNopSetDvalid { unit } => {
-            write!(f, "unpacr_nop u{unit} set-dvalid zerosrc")
+        MirOp::SetadcxWord { unit, first, count } => {
+            write!(f, "setadcxx u{unit} {first}..{}", first + count)
         }
+        MirOp::UnpacrWord { unit, flip, .. } => {
+            write!(f, "unpacr-word u{unit}{}", if flip { " flip" } else { "" })
+        }
+        MirOp::UnpacrNopSetDvalid { unit } => {
+            write!(f, "unpacr_nop u{unit} set-dvalid zerosrc")        }
         MirOp::Setadczw { u0, u1, z0, z1 } => write!(
             f,
             "setadczw{} z0 {:?} z1 {:?}",
@@ -1551,6 +1579,8 @@ fn write_op(f: &mut dyn fmt::Write, op: &MirOp) -> fmt::Result {
         MirOp::SemWaitFree { sem } => write!(f, "semwaitfree {sem}"),
         MirOp::TensixSync => write!(f, "tensixsync"),
         MirOp::Fence => write!(f, "fence"),
+        MirOp::RdCfg { gpr, cfg } => write!(f, "rdcfg g{gpr}, {cfg}"),
+        MirOp::AddDmaReg { d, a, b } => write!(f, "adddmareg g{d}, g{a}, g{b}"),
         MirOp::L1Post { at } => write!(f, "l1post {at:#x}"),
         MirOp::L1WaitFree { at } => write!(f, "l1waitfree {at:#x}"),
         MirOp::L1Wait { at } => write!(f, "l1wait {at:#x}"),

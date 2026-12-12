@@ -3211,7 +3211,11 @@ fn lower_with(k: &Kernel, data_base: u32, target: Target) -> Result<MachineKerne
                 // the tile; the MOP's are tt-metal's init-time table.
                 if matmul_mop() {
                     matmul_config(&mut m, b_transpose, dt_a.is_packed() && dt_b.is_packed())?;
-                }
+                    // `_llk_unpack_AB_matmul_init_` programs the unpacker's MOP
+                    // next to the math's (`llk_unpack_AB_matmul.h:285`), and the
+                    // column step is `in1`'s tile (`:26-29`).
+                    let tile_units = cb_page_bytes(&m, cb_b)? / 16;
+                    matmul_configure_unpack_mop(&mut m, dt_a, dt_b, b_transpose, tile_units)?;                }
                 let page_bytes_a = cb_page_bytes(&m, cb_a)?;
                 let page_bytes_b = cb_page_bytes(&m, cb_b)?;
                 // A block's pages are its tiles, row-major: `a`'s row is `a_k`
@@ -4167,6 +4171,177 @@ fn matmul_config(m: &mut MachineKernel, b_transpose: bool, lofi: bool) -> Result
 /// tt-metal's `matmul_configure_mop` (`llk_math_matmul.h:372-530`) for a full
 /// 32x32 tile: record the sixteen `MVMUL`s into the math replay buffer, wrap
 /// them in a one-outer-loop template, and program it.
+/// Unpack GPR indices from `p_gpr_unpack` (`ckernel_gpr_map.h:12-45`): the
+/// temporary the replay's base step adds through, and the one-tile address
+/// step the streamed operand is bumped by.
+const UNPACK_GPR_TMP0: u8 = 12;
+const UNPACK_GPR_TILE_SIZE_A: u8 = 36;
+
+/// The unpacker's own MOP, tt-metal's `_llk_unpack_AB_matmul_mop_config_`
+/// (`llk_unpack_AB_matmul.h:52-200`) at the `reuse_a` arm, which is the one
+/// every full subblock takes (`reuse_a = ct_dim >= rt_dim`, `:379`): a
+/// 12-instruction replay at index 0 holding two six-instruction halves, each
+/// one whole-tile `UNPACR` of the streamed operand followed by a `RDCFG` of its
+/// base, an `ADDDMAREG` by `TILE_SIZE_A`, and a `WRCFG` back — so the MOP walks
+/// the operand's tiles by itself — and template 0, whose `A0` slot runs the
+/// first half and whose `skipA` slot runs the second (`:197-206`).
+///
+/// The counters, both banks and the column step are `_llk_unpack_AB_matmul_init_`'s
+/// (`:260-281`): `SETADCZW(0b011, 0, 0, 0, 0, 0b1111)`, the whole-tile x run on
+/// both unpackers, and `TILE_SIZE_A` = one tile in 16-byte units.
+fn matmul_configure_unpack_mop(
+    m: &mut MachineKernel,
+    dt_a: DType,
+    dt_b: DType,
+    b_transpose: bool,
+    tile_units: u32,
+) -> Result<(), ttStatus> {
+    use tt_isa::arch::blackhole::backend::{block, cond};
+    use tt_isa::cfg::blackhole::thcon;
+    m.push(
+        Core::Unpack,
+        MirOp::Setadczw {
+            u0: true,
+            u1: true,
+            z0: Some(0),
+            z1: Some(0),
+        },
+    );
+    for unit in [0u8, 1u8] {
+        m.push(
+            Core::Unpack,
+            MirOp::SetadcxWord {
+                unit,
+                first: 0,
+                count: TILE_ELEMENTS,
+            },
+        );
+    }
+    // tt-metal configures the banks earlier in the kernel; this program's
+    // tiles all read the same formats, so they are written here once.
+    for (unit, dtype, haloize) in [(1u8, dt_a, false), (0u8, dt_b, b_transpose)] {
+        m.push(
+            Core::Unpack,
+            MirOp::UnpackConfig {
+                unit,
+                to_src: true,
+                dtype,
+                haloize,
+                add_dest_cntr: false,
+                ch1_z_stride: 0,
+            },
+        );
+    }
+    m.push(
+        Core::Unpack,
+        MirOp::Li {
+            reg: reg::T0,
+            value: tile_units,
+        },
+    );
+    m.push(
+        Core::Unpack,
+        MirOp::SetDmaReg {
+            value: reg::T0,
+            high: false,
+        },
+    );
+
+    // `load_replay_buf(0, 12, ...)` under `lltt::record<NoExec>` (`exec = 0,
+    // load = 1`; `runtime/sfpi/include/lltt.h:20-40`), `replay_buf_run_len` =
+    // 12 / 2 = 6 (`llk_unpack_AB_matmul.h:57-58`).
+    m.push(
+        Core::Unpack,
+        MirOp::Replay {
+            index: 0,
+            count: 12,
+            exec: false,
+            load: true,
+        },
+    );
+    for cfg in [
+        thcon::THCON_SEC0_REG3_Base_address.addr32(),
+        thcon::THCON_SEC0_REG3_Base_cntx1_address.addr32(),
+    ] {
+        m.push(
+            Core::Unpack,
+            MirOp::UnpacrWord {
+                unit: 0,
+                flip: true,
+                addr_mode: 0,
+            },
+        );
+        m.push(
+            Core::Unpack,
+            MirOp::RdCfg {
+                gpr: UNPACK_GPR_TMP0,
+                cfg,
+            },
+        );
+        m.push(
+            Core::Unpack,
+            MirOp::AddDmaReg {
+                d: UNPACK_GPR_TMP0,
+                a: UNPACK_GPR_TMP0,
+                b: UNPACK_GPR_TILE_SIZE_A,
+            },
+        );
+        m.push(
+            Core::Unpack,
+            MirOp::Stallwait {
+                block: block::CONFIG,
+                cond: cond::SCALAR_OUTSTANDING,
+            },
+        );
+        m.push(
+            Core::Unpack,
+            MirOp::Wrcfg {
+                input: UNPACK_GPR_TMP0,
+                cfg,
+            },
+        );
+        // A `WRCFG` takes two cycles; tt-metal closes each half with `TTI_NOP`
+        // (`llk_unpack_AB_matmul.h:114,135`).
+        m.push(Core::Unpack, MirOp::Nop);
+    }
+
+    // `ckernel_unpack_template(false, false, replay_insn(0, 6), 0, 0, 0,
+    // replay_insn(6, 6), 0, 0)` (`llk_unpack_AB_matmul.h:196-206`), programmed
+    // by `program()`; word 0 is the one slot it leaves alone because the `MOP`
+    // carries the count (`ckernel_template.h:389-403`).
+    let run = 6;
+    let words = crate::encode::unpack_template_words(
+        crate::encode::replay_word(0, run, false, false)?,
+        crate::encode::replay_word(run, run, false, false)?,
+    );
+    m.push(
+        Core::Unpack,
+        MirOp::Li {
+            reg: reg::T4,
+            value: MOP_CFG_BASE,
+        },
+    );
+    for (i, word) in words.iter().enumerate().skip(1) {
+        m.push(
+            Core::Unpack,
+            MirOp::Li {
+                reg: reg::T5,
+                value: *word,
+            },
+        );
+        m.push(
+            Core::Unpack,
+            MirOp::Sw {
+                value: reg::T5,
+                base: reg::T4,
+                at: 4 * i as i32,
+            },
+        );
+    }
+    m.push(Core::Unpack, MirOp::Fence);
+    Ok(())
+}
+
 fn matmul_configure_mop(m: &mut MachineKernel, b_transpose: bool, lofi: bool) -> Result<(), ttStatus> {
     // `load_replay_buf(ckernel::math::replay_buf_offset, replay_buf_len, ...)`
     // (`llk_math_matmul.h:395-408`): `replay_buf_len` is 16 for the full tile,
@@ -4304,49 +4479,6 @@ fn matmul_mop() -> bool {
 /// `tt-1xx/blackhole/tensix.h:76`), written by plain RISC stores because no
 /// instruction reaches them.
 const MOP_CFG_BASE: u32 = 0xFFB8_0000;
-
-/// Move one operand's whole 32x32 tile into its `Src` bank with one `UNPACR`:
-/// the address counter starts at face 0 and the `ch0`..`ch1` range covers the
-/// tile (`llk_unpack_AB_matmul.h:389-427`).
-fn unpack_src_tile(
-    m: &mut MachineKernel,
-    unit: u8,
-    dtype: DType,
-    haloize: bool,
-    cfg_cache: &mut [Option<MirOp>; 2],
-) -> Result<(), ttStatus> {
-    m.push(
-        Core::Unpack,
-        MirOp::Setadczw {
-            u0: unit == 0,
-            u1: unit == 1,
-            z0: Some(0),
-            z1: None,
-        },
-    );
-    unpack_config_cached(
-        m,
-        cfg_cache,
-        MirOp::UnpackConfig {
-            unit,
-            to_src: true,
-            dtype,
-            haloize,
-            add_dest_cntr: false,
-            ch1_z_stride: 0,
-        },
-    );
-    m.push(
-        Core::Unpack,
-        MirOp::Unpacr {
-            unit,
-            count: TILE_ELEMENTS,
-            flip: true,
-            addr_mode: 0,
-        },
-    );
-    Ok(())
-}
 
 /// tt-metal's `transpose_dest_32b<false>`: transpose `reg`'s four 16x16 faces
 /// within themselves, in place. The face arrangement is the unpacker's job
@@ -13478,8 +13610,9 @@ fn matmul_tile_mop(
 ) -> Result<(), ttStatus> {
     // The page each unpacker is already pointed at (unit 1 = A, unit 0 = B).
     let mut base_cache: [Option<(Cb, u32, Option<u8>)>; 2] = [None, None];
-    // The unpack config each unit is already carrying.
-    let mut cfg_cache: [Option<MirOp>; 2] = [None, None];
+    // The MOP's per-tile body carries no bank config: the unpack init wrote
+    // both banks once, and a recorded `UNPACR` reads the bank it left.
+    let _ = b_transpose;
     // Both operands packed (`Bfp8_b`/`Bfp4_b`) is tt-metal's BFLOAT8_B row:
     // LoFi, one fidelity phase, not four (`GEMM_FLOPS.md:281`). A mixed
     // product (a `bf16` activation by an `bf8` weight) is not that row: the
@@ -13512,18 +13645,34 @@ fn matmul_tile_mop(
             m.push(Core::Unpack, MirOp::CbWait { cb, n: 1 });
         }
     }
-    // tt-metal's tile granularity: one `UNPACR` per operand moves the whole
-    // 32x32 tile (its `DataCount` 0 is the whole `ch0`..`ch1` range,
-    // `llk_unpack_AB_matmul.h:389-427`), and the Matrix Unit's `MVMUL`s walk
-    // the faces by their own counters.
+    // tt-metal's execute side for the tile, `reuse_a` arm
+    // (`llk_unpack_AB_matmul.h:399-414`): one `UNPACR` of the streamed operand
+    // into `SrcB` (unpacker 1), then `TT_MOP(0, ct_dim - 1, unp_cfg_context ?
+    // 0xff : 0)` (`:453`), whose `A0` slot unpacks the other operand's tile
+    // from the replay. One output tile is `ct_dim = rt_dim = 1`, so the count
+    // field is 0 and the context `0` mask runs the first replay half.
     unpack_bases_together(
         m,
         &mut base_cache,
         (cb_a, page_a, extra_a),
         (cb_b, page_b, extra_b),
     )?;
-    unpack_src_tile(m, 1, dt_a, false, &mut cfg_cache)?;
-    unpack_src_tile(m, 0, dt_b, b_transpose, &mut cfg_cache)?;
+    m.push(
+        Core::Unpack,
+        MirOp::UnpacrWord {
+            unit: 1,
+            flip: true,
+            addr_mode: 0,
+        },
+    );
+    m.push(
+        Core::Unpack,
+        MirOp::Mop {
+            template: 0,
+            count: 0,
+            mask_lo: 0,
+        },
+    );
     // The tile's products in tt-metal's order (`matmul_configure_mop`,
     // `llk_math_matmul.h:415-458`): the four destination faces of a `SrcB`
     // face, accumulated over the two K faces. A packed product replays the

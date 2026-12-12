@@ -968,6 +968,17 @@ fn encode_unpack(
                 state.x0[u] = first;
                 state.x1[u] = first + count - 1;
             }
+            MirOp::SetadcxWord { unit, first, count } => {
+                let u = usize::from(unit);
+                if count == 0 {
+                    let status = ttStatus::TT_ERROR_UNPACK_ZERO_RANGE;
+                    eprintln!("libskamandros: {status}: SetadcxWord on unit {unit} has count 0");
+                    return Err(status);
+                }
+                state.x0[u] = first;
+                state.x1[u] = first + count - 1;
+                out.push(set_adc_x_unpack(unit, first, first + count - 1)?);
+            }
             MirOp::Setadczw { u0, u1, z0, z1 } => {
                 let mut entry = encode::Setadczw::ZERO;
                 if u0 {
@@ -1148,6 +1159,14 @@ fn encode_unpack(
             MirOp::MopCfg { mask_hi } => out.push(
                 backend::mop_cfg(u32::from(mask_hi)).map_err(|_| ttStatus::TT_ERROR_STALLWAIT)?,
             ),
+            MirOp::RdCfg { gpr, cfg } => out.push(
+                encode::rdcfg(u32::from(gpr), u32::from(cfg))
+                    .map_err(|_| ttStatus::TT_ERROR_STALLWAIT)?,
+            ),
+            MirOp::AddDmaReg { d, a, b } => out.push(
+                encode::adddmareg(u32::from(d), u32::from(a), u32::from(b))
+                    .map_err(|_| ttStatus::TT_ERROR_STALLWAIT)?,
+            ),
             MirOp::Replay {
                 index,
                 count,
@@ -1201,6 +1220,11 @@ fn encode_unpack(
                 out.push(set_adc_z_unpack(unit, state.face[u])?);
                 out.push(unpack_instruction(unit, flip, addr_mode)?);
             }
+            MirOp::UnpacrWord {
+                unit,
+                flip,
+                addr_mode,
+            } => out.push(unpack_instruction(unit, flip, addr_mode)?),
             MirOp::UnpacrNopSetDvalid { unit } => {
                 if unit > 1 {
                     let status = ttStatus::TT_ERROR_UNPACR;
@@ -1794,6 +1818,16 @@ pub(crate) const fn mop_template_words(inner: u32, end0: u32, replay: u32) -> [u
     // form, where the expander doubles the count. Both last-op slots hold the
     // loop op, so a one-iteration outer loop ends on the same replay.
     [1, inner, NOP_WORD, end0, NOP_WORD, replay, NOP_WORD, replay, replay]
+}
+
+/// Template 0's nine `MOP_CFG` words, as `ckernel_unpack_template::program()`
+/// writes them (`ckernel_template.h:389-403`): word 0 is left alone (the `MOP`
+/// instruction carries the count), word 1 is `unpackB | halo << 1`, then the
+/// `B`, `A0`..`A3`, `skipA` and `skipB` slots. The `B` and `A1`..`A3` slots are
+/// literal zero when the template does not use them — the expander never
+/// fetches a slot whose enable bit is clear.
+pub(crate) const fn unpack_template_words(a0: u32, skip_a: u32) -> [u32; 9] {
+    [0, 0, 0, a0, 0, 0, 0, skip_a, 0]
 }
 
 /// `REPLAY`'s word: record the instructions that follow into the buffer at
@@ -2758,6 +2792,14 @@ fn encode_pack(
             ),
             MirOp::MopCfg { mask_hi } => out.push(
                 backend::mop_cfg(u32::from(mask_hi)).map_err(|_| ttStatus::TT_ERROR_STALLWAIT)?,
+            ),
+            MirOp::RdCfg { gpr, cfg } => out.push(
+                encode::rdcfg(u32::from(gpr), u32::from(cfg))
+                    .map_err(|_| ttStatus::TT_ERROR_STALLWAIT)?,
+            ),
+            MirOp::AddDmaReg { d, a, b } => out.push(
+                encode::adddmareg(u32::from(d), u32::from(a), u32::from(b))
+                    .map_err(|_| ttStatus::TT_ERROR_STALLWAIT)?,
             ),
             MirOp::Replay {
                 index,

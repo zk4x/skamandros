@@ -319,7 +319,7 @@ pub fn reg_sync(m: &mut MachineKernel) -> Result<(), ttStatus> {
             MirOp::UnpackConfig {
                 unit, to_src: src, ..
             } => to_src[unit as usize] = src,
-            MirOp::Unpacr { unit, .. } => {
+            MirOp::Unpacr { unit, .. } | MirOp::UnpacrWord { unit, .. } => {
                 if !to_src[unit as usize] {
                     let Some(reg) = target else {
                         return Err(crate::status::internal_bug(
@@ -1581,6 +1581,10 @@ pub fn verify(m: &MachineKernel) -> Result<(), ttStatus> {
                 | MirOp::Nop => {}
                 MirOp::Zerosrc { .. } => {}
                 MirOp::Fence => {}
+                MirOp::RdCfg { .. }
+                | MirOp::AddDmaReg { .. }
+                | MirOp::UnpacrWord { .. }
+                | MirOp::SetadcxWord { .. } => {}
                 MirOp::Increment { .. }
                 | MirOp::Addi { .. }
                 | MirOp::NiuReadsFlushed { .. }
@@ -1651,6 +1655,7 @@ pub fn verify(m: &MachineKernel) -> Result<(), ttStatus> {
                         return Err(ttStatus::TT_ERROR_UNPACK_ZERO_ELEMENTS);
                     }
                 }
+
                 MirOp::SetPackConfig { .. } => {}
                 MirOp::SetPackOffset { reg, at: row } => {
                     if reg.0 >= m.dst_slots() || row >= Dst::ROWS {

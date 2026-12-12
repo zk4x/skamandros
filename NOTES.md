@@ -9863,3 +9863,65 @@ unpack template as `A0 = replay_insn(0, 6)`, `B = replay_insn(6, 6)`, and the
 execute path is `TT_MOP(0, ct_dim - 1, unp_cfg_context ? 0xff : 0)`
 (`llk_unpack_AB_matmul.h:453`). Both halves then pace each other through the
 `UNPACK_SYNC` semaphore, which is what the bare fan-out lacked.
+
+### The unpack MOP is in: tt-metal's 12-word replay, template 0, and the row
+### still wedges; the *math* MOP is what is red for accumulation
+
+The unpacker now has its own MOP, transcribed from tt-metal, and the four ISA
+ops it needs are in `MirOp`:
+
+- `RdCfg { gpr, cfg }` → `RDCFG` (config word into the unpacker's GPR file),
+- `AddDmaReg { d, a, b }` → `ADDDMAREG` (GPR add, the measured
+  `step38_gpr_add` layout),
+- `SetadcxWord { unit, first, count }` → the `SETADCXX` *instruction*
+  (`MirOp::Setadcx` only records the run for the next `Dst` config write, it
+  emits no word — measured from the encoded stream),
+- `UnpacrWord { unit, flip, addr_mode }` → the bare `UNPACR`, no ADC writes, for
+  replay bodies transcribed verbatim.
+
+`matmul_configure_unpack_mop` is `_llk_unpack_AB_matmul_mop_config_`'s `reuse_a`
+arm (`llk_unpack_AB_matmul.h:52-200`) plus `_llk_unpack_AB_matmul_init_`
+(`:260-281`): `SETADCZW(0b011, 0,0,0,0, 0b1111)`, `SETADCXX` 0..1023 on both
+unpackers, `TILE_SIZE_A`(GPR 36) = one tile in 16-byte units, a 12-word replay
+at index 0 (`UNPACR` of `SrcA`, `RDCFG TMP0 ← SEC0 Base`, `ADDDMAREG TMP0 +=
+TILE_SIZE_A`, `STALLWAIT(CFG, THCON)`, `WRCFG TMP0 → SEC0 Base`, `NOP`, then
+the same against `Base_cntx1`), and template 0 (`A0 = replay_insn(0,6)`,
+`skipA = replay_insn(6,6)`, word 0 left alone). Per tile the execute side is one
+bare `UNPACR` of the streamed operand (unit 1) then `MOP(0, ct_dim-1, 0)`; one
+output tile is `ct_dim = 1`, so `MOP(0, 0, 0)`.
+
+Measured in ttsim, same tree:
+
+```
+matmul_runs_on_the_simulator (SKAM_MOP=1)   → ok, exact   (single tile, K=1)
+bf16_matmul_runs_on_the_simulator (SKAM_MOP=1) → ok, exact
+the_benchmark_row_runs_at_its_own_tiling (SKAM_MOP=1, 1x1) → TT_ERROR_FIRMWARE_TIMEOUT,
+    done word 0x4085c, generation 1 (unchanged: still wedges)
+```
+
+The row is not the unpack. Re-running the *whole-tile* unpack under the same
+math MOP gives the identical wrong value, and the individual k-accumulation
+test is red under `SKAM_MOP` with the unpack MOP in place:
+
+```
+cargo test --test e2e a_matmul_accumulates_over_a_k_loop     (SKAM_MOP=1, ttsim)
+  k loop, element 0: got 5.0, want 19.0        (k0 5, k1 14 — only K tile 0 lands)
+  with a1 = a0, b1 = b0:   got 5.0,  want 10.0 (one product, not two)
+  with a0 = 0:             got 0.0,  want 14.0 (K tile 1 never contributes)
+cargo test --test e2e a_block_accumulator_matmuls_two_by_two  (SKAM_MOP=1, ttsim)
+  (0, 0): got 256.0, want 128.0               (exactly two times)
+```
+
+Default path untouched and green: `cargo test --test e2e -- --test-threads=1`
+in ttsim, `141 passed; 0 failed; 49 ignored`.
+
+So the remaining red is the math MOP across *more than one MOP run in a
+program*: a K loop keeps only the first tile's product, and a 2x2 accumulator
+block doubles. tt-metal's own sequence there is `_llk_math_matmul_`
+(`llk_math_matmul.h:939-1030`): one `set_dst_write_addr` then one
+`ckernel_template::run()` per (k step, reuse row), the template end op
+releasing `SrcA` and `SETRWC(CLR_B)` releasing `SrcB`, with the *unpacker*
+paced by `UNPACK_SYNC` (`wait_for_next_context(2)` / `semaphore_post` /
+`t6_semaphore_get`, `llk_unpack_AB_matmul.h:389-460`). This program has neither
+that per-k-step MOP shape nor the semaphore; the next unit is that block
+structure, proven by the k-accumulation test above before the row is run again.
