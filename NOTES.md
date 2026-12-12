@@ -10038,3 +10038,68 @@ individual test has to pack each window itself: two `store`s into two pages,
 one per tile, with `packer_l1_acc` off).
 
 Default path untouched and green: `141 passed; 0 failed; 49 ignored`.
+
+### The block 2x is a per-tile `DEST_TARGET` *change*: the previous tile's whole
+### product lands twice, and it is the same on the card
+
+The 4-tile block narrowed to a 40-line program: two `acc f32 32,32` tiles, one
+`matmul` into each, one `store` per tile to its own output page, one k tile.
+Private data (A element i = `(i%5)/2+0.5`, B element j = `j%7+1`) makes every
+output element distinct, so "doubled" is measurable per element rather than
+only on all-ones:
+
+```
+SKAM_MOP=1   page 0: 360.0000 (default 180.0000)   ratio exactly 2.0000 on all 1024 elements
+             page 1: 189.0000 (default 189.0000)   exact
+```
+
+The card says the same thing about the model's own block test, so ttsim is not
+the culprit:
+
+```
+SKAM_MOP=1 TT_HARDWARE=1 cargo test --test e2e a_block_matmul_is_the_same_product
+  tile (0, 0) element 0: left 128.0, right 64.0
+```
+
+The law, measured on both accs of the minimal program (each row is one
+`DEST_TARGET` value the lowering wrote before that tile's `MOP`, and the
+resulting page values):
+
+| `DEST_TARGET` per tile | page 0 | page 1 |
+|---|---|---|
+| `0, 64` (the lowering's own values) | `2 x P0` | `P1` |
+| `64, 0` (exchanged) | `P1` | `P0` — both exact |
+| `0, 0` (same window) | `P0 + P1`, exact | `0` |
+| `0, 64, 0`, i.e. a nonzero write between the `MOP`s whose *final* value is unchanged | `P0 + P1`, exact | `0` |
+
+So it is not "a `SETC16` between two `MOP`s", and not "a nonzero write": it is
+the **value the next `MOP` will use being different from the one the current
+`MOP` used**. When it differs, the current tile's product is added a second
+time, into the *old* window (`2 x P0` at rows 0-63, not a mixture and not a
+partial). That is why every window but the last in `n x m`-tile blocks reads
+`2 x` (and why, in a block whose last tile happens to be the last `MOP` of the
+program, the last window is exact).
+
+Negative results on the way here, so they are not repeated:
+
+- `mop_template_words`' inner count 2 instead of 1: no change (on one-valued
+  data a fidelity phase adds 0, so this could not have shown anything).
+- the faithful tt-metal `ADDR_MOD_4` (`dest.cr = 1`) plus `dst_row = 0` in the
+  recorded `MVMUL`s (the dest counter walks instead of the instruction rows):
+  changes the value (`256` -> `224` on the block's page 0) but does not fix it.
+- `ADDR_MOD_DST_SEC{0,1,2}` `DestIncr` 8 (tt-metal's) with the instruction rows
+  left in: same wrong values, so the dest counter's step is not the seam.
+- one tile alone (one `MATMUL`, one `acc`) is exact on both paths, and so is a
+  single `acc` with two `matmul`s into it (`matmul_accumulates_into_one_dst`).
+
+What is left is the mechanism between the `SETC16` and the expander: the
+emitted per-tile math stream is `SETC16(DEST_TARGET); MOP(1,0,0);
+SETRWC(CLR_B, SET_ABD_F)` — tt-metal's own `_llk_math_matmul_` body — and
+`MopCfg` is `outer = 1, inner = 1, loop_op1 = NOP`, so ttsim's expander yields
+exactly one `REPLAY` of the 16 recorded `MVMUL`s per `MOP`. The next unit is to
+find where the second write comes from: the candidates are the `MOP`'s
+expansion being retried by the frontend (`riscv_impl.h:1421`, `pc -= 4` when the
+pipe FIFO is "full", which does not account for the expansion's length), and
+the unpacker's own `MOP` on pipe 0 being retried and flipping `Src` under the
+math `MVMUL`s (`tensix_matmul_op` stalls while a bank is invalid and is
+re-executed). Both are testable as individual tests without the model.
