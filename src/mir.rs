@@ -670,15 +670,6 @@ pub enum MirOp {
     /// (`MOP_CFG.md`).
     #[allow(dead_code)] // Constructed by the matmul MOP lowering (next change).
     MopCfg { mask_hi: u16 },
-    /// `REPLAY`: record the `count` instructions that follow into the replay
-    /// buffer at `index` (`load`), or execute that range (`exec`). tt-metal's
-    /// `lltt::record` and `lltt::replay_insn`, and what a `Mop` template runs.
-    Replay {
-        index: u16,
-        count: u16,
-        exec: bool,
-        load: bool,
-    },
     /// The `STALLWAIT` that drains the unpacker (tt-metal's
     /// `wait_for_unpacker0`, plus `wait_for_unpacker1` for unit 1).
     WaitUnpacker { unit: u8 },
@@ -1522,15 +1513,6 @@ fn write_op(f: &mut dyn fmt::Write, op: &MirOp) -> fmt::Result {
             mask_lo,
         } => write!(f, "mop t{template} n{count} mask {mask_lo:#06x}"),
         MirOp::MopCfg { mask_hi } => write!(f, "mopcfg {mask_hi:#06x}"),
-        MirOp::Replay {
-            index,
-            count,
-            exec,
-            load,
-        } => write!(
-            f,
-            "replay {index} {count} exec={exec} load={load}"
-        ),
         MirOp::WaitUnpacker { unit } => write!(f, "waitunpacker u{unit}"),
         MirOp::WaitPacker => write!(f, "waitpacker"),
         MirOp::Nop => write!(f, "nop"),

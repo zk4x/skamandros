@@ -9670,3 +9670,30 @@ none, so this layout is a hypothesis"), so the field positions are the thing to
 correct against the expander — not the lowering.
 
 Gate state: build clean, `matmul_runs_on_the_simulator` red on that refusal.
+
+### The math MOP wedges the card twice at the same wait; the mechanism is
+### parked, not the transcription
+
+The MOP path (`ce6296db1`) hung both times it ran:
+
+```
+TT_ERROR_FIRMWARE_TIMEOUT: tile (1, 2) did not acknowledge generation 1 at 0x4085c
+within the outer bound 60s
+```
+
+Same tile, same generation, same word as the two earlier stalls. The printed
+artifact was correct and is what makes this a mechanism problem rather than a
+sequence problem: the replay load is `replay 16 16 exec=false load=true`
+followed by exactly the sixteen `MVMUL`s, the nine template words are stored in
+`ckernel_template::program`'s order with the replay range as every loop op, and
+the tile is `setrwc` + `mop t1 n0`. After removing a duplicated HiFi hand-back
+that ran while the expander was still walking the sources, it still wedged.
+
+ttsim cannot arbitrate: its replay expander treats `load=0, exec=1` — execute a
+recorded range, which is exactly a MOP template slot (`lltt::replay_insn`) — as
+`UnimplementedFunctionality`. So the mechanism has no host-side oracle, and each
+probe of it costs a board reset.
+
+Parked with the tree back at the card-green baseline; `MirOp::Replay`, the
+template writer and the MOP tile are reverted (they are in `ce6296db1` if the
+mechanism is taken up again).
