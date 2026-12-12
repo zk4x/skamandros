@@ -1855,7 +1855,21 @@ fn lower_with(k: &Kernel, data_base: u32, target: Target) -> Result<MachineKerne
                     let rows = rows_of(RegShape::Tile, at)?;
                     let regs = dst_regs(alloc, buffer)?;
                     // The fill writes `Dst` rows; `reg_sync` places the wait
-                    // for a packer that still reads them.
+                    // for a packer that still reads them. The tile is named by
+                    // the register (`reg * rows + row`), and `DEST_TARGET` is
+                    // added on top of that: it has to be zero here, or the fill
+                    // lands in whichever tile the last `matmul` left in the
+                    // register (`SETC16(DEST_TARGET, tile << 6)`), which is how
+                    // an accumulator kept a previous pass's value. tt-metal's
+                    // `set_dest_section_base<DstStart::StartZero>()`
+                    // (`cmath_common.h:313-323`).
+                    m.push(
+                        Core::Math,
+                        MirOp::ThreadWord {
+                            addr: DEST_TARGET_REG_CFG_MATH_OFFSET,
+                            value: 0,
+                        },
+                    );
                     m.push(
                         Core::Math,
                         MirOp::LaneConst {

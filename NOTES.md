@@ -10131,3 +10131,47 @@ is not "the second fidelity pass", and the count is invisible in every fixture
 we have: each of them is built from values whose low mantissa bits are zero, so
 phase 1 adds exactly 0. A test that can distinguish the count needs data that is
 not exactly representable (`1 + k/256`), which none of the current fixtures use.
+
+### Root cause of the block 2x: the accumulator fill inherited a stale `DEST_TARGET`
+
+`DEST_TARGET_REG_CFG_MATH_Offset` is ThreadConfig state that outlives both the
+launch and the block iteration, and the accumulator fill (`store %acc = %zero`,
+the SFPU `SFPSTORE` run that clears the tile) let the hardware add it to the
+row it names: the tile is already in the row (`reg * rows + row`), so the fill
+landed one tile late — in whichever tile the last `matmul` had left in the
+register.
+
+The datum that pinned it, on the minimal two-accumulator program, page 0 of
+`acc0` (correct `180`):
+
+```
+one launch                      180      exact
+one warm-up + one launch        360      2 x
+one warm-up + three launches    720      4 x  (one more product per launch)
+```
+
+and the same program with the fill's rows cleared (`DEST_TARGET = 0` before it,
+tt-metal's `set_dest_section_base<DstStart::StartZero>()`, `cmath_common.h:313-323`):
+
+```
+one warmth + one launch         180      exact
+one warm-up + three launches    180      exact
+```
+
+That also explains the shape of the earlier data without any expander
+involvement: the program's *last* per-tile `SETC16` is what the next pass's fill
+inherits, so in an `n x m`-tile block the fill clears the window the *last*
+tile used and misses the others — three windows `2 x`, the last one exact. And
+the "exchanged `DEST_TARGET`" rows of the law table above were exact because
+exchanging the values moved which window the fill hit, not because exchanging
+is safe. The `0, 64, 0` row (a nonzero write whose value is unchanged at the
+`MOP`) was exact for the same reason: the final value decided the fill's
+window.
+
+With the fill guarded, the block seams are green under `SKAM_MOP=1`
+(`a_block_matmul_is_the_same_product`, `a_block_accumulator_matmuls_two_by_two`,
+`a_matmul_accumulates_over_a_k_loop`; 141 green on the default path), the math
+and unpack bodies are back to tt-metal's own `MOP(1, 0, 0)` / `MOP(0, 0, 0)`
+form, and what is left in the MOP path is
+`a_fused_matmul_transpose_runs_on_the_simulator` (worst relative error `2.8e-2`
+— precision, not addressing).
