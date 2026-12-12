@@ -1599,6 +1599,15 @@ pub fn verify(m: &MachineKernel) -> Result<(), ttStatus> {
                         return Err(ttStatus::TT_ERROR_DST_ROW);
                     }
                 }
+                MirOp::SetDstTarget { reg } => {
+                    if reg.0 >= m.dst_slots() {
+                        eprintln!(
+                            "libskamandros: {name} {at}: Dst {reg:?} >= {}",
+                            m.dst_slots()
+                        );
+                        return Err(ttStatus::TT_ERROR_DST_ROW);
+                    }
+                }
                 MirOp::SemPost { sem }
                 | MirOp::SemWait { sem, .. }
                 | MirOp::SemWaitNoGet { sem, .. }

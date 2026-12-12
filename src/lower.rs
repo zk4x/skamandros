@@ -3226,9 +3226,18 @@ fn lower_with(k: &Kernel, data_base: u32, target: Target) -> Result<MachineKerne
                 let programmed = m.ops.iter().any(|(c, op)| {
                     *c == Core::Unpack && matches!(op, MirOp::Replay { index: 0, .. })
                 });
+                // The address modifiers are a per-block state, written here
+                // and not at the program's head: an eltwise or lane op between
+                // the head and this matmul programs the same `ADDR_MOD`
+                // counters, and the head-written table would be its values by
+                // the time the `MOP` expanded (measured: `src_a_row=8` from
+                // the broadcast's `SrcA` step). tt-metal writes the table in
+                // `_llk_math_matmul_init_`, once per block, immediately before
+                // it (`llk_math_matmul.h:866`).
+                matmul_config(&mut m, b_transpose, dt_a.is_packed() && dt_b.is_packed())?;
                 if matmul_mop() && !programmed {
-                    // Both templates are programmed once, at the head of the
-                    // program, and never inside a loop again: `MopCfg` is
+                    // The two templates are programmed once, at the head of
+                    // the program, and never inside a loop again: `MopCfg` is
                     // write-only state the expander samples during an
                     // expansion, and a write that lands inside a loop can
                     // arrive while the previous tile's `MOP` is expanding
@@ -3236,7 +3245,9 @@ fn lower_with(k: &Kernel, data_base: u32, target: Target) -> Result<MachineKerne
                     // is per block, before the k loop
                     // (`llk_unpack_AB_matmul.h:285`, `llk_math_matmul.h:866`).
                     let start = m.ops.len();
-                    matmul_config(&mut m, b_transpose, dt_a.is_packed() && dt_b.is_packed())?;
+                    let lofi = dt_a.is_packed() && dt_b.is_packed();
+                    let phases = matmul_fidelity_phases(dt_a, dt_b);
+                    matmul_configure_mop(&mut m, b_transpose, lofi, phases)?;
                     let tile_units = cb_page_bytes(&m, cb_b)? / 16;
                     matmul_configure_unpack_mop(&mut m, dt_a, dt_b, b_transpose, tile_units)?;
                     let cfg: Vec<_> = m.ops.drain(start..).collect();
@@ -4113,7 +4124,6 @@ const MATMUL_ORDER: [u32; 16] = [0, 1, 0, 2, 0, 1, 0, 4, 0, 1, 0, 2, 0, 1, 0, 5]
 fn matmul_config(m: &mut MachineKernel, b_transpose: bool, lofi: bool) -> Result<(), ttStatus> {
     // tt-metal's transposed `SrcA` reads the face pair the other way round.
     let (am1_srca, am4_srca) = if b_transpose { (32u16, 16u16) } else { (16, 32) };
-    let mop = matmul_mop();
     // `matmul_configure_addrmod` (`llk_math_matmul.h:52-372`), mod for mod and
     // in tt-metal's own order: `ADDR_MOD_0`, `5`, `1`, `2`, `4`, the A/B word
     // and the DST word of each. The destination fields are the recorded
@@ -4192,9 +4202,6 @@ fn matmul_config(m: &mut MachineKernel, b_transpose: bool, lofi: bool) -> Result
         }
     }
 
-    if mop {
-        matmul_configure_mop(m, b_transpose, lofi)?;
-    }
     Ok(())
 }
 
@@ -4379,7 +4386,12 @@ fn matmul_configure_unpack_mop(
     Ok(())
 }
 
-fn matmul_configure_mop(m: &mut MachineKernel, b_transpose: bool, lofi: bool) -> Result<(), ttStatus> {
+fn matmul_configure_mop(
+    m: &mut MachineKernel,
+    b_transpose: bool,
+    lofi: bool,
+    phases: u32,
+) -> Result<(), ttStatus> {
     // `load_replay_buf(ckernel::math::replay_buf_offset, replay_buf_len, ...)`
     // (`llk_math_matmul.h:395-408`): `replay_buf_len` is 16 for the full tile,
     // and the recorded `MVMUL`s carry `dst_row = 0` (the counter positions
@@ -4433,13 +4445,13 @@ fn matmul_configure_mop(m: &mut MachineKernel, b_transpose: bool, lofi: bool) ->
         crate::encode::setrwc_word(0, 0, 0, true, false)?
     };
     // `inner_loops = high_fidelity ? to_underlying(math_fidelity) : 1`
-    // (`llk_math_matmul.h:510`): tt-metal's `MathFidelity::HiFi2` for a `bf16`
-    // matmul (`base_types.hpp:13-19`), one pass for a packed product. Each
-    // pass is one fidelity phase — `ADDR_MOD_5` increments the phase at the
-    // end of the replay — so the passes sum to the product, which is what the
-    // per-instruction path does with its four `MVMUL` groups
-    // (`mvmul_group`).
-    let inner = if lofi { 1 } else { 2 };
+    // (`llk_math_matmul.h:510`), and each pass is one fidelity phase — the
+    // replay's terminal `ADDR_MOD_5` increments the phase — so the passes are
+    // the phases and they sum to the product. tt-metal picks the fidelity by
+    // the operands (`matmul_device_operation.cpp:3412-3421`): `LoFi` (one
+    // pass) for a packed product, `HiFi4` (four) for a 32-bit one on
+    // Blackhole, `HiFi2` (two) otherwise.
+    let inner = phases;
 
     // The nine words go to `TENSIX_MOP_CFG_BASE` (`0xFFB80000`, `tensix.h:76`;
     // no instruction reaches that window). `ckernel_template::program()` opens
@@ -4509,6 +4521,20 @@ const DEST_TARGET_REG_CFG_MATH_OFFSET: u16 = 1;
 /// default path stays the per-instruction sequence until it is proven.
 fn matmul_mop() -> bool {
     std::env::var_os("SKAM_MOP").is_some()
+}
+
+/// tt-metal's fidelity phase count for a product of these two dtypes
+/// (`matmul_device_operation.cpp:3412-3421`): `LoFi` is one phase for a packed
+/// product, `HiFi4` four when the inputs are 32-bit (Blackhole; Wormhole uses
+/// `HiFi3` because of tt-metal issue #38306), and `HiFi2` two otherwise.
+fn matmul_fidelity_phases(dt_a: DType, dt_b: DType) -> u32 {
+    if dt_a.is_packed() && dt_b.is_packed() {
+        1
+    } else if dt_a.bytes() == 4 || dt_b.bytes() == 4 {
+        4
+    } else {
+        2
+    }
 }
 
 /// The MOP expander's template registers (`TENSIX_MOP_CFG_BASE`,
@@ -13668,10 +13694,7 @@ fn matmul_tile_mop(
     // themselves are where the init left them.
     m.push(
         Core::Math,
-        MirOp::ThreadWord {
-            addr: DEST_TARGET_REG_CFG_MATH_OFFSET,
-            value: (u32::from(acc_reg) * Dst::ROWS) as u16,
-        },
+        MirOp::SetDstTarget { reg: acc_reg },
     );
     // A staged operand's page is published by the packer (T2) before the
     // unpacker reads it, and released after the last face.
@@ -13783,6 +13806,18 @@ fn matmul_tile_mop(
                 flip_src_a: false,
                 flip_src_b: true,
                 dst_cr: false,
+            },
+        );
+        // `DEST_TARGET` outlives the run, and every op whose rows are baked
+        // expects the section start — that is what each such op's init does in
+        // tt-metal (`set_dest_section_base<DstStart::StartZero>`,
+        // `cmath_common.h:313-323`). Left at the tile's register, the next
+        // lane store or fill would land one tile further on.
+        m.push(
+            Core::Math,
+            MirOp::ThreadWord {
+                addr: DEST_TARGET_REG_CFG_MATH_OFFSET,
+                value: 0,
             },
         );
     }

@@ -638,6 +638,13 @@ pub enum MirOp {
     WaitSrcValid,
     /// The base `Dst` register an unpack writes to.
     Setdst { reg: Dst },
+    /// The Matrix Unit's destination base for a `MOP` run: tt-metal's
+    /// `set_dst_write_addr<DstTileShape::Tile32x32, ...>` writes the tile's
+    /// register, `tile << 6`, into `DEST_TARGET_REG_CFG_MATH_Offset`
+    /// (`cmath_common.h:263-284`, `llk_math_matmul.h:996`). The value is an
+    /// address the allocator has to be able to rewrite, so the op names the
+    /// `Dst` rather than carrying a number.
+    SetDstTarget { reg: Dst },
     /// The packer's L1 destination on Quasar: the page [`MirOp::CbReserve`]
     /// reserved, named as a buffer-descriptor tile index rather than the
     /// Blackhole `SETDMAREG`/`WRCFG` base-address sequence (`lower::push_pack_base`).
@@ -1514,6 +1521,7 @@ fn write_op(f: &mut dyn fmt::Write, op: &MirOp) -> fmt::Result {
         MirOp::WaitMatrix => write!(f, "wait_matrix"),
         MirOp::WaitSrcValid => write!(f, "wait_src_valid"),
         MirOp::Setdst { reg } => write!(f, "setdst dst{}", reg.0),
+        MirOp::SetDstTarget { reg } => write!(f, "setdsttarget dst{}", reg.0),
         MirOp::QuasarPackBase { cb, offset, extra } => {
             write!(f, "quasarpackbase {} +{offset}", cb_name(cb))?;
             match extra {

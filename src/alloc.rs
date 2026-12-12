@@ -149,6 +149,7 @@ fn is_row_op(op: &MirOp) -> bool {
 fn named_dst(op: &MirOp) -> Option<Dst> {
     match *op {
         MirOp::Setdst { reg }
+        | MirOp::SetDstTarget { reg }
         | MirOp::Mvmul { reg, .. }
         | MirOp::Elw { reg, .. }
         | MirOp::Gapool { reg, .. }
@@ -728,6 +729,11 @@ fn dst_touches(op: &MirOp) -> Vec<(Dst, bool)> {
         MirOp::Sfpload { reg, .. } => vec![(reg, false)],
         MirOp::Sfpstore { reg, .. } => vec![(reg, true)],
         MirOp::Setdst { reg } => vec![(reg, true)],
+        // The Matrix Unit's base for the `MOP` that follows: it writes the
+        // tile, so it counts as a write of the register it names. Without this
+        // the MOP's accumulator had no name on the math side at all and its
+        // live range ended at the fill.
+        MirOp::SetDstTarget { reg } => vec![(reg, true)],
         MirOp::Mvmul { reg, .. } => vec![(reg, true)],
         MirOp::Elw { reg, .. }
         | MirOp::Gapool { reg, .. }
@@ -1257,6 +1263,7 @@ fn rewrite_dsts(op: &mut MirOp, rename: &BTreeMap<Dst, Dst>) {
         MirOp::Sfpload { reg, .. }
         | MirOp::Sfpstore { reg, .. }
         | MirOp::Setdst { reg }
+        | MirOp::SetDstTarget { reg }
         | MirOp::Mvmul { reg, .. }
         | MirOp::Elw { reg, .. }
         | MirOp::Gapool { reg, .. }

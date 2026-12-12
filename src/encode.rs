@@ -1385,6 +1385,11 @@ pub(crate) const BASE_GPR: u32 = 24;
 /// `SETDMAREG`'s opcode, fixed bits and field positions (`SETDMAREG_Immediate`):
 /// `(0x45 << 24) | (NewValue << 8) | ResultHalfReg`.
 const SETDMAREG: u32 = 0x4500_0000;
+
+/// The matrix thread's `Dst` base, `DEST_TARGET_REG_CFG_MATH_Offset`
+/// (`THREAD_CFG1_REG_UNION`, bits 0..12; tt-metal's
+/// `DEST_TARGET_REG_CFG_MATH_Offset_ADDR32`).
+const DEST_TARGET_REG_CFG_MATH_OFFSET: u16 = 1;
 /// `INSTRN_BUF_BASE`: the store target that pushes a Tensix instruction. RISC-V
 /// T0/T1/T2 all push their own thread through this address
 /// (`PushTensixInstruction.md`); a `.ttinsn` is the same store.
@@ -2623,6 +2628,20 @@ fn encode_math_op(op: &MirOp, row_delta: u32, out: &mut Stream) -> Result<(), tt
             // A whole `ThreadConfig` word: `SETC16` carries the composed value
             // and `0` leaves every other field of the entry clear.
             out.push(backend::set_thread_entry(addr, value).map_err(|e| bad(e, op))?);
+        }
+        MirOp::SetDstTarget { reg } => {
+            // `set_dst_write_addr<DstTileShape::Tile32x32,
+            // UnpackDestination::SrcRegs>` (`cmath_common.h:263-284`): the
+            // tile's register shifted by the tile size, written with
+            // `TT_SETC16` to `DEST_TARGET_REG_CFG_MATH_Offset`
+            // (`cmath_common.h:282`).
+            out.push(
+                backend::set_thread_entry(
+                    DEST_TARGET_REG_CFG_MATH_OFFSET,
+                    (u32::from(reg) * Dst::ROWS) as u16,
+                )
+                .map_err(|e| bad(e, op))?,
+            );
         }
         MirOp::WaitMatrix => {
             out.push(backend::wait_for_matrix(Before::EVERYTHING).map_err(|e| bad(e, op))?);

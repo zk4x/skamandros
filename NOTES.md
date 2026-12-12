@@ -10175,3 +10175,74 @@ and unpack bodies are back to tt-metal's own `MOP(1, 0, 0)` / `MOP(0, 0, 0)`
 form, and what is left in the MOP path is
 `a_fused_matmul_transpose_runs_on_the_simulator` (worst relative error `2.8e-2`
 — precision, not addressing).
+
+## `SKAM_MOP=1` is green on every individual test (ttsim, one process)
+
+`SKAM_MOP=1 cargo test --test e2e` on ttsim: **141 passed, 0 failed, 49
+ignored** (the default path is unchanged: 141/0/49 as well). Three separate
+defects were between the earlier 3-test red set and this, each pinned by its own
+datum.
+
+### 1. A per-tile `DEST_TARGET` baked as a number escaped the `Dst` allocator
+
+`matmul_tile_mop` wrote the tile's base as
+
+```
+ThreadWord { addr: DEST_TARGET_REG_CFG_MATH_OFFSET, value: acc_reg * Dst::ROWS }
+```
+
+`lower` names virtual `Dst`s with no reuse; `alloc::alloc_dsts` renames them by
+liveness, and `rewrite_dsts` rewrites every op that names a `Dst` — but a
+`ThreadWord`'s *value* is opaque, so when the second live range of an
+accumulator was placed at `Dst(1)` the write still said `0`. The MOP's replay
+carries *relative* Dst rows (`0, 8, … 56`), so the product landed at rows
+`0..63` while the fill, the pack and the faces path all addressed `64..127`:
+
+```
+a_block_accumulator_crosses_a_k_loop   SKAM_MOP=1   0/4096 nonzero
+                                        default      4096/4096 = 256.0
+an_acc_is_reused_after_it_has_been_packed
+                                        SKAM_MOP=1   second product 0.0, want 28.0
+```
+
+Fix: `MirOp::SetDstTarget { reg: Dst }` — the address *names* the `Dst`, so
+`alloc` rewrites it and the MOP's accumulator becomes visible to liveness
+(`named_dst`, `dst_touches` as a write, `rewrite_dsts`, `verify`). The tile
+body restores `DEST_TARGET` to 0 after the `MOP` (each baked-row SFPU op's
+init does tt-metal's `set_dest_section_base<DstStart::StartZero>()`,
+`cmath_common.h:313-323`). That fixed 8 of the 10 red tests.
+
+### 2. The `ADDR_MOD` table cannot live at the program head
+
+`matmul_config` was hoisted to `m.ops[0]` together with the templates. But an
+eltwise/broadcast op between the head and the matmul programs the *same*
+`ADDR_MOD_SEC0..2` words for its own `SrcA`/`SrcB` steps (`ELWSUB …
+BroadcastSrcBRow=1`, `AddrMod=0/2`). The `MOP` then expanded with the
+broadcast's table:
+
+```
+softmax_then_attention_times_v_runs_on_the_simulator
+  SKAM_MOP=1  ttsim: UnsupportedFunctionality: tensix_matmul_op: src_a_row=8
+```
+
+tt-metal writes the table in `_llk_math_matmul_init_` **per block, right before
+the matmul** (`llk_math_matmul.h:866`). Fix: `matmul_config` (the five
+`ADDR_MOD` words + `FIDELITY_BASE`) is emitted at the matmul site; only
+`matmul_configure_mop` / `matmul_configure_unpack_mop` (the `MopCfg` template
+words) stay hoisted to the head.
+
+### 3. `inner_loops` is the dtype's fidelity, not a constant 2
+
+`matmul_device_operation.cpp:3412-3421`: `LoFi` (1 phase) when both inputs are
+packed, `HiFi4` (4) when an input is 32-bit on Blackhole (`HiFi3` on Wormhole,
+tt-metal issue #38306), `HiFi2` (2) otherwise. With the constant 2 a `tf32`
+product dropped two phases:
+
+```
+sum_row_of_a_nested_fold_packs_every_key   SKAM_MOP=1  row 5: -0.30419922, want -0.31200004
+swiglu_runs_on_the_simulator               SKAM_MOP=1  element 23: 0.9565687, want 0.9773937
+```
+
+`matmul_fidelity_phases(dt_a, dt_b)` supplies the count; both are exact with it,
+and the `tf32` transpose test is back to `8.5e-4` relative (its `Dev::C`
+tolerance), `bf16`/`bfp8` values are bit-exact.
