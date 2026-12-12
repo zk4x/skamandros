@@ -10111,3 +10111,23 @@ block/transpose tests go red first and the tests after them in the same process
 `lm_head_has_one_live_row`, ...) fail too, so a single-process `SKAM_MOP` run
 says nothing about those kernels — each has to be run on its own while the MOP
 path has a red test.
+
+### The template's inner count is not the block 2x, on the card either
+
+`inner` is now tt-metal's `to_underlying(math_fidelity)` — `2` for a `bf16`
+product (`MathFidelity::HiFi2`, `base_types.hpp:13-19`), `1` for a packed one
+(`llk_math_matmul.h:510`) — where it was the literal `1`. Measured, one card run
+of the block test with `SKAM_MOP=1`:
+
+```
+SKAM_MOP=1 TT_HARDWARE=1 cargo test --test e2e a_block_matmul_is_the_same_product
+  tile (0, 0) element 0: left 128.0, right 64.0     (unchanged; ttsim: 128.0/64.0 too)
+```
+
+and the tests that were green under `SKAM_MOP=1` stay green with it individually
+(`a_matmul_accumulates_over_a_k_loop`, `matmul_runs_on_the_simulator`,
+`bf16_matmul_runs_on_the_simulator`). So the per-tile `DEST_TARGET` duplication
+is not "the second fidelity pass", and the count is invisible in every fixture
+we have: each of them is built from values whose low mantissa bits are zero, so
+phase 1 adds exactly 0. A test that can distinguish the count needs data that is
+not exactly representable (`1 + k/256`), which none of the current fixtures use.

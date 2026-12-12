@@ -4418,16 +4418,14 @@ fn matmul_configure_mop(m: &mut MachineKernel, b_transpose: bool, lofi: bool) ->
     } else {
         crate::encode::setrwc_word(0, 0, 0, true, false)?
     };
-    // One pass of the recorded sequence. tt-metal's `inner_loops` is the
-    // fidelity's phase count under high fidelity (`llk_math_matmul.h:510`),
-    // but this card accumulates the same product again on the extra passes for
-    // a 32-bit `Src`: measured, four passes give exactly twice the product on
-    // the tile's odd columns (`matmul_runs_on_the_simulator`, `identity x B:
-    // element 1: -20 vs -10`), which is also what ttsim models. The
-    // per-instruction path, which this must reproduce, emits one pass and is
-    // exact on the card at every dtype in the suite.
-    let _ = lofi;
-    let inner = 1;
+    // `inner_loops = high_fidelity ? to_underlying(math_fidelity) : 1`
+    // (`llk_math_matmul.h:510`): tt-metal's `MathFidelity::HiFi2` for a `bf16`
+    // matmul (`base_types.hpp:13-19`), one pass for a packed product. Each
+    // pass is one fidelity phase — `ADDR_MOD_5` increments the phase at the
+    // end of the replay — so the passes sum to the product, which is what the
+    // per-instruction path does with its four `MVMUL` groups
+    // (`mvmul_group`).
+    let inner = if lofi { 1 } else { 2 };
 
     // The nine words go to `TENSIX_MOP_CFG_BASE` (`0xFFB80000`, `tensix.h:76`;
     // no instruction reaches that window). `ckernel_template::program()` opens
