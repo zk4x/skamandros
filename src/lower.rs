@@ -31,7 +31,12 @@ use tt_isa::cfg::blackhole::thread;
 /// The `Dst` lock the math thread and the packer share: tt-metal's one
 /// `MATH_PACK` semaphore, starting at zero (the math thread's turn).
 pub const SEM_MATH_PACK: u8 = 6;
-pub const LOCK_SEMS: [(u8, u8); 1] = [(SEM_MATH_PACK, 0)];
+/// tt-metal's `semaphore::UNPACK_SYNC` (`ckernel_structs.h:20`): the unpacker
+/// posts it when a config context is handed to the hardware and gets it once
+/// the `MOP` is issued, so the RISC spin named by
+/// [`crate::mir::MirOp::SemPollBelow`] bounds the contexts in flight.
+pub const SEM_UNPACK_SYNC: u8 = 5;
+pub const LOCK_SEMS: [(u8, u8); 2] = [(SEM_MATH_PACK, 0), (SEM_UNPACK_SYNC, 0)];
 
 /// The L1-word l1_semaphore: one 32-bit word per circular-buffer operation edge the Sync Unit cannot
 /// hold, placed in the kernel's data arena by
@@ -13944,7 +13949,49 @@ fn matmul_block_mop(
     page_bytes_a: u32,
     page_bytes_b: u32,
 ) -> Result<(), ttStatus> {
+    // The address counters and the unpack format are the block's *init*, not
+    // its per-call work: `_llk_unpack_AB_matmul_init_` writes `SETADCZW` and
+    // both `SETADCXX`s once (`llk_unpack_AB_matmul.h:266-294`) and the format
+    // comes from `_llk_unpack_hw_configure_` at kernel start, while
+    // `_llk_unpack_AB_matmul_` itself touches neither (`uninit` is a no-op:
+    // "x-start/x-end is transient and reprogrammed by the next operation's
+    // init", `llk_unpack_AB_matmul.h:317-322`). Emitting them inside the step
+    // loop both repeats the work per product and lands config writes between a
+    // streaming `MOP` and the next step's base pair.
     let mut cfg_cache: [Option<MirOp>; 2] = [None, None];
+    m.push(
+        Core::Unpack,
+        MirOp::Setadczw {
+            u0: true,
+            u1: true,
+            z0: Some(0),
+            z1: Some(0),
+        },
+    );
+    for unit in [0u8, 1u8] {
+        m.push(
+            Core::Unpack,
+            MirOp::SetadcxWord {
+                unit,
+                first: 0,
+                count: TILE_ELEMENTS,
+            },
+        );
+    }
+    for (unit, dtype, haloize) in [(1u8, dt_a, false), (0u8, dt_b, b_transpose)] {
+        unpack_config_cached(
+            m,
+            &mut cfg_cache,
+            MirOp::UnpackConfig {
+                unit,
+                to_src: true,
+                dtype,
+                haloize,
+                add_dest_cntr: false,
+                ch1_z_stride: 0,
+            },
+        );
+    }
     // The k steps are laid out, not looped: the section's hand-over has to sit
     // after the last k step (tt-metal acquires the section once per subblock and
     // commits once, after `in0_block_w` `matmul_block` calls,
@@ -13966,6 +14013,18 @@ fn matmul_block_mop(
             // The streamed operand's k step is a whole row of `n_tiles`
             // tiles; the replay walks the tiles within the row.
             let pb = page_b + k * n_tiles * page_bytes_b;
+            // Pacing around the context: `wait_for_next_context(2)` before the
+            // base pair, a bare post after it and a get after the `MOP`
+            // (`llk_unpack_AB_matmul.h:389-460`). The hardware has two config
+            // contexts; without the credit a third pair overwrites one whose
+            // `UNPACR`s are still in flight.
+            m.push(
+                Core::Unpack,
+                MirOp::SemPollBelow {
+                    sem: SEM_UNPACK_SYNC,
+                    bound: 2,
+                },
+            );
             unpack_bases_together(
                 m,
                 &mut base_cache,
@@ -13974,37 +14033,10 @@ fn matmul_block_mop(
             )?;
             m.push(
                 Core::Unpack,
-                MirOp::Setadczw {
-                    u0: true,
-                    u1: true,
-                    z0: Some(0),
-                    z1: Some(0),
+                MirOp::SemPostBare {
+                    sem: SEM_UNPACK_SYNC,
                 },
             );
-            for unit in [0u8, 1u8] {
-                m.push(
-                    Core::Unpack,
-                    MirOp::SetadcxWord {
-                        unit,
-                        first: 0,
-                        count: TILE_ELEMENTS,
-                    },
-                );
-            }
-            for (unit, dtype, haloize) in [(1u8, dt_a, false), (0u8, dt_b, b_transpose)] {
-                unpack_config_cached(
-                    m,
-                    &mut cfg_cache,
-                    MirOp::UnpackConfig {
-                        unit,
-                        to_src: true,
-                        dtype,
-                        haloize,
-                        add_dest_cntr: false,
-                        ch1_z_stride: 0,
-                    },
-                );
-            }
             m.push(
                 Core::Unpack,
                 MirOp::UnpacrWord {
@@ -14019,6 +14051,12 @@ fn matmul_block_mop(
                     template: 0,
                     count: (n_tiles - 1) as u8,
                     mask_lo: 0,
+                },
+            );
+            m.push(
+                Core::Unpack,
+                MirOp::SemGet {
+                    sem: SEM_UNPACK_SYNC,
                 },
             );
             // The row's products. `_llk_math_matmul_` writes one `MOP` per

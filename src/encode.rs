@@ -869,6 +869,19 @@ fn semaphore(index: u8) -> Result<Semaphore, ttStatus> {
     })
 }
 
+/// The RISC-V address of semaphore `index`'s `SemaphoreAccess` word: a load
+/// reads its value, a store of an even value posts it and of an odd one gets
+/// it (`tt-isa/src/tensix.rs`, "RISCV access to semaphores").
+fn semaphore_access(index: u8) -> u64 {
+    let base = match <Blackhole as Arch>::SPECIALS {
+        tt_isa::arch::Specials::Blackhole(s) => s.semaphore_access,
+        tt_isa::arch::Specials::Quasar => {
+            unreachable!("a Quasar machine kernel has no Blackhole semaphore-access word")
+        }
+    };
+    base + 4 * u64::from(index)
+}
+
 // ---------------------------------------------------------------------------
 // The unpack core (T0)
 // ---------------------------------------------------------------------------
@@ -1349,6 +1362,29 @@ fn encode_unpack(
                     cond::UNPACKER0_BUSY | cond::UNPACKER1_BUSY,
                     semaphore(sem)?,
                 )?);
+            }
+            MirOp::SemPostBare { sem } => {
+                // tt-metal's `semaphore_post` is a RISC store, not `SEMPOST`:
+                // `pc_buf_base[PC_BUF_SEMAPHORE_BASE + sem] = 0`, "LSB clear →
+                // SEMPOST: increment (cap at 15)" (`ckernel.h:268-277`). The
+                // store is what makes the credit visible to the RISC spin
+                // immediately, before the `UNPACR` it belongs to has executed.
+                out.li(reg::T0, semaphore_access(sem) as u32);
+                out.rv(rv::sw(reg::ZERO, reg::T0, 0));
+            }
+            MirOp::SemPollBelow { sem, bound } => {
+                // tt-metal's `wait_for_next_context`: a RISC spin
+                // `while (semaphore_read(sem) >= bound) {}`
+                // (`cunpack_common.h:163-168`). `semaphore_read` is a plain
+                // load of the semaphore's `SemaphoreAccess` word
+                // (`tt-isa/src/tensix.rs`, "RISCV access to semaphores"); the
+                // loop only touches `T0`, `T1` and `T2`.
+                out.li(reg::T0, semaphore_access(sem) as u32);
+                out.li(reg::T2, u32::from(bound));
+                let top = out.len();
+                out.rv(rv::lw(reg::T1, reg::T0, 0));
+                let here = out.len();
+                out.rv(rv::bgeu(reg::T1, reg::T2, ((top as i32) - (here as i32)) * 4));
             }
             MirOp::SemWait { sem, .. } => {
                 out.extend(sync::take(semaphore(sem)?, Before::EVERYTHING));

@@ -753,6 +753,19 @@ pub enum MirOp {
     Semset { sem: u8, value: u8 },
     /// `SEMPOST` on this core.
     SemPost { sem: u8 },
+    /// tt-metal's `semaphore_post` in `_llk_unpack_AB_matmul_`: a RISC store of
+    /// zero to the semaphore's `SemaphoreAccess` word, announcing that a config
+    /// context has been handed to the unpacker, not that its work finished
+    /// (`llk_unpack_AB_matmul.h:353`, `ckernel.h:268-277`). The matching
+    /// [`MirOp::SemGet`] is pushed after the `MOP`; the pair bounds the
+    /// contexts in flight.
+    SemPostBare { sem: u8 },
+    /// A RISC spin on a semaphore: `while semaphore_read(sem) >= bound`
+    /// (tt-metal's `wait_for_next_context`, `cunpack_common.h:163-168`). The
+    /// read is `SEMAPHORE_ACCESS + 4·sem` in the RISC-V address space
+    /// (`tt-isa/src/tensix.rs`, "RISCV access to semaphores"); `T0`, `T1` and
+    /// `T2` are the loop's scratch.
+    SemPollBelow { sem: u8, bound: u8 },
     /// `SEMWAIT` on this core, holding `before`'s blocks.
     SemWait { sem: u8, before: u8 },
     /// `SEMWAIT` for a non-zero value without the `SEMGET` (tt-metal's
@@ -1615,6 +1628,8 @@ fn write_op(f: &mut dyn fmt::Write, op: &MirOp) -> fmt::Result {
         MirOp::CbPush { cb, n } => write!(f, "cbpush {} {}", cb_name(cb), n),
         MirOp::Semset { sem, value } => write!(f, "semset {sem} = {value}"),
         MirOp::SemPost { sem } => write!(f, "sempost {sem}"),
+        MirOp::SemPostBare { sem } => write!(f, "sempostbare {sem}"),
+        MirOp::SemPollBelow { sem, bound } => write!(f, "sempollbelow {sem} below {bound}"),
         MirOp::SemWait { sem, before } => write!(f, "semwait {sem} before {before}"),
         MirOp::SemWaitNoGet { sem, before } => write!(f, "semwaitn {sem} before {before}"),
         MirOp::SemGet { sem } => write!(f, "semget {sem}"),

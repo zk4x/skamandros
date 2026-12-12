@@ -9870,18 +9870,35 @@ fn the_benchmark_row_runs_at_its_own_tiling() {
     want.extend(std::iter::repeat_n(0x8bu8, 64));
     want.extend(std::iter::repeat_n(0x56u8, 1024));
     let mut pages = out.chunks_exact(1088);
+    // The card is the oracle for the silicon-only orderings, so a wrong page
+    // has to carry its own datum: the shared-exponent byte, the first mantissa
+    // byte and whether the page is uniform, for the first few mismatches.
+    let mut bad: Vec<String> = Vec::new();
+    let mut bad_count = 0usize;
     for tr in 0..m / 32 {
         for tc in 0..n / 32 {
             let got = pages.next().expect("the output has every page");
-            assert!(
-                got == want.as_slice(),
-                "({}, {}): page {} is not {expected}",
-                tr * 32,
-                tc * 32,
-                tr * (n / 32) + tc
-            );
+            if got != want.as_slice() {
+                bad_count += 1;
+                if bad.len() < 16 {
+                    let uniform = got.iter().all(|&b| b == got[0]);
+                    bad.push(format!(
+                        "page {} (row {}, col {}): exp {:#04x} mant {:#04x} uniform {uniform}",
+                        tr * (n / 32) + tc,
+                        tr * 32,
+                        tc * 32,
+                        got[0],
+                        got[64],
+                    ));
+                }
+            }
         }
     }
+    assert!(
+        bad_count == 0,
+        "{bad_count} page(s) are not {expected}:\n{}",
+        bad.join("\n")
+    );
     assert!(pages.next().is_none(), "the output has no extra page");
 
     let flops = 2.0 * (m * n * k) as f64;
@@ -10203,6 +10220,85 @@ grid 1,1
     for (row, column) in (0..M).flat_map(|r| (0..N).map(move |c| (r, c))) {
         assert_eq!(got[row * N + column], K as f32, "({row}, {column})");
     }
+}
+
+/// The block `matmul` body's own seam at the model's production dtype: a 2x4
+/// output block of `Bfp8_b` operands (one k step, `a_k = 4`), 16-bit `Dst`,
+/// exactly the shape `matmul_block_mop` walks. Every page must be the whole
+/// product; a page that stays zero is a column tile the block body never
+/// accumulated.
+#[test]
+fn a_block_matmuls_bf8_two_by_four() {
+    let (obh, obw, kb, sbh, sbw) = (2u32, 4u32, 4u32, 2u32, 4u32);
+    let (m, n) = (32 * obh as usize, 32 * obw as usize);
+    let kt = 2 * kb as usize;
+    let k = 32 * kt;
+
+    // A `Bfp8_b` page: 64 shared-exponent bytes then 1024 mantissa bytes. A
+    // mantissa of 0x40 with exponent 0x84 is 32.0; B is all ones, so each
+    // output element is the whole K sum, `(32/32) * 32.0 * 1.0 * kt = 128`.
+    let page = |exponent: u8| -> Vec<u8> {
+        let mut out = Vec::with_capacity(1088);
+        out.extend(std::iter::repeat_n(exponent, 64));
+        out.extend(std::iter::repeat_n(0x40u8, 1024));
+        out
+    };
+    let a_pages = m * k / 1024;
+    let mut a: Vec<u8> = Vec::with_capacity(a_pages * 1088);
+    for _ in 0..a_pages {
+        a.extend_from_slice(&page(0x84));
+    }
+    let b_pages = n * k / 1024;
+    let mut b: Vec<u8> = Vec::with_capacity(b_pages * 1088);
+    for _ in 0..b_pages {
+        b.extend_from_slice(&page(0x7f));
+    }
+
+    let program = mcast_bmm_tiled(obh, obw, kb, sbh, sbw, 1, 1)
+        .replace("%pa = param bf16 16384", &format!("%pa = param bf8 {}", m * k))
+        .replace("%pw = param bf16 245760", &format!("%pw = param bf8 {}", n * k))
+        .replace("%pc = param bf16 245760", &format!("%pc = param bf8 {}", m * n))
+        .replace("%pa = param bf16", "%pa = param bf8")
+        .replace("%pw = param bf16", "%pw = param bf8")
+        .replace("%pc = param bf16", "%pc = param bf8")
+        .replace("%ba = buffer bf16", "%ba = buffer bf8")
+        .replace("%bb = buffer bf16", "%bb = buffer bf8")
+        .replace("%bc = buffer bf16", "%bc = buffer bf8");
+    let scalars = [1u64, 1u64, kt as u64, (n / 32) as u64];
+    let out_pages = (m / 32) * (n / 32);
+    let (out, _) = run_kernel_launches_warm(
+        &program,
+        &scalars,
+        &[&a, &b],
+        &[0, 0],
+        out_pages * 1088,
+        3,
+        5,
+    );
+
+    // A is 32.0 and B is 1.0, so the K sum is `1024 * kt` = 8192 = 2^13:
+    // shared exponent 0x8c, mantissa 0x40 (1.0).
+    let mut want = Vec::with_capacity(1088);
+    want.extend(std::iter::repeat_n(0x8cu8, 64));
+    want.extend(std::iter::repeat_n(0x40u8, 1024));
+    let mut bad: Vec<String> = Vec::new();
+    for (i, got) in out.chunks_exact(1088).enumerate() {
+        if got != want.as_slice() {
+            bad.push(format!(
+                "page {i} (row {}, col {}): exp {:#04x} mant {:#04x}",
+                (i / (n / 32)) * 32,
+                (i % (n / 32)) * 32,
+                got[0],
+                got[64],
+            ));
+        }
+    }
+    assert!(
+        bad.is_empty(),
+        "{} of {out_pages} page(s) are not 8192:\n{}",
+        bad.len(),
+        bad.join("\n")
+    );
 }
 
 /// The 1x1 blocked program on one tile, the control for

@@ -10371,3 +10371,55 @@ Also unverified: whether the card wants tt-metal's *counter-based* `Dst` walk
 (`ADDR_MOD_0/1/2/4` step `dest += 8`, `MVMUL` rows all 0) instead of this tree's
 baked-row form (`dest` steps 0, `MVMUL` carries `8*i`), since only the baked form
 is emitted here.
+
+### The unpack init is hoisted out of the step loop (card: still the odd column tile)
+
+The third item of the budget list is transcribed: `SETADCZW`, both `SETADCXX`s and
+the unpack format now go out **once at the block head**, not once per (reuse row,
+k step). That is tt-metal's placement — `_llk_unpack_AB_matmul_init_` writes them
+(`llk_unpack_AB_matmul.h:266-294`), `_llk_unpack_AB_matmul_uninit_` is a no-op
+("x-start/x-end is transient and reprogrammed by the next operation's init",
+`llk_unpack_AB_matmul.h:317-322`), and `_llk_unpack_AB_matmul_` itself touches
+neither. `SKAM_IR=1` on the same individual test before/after: 3 config writes per
+step (`setadczw` + 2x `setadcxx`) and 2 `unpack_config` per tile boundary, now 1 +
+1 at the head. Removing them also removes three Triton config writes that used to
+land between a still-streaming unpack `MOP` and the next step's base pair.
+
+Sim: `SKAM_MOP=1`, `cargo test --test e2e`: 142 passed, 0 failed, 49 ignored.
+Card (`a_block_matmuls_bf8_two_by_four`, one run, 1 s): **unchanged** —
+
+```
+4 of 8 page(s) are not 8192:
+page 1 (row 0,  col 32):  exp 0x00 mant 0x00
+page 3 (row 0,  col 96):  exp 0x00 mant 0x00
+page 5 (row 32, col 32):  exp 0x00 mant 0x00
+page 7 (row 32, col 96):  exp 0x00 mant 0x00
+```
+
+So the per-step config writes were overhead, not the seam. Taken with the earlier
+bisect (the per-tile path is card-green with the same per-tile writes), the seam is
+not in the ADC/format state at all.
+
+Tooling datum, because it cost a round trip: `card_run.sh` takes its own
+`flock` on `$DIR/card.lock` with `DIR=/tmp/opencode` (`scripts/card_run.sh:40,51,102`).
+Wrapping the same command in `flock /tmp/opencode/card.lock` deadlocks the run
+against itself — the script's flock waits on the parent's, no `ttInit` happens, and
+the run sits until the inner `flock -w 600` gives up. Never wrap `card_run.sh` in
+that lock; it already holds it. A real run of this test is 1 s.
+
+### The base write is the config-unit WRCFG, not tt-metal's scalar store
+
+`_llk_unpack_configure_addresses_` writes a base with **one scalar store**
+(`cfg[THCON_SEC0_REG3_Base_address_ADDR32] = address;`,
+`llk_unpack_common.h:366-376`) and `_llk_unpack_AB_matmul_` then waits with
+`TTI_STALLWAIT(p_stall::STALL_UNPACK, p_stall::TRISC_CFG)` before the `UNPACR`
+(`llk_unpack_AB_matmul.h:389-427`). `emit_cb_base` (`src/lower.rs:4935`) instead
+stages through a DMA register and writes with `WRCFG`:
+`SETDMAREG lo`, `SETDMAREG hi`, `STALLWAIT(STALL_CFG, THCON)`, `WRCFG`, `NOP`,
+`STALLWAIT(UNPACKER|CONFIG, CONFIG_BUSY)`. The two are not the same mechanism: the
+staged form sends the write through the **Configuration Unit**, which the streamed
+unpack `MOP`'s own replay is also issuing `WRCFG`s into, and the
+`CONFIG_BUSY` wait it ends with is "any thread has anything in the Config unit",
+not tt-metal's "this thread's Config writes have landed". The packer is a third
+form again in tt-metal (`REG2FLOP`, `cpack_common.h:914`), so this is per-unit, not
+one instruction.

@@ -1668,6 +1668,8 @@ pub fn verify(m: &MachineKernel) -> Result<(), ttStatus> {
                     }
                 }
                 MirOp::SemPost { sem }
+                | MirOp::SemPostBare { sem }
+                | MirOp::SemPollBelow { sem, .. }
                 | MirOp::SemWait { sem, .. }
                 | MirOp::SemWaitNoGet { sem, .. }
                 | MirOp::SemGet { sem }
