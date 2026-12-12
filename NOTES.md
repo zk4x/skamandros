@@ -10709,3 +10709,24 @@ next overwrites it. Dropping `MirOp::SetPackOffset` to match the packer also
 breaks compilation (`reg_sync: a pack has no source register`): that op is how
 `reg_sync` learns the pack's source register, even though the encoder turns it
 into a `cfg180` write the compiled packer does not have.
+
+### ttnn-on-ttsim is correct, and that contradicts the pack body as I read it
+
+Checked ttnn's own output on ttsim against torch at the row's config
+(`/tmp/opencode/ttnn_bf8_check.py`): every sampled column matches within bf8
+error (col 0 -29.0 vs -28.69, col 96 58.0 vs 56.04, max |err| 2.36, mean 0.56)
+and tile 0 is not tile 1. So the compiled `bmm_large_block_zm...` kernel really
+does select each output tile.
+
+But that kernel's pack stream never writes `DEST_TARGET_REG_CFG_PACK_SEC0_Offset`
+(cfg180, the only word ttsim's `PACR` adds to `pack_row`,
+`ttsim/src/tensix.cpp:2312`), writes cfg69 (`L1_Dest_addr`) per tile, and has no
+`SETADC` (0x50) to move the packer's W counter; its addr-mod words (0x104, 0x2820,
+0x1120) touch only Y/Z. Under ttsim's model that is eight packs of the same rows
+0..63, yet the output differs per tile and is right.
+
+So there is a tile-selection mechanism in the executed stream that neither the
+shipped sources nor the disassembly name, and ttsim finds it. Reading has failed
+to find it three times; the next step is a measurement, not another reading:
+instrument ttsim's `PACR` to print `pack_row` and the tile index while ttnn's
+kernel runs on it.
