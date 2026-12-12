@@ -3294,13 +3294,23 @@ fn pack_init(out: &mut Stream) -> Result<(), ttStatus> {
         }
         entry.encode().map_err(|_| ttStatus::TT_ERROR_PACK_OP)
     };
-    out.push(slot(&[(t::ADDR_MOD_PACK_SEC0_YsrcIncr, 4)])?);
+    // tt-metal's three words, field for field: slot 0 steps the source *and*
+    // the packer's destination by four (`0x104`), slot 1 clears both Ys and the
+    // source Z (`0x2820`), slot 2 clears the source Y and steps the destination
+    // Y and the source Z (`0x1120`) -- decoded from the compiled packer's
+    // `ttsetc16 37/38/39` words (`/tmp/opencode/gt-row-sim/...trisc2.txt:8198`).
+    out.push(slot(&[
+        (t::ADDR_MOD_PACK_SEC0_YsrcIncr, 4),
+        (t::ADDR_MOD_PACK_SEC0_YdstIncr, 4),
+    ])?);
     out.push(slot(&[
         (t::ADDR_MOD_PACK_SEC1_YsrcClear, 1),
+        (t::ADDR_MOD_PACK_SEC1_YdstClear, 1),
         (t::ADDR_MOD_PACK_SEC1_ZsrcClear, 1),
     ])?);
     out.push(slot(&[
         (t::ADDR_MOD_PACK_SEC2_YsrcClear, 1),
+        (t::ADDR_MOD_PACK_SEC2_YdstIncr, 4),
         (t::ADDR_MOD_PACK_SEC2_ZsrcIncr, 1),
     ])?);
     out.push(
