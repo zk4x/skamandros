@@ -10631,3 +10631,21 @@ figure. The remaining per-call gap to tt-metal's eleven instructions is the base
 address build (22 of our 36 ops per call), which recomputes `LIMIT - SIZE` per
 call because our page index is absolute from the buffer's page 0, while tt-metal
 loads `fifo_rd_ptr` and adds `fifo_page_size * index`.
+
+### The access prologue is tt-metal's except the base load, which cannot be `RD_PTR`
+
+Keeping our absolute page index does not force our old prologue: folded the
+compile-time half of the page offset into one constant (`-1 + units` becomes a
+single `add units-1`, nothing when `units == 1`) so the base write is
+`lw/lw/sub/srl/[add]/[add extra]/li/sw` instead of twelve ops. ttsim **142
+passed**. Card row **0.134 ms, 22.55 TFLOP/s** — still stall-bound; the op count
+was never the limiter.
+
+Tried the last step, `Lw RD_PTR` as the page-zero base (it is `fifo_addr`,
+nothing on Blackhole advances it, `riscv::cb::interface` stages it), which would
+have made the prologue exactly `lw base` + arithmetic + `sw` like tt-metal's
+`lw fifo_rd_ptr`. ttsim refused: `a_constant_loop_runs_on_the_simulator`,
+`noc_cmd_ctrl: write: src_addr=0xffffd000` — the simulator does not carry that
+word through to the reader's source address, so the base has to stay
+`LIMIT - SIZE` (three ops) for the simulator and the card to agree. Reverted to
+that; green.

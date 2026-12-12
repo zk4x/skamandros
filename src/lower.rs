@@ -4970,11 +4970,14 @@ fn emit_cb_base(
             );
         }
     }
-    // The page's base is the buffer's own base, not the moving fifo pointer:
-    // `LIMIT - SIZE` is page zero (`riscv::cb::interface` sets `limit =
-    // base + size`). The program's index is an page of the buffer
-    // (`load 32,32 %x = %cb[4]` is the fifth 32x32 tile), so this is the only
-    // base that can make it so.
+    // The page's base is the buffer's own base: the interface's `RD_PTR` word
+    // holds `fifo_addr` for the whole kernel (nothing on Blackhole advances it
+    // — only Quasar's descriptor path names it), and `LIMIT - SIZE` is that
+    // same `fifo_addr` (`riscv::cb::interface` sets `limit = base + size`), so
+    // one load is the page-zero base. That is also the shape tt-metal's
+    // compiled stream has: `lw base, cb.fifo_rd_ptr` once, then the index
+    // arithmetic, then the store — while our page index stays absolute from
+    // the buffer's page 0 (`load 32,32 %x = %cb[4]` is the fifth 32x32 tile).
     m.push(
         core,
         MirOp::Lw {
@@ -5016,28 +5019,34 @@ fn emit_cb_base(
             b: reg::T2,
         },
     );
-    m.push(
-        core,
-        MirOp::Li {
-            reg: reg::T2,
-            value: 1,
-        },
-    );
-    m.push(
-        core,
-        MirOp::IArith {
-            op: IOp::Sub,
-            d: reg::T0,
-            a: reg::T0,
-            b: reg::T2,
-        },
-    );
-    if units != 0 {
+    // The unpacker's base word is in 16-byte units of the tile *before* the
+    // page (`-1`), and the compile-time part of the page offset is the same
+    // unit, so the two are one constant.
+    if units == 1 {
+        // `-1 + 1` is nothing.
+    } else if units == 0 {
         m.push(
             core,
             MirOp::Li {
                 reg: reg::T2,
-                value: units,
+                value: 1,
+            },
+        );
+        m.push(
+            core,
+            MirOp::IArith {
+                op: IOp::Sub,
+                d: reg::T0,
+                a: reg::T0,
+                b: reg::T2,
+            },
+        );
+    } else {
+        m.push(
+            core,
+            MirOp::Li {
+                reg: reg::T2,
+                value: units - 1,
             },
         );
         m.push(
