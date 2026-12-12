@@ -2802,6 +2802,11 @@ fn encode_pack(
     thread_config(out)?;
     // `a0` = the launch arguments; word 2 is the CB interface table.
     out.rv(rv::lw(reg::A6, reg::A0, crate::mover::ARG_IFACE as i32 * 4));
+    // `_llk_pack_hw_configure_` + `_llk_pack_init_` run once before the compute
+    // kernel's loop: the address mods, the counters and the 4x4 `PACR` MOP
+    // template are programmed at the start, and the per-tile body is then the
+    // four instructions of `_llk_pack_` (`llk_pack.h:470-610`).
+    pack_init(out)?;
     // What the packer's `Config` bank and its `Dst` offset already hold, so a
     // pack that wants the same values again writes nothing. Both caches are
     // dropped at a loop head, where the previous execution is the loop's own
@@ -3089,16 +3094,23 @@ fn pack_config(
     config_set(words, pack0::PCK0_ADDR_CTRL_XY_REG_1_Ystride, 0)?;
     config_set(words, pack0::PCK0_ADDR_CTRL_ZW_REG_1_Zstride, 0)?;
     config_set(words, pack0::PCK0_ADDR_CTRL_XY_REG_0_Xstride, 0)?;
+    // `set_packer_strides` (`cpack_common.h:328-333`): `y_stride` is one face
+    // row (`FACE_C_DIM` datums), `z_stride` one face (`FACE_R_DIM` rows) and
+    // `w_stride` the whole tile. The pack MOP steps Y by four rows per `PACR`
+    // and Z once per face, so the Z stride is what carries the grid from one
+    // face to the next.
+    let y_stride = if narrow {
+        DST_ROW_BYTES / 2
+    } else {
+        DST_ROW_BYTES
+    };
+    config_set(words, pack0::PCK0_ADDR_CTRL_XY_REG_0_Ystride, y_stride)?;
+    config_set(words, pack0::PCK0_ADDR_CTRL_ZW_REG_0_Zstride, 16 * y_stride)?;
     config_set(
         words,
-        pack0::PCK0_ADDR_CTRL_XY_REG_0_Ystride,
-        if narrow {
-            DST_ROW_BYTES / 2
-        } else {
-            DST_ROW_BYTES
-        },
+        pack0::PCK0_ADDR_CTRL_ZW_REG_0_Wstride,
+        4 * 16 * y_stride,
     )?;
-    config_set(words, pack0::PCK0_ADDR_CTRL_ZW_REG_0_Zstride, 0)?;
     config_set(
         words,
         pack0::PCK_DEST_RD_CTRL_Read_32b_data,
@@ -3196,35 +3208,32 @@ fn pack_config(
 /// Pack `rows` rows of `Dst` from the offset [`MirOp::SetPackOffset`] set, to
 /// the page the base write named.
 ///
-/// The address generators' per-program setup (`ADDR_MOD_PACK_*_YsrcIncr`,
-/// `SETADCXX`) is in `encode_pack`'s prologue, like every other invariant
-/// `Config` word; only the Y reset is per pack, because the `PACR`s leave Y at
-/// the end of the run they moved.
+/// The address generators' setup and the MOP template are `pack_init` in
+/// `encode_pack`'s head, like every other invariant `Config` word; the run
+/// itself is tt-metal's `MOP(1, 0, 0)` plus the `PAC` Z reset.
 fn pack_rows(out: &mut Stream, rows: u32, last: bool) -> Result<(), ttStatus> {
-    out.push(thread_entry(thread::ADDR_MOD_PACK_SEC0_YsrcIncr, 0)?);
-    out.push(thread_entry(thread::ADDR_MOD_PACK_SEC1_YsrcIncr, 4)?);
-    out.push(
-        encode::Setadcxx::ZERO
-            .pk(1)
-            .x0_val(0)
-            .x1_val(15)
-            .encode()
-            .map_err(|e| {
-                let _ = e;
-                ttStatus::TT_ERROR_SETADCXX_PACK
-            })?,
-    );
-    out.push(
-        encode::Setadcxy::ZERO
-            .pk(1)
-            .y0(1)
-            .y0_val(0)
-            .encode()
-            .map_err(|e| {
-                let _ = e;
-                ttStatus::TT_ERROR_SETADCXY_PACK
-            })?,
-    );
+    // tt-metal packs a whole tile with one `MOP` run over a 4x4 `PACR` grid:
+    // `_llk_pack_` emits the Dst tile select, the packer destination, the
+    // `MOP(1, 0, 0)` and the PAC z-counter reset, and nothing else
+    // (`llk_pack.h:591-610`). The address mods, the counters and the template
+    // are `pack_init` at the stream's head.
+    if rows == crate::mir::Dst::ROWS {
+        out.push(backend::mop(1, 0, 0).map_err(|_| ttStatus::TT_ERROR_PACK_OP)?);
+        out.push(
+            encode::Setadczw::ZERO
+                .pk(1)
+                .z0(1)
+                .z0_val(0)
+                .z1(1)
+                .z1_val(0)
+                .encode()
+                .map_err(|_| ttStatus::TT_ERROR_SETADCZW)?,
+        );
+        return Ok(());
+    }
+    // A short run walks the same grid for as many four-row groups as it has,
+    // with the template's own terminal address mod (slot 1 clears Y and Z) on
+    // the last group.
     let groups = rows.div_ceil(4);
     for group in 0..groups {
         let remaining = rows - 4 * group;
@@ -3233,19 +3242,110 @@ fn pack_rows(out: &mut Stream, rows: u32, last: bool) -> Result<(), ttStatus> {
         } else {
             (1 << remaining) - 1
         };
-        let is_last = last && group + 1 == groups;
+        let is_last = group + 1 == groups;
         out.push(
             encode::Pacr::ZERO
                 .read_intf_sel(mask)
-                .addr_mod(if is_last { 0 } else { PACK_ADDR_MOD_NEXT_GROUP })
-                .last(u32::from(is_last))
+                .addr_mod(u32::from(is_last))
+                .last(u32::from(last && is_last))
                 .encode()
-                .map_err(|e| {
-                    let _ = e;
-                    ttStatus::TT_ERROR_PACR
-                })?,
+                .map_err(|_| ttStatus::TT_ERROR_PACR)?,
         );
     }
+    Ok(())
+}
+
+/// The packer's `_llk_pack_init_`: address mods 0/1/2, the counters and the
+/// 4x4 `PACR` MOP template.
+///
+/// `_llk_pack_configure_addrmod_`, `PackMode::Default` (`llk_pack.h:56-75`):
+/// slot 0 advances the source Y by four (two Dst rows), slot 1 clears Y and Z
+/// (the outer loop's last `PACR`), slot 2 clears Y and steps Z (each face's
+/// last `PACR`). `_llk_pack_mop_config_` (`llk_pack.h:100-160`) builds the
+/// template from them with `MOP_OUTER_LOOP = num_faces * num_tiles = 4` and
+/// `MOP_INNER_LOOP = face_r_dim >> 2 = 4`; `_llk_pack_init_` closes with the X
+/// counter at one row (`SETADCXX(PAC, FACE_C_DIM - 1, 0)`, `llk_pack.h:410-418`).
+/// The counter reset is `_llk_pack_hw_configure_`'s: the template returns Y and
+/// Z to zero at the tile's end, and the first tile needs them zero to start.
+fn pack_init(out: &mut Stream) -> Result<(), ttStatus> {
+    use tt_isa::cfg::ThreadConfigField;
+    use tt_isa::cfg::blackhole::thread as t;
+    let slot = |fields: &[(ThreadConfigField, u16)]| -> Result<Instruction, ttStatus> {
+        let mut entry = ThreadConfigEntry::zeroed(fields[0].0.addr32());
+        for (field, value) in fields {
+            entry = entry.set(*field, *value).map_err(|_| {
+                crate::status::internal_bug(format_args!(
+                    "encode: pack address mod {field:?} = {value} does not fit"
+                ))
+            })?;
+        }
+        entry.encode().map_err(|_| ttStatus::TT_ERROR_PACK_OP)
+    };
+    out.push(slot(&[(t::ADDR_MOD_PACK_SEC0_YsrcIncr, 4)])?);
+    out.push(slot(&[
+        (t::ADDR_MOD_PACK_SEC1_YsrcClear, 1),
+        (t::ADDR_MOD_PACK_SEC1_ZsrcClear, 1),
+    ])?);
+    out.push(slot(&[
+        (t::ADDR_MOD_PACK_SEC2_YsrcClear, 1),
+        (t::ADDR_MOD_PACK_SEC2_ZsrcIncr, 1),
+    ])?);
+    out.push(
+        encode::Setadcxx::ZERO
+            .pk(1)
+            .x0_val(0)
+            .x1_val(15)
+            .encode()
+            .map_err(|_| ttStatus::TT_ERROR_SETADCXX_PACK)?,
+    );
+    out.push(
+        encode::Setadcxy::ZERO
+            .pk(1)
+            .y0(1)
+            .y0_val(0)
+            .encode()
+            .map_err(|_| ttStatus::TT_ERROR_SETADCXY_PACK)?,
+    );
+    out.push(
+        encode::Setadczw::ZERO
+            .pk(1)
+            .z0(1)
+            .z0_val(0)
+            .z1(1)
+            .z1_val(0)
+            .w0(1)
+            .w0_val(0)
+            .w1(1)
+            .w1_val(0)
+            .encode()
+            .map_err(|_| ttStatus::TT_ERROR_SETADCZW)?,
+    );
+    let pacr = |addr_mod: u32, last: u32| -> Result<u32, ttStatus> {
+        encode::Pacr::ZERO
+            .addr_mod(addr_mod)
+            .last(last)
+            .encode()
+            .map(|i| i.word())
+            .map_err(|_| ttStatus::TT_ERROR_PACR)
+    };
+    let words = [
+        4,
+        4,
+        NOP_WORD,
+        NOP_WORD,
+        NOP_WORD,
+        pacr(0, 0)?,
+        NOP_WORD,
+        pacr(1, 1)?,
+        pacr(2, 0)?,
+    ];
+    encode_mop_sync(out)?;
+    out.li(reg::T4, 0xFFB8_0000);
+    for (i, word) in words.iter().enumerate() {
+        out.li(reg::T5, *word);
+        out.rv(rv::sw(reg::T5, reg::T4, 4 * i as i32));
+    }
+    out.rv(FENCE);
     Ok(())
 }
 
