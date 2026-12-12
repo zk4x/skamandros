@@ -3286,6 +3286,45 @@ fn lower_with(k: &Kernel, data_base: u32, target: Target) -> Result<MachineKerne
                 // finished in the branch has already popped (`lower.rs`, the
                 // one-push-two-pops that left `%v` outside its circular-buffer operation in the
                 // Q4_0 GEMV).
+                // tt-metal's `matmul_block` walks the whole out block per k
+                // step: the unpack loops the reuse rows and the MOP's count
+                // walks the streamed tiles, so the block is one unpack per row
+                // per k step, not one per output tile. The replay's Dst rows
+                // are relative to the tile's base, so the accumulator's tiles
+                // have to be consecutive `Dst` slots (they are, for a block:
+                // the MOP tile body addresses `base + relative row`).
+                let reuse_a = n_tiles >= m_tiles;
+                let contiguous_acc = acc_regs
+                    .windows(2)
+                    .all(|w| w[0].0 + 1 == w[1].0);
+                let block_mop = matmul_mop()
+                    && reuse_a
+                    && !b_transpose
+                    && !stage_a
+                    && !stage_b
+                    && contiguous_acc;
+                if block_mop {
+                    matmul_block_mop(
+                        &mut m,
+                        cb_a,
+                        page_a,
+                        extra_a,
+                        cb_b,
+                        page_b,
+                        extra_b,
+                        &acc_regs,
+                        dt_a,
+                        dt_b,
+                        b_transpose,
+                        m_tiles,
+                        n_tiles,
+                        a_k,
+                        page_bytes_a,
+                        page_bytes_b,
+                    )?;
+                    matmul_finish(&mut m, cb_a, stage_a, cb_b, stage_b);
+                    continue;
+                }
                 let mut finish_after_loops = false;
                 for i in 0..m_tiles {
                     for j in 0..n_tiles {
@@ -4227,7 +4266,16 @@ fn matmul_config(m: &mut MachineKernel, b_transpose: bool, lofi: bool) -> Result
 /// Unpack GPR indices from `p_gpr_unpack` (`ckernel_gpr_map.h:12-45`): the
 /// temporary the replay's base step adds through, and the one-tile address
 /// step the streamed operand is bumped by.
-const UNPACK_GPR_TMP0: u8 = 12;
+///
+/// `p_gpr_unpack::TMP0` is 12, which is `a2`, and the address build beside the
+/// `MOP` steps a page index with `a2` (`div …, 4`): a Tensix GPR *is* the
+/// thread's RISC register on silicon, so a `div` landing between the replay's
+/// `RDCFG` and `ADDDMAREG` feeds the old/new wrong value to the step and
+/// `WRCFG` writes a base that is no page (ttsim keeps its address registers in
+/// a per-pipe array, `tensix.cpp`, and cannot show the collision). `s10` is
+/// named by nothing but the mover's read plan (`RequestPlan`, a different
+/// thread), so the replay's temporary cannot be a compute role's scratch.
+const UNPACK_GPR_TMP0: u8 = crate::riscv::reg::S10;
 const UNPACK_GPR_TILE_SIZE_A: u8 = 36;
 
 /// The unpacker's own MOP, tt-metal's `_llk_unpack_AB_matmul_mop_config_`
@@ -4298,6 +4346,7 @@ fn matmul_configure_unpack_mop(
         Core::Unpack,
         MirOp::SetDmaReg {
             value: reg::T0,
+            target: UNPACK_GPR_TILE_SIZE_A,
             high: false,
         },
     );
@@ -5011,6 +5060,7 @@ fn emit_cb_base(
         core,
         MirOp::SetDmaReg {
             value: reg::T0,
+            target: crate::encode::BASE_GPR as u8,
             high: false,
         },
     );
@@ -5018,6 +5068,7 @@ fn emit_cb_base(
         core,
         MirOp::SetDmaReg {
             value: reg::T0,
+            target: crate::encode::BASE_GPR as u8,
             high: true,
         },
     );
@@ -13859,6 +13910,163 @@ fn matmul_tile_mop(
     Ok(())
 }
 
+
+/// tt-metal's `matmul_block` body for the MOP path: one unpack per reuse row
+/// per k step, the replay's own base step walking the `ct_dim` streamed tiles,
+/// then one math `MOP` per output tile.
+///
+/// `_llk_unpack_AB_matmul_(ct_dim, rt_dim, kt_dim)` loops `t_dim = rt_dim`
+/// times (`reuse_a`), each iteration one `_llk_unpack_configure_addresses_`,
+/// one `TTI_UNPACR` of the reused operand and one
+/// `TT_MOP(0, ct_dim - 1, unp_cfg_context ? 0xff : 0)`
+/// (`llk_unpack_AB_matmul.h:389-453`); the replay's group
+/// (`_llk_unpack_AB_matmul_mop_config_`, `:298-330`) unpacks the streamed
+/// operand and advances its base by one tile, so the MOP's count walks the
+/// column tiles from the single base written here. `_llk_math_matmul_(idst,
+/// ct_dim, rt_dim)` then writes one `MOP` per output tile, `set_dst_write_addr`
+/// first (`llk_math_matmul.h:940-1032`).
+#[allow(clippy::too_many_arguments)]
+fn matmul_block_mop(
+    m: &mut MachineKernel,
+    cb_a: Cb,
+    page_a: u32,
+    extra_a: Option<u8>,
+    cb_b: Cb,
+    page_b: u32,
+    extra_b: Option<u8>,
+    acc_regs: &[Dst],
+    dt_a: DType,
+    dt_b: DType,
+    b_transpose: bool,
+    m_tiles: u32,
+    n_tiles: u32,
+    a_k: u32,
+    page_bytes_a: u32,
+    page_bytes_b: u32,
+) -> Result<(), ttStatus> {
+    let mut cfg_cache: [Option<MirOp>; 2] = [None, None];
+    // The k steps are laid out, not looped: the section's hand-over has to sit
+    // after the last k step (tt-metal acquires the section once per subblock and
+    // commits once, after `in0_block_w` `matmul_block` calls,
+    // `bmm_large_block_zm_fused_bias_activation_metal2.cpp:470-500`), and a
+    // section post inside a RISC loop would post once per trip.
+    for k in 0..a_k {
+        // A fresh base cache per step: the replay advances the streamed
+        // operand's base itself, so a write may never be skipped between
+        // steps even when the literal offsets repeat.
+        let mut base_cache: [Option<(Cb, u32, Option<u8>)>; 2] = [None, None];
+        // `t_dim = rt_dim` (`reuse_a`): the reused operand is unpacked once per
+        // row tile, the streamed one is walked by the MOP. The replay advances
+        // the streamed operand's base by a tile per iteration
+        // (`_llk_unpack_AB_matmul_mop_config_`, `llk_unpack_AB_matmul.h:298-330`),
+        // so both bases are written again at every step, as
+        // `_llk_unpack_configure_addresses_` does per call.
+        for i in 0..m_tiles {
+            let pa = page_a + (i * a_k + k) * page_bytes_a;
+            // The streamed operand's k step is a whole row of `n_tiles`
+            // tiles; the replay walks the tiles within the row.
+            let pb = page_b + k * n_tiles * page_bytes_b;
+            unpack_bases_together(
+                m,
+                &mut base_cache,
+                (cb_a, pa, extra_a),
+                (cb_b, pb, extra_b),
+            )?;
+            m.push(
+                Core::Unpack,
+                MirOp::Setadczw {
+                    u0: true,
+                    u1: true,
+                    z0: Some(0),
+                    z1: Some(0),
+                },
+            );
+            for unit in [0u8, 1u8] {
+                m.push(
+                    Core::Unpack,
+                    MirOp::SetadcxWord {
+                        unit,
+                        first: 0,
+                        count: TILE_ELEMENTS,
+                    },
+                );
+            }
+            for (unit, dtype, haloize) in [(1u8, dt_a, false), (0u8, dt_b, b_transpose)] {
+                unpack_config_cached(
+                    m,
+                    &mut cfg_cache,
+                    MirOp::UnpackConfig {
+                        unit,
+                        to_src: true,
+                        dtype,
+                        haloize,
+                        add_dest_cntr: false,
+                        ch1_z_stride: 0,
+                    },
+                );
+            }
+            m.push(
+                Core::Unpack,
+                MirOp::UnpacrWord {
+                    unit: 1,
+                    flip: true,
+                    addr_mode: 0,
+                },
+            );
+            m.push(
+                Core::Unpack,
+                MirOp::Mop {
+                    template: 0,
+                    count: (n_tiles - 1) as u8,
+                    mask_lo: 0,
+                },
+            );
+            // The row's products. `_llk_math_matmul_` writes one `MOP` per
+            // output tile and hands the reused bank back after the row's last
+            // one (`TTI_SETRWC(p_setrwc::CLR_B, ..., SET_ABD_F)`,
+            // `llk_math_matmul.h:1004-1032`); the hand-back is what frees the
+            // `Src` bank for the next row's unpack.
+            for j in 0..n_tiles {
+                m.push(
+                    Core::Math,
+                    MirOp::SetDstTarget {
+                        reg: acc_regs[usize::from((i * n_tiles + j) as u16)],
+                    },
+                );
+                m.push(
+                    Core::Math,
+                    MirOp::Mop {
+                        template: 1,
+                        count: 0,
+                        mask_lo: 0,
+                    },
+                );
+            }
+            m.push(
+                Core::Math,
+                MirOp::Setrwc {
+                    src_a: 0,
+                    src_b: 0,
+                    dst: 0,
+                    flip_src_a: false,
+                    flip_src_b: true,
+                    dst_cr: false,
+                },
+            );
+        }
+    }
+    // `DEST_TARGET` is section state: the ops whose rows are baked expect the
+    // section start (`set_dest_section_base<DstStart::StartZero>`,
+    // `cmath_common.h:313-323`).
+    m.push(
+        Core::Math,
+        MirOp::ThreadWord {
+            addr: DEST_TARGET_REG_CFG_MATH_OFFSET,
+            value: 0,
+        },
+    );
+    Ok(())
+}
 
 /// One tile of a `matmul`: tt-metal's per-face walk when the MOP is off
 /// (`matmul_tile_faces`, the card-verified sequence) and the recorded

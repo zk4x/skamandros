@@ -1284,80 +1284,88 @@ pub fn unpack_context(m: &mut MachineKernel) {
         thcon::THCON_SEC0_REG3_Base_address.addr32(),
         thcon::THCON_SEC1_REG3_Base_address.addr32(),
     ];
-    // The five ops the lowering emits for one unpack base: the staged value,
-    // its drain, the `WRCFG` and the `Nop` the config bank needs.
-    let base_write_at = |m: &MachineKernel, i: usize| -> Option<(u16, usize)> {
-        let MirOp::SetDmaReg { value, high: false } = m.ops.get(i)?.1 else {
-            return None;
-        };
-        let Some(MirOp::SetDmaReg {
-            value: high_value,
-            high: true,
-        }) = m.ops.get(i + 1).map(|e| e.1)
-        else {
-            return None;
-        };
-        if high_value != value {
-            return None;
-        }
-        let Some(MirOp::Stallwait { block: b, cond: c }) = m.ops.get(i + 2).map(|e| e.1) else {
-            return None;
-        };
-        if b != block::CONFIG || c != cond::SCALAR_OUTSTANDING {
-            return None;
-        }
-        let Some(MirOp::Wrcfg { input, cfg }) = m.ops.get(i + 3).map(|e| e.1) else {
-            return None;
-        };
-        if input != crate::encode::BASE_GPR as u8 || !bases.contains(&cfg) {
-            return None;
-        }
-        if !matches!(m.ops.get(i + 4).map(|e| e.1), Some(MirOp::Nop)) {
-            return None;
-        }
-        Some((cfg, i + 5))
-    };
-    // Rewrite the `WRCFG` of one five-op base write to the selected context.
-    let rewrite =
-        |ops: &[(Core, MirOp)], core: Core, cfg: u16, context: u16| -> Vec<(Core, MirOp)> {
-            ops.iter()
-                .enumerate()
-                .map(|(k, &(_, op))| {
-                    let op = if k == 3 {
-                        MirOp::Wrcfg {
-                            input: crate::encode::BASE_GPR as u8,
-                            cfg: cfg + context,
-                        }
-                    } else {
-                        op
-                    };
-                    (core, op)
-                })
-                .collect()
-        };
-    let mut out: Vec<(Core, MirOp)> = Vec::with_capacity(m.ops.len());
-    let mut i = 0;
-    // The context the unpacker is reading; the prologue selects 0.
-    let mut context = 0u16;
-    // The first tile writes context 0 with no switch, as tt-metal's
-    // `unp_cfg_context` starts there.
-    let mut first_tile = true;
-    while i < m.ops.len() {
-        let Some((cfg, end)) = base_write_at(m, i) else {
-            out.push(m.ops[i]);
-            i += 1;
+    // The ops the lowering emits for one base write (`emit_cb_base`): an
+    // optional copy of a run-time page index into `T1`, the address build,
+    // the staged value, its drain, the `WRCFG`, the `Nop` the config bank
+    // needs, and — for the unpacker — the drain that hands the previous tile's
+    // context back. The packer's write has no such tail. The `WRCFG` is the
+    // write's identity, so it is found there and the region it heads runs from
+    // the previous write's end.
+    let mut writes: Vec<(usize, usize, usize, u16)> = Vec::new();
+    let mut region_start = 0usize;
+    for k in 3..m.ops.len() {
+        let (MirOp::Wrcfg { input, cfg }, true) = (
+            m.ops[k].1,
+            matches!(m.ops.get(k + 1).map(|e| e.1), Some(MirOp::Nop)),
+        ) else {
             continue;
         };
-        let core = m.ops[i].0;
-        // A tile is the pair of base writes the lowering emits together
-        // (`unpack_bases_together`): `SrcB` then `SrcA`.
-        if let Some((other_cfg, end2)) = base_write_at(m, end) {
-            if first_tile {
-                first_tile = false;
-            } else {
-                context ^= 1;
+        if input != crate::encode::BASE_GPR as u8 || !bases.contains(&cfg) {
+            continue;
+        }
+        // The staged-value form: a dma-register pair and its drain.
+        let staged = matches!(
+            m.ops.get(k - 3).map(|e| e.1),
+            Some(MirOp::SetDmaReg { high: false, .. })
+        ) && matches!(
+            m.ops.get(k - 2).map(|e| e.1),
+            Some(MirOp::SetDmaReg { high: true, .. })
+        ) && matches!(
+            m.ops.get(k - 1).map(|e| e.1),
+            Some(MirOp::Stallwait { block: b, cond: c })
+                if b == block::CONFIG && c == cond::SCALAR_OUTSTANDING
+        );
+        if !staged {
+            continue;
+        }
+        let end = match m.ops.get(k + 2).map(|e| e.1) {
+            Some(MirOp::Stallwait { block: b, cond: c })
+                if b == block::UNPACKER | block::CONFIG && c == cond::CONFIG_BUSY =>
+            {
+                k + 3
+            }
+            _ => k + 2,
+        };
+        writes.push((region_start, k, end, cfg));
+        region_start = end;
+    }
+    let Some(&(_, _, _, _)) = writes.first() else {
+        return;
+    };
+    let mut out: Vec<(Core, MirOp)> = Vec::with_capacity(m.ops.len() + writes.len());
+    let mut context = 0u16;
+    let mut cursor = 0usize;
+    // The lowering emits a tile's two bases together (`unpack_bases_together`,
+    // `SrcB` then `SrcA`), so one context holds the pair and the next pair the
+    // other, as `unp_cfg_context` flips once per `_llk_unpack_AB_matmul_` call
+    // (`llk_unpack_common.h:170-182`). The first pair keeps context 0, where
+    // the reset left the unpacker. A lone write (a `copy_tile`'s or the
+    // packer's) neither opens nor closes a pair, and the switch is emitted at
+    // the first op of the write's own address build — after the previous
+    // tile's `MOP`, never between a pair and its `MOP`.
+    let address_op = |op: &MirOp| {
+        matches!(
+            op,
+            MirOp::Lw { .. } | MirOp::Li { .. } | MirOp::IArith { .. }
+        )
+    };
+    let mut previous: Option<(u16, usize)> = None;
+    for &(_, wrcfg, end, cfg) in writes.iter() {
+        let previous_end = previous.map_or(0, |(_, end)| end);
+        let mut build_start = wrcfg - 3;
+        while build_start > previous_end && address_op(&m.ops[build_start - 1].1) {
+            build_start -= 1;
+        }
+        let pair = previous.is_some_and(|(previous_cfg, previous_end)| {
+            build_start == previous_end && previous_cfg == bases[1] && cfg == bases[0]
+        });
+        if !pair && previous.is_some() {
+            context ^= 1;
+        }
+        while cursor < end {
+            if !pair && cursor == build_start {
                 out.push((
-                    core,
+                    m.ops[cursor].0,
                     MirOp::ThreadWord {
                         addr: tt_isa::cfg::blackhole::thread::UNPACK_MISC_CFG_CfgContextOffset_0
                             .addr32(),
@@ -1365,15 +1373,46 @@ pub fn unpack_context(m: &mut MachineKernel) {
                     },
                 ));
             }
-            out.extend(rewrite(&m.ops[i..end], core, cfg, context));
-            out.extend(rewrite(&m.ops[end..end2], m.ops[end].0, other_cfg, context));
-            i = end2;
-            continue;
+            let (core, op) = m.ops[cursor];
+            let op = if cursor == wrcfg {
+                MirOp::Wrcfg {
+                    input: crate::encode::BASE_GPR as u8,
+                    cfg: cfg + context,
+                }
+            } else {
+                op
+            };
+            out.push((core, op));
+            cursor += 1;
         }
-        // A lone base write (the packer's, or a one-operand program) lands in
-        // the selected context as it is.
-        out.extend(rewrite(&m.ops[i..end], core, cfg, context));
-        i = end;
+        previous = Some((cfg, end));
+    }
+    out.extend_from_slice(&m.ops[cursor..]);
+    // The unpack template's two recorded halves write the two contexts' base
+    // words (group 0 -> `Base_address`, group 1 -> `Base_cntx1_address`), and
+    // the `MOP` selects the half whose context the unpacker is reading:
+    // `TT_MOP(0, ct_dim - 1, unp_cfg_context ? 0xff : 0)`
+    // (`llk_unpack_AB_matmul.h:453`) — a zero mask runs `mop_cfg[3]`, `0xff`
+    // runs `mop_cfg[7]`, one replay per column tile
+    // (`mop_expander`, `tensix.cpp:116-140`). The context is the one the tile's
+    // `SrcB` base write selected, read back from the `WRCFG` this pass wrote.
+    let mut writing = 0u16;
+    for (_, op) in out.iter_mut() {
+        match *op {
+            MirOp::Wrcfg { cfg, .. } => {
+                if cfg == bases[0] || cfg == bases[0] + 1 {
+                    writing = cfg - bases[0];
+                }
+            }
+            MirOp::Mop {
+                template: 0,
+                ref mut mask_lo,
+                ..
+            } => {
+                *mask_lo = if writing == 0 { 0 } else { 0xff };
+            }
+            _ => {}
+        }
     }
     m.ops = out;
 }

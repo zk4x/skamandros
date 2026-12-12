@@ -698,7 +698,14 @@ pub enum MirOp {
     /// `NewValue` half-register pair (`ResultHalfReg`), `high` selecting the
     /// upper 16 bits. The instruction word is built from `value` and pushed
     /// through the instruction FIFO, exactly as tt-metal's `TT_SETDMAREG`.
-    SetDmaReg { value: u8, high: bool },
+    SetDmaReg {
+        value: u8,
+        /// The GPR whose half-word the instruction writes (`ResultHalfReg` is
+        /// `target * 2 + high`). The unpacker's replay reads its own GPRs
+        /// (`p_gpr_unpack::TILE_SIZE_A`), not the config staging register.
+        target: u8,
+        high: bool,
+    },
     /// `WRCFG`: write the `Config` word `cfg` from GPR `input`.
     Wrcfg { input: u8, cfg: u16 },
     /// `STALLWAIT`: hold `block` until `cond` clears.
@@ -1573,9 +1580,15 @@ fn write_op(f: &mut dyn fmt::Write, op: &MirOp) -> fmt::Result {
                 None => Ok(()),
             }
         }
-        MirOp::SetDmaReg { value, high } => {
-            write!(f, "setdmareg r{value} {}", if high { "hi" } else { "lo" })
-        }
+        MirOp::SetDmaReg {
+            value,
+            target,
+            high,
+        } => write!(
+            f,
+            "setdmareg r{value} -> r{target} {}",
+            if high { "hi" } else { "lo" }
+        ),
         MirOp::Wrcfg { input, cfg } => write!(f, "wrcfg r{input} cfg{cfg}"),
         MirOp::Stallwait { block, cond } => write!(f, "stallwait {block} {cond}"),
         MirOp::Mop {

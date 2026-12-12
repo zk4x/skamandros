@@ -10322,3 +10322,52 @@ tt-metal's per-k-step body (`bmm_large_block_zm_fused_bias_activation_metal2.cpp
 - Tile counters (`SETADCZW`/`SETADCX`, unpack format) are **init-time** in
   tt-metal (`_llk_unpack_AB_matmul_init_`, `llk_unpack_AB_matmul.h:262-287`),
   re-programmed only after a `copy_init` reload — not per k tile.
+
+## the batched unpack MOP is emitted and sim-green, but the card drops the odd column tile (card)
+
+Transcribing the first of the items above (`matmul_block`'s one unpack per reuse
+row with `MOP(0, ct_dim-1, ...)`) landed `matmul_block_mop`. On ttsim the whole
+suite is green with and without `SKAM_MOP` (141/0/49 both), and the row e2e is
+exact on ttsim. On the card the row is wrong, and the datum is sharp:
+
+At the row's own tiling (640x1536x1536, 12x10, out block 2x4), printing pages
+0..31 with B's page `p` set to `2^(p % 4)` (so a correct page `j` reads
+`5504 * 2^j`), one card run:
+
+```
+page 0  5504    page 1  0        page 2  22016   page 3  0
+page 4  5504    page 5  0        page 6  22016   page 7  0
+page 8  5504    page 9  11008    page 10 22016   page 11 44032   (core 0,2: all four right)
+```
+
+So the *even* column tiles carry their own column's value, and the *odd* column
+tiles are exactly zero — on most cores, all four right on some, i.e. it is a
+timing-dependent loss, not a static mis-addressing. A wrong base would have read
+a different (still nonzero) B page, so the odd tiles' product was never
+accumulated or was computed from a zero `SrcA`.
+
+Ruled out from the emitted stream (`SKAM_IR=1`): the unpack template is
+tt-metal's nine words (`MopCfg[3] = replay_insn(0,6)`, `[7] = replay_insn(6,6)`),
+the replay buffer is the 12 words of `_llk_unpack_AB_matmul_mop_config_` and the
+group order is `UNPACR, RDCFG, ADDDMAREG, STALLWAIT, WRCFG, NOP`, the base
+registers are the six-op form the pass expects, the two contexts alternate per
+base pair with the MOP's mask following the context just written
+(`TT_MOP(0, ct_dim-1, unp_cfg_context ? 0xff : 0)`), and the math stream is
+`SETC16 DEST_TARGET` + `MOP(1,0,0)` per tile with one `SETRWC(CLR_B, SET_ABD_F)`
+per reuse row — instruction for instruction tt-metal's non-row-MOP body
+(`llk_math_matmul.h:940-1032`).
+
+What is still not transcribeable with the current `MirOp` set is the *pacing*
+that sits around that body in tt-metal: `_llk_unpack_AB_matmul_` brackets each
+reuse row with `wait_for_next_context(2)` (a RISC spin on
+`semaphore_read(semaphore::UNPACK_SYNC) >= 2`), a bare `semaphore_post`
+(`TTI_SEMPOST`, not the drained post an existing `MirOp::SemPost` encodes) before
+the `UNPACR`, and `t6_semaphore_get` after the `MOP`
+(`llk_unpack_AB_matmul.h:389-460`, `cunpack_common.h:163-182`). `Semaphore::new(5)`
+is that semaphore; a bare `SEMPOST` and a RISC "wait while value >= 2" have no
+op, and the `MirOp` set is the owner's to change.
+
+Also unverified: whether the card wants tt-metal's *counter-based* `Dst` walk
+(`ADDR_MOD_0/1/2/4` step `dest += 8`, `MVMUL` rows all 0) instead of this tree's
+baked-row form (`dest` steps 0, `MVMUL` carries `8*i`), since only the baked form
+is emitted here.

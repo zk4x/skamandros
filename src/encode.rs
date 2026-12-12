@@ -1137,7 +1137,11 @@ fn encode_unpack(
                 state.cfg[u] = Some(cfg);
                 continue;
             }
-            MirOp::SetDmaReg { value, high } => {
+            MirOp::SetDmaReg {
+                value,
+                target,
+                high,
+            } => {
                 out.asm(|a| {
                     if high {
                         a.word(rv::srli(reg::T1, value, 16));
@@ -1152,7 +1156,7 @@ fn encode_unpack(
                     a.word(rv::ori(
                         reg::T1,
                         reg::T1,
-                        (BASE_GPR * 2) as i32 + i32::from(high as u8),
+                        (u32::from(target) * 2) as i32 + i32::from(high as u8),
                     ));
                     a.li(reg::T2, INSTRN_BUF);
                     a.word(rv::sw(reg::T1, reg::T2, 0));
@@ -2823,7 +2827,11 @@ fn encode_pack(
                     )
                 })?;
             }
-            MirOp::SetDmaReg { value, high } => {
+            MirOp::SetDmaReg {
+                value,
+                target,
+                high,
+            } => {
                 out.asm(|a| {
                     if high {
                         a.word(rv::srli(reg::T1, value, 16));
@@ -2838,7 +2846,7 @@ fn encode_pack(
                     a.word(rv::ori(
                         reg::T1,
                         reg::T1,
-                        (BASE_GPR * 2) as i32 + i32::from(high as u8),
+                        (u32::from(target) * 2) as i32 + i32::from(high as u8),
                     ));
                     a.li(reg::T2, INSTRN_BUF);
                     a.word(rv::sw(reg::T1, reg::T2, 0));
