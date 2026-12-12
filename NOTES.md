@@ -10615,3 +10615,19 @@ stops at `compile_time_args.h:27 "Index out of range"` — the kernel's
 `KERNEL_COMPILE_TIME_ARG_MAP`, which only the host program can write. Getting
 those two streams therefore requires running tt-metal's host, i.e. the card, which
 is off limits.
+
+### Every divide by a power of two is now a shift: tt-metal's stream has none
+
+`optimize::strength_reduce` rewrites `Li C` + `Div`/`Rem`/`Mul` into
+`Li k` + `Srl`/`And`/`Sll` when `C` is a power of two. Two ops in, two out, same
+registers, so allocation and liveness are untouched. The cached `trisc0.elf`
+shows `srl`/`andi` and never a `div`; ours had 224 `div`/`rem` in the row's
+stream before this and none after. ttsim: **142 passed, 0 failed, 49 ignored**.
+
+Card, `the_benchmark_row_runs_at_its_own_tiling`: **0.135 ms, 22.44 TFLOP/s**
+(0.133 ms / 22.67 before). The row is stall-bound, not instruction-bound, so the
+arithmetic change moves nothing — consistent with the ~15,000 cycles/k-step
+figure. The remaining per-call gap to tt-metal's eleven instructions is the base
+address build (22 of our 36 ops per call), which recomputes `LIMIT - SIZE` per
+call because our page index is absolute from the buffer's page 0, while tt-metal
+loads `fifo_rd_ptr` and adds `fifo_page_size * index`.
