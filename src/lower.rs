@@ -3202,12 +3202,6 @@ fn lower_with(k: &Kernel, data_base: u32, target: Target) -> Result<MachineKerne
                     );
                     return Err(ttStatus::TT_TODO_ACCESS_SHAPE);
                 }
-                // The Matrix Unit's address modifiers, fidelity state and
-                // `Dst` counters are one per program, not per tile: tt-metal
-                // writes them in `_llk_math_matmul_init_`
-                // (`llk_math_matmul.h:866`), so the tile body carries only
-                // its unpacks and its products.
-                matmul_config(&mut m, b_transpose, dt_a.is_packed() && dt_b.is_packed())?;
                 let page_bytes_a = cb_page_bytes(&m, cb_a)?;
                 let page_bytes_b = cb_page_bytes(&m, cb_b)?;
                 // A block's pages are its tiles, row-major: `a`'s row is `a_k`
@@ -4060,105 +4054,56 @@ fn lower_with(k: &Kernel, data_base: u32, target: Target) -> Result<MachineKerne
     Ok(m)
 }
 
-/// The `ADDR_MOD` of each of the tile's sixteen `MVMUL`s, in tt-metal's order
-/// (`matmul_configure_mop` for a full 32x32 tile, `llk_math_matmul.h:415-458`).
-const MATMUL_ORDER: [u32; 16] = [0, 1, 0, 2, 0, 1, 0, 4, 0, 1, 0, 2, 0, 1, 0, 5];
+/// `MVMUL`'s `ADDR_MOD` entries, one per column-group boundary: the next
+/// fidelity phase, the end of a first `SrcB` half, the end of a group, and the
+/// end of an `fi`.
+const MATMUL_AM_PHASE: u32 = 1;
+const MATMUL_AM_HALF: u32 = 2;
+const MATMUL_AM_GROUP: u32 = 3;
+const MATMUL_AM_FI: u32 = 4;
 
-/// The Matrix Unit's address modifiers and fidelity state for a matmul tile,
-/// written once per product (`matmul_configure_addrmod`,
-/// `llk_math_matmul.h:52-372`).
-///
-/// `SrcA` holds the operand read across (in1, the page the unpacker
-/// `haloize`s), `SrcB` the one read down (in0). `ADDR_MOD_0..5` walk their
-/// counters by face: `0` steps the reused `SrcA` face and the next eight
-/// destination rows, `1` the second half of `SrcA`'s face, `2` back to
-/// `SrcA`'s face start and on to `SrcB`'s next face, `4` both sources on the
-/// next face pair, `5` both back to their base and the fidelity phase on.
-/// The destination's per-instruction row carries its position here, so the
-/// destination fields are left at zero.
-fn matmul_config(m: &mut MachineKernel, b_transpose: bool, lofi: bool) -> Result<(), ttStatus> {
-    // tt-metal's transposed `SrcA` reads the face pair the other way round.
-    let (am1_srca, am4_srca) = if b_transpose { (32u16, 16u16) } else { (16, 32) };
-    for entry in [
-        vec![(thread::ADDR_MOD_AB_SEC0_SrcBIncr, 8)],
-        vec![
-            (thread::ADDR_MOD_AB_SEC1_SrcAIncr, am1_srca),
-            (thread::ADDR_MOD_AB_SEC1_SrcBCR, 1),
-        ],
-        vec![
-            (thread::ADDR_MOD_AB_SEC2_SrcACR, 1),
-            (thread::ADDR_MOD_AB_SEC2_SrcBIncr, 32),
-            (thread::ADDR_MOD_AB_SEC2_SrcBCR, 1),
-        ],
-        // Mid tile: `SrcA` on its next face pair, `SrcB` back to 16 after the
-        // wrap (`cr=32` before, `+48` is 16), the destination on the tile base.
-        vec![
-            (thread::ADDR_MOD_AB_SEC4_SrcAIncr, am4_srca),
-            (thread::ADDR_MOD_AB_SEC4_SrcACR, 1),
-            (thread::ADDR_MOD_AB_SEC4_SrcBIncr, 48),
-            (thread::ADDR_MOD_AB_SEC4_SrcBCR, 1),
-        ],
-        // End of a tile: both sources reset and the fidelity phase advanced,
-        // one phase per pass of the sequence.
-        vec![
-            (thread::ADDR_MOD_AB_SEC5_SrcAClear, 1),
-            (thread::ADDR_MOD_AB_SEC5_SrcACR, 1),
-            (thread::ADDR_MOD_AB_SEC5_SrcBClear, 1),
-            (thread::ADDR_MOD_AB_SEC5_SrcBCR, 1),
-        ],
-        vec![
-            (thread::ADDR_MOD_DST_SEC5_DestClear, 1),
-            (thread::ADDR_MOD_DST_SEC5_DestCR, 1),
-            (thread::ADDR_MOD_DST_SEC5_FidelityIncr, u16::from(!lofi)),
-        ],
-        vec![(thread::FIDELITY_BASE_Phase, 0)],
-    ] {
-        m.push(Core::Math, thread_word(&entry)?);
+/// One `MVMUL` group into `Dst` rows `base..base + 16`: both `SrcB` halves and
+/// every fidelity phase, all but the group's last multiply, which the caller
+/// issues with its flips.
+fn mvmul_group(role: &mut Vec<MirOp>, reg: Dst, at: u32, b_transpose: bool, lofi: bool) {
+    // A packed operand runs LoFi, as tt-metal's BFLOAT8_B rows do
+    // (`GEMM_FLOPS.md:281`, `MathFidelity.LoFi`): one MVMUL per face product
+    // instead of the `fidelity` phases, which the phase's address-modifier
+    // word replays (`llk_math_matmul.h:482`, `inner_loops = high_fidelity ?
+    // fidelity : 1`). The phases' words only increment the fidelity counter
+    // (they are the same word -- `MVMUL` with `ADDR_MOD_1`), so the product is
+    // their terminal's word alone, which clears the counter again.
+    if lofi {
+        role.push(MirOp::Mvmul {
+            reg,
+            at,
+            addr_mod: MATMUL_AM_HALF,
+            flip_a: false,
+            flip_b: false,
+            b_transpose,
+            src_banks: 3,
+        });
+        return;
     }
-    Ok(())
-}
-
-/// Move one operand's whole 32x32 tile into its `Src` bank with one `UNPACR`:
-/// the address counter starts at face 0 and the `ch0`..`ch1` range covers the
-/// tile (`llk_unpack_AB_matmul.h:389-427`).
-fn unpack_src_tile(
-    m: &mut MachineKernel,
-    unit: u8,
-    dtype: DType,
-    haloize: bool,
-    cfg_cache: &mut [Option<MirOp>; 2],
-) -> Result<(), ttStatus> {
-    m.push(
-        Core::Unpack,
-        MirOp::Setadczw {
-            u0: unit == 0,
-            u1: unit == 1,
-            z0: Some(0),
-            z1: None,
-        },
-    );
-    unpack_config_cached(
-        m,
-        cfg_cache,
-        MirOp::UnpackConfig {
-            unit,
-            to_src: true,
-            dtype,
-            haloize,
-            add_dest_cntr: false,
-            ch1_z_stride: 0,
-        },
-    );
-    m.push(
-        Core::Unpack,
-        MirOp::Unpacr {
-            unit,
-            count: TILE_ELEMENTS,
-            flip: true,
-            addr_mode: 0,
-        },
-    );
-    Ok(())
+    for half in 0..2u32 {
+        let phases = if half == 0 { 4 } else { 3 };
+        for phase in 0..phases {
+            let addr_mod = if half == 0 && phase + 1 == 4 {
+                MATMUL_AM_HALF
+            } else {
+                MATMUL_AM_PHASE
+            };
+            role.push(MirOp::Mvmul {
+                reg,
+                at: at + 8 * half,
+                addr_mod,
+                flip_a: false,
+                flip_b: false,
+                b_transpose,
+                src_banks: 3,
+            });
+        }
+    }
 }
 
 /// tt-metal's `transpose_dest_32b<false>`: transpose `reg`'s four 16x16 faces
@@ -13000,6 +12945,9 @@ fn matmul_tile(
     b_transpose: bool,
     finish: bool,
 ) -> Result<(), ttStatus> {
+    // Scratch for `mvmul_group`, which emits a run of math ops: the
+    // run is appended to the one IR as it is produced.
+    let mut math_scratch: Vec<MirOp> = Vec::new();
     // The page each unpacker is already pointed at (unit 1 = A, unit 0 = B).
     let mut base_cache: [Option<(Cb, u32, Option<u8>)>; 2] = [None, None];
     // The unpack config each unit is already carrying.
@@ -13010,10 +12958,55 @@ fn matmul_tile(
     // single phase would truncate the wider operand's mantissa, so it keeps
     // HiFi4.
     let lofi = dt_a.is_packed() && dt_b.is_packed();
-    // The Matrix Unit's row counters are this thread's RWC state, and the
-    // source counters start a tile at 0 (tt-metal's `reset_counters`,
-    // `llk_math_matmul.h:898`). The destination is carried by each
-    // instruction's row, so the counter stays at 0.
+    // The Matrix Unit writes the accumulator's rows; `reg_sync`
+    // places the wait for a packer that still reads them.
+    // The Matrix Unit's address modifiers, fidelity phase and row
+    // counters are this thread's `ThreadConfig` and RWC state. Every
+    // word goes out as a whole `SETC16`, so an entry carrying several
+    // fields of one word is composed here.
+    for entry in [
+        vec![(thread::ADDR_MOD_AB_SEC0_SrcAIncr, 0u16)],
+        vec![(thread::ADDR_MOD_DST_SEC0_DestIncr, 0)],
+        vec![(thread::ADDR_MOD_AB_SEC1_SrcAIncr, 0)],
+        vec![(thread::ADDR_MOD_DST_SEC1_FidelityIncr, 1)],
+        // End of a group's first `SrcB` half: `SrcB` on eight rows,
+        // phase back to 0.
+        vec![
+            (thread::ADDR_MOD_AB_SEC2_SrcBIncr, 8),
+            (thread::ADDR_MOD_AB_SEC2_SrcBClear, 0),
+        ],
+        vec![
+            (thread::ADDR_MOD_DST_SEC2_DestIncr, 0),
+            (thread::ADDR_MOD_DST_SEC2_DestCR, 0),
+            (thread::ADDR_MOD_DST_SEC2_FidelityClear, 1),
+        ],
+        // End of a group that is not the `fi`'s last: phase and
+        // `SrcB` back to 0.
+        vec![
+            (thread::ADDR_MOD_AB_SEC3_SrcBIncr, 0),
+            (thread::ADDR_MOD_AB_SEC3_SrcBClear, 1),
+        ],
+        vec![
+            (thread::ADDR_MOD_DST_SEC3_DestIncr, 0),
+            (thread::ADDR_MOD_DST_SEC3_DestCR, 0),
+            (thread::ADDR_MOD_DST_SEC3_FidelityClear, 1),
+        ],
+        // End of an `fi`: as 3, and the `Dst` acc_reg on 32 rows for
+        // the next `fi`.
+        vec![
+            (thread::ADDR_MOD_AB_SEC4_SrcBIncr, 0),
+            (thread::ADDR_MOD_AB_SEC4_SrcBClear, 1),
+        ],
+        vec![
+            (thread::ADDR_MOD_DST_SEC4_DestIncr, 32),
+            (thread::ADDR_MOD_DST_SEC4_DestCR, 0),
+            (thread::ADDR_MOD_DST_SEC4_FidelityClear, 1),
+        ],
+        vec![(thread::FIDELITY_BASE_Phase, 0)],
+    ] {
+        m.push(Core::Math, thread_word(&entry)?);
+    }
+    // Src rows and the `Dst` counter start at 0.
     m.push(
         Core::Math,
         MirOp::Setrwc {
@@ -13025,67 +13018,153 @@ fn matmul_tile(
             dst_cr: false,
         },
     );
-    // A staged operand's page is published by the packer (T2) before the
-    // unpacker reads it, and released after the last face.
+    // The accumulator's rows are added to, never cleared: an `acc`
+    // holds whatever the program last put there, and zeroing it is a
+    // `store_to %acc from %zero` the program writes itself.
+    // One `(fi, k)` group: A's face `(fi, k)` into `SrcB`, B's two
+    // faces `(k, 0)` and `(k, 1)` into `SrcA`. The unpacker and the
+    // Matrix Unit alternate through the bank handover, so the two
+    // roles interleave by ownership, not by instruction position.
+    // A staged operand's page is published by the packer (T2) before
+    // the unpacker reads it, and released after the last face.
     for (cb, staged) in [(cb_a, stage_a), (cb_b, stage_b)] {
         if staged {
             m.push(Core::Unpack, MirOp::CbWait { cb, n: 1 });
         }
     }
-    // tt-metal's tile granularity: one `UNPACR` per operand moves the whole
-    // 32x32 tile (its `DataCount` 0 is the whole `ch0`..`ch1` range,
-    // `llk_unpack_AB_matmul.h:389-427`), and the Matrix Unit's `MVMUL`s walk
-    // the faces by their own counters.
-    unpack_bases_together(
-        m,
-        &mut base_cache,
-        (cb_a, page_a, extra_a),
-        (cb_b, page_b, extra_b),
-    )?;
-    unpack_src_tile(m, 1, dt_a, false, &mut cfg_cache)?;
-    unpack_src_tile(m, 0, dt_b, b_transpose, &mut cfg_cache)?;
-    // The tile's products in tt-metal's order (`matmul_configure_mop`,
-    // `llk_math_matmul.h:415-458`): the four destination faces of a `SrcB`
-    // face, accumulated over the two K faces. A packed product replays the
-    // sequence once; HiFi walks one fidelity phase per pass (`inner_loops =
-    // high_fidelity ? fidelity : 1`, `llk_math_matmul.h:482`).
-    let passes = if lofi { 1 } else { 4 };
-    for _ in 0..passes {
-        for (i, addr_mod) in MATMUL_ORDER.iter().enumerate() {
-            // Eight destination rows per instruction, four faces, then the
-            // same tile from the second K face (`ADDR_MOD_4` returns the row
-            // counter to the face pair's base).
-            let last = i + 1 == MATMUL_ORDER.len();
-            let clear = lofi && last;
+    for fi in 0..2u32 {
+        for kk in 0..2u32 {
+            unpack_bases_together(
+                m,
+                &mut base_cache,
+                (cb_a, page_a, extra_a),
+                (cb_b, page_b, extra_b),
+            )?;
+            m.push(
+                Core::Unpack,
+                MirOp::Setadczw {
+                    u0: false,
+                    u1: true,
+                    z0: Some(2 * fi + kk),
+                    z1: None,
+                },
+            );
+            unpack_config_cached(
+                m,
+                &mut cfg_cache,
+                MirOp::UnpackConfig {
+                    unit: 1,
+                    to_src: true,
+                    dtype: dt_a,
+                    haloize: false,
+                    add_dest_cntr: false,
+                    ch1_z_stride: 0,
+                },
+            );
+            m.push(
+                Core::Unpack,
+                MirOp::Unpacr {
+                    unit: 1,
+                    count: FACE_ELEMENTS,
+                    flip: true,
+                    addr_mode: 0,
+                },
+            );
+            // B's first column face (`nf = 0`): with `b_transpose` the
+            // operand is read transposed, so the face at (K-face `kk`,
+            // N-face `nf`) is the untransposed page's face at (N-face
+            // `nf`, K-face `kk`) -- tt-metal's "faces 1&2 need to be
+            // swapped during read" (`llk_math_matmul.h:381-385`). The
+            // within-face half of the transpose is the unpacker's
+            // `haloize` (`_llk_unpack_AB_matmul_init_` sets
+            // `THCON_SEC0_REG2_Haloize_mode`, `llk_unpack_AB_matmul.h:261`).
+            m.push(
+                Core::Unpack,
+                MirOp::Setadczw {
+                    u0: true,
+                    u1: false,
+                    z0: Some(if b_transpose { kk } else { 2 * kk }),
+                    z1: None,
+                },
+            );
+            unpack_config_cached(
+                m,
+                &mut cfg_cache,
+                MirOp::UnpackConfig {
+                    unit: 0,
+                    to_src: true,
+                    dtype: dt_b,
+                    haloize: b_transpose,
+                    add_dest_cntr: false,
+                    ch1_z_stride: 0,
+                },
+            );
+            m.push(
+                Core::Unpack,
+                MirOp::Unpacr {
+                    unit: 0,
+                    count: FACE_ELEMENTS,
+                    flip: true,
+                    addr_mode: 0,
+                },
+            );
+            mvmul_group(&mut math_scratch, acc_reg, 0, b_transpose, lofi);
+            for op in math_scratch.drain(..) {
+                m.push(Core::Math, op);
+            }
             m.push(
                 Core::Math,
                 MirOp::Mvmul {
                     reg: acc_reg,
-                    at: 8 * (i as u32 & 7),
-                    addr_mod: *addr_mod,
-                    flip_a: clear,
-                    flip_b: clear,
+                    at: 8,
+                    addr_mod: MATMUL_AM_GROUP,
+                    flip_a: true,
+                    flip_b: false,
+                    b_transpose,
+                    src_banks: 3,
+                },
+            );
+            m.push(
+                Core::Unpack,
+                MirOp::Setadczw {
+                    u0: true,
+                    u1: false,
+                    // B's second column face (`nf = 1`).
+                    z0: Some(if b_transpose { 2 + kk } else { 2 * kk + 1 }),
+                    z1: None,
+                },
+            );
+            m.push(
+                Core::Unpack,
+                MirOp::Unpacr {
+                    unit: 0,
+                    count: FACE_ELEMENTS,
+                    flip: true,
+                    addr_mode: 0,
+                },
+            );
+            mvmul_group(&mut math_scratch, acc_reg, 16, b_transpose, lofi);
+            for op in math_scratch.drain(..) {
+                m.push(Core::Math, op);
+            }
+            let end = if kk == 0 {
+                MATMUL_AM_GROUP
+            } else {
+                MATMUL_AM_FI
+            };
+            m.push(
+                Core::Math,
+                MirOp::Mvmul {
+                    reg: acc_reg,
+                    at: 24,
+                    addr_mod: end,
+                    flip_a: true,
+                    flip_b: true,
                     b_transpose,
                     src_banks: 3,
                 },
             );
         }
-    }
-    if !lofi {
-        // The last word of a fidelity pass only advances the phase; the
-        // sources hand back after the final pass (`SETRWC(CLR_AB, SET_ABD_F)`,
-        // `llk_math_matmul.h:504-527`).
-        m.push(
-            Core::Math,
-            MirOp::Setrwc {
-                src_a: 0,
-                src_b: 0,
-                dst: 0,
-                flip_src_a: true,
-                flip_src_b: true,
-                dst_cr: false,
-            },
-        );
     }
     if finish {
         matmul_finish(m, cb_a, stage_a, cb_b, stage_b);

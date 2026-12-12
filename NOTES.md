@@ -9488,3 +9488,52 @@ visible to `ttsim`.
 Next unit is to find the instruction whose silicon meaning differs from
 ttsim's for that form before another card run; the per-face unpack stays the
 card-green baseline until then.
+
+### The unrequested CI workflow is removed: it could not be green
+
+`.github/workflows/ci.yml` (added without being asked) failed on `main` at its
+first step. Both of its library gates are unsatisfiable in that environment:
+
+- `cargo build --release --lib` needs `tt-isa`, which `Cargo.toml:36` names as
+  `path = "../tt-isa"`; a GitHub checkout has no sibling repository.
+- `cargo fmt --check` fails on the whole tree (19 files, e.g. `src/abi.rs`,
+  `src/kmd.rs`, `src/runtime.rs`), not only on the files a change touches, so
+  it is a repo-wide reformat wearing a check's clothes.
+
+The owner's gates are the local ones (a targeted test, then `cargo test
+--tests` on the card, then `./run_ci.sh`); the workflow is deleted and nothing
+replaces it.
+
+### The unpack's publication and the math's consumption are one contract: mixing
+### the whole-tile unpack with the face-granular math wedges the card
+
+The whole-tile `UNPACR` (`count` 1024, one `Set Dvalid`) was put under the
+card-green face-granular math (`77aa10d46`) to isolate the unpack. It does not
+produce a wrong value, it never finishes:
+
+```
+libskamandros: TT_ERROR_FIRMWARE_TIMEOUT: ttLaunch: launching a module with 3 parameters
+libskamandros: the wedge is recorded at /tmp/opencode/card.wedged
+```
+
+(then every later access is refused: `TT_ERROR_DEVICE_WEDGED`). The host-side
+streams differ in exactly one place, and it is the whole story:
+
+```
+green (77aa10d46): unpack: unpacr u1 256 flip   (sixteen of them per tile,
+                                               one per face, one per group)
+wedge:             unpack: unpacr u1 1024 flip  (one per tile)
+```
+
+`flip` is `Set Dvalid`: the unpacker publishes the bank when it is set, and the
+face-granular math waits for one publication per face (`reg_sync`). One
+publication for four faces leaves three waits that never complete, so the
+kernel never signals and the firmware times out. The simulator does not model
+that wait: the same tree fails there with wrong values instead, so the sim is
+not a gate for this contract.
+
+The rule, which `77aa10d46` already stated and this is the wedge that proves:
+the unpack's publication granularity and the math's consumption granularity
+move together. A whole-tile unpack is only valid under tt-metal's tile-granular
+MOP (`matmul_configure_mop`), and that is the unit that has to be made correct;
+the face-granular math stays the card-green baseline until it is.
