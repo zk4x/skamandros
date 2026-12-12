@@ -10576,3 +10576,42 @@ seam is not the whole of it.
 Also found: a shipped nn kernel cannot be rebuilt here — the current tree's
 `ckernel_ops.h` needs `__builtin_rvtt_ttinsn`, which neither installed sfpi
 (7.52.0, 7.83.0) provides, so the cache is the only source.
+
+### The remaining roles, decoded: math and pack match; the movers have no binary to diff
+
+`/tmp/opencode/GT_trisc{0,1,2}.txt` hold tt-metal's compiled `trisc0/1/2` streams
+in order (from the same JIT-cache kernel as the unpack entry above; 299 / 285 /
+299 instructions). What they are:
+
+**Math (`trisc1`), init.** `SETC16 13,0 / 29,0 / 48,0`; `ZEROACC`; `SEMINIT`;
+four `sw` words into `instrn_buffer` (`0xb30800dc`, then `0xb6800001`,
+`0xb6200001`, `0xb6400001` after `STALLWAIT(CFG, MATH)`); `SEMWAIT`; then the
+sixteen `SETC16` word pairs of `matmul_configure_addrmod` (`12,2048 28,8 47,0
+17,49344 33,11264 52,0 13,16400 ...`); `REPLAY 16,16 load` and sixteen `MVMUL`.
+The MOP template (`0xFFB80000`) is `[1, inner, NOP, end0, NOP, loop, NOP, last,
+last]`. The cached kernel is **HiFi4** (`m_inner_loop_len = 4`, `end0 =
+SETRWC(13,0,0,0,0,0xf)`), so it is not our shape; for bf8 **LoFi**
+`inner_loops = 1` and `set_end_op` is not called (`llk_math_matmul.h:495,517-528`),
+which is exactly the `[1, 1, NOP, NOP, ...]` we emit. The per-tile body is
+`SETC16 DEST_TARGET` + `MOP(1,0,0)`, with one `SETRWC(CLR_B|SET_ABD_F)` closing
+each reuse row — ours, word for word.
+
+**Pack (`trisc2`).** The tile is a MOP, not per-row instructions:
+`mop_cfg = [4, 4, NOP, NOP, NOP, PACR, NOP, PACR|last0, PACR|last1]` at
+`0xFFB80000`, where opcode `0x41` is `PACR` (one row). `MOP(1,0,0)` therefore
+expands a 4x4 grid of `PACR`s per group. Ours (`encode::pack_rows`) emits that
+same 4x4 `PACR` grid *unrolled* plus the `SETC16 ADDR_MOD_PACK_*_YsrcIncr`,
+`SETADCXX` and `SETADCXY` words — the same executed instruction stream, different
+encoding. A skip-`MOP` rewrite of `pack_rows` would make the binary identical but
+changes no Tensix operation.
+
+**Reader / writer.** No tt-metal bmm dataflow binary exists on this machine: every
+cached `brisc/`/`ncrisc/` kernel is a zyx or a unit-test kernel (their
+`kernel_includes.hpp` includes `/home/x/Dev/rust/zyx/...` or `/tmp/zyx-tt-test/...`),
+and the ttnn cache has no `reader_bmm_*` source at all. Compiling
+`reader_bmm_tile_layout_in0_sender_padding.cpp` with the installed dataflow
+toolchain (`-mcpu=tt-bh`, no Tensix builtin needed) gets through the headers but
+stops at `compile_time_args.h:27 "Index out of range"` — the kernel's
+`KERNEL_COMPILE_TIME_ARG_MAP`, which only the host program can write. Getting
+those two streams therefore requires running tt-metal's host, i.e. the card, which
+is off limits.
