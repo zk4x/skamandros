@@ -982,10 +982,24 @@ fn encode_unpack(
             .encode()
             .map_err(|_| ttStatus::TT_ERROR_STALLWAIT)?,
     );
-    // The `ThreadConfig` entries come next, as at the start of every tt-metal
-    // kernel: `CFG_STATE_ID` decides which `Config` bank later writes land in, so
-    // no config store may race with them.
-    thread_config(out)?;
+    // tt-metal's unpacker startup, word for word from the decoded `trisc0`
+    // (`/tmp/opencode/gt-row-sim/...trisc0.txt`, words 1..=6): both unpackers'
+    // `XY` and `ZW` walkers, the ADC mutex pair, and cfg5/cfg41. The words are
+    // shape-independent constants of `_llk_unpack_hw_configure_`, so they are
+    // emitted as the reference encodes them.
+    for (word, def) in [
+        (0x4580_002du32, &tt_isa::isa::blackhole::defs::SETADCXY),
+        (0x5180_003d, &tt_isa::isa::blackhole::defs::SETADCZW),
+        (0x8000_0002, &tt_isa::isa::blackhole::defs::ATGETM),
+        (0x8400_0002, &tt_isa::isa::blackhole::defs::ATRELM),
+        (0xc814_0012, &tt_isa::isa::blackhole::defs::SETC16),
+        (0xc8a4_0002, &tt_isa::isa::blackhole::defs::SETC16),
+        (0x5180_003du32, &tt_isa::isa::blackhole::defs::SETADCZW),
+    ] {
+        out.push(tt_isa::isa::Instruction::new(word.rotate_right(2), def));
+    }
+    // No `ThreadConfig` entry: the reference writes none here (`cfg5 = 4` above
+    // is its unpack-misc word), and the reset state is already what they hold.
     alu_acc_ctrl(out, dst_is_16_bit)?;
     // Every role is called with `a0` = the launch arguments; word 2 is the CB
     // interface table (`tt-metal`'s `ARG_IFACE`).
