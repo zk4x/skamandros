@@ -168,26 +168,150 @@ fn count_writes(nodes: &[Node], counts: &mut HashMap<State, usize>) {
     }
 }
 
-/// Take the leading run of invariant config writes out of a loop body.
+/// Take the invariant configuration writes out of a loop body.
+///
+/// The writes need not be the body's leading run: an address computed in
+/// per-iteration registers (`Li`/`Lw`/`IArith`) and a dataflow wait do not
+/// read the unpacker's or the packer's configuration, so a write to that
+/// configuration may move above them. A write is taken only when the body
+/// writes its state exactly once and every op between the body head and it is
+/// in [`transparent`]. The configuration fields are immediates (the two ops
+/// that carry a `Dst` carry the tile index, not a CPU register), so there is
+/// no operand to check -- the invariance test zyx's
+/// `loop_invariant_code_motion` makes over an op's operands
+/// (`zyx/src/kernel/licm.rs`) holds by construction here. Anything else stops
+/// the scan, because a missed hoist is free and a wrong one is a wrong
+/// program.
 fn take_prefix(body: &mut Vec<Node>) -> Vec<Item> {
     let mut counts = HashMap::new();
     count_writes(body, &mut counts);
-    let mut out = Vec::new();
-    loop {
-        let Some(Node::Op(item)) = body.first() else {
-            break;
-        };
-        let item = *item;
-        let Some(state) = write_state(&item.op) else {
-            break;
-        };
-        if counts.get(&state).copied().unwrap_or(0) != 1 {
-            break;
+    let mut hoist: Vec<usize> = Vec::new();
+    // The states a read before the current position consumes. A write may pass
+    // only ops that do not read the state it writes. A `ThreadCfg` entry has no
+    // dedicated reader modelled here, so it is conservative: any preceding
+    // Tensix op that is not itself a configuration write may read it.
+    let mut read_before: HashSet<State> = HashSet::new();
+    let mut tt_before = 0usize;
+    for (at, node) in body.iter().enumerate() {
+        if let Node::Op(item) = node {
+            if let Some(state) = write_state(&item.op) {
+                let passable = !matches!(state, State::ThreadCfg(_)) || tt_before == 0;
+                if counts.get(&state).copied().unwrap_or(0) == 1
+                    && !read_before.contains(&state)
+                    && passable
+                {
+                    hoist.push(at);
+                }
+            }
         }
-        body.remove(0);
-        out.push(item);
+        scan_reads(node, &mut read_before, &mut tt_before);
     }
+    let mut out = Vec::with_capacity(hoist.len());
+    for at in hoist.into_iter().rev() {
+        if let Node::Op(item) = body.remove(at) {
+            out.push(item);
+        }
+    }
+    out.reverse();
     out
+}
+
+/// Collect every configuration state a node (and its nested blocks) may read,
+/// and count the Tensix ops that are neither configuration writes nor
+/// transparent to configuration.
+fn scan_reads(node: &Node, states: &mut HashSet<State>, tt: &mut usize) {
+    match node {
+        Node::Op(item) => {
+            if write_state(&item.op).is_none() && !transparent(&item.op) {
+                *tt += 1;
+            }
+            for state in [
+                State::Adczw,
+                State::UnpackDst,
+                State::PackCfg,
+                State::PackOffset,
+                State::AluAccCtrl,
+                State::SrcAFormat,
+            ] {
+                if reads_state(&item.op, state) {
+                    states.insert(state);
+                }
+            }
+            for unit in 0..2u8 {
+                for state in [State::Adcx(unit), State::UnpackCfg(unit)] {
+                    if reads_state(&item.op, state) {
+                        states.insert(state);
+                    }
+                }
+            }
+        }
+        Node::Loop { body, .. } | Node::If { body, .. } | Node::Repeat { body, .. } => {
+            for node in body {
+                scan_reads(node, states, tt);
+            }
+        }
+    }
+}
+
+/// Does this op read the configuration state? A write replaces the state and
+/// reads nothing; a Tensix op that is not one of the known readers is assumed
+/// to read everything, so it stops a hoist.
+fn reads_state(op: &MirOp, state: State) -> bool {
+    match *op {
+        // `_llk_unpack_configure_addresses_`/`UNPACR`: the walker's offsets,
+        // the unit's format and this unit's destination select.
+        MirOp::Unpacr { unit, .. } => {
+            matches!(state, State::Adczw | State::UnpackDst)
+                || state == State::Adcx(unit)
+                || state == State::UnpackCfg(unit)
+        }
+        // The packer reads its own format, its tile select and the address
+        // modifiers.
+        MirOp::PackRows { .. } => {
+            matches!(state, State::Adczw | State::PackCfg | State::PackOffset)
+        }
+        // An FPU product walks the `Dst` with the address modifier.
+        MirOp::Mvmul { .. } | MirOp::Mop { .. } => state == State::Adczw,
+        op if write_state(&op).is_some() => false,
+        op if transparent(&op) => false,
+        _ => true,
+    }
+}
+
+/// Does this op touch only RISC-V state -- integer/decimal arithmetic, memory,
+/// the counter, a wait or a poll -- so that a configuration write may move
+/// above it?
+///
+/// The list is deliberately narrow: every Tensix op that could read a
+/// configuration bank is absent, as is every staging write to the
+/// configuration bus (`Rdcfg`, `Wrcfg`, `Setdmareg`), and every branch or
+/// nested block (`take_prefix` stops at those by construction).
+fn transparent(op: &MirOp) -> bool {
+    matches!(
+        op,
+        MirOp::Li { .. }
+            | MirOp::LoadArg { .. }
+            | MirOp::LoadCoord { .. }
+            | MirOp::Lw { .. }
+            | MirOp::Sw { .. }
+            | MirOp::IArith { .. }
+            | MirOp::Bne { .. }
+            | MirOp::Increment { .. }
+            | MirOp::Semset { .. }
+            | MirOp::SemPost { .. }
+            | MirOp::SemPostBare { .. }
+            | MirOp::SemPollBelow { .. }
+            | MirOp::SemWait { .. }
+            | MirOp::SemWaitNoGet { .. }
+            | MirOp::SemWaitFree { .. }
+            | MirOp::SemGet { .. }
+            | MirOp::CbWait { .. }
+            | MirOp::CbPop { .. }
+            | MirOp::CbReserve { .. }
+            | MirOp::CbPush { .. }
+            | MirOp::L1PollNonZero { .. }
+            | MirOp::L1PollBelow { .. }
+    )
 }
 
 /// Rewrite every block bottom-up: an inner loop's hoists land at its parent's

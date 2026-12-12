@@ -9796,7 +9796,22 @@ fn the_benchmark_row_runs_at_its_own_tiling() {
     let (obh, obw, kb, sbh, sbw) = (2u32, 4u32, 4u32, 2u32, 4u32);
     let nobh = 1usize;
     let nobw = 1usize;
-    let kblocks = 12u32; // 1664 / 32 / 4 rounds to 12 at 12 columns
+    // 1664 / 32 / 4 rounds to 12 at 12 columns; `SKAM_KT` (K tiles) shrinks it
+    // to a smaller number of whole k blocks, so the slope of the time over the
+    // block count separates the kernel's per-block cost from the fixed launch.
+    let kblocks = match std::env::var("SKAM_KT")
+        .ok()
+        .and_then(|v| v.parse::<u32>().ok())
+    {
+        Some(ktiles) => {
+            assert!(
+                ktiles / kb >= 2,
+                "the peeled first/last blocks need at least two whole k blocks (SKAM_KT={ktiles})"
+            );
+            ktiles / kb
+        }
+        None => 12u32,
+    };
     let (m, n) = (
         32 * obh as usize * nobh * NY as usize,
         32 * obw as usize * nobw * NX as usize,

@@ -2027,6 +2027,9 @@ fn lower_with(k: &Kernel, data_base: u32, target: Target) -> Result<MachineKerne
                 // one for a tile or a narrow unit.
                 let regs = dst_regs(alloc, owner(k, src))?;
                 let (_, _, page_bytes) = unit_of(page, dtype)?;
+                if page_bytes % 16 != 0 {
+                    return Err(ttStatus::TT_ERROR_BUFFER_OFFSET_OVERFLOW);
+                }
                 for t in 0..bm * bn {
                     let (po, pe) = tile_page(page_offset, page_extra, t, page_bytes);
                     m.push(
@@ -2036,7 +2039,33 @@ fn lower_with(k: &Kernel, data_base: u32, target: Target) -> Result<MachineKerne
                             at: 0,
                         },
                     );
-                    push_pack_base(&mut m, cb, po, pe)?;
+                    if t == 0 {
+                        push_pack_base(&mut m, cb, po, pe)?;
+                        if bm * bn > 1 {
+                            // The next tile's page is one page past this one:
+                            // the staged destination (`BASE_GPR`) advances in
+                            // the Tensix GPR file instead of the address being
+                            // rebuilt (tt-metal's `ADDDMAREG` walk). The stride
+                            // lives in its own GPR, one page in 16-byte units.
+                            m.push(
+                                Core::Pack,
+                                MirOp::Li {
+                                    reg: reg::T2,
+                                    value: page_bytes / 16,
+                                },
+                            );
+                            m.push(
+                                Core::Pack,
+                                MirOp::SetDmaReg {
+                                    value: reg::T2,
+                                    target: PACK_STRIDE_GPR,
+                                    high: false,
+                                },
+                            );
+                        }
+                    } else {
+                        push_pack_base_next(&mut m)?;
+                    }
                     m.push(Core::Pack, MirOp::PackRows { rows, last: true });
                 }
             }
@@ -5307,6 +5336,50 @@ pub(crate) fn push_pack_base(
         None,
         true,
     )
+}
+
+/// The Tensix GPR the packer's per-tile page stride is staged in (one page in
+/// 16-byte units). GPR *n* is halves `2n`/`2n + 1`; 24 is the base's, so 25 is
+/// free.
+const PACK_STRIDE_GPR: u8 = 25;
+
+/// Advance the packer's base one page (`T0`, 16-byte units, already staged by
+/// the previous [`push_pack_base`]) and rewrite the L1 destination.
+///
+/// `set_dst_write_addr`/`set_packer_strides` leave the destination in the DMA
+/// register between tiles, and tt-metal's compiled pack stream walks it per
+/// tile with `TTI_ADDDMAREG` instead of rebuilding the base
+/// (`cpack_common.h`'s staged form). The packer must be idle before its
+/// destination register is rewritten: `WaitPacker` is the same stall the
+/// staged write takes.
+fn push_pack_base_next(m: &mut MachineKernel) -> Result<(), ttStatus> {
+    use tt_isa::arch::blackhole::backend::{block, cond};
+    use tt_isa::cfg::blackhole::thcon;
+    m.push(Core::Pack, MirOp::WaitPacker);
+    m.push(
+        Core::Pack,
+        MirOp::AddDmaReg {
+            d: crate::encode::BASE_GPR as u8,
+            a: crate::encode::BASE_GPR as u8,
+            b: PACK_STRIDE_GPR,
+        },
+    );
+    m.push(
+        Core::Pack,
+        MirOp::Stallwait {
+            block: block::CONFIG,
+            cond: cond::SCALAR_OUTSTANDING,
+        },
+    );
+    m.push(
+        Core::Pack,
+        MirOp::Wrcfg {
+            input: crate::encode::BASE_GPR as u8,
+            cfg: thcon::THCON_SEC0_REG1_L1_Dest_addr.addr32(),
+        },
+    );
+    m.push(Core::Pack, MirOp::Nop);
+    Ok(())
 }
 
 fn page_offset(
