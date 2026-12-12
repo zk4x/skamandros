@@ -746,6 +746,12 @@ pub enum MirOp {
     /// engine any other way: `STALLWAIT` holds back later Tensix instructions,
     /// not a RISC store (`cpack_common.h:615-618`).
     TensixSync,
+    /// `MOPExpanderDoneCheck`: `store_blocking(&pc_buf_base[2], 0)`, the RISC
+    /// store that blocks until this thread's MOP expander is idle. tt-metal's
+    /// `ckernel_template::program` opens with it, so a template may be
+    /// reprogrammed while an earlier `MOP` is still expanding
+    /// (`ckernel_template.h:393`; `ckernel.h:238-241`).
+    MopSync,
     /// The producer's post on an L1-semaphore edge: store 1 to the word at
     /// `at`. It follows a [`MirOp::TensixSync`], so the data it announces has
     /// finished in the engine.
@@ -1578,6 +1584,7 @@ fn write_op(f: &mut dyn fmt::Write, op: &MirOp) -> fmt::Result {
         MirOp::SemGet { sem } => write!(f, "semget {sem}"),
         MirOp::SemWaitFree { sem } => write!(f, "semwaitfree {sem}"),
         MirOp::TensixSync => write!(f, "tensixsync"),
+        MirOp::MopSync => write!(f, "mop_sync"),
         MirOp::Fence => write!(f, "fence"),
         MirOp::RdCfg { gpr, cfg } => write!(f, "rdcfg g{gpr}, {cfg}"),
         MirOp::AddDmaReg { d, a, b } => write!(f, "adddmareg g{d}, g{a}, g{b}"),

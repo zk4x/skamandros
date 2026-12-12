@@ -1631,6 +1631,7 @@ pub fn verify(m: &MachineKernel) -> Result<(), ttStatus> {
                     }
                 }
                 MirOp::TensixSync => {}
+                MirOp::MopSync => {}
                 MirOp::Repeat { len, count } => {
                     if len == 0 || count == 0 {
                         eprintln!("libskamandros: {name} {at}: repeat len {len}, count {count}");

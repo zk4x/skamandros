@@ -9925,3 +9925,63 @@ paced by `UNPACK_SYNC` (`wait_for_next_context(2)` / `semaphore_post` /
 `t6_semaphore_get`, `llk_unpack_AB_matmul.h:389-460`). This program has neither
 that per-k-step MOP shape nor the semaphore; the next unit is that block
 structure, proven by the k-accumulation test above before the row is run again.
+
+### The templates must be programmed once, at the program's head: that is the
+### k-loop defect; the row now runs under the MOP and its block value is still
+### wrong
+
+Two card/sim datums pinned this. First, the k-loop defect is real on the card,
+not a ttsim artifact:
+
+```
+SKAM_MOP=1 TT_HARDWARE=1 ... cargo test --test e2e a_matmul_accumulates_over_a_k_loop
+  k loop, element 0: left 5.0, right 19.0   (identical to ttsim)
+```
+
+so ttsim is a faithful oracle for it. Second, the cause: `MopCfg` is *write-only,
+per-thread state that the expander samples during an expansion*
+(`MOPExpander.md`, "Configuration": "software should not change `MopCfg` while an
+expansion is in progress"), and our lowering emitted `matmul_config` and
+`matmul_configure_unpack_mop` *inside* the out-block and k loops, once per
+matmul statement. Reprogramming the expander there loses the second tile
+(and a lone `TensixSync`-style wait around it is not enough — measured).
+
+The fix, and it is tt-metal's own structure (init per block, before the k loop,
+`llk_unpack_AB_matmul.h:285`, `llk_math_matmul.h:866`): both templates are
+programmed **once, at the head of the program** (`m.ops.splice(0..0, cfg)` from
+the first matmul statement), with `MirOp::MopSync` — a new op, the transcription
+of `ckernel_template::program`'s opening `mop_sync()` (`ckernel.h:238-241`,
+`store_blocking(&pc_buf_base[2], 0)`: `sw zero` to `MOP_EXPANDER_DONE_CHECK`,
+reload, consuming `andi`) — before the nine stores. Per tile only the ADC
+counters, the `Src` override, the base addresses, the bare `UNPACR` and
+`MOP(0, 0, 0)` remain.
+
+Measured in ttsim with that in place:
+
+```
+a_matmul_accumulates_over_a_k_loop (SKAM_MOP=1)   → ok   (was 5.0 vs 19.0)
+matmul_runs_on_the_simulator, bf16_matmul_runs_on_the_simulator, matmul_accumulates_into_one_dst,
+a_transposed_matmul_operand_accumulates_in_fp32, a_tt_metal_mcast_kernel_matmuls_a_band,
+a_computed_matmul_operand_is_staged_into_a_page, a_pack_written_rmw_ring_with_a_matmul_addend_returns_each_page
+                                                  → ok
+the_benchmark_row_runs_at_its_own_tiling (SKAM_MOP=1, 1x1) → runs, no wedge, value wrong:
+    page 0 head 0xa4.., tail 0x79..   want 0x8b.. / 0x56.. (bf8 exponent/mantissa, 5504)
+a_block_matmul_is_the_same_product                → 128.0 vs 64.0   (exactly 2x)
+a_block_accumulator_matmuls_two_by_two            → 256.0 vs 128.0  (exactly 2x)
+a_fused_matmul_transpose_runs_on_the_simulator    → 2.8e-2 relative (precision)
+```
+
+Default path untouched and green: `cargo test --test e2e -- --test-threads=1`
+in ttsim, `141 passed; 0 failed; 49 ignored`.
+
+So the k-loop defect is closed, and the row's wedge with it (it was the
+in-loop `MopCfg` write). What is left is the **multi-output-tile block**: two
+accumulator tiles land on the same `Dst` rows (every product in these tests is
+equal, so shared rows read as exactly 2x). The per-tile positioning there is
+`ThreadWord(DEST_TARGET_REG_CFG_MATH_Offset, acc_reg * Dst::ROWS)` — tt-metal's
+`set_dst_write_addr(tile_index)` is `tile_index << 6` plus
+`get_dest_buffer_base()` (`cmath_common.h:274-283`), which matches — while the
+recorded `MVMUL`s carry rows `8*(i&7)`. That pair is the next unit: one
+Dst-window per `acc_reg`, proven against `a_block_matmul_is_the_same_product`
+(equal products per tile, so a shared window reads 2x) before the row is run
+again.

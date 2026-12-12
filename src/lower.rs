@@ -3209,13 +3209,25 @@ fn lower_with(k: &Kernel, data_base: u32, target: Target) -> Result<MachineKerne
                 // its unpacks and its products.
                 // The per-face path writes its own address modifiers inside
                 // the tile; the MOP's are tt-metal's init-time table.
-                if matmul_mop() {
+                let programmed = m.ops.iter().any(|(c, op)| {
+                    *c == Core::Unpack && matches!(op, MirOp::Replay { index: 0, .. })
+                });
+                if matmul_mop() && !programmed {
+                    // Both templates are programmed once, at the head of the
+                    // program, and never inside a loop again: `MopCfg` is
+                    // write-only state the expander samples during an
+                    // expansion, and a write that lands inside a loop can
+                    // arrive while the previous tile's `MOP` is expanding
+                    // (`MOPExpander.md`, "Configuration"). tt-metal's own init
+                    // is per block, before the k loop
+                    // (`llk_unpack_AB_matmul.h:285`, `llk_math_matmul.h:866`).
+                    let start = m.ops.len();
                     matmul_config(&mut m, b_transpose, dt_a.is_packed() && dt_b.is_packed())?;
-                    // `_llk_unpack_AB_matmul_init_` programs the unpacker's MOP
-                    // next to the math's (`llk_unpack_AB_matmul.h:285`), and the
-                    // column step is `in1`'s tile (`:26-29`).
                     let tile_units = cb_page_bytes(&m, cb_b)? / 16;
-                    matmul_configure_unpack_mop(&mut m, dt_a, dt_b, b_transpose, tile_units)?;                }
+                    matmul_configure_unpack_mop(&mut m, dt_a, dt_b, b_transpose, tile_units)?;
+                    let cfg: Vec<_> = m.ops.drain(start..).collect();
+                    m.ops.splice(0..0, cfg);
+                }
                 let page_bytes_a = cb_page_bytes(&m, cb_a)?;
                 let page_bytes_b = cb_page_bytes(&m, cb_b)?;
                 // A block's pages are its tiles, row-major: `a`'s row is `a_k`
@@ -4198,6 +4210,10 @@ fn matmul_configure_unpack_mop(
 ) -> Result<(), ttStatus> {
     use tt_isa::arch::blackhole::backend::{block, cond};
     use tt_isa::cfg::blackhole::thcon;
+    // `_llk_unpack_AB_matmul_init_`'s counters (`llk_unpack_AB_matmul.h:262`):
+    // both unpackers' z to face 0 and the x run to the whole tile. Programmed
+    // here and again per tile, because an unpack into `Dst` between tiles
+    // re-programs both counters.
     m.push(
         Core::Unpack,
         MirOp::Setadczw {
@@ -4217,8 +4233,6 @@ fn matmul_configure_unpack_mop(
             },
         );
     }
-    // tt-metal configures the banks earlier in the kernel; this program's
-    // tiles all read the same formats, so they are written here once.
     for (unit, dtype, haloize) in [(1u8, dt_a, false), (0u8, dt_b, b_transpose)] {
         m.push(
             Core::Unpack,
@@ -4314,6 +4328,11 @@ fn matmul_configure_unpack_mop(
         crate::encode::replay_word(0, run, false, false)?,
         crate::encode::replay_word(run, run, false, false)?,
     );
+    // `program()` opens with `mop_sync()` before it writes the nine words
+    // (`ckernel_template.h:393`): this template is reprogrammed inside the
+    // program (once per matmul op), and the write must not overtake an
+    // expansion still in flight.
+    m.push(Core::Unpack, MirOp::MopSync);
     m.push(
         Core::Unpack,
         MirOp::Li {
@@ -4408,12 +4427,13 @@ fn matmul_configure_mop(m: &mut MachineKernel, b_transpose: bool, lofi: bool) ->
 
     // The nine words go to `TENSIX_MOP_CFG_BASE` (`0xFFB80000`, `tensix.h:76`;
     // no instruction reaches that window). `ckernel_template::program()` opens
-    // with `mop_sync()` (`ckernel_template.h:352`) because it may reprogram a
-    // live expander; this is a program's first and only programming, and the
-    // measured-working reference performs that wait from the firmware before
-    // the program is pushed (`tt-firmware::load_mop_config`), so there is no
-    // expansion for a wait to drain here.
+    // with `mop_sync()` (`ckernel_template.h:393`) because it may reprogram a
+    // live expander, and this template is reprogrammed once per matmul op --
+    // inside the program's out-block and k loops -- so the wait is required,
+    // not optional: without it the mapping lands while the previous tile's
+    // expansion is still in flight.
     let words = crate::encode::mop_template_words(inner, end0, replay);
+    m.push(Core::Math, MirOp::MopSync);
     m.push(
         Core::Math,
         MirOp::Li {
@@ -13610,9 +13630,8 @@ fn matmul_tile_mop(
 ) -> Result<(), ttStatus> {
     // The page each unpacker is already pointed at (unit 1 = A, unit 0 = B).
     let mut base_cache: [Option<(Cb, u32, Option<u8>)>; 2] = [None, None];
-    // The MOP's per-tile body carries no bank config: the unpack init wrote
-    // both banks once, and a recorded `UNPACR` reads the bank it left.
-    let _ = b_transpose;
+    // The unpack config each unit is carrying.
+    let mut cfg_cache: [Option<MirOp>; 2] = [None, None];
     // Both operands packed (`Bfp8_b`/`Bfp4_b`) is tt-metal's BFLOAT8_B row:
     // LoFi, one fidelity phase, not four (`GEMM_FLOPS.md:281`). A mixed
     // product (a `bf16` activation by an `bf8` weight) is not that row: the
@@ -13657,6 +13676,47 @@ fn matmul_tile_mop(
         (cb_a, page_a, extra_a),
         (cb_b, page_b, extra_b),
     )?;
+    // `_llk_unpack_AB_matmul_init_`'s counters and banks are per tile here: the
+    // recorded `UNPACR` reads the ADC run and the bank the last unpack left,
+    // and a `copy` that unpacked into `Dst` between tiles re-programmed both.
+    // The replayed `UNPACR` needs the `Src` override, and an unpack into `Dst`
+    // between tiles (`copy_tile`'s reload) cleared it. The field is one word;
+    // the bank itself was programmed once at the program's head, because a
+    // bank write inside the tile loop lands while the previous tile's `MOP` is
+    // still expanding (`mop_sync`'s rule applies to RISC stores).
+    m.push(
+        Core::Unpack,
+        MirOp::Setadczw {
+            u0: true,
+            u1: true,
+            z0: Some(0),
+            z1: Some(0),
+        },
+    );
+    for unit in [0u8, 1u8] {
+        m.push(
+            Core::Unpack,
+            MirOp::SetadcxWord {
+                unit,
+                first: 0,
+                count: TILE_ELEMENTS,
+            },
+        );
+    }
+    for (unit, dtype, haloize) in [(1u8, dt_a, false), (0u8, dt_b, b_transpose)] {
+        unpack_config_cached(
+            m,
+            &mut cfg_cache,
+            MirOp::UnpackConfig {
+                unit,
+                to_src: true,
+                dtype,
+                haloize,
+                add_dest_cntr: false,
+                ch1_z_stride: 0,
+            },
+        );
+    }
     m.push(
         Core::Unpack,
         MirOp::UnpacrWord {

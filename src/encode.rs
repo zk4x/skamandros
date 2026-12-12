@@ -785,6 +785,28 @@ pub fn setup(
 /// pushed (`BabyRISCV/ManualTTSync.md`, "`CoprocessorDoneCheck`"). A RISC store
 /// cannot be ordered after the engine by a `STALLWAIT`, which only keeps later
 /// Tensix instructions out (`cpack_common.h:615-618`).
+/// `MOPExpanderDoneCheck`: the RISC-side `mop_sync` (`ckernel.h:238-241`).
+/// The same store, reload and consuming op as [`encode_tensix_sync`], against
+/// `pc_buf_base[2]`: the store blocks until this thread's MOP expander has no
+/// `MOP` queued or in expansion, which is what lets the nine `MOP_CFG` words
+/// that follow change (`BabyRISCV/ManualTTSync.md`;
+/// `ckernel_template::program` opens with it, `ckernel_template.h:393`).
+fn encode_mop_sync(out: &mut Stream) -> Result<(), ttStatus> {
+    let done = match <Blackhole as Arch>::SPECIALS {
+        tt_isa::arch::Specials::Blackhole(s) => s.mop_expander_done_check,
+        tt_isa::arch::Specials::Quasar => {
+            return Err(crate::status::internal_bug(
+                "encode: a MOP sync reached a Quasar machine kernel",
+            ));
+        }
+    };
+    out.li(reg::T0, done as u32);
+    out.rv(rv::sw(reg::ZERO, reg::T0, 0));
+    out.rv(rv::lw(reg::T1, reg::T0, 0));
+    out.rv(rv::andi(reg::T1, reg::T1, 0));
+    Ok(())
+}
+
 fn encode_tensix_sync(out: &mut Stream) -> Result<(), ttStatus> {
     let done = match <Blackhole as Arch>::SPECIALS {
         tt_isa::arch::Specials::Blackhole(s) => s.coprocessor_done_check,
@@ -1335,6 +1357,7 @@ fn encode_unpack(
                 out.push(sync::wait_below_max(semaphore(sem)?, Before::EVERYTHING));
             }
             MirOp::TensixSync => encode_tensix_sync(out)?,
+            MirOp::MopSync => encode_mop_sync(out)?,
             other => {
                 let _ = other;
                 let status = ttStatus::TT_ERROR_UNPACK_OP;
@@ -2620,6 +2643,7 @@ fn encode_math_op(op: &MirOp, row_delta: u32, out: &mut Stream) -> Result<(), tt
             out.push(sync::wait_below_max(semaphore(sem)?, Before::EVERYTHING));
         }
         MirOp::TensixSync => encode_tensix_sync(out)?,
+        MirOp::MopSync => encode_mop_sync(out)?,
         MirOp::SemPost { sem } => {
             // Both the SFPU and the Matrix Unit (the FPU's `ELW`s and the
             // matmul/pool ops) write `Dst`, so both pipelines drain before the
@@ -2722,6 +2746,7 @@ fn encode_pack(
                 out.push(sync::wait_below_max(semaphore(sem)?, Before::EVERYTHING));
             }
             MirOp::TensixSync => encode_tensix_sync(out)?,
+            MirOp::MopSync => encode_mop_sync(out)?,
             MirOp::CbReserve { cb, n } => {
                 out.asm(|a| {
                     rv::cb::reserve_back(a, reg::A6, u32::from(cb), n, [reg::T0, reg::T1, reg::T2])
