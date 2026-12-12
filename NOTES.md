@@ -9787,3 +9787,28 @@ launch is a separate defect and its number cannot be used as the MOP datum.
 
 Gate: default path untouched and card-green; `SKAM_MOP=1` green on the e2e
 matmul (card), exact.
+
+### The row's default-path wedge is the whole-tile `UNPACR`, in ttsim too
+
+`the_benchmark_row_runs_at_its_own_tiling` with no `SKAM_MOP` wedges at
+generation 1 on the card **and in ttsim** (no card involved):
+
+```
+TT_METAL_SIMULATOR=... cargo test --test e2e the_benchmark_row_runs_at_its_own_tiling -- --ignored
+→ TT_ERROR_FIRMWARE_TIMEOUT, generation 1, tile (1,2), "module with 7 parameters"
+```
+
+`SKAM_NX=1 SKAM_NY=1` (no multicast legs) reproduces it, so it is not the fan-out.
+`tests/bf8_matmul_tflops.rs` (card-only) wedges the same way on its default path.
+
+The cause is on the record: `dc01fe79d` replaced the per-face `UNPACR`s with one
+whole-tile `UNPACR`, and 827e1a49c measured that a whole-tile `UNPACR` moves only
+one 16-row set for 16/32-bit operands — the tile is never published, so the math
+waits forever. The 18.19 TFLOP/s row (0.166 ms) is from before that commit, with
+the face-granular unpack.
+
+So the MOP work of this session sits on a broken unpack. The row's baseline has
+to come back to the card-verified per-face walk (827e1a49c: `Zstride =
+FACE_ELEMENTS * bytes / 16`, both `ch0`/`ch1` z named) before any MOP result on
+it means anything, and the MOP path must be fed by that walk (tt-metal feeds its
+math MOP from an unpack MOP, `llk_unpack_AB_matmul.h:453`).
