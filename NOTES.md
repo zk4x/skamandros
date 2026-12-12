@@ -9618,3 +9618,33 @@ The simulator cannot help here: ttsim refuses `UNP1_ADD_DEST_ADDR_CNTR`
 card-only.
 
 Both changes are reverted; the tree is the card-green baseline (`77aa10d46`).
+
+### `MVMUL`'s `DstRow` is not what positions the tile; the counter is, and the
+### four card datums that bracket the `Dst` map
+
+Four card runs with the unpack fixed (faces now landing, `Zstride` one face in
+16-byte address units) and the same 16-`MVMUL` order:
+
+- `at = 8*(i&3)+32*((i>>2)&1)` and `at = 8*(i&7)` give **byte-identical
+  output**: `at` has no effect on the tile the packer reads. The destination is
+  the unit's counter, exactly as tt-metal's `dst_row = 0` says.
+- With the modifiers' destination half (`SEC0/1/2 DestIncr 8`, `SEC4 DestCR`)
+  the tile becomes garbage (`-15, -138, -11, -88, …`), so the counter form is
+  right in principle and our placement is still wrong.
+- With per-face rows composed from the card-green baseline's layout
+  (`8*((i>>1)&1) + 16*((i>>1)&3)`, K accumulating in place) the product is
+  exactly 4x the wanted value (`32` for `8`), i.e. all four `Src` faces are
+  being multiplied into the same rows: the *math* reads one face where four
+  were unpacked.
+- `identity x B` row 0 is exact as soon as the write stride is a face in 16-byte
+  units (`FACE_ELEMENTS * bytes / 16`), which fixes the unpack's face placement
+  and leaves only the math's face/row walk.
+
+So: the unpack places all four faces correctly now; what remains is that the
+16-`MVMUL` order addresses `SrcA`/`SrcB` faces by the counters, and our counter
+setup multiplies one face four times. That is tt-metal's `ADDR_MOD_*` source
+walk, and the next unit is to emit tt-metal's unpack MOP (its 12-instruction
+replay buffer through `TT_MOP`, template 0) so the two sides agree on when a
+face is valid, instead of guessing from single instructions.
+
+The tree is the card-green baseline (`77aa10d46`) again.
