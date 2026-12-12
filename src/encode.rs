@@ -1014,7 +1014,14 @@ fn encode_unpack(
                 state.x1[u] = first + count - 1;
                 out.push(set_adc_x_unpack(unit, first, first + count - 1)?);
             }
-            MirOp::Setadczw { u0, u1, z0, z1 } => {
+            MirOp::Setadczw {
+                u0,
+                u1,
+                z0,
+                z1,
+                w0,
+                w1,
+            } => {
                 let mut entry = encode::Setadczw::ZERO;
                 if u0 {
                     entry = entry.u0(1);
@@ -1033,6 +1040,12 @@ fn encode_unpack(
                 }
                 if let Some(face) = z1 {
                     entry = entry.z1(1).z1_val(face);
+                }
+                if let Some(face) = w0 {
+                    entry = entry.w0(1).w0_val(face);
+                }
+                if let Some(face) = w1 {
+                    entry = entry.w1(1).w1_val(face);
                 }
                 out.push(entry.encode().map_err(|_| ttStatus::TT_ERROR_SETADCZW)?);
             }
@@ -3842,7 +3855,7 @@ fn encode_unpack_quasar(
                     return Err(quasar_shape("an element run narrower than a tile"));
                 }
             }
-            MirOp::Setadczw { u0, u1, z0, z1 } => {
+            MirOp::Setadczw { u0, u1, z0, z1, .. } => {
                 // The face the next unpack reads, and the face it is written
                 // to. On `Src` these are the `UNPACR{0,1}_FACE` operands, so
                 // they are remembered rather than written to a counter; a

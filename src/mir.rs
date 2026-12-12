@@ -458,6 +458,8 @@ pub enum MirOp {
         u1: bool,
         z0: Option<u32>,
         z1: Option<u32>,
+        w0: Option<u32>,
+        w1: Option<u32>,
     },
     /// `SETADCX`: the element run the unpacker walks.
     Setadcx { unit: u8, first: u32, count: u32 },
@@ -1366,7 +1368,7 @@ fn write_op(f: &mut dyn fmt::Write, op: &MirOp) -> fmt::Result {
         }
         MirOp::UnpacrNopSetDvalid { unit } => {
             write!(f, "unpacr_nop u{unit} set-dvalid zerosrc")        }
-        MirOp::Setadczw { u0, u1, z0, z1 } => write!(
+        MirOp::Setadczw { u0, u1, z0, z1, .. } => write!(
             f,
             "setadczw{} z0 {:?} z1 {:?}",
             if u0 {

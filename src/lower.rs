@@ -2844,6 +2844,8 @@ fn lower_with(k: &Kernel, data_base: u32, target: Target) -> Result<MachineKerne
                         m.push(
                             Core::Unpack,
                             MirOp::Setadczw {
+                                w0: None,
+                                w1: None,
                                 u0: true,
                                 u1: false,
                                 z0: Some(0),
@@ -2908,6 +2910,8 @@ fn lower_with(k: &Kernel, data_base: u32, target: Target) -> Result<MachineKerne
                         m.push(
                             Core::Unpack,
                             MirOp::Setadczw {
+                                w0: None,
+                                w1: None,
                                 u0: true,
                                 u1: false,
                                 z0: Some(0),
@@ -3640,6 +3644,8 @@ fn lower_with(k: &Kernel, data_base: u32, target: Target) -> Result<MachineKerne
                             m.push(
                                 Core::Unpack,
                                 MirOp::Setadczw {
+                                    w0: None,
+                                    w1: None,
                                     u0: true,
                                     u1: false,
                                     z0: Some(face),
@@ -3662,6 +3668,8 @@ fn lower_with(k: &Kernel, data_base: u32, target: Target) -> Result<MachineKerne
                             m.push(
                                 Core::Unpack,
                                 MirOp::Setadczw {
+                                    w0: None,
+                                    w1: None,
                                     u0: false,
                                     u1: true,
                                     z0: Some(face),
@@ -3959,6 +3967,8 @@ fn lower_with(k: &Kernel, data_base: u32, target: Target) -> Result<MachineKerne
                         m.push(
                             Core::Unpack,
                             MirOp::Setadczw {
+                                w0: None,
+                                w1: None,
                                 u0: true,
                                 u1: false,
                                 z0: Some(face),
@@ -3992,6 +4002,8 @@ fn lower_with(k: &Kernel, data_base: u32, target: Target) -> Result<MachineKerne
                         m.push(
                             Core::Unpack,
                             MirOp::Setadczw {
+                                w0: None,
+                                w1: None,
                                 u0: false,
                                 u1: true,
                                 z0: Some(face),
@@ -4305,12 +4317,15 @@ fn matmul_configure_unpack_mop(
     use tt_isa::arch::blackhole::backend::{block, cond};
     use tt_isa::cfg::blackhole::thcon;
     // `_llk_unpack_AB_matmul_init_`'s counters (`llk_unpack_AB_matmul.h:262`):
-    // both unpackers' z to face 0 and the x run to the whole tile. Programmed
-    // here and again per tile, because an unpack into `Dst` between tiles
-    // re-programs both counters.
+    // `SETADCZW(0b011, 0, 0, 0, 0, 0b1111)` zeroes both unpackers' W and Z
+    // counters, and the x run is the whole tile. Programmed here and again per
+    // tile, because an unpack into `Dst` between tiles re-programs both
+    // counters.
     m.push(
         Core::Unpack,
         MirOp::Setadczw {
+            w0: Some(0),
+            w1: Some(0),
             u0: true,
             u1: true,
             z0: Some(0),
@@ -5859,6 +5874,8 @@ fn fpu_broadcast(
             m.push(
                 Core::Unpack,
                 MirOp::Setadczw {
+                    w0: None,
+                    w1: None,
                     u0: true,
                     u1: false,
                     z0: Some(face),
@@ -5925,6 +5942,8 @@ fn fpu_broadcast(
                 m.push(
                     Core::Unpack,
                     MirOp::Setadczw {
+                        w0: None,
+                        w1: None,
                         u0: false,
                         u1: true,
                         // Unit 1's face is `z1`: the encoder records
@@ -6134,6 +6153,8 @@ fn fpu_broadcast(
             m.push(
                 Core::Unpack,
                 MirOp::Setadczw {
+                    w0: None,
+                    w1: None,
                     u0: true,
                     u1: false,
                     z0: Some(face),
@@ -6179,6 +6200,8 @@ fn fpu_broadcast(
             m.push(
                 Core::Unpack,
                 MirOp::Setadczw {
+                    w0: None,
+                    w1: None,
                     u0: false,
                     u1: true,
                     z0: Some(b_face),
@@ -13612,6 +13635,8 @@ fn matmul_tile_faces(
             m.push(
                 Core::Unpack,
                 MirOp::Setadczw {
+                    w0: None,
+                    w1: None,
                     u0: false,
                     u1: true,
                     z0: Some(2 * fi + kk),
@@ -13650,6 +13675,8 @@ fn matmul_tile_faces(
             m.push(
                 Core::Unpack,
                 MirOp::Setadczw {
+                    w0: None,
+                    w1: None,
                     u0: true,
                     u1: false,
                     z0: Some(if b_transpose { kk } else { 2 * kk }),
@@ -13696,6 +13723,8 @@ fn matmul_tile_faces(
             m.push(
                 Core::Unpack,
                 MirOp::Setadczw {
+                    w0: None,
+                    w1: None,
                     u0: true,
                     u1: false,
                     // B's second column face (`nf = 1`).
@@ -13859,6 +13888,8 @@ fn matmul_tile_mop(
     m.push(
         Core::Unpack,
         MirOp::Setadczw {
+            w0: Some(0),
+            w1: Some(0),
             u0: true,
             u1: true,
             z0: Some(0),
@@ -14023,6 +14054,8 @@ fn matmul_block_mop(
     m.push(
         Core::Unpack,
         MirOp::Setadczw {
+            w0: Some(0),
+            w1: Some(0),
             u0: true,
             u1: true,
             z0: Some(0),
@@ -14256,6 +14289,8 @@ fn unpack_tile(
     m.push(
         Core::Unpack,
         MirOp::Setadczw {
+            w0: None,
+            w1: None,
             u0: true,
             u1: false,
             z0: Some(0),
@@ -14311,6 +14346,8 @@ fn widen_tile(
     m.push(
         Core::Unpack,
         MirOp::Setadczw {
+            w0: None,
+            w1: None,
             u0: true,
             u1: false,
             z0: Some(0),
