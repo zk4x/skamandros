@@ -5358,7 +5358,11 @@ const PACK_STRIDE_GPR: u8 = 25;
 fn push_pack_base_next(m: &mut MachineKernel) -> Result<(), ttStatus> {
     use tt_isa::arch::blackhole::backend::{block, cond};
     use tt_isa::cfg::blackhole::thcon;
-    m.push(Core::Pack, MirOp::WaitPacker);
+    // tt-metal's per-tile walk is `ADDDMAREG`, then the config-bus stall, then
+    // `WRCFG` (`llk_pack_common.h`/`cpack_common.h`): the packer consumes its
+    // destination word in order, so the config-bus stall is what orders the
+    // rewrite against the previous tile's pack, and the per-tile packer-idle
+    // wait the staged path takes is not repeated here.
     m.push(
         Core::Pack,
         MirOp::AddDmaReg {
