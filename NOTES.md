@@ -9985,3 +9985,27 @@ recorded `MVMUL`s carry rows `8*(i&7)`. That pair is the next unit: one
 Dst-window per `acc_reg`, proven against `a_block_matmul_is_the_same_product`
 (equal products per tile, so a shared window reads 2x) before the row is run
 again.
+
+### The multi-tile block's 2x has a shape: three tiles doubled, the last one exact
+
+`a_block_matmul_is_the_same_product` (2x2 output tiles, every product = K,
+`acc f32 64,64`) under `SKAM_MOP=1`, per-tile element 0, ttsim:
+
+```
+tile (0,0) = 128 = 2K      tile (0,1) = 128 = 2K
+tile (1,0) = 128 = 2K      tile (1,1) =  64 =  K
+```
+
+Every tile but the last reads two products. Moving the per-tile
+`DEST_TARGET` from `acc_reg * Dst::ROWS` (64) to `acc_reg * 32` makes it worse,
+not better — `(0,0) 128, (0,1) 256, (1,0) 64, (1,1) 0` — so the window base is
+not simply halved. The last accumulator window being the only clean one points
+at the *spill/reload* between tiles (the block's `store %bc = %acc` and the
+packer's window), not at the `MVMUL` rows: a 4-tile `acc f32 64,64` is 256
+`Dst32b` rows of the 512 available, so capacity is not the explanation.
+`Dst::ROWS = 64` is what `dst_row(reg, at, row_delta) = reg*64 + at` uses for
+every other `Dst` access in the tree, and tt-metal's
+`set_dst_write_addr(tile_index)` is `tile_index << 6`
+(`cmath_common.h:274-283`), i.e. the same 64. Next: reproduce the spill/reload
+pair alone (one `acc` block, two tiles, `packer_l1_acc` off) as an individual
+test and find which side reads a one-tile-shifted window.
