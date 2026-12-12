@@ -9837,3 +9837,29 @@ path still rides the whole-tile unpack and is therefore not yet runnable on the
 row — feeding it the per-face walk (tt-metal feeds the math MOP from an unpack
 MOP, `llk_unpack_AB_matmul.h:453`) is the next unit, and the card row at 18.19
 TFLOP/s is the baseline it must beat.
+
+### A bare face fan-out does not feed the math MOP: it needs the unpack MOP
+
+Tried the obvious shortcut — the math MOP fed by the card-verified per-face walk
+(four `UNPACR`s per operand, no interleaved math) instead of the whole-tile
+`UNPACR`. Measured in ttsim:
+
+```
+matmul_runs_on_the_simulator (SKAM_MOP=1)  → TT_ERROR_FIRMWARE_TIMEOUT (was ok, and green on the card)
+the_benchmark_row_runs_at_its_own_tiling (SKAM_MOP=1, 1x1) → TT_ERROR_FIRMWARE_TIMEOUT
+```
+
+So publishing all four faces ahead of the template is not enough: the math's
+Src-data-valid waits are placed against the recorded payload, which is not the
+per-face publication the unpacker actually performs, and the tile never
+completes. Reverted; the tree is the committed green state again (default row
+0.167 ms / 18.04 TFLOP/s on the card, `SKAM_MOP` green on the e2e matmul).
+
+The correct unit, and it is tt-metal's own: the unpack side gets **its own MOP**.
+`_llk_unpack_AB_matmul_mop_config_` (`llk_unpack_AB_matmul.h:52-200`) records 12
+instructions into replay index **0** (two contexts of six: `UNPACR` + `RDCFG`
+base, `ADDDMAREG` by `TILE_SIZE_A`, `STALLWAIT`, `WRCFG`, `NOP`), programs the
+unpack template as `A0 = replay_insn(0, 6)`, `B = replay_insn(6, 6)`, and the
+execute path is `TT_MOP(0, ct_dim - 1, unp_cfg_context ? 0xff : 0)`
+(`llk_unpack_AB_matmul.h:453`). Both halves then pace each other through the
+`UNPACK_SYNC` semaphore, which is what the bare fan-out lacked.
