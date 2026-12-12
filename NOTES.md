@@ -10680,3 +10680,32 @@ single phase, not the HiFi4 the old cached ELF had), and the packer is
 per-tile Z reset this session transcribed. The three dataflow kernels are the
 first bmm mover binaries on this machine; there was no reader/writer ELF to diff
 before.
+
+### The compiled math and pack settle the destination question: counter form, no per-tile select
+
+Decoded from the row's own binaries (`/tmp/opencode/gt-row-sim/`):
+
+- Every `ttmvmul` in trisc1 carries `dst = 0` (26 `0,0,0,0`, 13 `0,0,1,0`, 6
+  `0,0,2,0`, 3 `0,0,4,0`, 3 of addr-mod 5). The destination row is the unit's
+  counter, not an instruction operand.
+- The math template is `[1, 1, NOP, NOP, NOP, REPLAY(16), NOP, REPLAY, REPLAY]`:
+  one outer pass over a 16-instruction replay, LoFi.
+- `ttsetrwc` appears 15 times with the Dst bit: the counter is set to zero, so
+  each output tile lands at rows 0..63 and is consumed there. There is no
+  per-tile `MATH_Offset` write (one `ttsetc16 1,0` in the whole stream).
+- The packer (trisc2) has no per-tile Dst select at all: the body per tile is
+  `STALLWAIT(128,1), WRCFG cfg69, DMANOP, MOP(1,0,0), SETADCZW(...,5)`, and there
+  is no `SETADC` (opcode 0x50) anywhere in either the math or pack stream.
+
+The wheel's shipped sources are *not* the build of its binaries: the binary's
+`pack_tile` call has no `set_dst_write_addr` and no `SETADC`, and the shipped
+`experimental/2_0/pack.h` `pack_tile` signature does not match the call in the
+kernel that produced this ELF. The binary is the reference.
+
+Consequence for us: the 8-tile `out_subblock` residency (compute all eight
+tiles, then pack all eight) cannot be what the compiled kernel does -- with the
+counter form each tile is written at rows 0..63 and must be packed before the
+next overwrites it. Dropping `MirOp::SetPackOffset` to match the packer also
+breaks compilation (`reg_sync: a pack has no source register`): that op is how
+`reg_sync` learns the pack's source register, even though the encoder turns it
+into a `cfg180` write the compiled packer does not have.
