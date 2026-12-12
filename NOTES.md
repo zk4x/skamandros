@@ -10509,3 +10509,32 @@ base write at once, which means giving the generic load/store paths tt-metal's o
 protocol above (spin + post + get + context switch) instead of the unpacker drain.
 Half of it is strictly worse than what is in the tree. Reverted to green
 (142/0/49); the experiment and both datum sets are this entry.
+
+### The unpack protocol per path is a per-call sequence, not a per-base one
+
+Owner's rule for this thread: the *compiled binary* must carry tt-metal's
+instruction sequence; the Rust decomposition is irrelevant, and a helper that
+emits the same words is fine. So the check is always the decoded stream.
+
+Tried the scalar store for every unpack base plus a `wait_for_next_context(2)`
+spin and a `semaphore_post` per base write, with a `t6_semaphore_get` after each
+`UNPACR` (12 sites). Measured on ttsim: **137 passed, 5 failed**, including
+`a_block_accumulator_crosses_a_k_loop` ("block spill", 256.0 where the K sum is
+128.0 — a tile consumed twice) and `a_block_matmuls_bf8_two_by_four`.
+
+The reason is in tt-metal's own shape: the spin, the two base stores, the post and
+the `STALLWAIT(B3,C10)` are **one call's** prologue, and the `get` is that call's
+epilogue around *its* unpack (`_llk_unpack_AB_`, `llk_unpack_AB.h:320-344`;
+`_llk_unpack_AB_matmul_`, `llk_unpack_AB_matmul.h:389-460`). A per-base post and a
+per-unpack get is a different instruction stream with a different credit count,
+and the unpacker's ordering follows the count.
+
+So each unpack path has to be transcribed from *its own* LLK function — the AB
+pair, the broadcast/eltwise face loop, tilize, reduce — one stream per path, not
+one shared prologue. Reverted to green (142/0/49) until those streams are copied
+per path.
+
+Also settled while checking: the staged `SETDMAREG`+`WRCFG` form *is* used in
+tt-metal, by the packer, fenced as "the SETDMAREG write … retires before WRCFG
+reads it" (`cpack_common.h:729-738`). It is used for **no** unpack base, so the
+unpack role keeps only the scalar store and the packer keeps the staged form.
