@@ -10103,3 +10103,11 @@ pipe FIFO is "full", which does not account for the expansion's length), and
 the unpacker's own `MOP` on pipe 0 being retried and flipping `Src` under the
 math `MVMUL`s (`tensix_matmul_op` stalls while a bank is invalid and is
 re-executed). Both are testable as individual tests without the model.
+
+The default path is green with that in place (`141 passed; 0 failed; 49
+ignored`, ttsim). Under `SKAM_MOP=1` in one process the run cascades: the three
+block/transpose tests go red first and the tests after them in the same process
+(`div_is_unfolded_into_a_reciprocal`, `exp2_runs_on_the_simulator`,
+`lm_head_has_one_live_row`, ...) fail too, so a single-process `SKAM_MOP` run
+says nothing about those kernels — each has to be run on its own while the MOP
+path has a red test.
