@@ -10246,3 +10246,23 @@ swiglu_runs_on_the_simulator               SKAM_MOP=1  element 23: 0.9565687, wa
 `matmul_fidelity_phases(dt_a, dt_b)` supplies the count; both are exact with it,
 and the `tf32` transpose test is back to `8.5e-4` relative (its `Dev::C`
 tolerance), `bf16`/`bfp8` values are bit-exact.
+
+### Card datum: the benchmark row is exact under `SKAM_MOP=1` (gate 4 closed)
+
+One card run, one `ttInit`/`ttFree`:
+
+```
+SKAM_MOP=1 TT_HARDWARE=1 cargo test --test e2e the_benchmark_row_runs_at_its_own_tiling -- --ignored
+tt-metal row at its tiling (12x10 columns): 640x1536x1536, bf8 LoFi, out block 2x4 sub 2x4,
+  in0_block_w 4: 0.157 ms, 19.23 TFLOP/s
+test result: ok
+```
+
+Every output page is `0x8b` x 64 + `0x56` x 1024 (value 5504), i.e. the whole
+`K = 1536` sum, at the production shape and grid, off the recorded `MOP`
+templates. Card and ttsim agree on all three seams fixed today (block 2x, the
+`Dst`-target addressing, the `ADDR_MOD`/fidelity tables).
+
+What is left is only the performance bar: **19.23 TFLOP/s** measured against
+tt-metal's **139.82 TFLOP/s** at this shape (7.3x). Nothing above has been
+timed before this run, so the gap is unmeasured in its parts.
