@@ -306,6 +306,14 @@ fn encode_int(
         MirOp::Li { reg, value } => out.li(reg, value),
         MirOp::LoadArg { reg, arg } => out.rv(rv::lw(reg, reg::A0, arg)),
         MirOp::Lw { reg, base, at } => out.rv(rv::lw(reg, base, at)),
+        // A register arithmetic step over a loaded word. tt-metal's blocking
+        // store consumes its reload this way (`ckernel.h:213`):
+        // `and x0, x0, raw` — any op that reads the load holds the pipeline.
+        MirOp::Addi { d, s, imm } => out.rv(rv::addi(d, s, imm)),
+        // A full fence: the `MOP_CFG` words must be visible to the expander
+        // before the `MOP` that reads them reaches it (`tt-firmware`'s
+        // `load_mop_config` is the nine stores and then its `publish()`).
+        MirOp::Fence => out.rv(FENCE),
         // A word store. Plain RISC-V, so every role encodes it the same way;
         // the unpacker and packer programs used to refuse it only because no
         // program had asked them to store.
@@ -1780,7 +1788,12 @@ pub(crate) fn setrwc_word(
 /// destination-independent template has a single outer iteration, the fidelity
 /// passes as its inner count, and the replay buffer as both loop ops.
 pub(crate) const fn mop_template_words(inner: u32, end0: u32, replay: u32) -> [u32; 9] {
-    [1, inner, NOP_WORD, end0, NOP_WORD, replay, replay, replay, replay]
+    // `ckernel_template`'s single-loop constructor (`ckernel_template.h:277-288`):
+    // `loop_op0` is the loop op and `loop_op1` is a `NOP`, which is what keeps
+    // the inner count `inner` — a non-`NOP` `loop_op1` is the *alternating*
+    // form, where the expander doubles the count. Both last-op slots hold the
+    // loop op, so a one-iteration outer loop ends on the same replay.
+    [1, inner, NOP_WORD, end0, NOP_WORD, replay, NOP_WORD, replay, replay]
 }
 
 /// `REPLAY`'s word: record the instructions that follow into the buffer at
@@ -1791,8 +1804,11 @@ pub(crate) fn replay_word(index: u32, count: u32, exec: bool, load: bool) -> Res
         .map_err(|_| ttStatus::TT_ERROR_STALLWAIT)
 }
 
-/// A `NOP`'s word, for the template slots that do nothing.
-pub(crate) const NOP_WORD: u32 = 0x0030_0000;
+/// A `NOP`'s word, for the template slots that do nothing: `TT_OP_NOP`
+/// (`0x02`, `ckernel_ops.h:376`; `defs::NOP` in tt-isa) with its reserved
+/// bits clear. `0x0030_0000` is *not* a `NOP` — its opcode is `0x00`, which
+/// the frontend cannot decode, so a start slot holding it wedges the tile.
+pub(crate) const NOP_WORD: u32 = 0x0200_0000;
 
 /// The `REG5_Dest_cntx0_address` that lands an unpack's first element in `Dst`
 /// row `row`: `Dst` row is `OutAddr / 16 - 4`.

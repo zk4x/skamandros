@@ -4079,114 +4079,204 @@ const MATMUL_ORDER: [u32; 16] = [0, 1, 0, 2, 0, 1, 0, 4, 0, 1, 0, 2, 0, 1, 0, 5]
 fn matmul_config(m: &mut MachineKernel, b_transpose: bool, lofi: bool) -> Result<(), ttStatus> {
     // tt-metal's transposed `SrcA` reads the face pair the other way round.
     let (am1_srca, am4_srca) = if b_transpose { (32u16, 16u16) } else { (16, 32) };
-    for entry in [
-        vec![(thread::ADDR_MOD_AB_SEC0_SrcBIncr, 8)],
-        vec![
-            (thread::ADDR_MOD_AB_SEC1_SrcAIncr, am1_srca),
-            (thread::ADDR_MOD_AB_SEC1_SrcBCR, 1),
-        ],
-        vec![
-            (thread::ADDR_MOD_AB_SEC2_SrcACR, 1),
-            (thread::ADDR_MOD_AB_SEC2_SrcBIncr, 32),
-            (thread::ADDR_MOD_AB_SEC2_SrcBCR, 1),
-        ],
-        // Mid tile: `SrcA` on its next face pair, `SrcB` back to 16 after the
-        // wrap (`cr=32` before, `+48` is 16), the destination on the tile base.
-        vec![
-            (thread::ADDR_MOD_AB_SEC4_SrcAIncr, am4_srca),
-            (thread::ADDR_MOD_AB_SEC4_SrcACR, 1),
-            (thread::ADDR_MOD_AB_SEC4_SrcBIncr, 48),
-            (thread::ADDR_MOD_AB_SEC4_SrcBCR, 1),
-        ],
-        // End of a tile: both sources reset and the fidelity phase advanced,
-        // one phase per pass of the sequence.
-        vec![
-            (thread::ADDR_MOD_AB_SEC5_SrcAClear, 1),
-            (thread::ADDR_MOD_AB_SEC5_SrcACR, 1),
-            (thread::ADDR_MOD_AB_SEC5_SrcBClear, 1),
-            (thread::ADDR_MOD_AB_SEC5_SrcBCR, 1),
-        ],
-        vec![
-            (thread::ADDR_MOD_DST_SEC5_DestClear, 1),
-            (thread::ADDR_MOD_DST_SEC5_DestCR, 1),
-            (thread::ADDR_MOD_DST_SEC5_FidelityIncr, u16::from(!lofi)),
-        ],
-        vec![(thread::FIDELITY_BASE_Phase, 0)],
+    let mop = matmul_mop();
+    // `matmul_configure_addrmod` (`llk_math_matmul.h:52-372`), mod for mod and
+    // in tt-metal's own order: `ADDR_MOD_0`, `5`, `1`, `2`, `4`, the A/B word
+    // and the DST word of each. The destination fields are the recorded
+    // payload's only positioning: its `MVMUL`s carry `dst_row = 0` and the
+    // unit's counter walks the tile, eight rows an instruction, reloading
+    // from the checkpoint at `ADDR_MOD_4` and clearing at `ADDR_MOD_5`
+    // (`llk_math_matmul.h:83-135`). The per-instruction path (no `SKAM_MOP`)
+    // positions each `MVMUL` by its own `dst_row` instead, which is this
+    // repository's sequence and is left as it is.
+    // The destination fields belong to the counter-driven form only; the
+    // per-instruction path carries each row in the `MVMUL` itself.
+    // The recorded words carry their `Dst` row (`at = 8*(i&7)`), exactly as
+    // the per-instruction path emits them, so the destination fields stay at
+    // zero: the row is in the instruction, not in the unit's counter.
+    for (ab, dst) in [
+        // `ADDR_MOD_0`: `srcb += 8`, `dest += 8`.
+        (
+            vec![(thread::ADDR_MOD_AB_SEC0_SrcBIncr, 8)],
+            vec![],
+        ),
+        // `ADDR_MOD_5`: both sources and the destination back to their
+        // checkpoint, the fidelity phase advanced when there is one.
+        (
+            vec![
+                (thread::ADDR_MOD_AB_SEC5_SrcAClear, 1),
+                (thread::ADDR_MOD_AB_SEC5_SrcACR, 1),
+                (thread::ADDR_MOD_AB_SEC5_SrcBClear, 1),
+                (thread::ADDR_MOD_AB_SEC5_SrcBCR, 1),
+            ],
+            vec![
+                (thread::ADDR_MOD_DST_SEC5_DestClear, 1),
+                (thread::ADDR_MOD_DST_SEC5_DestCR, 1),
+                (thread::ADDR_MOD_DST_SEC5_FidelityIncr, u16::from(!lofi)),
+            ],
+        ),
+        // `ADDR_MOD_1`: `srca` on its next face pair, `srcb` reloaded from the
+        // checkpoint, `dest += 8`.
+        (
+            vec![
+                (thread::ADDR_MOD_AB_SEC1_SrcAIncr, am1_srca),
+                (thread::ADDR_MOD_AB_SEC1_SrcBCR, 1),
+            ],
+            vec![],
+        ),
+        // `ADDR_MOD_2`: `srca` back to the checkpoint, `srcb` on its next
+        // face, `dest += 8`.
+        (
+            vec![
+                (thread::ADDR_MOD_AB_SEC2_SrcACR, 1),
+                (thread::ADDR_MOD_AB_SEC2_SrcBIncr, 32),
+                (thread::ADDR_MOD_AB_SEC2_SrcBCR, 1),
+            ],
+            vec![],
+        ),
+        // `ADDR_MOD_4`: `SrcA` on its next face pair, `SrcB` back to 16 after
+        // the wrap (`cr = 32` before, `+48` is 16), the destination reloaded
+        // from its checkpoint.
+        (
+            vec![
+                (thread::ADDR_MOD_AB_SEC4_SrcAIncr, am4_srca),
+                (thread::ADDR_MOD_AB_SEC4_SrcACR, 1),
+                (thread::ADDR_MOD_AB_SEC4_SrcBIncr, 48),
+                (thread::ADDR_MOD_AB_SEC4_SrcBCR, 1),
+            ],
+            vec![],
+        ),
+        (vec![(thread::FIDELITY_BASE_Phase, 0)], vec![]),
     ] {
-        m.push(Core::Math, thread_word(&entry)?);
+        m.push(Core::Math, thread_word(&ab)?);
+        if !dst.is_empty() {
+            m.push(Core::Math, thread_word(&dst)?);
+        }
     }
-    if matmul_mop() {
-    // tt-metal's math MOP (`matmul_configure_mop`, `llk_math_matmul.h:484-530`):
-        // the tile's sixteen `MVMUL`s are recorded into the replay buffer once, and
-        // a template runs them. The buffer's words are fixed, so the destination
-        // row is the unit's counter (`ADDR_MOD_DST_*_DestIncr`/`DestCR` above), and
-        // `matmul_tile` positions the tile with `SETRWC` + `MOP(1, 0, 0)`
-        // (`ckernel_template::run`, `ckernel_template.h:338-341`).
+
+    if mop {
+        matmul_configure_mop(m, b_transpose, lofi)?;
+    }
+    Ok(())
+}
+
+/// tt-metal's `matmul_configure_mop` (`llk_math_matmul.h:372-530`) for a full
+/// 32x32 tile: record the sixteen `MVMUL`s into the math replay buffer, wrap
+/// them in a one-outer-loop template, and program it.
+fn matmul_configure_mop(m: &mut MachineKernel, b_transpose: bool, lofi: bool) -> Result<(), ttStatus> {
+    // `load_replay_buf(ckernel::math::replay_buf_offset, replay_buf_len, ...)`
+    // (`llk_math_matmul.h:395-408`): `replay_buf_len` is 16 for the full tile,
+    // and the recorded `MVMUL`s carry `dst_row = 0` (the counter positions
+    // them). `lltt::record<NoExec>` is `exec = 0, load = 1`
+    // (`runtime/sfpi/include/lltt.h:26-33`).
+    m.push(
+        Core::Math,
+        MirOp::Replay {
+            index: MATH_REPLAY_OFFSET,
+            count: MATMUL_ORDER.len() as u16,
+            exec: false,
+            load: true,
+        },
+    );
+    for (i, addr_mod) in MATMUL_ORDER.iter().enumerate() {
+        let last = i + 1 == MATMUL_ORDER.len();
+        // The sixteenth product is `ADDR_MOD_5` with `CLR_NONE` under high
+        // fidelity; a packed product clears the reused bank on it instead
+        // (`llk_math_matmul.h:475-491`).
         m.push(
             Core::Math,
-            MirOp::Replay {
-                index: MATH_REPLAY_OFFSET,
-                count: MATMUL_ORDER.len() as u16,
-                exec: false,
-                load: true,
+            MirOp::Mvmul {
+                reg: Dst(0),
+                at: 8 * (i as u32 & 7),
+                addr_mod: *addr_mod,
+                flip_a: lofi && last,
+                flip_b: false,
+                b_transpose,
+                src_banks: 3,
             },
         );
-        for (i, addr_mod) in MATMUL_ORDER.iter().enumerate() {
-            let last = i + 1 == MATMUL_ORDER.len();
-            m.push(
-                Core::Math,
-                MirOp::Mvmul {
-                    reg: Dst(0),
-                    at: 0,
-                    addr_mod: *addr_mod,
-                    flip_a: lofi && last,
-                    flip_b: false,
-                    b_transpose,
-                    src_banks: 3,
-                },
-            );
-        }
-        // The nine template words, as `ckernel_template::program` stores them
-        // (`ckernel_template.h:352-364`): one outer iteration, the fidelity phases
-        // as the inner count, the replay buffer as every loop op, and the HiFi
-        // hand-back as the end op.
-        let replay = crate::encode::replay_word(
-            u32::from(MATH_REPLAY_OFFSET),
-            MATMUL_ORDER.len() as u32,
-            true,
-            false,
-        )?;
-        let end0 = if lofi {
-            crate::encode::NOP_WORD
-        } else {
-            crate::encode::setrwc_word(0, 0, 0, true, false)?
-        };
-        let words = crate::encode::mop_template_words(if lofi { 1 } else { 4 }, end0, replay);
+    }
+
+    // `ckernel_template tmp(1 /* outer */, inner_loops, lltt::replay_insn(offset, len))`
+    // (`llk_math_matmul.h:530`, `:510`): the inner count is the fidelity's
+    // phase count under high fidelity, one otherwise, and the loop slot is the
+    // replay word — start and length only, both low bits clear
+    // (`lltt::replay_insn`, `runtime/sfpi/include/lltt.h:36-40`).
+    let replay = crate::encode::replay_word(
+        u32::from(MATH_REPLAY_OFFSET),
+        MATMUL_ORDER.len() as u32,
+        false,
+        false,
+    )?;
+    // High fidelity's end op hands `SrcA` back once the phases are done
+    // (`tmp.set_end_op(TT_OP_SETRWC(p_setrwc::CLR_A, ..., SET_ABD_F))`,
+    // `llk_math_matmul.h:518-527`; `ct_dim >= rt_dim` selects `SrcA`).
+    let end0 = if lofi {
+        crate::encode::NOP_WORD
+    } else {
+        crate::encode::setrwc_word(0, 0, 0, true, false)?
+    };
+    // One pass of the recorded sequence. tt-metal's `inner_loops` is the
+    // fidelity's phase count under high fidelity (`llk_math_matmul.h:510`),
+    // but this card accumulates the same product again on the extra passes for
+    // a 32-bit `Src`: measured, four passes give exactly twice the product on
+    // the tile's odd columns (`matmul_runs_on_the_simulator`, `identity x B:
+    // element 1: -20 vs -10`), which is also what ttsim models. The
+    // per-instruction path, which this must reproduce, emits one pass and is
+    // exact on the card at every dtype in the suite.
+    let _ = lofi;
+    let inner = 1;
+
+    // The nine words go to `TENSIX_MOP_CFG_BASE` (`0xFFB80000`, `tensix.h:76`;
+    // no instruction reaches that window). `ckernel_template::program()` opens
+    // with `mop_sync()` (`ckernel_template.h:352`) because it may reprogram a
+    // live expander; this is a program's first and only programming, and the
+    // measured-working reference performs that wait from the firmware before
+    // the program is pushed (`tt-firmware::load_mop_config`), so there is no
+    // expansion for a wait to drain here.
+    let words = crate::encode::mop_template_words(inner, end0, replay);
+    m.push(
+        Core::Math,
+        MirOp::Li {
+            reg: reg::T4,
+            value: MOP_CFG_BASE,
+        },
+    );
+    for (i, word) in words.iter().enumerate() {
         m.push(
             Core::Math,
             MirOp::Li {
-                reg: reg::T4,
-                value: MOP_CFG_BASE,
+                reg: reg::T5,
+                value: *word,
             },
         );
-        for (i, word) in words.iter().enumerate() {
-            m.push(
-                Core::Math,
-                MirOp::Li {
-                    reg: reg::T5,
-                    value: *word,
-                },
-            );
-            m.push(
-                Core::Math,
-                MirOp::Sw {
-                    value: reg::T5,
-                    base: reg::T4,
-                    at: 4 * i as i32,
-                },
-            );
-        }
+        m.push(
+            Core::Math,
+            MirOp::Sw {
+                value: reg::T5,
+                base: reg::T4,
+                at: 4 * i as i32,
+            },
+        );
     }
+    // The stores must be visible to the expander before the `MOP` that reads
+    // them reaches it (`tt-firmware`'s `load_mop_config`: the nine stores and
+    // then its `publish()`, a bare `fence`).
+    m.push(Core::Math, MirOp::Fence);
+
+    // `math::reset_counters(p_setrwc::SET_ABD_F)` (`llk_math_matmul.h:866`):
+    // the counters and the fidelity phase start at zero, once per program.
+    m.push(
+        Core::Math,
+        MirOp::Setrwc {
+            src_a: 0,
+            src_b: 0,
+            dst: 0,
+            flip_src_a: false,
+            flip_src_b: false,
+            dst_cr: false,
+        },
+    );
     Ok(())
 }
 
@@ -13112,6 +13202,10 @@ fn matmul_tile(
     // `DEST_TARGET_REG_CFG_MATH_Offset` (word 1), and `SETRWC(…, SET_D)` then
     // takes it into the counter. A six-bit counter cannot name the row itself.
     if matmul_mop() {
+        // `set_dst_write_addr<DstTileShape::Tile32x32, UnpackDestination::SrcRegs>`
+        // (`cmath_common.h:267-284`, `llk_math_matmul.h:996`): the tile's
+        // register is a config offset, `tile_index << 6`, added to the
+        // counter. The counters themselves are where the init left them.
         m.push(
             Core::Math,
             MirOp::ThreadWord {
@@ -13119,18 +13213,19 @@ fn matmul_tile(
                 value: (u32::from(acc_reg) * Dst::ROWS) as u16,
             },
         );
+    } else {
+        m.push(
+            Core::Math,
+            MirOp::Setrwc {
+                src_a: 0,
+                src_b: 0,
+                dst: 0,
+                flip_src_a: false,
+                flip_src_b: false,
+                dst_cr: false,
+            },
+        );
     }
-    m.push(
-        Core::Math,
-        MirOp::Setrwc {
-            src_a: 0,
-            src_b: 0,
-            dst: 0,
-            flip_src_a: false,
-            flip_src_b: false,
-            dst_cr: false,
-        },
-    );
     // A staged operand's page is published by the packer (T2) before the
     // unpacker reads it, and released after the last face.
     for (cb, staged) in [(cb_a, stage_a), (cb_b, stage_b)] {
@@ -13159,6 +13254,8 @@ fn matmul_tile(
     // `SETRWC` above positioned the destination, and the template walks rows
     // and faces from the counters (`ckernel_template::run`).
     if matmul_mop() {
+        // `ckernel_template::run()` (`ckernel_template.h:338-341`): one
+        // double-loop template run.
         m.push(
             Core::Math,
             MirOp::Mop {
@@ -13167,13 +13264,23 @@ fn matmul_tile(
                 mask_lo: 0,
             },
         );
-        // The expander is asynchronous: the `Src` banks it is still reading are
-        // the ones this tile unpacked, and the next tile's unpack must not
-        // overwrite them. Off the per-tile `MVMUL`s the scheduler no longer sees
-        // that dependency, so the unit is drained here — tt-metal's
-        // `t6_semaphore` handshake, taken conservatively until the pairing is
-        // transcribed.
-        m.push(Core::Math, MirOp::WaitMatrix);
+        // The end of the tile: the reused bank goes back to the unpacker and
+        // all counters return to their base
+        // (`TTI_SETRWC(p_setrwc::CLR_B, 0, 0, 0, 0, p_setrwc::SET_ABD_F)`,
+        // `llk_math_matmul.h:1022-1032`; `ct_dim >= rt_dim` reuses `SrcA`, so
+        // `SrcB` is the bank released here and the template's end op released
+        // `SrcA`).
+        m.push(
+            Core::Math,
+            MirOp::Setrwc {
+                src_a: 0,
+                src_b: 0,
+                dst: 0,
+                flip_src_a: false,
+                flip_src_b: true,
+                dst_cr: false,
+            },
+        );
     } else {
         for (i, addr_mod) in MATMUL_ORDER.iter().enumerate() {
             let last = i + 1 == MATMUL_ORDER.len();

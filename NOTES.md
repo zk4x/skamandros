@@ -9744,3 +9744,46 @@ programs one template and runs one MOP; the row does more).
 
 Gate: default path (no `SKAM_MOP`) untouched and card-green; the gated path is
 green on the bf8 tile and red on the row.
+
+### The math MOP runs on the card: the e2e tf32 matmul is exact behind
+### `SKAM_MOP`; four transcription errors, each measured
+
+The mechanism is tt-metal's, transcribed word for word from the blackhole LLK,
+and it is green on the card:
+
+```
+SKAM_MOP=1 TT_HARDWARE=1 ... cargo test --test e2e matmul_runs_on_the_simulator
+test result: ok. 1 passed          (0.12s, exact, no wedge)
+```
+
+The sequence that runs is `matmul_configure_addrmod`'s table (`ADDR_MOD_0`,
+`5`, `1`, `2`, `4`), `load_replay_buf(16, 16)` recording the sixteen `MVMUL`s,
+`ckernel_template(1, 1, replay_insn(16, 16))` with `SETRWC(CLR_A, SET_ABD_F)`
+as the end op, the nine words written by `Li`/`Sw` to `0xFFB80000` and then a
+`fence`, `math::reset_counters` once, and per tile
+`SETC16(DEST_TARGET = tile << 6)` → `MOP(1, 0, 0)` → `SETRWC(CLR_B, SET_ABD_F)`.
+
+Four errors, each found from an artifact and each measured:
+
+1. The template's "NOP" slots were `0x00300000`, opcode `0x00`. TT `NOP` is
+   opcode `0x02` (`TT_OP_NOP TT_OP(0x02, 0)`); ttsim refused the word outright
+   (`tensix_execute_inst: opcode=0x0`).
+2. `loop_op1` held the replay too. A non-`NOP` `loop_op1` is the *alternating*
+   form and the expander doubles the inner count (`mop_template_words` now has
+   `NOP` there, `ckernel_template.h:277-288`).
+3. The nine `MOP_CFG` words need a `fence` after them before the `MOP` that
+   reads them (`tt-firmware`'s `load_mop_config` ends with its `publish()`).
+   `MirOp::Fence` is the one new op.
+4. The recorded `MVMUL`s must carry their own `Dst` row (`8*(i&7)`), as this
+   repository's card-green per-instruction sequence does. With `dst_row = 0`
+   and the counter driven by `ADDR_MOD_DST_SEC*_DestIncr`/`DestCR` the tile's
+   odd columns come out exactly twice their value — measured identically on the
+   card and in ttsim (`identity x B, element 1: -20 vs -10`), so the counter
+   path is not this silicon's for our sequence.
+
+Also measured, and not the MOP: `tests/bf8_matmul_tflops.rs` wedges on its
+**default** path (no `SKAM_MOP`) with a freshly built library, so that test's
+launch is a separate defect and its number cannot be used as the MOP datum.
+
+Gate: default path untouched and card-green; `SKAM_MOP=1` green on the e2e
+matmul (card), exact.

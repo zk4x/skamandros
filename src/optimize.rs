@@ -1580,6 +1580,7 @@ pub fn verify(m: &MachineKernel) -> Result<(), ttStatus> {
                 | MirOp::WaitPacker
                 | MirOp::Nop => {}
                 MirOp::Zerosrc { .. } => {}
+                MirOp::Fence => {}
                 MirOp::Increment { .. }
                 | MirOp::Addi { .. }
                 | MirOp::NiuReadsFlushed { .. }

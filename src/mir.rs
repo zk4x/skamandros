@@ -597,6 +597,11 @@ pub enum MirOp {
     /// counter values are four-bit, and 16 does not fit); the ISA has the
     /// dedicated increment, and `SrcBVal` is only four bits wide.
     Incrwc { src_a: u32, src_b: u32, dst: u32 },
+    /// `fence`: a full memory fence on this RISC core. Needed where a store
+    /// must land before a later store reaches another unit — the nine
+    /// `MOP_CFG` words before the `MOP` that reads them (`tt-firmware`'s
+    /// `load_mop_config` ends with its `publish()`, a bare `fence`).
+    Fence,
     /// One whole `SETC16` `ThreadConfig` word (address and value).
     ThreadWord { addr: u16, value: u16 },
     /// Wait until the Matrix Unit has drained.
@@ -1545,6 +1550,7 @@ fn write_op(f: &mut dyn fmt::Write, op: &MirOp) -> fmt::Result {
         MirOp::SemGet { sem } => write!(f, "semget {sem}"),
         MirOp::SemWaitFree { sem } => write!(f, "semwaitfree {sem}"),
         MirOp::TensixSync => write!(f, "tensixsync"),
+        MirOp::Fence => write!(f, "fence"),
         MirOp::L1Post { at } => write!(f, "l1post {at:#x}"),
         MirOp::L1WaitFree { at } => write!(f, "l1waitfree {at:#x}"),
         MirOp::L1Wait { at } => write!(f, "l1wait {at:#x}"),
