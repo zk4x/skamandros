@@ -9594,3 +9594,27 @@ unpack (four publications per tile), and the remaining work is that pairing:
 keep the baseline's unpack, replace only its `mvmul_group` with tt-metal's
 16-`MVMUL` order, and pick the destination mapping on the card. The tree is back
 at the card-green baseline (`77aa10d46`).
+
+### The face walk needs the counters set once and not re-named, and its write
+### placement is still wrong; the two card datums
+
+The face-granular unpack under the tile-granular math needs
+`AddrMode 0b00010001` to own the walk, which means `UNPACR` must not re-name
+the counters: the encoder emitted `SETADCXX`+`SETADCZW` before every `UNPACR`,
+so each of the four transfers reset the read face to 0 and the tile read face 0
+four times. Card datum before the fix: the product was **uniformly doubled**
+(`identity x B` element 0 = `-22.0` for `-11.0`; `bf16` element 1 = `4.0` for
+`2.0`).
+
+With the counter naming left to the caller (`addr_mode != 0` means the
+instruction walks them), the values change but are still wrong:
+`identity x B` element 1 = `-90.0` for `-10.0`, `bf16` element 1 = `-70.0` for
+`1.0`. So the read walk is now driven by the instruction and the **write**
+placement is not: the write face is `Dest + ch1` with `Zstride` one face and
+`add_dest_addr_cntr` on, and that pairing has not been got right.
+
+The simulator cannot help here: ttsim refuses `UNP1_ADD_DEST_ADDR_CNTR`
+(`tensix_cfg_wr32: reg=62`), a sim gap rather than a red, so this seam is
+card-only.
+
+Both changes are reverted; the tree is the card-green baseline (`77aa10d46`).
