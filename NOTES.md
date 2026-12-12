@@ -9720,3 +9720,27 @@ The row program does not compile behind the gate yet: `math 320: SETRWC 0/0/64`
 possible inside one 64-row register (the field is six bits), while the row's
 block has several accumulators; tt-metal walks them with `INCRWC` `CR_D`
 between tiles rather than setting the counter. That is the next unit.
+
+### The MOP is green on the bf8 tile and still wedges the row: two hypotheses
+### dead, and `mop_sync` is a store, not an instruction
+
+- bf8 card test with `SKAM_MOP=1`: **green, exact, 0.098 ms / 20.6 TFLOP/s**.
+- the row program with `SKAM_MOP=1`: wedges on the first launch, always at
+  `0x4085c`.
+- Adding a per-tile `WaitMatrix` after the `MOP` (hypothesis: the scheduler lost
+  the math→unpack dependency once the `MVMUL`s moved out of the tile body) does
+  not change the outcome: dead.
+- Positioning the tile with `DEST_TARGET_REG_CFG_MATH_Offset` (word 1, as
+  tt-metal's `set_dst_write_addr` does, `cmath_common.h:340-364`) replaced the
+  six-bit `SETRWC` value that could not compile; the row now launches and
+  wedges rather than failing to compile. Blackhole's word is also 1
+  (`tt-1xx/blackhole/cfg_defines.h:30`), so the address is right.
+
+`ckernel.h:237-240`: `mop_sync()` is `store_blocking(&pc_buf_base[2], 0)` — a
+blocking RISC store, not an ISA instruction, so `ckernel_template::program`'s
+head is a store we do not emit. Programming a template while a previous MOP is
+still expanding is the remaining structural candidate for the row (the bf8 test
+programs one template and runs one MOP; the row does more).
+
+Gate: default path (no `SKAM_MOP`) untouched and card-green; the gated path is
+green on the bf8 tile and red on the row.

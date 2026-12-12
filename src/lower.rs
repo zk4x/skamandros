@@ -4195,6 +4195,10 @@ fn matmul_config(m: &mut MachineKernel, b_transpose: bool, lofi: bool) -> Result
 /// (`ckernel::math::replay_buf_offset`, `cmath_common.h:29`).
 const MATH_REPLAY_OFFSET: u16 = 16;
 
+/// `DEST_TARGET_REG_CFG_MATH_Offset`'s config word
+/// (`cfg_defines.h:31`, the address tt-metal's `set_dst_write_addr` writes).
+const DEST_TARGET_REG_CFG_MATH_OFFSET: u16 = 1;
+
 /// The math MOP is probed behind `SKAM_MOP`: the expander has no host-side
 /// oracle (ttsim refuses a recorded range) and has wedged the card, so the
 /// default path stays the per-instruction sequence until it is proven.
@@ -13103,12 +13107,25 @@ fn matmul_tile(
     // source counters start a tile at 0 (tt-metal's `reset_counters`,
     // `llk_math_matmul.h:898`). The destination is carried by each
     // instruction's row, so the counter stays at 0.
+    // tt-metal's `set_dst_write_addr` (`cmath_common.h:340-364`): the tile's
+    // `Dst` row is a config offset, `tile_index << 6`, written to
+    // `DEST_TARGET_REG_CFG_MATH_Offset` (word 1), and `SETRWC(…, SET_D)` then
+    // takes it into the counter. A six-bit counter cannot name the row itself.
+    if matmul_mop() {
+        m.push(
+            Core::Math,
+            MirOp::ThreadWord {
+                addr: DEST_TARGET_REG_CFG_MATH_OFFSET,
+                value: (u32::from(acc_reg) * Dst::ROWS) as u16,
+            },
+        );
+    }
     m.push(
         Core::Math,
         MirOp::Setrwc {
             src_a: 0,
             src_b: 0,
-            dst: u32::from(acc_reg) * Dst::ROWS,
+            dst: 0,
             flip_src_a: false,
             flip_src_b: false,
             dst_cr: false,
@@ -13150,6 +13167,13 @@ fn matmul_tile(
                 mask_lo: 0,
             },
         );
+        // The expander is asynchronous: the `Src` banks it is still reading are
+        // the ones this tile unpacked, and the next tile's unpack must not
+        // overwrite them. Off the per-tile `MVMUL`s the scheduler no longer sees
+        // that dependency, so the unit is drained here — tt-metal's
+        // `t6_semaphore` handshake, taken conservatively until the pairing is
+        // transcribed.
+        m.push(Core::Math, MirOp::WaitMatrix);
     } else {
         for (i, addr_mod) in MATMUL_ORDER.iter().enumerate() {
             let last = i + 1 == MATMUL_ORDER.len();
