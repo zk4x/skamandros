@@ -10538,3 +10538,41 @@ Also settled while checking: the staged `SETDMAREG`+`WRCFG` form *is* used in
 tt-metal, by the packer, fenced as "the SETDMAREG write … retires before WRCFG
 reads it" (`cpack_common.h:729-738`). It is used for **no** unpack base, so the
 unpack role keeps only the scalar store and the packer keeps the staged form.
+
+### The compiled tt-metal kernel is in the JIT cache; the `SETC16` switch was landing in the math stream
+
+The instruction check no longer rests on reading headers. tt-metal's JIT leaves
+each compiled kernel under `~/.cache/tt-metal-cache/<hash>/kernels/.../trisc{0,1,2}/trisc*.elf`,
+and `runtime/sfpi/compiler/bin/riscv-tt-elf-objdump -d` decodes the Tensix ops
+(`ttunpacr`, `ttstallwait`, `ttmop`, `ttsemget`, `ttsetc16`, ...). A kernel whose
+`chlkc_math.cpp` calls `matmul_block` (cache hash
+`12383711676466054585/.../2146881676041676907`) gives the exact per-call body:
+
+```
+lw/andi 254/bnez         wait_for_next_context(2)
+sw a,304(base) ; sw b,496(base)      cfg[76], cfg[124]   (ctx0; ctx1 = 308/500 = 77/125)
+sw zero,52(sem)          semaphore_post (L1 access store, not SEMPOST)
+ttstallwait 8,1024       STALLWAIT(B3,C10)
+ttunpacr SrcB
+sw 0x10000000            TT_MOP(0, ct-1, zmask)
+ttsemget 32              t6_semaphore_get, t6_sem(5) = 1<<5
+ttsetc16 41,257|0        switch_config_context
+```
+
+Ours matched every op but the last two positions: the pass inserted the
+`SETC16` at the *head* of the next call's address build, and it copied the core
+of whatever op sat at that flat index — which is a **math** op, so the unpacker's
+context switch was emitted into the math stream and never executed by the unpack
+thread. That is the card's odd-column-zero seam (pages 1/3/5/7) surviving the
+scalar store: the unpacker stayed in context 0 while the base words were written
+for context 1, and `MOP` mask `0xff` ran the context-1 replay over a stale base.
+
+Fix (`optimize::unpack_context`): the switch is anchored after the *previous
+call's* `SEMGET` and carries that call's core. ttsim: **142 passed, 0 failed, 49
+ignored**. Card `a_block_matmuls_bf8_two_by_four` still reports pages 1/3/5/7
+`exp 0x00 mant 0x00` (`/tmp/opencode/card-20261212T180804-318320.log`), so this
+seam is not the whole of it.
+
+Also found: a shipped nn kernel cannot be rebuilt here — the current tree's
+`ckernel_ops.h` needs `__builtin_rvtt_ttinsn`, which neither installed sfpi
+(7.52.0, 7.83.0) provides, so the cache is the only source.

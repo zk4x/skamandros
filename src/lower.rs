@@ -5061,6 +5061,40 @@ fn emit_cb_base(
             },
         );
     }
+    // The two-operand matmul paths write the base the way tt-metal's
+    // `_llk_unpack_configure_addresses_` does — **one scalar store** into the
+    // `Config` word (`llk_unpack_common.h:366-376`) — and the wait after it is
+    // `TTI_STALLWAIT(p_stall::STALL_UNPACK, p_stall::TRISC_CFG)`: block B3,
+    // condition C10, "the RISCV T core … has a memory read-request or
+    // write-request against Tensix GPRs or Tensix configuration … not yet
+    // processed", whose note is this case (`STALLWAIT.md`, C10). The pair
+    // carries the RISC-side `wait_for_next_context(2)` and the `SEMGET` that
+    // holds the credit until the unpacker drains (`stored` callers).
+    //
+    // The packer is a different instruction in tt-metal: `SETDMAREG` into its
+    // GPR and `WRCFG`, fenced because "the SETDMAREG write … retires before
+    // WRCFG reads it" (`cpack_common.h:729-738`), which is the staged form
+    // below. No unpack base uses it, so a single-base unpack write keeps the
+    // staged form only while its path has a drain instead of the protocol.
+    if unpack_unit.is_some() && !wait {
+        m.push(
+            core,
+            MirOp::Li {
+                reg: reg::T2,
+                value: (<tt_isa::arch::blackhole::Blackhole as tt_isa::arch::Arch>::TENSIX_CFG_BASE
+                    + 4 * u64::from(cfg)) as u32,
+            },
+        );
+        m.push(
+            core,
+            MirOp::Sw {
+                value: reg::T0,
+                base: reg::T2,
+                at: 0,
+            },
+        );
+        return Ok(());
+    }
     m.push(
         core,
         MirOp::SetDmaReg {
@@ -5203,6 +5237,24 @@ fn unpack_bases_together(
     // two contexts in flight (`llk_unpack_AB_matmul.h:389-427`).
     push_unpack_base_quiet(m, a.0, 1, a.1, a.2)?;
     push_unpack_base_quiet(m, b.0, 0, b.1, b.2)?;
+    use tt_isa::arch::blackhole::backend::block;
+    // tt-metal's call order: both stores, then `semaphore_post`, then **one**
+    // `TTI_STALLWAIT(p_stall::STALL_UNPACK, p_stall::TRISC_CFG)` (B3, C10)
+    // before the `UNPACR` (`_llk_unpack_AB_matmul_`,
+    // `llk_unpack_AB_matmul.h:389-427`).
+    m.push(
+        Core::Unpack,
+        MirOp::SemPostBare {
+            sem: SEM_UNPACK_SYNC,
+        },
+    );
+    m.push(
+        Core::Unpack,
+        MirOp::Stallwait {
+            block: block::UNPACKER,
+            cond: 1 << 10,
+        },
+    );
     cache[1] = Some(a);
     cache[0] = Some(b);
     Ok(())
@@ -14031,12 +14083,6 @@ fn matmul_block_mop(
                 (cb_a, pa, extra_a),
                 (cb_b, pb, extra_b),
             )?;
-            m.push(
-                Core::Unpack,
-                MirOp::SemPostBare {
-                    sem: SEM_UNPACK_SYNC,
-                },
-            );
             m.push(
                 Core::Unpack,
                 MirOp::UnpacrWord {

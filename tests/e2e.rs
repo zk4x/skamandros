@@ -9894,13 +9894,6 @@ fn the_benchmark_row_runs_at_its_own_tiling() {
             }
         }
     }
-    assert!(
-        bad_count == 0,
-        "{bad_count} page(s) are not {expected}:\n{}",
-        bad.join("\n")
-    );
-    assert!(pages.next().is_none(), "the output has no extra page");
-
     let flops = 2.0 * (m * n * k) as f64;
     eprintln!(
         "tt-metal row at its tiling ({NX}x{NY} columns): {m}x{n}x{k}, bf8 LoFi, \
@@ -9908,6 +9901,14 @@ fn the_benchmark_row_runs_at_its_own_tiling() {
         each.as_secs_f64() * 1e3,
         flops / each.as_secs_f64() / 1e12
     );
+
+    assert!(
+        bad_count == 0,
+        "{bad_count} page(s) are not {expected}:\n{}",
+        bad.join("\n")
+    );
+    assert!(pages.next().is_none(), "the output has no extra page");
+
 }
 
 /// The figure is the harness's, so it is the *launch* rate: `ttLaunch` is on
