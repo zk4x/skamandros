@@ -10963,3 +10963,46 @@ is above the `t_dim` body) wedges `generation 1`. With one `UNPACR` per row the
 second row's unpack has no credit of its own, so the get must stay per row:
 tt-metal can pay one per trip only because its row walk is inside the MOP's
 address modifier, not a second `UNPACR`.
+
+### `SKAM_MOP` folded away: the MOP path is the default (owner, 2026-12-13)
+
+The env gate existed only because the MOP path was unfinished ("default path
+untouched and card-green", above); the owner ordered the fold into the stream
+work ("if SKAM_MOP makes it match tt-metal better, why is it env var?" ->
+"yes, fold it into that"). `matmul_mop()` and the `SKAM_MOP` read are deleted;
+`matmul_block_mop` is unconditional on its shape terms, `matmul_tile` dispatches
+straight to `matmul_tile_mop`, and `matmul_tile_faces` (the per-face
+per-instruction walk, single caller) is deleted with its dispatch. The row's
+default stream is byte-identical to the flagged one (123 unpack words, first
+divergence from ttnn at word 21, unchanged by the fold).
+
+What the fold exposed — these were the flag path's failures all along, now the
+default suite's, each with its datum (`TT_METAL_SIMULATOR=vendor`,
+`AGENT=1 cargo test --test e2e <name> -- --exact --test-threads=1`):
+
+- `a_block_accumulator_matmuls_two_by_two` — **now green** (was the recorded
+  clean-HEAD red: `sem5` overflow abort).
+- `a_matmul_accumulates_over_a_k_loop` — wrong value, `k loop, element 0 at
+  (0,0)` (`e2e.rs:6847`). The k-loop accumulate seam; the row's own structure
+  (`a_k=4`) and the prime suspect for its 492 wrong pages.
+- `a_computed_matmul_operand_is_staged_into_a_page` — wrong value, `got 5,
+  want -5` (a negated staged operand, sign lost).
+- `a_fused_matmul_transpose_runs_on_the_simulator` — wrong value, `got -5,
+  want -4` (the matmulT single-tile path through `matmul_tile_mop`).
+- `a_pack_written_rmw_ring_with_a_matmul_addend_returns_each_page` — wrong
+  values on every page (`page 0: got 1 want 2`).
+- `a_block_matmul_is_the_same_product` — wrong value, `tile (0,0) element 1`.
+- `a_block_matmuls_bf8_two_by_four`, `a_blocked_matmul_is_the_same_product`,
+  `a_blocked_matmul_runs_on_one_tile` — **named refusal**, not a wrong value:
+  `TT_ERROR_ARGUMENT: parameter declares 1044480 bytes (960 pages) but the
+  striped allocation holds 16` after `N parameter page index(es) did not fold` —
+  the MOP lowering leaves param-derived page indices unfolded, so the ABI
+  derives the whole-tensor extent.
+
+Next unit, forced by the red suite: the k-loop accumulation in the MOP form
+(`a_matmul_accumulates_over_a_k_loop` red first, then fix) — the recorded
+`MATMUL_ORDER` template ends in `ADDR_MOD_5` whose table clears `Dest`
+(`matmul_config`), so each template run restarts the accumulator instead of
+accumulating across k trips; the per-face path carried no such clear and was
+the green default. ttnn's math MOP accumulates across k (its end op is
+`SETRWC(CLR_A, SET_ABD_F)`, `Dest` untouched, `llk_math_matmul.h:1022-1032`).

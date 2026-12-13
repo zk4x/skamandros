@@ -3367,7 +3367,7 @@ fn lower_with(k: &Kernel, data_base: u32, target: Target) -> Result<MachineKerne
                 // `_llk_math_matmul_init_`, once per block, immediately before
                 // it (`llk_math_matmul.h:866`).
                 matmul_config(&mut m, b_transpose, dt_a.is_packed() && dt_b.is_packed())?;
-                if matmul_mop() && !programmed {
+                if !programmed {
                     // The two templates are programmed once, at the head of
                     // the program, and never inside a loop again: `MopCfg` is
                     // write-only state the expander samples during an
@@ -3413,12 +3413,7 @@ fn lower_with(k: &Kernel, data_base: u32, target: Target) -> Result<MachineKerne
                 let contiguous_acc = acc_regs
                     .windows(2)
                     .all(|w| w[0].0 + 1 == w[1].0);
-                let block_mop = matmul_mop()
-                    && reuse_a
-                    && !b_transpose
-                    && !stage_a
-                    && !stage_b
-                    && contiguous_acc;
+                let block_mop = reuse_a && !b_transpose && !stage_a && !stage_b && contiguous_acc;
                 if block_mop {
                     matmul_block_mop(
                         &mut m,
@@ -4311,13 +4306,10 @@ fn matmul_config(m: &mut MachineKernel, b_transpose: bool, lofi: bool) -> Result
     // payload's only positioning: its `MVMUL`s carry `dst_row = 0` and the
     // unit's counter walks the tile, eight rows an instruction, reloading
     // from the checkpoint at `ADDR_MOD_4` and clearing at `ADDR_MOD_5`
-    // (`llk_math_matmul.h:83-135`). The per-instruction path (no `SKAM_MOP`)
-    // positions each `MVMUL` by its own `dst_row` instead, which is this
-    // repository's sequence and is left as it is.
+    // (`llk_math_matmul.h:83-135`).
     // The destination fields belong to the counter-driven form only; the
-    // per-instruction path carries each row in the `MVMUL` itself.
-    // The recorded words carry their `Dst` row (`at = 8*(i&7)`), exactly as
-    // the per-instruction path emits them, so the destination fields stay at
+    // recorded words carry their `Dst` row (`at = 8*(i&7)`), exactly as
+    // a per-instruction form would emit them, so the destination fields stay at
     // zero: the row is in the instruction, not in the unit's counter.
     for (ab, dst) in [
         // `ADDR_MOD_0`: `srcb += 8`, `dest += 8`.
@@ -4670,13 +4662,6 @@ const MATH_REPLAY_OFFSET: u16 = 16;
 /// `DEST_TARGET_REG_CFG_MATH_Offset`'s config word
 /// (`cfg_defines.h:31`, the address tt-metal's `set_dst_write_addr` writes).
 const DEST_TARGET_REG_CFG_MATH_OFFSET: u16 = 1;
-
-/// The math MOP is probed behind `SKAM_MOP`: the expander has no host-side
-/// oracle (ttsim refuses a recorded range) and has wedged the card, so the
-/// default path stays the per-instruction sequence until it is proven.
-fn matmul_mop() -> bool {
-    std::env::var_os("SKAM_MOP").is_some()
-}
 
 /// tt-metal's fidelity phase count for a product of these two dtypes
 /// (`matmul_device_operation.cpp:3412-3421`): `LoFi` is one phase for a packed
@@ -13662,266 +13647,6 @@ endloop
     }
 }
 
-/// One `32x32` tile's product, tt-metal's `matmul_tiles`: A's four faces and
-/// B's, the Matrix Unit's fidelity phases, and the accumulator tile the result
-/// is added into. A block matmul is this sequence repeated per tile.
-#[allow(clippy::too_many_arguments)]
-/// One tile of a `matmul`, into `acc_reg`: A's page and B's page at the
-/// addresses given, the eight `MVMUL`s of the two fidelity phases and the two
-/// `SrcB` halves, the address-modifier bank it walks with, and the `Src` rows
-/// reset. `finish` emits the hand-back the last tile of the product owes the
-/// packer and the staged operands; a tile loop over K emits it once, after the
-/// loop, so the loop body is only the tile itself.
-#[allow(clippy::too_many_arguments)]
-fn matmul_tile_faces(
-    m: &mut MachineKernel,
-    cb_a: Cb,
-    stage_a: bool,
-    page_a: u32,
-    extra_a: Option<u8>,
-    cb_b: Cb,
-    stage_b: bool,
-    page_b: u32,
-    extra_b: Option<u8>,
-    acc_reg: Dst,
-    dt_a: DType,
-    dt_b: DType,
-    b_transpose: bool,
-    finish: bool,
-) -> Result<(), ttStatus> {
-    // Scratch for `mvmul_group`, which emits a run of math ops: the
-    // run is appended to the one IR as it is produced.
-    let mut math_scratch: Vec<MirOp> = Vec::new();
-    // The page each unpacker is already pointed at (unit 1 = A, unit 0 = B).
-    let mut base_cache: [Option<(Cb, u32, Option<u8>)>; 2] = [None, None];
-    // The unpack config each unit is already carrying.
-    let mut cfg_cache: [Option<MirOp>; 2] = [None, None];
-    // Both operands packed (`Bfp8_b`/`Bfp4_b`) is tt-metal's BFLOAT8_B row:
-    // LoFi, one fidelity phase, not four (`GEMM_FLOPS.md:281`). A mixed
-    // product (a `bf16` activation by an `bf8` weight) is not that row: the
-    // single phase would truncate the wider operand's mantissa, so it keeps
-    // HiFi4.
-    let lofi = dt_a.is_packed() && dt_b.is_packed();
-    // The Matrix Unit writes the accumulator's rows; `reg_sync`
-    // places the wait for a packer that still reads them.
-    // The Matrix Unit's address modifiers, fidelity phase and row
-    // counters are this thread's `ThreadConfig` and RWC state. Every
-    // word goes out as a whole `SETC16`, so an entry carrying several
-    // fields of one word is composed here.
-    for entry in [
-        vec![(thread::ADDR_MOD_AB_SEC0_SrcAIncr, 0u16)],
-        vec![(thread::ADDR_MOD_DST_SEC0_DestIncr, 0)],
-        vec![(thread::ADDR_MOD_AB_SEC1_SrcAIncr, 0)],
-        vec![(thread::ADDR_MOD_DST_SEC1_FidelityIncr, 1)],
-        // End of a group's first `SrcB` half: `SrcB` on eight rows,
-        // phase back to 0.
-        vec![
-            (thread::ADDR_MOD_AB_SEC2_SrcBIncr, 8),
-            (thread::ADDR_MOD_AB_SEC2_SrcBClear, 0),
-        ],
-        vec![
-            (thread::ADDR_MOD_DST_SEC2_DestIncr, 0),
-            (thread::ADDR_MOD_DST_SEC2_DestCR, 0),
-            (thread::ADDR_MOD_DST_SEC2_FidelityClear, 1),
-        ],
-        // End of a group that is not the `fi`'s last: phase and
-        // `SrcB` back to 0.
-        vec![
-            (thread::ADDR_MOD_AB_SEC3_SrcBIncr, 0),
-            (thread::ADDR_MOD_AB_SEC3_SrcBClear, 1),
-        ],
-        vec![
-            (thread::ADDR_MOD_DST_SEC3_DestIncr, 0),
-            (thread::ADDR_MOD_DST_SEC3_DestCR, 0),
-            (thread::ADDR_MOD_DST_SEC3_FidelityClear, 1),
-        ],
-        // End of an `fi`: as 3, and the `Dst` acc_reg on 32 rows for
-        // the next `fi`.
-        vec![
-            (thread::ADDR_MOD_AB_SEC4_SrcBIncr, 0),
-            (thread::ADDR_MOD_AB_SEC4_SrcBClear, 1),
-        ],
-        vec![
-            (thread::ADDR_MOD_DST_SEC4_DestIncr, 32),
-            (thread::ADDR_MOD_DST_SEC4_DestCR, 0),
-            (thread::ADDR_MOD_DST_SEC4_FidelityClear, 1),
-        ],
-        vec![(thread::FIDELITY_BASE_Phase, 0)],
-    ] {
-        m.push(Core::Math, thread_word(&entry)?);
-    }
-    // Src rows and the `Dst` counter start at 0.
-    m.push(
-        Core::Math,
-        MirOp::Setrwc {
-            src_a: 0,
-            src_b: 0,
-            dst: 0,
-            flip_src_a: false,
-            flip_src_b: false,
-            dst_cr: false,
-        },
-    );
-    // The accumulator's rows are added to, never cleared: an `acc`
-    // holds whatever the program last put there, and zeroing it is a
-    // `store_to %acc from %zero` the program writes itself.
-    // One `(fi, k)` group: A's face `(fi, k)` into `SrcB`, B's two
-    // faces `(k, 0)` and `(k, 1)` into `SrcA`. The unpacker and the
-    // Matrix Unit alternate through the bank handover, so the two
-    // roles interleave by ownership, not by instruction position.
-    // A staged operand's page is published by the packer (T2) before
-    // the unpacker reads it, and released after the last face.
-    for (cb, staged) in [(cb_a, stage_a), (cb_b, stage_b)] {
-        if staged {
-            m.push(Core::Unpack, MirOp::CbWait { cb, n: 1 });
-        }
-    }
-    for fi in 0..2u32 {
-        for kk in 0..2u32 {
-            unpack_bases_together(
-                m,
-                &mut base_cache,
-                (cb_a, page_a, extra_a),
-                (cb_b, page_b, extra_b),
-            )?;
-            m.push(
-                Core::Unpack,
-                MirOp::Setadczw {
-                    w0: None,
-                    w1: None,
-                    u0: false,
-                    u1: true,
-                    z0: Some(2 * fi + kk),
-                    z1: None,
-                },
-            );
-            unpack_config_cached(
-                m,
-                &mut cfg_cache,
-                MirOp::UnpackConfig {
-                    unit: 1,
-                    to_src: true,
-                    dtype: dt_a,
-                    haloize: false,
-                    add_dest_cntr: false,
-                    ch1_z_stride: 0,
-                },
-            );
-            m.push(
-                Core::Unpack,
-                MirOp::Unpacr {
-                    unit: 1,
-                    count: FACE_ELEMENTS,
-                    flip: true,
-                    addr_mode: 0,
-                },
-            );
-            // B's first column face (`nf = 0`): with `b_transpose` the
-            // operand is read transposed, so the face at (K-face `kk`,
-            // N-face `nf`) is the untransposed page's face at (N-face
-            // `nf`, K-face `kk`) -- tt-metal's "faces 1&2 need to be
-            // swapped during read" (`llk_math_matmul.h:381-385`). The
-            // within-face half of the transpose is the unpacker's
-            // `haloize` (`_llk_unpack_AB_matmul_init_` sets
-            // `THCON_SEC0_REG2_Haloize_mode`, `llk_unpack_AB_matmul.h:261`).
-            m.push(
-                Core::Unpack,
-                MirOp::Setadczw {
-                    w0: None,
-                    w1: None,
-                    u0: true,
-                    u1: false,
-                    z0: Some(if b_transpose { kk } else { 2 * kk }),
-                    z1: None,
-                },
-            );
-            unpack_config_cached(
-                m,
-                &mut cfg_cache,
-                MirOp::UnpackConfig {
-                    unit: 0,
-                    to_src: true,
-                    dtype: dt_b,
-                    haloize: b_transpose,
-                    add_dest_cntr: false,
-                    ch1_z_stride: 0,
-                },
-            );
-            m.push(
-                Core::Unpack,
-                MirOp::Unpacr {
-                    unit: 0,
-                    count: FACE_ELEMENTS,
-                    flip: true,
-                    addr_mode: 0,
-                },
-            );
-            mvmul_group(&mut math_scratch, acc_reg, 0, b_transpose, lofi);
-            for op in math_scratch.drain(..) {
-                m.push(Core::Math, op);
-            }
-            m.push(
-                Core::Math,
-                MirOp::Mvmul {
-                    reg: acc_reg,
-                    at: 8,
-                    addr_mod: MATMUL_AM_GROUP,
-                    flip_a: true,
-                    flip_b: false,
-                    b_transpose,
-                    src_banks: 3,
-                },
-            );
-            m.push(
-                Core::Unpack,
-                MirOp::Setadczw {
-                    w0: None,
-                    w1: None,
-                    u0: true,
-                    u1: false,
-                    // B's second column face (`nf = 1`).
-                    z0: Some(if b_transpose { 2 + kk } else { 2 * kk + 1 }),
-                    z1: None,
-                },
-            );
-            m.push(
-                Core::Unpack,
-                MirOp::Unpacr {
-                    unit: 0,
-                    count: FACE_ELEMENTS,
-                    flip: true,
-                    addr_mode: 0,
-                },
-            );
-            mvmul_group(&mut math_scratch, acc_reg, 16, b_transpose, lofi);
-            for op in math_scratch.drain(..) {
-                m.push(Core::Math, op);
-            }
-            let end = if kk == 0 {
-                MATMUL_AM_GROUP
-            } else {
-                MATMUL_AM_FI
-            };
-            m.push(
-                Core::Math,
-                MirOp::Mvmul {
-                    reg: acc_reg,
-                    at: 24,
-                    addr_mod: end,
-                    flip_a: true,
-                    flip_b: true,
-                    b_transpose,
-                    src_banks: 3,
-                },
-            );
-        }
-    }
-    if finish {
-        matmul_finish(m, cb_a, stage_a, cb_b, stage_b);
-    }
-    Ok(())
-}
-
 const MATMUL_AM_PHASE: u32 = 1;
 const MATMUL_AM_HALF: u32 = 2;
 const MATMUL_AM_GROUP: u32 = 3;
@@ -14095,63 +13820,45 @@ fn matmul_tile_mop(
     // The tile's product is the recorded sequence, run by the expander: the
     // `SETRWC` above positioned the destination, and the template walks rows
     // and faces from the counters (`ckernel_template::run`).
-    if matmul_mop() {
-        // `ckernel_template::run()` (`ckernel_template.h:338-341`): one
-        // double-loop template run.
-        m.push(
-            Core::Math,
-            MirOp::Mop {
-                template: 1,
-                count: 0,
-                mask_lo: 0,
-            },
-        );
-        // The end of the tile: the reused bank goes back to the unpacker and
-        // all counters return to their base
-        // (`TTI_SETRWC(p_setrwc::CLR_B, 0, 0, 0, 0, p_setrwc::SET_ABD_F)`,
-        // `llk_math_matmul.h:1022-1032`; `ct_dim >= rt_dim` reuses `SrcA`, so
-        // `SrcB` is the bank released here and the template's end op released
-        // `SrcA`).
-        m.push(
-            Core::Math,
-            MirOp::Setrwc {
-                src_a: 0,
-                src_b: 0,
-                dst: 0,
-                flip_src_a: false,
-                flip_src_b: true,
-                dst_cr: false,
-            },
-        );
-        // `DEST_TARGET` outlives the run, and every op whose rows are baked
-        // expects the section start — that is what each such op's init does in
-        // tt-metal (`set_dest_section_base<DstStart::StartZero>`,
-        // `cmath_common.h:313-323`). Left at the tile's register, the next
-        // lane store or fill would land one tile further on.
-        m.push(
-            Core::Math,
-            MirOp::ThreadWord {
-                addr: DEST_TARGET_REG_CFG_MATH_OFFSET,
-                value: 0,
-            },
-        );
-    }
-    if false {
-        // The last word of a fidelity pass only advances the phase; the
-        // sources hand back after the final pass (`SETRWC(CLR_AB, SET_ABD_F)`,
-        // `llk_math_matmul.h:504-527`).
-        m.push(
-            Core::Math,
-            MirOp::Setrwc {
-                src_a: 0,
-                src_b: 0,
-                dst: 0,
-                flip_src_a: true,
-                flip_src_b: true,
-                dst_cr: false,
-            },
-        );
-    }
+    // `ckernel_template::run()` (`ckernel_template.h:338-341`): one
+    // double-loop template run.
+    m.push(
+        Core::Math,
+        MirOp::Mop {
+            template: 1,
+            count: 0,
+            mask_lo: 0,
+        },
+    );
+    // The end of the tile: the reused bank goes back to the unpacker and
+    // all counters return to their base
+    // (`TTI_SETRWC(p_setrwc::CLR_B, 0, 0, 0, 0, p_setrwc::SET_ABD_F)`,
+    // `llk_math_matmul.h:1022-1032`; `ct_dim >= rt_dim` reuses `SrcA`, so
+    // `SrcB` is the bank released here and the template's end op released
+    // `SrcA`).
+    m.push(
+        Core::Math,
+        MirOp::Setrwc {
+            src_a: 0,
+            src_b: 0,
+            dst: 0,
+            flip_src_a: false,
+            flip_src_b: true,
+            dst_cr: false,
+        },
+    );
+    // `DEST_TARGET` outlives the run, and every op whose rows are baked
+    // expects the section start — that is what each such op's init does in
+    // tt-metal (`set_dest_section_base<DstStart::StartZero>`,
+    // `cmath_common.h:313-323`). Left at the tile's register, the next
+    // lane store or fill would land one tile further on.
+    m.push(
+        Core::Math,
+        MirOp::ThreadWord {
+            addr: DEST_TARGET_REG_CFG_MATH_OFFSET,
+            value: 0,
+        },
+    );
     if finish {
         matmul_finish(m, cb_a, stage_a, cb_b, stage_b);
     }
@@ -14565,9 +14272,8 @@ fn matmul_block_mop(
     Ok(())
 }
 
-/// One tile of a `matmul`: tt-metal's per-face walk when the MOP is off
-/// (`matmul_tile_faces`, the card-verified sequence) and the recorded
-/// sixteen-`MVMUL` template when it is on (`matmul_tile_mop`).
+/// One tile of a `matmul`: the recorded sixteen-`MVMUL` template, run by the
+/// math `MOP` (`matmul_tile_mop`).
 #[allow(clippy::too_many_arguments)]
 fn matmul_tile(
     m: &mut MachineKernel,
@@ -14586,17 +14292,10 @@ fn matmul_tile(
     finish: bool,
     first: bool,
 ) -> Result<(), ttStatus> {
-    if matmul_mop() {
-        matmul_tile_mop(
-            m, cb_a, stage_a, page_a, extra_a, cb_b, stage_b, page_b, extra_b, acc_reg, dt_a,
-            dt_b, b_transpose, finish, first,
-        )
-    } else {
-        matmul_tile_faces(
-            m, cb_a, stage_a, page_a, extra_a, cb_b, stage_b, page_b, extra_b, acc_reg, dt_a,
-            dt_b, b_transpose, finish,
-        )
-    }
+    matmul_tile_mop(
+        m, cb_a, stage_a, page_a, extra_a, cb_b, stage_b, page_b, extra_b, acc_reg, dt_a, dt_b,
+        b_transpose, finish, first,
+    )
 }
 
 /// The end of a product's last tile: the Matrix Unit advanced the thread's
