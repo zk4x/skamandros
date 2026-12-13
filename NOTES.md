@@ -11090,3 +11090,42 @@ stride the `UNPACR(TILE)` form drives (`cunpack_common.h`'s
 `canonical_unpA_tile_x_dim_cntx` and the `FACE_DIM` walk) against our
 `Setadcx`/descriptor values; the reference's own `bmm_metal2` tf32 unpack is on
 disk at `/tmp/opencode/ttnn-cache4` for the RISC-V-side comparison.
+
+### The bf8 card benchmark is red at HEAD: the fold-era commits broke the card path
+
+Scope now: bf8 matmul to 138 TFLOP/s (owner, 2026-12-12). The perf push
+starts from `one_bf8_matmul_at_the_tt_metal_block_shape`
+(`tests/bf8_matmul_tflops.rs`, `programs/bf8_matmul_reuse.ir`), whose last
+green datum was pre-fold `SKAM_MOP=1`: **0.098 ms / 20.6 TFLOP/s, exact**
+(entry above).
+
+At HEAD (fold `80c716f9f` + cfg transcription `d7a550267`) the benchmark is
+**wrong on the card**:
+
+```
+two launches of one matmul agree (first lanes [0, 0, 128, 63, ...] vs
+[0, 0, 0, 66, ..., 128, 255, 0, 192, 11, 68])
+```
+
+- Two `ttInit: TT_ERROR_DEVICE` "wedges" reported earlier today were **not
+  device failures**: a bare `TT_HARDWARE=1 cargo test` is refused before any
+  chip access (`device.rs:1726`, `SKAM_CARD_WRAPPER` unset — only
+  `scripts/card_run.sh` sets it), and my grep had swallowed the reason line.
+  Every card run goes through the wrapper; the board was never touched.
+- `64d14aa06` (ch1 z-stride 256/dest counter, `configure_unpack_AB`) is
+  **exonerated**: the junk lanes are identical with it and with its revert
+  (`5b3cedbe2`). Two facts for the parked tf32 thread from that commit: the
+  stride formula is `datum_size_in_bytes(dst_format)` = `(fmt & 0x3)` →
+  4/2/else-1 (`ckernel_defs.h:274`), so **256 is the right stride for our
+  identity `Bfp8_b` out-format** (not 512); and the counter is one unit with
+  `Dest_cntx0/1 = 4*16` and `SRCA_SET_Base = 0x4`
+  (`cunpack_common.h:909-935`) — enabling the counter alone, with
+  `SRCA_SET_Base` still 0, is a mixed model. The revert stands until the
+  whole unit is taken together.
+- The sim cannot arbitrate this seam yet: `a_block_matmuls_bf8_two_by_four`
+  is refused at launch with the known post-fold `TT_ERROR_ARGUMENT`
+  (unfolded parameter page indices: param 4 declares 960 pages, allocation
+  holds 16), the same named refusal family recorded under the fold.
+- Bisect in flight: `encode.rs` restored from `d7a550267^` (descriptor
+  `(16,16,4)` + no throttle + two uncompress masks), one card run to split
+  the fold from the transcription.
