@@ -1548,7 +1548,7 @@ copy 32,32 %out [0] = %bo [0]
     #[test]
     fn a_copy_kernel_carries_a_quasar_program() {
         let module = compiled_for(COPY, crate::mir::Target::Quasar);
-        let quasar = module.quasar().expect("a Quasar program");
+        let quasar = module.quasar();
         let blackhole = compiled(COPY);
         assert!(!quasar.reader.is_empty(), "the reader's program");
         assert!(!quasar.writer.is_empty(), "the writer's program");
@@ -1573,7 +1573,7 @@ copy 32,32 %out [0] = %bo [0]
     #[test]
     fn a_compute_kernel_carries_quasar_compute_programs() {
         let module = compiled_for(NEG, crate::mir::Target::Quasar);
-        let quasar = module.quasar().expect("a Quasar program");
+        let quasar = module.quasar();
         assert!(!quasar.unpack.is_empty(), "the unpack hart's program");
         assert!(!quasar.math.is_empty(), "the math hart's program");
         assert!(!quasar.pack.is_empty(), "the pack hart's program");
@@ -1594,7 +1594,7 @@ copy 32,32 %out [0] = %bo [0]
     #[test]
     fn a_matmul_carries_quasar_compute_programs() {
         let module = compiled_for(DOT, crate::mir::Target::Quasar);
-        let quasar = module.quasar().expect("a Quasar program");
+        let quasar = module.quasar();
         assert!(!quasar.unpack.is_empty(), "the unpack hart's program");
         assert!(!quasar.math.is_empty(), "the math hart's program");
         assert!(!quasar.pack.is_empty(), "the pack hart's program");
@@ -1606,7 +1606,7 @@ copy 32,32 %out [0] = %bo [0]
     #[test]
     fn a_row_reduce_carries_a_quasar_program() {
         let module = compiled_for(REDUCE_ROW, crate::mir::Target::Quasar);
-        let quasar = module.quasar().expect("a Quasar program");
+        let quasar = module.quasar();
         assert!(!quasar.math.is_empty(), "the math hart's program");
     }
 

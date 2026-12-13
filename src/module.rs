@@ -196,12 +196,11 @@ impl Module {
         }
     }
 
-    /// The Quasar programs, or `None` when this module was compiled for
-    /// Blackhole.
-    pub fn quasar(&self) -> Option<&QuasarProgram> {
+    /// The Quasar programs
+    pub fn quasar(&self) -> &QuasarProgram {
         match &self.programs {
-            ModulePrograms::Quasar(p) => Some(p),
-            ModulePrograms::Blackhole(_) => None,
+            ModulePrograms::Quasar(p) => p,
+            ModulePrograms::Blackhole(_) => panic!("a Quasar launch got a module compiled for Quasar")
         }
     }
 }

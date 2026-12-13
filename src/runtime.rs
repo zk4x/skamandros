@@ -259,12 +259,7 @@ fn quasar_launch(
     params: &[u64],
     grid: [u32; 2],
 ) -> Result<(), ttStatus> {
-    let Some(program) = module.quasar() else {
-        refuse!(
-            ttStatus::TT_ERROR_UNSUPPORTED,
-            "this module was compiled for Blackhole, so a Quasar launch has no program to run; compile it with a Quasar device open"
-        );
-    };
+    let program = module.quasar();
     if program.reader.is_empty() && program.writer.is_empty() {
         refuse!(ttStatus::TT_ERROR_EMPTY_MODULE, "this Quasar program has no reader and no writer, so a launch has no movers to run");
     }

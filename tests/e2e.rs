@@ -6852,6 +6852,227 @@ fn a_matmul_accumulates_over_a_k_loop() {
     }
 }
 
+/// The k-loop fidelity probe: one run, every variant, the whole table.  A
+/// variant is the `MATMUL_ACC_LOOP` program with the trip count, the operand
+/// dtype and the inputs substituted.
+#[test]
+fn a_k_loop_probe_table() {
+    let program = |trips: usize, dtype: &str| -> String {
+        let load = format!(
+            "\
+grid 1,1
+%pa = param {dtype} {}
+%pb = param {dtype} {}
+%out = param f32 1024
+%ba = buffer {dtype} 32,32
+%bb = buffer {dtype} 32,32
+%bo = buffer f32 32,32
+%m = acc f32 32,32
+%zero = const f32 0
+store 32,32 %m = %zero
+%two = const i32 {trips}
+%step = const i32 1
+%i = loop %two
+%o = mul %i %step
+copy 32,32 %ba [0] = %pa [%o]
+copy 32,32 %bb [0] = %pb [%o]
+load 32,32 %a = %ba [0]
+load 32,32 %b = %bb [0]
+matmul %m %a %b
+endloop
+store 32,32 %bo [0] = %m
+copy 32,32 %out [0] = %bo [0]
+",
+            1024 * trips,
+            1024 * trips
+        );
+        load
+    };
+    let a: Vec<Vec<f32>> = (0..3)
+        .map(|k| {
+            (0..1024)
+                .map(|i| ((i + 97 * k) % (7 + 2 * k)) as f32 - 3.0)
+                .collect()
+        })
+        .collect();
+    let b: Vec<Vec<f32>> = (0..3)
+        .map(|k| {
+            (0..1024)
+                .map(|i| ((i + 31 * k) % (5 + 2 * k)) as f32 - 2.0)
+                .collect()
+        })
+        .collect();
+    let bytes = |v: &[f32]| -> Vec<u8> { v.iter().flat_map(|x| x.to_le_bytes()).collect() };
+    let mut cases: Vec<(&str, usize, &str, Vec<Vec<f32>>, Vec<Vec<f32>>)> = Vec::new();
+    // The stale-delivery probe: the identity pair runs FIRST in the process,
+    // with no earlier launch's pages in L1. If its junk rows still match the
+    // pattern the last-in-sequence run produced, the B page is live; if they
+    // change, the SrcB read was one launch behind.
+    let mut ident_a = vec![0.0f32; 1024];
+    for i in 0..32 {
+        ident_a[tile_index(i, i)] = 1.0;
+    }
+    let ident_b: Vec<f32> = (0..1024).map(|i| (i % 23) as f32 - 11.0).collect();
+    cases.push((
+        "tf32 identity",
+        1,
+        "tf32",
+        vec![ident_a.clone()],
+        vec![ident_b.clone()],
+    ));
+    cases.push((
+        "tf32 identity x identity",
+        1,
+        "tf32",
+        vec![ident_a.clone()],
+        vec![ident_a.clone()],
+    ));
+    // The map probe: A = I, B[r][c] = 1000 r + c, so a correct product IS B and
+    // every output cell names the B element it was built from.
+    let map_b: Vec<f32> = (0..1024)
+        .map(|i| {
+            let (r, c) = tile_rc(i);
+            (1000 * r + c) as f32
+        })
+        .collect();
+    cases.push((
+        "tf32 map",
+        1,
+        "tf32",
+        vec![ident_a.clone()],
+        vec![map_b.clone()],
+    ));
+    cases.push(("tf32 k=1", 1, "tf32", vec![a[0].clone()], vec![b[0].clone()]));
+    cases.push((
+        "tf32 k=2",
+        2,
+        "tf32",
+        vec![a[0].clone(), a[1].clone()],
+        vec![b[0].clone(), b[1].clone()],
+    ));
+    cases.push((
+        "tf32 k=2 same",
+        2,
+        "tf32",
+        vec![a[0].clone(), a[0].clone()],
+        vec![b[0].clone(), b[0].clone()],
+    ));
+    cases.push((
+        "tf32 k=3",
+        3,
+        "tf32",
+        vec![a[0].clone(), a[1].clone(), a[2].clone()],
+        vec![b[0].clone(), b[1].clone(), b[2].clone()],
+    ));
+    cases.push((
+        "bf16 k=2",
+        2,
+        "bf16",
+        vec![a[0].clone(), a[1].clone()],
+        vec![b[0].clone(), b[1].clone()],
+    ));
+    cases.push((
+        "bf16 k=2 same",
+        2,
+        "bf16",
+        vec![a[0].clone(), a[0].clone()],
+        vec![b[0].clone(), b[0].clone()],
+    ));
+    for (name, trips, dtype, a, b) in cases {
+        let text = program(trips, dtype);
+        eprintln!("--- {name} program ---\n{text}--- end ---");
+        let want: Vec<f32> = (0..1024)
+            .map(|i| (0..trips).map(|t| tile_matmul(&a[t], &b[t])[i]).sum())
+            .collect();
+        let mut pa = Vec::new();
+        let mut pb = Vec::new();
+        for t in 0..trips {
+            pa.extend_from_slice(&a[t]);
+            pb.extend_from_slice(&b[t]);
+        }
+        let out = run_kernel_tensors(&program(trips, dtype), &[&bytes(&pa), &bytes(&pb)], 4096);
+        let got: Vec<f32> = out
+            .chunks_exact(4)
+            .map(|c| f32::from_le_bytes(c.try_into().unwrap()))
+            .collect();
+        let wrong = (0..1024).filter(|i| got[*i] != want[*i]).count();
+        let drift: f32 = (0..1024).map(|i| got[i] - want[i]).sum();
+        eprintln!(
+            "{name}: wrong {wrong}/1024, got[0] {} want[0] {}, drift-sum {drift}",
+            got[0],
+            want[0]
+        );
+        if name == "tf32 k=1" {
+            let diffs: Vec<f32> = (0..64).map(|i| got[i] - want[i]).collect();
+            eprintln!("tf32 k=1 first 64 diffs: {diffs:?}");
+            let uniq: std::collections::BTreeSet<i64> =
+                (0..1024).map(|i| ((got[i] - want[i]) * 4.0) as i64).collect();
+            eprintln!("tf32 k=1 diff*4 histogram (unique): {uniq:?}");
+        }
+        if name == "tf32 k=1" {
+            let rt: Vec<f32> = (0..1024).map(|i| (i % 9) as f32 - 4.0).collect();
+            let rt_bytes: Vec<u8> = rt.iter().flat_map(|v| v.to_le_bytes()).collect();
+            let out = run_kernel_tensors(TF32_ROUND_TRIP, &[&rt_bytes], 4096);
+            let back: Vec<f32> = out
+                .chunks_exact(4)
+                .map(|c| f32::from_le_bytes(c.try_into().unwrap()))
+                .collect();
+            let bad = (0..1024).filter(|i| back[*i] != rt[*i]).count();
+            eprintln!("tf32 round-trip (copy->Dst load->pack): {bad}/1024 wrong");
+        }
+        if name == "tf32 map" {
+            eprintln!("tf32 map got rows 0..3 (a correct cell = 1000*r + c):");
+            for row in 0..4 {
+                let line: Vec<String> = (0..32)
+                    .map(|c| format!("{:7.0}", got[tile_index(row, c)]))
+                    .collect();
+                eprintln!("  got r{row}: {}", line.join(" "));
+                let line: Vec<String> = (0..32)
+                    .map(|c| format!("{:7.0}", want[tile_index(row, c)]))
+                    .collect();
+                eprintln!("  want r{row}: {}", line.join(" "));
+            }
+        }
+        if name.starts_with("tf32 identity") {
+            let want_ref: Vec<f32> = if name.contains("x identity") {
+                ident_a.clone()
+            } else {
+                ident_b.clone()
+            };
+            let zeros = (0..1024).filter(|i| got[*i] == 0.0).count();
+            let right = (0..1024).filter(|i| got[*i] == want_ref[*i]).count();
+            eprintln!("{name}: {zeros} zeros, {right} of 1024 equal the reference");
+            let show = if name.contains("x identity") {
+                (0..4).collect::<Vec<_>>()
+            } else {
+                vec![0usize]
+            };
+            for row in show {
+                let line: Vec<String> = (0..32)
+                    .map(|c| format!("{:6.1}", got[tile_index(row, c)]))
+                    .collect();
+                eprintln!("  {row}: {}", line.join(" "));
+            }
+        }
+    }
+}
+
+/// The tf32 page through the Dst path alone: copy the param page into an L1
+/// buffer, load it into `Dst` and pack it back. No `Src` unpack, no Matrix
+/// Unit. If this round-trips, the page, the copy and the packer are sound and
+/// the matmul seam is the `Src` delivery.
+const TF32_ROUND_TRIP: &str = "\
+grid 1,1
+%px = param tf32 1024
+%out = param f32 1024
+%bx = buffer tf32 32,32
+%bo = buffer f32 32,32
+copy 32,32 %bx [0] = %px [0]
+load 32,32 %x = %bx [0]
+store 32,32 %bo [0] = %x
+copy 32,32 %out [0] = %bo [0]
+";
+
 /// The accumulator is packed, refilled and written again: the second `matmul`
 /// and the fill after a pack write the same `Dst` rows the packer has just
 /// read, so the math thread must wait for that section to drain first. The
