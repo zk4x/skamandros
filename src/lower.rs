@@ -4316,15 +4316,12 @@ fn matmul_config(m: &mut MachineKernel, b_transpose: bool, lofi: bool) -> Result
 /// temporary the replay's base step adds through, and the one-tile address
 /// step the streamed operand is bumped by.
 ///
-/// `p_gpr_unpack::TMP0` is 12, which is `a2`, and the address build beside the
-/// `MOP` steps a page index with `a2` (`div …, 4`): a Tensix GPR *is* the
-/// thread's RISC register on silicon, so a `div` landing between the replay's
-/// `RDCFG` and `ADDDMAREG` feeds the old/new wrong value to the step and
-/// `WRCFG` writes a base that is no page (ttsim keeps its address registers in
-/// a per-pipe array, `tensix.cpp`, and cannot show the collision). `s10` is
-/// named by nothing but the mover's read plan (`RequestPlan`, a different
-/// thread), so the replay's temporary cannot be a compute role's scratch.
-const UNPACK_GPR_TMP0: u8 = crate::riscv::reg::S10;
+/// `p_gpr_unpack::TMP0` is 12, which is `a2`, exactly as tt-metal's recorded
+/// body carries it (`ttrdcfg 12,76` / `ttadddmareg 12,12,36` / `ttwrcfg 12,76`
+/// in the decoded trisc0). The body is only *recorded* here; the MOP executes
+/// it in hardware with no RISC-V instruction between the `RDCFG` and the
+/// `ADDDMAREG`, so `a2` is the value the step reads.
+const UNPACK_GPR_TMP0: u8 = crate::riscv::reg::A2;
 const UNPACK_GPR_TILE_SIZE_A: u8 = 36;
 
 /// The unpacker's own MOP, tt-metal's `_llk_unpack_AB_matmul_mop_config_`
@@ -4348,61 +4345,6 @@ fn matmul_configure_unpack_mop(
 ) -> Result<(), ttStatus> {
     use tt_isa::arch::blackhole::backend::{block, cond};
     use tt_isa::cfg::blackhole::thcon;
-    // `_llk_unpack_AB_matmul_init_`'s counters (`llk_unpack_AB_matmul.h:262`):
-    // `SETADCZW(0b011, 0, 0, 0, 0, 0b1111)` zeroes both unpackers' W and Z
-    // counters, and the x run is the whole tile. Programmed here and again per
-    // tile, because an unpack into `Dst` between tiles re-programs both
-    // counters.
-    m.push(
-        Core::Unpack,
-        MirOp::Setadczw {
-            w0: Some(0),
-            w1: Some(0),
-            u0: true,
-            u1: true,
-            z0: Some(0),
-            z1: Some(0),
-        },
-    );
-    for unit in [0u8, 1u8] {
-        m.push(
-            Core::Unpack,
-            MirOp::SetadcxWord {
-                unit,
-                first: 0,
-                count: TILE_ELEMENTS,
-            },
-        );
-    }
-    for (unit, dtype, haloize) in [(1u8, dt_a, false), (0u8, dt_b, b_transpose)] {
-        m.push(
-            Core::Unpack,
-            MirOp::UnpackConfig {
-                unit,
-                to_src: true,
-                dtype,
-                haloize,
-                add_dest_cntr: false,
-                ch1_z_stride: 0,
-            },
-        );
-    }
-    m.push(
-        Core::Unpack,
-        MirOp::Li {
-            reg: reg::T0,
-            value: tile_units,
-        },
-    );
-    m.push(
-        Core::Unpack,
-        MirOp::SetDmaReg {
-            value: reg::T0,
-            target: UNPACK_GPR_TILE_SIZE_A,
-            high: false,
-        },
-    );
-
     // `load_replay_buf(0, 12, ...)` under `lltt::record<NoExec>` (`exec = 0,
     // load = 1`; `runtime/sfpi/include/lltt.h:20-40`), `replay_buf_run_len` =
     // 12 / 2 = 6 (`llk_unpack_AB_matmul.h:57-58`).
@@ -4460,6 +4402,71 @@ fn matmul_configure_unpack_mop(
         // (`llk_unpack_AB_matmul.h:114,135`).
         m.push(Core::Unpack, MirOp::Nop);
     }
+
+    // The reference's next word after the recorded body: `STALLWAIT` on the
+    // configuration unit with condition bit 10 (`0x88101002` in the decoded
+    // trisc0), the wait before the first unpack of the block.
+    m.push(
+        Core::Unpack,
+        MirOp::Stallwait {
+            block: tt_isa::arch::blackhole::backend::block::UNPACKER,
+            cond: 1 << 10,
+        },
+    );
+    // `_llk_unpack_AB_matmul_init_`'s counters (`llk_unpack_AB_matmul.h:262`):
+    // `SETADCZW(0b011, 0, 0, 0, 0, 0b1111)` zeroes both unpackers' W and Z
+    // counters, and the x run is the whole tile. Programmed here and again per
+    // tile, because an unpack into `Dst` between tiles re-programs both
+    // counters.
+    m.push(
+        Core::Unpack,
+        MirOp::Setadczw {
+            w0: Some(0),
+            w1: Some(0),
+            u0: true,
+            u1: true,
+            z0: Some(0),
+            z1: Some(0),
+        },
+    );
+    for unit in [0u8, 1u8] {
+        m.push(
+            Core::Unpack,
+            MirOp::SetadcxWord {
+                unit,
+                first: 0,
+                count: TILE_ELEMENTS,
+            },
+        );
+    }
+    for (unit, dtype, haloize) in [(1u8, dt_a, false), (0u8, dt_b, b_transpose)] {
+        m.push(
+            Core::Unpack,
+            MirOp::UnpackConfig {
+                unit,
+                to_src: true,
+                dtype,
+                haloize,
+                add_dest_cntr: false,
+                ch1_z_stride: 0,
+            },
+        );
+    }
+    m.push(
+        Core::Unpack,
+        MirOp::Li {
+            reg: reg::T0,
+            value: tile_units,
+        },
+    );
+    m.push(
+        Core::Unpack,
+        MirOp::SetDmaReg {
+            value: reg::T0,
+            target: UNPACK_GPR_TILE_SIZE_A,
+            high: false,
+        },
+    );
 
     // `ckernel_unpack_template(false, false, replay_insn(0, 6), 0, 0, 0,
     // replay_insn(6, 6), 0, 0)` (`llk_unpack_AB_matmul.h:196-206`), programmed

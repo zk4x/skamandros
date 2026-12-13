@@ -321,12 +321,26 @@ pub fn reg_sync(m: &mut MachineKernel) -> Result<(), ttStatus> {
             } => to_src[unit as usize] = src,
             MirOp::Unpacr { unit, .. } | MirOp::UnpacrWord { unit, .. } => {
                 if !to_src[unit as usize] {
-                    let Some(reg) = target else {
-                        return Err(crate::status::internal_bug(
-                            "reg_sync: an unpack has no destination register",
-                        ));
-                    };
-                    touched.push((reg, true, at));
+                    // A recorded body (`Replay{exec:false,load:true}`) executes
+                    // when the MOP runs the replay buffer, *after* the init
+                    // configs that follow the record in program order (tt-metal
+                    // records first and configures second). Its path is that
+                    // config's, so an unpack that a later `UNPACK_CONFIG`
+                    // sends to `Src` writes no `Dst` and needs no register.
+                    let src_after = ops[at..]
+                        .iter()
+                        .take_while(|(_, o)| !matches!(o, MirOp::MopSync))
+                        .any(|(_, o)| {
+                            matches!(*o, MirOp::UnpackConfig { unit: u, to_src: true, .. } if u == unit)
+                        });
+                    if !src_after {
+                        let Some(reg) = target else {
+                            return Err(crate::status::internal_bug(
+                                "reg_sync: an unpack has no destination register",
+                            ));
+                        };
+                        touched.push((reg, true, at));
+                    }
                 }
             }
             MirOp::Sfpstore { reg, .. } => touched.push((reg, true, at)),

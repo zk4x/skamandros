@@ -998,9 +998,9 @@ fn encode_unpack(
     ] {
         out.push(tt_isa::isa::Instruction::new(word.rotate_right(2), def));
     }
-    // No `ThreadConfig` entry: the reference writes none here (`cfg5 = 4` above
-    // is its unpack-misc word), and the reset state is already what they hold.
-    alu_acc_ctrl(out, dst_is_16_bit)?;
+    // No `ThreadConfig` entry and no `ALU_ACC_CTRL`: the reference's unpacker
+    // writes neither here (`cfg5 = 4` above is its unpack-misc word); the ALU
+    // accumulator setting is the math thread's.
     // Every role is called with `a0` = the launch arguments; word 2 is the CB
     // interface table (`tt-metal`'s `ARG_IFACE`).
     out.rv(rv::lw(reg::A6, reg::A0, crate::mover::ARG_IFACE as i32 * 4));
