@@ -18,8 +18,14 @@
 #       src_b:<bank>:<row>:<col> | l1:<byte-address> | cfg:<reg>
 #
 #   scripts/ttsim_trace.sh perf <test>
-#       The clock ledger only: per role, its instruction count, span, idle clocks
-#       and the instructions the waits were paid for.
+#       The clock ledger only: per role, its instruction count, span, the ticks
+#       it was blocked/expanding/starved, the per-tile spread, and the
+#       instructions the blocks were paid for (with their push/replay/mop
+#       origin), plus how many MOP expansions ran.
+#
+#   scripts/ttsim_trace.sh region <test> <pipe>:<inst>
+#       One loop body's period: the clocks between successive retires of one
+#       instruction word on one pipe (unp|math|pack, hex word), with the ledger.
 #
 #   scripts/ttsim_trace.sh trace <test> [bits]
 #       Raw instruction lines (bits, default 1) plus the ledger.
@@ -75,6 +81,7 @@ run() {
         "TTSIM_TRACE_MAX=${TTSIM_TRACE_MAX:-2000000}"
     )
     [ -n "${TTSIM_PERF:-}" ] && envs+=("TTSIM_PERF=$TTSIM_PERF")
+    [ -n "${TTSIM_REGION:-}" ] && envs+=("TTSIM_REGION=$TTSIM_REGION")
     [ -n "${TTSIM_AUDIT:-}" ] && envs+=("TTSIM_AUDIT=$TTSIM_AUDIT")
     [ -n "${TTSIM_TRACE_PC:-}" ] && envs+=("TTSIM_TRACE_PC=$TTSIM_TRACE_PC")
     [ -n "$watch" ] && envs+=("TTSIM_TRACE_WATCH=$watch")
@@ -123,6 +130,14 @@ case "${1:-}" in
         export TTSIM_PERF=1
         build
         trace=$(run "$test" 0 "" "" "perf-$test")
+        grep '^# ' "$trace" || true
+        ;;
+    region)
+        test=${2:?usage: ttsim_trace.sh region <test> <pipe>:<inst>}
+        export TTSIM_REGION=${3:?usage: ttsim_trace.sh region <test> <pipe>:<inst>}
+        export TTSIM_PERF=1
+        build
+        trace=$(run "$test" 0 "" "" "region-$test")
         grep '^# ' "$trace" || true
         ;;
     trace)

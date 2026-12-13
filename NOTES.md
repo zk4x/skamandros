@@ -11668,3 +11668,32 @@ head config unchanged for the block path, dropped for the per-tile path.
 The A read is now page 0..7 and wraps; the audit reports no zero-page read.
 Remaining ledger note, not a wrong value: `pack waits on sem 6 = 0, never posted`
 on the first trip (a wait before the math's first post).
+
+### The ledger now says who was waiting, and the 64-MVMUL question was arithmetic
+
+The perf ledger counted a pipe's idle clocks against whatever instruction
+retired next, so "math waited 17M on MVMUL" was a statement about which op
+happened to be queued, not about what the maths was waiting for. The ledger is
+now charged at the clock tick instead: at every clock a tile cannot execute in,
+each used pipe is counted once as `blocked` on its FIFO head, `expanding`, or
+`starved`. The op table carries each mnemonic's origin (push/replay/mop), and a
+MOP is counted where it is ingested because it never retires.
+
+Datum, `one_bf8_matmul_at_the_tt_metal_block_shape` (sim, 120 sites):
+
+- `MVMUL x1965888 (replay 1843020, push 122868)`, `math mop expansions:
+  template 122880`, `unp mop expansions: mask 122868`, `pack mop expansions:
+  template 3518`. 1 843 020 / 122 868 = 15, so one expansion is 16 MVMULs: the
+  block matmul records and runs exactly tt-metal's sixteen, and the 64-per-tile
+  reading was the test's four launches (one check, three hot), not four bodies.
+- per tile: instr min/median/max `39649/40745/41244` (math), blocked
+  `143412/143501/143501`; unpack `blocked 0, starved 22684188`. The unpack pipe
+  is never blocked -- it is empty at every stall, so its own RISC-V thread is
+  the gate, and that is the next debugger question.
+- `TTSIM_REGION=math:0x26414000` (the terminal MVMUL of a tile matmul): 122 748
+  periods, `60/130/15983` min/median/max, mean 183 clocks. One 32x32x32 bf8
+  tile product is 130 clocks at the median.
+
+The debugger additions are ttsim `trace.cpp`/`trace.h` (tick hook, origin
+counts, MOP ingest count, region periods, per-tile spread), the tick call in
+`libttsim.cpp`'s clock loop, and the MOP-ingest hook in `tensix.cpp`.
