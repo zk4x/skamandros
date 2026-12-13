@@ -4402,16 +4402,6 @@ fn matmul_configure_unpack_mop(
         m.push(Core::Unpack, MirOp::Nop);
     }
 
-    // The reference's next word after the recorded body: `STALLWAIT` on the
-    // configuration unit with condition bit 10 (`0x88101002` in the decoded
-    // trisc0), the wait before the first unpack of the block.
-    m.push(
-        Core::Unpack,
-        MirOp::Stallwait {
-            block: tt_isa::arch::blackhole::backend::block::UNPACKER,
-            cond: 1 << 10,
-        },
-    );
     // The counters and banks are the first tile's (`matmul_tile_mop` writes
     // them once per block); this function only loads the replay's tile-size
     // GPR, one tile here (`kt_dim` = 1).

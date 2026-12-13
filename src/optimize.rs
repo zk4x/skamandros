@@ -1459,7 +1459,11 @@ pub fn unpack_context(m: &mut MachineKernel) {
             .find(|&i| matches!(m.ops[i].1, MirOp::SemGet { .. }))
             .map_or(build_start, |i| i + 1);
         while cursor < end {
-            if !pair && cursor == switch_at {
+            // The first call needs no switch: the kernel startup leaves
+            // context 0 selected (`SETC16 41,0`, the reference's word 6), and
+            // tt-metal's `switch_config_context` only ever runs at the end of
+            // a call.
+            if previous.is_some() && !pair && cursor == switch_at {
                 out.push((
                     core,
                     MirOp::ThreadWord {
