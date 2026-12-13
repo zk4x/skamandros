@@ -11623,3 +11623,22 @@ has the datum:
   listing and the lowering op is on that line.
 
 `scripts/ttsim_trace.py` is deleted; `scripts/ttsim_trace.sh` runs and prints.
+
+### The debugger's six fixes after the bf8 seam
+
+Owner asked what would make it easier; all six are in `ttsim` or the listing:
+
+- **L1 write provenance**: every write into a tile's L1 (packer, NoC transfer) is
+  stamped per 64-byte line with clock and source; the audit prints
+  `L1: nothing has ever written this page` or `L1: last write ... by pack at
+  clock N`. The zero-page inference is now a fact.
+- **Collapsed anomalies**: an anomaly prints in full once, then the summary
+  carries `15x t135 unpack reads ... (141711..173239)`; 763 repeated lines are one.
+- **Semaphore dependency**: a wait that cannot pass prints the semaphore and its
+  last post (`pack waits on sem 6 = 0, never posted`), capped so a poll does not
+  spam.
+- **Placed programs**: `SKAM_IR=1` prints each role's L1 base, so a pc maps to
+  the listing by `(pc - base) / 4`.
+- **`TTSIM_STOP=clock:n|pc:addr`**: full state dump at the event, then output stops.
+- **`diff <test> A=1 B=1`**: two launches diffed on the instruction stream, first
+  divergence printed.

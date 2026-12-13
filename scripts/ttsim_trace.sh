@@ -27,6 +27,11 @@
 #   scripts/ttsim_trace.sh bench <test>
 #       The test's own hot-run lines (ms, TFLOP/s, tok/s), no tracing.
 #
+#   scripts/ttsim_trace.sh diff <test> <ENV=VAL> <ENV=VAL>
+#       Two launches of the same test with one control each, diffed on the
+#       instruction stream: the first divergence is the answer to "does this
+#       change the program".
+#
 #   scripts/ttsim_trace.sh build
 #       Rebuild the traced ttsim from source.
 #
@@ -74,7 +79,7 @@ run() {
     [ -n "${TTSIM_TRACE_PC:-}" ] && envs+=("TTSIM_TRACE_PC=$TTSIM_TRACE_PC")
     [ -n "$watch" ] && envs+=("TTSIM_TRACE_WATCH=$watch")
     [ -n "$tile" ] && envs+=("TTSIM_TRACE_TILE=$tile")
-    ( cd "$ROOT" && env "${envs[@]}" timeout "${TTSIM_TRACE_TIMEOUT:-600}" \
+    ( cd "$ROOT" && env "${envs[@]}" ${EXTRA_ENV:-} timeout "${TTSIM_TRACE_TIMEOUT:-600}" \
       cargo test --test "${TTSIM_TEST:-e2e}" "$test" -- --exact --nocapture --test-threads=1 ) > "$out" 2>&1 || {
         # A failing test still writes its trace: the trace is the point.
         if [ ! -s "$trace" ]; then
@@ -88,6 +93,16 @@ run() {
 
 case "${1:-}" in
     build) build ;;
+    diff)
+        test=${2:?usage: ttsim_trace.sh diff <test> <ENV=VAL> <ENV=VAL>}
+        [ $# -eq 4 ] || { echo "usage: ttsim_trace.sh diff <test> <ENV=VAL> <ENV=VAL>" >&2; exit 2; }
+        build
+        EXTRA_ENV=$3
+        a=$(run "$test" 1 "" "" "diff-a")
+        EXTRA_ENV=$4
+        b=$(run "$test" 1 "" "" "diff-b")
+        diff -u "$a" "$b" | head -80 || true
+        ;;
     debug)
         test=${2:?usage: ttsim_trace.sh debug <test>}
         export TTSIM_AUDIT=1
