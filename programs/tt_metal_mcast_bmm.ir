@@ -137,75 +137,31 @@
 %b0ld = mod %b0lm %depth
 %asll = mul %b0ld %apages
 %bsll = mul %b0ld %bpages
-%ahf = loop %obh
-%ahrf = add %omr %ahf
-%aif = mul %ahrf %kt
-%apf = mul %ahf %kb
-%awf = loop %kb
-%akf = add %aif %awf
-%apwf = add %apf %awf
-%apws = add %apwf %asl0
-copy 32,32 %ba [%apws] cores <0, ..> = %pa [%akf]
-endloop
-endloop
-%bcf = loop %obw
-%bjsf = div %bcf %sbw
-%bkjf = mul %bjsf %kb
-%bjf = mul %bkjf %sbw
-%bwmf = mod %bcf %sbw
-%b0f = add %bjf %bwmf
-%bnf = add %onc %bcf
-%bkf = loop %kb
-%biif = mul %bkf %sbw
-%bpf = add %b0f %biif
-%bnif = mul %bkf %ncols
-%bixf = add %bnif %bnf
-%bpws = add %bpf %bsl0
-copy 32,32 %bb [%bpws] cores <.., 0> = %pw [%bixf]
-endloop
-endloop
-expand %ba [%asl0] [%apages] <.., ..> from <0, ..>
-expand %bb [%bsl0] [%bpages] <.., ..> from <.., 0>
-%sis = loop %nisub
-%sir = mul %sis %sbh
-%sas0 = mul %sir %kb
-%sas = add %sas0 %asl0
-%sjs = loop %njsub
-%sjc = mul %sjs %sbw
-%sbs0 = mul %sjc %kb
-%sbs = add %sbs0 %bsl0
-%sif0 = mul %sis %njsub
-%sub0 = add %sif0 %sjs
-%sp0 = mul %sub0 %sbt
-store 64,128 %acc = %zero
-load 64,256 %sa = %ba [%sas]
-load 256,128 %sb = %bb [%sbs]
-matmul %acc %sa %sb
-store 64,128 %interm [%sp0] = %acc
-endloop
-endloop
-%kk = loop %kloop
-%kn = add %kk %tile
-%k0 = mul %kn %kb
+# One k body, as tt-metal writes it: the reference kernel runs
+# `for block in 0..num_blocks_inner_dim` with `enable_reload = block > 0` and
+# `last_out = block == num_blocks - 1` decided at run time
+# (`bmm_large_block_zm_fused_bias_activation_metal2.cpp`), not three peeled
+# copies of it. The zero-or-one-trip loop is this language's branch: a
+# comparison cast to i32 is a `bool`.
+%kk = loop %kblocks
+%k0 = mul %kk %kb
 %k0n = mul %k0 %ncols
-# A software pipeline: this body copies block `kk+1` (`%kn`) into the next ring
-# slot and publishes block `kk`, which is what the compute below consumes. The
-# copy of the next block is therefore already in flight while this block is
-# multicast, which is the only thing that lets the ring depth mean anything.
-%b0mm = add %blkn %kk
-%b0md = mod %b0mm %depth
-%aslm = mul %b0md %apages
-%bslm = mul %b0md %bpages
-%ahm = loop %obh
-%ahrm = add %omr %ahm
-%aim = mul %ahrm %kt
-%aimk = add %aim %k0
-%apm = mul %ahm %kb
-%awm = loop %kb
-%akm = add %aimk %awm
-%apwm = add %apm %awm
-%apwms = add %apwm %aslm
-copy 32,32 %ba [%apwms] cores <0, ..> = %pa [%akm]
+# This block's ring slot: the index is the page the block occupies, as
+# tt-metal's `cb_push_back` advances the write pointer by one block per push.
+%b0m = add %blkn %kk
+%b0d = mod %b0m %depth
+%asl = mul %b0d %apages
+%bsl = mul %b0d %bpages
+%ah = loop %obh
+%ahr = add %omr %ah
+%ai = mul %ahr %kt
+%aik = add %ai %k0
+%ap = mul %ah %kb
+%aw = loop %kb
+%ak = add %aik %aw
+%apw = add %ap %aw
+%apws1 = add %apw %asl
+copy 32,32 %ba [%apws1] cores <0, ..> = %pa [%ak]
 endloop
 endloop
 %bcm = loop %obw
@@ -213,91 +169,60 @@ endloop
 %bkmj = mul %bjsm %kb
 %bjm = mul %bkmj %sbw
 %bwmm = mod %bcm %sbw
-%b0m = add %bjm %bwmm
+%b0m2 = add %bjm %bwmm
 %bnm = add %onc %bcm
 %bkm = loop %kb
 %biim = mul %bkm %sbw
-%bpm = add %b0m %biim
+%bpm = add %b0m2 %biim
 %bnim = mul %bkm %ncols
 %bnimk = add %bnim %k0n
 %bixm = add %bnimk %bnm
-%bpms = add %bpm %bslm
+%bpms = add %bpm %bsl
 copy 32,32 %bb [%bpms] cores <.., 0> = %pw [%bixm]
 endloop
 endloop
-expand %ba [%aslm] [%apages] <.., ..> from <0, ..>
-expand %bb [%bslm] [%bpages] <.., ..> from <.., 0>
-%sim = loop %nisub
-%sirm = mul %sim %sbh
-%sasm0 = mul %sirm %kb
-%sasm = add %sasm0 %aslm
-%sjm = loop %njsub
-%sjcm = mul %sjm %sbw
-%sbsm0 = mul %sjcm %kb
-%sbsm = add %sbsm0 %bslm
-%simf = mul %sim %njsub
-%subm = add %simf %sjm
-%spm0 = mul %subm %sbt
-# The block's own partial only: the `Dst` is cleared and the packer adds it
-# into `%interm`, so the accumulation across k blocks is one bf16 add per block
-# in L1, not a 16-bit `Dst` running total.
+expand %ba [%asl] [%apages] <.., ..> from <0, ..>
+expand %bb [%bsl] [%bpages] <.., ..> from <.., 0>
+%sis = loop %nisub
+%sir = mul %sis %sbh
+%sas0 = mul %sir %kb
+%sas = add %sas0 %asl
+%sjs = loop %njsub
+%sjc = mul %sjs %sbw
+%sbs0 = mul %sjc %kb
+%sbs = add %sbs0 %bsl
+%sif0 = mul %sis %njsub
+%sub0 = add %sif0 %sjs
+%sp0 = mul %sub0 %sbt
+# `enable_reload`: every block but the first reloads the running total from
+# `%interm` into the `Dst` (tt-metal's `copy_tile` loop before
+# `matmul_block`); the first starts from zero.
+%rl = cmplt %izero %kk
+%rli = cast %rl to i32
+%rlb = loop %rli
+load 64,128 %acc = %interm [%sp0]
+endloop
+%zc = eq %kk %izero
+%zci = cast %zc to i32
+%zcb = loop %zci
 store 64,128 %acc = %zero
-load 64,256 %am = %ba [%sasm]
-load 256,128 %bm = %bb [%sbsm]
-matmul %acc %am %bm
-store 64,128 %interm [%spm0] += %acc
+endloop
+load 64,256 %sa = %ba [%sas]
+load 256,128 %sb = %bb [%sbs]
+matmul %acc %sa %sb
+# `last_out`: the last block packs to the output, every other one adds its
+# partial into `%interm` in L1 (`packer_l1_acc`).
+%nl = cmplt %kk %km1
+%nli = cast %nl to i32
+%nlb = loop %nli
+store 64,128 %interm [%sp0] += %acc
+endloop
+%lo = eq %kk %km1
+%loi = cast %lo to i32
+%lob = loop %loi
+store 64,128 %bc [%sp0] = %acc
 endloop
 endloop
-endloop
-%ahl = loop %obh
-%ahrl = add %omr %ahl
-%ail = mul %ahrl %kt
-%ailk = add %ail %klast
-%apl = mul %ahl %kb
-%awl = loop %kb
-%akl = add %ailk %awl
-%apwl = add %apl %awl
-%apwls = add %apwl %asll
-copy 32,32 %ba [%apwls] cores <0, ..> = %pa [%akl]
-endloop
-endloop
-%bcx = loop %obw
-%bjsl = div %bcx %sbw
-%bklj = mul %bjsl %kb
-%bjl = mul %bklj %sbw
-%bcwl = mod %bcx %sbw
-%b0l = add %bjl %bcwl
-%bnl = add %onc %bcx
-%bil = loop %kb
-%biil = mul %bil %sbw
-%bpl = add %b0l %biil
-%bnil = mul %bil %ncols
-%bnilk = add %bnil %klastn
-%bixl = add %bnilk %bnl
-%bpls = add %bpl %bsll
-copy 32,32 %bb [%bpls] cores <.., 0> = %pw [%bixl]
-endloop
-endloop
-expand %ba [%asll] [%apages] <.., ..> from <0, ..>
-expand %bb [%bsll] [%bpages] <.., ..> from <.., 0>
-%sil = loop %nisub
-%silr = mul %sil %sbh
-%sil_a0 = mul %silr %kb
-%sil_a = add %sil_a0 %asll
-%sjl = loop %njsub
-%sjlc = mul %sjl %sbw
-%sjlb0 = mul %sjlc %kb
-%sjlb = add %sjlb0 %bsll
-%silf = mul %sil %njsub
-%subl = add %silf %sjl
-%spl0 = mul %subl %sbt
-# The last block reloads the running total, adds its own block in the `Dst`
-# (tt-metal's `enable_reload` for the last iteration), and packs the result out.
-load 64,128 %acc = %interm [%spl0]
-load 64,256 %al = %ba [%sil_a]
-load 256,128 %bl = %bb [%sjlb]
-matmul %acc %al %bl
-store 64,128 %bc [%spl0] = %acc
 endloop
 endloop
 # tt-metal's writer walks the subblock's `out_subblock_h x out_subblock_w`

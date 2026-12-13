@@ -1280,11 +1280,18 @@ impl Kernel {
                                         .checked_mul(bound as u32)
                                         .ok_or(ttStatus::TT_ERROR_PARAM_OFFSET_OVERFLOW)?;
                                 }
-                                _ => {
-                                    not_a_fill = Some("a fill loop's trip count does not fold");
-                                    moved = 0;
-                                    break;
-                                }
+                                // A trip count that does not fold is a launch
+                                // scalar (the k-block count): the fill is
+                                // sized for one trip and the ring is given
+                                // the pages its schedule needs by
+                                // `deadlock::check`, which already sizes a
+                                // loop-carried cb per trip. Refusing here
+                                // forced the program to be peeled so the fill
+                                // sat outside the runtime loop
+                                // (`bmm_large_block_zm_fused_bias_activation_metal2.cpp`
+                                // writes one k body and branches on
+                                // `enable_reload`/`last_out`).
+                                _ => break,
                             }
                         }
                         pages = pages
@@ -3312,7 +3319,26 @@ fn scope_key(k: &Kernel, loop_op: OpId) -> Result<Option<i32>, ttStatus> {
         eprintln!("libskamandros: sync_cbs: {loop_op} is not a loop");
         return Err(ttStatus::TT_INTERNAL_BUG);
     };
-    Ok(k.const_i32(bound))
+    if let Some(n) = k.const_i32(bound) {
+        return Ok(Some(n));
+    }
+    // A zero-or-one-trip body is the program's branch: a comparison cast to
+    // i32 is a `bool` (0 or 1), so its trip count is at most one and a fill
+    // inside it is a fill (`bmm_large_block_zm_fused_bias_activation_metal2.cpp`
+    // branches on `enable_reload`/`last_out` inside the k loop; the peeled
+    // form was this compiler's stand-in for that branch).
+    if let Op::Cast { src, .. } = *k.at(bound) {
+        if matches!(
+            *k.at(src),
+            Op::Binary {
+                op: BOp::Cmplt | BOp::Cmpgt | BOp::Cmpge | BOp::Eq | BOp::NotEq,
+                ..
+            }
+        ) {
+            return Ok(Some(1));
+        }
+    }
+    Ok(None)
 }
 
 /// The pages one access moves: a `copy` moves the page it names, a block

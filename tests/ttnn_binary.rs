@@ -195,6 +195,8 @@ fn our_row_tensix_stream_matches_ttnns() {
             }
         }
     }
+    }
+    assert_same_stream("unpack (trisc0)", &ours[0], &fixture(UNPACK));
     assert_same_stream("math (trisc1)", &ours[1], &fixture(MATH));
     assert_same_stream("pack (trisc2)", &ours[2], &fixture(PACK));
 }
