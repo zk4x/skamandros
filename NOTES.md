@@ -11170,14 +11170,19 @@ hypothesis: our recorded body's per-tile base bump or its context-1 register
 half lands the second and later tiles' `UNPACR` at a wrong L1 offset —
 matching both the bf8 card junk and the tf32 strided-SrcB sim seam.
 
-### The faces-path speed push is a measured dead end: a week at 20 TFLOP/s (owner, 2026-12-13)
+### The faces-path push is measured stall-bound: 548 cycles/product vs tt-metal's 73
 
-The owner's closing datum for the route choice: the speed push has been run
-on the value-correct faces path **for the last week with zero movement** —
-the week started at ~20 TFLOP/s and ends at ~20 TFLOP/s (today's faces
-datum: 0.106 ms / 19.1). The faces body's per-tile RISC-V issue overhead is
-structural; it cannot amortise, so option B (resurrect the faces default and
-push there) is closed by measurement, not by preference. The only route to
-the 120 TFLOP/s target is the MOP path, and the value seam in its 12-word
-replay body is therefore the speed work itself: fix the per-tile base walk,
-and the amortisation the fold bought is what the 19 -> 120 push rides.
+Datum-checked against NOTES.md (owner, 2026-12-13: the week's record is
+here, so the claim is verified from it, not memory). The week's faces-path
+trajectory on the row: **11.37 → 15.09 → 16.5 → 17.54 → 17.9 → 19.20 →
+20.7 → 22.44 → 22.55 → 23.57 TFLOP/s** (the last at bundle 19.14), then the
+RISC-V k-loop restructure `9d19ce16e` regressed it to **19.41**, the stride
+hoist that read 22.22 had 960 wrong pages and was reverted, and the
+benchmark sits at 19.1–20.6 today. So the push moved the row 2x over the
+week and then lost the gain to the restructure; what is unchanged is the
+gap: **~7x below tt-metal's 139.82**, and the recorded cause is structural,
+not a missing tweak: **548 cycles per 32x32x32 product where tt-metal's
+139.82 TFLOP/s is 73** (entry `10303`) — the per-k-step stall round trip,
+which the faces body cannot amortise. That is why the MOP fold was ordered,
+and why the MOP replay-body seam is the route to 120: it is the mechanism
+that removes the stalls, not a correctness detour.
