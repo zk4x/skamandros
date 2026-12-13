@@ -11399,3 +11399,51 @@ cb base computation (`emit_cb_base`); (2) the `ttunpacr` field form --
 ttnn's is `1,0,0,0,0,1,1,0,0,0,0,0,1` (the trailing `1` is the
 uncompress/context-id-inc-class arg worth pinning against ours word by
 word). Both are host-side; the sim run stays the oracle per change.
+
+### Both ordered diffs closed clean; two new splits; the streams match to the tail
+
+The owner ordered the two remaining pinned diffs (2026-12-13). Both closed
+**clean**:
+
+1. **The base values.** Our `emit_cb_base` writes the base in 16-byte words
+   with the `-1` pre-increment -- the same convention as ttnn's asm
+   (`addi t3,a6,-1` before `sw 304/496(t1)`); same cfg words, same context
+   halves. `_llk_unpack_configure_addresses_` stores raw addresses
+   (`llk_unpack_common.h:361-376`), and the A/B bank mapping is proven
+   correct against the reference's own swap comment (`In0/InA -> srcB`,
+   `address_b -> SEC0`, `llk_unpack_AB_matmul.h:371-383`).
+2. **The MOP and UNPACR words.** The `0x04<<24` scare was the stream
+   rotation: `dec` un-rotates by 2, so our `0x04000000` IS `MOP(0,0,0)`,
+   and ttnn's runtime push `0x10000000` is the same instruction in FIFO
+   convention. Our per-trip `UNPACR(0x0a000305)` is byte-identical to
+   ttnn's `ttunpacr 1,0,...,1,1,...,1` (in their ELF verbatim). The x run
+   is right too: our `count 1024` encodes X_END 1023 = the reference's
+   `4*16*16-1` (`llk_unpack_AB_matmul.h:274`). The format enums match
+   (`Float32=0, Tf32=4, Float16_b=5`, measured constants, `encode.rs:1743`).
+
+Two new splits landed on the sim:
+
+- **The staged path is also red** (`a_computed_matmul_operand_is_staged_into_a_page`:
+  `(-a) x b` element (0,0): got 4, want -5) -- the seam is NOT the MOP
+  expansion; it is the plain `UNPACR`->`Src` delivery, common to both paths.
+- **A pure tf32 copy round-trip is exact** (new probe
+  `a_tf32_copy_round_trip_is_exact`, uncommitted): the operand pages reach
+  the buffers faithfully -- the striding happens in the unpack/consumption.
+
+And a full word-level diff of our tf32 single-tile unpack stream against
+ttnn's decoded `tf32_0.ttwords` (all 31 of their static words): 23 of 31
+match positionally; the divergences are only (a) our benign per-trip
+`SETADC` re-writes of identical values, (b) ttnn's per-trip ending with
+`SETC16(41, 0x0101)` after EVERY call including the first (ours switches
+from the second call, leaning on the startup's context 0), and (c) ttnn's
+`STALLWAIT(32,6)` x2 before their second tile -- Src-bank-free waits ours
+lacks entirely. All three are value-neutral for the single-tile failing
+shape.
+
+**The contradiction that names the next unit:** two word-identical
+executions on the same simulator produce different values. The one input
+never compared numerically is the runtime base VALUE -- our formula matches
+ttnn's, but the number depends on our own launch's cb L1 placement, which
+no stream comparison can see. Next: log the base the RISC-V actually stores
+on the sim, and the cb's `fifo_addr` beside it, and compare against where
+the page provably sits (the round-trip probe's buffer).
