@@ -180,6 +180,13 @@ fn our_row_tensix_stream_matches_ttnns() {
     let kernel = Kernel::parse(&row_program()).expect("the row program parses");
     let module = compile::compile(&kernel, Target::Blackhole).expect("the row program compiles");
     let ours = &module.blackhole().tensix_cores;
+    if std::env::var("SKAM_WORDS").ok().as_deref() == Some("2") {
+        for (role, r) in [("unpack", 0usize), ("math", 1), ("pack", 2)] {
+            for (i, w) in ours[r].iter().enumerate() {
+                eprintln!("WORD {role} {i} {w:08x}");
+            }
+        }
+    }
     if std::env::var_os("SKAM_WORDS").is_some() {
     for (role, r, theirs) in [("unpack", 0usize, UNPACK), ("math", 1, MATH), ("pack", 2, PACK)] {
         let o = &ours[r];

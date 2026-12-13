@@ -2962,17 +2962,32 @@ fn encode_pack(
     // dropped at a loop head, where the previous execution is the loop's own
     // tail rather than the instruction before it (the unpacker's
     // `UnpackState.cfg` keeps the same rule).
-    let mut last_config: Option<(DType, PackMask, bool)> = None;
+    let mut last_config: Option<(DType, PackMask)> = None;
+    // The accumulate bit of the current bank: a change of it alone is one word.
+    let mut last_acc: Option<bool> = None;
     let mut last_offset: Option<(Dst, u32)> = None;
     let mut loops = Vec::new();
     let mut ifs: Vec<usize> = Vec::new();
     for op in ops {
+        let before = if std::env::var_os("SKAM_COUNT").is_some() {
+            Some(out.len())
+        } else {
+            None
+        };
         if encode_int(op, out, &mut loops, &COMPUTE_PAIRS, core_info)? {
+            if let Some(before) = before {
+                let name = format!("{op:?}");
+                let name = name.split([' ', '{']).next().unwrap_or("?");
+                eprintln!("PACKOP {name} {}", out.len() - before);
+            }
             continue;
         }
         match *op {
             MirOp::Loop { count } => {
-                last_config = None;
+                // The bank's format fields are what the first pack of the body
+                // writes anyway; only the accumulate bit may differ from the
+                // tail the loop came from, and that is the one-word reconfig.
+                last_acc = None;
                 last_offset = None;
                 open_loop(out, &mut loops, count)?;
             }
@@ -3136,14 +3151,30 @@ fn encode_pack(
                 // list has no `0x105`), so a launch would abort there. The
                 // compiler still emits it: the silicon path exists and only the
                 // simulator cannot run it.
-                if last_config == Some((dtype, mask, l1_acc)) {
+                if last_config == Some((dtype, mask)) {
+                    // Only the accumulate bit differs: that is one config word,
+                    // tt-metal's `_llk_pack_reconfig_l1_acc_`
+                    // (`packer_l1_acc(block == 0 ? 0 : 1)`), not the whole
+                    // 22-field packer bank (`pack_reconfig_data_format`).
+                    if last_acc != Some(l1_acc) {
+                        let mut words = ConfigWords::new();
+                        config_set(
+                            &mut words,
+                            thcon::THCON_SEC0_REG1_Pack_L1_Acc,
+                            u32::from(l1_acc),
+                        )?;
+                        out.extend(config_program(&words)?);
+                        out.push(stallwait(block::PACKER | block::CONFIG, cond::CONFIG_BUSY)?);
+                        last_acc = Some(l1_acc);
+                    }
                     continue;
                 }
                 let mut words = ConfigWords::new();
                 pack_config(&mut words, dtype, dst_is_16_bit, mask, l1_acc)?;
                 out.extend(config_program(&words)?);
                 out.push(stallwait(block::PACKER | block::CONFIG, cond::CONFIG_BUSY)?);
-                last_config = Some((dtype, mask, l1_acc));
+                last_config = Some((dtype, mask));
+                last_acc = Some(l1_acc);
             }
             MirOp::SetPackOffset { reg, at } => {
                 // The card's packer and ttsim both read the tile from
@@ -3180,6 +3211,11 @@ fn encode_pack(
                 );
                 return Err(status);
             }
+        }
+        if let Some(before) = before {
+            let name = format!("{op:?}");
+            let name = name.split([' ', '{']).next().unwrap_or("?");
+            eprintln!("PACKOP {name} {}", out.len() - before);
         }
     }
     if !loops.is_empty() {
