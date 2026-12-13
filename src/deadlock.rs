@@ -69,25 +69,60 @@ fn expand_repeats(ops: Vec<MirOp>) -> Vec<MirOp> {
     out
 }
 
-/// One role's program counter and its open loops.
+/// One open loop: where it started, the trips left, and the counter pair the
+/// encoder keeps for it.
+///
+/// The per-iteration index is not a MIR op. `open_loop`/`open_loop_reg` zero
+/// the pair's index register and copy the bound into its limit register, and
+/// `close_loop` increments the index before the back edge
+/// (`encode.rs:253-296`), so the body reads the trip number from a register
+/// the model has to write itself.
+#[derive(Debug)]
+struct LoopFrame {
+    start: usize,
+    left: u32,
+    /// The pair's index and limit registers at this nesting depth, when the
+    /// depth has a pair (`lower::COMPUTE_PAIRS`/`MOVER_PAIRS`, the table the
+    /// encoder reads for the same loop).
+    index: Option<u8>,
+    limit: Option<u8>,
+    /// The trip this iteration is on, 0-based: the value `close_loop` leaves
+    /// in the index register.
+    trip: u32,
+}
+
+/// One role's program counter, its open loops and the integer registers its
+/// scalar ops have written.
 struct Role {
     core: Core,
     ops: Vec<MirOp>,
     pc: usize,
-    /// `(index of the `loop` op, trips left)`.
-    loops: Vec<(usize, u32)>,
+    loops: Vec<LoopFrame>,
     /// Trips the model gives a runtime-bound loop, see [`symbolic_trips`].
     reg_trips: u32,
+    /// The value of every launch argument the model loads: a chosen launch, not
+    /// the host's. Scalars, page counts and addresses all get the same word, so
+    /// a loop's bound and a guard's recomputation of it read the same value;
+    /// `LoopReg` clamps the trips to [`Self::reg_trips`]. The factor 4 is the
+    /// tile-grid divide (`k / in0_block_w`, `>> 2`), so a bound written that
+    /// way runs exactly `reg_trips` times.
+    arg_value: u32,
     /// The `loop` and `endloop` pairs, so a zero-trip loop can be skipped.
     exits: BTreeMap<usize, usize>,
-    /// The `IfNonZero` and `EndIf` pairs, and the bodies this role has already
-    /// run: a zero-or-one-trip body runs at most once per launch -- the trip
-    /// its guard is true on -- so the model takes each one once (the first
-    /// time it reaches it) and skips it after that.
+    /// The `IfNonZero` and `EndIf` pairs, and the bodies whose guard the model
+    /// could not compute: with no value in the condition register the body runs
+    /// once per launch (the first reach) and is skipped after that, as before.
     conds: BTreeMap<usize, usize>,
     taken: std::collections::BTreeSet<usize>,
+    /// The RISC-V integer registers the role's scalar ops have written; `None`
+    /// is a register the model has not computed.
+    regs: [Option<u32>; 32],
     done: bool,
 }
+
+/// `ARG_VALUE`'s factor: the tile-grid divide the lowering writes as `>> 2`
+/// (`k / in0_block_w`, `src/lower.rs`'s `scalar_with` bound).
+const ARG_SCALE: u32 = 4;
 
 impl Role {
     fn new(m: &MachineKernel, core: Core, reg_trips: u32) -> Self {
@@ -131,9 +166,11 @@ impl Role {
             pc: 0,
             loops: Vec::new(),
             reg_trips,
+            arg_value: reg_trips.saturating_mul(ARG_SCALE),
             exits,
             conds,
             taken: std::collections::BTreeSet::new(),
+            regs: [None; 32],
             done: false,
         }
     }
@@ -143,6 +180,94 @@ impl Role {
         self.ops.get(self.pc).copied()
     }
 
+    /// A register's value; `x0` is always zero.
+    fn reg(&self, reg: u8) -> Option<u32> {
+        if reg == 0 {
+            Some(0)
+        } else {
+            self.regs[usize::from(reg)]
+        }
+    }
+
+    /// Write a register; `x0` discards the write.
+    fn set_reg(&mut self, reg: u8, value: Option<u32>) {
+        if reg != 0 {
+            self.regs[usize::from(reg)] = value;
+        }
+    }
+
+    /// The index and limit registers of the loop at `depth`: the same pair the
+    /// encoder opens it with (`lower::COMPUTE_PAIRS` for the Tensix roles,
+    /// `lower::MOVER_PAIRS` for the movers).
+    fn pair(&self, depth: usize) -> (Option<u8>, Option<u8>) {
+        let pairs: &[(u8, u8)] = match self.core {
+            Core::Reader | Core::Writer => &crate::lower::MOVER_PAIRS,
+            Core::Unpack | Core::Math | Core::Pack => &crate::lower::COMPUTE_PAIRS,
+        };
+        match pairs.get(depth) {
+            Some(&(index, limit)) => (Some(index), Some(limit)),
+            None => (None, None),
+        }
+    }
+
+    /// Open a loop at this pc: the encoder's `li(index, 0)` and the bound in
+    /// the limit register (`open_loop_reg`, `encode.rs:281-284`).
+    fn open_loop(&mut self, trips: u32) {
+        let (index, limit) = self.pair(self.loops.len());
+        if let Some(index) = index {
+            self.set_reg(index, Some(0));
+        }
+        if let Some(limit) = limit {
+            self.set_reg(limit, Some(trips));
+        }
+        self.loops.push(LoopFrame {
+            start: self.pc,
+            left: trips,
+            index,
+            limit,
+            trip: 0,
+        });
+    }
+
+    /// The value of `d = a op b` in RISC-V, or `None` when either operand is
+    /// unknown. `Div`/`Rem`/`Max`/`Min`/`Slt` are signed, the shifts mask to
+    /// 31 bits, and division by zero follows the ISA (`-1`, remainder `a`)
+    /// rather than panicking.
+    fn iarith(&self, op: crate::mir::IOp, a: u8, b: u8) -> Option<u32> {
+        use crate::mir::IOp;
+        let a = self.reg(a)?;
+        let b = self.reg(b)?;
+        Some(match op {
+            IOp::Add => a.wrapping_add(b),
+            IOp::Sub => a.wrapping_sub(b),
+            IOp::Mul => a.wrapping_mul(b),
+            IOp::Div => {
+                if b == 0 {
+                    u32::MAX
+                } else {
+                    (a as i32).wrapping_div(b as i32) as u32
+                }
+            }
+            IOp::Rem => {
+                if b == 0 {
+                    a
+                } else {
+                    (a as i32).wrapping_rem(b as i32) as u32
+                }
+            }
+            IOp::And => a & b,
+            IOp::Or => a | b,
+            IOp::Xor => a ^ b,
+            IOp::Sll => a << (b & 31),
+            IOp::Srl => a >> (b & 31),
+            IOp::Max => (a as i32).max(b as i32) as u32,
+            IOp::Min => (a as i32).min(b as i32) as u32,
+            IOp::Slt => u32::from((a as i32) < (b as i32)),
+            IOp::Eq => u32::from(a == b),
+            IOp::Ne => u32::from(a != b),
+        })
+    }
+
     /// One op. `false` means it is not runnable right now.
     fn step(&mut self, pace: &mut Pace) -> bool {
         let Some(op) = self.current() else {
@@ -150,12 +275,17 @@ impl Role {
             return false;
         };
         match op {
-            // A zero-or-one-trip body: run it on the first reach (the model has
-            // no guard values, and the body must be modelled as taken so its
-            // pushes are visible to the waits that need them), then jump its
-            // matching `EndIf` on every later reach.
-            MirOp::IfNonZero { .. } => {
-                if self.taken.insert(self.pc) {
+            // A guard the model computed runs its body exactly on the trips the
+            // condition holds on: `block < n-1` is the k-loop's own index
+            // against its own bound, not a free choice. A guard it could not
+            // compute keeps the old law -- run the body on the first reach so
+            // its pushes are visible, skip it afterwards.
+            MirOp::IfNonZero { cond } => {
+                let take = match self.reg(cond) {
+                    Some(value) => value != 0,
+                    None => self.taken.insert(self.pc),
+                };
+                if take {
                     self.pc += 1;
                 } else {
                     match self.conds.get(&self.pc).copied() {
@@ -177,29 +307,40 @@ impl Role {
                         self.pc += 1;
                     }
                 } else {
-                    self.loops.push((self.pc, count));
+                    self.open_loop(count);
                     self.pc += 1;
                 }
                 true
             }
             MirOp::EndLoop => {
-                match self.loops.last_mut() {
-                    Some((start, left)) => {
-                        *left -= 1;
-                        if *left == 0 {
-                            let start = *start;
+                let mut index_update: Option<(u8, u32)> = None;
+                let next = match self.loops.last_mut() {
+                    Some(frame) => {
+                        frame.left -= 1;
+                        if frame.left == 0 {
+                            let start = frame.start;
                             self.loops.pop();
-                            self.pc = start + 1;
                             // The loop just closed: step past its `endloop`.
-                            if let Some(&end) = self.exits.get(&start) {
-                                self.pc = end + 1;
+                            match self.exits.get(&start).copied() {
+                                Some(end) => Some(end + 1),
+                                None => Some(start + 1),
                             }
                         } else {
-                            self.pc = *start + 1;
+                            frame.trip += 1;
+                            if let Some(index) = frame.index {
+                                index_update = Some((index, frame.trip));
+                            }
+                            Some(frame.start + 1)
                         }
                     }
                     // Unbalanced marker: the parse has already refused this.
-                    None => self.pc += 1,
+                    None => Some(self.pc + 1),
+                };
+                if let Some((index, trip)) = index_update {
+                    self.set_reg(index, Some(trip));
+                }
+                if let Some(next) = next {
+                    self.pc = next;
                 }
                 true
             }
@@ -314,14 +455,44 @@ impl Role {
                 self.pc += 1;
                 true
             }
-            // A runtime-bound loop's trips are a launch value, so the model
-            // runs it the number of times a launch can make it *observably*
-            // different ([`symbolic_trips`]) instead of assuming one trip or
-            // skipping it. `reg_trips` is at least two, so the `EndLoop` pops
-            // this frame rather than an enclosing one.
+            // A runtime-bound loop's trips are a launch value. The model loads
+            // every argument as the same word, so the bound's own arithmetic
+            // evaluates, and the trips are that value clamped to
+            // [`symbolic_trips`] (one more than a saturating counter): long
+            // enough to expose a leak, never longer than the old fixed count.
             MirOp::LoopReg { reg } => {
-                let _ = reg;
-                self.loops.push((self.pc, self.reg_trips));
+                let trips = match self.reg(reg) {
+                    Some(value) => value.min(self.reg_trips),
+                    None => self.reg_trips,
+                };
+                if trips == 0 {
+                    if let Some(&end) = self.exits.get(&self.pc) {
+                        self.pc = end + 1;
+                    } else {
+                        self.pc += 1;
+                    }
+                } else {
+                    self.open_loop(trips);
+                    self.pc += 1;
+                }
+                true
+            }
+            // The scalar register file: the ops `lower` emits to compute a
+            // loop bound or a branch guard (`Li`, a launch argument, and
+            // `IArith` over them). Without these a guard has no value.
+            MirOp::Li { reg, value } => {
+                self.set_reg(reg, Some(value));
+                self.pc += 1;
+                true
+            }
+            MirOp::LoadArg { reg, .. } => {
+                self.set_reg(reg, Some(self.arg_value));
+                self.pc += 1;
+                true
+            }
+            MirOp::IArith { op, d, a, b } => {
+                let value = self.iarith(op, a, b);
+                self.set_reg(d, value);
                 self.pc += 1;
                 true
             }
