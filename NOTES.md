@@ -10922,3 +10922,14 @@ Card datum for `9d19ce16e` (row test, reset board): **0.156 ms, 19.41 TFLOP/s,
 count is not the serializer: the per-trip address `ADDDMAREG`/`LI` chain is the
 new cost, and it is the thing to remove next (hoist the strides into two
 registers once, or let the loop index address the pages).
+
+The stride hoist cannot be done with one step register: hoisting A's stride
+(`t3`) and reloading B's into the same register leaves `t3` holding B's stride
+on the next trip, so every k>0 A tile addresses a page of B's stride. On the card
+that read **0.136 ms / 22.22 TFLOP/s with 960 wrong pages**, against
+`0.151 ms / 19.96` and `960` for the same binary's first run — faster *and*
+wronger, so a green sim (which has K tiles that fit the small fixture) is not
+evidence here. Reverted: the k loop keeps the two `Li` strides per trip
+(`9d19ce16e`), card `0.156 ms / 19.41 TFLOP/s / 372 pages`, and the next way to
+recover the 5% is a fifth induction register for B's stride (or letting the loop
+index address the pages), not reusing `t3`.
