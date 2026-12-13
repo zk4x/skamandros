@@ -10890,3 +10890,35 @@ unpack context/credit sequence on its own, before any loop is involved: the
 `unpack_context` pass's pair/switch placement (`optimize.rs`, the `stored` arm)
 and the pc_buf-post credit are what must learn the register form. Reverted;
 tree green at `c39053b7b`.
+
+### The k loop works: the wedge was the base cache, not the registers or the order
+
+The blocker for every fold variant was one line: `unpack_bases_together`'s
+`base_cache`. With the page offset in a register the pair passed to it is the
+*same tuple* on every trip (`(cb, 0, Some(a3))`), so a cache declared outside
+the row loop skipped the write after the first trip: the second trip unpacked
+through the first trip's base. The sim reported it as
+`tensix_semget: sem=0 sem_max=15`, which read like a credit bug. **A fresh base
+cache per trip** (declared inside the row loop) fixes it; the register form and
+the k-outer order then pass `a_block_accumulator_matmuls_two_by_two`.
+
+Committed `9d19ce16e`: one RISC-V loop over the k steps in tt-metal's order —
+`for k` outer, rows inside, induction `a3`/`a4` (rows), `a5` (B), `t3` (step),
+`a2` never touched (the replay's `RDCFG 12` temp), extras folded into the
+induction registers, counters after the first `UNPACR` of the body (the
+reference's `SETADCZW` at word 33), laid-out fallback for more than two rows.
+Unpack Tensix stream **245 -> 155 words**; sim green.
+
+Word status of `SKAM_MOP=1 ... ttnn_binary our_row`: words 0-22 match (155 vs
+65). Word 23 is `SETADCZW` on our side and `SEMGET` on the reference's, because
+tt-metal's compiler split the call: its `ttmop 1,0,0` is at `0x7248` in a
+separate block, while our `UNPACR/counters/MOP/SEMGET` stays inline, and the
+`SEMGET` may not move before the `MOP` (that releases the context while the
+replay is still expanding).
+
+Card datum for `9d19ce16e` (row test, reset board): **0.156 ms, 19.41 TFLOP/s,
+372 pages wrong** — the loop costs ~5% of the wall against the laid-out
+`0.149 ms` and changes neither the value nor the page count. The Tenstix word
+count is not the serializer: the per-trip address `ADDDMAREG`/`LI` chain is the
+new cost, and it is the thing to remove next (hoist the strides into two
+registers once, or let the loop index address the pages).
