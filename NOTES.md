@@ -11525,3 +11525,80 @@ Trace facilities added for these questions: `TTSIM_TRACE_AFTER` (state after a
 word), `TTSIM_TRACE_CELL=row:col` (one assembled Dest datum after every
 instruction), `TTSIM_TRACE` bit 5 (each Dest row/column/value a pack reads),
 and the Dest access fields in the state dump.
+
+### The bf8 k loop reads page 8 of the A stage: the output page, never written
+
+The stepper's new audit (`scripts/ttsim_trace.sh debug`) prints in one run what
+took a session of traces to find. It names the anomaly and the datum's timeline:
+
+    A t0 @139570 unp reads 1024 bytes of zero at L1 0x53d40 (nothing wrote this page)
+    796 anomaly line(s) @139570..154904
+
+and `watch src_a:0:0:0` gives the whole story, compact:
+
+    @137343 W src_a[0,0,0] = 1 by UNPACR  reads L1 0x51b40+1024
+    @137379 R 32x = 1 ..
+    @139570 W src_a[0,0,0] = 0 by UNPACR  reads L1 0x53d40+1024
+    @139570 R 4x = 0   <-- zero
+    @139828 W src_a[0,0,0] = 1 by UNPACR  reads L1 0x523c0+1024
+    @139828 R 28x = 1 ..
+
+`watch l1:0x53d40` closes it: that page is never written before it is read; its
+first writer is the *packer* (`@173193 by PACR`), i.e. `0x53d40` is the output
+buffer (`%bo`, which starts one page past the A stage's eight). So the A `load`
+of one delivery per 16 carries page index 8 where the program's `%sba` is 0 or
+2 (`slot*2`, `slot = b % 2`): the unpack's page index leaves the stage and the
+whole tile multiplies by zero, which is why exactly one accumulator of the eight
+loses its trips (544 = 17 x 32 instead of 1024).
+
+The lowering's page index is `(fifo_rd_ptr + fifo_page_size * tile_index)`
+(`lower.rs:5037`, `emit_cb_base`); the runtime index is added to the base as
+16-byte units (`units = offset / 16`). A page index of 8 in a four-page stage
+means either the index register or the base word is one stage too high, and the
+next step is `emit_cb_base`'s `extra` register path, not the matmul.
+
+`perf` on the same run (one command) attributes the idle clocks:
+math 38.7 % idle (6463 on MVMUL, 249 on SETC16), unp 27.0 % (2233 STALLWAIT,
+1181 SETADCZW), pack 91.2 % (1954 SETC16). That is the perf picture to keep in
+mind while the value is fixed.
+
+### The bf8 A base word drifts because the config register is read back and added to
+
+The stepper's config watch answers the "which term" question in one run:
+
+    scripts/ttsim_trace.sh watch one_bf8_matmul_at_the_tt_metal_block_shape cfg:77
+
+On tile 0 it prints, for the whole block:
+
+    @137443 W cfg[77] = 0x51f3 (was 0x0)             by riscv1 pc=0x4e23c
+    @137447 W cfg[77] = 0x5237 (was 0x51f3, +68)     by unp WRCFG
+    @137701 W cfg[77] = 0x527b (was 0x5237, +68)     by riscv1 pc=0x4e234
+    ...
+    @138825 W cfg[77] = 0x538b (was 0x5347, +68)     by riscv1
+    @138829 W cfg[77] = 0x53cf (was 0x538b, +68)     by unp WRCFG   <- page 8
+
+and at the bad store the register dump and provenance name the instruction:
+
+    W ... cfg[77] = 0x538b ... by riscv1 pc=0x4e784
+      x5=0x538b x6=0x1dc x7=0xffef0134 x13=0x88 x14=0x1dc x15=0x1dc
+      last 8: ... 0x4e774:add(x5,x5,x6) 0x4e780:sw
+      provenance: x5<-0x4e774:add x6<-0x4e74c:or x14<-0x4e6d4:add
+
+So the page index the cfg carries is `x6`, copied from `x14` (`or x6, x14, x0`)
+and last written by an `add` at 0x4e6d4; `x13` (0x88 = page 2) is the other
+operand's index. The store value is `(LIMIT - SIZE) >> 4 - 1 + x6` with
+`(LIMIT - SIZE) = 0x51b00` (the A buffer's first exponent-section base), and the
+unpack's WRCFG then adds one page, so the A read lands at page 8 = `0x53d40`, the
+first page of the output buffer.
+
+The reference settles what the base is: tt-metal's unpack base is the *current*
+`fifo_rd_ptr - 1` and the index is relative to it
+(`llk_unpack_A_api.h:101-103`, `llk_unpack_AB_api.h:95-97`), the rd pointer being
+advanced and wrapped by `cb_pop_front` (`llk_io_unpack.h:46-64`, wrap test
+`fifo_rd_ptr >= fifo_limit`, `fifo_rd_ptr -= fifo_size`). Our lowering instead
+builds the base from the buffer's page 0 (`LIMIT - SIZE`, lower.rs:5090-5100) and
+adds an absolute page index; that index is where the drift lives.
+
+The next individual test is the seam itself: the A page index the config word
+carries for a two-slot, two-tile access must be 0/1 and 2/3 for the two slots,
+never 5 or 7. It is added before the fix and is red at the page the watch prints.

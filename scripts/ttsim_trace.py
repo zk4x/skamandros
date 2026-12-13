@@ -22,7 +22,7 @@ from collections import Counter, defaultdict
 TENSIX = re.compile(r"^T t(\d+) (\w+)\s+#(\d+)\s+(\S+)\s+0x([0-9a-f]+) @(\d+)(.*)$")
 RV32 = re.compile(r"^R t(\d+) (\S+) r(\d+) pc=0x([0-9a-f]+) inst=0x([0-9a-f]+) @(\d+)")
 SRC_L1 = re.compile(r"src_l1=0x([0-9a-f]+)\+(\d+)")
-WATCH_W = re.compile(r"^W t(\d+) @(\d+) (\w+)\[(.*?)\] = 0x([0-9a-f]+) \((\S+)\) by (\S+) 0x([0-9a-f]+)(.*)$")
+WATCH_W = re.compile(r"^W t(\d+) @(\d+) (\w+)\[(.*?)\] = 0x([0-9a-f]+) \((.*?)\) by (\S+)(?: \S+)? (?:pc=)?0x([0-9a-f]+)(.*)$")
 WATCH_R = re.compile(r"^R t(\d+) @(\d+) (\w+)\[(.*?)\] = 0x([0-9a-f]+) \((\S+)\) by (\S+)")
 NOW = re.compile(r"^\s+\| now: (.*)$")
 
