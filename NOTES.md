@@ -11129,3 +11129,43 @@ two launches of one matmul agree (first lanes [0, 0, 128, 63, ...] vs
 - Bisect in flight: `encode.rs` restored from `d7a550267^` (descriptor
   `(16,16,4)` + no throttle + two uncompress masks), one card run to split
   the fold from the transcription.
+
+### The bf8 card bisect closes: the MOP path was never value-green at the block shape; the fold's premise was false
+
+Twelve card runs behind `scripts/card_run.sh` (card runs are free, owner
+2026-12-13) settle the red bf8 benchmark (`one_bf8_matmul_at_the_tt_metal_block_shape`,
+junk lanes `[0,0,0,66,...]` = 32.0, two launches disagreeing):
+
+- The **faces path is green today**: the whole `src/` at `2896511e0`
+  (pre-fold default) passes exact — `0.106 ms, 19.1 TFLOP/s, worst |diff| 0`.
+- `80c716f9f` (the fold) with `encode.rs` from that green commit is **red**:
+  the MOP stream itself is the value break, not the pack counter
+  (`720eb07ee`), not the cfg transcription (`d7a550267`, exonerated earlier),
+  not `64d14aa06` (exonerated, see above).
+- `SKAM_MOP=1` bisect over the 30 row-work commits is **red at every code
+  commit, down to and below the range floor**: `5f9a83755`, `5a416ad11`,
+  `08722d851`, `da9a6589a`, `9d19ce16e`, `e16884a80`, `8d15f2159`,
+  `8d15f2159^` — all the same junk. At the recorded green anchor itself,
+  `7a16c1fe0`, **today's program does not compile** (`ttCompile:
+  TT_ERROR_SETRWC`: the `INCRWC`/`DEST_TARGET` tile positioning it predates).
+- Resolution: the recorded `SKAM_MOP=1` green (`0.098 ms / 20.6 TFLOP/s`,
+  entries above) was the **single-tile** bf8 program. The benchmark's own
+  program became the `2x4`-out-block form later, and **the MOP path has
+  never been value-green at that shape** — on the card (bf8, this entry) or
+  on the sim (tf32, the strided-SrcB seam). The fold's premise ("default
+  byte-identical to the flagged stream, so default is green") was true on
+  words and false on values: the flagged stream itself was unverified at the
+  block shape.
+
+So there is no regression to revert; the seam to fix is the MOP tile body's
+unpack delivery, and that seam **is** the 120 TFLOP/s mechanism (the MOP
+amortisation). The tt-metal reference for exactly that body is now extracted
+(`llk_unpack_AB_matmul.h:58-130` — the 12-word replay per context half:
+UNPACR, RDCFG `THCON_SEC* REG3 Base[_cntx1]_address`, ADDDMAREG by
+`TILE_SIZE_*` in **16-byte-word units** (`fifo_page_size`,
+`circular_buffer_init.h:41-45`), STALLWAIT, WRCFG, NOP; run by
+`TT_MOP(0, count-1, zmask 0/0xff)` with slots `replay_insn(0,6)` /
+`replay_insn(6,6)` and per-trip `switch_config_context`). The working
+hypothesis: our recorded body's per-tile base bump or its context-1 register
+half lands the second and later tiles' `UNPACR` at a wrong L1 offset —
+matching both the bf8 card junk and the tf32 strided-SrcB sim seam.
