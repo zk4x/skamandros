@@ -5268,10 +5268,24 @@ fn unpack_bases_together(
     // `TTI_STALLWAIT(p_stall::STALL_UNPACK, p_stall::TRISC_CFG)` (B3, C10)
     // before the `UNPACR` (`_llk_unpack_AB_matmul_`,
     // `llk_unpack_AB_matmul.h:389-427`).
+    // tt-metal's `semaphore_post(semaphore::UNPACK_SYNC)` is a scalar store to
+    // the PC buffer's `SemaphoreAccess` word, not a `SEMPOST` Tensix
+    // instruction (`ckernel.h:272-277`: `pc_buf_base[PC_BUF_SEMAPHORE_BASE +
+    // index] = 0`, `PC_BUF_SEMAPHORE_BASE` = 8, `PC_BUF_BASE` = 0xffe80000);
+    // the reference trisc0 stream carries no `SEMPOST` word for it.
     m.push(
         Core::Unpack,
-        MirOp::SemPostBare {
-            sem: SEM_UNPACK_SYNC,
+        MirOp::Li {
+            reg: reg::T1,
+            value: 0xffe8_0000 + 4 * (8 + u32::from(SEM_UNPACK_SYNC)),
+        },
+    );
+    m.push(
+        Core::Unpack,
+        MirOp::Sw {
+            value: reg::ZERO,
+            base: reg::T1,
+            at: 0,
         },
     );
     m.push(
