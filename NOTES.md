@@ -11006,3 +11006,56 @@ Next unit, forced by the red suite: the k-loop accumulation in the MOP form
 accumulating across k trips; the per-face path carried no such clear and was
 the green default. ttnn's math MOP accumulates across k (its end op is
 `SETRWC(CLR_A, SET_ABD_F)`, `Dest` untouched, `llk_math_matmul.h:1022-1032`).
+
+### The tf32 MOP seam: every Tensix word byte-verified against ttnn's own HiFi4 ELF; three vacuous "green" datums found
+
+The fold's red (`matmul_runs_on_the_simulator`, tf32) was debugged to the word
+against a **fresh ttnn reference**: a single-tile 32x32x32 tf32 matmul
+(`bmm_metal2`, HiFi4, `TT_METAL_SIMULATOR`, cache
+`/tmp/opencode/ttnn-cache4`), whose own output on ttsim is correct to tf32
+precision (max diff 0.029 on values ~10) — the simulator's fidelity model is
+exonerated; the bug is ours.
+
+**Corrected record first: `bf16_matmul_runs_on_the_simulator` SKIPS on the
+simulator** (`bf16_late_pack_skip`, ttsim refuses its late bf16 pack). Every
+"the MOP path is green for bf16" inference built on it was vacuous. The MOP
+path has no verified-correct value on the simulator for any dtype; the bf8
+card test (0.098 ms exact) is the only real green. The tf32 wrongness also
+predates the last three commits (red at `c6b8e9b1b^` with the flag).
+
+Byte-verified **identical to ttnn's ELF** (sim + RISC-V disassembly both
+sides): the math prologue SETC16 table (incl. cfg33=11264 for HiFi), the
+16-MVMUL REPLAY template (mods `[0,1,0,2, 0,1,0,4, 0,1,0,2, 0,1,0,5]`,
+`DstRow=0`), `SETRWC(3700000f)` reset, the post-MOP `SETRWC(CLR_B)`, the MOP
+config slots (`[1, 4, NOP, SETRWC, NOP, replay, NOP, replay, replay]` — the
+3-arg `ckernel_template` ctor has `loop_op1 = NOP`,
+`ckernel_template.h:276-287`), the unpack prologue, the 12-word unpack
+template, the per-trip `STALLWAIT(8,1024); UNPACR(1,flip); SEMGET(32);
+SETC16(41,ctx)` body, and the unpack MOP slots A0/skipA — `replay_word(0,6)`
+is byte-identical to `lltt::replay_insn(0,6) = 0x04000060`
+(`runtime/sfpi/include/lltt.h:36-40`; an earlier reading of "0x040000A0" was
+a hex conversion error). The fixture `.ttwords` lists are `.text`-only: the
+per-trip unpack `MOP` is emitted at runtime by a raw store into the
+instruction stream (`sw s2,0(s0)`), invisible to an objdump word walk.
+
+Eliminated **by experiment** (each change emitted and executed, values
+identical to the digit): the ADC x run (`SetadcxWord` 1024 vs 256), the tile
+descriptor geometry, `throttle_mode`, the uncompress context masks, the
+`FACE_DIM_*` GPR writes. The last three are now transcribed to tt-metal's
+own `_llk_unpack_hw_configure_` values (`cunpack_common.h:855-926`:
+descriptor `{src_format, uncompressed, x_dim 0|face_dim, y 1, z 4}`,
+`throttle_mode=2`, `uncompress_cntx0_3/4_7 = 0xf`, `Tile_x_dim = face_dim |
+face_dim<<16`, `FACE_DIM 41..44 = 128/64/32/16 halved`) — committed as
+transcription corrections even though none moved the values.
+
+The sharpest live datum pair: `identity x B` and `identity x identity`
+produce **identical** output rows (`[0, 655, 0, 548, ...]`) — the output
+does not depend on the B page — while the dense k=1 case tracks the operand
+data with small **integer** per-cell errors (first diffs
+`[1,-6,1,-7,11,7,-9,1,-4,5,...]`, `diff*4` all-integer histogram) — the
+products are data-dependent and near-right there. Leading suspect: a stale
+`SrcB` delivery (the probe's eight launches share one process and one L1; a
+one-launch-behind B page would make the identity rows a function of the
+*previous* case's B). Next datum: run the identity cases in separate
+processes / reorder them; if the junk follows the previous launch's B, the
+seam is the SrcB (unpacker-1) hand-over, not the math.

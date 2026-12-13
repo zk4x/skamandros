@@ -1905,12 +1905,18 @@ fn src_unpack_config(
     };
     let haloize = u32::from(haloize);
     let add_dest_cntr = u32::from(add_dest_cntr);
-    // A bf4 page carries no exponent section: bit 5 (`NoBFPExpSection`) and
-    // the forced shared exponent 129 replace it (`bf4_repack_analysis.md`
-    //.6; `UNPACR_Regular.md:133,675` — with `Force_shared_exp` set the
-    // exponent stream is not walked at all, so the 512-byte block is the whole
-    // page). The exponent is the power-of-two scale the nibbles recover to.
-    let mut descriptor = tile_descriptor(l1_format(dtype), 16, 16, 4);
+    // `_llk_unpack_hw_configure_`'s tile descriptor
+    // (`cunpack_common.h:855-879`): `in_data_format` is the L1 element's own
+    // format, `uncompressed` is set, `x_dim` is 0 for unpacker 0 (its per
+    // context `Tile_x_dim` below overrides it) and
+    // `unpB_face_r_dim * FACE_C_DIM` for unpacker 1, `y_dim` is 1 and `z_dim`
+    // the tile's four faces. The face pair is `16 x 16`, so the unpacker-1
+    // width is 256; a descriptor that names the face row (16) and a `y_dim`
+    // of 16 is not what the hardware walks, and the whole-tile `UNPACR` reads
+    // by it.
+    let face_dim = 16u32 * 16;
+    let x_dim = if unit == 0 { 0 } else { face_dim };
+    let mut descriptor = tile_descriptor(l1_format(dtype), x_dim as u16, 1, 4);
     if dtype == DType::Bf4 {
         descriptor[0] |= 1 << 5;
     }
@@ -1918,13 +1924,37 @@ fn src_unpack_config(
         0 => {
             config_set(words, thcon::THCON_SEC0_REG7_Offset_address, 0)?;
             config_set(words, thcon::THCON_SEC0_REG7_Offset_cntx1_address, 0)?;
-            config_set(words, thcon::THCON_SEC0_REG5_Tile_x_dim_cntx0, 16)?;
-            config_set(words, thcon::THCON_SEC0_REG5_Tile_x_dim_cntx1, 16)?;
+            // The canonical word packs the face size into both halves
+            // (`cunpack_common.h:916-919`: `face_dim | (face_dim << 16)`), the
+            // per-context fields of the `Config` word here being those halves.
+            config_set(
+                words,
+                thcon::THCON_SEC0_REG5_Tile_x_dim_cntx0,
+                face_dim,
+            )?;
+            config_set(
+                words,
+                thcon::THCON_SEC0_REG5_Tile_x_dim_cntx1,
+                face_dim,
+            )?;
             config_set(words, thcon::THCON_SEC0_REG2_Out_data_format, out)?;
+            // `config.f.throttle_mode = 2` (`cunpack_common.h:889`): the
+            // unpacker's own throttle, always 2 in the reference.
+            config_set(words, thcon::THCON_SEC0_REG2_Throttle_mode, 2)?;
             config_set(words, thcon::THCON_SEC0_REG2_Unpack_if_sel_cntx0, 0)?;
             config_set(words, thcon::THCON_SEC0_REG2_Unpack_if_sel_cntx1, 0)?;
+            // `uncompress_cntx0_3 = 0xf`, `uncompress_cntx4_7 = 0xf`
+            // (`cunpack_common.h:892-893`): all eight contexts read the page
+            // uncompressed. Two bits are not enough -- the whole-tile walk
+            // reads past the contexts the mask leaves enabled.
             config_set(words, thcon::THCON_SEC0_REG2_Disable_zero_compress_cntx0, 1)?;
             config_set(words, thcon::THCON_SEC0_REG2_Disable_zero_compress_cntx1, 1)?;
+            config_set(words, thcon::THCON_SEC0_REG2_Disable_zero_compress_cntx2, 1)?;
+            config_set(words, thcon::THCON_SEC0_REG2_Disable_zero_compress_cntx3, 1)?;
+            config_set(words, thcon::THCON_SEC0_REG2_Disable_zero_compress_cntx4, 1)?;
+            config_set(words, thcon::THCON_SEC0_REG2_Disable_zero_compress_cntx5, 1)?;
+            config_set(words, thcon::THCON_SEC0_REG2_Disable_zero_compress_cntx6, 1)?;
+            config_set(words, thcon::THCON_SEC0_REG2_Disable_zero_compress_cntx7, 1)?;
             config_set(words, thcon::THCON_SEC0_REG2_Haloize_mode, haloize)?;
             if dtype == DType::Bf4 {
                 config_set(words, thcon::THCON_SEC0_REG2_Force_shared_exp, 1)?;
@@ -1950,8 +1980,15 @@ fn src_unpack_config(
             // `Tile_x_dim_cntx` (the descriptor carries the width), and its
             // `Offset_address` cannot be written (reset zero).
             config_set(words, thcon::THCON_SEC1_REG2_Out_data_format, out)?;
+            config_set(words, thcon::THCON_SEC1_REG2_Throttle_mode, 2)?;
             config_set(words, thcon::THCON_SEC1_REG2_Disable_zero_compress_cntx0, 1)?;
             config_set(words, thcon::THCON_SEC1_REG2_Disable_zero_compress_cntx1, 1)?;
+            config_set(words, thcon::THCON_SEC1_REG2_Disable_zero_compress_cntx2, 1)?;
+            config_set(words, thcon::THCON_SEC1_REG2_Disable_zero_compress_cntx3, 1)?;
+            config_set(words, thcon::THCON_SEC1_REG2_Disable_zero_compress_cntx4, 1)?;
+            config_set(words, thcon::THCON_SEC1_REG2_Disable_zero_compress_cntx5, 1)?;
+            config_set(words, thcon::THCON_SEC1_REG2_Disable_zero_compress_cntx6, 1)?;
+            config_set(words, thcon::THCON_SEC1_REG2_Disable_zero_compress_cntx7, 1)?;
             config_set(words, thcon::THCON_SEC1_REG2_Haloize_mode, haloize)?;
             if dtype == DType::Bf4 {
                 config_set(words, thcon::THCON_SEC1_REG2_Force_shared_exp, 1)?;

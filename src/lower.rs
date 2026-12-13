@@ -4395,6 +4395,10 @@ fn matmul_config(m: &mut MachineKernel, b_transpose: bool, lofi: bool) -> Result
 /// `ADDDMAREG`, so `a2` is the value the step reads.
 const UNPACK_GPR_TMP0: u8 = crate::riscv::reg::A2;
 const UNPACK_GPR_TILE_SIZE_A: u8 = 36;
+const UNPACK_GPR_FACE_DIM_8X16: u8 = 41;
+const UNPACK_GPR_FACE_DIM_4X16: u8 = 42;
+const UNPACK_GPR_FACE_DIM_2X16: u8 = 43;
+const UNPACK_GPR_FACE_DIM_1X16: u8 = 44;
 
 /// The unpacker's own MOP, tt-metal's `_llk_unpack_AB_matmul_mop_config_`
 /// (`llk_unpack_AB_matmul.h:52-200`) at the `reuse_a` arm, which is the one
@@ -4490,6 +4494,34 @@ fn matmul_configure_unpack_mop(
             high: false,
         },
     );
+    // `_llk_unpack_hw_configure_`'s `FACE_DIM` registers
+    // (`cunpack_common.h:921-926`): the face sizes the unpacker's walk reads,
+    // both halves of each. A 16x16 face gives 128/64/32/16 elements per
+    // half-word pair.
+    for (gpr, half) in [
+        (UNPACK_GPR_FACE_DIM_8X16, 128u32),
+        (UNPACK_GPR_FACE_DIM_4X16, 64),
+        (UNPACK_GPR_FACE_DIM_2X16, 32),
+        (UNPACK_GPR_FACE_DIM_1X16, 16),
+    ] {
+        for high in [false, true] {
+            m.push(
+                Core::Unpack,
+                MirOp::Li {
+                    reg: reg::T0,
+                    value: half,
+                },
+            );
+            m.push(
+                Core::Unpack,
+                MirOp::SetDmaReg {
+                    value: reg::T0,
+                    target: gpr,
+                    high,
+                },
+            );
+        }
+    }
 
     // `ckernel_unpack_template(false, false, replay_insn(0, 6), 0, 0, 0,
     // replay_insn(6, 6), 0, 0)` (`llk_unpack_AB_matmul.h:196-206`), programmed
