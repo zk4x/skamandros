@@ -11186,3 +11186,28 @@ not a missing tweak: **548 cycles per 32x32x32 product where tt-metal's
 which the faces body cannot amortise. That is why the MOP fold was ordered,
 and why the MOP replay-body seam is the route to 120: it is the mechanism
 that removes the stalls, not a correctness detour.
+
+### The 22.44/23.57 datums were value-green; the same commit measures 18.52 today
+
+The owner's suspicion (2026-12-13): the trajectory's last values may be
+wrong-number runs. Two answers:
+
+1. **Not broken values.** The record's convention is that a wrong-value
+   card run is never a bare number — every one that week names its page
+   count (`22.22 with 960 wrong pages`, `372 pages are not 5504`,
+   `9d19ce16e 372 pages wrong`). The `bff43c5d0` entry (22.44) and
+   `b437d54e4` (23.57) are bare numbers beside `ttsim 142 passed`.
+2. **Confirmed on the card**: the whole tree at `bff43c5d0`
+   (`skam_b1` worktree, sim-first skip as the recorded run's) runs
+   `the_benchmark_row_runs_at_its_own_tiling` **green** — uniformity assert
+   passed, `0.163 ms / 18.52 TFLOP/s`. (A first attempt that mixed that
+   commit's library with HEAD's row program refused at compile with
+   `TT_TODO_CB_READ_OUTSIDE_LOOP` — proves nothing, mixed tree.)
+
+The new open question the confirmation raises: the same commit, same board,
+prints **18.52 today vs 22.44 recorded** (~20% down). Today's power state
+reads AICLK 1350 MHz as before but VCORE settled 812 mV (vs 823/827 mV in
+the era's logs); whether the delta is board state, thermal, or an
+undocumented env the datum's run carried is unresolved. Every absolute
+TFLOP/s datum from today should be read with that ~20% variance band until
+it is pinned.
