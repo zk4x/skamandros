@@ -2,27 +2,27 @@
 # Copyright (C) 2026 zk4x
 # SPDX-License-Identifier: Apache-2.0
 #
-# One command per question, on the traced simulator build.
-#
-#   scripts/ttsim_trace.sh watch <test> <datum> [tile]
-#       One datum's timeline: every write, every read, the producer page the
-#       value came from, and what each pipe was executing at that clock.
-#       datum: dst:<row>:<col> | src_a:<bank>:<row>:<col> |
-#              src_b:<bank>:<row>:<col> | l1:<byte-address>
+# One command per question, on the traced simulator build. Everything this
+# prints is produced by the simulator or the test itself; nothing parses a trace
+# afterwards.
 #
 #   scripts/ttsim_trace.sh debug <test>
-#       One command for a wrong value: run the test, print the anomalies the
-#       simulator's own model refuses to call correct (an unpack reading a page
-#       nothing wrote, a pack reading a Dst row nothing wrote), then where each
-#       role spent its clocks, then the test's own verdict.
+#       The anomalies the simulator's own model refuses to call a correct run,
+#       each with the config register, the page, the writer and the write before
+#       it, and the clock ledger of each role. Nothing else: no datum to guess.
+#
+#   scripts/ttsim_trace.sh watch <test> <datum> [tile]
+#       One datum's timeline: every write with its clock and, for an unpack, the
+#       L1 page it read; every run of reads; and, after each line, what every
+#       pipe is executing. datum: dst:<row>:<col> | src_a:<bank>:<row>:<col> |
+#       src_b:<bank>:<row>:<col> | l1:<byte-address> | cfg:<reg>
 #
 #   scripts/ttsim_trace.sh perf <test>
-#       Where the clock went: per role and opcode, and the cycles each role
-#       waited for its next instruction, worst first. No trace bits beyond the
-#       instruction lines.
+#       The clock ledger only: per role, its instruction count, span, idle clocks
+#       and the instructions the waits were paid for.
 #
 #   scripts/ttsim_trace.sh trace <test> [bits]
-#       Per-opcode counts, the clock span, and every unpack's L1 read.
+#       Raw instruction lines (bits, default 1) plus the ledger.
 #
 #   scripts/ttsim_trace.sh bench <test>
 #       The test's own hot-run lines (ms, TFLOP/s, tok/s), no tracing.
@@ -30,14 +30,17 @@
 #   scripts/ttsim_trace.sh build
 #       Rebuild the traced ttsim from source.
 #
-# The simulator is built from source so the trace hooks are present:
-#   TTSIM_SRC        the ttsim checkout (default ~/Dev/cpp/ttsim)
-#   TTSIM_TRACE_OP   restrict instruction lines to these opcode bytes
-#   TTSIM_TRACE_L1   extra L1 ranges to dump at each traced word (addr:len,...)
-#   TTSIM_TRACE_AT   instruction words that dump the full tensix state
-#   TTSIM_TRACE_MAX  line cap (the run continues)
-#   TTSIM_TRACE_TIMEOUT  seconds before the run is killed (default 600)
-#   TTSIM_TEST       the test file a mode runs (default e2e)
+# The encoded listing (`SKAM_IR=1`) prints every word with the machine-kernel op
+# that emitted it (`; #N Li { .. }`), so the instruction word a trace line shows
+# is looked up in the listing by that word, and the op is on the line.
+#
+#   TTSIM_SRC          the ttsim checkout (default ~/Dev/cpp/ttsim)
+#   TTSIM_TEST         the test file a mode runs (default e2e)
+#   TTSIM_TRACE_PC     only RISC-V lines in a hex pc window (lo:hi)
+#   TTSIM_TRACE_L1     extra L1 ranges to dump at each traced word (addr:len,..)
+#   TTSIM_TRACE_AT     instruction words that dump the full tensix state
+#   TTSIM_TRACE_MAX    line cap (the run continues)
+#   TTSIM_TRACE_TIMEOUT seconds before the run is killed (default 600)
 #
 # Trace bits (TTSIM_TRACE), for the raw modes: 1 tensix lines, 2 riscv lines,
 # 4 full state dump, 8 dump a src bank when it becomes valid, 16 dump the L1 an
@@ -66,7 +69,9 @@ run() {
         AGENT=1 "TT_METAL_SIMULATOR=$LIB" "TTSIM_TRACE=$bits" "TTSIM_TRACE_FILE=$trace"
         "TTSIM_TRACE_MAX=${TTSIM_TRACE_MAX:-2000000}"
     )
-    envs+=("TTSIM_AUDIT=${TTSIM_AUDIT:-0}")
+    [ -n "${TTSIM_PERF:-}" ] && envs+=("TTSIM_PERF=$TTSIM_PERF")
+    [ -n "${TTSIM_AUDIT:-}" ] && envs+=("TTSIM_AUDIT=$TTSIM_AUDIT")
+    [ -n "${TTSIM_TRACE_PC:-}" ] && envs+=("TTSIM_TRACE_PC=$TTSIM_TRACE_PC")
     [ -n "$watch" ] && envs+=("TTSIM_TRACE_WATCH=$watch")
     [ -n "$tile" ] && envs+=("TTSIM_TRACE_TILE=$tile")
     ( cd "$ROOT" && env "${envs[@]}" timeout "${TTSIM_TRACE_TIMEOUT:-600}" \
@@ -83,37 +88,33 @@ run() {
 
 case "${1:-}" in
     build) build ;;
-    watch)
-        test=${2:?usage: ttsim_trace.sh watch <test> <datum> [tile]}
-        datum=${3:?datum: dst:r:c | src_a:b:r:c | src_b:b:r:c | l1:addr}
-        tile=${4:-0}
-        build
-        trace=$(run "$test" 0 "$datum" "$tile" "watch-$test")
-        python3 "$ROOT/scripts/ttsim_trace.py" watch "$trace"
-        ;;
     debug)
         test=${2:?usage: ttsim_trace.sh debug <test>}
         export TTSIM_AUDIT=1
         build
-        trace=$(run "$test" 1 "" "" "debug-$test")
-        python3 "$ROOT/scripts/ttsim_trace.py" audit "$trace"
-        echo
-        python3 "$ROOT/scripts/ttsim_trace.py" perf "$trace"
-        echo
-        echo "test verdict:"
-        grep -E "panicked|assertion|left:|right:|test result|bf8 matmul|TFLOP" "${trace%.txt}.out" | tail -6 || true
+        trace=$(run "$test" 0 "" "" "debug-$test")
+        cat "$trace"
+        ;;
+    watch)
+        test=${2:?usage: ttsim_trace.sh watch <test> <datum> [tile]}
+        datum=${3:?datum: dst:r:c | src_a:b:r:c | src_b:b:r:c | l1:addr | cfg:reg}
+        tile=${4:-0}
+        build
+        trace=$(run "$test" 0 "$datum" "$tile" "watch-$test")
+        cat "$trace"
         ;;
     perf)
         test=${2:?usage: ttsim_trace.sh perf <test>}
+        export TTSIM_PERF=1
         build
-        trace=$(run "$test" 1 "" "" "perf-$test")
-        python3 "$ROOT/scripts/ttsim_trace.py" perf "$trace"
+        trace=$(run "$test" 0 "" "" "perf-$test")
+        grep '^# ' "$trace" || true
         ;;
     trace)
         test=${2:?usage: ttsim_trace.sh trace <test> [bits]}
         build
-        trace=$(run "$test" "${3:-17}" "" "" "trace-$test")
-        python3 "$ROOT/scripts/ttsim_trace.py" summary "$trace"
+        trace=$(run "$test" "${3:-1}" "" "" "trace-$test")
+        cat "$trace"
         ;;
     bench)
         test=${2:?usage: ttsim_trace.sh bench <test>}
@@ -121,5 +122,5 @@ case "${1:-}" in
         trace=$(run "$test" 0 "" "" "bench-$test")
         grep -iE "tflop|ms,|median|tok/s|passed|failed" "${trace%.txt}.out" || true
         ;;
-    *) sed -n '5,32p' "$0" | sed 's/^# \{0,1\}//'; exit 2 ;;
+    *) sed -n '5,45p' "$0" | sed 's/^# \{0,1\}//'; exit 2 ;;
 esac

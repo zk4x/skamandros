@@ -11462,7 +11462,9 @@ the unpack's own arithmetic resolved -- base `+1`, fifo offset and first datum
 included.
 
 `scripts/ttsim_trace.sh trace <test>` rebuilds ttsim, runs the named test and
-summarizes (`scripts/ttsim_trace.py`); `bench` runs it untraced.
+prints the trace and the ledger; `bench` runs it untraced. There is no parser
+step: the trace, the audit and the clock ledger are the simulator's own output,
+and the encoded listing names the op inline (see below).
 
 **The first finding, in one run.** `matmul_runs_on_the_simulator` is red at
 element 0 (`got 0, want -11`). Its trace showed
@@ -11602,3 +11604,22 @@ adds an absolute page index; that index is where the drift lives.
 The next individual test is the seam itself: the A page index the config word
 carries for a two-slot, two-tile access must be 0/1 and 2/3 for the two slots,
 never 5 or 7. It is added before the fix and is red at the page the watch prints.
+
+### The debugger has no parser step
+
+Owner rule (2026-12-13): a python parser is a signal that the debugger is missing
+an output. Everything the debugging questions needed now comes from the tool that
+has the datum:
+
+- the audit (`TTSIM_AUDIT=1`) prints the anomaly, the config register, the page,
+  the writer and the write before it, with registers -- 763 lines on the bf8
+  matmul, no filtering;
+- `watch` prints one datum's whole timeline with `| now:` after every line;
+- the clock ledger (per role: instructions, span, idle, the instruction each wait
+  was paid for) is printed by the simulator at each host read of tile memory and
+  at exit, because a failing test never reaches exit;
+- the encoded listing (`SKAM_IR=1`) prints `; #164 Sw { value: 5, base: 7, at: 0 }`
+  on every word, so the instruction word a trace line prints is grepped in the
+  listing and the lowering op is on that line.
+
+`scripts/ttsim_trace.py` is deleted; `scripts/ttsim_trace.sh` runs and prints.
