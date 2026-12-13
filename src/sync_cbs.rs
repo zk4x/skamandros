@@ -1694,7 +1694,7 @@ impl Kernel {
     fn insert_accesses(&mut self, p: &mut Placement) -> Result<(), ttStatus> {
         // The zero-or-one-trip bodies (the program's branches): a read inside one
         // is released inside it (see the clamp below).
-        let (branch_loops, _branch_ends) = branch_loops(self);
+        let (branch_loops, branch_ends) = branch_loops(self);
         // Producer circular-buffer operations. A block cb's circular-buffer operation is its runs': the reserve
         // sits at the block's level, before the first op that leads into the walk,
         // and the push at the publish. A cb without a stated block keeps one
@@ -1718,8 +1718,18 @@ impl Kernel {
                     Some(loop_op) => *loop_op,
                     None => run.first,
                 };
-                p.edits.push((anchor, Op::Reserve { cb: *cb, n }, true));
-                p.edits.push((run.publish, Op::Push { cb: *cb, n }, false));
+                // A fill inside a zero-or-one-trip body (a branch) is filled
+                // only when the branch runs, so its reserve and push go *in*
+                // the body, not around it: measured on the card, a reserve
+                // placed before the loop's own header ran on every trip and the
+                // second one blocked on a full ring (tt-metal's intermed0 is
+                // filled once, by block 0's pack).
+                let reserve_before = !branch_loops.contains(&anchor);
+                let push_after = !branch_ends.contains(&run.publish);
+                p.edits
+                    .push((anchor, Op::Reserve { cb: *cb, n }, reserve_before));
+                p.edits
+                    .push((run.publish, Op::Push { cb: *cb, n }, push_after));
             }
         }
         // The read side waits for every block once and releases it after the last
