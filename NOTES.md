@@ -11291,3 +11291,18 @@ items. This machine's sibling `/home/x/Dev/rust/tt-isa` (rev `b30889e`,
 next to skamandros. Open design question, not acted on: the `"0.2.0"`
 fallback is silently wrong for the current firmware source; a packaged
 build should refuse by name instead.
+
+### tt-isa is on crates.io; the firmware fallback is 0.3.0 and verified
+
+Follow-up to the other-PC build failure: the owner published `tt-isa 0.3.0`
+to crates.io. Verified the package is the same source as this tree's
+sibling: the .crate's sha256 equals the Cargo.lock checksum
+(`4c05c9068825af3e3e406e2aad0ab75cb7218e9f87028b816224abdb7cdb6a28`),
+`program_fits` at `arch/blackhole/l1.rs:99` and `RD_RESP_RECEIVED` in
+`arch/blackhole/noc.rs` both present. The firmware fallback in `build.rs`
+is bumped `"0.2.0"` -> `"0.3.0"`, and the two "not on crates.io yet"
+comments (Cargo.toml, build.rs) are corrected. Done-condition run: the tree
+copied to `/tmp/opencode/skam-nosisa` (no `../tt-isa` sibling, the other
+PC's exact condition) builds green -- `Compiling tt-isa v0.3.0` from the
+registry, firmware images included, `Finished dev profile`. The silent
+wrong-version fallback from the previous entry is closed.

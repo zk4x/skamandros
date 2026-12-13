@@ -150,8 +150,11 @@ fn main() {
         copy_tree(&firmware_dir, &build_dir);
         // The firmware manifest is read from a copy, so a path dependency has to
         // be absolute. On this tree the dependency is the sibling `../tt-isa`,
-        // whose split into architectures is not on crates.io yet; a packaged
-        // crate has no sibling and takes the registry version instead.
+        // which stays the source of truth for local development; a tree without
+        // the sibling takes the published registry version instead. The
+        // registry `0.3.0` is the same source (checksum-verified against this
+        // tree, `program_fits`/`RD_RESP_RECEIVED` present), so a build without
+        // the sibling must pin at least it.
         let sibling = manifest.join("../tt-isa");
         let dependency = if sibling.join("Cargo.toml").exists() {
             let path = sibling
@@ -159,7 +162,7 @@ fn main() {
                 .expect("could not resolve the sibling tt-isa");
             format!("{{ path = {path:?} }}")
         } else {
-            "\"0.2.0\"".to_string()
+            "\"0.3.0\"".to_string()
         };
         let manifest_in = std::fs::read_to_string(firmware_dir.join("Cargo.toml.in"))
             .expect("could not read the firmware manifest");

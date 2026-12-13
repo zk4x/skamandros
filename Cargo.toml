@@ -30,9 +30,10 @@ default = ["firmware"]
 firmware = []
 
 [dependencies]
-# The architecture split (Blackhole under `arch::blackhole`, the `Arch` trait,
-# Quasar's tables) is not on crates.io yet; the sibling tree is the source of
-# truth until it is released.
+# The architecture split (Blackhole under `arch::blackhole`, the `Arch`
+# trait, Quasar's tables) is published as `tt-isa 0.3.0`; the sibling
+# `../tt-isa` tree is still the development source of truth when present
+# (the firmware build links it, `build.rs`).
 tt-isa = { version = "0.3.0" }
 libloading = "0.8"
 libc = "0.2"
