@@ -1183,8 +1183,20 @@ impl fmt::Display for MachineKernel {
         for (sem, value) in &self.sems {
             writeln!(f, "sem{sem} = {value}")?;
         }
+        // The number is the op's index within its core's stream, which is the
+        // tag the encoded listing prints beside each word: a word that runs
+        // wrong in a trace leads back to exactly this line.
+        let mut nth = [0usize; 5];
         for (core, op) in self.ops.iter() {
-            write!(f, "{}: ", core.name())?;
+            let index = match core {
+                Core::Reader => &mut nth[0],
+                Core::Unpack => &mut nth[1],
+                Core::Math => &mut nth[2],
+                Core::Pack => &mut nth[3],
+                Core::Writer => &mut nth[4],
+            };
+            write!(f, "{} #{}: ", core.name(), *index)?;
+            *index += 1;
             write_op(f, op)?;
             writeln!(f)?;
         }

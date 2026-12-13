@@ -23,6 +23,13 @@ use core::fmt;
 use crate::encode::{Elem, Stream};
 use crate::mir::MachineKernel;
 
+/// Whether the debug listing is asked for. Read once: the encoder checks it per
+/// op, and the environment cannot change mid-launch.
+pub(crate) fn listing() -> bool {
+    static LISTING: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *LISTING.get_or_init(|| std::env::var_os("SKAM_IR").is_some())
+}
+
 /// Print the machine kernel when `SKAM_IR` is set.
 pub(crate) fn machine(m: &MachineKernel) {
     if std::env::var_os("SKAM_IR").is_some() {
@@ -50,6 +57,10 @@ impl fmt::Display for Stream {
         }
         for (at, elem) in self.rendered().iter().enumerate() {
             write!(f, "{at:4}: ")?;
+            if let Elem::Riscv(word) = elem {
+                write!(f, "{word:#010x} ")?;
+            }
+            let source = self.source(at);
             match elem {
                 Elem::Tensix(instruction) => {
                     let def = instruction.def();
@@ -61,6 +72,12 @@ impl fmt::Display for Stream {
                 }
                 Elem::Riscv(word) => {
                     write!(f, "{}", riscv(*word, at))?;
+                }
+            }
+            if let Some(op) = source {
+                write!(f, "  ; #{op}")?;
+                if let Some(text) = self.op_text.get(op as usize) {
+                    write!(f, " {text}")?;
                 }
             }
             writeln!(f)?;

@@ -60,15 +60,37 @@ pub(crate) enum Elem {
 }
 
 /// A role's program under construction.
-#[derive(Debug, Clone, Default)]
+#[derive(Debug, Clone)]
 pub struct Stream {
     pub(crate) elems: Vec<Elem>,
+    /// The machine-kernel op each word came from, so a wrong word in a trace is
+    /// read back as the op (and the lowering step) that emitted it. `u32::MAX`
+    /// is scaffolding: the ABI bracket and a word no op covers.
+    pub(crate) tags: Vec<u32>,
+    /// The op being emitted now; every word appended takes it as its tag.
+    cur_tag: u32,
+    /// Each op's own rendering, by tag, when the listing is asked for: the
+    /// encoded line then names the lowering step it came from without a
+    /// separate MIR listing to look it up in.
+    pub(crate) op_text: Vec<String>,
     /// The callee-saved registers this program uses: the loop counters from the
     /// third level on, and the mover's request temporaries. The executor calls
     /// a program as a function and keeps its own frame in that bank, so a
     /// program that uses any of them saves and restores them around its body,
     /// exactly as a compiled callee would.
     saved: Vec<u8>,
+}
+
+impl Default for Stream {
+    fn default() -> Self {
+        Stream {
+            elems: Vec::new(),
+            tags: Vec::new(),
+            cur_tag: u32::MAX,
+            op_text: Vec::new(),
+            saved: Vec::new(),
+        }
+    }
 }
 
 impl Stream {
@@ -92,6 +114,7 @@ impl Stream {
 
     fn push(&mut self, instruction: Instruction) {
         self.elems.push(Elem::Tensix(instruction));
+        self.tags.push(self.cur_tag);
     }
 
     fn extend(&mut self, instructions: impl IntoIterator<Item = Instruction>) {
@@ -103,6 +126,29 @@ impl Stream {
     /// Append one already-encoded RISC-V word.
     fn rv(&mut self, word: u32) {
         self.elems.push(Elem::Riscv(word));
+        self.tags.push(self.cur_tag);
+    }
+
+    /// Remember what the op at `index` is, for the listing. Only read when
+    /// `SKAM_IR` asks, so a production launch pays a branch.
+    fn note(&mut self, index: usize, op: &MirOp) {
+        if !crate::debug::listing() {
+            return;
+        }
+        if self.op_text.len() <= index {
+            self.op_text.push(format!("{op:?}"));
+        }
+    }
+
+    /// The op the rendered word at `at` came from, if any. The rendered stream
+    /// is the callee save, the ops, the restore and the return, so the ops
+    /// start after the save.
+    pub(crate) fn source(&self, at: usize) -> Option<u32> {
+        let save = crate::riscv::callee_save(&self.saved).len();
+        self.tags
+            .get(at.checked_sub(save)?)
+            .copied()
+            .filter(|tag| *tag != u32::MAX)
     }
 
     /// Append an assembled RISC-V sequence.
@@ -591,7 +637,9 @@ fn encode_mover(
     let mut loops = Vec::new();
     // Each open `IfNonZero`'s unconditional skip word (`jal` to the end).
     let mut ifs: Vec<usize> = Vec::new();
-    for op in &ops {
+    for (index, op) in ops.iter().enumerate() {
+        out.cur_tag = index as u32;
+        out.note(index, op);
         if encode_int(op, out, &mut loops, &MOVER_PAIRS, m.core_info)? {
             continue;
         }
@@ -1047,6 +1095,8 @@ fn encode_unpack(
     let mut ifs: Vec<usize> = Vec::new();
     let mut ifs: Vec<usize> = Vec::new();
     for (i, op) in ops.iter().enumerate() {
+        out.cur_tag = i as u32;
+        out.note(i, op);
         // The unpacker's config bank is runtime state and the cache below is
         // straight-line: at a loop head the previous execution is the loop's
         // own tail, not the instruction before it in the stream, so every
@@ -2203,6 +2253,8 @@ fn encode_math(
     let mut loops = Vec::new();
     let mut ifs: Vec<usize> = Vec::new();
     while at < ops.len() {
+        out.cur_tag = at as u32;
+        out.note(at, &ops[at]);
         if encode_int(&ops[at], out, &mut loops, &COMPUTE_PAIRS, core_info)? {
             at += 1;
             continue;
@@ -3009,7 +3061,9 @@ fn encode_pack(
     let mut last_offset: Option<Dst> = None;
     let mut loops = Vec::new();
     let mut ifs: Vec<usize> = Vec::new();
-    for op in ops {
+    for (index, op) in ops.iter().enumerate() {
+        out.cur_tag = index as u32;
+        out.note(index, op);
         let before = if std::env::var_os("SKAM_COUNT").is_some() {
             Some(out.len())
         } else {
@@ -4089,7 +4143,9 @@ fn encode_unpack_quasar(
     let block = quasar_block(Core::Unpack);
     let mut state = QuasarUnpackState::default();
     let mut loops = Vec::new();
-    for op in ops {
+    for (index, op) in ops.iter().enumerate() {
+        out.cur_tag = index as u32;
+        out.note(index, op);
         if encode_int(op, out, &mut loops, &COMPUTE_PAIRS, m.core_info)? {
             continue;
         }
@@ -4381,6 +4437,8 @@ fn encode_math_quasar(m: &MachineKernel, ops: &[MirOp], out: &mut Stream) -> Res
     let mut at = 0usize;
     let mut loops = Vec::new();
     while at < ops.len() {
+        out.cur_tag = at as u32;
+        out.note(at, &ops[at]);
         if encode_int(&ops[at], out, &mut loops, &COMPUTE_PAIRS, m.core_info)? {
             at += 1;
             continue;
@@ -5227,7 +5285,9 @@ fn encode_pack_quasar(m: &MachineKernel, ops: &[MirOp], out: &mut Stream) -> Res
     let mut pack_mask: Option<PackMask> = None;
     let mut bd: Option<(Cb, u32)> = None;
     let mut loops = Vec::new();
-    for op in ops {
+    for (index, op) in ops.iter().enumerate() {
+        out.cur_tag = index as u32;
+        out.note(index, op);
         if encode_int(op, out, &mut loops, &COMPUTE_PAIRS, m.core_info)? {
             continue;
         }
