@@ -14017,6 +14017,35 @@ fn matmul_block_mop(
                 },
             );
         }
+        // The address counters and the x run are the block's *init*, once,
+        // before the first `UNPACR`: `_llk_unpack_AB_matmul_init_` writes
+        // `SETADCZW` and then both `SETADCXX`s before it configures the MOP
+        // (`llk_unpack_AB_matmul.h:263-293`). An `UNPACR` ahead of the
+        // `SETADCXX` reads its x run from whatever the counters held, which on
+        // a fresh unpacker is `ch0_x = ch1_x = 0`: a single datum, delivered as
+        // a valid bank, so the Matrix Unit consumes a one-element operand for
+        // the first half of the block.
+        m.push(
+            Core::Unpack,
+            MirOp::Setadczw {
+                w0: Some(0),
+                w1: Some(0),
+                u0: true,
+                u1: true,
+                z0: Some(0),
+                z1: Some(0),
+            },
+        );
+        for unit in [0u8, 1u8] {
+            m.push(
+                Core::Unpack,
+                MirOp::SetadcxWord {
+                    unit,
+                    first: 0,
+                    count: TILE_ELEMENTS,
+                },
+            );
+        }
         for role in [Core::Unpack, Core::Math, Core::Pack] {
             m.push(role, MirOp::Loop { count: a_k });
         }
@@ -14044,33 +14073,6 @@ fn matmul_block_mop(
                     addr_mode: 0,
                 },
             );
-            // The block's counters sit after the first `UNPACR` and before its
-            // `MOP`, as the reference's loop body has them (`SETADCZW` at word
-            // 33, between the unpack groups and the `MOP`), and they are
-            // reprogrammed every trip like any other loop-body word.
-            if row == 0 {
-                m.push(
-                    Core::Unpack,
-                    MirOp::Setadczw {
-                        w0: Some(0),
-                        w1: Some(0),
-                        u0: true,
-                        u1: true,
-                        z0: Some(0),
-                        z1: Some(0),
-                    },
-                );
-                for unit in [0u8, 1u8] {
-                    m.push(
-                        Core::Unpack,
-                        MirOp::SetadcxWord {
-                            unit,
-                            first: 0,
-                            count: TILE_ELEMENTS,
-                        },
-                    );
-                }
-            }
             m.push(
                 Core::Unpack,
                 MirOp::Mop {

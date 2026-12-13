@@ -11447,3 +11447,44 @@ ttnn's, but the number depends on our own launch's cb L1 placement, which
 no stream comparison can see. Next: log the base the RISC-V actually stores
 on the sim, and the cb's `fifo_addr` beside it, and compare against where
 the page provably sits (the round-trip probe's buffer).
+
+### The simulator now steps: the trace names the unpack's own L1 address, and the first `UNPACR` read one datum
+
+The simulation build carries an environment-driven trace (ttsim branch
+`ttsim-trace`, `src/trace.cpp`, hooks in `libttsim.cpp`/`riscv_impl.h`/
+`tensix.cpp`). It prints one line per retired Tensix instruction with the
+mnemonic from the generated opcode table, the state deltas and the clock;
+`TTSIM_TRACE_OP` filters opcodes and the run ends with per-opcode counts, so a
+filter cannot hide one. The dump prints SrcA/SrcB in L1 order, Dst as a 32x32
+tile in logical (row, column) through the simulator's stored-row mapping, and
+the exact L1 bytes an unpack read (`src_l1=addr+len`), taken from the address
+the unpack's own arithmetic resolved -- base `+1`, fifo offset and first datum
+included.
+
+`scripts/ttsim_trace.sh trace <test>` rebuilds ttsim, runs the named test and
+summarizes (`scripts/ttsim_trace.py`); `bench` runs it untraced.
+
+**The first finding, in one run.** `matmul_runs_on_the_simulator` is red at
+element 0 (`got 0, want -11`). Its trace showed
+
+    #20 UNPACR 0x428000c1 src_l1=0x4d8c0+4     <- one datum, delivered valid
+    #24 UNPACR 0x420000c1 src_l1=0x4e8c0+4096
+    #54 UNPACR 0x428000c1 src_l1=0x4d8c0+4096
+    #58 UNPACR 0x420000c1 src_l1=0x4e8c0+4096
+
+The zero-length bank was consumed for the first half of the block. The cause
+was the emission order: `matmul_block_mop` put `SETADCZW` and both `SETADCXX`
+inside the trip, after the trip's first `UNPACR`, so that `UNPACR` read its x
+run from counters that were still `ch0_x = ch1_x = 0` (count 1).
+`_llk_unpack_AB_matmul_init_` writes them before the loop
+(`llk_unpack_AB_matmul.h:263-293`), and they are the block's init, not per-trip
+work. Moved to the block init; all four reads are now `+4096` and the Src
+banks are verified correct against the pages (`src_a` = B, `src_b` =
+identity, bit-exact).
+
+**The seam that remains.** With both operands correct in the FPU, the first
+`MVMUL` changes only the 16-bit Dst cells (`0xb082...`) and leaves the low
+halves untouched: `write_dst32b` was not taken, so the FPU is accumulating in
+16-bit. The state dump now prints `dst access: fp32_acc=... int8_math=...
+remap_addrs=... swizzle_32b=...` per traced word, which is the next datum to
+read.
