@@ -3384,6 +3384,7 @@ fn lower_with(k: &Kernel, data_base: u32, target: Target) -> Result<MachineKerne
                                 dt_b,
                                 b_transpose,
                                 true,
+                                i == 0 && j == 0,
                             )?;
                             continue;
                         }
@@ -3437,6 +3438,7 @@ fn lower_with(k: &Kernel, data_base: u32, target: Target) -> Result<MachineKerne
                             dt_b,
                             b_transpose,
                             false,
+                            i == 0 && j == 0,
                         )?;
                         m.push(
                             Core::Unpack,
@@ -4413,45 +4415,9 @@ fn matmul_configure_unpack_mop(
             cond: 1 << 10,
         },
     );
-    // `_llk_unpack_AB_matmul_init_`'s counters (`llk_unpack_AB_matmul.h:262`):
-    // `SETADCZW(0b011, 0, 0, 0, 0, 0b1111)` zeroes both unpackers' W and Z
-    // counters, and the x run is the whole tile. Programmed here and again per
-    // tile, because an unpack into `Dst` between tiles re-programs both
-    // counters.
-    m.push(
-        Core::Unpack,
-        MirOp::Setadczw {
-            w0: Some(0),
-            w1: Some(0),
-            u0: true,
-            u1: true,
-            z0: Some(0),
-            z1: Some(0),
-        },
-    );
-    for unit in [0u8, 1u8] {
-        m.push(
-            Core::Unpack,
-            MirOp::SetadcxWord {
-                unit,
-                first: 0,
-                count: TILE_ELEMENTS,
-            },
-        );
-    }
-    for (unit, dtype, haloize) in [(1u8, dt_a, false), (0u8, dt_b, b_transpose)] {
-        m.push(
-            Core::Unpack,
-            MirOp::UnpackConfig {
-                unit,
-                to_src: true,
-                dtype,
-                haloize,
-                add_dest_cntr: false,
-                ch1_z_stride: 0,
-            },
-        );
-    }
+    // The counters and banks are the first tile's (`matmul_tile_mop` writes
+    // them once per block); this function only loads the replay's tile-size
+    // GPR, one tile here (`kt_dim` = 1).
     m.push(
         Core::Unpack,
         MirOp::Li {
@@ -13922,6 +13888,7 @@ fn matmul_tile_mop(
     dt_b: DType,
     b_transpose: bool,
     finish: bool,
+    first: bool,
 ) -> Result<(), ttStatus> {
     // The page each unpacker is already pointed at (unit 1 = A, unit 0 = B).
     let mut base_cache: [Option<(Cb, u32, Option<u8>)>; 2] = [None, None];
@@ -13968,48 +13935,46 @@ fn matmul_tile_mop(
         (cb_a, page_a, extra_a),
         (cb_b, page_b, extra_b),
     )?;
-    // `_llk_unpack_AB_matmul_init_`'s counters and banks are per tile here: the
-    // recorded `UNPACR` reads the ADC run and the bank the last unpack left,
-    // and a `copy` that unpacked into `Dst` between tiles re-programmed both.
-    // The replayed `UNPACR` needs the `Src` override, and an unpack into `Dst`
-    // between tiles (`copy_tile`'s reload) cleared it. The field is one word;
-    // the bank itself was programmed once at the program's head, because a
-    // bank write inside the tile loop lands while the previous tile's `MOP` is
-    // still expanding (`mop_sync`'s rule applies to RISC stores).
-    m.push(
-        Core::Unpack,
-        MirOp::Setadczw {
-            w0: Some(0),
-            w1: Some(0),
-            u0: true,
-            u1: true,
-            z0: Some(0),
-            z1: Some(0),
-        },
-    );
-    for unit in [0u8, 1u8] {
+    // `_llk_unpack_AB_matmul_init_`'s counters and banks are written once per
+    // block (`first`), ahead of the tile walk: every unpack here is a `Src`
+    // unpack, so nothing between tiles reprograms the ADC run or the bank, and
+    // tt-metal writes them in the init, not in each tile (`llk_unpack_AB_matmul.h:260-281`).
+    if first {
         m.push(
             Core::Unpack,
-            MirOp::SetadcxWord {
-                unit,
-                first: 0,
-                count: TILE_ELEMENTS,
+            MirOp::Setadczw {
+                w0: Some(0),
+                w1: Some(0),
+                u0: true,
+                u1: true,
+                z0: Some(0),
+                z1: Some(0),
             },
         );
-    }
-    for (unit, dtype, haloize) in [(1u8, dt_a, false), (0u8, dt_b, b_transpose)] {
-        unpack_config_cached(
-            m,
-            &mut cfg_cache,
-            MirOp::UnpackConfig {
-                unit,
-                to_src: true,
-                dtype,
-                haloize,
-                add_dest_cntr: false,
-                ch1_z_stride: 0,
-            },
-        );
+        for unit in [0u8, 1u8] {
+            m.push(
+                Core::Unpack,
+                MirOp::SetadcxWord {
+                    unit,
+                    first: 0,
+                    count: TILE_ELEMENTS,
+                },
+            );
+        }
+        for (unit, dtype, haloize) in [(1u8, dt_a, false), (0u8, dt_b, b_transpose)] {
+            unpack_config_cached(
+                m,
+                &mut cfg_cache,
+                MirOp::UnpackConfig {
+                    unit,
+                    to_src: true,
+                    dtype,
+                    haloize,
+                    add_dest_cntr: false,
+                    ch1_z_stride: 0,
+                },
+            );
+        }
     }
     m.push(
         Core::Unpack,
@@ -14304,11 +14269,12 @@ fn matmul_tile(
     dt_b: DType,
     b_transpose: bool,
     finish: bool,
+    first: bool,
 ) -> Result<(), ttStatus> {
     if matmul_mop() {
         matmul_tile_mop(
             m, cb_a, stage_a, page_a, extra_a, cb_b, stage_b, page_b, extra_b, acc_reg, dt_a,
-            dt_b, b_transpose, finish,
+            dt_b, b_transpose, finish, first,
         )
     } else {
         matmul_tile_faces(

@@ -329,7 +329,7 @@ pub fn reg_sync(m: &mut MachineKernel) -> Result<(), ttStatus> {
                     // sends to `Src` writes no `Dst` and needs no register.
                     let src_after = ops[at..]
                         .iter()
-                        .take_while(|(_, o)| !matches!(o, MirOp::MopSync))
+                        .take_while(|(_, o)| !matches!(o, MirOp::Mop { .. }))
                         .any(|(_, o)| {
                             matches!(*o, MirOp::UnpackConfig { unit: u, to_src: true, .. } if u == unit)
                         });
