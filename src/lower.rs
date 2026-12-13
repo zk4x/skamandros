@@ -14128,10 +14128,6 @@ fn matmul_block_mop(
     // `bmm_large_block_zm_fused_bias_activation_metal2.cpp:470-500`), and a
     // section post inside a RISC loop would post once per trip.
     for k in 0..a_k {
-        // A fresh base cache per step: the replay advances the streamed
-        // operand's base itself, so a write may never be skipped between
-        // steps even when the literal offsets repeat.
-        let mut base_cache: [Option<(Cb, u32, Option<u8>)>; 2] = [None, None];
         // `t_dim = rt_dim` (`reuse_a`): the reused operand is unpacked once per
         // row tile, the streamed one is walked by the MOP. The replay advances
         // the streamed operand's base by a tile per iteration
@@ -14155,11 +14151,51 @@ fn matmul_block_mop(
                     bound: 2,
                 },
             );
+            // A fresh base cache per step: with the page offset in a register
+            // the pair is the same tuple on every step, and a shared cache
+            // would skip the write after the first.
+            let mut base_cache: [Option<(Cb, u32, Option<u8>)>; 2] = [None, None];
+            m.push(
+                Core::Unpack,
+                MirOp::Li {
+                    reg: reg::A3,
+                    value: pa / 16,
+                },
+            );
+            if let Some(base) = extra_a {
+                m.push(
+                    Core::Unpack,
+                    MirOp::IArith {
+                        op: IOp::Add,
+                        d: reg::A3,
+                        a: reg::A3,
+                        b: base,
+                    },
+                );
+            }
+            m.push(
+                Core::Unpack,
+                MirOp::Li {
+                    reg: reg::A4,
+                    value: pb / 16,
+                },
+            );
+            if let Some(base) = extra_b {
+                m.push(
+                    Core::Unpack,
+                    MirOp::IArith {
+                        op: IOp::Add,
+                        d: reg::A4,
+                        a: reg::A4,
+                        b: base,
+                    },
+                );
+            }
             unpack_bases_together(
                 m,
                 &mut base_cache,
-                (cb_a, pa, extra_a),
-                (cb_b, pb, extra_b),
+                (cb_a, 0, Some(reg::A3)),
+                (cb_b, 0, Some(reg::A4)),
             )?;
             m.push(
                 Core::Unpack,
