@@ -3303,7 +3303,7 @@ fn lower_with(k: &Kernel, data_base: u32, target: Target) -> Result<MachineKerne
                     let phases = matmul_fidelity_phases(dt_a, dt_b);
                     matmul_configure_mop(&mut m, b_transpose, lofi, phases)?;
                     let tile_units = cb_page_bytes(&m, cb_b)? / 16;
-                    matmul_configure_unpack_mop(&mut m, dt_a, dt_b, b_transpose, tile_units)?;
+                    matmul_configure_unpack_mop(&mut m, tile_units)?;
                     let cfg: Vec<_> = m.ops.drain(start..).collect();
                     m.ops.splice(0..0, cfg);
                 }
@@ -4340,9 +4340,6 @@ const UNPACK_GPR_TILE_SIZE_A: u8 = 36;
 /// both unpackers, and `TILE_SIZE_A` = one tile in 16-byte units.
 fn matmul_configure_unpack_mop(
     m: &mut MachineKernel,
-    dt_a: DType,
-    dt_b: DType,
-    b_transpose: bool,
     tile_units: u32,
 ) -> Result<(), ttStatus> {
     use tt_isa::arch::blackhole::backend::{block, cond};
