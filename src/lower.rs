@@ -10417,17 +10417,38 @@ fn arrival_wait(
     let sbase = site_base(&mut ops, &mut scratch, site)?;
     let got = scratch.take()?;
     site_addr(&mut ops, &mut scratch, got, sbase, SITE_GOT)?;
+    // The wake-up is a counter, not a boolean: the producer increments GOT once
+    // per trip on every path, and the consumer has consumed DONE arrivals, so
+    // the trip it is about to read is GOT == DONE + 1. No word is cleared, so a
+    // producer that runs ahead of the consumer cannot overwrite a wake-up the
+    // consumer has not seen -- the boolean form did, and that is what made the
+    // leader's own-done wait load-bearing (NOTES, `da04159d4`).
+    let done = scratch.take()?;
+    site_addr(&mut ops, &mut scratch, done, sbase, SITE_DONE)?;
+    let bound = scratch.take()?;
     let word = scratch.take()?;
-    ops.push(MirOp::L1PollNonZero {
-        base: got,
-        reg: word,
-    });
-    ops.push(MirOp::Sw {
-        value: reg::ZERO,
-        base: got,
+    ops.push(MirOp::Lw {
+        reg: bound,
+        base: done,
         at: 0,
     });
+    let one = scratch.take()?;
+    ops.push(MirOp::Li { reg: one, value: 1 });
+    ops.push(MirOp::IArith {
+        op: IOp::Add,
+        d: bound,
+        a: bound,
+        b: one,
+    });
+    scratch.give(one);
+    scratch.give(done);
+    ops.push(MirOp::L1PollBelow {
+        base: got,
+        reg: word,
+        bound,
+    });
     scratch.give(word);
+    scratch.give(bound);
     scratch.give(got);
     scratch.give(sbase);
     if nest < loop_at.len() {
@@ -11260,29 +11281,6 @@ fn expand_to(
     // T0 waiting for a trip nobody will announce again. Measured on a
     // one-column grid, where the A expand pins x and so has no remote
     // receivers to pace the leader: every worker stopped at `done 9 / trip 10`.
-    // The leader must not wait on its own consumer: the card hung at
-    // `TT_ERROR_FIRMWARE_TIMEOUT` (tile (1,2), generation 49) with the wait
-    // removed, so the boolean wake-up word this path raises for T0 is what the
-    // wait protects. tt-metal's sender (`reader_bmm_tile_layout_in0_sender_padding.cpp`)
-    // waits only on its receivers' `sender_sem.up` credits, which the receivers
-    // deposit after `reserve_back`; its leader has no such wait because its
-    // arrival is a cb push, not a per-trip boolean. Removing this without
-    // replacing the wake-up word is not safe.
-    {
-        let done = pool.take()?;
-        site_addr(&mut ops, &mut pool, done, sbase, SITE_DONE)?;
-        let trip = pool.take()?;
-        load_at(&mut ops, trip, sbase, SITE_TRIP);
-        let cur = pool.take()?;
-        ops.push(MirOp::L1PollBelow {
-            base: done,
-            reg: cur,
-            bound: trip,
-        });
-        pool.give(cur);
-        pool.give(trip);
-        pool.give(done);
-    }
     // This trip's send ran (or was correctly skipped for a one-cell span):
     // count it, the bound the next trip's waits name. Outside the remote
     // check so the count advances even when there is nobody to send to.
@@ -11291,14 +11289,7 @@ fn expand_to(
     {
         let got = pool.take()?;
         site_addr(&mut ops, &mut pool, got, sbase, SITE_GOT)?;
-        let one = pool.take()?;
-        ops.push(MirOp::Li { reg: one, value: 1 });
-        ops.push(MirOp::Sw {
-            value: one,
-            base: got,
-            at: 0,
-        });
-        pool.give(one);
+        incr_word(&mut ops, &mut pool, got)?;
         pool.give(got);
         let trip_at = pool.take()?;
         site_addr(&mut ops, &mut pool, trip_at, sbase, SITE_TRIP)?;
@@ -11317,18 +11308,57 @@ fn expand_to(
     // DONE, and this trip's deposit waits for the previous trip's count, so
     // the leader's next send never overwrites a page T0 is still reading.
     {
+        // `SKAM_LAG` is how many blocks the credit lets the leader run ahead
+        // (the operand ring's depth minus one; `SKAM_DEPTH` sets the ring).
+        let lag: u32 = std::env::var("SKAM_LAG")
+            .ok()
+            .and_then(|v| v.parse().ok())
+            .unwrap_or(1);
+        // tt-metal's credit is a *space* credit, one block ahead of the
+        // consumer: `dfb_in1.reserve_back` succeeds when the ring's slot for
+        // this block is free, which with `MCAST_INPUT_BUFFERING_DEPTH = 2` is
+        // after the compute popped block i-2, not i-1
+        // (`reader_bmm_tile_layout_in1_receiver_writer_padding.cpp:119-130`).
+        // The bound is therefore DONE >= TRIP - 1 (nothing to wait for on the
+        // first trip), and the counted wake-up above is what makes it safe:
+        // trip i lands in slot i&1 while T0 still unpacks trip i-1.
         let trip = pool.take()?;
         load_at(&mut ops, trip, sbase, SITE_TRIP);
+        ops.push(MirOp::IfNonZero { cond: trip });
+        let bound = pool.take()?;
+        let one = pool.take()?;
+        ops.push(MirOp::Li { reg: one, value: lag });
+        ops.push(MirOp::IArith {
+            op: IOp::Sub,
+            d: bound,
+            a: trip,
+            b: one,
+        });
+        // `trip - lag` underflows for the first `lag` trips; clamp to 0.
+        let lt = pool.take()?;
+        ops.push(MirOp::IArith {
+            op: IOp::Slt,
+            d: lt,
+            a: trip,
+            b: one,
+        });
+        ops.push(MirOp::IfNonZero { cond: lt });
+        ops.push(MirOp::Li { reg: bound, value: 0 });
+        ops.push(MirOp::EndIf);
+        pool.give(lt);
+        pool.give(one);
         let done = pool.take()?;
         site_addr(&mut ops, &mut pool, done, sbase, SITE_DONE)?;
         let cur = pool.take()?;
         ops.push(MirOp::L1PollBelow {
             base: done,
             reg: cur,
-            bound: trip,
+            bound,
         });
         pool.give(cur);
         pool.give(done);
+        pool.give(bound);
+        ops.push(MirOp::EndIf);
         pool.give(trip);
     }
     // The leader's endpoint, held live past the credit deposit: a pull
@@ -11461,14 +11491,7 @@ fn expand_to(
     {
         let got = pool.take()?;
         site_addr(&mut ops, &mut pool, got, sbase, SITE_GOT)?;
-        let one = pool.take()?;
-        ops.push(MirOp::Li { reg: one, value: 1 });
-        ops.push(MirOp::Sw {
-            value: one,
-            base: got,
-            at: 0,
-        });
-        pool.give(one);
+        incr_word(&mut ops, &mut pool, got)?;
         pool.give(got);
     }
     // This trip's receive ran: count it, the bound the next trip's waits name.
@@ -11511,14 +11534,7 @@ fn expand_to(
         pool.give(outside);
         let got = pool.take()?;
         site_addr(&mut ops, &mut pool, got, sbase, SITE_GOT)?;
-        let one = pool.take()?;
-        ops.push(MirOp::Li { reg: one, value: 1 });
-        ops.push(MirOp::Sw {
-            value: one,
-            base: got,
-            at: 0,
-        });
-        pool.give(one);
+        incr_word(&mut ops, &mut pool, got)?;
         pool.give(got);
         let trip_at = pool.take()?;
         site_addr(&mut ops, &mut pool, trip_at, sbase, SITE_TRIP)?;

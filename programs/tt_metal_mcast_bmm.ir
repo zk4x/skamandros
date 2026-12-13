@@ -130,7 +130,10 @@
 %b0d0 = mod %blkn %depth
 %asl0 = mul %b0d0 %apages
 %bsl0 = mul %b0d0 %bpages
-%b0lm = add %blkn %kmid
+# The last peel publishes block `kmid-1`, the one the middle loop's last copy
+# filled (the reader runs one block ahead: copy of the next, publish of this).
+%km1 = sub %kmid %tile
+%b0lm = add %blkn %km1
 %b0ld = mod %b0lm %depth
 %asll = mul %b0ld %apages
 %bsll = mul %b0ld %bpages
@@ -185,7 +188,11 @@ endloop
 %kn = add %kk %tile
 %k0 = mul %kn %kb
 %k0n = mul %k0 %ncols
-%b0mm = add %blkn %kn
+# A software pipeline: this body copies block `kk+1` (`%kn`) into the next ring
+# slot and publishes block `kk`, which is what the compute below consumes. The
+# copy of the next block is therefore already in flight while this block is
+# multicast, which is the only thing that lets the ring depth mean anything.
+%b0mm = add %blkn %kk
 %b0md = mod %b0mm %depth
 %aslm = mul %b0md %apages
 %bslm = mul %b0md %bpages
