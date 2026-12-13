@@ -11344,3 +11344,33 @@ step's product lands; (b) a B page is read where A belongs. The per-tile
 math body (`SetDstTarget`, math `Mop{1,0,0}`, `SETRWC{flip_src_b}`,
 DEST_TARGET reset) is the next diff, against `_llk_math_matmul_`
 (`llk_math_matmul.h:940-1028`); a qwen4 agent is on exactly that boundary.
+
+### The configure_unpack_AB counter unit is arbitrated dead for tf32 too -- the whole trio, together
+
+The owner ordered the seam fixed with the card as an unlimited oracle
+(2026-12-13); the tf32 sim is the fast half of that oracle
+(`matmul_runs_on_the_simulator`, fresh-process, one run per hypothesis,
+0.03 s). The one untested combination from the `64d14aa06` record was the
+counter unit **taken together**: `SRCA_SET_Base = 0x4` was already in our
+startup (`encode.rs` "the startup above sets it (`SETC16 5,4`)"),
+`Dest_cntx0/1 = 4*16` was already written by `encode`'s unit-0 config
+(`cunpack_common.h:919-935`), so setting the last two fields --
+`add_dest_cntr: unit == 0` and `ch1_z_stride = datum_bytes * 256` -- at
+both MOP-path format sites (`matmul_tile_mop`'s init,
+`matmul_block_mop`'s row-0) completes the trio. **Result: the tf32
+identity case is unchanged** (`element 0: left 0.0, right -11.0`, the same
+strided signature as entry `11063`). With the bf8 datum (`64d14aa06`:
+junk identical with and without), the counter unit is now dead on both
+dtypes with the full reference trio present. The change stays in the tree
+as a transcription (the reference writes these values unconditionally,
+`cunpack_common.h:799-812`), like the earlier transcription corrections
+that moved no value.
+
+The seam is therefore NOT the register-side counter/stride. What remains
+unverified against the reference is the **runtime RISC-V half**: the
+byte-verified comparison covered the static words, but the per-trip base
+computation and its units are runtime stores invisible to the word walk
+(NOTES: "invisible to an objdump word walk"). Next unit: diff our per-trip
+RISC-V unpack sequence for the tf32 single tile against ttnn's own ELF at
+`/tmp/opencode/ttnn-cache4` -- the same binary that runs value-correct on
+ttsim.

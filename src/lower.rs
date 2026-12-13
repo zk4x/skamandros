@@ -13814,6 +13814,9 @@ fn matmul_tile_mop(
             );
         }
         for (unit, dtype, haloize) in [(1u8, dt_a, false), (0u8, dt_b, b_transpose)] {
+            // `configure_unpack_AB` (`cunpack_common.h:799-812`), as the block
+            // path above: the ch1 destination counter on unpacker 0 only and
+            // the face stride in bytes, not zero.
             unpack_config_cached(
                 m,
                 &mut cfg_cache,
@@ -13822,8 +13825,8 @@ fn matmul_tile_mop(
                     to_src: true,
                     dtype,
                     haloize,
-                    add_dest_cntr: false,
-                    ch1_z_stride: 0,
+                    add_dest_cntr: unit == 0,
+                    ch1_z_stride: dtype.bytes() * FACE_ELEMENTS,
                 },
             );
         }
@@ -13942,6 +13945,14 @@ fn matmul_block_mop(
     // streaming `MOP` and the next step's base pair.
     let mut cfg_cache: [Option<MirOp>; 2] = [None, None];
     for (unit, dtype, haloize) in [(1u8, dt_a, false), (0u8, dt_b, b_transpose)] {
+        // `configure_unpack_AB` (`cunpack_common.h:799-812`): the ch1
+        // destination counter is enabled for unpacker 0 only, and the face
+        // stride is `FACE_C_DIM * FACE_R_DIM * datum_size_in_bytes` -- 1024
+        // for tf32, 512 for bf16, 256 for bf8. A zero stride lands every face
+        // on the same register destination, which is the strided whole-tile
+        // delivery the MOP path produced (`64d14aa06` had this unit alone and
+        // was reverted for not moving the bf8 card junk; the tf32 sim seam --
+        // the other half of that arbitration -- is what it must fix).
         unpack_config_cached(
             m,
             &mut cfg_cache,
@@ -13950,8 +13961,8 @@ fn matmul_block_mop(
                 to_src: true,
                 dtype,
                 haloize,
-                add_dest_cntr: false,
-                ch1_z_stride: 0,
+                add_dest_cntr: unit == 0,
+                ch1_z_stride: dtype.bytes() * FACE_ELEMENTS,
             },
         );
     }
