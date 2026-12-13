@@ -262,6 +262,26 @@ pub fn reg_sync(m: &mut MachineKernel) -> Result<(), ttStatus> {
             repeats.push((at, at + 1 + usize::from(len)));
         }
     }
+    // The zero-or-one-trip bodies (each role's `IfNonZero` .. `EndIf`): a
+    // producer's release inside one runs only when the branch is taken, while
+    // its consumer's take runs every trip. tt-metal's release
+    // (`tile_regs_release`) sits outside its `if (last_out)` split, so a post
+    // found inside a conditional body is hoisted to just after its `EndIf`.
+    let mut conditional_ends: Vec<(usize, usize, Core)> = Vec::new();
+    {
+        let mut open: BTreeMap<Core, Vec<usize>> = BTreeMap::new();
+        for (at, (role, op)) in ops.iter().enumerate() {
+            match *op {
+                MirOp::IfNonZero { .. } => open.entry(*role).or_default().push(at),
+                MirOp::EndIf => {
+                    if let Some(start) = open.get_mut(role).and_then(|v| v.pop()) {
+                        conditional_ends.push((start, at, *role));
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
     let take_at = |p: usize| -> usize {
         repeats
             .iter()
@@ -1125,6 +1145,13 @@ pub fn reg_sync(m: &mut MachineKernel) -> Result<(), ttStatus> {
         // count cannot change: the op at `at` is the release itself, never a
         // loop boundary.
         let at = post_at(at);
+        // Out of any conditional body of the producer (see `conditional_ends`).
+        let at = conditional_ends
+            .iter()
+            .filter(|(start, end, role)| *role == edge.producer && *start < at && at <= *end)
+            .map(|(_, end, _)| end + 1)
+            .max()
+            .unwrap_or(at);
         let at = match ops.get(at) {
             Some((role, MirOp::SemPost { sem }))
                 if *role == edge.producer && reserved.iter().any(|(s, _)| s == sem) =>

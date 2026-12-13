@@ -61,6 +61,27 @@ fn is_pack(k: &Kernel, op: &Op) -> bool {
     }
 }
 
+/// Whether a loop bound is a comparison cast to i32: a zero-or-one-trip body,
+/// the program's branch. It is not a `Dst` section boundary -- both sides of a
+/// branch pack the same section, exactly as tt-metal's `if (last_out)` bodies
+/// do inside the k loop.
+fn is_branch(k: &Kernel, bound: OpId) -> bool {
+    if let Op::Cast { src, .. } = *k.at(bound) {
+        return matches!(
+            *k.at(src),
+            Op::Binary {
+                op: crate::ir::BOp::Cmplt
+                    | crate::ir::BOp::Cmpgt
+                    | crate::ir::BOp::Cmpge
+                    | crate::ir::BOp::Eq
+                    | crate::ir::BOp::NotEq,
+                ..
+            }
+        );
+    }
+    false
+}
+
 /// Insert the four locks into `k`, which must already have its cb operations.
 pub fn lock_dst(k: &mut Kernel) -> Result<(), ttStatus> {
     let mut in_compute = false;
@@ -99,6 +120,9 @@ pub fn lock_dst(k: &mut Kernel) -> Result<(), ttStatus> {
                 pending = None;
                 in_compute = false;
             }
+            Op::Loop { bound, .. } if is_branch(k, bound) => {
+                loops.push(id);
+            }
             Op::Loop { .. } => {
                 // A loop boundary releases `Dst` if the packer holds it, but it
                 // does not end a cone that has not packed yet: tt-metal puts
@@ -116,7 +140,16 @@ pub fn lock_dst(k: &mut Kernel) -> Result<(), ttStatus> {
                 loops.push(id);
             }
             Op::EndLoop => {
-                if in_compute {
+                // A branch's `endloop` closes no section: the branch body's
+                // pack belongs to the enclosing loop's trip.
+                let branch = loops
+                    .last()
+                    .map(|start| match *k.at(*start) {
+                        Op::Loop { bound, .. } => is_branch(k, bound),
+                        _ => false,
+                    })
+                    .unwrap_or(false);
+                if in_compute && !branch {
                     close(&mut state, id, &mut edits);
                 }
                 let Some(start) = loops.pop() else {
@@ -169,14 +202,33 @@ pub fn lock_dst(k: &mut Kernel) -> Result<(), ttStatus> {
                                 if let Some(start) = pending.take() {
                                     edits.push((start, Op::MathLock));
                                 }
+                                // A pack inside a zero-or-one-trip body: the
+                                // commit and the packer's wait belong to the
+                                // whole trip, before the branch, exactly as
+                                // tt-metal's `tile_regs_commit` precedes its
+                                // `if (last_out)` / partial-pack split. Placed
+                                // at the store they would run only when the
+                                // branch is taken, and math's `tile_regs_acquire`
+                                // on the other trips would wait for a commit
+                                // that never came (measured: the card wedge --
+                                // `SemWait sem1` in math, the post only in the
+                                // last_out body).
+                                let anchor = loops
+                                    .iter()
+                                    .copied()
+                                    .find(|start| match *k.at(*start) {
+                                        Op::Loop { bound, .. } => is_branch(k, bound),
+                                        _ => false,
+                                    })
+                                    .unwrap_or(id);
                                 if commit_relock {
-                                    edits.push((id, Op::MathLock));
+                                    edits.push((anchor, Op::MathLock));
                                 }
                                 // The math thread commits the section the pack
                                 // reads, even when the last writer was a loop
                                 // that ended before this store.
-                                edits.push((id, Op::MathUnlock));
-                                edits.push((id, Op::PackLock));
+                                edits.push((anchor, Op::MathUnlock));
+                                edits.push((anchor, Op::PackLock));
                                 state = State::Pack;
                                 has_math = false;
                             }

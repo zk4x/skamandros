@@ -119,6 +119,23 @@ fn compile_pruned(k: &Kernel, target: crate::mir::Target, elide: bool) -> Result
             u32::try_from(base + u64::from(block)).map_err(|_| ttStatus::TT_ERROR_L1_ARENA)?;
         let mut machine = k.lower_at_for(data_base, target)?;
         passes(&mut machine)?;
+        // `SKAM_MIR=1` prints each role program as the machine kernel has it:
+        // the artifact a store/wait/reserve/push placement question is read
+        // from, host-side, without a card.
+        if std::env::var_os("SKAM_MIR").is_some() {
+            for core in [
+                crate::mir::Core::Reader,
+                crate::mir::Core::Unpack,
+                crate::mir::Core::Math,
+                crate::mir::Core::Pack,
+                crate::mir::Core::Writer,
+            ] {
+                eprintln!("=== {core:?} ===");
+                for (i, op) in machine.stream(core).enumerate() {
+                    eprintln!("{i:4}: {op:?}");
+                }
+            }
+        }
         // The schedule check: the five role programs must be able to finish
         // together on the cbs, sems and l1_semaphore words this plan hands them.
         // A pipeline that can only deadlock is refused here, before a launch,

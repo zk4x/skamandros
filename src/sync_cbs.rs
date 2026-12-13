@@ -174,6 +174,7 @@ impl Kernel {
 
         let mut loops: Vec<OpId> = Vec::new();
         let (branch_loops, branch_ends) = branch_loops(self);
+        let _ = (&branch_loops, &branch_ends);
         // The loads whose page a later `Src` reader still needs, and the loop
         // stack the reader sits in (so a read that repeats is released after
         // its loop, not once per iteration).
@@ -1691,6 +1692,9 @@ impl Kernel {
     /// shares one circular-buffer operation per body and the balance at the end refuses real
     /// shortfalls.
     fn insert_accesses(&mut self, p: &mut Placement) -> Result<(), ttStatus> {
+        // The zero-or-one-trip bodies (the program's branches): a read inside one
+        // is released inside it (see the clamp below).
+        let (branch_loops, _branch_ends) = branch_loops(self);
         // Producer circular-buffer operations. A block cb's circular-buffer operation is its runs': the reserve
         // sits at the block's level, before the first op that leads into the walk,
         // and the push at the publish. A cb without a stated block keeps one
@@ -1895,11 +1899,45 @@ impl Kernel {
                     .get(&wait_anchor)
                     .copied()
                     .ok_or(ttStatus::TT_INTERNAL_BUG)?;
-                let pop_at = p
+                let mut pop_anchor = pop_anchor;
+                let mut pop_at = p
                     .position
                     .get(&pop_anchor)
                     .copied()
                     .ok_or(ttStatus::TT_INTERNAL_BUG)?;
+                // A read inside a zero-or-one-trip body (the program's branch) is
+                // released inside that body: the page's later reader in a sibling
+                // branch does not run on the same trip, so a pop anchored outside
+                // would pop a page the trip never waited for. Clamp the release to
+                // the branch's end.
+                for &start in &consumer.stack {
+                    if !branch_loops.contains(&start) {
+                        continue;
+                    }
+                    let Some(&end) = p.end_of.get(&start) else {
+                        continue;
+                    };
+                    let (Some(&s), Some(&e)) =
+                        (p.position.get(&start), p.position.get(&end))
+                    else {
+                        continue;
+                    };
+                    if s <= wait_at && wait_at <= e && pop_at > e {
+                        // Anchor *inside* the body: the pop is applied with
+                        // `insert_after`, so the body's `endloop` would put it
+                        // outside the branch. The branch's last op is inside.
+                        let inside = self
+                            .ops()
+                            .filter(|(id, _)| p.position.get(id).copied() == Some(e - 1))
+                            .map(|(id, _)| id)
+                            .next();
+                        let Some(inside) = inside else {
+                            continue;
+                        };
+                        pop_anchor = inside;
+                        pop_at = e - 1;
+                    }
+                }
                 // The body a read belongs to. A read nested below the publishing
                 // scope is a body of its own at the first loop below that scope:
                 // the peeled prologue, every k body, and the epilogue each have
