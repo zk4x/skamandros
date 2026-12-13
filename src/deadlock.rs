@@ -303,6 +303,41 @@ struct Pace {
 
 impl Pace {
     fn new(m: &MachineKernel) -> Self {
+        // A cb a role waits on before it publishes it is loop-carried: the wait
+        // of trip i consumes the push of trip i-1, so the body enters with one
+        // page set in flight (tt-metal's `intermed0`, whose `copy_tile` is
+        // gated by `enable_reload = block > 0` and so never waits on the first
+        // trip). Without this seed the model runs the first trip's wait against
+        // an empty fifo and reports a cycle the hardware does not have.
+        let mut carried: BTreeMap<u16, u32> = BTreeMap::new();
+        for core in [
+            Core::Reader,
+            Core::Unpack,
+            Core::Math,
+            Core::Pack,
+            Core::Writer,
+        ] {
+            let mut waiting: BTreeMap<u16, u32> = BTreeMap::new();
+            let mut pushed: std::collections::BTreeSet<u16> = std::collections::BTreeSet::new();
+            for op in m.stream(core) {
+                match op {
+                    MirOp::CbWait { cb, n } | MirOp::CbPop { cb, n } => {
+                        if !pushed.contains(&cb.0) {
+                            let e = waiting.entry(cb.0).or_insert(0);
+                            *e = (*e).max(n);
+                        }
+                    }
+                    MirOp::CbPush { cb, .. } => {
+                        pushed.insert(cb.0);
+                    }
+                    _ => {}
+                }
+            }
+            for (cb, n) in waiting {
+                let e = carried.entry(cb).or_insert(0);
+                *e = (*e).max(n);
+            }
+        }
         let mut cbs = BTreeMap::new();
         for (cb, info) in m.cbs.iter() {
             let pages = u32::try_from(info.len).unwrap_or(0);
@@ -310,7 +345,7 @@ impl Pace {
                 cb.0,
                 CbCounters {
                     pages,
-                    received: 0,
+                    received: carried.get(&cb.0).copied().unwrap_or(0),
                     acked: 0,
                 },
             );
