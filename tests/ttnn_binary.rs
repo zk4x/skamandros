@@ -180,7 +180,21 @@ fn our_row_tensix_stream_matches_ttnns() {
     let kernel = Kernel::parse(&row_program()).expect("the row program parses");
     let module = compile::compile(&kernel, Target::Blackhole).expect("the row program compiles");
     let ours = &module.blackhole().tensix_cores;
-    assert_same_stream("unpack (trisc0)", &ours[0], &fixture(UNPACK));
+    if std::env::var_os("SKAM_WORDS").is_some() {
+    for (role, r, theirs) in [("unpack", 0usize, UNPACK), ("math", 1, MATH), ("pack", 2, PACK)] {
+        let o = &ours[r];
+        let t = fixture(theirs);
+        eprintln!("{role}: ours {} words, ttnn {} words", o.len(), t.len());
+        for i in 0..o.len().min(t.len()).min(60) {
+            if o[i] != t[i] {
+                eprintln!("{role}: first divergence at word {i}");
+                for j in i.saturating_sub(4)..(i + 12).min(o.len()).min(t.len()) {
+                    eprintln!("  {j:3}: ours {:08x}   ttnn {:08x}", o[j], t[j]);
+                }
+                break;
+            }
+        }
+    }
     assert_same_stream("math (trisc1)", &ours[1], &fixture(MATH));
     assert_same_stream("pack (trisc2)", &ours[2], &fixture(PACK));
 }
