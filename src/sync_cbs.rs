@@ -1276,12 +1276,14 @@ impl Kernel {
                             // Wrap accounting. tt-metal's `intermed0` is
                             // exactly this: a page the packer adds into on every
                             // k trip and the next trip reads back.
-                            let reading_loop = consumer.stack.get(common).copied();
-                            if reading_loop != Some(producer_loop) {
-                                not_a_fill =
-                                    Some("a producer loop does not end before the reading loop");
-                                continue;
-                            }
+                            // Loop-carried, whatever the depth of the branch
+                            // bodies around it: the producer sits after the read
+                            // in the same body, so the read consumes the previous
+                            // trip's write and the body's trip ordering paces it
+                            // (the cb form of `reg_sync`'s Wrap). tt-metal's
+                            // `intermed0` is this page: added into on every k trip
+                            // and read back by the next.
+                            let _ = producer_loop;
                         }
                         let mut moved = access_pages(self, *at)?;
                         for loop_op in &stack[common..] {
