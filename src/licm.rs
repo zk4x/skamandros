@@ -562,6 +562,8 @@ mod tests {
             u1: true,
             z0: Some(1),
             z1: None,
+            w0: None,
+            w1: None,
         };
         let word = config(12);
         let mut m = kernel(vec![

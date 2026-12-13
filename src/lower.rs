@@ -13822,8 +13822,15 @@ fn matmul_tile_mop(
                     to_src: true,
                     dtype,
                     haloize,
-                    add_dest_cntr: false,
-                    ch1_z_stride: 0,
+                    // `configure_unpack_AB` (`cunpack_common.h:799-812`):
+                    // the ch1 destination counter is enabled for unpacker 0
+                    // only and the face stride is `FACE_C_DIM * FACE_R_DIM *
+                    // datum_size_in_bytes(dst_format)` -- 1024 for tf32, 512
+                    // for bf16. A zero stride lands every face on the same
+                    // destination, which is the strided B the MOP path
+                    // produced for 4-byte operands.
+                    add_dest_cntr: unit == 0,
+                    ch1_z_stride: dtype.bytes() * FACE_ELEMENTS,
                 },
             );
         }
@@ -13950,8 +13957,10 @@ fn matmul_block_mop(
                 to_src: true,
                 dtype,
                 haloize,
-                add_dest_cntr: false,
-                ch1_z_stride: 0,
+                // The same `configure_unpack_AB` face stride as the per-tile
+                // init above: 1024 bytes for tf32, 512 for bf16.
+                add_dest_cntr: unit == 0,
+                ch1_z_stride: dtype.bytes() * FACE_ELEMENTS,
             },
         );
     }
