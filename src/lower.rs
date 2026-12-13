@@ -1973,6 +1973,27 @@ fn lower_with(k: &Kernel, data_base: u32, target: Target) -> Result<MachineKerne
                                     bits,
                                 },
                             );
+                            // The sweep's rows come from each instruction's
+                            // `at`, so the unit's counter must not step: the
+                            // address mode it runs is the same entry a matmul
+                            // configures with `dest += 8`, and that step would
+                            // move every store past the row it names — the
+                            // first launch inherits a clear entry and the
+                            // second inherits the previous launch's `+= 8`, so
+                            // it clears two rows of every four and leaves the
+                            // rest at the old values. A clear-by-row op
+                            // programs its own no-increment entry
+                            // (`zeroacc_face_by_row` runs `ADDR_MOD_1`, set to
+                            // `dest.incr = 0` by its init,
+                            // `llk_math_eltwise_binary.h:356-376`).
+                            m.push(
+                                Core::Math,
+                                thread_word(&[
+                                    (thread::ADDR_MOD_DST_SEC0_DestIncr, 0u16),
+                                    (thread::ADDR_MOD_DST_SEC0_DestCR, 0),
+                                    (thread::ADDR_MOD_DST_SEC0_DestClear, 0),
+                                ])?,
+                            );
                             // An SFPU store covers a row pair (`SFPSTORE`
                             // refuses an odd row and writes two), the same step
                             // the datapath uses.
@@ -14046,6 +14067,25 @@ fn matmul_block_mop(
                 },
             );
         }
+        // `_llk_math_matmul_init_` ends by resetting every counter
+        // (`math::reset_counters(p_setrwc::SET_ABD_F)`, `llk_math_matmul.h:898`),
+        // so the block's first `MVMUL` writes the Dest rows its `Dst` operand
+        // names, not the rows a preceding op left the counters on. Without it
+        // the Dest write and the packer's read disagree from the second launch
+        // on: the zero fill's `SFPSTORE`s advance the Dest counter by their
+        // address-mode increment, which a previous launch's `ADDR_MOD` writes
+        // have already set.
+        m.push(
+            Core::Math,
+            MirOp::Setrwc {
+                src_a: 0,
+                src_b: 0,
+                dst: 0,
+                flip_src_a: false,
+                flip_src_b: false,
+                dst_cr: false,
+            },
+        );
         for role in [Core::Unpack, Core::Math, Core::Pack] {
             m.push(role, MirOp::Loop { count: a_k });
         }
