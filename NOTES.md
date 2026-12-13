@@ -10758,3 +10758,100 @@ Exposed at the same time, unrelated to this test: `cargo test --lib` does not
 compile — `src/licm.rs:436` still builds `MirOp::Setadczw` without the `w0`/
 `w1` fields that `3564a12dd` added. `cargo test --lib` is not a gate, and this
 test runs through `cargo test --test ttnn_binary`.
+
+### The unpack stream matches words 0-22 and is 245 words, down from 3200
+
+Every step this session was word-by-word against `tests/fixtures/ttnn/unpack.ttwords`
+(`SKAM_MOP=1 cargo test --test ttnn_binary our_row`), each committed with its datum:
+
+- `6dd8bdc18` / `8bd14539e` — the startup is tt-metal's decoded words, in order:
+  `ZEROSRC, SETADCXY, SETADCZW, ATGETM, ATRELM, SETC16 5,4, SETC16 41,0, SETADCZW`.
+  Words 0-7 now equal the fixture. The old `ThreadConfig`/`ALU_ACC_CTRL` prologue
+  was writing reset-state zeros the reference does not write.
+- `f4ed2ac3b` — `lltt::record<NoExec>` (word 8, `REPLAY 0,12,exec=0,load=1`) is
+  emitted **before** the init config and the 12-word body. `record` with
+  `exec=0` loads the replay buffer without executing, so the order is safe; the
+  recorded body is `UNPACR/RDCFG/ADDDMAREG/STALLWAIT/WRCFG/NOP` twice. The
+  replay GPR is `a2` (12), as the reference's `ttrdcfg 12,76` says, not `s10`.
+- `d937a84a2` — the unpack config bank is written with the cfg-pointer scalar
+  store (`cfg[...] = value`), not `SETDMAREG`/`WRCFG`; the reference stream has
+  no Tensix words for it.
+- `dc17a9f8c` — the counters and the bank are written once per block, not per
+  tile: 843 -> 263 Tensix words.
+- `8e786a815` — `semaphore_post(UNPACK_SYNC)` is the pc_buf `SemaphoreAccess`
+  store at `0xffe80034` (`ckernel.h:272-277`, `PC_BUF_SEMAPHORE_BASE`=8,
+  `PC_BUF_BASE`=0xffe80000), not a `SEMPOST` Tensix instruction.
+- `fae314230` — the `Src` toggle is tracked across loops by the body's last
+  config instead of forgotten; redundant `SETC16 5,4`s gone. A loop that ends
+  on `Src` leaves it set, so only a body whose last config is `Dst` forgets it.
+- `0db86e112` — the block's counters sit after the first `UNPACR` (the
+  reference's word 22 is `UNPACR`, the `SETADCZW` comes later), and a cached
+  bank needs no config-busy stall (the caller's C10 covers the store).
+- `8d15f2159` — no context switch at the first call (the startup's
+  `SETC16 41,0` is context 0) and no duplicate C10 wait; **word 22 matches**,
+  stream 245 words.
+
+Card datum for this state (`TT_HARDWARE=1`, row test): **0.149 ms, 20.23
+TFLOP/s, 372 page(s) are not 5504**. Bisection: restoring the config-busy
+stallwait (`0.151 / 19.97`), restoring `SETDMAREG`/`WRCFG` for the bank
+(`0.149 / 20.29`) and restoring the Tensix `SEMPOST` (`0.149 / 20.28`) each
+leave **372** and the wall unchanged, so none of the unpack instruction
+reductions move either the value or the time; 372 predates this batch.
+
+`SKAM_MOP` matters: without it the row compiles the `matmul_tile_faces` path and
+the unpack stream is 1303 words diverging at word 8, which is what an earlier
+report of this test saw. The word-8+ comparison is only meaningful with
+`SKAM_MOP=1`.
+
+### The row's ELF regenerated, and where the reference's MOP really is
+
+The JIT cache from the fixture was gone, so it was regenerated on ttsim (same
+65 Tensix words, verified word for word):
+
+```
+TT_METAL_SIMULATOR=/home/x/Dev/cpp/tt-sim/libttsim_bh.so \
+TT_METAL_CACHE=/tmp/opencode/ttnn-cache2 \
+  /home/x/.pyenv/versions/3.12.10/bin/python /tmp/opencode/gen_row_elf.py
+# ELF: .../kernels/bmm_large_block_zm_fused_bias_activation/14840385538903563336/trisc0/trisc0.elf
+```
+
+Disassembly (`/tmp/opencode/row_trisc0_full.txt`) settles the layout:
+
+- The per-k unpack body's Tensix words are the RISC-V loop at `0x6f3c`
+  (`lw 52(t1)/andi 254/bnez` = `wait_for_next_context`; `sw zero,52(t1)` = the
+  pc_buf post), whose inside is `stallwait 8,1024` / `unpacr` / `semget` /
+  `setc16 41,257|0`. Two arms (`bnez a4, 0x6f80`) are the ctx0/ctx1 trips at
+  `0x6f58` and `0x6f8c`; the switch is **inside** the loop, per trip.
+- `ttmop 1,0,0` is at `0x7248`, in a separate block after the loop
+  (`lw 52(a4)/bnez` + post + `stallwait` + MOP + `semget` + context switch),
+  not between the loop's `unpacr` and `semget`. That is why our inline
+  `UNPACR; counters; MOP; SEMGET` can never equal words 23+ without matching
+  that block split.
+
+### Folding the k steps: five forms, all red; the trigger is the k/i order
+
+The fold is `for k` -> one RISC-V loop with induction registers for both bases.
+Attempts, each reverted (tree green at `8d15f2159`):
+
+1. `Loop` on `Unpack`+`Math`, `Setrwc` inside: `reg_sync: a Wrap take runs 4
+   time(s) ... post runs 1 time(s)`; sim value `1.0` where `K`=`128.0`.
+2. `Setrwc` after the loop: same Wrap error.
+3. `Loop` on all three roles (the role markers pair by ordinal; a loop opened on
+   two roles desynchronizes `reg_sync`'s levels): row compiles, stream 245 ->
+   **146** words, sim `TT_ERROR_FIRMWARE_TIMEOUT: generation 1`.
+4. Pair loop (`a_k/2` iterations, ctx0+ctx1 trips per body) with the register
+   aware switch: stream **176** words, same wedge.
+5. No `Loop` at all, four trips unrolled with induction registers, context
+   pass on: **still wedges**. With the context pass off: still wedges.
+
+Also found: the replay's temporary is `a2`, so an induction register may not be
+`a2` (the first `MOP` overwrites it). `SCRATCH` starts with `a2`; skipping it
+leaves `a3`/`a4`/`a5`/`t3`, enough for two row pairs plus a step.
+
+What remains different from the green baseline is the **trip order**. The
+baseline is `for k { for i }`; every fold above had to be `for i { for k }`
+because the induction registers are per row, and the wedge is at generation 1.
+Next unit: the k loop in the original order — `for k` stays the loop, `for i`
+inside, one induction pair per row (`page_a + i*a_k*page_bytes_a`, advanced by
+`page_bytes_a` per trip) and one shared B pair advanced by
+`n_tiles*page_bytes_b`.
