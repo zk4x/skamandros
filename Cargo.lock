@@ -52,7 +52,9 @@ dependencies = [
 
 [[package]]
 name = "tt-isa"
-version = "0.2.0"
+version = "0.3.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "4c05c9068825af3e3e406e2aad0ab75cb7218e9f87028b816224abdb7cdb6a28"
 
 [[package]]
 name = "windows-link"
