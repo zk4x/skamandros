@@ -50,13 +50,12 @@
 #   reload names page 0 of that circular-buffer operation -- `pack_tile(i, dfb)`/`copy_tile(i, i)`
 #   with `i` inside `reserve_back(out_subblock_num_tiles)`.
 #
-# Two ends are peeled inside each out block because this IR has no runtime `if`,
-# and tt-metal's kernel branches on the k index twice: `enable_reload = false`
-# for, and `last_out` for block `num_blocks - 1`.  The peeled first block
-# computes into `interm` without a reload; the peeled last block reloads, packs
-# to the output ring, and the writer stores that block before the next one
-# starts.  The loop between them covers `1 .. num_blocks-2`, and the reader
-# mirrors that structure so a ring's circular-buffer operation is one block per body.
+# One k body, as tt-metal writes it (`for block in 0..num_blocks_inner_dim`),
+# branching on the k index twice: `enable_reload` (the last block reloads the
+# running total into the `Dst`) and `last_out = block == num_blocks - 1` (the
+# last block packs to the output ring, every earlier one adds into `interm`).
+# The branch is a comparison cast to i32: a zero-or-one-trip loop, which the
+# lowering writes as a conditional body.
 #
 # Every tile of the band is walked by the codes as tt-metal walks it: the
 # subblock nest (`in0_subblock`/`in1_subblock`) is the `%sis`/`%sjs` loop pair,
@@ -94,7 +93,6 @@
 # (`store ... += %acc`, tt-metal's `packer_l1_acc`), so there is one generation,
 # not a ping-pong: the first peeled block initializes the slot, every middle
 # block adds into it, and the last block reloads it into `Dst`.
-%ob = mul %obh %obw
 %nobh = const i32 8
 %nobw = const i32 8
 %pm = const i32 64
@@ -103,12 +101,6 @@
 %bpages = const i32 64
 %kblocks = div %kt %kb
 %kmid = sub %kblocks %tile
-%kloop = sub %kmid %tile
-# The last block reads the running total the middle blocks accumulated.
-%klast = mul %kmid %kb
-# B is `[K, N]`, so a k tile's page is its k offset times the row's tile
-# count. `%klast` and `%k0` are k offsets; they stride by `%ncols`.
-%klastn = mul %klast %ncols
 %x = grid.x
 %y = grid.y
 %m0 = mul %y %pm
@@ -130,13 +122,6 @@
 %b0d0 = mod %blkn %depth
 %asl0 = mul %b0d0 %apages
 %bsl0 = mul %b0d0 %bpages
-# The last peel publishes block `kmid-1`, the one the middle loop's last copy
-# filled (the reader runs one block ahead: copy of the next, publish of this).
-%km1 = sub %kmid %tile
-%b0lm = add %blkn %km1
-%b0ld = mod %b0lm %depth
-%asll = mul %b0ld %apages
-%bsll = mul %b0ld %bpages
 # One k body, as tt-metal writes it: the reference kernel runs
 # `for block in 0..num_blocks_inner_dim` with `enable_reload = block > 0` and
 # `last_out = block == num_blocks - 1` decided at run time
@@ -194,15 +179,15 @@ expand %bb [%bsl] [%bpages] <.., ..> from <.., 0>
 %sif0 = mul %sis %njsub
 %sub0 = add %sif0 %sjs
 %sp0 = mul %sub0 %sbt
-# `enable_reload`: every block but the first reloads the running total from
-# `%interm` into the `Dst` (tt-metal's `copy_tile` loop before
-# `matmul_block`); the first starts from zero.
-%rl = cmplt %izero %kk
+# `enable_reload`: only the last block reloads the running total from
+# `%interm` into the `Dst` (tt-metal's `reload_from_dfb_to_dst`, a `copy_tile`
+# loop before `matmul_block`); every earlier block starts from a fresh `Dst`.
+%rl = eq %kk %kmid
 %rli = cast %rl to i32
 %rlb = loop %rli
 load 64,128 %acc = %interm [%sp0]
 endloop
-%zc = eq %kk %izero
+%zc = cmplt %kk %kmid
 %zci = cast %zc to i32
 %zcb = loop %zci
 store 64,128 %acc = %zero
@@ -210,13 +195,12 @@ endloop
 load 64,256 %sa = %ba [%sas]
 load 256,128 %sb = %bb [%sbs]
 matmul %acc %sa %sb
-# `last_out`: the last block packs to the output, every other one adds its
-# partial into `%interm` in L1 (`packer_l1_acc`).
-%nl = cmplt %kk %km1
+# `last_out = block == num_blocks_inner_dim - 1`: the last block packs the
+# running total to the output, every earlier block adds its partial into
+# `%interm` in L1 (`packer_l1_acc`), the first writing it rather than adding.
+%nl = cmplt %kk %kmid
 %nli = cast %nl to i32
 %nlb = loop %nli
-# The first block initializes the running total; the rest add into it with the
-# packer's L1 accumulate (`packer_l1_acc = enable_reload`, which is `block > 0`).
 %first = eq %kk %izero
 %fi = cast %first to i32
 %fib = loop %fi
@@ -228,7 +212,7 @@ endloop
 store 64,128 %interm [%sp0] += %acc
 endloop
 endloop
-%lo = eq %kk %km1
+%lo = eq %kk %kmid
 %loi = cast %lo to i32
 %lob = loop %loi
 store 64,128 %bc [%sp0] = %acc

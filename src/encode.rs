@@ -1044,6 +1044,8 @@ fn encode_unpack(
         ..UnpackState::default()
     };
     let mut loops = Vec::new();
+    let mut ifs: Vec<usize> = Vec::new();
+    let mut ifs: Vec<usize> = Vec::new();
     for (i, op) in ops.iter().enumerate() {
         // The unpacker's config bank is runtime state and the cache below is
         // straight-line: at a loop head the previous execution is the loop's
@@ -1069,6 +1071,20 @@ fn encode_unpack(
         }
         match *op {
             MirOp::Loop { count } => open_loop(out, &mut loops, count)?,
+            MirOp::IfNonZero { cond } => {
+                // A conditional body is a RISC-V `bne` over a `jal` that jumps
+                // the body, exactly as the mover's encoder writes it.
+                out.rv(rv::bne(cond, reg::ZERO, 8));
+                ifs.push(out.len());
+                out.rv(rv::jal(reg::ZERO, 0));
+            }
+            MirOp::EndIf => {
+                let at = ifs
+                    .pop()
+                    .ok_or_else(|| crate::status::internal_bug("encode: an endif has no if"))?;
+                let forward = ((out.len() as i32) - (at as i32)) * 4;
+                out.patch(at, rv::jal(reg::ZERO, forward));
+            }
             MirOp::EndLoop => {
                 // The loop may run zero times, so nothing its body configured
                 // is in effect after it: the bank, the `Src` override and the
@@ -2148,6 +2164,7 @@ fn encode_math(
     alu_acc_ctrl(out, dst_is_16_bit)?;
     let mut at = 0usize;
     let mut loops = Vec::new();
+    let mut ifs: Vec<usize> = Vec::new();
     while at < ops.len() {
         if encode_int(&ops[at], out, &mut loops, &COMPUTE_PAIRS, core_info)? {
             at += 1;
@@ -2221,6 +2238,20 @@ fn encode_math(
                 open_loop(out, &mut loops, count)?;
                 at += 1;
                 continue;
+            }
+            MirOp::IfNonZero { cond } => {
+                // A conditional body is a RISC-V `bne` over a `jal` that jumps
+                // the body, exactly as the mover's encoder writes it.
+                out.rv(rv::bne(cond, reg::ZERO, 8));
+                ifs.push(out.len());
+                out.rv(rv::jal(reg::ZERO, 0));
+            }
+            MirOp::EndIf => {
+                let at = ifs
+                    .pop()
+                    .ok_or_else(|| crate::status::internal_bug("encode: an endif has no if"))?;
+                let forward = ((out.len() as i32) - (at as i32)) * 4;
+                out.patch(at, rv::jal(reg::ZERO, forward));
             }
             MirOp::EndLoop => {
                 close_loop(out, &mut loops)?;
@@ -2934,6 +2965,7 @@ fn encode_pack(
     let mut last_config: Option<(DType, PackMask, bool)> = None;
     let mut last_offset: Option<(Dst, u32)> = None;
     let mut loops = Vec::new();
+    let mut ifs: Vec<usize> = Vec::new();
     for op in ops {
         if encode_int(op, out, &mut loops, &COMPUTE_PAIRS, core_info)? {
             continue;
@@ -2943,6 +2975,20 @@ fn encode_pack(
                 last_config = None;
                 last_offset = None;
                 open_loop(out, &mut loops, count)?;
+            }
+            MirOp::IfNonZero { cond } => {
+                // A conditional body is a RISC-V `bne` over a `jal` that jumps
+                // the body, exactly as the mover's encoder writes it.
+                out.rv(rv::bne(cond, reg::ZERO, 8));
+                ifs.push(out.len());
+                out.rv(rv::jal(reg::ZERO, 0));
+            }
+            MirOp::EndIf => {
+                let at = ifs
+                    .pop()
+                    .ok_or_else(|| crate::status::internal_bug("encode: an endif has no if"))?;
+                let forward = ((out.len() as i32) - (at as i32)) * 4;
+                out.patch(at, rv::jal(reg::ZERO, forward));
             }
             MirOp::EndLoop => close_loop(out, &mut loops)?,
             MirOp::SemWait { sem, .. } => {

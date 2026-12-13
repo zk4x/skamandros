@@ -782,6 +782,22 @@ impl Kernel {
     }
 }
 
+/// Whether a loop bound is a comparison cast to i32: a zero-or-one-trip body,
+/// the program's branch. One trip at most, so it lowers to `IfNonZero` (which
+/// the deadlock model may skip) instead of a counted loop.
+fn branch_bound(k: &Kernel, bound: OpId) -> bool {
+    if let Op::Cast { src, .. } = *k.at(bound) {
+        return matches!(
+            *k.at(src),
+            Op::Binary {
+                op: BOp::Cmplt | BOp::Cmpgt | BOp::Cmpge | BOp::Eq | BOp::NotEq,
+                ..
+            }
+        );
+    }
+    false
+}
+
 /// Lower `k` to the five programs, for `target`, over `data_base`.
 fn lower_with(k: &Kernel, data_base: u32, target: Target) -> Result<MachineKernel, ttStatus> {
     // A reader block whose pages the program walks in tensor order is one
@@ -861,6 +877,7 @@ fn lower_with(k: &Kernel, data_base: u32, target: Target) -> Result<MachineKerne
     // here rather than in its own body: the arrival's rate is the expand's
     // nest, and the consumer can run once per deeper trip.
     let mut compute_loop_at: Vec<usize> = Vec::new();
+    let mut branches: Vec<bool> = Vec::new();
     // An expand arrival the unpacker has not consumed yet, per page: the
     // expand op lowered it, the next load of the same cb consumes it (the
     // unpacker's wait, then its done count). The arrival carries the
@@ -1149,6 +1166,7 @@ fn lower_with(k: &Kernel, data_base: u32, target: Target) -> Result<MachineKerne
                     }
                 }
             }
+
             Op::Loop { bound, .. } => {
                 let depth = loops.len();
                 if let Some(core) = mover {
@@ -1156,6 +1174,29 @@ fn lower_with(k: &Kernel, data_base: u32, target: Target) -> Result<MachineKerne
                     // index/limit pair, its own temporaries, so `t5` (the NIU
                     // base) never holds an index.
                     let (_, limit) = *MOVER_PAIRS.get(depth).ok_or(ttStatus::TT_TODO_LOOP_DEPTH)?;
+                    if branch_bound(k, bound) {
+                        let mut ops = Vec::new();
+                        let mut scratch = Pool::new(&MOVER_POOL);
+                        scalar_with(
+                            k,
+                            &mut ops,
+                            &param,
+                            &loops,
+                            bound,
+                            limit,
+                            &mut scratch,
+                            &MOVER_INDEX,
+                            &plan,
+                            &m.cbs,
+                        )?;
+                        ops.push(MirOp::IfNonZero { cond: limit });
+                        for op in ops {
+                            m.push(core, op);
+                        }
+                        branches.push(true);
+                        loops.push(value);
+                        continue;
+                    }
                     match bound_const(k, bound) {
                         Some(count) => m.push(core, MirOp::Loop { count }),
                         None => {
@@ -1179,6 +1220,7 @@ fn lower_with(k: &Kernel, data_base: u32, target: Target) -> Result<MachineKerne
                             }
                         }
                     }
+                    branches.push(false);
                     loops.push(value);
                     continue;
                 }
@@ -1189,6 +1231,31 @@ fn lower_with(k: &Kernel, data_base: u32, target: Target) -> Result<MachineKerne
                     .get(depth)
                     .ok_or(ttStatus::TT_TODO_LOOP_DEPTH)?;
                 compute_loop_at.push(m.ops.len());
+                if branch_bound(k, bound) {
+                    for role in [Core::Unpack, Core::Math, Core::Pack] {
+                        let mut ops = Vec::new();
+                        let mut scratch = Pool::new(&SCRATCH);
+                        scalar_with(
+                            k,
+                            &mut ops,
+                            &param,
+                            &loops,
+                            bound,
+                            limit,
+                            &mut scratch,
+                            &COMPUTE_INDEX,
+                            &plan,
+                            &m.cbs,
+                        )?;
+                        ops.push(MirOp::IfNonZero { cond: limit });
+                        for op in ops {
+                            m.push(role, op);
+                        }
+                    }
+                    branches.push(true);
+                    loops.push(value);
+                    continue;
+                }
                 match bound_const(k, bound) {
                     Some(count) => {
                         m.push(Core::Unpack, MirOp::Loop { count });
@@ -1221,6 +1288,7 @@ fn lower_with(k: &Kernel, data_base: u32, target: Target) -> Result<MachineKerne
                         }
                     }
                 }
+                branches.push(false);
                 loops.push(value);
                 // A computed scalar published per trip of this loop: the
                 // innermost body enclosing all its lane uses. The publish lands
@@ -1242,6 +1310,16 @@ fn lower_with(k: &Kernel, data_base: u32, target: Target) -> Result<MachineKerne
             Op::EndLoop => {
                 loops.pop();
                 compute_loop_at.pop();
+                if branches.pop().unwrap_or(false) {
+                    if let Some(core) = mover {
+                        m.push(core, MirOp::EndIf);
+                        continue;
+                    }
+                    for role in [Core::Unpack, Core::Math, Core::Pack] {
+                        m.push(role, MirOp::EndIf);
+                    }
+                    continue;
+                }
                 if let Some(core) = mover {
                     m.push(core, MirOp::EndLoop);
                     continue;
