@@ -11211,3 +11211,31 @@ the era's logs); whether the delta is board state, thermal, or an
 undocumented env the datum's run carried is unresolved. Every absolute
 TFLOP/s datum from today should be read with that ~20% variance band until
 it is pinned.
+
+### The TILE_SIZE_A GPR lead is dead: GPR 36 := 68 is written, the body matches the reference
+
+Working hypothesis from the word dump (`tests/words_bf8.rs` probe,
+uncommitted, compiles `bf8_matmul_reuse.ir` at HEAD and prints the three
+streams): the recorded 12-word body's `ADDDMAREG LeftReg=36` might read an
+uninitialized `TILE_SIZE_A` GPR. **Dead by decode**: the unpack prologue
+builds `SETDMAREG NewValue=68 ResultHalfReg=72` at runtime (RISC-V
+`addi t0,68; slli/srli/slli; or; ori 0x48` then a store into the
+instruction-FIFO cfg window, stream words 24-29) -- GPR 36 := 68, the bf8
+page in 16-byte words, exactly `configure_unpack_AB`'s
+`TT_SETDMAREG(0, LOWER_HALFWORD(tile_size), LO_16(TILE_SIZE_A))`. The
+static-word grep missed it because a runtime-pushed instruction never
+appears as a static word; decode the builder ops instead.
+
+So at HEAD the whole head configure is reference-faithful: REPLAY
+load(0,12), the 12-word body (UNPACR unit 0 / RDCFG cfg 76/77 / ADDDMAREG
+36 / STALLWAIT / WRCFG / NOP per half), the tile-size GPR, the FACE_DIM
+GPRs. What the reference has and the dump's run sites show differently:
+tt-metal runs **one** `TT_MOP(0, ct_dim-1, zmask 0 or 0xff)` per k step
+(`llk_unpack_AB_matmul.h:421`) while ours runs **two** `MOP(count=0)` with
+`MaskLo=0` then `MaskLo=255` per trip -- the remaining candidates for the
+value seam are the MOP run-site form (count/zmask/context) and the
+per-trip `switch_config_context` (`UNPACK_MISC_CFG_CfgContextOffset`
+0x0000/0x0101, `cunpack_common.h:170-182`), which the stream must ping-pong
+between the context halves. The `matmul_configure_unpack_mop` note ("this
+function only loads the replay's tile-size GPR, one tile here, kt_dim=1")
+is the thing to check against the bf8 block's actual kt (4 B pages a trip).
