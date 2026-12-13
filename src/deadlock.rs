@@ -80,6 +80,12 @@ struct Role {
     reg_trips: u32,
     /// The `loop` and `endloop` pairs, so a zero-trip loop can be skipped.
     exits: BTreeMap<usize, usize>,
+    /// The `IfNonZero` and `EndIf` pairs, and the bodies this role has already
+    /// run: a zero-or-one-trip body runs at most once per launch -- the trip
+    /// its guard is true on -- so the model takes each one once (the first
+    /// time it reaches it) and skips it after that.
+    conds: BTreeMap<usize, usize>,
+    taken: std::collections::BTreeSet<usize>,
     done: bool,
 }
 
@@ -105,6 +111,20 @@ impl Role {
                 _ => {}
             }
         }
+        let mut conds = BTreeMap::new();
+        let mut open_if: Vec<usize> = Vec::new();
+        for (at, op) in ops.iter().enumerate() {
+            match op {
+                MirOp::IfNonZero { .. } => open_if.push(at),
+                MirOp::EndIf => {
+                    if let Some(start) = open_if.pop() {
+                        conds.insert(start, at);
+                        conds.insert(at, start);
+                    }
+                }
+                _ => {}
+            }
+        }
         Self {
             core,
             ops,
@@ -112,6 +132,8 @@ impl Role {
             loops: Vec::new(),
             reg_trips,
             exits,
+            conds,
+            taken: std::collections::BTreeSet::new(),
             done: false,
         }
     }
@@ -128,6 +150,25 @@ impl Role {
             return false;
         };
         match op {
+            // A zero-or-one-trip body: run it on the first reach (the model has
+            // no guard values, and the body must be modelled as taken so its
+            // pushes are visible to the waits that need them), then jump its
+            // matching `EndIf` on every later reach.
+            MirOp::IfNonZero { .. } => {
+                if self.taken.insert(self.pc) {
+                    self.pc += 1;
+                } else {
+                    match self.conds.get(&self.pc).copied() {
+                        Some(end) => self.pc = end + 1,
+                        None => self.pc += 1,
+                    }
+                }
+                return true;
+            }
+            MirOp::EndIf => {
+                self.pc += 1;
+                return true;
+            }
             MirOp::Loop { count } => {
                 if count == 0 {
                     if let Some(&end) = self.exits.get(&self.pc) {

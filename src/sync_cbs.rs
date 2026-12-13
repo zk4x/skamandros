@@ -1228,6 +1228,7 @@ impl Kernel {
                     let (branch_ids, _branch_end_ids) = branch_loops(self);
                     let mut branch_pages: BTreeMap<Vec<OpId>, u32> = BTreeMap::new();
                     let mut depth: Option<usize> = None;
+                    let mut branch_fill: Option<OpId> = None;
                     let mut pages = 0u32;
                     let mut loops: BTreeSet<OpId> = BTreeSet::new();
                     let mut not_a_fill: Option<&str> = None;
@@ -1332,6 +1333,19 @@ impl Kernel {
                                 key.push(*loop_op);
                             }
                         }
+                        // The innermost branch body around the publishing write,
+                        // below the fill's scope: tt-metal's
+                        // `if (last_out) { reserve; pack; push }` puts the
+                        // whole circular-buffer operation *inside* the branch,
+                        // so it runs once per out block, not once per trip.
+                        if let Some(inner) = stack[common.min(stack.len())..]
+                            .iter()
+                            .rev()
+                            .find(|l| branch_ids.contains(l))
+                            .copied()
+                        {
+                            branch_fill = Some(inner);
+                        }
                         if branched {
                             let entry = branch_pages.entry(key).or_insert(0);
                             *entry = (*entry).max(moved);
@@ -1375,15 +1389,31 @@ impl Kernel {
                         );
                         return Err(ttStatus::TT_ERROR_CB_UNBALANCED);
                     }
-                    let first = *loops
-                        .iter()
-                        .min_by_key(|loop_op| position.get(loop_op).copied().unwrap_or(usize::MAX))
-                        .unwrap();
-                    let last = *loops
-                        .iter()
-                        .filter_map(|loop_op| end_of.get(loop_op))
-                        .max_by_key(|at| position.get(at).copied().unwrap_or(0))
-                        .unwrap();
+                    // A publishing write inside a branch fills inside that
+                    // branch; otherwise the fill is the enclosing loop.
+                    let (first, last) = match branch_fill {
+                        Some(branch) => {
+                            let end = *end_of.get(&branch).ok_or_else(|| {
+                                crate::status::internal_bug(
+                                    "sync_cbs: a branch fill has no end",
+                                )
+                            })?;
+                            (branch, end)
+                        }
+                        None => (
+                            *loops
+                                .iter()
+                                .min_by_key(|loop_op| {
+                                    position.get(loop_op).copied().unwrap_or(usize::MAX)
+                                })
+                                .unwrap(),
+                            *loops
+                                .iter()
+                                .filter_map(|loop_op| end_of.get(loop_op))
+                                .max_by_key(|at| position.get(at).copied().unwrap_or(0))
+                                .unwrap(),
+                        ),
+                    };
                     let scope = consumer.stack[..common].to_vec();
                     match decided.get(&consumer.cb) {
                         Some((n, f, l, s))
@@ -1725,11 +1755,25 @@ impl Kernel {
                 // second one blocked on a full ring (tt-metal's intermed0 is
                 // filled once, by block 0's pack).
                 let reserve_before = !branch_loops.contains(&anchor);
-                let push_after = !branch_ends.contains(&run.publish);
+                // A fill inside a branch publishes before the branch's own
+                // `endloop`; inserting *at* that marker lands outside the body,
+                // so the push anchors on the body's last op instead.
+                let push_anchor = if branch_ends.contains(&run.publish) {
+                    match p.position.get(&run.publish).copied() {
+                        Some(at) if at > 0 => p
+                            .position
+                            .iter()
+                            .find(|(_, pos)| **pos == at - 1)
+                            .map(|(id, _)| *id)
+                            .unwrap_or(run.publish),
+                        _ => run.publish,
+                    }
+                } else {
+                    run.publish
+                };
                 p.edits
                     .push((anchor, Op::Reserve { cb: *cb, n }, reserve_before));
-                p.edits
-                    .push((run.publish, Op::Push { cb: *cb, n }, push_after));
+                p.edits.push((push_anchor, Op::Push { cb: *cb, n }, false));
             }
         }
         // The read side waits for every block once and releases it after the last
@@ -2636,6 +2680,9 @@ impl Kernel {
             }
         }
         dedup_pushes(self)?;
+        if std::env::var_os("SKAM_CB_DUMP").is_some() {
+            eprintln!("--- after cb insertion ---\n{self}");
+        }
         check_block_reads(self)?;
         check_page_bounds(self)?;
         check_cbs_balanced(self)?;
@@ -3148,7 +3195,17 @@ fn check_page_bounds(k: &Kernel) -> Result<(), ttStatus> {
 fn check_cbs_balanced(k: &Kernel) -> Result<(), ttStatus> {
     let mut bounds = Bounds::default();
     let mut labels: Vec<(u32, Option<i32>)> = Vec::new();
+    // For every open loop, whether it is a zero-or-one-trip body (the program's
+    // branch) and, if it is, the label depth at its entry. A circular-buffer
+    // operation inside a branch runs at most once per entry of the branch, so
+    // only the loops that enclose the branch multiply it: tt-metal's
+    // `if (last_out) mm_out.push_back(...)` runs once per out block, not once
+    // per k block.
     let mut skipped: Vec<bool> = Vec::new();
+    let mut branch_at: Vec<Option<usize>> = Vec::new();
+    // The loop each label counts, so a branch's guard can name the label it
+    // makes at-most-once.
+    let mut label_loops: Vec<OpId> = Vec::new();
     let mut traffic: BTreeMap<OpId, BTreeMap<Vec<u32>, i64>> = BTreeMap::new();
     let mut depth: BTreeMap<OpId, i64> = BTreeMap::new();
     for (id, op) in k.ops() {
@@ -3162,27 +3219,45 @@ fn check_cbs_balanced(k: &Kernel) -> Result<(), ttStatus> {
                 // push in one branch and a pop in its sibling get different
                 // monomials and the balance reports a phantom imbalance.
                 let branch = is_branch(k, bound);
+                branch_at.push(if branch {
+                    // The label of the loop the guard is decided on: an op in
+                    // this body counts once per entry of that loop.
+                    guard_loop(k, bound).and_then(|lo| label_loops.iter().position(|l| *l == lo))
+                } else {
+                    None
+                });
                 if !branch {
                     labels.push((bounds.key(k, bound)?, k.const_i32(bound)));
+                    label_loops.push(id);
                 }
                 skipped.push(branch);
             }
             Op::EndLoop => {
-                if !skipped.pop().unwrap_or(false) && labels.pop().is_none() {
-                    return Err(crate::status::internal_bug(
-                        "sync_cbs: an end-of-loop has no open loop",
-                    ));
+                branch_at.pop();
+                if !skipped.pop().unwrap_or(false) {
+                    if labels.pop().is_none() {
+                        return Err(crate::status::internal_bug(
+                            "sync_cbs: an end-of-loop has no open loop",
+                        ));
+                    }
+                    label_loops.pop();
                 }
             }
             Op::Push { cb, n } => {
-                let (monomial, factor) = weighted(&labels);
+                let (monomial, factor) = weighted_in_branch(&labels, &branch_at);
+                if std::env::var_os("SKAM_CB_DUMP").is_some() {
+                    eprintln!("BAL push cb {cb} n {n} factor {factor} monomial {monomial:?} labels {} branch_at {branch_at:?}", labels.len());
+                }
                 let pages = i64::from(n)
                     .checked_mul(factor)
                     .ok_or(ttStatus::TT_ERROR_PARAM_OFFSET_OVERFLOW)?;
                 *traffic.entry(cb).or_default().entry(monomial).or_default() += pages;
             }
             Op::Pop { cb, n } => {
-                let (monomial, factor) = weighted(&labels);
+                let (monomial, factor) = weighted_in_branch(&labels, &branch_at);
+                if std::env::var_os("SKAM_CB_DUMP").is_some() {
+                    eprintln!("BAL pop cb {cb} n {n} factor {factor} monomial {monomial:?}");
+                }
                 let pages = i64::from(n)
                     .checked_mul(factor)
                     .ok_or(ttStatus::TT_ERROR_PARAM_OFFSET_OVERFLOW)?;
@@ -3267,6 +3342,29 @@ fn monomial(labels: &[u32]) -> Vec<u32> {
 /// unrolled producer's pushes when the numbers agree (44 = 4 x 11), even
 /// though their scopes differ. A bound that folds to a non-positive count
 /// proves nothing (a `-1` bound is the ~4.29e9-trip hang): it stays symbolic.
+/// A circular-buffer operation inside a zero-or-one-trip body runs at most once
+/// per entry of the loop that encloses that body, so that loop's trip count is
+/// one for it: tt-metal's `if (last_out) mm_out.push_back(...)` runs once per
+/// out block, not once per k block.
+fn weighted_in_branch(
+    labels: &[(u32, Option<i32>)],
+    branch_at: &[Option<usize>],
+) -> (Vec<u32>, i64) {
+    let enclosing: Vec<usize> = branch_at.iter().filter_map(|at| *at).collect();
+    let mut symbolic = Vec::new();
+    let mut factor: i64 = 1;
+    for (i, (key, bound)) in labels.iter().enumerate() {
+        if enclosing.contains(&i) {
+            continue;
+        }
+        match *bound {
+            Some(n) if n > 0 => factor *= i64::from(n),
+            _ => symbolic.push(*key),
+        }
+    }
+    (monomial(&symbolic), factor)
+}
+
 fn weighted(labels: &[(u32, Option<i32>)]) -> (Vec<u32>, i64) {
     let mut symbolic = Vec::new();
     let mut factor: i64 = 1;
@@ -3431,6 +3529,21 @@ fn is_branch(k: &Kernel, bound: OpId) -> bool {
         );
     }
     false
+}
+
+/// The loop a zero-or-one-trip body's guard is decided on, when the guard is a
+/// comparison of one loop's index with something else: the body then runs at
+/// most once per entry of *that* loop, however deeply it is nested inside it
+/// (tt-metal's `if (last_out = block == num_blocks - 1)` inside the subblock
+/// nest runs once per out block, not once per subblock trip).
+fn guard_loop(k: &Kernel, bound: OpId) -> Option<OpId> {
+    let Op::Cast { src, .. } = *k.at(bound) else {
+        return None;
+    };
+    let Op::Binary { a, b, .. } = *k.at(src) else {
+        return None;
+    };
+    [a, b].into_iter().find(|id| matches!(*k.at(*id), Op::Loop { .. }))
 }
 
 /// The branch loops of a kernel and the `endloop`s that close them, so a scope

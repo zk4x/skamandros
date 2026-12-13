@@ -9312,10 +9312,10 @@ fn mcast_bmm_tiled(
     let bk = kb * 32;
     include_str!("../programs/tt_metal_mcast_bmm.ir")
         .replace("%pm = const i32 64", &format!("%pm = const i32 {pm}"))
-        .replace("%pn = const i32 64", &format!("%pn = const i32 {pn}"))
-        .replace("%obh = const i32 8", &format!("%obh = const i32 {obh}"))
-        .replace("%obw = const i32 8", &format!("%obw = const i32 {obw}"))
-        .replace("%kb = const i32 8", &format!("%kb = const i32 {kb}"))
+        .replace("%pn = const i32 128", &format!("%pn = const i32 {pn}"))
+        .replace("%obh = const i32 2", &format!("%obh = const i32 {obh}"))
+        .replace("%obw = const i32 4", &format!("%obw = const i32 {obw}"))
+        .replace("%kb = const i32 4", &format!("%kb = const i32 {kb}"))
         .replace(
             "%depth = const i32 2",
             &format!("%depth = const i32 {depth}"),
@@ -9323,37 +9323,37 @@ fn mcast_bmm_tiled(
         .replace("%sbh = const i32 2", &format!("%sbh = const i32 {sbh}"))
         .replace("%sbw = const i32 4", &format!("%sbw = const i32 {sbw}"))
         .replace(
-            "%nisub = const i32 4",
+            "%nisub = const i32 1",
             &format!("%nisub = const i32 {nisub}"),
         )
         .replace(
-            "%njsub = const i32 2",
+            "%njsub = const i32 1",
             &format!("%njsub = const i32 {njsub}"),
         )
-        .replace("%nobh = const i32 8", &format!("%nobh = const i32 {nobh}"))
-        .replace("%nobw = const i32 8", &format!("%nobw = const i32 {nobw}"))
+        .replace("%nobh = const i32 1", &format!("%nobh = const i32 {nobh}"))
+        .replace("%nobw = const i32 1", &format!("%nobw = const i32 {nobw}"))
         .replace(
-            "%apages = const i32 64",
+            "%apages = const i32 8",
             &format!("%apages = const i32 {}", obh * kb),
         )
         .replace(
-            "%bpages = const i32 64",
+            "%bpages = const i32 16",
             &format!("%bpages = const i32 {}", obw * kb),
         )
         .replace(
-            "%ba = buffer bf16 32,4096",
+            "%ba = buffer bf16 32,512",
             &format!("%ba = buffer bf16 32,{}", 32 * a_cb),
         )
         .replace(
-            "%bb = buffer bf16 32,4096",
+            "%bb = buffer bf16 32,1024",
             &format!("%bb = buffer bf16 32,{}", 32 * b_cb),
         )
         .replace(
-            "%interm = buffer bf16 32,2048",
+            "%interm = buffer bf16 32,256",
             &format!("%interm = buffer bf16 32,{}", 32 * in_pages),
         )
         .replace(
-            "%bc = buffer bf16 32,2048",
+            "%bc = buffer bf16 32,256",
             &format!("%bc = buffer bf16 32,{}", 32 * out_block * od),
         )
         .replace(

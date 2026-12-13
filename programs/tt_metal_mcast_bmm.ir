@@ -1,27 +1,31 @@
-# tt-metal's large-block 2D-multicast matmul at the benchmark shape, as skamandros IR.
+# tt-metal's large-block 2D-multicast matmul at the benchmark row, as skamandros IR.
 #
 # The compute kernel is `bmm_large_block_zm_fused_bias_activation_metal2.cpp`
 # (ttnn/cpp/ttnn/operations/matmul/device/kernels/compute/): its `bh`/`bw`
-# out-block walk, its subblock nest and its peeled first/last k block.  The
-# reader/writer pair is tt-metal's 2D-multicast one (`reader_bmm_tile_layout_in0_sender_*`
-# reading A and multicasting it along each row, `reader_bmm_tile_layout_in1_sender_*`
-# reading B and multicasting it down each column, `writer_bmm_tile_layout.cpp`).
-# The configuration is the benchmark's own
-# (`tests/ttnn/unit_tests/benchmarks/test_benchmark.py:440-530`): per-core 64x64
-# tiles, `out_block_h = out_block_w = 8`, subblock `(2, 4)`,
-# `fp32_dest_acc_en = False` with `packer_l1_acc = True`.
+# out-block walk, its one k body with runtime `enable_reload`/`last_out`, and
+# its subblock nest.  The reader/writer pair is tt-metal's 2D-multicast one
+# (`reader_bmm_tile_layout_in0_sender_padding_metal2.cpp` reading A and
+# multicasting it along each row,
+# `reader_bmm_tile_layout_in1_sender_writer_padding_metal2.cpp` reading B and
+# multicasting it down each column, plus the receiver/writer), bound by
+# `matmul_multicore_reuse_mcast_2d_program_factory.cpp:1169`
+# (`in0`), `:1235` (`in1` sender) and `:1355` (receiver).
 #
-# `in0_block_w` is the one quantity that gives.  `get_multi_dim_per_core_factor`
-# on the 2D path's all-DRAM branch
-# (`ttnn/cpp/ttnn/operations/matmul/device/config/matmul_program_config.cpp:137-185`)
-# shrinks it first and keeps the output block, against the CB estimate in
-# `utilities/matmul_utilities.cpp:25-70`, whose input depth is
-# `MCAST_INPUT_BUFFERING_DEPTH = 2` and whose partials are the packer-L1-acc
-# tile size (`Float16_b` for this card's compute config).  At the benchmark's
-# `in0_block_w = 16` that estimate is 1280 KiB of rings, more than the whole
-# arena above the kernel config block; at 8 it is 768 KiB.  The rings below are
-# that estimate tile for tile: A and B `out_block * in0_block_w` two deep,
-# `interm0` and `out` `out_block_tiles` once.
+# The configuration is the one the ttnn ELF in `tests/fixtures/ttnn` was built
+# with (its README): 12x10 grid, 640x1536x1536 bf8, `in0_block_w = 4`,
+# `out_block_h = out_block_w = 4` ... at this tiling the row is per-core 2x4
+# tiles, `out_subblock_h = 2`, `out_subblock_w = 4`, LoFi (`fp32_dest_acc_en =
+# false`), `packer_l1_acc = true`.  The dtypes are the row's: `bfp8_b` operands
+# and output, `bf16` accumulator (16-bit `Dst`) and `bf16` `intermed0`.
+#
+# The buffers are the factory's entry counts at this tiling
+# (`matmul_multicore_reuse_mcast_2d_program_factory.cpp:417-436`), with
+# `MCAST_INPUT_BUFFERING_DEPTH = 2` (`utilities/matmul_utilities.hpp:23`):
+#
+# - `%ba` (in0): `out_block_h * in0_block_w` = 8 pages a block, two deep = 16;
+# - `%bb` (in1): `out_block_w * in0_block_w` = 16 pages a block, two deep = 32;
+# - `%interm` (intermed0): `out_block_tiles` = 8 pages, no double buffer;
+# - `%bc` (out_dfb): `out_block_tiles` = 8 pages, no double buffer.
 #
 # A's block is read from DRAM by the cores in column 0 (`cores <0, ..>`) and
 # fanned out along each row; B's by the cores in row 0 (`cores <.., 0>`) and
@@ -37,68 +41,70 @@
 # last two loops are `unroll`ed, as the tiling constants they are, so its ring
 # circular-buffer operation stays one per subblock.
 #
-# Rings and why they are laid out this way:
+# Rings and the page order inside a block:
 #
-# - `%ba` is A's `obh x kb` block, row-major (`h*kb + inner`), which is
-#   tt-metal's `in0_index`; a subblock's `sbh x kb` block is then dense.
-# - `%bb` is B's block written **subblock-major**
-#   (`jsub*kb*sbw + inner*sbw + w`), so a subblock's `kb x sbw` block is dense
-#   too.  tt-metal's own `inner*obw + w` order is what its per-tile index
-#   needs; our `load` names a block, and a block is its tiles row-major.
+# - `%ba` is A's `obh x kb` block, tile `(h, w)` at page `h*kb + w`, which is
+#   tt-metal's `in0_index` (`in0_write_offset += in0_aligned_tile_size_bytes`
+#   per `(h, w)`, `reader_bmm_tile_layout_in0_sender_padding_metal2.cpp:315-346`).
+# - `%bb` is B's `kb x obw` block, tile `(inner, w)` at page
+#   `inner*obw + jsub*sbw + w`: tt-metal's `in1_index` is
+#   `inner*in1_block_w + in1_subblock*out_subblock_w + w` and its
+#   `in1_index += in1_block_w` per `inner_dim_idx`
+#   (`bmm_large_block_zm_fused_bias_activation_metal2.cpp:472-493`).  The
+#   `jsub` term is the subblock's column offset; at this row's tiling
+#   (`njsub = 1`) the page is exactly tt-metal's `inner*obw + w`.
 # - `%interm` (tt-metal's `intermed0`) and `%bc` (`out_dfb`) are handed off one
-#   subblock at a time, `block out_subblock_num_tiles` pages, and a store or
-#   reload names page 0 of that circular-buffer operation -- `pack_tile(i, dfb)`/`copy_tile(i, i)`
-#   with `i` inside `reserve_back(out_subblock_num_tiles)`.
+#   subblock at a time, `out_subblock_num_tiles` pages, and a store or reload
+#   names that circular-buffer operation's pages -- `pack_tile(i, dfb)` /
+#   `copy_tile(i, i)` with `i` inside `reserve_back(out_subblock_num_tiles)`.
 #
-# One k body, as tt-metal writes it (`for block in 0..num_blocks_inner_dim`),
-# branching on the k index twice: `enable_reload` (the last block reloads the
-# running total into the `Dst`) and `last_out = block == num_blocks - 1` (the
-# last block packs to the output ring, every earlier one adds into `interm`).
-# The branch is a comparison cast to i32: a zero-or-one-trip loop, which the
-# lowering writes as a conditional body.
+# One k body, as tt-metal writes it (`for block in 0..num_blocks_inner_dim`,
+# `:391`), branching on the k index: `last_out = block == num_blocks - 1`
+# (`:392`) packs the last block to `%bc`; every earlier block adds its partial
+# into `%interm` with the packer's L1 accumulate (`:532-553`, `block == 0` with
+# `pack_reconfig_l1_acc(0)`, later blocks `(1)`); `enable_reload` (set at
+# `block == num_blocks - 2`, `:598-599`, read at `:455`) makes the last block
+# reload `%interm` into the `Dst` before its matmuls.  The branch is a
+# comparison cast to i32: a zero-or-one-trip loop, which the lowering writes as
+# a conditional body.
 #
-# Every tile of the band is walked by the codes as tt-metal walks it: the
-# subblock nest (`in0_subblock`/`in1_subblock`) is the `%sis`/`%sjs` loop pair,
-# the accumulator is one `acc bf16 64,128` block (tt-metal's `out_subblock_h x
+# Every tile of the band is walked as tt-metal walks it: the subblock nest
+# (`in0_subblock`/`in1_subblock`) is the `%sis`/`%sjs` loop pair, the
+# accumulator is one `acc bf16 64,128` block (tt-metal's `out_subblock_h x
 # out_subblock_w` `Dst` region in 16-bit mode), and the operand loads name
 # blocks, not tiles.
 %nx = param i32 0
 %ny = param i32 0
 %kt = param i32 0
 %ncols = param i32 0
-%pa = param bf16 16384
-%pw = param bf16 245760
-%pc = param bf16 245760
-%ba = buffer bf16 32,4096
-%bb = buffer bf16 32,4096
-%interm = buffer bf16 32,2048
-%bc = buffer bf16 32,2048
+%pa = param bf16 983040
+%pw = param bf16 2359296
+%pc = param bf16 983040
+%ba = buffer bf16 32,512
+%bb = buffer bf16 32,1024
+%interm = buffer bf16 32,256
+%bc = buffer bf16 32,256
 %acc = acc bf16 64,128
 %zero = const bf16 0
 %izero = const i32 0
 %tile = const i32 1
-%kb = const i32 8
-%obh = const i32 8
-%obw = const i32 8
+%kb = const i32 4
+%obh = const i32 2
+%obw = const i32 4
 %sbh = const i32 2
 %sbw = const i32 4
-%nisub = const i32 4
-%njsub = const i32 2
+%nisub = const i32 1
+%njsub = const i32 1
 # One subblock's page slot in `%interm`/`%bc`: `out_subblock_num_tiles` pages.
 # `load`/`store` name that page from the buffer's base; the fifo paces the
 # hand-off but does not move the base, so every subblock needs its own slot.
 %sbt = mul %sbh %sbw
-# tt-metal's `intermed0`: one out block, addressed by its subblock's page slot.
-# The middle k blocks add their partial into it with the packer's L1 accumulate
-# (`store ... += %acc`, tt-metal's `packer_l1_acc`), so there is one generation,
-# not a ping-pong: the first peeled block initializes the slot, every middle
-# block adds into it, and the last block reloads it into `Dst`.
-%nobh = const i32 8
-%nobw = const i32 8
+%nobh = const i32 1
+%nobw = const i32 1
 %pm = const i32 64
-%pn = const i32 64
-%apages = const i32 64
-%bpages = const i32 64
+%pn = const i32 128
+%apages = const i32 8
+%bpages = const i32 16
 %kblocks = div %kt %kb
 %kmid = sub %kblocks %tile
 %x = grid.x
@@ -113,8 +119,7 @@
 %onc = add %n0 %on
 # The operand rings are `%depth` blocks deep and a block names its slot: the
 # index is the page the block occupies, as tt-metal's `cb_push_back` advances
-# the write pointer by one block per push. The counter is the whole walk's
-# expand trip, `(out block) * kblocks + k`.
+# the write pointer by one block per push.
 %depth = const i32 2
 %blk0 = mul %oh %nobw
 %blk1 = add %blk0 %ow
@@ -122,21 +127,19 @@
 %b0d0 = mod %blkn %depth
 %asl0 = mul %b0d0 %apages
 %bsl0 = mul %b0d0 %bpages
-# One k body, as tt-metal writes it: the reference kernel runs
-# `for block in 0..num_blocks_inner_dim` with `enable_reload = block > 0` and
-# `last_out = block == num_blocks - 1` decided at run time
-# (`bmm_large_block_zm_fused_bias_activation_metal2.cpp`), not three peeled
-# copies of it. The zero-or-one-trip loop is this language's branch: a
-# comparison cast to i32 is a `bool`.
+# The k body: tt-metal's `for (block = 0; block < num_blocks_inner_dim; block++)`.
 %kk = loop %kblocks
 %k0 = mul %kk %kb
 %k0n = mul %k0 %ncols
-# This block's ring slot: the index is the page the block occupies, as
-# tt-metal's `cb_push_back` advances the write pointer by one block per push.
+# This block's ring slot.
 %b0m = add %blkn %kk
 %b0d = mod %b0m %depth
 %asl = mul %b0d %apages
 %bsl = mul %b0d %bpages
+# in0: `for (h = 0; h < in0_block_h; h++) for (w = 0; w < in0_block_w; w++)`
+# with `in0_tensor_tile_id += in0_tensor_stride_w` and, per row,
+# `in0_tensor_row_start_tile_id += in0_tensor_stride_h`
+# (`reader_bmm_tile_layout_in0_sender_padding_metal2.cpp:315-348`).
 %ah = loop %obh
 %ahr = add %omr %ah
 %ai = mul %ahr %kt
@@ -149,16 +152,20 @@
 copy 32,32 %ba [%apws1] cores <0, ..> = %pa [%ak]
 endloop
 endloop
+# in1: `for (inner = 0; inner < in1_block_h; inner++) for (w = 0; w < in1_block_w;
+# w++)` with `tile_id += in1_tensor_stride_w` and, per row,
+# `row_start_tile_id += in1_tensor_stride_h`
+# (`reader_bmm_tile_layout_in1_sender_writer_padding_metal2.cpp:87-92`); the
+# page is tt-metal's `in1_index = inner*in1_block_w + w`.
 %bcm = loop %obw
 %bjsm = div %bcm %sbw
-%bkmj = mul %bjsm %kb
-%bjm = mul %bkmj %sbw
+%bjm = mul %bjsm %sbw
 %bwmm = mod %bcm %sbw
 %b0m2 = add %bjm %bwmm
 %bnm = add %onc %bcm
 %bkm = loop %kb
-%biim = mul %bkm %sbw
-%bpm = add %b0m2 %biim
+%bp = mul %bkm %obw
+%bpm = add %bp %b0m2
 %bnim = mul %bkm %ncols
 %bnimk = add %bnim %k0n
 %bixm = add %bnimk %bnm
@@ -168,20 +175,22 @@ endloop
 endloop
 expand %ba [%asl] [%apages] <.., ..> from <0, ..>
 expand %bb [%bsl] [%bpages] <.., ..> from <.., 0>
+# tt-metal's `in0_dfb.wait_front(in0_block_num_tiles)` and
+# `in1_dfb.wait_front(in1_block_num_tiles)` at the block's head (`:437-438`).
 %sis = loop %nisub
 %sir = mul %sis %sbh
 %sas0 = mul %sir %kb
 %sas = add %sas0 %asl
-%sjs = loop %njsub
-%sjc = mul %sjs %sbw
+%sis0 = mul %sis %njsub
+%sjsub = loop %njsub
+%sjc = mul %sjsub %sbw
 %sbs0 = mul %sjc %kb
 %sbs = add %sbs0 %bsl
-%sif0 = mul %sis %njsub
-%sub0 = add %sif0 %sjs
+%sub0 = add %sis0 %sjsub
 %sp0 = mul %sub0 %sbt
-# `enable_reload`: only the last block reloads the running total from
-# `%interm` into the `Dst` (tt-metal's `reload_from_dfb_to_dst`, a `copy_tile`
-# loop before `matmul_block`); every earlier block starts from a fresh `Dst`.
+# `tile_regs_acquire()` (`:454`) then, when `enable_reload`
+# (`enable_reload` set at `block == num_blocks - 2`, `:598-599`), the
+# `reload_from_dfb_to_dst` copy loop (`:455-466`).
 %rl = eq %kk %kmid
 %rli = cast %rl to i32
 %rlb = loop %rli
@@ -194,10 +203,13 @@ store 64,128 %acc = %zero
 endloop
 load 64,256 %sa = %ba [%sas]
 load 256,128 %sb = %bb [%sbs]
+# `for (inner_dim_idx = 0; inner_dim_idx < in0_block_w; ++inner_dim_idx)
+#   matmul_block(..., in0_index, in1_index, ..., in0_block_w);
+#   in0_index++; in1_index += in1_block_w;` (`:475-493`).
 matmul %acc %sa %sb
-# `last_out = block == num_blocks_inner_dim - 1`: the last block packs the
-# running total to the output, every earlier block adds its partial into
-# `%interm` in L1 (`packer_l1_acc`), the first writing it rather than adding.
+# `if (last_out) { ... } else { ... }` (`:497-554`): the last block packs the
+# running total to `%bc`; every earlier block packs its partial into `%interm`,
+# `block == 0` writing it and later blocks adding into it (`packer_l1_acc`).
 %nl = cmplt %kk %kmid
 %nli = cast %nl to i32
 %nlb = loop %nli
