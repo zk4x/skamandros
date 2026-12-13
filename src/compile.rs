@@ -63,6 +63,11 @@ fn compile_pruned(k: &Kernel, target: crate::mir::Target, elide: bool) -> Result
     // one straight-line copy per trip, with the induction folded, exactly as if
     // the program had spelled the trips itself.
     let k = crate::unroll::unroll(k)?;
+    // A copy loop over consecutive pages is one NoC request of the whole run:
+    // the movers resolve both offsets as page indices, so the run is the same
+    // bytes at the same address.
+    let mut k = k;
+    crate::optimize::coalesce_copy_loops(&mut k)?;
     let k = crate::unfold::unfold(&k)?;
     // A `transpose` feeding a matmul becomes the Matrix Unit's transposed
     // second operand here, before `add_movers` and before `lower` mints a

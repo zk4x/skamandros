@@ -1037,6 +1037,12 @@ impl Kernel {
         &self.ops[id].op
     }
 
+    /// The op `id`, mutably: an in-place rewrite of one op's fields (an
+    /// optimization pass keeping the program's order).
+    pub fn at_mut(&mut self, id: OpId) -> &mut Op {
+        &mut self.ops[id].op
+    }
+
     /// The op `id`, if it is live.
     pub fn op(&self, id: OpId) -> Option<&Op> {
         self.ops.get(id).map(|linked| &linked.op)
@@ -1852,17 +1858,24 @@ impl Kernel {
                     let unit = access_shape(shape)?;
                     if !matches!(
                         unit,
-                        RegShape::Row | RegShape::RowRun { .. } | RegShape::Tile
+                        RegShape::Row
+                            | RegShape::RowRun { .. }
+                            | RegShape::Tile
+                            | RegShape::Block { m: 1, .. }
                     ) {
                         eprintln!("libskamandros: copy {id} unit {unit:?}");
                         return Err(ttStatus::TT_ERROR_COPY_UNIT);
                     }
                     // A bf8 page is a whole tile with its own exponent block:
-                    // a row of it is not a slice of the page, so only a tile
-                    // moves.
-                    if self.dtype(buffer).is_packed() && unit != RegShape::Tile {
+                    // a row of it is not a slice of the page, so only whole
+                    // tiles move. A `1 x n` block is `n` consecutive pages on
+                    // both sides: the index is a page index, so the run is one
+                    // NoC request of `n` pages (`optimize::coalesce_copy_loops`
+                    // makes one from a copy loop).
+                    let whole_tiles = matches!(unit, RegShape::Tile | RegShape::Block { m: 1, .. });
+                    if self.dtype(buffer).is_packed() && !whole_tiles {
                         eprintln!(
-                            "libskamandros: copy {id} {} unit {unit:?} is not a tile",
+                            "libskamandros: copy {id} {} unit {unit:?} is not whole tiles",
                             self.dtype(buffer).name()
                         );
                         return Err(ttStatus::TT_ERROR_COPY_UNIT);
@@ -1890,6 +1903,12 @@ impl Kernel {
                     // an assembly fills the tile, or the value's one row).
                     let fits = if unit == unit_shape {
                         moved == held
+                    } else if matches!(unit, RegShape::Block { m: 1, .. })
+                        && unit_shape == RegShape::Tile
+                    {
+                        // `n` whole pages: one request of `n` pages, the index
+                        // a page index on both sides.
+                        moved % held == 0 && moved >= held
                     } else {
                         matches!(unit, RegShape::Row | RegShape::RowRun { .. })
                             && unit_shape == RegShape::Tile

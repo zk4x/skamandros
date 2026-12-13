@@ -2631,3 +2631,76 @@ copy 32,32 %out [0] = %b0 [0]
         );
     }
 }
+
+/// Fuse a loop whose body is one copy of a run of consecutive pages into one
+/// copy of the whole run.
+///
+/// The reader's k-tile loop is `loop n { copy 32,32 %page [p+i] = %param [q+i] }`
+/// on both sides: `i` is the tile index, and the movers resolve both offsets as
+/// *page* indices with the unit's byte count as the request's length, so the
+/// `n` one-page requests are the same bytes as one request of `n` pages at the
+/// same address. tt-metal's reader issues one `noc_async_read` per tile
+/// (`reader_bmm_tile_layout_in0_sender_padding.cpp:275-310`); the request count
+/// is what costs on this row, and this is the one place the compiler can fold
+/// it without changing the program.
+///
+/// The rewrite keeps the loop (count 1) so the induction's first value is still
+/// the base address: the body then runs once with `i = 0`.
+pub fn coalesce_copy_loops(k: &mut crate::ir::Kernel) -> Result<(), ttStatus> {
+    use crate::ir::{BOp, DType, Dim, Op, OpId};
+    let ops: Vec<(OpId, Op)> = k.ops().map(|(id, op)| (id, op.clone())).collect();
+    let adds_var = |k: &crate::ir::Kernel, offset: OpId, var: OpId| {
+        matches!(*k.at(offset), Op::Binary { op: BOp::Add, a, b } if (a == var) != (b == var))
+    };
+    for (i, (id, op)) in ops.iter().enumerate() {
+        let Op::Loop {
+            bound,
+            unroll: false,
+        } = op
+        else {
+            continue;
+        };
+        let Some(count) = k.const_i32(*bound).and_then(|n| u32::try_from(n).ok()) else {
+            continue;
+        };
+        if count < 2 {
+            continue;
+        }
+        let (Some((copy_id, Op::Copy { .. })), Some((_, Op::EndLoop))) =
+            (ops.get(i + 1), ops.get(i + 2))
+        else {
+            continue;
+        };
+        let Op::Copy {
+            dst,
+            src,
+            dst_offset,
+            src_offset,
+            shape,
+            span,
+        } = *k.at(*copy_id)
+        else {
+            continue;
+        };
+        if !adds_var(k, src_offset, *id) || !adds_var(k, dst_offset, *id) {
+            continue;
+        }
+        let Some(wide) = Dim::from(shape[1]).checked_mul(Dim::from(count)) else {
+            continue;
+        };
+        let one = k.push(Op::Const {
+            dtype: DType::I32,
+            bits: 1,
+        });
+        *k.at_mut(*id) = Op::Loop { bound: one, unroll: false };
+        *k.at_mut(*copy_id) = Op::Copy {
+            dst,
+            src,
+            dst_offset,
+            src_offset,
+            shape: [shape[0], wide],
+            span,
+        };
+    }
+    Ok(())
+}
