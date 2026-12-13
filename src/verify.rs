@@ -428,6 +428,11 @@ impl Fifo {
                     return Err("a wait asks for more pages than the cb holds");
                 }
                 if self.at(cb).available() < asked {
+                    let at = self.at(cb);
+                    eprintln!(
+                        "verify: cb {} at op {} waits {asked}, available {}, received {}, acked {}, waited {}",
+                        cb.0, cb.0, at.available(), at.received, at.acked, at.waited
+                    );
                     return Err("a wait asks for a page that was never pushed");
                 }
                 self.at_mut(cb).waited += asked;
@@ -510,7 +515,18 @@ fn walk(
             if body_end == usize::MAX || body_end >= to {
                 return Err("a loop's end is not inside the walked range");
             }
-            match k.const_i32(bound) {
+            // A zero-or-one-trip body (a comparison cast to i32) has no
+            // compile-time trip count: walk it once, as any symbolic bound.
+            let branch = match *k.at(bound) {
+                Op::Cast { src, .. } => matches!(*k.at(src), Op::Binary { op, .. } if op.returns_bool()),
+                _ => false,
+            };
+            let folded = if branch {
+                None
+            } else {
+                k.const_i32(bound)
+            };
+            match folded {
                 // Nothing runs: no traffic.
                 Some(0) => {}
                 Some(n) if n > 0 => {
@@ -534,26 +550,19 @@ fn walk(
                     }
                 }
                 _ => {
-                    // A count this build cannot read as a literal — a symbolic
-                    // bound, or a negative element the lowering also treats
-                    // symbolically: walk the body once. Every iteration starts
-                    // from the state the body leaves behind, and two loops of
-                    // one cb only have to agree on their per-iteration
-                    // traffic — the cb's own blocking (reserve on full, wait
-                    // on empty) makes up the difference. The program-wide page
-                    // check at the end is what proves the traffic matches, so
-                    // nothing is refused merely for having a symbolic bound.
-                    //
-                    // A loop-carried page — the body waits for a page it also
-                    // pushes, tt-metal's `intermed0` reload — has one trip of
-                    // residency at the loop's entry, exactly a ring's prologue:
-                    // credit it before the first walk or the first trip's wait
+                    // A page the body waits for before it publishes (tt-metal's
+                    // `intermed0` reload, which reads the previous block's
+                    // pack) has one page set in flight at the loop's entry: the
+                    // ring's steady state. Credit it, or the body's first wait
                     // looks at an empty fifo.
+                    // A zero-or-one-trip body is walked inside its parent's
+                    // walk, where the pages it waits for were credited by the
+                    // parent's seed: seeding it again overshoots the ring.
                     let mut carried: BTreeMap<OpId, i64> = BTreeMap::new();
-                    for j in i + 1..body_end {
+                    for j in if branch { body_end } else { i + 1 }..body_end {
                         match *k.at(ids[j]) {
                             Op::Wait { cb, n } => {
-                                let e = carried.entry(cb).or_insert(i64::from(n));
+                                let e = carried.entry(cb).or_insert(0);
                                 *e = (*e).max(i64::from(n));
                             }
                             Op::Push { cb, .. } => {
@@ -568,6 +577,16 @@ fn walk(
                             pages.received += n - pages.available();
                         }
                     }
+                    // A count this build cannot read as a literal — a symbolic
+                    // bound, or a negative element the lowering also treats
+                    // symbolically: walk the body once. Every iteration starts
+                    // from the state the body leaves behind, and two loops of
+                    // one cb only have to agree on their per-iteration
+                    // traffic — the cb's own blocking (reserve on full, wait
+                    // on empty) makes up the difference. The program-wide page
+                    // check at the end is what proves the traffic matches, so
+                    // nothing is refused merely for having a symbolic bound.
+                    //
                     walk(k, ids, i + 1, body_end, ends, state)?;
                 }
             }

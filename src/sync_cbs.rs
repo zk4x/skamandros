@@ -144,6 +144,9 @@ struct Placement {
     merged_regions: BTreeMap<(OpId, u32), Vec<(usize, OpId, usize, OpId, u32)>>,
     /// A page produced outside the reading loops, shared by the whole loop.
     hoisted: BTreeMap<(OpId, OpId), u32>,
+    /// Every `+=` store into a cb: the store, its cb, and the loops it sits in.
+    /// tt-metal's `intermed0` accumulate.
+    accumulates: Vec<(OpId, OpId, Vec<OpId>)>,
     /// A reader's prologue fill taken over by the loop's own push, per cb.
     taken_over: BTreeMap<OpId, (usize, Vec<OpId>)>,
     /// The circular-buffer operation insertions, applied after the scan so the ids stay valid.
@@ -327,11 +330,13 @@ impl Kernel {
                     // circular-buffer operation. The page's one push is the
                     // overwrite that initialized it and its one pop is the
                     // read that consumes it (`packer_l1_acc`).
-                    // A `+=` into a page the cb already holds: no page is
-                    // reserved or published, so it places no circular-buffer
-                    // operation. The page's one push is the store that
-                    // initialized it (`intermed0` initialized before the k
-                    // loop) and its one pop the read that consumes it.
+                    // A `+=` into a page the cb already holds: the packer adds
+                    // into the page set, and the set is published and drained
+                    // once per block (see `insert_accesses`).
+                    if add {
+                        p.accumulates.push((at, buffer, loops.clone()));
+                        continue;
+                    }
                     if !add {
                         p.producer_depths
                             .entry(buffer)
@@ -1776,6 +1781,61 @@ impl Kernel {
                 p.edits.push((push_anchor, Op::Push { cb: *cb, n }, false));
             }
         }
+        // tt-metal's `intermed0` accumulate: the packer adds into the page set
+        // on every block and the last block reloads it.  The set is published at
+        // the end of the accumulating body and the previous block's copy is
+        // drained at its head -- `mm_partials_dfb.push_back` per block and the
+        // `wait_front`/`pop_front` drain of
+        // `bmm_large_block_zm_fused_bias_activation_metal2.cpp:586-597`, moved
+        // from the block's tail to the next block's head, which needs no extra
+        // guard (the `+=` body already runs only for `0 < block < n-1`).  The
+        // reload's wait is then ordered after the last pack; a single publish at
+        // block 0 is not.
+        for (store, cb, stack) in std::mem::take(&mut p.accumulates) {
+            let Some(&n) = p.block.get(&cb) else {
+                continue;
+            };
+            if n == 0 {
+                continue;
+            }
+            let Some(branch) = stack
+                .iter()
+                .rev()
+                .find(|l| branch_loops.contains(*l))
+                .copied()
+            else {
+                continue;
+            };
+            let Some(&end) = p.end_of.get(&branch) else {
+                continue;
+            };
+            let (Some(&start_pos), Some(&end_pos)) =
+                (p.position.get(&branch), p.position.get(&end))
+            else {
+                continue;
+            };
+            if let Some(head) = p
+                .position
+                .iter()
+                .find(|(_, pos)| **pos == start_pos + 1)
+                .map(|(id, _)| *id)
+            {
+                // The previous block's page first (its pack has retired, so the
+                // page is complete), then room for this one.
+                p.edits.push((head, Op::Wait { cb, n }, true));
+                p.edits.push((head, Op::Pop { cb, n }, true));
+                p.edits.push((head, Op::Reserve { cb, n }, true));
+            }
+            if let Some(tail) = p
+                .position
+                .iter()
+                .find(|(_, pos)| **pos == end_pos - 1)
+                .map(|(id, _)| *id)
+            {
+                p.edits.push((tail, Op::Push { cb, n }, false));
+            }
+            let _ = store;
+        }
         // The read side waits for every block once and releases it after the last
         // op that uses it in the body the producer published it in. A `load` is a
         // read: it indexes a page of the visible block and moves it into
@@ -2680,9 +2740,6 @@ impl Kernel {
             }
         }
         dedup_pushes(self)?;
-        if std::env::var_os("SKAM_CB_DUMP").is_some() {
-            eprintln!("--- after cb insertion ---\n{self}");
-        }
         check_block_reads(self)?;
         check_page_bounds(self)?;
         check_cbs_balanced(self)?;
@@ -3245,9 +3302,6 @@ fn check_cbs_balanced(k: &Kernel) -> Result<(), ttStatus> {
             }
             Op::Push { cb, n } => {
                 let (monomial, factor) = weighted_in_branch(&labels, &branch_at);
-                if std::env::var_os("SKAM_CB_DUMP").is_some() {
-                    eprintln!("BAL push cb {cb} n {n} factor {factor} monomial {monomial:?} labels {} branch_at {branch_at:?}", labels.len());
-                }
                 let pages = i64::from(n)
                     .checked_mul(factor)
                     .ok_or(ttStatus::TT_ERROR_PARAM_OFFSET_OVERFLOW)?;
@@ -3255,9 +3309,6 @@ fn check_cbs_balanced(k: &Kernel) -> Result<(), ttStatus> {
             }
             Op::Pop { cb, n } => {
                 let (monomial, factor) = weighted_in_branch(&labels, &branch_at);
-                if std::env::var_os("SKAM_CB_DUMP").is_some() {
-                    eprintln!("BAL pop cb {cb} n {n} factor {factor} monomial {monomial:?}");
-                }
                 let pages = i64::from(n)
                     .checked_mul(factor)
                     .ok_or(ttStatus::TT_ERROR_PARAM_OFFSET_OVERFLOW)?;
