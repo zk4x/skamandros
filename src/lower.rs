@@ -3401,8 +3401,16 @@ fn lower_with(k: &Kernel, data_base: u32, target: Target) -> Result<MachineKerne
                     let lofi = dt_a.is_packed() && dt_b.is_packed();
                     let phases = matmul_fidelity_phases(dt_a, dt_b);
                     matmul_configure_mop(&mut m, b_transpose, lofi, phases)?;
+                    // The replay's base step is tt-metal's way to walk the
+                    // `ct_dim` streamed tiles from one written base
+                    // (`llk_unpack_AB_matmul.h:298-330`); it is right only when
+                    // one base serves several tiles. A per-tile program writes
+                    // each operand's base itself (the load), and the step then
+                    // adds a second page on top of it -- the bf8 block read page
+                    // 8, one past its stage.
+                    let step = b_n > 1;
                     let tile_units = cb_page_bytes(&m, cb_b)? / 16;
-                    matmul_configure_unpack_mop(&mut m, tile_units)?;
+                    matmul_configure_unpack_mop(&mut m, tile_units, step)?;
                     let cfg: Vec<_> = m.ops.drain(start..).collect();
                     m.ops.splice(0..0, cfg);
                 }
@@ -4436,6 +4444,7 @@ const UNPACK_GPR_FACE_DIM_1X16: u8 = 44;
 fn matmul_configure_unpack_mop(
     m: &mut MachineKernel,
     tile_units: u32,
+    step: bool,
 ) -> Result<(), ttStatus> {
     use tt_isa::arch::blackhole::backend::{block, cond};
     use tt_isa::cfg::blackhole::thcon;
@@ -4463,35 +4472,37 @@ fn matmul_configure_unpack_mop(
                 addr_mode: 0,
             },
         );
-        m.push(
-            Core::Unpack,
-            MirOp::RdCfg {
-                gpr: UNPACK_GPR_TMP0,
-                cfg,
-            },
-        );
-        m.push(
-            Core::Unpack,
-            MirOp::AddDmaReg {
-                d: UNPACK_GPR_TMP0,
-                a: UNPACK_GPR_TMP0,
-                b: UNPACK_GPR_TILE_SIZE_A,
-            },
-        );
-        m.push(
-            Core::Unpack,
-            MirOp::Stallwait {
-                block: block::CONFIG,
-                cond: cond::SCALAR_OUTSTANDING,
-            },
-        );
-        m.push(
-            Core::Unpack,
-            MirOp::Wrcfg {
-                input: UNPACK_GPR_TMP0,
-                cfg,
-            },
-        );
+        if step {
+            m.push(
+                Core::Unpack,
+                MirOp::RdCfg {
+                    gpr: UNPACK_GPR_TMP0,
+                    cfg,
+                },
+            );
+            m.push(
+                Core::Unpack,
+                MirOp::AddDmaReg {
+                    d: UNPACK_GPR_TMP0,
+                    a: UNPACK_GPR_TMP0,
+                    b: UNPACK_GPR_TILE_SIZE_A,
+                },
+            );
+            m.push(
+                Core::Unpack,
+                MirOp::Stallwait {
+                    block: block::CONFIG,
+                    cond: cond::SCALAR_OUTSTANDING,
+                },
+            );
+            m.push(
+                Core::Unpack,
+                MirOp::Wrcfg {
+                    input: UNPACK_GPR_TMP0,
+                    cfg,
+                },
+            );
+        }
         // A `WRCFG` takes two cycles; tt-metal closes each half with `TTI_NOP`
         // (`llk_unpack_AB_matmul.h:114,135`).
         m.push(Core::Unpack, MirOp::Nop);

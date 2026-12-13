@@ -11642,3 +11642,29 @@ Owner asked what would make it easier; all six are in `ttsim` or the listing:
 - **`TTSIM_STOP=clock:n|pc:addr`**: full state dump at the event, then output stops.
 - **`diff <test> A=1 B=1`**: two launches diffed on the instruction stream, first
   divergence printed.
+
+### The bf8 block is correct: the MOP's base step belongs only to a walked base
+
+`one_bf8_matmul_at_the_tt_metal_block_shape`: **lane0 1024, want 1024, worst
+|diff| 0**, 120 sites. The debugger's chain was right and the fix is one gate.
+
+What the chain said: the A1 config word reached page 8 because the store wrote
+the operand's page and the replay MOP then stepped the same config register by
+one tile (`RDCFG; ADDDMAREG TILE_SIZE_A; WRCFG`), so the unpack read one page
+past the base.
+
+What tt-metal does: `_llk_unpack_AB_matmul_` writes the base **once per subblock**
+(`_llk_unpack_configure_addresses_`, `llk_unpack_common.h:361-376`), and the MOP
+body steps that single base by one tile between the halves
+(`llk_unpack_AB_matmul.h`, the `reuse_a` arm, `RDCFG THCON_SEC0_REG3_Base_address;
+ADDDMAREG TILE_SIZE_A; WRCFG`), so the step is what walks `ct_dim` tiles from one
+written base.
+
+Our per-tile program writes every operand's base itself (the `load`), so the step
+is a second page on top of it. `matmul_configure_unpack_mop` takes `step`, set to
+`b_n > 1`: the walk exists only when one base serves several tiles. Program
+head config unchanged for the block path, dropped for the per-tile path.
+
+The A read is now page 0..7 and wraps; the audit reports no zero-page read.
+Remaining ledger note, not a wrong value: `pack waits on sem 6 = 0, never posted`
+on the first trip (a wait before the math's first post).
