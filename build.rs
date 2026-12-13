@@ -155,14 +155,42 @@ fn main() {
         // registry `0.3.0` is the same source (checksum-verified against this
         // tree, `program_fits`/`RD_RESP_RECEIVED` present), so a build without
         // the sibling must pin at least it.
+        //
+        // A sibling that exists but is *older* than the floor is silently
+        // wrong: the firmware fails with unresolved symbols that name nothing
+        // (measured twice, two machines, 2026-12-13 -- a checkout from before
+        // the `0.3.0` push compiles `tt-isa 0.2.0` and misses
+        // `program_fits`/`TXN_DOWNLOAD`/`RD_RESP_RECEIVED`). Such a sibling is
+        // refused by version: the build falls back to the registry floor and
+        // says so, instead of failing fourteen times.
+        const TT_ISA_FLOOR: [u64; 3] = [0, 3, 0];
+        let floor = format!("\"{}.{}.{}\"", TT_ISA_FLOOR[0], TT_ISA_FLOOR[1], TT_ISA_FLOOR[2]);
         let sibling = manifest.join("../tt-isa");
-        let dependency = if sibling.join("Cargo.toml").exists() {
-            let path = sibling
-                .canonicalize()
-                .expect("could not resolve the sibling tt-isa");
-            format!("{{ path = {path:?} }}")
+        let sibling_version = || -> Option<[u64; 3]> {
+            let text = std::fs::read_to_string(sibling.join("Cargo.toml")).ok()?;
+            let line = text.lines().find(|l| l.starts_with("version = "))?;
+            let quoted = line["version = ".len()..].trim().trim_matches('"');
+            let mut parts = [0u64; 3];
+            for (i, part) in quoted.split('.').take(3).enumerate() {
+                parts[i] = part.split('-').next().unwrap_or_default().parse().ok()?;
+            }
+            Some(parts)
+        };
+        let dependency = if let Some(version) = sibling_version() {
+            if version >= TT_ISA_FLOOR {
+                let path = sibling
+                    .canonicalize()
+                    .expect("could not resolve the sibling tt-isa");
+                format!("{{ path = {path:?} }}")
+            } else {
+                println!(
+                    "cargo:warning=sibling tt-isa is {}/{}/{} (below the firmware's floor {}.{}.{}); using the registry version instead -- `git pull` in ../tt-isa to develop against the local tree",
+                    version[0], version[1], version[2], TT_ISA_FLOOR[0], TT_ISA_FLOOR[1], TT_ISA_FLOOR[2]
+                );
+                floor
+            }
         } else {
-            "\"0.3.0\"".to_string()
+            floor
         };
         let manifest_in = std::fs::read_to_string(firmware_dir.join("Cargo.toml.in"))
             .expect("could not read the firmware manifest");

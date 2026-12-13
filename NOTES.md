@@ -11306,3 +11306,18 @@ copied to `/tmp/opencode/skam-nosisa` (no `../tt-isa` sibling, the other
 PC's exact condition) builds green -- `Compiling tt-isa v0.3.0` from the
 registry, firmware images included, `Finished dev profile`. The silent
 wrong-version fallback from the previous entry is closed.
+
+### The stale-sibling tt-isa failure class is closed by a version guard
+
+The other PC's second failure (owner, 2026-12-13) was the same class with
+a different face: it *had* the sibling `/home/x/Dev/rust/tt-isa`, but at
+`0.2.0` -- a checkout from before the `b30889e` push -- and `build.rs`
+preferred any sibling over the registry, so the firmware compiled
+`tt-isa v0.2.0` and failed on `program_fits`/`TXN_DOWNLOAD`/
+`RD_RESP_RECEIVED` again. Root cause on the machine: `git pull` in the
+tt-isa checkout (GitHub main was already at `b30889e`); owner confirms it
+builds after pulling. Tree-side fix shipped with it: `build.rs` now reads
+the sibling's `Cargo.toml` version and takes the sibling only at/above the
+firmware's floor (`TT_ISA_FLOOR = 0.3.0`); a stale sibling falls back to
+the registry floor with a `cargo:warning` naming the pull, instead of
+fourteen unresolved symbols. Verified: fresh-sibling build green.
