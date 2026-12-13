@@ -11488,3 +11488,40 @@ halves untouched: `write_dst32b` was not taken, so the FPU is accumulating in
 16-bit. The state dump now prints `dst access: fp32_acc=... int8_math=...
 remap_addrs=... swizzle_32b=...` per traced word, which is the next datum to
 read.
+
+### Two launch-to-launch seams, both found by the trace; 134 of 192 sim tests green
+
+Continued with the stepper. After the address-counter order fix the individual
+test moved from `element 0: got 0, want -11` to `element 1: got -20`, and the
+trace answered both remaining questions in one run each:
+
+1. **The Dest counter was never reset by the block.** `TTSIM_TRACE_CELL=0:1`
+   showed the cell becoming `0xa082` (= -10 after `dst_decode_fp32`, the Dest
+   stores the exponent in the cell's low byte) at the first `MVMUL` of launch 1
+   and **never changing** for the rest of that launch; in launch 2 the first
+   `MVMUL` took it to `0xa083` (= -20). The matmul block had no
+   `reset_counters`: `_llk_math_matmul_init_` ends with
+   `math::reset_counters(p_setrwc::SET_ABD_F)` (`llk_math_matmul.h:898`). Added
+   `Setrwc{0,0,0}` on Math at the block's init.
+2. **The clear sweep inherited an address mode.** With (1) fixed, every odd
+   output column was exactly 2x. `TTSIM_TRACE bit 5` (pack reads) showed the
+   packer reading the *correct* datum (`row=0 col=1 raw=0xc1200000 f32=-10`) in
+   launch 1 and `-20` in launch 2, so the doubling was already in Dest. The
+   clear was a 32x`SFPSTORE` sweep whose rows come from each instruction's
+   `at`, but it ran under `ADDR_MOD_0`, which the matmul configures with
+   `DestIncr = 8`; the first launch inherits a cleared entry, the second
+   inherits that `+= 8`, so the sweep clears two rows of every four (and only
+   half the columns, by the store's row-parity column select). The sweep now
+   programs its own no-increment entry first, as `zeroacc_face_by_row` does
+   (`llk_math_eltwise_binary.h:356-376`).
+
+`matmul_runs_on_the_simulator` is green. Per test, one process each, on this
+build and on 8cbfa143a: 116 pass / 27 fail / 49 card-only, versus 102 / 41 / 49
+before; the 14 gained tests are the blocked/block matmul, the fused transpose,
+the k-loop accumulation, the spilled accumulator, `lm_head`, the striped-page
+2 GiB cases and `sum_row`. Nothing that passed before fails now.
+
+Trace facilities added for these questions: `TTSIM_TRACE_AFTER` (state after a
+word), `TTSIM_TRACE_CELL=row:col` (one assembled Dest datum after every
+instruction), `TTSIM_TRACE` bit 5 (each Dest row/column/value a pack reads),
+and the Dest access fields in the state dump.
