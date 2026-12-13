@@ -10855,3 +10855,27 @@ Next unit: the k loop in the original order — `for k` stays the loop, `for i`
 inside, one induction pair per row (`page_a + i*a_k*page_bytes_a`, advanced by
 `page_bytes_a` per trip) and one shared B pair advanced by
 `n_tiles*page_bytes_b`.
+
+### The k-outer loop (original order) also wedges; the register base write is the remaining delta
+
+Implemented the k loop in the original order — `for k` the loop, rows inside,
+one induction pair per row (`a3`/`a4`; `a5` for B, `t3` for the step; `a2` is
+untouchable, it is the replay's `RDCFG 12` temp), counters hoisted before the
+loop, `Setrwc` after — as `matmul_block_mop`'s loop path, with the laid-out form
+kept for more than two rows. Result: row compiles, unpack stream **245 -> 155
+words** (diverges at word 21: our `SETADCZW` where the reference has
+`STALLWAIT 8,1024`), and the sim wedges exactly as before:
+`TT_ERROR_FIRMWARE_TIMEOUT: generation 1`.
+
+Combined with the earlier variants (which included a four-trip form with **no
+`Loop` at all**), the invariant is: every form that computes the base address
+into an induction/extra register wedges, and the only green form is the one that
+writes the base with a compile-time immediate (`pa = page_a + (i*a_k + k) *
+page_bytes_a`). So the loop, the role markers, the trip order and the context
+pass are all exonerated; the difference to chase is the `extra` path of
+`emit_cb_base` (offset 0 + `Some(reg)`) versus its immediate path, at the
+unpacker's `THCON_SEC*_REG3_Base_address` write. The subagent's reading of the
+shipped LLK confirms the shape we emit: `wait_for_next_context(2)` and
+`switch_config_context` are both inside the `for t` body
+(`cunpack_common.h:162-182`, `llk_unpack_AB_matmul.h:345,362,413`), one
+`TT_MOP` per trip at `:407`, with the MOP mask `0`/`0xff` by context.
