@@ -828,14 +828,32 @@ pub fn reg_sync(m: &mut MachineKernel) -> Result<(), ttStatus> {
     // the first of the group, and that is the one `take_at`/`post_at` keep.
     let mut paired: BTreeSet<(Edge, usize)> = BTreeSet::new();
     semaphores.retain(|(edge, _, take)| paired.insert((*edge, *take)));
+    // Math and Pack already carry tt-metal's section protocol in the IR:
+    // `MathLock`/`MathUnlock`/`PackLock`/`PackRelease` are
+    // `tile_regs_acquire`/`commit`/`wait`/`release` on the one
+    // `SEM_MATH_PACK` token (`lower.rs`, `LOCK_SEMS`), and the intermed0
+    // partials ride their cb's credits. The counting edges derived from the
+    // slot reuse between those two roles are the same handshake counted a
+    // second time: the section's data token and the wrap token. With them the
+    // pack took the data token only in one of the two pack branches, so the
+    // count grew by one per block and stopped the math thread at its guard on
+    // any launch long enough to reach the cap. Drop them and keep the lock.
+    let math_pack = |edge: &Edge| {
+        matches!(
+            (edge.producer, edge.consumer),
+            (Core::Math, Core::Pack) | (Core::Pack, Core::Math)
+        )
+    };
+    data.retain(|(edge, _, _, _)| !math_pack(edge));
+    semaphores.retain(|(edge, _, _)| !math_pack(edge));
     // Edges are keyed by role pair and kind alone (see `Edge::stream`), which
     // is metalium-rs's channel: a counting semaphore per pair whose credits are
     // the sections in flight (`crates/tt-kernels/src/channel.rs:1-30`, and
     // `DstPlan::HALF`'s `free = 2` at `tile_op/dst.rs:44-48`). Keying by loop
     // body multiplied one program's edges by its body count and refused a
     // fold-and-scale norm for want of semaphores the hardware does not need.
-    // The `Math`<->`Pack` semaphores stay until the `Dst` lock is proven to order
-    // every shape they cover (`lower.rs`'s `a_dst_write_after_a_post_waits_for_the_packer`).
+    // The `Math`<->`Pack` pair is not among them: that pair's order is the
+    // `Dst` section lock the IR already carries, dropped just above.
     // A deadlock semaphore starts with one token per semaphore the body performs.
     //
     // Every `take` of a body must be covered, not only the takes that precede
