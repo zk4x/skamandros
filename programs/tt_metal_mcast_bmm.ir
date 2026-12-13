@@ -215,7 +215,18 @@ matmul %acc %sa %sb
 %nl = cmplt %kk %km1
 %nli = cast %nl to i32
 %nlb = loop %nli
+# The first block initializes the running total; the rest add into it with the
+# packer's L1 accumulate (`packer_l1_acc = enable_reload`, which is `block > 0`).
+%first = eq %kk %izero
+%fi = cast %first to i32
+%fib = loop %fi
+store 64,128 %interm [%sp0] = %acc
+endloop
+%nf = cmplt %izero %kk
+%nfi = cast %nf to i32
+%nfb = loop %nfi
 store 64,128 %interm [%sp0] += %acc
+endloop
 endloop
 %lo = eq %kk %km1
 %loi = cast %lo to i32

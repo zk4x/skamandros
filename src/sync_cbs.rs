@@ -173,6 +173,7 @@ impl Kernel {
         }
 
         let mut loops: Vec<OpId> = Vec::new();
+        let (branch_loops, branch_ends) = branch_loops(self);
         // The loads whose page a later `Src` reader still needs, and the loop
         // stack the reader sits in (so a read that repeats is released after
         // its loop, not once per iteration).
@@ -3314,6 +3315,47 @@ fn same_scope(k: &Kernel, a: OpId, b: OpId) -> Result<bool, ttStatus> {
 /// A loop's scope key: its bound's folded value, or `None` when the bound is
 /// run-time. Two spellings that fold alike are the same scope; the clones the
 /// mover makes of a run-time bound are the same `None`.
+/// Whether a loop bound is a comparison cast to i32: the program's branch, a
+/// zero-or-one-trip body.
+fn is_branch(k: &Kernel, bound: OpId) -> bool {
+    if let Op::Cast { src, .. } = *k.at(bound) {
+        return matches!(
+            *k.at(src),
+            Op::Binary {
+                op: BOp::Cmplt | BOp::Cmpgt | BOp::Cmpge | BOp::Eq | BOp::NotEq,
+                ..
+            }
+        );
+    }
+    false
+}
+
+/// The branch loops of a kernel and the `endloop`s that close them, so a scope
+/// walk can treat a branch's body as part of the enclosing scope.
+fn branch_loops(k: &Kernel) -> (BTreeSet<OpId>, BTreeSet<OpId>) {
+    let mut starts = BTreeSet::new();
+    let mut ends = BTreeSet::new();
+    let mut open: Vec<bool> = Vec::new();
+    for (id, op) in k.ops() {
+        match *op {
+            Op::Loop { bound, .. } => {
+                let branch = is_branch(k, bound);
+                if branch {
+                    starts.insert(id);
+                }
+                open.push(branch);
+            }
+            Op::EndLoop => {
+                if matches!(open.pop(), Some(true)) {
+                    ends.insert(id);
+                }
+            }
+            _ => {}
+        }
+    }
+    (starts, ends)
+}
+
 fn scope_key(k: &Kernel, loop_op: OpId) -> Result<Option<i32>, ttStatus> {
     let Op::Loop { bound, .. } = *k.at(loop_op) else {
         eprintln!("libskamandros: sync_cbs: {loop_op} is not a loop");
