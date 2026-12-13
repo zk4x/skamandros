@@ -10933,3 +10933,33 @@ evidence here. Reverted: the k loop keeps the two `Li` strides per trip
 (`9d19ce16e`), card `0.156 ms / 19.41 TFLOP/s / 372 pages`, and the next way to
 recover the 5% is a fifth induction register for B's stride (or letting the loop
 index address the pages), not reusing `t3`.
+
+### The device split: 26.5 us of prologue per launch, 5.6 us per k block
+
+Target is device time (owner, 2026-12-13: tt-metal's 25.32 us is device time;
+submit can reach ~3 us on a repeated launch and is optimized later). Datums,
+same 12x10 grid, `SKAM_LAUNCH_TIMING`:
+
+```
+12 k blocks: await 93.6 us   (2 k blocks: 37.7 us)  -> 5.6 us/block, 26.5 fixed
+1x1  2 blocks: await 15.2   6x5: 22.3   12x10: 35.0  -> prologue scales with cores
+KB=8 2 blocks: 48.0         KB=8 6 blocks: 87.5      -> 9.9 us per 8-tile block
+```
+
+So the per-block cost is **per byte**, not per block (doubling `in0_block_w`
+doubles it), and it is 1.4 us per k tile per core against tt-metal's 0.53. The
+grid prologue (dispatch + per-core setup) is 22 us of the 26.5 and tt-metal's
+whole kernel is 25.32 us. Both terms must fall; the k loop is 67 us of the 93.6.
+
+Elements: the reader's pipeline (commit `da9a6589a`: copy k+1 then publish k;
+counted arrival wake-up; free-slot credit at `SKAM_LAG`) took the row 0.150 ->
+0.127 ms, and after it neither ring depth (4 = 0.127) nor the fences (0.127 /
+0.129) move anything — the reader's serialization was the whole of those three
+levers.
+
+**Wedge, recorded, reverted:** hoisting the `wait_for_next_context(2)` poll to
+one per trip and one `SEMGET` per trip (tt-metal's `llk_unpack_AB_matmul.h:362`
+is above the `t_dim` body) wedges `generation 1`. With one `UNPACR` per row the
+second row's unpack has no credit of its own, so the get must stay per row:
+tt-metal can pay one per trip only because its row walk is inside the MOP's
+address modifier, not a second `UNPACR`.
