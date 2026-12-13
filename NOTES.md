@@ -10879,3 +10879,14 @@ shipped LLK confirms the shape we emit: `wait_for_next_context(2)` and
 `switch_config_context` are both inside the `for t` body
 (`cunpack_common.h:162-182`, `llk_unpack_AB_matmul.h:345,362,413`), one
 `TT_MOP` per trip at `:407`, with the MOP mask `0`/`0xff` by context.
+
+Minimal isolation of the register base write: in the green baseline, change
+**only** the two base sources from `(cb_a, pa, extra_a)` / `(cb_b, pb, extra_b)`
+to `(cb_a, 0, Some(a3))` / `(cb_b, 0, Some(a4))` after `Li a3, pa/16` and
+`Li a4, pb/16` — no loop, no order change, no `Setrwc` move. The sim refuses it
+with `tensix_semget: sem=0 sem_max=15` (NonContractualBehavior), while the same
+program with the immediate offsets passes. So the register form breaks the
+unpack context/credit sequence on its own, before any loop is involved: the
+`unpack_context` pass's pair/switch placement (`optimize.rs`, the `stored` arm)
+and the pc_buf-post credit are what must learn the register form. Reverted;
+tree green at `c39053b7b`.
