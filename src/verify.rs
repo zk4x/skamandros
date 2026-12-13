@@ -543,6 +543,31 @@ fn walk(
                     // on empty) makes up the difference. The program-wide page
                     // check at the end is what proves the traffic matches, so
                     // nothing is refused merely for having a symbolic bound.
+                    //
+                    // A loop-carried page — the body waits for a page it also
+                    // pushes, tt-metal's `intermed0` reload — has one trip of
+                    // residency at the loop's entry, exactly a ring's prologue:
+                    // credit it before the first walk or the first trip's wait
+                    // looks at an empty fifo.
+                    let mut carried: BTreeMap<OpId, i64> = BTreeMap::new();
+                    for j in i + 1..body_end {
+                        match *k.at(ids[j]) {
+                            Op::Wait { cb, n } => {
+                                let e = carried.entry(cb).or_insert(i64::from(n));
+                                *e = (*e).max(i64::from(n));
+                            }
+                            Op::Push { cb, .. } => {
+                                carried.entry(cb).or_insert(0);
+                            }
+                            _ => {}
+                        }
+                    }
+                    for (cb, n) in carried {
+                        let pages = state.at_mut(cb);
+                        if pages.available() < n {
+                            pages.received += n - pages.available();
+                        }
+                    }
                     walk(k, ids, i + 1, body_end, ends, state)?;
                 }
             }
