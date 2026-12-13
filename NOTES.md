@@ -11169,3 +11169,15 @@ UNPACR, RDCFG `THCON_SEC* REG3 Base[_cntx1]_address`, ADDDMAREG by
 hypothesis: our recorded body's per-tile base bump or its context-1 register
 half lands the second and later tiles' `UNPACR` at a wrong L1 offset —
 matching both the bf8 card junk and the tf32 strided-SrcB sim seam.
+
+### The faces-path speed push is a measured dead end: a week at 20 TFLOP/s (owner, 2026-12-13)
+
+The owner's closing datum for the route choice: the speed push has been run
+on the value-correct faces path **for the last week with zero movement** —
+the week started at ~20 TFLOP/s and ends at ~20 TFLOP/s (today's faces
+datum: 0.106 ms / 19.1). The faces body's per-tile RISC-V issue overhead is
+structural; it cannot amortise, so option B (resurrect the faces default and
+push there) is closed by measurement, not by preference. The only route to
+the 120 TFLOP/s target is the MOP path, and the value seam in its 12-word
+replay body is therefore the speed work itself: fix the per-tile base walk,
+and the amortisation the fold bought is what the 19 -> 120 push rides.
