@@ -11239,3 +11239,40 @@ per-trip `switch_config_context` (`UNPACK_MISC_CFG_CfgContextOffset`
 between the context halves. The `matmul_configure_unpack_mop` note ("this
 function only loads the replay's tile-size GPR, one tile here, kt_dim=1")
 is the thing to check against the bf8 block's actual kt (4 B pages a trip).
+
+### The bf8 program is 8 scalar matmuls -> the per-tile path; the "two MOPs per trip" candidate dissolves
+
+Source-side mapping of the MOP seam (dump-side check still in flight):
+the benchmark program `bf8_matmul_reuse.ir` is **eight scalar `matmul` ops**
+per k trip (`%acc0..%acc7 = a0/a1 x b0..b3`), not one block call, so it
+takes `matmul_tile_mop` (`lower.rs:13729+`), not `matmul_block_mop`. The
+dump's eight `MOP{0, count=0, MaskLo 0/255}` per trip are therefore one per
+scalar matmul, count = t_dim-1 = 0 for a one-tile row -- the reference's own
+form (`llk_unpack_AB_matmul.h:421`). The "two MOP(count=0) vs tt-metal's
+one TT_MOP" candidate is dead: it was eight one-tile MOPs, not a wrong
+run-site form.
+
+What each path has, source-checked against the reference chain
+(`_llk_unpack_AB_matmul_` steps 1-8):
+- **block path** (`matmul_block_mop`, `lower.rs:13916+`): complete and
+  reference-faithful -- `SemPollBelow(UNPACK_SYNC,2)` = wait_for_next_context,
+  `unpack_bases_together` ends with the scalar-store post (`Li`+`Sw` to
+  `PC_BUF+SEM`, `ckernel.h:272-277`) and the one
+  `STALLWAIT(STALL_UNPACK, TRISC_CFG)`, `Mop{0, n_tiles-1, 0}`, `SemGet`,
+  and `unpack_context` (`optimize.rs:1383+`) lands the
+  `CfgContextOffset` 0x0000/0x0101 switch after each `SemGet`, exactly
+  `switch_config_context`'s call-last placement.
+- **per-tile path** (`matmul_tile_mop`): head `UnpacrWord{unit 1}` (SrcA),
+  one `Mop{0,0,0}` replaying the 12-word body (SrcB UNPACR + RDCFG/ADDDMAREG
+  base walk by GPR 36), then math `Mop{1,0,0}` + `SETRWC` + DEST_TARGET
+  reset. **No per-tile SemPollBelow/post/SemGet**: the pacing chain exists
+  only in the block path. `SEM_UNPACK_SYNC` is never posted in the per-tile
+  path, so the semaphore is inert there (poll passes, get saturates) --
+  order-neutral inside one FIFO, but the 2-context in-flight bound is gone.
+
+**Perf consequence (the 120 mechanism):** the 8-scalar decomposition is the
+un-amortised form -- 8 MOPs, 8 base writes, 8 fences per k trip. The block
+path is the amortisation and this program never engages it. The fusion
+(8 scalar matmuls -> one block matmul) is kernelizer/egraph work, the same
+conclusion as the 3.3 us-per-k-step datum. The value seam, if it is not in
+the dump-side check of the per-tile chain, is upstream of the decomposition.
