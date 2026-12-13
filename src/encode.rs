@@ -1261,10 +1261,11 @@ fn encode_unpack(
                     out.li(reg::T2, value);
                     out.rv(rv::sw(reg::T2, reg::T1, 0));
                 }
-                out.push(stallwait(
-                    block::UNPACKER | block::CONFIG,
-                    cond::CONFIG_BUSY,
-                )?);
+                // The store lands before the next `UNPACR` through the
+                // `STALLWAIT(STALL_UNPACK, TRISC_CFG)` the caller emits just
+                // before it (`unpack_bases_together`), which is the whole wait
+                // tt-metal takes for a cfg-pointer write; the reference stream
+                // has no config-busy stall of its own here.
                 state.cfg[u] = Some(cfg);
                 continue;
             }

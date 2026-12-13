@@ -14118,27 +14118,6 @@ fn matmul_block_mop(
     // loop both repeats the work per product and lands config writes between a
     // streaming `MOP` and the next step's base pair.
     let mut cfg_cache: [Option<MirOp>; 2] = [None, None];
-    m.push(
-        Core::Unpack,
-        MirOp::Setadczw {
-            w0: Some(0),
-            w1: Some(0),
-            u0: true,
-            u1: true,
-            z0: Some(0),
-            z1: Some(0),
-        },
-    );
-    for unit in [0u8, 1u8] {
-        m.push(
-            Core::Unpack,
-            MirOp::SetadcxWord {
-                unit,
-                first: 0,
-                count: TILE_ELEMENTS,
-            },
-        );
-    }
     for (unit, dtype, haloize) in [(1u8, dt_a, false), (0u8, dt_b, b_transpose)] {
         unpack_config_cached(
             m,
@@ -14200,6 +14179,29 @@ fn matmul_block_mop(
                     addr_mode: 0,
                 },
             );
+            if k == 0 && i == 0 {
+    m.push(
+        Core::Unpack,
+        MirOp::Setadczw {
+            w0: Some(0),
+            w1: Some(0),
+            u0: true,
+            u1: true,
+            z0: Some(0),
+            z1: Some(0),
+        },
+    );
+    for unit in [0u8, 1u8] {
+        m.push(
+            Core::Unpack,
+            MirOp::SetadcxWord {
+                unit,
+                first: 0,
+                count: TILE_ELEMENTS,
+            },
+        );
+    }
+            }
             m.push(
                 Core::Unpack,
                 MirOp::Mop {
