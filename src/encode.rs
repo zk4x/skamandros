@@ -1004,13 +1004,47 @@ fn encode_unpack(
     // Every role is called with `a0` = the launch arguments; word 2 is the CB
     // interface table (`tt-metal`'s `ARG_IFACE`).
     out.rv(rv::lw(reg::A6, reg::A0, crate::mover::ARG_IFACE as i32 * 4));
+    // A program whose every unpack config is a `Src` config never needs the
+    // `SRCA_SET` toggle rewritten: the startup above sets it (`SETC16 5,4`,
+    // the reference's word 5) and nothing clears it. tt-metal's
+    // `_llk_unpack_hw_configure_` writes it once for exactly this reason, and
+    // the reference stream has no later `SETC16` for it.
+    let any_dst = ops
+        .iter()
+        .any(|op| matches!(*op, MirOp::UnpackConfig { to_src: false, .. }));
+    // The `Src` toggle a `Loop`'s body leaves when it exits, by op position:
+    // the `to_src` of the last `UnpackConfig` anywhere in the body, `None` if
+    // it holds none. At the head the toggle is whatever it was before the loop
+    // (the first iteration), so it is never forgotten; after `EndLoop` it is
+    // the body's last write. A body that starts with `Dst` under a set toggle
+    // still writes it -- the comparison is against the real value, not a
+    // wildcard, so no needed write is elided.
+    let mut loop_exit_toggle: Vec<Option<bool>> = vec![None; ops.len()];
+    {
+        let mut open: Vec<(usize, Option<bool>)> = Vec::new();
+        for (i, op) in ops.iter().enumerate() {
+            match *op {
+                MirOp::Loop { .. } | MirOp::LoopReg { .. } => open.push((i, None)),
+                MirOp::EndLoop => {
+                    if let Some((at, last)) = open.pop() {
+                        loop_exit_toggle[at] = last;
+                    }
+                }
+                MirOp::UnpackConfig { to_src, .. } => {
+                    for entry in open.iter_mut() {
+                        entry.1 = Some(to_src);
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
     let mut state = UnpackState {
-        // `thread_config` writes the toggle to zero before anything runs.
-        override_set: Some(false),
+        override_set: Some(true),
         ..UnpackState::default()
     };
     let mut loops = Vec::new();
-    for op in ops {
+    for (i, op) in ops.iter().enumerate() {
         // The unpacker's config bank is runtime state and the cache below is
         // straight-line: at a loop head the previous execution is the loop's
         // own tail, not the instruction before it in the stream, so every
@@ -1029,7 +1063,6 @@ fn encode_unpack(
         // on while the same body under a literal bound was exact.
         if matches!(*op, MirOp::Loop { .. } | MirOp::LoopReg { .. }) {
             state.cfg = [None, None];
-            state.override_set = None;
         }
         if encode_int(op, out, &mut loops, &COMPUTE_PAIRS, core_info)? {
             continue;
@@ -1045,7 +1078,9 @@ fn encode_unpack(
                 // was elided and ttsim refused the `UNPACR` with
                 // `is_uncompressed=0`.
                 state.cfg = [None, None];
-                state.override_set = None;
+                if let Some(last) = loop_exit_toggle[i] {
+                    state.override_set = Some(last);
+                }
                 close_loop(out, &mut loops)?;
             }
             MirOp::Setdst { reg } => state.dst_row = u32::from(reg) * Dst::ROWS,
@@ -1150,7 +1185,7 @@ fn encode_unpack(
                 // bank itself is cached: a `Dst` unpack between two `Src`
                 // unpacks clears it, and the second `Src` unpack would
                 // otherwise read a page through an override it never enabled.
-                let toggled = state.override_set != Some(to_src);
+                let toggled = any_dst && state.override_set != Some(to_src);
                 if toggled {
                     // `SRCA_SET_SetOvrdWithAddr` is a `ThreadConfig` word and
                     // the hardware only takes it as `SETC16` (ttsim refuses a
