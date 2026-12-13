@@ -1535,14 +1535,28 @@ fn run_begin(
     let mark = timing.started();
     let program_base = ring.base + crate::device::ring_bytes(ring.args_words);
     let slots = program_slots_at(module, cores, program_base)?;
-    // The absolute address of each role program, so a traced pc is looked up in
-    // the encoded listing (`SKAM_IR=1`) as `(pc - base) / 4`, and a pc window is
-    // read without grepping the instruction word.
+    // The absolute address and length of each role program, so a traced pc is
+    // looked up in the encoded listing (`SKAM_IR=1`) as `(pc - base) / 4`, and
+    // a pc window is read without grepping the instruction word.
     if std::env::var_os("SKAM_IR").is_some() {
-        eprintln!(
-            "--- placed programs ---\nreader {:#x}\nwriter {:#x}\nsetup {:#x}\nunpack {:#x}\nmath {:#x}\npack {:#x}",
-            slots[0], slots[1], slots[2], slots[3], slots[4], slots[5]
-        );
+        let lengths = [
+            module.blackhole().reader.len(),
+            module.blackhole().writer.len(),
+            module.blackhole().setup.len(),
+            cores[0].len(),
+            cores[1].len(),
+            cores[2].len(),
+        ];
+        eprintln!("--- placed programs ---");
+        for (name, (slot, len)) in ["reader", "writer", "setup", "unpack", "math", "pack"]
+            .into_iter()
+            .zip(slots.iter().zip(lengths))
+        {
+            eprintln!(
+                "{name} {slot:#x}..{:#x} ({len} words)",
+                slot + (len as u32) * 4
+            );
+        }
     }
     timing.add("slot plan", mark);
     // The dense staging area must end before the data arena.

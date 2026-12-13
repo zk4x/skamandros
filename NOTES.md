@@ -11697,3 +11697,36 @@ Datum, `one_bf8_matmul_at_the_tt_metal_block_shape` (sim, 120 sites):
 The debugger additions are ttsim `trace.cpp`/`trace.h` (tick hook, origin
 counts, MOP ingest count, region periods, per-tile spread), the tick call in
 `libttsim.cpp`'s clock loop, and the MOP-ingest hook in `tensix.cpp`.
+
+### The pc histogram finds the core that holds the kernel
+
+The ledger now samples each RISC-V hart's pc at every stalled clock, but only
+while the tile is inside a kernel (any tensix pipe blocked or expanding). That
+filter is what makes it usable: a tile that has finished or not started sits in
+firmware while other tiles run, and the clock is global, so without it every
+hart's top pc is a firmware wait loop at 4M ticks.
+
+Datum, `one_bf8_matmul_at_the_tt_metal_block_shape` (sim, whole process, per
+hart: stalled ticks / in a kernel):
+
+- `brisc 31.8M/17.5M`: spins in the reader's `fence; lw; ...; lw; sub; slli;
+  lw; addi; branch` at `0x4c94c..0x4c974` (reader base `0x4c900`, index 19..29).
+- `trisc0 31.7M/17.5M`: `0x4dcd0` addi/branch, 59k, plus 60k at a firmware
+  `0xad14` loop. Its kernel is `0x4da20..0x4f324`.
+- `trisc1 31.7M/17.5M`: three pcs of `tti:SETC16 tt=0xb20e6040`, 3.1M + 1.9M +
+  1.9M, `pc moved on` only 2.9M of 17.5M: the math core is blocked pushing
+  address-mod words.
+- `trisc2 31.7M/17.5M`: `tti:SETGPR tt=0x45200011` at `0x501c8` for **16.3M of
+  17.5M kernel ticks** (`pc moved on` 0.9M): the pack core pushes ahead of the
+  packer until the queue is full and then holds one push.
+- `ncrisc 31.7M/17.5M`: an 8-instruction loop `0x4cec4..0x4cee0`, 2.18M each.
+
+Two debugger facts fell out of the reading: a word whose low two bits are not
+`11` is a TTI, decoded as `(word << 30) | (word >> 2)` and printed as
+`tti:<tensix mnemonic> tt=<tensix word>` (before this the whole math and pack
+profile printed as `?`), and `fence`/`fence.i`/`csr` now decode.
+
+The listing carries what the pc needs: `--- placed programs ---` prints
+`role base..end (N words)` and each header prints its tensix/riscv split
+(`math (746 words: 537 tensix, 209 riscv)`), so `(pc - base) / 4` names the word
+and the split says whether the core or the tensix queue owns the time.

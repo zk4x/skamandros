@@ -44,7 +44,19 @@ pub(crate) fn programs(w: &crate::encode::Words) {
     }
     eprintln!("--- encoded programs ---");
     for (name, program) in w.programs() {
-        eprintln!("{name} ({} words):\n{program}", program.rendered().len());
+        // The split matters before a run: a role whose words are mostly TTI
+        // pushes is bounded by the tensix queue, one that is mostly RISC-V is
+        // bounded by its own core.
+        let elems = program.rendered();
+        let tensix = elems
+            .iter()
+            .filter(|e| matches!(e, Elem::Tensix(_)))
+            .count();
+        eprintln!(
+            "{name} ({} words: {tensix} tensix, {} riscv):\n{program}",
+            elems.len(),
+            elems.len() - tensix
+        );
     }
 }
 
