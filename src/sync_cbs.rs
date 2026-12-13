@@ -326,7 +326,14 @@ impl Kernel {
                     // circular-buffer operation. The page's one push is the
                     // overwrite that initialized it and its one pop is the
                     // read that consumes it (`packer_l1_acc`).
-                    if !add {
+                    {
+                        // A `+=` into a page the cb already holds publishes it
+                        // for the reader that follows in the same loop body:
+                        // that reader is loop-carried, and a push/pop pair per
+                        // trip is what paces it (tt-metal's `intermed0`: the
+                        // packer adds, the next trip's `copy_tile` reads it
+                        // back, `cb_push_back`/`cb_pop_front` once per k trip).
+                        let _ = add;
                         p.producer_depths
                             .entry(buffer)
                             .or_default()
@@ -1219,6 +1226,8 @@ impl Kernel {
                     if ancestor.is_some() {
                         continue;
                     }
+                    let (branch_ids, _branch_end_ids) = branch_loops(self);
+                    let mut branch_pages: BTreeMap<Vec<OpId>, u32> = BTreeMap::new();
                     let mut depth: Option<usize> = None;
                     let mut pages = 0u32;
                     let mut loops: BTreeSet<OpId> = BTreeSet::new();
@@ -1307,9 +1316,31 @@ impl Kernel {
                                 _ => break,
                             }
                         }
-                        pages = pages
-                            .checked_add(moved)
-                            .ok_or(ttStatus::TT_ERROR_PARAM_OFFSET_OVERFLOW)?;
+                        // Sibling branches are alternatives, not a sum: the
+                        // first block initializes the page and every other one
+                        // adds into it, so the fill is one page set, not two.
+                        // Group by the stack with the branch loops removed and
+                        // take the widest branch.
+                        let mut key: Vec<OpId> = Vec::new();
+                        for loop_op in &stack[..common] {
+                            key.push(*loop_op);
+                        }
+                        let mut branched = false;
+                        for loop_op in &stack[common..] {
+                            if branch_ids.contains(loop_op) {
+                                branched = true;
+                            } else {
+                                key.push(*loop_op);
+                            }
+                        }
+                        if branched {
+                            let entry = branch_pages.entry(key).or_insert(0);
+                            *entry = (*entry).max(moved);
+                        } else {
+                            pages = pages
+                                .checked_add(moved)
+                                .ok_or(ttStatus::TT_ERROR_PARAM_OFFSET_OVERFLOW)?;
+                        }
                         loops.insert(producer_loop);
                     }
                     let Some(common) = depth else {
@@ -1334,6 +1365,9 @@ impl Kernel {
                         Op::Cb { len, .. } => len,
                         _ => 0,
                     };
+                    pages = pages.checked_add(
+                        branch_pages.values().copied().max().unwrap_or(0),
+                    ).ok_or(ttStatus::TT_ERROR_PARAM_OFFSET_OVERFLOW)?;
                     if pages == 0 || pages > len {
                         eprintln!(
                             "libskamandros: cb {} ({:?}) is filled with {pages} pages into a cb of len {len}; a fill is written once and must fit",
@@ -3068,6 +3102,7 @@ fn check_page_bounds(k: &Kernel) -> Result<(), ttStatus> {
 fn check_cbs_balanced(k: &Kernel) -> Result<(), ttStatus> {
     let mut bounds = Bounds::default();
     let mut labels: Vec<(u32, Option<i32>)> = Vec::new();
+    let mut skipped: Vec<bool> = Vec::new();
     let mut traffic: BTreeMap<OpId, BTreeMap<Vec<u32>, i64>> = BTreeMap::new();
     let mut depth: BTreeMap<OpId, i64> = BTreeMap::new();
     for (id, op) in k.ops() {
@@ -3075,9 +3110,19 @@ fn check_cbs_balanced(k: &Kernel) -> Result<(), ttStatus> {
             Op::Cb { len, .. } => {
                 depth.insert(id, i64::from(len));
             }
-            Op::Loop { bound, .. } => labels.push((bounds.key(k, bound)?, k.const_i32(bound))),
+            Op::Loop { bound, .. } => {
+                // A zero-or-one-trip body is the program's branch, not a trip
+                // count: it must not multiply a circular-buffer operation, or a
+                // push in one branch and a pop in its sibling get different
+                // monomials and the balance reports a phantom imbalance.
+                let branch = is_branch(k, bound);
+                if !branch {
+                    labels.push((bounds.key(k, bound)?, k.const_i32(bound)));
+                }
+                skipped.push(branch);
+            }
             Op::EndLoop => {
-                if labels.pop().is_none() {
+                if !skipped.pop().unwrap_or(false) && labels.pop().is_none() {
                     return Err(crate::status::internal_bug(
                         "sync_cbs: an end-of-loop has no open loop",
                     ));
