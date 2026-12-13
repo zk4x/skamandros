@@ -14122,44 +14122,25 @@ fn matmul_block_mop(
             },
         );
     }
-    // The k steps are laid out, not looped: the section's hand-over has to sit
-    // after the last k step (tt-metal acquires the section once per subblock and
-    // commits once, after `in0_block_w` `matmul_block` calls,
-    // `bmm_large_block_zm_fused_bias_activation_metal2.cpp:470-500`), and a
-    // section post inside a RISC loop would post once per trip.
-    for k in 0..a_k {
-        // `t_dim = rt_dim` (`reuse_a`): the reused operand is unpacked once per
-        // row tile, the streamed one is walked by the MOP. The replay advances
-        // the streamed operand's base by a tile per iteration
-        // (`_llk_unpack_AB_matmul_mop_config_`, `llk_unpack_AB_matmul.h:298-330`),
-        // so both bases are written again at every step, as
-        // `_llk_unpack_configure_addresses_` does per call.
-        for i in 0..m_tiles {
-            let pa = page_a + (i * a_k + k) * page_bytes_a;
-            // The streamed operand's k step is a whole row of `n_tiles`
-            // tiles; the replay walks the tiles within the row.
-            let pb = page_b + k * n_tiles * page_bytes_b;
-            // Pacing around the context: `wait_for_next_context(2)` before the
-            // base pair, a bare post after it and a get after the `MOP`
-            // (`llk_unpack_AB_matmul.h:389-460`). The hardware has two config
-            // contexts; without the credit a third pair overwrites one whose
-            // `UNPACR`s are still in flight.
-            m.push(
-                Core::Unpack,
-                MirOp::SemPollBelow {
-                    sem: SEM_UNPACK_SYNC,
-                    bound: 2,
-                },
-            );
-            // A fresh base cache per step: with the page offset in a register
-            // the pair is the same tuple on every step, and a shared cache
-            // would skip the write after the first.
-            let mut base_cache: [Option<(Cb, u32, Option<u8>)>; 2] = [None, None];
+    // One RISC-V loop over the k steps in tt-metal's own order: `for k` outer,
+    // the row tiles inside (`bmm_large_block_zm_fused_bias_activation.cpp`
+    // `matmul_block`). The induction registers are `a3`/`a4` (rows), `a5` (B)
+    // and `t3` (the step); `a2` is never one, it is the replay's
+    // `RDCFG 12`/`ADDDMAREG 12,12,36` temporary. A block with more than two
+    // rows needs one register per row and falls back to the laid-out form.
+    let rows = usize::try_from(m_tiles).map_err(|_| ttStatus::TT_INTERNAL_BUG)?;
+    const INDUCTION: [u8; 4] = [reg::A3, reg::A4, reg::A5, reg::T3];
+    if rows + 2 <= INDUCTION.len() {
+        let row_regs: Vec<u8> = INDUCTION[..rows].to_vec();
+        let reg_b = INDUCTION[rows];
+        let reg_step = INDUCTION[rows + 1];
+        for (i, reg) in row_regs.iter().enumerate() {
+            let i = u32::try_from(i).map_err(|_| ttStatus::TT_INTERNAL_BUG)?;
             m.push(
                 Core::Unpack,
                 MirOp::Li {
-                    reg: reg::A3,
-                    value: pa / 16,
+                    reg: *reg,
+                    value: (page_a + i * a_k * page_bytes_a) / 16,
                 },
             );
             if let Some(base) = extra_a {
@@ -14167,35 +14148,49 @@ fn matmul_block_mop(
                     Core::Unpack,
                     MirOp::IArith {
                         op: IOp::Add,
-                        d: reg::A3,
-                        a: reg::A3,
+                        d: *reg,
+                        a: *reg,
                         b: base,
                     },
                 );
             }
+        }
+        m.push(
+            Core::Unpack,
+            MirOp::Li {
+                reg: reg_b,
+                value: page_b / 16,
+            },
+        );
+        if let Some(base) = extra_b {
             m.push(
                 Core::Unpack,
-                MirOp::Li {
-                    reg: reg::A4,
-                    value: pb / 16,
+                MirOp::IArith {
+                    op: IOp::Add,
+                    d: reg_b,
+                    a: reg_b,
+                    b: base,
                 },
             );
-            if let Some(base) = extra_b {
-                m.push(
-                    Core::Unpack,
-                    MirOp::IArith {
-                        op: IOp::Add,
-                        d: reg::A4,
-                        a: reg::A4,
-                        b: base,
-                    },
-                );
-            }
+        }
+        for role in [Core::Unpack, Core::Math, Core::Pack] {
+            m.push(role, MirOp::Loop { count: a_k });
+        }
+        for (row, reg_a) in row_regs.iter().enumerate() {
+            let row = u32::try_from(row).map_err(|_| ttStatus::TT_INTERNAL_BUG)?;
+            let mut base_cache: [Option<(Cb, u32, Option<u8>)>; 2] = [None, None];
+            m.push(
+                Core::Unpack,
+                MirOp::SemPollBelow {
+                    sem: SEM_UNPACK_SYNC,
+                    bound: 2,
+                },
+            );
             unpack_bases_together(
                 m,
                 &mut base_cache,
-                (cb_a, 0, Some(reg::A3)),
-                (cb_b, 0, Some(reg::A4)),
+                (cb_a, 0, Some(*reg_a)),
+                (cb_b, 0, Some(reg_b)),
             )?;
             m.push(
                 Core::Unpack,
@@ -14205,28 +14200,32 @@ fn matmul_block_mop(
                     addr_mode: 0,
                 },
             );
-            if k == 0 && i == 0 {
-    m.push(
-        Core::Unpack,
-        MirOp::Setadczw {
-            w0: Some(0),
-            w1: Some(0),
-            u0: true,
-            u1: true,
-            z0: Some(0),
-            z1: Some(0),
-        },
-    );
-    for unit in [0u8, 1u8] {
-        m.push(
-            Core::Unpack,
-            MirOp::SetadcxWord {
-                unit,
-                first: 0,
-                count: TILE_ELEMENTS,
-            },
-        );
-    }
+            // The block's counters sit after the first `UNPACR` and before its
+            // `MOP`, as the reference's loop body has them (`SETADCZW` at word
+            // 33, between the unpack groups and the `MOP`), and they are
+            // reprogrammed every trip like any other loop-body word.
+            if row == 0 {
+                m.push(
+                    Core::Unpack,
+                    MirOp::Setadczw {
+                        w0: Some(0),
+                        w1: Some(0),
+                        u0: true,
+                        u1: true,
+                        z0: Some(0),
+                        z1: Some(0),
+                    },
+                );
+                for unit in [0u8, 1u8] {
+                    m.push(
+                        Core::Unpack,
+                        MirOp::SetadcxWord {
+                            unit,
+                            first: 0,
+                            count: TILE_ELEMENTS,
+                        },
+                    );
+                }
             }
             m.push(
                 Core::Unpack,
@@ -14242,16 +14241,11 @@ fn matmul_block_mop(
                     sem: SEM_UNPACK_SYNC,
                 },
             );
-            // The row's products. `_llk_math_matmul_` writes one `MOP` per
-            // output tile and hands the reused bank back after the row's last
-            // one (`TTI_SETRWC(p_setrwc::CLR_B, ..., SET_ABD_F)`,
-            // `llk_math_matmul.h:1004-1032`); the hand-back is what frees the
-            // `Src` bank for the next row's unpack.
             for j in 0..n_tiles {
                 m.push(
                     Core::Math,
                     MirOp::SetDstTarget {
-                        reg: acc_regs[usize::from((i * n_tiles + j) as u16)],
+                        reg: acc_regs[usize::from((row * n_tiles + j) as u16)],
                     },
                 );
                 m.push(
@@ -14274,6 +14268,194 @@ fn matmul_block_mop(
                     dst_cr: false,
                 },
             );
+        }
+        m.push(
+            Core::Unpack,
+            MirOp::Li {
+                reg: reg_step,
+                value: page_bytes_a / 16,
+            },
+        );
+        for reg in &row_regs {
+            m.push(
+                Core::Unpack,
+                MirOp::IArith {
+                    op: IOp::Add,
+                    d: *reg,
+                    a: *reg,
+                    b: reg_step,
+                },
+            );
+        }
+        m.push(
+            Core::Unpack,
+            MirOp::Li {
+                reg: reg_step,
+                value: (n_tiles * page_bytes_b) / 16,
+            },
+        );
+        m.push(
+            Core::Unpack,
+            MirOp::IArith {
+                op: IOp::Add,
+                d: reg_b,
+                a: reg_b,
+                b: reg_step,
+            },
+        );
+        for role in [Core::Unpack, Core::Math, Core::Pack] {
+            m.push(role, MirOp::EndLoop);
+        }
+    } else {
+        // More rows than unpack scratch registers: the laid-out form.
+        for k in 0..a_k {
+            // `t_dim = rt_dim` (`reuse_a`): the reused operand is unpacked once per
+            // row tile, the streamed one is walked by the MOP. The replay advances
+            // the streamed operand's base by a tile per iteration
+            // (`_llk_unpack_AB_matmul_mop_config_`, `llk_unpack_AB_matmul.h:298-330`),
+            // so both bases are written again at every step, as
+            // `_llk_unpack_configure_addresses_` does per call.
+            for i in 0..m_tiles {
+                let pa = page_a + (i * a_k + k) * page_bytes_a;
+                // The streamed operand's k step is a whole row of `n_tiles`
+                // tiles; the replay walks the tiles within the row.
+                let pb = page_b + k * n_tiles * page_bytes_b;
+                // Pacing around the context: `wait_for_next_context(2)` before the
+                // base pair, a bare post after it and a get after the `MOP`
+                // (`llk_unpack_AB_matmul.h:389-460`). The hardware has two config
+                // contexts; without the credit a third pair overwrites one whose
+                // `UNPACR`s are still in flight.
+                m.push(
+                    Core::Unpack,
+                    MirOp::SemPollBelow {
+                        sem: SEM_UNPACK_SYNC,
+                        bound: 2,
+                    },
+                );
+                // A fresh base cache per step: with the page offset in a register
+                // the pair is the same tuple on every step, and a shared cache
+                // would skip the write after the first.
+                let mut base_cache: [Option<(Cb, u32, Option<u8>)>; 2] = [None, None];
+                m.push(
+                    Core::Unpack,
+                    MirOp::Li {
+                        reg: reg::A3,
+                        value: pa / 16,
+                    },
+                );
+                if let Some(base) = extra_a {
+                    m.push(
+                        Core::Unpack,
+                        MirOp::IArith {
+                            op: IOp::Add,
+                            d: reg::A3,
+                            a: reg::A3,
+                            b: base,
+                        },
+                    );
+                }
+                m.push(
+                    Core::Unpack,
+                    MirOp::Li {
+                        reg: reg::A4,
+                        value: pb / 16,
+                    },
+                );
+                if let Some(base) = extra_b {
+                    m.push(
+                        Core::Unpack,
+                        MirOp::IArith {
+                            op: IOp::Add,
+                            d: reg::A4,
+                            a: reg::A4,
+                            b: base,
+                        },
+                    );
+                }
+                unpack_bases_together(
+                    m,
+                    &mut base_cache,
+                    (cb_a, 0, Some(reg::A3)),
+                    (cb_b, 0, Some(reg::A4)),
+                )?;
+                m.push(
+                    Core::Unpack,
+                    MirOp::UnpacrWord {
+                        unit: 1,
+                        flip: true,
+                        addr_mode: 0,
+                    },
+                );
+                if k == 0 && i == 0 {
+        m.push(
+            Core::Unpack,
+            MirOp::Setadczw {
+                w0: Some(0),
+                w1: Some(0),
+                u0: true,
+                u1: true,
+                z0: Some(0),
+                z1: Some(0),
+            },
+        );
+        for unit in [0u8, 1u8] {
+            m.push(
+                Core::Unpack,
+                MirOp::SetadcxWord {
+                    unit,
+                    first: 0,
+                    count: TILE_ELEMENTS,
+                },
+            );
+        }
+                }
+                m.push(
+                    Core::Unpack,
+                    MirOp::Mop {
+                        template: 0,
+                        count: (n_tiles - 1) as u8,
+                        mask_lo: 0,
+                    },
+                );
+                m.push(
+                    Core::Unpack,
+                    MirOp::SemGet {
+                        sem: SEM_UNPACK_SYNC,
+                    },
+                );
+                // The row's products. `_llk_math_matmul_` writes one `MOP` per
+                // output tile and hands the reused bank back after the row's last
+                // one (`TTI_SETRWC(p_setrwc::CLR_B, ..., SET_ABD_F)`,
+                // `llk_math_matmul.h:1004-1032`); the hand-back is what frees the
+                // `Src` bank for the next row's unpack.
+                for j in 0..n_tiles {
+                    m.push(
+                        Core::Math,
+                        MirOp::SetDstTarget {
+                            reg: acc_regs[usize::from((i * n_tiles + j) as u16)],
+                        },
+                    );
+                    m.push(
+                        Core::Math,
+                        MirOp::Mop {
+                            template: 1,
+                            count: 0,
+                            mask_lo: 0,
+                        },
+                    );
+                }
+                m.push(
+                    Core::Math,
+                    MirOp::Setrwc {
+                        src_a: 0,
+                        src_b: 0,
+                        dst: 0,
+                        flip_src_a: false,
+                        flip_src_b: true,
+                        dst_cr: false,
+                    },
+                );
+            }
         }
     }
     // `DEST_TARGET` is section state: the ops whose rows are baked expect the
