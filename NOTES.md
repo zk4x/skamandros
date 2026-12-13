@@ -11374,3 +11374,28 @@ computation and its units are runtime stores invisible to the word walk
 RISC-V unpack sequence for the tf32 single tile against ttnn's own ELF at
 `/tmp/opencode/ttnn-cache4` -- the same binary that runs value-correct on
 ttsim.
+
+### ttnn's per-tile runtime unpack sequence located: same cfg words, the diff is what goes into them
+
+For the runtime-side diff (the next unit named above): ttnn's tf32
+single-tile `bmm_metal2` trisc1 (`/tmp/opencode/tf32_unpack.asm`,
+`6ec0-6f04`) per-tile sequence is:
+
+    lw a6,16(a3); lw a0,48(a3); t3=a6-1; t4=a0-1
+    L18: lw a5,52(0xffe80000); andi 254; bnez L18   // wait_for_next_context
+    lw a5,unp_cfg_context(gp); bnez -> context-1 half (sw 308/500)
+    sw t4,304(t1); sw t3,496(t1)                    // SEC0/SEC1_REG3_Base
+    sw zero,52(0xffe80000)                          // semaphore_post
+    ttstallwait 8,1024                              // STALL_UNPACK,TRISC_CFG
+    ttunpacr 1,0,0,0,0,1,1,0,0,0,0,0,1              // ONE, OvrdThreadId=1,
+                                                    // SetDvalid=1, trailing 1
+    lui a5,0x1000; sw a5,0(a4)                      // runtime-pushed MOP
+    ttsemget 32                                      // SEMGET(UNPACK_SYNC)
+
+Same cfg store words as ours (304/496 vs 308/500 by context). The two
+halves left to diff: (1) the values stored -- ttnn's come straight from
+the llk args struct (`lw 16/48(a3)`, the cb read pointers), ours from the
+cb base computation (`emit_cb_base`); (2) the `ttunpacr` field form --
+ttnn's is `1,0,0,0,0,1,1,0,0,0,0,0,1` (the trailing `1` is the
+uncompress/context-id-inc-class arg worth pinning against ours word by
+word). Both are host-side; the sim run stays the oracle per change.
