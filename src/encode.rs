@@ -2965,7 +2965,11 @@ fn encode_pack(
     let mut last_config: Option<(DType, PackMask)> = None;
     // The accumulate bit of the current bank: a change of it alone is one word.
     let mut last_acc: Option<bool> = None;
-    let mut last_offset: Option<(Dst, u32)> = None;
+    // The bank base in rows (the `Config` field) and the selected tile (the
+    // packer's `W` counter), cached separately: the base changes never after
+    // the packer's init (`at` is 0), the tile once per pack.
+    let mut last_base: Option<u32> = None;
+    let mut last_offset: Option<Dst> = None;
     let mut loops = Vec::new();
     let mut ifs: Vec<usize> = Vec::new();
     for op in ops {
@@ -3177,23 +3181,42 @@ fn encode_pack(
                 last_acc = Some(l1_acc);
             }
             MirOp::SetPackOffset { reg, at } => {
-                // The card's packer and ttsim both read the tile from
-                // `DEST_TARGET_REG_CFG_PACK_SEC0_Offset`; removing the write
-                // took the row's good pages from 1080 to 596 on the card (712
-                // pages wrong against 228), so the counter alone does not
-                // select the source tile on this silicon.
-                if last_offset == Some((reg, at)) {
+                // Two different halves of tt-metal's tile select. The bank
+                // base -- 0 in `SyncFull`, `DEST_REGISTER_HALF_SIZE` in
+                // `SyncHalf` -- is `DEST_TARGET_REG_CFG_PACK_SEC0_Offset`,
+                // written once by `_llk_init_packer_dest_offset_registers_`
+                // (`llk_pack_common.h:107-117`). The tile within the bank is
+                // the packer's CH0 `W` counter:
+                // `TT_SETADC(PAC, CH_0, SET_W, tile_index)`, one word per tile
+                // (`_llk_pack_` -> `set_dst_write_addr`,
+                // `llk_pack_common.h:153-158`, `llk_pack.h:600`).
+                //
+                // `at` is the base in rows (always 0 for the packer); a change
+                // of it is a `Config` write, a change of `reg` is one `SETADC`.
+                if Some(at) != last_base {
+                    let mut words = ConfigWords::new();
+                    config_set(
+                        &mut words,
+                        global::DEST_TARGET_REG_CFG_PACK_SEC0_Offset,
+                        at,
+                    )?;
+                    out.extend(config_program(&words)?);
+                    out.push(stallwait(block::PACKER | block::CONFIG, cond::CONFIG_BUSY)?);
+                    last_base = Some(at);
+                }
+                if last_offset == Some(reg) {
                     continue;
                 }
-                let mut words = ConfigWords::new();
-                config_set(
-                    &mut words,
-                    global::DEST_TARGET_REG_CFG_PACK_SEC0_Offset,
-                    dst_row(reg, at, 0),
-                )?;
-                out.extend(config_program(&words)?);
-                out.push(stallwait(block::PACKER | block::CONFIG, cond::CONFIG_BUSY)?);
-                last_offset = Some((reg, at));
+                out.push(
+                    encode::Setadc::ZERO
+                        .pk(1)
+                        .channel(0)
+                        .xyzw(3)
+                        .new_value(u32::from(reg))
+                        .encode()
+                        .map_err(|_| ttStatus::TT_ERROR_PACK_OP)?,
+                );
+                last_offset = Some(reg);
             }
             MirOp::PackRows { rows, last } => {
                 if rows == 0 {
