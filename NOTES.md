@@ -11276,3 +11276,18 @@ path is the amortisation and this program never engages it. The fusion
 (8 scalar matmuls -> one block matmul) is kernelizer/egraph work, the same
 conclusion as the 3.3 us-per-k-step datum. The value seam, if it is not in
 the dump-side check of the per-tile chain, is upstream of the decomposition.
+
+### A second PC's build failure is the missing sibling tt-isa, not the tree
+
+The owner's report (2026-12-13): skamandros cloned to another PC fails to
+compile -- 14 unresolved symbols in `tt-firmware` (`program_fits` missing
+from `tt_isa::arch::blackhole::l1`, `RD_RESP_RECEIVED` missing from `niu`)
+and `build.rs:214` panics. Cause: `build.rs:155-163` links the firmware's
+`tt-isa` to the sibling `../tt-isa` checkout when it exists, else silently
+falls back to registry `"0.2.0"` (`build.rs:162`), which predates both
+items. This machine's sibling `/home/x/Dev/rust/tt-isa` (rev `b30889e`,
+`https://github.com/zk4x/tt-isa.git`, `program_fits` at
+`arch/blackhole/l1.rs:99`) is the source of truth. Fix: clone the sibling
+next to skamandros. Open design question, not acted on: the `"0.2.0"`
+fallback is silently wrong for the current firmware source; a packaged
+build should refuse by name instead.
