@@ -334,6 +334,12 @@ impl Pace {
                 }
             }
             for (cb, n) in waiting {
+                // Only a page the same role both waits on and publishes is
+                // carried across trips; a consumer-only cb (the output) starts
+                // empty, as the hardware has it.
+                if !pushed.contains(&cb) {
+                    continue;
+                }
                 let e = carried.entry(cb).or_insert(0);
                 *e = (*e).max(n);
             }

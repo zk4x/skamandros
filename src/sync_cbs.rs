@@ -326,14 +326,12 @@ impl Kernel {
                     // circular-buffer operation. The page's one push is the
                     // overwrite that initialized it and its one pop is the
                     // read that consumes it (`packer_l1_acc`).
-                    {
-                        // A `+=` into a page the cb already holds publishes it
-                        // for the reader that follows in the same loop body:
-                        // that reader is loop-carried, and a push/pop pair per
-                        // trip is what paces it (tt-metal's `intermed0`: the
-                        // packer adds, the next trip's `copy_tile` reads it
-                        // back, `cb_push_back`/`cb_pop_front` once per k trip).
-                        let _ = add;
+                    // A `+=` into a page the cb already holds: no page is
+                    // reserved or published, so it places no circular-buffer
+                    // operation. The page's one push is the store that
+                    // initialized it (`intermed0` initialized before the k
+                    // loop) and its one pop the read that consumes it.
+                    if !add {
                         p.producer_depths
                             .entry(buffer)
                             .or_default()
