@@ -9792,8 +9792,13 @@ fn the_benchmark_row_runs_at_its_own_tiling() {
     };
     let NX: u64 = env_u64("SKAM_NX", 12);
     let NY: u64 = env_u64("SKAM_NY", 10);
-    // The row's tiling.
-    let (obh, obw, kb, sbh, sbw) = (2u32, 4u32, 4u32, 2u32, 4u32);
+    // The row's tiling. `SKAM_KB` widens the k block (the same K, fewer, larger
+    // blocks), which separates a per-block protocol cost from a per-byte one.
+    let kb: u32 = std::env::var("SKAM_KB")
+        .ok()
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(4);
+    let (obh, obw, sbh, sbw) = (2u32, 4u32, 2u32, 4u32);
     let nobh = 1usize;
     let nobw = 1usize;
     // 1664 / 32 / 4 rounds to 12 at 12 columns; `SKAM_KT` (K tiles) shrinks it
