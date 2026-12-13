@@ -11730,3 +11730,27 @@ The listing carries what the pc needs: `--- placed programs ---` prints
 `role base..end (N words)` and each header prints its tensix/riscv split
 (`math (746 words: 537 tensix, 209 riscv)`), so `(pc - base) / 4` names the word
 and the split says whether the core or the tensix queue owns the time.
+
+### The pack core is pinned on math's post, and the pack phase is 1% of a launch
+
+The pinned pack core from the pc histogram is not pack work: its stream's first
+tensix op is `semwaitn 6` (`pack #22`, before `setpackconfig` at `#24`), so the
+packer waits for math's `sempost 6` while the core fills the queue and holds one
+`SETDMAREG` push.
+
+Datum, `one_bf8_matmul_at_the_tt_metal_block_shape`, tile 0, one launch
+(`TTSIM_TRACE_OP=0x26,0xa4,0x41`):
+
+- math posts the eight output tiles at 173314, 173370, 173445 … 173820, i.e. one
+  per 56/75 clocks; each post is followed one clock later by 16 `PACR`s at the
+  same clock. The whole pack phase is 506 clocks.
+- the last `MVMUL` of launch 1 is at 173256, the first of launch 2 at 189239: a
+  15 983-clock gap, and the launch's own compute is 137382..173256 = 35 874
+  clocks (256 tile products at the region's 130 clocks each = 33 258, plus a
+  941-clock prologue).
+- so a 51 857-clock launch is 64% compute, 1.0% pack, 30% the between-launch
+  interval (launch 1's writer epilogue plus launch 2's reader prologue).
+
+The pack-config-before-the-wait fix is real but bounded by that 506 clocks
+(~1%); the 15 983-clock interval and the 130-clock tile product are the two
+numbers that can move the TFLOP/s.
