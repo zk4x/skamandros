@@ -11059,3 +11059,34 @@ one-launch-behind B page would make the identity rows a function of the
 *previous* case's B). Next datum: run the identity cases in separate
 processes / reorder them; if the junk follows the previous launch's B, the
 seam is the SrcB (unpacker-1) hand-over, not the math.
+
+### The seam revealed: the whole-tile SrcB delivery is strided for 4-byte formats; stale L1 masked it
+
+Reordering the probe so `identity x B` runs **first in a fresh process** changes
+its output completely: the `[0, 655, 0, 548, ...]` junk is **stale data from the
+previous launch in the same process** (the probe's eight launches share L1), not
+a live product. The fresh-process row 0 is:
+
+```
+cols  0..15:  0, -10, 0, -8, 0, -6, 0, -4, 0, -2, 0, 0, 0, 2, 0, 4
+cols 16..31: -8, -7, -6, -5, -4, -3, -2, -1, 0, 1, 2, 3, 4, 5, 6, 7
+```
+
+- odd columns of the first face are **exactly** `b`'s values; even columns are
+  zero (the fill's); the second face block is `b_row0[3+m]` — a shifted
+  continuation of the first face's walk;
+- 513 zeros, 556 of 1024 exact.
+
+So the whole-tile `UNPACR` delivers the tf32 page **strided — every other
+element, faces overlapping** — for the 4-byte format. One seam explains every
+datum: a dense-A product over a half-delivered `SrcB` gives the small integer
+per-cell errors of the k cases (the missing even-column contributions), and
+`A = identity` shows the half-delivery bare. The stale-data masking also
+disqualifies every multi-launch-in-one-process probe reading before this one
+(run N's banks hold run N-1's pages when the walk misreads).
+
+Next unit: the whole-tile face walk for a 4-byte element — the per-face X/Z
+stride the `UNPACR(TILE)` form drives (`cunpack_common.h`'s
+`canonical_unpA_tile_x_dim_cntx` and the `FACE_DIM` walk) against our
+`Setadcx`/descriptor values; the reference's own `bmm_metal2` tf32 unpack is on
+disk at `/tmp/opencode/ttnn-cache4` for the RISC-V-side comparison.
