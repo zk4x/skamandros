@@ -1152,6 +1152,9 @@ fn encode_unpack(
                 // otherwise read a page through an override it never enabled.
                 let toggled = state.override_set != Some(to_src);
                 if toggled {
+                    // `SRCA_SET_SetOvrdWithAddr` is a `ThreadConfig` word and
+                    // the hardware only takes it as `SETC16` (ttsim refuses a
+                    // config-window store of word 5: `tensix_cfg_wr32: reg=5`).
                     out.push(thread_entry(
                         thread::SRCA_SET_SetOvrdWithAddr,
                         u16::from(to_src),
@@ -1211,7 +1214,18 @@ fn encode_unpack(
                         tail,
                     )?,
                 }
-                out.extend(config_program(&words)?);
+                // The bank is written the way tt-metal's
+                // `_llk_unpack_hw_configure_` writes it: a scalar store into
+                // the `Config` window through the cfg pointer
+                // (`llk_unpack_common.h`, `cfg[THCON_...]=...`). The reference
+                // trisc0 stream carries no `SETDMAREG`/`WRCFG` words for it.
+                for &(addr32, value) in words.words() {
+                    let addr = <tt_isa::arch::blackhole::Blackhole as tt_isa::arch::Arch>::TENSIX_CFG_BASE
+                        + 4 * u64::from(addr32);
+                    out.li(reg::T1, addr as u32);
+                    out.li(reg::T2, value);
+                    out.rv(rv::sw(reg::T2, reg::T1, 0));
+                }
                 out.push(stallwait(
                     block::UNPACKER | block::CONFIG,
                     cond::CONFIG_BUSY,
