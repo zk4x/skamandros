@@ -11321,3 +11321,26 @@ the sibling's `Cargo.toml` version and takes the sibling only at/above the
 firmware's floor (`TT_ISA_FLOOR = 0.3.0`); a stale sibling falls back to
 the registry floor with a `cargo:warning` naming the pull, instead of
 fourteen unresolved symbols. Verified: fresh-sibling build green.
+
+### The unpack delivery encoding is verified end to end; the junk's own values point at the math side
+
+The last live unpack candidate is dead by measurement (qwen4 dump check,
+2026-12-13): across all eight per-trip MOPs of `bf8_matmul_reuse.ir`, the
+MaskLo-selected replay half always matches the context half the preceding
+base write targeted (context-0 pairs cfg[76]/cfg[124] for the MaskLo=0
+trips, context-1 pairs cfg[77]/cfg[125] for the MaskLo=255 trips; no
+mismatch index exists). With the earlier decodes this closes every
+*static* element of the MOP path against the reference: head configure,
+REPLAY load, the 12-word body, GPR 36 := 68, the run-site one-tile MOP
+form, and now the mask/context pairing.
+
+The seam is not in the unpack delivery. Reread of the recorded junk
+lanes re-weights the evidence: observed **32.0** is exactly **one**
+k-step's product (A page = exponent 0x84 -> 32.0/datum; the expected
+128.0 is 4 k steps accumulated) and observed **1.0** is B's raw datum
+(exponent 0x7f). Those are math-side signatures: (a) the K accumulation
+is lost -- each k step overwrites instead of accumulating, or only one
+step's product lands; (b) a B page is read where A belongs. The per-tile
+math body (`SetDstTarget`, math `Mop{1,0,0}`, `SETRWC{flip_src_b}`,
+DEST_TARGET reset) is the next diff, against `_llk_math_matmul_`
+(`llk_math_matmul.h:940-1028`); a qwen4 agent is on exactly that boundary.
