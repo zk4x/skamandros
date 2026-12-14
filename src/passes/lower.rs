@@ -9196,7 +9196,7 @@ fn check_param_pages_of(k: &Kernel) -> Result<(), ttStatus> {
                     dtype: DType::I32,
                     bits,
                 } => Some(Iv::point(i64::from(bits as i32))),
-                Op::Loop { .. } => self.induction.get(&value).copied(),
+                Op::VirtLoop { .. } => self.induction.get(&value).copied(),
                 // A tile's coordinate is in `0..extent-1` when the program's
                 // `grid` line is constant, which is every band kernel this
                 // library emits: a page base of the form `%site * pages` is
@@ -9562,8 +9562,8 @@ fn check_param_pages_of(k: &Kernel) -> Result<(), ttStatus> {
     let mut unfolded = 0u32;
     for (at, op) in k.ops() {
         match *op {
-            Op::Loop { .. } => loops.push(at),
-            Op::EndLoop => {
+            Op::VirtLoop { .. } => loops.push(at),
+            Op::VirtEndLoop => {
                 loops.pop();
             }
             Op::Copy {

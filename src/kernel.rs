@@ -2104,7 +2104,10 @@ impl Kernel {
     pub fn dims(&self, value: OpId) -> Result<Cow<'_, [Dim]>, ttStatus> {
         Ok(match *self.at(value) {
             Op::Shape(sid) => {
-                let ops = &self.shapes[sid];
+                let Some(ops) = self.shapes.get(sid) else {
+                    eprintln!("libskamandros: shape op {value} names a missing shape");
+                    return Err(crate::status::internal_bug("a shape op names a missing shape"));
+                };
                 let mut dims: Vec<Dim> = Vec::with_capacity(ops.len());
                 for op in ops {
                     let Some(term) = self.const_i32(*op) else {
@@ -2271,7 +2274,10 @@ impl Kernel {
                     }
                 }
                 Op::Shape(sid) => {
-                    let ops = &self.shapes[sid];
+                    let Some(ops) = self.shapes.get(sid) else {
+                        eprintln!("libskamandros: shape {id} names a missing shape");
+                        return Err(crate::status::internal_bug("a shape op names a missing shape"));
+                    };
                     if ops.is_empty() {
                         eprintln!("libskamandros: shape {id} has no terms");
                         return Err(ttStatus::TT_ERROR_ZERO_DIMENSION);
@@ -3147,7 +3153,10 @@ impl Kernel {
             eprintln!("libskamandros: term list {value} at {at} is no shape");
             return Err(ttStatus::TT_ERROR_DIMENSION_NOT_INDEX);
         };
-        let ops = &self.shapes[sid];
+        let Some(ops) = self.shapes.get(sid) else {
+            eprintln!("libskamandros: term list {value} at {at} names a missing shape");
+            return Err(crate::status::internal_bug("a shape op names a missing shape"));
+        };
         for term in ops.iter() {
             self.expect_index_scalar(*term, at)?;
             if self.const_i32(*term) == Some(0) {
@@ -3167,17 +3176,91 @@ impl Kernel {
 }
 
 impl Kernel {
-    /// Rewrite every shape term through `map`, the id translation a pass builds
-    /// as it copies a program.
-    pub(crate) fn renumber_shapes(&mut self, map: &BTreeMap<OpId, OpId>) -> Result<(), ttStatus> {
-        let ids: Vec<ShapeId> = self.shapes.iter().map(|(id, _)| id).collect();
-        for sid in ids {
-            for term in self.shapes[sid].iter_mut() {
-                *term = map
-                    .get(term)
+    /// Copy the shape op's term list into `self` and point the op at the new
+    /// slab entry. A copied program has its own shape slab, with the terms
+    /// rewritten through the same copy map as every other operand.
+    pub(crate) fn copy_shape_from(
+        &mut self,
+        old: &Kernel,
+        op: &mut Op,
+        map: &BTreeMap<OpId, OpId>,
+    ) -> Result<(), ttStatus> {
+        let Op::Shape(sid) = *op else {
+            return Ok(());
+        };
+        let mut terms = Vec::new();
+        for term in &old.shapes[sid] {
+            terms.push(
+                map.get(term)
                     .copied()
-                    .ok_or(ttStatus::TT_ERROR_VALUE_UNDEFINED)?;
+                    .ok_or(ttStatus::TT_ERROR_VALUE_UNDEFINED)?,
+            );
+        }
+        let new = self.shapes.push(terms);
+        *op = Op::Shape(new);
+        Ok(())
+    }
+}
+
+/// The machine kernel as assembly, for the debugger.
+pub struct MachineListing<'a>(pub &'a Kernel);
+
+impl fmt::Display for MachineListing<'_> {
+    /// The machine kernel as assembly: the allocations first, then every op in
+    /// the one order, tagged with the core it runs on.
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        for (id, info) in self.0.cbs.iter() {
+            writeln!(
+                f,
+                "cb{} = cb {} {},{} x{}",
+                id.0,
+                info.dtype.name(),
+                info.page[0],
+                info.page[1],
+                info.len
+            )?;
+        }
+        for (id, info) in self.0.dsts.iter() {
+            writeln!(
+                f,
+                "dst{} = {} {},{}",
+                id.0,
+                info.dtype.name(),
+                info.shape[0],
+                info.shape[1]
+            )?;
+        }
+        for (id, reg) in self.0.lregs.iter() {
+            writeln!(f, "lreg{} = lane {} {}", id.0, reg.index, reg.dtype.name())?;
+        }
+        writeln!(
+            f,
+            "mode = {}",
+            if self.0.dst_is_16_bit {
+                "16-bit"
+            } else {
+                "32-bit"
             }
+        )?;
+        for (sem, value) in &self.0.sems {
+            writeln!(f, "sem{sem} = {value}")?;
+        }
+        // The number is the op's index within its core's stream, which is the
+        // tag the encoded listing prints beside each word: a word that runs
+        // wrong in a trace leads back to exactly this line.
+        let mut nth = [0usize; 5];
+        for (core, op) in self.0.iter() {
+            let index = match core {
+                Core::Reader => &mut nth[0],
+                Core::Unpack => &mut nth[1],
+                Core::Math => &mut nth[2],
+                Core::Pack => &mut nth[3],
+                Core::Writer => &mut nth[4],
+            };
+            write!(f, "{} #{}: ", core.name(), *index)?;
+            *index += 1;
+            write_op(f, op)?;
+            writeln!(f)?;
         }
         Ok(())
     }

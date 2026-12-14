@@ -137,7 +137,6 @@ fn fuse_matmul_transpose_of(k: &Kernel) -> Result<Kernel, ttStatus> {
         return Ok(k.clone());
     }
     let mut out = Kernel::default();
-    out.shapes = k.shapes.clone();
     let mut map: BTreeMap<OpId, OpId> = BTreeMap::new();
     for (id, op) in k.ops() {
         if drop.contains(&id) {
@@ -169,13 +168,13 @@ fn fuse_matmul_transpose_of(k: &Kernel) -> Result<Kernel, ttStatus> {
             *b_transpose = true;
         }
         dtype::renumber(&mut op, &map)?;
+        out.copy_shape_from(k, &mut op, &map)?;
         let new = out.push_id(OpKind::Virtual, op);
         if let Some(name) = k.names.get(&id) {
             out.names.insert(new, name.clone());
         }
         map.insert(id, new);
     }
-    out.renumber_shapes(&map)?;
     Ok(out)
 }
 

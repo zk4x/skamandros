@@ -46,7 +46,6 @@ fn unfold_of(k: &Kernel) -> Result<Kernel, ttStatus> {
         map: BTreeMap::new(),
         seq: 0,
     };
-    b.out.shapes = k.shapes.clone();
     for (id, op) in k.ops() {
         match *op {
             Op::Unary {
@@ -107,7 +106,6 @@ fn unfold_of(k: &Kernel) -> Result<Kernel, ttStatus> {
             _ => b.copy(id, op.clone())?,
         }
     }
-    b.out.renumber_shapes(&b.map)?;
     Ok(b.out)
 }
 
@@ -230,6 +228,7 @@ impl Build<'_> {
     fn copy(&mut self, old: OpId, op: Op) -> Result<(), ttStatus> {
         let mut op = op;
         crate::dtype::renumber(&mut op, &self.map)?;
+        self.out.copy_shape_from(self.old, &mut op, &self.map)?;
         let id = self.out.push_id(OpKind::Virtual, op);
         self.map.insert(old, id);
         if let Some(name) = self.old.names.get(&old) {

@@ -492,11 +492,11 @@ impl Mover<'_> {
     /// Assemble the three segments around the prologue.
     fn assemble(&mut self) -> Result<Kernel, ttStatus> {
         let mut out = Kernel::default();
-        out.shapes = self.old.shapes.clone();
         let mut map: BTreeMap<OpId, OpId> = BTreeMap::new();
         let prologue = std::mem::take(&mut self.prologue);
         for (old, mut op) in prologue {
             crate::dtype::renumber(&mut op, &map)?;
+            out.copy_shape_from(self.old, &mut op, &map)?;
             let id = out.push_id(OpKind::Virtual, op);
             map.insert(old, id);
             if matches!(self.old.op(old), Some(Op::Cb { .. })) || self.is_staged(old) {
@@ -517,6 +517,7 @@ impl Mover<'_> {
         for (old, op) in compute {
             let mut op = op;
             crate::dtype::renumber(&mut op, &map)?;
+            out.copy_shape_from(self.old, &mut op, &map)?;
             let id = out.push_id(OpKind::Virtual, op);
             if !old.is_null() {
                 map.insert(old, id);
@@ -526,7 +527,6 @@ impl Mover<'_> {
         // The writer's copies name the prologue and their own clones only: a
         // value the compute segment defines lives inside its loops.
         self.segment(&mut out, false)?;
-        out.renumber_shapes(&map)?;
         Ok(out)
     }
 

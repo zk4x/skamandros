@@ -12132,3 +12132,27 @@ Recorded in AGENTS.md: the compiler's only state is `Kernel`; every pass is a
 mutating method in `src/passes/`; ordering is lowering -> allocation -> fusion
 -> synchronization (cb, Dst section, unpack/math/pack semaphores) -> other
 optimizations -> deadlock/encoders.
+
+### Port gate PASS×23 after one-Kernel collapse (2026-12-14)
+
+`scripts/port_gate.sh save` on the pre-collapse tree (31d9ec985) and on the
+one-Kernel tree, then `diff`, is byte-identical on all 23 cases (20 coverage +
+3 e2e) over `SKAM_IR`, `SKAM_MIR`/`SKAM_ORDER` and the encoded words. Two
+defects fixed to get there: the machine-kernel listing moved to
+`MachineListing` (the text `Display` is the parser's), and `check_param_pages`
+matches `Op::VirtLoop`/`Op::VirtEndLoop` (the loop bound fold had silently
+stopped folding inductions, printing "parameter page index(es) did not fold").
+
+Shape slab handling: the five rebuilding passes (`unroll`, `unfold`,
+`fuse_matmul_transpose`, `mover`, `sync_cbs`) now copy each `Op::Shape`'s term
+list into their own `Kernel::shapes` and rewrite the terms through their copy
+map (`Kernel::copy_shape_from`), so a term defined inside an unrolled body maps
+per trip instead of relying on a discarded map. `Slab::index` refuses an
+out-of-range id by name; `dims`/`verify`/`expect_terms` return `TT_INTERNAL_BUG`
+on a missing shape id instead of indexing a raw panic.
+
+`VirtLoop`/`Loop` stay separate variants (owner, 2026-12-14: "if it cannot be
+unified like this, then don't unify it"): merging would require either a
+sentinel (bound NULL on the machine side, count 0 on the text side) or a
+`LoopSource` payload enum that only moves the distinction down one level.
+`src/bin/gen_qwen_fixtures*` and `tests/qwen_small_e2e.rs` deleted.

@@ -41,7 +41,7 @@ pub(crate) fn listing() -> bool {
 impl Kernel {
     pub fn print_machine(&self) {
         if std::env::var_os("SKAM_IR").is_some() {
-            eprintln!("--- machine kernel ---\n{self}");
+            eprintln!("--- machine kernel ---\n{}", crate::kernel::MachineListing(self));
         }
         if std::env::var_os("SKAM_ORDER").is_some() {
             eprintln!("--- synchronization order ---\n{}", self.scheduled());

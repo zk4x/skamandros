@@ -39,11 +39,8 @@ fn unroll_of(k: &Kernel) -> Result<Kernel, ttStatus> {
         old: k,
         out: Kernel::default(),
     };
-    u.out.shapes = k.shapes.clone();
     let mut map: BTreeMap<OpId, OpId> = BTreeMap::new();
     u.emit(&ops, 0, ops.len(), &mut map)?;
-    // Shape terms live in the slab; rewrite them through the same copy map.
-    u.out.renumber_shapes(&map)?;
     Ok(u.out)
 }
 
@@ -126,6 +123,7 @@ impl Unroll<'_> {
                 other => {
                     let mut op = other.clone();
                     dtype::renumber(&mut op, map)?;
+                    self.out.copy_shape_from(self.old, &mut op, map)?;
                     let new = self.out.push_id(OpKind::Virtual, op);
                     if let Some(name) = self.old.names.get(id) {
                         self.out.names.insert(new, name.clone());

@@ -2852,7 +2852,6 @@ fn dedup_pushes(k: &mut Kernel) -> Result<(), ttStatus> {
     // list with the merged `push`es left out and the surviving one carrying the
     // sum. `renumber` rewrites every operands' reference through the map.
     let mut out = Kernel::default();
-    out.shapes = k.shapes.clone();
     let mut map: BTreeMap<OpId, OpId> = BTreeMap::new();
     for (old, op) in k.ops() {
         if removed.contains(&old) {
@@ -2865,13 +2864,13 @@ fn dedup_pushes(k: &mut Kernel) -> Result<(), ttStatus> {
             }
         }
         crate::dtype::renumber(&mut op, &map)?;
+        out.copy_shape_from(k, &mut op, &map)?;
         let id = out.push_id(OpKind::Virtual, op);
         if let Some(name) = k.names.get(&old) {
             out.names.insert(id, name.clone());
         }
         map.insert(old, id);
     }
-    out.renumber_shapes(&map)?;
     *k = out;
     Ok(())
 }

@@ -218,6 +218,11 @@ impl<Id: SlabId, T> Slab<Id, T> {
 impl<Id: SlabId, T> Index<Id> for Slab<Id, T> {
     type Output = T;
     fn index(&self, index: Id) -> &Self::Output {
+        assert!(
+            index < Id::from(self.values.len()),
+            "Key {index:?} is past the end of the slab (len {}).",
+            self.values.len()
+        );
         #[cfg(debug_assertions)]
         assert!(
             !self.empty.contains(&index),
@@ -229,6 +234,11 @@ impl<Id: SlabId, T> Index<Id> for Slab<Id, T> {
 
 impl<Id: SlabId, T> IndexMut<Id> for Slab<Id, T> {
     fn index_mut(&mut self, index: Id) -> &mut Self::Output {
+        assert!(
+            index < Id::from(self.values.len()),
+            "Key {index:?} is past the end of the slab (len {}).",
+            self.values.len()
+        );
         #[cfg(debug_assertions)]
         assert!(
             !self.empty.contains(&index),
