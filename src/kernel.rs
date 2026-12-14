@@ -488,9 +488,10 @@ impl Kernel {
         self.ops[id].prev
     }
 
-    /// How many ops the program has.
+    /// How many ops the program has: the length of the order, which is what
+    /// every positional pass means by the program's length.
     pub fn len(&self) -> usize {
-        usize::from(self.ops.len())
+        self.order.len()
     }
 
     /// Whether the program has no ops.
@@ -724,13 +725,20 @@ impl Kernel {
     /// Every op from program position `i` on, removed, in order.
     pub fn drain_from(&mut self, i: usize) -> Vec<(Core, Op)> {
         let ids: Vec<OpId> = self.order.split_off(i);
-        let mut out = Vec::with_capacity(ids.len());
-        for id in ids {
-            let core = self.core_of(id);
-            self.unlink(id);
-            out.push((core, self.ops[id].op));
+        let tail = if i == 0 {
+            OpId::NULL
+        } else {
+            self.order[i - 1]
+        };
+        self.tail = tail;
+        if tail.is_null() {
+            self.head = OpId::NULL;
+        } else {
+            self.ops[tail].next = OpId::NULL;
         }
-        out
+        ids.iter()
+            .map(|&id| (self.core_of(id), self.ops[id].op))
+            .collect()
     }
 
     /// Prove the order vector and the list agree; `SKAM_ORDER_CHECK` turns it
