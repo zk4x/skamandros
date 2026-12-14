@@ -9429,12 +9429,6 @@ fn matmul_block_mop(
             let mut base_cache: [Option<(CbId, u32, Option<u8>)>; 2] = [None, None];
             m.push(Core::Unpack, Op::sem_poll_below(SEM_UNPACK_SYNC, 2));
             unpack_bases_together(m, &mut base_cache, (cb_a, 0, Some(*reg_a)), (cb_b, 0, Some(reg_b)))?;
-            // tt-metal's `semaphore_post(semaphore::UNPACK_SYNC)` after
-            // `_llk_unpack_configure_addresses_` (`llk_unpack_AB_matmul.h:367`).
-            // The `SemGet` after the MOP (`:410`) returns it; without the post
-            // the get underflows the four-bit counter to 15 and the next
-            // `wait_for_next_context(2)` waits forever.
-            m.push(Core::Unpack, Op::sem_post(SEM_UNPACK_SYNC));
             m.push(Core::Unpack, Op::unpacr_word(1, true, 0));
             m.push(Core::Unpack, Op::mop(0, (n_tiles - 1) as u8, 0));
             m.push(Core::Unpack, Op::sem_get(SEM_UNPACK_SYNC));
@@ -9486,14 +9480,6 @@ fn matmul_block_mop(
                     m.push(Core::Unpack, Op::i_arith(IOp::Add, reg::A4, reg::A4, base));
                 }
                 unpack_bases_together(m, &mut base_cache, (cb_a, 0, Some(reg::A3)), (cb_b, 0, Some(reg::A4)))?;
-                // tt-metal's `semaphore_post(semaphore::UNPACK_SYNC)` right
-                // after `_llk_unpack_configure_addresses_`
-                // (`llk_unpack_AB_matmul.h:367`): the credit the context just
-                // took is announced, and the `t6_semaphore_get` after the MOP
-                // (`:410`) returns it. Without the post the get underflows the
-                // four-bit counter to 15 and the next `wait_for_next_context(2)`
-                // waits for a value that never comes down.
-                m.push(Core::Unpack, Op::sem_post(SEM_UNPACK_SYNC));
                 m.push(Core::Unpack, Op::unpacr_word(1, true, 0));
                 if k == 0 && i == 0 {
                     m.push(Core::Unpack, Op::setadczw(true, true, Some(0), Some(0), Some(0), Some(0)));
