@@ -11881,3 +11881,15 @@ wait 1, pop 1, reserve 1 per trip; the math reads dst1/dst2, stores dst0, and
 the pack reads dst0 with `semwaitn 6` before `packrows` and `semget 6` after the
 push. So neither a cb page count nor the Dst slot aliasing is the seam; the
 second trip's wrong operand comes from what the unpack puts in the slot.
+
+### The scheduled order is data, and SKAM_VERIFY proves it partly
+
+`SKAM_ORDER`'s derivation is now `mir::order(m)` returning `Order` (nodes, the
+linear extension, the pairing, the nodes left in a cycle); the listing is one
+rendering of it. `SKAM_VERIFY=1` then refuses a kernel whose order is incomplete
+(`internal_bug`, the cycle's op count) and one whose cb credits disagree per
+trip (`TT_ERROR_CB_UNBALANCED`), so "the print is right" is a command, not an
+eyeball.
+
+Datum: `SKAM_VERIFY=1 cargo test --test coverage` (sim, 20 tests): no order
+cycle, no cb refusal, 11 passed / 9 failed (the known binary/i32 loop bug).

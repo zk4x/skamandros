@@ -281,6 +281,12 @@ pub(crate) fn verify(m: &MachineKernel) -> Result<(), ttStatus> {
     if std::env::var_os("SKAM_VERIFY").is_none() {
         return Ok(());
     }
+    let unscheduled = crate::mir::order(m).unscheduled();
+    if unscheduled > 0 {
+        return Err(crate::status::internal_bug(format!(
+            "the scheduled order is incomplete: {unscheduled} op(s) are in a synchronization cycle (SKAM_ORDER prints them)"
+        )));
+    }
     let accesses = cb_accesses(m);
     for (cb, _) in m.cbs.iter() {
         let Some((push, wait, pop, reserve)) = cb_per_trip(&accesses, cb.0) else {
