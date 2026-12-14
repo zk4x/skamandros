@@ -11791,3 +11791,37 @@ Each is recorded here because a red suite must not be quiet:
   `every_wakeup_waits_for_the_unpacker_to_count_the_previous_trip` (`:1436`).
 - `deadlock::recorded_fixtures_pace` (`:1136`, fixture
   `programs/qwen_blocks_l2_norm.ir`).
+
+### reg_sync kept one target for two roles; alloc split a hoisted read
+
+The `coverage` unary loop read a `Dst` nobody had written, and the reason was two
+separate defects, both now fixed:
+
+1. `reg_sync` kept **one** `target` for the unpacker's `Setdst` and the packer's
+   `SetPackOffset`. `licm` hoists `SetPackOffset` ahead of the loop body, so the
+   packer's register overwrote the unpacker's and the `UNPACR` was recorded as
+   writing the packer's register: no unpacker->math semaphore was derived, the
+   math read `Dst` before the unpack wrote it, and the packer read the math's
+   result instead of an untouched register. Now `unpack_target` and
+   `pack_target` are separate.
+2. `alloc`'s linear liveness saw the hoisted read as a read of an unwritten
+   register and opened a segment for it; the loop's write then opened a second
+   (`Dst(1)` read by pack, `Dst(2)` written by math). A read that opens its own
+   segment is no longer marked read-since-write, so the producer's write
+   continues it.
+
+Tooling, so the next one is one run (`SKAM_DST_TRACE=1`): `reg_sync` prints
+every `Dst` section with its producer/consumer accesses and both targets
+(`reg_sync section 0 [Dst(0)]: Math[154]w Pack[171]r`);
+`alloc` names a read with no producer before it; `compile` prints each lane op's
+register at every pass boundary. A section read by one role and written by none
+is the seam at a glance.
+
+Datum: `every_unary_op_runs_in_a_loop` (3 pages x 1024, 11 ops) green; before,
+`neg: element 0: got 0, want -1.1875`.
+
+Open: `every_binary_op_runs_in_a_loop` still fails (`add: element 1024: got
+8.625, want 7.0625`, the second trip). The emitted math body has two
+`SemWaitFree { sem: 6 }` per trip against one `SemPost { sem: 6 }`, and `sem 6`
+is also `SEM_MATH_PACK` (the IR lock, whose `LOCK_SEMS` are extended after
+`reg_sync` runs).

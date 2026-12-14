@@ -1176,6 +1176,12 @@ fn dst_segments(
         );
         let mut at_refs = Vec::new();
         for (reg, write) in dst_touches(op) {
+            let had_segment = current.contains_key(&reg);
+            if !write && !had_segment && std::env::var_os("SKAM_DST_TRACE").is_some() {
+                eprintln!(
+                    "alloc: read of {reg:?} at {at} has no producer before it; the write that follows continues its segment (a configuration op hoisted out of its loop)"
+                );
+            }
             let segment = if !write {
                 match current.get(&reg).copied() {
                     Some(segment) => segment,
@@ -1192,7 +1198,12 @@ fn dst_segments(
             }
             if write {
                 read_since_write.remove(&reg);
-            } else {
+            } else if had_segment {
+                // A read that opened the segment has no producer before it:
+                // `licm` hoisted a configuration op (`SetPackOffset`) out of
+                // the loop that writes the value it names, so the loop's write
+                // must continue this segment, not open a second one (the packer
+                // then read a slot nobody wrote).
                 read_since_write.insert(reg);
             }
             at_refs.push((reg, segment));

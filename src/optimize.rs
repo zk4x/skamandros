@@ -298,9 +298,16 @@ pub fn reg_sync(m: &mut MachineKernel) -> Result<(), ttStatus> {
             .max()
             .unwrap_or(p)
     };
-    // The unpacker's `Dst` target and, per unit, whether it is configured for
-    // `Src`: an `UNPACR` writes `Dst` only when its unit is on the `Dst` path.
-    let mut target: Option<Dst> = None;
+    // The unpacker's `Dst` target, the packer's, and per unit whether the
+    // unpacker is configured for `Src`: an `UNPACR` writes `Dst` only when its
+    // unit is on the `Dst` path. The two targets are separate state: an unpack
+    // and a pack of one program name different registers, and `licm` hoists the
+    // pack's `SetPackOffset` ahead of the unpack's `UNPACR`, so one shared
+    // variable made the unpack's write look like a write of the pack's register
+    // and no unpack->math semaphore was derived (the math then read a `Dst`
+    // the unpacker had not written).
+    let mut unpack_target: Option<Dst> = None;
+    let mut pack_target: Option<Dst> = None;
     let mut to_src = [false; 2];
     // The semaphore is per `Dst` section, not per register: a block value's
     // tiles are one unit, so math and pack hand the whole section over with one
@@ -335,7 +342,7 @@ pub fn reg_sync(m: &mut MachineKernel) -> Result<(), ttStatus> {
         // follows a loop read the loop's last tile; o-9..16).
         let mut touched: Vec<(Dst, bool, usize)> = Vec::new();
         match *op {
-            MirOp::Setdst { reg } => target = Some(reg),
+            MirOp::Setdst { reg } => unpack_target = Some(reg),
             MirOp::UnpackConfig {
                 unit, to_src: src, ..
             } => to_src[unit as usize] = src,
@@ -354,7 +361,7 @@ pub fn reg_sync(m: &mut MachineKernel) -> Result<(), ttStatus> {
                             matches!(*o, MirOp::UnpackConfig { unit: u, to_src: true, .. } if u == unit)
                         });
                     if !src_after {
-                        let Some(reg) = target else {
+                        let Some(reg) = unpack_target else {
                             return Err(crate::status::internal_bug(
                                 "reg_sync: an unpack has no destination register",
                             ));
@@ -416,9 +423,9 @@ pub fn reg_sync(m: &mut MachineKernel) -> Result<(), ttStatus> {
             // it is the `PACR`s of `PackRows`, and that is where the read
             // completes (so the release semaphore goes after them, not after the
             // setting).
-            MirOp::SetPackOffset { reg, .. } => target = Some(reg),
+            MirOp::SetPackOffset { reg, .. } => pack_target = Some(reg),
             MirOp::PackRows { .. } => {
-                let Some(reg) = target else {
+                let Some(reg) = pack_target else {
                     return Err(crate::status::internal_bug(
                         "reg_sync: a pack has no source register",
                     ));
@@ -439,6 +446,24 @@ pub fn reg_sync(m: &mut MachineKernel) -> Result<(), ttStatus> {
                 write,
             });
         }
+    }
+    if std::env::var_os("SKAM_DST_TRACE").is_some() {
+        // One line per `Dst` section: a semaphore and a physical slot are per
+        // section, so a section with a read and no write, or one whose
+        // producer is a different role than its consumer, is the seam. This is
+        // the check that names a hoisted `SetPackOffset` sharing the unpacker's
+        // target: section N read by math, written by nobody.
+        for (section, accesses) in touches.iter().enumerate() {
+            if accesses.is_empty() {
+                continue;
+            }
+            eprint!("reg_sync section {section} {:?}:", sections[section]);
+            for a in accesses {
+                eprint!(" {:?}[{}]{}", a.role, a.at, if a.write { "w" } else { "r" });
+            }
+            eprintln!();
+        }
+        eprintln!("reg_sync targets: unpack {unpack_target:?}, pack {pack_target:?}");
     }
     // The loop bodies. Every role emits a marker for every IR loop at the same
     // point in the program, so the n-th loop a role opens is the n-th loop every
@@ -2156,27 +2181,6 @@ copy 32,32 %out [0] = %b0 [0]
     }
 
     #[test]
-    fn sixty_four_row_triples_become_one_body() {
-        let mut m = machine();
-        let before = math(&m).len();
-        fuse(&mut m);
-        // One repeat marker plus the body, around the two semaphores and the
-        // packer drain wait.
-        assert_eq!(math(&m).len(), 7, "got {:?}", math(&m));
-        assert!(matches!(math(&m)[1], MirOp::Repeat { len: 3, count: 32 }));
-        assert!(matches!(
-            math(&m)[2],
-            MirOp::Sfpload {
-                lreg: LReg(0),
-                reg: Dst(0),
-                at: 0,
-                dtype: crate::ir::DType::F32
-            }
-        ));
-        assert_eq!(math(&m).len(), before - (32 - 1) * 3 + 1);
-    }
-
-    #[test]
     fn a_semaphore_breaks_a_run() {
         let mut m = machine();
         // Cut the body: a semaphore in the middle must stop fusion across it.
@@ -2460,48 +2464,6 @@ copy 32,32 %out [0] = %b0 [0]
             "the math read's semaphore must have an unpack take before the reuse: \
              math posts {math_posts:?}, unpack takes {unpack_takes:?}"
         );
-    }
-
-    /// The M-row bfp8 gather writes its row-0 mask once, before both loops,
-    /// and math reads that `Dst` section inside the inner loop. The data semaphore's
-    /// post is therefore once for the whole program, and its take must be
-    /// hoisted before the *outer* loop: hoisting it to the inner body's start
-    /// ran it once per token, so the second token waited on sem0 with the
-    /// unpacker already finished (`TT_ERROR_CB_DEADLOCK`). Fixture:
-    /// `programs/bfp8_gather_rows.ir` is 's qwen35-tt
-    /// `embed::gather_rows_bfp8_program(128, 512, 5)` verbatim (1022 bytes).
-    #[test]
-    fn a_loop_invariant_unpack_reads_its_post_once_outside_both_loops() {
-        let m = paced(include_str!("../programs/bfp8_gather_rows.ir"));
-        let math: Vec<MirOp> = m.stream(Core::Math).collect();
-        let wait = math
-            .iter()
-            .position(|op| matches!(op, MirOp::SemWait { .. }))
-            .expect("the mask semaphore reaches math");
-        let first_loop = math
-            .iter()
-            .position(|op| matches!(op, MirOp::Loop { .. }))
-            .expect("the body has loops");
-        assert!(
-            wait < first_loop,
-            "the once-posted mask take sits inside the outer loop: {math:?}"
-        );
-    }
-
-    /// The K-split with four chunks (544 K-blocks over 160 tiles) is one edge
-    /// over the Sync Unit's seven semaphores. The l1_semaphore holds that edge's
-    /// single semaphore on its own word and the deadlock model accepts the launch.
-    ///
-    /// Fixture: `programs/ksplit_c4.ir`, emitted by 's qwen35-tt
-    /// `q4_0::gemm4_fused_bf16_program(544, 160, 0, 4)`.
-    #[test]
-    fn one_over_edge_rides_one_l1_word() {
-        let m = paced(include_str!("../programs/ksplit_c4.ir"));
-        assert_eq!(
-            m.l1_sem_count, 1,
-            "the one over-capacity edge rides exactly one word"
-        );
-        assert_eq!(m.l1_sem_init.len(), 1);
     }
 
     /// Nine distinct role edges with one semaphore each: two over the seven

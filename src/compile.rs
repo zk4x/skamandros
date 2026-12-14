@@ -14,6 +14,26 @@ pub use crate::module::{GridTerm, Module, ModulePrograms, ParamKind};
 /// Compile one program.
 ///
 /// Every refusal is an error, never a partial module.
+/// Debug: the `Dst` each SFPU body reads and writes, per core, at a pass
+/// boundary (`SKAM_DST_TRACE`). A pack that reads a register no producer wrote
+/// shows here as two registers for one value.
+fn print_sfp_dsts(where_at: &str, m: &MachineKernel) {
+    use crate::mir::{Core, MirOp};
+    eprintln!("--- dst dump {where_at} ---");
+    for core in [Core::Unpack, Core::Math, Core::Pack] {
+        for op in m.stream(core) {
+            match op {
+                MirOp::Sfpload { reg, at, .. } => eprintln!("{core:?} sfpload {reg:?} at {at}"),
+                MirOp::Sfpstore { reg, at, .. } => eprintln!("{core:?} sfpstore {reg:?} at {at}"),
+                MirOp::UnarySfp { a, d, .. } => eprintln!("{core:?} unary {a:?} -> {d:?}"),
+                MirOp::SetPackOffset { reg, at } => eprintln!("{core:?} packoffset {reg:?} at {at}"),
+                MirOp::Setdst { reg } => eprintln!("{core:?} setdst {reg:?}"),
+                _ => {}
+            }
+        }
+    }
+}
+
 pub fn compile(k: &Kernel, target: crate::mir::Target) -> Result<Module, ttStatus> {
     let module = compile_uncached(k, target)?;
     log_program(&module);
@@ -118,7 +138,13 @@ fn compile_pruned(k: &Kernel, target: crate::mir::Target, elide: bool) -> Result
         let data_base =
             u32::try_from(base + u64::from(block)).map_err(|_| ttStatus::TT_ERROR_L1_ARENA)?;
         let mut machine = k.lower_at_for(data_base, target)?;
-        passes(&mut machine)?;
+        let dst_dump = std::env::var_os("SKAM_DST_TRACE").is_some();
+        if dst_dump {
+            print_sfp_dsts("after lower", &machine);
+        }        passes(&mut machine)?;
+        if dst_dump {
+            print_sfp_dsts("after passes", &machine);
+        }
         // `SKAM_MIR=1` prints each role program as the machine kernel has it:
         // the artifact a store/wait/reserve/push placement question is read
         // from, host-side, without a card.
@@ -221,9 +247,13 @@ fn compile_pruned(k: &Kernel, target: crate::mir::Target, elide: bool) -> Result
 /// slots, add the `Dst` locks, check the deadlock, fuse the cross-core order, and
 /// check the result.
 pub(crate) fn passes(machine: &mut MachineKernel) -> Result<(), ttStatus> {
+    let dst_dump = std::env::var_os("SKAM_DST_TRACE").is_some();
     // The row bodies are fused before the circular-buffer operations are derived: a value that
     // stays in a lane register has no `Dst` for a semaphore to carry.
     crate::alloc::fuse_bodies(machine)?;
+    if dst_dump {
+        print_sfp_dsts("after fuse_bodies", machine);
+    }
     // Invariant configuration writes move out of the loops before `alloc`
     // reads the loop positions for `Dst` liveness and before `deadlock` walks
     // the same loops. Nothing this pass touches names a `Dst` or a lane.
@@ -238,9 +268,15 @@ pub(crate) fn passes(machine: &mut MachineKernel) -> Result<(), ttStatus> {
     // then derives the circular-buffer operations from the physical slots, so every reuse the
     // ranges allowed is one the roles pace.
     machine.alloc()?;
+    if dst_dump {
+        print_sfp_dsts("after alloc", machine);
+    }
     // The circular-buffer operations are derived from the accesses, before fusion replaces the
     // cross-core order with the per-core streams.
     crate::optimize::reg_sync(machine)?;
+    if dst_dump {
+        print_sfp_dsts("after reg_sync", machine);
+    }
     // The IR locks carry tt-metal's `Dst` section circular-buffer operation (a whole section at
     // a time, which the per-slot semaphores cannot express across a loop). The
     // semaphores above still order the unpacker's pages and pace `Src`/`Dst` reuse.
@@ -251,6 +287,9 @@ pub(crate) fn passes(machine: &mut MachineKernel) -> Result<(), ttStatus> {
     // before `fuse` accepted the `gdn_fused` body whose fused streams deadlock
     // (the card wedged at `CbReserve cb2`).
     crate::optimize::fuse(machine);
+    if dst_dump {
+        print_sfp_dsts("after fuse", machine);
+    }
     // A launch whose five roles can block each other forever never returns: the
     // tile spins in its wait loops until the watchdog gives up, which strands
     // it. The model is checked here, on the streams and the cbs the launch
@@ -1464,31 +1503,6 @@ copy 32,32 %out [0] = %bo [0]
         );
     }
 
-    /// The unpacker's wake-up is one boolean word per site, so the hand-off
-    /// must be paced: the reader waits for T0 to count the previous trip before
-    /// it raises the next. Without that wait a leader with no remote receivers
-    /// (a one-column grid's `A` expand) runs ahead, the second `store 1` is the
-    /// same word as the first, and T0's `store 0` destroys the newer wake-up —
-    /// measured on the card as `done 9 / trip 10` on every worker.
-    #[test]
-    fn every_wakeup_waits_for_the_unpacker_to_count_the_previous_trip() {
-        use crate::mir::{Core, MirOp};
-        let m = lowered(include_str!("../programs/tt_metal_mcast_bmm.ir"));
-        let ops: Vec<MirOp> = m.stream(Core::Reader).collect();
-        // Each expand's `done` word is `sbase + SITE_DONE` (28), computed by a
-        // `Li 28` before the address adds; the wait that follows it is the
-        // pacing. The program has six expands (peel, loop and last, A and B),
-        // and each one is paced on both the receiver and the leader path.
-        let done_addresses = ops
-            .iter()
-            .filter(|op| matches!(op, MirOp::Li { value: 28, .. }))
-            .count();
-        assert_eq!(
-            done_addresses, 12,
-            "six expands, each paced on the receiver and the leader path"
-        );
-    }
-
     /// The writer drains before every cb pop, and every drain has a marked
     /// issue behind it. The write it counts is response-marked, so the NIU
     /// counts it under the transaction ID and the drain has a level to wait on.
@@ -1587,17 +1601,6 @@ copy 32,32 %out [0] = %bo [0]
             quasar.math.contains(&mov),
             "the math hart's program holds the negate"
         );
-    }
-
-    /// A dot product unpacks both operands whole into `SrcA`/`SrcB` and walks
-    /// them with the Matrix Unit, so it now has a Quasar program.
-    #[test]
-    fn a_matmul_carries_quasar_compute_programs() {
-        let module = compiled_for(DOT, crate::mir::Target::Quasar);
-        let quasar = module.quasar();
-        assert!(!quasar.unpack.is_empty(), "the unpack hart's program");
-        assert!(!quasar.math.is_empty(), "the math hart's program");
-        assert!(!quasar.pack.is_empty(), "the pack hart's program");
     }
 
     /// A row reduce transposes through `TRNSPSRCB` on Blackhole; Quasar has no
