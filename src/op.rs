@@ -223,7 +223,7 @@ pub enum Op {
         /// adds per destination face.
         ch1_z_stride: u32,
     },
-    /// `UNPACR`: the page [`MirOp::QuasarUnpackBase`] names into `unit`'s
+    /// `UNPACR`: the page [`Op::QuasarUnpackBase`] names into `unit`'s
     /// configured destination.
     Unpacr {
         unit: u8,
@@ -264,7 +264,7 @@ pub enum Op {
     /// `SETADCX`: the element run the unpacker walks.
     Setadcx { unit: u8, first: u32, count: u32 },
     /// `SETADCXX`: the element run the unpacker walks, as the instruction
-    /// itself. [`MirOp::Setadcx`] only records the run for the next config
+    /// itself. [`Op::Setadcx`] only records the run for the next config
     /// write; this one is for a program that sets the counters once and then
     /// unpacks from a replay (`llk_unpack_AB_matmul_init_`'s
     /// `TT_SETADCXX`, `llk_unpack_AB_matmul.h:270-281`).
@@ -425,7 +425,7 @@ pub enum Op {
     /// RISC-V register (`ckernel_gpr_map.h`).
     RdCfg { gpr: u8, cfg: u16 },
     /// `ADDDMAREG`: `a + b -> d` over the unpacker's GPR file (measured,
-    /// `step38_gpr_add`). GPR indices, like [`MirOp::RdCfg`].
+    /// `step38_gpr_add`). GPR indices, like [`Op::RdCfg`].
     AddDmaReg { d: u8, a: u8, b: u8 },
     /// One whole `SETC16` `ThreadConfig` word (address and value).
     ThreadWord { addr: u16, value: u16 },
@@ -460,13 +460,13 @@ pub enum Op {
     /// address the allocator has to be able to rewrite, so the op names the
     /// `Dst` rather than carrying a number.
     SetDstTarget { reg: DstId },
-    /// The packer's L1 destination on Quasar: the page [`MirOp::CbReserve`]
+    /// The packer's L1 destination on Quasar: the page [`Op::CbReserve`]
     /// reserved, named as a buffer-descriptor tile index rather than the
     /// Blackhole `SETDMAREG`/`WRCFG` base-address sequence (`lower::push_pack_base`).
     QuasarPackBase {
         cb: CbId,
         /// The page's byte offset from the cb's write pointer, as on
-        /// [`MirOp::QuasarUnpackBase`].
+        /// [`Op::QuasarUnpackBase`].
         offset: u32,
         /// A run-time page index, already scaled to the interface's units.
         extra: Option<u8>,
@@ -484,7 +484,7 @@ pub enum Op {
     SetPackOffset { reg: DstId, at: u32 },
     /// `PACR` per four `Dst` rows.
     PackRows { rows: u32, last: bool },
-    /// The unpacker's L1 source: the page [`MirOp::CbWait`] waited for, at
+    /// The unpacker's L1 source: the page [`Op::CbWait`] waited for, at
     /// `offset` bytes past the cb's read pointer, plus `extra` 16-byte units
     /// the RISC-V program computed. The offset names which page of a block this
     /// unpack reads -- tt-metal's `get_tile_l1_byte_address`, `fifo_rd_ptr +
@@ -515,7 +515,7 @@ pub enum Op {
     #[allow(dead_code)] // Constructed by the matmul MOP lowering (next change).
     /// `MOP`: run the thread's MOP expander. `template` selects the expander
     /// form, `count` is one less than the iteration count, and `mask_lo` is the
-    /// low 16 bits of the mask; the high 16 come from [`MirOp::MopCfg`]. The
+    /// low 16 bits of the mask; the high 16 come from [`Op::MopCfg`]. The
     /// layout is `WormholeB0/TensixTile/TensixCoprocessor/MOP.md`, confirmed on
     /// Blackhole by `crates/tt-tests/tests/step36_mop.rs`.
     Mop {
@@ -545,11 +545,11 @@ pub enum Op {
     Nop,
     /// `cb_wait_front`: wait for `n` pages to be published on this cb.
     CbWait { cb: CbId, n: u32 },
-    /// `cb_pop_front`: release the `n` pages [`MirOp::CbWait`] waited for.
+    /// `cb_pop_front`: release the `n` pages [`Op::CbWait`] waited for.
     CbPop { cb: CbId, n: u32 },
     /// `cb_reserve_back`: wait for `n` free pages on this cb.
     CbReserve { cb: CbId, n: u32 },
-    /// `cb_push_back`: publish the `n` pages [`MirOp::CbReserve`] reserved.
+    /// `cb_push_back`: publish the `n` pages [`Op::CbReserve`] reserved.
     CbPush { cb: CbId, n: u32 },
     /// `SEMINIT`: the semaphore's initial `Value` and its `Max`.
     Semset { sem: u8, value: u8 },
@@ -559,7 +559,7 @@ pub enum Op {
     /// zero to the semaphore's `SemaphoreAccess` word, announcing that a config
     /// context has been handed to the unpacker, not that its work finished
     /// (`llk_unpack_AB_matmul.h:353`, `ckernel.h:268-277`). The matching
-    /// [`MirOp::SemGet`] is pushed after the `MOP`; the pair bounds the
+    /// [`Op::SemGet`] is pushed after the `MOP`; the pair bounds the
     /// contexts in flight.
     SemPostBare { sem: u8 },
     /// A RISC spin on a semaphore: `while semaphore_read(sem) >= bound`
@@ -595,7 +595,7 @@ pub enum Op {
     /// (`ckernel_template.h:393`; `ckernel.h:238-241`).
     MopSync,
     /// The producer's post on an L1-semaphore edge: store 1 to the word at
-    /// `at`. It follows a [`MirOp::TensixSync`], so the data it announces has
+    /// `at`. It follows a [`Op::TensixSync`], so the data it announces has
     /// finished in the engine.
     L1Post { at: u32 },
     /// The producer's back-pressure on an L1-semaphore edge: `fence`, `lw`, and
@@ -609,7 +609,7 @@ pub enum Op {
     L1Wait { at: u32 },
     /// The next `len` ops form one row body run `count` times.
     Repeat { len: u16, count: u16 },
-    /// Start of a loop: the ops up to the matching [`MirOp::EndLoop`] run
+    /// Start of a loop: the ops up to the matching [`Op::EndLoop`] run
     /// `count` times.
     Loop { count: u32 },
     /// Start of a loop whose trip count is already in `reg`.
@@ -628,7 +628,7 @@ pub enum Op {
     /// This is the hardware instruction, so a spin is written as the two
     /// instructions it is — a `Lw` and a `Bne` back to it — rather than as a
     /// macro op that fixes its own base register. A spin has no trip count, so
-    /// it is not a [`MirOp::Loop`].
+    /// it is not a [`Op::Loop`].
     Bne { a: u8, b: u8, imm: i32 },
     /// The mover's read barrier, tt-metal's `noc_async_read_barrier`
     /// (`ncrisc_noc_reads_flushed`): poll this NIU's read-response counter until
@@ -683,11 +683,11 @@ pub enum Op {
     /// an equality so the counter is never re-armed: credits accumulate, and a
     /// sender that has run ahead of them simply waits.
     L1PollBelow { base: u8, reg: u8, bound: u8 },
-    /// Run the ops up to the matching [`MirOp::EndIf`] when `cond` is non-zero.
-    /// A two-word long branch (`bne` over a `jal`, as [`MirOp::Loop`] opens):
+    /// Run the ops up to the matching [`Op::EndIf`] when `cond` is non-zero.
+    /// A two-word long branch (`bne` over a `jal`, as [`Op::Loop`] opens):
     /// a body may carry a whole multicast request.
     IfNonZero { cond: u8 },
-    /// The end of an [`MirOp::IfNonZero`] body.
+    /// The end of an [`Op::IfNonZero`] body.
     EndIf,
     /// `reg = core_info[axis]`: this core's logical grid coordinate.
     LoadCoord { reg: u8, axis: u8 },
@@ -698,7 +698,7 @@ pub enum Op {
     /// `bne cond, zero, +12; addi d, b, 0; jal zero, +8; addi d, a, 0` — four
     /// words, which also keeps working when `d` aliases `a` or `b`.
     Cmov { cond: u8, a: u8, b: u8, d: u8 },
-    /// The branch back to the matching [`MirOp::Loop`] or [`MirOp::LoopReg`].
+    /// The branch back to the matching [`Op::Loop`] or [`Op::LoopReg`].
     EndLoop,
 
     // ---- virtual half: the text program's, removed by the lowering ----
@@ -743,10 +743,18 @@ pub enum Op {
     Acc { dtype: DType, shape: [Dim; 2] },
     /// The launch grid, as two terms: Tensix cores are a 2-D grid.
     Grid { x: OpId, y: OpId },
-    /// The text program's `loop` and `endloop`, wrapped in `Virtual`:
-    /// the machine half's `Loop` and `EndLoop` hold those names.
-    /// [`VirtualOp`] carries both verbatim.
-    Virtual(VirtualOp),
+    /// `%i = loop %bound`: the text program's loop, before the lowering gives
+    /// it a trip count.
+    VirtLoop {
+        bound: OpId,
+        /// `loop ... unroll`: the body is written out at compile time, once per
+        /// trip, with the induction variable folded to a constant. A program
+        /// says the shape; the walks with constant page indices are the
+        /// compiler's to spell.
+        unroll: bool,
+    },
+    /// `endloop`: closes the innermost open [`Op::VirtLoop`].
+    VirtEndLoop,
     /// The end of the reader's segment: the ops before it run on the inbound
     /// mover, and those after the last marker on the writer.
     EndReader,
@@ -988,22 +996,4 @@ pub enum Op {
     PackLock,
     /// The packer hands `Dst` back to the math thread.
     PackUnlock,
-}
-
-/// The two virtual variants [`Op::Virtual`] wraps: the machine half's
-/// `Loop` and `EndLoop` hold those names, so the text program's two
-/// live under one wrapper instead, verbatim and in program order.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum VirtualOp {
-    /// `%i = loop %bound`.
-    Loop {
-        bound: OpId,
-        /// `loop ... unroll`: the body is written out at compile time, once per
-        /// trip, with the induction variable folded to a constant. A program
-        /// says the shape; the walks with constant page indices are the
-        /// compiler's to spell.
-        unroll: bool,
-    },
-    /// `endloop`.
-    EndLoop,
 }
