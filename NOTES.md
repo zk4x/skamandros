@@ -12067,3 +12067,36 @@ Two of the 83 are rewrites of the whole vector (`licm.rs:440`, `optimize.rs:1609
 `alloc.rs:116`): the pass builds `out` and replaces the vector. In the new
 representation those must splice into the list instead, and the fused-body
 ranges must be `OpId` ranges (contract 3).
+
+### A hung launch is named by one run: TTSIM_STALL + pc_op.sh
+
+A launch that never completes never reaches the per-launch trace summary, so the
+spin table ttsim keeps was lost exactly when needed. `TTSIM_STALL=1` now records
+the per-hart pc histogram and prints it from an `atexit` hook:
+
+```
+# ttsim stall report (TTSIM_STALL)
+#   trisc0: 400384 stalled ticks, pc moved on 395631, 460 distinct pcs
+#       pc 0x0004ec80 0xfe737ee3 branch 197587
+#       pc 0x0004ec7c 0x0002a303 lw     197587
+```
+
+`scripts/pc_op.sh <run-output-with-SKAM_IR> <pc>...` resolves each pc through
+the placed-program table and the encoded listing:
+
+```
+pc 0x4ec80 = unpack word 868 of 1398
+  0xfe737ee3 bgeu t1, t2, 867  ; #238 SemPollBelow { sem: 5, bound: 2 }
+```
+
+So "tile (1,2) did not acknowledge generation 1" became "trisc0 spins in the
+unpacker's `wait_for_next_context(2)` poll" in one run, no trace diff, no
+re-run-and-compare.
+
+First seam it found: the matmul K loop emitted `SemGet UNPACK_SYNC` after the
+MOP but never the `semaphore_post` tt-metal has at
+`llk_unpack_AB_matmul.h:367`; SKAM_SEM said "post 0 against take 8, MISMATCH".
+With the post added, SKAM_SEM shows 8 posts / 8 gets and no MISMATCH, but the
+same poll still blocks from the loop's second trip. Open: what ttsim's `SEMGET`
+does with an in-flight `UNPACR` (blocking get vs immediate decrement) and
+whether `SemPollBelow`'s bound counts the same tokens the hardware counts.
