@@ -322,13 +322,6 @@ pub(crate) const BARRIER_RESET: u32 = 0xBB;
 /// answer. A flush is one or two round trips.
 pub(crate) const BARRIER_POLLS: u32 = 1000;
 
-/// Pages of a `pages`-page striped tensor that land on the channel at
-/// `position` of `count` channels: every channel takes `pages / count`, and
-/// the first `pages % count` take one more. [`Device::alloc_interleaved`]
-/// books the same share on every channel, and `dram_write_interleaved`'s
-/// `base[bank] + (index / channels) * page` addressing lands exactly these
-/// pages there, so the booking and the bytes agree page for page.
-
 /// First DRAM byte this driver hands out.
 /// tt-metal reserves the bottom of every channel for the DRAM barrier (one
 /// alignment word at offset 0), the profiler block (empty in a build without
@@ -1203,6 +1196,16 @@ const SLOT_IMAGES_MAX: usize = 256;
 /// [`Link::Driver`] is `/dev/tenstorrent/N`. The architecture is another
 /// (`arch`), chosen at open from the identity the target reports; everything
 /// else here is device state, discovered through the same window.
+/// One cached composed launch record: the module, its parameters, the grid, the
+/// dispatcher's tile coordinate, and the exact window-write bytes.
+struct SlotImage {
+    module: u64,
+    params: Vec<u64>,
+    grid: [u32; 2],
+    tile: (u8, u8),
+    bytes: Vec<u8>,
+}
+
 pub struct Device {
     link: Link,
     /// Which chip this is. Chosen by [`Device::open`] from the identity the
@@ -1306,7 +1309,7 @@ pub struct Device {
     /// generation are written beside the arrays -- so only the first launch of
     /// a tuple composes it. A model alternates kernels, so one entry would
     /// miss every launch; the cache holds every kernel's steady-state image.
-    slot_images: Vec<(u64, Vec<u64>, [u32; 2], (u8, u8), Vec<u8>)>,
+    slot_images: Vec<SlotImage>,
     /// Has the host written DRAM since the last barrier? A launch only needs
     /// the DRAM barrier if it has: the barrier exists to make posted host
     /// writes visible to the device, and a launch after no host write has
@@ -1507,7 +1510,7 @@ impl Device {
     fn bring_up_blackhole(mut self) -> Result<Device, ttStatus> {
         self.tile = tt_isa::arch::blackhole::arc::arc_tile();
         self.dram = Some(DramModel::Blackhole(BlackholeDram::FULL));
-        self.reset_dram(usize::from(BlackholeDram::FULL.channels().count()));
+        self.reset_dram(BlackholeDram::FULL.channels().count());
 
         // Before any tile is named: with translation off, a logical column number
         // is a physical one, and the first n of them are the wrong set.
@@ -1550,7 +1553,7 @@ impl Device {
         self.tiles = tiles;
         self.columns = columns;
         self.dram = Some(DramModel::Quasar(QuasarDram::FULL));
-        self.reset_dram(usize::from(QuasarDram::FULL.channels().count()));
+        self.reset_dram(QuasarDram::FULL.channels().count());
         self.tile = *self.tiles.first().ok_or_else(|| {
             failv!(
                 ttStatus::TT_ERROR_NO_TENSIX_TILE,
@@ -1605,7 +1608,7 @@ impl Device {
         // Blackhole's by construction.
         let mut device = Device::new(Link::Driver(kmd), Architecture::Blackhole, claim);
         device.dram = Some(DramModel::Blackhole(BlackholeDram::FULL));
-        device.reset_dram(usize::from(BlackholeDram::FULL.channels().count()));
+        device.reset_dram(BlackholeDram::FULL.channels().count());
         device.tile = tt_isa::arch::blackhole::arc::arc_tile();
 
         // The ARC publishes every address the rest of this reads, so it is
@@ -1630,7 +1633,7 @@ impl Device {
         })?;
         let dram = device.probe_dram()?;
         device.dram = Some(DramModel::Blackhole(dram));
-        device.reset_dram(usize::from(dram.channels().count()));
+        device.reset_dram(dram.channels().count());
 
         // Firmware trains each GDDR channel after power-up, and tt-metal waits
         // for every enabled channel before it touches DRAM (`LocalChip`'s
@@ -2884,8 +2887,10 @@ impl Device {
     pub(crate) fn cached_slot_image(&self, module: u64, params: &[u64], grid: [u32; 2], tile: NocCoord) -> Option<Vec<u8>> {
         self.slot_images
             .iter()
-            .find(|(m, p, g, t, _)| *m == module && p.as_slice() == params && *g == grid && *t == (tile.x(), tile.y()))
-            .map(|(_, _, _, _, bytes)| bytes.clone())
+            .find(|img| {
+                img.module == module && img.params.as_slice() == params && img.grid == grid && img.tile == (tile.x(), tile.y())
+            })
+            .map(|img| img.bytes.clone())
     }
 
     /// Remember a composed launch record, as the exact bytes of the window
@@ -2893,16 +2898,18 @@ impl Device {
     /// when the cache is full; a dropped image is recomposed, never wrong.
     pub(crate) fn note_slot_image(&mut self, module: u64, params: &[u64], grid: [u32; 2], tile: NocCoord, bytes: Vec<u8>) {
         let key = (tile.x(), tile.y());
-        if let Some((_, _, _, _, image)) =
-            self.slot_images.iter_mut().find(|(m, p, g, t, _)| *m == module && p.as_slice() == params && *g == grid && *t == key)
+        if let Some(image) = self
+            .slot_images
+            .iter_mut()
+            .find(|img| img.module == module && img.params.as_slice() == params && img.grid == grid && img.tile == key)
         {
-            *image = bytes;
+            image.bytes = bytes;
             return;
         }
         if self.slot_images.len() == SLOT_IMAGES_MAX {
             self.slot_images.remove(0);
         }
-        self.slot_images.push((module, params.to_vec(), grid, key, bytes));
+        self.slot_images.push(SlotImage { module, params: params.to_vec(), grid, tile: key, bytes });
     }
 
     /// The descriptors are no longer known to be the grid-independent form:
@@ -3367,8 +3374,7 @@ impl Device {
             // itself? Then its images are already in L1 (or about to be, and
             // this tile's cores are still held), and only the per-core reset
             // state is the host's to write.
-            let replicated =
-                self.images.as_ref().is_some_and(|copy| copy.source != Some(tile) && copy.workers.iter().any(|w| *w == tile));
+            let replicated = self.images.as_ref().is_some_and(|copy| copy.source != Some(tile) && copy.workers.contains(&tile));
             let source = self.images.as_ref().is_some_and(|copy| copy.source == Some(tile));
             // NC cannot take a reset-PC override (ttsim refuses it), so its image
             // starts through a two-word jump at its reset PC, as every NC image
@@ -3398,7 +3404,7 @@ impl Device {
             } else {
                 // A worker's dump block is not cleared by a boot; a plan word a
                 // previous process left there must not make it copy anything.
-                self.write32(u64::from(image_plan_at(0)), 0)?;
+                self.write32(image_plan_at(0), 0)?;
             }
             lap!("exec image plan");
             if replicated {
@@ -3509,8 +3515,8 @@ impl Device {
         }
         // The plan and the cleared ready word are the host's last writes before
         // B is released; the barrier makes them the words B reads.
-        self.write32(u64::from(image_ready_at()), 0)?;
-        self.stage_words(u64::from(image_plan_at(0)), &words)?;
+        self.write32(image_ready_at(), 0)?;
+        self.stage_words(image_plan_at(0), &words)?;
         self.l1_barrier()?;
         Ok(())
     }
@@ -3523,7 +3529,7 @@ impl Device {
     #[cfg(feature = "firmware")]
     fn await_images(&mut self) -> Result<(), ttStatus> {
         let mb = mailbox::launch::Mailbox::b();
-        let ready = u64::from(image_ready_at());
+        let ready = image_ready_at();
         let mut waited = 0u64;
         let started = std::time::Instant::now();
         let limit = std::time::Duration::from_nanos(budget()).max(SILICON_MIN_WAIT);
@@ -3560,8 +3566,8 @@ impl Device {
     #[cfg(feature = "firmware")]
     fn clear_image_plan(&mut self) -> Result<(), ttStatus> {
         let rects = self.images.as_ref().map_or(0, |copy| worker_rectangles(&copy.workers).len());
-        self.write32(u64::from(image_plan_at(0)), 0)?;
-        self.forget_staged(u64::from(image_plan_at(0)), 4 * (3 + 10 + rects as u64));
+        self.write32(image_plan_at(0), 0)?;
+        self.forget_staged(image_plan_at(0), 4 * (3 + 10 + rects as u64));
         Ok(())
     }
 
@@ -4633,4 +4639,3 @@ pub fn program_block_bytes(sizes: &[usize], args_words: u32) -> Result<u32, ttSt
         )
     })
 }
-

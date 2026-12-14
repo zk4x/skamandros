@@ -61,11 +61,6 @@ pub const ARG_GRID_Y: i32 = 16 * 4;
 /// The launch head's channel count, one word after the eight grid/interface
 /// words.
 pub const ARG_BANKS: i32 = 8 * 4;
-/// The launch head's channel endpoint table: one word per channel, so a
-/// tensor's bank needs only its endpoint looked up, not carried. It is the
-/// head's first word, so the mover's table pointer is `A0 + 4 * bank`, the
-/// same three instructions the old per-tensor pair table took.
-
 /// Words an interleaved parameter's block occupies: its 32-bit base and its
 /// page size. The base is the same in every channel, so the channel table the
 /// block used to carry is now one table in the head ([`ARG_BANK_HI`]) and the

@@ -1795,8 +1795,6 @@ pub(crate) fn setrwc_word(src_a: u32, src_b: u32, dst: u32, flip_src_a: bool, fl
         .map(|i| i.word())
 }
 
-/// `MOP`'s word, for a template that runs the replay buffer (`tt-metal`'s
-
 /// The nine words `ckernel_template::program` stores at `TENSIX_MOP_CFG_BASE`
 /// (`ckernel_template.h:352-364`): outer loop, inner loop, start op, the two
 /// end ops, the two loop ops, and the two last-inner/last-outer ops. The
@@ -3084,7 +3082,7 @@ fn src_register_format(dtype: DType) -> Result<u32, ttStatus> {
             let _ = dtype;
             let status = ttStatus::TT_ERROR_DATAPATH_DTYPE;
             eprintln!("libskamandros: {status}: a Src unpack of dtype {dtype:?}, which has no register format");
-            return Err(status);
+            Err(status)
         }
     }
 }

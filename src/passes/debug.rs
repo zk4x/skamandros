@@ -564,7 +564,7 @@ pub fn riscv(word: u32, at: usize) -> String {
         (((word >> 31) & 1) << 20) | (((word >> 12) & 0xff) << 12) | (((word >> 20) & 1) << 11) | (((word >> 21) & 0x3ff) << 1),
         21,
     );
-    let target = |bytes: i32| (at as i64 + i64::from(bytes) / 4) as i64;
+    let target = |bytes: i32| at as i64 + i64::from(bytes) / 4;
     match opcode {
         0x37 => format!("lui    {}, {:#x}", reg(rd), word & 0xffff_f000),
         0x17 => format!("auipc  {}, {:#x}", reg(rd), word >> 12),

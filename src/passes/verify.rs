@@ -169,8 +169,8 @@ impl Kernel {
                 // negative bound above. A divisor that folds to a non-zero
                 // constant is fine, and one that does not fold is the launch's
                 // own value: leave it alone.
-                Op::Binary { op: op @ (BOp::Div | BOp::Mod), b, .. } => {
-                    if self.const_i32(b) == Some(0) {
+                Op::Binary { op: op @ (BOp::Div | BOp::Mod), b, .. }
+                    if self.const_i32(b) == Some(0) => {
                         let name = match op {
                             BOp::Div => "div",
                             BOp::Mod => "mod",
@@ -178,7 +178,6 @@ impl Kernel {
                         };
                         return Err(format!("{name} at op {id} has a divisor that folds to zero"));
                     }
-                }
                 _ => {}
             }
         }
@@ -410,8 +409,8 @@ fn walk(k: &Kernel, ids: &[OpId], from: usize, to: usize, ends: &[usize], state:
                     // walk, where the pages it waits for were credited by the
                     // parent's seed: seeding it again overshoots the ring.
                     let mut carried: BTreeMap<OpId, i64> = BTreeMap::new();
-                    for j in if branch { body_end } else { i + 1 }..body_end {
-                        match *k.at(ids[j]) {
+                    for &id in &ids[if branch { body_end } else { i + 1 }..body_end] {
+                        match *k.at(id) {
                             Op::Wait { cb, n } => {
                                 let e = carried.entry(cb).or_insert(0);
                                 *e = (*e).max(i64::from(n));

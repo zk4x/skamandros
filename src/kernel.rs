@@ -732,10 +732,36 @@ impl Kernel {
         (core, op)
     }
 
-    /// Cut the op `id` out of the list, keeping its slab entry. A pass that
-    /// rebuilds a projection of the list uses this; ids stay names.
-    pub(crate) fn unlink_op(&mut self, id: OpId) {
-        self.unlink(id);
+    /// Split a mixed program into its machine blocks, attaching each block to
+    /// the virtual marker it followed. Fusion leaves a fused body after the
+    /// markers of its region, so the last marker of that region owns it.
+    pub(crate) fn mixed_segments(&self) -> MixedSegments {
+        let mut prefix = Vec::new();
+        let mut segments: std::collections::BTreeMap<OpId, Vec<(OpKind, Op)>> = std::collections::BTreeMap::new();
+        let mut pending = Vec::new();
+        let mut last = OpId::NULL;
+        for (id, kind, op) in self.ops_with_kind() {
+            if kind.is_machine() {
+                pending.push((kind, op.clone()));
+            } else {
+                if !pending.is_empty() {
+                    if last.is_null() {
+                        prefix.append(&mut pending);
+                    } else {
+                        segments.entry(last).or_default().append(&mut pending);
+                    }
+                }
+                last = id;
+            }
+        }
+        if !pending.is_empty() {
+            if last.is_null() {
+                prefix.append(&mut pending);
+            } else {
+                segments.entry(last).or_default().append(&mut pending);
+            }
+        }
+        MixedSegments { prefix, segments }
     }
 
     /// The virtual program carried in a mixed program: the same slab entries
@@ -750,8 +776,8 @@ impl Kernel {
         out
     }
 
-    /// Cut the op `id` out of the list.
-    fn unlink(&mut self, id: OpId) {
+    /// Cut the op `id` out of the list, keeping its slab entry: ids stay names.
+    pub(crate) fn unlink(&mut self, id: OpId) {
         let (prev, next) = (self.ops[id].prev, self.ops[id].next);
         if prev.is_null() {
             self.head = next;
@@ -763,6 +789,29 @@ impl Kernel {
         } else {
             self.ops[next].prev = prev;
         }
+    }
+
+    /// Attach the existing slab entry `id` to the tail of the order, keeping its
+    /// id: the early passes keep the original op ids so the virtual markers they
+    /// leave behind still name their operands.
+    pub(crate) fn append_existing(&mut self, id: OpId) {
+        let prev = self.tail;
+        if let Some(linked) = self.ops.get_mut(id) {
+            linked.prev = prev;
+            linked.next = OpId::NULL;
+        }
+        if prev.is_null() {
+            self.head = id;
+        } else {
+            self.ops[prev].next = id;
+        }
+        self.tail = id;
+    }
+
+    /// Empty the order, keeping the slab entries: head and tail are NULL.
+    pub(crate) fn reset_list(&mut self) {
+        self.head = OpId::NULL;
+        self.tail = OpId::NULL;
     }
 
     /// Every op from program position `i` on, removed, in order.
@@ -839,12 +888,6 @@ const _: () = assert!(CORE_INFO as u64 >= tt_isa::arch::blackhole::mailbox::BARR
 /// the cbs and the ready flag (`runtime::QUASAR_CORE_INFO`).
 pub const QUASAR_CORE_INFO: u32 = 0x10_0010;
 
-/// What a `DstId` register holds, and how big it is. The rows a value occupies
-/// are on the op ([`crate::op::Op::Sfpload`]'s `at` and so on); this is the
-/// register's own element and shape.
-
-/// Everything the machine side knows about one circular buffer.
-
 /// The four words one multicast copy owns in every tile's L1.
 ///
 /// A multicast write reads its data from the sender's L1 and writes it into
@@ -909,9 +952,6 @@ impl Cb {
         Self { dtype, page, len, base: 0, page_bytes: crate::dtype::page_bytes(dtype, page), iface_entry: 0 }
     }
 }
-
-/// The machine op set, and the text op set it also carries; the enum lives in
-/// [`crate::op`].
 
 /// How an op uses one lane register. A single instruction reads its operands
 /// before it writes its destination, so a destination may share a register with
@@ -1019,13 +1059,19 @@ impl Op {
     }
 }
 
+/// The machine blocks of a mixed program: what precedes the first virtual
+/// marker, and the blocks that follow each virtual marker.
+pub(crate) struct MixedSegments {
+    pub prefix: Vec<(OpKind, Op)>,
+    pub segments: std::collections::BTreeMap<OpId, Vec<(OpKind, Op)>>,
+}
+
 /// One kernel's machine program: the ops, in one total order, and what they
 /// name.
 ///
 /// The slabs are created by `lower` without any hardware constraint — one `DstId`
 /// per value, one lane register per temporary, one cb per buffer — and
 /// [`Kernel::alloc`] is what brings them inside the hardware's limits.
-
 impl Kernel {
     /// The `DstId` registers the hardware has: eight in 32-bit mode, sixteen in
     /// 16-bit mode (a 16-bit register is half a 32-bit one).
@@ -1786,9 +1832,7 @@ impl Kernel {
                     let _ = op;
                     let sa = self.shape_of(a, memo);
                     let sb = self.shape_of(b, memo);
-                    break if sa == sb {
-                        sa
-                    } else if sb == RegShape::Scalar {
+                    break if sa == sb || sb == RegShape::Scalar {
                         sa
                     } else if sa == RegShape::Scalar {
                         sb
@@ -2446,11 +2490,9 @@ impl Kernel {
                     // form at all.
                     let as_binary = Op::Binary { op, a, b };
                     let broadcast = broadcast_pair(self, &as_binary).is_some();
-                    if broadcast {
-                        if !matches!(self.dtype(a), DType::Tf32 | DType::Bf16) || self.dtype(a) != self.dtype(b) {
-                            eprintln!("libskamandros: broadcast dtypes {:?}/{:?}", self.dtype(a), self.dtype(b));
-                            return Err(ttStatus::TT_ERROR_DATAPATH_DTYPE);
-                        }
+                    if broadcast && (!matches!(self.dtype(a), DType::Tf32 | DType::Bf16) || self.dtype(a) != self.dtype(b)) {
+                        eprintln!("libskamandros: broadcast dtypes {:?}/{:?}", self.dtype(a), self.dtype(b));
+                        return Err(ttStatus::TT_ERROR_DATAPATH_DTYPE);
                     }
                     if self.dtype(a) != self.dtype(b) {
                         eprintln!("libskamandros: binary {op:?} dtypes {:?}/{:?}", self.dtype(a), self.dtype(b));
@@ -2538,8 +2580,7 @@ impl Kernel {
                     self.expect_reduce(acc, x, at)?;
                     let _ = s;
                 }
-                Op::Expand { src, offset, pages, span, from }
-                | Op::ExpandPull { src, offset, pages, span, from } => {
+                Op::Expand { src, offset, pages, span, from } | Op::ExpandPull { src, offset, pages, span, from } => {
                     // The index and the count are plain scalars, like a
                     // `copy`'s cb side: pages of the buffer, not buffers.
                     let _ = (offset, pages);
@@ -2601,8 +2642,8 @@ impl Kernel {
 
                 _ => unreachable!("check runs on the text program"),
             }
-            if at < slots {
-                if !matches!(
+            if at < slots
+                && !matches!(
                     *op,
                     Op::Copy { .. }
                         | Op::Expand { .. }
@@ -2625,11 +2666,11 @@ impl Kernel {
                         | Op::Reserve { .. }
                         | Op::Push { .. }
                         | Op::Pop { .. }
-                ) {
-                    defined[at] = true;
-                    visible[at] = true;
-                    depth[at] = u8::try_from(loops.len()).unwrap_or(u8::MAX);
-                }
+                )
+            {
+                defined[at] = true;
+                visible[at] = true;
+                depth[at] = u8::try_from(loops.len()).unwrap_or(u8::MAX);
             }
         }
 

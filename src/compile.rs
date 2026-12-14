@@ -71,7 +71,6 @@ pub fn compile_uncached(k: &Kernel, target: crate::kernel::Target) -> Result<Mod
 }
 
 /// [`compile_uncached`] with the round-trip elision on or off.
-
 fn compile_pruned(k: &Kernel, target: crate::kernel::Target, elide: bool) -> Result<Module, ttStatus> {
     // One value, edited in place by one pass after another. The order is the
     // one that is correct: the text program is pruned, written out, unfolded,
@@ -226,10 +225,7 @@ fn compile_pruned(k: &Kernel, target: crate::kernel::Target, elide: bool) -> Res
     Err(status)
 }
 
-/// The machine passes, in the one order that is correct: fuse the row bodies,
-/// allocate on the lowering's order, derive the circular-buffer operations from the physical
-/// slots, add the `DstId` locks, check the deadlock, fuse the cross-core order, and
-/// check the result.
+/// The machine passes after lowering and synchronization.
 impl Kernel {
     /// Everything after the final lowering and the synchronization placement:
     /// hoist and allocate, derive the `DstId` semaphores, fuse the role
@@ -1145,4 +1141,3 @@ fn term(k: &Kernel, value: crate::kernel::OpId) -> Result<GridTerm, ttStatus> {
     eprintln!("libskamandros: grid term {value} is neither a constant nor a variable");
     Err(ttStatus::TT_ERROR_GRID)
 }
-

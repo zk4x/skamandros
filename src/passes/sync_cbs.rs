@@ -89,6 +89,65 @@ struct RingSlot {
     lanes: Vec<OpId>,
 }
 
+/// One wait/pop group of a cb: the earliest wait and the latest pop of the
+/// group and the pages it moves.
+#[derive(Clone, Copy)]
+struct Span {
+    /// Position of the group's first wait.
+    wait_at: usize,
+    /// The op the group's wait is anchored at.
+    wait_anchor: OpId,
+    /// Position of the group's last pop.
+    pop_at: usize,
+    /// The op the group's pop is anchored at.
+    pop_anchor: OpId,
+    /// Pages the group moves.
+    pages: u32,
+}
+
+/// Key of a per-loop-body group: the cb and the body's loop.
+type LoopKey = (OpId, OpId);
+
+/// Key of a per-region group: the cb and its straight-line region.
+type RegionKey = (OpId, u32);
+
+/// One write to a cb: the cb it writes, the loop stack it sits in, and the
+/// page it names when that is a constant.
+struct WriteInfo {
+    cb: OpId,
+    stack: Vec<OpId>,
+    page: Option<u32>,
+}
+
+/// One write's cb, body scope, named page and position for hazard checks.
+struct WriteAt {
+    at: OpId,
+    pos: usize,
+    stack: Vec<OpId>,
+    page: Option<u32>,
+}
+
+/// The state `build_runs` reads and writes, bundled into one
+/// argument: the scan's placement maps it consumes and the run maps it fills.
+struct RunCtx<'p> {
+    /// Every read of a cb page.
+    consumers: &'p [Consumer],
+    /// The scope of every write, per cb.
+    producer_paths: &'p BTreeMap<OpId, Vec<Vec<Option<i32>>>>,
+    /// Every write to a cb.
+    write_info: &'p BTreeMap<OpId, WriteInfo>,
+    /// The end of each loop, by its opening op.
+    end_of: &'p BTreeMap<OpId, OpId>,
+    /// Every op's position in program order.
+    position: &'p BTreeMap<OpId, usize>,
+    /// The cb's stated block, extended by the fills resolved here.
+    block: &'p mut BTreeMap<OpId, u32>,
+    /// The producing run per block-fill, filled here.
+    runs: &'p mut BTreeMap<OpId, Vec<Run>>,
+    /// The scope that publishes each run, filled here.
+    publish_paths: &'p mut BTreeMap<OpId, Vec<Vec<Option<i32>>>>,
+}
+
 /// The whole state of one `sync_cbs` run. Each phase below fills its own
 /// fields and reads the earlier phases'; the driver only orders the phases
 /// and applies the edits. Splitting the pass this way keeps every rule
@@ -106,10 +165,9 @@ struct Placement {
     producer_depths: BTreeMap<OpId, BTreeSet<usize>>,
     /// How many writes each cb has.
     writes: BTreeMap<OpId, usize>,
-    /// Every write to a cb: its cb, the loop stack it sits in, the page it
-    /// names when that is a constant, and whether it is a `copy` into the cb
-    /// (the mover's NoC read) rather than a `store` (the packer's L1 write).
-    write_info: BTreeMap<OpId, (OpId, Vec<OpId>, Option<u32>, bool)>,
+    /// Every write to a cb: its cb, the loop stack it sits in, and the page
+    /// it names when that is a constant.
+    write_info: BTreeMap<OpId, WriteInfo>,
     /// The last `Src` reader of each load: the load's page is released after it.
     last_src: BTreeMap<OpId, (OpId, Vec<OpId>)>,
     /// Every op's position in program order.
@@ -133,17 +191,17 @@ struct Placement {
     /// The producer scopes the consumers take their pages from, per cb.
     consumed: BTreeMap<OpId, BTreeSet<Vec<Option<i32>>>>,
     /// One wait/pop per (cb, loop body).
-    block_loop_bodies: BTreeMap<(OpId, OpId), (usize, OpId, usize, OpId, u32)>,
+    block_loop_bodies: BTreeMap<LoopKey, Span>,
     /// One wait/pop per (cb, straight-line region).
-    block_regions: BTreeMap<(OpId, u32), (usize, OpId, usize, OpId, u32)>,
+    block_regions: BTreeMap<RegionKey, Span>,
     /// Partial reads pending a body's span check, per (cb, body loop).
-    pending_loops: BTreeMap<(OpId, OpId), Vec<(usize, OpId, usize, OpId, u32)>>,
+    pending_loops: BTreeMap<LoopKey, Vec<Span>>,
     /// Partial reads pending a body's span check, per (cb, region).
-    pending_regions: BTreeMap<(OpId, u32), Vec<(usize, OpId, usize, OpId, u32)>>,
+    pending_regions: BTreeMap<RegionKey, Vec<Span>>,
     /// Pending reads merged into a whole-block group's span, per (cb, body).
-    merged_loops: BTreeMap<(OpId, OpId), Vec<(usize, OpId, usize, OpId, u32)>>,
+    merged_loops: BTreeMap<LoopKey, Vec<Span>>,
     /// Pending reads merged into a whole-block group's span, per (cb, region).
-    merged_regions: BTreeMap<(OpId, u32), Vec<(usize, OpId, usize, OpId, u32)>>,
+    merged_regions: BTreeMap<RegionKey, Vec<Span>>,
     /// A page produced outside the reading loops, shared by the whole loop.
     hoisted: BTreeMap<(OpId, OpId), u32>,
     /// Every `+=` store into a cb: the store, its cb, and the loops it sits in.
@@ -153,38 +211,6 @@ struct Placement {
     taken_over: BTreeMap<OpId, (usize, Vec<OpId>)>,
     /// The circular-buffer operation insertions, applied after the scan so the ids stay valid.
     edits: Vec<(OpId, Op, bool)>,
-}
-
-/// Split a mixed program into its machine blocks, attaching each block to the
-/// virtual marker it followed. Fusion leaves a body after the markers of its
-/// region, so the last marker of that region owns it.
-fn mixed_segments(walk: &Kernel) -> (Vec<(OpKind, Op)>, BTreeMap<OpId, Vec<(OpKind, Op)>>) {
-    let mut prefix = Vec::new();
-    let mut segments: BTreeMap<OpId, Vec<(OpKind, Op)>> = BTreeMap::new();
-    let mut pending = Vec::new();
-    let mut last = OpId::NULL;
-    for (id, kind, op) in walk.ops_with_kind() {
-        if kind.is_machine() {
-            pending.push((kind, op.clone()));
-        } else {
-            if !pending.is_empty() {
-                if last.is_null() {
-                    prefix.append(&mut pending);
-                } else {
-                    segments.entry(last).or_default().append(&mut pending);
-                }
-            }
-            last = id;
-        }
-    }
-    if !pending.is_empty() {
-        if last.is_null() {
-            prefix.append(&mut pending);
-        } else {
-            segments.entry(last).or_default().append(&mut pending);
-        }
-    }
-    (prefix, segments)
 }
 
 impl Kernel {
@@ -291,7 +317,7 @@ impl Kernel {
                     } else if p.cbs.contains(&dst) {
                         note_write(&mut p, dst, &loops);
                         let page = cb_page(self, dst, shape, dst_offset);
-                        p.write_info.insert(at, (dst, loops.clone(), page, true));
+                        p.write_info.insert(at, WriteInfo { cb: dst, stack: loops.clone(), page });
                     }
                 }
                 // An `expand` publishes a page of the cb it fans out: the page
@@ -304,7 +330,7 @@ impl Kernel {
                     // The fan-out publishes the whole reservation, so the block it
                     // names is `pages` long: the last page is `pages - 1`.
                     let page = self.const_i32(pages).and_then(|n| u32::try_from(n).ok()).and_then(|n| n.checked_sub(1));
-                    p.write_info.insert(at, (src, loops.clone(), page, true));
+                    p.write_info.insert(at, WriteInfo { cb: src, stack: loops.clone(), page });
                 }
                 Op::Load { buffer, offset, shape, .. } if section == 1 && p.cbs.contains(&buffer) => {
                     note_read(&mut p, buffer, at, &loops, false, cb_page(self, buffer, shape, offset));
@@ -325,11 +351,11 @@ impl Kernel {
                     }
                     note_write(&mut p, buffer, &loops);
                     let page = cb_page(self, buffer, shape, offset);
-                    p.write_info.insert(at, (buffer, loops.clone(), page, false));
+                    p.write_info.insert(at, WriteInfo { cb: buffer, stack: loops.clone(), page });
                 }
                 Op::FillCb { cb, .. } if p.cbs.contains(&cb) => {
                     note_write(&mut p, cb, &loops);
-                    p.write_info.insert(at, (cb, loops.clone(), None, false));
+                    p.write_info.insert(at, WriteInfo { cb, stack: loops.clone(), page: None });
                 }
                 _ => {}
             }
@@ -351,9 +377,9 @@ impl Kernel {
         // encloses it: the k loop on both sides folds to the same `None`, while the
         // peel and the subblock loops name their constants. Positions say nothing
         // -- `add_movers` emits all reader copies before all compute ops.
-        for (_, (cb, stack, _, _)) in &p.write_info {
-            let path = scope_path(self, stack)?;
-            p.producer_paths.entry(*cb).or_default().push(path);
+        for write in p.write_info.values() {
+            let path = scope_path(self, &write.stack)?;
+            p.producer_paths.entry(write.cb).or_default().push(path);
         }
         Ok(p)
     }
@@ -372,7 +398,7 @@ impl Kernel {
     /// count.
     fn derive_blocks(
         &mut self,
-        write_info: &BTreeMap<OpId, (OpId, Vec<OpId>, Option<u32>, bool)>,
+        write_info: &BTreeMap<OpId, WriteInfo>,
         consumers: &[Consumer],
         block: &mut BTreeMap<OpId, u32>,
     ) -> Result<(), ttStatus> {
@@ -399,7 +425,7 @@ impl Kernel {
         let write_pages = named_pages(
             &write_info
                 .iter()
-                .map(|(at, (cb, _, page, _))| Ok((*cb, *page, access_pages(self, *at)?)))
+                .map(|(at, write)| Ok((write.cb, write.page, access_pages(self, *at)?)))
                 .collect::<Result<Vec<_>, ttStatus>>()?,
         );
         let read_pages = named_pages(
@@ -534,7 +560,7 @@ impl Kernel {
     fn refuse_two_producer_roles(
         &self,
         cb: OpId,
-        write_info: &BTreeMap<OpId, (OpId, Vec<OpId>, Option<u32>, bool)>,
+        write_info: &BTreeMap<OpId, WriteInfo>,
         consumers: &[Consumer],
     ) -> Result<(), ttStatus> {
         // The write list's own flag already says which side wrote: `copy` is
@@ -542,8 +568,8 @@ impl Kernel {
         let mut reader = false;
         let mut pack = false;
         let mut fill = false;
-        for (at, (wcb, _, _, _)) in write_info {
-            if *wcb != cb {
+        for (at, write) in write_info {
+            if write.cb != cb {
                 continue;
             }
             match *self.at(*at) {
@@ -621,8 +647,8 @@ impl Kernel {
             let steady_stack = p
                 .write_info
                 .iter()
-                .filter(|(_, (wcb, _, page, _))| *wcb == cb && page.is_none())
-                .map(|(_, (_, stack, _, _))| stack.clone())
+                .filter(|(_, write)| write.cb == cb && write.page.is_none())
+                .map(|(_, write)| write.stack.clone())
                 .next()
                 .ok_or(ttStatus::TT_INTERNAL_BUG)?;
             let entry_loop = *steady_stack.last().ok_or(ttStatus::TT_INTERNAL_BUG)?;
@@ -642,8 +668,8 @@ impl Kernel {
             let mut producer: Option<(u32, Option<i32>, i32)> = None;
             let mut traced = true;
             let mut within: BTreeSet<u32> = BTreeSet::new();
-            for (at, (wcb, _, page, _)) in &p.write_info {
-                if *wcb != cb || page.is_some() {
+            for (at, write) in &p.write_info {
+                if write.cb != cb || write.page.is_some() {
                     continue;
                 }
                 let dst = match *self.at(*at) {
@@ -836,11 +862,11 @@ impl Kernel {
             // dynamic, so the pointer places each page and every write keeps
             // its own pair.
             let mut writes: Vec<(OpId, u32, bool)> = Vec::new();
-            for (at, (wcb, _, page, _)) in &p.write_info {
-                if *wcb != cb {
+            for (at, write) in &p.write_info {
+                if write.cb != cb {
                     continue;
                 }
-                writes.push((*at, access_pages(self, *at)?, page.is_some()));
+                writes.push((*at, access_pages(self, *at)?, write.page.is_some()));
             }
             writes.sort_by_key(|(at, _, _)| p.position.get(at).copied().unwrap_or(usize::MAX));
             let mut run: Vec<(OpId, u32)> = Vec::new();
@@ -875,7 +901,7 @@ impl Kernel {
                     let end = p
                         .write_info
                         .get(&at)
-                        .and_then(|(_, stack, _, _)| stack.last().copied())
+                        .and_then(|write| write.stack.last().copied())
                         .and_then(|inner| p.end_of.get(&inner).copied());
                     match end {
                         Some(end) => p.edits.push((end, Op::Push { cb, n }, true)),
@@ -921,21 +947,21 @@ impl Kernel {
         cb: OpId,
         stated: u32,
         len: u32,
-        write_info: &BTreeMap<OpId, (OpId, Vec<OpId>, Option<u32>, bool)>,
+        write_info: &BTreeMap<OpId, WriteInfo>,
     ) -> Result<Option<Ring>, ttStatus> {
         let mut pages = vec![false; stated as usize];
         let mut steady: Vec<OpId> = Vec::new();
         let mut steady_stack: Option<Vec<OpId>> = None;
         let mut moved: u64 = 0;
-        for (at, (wcb, stack, page, _)) in write_info {
-            if *wcb != cb {
+        for (at, write) in write_info {
+            if write.cb != cb {
                 continue;
             }
             if matches!(*self.at(*at), Op::Expand { .. } | Op::ExpandPull { .. }) {
                 // The fan-out publishes, not the ring: the old rules own it.
                 return Ok(None);
             }
-            match page {
+            match &write.page {
                 Some(page) => {
                     let n = u64::from(access_pages(self, *at)?);
                     for i in *page..page.saturating_add(n as u32) {
@@ -947,8 +973,8 @@ impl Kernel {
                 }
                 None => {
                     match &steady_stack {
-                        Some(seen) if *seen != *stack => return Ok(None),
-                        _ => steady_stack = Some(stack.clone()),
+                        Some(seen) if *seen != write.stack => return Ok(None),
+                        _ => steady_stack = Some(write.stack.clone()),
                     }
                     steady.push(*at);
                     moved =
@@ -979,10 +1005,7 @@ impl Kernel {
     fn strip_addends(&self, mut value: OpId) -> (OpId, i64, Vec<OpId>) {
         let mut folded: i64 = 0;
         let mut lanes: Vec<OpId> = Vec::new();
-        loop {
-            let Op::Binary { op, a, b } = *self.at(value) else {
-                break;
-            };
+        while let Op::Binary { op, a, b } = *self.at(value) {
             match op {
                 BOp::Add => {
                     if let Some(c) = self.const_i32(a) {
@@ -1064,14 +1087,7 @@ impl Kernel {
     /// own block.
     fn build_runs(
         &mut self,
-        consumers: &[Consumer],
-        producer_paths: &BTreeMap<OpId, Vec<Vec<Option<i32>>>>,
-        write_info: &BTreeMap<OpId, (OpId, Vec<OpId>, Option<u32>, bool)>,
-        end_of: &BTreeMap<OpId, OpId>,
-        position: &BTreeMap<OpId, usize>,
-        block: &mut BTreeMap<OpId, u32>,
-        runs: &mut BTreeMap<OpId, Vec<Run>>,
-        publish_paths: &mut BTreeMap<OpId, Vec<Vec<Option<i32>>>>,
+        RunCtx { consumers, producer_paths, write_info, end_of, position, block, runs, publish_paths }: RunCtx<'_>,
     ) -> Result<(), ttStatus> {
         {
             // A block whose producing loops all end before the reading loop is a
@@ -1119,7 +1135,8 @@ impl Kernel {
                     let mut pages = 0u32;
                     let mut loops: BTreeSet<OpId> = BTreeSet::new();
                     let mut not_a_fill: Option<&str> = None;
-                    for (at, (wcb, stack, _, _)) in write_info {
+                    for (at, w) in write_info {
+                        let (wcb, stack) = (&w.cb, &w.stack);
                         if *wcb != consumer.cb {
                             continue;
                         }
@@ -1300,8 +1317,8 @@ impl Kernel {
                 }
             }
             let mut by_cb: BTreeMap<OpId, Vec<OpId>> = BTreeMap::new();
-            for (at, (cb, _, _, _)) in write_info {
-                by_cb.entry(*cb).or_default().push(*at);
+            for (at, w) in write_info {
+                by_cb.entry(w.cb).or_default().push(*at);
             }
             for (cb, list) in by_cb {
                 let Some(&pages) = block.get(&cb) else {
@@ -1316,7 +1333,7 @@ impl Kernel {
                 let mut at = 0usize;
                 while at < list.len() {
                     let first = list[at];
-                    let first_stack = write_info[&first].1.clone();
+                    let first_stack = write_info[&first].stack.clone();
                     let mut level = first_stack.clone();
                     let mut extent = 0u32;
                     // At least one write of this run names no page.
@@ -1325,7 +1342,7 @@ impl Kernel {
                         let mut next = at;
                         loop {
                             let id = list[next];
-                            let (_, stack, page, _) = &write_info[&id];
+                            let WriteInfo { stack, page, .. } = &write_info[&id];
                             if stack.len() < level.len() {
                                 level = stack.clone();
                             }
@@ -1412,7 +1429,7 @@ impl Kernel {
     /// waits for a push the trip makes only once).
     fn check_hazards(
         &self,
-        write_info: &BTreeMap<OpId, (OpId, Vec<OpId>, Option<u32>, bool)>,
+        write_info: &BTreeMap<OpId, WriteInfo>,
         consumers: &[Consumer],
         position: &BTreeMap<OpId, usize>,
         last_src: &BTreeMap<OpId, (OpId, Vec<OpId>)>,
@@ -1427,9 +1444,14 @@ impl Kernel {
         // one page before the body's publish (the second read self-waits the
         // same way).
         {
-            let mut writes_at: BTreeMap<OpId, Vec<(OpId, usize, Vec<OpId>, Option<u32>)>> = BTreeMap::new();
-            for (at, (cb, stack, page, _)) in write_info {
-                writes_at.entry(*cb).or_default().push((*at, position.get(at).copied().unwrap_or(0), stack.clone(), *page));
+            let mut writes_at: BTreeMap<OpId, Vec<WriteAt>> = BTreeMap::new();
+            for (at, w) in write_info {
+                writes_at.entry(w.cb).or_default().push(WriteAt {
+                    at: *at,
+                    pos: position.get(at).copied().unwrap_or(0),
+                    stack: w.stack.clone(),
+                    page: w.page,
+                });
             }
             for (cb, writes) in &writes_at {
                 let pages = match *self.at(*cb) {
@@ -1439,15 +1461,11 @@ impl Kernel {
                 if pages != 1 {
                     continue;
                 }
-                for (write, write_at, body, _) in writes {
+                for WriteAt { at: write, pos: write_at, stack: body, page: _ } in writes {
                     // The body's reads of this cb before its first write in
                     // the body, per page named.
-                    let first_write = writes
-                        .iter()
-                        .filter(|(_, _, stack, _)| *stack == **body)
-                        .map(|(_, pos, _, _)| *pos)
-                        .min()
-                        .unwrap_or(*write_at);
+                    let first_write =
+                        writes.iter().filter(|w| w.stack == **body).map(|w| w.pos).min().unwrap_or(*write_at);
                     let mut before: BTreeMap<Option<u32>, Vec<OpId>> = BTreeMap::new();
                     for read in consumers {
                         if read.cb != *cb || read.stack != *body {
@@ -1481,7 +1499,7 @@ impl Kernel {
                         }
                         let first_read = reads[0];
                         let read_at = position.get(&first_read).copied().unwrap_or(0);
-                        let prologue = writes.iter().any(|(_, pos, _, p)| *p == *page && *pos < read_at);
+                        let prologue = writes.iter().any(|w| w.page == *page && w.pos < read_at);
                         if !prologue {
                             eprintln!(
                                 "libskamandros: cb {cb} ({:?}) is read at {first_read} before its body's publish at {write} with no publish of page {page:?} before the body: trip 0 waits for a push only the trip's own write makes",
@@ -1758,10 +1776,10 @@ impl Kernel {
                 // pages already freed: the recorded deadlock
                 // (`TT_ERROR_CB_UNBALANCED`, cb 43 `%bsup`, 16 pages).
                 let carried = above_body
-                    && p.write_info.values().any(|(cb, stack, _, _)| {
-                        *cb == consumer.cb
-                            && stack.len() >= consumer.stack.len()
-                            && stack[..consumer.stack.len()] == consumer.stack[..]
+                    && p.write_info.values().any(|w| {
+                        w.cb == consumer.cb
+                            && w.stack.len() >= consumer.stack.len()
+                            && w.stack[..consumer.stack.len()] == consumer.stack[..]
                     });
                 // The block's one wait goes before the first read of the body and
                 // its one pop after the last use. A read below the body is anchored
@@ -1848,7 +1866,7 @@ impl Kernel {
                 // emission (below): a self-contained body shares one circular-buffer operation,
                 // interleaved produce/consume keeps a circular-buffer operation per access.
                 if moved != n && !above_body {
-                    let entry = (wait_at, wait_anchor, pop_at, pop_anchor, moved);
+                    let entry = Span { wait_at, wait_anchor, pop_at, pop_anchor, pages: moved };
                     match (producer_depth, body_loop) {
                         (0, None) => {
                             let region = p.region_of.get(&consumer.at).copied().ok_or(ttStatus::TT_INTERNAL_BUG)?;
@@ -1867,25 +1885,29 @@ impl Kernel {
                 let group = match (producer_depth, body_loop) {
                     (0, None) => {
                         let region = p.region_of.get(&consumer.at).copied().ok_or(ttStatus::TT_INTERNAL_BUG)?;
-                        p.block_regions.entry((consumer.cb, region)).or_insert((wait_at, wait_anchor, pop_at, pop_anchor, n))
+                        p.block_regions
+                            .entry((consumer.cb, region))
+                            .or_insert(Span { wait_at, wait_anchor, pop_at, pop_anchor, pages: n })
                     }
                     (_, Some(body)) => {
-                        p.block_loop_bodies.entry((consumer.cb, body)).or_insert((wait_at, wait_anchor, pop_at, pop_anchor, n))
+                        p.block_loop_bodies
+                            .entry((consumer.cb, body))
+                            .or_insert(Span { wait_at, wait_anchor, pop_at, pop_anchor, pages: n })
                     }
                     (_, None) => unreachable!(),
                 };
-                if wait_at < group.0 {
-                    group.0 = wait_at;
-                    group.1 = wait_anchor;
+                if wait_at < group.wait_at {
+                    group.wait_at = wait_at;
+                    group.wait_anchor = wait_anchor;
                 }
-                if pop_at > group.2 {
-                    group.2 = pop_at;
-                    group.3 = pop_anchor;
+                if pop_at > group.pop_at {
+                    group.pop_at = pop_at;
+                    group.pop_anchor = pop_anchor;
                 }
                 continue;
             }
-            if producer_depth < read_keys.len() {
-                if p.writes.get(&consumer.cb) == Some(&1) {
+            if producer_depth < read_keys.len()
+                && p.writes.get(&consumer.cb) == Some(&1) {
                     // The read is below the scope that publishes the page: its
                     // circular-buffer operation is hoisted to that scope and shared by the whole loop.
                     // The circular-buffer operation is the pages the read moves, not one: a partial
@@ -1901,7 +1923,6 @@ impl Kernel {
                     }
                     continue;
                 }
-            }
             // A read below its publishing scope whose cb has more than one
             // write falls through to the per-read circular-buffer operation below: each trip
             // waits for and releases exactly the pages it moves (a spill-shape
@@ -1949,8 +1970,9 @@ impl Kernel {
         // loop, so the loop's first `push` publishes both; the fill itself reserves
         // and pushes nothing. Giving it its own push is a second producer on a
         // one-page ring that nothing pops (the deadlock model's deadlock).
-        for (at, (cb, stack, page, _)) in &p.write_info {
-            if stack.is_empty() || *page != Some(0) {
+        for (at, w) in &p.write_info {
+            let (cb, stack, page) = (&w.cb, &w.stack, w.page);
+            if stack.is_empty() || page != Some(0) {
                 continue;
             }
             if !matches!(*self.at(*at), Op::Copy { dst, .. } if dst == *cb) {
@@ -1972,7 +1994,7 @@ impl Kernel {
         }
         let writes_in_order: Vec<(OpId, Op)> = self.ops().map(|(at, op)| (at, op.clone())).collect();
         let empty: Vec<Option<i32>> = Vec::new();
-        for (_, (at, op)) in writes_in_order.iter().enumerate() {
+        for (at, op) in writes_in_order.iter() {
             let Some(cb) = write_cb(op, &p.cbs) else {
                 continue;
             };
@@ -1984,7 +2006,7 @@ impl Kernel {
                 continue;
             }
             let (stack, page) = match p.write_info.get(at) {
-                Some((_, stack, page, _)) => (stack, *page),
+                Some(w) => (&w.stack, w.page),
                 None => continue,
             };
             let prologue_fill = matches!(*op, Op::Copy { dst, .. } if dst == cb)
@@ -2030,8 +2052,8 @@ impl Kernel {
                 continue;
             }
             let n = access_pages(self, *at)?;
-            p.edits.push((*at, Op::Reserve { cb: cb, n }, true));
-            p.edits.push((*at, Op::Push { cb: cb, n }, false));
+            p.edits.push((*at, Op::Reserve { cb, n }, true));
+            p.edits.push((*at, Op::Push { cb, n }, false));
         }
         Ok(())
     }
@@ -2061,14 +2083,14 @@ impl Kernel {
         // (whatever is left in the pending maps below).
         for ((cb, body), group) in p.block_loop_bodies.iter_mut() {
             if let Some(list) = p.pending_loops.remove(&(*cb, *body)) {
-                for (w, wanchor, p, panchor, _) in &list {
-                    if *w < group.0 {
-                        group.0 = *w;
-                        group.1 = *wanchor;
+                for s in &list {
+                    if s.wait_at < group.wait_at {
+                        group.wait_at = s.wait_at;
+                        group.wait_anchor = s.wait_anchor;
                     }
-                    if *p > group.2 {
-                        group.2 = *p;
-                        group.3 = *panchor;
+                    if s.pop_at > group.pop_at {
+                        group.pop_at = s.pop_at;
+                        group.pop_anchor = s.pop_anchor;
                     }
                 }
                 p.merged_loops.insert((*cb, *body), list);
@@ -2076,14 +2098,14 @@ impl Kernel {
         }
         for ((cb, region), group) in p.block_regions.iter_mut() {
             if let Some(list) = p.pending_regions.remove(&(*cb, *region)) {
-                for (w, wanchor, p, panchor, _) in &list {
-                    if *w < group.0 {
-                        group.0 = *w;
-                        group.1 = *wanchor;
+                for s in &list {
+                    if s.wait_at < group.wait_at {
+                        group.wait_at = s.wait_at;
+                        group.wait_anchor = s.wait_anchor;
                     }
-                    if *p > group.2 {
-                        group.2 = *p;
-                        group.3 = *panchor;
+                    if s.pop_at > group.pop_at {
+                        group.pop_at = s.pop_at;
+                        group.pop_anchor = s.pop_anchor;
                     }
                 }
                 p.merged_regions.insert((*cb, *region), list);
@@ -2137,17 +2159,17 @@ impl Kernel {
         // Body kind by wait anchor: per-trip when a run-time loop encloses it.
         let body_kind = |wa: OpId| -> Option<u32> { enclosing.get(&wa).copied().flatten() };
         for ((cb, _), group) in p.block_loop_bodies.iter() {
-            firsts.entry(*cb).or_default().push(group.0);
-            match body_kind(group.1) {
-                Some(key) => loop_firsts.entry(*cb).or_default().push((group.0, key)),
-                None => straight_firsts.entry(*cb).or_default().push(group.0),
+            firsts.entry(*cb).or_default().push(group.wait_at);
+            match body_kind(group.wait_anchor) {
+                Some(key) => loop_firsts.entry(*cb).or_default().push((group.wait_at, key)),
+                None => straight_firsts.entry(*cb).or_default().push(group.wait_at),
             }
         }
         for ((cb, _), group) in p.block_regions.iter() {
-            firsts.entry(*cb).or_default().push(group.0);
-            match body_kind(group.1) {
-                Some(key) => loop_firsts.entry(*cb).or_default().push((group.0, key)),
-                None => straight_firsts.entry(*cb).or_default().push(group.0),
+            firsts.entry(*cb).or_default().push(group.wait_at);
+            match body_kind(group.wait_anchor) {
+                Some(key) => loop_firsts.entry(*cb).or_default().push((group.wait_at, key)),
+                None => straight_firsts.entry(*cb).or_default().push(group.wait_at),
             }
         }
         // Pending-only spans (keys with no whole-block group): their first waits
@@ -2156,8 +2178,8 @@ impl Kernel {
             if p.block_loop_bodies.contains_key(&(*cb, *body)) {
                 continue;
             }
-            if let Some((first, wanchor, _, _, _)) = list.iter().min_by_key(|(w, _, _, _, _)| *w) {
-                let (first, wanchor) = (*first, *wanchor);
+            if let Some(span) = list.iter().min_by_key(|s| s.wait_at) {
+                let (first, wanchor) = (span.wait_at, span.wait_anchor);
                 firsts.entry(*cb).or_default().push(first);
                 match body_kind(wanchor) {
                     Some(key) => loop_firsts.entry(*cb).or_default().push((first, key)),
@@ -2169,8 +2191,8 @@ impl Kernel {
             if p.block_regions.contains_key(&(*cb, *region)) {
                 continue;
             }
-            if let Some((first, wanchor, _, _, _)) = list.iter().min_by_key(|(w, _, _, _, _)| *w) {
-                let (first, wanchor) = (*first, *wanchor);
+            if let Some(span) = list.iter().min_by_key(|s| s.wait_at) {
+                let (first, wanchor) = (span.wait_at, span.wait_anchor);
                 firsts.entry(*cb).or_default().push(first);
                 match body_kind(wanchor) {
                     Some(key) => loop_firsts.entry(*cb).or_default().push((first, key)),
@@ -2294,13 +2316,13 @@ impl Kernel {
         // into it. A single cross-segment block is a fill (one reservation the
         // wait covers); a stream of them is not. Same-segment sequential blocks
         // keep the shared circular-buffer operation the feeding count sizes.
-        let forced = |cb: OpId, partials: &[(usize, OpId, usize, OpId, u32)]| -> bool {
+        let forced = |cb: OpId, partials: &[Span]| -> bool {
             if partials.is_empty() {
                 return false;
             }
             let mut entry_secs = std::collections::BTreeSet::new();
-            for (_, w, _, _, _) in partials {
-                if let Some(s) = p.op_section.get(w) {
+            for span in partials {
+                if let Some(s) = p.op_section.get(&span.wait_anchor) {
                     entry_secs.insert(*s);
                 }
             }
@@ -2331,14 +2353,15 @@ impl Kernel {
             edits.push((wanchor, Op::Wait { cb, n: m }, true));
             edits.push((panchor, Op::Pop { cb, n: m }, false));
         };
-        for ((cb, body), (first, wa, last, pa, n)) in std::mem::take(&mut p.block_loop_bodies) {
+        for ((cb, body), span) in std::mem::take(&mut p.block_loop_bodies) {
+            let Span { wait_at: first, wait_anchor: wa, pop_at: last, pop_anchor: pa, pages: n } = span;
             // Spans were extended with the merged pending reads above.
             let partials = p.merged_loops.remove(&(cb, body)).unwrap_or_default();
             let (preceding, inside) = span_runs(cb, first, last)?;
             emit_group(&mut p.edits, cb, n, preceding, wa, pa)?;
             if inside || forced(cb, &partials) {
-                for (_, wanchor, _, panchor, m) in partials {
-                    emit_one(&mut p.edits, cb, wanchor, panchor, m);
+                for s in partials {
+                    emit_one(&mut p.edits, cb, s.wait_anchor, s.pop_anchor, s.pages);
                 }
             }
         }
@@ -2346,71 +2369,72 @@ impl Kernel {
         // check, where the shared circular-buffer operation is sized from the block the cb states.
         for ((cb, _), partials) in std::mem::take(&mut p.pending_loops) {
             let Some(n) = p.block.get(&cb).copied() else {
-                for (_, wanchor, _, panchor, m) in partials {
-                    emit_one(&mut p.edits, cb, wanchor, panchor, m);
+                for s in partials {
+                    emit_one(&mut p.edits, cb, s.wait_anchor, s.pop_anchor, s.pages);
                 }
                 continue;
             };
             let (mut first, mut wa, mut last, mut pa) = match partials.first() {
-                Some((w, wanchor, p, panchor, _)) => (*w, *wanchor, *p, *panchor),
+                Some(s) => (s.wait_at, s.wait_anchor, s.pop_at, s.pop_anchor),
                 None => continue,
             };
-            for (w, wanchor, p, panchor, _) in &partials[1..] {
-                if *w < first {
-                    first = *w;
-                    wa = *wanchor;
+            for s in &partials[1..] {
+                if s.wait_at < first {
+                    first = s.wait_at;
+                    wa = s.wait_anchor;
                 }
-                if *p > last {
-                    last = *p;
-                    pa = *panchor;
+                if s.pop_at > last {
+                    last = s.pop_at;
+                    pa = s.pop_anchor;
                 }
             }
             let (preceding, inside) = span_runs(cb, first, last)?;
             if inside || forced(cb, &partials) {
-                for (_, wanchor, _, panchor, m) in partials {
-                    emit_one(&mut p.edits, cb, wanchor, panchor, m);
+                for s in partials {
+                    emit_one(&mut p.edits, cb, s.wait_anchor, s.pop_anchor, s.pages);
                 }
             } else {
                 emit_group(&mut p.edits, cb, n, preceding, wa, pa)?;
             }
         }
-        for ((cb, region), (first, wa, last, pa, n)) in std::mem::take(&mut p.block_regions) {
+        for ((cb, region), span) in std::mem::take(&mut p.block_regions) {
+            let Span { wait_at: first, wait_anchor: wa, pop_at: last, pop_anchor: pa, pages: n } = span;
             // Spans were extended with the merged pending reads above.
             let partials = p.merged_regions.remove(&(cb, region)).unwrap_or_default();
             let (preceding, inside) = span_runs(cb, first, last)?;
             emit_group(&mut p.edits, cb, n, preceding, wa, pa)?;
             if inside || forced(cb, &partials) {
-                for (_, wanchor, _, panchor, m) in partials {
-                    emit_one(&mut p.edits, cb, wanchor, panchor, m);
+                for s in partials {
+                    emit_one(&mut p.edits, cb, s.wait_anchor, s.pop_anchor, s.pages);
                 }
             }
         }
         // Pending partials in a region with no whole-block group of their own.
         for ((cb, _), partials) in std::mem::take(&mut p.pending_regions) {
             let Some(n) = p.block.get(&cb).copied() else {
-                for (_, wanchor, _, panchor, m) in partials {
-                    emit_one(&mut p.edits, cb, wanchor, panchor, m);
+                for s in partials {
+                    emit_one(&mut p.edits, cb, s.wait_anchor, s.pop_anchor, s.pages);
                 }
                 continue;
             };
             let (mut first, mut wa, mut last, mut pa) = match partials.first() {
-                Some((w, wanchor, p, panchor, _)) => (*w, *wanchor, *p, *panchor),
+                Some(s) => (s.wait_at, s.wait_anchor, s.pop_at, s.pop_anchor),
                 None => continue,
             };
-            for (w, wanchor, p, panchor, _) in &partials[1..] {
-                if *w < first {
-                    first = *w;
-                    wa = *wanchor;
+            for s in &partials[1..] {
+                if s.wait_at < first {
+                    first = s.wait_at;
+                    wa = s.wait_anchor;
                 }
-                if *p > last {
-                    last = *p;
-                    pa = *panchor;
+                if s.pop_at > last {
+                    last = s.pop_at;
+                    pa = s.pop_anchor;
                 }
             }
             let (preceding, inside) = span_runs(cb, first, last)?;
             if inside || forced(cb, &partials) {
-                for (_, wanchor, _, panchor, m) in partials {
-                    emit_one(&mut p.edits, cb, wanchor, panchor, m);
+                for s in partials {
+                    emit_one(&mut p.edits, cb, s.wait_anchor, s.pop_anchor, s.pages);
                 }
             } else {
                 emit_group(&mut p.edits, cb, n, preceding, wa, pa)?;
@@ -2421,8 +2445,8 @@ impl Kernel {
                 eprintln!("libskamandros: sync_cbs: loop {outer} has no end");
                 return Err(ttStatus::TT_INTERNAL_BUG);
             };
-            p.edits.push((outer, Op::Wait { cb: cb, n }, true));
-            p.edits.push((end, Op::Pop { cb: cb, n }, false));
+            p.edits.push((outer, Op::Wait { cb, n }, true));
+            p.edits.push((end, Op::Pop { cb, n }, false));
         }
         Ok(())
     }
@@ -2461,7 +2485,7 @@ impl Kernel {
         // Analyse the virtual projection with its ids intact, then rebuild the
         // mixed order with each machine block after the marker it followed.
         let mut virtual_kernel = self.virtual_projection();
-        let (prefix, mut segments) = mixed_segments(self);
+        let crate::kernel::MixedSegments { prefix, mut segments } = self.mixed_segments();
         virtual_kernel.sync_cbs_virtual()?;
         let mut out = self.clone();
         out.ops = crate::slab::Slab::new();
@@ -2493,16 +2517,16 @@ impl Kernel {
         let mut p = self.scan_cbs()?;
         self.derive_blocks(&p.write_info, &p.consumers, &mut p.block)?;
         self.fold_ring_wraps(&mut p)?;
-        self.build_runs(
-            &p.consumers,
-            &p.producer_paths,
-            &p.write_info,
-            &p.end_of,
-            &p.position,
-            &mut p.block,
-            &mut p.runs,
-            &mut p.publish_paths,
-        )?;
+        self.build_runs(RunCtx {
+            consumers: &p.consumers,
+            producer_paths: &p.producer_paths,
+            write_info: &p.write_info,
+            end_of: &p.end_of,
+            position: &p.position,
+            block: &mut p.block,
+            runs: &mut p.runs,
+            publish_paths: &mut p.publish_paths,
+        })?;
         self.check_hazards(&p.write_info, &p.consumers, &p.position, &p.last_src, &p.block)?;
         self.insert_accesses(&mut p)?;
         self.coalesce_bodies(&mut p)?;
@@ -2572,7 +2596,7 @@ fn dedup_pushes(k: &mut Kernel) -> Result<(), ttStatus> {
     // Ids are names, not positions: cut the merged publishes out of the list and
     // leave every surviving op on its id. The caller's anchors stay valid.
     for id in removed {
-        k.unlink_op(id);
+        k.unlink(id);
     }
     for (head, sum) in sums {
         if let Op::Push { n, .. } = k.at_mut(head) {

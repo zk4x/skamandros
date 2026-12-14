@@ -265,7 +265,7 @@ impl Kernel {
         // `MathUnlock` before the pack are both applied after later edits, so the
         // relative order at one position is the order in `edits` reversed. Push
         // each position's ops so the program order survives the reversal.
-        edits.sort_by(|a, b| a.0.cmp(&b.0));
+        edits.sort_by_key(|a| a.0);
         for (at, op) in edits {
             self.insert_before(at, OpKind::Virtual, op);
         }

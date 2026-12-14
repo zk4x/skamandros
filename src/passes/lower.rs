@@ -366,7 +366,7 @@ fn prepare(k: &Kernel, data_base: u32) -> Result<(Plan, Kernel, Alloc), ttStatus
         if k.shape(at) == RegShape::Scalar {
             continue;
         }
-        if crate::dtype::broadcast_pair(k, &op).is_some() {
+        if crate::dtype::broadcast_pair(k, op).is_some() {
             continue;
         }
         for v in [a, b] {
@@ -536,7 +536,7 @@ fn prepare(k: &Kernel, data_base: u32) -> Result<(Plan, Kernel, Alloc), ttStatus
         staged: BTreeMap::new(),
         scalar_page: BTreeMap::new(),
         staged_scalar: BTreeMap::new(),
-        staged_publish_at: staged_publish_at,
+        staged_publish_at,
         arg_block: Vec::new(),
         expand: BTreeMap::new(),
     };
@@ -735,7 +735,7 @@ impl Kernel {
     /// ops, while every other op stays virtual. Allocation and fusion can run on
     /// the machine bodies; `sync_cbs` still has the index/access vocabulary.
     pub fn lower_math_at_for(&mut self, data_base: u32, target: Target) -> Result<(), ttStatus> {
-        let out = lower_with_mode(self, None, data_base, target, LowerMode::Math)?;
+        let out = lower_with_mode(self, None, data_base, target)?;
         *self = out;
         Ok(())
     }
@@ -745,7 +745,7 @@ impl Kernel {
     /// passes placed), copying the already machine ops through in program order.
     pub fn lower_effect_ops_at_for(&mut self, data_base: u32, target: Target) -> Result<(), ttStatus> {
         let analysis = self.virtual_projection();
-        let out = lower_with_mode(&analysis, Some(self), data_base, target, LowerMode::Effects)?;
+        let out = lower_with_mode(&analysis, Some(self), data_base, target)?;
         *self = out;
         Ok(())
     }
@@ -787,71 +787,10 @@ fn push_scalar(
     Ok(())
 }
 
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum LowerMode {
-    /// Lower only the elementwise SFPU math bodies, retaining every virtual op
-    /// as a marker so the program still has its index/access vocabulary.
-    Math,
-    /// Lower everything still virtual, copying the already machine ops through.
-    Effects,
-}
-
-/// Attach an op already present in the slab to the output list under its old
-/// id. The early pass keeps the original op ids so the virtual markers it leaves
-/// behind still name their operands.
-fn relink_existing(m: &mut Kernel, id: OpId) {
-    let prev = m.tail;
-    if let Some(linked) = m.ops.get_mut(id) {
-        linked.prev = prev;
-        linked.next = OpId::NULL;
-    }
-    if prev.is_null() {
-        m.head = id;
-    } else {
-        m.ops[prev].next = id;
-    }
-    m.tail = id;
-}
-
-/// Split a mixed program into its machine blocks, attaching each block to the
-/// virtual marker it followed. Fusion leaves a fused body after the markers of
-/// its region, so the last marker of that region owns it.
-fn mixed_segments(walk: &Kernel) -> (Vec<(OpKind, Op)>, BTreeMap<OpId, Vec<(OpKind, Op)>>) {
-    let mut prefix = Vec::new();
-    let mut segments: BTreeMap<OpId, Vec<(OpKind, Op)>> = BTreeMap::new();
-    let mut pending = Vec::new();
-    let mut last = OpId::NULL;
-    for (id, kind, op) in walk.ops_with_kind() {
-        if kind.is_machine() {
-            pending.push((kind, op.clone()));
-        } else {
-            if !pending.is_empty() {
-                if last.is_null() {
-                    prefix.append(&mut pending);
-                } else {
-                    segments.entry(last).or_default().append(&mut pending);
-                }
-            }
-            last = id;
-        }
-    }
-    if !pending.is_empty() {
-        if last.is_null() {
-            prefix.append(&mut pending);
-        } else {
-            segments.entry(last).or_default().append(&mut pending);
-        }
-    }
-    (prefix, segments)
-}
-
-fn lower_with_mode(
-    k: &Kernel,
-    walk: Option<&Kernel>,
-    data_base: u32,
-    target: Target,
-    mode: LowerMode,
-) -> Result<Kernel, ttStatus> {
+/// Lower `k` for `target`. With no mixed program, lower only the elementwise
+/// SFPU math bodies and retain every virtual op as a marker; with one, lower
+/// everything still virtual and copy the machine blocks through in order.
+fn lower_with_mode(k: &Kernel, walk: Option<&Kernel>, data_base: u32, target: Target) -> Result<Kernel, ttStatus> {
     // A reader block whose pages the program walks in tensor order is one
     // contiguous run per DRAM channel, so the block can be fetched as a
     // channel's whole run in one request (tt-metal's `num_contiguous_pages`,
@@ -872,7 +811,7 @@ fn lower_with_mode(
     } else {
         None
     };
-    let (rewritten, strips) = if mode == LowerMode::Math {
+    let (rewritten, strips) = if walk.is_none() {
         (None, Strips::default())
     } else {
         match banks {
@@ -883,25 +822,21 @@ fn lower_with_mode(
     let k = rewritten.as_ref().unwrap_or(k);
     let strips = &strips;
     let (plan, prepared, alloc) = prepare(k, data_base)?;
-    let (mut prefix, mut segments) = match mode {
-        LowerMode::Effects => {
-            mixed_segments(walk.ok_or_else(|| crate::status::internal_bug("lower: the effects pass has no mixed program"))?)
-        }
-        _ => (Vec::new(), BTreeMap::new()),
+    let crate::kernel::MixedSegments { mut prefix, mut segments } = match walk {
+        Some(walk) => walk.mixed_segments(),
+        None => crate::kernel::MixedSegments { prefix: Vec::new(), segments: BTreeMap::new() },
     };
-    let mut m = match mode {
-        LowerMode::Math => {
+    let mut m = match walk {
+        None => {
             let mut m = prepared;
             m.ops = k.ops.clone();
-            m.head = OpId::NULL;
-            m.tail = OpId::NULL;
+            m.reset_list();
             m
         }
-        LowerMode::Effects => {
-            let mut m = walk.expect("checked above").clone();
+        Some(walk) => {
+            let mut m = walk.clone();
             m.ops = crate::slab::Slab::new();
-            m.head = OpId::NULL;
-            m.tail = OpId::NULL;
+            m.reset_list();
             m
         }
     };
@@ -1181,23 +1116,20 @@ fn lower_with_mode(
         }
     }
     for (at, op) in k.ops() {
-        match mode {
-            LowerMode::Math => {
-                let early = early_compute(k, at, op);
-                relink_existing(&mut m, at);
-                if !early {
-                    continue;
+        if walk.is_none() {
+            let early = early_compute(k, at, op);
+            m.append_existing(at);
+            if !early {
+                continue;
+            }
+        } else {
+            if let Some(segment) = segments.remove(&at) {
+                for (kind, op) in segment {
+                    m.push(kind, op);
                 }
             }
-            LowerMode::Effects => {
-                if let Some(segment) = segments.remove(&at) {
-                    for (kind, op) in segment {
-                        m.push(kind, op);
-                    }
-                }
-                if early_compute(k, at, op) {
-                    continue;
-                }
+            if early_compute(k, at, op) {
+                continue;
             }
         }
         // An op's id *is* the value it defines, so the arms name it `value`
@@ -1235,7 +1167,7 @@ fn lower_with_mode(
                     // A scalar published per trip of a loop is emitted at that
                     // loop's head, not here; see the `Loop` arm below.
                     if plan.staged_publish_at.get(&value).copied().flatten().is_none() {
-                        stage_computed_scalar(&mut m, k, &plan, &param, &loops, &alloc, value, cb)?;
+                        stage_computed_scalar(&mut m, k, &plan, &param, &loops, alloc, value, cb)?;
                     }
                 }
             }
@@ -1355,7 +1287,7 @@ fn lower_with_mode(
                     }
                 }
                 for (v, cb) in publish {
-                    stage_computed_scalar(&mut m, k, &plan, &param, &loops, &alloc, v, cb)?;
+                    stage_computed_scalar(&mut m, k, &plan, &param, &loops, alloc, v, cb)?;
                 }
             }
             Op::VirtEndLoop => {
@@ -1432,9 +1364,9 @@ fn lower_with_mode(
             Op::Wait { cb, n } | Op::Pop { cb, n } => {
                 let cb = cb_id(*plan.cb.get(&cb).ok_or(ttStatus::TT_ERROR_BUFFER_NOT_PLACED)?);
                 let op = if matches!(*op, Op::Wait { .. }) {
-                    Op::CbWait { cb: cb, n }
+                    Op::CbWait { cb, n }
                 } else {
-                    Op::CbPop { cb: cb, n }
+                    Op::CbPop { cb, n }
                 };
                 let core = match mover {
                     Some(Core::Writer) => Core::Writer,
@@ -1480,9 +1412,9 @@ fn lower_with_mode(
             Op::Reserve { cb, n } | Op::Push { cb, n } => {
                 let cb = cb_id(*plan.cb.get(&cb).ok_or(ttStatus::TT_ERROR_BUFFER_NOT_PLACED)?);
                 let op = if matches!(*op, Op::Reserve { .. }) {
-                    Op::CbReserve { cb: cb, n }
+                    Op::CbReserve { cb, n }
                 } else {
-                    Op::CbPush { cb: cb, n }
+                    Op::CbPush { cb, n }
                 };
                 let core = match mover {
                     Some(Core::Reader) => Core::Reader,
@@ -3029,8 +2961,8 @@ fn lower_with_mode(
                         let pb = j * page_bytes_b;
                         finish_after_loops = true;
                         let (reg_a, reg_b, reg_step) = (scratch.take()?, scratch.take()?, scratch.take()?);
-                        m.push(Core::Unpack, Op::li(reg_a, (pa / 16) as u32));
-                        m.push(Core::Unpack, Op::li(reg_b, (pb / 16) as u32));
+                        m.push(Core::Unpack, Op::li(reg_a, pa / 16));
+                        m.push(Core::Unpack, Op::li(reg_b, pb / 16));
                         for (reg, base) in [(reg_a, extra_a), (reg_b, extra_b)] {
                             if let Some(base) = base {
                                 m.push(Core::Unpack, Op::i_arith(IOp::Add, reg, reg, base));
@@ -3422,13 +3354,8 @@ fn lower_with_mode(
                         // (`_llk_math_reduce_init_`: "MAX always runs LoFi"),
                         // so its fold is one pool per face; a `sum` folds the
                         // `math_fidelity_schedule` phases above.
-                        let phases: &[u32] = if max {
-                            &[0]
-                        } else if target == Target::Quasar && dt_x != crate::dtype::DType::F32 {
-                            &[0]
-                        } else {
-                            &[3, 3, 3, 0]
-                        };
+                        let phases: &[u32] =
+                            if max || (target == Target::Quasar && dt_x != crate::dtype::DType::F32) { &[0] } else { &[3, 3, 3, 0] };
                         for &addr_mod in phases {
                             m.push(
                                 Core::Math,
@@ -3490,7 +3417,7 @@ fn lower_with_mode(
         );
         return Err(ttStatus::TT_INTERNAL_BUG);
     }
-    if mode != LowerMode::Math {
+    if walk.is_some() {
         hoist_pack_config(&mut m);
     }
     Ok(m)
@@ -3939,7 +3866,6 @@ fn thread_word(fields: &[(tt_isa::cfg::ThreadConfigField, u16)]) -> Result<Op, t
 /// `load` already has a page, while a computed value is packed into the
 /// compiler's page for it (see [`stage`]). `err` is the operand rule the
 /// calling op reports when the value has neither.
-#[allow(clippy::too_many_arguments)]
 fn fpu_page(
     m: &mut Kernel,
     k: &Kernel,
@@ -4008,7 +3934,6 @@ fn fpu_page(
 /// `SETDMAREG`, write it with `WRCFG`, and (for the unpacker) stall until the
 /// config write lands before the `UNPACR` that reads it. Quasar names the same
 /// page as a buffer-descriptor tile index through its own ops.
-#[allow(clippy::too_many_arguments)]
 fn emit_cb_base(
     m: &mut Kernel,
     core: Core,
@@ -4277,7 +4202,7 @@ fn page_offset(
     let unit = crate::dtype::access_shape(access)?;
     let narrow = matches!(unit, crate::dtype::RegShape::Row | crate::dtype::RegShape::RowRun { .. });
     let rows_per_page: u32 = if page_unit == crate::dtype::RegShape::Tile { 32 } else { 1 };
-    let el = u32::from(dtype.bytes());
+    let el = dtype.bytes();
     let face = 256u32.checked_mul(el).ok_or(ttStatus::TT_ERROR_PARAM_OFFSET_OVERFLOW)?;
     let row_bytes = 16u32.checked_mul(el).ok_or(ttStatus::TT_ERROR_PARAM_OFFSET_OVERFLOW)?;
     let row_byte = |n: u32| -> Result<u32, ttStatus> {
@@ -4446,7 +4371,6 @@ fn page_offset(
 /// Both operands are unpacked from L1 pages: a `load`'s page, or the compiler's
 /// staged page for a computed value (or for an `acc`, which an FPU op never
 /// reads from `DstId`).
-#[allow(clippy::too_many_arguments)]
 fn fpu_broadcast(
     m: &mut Kernel,
     k: &Kernel,
@@ -5090,7 +5014,6 @@ fn lower_scalar_page(
 /// lanes reading rows 2-3 would otherwise pick up whatever the page held
 /// past the published words. The replication is stores with word offsets,
 /// not a loop, so `reg_sync`'s cross-role loop pairing is untouched.
-#[allow(clippy::too_many_arguments)]
 fn stage_computed_scalar(
     m: &mut Kernel,
     k: &Kernel,
@@ -5137,7 +5060,6 @@ fn bound_const(k: &Kernel, bound: OpId) -> Option<u32> {
 /// Emit `dim` into `dest` as role RISC-V integer ops: a literal, or an index
 /// expression over literals, scalar parameters, grid coordinates, enclosing
 /// loop indices and ordinary arithmetic.
-#[allow(clippy::too_many_arguments)]
 fn scalar_with(
     k: &Kernel,
     role: &mut Vec<Op>,
@@ -5155,7 +5077,6 @@ fn scalar_with(
 
 /// Emit the value `value` into `dest`; `scratch` supplies the temporaries a
 /// right-hand operand needs.
-#[allow(clippy::too_many_arguments)]
 fn eval(
     k: &Kernel,
     role: &mut Vec<Op>,
@@ -5579,7 +5500,7 @@ fn rsqrt_body(
     // `_init_sqrt_`'s accurate-mode constants.
     const MAGIC: u32 = 0x5f11_10a0;
     const P1: f32 = 2.2825186;
-    const P2: f32 = 2.2533049;
+    const P2: f32 = 2.253_305;
     const INF_BITS: u32 = 0x7f80_0000;
     const NAN_BITS: u32 = 0x7fc0_0000;
     debug_assert!(la.0 < 2, "the body's scratch lanes start at 2");
@@ -5671,9 +5592,9 @@ fn reciprocal_body(
     const MANT: u32 = 0x007f_ffff;
     const NEG_ONE: u32 = 0xbf80_0000;
     const EMASK: u32 = 0xff80_0000;
-    const K0: f32 = 0.323_232_501_745_224;
-    const K1: f32 = 1.454_545_974_731_445_3;
-    const K2: f32 = 2.121_212_482_452_392_6;
+    const K0: f32 = 0.323_232_5;
+    const K1: f32 = 1.454_546;
+    const K2: f32 = 2.121_212_5;
     const ABS: u32 = 0x7fff_ffff;
     const SIGN: u32 = 0x8000_0000;
     let (neg, tmp, est, scale, t) = (LRegId(2), LRegId(3), LRegId(4), LRegId(5), LRegId(6));
@@ -6010,7 +5931,7 @@ fn mod_body(role: &mut Vec<Op>) {
     // updated, exactly as `v_elseif` does.
     role.push(Op::LaneConst { lreg: u, bits: 0 });
     sfp_lt(role, x, u, y);
-    role.push(Op::sfp_iadd((-1i32 & 0xfff) as u32, x, s, IADD_ARG_IMM | IADD_CC_NONE));
+    role.push(Op::sfp_iadd(0xfff, x, s, IADD_ARG_IMM | IADD_CC_NONE));
     sfp_lt(role, s, u, u);
     role.push(Op::binary_sfp(BinarySfpOp::BitAnd, y, u, y));
     role.push(Op::binary_sfp(BinarySfpOp::IAdd, x, b, s));
@@ -6184,10 +6105,7 @@ fn strip_run(k: &Kernel, cb: OpId, pages: u32, banks: u32) -> Option<Strip> {
                 if !span.is_whole() || !matches!(access_shape(shape), Ok(RegShape::Tile)) {
                     return None;
                 }
-                let Some(page) = k.const_i32(dst_offset) else {
-                    return None;
-                };
-                let page = u32::try_from(page).ok()?;
+                let page = u32::try_from(k.const_i32(dst_offset)?).ok()?;
                 if page >= pages || writes.insert(page, (at, src_offset)).is_some() {
                     return None;
                 }
@@ -6862,7 +6780,6 @@ fn const_residue(k: &Kernel, value: OpId, modulus: i32) -> Option<i32> {
     }
 }
 
-#[allow(clippy::too_many_arguments)]
 fn copy_to(
     k: &Kernel,
     plan: &Plan,
@@ -6997,7 +6914,7 @@ fn copy_to(
     // this core's own coordinate, because the program is one text; a whole-grid
     // span emits no test at all, which is what every copy that does not name one
     // gets. See [`span_cond`].
-    let inside = span_cond(k, &plan, &param, &loops, &m.cbs, &mut ops, &mut pool, span)?;
+    let inside = span_cond(k, plan, param, loops, &m.cbs, &mut ops, &mut pool, span)?;
     if let Some(cond) = inside {
         ops.push(Op::IfNonZero { cond });
         pool.give(cond);
@@ -7174,7 +7091,6 @@ fn copy_to(
 /// (mine < b)`, two signed compares against small literals. It uses registers
 /// only — a copy has no site block to spill into, and a span names at most two
 /// bounds — and gives every register back except the one it returns.
-#[allow(clippy::too_many_arguments)]
 /// One stripped block as the reader's program: one request per channel, of the
 /// channel's whole run, into the block's channel-major pages.
 ///
@@ -7187,7 +7103,6 @@ fn copy_to(
 /// first page through the launch's bank table, so the address arithmetic keeps
 /// tt-metal's `get_addr` shape: the page picks the channel and its stripe,
 /// then the page size scales the stripe (`dataflow_api_addrgen.h:289-303`).
-#[allow(clippy::too_many_arguments)]
 fn strip_to(
     k: &Kernel,
     plan: &Plan,
@@ -7611,7 +7526,6 @@ fn within(ops: &mut Vec<Op>, pool: &mut Pool, sbase: u8, v_at: u32, lo_at: u32, 
 /// The first and last coordinate an extent names, into the site's scratch:
 /// `Whole` is the launch grid's own extent, `At` is one coordinate, `Range` is
 /// `a .. b - 1`.
-#[allow(clippy::too_many_arguments)]
 fn extent_bounds(
     k: &Kernel,
     plan: &Plan,
@@ -7692,8 +7606,6 @@ fn extent_bounds(
 ///
 /// The leader's own page is not a recipient (`BRCST_SRC_INCLUDE` clear): it
 /// already holds what its read brought.
-#[allow(clippy::too_many_arguments)]
-#[allow(clippy::too_many_arguments)]
 fn expand_to(
     k: &Kernel,
     plan: &Plan,
@@ -8507,7 +8419,6 @@ impl RequestPlan {
 /// `value` holds the unit's index in the access's units; it is consumed (its
 /// register comes back in the pool). The parameter side is gathered, the cb
 /// side is not.
-#[allow(clippy::too_many_arguments)]
 fn narrow_pair(
     ops: &mut Vec<Op>,
     pool: &mut Pool,
@@ -8524,7 +8435,7 @@ fn narrow_pair(
     target: Target,
     plan: Option<&RequestPlan>,
 ) -> Result<(), ttStatus> {
-    let el = u32::from(dtype.bytes());
+    let el = dtype.bytes();
     // A request's two addresses must be congruent mod 64 for a read
     // (tt-isa's `dm::error::ALIGNMENT`, `dram::ALIGN`). A row's half is sixteen
     // elements: 64 bytes of f32, always 64-aligned, but 32 bytes of bf16, whose
@@ -8545,7 +8456,7 @@ fn narrow_pair(
     let half = 16 * el;
     // One face run's length: `m` rows of half-rows, 64 B a row for f32 and
     // 32 B for bf16. A single row (`run == 1`) keeps today's 64/32 bytes.
-    let run_bytes = u32::from(run).checked_mul(half).ok_or(ttStatus::TT_ERROR_NOC_REQUEST_BYTES)?;
+    let run_bytes = run.checked_mul(half).ok_or(ttStatus::TT_ERROR_NOC_REQUEST_BYTES)?;
     /// `out = ((in % 32) / 16) * b + ((in % 32) % 16) * c` — the byte of row
     /// `in` inside its page: the tiled order's face and element placement. The
     /// page itself is `in / 32`, kept separate so the page index stays small
@@ -8831,7 +8742,6 @@ fn expand_block_addr(
 /// `cb_offset` is that span as a byte offset added to the page pointer: a
 /// whole page per lane for a tile unit, and the unit's own row (or its place in
 /// the contiguous page) for a narrow one.
-#[allow(clippy::too_many_arguments)]
 fn emit_request(
     ops: &mut Vec<Op>,
     pool: &mut Pool,
@@ -9424,7 +9334,6 @@ fn matmul_tile_mop(
 /// column tiles from the single base written here. `_llk_math_matmul_(idst,
 /// ct_dim, rt_dim)` then writes one `MOP` per output tile, `set_dst_write_addr`
 /// first (`llk_math_matmul.h:940-1032`).
-#[allow(clippy::too_many_arguments)]
 fn matmul_block_mop(
     m: &mut Kernel,
     cb_a: CbId,
@@ -9616,7 +9525,6 @@ fn matmul_block_mop(
 
 /// One tile of a `matmul`: the recorded sixteen-`MVMUL` template, run by the
 /// math `MOP` (`matmul_tile_mop`).
-#[allow(clippy::too_many_arguments)]
 fn matmul_tile(
     m: &mut Kernel,
     cb_a: CbId,

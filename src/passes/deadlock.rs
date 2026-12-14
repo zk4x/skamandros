@@ -282,11 +282,11 @@ impl Role {
                         None => self.pc += 1,
                     }
                 }
-                return true;
+                true
             }
             Op::EndIf => {
                 self.pc += 1;
-                return true;
+                true
             }
             Op::Loop { count } => {
                 if count == 0 {
@@ -541,7 +541,7 @@ impl Pace {
         }
         let mut cbs = BTreeMap::new();
         for (cb, info) in m.cbs.iter() {
-            let pages = u32::try_from(info.len).unwrap_or(0);
+            let pages = info.len;
             cbs.insert(cb.0, CbCounters { pages, received: carried.get(&cb.0).copied().unwrap_or(0), acked: 0 });
         }
         let mut sems = BTreeMap::new();
@@ -785,22 +785,25 @@ impl Kernel {
     }
 }
 fn stalled_of(m: &Kernel) -> Result<(), Vec<(Core, Option<Op>)>> {
-    let (done, blocked, _, roles) = drive(m, symbolic_trips(m));
-    if done {
+    let result = drive(m, symbolic_trips(m));
+    if result.finished {
         return Ok(());
     }
-    report_waits(&roles);
-    Err(blocked)
+    report_waits(&result.roles);
+    Err(result.blocked)
+}
+
+/// What one role simulation run ended in: whether every role ran to its end,
+/// each unfinished role's current op, and the stalled role programs (the pc every role stopped at, which is what [`report_waits`]
+/// must read — a fresh [`Role::new`] sits at pc 0 and names the wrong ops).
+struct Drive {
+    finished: bool,
+    blocked: Vec<(Core, Option<Op>)>,
+    roles: Vec<Role>,
 }
 
 /// Step the roles to completion or to a no-progress pass.
-///
-/// `(finished, blocked, state, roles)`: `finished` is true when every role ran
-/// to its end; otherwise `blocked` names each unfinished role's current op,
-/// `state` is the pace at that instant, and `roles` are the stalled role
-/// programs (the pc every role stopped at, which is what [`report_waits`] must
-/// read — a fresh [`Role::new`] sits at pc 0 and names the wrong ops).
-fn drive(m: &Kernel, reg_trips: u32) -> (bool, Vec<(Core, Option<Op>)>, Pace, Vec<Role>) {
+fn drive(m: &Kernel, reg_trips: u32) -> Drive {
     let cores = [Core::Reader, Core::Unpack, Core::Math, Core::Pack, Core::Writer];
     let mut roles: Vec<Role> = cores.iter().map(|&c| Role::new(m, c, reg_trips)).collect();
     let mut pace = Pace::new(m);
@@ -841,7 +844,7 @@ fn drive(m: &Kernel, reg_trips: u32) -> (bool, Vec<(Core, Option<Op>)>, Pace, Ve
             }
         }
         if roles.iter().all(|r| r.done) {
-            return (true, Vec::new(), pace, roles);
+            return Drive { finished: true, blocked: Vec::new(), roles };
         }
         if !progress {
             let blocked: Vec<(Core, Option<Op>)> =
@@ -857,7 +860,7 @@ fn drive(m: &Kernel, reg_trips: u32) -> (bool, Vec<(Core, Option<Op>)>, Pace, Ve
                     }
                 }
             }
-            return (false, blocked, pace, roles);
+            return Drive { finished: false, blocked, roles };
         }
     }
     eprintln!(
@@ -865,7 +868,7 @@ fn drive(m: &Kernel, reg_trips: u32) -> (bool, Vec<(Core, Option<Op>)>, Pace, Ve
          role's end; this is the model's bound, not a program that stalls"
     );
     let blocked: Vec<(Core, Option<Op>)> = roles.iter().map(|r| (r.core, r.current())).collect();
-    (false, blocked, pace, roles)
+    Drive { finished: false, blocked, roles }
 }
 
 /// Trips the model gives one runtime-bound loop.
@@ -883,7 +886,7 @@ fn drive(m: &Kernel, reg_trips: u32) -> (bool, Vec<(Core, Option<Op>)>, Pace, Ve
 fn symbolic_trips(m: &Kernel) -> u32 {
     let pages = m.cbs.iter().map(|(_, info)| info.len).max().unwrap_or(1);
     let max_sem = u32::from(tt_isa::arch::blackhole::sync::MAX_VALUE);
-    u32::try_from(pages).unwrap_or(u32::MAX).max(max_sem) + 1
+    pages.max(max_sem) + 1
 }
 
 /// Refuse a machine kernel whose launch cannot finish.
@@ -953,14 +956,13 @@ fn check_niu_barriers(m: &Kernel) -> Result<(), ttStatus> {
                         return Err(ttStatus::TT_ERROR_CB_DEADLOCK);
                     }
                 }
-                Op::NiuWritesFlushed { issued: r, .. } => {
-                    if core != Core::Writer || r != reg::S5 || pending {
+                Op::NiuWritesFlushed { issued: r, .. }
+                    if (core != Core::Writer || r != reg::S5 || pending) => {
                         eprintln!(
                             "skamandros: NIU barrier deadlock: {core:?}: {op:?} counts an issue the NIU was never asked for, so its target never moves"
                         );
                         return Err(ttStatus::TT_ERROR_CB_DEADLOCK);
                     }
-                }
                 _ => {}
             }
         }

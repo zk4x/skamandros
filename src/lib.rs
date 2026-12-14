@@ -9,6 +9,7 @@
 //! and the card wrapper use to refuse a wedged board and to clear it only on the
 //! caller's confirmation.
 #![allow(non_snake_case)] // the C ABI's names are the caller's, not Rust's.
+#![allow(clippy::too_many_arguments)]
 
 #[macro_use]
 mod fail;

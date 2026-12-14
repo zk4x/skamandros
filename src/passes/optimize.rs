@@ -73,6 +73,96 @@ enum EdgeKind {
     Wrap,
 }
 
+/// One reuse semaphore entry: an ordered [`Edge`], the post position after the
+/// slot's last reader, and the take position before the same slot's next
+/// writer (both already through `post_at`/`take_at` where that applies).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+struct SemaphoreEntry {
+    edge: Edge,
+    post: usize,
+    take: usize,
+}
+
+/// One data semaphore entry: an ordered [`Edge`], its post and take positions,
+/// and the write position (`epoch`) whose published data the entry carries.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+struct DataEntry {
+    edge: Edge,
+    post: usize,
+    take: usize,
+    epoch: usize,
+}
+
+/// A loop body or scope span: the region the position-based ranking keys on.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+struct Window {
+    start: usize,
+    end: usize,
+}
+
+/// The rank of one data post's epoch on its edge within its scope: `n` is the
+/// rank of the epoch's post in that scope (the n-th post of that edge there).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+struct RankEntry {
+    epoch: usize,
+    scope: Option<Window>,
+    rank: usize,
+}
+
+/// A counted post: the edge, its scope, the position it posts at, and its rank
+/// among the distinct posts of that edge and scope.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+struct CountedEntry {
+    edge: Edge,
+    scope: Option<Window>,
+    post: usize,
+    rank: usize,
+}
+
+/// How many tokens an edge/scope pair has accumulated: posts so far in
+/// `paced_counts`, takes seen so far in `taken`/`paced_seen`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+struct PacedEntry {
+    edge: Edge,
+    scope: Option<Window>,
+    count: usize,
+}
+
+/// A data post already published: the edge, its scope, and the position the
+/// (single, collapsed) post op goes at.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct PostedEntry {
+    edge: Edge,
+    scope: Option<Window>,
+    at: usize,
+}
+
+/// One write epoch of one `DstId` section: the writer and the position of its
+/// write, and per reader role the first and last read position in the epoch.
+#[derive(Debug)]
+struct Epoch {
+    writer: Core,
+    write_at: usize,
+    readers: Vec<ReaderEntry>,
+}
+
+/// One reader role of an [`Epoch`]: `first` is the position of its first read
+/// (the take side of the edge), `last` the position of its last read (the post
+/// side, and the reuse edge's post when the next epoch overwrites the slot).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct ReaderEntry {
+    role: Core,
+    first: usize,
+    last: usize,
+}
+
+/// The result of [`select_l1_semaphore`]: the edges the Sync Unit keeps and
+/// the carried entries whose handshakes move to L1 words.
+struct L1Selection {
+    edges: Vec<Edge>,
+    carries: Vec<SemaphoreEntry>,
+}
+
 /// The role semaphores over the `DstId` slots.
 ///
 /// The hardware has no `DstId` lock: the Sync Unit holds eight flat 4-bit
@@ -142,8 +232,8 @@ fn exec_profile(ops: &[(Core, Op)]) -> BTreeMap<Core, Vec<u128>> {
 }
 
 /// Which over-capacity edges the L1-word l1_semaphore holds, and the word each of
-/// their semaphores owns: `(edge, post site, take site)`, the sites being the
-/// `post_at`/`take_at` insert positions.
+/// their semaphores owns: one [`SemaphoreEntry`] per carried edge entry (the
+/// post/take sites being the `post_at`/`take_at` insert positions).
 ///
 /// The old rule runs first, in the old order: a body the one-word l1_semaphore
 /// moved keeps its edge (and its single word) bit for bit. Past that, any
@@ -152,32 +242,32 @@ fn exec_profile(ops: &[(Core, Op)]) -> BTreeMap<Core, Vec<u128>> {
 /// the Sync Unit, the words they need, and the l1_semaphore's capacity.
 fn select_l1_semaphore(
     edges: &[Edge],
-    semaphores: &[(Edge, usize, usize)],
-    data: &[(Edge, usize, usize, usize)],
+    semaphores: &[SemaphoreEntry],
+    data: &[DataEntry],
     free_len: usize,
     post_at: &dyn Fn(usize) -> usize,
     take_at: &dyn Fn(usize) -> usize,
-) -> Result<(Vec<Edge>, Vec<(Edge, usize, usize)>), ttStatus> {
+) -> Result<L1Selection, ttStatus> {
     let excess = edges.len().saturating_sub(free_len);
     let mut l1_semaphore_edges: Vec<Edge> = Vec::new();
-    let mut carries: Vec<(Edge, usize, usize)> = Vec::new();
+    let mut carries: Vec<SemaphoreEntry> = Vec::new();
     if excess == 0 {
-        return Ok((l1_semaphore_edges, carries));
+        return Ok(L1Selection { edges: l1_semaphore_edges, carries });
     }
     for edge in edges {
         if l1_semaphore_edges.len() >= excess {
             break;
         }
         if edge.kind == EdgeKind::Semaphore
-            && semaphores.iter().filter(|(e, _, _)| e == edge).count() == 1
-            && !data.iter().any(|(e, _, _, _)| e == edge)
+            && semaphores.iter().filter(|entry| entry.edge == *edge).count() == 1
+            && !data.iter().any(|entry| entry.edge == *edge)
         {
             l1_semaphore_edges.push(*edge);
         }
     }
     if l1_semaphore_edges.len() < excess {
         let words_on = |edge: &Edge| -> usize {
-            semaphores.iter().filter(|(e, _, _)| e == edge).count() + data.iter().filter(|(e, _, _, _)| e == edge).count()
+            semaphores.iter().filter(|entry| entry.edge == *edge).count() + data.iter().filter(|entry| entry.edge == *edge).count()
         };
         let mut rest: Vec<(usize, Edge)> =
             edges.iter().copied().filter(|edge| !l1_semaphore_edges.contains(edge)).map(|edge| (words_on(&edge), edge)).collect();
@@ -186,14 +276,14 @@ fn select_l1_semaphore(
             l1_semaphore_edges.push(edge);
         }
     }
-    for &(edge, post, take) in semaphores {
-        if l1_semaphore_edges.contains(&edge) {
-            carries.push((edge, post_at(post), take_at(take)));
+    for entry in semaphores {
+        if l1_semaphore_edges.contains(&entry.edge) {
+            carries.push(SemaphoreEntry { edge: entry.edge, post: post_at(entry.post), take: take_at(entry.take) });
         }
     }
-    for &(edge, post, take, _) in data {
-        if l1_semaphore_edges.contains(&edge) {
-            carries.push((edge, post_at(post), take_at(take)));
+    for entry in data {
+        if l1_semaphore_edges.contains(&entry.edge) {
+            carries.push(SemaphoreEntry { edge: entry.edge, post: post_at(entry.post), take: take_at(entry.take) });
         }
     }
     let cap = crate::passes::lower::L1_SEMS.saturating_sub(crate::passes::lower::L1_SEMS_RESERVED);
@@ -201,18 +291,18 @@ fn select_l1_semaphore(
         for (i, e) in edges.iter().enumerate() {
             eprintln!("SKAM_EDGES_OVER sem{i} = {e:?}");
         }
-        for (edge, post, take) in semaphores {
-            eprintln!("SKAM_EDGES_OVER semaphore {edge:?} post@{post} take@{take}");
+        for entry in semaphores {
+            eprintln!("SKAM_EDGES_OVER semaphore {:?} post@{} take@{}", entry.edge, entry.post, entry.take);
         }
-        for (edge, post, take, epoch) in data {
-            eprintln!("SKAM_EDGES_OVER data {edge:?} post@{post} take@{take} epoch@{epoch}");
+        for entry in data {
+            eprintln!("SKAM_EDGES_OVER data {:?} post@{} take@{} epoch@{}", entry.edge, entry.post, entry.take, entry.epoch);
         }
         return Err(crate::status::internal_bug(format_args!(
             "reg_sync: {excess} edge(s) over the Sync Unit's {free_len} need {} L1 words, more than the {cap} L1 semaphores after the reserve",
             carries.len()
         )));
     }
-    Ok((l1_semaphore_edges, carries))
+    Ok(L1Selection { edges: l1_semaphore_edges, carries })
 }
 
 /// The initial credit a loop-wrap semaphore needs: the largest number of takes
@@ -507,7 +597,7 @@ impl Kernel {
         let hoist_end = |writer: usize, reader: usize| -> usize {
             let mut bodies: Vec<(usize, usize)> =
                 levels.iter().filter(|(start, end)| *start < writer && writer < *end).copied().collect();
-            bodies.sort_by(|a, b| b.0.cmp(&a.0));
+            bodies.sort_by_key(|b| std::cmp::Reverse(b.0));
             match bodies.into_iter().find(|(start, end)| !(*start < reader && reader < *end)) {
                 Some((_, end)) => end + 1,
                 None => writer + 1,
@@ -524,7 +614,7 @@ impl Kernel {
             // every body above it holds the writer too and is filtered out, so the
             // outermost remaining body is still the one nested directly in the
             // writer's body -- the once-per-semaphore placement it always had.
-            bodies.sort_by(|a, b| a.0.cmp(&b.0));
+            bodies.sort_by_key(|a| a.0);
             match bodies.into_iter().find(|(start, end)| !(*start < writer && writer < *end)) {
                 Some((start, _)) => start,
                 None => reader,
@@ -552,7 +642,7 @@ impl Kernel {
             let want_count = exec[&consumer][take];
             let mut bodies: Vec<(usize, usize)> =
                 levels.iter().filter(|(start, end)| *start < writer && writer < *end).copied().collect();
-            bodies.sort_by(|a, b| b.0.cmp(&a.0));
+            bodies.sort_by_key(|b| std::cmp::Reverse(b.0));
             bodies
                 .into_iter()
                 .map(|(_, end)| end + 1)
@@ -560,8 +650,12 @@ impl Kernel {
                 .find(|at| runtime_depth(*at) == want_depth && exec[&producer][*at] == want_count)
         };
         // The innermost body containing `at`.
-        let scope = |at: usize| -> Option<(usize, usize)> {
-            levels.iter().filter(|(start, end)| *start < at && at < *end).max_by_key(|(start, _)| *start).copied()
+        let scope = |at: usize| -> Option<Window> {
+            levels
+                .iter()
+                .filter(|(start, end)| *start < at && at < *end)
+                .max_by_key(|(start, _)| *start)
+                .map(|(start, end)| Window { start: *start, end: *end })
         };
         // Edges are keyed by role pair and kind alone: see `Edge::stream`. Every
         // section of every body of one pair is the same counting semaphore.
@@ -571,10 +665,10 @@ impl Kernel {
         // consumer's take count must match them (see below); a reuse or deadlock semaphore
         // is one post and one take, in role order, and its take waits for the post
         // of its own slot (see below).
-        let mut data: Vec<(Edge, usize, usize, usize)> = Vec::new();
-        // `(edge, post position, take position)`: a post after the slot's last
-        // reader and the take before the same slot's next writer.
-        let mut semaphores: Vec<(Edge, usize, usize)> = Vec::new();
+        let mut data: Vec<DataEntry> = Vec::new();
+        // A [`SemaphoreEntry`]: a post after the slot's last reader and the take
+        // before the same slot's next writer.
+        let mut semaphores: Vec<SemaphoreEntry> = Vec::new();
         for events in &touches {
             // One epoch per write: the data an epoch publishes is what the reads
             // that follow it (before the next write) consume. Every reader is
@@ -584,19 +678,20 @@ impl Kernel {
             // thread), or the next unpacker write overwrites the slot while that
             // read is still in flight. Only the data semaphore needs the reader on a
             // different thread.
-            let mut epochs: Vec<((Core, usize), Vec<(Core, usize, usize)>)> = Vec::new();
+            let mut epochs: Vec<Epoch> = Vec::new();
             for &Access { at, role, write } in events {
                 if write {
-                    epochs.push(((role, at), Vec::new()));
-                } else if let Some((_, readers)) = epochs.last_mut() {
-                    match readers.iter_mut().find(|r| r.0 == role) {
-                        Some(r) => r.2 = at,
-                        None => readers.push((role, at, at)),
+                    epochs.push(Epoch { writer: role, write_at: at, readers: Vec::new() });
+                } else if let Some(epoch) = epochs.last_mut() {
+                    match epoch.readers.iter_mut().find(|r| r.role == role) {
+                        Some(r) => r.last = at,
+                        None => epoch.readers.push(ReaderEntry { role, first: at, last: at }),
                     }
                 }
             }
-            for (n, ((writer, write_at), readers)) in epochs.iter().enumerate() {
-                for &(reader, first, _) in readers {
+            for (n, epoch) in epochs.iter().enumerate() {
+                let Epoch { writer, write_at, readers } = epoch;
+                for &ReaderEntry { role: reader, first, .. } in readers {
                     if reader == *writer {
                         // A read on the writer's own thread is ordered by that
                         // stream and needs no semaphore.
@@ -604,12 +699,12 @@ impl Kernel {
                     }
                     let take = hoist_begin(*write_at, first);
                     if let Some(post) = place_post(*write_at, first, take, *writer, reader) {
-                        data.push((
-                            Edge { producer: *writer, consumer: reader, kind: EdgeKind::Semaphore, stream: stream_of(post) },
+                        data.push(DataEntry {
+                            edge: Edge { producer: *writer, consumer: reader, kind: EdgeKind::Semaphore, stream: stream_of(post) },
                             post,
                             take,
-                            *write_at,
-                        ));
+                            epoch: *write_at,
+                        });
                     }
                 }
                 // The reuse edge: a slot written again in the next epoch must not be
@@ -631,8 +726,8 @@ impl Kernel {
                 // epilogue's `dst0`) came back as page 2's value because the
                 // epilogue's unpack wrote `dst0` while the loop's last trip still
                 // owed its `dst0` to the packer.
-                if let Some(((next_writer, next_write), _)) = epochs.get(n + 1) {
-                    for &(reader, _, last) in readers {
+                if let Some(Epoch { writer: next_writer, write_at: next_write, .. }) = epochs.get(n + 1) {
+                    for &ReaderEntry { role: reader, last, .. } in readers {
                         if reader == *next_writer {
                             continue;
                         }
@@ -643,7 +738,7 @@ impl Kernel {
                             stream: stream_of(*next_write),
                         };
                         if scope(last) == scope(*next_write) {
-                            semaphores.push((edge, last + 1, *next_write));
+                            semaphores.push(SemaphoreEntry { edge, post: last + 1, take: *next_write });
                         } else {
                             // A cross-body epoch: the reader is inside a loop
                             // and the next writer follows it. Emit the edge only
@@ -654,7 +749,7 @@ impl Kernel {
                             // level, so both run once.
                             let take = hoist_begin(last, *next_write);
                             if let Some(post) = place_post(last, *next_write, take, reader, *next_writer) {
-                                semaphores.push((edge, post, take));
+                                semaphores.push(SemaphoreEntry { edge, post, take });
                             }
                         }
                     }
@@ -752,7 +847,7 @@ impl Kernel {
                         w.at
                     )));
                 }
-                semaphores.push((edge, r.at + 1, take));
+                semaphores.push(SemaphoreEntry { edge, post: r.at + 1, take });
             }
         }
         // One semaphore, however many bodies name it. Nested loops report the same
@@ -772,7 +867,7 @@ impl Kernel {
         // producer a few iterations in. Sorted by post, the innermost body's post is
         // the first of the group, and that is the one `take_at`/`post_at` keep.
         let mut paired: BTreeSet<(Edge, usize)> = BTreeSet::new();
-        semaphores.retain(|(edge, _, take)| paired.insert((*edge, *take)));
+        semaphores.retain(|entry| paired.insert((entry.edge, entry.take)));
         // Math and Pack already carry tt-metal's section protocol in the IR:
         // `MathLock`/`MathUnlock`/`PackLock`/`PackRelease` are
         // `tile_regs_acquire`/`commit`/`wait`/`release` on the one
@@ -785,8 +880,8 @@ impl Kernel {
         // any launch long enough to reach the cap. Drop them and keep the lock.
         let math_pack =
             |edge: &Edge| matches!((edge.producer, edge.consumer), (Core::Math, Core::Pack) | (Core::Pack, Core::Math));
-        data.retain(|(edge, _, _, _)| !math_pack(edge));
-        semaphores.retain(|(edge, _, _)| !math_pack(edge));
+        data.retain(|entry| !math_pack(&entry.edge));
+        semaphores.retain(|entry| !math_pack(&entry.edge));
         // Edges are keyed by role pair and kind alone (see `Edge::stream`), which
         // is metalium-rs's channel: a counting semaphore per pair whose credits are
         // the sections in flight (`crates/tt-kernels/src/channel.rs:1-30`, and
@@ -817,27 +912,27 @@ impl Kernel {
         // posts. A body with more live sections than `DstId` slots is refused in
         // allocation instead.
         let mut reuse: Vec<(Edge, usize, u8)> = Vec::new();
-        for &(edge, post, _) in &semaphores {
-            if edge.kind != EdgeKind::Wrap {
+        for entry in &semaphores {
+            if entry.edge.kind != EdgeKind::Wrap {
                 continue;
             }
-            match reuse.iter_mut().find(|(e, _, _)| *e == edge) {
+            match reuse.iter_mut().find(|(e, _, _)| *e == entry.edge) {
                 Some(count) => count.2 = count.2.saturating_add(1),
-                None => reuse.push((edge, post, 1)),
+                None => reuse.push((entry.edge, entry.post, 1)),
             }
         }
         if data.is_empty() && semaphores.is_empty() {
             return Ok(());
         }
         let mut edges: Vec<Edge> = Vec::new();
-        for &(edge, _, _, _) in &data {
-            if !edges.contains(&edge) {
-                edges.push(edge);
+        for entry in &data {
+            if !edges.contains(&entry.edge) {
+                edges.push(entry.edge);
             }
         }
-        for &(edge, _, _) in &semaphores {
-            if !edges.contains(&edge) {
-                edges.push(edge);
+        for entry in &semaphores {
+            if !edges.contains(&entry.edge) {
+                edges.push(entry.edge);
             }
         }
         edges.sort_unstable();
@@ -845,7 +940,7 @@ impl Kernel {
         // semaphore (`lower::LOCK_SEMS`), so no semaphore may be laid over it.
         let reserved = crate::passes::lower::LOCK_SEMS;
         let mut free: Vec<u8> = Vec::new();
-        for candidate in 0..tt_isa::arch::blackhole::sync::Semaphore::COUNT as u8 {
+        for candidate in 0..tt_isa::arch::blackhole::sync::Semaphore::COUNT {
             if !reserved.iter().any(|(sem, _)| *sem == candidate) {
                 free.push(candidate);
             }
@@ -864,7 +959,8 @@ impl Kernel {
         // batched waits. The selection prefers the edges with the fewest semaphores
         // so the cheapest edge is the one moved.
         let excess = edges.len().saturating_sub(free.len());
-        let (l1_semaphore_edges, carries) = select_l1_semaphore(&edges, &semaphores, &data, free.len(), &post_at, &take_at)?;
+        let L1Selection { edges: l1_semaphore_edges, carries } =
+            select_l1_semaphore(&edges, &semaphores, &data, free.len(), &post_at, &take_at)?;
         if excess > 0 && self.l1_sem_base == 0 {
             return Err(crate::status::internal_bug(
                 "reg_sync: an edge needs the L1 l1_semaphore, but the arena never placed its words",
@@ -880,18 +976,18 @@ impl Kernel {
             let at_word = |edge: Edge, post: usize, take: usize| -> u8 {
                 carries
                     .iter()
-                    .position(|&(e, p, t)| e == edge && p == post && t == take)
+                    .position(|entry| entry.edge == edge && entry.post == post && entry.take == take)
                     .map(|i| i as u8)
                     .expect("a carried semaphore owns a l1_semaphore word")
             };
-            for (i, &(edge, post, take)) in semaphores.iter().enumerate() {
-                if l1_semaphore_edges.contains(&edge) {
-                    semaphore_word[i] = Some(at_word(edge, post_at(post), take_at(take)));
+            for (i, entry) in semaphores.iter().enumerate() {
+                if l1_semaphore_edges.contains(&entry.edge) {
+                    semaphore_word[i] = Some(at_word(entry.edge, post_at(entry.post), take_at(entry.take)));
                 }
             }
-            for (i, &(edge, post, take, _)) in data.iter().enumerate() {
-                if l1_semaphore_edges.contains(&edge) {
-                    data_word[i] = Some(at_word(edge, post_at(post), take_at(take)));
+            for (i, entry) in data.iter().enumerate() {
+                if l1_semaphore_edges.contains(&entry.edge) {
+                    data_word[i] = Some(at_word(entry.edge, post_at(entry.post), take_at(entry.take)));
                 }
             }
         }
@@ -899,14 +995,14 @@ impl Kernel {
             for (i, e) in sync_edges.iter().enumerate() {
                 eprintln!("SKAM_EDGES sem{} = {e:?}", free[i]);
             }
-            for (i, &(e, _, _)) in carries.iter().enumerate() {
-                eprintln!("SKAM_EDGES l1{i} at {:#x} = {e:?}", l1_at(i as u8));
+            for (i, entry) in carries.iter().enumerate() {
+                eprintln!("SKAM_EDGES l1{i} at {:#x} = {:?}", l1_at(i as u8), entry.edge);
             }
-            for (edge, post, take) in &semaphores {
-                eprintln!("SKAM_EDGES semaphore {edge:?} post@{post} take@{take}");
+            for entry in &semaphores {
+                eprintln!("SKAM_EDGES semaphore {:?} post@{} take@{}", entry.edge, entry.post, entry.take);
             }
-            for (edge, post, take, epoch) in &data {
-                eprintln!("SKAM_EDGES data {edge:?} post@{post} take@{take} epoch@{epoch}");
+            for entry in &data {
+                eprintln!("SKAM_EDGES data {:?} post@{} take@{} epoch@{}", entry.edge, entry.post, entry.take, entry.epoch);
             }
         }
         let sem = |edge: Edge| -> Result<u8, ttStatus> {
@@ -940,7 +1036,7 @@ impl Kernel {
         //
         // The rank of each data post on its edge within its body: the n-th post of
         // that edge in that scope.
-        let mut rank: Vec<(usize, Option<(usize, usize)>, usize)> = Vec::new();
+        let mut rank: Vec<RankEntry> = Vec::new();
         // Ranked by *distinct* posting position, because the posts below collapse
         // two posts at one position into one publish (the token carries no
         // identity). Ranking every post while publishing one per position gave a
@@ -948,53 +1044,53 @@ impl Kernel {
         // and the Sync Unit's four-bit count then stalled the producer once enough
         // output blocks had gone by -- a hang the simulator, whose `SEMPOST` into a
         // full semaphore is only verified, never shows.
-        let mut counted: Vec<(Edge, Option<(usize, usize)>, usize, usize)> = Vec::new();
-        let mut data_posts: Vec<&(Edge, usize, usize, usize)> = data.iter().collect();
-        data_posts.sort_by_key(|(_, post, _, _)| *post);
-        for (edge, post, _, epoch) in &data_posts {
-            let at = scope(*post);
-            let where_ = post_at(*post);
-            let n = match counted.iter().find(|(e, s, p, _)| e == edge && *s == at && *p == where_) {
-                Some(k) => k.3,
+        let mut counted: Vec<CountedEntry> = Vec::new();
+        let mut data_posts: Vec<&DataEntry> = data.iter().collect();
+        data_posts.sort_by_key(|entry| entry.post);
+        for entry in data_posts {
+            let at = scope(entry.post);
+            let where_ = post_at(entry.post);
+            let n = match counted.iter().find(|c| c.edge == entry.edge && c.scope == at && c.post == where_) {
+                Some(k) => k.rank,
                 None => {
-                    let n = counted.iter().filter(|(e, s, _, _)| e == edge && *s == at).count() + 1;
-                    counted.push((*edge, at, where_, n));
+                    let n = counted.iter().filter(|c| c.edge == entry.edge && c.scope == at).count() + 1;
+                    counted.push(CountedEntry { edge: entry.edge, scope: at, post: where_, rank: n });
                     n
                 }
             };
-            rank.push((*epoch, at, n));
+            rank.push(RankEntry { epoch: entry.epoch, scope: at, rank: n });
         }
-        let mut taken: Vec<(Edge, Option<(usize, usize)>, usize)> = Vec::new();
+        let mut taken: Vec<PacedEntry> = Vec::new();
         let mut data_order: Vec<usize> = (0..data.len()).collect();
-        data_order.sort_by_key(|i| data[*i].2);
+        data_order.sort_by_key(|i| data[*i].take);
         let mut inserts: Vec<(usize, (Core, Op))> = Vec::new();
         for &di in &data_order {
-            let (edge, post, take, epoch) = data[di];
+            let entry = data[di];
             // A carried semaphore owns its word: one wait on the word of the take's
             // own post. Posts on the edge run in the producer's stream order and
             // earlier takes already waited on earlier words, so one wait covers
             // the batched rank the Sync Unit would count.
             if let Some(word) = data_word[di] {
-                inserts.push((take_at(take), (edge.consumer, l1_take_op(l1_at(word)))));
+                inserts.push((take_at(entry.take), (entry.edge.consumer, l1_take_op(l1_at(word)))));
                 continue;
             }
-            let at = scope(take);
-            let hops = post == epoch + 1 && scope(epoch) == at;
+            let at = scope(entry.take);
+            let hops = entry.post == entry.epoch + 1 && scope(entry.epoch) == at;
             let need = if hops {
-                rank.iter().find(|(e, s, _)| e == &epoch && *s == at).map(|(_, _, n)| *n).unwrap_or(1)
+                rank.iter().find(|r| r.epoch == entry.epoch && r.scope == at).map(|r| r.rank).unwrap_or(1)
             } else {
                 1
             };
-            let seen = match taken.iter().position(|(e, s, _)| e == &edge && *s == at) {
-                Some(i) => &mut taken[i].2,
+            let seen = match taken.iter().position(|t| t.edge == entry.edge && t.scope == at) {
+                Some(i) => &mut taken[i].count,
                 None => {
-                    taken.push((edge, at, 0));
+                    taken.push(PacedEntry { edge: entry.edge, scope: at, count: 0 });
                     let i = taken.len() - 1;
-                    &mut taken[i].2
+                    &mut taken[i].count
                 }
             };
             for _ in *seen..need {
-                inserts.push((take_at(take), (edge.consumer, sync_take_op(edge)?)));
+                inserts.push((take_at(entry.take), (entry.edge.consumer, sync_take_op(entry.edge)?)));
             }
             *seen = (*seen).max(need);
         }
@@ -1012,47 +1108,48 @@ impl Kernel {
         // the body performs) still lets the first iteration through.
         let mut post_rank = vec![0usize; semaphores.len()];
         let mut post_order: Vec<usize> = (0..semaphores.len()).collect();
-        post_order.sort_by_key(|i| semaphores[*i].1);
-        let mut paced_counts: Vec<(Edge, Option<(usize, usize)>, usize)> = Vec::new();
+        post_order.sort_by_key(|i| semaphores[*i].post);
+        let mut paced_counts: Vec<PacedEntry> = Vec::new();
         for &i in &post_order {
-            let (edge, post, _) = semaphores[i];
-            let at = scope(post);
-            post_rank[i] = match paced_counts.iter().position(|(e, s, _)| *e == edge && *s == at) {
+            let entry = semaphores[i];
+            let at = scope(entry.post);
+            post_rank[i] = match paced_counts.iter().position(|p| p.edge == entry.edge && p.scope == at) {
                 Some(k) => {
-                    paced_counts[k].2 += 1;
-                    paced_counts[k].2
+                    paced_counts[k].count += 1;
+                    paced_counts[k].count
                 }
                 None => {
-                    paced_counts.push((edge, at, 1));
+                    paced_counts.push(PacedEntry { edge: entry.edge, scope: at, count: 1 });
                     1
                 }
             };
         }
         let mut take_order: Vec<usize> = (0..semaphores.len()).collect();
-        take_order.sort_by_key(|i| semaphores[*i].2);
-        let mut paced_seen: Vec<(Edge, Option<(usize, usize)>, usize)> = Vec::new();
+        take_order.sort_by_key(|i| semaphores[*i].take);
+        let mut paced_seen: Vec<PacedEntry> = Vec::new();
         for &i in &take_order {
-            let (edge, _, take) = semaphores[i];
+            let entry = semaphores[i];
             if let Some(word) = semaphore_word[i] {
-                inserts.push((take_at(take), (edge.consumer, l1_take_op(l1_at(word)))));
+                inserts.push((take_at(entry.take), (entry.edge.consumer, l1_take_op(l1_at(word)))));
                 continue;
             }
-            let at = scope(take);
+            let at = scope(entry.take);
             let need = post_rank[i];
-            let seen = match paced_seen.iter().position(|(e, s, _)| *e == edge && *s == at) {
-                Some(k) => &mut paced_seen[k].2,
+            let seen = match paced_seen.iter().position(|p| p.edge == entry.edge && p.scope == at) {
+                Some(k) => &mut paced_seen[k].count,
                 None => {
-                    paced_seen.push((edge, at, 0));
+                    paced_seen.push(PacedEntry { edge: entry.edge, scope: at, count: 0 });
                     let k = paced_seen.len() - 1;
-                    &mut paced_seen[k].2
+                    &mut paced_seen[k].count
                 }
             };
             for _ in *seen..need {
-                inserts.push((take_at(take), (edge.consumer, sync_take_op(edge)?)));
+                inserts.push((take_at(entry.take), (entry.edge.consumer, sync_take_op(entry.edge)?)));
             }
             *seen = (*seen).max(need);
         }
-        for (i, &(edge, at, _)) in semaphores.iter().enumerate() {
+        for (i, entry) in semaphores.iter().enumerate() {
+            let (edge, at) = (entry.edge, entry.post);
             // Inserted in this order because `insert(at, ..)` puts the new op in
             // front of what is already there: the post goes in first, so the guard
             // ends up before it.
@@ -1114,9 +1211,10 @@ impl Kernel {
         // non-contractual verify there, a stalled thread here), and it grows with
         // the number of output blocks, which is why the one-block program passed
         // and the reuse kernel never finished.
-        let mut posted: Vec<(Edge, Option<(usize, usize)>, usize)> = Vec::new();
-        for (di, (edge, post, _, _)) in data.iter().enumerate() {
-            let at = post_at(*post);
+        let mut posted: Vec<PostedEntry> = Vec::new();
+        for (di, entry) in data.iter().enumerate() {
+            let (edge, post) = (entry.edge, entry.post);
+            let at = post_at(post);
             let at = match ops.get(at) {
                 Some((role, Op::SemPost { sem })) if *role == edge.producer && reserved.iter().any(|(s, _)| s == sem) => at + 1,
                 _ => at,
@@ -1129,16 +1227,17 @@ impl Kernel {
                 }
                 continue;
             }
-            if posted.contains(&(*edge, scope(*post), at)) {
+            let scope_of_post = scope(post);
+            if posted.contains(&PostedEntry { edge, scope: scope_of_post, at }) {
                 continue;
             }
-            posted.push((*edge, scope(*post), at));
-            for op in sync_post_ops(*edge)?.into_iter().rev() {
+            posted.push(PostedEntry { edge, scope: scope_of_post, at });
+            for op in sync_post_ops(edge)?.into_iter().rev() {
                 inserts.push((at, (edge.producer, op)));
             }
         }
         // Apply from the back, so the earlier positions stay valid.
-        inserts.sort_by(|a, b| b.0.cmp(&a.0));
+        inserts.sort_by_key(|a| std::cmp::Reverse(a.0));
         for (at, op) in inserts {
             ops.insert(at, op);
         }
@@ -1156,7 +1255,7 @@ impl Kernel {
             // whole program's (see `wrap_preseed`); a data/straight-line semaphore
             // starts at zero.
             let value: u32 = if edge.kind == EdgeKind::Wrap {
-                let takes: Vec<usize> = semaphores.iter().filter(|(e, _, _)| e == edge).map(|(_, _, take)| *take).collect();
+                let takes: Vec<usize> = semaphores.iter().filter(|entry| entry.edge == *edge).map(|entry| entry.take).collect();
                 wrap_preseed(&takes, &levels)
             } else {
                 0
@@ -1188,7 +1287,7 @@ impl Kernel {
         // the write it is about to perform. The mask edge (`Math -> Unpack`) is
         // that shape: the unpacker's take sits before the block's mask write, and
         // the math's post after its read of the previous mask.
-        self.l1_sem_init = carries.iter().map(|(_, post, take)| u8::from(*take < *post)).collect();
+        self.l1_sem_init = carries.iter().map(|entry| u8::from(entry.take < entry.post)).collect();
         self.set_ops(inits.into_iter().chain(ops).collect());
         Ok(())
     }

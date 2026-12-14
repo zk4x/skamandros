@@ -150,8 +150,8 @@ impl Kernel {
                     out.push((Some(entries[at].0), entries[at].1, entries[at].2.clone()));
                     at += 1;
                 } else {
-                    for i in start..at {
-                        out.push((Some(entries[i].0), entries[i].1, entries[i].2.clone()));
+                    for e in &entries[start..at] {
+                        out.push((Some(e.0), e.1, e.2.clone()));
                     }
                 }
                 continue;
@@ -174,8 +174,8 @@ impl Kernel {
                 // mint): leave the region's machine ops and markers in their exact
                 // original order.
                 None => {
-                    for i in start..at {
-                        out.push((Some(entries[i].0), entries[i].1, entries[i].2.clone()));
+                    for e in &entries[start..at] {
+                        out.push((Some(e.0), e.1, e.2.clone()));
                     }
                 }
             }
@@ -190,19 +190,10 @@ impl Kernel {
 /// fresh ids. The virtual markers' operands therefore need no renumbering, which
 /// is what the late lowering's projection relies on.
 fn set_mixed_ops(m: &mut Kernel, ops: Vec<(Option<OpId>, OpKind, Op)>) {
-    m.head = OpId::NULL;
-    m.tail = OpId::NULL;
+    m.reset_list();
     for (old, kind, op) in ops {
         if let Some(id) = old {
-            let prev = m.tail;
-            m.ops[id].prev = prev;
-            m.ops[id].next = OpId::NULL;
-            if prev.is_null() {
-                m.head = id;
-            } else {
-                m.ops[prev].next = id;
-            }
-            m.tail = id;
+            m.append_existing(id);
         } else {
             m.push(kind, op);
         }
@@ -809,9 +800,9 @@ fn alloc_dsts_inner(m: &mut Kernel, extend_packer_drained: bool) -> Result<(), t
     // extended.
     let spans = loop_spans(m)?;
     for (start, end) in &spans {
-        for (_, first, last) in segments.values_mut() {
-            if *first < *start && *start <= *last && *last < *end {
-                *last = *end;
+        for seg in segments.values_mut() {
+            if seg.first < *start && *start <= seg.last && seg.last < *end {
+                seg.last = *end;
             }
         }
     }
@@ -832,9 +823,10 @@ fn alloc_dsts_inner(m: &mut Kernel, extend_packer_drained: bool) -> Result<(), t
         if !extend_packer_drained {
             break;
         }
-        for (reg, first, last) in segments.values_mut() {
-            let reg = *reg;
-            if !(*start <= *first && *first <= *end) || !matches!(m.entry_at(*last), Some((Core::Pack, Op::SetPackOffset { .. })))
+        for seg in segments.values_mut() {
+            let reg = seg.reg;
+            if !(*start <= seg.first && seg.first <= *end)
+                || !matches!(m.entry_at(seg.last), Some((Core::Pack, Op::SetPackOffset { .. })))
             {
                 continue;
             }
@@ -846,7 +838,7 @@ fn alloc_dsts_inner(m: &mut Kernel, extend_packer_drained: bool) -> Result<(), t
             // four sections in flight (o-17: the ring's page 0 came
             // back as the last item's value). Extending past a later unpack
             // alone missed the later math write.
-            let later_write = (0..m.len()).take((*end).min(m.len())).skip(*last + 1).find(|&at| {
+            let later_write = (0..m.len()).take((*end).min(m.len())).skip(seg.last + 1).find(|&at| {
                 let (role, op) = m.at_index(at);
                 match op {
                     Op::Setdst { .. } => role == Core::Unpack,
@@ -855,7 +847,7 @@ fn alloc_dsts_inner(m: &mut Kernel, extend_packer_drained: bool) -> Result<(), t
                 }
             });
             if let Some(at) = later_write {
-                *last = (*last).max(at);
+                seg.last = seg.last.max(at);
             }
         }
     }
@@ -881,15 +873,15 @@ fn alloc_dsts_inner(m: &mut Kernel, extend_packer_drained: bool) -> Result<(), t
         for pair in unpacks.windows(2) {
             next_unpack.insert(pair[0], pair[1]);
         }
-        for (_, first, last) in segments.values_mut() {
-            if !(*start <= *first && *first <= *end) {
+        for seg in segments.values_mut() {
+            if !(*start <= seg.first && seg.first <= *end) {
                 continue;
             }
-            if !matches!(m.entry_at(*first), Some((Core::Unpack, Op::Setdst { .. }))) {
+            if !matches!(m.entry_at(seg.first), Some((Core::Unpack, Op::Setdst { .. }))) {
                 continue;
             }
-            if let Some(next) = next_unpack.get(first) {
-                *last = (*last).max(*next);
+            if let Some(next) = next_unpack.get(&seg.first) {
+                seg.last = seg.last.max(*next);
             }
         }
     }
@@ -905,15 +897,15 @@ fn alloc_dsts_inner(m: &mut Kernel, extend_packer_drained: bool) -> Result<(), t
     for (start, end) in &spans {
         // The version live at the span's first op, per register.
         let mut at_start: BTreeMap<DstId, usize> = BTreeMap::new();
-        for (segment, (reg, first, last)) in &segments {
-            if *first < *start && *start <= *last {
-                at_start.insert(*reg, *segment);
+        for (segment, seg) in &segments {
+            if seg.first < *start && *start <= seg.last {
+                at_start.insert(seg.reg, *segment);
             }
         }
-        for (segment, (reg, first, _)) in &segments {
-            if *start <= *first
-                && *first <= *end
-                && let Some(&outer) = at_start.get(reg)
+        for (segment, seg) in &segments {
+            if *start <= seg.first
+                && seg.first <= *end
+                && let Some(&outer) = at_start.get(&seg.reg)
                 && outer != *segment
             {
                 carried.insert(*segment, outer);
@@ -930,8 +922,8 @@ fn alloc_dsts_inner(m: &mut Kernel, extend_packer_drained: bool) -> Result<(), t
     };
     let slots = m.dst_slots() as usize;
     // The order of first use, so the scan is deterministic.
-    let mut order: Vec<(usize, (DstId, usize, usize))> = segments.iter().map(|(s, r)| (*s, *r)).collect();
-    order.sort_by_key(|(_, (_, first, last))| (*first, *last));
+    let mut order: Vec<(usize, Segment)> = segments.iter().map(|(s, r)| (*s, *r)).collect();
+    order.sort_by_key(|(_, seg)| (seg.first, seg.last));
 
     let mut slot_of: BTreeMap<usize, DstId> = BTreeMap::new();
     // Each physical register's end of life, by physical id, and the shape of
@@ -944,7 +936,8 @@ fn alloc_dsts_inner(m: &mut Kernel, extend_packer_drained: bool) -> Result<(), t
     let all = order.clone();
     let role_at = |at: usize| m.entry_at(at).map(|(core, _)| core);
     let shape_of = |id: DstId| m.dsts.get(id).map(|info| info.shape);
-    for (segment, (id, first, last)) in order {
+    for (segment, seg) in order {
+        let Segment { reg: id, first, last } = seg;
         // A version the write half of the loop rule folded into an earlier
         // one is that register, not a slot of its own: the earlier version's
         // extended range already covers the loop.
@@ -994,26 +987,26 @@ fn alloc_dsts_inner(m: &mut Kernel, extend_packer_drained: bool) -> Result<(), t
     // Rewriting needs the segment a *read* sees, which is the segment its most
     // recent write opened: `refs` records exactly that.
     let infos_src: BTreeMap<DstId, Dst> = m.dsts.iter().map(|(id, info)| (id, *info)).collect();
-    for at in 0..m.len() {
+    for (at, slot_refs) in refs.iter().enumerate() {
         let (_, op) = m.at_index_mut(at);
         let mut rename: BTreeMap<DstId, DstId> = BTreeMap::new();
-        for (orig, segment) in &refs[at] {
+        for r in slot_refs {
             let to =
-                slot_of.get(segment).copied().ok_or_else(|| crate::status::internal_bug("alloc: a `DstId` has no segment"))?;
-            rename.insert(*orig, to);
+                slot_of.get(&r.segment).copied().ok_or_else(|| crate::status::internal_bug("alloc: a `DstId` has no segment"))?;
+            rename.insert(r.reg, to);
         }
         rewrite_dsts(op, &rename);
     }
     // The slab becomes the physical registers: one entry per physical id, in
     // id order, with the dtype and shape of the first value that used it.
     let mut infos: Vec<Option<Dst>> = vec![None; slots];
-    for (segment, (orig, _, _)) in &segments {
+    for (segment, seg) in &segments {
         let Some(to) = slot_of.get(segment).copied() else {
             continue;
         };
         let slot = usize::from(to);
         if infos.get(slot).map(|i| i.is_none()).unwrap_or(false) {
-            infos[slot] = infos_src.get(orig).copied();
+            infos[slot] = infos_src.get(&seg.reg).copied();
         }
     }
     // The sections marked on virtual `DstId` entries; `reg_sync` reads them
@@ -1042,8 +1035,8 @@ fn alloc_dsts_inner(m: &mut Kernel, extend_packer_drained: bool) -> Result<(), t
         let mut found = vec![false; group.len()];
         let mut spans: Vec<(usize, usize, DstId)> = Vec::new();
         for (r, reg) in group.iter().enumerate() {
-            for (segment, (orig, first, last)) in &segments {
-                if orig != reg {
+            for (segment, seg) in &segments {
+                if seg.reg != *reg {
                     continue;
                 }
                 found[r] = true;
@@ -1051,7 +1044,7 @@ fn alloc_dsts_inner(m: &mut Kernel, extend_packer_drained: bool) -> Result<(), t
                     .get(segment)
                     .copied()
                     .ok_or_else(|| crate::status::internal_bug("alloc: a section names an unallocated `DstId`"))?;
-                spans.push((*first, *last, slot));
+                spans.push((seg.first, seg.last, slot));
             }
         }
         if found.iter().any(|seen| !seen) {
@@ -1088,6 +1081,20 @@ fn alloc_dsts_inner(m: &mut Kernel, extend_packer_drained: bool) -> Result<(), t
     Ok(())
 }
 
+/// One `DstId` lifetime: the register and its first and last touch.
+#[derive(Clone, Copy, Debug)]
+struct Segment {
+    reg: DstId,
+    first: usize,
+    last: usize,
+}
+
+/// A `DstId` an op names, and the segment it belongs to.
+struct DstRef {
+    reg: DstId,
+    segment: usize,
+}
+
 /// Split every `DstId`'s touches into definitions: a write after any read opens a
 /// new segment, a run of writes with no read between them stays one. An
 /// in-place op (`MVMUL` accumulates into its register) reads and writes the
@@ -1095,13 +1102,13 @@ fn alloc_dsts_inner(m: &mut Kernel, extend_packer_drained: bool) -> Result<(), t
 ///
 /// Returns the segment ranges, and for every op the segment each `DstId` it names
 /// belongs to, in the order the ops name them.
-fn dst_segments(m: &Kernel) -> (BTreeMap<usize, (DstId, usize, usize)>, Vec<Vec<(DstId, usize)>>) {
-    let mut segments: BTreeMap<usize, (DstId, usize, usize)> = BTreeMap::new();
+fn dst_segments(m: &Kernel) -> (BTreeMap<usize, Segment>, Vec<Vec<DstRef>>) {
+    let mut segments: BTreeMap<usize, Segment> = BTreeMap::new();
     let mut current: BTreeMap<DstId, usize> = BTreeMap::new();
     let mut read_since_write: BTreeSet<DstId> = BTreeSet::new();
     let mut next = 0usize;
-    let mut refs: Vec<Vec<(DstId, usize)>> = Vec::with_capacity(m.len());
-    let open = |segments: &mut BTreeMap<usize, (DstId, usize, usize)>,
+    let mut refs: Vec<Vec<DstRef>> = Vec::with_capacity(m.len());
+    let open = |segments: &mut BTreeMap<usize, Segment>,
                 current: &mut BTreeMap<DstId, usize>,
                 next: &mut usize,
                 reg: DstId,
@@ -1109,7 +1116,7 @@ fn dst_segments(m: &Kernel) -> (BTreeMap<usize, (DstId, usize, usize)>, Vec<Vec<
      -> usize {
         let segment = *next;
         *next += 1;
-        segments.insert(segment, (reg, at, at));
+        segments.insert(segment, Segment { reg, first: at, last: at });
         current.insert(reg, segment);
         segment
     };
@@ -1156,8 +1163,8 @@ fn dst_segments(m: &Kernel) -> (BTreeMap<usize, (DstId, usize, usize)>, Vec<Vec<
                     _ => open(&mut segments, &mut current, &mut next, reg, at),
                 }
             };
-            if let Some((_, _, last)) = segments.get_mut(&segment) {
-                *last = at;
+            if let Some(seg) = segments.get_mut(&segment) {
+                seg.last = at;
             }
             if write {
                 read_since_write.remove(&reg);
@@ -1169,7 +1176,7 @@ fn dst_segments(m: &Kernel) -> (BTreeMap<usize, (DstId, usize, usize)>, Vec<Vec<
                 // then read a slot nobody wrote).
                 read_since_write.insert(reg);
             }
-            at_refs.push((reg, segment));
+            at_refs.push(DstRef { reg, segment });
         }
         refs.push(at_refs);
     }

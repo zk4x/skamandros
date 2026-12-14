@@ -12222,3 +12222,16 @@ e2e is what matters". Every `#[cfg(test)] mod tests` in `src/`, every top-level
 `#[cfg(test)]` item, and the test-only helpers in `deadlock`, `device`,
 `quasar_mover` and `slab` are deleted. Code lines in `src/` fell from 34,014 to
 30,394 (scc). `tests/` integration targets are untouched and are the gate.
+
+### Clippy clean without per-site allows (2026-12-14)
+
+Every clippy warning is resolved. Complex tuples became named structs:
+`Segment`/`DstRef` in `alloc.rs`, `Drive` in `deadlock.rs`, `MixedSegments`
+in `kernel.rs` (shared `Kernel::mixed_segments`, replacing the duplicate
+local copies in `lower.rs` and `sync_cbs.rs`), `WriteInfo`/`WriteAt`/`Span`/
+`RunCtx`/`LoopKey`/`RegionKey` in `sync_cbs.rs`, and the edge/epoch entry
+structs in `optimize.rs`. The duplicated `relink_existing`/`set_mixed_ops`
+tail append collapsed into `Kernel::append_existing` and `reset_list`.
+`LowerMode` was replaced by the single `walk: Option<&Kernel>` signal.
+`clippy::too_many_arguments` is allowed globally in `lib.rs`; no per-site
+clippy allow remains.

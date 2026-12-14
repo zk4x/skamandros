@@ -722,4 +722,3 @@ impl Device {
         )
     }
 }
-

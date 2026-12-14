@@ -234,14 +234,13 @@ impl State {
     pub fn clear(&self) -> Vec<(PathBuf, Option<String>)> {
         let mut cleared = Vec::new();
         for path in [self.wedged_path(), self.session_path(), self.runner_path()] {
-            match std::fs::read_to_string(&path) {
-                Ok(body) => match std::fs::remove_file(&path) {
+            if let Ok(body) = std::fs::read_to_string(&path) {
+                match std::fs::remove_file(&path) {
                     Ok(()) => cleared.push((path, Some(body))),
                     Err(error) => {
                         eprintln!("libskamandros: cannot clear {}: {error}", path.display())
                     }
-                },
-                Err(_) => {}
+                }
             }
         }
         for (path, body) in &cleared {
@@ -411,4 +410,3 @@ fn atomic_write(path: &Path, body: &str) -> std::io::Result<()> {
 fn quote(body: &str, n: usize) -> String {
     body.lines().take(n).map(|line| format!("  {line}")).collect::<Vec<_>>().join("\n")
 }
-
