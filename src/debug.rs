@@ -149,13 +149,14 @@ pub(crate) fn cbs(m: &MachineKernel) {
     eprintln!("--- cb accesses ---");
     for (cb, info) in m.cbs.iter() {
         eprintln!(
-            "cb{} = {} {},{} x{} @0x{:x}",
+            "cb{} = {} {},{} x{} @0x{:x} iface 0x{:x}",
             cb.0,
             info.dtype.name(),
             info.page[0],
             info.page[1],
             info.len,
-            info.base
+            info.base,
+            info.iface_entry
         );
         for (_, a) in accesses.iter().filter(|(id, _)| *id == cb.0) {
             eprintln!(

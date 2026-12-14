@@ -11893,3 +11893,39 @@ eyeball.
 
 Datum: `SKAM_VERIFY=1 cargo test --test coverage` (sim, 20 tests): no order
 cycle, no cb refusal, 11 passed / 9 failed (the known binary/i32 loop bug).
+
+### The binary loop's second trip reads the c page for x: L1 dump names the seam
+
+`TTSIM_TRACE=17` (tensix lines + the exact L1 bytes an unpack read) on
+`every_binary_op_runs_in_a_loop` prints, per trip, both `UNPACR`s:
+
+```
+trip 1: #24 src_l1=0x4d680+4096 base=0x4d67   (cb0, x)
+        #42 src_l1=0x4e680+4096 base=0x4e67   (cb1, c)
+trip 2: #60 src_l1=0x4e680+4096 base=0x4e67   (cb1, x !!)
+        #78 src_l1=0x4e680+4096 base=0x4e67   (cb1, c)
+trip 3: #96 / #114 both 0x4e680
+```
+
+and `TTSIM_TRACE=32` shows the pack's first datum of trip 2 is 8.625 =
+c[1024] + c[1024] (4.3125 twice), trip 3 11.75 = c[2048] twice: **both operands
+are the c page**, from trip 2 on. Trip 1 is right (3.9375 = x[0] + c[0]).
+
+The interface words are constant across the run (`TTSIM_TRACE_WATCH=l1:...`):
+cb0's `fifo_size` 0x1000, `fifo_limit` 0x4e680, `fifo_rd_ptr` goes 0x4d680 ->
+0x4e680 -> wraps back to 0x4d680 at @5764. So the cb credits and the pointers
+are right; the *address the unpacker is told* is wrong.
+
+The write that names it: the x base is written to cfg76
+(`THCON_SEC0_REG3_Base_address`, context 0) and the c base to cfg77
+(`..._Base_cntx1_address`, context 1) — two contexts of **the same unpacker**
+(`tt-isa/src/cfg/blackhole.rs:600-601`). `optimize::unpack_context` flips
+`UNPACK_MISC_CFG_CfgContextOffset` per tile for the matmul A/B pair; for this
+non-matmul body both unpacrs end up reading context 1 after the first trip, so
+the x unpacr reads the c base. The unpacr carries no context operand
+(`Unpacr { unit: 0, addr_mode: 0 }`), so the context choice is the thread word's.
+
+Not yet fixed: the pass assumes the matmul pairing (A on unpacker 1, B on
+unpacker 0) and this path writes two tiles of one unpacker into the two
+contexts. The fix is in `unpack_context`/`emit_cb_base`, not in reg_sync or
+alloc.
