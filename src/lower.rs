@@ -14008,6 +14008,17 @@ fn matmul_block_mop(
                 (cb_a, 0, Some(*reg_a)),
                 (cb_b, 0, Some(reg_b)),
             )?;
+            // tt-metal's `semaphore_post(semaphore::UNPACK_SYNC)` after
+            // `_llk_unpack_configure_addresses_` (`llk_unpack_AB_matmul.h:367`).
+            // The `SemGet` after the MOP (`:410`) returns it; without the post
+            // the get underflows the four-bit counter to 15 and the next
+            // `wait_for_next_context(2)` waits forever.
+            m.push(
+                Core::Unpack,
+                MirOp::SemPost {
+                    sem: SEM_UNPACK_SYNC,
+                },
+            );
             m.push(
                 Core::Unpack,
                 MirOp::UnpacrWord {
@@ -14167,6 +14178,19 @@ fn matmul_block_mop(
                     (cb_a, 0, Some(reg::A3)),
                     (cb_b, 0, Some(reg::A4)),
                 )?;
+                // tt-metal's `semaphore_post(semaphore::UNPACK_SYNC)` right
+                // after `_llk_unpack_configure_addresses_`
+                // (`llk_unpack_AB_matmul.h:367`): the credit the context just
+                // took is announced, and the `t6_semaphore_get` after the MOP
+                // (`:410`) returns it. Without the post the get underflows the
+                // four-bit counter to 15 and the next `wait_for_next_context(2)`
+                // waits for a value that never comes down.
+                m.push(
+                    Core::Unpack,
+                    MirOp::SemPost {
+                        sem: SEM_UNPACK_SYNC,
+                    },
+                );
                 m.push(
                     Core::Unpack,
                     MirOp::UnpacrWord {
