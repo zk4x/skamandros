@@ -1,30 +1,16 @@
 // Copyright (C) 2026 zk4x
 // SPDX-License-Identifier: Apache-2.0
 
-//! The cb operations: the virtual-IR pass that places `wait`/`reserve`/`push`/
-//! `pop` where a page crosses a core.
+//! The cb operations: place `wait`/`reserve`/`push`/`pop` where a page crosses
+//! a core.
 //!
-//! It runs on the program `add_movers` assembled — the reader, compute and
-//! writer sections, the staged parameter accesses, the loops — and mutates it in
-//! place. It works in two steps, not one judging proof:
-//!
-//! - Insert (dumb): every write gets a `reserve` before it and a `push`
-//!   after it for exactly the pages its access moves; every read gets a
-//!   `wait` before it and a `pop` after it for exactly the pages it moves.
-//!   A write is one page per push the same way tt-metal's reader is
-//!   (`cb_reserve_back`; `noc_async_read_page`; `cb_push_back`). Nothing is
-//!   refused here for counting reasons.
-//! - Coalesce: the reads that each take a whole stated block share one
-//!   wait/pop per straight-line body, sized from the producer runs that feed
-//!   the body (feeding runs times the block). A partial read keeps its
-//!   per-access circular-buffer operation, so interleaved produce/consume stays ordered.
-//!
-//! The trip-count balance at the end (`check_cbs_balanced`) and the deadlock
-//! model after lowering stay the final proofs; they refuse real shortfalls
-//! loudly instead of the pass guessing them in advance.
-//!
-//! `Op::CbId::page` says what a page is and `Op::CbId::len` how many pages the cb
-//! holds; a circular-buffer operation's `n` is pages throughout, like `cb_wait_front`.
+//! The pass runs on the virtual program `add_movers` assembled. Every write
+//! reserves then pushes the pages it moves; every read waits then pops them.
+//! Reads sharing a body and a whole block coalesce into one wait/pop sized from
+//! the producer runs; partial reads keep per-access operations unless they share
+//! a self-contained body. The balance and deadlock checks remain the final
+//! proofs. `CbId::page` is a page's shape, `CbId::len` the ring depth, and every
+//! circular-buffer operation's `n` is in pages.
 
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -373,18 +359,11 @@ impl Kernel {
         Ok(p)
     }
 
-    /// The block: the pages one circular-buffer operation of a cb moves. A `copy` moves the
-    /// page it names; a block `load`/`store` moves its `m * n` tile pages, all
-    /// at the circular-buffer operation's base. tt-metal's reader reserves a block, issues every
-    /// read of it, barriers once and pushes once
-    /// (`reader_bmm_tile_layout.cpp:76-113`), and its compute waits the same
-    /// block and walks the tiles by index (`bmm_large_block_zm.cpp:46-126`).
-    ///
-    /// The block is one number for the cb, not one per side: the write pointer
-    /// and the read pointer only stay in step if both advance the same amount
-    /// per circular-buffer operation. It is the highest page either side names; a page index that
-    /// is a loop value names no maximum, so such a cb takes the other side's
-    /// count.
+    /// The block: the pages one circular-buffer operation of a cb moves. A
+    /// `copy` moves the page it names; a block `load`/`store` moves its `m * n`
+    /// tile pages at the base. Both sides must advance the same number of pages
+    /// per operation; a page index that is a loop value names no maximum, so that
+    /// side takes the other side's count.
     fn derive_blocks(
         &mut self,
         write_info: &BTreeMap<OpId, WriteInfo>,
@@ -520,43 +499,18 @@ impl Kernel {
         Ok(())
     }
 
-    /// One CB has one producer **role**.
-    ///
-    /// tt-metal's cb API is one producing thread per cb ("one thread pushes a
-    /// cb, never two", `tt_metal/hw/inc/api/cb_api.h:110-120`, quoted at
-    /// `insert_accesses` below): the reader fills a page from DRAM, the pack
-    /// writes one from `DstId`, and the circular-buffer operation model — one reserve/push pair and
-    /// one wait/pop pair per (cb, body) — has no way to describe a page that
-    /// both roles write. A body that does it anyway is the recorded deadlock:
-    /// `src/kernels/blocks.rs`'s `dense_band_residual_program` states it —
-    /// "an unpack-read then pack-write of one slot is the CB circular-buffer operation this
-    /// compiler deadlocks on" — and it is what the conv de-interleave's
-    /// transpose body hit on the card (`TT_ERROR_FIRMWARE_TIMEOUT`,
-    /// tile (1,2), generation 2580, ack `0x4070c` static at the previous
-    /// generation, `status 0xb97e0000` and panic `0x3d010000` **not** in
-    /// `mailbox::status` / `mailbox::panic_code`, i.e. the tile never ran the
-    /// generation and no firmware panic happened; the body is
-    /// `copy %bin[0] = %ps[%p]; load %x = %bin[0]; store %bin[0] = %y;
-    /// copy %po[%p] = %bin[0]`).
-    ///
-    /// The repair is the caller's and is one line: the pack gets its own page
-    /// (`%bo`), which is what every other body in the tree does. An `expand`
-    /// fan-out is exempt — it publishes its l1_semaphore and the old rules own it
-    /// (`ring_shape` states the same exemption).
-    ///
-    /// Refused at compile time, before any core is released, and the check costs
-    /// one pass over the probe's write list at compile time (no launch cost).
+    /// One cb has one producer role: the reader (`copy` from DRAM) or the pack
+    /// (`store` from `DstId`), never both when the mover also reads the page.
+    /// tt-metal's cb API is one pushing thread per cb (`cb_api.h:110-120`); a page
+    /// packed and copied out needs its own cb. `expand` fan-out is exempt.
     fn refuse_two_producer_roles(
         &self,
         cb: OpId,
         write_info: &BTreeMap<OpId, WriteInfo>,
         consumers: &[Consumer],
     ) -> Result<(), ttStatus> {
-        // The write list's own flag already says which side wrote: `copy` is
-        // the mover's NoC read, `store` is the packer's L1 write (`write_info`).
         let mut reader = false;
         let mut pack = false;
-        let mut fill = false;
         for (at, write) in write_info.iter() {
             if write.cb != cb {
                 continue;
@@ -564,31 +518,13 @@ impl Kernel {
             match *self.at(*at) {
                 Op::Copy { .. } => reader = true,
                 Op::Store { .. } => pack = true,
-                Op::FillCb { .. } => fill = true,
                 _ => {}
             }
         }
-        // The mover reading the page back is what makes the two publishers
-        // illegal: the packed value has to cross L1 to the reader, so the page
-        // needs a push from the pack, while the reader already publishes it.
-        // One page, two publishes, one wait — that is the deadlock.
-        //   - pack then copy-out (`store %bo; copy %out = %bo`) has no reader
-        //     write: legal, and every body in the tree does it.
-        //   - reader fill then a dead store of the same page has no mover read
-        //     of the packed value: legal (a dead write), and the compiler
-        //     ignores it.
-        //   - both: refused.
         let mover_reads = consumers.iter().any(|c| c.cb == cb && c.writer);
-        let _ = fill;
         if reader && pack && mover_reads {
-            let name = format!("%{cb}");
             eprintln!(
-                "libskamandros: cb {cb} ({name}) is written by more than one producer role \
-                 ({}{}{}): a page is filled either by the reader (`copy`) or by the pack \
-                 (`store`), never both — give the pack its own page",
-                if reader { "reader-copy " } else { "" },
-                if pack { "pack-store " } else { "" },
-                if fill { "fill " } else { "" },
+                "libskamandros: cb {cb} is written by both the reader (`copy`) and the pack (`store`): give the pack its own page"
             );
             return Err(ttStatus::TT_ERROR_CB_BLOCK);
         }
@@ -597,32 +533,11 @@ impl Kernel {
 
     /// The `k mod D` ring-wrap rule.
     ///
-    /// A ring cb holds `d` entries of `r` pages (`len = d * r`). The program
-    /// fills entries `0..d - 1` once (the prologue, constant indices), then
-    /// each entry step issues the entry `d - 1` ahead as one channel run of
-    /// `r` pages and consumes the entry the window just freed:
-    /// producer slot `(k + d - 1) mod d` against consumer slot `k mod d`.
-    /// The wrapped producer index is the consumed entry revisited, not a new
-    /// page, so the steady-state writes name no extent and the block machinery
-    /// would count them as zero (`cb 22 writes 0/8`).
-    ///
-    /// What this claims, and what keeps two live entries from overlapping:
-    ///
-    /// - the prologue covers exactly pages `0..(d-1)*r`, each once;
-    /// - every entry step publishes exactly `r` pages and consumes exactly
-    ///   `r` pages, so each trip is net zero and the only residency is the
-    ///   prologue, which fits because `(d-1)*r < d*r = len`;
-    /// - the producer entry leads the consumer entry by exactly `d - 1`
-    ///   modulo `d` (the same induction, the same modulus, `(cp - cc) mod d
-    ///   == d - 1`), so a step overwrites an entry only after the trip that
-    ///   consumed it. Any other distance — including producer and consumer on
-    ///   the same slot — is refused loudly here, not miscounted.
-    ///
-    /// The circular-buffer operations are per access (one reserve/push per write, one wait/pop
-    /// per read, sized by the pages the access moves), and the balance proves
-    /// the steady state cancels exactly once the prologue pushes are set
-    /// aside (their residency is the capacity check above, not a leak: every
-    /// overwrite follows a consume by the distance rule).
+    /// A ring holds `d` entries of `r` pages (`len = d * r`): a constant
+    /// prologue covers `(d - 1) * r` pages once, then each entry step publishes
+    /// and consumes `r` pages at `(k + d - 1) mod d` / `k mod d`. The producer
+    /// must lead by exactly `d - 1` entries, and every step is net zero. The
+    /// ring owns its per-access circular-buffer operations and its balance.
     fn fold_ring_wraps(&mut self, p: &mut Placement) -> Result<(), ttStatus> {
         let cbs: Vec<(OpId, u32, u32)> = p.block.iter().map(|(cb, block)| (*cb, *block, cb_len(self, *cb))).collect();
         for (cb, stated, len) in cbs {
@@ -1158,25 +1073,12 @@ impl Kernel {
     /// fill is published once by one run spanning its producing loops.
     fn resolve_fill_runs(&self, p: &mut Placement) -> Result<BTreeMap<OpId, Vec<Run>>, ttStatus> {
         let Placement { consumers, producer_paths, write_info, end_of, position, block, .. } = p;
-        // A block whose producing loops all end before the reading loop is a
-        // fill: the pages are written once and read afterwards. It is the same
-        // produced block as an `expand`'s, resolved by scope: the block's scope
-        // is the loops the writer and the first reader share, the produced
-        // pages are the writes' access counts times their trip counts, and the
-        // block is published by one write run -- one Reserve before the first
-        // producing loop, one Push after the last.
-        //
-        // tt-metal stages a whole block this way: one
-        // `cb_reserve_back`/`cb_push_back` pair around the fill and one
-        // `cb_wait_front`/`cb_pop_front` pair on the consumer
-        // (`reader_bmm_tile_layout.cpp:76-113`, `bmm_large_block_zm.cpp:46-126`),
-        // with one pushing thread per cb (`cb_api.h:116-120`). The proof is
-        // program order plus capacity: every producing loop ends before the
-        // first reading loop starts, the pushes are no more than `len`, and the
-        // consumer's one pop releases exactly the pages it waited for.
+        // A fill: the producing loops all end before the reading loop, so the
+        // pages are written once into one block and published by one run. The
+        // scope is the loops writer and reader share; the pages are the
+        // writes' access count times their trip counts, and must fit `len`.
         let mut fill_runs: BTreeMap<OpId, Vec<Run>> = BTreeMap::new();
         {
-            // The producer scopes the consumers take their pages from, per cb.
             let mut decided: BTreeMap<OpId, (u32, OpId, OpId, Vec<OpId>)> = BTreeMap::new();
             for consumer in consumers.iter() {
                 let read_keys = consumer
@@ -1236,33 +1138,9 @@ impl Kernel {
                         _ => depth = Some(common),
                     }
                     let producer_loop = stack[common];
-                    let Some(&publish) = end_of.get(&producer_loop) else {
+                    if !end_of.contains_key(&producer_loop) {
                         not_a_fill = Some("the producer loop has no end");
                         continue;
-                    };
-                    // The fill must end before the first read: the reading loop
-                    // when the read is nested below the block's scope, the read
-                    // itself when the read sits directly in it.
-                    let read_at = consumer.stack.get(common).copied().unwrap_or(consumer.at);
-                    let (Some(&after), Some(&before)) = (position.get(&publish), position.get(&read_at)) else {
-                        return Err(ttStatus::TT_INTERNAL_BUG);
-                    };
-                    if after >= before {
-                        // Loop-carried: the producer sits *after* the read
-                        // in the same body, so the read consumes the
-                        // previous trip's write and the body's own trip
-                        // ordering paces it -- the cb form of `reg_sync`'s
-                        // Wrap accounting. tt-metal's `intermed0` is
-                        // exactly this: a page the packer adds into on every
-                        // k trip and the next trip reads back.
-                        // Loop-carried, whatever the depth of the branch
-                        // bodies around it: the producer sits after the read
-                        // in the same body, so the read consumes the previous
-                        // trip's write and the body's trip ordering paces it
-                        // (the cb form of `reg_sync`'s Wrap). tt-metal's
-                        // `intermed0` is this page: added into on every k trip
-                        // and read back by the next.
-                        let _ = producer_loop;
                     }
                     let mut moved = access_pages(self, *at)?;
                     for loop_op in &stack[common..] {
@@ -1270,25 +1148,13 @@ impl Kernel {
                             Some(bound) if bound > 0 => {
                                 moved = moved.checked_mul(bound as u32).ok_or(ttStatus::TT_ERROR_PARAM_OFFSET_OVERFLOW)?;
                             }
-                            // A trip count that does not fold is a launch
-                            // scalar (the k-block count): the fill is
-                            // sized for one trip and the ring is given
-                            // the pages its schedule needs by
-                            // `deadlock::check`, which already sizes a
-                            // loop-carried cb per trip. Refusing here
-                            // forced the program to be peeled so the fill
-                            // sat outside the runtime loop
-                            // (`bmm_large_block_zm_fused_bias_activation_metal2.cpp`
-                            // writes one k body and branches on
-                            // `enable_reload`/`last_out`).
+                            // An unfoldable trip count is a launch scalar: size
+                            // the fill for one trip; deadlock sizes the ring.
                             _ => break,
                         }
                     }
-                    // Sibling branches are alternatives, not a sum: the
-                    // first block initializes the page and every other one
-                    // adds into it, so the fill is one page set, not two.
-                    // Group by the stack with the branch loops removed and
-                    // take the widest branch.
+                    // Sibling branches are alternatives, not a sum: group by
+                    // the stack with branches removed and take the widest.
                     let mut key: Vec<OpId> = Vec::new();
                     for loop_op in &stack[..common] {
                         key.push(*loop_op);
@@ -1387,24 +1253,11 @@ impl Kernel {
         Ok(fill_runs)
     }
 
-    /// The two shapes a one-page circular-buffer operation cannot express, refused before
-    /// anything is placed. A load whose page a `Src` reader still needs cannot
-    /// have another read of the same page in between.
-    ///
-    /// A single-page cb read at a body's top, rewritten at its bottom and read
-    /// again after it is the loop-carried spill, and it is VALID when every
-    /// wait is satisfied by a strictly-earlier push: trip k's read sees trip
-    /// k-1's push (or the prologue's for trip 0), and the reserve sees the
-    /// freed page. tt-metal's CB is a counter FIFO (one page, two monotonic
-    /// pointers), not two ring slots, so one page is enough; `cb_prev_max` /
-    /// `cb_cur_max` are two CBs because prev AND cur are SIMULTANEOUSLY live
-    /// in the flash-decode rescale (`sdpa_flash_decode.cpp:534-544`,
-    /// `:566-574`) — not because a carried value needs two pages. Two
-    /// sub-shapes stay refused, both same-trip deadlocks a balance of totals
-    /// cannot see: a first read with no publish strictly before the body
-    /// (trip 0 waits for a push only the trip's own write makes), and two
-    /// reads of one page before the body's single publish (the second read
-    /// waits for a push the trip makes only once).
+    /// Refuse the two same-trip deadlocks a total balance cannot see: a
+    /// single-page body read with no publish strictly before it (trip 0 waits
+    /// for its own write), and two reads of one page before the body's publish.
+    /// Also refuse a load whose page a `Src` reader still needs being read
+    /// again in between.
     fn check_hazards(
         &self,
         write_info: &BTreeMap<OpId, WriteInfo>,
@@ -1547,12 +1400,8 @@ impl Kernel {
         Ok(())
     }
 
-    /// Insert (dumb): every write gets a `reserve` before it and a `push`
-    /// after it for exactly the pages its access moves; every read gets a
-    /// `wait` before it and a `pop` after it for exactly the pages it moves.
-    /// Nothing is refused here for counting reasons; the coalesce below
-    /// shares one circular-buffer operation per body and the balance at the end refuses real
-    /// shortfalls.
+    /// Insert every circular-buffer operation before coalescing: each write
+    /// reserves and pushes its pages, each read waits for and pops its pages.
     fn insert_accesses(&mut self, p: &mut Placement) -> Result<(), ttStatus> {
         self.place_runs(p)?;
         self.place_accumulates(p)?;
@@ -1564,10 +1413,8 @@ impl Kernel {
     /// Producer circular-buffer operations: one reserve/push per block run.
     fn place_runs(&mut self, p: &mut Placement) -> Result<(), ttStatus> {
         let (branch_loops, branch_ends) = branch_loops(self);
-        // sits at the block's level, before the first op that leads into the walk,
-        // and the push at the publish. A cb without a stated block keeps one
-        // reserve and push per write, and an `expand` that follows a copy publishes
-        // the copy's page rather than a new one.
+        // A run's reserve sits at the block's level; a run inside a branch keeps
+        // its reserve and push inside the branch.
         for (cb, list) in &p.runs {
             let n = p.block[cb];
             for run in list {
@@ -1611,15 +1458,8 @@ impl Kernel {
     /// The packer's `+=` accumulates into a resident block.
     fn place_accumulates(&mut self, p: &mut Placement) -> Result<(), ttStatus> {
         let (branch_loops, _) = branch_loops(self);
-        // on every block and the last block reloads it.  The set is published at
-        // the end of the accumulating body and the previous block's copy is
-        // drained at its head -- `mm_partials_dfb.push_back` per block and the
-        // `wait_front`/`pop_front` drain of
-        // `bmm_large_block_zm_fused_bias_activation_metal2.cpp:586-597`, moved
-        // from the block's tail to the next block's head, which needs no extra
-        // guard (the `+=` body already runs only for `0 < block < n-1`).  The
-        // reload's wait is then ordered after the last pack; a single publish at
-        // block 0 is not.
+        // tt-metal's `intermed0`: a branch's `+=` body publishes its page set at
+        // its tail, and the next trip drains the previous block at its head.
         for (store, cb, stack) in std::mem::take(&mut p.accumulates) {
             let Some(&n) = p.block.get(&cb) else {
                 continue;
@@ -1654,27 +1494,10 @@ impl Kernel {
     /// Consumer wait/pop groups, per body, or per access for unblocked reads.
     fn place_consumers(&mut self, p: &mut Placement) -> Result<(), ttStatus> {
         let (branch_loops, _) = branch_loops(self);
-        // op that uses it in the body the producer published it in. A `load` is a
-        // read: it indexes a page of the visible block and moves it into
-        // registers, so the pages are released together, not per read.
-        //
-        // A body is the scope that publishes the block: the loop whose body fills
-        // and publishes it, or the straight-line region between structural ops
-        // when the block is produced outside every loop. Reads in one body share a
-        // wait at the first read and a pop after the last use, so the loops below
-        // the publishing scope re-read the same visible pages.
-        //
-        // One circular-buffer operation pair per (cb, body): tt-metal's kernel reads one operand cb
-        // in a peeled prologue, in the k loop and in a peeled epilogue, and each is
-        // its own wait/release with the same block. Each group is `(first wait
-        // position, wait anchor, last pop position, pop anchor, pages)`.
-        // Partial reads directly in a body, pending the span check at emission: a
-        // body whose runs all publish before its reads shares one circular-buffer operation, while
-        // interleaved produce/consume keeps a circular-buffer operation per access. Each entry is
-        // `(wait position, wait anchor, pop position, pop anchor, moved pages)`.
-        // Consumer circular-buffer operations. A page produced at the same depth is waited for and
-        // released per read; a page produced *outside* the reading loops is hoisted
-        // to the producer's scope and shared by the whole loop.
+        // Reads in one body share a wait at the first read and a pop after the
+        // last use. A whole-block read joins its body's group; a partial read
+        // directly in the body pends the span check in `coalesce_bodies`. A
+        // single-write page below its reading scope is hoisted to that scope.
         for consumer in &p.consumers {
             // A ring cb carries its own circular-buffer operations, placed by `fold_ring_wraps`.
             if p.rings.contains_key(&consumer.cb) {
@@ -1893,19 +1716,9 @@ impl Kernel {
     /// Per-write reserve/push for writes no block run owns, with the
     /// reader's prologue fill taken over by the loop's own push.
     fn place_unblocked_writes(&mut self, p: &mut Placement) -> Result<(), ttStatus> {
-        // A reader's prologue fill of a one-page cb. tt-metal writes the pad
-        // pattern straight into `get_write_ptr(cb_in0)` and seeds the first word
-        // before reading the stick over it, then publishes the page with one
-        // `cb_push_back` (`pad_reader_dims_rm_interleaved.cpp:82`, `:100`,
-        // `:115-116`); one thread pushes a cb, never two (`cb_api.h:116-120`), and
-        // the reserve and push are separated exactly so a producer can write a
-        // page in several pieces before publishing it (`cb_api.h:110-114`).
-        //
-        // The fill is the reader's `copy` from a zero page before the loop that
-        // copies a row into the same page. The same core writes it before the
-        // loop, so the loop's first `push` publishes both; the fill itself reserves
-        // and pushes nothing. Giving it its own push is a second producer on a
-        // one-page ring that nothing pops (the deadlock model's deadlock).
+        // A reader's prologue fill of a one-page cb (`copy` from a zero page
+        // before the loop that writes the same page) is published by the loop's
+        // first push; it emits no reserve/push of its own.
         for (at, w) in &p.write_info {
             let (cb, stack, page) = (&w.cb, &w.stack, w.page);
             if stack.is_empty() || page != Some(0) {
@@ -1994,20 +1807,10 @@ impl Kernel {
         Ok(())
     }
 
-    /// Coalesce: one wait/pop per body, sized from the producer runs that
-    /// feed it. A run precedes the body when its publish sits before the
-    /// body's first wait; a run inside the span means the body interleaves
-    /// produce and consume. The total is preceding runs times the block, at
-    /// least one block. Re-reads of one resident block count once (one run),
-    /// sequential distinct blocks add up (one run each).
-    ///
-    /// A partial read pending on the body joins the shared circular-buffer operation when the
-    /// body is self-contained (no run publishes inside its span, so every page
-    /// it names was published before its first read); otherwise it keeps a
-    /// circular-buffer operation per access for exactly its own pages. A body that reads more
-    /// than any run published stays loud: the balance below refuses the
-    /// shortfall, and `deadlock` refuses a wait for pages that are never
-    /// resident.
+    /// Coalesce one wait/pop per body, sized from the producer runs that feed
+    /// it: preceding runs times the block, at least one block. A pending partial
+    /// read joins a self-contained body's group; otherwise it keeps a per-access
+    /// operation for its own pages.
     fn coalesce_bodies(&mut self, p: &mut Placement) -> Result<(), ttStatus> {
         // Extend each body's whole-block group to cover the partial reads that
         // share its span.
@@ -2589,22 +2392,10 @@ fn range_of(k: &Kernel, loops: &[(OpId, OpId)], value: OpId) -> Option<Range> {
     }
 }
 
-/// Prove that every cb page an access names is a page of that cb.
-///
-/// The index is the page, and the buffer's base is its own base, so an index at
-/// or past `len` addresses L1 that is not the buffer at all. Nothing else
-/// catches it: the fifo paces the hand-off but does not move the base, and the
-/// pack the past-the-end index addresses can land on another cb's pages, the cb
-/// interface table or the L1 semaphores -- a corrupted handshake, which is a
-/// wedge on silicon and not a wrong value. It did: the band's tail stored to
-/// `%bc` by the `%interm` generation page, reaches 28 of 16 pages, and wedged
-/// the board at odd k-block counts (NOTES.md, §band SOLVED).
-///
-/// The bound comes from the same loop walk as [`check_cbs_balanced`]: an
-/// induction variable is `0..bound-1`, `%x % c` is `0..c-1`, and the arithmetic
-/// is interval arithmetic over those. A value that is not bounded from above
-/// (`a / %v`, a bare launch scalar, `and`) is refused by name, because a page
-/// index the compiler cannot place has no address it can vouch for.
+/// Prove that every cb page an access names is a page of that cb. An index at
+/// or past `len` addresses unrelated L1 (another cb, the interface table, the
+/// L1 semaphores). Bounds use interval arithmetic over loops and `%`; an index
+/// with no upper bound is the launch's to honour.
 fn check_page_bounds(k: &Kernel) -> Result<(), ttStatus> {
     let refuse_past = |id: OpId, cb: OpId, page: i64, span: i64, len: u32| -> ttStatus {
         eprintln!(
@@ -2694,45 +2485,11 @@ fn check_page_bounds(k: &Kernel) -> Result<(), ttStatus> {
     Ok(())
 }
 
-/// Prove that no cb can deadlock.
-///
-/// A producer blocks in `reserve` while its cb is full; a consumer blocks in
-/// `wait` while the cb is empty. Neither can block forever unless one side
-/// finishes while the other still needs a page, so what has to hold, per cb,
-/// is that the pages its producers push and its consumers pop are the same
-/// number once every enclosing loop has tripped: each circular-buffer operation contributes its
-/// pages times the PRODUCT of its enclosing trip counts, not one count per
-/// nesting depth. An unrolled multi-page producer's 44 pushes at depth 0
-/// cancel a loop consumer's pops when 44 = 4 x 11 for that edge, and the
-/// pass sizes and blocks the cb from that accounting instead of requiring the
-/// producer inside the consumer's loop nest. Then at every point the
-/// pages in flight stay inside the cb, the side that runs out of work is the
-/// side the other has already released, and a blocked role always has a
-/// counterpart that can still move. The allowance at the end is the cb's own
-/// depth — a producer one page ahead of its consumer is a pipeline, not a leak
-/// — which is the same allowance `verify`'s FIFO makes.
-///
-/// A ring cb needs **no** exemption here, and giving it one is what made the
-/// first ring body refuse `cb 18 imbalance -3 pages monomial [10] depth 4`
-/// (card 2026-12-09). A ring with `d` entries of `r` pages publishes `d-1`
-/// prologue entries and then, over `n` trips, `n` entries while consuming
-/// `n`; the epilogue drains the `d-1` entries still resident. Pushes are
-/// `(d-1) + n`, pops are `n + (d-1)`: they cancel for every `n`, and the
-/// prologue's residency is counted by the constant term, which the `left >=
-/// 0 && left <= depth` rule already permits (`(d-1)*r < d*r`). Skipping the
-/// prologue's pushes leaves the epilogue's pops unmatched and refuses a
-/// balanced ring.
-///
-/// A page count is a sum of weighted monomials: every circular-buffer operation contributes its
-/// pages times the product of the trip counts it can prove (the folded
-/// constant bounds), keyed by the multiset of the bounds it cannot prove (the
-/// run-time bounds). Bounds are compared structurally ([`Bounds`]) because the
-/// movers rebuild a bound for every segment they copy a loop into, so the same
-/// loop's bound has a different `OpId` on each core.
-///
-/// This is the guarantee, not a diagnostic. It is a compile-time refusal: a
-/// program that gets past it cannot have a role waiting for a page that is
-/// never published.
+/// Prove that no cb can deadlock: per cb, pushes and pops must match once all
+/// enclosing loops trip, with at most the cb's depth left resident. Counts are
+/// sums of weighted monomials keyed by the folded constant bounds and the
+/// structural runtime bounds ([`Bounds`]). A branch body counts once per entry
+/// of the loop its guard tests.
 fn check_cbs_balanced(k: &Kernel) -> Result<(), ttStatus> {
     let mut bounds = Bounds::default();
     let mut labels: Vec<(u32, Option<i32>)> = Vec::new();
@@ -2864,16 +2621,10 @@ fn monomial(labels: &[u32]) -> Vec<u32> {
     monomial
 }
 
-/// A circular-buffer operation's accounting: its pages times the product of the trip counts it
-/// can prove (the folded constant bounds), keyed by the multiset of the ones
-/// it cannot (the run-time bounds). A loop consumer's pops cancel an
-/// unrolled producer's pushes when the numbers agree (44 = 4 x 11), even
-/// though their scopes differ. A bound that folds to a non-positive count
-/// proves nothing (a `-1` bound is the ~4.29e9-trip hang): it stays symbolic.
-/// A circular-buffer operation inside a zero-or-one-trip body runs at most once
-/// per entry of the loop that encloses that body, so that loop's trip count is
-/// one for it: tt-metal's `if (last_out) mm_out.push_back(...)` runs once per
-/// out block, not once per k block.
+/// A circular-buffer operation's accounting: pages times the proved trip
+/// counts, keyed by the multiset of runtime bounds. A non-positive folded bound
+/// stays symbolic; an operation inside a branch skips the trip count of the
+/// loop its guard tests, and runs once per enclosing entry.
 fn weighted_in_branch(labels: &[(u32, Option<i32>)], branch_at: &[Option<usize>]) -> (Vec<u32>, i64) {
     let enclosing: Vec<usize> = branch_at.iter().filter_map(|at| *at).collect();
     let mut symbolic = Vec::new();

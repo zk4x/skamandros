@@ -12263,3 +12263,7 @@ fails the same `128` vs `256` element). `lock_dst` walks through a `Sections`
 state machine (`reader_end`/`compute_end`/`loop_begin`/`loop_end`/`math`/
 `pack`). Removed the dead `Op::sem_post` helper left by the duplicate sem5
 post fix.
+
+Condensed `sync_cbs`'s stale mechanism comments and removed its dead
+loop-carried fill branch (`after >= before` did nothing). `SKAM_LOG_SYNC`
+still matches byte for byte on `a_block_accumulator_crosses_a_k_loop`.
