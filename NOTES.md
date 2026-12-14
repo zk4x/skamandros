@@ -12176,3 +12176,16 @@ not Copy); the terms are ordinary operands (`param_at`/`parameters_mut`), so
 every copy/renumber pass rewrites them without a side slab. Slab value types are
 again `Dst`/`LReg`/`Cb`, with ids `DstId`/`LRegId`/`CbId`. `cargo build` green;
 `coverage::every_unary_op_runs_in_a_loop` passes on the simulator.
+
+### Kernel has no side sections list; section membership is on `Dst` (2026-12-14)
+
+The last side field left outside the approved `Kernel` shape, `sections:
+Vec<Vec<DstId>>`, is gone. A block value's section is recorded on each `Dst`
+entry (`Dst::section`, zero for a register that is its own section); lower
+marks the virtual groups, `alloc` splits them into physical lifetimes and
+rewrites the marks onto the physical `Dst` entries, and `reg_sync` reconstructs
+the groups in the same order. `ShapeId` (dead after `Op::Shape` owns its terms)
+is deleted. Test-only `Op` clone sites fixed so `cargo test --no-run` builds.
+Gate: `cargo test --test coverage` 20/20 on the simulator; the three baseline
+e2e cases (constant loop, copy kernel, elementwise kernel) pass on the
+simulator.

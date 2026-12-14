@@ -4507,7 +4507,7 @@ mod tests {
                 })
                 .count()
         };
-        let program = |head: Op| -> Vec<Op> { vec![dst, head, dst, Op::EndLoop] };
+        let program = |head: Op| -> Vec<Op> { vec![dst.clone(), head, dst.clone(), Op::EndLoop] };
         let konst = toggles(&program(Op::Loop { count: 2 }));
         let runtime = toggles(&program(Op::LoopReg { reg: 3 }));
         assert_eq!(

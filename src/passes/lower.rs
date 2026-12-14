@@ -492,7 +492,7 @@ fn prepare(k: &Kernel, data_base: u32) -> Result<(Plan, Kernel, Alloc), ttStatus
             let reg = match fill_reg {
                 Some(reg) => reg,
                 None => {
-                    let reg = m.dsts.push(Dst { dtype, shape: [32, 32], row: 0 });
+                    let reg = m.dsts.push(Dst { dtype, shape: [32, 32], row: 0, section: 0 });
                     fill_reg = Some(reg);
                     reg
                 }
@@ -509,7 +509,7 @@ fn prepare(k: &Kernel, data_base: u32) -> Result<(Plan, Kernel, Alloc), ttStatus
         let count = (tm * tn) as usize;
         let mut regs: Vec<DstId> = Vec::with_capacity(count);
         for _ in 0..count {
-            regs.push(m.dsts.push(Dst { dtype, shape: [32, 32], row: 0 }));
+            regs.push(m.dsts.push(Dst { dtype, shape: [32, 32], row: 0, section: 0 }));
         }
         place.insert(id, regs[0]);
         if count > 1 {
@@ -523,8 +523,8 @@ fn prepare(k: &Kernel, data_base: u32) -> Result<(Plan, Kernel, Alloc), ttStatus
         }
         lreg.insert(id, (LRegId(0), LRegId(1)));
     }
-    // The block values' `DstId` sections are assembled by `lower_with`, after
-    // the operand walk has decided which of them enter `DstId` at all.
+    // The block values' `DstId` sections are marked after `lower_with`'s
+    // operand walk has decided which of them enter `DstId` at all.
     // One element width for the whole bank: a value that needs more than 16 bits
     // forces 32-bit mode, which tt-metal calls `DST_ACCUM_MODE`. A `tf32` value
     // is a 32-bit `f32` in `DstId`, so it counts as wide.
@@ -950,18 +950,21 @@ fn lower_with(k: &Kernel, data_base: u32, target: Target) -> Result<Kernel, ttSt
     // register at all: the `Op::Load` arm below unpacks it straight into
     // `SrcA`/`SrcB` (a seeded load into its accumulator), so its tiles are no
     // section, and `alloc` would rightly refuse a section naming them.
-    m.sections = alloc
-        .block
-        .iter()
-        .filter(|(value, _)| {
-            let value = **value;
-            match *k.at(value) {
-                Op::Load { into, .. } => into.is_none() && (non_matmul_use.contains(&value) || !matmul_use.contains(&value)),
-                _ => true,
-            }
-        })
-        .map(|(_, regs)| regs.clone())
-        .collect();
+    let mut section = 0u32;
+    for (value, regs) in &alloc.block {
+        let value = *value;
+        let included = match *k.at(value) {
+            Op::Load { into, .. } => into.is_none() && (non_matmul_use.contains(&value) || !matmul_use.contains(&value)),
+            _ => true,
+        };
+        if !included {
+            continue;
+        }
+        section += 1;
+        for reg in regs {
+            m.dsts[*reg].section = section;
+        }
+    }
     // Which segment the walk is in: the reader's copies come first, then the
     // compute cb, then the writer's.
     let mut mover: Option<Core> = Some(Core::Reader);
@@ -9354,7 +9357,7 @@ endloop
             mem.insert(HI, hi as u32);
             let mut regs = [0u32; 32];
             for op in &ops {
-                match *op {
+                match op.clone() {
                     Op::Li { reg, value } => regs[reg as usize] = value,
                     Op::Lw { reg, base, at } => {
                         let addr = regs[base as usize].wrapping_add(at as u32);

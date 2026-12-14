@@ -492,7 +492,7 @@ mod tests {
         let word = config(12);
         let mut m = kernel(vec![
             (Core::Math, Op::Loop { count: 4 }),
-            (Core::Math, word),
+            (Core::Math, word.clone()),
             (Core::Math, Op::setrwc(0, 0, 0, false, false, false)),
             (Core::Math, Op::EndLoop),
         ]);
@@ -524,16 +524,16 @@ mod tests {
         let unpack = Op::setadczw(false, true, Some(1), None, None, None);
         let word = config(12);
         let mut m = kernel(vec![
-            (Core::Unpack, unpack),
+            (Core::Unpack, unpack.clone()),
             (Core::Unpack, Op::Loop { count: 2 }),
             (Core::Unpack, Op::WaitMatrix),
             (Core::Unpack, Op::EndLoop),
             (Core::Math, Op::Loop { count: 2 }),
-            (Core::Math, word),
+            (Core::Math, word.clone()),
             (Core::Math, Op::EndLoop),
         ]);
         m.licm().expect("both streams are balanced");
-        let unpack_ops: Vec<Op> = m.iter().filter(|(core, _)| *core == Core::Unpack).map(|(_, op)| *op).collect();
+        let unpack_ops: Vec<Op> = m.iter().filter(|(core, _)| *core == Core::Unpack).map(|(_, op)| op.clone()).collect();
         assert_eq!(unpack_ops, vec![unpack, Op::Loop { count: 2 }, Op::WaitMatrix, Op::EndLoop]);
         // The math word moved before its own loop and nowhere near the
         // unpacker's stream.

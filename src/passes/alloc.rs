@@ -444,7 +444,7 @@ fn allocate_body(m: &mut Kernel, body: &mut Vec<Op>, dtype: DType) -> Result<(),
             return Err(ttStatus::TT_ERROR_LANE_REGISTER);
         };
         let fresh = regs.iter().flatten().map(|(id, _, _)| *id).filter(|id| *id >= VIRTUAL).max().map_or(VIRTUAL, |id| id + 1);
-        let tile = m.dsts.push(Dst { dtype, shape: [32, 32], row: 0 });
+        let tile = m.dsts.push(Dst { dtype, shape: [32, 32], row: 0, section: 0 });
         // One store before the over-budget run, one reload after it, and every
         // later use reads the reload. The value inside the window keeps its
         // register; that is what makes it a window and not a reload per use.
@@ -928,20 +928,27 @@ fn alloc_dsts_inner(m: &mut Kernel, extend_packer_drained: bool) -> Result<(), t
             infos[slot] = infos_src.get(orig).copied();
         }
     }
-    let mut fresh = crate::slab::Slab::<DstId, Dst>::new();
-    for info in infos.into_iter().flatten() {
-        fresh.push(info);
-    }
-    m.dsts = fresh;
-    // The sections named virtual `DstId` ids; `reg_sync` reads them after this
-    // pass, so the ids it sees must be the physical ones. A virtual block's
+    // The sections marked on virtual `DstId` entries; `reg_sync` reads them
+    // after this pass, so the ids and section numbers it sees must be physical. A virtual block's
     // section spans every lifetime it was given, but a `DstId` section is one
     // lifetime: the peel, each k body and the epilogue are separate sections
     // even when two of them were handed the same slots. Split each virtual
     // section by the live ranges of its segments and map every lifetime to the
     // physical slots it occupies; two lifetimes with the same slots are one
     // section because the circular-buffer operation is the same physical registers.
-    let virtual_sections = std::mem::take(&mut m.sections);
+    let mut grouped: BTreeMap<u32, Vec<DstId>> = BTreeMap::new();
+    for (reg, info) in m.dsts.iter() {
+        if info.section != 0 {
+            grouped.entry(info.section).or_default().push(reg);
+        }
+    }
+    let virtual_sections: Vec<Vec<DstId>> = grouped.into_values().collect();
+    let mut fresh = crate::slab::Slab::<DstId, Dst>::new();
+    for mut info in infos.into_iter().flatten() {
+        info.section = 0;
+        fresh.push(info);
+    }
+    m.dsts = fresh;
     let mut physical: Vec<Vec<DstId>> = Vec::new();
     for group in &virtual_sections {
         let mut found = vec![false; group.len()];
@@ -981,7 +988,15 @@ fn alloc_dsts_inner(m: &mut Kernel, extend_packer_drained: bool) -> Result<(), t
             at = next;
         }
     }
-    m.sections = physical;
+    for (index, group) in physical.iter().enumerate() {
+        let section = u32::try_from(index + 1).map_err(|_| crate::status::internal_bug("alloc: too many `DstId` sections"))?;
+        for reg in group {
+            if !m.dsts.contains_id(*reg) {
+                return Err(crate::status::internal_bug("alloc: a physical section names a missing `DstId`"));
+            }
+            m.dsts[*reg].section = section;
+        }
+    }
     Ok(())
 }
 
@@ -1538,8 +1553,8 @@ copy 32,32 %out [0] = %bo [0]
     #[test]
     fn two_disjoint_ranges_share_a_register() {
         let mut m = Kernel::default();
-        let a = m.dsts.push(Dst { dtype: DType::F32, shape: [32, 32], row: 0 });
-        let b = m.dsts.push(Dst { dtype: DType::F32, shape: [32, 32], row: 0 });
+        let a = m.dsts.push(Dst { dtype: DType::F32, shape: [32, 32], row: 0, section: 0 });
+        let b = m.dsts.push(Dst { dtype: DType::F32, shape: [32, 32], row: 0, section: 0 });
         assert_ne!(a, b);
         m.push(Core::Math, Op::sfpstore(LRegId(0), a, 0, DType::F32));
         m.push(Core::Math, Op::sfpload(LRegId(0), a, 0, DType::F32));
@@ -1560,12 +1575,12 @@ copy 32,32 %out [0] = %bo [0]
     #[test]
     fn an_in_place_transpose_is_one_dst_lifetime_and_one_slot() {
         let mut m = Kernel::default();
-        let tile = m.dsts.push(Dst { dtype: DType::F32, shape: [32, 32], row: 0 });
+        let tile = m.dsts.push(Dst { dtype: DType::F32, shape: [32, 32], row: 0, section: 0 });
         m.push(Core::Math, Op::Loop { count: 1 });
         m.push(Core::Unpack, Op::Setdst { reg: tile });
         // A second unpack write in the body, so a slot freed inside the body
         // is not simply the answer.
-        let other = m.dsts.push(Dst { dtype: DType::F32, shape: [32, 32], row: 0 });
+        let other = m.dsts.push(Dst { dtype: DType::F32, shape: [32, 32], row: 0, section: 0 });
         m.push(Core::Unpack, Op::Setdst { reg: other });
         for face in 0..4u32 {
             for i in 0..4u32 {

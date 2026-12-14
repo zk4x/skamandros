@@ -293,16 +293,22 @@ impl Kernel {
         // (`bmm_large_block_zm.cpp:55-110`). A register that is not part of a block
         // is a section of its own.
         let mut section_of: BTreeMap<DstId, usize> = BTreeMap::new();
-        let mut sections: Vec<Vec<DstId>> = Vec::with_capacity(usize::from(self.dsts.len()) + self.sections.len());
-        for group in &self.sections {
+        let mut sections: Vec<Vec<DstId>> = Vec::with_capacity(usize::from(self.dsts.len()));
+        let mut grouped: BTreeMap<u32, Vec<DstId>> = BTreeMap::new();
+        for (reg, info) in self.dsts.iter() {
+            if info.section != 0 {
+                grouped.entry(info.section).or_default().push(reg);
+            }
+        }
+        for (_, group) in grouped {
             let index = sections.len();
             sections.push(group.clone());
             for reg in group {
-                section_of.insert(*reg, index);
+                section_of.insert(reg, index);
             }
         }
-        for (reg, _) in self.dsts.iter() {
-            if !section_of.contains_key(&reg) {
+        for (reg, info) in self.dsts.iter() {
+            if info.section == 0 && !section_of.contains_key(&reg) {
                 section_of.insert(reg, sections.len());
                 sections.push(vec![reg]);
             }
@@ -2076,7 +2082,9 @@ copy 32,32 %out [0] = %b0 [0]
         for role in [Core::Reader, Core::Unpack, Core::Math, Core::Pack, Core::Writer] {
             let ops: Vec<Op> = m.stream(role).collect();
             for w in ops.windows(3) {
-                if let (Op::SemWaitFree { sem: g }, Op::SemPost { sem: p }, Op::SemPost { sem: r }) = (w[0], w[1], w[2]) {
+                if let (Op::SemWaitFree { sem: g }, Op::SemPost { sem: p }, Op::SemPost { sem: r }) =
+                    (w[0].clone(), w[1].clone(), w[2].clone())
+                {
                     assert!(
                         g != p || !is_reserved(r),
                         "{role:?}: semaphore guard+post on sem{g} sits immediately before the role's lock-release on sem{r}"
@@ -2103,7 +2111,7 @@ copy 32,32 %out [0] = %b0 [0]
         use crate::dtype::DType;
         use crate::kernel::{Dst, DstId};
         let mut m = Kernel::default();
-        m.dsts.push(Dst { dtype: DType::F32, shape: [32, 32], row: 0 });
+        m.dsts.push(Dst { dtype: DType::F32, shape: [32, 32], row: 0, section: 0 });
         let d = DstId(0);
         let unpack = |m: &mut Kernel, count: u32| {
             m.push(Core::Unpack, Op::Setdst { reg: d });
@@ -2229,14 +2237,14 @@ copy 32,32 %out [0] = %b0 [0]
         let mut i = 0;
         while i + 2 < ops.len() {
             if let (Op::LoadArg { arg, .. }, Op::Li { value: v, .. }, Op::IArith { op: IOp::Add, .. }) =
-                (ops[i], ops[i + 1], ops[i + 2])
+                (ops[i].clone(), ops[i + 1].clone(), ops[i + 2].clone())
             {
                 if arg == crate::passes::mover::ARG_MCAST_SITES && v % bytes == 0 {
                     site = Some(v / bytes);
                 }
             }
             if let (Op::IArith { op: IOp::Add, b, .. }, Op::Li { value: 20, .. }, Op::IArith { op: IOp::Add, .. }) =
-                (ops[i], ops[i + 1], ops[i + 2])
+                (ops[i].clone(), ops[i + 1].clone(), ops[i + 2].clone())
             {
                 if b == crate::riscv::reg::ZERO
                     && let Some(s) = site

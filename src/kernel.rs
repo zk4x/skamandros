@@ -3,23 +3,19 @@
 
 //! The kernel's one representation.
 //!
-//! Today the compiler has two: the virtual [`crate::kernel::Kernel`] the passes
-//! above lowering edit, and the machine [`crate::kernel::MachineKernel`] the
-//! lowering produces. Which passes can run where is then a fact about which
-//! struct a pass takes, and the answer to "does this pass belong above or below
-//! lowering" is decided by the type rather than by what the pass needs. This
-//! module replaces both with one value: the ops in one slab in one program
-//! order, and the things ops name — parameters, circular buffers, `DstId`
-//! registers, lane registers, the two `Src` banks — in slabs whose entries
-//! carry the physical fact (a row, a lane, an L1 base) that the pass which
-//! settles it writes, instead of every op that mentions the register being
-//! rewritten.
+//! One value, [`Kernel`]: one op list in one linked program order, and the
+//! things ops name — parameters, circular buffers, `DstId` registers, lane
+//! registers, the two `Src` banks — in slabs whose entries carry the physical
+//! fact (a row, a lane, an L1 base) that the pass which settles it writes,
+//! instead of every op that mentions the register being rewritten. There is no
+//! separate virtual and machine kernel: the ops live in one slab and carry
+//! their phase in [`OpLinked::kind`].
 //!
 //! The phase of an op is [`OpLinked::kind`], and it is the *only* thing that
 //! says a virtual op has become a machine op: the first pass rewrites the text
 //! ops into ops over virtual `DstId` ids, the allocation and fusion pass settles
 //! every id onto a physical slot, and from there every pass — the page crossing
-//! ([`crate::sync_cbs`]), the `DstId` section handshake, the semaphore
+//! ([`crate::passes::sync_cbs`]), the `DstId` section handshake, the semaphore
 //! derivation — runs on the machine ops with no virtual variant left. A
 //! verifier's rule is therefore one scan: no [`OpKind::Virtual`] after the
 //! allocation and fusion pass, and no slot id outside its slab.
@@ -150,13 +146,6 @@ impl From<LRegId> for u32 {
         u32::from(id.0)
     }
 }
-
-/// A shape's terms: the member ops of a `Shape`, in dimension order. An id into
-/// [`Kernel::shapes`]. The terms are a side table so that [`Op`] stays a plain
-/// `Copy` value: the one virtual variant whose payload is not fixed-size.
-#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
-pub struct ShapeId(pub(crate) u32);
-slab_id!(ShapeId, u32);
 
 /// A circular buffer: an entry of the `LocalCBInterface` table. An id into
 /// [`Kernel::cbs`].
@@ -319,6 +308,11 @@ pub struct Dst {
     /// the allocation pass; a virtual `DstId` that has not been allocated keeps
     /// zero and is refused by the phase scan, not by a sentinel.
     pub row: u16,
+    /// The block section this register belongs to, zero when it is a section
+    /// of its own. A block value's tiles are handed over as one unit by the
+    /// math and pack threads, so `reg_sync` syncs all registers carrying the
+    /// same section together.
+    pub section: u32,
 }
 
 /// A lane register's own facts: its element type and, once allocation has run,
@@ -383,14 +377,6 @@ pub struct Kernel {
     // ---- the machine side ----
     /// The chip this kernel is lowered for.
     pub target: Target,
-    /// The `DstId` sections the lowering minted: a block value's `m * n` tiles,
-    /// handed over by math and pack as one unit. tt-metal's `tile_regs_acquire`
-    /// and `tile_regs_commit` bracket the whole section's math and
-    /// `tile_regs_wait`/`tile_regs_release` its whole pack
-    /// (`bmm_large_block_zm.cpp:55-110`), so `reg_sync` syncs per section
-    /// rather than per tile. Every register not named here is a section of its
-    /// own.
-    pub sections: Vec<Vec<DstId>>,
     /// Is the `DstId` bank in 16-bit mode? One mode for the whole kernel.
     pub dst_is_16_bit: bool,
     /// The semaphore table, in index order: `(index, initial value)`.
@@ -428,7 +414,6 @@ impl Kernel {
             lregs: Slab::new(),
             srcs: (Src { dtype: DType::F32 }, Src { dtype: DType::F32 }),
             target: Target::default(),
-            sections: Vec::new(),
             dst_is_16_bit: false,
             sems: Vec::new(),
             l1_sem_base: 0,
