@@ -12312,3 +12312,20 @@ and `module_change` load the built `.so` by profile path rather than requiring
 Datum: `cargo check --tests` green; simulator
 `a_page_copies_back_into_the_accumulator` passes with the new card state and
 `/tmp/tenstorrent_card.wedged` absent.
+
+### SFPU rows after a matmul inherited the MOP's `ADDR_MOD_0` dest step (2026-12-14)
+
+`matmul_configure_mop` programs `ADDR_MOD_DST_SEC0_DestIncr = 8` so the
+recorded sixteen-`MVMUL` replay walks the tile's destination rows; SFPU ops
+also encode `AddrMod = 0` but name their rows absolutely, so after a matmul
+every SFPU load/store stepped `dst_rwc` by 8 and landed on shifted rows.
+`a_pack_written_rmw_ring_with_a_matmul_addend_returns_each_page` returned
+`[1, 2, 3, 1]` instead of `[2, 8, 18, 32]`; the schedule showed
+`math #309 repeat 32 x 4` writing `dst2`, while the trace showed `dst_rwc`
+advancing by 8 on each SFPU instruction and `matmul_tile_mop` resetting only
+`DEST_TARGET_REG_CFG_MATH_OFFSET`. Both `matmul_tile_mop` and
+`matmul_block_mop` now reset `ADDR_MOD_DST_SEC0_DestIncr/DestCR/DestClear` to
+0 alongside `DEST_TARGET` when the tile finishes.
+
+Datum: the test passes `page 0..3: got 2, 8, 18, 32`; the four related
+accumulator/RMW tests stay green on the simulator.

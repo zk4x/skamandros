@@ -9183,6 +9183,17 @@ fn matmul_tile_mop(
     // `cmath_common.h:313-323`). Left at the tile's register, the next
     // lane store or fill would land one tile further on.
     m.push(Core::Math, Op::thread_word(DEST_TARGET_REG_CFG_MATH_OFFSET, 0));
+    // The MOP's counter-driven `ADDR_MOD_0` steps `dest` by 8 per `MVMUL`;
+    // SFPU ops name their rows absolutely and use `ADDR_MOD_0` as well, so
+    // leaving that step behind shifts every following SFPU load/store.
+    m.push(
+        Core::Math,
+        thread_word(&[
+            (thread::ADDR_MOD_DST_SEC0_DestIncr, 0u16),
+            (thread::ADDR_MOD_DST_SEC0_DestCR, 0),
+            (thread::ADDR_MOD_DST_SEC0_DestClear, 0),
+        ])?,
+    );
     if finish {
         matmul_finish(m, cb_a, stage_a, cb_b, stage_b);
     }
@@ -9375,6 +9386,16 @@ fn matmul_block_mop(
     // section start (`set_dest_section_base<DstStart::StartZero>`,
     // `cmath_common.h:313-323`).
     m.push(Core::Math, Op::thread_word(DEST_TARGET_REG_CFG_MATH_OFFSET, 0));
+    // The block MOP also steps `dest` by 8 on `ADDR_MOD_0`; the SFPU rows that
+    // follow are absolute and must not inherit that increment.
+    m.push(
+        Core::Math,
+        thread_word(&[
+            (thread::ADDR_MOD_DST_SEC0_DestIncr, 0u16),
+            (thread::ADDR_MOD_DST_SEC0_DestCR, 0),
+            (thread::ADDR_MOD_DST_SEC0_DestClear, 0),
+        ])?,
+    );
     Ok(())
 }
 
