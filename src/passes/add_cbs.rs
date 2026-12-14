@@ -57,10 +57,7 @@ impl Kernel {
         let zero = self.insert_before(
             self.head,
             OpKind::Virtual,
-            Op::Const {
-                dtype: crate::dtype::INDEX,
-                bits: 0,
-            },
+            Op::const_op(crate::dtype::INDEX, 0),
         );
         self.names.insert(zero, "zero".to_string());
         let mut n = 0usize;
@@ -69,15 +66,7 @@ impl Kernel {
             let dtype = self.dtype(value);
             // The page the unpacker fills is one tile: `SrcA`/`SrcB` take a tile and
             // a reduce's scaler is a page whose row 0 is the factor.
-            let cb = self.insert_before(
-                self.head,
-                OpKind::Virtual,
-                Op::Cb {
-                    dtype,
-                    page: [32, 32],
-                    len: 1,
-                },
-            );
+            let cb = self.insert_before(self.head, OpKind::Virtual, Op::cb(dtype, [32, 32], 1));
             self.names.insert(cb, format!("cb{n}"));
             // A scalar operand is a page filled with it; anything computed is
             // packed into the page. Both writes are the compiler's, so both go
@@ -88,24 +77,13 @@ impl Kernel {
                 self.insert_before(
                     consumer,
                     OpKind::Virtual,
-                    Op::Store {
-                        src: value,
-                        buffer: cb,
-                        offset: zero,
-                        shape: [32, 32],
-                        add: false,
-                    },
+                    Op::store(value, cb, zero, [32, 32], false),
                 );
             }
             let load = self.insert_before(
                 consumer,
                 OpKind::Virtual,
-                Op::Load {
-                    buffer: cb,
-                    offset: zero,
-                    shape: [32, 32],
-                    into: None,
-                },
+                Op::load(cb, zero, [32, 32], None),
             );
             self.names.insert(load, format!("page{n}"));
             n += 1;

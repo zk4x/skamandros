@@ -516,17 +516,7 @@ mod tests {
         let mut m = kernel(vec![
             (Core::Math, Op::Loop { count: 4 }),
             (Core::Math, word),
-            (
-                Core::Math,
-                Op::Setrwc {
-                    src_a: 0,
-                    src_b: 0,
-                    dst: 0,
-                    flip_src_a: false,
-                    flip_src_b: false,
-                    dst_cr: false,
-                },
-            ),
+            (Core::Math, Op::setrwc(0, 0, 0, false, false, false)),
             (Core::Math, Op::EndLoop),
         ]);
         m.licm().expect("the stream is balanced");
@@ -557,14 +547,7 @@ mod tests {
     /// and every non-moved op keep their positions.
     #[test]
     fn a_hoist_leaves_the_other_roles_stream_alone() {
-        let unpack = Op::Setadczw {
-            u0: false,
-            u1: true,
-            z0: Some(1),
-            z1: None,
-            w0: None,
-            w1: None,
-        };
+        let unpack = Op::setadczw(false, true, Some(1), None, None, None);
         let word = config(12);
         let mut m = kernel(vec![
             (Core::Unpack, unpack),

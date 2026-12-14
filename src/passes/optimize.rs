@@ -1020,12 +1020,7 @@ impl Kernel {
         };
         // One Sync Unit take. `SemWait` is a wait and a `SEMGET`, and it sits where
         // `SemWait` sat, before the consumer's next access.
-        let sync_take_op = |edge: Edge| -> Result<Op, ttStatus> {
-            Ok(Op::SemWait {
-                sem: sem(edge)?,
-                before: 0,
-            })
-        };
+        let sync_take_op = |edge: Edge| -> Result<Op, ttStatus> { Ok(Op::sem_wait(sem(edge)?, 0)) };
         // One l1_semaphore word's post: the guard first, as above; the `TensixSync`
         // orders the producer's engine work before the flag the consumer polls.
         let l1_post_ops =
@@ -1302,13 +1297,7 @@ impl Kernel {
             if std::env::var("SKAM_EDGES").is_ok() {
                 eprintln!("SKAM_EDGES init sem{sem} = {value} {edge:?}");
             }
-            inits.push((
-                Core::Unpack,
-                Op::Semset {
-                    sem,
-                    value: value as u8,
-                },
-            ));
+            inits.push((Core::Unpack, Op::semset(sem, value as u8)));
         }
         self.sems = inits
             .iter()
@@ -1369,22 +1358,8 @@ impl Kernel {
                 continue;
             }
             let core = self.core_at(i);
-            self.set_op_at(
-                i - 1,
-                Op::Li {
-                    reg,
-                    value: new_value,
-                },
-            );
-            self.set_op_at(
-                i,
-                Op::IArith {
-                    op: new_op,
-                    d,
-                    a,
-                    b,
-                },
-            );
+            self.set_op_at(i - 1, Op::li(reg, new_value));
+            self.set_op_at(i, Op::i_arith(new_op, d, a, b));
             let _ = core;
         }
     }
@@ -1548,29 +1523,22 @@ impl Kernel {
                 if new_tile && cursor == switch_at {
                     out.push((
                         core,
-                        Op::ThreadWord {
-                            addr:
-                                tt_isa::cfg::blackhole::thread::UNPACK_MISC_CFG_CfgContextOffset_0
-                                    .addr32(),
-                            value: if context == 0 { 0x0000 } else { 0x0101 },
-                        },
+                        Op::thread_word(
+                            tt_isa::cfg::blackhole::thread::UNPACK_MISC_CFG_CfgContextOffset_0
+                                .addr32(),
+                            if context == 0 { 0x0000 } else { 0x0101 },
+                        ),
                     ));
                 }
                 let (core, op) = (self.core_at(cursor), self.op_at(cursor));
                 let op = if cursor == identity {
                     if stored {
                         match op {
-                            Op::Li { reg, value } => Op::Li {
-                                reg,
-                                value: value + 4 * u32::from(context),
-                            },
+                            Op::Li { reg, value } => Op::li(reg, value + 4 * u32::from(context)),
                             other => other,
                         }
                     } else {
-                        Op::Wrcfg {
-                            input: crate::passes::encode::BASE_GPR as u8,
-                            cfg: cfg + context,
-                        }
+                        Op::wrcfg(crate::passes::encode::BASE_GPR as u8, cfg + context)
                     }
                 } else {
                     op
@@ -2290,12 +2258,7 @@ copy 32,32 %out [0] = %b0 [0]
         let mut m = machine();
         m.push(
             Core::Math,
-            Op::Sfpload {
-                lreg: LRegId(9),
-                reg: DstId(0),
-                at: 0,
-                dtype: crate::dtype::DType::F32,
-            },
+            Op::sfpload(LRegId(9), DstId(0), 0, crate::dtype::DType::F32),
         );
         assert!(verify(&m).is_err());
     }
@@ -2305,12 +2268,7 @@ copy 32,32 %out [0] = %b0 [0]
         let mut m = machine();
         m.push(
             Core::Math,
-            Op::Sfpstore {
-                lreg: LRegId(0),
-                reg: DstId(m.dst_slots()),
-                at: 0,
-                dtype: crate::dtype::DType::F32,
-            },
+            Op::sfpstore(LRegId(0), DstId(m.dst_slots()), 0, crate::dtype::DType::F32),
         );
         assert!(verify(&m).is_err());
     }
@@ -2322,12 +2280,7 @@ copy 32,32 %out [0] = %b0 [0]
         let mut m = machine();
         m.push(
             Core::Math,
-            Op::Sfpstore {
-                lreg: LRegId(0),
-                reg: DstId(0),
-                at: 1,
-                dtype: crate::dtype::DType::F32,
-            },
+            Op::sfpstore(LRegId(0), DstId(0), 1, crate::dtype::DType::F32),
         );
         assert_eq!(
             verify(&m).expect_err("an odd row"),
@@ -2461,61 +2414,16 @@ copy 32,32 %out [0] = %b0 [0]
             m.push(Core::Unpack, Op::Setdst { reg: d });
             m.push(
                 Core::Unpack,
-                Op::UnpackConfig {
-                    unit: 0,
-                    to_src: false,
-                    dtype: DType::F32,
-                    haloize: false,
-                    add_dest_cntr: true,
-                    ch1_z_stride: 0,
-                },
+                Op::unpack_config(0, false, DType::F32, false, true, 0),
             );
-            m.push(
-                Core::Unpack,
-                Op::Unpacr {
-                    unit: 0,
-                    count,
-                    flip: false,
-                    addr_mode: 0,
-                },
-            );
+            m.push(Core::Unpack, Op::unpacr(0, count, false, 0));
         };
         // The transpose's own unpack, then the math thread's in-place
         // read/write/read of the same rows.
         unpack(&mut m, 256);
-        m.push(
-            Core::Math,
-            Op::Movd2b {
-                use_dst32b_lo: true,
-                src_row: 16,
-                addr_mod: 1,
-                move4_rows: true,
-                transpose: false,
-                reg: d,
-                at: 0,
-            },
-        );
-        m.push(
-            Core::Math,
-            Op::Movb2d {
-                use_dst32b_lo: false,
-                src_row: 16,
-                addr_mod: 1,
-                move8_rows: false,
-                move4_rows: true,
-                reg: d,
-                at: 0,
-            },
-        );
-        m.push(
-            Core::Math,
-            Op::Sfpload {
-                lreg: LRegId(0),
-                reg: d,
-                at: 0,
-                dtype: DType::F32,
-            },
-        );
+        m.push(Core::Math, Op::movd2b(true, 16, 1, true, false, d, 0));
+        m.push(Core::Math, Op::movb2d(false, 16, 1, false, true, d, 0));
+        m.push(Core::Math, Op::sfpload(LRegId(0), d, 0, DType::F32));
         // The next iteration's `sumt` load reuses the slot.
         unpack(&mut m, 1024);
 
@@ -2761,7 +2669,7 @@ fn coalesce_copy_loops_of(k: &mut crate::kernel::Kernel) -> Result<(), ttStatus>
     let adds_var = |k: &crate::kernel::Kernel, offset: OpId, var: OpId| matches!(*k.at(offset), Op::Binary { op: BOp::Add, a, b } if (a == var) != (b == var));
     for (i, (id, op)) in ops.iter().enumerate() {
         let Op::VirtLoop {
-            bound,
+            bound: bound,
             unroll: false,
         } = op
         else {
@@ -2779,12 +2687,12 @@ fn coalesce_copy_loops_of(k: &mut crate::kernel::Kernel) -> Result<(), ttStatus>
             continue;
         };
         let Op::Copy {
-            dst,
-            src,
-            dst_offset,
-            src_offset,
-            shape,
-            span,
+            dst: dst,
+            src: src,
+            dst_offset: dst_offset,
+            src_offset: src_offset,
+            shape: shape,
+            span: span,
         } = *k.at(*copy_id)
         else {
             continue;
@@ -2795,25 +2703,9 @@ fn coalesce_copy_loops_of(k: &mut crate::kernel::Kernel) -> Result<(), ttStatus>
         let Some(wide) = Dim::from(shape[1]).checked_mul(Dim::from(count)) else {
             continue;
         };
-        let one = k.push_id(
-            OpKind::Virtual,
-            Op::Const {
-                dtype: DType::I32,
-                bits: 1,
-            },
-        );
-        *k.at_mut(*id) = Op::VirtLoop {
-            bound: one,
-            unroll: false,
-        };
-        *k.at_mut(*copy_id) = Op::Copy {
-            dst,
-            src,
-            dst_offset,
-            src_offset,
-            shape: [shape[0], wide],
-            span,
-        };
+        let one = k.push_id(OpKind::Virtual, Op::const_op(DType::I32, 1));
+        *k.at_mut(*id) = Op::virt_loop(one, false);
+        *k.at_mut(*copy_id) = Op::copy(dst, src, dst_offset, src_offset, [shape[0], wide], span);
     }
     Ok(())
 }

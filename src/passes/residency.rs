@@ -261,13 +261,7 @@ fn apply(k: &mut Kernel, plans: &[Resident]) -> Result<(), ttStatus> {
             store_at = k.insert_after(
                 store_at,
                 OpKind::Virtual,
-                Op::Store {
-                    src,
-                    buffer: cb,
-                    offset,
-                    shape,
-                    add: false,
-                },
+                Op::store(src, cb, offset, shape, false),
             );
             match &mut k.ops[*load].op {
                 Op::Load { buffer, .. } => *buffer = cb,

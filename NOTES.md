@@ -12156,3 +12156,10 @@ unified like this, then don't unify it"): merging would require either a
 sentinel (bound NULL on the machine side, count 0 on the text side) or a
 `LoopSource` payload enum that only moves the distinction down one level.
 `src/bin/gen_qwen_fixtures*` and `tests/qwen_small_e2e.rs` deleted.
+
+### Op constructors: shrink 43,608 -> 40,520 code lines (2026-12-14)
+
+Generated `pub(crate) const fn` constructors on `Op` for every struct variant and
+mechanically rewrote multiline `Op::Variant { ... }` expression literals to
+calls (`lower` 753, `encode` 17, `optimize` 24, `alloc` 22, `parse` 16, ...).
+The port gate is again PASS×23 byte-identical; `cargo test --lib` 144 passed.

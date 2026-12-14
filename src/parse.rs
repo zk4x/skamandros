@@ -111,12 +111,7 @@ impl Parser {
                                     );
                                     return Err(ttStatus::TT_ERROR_COPY_ENDS);
                                 }
-                                self.push(Op::Load {
-                                    buffer: src,
-                                    offset: src_offset,
-                                    shape,
-                                    into: Some(dst),
-                                });
+                                self.push(Op::load(src, src_offset, shape, Some(dst)));
                             } else {
                                 if !matches!(*self.k.at(dst), Op::Cb { .. }) {
                                     eprintln!(
@@ -124,24 +119,11 @@ impl Parser {
                                     );
                                     return Err(ttStatus::TT_ERROR_COPY_ENDS);
                                 }
-                                self.push(Op::Store {
-                                    src,
-                                    buffer: dst,
-                                    offset: dst_offset,
-                                    shape,
-                                    add: false,
-                                });
+                                self.push(Op::store(src, dst, dst_offset, shape, false));
                             }
                             continue;
                         }
-                        self.push(Op::Copy {
-                            dst,
-                            src,
-                            dst_offset,
-                            src_offset,
-                            shape,
-                            span,
-                        });
+                        self.push(Op::copy(dst, src, dst_offset, src_offset, shape, span));
                         continue;
                     }
                     "expand" => {
@@ -158,13 +140,7 @@ impl Parser {
                         }
                         let from = t.span(self)?;
                         t.end()?;
-                        self.push(Op::Expand {
-                            src,
-                            offset,
-                            pages,
-                            span,
-                            from,
-                        });
+                        self.push(Op::expand(src, offset, pages, span, from));
                         continue;
                     }
                     "expand_pull" => {
@@ -181,13 +157,7 @@ impl Parser {
                         }
                         let from = t.span(self)?;
                         t.end()?;
-                        self.push(Op::ExpandPull {
-                            src,
-                            offset,
-                            pages,
-                            span,
-                            from,
-                        });
+                        self.push(Op::expand_pull(src, offset, pages, span, from));
                         continue;
                     }
                     "roll" => {
@@ -204,11 +174,7 @@ impl Parser {
                         let dy = self.signed_term(&mut t)?;
                         t.char(']')?;
                         t.end()?;
-                        self.push(Op::Roll {
-                            src,
-                            span,
-                            by: [dx, dy],
-                        });
+                        self.push(Op::roll(src, span, [dx, dy]));
                         continue;
                     }
                     "store" => {
@@ -223,13 +189,7 @@ impl Parser {
                         let add = t.assign()?;
                         let src = self.value(&mut t)?;
                         t.end()?;
-                        self.push(Op::Store {
-                            src,
-                            buffer,
-                            offset,
-                            shape,
-                            add,
-                        });
+                        self.push(Op::store(src, buffer, offset, shape, add));
                         continue;
                     }
                     "load" => {
@@ -258,12 +218,7 @@ impl Parser {
                             let id = self.k.len();
                             self.define(name, id)?;
                         }
-                        self.push(Op::Load {
-                            buffer,
-                            offset,
-                            shape,
-                            into,
-                        });
+                        self.push(Op::load(buffer, offset, shape, into));
                         continue;
                     }
                     "matmul" => {
@@ -276,12 +231,7 @@ impl Parser {
                         // word for it (`fuse_matmul_transpose` sets it on a
                         // `transpose` read only by a `matmul`), so a parsed
                         // program always has the plain form.
-                        self.push(Op::Matmul {
-                            acc,
-                            a,
-                            b,
-                            b_transpose: false,
-                        });
+                        self.push(Op::matmul(acc, a, b, false));
                         continue;
                     }
                     "sum" => {
@@ -443,29 +393,17 @@ impl Parser {
         };
         let at = self.k.len();
         self.define(format!("zeros{at}"), at)?;
-        let zero = self.push(Op::Const {
-            dtype: INDEX,
-            bits: 0,
-        });
+        let zero = self.push(Op::const_op(INDEX, 0));
         let at = self.k.len();
         self.define(format!("ones_cb{at}"), at)?;
-        let cb = self.push(Op::Cb {
-            dtype,
-            page: [32, 32],
-            len: 1,
-        });
+        let cb = self.push(Op::cb(dtype, [32, 32], 1));
         let at = self.k.len();
         self.define(format!("ones{at}"), at)?;
         let one = self.push(Op::Const { dtype, bits });
         self.push(Op::FillCb { cb, value: one });
         let at = self.k.len();
         self.define(format!("ones_at{at}"), at)?;
-        Ok(self.push(Op::Load {
-            buffer: cb,
-            offset: zero,
-            shape: [32, 32],
-            into: None,
-        }))
+        Ok(self.push(Op::load(cb, zero, [32, 32], None)))
     }
 
     fn define(&mut self, name: String, id: usize) -> Result<(), ttStatus> {
@@ -487,10 +425,7 @@ impl Parser {
 
     /// A literal index, as a const op of the index dtype.
     fn intern_i32(&mut self, value: i32) -> OpId {
-        self.push(Op::Const {
-            dtype: INDEX,
-            bits: value as u32,
-        })
+        self.push(Op::const_op(INDEX, value as u32))
     }
 
     fn term(&mut self, t: &mut Tokens<'_>) -> Result<OpId, ttStatus> {
@@ -571,11 +506,7 @@ impl Parser {
                 if scalar {
                     self.push(Op::Variable { dtype });
                 } else {
-                    self.push(Op::Param {
-                        dtype,
-                        shape,
-                        mutable,
-                    });
+                    self.push(Op::param(dtype, shape, mutable));
                 }
             }
             "buffer" => {
@@ -597,10 +528,7 @@ impl Parser {
                 t.end()?;
                 let id = self.k.len();
                 self.define(name, id)?;
-                self.push(Op::Acc {
-                    dtype,
-                    shape: [a, b],
-                });
+                self.push(Op::acc(dtype, [a, b]));
             }
             "loop" => {
                 let bound = self.term(t)?;
@@ -651,11 +579,7 @@ impl Parser {
                 t.end()?;
                 let id = self.k.len();
                 self.define(name, id)?;
-                self.push(Op::Select {
-                    cond,
-                    if_true,
-                    if_false,
-                });
+                self.push(Op::select(cond, if_true, if_false));
             }
             "transpose" => {
                 let src = t.value(&self.symbols)?;

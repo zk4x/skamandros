@@ -305,10 +305,7 @@ fn fuse_section(
             end = next.min(sweeps.len());
         }
         let body = build_group(m, &sweeps[at..end], stores, loads, other)?;
-        out.push(Op::Repeat {
-            len: body.len() as u16,
-            count: 32,
-        });
+        out.push(Op::repeat(body.len() as u16, 32));
         out.extend(body);
         at = end;
     }
@@ -414,23 +411,13 @@ fn build_group(
                     match cross.get(&reg) {
                         Some(&value) if !defined.contains(&reg) => {
                             defined.insert(reg);
-                            body.push(Op::Sfpload {
-                                lreg: lane,
-                                reg,
-                                at: 0,
-                                dtype,
-                            });
+                            body.push(Op::sfpload(lane, reg, 0, dtype));
                             body.push(Op::SfpMov { a: lane, d: value });
                         }
                         Some(&value) => {
                             body.push(Op::SfpMov { a: value, d: lane });
                         }
-                        None => body.push(Op::Sfpload {
-                            lreg: lane,
-                            reg,
-                            at: 0,
-                            dtype,
-                        }),
+                        None => body.push(Op::sfpload(lane, reg, 0, dtype)),
                     }
                 }
                 Op::Sfpstore {
@@ -443,21 +430,11 @@ fn build_group(
                             if interior(reg) {
                                 body.push(Op::SfpMov { a: lane, d: value });
                             } else {
-                                body.push(Op::Sfpstore {
-                                    lreg: lane,
-                                    reg,
-                                    at: 0,
-                                    dtype,
-                                });
+                                body.push(Op::sfpstore(lane, reg, 0, dtype));
                                 body.push(Op::SfpMov { a: lane, d: value });
                             }
                         }
-                        None => body.push(Op::Sfpstore {
-                            lreg: lane,
-                            reg,
-                            at: 0,
-                            dtype,
-                        }),
+                        None => body.push(Op::sfpstore(lane, reg, 0, dtype)),
                     }
                 }
                 mut op => {
@@ -521,24 +498,11 @@ fn allocate_body(m: &mut Kernel, body: &mut Vec<Op>, dtype: DType) -> Result<(),
         // register; that is what makes it a window and not a reload per use.
         // The lane moves are raw 32-bit words (`INT32`), which is what makes
         // them bit-exact for both `f32` and `i32` bodies.
-        body.insert(
-            a,
-            Op::Sfpstore {
-                lreg: LRegId::from(name),
-                reg: tile,
-                at: 0,
-                dtype: DType::I32,
-            },
-        );
+        body.insert(a, Op::sfpstore(LRegId::from(name), tile, 0, DType::I32));
         let after = b + 1;
         body.insert(
             after + 1,
-            Op::Sfpload {
-                lreg: LRegId::from(fresh),
-                reg: tile,
-                at: 0,
-                dtype: DType::I32,
-            },
+            Op::sfpload(LRegId::from(fresh), tile, 0, DType::I32),
         );
         let mut rename: BTreeMap<LReg, LReg> = BTreeMap::new();
         rename.insert(LRegId::from(name), LRegId::from(fresh));
@@ -1682,31 +1646,28 @@ copy 32,32 %out [0] = %bo [0]
         m.dst_is_16_bit = false;
         let mut body: Vec<Op> = Vec::new();
         for i in 0..9u16 {
-            body.push(Op::LaneConst {
-                lreg: LRegId(VIRTUAL + i),
-                bits: u32::from(i),
-            });
+            body.push(Op::lane_const(LRegId(VIRTUAL + i), u32::from(i)));
         }
-        body.push(Op::SfpMad {
-            mod1: 0,
-            a: LRegId(VIRTUAL),
-            b: LRegId(VIRTUAL + 1),
-            c: LRegId(VIRTUAL + 2),
-            d: LRegId(VIRTUAL + 3),
-        });
-        body.push(Op::SfpMad {
-            mod1: 0,
-            a: LRegId(VIRTUAL + 4),
-            b: LRegId(VIRTUAL + 5),
-            c: LRegId(VIRTUAL + 6),
-            d: LRegId(VIRTUAL + 7),
-        });
-        body.push(Op::BinarySfp {
-            op: crate::kernel::BinarySfpOp::Add,
-            a: LRegId(VIRTUAL + 8),
-            b: LRegId(VIRTUAL),
-            d: LRegId(VIRTUAL + 9),
-        });
+        body.push(Op::sfp_mad(
+            0,
+            LRegId(VIRTUAL),
+            LRegId(VIRTUAL + 1),
+            LRegId(VIRTUAL + 2),
+            LRegId(VIRTUAL + 3),
+        ));
+        body.push(Op::sfp_mad(
+            0,
+            LRegId(VIRTUAL + 4),
+            LRegId(VIRTUAL + 5),
+            LRegId(VIRTUAL + 6),
+            LRegId(VIRTUAL + 7),
+        ));
+        body.push(Op::binary_sfp(
+            crate::kernel::BinarySfpOp::Add,
+            LRegId(VIRTUAL + 8),
+            LRegId(VIRTUAL),
+            LRegId(VIRTUAL + 9),
+        ));
         allocate_body(&mut m, &mut body, DType::F32).expect("the spill makes it fit");
         assert_eq!(usize::from(m.dsts.len()), 1, "one spill tile");
         assert_eq!(
@@ -1750,33 +1711,9 @@ copy 32,32 %out [0] = %bo [0]
             row: 0,
         });
         assert_ne!(a, b);
-        m.push(
-            Core::Math,
-            Op::Sfpstore {
-                lreg: LRegId(0),
-                reg: a,
-                at: 0,
-                dtype: DType::F32,
-            },
-        );
-        m.push(
-            Core::Math,
-            Op::Sfpload {
-                lreg: LRegId(0),
-                reg: a,
-                at: 0,
-                dtype: DType::F32,
-            },
-        );
-        m.push(
-            Core::Math,
-            Op::Sfpstore {
-                lreg: LRegId(0),
-                reg: b,
-                at: 0,
-                dtype: DType::F32,
-            },
-        );
+        m.push(Core::Math, Op::sfpstore(LRegId(0), a, 0, DType::F32));
+        m.push(Core::Math, Op::sfpload(LRegId(0), a, 0, DType::F32));
+        m.push(Core::Math, Op::sfpstore(LRegId(0), b, 0, DType::F32));
         m.alloc().expect("they fit");
         assert_eq!(usize::from(m.dsts.len()), 1);
         assert_eq!(
@@ -1815,58 +1752,27 @@ copy 32,32 %out [0] = %bo [0]
             for i in 0..4u32 {
                 m.push(
                     Core::Math,
-                    Op::Movd2b {
-                        use_dst32b_lo: true,
-                        src_row: 16 + 4 * i,
-                        addr_mod: 1,
-                        move4_rows: true,
-                        transpose: false,
-                        reg: tile,
-                        at: face * 16 + 4 * i,
-                    },
+                    Op::movd2b(true, 16 + 4 * i, 1, true, false, tile, face * 16 + 4 * i),
                 );
             }
             m.push(Core::Math, Op::Trnspsrcb);
             for i in 0..4u32 {
                 m.push(
                     Core::Math,
-                    Op::Movd2b {
-                        use_dst32b_lo: false,
-                        src_row: 16 + 4 * i,
-                        addr_mod: 1,
-                        move4_rows: true,
-                        transpose: false,
-                        reg: tile,
-                        at: face * 16 + 4 * i,
-                    },
+                    Op::movd2b(false, 16 + 4 * i, 1, true, false, tile, face * 16 + 4 * i),
                 );
             }
             for i in 0..4u32 {
                 m.push(
                     Core::Math,
-                    Op::Movb2d {
-                        use_dst32b_lo: false,
-                        src_row: 16 + 4 * i,
-                        addr_mod: 1,
-                        move8_rows: false,
-                        move4_rows: true,
-                        reg: tile,
-                        at: face * 16 + 4 * i,
-                    },
+                    Op::movb2d(false, 16 + 4 * i, 1, false, true, tile, face * 16 + 4 * i),
                 );
             }
         }
         for band in 0..8u32 {
             m.push(
                 Core::Math,
-                Op::Mova2d {
-                    use_dst32b_lo: true,
-                    src_row: 8 * band,
-                    addr_mod: 1,
-                    move8_rows: true,
-                    reg: tile,
-                    at: 8 * band,
-                },
+                Op::mova2d(true, 8 * band, 1, true, tile, 8 * band),
             );
         }
         m.push(Core::Math, Op::EndLoop);

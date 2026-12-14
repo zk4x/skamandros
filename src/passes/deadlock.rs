@@ -1270,21 +1270,15 @@ copy 32,32 %po [0] = %bo [0]
     #[test]
     fn a_niu_barrier_behind_a_count_with_no_issue_is_refused() {
         let mut m = Kernel::default();
+        m.push(Core::Writer, Op::increment(crate::riscv::reg::S5));
         m.push(
             Core::Writer,
-            Op::Increment {
-                reg: crate::riscv::reg::S5,
-            },
-        );
-        m.push(
-            Core::Writer,
-            Op::NiuWritesFlushed {
-                acked: tt_isa::arch::blackhole::noc::niu::WR_ACK_RECEIVED as i32,
-                issued: crate::riscv::reg::S5,
-                outstanding: tt_isa::arch::blackhole::noc::niu::reqs_outstanding(
-                    crate::passes::mover::TXN,
-                ) as i32,
-            },
+            Op::niu_writes_flushed(
+                tt_isa::arch::blackhole::noc::niu::WR_ACK_RECEIVED as i32,
+                crate::riscv::reg::S5,
+                tt_isa::arch::blackhole::noc::niu::reqs_outstanding(crate::passes::mover::TXN)
+                    as i32,
+            ),
         );
         assert_eq!(m.check_deadlock(), Err(ttStatus::TT_ERROR_CB_DEADLOCK));
     }
@@ -1296,13 +1290,12 @@ copy 32,32 %po [0] = %bo [0]
         let mut m = Kernel::default();
         m.push(
             Core::Writer,
-            Op::NiuWritesFlushed {
-                acked: tt_isa::arch::blackhole::noc::niu::WR_ACK_RECEIVED as i32,
-                issued: crate::riscv::reg::S5,
-                outstanding: tt_isa::arch::blackhole::noc::niu::reqs_outstanding(
-                    crate::passes::mover::TXN,
-                ) as i32,
-            },
+            Op::niu_writes_flushed(
+                tt_isa::arch::blackhole::noc::niu::WR_ACK_RECEIVED as i32,
+                crate::riscv::reg::S5,
+                tt_isa::arch::blackhole::noc::niu::reqs_outstanding(crate::passes::mover::TXN)
+                    as i32,
+            ),
         );
         check_niu_barriers(&m).expect("a barrier with nothing outstanding");
     }
@@ -1314,30 +1307,19 @@ copy 32,32 %po [0] = %bo [0]
         use tt_isa::arch::blackhole::noc::niu::initiator;
         let mut m = Kernel::default();
         m.push(Core::Writer, Op::Increment { reg: reg::S5 });
+        m.push(Core::Writer, Op::li(reg::T0, 1));
         m.push(
             Core::Writer,
-            Op::Li {
-                reg: reg::T0,
-                value: 1,
-            },
+            Op::sw(reg::T0, reg::T5, initiator::CMD_CTRL as i32),
         );
         m.push(
             Core::Writer,
-            Op::Sw {
-                value: reg::T0,
-                base: reg::T5,
-                at: initiator::CMD_CTRL as i32,
-            },
-        );
-        m.push(
-            Core::Writer,
-            Op::NiuWritesFlushed {
-                acked: tt_isa::arch::blackhole::noc::niu::WR_ACK_RECEIVED as i32,
-                issued: crate::riscv::reg::S5,
-                outstanding: tt_isa::arch::blackhole::noc::niu::reqs_outstanding(
-                    crate::passes::mover::TXN,
-                ) as i32,
-            },
+            Op::niu_writes_flushed(
+                tt_isa::arch::blackhole::noc::niu::WR_ACK_RECEIVED as i32,
+                crate::riscv::reg::S5,
+                tt_isa::arch::blackhole::noc::niu::reqs_outstanding(crate::passes::mover::TXN)
+                    as i32,
+            ),
         );
         check_niu_barriers(&m).expect("one issue behind the barrier");
     }

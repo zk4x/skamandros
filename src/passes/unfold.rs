@@ -142,13 +142,8 @@ impl Build<'_> {
 
     fn kf(&mut self, x: f32, tag: &str) -> OpId {
         self.value(tag);
-        self.out.push_id(
-            OpKind::Virtual,
-            Op::Const {
-                dtype: DType::F32,
-                bits: x.to_bits(),
-            },
-        )
+        self.out
+            .push_id(OpKind::Virtual, Op::const_op(DType::F32, x.to_bits()))
     }
 
     fn bin(&mut self, op: BOp, a: OpId, b: OpId, tag: &str) -> OpId {
@@ -168,14 +163,7 @@ impl Build<'_> {
 
     fn select(&mut self, cond: OpId, t: OpId, f: OpId, tag: &str) -> OpId {
         self.value(tag);
-        self.out.push_id(
-            OpKind::Virtual,
-            Op::Select {
-                cond,
-                if_true: t,
-                if_false: f,
-            },
-        )
+        self.out.push_id(OpKind::Virtual, Op::select(cond, t, f))
     }
 
     /// `trunc x`: toward zero. The IR's cast to `i32` truncates (the SFPU's

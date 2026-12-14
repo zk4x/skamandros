@@ -1911,7 +1911,7 @@ impl Kernel {
         match self.op(value) {
             Some(Op::Const {
                 dtype: DType::I32,
-                bits,
+                bits: bits,
             }) => {
                 let n = (*bits as i32).unsigned_abs();
                 if n == 0 {
@@ -2106,7 +2106,9 @@ impl Kernel {
             Op::Shape(sid) => {
                 let Some(ops) = self.shapes.get(sid) else {
                     eprintln!("libskamandros: shape op {value} names a missing shape");
-                    return Err(crate::status::internal_bug("a shape op names a missing shape"));
+                    return Err(crate::status::internal_bug(
+                        "a shape op names a missing shape",
+                    ));
                 };
                 let mut dims: Vec<Dim> = Vec::with_capacity(ops.len());
                 for op in ops {
@@ -2276,7 +2278,9 @@ impl Kernel {
                 Op::Shape(sid) => {
                     let Some(ops) = self.shapes.get(sid) else {
                         eprintln!("libskamandros: shape {id} names a missing shape");
-                        return Err(crate::status::internal_bug("a shape op names a missing shape"));
+                        return Err(crate::status::internal_bug(
+                            "a shape op names a missing shape",
+                        ));
                     };
                     if ops.is_empty() {
                         eprintln!("libskamandros: shape {id} has no terms");
@@ -2944,11 +2948,11 @@ impl Kernel {
                     let _ = s;
                 }
                 Op::Expand {
-                    src,
-                    offset,
-                    pages,
-                    span,
-                    from,
+                    src: src,
+                    offset: offset,
+                    pages: pages,
+                    span: span,
+                    from: from,
                 }
                 | Op::ExpandPull {
                     src,
@@ -3155,7 +3159,9 @@ impl Kernel {
         };
         let Some(ops) = self.shapes.get(sid) else {
             eprintln!("libskamandros: term list {value} at {at} names a missing shape");
-            return Err(crate::status::internal_bug("a shape op names a missing shape"));
+            return Err(crate::status::internal_bug(
+                "a shape op names a missing shape",
+            ));
         };
         for term in ops.iter() {
             self.expect_index_scalar(*term, at)?;

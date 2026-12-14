@@ -82,13 +82,9 @@ impl Unroll<'_> {
                         return Err(ttStatus::TT_ERROR_LOOP_BOUND_SYMBOLIC);
                     }
                     for trip in 0..trips {
-                        let value = self.out.push_id(
-                            OpKind::Virtual,
-                            Op::Const {
-                                dtype: dtype::INDEX,
-                                bits: trip as u32,
-                            },
-                        );
+                        let value = self
+                            .out
+                            .push_id(OpKind::Virtual, Op::const_op(dtype::INDEX, trip as u32));
                         // One trip's values are dead once the trip is written:
                         // seed the body's map with the enclosing scope and drop
                         // it, so the next trip gets its own copies.
@@ -104,13 +100,9 @@ impl Unroll<'_> {
                 } => {
                     let end = matching_end(ops, at, to)?;
                     let bound = *map.get(bound).ok_or(ttStatus::TT_ERROR_VALUE_UNDEFINED)?;
-                    let new = self.out.push_id(
-                        OpKind::Virtual,
-                        Op::VirtLoop {
-                            bound,
-                            unroll: false,
-                        },
-                    );
+                    let new = self
+                        .out
+                        .push_id(OpKind::Virtual, Op::virt_loop(bound, false));
                     map.insert(*id, new);
                     self.emit(ops, at + 1, end, map)?;
                     self.out.push(OpKind::Virtual, Op::VirtEndLoop);

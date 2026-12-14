@@ -1243,3 +1243,812 @@ impl<'a> Iterator for ParamsMut<'a> {
         }
     }
 }
+
+impl Op {
+    pub(crate) const fn add_dma_reg(d: u8, a: u8, b: u8) -> Op {
+        Op::AddDmaReg { d: d, a: a, b: b }
+    }
+
+    pub(crate) const fn addi(d: u8, s: u8, imm: i32) -> Op {
+        Op::Addi {
+            d: d,
+            s: s,
+            imm: imm,
+        }
+    }
+
+    pub(crate) const fn alu_acc_ctrl(fp32: bool, zero_flag_src: bool) -> Op {
+        Op::AluAccCtrl {
+            fp32: fp32,
+            zero_flag_src: zero_flag_src,
+        }
+    }
+
+    pub(crate) const fn binary(op: BOp, a: OpId, b: OpId) -> Op {
+        Op::Binary { op: op, a: a, b: b }
+    }
+
+    pub(crate) const fn binary_sfp(op: BinarySfpOp, a: LRegId, b: LRegId, d: LRegId) -> Op {
+        Op::BinarySfp {
+            op: op,
+            a: a,
+            b: b,
+            d: d,
+        }
+    }
+
+    pub(crate) const fn bne(a: u8, b: u8, imm: i32) -> Op {
+        Op::Bne {
+            a: a,
+            b: b,
+            imm: imm,
+        }
+    }
+
+    pub(crate) const fn cb(dtype: DType, page: [Dim; 2], len: Dim) -> Op {
+        Op::Cb {
+            dtype: dtype,
+            page: page,
+            len: len,
+        }
+    }
+
+    pub(crate) const fn cmdbuf_wr_reg(buffer: u8, register: u8, value: u8) -> Op {
+        Op::CmdbufWrReg {
+            buffer: buffer,
+            register: register,
+            value: value,
+        }
+    }
+
+    pub(crate) const fn cmov(cond: u8, a: u8, b: u8, d: u8) -> Op {
+        Op::Cmov {
+            cond: cond,
+            a: a,
+            b: b,
+            d: d,
+        }
+    }
+
+    pub(crate) const fn const_op(dtype: DType, bits: u32) -> Op {
+        Op::Const {
+            dtype: dtype,
+            bits: bits,
+        }
+    }
+
+    pub(crate) const fn copy(
+        dst: OpId,
+        src: OpId,
+        dst_offset: OpId,
+        src_offset: OpId,
+        shape: [Dim; 2],
+        span: Span,
+    ) -> Op {
+        Op::Copy {
+            dst: dst,
+            src: src,
+            dst_offset: dst_offset,
+            src_offset: src_offset,
+            shape: shape,
+            span: span,
+        }
+    }
+
+    pub(crate) const fn elw(
+        op: ElwOp,
+        bcast: Bcast,
+        addr_mod: u32,
+        clear: u32,
+        src_banks: u8,
+        accum: bool,
+        reg: DstId,
+        at: u32,
+    ) -> Op {
+        Op::Elw {
+            op: op,
+            bcast: bcast,
+            addr_mod: addr_mod,
+            clear: clear,
+            src_banks: src_banks,
+            accum: accum,
+            reg: reg,
+            at: at,
+        }
+    }
+
+    pub(crate) const fn expand(src: OpId, offset: OpId, pages: OpId, span: Span, from: Span) -> Op {
+        Op::Expand {
+            src: src,
+            offset: offset,
+            pages: pages,
+            span: span,
+            from: from,
+        }
+    }
+
+    pub(crate) const fn expand_pull(
+        src: OpId,
+        offset: OpId,
+        pages: OpId,
+        span: Span,
+        from: Span,
+    ) -> Op {
+        Op::ExpandPull {
+            src: src,
+            offset: offset,
+            pages: pages,
+            span: span,
+            from: from,
+        }
+    }
+
+    pub(crate) const fn gapool(
+        flip_src_b: bool,
+        flip_src_a: bool,
+        addr_mod: u32,
+        reg: DstId,
+        at: u32,
+        src_banks: u8,
+    ) -> Op {
+        Op::Gapool {
+            flip_src_b: flip_src_b,
+            flip_src_a: flip_src_a,
+            addr_mod: addr_mod,
+            reg: reg,
+            at: at,
+            src_banks: src_banks,
+        }
+    }
+
+    pub(crate) const fn gmpool(
+        flip_src_b: bool,
+        flip_src_a: bool,
+        addr_mod: u32,
+        arg_max: u32,
+        reg: DstId,
+        at: u32,
+        src_banks: u8,
+    ) -> Op {
+        Op::Gmpool {
+            flip_src_b: flip_src_b,
+            flip_src_a: flip_src_a,
+            addr_mod: addr_mod,
+            arg_max: arg_max,
+            reg: reg,
+            at: at,
+            src_banks: src_banks,
+        }
+    }
+
+    pub(crate) const fn i_arith(op: IOp, d: u8, a: u8, b: u8) -> Op {
+        Op::IArith {
+            op: op,
+            d: d,
+            a: a,
+            b: b,
+        }
+    }
+
+    pub(crate) const fn incrwc(src_a: u32, src_b: u32, dst: u32) -> Op {
+        Op::Incrwc {
+            src_a: src_a,
+            src_b: src_b,
+            dst: dst,
+        }
+    }
+
+    pub(crate) const fn l1_poll_below(base: u8, reg: u8, bound: u8) -> Op {
+        Op::L1PollBelow {
+            base: base,
+            reg: reg,
+            bound: bound,
+        }
+    }
+
+    pub(crate) const fn l1_poll_non_zero(base: u8, reg: u8) -> Op {
+        Op::L1PollNonZero {
+            base: base,
+            reg: reg,
+        }
+    }
+
+    pub(crate) const fn lane_const(lreg: LRegId, bits: u32) -> Op {
+        Op::LaneConst {
+            lreg: lreg,
+            bits: bits,
+        }
+    }
+
+    pub(crate) const fn li(reg: u8, value: u32) -> Op {
+        Op::Li {
+            reg: reg,
+            value: value,
+        }
+    }
+
+    pub(crate) const fn load(
+        buffer: OpId,
+        offset: OpId,
+        shape: [Dim; 2],
+        into: Option<OpId>,
+    ) -> Op {
+        Op::Load {
+            buffer: buffer,
+            offset: offset,
+            shape: shape,
+            into: into,
+        }
+    }
+
+    pub(crate) const fn load_arg(reg: u8, arg: i32) -> Op {
+        Op::LoadArg { reg: reg, arg: arg }
+    }
+
+    pub(crate) const fn loop_op(count: u32) -> Op {
+        Op::Loop { count: count }
+    }
+
+    pub(crate) const fn lw(reg: u8, base: u8, at: i32) -> Op {
+        Op::Lw {
+            reg: reg,
+            base: base,
+            at: at,
+        }
+    }
+
+    pub(crate) const fn matmul(acc: OpId, a: OpId, b: OpId, b_transpose: bool) -> Op {
+        Op::Matmul {
+            acc: acc,
+            a: a,
+            b: b,
+            b_transpose: b_transpose,
+        }
+    }
+
+    pub(crate) const fn mova2d(
+        use_dst32b_lo: bool,
+        src_row: u32,
+        addr_mod: u32,
+        move8_rows: bool,
+        reg: DstId,
+        at: u32,
+    ) -> Op {
+        Op::Mova2d {
+            use_dst32b_lo: use_dst32b_lo,
+            src_row: src_row,
+            addr_mod: addr_mod,
+            move8_rows: move8_rows,
+            reg: reg,
+            at: at,
+        }
+    }
+
+    pub(crate) const fn movb2d(
+        use_dst32b_lo: bool,
+        src_row: u32,
+        addr_mod: u32,
+        move8_rows: bool,
+        move4_rows: bool,
+        reg: DstId,
+        at: u32,
+    ) -> Op {
+        Op::Movb2d {
+            use_dst32b_lo: use_dst32b_lo,
+            src_row: src_row,
+            addr_mod: addr_mod,
+            move8_rows: move8_rows,
+            move4_rows: move4_rows,
+            reg: reg,
+            at: at,
+        }
+    }
+
+    pub(crate) const fn movd2b(
+        use_dst32b_lo: bool,
+        src_row: u32,
+        addr_mod: u32,
+        move4_rows: bool,
+        transpose: bool,
+        reg: DstId,
+        at: u32,
+    ) -> Op {
+        Op::Movd2b {
+            use_dst32b_lo: use_dst32b_lo,
+            src_row: src_row,
+            addr_mod: addr_mod,
+            move4_rows: move4_rows,
+            transpose: transpose,
+            reg: reg,
+            at: at,
+        }
+    }
+
+    pub(crate) const fn mvmul(
+        reg: DstId,
+        at: u32,
+        addr_mod: u32,
+        flip_a: bool,
+        flip_b: bool,
+        b_transpose: bool,
+        src_banks: u8,
+    ) -> Op {
+        Op::Mvmul {
+            reg: reg,
+            at: at,
+            addr_mod: addr_mod,
+            flip_a: flip_a,
+            flip_b: flip_b,
+            b_transpose: b_transpose,
+            src_banks: src_banks,
+        }
+    }
+
+    pub(crate) const fn niu_reads_flushed(received: i32, issued: u8) -> Op {
+        Op::NiuReadsFlushed {
+            received: received,
+            issued: issued,
+        }
+    }
+
+    pub(crate) const fn niu_writes_flushed(acked: i32, issued: u8, outstanding: i32) -> Op {
+        Op::NiuWritesFlushed {
+            acked: acked,
+            issued: issued,
+            outstanding: outstanding,
+        }
+    }
+
+    pub(crate) const fn pack_rows(rows: u32, last: bool) -> Op {
+        Op::PackRows {
+            rows: rows,
+            last: last,
+        }
+    }
+
+    pub(crate) const fn quasar_unpack_base(
+        cb: CbId,
+        unit: u8,
+        offset: u32,
+        extra: Option<u8>,
+    ) -> Op {
+        Op::QuasarUnpackBase {
+            cb: cb,
+            unit: unit,
+            offset: offset,
+            extra: extra,
+        }
+    }
+
+    pub(crate) const fn rd_cfg(gpr: u8, cfg: u16) -> Op {
+        Op::RdCfg { gpr: gpr, cfg: cfg }
+    }
+
+    pub(crate) const fn replay(index: u16, count: u16, exec: bool, load: bool) -> Op {
+        Op::Replay {
+            index: index,
+            count: count,
+            exec: exec,
+            load: load,
+        }
+    }
+
+    pub(crate) const fn rocc_poll(write: bool, reg: u8) -> Op {
+        Op::RoccPoll {
+            write: write,
+            reg: reg,
+        }
+    }
+
+    pub(crate) const fn select(cond: OpId, if_true: OpId, if_false: OpId) -> Op {
+        Op::Select {
+            cond: cond,
+            if_true: if_true,
+            if_false: if_false,
+        }
+    }
+
+    pub(crate) const fn sem_get(sem: u8) -> Op {
+        Op::SemGet { sem: sem }
+    }
+
+    pub(crate) const fn sem_poll_below(sem: u8, bound: u8) -> Op {
+        Op::SemPollBelow {
+            sem: sem,
+            bound: bound,
+        }
+    }
+
+    pub(crate) const fn sem_post(sem: u8) -> Op {
+        Op::SemPost { sem: sem }
+    }
+
+    pub(crate) const fn sem_wait_no_get(sem: u8, before: u8) -> Op {
+        Op::SemWaitNoGet {
+            sem: sem,
+            before: before,
+        }
+    }
+
+    pub(crate) const fn set_dma_reg(value: u8, target: u8, high: bool) -> Op {
+        Op::SetDmaReg {
+            value: value,
+            target: target,
+            high: high,
+        }
+    }
+
+    pub(crate) const fn set_dst_target(reg: DstId) -> Op {
+        Op::SetDstTarget { reg: reg }
+    }
+
+    pub(crate) const fn set_pack_config(dtype: DType, mask: PackMask, l1_acc: bool) -> Op {
+        Op::SetPackConfig {
+            dtype: dtype,
+            mask: mask,
+            l1_acc: l1_acc,
+        }
+    }
+
+    pub(crate) const fn set_pack_offset(reg: DstId, at: u32) -> Op {
+        Op::SetPackOffset { reg: reg, at: at }
+    }
+
+    pub(crate) const fn setadcx(unit: u8, first: u32, count: u32) -> Op {
+        Op::Setadcx {
+            unit: unit,
+            first: first,
+            count: count,
+        }
+    }
+
+    pub(crate) const fn setadcx_word(unit: u8, first: u32, count: u32) -> Op {
+        Op::SetadcxWord {
+            unit: unit,
+            first: first,
+            count: count,
+        }
+    }
+
+    pub(crate) const fn setadczw(
+        u0: bool,
+        u1: bool,
+        z0: Option<u32>,
+        z1: Option<u32>,
+        w0: Option<u32>,
+        w1: Option<u32>,
+    ) -> Op {
+        Op::Setadczw {
+            u0: u0,
+            u1: u1,
+            z0: z0,
+            z1: z1,
+            w0: w0,
+            w1: w1,
+        }
+    }
+
+    pub(crate) const fn setrwc(
+        src_a: u32,
+        src_b: u32,
+        dst: u32,
+        flip_src_a: bool,
+        flip_src_b: bool,
+        dst_cr: bool,
+    ) -> Op {
+        Op::Setrwc {
+            src_a: src_a,
+            src_b: src_b,
+            dst: dst,
+            flip_src_a: flip_src_a,
+            flip_src_b: flip_src_b,
+            dst_cr: dst_cr,
+        }
+    }
+
+    pub(crate) const fn sfp_abs(mod1: u32, a: LRegId, d: LRegId) -> Op {
+        Op::SfpAbs {
+            mod1: mod1,
+            a: a,
+            d: d,
+        }
+    }
+
+    pub(crate) const fn sfp_arecip(mod1: u32, a: LRegId, d: LRegId) -> Op {
+        Op::SfpArecip {
+            mod1: mod1,
+            a: a,
+            d: d,
+        }
+    }
+
+    pub(crate) const fn sfp_cast(mod1: u32, a: LRegId, d: LRegId) -> Op {
+        Op::SfpCast {
+            mod1: mod1,
+            a: a,
+            d: d,
+        }
+    }
+
+    pub(crate) const fn sfp_encc(first: u32, second: u32, mod1: u32) -> Op {
+        Op::SfpEncc {
+            first: first,
+            second: second,
+            mod1: mod1,
+        }
+    }
+
+    pub(crate) const fn sfp_exexp(mod1: u32, a: LRegId, d: LRegId) -> Op {
+        Op::SfpExexp {
+            mod1: mod1,
+            a: a,
+            d: d,
+        }
+    }
+
+    pub(crate) const fn sfp_exman(mod1: u32, a: LRegId, d: LRegId) -> Op {
+        Op::SfpExman {
+            mod1: mod1,
+            a: a,
+            d: d,
+        }
+    }
+
+    pub(crate) const fn sfp_gt(mod1: u32, fp32: bool, vc: LRegId, vd: LRegId) -> Op {
+        Op::SfpGt {
+            mod1: mod1,
+            fp32: fp32,
+            vc: vc,
+            vd: vd,
+        }
+    }
+
+    pub(crate) const fn sfp_iadd(imm: u32, a: LRegId, d: LRegId, mod1: u32) -> Op {
+        Op::SfpIadd {
+            imm: imm,
+            a: a,
+            d: d,
+            mod1: mod1,
+        }
+    }
+
+    pub(crate) const fn sfp_le(mod1: u32, fp32: bool, vc: LRegId, vd: LRegId) -> Op {
+        Op::SfpLe {
+            mod1: mod1,
+            fp32: fp32,
+            vc: vc,
+            vd: vd,
+        }
+    }
+
+    pub(crate) const fn sfp_mad(mod1: u32, a: LRegId, b: LRegId, c: LRegId, d: LRegId) -> Op {
+        Op::SfpMad {
+            mod1: mod1,
+            a: a,
+            b: b,
+            c: c,
+            d: d,
+        }
+    }
+
+    pub(crate) const fn sfp_mov(a: LRegId, d: LRegId) -> Op {
+        Op::SfpMov { a: a, d: d }
+    }
+
+    pub(crate) const fn sfp_mul24(upper: bool, a: LRegId, b: LRegId, d: LRegId) -> Op {
+        Op::SfpMul24 {
+            upper: upper,
+            a: a,
+            b: b,
+            d: d,
+        }
+    }
+
+    pub(crate) const fn sfp_setcc(mod1: u32, a: LRegId) -> Op {
+        Op::SfpSetcc { mod1: mod1, a: a }
+    }
+
+    pub(crate) const fn sfp_shft(mod1: u32, amount: LRegId, a: LRegId, d: LRegId) -> Op {
+        Op::SfpShft {
+            mod1: mod1,
+            amount: amount,
+            a: a,
+            d: d,
+        }
+    }
+
+    pub(crate) const fn sfp_stoch_rnd(mod1: u32, a: LRegId, d: LRegId) -> Op {
+        Op::SfpStochRnd {
+            mod1: mod1,
+            a: a,
+            d: d,
+        }
+    }
+
+    pub(crate) const fn sfpload(lreg: LRegId, reg: DstId, at: u32, dtype: DType) -> Op {
+        Op::Sfpload {
+            lreg: lreg,
+            reg: reg,
+            at: at,
+            dtype: dtype,
+        }
+    }
+
+    pub(crate) const fn sfpstore(lreg: LRegId, reg: DstId, at: u32, dtype: DType) -> Op {
+        Op::Sfpstore {
+            lreg: lreg,
+            reg: reg,
+            at: at,
+            dtype: dtype,
+        }
+    }
+
+    pub(crate) const fn stallwait(block: u32, cond: u32) -> Op {
+        Op::Stallwait {
+            block: block,
+            cond: cond,
+        }
+    }
+
+    pub(crate) const fn store(
+        src: OpId,
+        buffer: OpId,
+        offset: OpId,
+        shape: [Dim; 2],
+        add: bool,
+    ) -> Op {
+        Op::Store {
+            src: src,
+            buffer: buffer,
+            offset: offset,
+            shape: shape,
+            add: add,
+        }
+    }
+
+    pub(crate) const fn sw(value: u8, base: u8, at: i32) -> Op {
+        Op::Sw {
+            value: value,
+            base: base,
+            at: at,
+        }
+    }
+
+    pub(crate) const fn thread_word(addr: u16, value: u16) -> Op {
+        Op::ThreadWord {
+            addr: addr,
+            value: value,
+        }
+    }
+
+    pub(crate) const fn unary_sfp(op: UnarySfpOp, a: LRegId, d: LRegId) -> Op {
+        Op::UnarySfp { op: op, a: a, d: d }
+    }
+
+    pub(crate) const fn unpack_config(
+        unit: u8,
+        to_src: bool,
+        dtype: DType,
+        haloize: bool,
+        add_dest_cntr: bool,
+        ch1_z_stride: u32,
+    ) -> Op {
+        Op::UnpackConfig {
+            unit: unit,
+            to_src: to_src,
+            dtype: dtype,
+            haloize: haloize,
+            add_dest_cntr: add_dest_cntr,
+            ch1_z_stride: ch1_z_stride,
+        }
+    }
+
+    pub(crate) const fn unpacr(unit: u8, count: u32, flip: bool, addr_mode: u8) -> Op {
+        Op::Unpacr {
+            unit: unit,
+            count: count,
+            flip: flip,
+            addr_mode: addr_mode,
+        }
+    }
+
+    pub(crate) const fn unpacr_word(unit: u8, flip: bool, addr_mode: u8) -> Op {
+        Op::UnpacrWord {
+            unit: unit,
+            flip: flip,
+            addr_mode: addr_mode,
+        }
+    }
+
+    pub(crate) const fn wrcfg(input: u8, cfg: u16) -> Op {
+        Op::Wrcfg {
+            input: input,
+            cfg: cfg,
+        }
+    }
+
+    pub(crate) const fn zerosrc(
+        zero_val: bool,
+        write_mode: bool,
+        bank_mask: bool,
+        clear_src_b: bool,
+        clear_src_a: bool,
+    ) -> Op {
+        Op::Zerosrc {
+            zero_val: zero_val,
+            write_mode: write_mode,
+            bank_mask: bank_mask,
+            clear_src_b: clear_src_b,
+            clear_src_a: clear_src_a,
+        }
+    }
+}
+
+impl Op {
+    pub(crate) fn acc(dtype: DType, shape: [Dim; 2]) -> Op {
+        Op::Acc {
+            dtype: dtype,
+            shape: shape,
+        }
+    }
+
+    pub(crate) fn increment(reg: u8) -> Op {
+        Op::Increment { reg: reg }
+    }
+
+    pub(crate) fn param(dtype: DType, shape: OpId, mutable: bool) -> Op {
+        Op::Param {
+            dtype: dtype,
+            shape: shape,
+            mutable: mutable,
+        }
+    }
+
+    pub(crate) fn pop(cb: OpId, n: Dim) -> Op {
+        Op::Pop { cb: cb, n: n }
+    }
+
+    pub(crate) fn repeat(len: u16, count: u16) -> Op {
+        Op::Repeat {
+            len: len,
+            count: count,
+        }
+    }
+
+    pub(crate) fn roll(src: OpId, span: Span, by: [OpId; 2]) -> Op {
+        Op::Roll {
+            src: src,
+            span: span,
+            by: by,
+        }
+    }
+
+    pub(crate) fn sem_wait(sem: u8, before: u8) -> Op {
+        Op::SemWait {
+            sem: sem,
+            before: before,
+        }
+    }
+
+    pub(crate) fn semset(sem: u8, value: u8) -> Op {
+        Op::Semset {
+            sem: sem,
+            value: value,
+        }
+    }
+
+    pub(crate) fn unary(op: UOp, a: OpId) -> Op {
+        Op::Unary { op: op, a: a }
+    }
+
+    pub(crate) fn virt_loop(bound: OpId, unroll: bool) -> Op {
+        Op::VirtLoop {
+            bound: bound,
+            unroll: unroll,
+        }
+    }
+
+    pub(crate) fn wait(cb: OpId, n: Dim) -> Op {
+        Op::Wait { cb: cb, n: n }
+    }
+}

@@ -1354,13 +1354,7 @@ fn lower_with(k: &Kernel, data_base: u32, target: Target) -> Result<Kernel, ttSt
             }
             // `tile_regs_wait`: wait for math, but the get is the release.
             Op::PackLock => {
-                m.push(
-                    Core::Pack,
-                    Op::SemWaitNoGet {
-                        sem: SEM_MATH_PACK,
-                        before: 0,
-                    },
-                );
+                m.push(Core::Pack, Op::sem_wait_no_get(SEM_MATH_PACK, 0));
             }
             // `tile_regs_release`: hand `Dst` back to math. **The wait is
             // still missing.** tt-metal's `_llk_pack_dest_section_done_` first
@@ -1975,13 +1969,7 @@ fn lower_with(k: &Kernel, data_base: u32, target: Target) -> Result<Kernel, ttSt
                     match clear {
                         Some(op) => m.push(Core::Math, op),
                         None => {
-                            m.push(
-                                Core::Math,
-                                Op::LaneConst {
-                                    lreg: LRegId(0),
-                                    bits,
-                                },
-                            );
+                            m.push(Core::Math, Op::lane_const(LRegId(0), bits));
                             // The sweep's rows come from each instruction's
                             // `at`, so the unit's counter must not step: the
                             // address mode it runs is the same entry a matmul
@@ -2010,12 +1998,7 @@ fn lower_with(k: &Kernel, data_base: u32, target: Target) -> Result<Kernel, ttSt
                                 for row in (0..rows).step_by(2) {
                                     m.push(
                                         Core::Math,
-                                        Op::Sfpstore {
-                                            lreg: LRegId(0),
-                                            reg,
-                                            at: row,
-                                            dtype: acc_dtype,
-                                        },
+                                        Op::sfpstore(LRegId(0), reg, row, acc_dtype),
                                     );
                                 }
                             }
@@ -2142,10 +2125,7 @@ fn lower_with(k: &Kernel, data_base: u32, target: Target) -> Result<Kernel, ttSt
                     let (po, pe) = tile_page(page_offset, page_extra, t, page_bytes);
                     m.push(
                         Core::Pack,
-                        Op::SetPackOffset {
-                            reg: regs[usize::from(t as u16)],
-                            at: 0,
-                        },
+                        Op::set_pack_offset(regs[usize::from(t as u16)], 0),
                     );
                     if t == 0 {
                         push_pack_base(&mut m, cb, po, pe)?;
@@ -2155,21 +2135,8 @@ fn lower_with(k: &Kernel, data_base: u32, target: Target) -> Result<Kernel, ttSt
                             // the Tensix GPR file instead of the address being
                             // rebuilt (tt-metal's `ADDDMAREG` walk). The stride
                             // lives in its own GPR, one page in 16-byte units.
-                            m.push(
-                                Core::Pack,
-                                Op::Li {
-                                    reg: reg::T2,
-                                    value: page_bytes / 16,
-                                },
-                            );
-                            m.push(
-                                Core::Pack,
-                                Op::SetDmaReg {
-                                    value: reg::T2,
-                                    target: PACK_STRIDE_GPR,
-                                    high: false,
-                                },
-                            );
+                            m.push(Core::Pack, Op::li(reg::T2, page_bytes / 16));
+                            m.push(Core::Pack, Op::set_dma_reg(reg::T2, PACK_STRIDE_GPR, false));
                         }
                     } else {
                         push_pack_base_next(&mut m)?;
@@ -2213,39 +2180,21 @@ fn lower_with(k: &Kernel, data_base: u32, target: Target) -> Result<Kernel, ttSt
                 // this op, and the `Dst` semaphore by `lock_dst`.
                 m.push(
                     Core::Math,
-                    Op::LaneConst {
-                        lreg: LRegId(0),
-                        bits: lane_image(dtype, bits),
-                    },
+                    Op::lane_const(LRegId(0), lane_image(dtype, bits)),
                 );
                 for row in (0..DST_ROWS).step_by(2) {
                     m.push(
                         Core::Math,
-                        Op::Sfpstore {
-                            lreg: LRegId(0),
-                            reg,
-                            at: row,
-                            dtype: storage(dtype),
-                        },
+                        Op::sfpstore(LRegId(0), reg, row, storage(dtype)),
                     );
                 }
                 m.push(
                     Core::Pack,
-                    Op::SetPackConfig {
-                        dtype,
-                        mask: PackMask::None,
-                        l1_acc: false,
-                    },
+                    Op::set_pack_config(dtype, PackMask::None, false),
                 );
                 m.push(Core::Pack, Op::SetPackOffset { reg, at: 0 });
                 push_pack_base(&mut m, fill, 0, None)?;
-                m.push(
-                    Core::Pack,
-                    Op::PackRows {
-                        rows: DST_ROWS,
-                        last: true,
-                    },
-                );
+                m.push(Core::Pack, Op::pack_rows(DST_ROWS, true));
                 let _ = page;
             }
             Op::Cast { src, dtype } => {
@@ -2273,27 +2222,11 @@ fn lower_with(k: &Kernel, data_base: u32, target: Target) -> Result<Kernel, ttSt
                     }
                 };
                 for row in rows {
-                    m.push(
-                        Core::Math,
-                        Op::Sfpload {
-                            lreg: la,
-                            reg: s,
-                            at: row,
-                            dtype: storage(from),
-                        },
-                    );
+                    m.push(Core::Math, Op::sfpload(la, s, row, storage(from)));
                     for op in cast_lanes(lane(from), lane(dtype), la, ld, LRegId(2))? {
                         m.push(Core::Math, op);
                     }
-                    m.push(
-                        Core::Math,
-                        Op::Sfpstore {
-                            lreg: ld,
-                            reg: out,
-                            at: row,
-                            dtype: storage(dtype),
-                        },
-                    );
+                    m.push(Core::Math, Op::sfpstore(ld, out, row, storage(dtype)));
                 }
             }
             // A bitcast is resolved, not lowered: every reader reads the source.
@@ -2353,32 +2286,9 @@ fn lower_with(k: &Kernel, data_base: u32, target: Target) -> Result<Kernel, ttSt
                 }
                 let sfp = unary(op, at)?;
                 for row in rows {
-                    m.push(
-                        Core::Math,
-                        Op::Sfpload {
-                            lreg: la,
-                            reg: src,
-                            at: row,
-                            dtype,
-                        },
-                    );
-                    m.push(
-                        Core::Math,
-                        Op::UnarySfp {
-                            op: sfp,
-                            a: la,
-                            d: ld,
-                        },
-                    );
-                    m.push(
-                        Core::Math,
-                        Op::Sfpstore {
-                            lreg: ld,
-                            reg: out,
-                            at: row,
-                            dtype,
-                        },
-                    );
+                    m.push(Core::Math, Op::sfpload(la, src, row, dtype));
+                    m.push(Core::Math, Op::unary_sfp(sfp, la, ld));
+                    m.push(Core::Math, Op::sfpstore(ld, out, row, dtype));
                 }
             }
             Op::AccBinary { op, acc, x } => {
@@ -2411,24 +2321,8 @@ fn lower_with(k: &Kernel, data_base: u32, target: Target) -> Result<Kernel, ttSt
                 let lb = LRegId(2);
                 let dtype = storage(k.dtype(acc));
                 for row in rows {
-                    m.push(
-                        Core::Math,
-                        Op::Sfpload {
-                            lreg: la,
-                            reg: out,
-                            at: row,
-                            dtype,
-                        },
-                    );
-                    m.push(
-                        Core::Math,
-                        Op::Sfpload {
-                            lreg: lb,
-                            reg: src,
-                            at: row,
-                            dtype,
-                        },
-                    );
+                    m.push(Core::Math, Op::sfpload(la, out, row, dtype));
+                    m.push(Core::Math, Op::sfpload(lb, src, row, dtype));
                     let mut body = Vec::new();
                     if op == BOp::Max {
                         sfp_max(&mut body, la, lb, ld);
@@ -2438,15 +2332,7 @@ fn lower_with(k: &Kernel, data_base: u32, target: Target) -> Result<Kernel, ttSt
                     for op in body {
                         m.push(Core::Math, op);
                     }
-                    m.push(
-                        Core::Math,
-                        Op::Sfpstore {
-                            lreg: ld,
-                            reg: out,
-                            at: row,
-                            dtype,
-                        },
-                    );
+                    m.push(Core::Math, Op::sfpstore(ld, out, row, dtype));
                 }
             }
             Op::Binary { op, a, b } => {
@@ -2634,39 +2520,27 @@ fn lower_with(k: &Kernel, data_base: u32, target: Target) -> Result<Kernel, ttSt
                 if op == BOp::Mod {
                     for &row in &rows {
                         match ca {
-                            Some(bits) => m.push(
-                                Core::Math,
-                                Op::LaneConst {
-                                    lreg: LRegId(0),
-                                    bits,
-                                },
-                            ),
+                            Some(bits) => m.push(Core::Math, Op::lane_const(LRegId(0), bits)),
                             None => m.push(
                                 Core::Math,
-                                Op::Sfpload {
-                                    lreg: LRegId(0),
-                                    reg: dst_reg(alloc, owner(k, a))?,
-                                    at: if staged_a { 0 } else { row },
+                                Op::sfpload(
+                                    LRegId(0),
+                                    dst_reg(alloc, owner(k, a))?,
+                                    if staged_a { 0 } else { row },
                                     dtype,
-                                },
+                                ),
                             ),
                         }
                         match cb {
-                            Some(bits) => m.push(
-                                Core::Math,
-                                Op::LaneConst {
-                                    lreg: LRegId(1),
-                                    bits,
-                                },
-                            ),
+                            Some(bits) => m.push(Core::Math, Op::lane_const(LRegId(1), bits)),
                             None => m.push(
                                 Core::Math,
-                                Op::Sfpload {
-                                    lreg: LRegId(1),
-                                    reg: dst_reg(alloc, owner(k, b))?,
-                                    at: if staged_b { 0 } else { row },
+                                Op::sfpload(
+                                    LRegId(1),
+                                    dst_reg(alloc, owner(k, b))?,
+                                    if staged_b { 0 } else { row },
                                     dtype,
-                                },
+                                ),
                             ),
                         }
                         let mut body = Vec::new();
@@ -2674,15 +2548,7 @@ fn lower_with(k: &Kernel, data_base: u32, target: Target) -> Result<Kernel, ttSt
                         for op in body {
                             m.push(Core::Math, op);
                         }
-                        m.push(
-                            Core::Math,
-                            Op::Sfpstore {
-                                lreg: LRegId(3),
-                                reg: out,
-                                at: row,
-                                dtype: out_dtype,
-                            },
-                        );
+                        m.push(Core::Math, Op::sfpstore(LRegId(3), out, row, out_dtype));
                     }
                     continue;
                 }
@@ -2694,39 +2560,27 @@ fn lower_with(k: &Kernel, data_base: u32, target: Target) -> Result<Kernel, ttSt
                 if op == BOp::Mul && k.dtype(a) == crate::dtype::DType::I32 {
                     for &row in &rows {
                         match ca {
-                            Some(bits) => m.push(
-                                Core::Math,
-                                Op::LaneConst {
-                                    lreg: LRegId(0),
-                                    bits,
-                                },
-                            ),
+                            Some(bits) => m.push(Core::Math, Op::lane_const(LRegId(0), bits)),
                             None => m.push(
                                 Core::Math,
-                                Op::Sfpload {
-                                    lreg: LRegId(0),
-                                    reg: dst_reg(alloc, owner(k, a))?,
-                                    at: if staged_a { 0 } else { row },
+                                Op::sfpload(
+                                    LRegId(0),
+                                    dst_reg(alloc, owner(k, a))?,
+                                    if staged_a { 0 } else { row },
                                     dtype,
-                                },
+                                ),
                             ),
                         }
                         match cb {
-                            Some(bits) => m.push(
-                                Core::Math,
-                                Op::LaneConst {
-                                    lreg: LRegId(2),
-                                    bits,
-                                },
-                            ),
+                            Some(bits) => m.push(Core::Math, Op::lane_const(LRegId(2), bits)),
                             None => m.push(
                                 Core::Math,
-                                Op::Sfpload {
-                                    lreg: LRegId(2),
-                                    reg: dst_reg(alloc, owner(k, b))?,
-                                    at: if staged_b { 0 } else { row },
+                                Op::sfpload(
+                                    LRegId(2),
+                                    dst_reg(alloc, owner(k, b))?,
+                                    if staged_b { 0 } else { row },
                                     dtype,
-                                },
+                                ),
                             ),
                         }
                         let mut body = Vec::new();
@@ -2734,15 +2588,7 @@ fn lower_with(k: &Kernel, data_base: u32, target: Target) -> Result<Kernel, ttSt
                         for op in body {
                             m.push(Core::Math, op);
                         }
-                        m.push(
-                            Core::Math,
-                            Op::Sfpstore {
-                                lreg: LRegId(4),
-                                reg: out,
-                                at: row,
-                                dtype: out_dtype,
-                            },
-                        );
+                        m.push(Core::Math, Op::sfpstore(LRegId(4), out, row, out_dtype));
                     }
                     continue;
                 }
@@ -2764,12 +2610,7 @@ fn lower_with(k: &Kernel, data_base: u32, target: Target) -> Result<Kernel, ttSt
                 if staged_a {
                     m.push(
                         Core::Math,
-                        Op::Sfpload {
-                            lreg: la,
-                            reg: dst_reg(alloc, owner(k, a))?,
-                            at: 0,
-                            dtype,
-                        },
+                        Op::sfpload(la, dst_reg(alloc, owner(k, a))?, 0, dtype),
                     );
                 }
                 if let Some(bits) = cb
@@ -2780,42 +2621,32 @@ fn lower_with(k: &Kernel, data_base: u32, target: Target) -> Result<Kernel, ttSt
                 if staged_b && !reload_amount {
                     m.push(
                         Core::Math,
-                        Op::Sfpload {
-                            lreg: lb,
-                            reg: dst_reg(alloc, owner(k, b))?,
-                            at: 0,
-                            dtype,
-                        },
+                        Op::sfpload(lb, dst_reg(alloc, owner(k, b))?, 0, dtype),
                     );
                 }
                 for row in rows {
                     if ca.is_none() && !staged_a {
                         m.push(
                             Core::Math,
-                            Op::Sfpload {
-                                lreg: la,
-                                reg: dst_reg(alloc, owner(k, a))?,
-                                at: row,
-                                dtype,
-                            },
+                            Op::sfpload(la, dst_reg(alloc, owner(k, a))?, row, dtype),
                         );
                     }
                     if cb.is_none() && (!staged_b || reload_amount) {
                         m.push(
                             Core::Math,
-                            Op::Sfpload {
-                                lreg: lb,
-                                reg: dst_reg(alloc, owner(k, b))?,
-                                at: if staged_b { 0 } else { row },
+                            Op::sfpload(
+                                lb,
+                                dst_reg(alloc, owner(k, b))?,
+                                if staged_b { 0 } else { row },
                                 dtype,
-                            },
+                            ),
                         );
                     } else if reload_amount {
                         m.push(
                             Core::Math,
-                            Op::LaneConst {
-                                lreg: lb,
-                                bits: match cb {
+                            Op::lane_const(
+                                lb,
+                                match cb {
                                     Some(bits) => bits,
                                     None => {
                                         return Err(crate::status::internal_bug(
@@ -2823,7 +2654,7 @@ fn lower_with(k: &Kernel, data_base: u32, target: Target) -> Result<Kernel, ttSt
                                         ));
                                     }
                                 },
-                            },
+                            ),
                         );
                     }
                     match op {
@@ -2852,22 +2683,10 @@ fn lower_with(k: &Kernel, data_base: u32, target: Target) -> Result<Kernel, ttSt
                             }
                             m.push(
                                 Core::Math,
-                                Op::BinarySfp {
-                                    op: BinarySfpOp::BitOr,
-                                    a: LRegId(3),
-                                    b: LRegId(4),
-                                    d: ld,
-                                },
+                                Op::binary_sfp(BinarySfpOp::BitOr, LRegId(3), LRegId(4), ld),
                             );
                             if matches!(op, BOp::Eq) {
-                                m.push(
-                                    Core::Math,
-                                    Op::UnarySfp {
-                                        op: UnarySfpOp::BitNot,
-                                        a: ld,
-                                        d: ld,
-                                    },
-                                );
+                                m.push(Core::Math, Op::unary_sfp(UnarySfpOp::BitNot, ld, ld));
                             }
                         }
                         BOp::Max | BOp::Min => {
@@ -2902,15 +2721,7 @@ fn lower_with(k: &Kernel, data_base: u32, target: Target) -> Result<Kernel, ttSt
                             },
                         ),
                     }
-                    m.push(
-                        Core::Math,
-                        Op::Sfpstore {
-                            lreg: ld,
-                            reg: out,
-                            at: row,
-                            dtype: out_dtype,
-                        },
-                    );
+                    m.push(Core::Math, Op::sfpstore(ld, out, row, out_dtype));
                 }
             }
             // `%y = transpose %x`: tt-metal's `transpose_dest_32b<true>`. The
@@ -2980,44 +2791,15 @@ fn lower_with(k: &Kernel, data_base: u32, target: Target) -> Result<Kernel, ttSt
                     for (src_face, dst_face) in [(0u32, 0u32), (2, 1), (1, 2), (3, 3)] {
                         m.push(
                             Core::Unpack,
-                            Op::Setadczw {
-                                w0: None,
-                                w1: None,
-                                u0: true,
-                                u1: false,
-                                z0: Some(0),
-                                z1: Some(dst_face),
-                            },
+                            Op::setadczw(true, false, Some(0), Some(dst_face), None, None),
                         );
+                        m.push(Core::Unpack, Op::setadcx(0, 0, 256));
                         m.push(
                             Core::Unpack,
-                            Op::Setadcx {
-                                unit: 0,
-                                first: 0,
-                                count: 256,
-                            },
-                        );
-                        m.push(
-                            Core::Unpack,
-                            Op::UnpackConfig {
-                                unit: 0,
-                                to_src: false,
-                                dtype,
-                                haloize: false,
-                                add_dest_cntr: true,
-                                ch1_z_stride: face_bytes,
-                            },
+                            Op::unpack_config(0, false, dtype, false, true, face_bytes),
                         );
                         push_unpack_base(&mut m, cb, 0, page + src_face * face_bytes, page_extra)?;
-                        m.push(
-                            Core::Unpack,
-                            Op::Unpacr {
-                                unit: 0,
-                                count: 256,
-                                flip: false,
-                                addr_mode: 0,
-                            },
-                        );
+                        m.push(Core::Unpack, Op::unpacr(0, 256, false, 0));
                     }
                     // `_llk_unpack_set_srcb_dummy_valid_`
                     // (`llk_unpack_common.h:339`): both banks are published
@@ -3046,48 +2828,16 @@ fn lower_with(k: &Kernel, data_base: u32, target: Target) -> Result<Kernel, ttSt
                     {
                         m.push(
                             Core::Unpack,
-                            Op::Setadczw {
-                                w0: None,
-                                w1: None,
-                                u0: true,
-                                u1: false,
-                                z0: Some(0),
-                                z1: Some(dst_face),
-                            },
+                            Op::setadczw(true, false, Some(0), Some(dst_face), None, None),
                         );
                         m.push(
                             Core::Unpack,
-                            Op::UnpackConfig {
-                                unit: 0,
-                                to_src: true,
-                                dtype,
-                                haloize: true,
-                                add_dest_cntr: true,
-                                ch1_z_stride: face_bytes,
-                            },
+                            Op::unpack_config(0, true, dtype, true, true, face_bytes),
                         );
                         push_unpack_base(&mut m, cb, 0, page + src_face * face_bytes, page_extra)?;
-                        m.push(
-                            Core::Unpack,
-                            Op::Unpacr {
-                                unit: 0,
-                                count: 256,
-                                flip: i == 3,
-                                addr_mode: 0,
-                            },
-                        );
+                        m.push(Core::Unpack, Op::unpacr(0, 256, i == 3, 0));
                     }
-                    m.push(
-                        Core::Math,
-                        Op::Setrwc {
-                            src_a: 0,
-                            src_b: 0,
-                            dst: 0,
-                            flip_src_a: false,
-                            flip_src_b: false,
-                            dst_cr: false,
-                        },
-                    );
+                    m.push(Core::Math, Op::setrwc(0, 0, 0, false, false, false));
                     // The band loop is tt-metal's datacopy MOP:
                     // `eltwise_unary_configure_addrmod` programs `ADDR_MOD_2`
                     // with `srca incr 8` / `dest incr 8` for `A2D`, and the MOP
@@ -3117,29 +2867,9 @@ fn lower_with(k: &Kernel, data_base: u32, target: Target) -> Result<Kernel, ttSt
                         ])?,
                     );
                     for _ in 0..(DST_ROWS / 8) {
-                        m.push(
-                            Core::Math,
-                            Op::Mova2d {
-                                use_dst32b_lo: false,
-                                src_row: 0,
-                                addr_mod: 2,
-                                move8_rows: true,
-                                reg: out,
-                                at: 0,
-                            },
-                        );
+                        m.push(Core::Math, Op::mova2d(false, 0, 2, true, out, 0));
                     }
-                    m.push(
-                        Core::Math,
-                        Op::Setrwc {
-                            src_a: 0,
-                            src_b: 0,
-                            dst: 0,
-                            flip_src_a: true,
-                            flip_src_b: false,
-                            dst_cr: false,
-                        },
-                    );
+                    m.push(Core::Math, Op::setrwc(0, 0, 0, true, false, false));
                 } else {
                     // A tile of another dtype has no transpose lowering yet;
                     // it stays loud rather than taking a path that reads the
@@ -3182,30 +2912,15 @@ fn lower_with(k: &Kernel, data_base: u32, target: Target) -> Result<Kernel, ttSt
                 for row in rows {
                     m.push(
                         Core::Math,
-                        Op::Sfpload {
-                            lreg: lc,
-                            reg: sc,
-                            at: row,
-                            dtype: storage(crate::dtype::DType::Bool),
-                        },
+                        Op::sfpload(lc, sc, row, storage(crate::dtype::DType::Bool)),
                     );
                     m.push(
                         Core::Math,
-                        Op::Sfpload {
-                            lreg: lt,
-                            reg: st,
-                            at: row,
-                            dtype: storage(k.dtype(if_true)),
-                        },
+                        Op::sfpload(lt, st, row, storage(k.dtype(if_true))),
                     );
                     m.push(
                         Core::Math,
-                        Op::Sfpload {
-                            lreg: lf,
-                            reg: sf,
-                            at: row,
-                            dtype: storage(k.dtype(if_false)),
-                        },
+                        Op::sfpload(lf, sf, row, storage(k.dtype(if_false))),
                     );
                     let mut pick = Vec::new();
                     sfp_select(&mut pick, lc, lt, lf, ld);
@@ -3214,12 +2929,7 @@ fn lower_with(k: &Kernel, data_base: u32, target: Target) -> Result<Kernel, ttSt
                     }
                     m.push(
                         Core::Math,
-                        Op::Sfpstore {
-                            lreg: ld,
-                            reg: out,
-                            at: row,
-                            dtype: storage(k.dtype(value)),
-                        },
+                        Op::sfpstore(ld, out, row, storage(k.dtype(value))),
                     );
                 }
             }
@@ -3504,31 +3214,11 @@ fn lower_with(k: &Kernel, data_base: u32, target: Target) -> Result<Kernel, ttSt
                         finish_after_loops = true;
                         let (reg_a, reg_b, reg_step) =
                             (scratch.take()?, scratch.take()?, scratch.take()?);
-                        m.push(
-                            Core::Unpack,
-                            Op::Li {
-                                reg: reg_a,
-                                value: (pa / 16) as u32,
-                            },
-                        );
-                        m.push(
-                            Core::Unpack,
-                            Op::Li {
-                                reg: reg_b,
-                                value: (pb / 16) as u32,
-                            },
-                        );
+                        m.push(Core::Unpack, Op::li(reg_a, (pa / 16) as u32));
+                        m.push(Core::Unpack, Op::li(reg_b, (pb / 16) as u32));
                         for (reg, base) in [(reg_a, extra_a), (reg_b, extra_b)] {
                             if let Some(base) = base {
-                                m.push(
-                                    Core::Unpack,
-                                    Op::IArith {
-                                        op: IOp::Add,
-                                        d: reg,
-                                        a: reg,
-                                        b: base,
-                                    },
-                                );
+                                m.push(Core::Unpack, Op::i_arith(IOp::Add, reg, reg, base));
                             }
                         }
                         for role in [Core::Unpack, Core::Math, Core::Pack] {
@@ -3551,38 +3241,10 @@ fn lower_with(k: &Kernel, data_base: u32, target: Target) -> Result<Kernel, ttSt
                             false,
                             i == 0 && j == 0,
                         )?;
-                        m.push(
-                            Core::Unpack,
-                            Op::Li {
-                                reg: reg_step,
-                                value: units_a,
-                            },
-                        );
-                        m.push(
-                            Core::Unpack,
-                            Op::IArith {
-                                op: IOp::Add,
-                                d: reg_a,
-                                a: reg_a,
-                                b: reg_step,
-                            },
-                        );
-                        m.push(
-                            Core::Unpack,
-                            Op::Li {
-                                reg: reg_step,
-                                value: units_b,
-                            },
-                        );
-                        m.push(
-                            Core::Unpack,
-                            Op::IArith {
-                                op: IOp::Add,
-                                d: reg_b,
-                                a: reg_b,
-                                b: reg_step,
-                            },
-                        );
+                        m.push(Core::Unpack, Op::li(reg_step, units_a));
+                        m.push(Core::Unpack, Op::i_arith(IOp::Add, reg_a, reg_a, reg_step));
+                        m.push(Core::Unpack, Op::li(reg_step, units_b));
+                        m.push(Core::Unpack, Op::i_arith(IOp::Add, reg_b, reg_b, reg_step));
                         for role in [Core::Unpack, Core::Math, Core::Pack] {
                             m.push(role, Op::EndLoop);
                         }
@@ -3735,17 +3397,7 @@ fn lower_with(k: &Kernel, data_base: u32, target: Target) -> Result<Kernel, ttSt
                 ] {
                     m.push(Core::Math, thread_word(&entry)?);
                 }
-                m.push(
-                    Core::Math,
-                    Op::Setrwc {
-                        src_a: 0,
-                        src_b: 0,
-                        dst: 0,
-                        flip_src_a: false,
-                        flip_src_b: false,
-                        dst_cr: false,
-                    },
-                );
+                m.push(Core::Math, Op::setrwc(0, 0, 0, false, false, false));
                 if dim == crate::dtype::ReduceDim::Row {
                     // tt-metal's `_llk_math_reduce_` for `REDUCE_ROW`: each
                     // face pair folds into one row of the accumulator (the
@@ -3756,25 +3408,11 @@ fn lower_with(k: &Kernel, data_base: u32, target: Target) -> Result<Kernel, ttSt
                     // is the Matrix Unit's matmul above.
                     m.push(
                         Core::Unpack,
-                        Op::UnpackConfig {
-                            unit: 0,
-                            to_src: true,
-                            dtype: dt_x,
-                            haloize: true,
-                            add_dest_cntr: false,
-                            ch1_z_stride: 0,
-                        },
+                        Op::unpack_config(0, true, dt_x, true, false, 0),
                     );
                     m.push(
                         Core::Unpack,
-                        Op::UnpackConfig {
-                            unit: 1,
-                            to_src: true,
-                            dtype: dt_b,
-                            haloize: false,
-                            add_dest_cntr: false,
-                            ch1_z_stride: 0,
-                        },
+                        Op::unpack_config(1, true, dt_b, false, false, 0),
                     );
                     for group in 0..2u32 {
                         let dst_off = 32 * group;
@@ -3798,15 +3436,7 @@ fn lower_with(k: &Kernel, data_base: u32, target: Target) -> Result<Kernel, ttSt
                                 },
                             );
                             push_unpack_base(&mut m, cb_x, 0, page_x, extra_x)?;
-                            m.push(
-                                Core::Unpack,
-                                Op::Unpacr {
-                                    unit: 0,
-                                    count: FACE_ELEMENTS,
-                                    flip: true,
-                                    addr_mode: 0,
-                                },
-                            );
+                            m.push(Core::Unpack, Op::unpacr(0, FACE_ELEMENTS, true, 0));
                             m.push(
                                 Core::Unpack,
                                 Op::Setadczw {
@@ -3825,30 +3455,14 @@ fn lower_with(k: &Kernel, data_base: u32, target: Target) -> Result<Kernel, ttSt
                                 },
                             );
                             push_unpack_base(&mut m, cb_b, 1, page_b, extra_b)?;
-                            m.push(
-                                Core::Unpack,
-                                Op::Unpacr {
-                                    unit: 1,
-                                    count: 16,
-                                    flip: true,
-                                    addr_mode: 0,
-                                },
-                            );
+                            m.push(Core::Unpack, Op::unpacr(1, 16, true, 0));
                             // The first face of a pair hands both banks back
                             // (`CLR_AB`); the second leaves them, because
                             // `TRNSPSRCB` reads the `SrcB` bank the fold just
                             // consumed (tt-metal's `CLR_AB` then `CLR_NONE`).
                             m.push(
                                 Core::Math,
-                                Op::Gmpool {
-                                    flip_src_b: half == 0,
-                                    flip_src_a: half == 0,
-                                    addr_mod: 0,
-                                    arg_max: 0,
-                                    reg: base,
-                                    at: dst_off,
-                                    src_banks: 3,
-                                },
+                                Op::gmpool(half == 0, half == 0, 0, 0, base, dst_off, 3),
                             );
                         }
                         // `reduce_row_perform_transpose<true>`, op for op: the
@@ -3882,38 +3496,24 @@ fn lower_with(k: &Kernel, data_base: u32, target: Target) -> Result<Kernel, ttSt
                             // compared (`tests/e2e.rs`, `quasar_row_reduce_skip`).
                             m.push(
                                 Core::Math,
-                                Op::Movd2b {
-                                    use_dst32b_lo: false,
-                                    src_row: 32,
-                                    addr_mod: 0,
-                                    move4_rows: false,
-                                    transpose: true,
-                                    reg: base,
-                                    at: dst_off,
-                                },
+                                Op::movd2b(false, 32, 0, false, true, base, dst_off),
                             );
                             for chunk in 0..2u32 {
                                 m.push(
                                     Core::Math,
-                                    Op::Movb2d {
-                                        use_dst32b_lo: false,
-                                        src_row: 32 + 8 * chunk,
-                                        addr_mod: 0,
-                                        move8_rows: true,
-                                        move4_rows: false,
-                                        reg: base,
-                                        at: dst_off + 8 * chunk,
-                                    },
+                                    Op::movb2d(
+                                        false,
+                                        32 + 8 * chunk,
+                                        0,
+                                        true,
+                                        false,
+                                        base,
+                                        dst_off + 8 * chunk,
+                                    ),
                                 );
                             }
                         } else if wide {
-                            m.push(
-                                Core::Math,
-                                Op::AluAccCtrl {
-                                    fp32: true,
-                                    zero_flag_src: true,
-                                },
-                            );
+                            m.push(Core::Math, Op::alu_acc_ctrl(true, true));
                             // The high pass, measured correct on the card: the
                             // fold's row goes to `SrcB` rows 16..31, is
                             // transposed there, and comes back as `Dst` column
@@ -3924,50 +3524,28 @@ fn lower_with(k: &Kernel, data_base: u32, target: Target) -> Result<Kernel, ttSt
                             // arrive rounded to their high 16 bits.
                             m.push(
                                 Core::Math,
-                                Op::Movd2b {
-                                    use_dst32b_lo: false,
-                                    src_row: 16,
-                                    addr_mod: 0,
-                                    move4_rows: false,
-                                    transpose: false,
-                                    reg: base,
-                                    at: dst_off,
-                                },
+                                Op::movd2b(false, 16, 0, false, false, base, dst_off),
                             );
                             m.push(Core::Math, Op::Trnspsrcb);
                             m.push(
                                 Core::Math,
-                                Op::Movd2b {
-                                    use_dst32b_lo: false,
-                                    src_row: 16,
-                                    addr_mod: 0,
-                                    move4_rows: false,
-                                    transpose: false,
-                                    reg: base,
-                                    at: dst_off,
-                                },
+                                Op::movd2b(false, 16, 0, false, false, base, dst_off),
                             );
                             for chunk in 0..4u32 {
                                 m.push(
                                     Core::Math,
-                                    Op::Movb2d {
-                                        use_dst32b_lo: false,
-                                        src_row: 16 + 4 * chunk,
-                                        addr_mod: 0,
-                                        move4_rows: true,
-                                        move8_rows: false,
-                                        reg: base,
-                                        at: dst_off + 4 * chunk,
-                                    },
+                                    Op::movb2d(
+                                        false,
+                                        16 + 4 * chunk,
+                                        0,
+                                        false,
+                                        true,
+                                        base,
+                                        dst_off + 4 * chunk,
+                                    ),
                                 );
                             }
-                            m.push(
-                                Core::Math,
-                                Op::AluAccCtrl {
-                                    fp32: true,
-                                    zero_flag_src: false,
-                                },
-                            );
+                            m.push(Core::Math, Op::alu_acc_ctrl(true, false));
                         } else {
                             // `reduce_row_perform_transpose<false>`, the arm
                             // tt-lang takes on Blackhole (full-fp32 row reduce
@@ -3978,15 +3556,7 @@ fn lower_with(k: &Kernel, data_base: u32, target: Target) -> Result<Kernel, ttSt
                             // format switch.
                             m.push(
                                 Core::Math,
-                                Op::Movd2b {
-                                    use_dst32b_lo: false,
-                                    src_row: 16,
-                                    addr_mod: 0,
-                                    move4_rows: false,
-                                    transpose: false,
-                                    reg: base,
-                                    at: dst_off,
-                                },
+                                Op::movd2b(false, 16, 0, false, false, base, dst_off),
                             );
                             m.push(Core::Math, Op::Trnspsrcb);
                             // tt-metal moves the row again after the transpose
@@ -3996,107 +3566,43 @@ fn lower_with(k: &Kernel, data_base: u32, target: Target) -> Result<Kernel, ttSt
                             // survive.
                             m.push(
                                 Core::Math,
-                                Op::Movd2b {
-                                    use_dst32b_lo: false,
-                                    src_row: 16,
-                                    addr_mod: 0,
-                                    move4_rows: false,
-                                    transpose: false,
-                                    reg: base,
-                                    at: dst_off,
-                                },
+                                Op::movd2b(false, 16, 0, false, false, base, dst_off),
                             );
                             // The two `SETRWC(CR_B, +8)`s: the transposed block
                             // is `SrcB` rows 16..31, which is where the adds
                             // read from. A counter value is four bits, so the
                             // increment instruction is what reaches 16.
                             for _ in 0..2 {
-                                m.push(
-                                    Core::Math,
-                                    Op::Incrwc {
-                                        src_a: 0,
-                                        src_b: 8,
-                                        dst: 0,
-                                    },
-                                );
+                                m.push(Core::Math, Op::incrwc(0, 8, 0));
                             }
-                            m.push(
-                                Core::Math,
-                                Op::Zerosrc {
-                                    zero_val: false,
-                                    write_mode: true,
-                                    bank_mask: false,
-                                    clear_src_b: false,
-                                    clear_src_a: true,
-                                },
-                            );
+                            m.push(Core::Math, Op::zerosrc(false, true, false, false, true));
                             // Two eight-row adds over the zeroed `SrcA` copy the
                             // transposed face; `ADDR_MOD_2` steps `SrcB` and
                             // `Dst` by eight rows.
                             for _ in 0..2 {
                                 m.push(
                                     Core::Math,
-                                    Op::Elw {
-                                        op: ElwOp::Add,
-                                        bcast: Bcast::None,
-                                        addr_mod: 2,
-                                        clear: 0,
-                                        accum: false,
-                                        reg: base,
-                                        at: dst_off,
-                                        src_banks: 3,
-                                    },
+                                    Op::elw(ElwOp::Add, Bcast::None, 2, 0, 3, false, base, dst_off),
                                 );
                             }
                         }
                         // `SETRWC(CLR_AB, 0, 0, 0, 0, SET_BD)`: hand both banks
                         // back before the next pair unpacks.
-                        m.push(
-                            Core::Math,
-                            Op::Setrwc {
-                                src_a: 0,
-                                src_b: 0,
-                                dst: 0,
-                                flip_src_a: true,
-                                flip_src_b: true,
-                                dst_cr: false,
-                            },
-                        );
+                        m.push(Core::Math, Op::setrwc(0, 0, 0, true, true, false));
                     }
                     m.push(Core::Math, Op::WaitMatrix);
                     // The pack's edge mask keeps column 0 of every row, and the
                     // fold's column lands at rows 0..15 and 32..47; the rows
                     // between (16..31 and 48..63) would pack stale elements, so
                     // they are written as the zeros the result defines.
-                    m.push(
-                        Core::Math,
-                        Op::LaneConst {
-                            lreg: LRegId(0),
-                            bits: 0.0f32.to_bits(),
-                        },
-                    );
+                    m.push(Core::Math, Op::lane_const(LRegId(0), 0.0f32.to_bits()));
                     for row in (16..32).chain(48..DST_ROWS).step_by(2) {
                         m.push(
                             Core::Math,
-                            Op::Sfpstore {
-                                lreg: LRegId(0),
-                                reg: base,
-                                at: row,
-                                dtype: storage(crate::dtype::DType::F32),
-                            },
+                            Op::sfpstore(LRegId(0), base, row, storage(crate::dtype::DType::F32)),
                         );
                     }
-                    m.push(
-                        Core::Math,
-                        Op::Setrwc {
-                            src_a: 0,
-                            src_b: 0,
-                            dst: 0,
-                            flip_src_a: false,
-                            flip_src_b: false,
-                            dst_cr: false,
-                        },
-                    );
+                    m.push(Core::Math, Op::setrwc(0, 0, 0, false, false, false));
                     acc_mask.insert(acc, PackMask::Row);
                 } else {
                     // Four faces, `SrcA` (256 elements) and the scaler's row (16
@@ -4122,25 +3628,10 @@ fn lower_with(k: &Kernel, data_base: u32, target: Target) -> Result<Kernel, ttSt
                         );
                         m.push(
                             Core::Unpack,
-                            Op::UnpackConfig {
-                                unit: 0,
-                                to_src: true,
-                                dtype: dt_x,
-                                haloize: false,
-                                add_dest_cntr: false,
-                                ch1_z_stride: 0,
-                            },
+                            Op::unpack_config(0, true, dt_x, false, false, 0),
                         );
                         push_unpack_base(&mut m, cb_x, 0, page_x, extra_x)?;
-                        m.push(
-                            Core::Unpack,
-                            Op::Unpacr {
-                                unit: 0,
-                                count: FACE_ELEMENTS,
-                                flip: true,
-                                addr_mode: 0,
-                            },
-                        );
+                        m.push(Core::Unpack, Op::unpacr(0, FACE_ELEMENTS, true, 0));
                         m.push(
                             Core::Unpack,
                             Op::Setadczw {
@@ -4157,25 +3648,10 @@ fn lower_with(k: &Kernel, data_base: u32, target: Target) -> Result<Kernel, ttSt
                         );
                         m.push(
                             Core::Unpack,
-                            Op::UnpackConfig {
-                                unit: 1,
-                                to_src: true,
-                                dtype: dt_b,
-                                haloize: false,
-                                add_dest_cntr: false,
-                                ch1_z_stride: 0,
-                            },
+                            Op::unpack_config(1, true, dt_b, false, false, 0),
                         );
                         push_unpack_base(&mut m, cb_b, 1, page_b, extra_b)?;
-                        m.push(
-                            Core::Unpack,
-                            Op::Unpacr {
-                                unit: 1,
-                                count: 16,
-                                flip: true,
-                                addr_mode: 0,
-                            },
-                        );
+                        m.push(Core::Unpack, Op::unpacr(1, 16, true, 0));
                         // Faces 0 and 2 fold into the first half of row 0, faces 1
                         // and 3 into the second (tt-metal's `SETRWC(CR_D, 8)`
                         // twice).
@@ -4211,75 +3687,29 @@ fn lower_with(k: &Kernel, data_base: u32, target: Target) -> Result<Kernel, ttSt
                             m.push(
                                 Core::Math,
                                 if max {
-                                    Op::Gmpool {
-                                        flip_src_b: false,
-                                        flip_src_a: false,
-                                        addr_mod,
-                                        arg_max: 0,
-                                        reg: base,
-                                        at: dst_off,
-                                        src_banks: 3,
-                                    }
+                                    Op::gmpool(false, false, addr_mod, 0, base, dst_off, 3)
                                 } else {
-                                    Op::Gapool {
-                                        flip_src_b: false,
-                                        flip_src_a: false,
-                                        addr_mod,
-                                        reg: base,
-                                        at: dst_off,
-                                        src_banks: 3,
-                                    }
+                                    Op::gapool(false, false, addr_mod, base, dst_off, 3)
                                 },
                             );
                         }
                         // `SETRWC(CLR_AB, 0, 0, 0, 0, SET_AD)`: hand both banks back
                         // and leave the counters where the face started.
-                        m.push(
-                            Core::Math,
-                            Op::Setrwc {
-                                src_a: 0,
-                                src_b: 0,
-                                dst: 0,
-                                flip_src_a: true,
-                                flip_src_b: true,
-                                dst_cr: false,
-                            },
-                        );
+                        m.push(Core::Math, Op::setrwc(0, 0, 0, true, true, false));
                     }
                     m.push(Core::Math, Op::WaitMatrix);
                     // The pack's edge mask keeps the first row of *every* face,
                     // and the fold only writes faces 0 and 1; the packer cannot
                     // select faces, so faces 2 and 3 (the lower half of the tile)
                     // are written as the zeros the result defines.
-                    m.push(
-                        Core::Math,
-                        Op::LaneConst {
-                            lreg: LRegId(0),
-                            bits: 0.0f32.to_bits(),
-                        },
-                    );
+                    m.push(Core::Math, Op::lane_const(LRegId(0), 0.0f32.to_bits()));
                     for row in (32..DST_ROWS).step_by(2) {
                         m.push(
                             Core::Math,
-                            Op::Sfpstore {
-                                lreg: LRegId(0),
-                                reg: base,
-                                at: row,
-                                dtype: storage(crate::dtype::DType::F32),
-                            },
+                            Op::sfpstore(LRegId(0), base, row, storage(crate::dtype::DType::F32)),
                         );
                     }
-                    m.push(
-                        Core::Math,
-                        Op::Setrwc {
-                            src_a: 0,
-                            src_b: 0,
-                            dst: 0,
-                            flip_src_a: false,
-                            flip_src_b: false,
-                            dst_cr: false,
-                        },
-                    );
+                    m.push(Core::Math, Op::setrwc(0, 0, 0, false, false, false));
                     acc_mask.insert(acc, PackMask::Col);
                 }
                 // A staged operand's page is the compiler's: release it once
@@ -4523,57 +3953,23 @@ fn matmul_configure_unpack_mop(
     // `load_replay_buf(0, 12, ...)` under `lltt::record<NoExec>` (`exec = 0,
     // load = 1`; `runtime/sfpi/include/lltt.h:20-40`), `replay_buf_run_len` =
     // 12 / 2 = 6 (`llk_unpack_AB_matmul.h:57-58`).
-    m.push(
-        Core::Unpack,
-        Op::Replay {
-            index: 0,
-            count: 12,
-            exec: false,
-            load: true,
-        },
-    );
+    m.push(Core::Unpack, Op::replay(0, 12, false, true));
     for cfg in [
         thcon::THCON_SEC0_REG3_Base_address.addr32(),
         thcon::THCON_SEC0_REG3_Base_cntx1_address.addr32(),
     ] {
-        m.push(
-            Core::Unpack,
-            Op::UnpacrWord {
-                unit: 0,
-                flip: true,
-                addr_mode: 0,
-            },
-        );
+        m.push(Core::Unpack, Op::unpacr_word(0, true, 0));
         if step {
+            m.push(Core::Unpack, Op::rd_cfg(UNPACK_GPR_TMP0, cfg));
             m.push(
                 Core::Unpack,
-                Op::RdCfg {
-                    gpr: UNPACK_GPR_TMP0,
-                    cfg,
-                },
+                Op::add_dma_reg(UNPACK_GPR_TMP0, UNPACK_GPR_TMP0, UNPACK_GPR_TILE_SIZE_A),
             );
             m.push(
                 Core::Unpack,
-                Op::AddDmaReg {
-                    d: UNPACK_GPR_TMP0,
-                    a: UNPACK_GPR_TMP0,
-                    b: UNPACK_GPR_TILE_SIZE_A,
-                },
+                Op::stallwait(block::CONFIG, cond::SCALAR_OUTSTANDING),
             );
-            m.push(
-                Core::Unpack,
-                Op::Stallwait {
-                    block: block::CONFIG,
-                    cond: cond::SCALAR_OUTSTANDING,
-                },
-            );
-            m.push(
-                Core::Unpack,
-                Op::Wrcfg {
-                    input: UNPACK_GPR_TMP0,
-                    cfg,
-                },
-            );
+            m.push(Core::Unpack, Op::wrcfg(UNPACK_GPR_TMP0, cfg));
         }
         // A `WRCFG` takes two cycles; tt-metal closes each half with `TTI_NOP`
         // (`llk_unpack_AB_matmul.h:114,135`).
@@ -4583,20 +3979,10 @@ fn matmul_configure_unpack_mop(
     // The counters and banks are the first tile's (`matmul_tile_mop` writes
     // them once per block); this function only loads the replay's tile-size
     // GPR, one tile here (`kt_dim` = 1).
+    m.push(Core::Unpack, Op::li(reg::T0, tile_units));
     m.push(
         Core::Unpack,
-        Op::Li {
-            reg: reg::T0,
-            value: tile_units,
-        },
-    );
-    m.push(
-        Core::Unpack,
-        Op::SetDmaReg {
-            value: reg::T0,
-            target: UNPACK_GPR_TILE_SIZE_A,
-            high: false,
-        },
+        Op::set_dma_reg(reg::T0, UNPACK_GPR_TILE_SIZE_A, false),
     );
     // `_llk_unpack_hw_configure_`'s `FACE_DIM` registers
     // (`cunpack_common.h:921-926`): the face sizes the unpacker's walk reads,
@@ -4609,21 +3995,8 @@ fn matmul_configure_unpack_mop(
         (UNPACK_GPR_FACE_DIM_1X16, 16),
     ] {
         for high in [false, true] {
-            m.push(
-                Core::Unpack,
-                Op::Li {
-                    reg: reg::T0,
-                    value: half,
-                },
-            );
-            m.push(
-                Core::Unpack,
-                Op::SetDmaReg {
-                    value: reg::T0,
-                    target: gpr,
-                    high,
-                },
-            );
+            m.push(Core::Unpack, Op::li(reg::T0, half));
+            m.push(Core::Unpack, Op::set_dma_reg(reg::T0, gpr, high));
         }
     }
 
@@ -4641,29 +4014,10 @@ fn matmul_configure_unpack_mop(
     // program (once per matmul op), and the write must not overtake an
     // expansion still in flight.
     m.push(Core::Unpack, Op::MopSync);
-    m.push(
-        Core::Unpack,
-        Op::Li {
-            reg: reg::T4,
-            value: MOP_CFG_BASE,
-        },
-    );
+    m.push(Core::Unpack, Op::li(reg::T4, MOP_CFG_BASE));
     for (i, word) in words.iter().enumerate().skip(1) {
-        m.push(
-            Core::Unpack,
-            Op::Li {
-                reg: reg::T5,
-                value: *word,
-            },
-        );
-        m.push(
-            Core::Unpack,
-            Op::Sw {
-                value: reg::T5,
-                base: reg::T4,
-                at: 4 * i as i32,
-            },
-        );
+        m.push(Core::Unpack, Op::li(reg::T5, *word));
+        m.push(Core::Unpack, Op::sw(reg::T5, reg::T4, 4 * i as i32));
     }
     m.push(Core::Unpack, Op::Fence);
     Ok(())
@@ -4682,12 +4036,7 @@ fn matmul_configure_mop(
     // (`runtime/sfpi/include/lltt.h:26-33`).
     m.push(
         Core::Math,
-        Op::Replay {
-            index: MATH_REPLAY_OFFSET,
-            count: MATMUL_ORDER.len() as u16,
-            exec: false,
-            load: true,
-        },
+        Op::replay(MATH_REPLAY_OFFSET, MATMUL_ORDER.len() as u16, false, true),
     );
     for (i, addr_mod) in MATMUL_ORDER.iter().enumerate() {
         let last = i + 1 == MATMUL_ORDER.len();
@@ -4696,15 +4045,7 @@ fn matmul_configure_mop(
         // (`llk_math_matmul.h:475-491`).
         m.push(
             Core::Math,
-            Op::Mvmul {
-                reg: DstId(0),
-                at: 0,
-                addr_mod: *addr_mod,
-                flip_a: lofi && last,
-                flip_b: false,
-                b_transpose,
-                src_banks: 3,
-            },
+            Op::mvmul(DstId(0), 0, *addr_mod, lofi && last, false, b_transpose, 3),
         );
     }
 
@@ -4745,29 +4086,10 @@ fn matmul_configure_mop(
     // expansion is still in flight.
     let words = crate::passes::encode::mop_template_words(inner, end0, replay);
     m.push(Core::Math, Op::MopSync);
-    m.push(
-        Core::Math,
-        Op::Li {
-            reg: reg::T4,
-            value: MOP_CFG_BASE,
-        },
-    );
+    m.push(Core::Math, Op::li(reg::T4, MOP_CFG_BASE));
     for (i, word) in words.iter().enumerate() {
-        m.push(
-            Core::Math,
-            Op::Li {
-                reg: reg::T5,
-                value: *word,
-            },
-        );
-        m.push(
-            Core::Math,
-            Op::Sw {
-                value: reg::T5,
-                base: reg::T4,
-                at: 4 * i as i32,
-            },
-        );
+        m.push(Core::Math, Op::li(reg::T5, *word));
+        m.push(Core::Math, Op::sw(reg::T5, reg::T4, 4 * i as i32));
     }
     // The stores must be visible to the expander before the `MOP` that reads
     // them reaches it (`tt-firmware`'s `load_mop_config`: the nine stores and
@@ -4776,17 +4098,7 @@ fn matmul_configure_mop(
 
     // `math::reset_counters(p_setrwc::SET_ABD_F)` (`llk_math_matmul.h:866`):
     // the counters and the fidelity phase start at zero, once per program.
-    m.push(
-        Core::Math,
-        Op::Setrwc {
-            src_a: 0,
-            src_b: 0,
-            dst: 0,
-            flip_src_a: false,
-            flip_src_b: false,
-            dst_cr: false,
-        },
-    );
+    m.push(Core::Math, Op::setrwc(0, 0, 0, false, false, false));
     Ok(())
 }
 
@@ -4840,48 +4152,23 @@ fn transpose_dst(m: &mut Kernel, reg: Dst) -> Result<(), ttStatus> {
     // `Config` outlives the program that wrote it.
     m.push(
         Core::Math,
-        Op::ThreadWord {
-            addr: thread::ADDR_MOD_AB_SEC0_SrcAIncr.addr32() + 1,
-            value: 0,
-        },
+        Op::thread_word(thread::ADDR_MOD_AB_SEC0_SrcAIncr.addr32() + 1, 0),
     );
     m.push(
         Core::Math,
-        Op::ThreadWord {
-            addr: thread::ADDR_MOD_DST_SEC0_DestIncr.addr32() + 1,
-            value: 0,
-        },
+        Op::thread_word(thread::ADDR_MOD_DST_SEC0_DestIncr.addr32() + 1, 0),
     );
     // `DISABLE_IMPLIED_SRCA_FMT`: the manual `SrcA` format switches below only
     // take effect with the inferred format off.
     m.push(
         Core::Math,
-        Op::ThreadWord {
-            addr: thread::DISABLE_IMPLIED_SRCA_FMT_Base.addr32(),
-            value: 1,
-        },
+        Op::thread_word(thread::DISABLE_IMPLIED_SRCA_FMT_Base.addr32(), 1),
     );
     // PRESERVE source denormals: the halves are raw 16-bit images, not numbers.
-    m.push(
-        Core::Math,
-        Op::AluAccCtrl {
-            fp32: true,
-            zero_flag_src: true,
-        },
-    );
+    m.push(Core::Math, Op::alu_acc_ctrl(true, true));
     // The counters this thread inherits are whatever the previous op left;
     // every row below is absolute.
-    m.push(
-        Core::Math,
-        Op::Setrwc {
-            src_a: 0,
-            src_b: 0,
-            dst: 0,
-            flip_src_a: false,
-            flip_src_b: false,
-            dst_cr: false,
-        },
-    );
+    m.push(Core::Math, Op::setrwc(0, 0, 0, false, false, false));
     // `STALLWAIT(STALL_MATH, WAIT_SFPU | MATH | SRCA_VLD | SRCB_VLD)`
     // (`llk_math_transpose_dest.h:179`), immediately after `reset_counters`.
     // `MOVB2A` does not wait for `SrcA[MatrixUnit.SrcABank]` and `MOVD2B` does
@@ -4897,15 +4184,7 @@ fn transpose_dst(m: &mut Kernel, reg: Dst) -> Result<(), ttStatus> {
         for (i, src) in [16u32, 20, 24, 28].into_iter().enumerate() {
             m.push(
                 Core::Math,
-                Op::Movd2b {
-                    use_dst32b_lo: true,
-                    src_row: src,
-                    addr_mod: hold,
-                    move4_rows: true,
-                    transpose: false,
-                    reg,
-                    at: face * 16 + 4 * i as u32,
-                },
+                Op::movd2b(true, src, hold, true, false, reg, face * 16 + 4 * i as u32),
             );
         }
         m.push(Core::Math, Op::Trnspsrcb);
@@ -4931,94 +4210,38 @@ fn transpose_dst(m: &mut Kernel, reg: Dst) -> Result<(), ttStatus> {
         for (i, src) in [16u32, 20, 24, 28].into_iter().enumerate() {
             m.push(
                 Core::Math,
-                Op::Movd2b {
-                    use_dst32b_lo: false,
-                    src_row: src,
-                    addr_mod: hold,
-                    move4_rows: true,
-                    transpose: false,
-                    reg,
-                    at: face * 16 + 4 * i as u32,
-                },
+                Op::movd2b(false, src, hold, true, false, reg, face * 16 + 4 * i as u32),
             );
         }
         m.push(Core::Math, Op::Trnspsrcb);
         for (i, src) in [16u32, 20, 24].into_iter().enumerate() {
             m.push(
                 Core::Math,
-                Op::Movb2d {
-                    use_dst32b_lo: false,
-                    src_row: src,
-                    addr_mod: hold,
-                    move4_rows: true,
-                    move8_rows: false,
-                    reg,
-                    at: face * 16 + 4 * i as u32,
-                },
+                Op::movb2d(false, src, hold, false, true, reg, face * 16 + 4 * i as u32),
             );
         }
         m.push(
             Core::Math,
-            Op::Movb2d {
-                use_dst32b_lo: false,
-                src_row: 28,
-                addr_mod: hold,
-                move4_rows: true,
-                move8_rows: false,
-                reg,
-                at: face * 16 + 12,
-            },
+            Op::movb2d(false, 28, hold, false, true, reg, face * 16 + 12),
         );
     }
     // All the high halves are back; write the low halves from `SrcA`.
-    m.push(
-        Core::Math,
-        Op::AluAccCtrl {
-            fp32: false,
-            zero_flag_src: true,
-        },
-    );
+    m.push(Core::Math, Op::alu_acc_ctrl(false, true));
     m.push(Core::Math, Op::SrcAFormat { format: 0 });
     for band in 0..8u32 {
         m.push(
             Core::Math,
-            Op::Mova2d {
-                use_dst32b_lo: true,
-                src_row: 8 * band,
-                addr_mod: hold,
-                move8_rows: true,
-                reg,
-                at: 8 * band,
-            },
+            Op::mova2d(true, 8 * band, hold, true, reg, 8 * band),
         );
     }
     // Restore the state the rest of the program expects.
     m.push(
         Core::Math,
-        Op::ThreadWord {
-            addr: thread::DISABLE_IMPLIED_SRCA_FMT_Base.addr32(),
-            value: 0,
-        },
+        Op::thread_word(thread::DISABLE_IMPLIED_SRCA_FMT_Base.addr32(), 0),
     );
-    m.push(
-        Core::Math,
-        Op::AluAccCtrl {
-            fp32: true,
-            zero_flag_src: false,
-        },
-    );
+    m.push(Core::Math, Op::alu_acc_ctrl(true, false));
     // `SETRWC(CLR_AB, SET_ABD)`: hand both source banks back.
-    m.push(
-        Core::Math,
-        Op::Setrwc {
-            src_a: 0,
-            src_b: 0,
-            dst: 0,
-            flip_src_a: true,
-            flip_src_b: true,
-            dst_cr: false,
-        },
-    );
+    m.push(Core::Math, Op::setrwc(0, 0, 0, true, true, false));
     Ok(())
 }
 
@@ -5040,10 +4263,7 @@ fn thread_word(fields: &[(tt_isa::cfg::ThreadConfigField, u16)]) -> Result<Op, t
             }
         };
     }
-    Ok(Op::ThreadWord {
-        addr: entry.addr32(),
-        value: entry.value(),
-    })
+    Ok(Op::thread_word(entry.addr32(), entry.value()))
 }
 
 /// The CB an `Src`-read operand takes, and whether it had to be staged: a
@@ -5165,15 +4385,7 @@ fn emit_cb_base(
     // below uses only `T0` (accumulator) and `T2` (immediates).
     if let Some(extra) = extra {
         if extra != reg::T1 {
-            m.push(
-                core,
-                Op::IArith {
-                    op: IOp::Or,
-                    d: reg::T1,
-                    a: extra,
-                    b: reg::ZERO,
-                },
-            );
+            m.push(core, Op::i_arith(IOp::Or, reg::T1, extra, reg::ZERO));
         }
     }
     // The page's base is the buffer's own base: the interface's `RD_PTR` word
@@ -5186,95 +4398,29 @@ fn emit_cb_base(
     // the buffer's page 0 (`load 32,32 %x = %cb[4]` is the fifth 32x32 tile).
     m.push(
         core,
-        Op::Lw {
-            reg: reg::T0,
-            base: reg::A6,
-            at: cb_at + crate::riscv::cb::LIMIT,
-        },
+        Op::lw(reg::T0, reg::A6, cb_at + crate::riscv::cb::LIMIT),
     );
     m.push(
         core,
-        Op::Lw {
-            reg: reg::T2,
-            base: reg::A6,
-            at: cb_at + crate::riscv::cb::SIZE,
-        },
+        Op::lw(reg::T2, reg::A6, cb_at + crate::riscv::cb::SIZE),
     );
-    m.push(
-        core,
-        Op::IArith {
-            op: IOp::Sub,
-            d: reg::T0,
-            a: reg::T0,
-            b: reg::T2,
-        },
-    );
-    m.push(
-        core,
-        Op::Li {
-            reg: reg::T2,
-            value: 4,
-        },
-    );
-    m.push(
-        core,
-        Op::IArith {
-            op: IOp::Srl,
-            d: reg::T0,
-            a: reg::T0,
-            b: reg::T2,
-        },
-    );
+    m.push(core, Op::i_arith(IOp::Sub, reg::T0, reg::T0, reg::T2));
+    m.push(core, Op::li(reg::T2, 4));
+    m.push(core, Op::i_arith(IOp::Srl, reg::T0, reg::T0, reg::T2));
     // The unpacker's base word is in 16-byte units of the tile *before* the
     // page (`-1`), and the compile-time part of the page offset is the same
     // unit, so the two are one constant.
     if units == 1 {
         // `-1 + 1` is nothing.
     } else if units == 0 {
-        m.push(
-            core,
-            Op::Li {
-                reg: reg::T2,
-                value: 1,
-            },
-        );
-        m.push(
-            core,
-            Op::IArith {
-                op: IOp::Sub,
-                d: reg::T0,
-                a: reg::T0,
-                b: reg::T2,
-            },
-        );
+        m.push(core, Op::li(reg::T2, 1));
+        m.push(core, Op::i_arith(IOp::Sub, reg::T0, reg::T0, reg::T2));
     } else {
-        m.push(
-            core,
-            Op::Li {
-                reg: reg::T2,
-                value: units - 1,
-            },
-        );
-        m.push(
-            core,
-            Op::IArith {
-                op: IOp::Add,
-                d: reg::T0,
-                a: reg::T0,
-                b: reg::T2,
-            },
-        );
+        m.push(core, Op::li(reg::T2, units - 1));
+        m.push(core, Op::i_arith(IOp::Add, reg::T0, reg::T0, reg::T2));
     }
     if extra.is_some() {
-        m.push(
-            core,
-            Op::IArith {
-                op: IOp::Add,
-                d: reg::T0,
-                a: reg::T0,
-                b: reg::T1,
-            },
-        );
+        m.push(core, Op::i_arith(IOp::Add, reg::T0, reg::T0, reg::T1));
     }
     // The two-operand matmul paths write the base the way tt-metal's
     // `_llk_unpack_configure_addresses_` does — **one scalar store** into the
@@ -5294,60 +4440,30 @@ fn emit_cb_base(
     if unpack_unit.is_some() && !wait {
         m.push(
             core,
-            Op::Li {
-                reg: reg::T2,
-                value: (<tt_isa::arch::blackhole::Blackhole as tt_isa::arch::Arch>::TENSIX_CFG_BASE
+            Op::li(
+                reg::T2,
+                (<tt_isa::arch::blackhole::Blackhole as tt_isa::arch::Arch>::TENSIX_CFG_BASE
                     + 4 * u64::from(cfg)) as u32,
-            },
+            ),
         );
-        m.push(
-            core,
-            Op::Sw {
-                value: reg::T0,
-                base: reg::T2,
-                at: 0,
-            },
-        );
+        m.push(core, Op::sw(reg::T0, reg::T2, 0));
         return Ok(());
     }
     m.push(
         core,
-        Op::SetDmaReg {
-            value: reg::T0,
-            target: crate::passes::encode::BASE_GPR as u8,
-            high: false,
-        },
+        Op::set_dma_reg(reg::T0, crate::passes::encode::BASE_GPR as u8, false),
     );
     m.push(
         core,
-        Op::SetDmaReg {
-            value: reg::T0,
-            target: crate::passes::encode::BASE_GPR as u8,
-            high: true,
-        },
+        Op::set_dma_reg(reg::T0, crate::passes::encode::BASE_GPR as u8, true),
     );
-    m.push(
-        core,
-        Op::Stallwait {
-            block: block::CONFIG,
-            cond: cond::SCALAR_OUTSTANDING,
-        },
-    );
-    m.push(
-        core,
-        Op::Wrcfg {
-            input: crate::passes::encode::BASE_GPR as u8,
-            cfg,
-        },
-    );
+    m.push(core, Op::stallwait(block::CONFIG, cond::SCALAR_OUTSTANDING));
+    m.push(core, Op::wrcfg(crate::passes::encode::BASE_GPR as u8, cfg));
     m.push(core, Op::Nop);
     if unpack_unit.is_some() {
         m.push(
             core,
-            Op::Stallwait {
-                block: block::UNPACKER | block::CONFIG,
-                cond: cond::CONFIG_BUSY,
-            },
+            Op::stallwait(block::UNPACKER | block::CONFIG, cond::CONFIG_BUSY),
         );
     }
     Ok(())
@@ -5384,12 +4500,7 @@ pub(crate) fn push_unpack_base(
     if m.target == Target::Quasar {
         m.push(
             Core::Unpack,
-            Op::QuasarUnpackBase {
-                cb,
-                unit,
-                offset,
-                extra,
-            },
+            Op::quasar_unpack_base(cb, unit, offset, extra),
         );
         return Ok(());
     }
@@ -5464,26 +4575,10 @@ fn unpack_bases_together(
     // the reference trisc0 stream carries no `SEMPOST` word for it.
     m.push(
         Core::Unpack,
-        Op::Li {
-            reg: reg::T1,
-            value: 0xffe8_0000 + 4 * (8 + u32::from(SEM_UNPACK_SYNC)),
-        },
+        Op::li(reg::T1, 0xffe8_0000 + 4 * (8 + u32::from(SEM_UNPACK_SYNC))),
     );
-    m.push(
-        Core::Unpack,
-        Op::Sw {
-            value: reg::ZERO,
-            base: reg::T1,
-            at: 0,
-        },
-    );
-    m.push(
-        Core::Unpack,
-        Op::Stallwait {
-            block: block::UNPACKER,
-            cond: 1 << 10,
-        },
-    );
+    m.push(Core::Unpack, Op::sw(reg::ZERO, reg::T1, 0));
+    m.push(Core::Unpack, Op::stallwait(block::UNPACKER, 1 << 10));
     cache[1] = Some(a);
     cache[0] = Some(b);
     Ok(())
@@ -5538,25 +4633,22 @@ fn push_pack_base_next(m: &mut Kernel) -> Result<(), ttStatus> {
     // wait the staged path takes is not repeated here.
     m.push(
         Core::Pack,
-        Op::AddDmaReg {
-            d: crate::passes::encode::BASE_GPR as u8,
-            a: crate::passes::encode::BASE_GPR as u8,
-            b: PACK_STRIDE_GPR,
-        },
+        Op::add_dma_reg(
+            crate::passes::encode::BASE_GPR as u8,
+            crate::passes::encode::BASE_GPR as u8,
+            PACK_STRIDE_GPR,
+        ),
     );
     m.push(
         Core::Pack,
-        Op::Stallwait {
-            block: block::CONFIG,
-            cond: cond::SCALAR_OUTSTANDING,
-        },
+        Op::stallwait(block::CONFIG, cond::SCALAR_OUTSTANDING),
     );
     m.push(
         Core::Pack,
-        Op::Wrcfg {
-            input: crate::passes::encode::BASE_GPR as u8,
-            cfg: thcon::THCON_SEC0_REG1_L1_Dest_addr.addr32(),
-        },
+        Op::wrcfg(
+            crate::passes::encode::BASE_GPR as u8,
+            thcon::THCON_SEC0_REG1_L1_Dest_addr.addr32(),
+        ),
     );
     m.push(Core::Pack, Op::Nop);
     Ok(())
@@ -5716,104 +4808,33 @@ fn page_offset(
                 // The row's byte inside its page, then its page's bytes:
                 // `row_within` over the low five bits, as on the copy side.
                 let row = scratch.take()?;
-                ops.push(Op::Li {
-                    reg: scale,
-                    value: rows_per_page,
-                });
-                ops.push(Op::IArith {
-                    op: IOp::Rem,
-                    d: row,
-                    a: index,
-                    b: scale,
-                });
+                ops.push(Op::li(scale, rows_per_page));
+                ops.push(Op::i_arith(IOp::Rem, row, index, scale));
                 let page_index = scratch.take()?;
-                ops.push(Op::IArith {
-                    op: IOp::Div,
-                    d: page_index,
-                    a: index,
-                    b: scale,
-                });
-                ops.push(Op::Li {
-                    reg: scale,
-                    value: page_bytes,
-                });
-                ops.push(Op::IArith {
-                    op: IOp::Mul,
-                    d: page_index,
-                    a: page_index,
-                    b: scale,
-                });
+                ops.push(Op::i_arith(IOp::Div, page_index, index, scale));
+                ops.push(Op::li(scale, page_bytes));
+                ops.push(Op::i_arith(IOp::Mul, page_index, page_index, scale));
                 // `row_within`: ((row % 32) / 16) * (2 * face) + (row % 16) * row_bytes.
                 let sixteen = scratch.take()?;
-                ops.push(Op::Li {
-                    reg: sixteen,
-                    value: 16,
-                });
+                ops.push(Op::li(sixteen, 16));
                 let pair = scratch.take()?;
-                ops.push(Op::IArith {
-                    op: IOp::Div,
-                    d: pair,
-                    a: row,
-                    b: sixteen,
-                });
-                ops.push(Op::Li {
-                    reg: sixteen,
-                    value: 2 * face,
-                });
-                ops.push(Op::IArith {
-                    op: IOp::Mul,
-                    d: pair,
-                    a: pair,
-                    b: sixteen,
-                });
-                ops.push(Op::Li {
-                    reg: sixteen,
-                    value: 16,
-                });
+                ops.push(Op::i_arith(IOp::Div, pair, row, sixteen));
+                ops.push(Op::li(sixteen, 2 * face));
+                ops.push(Op::i_arith(IOp::Mul, pair, pair, sixteen));
+                ops.push(Op::li(sixteen, 16));
                 let low = scratch.take()?;
-                ops.push(Op::IArith {
-                    op: IOp::Rem,
-                    d: low,
-                    a: row,
-                    b: sixteen,
-                });
-                ops.push(Op::Li {
-                    reg: sixteen,
-                    value: row_bytes,
-                });
-                ops.push(Op::IArith {
-                    op: IOp::Mul,
-                    d: low,
-                    a: low,
-                    b: sixteen,
-                });
-                ops.push(Op::IArith {
-                    op: IOp::Add,
-                    d: low,
-                    a: low,
-                    b: pair,
-                });
-                ops.push(Op::IArith {
-                    op: IOp::Add,
-                    d: index,
-                    a: low,
-                    b: page_index,
-                });
+                ops.push(Op::i_arith(IOp::Rem, low, row, sixteen));
+                ops.push(Op::li(sixteen, row_bytes));
+                ops.push(Op::i_arith(IOp::Mul, low, low, sixteen));
+                ops.push(Op::i_arith(IOp::Add, low, low, pair));
+                ops.push(Op::i_arith(IOp::Add, index, low, page_index));
                 scratch.give(low);
                 scratch.give(pair);
                 scratch.give(sixteen);
                 scratch.give(row);
                 scratch.give(page_index);
-                ops.push(Op::Li {
-                    reg: scale,
-                    value: 16,
-                });
-                ops.push(Op::IArith {
-                    op: IOp::Div,
-                    d: index,
-                    a: index,
-                    b: scale,
-                });
+                ops.push(Op::li(scale, 16));
+                ops.push(Op::i_arith(IOp::Div, index, index, scale));
             } else if scalar && page_unit != crate::dtype::RegShape::Tile {
                 // A scalar index names elements, so the byte offset is
                 // `index * element_bytes`; the register counts 16-byte units,
@@ -5829,26 +4850,10 @@ fn page_offset(
                     );
                     return Err(ttStatus::TT_ERROR_BUFFER_OFFSET_OVERFLOW);
                 }
-                ops.push(Op::Li {
-                    reg: scale,
-                    value: el,
-                });
-                ops.push(Op::IArith {
-                    op: IOp::Mul,
-                    d: index,
-                    a: index,
-                    b: scale,
-                });
-                ops.push(Op::Li {
-                    reg: scale,
-                    value: 16,
-                });
-                ops.push(Op::IArith {
-                    op: IOp::Div,
-                    d: index,
-                    a: index,
-                    b: scale,
-                });
+                ops.push(Op::li(scale, el));
+                ops.push(Op::i_arith(IOp::Mul, index, index, scale));
+                ops.push(Op::li(scale, 16));
+                ops.push(Op::i_arith(IOp::Div, index, index, scale));
             } else if scalar || column && page_unit == crate::dtype::RegShape::Tile {
                 // An element or column inside a tile page sits at the tiled
                 // order's byte; nothing names one at a run-time index yet.
@@ -5859,16 +4864,8 @@ fn page_offset(
                 );
                 return Err(ttStatus::TT_TODO_ACCESS_SHAPE);
             } else {
-                ops.push(Op::Li {
-                    reg: scale,
-                    value: page_bytes / 16,
-                });
-                ops.push(Op::IArith {
-                    op: IOp::Mul,
-                    d: index,
-                    a: index,
-                    b: scale,
-                });
+                ops.push(Op::li(scale, page_bytes / 16));
+                ops.push(Op::i_arith(IOp::Mul, index, index, scale));
             }
             for op in ops {
                 m.push(core, op);
@@ -5970,17 +4967,7 @@ fn fpu_broadcast(
     };
     // The counters start at 0 and `ADDR_MOD_0` steps `SrcA` and `Dst` eight
     // rows per instruction, and `SrcB` too unless the broadcast holds it still.
-    m.push(
-        Core::Math,
-        Op::Setrwc {
-            src_a: 0,
-            src_b: 0,
-            dst: 0,
-            flip_src_a: false,
-            flip_src_b: false,
-            dst_cr: false,
-        },
-    );
+    m.push(Core::Math, Op::setrwc(0, 0, 0, false, false, false));
     // The two chips' unpackers hand the broadcast over differently: Quasar has
     // no `Src` destination-face counter and hands each bank back on the ELW
     // itself, while Blackhole's `SETADCZW` names both faces and its `SETRWC`
@@ -6094,26 +5081,20 @@ fn fpu_broadcast(
         // That is also how the four fidelity phases add up, so the result section is
         // zeroed first and the phases accumulate onto nothing.
         if matches!(op, BOp::Mul) {
-            m.push(
-                Core::Math,
-                Op::LaneConst {
-                    lreg: LRegId(0),
-                    bits: 0.0f32.to_bits(),
-                },
-            );
+            m.push(Core::Math, Op::lane_const(LRegId(0), 0.0f32.to_bits()));
             for row in (0..DST_ROWS).step_by(2) {
                 m.push(
                     Core::Math,
-                    Op::Sfpstore {
-                        lreg: LRegId(0),
-                        reg: out,
-                        at: row,
-                        dtype: if m.dst_is_16_bit {
+                    Op::sfpstore(
+                        LRegId(0),
+                        out,
+                        row,
+                        if m.dst_is_16_bit {
                             crate::dtype::DType::Bf16
                         } else {
                             crate::dtype::DType::F32
                         },
-                    },
+                    ),
                 );
             }
         }
@@ -6126,25 +5107,11 @@ fn fpu_broadcast(
         for face in 0..4u32 {
             m.push(
                 Core::Unpack,
-                Op::Setadczw {
-                    w0: None,
-                    w1: None,
-                    u0: true,
-                    u1: false,
-                    z0: Some(face),
-                    z1: Some(0),
-                },
+                Op::setadczw(true, false, Some(face), Some(0), None, None),
             );
             m.push(
                 Core::Unpack,
-                Op::UnpackConfig {
-                    unit: 0,
-                    to_src: true,
-                    dtype: dt_a,
-                    haloize: false,
-                    add_dest_cntr: false,
-                    ch1_z_stride: 0,
-                },
+                Op::unpack_config(0, true, dt_a, false, false, 0),
             );
             push_unpack_base(m, cb_a, 0, page_a, extra_a)?;
             m.push(
@@ -6211,14 +5178,7 @@ fn fpu_broadcast(
                 );
                 m.push(
                     Core::Unpack,
-                    Op::UnpackConfig {
-                        unit: 1,
-                        to_src: true,
-                        dtype: dt_b,
-                        haloize: false,
-                        add_dest_cntr: false,
-                        ch1_z_stride: 0,
-                    },
+                    Op::unpack_config(1, true, dt_b, false, false, 0),
                 );
                 push_unpack_base(m, cb_b, 1, page_b, extra_b)?;
                 m.push(
@@ -6379,62 +5339,34 @@ fn fpu_broadcast(
         // That is also how the four fidelity phases add up, so the result section is
         // zeroed first and the phases accumulate onto nothing.
         if matches!(op, BOp::Mul) {
-            m.push(
-                Core::Math,
-                Op::LaneConst {
-                    lreg: LRegId(0),
-                    bits: 0.0f32.to_bits(),
-                },
-            );
+            m.push(Core::Math, Op::lane_const(LRegId(0), 0.0f32.to_bits()));
             for row in (0..DST_ROWS).step_by(2) {
                 m.push(
                     Core::Math,
-                    Op::Sfpstore {
-                        lreg: LRegId(0),
-                        reg: out,
-                        at: row,
-                        dtype: if m.dst_is_16_bit {
+                    Op::sfpstore(
+                        LRegId(0),
+                        out,
+                        row,
+                        if m.dst_is_16_bit {
                             crate::dtype::DType::Bf16
                         } else {
                             crate::dtype::DType::F32
                         },
-                    },
+                    ),
                 );
             }
         }
         for face in 0..4u32 {
             m.push(
                 Core::Unpack,
-                Op::Setadczw {
-                    w0: None,
-                    w1: None,
-                    u0: true,
-                    u1: false,
-                    z0: Some(face),
-                    z1: None,
-                },
+                Op::setadczw(true, false, Some(face), None, None, None),
             );
             m.push(
                 Core::Unpack,
-                Op::UnpackConfig {
-                    unit: 0,
-                    to_src: true,
-                    dtype: dt_a,
-                    haloize: false,
-                    add_dest_cntr: false,
-                    ch1_z_stride: 0,
-                },
+                Op::unpack_config(0, true, dt_a, false, false, 0),
             );
             push_unpack_base(m, cb_a, 0, page_a, extra_a)?;
-            m.push(
-                Core::Unpack,
-                Op::Unpacr {
-                    unit: 0,
-                    count: FACE_ELEMENTS,
-                    flip: true,
-                    addr_mode: 0,
-                },
-            );
+            m.push(Core::Unpack, Op::unpacr(0, FACE_ELEMENTS, true, 0));
             // `SrcB`: the page face the FPU reads for `SrcA`'s face. A narrow
             // value's page keeps only its own part, so both halves of the tile read
             // the same face: a row's faces 0 and 1 (row 0) serve the tile's four
@@ -6452,36 +5384,14 @@ fn fpu_broadcast(
             };
             m.push(
                 Core::Unpack,
-                Op::Setadczw {
-                    w0: None,
-                    w1: None,
-                    u0: false,
-                    u1: true,
-                    z0: Some(b_face),
-                    z1: None,
-                },
+                Op::setadczw(false, true, Some(b_face), None, None, None),
             );
             m.push(
                 Core::Unpack,
-                Op::UnpackConfig {
-                    unit: 1,
-                    to_src: true,
-                    dtype: dt_b,
-                    haloize: false,
-                    add_dest_cntr: false,
-                    ch1_z_stride: 0,
-                },
+                Op::unpack_config(1, true, dt_b, false, false, 0),
             );
             push_unpack_base(m, cb_b, 1, page_b, extra_b)?;
-            m.push(
-                Core::Unpack,
-                Op::Unpacr {
-                    unit: 1,
-                    count: FACE_ELEMENTS,
-                    flip: true,
-                    addr_mode: 0,
-                },
-            );
+            m.push(Core::Unpack, Op::unpacr(1, FACE_ELEMENTS, true, 0));
             // tt-metal's blackhole MOP is a phase loop whose body is the face's
             // eight-row pair (`eltwise_binary_configure_mop_standard`,
             // `llk_math_eltwise_binary.h:168-192`): the pair's first instruction
@@ -6544,32 +5454,12 @@ fn fpu_broadcast(
             // (tt-metal's reduce clears after every face for the same reason). The
             // unpacker refills each face from the bank's start, so the counters stay
             // at 0 and the `SFPU` afterwards addresses `Dst` relative to 0.
-            m.push(
-                Core::Math,
-                Op::Setrwc {
-                    src_a: 0,
-                    src_b: 0,
-                    dst: 0,
-                    flip_src_a: true,
-                    flip_src_b: true,
-                    dst_cr: false,
-                },
-            );
+            m.push(Core::Math, Op::setrwc(0, 0, 0, true, true, false));
         }
     }
     // The counters are back to 0 for the `SFPU`, which addresses `Dst` relative
     // to them.
-    m.push(
-        Core::Math,
-        Op::Setrwc {
-            src_a: 0,
-            src_b: 0,
-            dst: 0,
-            flip_src_a: false,
-            flip_src_b: false,
-            dst_cr: false,
-        },
-    );
+    m.push(Core::Math, Op::setrwc(0, 0, 0, false, false, false));
     for (cb, staged) in [(cb_a, stage_a), (cb_b, stage_b)] {
         if staged {
             m.push(Core::Unpack, Op::CbPop { cb, n: 1 });
@@ -6593,29 +5483,10 @@ fn stage(
     let id = owner(k, value);
     let dtype = k.dtype(id);
     m.push(Core::Pack, Op::CbReserve { cb, n: 1 });
-    m.push(
-        Core::Pack,
-        Op::SetPackConfig {
-            dtype,
-            mask: acc_mask[&id],
-            l1_acc: false,
-        },
-    );
-    m.push(
-        Core::Pack,
-        Op::SetPackOffset {
-            reg: dst_reg(alloc, id)?,
-            at: 0,
-        },
-    );
+    m.push(Core::Pack, Op::set_pack_config(dtype, acc_mask[&id], false));
+    m.push(Core::Pack, Op::set_pack_offset(dst_reg(alloc, id)?, 0));
     push_pack_base(m, cb, 0, None)?;
-    m.push(
-        Core::Pack,
-        Op::PackRows {
-            rows: DST_ROWS,
-            last: true,
-        },
-    );
+    m.push(Core::Pack, Op::pack_rows(DST_ROWS, true));
     m.push(Core::Pack, Op::CbPush { cb, n: 1 });
     Ok(())
 }
@@ -6676,43 +5547,11 @@ fn lower_scalar_page(
     let ptr = pool.take()?;
     let step = pool.take()?;
     m.push(Core::Reader, Op::LoadArg { reg: word, arg });
-    m.push(
-        Core::Reader,
-        Op::Li {
-            reg: ptr,
-            value: info.base,
-        },
-    );
-    m.push(
-        Core::Reader,
-        Op::Li {
-            reg: step,
-            value: 4,
-        },
-    );
-    m.push(
-        Core::Reader,
-        Op::Loop {
-            count: info.page_bytes / 4,
-        },
-    );
-    m.push(
-        Core::Reader,
-        Op::Sw {
-            value: word,
-            base: ptr,
-            at: 0,
-        },
-    );
-    m.push(
-        Core::Reader,
-        Op::IArith {
-            op: IOp::Add,
-            d: ptr,
-            a: ptr,
-            b: step,
-        },
-    );
+    m.push(Core::Reader, Op::li(ptr, info.base));
+    m.push(Core::Reader, Op::li(step, 4));
+    m.push(Core::Reader, Op::loop_op(info.page_bytes / 4));
+    m.push(Core::Reader, Op::sw(word, ptr, 0));
+    m.push(Core::Reader, Op::i_arith(IOp::Add, ptr, ptr, step));
     m.push(Core::Reader, Op::EndLoop);
     m.push(Core::Reader, Op::CbPush { cb, n: 1 });
     // One wait, at the start of the compute program: the page never changes,
@@ -6780,22 +5619,9 @@ fn stage_computed_scalar(
     }
     let info = m.cbs[cb];
     let ptr = pool.take()?;
-    m.push(
-        Core::Unpack,
-        Op::Li {
-            reg: ptr,
-            value: info.base,
-        },
-    );
+    m.push(Core::Unpack, Op::li(ptr, info.base));
     for row in 0..64u32 {
-        m.push(
-            Core::Unpack,
-            Op::Sw {
-                value: dest,
-                base: ptr,
-                at: row as i32 * 4,
-            },
-        );
+        m.push(Core::Unpack, Op::sw(dest, ptr, row as i32 * 4));
     }
     m.push(Core::Unpack, Op::CbPush { cb, n: 1 });
     m.push(Core::Unpack, Op::CbWait { cb, n: 1 });
@@ -6852,12 +5678,7 @@ fn eval(
     // An enclosing loop's induction value is in that loop's counter register.
     if let Some(depth) = loops.iter().rposition(|v| *v == value) {
         let a = *counters.get(depth).ok_or(ttStatus::TT_TODO_LOOP_DEPTH)?;
-        role.push(Op::IArith {
-            op: IOp::Add,
-            d: dest,
-            a,
-            b: reg::ZERO,
-        });
+        role.push(Op::i_arith(IOp::Add, dest, a, reg::ZERO));
         return Ok(());
     }
     let op = k.op(value).ok_or(ttStatus::TT_TODO_LOOP_ADDRESS)?;
@@ -6867,10 +5688,7 @@ fn eval(
             bits,
             ..
         } => {
-            role.push(Op::Li {
-                reg: dest,
-                value: bits,
-            });
+            role.push(Op::li(dest, bits));
             Ok(())
         }
         Op::Variable { .. } => {
@@ -6896,45 +5714,15 @@ fn eval(
                 k, role, param, loops, b, right, scratch, counters, plan, cbs,
             )?;
             match op {
-                BOp::Cmplt => role.push(Op::IArith {
-                    op: IOp::Slt,
-                    d: dest,
-                    a: dest,
-                    b: right,
-                }),
-                BOp::Cmpgt => role.push(Op::IArith {
-                    op: IOp::Slt,
-                    d: dest,
-                    a: right,
-                    b: dest,
-                }),
+                BOp::Cmplt => role.push(Op::i_arith(IOp::Slt, dest, dest, right)),
+                BOp::Cmpgt => role.push(Op::i_arith(IOp::Slt, dest, right, dest)),
                 // `a >= b` is `!(a < b)`.
                 BOp::Cmpge => {
-                    role.push(Op::IArith {
-                        op: IOp::Slt,
-                        d: dest,
-                        a: dest,
-                        b: right,
-                    });
-                    role.push(Op::IArith {
-                        op: IOp::Eq,
-                        d: dest,
-                        a: dest,
-                        b: reg::ZERO,
-                    });
+                    role.push(Op::i_arith(IOp::Slt, dest, dest, right));
+                    role.push(Op::i_arith(IOp::Eq, dest, dest, reg::ZERO));
                 }
-                BOp::Eq => role.push(Op::IArith {
-                    op: IOp::Eq,
-                    d: dest,
-                    a: dest,
-                    b: right,
-                }),
-                BOp::NotEq => role.push(Op::IArith {
-                    op: IOp::Ne,
-                    d: dest,
-                    a: dest,
-                    b: right,
-                }),
+                BOp::Eq => role.push(Op::i_arith(IOp::Eq, dest, dest, right)),
+                BOp::NotEq => role.push(Op::i_arith(IOp::Ne, dest, dest, right)),
                 other => {
                     let _ = other;
                     eprintln!(
@@ -6954,12 +5742,7 @@ fn eval(
             eval(
                 k, role, param, loops, b, right, scratch, counters, plan, cbs,
             )?;
-            role.push(Op::IArith {
-                op,
-                d: dest,
-                a: dest,
-                b: right,
-            });
+            role.push(Op::i_arith(op, dest, dest, right));
             scratch.give(right);
             Ok(())
         }
@@ -6971,12 +5754,7 @@ fn eval(
                 // A bool scalar is already `1`/`0`.
                 (DType::Bool, DType::Bool) | (DType::Bool, DType::I32) => {}
                 // `(bool)x` is `x != 0`, exactly the datapath's cast.
-                (DType::I32, DType::Bool) => role.push(Op::IArith {
-                    op: IOp::Ne,
-                    d: dest,
-                    a: dest,
-                    b: reg::ZERO,
-                }),
+                (DType::I32, DType::Bool) => role.push(Op::i_arith(IOp::Ne, dest, dest, reg::ZERO)),
                 (DType::I32, DType::I32) => {}
                 (from, to) => {
                     let _ = (from, to);
@@ -7003,12 +5781,7 @@ fn eval(
             eval(
                 k, role, param, loops, if_true, dest, scratch, counters, plan, cbs,
             )?;
-            role.push(Op::Cmov {
-                cond: c,
-                a: dest,
-                b: f,
-                d: dest,
-            });
+            role.push(Op::cmov(c, dest, f, dest));
             scratch.give(f);
             scratch.give(c);
             Ok(())
@@ -7050,51 +5823,30 @@ fn eval(
                         .ok()
                         .and_then(|n| n.checked_mul(el))
                         .ok_or(ttStatus::TT_ERROR_PARAM_OFFSET_OVERFLOW)?;
-                    role.push(Op::Li {
-                        reg: dest,
-                        value: cb
-                            .base
+                    role.push(Op::li(
+                        dest,
+                        cb.base
                             .checked_add(bytes)
                             .ok_or(ttStatus::TT_ERROR_PARAM_OFFSET_OVERFLOW)?,
-                    });
+                    ));
                 }
                 _ => {
                     let off = scratch.take()?;
-                    role.push(Op::Li {
-                        reg: dest,
-                        value: cb.base,
-                    });
+                    role.push(Op::li(dest, cb.base));
                     eval(
                         k, role, param, loops, offset, off, scratch, counters, plan, cbs,
                     )?;
                     if el != 1 {
                         let scale = scratch.take()?;
-                        role.push(Op::Li {
-                            reg: scale,
-                            value: el,
-                        });
-                        role.push(Op::IArith {
-                            op: IOp::Mul,
-                            d: off,
-                            a: off,
-                            b: scale,
-                        });
+                        role.push(Op::li(scale, el));
+                        role.push(Op::i_arith(IOp::Mul, off, off, scale));
                         scratch.give(scale);
                     }
-                    role.push(Op::IArith {
-                        op: IOp::Add,
-                        d: dest,
-                        a: dest,
-                        b: off,
-                    });
+                    role.push(Op::i_arith(IOp::Add, dest, dest, off));
                     scratch.give(off);
                 }
             }
-            role.push(Op::Lw {
-                reg: dest,
-                base: dest,
-                at: 0,
-            });
+            role.push(Op::lw(dest, dest, 0));
             Ok(())
         }
         _ => {
@@ -7119,16 +5871,8 @@ const SFPSET_VD: u32 = 8;
 const SFPSET_CC: u32 = 1;
 /// `SFPENCC` takes the mask from `VW`: `first` 3 enables it (bit 0), 2 resets
 /// every lane's flag (bit 1), and `mod1` 10 is the form the SFPU bodies use.
-const SFPENCC_ON: Op = Op::SfpEncc {
-    first: 3,
-    second: 0,
-    mod1: 10,
-};
-const SFPENCC_OFF: Op = Op::SfpEncc {
-    first: 2,
-    second: 0,
-    mod1: 10,
-};
+const SFPENCC_ON: Op = Op::sfp_encc(3, 0, 10);
+const SFPENCC_OFF: Op = Op::sfp_encc(2, 0, 10);
 
 /// `d = a < b` as `-1`/`0` lanes. `SFPGT` compares its `VD` lane against `VC`
 /// and writes the result into `VD`, so the right-hand value moves into the
@@ -7140,34 +5884,19 @@ const SFPENCC_OFF: Op = Op::SfpEncc {
 /// chips.
 fn sfp_lt(role: &mut Vec<Op>, a: LReg, b: LReg, d: LReg) {
     role.push(Op::SfpMov { a: b, d });
-    role.push(Op::SfpGt {
-        mod1: SFPSET_VD,
-        fp32: true,
-        vc: a,
-        vd: d,
-    });
+    role.push(Op::sfp_gt(SFPSET_VD, true, a, d));
 }
 
 /// `d = a > b`, in the same shape.
 fn sfp_gt(role: &mut Vec<Op>, a: LReg, b: LReg, d: LReg) {
     role.push(Op::SfpMov { a, d });
-    role.push(Op::SfpGt {
-        mod1: SFPSET_VD,
-        fp32: true,
-        vc: b,
-        vd: d,
-    });
+    role.push(Op::sfp_gt(SFPSET_VD, true, b, d));
 }
 
 /// `d = a >= b`: the inverse of `<`, which `SFPLE` has as one instruction.
 fn sfp_ge(role: &mut Vec<Op>, a: LReg, b: LReg, d: LReg) {
     role.push(Op::SfpMov { a: b, d });
-    role.push(Op::SfpLe {
-        mod1: SFPSET_VD,
-        fp32: true,
-        vc: a,
-        vd: d,
-    });
+    role.push(Op::sfp_le(SFPSET_VD, true, a, d));
 }
 
 /// `d = cond != 0 ? t: f`, lanewise. `d = f` first, then the lane flags from
@@ -7192,12 +5921,7 @@ fn sfp_select(role: &mut Vec<Op>, cond: LReg, t: LReg, f: LReg, d: LReg) {
 fn sfp_max(role: &mut Vec<Op>, a: LReg, b: LReg, d: LReg) {
     role.push(Op::SfpMov { a: b, d });
     role.push(SFPENCC_ON);
-    role.push(Op::SfpGt {
-        mod1: SFPSET_CC,
-        fp32: true,
-        vc: b,
-        vd: a,
-    });
+    role.push(Op::sfp_gt(SFPSET_CC, true, b, a));
     role.push(Op::SfpMov { a, d });
     role.push(SFPENCC_OFF);
 }
@@ -7207,12 +5931,7 @@ fn sfp_max(role: &mut Vec<Op>, a: LReg, b: LReg, d: LReg) {
 fn sfp_min(role: &mut Vec<Op>, a: LReg, b: LReg, d: LReg) {
     role.push(Op::SfpMov { a: b, d });
     role.push(SFPENCC_ON);
-    role.push(Op::SfpGt {
-        mod1: SFPSET_CC,
-        fp32: true,
-        vc: a,
-        vd: b,
-    });
+    role.push(Op::sfp_gt(SFPSET_CC, true, a, b));
     role.push(Op::SfpMov { a, d });
     role.push(SFPENCC_OFF);
 }
@@ -7308,83 +6027,37 @@ fn exp2_body(
     debug_assert!(la.0 < 2, "the body's scratch lanes start at 2");
     // `n = bits(x + c231) - bits(c231)`: the integer subtraction tt-metal's
     // `_sfpu_round_to_nearest_int32_` does, and the exponent it adds.
-    role.push(Op::LaneConst {
-        lreg: LRegId(2),
-        bits: C231,
-    });
-    role.push(Op::LaneConst {
-        lreg: LRegId(6),
-        bits: NEG_C231,
-    });
+    role.push(Op::lane_const(LRegId(2), C231));
+    role.push(Op::lane_const(LRegId(6), NEG_C231));
     for &row in rows {
-        role.push(Op::Sfpload {
-            lreg: la,
-            reg: src,
-            at: row,
-            dtype,
-        });
+        role.push(Op::sfpload(la, src, row, dtype));
         // tmp = x + c231, nf = tmp - c231, f = x - nf.
-        role.push(Op::BinarySfp {
-            op: BinarySfpOp::Add,
-            a: la,
-            b: LRegId(2),
-            d: LRegId(3),
-        });
-        role.push(Op::BinarySfp {
-            op: BinarySfpOp::Sub,
-            a: LRegId(3),
-            b: LRegId(2),
-            d: LRegId(4),
-        });
-        role.push(Op::BinarySfp {
-            op: BinarySfpOp::Sub,
-            a: la,
-            b: LRegId(4),
-            d: LRegId(5),
-        });
+        role.push(Op::binary_sfp(BinarySfpOp::Add, la, LRegId(2), LRegId(3)));
+        role.push(Op::binary_sfp(
+            BinarySfpOp::Sub,
+            LRegId(3),
+            LRegId(2),
+            LRegId(4),
+        ));
+        role.push(Op::binary_sfp(BinarySfpOp::Sub, la, LRegId(4), LRegId(5)));
         // n = bits(tmp) - bits(c231), as a two's complement integer.
-        role.push(Op::BinarySfp {
-            op: BinarySfpOp::IAdd,
-            a: LRegId(3),
-            b: LRegId(6),
-            d: la,
-        });
+        role.push(Op::binary_sfp(BinarySfpOp::IAdd, LRegId(3), LRegId(6), la));
         // The underflow predicate, carried in lane 6 (free once `n` is formed)
         // until the result is ready: `nf + 126 < 0`, i.e. the result's true
         // exponent is below the smallest normal. The exponent lane itself is an
         // integer, so the test is made on the integer part as a float.
-        role.push(Op::LaneConst {
-            lreg: LRegId(6),
-            bits: 0,
-        });
-        role.push(Op::LaneConst {
-            lreg: LRegId(7),
-            bits: 126.0f32.to_bits(),
-        });
-        role.push(Op::BinarySfp {
-            op: BinarySfpOp::Add,
-            a: LRegId(4),
-            b: LRegId(7),
-            d: LRegId(7),
-        });
-        role.push(Op::SfpEncc {
-            first: 3,
-            second: 0,
-            mod1: MASK_ON,
-        });
-        role.push(Op::SfpSetcc {
-            mod1: SETCC_LT0,
-            a: LRegId(7),
-        });
-        role.push(Op::LaneConst {
-            lreg: LRegId(6),
-            bits: NEG_ONE,
-        });
-        role.push(Op::SfpEncc {
-            first: 2,
-            second: 0,
-            mod1: MASK_ON,
-        });
+        role.push(Op::lane_const(LRegId(6), 0));
+        role.push(Op::lane_const(LRegId(7), 126.0f32.to_bits()));
+        role.push(Op::binary_sfp(
+            BinarySfpOp::Add,
+            LRegId(4),
+            LRegId(7),
+            LRegId(7),
+        ));
+        role.push(Op::sfp_encc(3, 0, MASK_ON));
+        role.push(Op::sfp_setcc(SETCC_LT0, LRegId(7)));
+        role.push(Op::lane_const(LRegId(6), NEG_ONE));
+        role.push(Op::sfp_encc(2, 0, MASK_ON));
         // The overflow predicate shares that lane: `nf - 128 >= 0` marks the
         // lanes whose true exponent is at or above 255, where the result is
         // `+inf`. The two masks are disjoint, so the lane carries `-1` for
@@ -7392,49 +6065,26 @@ fn exp2_body(
         // `_sfpu_exp2_fp32_accurate_` leaves those lanes at its `r * inf`
         // seed; without the guard `Setexp` wraps the 8-bit exponent field, so
         // `2^246` comes back `2^-10` and `silu(-170)` returns `-170`, not `-0`.
-        role.push(Op::LaneConst {
-            lreg: LRegId(7),
-            bits: (-128.0f32).to_bits(),
-        });
-        role.push(Op::BinarySfp {
-            op: BinarySfpOp::Add,
-            a: LRegId(4),
-            b: LRegId(7),
-            d: LRegId(7),
-        });
-        role.push(Op::SfpEncc {
-            first: 3,
-            second: 0,
-            mod1: MASK_ON,
-        });
-        role.push(Op::SfpSetcc {
-            mod1: SETCC_GTE0,
-            a: LRegId(7),
-        });
-        role.push(Op::LaneConst {
-            lreg: LRegId(6),
-            bits: 1.0f32.to_bits(),
-        });
-        role.push(Op::SfpEncc {
-            first: 2,
-            second: 0,
-            mod1: MASK_ON,
-        });
+        role.push(Op::lane_const(LRegId(7), (-128.0f32).to_bits()));
+        role.push(Op::binary_sfp(
+            BinarySfpOp::Add,
+            LRegId(4),
+            LRegId(7),
+            LRegId(7),
+        ));
+        role.push(Op::sfp_encc(3, 0, MASK_ON));
+        role.push(Op::sfp_setcc(SETCC_GTE0, LRegId(7)));
+        role.push(Op::lane_const(LRegId(6), 1.0f32.to_bits()));
+        role.push(Op::sfp_encc(2, 0, MASK_ON));
         // s = f ln 2, then the Horner chain into lane 4.
-        role.push(Op::LaneConst {
-            lreg: LRegId(7),
-            bits: std::f32::consts::LN_2.to_bits(),
-        });
-        role.push(Op::BinarySfp {
-            op: BinarySfpOp::Mul,
-            a: LRegId(5),
-            b: LRegId(7),
-            d: LRegId(3),
-        });
-        role.push(Op::LaneConst {
-            lreg: LRegId(4),
-            bits: (1.0f32 / 5040.0).to_bits(),
-        });
+        role.push(Op::lane_const(LRegId(7), std::f32::consts::LN_2.to_bits()));
+        role.push(Op::binary_sfp(
+            BinarySfpOp::Mul,
+            LRegId(5),
+            LRegId(7),
+            LRegId(3),
+        ));
+        role.push(Op::lane_const(LRegId(4), (1.0f32 / 5040.0).to_bits()));
         for c in [
             1.0f32 / 720.0,
             1.0 / 120.0,
@@ -7444,103 +6094,48 @@ fn exp2_body(
             1.0,
             1.0,
         ] {
-            role.push(Op::LaneConst {
-                lreg: LRegId(7),
-                bits: c.to_bits(),
-            });
-            role.push(Op::BinarySfp {
-                op: BinarySfpOp::Mul,
-                a: LRegId(4),
-                b: LRegId(3),
-                d: LRegId(5),
-            });
-            role.push(Op::BinarySfp {
-                op: BinarySfpOp::Add,
-                a: LRegId(5),
-                b: LRegId(7),
-                d: LRegId(4),
-            });
+            role.push(Op::lane_const(LRegId(7), c.to_bits()));
+            role.push(Op::binary_sfp(
+                BinarySfpOp::Mul,
+                LRegId(4),
+                LRegId(3),
+                LRegId(5),
+            ));
+            role.push(Op::binary_sfp(
+                BinarySfpOp::Add,
+                LRegId(5),
+                LRegId(7),
+                LRegId(4),
+            ));
         }
         // The result's exponent is the polynomial's plus n.
-        role.push(Op::SfpExexp {
-            mod1: 1,
-            a: LRegId(4),
-            d: LRegId(3),
-        });
-        role.push(Op::BinarySfp {
-            op: BinarySfpOp::IAdd,
-            a: LRegId(3),
-            b: la,
-            d: LRegId(5),
-        });
-        role.push(Op::BinarySfp {
-            op: BinarySfpOp::Setexp,
-            a: LRegId(4),
-            b: LRegId(5),
-            d: LRegId(5),
-        });
+        role.push(Op::sfp_exexp(1, LRegId(4), LRegId(3)));
+        role.push(Op::binary_sfp(BinarySfpOp::IAdd, LRegId(3), la, LRegId(5)));
+        role.push(Op::binary_sfp(
+            BinarySfpOp::Setexp,
+            LRegId(4),
+            LRegId(5),
+            LRegId(5),
+        ));
         // Underflow: `2^k` with `k` below the smallest normal is zero. tt-metal's
         // exp tests its clamped exponent the same way ("if k == 0, exp(x) = 0
         // (fixes -inf case)"); without it `Setexp` wraps the exponent, and a
         // masked score of `-1000` comes back around `1e34` instead of zero.
-        role.push(Op::SfpEncc {
-            first: 3,
-            second: 0,
-            mod1: MASK_ON,
-        });
-        role.push(Op::SfpSetcc {
-            mod1: SETCC_NE0,
-            a: LRegId(6),
-        });
-        role.push(Op::LaneConst {
-            lreg: LRegId(5),
-            bits: 0,
-        });
-        role.push(Op::SfpEncc {
-            first: 2,
-            second: 0,
-            mod1: MASK_ON,
-        });
+        role.push(Op::sfp_encc(3, 0, MASK_ON));
+        role.push(Op::sfp_setcc(SETCC_NE0, LRegId(6)));
+        role.push(Op::lane_const(LRegId(5), 0));
+        role.push(Op::sfp_encc(2, 0, MASK_ON));
         // Clear the `-1` so the remaining nonzero marker is the overflow's
         // `+1`, then give those lanes `+inf`, the value tt-metal's `r * inf`
         // seed leaves where its `nearby(e < 255)` guard skips the `Setexp`.
-        role.push(Op::SfpEncc {
-            first: 3,
-            second: 0,
-            mod1: MASK_ON,
-        });
-        role.push(Op::SfpSetcc {
-            mod1: SETCC_LT0,
-            a: LRegId(6),
-        });
-        role.push(Op::LaneConst {
-            lreg: LRegId(6),
-            bits: 0,
-        });
-        role.push(Op::SfpEncc {
-            first: 3,
-            second: 0,
-            mod1: MASK_ON,
-        });
-        role.push(Op::SfpSetcc {
-            mod1: SETCC_NE0,
-            a: LRegId(6),
-        });
-        role.push(Op::LaneConst {
-            lreg: LRegId(5),
-            bits: 0x7f80_0000,
-        });
-        role.push(Op::SfpEncc {
-            first: 2,
-            second: 0,
-            mod1: MASK_ON,
-        });
-        role.push(Op::Sfpstore {
-            lreg: LRegId(5),
-            reg: out,
-            at: row,
-            dtype,
-        });
+        role.push(Op::sfp_encc(3, 0, MASK_ON));
+        role.push(Op::sfp_setcc(SETCC_LT0, LRegId(6)));
+        role.push(Op::lane_const(LRegId(6), 0));
+        role.push(Op::sfp_encc(3, 0, MASK_ON));
+        role.push(Op::sfp_setcc(SETCC_NE0, LRegId(6)));
+        role.push(Op::lane_const(LRegId(5), 0x7f80_0000));
+        role.push(Op::sfp_encc(2, 0, MASK_ON));
+        role.push(Op::sfpstore(LRegId(5), out, row, dtype));
     }
 }
 
@@ -7579,143 +6174,109 @@ fn rsqrt_body(
     const NAN_BITS: u32 = 0x7fc0_0000;
     debug_assert!(la.0 < 2, "the body's scratch lanes start at 2");
     for &row in rows {
-        role.push(Op::Sfpload {
-            lreg: la,
-            reg: src,
-            at: row,
-            dtype,
-        });
+        role.push(Op::sfpload(la, src, row, dtype));
         // `x` lives in lane 2 for the rest of the row: the cast is a plain move
         // here, and lane 2 is the body's first scratch lane.
-        role.push(Op::SfpMov {
-            a: la,
-            d: LRegId(2),
-        });
+        role.push(Op::sfp_mov(la, LRegId(2)));
         // `i = bits(x) >> 1`, logically: the amount lane holds the integer 1 and
         // `SFPSHFT` negates it in its own lane.
-        role.push(Op::LaneConst {
-            lreg: LRegId(7),
-            bits: 1,
-        });
-        role.push(Op::BinarySfp {
-            op: BinarySfpOp::Shr,
-            a: LRegId(2),
-            b: LRegId(7),
-            d: LRegId(3),
-        });
+        role.push(Op::lane_const(LRegId(7), 1));
+        role.push(Op::binary_sfp(
+            BinarySfpOp::Shr,
+            LRegId(2),
+            LRegId(7),
+            LRegId(3),
+        ));
         // `y = reinterpret(MAGIC - i)`.
-        role.push(Op::LaneConst {
-            lreg: LRegId(0),
-            bits: MAGIC,
-        });
-        role.push(Op::BinarySfp {
-            op: BinarySfpOp::ISub,
-            a: LRegId(0),
-            b: LRegId(3),
-            d: LRegId(3),
-        });
+        role.push(Op::lane_const(LRegId(0), MAGIC));
+        role.push(Op::binary_sfp(
+            BinarySfpOp::ISub,
+            LRegId(0),
+            LRegId(3),
+            LRegId(3),
+        ));
         // `xy = x y`, `c = (-y) xy`.
-        role.push(Op::BinarySfp {
-            op: BinarySfpOp::Mul,
-            a: LRegId(2),
-            b: LRegId(3),
-            d: LRegId(4),
-        });
-        role.push(Op::UnarySfp {
-            op: UnarySfpOp::Neg,
-            a: LRegId(3),
-            d: LRegId(5),
-        });
-        role.push(Op::BinarySfp {
-            op: BinarySfpOp::Mul,
-            a: LRegId(5),
-            b: LRegId(4),
-            d: LRegId(4),
-        });
+        role.push(Op::binary_sfp(
+            BinarySfpOp::Mul,
+            LRegId(2),
+            LRegId(3),
+            LRegId(4),
+        ));
+        role.push(Op::unary_sfp(UnarySfpOp::Neg, LRegId(3), LRegId(5)));
+        role.push(Op::binary_sfp(
+            BinarySfpOp::Mul,
+            LRegId(5),
+            LRegId(4),
+            LRegId(4),
+        ));
         // `y = y (P1 + c (P2 + c))`.
-        role.push(Op::LaneConst {
-            lreg: LRegId(6),
-            bits: P2.to_bits(),
-        });
-        role.push(Op::BinarySfp {
-            op: BinarySfpOp::Add,
-            a: LRegId(6),
-            b: LRegId(4),
-            d: LRegId(6),
-        });
-        role.push(Op::BinarySfp {
-            op: BinarySfpOp::Mul,
-            a: LRegId(6),
-            b: LRegId(4),
-            d: LRegId(6),
-        });
-        role.push(Op::LaneConst {
-            lreg: LRegId(7),
-            bits: P1.to_bits(),
-        });
-        role.push(Op::BinarySfp {
-            op: BinarySfpOp::Add,
-            a: LRegId(6),
-            b: LRegId(7),
-            d: LRegId(6),
-        });
-        role.push(Op::BinarySfp {
-            op: BinarySfpOp::Mul,
-            a: LRegId(3),
-            b: LRegId(6),
-            d: LRegId(3),
-        });
+        role.push(Op::lane_const(LRegId(6), P2.to_bits()));
+        role.push(Op::binary_sfp(
+            BinarySfpOp::Add,
+            LRegId(6),
+            LRegId(4),
+            LRegId(6),
+        ));
+        role.push(Op::binary_sfp(
+            BinarySfpOp::Mul,
+            LRegId(6),
+            LRegId(4),
+            LRegId(6),
+        ));
+        role.push(Op::lane_const(LRegId(7), P1.to_bits()));
+        role.push(Op::binary_sfp(
+            BinarySfpOp::Add,
+            LRegId(6),
+            LRegId(7),
+            LRegId(6),
+        ));
+        role.push(Op::binary_sfp(
+            BinarySfpOp::Mul,
+            LRegId(3),
+            LRegId(6),
+            LRegId(3),
+        ));
         // `xy = x y`, `one_minus_xyy = 1 + (-y) xy`.
-        role.push(Op::BinarySfp {
-            op: BinarySfpOp::Mul,
-            a: LRegId(2),
-            b: LRegId(3),
-            d: LRegId(4),
-        });
-        role.push(Op::UnarySfp {
-            op: UnarySfpOp::Neg,
-            a: LRegId(3),
-            d: LRegId(5),
-        });
-        role.push(Op::LaneConst {
-            lreg: LRegId(6),
-            bits: 1.0f32.to_bits(),
-        });
-        role.push(Op::BinarySfp {
-            op: BinarySfpOp::Mul,
-            a: LRegId(5),
-            b: LRegId(4),
-            d: LRegId(5),
-        });
-        role.push(Op::BinarySfp {
-            op: BinarySfpOp::Add,
-            a: LRegId(5),
-            b: LRegId(6),
-            d: LRegId(5),
-        });
+        role.push(Op::binary_sfp(
+            BinarySfpOp::Mul,
+            LRegId(2),
+            LRegId(3),
+            LRegId(4),
+        ));
+        role.push(Op::unary_sfp(UnarySfpOp::Neg, LRegId(3), LRegId(5)));
+        role.push(Op::lane_const(LRegId(6), 1.0f32.to_bits()));
+        role.push(Op::binary_sfp(
+            BinarySfpOp::Mul,
+            LRegId(5),
+            LRegId(4),
+            LRegId(5),
+        ));
+        role.push(Op::binary_sfp(
+            BinarySfpOp::Add,
+            LRegId(5),
+            LRegId(6),
+            LRegId(5),
+        ));
         // `y = one_minus_xyy (y/2) + y`.
-        role.push(Op::LaneConst {
-            lreg: LRegId(6),
-            bits: 0.5f32.to_bits(),
-        });
-        role.push(Op::BinarySfp {
-            op: BinarySfpOp::Mul,
-            a: LRegId(3),
-            b: LRegId(6),
-            d: LRegId(6),
-        });
-        role.push(Op::BinarySfp {
-            op: BinarySfpOp::Mul,
-            a: LRegId(5),
-            b: LRegId(6),
-            d: LRegId(5),
-        });
-        role.push(Op::BinarySfp {
-            op: BinarySfpOp::Add,
-            a: LRegId(5),
-            b: LRegId(3),
-            d: LRegId(3),
-        });
+        role.push(Op::lane_const(LRegId(6), 0.5f32.to_bits()));
+        role.push(Op::binary_sfp(
+            BinarySfpOp::Mul,
+            LRegId(3),
+            LRegId(6),
+            LRegId(6),
+        ));
+        role.push(Op::binary_sfp(
+            BinarySfpOp::Mul,
+            LRegId(5),
+            LRegId(6),
+            LRegId(5),
+        ));
+        role.push(Op::binary_sfp(
+            BinarySfpOp::Add,
+            LRegId(5),
+            LRegId(3),
+            LRegId(3),
+        ));
         // The guard: `bits(x) != 0 && bits(x) != +inf`. The integer difference
         // `inf_bits - bits(x)` is the other branch's value, reinterpreted. The
         // two "not zero" tests go through `i32 -> f32` and two ordered compares
@@ -7723,71 +6284,51 @@ fn rsqrt_body(
         // (the conversion saturates at `±2^31`, which is still nonzero) and the
         // SFPU's own integer predicate, `SFPSETCC`'s `NE0`, has no IR op
         // expressing it.
-        role.push(Op::LaneConst {
-            lreg: LRegId(4),
-            bits: INF_BITS,
-        });
-        role.push(Op::BinarySfp {
-            op: BinarySfpOp::ISub,
-            a: LRegId(4),
-            b: LRegId(2),
-            d: LRegId(5),
-        });
+        role.push(Op::lane_const(LRegId(4), INF_BITS));
+        role.push(Op::binary_sfp(
+            BinarySfpOp::ISub,
+            LRegId(4),
+            LRegId(2),
+            LRegId(5),
+        ));
         for op in cast_lanes(DType::I32, DType::F32, LRegId(5), LRegId(6), LRegId(0))? {
             role.push(op);
         }
-        role.push(Op::LaneConst {
-            lreg: LRegId(7),
-            bits: 0.0f32.to_bits(),
-        });
+        role.push(Op::lane_const(LRegId(7), 0.0f32.to_bits()));
         sfp_gt(role, LRegId(6), LRegId(7), LRegId(6));
         sfp_lt(role, LRegId(6), LRegId(7), LRegId(7));
-        role.push(Op::BinarySfp {
-            op: BinarySfpOp::BitOr,
-            a: LRegId(6),
-            b: LRegId(7),
-            d: LRegId(6),
-        });
+        role.push(Op::binary_sfp(
+            BinarySfpOp::BitOr,
+            LRegId(6),
+            LRegId(7),
+            LRegId(6),
+        ));
         for op in cast_lanes(DType::I32, DType::F32, LRegId(2), LRegId(7), LRegId(0))? {
             role.push(op);
         }
-        role.push(Op::LaneConst {
-            lreg: LRegId(4),
-            bits: 0.0f32.to_bits(),
-        });
+        role.push(Op::lane_const(LRegId(4), 0.0f32.to_bits()));
         sfp_gt(role, LRegId(7), LRegId(4), LRegId(7));
         sfp_lt(role, LRegId(7), LRegId(4), LRegId(4));
-        role.push(Op::BinarySfp {
-            op: BinarySfpOp::BitOr,
-            a: LRegId(7),
-            b: LRegId(4),
-            d: LRegId(7),
-        });
-        role.push(Op::BinarySfp {
-            op: BinarySfpOp::BitAnd,
-            a: LRegId(6),
-            b: LRegId(7),
-            d: LRegId(6),
-        });
+        role.push(Op::binary_sfp(
+            BinarySfpOp::BitOr,
+            LRegId(7),
+            LRegId(4),
+            LRegId(7),
+        ));
+        role.push(Op::binary_sfp(
+            BinarySfpOp::BitAnd,
+            LRegId(6),
+            LRegId(7),
+            LRegId(6),
+        ));
         sfp_select(role, LRegId(6), LRegId(3), LRegId(5), LRegId(1));
         // A negative input (but not `-0`) is NaN: tt-metal's `!FAST_APPROX`
         // tail.
-        role.push(Op::LaneConst {
-            lreg: LRegId(6),
-            bits: 0.0f32.to_bits(),
-        });
+        role.push(Op::lane_const(LRegId(6), 0.0f32.to_bits()));
         sfp_lt(role, LRegId(2), LRegId(6), LRegId(7));
-        role.push(Op::LaneConst {
-            lreg: LRegId(6),
-            bits: NAN_BITS,
-        });
+        role.push(Op::lane_const(LRegId(6), NAN_BITS));
         sfp_select(role, LRegId(7), LRegId(6), LRegId(1), LRegId(3));
-        role.push(Op::Sfpstore {
-            lreg: LRegId(3),
-            reg: out,
-            at: row,
-            dtype,
-        });
+        role.push(Op::sfpstore(LRegId(3), out, row, dtype));
     }
     Ok(())
 }
@@ -7818,167 +6359,43 @@ fn reciprocal_body(
     let (neg, tmp, est, scale, t) = (LRegId(2), LRegId(3), LRegId(4), LRegId(5), LRegId(6));
     debug_assert!(la.0 < 2, "the body's scratch lanes start at 2");
     for &row in rows {
-        role.push(Op::Sfpload {
-            lreg: la,
-            reg: src,
-            at: row,
-            dtype,
-        });
+        role.push(Op::sfpload(la, src, row, dtype));
         // `setman(-1.0, y)`: the sign and exponent of `-1.0` with the input's
         // mantissa, which is negative and scaled to `[1, 2)`.
-        role.push(Op::LaneConst {
-            lreg: tmp,
-            bits: MANT,
-        });
-        role.push(Op::BinarySfp {
-            op: BinarySfpOp::BitAnd,
-            a: la,
-            b: tmp,
-            d: neg,
-        });
-        role.push(Op::LaneConst {
-            lreg: tmp,
-            bits: NEG_ONE,
-        });
-        role.push(Op::BinarySfp {
-            op: BinarySfpOp::BitOr,
-            a: neg,
-            b: tmp,
-            d: neg,
-        });
+        role.push(Op::lane_const(tmp, MANT));
+        role.push(Op::binary_sfp(BinarySfpOp::BitAnd, la, tmp, neg));
+        role.push(Op::lane_const(tmp, NEG_ONE));
+        role.push(Op::binary_sfp(BinarySfpOp::BitOr, neg, tmp, neg));
         // `scale = ~bits(y)` with the mantissa cleared, halved.
-        role.push(Op::UnarySfp {
-            op: UnarySfpOp::BitNot,
-            a: la,
-            d: scale,
-        });
-        role.push(Op::LaneConst {
-            lreg: tmp,
-            bits: EMASK,
-        });
-        role.push(Op::BinarySfp {
-            op: BinarySfpOp::BitAnd,
-            a: scale,
-            b: tmp,
-            d: scale,
-        });
-        role.push(Op::LaneConst {
-            lreg: tmp,
-            bits: 0.5f32.to_bits(),
-        });
-        role.push(Op::BinarySfp {
-            op: BinarySfpOp::Mul,
-            a: scale,
-            b: tmp,
-            d: scale,
-        });
+        role.push(Op::unary_sfp(UnarySfpOp::BitNot, la, scale));
+        role.push(Op::lane_const(tmp, EMASK));
+        role.push(Op::binary_sfp(BinarySfpOp::BitAnd, scale, tmp, scale));
+        role.push(Op::lane_const(tmp, 0.5f32.to_bits()));
+        role.push(Op::binary_sfp(BinarySfpOp::Mul, scale, tmp, scale));
         // The quadratic estimate, `k2 + (k1 + k0 neg) neg`.
-        role.push(Op::LaneConst {
-            lreg: tmp,
-            bits: K0.to_bits(),
-        });
-        role.push(Op::BinarySfp {
-            op: BinarySfpOp::Mul,
-            a: tmp,
-            b: neg,
-            d: t,
-        });
-        role.push(Op::LaneConst {
-            lreg: tmp,
-            bits: K1.to_bits(),
-        });
-        role.push(Op::BinarySfp {
-            op: BinarySfpOp::Add,
-            a: tmp,
-            b: t,
-            d: est,
-        });
-        role.push(Op::BinarySfp {
-            op: BinarySfpOp::Mul,
-            a: est,
-            b: neg,
-            d: t,
-        });
-        role.push(Op::LaneConst {
-            lreg: tmp,
-            bits: K2.to_bits(),
-        });
-        role.push(Op::BinarySfp {
-            op: BinarySfpOp::Add,
-            a: tmp,
-            b: t,
-            d: est,
-        });
+        role.push(Op::lane_const(tmp, K0.to_bits()));
+        role.push(Op::binary_sfp(BinarySfpOp::Mul, tmp, neg, t));
+        role.push(Op::lane_const(tmp, K1.to_bits()));
+        role.push(Op::binary_sfp(BinarySfpOp::Add, tmp, t, est));
+        role.push(Op::binary_sfp(BinarySfpOp::Mul, est, neg, t));
+        role.push(Op::lane_const(tmp, K2.to_bits()));
+        role.push(Op::binary_sfp(BinarySfpOp::Add, tmp, t, est));
         // `t = 1 + neg est; est += est t`, one step per element width.
         for _ in 0..steps.max(1) {
-            role.push(Op::BinarySfp {
-                op: BinarySfpOp::Mul,
-                a: neg,
-                b: est,
-                d: t,
-            });
-            role.push(Op::LaneConst {
-                lreg: tmp,
-                bits: 1.0f32.to_bits(),
-            });
-            role.push(Op::BinarySfp {
-                op: BinarySfpOp::Add,
-                a: tmp,
-                b: t,
-                d: t,
-            });
-            role.push(Op::BinarySfp {
-                op: BinarySfpOp::Mul,
-                a: est,
-                b: t,
-                d: t,
-            });
-            role.push(Op::BinarySfp {
-                op: BinarySfpOp::Add,
-                a: est,
-                b: t,
-                d: est,
-            });
+            role.push(Op::binary_sfp(BinarySfpOp::Mul, neg, est, t));
+            role.push(Op::lane_const(tmp, 1.0f32.to_bits()));
+            role.push(Op::binary_sfp(BinarySfpOp::Add, tmp, t, t));
+            role.push(Op::binary_sfp(BinarySfpOp::Mul, est, t, t));
+            role.push(Op::binary_sfp(BinarySfpOp::Add, est, t, est));
         }
-        role.push(Op::BinarySfp {
-            op: BinarySfpOp::Mul,
-            a: est,
-            b: scale,
-            d: est,
-        });
+        role.push(Op::binary_sfp(BinarySfpOp::Mul, est, scale, est));
         // `copysgn(est, y)`.
-        role.push(Op::LaneConst {
-            lreg: tmp,
-            bits: ABS,
-        });
-        role.push(Op::BinarySfp {
-            op: BinarySfpOp::BitAnd,
-            a: est,
-            b: tmp,
-            d: est,
-        });
-        role.push(Op::LaneConst {
-            lreg: tmp,
-            bits: SIGN,
-        });
-        role.push(Op::BinarySfp {
-            op: BinarySfpOp::BitAnd,
-            a: la,
-            b: tmp,
-            d: t,
-        });
-        role.push(Op::BinarySfp {
-            op: BinarySfpOp::BitOr,
-            a: est,
-            b: t,
-            d: est,
-        });
-        role.push(Op::Sfpstore {
-            lreg: est,
-            reg: out,
-            at: row,
-            dtype,
-        });
+        role.push(Op::lane_const(tmp, ABS));
+        role.push(Op::binary_sfp(BinarySfpOp::BitAnd, est, tmp, est));
+        role.push(Op::lane_const(tmp, SIGN));
+        role.push(Op::binary_sfp(BinarySfpOp::BitAnd, la, tmp, t));
+        role.push(Op::binary_sfp(BinarySfpOp::BitOr, est, t, est));
+        role.push(Op::sfpstore(est, out, row, dtype));
     }
 }
 
@@ -8016,125 +6433,37 @@ fn log2_body(
     );
     debug_assert!(la.0 < 2, "the body's scratch lanes start at 2");
     for &row in rows {
-        role.push(Op::Sfpload {
-            lreg: la,
-            reg: src,
-            at: row,
-            dtype,
-        });
+        role.push(Op::sfpload(la, src, row, dtype));
         // `e = (bits(x) - bits(0.75)) & 0xff80_0000` is `k << 23`, and
         // `m = bits(x) - e` is the mantissa as a float in `[0.75, 1.5)`.
-        role.push(Op::LaneConst {
-            lreg: cc,
-            bits: C75,
-        });
-        role.push(Op::BinarySfp {
-            op: BinarySfpOp::ISub,
-            a: la,
-            b: cc,
-            d: e,
-        });
-        role.push(Op::LaneConst {
-            lreg: cc,
-            bits: EMASK,
-        });
-        role.push(Op::BinarySfp {
-            op: BinarySfpOp::BitAnd,
-            a: e,
-            b: cc,
-            d: e,
-        });
-        role.push(Op::BinarySfp {
-            op: BinarySfpOp::ISub,
-            a: la,
-            b: e,
-            d: m,
-        });
-        role.push(Op::LaneConst {
-            lreg: cc,
-            bits: 1.0f32.to_bits(),
-        });
-        role.push(Op::BinarySfp {
-            op: BinarySfpOp::Sub,
-            a: m,
-            b: cc,
-            d: m,
-        });
-        role.push(Op::BinarySfp {
-            op: BinarySfpOp::Mul,
-            a: m,
-            b: m,
-            d: s,
-        });
-        role.push(Op::LaneConst {
-            lreg: r,
-            bits: 0xbd49_6000,
-        });
+        role.push(Op::lane_const(cc, C75));
+        role.push(Op::binary_sfp(BinarySfpOp::ISub, la, cc, e));
+        role.push(Op::lane_const(cc, EMASK));
+        role.push(Op::binary_sfp(BinarySfpOp::BitAnd, e, cc, e));
+        role.push(Op::binary_sfp(BinarySfpOp::ISub, la, e, m));
+        role.push(Op::lane_const(cc, 1.0f32.to_bits()));
+        role.push(Op::binary_sfp(BinarySfpOp::Sub, m, cc, m));
+        role.push(Op::binary_sfp(BinarySfpOp::Mul, m, m, s));
+        role.push(Op::lane_const(r, 0xbd49_6000));
         for c in COEFFS {
-            role.push(Op::BinarySfp {
-                op: BinarySfpOp::Mul,
-                a: r,
-                b: m,
-                d: p,
-            });
+            role.push(Op::binary_sfp(BinarySfpOp::Mul, r, m, p));
             role.push(Op::LaneConst { lreg: cc, bits: c });
-            role.push(Op::BinarySfp {
-                op: BinarySfpOp::Add,
-                a: p,
-                b: cc,
-                d: r,
-            });
+            role.push(Op::binary_sfp(BinarySfpOp::Add, p, cc, r));
         }
-        role.push(Op::BinarySfp {
-            op: BinarySfpOp::Mul,
-            a: r,
-            b: s,
-            d: r,
-        });
-        role.push(Op::BinarySfp {
-            op: BinarySfpOp::Add,
-            a: r,
-            b: m,
-            d: r,
-        });
+        role.push(Op::binary_sfp(BinarySfpOp::Mul, r, s, r));
+        role.push(Op::binary_sfp(BinarySfpOp::Add, r, m, r));
         // `e * 2^-23` is exactly `k`.
         for op in cast_lanes(crate::dtype::DType::I32, crate::dtype::DType::F32, e, cc, p)
             .unwrap_or_default()
         {
             role.push(op);
         }
-        role.push(Op::LaneConst {
-            lreg: p,
-            bits: TWO_M23,
-        });
-        role.push(Op::BinarySfp {
-            op: BinarySfpOp::Mul,
-            a: cc,
-            b: p,
-            d: cc,
-        });
-        role.push(Op::LaneConst {
-            lreg: p,
-            bits: std::f32::consts::LOG2_E.to_bits(),
-        });
-        role.push(Op::BinarySfp {
-            op: BinarySfpOp::Mul,
-            a: r,
-            b: p,
-            d: r,
-        });
-        role.push(Op::BinarySfp {
-            op: BinarySfpOp::Add,
-            a: cc,
-            b: r,
-            d: cc,
-        });
-        role.push(Op::Sfpstore {
-            lreg: cc,
-            reg: out,
-            at: row,
-            dtype,
-        });
+        role.push(Op::lane_const(p, TWO_M23));
+        role.push(Op::binary_sfp(BinarySfpOp::Mul, cc, p, cc));
+        role.push(Op::lane_const(p, std::f32::consts::LOG2_E.to_bits()));
+        role.push(Op::binary_sfp(BinarySfpOp::Mul, r, p, r));
+        role.push(Op::binary_sfp(BinarySfpOp::Add, cc, r, cc));
+        role.push(Op::sfpstore(cc, out, row, dtype));
     }
 }
 
@@ -8180,39 +6509,13 @@ fn sin_cos_body(
     );
     debug_assert!(la.0 < 2, "the body's scratch lanes start at 2");
     for &row in rows {
-        role.push(Op::Sfpload {
-            lreg: la,
-            reg: src,
-            at: row,
-            dtype,
-        });
+        role.push(Op::sfpload(la, src, row, dtype));
         // `t = x 2/pi + magic`, `nf = t - magic`: `nf` is the rounded count.
-        role.push(Op::LaneConst {
-            lreg: tmp,
-            bits: std::f32::consts::FRAC_2_PI.to_bits(),
-        });
-        role.push(Op::BinarySfp {
-            op: BinarySfpOp::Mul,
-            a: la,
-            b: tmp,
-            d: nf,
-        });
-        role.push(Op::LaneConst {
-            lreg: tmp,
-            bits: MAGIC.to_bits(),
-        });
-        role.push(Op::BinarySfp {
-            op: BinarySfpOp::Add,
-            a: nf,
-            b: tmp,
-            d: nf,
-        });
-        role.push(Op::BinarySfp {
-            op: BinarySfpOp::Sub,
-            a: nf,
-            b: tmp,
-            d: nf,
-        });
+        role.push(Op::lane_const(tmp, std::f32::consts::FRAC_2_PI.to_bits()));
+        role.push(Op::binary_sfp(BinarySfpOp::Mul, la, tmp, nf));
+        role.push(Op::lane_const(tmp, MAGIC.to_bits()));
+        role.push(Op::binary_sfp(BinarySfpOp::Add, nf, tmp, nf));
+        role.push(Op::binary_sfp(BinarySfpOp::Sub, nf, tmp, nf));
         // `n = (i32)nf`, kept for the quadrant.
         for op in cast_lanes(
             crate::dtype::DType::F32,
@@ -8224,143 +6527,39 @@ fn sin_cos_body(
             role.push(op);
         }
         // `r = x - nf hi - nf lo`, the two-limb `pi/2` so `|r| <= pi/4`.
-        role.push(Op::LaneConst {
-            lreg: tmp,
-            bits: pio2_hi.to_bits(),
-        });
-        role.push(Op::BinarySfp {
-            op: BinarySfpOp::Mul,
-            a: nf,
-            b: tmp,
-            d: rest,
-        });
-        role.push(Op::BinarySfp {
-            op: BinarySfpOp::Sub,
-            a: la,
-            b: rest,
-            d: r,
-        });
-        role.push(Op::LaneConst {
-            lreg: tmp,
-            bits: pio2_lo.to_bits(),
-        });
-        role.push(Op::BinarySfp {
-            op: BinarySfpOp::Mul,
-            a: nf,
-            b: tmp,
-            d: rest,
-        });
-        role.push(Op::BinarySfp {
-            op: BinarySfpOp::Sub,
-            a: r,
-            b: rest,
-            d: r,
-        });
-        role.push(Op::BinarySfp {
-            op: BinarySfpOp::Mul,
-            a: r,
-            b: r,
-            d: s,
-        });
+        role.push(Op::lane_const(tmp, pio2_hi.to_bits()));
+        role.push(Op::binary_sfp(BinarySfpOp::Mul, nf, tmp, rest));
+        role.push(Op::binary_sfp(BinarySfpOp::Sub, la, rest, r));
+        role.push(Op::lane_const(tmp, pio2_lo.to_bits()));
+        role.push(Op::binary_sfp(BinarySfpOp::Mul, nf, tmp, rest));
+        role.push(Op::binary_sfp(BinarySfpOp::Sub, r, rest, r));
+        role.push(Op::binary_sfp(BinarySfpOp::Mul, r, r, s));
         // `sin_core` (`rest`), then `sin_r = r sin_core` back into `rest`.
-        role.push(Op::LaneConst {
-            lreg: rest,
-            bits: SIN[4].to_bits(),
-        });
+        role.push(Op::lane_const(rest, SIN[4].to_bits()));
         for coeff in SIN[..4].iter().rev() {
-            role.push(Op::BinarySfp {
-                op: BinarySfpOp::Mul,
-                a: rest,
-                b: s,
-                d: tmp,
-            });
-            role.push(Op::LaneConst {
-                lreg: nf,
-                bits: coeff.to_bits(),
-            });
-            role.push(Op::BinarySfp {
-                op: BinarySfpOp::Add,
-                a: tmp,
-                b: nf,
-                d: rest,
-            });
+            role.push(Op::binary_sfp(BinarySfpOp::Mul, rest, s, tmp));
+            role.push(Op::lane_const(nf, coeff.to_bits()));
+            role.push(Op::binary_sfp(BinarySfpOp::Add, tmp, nf, rest));
         }
-        role.push(Op::BinarySfp {
-            op: BinarySfpOp::Mul,
-            a: rest,
-            b: s,
-            d: tmp,
-        });
-        role.push(Op::LaneConst {
-            lreg: nf,
-            bits: 1.0f32.to_bits(),
-        });
-        role.push(Op::BinarySfp {
-            op: BinarySfpOp::Add,
-            a: tmp,
-            b: nf,
-            d: rest,
-        });
-        role.push(Op::BinarySfp {
-            op: BinarySfpOp::Mul,
-            a: r,
-            b: rest,
-            d: rest,
-        });
+        role.push(Op::binary_sfp(BinarySfpOp::Mul, rest, s, tmp));
+        role.push(Op::lane_const(nf, 1.0f32.to_bits()));
+        role.push(Op::binary_sfp(BinarySfpOp::Add, tmp, nf, rest));
+        role.push(Op::binary_sfp(BinarySfpOp::Mul, r, rest, rest));
         // `cos_core` (`tmp`, with `la` as its scratch): `n` is still live here.
-        role.push(Op::LaneConst {
-            lreg: tmp,
-            bits: COS[4].to_bits(),
-        });
+        role.push(Op::lane_const(tmp, COS[4].to_bits()));
         for coeff in COS[..4].iter().rev() {
-            role.push(Op::BinarySfp {
-                op: BinarySfpOp::Mul,
-                a: tmp,
-                b: s,
-                d: la,
-            });
-            role.push(Op::LaneConst {
-                lreg: nf,
-                bits: coeff.to_bits(),
-            });
-            role.push(Op::BinarySfp {
-                op: BinarySfpOp::Add,
-                a: la,
-                b: nf,
-                d: tmp,
-            });
+            role.push(Op::binary_sfp(BinarySfpOp::Mul, tmp, s, la));
+            role.push(Op::lane_const(nf, coeff.to_bits()));
+            role.push(Op::binary_sfp(BinarySfpOp::Add, la, nf, tmp));
         }
-        role.push(Op::BinarySfp {
-            op: BinarySfpOp::Mul,
-            a: tmp,
-            b: s,
-            d: la,
-        });
-        role.push(Op::LaneConst {
-            lreg: nf,
-            bits: 1.0f32.to_bits(),
-        });
-        role.push(Op::BinarySfp {
-            op: BinarySfpOp::Add,
-            a: la,
-            b: nf,
-            d: tmp,
-        });
+        role.push(Op::binary_sfp(BinarySfpOp::Mul, tmp, s, la));
+        role.push(Op::lane_const(nf, 1.0f32.to_bits()));
+        role.push(Op::binary_sfp(BinarySfpOp::Add, la, nf, tmp));
         // The quadrant: `q = n & 3` in `r`, `low = q & 1` in `n`, `odd` in `nf`.
         role.push(Op::LaneConst { lreg: nf, bits: 3 });
-        role.push(Op::BinarySfp {
-            op: BinarySfpOp::BitAnd,
-            a: n,
-            b: nf,
-            d: r,
-        });
+        role.push(Op::binary_sfp(BinarySfpOp::BitAnd, n, nf, r));
         role.push(Op::LaneConst { lreg: nf, bits: 1 });
-        role.push(Op::BinarySfp {
-            op: BinarySfpOp::BitAnd,
-            a: r,
-            b: nf,
-            d: n,
-        });
+        role.push(Op::binary_sfp(BinarySfpOp::BitAnd, r, nf, n));
         sfp_gt(role, n, zero, nf);
         // `neg = ((q + cos) >> 1) & 1 != 0`, each `1` fresh: `SFPSHFT` consumes
         // its amount lane, and `SFPIADD` moves one operand into its
@@ -8368,50 +6567,22 @@ fn sin_cos_body(
         // place.
         if cos {
             role.push(Op::LaneConst { lreg: la, bits: 1 });
-            role.push(Op::BinarySfp {
-                op: BinarySfpOp::IAdd,
-                a: r,
-                b: la,
-                d: n,
-            });
+            role.push(Op::binary_sfp(BinarySfpOp::IAdd, r, la, n));
         } else {
             role.push(Op::SfpMov { a: r, d: n });
         }
         role.push(Op::LaneConst { lreg: la, bits: 1 });
-        role.push(Op::BinarySfp {
-            op: BinarySfpOp::Shr,
-            a: n,
-            b: la,
-            d: n,
-        });
+        role.push(Op::binary_sfp(BinarySfpOp::Shr, n, la, n));
         role.push(Op::LaneConst { lreg: la, bits: 1 });
-        role.push(Op::BinarySfp {
-            op: BinarySfpOp::BitAnd,
-            a: n,
-            b: la,
-            d: n,
-        });
+        role.push(Op::binary_sfp(BinarySfpOp::BitAnd, n, la, n));
         sfp_gt(role, n, zero, n);
         // `base = odd ? odd_core: even_core`, then `out = neg ? -base: base`.
         let (odd_core, even_core) = if cos { (rest, tmp) } else { (tmp, rest) };
         sfp_select(role, nf, odd_core, even_core, r);
-        role.push(Op::LaneConst {
-            lreg: la,
-            bits: (-1.0f32).to_bits(),
-        });
-        role.push(Op::BinarySfp {
-            op: BinarySfpOp::Mul,
-            a: r,
-            b: la,
-            d: s,
-        });
+        role.push(Op::lane_const(la, (-1.0f32).to_bits()));
+        role.push(Op::binary_sfp(BinarySfpOp::Mul, r, la, s));
         sfp_select(role, n, s, r, r);
-        role.push(Op::Sfpstore {
-            lreg: r,
-            reg: out,
-            at: row,
-            dtype,
-        });
+        role.push(Op::sfpstore(r, out, row, dtype));
     }
     Ok(())
 }
@@ -8445,78 +6616,22 @@ fn mul_int_body(role: &mut Vec<Op>) {
     let hi = LRegId(5);
     let b_shifted = LRegId(6);
     let cross0 = LRegId(7);
-    role.push(Op::LaneConst {
-        lreg: amount,
-        bits: (-23i32) as u32,
-    });
-    role.push(Op::SfpShft {
-        mod1: SHFT_ARITHMETIC,
-        amount,
-        a,
-        d: cross1,
-    });
-    role.push(Op::SfpShft {
-        mod1: SHFT_ARITHMETIC,
-        amount,
-        a: b,
-        d: b_shifted,
-    });
-    role.push(Op::SfpMul24 {
-        upper: false,
-        a,
-        b,
-        d: lo,
-    });
-    role.push(Op::SfpMul24 {
-        upper: true,
-        a,
-        b,
-        d: hi,
-    });
-    role.push(Op::SfpMul24 {
-        upper: false,
-        a: cross1,
-        b,
-        d: cross0,
-    });
-    role.push(Op::SfpMul24 {
-        upper: false,
-        a,
-        b: b_shifted,
-        d: cross1,
-    });
+    role.push(Op::lane_const(amount, (-23i32) as u32));
+    role.push(Op::sfp_shft(SHFT_ARITHMETIC, amount, a, cross1));
+    role.push(Op::sfp_shft(SHFT_ARITHMETIC, amount, b, b_shifted));
+    role.push(Op::sfp_mul24(false, a, b, lo));
+    role.push(Op::sfp_mul24(true, a, b, hi));
+    role.push(Op::sfp_mul24(false, cross1, b, cross0));
+    role.push(Op::sfp_mul24(false, a, b_shifted, cross1));
     // `SFPIADD` adds into its destination (tt-metal's `SFPIADD(0, L6, L5,
     // CC_NONE)`); the lane form is used rather than `BinarySfp`'s `IAdd`
     // because that one moves `b` into `d` first, which would destroy `a` when
     // `d` names it.
-    role.push(Op::SfpIadd {
-        imm: 0,
-        a: cross0,
-        d: hi,
-        mod1: IADD_CC_NONE,
-    });
-    role.push(Op::SfpIadd {
-        imm: 0,
-        a: cross1,
-        d: hi,
-        mod1: IADD_CC_NONE,
-    });
-    role.push(Op::LaneConst {
-        lreg: b_shifted,
-        bits: 23,
-    });
-    role.push(Op::SfpShft {
-        mod1: SHFT_ARITHMETIC,
-        amount: b_shifted,
-        a: hi,
-        d: hi,
-    });
-    role.push(Op::SfpIadd {
-        imm: 0,
-        a: hi,
-        d: lo,
-        mod1: IADD_CC_NONE,
-    });
+    role.push(Op::sfp_iadd(0, cross0, hi, IADD_CC_NONE));
+    role.push(Op::sfp_iadd(0, cross1, hi, IADD_CC_NONE));
+    role.push(Op::lane_const(b_shifted, 23));
+    role.push(Op::sfp_shft(SHFT_ARITHMETIC, b_shifted, hi, hi));
+    role.push(Op::sfp_iadd(0, hi, lo, IADD_CC_NONE));
 }
 
 /// `ckernel_sfpu_binary_fmod.h`. Both operands are taken to magnitudes in two's
@@ -8557,28 +6672,13 @@ fn mod_body(role: &mut Vec<Op>) {
     // |a| and |b| in two's complement. `INT_MIN` keeps its `0x8000_0000`,
     // which the sign-magnitude cast below reads as `-0.0`.
     role.push(Op::SfpAbs { mod1: 0, a, d: p });
-    role.push(Op::SfpAbs {
-        mod1: 0,
-        a: b,
-        d: b,
-    });
+    role.push(Op::sfp_abs(0, b, b));
     // The magnitudes as FP32. The cast reads the bits as a sign-magnitude
     // integer, so a magnitude of 2^31 becomes `-0.0`; the compare is
     // sign-magnitude too (`-0.0 < +0.0`), so that lane is replaced by 2^31.
-    role.push(Op::SfpCast {
-        mod1: CAST_SM32_TO_FP32_RNE,
-        a: p,
-        d: x,
-    });
-    role.push(Op::SfpCast {
-        mod1: CAST_SM32_TO_FP32_RNE,
-        a: b,
-        d: y,
-    });
-    role.push(Op::LaneConst {
-        lreg: s,
-        bits: 2147483648.0f32.to_bits(),
-    });
+    role.push(Op::sfp_cast(CAST_SM32_TO_FP32_RNE, p, x));
+    role.push(Op::sfp_cast(CAST_SM32_TO_FP32_RNE, b, y));
+    role.push(Op::lane_const(s, 2147483648.0f32.to_bits()));
     role.push(Op::LaneConst { lreg: u, bits: 0 });
     sfp_lt(role, x, u, t);
     sfp_select(role, t, s, x, x);
@@ -8588,214 +6688,68 @@ fn mod_body(role: &mut Vec<Op>) {
     // which is `e = 1 - b * inv` and `inv = e * inv + inv`. The negated product
     // is a complement-sign move into a lane of its own: `SFPMAD` has no mode
     // that negates the product.
-    role.push(Op::SfpArecip {
-        mod1: 0,
-        a: y,
-        d: s,
-    });
-    role.push(Op::UnarySfp {
-        op: UnarySfpOp::Neg,
-        a: s,
-        d: t,
-    });
-    role.push(Op::SfpMad {
-        mod1: 0,
-        a: t,
-        b: y,
-        c: one,
-        d: t,
-    });
-    role.push(Op::SfpMad {
-        mod1: 0,
-        a: t,
-        b: s,
-        c: s,
-        d: s,
-    });
+    role.push(Op::sfp_arecip(0, y, s));
+    role.push(Op::unary_sfp(UnarySfpOp::Neg, s, t));
+    role.push(Op::sfp_mad(0, t, y, one, t));
+    role.push(Op::sfp_mad(0, t, s, s, s));
     // `q = a * inv + 2^33`: the alignment factor puts the quotient in the
     // mantissa's top bits, which `SFPEXMAN` then extracts as an integer.
-    role.push(Op::LaneConst {
-        lreg: t,
-        bits: 8589934592.0f32.to_bits(),
-    });
-    role.push(Op::SfpMad {
-        mod1: 0,
-        a: x,
-        b: s,
-        c: t,
-        d: u,
-    });
-    role.push(Op::SfpExman {
-        mod1: EXMAN_FRACTION_ONLY,
-        a: u,
-        d: u,
-    });
+    role.push(Op::lane_const(t, 8589934592.0f32.to_bits()));
+    role.push(Op::sfp_mad(0, x, s, t, u));
+    role.push(Op::sfp_exman(EXMAN_FRACTION_ONLY, u, u));
     // `qb = (q << 10) * b` in the low 23 bits of the product, then the
     // approximate remainder `r = a - qb`.
-    role.push(Op::SfpMul24 {
-        upper: false,
-        a: u,
-        b,
-        d: t,
-    });
+    role.push(Op::sfp_mul24(false, u, b, t));
     role.push(Op::LaneConst { lreg: x, bits: 10 });
-    role.push(Op::SfpShft {
-        mod1: SHFT_ARITHMETIC,
-        amount: x,
-        a: t,
-        d: t,
-    });
-    role.push(Op::BinarySfp {
-        op: BinarySfpOp::ISub,
-        a: p,
-        b: t,
-        d: t,
-    });
+    role.push(Op::sfp_shft(SHFT_ARITHMETIC, x, t, t));
+    role.push(Op::binary_sfp(BinarySfpOp::ISub, p, t, t));
     // The correction the reciprocal's error left: `|r| / b` rounded to a
     // 16-bit integer, multiplied back out as a 32-bit product assembled from
     // two 23-bit halves and `b >> 23`.
-    role.push(Op::SfpAbs {
-        mod1: 0,
-        a: t,
-        d: x,
-    });
-    role.push(Op::SfpCast {
-        mod1: CAST_SM32_TO_FP32_RNE,
-        a: x,
-        d: x,
-    });
-    role.push(Op::BinarySfp {
-        op: BinarySfpOp::Mul,
-        a: x,
-        b: s,
-        d: x,
-    });
-    role.push(Op::SfpStochRnd {
-        mod1: STOCHRND_FP32_TO_UINT16,
-        a: x,
-        d: y,
-    });
-    role.push(Op::SfpMul24 {
-        upper: false,
-        a: y,
-        b,
-        d: p,
-    });
-    role.push(Op::SfpMul24 {
-        upper: true,
-        a: y,
-        b,
-        d: x,
-    });
-    role.push(Op::LaneConst {
-        lreg: s,
-        bits: (-23i32) as u32,
-    });
-    role.push(Op::SfpShft {
-        mod1: SHFT_ARITHMETIC,
-        amount: s,
-        a: b,
-        d: u,
-    });
-    role.push(Op::SfpMul24 {
-        upper: false,
-        a: y,
-        b: u,
-        d: u,
-    });
-    role.push(Op::BinarySfp {
-        op: BinarySfpOp::IAdd,
-        a: x,
-        b: u,
-        d: u,
-    });
+    role.push(Op::sfp_abs(0, t, x));
+    role.push(Op::sfp_cast(CAST_SM32_TO_FP32_RNE, x, x));
+    role.push(Op::binary_sfp(BinarySfpOp::Mul, x, s, x));
+    role.push(Op::sfp_stoch_rnd(STOCHRND_FP32_TO_UINT16, x, y));
+    role.push(Op::sfp_mul24(false, y, b, p));
+    role.push(Op::sfp_mul24(true, y, b, x));
+    role.push(Op::lane_const(s, (-23i32) as u32));
+    role.push(Op::sfp_shft(SHFT_ARITHMETIC, s, b, u));
+    role.push(Op::sfp_mul24(false, y, u, u));
+    role.push(Op::binary_sfp(BinarySfpOp::IAdd, x, u, u));
     role.push(Op::LaneConst { lreg: s, bits: 23 });
-    role.push(Op::SfpShft {
-        mod1: SHFT_ARITHMETIC,
-        amount: s,
-        a: u,
-        d: u,
-    });
-    role.push(Op::BinarySfp {
-        op: BinarySfpOp::IAdd,
-        a: p,
-        b: u,
-        d: u,
-    });
+    role.push(Op::sfp_shft(SHFT_ARITHMETIC, s, u, u));
+    role.push(Op::binary_sfp(BinarySfpOp::IAdd, p, u, u));
     // `signed_tmp = (tmp ^ r_sign) - r_sign`, with the arithmetic shift's
     // `0`/`-1` mask, then `r -= signed_tmp`.
-    role.push(Op::LaneConst {
-        lreg: s,
-        bits: (-31i32) as u32,
-    });
-    role.push(Op::SfpShft {
-        mod1: SHFT_ARITHMETIC,
-        amount: s,
-        a: t,
-        d: x,
-    });
-    role.push(Op::BinarySfp {
-        op: BinarySfpOp::BitXor,
-        a: u,
-        b: x,
-        d: u,
-    });
-    role.push(Op::BinarySfp {
-        op: BinarySfpOp::ISub,
-        a: u,
-        b: x,
-        d: x,
-    });
-    role.push(Op::BinarySfp {
-        op: BinarySfpOp::ISub,
-        a: t,
-        b: x,
-        d: x,
-    });
+    role.push(Op::lane_const(s, (-31i32) as u32));
+    role.push(Op::sfp_shft(SHFT_ARITHMETIC, s, t, x));
+    role.push(Op::binary_sfp(BinarySfpOp::BitXor, u, x, u));
+    role.push(Op::binary_sfp(BinarySfpOp::ISub, u, x, x));
+    role.push(Op::binary_sfp(BinarySfpOp::ISub, t, x, x));
     // Clamp into `[0, b)`: `if (r < 0 && (r - 1) < 0) r += b; else if (r >= b)
     // r -= b;`. The second test sees the `r` the first branch may have
     // updated, exactly as `v_elseif` does.
     role.push(Op::LaneConst { lreg: u, bits: 0 });
     sfp_lt(role, x, u, y);
-    role.push(Op::SfpIadd {
-        imm: (-1i32 & 0xfff) as u32,
-        a: x,
-        d: s,
-        mod1: IADD_ARG_IMM | IADD_CC_NONE,
-    });
+    role.push(Op::sfp_iadd(
+        (-1i32 & 0xfff) as u32,
+        x,
+        s,
+        IADD_ARG_IMM | IADD_CC_NONE,
+    ));
     sfp_lt(role, s, u, u);
-    role.push(Op::BinarySfp {
-        op: BinarySfpOp::BitAnd,
-        a: y,
-        b: u,
-        d: y,
-    });
-    role.push(Op::BinarySfp {
-        op: BinarySfpOp::IAdd,
-        a: x,
-        b,
-        d: s,
-    });
+    role.push(Op::binary_sfp(BinarySfpOp::BitAnd, y, u, y));
+    role.push(Op::binary_sfp(BinarySfpOp::IAdd, x, b, s));
     sfp_select(role, y, s, x, x);
     sfp_ge(role, x, b, y);
-    role.push(Op::BinarySfp {
-        op: BinarySfpOp::ISub,
-        a: x,
-        b,
-        d: s,
-    });
+    role.push(Op::binary_sfp(BinarySfpOp::ISub, x, b, s));
     sfp_select(role, y, s, x, x);
     // `fmod`'s sign: the result has the dividend's sign (`checked_rem`'s,
     // RISC-V's `rem`).
     role.push(Op::LaneConst { lreg: s, bits: 0 });
     sfp_lt(role, a, s, y);
     role.push(Op::LaneConst { lreg: t, bits: 0 });
-    role.push(Op::BinarySfp {
-        op: BinarySfpOp::ISub,
-        a: t,
-        b: x,
-        d: s,
-    });
+    role.push(Op::binary_sfp(BinarySfpOp::ISub, t, x, s));
     sfp_select(role, y, s, x, x);
 }
 
@@ -9707,14 +7661,7 @@ fn strip_blocks(k: &Kernel, banks: u32) -> Result<(Option<Kernel>, Strips), ttSt
     }
     let mut rewritten = k.clone();
     for (at, slot) in edits {
-        let id = rewritten.insert_before(
-            at,
-            OpKind::Virtual,
-            Op::Const {
-                dtype: DType::I32,
-                bits: slot,
-            },
-        );
+        let id = rewritten.insert_before(at, OpKind::Virtual, Op::const_op(DType::I32, slot));
         match &mut rewritten.ops[at].op {
             Op::Load { offset, .. } => *offset = id,
             Op::Store { offset, .. } => *offset = id,
@@ -10044,16 +7991,8 @@ fn copy_to(
                     &m.cbs,
                 )?;
                 let scale = pool.take()?;
-                ops.push(Op::Li {
-                    reg: scale,
-                    value: page_bytes,
-                });
-                ops.push(Op::IArith {
-                    op: IOp::Mul,
-                    d: off,
-                    a: off,
-                    b: scale,
-                });
+                ops.push(Op::li(scale, page_bytes));
+                ops.push(Op::i_arith(IOp::Mul, off, off, scale));
                 pool.give(scale);
                 cb_page_reg = Some(off);
             }
@@ -10087,31 +8026,11 @@ fn copy_to(
         // This lane's base: the index page's element, in units of the access.
         let base = pool.take()?;
         let scale = pool.take()?;
-        ops.push(Op::Li {
-            reg: base,
-            value: page,
-        });
-        ops.push(Op::Li {
-            reg: scale,
-            value: el,
-        });
-        ops.push(Op::IArith {
-            op: IOp::Mul,
-            d: scale,
-            a: counter,
-            b: scale,
-        });
-        ops.push(Op::IArith {
-            op: IOp::Add,
-            d: base,
-            a: base,
-            b: scale,
-        });
-        ops.push(Op::Lw {
-            reg: value,
-            base,
-            at: 0,
-        });
+        ops.push(Op::li(base, page));
+        ops.push(Op::li(scale, el));
+        ops.push(Op::i_arith(IOp::Mul, scale, counter, scale));
+        ops.push(Op::i_arith(IOp::Add, base, base, scale));
+        ops.push(Op::lw(value, base, 0));
         pool.give(base);
         if matches!(unit, RegShape::Row | RegShape::RowRun { .. }) {
             pool.give(scale);
@@ -10242,16 +8161,8 @@ fn strip_to(
             // request of `pages` pages reads the run.
             let value = pool.take()?;
             let step = pool.take()?;
-            ops.push(Op::Li {
-                reg: step,
-                value: channel + at * strip.layout.banks,
-            });
-            ops.push(Op::IArith {
-                op: IOp::Add,
-                d: value,
-                a: first,
-                b: step,
-            });
+            ops.push(Op::li(step, channel + at * strip.layout.banks));
+            ops.push(Op::i_arith(IOp::Add, value, first, step));
             pool.give(step);
             let slot = (strip.layout.base(channel) + at)
                 .checked_mul(page_bytes)
@@ -10314,12 +8225,7 @@ fn span_cond(
                     plan,
                     cbs,
                 )?;
-                ops.push(Op::IArith {
-                    op: IOp::Eq,
-                    d: mine,
-                    a: mine,
-                    b: picked,
-                });
+                ops.push(Op::i_arith(IOp::Eq, mine, mine, picked));
                 pool.give(picked);
             }
             Extent::Range(a, b) => {
@@ -10338,19 +8244,9 @@ fn span_cond(
                     cbs,
                 )?;
                 let below = pool.take()?;
-                ops.push(Op::IArith {
-                    op: IOp::Slt,
-                    d: below,
-                    a: mine,
-                    b: bound,
-                });
+                ops.push(Op::i_arith(IOp::Slt, below, mine, bound));
                 pool.give(bound);
-                ops.push(Op::IArith {
-                    op: IOp::Eq,
-                    d: below,
-                    a: below,
-                    b: reg::ZERO,
-                });
+                ops.push(Op::i_arith(IOp::Eq, below, below, reg::ZERO));
                 // `mine < b`, and the two together.
                 let bound = pool.take()?;
                 scalar_with(
@@ -10366,36 +8262,16 @@ fn span_cond(
                     cbs,
                 )?;
                 let above = pool.take()?;
-                ops.push(Op::IArith {
-                    op: IOp::Slt,
-                    d: above,
-                    a: mine,
-                    b: bound,
-                });
+                ops.push(Op::i_arith(IOp::Slt, above, mine, bound));
                 pool.give(bound);
-                ops.push(Op::IArith {
-                    op: IOp::And,
-                    d: below,
-                    a: below,
-                    b: above,
-                });
+                ops.push(Op::i_arith(IOp::And, below, below, above));
                 pool.give(above);
-                ops.push(Op::IArith {
-                    op: IOp::Add,
-                    d: mine,
-                    a: below,
-                    b: reg::ZERO,
-                });
+                ops.push(Op::i_arith(IOp::Add, mine, below, reg::ZERO));
                 pool.give(below);
             }
         }
         if let Some(acc) = cond {
-            ops.push(Op::IArith {
-                op: IOp::And,
-                d: acc,
-                a: acc,
-                b: mine,
-            });
+            ops.push(Op::i_arith(IOp::And, acc, acc, mine));
             pool.give(mine);
         } else {
             cond = Some(mine);
@@ -10455,19 +8331,11 @@ const SITE_DONE: u32 = 28;
 const SITE_TRIP: u32 = 92;
 
 fn store_at(ops: &mut Vec<Op>, base: u8, at: u32, value: u8) {
-    ops.push(Op::Sw {
-        value,
-        base,
-        at: at as i32,
-    });
+    ops.push(Op::sw(value, base, at as i32));
 }
 
 fn load_at(ops: &mut Vec<Op>, dest: u8, base: u8, at: u32) {
-    ops.push(Op::Lw {
-        reg: dest,
-        base,
-        at: at as i32,
-    });
+    ops.push(Op::lw(dest, base, at as i32));
 }
 
 /// The packed NoC coordinate of the logical `(x, y)` a site's scratch names,
@@ -10482,46 +8350,19 @@ fn packed_corner(
     y_at: u32,
 ) -> Result<u8, ttStatus> {
     let coords = pool.take()?;
-    ops.push(Op::LoadArg {
-        reg: coords,
-        arg: crate::passes::mover::ARG_COORDS,
-    });
+    ops.push(Op::load_arg(coords, crate::passes::mover::ARG_COORDS));
     let x = pool.take()?;
     let y = pool.take()?;
     let t = pool.take()?;
     load_at(ops, x, sbase, x_at);
     load_at(ops, y, sbase, y_at);
     ops.push(Op::Li { reg: t, value: 4 });
-    ops.push(Op::IArith {
-        op: IOp::Sll,
-        d: y,
-        a: y,
-        b: t,
-    });
-    ops.push(Op::IArith {
-        op: IOp::Or,
-        d: x,
-        a: x,
-        b: y,
-    });
+    ops.push(Op::i_arith(IOp::Sll, y, y, t));
+    ops.push(Op::i_arith(IOp::Or, x, x, y));
     ops.push(Op::Li { reg: t, value: 2 });
-    ops.push(Op::IArith {
-        op: IOp::Sll,
-        d: x,
-        a: x,
-        b: t,
-    });
-    ops.push(Op::IArith {
-        op: IOp::Add,
-        d: x,
-        a: x,
-        b: coords,
-    });
-    ops.push(Op::Lw {
-        reg: t,
-        base: x,
-        at: 0,
-    });
+    ops.push(Op::i_arith(IOp::Sll, x, x, t));
+    ops.push(Op::i_arith(IOp::Add, x, x, coords));
+    ops.push(Op::lw(t, x, 0));
     pool.give(y);
     pool.give(x);
     pool.give(coords);
@@ -10536,20 +8377,10 @@ fn site_addr(
     sbase: u8,
     at: u32,
 ) -> Result<(), ttStatus> {
-    ops.push(Op::IArith {
-        op: IOp::Add,
-        d: dest,
-        a: sbase,
-        b: reg::ZERO,
-    });
+    ops.push(Op::i_arith(IOp::Add, dest, sbase, reg::ZERO));
     let c = pool.take()?;
     ops.push(Op::Li { reg: c, value: at });
-    ops.push(Op::IArith {
-        op: IOp::Add,
-        d: dest,
-        a: dest,
-        b: c,
-    });
+    ops.push(Op::i_arith(IOp::Add, dest, dest, c));
     pool.give(c);
     Ok(())
 }
@@ -10606,21 +8437,10 @@ fn pair_expand_pushes(
 /// same argument array, so this works on any role's stream.
 fn site_base(ops: &mut Vec<Op>, pool: &mut Pool, site: usize) -> Result<u8, ttStatus> {
     let base = pool.take()?;
-    ops.push(Op::LoadArg {
-        reg: base,
-        arg: crate::passes::mover::ARG_MCAST_SITES,
-    });
+    ops.push(Op::load_arg(base, crate::passes::mover::ARG_MCAST_SITES));
     let off = pool.take()?;
-    ops.push(Op::Li {
-        reg: off,
-        value: site as u32 * crate::kernel::McastSite::BYTES,
-    });
-    ops.push(Op::IArith {
-        op: IOp::Add,
-        d: base,
-        a: base,
-        b: off,
-    });
+    ops.push(Op::li(off, site as u32 * crate::kernel::McastSite::BYTES));
+    ops.push(Op::i_arith(IOp::Add, base, base, off));
     pool.give(off);
     Ok(base)
 }
@@ -10657,26 +8477,13 @@ fn arrival_wait(
     site_addr(&mut ops, &mut scratch, done, sbase, SITE_DONE)?;
     let bound = scratch.take()?;
     let word = scratch.take()?;
-    ops.push(Op::Lw {
-        reg: bound,
-        base: done,
-        at: 0,
-    });
+    ops.push(Op::lw(bound, done, 0));
     let one = scratch.take()?;
     ops.push(Op::Li { reg: one, value: 1 });
-    ops.push(Op::IArith {
-        op: IOp::Add,
-        d: bound,
-        a: bound,
-        b: one,
-    });
+    ops.push(Op::i_arith(IOp::Add, bound, bound, one));
     scratch.give(one);
     scratch.give(done);
-    ops.push(Op::L1PollBelow {
-        base: got,
-        reg: word,
-        bound,
-    });
+    ops.push(Op::l1_poll_below(got, word, bound));
     scratch.give(word);
     scratch.give(bound);
     scratch.give(got);
@@ -10731,10 +8538,7 @@ fn stage_mark(ops: &mut Vec<Op>, pool: &mut Pool, sbase: u8, step: u32) -> Resul
         return Ok(());
     }
     let word = pool.take()?;
-    ops.push(Op::Li {
-        reg: word,
-        value: step,
-    });
+    ops.push(Op::li(word, step));
     store_at(ops, sbase, SITE_STAGE, word);
     pool.give(word);
     Ok(())
@@ -10745,24 +8549,11 @@ fn stage_mark(ops: &mut Vec<Op>, pool: &mut Pool, sbase: u8, step: u32) -> Resul
 /// `L1PollBelow`. One writer per word, so the read-modify-write is exact.
 fn incr_word(ops: &mut Vec<Op>, pool: &mut Pool, addr: u8) -> Result<(), ttStatus> {
     let v = pool.take()?;
-    ops.push(Op::Lw {
-        reg: v,
-        base: addr,
-        at: 0,
-    });
+    ops.push(Op::lw(v, addr, 0));
     let one = pool.take()?;
     ops.push(Op::Li { reg: one, value: 1 });
-    ops.push(Op::IArith {
-        op: IOp::Add,
-        d: v,
-        a: v,
-        b: one,
-    });
-    ops.push(Op::Sw {
-        value: v,
-        base: addr,
-        at: 0,
-    });
+    ops.push(Op::i_arith(IOp::Add, v, v, one));
+    ops.push(Op::sw(v, addr, 0));
     pool.give(one);
     pool.give(v);
     Ok(())
@@ -10792,56 +8583,21 @@ fn within(
     // `Eq` against the zero register inverts without needing a constant in a
     // register of its own.
     let below = pool.take()?;
-    ops.push(Op::IArith {
-        op: IOp::Slt,
-        d: below,
-        a: value,
-        b: out,
-    });
+    ops.push(Op::i_arith(IOp::Slt, below, value, out));
     let lower = pool.take()?;
-    ops.push(Op::IArith {
-        op: IOp::Eq,
-        d: lower,
-        a: below,
-        b: reg::ZERO,
-    });
+    ops.push(Op::i_arith(IOp::Eq, lower, below, reg::ZERO));
     pool.give(below);
-    ops.push(Op::IArith {
-        op: IOp::Sub,
-        d: value,
-        a: value,
-        b: out,
-    });
+    ops.push(Op::i_arith(IOp::Sub, value, value, out));
     load_at(ops, span, sbase, hi_at);
     load_at(ops, out, sbase, lo_at);
-    ops.push(Op::IArith {
-        op: IOp::Sub,
-        d: span,
-        a: span,
-        b: out,
-    });
-    ops.push(Op::IArith {
-        op: IOp::Slt,
-        d: out,
-        a: span,
-        b: value,
-    });
+    ops.push(Op::i_arith(IOp::Sub, span, span, out));
+    ops.push(Op::i_arith(IOp::Slt, out, span, value));
     let inside = pool.take()?;
     // `!(span < value)`: `Eq` against the zero register inverts without needing
     // a constant in a register of its own.
-    ops.push(Op::IArith {
-        op: IOp::Eq,
-        d: inside,
-        a: out,
-        b: reg::ZERO,
-    });
+    ops.push(Op::i_arith(IOp::Eq, inside, out, reg::ZERO));
     // Both bounds: a core below `lo` or above `hi` is outside.
-    ops.push(Op::IArith {
-        op: IOp::And,
-        d: inside,
-        a: inside,
-        b: lower,
-    });
+    ops.push(Op::i_arith(IOp::And, inside, inside, lower));
     pool.give(lower);
     pool.give(out);
     pool.give(span);
@@ -10870,18 +8626,10 @@ fn extent_bounds(
     match extent {
         Extent::Whole => {
             let n = pool.take()?;
-            ops.push(Op::LoadArg {
-                reg: n,
-                arg: whole_arg,
-            });
+            ops.push(Op::load_arg(n, whole_arg));
             let one = pool.take()?;
             ops.push(Op::Li { reg: one, value: 1 });
-            ops.push(Op::IArith {
-                op: IOp::Sub,
-                d: n,
-                a: n,
-                b: one,
-            });
+            ops.push(Op::i_arith(IOp::Sub, n, n, one));
             pool.give(one);
             store_at(ops, base, hi_at, n);
             pool.give(n);
@@ -10901,12 +8649,7 @@ fn extent_bounds(
             scalar_with(k, ops, param, loops, b, r, pool, &MOVER_INDEX, plan, cbs)?;
             let one = pool.take()?;
             ops.push(Op::Li { reg: one, value: 1 });
-            ops.push(Op::IArith {
-                op: IOp::Sub,
-                d: r,
-                a: r,
-                b: one,
-            });
+            ops.push(Op::i_arith(IOp::Sub, r, r, one));
             pool.give(one);
             store_at(ops, base, hi_at, r);
             pool.give(r);
@@ -10999,22 +8742,11 @@ fn expand_to(
     // reloaded from scratch when it is needed, because six registers is the
     // whole pool.
     let sbase = pool.take()?;
-    ops.push(Op::LoadArg {
-        reg: sbase,
-        arg: ARG_MCAST_SITES,
-    });
+    ops.push(Op::load_arg(sbase, ARG_MCAST_SITES));
     {
         let off = pool.take()?;
-        ops.push(Op::Li {
-            reg: off,
-            value: site as u32 * crate::kernel::McastSite::BYTES,
-        });
-        ops.push(Op::IArith {
-            op: IOp::Add,
-            d: sbase,
-            a: sbase,
-            b: off,
-        });
+        ops.push(Op::li(off, site as u32 * crate::kernel::McastSite::BYTES));
+        ops.push(Op::i_arith(IOp::Add, sbase, sbase, off));
         pool.give(off);
     }
 
@@ -11042,12 +8774,7 @@ fn expand_to(
     let inside = within(&mut ops, &mut pool, sbase, SITE_MY_X, SITE_LO_X, SITE_HI_X)?;
     {
         let other = within(&mut ops, &mut pool, sbase, SITE_MY_Y, SITE_LO_Y, SITE_HI_Y)?;
-        ops.push(Op::IArith {
-            op: IOp::And,
-            d: inside,
-            a: inside,
-            b: other,
-        });
+        ops.push(Op::i_arith(IOp::And, inside, inside, other));
         pool.give(other);
     }
 
@@ -11055,12 +8782,7 @@ fn expand_to(
     // pins. The pick's coordinate on a pinned axis is also the leader a
     // receiver credits, so it is kept.
     let leader = pool.take()?;
-    ops.push(Op::IArith {
-        op: IOp::Add,
-        d: leader,
-        a: inside,
-        b: reg::ZERO,
-    });
+    ops.push(Op::i_arith(IOp::Add, leader, inside, reg::ZERO));
     for (extent, my_at, lead_at) in [
         (from.x, SITE_MY_X, SITE_LEAD_X),
         (from.y, SITE_MY_Y, SITE_LEAD_Y),
@@ -11090,18 +8812,8 @@ fn expand_to(
                 let mine = pool.take()?;
                 load_at(&mut ops, mine, sbase, my_at);
                 let same = pool.take()?;
-                ops.push(Op::IArith {
-                    op: IOp::Eq,
-                    d: same,
-                    a: mine,
-                    b: picked,
-                });
-                ops.push(Op::IArith {
-                    op: IOp::And,
-                    d: leader,
-                    a: leader,
-                    b: same,
-                });
+                ops.push(Op::i_arith(IOp::Eq, same, mine, picked));
+                ops.push(Op::i_arith(IOp::And, leader, leader, same));
                 pool.give(same);
                 pool.give(mine);
                 pool.give(picked);
@@ -11117,18 +8829,8 @@ fn expand_to(
     // receiver := inside && !leader
     {
         let receiver = pool.take()?;
-        ops.push(Op::IArith {
-            op: IOp::Eq,
-            d: receiver,
-            a: leader,
-            b: reg::ZERO,
-        });
-        ops.push(Op::IArith {
-            op: IOp::And,
-            d: receiver,
-            a: receiver,
-            b: inside,
-        });
+        ops.push(Op::i_arith(IOp::Eq, receiver, leader, reg::ZERO));
+        ops.push(Op::i_arith(IOp::And, receiver, receiver, inside));
         store_at(&mut ops, sbase, SITE_IS_RECEIVER, receiver);
         pool.give(receiver);
     }
@@ -11173,53 +8875,18 @@ fn expand_to(
         let other = pool.take()?;
         load_at(&mut ops, cells, sbase, SITE_HI_X);
         load_at(&mut ops, other, sbase, SITE_LO_X);
-        ops.push(Op::IArith {
-            op: IOp::Sub,
-            d: cells,
-            a: cells,
-            b: other,
-        });
-        ops.push(Op::IArith {
-            op: IOp::Add,
-            d: cells,
-            a: cells,
-            b: reg::ZERO,
-        });
+        ops.push(Op::i_arith(IOp::Sub, cells, cells, other));
+        ops.push(Op::i_arith(IOp::Add, cells, cells, reg::ZERO));
         let one = pool.take()?;
         ops.push(Op::Li { reg: one, value: 1 });
-        ops.push(Op::IArith {
-            op: IOp::Add,
-            d: cells,
-            a: cells,
-            b: one,
-        });
+        ops.push(Op::i_arith(IOp::Add, cells, cells, one));
         load_at(&mut ops, other, sbase, SITE_HI_Y);
         let height = pool.take()?;
         load_at(&mut ops, height, sbase, SITE_LO_Y);
-        ops.push(Op::IArith {
-            op: IOp::Sub,
-            d: other,
-            a: other,
-            b: height,
-        });
-        ops.push(Op::IArith {
-            op: IOp::Add,
-            d: other,
-            a: other,
-            b: one,
-        });
-        ops.push(Op::IArith {
-            op: IOp::Mul,
-            d: cells,
-            a: cells,
-            b: other,
-        });
-        ops.push(Op::IArith {
-            op: IOp::Sub,
-            d: cells,
-            a: cells,
-            b: one,
-        });
+        ops.push(Op::i_arith(IOp::Sub, other, other, height));
+        ops.push(Op::i_arith(IOp::Add, other, other, one));
+        ops.push(Op::i_arith(IOp::Mul, cells, cells, other));
+        ops.push(Op::i_arith(IOp::Sub, cells, cells, one));
         store_at(&mut ops, sbase, SITE_REMOTE, cells);
         stage_mark(&mut ops, &mut pool, sbase, 3)?;
         pool.give(one);
@@ -11242,23 +8909,10 @@ fn expand_to(
         let remote = pool.take()?;
         load_at(&mut ops, remote, sbase, SITE_REMOTE);
         let value = pool.take()?;
-        ops.push(Op::L1PollBelow {
-            base: credit,
-            reg: value,
-            bound: remote,
-        });
-        ops.push(Op::IArith {
-            op: IOp::Sub,
-            d: value,
-            a: value,
-            b: remote,
-        });
+        ops.push(Op::l1_poll_below(credit, value, remote));
+        ops.push(Op::i_arith(IOp::Sub, value, value, remote));
         pool.give(remote);
-        ops.push(Op::Sw {
-            value,
-            base: credit,
-            at: 0,
-        });
+        ops.push(Op::sw(value, credit, 0));
         stage_mark(&mut ops, &mut pool, sbase, 4)?;
         pool.give(value);
         pool.give(credit);
@@ -11281,22 +8935,13 @@ fn expand_to(
         let bound = pool.take()?;
         let one = pool.take()?;
         ops.push(Op::Li { reg: one, value: 1 });
-        ops.push(Op::IArith {
-            op: IOp::Add,
-            d: bound,
-            a: trip,
-            b: one,
-        });
+        ops.push(Op::i_arith(IOp::Add, bound, trip, one));
         pool.give(one);
         pool.give(trip);
         let packed = pool.take()?;
         site_addr(&mut ops, &mut pool, packed, sbase, SITE_PACKED)?;
         let cur = pool.take()?;
-        ops.push(Op::L1PollBelow {
-            base: packed,
-            reg: cur,
-            bound,
-        });
+        ops.push(Op::l1_poll_below(packed, cur, bound));
         pool.give(cur);
         pool.give(packed);
         pool.give(bound);
@@ -11319,101 +8964,30 @@ fn expand_to(
         let far = pool.take()?;
         let mask = pool.take()?;
         load_at(&mut ops, far, sbase, SITE_FAR);
-        ops.push(Op::Li {
-            reg: mask,
-            value: 0x3F,
-        });
-        ops.push(Op::IArith {
-            op: IOp::And,
-            d: rect,
-            a: far,
-            b: mask,
-        });
-        ops.push(Op::Li {
-            reg: mask,
-            value: 0xFC0,
-        });
-        ops.push(Op::IArith {
-            op: IOp::And,
-            d: far,
-            a: far,
-            b: mask,
-        });
-        ops.push(Op::IArith {
-            op: IOp::Or,
-            d: rect,
-            a: rect,
-            b: far,
-        });
+        ops.push(Op::li(mask, 0x3F));
+        ops.push(Op::i_arith(IOp::And, rect, far, mask));
+        ops.push(Op::li(mask, 0xFC0));
+        ops.push(Op::i_arith(IOp::And, far, far, mask));
+        ops.push(Op::i_arith(IOp::Or, rect, rect, far));
         pool.give(far);
         let near = pool.take()?;
         load_at(&mut ops, near, sbase, SITE_NEAR);
-        ops.push(Op::Li {
-            reg: mask,
-            value: 0x3F,
-        });
-        ops.push(Op::IArith {
-            op: IOp::And,
-            d: near,
-            a: near,
-            b: mask,
-        });
-        ops.push(Op::Li {
-            reg: mask,
-            value: 12,
-        });
-        ops.push(Op::IArith {
-            op: IOp::Sll,
-            d: near,
-            a: near,
-            b: mask,
-        });
-        ops.push(Op::IArith {
-            op: IOp::Or,
-            d: rect,
-            a: rect,
-            b: near,
-        });
+        ops.push(Op::li(mask, 0x3F));
+        ops.push(Op::i_arith(IOp::And, near, near, mask));
+        ops.push(Op::li(mask, 12));
+        ops.push(Op::i_arith(IOp::Sll, near, near, mask));
+        ops.push(Op::i_arith(IOp::Or, rect, rect, near));
         load_at(&mut ops, near, sbase, SITE_NEAR);
-        ops.push(Op::Li {
-            reg: mask,
-            value: 6,
-        });
-        ops.push(Op::IArith {
-            op: IOp::Srl,
-            d: near,
-            a: near,
-            b: mask,
-        });
-        ops.push(Op::Li {
-            reg: mask,
-            value: 0x3F,
-        });
-        ops.push(Op::IArith {
-            op: IOp::And,
-            d: near,
-            a: near,
-            b: mask,
-        });
+        ops.push(Op::li(mask, 6));
+        ops.push(Op::i_arith(IOp::Srl, near, near, mask));
+        ops.push(Op::li(mask, 0x3F));
+        ops.push(Op::i_arith(IOp::And, near, near, mask));
         // `y_start` sits 24 bits above `x_start`: six node-id bits each, and the
         // coordinate word is `x_end | y_end << 6 | x_start << 12 | y_start << 18`
         // (tt-metal's `NOC_MULTICAST_COORD`).
-        ops.push(Op::Li {
-            reg: mask,
-            value: 18,
-        });
-        ops.push(Op::IArith {
-            op: IOp::Sll,
-            d: near,
-            a: near,
-            b: mask,
-        });
-        ops.push(Op::IArith {
-            op: IOp::Or,
-            d: rect,
-            a: rect,
-            b: near,
-        });
+        ops.push(Op::li(mask, 18));
+        ops.push(Op::i_arith(IOp::Sll, near, near, mask));
+        ops.push(Op::i_arith(IOp::Or, rect, rect, near));
         store_at(&mut ops, sbase, SITE_RECT, rect);
         pool.give(mask);
         pool.give(near);
@@ -11454,16 +9028,8 @@ fn expand_to(
                 // `Li` into a scratch and add: the mover pool is six registers, and
                 // the address is the only long-lived one here.
                 let at_reg = pool.take()?;
-                ops.push(Op::Li {
-                    reg: at_reg,
-                    value: step,
-                });
-                ops.push(Op::IArith {
-                    op: IOp::Add,
-                    d: page_addr,
-                    a: page_addr,
-                    b: at_reg,
-                });
+                ops.push(Op::li(at_reg, step));
+                ops.push(Op::i_arith(IOp::Add, page_addr, page_addr, at_reg));
                 pool.give(at_reg);
             }
             let len = (count - chunk * per).min(per) * page_bytes;
@@ -11558,40 +9124,20 @@ fn expand_to(
         ops.push(Op::IfNonZero { cond: trip });
         let bound = pool.take()?;
         let one = pool.take()?;
-        ops.push(Op::Li {
-            reg: one,
-            value: lag,
-        });
-        ops.push(Op::IArith {
-            op: IOp::Sub,
-            d: bound,
-            a: trip,
-            b: one,
-        });
+        ops.push(Op::li(one, lag));
+        ops.push(Op::i_arith(IOp::Sub, bound, trip, one));
         // `trip - lag` underflows for the first `lag` trips; clamp to 0.
         let lt = pool.take()?;
-        ops.push(Op::IArith {
-            op: IOp::Slt,
-            d: lt,
-            a: trip,
-            b: one,
-        });
+        ops.push(Op::i_arith(IOp::Slt, lt, trip, one));
         ops.push(Op::IfNonZero { cond: lt });
-        ops.push(Op::Li {
-            reg: bound,
-            value: 0,
-        });
+        ops.push(Op::li(bound, 0));
         ops.push(Op::EndIf);
         pool.give(lt);
         pool.give(one);
         let done = pool.take()?;
         site_addr(&mut ops, &mut pool, done, sbase, SITE_DONE)?;
         let cur = pool.take()?;
-        ops.push(Op::L1PollBelow {
-            base: done,
-            reg: cur,
-            bound,
-        });
+        ops.push(Op::l1_poll_below(done, cur, bound));
         pool.give(cur);
         pool.give(done);
         pool.give(bound);
@@ -11604,46 +9150,19 @@ fn expand_to(
     {
         // The leader's packed coordinate, from the coordinate table.
         let coords = pool.take()?;
-        ops.push(Op::LoadArg {
-            reg: coords,
-            arg: ARG_COORDS,
-        });
+        ops.push(Op::load_arg(coords, ARG_COORDS));
         let a = pool.take()?;
         let b = pool.take()?;
         let c = pool.take()?;
         load_at(&mut ops, a, sbase, SITE_LEAD_X);
         load_at(&mut ops, b, sbase, SITE_LEAD_Y);
         ops.push(Op::Li { reg: c, value: 4 });
-        ops.push(Op::IArith {
-            op: IOp::Sll,
-            d: b,
-            a: b,
-            b: c,
-        });
-        ops.push(Op::IArith {
-            op: IOp::Or,
-            d: a,
-            a: a,
-            b,
-        });
+        ops.push(Op::i_arith(IOp::Sll, b, b, c));
+        ops.push(Op::i_arith(IOp::Or, a, a, b));
         ops.push(Op::Li { reg: c, value: 2 });
-        ops.push(Op::IArith {
-            op: IOp::Sll,
-            d: a,
-            a: a,
-            b: c,
-        });
-        ops.push(Op::IArith {
-            op: IOp::Add,
-            d: a,
-            a: a,
-            b: coords,
-        });
-        ops.push(Op::Lw {
-            reg: b,
-            base: a,
-            at: 0,
-        });
+        ops.push(Op::i_arith(IOp::Sll, a, a, c));
+        ops.push(Op::i_arith(IOp::Add, a, a, coords));
+        ops.push(Op::lw(b, a, 0));
         pool.give(c);
         pool.give(coords);
         // The credit word lives in the leader's tile.
@@ -11651,12 +9170,7 @@ fn expand_to(
         site_addr(&mut ops, &mut pool, credit, sbase, SITE_CREDIT)?;
         let ret = pool.take()?;
         site_addr(&mut ops, &mut pool, ret, sbase, SITE_RET)?;
-        ops.push(Op::IArith {
-            op: IOp::Add,
-            d: lead,
-            a: b,
-            b: reg::ZERO,
-        });
+        ops.push(Op::i_arith(IOp::Add, lead, b, reg::ZERO));
         pool.give(b);
         pool.give(a);
         emit_atomic_increment(
@@ -11675,15 +9189,8 @@ fn expand_to(
         let arrive = pool.take()?;
         site_addr(&mut ops, &mut pool, arrive, sbase, SITE_ARRIVE)?;
         let word = pool.take()?;
-        ops.push(Op::L1PollNonZero {
-            base: arrive,
-            reg: word,
-        });
-        ops.push(Op::Sw {
-            value: reg::ZERO,
-            base: arrive,
-            at: 0,
-        });
+        ops.push(Op::l1_poll_non_zero(arrive, word));
+        ops.push(Op::sw(reg::ZERO, arrive, 0));
         pool.give(word);
         pool.give(arrive);
     }
@@ -11703,16 +9210,8 @@ fn expand_to(
                     .checked_mul(page_bytes)
                     .ok_or(ttStatus::TT_ERROR_NOC_REQUEST_BYTES)?;
                 let at_reg = pool.take()?;
-                ops.push(Op::Li {
-                    reg: at_reg,
-                    value: step,
-                });
-                ops.push(Op::IArith {
-                    op: IOp::Add,
-                    d: page_addr,
-                    a: page_addr,
-                    b: at_reg,
-                });
+                ops.push(Op::li(at_reg, step));
+                ops.push(Op::i_arith(IOp::Add, page_addr, page_addr, at_reg));
                 pool.give(at_reg);
             }
             let len = (count - chunk * per).min(per) * page_bytes;
@@ -11751,21 +9250,11 @@ fn expand_to(
         let receiver = pool.take()?;
         load_at(&mut ops, receiver, sbase, SITE_IS_RECEIVER);
         let either = pool.take()?;
-        ops.push(Op::IArith {
-            op: IOp::Or,
-            d: either,
-            a: leader,
-            b: receiver,
-        });
+        ops.push(Op::i_arith(IOp::Or, either, leader, receiver));
         pool.give(leader);
         pool.give(receiver);
         let outside = pool.take()?;
-        ops.push(Op::IArith {
-            op: IOp::Eq,
-            d: outside,
-            a: either,
-            b: reg::ZERO,
-        });
+        ops.push(Op::i_arith(IOp::Eq, outside, either, reg::ZERO));
         pool.give(either);
         ops.push(Op::IfNonZero { cond: outside });
         pool.give(outside);
@@ -11819,11 +9308,7 @@ fn add_imm(ops: &mut Vec<Op>, reg: u8, delta: i32) {
     let mut left = delta;
     while left != 0 {
         let now = if left.abs() > 1024 { step } else { left };
-        ops.push(Op::Addi {
-            d: reg,
-            s: reg,
-            imm: now,
-        });
+        ops.push(Op::addi(reg, reg, now));
         left -= now;
     }
 }
@@ -11837,22 +9322,14 @@ fn add_imm(ops: &mut Vec<Op>, reg: u8, delta: i32) {
 fn niu_wait_zero(ops: &mut Vec<Op>, pool: &mut Pool, base: u8, at: i32) -> Result<(), ttStatus> {
     let word = pool.take()?;
     if std::env::var_os("SKAM_NO_FENCE").is_none() {
-        ops.push(Op::Lw {
-            reg: word,
+        ops.push(Op::lw(
+            word,
             base,
-            at: tt_isa::arch::blackhole::noc::niu::initiator::CMD_CTRL as i32,
-        });
+            tt_isa::arch::blackhole::noc::niu::initiator::CMD_CTRL as i32,
+        ));
     }
-    ops.push(Op::Lw {
-        reg: word,
-        base,
-        at,
-    });
-    ops.push(Op::Bne {
-        a: word,
-        b: reg::ZERO,
-        imm: -4,
-    });
+    ops.push(Op::lw(word, base, at));
+    ops.push(Op::bne(word, reg::ZERO, -4));
     pool.give(word);
     Ok(())
 }
@@ -11913,11 +9390,7 @@ fn emit_mcast_request(
         (initiator::RET_ADDR_MID, reg::ZERO),
         (initiator::RET_ADDR_HI, rect),
     ] {
-        ops.push(Op::Sw {
-            value,
-            base: reg::T5,
-            at: at as i32,
-        });
+        ops.push(Op::sw(value, reg::T5, at as i32));
     }
     // Untagged, as tt-metal's multicast is: `noc.h`'s `async_write_multicast`
     // static_asserts "Mcasts with transaction id are not supported yet", and
@@ -11925,15 +9398,8 @@ fn emit_mcast_request(
     // field is written explicitly so a copy's tag on this initiator cannot be
     // inherited.
     let word = pool.take()?;
-    ops.push(Op::Li {
-        reg: word,
-        value: 0,
-    });
-    ops.push(Op::Sw {
-        value: word,
-        base: reg::T5,
-        at: initiator::PACKET_TAG as i32,
-    });
+    ops.push(Op::li(word, 0));
+    ops.push(Op::sw(word, reg::T5, initiator::PACKET_TAG as i32));
     for (value, at) in [
         (ctrl, initiator::CTRL),
         (len, initiator::AT_LEN_BE),
@@ -11941,11 +9407,7 @@ fn emit_mcast_request(
         (1, initiator::CMD_CTRL),
     ] {
         ops.push(Op::Li { reg: word, value });
-        ops.push(Op::Sw {
-            value: word,
-            base: reg::T5,
-            at: at as i32,
-        });
+        ops.push(Op::sw(word, reg::T5, at as i32));
     }
     // Accepted, not completed: the initiator is free for the next request.
     niu_wait_zero(ops, pool, reg::T5, initiator::CMD_CTRL as i32)?;
@@ -11989,11 +9451,7 @@ fn emit_pull_request(
         (initiator::RET_ADDR_MID, reg::ZERO),
         (initiator::RET_ADDR_HI, reg::T3),
     ] {
-        ops.push(Op::Sw {
-            value,
-            base: reg::T5,
-            at: at as i32,
-        });
+        ops.push(Op::sw(value, reg::T5, at as i32));
     }
     ops.push(Op::Increment { reg: reg::S5 });
     let word = pool.take()?;
@@ -12006,27 +9464,12 @@ fn emit_pull_request(
         (len, initiator::AT_LEN_BE),
     ] {
         ops.push(Op::Li { reg: word, value });
-        ops.push(Op::Sw {
-            value: word,
-            base: reg::T5,
-            at: at as i32,
-        });
+        ops.push(Op::sw(word, reg::T5, at as i32));
     }
-    ops.push(Op::Sw {
-        value: reg::ZERO,
-        base: reg::T5,
-        at: initiator::AT_DATA as i32,
-    });
+    ops.push(Op::sw(reg::ZERO, reg::T5, initiator::AT_DATA as i32));
     niu_wait_zero(ops, pool, reg::T5, initiator::CMD_CTRL as i32)?;
-    ops.push(Op::Li {
-        reg: word,
-        value: 1,
-    });
-    ops.push(Op::Sw {
-        value: word,
-        base: reg::T5,
-        at: initiator::CMD_CTRL as i32,
-    });
+    ops.push(Op::li(word, 1));
+    ops.push(Op::sw(word, reg::T5, initiator::CMD_CTRL as i32));
     pool.give(word);
     add_imm(ops, reg::T5, -bias);
     Ok(())
@@ -12066,11 +9509,7 @@ fn emit_atomic_increment(
         (initiator::RET_ADDR_MID, reg::ZERO),
         (initiator::RET_ADDR_HI, reg::T3),
     ] {
-        ops.push(Op::Sw {
-            value,
-            base: reg::T5,
-            at: at as i32,
-        });
+        ops.push(Op::sw(value, reg::T5, at as i32));
     }
     let len_be = AT_INCREMENT | (31 << 2) | ofs;
     for (value, at) in [
@@ -12084,18 +9523,10 @@ fn emit_atomic_increment(
         (1, initiator::CMD_CTRL),
     ] {
         ops.push(Op::Li { reg: word, value });
-        ops.push(Op::Sw {
-            value: word,
-            base: reg::T5,
-            at: at as i32,
-        });
+        ops.push(Op::sw(word, reg::T5, at as i32));
     }
     niu_wait_zero(ops, pool, reg::T5, initiator::CMD_CTRL as i32)?;
-    ops.push(Op::Lw {
-        reg: word,
-        base: reg::T5,
-        at: initiator::CMD_CTRL as i32,
-    });
+    ops.push(Op::lw(word, reg::T5, initiator::CMD_CTRL as i32));
     pool.give(word);
     add_imm(ops, reg::T5, -bias);
     Ok(())
@@ -12126,21 +9557,13 @@ impl RequestPlan {
             page: reg::S10,
             units: reg::S11,
         };
-        ops.push(Op::Lw {
-            reg: plan.page,
-            base: reg::A0,
-            at: block + crate::passes::mover::interleaved_page(),
-        });
-        ops.push(Op::Li {
-            reg: plan.units,
-            value: unit_bytes,
-        });
-        ops.push(Op::IArith {
-            op: IOp::Div,
-            d: plan.units,
-            a: plan.page,
-            b: plan.units,
-        });
+        ops.push(Op::lw(
+            plan.page,
+            reg::A0,
+            block + crate::passes::mover::interleaved_page(),
+        ));
+        ops.push(Op::li(plan.units, unit_bytes));
+        ops.push(Op::i_arith(IOp::Div, plan.units, plan.page, plan.units));
         plan
     }
 }
@@ -12211,65 +9634,20 @@ fn narrow_pair(
         c: u32,
     ) -> Result<(), ttStatus> {
         let thirty_two = pool.take()?;
-        ops.push(Op::Li {
-            reg: thirty_two,
-            value: 32,
-        });
+        ops.push(Op::li(thirty_two, 32));
         let row = pool.take()?;
-        ops.push(Op::IArith {
-            op: IOp::Rem,
-            d: row,
-            a: input,
-            b: thirty_two,
-        });
+        ops.push(Op::i_arith(IOp::Rem, row, input, thirty_two));
         let pair = pool.take()?;
-        ops.push(Op::Li {
-            reg: thirty_two,
-            value: 16,
-        });
-        ops.push(Op::IArith {
-            op: IOp::Div,
-            d: pair,
-            a: row,
-            b: thirty_two,
-        });
-        ops.push(Op::Li {
-            reg: thirty_two,
-            value: b,
-        });
-        ops.push(Op::IArith {
-            op: IOp::Mul,
-            d: out,
-            a: pair,
-            b: thirty_two,
-        });
+        ops.push(Op::li(thirty_two, 16));
+        ops.push(Op::i_arith(IOp::Div, pair, row, thirty_two));
+        ops.push(Op::li(thirty_two, b));
+        ops.push(Op::i_arith(IOp::Mul, out, pair, thirty_two));
         pool.give(pair);
-        ops.push(Op::Li {
-            reg: thirty_two,
-            value: 16,
-        });
-        ops.push(Op::IArith {
-            op: IOp::Rem,
-            d: row,
-            a: row,
-            b: thirty_two,
-        });
-        ops.push(Op::Li {
-            reg: thirty_two,
-            value: c,
-        });
-        ops.push(Op::IArith {
-            op: IOp::Mul,
-            d: row,
-            a: row,
-            b: thirty_two,
-        });
-        ops.push(Op::IArith {
-            op: IOp::Add,
-            d: out,
-            a: out,
-            b: row,
-        });
+        ops.push(Op::li(thirty_two, 16));
+        ops.push(Op::i_arith(IOp::Rem, row, row, thirty_two));
+        ops.push(Op::li(thirty_two, c));
+        ops.push(Op::i_arith(IOp::Mul, row, row, thirty_two));
+        ops.push(Op::i_arith(IOp::Add, out, out, row));
         pool.give(row);
         pool.give(thirty_two);
         Ok(())
@@ -12281,30 +9659,14 @@ fn narrow_pair(
     // multiply (see [`interleaved_address`]).
     let page_index = pool.take()?;
     let thirty_two = pool.take()?;
-    ops.push(Op::Li {
-        reg: thirty_two,
-        value: 32,
-    });
-    ops.push(Op::IArith {
-        op: IOp::Div,
-        d: page_index,
-        a: value,
-        b: thirty_two,
-    });
+    ops.push(Op::li(thirty_two, 32));
+    ops.push(Op::i_arith(IOp::Div, page_index, value, thirty_two));
     pool.give(thirty_two);
     let within = pool.take()?;
     row_within(ops, pool, value, within, 2 * face, row_bytes)?;
     let second = pool.take()?;
-    ops.push(Op::Li {
-        reg: second,
-        value: face,
-    });
-    ops.push(Op::IArith {
-        op: IOp::Add,
-        d: second,
-        a: within,
-        b: second,
-    });
+    ops.push(Op::li(second, face));
+    ops.push(Op::i_arith(IOp::Add, second, within, second));
     // The cb side's offset counts rows. Fold it into one byte offset from the
     // buffer's base: `page * page_bytes + row_byte`. A tile page holds 32 rows,
     // a row page one. Keeping it in one register leaves the mover's pool as
@@ -12315,47 +9677,18 @@ fn narrow_pair(
         Some(counter) => {
             if rows_per_page == 1 {
                 let s = pool.take()?;
-                ops.push(Op::Li {
-                    reg: s,
-                    value: page_bytes,
-                });
-                ops.push(Op::IArith {
-                    op: IOp::Mul,
-                    d: cb_reg,
-                    a: counter,
-                    b: s,
-                });
+                ops.push(Op::li(s, page_bytes));
+                ops.push(Op::i_arith(IOp::Mul, cb_reg, counter, s));
                 pool.give(s);
             } else {
                 row_within(ops, pool, counter, cb_reg, 2 * face, row_bytes)?;
                 let d = pool.take()?;
                 let s = pool.take()?;
-                ops.push(Op::Li {
-                    reg: s,
-                    value: rows_per_page,
-                });
-                ops.push(Op::IArith {
-                    op: IOp::Div,
-                    d: d,
-                    a: counter,
-                    b: s,
-                });
-                ops.push(Op::Li {
-                    reg: s,
-                    value: page_bytes,
-                });
-                ops.push(Op::IArith {
-                    op: IOp::Mul,
-                    d: d,
-                    a: d,
-                    b: s,
-                });
-                ops.push(Op::IArith {
-                    op: IOp::Add,
-                    d: cb_reg,
-                    a: cb_reg,
-                    b: d,
-                });
+                ops.push(Op::li(s, rows_per_page));
+                ops.push(Op::i_arith(IOp::Div, d, counter, s));
+                ops.push(Op::li(s, page_bytes));
+                ops.push(Op::i_arith(IOp::Mul, d, d, s));
+                ops.push(Op::i_arith(IOp::Add, cb_reg, cb_reg, d));
                 pool.give(s);
                 pool.give(d);
             }
@@ -12371,10 +9704,7 @@ fn narrow_pair(
                     .saturating_mul(page_bytes)
                     .saturating_add(within)
             };
-            ops.push(Op::Li {
-                reg: cb_reg,
-                value: byte,
-            });
+            ops.push(Op::li(cb_reg, byte));
         }
     }
     emit_request(
@@ -12395,20 +9725,15 @@ fn narrow_pair(
     // The second half: the next face on the parameter side, and the next face's
     // row (or the elements after the first sixteen) on the cb side.
     let step = pool.take()?;
-    ops.push(Op::Li {
-        reg: step,
-        value: if page_unit == RegShape::Tile {
+    ops.push(Op::li(
+        step,
+        if page_unit == RegShape::Tile {
             face
         } else {
             half
         },
-    });
-    ops.push(Op::IArith {
-        op: IOp::Add,
-        d: cb_reg,
-        a: cb_reg,
-        b: step,
-    });
+    ));
+    ops.push(Op::i_arith(IOp::Add, cb_reg, cb_reg, step));
     pool.give(step);
     emit_request(
         ops,
@@ -12476,22 +9801,18 @@ fn interleaved_address(
         Some(plan) => (plan.page, true),
         None => {
             let page_bytes = pool.take()?;
-            ops.push(Op::Lw {
-                reg: page_bytes,
-                base: reg::A0,
-                at: block + crate::passes::mover::interleaved_page(),
-            });
+            ops.push(Op::lw(
+                page_bytes,
+                reg::A0,
+                block + crate::passes::mover::interleaved_page(),
+            ));
             (page_bytes, false)
         }
     };
     // The channel count is one word of the launch head, shared by every
     // parameter, not a per-tensor block word.
     let banks = pool.take()?;
-    ops.push(Op::Lw {
-        reg: banks,
-        base: reg::A0,
-        at: crate::passes::mover::ARG_BANKS,
-    });
+    ops.push(Op::lw(banks, reg::A0, crate::passes::mover::ARG_BANKS));
     // The tensor page and the byte inside it.
     let (page_id, inside, owned) = match within {
         // A narrow row names its page and its place inside it already.
@@ -12503,49 +9824,18 @@ fn interleaved_address(
                 Some(plan) => plan.units,
                 None => {
                     let units = pool.take()?;
-                    ops.push(Op::Li {
-                        reg: units,
-                        value: unit_bytes,
-                    });
-                    ops.push(Op::IArith {
-                        op: IOp::Div,
-                        d: units,
-                        a: page_bytes,
-                        b: units,
-                    });
+                    ops.push(Op::li(units, unit_bytes));
+                    ops.push(Op::i_arith(IOp::Div, units, page_bytes, units));
                     units
                 }
             };
             let page_id = pool.take()?;
-            ops.push(Op::IArith {
-                op: IOp::Div,
-                d: page_id,
-                a: index,
-                b: units,
-            });
+            ops.push(Op::i_arith(IOp::Div, page_id, index, units));
             let inside = pool.take()?;
-            ops.push(Op::IArith {
-                op: IOp::Mul,
-                d: inside,
-                a: page_id,
-                b: units,
-            });
-            ops.push(Op::IArith {
-                op: IOp::Sub,
-                d: inside,
-                a: index,
-                b: inside,
-            });
-            ops.push(Op::Li {
-                reg: units,
-                value: unit_bytes,
-            });
-            ops.push(Op::IArith {
-                op: IOp::Mul,
-                d: inside,
-                a: inside,
-                b: units,
-            });
+            ops.push(Op::i_arith(IOp::Mul, inside, page_id, units));
+            ops.push(Op::i_arith(IOp::Sub, inside, index, inside));
+            ops.push(Op::li(units, unit_bytes));
+            ops.push(Op::i_arith(IOp::Mul, inside, inside, units));
             // A planned `units` register belongs to the plan, not the pool.
             if plan.is_none() {
                 pool.give(units);
@@ -12557,34 +9847,14 @@ fn interleaved_address(
     // (page % banks), then the stripe's offset in the channel.
     let stripe = pool.take()?;
     let bank = pool.take()?;
-    ops.push(Op::IArith {
-        op: IOp::Rem,
-        d: bank,
-        a: page_id,
-        b: banks,
-    });
-    ops.push(Op::IArith {
-        op: IOp::Div,
-        d: stripe,
-        a: page_id,
-        b: banks,
-    });
+    ops.push(Op::i_arith(IOp::Rem, bank, page_id, banks));
+    ops.push(Op::i_arith(IOp::Div, stripe, page_id, banks));
     // `stripe` becomes the in-channel byte offset in place: `*= page_bytes`,
     // then `+= inside`. Reusing it is what keeps this vector one register
     // short of the mover pool's limit, which a request's command-buffer base
     // needs.
-    ops.push(Op::IArith {
-        op: IOp::Mul,
-        d: stripe,
-        a: stripe,
-        b: page_bytes,
-    });
-    ops.push(Op::IArith {
-        op: IOp::Add,
-        d: stripe,
-        a: stripe,
-        b: inside,
-    });
+    ops.push(Op::i_arith(IOp::Mul, stripe, stripe, page_bytes));
+    ops.push(Op::i_arith(IOp::Add, stripe, stripe, inside));
     // The page, its inside byte, the argument page and the bank count are
     // spent; only the channel and the in-channel offset remain. A planned
     // page register belongs to the plan, not the pool.
@@ -12600,41 +9870,15 @@ fn interleaved_address(
     // `4 * bank` from A0; the low word is the tensor's one base plus the
     // in-bank offset.
     let four = pool.take()?;
-    ops.push(Op::Li {
-        reg: four,
-        value: 4,
-    });
-    ops.push(Op::IArith {
-        op: IOp::Mul,
-        d: bank,
-        a: bank,
-        b: four,
-    });
-    ops.push(Op::IArith {
-        op: IOp::Add,
-        d: bank,
-        a: reg::A0,
-        b: bank,
-    });
+    ops.push(Op::li(four, 4));
+    ops.push(Op::i_arith(IOp::Mul, bank, bank, four));
+    ops.push(Op::i_arith(IOp::Add, bank, reg::A0, bank));
     pool.give(four);
     let hi = pool.take()?;
-    ops.push(Op::Lw {
-        reg: hi,
-        base: bank,
-        at: 0,
-    });
+    ops.push(Op::lw(hi, bank, 0));
     let lo = pool.take()?;
-    ops.push(Op::Lw {
-        reg: lo,
-        base: reg::A0,
-        at: block,
-    });
-    ops.push(Op::IArith {
-        op: IOp::Add,
-        d: lo,
-        a: lo,
-        b: stripe,
-    });
+    ops.push(Op::lw(lo, reg::A0, block));
+    ops.push(Op::i_arith(IOp::Add, lo, lo, stripe));
     pool.give(bank);
     pool.give(stripe);
     Ok((lo, hi))
@@ -12650,22 +9894,9 @@ fn push_cb_base(ops: &mut Vec<Op>, pool: &mut Pool, cb: Cb) -> Result<u8, ttStat
     let base = pool.take()?;
     let size = pool.take()?;
     let at = (u32::from(cb.0) * STRIDE) as i32;
-    ops.push(Op::Lw {
-        reg: base,
-        base: reg::A6,
-        at: at + LIMIT,
-    });
-    ops.push(Op::Lw {
-        reg: size,
-        base: reg::A6,
-        at: at + SIZE,
-    });
-    ops.push(Op::IArith {
-        op: IOp::Sub,
-        d: base,
-        a: base,
-        b: size,
-    });
+    ops.push(Op::lw(base, reg::A6, at + LIMIT));
+    ops.push(Op::lw(size, reg::A6, at + SIZE));
+    ops.push(Op::i_arith(IOp::Sub, base, base, size));
     pool.give(size);
     Ok(base)
 }
@@ -12696,16 +9927,8 @@ fn expand_block_addr(
                 .ok_or(ttStatus::TT_ERROR_PARAM_OFFSET_OVERFLOW)?;
             if bytes != 0 {
                 let at = pool.take()?;
-                ops.push(Op::Li {
-                    reg: at,
-                    value: bytes,
-                });
-                ops.push(Op::IArith {
-                    op: IOp::Add,
-                    d: addr,
-                    a: addr,
-                    b: at,
-                });
+                ops.push(Op::li(at, bytes));
+                ops.push(Op::i_arith(IOp::Add, addr, addr, at));
                 pool.give(at);
             }
         }
@@ -12724,22 +9947,9 @@ fn expand_block_addr(
                 cbs,
             )?;
             let scale = pool.take()?;
-            ops.push(Op::Li {
-                reg: scale,
-                value: page_bytes,
-            });
-            ops.push(Op::IArith {
-                op: IOp::Mul,
-                d: index,
-                a: index,
-                b: scale,
-            });
-            ops.push(Op::IArith {
-                op: IOp::Add,
-                d: addr,
-                a: addr,
-                b: index,
-            });
+            ops.push(Op::li(scale, page_bytes));
+            ops.push(Op::i_arith(IOp::Mul, index, index, scale));
+            ops.push(Op::i_arith(IOp::Add, addr, addr, index));
             pool.give(scale);
             pool.give(index);
         }
@@ -12810,12 +10020,7 @@ fn emit_request(
     // page of that buffer.
     let page = push_cb_base(ops, pool, cb)?;
     if let Some(offset) = cb_offset {
-        ops.push(Op::IArith {
-            op: IOp::Add,
-            d: page,
-            a: page,
-            b: offset,
-        });
+        ops.push(Op::i_arith(IOp::Add, page, page, offset));
     }
     // The page a block's copy fills, as a byte offset from the reservation's
     // base: `copy 32,32 %ba [3]` fills page 3. It is added here rather than
@@ -12823,16 +10028,8 @@ fn emit_request(
     // are being resolved, which is where the mover's pool is tightest.
     if let Some(bytes) = cb_page {
         let step = pool.take()?;
-        ops.push(Op::Li {
-            reg: step,
-            value: bytes,
-        });
-        ops.push(Op::IArith {
-            op: IOp::Add,
-            d: page,
-            a: page,
-            b: step,
-        });
+        ops.push(Op::li(step, bytes));
+        ops.push(Op::i_arith(IOp::Add, page, page, step));
         pool.give(step);
     }
     // The page a block's copy fills, when the index is a loop value: the page
@@ -12841,12 +10038,7 @@ fn emit_request(
     // exactly this way (`cb_reserve_back(in0_block_num_tiles)` then one
     // `noc_async_read_page` per tile, `reader_bmm_tile_layout.cpp`).
     if let Some(offset) = cb_page_reg {
-        ops.push(Op::IArith {
-            op: IOp::Add,
-            d: page,
-            a: page,
-            b: offset,
-        });
+        ops.push(Op::i_arith(IOp::Add, page, page, offset));
     }
     // `TARG_ADDR` is the request's source and `RET_ADDR` its destination: a
     // read has the parameter as source and L1 as destination, a write the other
@@ -12871,11 +10063,7 @@ fn emit_request(
         ]
     };
     for (at, value) in stores {
-        ops.push(Op::Sw {
-            value,
-            base: reg::T5,
-            at: at as i32,
-        });
+        ops.push(Op::sw(value, reg::T5, at as i32));
     }
     pool.give(lo);
     pool.give(hi);
@@ -12894,30 +10082,12 @@ fn emit_request(
         (bytes, initiator::AT_LEN_BE),
     ];
     for (word, at) in words {
-        ops.push(Op::Li {
-            reg: page,
-            value: word,
-        });
-        ops.push(Op::Sw {
-            value: page,
-            base: reg::T5,
-            at: at as i32,
-        });
+        ops.push(Op::li(page, word));
+        ops.push(Op::sw(page, reg::T5, at as i32));
     }
-    ops.push(Op::Sw {
-        value: reg::ZERO,
-        base: reg::T5,
-        at: initiator::AT_DATA as i32,
-    });
-    ops.push(Op::Li {
-        reg: page,
-        value: 1,
-    });
-    ops.push(Op::Sw {
-        value: page,
-        base: reg::T5,
-        at: initiator::CMD_CTRL as i32,
-    });
+    ops.push(Op::sw(reg::ZERO, reg::T5, initiator::AT_DATA as i32));
+    ops.push(Op::li(page, 1));
+    ops.push(Op::sw(page, reg::T5, initiator::CMD_CTRL as i32));
     // The request is not waited for here: the cb's circular-buffer operation ([`drain_niu`]) is
     // where the page changes hands, so a block's requests are in flight
     // together (tt-metal's `reader_bmm_tile_layout.cpp`: issue a block, one
@@ -12977,11 +10147,7 @@ fn emit_request_quasar(
     ) -> Result<(), ttStatus> {
         let tmp = pool.take()?;
         ops.push(Op::Li { reg: tmp, value });
-        ops.push(Op::CmdbufWrReg {
-            buffer,
-            register,
-            value: tmp,
-        });
+        ops.push(Op::cmdbuf_wr_reg(buffer, register, tmp));
         pool.give(tmp);
         Ok(())
     }
@@ -13008,12 +10174,7 @@ fn emit_request_quasar(
     let (lo, hi) = interleaved_address(ops, pool, block, page, bytes, within, None)?;
     let page = push_cb_base(ops, pool, cb)?;
     if let Some(offset) = cb_offset {
-        ops.push(Op::IArith {
-            op: IOp::Add,
-            d: page,
-            a: page,
-            b: offset,
-        });
+        ops.push(Op::i_arith(IOp::Add, page, page, offset));
     }
     // This tile's packed coordinate, which a transaction names as its local
     // end. `t3` is the mover's reserved coordinate register — the same one
@@ -13035,21 +10196,14 @@ fn emit_request_quasar(
         (register::DEST_ADDR, dst_addr),
         (register::DEST_COORD, dst_coord),
     ] {
-        ops.push(Op::CmdbufWrReg {
-            buffer,
-            register,
-            value,
-        });
+        ops.push(Op::cmdbuf_wr_reg(buffer, register, value));
     }
     pool.give(lo);
     pool.give(hi);
     staged(ops, pool, buffer, register::LEN_BYTES, bytes)?;
     ops.push(Op::CmdbufIssue { buffer });
     // The hardware has taken the request: wait for the transfer to land.
-    ops.push(Op::RoccPoll {
-        write: !inbound,
-        reg: page,
-    });
+    ops.push(Op::rocc_poll(!inbound, page));
     pool.give(page);
     Ok(())
 }
@@ -13080,13 +10234,11 @@ fn drain_niu(m: &mut Kernel, core: Core) {
         // `drain` waits on. The barrier completes on either; the level is
         // trusted only after being seen non-zero, because zero is also its
         // pre-issue value.
-        Core::Writer => Op::NiuWritesFlushed {
-            acked: tt_isa::arch::blackhole::noc::niu::WR_ACK_RECEIVED as i32,
-            issued: reg::S5,
-            outstanding: tt_isa::arch::blackhole::noc::niu::reqs_outstanding(
-                crate::passes::mover::TXN,
-            ) as i32,
-        },
+        Core::Writer => Op::niu_writes_flushed(
+            tt_isa::arch::blackhole::noc::niu::WR_ACK_RECEIVED as i32,
+            reg::S5,
+            tt_isa::arch::blackhole::noc::niu::reqs_outstanding(crate::passes::mover::TXN) as i32,
+        ),
         Core::Unpack | Core::Math | Core::Pack => {
             unreachable!("the cb operations belong to the two movers")
         }
@@ -13271,127 +10423,55 @@ fn cast_lanes(from: DType, to: DType, a: LReg, d: LReg, t: LReg) -> Result<Vec<O
             // Two's complement to sign-magnitude, then sign-magnitude to FP32
             // (round to nearest even) -- the pair tt-metal's
             // `_calculate_typecast_int32_to_fp32_` splits into abs/cast/setsgn.
-            out.push(Op::SfpCast {
-                mod1: CAST_INT32_TO_SM32,
-                a,
-                d: t,
-            });
-            out.push(Op::SfpCast {
-                mod1: CAST_INT32_TO_FP32_RNE,
-                a: t,
-                d,
-            });
+            out.push(Op::sfp_cast(CAST_INT32_TO_SM32, a, t));
+            out.push(Op::sfp_cast(CAST_INT32_TO_FP32_RNE, t, d));
         }
         (DType::F32, DType::I32) => {
             // The exponent's lane flags decide which lanes saturate, so the
             // condition mask is on for the whole sequence.
-            out.push(Op::SfpEncc {
-                first: 3,
-                second: 0,
-                mod1: MASK_ON,
-            });
+            out.push(Op::sfp_encc(3, 0, MASK_ON));
             out.push(Op::LaneConst { lreg: d, bits: 0 });
-            out.push(Op::SfpExexp {
-                mod1: EXEXP_CC_SGN_COMP,
-                a,
-                d: t,
-            });
+            out.push(Op::sfp_exexp(EXEXP_CC_SGN_COMP, a, t));
             // Saturated lanes keep `INT_MIN` (`0x8000_0000`).
-            out.push(Op::LaneConst {
-                lreg: d,
-                bits: 0x8000_0000,
-            });
-            out.push(Op::SfpIadd {
-                imm: (-31i32 & 0xfff) as u32,
-                a: t,
-                d: t,
-                mod1: IADD_ARG_IMM,
-            });
-            out.push(Op::SfpIadd {
-                imm: 8,
-                a: t,
-                d: t,
-                mod1: IADD_ARG_IMM | IADD_CC_NONE,
-            });
+            out.push(Op::lane_const(d, 0x8000_0000));
+            out.push(Op::sfp_iadd((-31i32 & 0xfff) as u32, t, t, IADD_ARG_IMM));
+            out.push(Op::sfp_iadd(8, t, t, IADD_ARG_IMM | IADD_CC_NONE));
             out.push(Op::SfpExman { mod1: 0, a, d });
-            out.push(Op::SfpShft {
-                mod1: 0,
-                amount: t,
-                a: d,
-                d,
-            });
-            out.push(Op::SfpEncc {
-                first: 0,
-                second: 0,
-                mod1: ENCC_ALL,
-            });
+            out.push(Op::sfp_shft(0, t, d, d));
+            out.push(Op::sfp_encc(0, 0, ENCC_ALL));
             out.push(Op::SfpSetcc { mod1: 0, a });
-            out.push(Op::SfpIadd {
-                imm: 0,
-                a: zero,
+            out.push(Op::sfp_iadd(
+                0,
+                zero,
                 d,
-                mod1: IADD_2SCOMP_LREG_DST | IADD_CC_NONE,
-            });
-            out.push(Op::SfpEncc {
-                first: 2,
-                second: 0,
-                mod1: MASK_ON,
-            });
+                IADD_2SCOMP_LREG_DST | IADD_CC_NONE,
+            ));
+            out.push(Op::sfp_encc(2, 0, MASK_ON));
         }
         (DType::Bool, DType::I32) | (DType::Bool, DType::F32) => {
             // A comparison's true has the sign bit set and its false is zero,
             // so a logical shift by 31 is the C value: one or zero. A negative
             // amount in the lane is a right shift.
-            out.push(Op::LaneConst {
-                lreg: t,
-                bits: (-31i32) as u32,
-            });
-            out.push(Op::SfpShft {
-                mod1: 0,
-                amount: t,
-                a,
-                d,
-            });
+            out.push(Op::lane_const(t, (-31i32) as u32));
+            out.push(Op::sfp_shft(0, t, a, d));
             if to == DType::F32 {
-                out.push(Op::SfpCast {
-                    mod1: CAST_INT32_TO_FP32_RNE,
-                    a: d,
-                    d,
-                });
+                out.push(Op::sfp_cast(CAST_INT32_TO_FP32_RNE, d, d));
             }
         }
         (_, DType::Bool) => {
             // `x != 0`, with `-1.0f` as the true a comparison writes.
-            out.push(Op::SfpEncc {
-                first: 3,
-                second: 0,
-                mod1: MASK_ON,
-            });
+            out.push(Op::sfp_encc(3, 0, MASK_ON));
             let cond = if from == DType::F32 {
                 // `|x|` first: `-0.0` is zero and a NaN is not.
-                out.push(Op::UnarySfp {
-                    op: UnarySfpOp::Abs,
-                    a,
-                    d: t,
-                });
+                out.push(Op::unary_sfp(UnarySfpOp::Abs, a, t));
                 t
             } else {
                 a
             };
             out.push(Op::SfpMov { a: zero, d });
-            out.push(Op::SfpSetcc {
-                mod1: SETCC_NE0,
-                a: cond,
-            });
-            out.push(Op::LaneConst {
-                lreg: d,
-                bits: 0xbf80_0000,
-            });
-            out.push(Op::SfpEncc {
-                first: 2,
-                second: 0,
-                mod1: MASK_ON,
-            });
+            out.push(Op::sfp_setcc(SETCC_NE0, cond));
+            out.push(Op::lane_const(d, 0xbf80_0000));
+            out.push(Op::sfp_encc(2, 0, MASK_ON));
         }
         (DType::Tf32, _) | (_, DType::Tf32) => {
             let _ = (a, d, t);
@@ -13696,15 +10776,15 @@ fn mvmul_group(role: &mut Vec<Op>, reg: Dst, at: u32, b_transpose: bool, lofi: b
     // (they are the same word -- `MVMUL` with `ADDR_MOD_1`), so the product is
     // their terminal's word alone, which clears the counter again.
     if lofi {
-        role.push(Op::Mvmul {
+        role.push(Op::mvmul(
             reg,
             at,
-            addr_mod: MATMUL_AM_HALF,
-            flip_a: false,
-            flip_b: false,
+            MATMUL_AM_HALF,
+            false,
+            false,
             b_transpose,
-            src_banks: 3,
-        });
+            3,
+        ));
         return;
     }
     for half in 0..2u32 {
@@ -13715,15 +10795,15 @@ fn mvmul_group(role: &mut Vec<Op>, reg: Dst, at: u32, b_transpose: bool, lofi: b
             } else {
                 MATMUL_AM_PHASE
             };
-            role.push(Op::Mvmul {
+            role.push(Op::mvmul(
                 reg,
-                at: at + 8 * half,
+                at + 8 * half,
                 addr_mod,
-                flip_a: false,
-                flip_b: false,
+                false,
+                false,
                 b_transpose,
-                src_banks: 3,
-            });
+                3,
+            ));
         }
     }
 }
@@ -13794,24 +10874,10 @@ fn matmul_tile_mop(
     if first {
         m.push(
             Core::Unpack,
-            Op::Setadczw {
-                w0: Some(0),
-                w1: Some(0),
-                u0: true,
-                u1: true,
-                z0: Some(0),
-                z1: Some(0),
-            },
+            Op::setadczw(true, true, Some(0), Some(0), Some(0), Some(0)),
         );
         for unit in [0u8, 1u8] {
-            m.push(
-                Core::Unpack,
-                Op::SetadcxWord {
-                    unit,
-                    first: 0,
-                    count: TILE_ELEMENTS,
-                },
-            );
+            m.push(Core::Unpack, Op::setadcx_word(unit, 0, TILE_ELEMENTS));
         }
         for (unit, dtype, haloize) in [(1u8, dt_a, false), (0u8, dt_b, b_transpose)] {
             // `configure_unpack_AB` (`cunpack_common.h:799-812`), as the block
@@ -13820,25 +10886,18 @@ fn matmul_tile_mop(
             unpack_config_cached(
                 m,
                 &mut cfg_cache,
-                Op::UnpackConfig {
+                Op::unpack_config(
                     unit,
-                    to_src: true,
+                    true,
                     dtype,
                     haloize,
-                    add_dest_cntr: unit == 0,
-                    ch1_z_stride: dtype.bytes() * FACE_ELEMENTS,
-                },
+                    unit == 0,
+                    dtype.bytes() * FACE_ELEMENTS,
+                ),
             );
         }
     }
-    m.push(
-        Core::Unpack,
-        Op::UnpacrWord {
-            unit: 1,
-            flip: true,
-            addr_mode: 0,
-        },
-    );
+    m.push(Core::Unpack, Op::unpacr_word(1, true, 0));
     m.push(
         Core::Unpack,
         Op::Mop {
@@ -13871,17 +10930,7 @@ fn matmul_tile_mop(
     // `llk_math_matmul.h:1022-1032`; `ct_dim >= rt_dim` reuses `SrcA`, so
     // `SrcB` is the bank released here and the template's end op released
     // `SrcA`).
-    m.push(
-        Core::Math,
-        Op::Setrwc {
-            src_a: 0,
-            src_b: 0,
-            dst: 0,
-            flip_src_a: false,
-            flip_src_b: true,
-            dst_cr: false,
-        },
-    );
+    m.push(Core::Math, Op::setrwc(0, 0, 0, false, true, false));
     // `DEST_TARGET` outlives the run, and every op whose rows are baked
     // expects the section start — that is what each such op's init does in
     // tt-metal (`set_dest_section_base<DstStart::StartZero>`,
@@ -13889,10 +10938,7 @@ fn matmul_tile_mop(
     // lane store or fill would land one tile further on.
     m.push(
         Core::Math,
-        Op::ThreadWord {
-            addr: DEST_TARGET_REG_CFG_MATH_OFFSET,
-            value: 0,
-        },
+        Op::thread_word(DEST_TARGET_REG_CFG_MATH_OFFSET, 0),
     );
     if finish {
         matmul_finish(m, cb_a, stage_a, cb_b, stage_b);
@@ -13955,14 +11001,14 @@ fn matmul_block_mop(
         unpack_config_cached(
             m,
             &mut cfg_cache,
-            Op::UnpackConfig {
+            Op::unpack_config(
                 unit,
-                to_src: true,
+                true,
                 dtype,
                 haloize,
-                add_dest_cntr: unit == 0,
-                ch1_z_stride: dtype.bytes() * FACE_ELEMENTS,
-            },
+                unit == 0,
+                dtype.bytes() * FACE_ELEMENTS,
+            ),
         );
     }
     // One RISC-V loop over the k steps in tt-metal's own order: `for k` outer,
@@ -13981,40 +11027,15 @@ fn matmul_block_mop(
             let i = u32::try_from(i).map_err(|_| ttStatus::TT_INTERNAL_BUG)?;
             m.push(
                 Core::Unpack,
-                Op::Li {
-                    reg: *reg,
-                    value: (page_a + i * a_k * page_bytes_a) / 16,
-                },
+                Op::li(*reg, (page_a + i * a_k * page_bytes_a) / 16),
             );
             if let Some(base) = extra_a {
-                m.push(
-                    Core::Unpack,
-                    Op::IArith {
-                        op: IOp::Add,
-                        d: *reg,
-                        a: *reg,
-                        b: base,
-                    },
-                );
+                m.push(Core::Unpack, Op::i_arith(IOp::Add, *reg, *reg, base));
             }
         }
-        m.push(
-            Core::Unpack,
-            Op::Li {
-                reg: reg_b,
-                value: page_b / 16,
-            },
-        );
+        m.push(Core::Unpack, Op::li(reg_b, page_b / 16));
         if let Some(base) = extra_b {
-            m.push(
-                Core::Unpack,
-                Op::IArith {
-                    op: IOp::Add,
-                    d: reg_b,
-                    a: reg_b,
-                    b: base,
-                },
-            );
+            m.push(Core::Unpack, Op::i_arith(IOp::Add, reg_b, reg_b, base));
         }
         // The address counters and the x run are the block's *init*, once,
         // before the first `UNPACR`: `_llk_unpack_AB_matmul_init_` writes
@@ -14026,24 +11047,10 @@ fn matmul_block_mop(
         // the first half of the block.
         m.push(
             Core::Unpack,
-            Op::Setadczw {
-                w0: Some(0),
-                w1: Some(0),
-                u0: true,
-                u1: true,
-                z0: Some(0),
-                z1: Some(0),
-            },
+            Op::setadczw(true, true, Some(0), Some(0), Some(0), Some(0)),
         );
         for unit in [0u8, 1u8] {
-            m.push(
-                Core::Unpack,
-                Op::SetadcxWord {
-                    unit,
-                    first: 0,
-                    count: TILE_ELEMENTS,
-                },
-            );
+            m.push(Core::Unpack, Op::setadcx_word(unit, 0, TILE_ELEMENTS));
         }
         // `_llk_math_matmul_init_` ends by resetting every counter
         // (`math::reset_counters(p_setrwc::SET_ABD_F)`, `llk_math_matmul.h:898`),
@@ -14053,30 +11060,14 @@ fn matmul_block_mop(
         // on: the zero fill's `SFPSTORE`s advance the Dest counter by their
         // address-mode increment, which a previous launch's `ADDR_MOD` writes
         // have already set.
-        m.push(
-            Core::Math,
-            Op::Setrwc {
-                src_a: 0,
-                src_b: 0,
-                dst: 0,
-                flip_src_a: false,
-                flip_src_b: false,
-                dst_cr: false,
-            },
-        );
+        m.push(Core::Math, Op::setrwc(0, 0, 0, false, false, false));
         for role in [Core::Unpack, Core::Math, Core::Pack] {
             m.push(role, Op::Loop { count: a_k });
         }
         for (row, reg_a) in row_regs.iter().enumerate() {
             let row = u32::try_from(row).map_err(|_| ttStatus::TT_INTERNAL_BUG)?;
             let mut base_cache: [Option<(Cb, u32, Option<u8>)>; 2] = [None, None];
-            m.push(
-                Core::Unpack,
-                Op::SemPollBelow {
-                    sem: SEM_UNPACK_SYNC,
-                    bound: 2,
-                },
-            );
+            m.push(Core::Unpack, Op::sem_poll_below(SEM_UNPACK_SYNC, 2));
             unpack_bases_together(
                 m,
                 &mut base_cache,
@@ -14088,20 +11079,8 @@ fn matmul_block_mop(
             // The `SemGet` after the MOP (`:410`) returns it; without the post
             // the get underflows the four-bit counter to 15 and the next
             // `wait_for_next_context(2)` waits forever.
-            m.push(
-                Core::Unpack,
-                Op::SemPost {
-                    sem: SEM_UNPACK_SYNC,
-                },
-            );
-            m.push(
-                Core::Unpack,
-                Op::UnpacrWord {
-                    unit: 1,
-                    flip: true,
-                    addr_mode: 0,
-                },
-            );
+            m.push(Core::Unpack, Op::sem_post(SEM_UNPACK_SYNC));
+            m.push(Core::Unpack, Op::unpacr_word(1, true, 0));
             m.push(
                 Core::Unpack,
                 Op::Mop {
@@ -14110,18 +11089,11 @@ fn matmul_block_mop(
                     mask_lo: 0,
                 },
             );
-            m.push(
-                Core::Unpack,
-                Op::SemGet {
-                    sem: SEM_UNPACK_SYNC,
-                },
-            );
+            m.push(Core::Unpack, Op::sem_get(SEM_UNPACK_SYNC));
             for j in 0..n_tiles {
                 m.push(
                     Core::Math,
-                    Op::SetDstTarget {
-                        reg: acc_regs[usize::from((row * n_tiles + j) as u16)],
-                    },
+                    Op::set_dst_target(acc_regs[usize::from((row * n_tiles + j) as u16)]),
                 );
                 m.push(
                     Core::Math,
@@ -14132,52 +11104,17 @@ fn matmul_block_mop(
                     },
                 );
             }
-            m.push(
-                Core::Math,
-                Op::Setrwc {
-                    src_a: 0,
-                    src_b: 0,
-                    dst: 0,
-                    flip_src_a: false,
-                    flip_src_b: true,
-                    dst_cr: false,
-                },
-            );
+            m.push(Core::Math, Op::setrwc(0, 0, 0, false, true, false));
         }
-        m.push(
-            Core::Unpack,
-            Op::Li {
-                reg: reg_step,
-                value: page_bytes_a / 16,
-            },
-        );
+        m.push(Core::Unpack, Op::li(reg_step, page_bytes_a / 16));
         for reg in &row_regs {
-            m.push(
-                Core::Unpack,
-                Op::IArith {
-                    op: IOp::Add,
-                    d: *reg,
-                    a: *reg,
-                    b: reg_step,
-                },
-            );
+            m.push(Core::Unpack, Op::i_arith(IOp::Add, *reg, *reg, reg_step));
         }
         m.push(
             Core::Unpack,
-            Op::Li {
-                reg: reg_step,
-                value: (n_tiles * page_bytes_b) / 16,
-            },
+            Op::li(reg_step, (n_tiles * page_bytes_b) / 16),
         );
-        m.push(
-            Core::Unpack,
-            Op::IArith {
-                op: IOp::Add,
-                d: reg_b,
-                a: reg_b,
-                b: reg_step,
-            },
-        );
+        m.push(Core::Unpack, Op::i_arith(IOp::Add, reg_b, reg_b, reg_step));
         for role in [Core::Unpack, Core::Math, Core::Pack] {
             m.push(role, Op::EndLoop);
         }
@@ -14200,52 +11137,18 @@ fn matmul_block_mop(
                 // (`llk_unpack_AB_matmul.h:389-460`). The hardware has two config
                 // contexts; without the credit a third pair overwrites one whose
                 // `UNPACR`s are still in flight.
-                m.push(
-                    Core::Unpack,
-                    Op::SemPollBelow {
-                        sem: SEM_UNPACK_SYNC,
-                        bound: 2,
-                    },
-                );
+                m.push(Core::Unpack, Op::sem_poll_below(SEM_UNPACK_SYNC, 2));
                 // A fresh base cache per step: with the page offset in a register
                 // the pair is the same tuple on every step, and a shared cache
                 // would skip the write after the first.
                 let mut base_cache: [Option<(Cb, u32, Option<u8>)>; 2] = [None, None];
-                m.push(
-                    Core::Unpack,
-                    Op::Li {
-                        reg: reg::A3,
-                        value: pa / 16,
-                    },
-                );
+                m.push(Core::Unpack, Op::li(reg::A3, pa / 16));
                 if let Some(base) = extra_a {
-                    m.push(
-                        Core::Unpack,
-                        Op::IArith {
-                            op: IOp::Add,
-                            d: reg::A3,
-                            a: reg::A3,
-                            b: base,
-                        },
-                    );
+                    m.push(Core::Unpack, Op::i_arith(IOp::Add, reg::A3, reg::A3, base));
                 }
-                m.push(
-                    Core::Unpack,
-                    Op::Li {
-                        reg: reg::A4,
-                        value: pb / 16,
-                    },
-                );
+                m.push(Core::Unpack, Op::li(reg::A4, pb / 16));
                 if let Some(base) = extra_b {
-                    m.push(
-                        Core::Unpack,
-                        Op::IArith {
-                            op: IOp::Add,
-                            d: reg::A4,
-                            a: reg::A4,
-                            b: base,
-                        },
-                    );
+                    m.push(Core::Unpack, Op::i_arith(IOp::Add, reg::A4, reg::A4, base));
                 }
                 unpack_bases_together(
                     m,
@@ -14260,41 +11163,15 @@ fn matmul_block_mop(
                 // (`:410`) returns it. Without the post the get underflows the
                 // four-bit counter to 15 and the next `wait_for_next_context(2)`
                 // waits for a value that never comes down.
-                m.push(
-                    Core::Unpack,
-                    Op::SemPost {
-                        sem: SEM_UNPACK_SYNC,
-                    },
-                );
-                m.push(
-                    Core::Unpack,
-                    Op::UnpacrWord {
-                        unit: 1,
-                        flip: true,
-                        addr_mode: 0,
-                    },
-                );
+                m.push(Core::Unpack, Op::sem_post(SEM_UNPACK_SYNC));
+                m.push(Core::Unpack, Op::unpacr_word(1, true, 0));
                 if k == 0 && i == 0 {
                     m.push(
                         Core::Unpack,
-                        Op::Setadczw {
-                            w0: Some(0),
-                            w1: Some(0),
-                            u0: true,
-                            u1: true,
-                            z0: Some(0),
-                            z1: Some(0),
-                        },
+                        Op::setadczw(true, true, Some(0), Some(0), Some(0), Some(0)),
                     );
                     for unit in [0u8, 1u8] {
-                        m.push(
-                            Core::Unpack,
-                            Op::SetadcxWord {
-                                unit,
-                                first: 0,
-                                count: TILE_ELEMENTS,
-                            },
-                        );
+                        m.push(Core::Unpack, Op::setadcx_word(unit, 0, TILE_ELEMENTS));
                     }
                 }
                 m.push(
@@ -14305,12 +11182,7 @@ fn matmul_block_mop(
                         mask_lo: 0,
                     },
                 );
-                m.push(
-                    Core::Unpack,
-                    Op::SemGet {
-                        sem: SEM_UNPACK_SYNC,
-                    },
-                );
+                m.push(Core::Unpack, Op::sem_get(SEM_UNPACK_SYNC));
                 // The row's products. `_llk_math_matmul_` writes one `MOP` per
                 // output tile and hands the reused bank back after the row's last
                 // one (`TTI_SETRWC(p_setrwc::CLR_B, ..., SET_ABD_F)`,
@@ -14319,9 +11191,7 @@ fn matmul_block_mop(
                 for j in 0..n_tiles {
                     m.push(
                         Core::Math,
-                        Op::SetDstTarget {
-                            reg: acc_regs[usize::from((i * n_tiles + j) as u16)],
-                        },
+                        Op::set_dst_target(acc_regs[usize::from((i * n_tiles + j) as u16)]),
                     );
                     m.push(
                         Core::Math,
@@ -14332,17 +11202,7 @@ fn matmul_block_mop(
                         },
                     );
                 }
-                m.push(
-                    Core::Math,
-                    Op::Setrwc {
-                        src_a: 0,
-                        src_b: 0,
-                        dst: 0,
-                        flip_src_a: false,
-                        flip_src_b: true,
-                        dst_cr: false,
-                    },
-                );
+                m.push(Core::Math, Op::setrwc(0, 0, 0, false, true, false));
             }
         }
     }
@@ -14351,10 +11211,7 @@ fn matmul_block_mop(
     // `cmath_common.h:313-323`).
     m.push(
         Core::Math,
-        Op::ThreadWord {
-            addr: DEST_TARGET_REG_CFG_MATH_OFFSET,
-            value: 0,
-        },
+        Op::thread_word(DEST_TARGET_REG_CFG_MATH_OFFSET, 0),
     );
     Ok(())
 }
@@ -14410,17 +11267,7 @@ fn matmul_finish(m: &mut Kernel, cb_a: Cb, stage_a: bool, cb_b: Cb, stage_b: boo
             m.push(Core::Unpack, Op::CbPop { cb, n: 1 });
         }
     }
-    m.push(
-        Core::Math,
-        Op::Setrwc {
-            src_a: 0,
-            src_b: 0,
-            dst: 0,
-            flip_src_a: false,
-            flip_src_b: false,
-            dst_cr: false,
-        },
-    );
+    m.push(Core::Math, Op::setrwc(0, 0, 0, false, false, false));
 }
 
 /// The bytes of one page of a cb, for a block's per-tile page step.
@@ -14459,44 +11306,15 @@ fn unpack_tile(
     m.push(Core::Unpack, Op::Setdst { reg });
     m.push(
         Core::Unpack,
-        Op::Setadczw {
-            w0: None,
-            w1: None,
-            u0: true,
-            u1: false,
-            z0: Some(0),
-            z1: None,
-        },
+        Op::setadczw(true, false, Some(0), None, None, None),
     );
+    m.push(Core::Unpack, Op::setadcx(0, 0, elements));
     m.push(
         Core::Unpack,
-        Op::Setadcx {
-            unit: 0,
-            first: 0,
-            count: elements,
-        },
-    );
-    m.push(
-        Core::Unpack,
-        Op::UnpackConfig {
-            unit: 0,
-            to_src: false,
-            dtype,
-            haloize: false,
-            add_dest_cntr: false,
-            ch1_z_stride: 0,
-        },
+        Op::unpack_config(0, false, dtype, false, false, 0),
     );
     push_unpack_base(m, cb, 0, page_offset, page_extra)?;
-    m.push(
-        Core::Unpack,
-        Op::Unpacr {
-            unit: 0,
-            count: elements,
-            flip: false,
-            addr_mode: 0,
-        },
-    );
+    m.push(Core::Unpack, Op::unpacr(0, elements, false, 0));
     Ok(())
 }
 
@@ -14516,25 +11334,11 @@ fn widen_tile(
     // descriptor's four faces, 64 `SrcA` rows.
     m.push(
         Core::Unpack,
-        Op::Setadczw {
-            w0: None,
-            w1: None,
-            u0: true,
-            u1: false,
-            z0: Some(0),
-            z1: None,
-        },
+        Op::setadczw(true, false, Some(0), None, None, None),
     );
     m.push(
         Core::Unpack,
-        Op::UnpackConfig {
-            unit: 0,
-            to_src: true,
-            dtype,
-            haloize: false,
-            add_dest_cntr: false,
-            ch1_z_stride: 0,
-        },
+        Op::unpack_config(0, true, dtype, false, false, 0),
     );
     push_unpack_base(m, cb, 0, page_offset, page_extra)?;
     m.push(
@@ -14553,17 +11357,7 @@ fn widen_tile(
     );
     // The `Src` row counter starts at zero, as the unpack's
     // own destination does.
-    m.push(
-        Core::Math,
-        Op::Setrwc {
-            src_a: 0,
-            src_b: 0,
-            dst: 0,
-            flip_src_a: false,
-            flip_src_b: false,
-            dst_cr: false,
-        },
-    );
+    m.push(Core::Math, Op::setrwc(0, 0, 0, false, false, false));
     // `MOVA2D` runs under address modifier 0, which names no
     // stepping: every band reads `Src` rows `8 * band` and lands
     // them in `Dst` rows `8 * band`. A stale modifier left behind
@@ -14599,29 +11393,12 @@ fn widen_tile(
     for band in 0..(DST_ROWS / 8) {
         m.push(
             Core::Math,
-            Op::Mova2d {
-                use_dst32b_lo: false,
-                src_row: 8 * band,
-                addr_mod: 0,
-                move8_rows: true,
-                reg,
-                at: 8 * band,
-            },
+            Op::mova2d(false, 8 * band, 0, true, reg, 8 * band),
         );
     }
     // `SETRWC(CLR_A)`: the `SrcA` bank goes back to the
     // unpacker now that the Matrix Unit has read it.
-    m.push(
-        Core::Math,
-        Op::Setrwc {
-            src_a: 0,
-            src_b: 0,
-            dst: 0,
-            flip_src_a: true,
-            flip_src_b: false,
-            dst_cr: false,
-        },
-    );
+    m.push(Core::Math, Op::setrwc(0, 0, 0, true, false, false));
     Ok(())
 }
 

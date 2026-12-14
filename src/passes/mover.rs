@@ -288,14 +288,7 @@ impl Mover<'_> {
                     }
                     self.copies.push(Copy {
                         path: self.loops.clone(),
-                        op: Op::Copy {
-                            dst,
-                            src,
-                            dst_offset,
-                            src_offset,
-                            shape,
-                            span,
-                        },
+                        op: Op::copy(dst, src, dst_offset, src_offset, shape, span),
                         reader,
                     });
                 }
@@ -313,13 +306,7 @@ impl Mover<'_> {
                 } => {
                     self.copies.push(Copy {
                         path: self.loops.clone(),
-                        op: Op::Expand {
-                            src,
-                            offset,
-                            pages,
-                            span,
-                            from,
-                        },
+                        op: Op::expand(src, offset, pages, span, from),
                         reader: true,
                     });
                 }
@@ -332,13 +319,7 @@ impl Mover<'_> {
                 } => {
                     self.copies.push(Copy {
                         path: self.loops.clone(),
-                        op: Op::ExpandPull {
-                            src,
-                            offset,
-                            pages,
-                            span,
-                            from,
-                        },
+                        op: Op::expand_pull(src, offset, pages, span, from),
                         reader: true,
                     });
                 }
@@ -367,25 +348,10 @@ impl Mover<'_> {
                     // holds in its own layout (`narrow_pair` places it).
                     self.copies.push(Copy {
                         path: self.loops.clone(),
-                        op: Op::Copy {
-                            dst: cb,
-                            src: buffer,
-                            dst_offset: zero,
-                            src_offset: offset,
-                            shape,
-                            span: crate::dtype::Span::WHOLE,
-                        },
+                        op: Op::copy(cb, buffer, zero, offset, shape, crate::dtype::Span::WHOLE),
                         reader: true,
                     });
-                    self.compute.push((
-                        id,
-                        Op::Load {
-                            buffer: cb,
-                            offset: zero,
-                            shape,
-                            into: None,
-                        },
-                    ));
+                    self.compute.push((id, Op::load(cb, zero, shape, None)));
                 }
                 Op::Store {
                     src,
@@ -402,26 +368,11 @@ impl Mover<'_> {
                     // As on the load side: the copy moves the access's own unit.
                     self.copies.push(Copy {
                         path: self.loops.clone(),
-                        op: Op::Copy {
-                            dst: buffer,
-                            src: cb,
-                            dst_offset: offset,
-                            src_offset: zero,
-                            shape,
-                            span: crate::dtype::Span::WHOLE,
-                        },
+                        op: Op::copy(buffer, cb, offset, zero, shape, crate::dtype::Span::WHOLE),
                         reader: false,
                     });
-                    self.compute.push((
-                        id,
-                        Op::Store {
-                            src,
-                            buffer: cb,
-                            offset: zero,
-                            shape,
-                            add: false,
-                        },
-                    ));
+                    self.compute
+                        .push((id, Op::store(src, cb, zero, shape, false)));
                 }
                 _ => self.compute.push((id, op.clone())),
             }
@@ -446,14 +397,8 @@ impl Mover<'_> {
         let name = format!("stage{}", self.staged);
         self.staged += 1;
         let cb = self.fresh()?;
-        self.prologue.push((
-            cb,
-            Op::Cb {
-                dtype: self.old.dtype(param),
-                page,
-                len: 1,
-            },
-        ));
+        self.prologue
+            .push((cb, Op::cb(self.old.dtype(param), page, 1)));
         self.names.push((cb, name));
         self.staged_of.insert((param, page), cb);
         Ok(cb)
@@ -479,13 +424,8 @@ impl Mover<'_> {
     /// A zero offset.
     fn zero(&mut self) -> Result<OpId, ttStatus> {
         let id = self.fresh()?;
-        self.prologue.push((
-            id,
-            Op::Const {
-                dtype: crate::dtype::INDEX,
-                bits: 0,
-            },
-        ));
+        self.prologue
+            .push((id, Op::const_op(crate::dtype::INDEX, 0)));
         Ok(id)
     }
 
@@ -580,13 +520,7 @@ impl Mover<'_> {
                     )
                 };
                 let bound = self.clone_value(into, bound)?;
-                let new = into.push_id(
-                    OpKind::Virtual,
-                    Op::VirtLoop {
-                        bound,
-                        unroll: false,
-                    },
-                );
+                let new = into.push_id(OpKind::Virtual, Op::virt_loop(bound, false));
                 self.map.insert(old_ind, new);
                 open.push((old_loop, old_ind));
             }
@@ -604,11 +538,11 @@ impl Mover<'_> {
         for copy in group {
             match copy.op.clone() {
                 Op::Expand {
-                    src,
-                    offset,
-                    pages,
-                    span,
-                    from,
+                    src: src,
+                    offset: offset,
+                    pages: pages,
+                    span: span,
+                    from: from,
                 }
                 | Op::ExpandPull {
                     src,
@@ -624,25 +558,12 @@ impl Mover<'_> {
                     let span = self.clone_span(into, span)?;
                     let from = self.clone_span(into, from)?;
                     match &copy.op {
-                        Op::Expand { .. } => into.push(
-                            OpKind::Virtual,
-                            Op::Expand {
-                                src,
-                                offset,
-                                pages,
-                                span,
-                                from,
-                            },
-                        ),
+                        Op::Expand { .. } => {
+                            into.push(OpKind::Virtual, Op::expand(src, offset, pages, span, from))
+                        }
                         _ => into.push(
                             OpKind::Virtual,
-                            Op::ExpandPull {
-                                src,
-                                offset,
-                                pages,
-                                span,
-                                from,
-                            },
+                            Op::expand_pull(src, offset, pages, span, from),
                         ),
                     };
                     continue;
@@ -653,25 +574,18 @@ impl Mover<'_> {
                     let span = self.clone_span(into, span)?;
                     let dx = self.clone_value(into, by[0])?;
                     let dy = self.clone_value(into, by[1])?;
-                    into.push(
-                        OpKind::Virtual,
-                        Op::Roll {
-                            src,
-                            span,
-                            by: [dx, dy],
-                        },
-                    );
+                    into.push(OpKind::Virtual, Op::roll(src, span, [dx, dy]));
                     continue;
                 }
                 _ => {}
             }
             let Op::Copy {
-                dst,
-                src,
-                dst_offset,
-                src_offset,
-                shape,
-                span,
+                dst: dst,
+                src: src,
+                dst_offset: dst_offset,
+                src_offset: src_offset,
+                shape: shape,
+                span: span,
             } = copy.op
             else {
                 return Err(crate::status::internal_bug(
@@ -691,14 +605,7 @@ impl Mover<'_> {
             // circular-buffer operations are `sync_cbs`'s: this pass only places the copy.
             into.push(
                 OpKind::Virtual,
-                Op::Copy {
-                    dst,
-                    src,
-                    dst_offset,
-                    src_offset,
-                    shape,
-                    span,
-                },
+                Op::copy(dst, src, dst_offset, src_offset, shape, span),
             );
         }
         Ok(())
@@ -787,14 +694,7 @@ impl Mover<'_> {
                 let cond = self.clone_value(into, cond)?;
                 let if_true = self.clone_value(into, if_true)?;
                 let if_false = self.clone_value(into, if_false)?;
-                Ok(into.push_id(
-                    OpKind::Virtual,
-                    Op::Select {
-                        cond,
-                        if_true,
-                        if_false,
-                    },
-                ))
+                Ok(into.push_id(OpKind::Virtual, Op::select(cond, if_true, if_false)))
             }
             // A vector index's bases live in the page the program copied, so
             // the load that names it has to be in the moved program too: the
@@ -809,15 +709,7 @@ impl Mover<'_> {
             } => {
                 let buffer = self.clone_value(into, buffer)?;
                 let offset = self.clone_value(into, offset)?;
-                Ok(into.push_id(
-                    OpKind::Virtual,
-                    Op::Load {
-                        buffer,
-                        offset,
-                        shape,
-                        into: None,
-                    },
-                ))
+                Ok(into.push_id(OpKind::Virtual, Op::load(buffer, offset, shape, None)))
             }
             other => {
                 let _ = other;
