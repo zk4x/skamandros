@@ -1512,10 +1512,19 @@ pub fn unpack_context(m: &mut MachineKernel) {
         while build_start > previous_end && address_op(&m.ops[build_start - 1].1) {
             build_start -= 1;
         }
-        let pair = previous.is_some_and(|(previous_cfg, previous_end)| {
-            build_start == previous_end && previous_cfg == bases[1] && cfg == bases[0]
+        // A *tile* is the pair of base writes whose unpackers differ: A on
+        // unpacker 1 then B on unpacker 0, both into the context current when
+        // the call starts (the doc above). The context flips at the head of a
+        // tile — a unit-1 write that follows a unit-0 write — and nowhere
+        // else. A body whose two operands both go to unpacker 0 (the SFPU
+        // path's x then c) is not a tile: flipping between them filled the
+        // next trip's first write with the context the previous trip's second
+        // write owned, so every trip after the first unpacked c's base for x
+        // (`NOTES.md`, "the x unpack reads the c config context").
+        let new_tile = previous.is_some_and(|(previous_cfg, previous_end)| {
+            build_start == previous_end && previous_cfg == bases[0] && cfg == bases[1]
         });
-        if !pair && previous.is_some() {
+        if new_tile {
             context ^= 1;
         }
         // tt-metal's `switch_config_context` is the call's **last** statement,
@@ -1533,7 +1542,7 @@ pub fn unpack_context(m: &mut MachineKernel) {
             // context 0 selected (`SETC16 41,0`, the reference's word 6), and
             // tt-metal's `switch_config_context` only ever runs at the end of
             // a call.
-            if previous.is_some() && !pair && cursor == switch_at {
+            if new_tile && cursor == switch_at {
                 out.push((
                     core,
                     MirOp::ThreadWord {

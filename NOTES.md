@@ -11929,3 +11929,17 @@ Not yet fixed: the pass assumes the matmul pairing (A on unpacker 1, B on
 unpacker 0) and this path writes two tiles of one unpacker into the two
 contexts. The fix is in `unpack_context`/`emit_cb_base`, not in reg_sync or
 alloc.
+
+### Fix: the context flips at a tile head, never between two writes of one unit
+
+`unpack_context` flipped `UNPACK_MISC_CFG_CfgContextOffset` before every base
+write that was not the A/B pair's second half, so the SFPU path's two
+single-unpacker writes (x then c, both `THCON_SEC0_REG3_Base_address`) put x in
+context 0 and c in context 1 and left the thread word at 1. Every later trip's
+x write is compiled as cfg 76 (context 0) but executed with context 1 selected,
+so the x `UNPACR` read the c base. The flip is now only at a tile head — a
+unit-1 write that follows a unit-0 write — so a body whose operands share an
+unpacker stays in one context; the matmul A/B pair flips exactly where it did.
+
+Datum: `every_binary_op_runs_in_a_loop` (was `element 1024 (page 1, in-page 0):
+got 8.625, want 7.0625`), and the whole coverage file: 20 passed, 0 failed.
