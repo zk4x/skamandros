@@ -11825,3 +11825,27 @@ Open: `every_binary_op_runs_in_a_loop` still fails (`add: element 1024: got
 `SemWaitFree { sem: 6 }` per trip against one `SemPost { sem: 6 }`, and `sem 6`
 is also `SEM_MATH_PACK` (the IR lock, whose `LOCK_SEMS` are extended after
 `reg_sync` runs).
+
+### Binary loops: the output slot aliases the first input, and sem0 carries both operands
+
+`SKAM_EDGES=1` plus `SKAM_DST_TRACE=1` on `every_binary_op_runs_in_a_loop`
+(`%y = add %x %c`, 3 pages) shows, after `alloc`:
+
+- unpack writes `Dst(0)` (x) and `Dst(1)` (c); math reads both and **writes
+  `Dst(0)`** -- the output slot is the x slot (liveness allows it), and the pack
+  reads `Dst(0)`;
+- edges: `sem0 Unpack->Math` twice (one data edge per operand, init 0),
+  `sem1 Math->Unpack` wrap (post@152 take@146, init 1), `sem2 Pack->Unpack` wrap
+  (post@172 take@124, init 1); the two `SemWaitFree { sem: 0 }` on the unpack and
+  the two `SemWait { sem: 0 }` on math are the operand credits.
+
+The failure is the second trip: `add: element 1024: got 8.625, want 7.0625` -- it
+reads a stale operand (the delta is one operand's worth). With both operands on
+one counting semaphore and two posts/two takes per trip, a take can spend the
+other operand's credit, and the wrap takes (sem1/sem2) are taken out of the
+*body's first write* (124/146), so the second operand's data edge and the wrap
+edge race for the same slot.
+
+The old `Setdst`/`SetPackOffset` hoisting was tried as a suspect and is not the
+cause (the failure is unchanged with licm leaving both in place); the licm
+change was reverted, not committed.
