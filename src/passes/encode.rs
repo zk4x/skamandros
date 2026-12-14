@@ -802,17 +802,7 @@ fn semaphore_init(sems: &[(u8, u8)]) -> Result<Vec<Instruction>, ttStatus> {
     let mut out = Vec::new();
     for &(index, value) in sems {
         let sem = semaphore(index)?;
-        // The `DstId` lock is a one-token semaphore: `MathLock` waits until it is
-        // below its maximum, and the packer's release is the get that takes it
-        // back to zero. Every other semaphore is only a counter.
-        // The `DstId` lock is a one-token semaphore: `MathLock` waits until it is
-        // below its maximum, and the packer's release is the get that takes it
-        // back to zero. Every other semaphore is only a counter.
-        let max = if index == crate::passes::lower::SEM_MATH_PACK {
-            1
-        } else {
-            sync::MAX_VALUE
-        };
+        let max = sync::MAX_VALUE;
         out.push(sync::init(sem, value, max).map_err(|_| {
             let _ = (index, value);
             ttStatus::TT_ERROR_SEMINIT
@@ -3323,12 +3313,7 @@ fn quasar_seed(out: &mut Stream, m: &Kernel) -> Result<(), ttStatus> {
     let idle = quasar_idle(Core::Unpack);
     for &(index, value) in &m.sems {
         let sem = quasar_semaphore(index)?;
-        // The `DstId` lock is a one-token semaphore (`semaphore_init`).
-        let max = if index == crate::passes::lower::SEM_MATH_PACK {
-            1
-        } else {
-            qbackend::MAX_VALUE
-        };
+        let max = qbackend::MAX_VALUE;
         out.extend(qbackend::init_after(sem, value, max, idle).map_err(quasar_unusable)?);
     }
     // The ready flag carries the launch's generation, not a bare `1`: `Config`

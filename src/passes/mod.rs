@@ -11,9 +11,8 @@
 //! - [`lower`] rewrites every text op into the machine ops that implement it,
 //!   in place, and mints the `DstId`/lane/cb ids the text names;
 //! - [`alloc`] fuses the row bodies and settles every id onto a physical slot;
-//! - [`sync_cbs`] places the page crossings, [`section`] the `DstId` section
-//!   handshake, and [`reg_sync`] the counting semaphores — one walk over the
-//!   machine ops derives all three;
+//! - [`sync_cbs`] places the page crossings, and [`optimize::reg_sync`] derives
+//!   every `DstId` semaphore from the allocated accesses;
 //! - [`deadlock`] refuses a launch whose five roles can block each other
 //!   forever, and [`encode`] writes the words.
 
@@ -25,7 +24,6 @@ pub(crate) mod elide;
 pub(crate) mod encode;
 pub(crate) mod fuse_matmul_transpose;
 pub(crate) mod licm;
-pub(crate) mod lock_dst;
 pub(crate) mod lower;
 pub(crate) mod mover;
 pub(crate) mod optimize;

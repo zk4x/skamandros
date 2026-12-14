@@ -26,15 +26,14 @@ use crate::riscv::reg;
 use crate::status::ttStatus;
 use tt_isa::cfg::blackhole::thread;
 
-/// The `DstId` lock the math thread and the packer share: tt-metal's one
-/// `MATH_PACK` semaphore, starting at zero (the math thread's turn).
-pub const SEM_MATH_PACK: u8 = 6;
 /// tt-metal's `semaphore::UNPACK_SYNC` (`ckernel_structs.h:20`): the unpacker
 /// posts it when a config context is handed to the hardware and gets it once
 /// the `MOP` is issued, so the RISC spin named by
 /// [`crate::kernel::Op::SemPollBelow`] bounds the contexts in flight.
 pub const SEM_UNPACK_SYNC: u8 = 5;
-pub const LOCK_SEMS: [(u8, u8); 2] = [(SEM_MATH_PACK, 0), (SEM_UNPACK_SYNC, 0)];
+/// The semaphores the lowering itself uses and the semaphore pass must leave
+/// alone: the unpacker's `UNPACK_SYNC`.
+pub const FIXED_SEMS: [(u8, u8); 1] = [(SEM_UNPACK_SYNC, 0)];
 
 /// The L1-word l1_semaphore: one 32-bit word per circular-buffer operation edge the Sync Unit cannot
 /// hold, placed in the kernel's data arena by
@@ -699,53 +698,11 @@ fn owner(k: &Kernel, value: OpId) -> OpId {
     }
 }
 
-/// Whether a virtual op is an elementwise SFPU body the early partial lowering
-/// turns into machine `Math` ops before allocation and fusion. Kept
-/// conservative: scalar index arithmetic and FPU broadcasts stay virtual until
-/// the late lowering, so fusion only sees the row-sweep ops and their markers.
-pub(crate) fn early_compute(k: &Kernel, at: OpId, op: &Op) -> bool {
-    match *op {
-        Op::Cast { src, dtype } => {
-            k.shape(src) != crate::dtype::RegShape::Scalar && !crate::dtype::tf32_cast_is_alias(k.dtype(src), dtype)
-        }
-        Op::Unary { a, .. } => k.shape(a) != crate::dtype::RegShape::Scalar,
-        Op::AccBinary { .. } => true,
-        Op::Select { if_true, .. } => k.shape(if_true) != crate::dtype::RegShape::Scalar,
-        Op::Binary { a, b, .. } => {
-            if k.shape(at) == crate::dtype::RegShape::Scalar {
-                return false;
-            }
-            k.shape(a) == k.shape(b)
-                || (k.shape(a) == crate::dtype::RegShape::Scalar && scalar_const(k, a).is_some())
-                || (k.shape(b) == crate::dtype::RegShape::Scalar && scalar_const(k, b).is_some())
-        }
-        _ => false,
-    }
-}
-
 impl Kernel {
     /// Lower for `target` over an arena starting at `data_base` (the top of the
     /// module's kernel config block, which the caller sizes from its programs).
     pub fn lower_at_for(&mut self, data_base: u32, target: Target) -> Result<(), ttStatus> {
-        self.lower_math_at_for(data_base, target)?;
-        self.lower_effect_ops_at_for(data_base, target)
-    }
-
-    /// The first lowering step: elementwise SFPU bodies become machine `Math`
-    /// ops, while every other op stays virtual. Allocation and fusion can run on
-    /// the machine bodies; `sync_cbs` still has the index/access vocabulary.
-    pub fn lower_math_at_for(&mut self, data_base: u32, target: Target) -> Result<(), ttStatus> {
-        let out = lower_with_mode(self, None, data_base, target)?;
-        *self = out;
-        Ok(())
-    }
-
-    /// The second lowering step: lower every remaining effect op (loops,
-    /// accesses, movers, collectives, scalar pages and the synchronization the
-    /// passes placed), copying the already machine ops through in program order.
-    pub fn lower_effect_ops_at_for(&mut self, data_base: u32, target: Target) -> Result<(), ttStatus> {
-        let analysis = self.virtual_projection();
-        let out = lower_with_mode(&analysis, Some(self), data_base, target)?;
+        let out = lower_with(self, data_base, target)?;
         *self = out;
         Ok(())
     }
@@ -787,10 +744,7 @@ fn push_scalar(
     Ok(())
 }
 
-/// Lower `k` for `target`. With no mixed program, lower only the elementwise
-/// SFPU math bodies and retain every virtual op as a marker; with one, lower
-/// everything still virtual and copy the machine blocks through in order.
-fn lower_with_mode(k: &Kernel, walk: Option<&Kernel>, data_base: u32, target: Target) -> Result<Kernel, ttStatus> {
+fn lower_with(k: &Kernel, data_base: u32, target: Target) -> Result<Kernel, ttStatus> {
     // A reader block whose pages the program walks in tensor order is one
     // contiguous run per DRAM channel, so the block can be fetched as a
     // channel's whole run in one request (tt-metal's `num_contiguous_pages`,
@@ -811,39 +765,14 @@ fn lower_with_mode(k: &Kernel, walk: Option<&Kernel>, data_base: u32, target: Ta
     } else {
         None
     };
-    let (rewritten, strips) = if walk.is_none() {
-        (None, Strips::default())
-    } else {
-        match banks {
-            Some(banks) => strip_blocks(k, banks)?,
-            None => (None, Strips::default()),
-        }
+    let (rewritten, strips) = match banks {
+        Some(banks) => strip_blocks(k, banks)?,
+        None => (None, Strips::default()),
     };
     let k = rewritten.as_ref().unwrap_or(k);
     let strips = &strips;
-    let (plan, prepared, alloc) = prepare(k, data_base)?;
-    let crate::kernel::MixedSegments { mut prefix, mut segments } = match walk {
-        Some(walk) => walk.mixed_segments(),
-        None => crate::kernel::MixedSegments { prefix: Vec::new(), segments: BTreeMap::new() },
-    };
-    let mut m = match walk {
-        None => {
-            let mut m = prepared;
-            m.ops = k.ops.clone();
-            m.reset_list();
-            m
-        }
-        Some(walk) => {
-            let mut m = walk.clone();
-            m.ops = crate::slab::Slab::new();
-            m.reset_list();
-            m
-        }
-    };
+    let (plan, mut m, alloc) = prepare(k, data_base)?;
     m.target = target;
-    for (kind, op) in prefix.drain(..) {
-        m.push(kind, op);
-    }
     // Where this core's logical grid coordinate is staged. The two chips'
     // launches put it in different words; `%x = grid.x` reads it in RISC-V.
     let alloc = &alloc;
@@ -1116,22 +1045,6 @@ fn lower_with_mode(k: &Kernel, walk: Option<&Kernel>, data_base: u32, target: Ta
         }
     }
     for (at, op) in k.ops() {
-        if walk.is_none() {
-            let early = early_compute(k, at, op);
-            m.append_existing(at);
-            if !early {
-                continue;
-            }
-        } else {
-            if let Some(segment) = segments.remove(&at) {
-                for (kind, op) in segment {
-                    m.push(kind, op);
-                }
-            }
-            if early_compute(k, at, op) {
-                continue;
-            }
-        }
         // An op's id *is* the value it defines, so the arms name it `value`
         // without a field.
         let value = at;
@@ -1316,41 +1229,6 @@ fn lower_with_mode(k: &Kernel, walk: Option<&Kernel>, data_base: u32, target: Ta
             Op::EndReader => {
                 mover = None;
                 continue;
-            }
-            // tt-metal's `tile_regs_acquire`: wait until `MATH_PACK` is below
-            // its maximum, without taking it. The packer's release takes it.
-            Op::MathLock => {
-                m.push(Core::Math, Op::SemWaitFree { sem: SEM_MATH_PACK });
-            }
-            // `tile_regs_commit`: math has filled its `DstId` section.
-            Op::MathUnlock => {
-                m.push(Core::Math, Op::SemPost { sem: SEM_MATH_PACK });
-            }
-            // `tile_regs_wait`: wait for math, but the get is the release.
-            Op::PackLock => {
-                m.push(Core::Pack, Op::sem_wait_no_get(SEM_MATH_PACK, 0));
-            }
-            // `tile_regs_release`: hand `DstId` back to math. **The wait is
-            // still missing.** tt-metal's `_llk_pack_dest_section_done_` first
-            // issues `TTI_STALLWAIT(p_stall::STALL_MATH, p_stall::PACK)` --
-            // "wait for pack to finish" (`llk_pack_common.h:66-70`) -- because
-            // the `PACR`s are asynchronous and the `SEMGET` alone releases the
-            // section while the packer is still reading it. A `WaitPacker`
-            // before the get compiles and is neutral on the ring fixture but
-            // is not encoded on the Quasar pack path, so it is not emitted
-            // here yet.
-            Op::PackUnlock => {
-                // tt-metal's `_llk_pack_dest_section_done_` waits for the
-                // packer to finish before its `SEMGET` ("wait for pack to
-                // finish", `llk_pack_common.h:66-70`): the `PACR`s are
-                // asynchronous, so the get alone hands the section back while
-                // the packer may still be reading `DstId`. The Quasar pack path
-                // has no `WaitPacker` encoding yet, so the
-                // Blackhole form carries it.
-                if target == Target::Blackhole {
-                    m.push(Core::Pack, Op::WaitPacker);
-                }
-                m.push(Core::Pack, Op::SemGet { sem: SEM_MATH_PACK });
             }
             Op::EndCompute => {
                 mover = Some(Core::Writer);
@@ -2056,7 +1934,7 @@ fn lower_with_mode(k: &Kernel, walk: Option<&Kernel>, data_base: u32, target: Ta
                 })?);
                 let reg = dst_reg(alloc, at)?;
                 // The fill's `reserve`/`push` are placed by `sync_cbs` around
-                // this op, and the `DstId` semaphore by `lock_dst`.
+                // this op, and the `DstId` semaphores by `reg_sync`.
                 m.push(Core::Math, Op::lane_const(LRegId(0), lane_image(dtype, bits)));
                 for row in (0..DST_ROWS).step_by(2) {
                     m.push(Core::Math, Op::sfpstore(LRegId(0), reg, row, storage(dtype)));
@@ -3398,9 +3276,6 @@ fn lower_with_mode(k: &Kernel, walk: Option<&Kernel>, data_base: u32, target: Ta
             }
         }
     }
-    if !segments.is_empty() {
-        return Err(crate::status::internal_bug("lower: a machine segment had no surviving virtual anchor"));
-    }
     if let Some((cb, _, _)) = expand_arrival.first() {
         let _ = cb;
         eprintln!(
@@ -3417,9 +3292,7 @@ fn lower_with_mode(k: &Kernel, walk: Option<&Kernel>, data_base: u32, target: Ta
         );
         return Err(ttStatus::TT_INTERNAL_BUG);
     }
-    if walk.is_some() {
-        hoist_pack_config(&mut m);
-    }
+    hoist_pack_config(&mut m);
     Ok(m)
 }
 

@@ -505,6 +505,9 @@ impl Kernel {
                 touches[section].push(Access { at, role: *role, write });
             }
         }
+        for accesses in &mut touches {
+            accesses.sort_by_key(|a| a.at);
+        }
         if std::env::var_os("SKAM_DST_TRACE").is_some() {
             // One line per `DstId` section: a semaphore and a physical slot are per
             // section, so a section with a read and no write, or one whose
@@ -868,28 +871,12 @@ impl Kernel {
         // the first of the group, and that is the one `take_at`/`post_at` keep.
         let mut paired: BTreeSet<(Edge, usize)> = BTreeSet::new();
         semaphores.retain(|entry| paired.insert((entry.edge, entry.take)));
-        // Math and Pack already carry tt-metal's section protocol in the IR:
-        // `MathLock`/`MathUnlock`/`PackLock`/`PackRelease` are
-        // `tile_regs_acquire`/`commit`/`wait`/`release` on the one
-        // `SEM_MATH_PACK` token (`lower.rs`, `LOCK_SEMS`), and the intermed0
-        // partials ride their cb's credits. The counting edges derived from the
-        // slot reuse between those two roles are the same handshake counted a
-        // second time: the section's data token and the wrap token. With them the
-        // pack took the data token only in one of the two pack branches, so the
-        // count grew by one per block and stopped the math thread at its guard on
-        // any launch long enough to reach the cap. Drop them and keep the lock.
-        let math_pack =
-            |edge: &Edge| matches!((edge.producer, edge.consumer), (Core::Math, Core::Pack) | (Core::Pack, Core::Math));
-        data.retain(|entry| !math_pack(&entry.edge));
-        semaphores.retain(|entry| !math_pack(&entry.edge));
         // Edges are keyed by role pair and kind alone (see `Edge::stream`), which
         // is metalium-rs's channel: a counting semaphore per pair whose credits are
         // the sections in flight (`crates/tt-kernels/src/channel.rs:1-30`, and
         // `DstPlan::HALF`'s `free = 2` at `tile_op/dst.rs:44-48`). Keying by loop
         // body multiplied one program's edges by its body count and refused a
         // fold-and-scale norm for want of semaphores the hardware does not need.
-        // The `Math`<->`Pack` pair is not among them: that pair's order is the
-        // `DstId` section lock the IR already carries, dropped just above.
         // A deadlock semaphore starts with one token per semaphore the body performs.
         //
         // Every `take` of a body must be covered, not only the takes that precede
@@ -904,13 +891,8 @@ impl Kernel {
         // Running a body ahead is safe because `reg_sync` derives these semaphores from
         // the *allocated* slots: `alloc_dsts` reuses a slot across sections once
         // the previous section has read it, and the semaphore between those two sections
-        // is what paces the reuse. The interleaving to keep in mind is math writing
-        // section `n+1` while the packer still reads section `n`: the `SemWaitFree`
-        // on the next `MathLock` (the one-token `SEM_MATH_PACK`) holds math at the
-        // section boundary until the packer's release, and the unpacker's write of
-        // section `n+1` waits on the wrap take that math's read of section `n`
-        // posts. A body with more live sections than `DstId` slots is refused in
-        // allocation instead.
+        // is what paces the reuse. A body with more live sections than `DstId`
+        // slots is refused in allocation instead.
         let mut reuse: Vec<(Edge, usize, u8)> = Vec::new();
         for entry in &semaphores {
             if entry.edge.kind != EdgeKind::Wrap {
@@ -936,9 +918,9 @@ impl Kernel {
             }
         }
         edges.sort_unstable();
-        // The IR-level `DstId` locks keep `SEM_MATH_PACK` for the whole-section
-        // semaphore (`lower::LOCK_SEMS`), so no semaphore may be laid over it.
-        let reserved = crate::passes::lower::LOCK_SEMS;
+        // The lowering's fixed semaphores (`lower::FIXED_SEMS`) may not be
+        // overlaid by a derived edge.
+        let reserved = crate::passes::lower::FIXED_SEMS;
         let mut free: Vec<u8> = Vec::new();
         for candidate in 0..tt_isa::arch::blackhole::sync::Semaphore::COUNT {
             if !reserved.iter().any(|(sem, _)| *sem == candidate) {
@@ -1948,11 +1930,7 @@ pub fn verify(m: &Kernel) -> Result<(), ttStatus> {
                 | Op::Wait { .. }
                 | Op::Reserve { .. }
                 | Op::Push { .. }
-                | Op::Pop { .. }
-                | Op::MathLock
-                | Op::MathUnlock
-                | Op::PackLock
-                | Op::PackUnlock => {}
+                | Op::Pop { .. } => {}
             }
             at += 1;
         }

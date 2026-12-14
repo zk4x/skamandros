@@ -732,50 +732,6 @@ impl Kernel {
         (core, op)
     }
 
-    /// Split a mixed program into its machine blocks, attaching each block to
-    /// the virtual marker it followed. Fusion leaves a fused body after the
-    /// markers of its region, so the last marker of that region owns it.
-    pub(crate) fn mixed_segments(&self) -> MixedSegments {
-        let mut prefix = Vec::new();
-        let mut segments: std::collections::BTreeMap<OpId, Vec<(OpKind, Op)>> = std::collections::BTreeMap::new();
-        let mut pending = Vec::new();
-        let mut last = OpId::NULL;
-        for (id, kind, op) in self.ops_with_kind() {
-            if kind.is_machine() {
-                pending.push((kind, op.clone()));
-            } else {
-                if !pending.is_empty() {
-                    if last.is_null() {
-                        prefix.append(&mut pending);
-                    } else {
-                        segments.entry(last).or_default().append(&mut pending);
-                    }
-                }
-                last = id;
-            }
-        }
-        if !pending.is_empty() {
-            if last.is_null() {
-                prefix.append(&mut pending);
-            } else {
-                segments.entry(last).or_default().append(&mut pending);
-            }
-        }
-        MixedSegments { prefix, segments }
-    }
-
-    /// The virtual program carried in a mixed program: the same slab entries
-    /// and ids, with the machine ops cut out of the order. A pass that needs
-    /// the unlowered vocabulary builds this locally and drops it on return.
-    pub(crate) fn virtual_projection(&self) -> Kernel {
-        let mut out = self.clone();
-        let machine: Vec<OpId> = out.ops_with_kind().filter(|(_, kind, _)| kind.is_machine()).map(|(id, _, _)| id).collect();
-        for id in machine {
-            out.unlink(id);
-        }
-        out
-    }
-
     /// Cut the op `id` out of the list, keeping its slab entry: ids stay names.
     pub(crate) fn unlink(&mut self, id: OpId) {
         let (prev, next) = (self.ops[id].prev, self.ops[id].next);
@@ -1057,13 +1013,6 @@ impl Op {
             _ => {}
         }
     }
-}
-
-/// The machine blocks of a mixed program: what precedes the first virtual
-/// marker, and the blocks that follow each virtual marker.
-pub(crate) struct MixedSegments {
-    pub prefix: Vec<(OpKind, Op)>,
-    pub segments: std::collections::BTreeMap<OpId, Vec<(OpKind, Op)>>,
 }
 
 /// One kernel's machine program: the ops, in one total order, and what they
@@ -1768,10 +1717,6 @@ impl Kernel {
                 | Op::Grid { .. }
                 | Op::GridCoord { .. }
                 | Op::VirtLoop { .. }
-                | Op::MathLock
-                | Op::MathUnlock
-                | Op::PackLock
-                | Op::PackUnlock
                 | Op::Copy { .. }
                 | Op::Expand { .. }
                 | Op::ExpandPull { .. }
@@ -1846,10 +1791,6 @@ impl Kernel {
                 | Op::Grid { .. }
                 | Op::GridCoord { .. }
                 | Op::VirtLoop { .. }
-                | Op::MathLock
-                | Op::MathUnlock
-                | Op::PackLock
-                | Op::PackUnlock
                 | Op::FillCb { .. }
                 | Op::Copy { .. }
                 | Op::Expand { .. }
@@ -2638,7 +2579,7 @@ impl Kernel {
                         return Err(ttStatus::TT_ERROR_NOT_A_BUFFER);
                     }
                 }
-                Op::EndReader | Op::EndCompute | Op::MathLock | Op::MathUnlock | Op::PackLock | Op::PackUnlock => {}
+                Op::EndReader | Op::EndCompute => {}
 
                 _ => unreachable!("check runs on the text program"),
             }
@@ -2654,10 +2595,6 @@ impl Kernel {
                         | Op::EndLoop
                         | Op::EndReader
                         | Op::EndCompute
-                        | Op::MathLock
-                        | Op::MathUnlock
-                        | Op::PackLock
-                        | Op::PackUnlock
                         | Op::Grid { .. }
                         | Op::Matmul { .. }
                         | Op::Sum { .. }

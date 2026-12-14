@@ -330,10 +330,6 @@ impl Parser {
             | Grid { .. }
             | GridCoord { .. }
             | VirtLoop { .. }
-            | MathLock
-            | MathUnlock
-            | PackLock
-            | PackUnlock
             | VirtEndLoop
             | EndReader
             | EndCompute
@@ -674,10 +670,6 @@ impl Printer<'_, '_> {
             }
             Op::EndReader => writeln!(self.f, "endreader"),
             Op::EndCompute => writeln!(self.f, "endcompute"),
-            Op::MathLock => writeln!(self.f, "mathlock"),
-            Op::MathUnlock => writeln!(self.f, "mathunlock"),
-            Op::PackLock => writeln!(self.f, "packlock"),
-            Op::PackUnlock => writeln!(self.f, "packunlock"),
             Op::GridCoord { axis } => writeln!(self.f, "{} = grid.{}", self.name(id), if axis == 0 { "x" } else { "y" }),
             Op::Copy { dst, src, dst_offset, src_offset, shape, span } => writeln!(
                 self.f,

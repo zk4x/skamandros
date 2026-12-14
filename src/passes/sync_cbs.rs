@@ -2086,43 +2086,6 @@ impl Kernel {
     /// refuse hazards, insert per access, coalesce bodies, apply. The balance
     /// and deadlock stay the final proofs.
     pub fn sync_cbs(&mut self) -> Result<(), ttStatus> {
-        if !self.ops_with_kind().any(|(_, kind, _)| kind.is_machine()) {
-            return self.sync_cbs_virtual();
-        }
-        // The mixed program has the virtual vocabulary for the index/page
-        // analysis and the machine bodies for everything fusion produced.
-        // Analyse the virtual projection with its ids intact, then rebuild the
-        // mixed order with each machine block after the marker it followed.
-        let mut virtual_kernel = self.virtual_projection();
-        let crate::kernel::MixedSegments { prefix, mut segments } = self.mixed_segments();
-        virtual_kernel.sync_cbs_virtual()?;
-        let mut out = self.clone();
-        out.ops = crate::slab::Slab::new();
-        out.head = OpId::NULL;
-        out.tail = OpId::NULL;
-        for (kind, op) in prefix {
-            out.push(kind, op);
-        }
-        let mut map = BTreeMap::new();
-        for (old, op) in virtual_kernel.ops() {
-            let mut op = op.clone();
-            crate::dtype::renumber(&mut op, &map)?;
-            let id = out.push_id(OpKind::Virtual, op);
-            map.insert(old, id);
-            if let Some(segment) = segments.remove(&old) {
-                for (kind, op) in segment {
-                    out.push(kind, op);
-                }
-            }
-        }
-        if !segments.is_empty() {
-            return Err(crate::status::internal_bug("sync_cbs: a machine segment had no surviving virtual anchor"));
-        }
-        *self = out;
-        Ok(())
-    }
-
-    fn sync_cbs_virtual(&mut self) -> Result<(), ttStatus> {
         let mut p = self.scan_cbs()?;
         self.derive_blocks(&p.write_info, &p.consumers, &mut p.block)?;
         self.fold_ring_wraps(&mut p)?;

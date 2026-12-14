@@ -37,73 +37,25 @@ fn print_sfp_dsts(where_at: &str, m: &Kernel) {
     }
 }
 
-pub fn compile(k: &Kernel, target: crate::kernel::Target) -> Result<Module, ttStatus> {
-    let module = compile_uncached(k, target)?;
-    log_program(&module);
-    Ok(module)
-}
-
-/// The pipeline a compile runs: the virtual passes, their check, the
-/// lowering, the machine passes, the allocation and the render — in that
-/// order, and nothing else.
-///
-/// The kernel config block is the reserved minimum
-/// ([`tt_isa::arch::blackhole::l1::KERNEL_CONFIG_MIN`]) unless the module's
-/// programs, arguments and fan-out lists do not fit it, in which case it is
-/// raised to what they need and the whole machine program is lowered again: the
-/// cbs' addresses move with the block's top, so the programs change too. This
-/// is tt-metal's `default_l1_kernel_config_size` grown when a program does not
-/// fit (`bh_hal_tensix.cpp:44,57,71`).
+/// Compile one program: every pass runs here, in order, on one [`Kernel`].
 ///
 /// Every refusal is an error, never a partial module.
-pub fn compile_uncached(k: &Kernel, target: crate::kernel::Target) -> Result<Module, ttStatus> {
-    // The round-trip elision is a repair for a program that cannot schedule as
-    // written (the one-launch `gdn_fused` body); it is not applied
-    // to a program that already compiles. Removing a store/load pair also
-    // removes uses `alloc` had used to bound a `DstId` section, and a program
-    // tuned to fit exactly can then exhaust the slots — or, worse, lose a
-    // circular-buffer operation it relied on. So: compile the program as written first, and only
-    // when the schedule itself refuses does the elided form get built.
-    match compile_pruned(k, target, false) {
-        Err(ttStatus::TT_ERROR_CB_DEADLOCK) => compile_pruned(k, target, true),
-        other => other,
-    }
-}
-
-/// [`compile_uncached`] with the round-trip elision on or off.
-fn compile_pruned(k: &Kernel, target: crate::kernel::Target, elide: bool) -> Result<Module, ttStatus> {
-    // One value, edited in place by one pass after another. The order is the
-    // one that is correct: the text program is pruned, written out, unfolded,
-    // fused, given its movers and its residency; then, once nothing above
-    // lowering can change it, it is lowered, allocated and fused into row
-    // bodies, synchronized, checked, and encoded.
+pub fn compile(k: &Kernel, target: crate::kernel::Target) -> Result<Module, ttStatus> {
+    // The text program is pruned, written out, unfolded, fused, given its
+    // movers and its residency; then it is lowered, the row bodies are fused,
+    // allocated and synchronized, checked, and rendered.
     let mut k = k.clone();
-    let _ = elide;
-    // A store immediately followed by a load of the same page is a dead
-    // round-trip through L1; alias the load to the stored register and drop
-    // both, before `unfold` interleaves the index arithmetic.
     k.round_trips()?;
-    // A `loop ... unroll` body is written out first: everything after it sees
-    // one straight-line copy per trip, with the induction folded.
     k.unroll()?;
-    // A copy loop over consecutive pages is one NoC request of the whole run.
     k.coalesce_copy_loops()?;
     k.unfold()?;
-    // A `transpose` feeding a matmul becomes the Matrix Unit's transposed
-    // second operand here, before the movers and before `lower` mints a
-    // staging page for it.
     k.fuse_matmul_transpose()?;
-    // Every parameter page index is checked before the movers rewrite the
-    // accesses: an index past the last page reads whatever follows the tensor.
     k.check_param_pages()?;
-    // A parameter write and a read of the same page in one launch have no
-    // device-visible boundary between them.
     k.check_param_write_read()?;
-    // Stage every parameter access and split the list into the three segments.
     k.add_movers()?;
-    // Cross-chunk residency before the pages are placed: a page one trip
-    // publishes and several consumers read is dealt a resident copy.
     k.reside()?;
+    k.sync_cbs()?;
+    k.verify()?;
     let written = k.written_params();
     k.check_param_mut(&written)?;
     let param_bytes = k.param_bytes()?;
@@ -112,34 +64,44 @@ fn compile_pruned(k: &Kernel, target: crate::kernel::Target, elide: bool) -> Res
     if std::env::var_os("SKAM_IR").is_some() {
         eprintln!("--- virtual kernel ---\n{k}");
     }
+    // The kernel config block is the reserved minimum unless this module's
+    // programs, arguments and fan-out lists do not fit it, in which case it is
+    // raised to what they need and the whole machine program is lowered again.
     let base = tt_isa::arch::blackhole::l1::KERNEL_CONFIG.base;
     let mut block = u32::try_from(tt_isa::arch::blackhole::l1::KERNEL_CONFIG_MIN).map_err(|_| ttStatus::TT_ERROR_L1_ARENA)?;
     for _ in 0..16 {
         let data_base = u32::try_from(base + u64::from(block)).map_err(|_| ttStatus::TT_ERROR_L1_ARENA)?;
         let mut machine = k.clone();
-        machine.lower_math_at_for(data_base, target)?;
         let dst_dump = std::env::var_os("SKAM_DST_TRACE").is_some();
+        machine.lower_at_for(data_base, target)?;
         if dst_dump {
-            print_sfp_dsts("after math lowering", &machine);
+            print_sfp_dsts("after lower", &machine);
         }
         machine.fuse_bodies()?;
         if dst_dump {
             print_sfp_dsts("after fuse_bodies", &machine);
         }
-        machine.sync_cbs()?;
-        machine.lock_dst()?;
-        // The one check of the text program: the synchronization passes have
-        // left a virtual projection the verifier can read before its effects
-        // are lowered.
-        machine.virtual_projection().verify()?;
-        machine.lower_effect_ops_at_for(data_base, target)?;
-        machine.passes_after_lowering()?;
+        machine.licm()?;
+        machine.unpack_context();
+        machine.strength_reduce();
+        machine.alloc()?;
+        if dst_dump {
+            print_sfp_dsts("after alloc", &machine);
+        }
+        machine.reg_sync()?;
+        if dst_dump {
+            print_sfp_dsts("after reg_sync", &machine);
+        }
+        machine.sems.extend(crate::passes::lower::FIXED_SEMS);
+        machine.fuse();
+        if dst_dump {
+            print_sfp_dsts("after fuse", &machine);
+        }
+        machine.check_deadlock()?;
+        machine.verify_machine()?;
         if dst_dump {
             print_sfp_dsts("after passes", &machine);
         }
-        // `SKAM_MIR=1` prints each role program as the machine kernel has it:
-        // the artifact a store/wait/reserve/push placement question is read
-        // from, host-side, without a card.
         if std::env::var_os("SKAM_MIR").is_some() {
             for core in [
                 crate::kernel::Core::Reader,
@@ -154,16 +116,9 @@ fn compile_pruned(k: &Kernel, target: crate::kernel::Target, elide: bool) -> Res
                 }
             }
         }
-        // The schedule check: the five role programs must be able to finish
-        // together on the cbs, sems and l1_semaphore words this plan hands them.
-        // A pipeline that can only deadlock is refused here, before a launch,
-        // not diagnosed on a wedged card (`src/deadlock.rs`).
         let mut module = machine.render(data_base, grid.clone(), &launch_params)?;
         module.written = written.clone();
         module.param_bytes = param_bytes.clone();
-        // The two lists are built from the same parameter ops, so a mismatch
-        // is a compiler defect, not a program's: refuse it by name rather than
-        // let the launch check compare the wrong pair.
         if module.param_bytes.len() != module.params.len() {
             let status = ttStatus::TT_ERROR_ARGUMENT;
             eprintln!(
@@ -173,9 +128,6 @@ fn compile_pruned(k: &Kernel, target: crate::kernel::Target, elide: bool) -> Res
             );
             return Err(status);
         }
-        // A launch is one ring slot, and its argument block must fit the slot
-        // stride the ring is sized from. `RING_MAX_ARGS_WORDS` is the one
-        // width constant: the ring, the slot and this refusal all read it.
         if module.args_words > crate::device::RING_MAX_ARGS_WORDS {
             let status = ttStatus::TT_ERROR_TOO_MANY_PARAMETERS;
             eprintln!(
@@ -185,9 +137,6 @@ fn compile_pruned(k: &Kernel, target: crate::kernel::Target, elide: bool) -> Res
             );
             return Err(status);
         }
-        // Both encodings of the compute programs count: the card stages
-        // `silicon_cores` and the simulator `cores`, and the block must hold
-        // whichever the target runs.
         let lengths = match &module.programs {
             ModulePrograms::Blackhole(p) => [
                 p.reader.len(),
@@ -212,73 +161,14 @@ fn compile_pruned(k: &Kernel, target: crate::kernel::Target, elide: bool) -> Res
                 );
             }
             module.hash = module_hash(&module);
+            log_program(&module);
             return Ok(module);
         }
-        // The block is the dense staging area: shrink or grow it to exactly
-        // this module's six programs, its argument arrays, the device-wide
-        // ring's slots and the fan-out lists, then lower again so every
-        // address the programs name is the one this block holds.
         block = needed;
     }
     let status = ttStatus::TT_ERROR_L1_ARENA;
     eprintln!("libskamandros: {status}: the dense program block did not settle after 16 lowerings");
     Err(status)
-}
-
-/// The machine passes after lowering and synchronization.
-impl Kernel {
-    /// Everything after the final lowering and the synchronization placement:
-    /// hoist and allocate, derive the `DstId` semaphores, fuse the role
-    /// streams, check the deadlock and verify the machine program.
-    pub(crate) fn passes_after_lowering(&mut self) -> Result<(), ttStatus> {
-        let machine = self;
-        let dst_dump = std::env::var_os("SKAM_DST_TRACE").is_some();
-        // Invariant configuration writes move out of the loops before `alloc`
-        // reads the loop positions for `DstId` liveness and before `deadlock` walks
-        // the same loops. Nothing this pass touches names a `DstId` or a lane.
-        machine.licm()?;
-        // Each unpack tile gets its own config context, tt-metal's double buffer.
-        machine.unpack_context();
-        // Every `index / shape` and `index % shape` by a power of two becomes a
-        // shift or a mask, as tt-metal's compiler folds it.
-        machine.strength_reduce();
-        // Allocation runs on the lowering's own order, where a section's read
-        // follows its write, so a `DstId` slot is reused across sections. `reg_sync`
-        // then derives the circular-buffer operations from the physical slots, so every reuse the
-        // ranges allowed is one the roles pace.
-        machine.alloc()?;
-        if dst_dump {
-            print_sfp_dsts("after alloc", machine);
-        }
-        // The circular-buffer operations are derived from the accesses, before fusion replaces the
-        // cross-core order with the per-core streams.
-        machine.reg_sync()?;
-        if dst_dump {
-            print_sfp_dsts("after reg_sync", machine);
-        }
-        // The IR locks carry tt-metal's `DstId` section circular-buffer operation (a whole section at
-        // a time, which the per-slot semaphores cannot express across a loop). The
-        // semaphores above still order the unpacker's pages and pace `Src`/`DstId` reuse.
-        machine.sems.extend(crate::passes::lower::LOCK_SEMS);
-        // Row-body fusion is part of the program the launch runs: it merges the
-        // streams' row bodies and can change the order of the ops the roles wait
-        // on. The deadlock model must therefore walk the *fused* machine — checking
-        // before `fuse` accepted the `gdn_fused` body whose fused streams deadlock
-        // (the card wedged at `CbReserve cb2`).
-        machine.fuse();
-        if dst_dump {
-            print_sfp_dsts("after fuse", machine);
-        }
-        // A launch whose five roles can block each other forever never returns: the
-        // tile spins in its wait loops until the watchdog gives up, which strands
-        // it. The model is checked here, on the streams and the cbs the launch
-        // actually runs (`SKAM_DEBUG=4` prints the state a stall reached).
-        // First give a loop-carried cb the pages its schedule needs (the plan sizes
-        // it from the body, and a body that publishes inside a loop carries a page
-        // per trip); then refuse a launch that still cannot finish.
-        machine.check_deadlock()?;
-        machine.verify_machine()
-    }
 }
 
 /// Render one machine kernel: the five programs as words, the setup program

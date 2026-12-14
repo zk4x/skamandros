@@ -81,32 +81,12 @@ const VIRTUAL: u16 = 16;
 /// the fused stream.
 impl Kernel {
     pub fn fuse_bodies(&mut self) -> Result<(), ttStatus> {
-        // The list may hold virtual markers beside the machine ops the early
-        // partial lowering minted from them, so walk the linked list: a
-        // positional `snapshot` refuses virtual ops.
-        let mut entries: Vec<(OpId, OpKind, Op)> = Vec::new();
-        for (id, kind, op) in self.ops_with_kind() {
-            entries.push((id, kind, op.clone()));
-        }
-        // Which virtual markers are transparent: `early_compute` says the early
-        // lowering already turned the op into machine `Math` ops adjacent in the
-        // list. Every other virtual op — a loop marker, an end-of-reader, a
-        // `load`/`store`/`copy`, an FPU op, a scalar — is a barrier.
-        let mut transparent: Vec<bool> = Vec::with_capacity(entries.len());
-        for (id, kind, op) in &entries {
-            transparent.push(*kind == OpKind::Virtual && crate::passes::lower::early_compute(self, *id, op));
-        }
-        // Who writes, who reads and who merely names each `DstId`, over the whole
-        // program. A value whose `DstId` any other op names — a pack, a `MOVD2B`, the
-        // Matrix Unit — is never interior, whatever the run says. Only machine ops
-        // count: a marker is not a use of anything.
+        let entries: Vec<(OpId, OpKind, Op)> =
+            self.ops_with_kind().map(|(id, kind, op)| (id, kind, op.clone())).collect();
         let mut stores: BTreeMap<DstId, usize> = BTreeMap::new();
         let mut loads: BTreeMap<DstId, usize> = BTreeMap::new();
         let mut other: BTreeSet<DstId> = BTreeSet::new();
-        for (_, kind, op) in &entries {
-            if !kind.is_machine() {
-                continue;
-            }
+        for (_, _, op) in &entries {
             match *op {
                 Op::Sfpstore { reg, .. } => *stores.entry(reg).or_default() += 1,
                 Op::Sfpload { reg, .. } => *loads.entry(reg).or_default() += 1,
@@ -117,62 +97,32 @@ impl Kernel {
                 }
             }
         }
-
         let mut out: Vec<(Option<OpId>, OpKind, Op)> = Vec::with_capacity(entries.len());
         let mut at = 0usize;
         while at < entries.len() {
-            // A region is a maximal run of row-body ops on the math core with the
-            // transparent markers scattered through it; every circular-buffer
-            // operation, `Loop`, FPU op, mover op and barrier marker ends it.
             let start = at;
-            let mut markers: Vec<usize> = Vec::new();
             let mut rows: Vec<usize> = Vec::new();
             while at < entries.len() {
-                let kind = entries[at].1;
-                let op = &entries[at].2;
-                if kind == OpKind::Virtual {
-                    if transparent[at] {
-                        markers.push(at);
-                    } else {
-                        break;
-                    }
-                } else if kind == OpKind::Math && is_row_op(op) {
+                let (kind, op) = (entries[at].1, &entries[at].2);
+                if kind == OpKind::Math && is_row_op(op) {
                     rows.push(at);
+                    at += 1;
                 } else {
                     break;
                 }
-                at += 1;
             }
             if rows.is_empty() {
-                // No row body in the region — one barrier entry, or markers with no
-                // body: every entry stays exactly as it came.
-                if at == start {
-                    out.push((Some(entries[at].0), entries[at].1, entries[at].2.clone()));
-                    at += 1;
-                } else {
-                    for e in &entries[start..at] {
-                        out.push((Some(e.0), e.1, e.2.clone()));
-                    }
-                }
+                out.push((Some(entries[at].0), entries[at].1, entries[at].2.clone()));
+                at += 1;
                 continue;
             }
             let section: Vec<Op> = rows.iter().map(|&i| entries[i].2.clone()).collect();
             match parse_sweeps(&section) {
                 Some(sweeps) => {
-                    // The markers of a fused region go before the fused body, in
-                    // their original relative order; the machine ops they sat among
-                    // are gone into the body. Phase B skips the markers, so they do
-                    // not need to stay interleaved.
-                    for &i in &markers {
-                        out.push((Some(entries[i].0), entries[i].1, entries[i].2.clone()));
-                    }
                     for op in fuse_section(self, &sweeps, &stores, &loads, &other)? {
                         out.push((None, OpKind::Math, op));
                     }
                 }
-                // A shape the pass cannot read (a partial sweep, a body it did not
-                // mint): leave the region's machine ops and markers in their exact
-                // original order.
                 None => {
                     for e in &entries[start..at] {
                         out.push((Some(e.0), e.1, e.2.clone()));
@@ -180,23 +130,15 @@ impl Kernel {
                 }
             }
         }
-        set_mixed_ops(self, out);
-        Ok(())
-    }
-}
-
-/// Rebuild the mixed order, keeping an original entry on its own id when it was
-/// only moved (a marker or a barrier) and appending generated fused bodies under
-/// fresh ids. The virtual markers' operands therefore need no renumbering, which
-/// is what the late lowering's projection relies on.
-fn set_mixed_ops(m: &mut Kernel, ops: Vec<(Option<OpId>, OpKind, Op)>) {
-    m.reset_list();
-    for (old, kind, op) in ops {
-        if let Some(id) = old {
-            m.append_existing(id);
-        } else {
-            m.push(kind, op);
+        self.reset_list();
+        for (old, kind, op) in out {
+            if let Some(id) = old {
+                self.append_existing(id);
+            } else {
+                self.push(kind, op);
+            }
         }
+        Ok(())
     }
 }
 

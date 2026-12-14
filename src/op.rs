@@ -924,19 +924,6 @@ pub enum Op {
     Push { cb: OpId, n: Dim },
     /// `pop %cb`: the page just consumed is released.
     Pop { cb: OpId, n: Dim },
-    /// The four below are the compiler's, not the language's: `lock_dst` places
-    /// them on the `DstId` sections it finds, the printer names them in a dump,
-    /// and the parser has no word for any of them. A program that wrote one
-    /// would be describing another program's `DstId` semaphores.
-    ///
-    /// The math thread takes `DstId` back from the packer.
-    MathLock,
-    /// The math thread hands its `DstId` section to the packer.
-    MathUnlock,
-    /// The packer waits for the math thread's `DstId` section.
-    PackLock,
-    /// The packer hands `DstId` back to the math thread.
-    PackUnlock,
 }
 
 // ---- operand accessors ----
@@ -955,10 +942,6 @@ impl Op {
             | Op::EndLoop
             | Op::EndReader
             | Op::EndCompute
-            | Op::MathLock
-            | Op::MathUnlock
-            | Op::PackLock
-            | Op::PackUnlock
             | Op::GridCoord { .. } => None,
             Op::Shape(_) => None,
             Op::Param { shape, .. } => [shape].get(idx).copied(),
@@ -1043,10 +1026,6 @@ impl Op {
             | Op::EndLoop
             | Op::EndReader
             | Op::EndCompute
-            | Op::MathLock
-            | Op::MathUnlock
-            | Op::PackLock
-            | Op::PackUnlock
             | Op::GridCoord { .. } => ParamsMut::Empty,
             Op::Shape(terms) => ParamsMut::Slice(terms.iter_mut()),
             Op::Param { shape, .. } => ParamsMut::One(Some(shape)),
@@ -1351,10 +1330,6 @@ impl Op {
 
     pub(crate) const fn sem_poll_below(sem: u8, bound: u8) -> Op {
         Op::SemPollBelow { sem, bound }
-    }
-
-    pub(crate) const fn sem_wait_no_get(sem: u8, before: u8) -> Op {
-        Op::SemWaitNoGet { sem, before }
     }
 
     pub(crate) const fn set_dma_reg(value: u8, target: u8, high: bool) -> Op {

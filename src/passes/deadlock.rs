@@ -546,11 +546,7 @@ impl Pace {
         }
         let mut sems = BTreeMap::new();
         for &(sem, value) in &m.sems {
-            let max = if u32::from(sem) == u32::from(crate::passes::lower::SEM_MATH_PACK) {
-                1
-            } else {
-                tt_isa::arch::blackhole::sync::MAX_VALUE as u32
-            };
+            let max = tt_isa::arch::blackhole::sync::MAX_VALUE as u32;
             sems.insert(sem, (u32::from(value), max));
         }
         Self {

@@ -12267,3 +12267,25 @@ post fix.
 Condensed `sync_cbs`'s stale mechanism comments and removed its dead
 loop-carried fill branch (`after >= before` did nothing). `SKAM_LOG_SYNC`
 still matches byte for byte on `a_block_accumulator_crosses_a_k_loop`.
+
+### One Dst synchronization pass after allocation and fusion (2026-12-14)
+
+`lock_dst` is deleted: the section handshake between math and pack is now an
+ordinary pair of derived edges in `reg_sync` (`Math->Pack` data, `Pack->Math`
+reuse) alongside the unpack/math/pack edges, on the allocated physical slots
+and the fused row bodies. `reg_sync` now runs after `alloc`, which is after
+`fuse_bodies`; it no longer reserves `SEM_MATH_PACK` or treats Math<->Pack
+specially, and the lock-only IR ops and their lowering arms are gone. The
+per-section access list is sorted by completion position, so a recorded
+`MVMUL` whose write drains at a later `WAIT_MATRIX` stays after the zero-store
+writes that precede it. `FIXED_SEMS` now reserves only `SEM_UNPACK_SYNC`.
+
+`compile.rs` has one flat `compile` method: it calls every pass in order on one
+`Kernel` (no `compile_uncached`/`compile_pruned`/`passes_after_lowering` and no
+staged math/effect lowering split); lowering is one full pass before fusion and
+allocation. Debugger audit on `matmul_runs_on_the_simulator` now names the
+wrong order directly: `pack waits on sem 0 = 0, last posted by math @5885`,
+with the watched Dst showing `MVMUL -11 @5885` overwritten by
+`SFPSTORE 0 @9478`.
+
+Gate: `cargo test --test coverage` 20/20 on the simulator.

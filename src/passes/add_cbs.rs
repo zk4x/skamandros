@@ -23,7 +23,7 @@
 //!
 //! Nothing else: [`crate::sync_cbs`] places the reserve/push around the store
 //! and the wait/pop around the load, from those accesses, on this kernel, and
-//! [`crate::lock_dst`] places the `DstId` locks around the store. That is the
+//! [`crate::passes::optimize::reg_sync`] places the `DstId` semaphores around the store. That is the
 //! point of the pass — after it, every CB a launch reads or writes is an
 //! `Op::CbId` in the program, so every circular-buffer operation is placed by those two passes and
 //! checked by `sync_cbs`' balance proof before the lowering runs.
