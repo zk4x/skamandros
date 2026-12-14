@@ -12250,3 +12250,16 @@ the TTI post leaves one store post and one get per row.
 Datum: `a_block_accumulator_crosses_a_k_loop` no longer times out; it now
 reaches the value check and fails `element 3072: got 128, want 256` (next
 seam).
+
+### Rewriting the synchronization passes for readability (2026-12-14)
+
+Started restructuring `lock_dst`, `sync_cbs` and `reg_sync` before fixing the
+remaining simulator failures. `sync_cbs` now keys read groups by a single
+`(cb, Body)` map holding `BodyReads { group, partials }`, extracts fill
+resolution and the insertion phases into named methods, and shares one
+`release_anchor` helper; the emitted cb operations are unchanged
+(`SKAM_LOG_SYNC` matches on `a_block_accumulator_crosses_a_k_loop`, still
+fails the same `128` vs `256` element). `lock_dst` walks through a `Sections`
+state machine (`reader_end`/`compute_end`/`loop_begin`/`loop_end`/`math`/
+`pack`). Removed the dead `Op::sem_post` helper left by the duplicate sem5
+post fix.

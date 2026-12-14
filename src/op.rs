@@ -1353,10 +1353,6 @@ impl Op {
         Op::SemPollBelow { sem, bound }
     }
 
-    pub(crate) const fn sem_post(sem: u8) -> Op {
-        Op::SemPost { sem }
-    }
-
     pub(crate) const fn sem_wait_no_get(sem: u8, before: u8) -> Op {
         Op::SemWaitNoGet { sem, before }
     }
