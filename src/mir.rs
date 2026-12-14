@@ -1821,13 +1821,20 @@ impl fmt::Display for Scheduled<'_> {
         let mut nodes: Vec<(Core, usize, MirOp, usize)> = Vec::new();
         let mut streams: Vec<Vec<usize>> = vec![Vec::new(); cores.len()];
         let mut id_at: BTreeMap<usize, usize> = BTreeMap::new();
+        // `Semset` is a table entry, not an instruction, so it is not a node.
+        // It still counts in the stream index: that index is the tag the
+        // machine listing and the encoded listing print (`; #N`), and a trace
+        // word is looked up by it.
+        let mut semsets = vec![0usize; cores.len()];
         for (position, (core, op)) in self.m.ops.iter().enumerate() {
+            let slot = cores.iter().position(|c| c == core).unwrap_or(0);
             if matches!(op, MirOp::Semset { .. }) {
+                semsets[slot] += 1;
                 continue;
             }
-            let slot = cores.iter().position(|c| c == core).unwrap_or(0);
             let id = nodes.len();
-            nodes.push((*core, streams[slot].len(), *op, position));
+            let index = streams[slot].len() + semsets[slot];
+            nodes.push((*core, index, *op, position));
             id_at.insert(position, id);
             streams[slot].push(id);
         }
@@ -1886,17 +1893,40 @@ impl fmt::Display for Scheduled<'_> {
                 ready.push(Reverse((node.3, id)));
             }
         }
+        // Loop nesting depth per core slot, for indentation only.
+        let mut depths = vec![0usize; cores.len()];
         let mut done = 0usize;
         while let Some(Reverse((_, id))) = ready.pop() {
             let (core, local, op, _) = nodes[id];
-            write!(f, "{:<6} #{:<5} ", core.name(), local)?;
+            let slot = cores.iter().position(|c| *c == core).unwrap_or(0);
+            let mut depth = depths[slot];
+            match op {
+                MirOp::EndLoop => {
+                    depth = depth.saturating_sub(1);
+                    depths[slot] = depth;
+                }
+                _ => {}
+            }
+            let indent = " ".repeat(depth * 2);
+            write!(f, "{}{:<6} #{:<5} ", indent, core.name(), local)?;
             write_op(f, &op)?;
             writeln!(f)?;
             if let Some(from) = paired.get(&id) {
                 let (p_core, p_local, p_op, _) = nodes[*from];
-                write!(f, "{:<6} #{:<5} ^ pairs {} #{} ", "", "", p_core.name(), p_local)?;
+                write!(
+                    f,
+                    "{}{:<6} #{:<5} ^ pairs {} #{} ",
+                    " ".repeat(depth * 2 + 2),
+                    "",
+                    "",
+                    p_core.name(),
+                    p_local
+                )?;
                 write_op(f, &p_op)?;
                 writeln!(f)?;
+            }
+            if let MirOp::Loop { .. } = op {
+                depths[slot] += 1;
             }
             done += 1;
             for &next in &succ[id] {

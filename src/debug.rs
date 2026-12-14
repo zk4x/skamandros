@@ -48,6 +48,9 @@ pub(crate) fn machine(m: &MachineKernel) {
     if std::env::var_os("SKAM_CB").is_some() {
         cbs(m);
     }
+    if std::env::var_os("SKAM_SEM").is_some() {
+        sems(m);
+    }
 }
 
 /// One circular buffer access, as the debugger and the verifier both see it.
@@ -169,6 +172,97 @@ pub(crate) fn cbs(m: &MachineKernel) {
             }
             if pop != reserve {
                 eprintln!("  MISMATCH: pop {pop} against reserve {reserve}");
+            }
+        }
+    }
+}
+
+/// Print each semaphore's credits per loop trip when `SKAM_SEM` is set.
+///
+/// The cb dump's twin for the semaphore side: every `SemPost`/`SemPostBare` is
+/// a page's worth of credit published, every `SemWait`/`SemGet` takes one, and
+/// `SemWaitNoGet` only peeks (`semwaitn`). A semaphore that is taken but never
+/// posted is the rung missing between two roles — the seam the unary loop had
+/// when the unpack's post had no matching math wait.
+pub(crate) fn sems(m: &MachineKernel) {
+    use crate::mir::{Core, MirOp};
+    let mut depth = [0usize; 5];
+    let mut nth = [0usize; 5];
+    // (sem, role, kind, index, depth, per-trip?)
+    struct Use {
+        role: &'static str,
+        kind: &'static str,
+        index: usize,
+        depth: usize,
+    }
+    let mut uses: Vec<(u8, Use)> = Vec::new();
+    for (core, op) in m.ops.iter() {
+        let slot = *core as usize;
+        let n = nth[slot];
+        nth[slot] += 1;
+        match *op {
+            MirOp::Loop { .. } => {
+                depth[slot] += 1;
+                continue;
+            }
+            MirOp::EndLoop => {
+                depth[slot] = depth[slot].saturating_sub(1);
+                continue;
+            }
+            _ => {}
+        }
+        let (kind, sem) = match *op {
+            MirOp::SemWait { sem, .. } => ("take", sem),
+            MirOp::SemGet { sem } => ("get", sem),
+            MirOp::SemWaitNoGet { sem, .. } => ("peek", sem),
+            MirOp::SemWaitFree { sem } => ("free", sem),
+            MirOp::SemPost { sem } | MirOp::SemPostBare { sem } => ("post", sem),
+            _ => continue,
+        };
+        let role = match *core {
+            Core::Reader => "reader",
+            Core::Unpack => "unpack",
+            Core::Math => "math",
+            Core::Pack => "pack",
+            Core::Writer => "writer",
+        };
+        uses.push((
+            sem,
+            Use {
+                role,
+                kind,
+                index: n,
+                depth: depth[slot],
+            },
+        ));
+    }
+    eprintln!("--- semaphore credits ---");
+    for (sem, _) in m.sems.iter() {
+        let mut line = format!("sem{sem}:");
+        let mut posts = 0u32;
+        let mut takes = 0u32;
+        let mut all_inside = true;
+        for (id, u) in uses.iter().filter(|(id, _)| id == sem) {
+            line.push_str(&format!(
+                " {} {}#{}@{}",
+                u.role, u.kind, u.index, u.depth
+            ));
+            if u.depth == 0 {
+                all_inside = false;
+                continue;
+            }
+            match u.kind {
+                "post" => posts += 1,
+                "take" | "get" => takes += 1,
+                _ => {}
+            }
+            let _ = id;
+        }
+        eprintln!("{line}");
+        if all_inside {
+            eprintln!("  per trip: post {posts}, take {takes}");
+            if posts != takes {
+                eprintln!("  MISMATCH: post {posts} against take {takes}");
             }
         }
     }
