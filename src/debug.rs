@@ -51,6 +51,9 @@ pub(crate) fn machine(m: &MachineKernel) {
     if std::env::var_os("SKAM_SEM").is_some() {
         sems(m);
     }
+    if std::env::var_os("SKAM_CTX").is_some() {
+        contexts(m);
+    }
 }
 
 /// One circular buffer access, as the debugger and the verifier both see it.
@@ -269,6 +272,154 @@ pub(crate) fn sems(m: &MachineKernel) {
     }
 }
 
+/// One `Unpacr` as [`unpack_trips`]'s walk sees it: the trip it falls on, the
+/// config context its unit's last base write targeted, and the context the
+/// thread word selects there. [`unpack_contexts`] refuses on `write_context !=
+/// selected`; [`contexts`] prints every row.
+pub(crate) struct UnpackTrip {
+    /// The innermost enclosing loop's trip, counted the way the refusal's
+    /// message counts it (1 on the body's first pass, 0 outside every loop).
+    pub trip: u32,
+    /// The `Unpacr`'s op index.
+    pub op: usize,
+    pub unit: u8,
+    /// The context the unit's last base write (`Wrcfg` or scalar `Li`) named.
+    pub write_context: u16,
+    /// The context the thread word selects at the `Unpacr`.
+    pub selected: u16,
+    /// The op index of that last base write.
+    pub write_op: usize,
+    /// The op index of the thread word that set `selected`, or `None` when
+    /// none was seen (startup leaves context 0 selected).
+    pub sel_op: Option<usize>,
+}
+
+/// The config-context walk as data: one row per `Unpacr` whose unit has had a
+/// base write, in walk order. Each loop's body is walked three trips (a loop
+/// that states its count only that many), so a row's `trip` is the number the
+/// refusal's message names.
+fn unpack_trips(m: &MachineKernel) -> Vec<UnpackTrip> {
+    use crate::mir::MirOp;
+    use tt_isa::cfg::blackhole::{thcon, thread};
+    let bases = [
+        thcon::THCON_SEC0_REG3_Base_address.addr32(),
+        thcon::THCON_SEC1_REG3_Base_address.addr32(),
+    ];
+    let cfg_base = <tt_isa::arch::blackhole::Blackhole as tt_isa::arch::Arch>::TENSIX_CFG_BASE;
+    let context_word = thread::UNPACK_MISC_CFG_CfgContextOffset_0.addr32();
+    // The unit and target context a base write's cfg word names.
+    let target = |cfg: u16| -> Option<(usize, u16)> {
+        if cfg == bases[0] || cfg == bases[0] + 1 {
+            Some((0, cfg - bases[0]))
+        } else if cfg == bases[1] || cfg == bases[1] + 1 {
+            Some((1, cfg - bases[1]))
+        } else {
+            None
+        }
+    };
+    // The context of the last base write per unit, and the context the thread
+    // word selects; kernel startup leaves context 0 selected.
+    let mut last: [Option<(u16, usize)>; 2] = [None, None];
+    let mut sel = 0u16;
+    let mut sel_at: Option<usize> = None;
+    let mut trips: Vec<UnpackTrip> = Vec::new();
+    let mut i = 0usize;
+    // (body start, trips done, trips to walk) of each enclosing loop, innermost
+    // last. A loop that states its count is walked no more trips than it has,
+    // so a one-trip body cannot produce a carryover that never happens; a count
+    // in a register is walked three, because the program must be right for
+    // every trip the hardware can take.
+    let mut loops: Vec<(usize, u32, u32)> = Vec::new();
+    while i < m.ops.len() {
+        match m.ops[i].1 {
+            MirOp::Loop { count } => {
+                loops.push((i + 1, 0, count.clamp(1, 3)));
+                i += 1;
+                continue;
+            }
+            MirOp::LoopReg { .. } => {
+                loops.push((i + 1, 0, 3));
+                i += 1;
+                continue;
+            }
+            MirOp::EndLoop => {
+                if let Some((start, done, walk)) = loops.last_mut() {
+                    *done += 1;
+                    if *done < *walk {
+                        i = *start;
+                        continue;
+                    }
+                    loops.pop();
+                }
+                i += 1;
+                continue;
+            }
+            MirOp::ThreadWord { addr, value } if addr == context_word => {
+                sel = value & 1;
+                sel_at = Some(i);
+            }
+            MirOp::Wrcfg { cfg, .. } => {
+                if let Some((unit, ctx)) = target(cfg) {
+                    last[unit] = Some((ctx, i));
+                }
+            }
+            MirOp::Li { value, .. } => {
+                if let Some(at) = u64::from(value).checked_sub(cfg_base) {
+                    if at % 4 == 0 {
+                        if let Ok(cfg) = u16::try_from(at / 4) {
+                            if let Some((unit, ctx)) = target(cfg) {
+                                last[unit] = Some((ctx, i));
+                            }
+                        }
+                    }
+                }
+            }
+            MirOp::Unpacr { unit, .. } => {
+                if let Some((ctx, wpos)) = last[unit as usize] {
+                    trips.push(UnpackTrip {
+                        trip: loops.last().map_or(0, |&(_, done, _)| done + 1),
+                        op: i,
+                        unit,
+                        write_context: ctx,
+                        selected: sel,
+                        write_op: wpos,
+                        sel_op: sel_at,
+                    });
+                }
+            }
+            _ => {}
+        }
+        i += 1;
+    }
+    trips
+}
+
+/// Which loop trip changes an unpacker's base context: one line per `Unpacr`
+/// the walk sees, the rows [`unpack_contexts`] refuses on.
+pub(crate) fn contexts(m: &MachineKernel) {
+    if std::env::var_os("SKAM_CTX").is_none() {
+        return;
+    }
+    for trip in unpack_trips(m) {
+        eprintln!(
+            "trip {:<2} op {:>4} unpack {}  write ctx {} (op {:>4})  selected ctx {} (thread word op {}){}",
+            trip.trip,
+            trip.op,
+            trip.unit,
+            trip.write_context,
+            trip.write_op,
+            trip.selected,
+            trip.sel_op
+                .map_or_else(|| "-".to_owned(), |at| at.to_string()),
+            if trip.write_context != trip.selected {
+                "  MISMATCH"
+            } else {
+                ""
+            },
+        );
+    }
+}
+
 /// Check what the debugger prints, when `SKAM_VERIFY` is set: a launch whose
 /// circular buffers move a different number of pages in than out per trip is
 /// refused by name instead of being read off a dump.
@@ -327,102 +478,22 @@ pub(crate) fn verify(m: &MachineKernel) -> Result<(), ttStatus> {
 /// Each loop's body is therefore walked three trips: the selected context is
 /// one bit, so trip 2 carries every seam a loop can.
 fn unpack_contexts(m: &MachineKernel) -> Result<(), ttStatus> {
-    use crate::mir::MirOp;
-    use tt_isa::cfg::blackhole::{thcon, thread};
-    let bases = [
-        thcon::THCON_SEC0_REG3_Base_address.addr32(),
-        thcon::THCON_SEC1_REG3_Base_address.addr32(),
-    ];
-    let cfg_base = <tt_isa::arch::blackhole::Blackhole as tt_isa::arch::Arch>::TENSIX_CFG_BASE;
-    let context_word = thread::UNPACK_MISC_CFG_CfgContextOffset_0.addr32();
-    // The unit and target context a base write's cfg word names.
-    let target = |cfg: u16| -> Option<(usize, u16)> {
-        if cfg == bases[0] || cfg == bases[0] + 1 {
-            Some((0, cfg - bases[0]))
-        } else if cfg == bases[1] || cfg == bases[1] + 1 {
-            Some((1, cfg - bases[1]))
-        } else {
-            None
+    for trip in unpack_trips(m) {
+        if trip.write_context != trip.selected {
+            let selected = trip.sel_op.map_or_else(
+                || "no thread word was seen (startup leaves context 0)".to_owned(),
+                |at| format!("the thread word at op {at}"),
+            );
+            let later = if trip.trip > 1 {
+                format!("this is loop trip {}, so ", trip.trip)
+            } else {
+                String::new()
+            };
+            return Err(crate::status::internal_bug(format!(
+                "op {} unpacks unit {} while {selected} selects config context {}, but unit {}'s last base write (op {}) targeted context {}: {later}the unpacker reads the other context's base, i.e. the other operand's page or a stale one (SKAM_ORDER prints the two writes)",
+                trip.op, trip.unit, trip.selected, trip.unit, trip.write_op, trip.write_context,
+            )));
         }
-    };
-    // The context of the last base write per unit, and the context the thread
-    // word selects; kernel startup leaves context 0 selected.
-    let mut last: [Option<(u16, usize)>; 2] = [None, None];
-    let mut sel = 0u16;
-    let mut sel_at: Option<usize> = None;
-    let mut i = 0usize;
-    // (body start, trips done, trips to walk) of each enclosing loop, innermost
-    // last. A loop that states its count is walked no more trips than it has,
-    // so a one-trip body cannot produce a carryover that never happens; a count
-    // in a register is walked three, because the program must be right for
-    // every trip the hardware can take.
-    let mut loops: Vec<(usize, u32, u32)> = Vec::new();
-    while i < m.ops.len() {
-        match m.ops[i].1 {
-            MirOp::Loop { count } => {
-                loops.push((i + 1, 0, count.clamp(1, 3)));
-                i += 1;
-                continue;
-            }
-            MirOp::LoopReg { .. } => {
-                loops.push((i + 1, 0, 3));
-                i += 1;
-                continue;
-            }
-            MirOp::EndLoop => {
-                if let Some((start, trips, walk)) = loops.last_mut() {
-                    *trips += 1;
-                    if *trips < *walk {
-                        i = *start;
-                        continue;
-                    }
-                    loops.pop();
-                }
-                i += 1;
-                continue;
-            }
-            MirOp::ThreadWord { addr, value } if addr == context_word => {
-                sel = value & 1;
-                sel_at = Some(i);
-            }
-            MirOp::Wrcfg { cfg, .. } => {
-                if let Some((unit, ctx)) = target(cfg) {
-                    last[unit] = Some((ctx, i));
-                }
-            }
-            MirOp::Li { value, .. } => {
-                if let Some(at) = u64::from(value).checked_sub(cfg_base) {
-                    if at % 4 == 0 {
-                        if let Ok(cfg) = u16::try_from(at / 4) {
-                            if let Some((unit, ctx)) = target(cfg) {
-                                last[unit] = Some((ctx, i));
-                            }
-                        }
-                    }
-                }
-            }
-            MirOp::Unpacr { unit, .. } => {
-                if let Some((ctx, wpos)) = last[unit as usize] {
-                    if ctx != sel {
-                        let trip = loops.last().map_or(0, |&(_, done, _)| done + 1);
-                        let selected = sel_at.map_or_else(
-                            || "no thread word was seen (startup leaves context 0)".to_owned(),
-                            |at| format!("the thread word at op {at}"),
-                        );
-                        let later = if trip > 1 {
-                            format!("this is loop trip {trip}, so ")
-                        } else {
-                            String::new()
-                        };
-                        return Err(crate::status::internal_bug(format!(
-                            "op {i} unpacks unit {unit} while {selected} selects config context {sel}, but unit {unit}'s last base write (op {wpos}) targeted context {ctx}: {later}the unpacker reads the other context's base, i.e. the other operand's page or a stale one (SKAM_ORDER prints the two writes)"
-                        )));
-                    }
-                }
-            }
-            _ => {}
-        }
-        i += 1;
     }
     Ok(())
 }
