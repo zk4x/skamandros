@@ -11754,3 +11754,40 @@ Datum, `one_bf8_matmul_at_the_tt_metal_block_shape`, tile 0, one launch
 The pack-config-before-the-wait fix is real but bounded by that 506 clocks
 (~1%); the 15 983-clock interval and the 130-clock tile product are the two
 numbers that can move the TFLOP/s.
+
+### Pack config hoisted before the wait: correct on the card, ~1% by design
+
+`hoist_pack_config` drops every repeat of the same `SetPackConfig` and, when the
+program uses one config, moves it ahead of the pack's first blocking op. The
+stream now has one config at pack `#22` (`semwaitn 6` is `#23`), where tt-metal's
+`pack_init` programs it before the loop; the per-tile body carries the offset and
+the address only.
+
+Datum: `one_bf8_matmul_at_the_tt_metal_block_shape`, card (`TT_HARDWARE=1`,
+AICLK 1350): **0.107 ms, 18.8 TFLOP/s, 270 GB/s, lane0 1024, worst |diff| 0**,
+`test result: ok`; sim: lane0 1024, worst |diff| 0. The earlier card log with
+`lane0 32, worst |diff| inf` is superseded by the A page-index fix.
+
+The gain is bounded by the pack phase itself (506 clocks of 51 857, 1.0%), so
+the throughput number is unchanged at this granularity; what changed is the
+order (config no longer sits behind the wait, and no longer re-emitted eight
+times).
+
+The suite is not green: `cargo test --tests` (sim) is **227 passed, 11 failed**,
+and the same 11 fail with the hoist disabled, so they are not this change.
+Each is recorded here because a red suite must not be quiet:
+
+- `lower::tests::a_dst_write_after_a_post_waits_for_the_packer` -- no `SemPost`
+  after the first `SetPackOffset` (`lower.rs:13490`).
+- `lower::tests::a_computed_scalar_addend_takes_the_lane_path` (`:13642`),
+  `a_computed_scalar_shift_amount_takes_the_lane_path` (`:13594`).
+- `optimize::tests::a_loop_invariant_unpack_reads_its_post_once_outside_both_loops`
+  (`:2480`), `one_over_edge_rides_one_l1_word` (`:2500`, left 0),
+  `sixty_four_row_triples_become_one_body` (`:2165`, left 5).
+- `sync_cbs::tests::a_read_that_can_start_before_the_writer_loop_is_refused`
+  (`:4306`, returns `Err(TT_ERROR_CB_UNBALANCED)`).
+- `ir_tests::a_transpose_and_a_loaded_tile_do_not_share_one_dst_row` (`:3046`).
+- `compile::tests::a_matmul_carries_quasar_compute_programs` (`:1263`),
+  `every_wakeup_waits_for_the_unpacker_to_count_the_previous_trip` (`:1436`).
+- `deadlock::recorded_fixtures_pace` (`:1136`, fixture
+  `programs/qwen_blocks_l2_norm.ir`).

@@ -4307,7 +4307,66 @@ fn lower_with(k: &Kernel, data_base: u32, target: Target) -> Result<MachineKerne
         );
         return Err(ttStatus::TT_INTERNAL_BUG);
     }
+    hoist_pack_config(&mut m);
     Ok(m)
+}
+
+/// tt-metal programs the packer's config once, at init, and the per-tile body
+/// carries only the destination and the address: `pack_init` runs before the
+/// loop and `_llk_pack_` reconfigures the per-tile state (`llk_pack.h`).
+///
+/// The lowering emits `SetPackConfig` where the store is, i.e. behind the
+/// pack's wait, and once per output tile. Every repeat of the same config is
+/// dropped here (a config is write-only state and only another config changes
+/// it), and when one config is all the program uses it moves to just before the
+/// pack's first blocking op: the packer is then configured while math still
+/// owns `Dst`, instead of after the wait.
+fn hoist_pack_config(m: &mut MachineKernel) {
+    let mut current: Option<(DType, PackMask, bool)> = None;
+    let mut kept = 0usize;
+    let mut ops = Vec::with_capacity(m.ops.len());
+    for (core, op) in std::mem::take(&mut m.ops) {
+        if core == Core::Pack {
+            if let MirOp::SetPackConfig {
+                dtype,
+                mask,
+                l1_acc,
+            } = op
+            {
+                let key = (dtype, mask, l1_acc);
+                if current == Some(key) {
+                    continue;
+                }
+                current = Some(key);
+                kept += 1;
+            }
+        }
+        ops.push((core, op));
+    }
+    if kept == 1 {
+        let src = ops
+            .iter()
+            .position(|(core, op)| *core == Core::Pack && matches!(op, MirOp::SetPackConfig { .. }));
+        if let Some(src) = src {
+            let pos = ops[..src].iter().position(|(core, op)| {
+                *core == Core::Pack
+                    && matches!(
+                        op,
+                        MirOp::SemWait { .. }
+                            | MirOp::SemWaitNoGet { .. }
+                            | MirOp::SemWaitFree { .. }
+                            | MirOp::CbWait { .. }
+                            | MirOp::CbReserve { .. }
+                            | MirOp::WaitPacker
+                    )
+            });
+            if let Some(pos) = pos {
+                let cfg = ops.remove(src);
+                ops.insert(pos, cfg);
+            }
+        }
+    }
+    m.ops = ops;
 }
 
 /// The `ADDR_MOD` of each of the tile's sixteen `MVMUL`s, in tt-metal's order
