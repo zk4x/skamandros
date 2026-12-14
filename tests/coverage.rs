@@ -313,6 +313,14 @@ fn i32_bytes(values: &[i32]) -> Vec<u8> {
     values.iter().flat_map(|v| v.to_le_bytes()).collect()
 }
 
+/// A page is 32x32 = 1024 elements. The failing element's page is the loop
+/// trip that produced it and the in-page index is the `Dst` lane and the tile
+/// offset, so the datum names where in the program to look instead of a flat
+/// index the reader has to divide.
+fn where_element(i: usize) -> String {
+    format!("element {i} (page {}, in-page {})", i / 1024, i % 1024)
+}
+
 fn check_f32_pages(got: &[u8], want: &[f32], tol: f32, what: &str) {
     let got: Vec<f32> = got
         .chunks_exact(4)
@@ -323,7 +331,8 @@ fn check_f32_pages(got: &[u8], want: &[f32], tol: f32, what: &str) {
         let err = (g - w).abs() / w.abs().max(1.0);
         assert!(
             err <= tol,
-            "{what}: element {i}: got {g}, want {w} (rel {err} > {tol})"
+            "{what}: {}: got {g}, want {w} (rel {err} > {tol})",
+            where_element(i)
         );
     }
 }
@@ -335,7 +344,7 @@ fn check_i32_pages(got: &[u8], want: &[i32], what: &str) {
         .collect();
     assert_eq!(got.len(), want.len(), "{what}: output size");
     for (i, (g, w)) in got.iter().zip(want).enumerate() {
-        assert_eq!(g, w, "{what}: element {i}");
+        assert_eq!(g, w, "{what}: {}", where_element(i));
     }
 }
 
@@ -381,7 +390,8 @@ fn check_bf16_pages(got: &[u8], want: &[f32], tol: f32, what: &str) {
         if tol == 0.0 {
             assert_eq!(
                 g, expect,
-                "{what}: element {i}: got {g:#06x}, want {expect:#06x} ({w})"
+                "{what}: {}: got {g:#06x}, want {expect:#06x} ({w})",
+                where_element(i)
             );
         } else {
             let (gv, wv) = (widen_bf16(g), *w);
@@ -389,7 +399,8 @@ fn check_bf16_pages(got: &[u8], want: &[f32], tol: f32, what: &str) {
             let allowed = 0.008f32.max(tol);
             assert!(
                 err <= allowed,
-                "{what}: element {i}: got {gv}, want {wv} (rel {err} > {allowed})"
+                "{what}: {}: got {gv}, want {wv} (rel {err} > {allowed})",
+                where_element(i)
             );
         }
     }

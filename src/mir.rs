@@ -1782,3 +1782,144 @@ fn iop_name(op: IOp) -> &'static str {
         IOp::Ne => "ne",
     }
 }
+
+/// The machine kernel in the order its synchronization allows.
+///
+/// One line per op: each role's ops keep program order, and every wait comes
+/// after the post (semaphore) or push (circular buffer) it can consume, so the
+/// role interleaving is read off instead of inferred. `SKAM_ORDER=1` prints it
+/// beside the machine kernel.
+///
+/// The order is one linear extension; a pair the synchronization leaves free
+/// keeps the lowering order, so an unconstrained sequence reads as written. A
+/// take names the post or push it pairs with: the k-th take of a semaphore
+/// takes the earliest post still available (first in, first out), which is the
+/// order a counting credit moves in.
+pub struct Scheduled<'a> {
+    m: &'a MachineKernel,
+}
+
+impl MachineKernel {
+    /// The kernel in its synchronization order; see [`Scheduled`].
+    pub fn scheduled(&self) -> Scheduled<'_> {
+        Scheduled { m: self }
+    }
+}
+
+impl fmt::Display for Scheduled<'_> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        use std::cmp::Reverse;
+        use std::collections::{BTreeMap, BinaryHeap, VecDeque};
+        let cores = [
+            Core::Reader,
+            Core::Unpack,
+            Core::Math,
+            Core::Pack,
+            Core::Writer,
+        ];
+        // Node = (core, local index, op, position in the lowering order).
+        let mut nodes: Vec<(Core, usize, MirOp, usize)> = Vec::new();
+        let mut streams: Vec<Vec<usize>> = vec![Vec::new(); cores.len()];
+        let mut id_at: BTreeMap<usize, usize> = BTreeMap::new();
+        for (position, (core, op)) in self.m.ops.iter().enumerate() {
+            if matches!(op, MirOp::Semset { .. }) {
+                continue;
+            }
+            let slot = cores.iter().position(|c| c == core).unwrap_or(0);
+            let id = nodes.len();
+            nodes.push((*core, streams[slot].len(), *op, position));
+            id_at.insert(position, id);
+            streams[slot].push(id);
+        }
+        let n = nodes.len();
+        let mut succ: Vec<Vec<usize>> = vec![Vec::new(); n];
+        let mut indeg = vec![0usize; n];
+        fn edge(succ: &mut [Vec<usize>], indeg: &mut [usize], from: usize, to: usize) {
+            succ[from].push(to);
+            indeg[to] += 1;
+        }
+        for stream in &streams {
+            for pair in stream.windows(2) {
+                edge(&mut succ, &mut indeg, pair[0], pair[1]);
+            }
+        }
+        // The cross-role edges: a take waits for the post or push it consumes.
+        let mut paired: BTreeMap<usize, usize> = BTreeMap::new();
+        let mut sems: Vec<(usize, u8, bool)> = Vec::new();
+        let mut cbs: Vec<(usize, Cb, bool)> = Vec::new();
+        for (id, (_, _, op, position)) in nodes.iter().enumerate() {
+            let _ = id;
+            match *op {
+                MirOp::SemPost { sem } | MirOp::SemPostBare { sem } => sems.push((*position, sem, true)),
+                MirOp::SemWait { sem, .. }
+                | MirOp::SemWaitNoGet { sem, .. }
+                | MirOp::SemGet { sem } => sems.push((*position, sem, false)),
+                MirOp::CbPush { cb, .. } => cbs.push((*position, cb, true)),
+                MirOp::CbWait { cb, .. } | MirOp::CbPop { cb, .. } => cbs.push((*position, cb, false)),
+                _ => {}
+            }
+        }
+        let mut sem_posts: BTreeMap<u8, VecDeque<usize>> = BTreeMap::new();
+        for (position, sem, post) in sems {
+            let id = id_at[&position];
+            if post {
+                sem_posts.entry(sem).or_default().push_back(id);
+            } else if let Some(from) = sem_posts.get_mut(&sem).and_then(VecDeque::pop_front) {
+                edge(&mut succ, &mut indeg, from, id);
+                paired.insert(id, from);
+            }
+        }
+        let mut cb_posts: BTreeMap<Cb, VecDeque<usize>> = BTreeMap::new();
+        for (position, cb, post) in cbs {
+            let id = id_at[&position];
+            if post {
+                cb_posts.entry(cb).or_default().push_back(id);
+            } else if let Some(from) = cb_posts.get_mut(&cb).and_then(VecDeque::pop_front) {
+                edge(&mut succ, &mut indeg, from, id);
+                paired.insert(id, from);
+            }
+        }
+        // A linear extension, ties broken by the lowering order.
+        let mut ready: BinaryHeap<Reverse<(usize, usize)>> = BinaryHeap::new();
+        for (id, node) in nodes.iter().enumerate() {
+            if indeg[id] == 0 {
+                ready.push(Reverse((node.3, id)));
+            }
+        }
+        let mut done = 0usize;
+        while let Some(Reverse((_, id))) = ready.pop() {
+            let (core, local, op, _) = nodes[id];
+            write!(f, "{:<6} #{:<5} ", core.name(), local)?;
+            write_op(f, &op)?;
+            writeln!(f)?;
+            if let Some(from) = paired.get(&id) {
+                let (p_core, p_local, p_op, _) = nodes[*from];
+                write!(f, "{:<6} #{:<5} ^ pairs {} #{} ", "", "", p_core.name(), p_local)?;
+                write_op(f, &p_op)?;
+                writeln!(f)?;
+            }
+            done += 1;
+            for &next in &succ[id] {
+                indeg[next] -= 1;
+                if indeg[next] == 0 {
+                    ready.push(Reverse((nodes[next].3, next)));
+                }
+            }
+        }
+        if done != n {
+            writeln!(
+                f,
+                "--- {} ops are not reachable: their synchronization is a cycle ---",
+                n - done
+            )?;
+            for (id, (core, local, op, _)) in nodes.iter().enumerate() {
+                if indeg[id] != 0 {
+                    write!(f, "{:<6} #{:<5} ", core.name(), local)?;
+                    write_op(f, op)?;
+                    writeln!(f, "   [cycle]")?;
+                }
+            }
+        }
+        Ok(())
+    }
+}

@@ -22,6 +22,7 @@ use core::fmt;
 
 use crate::encode::{Elem, Stream};
 use crate::mir::MachineKernel;
+use crate::status::ttStatus;
 
 /// Whether the debug listing is asked for. Read once: the encoder checks it per
 /// op, and the environment cannot change mid-launch.
@@ -30,13 +31,184 @@ pub(crate) fn listing() -> bool {
     *LISTING.get_or_init(|| std::env::var_os("SKAM_IR").is_some())
 }
 
-/// Print the machine kernel when `SKAM_IR` is set.
+/// Print the machine kernel when `SKAM_IR` is set, its synchronization order
+/// when `SKAM_ORDER` is, and its circular-buffer credits when `SKAM_CB` is.
+///
+/// The order is the five roles interleaved by the semaphores and the cbs, one
+/// op per line, each take after the post or push it consumes. The cb credits
+/// are the second half of the same question: which role fills a buffer, which
+/// drains it, and how many pages of it move per loop trip.
 pub(crate) fn machine(m: &MachineKernel) {
     if std::env::var_os("SKAM_IR").is_some() {
         eprintln!("--- machine kernel ---\n{m}");
     }
+    if std::env::var_os("SKAM_ORDER").is_some() {
+        eprintln!("--- synchronization order ---\n{}", m.scheduled());
+    }
+    if std::env::var_os("SKAM_CB").is_some() {
+        cbs(m);
+    }
 }
 
+/// One circular buffer access, as the debugger and the verifier both see it.
+struct Access {
+    role: &'static str,
+    kind: &'static str,
+    index: usize,
+    /// How many loops enclose the access. A push in a prologue runs once for
+    /// the launch; one inside a loop runs once per trip.
+    depth: usize,
+    pages: u32,
+}
+
+/// Every circular buffer access in the machine kernel, in program order.
+///
+/// `index` is the op's index in its role's stream, the tag the encoded listing
+/// prints beside each word; `depth` is the number of enclosing `Loop` ops.
+fn cb_accesses(m: &MachineKernel) -> Vec<(u16, Access)> {
+    use crate::mir::{Core, MirOp};
+    let mut depth = [0usize; 5];
+    let mut nth = [0usize; 5];
+    let mut accesses = Vec::new();
+    for (core, op) in m.ops.iter() {
+        let slot = *core as usize;
+        let n = nth[slot];
+        nth[slot] += 1;
+        match *op {
+            MirOp::Loop { .. } => {
+                depth[slot] += 1;
+                continue;
+            }
+            MirOp::EndLoop => {
+                depth[slot] = depth[slot].saturating_sub(1);
+                continue;
+            }
+            _ => {}
+        }
+        let (kind, cb, pages) = match *op {
+            MirOp::CbWait { cb, n } => ("wait", cb, n),
+            MirOp::CbPop { cb, n } => ("pop", cb, n),
+            MirOp::CbReserve { cb, n } => ("reserve", cb, n),
+            MirOp::CbPush { cb, n } => ("push", cb, n),
+            _ => continue,
+        };
+        let role = match *core {
+            Core::Reader => "reader",
+            Core::Unpack => "unpack",
+            Core::Math => "math",
+            Core::Pack => "pack",
+            Core::Writer => "writer",
+        };
+        accesses.push((
+            cb.0,
+            Access {
+                role,
+                kind,
+                index: n,
+                depth: depth[slot],
+                pages,
+            },
+        ));
+    }
+    accesses
+}
+
+/// The pages each direction moves per loop trip for one cb: `(push, wait, pop,
+/// reserve)`. `None` when some access runs outside every loop, which has no
+/// per-trip count.
+fn cb_per_trip(accesses: &[(u16, Access)], id: u16) -> Option<(u32, u32, u32, u32)> {
+    let mut sums = (0, 0, 0, 0);
+    for (_, a) in accesses.iter().filter(|(cb, _)| *cb == id) {
+        if a.depth == 0 {
+            return None;
+        }
+        match a.kind {
+            "push" => sums.0 += a.pages,
+            "wait" => sums.1 += a.pages,
+            "pop" => sums.2 += a.pages,
+            "reserve" => sums.3 += a.pages,
+            _ => {}
+        }
+    }
+    Some(sums)
+}
+
+/// Print every circular buffer's accesses when `SKAM_CB` is set.
+///
+/// One line per cb with its page shape and the pages it holds, then every
+/// access in program order as `role kind#index @depth pages`. Below them, the
+/// pages each direction moves per trip: a producer that publishes once per trip
+/// against a consumer that waits twice, or a push outside the loop against a
+/// wait inside it, is named instead of read out of five streams. That is the
+/// cb-side twin of `reg_sync`'s per-section dump.
+pub(crate) fn cbs(m: &MachineKernel) {
+    let accesses = cb_accesses(m);
+    eprintln!("--- cb accesses ---");
+    for (cb, info) in m.cbs.iter() {
+        eprintln!(
+            "cb{} = {} {},{} x{} @0x{:x}",
+            cb.0,
+            info.dtype.name(),
+            info.page[0],
+            info.page[1],
+            info.len,
+            info.base
+        );
+        for (_, a) in accesses.iter().filter(|(id, _)| *id == cb.0) {
+            eprintln!(
+                "  {:<6} {}#{} @depth {} pages {}",
+                a.role, a.kind, a.index, a.depth, a.pages
+            );
+        }
+        if let Some((push, wait, pop, reserve)) = cb_per_trip(&accesses, cb.0) {
+            eprintln!(
+                "  per trip: push {push}, wait {wait}, pop {pop}, reserve {reserve}"
+            );
+            if push != wait {
+                eprintln!("  MISMATCH: push {push} against wait {wait}");
+            }
+            if pop != reserve {
+                eprintln!("  MISMATCH: pop {pop} against reserve {reserve}");
+            }
+        }
+    }
+}
+
+/// Check what the debugger prints, when `SKAM_VERIFY` is set: a launch whose
+/// circular buffers move a different number of pages in than out per trip is
+/// refused by name instead of being read off a dump.
+///
+/// The check is the printed credit table without the print: every cb whose
+/// accesses all sit inside a loop must push as many pages as its consumer
+/// waits for and return as many as it reserves. A prologue push is one page per
+/// launch and is skipped, so a cb that is filled once and drained in a loop is
+/// not refused.
+pub(crate) fn verify(m: &MachineKernel) -> Result<(), ttStatus> {
+    if std::env::var_os("SKAM_VERIFY").is_none() {
+        return Ok(());
+    }
+    let accesses = cb_accesses(m);
+    for (cb, _) in m.cbs.iter() {
+        let Some((push, wait, pop, reserve)) = cb_per_trip(&accesses, cb.0) else {
+            continue;
+        };
+        if push != wait {
+            eprintln!(
+                "libskamandros: cb{} pushes {push} page(s) per trip but is waited on {wait}",
+                cb.0
+            );
+            return Err(ttStatus::TT_ERROR_CB_UNBALANCED);
+        }
+        if pop != reserve {
+            eprintln!(
+                "libskamandros: cb{} returns {pop} page(s) per trip but is reserved {reserve}",
+                cb.0
+            );
+            return Err(ttStatus::TT_ERROR_CB_UNBALANCED);
+        }
+    }
+    Ok(())
+}
 /// Print every role's encoded program when `SKAM_IR` is set.
 pub(crate) fn programs(w: &crate::encode::Words) {
     if std::env::var_os("SKAM_IR").is_none() {

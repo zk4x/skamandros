@@ -313,6 +313,7 @@ pub(crate) fn passes(machine: &mut MachineKernel) -> Result<(), ttStatus> {
 /// the registers, the grid and the parameters) was decided before it.
 pub fn render(m: &MachineKernel, program_end: u32) -> Result<Module, ttStatus> {
     crate::debug::machine(m);
+    crate::debug::verify(m)?;
     // The programs the target architecture runs. The layout below (the cbs, the
     // interface table, the staging base) is the same computation for both.
     let programs = match m.target {

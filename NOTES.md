@@ -11849,3 +11849,35 @@ edge race for the same slot.
 The old `Setdst`/`SetPackOffset` hoisting was tried as a suspect and is not the
 cause (the failure is unchanged with licm leaving both in place); the licm
 change was reverted, not committed.
+
+### Debug tools: the order the synchronization allows, and the cb credits per trip
+
+A wrong datum is found in two steps, and both now read off one print:
+
+- `SKAM_ORDER=1` renders the machine kernel in a linear extension of its own
+  synchronization: one line per op with its role and stream index, every take
+  after the post or push it pairs with (`^ pairs unpack #23 sempost 0`), ties in
+  lowering order and loops as `loop N` / `endloop`. A cycle is named, not
+  looped over. This is the print that shows *when* a producer runs against its
+  consumer without reading five streams at once.
+- `SKAM_CB=1` prints every circular buffer with its page shape, L1 base and
+  every access in program order (`reader push#49 @depth 1 pages 1`), then the
+  pages each direction moves per trip and a `MISMATCH` when the producer and the
+  consumer disagree. Access depth is the number of enclosing loops, so a push in
+  a prologue and a wait in the body are distinguishable.
+- `SKAM_VERIFY=1` makes the cb credit check fatal: a cb that pushes a different
+  number of pages per trip than its consumer waits for is refused by name
+  (`TT_ERROR_CB_UNBALANCED`) at `render`, before any launch.
+- The coverage harness now names the failing datum as
+  `element 1024 (page 1, in-page 0)`: the page is the loop trip that produced
+  it, the in-page index is the `Dst` lane. `element 1024` cost a division every
+  time.
+
+Datum: `SKAM_VERIFY=1 cargo test --test coverage` on sim -> 11 passed, 9 failed
+(the known binary/i32 loop bug), and no program refused for cb credits.
+
+The binary-loop program as printed: cb0 and cb1 hold **one page each**, push 1,
+wait 1, pop 1, reserve 1 per trip; the math reads dst1/dst2, stores dst0, and
+the pack reads dst0 with `semwaitn 6` before `packrows` and `semget 6` after the
+push. So neither a cb page count nor the Dst slot aliasing is the seam; the
+second trip's wrong operand comes from what the unpack puts in the slot.
