@@ -1894,7 +1894,7 @@ fn coalesce_copy_loops_of(k: &mut crate::kernel::Kernel) -> Result<(), ttStatus>
     let ops: Vec<(OpId, Op)> = k.ops().map(|(id, op)| (id, op.clone())).collect();
     let adds_var = |k: &crate::kernel::Kernel, offset: OpId, var: OpId| matches!(*k.at(offset), Op::Binary { op: BOp::Add, a, b } if (a == var) != (b == var));
     for (i, (id, op)) in ops.iter().enumerate() {
-        let Op::VirtLoop { bound: bound, unroll: false } = op else {
+        let Op::VirtLoop { bound, unroll: false } = op else {
             continue;
         };
         let Some(count) = k.const_i32(*bound).and_then(|n| u32::try_from(n).ok()) else {
@@ -1906,7 +1906,7 @@ fn coalesce_copy_loops_of(k: &mut crate::kernel::Kernel) -> Result<(), ttStatus>
         let (Some((copy_id, Op::Copy { .. })), Some((_, Op::EndLoop))) = (ops.get(i + 1), ops.get(i + 2)) else {
             continue;
         };
-        let Op::Copy { dst: dst, src: src, dst_offset: dst_offset, src_offset: src_offset, shape: shape, span: span } =
+        let Op::Copy { dst, src, dst_offset, src_offset, shape, span } =
             *k.at(*copy_id)
         else {
             continue;

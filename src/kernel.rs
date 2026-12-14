@@ -1651,7 +1651,7 @@ impl Kernel {
         // that the products below never overflow.
         const CAP: u32 = 1 << 20;
         match self.op(value) {
-            Some(Op::Const { dtype: DType::I32, bits: bits }) => {
+            Some(Op::Const { dtype: DType::I32, bits }) => {
                 let n = (*bits as i32).unsigned_abs();
                 if n == 0 {
                     return CAP;
@@ -2538,7 +2538,7 @@ impl Kernel {
                     self.expect_reduce(acc, x, at)?;
                     let _ = s;
                 }
-                Op::Expand { src: src, offset: offset, pages: pages, span: span, from: from }
+                Op::Expand { src, offset, pages, span, from }
                 | Op::ExpandPull { src, offset, pages, span, from } => {
                     // The index and the count are plain scalars, like a
                     // `copy`'s cb side: pages of the buffer, not buffers.
