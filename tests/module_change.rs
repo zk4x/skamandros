@@ -24,17 +24,17 @@
 //! first launch of each module is untimed (the install); the timed loop then
 //! changes module and arguments on every launch.
 //!
-//! `LD_LIBRARY_PATH=<skamandros>/target/release TT_HARDWARE=1 \
-//!   cargo test --test module_change -- --nocapture`
+//! `TT_HARDWARE=1 cargo test --test module_change -- --nocapture`
 
 use std::ffi::{CStr, c_char, c_int, c_void};
+use std::path::{Path, PathBuf};
+use std::sync::OnceLock;
 use std::time::Instant;
 
 use libloading::{Library, Symbol};
 
 type Init = unsafe extern "C" fn(*mut *mut c_char) -> c_int;
-type Compile =
-    unsafe extern "C" fn(*const c_char, usize, *mut *mut c_void, *mut *mut c_char) -> c_int;
+type Compile = unsafe extern "C" fn(*const c_char, usize, *mut *mut c_void, *mut *mut c_char) -> c_int;
 type ModuleUnload = unsafe extern "C" fn(*mut c_void, *mut *mut c_char) -> c_int;
 type Free = unsafe extern "C" fn(*mut c_void);
 type MemAlloc = unsafe extern "C" fn(usize, usize, *mut u64, *mut *mut c_char) -> c_int;
@@ -103,19 +103,73 @@ fn take_error(free: &Symbol<Free>, err: *mut c_char) -> String {
     if err.is_null() {
         return String::from("<no message>");
     }
-    let msg = unsafe { CStr::from_ptr(err) }
-        .to_string_lossy()
-        .into_owned();
+    let msg = unsafe { CStr::from_ptr(err) }.to_string_lossy().into_owned();
     unsafe { free(err.cast::<c_void>()) };
     msg
 }
 
 fn env_usize(name: &str, default: usize) -> usize {
-    std::env::var(name)
-        .ok()
-        .and_then(|n| n.parse().ok())
-        .filter(|n: &usize| *n > 0)
-        .unwrap_or(default)
+    std::env::var(name).ok().and_then(|n| n.parse().ok()).filter(|n: &usize| *n > 0).unwrap_or(default)
+}
+
+/// The `libskamandros.so` this test binary was built next to.
+///
+/// A plain `cargo test` leaves the binary in `target/<profile>/deps/<test>`, but
+/// this cargo gives every unit an output directory of its own, so the test
+/// binary can land in `target/<profile>/build/<pkg>/<hash>/out/<test>`. The
+/// profile is therefore the nearest ancestor that holds the target directory's
+/// `deps` folder — the same `target/<profile>` that `cargo build --lib` uplifts
+/// the cdylib into.
+fn library_path() -> PathBuf {
+    let exe = std::env::current_exe().expect("the test binary's path");
+    let dir = exe.parent().expect("the test binary's directory");
+    let profile = dir
+        .ancestors()
+        .find(|d| d.join("deps").is_dir())
+        .unwrap_or_else(|| panic!("no profile directory (a `target/<profile>` with `deps`) above {}", exe.display()));
+    profile.join(format!("{}skamandros.so", std::env::consts::DLL_PREFIX))
+}
+
+/// The artifact, loaded once per test process.
+///
+/// A `dlclose` of `libskamandros.so` between two tests unloads the library's own
+/// process-wide state, and `libttsim` — which stays resident — refuses a second
+/// `libttsim_init`. Keeping one handle for the whole process is also how a real
+/// consumer uses the `.so`.
+///
+/// `cargo test` builds the test binary and the `rlib` half of the crate but not
+/// the `cdylib`, so the file next to this binary would be whatever the last
+/// `cargo build` left behind — stale after any edit, and a test that passes
+/// against a stale library is no test. The initializer builds it first, once,
+/// in the profile this binary was built in.
+fn library() -> &'static Library {
+    static LIB: OnceLock<Library> = OnceLock::new();
+    LIB.get_or_init(|| {
+        let path = library_path();
+        build_library(&path);
+        unsafe { Library::new(&path) }.unwrap_or_else(|e| panic!("dlopen {}: {e}", path.display()))
+    })
+}
+
+/// `cargo build --lib` in the profile `path`'s directory names: `debug` and
+/// `release` have their own flags, any other profile is named. A build failure
+/// is the test's failure, with cargo's own message.
+fn build_library(path: &Path) {
+    let profile = path.parent().and_then(Path::file_name).expect("a profile directory").to_string_lossy().into_owned();
+    let cargo = std::env::var("CARGO").unwrap_or_else(|_| "cargo".into());
+    let mut command = std::process::Command::new(cargo);
+    command.arg("build").arg("--lib").current_dir(env!("CARGO_MANIFEST_DIR"));
+    match profile.as_str() {
+        "debug" => {}
+        "release" => {
+            command.arg("--release");
+        }
+        other => {
+            command.args(["--profile", other]);
+        }
+    }
+    let out = command.output().expect("cargo runs");
+    assert!(out.status.success(), "cargo build --lib failed for {profile}:\n{}", String::from_utf8_lossy(&out.stderr));
 }
 
 fn report(label: &str, times: &[f64]) {
@@ -125,18 +179,14 @@ fn report(label: &str, times: &[f64]) {
     let median = sorted[sorted.len() / 2];
     let max = sorted[sorted.len() - 1];
     let mean = sorted.iter().sum::<f64>() / sorted.len() as f64;
-    println!(
-        "{label}: {} launches, min {min:.3} us, median {median:.3} us, mean {mean:.3} us, max {max:.3} us",
-        times.len()
-    );
+    println!("{label}: {} launches, min {min:.3} us, median {median:.3} us, mean {mean:.3} us, max {max:.3} us", times.len());
 }
 
 #[test]
 fn a_module_change_launch_costs() {
     // No device requested: a machine without a card skips, exactly as the
     // example gates do. `ttInit` refuses with neither variable set.
-    if std::env::var_os("TT_HARDWARE").is_none() && std::env::var_os("TT_METAL_SIMULATOR").is_none()
-    {
+    if std::env::var_os("TT_HARDWARE").is_none() && std::env::var_os("TT_METAL_SIMULATOR").is_none() {
         eprintln!("skipping the module-change measurement: no device requested");
         return;
     }
@@ -149,8 +199,7 @@ fn a_module_change_launch_costs() {
         );
         return;
     }
-    let lib = unsafe { Library::new("libskamandros.so") }
-        .expect("libskamandros.so on the loader path (LD_LIBRARY_PATH)");
+    let lib = library();
     unsafe {
         let init: Symbol<Init> = lib.get(b"ttInit\0").unwrap();
         let compile: Symbol<Compile> = lib.get(b"ttCompile\0").unwrap();
@@ -173,27 +222,12 @@ fn a_module_change_launch_costs() {
         let mut ins = [0u64; 2];
         let mut outs = [0u64; 2];
         for at in ins.iter_mut() {
-            assert_eq!(
-                alloc(4096, 4096, at, &mut err),
-                TT_OK,
-                "input alloc: {}",
-                take_error(&free, err)
-            );
+            assert_eq!(alloc(4096, 4096, at, &mut err), TT_OK, "input alloc: {}", take_error(&free, err));
             let page = vec![0u8; 4096];
-            assert_eq!(
-                h2d(*at, page.as_ptr(), page.len(), &mut err),
-                TT_OK,
-                "upload: {}",
-                take_error(&free, err)
-            );
+            assert_eq!(h2d(*at, page.as_ptr(), page.len(), &mut err), TT_OK, "upload: {}", take_error(&free, err));
         }
         for at in outs.iter_mut() {
-            assert_eq!(
-                alloc(4096, 4096, at, &mut err),
-                TT_OK,
-                "output alloc: {}",
-                take_error(&free, err)
-            );
+            assert_eq!(alloc(4096, 4096, at, &mut err), TT_OK, "output alloc: {}", take_error(&free, err));
         }
 
         let n_modules = env_usize("LANDING_MODULES", PROGRAMS.len()).min(PROGRAMS.len());
@@ -224,13 +258,7 @@ fn a_module_change_launch_costs() {
                 let started = Instant::now();
                 let code = launch(module, params.as_ptr(), params.len(), &mut err);
                 submits.push(started.elapsed().as_secs_f64() * 1.0e6);
-                assert_eq!(
-                    code,
-                    TT_OK,
-                    "ttLaunch (module {}): {}",
-                    k % modules.len(),
-                    take_error(&free, err)
-                );
+                assert_eq!(code, TT_OK, "ttLaunch (module {}): {}", k % modules.len(), take_error(&free, err));
             }
         }
         report("module change, ttLaunch (install+start+wait)", &submits);
@@ -238,12 +266,7 @@ fn a_module_change_launch_costs() {
         // The split: the same alternation through the queue, so the submit
         // (install + start) and the device wait are separate numbers.
         let mut queue: *mut c_void = std::ptr::null_mut();
-        assert_eq!(
-            create_queue(&mut queue, &mut err),
-            TT_OK,
-            "ttCreateCommandQueue: {}",
-            take_error(&free, err)
-        );
+        assert_eq!(create_queue(&mut queue, &mut err), TT_OK, "ttCreateCommandQueue: {}", take_error(&free, err));
         let mut enqueues: Vec<f64> = Vec::with_capacity(batch * rounds);
         let mut waits: Vec<f64> = Vec::with_capacity(batch * rounds);
         for round in 0..rounds {
@@ -253,24 +276,9 @@ fn a_module_change_launch_costs() {
                 let params = [ins[k % 2], outs[k % 2]];
                 let mut event: *mut c_void = std::ptr::null_mut();
                 let started = Instant::now();
-                let code = enqueue(
-                    queue,
-                    module,
-                    params.as_ptr(),
-                    params.len(),
-                    std::ptr::null(),
-                    0,
-                    &mut event,
-                    &mut err,
-                );
+                let code = enqueue(queue, module, params.as_ptr(), params.len(), std::ptr::null(), 0, &mut event, &mut err);
                 enqueues.push(started.elapsed().as_secs_f64() * 1.0e6);
-                assert_eq!(
-                    code,
-                    TT_OK,
-                    "ttEnqueueLaunch (module {}): {}",
-                    k % modules.len(),
-                    take_error(&free, err)
-                );
+                assert_eq!(code, TT_OK, "ttEnqueueLaunch (module {}): {}", k % modules.len(), take_error(&free, err));
                 let started = Instant::now();
                 let code = wait_events(&event as *const *mut c_void, 1, &mut err);
                 waits.push(started.elapsed().as_secs_f64() * 1.0e6);

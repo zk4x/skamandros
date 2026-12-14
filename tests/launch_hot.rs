@@ -18,18 +18,18 @@
 //!
 //! Nothing here times compile, allocation, upload or the first use.
 //!
-//! `LD_LIBRARY_PATH=<skamandros>/target/release TT_HARDWARE=1 \
-//!   cargo test --test launch_hot -- --nocapture`
+//! `TT_HARDWARE=1 cargo test --test launch_hot -- --nocapture`
 //!
 //! `SKAM_LAUNCH_TIMING=1` adds the library's per-phase submit breakdown.
 
 use std::ffi::{CStr, c_char, c_int, c_void};
+use std::path::{Path, PathBuf};
+use std::sync::OnceLock;
 use std::time::Instant;
 
 use libloading::{Library, Symbol};
 
-type Compile =
-    unsafe extern "C" fn(*const c_char, usize, *mut *mut c_void, *mut *mut c_char) -> c_int;
+type Compile = unsafe extern "C" fn(*const c_char, usize, *mut *mut c_void, *mut *mut c_char) -> c_int;
 type ModuleUnload = unsafe extern "C" fn(*mut c_void, *mut *mut c_char) -> c_int;
 type Free = unsafe extern "C" fn(*mut c_void);
 type Init = unsafe extern "C" fn(*mut *mut c_char) -> c_int;
@@ -65,19 +65,73 @@ fn take_error(free: &Symbol<Free>, err: *mut c_char) -> String {
     if err.is_null() {
         return String::from("<no message>");
     }
-    let msg = unsafe { CStr::from_ptr(err) }
-        .to_string_lossy()
-        .into_owned();
+    let msg = unsafe { CStr::from_ptr(err) }.to_string_lossy().into_owned();
     unsafe { free(err as *mut c_void) };
     msg
 }
 
 fn launches() -> usize {
-    std::env::var("SKAM_PERF_LAUNCHES")
-        .ok()
-        .and_then(|n| n.parse().ok())
-        .filter(|n: &usize| *n > 0)
-        .unwrap_or(20)
+    std::env::var("SKAM_PERF_LAUNCHES").ok().and_then(|n| n.parse().ok()).filter(|n: &usize| *n > 0).unwrap_or(20)
+}
+
+/// The `libskamandros.so` this test binary was built next to.
+///
+/// A plain `cargo test` leaves the binary in `target/<profile>/deps/<test>`, but
+/// this cargo gives every unit an output directory of its own, so the test
+/// binary can land in `target/<profile>/build/<pkg>/<hash>/out/<test>`. The
+/// profile is therefore the nearest ancestor that holds the target directory's
+/// `deps` folder — the same `target/<profile>` that `cargo build --lib` uplifts
+/// the cdylib into.
+fn library_path() -> PathBuf {
+    let exe = std::env::current_exe().expect("the test binary's path");
+    let dir = exe.parent().expect("the test binary's directory");
+    let profile = dir
+        .ancestors()
+        .find(|d| d.join("deps").is_dir())
+        .unwrap_or_else(|| panic!("no profile directory (a `target/<profile>` with `deps`) above {}", exe.display()));
+    profile.join(format!("{}skamandros.so", std::env::consts::DLL_PREFIX))
+}
+
+/// The artifact, loaded once per test process.
+///
+/// A `dlclose` of `libskamandros.so` between two tests unloads the library's own
+/// process-wide state, and `libttsim` — which stays resident — refuses a second
+/// `libttsim_init`. Keeping one handle for the whole process is also how a real
+/// consumer uses the `.so`.
+///
+/// `cargo test` builds the test binary and the `rlib` half of the crate but not
+/// the `cdylib`, so the file next to this binary would be whatever the last
+/// `cargo build` left behind — stale after any edit, and a test that passes
+/// against a stale library is no test. The initializer builds it first, once,
+/// in the profile this binary was built in.
+fn library() -> &'static Library {
+    static LIB: OnceLock<Library> = OnceLock::new();
+    LIB.get_or_init(|| {
+        let path = library_path();
+        build_library(&path);
+        unsafe { Library::new(&path) }.unwrap_or_else(|e| panic!("dlopen {}: {e}", path.display()))
+    })
+}
+
+/// `cargo build --lib` in the profile `path`'s directory names: `debug` and
+/// `release` have their own flags, any other profile is named. A build failure
+/// is the test's failure, with cargo's own message.
+fn build_library(path: &Path) {
+    let profile = path.parent().and_then(Path::file_name).expect("a profile directory").to_string_lossy().into_owned();
+    let cargo = std::env::var("CARGO").unwrap_or_else(|_| "cargo".into());
+    let mut command = std::process::Command::new(cargo);
+    command.arg("build").arg("--lib").current_dir(env!("CARGO_MANIFEST_DIR"));
+    match profile.as_str() {
+        "debug" => {}
+        "release" => {
+            command.arg("--release");
+        }
+        other => {
+            command.args(["--profile", other]);
+        }
+    }
+    let out = command.output().expect("cargo runs");
+    assert!(out.status.success(), "cargo build --lib failed for {profile}:\n{}", String::from_utf8_lossy(&out.stderr));
 }
 
 fn report(label: &str, times: &[f64]) {
@@ -87,24 +141,13 @@ fn report(label: &str, times: &[f64]) {
     let median = sorted[sorted.len() / 2];
     let max = sorted[sorted.len() - 1];
     let mean = sorted.iter().sum::<f64>() / sorted.len() as f64;
-    println!(
-        "{label}: {} launches, min {min:.3} us, median {median:.3} us, mean {mean:.3} us, max {max:.3} us",
-        times.len()
-    );
-    println!(
-        "{label} each: {}",
-        times
-            .iter()
-            .map(|v| format!("{v:.1}"))
-            .collect::<Vec<_>>()
-            .join(" ")
-    );
+    println!("{label}: {} launches, min {min:.3} us, median {median:.3} us, mean {mean:.3} us, max {max:.3} us", times.len());
+    println!("{label} each: {}", times.iter().map(|v| format!("{v:.1}")).collect::<Vec<_>>().join(" "));
 }
 
 #[test]
 fn a_hot_tiny_launch_costs() {
-    let lib = unsafe { Library::new("libskamandros.so") }
-        .expect("libskamandros.so on the loader path (LD_LIBRARY_PATH)");
+    let lib = library();
     let init: Symbol<Init> = unsafe { lib.get(b"ttInit\0") }.unwrap();
     let compile: Symbol<Compile> = unsafe { lib.get(b"ttCompile\0") }.unwrap();
     let unload: Symbol<ModuleUnload> = unsafe { lib.get(b"ttModuleUnload\0") }.unwrap();
@@ -118,35 +161,15 @@ fn a_hot_tiny_launch_costs() {
     let release_event: Symbol<ReleaseEvent> = unsafe { lib.get(b"ttReleaseEvent\0") }.unwrap();
 
     let mut err: *mut c_char = std::ptr::null_mut();
-    assert_eq!(
-        unsafe { init(&mut err) },
-        TT_OK,
-        "ttInit: {}",
-        take_error(&free, err)
-    );
+    assert_eq!(unsafe { init(&mut err) }, TT_OK, "ttInit: {}", take_error(&free, err));
 
     // One page in, one page out: 1024 f32 each, the program's own page size.
     let input = vec![0u8; 4096];
     let mut input_at = 0u64;
     let mut out_at = 0u64;
-    assert_eq!(
-        unsafe { alloc(input.len(), 1024, &mut input_at, &mut err) },
-        TT_OK,
-        "input alloc: {}",
-        take_error(&free, err)
-    );
-    assert_eq!(
-        unsafe { alloc(4096, 1024, &mut out_at, &mut err) },
-        TT_OK,
-        "out alloc: {}",
-        take_error(&free, err)
-    );
-    assert_eq!(
-        unsafe { h2d(input_at, input.as_ptr(), input.len(), &mut err) },
-        TT_OK,
-        "upload: {}",
-        take_error(&free, err)
-    );
+    assert_eq!(unsafe { alloc(input.len(), 1024, &mut input_at, &mut err) }, TT_OK, "input alloc: {}", take_error(&free, err));
+    assert_eq!(unsafe { alloc(4096, 1024, &mut out_at, &mut err) }, TT_OK, "out alloc: {}", take_error(&free, err));
+    assert_eq!(unsafe { h2d(input_at, input.as_ptr(), input.len(), &mut err) }, TT_OK, "upload: {}", take_error(&free, err));
     let mut module: *mut c_void = std::ptr::null_mut();
     let code = unsafe { compile(TINY.as_ptr().cast(), TINY.len(), &mut module, &mut err) };
     assert_eq!(code, TT_OK, "compile: {}", take_error(&free, err));
@@ -169,30 +192,14 @@ fn a_hot_tiny_launch_costs() {
 
     // The same launch split: stage+start in one loop, completion in the next.
     let mut queue: *mut c_void = std::ptr::null_mut();
-    assert_eq!(
-        unsafe { create_queue(&mut queue, &mut err) },
-        TT_OK,
-        "ttCreateCommandQueue: {}",
-        take_error(&free, err)
-    );
+    assert_eq!(unsafe { create_queue(&mut queue, &mut err) }, TT_OK, "ttCreateCommandQueue: {}", take_error(&free, err));
     let mut events: Vec<*mut c_void> = Vec::with_capacity(n);
     let mut submits = Vec::with_capacity(n);
     // A ring of 24 slots: never more than that outstanding.
     for _ in 0..n {
         let mut event: *mut c_void = std::ptr::null_mut();
         let started = Instant::now();
-        let code = unsafe {
-            enqueue(
-                queue,
-                module,
-                params.as_ptr(),
-                params.len(),
-                std::ptr::null(),
-                0,
-                &mut event,
-                &mut err,
-            )
-        };
+        let code = unsafe { enqueue(queue, module, params.as_ptr(), params.len(), std::ptr::null(), 0, &mut event, &mut err) };
         submits.push(started.elapsed().as_secs_f64() * 1.0e6);
         assert_eq!(code, TT_OK, "ttEnqueueLaunch: {}", take_error(&free, err));
         events.push(event);
@@ -208,10 +215,5 @@ fn a_hot_tiny_launch_costs() {
     }
     report("wait (completion)", &waits);
 
-    assert_eq!(
-        unsafe { unload(module, &mut err) },
-        TT_OK,
-        "unload: {}",
-        take_error(&free, err)
-    );
+    assert_eq!(unsafe { unload(module, &mut err) }, TT_OK, "unload: {}", take_error(&free, err));
 }

@@ -12289,3 +12289,26 @@ with the watched Dst showing `MVMUL -11 @5885` overwritten by
 `SFPSTORE 0 @9478`.
 
 Gate: `cargo test --test coverage` 20/20 on the simulator.
+
+### Card runs use tt-kmd's session lock; wedge marker is /tmp/tenstorrent_card.wedged (2026-12-14, owner)
+
+The wrapper floor is gone: `SKAM_CARD_WRAPPER=1`, `scripts/card_run.sh`,
+`card.lock`, `card.session`, `card.runner`, `SKAM_CARD_DIR` and
+`skam card-reap` are removed. `TT_HARDWARE=1 cargo test` is the card entry
+point. A second `skamandros` process is refused during device open by tt-kmd's
+session lock in `Kmd::open`; a second handle in the same process is refused by
+`ChipClaim`.
+
+The only persistent state is the wedge marker, now fixed at
+`/tmp/tenstorrent_card.wedged`. A stall writes it atomically and every later
+`ttInit` refuses with `TT_ERROR_DEVICE_WEDGED` until a person resets the board
+and removes the file manually (`skam card-status` / `skam card-clear` remain as
+read/manual-clear helpers). The silicon kernel launch bound is 30 s
+(`SILICON_LAUNCH_TIMEOUT`). Simulator-only `fuzz_programs` and `handoff_corpus`
+tests now skip gracefully on `TT_HARDWARE=1` instead of panicking; `launch_hot`
+and `module_change` load the built `.so` by profile path rather than requiring
+`LD_LIBRARY_PATH`.
+
+Datum: `cargo check --tests` green; simulator
+`a_page_copies_back_into_the_accumulator` passes with the new card state and
+`/tmp/tenstorrent_card.wedged` absent.

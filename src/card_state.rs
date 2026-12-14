@@ -1,135 +1,46 @@
 // Copyright (C) 2026 zk4x
 // SPDX-License-Identifier: Apache-2.0
 
-//! The card's wedge state machine: the state that outlives the process that
-//! made it.
+//! The card's persistent wedge marker.
 //!
-//! In-process diagnostics die with the process, and a lane that kills its own
-//! run (or is killed) leaves a wedged board and no trace: the next lane then
-//! launches into a dead device and reads its own timeout as a body defect. Two
-//! fan events were exactly that.
+//! A kernel timeout or another stall leaves its evidence in
+//! `/tmp/tenstorrent_card.wedged`, written atomically before the stall returns.
+//! Every later card open refuses while that file exists and quotes it, so a
+//! wedged board is never reused without a person resetting the board and
+//! removing the file by hand. Nothing in the library removes it.
 //!
-//! So the driver keeps three files in one directory, beside the card lock every
-//! run already takes:
-//!
-//! - `card.wedged` — written (atomically: temp file, then rename) *before* a
-//!   stall returns its error, carrying the wait's word, value, generation, tile,
-//!   program, pid and time. Nothing removes it except
-//!   [`State::clear`], which the `skam card-clear` command runs only after the board is reset
-//!   and the reset is confirmed.
-//! - `card.session` — the session in progress: the pid and start time of the
-//!   process that opened the card, written on open and removed on a clean close.
-//!   Left behind it is evidence of a process that died without closing, which is
-//!   the case the wedge marker cannot cover (a SIGKILL never reaches the stall
-//!   path).
-//! - `card.runner` — the wrapper's own record (`scripts/card_run.sh`), removed
-//!   only when the run left no wedge and no session behind.
-//!
-//! [`State::refuse`] is called before anything touches the chip: the open
-//! returns [`ttStatus::TT_ERROR_DEVICE_WEDGED`] naming the file and quoting its
-//! element, and performs no device access. A refusal is not a reset.
+//! Cross-process exclusion on the card is tt-kmd's session lock
+//! ([`crate::kmd::Kmd::open`]), not a user-space lock file. A second process
+//! gets `TT_ERROR_DEVICE` during device open while the first holds the lock.
 
 use std::io::Write;
 use std::path::{Path, PathBuf};
-use std::sync::OnceLock;
-use std::sync::atomic::{AtomicBool, Ordering};
 
 use crate::status::ttStatus;
 
-/// The directory the three files live in, when the default is not wanted.
-pub const DIR_ENV: &str = "SKAM_CARD_DIR";
-/// The variable the card wrapper sets, and a raw run does not: [`crate::card_state`]'s
-/// open path refuses a card without it, so `TT_HARDWARE=1 cargo test` cannot
-/// bypass the wrapper.
-pub const WRAPPER_ENV: &str = "SKAM_CARD_WRAPPER";
-/// The run's own name, set by the wrapper and copied into a wedge marker when
-/// the process dies, so the marker names the test that wedged the card.
-pub const TEST_ENV: &str = "SKAM_CARD_TEST";
+/// The one marker file, in `/tmp` so it survives processes and shells but not
+/// a reboot (a reboot is a power cycle, the reset that makes it stale).
+pub const WEDGED_PATH: &str = "/tmp/tenstorrent_card.wedged";
 
-/// The persistent wedge marker.
-pub const WEDGED_FILE: &str = "card.wedged";
-/// The session in progress.
-pub const SESSION_FILE: &str = "card.session";
-/// The wrapper's record of its own run.
-pub const RUNNER_FILE: &str = "card.runner";
-/// One line per card run, appended by the wrapper.
-pub const RESULTS_FILE: &str = "card.results";
-
-/// Where the state lives unless [`DIR_ENV`] says otherwise.
-///
-/// `/tmp/opencode`: the same directory as `card.lock`, which every card run
-/// already flocks, so the marker and the lock share one lifecycle and one
-/// audience. `/tmp` is the right lifetime: a marker must survive the process,
-/// the shell and the worktree, but not the machine — a reboot is a power cycle,
-/// which is exactly the reset that makes the marker false. `~/.config` would
-/// outlive that reset and refuse a healthy card with no way to tell.
-///
-/// The directory is created on demand; a `/tmp` cleared under us simply reads as
-/// no markers.
-fn default_dir() -> PathBuf {
-    let shared = PathBuf::from("/tmp/opencode");
-    if shared.is_dir() { shared } else { std::env::temp_dir() }
-}
-
-/// The three files, as paths.
-#[derive(Clone, Debug)]
-pub struct State {
-    dir: PathBuf,
-}
-
-impl Default for State {
-    fn default() -> Self {
-        Self::resolve()
-    }
-}
+/// The wedge marker.
+#[derive(Clone, Debug, Default)]
+pub struct State;
 
 impl State {
-    /// The state a run uses: [`DIR_ENV`] when set (the tests and the harness),
-    /// else [`default_dir`].
+    /// The single marker location.
     pub fn resolve() -> Self {
-        match std::env::var_os(DIR_ENV) {
-            Some(dir) => Self { dir: PathBuf::from(dir) },
-            None => Self { dir: default_dir() },
-        }
-    }
-
-    /// The same state in `dir`, for tests and for the harness's hermetic runs.
-    pub fn at(dir: impl Into<PathBuf>) -> Self {
-        Self { dir: dir.into() }
-    }
-
-    pub fn dir(&self) -> &Path {
-        &self.dir
+        Self
     }
 
     pub fn wedged_path(&self) -> PathBuf {
-        self.dir.join(WEDGED_FILE)
+        PathBuf::from(WEDGED_PATH)
     }
 
-    pub fn session_path(&self) -> PathBuf {
-        self.dir.join(SESSION_FILE)
-    }
-
-    pub fn runner_path(&self) -> PathBuf {
-        self.dir.join(RUNNER_FILE)
-    }
-
-    pub fn results_path(&self) -> PathBuf {
-        self.dir.join(RESULTS_FILE)
-    }
-
-    /// Refuse to open while a wedge marker or a session in progress exists.
+    /// Refuse to open while the wedge marker exists.
     ///
-    /// Both are read and quoted; nothing on the chip is touched. A marker names
-    /// the wait that stalled and how to clear it; a session names the process
-    /// that did not close the device.
-    ///
-    /// A session whose process is **gone** and that has no wedge marker beside
-    /// it is not evidence of anything: the run returned an error (or panicked,
-    /// or was killed) and the board was never wedged. It is reaped here and
-    /// logged, so an ordinary failed test cannot cost the next lane a round
-    /// trip. A session whose pid is still alive stays refused, and a wedge
-    /// marker is never touched by any automatic path.
+    /// The marker is read and quoted; nothing on the chip is touched. A
+    /// refusal is not a reset: after a person resets the board they remove
+    /// `/tmp/tenstorrent_card.wedged` manually.
     pub fn refuse(&self) -> Result<(), ttStatus> {
         let wedged = self.wedged_path();
         if let Ok(body) = std::fs::read_to_string(&wedged) {
@@ -140,70 +51,12 @@ impl State {
                 quote(&body, 9)
             );
             eprintln!(
-                "libskamandros: the board is wedged until a person resets it; after the reset, clear the marker with `skam card-clear` (never from a test, never automatically)"
-            );
-            return Err(status);
-        }
-        if let Some((_, line)) = self.reap_session() {
-            eprintln!("libskamandros: {line}");
-        }
-        let session = self.session_path();
-        if let Ok(body) = std::fs::read_to_string(&session) {
-            let status = ttStatus::TT_ERROR_DEVICE_WEDGED;
-            eprintln!(
-                "libskamandros: {status}: refusing to open the card: a previous run did not close the device ({}).\n{}",
-                session.display(),
-                quote(&body, 5)
-            );
-            eprintln!(
-                "libskamandros: its process is still alive, so the board is in use; a session file left behind by a dead process is reaped automatically, and a wedge marker is cleared only by `skam card-clear`"
+                "libskamandros: the board is wedged until a person resets it; after the reset, remove {} manually",
+                wedged.display()
             );
             return Err(status);
         }
         Ok(())
-    }
-
-    /// Remove a session file left by a process that is gone, when no wedge
-    /// marker stands beside it.
-    ///
-    /// Returns the removed path and the line to log. A wedge marker makes the
-    /// session evidence, so it is left alone; a live pid means another run owns
-    /// the board, so the session is left to refuse that run.
-    pub fn reap_session(&self) -> Option<(PathBuf, String)> {
-        if self.wedged_path().exists() {
-            return None;
-        }
-        let path = self.session_path();
-        let body = std::fs::read_to_string(&path).ok()?;
-        let pid = body.lines().find_map(|line| line.strip_prefix("pid ")).map(str::trim).unwrap_or("");
-        let alive = pid.parse::<u32>().is_ok_and(process_alive);
-        if alive {
-            return None;
-        }
-        let shown = if pid.is_empty() { "unknown" } else { pid };
-        std::fs::remove_file(&path).ok()?;
-        Some((path, format!("stale session from exited pid {shown}, no wedge marker: cleared")))
-    }
-
-    /// Start a session: refuse if one is open or a wedge is recorded, then write
-    /// this process's pid and start time to [`SESSION_FILE`].
-    ///
-    /// The returned [`Session`] removes the file when it drops unless it is
-    /// [`Session::seal`]ed, which a wedged device does: the evidence then stays.
-    pub fn begin_session(&self) -> Result<Session, ttStatus> {
-        self.refuse()?;
-        let body = format!(
-            "pid {}\nstarted {}\nprogram {}\n",
-            std::process::id(),
-            unix_now(),
-            std::env::current_exe().map(|p| p.display().to_string()).unwrap_or_else(|_| "?".into())
-        );
-        let path = self.session_path();
-        if let Err(error) = atomic_write(&path, &body) {
-            fail!(ttStatus::TT_ERROR_DEVICE, "cannot record the card session at {}: {error}", path.display())
-        }
-        register_exit_hook(&path);
-        Ok(Session { path, sealed: false })
     }
 
     /// Write the wedge marker, atomically, before a stall returns its error.
@@ -211,9 +64,6 @@ impl State {
     /// Atomic (temp file, `sync_all`, rename): a process killed mid-write leaves
     /// the temp file, never a half marker that reads as evidence it is not.
     pub fn write_wedge(&self, element: &WedgeStatus) -> Result<PathBuf, ttStatus> {
-        if let Err(error) = std::fs::create_dir_all(&self.dir) {
-            fail!(ttStatus::TT_ERROR_DEVICE, "cannot create the card state directory {}: {error}", self.dir.display())
-        }
         let path = self.wedged_path();
         if let Err(error) = atomic_write(&path, &element.body()) {
             // The error already names the wedge; a marker that will not write is
@@ -227,20 +77,15 @@ impl State {
         Ok(path)
     }
 
-    /// Delete both markers, printing what was cleared and the element it carried.
-    ///
-    /// The manual clear: `skam card-clear`. No timeout, no test and no
-    /// "it looks fine now" calls this.
+    /// Delete the marker after a person has reset the board, printing what it
+    /// carried. Never called by the library or a test.
     pub fn clear(&self) -> Vec<(PathBuf, Option<String>)> {
         let mut cleared = Vec::new();
-        for path in [self.wedged_path(), self.session_path(), self.runner_path()] {
-            if let Ok(body) = std::fs::read_to_string(&path) {
-                match std::fs::remove_file(&path) {
-                    Ok(()) => cleared.push((path, Some(body))),
-                    Err(error) => {
-                        eprintln!("libskamandros: cannot clear {}: {error}", path.display())
-                    }
-                }
+        let path = self.wedged_path();
+        if let Ok(body) = std::fs::read_to_string(&path) {
+            match std::fs::remove_file(&path) {
+                Ok(()) => cleared.push((path, Some(body))),
+                Err(error) => eprintln!("libskamandros: cannot clear {}: {error}", path.display()),
             }
         }
         for (path, body) in &cleared {
@@ -294,96 +139,8 @@ impl WedgeStatus {
         if let Some([at, to, len, done]) = self.read {
             out.push_str(&format!("read {at:#x} {to:#x} {len:#x} {done:#x}\n"));
         }
-        if let Ok(test) = std::env::var(TEST_ENV) {
-            out.push_str(&format!("test {test}\n"));
-        }
         out
     }
-}
-
-/// A session in progress; removes [`SESSION_FILE`] on drop unless sealed.
-#[derive(Debug)]
-pub struct Session {
-    path: PathBuf,
-    sealed: bool,
-}
-
-impl Session {
-    /// Keep the session file when this device is dropped: the close was not
-    /// clean (a stall latched the device), and the file is evidence.
-    pub fn seal(&mut self) {
-        self.sealed = true;
-        SEALED.store(true, Ordering::Relaxed);
-    }
-
-    pub fn path(&self) -> &Path {
-        &self.path
-    }
-}
-
-impl Drop for Session {
-    fn drop(&mut self) {
-        if !self.sealed {
-            let _ = std::fs::remove_file(&self.path);
-        }
-    }
-}
-
-/// The session file this process opened, for [`clear_session_at_exit`].
-static SESSION_PATH: OnceLock<PathBuf> = OnceLock::new();
-/// Set when a stall sealed the session: the exit hook then leaves it as evidence.
-static SEALED: AtomicBool = AtomicBool::new(false);
-/// The hook is registered once per process.
-static HOOK: std::sync::Once = std::sync::Once::new();
-
-/// Remove this process's session file at exit, unless a stall sealed it.
-///
-/// `Session`'s `Drop` covers an explicit close and an unwinding error path, but
-/// not the one this driver actually uses: the device lives in a `static` for the
-/// process's lifetime (`runtime::DEVICE`), and a `static` is never dropped at
-/// exit. A run that returns an error and lets the process end would leave the
-/// session behind and refuse the next lane, though nothing was wedged — the
-/// defect that cost two round trips (the element is pids
-/// 9007 and 9879). `atexit` runs on every normal `exit` (and after `main`
-/// returns), so this is the exit path that actually executes.
-///
-/// It never touches the wedge marker: a sealed session, or one with a marker
-/// beside it, is kept. A SIGKILL or `panic = "abort"` never reaches here; the
-/// wrapper's reap of a dead pid covers those.
-extern "C" fn clear_session_at_exit() {
-    let Some(path) = SESSION_PATH.get() else {
-        return;
-    };
-    clear_session_at(SEALED.load(Ordering::Relaxed), path);
-}
-
-/// The hook's body, by value, so a test can call it without the process globals.
-fn clear_session_at(sealed: bool, path: &Path) {
-    if sealed {
-        return;
-    }
-    if path.with_file_name(WEDGED_FILE).exists() {
-        return;
-    }
-    let _ = std::fs::remove_file(path);
-}
-
-/// Register [`clear_session_at_exit`] once, with this process's session path.
-fn register_exit_hook(path: &Path) {
-    let _ = SESSION_PATH.set(path.to_path_buf());
-    HOOK.call_once(|| {
-        // SAFETY: the hook only removes one file and reads two statics; it runs
-        // after `main` and after normal unwinding, which is exactly `atexit`'s
-        // contract. A failed registration is not fatal: `Session::drop` still
-        // covers an explicit close, and the wrapper reaps a dead pid.
-        unsafe { libc::atexit(clear_session_at_exit) };
-    });
-}
-
-/// Is `pid` a live process? Linux's `/proc` is the answer the wrapper's
-/// `kill -0` gives, with no signal and no unsafe call.
-fn process_alive(pid: u32) -> bool {
-    Path::new(&format!("/proc/{pid}")).exists()
 }
 
 /// Unix seconds; no date formatting dependency, and a person reads a timestamp

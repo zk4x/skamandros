@@ -403,11 +403,11 @@ pub const SILICON_MIN_WAIT: std::time::Duration = std::time::Duration::from_secs
 /// to cover the longest kernel, and a single-tile dense projection reads its
 /// weight one page at a time — the lm head is 7,760 output tiles times 160
 /// K-blocks, 1.24 M page pairs, which does not finish inside
-/// [`SILICON_MIN_WAIT`]. Sixty seconds is far above any kernel this compiler
-/// emits and still short enough that a genuinely stuck core is reported within
-/// one run. The simulator keeps its own bound, since its wall clock is not the
+/// [`SILICON_MIN_WAIT`]. Thirty seconds is still above any kernel this compiler
+/// emits and short enough that a genuinely stuck core is reported within one
+/// run. The simulator keeps its own bound, since its wall clock is not the
 /// model's.
-pub const SILICON_LAUNCH_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(60);
+pub const SILICON_LAUNCH_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(30);
 
 /// Has the "access refused after a wedge" line been printed? Every refused
 /// access reports the same thing, and a run that keeps trying would print it
@@ -1355,10 +1355,6 @@ pub struct Device {
     /// This process's single holder of the chip's power state. Dropped with the
     /// device, which is what lets a later `open` claim the chip again.
     _claim: ChipClaim,
-    /// The card session this handle opened (`card.session`), removed when the
-    /// handle drops unless a stall sealed it. `None` on the simulator, which
-    /// writes no card state.
-    session: Option<crate::card_state::Session>,
 }
 
 /// Return the chip to its idle operating point if [`Device::open`] raised it.
@@ -1374,13 +1370,8 @@ impl Drop for Device {
     fn drop(&mut self) {
         // A wedged device is not touched: the clock change would be a card
         // access the timeout latch exists to refuse (`runtime::release`'s
-        // rule). A chip left busy is safe. The session file is kept as evidence
-        // — a close after a stall is not a clean close — and the wedge marker
-        // beside it names the wait.
+        // rule). A chip left busy is safe; the marker names the wait.
         if self.wedged {
-            if let Some(session) = &mut self.session {
-                session.seal();
-            }
             return;
         }
         if !self.busy {
@@ -1451,7 +1442,6 @@ impl Device {
             wedged: false,
             busy: false,
             _claim: claim,
-            session: None,
         }
     }
 
@@ -1573,15 +1563,13 @@ impl Device {
     ///
     /// Device 0 only: on a multi-card host the node is not chosen, so a second
     /// card is not reached. Opening the card also requires `TT_HARDWARE=1`, so
-    /// nothing reaches silicon by accident, and `SKAM_CARD_WRAPPER=1`, which only
-    /// `scripts/card_run.sh` sets: the wrapper is the floor (lock, marker check,
-    /// `timeout 70`), and a raw `TT_HARDWARE=1 cargo test` cannot bypass it.
+    /// nothing reaches silicon by accident. A second process is refused by
+    /// tt-kmd's session lock inside [`Kmd::open`], not a user-space lock file.
     ///
-    /// Before either, the card's persistent state is consulted: a wedge marker or
-    /// a session file left by a process that did not close the device refuses the
-    /// open with [`ttStatus::TT_ERROR_DEVICE_WEDGED`], quoting the file, and no
-    /// device access happens. A refusal is not a reset; only `skam card-clear`,
-    /// after the board is reset, removes the markers.
+    /// Before either, the persistent wedge marker is consulted: a stall marker
+    /// refuses the open with [`ttStatus::TT_ERROR_DEVICE_WEDGED`], quoting the
+    /// file, and no device access happens. A refusal is not a reset; after the
+    /// board is reset, a person removes `/tmp/tenstorrent_card.wedged` manually.
     pub fn open_hardware() -> Result<Device, ttStatus> {
         let state = crate::card_state::State::resolve();
         state.refuse()?;
@@ -1591,16 +1579,6 @@ impl Device {
                 "refusing to open the card: TT_HARDWARE=1 is required (and TT_METAL_SIMULATOR is unset)"
             )
         }
-        if std::env::var_os(crate::card_state::WRAPPER_ENV).as_deref() != Some(OsStr::new("1")) {
-            fail!(
-                ttStatus::TT_ERROR_DEVICE,
-                "refusing to open the card outside the card wrapper: {} is unset. Every card run goes through `scripts/card_run.sh`, which takes the card lock, refuses a wedged marker, and bounds the run; a bare `TT_HARDWARE=1 cargo test` would skip all three",
-                crate::card_state::WRAPPER_ENV
-            )
-        }
-        // The session is written before the chip is claimed, and dropped (and so
-        // removed) if any step below fails: a failed open is not a wedge.
-        let session = state.begin_session()?;
         let claim = ChipClaim::acquire("chip 0 (/dev/tenstorrent/0)")?;
         let kmd = Kmd::open(0)?;
         // `Kmd::open` identifies a Blackhole and maps BAR0 with its geometry;
@@ -1725,7 +1703,6 @@ impl Device {
             device.tiles.len(),
             dram.enabled_mask(),
         );
-        device.session = Some(session);
         Ok(device)
     }
 
@@ -3790,8 +3767,8 @@ impl Device {
     /// The marker outlives this process on purpose: an in-process stderr line
     /// dies with the shell that ran it, and the next lane then launches into a
     /// wedged board and reads its own timeout as a body defect (`56b85ee7`).
-    /// Cleared only by `skam card-clear`, after the board was reset; this method
-    /// never clears and never resets.
+    /// Removed only by a person after the board was reset; this method never
+    /// clears and never resets.
     ///
     /// Simulated devices do not mark: a simulator deadline is not a card wedge,
     /// and a marker would refuse the real card for a run that never touched it.
@@ -3817,12 +3794,12 @@ impl Device {
         };
         match state.write_wedge(&element) {
             Ok(path) => eprintln!(
-                "libskamandros: the wedge is recorded at {}: the next open refuses this card until the board is reset and clears it with `skam card-clear`",
+                "libskamandros: the wedge is recorded at {}: the next open refuses this card until the board is reset and the file is removed manually",
                 path.display()
             ),
             Err(_) => eprintln!(
                 "libskamandros: TT_ERROR_DEVICE: the wedge marker in {} could not be written; the card is still wedged and this run only reports it",
-                state.dir().display()
+                state.wedged_path().display()
             ),
         }
     }
