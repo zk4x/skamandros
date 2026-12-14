@@ -12235,3 +12235,18 @@ tail append collapsed into `Kernel::append_existing` and `reset_list`.
 `LowerMode` was replaced by the single `walk: Option<&Kernel>` signal.
 `clippy::too_many_arguments` is allowed globally in `lib.rs`; no per-site
 clippy allow remains.
+
+### Duplicate UNPACK_SYNC post in the matmul lowering (2026-12-14)
+
+`unpack_bases_together` emits tt-metal's PC-buffer store to `UNPACK_SYNC`
+(`ckernel.h:272-277`, added in `8e786a815`) and `matmul_block_mop` also pushed
+a TTI `SemPost { sem: SEM_UNPACK_SYNC }` after it (added in `d9813d662` on a
+tree without the store). Every row posted twice against one `SemGet`, so
+sem5 reached 2 and `SemPollBelow { sem: 5, bound: 2 }` spun forever; the debug
+trace showed the poll reading 2 after both gets, and
+`TTSIM_STALL=1` + `scripts/pc_op.sh` named the spinning unpack word. Removing
+the TTI post leaves one store post and one get per row.
+
+Datum: `a_block_accumulator_crosses_a_k_loop` no longer times out; it now
+reaches the value check and fails `element 3072: got 128, want 256` (next
+seam).
