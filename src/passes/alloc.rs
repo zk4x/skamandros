@@ -20,7 +20,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use crate::dtype::DType;
-use crate::kernel::{Cb, CbId, Core, Dst, DstId, Kernel, LRegId, Op};
+use crate::kernel::{Cb, CbId, Core, Dst, DstId, Kernel, LRegId, Op, OpId, OpKind};
 use crate::status::ttStatus;
 
 /// Writable lane registers (`SFPLOAD`/`SFPSTORE` address `L0..L7`).
@@ -50,6 +50,16 @@ const VIRTUAL: u16 = 16;
 /// becomes a single row body, every interior value stays in a lane register,
 /// and the body's virtuals take the eight physical lanes by linear scan.
 ///
+/// The list may be mixed: the early partial lowering emits machine `Math`
+/// row-body ops but keeps every original virtual op in the linked list as a
+/// marker ([`OpKind::Virtual`]). A marker [`crate::passes::lower::early_compute`]
+/// calls transparent has already been lowered into machine `Math` ops adjacent
+/// in the list, so a row sweep fuses across it and the markers of a fused region
+/// go before the fused body, in their original relative order. Every other
+/// virtual op is a barrier: no machine op moves across it and no row run spans
+/// it. A pure machine list behaves exactly as before — this pass reads the
+/// linked list, never a positional snapshot, which refuses virtual ops.
+///
 /// `lower` emits one sweep per IR op, each sweep a `Sfpload`, the lane sequence
 /// and an `Sfpstore` repeated for all 32 `DstId` rows. A chain therefore writes a
 /// tile and immediately reads it back, one `DstId` slot per intermediate. This
@@ -71,14 +81,32 @@ const VIRTUAL: u16 = 16;
 /// the fused stream.
 impl Kernel {
     pub fn fuse_bodies(&mut self) -> Result<(), ttStatus> {
-        let entries = self.snapshot();
+        // The list may hold virtual markers beside the machine ops the early
+        // partial lowering minted from them, so walk the linked list: a
+        // positional `snapshot` refuses virtual ops.
+        let mut entries: Vec<(OpId, OpKind, Op)> = Vec::new();
+        for (id, kind, op) in self.ops_with_kind() {
+            entries.push((id, kind, op.clone()));
+        }
+        // Which virtual markers are transparent: `early_compute` says the early
+        // lowering already turned the op into machine `Math` ops adjacent in the
+        // list. Every other virtual op — a loop marker, an end-of-reader, a
+        // `load`/`store`/`copy`, an FPU op, a scalar — is a barrier.
+        let mut transparent: Vec<bool> = Vec::with_capacity(entries.len());
+        for (id, kind, op) in &entries {
+            transparent.push(*kind == OpKind::Virtual && crate::passes::lower::early_compute(self, *id, op));
+        }
         // Who writes, who reads and who merely names each `DstId`, over the whole
         // program. A value whose `DstId` any other op names — a pack, a `MOVD2B`, the
-        // Matrix Unit — is never interior, whatever the run says.
+        // Matrix Unit — is never interior, whatever the run says. Only machine ops
+        // count: a marker is not a use of anything.
         let mut stores: BTreeMap<DstId, usize> = BTreeMap::new();
         let mut loads: BTreeMap<DstId, usize> = BTreeMap::new();
         let mut other: BTreeSet<DstId> = BTreeSet::new();
-        for (_, op) in &entries {
+        for (_, kind, op) in &entries {
+            if !kind.is_machine() {
+                continue;
+            }
             match *op {
                 Op::Sfpstore { reg, .. } => *stores.entry(reg).or_default() += 1,
                 Op::Sfpload { reg, .. } => *loads.entry(reg).or_default() += 1,
@@ -90,34 +118,94 @@ impl Kernel {
             }
         }
 
-        let mut out: Vec<(Core, Op)> = Vec::with_capacity(entries.len());
+        let mut out: Vec<(Option<OpId>, OpKind, Op)> = Vec::with_capacity(entries.len());
         let mut at = 0usize;
         while at < entries.len() {
-            // A section is a maximal run of row-body ops on the math core; every
-            // circular-buffer operation, `Loop`, FPU op and mover op ends it.
+            // A region is a maximal run of row-body ops on the math core with the
+            // transparent markers scattered through it; every circular-buffer
+            // operation, `Loop`, FPU op, mover op and barrier marker ends it.
             let start = at;
-            while at < entries.len() && entries[at].0 == Core::Math && is_row_op(&entries[at].1) {
+            let mut markers: Vec<usize> = Vec::new();
+            let mut rows: Vec<usize> = Vec::new();
+            while at < entries.len() {
+                let kind = entries[at].1;
+                let op = &entries[at].2;
+                if kind == OpKind::Virtual {
+                    if transparent[at] {
+                        markers.push(at);
+                    } else {
+                        break;
+                    }
+                } else if kind == OpKind::Math && is_row_op(op) {
+                    rows.push(at);
+                } else {
+                    break;
+                }
                 at += 1;
             }
-            if at == start {
-                out.push(entries[at].clone());
-                at += 1;
+            if rows.is_empty() {
+                // No row body in the region — one barrier entry, or markers with no
+                // body: every entry stays exactly as it came.
+                if at == start {
+                    out.push((Some(entries[at].0), entries[at].1, entries[at].2.clone()));
+                    at += 1;
+                } else {
+                    for i in start..at {
+                        out.push((Some(entries[i].0), entries[i].1, entries[i].2.clone()));
+                    }
+                }
                 continue;
             }
-            let section: Vec<Op> = entries[start..at].iter().map(|(_, op)| op.clone()).collect();
+            let section: Vec<Op> = rows.iter().map(|&i| entries[i].2.clone()).collect();
             match parse_sweeps(&section) {
                 Some(sweeps) => {
+                    // The markers of a fused region go before the fused body, in
+                    // their original relative order; the machine ops they sat among
+                    // are gone into the body. Phase B skips the markers, so they do
+                    // not need to stay interleaved.
+                    for &i in &markers {
+                        out.push((Some(entries[i].0), entries[i].1, entries[i].2.clone()));
+                    }
                     for op in fuse_section(self, &sweeps, &stores, &loads, &other)? {
-                        out.push((Core::Math, op));
+                        out.push((None, OpKind::Math, op));
                     }
                 }
                 // A shape the pass cannot read (a partial sweep, a body it did not
-                // mint): leave it exactly as it is.
-                None => out.extend(entries[start..at].iter().cloned()),
+                // mint): leave the region's machine ops and markers in their exact
+                // original order.
+                None => {
+                    for i in start..at {
+                        out.push((Some(entries[i].0), entries[i].1, entries[i].2.clone()));
+                    }
+                }
             }
         }
-        self.set_ops(out);
+        set_mixed_ops(self, out);
         Ok(())
+    }
+}
+
+/// Rebuild the mixed order, keeping an original entry on its own id when it was
+/// only moved (a marker or a barrier) and appending generated fused bodies under
+/// fresh ids. The virtual markers' operands therefore need no renumbering, which
+/// is what the late lowering's projection relies on.
+fn set_mixed_ops(m: &mut Kernel, ops: Vec<(Option<OpId>, OpKind, Op)>) {
+    m.head = OpId::NULL;
+    m.tail = OpId::NULL;
+    for (old, kind, op) in ops {
+        if let Some(id) = old {
+            let prev = m.tail;
+            m.ops[id].prev = prev;
+            m.ops[id].next = OpId::NULL;
+            if prev.is_null() {
+                m.head = id;
+            } else {
+                m.ops[prev].next = id;
+            }
+            m.tail = id;
+        } else {
+            m.push(kind, op);
+        }
     }
 }
 

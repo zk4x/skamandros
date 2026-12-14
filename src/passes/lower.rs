@@ -699,6 +699,30 @@ fn owner(k: &Kernel, value: OpId) -> OpId {
     }
 }
 
+/// Whether a virtual op is an elementwise SFPU body the early partial lowering
+/// turns into machine `Math` ops before allocation and fusion. Kept
+/// conservative: scalar index arithmetic and FPU broadcasts stay virtual until
+/// the late lowering, so fusion only sees the row-sweep ops and their markers.
+pub(crate) fn early_compute(k: &Kernel, at: OpId, op: &Op) -> bool {
+    match *op {
+        Op::Cast { src, dtype } => {
+            k.shape(src) != crate::dtype::RegShape::Scalar && !crate::dtype::tf32_cast_is_alias(k.dtype(src), dtype)
+        }
+        Op::Unary { a, .. } => k.shape(a) != crate::dtype::RegShape::Scalar,
+        Op::AccBinary { .. } => true,
+        Op::Select { if_true, .. } => k.shape(if_true) != crate::dtype::RegShape::Scalar,
+        Op::Binary { a, b, .. } => {
+            if k.shape(at) == crate::dtype::RegShape::Scalar {
+                return false;
+            }
+            k.shape(a) == k.shape(b)
+                || (k.shape(a) == crate::dtype::RegShape::Scalar && scalar_const(k, a).is_some())
+                || (k.shape(b) == crate::dtype::RegShape::Scalar && scalar_const(k, b).is_some())
+        }
+        _ => false,
+    }
+}
+
 impl Kernel {
     /// Lower the verified SSA program to the machine IR, with one register per
     /// value and no hardware limit applied, over the smallest data arena
@@ -714,14 +738,28 @@ impl Kernel {
     /// Lower for `target` over an arena starting at `data_base` (the top of the
     /// module's kernel config block, which the caller sizes from its programs).
     pub fn lower_at_for(&mut self, data_base: u32, target: Target) -> Result<(), ttStatus> {
-        let out = lower_at_for_impl(self, data_base, target)?;
+        self.lower_math_at_for(data_base, target)?;
+        self.lower_effect_ops_at_for(data_base, target)
+    }
+
+    /// The first lowering step: elementwise SFPU bodies become machine `Math`
+    /// ops, while every other op stays virtual. Allocation and fusion can run on
+    /// the machine bodies; `sync_cbs` still has the index/access vocabulary.
+    pub fn lower_math_at_for(&mut self, data_base: u32, target: Target) -> Result<(), ttStatus> {
+        let out = lower_with_mode(self, None, data_base, target, LowerMode::Math)?;
         *self = out;
         Ok(())
     }
-}
 
-fn lower_at_for_impl(k: &Kernel, data_base: u32, target: Target) -> Result<Kernel, ttStatus> {
-    lower_with(k, data_base, target)
+    /// The second lowering step: lower every remaining effect op (loops,
+    /// accesses, movers, collectives, scalar pages and the synchronization the
+    /// passes placed), copying the already machine ops through in program order.
+    pub fn lower_effect_ops_at_for(&mut self, data_base: u32, target: Target) -> Result<(), ttStatus> {
+        let analysis = self.virtual_projection();
+        let out = lower_with_mode(&analysis, Some(self), data_base, target, LowerMode::Effects)?;
+        *self = out;
+        Ok(())
+    }
 }
 
 /// Whether a loop bound is a comparison cast to i32: a zero-or-one-trip body,
@@ -760,7 +798,71 @@ fn push_scalar(
     Ok(())
 }
 
-fn lower_with(k: &Kernel, data_base: u32, target: Target) -> Result<Kernel, ttStatus> {
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum LowerMode {
+    /// Lower only the elementwise SFPU math bodies, retaining every virtual op
+    /// as a marker so the program still has its index/access vocabulary.
+    Math,
+    /// Lower everything still virtual, copying the already machine ops through.
+    Effects,
+}
+
+/// Attach an op already present in the slab to the output list under its old
+/// id. The early pass keeps the original op ids so the virtual markers it leaves
+/// behind still name their operands.
+fn relink_existing(m: &mut Kernel, id: OpId) {
+    let prev = m.tail;
+    if let Some(linked) = m.ops.get_mut(id) {
+        linked.prev = prev;
+        linked.next = OpId::NULL;
+    }
+    if prev.is_null() {
+        m.head = id;
+    } else {
+        m.ops[prev].next = id;
+    }
+    m.tail = id;
+}
+
+/// Split a mixed program into its machine blocks, attaching each block to the
+/// virtual marker it followed. Fusion leaves a fused body after the markers of
+/// its region, so the last marker of that region owns it.
+fn mixed_segments(walk: &Kernel) -> (Vec<(OpKind, Op)>, BTreeMap<OpId, Vec<(OpKind, Op)>>) {
+    let mut prefix = Vec::new();
+    let mut segments: BTreeMap<OpId, Vec<(OpKind, Op)>> = BTreeMap::new();
+    let mut pending = Vec::new();
+    let mut last = OpId::NULL;
+    for (id, kind, op) in walk.ops_with_kind() {
+        if kind.is_machine() {
+            pending.push((kind, op.clone()));
+        } else {
+            if !pending.is_empty() {
+                if last.is_null() {
+                    prefix.append(&mut pending);
+                } else {
+                    segments.entry(last).or_default().append(&mut pending);
+                }
+            }
+            last = id;
+        }
+    }
+    if !pending.is_empty() {
+        if last.is_null() {
+            prefix.append(&mut pending);
+        } else {
+            segments.entry(last).or_default().append(&mut pending);
+        }
+    }
+    (prefix, segments)
+}
+
+fn lower_with_mode(
+    k: &Kernel,
+    walk: Option<&Kernel>,
+    data_base: u32,
+    target: Target,
+    mode: LowerMode,
+) -> Result<Kernel, ttStatus> {
     // A reader block whose pages the program walks in tensor order is one
     // contiguous run per DRAM channel, so the block can be fetched as a
     // channel's whole run in one request (tt-metal's `num_contiguous_pages`,
@@ -781,14 +883,43 @@ fn lower_with(k: &Kernel, data_base: u32, target: Target) -> Result<Kernel, ttSt
     } else {
         None
     };
-    let (rewritten, strips) = match banks {
-        Some(banks) => strip_blocks(k, banks)?,
-        None => (None, Strips::default()),
+    let (rewritten, strips) = if mode == LowerMode::Math {
+        (None, Strips::default())
+    } else {
+        match banks {
+            Some(banks) => strip_blocks(k, banks)?,
+            None => (None, Strips::default()),
+        }
     };
     let k = rewritten.as_ref().unwrap_or(k);
     let strips = &strips;
-    let (plan, mut m, alloc) = prepare(k, data_base)?;
+    let (plan, prepared, alloc) = prepare(k, data_base)?;
+    let (mut prefix, mut segments) = match mode {
+        LowerMode::Effects => {
+            mixed_segments(walk.ok_or_else(|| crate::status::internal_bug("lower: the effects pass has no mixed program"))?)
+        }
+        _ => (Vec::new(), BTreeMap::new()),
+    };
+    let mut m = match mode {
+        LowerMode::Math => {
+            let mut m = prepared;
+            m.ops = k.ops.clone();
+            m.head = OpId::NULL;
+            m.tail = OpId::NULL;
+            m
+        }
+        LowerMode::Effects => {
+            let mut m = walk.expect("checked above").clone();
+            m.ops = crate::slab::Slab::new();
+            m.head = OpId::NULL;
+            m.tail = OpId::NULL;
+            m
+        }
+    };
     m.target = target;
+    for (kind, op) in prefix.drain(..) {
+        m.push(kind, op);
+    }
     // Where this core's logical grid coordinate is staged. The two chips'
     // launches put it in different words; `%x = grid.x` reads it in RISC-V.
     let alloc = &alloc;
@@ -1061,6 +1192,25 @@ fn lower_with(k: &Kernel, data_base: u32, target: Target) -> Result<Kernel, ttSt
         }
     }
     for (at, op) in k.ops() {
+        match mode {
+            LowerMode::Math => {
+                let early = early_compute(k, at, op);
+                relink_existing(&mut m, at);
+                if !early {
+                    continue;
+                }
+            }
+            LowerMode::Effects => {
+                if let Some(segment) = segments.remove(&at) {
+                    for (kind, op) in segment {
+                        m.push(kind, op);
+                    }
+                }
+                if early_compute(k, at, op) {
+                    continue;
+                }
+            }
+        }
         // An op's id *is* the value it defines, so the arms name it `value`
         // without a field.
         let value = at;
@@ -3332,6 +3482,9 @@ fn lower_with(k: &Kernel, data_base: u32, target: Target) -> Result<Kernel, ttSt
             }
         }
     }
+    if !segments.is_empty() {
+        return Err(crate::status::internal_bug("lower: a machine segment had no surviving virtual anchor"));
+    }
     if let Some((cb, _, _)) = expand_arrival.first() {
         let _ = cb;
         eprintln!(
@@ -3348,7 +3501,9 @@ fn lower_with(k: &Kernel, data_base: u32, target: Target) -> Result<Kernel, ttSt
         );
         return Err(ttStatus::TT_INTERNAL_BUG);
     }
-    hoist_pack_config(&mut m);
+    if mode != LowerMode::Math {
+        hoist_pack_config(&mut m);
+    }
     Ok(m)
 }
 

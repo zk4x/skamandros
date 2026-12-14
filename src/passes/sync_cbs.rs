@@ -155,6 +155,38 @@ struct Placement {
     edits: Vec<(OpId, Op, bool)>,
 }
 
+/// Split a mixed program into its machine blocks, attaching each block to the
+/// virtual marker it followed. Fusion leaves a body after the markers of its
+/// region, so the last marker of that region owns it.
+fn mixed_segments(walk: &Kernel) -> (Vec<(OpKind, Op)>, BTreeMap<OpId, Vec<(OpKind, Op)>>) {
+    let mut prefix = Vec::new();
+    let mut segments: BTreeMap<OpId, Vec<(OpKind, Op)>> = BTreeMap::new();
+    let mut pending = Vec::new();
+    let mut last = OpId::NULL;
+    for (id, kind, op) in walk.ops_with_kind() {
+        if kind.is_machine() {
+            pending.push((kind, op.clone()));
+        } else {
+            if !pending.is_empty() {
+                if last.is_null() {
+                    prefix.append(&mut pending);
+                } else {
+                    segments.entry(last).or_default().append(&mut pending);
+                }
+            }
+            last = id;
+        }
+    }
+    if !pending.is_empty() {
+        if last.is_null() {
+            prefix.append(&mut pending);
+        } else {
+            segments.entry(last).or_default().append(&mut pending);
+        }
+    }
+    (prefix, segments)
+}
+
 impl Kernel {
     /// The scan: every cb, every read of one, every write to one, and where
     /// each sits (loop stack, section, straight-line region, position).
@@ -2421,6 +2453,43 @@ impl Kernel {
     /// refuse hazards, insert per access, coalesce bodies, apply. The balance
     /// and deadlock stay the final proofs.
     pub fn sync_cbs(&mut self) -> Result<(), ttStatus> {
+        if !self.ops_with_kind().any(|(_, kind, _)| kind.is_machine()) {
+            return self.sync_cbs_virtual();
+        }
+        // The mixed program has the virtual vocabulary for the index/page
+        // analysis and the machine bodies for everything fusion produced.
+        // Analyse the virtual projection with its ids intact, then rebuild the
+        // mixed order with each machine block after the marker it followed.
+        let mut virtual_kernel = self.virtual_projection();
+        let (prefix, mut segments) = mixed_segments(self);
+        virtual_kernel.sync_cbs_virtual()?;
+        let mut out = self.clone();
+        out.ops = crate::slab::Slab::new();
+        out.head = OpId::NULL;
+        out.tail = OpId::NULL;
+        for (kind, op) in prefix {
+            out.push(kind, op);
+        }
+        let mut map = BTreeMap::new();
+        for (old, op) in virtual_kernel.ops() {
+            let mut op = op.clone();
+            crate::dtype::renumber(&mut op, &map)?;
+            let id = out.push_id(OpKind::Virtual, op);
+            map.insert(old, id);
+            if let Some(segment) = segments.remove(&old) {
+                for (kind, op) in segment {
+                    out.push(kind, op);
+                }
+            }
+        }
+        if !segments.is_empty() {
+            return Err(crate::status::internal_bug("sync_cbs: a machine segment had no surviving virtual anchor"));
+        }
+        *self = out;
+        Ok(())
+    }
+
+    fn sync_cbs_virtual(&mut self) -> Result<(), ttStatus> {
         let mut p = self.scan_cbs()?;
         self.derive_blocks(&p.write_info, &p.consumers, &mut p.block)?;
         self.fold_ring_wraps(&mut p)?;
@@ -2501,26 +2570,16 @@ fn dedup_pushes(k: &mut Kernel) -> Result<(), ttStatus> {
     if removed.is_empty() {
         return Ok(());
     }
-    // The slab's ids are the program's order, so the merge is a rebuild of the
-    // list with the merged `push`es left out and the surviving one carrying the
-    // sum. `renumber` rewrites every operands' reference through the map.
-    let mut out = Kernel::default();
-    let mut map: BTreeMap<OpId, OpId> = BTreeMap::new();
-    for (old, op) in k.ops() {
-        if removed.contains(&old) {
-            continue;
-        }
-        let mut op = op.clone();
-        if let Some(sum) = sums.get(&old) {
-            if let Op::Push { n, .. } = &mut op {
-                *n = *sum;
-            }
-        }
-        crate::dtype::renumber(&mut op, &map)?;
-        let id = out.push_id(OpKind::Virtual, op);
-        map.insert(old, id);
+    // Ids are names, not positions: cut the merged publishes out of the list and
+    // leave every surviving op on its id. The caller's anchors stay valid.
+    for id in removed {
+        k.unlink_op(id);
     }
-    *k = out;
+    for (head, sum) in sums {
+        if let Op::Push { n, .. } = k.at_mut(head) {
+            *n = sum;
+        }
+    }
     Ok(())
 }
 

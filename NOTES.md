@@ -12189,3 +12189,28 @@ is deleted. Test-only `Op` clone sites fixed so `cargo test --no-run` builds.
 Gate: `cargo test --test coverage` 20/20 on the simulator; the three baseline
 e2e cases (constant loop, copy kernel, elementwise kernel) pass on the
 simulator.
+
+### Staged lowering: math, then fusion, then synchronization, then effects (2026-12-14)
+
+Lowering is now split where the pass order needs it, not by a fixed two-phase
+boundary. `Kernel::lower_math_at_for` lowers only the elementwise SFPU bodies to
+machine `Math` ops and keeps every original virtual op in the list as a marker
+with its id; `Kernel::fuse_bodies` reads that mixed list, fuses row sweeps across
+the transparent markers of one region, and reattaches the markers in order.
+`sync_cbs` then analyses the virtual projection (same index/page machinery) and
+rebuilds the mixed order with each machine segment attached to its marker.
+`Kernel::lower_effect_ops_at_for` lowers the remaining virtual vocabulary
+(loops, scalar staging, loads/stores/copies/collectives, matmul/reduce,
+synchronization ops) while copying the math segments through in program order.
+`lock_dst` runs on the mixed list and emits virtual locks for the effects
+lowering. Allocation, `reg_sync`, role fusion, deadlock and encoding follow.
+
+`mixed_segments` is duplicated in `lower.rs` and `sync_cbs.rs` for now; the
+qwen audit's compression list will merge them after the gates are recorded.
+`LowerMode::Full` was deleted: `lower_at_for` is now math + effects, which is
+the simplest proof the staged path equals the old one.
+
+Gate: `cargo test --test coverage` 20/20 on the simulator and the three baseline
+e2e cases (`a_constant_loop`, `a_copy_kernel`, `an_elementwise_kernel`) pass.
+Mid-refactor total is +253 code lines; compression is the next step, after this
+pass-order unit is committed.

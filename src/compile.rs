@@ -105,11 +105,6 @@ fn compile_pruned(k: &Kernel, target: crate::kernel::Target, elide: bool) -> Res
     // Cross-chunk residency before the pages are placed: a page one trip
     // publishes and several consumers read is dealt a resident copy.
     k.reside()?;
-    k.sync_cbs()?;
-    k.lock_dst()?;
-    // The one check of the text program: everything above leaves a program this
-    // accepts, so no pass can hand a broken kernel to the lowering.
-    k.verify()?;
     let written = k.written_params();
     k.check_param_mut(&written)?;
     let param_bytes = k.param_bytes()?;
@@ -123,12 +118,23 @@ fn compile_pruned(k: &Kernel, target: crate::kernel::Target, elide: bool) -> Res
     for _ in 0..16 {
         let data_base = u32::try_from(base + u64::from(block)).map_err(|_| ttStatus::TT_ERROR_L1_ARENA)?;
         let mut machine = k.clone();
-        machine.lower_at_for(data_base, target)?;
+        machine.lower_math_at_for(data_base, target)?;
         let dst_dump = std::env::var_os("SKAM_DST_TRACE").is_some();
         if dst_dump {
-            print_sfp_dsts("after lower", &machine);
+            print_sfp_dsts("after math lowering", &machine);
         }
-        machine.passes()?;
+        machine.fuse_bodies()?;
+        if dst_dump {
+            print_sfp_dsts("after fuse_bodies", &machine);
+        }
+        machine.sync_cbs()?;
+        machine.lock_dst()?;
+        // The one check of the text program: the synchronization passes have
+        // left a virtual projection the verifier can read before its effects
+        // are lowered.
+        machine.virtual_projection().verify()?;
+        machine.lower_effect_ops_at_for(data_base, target)?;
+        machine.passes_after_lowering()?;
         if dst_dump {
             print_sfp_dsts("after passes", &machine);
         }
@@ -225,17 +231,20 @@ fn compile_pruned(k: &Kernel, target: crate::kernel::Target, elide: bool) -> Res
 /// slots, add the `DstId` locks, check the deadlock, fuse the cross-core order, and
 /// check the result.
 impl Kernel {
-    /// The machine stage: fuse the row bodies, allocate, derive the page crossings
-    /// and the `DstId` section handshake, check the deadlock, fuse the role streams.
+    /// The complete machine stage used by the tests and the one-shot lowering:
+    /// fuse the row bodies, then run everything that follows synchronization.
+    #[cfg(test)]
     pub(crate) fn passes(&mut self) -> Result<(), ttStatus> {
+        self.fuse_bodies()?;
+        self.passes_after_lowering()
+    }
+
+    /// Everything after the final lowering and the synchronization placement:
+    /// hoist and allocate, derive the `DstId` semaphores, fuse the role
+    /// streams, check the deadlock and verify the machine program.
+    pub(crate) fn passes_after_lowering(&mut self) -> Result<(), ttStatus> {
         let machine = self;
         let dst_dump = std::env::var_os("SKAM_DST_TRACE").is_some();
-        // The row bodies are fused before the circular-buffer operations are derived: a value that
-        // stays in a lane register has no `DstId` for a semaphore to carry.
-        machine.fuse_bodies()?;
-        if dst_dump {
-            print_sfp_dsts("after fuse_bodies", machine);
-        }
         // Invariant configuration writes move out of the loops before `alloc`
         // reads the loop positions for `DstId` liveness and before `deadlock` walks
         // the same loops. Nothing this pass touches names a `DstId` or a lane.

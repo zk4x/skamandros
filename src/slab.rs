@@ -118,6 +118,14 @@ impl<Id: SlabId, T> Slab<Id, T> {
         self.values.get(idx).map(|e| unsafe { e.assume_init_ref() })
     }
 
+    pub(crate) fn get_mut(&mut self, id: Id) -> Option<&mut T> {
+        if !self.contains_id(id) {
+            return None;
+        }
+        let idx = id.into();
+        self.values.get_mut(idx).map(|e| unsafe { e.assume_init_mut() })
+    }
+
     /*pub(crate) fn swap(&mut self, x: Id, y: Id) {
         self.values.swap(x as usize, y as usize);
     }*/

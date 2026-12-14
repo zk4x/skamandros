@@ -733,6 +733,24 @@ impl Kernel {
         (core, op)
     }
 
+    /// Cut the op `id` out of the list, keeping its slab entry. A pass that
+    /// rebuilds a projection of the list uses this; ids stay names.
+    pub(crate) fn unlink_op(&mut self, id: OpId) {
+        self.unlink(id);
+    }
+
+    /// The virtual program carried in a mixed program: the same slab entries
+    /// and ids, with the machine ops cut out of the order. A pass that needs
+    /// the unlowered vocabulary builds this locally and drops it on return.
+    pub(crate) fn virtual_projection(&self) -> Kernel {
+        let mut out = self.clone();
+        let machine: Vec<OpId> = out.ops_with_kind().filter(|(_, kind, _)| kind.is_machine()).map(|(id, _, _)| id).collect();
+        for id in machine {
+            out.unlink(id);
+        }
+        out
+    }
+
     /// Cut the op `id` out of the list.
     fn unlink(&mut self, id: OpId) {
         let (prev, next) = (self.ops[id].prev, self.ops[id].next);
