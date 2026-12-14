@@ -11943,3 +11943,31 @@ unpacker stays in one context; the matmul A/B pair flips exactly where it did.
 
 Datum: `every_binary_op_runs_in_a_loop` (was `element 1024 (page 1, in-page 0):
 got 8.625, want 7.0625`), and the whole coverage file: 20 passed, 0 failed.
+
+### The base-word audit names the second-trip wrong operand in one line
+
+`TTSIM_AUDIT` now carries the seam the binary loop took days to find: for every
+unpacker config write it records which base word (context 0 or 1) was written,
+and at every unpack it compares that with the word the unpack read. A different
+word means the page read was not issued for this operand — the other operand's
+page, or a stale one, on every trip after the first. Instruction streams are
+identical per trip, so nothing else names it.
+
+Red (the pre-fix `unpack_context`, the old per-write flip):
+
+```
+A @5898 t0 unpack 0 reads base cfg77 (context 1) but the last base write for it
+        was cfg76 (context 0) WRCFG @5864
+```
+
+Green (the shipped pass, same test): no such line. Coverage: 20 passed, 0 lines.
+
+The same audit also fires on `a_block_accumulator_matmuls_two_by_two`
+(`unpack reads 2048 bytes of zero at L1 0x56780` twice), which is the matmul
+e2e's red (left 96, right 128): the two zero pages are the seam to chase next.
+
+The compiler-side twin (an unpacr whose base write targets the other context,
+loop-trip aware) refuses at compile time under `SKAM_VERIFY=1`, so the same
+fault is caught before any simulator run. `scripts/ttsim_trace.sh verify <test>`
+is now the one command that runs the compiler checks and the simulator audit
+together.
