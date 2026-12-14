@@ -26,7 +26,7 @@ pub enum DType {
     /// A block-floating-point 8-bit `Src` operand: a 32x32 page holds one
     /// shared 8-bit exponent per sixteen elements followed by 1024 mantissa
     /// bytes (`Bfp8_b`, tt-metal's `DataFormat::Bfp8_b`). The unpacker converts
-    /// it to `BF16` (16-bit `Dst`) or `TF32` (32-bit `Dst`) as it writes the
+    /// it to `BF16` (16-bit `DstId`) or `TF32` (32-bit `DstId`) as it writes the
     /// `Src` register, so like `tf32` it is never a lane value, and only a
     /// whole tile has the exponent block its layout needs.
     Bf8,
@@ -36,11 +36,11 @@ pub enum DType {
     /// (descriptor bit 5, `NoBFPExpSection`), the unpacker's forced shared
     /// exponent 129, and the Q4_0 f32 scale page as the only per-block scale.
     /// Like `Bf8` it is an L1 page layout the Matrix Unit's unpacker expands:
-    /// there is no `Dst` form and no SFPU conversion into or out of it.
+    /// there is no `DstId` form and no SFPU conversion into or out of it.
     Bf4,
     /// A 32-bit `Src` operand: the page holds `f32` bits and the unpacker
     /// truncates them to ten mantissa bits as it writes the `Src` register
-    /// (`Tf32`, tt-metal's `DataFormat::Tf32`). It has no `Dst` mode and no L1
+    /// (`Tf32`, tt-metal's `DataFormat::Tf32`). It has no `DstId` mode and no L1
     /// format of its own, so it is never a lane value.
     Tf32,
     I32,
@@ -106,7 +106,7 @@ impl DType {
 }
 
 /// Is a `cast` between these two dtypes a pure rename? `tf32` is a `Src`
-/// format, not a storage one: a `tf32` value lives in `Dst` as the `f32` whose
+/// format, not a storage one: a `tf32` value lives in `DstId` as the `f32` whose
 /// bits it was read from, and the truncation happens at the unpack. So
 /// `cast x to tf32` and `cast tf32 to f32` emit no instruction, and every
 /// consumer reads the source's register.
@@ -253,7 +253,7 @@ pub enum ReduceDim {
 }
 
 impl ReduceDim {
-    /// The fold an accumulator's shape asks for. An `acc` is one `Dst` tile
+    /// The fold an accumulator's shape asks for. An `acc` is one `DstId` tile
     /// region whatever its shape; the shape says which part is the result, so
     /// it is also the fold: a `1,32` row is one value per column, a `32,1`
     /// column one per row, a `1,1` element the whole tile. `32,32` names no
@@ -431,10 +431,10 @@ pub(crate) fn access_shape(shape: [Dim; 2]) -> Result<RegShape, ttStatus> {
 pub(crate) fn is_value(k: &Kernel, value: OpId) -> bool {
     match *k.at(value) {
         // A scalar parameter carries its value, so the movers can compute with
-        // it, and an accumulator is a `Dst` region the datapath reads like any
+        // it, and an accumulator is a `DstId` region the datapath reads like any
         // value (a reduce's result is broadcast back over the tile).
         Op::Param { .. } | Op::Variable { .. } => k.shape(value) == RegShape::Scalar,
-        Op::Cb { .. } | Op::Store { .. } | Op::Shape(_) | Op::Grid { .. } => false,
+        Op::CbId { .. } | Op::Store { .. } | Op::Shape(_) | Op::Grid { .. } => false,
         // Every other op yields a register value (or an accumulator).
         _ => true,
     }
@@ -452,10 +452,10 @@ pub(crate) fn acc_tiles(shape: [Dim; 2]) -> u32 {
 
 /// An accumulator's shape and dtype, checked.
 ///
-/// A `Dst` region is a tile, and a block of tiles is a block of `Dst` regions:
+/// A `DstId` region is a tile, and a block of tiles is a block of `DstId` regions:
 /// `acc f32 64,64` is a 2x2 block, which is what tt-metal names
 /// `out_subblock_h x out_subblock_w` and tt-lang a `ttl.block`. The block must
-/// fit the file the accumulator lives in -- eight `Dst` slots in 32-bit mode,
+/// fit the file the accumulator lives in -- eight `DstId` slots in 32-bit mode,
 /// sixteen in 16-bit -- so a larger band is the program's spill across
 /// `interm`, not one accumulator.
 pub(crate) fn acc_reg_shape_checked(shape: [Dim; 2], at: usize, dtype: DType) -> Result<RegShape, ttStatus> {
@@ -616,7 +616,7 @@ pub(crate) fn broadcast_pair(k: &Kernel, op: &Op) -> Option<(OpId, OpId)> {
         _ => return None,
     };
     // A scalar constant (or a scalar launch argument) is the binary lane op's
-    // immediate, not a `SrcB` page: `lower` keeps the tile in `Dst` and writes
+    // immediate, not a `SrcB` page: `lower` keeps the tile in `DstId` and writes
     // the element into the lane. It is not an FPU broadcast and has no `Src`
     // format to check.
     if is_scalar_immediate(k, narrow) {

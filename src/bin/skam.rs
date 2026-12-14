@@ -47,7 +47,11 @@ fn main() -> ExitCode {
 
 fn status(state: &State) -> ExitCode {
     let mut any = false;
-    for (name, path) in [("wedge marker", state.wedged_path()), ("session in progress", state.session_path()), ("wrapper runner", state.runner_path())] {
+    for (name, path) in [
+        ("wedge marker", state.wedged_path()),
+        ("session in progress", state.session_path()),
+        ("wrapper runner", state.runner_path()),
+    ] {
         match std::fs::read_to_string(&path) {
             Ok(body) => {
                 any = true;
@@ -67,7 +71,11 @@ fn status(state: &State) -> ExitCode {
         .flatten()
         .filter_map(|entry| entry.ok())
         .map(|entry| entry.path())
-        .filter(|path| path.file_name().and_then(|name| name.to_str()).is_some_and(|name| name.starts_with("card-") && name.ends_with(".log")))
+        .filter(|path| {
+            path.file_name()
+                .and_then(|name| name.to_str())
+                .is_some_and(|name| name.starts_with("card-") && name.ends_with(".log"))
+        })
         .collect();
     logs.sort();
     logs.reverse();
@@ -115,7 +123,10 @@ fn reap(state: &State) -> ExitCode {
         }
         None => {
             if state.wedged_path().exists() {
-                println!("not reaping: {} records a wedge (only `skam card-clear`, after the board is reset, removes it)", state.wedged_path().display());
+                println!(
+                    "not reaping: {} records a wedge (only `skam card-clear`, after the board is reset, removes it)",
+                    state.wedged_path().display()
+                );
             } else if state.session_path().exists() {
                 println!("not reaping: the session at {} names a process that is still alive", state.session_path().display());
             } else {

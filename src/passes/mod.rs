@@ -9,9 +9,9 @@
 //! then synchronized, then encoded:
 //!
 //! - [`lower`] rewrites every text op into the machine ops that implement it,
-//!   in place, and mints the `Dst`/lane/cb ids the text names;
+//!   in place, and mints the `DstId`/lane/cb ids the text names;
 //! - [`alloc`] fuses the row bodies and settles every id onto a physical slot;
-//! - [`sync_cbs`] places the page crossings, [`section`] the `Dst` section
+//! - [`sync_cbs`] places the page crossings, [`section`] the `DstId` section
 //!   handshake, and [`reg_sync`] the counting semaphores — one walk over the
 //!   machine ops derives all three;
 //! - [`deadlock`] refuses a launch whose five roles can block each other

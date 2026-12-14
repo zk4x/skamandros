@@ -23,7 +23,7 @@
 //! Matrix Unit and the SFPU mutate as they run, so the value a later iteration
 //! starts from is *not* the value the op writes. The same goes for semaphores,
 //! cb operations, NoC requests and polls, L1/DRAM stores, and every op that
-//! writes a `Dst` or a lane register. Anything not in the whitelist is left in
+//! writes a `DstId` or a lane register. Anything not in the whitelist is left in
 //! place; a missed hoist is free.
 
 use std::collections::{HashMap, HashSet};
@@ -74,7 +74,7 @@ fn write_state(op: &Op) -> Option<State> {
 
 /// One op with its position in its core's stream, so a move can name both the
 /// op and the loop marker it moves before.
-#[derive(Clone, Copy)]
+#[derive(Clone)]
 struct Item {
     at: usize,
     op: Op,
@@ -99,7 +99,7 @@ impl Parser<'_> {
     fn block(&mut self) -> Result<Vec<Node>, ttStatus> {
         let mut nodes = Vec::new();
         while self.at < self.seq.len() {
-            let op = self.seq[self.at];
+            let op = self.seq[self.at].clone();
             match op {
                 Op::EndLoop | Op::EndIf => break,
                 Op::Loop { .. } | Op::LoopReg { .. } => {
@@ -127,7 +127,7 @@ impl Parser<'_> {
                     self.at += 1;
                     let mut body = Vec::with_capacity(usize::from(len));
                     for _ in 0..len {
-                        let Some(op) = self.seq.get(self.at).copied() else {
+                        let Some(op) = self.seq.get(self.at).cloned() else {
                             return Err(crate::status::internal_bug("licm: a repeat runs past its core's stream"));
                         };
                         body.push(Node::Op(Item { at: self.at, op }));
@@ -170,7 +170,7 @@ fn count_writes(nodes: &[Node], counts: &mut HashMap<State, usize>) {
 /// configuration may move above them. A write is taken only when the body
 /// writes its state exactly once and every op between the body head and it is
 /// in [`transparent`]. The configuration fields are immediates (the two ops
-/// that carry a `Dst` carry the tile index, not a CPU register), so there is
+/// that carry a `DstId` carry the tile index, not a CPU register), so there is
 /// no operand to check -- the invariance test zyx's
 /// `loop_invariant_code_motion` makes over an op's operands
 /// (`zyx/src/kernel/licm.rs`) holds by construction here. Anything else stops
@@ -216,7 +216,14 @@ fn scan_reads(node: &Node, states: &mut HashSet<State>, tt: &mut usize) {
             if write_state(&item.op).is_none() && !transparent(&item.op) {
                 *tt += 1;
             }
-            for state in [State::Adczw, State::UnpackDst, State::PackCfg, State::PackOffset, State::AluAccCtrl, State::SrcAFormat] {
+            for state in [
+                State::Adczw,
+                State::UnpackDst,
+                State::PackCfg,
+                State::PackOffset,
+                State::AluAccCtrl,
+                State::SrcAFormat,
+            ] {
                 if reads_state(&item.op, state) {
                     states.insert(state);
                 }
@@ -241,16 +248,18 @@ fn scan_reads(node: &Node, states: &mut HashSet<State>, tt: &mut usize) {
 /// reads nothing; a Tensix op that is not one of the known readers is assumed
 /// to read everything, so it stops a hoist.
 fn reads_state(op: &Op, state: State) -> bool {
-    match *op {
+    match op.clone() {
         // `_llk_unpack_configure_addresses_`/`UNPACR`: the walker's offsets,
         // the unit's format and this unit's destination select.
-        Op::Unpacr { unit, .. } => matches!(state, State::Adczw | State::UnpackDst) || state == State::Adcx(unit) || state == State::UnpackCfg(unit),
+        Op::Unpacr { unit, .. } => {
+            matches!(state, State::Adczw | State::UnpackDst) || state == State::Adcx(unit) || state == State::UnpackCfg(unit)
+        }
         // The packer reads its own format, its tile select and the address
         // modifiers.
         Op::PackRows { .. } => {
             matches!(state, State::Adczw | State::PackCfg | State::PackOffset)
         }
-        // An FPU product walks the `Dst` with the address modifier.
+        // An FPU product walks the `DstId` with the address modifier.
         Op::Mvmul { .. } | Op::Mop { .. } => state == State::Adczw,
         op if write_state(&op).is_some() => false,
         op if transparent(&op) => false,
@@ -335,13 +344,13 @@ fn rewrite(nodes: &mut Vec<Node>, moves: &mut HashMap<usize, usize>) {
 fn collect_items(nodes: &[Node], out: &mut Vec<Item>) {
     for node in nodes {
         match node {
-            Node::Op(item) => out.push(*item),
+            Node::Op(item) => out.push(item.clone()),
             Node::Loop { marker, body } | Node::If { marker, body } => {
-                out.push(*marker);
+                out.push(marker.clone());
                 collect_items(body, out);
             }
             Node::Repeat { marker, body } => {
-                out.push(*marker);
+                out.push(marker.clone());
                 collect_items(body, out);
             }
         }
@@ -364,11 +373,16 @@ impl Kernel {
             // `Semset` is a table entry, not an instruction and not part of a
             // role's stream (`Kernel::stream` filters it), so it keeps its
             // place.
-            let positions: Vec<usize> = original.iter().enumerate().filter(|(_, (c, op))| *c == core && !matches!(op, Op::Semset { .. })).map(|(at, _)| at).collect();
+            let positions: Vec<usize> = original
+                .iter()
+                .enumerate()
+                .filter(|(_, (c, op))| *c == core && !matches!(op, Op::Semset { .. }))
+                .map(|(at, _)| at)
+                .collect();
             if positions.is_empty() {
                 continue;
             }
-            let seq: Vec<Op> = positions.iter().map(|&at| original[at].1).collect();
+            let seq: Vec<Op> = positions.iter().map(|&at| original[at].1.clone()).collect();
             let mut parser = Parser { seq: &seq, at: 0 };
             let mut tree = parser.block()?;
             if parser.at != seq.len() {
@@ -398,12 +412,12 @@ impl Kernel {
         let mut out = Vec::with_capacity(original.len());
         for (at, entry) in original.iter().enumerate() {
             if let Some(hoisted) = inserts.get(&at) {
-                out.extend(hoisted.iter().copied());
+                out.extend(hoisted.iter().cloned());
             }
             if moved.contains(&at) {
                 continue;
             }
-            out.push(*entry);
+            out.push(entry.clone());
         }
         self.set_ops(out);
         Ok(())
@@ -431,7 +445,11 @@ mod tests {
     /// A literal count of one does run, so its prefix hoists.
     #[test]
     fn a_one_trip_loop_hoists_its_config() {
-        let mut m = kernel(vec![(Core::Math, Op::Loop { count: 1 }), (Core::Math, config(12)), (Core::Math, Op::EndLoop)]);
+        let mut m = kernel(vec![
+            (Core::Math, Op::Loop { count: 1 }),
+            (Core::Math, config(12)),
+            (Core::Math, Op::EndLoop),
+        ]);
         m.licm().expect("the stream is balanced");
         assert_eq!(m.op_at(0), config(12), "the config is before the loop");
         assert_eq!(m.op_at(1), Op::Loop { count: 1 });
@@ -442,7 +460,11 @@ mod tests {
     /// execute when the loop does not.
     #[test]
     fn a_zero_trip_loop_keeps_its_config() {
-        let mut m = kernel(vec![(Core::Math, Op::Loop { count: 0 }), (Core::Math, config(12)), (Core::Math, Op::EndLoop)]);
+        let mut m = kernel(vec![
+            (Core::Math, Op::Loop { count: 0 }),
+            (Core::Math, config(12)),
+            (Core::Math, Op::EndLoop),
+        ]);
         m.licm().expect("the stream is balanced");
         assert_eq!(thread_words(&m), vec![1], "the config is still inside");
         assert_eq!(m.op_at(0), Op::Loop { count: 0 });
@@ -452,7 +474,12 @@ mod tests {
     /// may be zero, so nothing hoists out of it.
     #[test]
     fn a_register_bound_loop_keeps_its_config() {
-        let mut m = kernel(vec![(Core::Math, Op::Li { reg: 4, value: 0 }), (Core::Math, Op::LoopReg { reg: 4 }), (Core::Math, config(12)), (Core::Math, Op::EndLoop)]);
+        let mut m = kernel(vec![
+            (Core::Math, Op::Li { reg: 4, value: 0 }),
+            (Core::Math, Op::LoopReg { reg: 4 }),
+            (Core::Math, config(12)),
+            (Core::Math, Op::EndLoop),
+        ]);
         m.licm().expect("the stream is balanced");
         assert_eq!(thread_words(&m), vec![2], "the config is still inside");
         assert_eq!(m.op_at(1), Op::LoopReg { reg: 4 });
@@ -463,7 +490,12 @@ mod tests {
     #[test]
     fn setrwc_stays_inside_the_loop() {
         let word = config(12);
-        let mut m = kernel(vec![(Core::Math, Op::Loop { count: 4 }), (Core::Math, word), (Core::Math, Op::setrwc(0, 0, 0, false, false, false)), (Core::Math, Op::EndLoop)]);
+        let mut m = kernel(vec![
+            (Core::Math, Op::Loop { count: 4 }),
+            (Core::Math, word),
+            (Core::Math, Op::setrwc(0, 0, 0, false, false, false)),
+            (Core::Math, Op::EndLoop),
+        ]);
         m.licm().expect("the stream is balanced");
         assert_eq!(m.op_at(0), word);
         assert_eq!(m.op_at(1), Op::Loop { count: 4 });
@@ -474,7 +506,12 @@ mod tests {
     #[test]
     fn a_rewritten_config_state_does_not_hoist() {
         let first = config(12);
-        let mut m = kernel(vec![(Core::Math, Op::Loop { count: 3 }), (Core::Math, first), (Core::Math, config(12)), (Core::Math, Op::EndLoop)]);
+        let mut m = kernel(vec![
+            (Core::Math, Op::Loop { count: 3 }),
+            (Core::Math, first),
+            (Core::Math, config(12)),
+            (Core::Math, Op::EndLoop),
+        ]);
         m.licm().expect("the stream is balanced");
         assert_eq!(thread_words(&m), vec![1, 2], "both stay inside");
         assert_eq!(m.op_at(0), Op::Loop { count: 3 });

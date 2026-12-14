@@ -12163,3 +12163,16 @@ Generated `pub(crate) const fn` constructors on `Op` for every struct variant an
 mechanically rewrote multiline `Op::Variant { ... }` expression literals to
 calls (`lower` 753, `encode` 17, `optimize` 24, `alloc` 22, `parse` 16, ...).
 The port gate is again PASS×23 byte-identical; `cargo test --lib` 144 passed.
+
+### Representation trimmed to one Kernel state (2026-12-14)
+
+`Kernel` no longer carries `names`, `order`, `shapes`, `coords`, `grid`,
+`core_info`, `launch_params`. Op ids remain in the one `Slab<OpId, OpLinked>`
+whose linked list is the sole program order. `grid`/`launch_params` are
+computed from the virtual program before lowering and passed to `render`;
+`core_info` derives from `target`; `coords` derives from `l1_sem_base`; printer
+uses `%id` names. `Op::Shape(Box<[OpId]>)` again owns its terms (Op is Clone,
+not Copy); the terms are ordinary operands (`param_at`/`parameters_mut`), so
+every copy/renumber pass rewrites them without a side slab. Slab value types are
+again `Dst`/`LReg`/`Cb`, with ids `DstId`/`LRegId`/`CbId`. `cargo build` green;
+`coverage::every_unary_op_runs_in_a_loop` passes on the simulator.

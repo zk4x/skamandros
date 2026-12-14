@@ -121,7 +121,7 @@ fn plan(k: &Kernel) -> Vec<Resident> {
         // used to test is gone: `reside` runs before `sync_cbs` derives the
         // circular-buffer operation widths, so it was never set here anyway.)
         let (page, len) = match *k.at(*buffer) {
-            Op::Cb { page, len, .. } => (page, len),
+            Op::CbId { page, len, .. } => (page, len),
             _ => continue,
         };
         let _ = (page, len);
@@ -159,7 +159,11 @@ fn plan(k: &Kernel) -> Vec<Resident> {
                     break;
                 }
             };
-            if load_buffer != *buffer || k.const_i32(load_offset) != Some(slot) || load_shape != store_shape || generations[load] != *generation {
+            if load_buffer != *buffer
+                || k.const_i32(load_offset) != Some(slot)
+                || load_shape != store_shape
+                || generations[load] != *generation
+            {
                 ok = false;
                 break;
             }
@@ -192,7 +196,7 @@ fn plan(k: &Kernel) -> Vec<Resident> {
 fn apply(k: &mut Kernel, plans: &[Resident]) -> Result<(), ttStatus> {
     for plan in plans {
         let (dtype, page, len) = match *k.at(plan.buffer) {
-            Op::Cb { dtype, page, len, .. } => (dtype, page, len),
+            Op::CbId { dtype, page, len, .. } => (dtype, page, len),
             _ => {
                 return Err(crate::status::internal_bug("residency: the planned buffer is not a cb"));
             }
@@ -203,15 +207,12 @@ fn apply(k: &mut Kernel, plans: &[Resident]) -> Result<(), ttStatus> {
                 return Err(crate::status::internal_bug("residency: the planned store is not a store"));
             }
         };
-        let base = k.names.get(&plan.buffer).cloned().unwrap_or_else(|| format!("cb{}", plan.buffer.0));
         // The decls sit with the original, so every use still follows every
         // declaration.
         let mut decl_at = plan.buffer;
         let mut store_at = plan.store;
         for (i, load) in plan.loads.iter().skip(1).enumerate() {
-            let name = format!("{base}.rc{i}");
-            let cb = k.insert_after(decl_at, OpKind::Virtual, Op::Cb { dtype, page, len });
-            k.names.insert(cb, name);
+            let cb = k.insert_after(decl_at, OpKind::Virtual, Op::CbId { dtype, page, len });
             decl_at = cb;
             store_at = k.insert_after(store_at, OpKind::Virtual, Op::store(src, cb, offset, shape, false));
             match &mut k.ops[*load].op {
@@ -281,7 +282,7 @@ endloop
         assert_eq!(k.ops().count(), before + 4, "two decls and two stores");
         let mut cbs = 0;
         for (_, op) in k.ops() {
-            if matches!(*op, Op::Cb { .. }) {
+            if matches!(*op, Op::CbId { .. }) {
                 cbs += 1;
             }
         }

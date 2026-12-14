@@ -128,7 +128,7 @@ pub struct Module {
     /// the program has no collective.
     pub coords: u32,
     /// The cbs the table describes, in base-address order.
-    pub cbs: Vec<crate::kernel::CbInfo>,
+    pub cbs: Vec<crate::kernel::Cb>,
     /// The CB interface words every tile installs from its own L1
     /// (`riscv::cb::interface` of `cbs`), computed once because they are the
     /// same for every tile of every launch of this module.
@@ -180,7 +180,7 @@ pub struct BlackholePrograms {
     /// set on the card and [`BlackholePrograms::cores`] on the simulator.
     pub silicon_cores: [Vec<u32>; 3],
     /// The setup program thread 0 runs before the three roles are released: the
-    /// semaphore initialisation, sized to the `Dst` slots this kernel uses.
+    /// semaphore initialisation, sized to the `DstId` slots this kernel uses.
     pub setup: Vec<u32>,
 }
 

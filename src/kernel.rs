@@ -9,7 +9,7 @@
 //! struct a pass takes, and the answer to "does this pass belong above or below
 //! lowering" is decided by the type rather than by what the pass needs. This
 //! module replaces both with one value: the ops in one slab in one program
-//! order, and the things ops name — parameters, circular buffers, `Dst`
+//! order, and the things ops name — parameters, circular buffers, `DstId`
 //! registers, lane registers, the two `Src` banks — in slabs whose entries
 //! carry the physical fact (a row, a lane, an L1 base) that the pass which
 //! settles it writes, instead of every op that mentions the register being
@@ -17,9 +17,9 @@
 //!
 //! The phase of an op is [`OpLinked::kind`], and it is the *only* thing that
 //! says a virtual op has become a machine op: the first pass rewrites the text
-//! ops into ops over virtual `Dst` ids, the allocation and fusion pass settles
+//! ops into ops over virtual `DstId` ids, the allocation and fusion pass settles
 //! every id onto a physical slot, and from there every pass — the page crossing
-//! ([`crate::sync_cbs`]), the `Dst` section handshake, the semaphore
+//! ([`crate::sync_cbs`]), the `DstId` section handshake, the semaphore
 //! derivation — runs on the machine ops with no virtual variant left. A
 //! verifier's rule is therefore one scan: no [`OpKind::Virtual`] after the
 //! allocation and fusion pass, and no slot id outside its slab.
@@ -38,7 +38,10 @@ use std::fmt;
 use std::borrow::Cow;
 use std::collections::BTreeMap;
 
-use crate::dtype::{BOp, DType, Dim, Extent, INDEX, ReduceDim, RegShape, Span, access_shape, broadcast_pair, cb_pages, page_bytes, span_operands, tf32_cast_is_alias, unit_of};
+use crate::dtype::{
+    BOp, DType, Dim, Extent, INDEX, ReduceDim, RegShape, Span, access_shape, broadcast_pair, cb_pages, page_bytes, span_operands,
+    tf32_cast_is_alias, unit_of,
+};
 
 use crate::dtype::{acc_reg_shape, acc_reg_shape_checked, is_scalar_immediate, is_value};
 pub use crate::op::{Bcast, BinarySfpOp, ElwOp, IOp, Op, PackMask, UnarySfpOp};
@@ -78,11 +81,6 @@ macro_rules! slab_id {
     };
 }
 
-/// The short names the machine code has always used for the ids.
-pub type Dst = DstId;
-pub type LReg = LRegId;
-pub type Cb = CbId;
-
 /// Identifier of an op, and of the value it defines: one id space, so a value
 /// *is* its defining op. An id into [`Kernel::ops`].
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -100,9 +98,9 @@ impl fmt::Display for OpId {
 pub struct ParamId(pub(crate) u32);
 slab_id!(ParamId, u32);
 
-/// A `Dst` register: one region of the accumulator file. An id into
+/// A `DstId` register: one region of the accumulator file. An id into
 /// [`Kernel::dsts`]; the lowering mints one per value that needs one, and the
-/// allocation and fusion pass writes its physical row into [`Dst::row`].
+/// allocation and fusion pass writes its physical row into [`DstId::row`].
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct DstId(pub(crate) u16);
 slab_id!(DstId, u16);
@@ -119,7 +117,7 @@ impl From<DstId> for u16 {
 }
 
 impl DstId {
-    /// `Dst` rows one register holds in 32-bit mode: a 32x32 tile of 16-lane
+    /// `DstId` rows one register holds in 32-bit mode: a 32x32 tile of 16-lane
     /// rows, two rows per tile row.
     pub const ROWS: u32 = 64;
 }
@@ -131,7 +129,7 @@ impl From<DstId> for u32 {
 }
 
 /// A writable lane register (`SFPLOAD`/`SFPSTORE` address `L0..L7`). An id into
-/// [`Kernel::lregs`]; the allocation pass writes its index into [`LReg::index`].
+/// [`Kernel::lregs`]; the allocation pass writes its index into [`LRegId::index`].
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct LRegId(pub(crate) u16);
 slab_id!(LRegId, u16);
@@ -309,16 +307,16 @@ pub struct OpLinked {
     pub op: Op,
 }
 
-/// A `Dst` register's own facts: what it holds and, once allocation has run,
+/// A `DstId` register's own facts: what it holds and, once allocation has run,
 /// where it lives. The rows a value occupies are on the op
 /// ([`crate::op::Op::Sfpload`]'s `at` and so on).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct DstInfo {
+pub struct Dst {
     pub dtype: DType,
     /// The element shape: `32,32` for a tile register.
     pub shape: [Dim; 2],
-    /// The physical row the register was assigned, in `Dst` row units. Set by
-    /// the allocation pass; a virtual `Dst` that has not been allocated keeps
+    /// The physical row the register was assigned, in `DstId` row units. Set by
+    /// the allocation pass; a virtual `DstId` that has not been allocated keeps
     /// zero and is refused by the phase scan, not by a sentinel.
     pub row: u16,
 }
@@ -326,7 +324,7 @@ pub struct DstInfo {
 /// A lane register's own facts: its element type and, once allocation has run,
 /// which of the eight lanes it is.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct LRegInfo {
+pub struct LReg {
     pub dtype: DType,
     /// The lane the register was assigned (`SFPLOAD`/`SFPSTORE` address).
     pub index: u8,
@@ -335,7 +333,7 @@ pub struct LRegInfo {
 /// Everything about one circular buffer. The id an op names is the slab
 /// position; this is what the cb *is*.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct CbInfo {
+pub struct Cb {
     pub dtype: DType,
     /// One page's shape.
     pub page: [Dim; 2],
@@ -374,26 +372,18 @@ pub struct Kernel {
     /// The tensor parameters the ops name.
     pub params: Slab<ParamId, Param>,
     /// The circular buffers the ops name.
-    pub cbs: Slab<CbId, CbInfo>,
-    /// The `Dst` registers the ops name.
-    pub dsts: Slab<DstId, DstInfo>,
+    pub cbs: Slab<CbId, Cb>,
+    /// The `DstId` registers the ops name.
+    pub dsts: Slab<DstId, Dst>,
     /// The lane registers the ops name.
-    pub lregs: Slab<LRegId, LRegInfo>,
+    pub lregs: Slab<LRegId, LReg>,
     /// The two `Src` banks, in [`SrcId::slot`] order.
     pub srcs: (Src, Src),
-    /// The term lists a [`crate::op::Op::Shape`] names.
-    pub shapes: Slab<ShapeId, Vec<OpId>>,
-    /// The name of every value that has one, by the id of its defining op.
-    pub names: std::collections::BTreeMap<OpId, String>,
-    /// The ids of the ops in program order. Redundant with the list, which is
-    /// the authority: every edit here is made through a method that relinks,
-    /// and [`Kernel::check_order`] proves the two agree.
-    pub order: Vec<OpId>,
 
     // ---- the machine side ----
     /// The chip this kernel is lowered for.
     pub target: Target,
-    /// The `Dst` sections the lowering minted: a block value's `m * n` tiles,
+    /// The `DstId` sections the lowering minted: a block value's `m * n` tiles,
     /// handed over by math and pack as one unit. tt-metal's `tile_regs_acquire`
     /// and `tile_regs_commit` bracket the whole section's math and
     /// `tile_regs_wait`/`tile_regs_release` its whole pack
@@ -401,7 +391,7 @@ pub struct Kernel {
     /// rather than per tile. Every register not named here is a section of its
     /// own.
     pub sections: Vec<Vec<DstId>>,
-    /// Is the `Dst` bank in 16-bit mode? One mode for the whole kernel.
+    /// Is the `DstId` bank in 16-bit mode? One mode for the whole kernel.
     pub dst_is_16_bit: bool,
     /// The semaphore table, in index order: `(index, initial value)`.
     pub sems: Vec<(u8, u8)>,
@@ -416,16 +406,6 @@ pub struct Kernel {
     pub l1_sem_init: Vec<u8>,
     /// The multicast sites, in the order the lowering assigned them.
     pub mcast: Vec<crate::kernel::McastSite>,
-    /// Byte address of the coordinate table: one word per logical `(x, y)`,
-    /// holding the packed NoC coordinate a request names.
-    pub coords: u32,
-    /// The launch grid, taken from the program's `grid` op.
-    pub grid: [crate::module::GridTerm; 2],
-    /// Where the host stages this core's logical grid coordinate; the two
-    /// chips' launches put it in different words.
-    pub core_info: u32,
-    /// One launch argument per parameter, in program order.
-    pub launch_params: Vec<crate::module::ParamKind>,
 }
 
 impl Default for Kernel {
@@ -447,9 +427,6 @@ impl Kernel {
             dsts: Slab::new(),
             lregs: Slab::new(),
             srcs: (Src { dtype: DType::F32 }, Src { dtype: DType::F32 }),
-            shapes: Slab::new(),
-            names: std::collections::BTreeMap::new(),
-            order: Vec::new(),
             target: Target::default(),
             sections: Vec::new(),
             dst_is_16_bit: false,
@@ -458,10 +435,6 @@ impl Kernel {
             l1_sem_count: 0,
             l1_sem_init: Vec::new(),
             mcast: Vec::new(),
-            coords: 0,
-            grid: [crate::module::GridTerm::Const(1), crate::module::GridTerm::Const(1)],
-            core_info: 0,
-            launch_params: Vec::new(),
         }
     }
 
@@ -523,7 +496,10 @@ impl Kernel {
     /// `Semset` entries are not instructions and have no stream of their own.
     pub fn stream(&self, kind: impl Into<OpKind>) -> impl Iterator<Item = Op> + '_ {
         let kind = kind.into();
-        self.ops_with_kind().filter(move |(_, k, _)| *k == kind).filter(|(_, _, op)| !matches!(op, Op::Semset { .. })).map(|(_, _, op)| *op)
+        self.ops_with_kind()
+            .filter(move |(_, k, _)| *k == kind)
+            .filter(|(_, _, op)| !matches!(op, Op::Semset { .. }))
+            .map(|(_, _, op)| op.clone())
     }
 
     /// The op after `id` in program order.
@@ -536,15 +512,31 @@ impl Kernel {
         self.ops[id].prev
     }
 
-    /// How many ops the program has: the length of the order, which is what
-    /// every positional pass means by the program's length.
+    /// The number of ops in the program order.
     pub fn len(&self) -> usize {
-        self.order.len()
+        let mut n = 0;
+        let mut id = self.head;
+        while !id.is_null() {
+            n += 1;
+            id = self.ops[id].next;
+        }
+        n
     }
 
     /// Whether the program has no ops.
     pub fn is_empty(&self) -> bool {
-        self.len() == 0
+        self.head.is_null()
+    }
+
+    /// The `i`-th op in program order.
+    fn nth_id(&self, i: usize) -> OpId {
+        let mut id = self.head;
+        for _ in 0..i {
+            assert!(!id.is_null(), "position {i} is past the end of the program");
+            id = self.ops[id].next;
+        }
+        assert!(!id.is_null(), "position {i} is past the end of the program");
+        id
     }
 
     /// Append `op` to the list and return its id.
@@ -562,7 +554,6 @@ impl Kernel {
             self.ops[self.tail].next = id;
         }
         self.tail = id;
-        self.order.push(id);
         id
     }
 
@@ -582,31 +573,38 @@ impl Kernel {
         } else {
             self.ops[prev].next = id;
         }
-        let index = self.index_of(at);
-        self.order.insert(index, id);
         id
     }
 
     /// Every op with its core, borrowed, in program order: the same shape the
     /// pass code has always read (`for (core, op) in m.iter()`).
     pub fn iter(&self) -> impl Iterator<Item = (Core, &Op)> + '_ {
-        self.order.iter().map(move |&id| (self.core_of(id), &self.ops[id].op))
+        self.positional()
     }
 
     /// Overwrite the op at program position `i`, keeping its phase and role.
     pub fn set_op_at(&mut self, i: usize, op: Op) {
-        let id = self.order[i];
+        let id = self.nth_id(i);
         self.ops[id].op = op;
     }
 
     /// The ops from program position `i` to the end, copied.
     pub fn tail_from(&self, i: usize) -> Vec<(Core, Op)> {
-        (i..self.order.len()).map(|at| (self.core_of(self.order[at]), self.ops[self.order[at]].op)).collect()
+        let mut id = self.head;
+        for _ in 0..i {
+            id = self.ops[id].next;
+        }
+        let mut out = Vec::new();
+        while !id.is_null() {
+            out.push((self.core_of(id), self.ops[id].op.clone()));
+            id = self.ops[id].next;
+        }
+        out
     }
 
     /// The op at program position `i`, copied.
     pub fn op_at(&self, i: usize) -> Op {
-        *self.at_index(i).1
+        self.at_index(i).1.clone()
     }
 
     /// The core that runs the op at program position `i`.
@@ -616,7 +614,7 @@ impl Kernel {
 
     /// The op at program position `i`, if there is one.
     pub fn entry_at(&self, i: usize) -> Option<(Core, Op)> {
-        self.get_index(i).map(|(core, op)| (core, *op))
+        self.get_index(i).map(|(core, op)| (core, op.clone()))
     }
 
     /// Take the whole program out, as `(core, op)` pairs, leaving it empty.
@@ -625,7 +623,6 @@ impl Kernel {
         self.ops = Slab::new();
         self.head = OpId::NULL;
         self.tail = OpId::NULL;
-        self.order.clear();
         ops
     }
 
@@ -638,29 +635,24 @@ impl Kernel {
 
     /// Insert `ops` at program position `i`, in order.
     pub fn splice_at(&mut self, i: usize, ops: Vec<(Core, Op)>) {
-        let ids: Vec<OpId> = self.order.split_off(i);
-        let mut cursor = if i == 0 { self.head } else { self.order[i - 1] };
-        let _ = &mut cursor;
-        self.tail = if i == 0 { OpId::NULL } else { self.order[i - 1] };
-        if self.tail.is_null() {
-            self.head = OpId::NULL;
-        } else {
-            self.ops[self.tail].next = OpId::NULL;
+        if i == self.len() {
+            for (core, op) in ops {
+                self.push(core, op);
+            }
+            return;
         }
+        let next = self.nth_id(i);
+        let mut prev = self.ops[next].prev;
         for (core, op) in ops {
-            self.push(core, op);
-        }
-        for id in ids {
-            let prev = self.tail;
-            self.ops[id].prev = prev;
-            self.ops[id].next = OpId::NULL;
+            let id = self.ops.push(OpLinked { prev, next: OpId::NULL, kind: core.into(), op });
             if prev.is_null() {
                 self.head = id;
             } else {
                 self.ops[prev].next = id;
             }
-            self.tail = id;
-            self.order.push(id);
+            self.ops[id].next = next;
+            self.ops[next].prev = id;
+            prev = id;
         }
     }
 
@@ -669,25 +661,45 @@ impl Kernel {
     /// This is a linear walk: positions are for the passes that still read the
     /// program positionally, and no caller may cache one across an edit.
     pub fn index_of(&self, id: OpId) -> usize {
-        self.order.iter().position(|&other| other == id).unwrap_or_else(|| panic!("op {id} is not in the program order"))
+        let mut cur = self.head;
+        let mut i = 0;
+        while !cur.is_null() {
+            if cur == id {
+                return i;
+            }
+            cur = self.ops[cur].next;
+            i += 1;
+        }
+        panic!("op {id} is not in the program order")
     }
 
     /// The op at program position `i`, with the core that runs it.
     pub fn at_index(&self, i: usize) -> (Core, &Op) {
-        let id = self.order[i];
+        let id = self.nth_id(i);
         (self.core_of(id), &self.ops[id].op)
     }
 
     /// The op at program position `i`, mutably.
     pub fn at_index_mut(&mut self, i: usize) -> (Core, &mut Op) {
-        let id = self.order[i];
+        let id = self.nth_id(i);
         let core = self.core_of(id);
         (core, &mut self.ops[id].op)
     }
 
     /// The op at program position `i`, if there is one.
     pub fn get_index(&self, i: usize) -> Option<(Core, &Op)> {
-        self.order.get(i).map(|&id| (self.core_of(id), &self.ops[id].op))
+        let mut id = self.head;
+        for _ in 0..i {
+            if id.is_null() {
+                return None;
+            }
+            id = self.ops[id].next;
+        }
+        if id.is_null() {
+            None
+        } else {
+            Some((self.core_of(id), &self.ops[id].op))
+        }
     }
 
     /// The core that runs the op `id`.
@@ -697,13 +709,15 @@ impl Kernel {
 
     /// Every op in program order, with the core that runs it.
     pub fn positional(&self) -> impl Iterator<Item = (Core, &Op)> + '_ {
-        self.order.iter().map(move |&id| (self.core_of(id), &self.ops[id].op))
+        self.ops_with_kind().map(move |(id, _, op)| {
+            (self.ops[id].kind.core().unwrap_or_else(|| panic!("op {id} is virtual and runs on no core")), op)
+        })
     }
 
     /// A copy of the program as `(core, op)` pairs, for a pass that reads it
     /// positionally while it edits something else.
     pub fn snapshot(&self) -> Vec<(Core, Op)> {
-        self.positional().map(|(core, op)| (core, *op)).collect()
+        self.positional().map(|(core, op)| (core, op.clone())).collect()
     }
 
     /// Replace the whole program with `ops`, in that order. The slab is
@@ -712,7 +726,6 @@ impl Kernel {
         self.ops = Slab::new();
         self.head = OpId::NULL;
         self.tail = OpId::NULL;
-        self.order.clear();
         for (core, op) in ops {
             self.push(core, op);
         }
@@ -720,20 +733,22 @@ impl Kernel {
 
     /// Insert `op` at program position `i`.
     pub fn insert_at(&mut self, i: usize, core: Core, op: Op) -> OpId {
-        if i == self.order.len() {
+        if i == self.len() {
             return self.push_id(core, op);
         }
-        self.insert_before(self.order[i], core, op)
+        self.insert_before(self.nth_id(i), core, op)
     }
 
     /// Remove the op at program position `i` and return it.
     pub fn remove_at(&mut self, i: usize) -> (Core, Op) {
-        let id = self.order[i];
+        let id = self.nth_id(i);
+        let core = self.core_of(id);
+        let op = self.ops[id].op.clone();
         self.unlink(id);
-        (self.core_of(id), self.ops[id].op)
+        (core, op)
     }
 
-    /// Cut the op `id` out of the list and the order.
+    /// Cut the op `id` out of the list.
     fn unlink(&mut self, id: OpId) {
         let (prev, next) = (self.ops[id].prev, self.ops[id].next);
         if prev.is_null() {
@@ -746,33 +761,41 @@ impl Kernel {
         } else {
             self.ops[next].prev = prev;
         }
-        let index = self.index_of(id);
-        self.order.remove(index);
     }
 
     /// Every op from program position `i` on, removed, in order.
     pub fn drain_from(&mut self, i: usize) -> Vec<(Core, Op)> {
-        let ids: Vec<OpId> = self.order.split_off(i);
-        let tail = if i == 0 { OpId::NULL } else { self.order[i - 1] };
+        if i == self.len() {
+            return Vec::new();
+        }
+        let first = self.nth_id(i);
+        let tail = self.ops[first].prev;
         self.tail = tail;
         if tail.is_null() {
             self.head = OpId::NULL;
         } else {
             self.ops[tail].next = OpId::NULL;
         }
-        ids.iter().map(|&id| (self.core_of(id), self.ops[id].op)).collect()
+        let mut out = Vec::new();
+        let mut id = first;
+        while !id.is_null() {
+            let next = self.ops[id].next;
+            out.push((self.core_of(id), self.ops[id].op.clone()));
+            id = next;
+        }
+        out
     }
 
-    /// Prove the order vector and the list agree; `SKAM_ORDER_CHECK` turns it
-    /// on at every edit in a debug build.
+    /// Prove the linked list is consistent.
     pub fn check_order(&self) {
-        let mut walked = Vec::with_capacity(self.order.len());
+        let mut prev = OpId::NULL;
         let mut id = self.head;
         while !id.is_null() {
-            walked.push(id);
+            assert_eq!(self.ops[id].prev, prev, "the list's prev link disagrees");
+            prev = id;
             id = self.ops[id].next;
         }
-        assert_eq!(walked, self.order, "the order vector and the list disagree");
+        assert_eq!(self.tail, prev, "the tail is not the last op of the list");
     }
 
     /// Insert `op` after `at`.
@@ -785,13 +808,22 @@ impl Kernel {
         } else {
             self.ops[next].prev = id;
         }
-        let index = self.index_of(at) + 1;
-        self.order.insert(index, id);
         id
     }
 }
 
 // ---- the printed form, the synchronization order, and the machine helpers ----
+
+impl Kernel {
+    /// The address at which the host stages this core's logical grid
+    /// coordinate: the two chips' launches put it in different words.
+    pub fn core_info(&self) -> u32 {
+        match self.target {
+            Target::Blackhole => CORE_INFO,
+            Target::Quasar => QUASAR_CORE_INFO,
+        }
+    }
+}
 
 /// This core's `core_info`: the logical grid coordinate the host wrote before
 /// the launch. `x` is at this address, `y` four bytes after it.
@@ -805,7 +837,7 @@ const _: () = assert!(CORE_INFO as u64 >= tt_isa::arch::blackhole::mailbox::BARR
 /// the cbs and the ready flag (`runtime::QUASAR_CORE_INFO`).
 pub const QUASAR_CORE_INFO: u32 = 0x10_0010;
 
-/// What a `Dst` register holds, and how big it is. The rows a value occupies
+/// What a `DstId` register holds, and how big it is. The rows a value occupies
 /// are on the op ([`crate::op::Op::Sfpload`]'s `at` and so on); this is the
 /// register's own element and shape.
 
@@ -869,7 +901,7 @@ impl McastSite {
     }
 }
 
-impl CbInfo {
+impl Cb {
     /// A cb whose placement has not been decided yet.
     pub fn unplaced(dtype: DType, page: [Dim; 2], len: Dim) -> Self {
         Self { dtype, page, len, base: 0, page_bytes: crate::dtype::page_bytes(dtype, page), iface_entry: 0 }
@@ -908,7 +940,7 @@ impl Op {
     /// renaming, and `optimize::verify`'s lane bounds, all read this. An op
     /// that gains a lane operand and is not added here is caught by
     /// [`Op::map_lregs`]'s test, which walks the same table.
-    pub fn lreg_params(&self) -> Vec<(LReg, LaneUse)> {
+    pub fn lreg_params(&self) -> Vec<(LRegId, LaneUse)> {
         use LaneUse::*;
         match *self {
             Op::Sfpload { lreg, .. } | Op::LaneConst { lreg, .. } => vec![(lreg, Write)],
@@ -944,7 +976,7 @@ impl Op {
     /// Rewrite every lane operand through `f`. The mutable counterpart of
     /// [`Op::lreg_params`]: the two list the same lanes, and the test below
     /// holds them to it.
-    pub fn map_lregs(&mut self, mut f: impl FnMut(&mut LReg)) {
+    pub fn map_lregs(&mut self, mut f: impl FnMut(&mut LRegId)) {
         match self {
             Op::Sfpload { lreg, .. } | Op::Sfpstore { lreg, .. } | Op::LaneConst { lreg, .. } => f(lreg),
             Op::UnarySfp { a, d, .. }
@@ -988,12 +1020,12 @@ impl Op {
 /// One kernel's machine program: the ops, in one total order, and what they
 /// name.
 ///
-/// The slabs are created by `lower` without any hardware constraint — one `Dst`
+/// The slabs are created by `lower` without any hardware constraint — one `DstId`
 /// per value, one lane register per temporary, one cb per buffer — and
 /// [`Kernel::alloc`] is what brings them inside the hardware's limits.
 
 impl Kernel {
-    /// The `Dst` registers the hardware has: eight in 32-bit mode, sixteen in
+    /// The `DstId` registers the hardware has: eight in 32-bit mode, sixteen in
     /// 16-bit mode (a 16-bit register is half a 32-bit one).
     pub fn dst_slots(&self) -> u16 {
         if self.dst_is_16_bit { 16 } else { 8 }
@@ -1013,15 +1045,15 @@ impl Core {
     }
 }
 
-fn lane(reg: LReg) -> String {
+fn lane(reg: LRegId) -> String {
     format!("lreg{}", reg.0)
 }
 
-fn dst_addr(reg: Dst, at: u32) -> String {
+fn dst_addr(reg: DstId, at: u32) -> String {
     format!("dst{}[{}]", reg.0, at)
 }
 
-fn cb_name(cb: Cb) -> String {
+fn cb_name(cb: CbId) -> String {
     format!("cb{}", cb.0)
 }
 
@@ -1032,7 +1064,7 @@ fn rx(reg: u8) -> String {
 /// One instruction, in the assembly form: the mnemonic and its operands, the
 /// way the encoder's comments name them.
 fn write_op(f: &mut dyn fmt::Write, op: &Op) -> fmt::Result {
-    match *op {
+    match op.clone() {
         Op::Sfpload { lreg, reg, at, dtype } => write!(f, "sfpload {} <- {}, {}", lane(lreg), dst_addr(reg, at), dtype.name()),
         Op::Sfpstore { lreg, reg, at, dtype } => write!(f, "sfpstore {}, {} <- {}", dst_addr(reg, at), dtype.name(), lane(lreg)),
         Op::LaneConst { lreg, bits } => write!(f, "laneconst {} = 0x{bits:08x}", lane(lreg)),
@@ -1060,7 +1092,9 @@ fn write_op(f: &mut dyn fmt::Write, op: &Op) -> fmt::Result {
         Op::SfpArecip { mod1, a, d } => {
             write!(f, "sfparecip {mod1} {} -> {}", lane(a), lane(d))
         }
-        Op::SfpMul24 { upper, a, b, d } => write!(f, "sfpmul24 {} {}, {} -> {}", if upper { "high" } else { "low" }, lane(a), lane(b), lane(d)),
+        Op::SfpMul24 { upper, a, b, d } => {
+            write!(f, "sfpmul24 {} {}, {} -> {}", if upper { "high" } else { "low" }, lane(a), lane(b), lane(d))
+        }
         Op::SfpStochRnd { mod1, a, d } => {
             write!(f, "sfpstochrnd {mod1} {} -> {}", lane(a), lane(d))
         }
@@ -1080,7 +1114,16 @@ fn write_op(f: &mut dyn fmt::Write, op: &Op) -> fmt::Result {
             format_args!(" {}", dtype.name())
         ),
         Op::Unpacr { unit, count, flip, addr_mode } => {
-            write!(f, "unpacr u{unit} {count}{}{}", if flip { " flip" } else { "" }, if addr_mode == 0 { String::new() } else { format!(" inc{addr_mode:#04x}") })
+            write!(
+                f,
+                "unpacr u{unit} {count}{}{}",
+                if flip { " flip" } else { "" },
+                if addr_mode == 0 {
+                    String::new()
+                } else {
+                    format!(" inc{addr_mode:#04x}")
+                }
+            )
         }
         Op::SetadcxWord { unit, first, count } => {
             write!(f, "setadcxx u{unit} {first}..{}", first + count)
@@ -1116,14 +1159,37 @@ fn write_op(f: &mut dyn fmt::Write, op: &Op) -> fmt::Result {
             if b_transpose { " b_t" } else { "" }
         ),
         Op::Elw { op, bcast, addr_mod, clear, accum, reg, at, .. } => {
-            let clear = if clear != 0 { format_args!(" clr{clear}") } else { format_args!("") };
-            write!(f, "elw{} {}, am{addr_mod} {}{clear}{}", elw_name(op), dst_addr(reg, at), bcast_name(bcast), if accum { " accum" } else { "" })
+            let clear = if clear != 0 {
+                format_args!(" clr{clear}")
+            } else {
+                format_args!("")
+            };
+            write!(
+                f,
+                "elw{} {}, am{addr_mod} {}{clear}{}",
+                elw_name(op),
+                dst_addr(reg, at),
+                bcast_name(bcast),
+                if accum { " accum" } else { "" }
+            )
         }
         Op::Gapool { flip_src_b, flip_src_a, addr_mod, reg, at, .. } => {
-            write!(f, "gapool {}, am{addr_mod}{}{}", dst_addr(reg, at), if flip_src_a { " flip_a" } else { "" }, if flip_src_b { " flip_b" } else { "" })
+            write!(
+                f,
+                "gapool {}, am{addr_mod}{}{}",
+                dst_addr(reg, at),
+                if flip_src_a { " flip_a" } else { "" },
+                if flip_src_b { " flip_b" } else { "" }
+            )
         }
         Op::Gmpool { flip_src_b, flip_src_a, addr_mod, arg_max, reg, at, .. } => {
-            write!(f, "gmpool {}, am{addr_mod} argmax{arg_max}{}{}", dst_addr(reg, at), if flip_src_a { " flip_a" } else { "" }, if flip_src_b { " flip_b" } else { "" })
+            write!(
+                f,
+                "gmpool {}, am{addr_mod} argmax{arg_max}{}{}",
+                dst_addr(reg, at),
+                if flip_src_a { " flip_a" } else { "" },
+                if flip_src_b { " flip_b" } else { "" }
+            )
         }
         Op::Movd2b { use_dst32b_lo, src_row, addr_mod, move4_rows, transpose, reg, at } => write!(
             f,
@@ -1145,7 +1211,13 @@ fn write_op(f: &mut dyn fmt::Write, op: &Op) -> fmt::Result {
             write!(f, "movb2a srcb[{src_b_row}] -> srca[{src_a_row}], am{addr_mod}{}", if move4_rows { " 4rows" } else { "" })
         }
         Op::Mova2d { use_dst32b_lo, src_row, addr_mod, move8_rows, reg, at } => {
-            write!(f, "mova2d srca[{src_row}] -> {}, am{addr_mod}{}{}", dst_addr(reg, at), if move8_rows { " 8rows" } else { "" }, if use_dst32b_lo { " lo" } else { "" })
+            write!(
+                f,
+                "mova2d srca[{src_row}] -> {}, am{addr_mod}{}{}",
+                dst_addr(reg, at),
+                if move8_rows { " 8rows" } else { "" },
+                if use_dst32b_lo { " lo" } else { "" }
+            )
         }
         Op::Trnspsrcb => write!(f, "trnspsrcb"),
         Op::Zerosrc { zero_val, write_mode, bank_mask, clear_src_b, clear_src_a } => write!(
@@ -1157,7 +1229,9 @@ fn write_op(f: &mut dyn fmt::Write, op: &Op) -> fmt::Result {
             if clear_src_b { " clr_b" } else { "" },
             if clear_src_a { " clr_a" } else { "" }
         ),
-        Op::AluAccCtrl { fp32, zero_flag_src } => write!(f, "alu_acc_ctrl {}{}", if fp32 { "fp32" } else { "16b" }, if zero_flag_src { " keep_denorm" } else { "" }),
+        Op::AluAccCtrl { fp32, zero_flag_src } => {
+            write!(f, "alu_acc_ctrl {}{}", if fp32 { "fp32" } else { "16b" }, if zero_flag_src { " keep_denorm" } else { "" })
+        }
         Op::SrcAFormat { format } => write!(f, "srca_format {format}"),
         Op::Setrwc { src_a, src_b, dst, flip_src_a, flip_src_b, dst_cr } => write!(
             f,
@@ -1237,7 +1311,13 @@ fn write_op(f: &mut dyn fmt::Write, op: &Op) -> fmt::Result {
             write!(f, "readsflushed {received:#x}({}) == {}", rx(crate::riscv::reg::T5), rx(issued))
         }
         Op::NiuWritesFlushed { acked, issued, outstanding } => {
-            write!(f, "writesflushed {acked:#x}({}) == {} | {outstanding:#x}({}) level", rx(crate::riscv::reg::T5), rx(issued), rx(crate::riscv::reg::T5),)
+            write!(
+                f,
+                "writesflushed {acked:#x}({}) == {} | {outstanding:#x}({}) level",
+                rx(crate::riscv::reg::T5),
+                rx(issued),
+                rx(crate::riscv::reg::T5),
+            )
         }
         Op::Increment { reg } => write!(f, "increment {}", rx(reg)),
         Op::Addi { d, s, imm } => write!(f, "addi {}, {}, {imm}", rx(d), rx(s)),
@@ -1407,7 +1487,7 @@ pub(crate) fn order(m: &Kernel) -> Order {
         }
         let id = nodes.len();
         let index = streams[slot].len() + semsets[slot];
-        nodes.push((core, index, *op, position));
+        nodes.push((core, index, op.clone(), position));
         id_at.insert(position, id);
         streams[slot].push(id);
     }
@@ -1426,7 +1506,7 @@ pub(crate) fn order(m: &Kernel) -> Order {
     // The cross-role edges: a take waits for the post or push it consumes.
     let mut paired: BTreeMap<usize, usize> = BTreeMap::new();
     let mut sems: Vec<(usize, u8, bool)> = Vec::new();
-    let mut cbs: Vec<(usize, Cb, bool)> = Vec::new();
+    let mut cbs: Vec<(usize, CbId, bool)> = Vec::new();
     for (_, _, op, position) in nodes.iter() {
         match *op {
             Op::SemPost { sem } | Op::SemPostBare { sem } => sems.push((*position, sem, true)),
@@ -1446,7 +1526,7 @@ pub(crate) fn order(m: &Kernel) -> Order {
             paired.insert(id, from);
         }
     }
-    let mut cb_posts: BTreeMap<Cb, VecDeque<usize>> = BTreeMap::new();
+    let mut cb_posts: BTreeMap<CbId, VecDeque<usize>> = BTreeMap::new();
     for (position, cb, post) in cbs {
         let id = id_at[&position];
         if post {
@@ -1483,7 +1563,7 @@ impl fmt::Display for Scheduled<'_> {
         // Loop nesting depth per core slot, for indentation only.
         let mut depths = [0usize; 5];
         for &id in &o.order {
-            let (core, local, op, _) = o.nodes[id];
+            let (core, local, op, _) = o.nodes[id].clone();
             let slot = core as usize;
             let mut depth = depths[slot];
             if let Op::EndLoop = op {
@@ -1495,7 +1575,7 @@ impl fmt::Display for Scheduled<'_> {
             write_op(f, &op)?;
             writeln!(f)?;
             if let Some(from) = o.paired.get(&id) {
-                let (p_core, p_local, p_op, _) = o.nodes[*from];
+                let (p_core, p_local, p_op, _) = o.nodes[*from].clone();
                 write!(f, "{}{:<6} #{:<5} ^ pairs {} #{} ", " ".repeat(depth * 2 + 2), "", "", p_core.name(), p_local)?;
                 write_op(f, &p_op)?;
                 writeln!(f)?;
@@ -1507,7 +1587,7 @@ impl fmt::Display for Scheduled<'_> {
         if !o.cycles.is_empty() {
             writeln!(f, "--- {} ops are not reachable: their synchronization is a cycle ---", o.cycles.len())?;
             for &id in &o.cycles {
-                let (core, local, op, _) = o.nodes[id];
+                let (core, local, op, _) = o.nodes[id].clone();
                 write!(f, "{:<6} #{:<5} ", core.name(), local)?;
                 write_op(f, &op)?;
                 writeln!(f, "   [cycle]")?;
@@ -1608,7 +1688,7 @@ impl Kernel {
                 Op::Const { dtype, .. }
                 | Op::Param { dtype, .. }
                 | Op::Variable { dtype }
-                | Op::Cb { dtype, .. }
+                | Op::CbId { dtype, .. }
                 | Op::Acc { dtype, .. }
                 | Op::Cast { dtype, .. }
                 | Op::Bitcast { dtype, .. } => return dtype,
@@ -1682,7 +1762,7 @@ impl Kernel {
                 break *shape;
             }
             match *self.at(at) {
-                Op::Param { .. } | Op::Cb { .. } => break RegShape::Tile,
+                Op::Param { .. } | Op::CbId { .. } => break RegShape::Tile,
                 Op::Acc { shape, .. } => break acc_reg_shape(shape),
                 Op::Load { shape, .. } => break access_shape(shape).unwrap_or(RegShape::Tile),
                 Op::Store { .. } => break RegShape::Tile,
@@ -1751,13 +1831,9 @@ impl Kernel {
     /// constant terms where a consumer needs numbers.
     pub fn dims(&self, value: OpId) -> Result<Cow<'_, [Dim]>, ttStatus> {
         Ok(match *self.at(value) {
-            Op::Shape(sid) => {
-                let Some(ops) = self.shapes.get(sid) else {
-                    eprintln!("libskamandros: shape op {value} names a missing shape");
-                    return Err(crate::status::internal_bug("a shape op names a missing shape"));
-                };
+            Op::Shape(ref ops) => {
                 let mut dims: Vec<Dim> = Vec::with_capacity(ops.len());
-                for op in ops {
+                for op in ops.iter() {
                     let Some(term) = self.const_i32(*op) else {
                         return Err(crate::status::internal_bug("a shape term is not a constant"));
                     };
@@ -1769,7 +1845,7 @@ impl Kernel {
                 Cow::Owned(dims)
             }
             Op::Param { shape, .. } => self.dims(shape)?,
-            Op::Cb { page, .. } => Cow::Owned(page.to_vec()),
+            Op::CbId { page, .. } => Cow::Owned(page.to_vec()),
             Op::Acc { shape, .. } => Cow::Owned(shape.to_vec()),
             Op::Load { shape, .. } => Cow::Owned(shape.to_vec()),
             _ => Cow::Borrowed(&[]),
@@ -1791,7 +1867,7 @@ impl Kernel {
 
     /// Is `value` an L1 circular buffer?
     pub fn is_buffer(&self, value: OpId) -> bool {
-        matches!(*self.at(value), Op::Cb { .. })
+        matches!(*self.at(value), Op::CbId { .. })
     }
 
     /// Is `value` a literal?
@@ -1845,7 +1921,7 @@ impl Kernel {
         } else {
             match *self.at(value) {
                 Op::Param { .. } | Op::Variable { .. } => "param",
-                Op::Cb { .. } => "buffer",
+                Op::CbId { .. } => "buffer",
                 Op::Const { .. } => "const",
                 Op::GridCoord { .. } | Op::VirtLoop { .. } => "induction",
                 Op::Shape(_) | Op::Grid { .. } => "shape",
@@ -1889,7 +1965,9 @@ impl Kernel {
                     eprintln!("libskamandros: value {v} used at op {at} is undefined");
                     return Err(ttStatus::TT_ERROR_VALUE_UNDEFINED);
                 }
-                if !visible.get(slot).copied().unwrap_or(false) || depth.get(slot).copied().unwrap_or(0) > u8::try_from(loops.len()).unwrap_or(0) {
+                if !visible.get(slot).copied().unwrap_or(false)
+                    || depth.get(slot).copied().unwrap_or(0) > u8::try_from(loops.len()).unwrap_or(0)
+                {
                     eprintln!("libskamandros: value {v} at op {at} is out of scope");
                     return Err(ttStatus::TT_ERROR_VALUE_OUT_OF_SCOPE);
                 }
@@ -1906,11 +1984,7 @@ impl Kernel {
                         return Err(ttStatus::TT_ERROR_CONST_BOOL);
                     }
                 }
-                Op::Shape(sid) => {
-                    let Some(ops) = self.shapes.get(sid) else {
-                        eprintln!("libskamandros: shape {id} names a missing shape");
-                        return Err(crate::status::internal_bug("a shape op names a missing shape"));
-                    };
+                Op::Shape(ref ops) => {
                     if ops.is_empty() {
                         eprintln!("libskamandros: shape {id} has no terms");
                         return Err(ttStatus::TT_ERROR_ZERO_DIMENSION);
@@ -1933,7 +2007,7 @@ impl Kernel {
                         return Err(ttStatus::TT_TODO_BOOL_PARAMETER);
                     }
                 }
-                Op::Cb { dtype, page, len } => {
+                Op::CbId { dtype, page, len } => {
                     if dtype == DType::Bool {
                         eprintln!("libskamandros: buffer {id} is bool");
                         return Err(ttStatus::TT_TODO_BOOL_BUFFER);
@@ -2023,7 +2097,7 @@ impl Kernel {
                         return Err(ttStatus::TT_TODO_MULTI_LANE);
                     }
                     let (page, len) = match *self.at(buffer) {
-                        Op::Cb { page, len, .. } => (page, len),
+                        Op::CbId { page, len, .. } => (page, len),
                         _ => {
                             eprintln!("libskamandros: copy {id} buffer {buffer} is not a cb");
                             return Err(ttStatus::TT_ERROR_NOT_A_BUFFER);
@@ -2053,12 +2127,15 @@ impl Kernel {
                 }
                 Op::Load { buffer, offset, shape, into } => {
                     // A bf8 page is read by the Matrix Unit's unpacker only:
-                    // it has no `Dst` form, so a load that seeds an
-                    // accumulator or lands in `Dst` is refused.
+                    // it has no `DstId` form, so a load that seeds an
+                    // accumulator or lands in `DstId` is refused.
                     if self.dtype(buffer).is_packed() {
                         let unit = access_shape(shape)?;
                         if into.is_some() || !matches!(unit, RegShape::Tile | RegShape::Block { .. }) {
-                            eprintln!("libskamandros: load {id} of {} {buffer} unit {unit:?} is not a whole-tile Src load", self.dtype(buffer).name());
+                            eprintln!(
+                                "libskamandros: load {id} of {} {buffer} unit {unit:?} is not a whole-tile Src load",
+                                self.dtype(buffer).name()
+                            );
                             return Err(ttStatus::TT_ERROR_DATAPATH_DTYPE);
                         }
                     }
@@ -2085,7 +2162,7 @@ impl Kernel {
                             return Err(ttStatus::TT_ERROR_NOT_A_BUFFER);
                         }
                         let (page, len) = match *self.at(buffer) {
-                            Op::Cb { page, len, .. } => (page, len),
+                            Op::CbId { page, len, .. } => (page, len),
                             _ => {
                                 eprintln!("libskamandros: load {id} reads {buffer}, not a cb");
                                 return Err(ttStatus::TT_ERROR_NOT_A_BUFFER);
@@ -2117,7 +2194,7 @@ impl Kernel {
                         eprintln!("libskamandros: store {id} writes tf32 value {src}");
                         return Err(ttStatus::TT_ERROR_DATAPATH_DTYPE);
                     }
-                    // The packer reads `Dst` and writes `f32`/`bf16`; a `bf8`
+                    // The packer reads `DstId` and writes `f32`/`bf16`; a `bf8`
                     // destination is the one packed page it can also write,
                     // from an accumulator, with the shared-exponent section its
                     // `Out_data_format` produces (`set_packer_config`,
@@ -2138,7 +2215,7 @@ impl Kernel {
                     }
                     let elements = shape[0] * shape[1];
                     if self.is_acc(buffer) {
-                        // A narrow accumulator still occupies a whole `Dst` tile
+                        // A narrow accumulator still occupies a whole `DstId` tile
                         // region, and a block names its tiles: a block `m x n`
                         // is filled by `store m,n`, everything else by `32,32`.
                         let wanted = match self.shape(buffer) {
@@ -2185,20 +2262,23 @@ impl Kernel {
                         eprintln!("libskamandros: store {id} {buffer} {:?}", self.kind_name(buffer));
                         return Err(ttStatus::TT_ERROR_NOT_A_BUFFER);
                     }
-                    // The packer converts a 32-bit `Dst` to a `bf16` page
+                    // The packer converts a 32-bit `DstId` to a `bf16` page
                     // (`encode::pack_config`: "in 32-bit mode it reads a
                     // 32-bit one and converts, which is how a bf16 buffer is
-                    // written out of an f32 Dst"), so an f32 accumulator's
+                    // written out of an f32 DstId"), so an f32 accumulator's
                     // store narrows to the model's bf16 activation page. It
-                    // also converts a 16- or 32-bit `Dst` to `Bfp8_b`, whose
+                    // also converts a 16- or 32-bit `DstId` to `Bfp8_b`, whose
                     // page carries the packer's shared-exponent section.
-                    let converts = matches!((self.dtype(src), self.dtype(buffer)), (DType::F32, DType::Bf16) | (DType::Bf16, DType::Bf8) | (DType::F32, DType::Bf8));
+                    let converts = matches!(
+                        (self.dtype(src), self.dtype(buffer)),
+                        (DType::F32, DType::Bf16) | (DType::Bf16, DType::Bf8) | (DType::F32, DType::Bf8)
+                    );
                     if self.dtype(src) != self.dtype(buffer) && !converts {
                         eprintln!("libskamandros: store {id} {src} {buffer} dtypes differ");
                         return Err(ttStatus::TT_ERROR_STORE_BUFFER_CAST);
                     }
                     let (page, len) = match *self.at(buffer) {
-                        Op::Cb { page, len, .. } => (page, len),
+                        Op::CbId { page, len, .. } => (page, len),
                         _ => {
                             eprintln!("libskamandros: store {id} writes {buffer}, not a cb");
                             return Err(ttStatus::TT_ERROR_NOT_A_BUFFER);
@@ -2221,7 +2301,9 @@ impl Kernel {
                     // A narrow accumulator is a whole tile's region, so it
                     // packs as one tile whatever its fold; a block names its
                     // `m x n` pages.
-                    let narrow_acc = self.is_acc(src) && matches!(self.shape(src), RegShape::Row | RegShape::Column | RegShape::Scalar) && unit == RegShape::Tile;
+                    let narrow_acc = self.is_acc(src)
+                        && matches!(self.shape(src), RegShape::Row | RegShape::Column | RegShape::Scalar)
+                        && unit == RegShape::Tile;
                     if self.shape(src) != unit && !narrow_acc {
                         eprintln!("libskamandros: store {id} {src} -> {buffer} {unit:?}");
                         return Err(ttStatus::TT_ERROR_STORE_BUFFER_SHAPE);
@@ -2244,7 +2326,7 @@ impl Kernel {
                     }
                 }
                 Op::Cast { src, dtype } => {
-                    // An accumulator is a `Dst` region, so its rows cast like
+                    // An accumulator is a `DstId` region, so its rows cast like
                     // any register value: the SFPU reads the accumulator's
                     // register and writes the cast's own (a reduce's result is
                     // handed to the datapath this way).
@@ -2259,7 +2341,7 @@ impl Kernel {
                     // `tf32` is a `Src` view of `f32` bits, so only the
                     // `f32` pair is a rename. Every other cast involving it
                     // would need an instruction that reads a `Src`-only value
-                    // in `Dst`, which no lane has.
+                    // in `DstId`, which no lane has.
                     if (self.dtype(src) == DType::Tf32 || dtype == DType::Tf32) && !tf32_cast_is_alias(self.dtype(src), dtype) {
                         eprintln!("libskamandros: cast {id} {:?} -> {dtype:?}", self.dtype(src));
                         return Err(ttStatus::TT_ERROR_DATAPATH_DTYPE);
@@ -2311,7 +2393,10 @@ impl Kernel {
                 }
                 Op::AccBinary { op, acc, x } => {
                     if !self.is_acc(acc) {
-                        eprintln!("libskamandros: in-place {op:?} {id} destination {acc} is {}, not an accumulator", self.kind_name(acc));
+                        eprintln!(
+                            "libskamandros: in-place {op:?} {id} destination {acc} is {}, not an accumulator",
+                            self.kind_name(acc)
+                        );
                         return Err(ttStatus::TT_ERROR_BINARY_OPERANDS);
                     }
                     if !is_value(self, x) {
@@ -2319,7 +2404,13 @@ impl Kernel {
                         return Err(ttStatus::TT_ERROR_BINARY_OPERANDS);
                     }
                     if self.dtype(acc) != self.dtype(x) || self.shape(acc) != self.shape(x) {
-                        eprintln!("libskamandros: in-place {op:?} {id} {acc}:{:?}/{:?} against {x}:{:?}/{:?}", self.dtype(acc), self.shape(acc), self.dtype(x), self.shape(x));
+                        eprintln!(
+                            "libskamandros: in-place {op:?} {id} {acc}:{:?}/{:?} against {x}:{:?}/{:?}",
+                            self.dtype(acc),
+                            self.shape(acc),
+                            self.dtype(x),
+                            self.shape(x)
+                        );
                         return Err(ttStatus::TT_ERROR_BINARY_OPERANDS);
                     }
                     if !matches!(self.dtype(acc), DType::F32 | DType::Bf16) {
@@ -2332,8 +2423,15 @@ impl Kernel {
                         eprintln!("libskamandros: binary {op:?} {id} {a}/{b} no value");
                         return Err(ttStatus::TT_ERROR_BINARY_OPERANDS);
                     }
-                    if matches!(op, BOp::Max | BOp::Min) && (!matches!(self.dtype(a), DType::F32 | DType::Bf16) || !matches!(self.dtype(b), DType::F32 | DType::Bf16)) {
-                        eprintln!("libskamandros: elementwise {op:?} {id} takes f32/bf16 lanes, got {:?}/{:?}", self.dtype(a), self.dtype(b));
+                    if matches!(op, BOp::Max | BOp::Min)
+                        && (!matches!(self.dtype(a), DType::F32 | DType::Bf16)
+                            || !matches!(self.dtype(b), DType::F32 | DType::Bf16))
+                    {
+                        eprintln!(
+                            "libskamandros: elementwise {op:?} {id} takes f32/bf16 lanes, got {:?}/{:?}",
+                            self.dtype(a),
+                            self.dtype(b)
+                        );
                         return Err(ttStatus::TT_ERROR_DATAPATH_DTYPE);
                     }
                     if op.is_logical() && (self.dtype(a) != DType::Bool || self.dtype(b) != DType::Bool) {
@@ -2356,7 +2454,7 @@ impl Kernel {
                         eprintln!("libskamandros: binary {op:?} dtypes {:?}/{:?}", self.dtype(a), self.dtype(b));
                         return Err(ttStatus::TT_ERROR_NO_IMPLICIT_CAST);
                     }
-                    // The lane path has no `tf32` element: `Dst` is `f32` or a
+                    // The lane path has no `tf32` element: `DstId` is `f32` or a
                     // 16-bit format, and the truncation belongs to `Src`.
                     if !broadcast && self.dtype(a) == DType::Tf32 {
                         eprintln!("libskamandros: binary {op:?} at {id} reads tf32 {a}/{b}");
@@ -2395,7 +2493,9 @@ impl Kernel {
                         eprintln!("libskamandros: matmul {id} acc {acc} {acc_shape:?}");
                         return Err(ttStatus::TT_ERROR_MATMUL_ACC);
                     }
-                    if !matches!(a_shape, RegShape::Tile | RegShape::Block { .. }) || !matches!(b_shape, RegShape::Tile | RegShape::Block { .. }) {
+                    if !matches!(a_shape, RegShape::Tile | RegShape::Block { .. })
+                        || !matches!(b_shape, RegShape::Tile | RegShape::Block { .. })
+                    {
                         eprintln!("libskamandros: matmul {id} shapes {a_shape:?} {b_shape:?} not tiles");
                         return Err(ttStatus::TT_ERROR_MATMUL_OPERAND);
                     }
@@ -2436,11 +2536,12 @@ impl Kernel {
                     self.expect_reduce(acc, x, at)?;
                     let _ = s;
                 }
-                Op::Expand { src: src, offset: offset, pages: pages, span: span, from: from } | Op::ExpandPull { src, offset, pages, span, from } => {
+                Op::Expand { src: src, offset: offset, pages: pages, span: span, from: from }
+                | Op::ExpandPull { src, offset, pages, span, from } => {
                     // The index and the count are plain scalars, like a
                     // `copy`'s cb side: pages of the buffer, not buffers.
                     let _ = (offset, pages);
-                    if !matches!(*self.at(src), Op::Cb { .. }) {
+                    if !matches!(*self.at(src), Op::CbId { .. }) {
                         eprintln!("libskamandros: expand {id} source {src}, not a cb");
                         return Err(ttStatus::TT_ERROR_NOT_A_BUFFER);
                     }
@@ -2476,7 +2577,7 @@ impl Kernel {
                     }
                 }
                 Op::Roll { src, span, by } => {
-                    if !matches!(*self.at(src), Op::Cb { .. }) {
+                    if !matches!(*self.at(src), Op::CbId { .. }) {
                         eprintln!("libskamandros: roll {id} source {src}, not a cb");
                         return Err(ttStatus::TT_ERROR_NOT_A_BUFFER);
                     }
@@ -2489,7 +2590,7 @@ impl Kernel {
                     }
                 }
                 Op::Wait { cb, .. } | Op::Reserve { cb, .. } | Op::Push { cb, .. } | Op::Pop { cb, .. } => {
-                    if !matches!(*self.at(cb), Op::Cb { .. }) {
+                    if !matches!(*self.at(cb), Op::CbId { .. }) {
                         eprintln!("libskamandros: circular-buffer operation {op:?} at op {id} names {cb}, not a cb");
                         return Err(ttStatus::TT_ERROR_NOT_A_BUFFER);
                     }
@@ -2604,13 +2705,9 @@ impl Kernel {
 
     /// Every member of the shape op `value` must be a non-zero index scalar.
     fn expect_terms(&self, value: OpId, at: usize) -> Result<(), ttStatus> {
-        let Op::Shape(sid) = *self.at(value) else {
+        let Op::Shape(ops) = self.at(value) else {
             eprintln!("libskamandros: term list {value} at {at} is no shape");
             return Err(ttStatus::TT_ERROR_DIMENSION_NOT_INDEX);
-        };
-        let Some(ops) = self.shapes.get(sid) else {
-            eprintln!("libskamandros: term list {value} at {at} names a missing shape");
-            return Err(crate::status::internal_bug("a shape op names a missing shape"));
         };
         for term in ops.iter() {
             self.expect_index_scalar(*term, at)?;
@@ -2627,24 +2724,6 @@ impl Kernel {
     /// Check every machine-IR invariant.
     pub fn verify_machine(&self) -> Result<(), ttStatus> {
         crate::passes::optimize::verify(self)
-    }
-}
-
-impl Kernel {
-    /// Copy the shape op's term list into `self` and point the op at the new
-    /// slab entry. A copied program has its own shape slab, with the terms
-    /// rewritten through the same copy map as every other operand.
-    pub(crate) fn copy_shape_from(&mut self, old: &Kernel, op: &mut Op, map: &BTreeMap<OpId, OpId>) -> Result<(), ttStatus> {
-        let Op::Shape(sid) = *op else {
-            return Ok(());
-        };
-        let mut terms = Vec::new();
-        for term in &old.shapes[sid] {
-            terms.push(map.get(term).copied().ok_or(ttStatus::TT_ERROR_VALUE_UNDEFINED)?);
-        }
-        let new = self.shapes.push(terms);
-        *op = Op::Shape(new);
-        Ok(())
     }
 }
 

@@ -179,7 +179,11 @@ impl Mover {
 
     fn check_length(&self, bytes: u32) -> Result<(), ttStatus> {
         if bytes == 0 || bytes > MAX_BYTES || bytes % 4 != 0 {
-            fail!(ttStatus::TT_ERROR_MOVER_PROGRAM, "a {bytes}-byte transfer; the limit is {} bytes and the length must be a multiple of 4", MAX_BYTES)
+            fail!(
+                ttStatus::TT_ERROR_MOVER_PROGRAM,
+                "a {bytes}-byte transfer; the limit is {} bytes and the length must be a multiple of 4",
+                MAX_BYTES
+            )
         }
         Ok(())
     }

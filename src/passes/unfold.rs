@@ -114,19 +114,13 @@ impl Build<'_> {
         self.map[&v]
     }
 
-    /// Give the value about to be pushed the name `tag{seq}`.
-    fn value(&mut self, tag: &str) {
-        let id = self.out.ops.max_id();
-        self.out.names.insert(id, format!("{tag}{}", self.seq));
+    /// Account for the value about to be pushed.
+    fn value(&mut self, _tag: &str) {
         self.seq += 1;
     }
 
-    /// Carry the old value's name onto `new`, the value this pass produced.
-    fn name(&mut self, old: OpId, new: OpId) {
-        if let Some(name) = self.old.names.get(&old) {
-            self.out.names.insert(new, name.clone());
-        }
-    }
+    /// A copied value takes the id of its copy; no name is carried.
+    fn name(&mut self, _old: OpId, _new: OpId) {}
 
     fn kf(&mut self, x: f32, tag: &str) -> OpId {
         self.value(tag);
@@ -191,7 +185,11 @@ impl Build<'_> {
     /// names, and the lane reads the result's image (a bf16 constant is the
     /// truncation of the literal, zyx's `bf16::from_f32`).
     fn at(&mut self, constant: OpId, dtype: DType, tag: &str) -> OpId {
-        if dtype == DType::F32 { constant } else { self.cast(constant, dtype, tag) }
+        if dtype == DType::F32 {
+            constant
+        } else {
+            self.cast(constant, dtype, tag)
+        }
     }
 
     /// Copy an op unchanged, with its operands remapped. A value *is* its
@@ -199,12 +197,8 @@ impl Build<'_> {
     fn copy(&mut self, old: OpId, op: Op) -> Result<(), ttStatus> {
         let mut op = op;
         crate::dtype::renumber(&mut op, &self.map)?;
-        self.out.copy_shape_from(self.old, &mut op, &self.map)?;
         let id = self.out.push_id(OpKind::Virtual, op);
         self.map.insert(old, id);
-        if let Some(name) = self.old.names.get(&old) {
-            self.out.names.insert(id, name.clone());
-        }
         Ok(())
     }
 }
@@ -233,7 +227,10 @@ copy 32,32 %out [0] = %bo [0]
         let k = Kernel::parse(LOG2).expect("the program parses");
         let out = unfold_of(&k).expect("the unfold runs");
         out.verify().expect("the unfolded program verifies");
-        assert!(out.ops().any(|(_, op)| matches!(op, Op::Unary { op: UOp::Log2, .. })), "log2 must survive the unfold as the lane body's op");
+        assert!(
+            out.ops().any(|(_, op)| matches!(op, Op::Unary { op: UOp::Log2, .. })),
+            "log2 must survive the unfold as the lane body's op"
+        );
         let sqrt = LOG2.replace("%r = log2 %x", "%r = sqrt %x");
         let k = Kernel::parse(&sqrt).expect("the sqrt program parses");
         let out = unfold_of(&k).expect("the unfold runs");

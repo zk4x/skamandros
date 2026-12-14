@@ -4,7 +4,7 @@
 //! Give a `store` immediately followed by a `load` of the same page its own
 //! circular buffer: tt-metal's roundtrip, not an elision.
 //!
-//! `store 32,32 %b [0] = %v; load 32,32 %t = %b [0]` is a `Dst -> L1 -> Dst`
+//! `store 32,32 %b [0] = %v; load 32,32 %t = %b [0]` is a `DstId -> L1 -> DstId`
 //! roundtrip. tt-metal expresses it as `pack_tile` + `CircularBuffer(o).push_back`
 //! then `wait_front` + unpack + `pop_front` (`chunk_gdn_math.hpp:1093-1095`:
 //! "the next block's unpacker must not run ahead of this block's packer").
@@ -12,7 +12,7 @@
 //! access's `push_back` on the same page form a packer/unpacker cycle, and the
 //! deadlock check refuses the launch.
 //!
-//! This pass keeps both ops and moves them to a fresh one-page `Op::Cb`, so
+//! This pass keeps both ops and moves them to a fresh one-page `Op::CbId`, so
 //! `sync_cbs` places a `reserve`/`push` on the store and a `wait`/`pop` on the
 //! load of that buffer: the consumer's unpack waits for the producer's pack,
 //! and neither waits on a page another access holds. A load that reads a page
@@ -76,7 +76,11 @@ impl Kernel {
                     // value's register shape, and a row/column page's value is a
                     // different register shape from the store's source.
                     let same_dtype = self.dtype(src) == self.dtype(buffer) && self.shape(src) == crate::dtype::RegShape::Tile;
-                    if same_dtype && load_buffer == buffer && load_shape == shape && self.const_i32(load_offset) == Some(store_offset) {
+                    if same_dtype
+                        && load_buffer == buffer
+                        && load_shape == shape
+                        && self.const_i32(load_offset) == Some(store_offset)
+                    {
                         candidates.push((*id, *next, src, buffer));
                     }
                 }
@@ -93,7 +97,8 @@ impl Kernel {
             }
         }
         let covered: BTreeSet<(OpId, OpId)> = candidates.iter().map(|(_, load, _, buffer)| (*buffer, *load)).collect();
-        let every_load_covered: BTreeMap<OpId, bool> = loads_of.iter().map(|(buffer, loads)| (*buffer, loads.iter().all(|l| covered.contains(&(*buffer, *l))))).collect();
+        let every_load_covered: BTreeMap<OpId, bool> =
+            loads_of.iter().map(|(buffer, loads)| (*buffer, loads.iter().all(|l| covered.contains(&(*buffer, *l))))).collect();
         let mut pairs: Vec<(OpId, OpId, OpId)> = Vec::new();
         for (store, load, src, buffer) in &candidates {
             if every_load_covered.get(buffer).copied().unwrap_or(false) {

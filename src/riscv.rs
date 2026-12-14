@@ -198,7 +198,12 @@ pub fn bltu(rs1: u8, rs2: u8, imm: i32) -> u32 {
 /// skips over a `jal` to the end.
 pub fn jal(rd: u8, imm: i32) -> u32 {
     let imm = imm as u32;
-    (((imm >> 20) & 1) << 31) | (((imm >> 1) & 0x3ff) << 21) | (((imm >> 11) & 1) << 20) | (((imm >> 12) & 0xff) << 12) | (u32::from(rd) << 7) | 0x6f
+    (((imm >> 20) & 1) << 31)
+        | (((imm >> 1) & 0x3ff) << 21)
+        | (((imm >> 11) & 1) << 20)
+        | (((imm >> 12) & 0xff) << 12)
+        | (u32::from(rd) << 7)
+        | 0x6f
 }
 
 pub fn bne(rs1: u8, rs2: u8, imm: i32) -> u32 {

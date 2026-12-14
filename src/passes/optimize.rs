@@ -4,20 +4,20 @@
 //! The passes over the machine IR: role synchronization, fusion and
 //! verification.
 //!
-//! Allocation (`Dst` slots, `Src` banks, lane registers) happens in
+//! Allocation (`DstId` slots, `Src` banks, lane registers) happens in
 //! [`crate::alloc`], before lowering, because it is an SSA property. What is
 //! left to do after the machine IR exists is the row body: the lowering emits
-//! one load/op/store triple per `Dst` row, and fusion collapses a run of them
+//! one load/op/store triple per `DstId` row, and fusion collapses a run of them
 //! into one body plus a repeat, which is what the hardware's replay expander and
 //! row-address modifier execute. The semaphores between the three roles are
 //! derived here too ([`reg_sync`]), from the accesses themselves.
 
 use std::collections::{BTreeMap, BTreeSet};
 
-use crate::kernel::{Core, Dst, DstId, IOp, Kernel, LRegId, Op, OpKind, Target};
+use crate::kernel::{Core, DstId, IOp, Kernel, LRegId, Op, OpKind, Target};
 use crate::status::ttStatus;
 
-/// The three compute cores, as 0/1/2: the movers have no `Dst` accesses.
+/// The three compute cores, as 0/1/2: the movers have no `DstId` accesses.
 fn compute_slot(core: Core) -> Option<usize> {
     match core {
         Core::Unpack => Some(0),
@@ -27,7 +27,7 @@ fn compute_slot(core: Core) -> Option<usize> {
     }
 }
 
-/// One `Dst` access, in program order: the position of the op in
+/// One `DstId` access, in program order: the position of the op in
 /// [`Kernel::ops`], the role that issues it, and whether it writes.
 #[derive(Debug, Clone, Copy)]
 struct Access {
@@ -73,9 +73,9 @@ enum EdgeKind {
     Wrap,
 }
 
-/// The role semaphores over the `Dst` slots.
+/// The role semaphores over the `DstId` slots.
 ///
-/// The hardware has no `Dst` lock: the Sync Unit holds eight flat 4-bit
+/// The hardware has no `DstId` lock: the Sync Unit holds eight flat 4-bit
 /// counters, and the only ordering between the unpacker, the math thread and
 /// the packer is one `SEMPOST`/`SEMWAIT` per direction. So the pass derives,
 /// per physical slot, who writes it and who reads it, in program order, and
@@ -168,13 +168,19 @@ fn select_l1_semaphore(
         if l1_semaphore_edges.len() >= excess {
             break;
         }
-        if edge.kind == EdgeKind::Semaphore && semaphores.iter().filter(|(e, _, _)| e == edge).count() == 1 && !data.iter().any(|(e, _, _, _)| e == edge) {
+        if edge.kind == EdgeKind::Semaphore
+            && semaphores.iter().filter(|(e, _, _)| e == edge).count() == 1
+            && !data.iter().any(|(e, _, _, _)| e == edge)
+        {
             l1_semaphore_edges.push(*edge);
         }
     }
     if l1_semaphore_edges.len() < excess {
-        let words_on = |edge: &Edge| -> usize { semaphores.iter().filter(|(e, _, _)| e == edge).count() + data.iter().filter(|(e, _, _, _)| e == edge).count() };
-        let mut rest: Vec<(usize, Edge)> = edges.iter().copied().filter(|edge| !l1_semaphore_edges.contains(edge)).map(|edge| (words_on(&edge), edge)).collect();
+        let words_on = |edge: &Edge| -> usize {
+            semaphores.iter().filter(|(e, _, _)| e == edge).count() + data.iter().filter(|(e, _, _, _)| e == edge).count()
+        };
+        let mut rest: Vec<(usize, Edge)> =
+            edges.iter().copied().filter(|edge| !l1_semaphore_edges.contains(edge)).map(|edge| (words_on(&edge), edge)).collect();
         rest.sort_unstable();
         for (_, edge) in rest.into_iter().take(excess - l1_semaphore_edges.len()) {
             l1_semaphore_edges.push(edge);
@@ -215,7 +221,7 @@ fn select_l1_semaphore(
 /// One counting semaphore carries every body of a role pair, so seeding it with
 /// the whole program's take count gives each later body the earlier bodies'
 /// untouched credits; its reuse takes then stop waiting for its own producer and
-/// a looped body reads a `Dst` before the packer has drained it (the h16 `%c4`
+/// a looped body reads a `DstId` before the packer has drained it (the h16 `%c4`
 /// stage-4 scale race, NOTES 29o-48/49). Each body's first iteration takes only
 /// its own takes before its first post, so the largest such count is what the
 /// semaphore must start with. A nested body's inner takes are inside the outer
@@ -263,27 +269,31 @@ impl Kernel {
                 }
             }
         }
-        let take_at = |p: usize| -> usize { repeats.iter().filter(|(start, end)| *start < p && p < *end).map(|(start, _)| *start).min().unwrap_or(p) };
-        let post_at = |p: usize| -> usize { repeats.iter().filter(|(start, end)| *start < p && p <= *end).map(|(_, end)| *end).max().unwrap_or(p) };
-        // The unpacker's `Dst` target, the packer's, and per unit whether the
-        // unpacker is configured for `Src`: an `UNPACR` writes `Dst` only when its
-        // unit is on the `Dst` path. The two targets are separate state: an unpack
+        let take_at = |p: usize| -> usize {
+            repeats.iter().filter(|(start, end)| *start < p && p < *end).map(|(start, _)| *start).min().unwrap_or(p)
+        };
+        let post_at = |p: usize| -> usize {
+            repeats.iter().filter(|(start, end)| *start < p && p <= *end).map(|(_, end)| *end).max().unwrap_or(p)
+        };
+        // The unpacker's `DstId` target, the packer's, and per unit whether the
+        // unpacker is configured for `Src`: an `UNPACR` writes `DstId` only when its
+        // unit is on the `DstId` path. The two targets are separate state: an unpack
         // and a pack of one program name different registers, and `licm` hoists the
         // pack's `SetPackOffset` ahead of the unpack's `UNPACR`, so one shared
         // variable made the unpack's write look like a write of the pack's register
-        // and no unpack->math semaphore was derived (the math then read a `Dst`
+        // and no unpack->math semaphore was derived (the math then read a `DstId`
         // the unpacker had not written).
-        let mut unpack_target: Option<Dst> = None;
-        let mut pack_target: Option<Dst> = None;
+        let mut unpack_target: Option<DstId> = None;
+        let mut pack_target: Option<DstId> = None;
         let mut to_src = [false; 2];
-        // The semaphore is per `Dst` section, not per register: a block value's
+        // The semaphore is per `DstId` section, not per register: a block value's
         // tiles are one unit, so math and pack hand the whole section over with one
         // pair of semaphores, exactly tt-metal's `tile_regs_commit` and
         // `tile_regs_wait` around a whole `out_subblock_num_tiles`
         // (`bmm_large_block_zm.cpp:55-110`). A register that is not part of a block
         // is a section of its own.
-        let mut section_of: BTreeMap<Dst, usize> = BTreeMap::new();
-        let mut sections: Vec<Vec<Dst>> = Vec::with_capacity(usize::from(self.dsts.len()) + self.sections.len());
+        let mut section_of: BTreeMap<DstId, usize> = BTreeMap::new();
+        let mut sections: Vec<Vec<DstId>> = Vec::with_capacity(usize::from(self.dsts.len()) + self.sections.len());
         for group in &self.sections {
             let index = sections.len();
             sections.push(group.clone());
@@ -304,9 +314,9 @@ impl Kernel {
             // access *completes* for the other thread: a Matrix Unit write is not
             // in flight at its own `MVMUL` but until the next `WAIT_MATRIX` that
             // drains the unit, so a consumer released at the `MVMUL` can read a
-            // `Dst` the unit is still writing (the pack of a `sum`/matmul that
+            // `DstId` the unit is still writing (the pack of a `sum`/matmul that
             // follows a loop read the loop's last tile; o-9..16).
-            let mut touched: Vec<(Dst, bool, usize)> = Vec::new();
+            let mut touched: Vec<(DstId, bool, usize)> = Vec::new();
             match *op {
                 Op::Setdst { reg } => unpack_target = Some(reg),
                 Op::UnpackConfig { unit, to_src: src, .. } => to_src[unit as usize] = src,
@@ -317,7 +327,7 @@ impl Kernel {
                         // configs that follow the record in program order (tt-metal
                         // records first and configures second). Its path is that
                         // config's, so an unpack that a later `UNPACK_CONFIG`
-                        // sends to `Src` writes no `Dst` and needs no register.
+                        // sends to `Src` writes no `DstId` and needs no register.
                         let src_after = ops[at..]
                             .iter()
                             .take_while(|(_, o)| !matches!(o, Op::Mop { .. }))
@@ -335,7 +345,7 @@ impl Kernel {
                 // The Matrix Unit's accumulator: `MVMUL` carries the register it
                 // accumulates into. It reads the rows it writes -- that is what
                 // `accumulate` means, and it is how a page the unpacker seeded into
-                // `Dst` (tt-metal's `copy_tile` reload of the partial sum,
+                // `DstId` (tt-metal's `copy_tile` reload of the partial sum,
                 // `bmm_large_block_zm.cpp:56-68`) reaches the unit: the read comes
                 // before the write, so the semaphore is the seed's write edge, not
                 // the unit's own.
@@ -346,11 +356,19 @@ impl Kernel {
                     // nearest `WAIT_MATRIX` after this instruction (there is one
                     // at the end of every product) is that point; a program
                     // without one keeps the instruction's own index.
-                    let drain = ops[at..].iter().position(|(r, o)| *r == Core::Math && matches!(o, Op::WaitMatrix)).map(|k| at + k).unwrap_or(at);
+                    let drain = ops[at..]
+                        .iter()
+                        .position(|(r, o)| *r == Core::Math && matches!(o, Op::WaitMatrix))
+                        .map(|k| at + k)
+                        .unwrap_or(at);
                     touched.push((reg, true, drain));
                 }
-                Op::Elw { reg, .. } | Op::Gapool { reg, .. } | Op::Gmpool { reg, .. } | Op::Mova2d { reg, .. } | Op::Movb2d { reg, .. } => touched.push((reg, true, at)),
-                // `MOVD2B` reads `Dst` into `SrcB`.
+                Op::Elw { reg, .. }
+                | Op::Gapool { reg, .. }
+                | Op::Gmpool { reg, .. }
+                | Op::Mova2d { reg, .. }
+                | Op::Movb2d { reg, .. } => touched.push((reg, true, at)),
+                // `MOVD2B` reads `DstId` into `SrcB`.
                 Op::Movd2b { reg, .. } => touched.push((reg, false, at)),
                 // A section clear is one write of the whole region it names: every
                 // slot of the bank (`CLR_ALL`) or of the active half
@@ -385,12 +403,14 @@ impl Kernel {
                 _ => {}
             }
             for (reg, write, at) in touched {
-                let section = *section_of.get(&reg).ok_or_else(|| crate::status::internal_bug(format_args!("reg_sync: `Dst` {reg:?} is in no section")))?;
+                let section = *section_of
+                    .get(&reg)
+                    .ok_or_else(|| crate::status::internal_bug(format_args!("reg_sync: `DstId` {reg:?} is in no section")))?;
                 touches[section].push(Access { at, role: *role, write });
             }
         }
         if std::env::var_os("SKAM_DST_TRACE").is_some() {
-            // One line per `Dst` section: a semaphore and a physical slot are per
+            // One line per `DstId` section: a semaphore and a physical slot are per
             // section, so a section with a read and no write, or one whose
             // producer is a different role than its consumer, is the seam. This is
             // the check that names a hoisted `SetPackOffset` sharing the unpacker's
@@ -453,7 +473,10 @@ impl Kernel {
         let exec = exec_profile(&ops);
         // A level is runtime-bound when any role's marker for it is a `LoopReg`: the
         // ordinal pairing below makes the level one region, so the bound is shared.
-        let runtime_level: Vec<bool> = markers.iter().map(|markers| markers.iter().any(|marker| marker.is_some_and(|at| matches!(ops[at].1, Op::LoopReg { .. })))).collect();
+        let runtime_level: Vec<bool> = markers
+            .iter()
+            .map(|markers| markers.iter().any(|marker| marker.is_some_and(|at| matches!(ops[at].1, Op::LoopReg { .. }))))
+            .collect();
         // A semaphore whose two ends are in different bodies happens once for the
         // whole loop, not once per iteration: the take sits before the outermost
         // body that holds the reader but not the writer, and the post goes after
@@ -467,7 +490,7 @@ impl Kernel {
         // number of times. The placement above counts a runtime-bound loop as one
         // trip (`exec_profile`), so it cannot see that a post *inside* a runtime
         // loop and a take *outside* it diverge after the first trip. The row's
-        // Pack->Unpack `Dst` guard came out posting once per k block and taking
+        // Pack->Unpack `DstId` guard came out posting once per k block and taking
         // once per out block: the four-bit semaphore saturated and the launch
         // wedged past fifteen middle trips (`NOTES.md`, the benchmark-row entry).
         //
@@ -476,7 +499,8 @@ impl Kernel {
         // take, and is not emitted if no body yields a matching count: an
         // unbalanced counting semaphore lets one trip spend another trip's token.
         let hoist_end = |writer: usize, reader: usize| -> usize {
-            let mut bodies: Vec<(usize, usize)> = levels.iter().filter(|(start, end)| *start < writer && writer < *end).copied().collect();
+            let mut bodies: Vec<(usize, usize)> =
+                levels.iter().filter(|(start, end)| *start < writer && writer < *end).copied().collect();
             bodies.sort_by(|a, b| b.0.cmp(&a.0));
             match bodies.into_iter().find(|(start, end)| !(*start < reader && reader < *end)) {
                 Some((_, end)) => end + 1,
@@ -484,7 +508,8 @@ impl Kernel {
             }
         };
         let hoist_begin = |writer: usize, reader: usize| -> usize {
-            let mut bodies: Vec<(usize, usize)> = levels.iter().filter(|(start, end)| *start < reader && reader < *end).copied().collect();
+            let mut bodies: Vec<(usize, usize)> =
+                levels.iter().filter(|(start, end)| *start < reader && reader < *end).copied().collect();
             // Outermost first: the take must run as often as the post. The
             // innermost body runs once per enclosing trip instead, which left the
             // nested M-row gather's mask take running once per token against one
@@ -502,7 +527,13 @@ impl Kernel {
         // How many runtime-bound loops enclose a position. A body spans
         // `(start, end]`: `start` is the `Loop` op, so a position at `start` is
         // before the body and `start + 1` is inside it.
-        let runtime_depth = |at: usize| -> usize { levels.iter().enumerate().filter(|(ordinal, (start, end))| runtime_level[*ordinal] && *start < at && at <= *end).count() };
+        let runtime_depth = |at: usize| -> usize {
+            levels
+                .iter()
+                .enumerate()
+                .filter(|(ordinal, (start, end))| runtime_level[*ordinal] && *start < at && at <= *end)
+                .count()
+        };
         // The post that runs as often as `take`: the placement above, or the
         // nearest body end (innermost out) whose runtime-loop depth and count
         // product match. `None` means the ends cannot be balanced.
@@ -513,12 +544,19 @@ impl Kernel {
             }
             let want_depth = runtime_depth(take);
             let want_count = exec[&consumer][take];
-            let mut bodies: Vec<(usize, usize)> = levels.iter().filter(|(start, end)| *start < writer && writer < *end).copied().collect();
+            let mut bodies: Vec<(usize, usize)> =
+                levels.iter().filter(|(start, end)| *start < writer && writer < *end).copied().collect();
             bodies.sort_by(|a, b| b.0.cmp(&a.0));
-            bodies.into_iter().map(|(_, end)| end + 1).chain(std::iter::once(writer + 1)).find(|at| runtime_depth(*at) == want_depth && exec[&producer][*at] == want_count)
+            bodies
+                .into_iter()
+                .map(|(_, end)| end + 1)
+                .chain(std::iter::once(writer + 1))
+                .find(|at| runtime_depth(*at) == want_depth && exec[&producer][*at] == want_count)
         };
         // The innermost body containing `at`.
-        let scope = |at: usize| -> Option<(usize, usize)> { levels.iter().filter(|(start, end)| *start < at && at < *end).max_by_key(|(start, _)| *start).copied() };
+        let scope = |at: usize| -> Option<(usize, usize)> {
+            levels.iter().filter(|(start, end)| *start < at && at < *end).max_by_key(|(start, _)| *start).copied()
+        };
         // Edges are keyed by role pair and kind alone: see `Edge::stream`. Every
         // section of every body of one pair is the same counting semaphore.
         let stream_of = |_at: usize| -> u8 { 0 };
@@ -536,7 +574,7 @@ impl Kernel {
             // that follow it (before the next write) consume. Every reader is
             // recorded, including one on the writer's own thread: the reuse semaphore
             // below must see a math read of a slot the math thread itself last
-            // wrote (the in-place `transpose` writes its `Dst` back on the math
+            // wrote (the in-place `transpose` writes its `DstId` back on the math
             // thread), or the next unpacker write overwrites the slot while that
             // read is still in flight. Only the data semaphore needs the reader on a
             // different thread.
@@ -560,7 +598,12 @@ impl Kernel {
                     }
                     let take = hoist_begin(*write_at, first);
                     if let Some(post) = place_post(*write_at, first, take, *writer, reader) {
-                        data.push((Edge { producer: *writer, consumer: reader, kind: EdgeKind::Semaphore, stream: stream_of(post) }, post, take, *write_at));
+                        data.push((
+                            Edge { producer: *writer, consumer: reader, kind: EdgeKind::Semaphore, stream: stream_of(post) },
+                            post,
+                            take,
+                            *write_at,
+                        ));
                     }
                 }
                 // The reuse edge: a slot written again in the next epoch must not be
@@ -587,7 +630,12 @@ impl Kernel {
                         if reader == *next_writer {
                             continue;
                         }
-                        let edge = Edge { producer: reader, consumer: *next_writer, kind: EdgeKind::Semaphore, stream: stream_of(*next_write) };
+                        let edge = Edge {
+                            producer: reader,
+                            consumer: *next_writer,
+                            kind: EdgeKind::Semaphore,
+                            stream: stream_of(*next_write),
+                        };
                         if scope(last) == scope(*next_write) {
                             semaphores.push((edge, last + 1, *next_write));
                         } else {
@@ -649,7 +697,7 @@ impl Kernel {
                 // The take sits before the trip's first write, never after it: a
                 // take is a wait before the consumer's next access, and at the
                 // tail it would trail the writes it paces. A take with no such
-                // body, or with no marker of its own (no `Dst` access lands
+                // body, or with no marker of its own (no `DstId` access lands
                 // there), keeps the refusal below, with both counts and nests.
                 let post = post_at(r.at + 1);
                 let mut take = take_at(w.at);
@@ -664,8 +712,11 @@ impl Kernel {
                 // So key on the nest, not the counts: hoist the take out of every
                 // body the post is not in, then move it into the innermost body
                 // that holds the post.
-                while let Some((start, _)) =
-                    levels.iter().filter(|(start, end)| *start < take && take <= *end).filter(|(start, end)| !(*start < post && post <= *end)).max_by_key(|(start, _)| *start)
+                while let Some((start, _)) = levels
+                    .iter()
+                    .filter(|(start, end)| *start < take && take <= *end)
+                    .filter(|(start, end)| !(*start < post && post <= *end))
+                    .max_by_key(|(start, _)| *start)
                 {
                     take = *start;
                 }
@@ -684,7 +735,9 @@ impl Kernel {
                 let post_count = exec[&r.role][post];
 
                 if take_count != post_count {
-                    let nests = |at: usize| -> Vec<(usize, usize)> { levels.iter().filter(|(start, end)| *start < at && at <= *end).copied().collect() };
+                    let nests = |at: usize| -> Vec<(usize, usize)> {
+                        levels.iter().filter(|(start, end)| *start < at && at <= *end).copied().collect()
+                    };
                     return Err(crate::status::internal_bug(format_args!(
                         "reg_sync: a Wrap take runs {take_count} time(s) at {take} and its post runs {post_count} time(s) at {post}, so their counts differ and the semaphore cannot balance; the take's loops are {:?} and the post's are {:?} ({edge:?}, read at {}, write at {})",
                         nests(take),
@@ -724,7 +777,8 @@ impl Kernel {
         // pack took the data token only in one of the two pack branches, so the
         // count grew by one per block and stopped the math thread at its guard on
         // any launch long enough to reach the cap. Drop them and keep the lock.
-        let math_pack = |edge: &Edge| matches!((edge.producer, edge.consumer), (Core::Math, Core::Pack) | (Core::Pack, Core::Math));
+        let math_pack =
+            |edge: &Edge| matches!((edge.producer, edge.consumer), (Core::Math, Core::Pack) | (Core::Pack, Core::Math));
         data.retain(|(edge, _, _, _)| !math_pack(edge));
         semaphores.retain(|(edge, _, _)| !math_pack(edge));
         // Edges are keyed by role pair and kind alone (see `Edge::stream`), which
@@ -734,7 +788,7 @@ impl Kernel {
         // body multiplied one program's edges by its body count and refused a
         // fold-and-scale norm for want of semaphores the hardware does not need.
         // The `Math`<->`Pack` pair is not among them: that pair's order is the
-        // `Dst` section lock the IR already carries, dropped just above.
+        // `DstId` section lock the IR already carries, dropped just above.
         // A deadlock semaphore starts with one token per semaphore the body performs.
         //
         // Every `take` of a body must be covered, not only the takes that precede
@@ -754,7 +808,7 @@ impl Kernel {
         // on the next `MathLock` (the one-token `SEM_MATH_PACK`) holds math at the
         // section boundary until the packer's release, and the unpacker's write of
         // section `n+1` waits on the wrap take that math's read of section `n`
-        // posts. A body with more live sections than `Dst` slots is refused in
+        // posts. A body with more live sections than `DstId` slots is refused in
         // allocation instead.
         let mut reuse: Vec<(Edge, usize, u8)> = Vec::new();
         for &(edge, post, _) in &semaphores {
@@ -781,7 +835,7 @@ impl Kernel {
             }
         }
         edges.sort_unstable();
-        // The IR-level `Dst` locks keep `SEM_MATH_PACK` for the whole-section
+        // The IR-level `DstId` locks keep `SEM_MATH_PACK` for the whole-section
         // semaphore (`lower::LOCK_SEMS`), so no semaphore may be laid over it.
         let reserved = crate::passes::lower::LOCK_SEMS;
         let mut free: Vec<u8> = Vec::new();
@@ -806,7 +860,9 @@ impl Kernel {
         let excess = edges.len().saturating_sub(free.len());
         let (l1_semaphore_edges, carries) = select_l1_semaphore(&edges, &semaphores, &data, free.len(), &post_at, &take_at)?;
         if excess > 0 && self.l1_sem_base == 0 {
-            return Err(crate::status::internal_bug("reg_sync: an edge needs the L1 l1_semaphore, but the arena never placed its words"));
+            return Err(crate::status::internal_bug(
+                "reg_sync: an edge needs the L1 l1_semaphore, but the arena never placed its words",
+            ));
         }
         let sync_edges: Vec<Edge> = edges.iter().copied().filter(|edge| !l1_semaphore_edges.contains(edge)).collect();
         let l1_at = |index: u8| self.l1_sem_base + u32::from(index) * 4;
@@ -816,7 +872,11 @@ impl Kernel {
         let mut data_word: Vec<Option<u8>> = vec![None; data.len()];
         {
             let at_word = |edge: Edge, post: usize, take: usize| -> u8 {
-                carries.iter().position(|&(e, p, t)| e == edge && p == post && t == take).map(|i| i as u8).expect("a carried semaphore owns a l1_semaphore word")
+                carries
+                    .iter()
+                    .position(|&(e, p, t)| e == edge && p == post && t == take)
+                    .map(|i| i as u8)
+                    .expect("a carried semaphore owns a l1_semaphore word")
             };
             for (i, &(edge, post, take)) in semaphores.iter().enumerate() {
                 if l1_semaphore_edges.contains(&edge) {
@@ -852,7 +912,9 @@ impl Kernel {
         // The machine-IR ops one Sync Unit post of `edge` runs, in program order.
         // The guard comes first so the post cannot fill a counter the consumer
         // has not taken.
-        let sync_post_ops = |edge: Edge| -> Result<Vec<Op>, ttStatus> { Ok(vec![Op::SemWaitFree { sem: sem(edge)? }, Op::SemPost { sem: sem(edge)? }]) };
+        let sync_post_ops = |edge: Edge| -> Result<Vec<Op>, ttStatus> {
+            Ok(vec![Op::SemWaitFree { sem: sem(edge)? }, Op::SemPost { sem: sem(edge)? }])
+        };
         // One Sync Unit take. `SemWait` is a wait and a `SEMGET`, and it sits where
         // `SemWait` sat, before the consumer's next access.
         let sync_take_op = |edge: Edge| -> Result<Op, ttStatus> { Ok(Op::sem_wait(sem(edge)?, 0)) };
@@ -912,7 +974,11 @@ impl Kernel {
             }
             let at = scope(take);
             let hops = post == epoch + 1 && scope(epoch) == at;
-            let need = if hops { rank.iter().find(|(e, s, _)| e == &epoch && *s == at).map(|(_, _, n)| *n).unwrap_or(1) } else { 1 };
+            let need = if hops {
+                rank.iter().find(|(e, s, _)| e == &epoch && *s == at).map(|(_, _, n)| *n).unwrap_or(1)
+            } else {
+                1
+            };
             let seen = match taken.iter().position(|(e, s, _)| e == &edge && *s == at) {
                 Some(i) => &mut taken[i].2,
                 None => {
@@ -996,7 +1062,12 @@ impl Kernel {
             // loop boundary.
             let at = post_at(at);
             // Out of any conditional body of the producer (see `conditional_ends`).
-            let at = conditional_ends.iter().filter(|(start, end, role)| *role == edge.producer && *start < at && at <= *end).map(|(_, end, _)| end + 1).max().unwrap_or(at);
+            let at = conditional_ends
+                .iter()
+                .filter(|(start, end, role)| *role == edge.producer && *start < at && at <= *end)
+                .map(|(_, end, _)| end + 1)
+                .max()
+                .unwrap_or(at);
             let at = match ops.get(at) {
                 Some((role, Op::SemPost { sem })) if *role == edge.producer && reserved.iter().any(|(s, _)| s == sem) => at + 1,
                 _ => at,
@@ -1009,7 +1080,7 @@ impl Kernel {
             // `TTI_STALLWAIT(p_stall::STALL_MATH, p_stall::PACK)` before it
             // releases the section ("wait for pack to finish",
             // `tt_metal/tt-llk/tt_llk_blackhole/common/inc/llk_pack_common.h`):
-            // the `PACR`s read `Dst` asynchronously, so a release posted right
+            // the `PACR`s read `DstId` asynchronously, so a release posted right
             // after `packrows` lets the next unpacker write the slot the packer is
             // still reading. `WaitPacker` is inserted by this pass (the release is
             // a `Op` it mints); the Blackhole pack path encodes it, a Quasar
@@ -1103,7 +1174,8 @@ impl Kernel {
                 _ => None,
             })
             .collect();
-        self.l1_sem_count = u8::try_from(carries.len()).map_err(|_| crate::status::internal_bug("reg_sync: more L1-semaphore words than a u8 can name"))?;
+        self.l1_sem_count = u8::try_from(carries.len())
+            .map_err(|_| crate::status::internal_bug("reg_sync: more L1-semaphore words than a u8 can name"))?;
         // A carried semaphore whose take sits before its post releases the epoch
         // before the body's first write, so that word must start with one token;
         // otherwise the first take would wait for a post that is itself gated on
@@ -1186,7 +1258,10 @@ impl Kernel {
         if self.target != Target::Blackhole {
             return;
         }
-        let bases = [thcon::THCON_SEC0_REG3_Base_address.addr32(), thcon::THCON_SEC1_REG3_Base_address.addr32()];
+        let bases = [
+            thcon::THCON_SEC0_REG3_Base_address.addr32(),
+            thcon::THCON_SEC1_REG3_Base_address.addr32(),
+        ];
         let cfg_base = <tt_isa::arch::blackhole::Blackhole as tt_isa::arch::Arch>::TENSIX_CFG_BASE;
         // (region start, identity op, region end, cfg word, stored?)
         let mut writes: Vec<(usize, usize, usize, u16, bool, Core)> = Vec::new();
@@ -1227,7 +1302,8 @@ impl Kernel {
                 region_start = end;
                 continue;
             }
-            let (Op::Wrcfg { input, cfg }, true) = (self.op_at(k), matches!(self.entry_at(k + 1).map(|e| e.1), Some(Op::Nop))) else {
+            let (Op::Wrcfg { input, cfg }, true) = (self.op_at(k), matches!(self.entry_at(k + 1).map(|e| e.1), Some(Op::Nop)))
+            else {
                 continue;
             };
             if input != crate::passes::encode::BASE_GPR as u8 || !bases.contains(&cfg) {
@@ -1244,7 +1320,9 @@ impl Kernel {
                 continue;
             }
             let end = match self.entry_at(k + 2).map(|e| e.1) {
-                Some(Op::Stallwait { block: b, cond: c }) if b == block::UNPACKER | block::CONFIG && c == cond::CONFIG_BUSY => k + 3,
+                Some(Op::Stallwait { block: b, cond: c }) if b == block::UNPACKER | block::CONFIG && c == cond::CONFIG_BUSY => {
+                    k + 3
+                }
                 _ => k + 2,
             };
             writes.push((region_start, k, end, cfg, false, self.core_at(k)));
@@ -1273,7 +1351,9 @@ impl Kernel {
             // next trip's first write with the context the previous trip's second
             // write owned, so every trip after the first unpacked c's base for x
             // (`NOTES.md`, "the x unpack reads the c config context").
-            let new_tile = previous.is_some_and(|(previous_cfg, previous_end)| build_start == previous_end && previous_cfg == bases[0] && cfg == bases[1]);
+            let new_tile = previous.is_some_and(|(previous_cfg, previous_end)| {
+                build_start == previous_end && previous_cfg == bases[0] && cfg == bases[1]
+            });
             if new_tile {
                 context ^= 1;
             }
@@ -1283,14 +1363,23 @@ impl Kernel {
             // at the head of this one's address build. It is an op of the same
             // core as the base write, because that call's `SEMGET` is in that
             // core's stream.
-            let switch_at = (previous_end..build_start).rev().find(|&i| matches!(self.op_at(i), Op::SemGet { .. })).map_or(build_start, |i| i + 1);
+            let switch_at = (previous_end..build_start)
+                .rev()
+                .find(|&i| matches!(self.op_at(i), Op::SemGet { .. }))
+                .map_or(build_start, |i| i + 1);
             while cursor < end {
                 // The first call needs no switch: the kernel startup leaves
                 // context 0 selected (`SETC16 41,0`, the reference's word 6), and
                 // tt-metal's `switch_config_context` only ever runs at the end of
                 // a call.
                 if new_tile && cursor == switch_at {
-                    out.push((core, Op::thread_word(tt_isa::cfg::blackhole::thread::UNPACK_MISC_CFG_CfgContextOffset_0.addr32(), if context == 0 { 0x0000 } else { 0x0101 })));
+                    out.push((
+                        core,
+                        Op::thread_word(
+                            tt_isa::cfg::blackhole::thread::UNPACK_MISC_CFG_CfgContextOffset_0.addr32(),
+                            if context == 0 { 0x0000 } else { 0x0101 },
+                        ),
+                    ));
                 }
                 let (core, op) = (self.core_at(cursor), self.op_at(cursor));
                 let op = if cursor == identity {
@@ -1344,7 +1433,7 @@ impl Kernel {
 /// [`Op::Repeat`].
 ///
 /// A triple is fused with the next when the instructions are identical and both
-/// `Dst` rows advance by exactly one, so the body is the row-0 form and the
+/// `DstId` rows advance by exactly one, so the body is the row-0 form and the
 /// repeat walks the rest.
 impl Kernel {
     pub fn fuse(&mut self) {
@@ -1352,14 +1441,18 @@ impl Kernel {
         let mut fused: Vec<(Core, Op)> = Vec::with_capacity(entries.len());
         // The semaphore inits are not instructions and have no stream; they stay at
         // the front, which is where `reg_sync` put them.
-        fused.extend(entries.iter().filter(|(_, op)| matches!(op, Op::Semset { .. })).copied());
+        fused.extend(entries.iter().filter(|(_, op)| matches!(op, Op::Semset { .. })).cloned());
         // The movers' segments are not row bodies: they stay as they are, on their
         // own two cores.
         for role in [Core::Reader, Core::Writer] {
-            fused.extend(entries.iter().filter(|(core, _)| *core == role).copied());
+            fused.extend(entries.iter().filter(|(core, _)| *core == role).cloned());
         }
         for role in [Core::Unpack, Core::Math, Core::Pack] {
-            let ops: Vec<Op> = entries.iter().filter(|(core, op)| *core == role && !matches!(op, Op::Semset { .. })).map(|(_, op)| *op).collect();
+            let ops: Vec<Op> = entries
+                .iter()
+                .filter(|(core, op)| *core == role && !matches!(op, Op::Semset { .. }))
+                .map(|(_, op)| op.clone())
+                .collect();
             let mut out: Vec<Op> = Vec::with_capacity(ops.len());
             let mut i = 0usize;
             while i < ops.len() {
@@ -1372,7 +1465,7 @@ impl Kernel {
                     continue;
                 }
                 let Some(body) = triple(&ops, i) else {
-                    out.push(ops[i]);
+                    out.push(ops[i].clone());
                     i += 1;
                     continue;
                 };
@@ -1403,21 +1496,41 @@ impl Kernel {
 
 /// The three ops at `at` if they are a lane-register row body.
 fn triple(ops: &[Op], at: usize) -> Option<[Op; 3]> {
-    let [a, b, c] = [*ops.get(at)?, *ops.get(at + 1)?, *ops.get(at + 2)?];
-    match (a, b, c) {
+    let a = ops.get(at)?.clone();
+    let b = ops.get(at + 1)?.clone();
+    let c = ops.get(at + 2)?.clone();
+    match (&a, &b, &c) {
         (Op::Sfpload { .. }, Op::UnarySfp { .. } | Op::BinarySfp { .. }, Op::Sfpstore { .. }) => Some([a, b, c]),
         _ => None,
     }
 }
 
-/// Is `following` `body` with both `Dst` addresses two rows further on, and the
+/// Is `following` `body` with both `DstId` addresses two rows further on, and the
 /// lane op itself identical?
 fn same_shifted(body: &[Op; 3], following: &[Op; 3]) -> bool {
     match (body, following) {
         (
-            [Op::Sfpload { lreg: la, reg: ra, at: aa, dtype: ia }, op_a, Op::Sfpstore { lreg: sa, reg: sra, at: saa, dtype: isa }],
-            [Op::Sfpload { lreg: lb, reg: rb, at: ab, dtype: ib }, op_b, Op::Sfpstore { lreg: sb, reg: srb, at: sab, dtype: isb }],
-        ) => la == lb && ra == rb && ia == ib && *ab == *aa + 2 && op_a == op_b && sa == sb && sra == srb && isa == isb && *sab == *saa + 2,
+            [
+                Op::Sfpload { lreg: la, reg: ra, at: aa, dtype: ia },
+                op_a,
+                Op::Sfpstore { lreg: sa, reg: sra, at: saa, dtype: isa },
+            ],
+            [
+                Op::Sfpload { lreg: lb, reg: rb, at: ab, dtype: ib },
+                op_b,
+                Op::Sfpstore { lreg: sb, reg: srb, at: sab, dtype: isb },
+            ],
+        ) => {
+            la == lb
+                && ra == rb
+                && ia == ib
+                && *ab == *aa + 2
+                && op_a == op_b
+                && sa == sb
+                && sra == srb
+                && isa == isb
+                && *sab == *saa + 2
+        }
         _ => false,
     }
 }
@@ -1442,16 +1555,16 @@ pub fn verify(m: &Kernel) -> Result<(), ttStatus> {
             return Err(ttStatus::TT_ERROR_SEMAPHORE);
         }
     }
-    let check_dst = |name: &str, at: usize, reg: Dst| -> Result<(), ttStatus> {
+    let check_dst = |name: &str, at: usize, reg: DstId| -> Result<(), ttStatus> {
         if reg.0 >= m.dst_slots() {
-            eprintln!("libskamandros: {name} {at}: Dst {reg:?} >= {}", m.dst_slots());
+            eprintln!("libskamandros: {name} {at}: DstId {reg:?} >= {}", m.dst_slots());
             return Err(ttStatus::TT_ERROR_DST_ROW);
         }
         Ok(())
     };
-    let check_dst_row = |name: &str, at: usize, reg: Dst, row: u32| -> Result<(), ttStatus> {
-        if reg.0 >= m.dst_slots() || row >= Dst::ROWS {
-            eprintln!("libskamandros: {name} {at}: Dst row {row} of {reg:?}");
+    let check_dst_row = |name: &str, at: usize, reg: DstId, row: u32| -> Result<(), ttStatus> {
+        if reg.0 >= m.dst_slots() || row >= DstId::ROWS {
+            eprintln!("libskamandros: {name} {at}: DstId row {row} of {reg:?}");
             return Err(ttStatus::TT_ERROR_DST_ROW);
         }
         Ok(())
@@ -1463,12 +1576,14 @@ pub fn verify(m: &Kernel) -> Result<(), ttStatus> {
         }
         Ok(())
     };
-    for (name, ops) in
-        [("unpack", m.stream(Core::Unpack).collect::<Vec<_>>()), ("math", m.stream(Core::Math).collect::<Vec<_>>()), ("pack", m.stream(Core::Pack).collect::<Vec<_>>())]
-    {
+    for (name, ops) in [
+        ("unpack", m.stream(Core::Unpack).collect::<Vec<_>>()),
+        ("math", m.stream(Core::Math).collect::<Vec<_>>()),
+        ("pack", m.stream(Core::Pack).collect::<Vec<_>>()),
+    ] {
         let mut at = 0usize;
         let mut depth = 0usize;
-        // The `Dst` row the last `SetPackOffset` named, so `PackRows` can check
+        // The `DstId` row the last `SetPackOffset` named, so `PackRows` can check
         // that the run it moves stays inside one register.
         let mut pack_at: Option<u32> = None;
         while at < ops.len() {
@@ -1476,7 +1591,11 @@ pub fn verify(m: &Kernel) -> Result<(), ttStatus> {
             // one of the hardware's constant lanes (8 upwards), a write must be
             // a work lane.
             for (lreg, use_) in ops[at].lreg_params() {
-                let limit = if use_.writes() { usize::from(crate::passes::alloc::LREGS) } else { 16 };
+                let limit = if use_.writes() {
+                    usize::from(crate::passes::alloc::LREGS)
+                } else {
+                    16
+                };
                 if usize::from(lreg.0) >= limit {
                     eprintln!("libskamandros: {name} {at}: lane {lreg:?} >= {limit}");
                     return Err(ttStatus::TT_ERROR_LANE_REGISTER);
@@ -1525,12 +1644,19 @@ pub fn verify(m: &Kernel) -> Result<(), ttStatus> {
                     }
                 }
                 Op::Semset { .. } => {
-                    return Err(crate::status::internal_bug("verify: a semaphore init is not an instruction and has no role stream"));
+                    return Err(crate::status::internal_bug(
+                        "verify: a semaphore init is not an instruction and has no role stream",
+                    ));
                 }
                 Op::L1Post { at } | Op::L1WaitFree { at } | Op::L1Wait { at } => {
-                    let slot = at.checked_sub(m.l1_sem_base).filter(|off| m.l1_sem_base != 0 && off % 4 == 0 && off / 4 < u32::from(m.l1_sem_count));
+                    let slot = at
+                        .checked_sub(m.l1_sem_base)
+                        .filter(|off| m.l1_sem_base != 0 && off % 4 == 0 && off / 4 < u32::from(m.l1_sem_count));
                     if slot.is_none() {
-                        eprintln!("libskamandros: {name} {at}: L1 semaphore {at:#x} is outside the {} word(s) at {:#x}", m.l1_sem_count, m.l1_sem_base);
+                        eprintln!(
+                            "libskamandros: {name} {at}: L1 semaphore {at:#x} is outside the {} word(s) at {:#x}",
+                            m.l1_sem_count, m.l1_sem_base
+                        );
                         return Err(ttStatus::TT_ERROR_SEMAPHORE);
                     }
                 }
@@ -1574,7 +1700,7 @@ pub fn verify(m: &Kernel) -> Result<(), ttStatus> {
                     let Some(row) = pack_at else {
                         return Err(crate::status::internal_bug("verify: a pack has no row"));
                     };
-                    if row + rows > Dst::ROWS {
+                    if row + rows > DstId::ROWS {
                         eprintln!("libskamandros: {name} {at}: pack {row}+{rows} > rows");
                         return Err(ttStatus::TT_ERROR_DST_ROW);
                     }
@@ -1620,7 +1746,7 @@ pub fn verify(m: &Kernel) -> Result<(), ttStatus> {
                         return Err(ttStatus::TT_ERROR_SETRWC);
                     }
                 }
-                // Checked by the lane table above and by the `Dst` rows they
+                // Checked by the lane table above and by the `DstId` rows they
                 // name; there is nothing else to look at.
                 Op::ThreadWord { .. }
                 | Op::WaitMatrix
@@ -1684,12 +1810,12 @@ pub fn verify(m: &Kernel) -> Result<(), ttStatus> {
                 }
                 // Only the machine register bounds are checked here; a text op
                 // cannot reach this pass (the lowering removes every one) and
-                // carries no `Dst` row for these checks to name.
+                // carries no `DstId` row for these checks to name.
                 Op::Const { .. }
                 | Op::Shape(_)
                 | Op::Param { .. }
                 | Op::Variable { .. }
-                | Op::Cb { .. }
+                | Op::CbId { .. }
                 | Op::Acc { .. }
                 | Op::Grid { .. }
                 | Op::VirtLoop { .. }
@@ -1737,7 +1863,7 @@ pub fn verify(m: &Kernel) -> Result<(), ttStatus> {
 mod tests {
     use super::*;
     use crate::kernel::Kernel;
-    use crate::kernel::LReg;
+    use crate::kernel::LRegId;
 
     const NEG: &str = "\
 grid 1,1
@@ -1799,7 +1925,12 @@ copy 32,32 %out [0] = %b0 [0]
 
     /// The IR index of the `n`th math op.
     fn math_at(m: &Kernel, n: usize) -> usize {
-        m.iter().enumerate().filter(|(_, (role, _))| *role == Core::Math).nth(n).map(|(i, _)| i).expect("the math stream has that many ops")
+        m.iter()
+            .enumerate()
+            .filter(|(_, (role, _))| *role == Core::Math)
+            .nth(n)
+            .map(|(i, _)| i)
+            .expect("the math stream has that many ops")
     }
 
     #[test]
@@ -1946,15 +2077,18 @@ copy 32,32 %out [0] = %b0 [0]
             let ops: Vec<Op> = m.stream(role).collect();
             for w in ops.windows(3) {
                 if let (Op::SemWaitFree { sem: g }, Op::SemPost { sem: p }, Op::SemPost { sem: r }) = (w[0], w[1], w[2]) {
-                    assert!(g != p || !is_reserved(r), "{role:?}: semaphore guard+post on sem{g} sits immediately before the role's lock-release on sem{r}");
+                    assert!(
+                        g != p || !is_reserved(r),
+                        "{role:?}: semaphore guard+post on sem{g} sits immediately before the role's lock-release on sem{r}"
+                    );
                 }
             }
         }
     }
 
-    /// A `Dst` slot the math thread read after writing it in place must still
+    /// A `DstId` slot the math thread read after writing it in place must still
     /// be paced before the unpacker writes it again. The transpose lowers to
-    /// an unpack into `Dst` followed by `MOVD2B`/`MOVB2D`/`MOVA2D` that read
+    /// an unpack into `DstId` followed by `MOVD2B`/`MOVB2D`/`MOVA2D` that read
     /// and write the same rows on the math thread, so the epoch immediately
     /// before the next unpack write has a `Math` writer and only `Math`
     /// readers. `reg_sync` only recorded cross-role readers, so no
@@ -1967,9 +2101,9 @@ copy 32,32 %out [0] = %b0 [0]
     #[test]
     fn a_math_read_after_an_in_place_write_paces_the_next_unpack_write() {
         use crate::dtype::DType;
-        use crate::kernel::{Dst, DstInfo};
+        use crate::kernel::{Dst, DstId};
         let mut m = Kernel::default();
-        m.dsts.push(DstInfo { dtype: DType::F32, shape: [32, 32], row: 0 });
+        m.dsts.push(Dst { dtype: DType::F32, shape: [32, 32], row: 0 });
         let d = DstId(0);
         let unpack = |m: &mut Kernel, count: u32| {
             m.push(Core::Unpack, Op::Setdst { reg: d });
@@ -2066,7 +2200,8 @@ copy 32,32 %out [0] = %b0 [0]
                 semaphores.push((edge, 100 * i + 2 * k, 100 * i + 2 * k + 1));
             }
         }
-        let err = select_l1_semaphore(&edge_list, &semaphores, &[], 7, &|p| p, &|t| t).expect_err("eighteen words do not fit sixteen");
+        let err =
+            select_l1_semaphore(&edge_list, &semaphores, &[], 7, &|p| p, &|t| t).expect_err("eighteen words do not fit sixteen");
         assert_eq!(err, ttStatus::TT_INTERNAL_BUG, "an over-wide body is refused, never silently carried");
     }
 
@@ -2093,12 +2228,16 @@ copy 32,32 %out [0] = %b0 [0]
         let mut site: Option<u32> = None;
         let mut i = 0;
         while i + 2 < ops.len() {
-            if let (Op::LoadArg { arg, .. }, Op::Li { value: v, .. }, Op::IArith { op: IOp::Add, .. }) = (ops[i], ops[i + 1], ops[i + 2]) {
+            if let (Op::LoadArg { arg, .. }, Op::Li { value: v, .. }, Op::IArith { op: IOp::Add, .. }) =
+                (ops[i], ops[i + 1], ops[i + 2])
+            {
                 if arg == crate::passes::mover::ARG_MCAST_SITES && v % bytes == 0 {
                     site = Some(v / bytes);
                 }
             }
-            if let (Op::IArith { op: IOp::Add, b, .. }, Op::Li { value: 20, .. }, Op::IArith { op: IOp::Add, .. }) = (ops[i], ops[i + 1], ops[i + 2]) {
+            if let (Op::IArith { op: IOp::Add, b, .. }, Op::Li { value: 20, .. }, Op::IArith { op: IOp::Add, .. }) =
+                (ops[i], ops[i + 1], ops[i + 2])
+            {
                 if b == crate::riscv::reg::ZERO
                     && let Some(s) = site
                     && s < 8
@@ -2111,7 +2250,7 @@ copy 32,32 %out [0] = %b0 [0]
         assert!(covered.iter().all(|c| *c), "every expand site needs its PACKED increment on Pack, covered {covered:?}");
     }
 
-    /// A Dst-load of an expanded cb with no arrival left is refused at
+    /// A DstId-load of an expanded cb with no arrival left is refused at
     /// lowering: the c2 fixture with its first expand deleted has eight loads
     /// against seven expands, so the last load finds an empty FIFO and would
     /// emit no GOT wait and no DONE count while the reader's next-trip DONE
@@ -2204,7 +2343,9 @@ fn coalesce_copy_loops_of(k: &mut crate::kernel::Kernel) -> Result<(), ttStatus>
         let (Some((copy_id, Op::Copy { .. })), Some((_, Op::EndLoop))) = (ops.get(i + 1), ops.get(i + 2)) else {
             continue;
         };
-        let Op::Copy { dst: dst, src: src, dst_offset: dst_offset, src_offset: src_offset, shape: shape, span: span } = *k.at(*copy_id) else {
+        let Op::Copy { dst: dst, src: src, dst_offset: dst_offset, src_offset: src_offset, shape: shape, span: span } =
+            *k.at(*copy_id)
+        else {
             continue;
         };
         if !adds_var(k, src_offset, *id) || !adds_var(k, dst_offset, *id) {

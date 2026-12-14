@@ -134,7 +134,11 @@ impl State {
         let wedged = self.wedged_path();
         if let Ok(body) = std::fs::read_to_string(&wedged) {
             let status = ttStatus::TT_ERROR_DEVICE_WEDGED;
-            eprintln!("libskamandros: {status}: refusing to open the card: {} records a wedge.\n{}", wedged.display(), quote(&body, 9));
+            eprintln!(
+                "libskamandros: {status}: refusing to open the card: {} records a wedge.\n{}",
+                wedged.display(),
+                quote(&body, 9)
+            );
             eprintln!(
                 "libskamandros: the board is wedged until a person resets it; after the reset, clear the marker with `skam card-clear` (never from a test, never automatically)"
             );
@@ -146,7 +150,11 @@ impl State {
         let session = self.session_path();
         if let Ok(body) = std::fs::read_to_string(&session) {
             let status = ttStatus::TT_ERROR_DEVICE_WEDGED;
-            eprintln!("libskamandros: {status}: refusing to open the card: a previous run did not close the device ({}).\n{}", session.display(), quote(&body, 5));
+            eprintln!(
+                "libskamandros: {status}: refusing to open the card: a previous run did not close the device ({}).\n{}",
+                session.display(),
+                quote(&body, 5)
+            );
             eprintln!(
                 "libskamandros: its process is still alive, so the board is in use; a session file left behind by a dead process is reaped automatically, and a wedge marker is cleared only by `skam card-clear`"
             );
@@ -184,8 +192,12 @@ impl State {
     /// [`Session::seal`]ed, which a wedged device does: the evidence then stays.
     pub fn begin_session(&self) -> Result<Session, ttStatus> {
         self.refuse()?;
-        let body =
-            format!("pid {}\nstarted {}\nprogram {}\n", std::process::id(), unix_now(), std::env::current_exe().map(|p| p.display().to_string()).unwrap_or_else(|_| "?".into()));
+        let body = format!(
+            "pid {}\nstarted {}\nprogram {}\n",
+            std::process::id(),
+            unix_now(),
+            std::env::current_exe().map(|p| p.display().to_string()).unwrap_or_else(|_| "?".into())
+        );
         let path = self.session_path();
         if let Err(error) = atomic_write(&path, &body) {
             fail!(ttStatus::TT_ERROR_DEVICE, "cannot record the card session at {}: {error}", path.display())
@@ -206,7 +218,11 @@ impl State {
         if let Err(error) = atomic_write(&path, &element.body()) {
             // The error already names the wedge; a marker that will not write is
             // reported beside it and the stall is still returned.
-            refuse!(ttStatus::TT_ERROR_DEVICE, "TT_ERROR_DEVICE: the wedge marker {} could not be written: {error}", path.display());
+            refuse!(
+                ttStatus::TT_ERROR_DEVICE,
+                "TT_ERROR_DEVICE: the wedge marker {} could not be written: {error}",
+                path.display()
+            );
         }
         Ok(path)
     }
@@ -408,7 +424,15 @@ mod tests {
     }
 
     fn status() -> WedgeStatus {
-        WedgeStatus { wait: "await_launch (ack)".into(), word: Some(0x4_152c), value: Some(0), generation: 903, tile: (1, 2), program: Some(0xa1b2c3d4), read: None }
+        WedgeStatus {
+            wait: "await_launch (ack)".into(),
+            word: Some(0x4_152c),
+            value: Some(0),
+            generation: 903,
+            tile: (1, 2),
+            program: Some(0xa1b2c3d4),
+            read: None,
+        }
     }
 
     #[test]
@@ -423,7 +447,11 @@ mod tests {
         assert!(body.contains("word 0x4152c\n"));
         assert!(body.contains("value 0x00000000\n"));
         // Atomic: no temp file survives a completed write.
-        let leftovers: Vec<_> = std::fs::read_dir(state.dir()).expect("dir").filter_map(|e| e.ok()).filter(|e| e.file_name().to_string_lossy().contains("tmp")).collect();
+        let leftovers: Vec<_> = std::fs::read_dir(state.dir())
+            .expect("dir")
+            .filter_map(|e| e.ok())
+            .filter(|e| e.file_name().to_string_lossy().contains("tmp"))
+            .collect();
         assert!(leftovers.is_empty(), "temp file left: {leftovers:?}");
         state.clear();
     }

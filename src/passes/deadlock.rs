@@ -51,7 +51,7 @@ fn expand_repeats(ops: Vec<Op>) -> Vec<Op> {
     let mut out = Vec::with_capacity(ops.len());
     let mut at = 0usize;
     while at < ops.len() {
-        match ops[at] {
+        match ops[at].clone() {
             Op::Repeat { len, count } => {
                 let end = at + 1 + usize::from(len);
                 let body = expand_repeats(ops[at + 1..end].to_vec());
@@ -176,7 +176,7 @@ impl Role {
 
     /// The op the role is about to run, if any.
     fn current(&self) -> Option<Op> {
-        self.ops.get(self.pc).copied()
+        self.ops.get(self.pc).cloned()
     }
 
     /// A register's value; `x0` is always zero.
@@ -546,10 +546,23 @@ impl Pace {
         }
         let mut sems = BTreeMap::new();
         for &(sem, value) in &m.sems {
-            let max = if u32::from(sem) == u32::from(crate::passes::lower::SEM_MATH_PACK) { 1 } else { tt_isa::arch::blackhole::sync::MAX_VALUE as u32 };
+            let max = if u32::from(sem) == u32::from(crate::passes::lower::SEM_MATH_PACK) {
+                1
+            } else {
+                tt_isa::arch::blackhole::sync::MAX_VALUE as u32
+            };
             sems.insert(sem, (u32::from(value), max));
         }
-        Self { cbs, sems, l1: m.l1_sem_init.iter().enumerate().map(|(i, value)| (m.l1_sem_base + 4 * u32::try_from(i).unwrap_or(0), (u32::from(*value), 1))).collect() }
+        Self {
+            cbs,
+            sems,
+            l1: m
+                .l1_sem_init
+                .iter()
+                .enumerate()
+                .map(|(i, value)| (m.l1_sem_base + 4 * u32::try_from(i).unwrap_or(0), (u32::from(*value), 1)))
+                .collect(),
+        }
     }
 
     fn l1(&self, at: u32) -> (u32, u32) {
@@ -617,7 +630,7 @@ fn waits(op: &Op) -> Option<Waits> {
 
 /// Would `op` give the blocked role what `waits` names?
 fn provides(waits: Waits, op: &Op) -> bool {
-    match (waits, *op) {
+    match (waits, op.clone()) {
         (Waits::Push(cb), Op::CbPush { cb: at, .. }) => cb == at.0,
         (Waits::Pop(cb), Op::CbPop { cb: at, .. }) => cb == at.0,
         (Waits::Post(sem), Op::SemPost { sem: at }) => sem == at,
@@ -645,7 +658,14 @@ fn next_provider(role: &Role, from: usize, waits: Waits) -> Option<(usize, bool)
 /// role and op that would provide it.
 type WaitEdge = (usize, usize, usize, bool, Waits);
 
-fn walk_cycle(current: usize, start: usize, edges: &[WaitEdge], path: &mut Vec<WaitEdge>, on_path: &mut Vec<usize>, out: &mut Vec<Vec<WaitEdge>>) {
+fn walk_cycle(
+    current: usize,
+    start: usize,
+    edges: &[WaitEdge],
+    path: &mut Vec<WaitEdge>,
+    on_path: &mut Vec<usize>,
+    out: &mut Vec<Vec<WaitEdge>>,
+) {
     for &edge in edges.iter().filter(|edge| edge.0 == current) {
         let next = edge.1;
         if next == start {
@@ -824,7 +844,8 @@ fn drive(m: &Kernel, reg_trips: u32) -> (bool, Vec<(Core, Option<Op>)>, Pace, Ve
             return (true, Vec::new(), pace, roles);
         }
         if !progress {
-            let blocked: Vec<(Core, Option<Op>)> = roles.iter().map(|r| (r.core, if r.done { None } else { r.current() })).collect();
+            let blocked: Vec<(Core, Option<Op>)> =
+                roles.iter().map(|r| (r.core, if r.done { None } else { r.current() })).collect();
             if std::env::var_os("SKAM_DEBUG").is_some() {
                 eprintln!("pace: {pace:?}");
                 for role in &roles {
@@ -926,13 +947,17 @@ fn check_niu_barriers(m: &Kernel) -> Result<(), ttStatus> {
                 }
                 Op::NiuReadsFlushed { issued: r, .. } => {
                     if core != Core::Reader || r != reg::S5 || pending {
-                        eprintln!("skamandros: NIU barrier deadlock: {core:?}: {op:?} counts an issue the NIU was never asked for, so its target never moves");
+                        eprintln!(
+                            "skamandros: NIU barrier deadlock: {core:?}: {op:?} counts an issue the NIU was never asked for, so its target never moves"
+                        );
                         return Err(ttStatus::TT_ERROR_CB_DEADLOCK);
                     }
                 }
                 Op::NiuWritesFlushed { issued: r, .. } => {
                     if core != Core::Writer || r != reg::S5 || pending {
-                        eprintln!("skamandros: NIU barrier deadlock: {core:?}: {op:?} counts an issue the NIU was never asked for, so its target never moves");
+                        eprintln!(
+                            "skamandros: NIU barrier deadlock: {core:?}: {op:?} counts an issue the NIU was never asked for, so its target never moves"
+                        );
                         return Err(ttStatus::TT_ERROR_CB_DEADLOCK);
                     }
                 }
@@ -974,7 +999,8 @@ const HEAVY_FIXTURES: &[&str] = &[
 fn the_recorded_fused_body_paces() {
     let text = std::fs::read_to_string("programs/gdn_fused_full.ir").expect("programs/gdn_fused_full.ir");
     let k = crate::kernel::Kernel::parse(&text).expect("parse");
-    crate::compile::compile_uncached(&k, crate::kernel::Target::Blackhole).expect("the recorded fused body must compile and pace");
+    crate::compile::compile_uncached(&k, crate::kernel::Target::Blackhole)
+        .expect("the recorded fused body must compile and pace");
 }
 
 /// The 64-token last chunk's chunked scan: its sub-chunk `loop` runs **one**
@@ -1006,8 +1032,12 @@ fn recorded_fixtures_pace_all() {
 fn pace_recorded(skip: &[&str]) {
     let mut refused = Vec::new();
     let mut checked = 0usize;
-    let mut entries: Vec<_> =
-        std::fs::read_dir("programs").expect("programs/").filter_map(|e| e.ok()).map(|e| e.path()).filter(|p| p.extension().is_some_and(|x| x == "ir")).collect();
+    let mut entries: Vec<_> = std::fs::read_dir("programs")
+        .expect("programs/")
+        .filter_map(|e| e.ok())
+        .map(|e| e.path())
+        .filter(|p| p.extension().is_some_and(|x| x == "ir"))
+        .collect();
     entries.sort();
     for path in entries {
         let name = path.file_name().and_then(|s| s.to_str()).unwrap_or("");
@@ -1040,12 +1070,12 @@ fn pace_recorded(skip: &[&str]) {
 mod tests {
     use super::*;
     use crate::dtype::DType;
-    use crate::kernel::{CbInfo, Op};
+    use crate::kernel::{Cb, Op};
     use crate::status::ttStatus;
 
     /// One CB of `len` pages.
-    fn new_cb(m: &mut Kernel, len: u16) -> crate::kernel::Cb {
-        m.cbs.push(CbInfo { dtype: DType::F32, page: [32, 32], len: len.into(), base: 0, page_bytes: 4096, iface_entry: 0 })
+    fn new_cb(m: &mut Kernel, len: u16) -> crate::kernel::CbId {
+        m.cbs.push(Cb { dtype: DType::F32, page: [32, 32], len: len.into(), base: 0, page_bytes: 4096, iface_entry: 0 })
     }
 
     /// A consumer that waits for a page its producer cannot publish until the

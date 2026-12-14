@@ -141,14 +141,20 @@ impl Kernel {
                         // runtime count, which spins for 2^32-1 trips. Refuse
                         // it however small the negative is.
                         let trips = parent.saturating_mul(u64::from(n as u32));
-                        return Err(format!("loop path {} has {trips} trips: bound {n} is negative", loop_path(&open, i, folded)));
+                        return Err(format!(
+                            "loop path {} has {trips} trips: bound {n} is negative",
+                            loop_path(&open, i, folded)
+                        ));
                     }
                     let trips = match folded {
                         Some(n) => parent.saturating_mul(n as u32 as u64),
                         None => parent,
                     };
                     if trips > MAX_LOOP_TRIPS {
-                        return Err(format!("loop path {} has {trips} trips, over the {MAX_LOOP_TRIPS} ceiling", loop_path(&open, i, folded)));
+                        return Err(format!(
+                            "loop path {} has {trips} trips, over the {MAX_LOOP_TRIPS} ceiling",
+                            loop_path(&open, i, folded)
+                        ));
                     }
                     open.push((i, folded, trips));
                 }
@@ -406,7 +412,15 @@ impl Fifo {
                 }
                 if self.at(cb).available() < asked {
                     let at = self.at(cb);
-                    eprintln!("verify: cb {} at op {} waits {asked}, available {}, received {}, acked {}, waited {}", cb.0, cb.0, at.available(), at.received, at.acked, at.waited);
+                    eprintln!(
+                        "verify: cb {} at op {} waits {asked}, available {}, received {}, acked {}, waited {}",
+                        cb.0,
+                        cb.0,
+                        at.available(),
+                        at.received,
+                        at.acked,
+                        at.waited
+                    );
                     return Err("a wait asks for a page that was never pushed");
                 }
                 self.at_mut(cb).waited += asked;
@@ -571,7 +585,7 @@ fn walk(k: &Kernel, ids: &[OpId], from: usize, to: usize, ends: &[usize], state:
 /// The pages a cb holds, from its declaration.
 fn cb_depth(k: &Kernel, cb: OpId) -> Result<i64, &'static str> {
     match *k.at(cb) {
-        Op::Cb { len, .. } => Ok(i64::from(len)),
+        Op::CbId { len, .. } => Ok(i64::from(len)),
         _ => Err("a circular-buffer operation names a value that is not a cb"),
     }
 }

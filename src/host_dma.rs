@@ -158,7 +158,10 @@ impl Device {
         let (page, base) = match self.interleaved_at(handle) {
             Some(layout) => (layout.page as usize, u64::from(layout.base)),
             None => {
-                refuse!(ttStatus::TT_ERROR_ARGUMENT, "mover_write_interleaved: handle {handle:#x} is not a live interleaved DRAM allocation (freed handles name nothing)");
+                refuse!(
+                    ttStatus::TT_ERROR_ARGUMENT,
+                    "mover_write_interleaved: handle {handle:#x} is not a live interleaved DRAM allocation (freed handles name nothing)"
+                );
             }
         };
         let channels = self.dram_channel_ids()?.len();
@@ -271,7 +274,10 @@ impl Device {
         let (page, base) = match self.interleaved_at(handle) {
             Some(layout) => (layout.page as usize, u64::from(layout.base)),
             None => {
-                refuse!(ttStatus::TT_ERROR_ARGUMENT, "mover_read_interleaved: handle {handle:#x} is not a live interleaved DRAM allocation (freed handles name nothing)");
+                refuse!(
+                    ttStatus::TT_ERROR_ARGUMENT,
+                    "mover_read_interleaved: handle {handle:#x} is not a live interleaved DRAM allocation (freed handles name nothing)"
+                );
             }
         };
         let channels = self.dram_channel_ids()?.len();
@@ -360,7 +366,16 @@ impl Device {
             // The `READ`s are still in flight; `HOST_WRITE` reads their L1
             // destinations, so the list must drain them first.
             entries.push([dm::op::WAIT, 0, 0, 0, 0, 0, 0, 0]);
-            entries.push([dm::op::HOST_WRITE, (host_at + staged_offset as u64) as u32, ((host_at + staged_offset as u64) >> 32) as u32, 0, staging_at as u32, take as u32, 0, 0]);
+            entries.push([
+                dm::op::HOST_WRITE,
+                (host_at + staged_offset as u64) as u32,
+                ((host_at + staged_offset as u64) >> 32) as u32,
+                0,
+                staging_at as u32,
+                take as u32,
+                0,
+                0,
+            ]);
             self.run_download_list(&entries, staged_offset, take, &mut out[out_at..out_at + take])?;
         }
         Ok(())
@@ -373,7 +388,13 @@ impl Device {
     /// which is after the mover's final `noc::wait`. `staged_offset` is the same
     /// value the list's `HOST_WRITE` used, so the copy cannot read a different
     /// chunk than the one the card just wrote.
-    fn run_download_list(&mut self, entries: &[[u32; 8]], staged_offset: usize, take: usize, out: &mut [u8]) -> Result<(), ttStatus> {
+    fn run_download_list(
+        &mut self,
+        entries: &[[u32; 8]],
+        staged_offset: usize,
+        take: usize,
+        out: &mut [u8],
+    ) -> Result<(), ttStatus> {
         let tile = self.movers.as_ref().ok_or(ttStatus::TT_ERROR_DEVICE)?.tile;
         let previous = self.selected_tile();
         self.select(tile);
@@ -391,7 +412,11 @@ impl Device {
         result?;
         let host = self.movers.as_ref().expect("a host buffer is allocated").host.as_slice();
         let Some(staged) = host.get(staged_offset..staged_offset.saturating_add(take)) else {
-            refuse!(ttStatus::TT_ERROR_DRAM_RANGE, "run_download_list: a {take}-byte body at staged offset {staged_offset} does not fit the {}-byte host DMA buffer", host.len());
+            refuse!(
+                ttStatus::TT_ERROR_DRAM_RANGE,
+                "run_download_list: a {take}-byte body at staged offset {staged_offset} does not fit the {}-byte host DMA buffer",
+                host.len()
+            );
         };
         out.copy_from_slice(staged);
         Ok(())
@@ -404,7 +429,12 @@ impl Device {
     fn mover_transfer(&mut self, dests: &[(u8, u64, usize)], bytes: &[u8]) -> Result<(), ttStatus> {
         let staged: usize = dests.iter().map(|d| d.2).sum();
         if staged != bytes.len() || dests.is_empty() {
-            refuse!(ttStatus::TT_ERROR_ARGUMENT, "mover_transfer: {} destination lengths total {staged} bytes for a {}-byte source", dests.len(), bytes.len());
+            refuse!(
+                ttStatus::TT_ERROR_ARGUMENT,
+                "mover_transfer: {} destination lengths total {staged} bytes for a {}-byte source",
+                dests.len(),
+                bytes.len()
+            );
         }
         // A trailing piece shorter than a 64-byte line cannot be an entry
         // (both sides must be congruent mod 64); it goes through the window.
@@ -437,7 +467,11 @@ impl Device {
             let movers = self.movers.as_mut().expect("started above");
             let host = movers.host.as_mut_slice();
             let Some(dst) = host.get_mut(..body) else {
-                refuse!(ttStatus::TT_ERROR_DRAM_RANGE, "mover_transfer: a {body}-byte body does not fit the {}-byte host DMA buffer", host.len());
+                refuse!(
+                    ttStatus::TT_ERROR_DRAM_RANGE,
+                    "mover_transfer: a {body}-byte body does not fit the {}-byte host DMA buffer",
+                    host.len()
+                );
             };
             dst.copy_from_slice(&bytes[..body]);
             // A store fence: the card reads this memory as DMA, not through
@@ -454,9 +488,21 @@ impl Device {
             let len = (body - done).min(room as usize);
             let staging = staging_at + done as u64;
             if (host & 63) != (staging & 63) {
-                refuse!(ttStatus::TT_ERROR_DRAM_RANGE, "mover_transfer: host address {host:#x} and staging address {staging:#x} are not 64-byte congruent");
+                refuse!(
+                    ttStatus::TT_ERROR_DRAM_RANGE,
+                    "mover_transfer: host address {host:#x} and staging address {staging:#x} are not 64-byte congruent"
+                );
             }
-            reads.push([dm::op::HOST_READ, host as u32, (host >> 32) as u32, 0, staging as u32, len as u32, 0, 0]);
+            reads.push([
+                dm::op::HOST_READ,
+                host as u32,
+                (host >> 32) as u32,
+                0,
+                staging as u32,
+                len as u32,
+                0,
+                0,
+            ]);
             done += len;
         }
         // The write: one entry per destination, each from where the read put
@@ -471,7 +517,16 @@ impl Device {
                     "mover_transfer: destination {channel}:{offset:#x} of {len} bytes starts at L1 {staging:#x}, which is not 16-byte congruent"
                 );
             }
-            writes.push([dm::op::WRITE, u32::from(channel), 0, offset as u32, staging as u32, len as u32, 0, 0]);
+            writes.push([
+                dm::op::WRITE,
+                u32::from(channel),
+                0,
+                offset as u32,
+                staging as u32,
+                len as u32,
+                0,
+                0,
+            ]);
             at += len;
         }
         let previous = self.selected_tile();
@@ -509,7 +564,11 @@ impl Device {
         if self.movers.as_ref().is_some_and(|movers| movers.running) {
             return Ok(());
         }
-        let host = if self.movers.is_some() { None } else { Some(self.host_dma_buffer(HOST_BYTES)?) };
+        let host = if self.movers.is_some() {
+            None
+        } else {
+            Some(self.host_dma_buffer(HOST_BYTES)?)
+        };
         let tile = match self.movers.as_ref() {
             Some(movers) => movers.tile,
             None => self.tile_at(0, 0)?,
@@ -531,7 +590,10 @@ impl Device {
                 self.movers = Some(Movers { tile, host, seq: 0, running: true });
             }
             (None, None) => {
-                refuse!(ttStatus::TT_ERROR_DEVICE, "start_movers: there is neither a mover node nor a host DMA buffer to give one");
+                refuse!(
+                    ttStatus::TT_ERROR_DEVICE,
+                    "start_movers: there is neither a mover node nor a host DMA buffer to give one"
+                );
             }
         }
         Ok(())
@@ -602,7 +664,12 @@ impl Device {
             return Ok(());
         }
         if entries.len() > dm::LIST_MAX as usize {
-            refuse!(ttStatus::TT_ERROR_ARGUMENT, "run_list: {} entries exceed the mover's {}-entry list", entries.len(), dm::LIST_MAX);
+            refuse!(
+                ttStatus::TT_ERROR_ARGUMENT,
+                "run_list: {} entries exceed the mover's {}-entry list",
+                entries.len(),
+                dm::LIST_MAX
+            );
         }
         let seq = {
             let movers = self.movers.as_mut().ok_or(ttStatus::TT_ERROR_DEVICE)?;
@@ -622,7 +689,12 @@ impl Device {
         self.wait_for(mover.at(dm::DONE), |done| done == seq)?;
         let error = self.read32(mover.at(dm::ERROR))?;
         if error != dm::error::NONE {
-            refuse!(ttStatus::TT_ERROR_DEVICE, "the {:?} mover refused a {} -entry list with error {error}", mover.core, entries.len());
+            refuse!(
+                ttStatus::TT_ERROR_DEVICE,
+                "the {:?} mover refused a {} -entry list with error {error}",
+                mover.core,
+                entries.len()
+            );
         }
         Ok(())
     }
@@ -633,7 +705,10 @@ impl Device {
 #[cfg(not(feature = "firmware"))]
 impl Device {
     pub(crate) fn mover_write_interleaved(&mut self, _handle: u64, _bytes: &[u8]) -> Result<(), ttStatus> {
-        refuse!(ttStatus::TT_ERROR_UNSUPPORTED, "mover_write_interleaved needs the device firmware, which this build does not have")
+        refuse!(
+            ttStatus::TT_ERROR_UNSUPPORTED,
+            "mover_write_interleaved needs the device firmware, which this build does not have"
+        )
     }
 
     pub(crate) fn mover_write_channel(&mut self, _channel: u8, _offset: u64, _bytes: &[u8]) -> Result<(), ttStatus> {
@@ -641,7 +716,10 @@ impl Device {
     }
 
     pub(crate) fn mover_read_interleaved(&mut self, _handle: u64, _out: &mut [u8]) -> Result<(), ttStatus> {
-        refuse!(ttStatus::TT_ERROR_UNSUPPORTED, "mover_read_interleaved needs the device firmware, which this build does not have")
+        refuse!(
+            ttStatus::TT_ERROR_UNSUPPORTED,
+            "mover_read_interleaved needs the device firmware, which this build does not have"
+        )
     }
 }
 
@@ -696,8 +774,16 @@ mod tests {
         let page = 4096usize;
         let room = 2 * page as u64 + 1000; // two whole pages, then a tail
         assert_eq!(download_pages_per_chunk(page, room), 2, "a chunk is whole pages, floored by the module's room");
-        assert_eq!(download_pages_per_chunk(page, page as u64 - 1), 0, "less than a page of room cannot form a chunk; the caller reads through the window");
-        assert_eq!(download_pages_per_chunk(page, 8 << 20), HOST_BYTES / page, "a bigger room is still bounded by one list's pinned buffer");
+        assert_eq!(
+            download_pages_per_chunk(page, page as u64 - 1),
+            0,
+            "less than a page of room cannot form a chunk; the caller reads through the window"
+        );
+        assert_eq!(
+            download_pages_per_chunk(page, 8 << 20),
+            HOST_BYTES / page,
+            "a bigger room is still bounded by one list's pinned buffer"
+        );
 
         let chunk = page * download_pages_per_chunk(page, room);
         let total = 7 * page;

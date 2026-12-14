@@ -24,7 +24,7 @@
 //! never minted, because this pass runs before the lowering that would mint it.
 //!
 //! A matmul operand must be `tf32` or `bf16` (`Kernel::check`'s matmul rule),
-//! and a `transpose` refuses `tf32` (it is a lane/`Dst` value), so the 32-bit
+//! and a `transpose` refuses `tf32` (it is a lane/`DstId` value), so the 32-bit
 //! spelling of `q @ kᵀ` is `%kt = transpose %k` on the `f32` page followed by
 //! `%t = cast %kt to tf32`. The transpose therefore sits *behind* an alias, and
 //! this pass follows it: it drops the transpose, points the cast at the
@@ -154,11 +154,7 @@ fn fuse_matmul_transpose_of(k: &Kernel) -> Result<Kernel, ttStatus> {
             *b_transpose = true;
         }
         dtype::renumber(&mut op, &map)?;
-        out.copy_shape_from(k, &mut op, &map)?;
         let new = out.push_id(OpKind::Virtual, op);
-        if let Some(name) = k.names.get(&id) {
-            out.names.insert(new, name.clone());
-        }
         map.insert(id, new);
     }
     Ok(out)
@@ -201,7 +197,6 @@ copy 32,32 %pout [0] = %bo [0]
         let Op::Matmul { b, b_transpose: true, .. } = *matmul else {
             panic!("the matmul carries the flag: {matmul:?}");
         };
-        assert_eq!(out.names.get(&b).map(String::as_str), Some("k"), "the matmul names the transpose's source");
         out.verify().expect("the rewritten program verifies");
     }
 

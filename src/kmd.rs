@@ -272,7 +272,11 @@ fn call<T>(fd: BorrowedFd<'_>, request: u64, arg: &mut T) -> std::io::Result<()>
     // struct this request number expects, and the driver only reads or writes
     // through it for the duration of the call.
     let rc = unsafe { libc::ioctl(fd.as_raw_fd(), request as Request, arg as *mut T) };
-    if rc < 0 { Err(std::io::Error::last_os_error()) } else { Ok(()) }
+    if rc < 0 {
+        Err(std::io::Error::last_os_error())
+    } else {
+        Ok(())
+    }
 }
 
 /// One mmap'd PCI BAR, unmapped on drop.
@@ -297,7 +301,16 @@ impl Bar {
         // SAFETY: a fresh mapping of a device file; the kernel validates `offset`
         // against its own table of mappable entities and fails rather than
         // handing back a bad pointer.
-        let ptr = unsafe { libc::mmap(std::ptr::null_mut(), len, libc::PROT_READ | libc::PROT_WRITE, libc::MAP_SHARED, fd.as_raw_fd(), offset as libc::off_t) };
+        let ptr = unsafe {
+            libc::mmap(
+                std::ptr::null_mut(),
+                len,
+                libc::PROT_READ | libc::PROT_WRITE,
+                libc::MAP_SHARED,
+                fd.as_raw_fd(),
+                offset as libc::off_t,
+            )
+        };
         if ptr == libc::MAP_FAILED {
             return Err(std::io::Error::last_os_error());
         }
@@ -560,26 +573,50 @@ impl Kmd {
 
         // A matching header is no evidence about the module that is loaded, so
         // ask the module itself before any struct below is handed to it.
-        let mut info = abi::GetDriverInfo { in_output_size_bytes: (std::mem::size_of::<abi::GetDriverInfo>() - 4) as u32, ..Default::default() };
+        let mut info = abi::GetDriverInfo {
+            in_output_size_bytes: (std::mem::size_of::<abi::GetDriverInfo>() - 4) as u32,
+            ..Default::default()
+        };
         call(fd.as_fd(), abi::GET_DRIVER_INFO, &mut info).map_err(|e| failed("asking the driver its ioctl version", e))?;
         if info.driver_version != API_VERSION {
-            refuse!(ttStatus::TT_ERROR_VERSION, "{} speaks tt-kmd ioctl API {}, but this build is written against {API_VERSION}", path.display(), info.driver_version);
+            refuse!(
+                ttStatus::TT_ERROR_VERSION,
+                "{} speaks tt-kmd ioctl API {}, but this build is written against {API_VERSION}",
+                path.display(),
+                info.driver_version
+            );
         }
 
-        let mut dev = abi::GetDeviceInfo { in_output_size_bytes: (std::mem::size_of::<abi::GetDeviceInfo>() - 4) as u32, ..Default::default() };
+        let mut dev = abi::GetDeviceInfo {
+            in_output_size_bytes: (std::mem::size_of::<abi::GetDeviceInfo>() - 4) as u32,
+            ..Default::default()
+        };
         call(fd.as_fd(), abi::GET_DEVICE_INFO, &mut dev).map_err(|e| failed("reading the device's identity", e))?;
         if dev.vendor_id != VENDOR_ID_TENSTORRENT {
-            refuse!(ttStatus::TT_ERROR_NOT_BLACKHOLE, "{path:?} is {:#06x}:{:#06x}, not a Tenstorrent device", dev.vendor_id, dev.device_id);
+            refuse!(
+                ttStatus::TT_ERROR_NOT_BLACKHOLE,
+                "{path:?} is {:#06x}:{:#06x}, not a Tenstorrent device",
+                dev.vendor_id,
+                dev.device_id
+            );
         }
         // A Quasar is a real identity the device layer knows, but the mapping
         // and bring-up below are Blackhole's: BAR0's aperture, its TLB array
         // and the ARC. Refuse it here rather than map a Quasar's BAR with the
         // wrong geometry.
         if dev.device_id == DEVICE_ID_QUASAR {
-            refuse!(ttStatus::TT_ERROR_UNSUPPORTED, "{path:?} is a Quasar; the tt-kmd path is Blackhole's, and Quasar bring-up exists only through the simulator for now");
+            refuse!(
+                ttStatus::TT_ERROR_UNSUPPORTED,
+                "{path:?} is a Quasar; the tt-kmd path is Blackhole's, and Quasar bring-up exists only through the simulator for now"
+            );
         }
         if dev.device_id != DEVICE_ID_BLACKHOLE {
-            refuse!(ttStatus::TT_ERROR_NOT_BLACKHOLE, "{path:?} is {:#06x}:{:#06x}, not a chip this build drives", dev.vendor_id, dev.device_id);
+            refuse!(
+                ttStatus::TT_ERROR_NOT_BLACKHOLE,
+                "{path:?} is {:#06x}:{:#06x}, not a chip this build drives",
+                dev.vendor_id,
+                dev.device_id
+            );
         }
         // BAR0 in both of the driver's views. The configuration array, the NIU's
         // configuration word and the ARC's doorbell registers are dword-only and
@@ -589,10 +626,18 @@ impl Kmd {
         // `TlbManager::configure_tlb` asks for `TlbMapping::WC` windows,
         // `tlb_manager.cpp:44`).
         let mappings = query_mappings(fd.as_fd(), 8).map_err(|e| failed("querying the BAR mappings", e))?;
-        let bar0 = Bar::new(fd.as_fd(), bar0_mapping(&mappings, abi::mapping_id::RESOURCE0_UC, &path, "BAR0 uncached", BAR0_BYTES)?, BAR0_BYTES as usize)
-            .map_err(|e| failed("mapping BAR0 uncached", e))?;
-        let bar0_wc = Bar::new(fd.as_fd(), bar0_mapping(&mappings, abi::mapping_id::RESOURCE0_WC, &path, "BAR0 write-combined", BAR0_BYTES)?, BAR0_BYTES as usize)
-            .map_err(|e| failed("mapping BAR0 write-combined", e))?;
+        let bar0 = Bar::new(
+            fd.as_fd(),
+            bar0_mapping(&mappings, abi::mapping_id::RESOURCE0_UC, &path, "BAR0 uncached", BAR0_BYTES)?,
+            BAR0_BYTES as usize,
+        )
+        .map_err(|e| failed("mapping BAR0 uncached", e))?;
+        let bar0_wc = Bar::new(
+            fd.as_fd(),
+            bar0_mapping(&mappings, abi::mapping_id::RESOURCE0_WC, &path, "BAR0 write-combined", BAR0_BYTES)?,
+            BAR0_BYTES as usize,
+        )
+        .map_err(|e| failed("mapping BAR0 write-combined", e))?;
         // Claim the card. The lock is advisory — it cannot stop `tt-smi` — but it
         // does stop a second `libskamandros`, which is the case a session can
         // control. Held until this descriptor closes, which is when tt-kmd frees
@@ -608,7 +653,11 @@ impl Kmd {
         let mut tlb = abi::AllocateTlb { in_size: 2 * 1024 * 1024, ..Default::default() };
         call(fd.as_fd(), abi::ALLOCATE_TLB, &mut tlb).map_err(|e| failed("allocating a TLB window", e))?;
         if tlb.out_id >= NUM_2MIB_WINDOWS {
-            refuse!(ttStatus::TT_ERROR_DEVICE, "the driver handed out TLB window {}, which is a 4 GiB window in BAR4; this driver maps BAR0 only", tlb.out_id);
+            refuse!(
+                ttStatus::TT_ERROR_DEVICE,
+                "the driver handed out TLB window {}, which is a 4 GiB window in BAR4; this driver maps BAR0 only",
+                tlb.out_id
+            );
         }
         // A third window for polling a launch's completion. The launch writes
         // its record through `tlb`, and a window's configuration also names
@@ -618,7 +667,11 @@ impl Kmd {
         let mut poll = abi::AllocateTlb { in_size: 2 * 1024 * 1024, ..Default::default() };
         call(fd.as_fd(), abi::ALLOCATE_TLB, &mut poll).map_err(|e| failed("allocating the poll's TLB window", e))?;
         if poll.out_id >= NUM_2MIB_WINDOWS {
-            refuse!(ttStatus::TT_ERROR_DEVICE, "the driver handed out poll TLB window {}, which is a 4 GiB window in BAR4; this driver maps BAR0 only", poll.out_id);
+            refuse!(
+                ttStatus::TT_ERROR_DEVICE,
+                "the driver handed out poll TLB window {}, which is a 4 GiB window in BAR4; this driver maps BAR0 only",
+                poll.out_id
+            );
         }
 
         Ok(Kmd { bar0, bar0_wc, fd, window: tlb.out_id, poll_window: poll.out_id })
@@ -656,19 +709,43 @@ impl Kmd {
         }
         if size > HUGE {
             // One buffer is one hugepage: metalium-rs's `HostBuffer::pin`.
-            refuse!(ttStatus::TT_ERROR_ALLOC_ZERO, "allocate_host_dma was asked for {size} bytes; one buffer is one 1 GiB hugepage");
+            refuse!(
+                ttStatus::TT_ERROR_ALLOC_ZERO,
+                "allocate_host_dma was asked for {size} bytes; one buffer is one 1 GiB hugepage"
+            );
         }
         let huge = size > PAGE;
-        let (len, extra, flags) = if huge { (HUGE, libc::MAP_HUGETLB | (30 << libc::MAP_HUGE_SHIFT), abi::pin::CONTIGUOUS) } else { (PAGE, 0, 0) };
+        let (len, extra, flags) = if huge {
+            (HUGE, libc::MAP_HUGETLB | (30 << libc::MAP_HUGE_SHIFT), abi::pin::CONTIGUOUS)
+        } else {
+            (PAGE, 0, 0)
+        };
         // SAFETY: an anonymous private mapping; nothing else refers to it.
-        let mapping =
-            unsafe { libc::mmap(std::ptr::null_mut(), len, libc::PROT_READ | libc::PROT_WRITE, libc::MAP_PRIVATE | libc::MAP_ANONYMOUS | libc::MAP_POPULATE | extra, -1, 0) };
+        let mapping = unsafe {
+            libc::mmap(
+                std::ptr::null_mut(),
+                len,
+                libc::PROT_READ | libc::PROT_WRITE,
+                libc::MAP_PRIVATE | libc::MAP_ANONYMOUS | libc::MAP_POPULATE | extra,
+                -1,
+                0,
+            )
+        };
         if mapping == libc::MAP_FAILED {
             let error = std::io::Error::last_os_error();
-            refuse!(ttStatus::TT_ERROR_ALLOC_ZERO, "pinning {size} bytes of host memory needs a 1 GiB hugepage ({error}); reserve some (nr_hugepages)");
+            refuse!(
+                ttStatus::TT_ERROR_ALLOC_ZERO,
+                "pinning {size} bytes of host memory needs a 1 GiB hugepage ({error}); reserve some (nr_hugepages)"
+            );
         }
         let buffer = mapping.cast::<u8>();
-        let mut arg = abi::PinPages { in_output_size_bytes: 16, in_flags: flags | abi::pin::NOC_DMA, in_virtual_address: buffer as u64, in_size: len as u64, ..Default::default() };
+        let mut arg = abi::PinPages {
+            in_output_size_bytes: 16,
+            in_flags: flags | abi::pin::NOC_DMA,
+            in_virtual_address: buffer as u64,
+            in_size: len as u64,
+            ..Default::default()
+        };
         if let Err(error) = call(self.fd.as_fd(), abi::PIN_PAGES, &mut arg) {
             // SAFETY: mapped above and not yet shared.
             unsafe { libc::munmap(mapping, len) };
@@ -697,7 +774,11 @@ impl Kmd {
     pub fn bar0_write(&self, offset: u64, bytes: &[u8]) -> Result<(), ttStatus> {
         let end = offset.checked_add(bytes.len() as u64).ok_or(ttStatus::TT_ERROR_BAR0_OVERFLOW)?;
         if end > BAR0_BYTES {
-            refuse!(ttStatus::TT_ERROR_BAR0_NOT_DECODED, "a BAR0 write of {} bytes at {offset:#x} ends at {end:#x}, past the {BAR0_BYTES:#x}-byte BAR0", bytes.len());
+            refuse!(
+                ttStatus::TT_ERROR_BAR0_NOT_DECODED,
+                "a BAR0 write of {} bytes at {offset:#x} ends at {end:#x}, past the {BAR0_BYTES:#x}-byte BAR0",
+                bytes.len()
+            );
         }
         self.bar0.write(offset as usize, bytes);
         Ok(())
@@ -707,7 +788,11 @@ impl Kmd {
     pub fn bar0_read(&self, offset: u64, out: &mut [u8]) -> Result<(), ttStatus> {
         let end = offset.checked_add(out.len() as u64).ok_or(ttStatus::TT_ERROR_BAR0_OVERFLOW)?;
         if end > BAR0_BYTES {
-            refuse!(ttStatus::TT_ERROR_BAR0_NOT_DECODED, "a BAR0 read of {} bytes at {offset:#x} ends at {end:#x}, past the {BAR0_BYTES:#x}-byte BAR0", out.len());
+            refuse!(
+                ttStatus::TT_ERROR_BAR0_NOT_DECODED,
+                "a BAR0 read of {} bytes at {offset:#x} ends at {end:#x}, past the {BAR0_BYTES:#x}-byte BAR0",
+                out.len()
+            );
         }
         self.bar0.read(offset as usize, out);
         Ok(())
@@ -724,7 +809,11 @@ impl Kmd {
     pub fn window_write(&self, offset: u64, bytes: &[u8]) -> Result<(), ttStatus> {
         let end = offset.checked_add(bytes.len() as u64).ok_or(ttStatus::TT_ERROR_BAR0_OVERFLOW)?;
         if end > BAR0_BYTES {
-            refuse!(ttStatus::TT_ERROR_BAR0_NOT_DECODED, "a window write of {} bytes at {offset:#x} ends at {end:#x}, past the {BAR0_BYTES:#x}-byte aperture", bytes.len());
+            refuse!(
+                ttStatus::TT_ERROR_BAR0_NOT_DECODED,
+                "a window write of {} bytes at {offset:#x} ends at {end:#x}, past the {BAR0_BYTES:#x}-byte aperture",
+                bytes.len()
+            );
         }
         if std::env::var_os("SKAM_UC_WINDOW").is_some() {
             self.bar0.write_window(offset as usize, bytes);
@@ -740,7 +829,11 @@ impl Kmd {
     pub fn window_read(&self, offset: u64, out: &mut [u8]) -> Result<(), ttStatus> {
         let end = offset.checked_add(out.len() as u64).ok_or(ttStatus::TT_ERROR_BAR0_OVERFLOW)?;
         if end > BAR0_BYTES {
-            refuse!(ttStatus::TT_ERROR_BAR0_NOT_DECODED, "a window read of {} bytes at {offset:#x} ends at {end:#x}, past the {BAR0_BYTES:#x}-byte aperture", out.len());
+            refuse!(
+                ttStatus::TT_ERROR_BAR0_NOT_DECODED,
+                "a window read of {} bytes at {offset:#x} ends at {end:#x}, past the {BAR0_BYTES:#x}-byte aperture",
+                out.len()
+            );
         }
         self.bar0_wc.read_window(offset as usize, out);
         Ok(())
@@ -754,8 +847,16 @@ impl Kmd {
     /// write covers one tile, which is the card's whole protocol, so a launch
     /// across a grid is covered on the tile named here only.
     pub fn hold_on_close(&self, x: u8, y: u8, address: u64, value: u32) -> Result<(), ttStatus> {
-        let mut arg =
-            abi::SetNocCleanup { argsz: std::mem::size_of::<abi::SetNocCleanup>() as u32, enabled: 1, x, y, noc: 0, addr: address, data: u64::from(value), ..Default::default() };
+        let mut arg = abi::SetNocCleanup {
+            argsz: std::mem::size_of::<abi::SetNocCleanup>() as u32,
+            enabled: 1,
+            x,
+            y,
+            noc: 0,
+            addr: address,
+            data: u64::from(value),
+            ..Default::default()
+        };
         call(self.fd.as_fd(), abi::SET_NOC_CLEANUP, &mut arg).map_err(|e| failed("registering the close-time cleanup write", e))
     }
 }

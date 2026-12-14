@@ -92,11 +92,7 @@ impl Unroll<'_> {
                 other => {
                     let mut op = other.clone();
                     dtype::renumber(&mut op, map)?;
-                    self.out.copy_shape_from(self.old, &mut op, map)?;
                     let new = self.out.push_id(OpKind::Virtual, op);
-                    if let Some(name) = self.old.names.get(id) {
-                        self.out.names.insert(new, name.clone());
-                    }
                     map.insert(*id, new);
                     at += 1;
                 }

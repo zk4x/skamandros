@@ -1,18 +1,18 @@
 // Copyright (C) 2026 zk4x
 // SPDX-License-Identifier: Apache-2.0
 
-//! The four `Dst` locks, placed on the virtual IR.
+//! The four `DstId` locks, placed on the virtual IR.
 //!
-//! The math thread and the packer share the `Dst` register file, and tt-metal
+//! The math thread and the packer share the `DstId` register file, and tt-metal
 //! gives them four circular-buffer operations: `tile_regs_acquire` (math takes it back),
 //! `tile_regs_commit` (math hands its section over), `tile_regs_wait` (the
 //! packer waits for that section) and `tile_regs_release` (the packer hands
-//! `Dst` back). They are [`Op::MathLock`], [`Op::MathUnlock`], [`Op::PackLock`]
+//! `DstId` back). They are [`Op::MathLock`], [`Op::MathUnlock`], [`Op::PackLock`]
 //! and [`Op::PackUnlock`] here.
 //!
 //! Placement is lazy, as in zyx's `tt_lock_dst`: the math cone opens at its
 //! first compute op, the packer replaces it at a store to a cb, and a cone
-//! that never packs emits no lock at all (a load into `Dst` that only the math
+//! that never packs emits no lock at all (a load into `DstId` that only the math
 //! thread reads needs no circular-buffer operation). A cone is the section's live range, so it
 //! spans the loop bodies that write it: `MathLock` goes before the first write
 //! -- for an accumulation, before the reduction loop -- and `MathUnlock` with
@@ -20,7 +20,7 @@
 //! `tile_regs_acquire` / `tile_regs_commit` / `tile_regs_wait` /
 //! `tile_regs_release` around a block
 //! (`programming_examples/long_matmul/kernels/compute/compute.cpp`). A loop
-//! boundary only gives `Dst` back when the packer already holds it.
+//! boundary only gives `DstId` back when the packer already holds it.
 
 use crate::kernel::{Kernel, OpId, OpKind};
 use crate::op::Op;
@@ -32,8 +32,8 @@ enum State {
     Pack,
 }
 
-/// Does `op` run on the math thread and write `Dst`? A `load` unpacks into
-/// `Dst` on the unpack thread, a store to an accumulator writes it in place,
+/// Does `op` run on the math thread and write `DstId`? A `load` unpacks into
+/// `DstId` on the unpack thread, a store to an accumulator writes it in place,
 /// and the eltwise ops write it only when their value is a tile: every compute
 /// role also carries the scalar arithmetic of the loop indices and page
 /// offsets, and a scalar `mul` is not the start of a section.
@@ -42,31 +42,40 @@ fn is_math(k: &Kernel, id: OpId, op: &Op) -> bool {
         Op::Matmul { .. } | Op::Sum { .. } | Op::Max { .. } => true,
         Op::Store { buffer, .. } => matches!(*k.at(buffer), Op::Acc { .. }),
         Op::FillCb { .. } => true,
-        Op::Cast { .. } | Op::Unary { .. } | Op::Binary { .. } | Op::Select { .. } | Op::Transpose { .. } => k.shape(id) == crate::dtype::RegShape::Tile,
+        Op::Cast { .. } | Op::Unary { .. } | Op::Binary { .. } | Op::Select { .. } | Op::Transpose { .. } => {
+            k.shape(id) == crate::dtype::RegShape::Tile
+        }
         _ => false,
     }
 }
 
-/// Does `op` drain `Dst` to a cb page? That is the packer's work; the
+/// Does `op` drain `DstId` to a cb page? That is the packer's work; the
 /// reserve/push around it belong to the same cone.
 fn is_pack(k: &Kernel, op: &Op) -> bool {
     match *op {
         Op::Reserve { .. } | Op::Push { .. } => true,
-        Op::Store { buffer, .. } => matches!(*k.at(buffer), Op::Cb { .. }),
+        Op::Store { buffer, .. } => matches!(*k.at(buffer), Op::CbId { .. }),
         Op::FillCb { .. } => true,
         _ => false,
     }
 }
 
 /// Whether a loop bound is a comparison cast to i32: a zero-or-one-trip body,
-/// the program's branch. It is not a `Dst` section boundary -- both sides of a
+/// the program's branch. It is not a `DstId` section boundary -- both sides of a
 /// branch pack the same section, exactly as tt-metal's `if (last_out)` bodies
 /// do inside the k loop.
 fn is_branch(k: &Kernel, bound: OpId) -> bool {
     if let Op::Cast { src, .. } = *k.at(bound) {
         return matches!(
             *k.at(src),
-            Op::Binary { op: crate::dtype::BOp::Cmplt | crate::dtype::BOp::Cmpgt | crate::dtype::BOp::Cmpge | crate::dtype::BOp::Eq | crate::dtype::BOp::NotEq, .. }
+            Op::Binary {
+                op: crate::dtype::BOp::Cmplt
+                    | crate::dtype::BOp::Cmpgt
+                    | crate::dtype::BOp::Cmpge
+                    | crate::dtype::BOp::Eq
+                    | crate::dtype::BOp::NotEq,
+                ..
+            }
         );
     }
     false
@@ -82,14 +91,14 @@ impl Kernel {
         let mut pending: Option<OpId> = None;
         // The loop bodies enclosing the current op, innermost last.
         let mut loops: Vec<OpId> = Vec::new();
-        // Loop starts whose body packs: each iteration releases `Dst` through the
+        // Loop starts whose body packs: each iteration releases `DstId` through the
         // pack, so each iteration must take it again at the body's top. A cone that
         // opened before the loop has its `MathLock` there and would otherwise post
         // on every trip without an acquire, which takes `SEM_MATH_PACK` past its
         // one-token maximum.
         let mut relock: Vec<OpId> = Vec::new();
         // Whether a compute op has run since the last pack. A program that only
-        // copies (unpack straight to pack) has none, and needs no `Dst` lock.
+        // copies (unpack straight to pack) has none, and needs no `DstId` lock.
         let mut has_math = false;
         // `(at, op)` insertions; applied from the back so positions stay valid.
         let mut edits: Vec<(OpId, Op)> = Vec::new();
@@ -115,7 +124,7 @@ impl Kernel {
                     loops.push(id);
                 }
                 Op::VirtLoop { .. } => {
-                    // A loop boundary releases `Dst` if the packer holds it, but it
+                    // A loop boundary releases `DstId` if the packer holds it, but it
                     // does not end a cone that has not packed yet: tt-metal puts
                     // `tile_regs_acquire` before the reduction loop and
                     // `tile_regs_commit` after it, so the accumulator stays the
@@ -166,7 +175,7 @@ impl Kernel {
                             State::Unlocked => {
                                 // A cone that has done no compute is a straight
                                 // unpack -> pack copy; its page is already ordered
-                                // by the cb operations, so it takes no `Dst` lock.
+                                // by the cb operations, so it takes no `DstId` lock.
                                 if has_math {
                                     // A cone that opened at or before a loop which
                                     // packs per trip has relocked at the loop's top
@@ -227,7 +236,7 @@ impl Kernel {
                     } else if is_math(self, id, op) {
                         has_math = true;
                         match state {
-                            // The get is the packer's release: `Dst` is ours again.
+                            // The get is the packer's release: `DstId` is ours again.
                             // A lock is only worth taking if this cone packs.
                             State::Pack => {
                                 edits.push((id, Op::PackUnlock));
@@ -245,7 +254,7 @@ impl Kernel {
                 _ => {}
             }
         }
-        // A loop that packs inside its body gives `Dst` back every iteration, so it
+        // A loop that packs inside its body gives `DstId` back every iteration, so it
         // must take it again at the top of every iteration. Without this a cone
         // opened before the loop posts once per trip while the packer's get is the
         // only release, and the one-token `SEM_MATH_PACK` overflows (ttsim:

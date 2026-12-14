@@ -11,7 +11,7 @@
 
 use crate::dtype::{BOp, UOp};
 use crate::dtype::{DType, Dim, Span, span_operands};
-use crate::kernel::{CbId, DstId, LRegId, OpId, ShapeId};
+use crate::kernel::{CbId, DstId, LRegId, OpId};
 
 /// Which part of `SrcB` the FPU broadcasts to every row of `SrcA`'s face.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -97,19 +97,34 @@ pub enum ElwOp {
 }
 
 /// One operation of the kernel: a machine variant or a virtual one.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Op {
     // ---- machine half: what the roles execute ----
-    /// `SFPLOAD`: `Dst` row into a lane register.
-    Sfpload { lreg: LRegId, reg: DstId, at: u32, dtype: DType },
-    /// `SFPSTORE`: lane register into a `Dst` row.
-    Sfpstore { lreg: LRegId, reg: DstId, at: u32, dtype: DType },
+    /// `SFPLOAD`: `DstId` row into a lane register.
+    Sfpload {
+        lreg: LRegId,
+        reg: DstId,
+        at: u32,
+        dtype: DType,
+    },
+    /// `SFPSTORE`: lane register into a `DstId` row.
+    Sfpstore {
+        lreg: LRegId,
+        reg: DstId,
+        at: u32,
+        dtype: DType,
+    },
     /// `SFPLOADI` twice: the two halves of `bits` into every lane of `lreg`.
     LaneConst { lreg: LRegId, bits: u32 },
     /// One unary SFPU instruction; the operand is a lane register.
     UnarySfp { op: UnarySfpOp, a: LRegId, d: LRegId },
     /// One binary SFPU instruction; both operands are lane registers.
-    BinarySfp { op: BinarySfpOp, a: LRegId, b: LRegId, d: LRegId },
+    BinarySfp {
+        op: BinarySfpOp,
+        a: LRegId,
+        b: LRegId,
+        d: LRegId,
+    },
     /// `SFPMOV`: one lane into another, unchanged.
     SfpMov { a: LRegId, d: LRegId },
     /// `SFPABS`: the magnitude of `a`. `mod1` 0 negates a two's complement
@@ -132,7 +147,12 @@ pub enum Op {
     /// `SFPSHFT`: `d = a` shifted by the amount in `amount`'s lane. `mod1` 2
     /// is the arithmetic (sign-extending) right shift; without it the shift is
     /// logical.
-    SfpShft { mod1: u32, amount: LRegId, a: LRegId, d: LRegId },
+    SfpShft {
+        mod1: u32,
+        amount: LRegId,
+        a: LRegId,
+        d: LRegId,
+    },
     /// `SFPSETCC`: set the lane condition mask from `a`. It writes no lane, so
     /// the op has no destination: `VD` is only the backdoor-load gate, and the
     /// encoder passes 0 there.
@@ -149,7 +169,13 @@ pub enum Op {
     /// "negate the addend" (`a * b - c`), the form the hardware uses for a
     /// bare multiply; a negated *product* is a `SfpMov` in the complement-sign
     /// form, since the instruction has no mode for it.
-    SfpMad { mod1: u32, a: LRegId, b: LRegId, c: LRegId, d: LRegId },
+    SfpMad {
+        mod1: u32,
+        a: LRegId,
+        b: LRegId,
+        c: LRegId,
+        d: LRegId,
+    },
     /// `SFPSTOCHRND`: `a` to a small integer, keeping `mod1`'s range, with
     /// `round`'s rounding.
     SfpStochRnd { mod1: u32, a: LRegId, d: LRegId },
@@ -204,7 +230,14 @@ pub enum Op {
     /// `unit` is the unpacker: 0 `SrcA`, 1 `SrcB`.
     UnpacrNopSetDvalid { unit: u8 },
     /// `SETADCZW`: which face the unpacker reads next.
-    Setadczw { u0: bool, u1: bool, z0: Option<u32>, z1: Option<u32>, w0: Option<u32>, w1: Option<u32> },
+    Setadczw {
+        u0: bool,
+        u1: bool,
+        z0: Option<u32>,
+        z1: Option<u32>,
+        w0: Option<u32>,
+        w1: Option<u32>,
+    },
     /// `SETADCX`: the element run the unpacker walks.
     Setadcx { unit: u8, first: u32, count: u32 },
     /// `SETADCXX`: the element run the unpacker walks, as the instruction
@@ -213,7 +246,7 @@ pub enum Op {
     /// unpacks from a replay (`llk_unpack_AB_matmul_init_`'s
     /// `TT_SETADCXX`, `llk_unpack_AB_matmul.h:270-281`).
     SetadcxWord { unit: u8, first: u32, count: u32 },
-    /// `MVMUL`: `Dst` rows starting at `at` accumulate `SrcA * SrcB`.
+    /// `MVMUL`: `DstId` rows starting at `at` accumulate `SrcA * SrcB`.
     Mvmul {
         reg: DstId,
         at: u32,
@@ -234,7 +267,7 @@ pub enum Op {
         /// reader cannot be told from one that only hands a bank back.
         src_banks: u8,
     },
-    /// `ELWADD`/`ELWSUB`/`ELWMUL` over eight `Dst` rows.
+    /// `ELWADD`/`ELWSUB`/`ELWMUL` over eight `DstId` rows.
     Elw {
         op: ElwOp,
         bcast: Bcast,
@@ -246,7 +279,7 @@ pub enum Op {
         clear: u32,
         /// The `Src` banks this instruction reads, in `clear`'s encoding.
         src_banks: u8,
-        /// `dest_accum_en`: add this pass into the `Dst` rows instead of
+        /// `dest_accum_en`: add this pass into the `DstId` rows instead of
         /// overwriting them, which is how a multiply's fidelity phases add up
         /// (`llk_math_eltwise_binary_broadcast.h:41-45`).
         accum: bool,
@@ -274,20 +307,20 @@ pub enum Op {
         /// The `Src` banks this instruction reads, in `clear_dvalid`'s encoding.
         src_banks: u8,
     },
-    /// `MOVD2B`: `Dst` into `SrcB`.
+    /// `MOVD2B`: `DstId` into `SrcB`.
     Movd2b {
         use_dst32b_lo: bool,
         src_row: u32,
         addr_mod: u32,
         move4_rows: bool,
-        /// Quasar's `transpose` bit: write the `Dst` rows into `SrcB` columns.
+        /// Quasar's `transpose` bit: write the `DstId` rows into `SrcB` columns.
         /// Blackhole has no such field — it transposes with `TRNSPSRCB` — so
         /// that encoder ignores it.
         transpose: bool,
         reg: DstId,
         at: u32,
     },
-    /// `MOVB2D`: `SrcB` into `Dst`.
+    /// `MOVB2D`: `SrcB` into `DstId`.
     Movb2d {
         use_dst32b_lo: bool,
         src_row: u32,
@@ -308,9 +341,21 @@ pub enum Op {
     /// the wide arm transposes the high halves only (`lower.rs`). The op stays
     /// for the exact low-half path when that gets a merge of its own.
     #[allow(dead_code)]
-    Movb2a { src_a_row: u32, addr_mod: u32, move4_rows: bool, src_b_row: u32 },
-    /// `MOVA2D`: `SrcA` rows into `Dst` rows.
-    Mova2d { use_dst32b_lo: bool, src_row: u32, addr_mod: u32, move8_rows: bool, reg: DstId, at: u32 },
+    Movb2a {
+        src_a_row: u32,
+        addr_mod: u32,
+        move4_rows: bool,
+        src_b_row: u32,
+    },
+    /// `MOVA2D`: `SrcA` rows into `DstId` rows.
+    Mova2d {
+        use_dst32b_lo: bool,
+        src_row: u32,
+        addr_mod: u32,
+        move8_rows: bool,
+        reg: DstId,
+        at: u32,
+    },
     /// `TRNSPSRCB`: transpose the 16x16 block in `SrcB` rows 16..31 in place.
     Trnspsrcb,
     /// `ZEROSRC`: write zeros (or negative infinity) over the source banks.
@@ -318,18 +363,31 @@ pub enum Op {
     /// `SingleBankMatrixUnit`, `bank_mask` its `BothBanks`, and the last two
     /// are `src_mask`'s two bits. tt-metal's `TTI_ZEROSRC(0, 1, 0, 1)` clears
     /// the current `SrcA` bank.
-    Zerosrc { zero_val: bool, write_mode: bool, bank_mask: bool, clear_src_b: bool, clear_src_a: bool },
-    /// `ALU_ACC_CTRL`: the `Dst` width the Matrix Unit and the moves address.
+    Zerosrc {
+        zero_val: bool,
+        write_mode: bool,
+        bank_mask: bool,
+        clear_src_b: bool,
+        clear_src_a: bool,
+    },
+    /// `ALU_ACC_CTRL`: the `DstId` width the Matrix Unit and the moves address.
     AluAccCtrl { fp32: bool, zero_flag_src: bool },
     /// `ALU_FORMAT_SPEC_REG0_SrcA`, through the override bit.
     ///
     /// `format` is the ISA's `DataFormat` number: `0` fp32, `4` tf32, `5`
-    /// bf16. The transpose switches between them because a 32-bit `Dst` element
+    /// bf16. The transpose switches between them because a 32-bit `DstId` element
     /// is transposed as two 16-bit halves.
     SrcAFormat { format: u32 },
-    /// `SETRWC`: the `SrcA`/`SrcB`/`Dst` row counters and the fidelity phase.
-    Setrwc { src_a: u32, src_b: u32, dst: u32, flip_src_a: bool, flip_src_b: bool, dst_cr: bool },
-    /// `INCRWC`: advance the `SrcA`/`SrcB`/`Dst` row counters. tt-metal reaches
+    /// `SETRWC`: the `SrcA`/`SrcB`/`DstId` row counters and the fidelity phase.
+    Setrwc {
+        src_a: u32,
+        src_b: u32,
+        dst: u32,
+        flip_src_a: bool,
+        flip_src_b: bool,
+        dst_cr: bool,
+    },
+    /// `INCRWC`: advance the `SrcA`/`SrcB`/`DstId` row counters. tt-metal reaches
     /// the same state with `SETRWC(CR_B, +8)`, which this IR cannot spell (the
     /// counter values are four-bit, and 16 does not fit); the ISA has the
     /// dedicated increment, and `SrcBVal` is only four bits wide.
@@ -353,11 +411,11 @@ pub enum Op {
     /// tt-metal's transpose predicate
     /// (`llk_math_transpose_dest.h:179`): wait until `SrcA` and `SrcB` are
     /// published to the Matrix Unit, and the `SFPU`/Matrix pipelines before it
-    /// have drained. The unpack-to-`Dst` arm has no unpack that fills either
+    /// have drained. The unpack-to-`DstId` arm has no unpack that fills either
     /// bank, so the dummy `SET_DVALID` publications are asynchronous to the
     /// math thread and the first move must wait for them.
     WaitSrcValid,
-    /// The base `Dst` register an unpack writes to.
+    /// The base `DstId` register an unpack writes to.
     Setdst { reg: DstId },
     /// `ZEROACC` with `CLR_ALL`: tt-metal's
     /// `TTI_ZEROACC(p_zeroacc::CLR_ALL, is_fp32_dest_acc_en, 0, ADDR_MOD_1, 0)`
@@ -368,7 +426,7 @@ pub enum Op {
     /// tile. Only used when the fill's region is the whole bank.
     ZeroaccAll,
     /// `ZEROACC` with `CLR_HALF`: the same clear on the active half of a
-    /// 16-bit `Dst` (`dest_offset_id % 2` is the `where` operand). Only used
+    /// 16-bit `DstId` (`dest_offset_id % 2` is the `where` operand). Only used
     /// when the fill's region is exactly one half; `reg` is the region's first
     /// slot, the half being its slot index over half the bank.
     ZeroaccHalf { reg: DstId },
@@ -377,7 +435,7 @@ pub enum Op {
     /// register, `tile << 6`, into `DEST_TARGET_REG_CFG_MATH_Offset`
     /// (`cmath_common.h:263-284`, `llk_math_matmul.h:996`). The value is an
     /// address the allocator has to be able to rewrite, so the op names the
-    /// `Dst` rather than carrying a number.
+    /// `DstId` rather than carrying a number.
     SetDstTarget { reg: DstId },
     /// The packer's L1 destination on Quasar: the page [`Op::CbReserve`]
     /// reserved, named as a buffer-descriptor tile index rather than the
@@ -394,10 +452,10 @@ pub enum Op {
     /// L1-accumulate mode decide. `l1_acc` is `Pack_L1_Acc`: the pack adds into
     /// the destination page instead of overwriting it.
     SetPackConfig { dtype: DType, mask: PackMask, l1_acc: bool },
-    /// `DEST_TARGET_REG_CFG_PACK_SEC0_Offset`: the `Dst` register and row the
+    /// `DEST_TARGET_REG_CFG_PACK_SEC0_Offset`: the `DstId` register and row the
     /// next pack reads its first row from.
     SetPackOffset { reg: DstId, at: u32 },
-    /// `PACR` per four `Dst` rows.
+    /// `PACR` per four `DstId` rows.
     PackRows { rows: u32, last: bool },
     /// The unpacker's L1 source: the page [`Op::CbWait`] waited for, at
     /// `offset` bytes past the cb's read pointer, plus `extra` 16-byte units
@@ -405,7 +463,12 @@ pub enum Op {
     /// unpack reads -- tt-metal's `get_tile_l1_byte_address`, `fifo_rd_ptr +
     /// fifo_page_size * tile_index` (`cb_api.h:143-151`), where `tile_index` is
     /// `matmul_tiles`' run-time argument, not a constant.
-    QuasarUnpackBase { cb: CbId, unit: u8, offset: u32, extra: Option<u8> },
+    QuasarUnpackBase {
+        cb: CbId,
+        unit: u8,
+        offset: u32,
+        extra: Option<u8>,
+    },
     /// `SETDMAREG`: stage a 32-bit GPR value into the `Config` bank's
     /// `NewValue` half-register pair (`ResultHalfReg`), `high` selecting the
     /// upper 16 bits. The instruction word is built from `value` and pushed
@@ -603,7 +666,7 @@ pub enum Op {
     /// A shape: its members are the term values, in dimension order. A term is
     /// any value of the index dtype, so a shape may be symbolic; an extent that
     /// is fixed (a tile, a cb page) is a `[Dim; 2]` on the op that owns it.
-    Shape(ShapeId),
+    Shape(Box<[OpId]>),
     /// A tensor parameter in DRAM, with its logical shape.
     /// A tensor parameter: `shape` is its element count, which the caller's
     /// DRAM buffer holds. Where the pages live is the launch's business: a
@@ -616,15 +679,15 @@ pub enum Op {
     /// carries (the shape `0` in the text form). Its shape is the empty one.
     Variable { dtype: DType },
     /// A CB cb in L1: a page shape and the number of pages. Its CB id is its
-    /// own `OpId`; the machine side names the cb by [`crate::kernel::Cb`].
-    Cb {
+    /// own `OpId`; the machine side names the cb by [`crate::kernel::CbId`].
+    CbId {
         dtype: DType,
         /// One page's shape: a tile, a row or a column.
         page: [Dim; 2],
         /// Pages in the cb.
         len: Dim,
     },
-    /// A named accumulator: one `Dst` region that `matmul`, `sum`/`max` and
+    /// A named accumulator: one `DstId` region that `matmul`, `sum`/`max` and
     /// `store_to` write, read back by `store_to` into a buffer. It is mutable —
     /// the whole point of it is that a K loop adds into the same rows, and a
     /// reduce's fold accumulates — and it starts unspecified: a program that
@@ -705,7 +768,13 @@ pub enum Op {
     ///
     /// Both sides are the same buffer, so no destination is named; a fan-out
     /// that has to land in a different buffer aliases it first.
-    Expand { src: OpId, offset: OpId, pages: OpId, span: Span, from: Span },
+    Expand {
+        src: OpId,
+        offset: OpId,
+        pages: OpId,
+        span: Span,
+        from: Span,
+    },
     /// `expand_pull`: the receiver-pull analog of `expand`. Same shape —
     /// the same buffer, page index, page count, span and leader pick — but the
     /// page moves by the receivers reading it out of the leaders' L1 instead of
@@ -713,7 +782,13 @@ pub enum Op {
     /// multicast the 4-byte arrival flag, and the credit protocol is
     /// unchanged: only the page-sized multicast becomes receiver-side
     /// unicast reads.
-    ExpandPull { src: OpId, offset: OpId, pages: OpId, span: Span, from: Span },
+    ExpandPull {
+        src: OpId,
+        offset: OpId,
+        pages: OpId,
+        span: Span,
+        from: Span,
+    },
     /// `roll %a <span> by [dx, dy]`: the page each core in `span` holds moves
     /// to `core + (dx, dy)`. One unicast per cell.
     ///
@@ -735,10 +810,10 @@ pub enum Op {
     /// second index.
     /// `load` into a fresh register, or into an accumulator when `into` is
     /// set: `load 32,32 %acc = %interm [p]` is tt-metal's `copy_tile` — the
-    /// page is unpacked into the accumulator's `Dst` rows, so the Matrix
+    /// page is unpacked into the accumulator's `DstId` rows, so the Matrix
     /// Unit's next `matmul` accumulates onto the running total a previous
     /// k-block left in L1 (`bmm_large_block_zm.cpp:56-68`). The page is a
-    /// value's worth of `Dst`, exactly as a fresh load's is.
+    /// value's worth of `DstId`, exactly as a fresh load's is.
     Load {
         buffer: OpId,
         offset: OpId,
@@ -789,7 +864,7 @@ pub enum Op {
     /// An elementwise `max`/`min` written back into an accumulator:
     /// `%acc = maximum %acc %x` (tt-metal's `binary_max_tile(reg, prev, reg)`,
     /// `compute_common.hpp:255-303`). It has no result value: the accumulator's
-    /// own `Dst` segment is written, so its liveness extends across a loop.
+    /// own `DstId` segment is written, so its liveness extends across a loop.
     AccBinary { op: BOp, acc: OpId, x: OpId },
     /// Branchless select: `cond ? if_true : if_false`. `cond` is a `bool`; the
     /// two values have the same dtype and the result has their shape.
@@ -850,17 +925,17 @@ pub enum Op {
     /// `pop %cb`: the page just consumed is released.
     Pop { cb: OpId, n: Dim },
     /// The four below are the compiler's, not the language's: `lock_dst` places
-    /// them on the `Dst` sections it finds, the printer names them in a dump,
+    /// them on the `DstId` sections it finds, the printer names them in a dump,
     /// and the parser has no word for any of them. A program that wrote one
-    /// would be describing another program's `Dst` semaphores.
+    /// would be describing another program's `DstId` semaphores.
     ///
-    /// The math thread takes `Dst` back from the packer.
+    /// The math thread takes `DstId` back from the packer.
     MathLock,
-    /// The math thread hands its `Dst` section to the packer.
+    /// The math thread hands its `DstId` section to the packer.
     MathUnlock,
-    /// The packer waits for the math thread's `Dst` section.
+    /// The packer waits for the math thread's `DstId` section.
     PackLock,
-    /// The packer hands `Dst` back to the math thread.
+    /// The packer hands `DstId` back to the math thread.
     PackUnlock,
 }
 
@@ -869,10 +944,13 @@ pub enum Op {
 impl Op {
     /// The `idx`-th operand, in the order [`Op::parameters`] walks them.
     pub fn param_at(&self, idx: usize) -> Option<OpId> {
+        if let Op::Shape(terms) = self {
+            return terms.get(idx).copied();
+        }
         match *self {
             Op::Const { .. }
             | Op::Variable { .. }
-            | Op::Cb { .. }
+            | Op::CbId { .. }
             | Op::Acc { .. }
             | Op::EndLoop
             | Op::EndReader
@@ -888,14 +966,41 @@ impl Op {
             Op::VirtLoop { bound, .. } => [bound].get(idx).copied(),
             Op::Copy { dst, src, dst_offset, src_offset, span, .. } => {
                 let p = span_operands(span);
-                [Some(dst), Some(src), Some(dst_offset), Some(src_offset), p[0], p[1], p[2], p[3]].get(idx).copied().flatten()
+                [
+                    Some(dst),
+                    Some(src),
+                    Some(dst_offset),
+                    Some(src_offset),
+                    p[0],
+                    p[1],
+                    p[2],
+                    p[3],
+                ]
+                .get(idx)
+                .copied()
+                .flatten()
             }
             // The coordinates a span names are values like any other, so they
             // are walked in field order after the buffer.
             Op::Expand { src, offset, pages, span, from } | Op::ExpandPull { src, offset, pages, span, from } => {
                 let s = span_operands(span);
                 let f = span_operands(from);
-                [Some(src), Some(offset), Some(pages), s[0], s[1], s[2], s[3], f[0], f[1], f[2], f[3]].get(idx).copied().flatten()
+                [
+                    Some(src),
+                    Some(offset),
+                    Some(pages),
+                    s[0],
+                    s[1],
+                    s[2],
+                    s[3],
+                    f[0],
+                    f[1],
+                    f[2],
+                    f[3],
+                ]
+                .get(idx)
+                .copied()
+                .flatten()
             }
             Op::Roll { src, span, by } => {
                 let s = span_operands(span);
@@ -933,7 +1038,7 @@ impl Op {
         match self {
             Op::Const { .. }
             | Op::Variable { .. }
-            | Op::Cb { .. }
+            | Op::CbId { .. }
             | Op::Acc { .. }
             | Op::EndLoop
             | Op::EndReader
@@ -943,7 +1048,7 @@ impl Op {
             | Op::PackLock
             | Op::PackUnlock
             | Op::GridCoord { .. } => ParamsMut::Empty,
-            Op::Shape(_) => ParamsMut::Empty,
+            Op::Shape(terms) => ParamsMut::Slice(terms.iter_mut()),
             Op::Param { shape, .. } => ParamsMut::One(Some(shape)),
             Op::Grid { x, y } => ParamsMut::Two(Some(x), Some(y)),
             Op::VirtLoop { bound, .. } => ParamsMut::One(Some(bound)),
@@ -1033,7 +1138,7 @@ impl Op {
     }
 
     pub(crate) const fn cb(dtype: DType, page: [Dim; 2], len: Dim) -> Op {
-        Op::Cb { dtype: dtype, page: page, len: len }
+        Op::CbId { dtype: dtype, page: page, len: len }
     }
 
     pub(crate) const fn cmdbuf_wr_reg(buffer: u8, register: u8, value: u8) -> Op {
@@ -1052,7 +1157,16 @@ impl Op {
         Op::Copy { dst: dst, src: src, dst_offset: dst_offset, src_offset: src_offset, shape: shape, span: span }
     }
 
-    pub(crate) const fn elw(op: ElwOp, bcast: Bcast, addr_mod: u32, clear: u32, src_banks: u8, accum: bool, reg: DstId, at: u32) -> Op {
+    pub(crate) const fn elw(
+        op: ElwOp,
+        bcast: Bcast,
+        addr_mod: u32,
+        clear: u32,
+        src_banks: u8,
+        accum: bool,
+        reg: DstId,
+        at: u32,
+    ) -> Op {
         Op::Elw { op: op, bcast: bcast, addr_mod: addr_mod, clear: clear, src_banks: src_banks, accum: accum, reg: reg, at: at }
     }
 
@@ -1068,8 +1182,24 @@ impl Op {
         Op::Gapool { flip_src_b: flip_src_b, flip_src_a: flip_src_a, addr_mod: addr_mod, reg: reg, at: at, src_banks: src_banks }
     }
 
-    pub(crate) const fn gmpool(flip_src_b: bool, flip_src_a: bool, addr_mod: u32, arg_max: u32, reg: DstId, at: u32, src_banks: u8) -> Op {
-        Op::Gmpool { flip_src_b: flip_src_b, flip_src_a: flip_src_a, addr_mod: addr_mod, arg_max: arg_max, reg: reg, at: at, src_banks: src_banks }
+    pub(crate) const fn gmpool(
+        flip_src_b: bool,
+        flip_src_a: bool,
+        addr_mod: u32,
+        arg_max: u32,
+        reg: DstId,
+        at: u32,
+        src_banks: u8,
+    ) -> Op {
+        Op::Gmpool {
+            flip_src_b: flip_src_b,
+            flip_src_a: flip_src_a,
+            addr_mod: addr_mod,
+            arg_max: arg_max,
+            reg: reg,
+            at: at,
+            src_banks: src_banks,
+        }
     }
 
     pub(crate) const fn i_arith(op: IOp, d: u8, a: u8, b: u8) -> Op {
@@ -1117,19 +1247,74 @@ impl Op {
     }
 
     pub(crate) const fn mova2d(use_dst32b_lo: bool, src_row: u32, addr_mod: u32, move8_rows: bool, reg: DstId, at: u32) -> Op {
-        Op::Mova2d { use_dst32b_lo: use_dst32b_lo, src_row: src_row, addr_mod: addr_mod, move8_rows: move8_rows, reg: reg, at: at }
+        Op::Mova2d {
+            use_dst32b_lo: use_dst32b_lo,
+            src_row: src_row,
+            addr_mod: addr_mod,
+            move8_rows: move8_rows,
+            reg: reg,
+            at: at,
+        }
     }
 
-    pub(crate) const fn movb2d(use_dst32b_lo: bool, src_row: u32, addr_mod: u32, move8_rows: bool, move4_rows: bool, reg: DstId, at: u32) -> Op {
-        Op::Movb2d { use_dst32b_lo: use_dst32b_lo, src_row: src_row, addr_mod: addr_mod, move8_rows: move8_rows, move4_rows: move4_rows, reg: reg, at: at }
+    pub(crate) const fn movb2d(
+        use_dst32b_lo: bool,
+        src_row: u32,
+        addr_mod: u32,
+        move8_rows: bool,
+        move4_rows: bool,
+        reg: DstId,
+        at: u32,
+    ) -> Op {
+        Op::Movb2d {
+            use_dst32b_lo: use_dst32b_lo,
+            src_row: src_row,
+            addr_mod: addr_mod,
+            move8_rows: move8_rows,
+            move4_rows: move4_rows,
+            reg: reg,
+            at: at,
+        }
     }
 
-    pub(crate) const fn movd2b(use_dst32b_lo: bool, src_row: u32, addr_mod: u32, move4_rows: bool, transpose: bool, reg: DstId, at: u32) -> Op {
-        Op::Movd2b { use_dst32b_lo: use_dst32b_lo, src_row: src_row, addr_mod: addr_mod, move4_rows: move4_rows, transpose: transpose, reg: reg, at: at }
+    pub(crate) const fn movd2b(
+        use_dst32b_lo: bool,
+        src_row: u32,
+        addr_mod: u32,
+        move4_rows: bool,
+        transpose: bool,
+        reg: DstId,
+        at: u32,
+    ) -> Op {
+        Op::Movd2b {
+            use_dst32b_lo: use_dst32b_lo,
+            src_row: src_row,
+            addr_mod: addr_mod,
+            move4_rows: move4_rows,
+            transpose: transpose,
+            reg: reg,
+            at: at,
+        }
     }
 
-    pub(crate) const fn mvmul(reg: DstId, at: u32, addr_mod: u32, flip_a: bool, flip_b: bool, b_transpose: bool, src_banks: u8) -> Op {
-        Op::Mvmul { reg: reg, at: at, addr_mod: addr_mod, flip_a: flip_a, flip_b: flip_b, b_transpose: b_transpose, src_banks: src_banks }
+    pub(crate) const fn mvmul(
+        reg: DstId,
+        at: u32,
+        addr_mod: u32,
+        flip_a: bool,
+        flip_b: bool,
+        b_transpose: bool,
+        src_banks: u8,
+    ) -> Op {
+        Op::Mvmul {
+            reg: reg,
+            at: at,
+            addr_mod: addr_mod,
+            flip_a: flip_a,
+            flip_b: flip_b,
+            b_transpose: b_transpose,
+            src_banks: src_banks,
+        }
     }
 
     pub(crate) const fn niu_writes_flushed(acked: i32, issued: u8, outstanding: i32) -> Op {
@@ -1304,8 +1489,22 @@ impl Op {
         Op::UnarySfp { op: op, a: a, d: d }
     }
 
-    pub(crate) const fn unpack_config(unit: u8, to_src: bool, dtype: DType, haloize: bool, add_dest_cntr: bool, ch1_z_stride: u32) -> Op {
-        Op::UnpackConfig { unit: unit, to_src: to_src, dtype: dtype, haloize: haloize, add_dest_cntr: add_dest_cntr, ch1_z_stride: ch1_z_stride }
+    pub(crate) const fn unpack_config(
+        unit: u8,
+        to_src: bool,
+        dtype: DType,
+        haloize: bool,
+        add_dest_cntr: bool,
+        ch1_z_stride: u32,
+    ) -> Op {
+        Op::UnpackConfig {
+            unit: unit,
+            to_src: to_src,
+            dtype: dtype,
+            haloize: haloize,
+            add_dest_cntr: add_dest_cntr,
+            ch1_z_stride: ch1_z_stride,
+        }
     }
 
     pub(crate) const fn unpacr(unit: u8, count: u32, flip: bool, addr_mode: u8) -> Op {
@@ -1321,7 +1520,13 @@ impl Op {
     }
 
     pub(crate) const fn zerosrc(zero_val: bool, write_mode: bool, bank_mask: bool, clear_src_b: bool, clear_src_a: bool) -> Op {
-        Op::Zerosrc { zero_val: zero_val, write_mode: write_mode, bank_mask: bank_mask, clear_src_b: clear_src_b, clear_src_a: clear_src_a }
+        Op::Zerosrc {
+            zero_val: zero_val,
+            write_mode: write_mode,
+            bank_mask: bank_mask,
+            clear_src_b: clear_src_b,
+            clear_src_a: clear_src_a,
+        }
     }
 }
 

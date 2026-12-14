@@ -107,7 +107,11 @@ pub unsafe extern "C" fn ttCompile(text: *const c_char, len: usize, out: *mut *m
     }
     unsafe { *out = std::ptr::null_mut() };
     if text.is_null() || len == 0 {
-        return fail_reason(ttStatus::TT_ERROR_ARGUMENT, err, &format!("ttCompile: the program text is null or empty (text null: {}, len {len})", text.is_null()));
+        return fail_reason(
+            ttStatus::TT_ERROR_ARGUMENT,
+            err,
+            &format!("ttCompile: the program text is null or empty (text null: {}, len {len})", text.is_null()),
+        );
     }
     let bytes = unsafe { std::slice::from_raw_parts(text as *const u8, len) };
     let Ok(source) = std::str::from_utf8(bytes) else {
@@ -158,7 +162,11 @@ pub unsafe extern "C" fn ttModuleUnload(module: *mut ttModule, err: *mut *mut c_
     }
     match modules().remove(&(module as usize)) {
         Some(_) => ttStatus::TT_OK,
-        None => fail_reason(ttStatus::TT_ERROR_MODULE, err, &format!("ttModuleUnload: {module:p} is not a live module (already unloaded or not from this library)")),
+        None => fail_reason(
+            ttStatus::TT_ERROR_MODULE,
+            err,
+            &format!("ttModuleUnload: {module:p} is not a live module (already unloaded or not from this library)"),
+        ),
     }
 }
 
@@ -256,7 +264,11 @@ pub unsafe extern "C" fn ttMemAlloc(bytes: usize, page: usize, addr: *mut u64, e
     }
     unsafe { *addr = 0 };
     if bytes == 0 || page == 0 {
-        return fail_reason(ttStatus::TT_ERROR_ARGUMENT, err, &format!("ttMemAlloc: bytes {bytes} and page {page} must both be non-zero"));
+        return fail_reason(
+            ttStatus::TT_ERROR_ARGUMENT,
+            err,
+            &format!("ttMemAlloc: bytes {bytes} and page {page} must both be non-zero"),
+        );
     }
     match runtime::alloc(bytes, page) {
         Ok(at) => {
@@ -346,15 +358,27 @@ pub unsafe extern "C" fn ttLaunch(module: *mut ttModule, params: *const u64, npa
     if params.is_null() && nparams != 0 {
         return fail_reason(ttStatus::TT_ERROR_ARGUMENT, err, &format!("ttLaunch: params is null with nparams {nparams}"));
     }
-    let addresses = if nparams == 0 { &[][..] } else { unsafe { std::slice::from_raw_parts(params, nparams) } };
+    let addresses = if nparams == 0 {
+        &[][..]
+    } else {
+        unsafe { std::slice::from_raw_parts(params, nparams) }
+    };
     let modules = modules();
     let Some(m) = lookup_module(&modules, module) else {
-        return fail_reason(ttStatus::TT_ERROR_MODULE, err, &format!("ttLaunch: {module:p} is not a live module (already unloaded or not from this library)"));
+        return fail_reason(
+            ttStatus::TT_ERROR_MODULE,
+            err,
+            &format!("ttLaunch: {module:p} is not a live module (already unloaded or not from this library)"),
+        );
     };
     // The count is the caller's contract, not the device's business: refuse it
     // before anything is touched.
     if m.params.len() != addresses.len() {
-        return fail_reason(ttStatus::TT_ERROR_ARGUMENT, err, &format!("ttLaunch: the program declares {} parameters, the launch passed {}", m.params.len(), addresses.len()));
+        return fail_reason(
+            ttStatus::TT_ERROR_ARGUMENT,
+            err,
+            &format!("ttLaunch: the program declares {} parameters, the launch passed {}", m.params.len(), addresses.len()),
+        );
     }
     // Each tensor argument must hold the parameter it binds: the declaration
     // and the allocation are known here and nowhere else (an address carries
@@ -504,10 +528,22 @@ pub unsafe extern "C" fn ttEnqueueLaunch(
         return fail_reason(ttStatus::TT_ERROR_ARGUMENT, err, "ttEnqueueLaunch: module is null");
     }
     if (params.is_null() && nparams != 0) || (wait.is_null() && nwait != 0) || event_out.is_null() {
-        return fail_reason(ttStatus::TT_ERROR_ARGUMENT, err, "ttEnqueueLaunch: a null pointer with a non-zero count, or a null event_out");
+        return fail_reason(
+            ttStatus::TT_ERROR_ARGUMENT,
+            err,
+            "ttEnqueueLaunch: a null pointer with a non-zero count, or a null event_out",
+        );
     }
-    let addresses = if nparams == 0 { &[][..] } else { unsafe { std::slice::from_raw_parts(params, nparams) } };
-    let handles = if nwait == 0 { &[][..] } else { unsafe { std::slice::from_raw_parts(wait, nwait) } };
+    let addresses = if nparams == 0 {
+        &[][..]
+    } else {
+        unsafe { std::slice::from_raw_parts(params, nparams) }
+    };
+    let handles = if nwait == 0 {
+        &[][..]
+    } else {
+        unsafe { std::slice::from_raw_parts(wait, nwait) }
+    };
     let mut events = Vec::with_capacity(handles.len());
     for handle in handles {
         let Some(event) = event_of(*handle) else {
@@ -523,7 +559,11 @@ pub unsafe extern "C" fn ttEnqueueLaunch(
         return fail_reason(
             ttStatus::TT_ERROR_ARGUMENT,
             err,
-            &format!("ttEnqueueLaunch: the program declares {} parameters, the launch passed {}", m.params.len(), addresses.len()),
+            &format!(
+                "ttEnqueueLaunch: the program declares {} parameters, the launch passed {}",
+                m.params.len(),
+                addresses.len()
+            ),
         );
     }
     // The same capacity contract as `ttLaunch`: the enqueue path must not be a
@@ -582,7 +622,11 @@ pub unsafe extern "C" fn ttWaitForEvents(events: *const *mut ttEvent, count: usi
     if events.is_null() && count != 0 {
         return fail_reason(ttStatus::TT_ERROR_ARGUMENT, err, "ttWaitForEvents: events is null");
     }
-    let handles = if count == 0 { &[][..] } else { unsafe { std::slice::from_raw_parts(events, count) } };
+    let handles = if count == 0 {
+        &[][..]
+    } else {
+        unsafe { std::slice::from_raw_parts(events, count) }
+    };
     for handle in handles {
         let Some(event) = event_of(*handle) else {
             return fail_reason(ttStatus::TT_ERROR_ARGUMENT, err, "ttWaitForEvents: an event is null or released");

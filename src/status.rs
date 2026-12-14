@@ -180,7 +180,7 @@ pub enum ttStatus {
     // -- Machine IR verification ----------------------------------------------
     /// A lane register an op names does not exist.
     TT_ERROR_LANE_REGISTER = 80,
-    /// A `Dst` row an op names is past the last tile.
+    /// A `DstId` row an op names is past the last tile.
     TT_ERROR_DST_ROW = 81,
     /// A semaphore an op names does not exist.
     TT_ERROR_SEMAPHORE = 82,
@@ -219,7 +219,7 @@ pub enum ttStatus {
     TT_ERROR_MOVER_PROGRAM = 95,
 
     // -- Allocation ------------------------------------------------------------
-    /// A value needs a `Dst` slot and every slot is live.
+    /// A value needs a `DstId` slot and every slot is live.
     TT_ERROR_DST_SLOTS_EXHAUSTED = 96,
 
     // -- Encoding --------------------------------------------------------------
@@ -346,14 +346,14 @@ pub enum ttStatus {
     /// entry, or a mask that contradicts the specification (holes in the middle,
     /// or more columns than the part has).
     TT_ERROR_TELEMETRY = 152,
-    /// A bf16 value has to cross the `Dst` boundary into or out of a 32-bit
-    /// element. The unpacker cannot widen bf16 into a 32-bit `Dst`, and a 16-bit
-    /// `Dst` cannot pack `f32`/`i32` (`Unpackers/FormatConversion.md`,
+    /// A bf16 value has to cross the `DstId` boundary into or out of a 32-bit
+    /// element. The unpacker cannot widen bf16 into a 32-bit `DstId`, and a 16-bit
+    /// `DstId` cannot pack `f32`/`i32` (`Unpackers/FormatConversion.md`,
     /// `tt_llk_*/common/inc/cunpack_common.h` and `cpack_common.h`), so the
     /// conversion was refused here until the `SrcA` route landed.
     ///
     /// **Reserved, no longer produced:** `lower`'s load path now
-    /// takes a bf16 page into a 32-bit `Dst` through `SrcA` and `MOVA2D` (the
+    /// takes a bf16 page into a 32-bit `DstId` through `SrcA` and `MOVA2D` (the
     /// move tt-lang's `copy_tile` makes for `typecast bf16 -> f32`), which is
     /// an exact widening. The code stays only because ABI v1's error table
     /// already publishes it.
@@ -361,16 +361,16 @@ pub enum ttStatus {
     /// `matmul`'s operands or its accumulator's dtype are not a pair the Matrix
     /// Unit's `Src` path takes: both operands must be `f32` or `bf16` and equal,
     /// the accumulator must be `f32` or `bf16`, and `f32` operands cannot
-    /// accumulate into a 16-bit `Dst` (the `Src` format would be TF32 and the
+    /// accumulate into a 16-bit `DstId` (the `Src` format would be TF32 and the
     /// bank 16-bit).
     TT_ERROR_MATMUL_DTYPE = 154,
     /// An accumulator is `bf16` while some other value in the module forces the
-    /// 32-bit `Dst`: the bank is one width, and the Matrix Unit would then
+    /// 32-bit `DstId`: the bank is one width, and the Matrix Unit would then
     /// accumulate in FP32, not at the `bf16` the accumulator names.
     TT_ERROR_MATMUL_ACCUM_WIDE = 155,
     /// A `matmul` operand is not a `load` value. The Matrix Unit reads
     /// `SrcA`/`SrcB`, which the unpacker fills straight from a CB page; a value
-    /// the datapath computed lives in `Dst` and has no page to unpack.
+    /// the datapath computed lives in `DstId` and has no page to unpack.
     TT_ERROR_MATMUL_OPERAND = 156,
     /// A machine `MVMUL` names an address-modifier entry the Matrix Unit does
     /// not have (three bits on Blackhole).
@@ -378,7 +378,7 @@ pub enum ttStatus {
     /// A `SETRWC` counter value does not fit its four-bit field.
     TT_ERROR_SETRWC = 159,
     /// A `matmul`'s destination is not an `acc` value. The Matrix Unit writes a
-    /// `Dst` tile that is named once and accumulated into; an immutable value or
+    /// `DstId` tile that is named once and accumulated into; an immutable value or
     /// a buffer has no accumulator to write.
     TT_ERROR_MATMUL_ACC = 160,
     /// An `acc` is declared with a shape other than `1,32`, `32,1`, `1,1` or
@@ -393,11 +393,11 @@ pub enum ttStatus {
     /// Only a fill from a constant is implemented; a tile value moving into an
     /// accumulator needs the SFPU to walk both tiles.
     TT_TODO_ACC_STORE = 164,
-    /// A machine `SFPSTORE` names an odd `Dst` row. The store's
+    /// A machine `SFPSTORE` names an odd `DstId` row. The store's
     /// `dest_reg_addr` names a row pair and the hardware refuses an odd one.
     TT_ERROR_DST_ROW_ODD = 165,
     /// A reduce's destination is not an `acc` value. A reduce folds into a
-    /// named `Dst` tile, which is accumulated into and packed out.
+    /// named `DstId` tile, which is accumulated into and packed out.
     TT_ERROR_REDUCE_ACC = 166,
     /// A reduce's operand is not a `load` page. The folding happens on the Src
     /// path, from an L1 page, never from a computed register value.
@@ -441,7 +441,7 @@ pub enum ttStatus {
     /// pool is a free list with no spill slot — a role's program has no frame —
     /// so a deeper expression is refused rather than reusing a live register.
     TT_ERROR_REGISTERS_EXHAUSTED = 179,
-    /// A 32-bit `Dst` is packed into a `bf16` page.
+    /// A 32-bit `DstId` is packed into a `bf16` page.
     ///
     /// **Retired, no longer produced:** the packer's early
     /// conversion is written now (`pack_fmt_conv_mode=0x105`, tt-metal's
@@ -453,7 +453,7 @@ pub enum ttStatus {
 
     // -- Remaining unimplemented forms -----------------------------------------
     /// A `bool` parameter (or a `bool` variable) reaches the verifier: a `bool`
-    /// is a `Dst`-register element, and a parameter has no page to load it from.
+    /// is a `DstId`-register element, and a parameter has no page to load it from.
     TT_TODO_BOOL_PARAMETER = 181,
     /// A `bool` buffer reaches the verifier: a `buffer` is an L1 cb of pages,
     /// and a `bool` page has no layout this build can place.
@@ -487,7 +487,7 @@ pub enum ttStatus {
     /// and a cb may end holding up to its own depth (a producer one page
     /// ahead of its consumer is a pipeline, not a leak).
     TT_ERROR_CB_UNBALANCED = 189,
-    /// `transpose` in a 16-bit `Dst` module: the lowering transcribed is
+    /// `transpose` in a 16-bit `DstId` module: the lowering transcribed is
     /// tt-metal's 32-bit `transpose_dest_32b`, whose format switching has no
     /// 16-bit counterpart here yet.
     TT_TODO_TRANSPOSE = 190,
