@@ -535,6 +535,7 @@ fn prepare(k: &Kernel, data_base: u32) -> Result<(Plan, MachineKernel, Alloc), t
                     let reg = m.dsts.push(DstInfo {
                         dtype,
                         shape: [32, 32],
+                        row: 0,
                     });
                     fill_reg = Some(reg);
                     reg
@@ -542,7 +543,7 @@ fn prepare(k: &Kernel, data_base: u32) -> Result<(Plan, MachineKernel, Alloc), t
             };
             place.insert(id, reg);
             while usize::from(m.lregs.len()) < usize::from(crate::alloc::LREGS) {
-                m.lregs.push(dtype);
+                m.lregs.push(crate::kernel::LReg { dtype, index: 0 });
             }
             lreg.insert(id, (LReg(0), LReg(1)));
             continue;
@@ -555,6 +556,7 @@ fn prepare(k: &Kernel, data_base: u32) -> Result<(Plan, MachineKernel, Alloc), t
             regs.push(m.dsts.push(DstInfo {
                 dtype,
                 shape: [32, 32],
+                        row: 0,
             }));
         }
         place.insert(id, regs[0]);
@@ -565,7 +567,7 @@ fn prepare(k: &Kernel, data_base: u32) -> Result<(Plan, MachineKernel, Alloc), t
         // the output of every row body, with 2..7 as the scratch the bodies
         // name (an `exp2` or a reciprocal needs all six).
         while usize::from(m.lregs.len()) < usize::from(crate::alloc::LREGS) {
-            m.lregs.push(dtype);
+            m.lregs.push(crate::kernel::LReg { dtype, index: 0 });
         }
         lreg.insert(id, (LReg(0), LReg(1)));
     }
@@ -693,8 +695,8 @@ fn prepare(k: &Kernel, data_base: u32) -> Result<(Plan, MachineKernel, Alloc), t
     }
     m.mcast = vec![crate::mir::McastSite::default(); plan.expand.len()];
     m.grid = crate::compile::grid_terms(k)?;
-    m.params = crate::compile::parameter_kinds(k);
-    plan.arg_block = crate::mover::arg_blocks(&m.params);
+    m.launch_params = crate::compile::parameter_kinds(k);
+    plan.arg_block = crate::mover::arg_blocks(&m.launch_params);
     // The cbs are placed *before* the walk: a mover that names a page's L1
     // address (a copy whose index is read out of a page) needs it here, and the
     // cb set is already final — the program's cbs, the ones page and the
@@ -1230,7 +1232,7 @@ fn lower_with(k: &Kernel, data_base: u32, target: Target) -> Result<MachineKerne
                 let (_, limit) = *COMPUTE_PAIRS
                     .get(depth)
                     .ok_or(ttStatus::TT_TODO_LOOP_DEPTH)?;
-                compute_loop_at.push(m.ops.len());
+                compute_loop_at.push(m.len());
                 if branch_bound(k, bound) {
                     for role in [Core::Unpack, Core::Math, Core::Pack] {
                         let mut ops = Vec::new();
@@ -3376,8 +3378,8 @@ fn lower_with(k: &Kernel, data_base: u32, target: Target) -> Result<MachineKerne
                 // its unpacks and its products.
                 // The per-face path writes its own address modifiers inside
                 // the tile; the MOP's are tt-metal's init-time table.
-                let programmed = m.ops.iter().any(|(c, op)| {
-                    *c == Core::Unpack && matches!(op, MirOp::Replay { index: 0, .. })
+                let programmed = m.iter().any(|(c, op)| {
+                    c == Core::Unpack && matches!(op, MirOp::Replay { index: 0, .. })
                 });
                 // The address modifiers are a per-block state, written here
                 // and not at the program's head: an eltwise or lane op between
@@ -3397,7 +3399,7 @@ fn lower_with(k: &Kernel, data_base: u32, target: Target) -> Result<MachineKerne
                     // (`MOPExpander.md`, "Configuration"). tt-metal's own init
                     // is per block, before the k loop
                     // (`llk_unpack_AB_matmul.h:285`, `llk_math_matmul.h:866`).
-                    let start = m.ops.len();
+                    let start = m.len();
                     let lofi = dt_a.is_packed() && dt_b.is_packed();
                     let phases = matmul_fidelity_phases(dt_a, dt_b);
                     matmul_configure_mop(&mut m, b_transpose, lofi, phases)?;
@@ -3411,8 +3413,10 @@ fn lower_with(k: &Kernel, data_base: u32, target: Target) -> Result<MachineKerne
                     let step = b_n > 1;
                     let tile_units = cb_page_bytes(&m, cb_b)? / 16;
                     matmul_configure_unpack_mop(&mut m, tile_units, step)?;
-                    let cfg: Vec<_> = m.ops.drain(start..).collect();
-                    m.ops.splice(0..0, cfg);
+                    let cfg = m.drain_from(start);
+                    let rest = m.take_ops();
+                    m.splice_at(0, cfg);
+                    m.push_many(rest);
                 }
                 let page_bytes_a = cb_page_bytes(&m, cb_a)?;
                 let page_bytes_b = cb_page_bytes(&m, cb_b)?;
@@ -4324,8 +4328,8 @@ fn lower_with(k: &Kernel, data_base: u32, target: Target) -> Result<MachineKerne
 fn hoist_pack_config(m: &mut MachineKernel) {
     let mut current: Option<(DType, PackMask, bool)> = None;
     let mut kept = 0usize;
-    let mut ops = Vec::with_capacity(m.ops.len());
-    for (core, op) in std::mem::take(&mut m.ops) {
+    let mut ops = Vec::with_capacity(m.len());
+    for (core, op) in m.take_ops() {
         if core == Core::Pack {
             if let MirOp::SetPackConfig {
                 dtype,
@@ -4366,7 +4370,7 @@ fn hoist_pack_config(m: &mut MachineKernel) {
             }
         }
     }
-    m.ops = ops;
+    m.set_ops(ops);
 }
 
 /// The `ADDR_MOD` of each of the tile's sixteen `MVMUL`s, in tt-metal's order
@@ -10642,8 +10646,9 @@ fn arrival_wait(
         // every trip of the expand waits once, then every subblock reads.
         let at = loop_at[nest];
         let added = ops.len();
-        m.ops
-            .splice(at..at, ops.into_iter().map(|op| (Core::Unpack, op)));
+        let tail = m.drain_from(at);
+        m.push_many(ops.into_iter().map(|op| (Core::Unpack, op)).collect());
+        m.push_many(tail);
         for slot in loop_at.iter_mut() {
             if *slot >= at {
                 *slot += added;

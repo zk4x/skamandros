@@ -375,7 +375,7 @@ pub fn render(m: &MachineKernel, program_end: u32) -> Result<Module, ttStatus> {
             cb.len,
         )?);
     }
-    let args_words = crate::mover::ARG_HEAD as u32 + module_params_words(&m.params);
+    let args_words = crate::mover::ARG_HEAD as u32 + module_params_words(&m.launch_params);
     let mcast_base = m.mcast.first().map_or(0, |site| site.base);
     // Where a bulk host transfer may stage on this module's tiles: after the
     // last region `plan_cbs` placed, never at a fixed arena floor. The floor
@@ -435,7 +435,7 @@ pub fn render(m: &MachineKernel, program_end: u32) -> Result<Module, ttStatus> {
     };
     let mut module = Module {
         grid: m.grid.clone(),
-        params: m.params.clone(),
+        params: m.launch_params.clone(),
         param_bytes: Vec::new(),
         written: Vec::new(),
         mcast_base,
@@ -1392,7 +1392,7 @@ copy 32,32 %out [0] = %bo [0]
             let mut src_unpacks = 0;
             let mut dst_unpacks = 0;
             let mut mvmuls = 0;
-            for (_, op) in &m.ops {
+            for (_, op) in m.iter() {
                 match op {
                     crate::mir::MirOp::UnpackConfig {
                         to_src,
@@ -1435,7 +1435,7 @@ copy 32,32 %out [0] = %bo [0]
             .expect("the program compiles for Blackhole");
         let m = lowered(TEXT);
         let (mut src_unpacks, mut dst_unpacks, mut mvmuls) = (0, 0, 0);
-        for (_, op) in &m.ops {
+        for (_, op) in m.iter() {
             match op {
                 crate::mir::MirOp::UnpackConfig {
                     to_src,

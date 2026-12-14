@@ -252,7 +252,7 @@ fn wrap_preseed(takes: &[usize], levels: &[(usize, usize)]) -> u32 {
 pub fn reg_sync(m: &mut MachineKernel) -> Result<(), ttStatus> {
     // The pass inserts semaphores between ops, so it works on the order as a
     // vector and rebuilds the slab at the end.
-    let mut ops: Vec<(Core, MirOp)> = m.ops.clone();
+    let mut ops: Vec<(Core, MirOp)> = m.snapshot();
     // A fused body is one unit: a semaphore whose end is an op inside a `Repeat`
     // must sit outside the whole body, never between the marker and its ops
     // (that would put the semaphore in the repeated region and run it 32 times).
@@ -1332,7 +1332,7 @@ pub fn reg_sync(m: &mut MachineKernel) -> Result<(), ttStatus> {
         .iter()
         .map(|(_, post, take)| u8::from(*take < *post))
         .collect();
-    m.ops = inits.into_iter().chain(ops).collect();
+    m.set_ops(inits.into_iter().chain(ops).collect());
     Ok(())
 }
 
@@ -1349,11 +1349,11 @@ pub fn reg_sync(m: &mut MachineKernel) -> Result<(), ttStatus> {
 /// liveness and the pool are untouched; it only makes the second op a
 /// single-cycle shift or bitwise-and instead of the core's ~20-cycle divide.
 pub fn strength_reduce(m: &mut MachineKernel) {
-    for i in 1..m.ops.len() {
-        let MirOp::Li { reg, value } = m.ops[i - 1].1 else {
+    for i in 1..m.len() {
+        let MirOp::Li { reg, value } = m.op_at(i - 1) else {
             continue;
         };
-        let MirOp::IArith { op, d, a, b } = m.ops[i].1 else {
+        let MirOp::IArith { op, d, a, b } = m.op_at(i) else {
             continue;
         };
         if b != reg {
@@ -1368,17 +1368,23 @@ pub fn strength_reduce(m: &mut MachineKernel) {
         if !value.is_power_of_two() {
             continue;
         }
-        let core = m.ops[i].0;
-        m.ops[i - 1].1 = MirOp::Li {
-            reg,
-            value: new_value,
-        };
-        m.ops[i].1 = MirOp::IArith {
-            op: new_op,
-            d,
-            a,
-            b,
-        };
+        let core = m.core_at(i);
+        m.set_op_at(
+            i - 1,
+            MirOp::Li {
+                reg,
+                value: new_value,
+            },
+        );
+        m.set_op_at(
+            i,
+            MirOp::IArith {
+                op: new_op,
+                d,
+                a,
+                b,
+            },
+        );
         let _ = core;
     }
 }
@@ -1436,18 +1442,18 @@ pub fn unpack_context(m: &mut MachineKernel) {
         let cfg = u16::try_from(at / 4).ok()?;
         bases.contains(&cfg).then_some(cfg)
     };
-    for k in 3..m.ops.len() {
-        if let MirOp::Sw { base, at: 0, .. } = m.ops[k].1 {
-            let MirOp::Li { reg, .. } = m.ops[k - 1].1 else {
+    for k in 3..m.len() {
+        if let MirOp::Sw { base, at: 0, .. } = m.op_at(k) {
+            let MirOp::Li { reg, .. } = m.op_at(k - 1) else {
                 continue;
             };
             if reg != base {
                 continue;
             }
-            let Some(cfg) = word_of(&m.ops[k - 1].1) else {
+            let Some(cfg) = word_of(&m.op_at(k - 1)) else {
                 continue;
             };
-            let end = match m.ops.get(k + 1).map(|e| e.1) {
+            let end = match m.entry_at(k + 1).map(|e| e.1) {
                 Some(MirOp::Stallwait { block: b, cond: c })
                     if b == block::UNPACKER && c == 1 << 10 =>
                 {
@@ -1455,13 +1461,13 @@ pub fn unpack_context(m: &mut MachineKernel) {
                 }
                 _ => k + 1,
             };
-            writes.push((region_start, k - 1, end, cfg, true, m.ops[k - 1].0));
+            writes.push((region_start, k - 1, end, cfg, true, m.core_at(k - 1)));
             region_start = end;
             continue;
         }
         let (MirOp::Wrcfg { input, cfg }, true) = (
-            m.ops[k].1,
-            matches!(m.ops.get(k + 1).map(|e| e.1), Some(MirOp::Nop)),
+            m.op_at(k),
+            matches!(m.entry_at(k + 1).map(|e| e.1), Some(MirOp::Nop)),
         ) else {
             continue;
         };
@@ -1469,20 +1475,20 @@ pub fn unpack_context(m: &mut MachineKernel) {
             continue;
         }
         let staged = matches!(
-            m.ops.get(k - 3).map(|e| e.1),
+            m.entry_at(k - 3).map(|e| e.1),
             Some(MirOp::SetDmaReg { high: false, .. })
         ) && matches!(
-            m.ops.get(k - 2).map(|e| e.1),
+            m.entry_at(k - 2).map(|e| e.1),
             Some(MirOp::SetDmaReg { high: true, .. })
         ) && matches!(
-            m.ops.get(k - 1).map(|e| e.1),
+            m.entry_at(k - 1).map(|e| e.1),
             Some(MirOp::Stallwait { block: b, cond: c })
                 if b == block::CONFIG && c == cond::SCALAR_OUTSTANDING
         );
         if !staged {
             continue;
         }
-        let end = match m.ops.get(k + 2).map(|e| e.1) {
+        let end = match m.entry_at(k + 2).map(|e| e.1) {
             Some(MirOp::Stallwait { block: b, cond: c })
                 if b == block::UNPACKER | block::CONFIG && c == cond::CONFIG_BUSY =>
             {
@@ -1490,13 +1496,13 @@ pub fn unpack_context(m: &mut MachineKernel) {
             }
             _ => k + 2,
         };
-        writes.push((region_start, k, end, cfg, false, m.ops[k].0));
+        writes.push((region_start, k, end, cfg, false, m.core_at(k)));
         region_start = end;
     }
     let Some(&(_, _, _, _, _, _)) = writes.first() else {
         return;
     };
-    let mut out: Vec<(Core, MirOp)> = Vec::with_capacity(m.ops.len() + writes.len());
+    let mut out: Vec<(Core, MirOp)> = Vec::with_capacity(m.len() + writes.len());
     let mut context = 0u16;
     let mut cursor = 0usize;
     let address_op = |op: &MirOp| {
@@ -1509,7 +1515,7 @@ pub fn unpack_context(m: &mut MachineKernel) {
     for &(_, identity, end, cfg, stored, core) in writes.iter() {
         let previous_end = previous.map_or(0, |(_, end)| end);
         let mut build_start = if stored { identity } else { identity - 3 };
-        while build_start > previous_end && address_op(&m.ops[build_start - 1].1) {
+        while build_start > previous_end && address_op(&m.op_at(build_start - 1)) {
             build_start -= 1;
         }
         // A *tile* is the pair of base writes whose unpackers differ: A on
@@ -1535,7 +1541,7 @@ pub fn unpack_context(m: &mut MachineKernel) {
         // core's stream.
         let switch_at = (previous_end..build_start)
             .rev()
-            .find(|&i| matches!(m.ops[i].1, MirOp::SemGet { .. }))
+            .find(|&i| matches!(m.op_at(i), MirOp::SemGet { .. }))
             .map_or(build_start, |i| i + 1);
         while cursor < end {
             // The first call needs no switch: the kernel startup leaves
@@ -1552,7 +1558,7 @@ pub fn unpack_context(m: &mut MachineKernel) {
                     },
                 ));
             }
-            let (core, op) = m.ops[cursor];
+            let (core, op) = (m.core_at(cursor), m.op_at(cursor));
             let op = if cursor == identity {
                 if stored {
                     match op {
@@ -1576,7 +1582,7 @@ pub fn unpack_context(m: &mut MachineKernel) {
         }
         previous = Some((cfg, end));
     }
-    out.extend_from_slice(&m.ops[cursor..]);
+    out.extend(m.tail_from(cursor));
     let mut writing = 0u16;
     for (_, op) in out.iter_mut() {
         match *op {
@@ -1606,7 +1612,7 @@ pub fn unpack_context(m: &mut MachineKernel) {
             _ => {}
         }
     }
-    m.ops = out;
+    m.set_ops(out);
 }
 
 /// Collapse every run of identical consecutive row triples into one body plus a
@@ -1616,7 +1622,7 @@ pub fn unpack_context(m: &mut MachineKernel) {
 /// `Dst` rows advance by exactly one, so the body is the row-0 form and the
 /// repeat walks the rest.
 pub fn fuse(m: &mut MachineKernel) {
-    let entries: Vec<(Core, MirOp)> = m.ops.clone();
+    let entries: Vec<(Core, MirOp)> = m.snapshot();
     let mut fused: Vec<(Core, MirOp)> = Vec::with_capacity(entries.len());
     // The semaphore inits are not instructions and have no stream; they stay at
     // the front, which is where `reg_sync` put them.
@@ -1674,7 +1680,7 @@ pub fn fuse(m: &mut MachineKernel) {
             fused.push((role, op));
         }
     }
-    m.ops = fused;
+    m.set_ops(fused);
 }
 
 /// The three ops at `at` if they are a lane-register row body.
@@ -2112,6 +2118,46 @@ pub fn verify(m: &MachineKernel) -> Result<(), ttStatus> {
                         ttStatus::TT_ERROR_ENDLOOP_MACHINE
                     })?;
                 }
+                // Only the machine register bounds are checked here; a text op
+                // cannot reach this pass (the lowering removes every one) and
+                // carries no `Dst` row for these checks to name.
+                MirOp::Const { .. }
+                | MirOp::Shape(_)
+                | MirOp::Param { .. }
+                | MirOp::Variable { .. }
+                | MirOp::Cb { .. }
+                | MirOp::Acc { .. }
+                | MirOp::Grid { .. }
+                | MirOp::VirtLoop { .. }
+                | MirOp::VirtEndLoop
+                | MirOp::EndReader
+                | MirOp::EndCompute
+                | MirOp::GridCoord { .. }
+                | MirOp::Copy { .. }
+                | MirOp::Expand { .. }
+                | MirOp::ExpandPull { .. }
+                | MirOp::Roll { .. }
+                | MirOp::Load { .. }
+                | MirOp::Store { .. }
+                | MirOp::FillCb { .. }
+                | MirOp::Cast { .. }
+                | MirOp::Bitcast { .. }
+                | MirOp::Transpose { .. }
+                | MirOp::Unary { .. }
+                | MirOp::Binary { .. }
+                | MirOp::AccBinary { .. }
+                | MirOp::Select { .. }
+                | MirOp::Matmul { .. }
+                | MirOp::Sum { .. }
+                | MirOp::Max { .. }
+                | MirOp::Wait { .. }
+                | MirOp::Reserve { .. }
+                | MirOp::Push { .. }
+                | MirOp::Pop { .. }
+                | MirOp::MathLock
+                | MirOp::MathUnlock
+                | MirOp::PackLock
+                | MirOp::PackUnlock => {}
             }
             at += 1;
         }
@@ -2180,7 +2226,7 @@ copy 32,32 %out [0] = %b0 [0]
 
     /// The IR index of the `n`th math op.
     fn math_at(m: &MachineKernel, n: usize) -> usize {
-        m.ops
+        m
             .iter()
             .enumerate()
             .filter(|(_, (role, _))| *role == Core::Math)
@@ -2194,9 +2240,9 @@ copy 32,32 %out [0] = %b0 [0]
         let mut m = machine();
         // Cut the body: a semaphore in the middle must stop fusion across it.
         let at = math_at(&m, 3 * 16);
-        let mut entries: Vec<(Core, MirOp)> = m.ops.clone();
+        let mut entries: Vec<(Core, MirOp)> = m.snapshot();
         entries.insert(at, (Core::Math, MirOp::SemPost { sem: 7 }));
-        m.ops = entries;
+        m.set_ops(entries);
         fuse(&mut m);
         let repeats = math(&m)
             .iter()
@@ -2210,11 +2256,11 @@ copy 32,32 %out [0] = %b0 [0]
         let mut m = machine();
         // Row 1 negated with a different lane register: not the same body.
         let at = math_at(&m, 5);
-        let mut entries: Vec<(Core, MirOp)> = m.ops.clone();
+        let mut entries: Vec<(Core, MirOp)> = m.snapshot();
         if let MirOp::UnarySfp { d, .. } = &mut entries[at].1 {
             *d = LReg(5);
         }
-        m.ops = entries;
+        m.set_ops(entries);
         fuse(&mut m);
         let repeats: Vec<u16> = math(&m)
             .iter()
@@ -2386,6 +2432,7 @@ copy 32,32 %out [0] = %b0 [0]
         m.dsts.push(DstInfo {
             dtype: DType::F32,
             shape: [32, 32],
+                row: 0,
         });
         let d = Dst(0);
         let unpack = |m: &mut MachineKernel, count: u32| {
@@ -2453,18 +2500,18 @@ copy 32,32 %out [0] = %b0 [0]
         reg_sync(&mut m).expect("the semaphores are derivable");
 
         let math_posts: Vec<u8> = m
-            .ops
+            
             .iter()
             .filter_map(|(role, op)| match op {
-                MirOp::SemWaitFree { sem } if *role == Core::Math => Some(*sem),
+                MirOp::SemWaitFree { sem } if role == Core::Math => Some(*sem),
                 _ => None,
             })
             .collect();
         let unpack_takes: Vec<u8> = m
-            .ops
+            
             .iter()
             .filter_map(|(role, op)| match op {
-                MirOp::SemWait { sem, .. } if *role == Core::Unpack => Some(*sem),
+                MirOp::SemWait { sem, .. } if role == Core::Unpack => Some(*sem),
                 _ => None,
             })
             .collect();

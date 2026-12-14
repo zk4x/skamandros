@@ -76,8 +76,8 @@ fn cb_accesses(m: &MachineKernel) -> Vec<(u16, Access)> {
     let mut depth = [0usize; 5];
     let mut nth = [0usize; 5];
     let mut accesses = Vec::new();
-    for (core, op) in m.ops.iter() {
-        let slot = *core as usize;
+    for (core, op) in m.iter() {
+        let slot = core.slot();
         let n = nth[slot];
         nth[slot] += 1;
         match *op {
@@ -98,7 +98,7 @@ fn cb_accesses(m: &MachineKernel) -> Vec<(u16, Access)> {
             MirOp::CbPush { cb, n } => ("push", cb, n),
             _ => continue,
         };
-        let role = match *core {
+        let role = match core {
             Core::Reader => "reader",
             Core::Unpack => "unpack",
             Core::Math => "math",
@@ -200,8 +200,8 @@ pub(crate) fn sems(m: &MachineKernel) {
         depth: usize,
     }
     let mut uses: Vec<(u8, Use)> = Vec::new();
-    for (core, op) in m.ops.iter() {
-        let slot = *core as usize;
+    for (core, op) in m.iter() {
+        let slot = core.slot();
         let n = nth[slot];
         nth[slot] += 1;
         match *op {
@@ -223,7 +223,7 @@ pub(crate) fn sems(m: &MachineKernel) {
             MirOp::SemPost { sem } | MirOp::SemPostBare { sem } => ("post", sem),
             _ => continue,
         };
-        let role = match *core {
+        let role = match core {
             Core::Reader => "reader",
             Core::Unpack => "unpack",
             Core::Math => "math",
@@ -330,8 +330,8 @@ fn unpack_trips(m: &MachineKernel) -> Vec<UnpackTrip> {
     // in a register is walked three, because the program must be right for
     // every trip the hardware can take.
     let mut loops: Vec<(usize, u32, u32)> = Vec::new();
-    while i < m.ops.len() {
-        match m.ops[i].1 {
+    while i < m.len() {
+        match m.op_at(i) {
             MirOp::Loop { count } => {
                 loops.push((i + 1, 0, count.clamp(1, 3)));
                 i += 1;

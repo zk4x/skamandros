@@ -10,7 +10,7 @@
 //! reached, a machine one is what a role runs.
 
 use crate::ir::{BOp, DType, Dim, Span, UOp};
-use crate::kernel::{CbId, DstId, LRegId, OpId};
+use crate::kernel::{CbId, DstId, LRegId, OpId, ShapeId};
 
 /// Which part of `SrcB` the FPU broadcasts to every row of `SrcA`'s face.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -96,7 +96,7 @@ pub enum ElwOp {
 }
 
 /// One operation of the kernel: a machine variant or a virtual one.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Op {
     // ---- machine half: what the roles execute ----
     /// `SFPLOAD`: `Dst` row into a lane register.
@@ -708,7 +708,7 @@ pub enum Op {
     /// A shape: its members are the term values, in dimension order. A term is
     /// any value of the index dtype, so a shape may be symbolic; an extent that
     /// is fixed (a tile, a cb page) is a `[Dim; 2]` on the op that owns it.
-    Shape(Box<[OpId]>),
+    Shape(ShapeId),
     /// A tensor parameter in DRAM, with its logical shape.
     /// A tensor parameter: `shape` is its element count, which the caller's
     /// DRAM buffer holds. Where the pages live is the launch's business: a

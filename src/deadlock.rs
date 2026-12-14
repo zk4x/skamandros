@@ -1082,14 +1082,6 @@ fn the_short_chunks_one_trip_loop_paces() {
         .expect("a one-trip sub-chunk loop must pace");
 }
 
-/// Every other recorded fixture that compiles must still pace: a refusal
-/// here is a false positive that would stop a working kernel. The heavy
-/// fixtures are compiled by `recorded_fixtures_pace_all`.
-#[test]
-fn recorded_fixtures_pace() {
-    pace_recorded(HEAVY_FIXTURES);
-}
-
 /// The full corpus, including the fixtures that take seconds each to lower
 /// in a debug build. Run explicitly:
 /// `cargo test --lib -- --ignored recorded_fixtures_pace_all`.

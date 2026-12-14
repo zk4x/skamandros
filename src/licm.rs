@@ -375,7 +375,7 @@ fn collect_items(nodes: &[Node], out: &mut Vec<Item>) {
 /// is rebuilt at the end, so every op that does not move keeps its position and
 /// no other core's stream is touched.
 pub(crate) fn licm(m: &mut MachineKernel) -> Result<(), ttStatus> {
-    let original = m.ops.clone();
+    let original = m.snapshot();
     let mut inserts: HashMap<usize, Vec<(Core, MirOp)>> = HashMap::new();
     let mut moved: HashSet<usize> = HashSet::new();
 
@@ -437,7 +437,7 @@ pub(crate) fn licm(m: &mut MachineKernel) -> Result<(), ttStatus> {
         }
         out.push(*entry);
     }
-    m.ops = out;
+    m.set_ops(out);
     Ok(())
 }
 
@@ -450,14 +450,13 @@ mod tests {
     }
 
     fn kernel(ops: Vec<(Core, MirOp)>) -> MachineKernel {
-        MachineKernel {
-            ops,
-            ..MachineKernel::default()
-        }
+        let mut m = MachineKernel::default();
+        m.push_many(ops);
+        m
     }
 
     fn thread_words(m: &MachineKernel) -> Vec<usize> {
-        m.ops
+        m
             .iter()
             .enumerate()
             .filter(|(_, (_, op))| matches!(op, MirOp::ThreadWord { .. }))
@@ -474,9 +473,9 @@ mod tests {
             (Core::Math, MirOp::EndLoop),
         ]);
         licm(&mut m).expect("the stream is balanced");
-        assert_eq!(m.ops[0].1, config(12), "the config is before the loop");
-        assert_eq!(m.ops[1].1, MirOp::Loop { count: 1 });
-        assert_eq!(m.ops[2].1, MirOp::EndLoop);
+        assert_eq!(m.op_at(0), config(12), "the config is before the loop");
+        assert_eq!(m.op_at(1), MirOp::Loop { count: 1 });
+        assert_eq!(m.op_at(2), MirOp::EndLoop);
     }
 
     /// A zero-trip loop is a conditional that runs nothing: its body must not
@@ -490,7 +489,7 @@ mod tests {
         ]);
         licm(&mut m).expect("the stream is balanced");
         assert_eq!(thread_words(&m), vec![1], "the config is still inside");
-        assert_eq!(m.ops[0].1, MirOp::Loop { count: 0 });
+        assert_eq!(m.op_at(0), MirOp::Loop { count: 0 });
     }
 
     /// The conditional case: a register bound is unknown at compile time and
@@ -505,7 +504,7 @@ mod tests {
         ]);
         licm(&mut m).expect("the stream is balanced");
         assert_eq!(thread_words(&m), vec![2], "the config is still inside");
-        assert_eq!(m.ops[1].1, MirOp::LoopReg { reg: 4 });
+        assert_eq!(m.op_at(1), MirOp::LoopReg { reg: 4 });
     }
 
     /// `Setrwc` sits in the same block as the `SETC16`s but resets state the
@@ -530,10 +529,10 @@ mod tests {
             (Core::Math, MirOp::EndLoop),
         ]);
         licm(&mut m).expect("the stream is balanced");
-        assert_eq!(m.ops[0].1, word);
-        assert_eq!(m.ops[1].1, MirOp::Loop { count: 4 });
+        assert_eq!(m.op_at(0), word);
+        assert_eq!(m.op_at(1), MirOp::Loop { count: 4 });
         assert!(
-            matches!(m.ops[2].1, MirOp::Setrwc { .. }),
+            matches!(m.op_at(2), MirOp::Setrwc { .. }),
             "the stateful reset stays in the body"
         );
     }
@@ -550,7 +549,7 @@ mod tests {
         ]);
         licm(&mut m).expect("the stream is balanced");
         assert_eq!(thread_words(&m), vec![1, 2], "both stay inside");
-        assert_eq!(m.ops[0].1, MirOp::Loop { count: 3 });
+        assert_eq!(m.op_at(0), MirOp::Loop { count: 3 });
     }
 
     /// Only the role that owns the op sees the move: the other role's stream
@@ -577,7 +576,7 @@ mod tests {
         ]);
         licm(&mut m).expect("both streams are balanced");
         let unpack_ops: Vec<MirOp> = m
-            .ops
+            
             .iter()
             .filter(|(core, _)| *core == Core::Unpack)
             .map(|(_, op)| *op)
@@ -594,13 +593,13 @@ mod tests {
         // The math word moved before its own loop and nowhere near the
         // unpacker's stream.
         let math: Vec<usize> = m
-            .ops
+            
             .iter()
             .enumerate()
             .filter(|(_, (core, _))| *core == Core::Math)
             .map(|(at, _)| at)
             .collect();
-        assert_eq!(m.ops[math[0]].1, word);
-        assert_eq!(m.ops[math[1]].1, MirOp::Loop { count: 2 });
+        assert_eq!(m.op_at(math[0]), word);
+        assert_eq!(m.op_at(math[1]), MirOp::Loop { count: 2 });
     }
 }

@@ -1,16 +1,15 @@
 // Copyright (C) 2026 zk4x
 // SPDX-License-Identifier: Apache-2.0
 
-//! The machine IR: what each of the five cores executes, and the hardware it
-//! names.
+//! The machine IR's vocabulary: the names the machine ops and the passes that
+//! read them use.
 //!
-//! [`MachineKernel`] is one interleaved op list plus the allocations the ops
-//! name: the circular buffers ([`Cb`]), the `Dst` registers ([`Dst`]) and the
-//! lane registers ([`LReg`]). Lowering creates them *unconstrained* — one `Dst`
-//! per value, however many that is — and [`MachineKernel::alloc`] maps them
-//! into what the hardware has. No op holds a buffer, a register or a layout:
-//! it holds the id of one of the three slabs, so a pass can rename what an op
-//! touches without touching the op.
+//! The program itself lives in [`crate::kernel::Kernel`] — one op list plus the
+//! slabs the ops name ([`Cb`], [`Dst`], [`LReg`]) — and the op set is
+//! [`crate::op::Op`]. This module re-exports those under the names the machine
+//! code has always used and keeps what is still only the machine side: the
+//! channel constants, the core's own name, the multicast-site layout, and the
+//! printed form.
 
 use core::fmt;
 
@@ -18,77 +17,7 @@ use crate::ir::{DType, Dim};
 use crate::slab::{Slab, SlabId};
 use crate::status::ttStatus;
 
-/// One unary SFPU instruction: a lane register into another.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum UnarySfpOp {
-    Neg,
-    Abs,
-    BitNot,
-}
-
-/// One binary SFPU instruction: two lane registers into a third.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum BinarySfpOp {
-    Add,
-    Sub,
-    Mul,
-    BitAnd,
-    BitOr,
-    BitXor,
-    /// `d = a << b`, the logical left shift by the amount in lane `b`.
-    Shl,
-    /// `d = a >> b`, the logical right shift by the amount in lane `b`. The
-    /// encoding negates the amount in `b`'s own lane, so `b` is scratch.
-    Shr,
-    /// `d = a + b` over two's complement integers.
-    IAdd,
-    /// `d = a - b` over two's complement integers.
-    ISub,
-    /// `d = a` with `d`'s exponent field replaced by `b & 0xff`.
-    Setexp,
-}
-
-/// The FPU's elementwise binary set: `ELWADD`, `ELWSUB`, `ELWMUL`.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum ElwOp {
-    Add,
-    Sub,
-    Mul,
-}
-
-/// Which part of `SrcB` the FPU broadcasts to every row of `SrcA`'s face.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum Bcast {
-    /// No broadcast: `SrcB` is read row for row, the plain `ELWADD` form.
-    None,
-    Row,
-    Col,
-    Scalar,
-}
-
-/// An integer operation the roles compute with RISC-V.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum IOp {
-    Add,
-    Sub,
-    Mul,
-    Div,
-    Rem,
-    And,
-    Or,
-    Xor,
-    Sll,
-    Srl,
-    /// The signed maximum (Zbb `max`, one instruction).
-    Max,
-    /// The signed minimum (Zbb `min`, one instruction).
-    Min,
-    /// Comparisons, producing `1`/`0` in the destination: the scalar form of
-    /// `bool` (a datapath lane is `-1`/`0` instead).
-    Slt,
-    Eq,
-    Ne,
-}
+pub use crate::op::{Bcast, BinarySfpOp, ElwOp, IOp, PackMask, UnarySfpOp};
 
 /// This core's `core_info`: the logical grid coordinate the host wrote before
 /// the launch. `x` is at this address, `y` four bytes after it.
@@ -102,127 +31,15 @@ const _: () = assert!(CORE_INFO as u64 >= tt_isa::arch::blackhole::mailbox::BARR
 /// the cbs and the ready flag (`runtime::QUASAR_CORE_INFO`).
 pub const QUASAR_CORE_INFO: u32 = 0x10_0010;
 
-/// The edge mask a pack applies: which elements of each 32x32 tile survive.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum PackMask {
-    /// Every element of the tile.
-    None,
-    /// Only row 0: one value per column, the rest zero.
-    Col,
-    /// Only column 0: one value per row, the rest zero.
-    Row,
-}
-
-/// A writable lane register (`SFPLOAD`/`SFPSTORE` address `L0..L7`). An id
-/// into [`MachineKernel::lregs`]; `lower` mints one per temporary and `alloc`
-/// maps them onto the eight the hardware has.
-#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
-pub struct LReg(pub u16);
-
-/// A `Dst` register: one 32x32 tile region of the accumulator file. An id into
-/// [`MachineKernel::dsts`]; `lower` mints one per value, `alloc` maps them onto
-/// the eight (32-bit mode) or sixteen (16-bit mode) the hardware has.
-#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
-pub struct Dst(pub u16);
-
-impl Dst {
-    /// `Dst` rows one register holds in 32-bit mode: a 32x32 tile of 16-lane
-    /// rows, two rows per tile row.
-    pub const ROWS: u32 = 64;
-}
-
-/// A circular buffer id: an entry of the `LocalCBInterface` table. An id into
-/// [`MachineKernel::cbs`].
-#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
-pub struct Cb(pub u16);
-
-macro_rules! slab_id {
-    ($ty:ty, $zero:expr) => {
-        impl From<usize> for $ty {
-            fn from(value: usize) -> Self {
-                Self(value as _)
-            }
-        }
-
-        impl From<$ty> for usize {
-            fn from(value: $ty) -> Self {
-                value.0 as usize
-            }
-        }
-
-        impl SlabId for $ty {
-            const ZERO: Self = Self($zero);
-
-            fn inc(&mut self) {
-                self.0 += 1;
-            }
-        }
-    };
-}
-
-slab_id!(LReg, 0);
-slab_id!(Dst, 0);
-slab_id!(Cb, 0);
-
-impl From<LReg> for u32 {
-    fn from(reg: LReg) -> u32 {
-        u32::from(reg.0)
-    }
-}
-
-impl From<Dst> for u32 {
-    fn from(reg: Dst) -> u32 {
-        u32::from(reg.0)
-    }
-}
-
-impl From<Cb> for u32 {
-    fn from(cb: Cb) -> u32 {
-        u32::from(cb.0)
-    }
-}
-
-/// The core a [`MirOp`] runs on.
-///
-/// The two movers are RISC-V programs of their own (`Core::Reader` and
-/// `Core::Writer`), and the three compute cores are T0/T1/T2. The order is the
-/// order `render` lays the five programs out in.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
-pub enum Core {
-    Reader,
-    Unpack,
-    Math,
-    Pack,
-    Writer,
-}
+pub use crate::kernel::{CbId as Cb, Core, DstId as Dst, LRegId as LReg, Target};
 
 /// What a `Dst` register holds, and how big it is. The rows a value occupies
-/// are on the op ([`MirOp::Sfpload`]'s `at` and so on); this is the register's
-/// own element and shape.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct DstInfo {
-    pub dtype: DType,
-    /// The element shape: `32,32` for a tile register.
-    pub shape: [Dim; 2],
-}
+/// are on the op ([`crate::op::Op::Sfpload`]'s `at` and so on); this is the
+/// register's own element and shape.
+pub type DstInfo = crate::kernel::Dst;
 
-/// Everything the machine side knows about one circular buffer. The id an op
-/// names is the slab position; this is what the cb *is*.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct CbInfo {
-    pub dtype: DType,
-    /// One page's shape.
-    pub page: [Dim; 2],
-    /// Pages in the cb.
-    pub len: Dim,
-    /// The cb's first page in L1, assigned by [`MachineKernel::plan_cbs`].
-    pub base: u32,
-    /// Bytes in one page.
-    pub page_bytes: u32,
-    /// The `LocalCBInterface` entry that describes this cb, assigned by
-    /// [`MachineKernel::plan_cbs`].
-    pub iface_entry: u32,
-}
+/// Everything the machine side knows about one circular buffer.
+pub type CbInfo = crate::kernel::Cb;
 
 /// The four words one multicast copy owns in every tile's L1.
 ///
@@ -296,611 +113,10 @@ impl CbInfo {
     }
 }
 
-/// One instruction of a core's program.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum MirOp {
-    /// `SFPLOAD`: `Dst` row into a lane register.
-    Sfpload {
-        lreg: LReg,
-        reg: Dst,
-        at: u32,
-        dtype: DType,
-    },
-    /// `SFPSTORE`: lane register into a `Dst` row.
-    Sfpstore {
-        lreg: LReg,
-        reg: Dst,
-        at: u32,
-        dtype: DType,
-    },
-    /// `SFPLOADI` twice: the two halves of `bits` into every lane of `lreg`.
-    LaneConst { lreg: LReg, bits: u32 },
-    /// One unary SFPU instruction; the operand is a lane register.
-    UnarySfp { op: UnarySfpOp, a: LReg, d: LReg },
-    /// One binary SFPU instruction; both operands are lane registers.
-    BinarySfp {
-        op: BinarySfpOp,
-        a: LReg,
-        b: LReg,
-        d: LReg,
-    },
-    /// `SFPMOV`: one lane into another, unchanged.
-    SfpMov { a: LReg, d: LReg },
-    /// `SFPABS`: the magnitude of `a`. `mod1` 0 negates a two's complement
-    /// word (and leaves `INT_MIN` alone), 1 clears the sign bit of an FP32.
-    SfpAbs { mod1: u32, a: LReg, d: LReg },
-    /// `SFPCAST`: one conversion mode, lanewise. `mod1` 0 is
-    /// `INT32_TO_FP32_RNE`, 2 `SM32_TO_INT32`, 3 `INT32_TO_SM32`.
-    SfpCast { mod1: u32, a: LReg, d: LReg },
-    /// `SFPEXEXP`: `a`'s exponent field, as an integer. `mod1` is the
-    /// instruction's mode word: bit 3 is the "no debias" bit and bits 1:0 pick
-    /// the condition-code source (2 is "sign/complement").
-    SfpExexp { mod1: u32, a: LReg, d: LReg },
-    /// `SFPEXMAN`: `a`'s mantissa field, as an integer. `mod1` 1 (`PAD9`) is
-    /// the fraction alone; 0 puts the implicit one in bit 23.
-    SfpExman { mod1: u32, a: LReg, d: LReg },
-    /// `SFPIADD`: `d = a + imm` (or `a + VC` when `mod1`'s argument bit is
-    /// clear), with `a` in the instruction's `VC` slot. Modifier 4 is
-    /// "leave the lane flags alone", 2 the two's-complement `VC - VD` form.
-    SfpIadd {
-        imm: u32,
-        a: LReg,
-        d: LReg,
-        mod1: u32,
-    },
-    /// `SFPSHFT`: `d = a` shifted by the amount in `amount`'s lane. `mod1` 2
-    /// is the arithmetic (sign-extending) right shift; without it the shift is
-    /// logical.
-    SfpShft {
-        mod1: u32,
-        amount: LReg,
-        a: LReg,
-        d: LReg,
-    },
-    /// `SFPSETCC`: set the lane condition mask from `a`. It writes no lane, so
-    /// the op has no destination: `VD` is only the backdoor-load gate, and the
-    /// encoder passes 0 there.
-    SfpSetcc { mod1: u32, a: LReg },
-    /// `SFPENCC`: enable, disable or reset the lane condition mask. Bit 0 of
-    /// `first` sets it, bit 1 resets every lane's flag.
-    SfpEncc { first: u32, second: u32, mod1: u32 },
-    /// `SFPARECIP`: one quadratic estimate of `1/a` (or of `e^a`).
-    SfpArecip { mod1: u32, a: LReg, d: LReg },
-    /// `SFPMUL24`: the low (or, with `upper`, the high) 23 bits of the product
-    /// of two 23-bit integers.
-    SfpMul24 {
-        upper: bool,
-        a: LReg,
-        b: LReg,
-        d: LReg,
-    },
-    /// `SFPMAD`: `d = a * b + c` in one rounding step. `mod1`'s bit 1 is
-    /// "negate the addend" (`a * b - c`), the form the hardware uses for a
-    /// bare multiply; a negated *product* is a `SfpMov` in the complement-sign
-    /// form, since the instruction has no mode for it.
-    SfpMad {
-        mod1: u32,
-        a: LReg,
-        b: LReg,
-        c: LReg,
-        d: LReg,
-    },
-    /// `SFPSTOCHRND`: `a` to a small integer, keeping `mod1`'s range, with
-    /// `round`'s rounding.
-    SfpStochRnd { mod1: u32, a: LReg, d: LReg },
-    /// `SFPGT`: compare the lane `vd` against `vc`, writing `-1`/`0` into
-    /// `vd` (`mod1` bit 3, `SET_VD`) or setting the lane flags (`mod1` bit 0,
-    /// `SET_CC`). `vd` is both an operand and the destination.
-    /// `SFPGT`: set the flags (or, with `SET_VD`, write `-1`/`0`) from
-    /// `vd > vc`. `fp32` is the instruction's comparison mode: `true` compares
-    /// the operands as fp32 values, `false` as two's-complement `int32` (the
-    /// mode a raw `-1`/`0` bool is tested in).
-    SfpGt {
-        mod1: u32,
-        fp32: bool,
-        vc: LReg,
-        vd: LReg,
-    },
-    /// `SFPLE`: `vd <= vc`, the same two ways.
-    /// `SFPLE`: the same for `vd <= vc`.
-    SfpLe {
-        mod1: u32,
-        fp32: bool,
-        vc: LReg,
-        vd: LReg,
-    },
-    /// The unpacker's `Config` bank for `unit`.
-    UnpackConfig {
-        unit: u8,
-        to_src: bool,
-        dtype: DType,
-        haloize: bool,
-        /// `UNPn_ADD_DEST_ADDR_CNTR`: the destination address is the context
-        /// base *plus* the `ch1` counter (the face `Setadczw`'s `z1` names)
-        /// instead of the context base alone.
-        add_dest_cntr: bool,
-        /// `UNPn_ADDR_CTRL_ZW_REG_1_Zstride`: the byte step the `ch1` counter
-        /// adds per destination face.
-        ch1_z_stride: u32,
-    },
-    /// `UNPACR`: the page [`MirOp::QuasarUnpackBase`] names into `unit`'s
-    /// configured destination.
-    Unpacr {
-        unit: u8,
-        count: u32,
-        flip: bool,
-        /// The per-unpack address-counter increments (`UNPACR_Regular`'s
-        /// `Ch0ZInc`/`Ch0YInc`/`Ch1ZInc`/`Ch1YInc`, bits 0-1/2-3/4-5/6-7). A
-        /// nonzero increment walks the operand's faces across MOP replays
-        /// (`llk_unpack_AB_matmul.h:389-427`); zero leaves the counters to
-        /// `SETADCZW`.
-        addr_mode: u8,
-    },
-    /// The bare `UNPACR` instruction with no address-counter programming: one
-    /// word, for the replay bodies and template slots transcribed verbatim
-    /// from tt-metal (`llk_unpack_AB_matmul.h:99`, the MOP's recorded
-    /// `TTI_UNPACR`). The counters and the configured bank are the ones the
-    /// last `Setadcx`/`Setadczw`/`UnpackConfig` left.
-    UnpacrWord {
-        unit: u8,
-        flip: bool,
-        addr_mode: u8,
-    },
-    /// `UNPACR_NOP` with `SET_DVALID` and `UNP_ZEROSRC`: tt-metal's
-    /// `_llk_unpack_set_srcb_dummy_valid_` (`llk_unpack_common.h:339`), which
-    /// publishes `unit`'s source bank as valid without reading L1, so the math
-    /// thread's `MOVD2B`/`MOVB2A`/`MOVA2D` can wait on a bank no unpack filled.
-    /// `unit` is the unpacker: 0 `SrcA`, 1 `SrcB`.
-    UnpacrNopSetDvalid { unit: u8 },
-    /// `SETADCZW`: which face the unpacker reads next.
-    Setadczw {
-        u0: bool,
-        u1: bool,
-        z0: Option<u32>,
-        z1: Option<u32>,
-        w0: Option<u32>,
-        w1: Option<u32>,
-    },
-    /// `SETADCX`: the element run the unpacker walks.
-    Setadcx { unit: u8, first: u32, count: u32 },
-    /// `SETADCXX`: the element run the unpacker walks, as the instruction
-    /// itself. [`MirOp::Setadcx`] only records the run for the next config
-    /// write; this one is for a program that sets the counters once and then
-    /// unpacks from a replay (`llk_unpack_AB_matmul_init_`'s
-    /// `TT_SETADCXX`, `llk_unpack_AB_matmul.h:270-281`).
-    SetadcxWord { unit: u8, first: u32, count: u32 },
-    /// `MVMUL`: `Dst` rows starting at `at` accumulate `SrcA * SrcB`.
-    Mvmul {
-        reg: Dst,
-        at: u32,
-        addr_mod: u32,
-        flip_a: bool,
-        flip_b: bool,
-        /// The `SrcA` operand reached the bank through the unpacker's
-        /// within-face transpose: tt-metal's `matmul_init` `transpose`
-        /// (`_llk_unpack_AB_matmul_init_`, which sets
-        /// `THCON_SEC0_REG2_Haloize_mode`; `llk_unpack_AB_matmul.h:225,241,261`).
-        /// `MVMUL` itself has no transpose operand — the face order and the
-        /// unpacker's `Haloize_mode` carry it, so the encoded word is the same —
-        /// and this field is the machine IR's record of the transposed product.
-        b_transpose: bool,
-        /// The `Src` banks this instruction reads: bit 0 `SrcA`, bit 1 `SrcB`,
-        /// the encoding `clear_dvalid` uses. The ISA names both banks as
-        /// operands; a circular-buffer operation over a bank needs the same name here, or a
-        /// reader cannot be told from one that only hands a bank back.
-        src_banks: u8,
-    },
-    /// `ELWADD`/`ELWSUB`/`ELWMUL` over eight `Dst` rows.
-    Elw {
-        op: ElwOp,
-        bcast: Bcast,
-        addr_mod: u32,
-        /// The `Src` banks this instruction hands back to the unpacker
-        /// (`clear_dvalid`: 1 `SrcA`, 2 `SrcB`, 3 both). tt-metal's broadcast
-        /// MOP clears `SrcB` after the last instruction of every face and both
-        /// after the last face (`llk_math_eltwise_binary_broadcast.h:117-126`).
-        clear: u32,
-        /// The `Src` banks this instruction reads, in `clear`'s encoding.
-        src_banks: u8,
-        /// `dest_accum_en`: add this pass into the `Dst` rows instead of
-        /// overwriting them, which is how a multiply's fidelity phases add up
-        /// (`llk_math_eltwise_binary_broadcast.h:41-45`).
-        accum: bool,
-        reg: Dst,
-        at: u32,
-    },
-    /// `GAPOOL`: fold one 16x16 face over its rows into the destination row.
-    Gapool {
-        flip_src_b: bool,
-        flip_src_a: bool,
-        addr_mod: u32,
-        reg: Dst,
-        at: u32,
-        /// The `Src` banks this instruction reads, in `clear_dvalid`'s encoding.
-        src_banks: u8,
-    },
-    /// `GMPOOL`: the max fold over one 16x16 face's rows.
-    Gmpool {
-        flip_src_b: bool,
-        flip_src_a: bool,
-        addr_mod: u32,
-        arg_max: u32,
-        reg: Dst,
-        at: u32,
-        /// The `Src` banks this instruction reads, in `clear_dvalid`'s encoding.
-        src_banks: u8,
-    },
-    /// `MOVD2B`: `Dst` into `SrcB`.
-    Movd2b {
-        use_dst32b_lo: bool,
-        src_row: u32,
-        addr_mod: u32,
-        move4_rows: bool,
-        /// Quasar's `transpose` bit: write the `Dst` rows into `SrcB` columns.
-        /// Blackhole has no such field — it transposes with `TRNSPSRCB` — so
-        /// that encoder ignores it.
-        transpose: bool,
-        reg: Dst,
-        at: u32,
-    },
-    /// `MOVB2D`: `SrcB` into `Dst`.
-    Movb2d {
-        use_dst32b_lo: bool,
-        src_row: u32,
-        addr_mod: u32,
-        /// Eight rows (`MOVB2D`'s `transfer_sz` 2). Quasar's row-reduce copy
-        /// uses it; Blackhole's field is one bit (`Move4Rows`), so only Quasar
-        /// emits it.
-        move8_rows: bool,
-        move4_rows: bool,
-        reg: Dst,
-        at: u32,
-    },
-    /// `MOVB2A`: `SrcB` rows into `SrcA` rows.
-    ///
-    /// Nothing emits this since the 32-bit row reduce stopped parking its low
-    /// halves in `SrcA`: this silicon's `MOVB2D`/`MOVA2D` with the 32-bit low
-    /// operand replaces a whole element rather than merging into its low half, so
-    /// the wide arm transposes the high halves only (`lower.rs`). The op stays
-    /// for the exact low-half path when that gets a merge of its own.
-    #[allow(dead_code)]
-    Movb2a {
-        src_a_row: u32,
-        addr_mod: u32,
-        move4_rows: bool,
-        src_b_row: u32,
-    },
-    /// `MOVA2D`: `SrcA` rows into `Dst` rows.
-    Mova2d {
-        use_dst32b_lo: bool,
-        src_row: u32,
-        addr_mod: u32,
-        move8_rows: bool,
-        reg: Dst,
-        at: u32,
-    },
-    /// `TRNSPSRCB`: transpose the 16x16 block in `SrcB` rows 16..31 in place.
-    Trnspsrcb,
-    /// `ZEROSRC`: write zeros (or negative infinity) over the source banks.
-    /// `zero_val` is the ISA's `NegativeInfSrcA`, `write_mode` its
-    /// `SingleBankMatrixUnit`, `bank_mask` its `BothBanks`, and the last two
-    /// are `src_mask`'s two bits. tt-metal's `TTI_ZEROSRC(0, 1, 0, 1)` clears
-    /// the current `SrcA` bank.
-    Zerosrc {
-        zero_val: bool,
-        write_mode: bool,
-        bank_mask: bool,
-        clear_src_b: bool,
-        clear_src_a: bool,
-    },
-    /// `ALU_ACC_CTRL`: the `Dst` width the Matrix Unit and the moves address.
-    AluAccCtrl { fp32: bool, zero_flag_src: bool },
-    /// `ALU_FORMAT_SPEC_REG0_SrcA`, through the override bit.
-    ///
-    /// `format` is the ISA's `DataFormat` number: `0` fp32, `4` tf32, `5`
-    /// bf16. The transpose switches between them because a 32-bit `Dst` element
-    /// is transposed as two 16-bit halves.
-    SrcAFormat { format: u32 },
-    /// `SETRWC`: the `SrcA`/`SrcB`/`Dst` row counters and the fidelity phase.
-    Setrwc {
-        src_a: u32,
-        src_b: u32,
-        dst: u32,
-        flip_src_a: bool,
-        flip_src_b: bool,
-        dst_cr: bool,
-    },
-    /// `INCRWC`: advance the `SrcA`/`SrcB`/`Dst` row counters. tt-metal reaches
-    /// the same state with `SETRWC(CR_B, +8)`, which this IR cannot spell (the
-    /// counter values are four-bit, and 16 does not fit); the ISA has the
-    /// dedicated increment, and `SrcBVal` is only four bits wide.
-    Incrwc { src_a: u32, src_b: u32, dst: u32 },
-    /// `fence`: a full memory fence on this RISC core. Needed where a store
-    /// must land before a later store reaches another unit — the nine
-    /// `MOP_CFG` words before the `MOP` that reads them (`tt-firmware`'s
-    /// `load_mop_config` ends with its `publish()`, a bare `fence`).
-    Fence,
-    /// `RDCFG`: a `ThreadConfig` word into the unpacker's GPR file
-    /// (`TTI_RDCFG`, `llk_unpack_AB_matmul.h:76`). `gpr` is a GPR index, not a
-    /// RISC-V register (`ckernel_gpr_map.h`).
-    RdCfg { gpr: u8, cfg: u16 },
-    /// `ADDDMAREG`: `a + b -> d` over the unpacker's GPR file (measured,
-    /// `step38_gpr_add`). GPR indices, like [`MirOp::RdCfg`].
-    AddDmaReg { d: u8, a: u8, b: u8 },
-    /// One whole `SETC16` `ThreadConfig` word (address and value).
-    ThreadWord { addr: u16, value: u16 },
-    /// Wait until the Matrix Unit has drained.
-    WaitMatrix,
-    /// tt-metal's transpose predicate
-    /// (`llk_math_transpose_dest.h:179`): wait until `SrcA` and `SrcB` are
-    /// published to the Matrix Unit, and the `SFPU`/Matrix pipelines before it
-    /// have drained. The unpack-to-`Dst` arm has no unpack that fills either
-    /// bank, so the dummy `SET_DVALID` publications are asynchronous to the
-    /// math thread and the first move must wait for them.
-    WaitSrcValid,
-    /// The base `Dst` register an unpack writes to.
-    Setdst { reg: Dst },
-    /// `ZEROACC` with `CLR_ALL`: tt-metal's
-    /// `TTI_ZEROACC(p_zeroacc::CLR_ALL, is_fp32_dest_acc_en, 0, ADDR_MOD_1, 0)`
-    /// (`_llk_math_clear_dest_section_`, `llk_math_common.h:117-136`;
-    /// `_llk_pack_dest_section_done_`, `llk_pack_common.h:61-80`). One
-    /// instruction on the Matrix Unit clears the whole bank, where the
-    /// row-by-row `SFPSTORE` sweep of an accumulator fill costs 32 words a
-    /// tile. Only used when the fill's region is the whole bank.
-    ZeroaccAll,
-    /// `ZEROACC` with `CLR_HALF`: the same clear on the active half of a
-    /// 16-bit `Dst` (`dest_offset_id % 2` is the `where` operand). Only used
-    /// when the fill's region is exactly one half; `reg` is the region's first
-    /// slot, the half being its slot index over half the bank.
-    ZeroaccHalf { reg: Dst },
-    /// The Matrix Unit's destination base for a `MOP` run: tt-metal's
-    /// `set_dst_write_addr<DstTileShape::Tile32x32, ...>` writes the tile's
-    /// register, `tile << 6`, into `DEST_TARGET_REG_CFG_MATH_Offset`
-    /// (`cmath_common.h:263-284`, `llk_math_matmul.h:996`). The value is an
-    /// address the allocator has to be able to rewrite, so the op names the
-    /// `Dst` rather than carrying a number.
-    SetDstTarget { reg: Dst },
-    /// The packer's L1 destination on Quasar: the page [`MirOp::CbReserve`]
-    /// reserved, named as a buffer-descriptor tile index rather than the
-    /// Blackhole `SETDMAREG`/`WRCFG` base-address sequence (`lower::push_pack_base`).
-    QuasarPackBase {
-        cb: Cb,
-        /// The page's byte offset from the cb's write pointer, as on
-        /// [`MirOp::QuasarUnpackBase`].
-        offset: u32,
-        /// A run-time page index, already scaled to the interface's units.
-        extra: Option<u8>,
-    },
-    /// The packer's `Config` bank: the fields a pack's formats, edge mask and
-    /// L1-accumulate mode decide. `l1_acc` is `Pack_L1_Acc`: the pack adds into
-    /// the destination page instead of overwriting it.
-    SetPackConfig {
-        dtype: DType,
-        mask: PackMask,
-        l1_acc: bool,
-    },
-    /// `DEST_TARGET_REG_CFG_PACK_SEC0_Offset`: the `Dst` register and row the
-    /// next pack reads its first row from.
-    SetPackOffset { reg: Dst, at: u32 },
-    /// `PACR` per four `Dst` rows.
-    PackRows { rows: u32, last: bool },
-    /// The unpacker's L1 source: the page [`MirOp::CbWait`] waited for, at
-    /// `offset` bytes past the cb's read pointer, plus `extra` 16-byte units
-    /// the RISC-V program computed. The offset names which page of a block this
-    /// unpack reads -- tt-metal's `get_tile_l1_byte_address`, `fifo_rd_ptr +
-    /// fifo_page_size * tile_index` (`cb_api.h:143-151`), where `tile_index` is
-    /// `matmul_tiles`' run-time argument, not a constant.
-    QuasarUnpackBase {
-        cb: Cb,
-        unit: u8,
-        offset: u32,
-        extra: Option<u8>,
-    },
-    /// `SETDMAREG`: stage a 32-bit GPR value into the `Config` bank's
-    /// `NewValue` half-register pair (`ResultHalfReg`), `high` selecting the
-    /// upper 16 bits. The instruction word is built from `value` and pushed
-    /// through the instruction FIFO, exactly as tt-metal's `TT_SETDMAREG`.
-    SetDmaReg {
-        value: u8,
-        /// The GPR whose half-word the instruction writes (`ResultHalfReg` is
-        /// `target * 2 + high`). The unpacker's replay reads its own GPRs
-        /// (`p_gpr_unpack::TILE_SIZE_A`), not the config staging register.
-        target: u8,
-        high: bool,
-    },
-    /// `WRCFG`: write the `Config` word `cfg` from GPR `input`.
-    Wrcfg { input: u8, cfg: u16 },
-    /// `STALLWAIT`: hold `block` until `cond` clears.
-    Stallwait { block: u32, cond: u32 },
-    #[allow(dead_code)] // Constructed by the matmul MOP lowering (next change).
-    /// `MOP`: run the thread's MOP expander. `template` selects the expander
-    /// form, `count` is one less than the iteration count, and `mask_lo` is the
-    /// low 16 bits of the mask; the high 16 come from [`MirOp::MopCfg`]. The
-    /// layout is `WormholeB0/TensixTile/TensixCoprocessor/MOP.md`, confirmed on
-    /// Blackhole by `crates/tt-tests/tests/step36_mop.rs`.
-    Mop {
-        template: u8,
-        count: u8,
-        mask_lo: u16,
-    },
-    /// `MOP_CFG`: set the high 16 bits of the MOP expander's mask
-    /// (`MOP_CFG.md`).
-    #[allow(dead_code)] // Constructed by the matmul MOP lowering (next change).
-    MopCfg { mask_hi: u16 },
-    /// `REPLAY`: record the `count` instructions that follow into the replay
-    /// buffer at `index` (`load`), or execute that range (`exec`). tt-metal's
-    /// `lltt::record` and `lltt::replay_insn`, and what a `Mop` template runs.
-    Replay {
-        index: u16,
-        count: u16,
-        exec: bool,
-        load: bool,
-    },
-    /// The `STALLWAIT` that drains the unpacker (tt-metal's
-    /// `wait_for_unpacker0`, plus `wait_for_unpacker1` for unit 1).
-    WaitUnpacker { unit: u8 },
-    /// The `STALLWAIT` that drains the packer (`wait_for_packer`).
-    WaitPacker,
-    /// `NOP`: the non-consumer `WRCFG.md` wants after the write.
-    Nop,
-    /// `cb_wait_front`: wait for `n` pages to be published on this cb.
-    CbWait { cb: Cb, n: u32 },
-    /// `cb_pop_front`: release the `n` pages [`MirOp::CbWait`] waited for.
-    CbPop { cb: Cb, n: u32 },
-    /// `cb_reserve_back`: wait for `n` free pages on this cb.
-    CbReserve { cb: Cb, n: u32 },
-    /// `cb_push_back`: publish the `n` pages [`MirOp::CbReserve`] reserved.
-    CbPush { cb: Cb, n: u32 },
-    /// `SEMINIT`: the semaphore's initial `Value` and its `Max`.
-    Semset { sem: u8, value: u8 },
-    /// `SEMPOST` on this core.
-    SemPost { sem: u8 },
-    /// tt-metal's `semaphore_post` in `_llk_unpack_AB_matmul_`: a RISC store of
-    /// zero to the semaphore's `SemaphoreAccess` word, announcing that a config
-    /// context has been handed to the unpacker, not that its work finished
-    /// (`llk_unpack_AB_matmul.h:353`, `ckernel.h:268-277`). The matching
-    /// [`MirOp::SemGet`] is pushed after the `MOP`; the pair bounds the
-    /// contexts in flight.
-    SemPostBare { sem: u8 },
-    /// A RISC spin on a semaphore: `while semaphore_read(sem) >= bound`
-    /// (tt-metal's `wait_for_next_context`, `cunpack_common.h:163-168`). The
-    /// read is `SEMAPHORE_ACCESS + 4·sem` in the RISC-V address space
-    /// (`tt-isa/src/tensix.rs`, "RISCV access to semaphores"); `T0`, `T1` and
-    /// `T2` are the loop's scratch.
-    SemPollBelow { sem: u8, bound: u8 },
-    /// `SEMWAIT` on this core, holding `before`'s blocks.
-    SemWait { sem: u8, before: u8 },
-    /// `SEMWAIT` for a non-zero value without the `SEMGET` (tt-metal's
-    /// `packer_wait_for_math_done`). The get belongs to the release.
-    SemWaitNoGet { sem: u8, before: u8 },
-    /// `SEMGET`: decrement a semaphore without waiting (tt-metal's
-    /// `pack_dest_section_done`).
-    SemGet { sem: u8 },
-    /// `SEMWAIT` C1: hold this thread's blocks until `sem`'s value is below
-    /// its maximum.
-    SemWaitFree { sem: u8 },
-    /// `CoprocessorDoneCheck`: `store_blocking(&pc_buf_base[1], 0)` — a store
-    /// to `PC_BUF_BASE + 4`, a load of the same word and an instruction that
-    /// consumes the load, which holds this RISC until the Tensix coprocessor
-    /// has finished every instruction this thread pushed
-    /// (`BabyRISCV/ManualTTSync.md`, "`CoprocessorDoneCheck`";
-    /// `ckernel.h::tensix_sync`). A RISC store cannot be ordered after the
-    /// engine any other way: `STALLWAIT` holds back later Tensix instructions,
-    /// not a RISC store (`cpack_common.h:615-618`).
-    TensixSync,
-    /// `MOPExpanderDoneCheck`: `store_blocking(&pc_buf_base[2], 0)`, the RISC
-    /// store that blocks until this thread's MOP expander is idle. tt-metal's
-    /// `ckernel_template::program` opens with it, so a template may be
-    /// reprogrammed while an earlier `MOP` is still expanding
-    /// (`ckernel_template.h:393`; `ckernel.h:238-241`).
-    MopSync,
-    /// The producer's post on an L1-semaphore edge: store 1 to the word at
-    /// `at`. It follows a [`MirOp::TensixSync`], so the data it announces has
-    /// finished in the engine.
-    L1Post { at: u32 },
-    /// The producer's back-pressure on an L1-semaphore edge: `fence`, `lw`, and
-    /// branch back while the word at `at` is not zero. The fence is the L0
-    /// invalidation every L1 poll needs (`MemoryOrdering.md:57-60`,
-    /// `dataflow_api.h:2114-2125`).
-    L1WaitFree { at: u32 },
-    /// The consumer's take on an L1-semaphore edge: `fence`, `lw`, branch back
-    /// while the word at `at` is zero, then store zero. The take happens before
-    /// the consumer's next access, exactly where `SEMWAIT`+`SEMGET` sat.
-    L1Wait { at: u32 },
-    /// The next `len` ops form one row body run `count` times.
-    Repeat { len: u16, count: u16 },
-    /// Start of a loop: the ops up to the matching [`MirOp::EndLoop`] run
-    /// `count` times.
-    Loop { count: u32 },
-    /// Start of a loop whose trip count is already in `reg`.
-    LoopReg { reg: u8 },
-    /// `reg = value`.
-    Li { reg: u8, value: u32 },
-    /// `reg = *(a0 + arg)`: a launch argument word.
-    LoadArg { reg: u8, arg: i32 },
-    /// `reg = *(base + at)`: a word read out of L1. The movers read a cb's
-    /// page pointer out of the CB table and a program value out of a page.
-    Lw { reg: u8, base: u8, at: i32 },
-    /// `*(base + at) = value`: a word stored to L1 — one of the NoC initiator
-    /// registers, or a value the program asked for.
-    Sw { value: u8, base: u8, at: i32 },
-    /// `bne a, b, imm`: branch by `imm` bytes when the two registers differ.
-    /// This is the hardware instruction, so a spin is written as the two
-    /// instructions it is — a `Lw` and a `Bne` back to it — rather than as a
-    /// macro op that fixes its own base register. A spin has no trip count, so
-    /// it is not a [`MirOp::Loop`].
-    Bne { a: u8, b: u8, imm: i32 },
-    /// The mover's read barrier, tt-metal's `noc_async_read_barrier`
-    /// (`ncrisc_noc_reads_flushed`): poll this NIU's read-response counter until
-    /// it equals the number of reads the program has issued, which `issued`
-    /// holds. The counter is cumulative from reset and `issued` is seeded from
-    /// it at the program's start (`noc_local_state_init`), so neither the
-    /// simulator's zero nor another launch's leftover can satisfy or block it.
-    NiuReadsFlushed { received: i32, issued: u8 },
-    /// The mover's write barrier. It completes on either of the two counters
-    /// the NIU offers for a response-marked write: the cumulative
-    /// `WR_ACK_RECEIVED` reaching the software count `issued` (tt-metal's
-    /// `noc_async_write_barrier`), or the per-ID completion level being seen
-    /// non-zero and then draining to zero (the level
-    /// `firmware/src/lib.rs::drain` waits on for the same NC writes). The first
-    /// is exact while the NIU advances it; the second is the counter this
-    /// silicon does acknowledge these writes in. Either one closing releases
-    /// the page; the level's zero before its issue is why it is seen non-zero
-    /// first.
-    NiuWritesFlushed {
-        acked: i32,
-        issued: u8,
-        outstanding: i32,
-    },
-    /// `ADDI reg, reg, 1`: tt-metal's `noc_reads_num_issued[noc] += 1` /
-    /// `noc_nonposted_writes_acked[noc] += 1`.
-    Increment { reg: u8 },
-    /// `addi d, s, imm`: the hardware's 12-bit immediate add. A mover uses it
-    /// to bias its NIU base onto another command buffer and back, which costs
-    /// no register.
-    Addi { d: u8, s: u8, imm: i32 },
-    /// `tt.rocc.cmdbuf_wr_reg`: write `value` into command-buffer `buffer`'s
-    /// register `register` (`tt_rocc_accel_reg.h` indices, the low six bits of
-    /// the RoCC `funct7`). A Quasar mover programs an overlay command buffer
-    /// this way; there is no memory-mapped initiator block to store into.
-    CmdbufWrReg { buffer: u8, register: u8, value: u8 },
-    /// `tt.rocc.cmdbuf_issue_trans`: fire the transaction staged in `buffer`.
-    CmdbufIssue { buffer: u8 },
-    /// The overlay's completion counter, then a spin until it reads zero:
-    /// `tt.rocc.scmdbuf_wr_sent` (a write's data has left L1) or
-    /// `tt.rocc.scmdbuf_tr_ack` (every issued transaction is acknowledged) into
-    /// `reg`, then `bne reg, zero` back to the read.
-    RoccPoll { write: bool, reg: u8 },
-    /// Wait until the word at `(base)` is non-zero: `fence`, `lw`, then branch
-    /// back, leaving the value in `reg`. `base` holds the address, because a
-    /// collective's words live at a launch-staged address rather than a fixed
-    /// one. The fence is tt-metal's `invalidate_l1_cache` in
-    /// `noc_semaphore_wait` (`dataflow_api.h:2114-2125`); a NoC write into L1
-    /// can be shadowed by the core's L0 cache otherwise.
-    L1PollNonZero { base: u8, reg: u8 },
-    /// Wait until the word at `(base)` is at least `bound`, leaving the value
-    /// in `reg`. This is the sender's credit wait, and it is a `>=` rather than
-    /// an equality so the counter is never re-armed: credits accumulate, and a
-    /// sender that has run ahead of them simply waits.
-    L1PollBelow { base: u8, reg: u8, bound: u8 },
-    /// Run the ops up to the matching [`MirOp::EndIf`] when `cond` is non-zero.
-    /// A two-word long branch (`bne` over a `jal`, as [`MirOp::Loop`] opens):
-    /// a body may carry a whole multicast request.
-    IfNonZero { cond: u8 },
-    /// The end of an [`MirOp::IfNonZero`] body.
-    EndIf,
-    /// `reg = core_info[axis]`: this core's logical grid coordinate.
-    LoadCoord { reg: u8, axis: u8 },
-    /// `d = a op b`, in RISC-V.
-    IArith { op: IOp, d: u8, a: u8, b: u8 },
-    /// `d = cond != 0 ? a : b`, in RISC-V. The ISA has no conditional move
-    /// (no Zicond), so this is the branch form:
-    /// `bne cond, zero, +12; addi d, b, 0; jal zero, +8; addi d, a, 0` — four
-    /// words, which also keeps working when `d` aliases `a` or `b`.
-    Cmov { cond: u8, a: u8, b: u8, d: u8 },
-    /// The branch back to the matching [`MirOp::Loop`] or [`MirOp::LoopReg`].
-    EndLoop,
-}
+/// The machine op set, and the text op set it also carries; the enum lives in
+/// [`crate::op`].
+pub use crate::op::Op as MirOp;
+
 
 /// How an op uses one lane register. A single instruction reads its operands
 /// before it writes its destination, so a destination may share a register with
@@ -1016,93 +232,9 @@ impl MirOp {
 /// The slabs are created by `lower` without any hardware constraint — one `Dst`
 /// per value, one lane register per temporary, one cb per buffer — and
 /// [`MachineKernel::alloc`] is what brings them inside the hardware's limits.
-/// The chip a machine kernel is lowered for. It selects the movers' NoC
-/// request sequence; the datapath programs are the same on both.
-#[derive(Debug, Clone, Copy, Default, Eq, PartialEq)]
-pub enum Target {
-    #[default]
-    Blackhole,
-    Quasar,
-}
-
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
-pub struct MachineKernel {
-    /// Every op, in the order the lowering met it, with the core it runs on.
-    pub ops: Vec<(Core, MirOp)>,
-    /// The chip this machine kernel is lowered for. Only the movers differ: a
-    /// Blackhole mover stores its NoC request into the initiator's register
-    /// block, a Quasar mover stages it in a RoCC command buffer. Everything
-    /// above that — the cbs, the arguments, the address arithmetic — is the
-    /// same program on both.
-    pub target: Target,
-    /// The circular buffers the ops name.
-    pub cbs: Slab<Cb, CbInfo>,
-    /// The `Dst` registers the ops name.
-    pub dsts: Slab<Dst, DstInfo>,
-    /// The `Dst` sections the lowering minted: a block value's `m * n` tiles,
-    /// handed over by math and pack as one unit. tt-metal's `tile_regs_acquire`
-    /// and `tile_regs_commit` bracket the whole section's math and
-    /// `tile_regs_wait`/`tile_regs_release` its whole pack
-    /// (`bmm_large_block_zm.cpp:55-110`), so [`crate::optimize::reg_sync`] syncs
-    /// per section rather than per tile. Every register not named here is a
-    /// section of its own.
-    ///
-    /// The section ids are names until [`MachineKernel::alloc`] gives them
-    /// physical places: `alloc` rewrites them to the slots the block's tiles
-    /// were assigned (a tile with several definitions contributes every slot),
-    /// and `reg_sync` then reads the physical sections.
-    pub sections: Vec<Vec<Dst>>,
-    /// The lane registers the ops name.
-    pub lregs: Slab<LReg, DType>,
-    /// Is the `Dst` bank in 16-bit mode? One mode for the whole kernel.
-    pub dst_is_16_bit: bool,
-    /// The semaphore table, in index order: `(index, initial value)`.
-    pub sems: Vec<(u8, u8)>,
-    /// Byte address of the L1-semaphore l1_semaphore's words, placed by
-    /// [`MachineKernel::plan_cbs`] at the end of the cb arena. Zero when the
-    /// arena was planned before a l1_semaphore was needed.
-    pub l1_sem_base: u32,
-    /// How many l1_semaphore words [`crate::optimize::reg_sync`] handed to the
-    /// l1_semaphore. The setup program seeds this many words at every launch.
-    pub l1_sem_count: u8,
-    /// The initial value of each l1_semaphore word, in index order. A word starts at
-    /// one when its edge's first take precedes its first post (the take
-    /// releases the epoch before the body's first write); every other word
-    /// starts free at zero.
-    pub l1_sem_init: Vec<u8>,
-    /// The multicast sites, in the order the lowering assigned them. Their
-    /// addresses are placed by [`MachineKernel::plan_cbs`].
-    pub mcast: Vec<McastSite>,
-    /// Byte address of the coordinate table: one word per logical `(x, y)`,
-    /// holding the packed NoC coordinate a request names. Placed by
-    /// [`MachineKernel::plan_cbs`] and staged by the runtime, because the
-    /// logical grid is not the physical one on a harvested chip and a rectangle
-    /// has to be named in physical coordinates.
-    pub coords: u32,
-    /// The launch grid, taken from the program's `grid` op.
-    pub grid: [crate::module::GridTerm; 2],
-    /// Where the host stages this core's logical grid coordinate; the two
-    /// chips' launches put it in different words ([`CORE_INFO`]).
-    pub core_info: u32,
-    /// One launch argument per parameter, in program order.
-    pub params: Vec<crate::module::ParamKind>,
-}
+pub use crate::kernel::Kernel as MachineKernel;
 
 impl MachineKernel {
-    /// Append `op` to `core`'s program.
-    pub fn push(&mut self, core: Core, op: MirOp) {
-        self.ops.push((core, op));
-    }
-
-    /// One core's program, in program order. The semaphore inits are not
-    /// instructions and have no program of their own, so they are not here.
-    pub fn stream(&self, core: Core) -> impl Iterator<Item = MirOp> + '_ {
-        self.ops
-            .iter()
-            .filter(move |(c, op)| *c == core && !matches!(op, MirOp::Semset { .. }))
-            .map(|(_, op)| *op)
-    }
-
     /// The `Dst` registers the hardware has: eight in 32-bit mode, sixteen in
     /// 16-bit mode (a 16-bit register is half a 32-bit one).
     pub fn dst_slots(&self) -> u16 {
@@ -1168,8 +300,8 @@ impl fmt::Display for MachineKernel {
                 info.shape[1]
             )?;
         }
-        for (id, dtype) in self.lregs.iter() {
-            writeln!(f, "lreg{} = lane {}", id.0, dtype.name())?;
+        for (id, reg) in self.lregs.iter() {
+            writeln!(f, "lreg{} = lane {} {}", id.0, reg.index, reg.dtype.name())?;
         }
         writeln!(
             f,
@@ -1187,7 +319,7 @@ impl fmt::Display for MachineKernel {
         // tag the encoded listing prints beside each word: a word that runs
         // wrong in a trace leads back to exactly this line.
         let mut nth = [0usize; 5];
-        for (core, op) in self.ops.iter() {
+        for (core, op) in self.iter() {
             let index = match core {
                 Core::Reader => &mut nth[0],
                 Core::Unpack => &mut nth[1],
@@ -1711,6 +843,9 @@ fn write_op(f: &mut dyn fmt::Write, op: &MirOp) -> fmt::Result {
             write!(f, "cmov {}, {}, {}, {}", rx(d), rx(a), rx(b), rx(cond))
         }
         MirOp::EndLoop => write!(f, "endloop"),
+        // A text op prints through its own form; the machine listing never
+        // holds one (the lowering removes them all).
+        other => write!(f, "{other:?}"),
     }
 }
 
@@ -1849,15 +984,15 @@ pub(crate) fn order(m: &MachineKernel) -> Order {
     // listing and the encoded listing print (`; #N`), and a trace word is
     // looked up by it.
     let mut semsets = vec![0usize; cores.len()];
-    for (position, (core, op)) in m.ops.iter().enumerate() {
-        let slot = cores.iter().position(|c| c == core).unwrap_or(0);
+    for (position, (core, op)) in m.iter().enumerate() {
+        let slot = cores.iter().position(|c| *c == core).unwrap_or(0);
         if matches!(op, MirOp::Semset { .. }) {
             semsets[slot] += 1;
             continue;
         }
         let id = nodes.len();
         let index = streams[slot].len() + semsets[slot];
-        nodes.push((*core, index, *op, position));
+        nodes.push((core, index, *op, position));
         id_at.insert(position, id);
         streams[slot].push(id);
     }

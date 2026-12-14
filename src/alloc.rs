@@ -68,7 +68,7 @@ const VIRTUAL: u16 = 16;
 /// removes the circular-buffer operation it would have needed, and the semaphores are derived from
 /// the fused stream.
 pub fn fuse_bodies(m: &mut MachineKernel) -> Result<(), ttStatus> {
-    let entries = m.ops.clone();
+    let entries = m.snapshot();
     // Who writes, who reads and who merely names each `Dst`, over the whole
     // program. A value whose `Dst` any other op names — a pack, a `MOVD2B`, the
     // Matrix Unit — is never interior, whatever the run says.
@@ -113,7 +113,7 @@ pub fn fuse_bodies(m: &mut MachineKernel) -> Result<(), ttStatus> {
             None => out.extend(entries[start..at].iter().copied()),
         }
     }
-    m.ops = out;
+    m.set_ops(out);
     Ok(())
 }
 
@@ -514,6 +514,7 @@ fn allocate_body(
         let tile = m.dsts.push(DstInfo {
             dtype,
             shape: [32, 32],
+            row: 0,
         });
         // One store before the over-budget run, one reload after it, and every
         // later use reads the reload. The value inside the window keeps its
@@ -714,7 +715,7 @@ fn ranges<Id: Copy + Ord + std::hash::Hash>(
     mut touched: impl FnMut(&MirOp) -> Vec<(Id, bool)>,
 ) -> BTreeMap<Id, (usize, usize)> {
     let mut live: BTreeMap<Id, (usize, usize)> = BTreeMap::new();
-    for (at, (_, op)) in m.ops.iter().enumerate() {
+    for (at, (_, op)) in m.iter().enumerate() {
         for (id, _write) in touched(op) {
             live.entry(id)
                 .and_modify(|(_, last)| *last = at)
@@ -763,8 +764,8 @@ fn loop_spans(m: &MachineKernel) -> Result<Vec<(usize, usize)>, ttStatus> {
     let mut spans: Vec<(usize, usize)> = Vec::new();
     let mut stacks: [Vec<usize>; 3] = [Vec::new(), Vec::new(), Vec::new()];
     let mut opened = [0usize; 3];
-    for (at, (role, op)) in m.ops.iter().enumerate() {
-        let Some(r) = slot(*role) else {
+    for (at, (role, op)) in m.iter().enumerate() {
+        let Some(r) = slot(role) else {
             continue;
         };
         match op {
@@ -860,7 +861,7 @@ fn alloc_dsts_inner(m: &mut MachineKernel, extend_packer_drained: bool) -> Resul
             let reg = *reg;
             if !(*start <= *first && *first <= *end)
                 || !matches!(
-                    m.ops.get(*last),
+                    m.entry_at(*last),
                     Some((Core::Pack, MirOp::SetPackOffset { .. }))
                 )
             {
@@ -874,18 +875,19 @@ fn alloc_dsts_inner(m: &mut MachineKernel, extend_packer_drained: bool) -> Resul
             // four sections in flight (o-17: the ring's page 0 came
             // back as the last item's value). Extending past a later unpack
             // alone missed the later math write.
-            let later_write = m
-                .ops
-                .iter()
-                .take((*end).min(m.ops.len()))
-                .enumerate()
+            let later_write = (0..m.len())
+                .take((*end).min(m.len()))
                 .skip(*last + 1)
-                .find(|(_, (role, op))| match op {
-                    MirOp::Setdst { .. } => *role == Core::Unpack,
-                    MirOp::Sfpstore { reg: r, .. } | MirOp::Mvmul { reg: r, .. } => *r == reg,
-                    _ => false,
-                })
-                .map(|(at, _)| at);
+                .find(|&at| {
+                    let (role, op) = m.at_index(at);
+                    match op {
+                        MirOp::Setdst { .. } => role == Core::Unpack,
+                        MirOp::Sfpstore { reg: r, .. } | MirOp::Mvmul { reg: r, .. } => {
+                            *r == reg
+                        }
+                        _ => false,
+                    }
+                });
             if let Some(at) = later_write {
                 *last = (*last).max(at);
             }
@@ -903,17 +905,11 @@ fn alloc_dsts_inner(m: &mut MachineKernel, extend_packer_drained: bool) -> Resul
         if !extend_packer_drained {
             break;
         }
-        let unpacks: Vec<usize> = m
-            .ops
-            .iter()
-            .enumerate()
-            .filter(|(at, (role, op))| {
-                *start <= *at
-                    && *at <= *end
-                    && *role == Core::Unpack
-                    && matches!(op, MirOp::Setdst { .. })
+        let unpacks: Vec<usize> = (*start..=*end)
+            .filter(|&at| {
+                let (role, op) = m.at_index(at);
+                role == Core::Unpack && matches!(op, MirOp::Setdst { .. })
             })
-            .map(|(at, _)| at)
             .collect();
         let mut next_unpack: BTreeMap<usize, usize> = BTreeMap::new();
         for pair in unpacks.windows(2) {
@@ -924,7 +920,7 @@ fn alloc_dsts_inner(m: &mut MachineKernel, extend_packer_drained: bool) -> Resul
                 continue;
             }
             if !matches!(
-                m.ops.get(*first),
+                m.entry_at(*first),
                 Some((Core::Unpack, MirOp::Setdst { .. }))
             ) {
                 continue;
@@ -984,7 +980,7 @@ fn alloc_dsts_inner(m: &mut MachineKernel, extend_packer_drained: bool) -> Resul
     let mut ends: Vec<Option<usize>> = vec![None; slots];
     let mut slot_shape: Vec<Option<[u32; 2]>> = vec![None; slots];
     let all = order.clone();
-    let role_at = |at: usize| m.ops.get(at).map(|(core, _)| *core);
+    let role_at = |at: usize| m.entry_at(at).map(|(core, _)| core);
     let shape_of = |id: Dst| m.dsts.get(id).map(|info| info.shape);
     for (segment, (id, first, last)) in order {
         // A version the write half of the loop rule folded into an earlier
@@ -1036,7 +1032,8 @@ fn alloc_dsts_inner(m: &mut MachineKernel, extend_packer_drained: bool) -> Resul
     // Rewriting needs the segment a *read* sees, which is the segment its most
     // recent write opened: `refs` records exactly that.
     let infos_src: BTreeMap<Dst, DstInfo> = m.dsts.iter().map(|(id, info)| (id, *info)).collect();
-    for (at, (_, op)) in m.ops.iter_mut().enumerate() {
+    for at in 0..m.len() {
+        let (_, op) = m.at_index_mut(at);
         let mut rename: BTreeMap<Dst, Dst> = BTreeMap::new();
         for (orig, segment) in &refs[at] {
             let to = slot_of
@@ -1131,7 +1128,7 @@ fn dst_segments(
     let mut current: BTreeMap<Dst, usize> = BTreeMap::new();
     let mut read_since_write: BTreeSet<Dst> = BTreeSet::new();
     let mut next = 0usize;
-    let mut refs: Vec<Vec<(Dst, usize)>> = Vec::with_capacity(m.ops.len());
+    let mut refs: Vec<Vec<(Dst, usize)>> = Vec::with_capacity(m.len());
     let open = |segments: &mut BTreeMap<usize, (Dst, usize, usize)>,
                 current: &mut BTreeMap<Dst, usize>,
                 next: &mut usize,
@@ -1144,7 +1141,7 @@ fn dst_segments(
         current.insert(reg, segment);
         segment
     };
-    for (at, (_, op)) in m.ops.iter().enumerate() {
+    for (at, (_, op)) in m.iter().enumerate() {
         // A reduction's pool reads the `Dst` it writes: `GAPOOL`/`GMPOOL` fold
         // the `Src` operands into the accumulator already there (`mvmul` with
         // the destination as its addend, `ttsim/src/tensix.cpp`'s
@@ -1246,22 +1243,26 @@ fn alloc_lregs(m: &mut MachineKernel) -> Result<(), ttStatus> {
         rename.insert(id, LReg(slot as u16));
     }
 
-    for (_, op) in m.ops.iter_mut() {
+    for at in 0..m.len() {
+        let (_, op) = m.at_index_mut(at);
         rewrite_lregs(op, &rename);
     }
     let mut dtys: Vec<Option<DType>> = vec![None; slots];
-    for (from, dtype) in m.lregs.iter() {
+    for (from, reg) in m.lregs.iter() {
         let Some(to) = rename.get(&from).copied() else {
             continue;
         };
         let slot = usize::from(to);
         if dtys.get(slot).map(|i| i.is_none()).unwrap_or(false) {
-            dtys[slot] = Some(*dtype);
+            dtys[slot] = Some(reg.dtype);
         }
     }
-    let mut fresh = crate::slab::Slab::<LReg, DType>::new();
-    for dtype in dtys.into_iter().flatten() {
-        fresh.push(dtype);
+    let mut fresh = crate::slab::Slab::<LReg, crate::kernel::LReg>::new();
+    for (index, dtype) in dtys.into_iter().flatten().enumerate() {
+        fresh.push(crate::kernel::LReg {
+            dtype,
+            index: index as u8,
+        });
     }
     m.lregs = fresh;
     Ok(())
@@ -1734,10 +1735,12 @@ copy 32,32 %out [0] = %bo [0]
         let a = m.dsts.push(DstInfo {
             dtype: DType::F32,
             shape: [32, 32],
+            row: 0,
         });
         let b = m.dsts.push(DstInfo {
             dtype: DType::F32,
             shape: [32, 32],
+            row: 0,
         });
         assert_ne!(a, b);
         m.push(
@@ -1789,6 +1792,7 @@ copy 32,32 %out [0] = %bo [0]
         let tile = m.dsts.push(DstInfo {
             dtype: DType::F32,
             shape: [32, 32],
+            row: 0,
         });
         m.push(Core::Math, MirOp::Loop { count: 1 });
         m.push(Core::Unpack, MirOp::Setdst { reg: tile });
@@ -1797,6 +1801,7 @@ copy 32,32 %out [0] = %bo [0]
         let other = m.dsts.push(DstInfo {
             dtype: DType::F32,
             shape: [32, 32],
+            row: 0,
         });
         m.push(Core::Unpack, MirOp::Setdst { reg: other });
         for face in 0..4u32 {
@@ -1861,7 +1866,7 @@ copy 32,32 %out [0] = %bo [0]
         let (segments, refs) = dst_segments(&m);
         let in_place: Vec<usize> = refs
             .iter()
-            .zip(m.ops.iter())
+            .zip(m.iter())
             .filter(|(_, (_, op))| {
                 matches!(
                     op,
@@ -1882,7 +1887,7 @@ copy 32,32 %out [0] = %bo [0]
         );
         alloc(&mut m).expect("two tiles fit");
         let transpose_slots: BTreeSet<u16> = m
-            .ops
+            
             .iter()
             .filter_map(|(_, op)| match op {
                 MirOp::Movd2b { reg, .. }

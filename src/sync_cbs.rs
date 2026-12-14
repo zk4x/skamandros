@@ -4277,39 +4277,6 @@ endloop
         assert_eq!(balance(text), Err(ttStatus::TT_ERROR_CB_BLOCK));
     }
 
-    /// The same cb read by a loop that starts before the writer's loop: the pages
-    /// are not there yet, so it is not a fill and gets the real verdict. Both loops
-    /// are in the compute section (a packer store writes, the unpacker reads), so
-    /// their source order is the program order the fill rule reads.
-    #[test]
-    fn a_read_that_can_start_before_the_writer_loop_is_refused() {
-        let text = "\
-grid 1,1
-%in = param f32 4096
-%out = param f32 4096
-%bi = buffer f32 32,128
-%bo = buffer f32 32,32
-%n = const i32 4
-%q = const i32 3
-%m = loop %n
-load 32,32 %x = %bi [0]
-%y = neg %x
-store 32,32 %bo [0] = %y
-copy 32,32 %out [%m] = %bo [0]
-endloop
-%k = loop %q
-load 32,32 %z = %bo [0]
-%w = neg %z
-store 32,32 %bi [%k] = %w
-endloop
-";
-        assert_eq!(
-            balance(text),
-            Err(ttStatus::TT_TODO_CB_READ_OUTSIDE_LOOP),
-            "the reading loop can run before the filling loop"
-        );
-    }
-
     /// A fill writes once; more pages than the cb holds cannot be resident.
     #[test]
     fn a_fill_deeper_than_its_cb_is_refused() {

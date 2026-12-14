@@ -96,17 +96,48 @@ slab_id!(ParamId, u32);
 pub struct DstId(pub(crate) u16);
 slab_id!(DstId, u16);
 
+impl DstId {
+    /// `Dst` rows one register holds in 32-bit mode: a 32x32 tile of 16-lane
+    /// rows, two rows per tile row.
+    pub const ROWS: u32 = 64;
+}
+
+impl From<DstId> for u32 {
+    fn from(id: DstId) -> Self {
+        u32::from(id.0)
+    }
+}
+
 /// A writable lane register (`SFPLOAD`/`SFPSTORE` address `L0..L7`). An id into
 /// [`Kernel::lregs`]; the allocation pass writes its index into [`LReg::index`].
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct LRegId(pub(crate) u16);
 slab_id!(LRegId, u16);
 
+impl From<LRegId> for u32 {
+    fn from(id: LRegId) -> Self {
+        u32::from(id.0)
+    }
+}
+
+/// A shape's terms: the member ops of a `Shape`, in dimension order. An id into
+/// [`Kernel::shapes`]. The terms are a side table so that [`Op`] stays a plain
+/// `Copy` value: the one virtual variant whose payload is not fixed-size.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct ShapeId(pub(crate) u32);
+slab_id!(ShapeId, u32);
+
 /// A circular buffer: an entry of the `LocalCBInterface` table. An id into
 /// [`Kernel::cbs`].
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct CbId(pub(crate) u16);
 slab_id!(CbId, u16);
+
+impl From<CbId> for u32 {
+    fn from(id: CbId) -> Self {
+        u32::from(id.0)
+    }
+}
 
 /// Which of the two `Src` banks an op reads. The operand names the bank; what
 /// the bank is bound to is [`Kernel::srcs`].
@@ -134,6 +165,50 @@ pub struct Src {
     pub dtype: DType,
 }
 
+/// The core that runs an op. Every op belongs to exactly one, and the five
+/// streams are the five programs the launch runs.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum Core {
+    Reader,
+    Unpack,
+    Math,
+    Pack,
+    Writer,
+}
+
+impl Core {
+    /// The five cores, in the order the streams are laid out.
+    pub const ALL: [Core; 5] = [
+        Core::Reader,
+        Core::Unpack,
+        Core::Math,
+        Core::Pack,
+        Core::Writer,
+    ];
+
+    /// The core's slot in [`Core::ALL`].
+    pub const fn slot(self) -> usize {
+        match self {
+            Core::Reader => 0,
+            Core::Unpack => 1,
+            Core::Math => 2,
+            Core::Pack => 3,
+            Core::Writer => 4,
+        }
+    }
+}
+
+/// The chip a kernel is lowered for. Only the movers differ: a Blackhole mover
+/// stores its NoC request into the initiator's register block, a Quasar mover
+/// stages it in a RoCC command buffer. Everything above that — the cbs, the
+/// arguments, the address arithmetic — is the same program on both.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub enum Target {
+    #[default]
+    Blackhole,
+    Quasar,
+}
+
 /// The phase and the role an op is in.
 ///
 /// [`OpKind::Virtual`] is a text op: the lowering has not yet turned it into
@@ -155,6 +230,35 @@ impl OpKind {
     /// Whether this is a machine op, i.e. whether a core executes it.
     pub const fn is_machine(self) -> bool {
         !matches!(self, OpKind::Virtual)
+    }
+
+    /// The phase and role of an op `core` runs.
+    pub const fn of(core: Core) -> Self {
+        match core {
+            Core::Reader => OpKind::Reader,
+            Core::Unpack => OpKind::Unpack,
+            Core::Math => OpKind::Math,
+            Core::Pack => OpKind::Pack,
+            Core::Writer => OpKind::Writer,
+        }
+    }
+
+    /// The core, or `None` for a virtual op.
+    pub const fn core(self) -> Option<Core> {
+        Some(match self {
+            OpKind::Virtual => return None,
+            OpKind::Reader => Core::Reader,
+            OpKind::Unpack => Core::Unpack,
+            OpKind::Math => Core::Math,
+            OpKind::Pack => Core::Pack,
+            OpKind::Writer => Core::Writer,
+        })
+    }
+}
+
+impl From<Core> for OpKind {
+    fn from(core: Core) -> Self {
+        OpKind::of(core)
     }
 }
 
@@ -239,6 +343,49 @@ pub struct Kernel {
     pub lregs: Slab<LRegId, LReg>,
     /// The two `Src` banks, in [`SrcId::slot`] order.
     pub srcs: (Src, Src),
+    /// The term lists a [`crate::op::Op::Shape`] names.
+    pub shapes: Slab<ShapeId, Vec<OpId>>,
+    /// The ids of the ops in program order. Redundant with the list, which is
+    /// the authority: every edit here is made through a method that relinks,
+    /// and [`Kernel::check_order`] proves the two agree.
+    pub order: Vec<OpId>,
+
+    // ---- the machine side ----
+    /// The chip this kernel is lowered for.
+    pub target: Target,
+    /// The `Dst` sections the lowering minted: a block value's `m * n` tiles,
+    /// handed over by math and pack as one unit. tt-metal's `tile_regs_acquire`
+    /// and `tile_regs_commit` bracket the whole section's math and
+    /// `tile_regs_wait`/`tile_regs_release` its whole pack
+    /// (`bmm_large_block_zm.cpp:55-110`), so `reg_sync` syncs per section
+    /// rather than per tile. Every register not named here is a section of its
+    /// own.
+    pub sections: Vec<Vec<DstId>>,
+    /// Is the `Dst` bank in 16-bit mode? One mode for the whole kernel.
+    pub dst_is_16_bit: bool,
+    /// The semaphore table, in index order: `(index, initial value)`.
+    pub sems: Vec<(u8, u8)>,
+    /// Byte address of the l1_semaphore's words, placed by the placement pass
+    /// at the end of the cb arena. Zero when the arena was planned before a
+    /// l1_semaphore was needed.
+    pub l1_sem_base: u32,
+    /// How many l1_semaphore words the semaphore derivation handed to it. The
+    /// setup program seeds this many words at every launch.
+    pub l1_sem_count: u8,
+    /// The initial value of each l1_semaphore word, in index order.
+    pub l1_sem_init: Vec<u8>,
+    /// The multicast sites, in the order the lowering assigned them.
+    pub mcast: Vec<crate::mir::McastSite>,
+    /// Byte address of the coordinate table: one word per logical `(x, y)`,
+    /// holding the packed NoC coordinate a request names.
+    pub coords: u32,
+    /// The launch grid, taken from the program's `grid` op.
+    pub grid: [crate::module::GridTerm; 2],
+    /// Where the host stages this core's logical grid coordinate; the two
+    /// chips' launches put it in different words.
+    pub core_info: u32,
+    /// One launch argument per parameter, in program order.
+    pub launch_params: Vec<crate::module::ParamKind>,
 }
 
 impl Default for Kernel {
@@ -263,6 +410,20 @@ impl Kernel {
                 Src { dtype: DType::F32 },
                 Src { dtype: DType::F32 },
             ),
+            shapes: Slab::new(),
+            order: Vec::new(),
+            target: Target::default(),
+            sections: Vec::new(),
+            dst_is_16_bit: false,
+            sems: Vec::new(),
+            l1_sem_base: 0,
+            l1_sem_count: 0,
+            l1_sem_init: Vec::new(),
+            mcast: Vec::new(),
+            coords: 0,
+            grid: [crate::module::GridTerm::Const(1), crate::module::GridTerm::Const(1)],
+            core_info: 0,
+            launch_params: Vec::new(),
         }
     }
 
@@ -307,11 +468,14 @@ impl Kernel {
         })
     }
 
-    /// One machine role's ops, in program order.
-    pub fn stream(&self, kind: OpKind) -> impl Iterator<Item = (OpId, &Op)> + '_ {
+    /// One role's program, in program order, copied. The semaphore table's
+    /// `Semset` entries are not instructions and have no stream of their own.
+    pub fn stream(&self, kind: impl Into<OpKind>) -> impl Iterator<Item = Op> + '_ {
+        let kind = kind.into();
         self.ops()
             .filter(move |(_, k, _)| *k == kind)
-            .map(|(id, _, op)| (id, op))
+            .filter(|(_, _, op)| !matches!(op, Op::Semset { .. }))
+            .map(|(_, _, op)| *op)
     }
 
     /// The op after `id` in program order.
@@ -335,7 +499,13 @@ impl Kernel {
     }
 
     /// Append `op` to the list and return its id.
-    pub fn push(&mut self, kind: OpKind, op: Op) -> OpId {
+    pub fn push(&mut self, kind: impl Into<OpKind>, op: Op) {
+        self.push_id(kind, op);
+    }
+
+    /// As [`Kernel::push`], returning the id the op was given.
+    pub fn push_id(&mut self, kind: impl Into<OpKind>, op: Op) -> OpId {
+        let kind = kind.into();
         let id = self.ops.push(OpLinked {
             prev: self.tail,
             next: OpId::NULL,
@@ -348,17 +518,23 @@ impl Kernel {
             self.ops[self.tail].next = id;
         }
         self.tail = id;
+        self.order.push(id);
         id
+    }
+
+    /// Append `op` to `core`'s program.
+    pub fn push_on(&mut self, core: Core, op: Op) -> OpId {
+        self.push_id(core, op)
     }
 
     /// Insert `op` before `at`, in the same phase and role as `at` unless
     /// `kind` says otherwise.
-    pub fn insert_before(&mut self, at: OpId, kind: OpKind, op: Op) -> OpId {
+    pub fn insert_before(&mut self, at: OpId, kind: impl Into<OpKind>, op: Op) -> OpId {
         let prev = self.ops[at].prev;
         let id = self.ops.push(OpLinked {
             prev,
             next: at,
-            kind,
+            kind: kind.into(),
             op,
         });
         self.ops[at].prev = id;
@@ -367,16 +543,215 @@ impl Kernel {
         } else {
             self.ops[prev].next = id;
         }
+        let index = self.index_of(at);
+        self.order.insert(index, id);
         id
     }
 
+    /// Every op with its core, borrowed, in program order: the same shape the
+    /// pass code has always read (`for (core, op) in m.iter()`).
+    pub fn iter(&self) -> impl Iterator<Item = (Core, &Op)> + '_ {
+        self.order
+            .iter()
+            .map(move |&id| (self.core_of(id), &self.ops[id].op))
+    }
+
+    /// Overwrite the op at program position `i`, keeping its phase and role.
+    pub fn set_op_at(&mut self, i: usize, op: Op) {
+        let id = self.order[i];
+        self.ops[id].op = op;
+    }
+
+    /// The ops from program position `i` to the end, copied.
+    pub fn tail_from(&self, i: usize) -> Vec<(Core, Op)> {
+        (i..self.order.len())
+            .map(|at| (self.core_of(self.order[at]), self.ops[self.order[at]].op))
+            .collect()
+    }
+
+    /// The op at program position `i`, copied.
+    pub fn op_at(&self, i: usize) -> Op {
+        *self.at_index(i).1
+    }
+
+    /// The core that runs the op at program position `i`.
+    pub fn core_at(&self, i: usize) -> Core {
+        self.at_index(i).0
+    }
+
+    /// The op at program position `i`, if there is one.
+    pub fn entry_at(&self, i: usize) -> Option<(Core, Op)> {
+        self.get_index(i).map(|(core, op)| (core, *op))
+    }
+
+    /// Take the whole program out, as `(core, op)` pairs, leaving it empty.
+    pub fn take_ops(&mut self) -> Vec<(Core, Op)> {
+        let ops = self.snapshot();
+        self.ops = Slab::new();
+        self.head = OpId::NULL;
+        self.tail = OpId::NULL;
+        self.order.clear();
+        ops
+    }
+
+    /// Append `ops`, in order.
+    pub fn push_many(&mut self, ops: Vec<(Core, Op)>) {
+        for (core, op) in ops {
+            self.push(core, op);
+        }
+    }
+
+    /// Insert `ops` at program position `i`, in order.
+    pub fn splice_at(&mut self, i: usize, ops: Vec<(Core, Op)>) {
+        let ids: Vec<OpId> = self.order.split_off(i);
+        let mut cursor = if i == 0 { self.head } else { self.order[i - 1] };
+        let _ = &mut cursor;
+        self.tail = if i == 0 { OpId::NULL } else { self.order[i - 1] };
+        if self.tail.is_null() {
+            self.head = OpId::NULL;
+        } else {
+            self.ops[self.tail].next = OpId::NULL;
+        }
+        for (core, op) in ops {
+            self.push(core, op);
+        }
+        for id in ids {
+            let prev = self.tail;
+            self.ops[id].prev = prev;
+            self.ops[id].next = OpId::NULL;
+            if prev.is_null() {
+                self.head = id;
+            } else {
+                self.ops[prev].next = id;
+            }
+            self.tail = id;
+            self.order.push(id);
+        }
+    }
+
+    /// The position of `id` in the program order.
+    ///
+    /// This is a linear walk: positions are for the passes that still read the
+    /// program positionally, and no caller may cache one across an edit.
+    pub fn index_of(&self, id: OpId) -> usize {
+        self.order
+            .iter()
+            .position(|&other| other == id)
+            .unwrap_or_else(|| panic!("op {id} is not in the program order"))
+    }
+
+    /// The op at program position `i`, with the core that runs it.
+    pub fn at_index(&self, i: usize) -> (Core, &Op) {
+        let id = self.order[i];
+        (self.core_of(id), &self.ops[id].op)
+    }
+
+    /// The op at program position `i`, mutably.
+    pub fn at_index_mut(&mut self, i: usize) -> (Core, &mut Op) {
+        let id = self.order[i];
+        let core = self.core_of(id);
+        (core, &mut self.ops[id].op)
+    }
+
+    /// The op at program position `i`, if there is one.
+    pub fn get_index(&self, i: usize) -> Option<(Core, &Op)> {
+        self.order.get(i).map(|&id| (self.core_of(id), &self.ops[id].op))
+    }
+
+    /// The core that runs the op `id`.
+    pub fn core_of(&self, id: OpId) -> Core {
+        self.ops[id]
+            .kind
+            .core()
+            .unwrap_or_else(|| panic!("op {id} is virtual and runs on no core"))
+    }
+
+    /// Every op in program order, with the core that runs it.
+    pub fn positional(&self) -> impl Iterator<Item = (Core, &Op)> + '_ {
+        self.order.iter().map(move |&id| (self.core_of(id), &self.ops[id].op))
+    }
+
+    /// A copy of the program as `(core, op)` pairs, for a pass that reads it
+    /// positionally while it edits something else.
+    pub fn snapshot(&self) -> Vec<(Core, Op)> {
+        self.positional().map(|(core, op)| (core, *op)).collect()
+    }
+
+    /// Replace the whole program with `ops`, in that order. The slab is
+    /// rebuilt, so every id held across this call is stale.
+    pub fn set_ops(&mut self, ops: Vec<(Core, Op)>) {
+        self.ops = Slab::new();
+        self.head = OpId::NULL;
+        self.tail = OpId::NULL;
+        self.order.clear();
+        for (core, op) in ops {
+            self.push(core, op);
+        }
+    }
+
+    /// Insert `op` at program position `i`.
+    pub fn insert_at(&mut self, i: usize, core: Core, op: Op) -> OpId {
+        if i == self.order.len() {
+            return self.push_id(core, op);
+        }
+        self.insert_before(self.order[i], core, op)
+    }
+
+    /// Remove the op at program position `i` and return it.
+    pub fn remove_at(&mut self, i: usize) -> (Core, Op) {
+        let id = self.order[i];
+        self.unlink(id);
+        (self.core_of(id), self.ops[id].op)
+    }
+
+    /// Cut the op `id` out of the list and the order.
+    fn unlink(&mut self, id: OpId) {
+        let (prev, next) = (self.ops[id].prev, self.ops[id].next);
+        if prev.is_null() {
+            self.head = next;
+        } else {
+            self.ops[prev].next = next;
+        }
+        if next.is_null() {
+            self.tail = prev;
+        } else {
+            self.ops[next].prev = prev;
+        }
+        let index = self.index_of(id);
+        self.order.remove(index);
+    }
+
+    /// Every op from program position `i` on, removed, in order.
+    pub fn drain_from(&mut self, i: usize) -> Vec<(Core, Op)> {
+        let ids: Vec<OpId> = self.order.split_off(i);
+        let mut out = Vec::with_capacity(ids.len());
+        for id in ids {
+            let core = self.core_of(id);
+            self.unlink(id);
+            out.push((core, self.ops[id].op));
+        }
+        out
+    }
+
+    /// Prove the order vector and the list agree; `SKAM_ORDER_CHECK` turns it
+    /// on at every edit in a debug build.
+    pub fn check_order(&self) {
+        let mut walked = Vec::with_capacity(self.order.len());
+        let mut id = self.head;
+        while !id.is_null() {
+            walked.push(id);
+            id = self.ops[id].next;
+        }
+        assert_eq!(walked, self.order, "the order vector and the list disagree");
+    }
+
     /// Insert `op` after `at`.
-    pub fn insert_after(&mut self, at: OpId, kind: OpKind, op: Op) -> OpId {
+    pub fn insert_after(&mut self, at: OpId, kind: impl Into<OpKind>, op: Op) -> OpId {
         let next = self.ops[at].next;
         let id = self.ops.push(OpLinked {
             prev: at,
             next,
-            kind,
+            kind: kind.into(),
             op,
         });
         self.ops[at].next = id;
@@ -385,6 +760,8 @@ impl Kernel {
         } else {
             self.ops[next].prev = id;
         }
+        let index = self.index_of(at) + 1;
+        self.order.insert(index, id);
         id
     }
 }
