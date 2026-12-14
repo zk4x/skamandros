@@ -11971,3 +11971,26 @@ loop-trip aware) refuses at compile time under `SKAM_VERIFY=1`, so the same
 fault is caught before any simulator run. `scripts/ttsim_trace.sh verify <test>`
 is now the one command that runs the compiler checks and the simulator audit
 together.
+
+### SKAM_VERIFY refuses the loop-carried config-context mismatch at compile time
+
+`debug::unpack_contexts` walks the machine kernel three trips per loop (a loop
+with a stated count only that many, a count in a register three) tracking the
+thread word's selected context and each unpacker's last base-write context. An
+`Unpacr` whose unit's last base write targeted the other context is refused at
+render, before any card or simulator:
+
+```
+libskamandros: op 170 unpacks unit 0 while the thread word at op 180 selects
+config context 1, but unit 0's last base write (op 166) targeted context 0:
+this is loop trip 2, so the unpacker reads the other context's base, i.e. the
+other operand's page or a stale one (SKAM_ORDER prints the two writes)
+```
+
+Datum: with the pre-fix `unpack_context` the binary loop test fails at compile
+with exactly that line; with the shipped pass, coverage is 20 passed with no
+refusal, and the matmul e2e tests compile with no refusal either.
+
+With this and the `TTSIM_AUDIT` base-word item, the fault is named by a
+compiler line and by one simulator line; the manual path (b17 trace, grep the
+two `src_l1` addresses, watch the cfg words) is no longer needed.
