@@ -35,11 +35,10 @@ use std::borrow::Cow;
 use std::collections::BTreeMap;
 
 use crate::dtype::{
-    BOp, DType, Dim, Extent, INDEX, ReduceDim, RegShape, Span, access_shape, broadcast_pair, cb_pages, page_bytes, span_operands,
-    tf32_cast_is_alias, unit_of,
+    BOp, DType, Dim, Extent, INDEX, ReduceDim, RegShape, access_shape, broadcast_pair, tf32_cast_is_alias, unit_of,
 };
 
-use crate::dtype::{acc_reg_shape, acc_reg_shape_checked, is_scalar_immediate, is_value};
+use crate::dtype::{acc_reg_shape, acc_reg_shape_checked, is_value};
 pub use crate::op::{Bcast, BinarySfpOp, ElwOp, IOp, Op, PackMask, UnarySfpOp};
 use crate::slab::{Slab, SlabId};
 use crate::status::ttStatus;

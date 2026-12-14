@@ -14,7 +14,7 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
-use crate::kernel::{Core, DstId, IOp, Kernel, LRegId, Op, OpKind, Target};
+use crate::kernel::{Core, DstId, IOp, Kernel, Op, OpKind, Target};
 use crate::status::ttStatus;
 
 /// The three compute cores, as 0/1/2: the movers have no `DstId` accesses.

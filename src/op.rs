@@ -1445,10 +1445,6 @@ impl Op {
         Op::Mop { template, count, mask_lo }
     }
 
-    pub(crate) const fn mop_cfg(mask_hi: u16) -> Op {
-        Op::MopCfg { mask_hi }
-    }
-
     pub(crate) const fn sfp_setcc(mod1: u32, a: LRegId) -> Op {
         Op::SfpSetcc { mod1: mod1, a: a }
     }

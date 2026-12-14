@@ -22,7 +22,6 @@ use std::collections::BTreeMap;
 
 use crate::kernel::{Kernel, OpId, OpKind};
 use crate::op::Op;
-use crate::parse::{self};
 use crate::status::ttStatus;
 
 /// Write every `loop ... unroll` body out, one copy per trip.

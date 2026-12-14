@@ -40,7 +40,7 @@ impl Kernel {
     }
 }
 fn unfold_of(k: &Kernel) -> Result<Kernel, ttStatus> {
-    let mut b = Build { out: Kernel::default(), old: k, map: BTreeMap::new(), seq: 0 };
+    let mut b = Build { out: Kernel::default(), map: BTreeMap::new(), seq: 0 };
     for (id, op) in k.ops() {
         match *op {
             Op::Unary { op: uop @ (UOp::Floor | UOp::Trunc | UOp::Sqrt), a } => {
@@ -100,16 +100,15 @@ fn unfold_of(k: &Kernel) -> Result<Kernel, ttStatus> {
 /// The kernel being rewritten, the one being built, and the value map between
 /// them. Definitions are visited in program order, so a use always finds its
 /// definition already mapped (`Kernel::verify` guarantees the dominance).
-struct Build<'a> {
+struct Build {
     out: Kernel,
-    old: &'a Kernel,
     map: BTreeMap<OpId, OpId>,
     /// A counter for the names of the values this pass creates, so that
     /// unfolding the same shape twice does not emit the same name twice.
     seq: u32,
 }
 
-impl Build<'_> {
+impl Build {
     fn map_of(&self, v: OpId) -> OpId {
         self.map[&v]
     }

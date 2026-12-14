@@ -55,7 +55,6 @@ impl Kernel {
         // page read inside a loop can have its circular-buffer operation hoisted above that loop by
         // `sync_cbs`, and a value defined inside a loop is not visible outside it.
         let zero = self.insert_before(self.head, OpKind::Virtual, Op::const_op(crate::dtype::INDEX, 0));
-        let mut n = 0usize;
         for (consumer, operand) in consumers {
             let value = owner(self, operand);
             let dtype = self.dtype(value);
@@ -71,7 +70,6 @@ impl Kernel {
                 self.insert_before(consumer, OpKind::Virtual, Op::store(value, cb, zero, [32, 32], false));
             }
             let load = self.insert_before(consumer, OpKind::Virtual, Op::load(cb, zero, [32, 32], None));
-            n += 1;
             let mut replaced = false;
             for parameter in self.ops[consumer].op.parameters_mut() {
                 if *parameter == operand {

@@ -2512,19 +2512,18 @@ impl Kernel {
             // access and per wait/reserve/push/pop, in program order.
             for (id, op) in self.ops() {
                 match *op {
-                    Op::Wait { cb, .. } | Op::Reserve { cb, .. } | Op::Push { cb, .. } | Op::Pop { cb, .. } => {
+                    Op::Wait { .. } | Op::Reserve { .. } | Op::Push { .. } | Op::Pop { .. } => {
                         eprintln!("sync_cbs: {id} {op:?} ({:?})", None::<&String>);
                     }
                     Op::VirtLoop { bound, .. } => {
                         eprintln!("sync_cbs: {id} LOOP bound {:?}", self.const_i32(bound))
                     }
                     Op::VirtEndLoop => eprintln!("sync_cbs: {id} ENDLOOP"),
-                    Op::Load { buffer, .. } | Op::Store { buffer, .. } => {
+                    Op::Load { .. } | Op::Store { .. } => {
                         eprintln!("sync_cbs: {id} {op:?} ({:?})", None::<&String>);
                     }
-                    Op::Copy { dst, src, dst_offset, .. } => {
+                    Op::Copy { .. } => {
                         eprintln!("sync_cbs: {id} {op:?} ({:?} -> {:?})", None::<&String>, None::<&String>);
-                        let _ = dst_offset;
                     }
                     _ => {}
                 }
@@ -3263,14 +3262,6 @@ fn scope_path(k: &Kernel, stack: &[OpId]) -> Result<Vec<Option<i32>>, ttStatus> 
     stack.iter().map(|loop_op| scope_key(k, *loop_op)).collect()
 }
 
-/// The longest shared scope prefix: the deepest depth whose producer path
-/// prefix equals the read's keys, or `None` when nothing is shared.
-fn shared_depth(paths: &[Vec<Option<i32>>], read_keys: &[Option<i32>]) -> Option<usize> {
-    (0..=read_keys.len())
-        .rev()
-        .find(|depth| paths.iter().any(|path| path.len() == *depth && path[..] == read_keys[..*depth]))
-}
-
 /// The cb's page count; 0 when the op is not a cb.
 fn cb_len(k: &Kernel, cb: OpId) -> u32 {
     match *k.at(cb) {
@@ -3296,69 +3287,6 @@ fn note_write(p: &mut Placement, cb: OpId, stack: &[OpId]) {
 /// Record a read of `cb` at `at`.
 fn note_read(p: &mut Placement, cb: OpId, at: OpId, stack: &[OpId], writer: bool, page: Option<u32>) {
     p.consumers.push(Consumer { cb, at, stack: stack.to_vec(), writer, page });
-}
-
-/// Where a page is released after its last reader: the read itself when it is
-/// a writer copy or has no `Src` reader of its own, otherwise the end of the
-/// loop one level above the read (a read that repeats in a loop is released
-/// after the loop), or the last reader.
-fn last_src_pop(p: &Placement, at: OpId, writer: bool, depth: usize) -> Result<OpId, ttStatus> {
-    if writer || !p.last_src.contains_key(&at) {
-        return Ok(at);
-    }
-    let (reader, stack) = &p.last_src[&at];
-    match stack.get(depth) {
-        Some(outer) => p.end_of.get(outer).copied().ok_or_else(|| {
-            eprintln!("libskamandros: sync_cbs: loop {outer} has no end");
-            ttStatus::TT_INTERNAL_BUG
-        }),
-        None => Ok(*reader),
-    }
-}
-
-/// The span a pending read list covers: its earliest wait and latest pop,
-/// with their anchors.
-fn span_of(partials: &[(usize, OpId, usize, OpId, u32)]) -> Option<(usize, OpId, usize, OpId)> {
-    let (mut first, mut wa, mut last, mut pa) = match partials.first() {
-        Some((w, wanchor, p, panchor, _)) => (*w, *wanchor, *p, *panchor),
-        None => return None,
-    };
-    for (w, wanchor, p, panchor, _) in &partials[1..] {
-        if *w < first {
-            first = *w;
-            wa = *wanchor;
-        }
-        if *p > last {
-            last = *p;
-            pa = *panchor;
-        }
-    }
-    Some((first, wa, last, pa))
-}
-
-/// Merge each pending read list into its (cb, body) group's span: the shared
-/// circular-buffer operation starts at the earliest wait and ends at the
-/// latest pop in it.
-fn merge_pending<K: Copy + Ord>(
-    groups: &mut BTreeMap<K, (usize, OpId, usize, OpId, u32)>,
-    pending: &mut BTreeMap<K, Vec<(usize, OpId, usize, OpId, u32)>>,
-    merged: &mut BTreeMap<K, Vec<(usize, OpId, usize, OpId, u32)>>,
-) {
-    for (key, group) in groups.iter_mut() {
-        if let Some(list) = pending.remove(key) {
-            for (w, wanchor, pop, panchor, _) in &list {
-                if *w < group.0 {
-                    group.0 = *w;
-                    group.1 = *wanchor;
-                }
-                if *pop > group.2 {
-                    group.2 = *pop;
-                    group.3 = *panchor;
-                }
-            }
-            merged.insert(*key, list);
-        }
-    }
 }
 
 fn scope_key(k: &Kernel, loop_op: OpId) -> Result<Option<i32>, ttStatus> {

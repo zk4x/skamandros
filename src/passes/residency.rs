@@ -211,7 +211,7 @@ fn apply(k: &mut Kernel, plans: &[Resident]) -> Result<(), ttStatus> {
         // declaration.
         let mut decl_at = plan.buffer;
         let mut store_at = plan.store;
-        for (i, load) in plan.loads.iter().skip(1).enumerate() {
+        for load in plan.loads.iter().skip(1) {
             let cb = k.insert_after(decl_at, OpKind::Virtual, Op::CbId { dtype, page, len });
             decl_at = cb;
             store_at = k.insert_after(store_at, OpKind::Virtual, Op::store(src, cb, offset, shape, false));

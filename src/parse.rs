@@ -10,7 +10,7 @@ use std::collections::BTreeMap;
 use std::fmt;
 
 use crate::dtype::{BOp, UOp};
-use crate::dtype::{DType, Dim, Extent, INDEX, ReduceDim, RegShape, Span, cb_pages, page_bytes, unit_of};
+use crate::dtype::{DType, Dim, Extent, INDEX, Span, cb_pages};
 use crate::kernel::{Kernel, OpId, OpKind};
 use crate::op::Op;
 use crate::status::ttStatus;

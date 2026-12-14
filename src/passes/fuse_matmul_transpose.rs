@@ -54,7 +54,6 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use crate::kernel::{Kernel, OpId, OpKind};
 use crate::op::Op;
-use crate::parse::{self};
 use crate::status::ttStatus;
 
 /// Rewrite every `matmul` whose `b` is a single-use `transpose` — or the

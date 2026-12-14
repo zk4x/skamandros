@@ -15,7 +15,7 @@
 //! stride or a `DstId` address.
 
 use crate::dtype::DType;
-use crate::kernel::{Bcast, BinarySfpOp, CbId, Core, DstId, ElwOp, IOp, Kernel, LRegId, Op, PackMask, Target, UnarySfpOp};
+use crate::kernel::{Bcast, BinarySfpOp, CbId, Core, DstId, ElwOp, IOp, Kernel, Op, PackMask, Target, UnarySfpOp};
 use crate::riscv::{self as rv, Asm, reg};
 use crate::status::ttStatus;
 use tt_isa::arch::Arch;
@@ -42,8 +42,6 @@ pub const SCRATCH_GPR: u32 = 8;
 const FENCE: u32 = 0x0ff0_000f;
 /// Bytes in one row of FP32 `DstId`: the packer's input `Ystride` per row.
 pub const DST_ROW_BYTES: u32 = 16 * 4;
-/// The `AddrMod` entry that steps the packer's input Y by four rows.
-pub const PACK_ADDR_MOD_NEXT_GROUP: u32 = 1;
 
 /// One entry of a role program: a Tensix instruction (emitted as `.ttinsn`) or
 /// a RISC-V instruction (emitted as itself).

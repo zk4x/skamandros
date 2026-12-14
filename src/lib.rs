@@ -18,7 +18,7 @@ pub mod card_state;
 
 pub mod compile;
 pub(crate) mod passes;
-pub(crate) use passes::{alloc, debug, encode, lower, optimize};
+pub(crate) use passes::encode;
 pub mod device;
 pub mod dtype;
 mod host_dma;
