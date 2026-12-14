@@ -68,11 +68,7 @@ pub const RESULTS_FILE: &str = "card.results";
 /// no markers.
 fn default_dir() -> PathBuf {
     let shared = PathBuf::from("/tmp/opencode");
-    if shared.is_dir() {
-        shared
-    } else {
-        std::env::temp_dir()
-    }
+    if shared.is_dir() { shared } else { std::env::temp_dir() }
 }
 
 /// The three files, as paths.
@@ -92,9 +88,7 @@ impl State {
     /// else [`default_dir`].
     pub fn resolve() -> Self {
         match std::env::var_os(DIR_ENV) {
-            Some(dir) => Self {
-                dir: PathBuf::from(dir),
-            },
+            Some(dir) => Self { dir: PathBuf::from(dir) },
             None => Self { dir: default_dir() },
         }
     }
@@ -140,11 +134,7 @@ impl State {
         let wedged = self.wedged_path();
         if let Ok(body) = std::fs::read_to_string(&wedged) {
             let status = ttStatus::TT_ERROR_DEVICE_WEDGED;
-            eprintln!(
-                "libskamandros: {status}: refusing to open the card: {} records a wedge.\n{}",
-                wedged.display(),
-                quote(&body, 9)
-            );
+            eprintln!("libskamandros: {status}: refusing to open the card: {} records a wedge.\n{}", wedged.display(), quote(&body, 9));
             eprintln!(
                 "libskamandros: the board is wedged until a person resets it; after the reset, clear the marker with `skam card-clear` (never from a test, never automatically)"
             );
@@ -156,11 +146,7 @@ impl State {
         let session = self.session_path();
         if let Ok(body) = std::fs::read_to_string(&session) {
             let status = ttStatus::TT_ERROR_DEVICE_WEDGED;
-            eprintln!(
-                "libskamandros: {status}: refusing to open the card: a previous run did not close the device ({}).\n{}",
-                session.display(),
-                quote(&body, 5)
-            );
+            eprintln!("libskamandros: {status}: refusing to open the card: a previous run did not close the device ({}).\n{}", session.display(), quote(&body, 5));
             eprintln!(
                 "libskamandros: its process is still alive, so the board is in use; a session file left behind by a dead process is reaped automatically, and a wedge marker is cleared only by `skam card-clear`"
             );
@@ -181,21 +167,14 @@ impl State {
         }
         let path = self.session_path();
         let body = std::fs::read_to_string(&path).ok()?;
-        let pid = body
-            .lines()
-            .find_map(|line| line.strip_prefix("pid "))
-            .map(str::trim)
-            .unwrap_or("");
+        let pid = body.lines().find_map(|line| line.strip_prefix("pid ")).map(str::trim).unwrap_or("");
         let alive = pid.parse::<u32>().is_ok_and(process_alive);
         if alive {
             return None;
         }
         let shown = if pid.is_empty() { "unknown" } else { pid };
         std::fs::remove_file(&path).ok()?;
-        Some((
-            path,
-            format!("stale session from exited pid {shown}, no wedge marker: cleared"),
-        ))
+        Some((path, format!("stale session from exited pid {shown}, no wedge marker: cleared")))
     }
 
     /// Start a session: refuse if one is open or a wedge is recorded, then write
@@ -205,27 +184,14 @@ impl State {
     /// [`Session::seal`]ed, which a wedged device does: the evidence then stays.
     pub fn begin_session(&self) -> Result<Session, ttStatus> {
         self.refuse()?;
-        let body = format!(
-            "pid {}\nstarted {}\nprogram {}\n",
-            std::process::id(),
-            unix_now(),
-            std::env::current_exe()
-                .map(|p| p.display().to_string())
-                .unwrap_or_else(|_| "?".into())
-        );
+        let body =
+            format!("pid {}\nstarted {}\nprogram {}\n", std::process::id(), unix_now(), std::env::current_exe().map(|p| p.display().to_string()).unwrap_or_else(|_| "?".into()));
         let path = self.session_path();
         if let Err(error) = atomic_write(&path, &body) {
-            fail!(
-                ttStatus::TT_ERROR_DEVICE,
-                "cannot record the card session at {}: {error}",
-                path.display()
-            )
+            fail!(ttStatus::TT_ERROR_DEVICE, "cannot record the card session at {}: {error}", path.display())
         }
         register_exit_hook(&path);
-        Ok(Session {
-            path,
-            sealed: false,
-        })
+        Ok(Session { path, sealed: false })
     }
 
     /// Write the wedge marker, atomically, before a stall returns its error.
@@ -234,21 +200,13 @@ impl State {
     /// the temp file, never a half marker that reads as evidence it is not.
     pub fn write_wedge(&self, element: &WedgeStatus) -> Result<PathBuf, ttStatus> {
         if let Err(error) = std::fs::create_dir_all(&self.dir) {
-            fail!(
-                ttStatus::TT_ERROR_DEVICE,
-                "cannot create the card state directory {}: {error}",
-                self.dir.display()
-            )
+            fail!(ttStatus::TT_ERROR_DEVICE, "cannot create the card state directory {}: {error}", self.dir.display())
         }
         let path = self.wedged_path();
         if let Err(error) = atomic_write(&path, &element.body()) {
             // The error already names the wedge; a marker that will not write is
             // reported beside it and the stall is still returned.
-            refuse!(
-                ttStatus::TT_ERROR_DEVICE,
-                "TT_ERROR_DEVICE: the wedge marker {} could not be written: {error}",
-                path.display()
-            );
+            refuse!(ttStatus::TT_ERROR_DEVICE, "TT_ERROR_DEVICE: the wedge marker {} could not be written: {error}", path.display());
         }
         Ok(path)
     }
@@ -416,10 +374,7 @@ fn process_alive(pid: u32) -> bool {
 /// Unix seconds; no date formatting dependency, and a person reads a timestamp
 /// back with `date -d @<n>`.
 fn unix_now() -> u64 {
-    std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map(|d| d.as_secs())
-        .unwrap_or(0)
+    std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0)
 }
 
 /// Write `body` beside `path` and rename it into place.
@@ -438,11 +393,7 @@ fn atomic_write(path: &Path, body: &str) -> std::io::Result<()> {
 
 /// The first `n` lines of a marker, indented, for a refusal.
 fn quote(body: &str, n: usize) -> String {
-    body.lines()
-        .take(n)
-        .map(|line| format!("  {line}"))
-        .collect::<Vec<_>>()
-        .join("\n")
+    body.lines().take(n).map(|line| format!("  {line}")).collect::<Vec<_>>().join("\n")
 }
 
 #[cfg(test)]
@@ -450,23 +401,14 @@ mod tests {
     use super::*;
 
     fn scratch(tag: &str) -> State {
-        let dir =
-            std::env::temp_dir().join(format!("skam-card-state-{}-{tag}", std::process::id()));
+        let dir = std::env::temp_dir().join(format!("skam-card-state-{}-{tag}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).expect("scratch dir");
         State::at(dir)
     }
 
     fn status() -> WedgeStatus {
-        WedgeStatus {
-            wait: "await_launch (ack)".into(),
-            word: Some(0x4_152c),
-            value: Some(0),
-            generation: 903,
-            tile: (1, 2),
-            program: Some(0xa1b2c3d4),
-            read: None,
-        }
+        WedgeStatus { wait: "await_launch (ack)".into(), word: Some(0x4_152c), value: Some(0), generation: 903, tile: (1, 2), program: Some(0xa1b2c3d4), read: None }
     }
 
     #[test]
@@ -481,11 +423,7 @@ mod tests {
         assert!(body.contains("word 0x4152c\n"));
         assert!(body.contains("value 0x00000000\n"));
         // Atomic: no temp file survives a completed write.
-        let leftovers: Vec<_> = std::fs::read_dir(state.dir())
-            .expect("dir")
-            .filter_map(|e| e.ok())
-            .filter(|e| e.file_name().to_string_lossy().contains("tmp"))
-            .collect();
+        let leftovers: Vec<_> = std::fs::read_dir(state.dir()).expect("dir").filter_map(|e| e.ok()).filter(|e| e.file_name().to_string_lossy().contains("tmp")).collect();
         assert!(leftovers.is_empty(), "temp file left: {leftovers:?}");
         state.clear();
     }
@@ -498,16 +436,8 @@ mod tests {
         assert_eq!(state.refuse(), Err(ttStatus::TT_ERROR_DEVICE_WEDGED));
         let cleared = state.clear();
         assert_eq!(cleared.len(), 1, "one marker cleared");
-        assert!(
-            cleared[0]
-                .1
-                .as_deref()
-                .is_some_and(|b| b.contains("generation 903"))
-        );
-        assert!(
-            !state.wedged_path().exists(),
-            "the clear deleted the marker"
-        );
+        assert!(cleared[0].1.as_deref().is_some_and(|b| b.contains("generation 903")));
+        assert!(!state.wedged_path().exists(), "the clear deleted the marker");
         assert!(state.refuse().is_ok(), "open proceeds after the clear");
     }
 
@@ -523,16 +453,10 @@ mod tests {
         assert!(!state.session_path().exists(), "a clean drop clears it");
 
         // A session whose pid is this live process: another run owns the board.
-        let body = format!(
-            "pid {}\nstarted 1795362000\nprogram /x/test\n",
-            std::process::id()
-        );
+        let body = format!("pid {}\nstarted 1795362000\nprogram /x/test\n", std::process::id());
         std::fs::write(state.session_path(), &body).expect("session file");
         assert_eq!(state.refuse(), Err(ttStatus::TT_ERROR_DEVICE_WEDGED));
-        assert_eq!(
-            state.begin_session().err(),
-            Some(ttStatus::TT_ERROR_DEVICE_WEDGED)
-        );
+        assert_eq!(state.begin_session().err(), Some(ttStatus::TT_ERROR_DEVICE_WEDGED));
         let cleared = state.clear();
         assert_eq!(cleared.len(), 1, "only the session was left");
         assert!(cleared[0].1.as_deref().is_some_and(|b| b.contains("pid ")));
@@ -550,19 +474,13 @@ mod tests {
         let dead = "pid 4294967295\nstarted 1795362000\nprogram /x/test\n";
         std::fs::write(state.session_path(), dead).expect("session file");
         assert!(state.refuse().is_ok(), "a dead-pid session must not refuse");
-        assert!(
-            !state.session_path().exists(),
-            "the dead-pid session is reaped"
-        );
+        assert!(!state.session_path().exists(), "the dead-pid session is reaped");
 
         // The same dead pid with a wedge marker is evidence, not stale state.
         std::fs::write(state.session_path(), dead).expect("session file");
         state.write_wedge(&status()).expect("marker");
         assert_eq!(state.refuse(), Err(ttStatus::TT_ERROR_DEVICE_WEDGED));
-        assert!(
-            state.session_path().exists(),
-            "the marker keeps the session"
-        );
+        assert!(state.session_path().exists(), "the marker keeps the session");
         assert!(state.wedged_path().exists(), "the marker is never reaped");
 
         // A live pid is refused even without a marker.
@@ -570,10 +488,7 @@ mod tests {
         let live = format!("pid {}\nstarted 1795362000\n", std::process::id());
         std::fs::write(state.session_path(), &live).expect("session file");
         assert_eq!(state.refuse(), Err(ttStatus::TT_ERROR_DEVICE_WEDGED));
-        assert!(
-            state.session_path().exists(),
-            "a live run keeps its session"
-        );
+        assert!(state.session_path().exists(), "a live run keeps its session");
         state.clear();
     }
 
@@ -587,10 +502,7 @@ mod tests {
         let session = state.begin_session().expect("session");
         std::mem::forget(session); // the static device: the guard never drops
         clear_session_at(false, &state.session_path());
-        assert!(
-            !state.session_path().exists(),
-            "atexit removes a session no marker stands beside"
-        );
+        assert!(!state.session_path().exists(), "atexit removes a session no marker stands beside");
 
         // With a marker, the session and the marker both stay.
         std::fs::write(state.session_path(), "pid 1\n").expect("session");
@@ -617,10 +529,7 @@ mod tests {
             Err("the body refused the program")
         }
         assert!(open_then_fail(&state).is_err());
-        assert!(
-            !state.session_path().exists(),
-            "an error return is not evidence of a wedge"
-        );
+        assert!(!state.session_path().exists(), "an error return is not evidence of a wedge");
         assert!(state.refuse().is_ok(), "the next open proceeds");
         state.clear();
     }
@@ -634,10 +543,7 @@ mod tests {
         session.seal();
         state.write_wedge(&status()).expect("marker");
         drop(session);
-        assert!(
-            state.session_path().exists(),
-            "evidence survives a wedge close"
-        );
+        assert!(state.session_path().exists(), "evidence survives a wedge close");
         assert_eq!(state.refuse(), Err(ttStatus::TT_ERROR_DEVICE_WEDGED));
         assert_eq!(state.clear().len(), 2, "marker and session both cleared");
     }
@@ -645,11 +551,7 @@ mod tests {
     #[test]
     fn a_stale_marker_from_a_previous_run_is_quoted_not_ignored() {
         let state = scratch("quote");
-        std::fs::write(
-            state.wedged_path(),
-            "skamandros card wedge marker\nversion 1\npid 7\ntile 3, 4\n",
-        )
-        .expect("marker");
+        std::fs::write(state.wedged_path(), "skamandros card wedge marker\nversion 1\npid 7\ntile 3, 4\n").expect("marker");
         assert_eq!(state.refuse(), Err(ttStatus::TT_ERROR_DEVICE_WEDGED));
         let quoted = quote(&std::fs::read_to_string(state.wedged_path()).unwrap(), 9);
         assert!(quoted.contains("tile 3, 4"), "{quoted}");

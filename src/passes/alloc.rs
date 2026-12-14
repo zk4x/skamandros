@@ -210,11 +210,7 @@ fn parse_sweeps(section: &[Op]) -> Option<Vec<Sweep>> {
         }
         sweeps.push(Sweep { gap, rows });
     }
-    if sweeps.is_empty() {
-        None
-    } else {
-        Some(sweeps)
-    }
+    if sweeps.is_empty() { None } else { Some(sweeps) }
 }
 
 /// The `Dst` row a row body starts at.
@@ -231,46 +227,14 @@ fn rows_match(a: &[Op], b: &[Op], delta: u32) -> bool {
         return false;
     }
     a.iter().zip(b).all(|(a, b)| match (a, b) {
-        (
-            Op::Sfpload {
-                lreg: la,
-                reg: ra,
-                at: aa,
-                dtype: da,
-            },
-            Op::Sfpload {
-                lreg: lb,
-                reg: rb,
-                at: ab,
-                dtype: db,
-            },
-        )
-        | (
-            Op::Sfpstore {
-                lreg: la,
-                reg: ra,
-                at: aa,
-                dtype: da,
-            },
-            Op::Sfpstore {
-                lreg: lb,
-                reg: rb,
-                at: ab,
-                dtype: db,
-            },
-        ) => la == lb && ra == rb && da == db && *ab == *aa + delta,
+        (Op::Sfpload { lreg: la, reg: ra, at: aa, dtype: da }, Op::Sfpload { lreg: lb, reg: rb, at: ab, dtype: db })
+        | (Op::Sfpstore { lreg: la, reg: ra, at: aa, dtype: da }, Op::Sfpstore { lreg: lb, reg: rb, at: ab, dtype: db }) => la == lb && ra == rb && da == db && *ab == *aa + delta,
         _ => a == b,
     })
 }
 
 /// Fuse the sweeps of one section, in order.
-fn fuse_section(
-    m: &mut Kernel,
-    sweeps: &[Sweep],
-    stores: &BTreeMap<Dst, usize>,
-    loads: &BTreeMap<Dst, usize>,
-    other: &BTreeSet<Dst>,
-) -> Result<Vec<Op>, ttStatus> {
+fn fuse_section(m: &mut Kernel, sweeps: &[Sweep], stores: &BTreeMap<Dst, usize>, loads: &BTreeMap<Dst, usize>, other: &BTreeSet<Dst>) -> Result<Vec<Op>, ttStatus> {
     let mut out: Vec<Op> = Vec::new();
     // Who reads each value, over the whole section: the cone is the
     // reader-closure of its first sweep, so a value defined early and used at
@@ -314,13 +278,7 @@ fn fuse_section(
 
 /// Merge a group of sweeps into one row body in virtual lane space, then
 /// allocate it.
-fn build_group(
-    m: &mut Kernel,
-    group: &[Sweep],
-    global_stores: &BTreeMap<Dst, usize>,
-    global_loads: &BTreeMap<Dst, usize>,
-    other: &BTreeSet<Dst>,
-) -> Result<Vec<Op>, ttStatus> {
+fn build_group(m: &mut Kernel, group: &[Sweep], global_stores: &BTreeMap<Dst, usize>, global_loads: &BTreeMap<Dst, usize>, other: &BTreeSet<Dst>) -> Result<Vec<Op>, ttStatus> {
     // Which sweep writes and reads each value.
     let mut producers: BTreeMap<Dst, Vec<usize>> = BTreeMap::new();
     let mut readers: BTreeMap<Dst, Vec<usize>> = BTreeMap::new();
@@ -404,9 +362,7 @@ fn build_group(
         }
         for op in &sweep.rows[0] {
             match *op {
-                Op::Sfpload {
-                    lreg, reg, dtype, ..
-                } => {
+                Op::Sfpload { lreg, reg, dtype, .. } => {
                     let lane = map[&lreg];
                     match cross.get(&reg) {
                         Some(&value) if !defined.contains(&reg) => {
@@ -420,9 +376,7 @@ fn build_group(
                         None => body.push(Op::sfpload(lane, reg, 0, dtype)),
                     }
                 }
-                Op::Sfpstore {
-                    lreg, reg, dtype, ..
-                } => {
+                Op::Sfpstore { lreg, reg, dtype, .. } => {
                     let lane = map[&lreg];
                     match cross.get(&reg) {
                         Some(&value) => {
@@ -455,15 +409,7 @@ fn build_group(
 /// again, as many times as it takes.
 fn allocate_body(m: &mut Kernel, body: &mut Vec<Op>, dtype: DType) -> Result<(), ttStatus> {
     loop {
-        let regs: Vec<Vec<(u16, bool, bool)>> = body
-            .iter()
-            .map(|op| {
-                op.lreg_params()
-                    .into_iter()
-                    .map(|(lreg, use_)| (lreg.0, use_.reads(), use_.writes()))
-                    .collect()
-            })
-            .collect();
+        let regs: Vec<Vec<(u16, bool, bool)>> = body.iter().map(|op| op.lreg_params().into_iter().map(|(lreg, use_)| (lreg.0, use_.reads(), use_.writes())).collect()).collect();
         if let Some(assign) = linear_scan(&regs, usize::from(LREGS)) {
             let mut rename: BTreeMap<LReg, LReg> = BTreeMap::new();
             for (name, slot) in assign {
@@ -476,23 +422,12 @@ fn allocate_body(m: &mut Kernel, body: &mut Vec<Op>, dtype: DType) -> Result<(),
             return Ok(());
         }
         let (before, after) = mask_states(body);
-        let Some((name, a, b)) = split_at_pressure(&regs, &before, &after, usize::from(LREGS))
-        else {
+        let Some((name, a, b)) = split_at_pressure(&regs, &before, &after, usize::from(LREGS)) else {
             eprintln!("libskamandros: the body needs more lane registers than the {LREGS} it has");
             return Err(ttStatus::TT_ERROR_LANE_REGISTER);
         };
-        let fresh = regs
-            .iter()
-            .flatten()
-            .map(|(id, _, _)| *id)
-            .filter(|id| *id >= VIRTUAL)
-            .max()
-            .map_or(VIRTUAL, |id| id + 1);
-        let tile = m.dsts.push(DstInfo {
-            dtype,
-            shape: [32, 32],
-            row: 0,
-        });
+        let fresh = regs.iter().flatten().map(|(id, _, _)| *id).filter(|id| *id >= VIRTUAL).max().map_or(VIRTUAL, |id| id + 1);
+        let tile = m.dsts.push(DstInfo { dtype, shape: [32, 32], row: 0 });
         // One store before the over-budget run, one reload after it, and every
         // later use reads the reload. The value inside the window keeps its
         // register; that is what makes it a window and not a reload per use.
@@ -500,10 +435,7 @@ fn allocate_body(m: &mut Kernel, body: &mut Vec<Op>, dtype: DType) -> Result<(),
         // them bit-exact for both `f32` and `i32` bodies.
         body.insert(a, Op::sfpstore(LRegId::from(name), tile, 0, DType::I32));
         let after = b + 1;
-        body.insert(
-            after + 1,
-            Op::sfpload(LRegId::from(fresh), tile, 0, DType::I32),
-        );
+        body.insert(after + 1, Op::sfpload(LRegId::from(fresh), tile, 0, DType::I32));
         let mut rename: BTreeMap<LReg, LReg> = BTreeMap::new();
         rename.insert(LRegId::from(name), LRegId::from(fresh));
         for op in body.iter_mut().skip(after + 2) {
@@ -537,11 +469,7 @@ fn mask_states(body: &[Op]) -> (Vec<bool>, Vec<bool>) {
 /// is exact because a row body is one block.
 fn linear_scan(body: &[Vec<(u16, bool, bool)>], budget: usize) -> Option<BTreeMap<u16, u8>> {
     let (def, last) = live_ranges(body);
-    let mut order: Vec<(u16, i64, i64)> = last
-        .iter()
-        .filter(|(name, _)| **name >= VIRTUAL)
-        .map(|(&name, &end)| (name, def[&name], end))
-        .collect();
+    let mut order: Vec<(u16, i64, i64)> = last.iter().filter(|(name, _)| **name >= VIRTUAL).map(|(&name, &end)| (name, def[&name], end)).collect();
     order.sort_by_key(|&(name, start, _)| (start, name));
     let mut assign: BTreeMap<u16, u8> = BTreeMap::new();
     let mut active: Vec<(u16, u8, i64)> = Vec::new();
@@ -593,18 +521,9 @@ fn live_ranges(body: &[Vec<(u16, bool, bool)>]) -> (BTreeMap<u16, i64>, BTreeMap
 /// before the run and a reload point (also full) before its next use. The
 /// widest window wins, because one store and one reload then cover the whole
 /// run instead of one reload per use.
-fn split_at_pressure(
-    body: &[Vec<(u16, bool, bool)>],
-    before: &[bool],
-    after: &[bool],
-    budget: usize,
-) -> Option<(u16, usize, usize)> {
+fn split_at_pressure(body: &[Vec<(u16, bool, bool)>], before: &[bool], after: &[bool], budget: usize) -> Option<(u16, usize, usize)> {
     let (def, last) = live_ranges(body);
-    let names: Vec<u16> = last
-        .keys()
-        .copied()
-        .filter(|name| *name >= VIRTUAL)
-        .collect();
+    let names: Vec<u16> = last.keys().copied().filter(|name| *name >= VIRTUAL).collect();
     let counts: Vec<usize> = (0..body.len())
         .map(|at| {
             names
@@ -634,31 +553,16 @@ fn split_at_pressure(
         if def_at < 0 || def_at > peak as i64 || end < peak as i64 {
             continue;
         }
-        let uses: Vec<usize> = (0..body.len())
-            .filter(|at| body[*at].iter().any(|&(touched, _, _)| touched == name))
-            .collect();
+        let uses: Vec<usize> = (0..body.len()).filter(|at| body[*at].iter().any(|&(touched, _, _)| touched == name)).collect();
         if uses.iter().any(|&at| at >= ra && at <= rb) {
             continue;
         }
-        let prev = uses
-            .iter()
-            .copied()
-            .filter(|&at| at < ra)
-            .max()
-            .unwrap_or(0);
-        let next = uses
-            .iter()
-            .copied()
-            .filter(|&at| at > rb)
-            .min()
-            .unwrap_or(body.len());
+        let prev = uses.iter().copied().filter(|&at| at < ra).max().unwrap_or(0);
+        let next = uses.iter().copied().filter(|&at| at > rb).min().unwrap_or(body.len());
         let Some(a) = (prev + 1..=ra).find(|&at| before.get(at).copied().unwrap_or(false)) else {
             continue;
         };
-        let Some(b) = (rb..next)
-            .rev()
-            .find(|&at| after.get(at).copied().unwrap_or(false))
-        else {
+        let Some(b) = (rb..next).rev().find(|&at| after.get(at).copied().unwrap_or(false)) else {
             continue;
         };
         if a >= peak || b < peak {
@@ -674,16 +578,11 @@ fn split_at_pressure(
 
 /// One register's live range over the machine order: the first op that writes
 /// it and the last op that touches it.
-fn ranges<Id: Copy + Ord + std::hash::Hash>(
-    m: &Kernel,
-    mut touched: impl FnMut(&Op) -> Vec<(Id, bool)>,
-) -> BTreeMap<Id, (usize, usize)> {
+fn ranges<Id: Copy + Ord + std::hash::Hash>(m: &Kernel, mut touched: impl FnMut(&Op) -> Vec<(Id, bool)>) -> BTreeMap<Id, (usize, usize)> {
     let mut live: BTreeMap<Id, (usize, usize)> = BTreeMap::new();
     for (at, (_, op)) in m.iter().enumerate() {
         for (id, _write) in touched(op) {
-            live.entry(id)
-                .and_modify(|(_, last)| *last = at)
-                .or_insert((at, at));
+            live.entry(id).and_modify(|(_, last)| *last = at).or_insert((at, at));
         }
     }
     live
@@ -704,11 +603,7 @@ fn dst_touches(op: &Op) -> Vec<(Dst, bool)> {
         // with the block; the clear itself is a write of the whole half.
         Op::ZeroaccHalf { reg } => vec![(reg, true)],
         Op::Mvmul { reg, .. } => vec![(reg, true)],
-        Op::Elw { reg, .. }
-        | Op::Gapool { reg, .. }
-        | Op::Gmpool { reg, .. }
-        | Op::Mova2d { reg, .. }
-        | Op::Movb2d { reg, .. } => vec![(reg, true)],
+        Op::Elw { reg, .. } | Op::Gapool { reg, .. } | Op::Gmpool { reg, .. } | Op::Mova2d { reg, .. } | Op::Movb2d { reg, .. } => vec![(reg, true)],
         Op::Movd2b { reg, .. } => vec![(reg, false)],
         Op::SetPackOffset { reg, .. } => vec![(reg, false)],
         _ => Vec::new(),
@@ -745,9 +640,7 @@ fn loop_spans(m: &Kernel) -> Result<Vec<(usize, usize)>, ttStatus> {
             }
             Op::EndLoop => {
                 let Some(ordinal) = stacks[r].pop() else {
-                    return Err(crate::status::internal_bug(
-                        "alloc: an end-of-loop has no open loop",
-                    ));
+                    return Err(crate::status::internal_bug("alloc: an end-of-loop has no open loop"));
                 };
                 spans[ordinal].1 = spans[ordinal].1.max(at);
             }
@@ -823,12 +716,7 @@ fn alloc_dsts_inner(m: &mut Kernel, extend_packer_drained: bool) -> Result<(), t
         }
         for (reg, first, last) in segments.values_mut() {
             let reg = *reg;
-            if !(*start <= *first && *first <= *end)
-                || !matches!(
-                    m.entry_at(*last),
-                    Some((Core::Pack, Op::SetPackOffset { .. }))
-                )
-            {
+            if !(*start <= *first && *first <= *end) || !matches!(m.entry_at(*last), Some((Core::Pack, Op::SetPackOffset { .. }))) {
                 continue;
             }
             // The next *writer* of this slot, whatever role it is. The packer
@@ -839,17 +727,14 @@ fn alloc_dsts_inner(m: &mut Kernel, extend_packer_drained: bool) -> Result<(), t
             // four sections in flight (o-17: the ring's page 0 came
             // back as the last item's value). Extending past a later unpack
             // alone missed the later math write.
-            let later_write = (0..m.len())
-                .take((*end).min(m.len()))
-                .skip(*last + 1)
-                .find(|&at| {
-                    let (role, op) = m.at_index(at);
-                    match op {
-                        Op::Setdst { .. } => role == Core::Unpack,
-                        Op::Sfpstore { reg: r, .. } | Op::Mvmul { reg: r, .. } => *r == reg,
-                        _ => false,
-                    }
-                });
+            let later_write = (0..m.len()).take((*end).min(m.len())).skip(*last + 1).find(|&at| {
+                let (role, op) = m.at_index(at);
+                match op {
+                    Op::Setdst { .. } => role == Core::Unpack,
+                    Op::Sfpstore { reg: r, .. } | Op::Mvmul { reg: r, .. } => *r == reg,
+                    _ => false,
+                }
+            });
             if let Some(at) = later_write {
                 *last = (*last).max(at);
             }
@@ -926,8 +811,7 @@ fn alloc_dsts_inner(m: &mut Kernel, extend_packer_drained: bool) -> Result<(), t
     };
     let slots = m.dst_slots() as usize;
     // The order of first use, so the scan is deterministic.
-    let mut order: Vec<(usize, (Dst, usize, usize))> =
-        segments.iter().map(|(s, r)| (*s, *r)).collect();
+    let mut order: Vec<(usize, (Dst, usize, usize))> = segments.iter().map(|(s, r)| (*s, *r)).collect();
     order.sort_by_key(|(_, (_, first, last))| (*first, *last));
 
     let mut slot_of: BTreeMap<usize, Dst> = BTreeMap::new();
@@ -947,10 +831,7 @@ fn alloc_dsts_inner(m: &mut Kernel, extend_packer_drained: bool) -> Result<(), t
         // extended range already covers the loop.
         let l1_semaphore = outermost(segment);
         if l1_semaphore != segment {
-            let slot = slot_of
-                .get(&l1_semaphore)
-                .copied()
-                .ok_or_else(|| crate::status::internal_bug("alloc: a carried `Dst` has no slot"))?;
+            let slot = slot_of.get(&l1_semaphore).copied().ok_or_else(|| crate::status::internal_bug("alloc: a carried `Dst` has no slot"))?;
             slot_of.insert(segment, slot);
             continue;
         }
@@ -995,10 +876,7 @@ fn alloc_dsts_inner(m: &mut Kernel, extend_packer_drained: bool) -> Result<(), t
         let (_, op) = m.at_index_mut(at);
         let mut rename: BTreeMap<Dst, Dst> = BTreeMap::new();
         for (orig, segment) in &refs[at] {
-            let to = slot_of
-                .get(segment)
-                .copied()
-                .ok_or_else(|| crate::status::internal_bug("alloc: a `Dst` has no segment"))?;
+            let to = slot_of.get(segment).copied().ok_or_else(|| crate::status::internal_bug("alloc: a `Dst` has no segment"))?;
             rename.insert(*orig, to);
         }
         rewrite_dsts(op, &rename);
@@ -1039,16 +917,12 @@ fn alloc_dsts_inner(m: &mut Kernel, extend_packer_drained: bool) -> Result<(), t
                     continue;
                 }
                 found[r] = true;
-                let slot = slot_of.get(segment).copied().ok_or_else(|| {
-                    crate::status::internal_bug("alloc: a section names an unallocated `Dst`")
-                })?;
+                let slot = slot_of.get(segment).copied().ok_or_else(|| crate::status::internal_bug("alloc: a section names an unallocated `Dst`"))?;
                 spans.push((*first, *last, slot));
             }
         }
         if found.iter().any(|seen| !seen) {
-            return Err(crate::status::internal_bug(
-                "alloc: a section names a `Dst` with no segment",
-            ));
+            return Err(crate::status::internal_bug("alloc: a section names a `Dst` with no segment"));
         }
         spans.sort_by_key(|(first, last, _)| (*first, *last));
         let mut at = 0usize;
@@ -1086,12 +960,7 @@ fn dst_segments(m: &Kernel) -> (BTreeMap<usize, (Dst, usize, usize)>, Vec<Vec<(D
     let mut read_since_write: BTreeSet<Dst> = BTreeSet::new();
     let mut next = 0usize;
     let mut refs: Vec<Vec<(Dst, usize)>> = Vec::with_capacity(m.len());
-    let open = |segments: &mut BTreeMap<usize, (Dst, usize, usize)>,
-                current: &mut BTreeMap<Dst, usize>,
-                next: &mut usize,
-                reg: Dst,
-                at: usize|
-     -> usize {
+    let open = |segments: &mut BTreeMap<usize, (Dst, usize, usize)>, current: &mut BTreeMap<Dst, usize>, next: &mut usize, reg: Dst, at: usize| -> usize {
         let segment = *next;
         *next += 1;
         segments.insert(segment, (reg, at, at));
@@ -1120,21 +989,12 @@ fn dst_segments(m: &Kernel) -> (BTreeMap<usize, (Dst, usize, usize)>, Vec<Vec<(D
         // exactly that split inside a loop body (transpose reads `dst0`, writes
         // `dst1`): the tile's left half stayed exact and its right faces came
         // back as another stage's value (`NOTES.md` (29o-44)).
-        let in_place = matches!(
-            op,
-            Op::Mvmul { .. }
-                | Op::Gapool { .. }
-                | Op::Gmpool { .. }
-                | Op::Movb2d { .. }
-                | Op::Mova2d { .. }
-        );
+        let in_place = matches!(op, Op::Mvmul { .. } | Op::Gapool { .. } | Op::Gmpool { .. } | Op::Movb2d { .. } | Op::Mova2d { .. });
         let mut at_refs = Vec::new();
         for (reg, write) in dst_touches(op) {
             let had_segment = current.contains_key(&reg);
             if !write && !had_segment && std::env::var_os("SKAM_DST_TRACE").is_some() {
-                eprintln!(
-                    "alloc: read of {reg:?} at {at} has no producer before it; the write that follows continues its segment (a configuration op hoisted out of its loop)"
-                );
+                eprintln!("alloc: read of {reg:?} at {at} has no producer before it; the write that follows continues its segment (a configuration op hoisted out of its loop)");
             }
             let segment = if !write {
                 match current.get(&reg).copied() {
@@ -1169,28 +1029,18 @@ fn dst_segments(m: &Kernel) -> (BTreeMap<usize, (Dst, usize, usize)>, Vec<Vec<(D
 
 /// Assign the physical lane registers, rewriting every op that names one.
 fn alloc_lregs(m: &mut Kernel) -> Result<(), ttStatus> {
-    let live = ranges(m, |op| {
-        op.lreg_params()
-            .into_iter()
-            .map(|(lreg, use_)| (lreg, use_.writes()))
-            .collect()
-    });
+    let live = ranges(m, |op| op.lreg_params().into_iter().map(|(lreg, use_)| (lreg, use_.writes())).collect());
     let slots = usize::from(crate::passes::alloc::LREGS);
     // Lane registers 8 upwards are the hardware's own constants (`LREG_ZERO`
     // is 9, `LREG_ONE` 10), not allocation slots: an op that names one keeps
     // it, so a sequence can read a constant without spending a work lane.
-    let mut order: Vec<(LReg, (usize, usize))> = live
-        .into_iter()
-        .filter(|(id, _)| usize::from(*id) < slots)
-        .collect();
+    let mut order: Vec<(LReg, (usize, usize))> = live.into_iter().filter(|(id, _)| usize::from(*id) < slots).collect();
     order.sort_by_key(|(_, (first, last))| (*first, *last));
 
     let mut rename: BTreeMap<LReg, LReg> = BTreeMap::new();
     let mut ends: Vec<Option<usize>> = vec![None; slots];
     for (id, (first, last)) in order {
-        let free = ends
-            .iter()
-            .position(|end| end.map(|end| end < first).unwrap_or(true));
+        let free = ends.iter().position(|end| end.map(|end| end < first).unwrap_or(true));
         let Some(slot) = free else {
             let _ = (id, first);
             eprintln!("libskamandros: lane {id:?} {first}..{last} has no free register");
@@ -1216,10 +1066,7 @@ fn alloc_lregs(m: &mut Kernel) -> Result<(), ttStatus> {
     }
     let mut fresh = crate::slab::Slab::<LRegId, crate::kernel::LRegInfo>::new();
     for (index, dtype) in dtys.into_iter().flatten().enumerate() {
-        fresh.push(crate::kernel::LRegInfo {
-            dtype,
-            index: index as u8,
-        });
+        fresh.push(crate::kernel::LRegInfo { dtype, index: index as u8 });
     }
     m.lregs = fresh;
     Ok(())
@@ -1277,14 +1124,9 @@ fn plan_cbs_of(m: &mut Kernel, data_base: u32) -> Result<(), ttStatus> {
     infos.sort_by_key(|(id, _)| *id);
     let count = infos.len() as u32;
     for (_, info) in infos.iter_mut() {
-        let bytes = info
-            .page_bytes
-            .checked_mul(info.len)
-            .ok_or(ttStatus::TT_ERROR_L1_OVERFLOW)?;
+        let bytes = info.page_bytes.checked_mul(info.len).ok_or(ttStatus::TT_ERROR_L1_OVERFLOW)?;
         let base = at.div_ceil(ALIGN) * ALIGN;
-        let end = base
-            .checked_add(bytes)
-            .ok_or(ttStatus::TT_ERROR_L1_OVERFLOW)?;
+        let end = base.checked_add(bytes).ok_or(ttStatus::TT_ERROR_L1_OVERFLOW)?;
         if u64::from(end) > tt_isa::arch::blackhole::l1::DATA.end {
             let _ = (base, end);
             eprintln!("libskamandros: cb arena ends at {end}, past L1");
@@ -1294,17 +1136,12 @@ fn plan_cbs_of(m: &mut Kernel, data_base: u32) -> Result<(), ttStatus> {
         at = end;
     }
     let iface = at.div_ceil(ALIGN) * ALIGN;
-    let table = crate::riscv::cb::COUNT
-        .checked_mul(crate::riscv::cb::STRIDE)
-        .ok_or(ttStatus::TT_ERROR_L1_OVERFLOW)?;
+    let table = crate::riscv::cb::COUNT.checked_mul(crate::riscv::cb::STRIDE).ok_or(ttStatus::TT_ERROR_L1_OVERFLOW)?;
     // The live table the roles advance, then the pristine copy the firmware
     // installs it from at every launch (`crate::runtime::iface_pristine`). The
     // two are adjacent because B's dump block is too small for a table of up to
     // 32 CBs, so the launch message names the copy instead of carrying it.
-    let end = iface
-        .checked_add(table)
-        .and_then(|end| end.checked_add(table))
-        .ok_or(ttStatus::TT_ERROR_L1_OVERFLOW)?;
+    let end = iface.checked_add(table).and_then(|end| end.checked_add(table)).ok_or(ttStatus::TT_ERROR_L1_OVERFLOW)?;
     if u64::from(end) > tt_isa::arch::blackhole::l1::DATA.end {
         let _ = (iface, end);
         eprintln!("libskamandros: iface table ends at {end}, past L1");
@@ -1315,10 +1152,7 @@ fn plan_cbs_of(m: &mut Kernel, data_base: u32) -> Result<(), ttStatus> {
     // a receiver can name its sender's.
     let mcast = end.div_ceil(ALIGN) * ALIGN;
     let sites = u32::try_from(m.mcast.len()).map_err(|_| ttStatus::TT_ERROR_L1_OVERFLOW)?;
-    let mcast_end = sites
-        .checked_mul(crate::kernel::McastSite::BYTES)
-        .and_then(|bytes| mcast.checked_add(bytes))
-        .ok_or(ttStatus::TT_ERROR_L1_OVERFLOW)?;
+    let mcast_end = sites.checked_mul(crate::kernel::McastSite::BYTES).and_then(|bytes| mcast.checked_add(bytes)).ok_or(ttStatus::TT_ERROR_L1_OVERFLOW)?;
     if u64::from(mcast_end) > tt_isa::arch::blackhole::l1::DATA.end {
         let _ = (mcast, mcast_end);
         eprintln!("libskamandros: mcast sites end at {mcast_end}, past L1");
@@ -1337,9 +1171,7 @@ fn plan_cbs_of(m: &mut Kernel, data_base: u32) -> Result<(), ttStatus> {
     // worker list.
     let at = mcast_end.div_ceil(ALIGN) * ALIGN;
     let bytes = crate::kernel::COORDS_WORDS as u32 * 4;
-    let arena_end = at
-        .checked_add(bytes)
-        .ok_or(ttStatus::TT_ERROR_L1_OVERFLOW)?;
+    let arena_end = at.checked_add(bytes).ok_or(ttStatus::TT_ERROR_L1_OVERFLOW)?;
     if u64::from(arena_end) > tt_isa::arch::blackhole::l1::DATA.end {
         eprintln!("libskamandros: coords end at {arena_end}, past L1");
         return Err(ttStatus::TT_ERROR_L1_ARENA);
@@ -1353,9 +1185,7 @@ fn plan_cbs_of(m: &mut Kernel, data_base: u32) -> Result<(), ttStatus> {
     // until after this plan.
     let l1_sems = arena_end.div_ceil(ALIGN) * ALIGN;
     let l1_bytes = u32::from(crate::passes::lower::L1_SEMS) * 4;
-    let l1_end = l1_sems
-        .checked_add(l1_bytes)
-        .ok_or(ttStatus::TT_ERROR_L1_OVERFLOW)?;
+    let l1_end = l1_sems.checked_add(l1_bytes).ok_or(ttStatus::TT_ERROR_L1_OVERFLOW)?;
     if u64::from(l1_end) > tt_isa::arch::blackhole::l1::DATA.end {
         let _ = (l1_sems, l1_end);
         eprintln!("libskamandros: L1 semaphores end at {l1_end}, past L1");
@@ -1366,19 +1196,10 @@ fn plan_cbs_of(m: &mut Kernel, data_base: u32) -> Result<(), ttStatus> {
     // [`plan_end`] reads and what the host-DMA staging base is derived from. A
     // region added after it would move the module's last byte without moving
     // `plan_end`, and the staging would land on it; this is the cross-check.
-    debug_assert_eq!(
-        plan_end(m),
-        l1_end,
-        "the L1-semaphore l1_semaphore is the last region `plan_cbs` places"
-    );
+    debug_assert_eq!(plan_end(m), l1_end, "the L1-semaphore l1_semaphore is the last region `plan_cbs` places");
     for (k, (_, info)) in infos.iter_mut().enumerate() {
-        let stride = u32::try_from(k)
-            .ok()
-            .and_then(|k| crate::riscv::cb::STRIDE.checked_mul(k))
-            .ok_or(ttStatus::TT_ERROR_TOO_MANY_PARAMETERS)?;
-        info.iface_entry = iface
-            .checked_add(stride)
-            .ok_or(ttStatus::TT_ERROR_L1_OVERFLOW)?;
+        let stride = u32::try_from(k).ok().and_then(|k| crate::riscv::cb::STRIDE.checked_mul(k)).ok_or(ttStatus::TT_ERROR_TOO_MANY_PARAMETERS)?;
+        info.iface_entry = iface.checked_add(stride).ok_or(ttStatus::TT_ERROR_L1_OVERFLOW)?;
     }
     let _ = count;
     for (id, info) in infos {
@@ -1553,8 +1374,7 @@ copy 32,32 %out [0] = %bo [0]
     /// address — the program never reaches a launch that would read past L1.
     #[test]
     fn an_arena_overfill_is_refused() {
-        let mut text =
-            String::from("grid 1,1\n%in = param f32 1048576\n%out = param f32 1048576\n");
+        let mut text = String::from("grid 1,1\n%in = param f32 1048576\n%out = param f32 1048576\n");
         // 64 buffers of 32 KiB each exceed the L1 data arena; the page shape is
         // wider than the 32x32 tile the copies move, which a cb page allows.
         for i in 0..32 {
@@ -1563,8 +1383,7 @@ copy 32,32 %out [0] = %bo [0]
             ));
         }
         let k = crate::kernel::Kernel::parse(&text).expect("parses");
-        let err = crate::compile::compile(&k, crate::kernel::Target::Blackhole)
-            .expect_err("an arena overfill must refuse");
+        let err = crate::compile::compile(&k, crate::kernel::Target::Blackhole).expect_err("an arena overfill must refuse");
         eprintln!("arena overfill refuses: {err}");
         assert_eq!(err, crate::status::ttStatus::TT_ERROR_L1_ARENA);
     }
@@ -1580,16 +1399,14 @@ copy 32,32 %out [0] = %bo [0]
     /// answers with today.
     #[test]
     fn more_buffers_than_the_interface_table_is_refused() {
-        let mut text =
-            String::from("grid 1,1\n%in = param f32 1048576\n%out = param f32 1048576\n");
+        let mut text = String::from("grid 1,1\n%in = param f32 1048576\n%out = param f32 1048576\n");
         for i in 0..97 {
             text.push_str(&format!(
                 "%b{i} = buffer f32 1,32\n%o{i} = buffer f32 1,32\ncopy 1,32 %b{i} [0] = %in [{i}]\nload 1,32 %x{i} = %b{i} [0]\n%y{i} = neg %x{i}\nstore 1,32 %o{i} [0] = %y{i}\ncopy 1,32 %out [{i}] = %o{i} [0]\n"
             ));
         }
         let k = crate::kernel::Kernel::parse(&text).expect("parses");
-        let err = crate::compile::compile(&k, crate::kernel::Target::Blackhole)
-            .expect_err("overrunning the interface table must refuse");
+        let err = crate::compile::compile(&k, crate::kernel::Target::Blackhole).expect_err("overrunning the interface table must refuse");
         eprintln!("interface-table overrun refuses: {err}");
     }
 
@@ -1600,8 +1417,7 @@ copy 32,32 %out [0] = %bo [0]
     /// reaches a launch that would spill one tile's registers into another's.
     #[test]
     fn more_live_dst_values_than_slots_is_refused() {
-        let mut text =
-            String::from("grid 1,1\n%in = param f32 1048576\n%out = param f32 1048576\n");
+        let mut text = String::from("grid 1,1\n%in = param f32 1048576\n%out = param f32 1048576\n");
         for i in 0..10 {
             text.push_str(&format!("%b{i} = buffer f32 32,32\ncopy 32,32 %b{i} [0] = %in [{i}]\nload 32,32 %x{i} = %b{i} [0]\n"));
         }
@@ -1609,32 +1425,18 @@ copy 32,32 %out [0] = %bo [0]
         for i in 2..10 {
             text.push_str(&format!("%s{i} = add %s{} %x{i}\n", i - 1));
         }
-        text.push_str(
-            "%bo = buffer f32 32,32\nstore 32,32 %bo [0] = %s9\ncopy 32,32 %out [0] = %bo [0]\n",
-        );
+        text.push_str("%bo = buffer f32 32,32\nstore 32,32 %bo [0] = %s9\ncopy 32,32 %out [0] = %bo [0]\n");
         let k = crate::kernel::Kernel::parse(&text).expect("parses");
-        let err = crate::compile::compile(&k, crate::kernel::Target::Blackhole)
-            .expect_err("ten live tiles in eight slots must refuse");
+        let err = crate::compile::compile(&k, crate::kernel::Target::Blackhole).expect_err("ten live tiles in eight slots must refuse");
         eprintln!("dst-live overrun refuses: {err}");
         assert_eq!(err, crate::status::ttStatus::TT_ERROR_DST_SLOTS_EXHAUSTED);
     }
 
     #[test]
     fn activations_are_one_row_body() {
-        for (name, chain) in [
-            ("sigmoid", SIGMOID_CHAIN),
-            ("silu", SILU_CHAIN),
-            ("tanh", TANH_CHAIN),
-            ("gelu", GELU_CHAIN),
-            ("elu", ELU_CHAIN),
-        ] {
+        for (name, chain) in [("sigmoid", SIGMOID_CHAIN), ("silu", SILU_CHAIN), ("tanh", TANH_CHAIN), ("gelu", GELU_CHAIN), ("elu", ELU_CHAIN)] {
             let m = lowered(&activation(chain));
-            assert_eq!(
-                traffic(&m, Core::Math),
-                (1, 1, 1),
-                "{name} must be one body, one load, one store; got {:?}",
-                traffic(&m, Core::Math)
-            );
+            assert_eq!(traffic(&m, Core::Math), (1, 1, 1), "{name} must be one body, one load, one store; got {:?}", traffic(&m, Core::Math));
         }
     }
 
@@ -1648,78 +1450,30 @@ copy 32,32 %out [0] = %bo [0]
         for i in 0..9u16 {
             body.push(Op::lane_const(LRegId(VIRTUAL + i), u32::from(i)));
         }
-        body.push(Op::sfp_mad(
-            0,
-            LRegId(VIRTUAL),
-            LRegId(VIRTUAL + 1),
-            LRegId(VIRTUAL + 2),
-            LRegId(VIRTUAL + 3),
-        ));
-        body.push(Op::sfp_mad(
-            0,
-            LRegId(VIRTUAL + 4),
-            LRegId(VIRTUAL + 5),
-            LRegId(VIRTUAL + 6),
-            LRegId(VIRTUAL + 7),
-        ));
-        body.push(Op::binary_sfp(
-            crate::kernel::BinarySfpOp::Add,
-            LRegId(VIRTUAL + 8),
-            LRegId(VIRTUAL),
-            LRegId(VIRTUAL + 9),
-        ));
+        body.push(Op::sfp_mad(0, LRegId(VIRTUAL), LRegId(VIRTUAL + 1), LRegId(VIRTUAL + 2), LRegId(VIRTUAL + 3)));
+        body.push(Op::sfp_mad(0, LRegId(VIRTUAL + 4), LRegId(VIRTUAL + 5), LRegId(VIRTUAL + 6), LRegId(VIRTUAL + 7)));
+        body.push(Op::binary_sfp(crate::kernel::BinarySfpOp::Add, LRegId(VIRTUAL + 8), LRegId(VIRTUAL), LRegId(VIRTUAL + 9)));
         allocate_body(&mut m, &mut body, DType::F32).expect("the spill makes it fit");
         assert_eq!(usize::from(m.dsts.len()), 1, "one spill tile");
-        assert_eq!(
-            body.iter()
-                .filter(|op| matches!(op, Op::Sfpstore { .. }))
-                .count(),
-            1,
-            "one store per spilled value: {body:?}"
-        );
-        assert_eq!(
-            body.iter()
-                .filter(|op| matches!(op, Op::Sfpload { .. }))
-                .count(),
-            1,
-            "one reload per spilled value: {body:?}"
-        );
-        let used: BTreeSet<u16> = body
-            .iter()
-            .flat_map(|op| op.lreg_params())
-            .map(|(lreg, _)| lreg.0)
-            .filter(|id| !(8..16).contains(id))
-            .collect();
-        assert!(
-            used.iter().all(|id| *id < u16::from(LREGS)),
-            "every lane is physical after the scan: {used:?}"
-        );
+        assert_eq!(body.iter().filter(|op| matches!(op, Op::Sfpstore { .. })).count(), 1, "one store per spilled value: {body:?}");
+        assert_eq!(body.iter().filter(|op| matches!(op, Op::Sfpload { .. })).count(), 1, "one reload per spilled value: {body:?}");
+        let used: BTreeSet<u16> = body.iter().flat_map(|op| op.lreg_params()).map(|(lreg, _)| lreg.0).filter(|id| !(8..16).contains(id)).collect();
+        assert!(used.iter().all(|id| *id < u16::from(LREGS)), "every lane is physical after the scan: {used:?}");
     }
 
     /// Two values that do not overlap share one physical register.
     #[test]
     fn two_disjoint_ranges_share_a_register() {
         let mut m = Kernel::default();
-        let a = m.dsts.push(DstInfo {
-            dtype: DType::F32,
-            shape: [32, 32],
-            row: 0,
-        });
-        let b = m.dsts.push(DstInfo {
-            dtype: DType::F32,
-            shape: [32, 32],
-            row: 0,
-        });
+        let a = m.dsts.push(DstInfo { dtype: DType::F32, shape: [32, 32], row: 0 });
+        let b = m.dsts.push(DstInfo { dtype: DType::F32, shape: [32, 32], row: 0 });
         assert_ne!(a, b);
         m.push(Core::Math, Op::sfpstore(LRegId(0), a, 0, DType::F32));
         m.push(Core::Math, Op::sfpload(LRegId(0), a, 0, DType::F32));
         m.push(Core::Math, Op::sfpstore(LRegId(0), b, 0, DType::F32));
         m.alloc().expect("they fit");
         assert_eq!(usize::from(m.dsts.len()), 1);
-        assert_eq!(
-            m.dsts.iter().next().expect("one register").1.shape,
-            [32, 32]
-        );
+        assert_eq!(m.dsts.iter().next().expect("one register").1.shape, [32, 32]);
     }
 
     /// tt-metal's 32-bit transpose is in place at one `dst_index`
@@ -1733,47 +1487,27 @@ copy 32,32 %out [0] = %bo [0]
     #[test]
     fn an_in_place_transpose_is_one_dst_lifetime_and_one_slot() {
         let mut m = Kernel::default();
-        let tile = m.dsts.push(DstInfo {
-            dtype: DType::F32,
-            shape: [32, 32],
-            row: 0,
-        });
+        let tile = m.dsts.push(DstInfo { dtype: DType::F32, shape: [32, 32], row: 0 });
         m.push(Core::Math, Op::Loop { count: 1 });
         m.push(Core::Unpack, Op::Setdst { reg: tile });
         // A second unpack write in the body, so a slot freed inside the body
         // is not simply the answer.
-        let other = m.dsts.push(DstInfo {
-            dtype: DType::F32,
-            shape: [32, 32],
-            row: 0,
-        });
+        let other = m.dsts.push(DstInfo { dtype: DType::F32, shape: [32, 32], row: 0 });
         m.push(Core::Unpack, Op::Setdst { reg: other });
         for face in 0..4u32 {
             for i in 0..4u32 {
-                m.push(
-                    Core::Math,
-                    Op::movd2b(true, 16 + 4 * i, 1, true, false, tile, face * 16 + 4 * i),
-                );
+                m.push(Core::Math, Op::movd2b(true, 16 + 4 * i, 1, true, false, tile, face * 16 + 4 * i));
             }
             m.push(Core::Math, Op::Trnspsrcb);
             for i in 0..4u32 {
-                m.push(
-                    Core::Math,
-                    Op::movd2b(false, 16 + 4 * i, 1, true, false, tile, face * 16 + 4 * i),
-                );
+                m.push(Core::Math, Op::movd2b(false, 16 + 4 * i, 1, true, false, tile, face * 16 + 4 * i));
             }
             for i in 0..4u32 {
-                m.push(
-                    Core::Math,
-                    Op::movb2d(false, 16 + 4 * i, 1, false, true, tile, face * 16 + 4 * i),
-                );
+                m.push(Core::Math, Op::movb2d(false, 16 + 4 * i, 1, false, true, tile, face * 16 + 4 * i));
             }
         }
         for band in 0..8u32 {
-            m.push(
-                Core::Math,
-                Op::mova2d(true, 8 * band, 1, true, tile, 8 * band),
-            );
+            m.push(Core::Math, Op::mova2d(true, 8 * band, 1, true, tile, 8 * band));
         }
         m.push(Core::Math, Op::EndLoop);
         let (segments, refs) = dst_segments(&m);
@@ -1792,26 +1526,15 @@ copy 32,32 %out [0] = %bo [0]
             .flat_map(|(at_refs, _)| at_refs.iter().map(|(_, segment)| *segment))
             .collect();
         let distinct: BTreeSet<usize> = in_place.iter().copied().collect();
-        assert_eq!(
-            distinct.len(),
-            1,
-            "the in-place transpose is {} lifetimes: {segments:?}",
-            distinct.len()
-        );
+        assert_eq!(distinct.len(), 1, "the in-place transpose is {} lifetimes: {segments:?}", distinct.len());
         m.alloc().expect("two tiles fit");
         let transpose_slots: BTreeSet<u16> = m
             .iter()
             .filter_map(|(_, op)| match op {
-                Op::Movd2b { reg, .. } | Op::Movb2d { reg, .. } | Op::Mova2d { reg, .. } => {
-                    Some(reg.0)
-                }
+                Op::Movd2b { reg, .. } | Op::Movb2d { reg, .. } | Op::Mova2d { reg, .. } => Some(reg.0),
                 _ => None,
             })
             .collect();
-        assert_eq!(
-            transpose_slots.len(),
-            1,
-            "the transpose reads and writes one slot, got {transpose_slots:?}"
-        );
+        assert_eq!(transpose_slots.len(), 1, "the transpose reads and writes one slot, got {transpose_slots:?}");
     }
 }

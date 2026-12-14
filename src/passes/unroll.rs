@@ -35,10 +35,7 @@ impl Kernel {
 }
 fn unroll_of(k: &Kernel) -> Result<Kernel, ttStatus> {
     let ops: Vec<(OpId, Op)> = k.ops().map(|(id, op)| (id, op.clone())).collect();
-    let mut u = Unroll {
-        old: k,
-        out: Kernel::default(),
-    };
+    let mut u = Unroll { old: k, out: Kernel::default() };
     let mut map: BTreeMap<OpId, OpId> = BTreeMap::new();
     u.emit(&ops, 0, ops.len(), &mut map)?;
     Ok(u.out)
@@ -50,30 +47,17 @@ struct Unroll<'a> {
 }
 
 impl Unroll<'_> {
-    fn emit(
-        &mut self,
-        ops: &[(OpId, Op)],
-        from: usize,
-        to: usize,
-        map: &mut BTreeMap<OpId, OpId>,
-    ) -> Result<(), ttStatus> {
+    fn emit(&mut self, ops: &[(OpId, Op)], from: usize, to: usize, map: &mut BTreeMap<OpId, OpId>) -> Result<(), ttStatus> {
         let mut at = from;
         while at < to {
             let (id, op) = &ops[at];
             match op {
-                Op::VirtLoop {
-                    bound,
-                    unroll: true,
-                } => {
+                Op::VirtLoop { bound, unroll: true } => {
                     let end = matching_end(ops, at, to)?;
                     // The bound may itself be a value the enclosing trip folded
                     // to a constant, so the copied kernel is asked first.
                     let copied = map.get(bound).copied().unwrap_or(*bound);
-                    let Some(trips) = self
-                        .out
-                        .const_i32(copied)
-                        .or_else(|| self.old.const_i32(*bound))
-                    else {
+                    let Some(trips) = self.out.const_i32(copied).or_else(|| self.old.const_i32(*bound)) else {
                         eprintln!("libskamandros: loop {id} bound {bound} does not fold");
                         return Err(ttStatus::TT_ERROR_LOOP_BOUND_SYMBOLIC);
                     };
@@ -82,9 +66,7 @@ impl Unroll<'_> {
                         return Err(ttStatus::TT_ERROR_LOOP_BOUND_SYMBOLIC);
                     }
                     for trip in 0..trips {
-                        let value = self
-                            .out
-                            .push_id(OpKind::Virtual, Op::const_op(dtype::INDEX, trip as u32));
+                        let value = self.out.push_id(OpKind::Virtual, Op::const_op(dtype::INDEX, trip as u32));
                         // One trip's values are dead once the trip is written:
                         // seed the body's map with the enclosing scope and drop
                         // it, so the next trip gets its own copies.
@@ -94,15 +76,10 @@ impl Unroll<'_> {
                     }
                     at = end + 1;
                 }
-                Op::VirtLoop {
-                    bound,
-                    unroll: false,
-                } => {
+                Op::VirtLoop { bound, unroll: false } => {
                     let end = matching_end(ops, at, to)?;
                     let bound = *map.get(bound).ok_or(ttStatus::TT_ERROR_VALUE_UNDEFINED)?;
-                    let new = self
-                        .out
-                        .push_id(OpKind::Virtual, Op::virt_loop(bound, false));
+                    let new = self.out.push_id(OpKind::Virtual, Op::virt_loop(bound, false));
                     map.insert(*id, new);
                     self.emit(ops, at + 1, end, map)?;
                     self.out.push(OpKind::Virtual, Op::VirtEndLoop);

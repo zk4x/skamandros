@@ -101,34 +101,15 @@ pub enum ElwOp {
 pub enum Op {
     // ---- machine half: what the roles execute ----
     /// `SFPLOAD`: `Dst` row into a lane register.
-    Sfpload {
-        lreg: LRegId,
-        reg: DstId,
-        at: u32,
-        dtype: DType,
-    },
+    Sfpload { lreg: LRegId, reg: DstId, at: u32, dtype: DType },
     /// `SFPSTORE`: lane register into a `Dst` row.
-    Sfpstore {
-        lreg: LRegId,
-        reg: DstId,
-        at: u32,
-        dtype: DType,
-    },
+    Sfpstore { lreg: LRegId, reg: DstId, at: u32, dtype: DType },
     /// `SFPLOADI` twice: the two halves of `bits` into every lane of `lreg`.
     LaneConst { lreg: LRegId, bits: u32 },
     /// One unary SFPU instruction; the operand is a lane register.
-    UnarySfp {
-        op: UnarySfpOp,
-        a: LRegId,
-        d: LRegId,
-    },
+    UnarySfp { op: UnarySfpOp, a: LRegId, d: LRegId },
     /// One binary SFPU instruction; both operands are lane registers.
-    BinarySfp {
-        op: BinarySfpOp,
-        a: LRegId,
-        b: LRegId,
-        d: LRegId,
-    },
+    BinarySfp { op: BinarySfpOp, a: LRegId, b: LRegId, d: LRegId },
     /// `SFPMOV`: one lane into another, unchanged.
     SfpMov { a: LRegId, d: LRegId },
     /// `SFPABS`: the magnitude of `a`. `mod1` 0 negates a two's complement
@@ -147,21 +128,11 @@ pub enum Op {
     /// `SFPIADD`: `d = a + imm` (or `a + VC` when `mod1`'s argument bit is
     /// clear), with `a` in the instruction's `VC` slot. Modifier 4 is
     /// "leave the lane flags alone", 2 the two's-complement `VC - VD` form.
-    SfpIadd {
-        imm: u32,
-        a: LRegId,
-        d: LRegId,
-        mod1: u32,
-    },
+    SfpIadd { imm: u32, a: LRegId, d: LRegId, mod1: u32 },
     /// `SFPSHFT`: `d = a` shifted by the amount in `amount`'s lane. `mod1` 2
     /// is the arithmetic (sign-extending) right shift; without it the shift is
     /// logical.
-    SfpShft {
-        mod1: u32,
-        amount: LRegId,
-        a: LRegId,
-        d: LRegId,
-    },
+    SfpShft { mod1: u32, amount: LRegId, a: LRegId, d: LRegId },
     /// `SFPSETCC`: set the lane condition mask from `a`. It writes no lane, so
     /// the op has no destination: `VD` is only the backdoor-load gate, and the
     /// encoder passes 0 there.
@@ -173,23 +144,12 @@ pub enum Op {
     SfpArecip { mod1: u32, a: LRegId, d: LRegId },
     /// `SFPMUL24`: the low (or, with `upper`, the high) 23 bits of the product
     /// of two 23-bit integers.
-    SfpMul24 {
-        upper: bool,
-        a: LRegId,
-        b: LRegId,
-        d: LRegId,
-    },
+    SfpMul24 { upper: bool, a: LRegId, b: LRegId, d: LRegId },
     /// `SFPMAD`: `d = a * b + c` in one rounding step. `mod1`'s bit 1 is
     /// "negate the addend" (`a * b - c`), the form the hardware uses for a
     /// bare multiply; a negated *product* is a `SfpMov` in the complement-sign
     /// form, since the instruction has no mode for it.
-    SfpMad {
-        mod1: u32,
-        a: LRegId,
-        b: LRegId,
-        c: LRegId,
-        d: LRegId,
-    },
+    SfpMad { mod1: u32, a: LRegId, b: LRegId, c: LRegId, d: LRegId },
     /// `SFPSTOCHRND`: `a` to a small integer, keeping `mod1`'s range, with
     /// `round`'s rounding.
     SfpStochRnd { mod1: u32, a: LRegId, d: LRegId },
@@ -200,20 +160,10 @@ pub enum Op {
     /// `vd > vc`. `fp32` is the instruction's comparison mode: `true` compares
     /// the operands as fp32 values, `false` as two's-complement `int32` (the
     /// mode a raw `-1`/`0` bool is tested in).
-    SfpGt {
-        mod1: u32,
-        fp32: bool,
-        vc: LRegId,
-        vd: LRegId,
-    },
+    SfpGt { mod1: u32, fp32: bool, vc: LRegId, vd: LRegId },
     /// `SFPLE`: `vd <= vc`, the same two ways.
     /// `SFPLE`: the same for `vd <= vc`.
-    SfpLe {
-        mod1: u32,
-        fp32: bool,
-        vc: LRegId,
-        vd: LRegId,
-    },
+    SfpLe { mod1: u32, fp32: bool, vc: LRegId, vd: LRegId },
     /// The unpacker's `Config` bank for `unit`.
     UnpackConfig {
         unit: u8,
@@ -254,14 +204,7 @@ pub enum Op {
     /// `unit` is the unpacker: 0 `SrcA`, 1 `SrcB`.
     UnpacrNopSetDvalid { unit: u8 },
     /// `SETADCZW`: which face the unpacker reads next.
-    Setadczw {
-        u0: bool,
-        u1: bool,
-        z0: Option<u32>,
-        z1: Option<u32>,
-        w0: Option<u32>,
-        w1: Option<u32>,
-    },
+    Setadczw { u0: bool, u1: bool, z0: Option<u32>, z1: Option<u32>, w0: Option<u32>, w1: Option<u32> },
     /// `SETADCX`: the element run the unpacker walks.
     Setadcx { unit: u8, first: u32, count: u32 },
     /// `SETADCXX`: the element run the unpacker walks, as the instruction
@@ -365,21 +308,9 @@ pub enum Op {
     /// the wide arm transposes the high halves only (`lower.rs`). The op stays
     /// for the exact low-half path when that gets a merge of its own.
     #[allow(dead_code)]
-    Movb2a {
-        src_a_row: u32,
-        addr_mod: u32,
-        move4_rows: bool,
-        src_b_row: u32,
-    },
+    Movb2a { src_a_row: u32, addr_mod: u32, move4_rows: bool, src_b_row: u32 },
     /// `MOVA2D`: `SrcA` rows into `Dst` rows.
-    Mova2d {
-        use_dst32b_lo: bool,
-        src_row: u32,
-        addr_mod: u32,
-        move8_rows: bool,
-        reg: DstId,
-        at: u32,
-    },
+    Mova2d { use_dst32b_lo: bool, src_row: u32, addr_mod: u32, move8_rows: bool, reg: DstId, at: u32 },
     /// `TRNSPSRCB`: transpose the 16x16 block in `SrcB` rows 16..31 in place.
     Trnspsrcb,
     /// `ZEROSRC`: write zeros (or negative infinity) over the source banks.
@@ -387,13 +318,7 @@ pub enum Op {
     /// `SingleBankMatrixUnit`, `bank_mask` its `BothBanks`, and the last two
     /// are `src_mask`'s two bits. tt-metal's `TTI_ZEROSRC(0, 1, 0, 1)` clears
     /// the current `SrcA` bank.
-    Zerosrc {
-        zero_val: bool,
-        write_mode: bool,
-        bank_mask: bool,
-        clear_src_b: bool,
-        clear_src_a: bool,
-    },
+    Zerosrc { zero_val: bool, write_mode: bool, bank_mask: bool, clear_src_b: bool, clear_src_a: bool },
     /// `ALU_ACC_CTRL`: the `Dst` width the Matrix Unit and the moves address.
     AluAccCtrl { fp32: bool, zero_flag_src: bool },
     /// `ALU_FORMAT_SPEC_REG0_SrcA`, through the override bit.
@@ -403,14 +328,7 @@ pub enum Op {
     /// is transposed as two 16-bit halves.
     SrcAFormat { format: u32 },
     /// `SETRWC`: the `SrcA`/`SrcB`/`Dst` row counters and the fidelity phase.
-    Setrwc {
-        src_a: u32,
-        src_b: u32,
-        dst: u32,
-        flip_src_a: bool,
-        flip_src_b: bool,
-        dst_cr: bool,
-    },
+    Setrwc { src_a: u32, src_b: u32, dst: u32, flip_src_a: bool, flip_src_b: bool, dst_cr: bool },
     /// `INCRWC`: advance the `SrcA`/`SrcB`/`Dst` row counters. tt-metal reaches
     /// the same state with `SETRWC(CR_B, +8)`, which this IR cannot spell (the
     /// counter values are four-bit, and 16 does not fit); the ISA has the
@@ -475,11 +393,7 @@ pub enum Op {
     /// The packer's `Config` bank: the fields a pack's formats, edge mask and
     /// L1-accumulate mode decide. `l1_acc` is `Pack_L1_Acc`: the pack adds into
     /// the destination page instead of overwriting it.
-    SetPackConfig {
-        dtype: DType,
-        mask: PackMask,
-        l1_acc: bool,
-    },
+    SetPackConfig { dtype: DType, mask: PackMask, l1_acc: bool },
     /// `DEST_TARGET_REG_CFG_PACK_SEC0_Offset`: the `Dst` register and row the
     /// next pack reads its first row from.
     SetPackOffset { reg: DstId, at: u32 },
@@ -491,12 +405,7 @@ pub enum Op {
     /// unpack reads -- tt-metal's `get_tile_l1_byte_address`, `fifo_rd_ptr +
     /// fifo_page_size * tile_index` (`cb_api.h:143-151`), where `tile_index` is
     /// `matmul_tiles`' run-time argument, not a constant.
-    QuasarUnpackBase {
-        cb: CbId,
-        unit: u8,
-        offset: u32,
-        extra: Option<u8>,
-    },
+    QuasarUnpackBase { cb: CbId, unit: u8, offset: u32, extra: Option<u8> },
     /// `SETDMAREG`: stage a 32-bit GPR value into the `Config` bank's
     /// `NewValue` half-register pair (`ResultHalfReg`), `high` selecting the
     /// upper 16 bits. The instruction word is built from `value` and pushed
@@ -513,30 +422,19 @@ pub enum Op {
     Wrcfg { input: u8, cfg: u16 },
     /// `STALLWAIT`: hold `block` until `cond` clears.
     Stallwait { block: u32, cond: u32 },
-    #[allow(dead_code)] // Constructed by the matmul MOP lowering (next change).
     /// `MOP`: run the thread's MOP expander. `template` selects the expander
     /// form, `count` is one less than the iteration count, and `mask_lo` is the
     /// low 16 bits of the mask; the high 16 come from [`Op::MopCfg`]. The
     /// layout is `WormholeB0/TensixTile/TensixCoprocessor/MOP.md`, confirmed on
     /// Blackhole by `crates/tt-tests/tests/step36_mop.rs`.
-    Mop {
-        template: u8,
-        count: u8,
-        mask_lo: u16,
-    },
+    Mop { template: u8, count: u8, mask_lo: u16 },
     /// `MOP_CFG`: set the high 16 bits of the MOP expander's mask
     /// (`MOP_CFG.md`).
-    #[allow(dead_code)] // Constructed by the matmul MOP lowering (next change).
     MopCfg { mask_hi: u16 },
     /// `REPLAY`: record the `count` instructions that follow into the replay
     /// buffer at `index` (`load`), or execute that range (`exec`). tt-metal's
     /// `lltt::record` and `lltt::replay_insn`, and what a `Mop` template runs.
-    Replay {
-        index: u16,
-        count: u16,
-        exec: bool,
-        load: bool,
-    },
+    Replay { index: u16, count: u16, exec: bool, load: bool },
     /// The `STALLWAIT` that drains the unpacker (tt-metal's
     /// `wait_for_unpacker0`, plus `wait_for_unpacker1` for unit 1).
     WaitUnpacker { unit: u8 },
@@ -648,11 +546,7 @@ pub enum Op {
     /// silicon does acknowledge these writes in. Either one closing releases
     /// the page; the level's zero before its issue is why it is seen non-zero
     /// first.
-    NiuWritesFlushed {
-        acked: i32,
-        issued: u8,
-        outstanding: i32,
-    },
+    NiuWritesFlushed { acked: i32, issued: u8, outstanding: i32 },
     /// `ADDI reg, reg, 1`: tt-metal's `noc_reads_num_issued[noc] += 1` /
     /// `noc_nonposted_writes_acked[noc] += 1`.
     Increment { reg: u8 },
@@ -717,11 +611,7 @@ pub enum Op {
     /// bank table that index resolves through (tt-metal's tensor accessor).
     /// `mutable` is the text form's `param_mut` declaration; the body's writes
     /// are what [`crate::compile::written_params`] derives, not this flag.
-    Param {
-        dtype: DType,
-        shape: OpId,
-        mutable: bool,
-    },
+    Param { dtype: DType, shape: OpId, mutable: bool },
     /// A scalar parameter: one word in DRAM, the value a launch argument
     /// carries (the shape `0` in the text form). Its shape is the empty one.
     Variable { dtype: DType },
@@ -815,13 +705,7 @@ pub enum Op {
     ///
     /// Both sides are the same buffer, so no destination is named; a fan-out
     /// that has to land in a different buffer aliases it first.
-    Expand {
-        src: OpId,
-        offset: OpId,
-        pages: OpId,
-        span: Span,
-        from: Span,
-    },
+    Expand { src: OpId, offset: OpId, pages: OpId, span: Span, from: Span },
     /// `expand_pull`: the receiver-pull analog of `expand`. Same shape —
     /// the same buffer, page index, page count, span and leader pick — but the
     /// page moves by the receivers reading it out of the leaders' L1 instead of
@@ -829,13 +713,7 @@ pub enum Op {
     /// multicast the 4-byte arrival flag, and the credit protocol is
     /// unchanged: only the page-sized multicast becomes receiver-side
     /// unicast reads.
-    ExpandPull {
-        src: OpId,
-        offset: OpId,
-        pages: OpId,
-        span: Span,
-        from: Span,
-    },
+    ExpandPull { src: OpId, offset: OpId, pages: OpId, span: Span, from: Span },
     /// `roll %a <span> by [dx, dy]`: the page each core in `span` holds moves
     /// to `core + (dx, dy)`. One unicast per cell.
     ///
@@ -849,11 +727,7 @@ pub enum Op {
     /// page its write pointer: they coincide for a one-page cb and differ by
     /// the cb depth when a pipeline forwards a page it received while
     /// receiving the next one.
-    Roll {
-        src: OpId,
-        span: Span,
-        by: [OpId; 2],
-    },
+    Roll { src: OpId, span: Span, by: [OpId; 2] },
     /// L1 buffer into a register value. `shape` is the unit the index's base
     /// names; the result has that shape. The offset counts units of that shape
     /// — a page for a tile, a row for `1,32`, a column for `32,1`, an element for
@@ -919,11 +793,7 @@ pub enum Op {
     AccBinary { op: BOp, acc: OpId, x: OpId },
     /// Branchless select: `cond ? if_true : if_false`. `cond` is a `bool`; the
     /// two values have the same dtype and the result has their shape.
-    Select {
-        cond: OpId,
-        if_true: OpId,
-        if_false: OpId,
-    },
+    Select { cond: OpId, if_true: OpId, if_false: OpId },
     /// `a x b` accumulating into a named accumulator. The operands are
     /// `SrcA`/`SrcB` tiles, multiplied and summed over the K faces into `acc`,
     /// which the op adds to rather than replaces: a K loop is one `matmul` under
@@ -944,12 +814,7 @@ pub enum Op {
     /// matching field for `a`: the unpacker has no SrcB transpose (tt-metal's
     /// `transpose` reaches in1 only), so a transposed first operand stays
     /// materialised.
-    Matmul {
-        acc: OpId,
-        a: OpId,
-        b: OpId,
-        b_transpose: bool,
-    },
+    Matmul { acc: OpId, a: OpId, b: OpId, b_transpose: bool },
     /// `sum %acc %x %s`: fold `x` with an add, into `acc`, scaled by the factors
     /// in `s` (tt-metal's `PoolType::SUM`).
     ///
@@ -1021,107 +886,38 @@ impl Op {
             Op::Param { shape, .. } => [shape].get(idx).copied(),
             Op::Grid { x, y } => [x, y].get(idx).copied(),
             Op::VirtLoop { bound, .. } => [bound].get(idx).copied(),
-            Op::Copy {
-                dst,
-                src,
-                dst_offset,
-                src_offset,
-                span,
-                ..
-            } => {
+            Op::Copy { dst, src, dst_offset, src_offset, span, .. } => {
                 let p = span_operands(span);
-                [
-                    Some(dst),
-                    Some(src),
-                    Some(dst_offset),
-                    Some(src_offset),
-                    p[0],
-                    p[1],
-                    p[2],
-                    p[3],
-                ]
-                .get(idx)
-                .copied()
-                .flatten()
+                [Some(dst), Some(src), Some(dst_offset), Some(src_offset), p[0], p[1], p[2], p[3]].get(idx).copied().flatten()
             }
             // The coordinates a span names are values like any other, so they
             // are walked in field order after the buffer.
-            Op::Expand {
-                src,
-                offset,
-                pages,
-                span,
-                from,
-            }
-            | Op::ExpandPull {
-                src,
-                offset,
-                pages,
-                span,
-                from,
-            } => {
+            Op::Expand { src, offset, pages, span, from } | Op::ExpandPull { src, offset, pages, span, from } => {
                 let s = span_operands(span);
                 let f = span_operands(from);
-                [
-                    Some(src),
-                    Some(offset),
-                    Some(pages),
-                    s[0],
-                    s[1],
-                    s[2],
-                    s[3],
-                    f[0],
-                    f[1],
-                    f[2],
-                    f[3],
-                ]
-                .get(idx)
-                .copied()
-                .flatten()
+                [Some(src), Some(offset), Some(pages), s[0], s[1], s[2], s[3], f[0], f[1], f[2], f[3]].get(idx).copied().flatten()
             }
             Op::Roll { src, span, by } => {
                 let s = span_operands(span);
-                [Some(src), Some(by[0]), Some(by[1]), s[0], s[1], s[2], s[3]]
-                    .get(idx)
-                    .copied()
-                    .flatten()
+                [Some(src), Some(by[0]), Some(by[1]), s[0], s[1], s[2], s[3]].get(idx).copied().flatten()
             }
-            Op::Load {
-                buffer,
-                offset,
-                into,
-                ..
-            } => [buffer, offset].get(idx).copied().or_else(|| {
+            Op::Load { buffer, offset, into, .. } => [buffer, offset].get(idx).copied().or_else(|| {
                 // The seeded accumulator is an operand too: the load writes it,
                 // so a pass that asks what a value's users are must see this
                 // one.
                 if idx == 2 { into } else { None }
             }),
-            Op::Store {
-                src,
-                buffer,
-                offset,
-                ..
-            } => [src, buffer, offset].get(idx).copied(),
+            Op::Store { src, buffer, offset, .. } => [src, buffer, offset].get(idx).copied(),
             Op::FillCb { cb, value } => [cb, value].get(idx).copied(),
-            Op::Cast { src, .. } | Op::Bitcast { src, .. } | Op::Unary { a: src, .. } => {
-                [src].get(idx).copied()
-            }
+            Op::Cast { src, .. } | Op::Bitcast { src, .. } | Op::Unary { a: src, .. } => [src].get(idx).copied(),
             Op::Transpose { src } => [src].get(idx).copied(),
             Op::Binary { a, b, .. } => [a, b].get(idx).copied(),
             Op::AccBinary { acc, x, .. } => [acc, x].get(idx).copied(),
-            Op::Select {
-                cond,
-                if_true,
-                if_false,
-            } => [cond, if_true, if_false].get(idx).copied(),
+            Op::Select { cond, if_true, if_false } => [cond, if_true, if_false].get(idx).copied(),
             Op::Matmul { acc, a, b, .. } => [acc, a, b].get(idx).copied(),
             Op::Sum { acc, x, s } => [acc, x, s].get(idx).copied(),
             Op::Max { acc, x, s } => [acc, x, s].get(idx).copied(),
-            Op::Wait { cb, .. }
-            | Op::Reserve { cb, .. }
-            | Op::Push { cb, .. }
-            | Op::Pop { cb, .. } => [cb].get(idx).copied(),
+            Op::Wait { cb, .. } | Op::Reserve { cb, .. } | Op::Push { cb, .. } | Op::Pop { cb, .. } => [cb].get(idx).copied(),
             _ => None,
         }
     }
@@ -1151,47 +947,22 @@ impl Op {
             Op::Param { shape, .. } => ParamsMut::One(Some(shape)),
             Op::Grid { x, y } => ParamsMut::Two(Some(x), Some(y)),
             Op::VirtLoop { bound, .. } => ParamsMut::One(Some(bound)),
-            Op::Copy {
-                dst,
-                src,
-                dst_offset,
-                src_offset,
-                ..
-            } => ParamsMut::Four([dst, src, dst_offset, src_offset].into_iter()),
+            Op::Copy { dst, src, dst_offset, src_offset, .. } => ParamsMut::Four([dst, src, dst_offset, src_offset].into_iter()),
             // A collective's span coordinates are names, not operands: the reuse
             // pass renames buffers, and nothing here may be rebound.
             Op::Expand { .. } | Op::ExpandPull { .. } | Op::Roll { .. } => ParamsMut::Empty,
-            Op::Load {
-                buffer,
-                offset,
-                into,
-                ..
-            } => ParamsMut::Three(Some(buffer), Some(offset), into.as_mut()),
-            Op::Store {
-                src,
-                buffer,
-                offset,
-                ..
-            } => ParamsMut::Three(Some(src), Some(buffer), Some(offset)),
+            Op::Load { buffer, offset, into, .. } => ParamsMut::Three(Some(buffer), Some(offset), into.as_mut()),
+            Op::Store { src, buffer, offset, .. } => ParamsMut::Three(Some(src), Some(buffer), Some(offset)),
             Op::FillCb { cb, value } => ParamsMut::Two(Some(cb), Some(value)),
-            Op::Cast { src, .. } | Op::Bitcast { src, .. } | Op::Unary { a: src, .. } => {
-                ParamsMut::One(Some(src))
-            }
+            Op::Cast { src, .. } | Op::Bitcast { src, .. } | Op::Unary { a: src, .. } => ParamsMut::One(Some(src)),
             Op::Transpose { src } => ParamsMut::One(Some(src)),
             Op::Binary { a, b, .. } => ParamsMut::Two(Some(a), Some(b)),
             Op::AccBinary { acc, x, .. } => ParamsMut::Two(Some(acc), Some(x)),
-            Op::Select {
-                cond,
-                if_true,
-                if_false,
-            } => ParamsMut::Three(Some(cond), Some(if_true), Some(if_false)),
+            Op::Select { cond, if_true, if_false } => ParamsMut::Three(Some(cond), Some(if_true), Some(if_false)),
             Op::Matmul { acc, a, b, .. } => ParamsMut::Three(Some(acc), Some(a), Some(b)),
             Op::Sum { acc, x, s } => ParamsMut::Three(Some(acc), Some(x), Some(s)),
             Op::Max { acc, x, s } => ParamsMut::Three(Some(acc), Some(x), Some(s)),
-            Op::Wait { cb, .. }
-            | Op::Reserve { cb, .. }
-            | Op::Push { cb, .. }
-            | Op::Pop { cb, .. } => ParamsMut::One(Some(cb)),
+            Op::Wait { cb, .. } | Op::Reserve { cb, .. } | Op::Push { cb, .. } | Op::Pop { cb, .. } => ParamsMut::One(Some(cb)),
             _ => ParamsMut::Empty,
         }
     }
@@ -1220,11 +991,7 @@ pub enum ParamsMut<'a> {
     Empty,
     One(Option<&'a mut OpId>),
     Two(Option<&'a mut OpId>, Option<&'a mut OpId>),
-    Three(
-        Option<&'a mut OpId>,
-        Option<&'a mut OpId>,
-        Option<&'a mut OpId>,
-    ),
+    Three(Option<&'a mut OpId>, Option<&'a mut OpId>, Option<&'a mut OpId>),
     Four(std::array::IntoIter<&'a mut OpId, 4>),
     Slice(std::slice::IterMut<'a, OpId>),
 }
@@ -1250,235 +1017,87 @@ impl Op {
     }
 
     pub(crate) const fn addi(d: u8, s: u8, imm: i32) -> Op {
-        Op::Addi {
-            d: d,
-            s: s,
-            imm: imm,
-        }
+        Op::Addi { d: d, s: s, imm: imm }
     }
 
     pub(crate) const fn alu_acc_ctrl(fp32: bool, zero_flag_src: bool) -> Op {
-        Op::AluAccCtrl {
-            fp32: fp32,
-            zero_flag_src: zero_flag_src,
-        }
-    }
-
-    pub(crate) const fn binary(op: BOp, a: OpId, b: OpId) -> Op {
-        Op::Binary { op: op, a: a, b: b }
+        Op::AluAccCtrl { fp32: fp32, zero_flag_src: zero_flag_src }
     }
 
     pub(crate) const fn binary_sfp(op: BinarySfpOp, a: LRegId, b: LRegId, d: LRegId) -> Op {
-        Op::BinarySfp {
-            op: op,
-            a: a,
-            b: b,
-            d: d,
-        }
+        Op::BinarySfp { op: op, a: a, b: b, d: d }
     }
 
     pub(crate) const fn bne(a: u8, b: u8, imm: i32) -> Op {
-        Op::Bne {
-            a: a,
-            b: b,
-            imm: imm,
-        }
+        Op::Bne { a: a, b: b, imm: imm }
     }
 
     pub(crate) const fn cb(dtype: DType, page: [Dim; 2], len: Dim) -> Op {
-        Op::Cb {
-            dtype: dtype,
-            page: page,
-            len: len,
-        }
+        Op::Cb { dtype: dtype, page: page, len: len }
     }
 
     pub(crate) const fn cmdbuf_wr_reg(buffer: u8, register: u8, value: u8) -> Op {
-        Op::CmdbufWrReg {
-            buffer: buffer,
-            register: register,
-            value: value,
-        }
+        Op::CmdbufWrReg { buffer: buffer, register: register, value: value }
     }
 
     pub(crate) const fn cmov(cond: u8, a: u8, b: u8, d: u8) -> Op {
-        Op::Cmov {
-            cond: cond,
-            a: a,
-            b: b,
-            d: d,
-        }
+        Op::Cmov { cond: cond, a: a, b: b, d: d }
     }
 
     pub(crate) const fn const_op(dtype: DType, bits: u32) -> Op {
-        Op::Const {
-            dtype: dtype,
-            bits: bits,
-        }
+        Op::Const { dtype: dtype, bits: bits }
     }
 
-    pub(crate) const fn copy(
-        dst: OpId,
-        src: OpId,
-        dst_offset: OpId,
-        src_offset: OpId,
-        shape: [Dim; 2],
-        span: Span,
-    ) -> Op {
-        Op::Copy {
-            dst: dst,
-            src: src,
-            dst_offset: dst_offset,
-            src_offset: src_offset,
-            shape: shape,
-            span: span,
-        }
+    pub(crate) const fn copy(dst: OpId, src: OpId, dst_offset: OpId, src_offset: OpId, shape: [Dim; 2], span: Span) -> Op {
+        Op::Copy { dst: dst, src: src, dst_offset: dst_offset, src_offset: src_offset, shape: shape, span: span }
     }
 
-    pub(crate) const fn elw(
-        op: ElwOp,
-        bcast: Bcast,
-        addr_mod: u32,
-        clear: u32,
-        src_banks: u8,
-        accum: bool,
-        reg: DstId,
-        at: u32,
-    ) -> Op {
-        Op::Elw {
-            op: op,
-            bcast: bcast,
-            addr_mod: addr_mod,
-            clear: clear,
-            src_banks: src_banks,
-            accum: accum,
-            reg: reg,
-            at: at,
-        }
+    pub(crate) const fn elw(op: ElwOp, bcast: Bcast, addr_mod: u32, clear: u32, src_banks: u8, accum: bool, reg: DstId, at: u32) -> Op {
+        Op::Elw { op: op, bcast: bcast, addr_mod: addr_mod, clear: clear, src_banks: src_banks, accum: accum, reg: reg, at: at }
     }
 
     pub(crate) const fn expand(src: OpId, offset: OpId, pages: OpId, span: Span, from: Span) -> Op {
-        Op::Expand {
-            src: src,
-            offset: offset,
-            pages: pages,
-            span: span,
-            from: from,
-        }
+        Op::Expand { src: src, offset: offset, pages: pages, span: span, from: from }
     }
 
-    pub(crate) const fn expand_pull(
-        src: OpId,
-        offset: OpId,
-        pages: OpId,
-        span: Span,
-        from: Span,
-    ) -> Op {
-        Op::ExpandPull {
-            src: src,
-            offset: offset,
-            pages: pages,
-            span: span,
-            from: from,
-        }
+    pub(crate) const fn expand_pull(src: OpId, offset: OpId, pages: OpId, span: Span, from: Span) -> Op {
+        Op::ExpandPull { src: src, offset: offset, pages: pages, span: span, from: from }
     }
 
-    pub(crate) const fn gapool(
-        flip_src_b: bool,
-        flip_src_a: bool,
-        addr_mod: u32,
-        reg: DstId,
-        at: u32,
-        src_banks: u8,
-    ) -> Op {
-        Op::Gapool {
-            flip_src_b: flip_src_b,
-            flip_src_a: flip_src_a,
-            addr_mod: addr_mod,
-            reg: reg,
-            at: at,
-            src_banks: src_banks,
-        }
+    pub(crate) const fn gapool(flip_src_b: bool, flip_src_a: bool, addr_mod: u32, reg: DstId, at: u32, src_banks: u8) -> Op {
+        Op::Gapool { flip_src_b: flip_src_b, flip_src_a: flip_src_a, addr_mod: addr_mod, reg: reg, at: at, src_banks: src_banks }
     }
 
-    pub(crate) const fn gmpool(
-        flip_src_b: bool,
-        flip_src_a: bool,
-        addr_mod: u32,
-        arg_max: u32,
-        reg: DstId,
-        at: u32,
-        src_banks: u8,
-    ) -> Op {
-        Op::Gmpool {
-            flip_src_b: flip_src_b,
-            flip_src_a: flip_src_a,
-            addr_mod: addr_mod,
-            arg_max: arg_max,
-            reg: reg,
-            at: at,
-            src_banks: src_banks,
-        }
+    pub(crate) const fn gmpool(flip_src_b: bool, flip_src_a: bool, addr_mod: u32, arg_max: u32, reg: DstId, at: u32, src_banks: u8) -> Op {
+        Op::Gmpool { flip_src_b: flip_src_b, flip_src_a: flip_src_a, addr_mod: addr_mod, arg_max: arg_max, reg: reg, at: at, src_banks: src_banks }
     }
 
     pub(crate) const fn i_arith(op: IOp, d: u8, a: u8, b: u8) -> Op {
-        Op::IArith {
-            op: op,
-            d: d,
-            a: a,
-            b: b,
-        }
+        Op::IArith { op: op, d: d, a: a, b: b }
     }
 
     pub(crate) const fn incrwc(src_a: u32, src_b: u32, dst: u32) -> Op {
-        Op::Incrwc {
-            src_a: src_a,
-            src_b: src_b,
-            dst: dst,
-        }
+        Op::Incrwc { src_a: src_a, src_b: src_b, dst: dst }
     }
 
     pub(crate) const fn l1_poll_below(base: u8, reg: u8, bound: u8) -> Op {
-        Op::L1PollBelow {
-            base: base,
-            reg: reg,
-            bound: bound,
-        }
+        Op::L1PollBelow { base: base, reg: reg, bound: bound }
     }
 
     pub(crate) const fn l1_poll_non_zero(base: u8, reg: u8) -> Op {
-        Op::L1PollNonZero {
-            base: base,
-            reg: reg,
-        }
+        Op::L1PollNonZero { base: base, reg: reg }
     }
 
     pub(crate) const fn lane_const(lreg: LRegId, bits: u32) -> Op {
-        Op::LaneConst {
-            lreg: lreg,
-            bits: bits,
-        }
+        Op::LaneConst { lreg: lreg, bits: bits }
     }
 
     pub(crate) const fn li(reg: u8, value: u32) -> Op {
-        Op::Li {
-            reg: reg,
-            value: value,
-        }
+        Op::Li { reg: reg, value: value }
     }
 
-    pub(crate) const fn load(
-        buffer: OpId,
-        offset: OpId,
-        shape: [Dim; 2],
-        into: Option<OpId>,
-    ) -> Op {
-        Op::Load {
-            buffer: buffer,
-            offset: offset,
-            shape: shape,
-            into: into,
-        }
+    pub(crate) const fn load(buffer: OpId, offset: OpId, shape: [Dim; 2], into: Option<OpId>) -> Op {
+        Op::Load { buffer: buffer, offset: offset, shape: shape, into: into }
     }
 
     pub(crate) const fn load_arg(reg: u8, arg: i32) -> Op {
@@ -1490,134 +1109,39 @@ impl Op {
     }
 
     pub(crate) const fn lw(reg: u8, base: u8, at: i32) -> Op {
-        Op::Lw {
-            reg: reg,
-            base: base,
-            at: at,
-        }
+        Op::Lw { reg: reg, base: base, at: at }
     }
 
     pub(crate) const fn matmul(acc: OpId, a: OpId, b: OpId, b_transpose: bool) -> Op {
-        Op::Matmul {
-            acc: acc,
-            a: a,
-            b: b,
-            b_transpose: b_transpose,
-        }
+        Op::Matmul { acc: acc, a: a, b: b, b_transpose: b_transpose }
     }
 
-    pub(crate) const fn mova2d(
-        use_dst32b_lo: bool,
-        src_row: u32,
-        addr_mod: u32,
-        move8_rows: bool,
-        reg: DstId,
-        at: u32,
-    ) -> Op {
-        Op::Mova2d {
-            use_dst32b_lo: use_dst32b_lo,
-            src_row: src_row,
-            addr_mod: addr_mod,
-            move8_rows: move8_rows,
-            reg: reg,
-            at: at,
-        }
+    pub(crate) const fn mova2d(use_dst32b_lo: bool, src_row: u32, addr_mod: u32, move8_rows: bool, reg: DstId, at: u32) -> Op {
+        Op::Mova2d { use_dst32b_lo: use_dst32b_lo, src_row: src_row, addr_mod: addr_mod, move8_rows: move8_rows, reg: reg, at: at }
     }
 
-    pub(crate) const fn movb2d(
-        use_dst32b_lo: bool,
-        src_row: u32,
-        addr_mod: u32,
-        move8_rows: bool,
-        move4_rows: bool,
-        reg: DstId,
-        at: u32,
-    ) -> Op {
-        Op::Movb2d {
-            use_dst32b_lo: use_dst32b_lo,
-            src_row: src_row,
-            addr_mod: addr_mod,
-            move8_rows: move8_rows,
-            move4_rows: move4_rows,
-            reg: reg,
-            at: at,
-        }
+    pub(crate) const fn movb2d(use_dst32b_lo: bool, src_row: u32, addr_mod: u32, move8_rows: bool, move4_rows: bool, reg: DstId, at: u32) -> Op {
+        Op::Movb2d { use_dst32b_lo: use_dst32b_lo, src_row: src_row, addr_mod: addr_mod, move8_rows: move8_rows, move4_rows: move4_rows, reg: reg, at: at }
     }
 
-    pub(crate) const fn movd2b(
-        use_dst32b_lo: bool,
-        src_row: u32,
-        addr_mod: u32,
-        move4_rows: bool,
-        transpose: bool,
-        reg: DstId,
-        at: u32,
-    ) -> Op {
-        Op::Movd2b {
-            use_dst32b_lo: use_dst32b_lo,
-            src_row: src_row,
-            addr_mod: addr_mod,
-            move4_rows: move4_rows,
-            transpose: transpose,
-            reg: reg,
-            at: at,
-        }
+    pub(crate) const fn movd2b(use_dst32b_lo: bool, src_row: u32, addr_mod: u32, move4_rows: bool, transpose: bool, reg: DstId, at: u32) -> Op {
+        Op::Movd2b { use_dst32b_lo: use_dst32b_lo, src_row: src_row, addr_mod: addr_mod, move4_rows: move4_rows, transpose: transpose, reg: reg, at: at }
     }
 
-    pub(crate) const fn mvmul(
-        reg: DstId,
-        at: u32,
-        addr_mod: u32,
-        flip_a: bool,
-        flip_b: bool,
-        b_transpose: bool,
-        src_banks: u8,
-    ) -> Op {
-        Op::Mvmul {
-            reg: reg,
-            at: at,
-            addr_mod: addr_mod,
-            flip_a: flip_a,
-            flip_b: flip_b,
-            b_transpose: b_transpose,
-            src_banks: src_banks,
-        }
-    }
-
-    pub(crate) const fn niu_reads_flushed(received: i32, issued: u8) -> Op {
-        Op::NiuReadsFlushed {
-            received: received,
-            issued: issued,
-        }
+    pub(crate) const fn mvmul(reg: DstId, at: u32, addr_mod: u32, flip_a: bool, flip_b: bool, b_transpose: bool, src_banks: u8) -> Op {
+        Op::Mvmul { reg: reg, at: at, addr_mod: addr_mod, flip_a: flip_a, flip_b: flip_b, b_transpose: b_transpose, src_banks: src_banks }
     }
 
     pub(crate) const fn niu_writes_flushed(acked: i32, issued: u8, outstanding: i32) -> Op {
-        Op::NiuWritesFlushed {
-            acked: acked,
-            issued: issued,
-            outstanding: outstanding,
-        }
+        Op::NiuWritesFlushed { acked: acked, issued: issued, outstanding: outstanding }
     }
 
     pub(crate) const fn pack_rows(rows: u32, last: bool) -> Op {
-        Op::PackRows {
-            rows: rows,
-            last: last,
-        }
+        Op::PackRows { rows: rows, last: last }
     }
 
-    pub(crate) const fn quasar_unpack_base(
-        cb: CbId,
-        unit: u8,
-        offset: u32,
-        extra: Option<u8>,
-    ) -> Op {
-        Op::QuasarUnpackBase {
-            cb: cb,
-            unit: unit,
-            offset: offset,
-            extra: extra,
-        }
+    pub(crate) const fn quasar_unpack_base(cb: CbId, unit: u8, offset: u32, extra: Option<u8>) -> Op {
+        Op::QuasarUnpackBase { cb: cb, unit: unit, offset: offset, extra: extra }
     }
 
     pub(crate) const fn rd_cfg(gpr: u8, cfg: u16) -> Op {
@@ -1625,27 +1149,15 @@ impl Op {
     }
 
     pub(crate) const fn replay(index: u16, count: u16, exec: bool, load: bool) -> Op {
-        Op::Replay {
-            index: index,
-            count: count,
-            exec: exec,
-            load: load,
-        }
+        Op::Replay { index: index, count: count, exec: exec, load: load }
     }
 
     pub(crate) const fn rocc_poll(write: bool, reg: u8) -> Op {
-        Op::RoccPoll {
-            write: write,
-            reg: reg,
-        }
+        Op::RoccPoll { write: write, reg: reg }
     }
 
     pub(crate) const fn select(cond: OpId, if_true: OpId, if_false: OpId) -> Op {
-        Op::Select {
-            cond: cond,
-            if_true: if_true,
-            if_false: if_false,
-        }
+        Op::Select { cond: cond, if_true: if_true, if_false: if_false }
     }
 
     pub(crate) const fn sem_get(sem: u8) -> Op {
@@ -1653,10 +1165,7 @@ impl Op {
     }
 
     pub(crate) const fn sem_poll_below(sem: u8, bound: u8) -> Op {
-        Op::SemPollBelow {
-            sem: sem,
-            bound: bound,
-        }
+        Op::SemPollBelow { sem: sem, bound: bound }
     }
 
     pub(crate) const fn sem_post(sem: u8) -> Op {
@@ -1664,18 +1173,11 @@ impl Op {
     }
 
     pub(crate) const fn sem_wait_no_get(sem: u8, before: u8) -> Op {
-        Op::SemWaitNoGet {
-            sem: sem,
-            before: before,
-        }
+        Op::SemWaitNoGet { sem: sem, before: before }
     }
 
     pub(crate) const fn set_dma_reg(value: u8, target: u8, high: bool) -> Op {
-        Op::SetDmaReg {
-            value: value,
-            target: target,
-            high: high,
-        }
+        Op::SetDmaReg { value: value, target: target, high: high }
     }
 
     pub(crate) const fn set_dst_target(reg: DstId) -> Op {
@@ -1683,11 +1185,7 @@ impl Op {
     }
 
     pub(crate) const fn set_pack_config(dtype: DType, mask: PackMask, l1_acc: bool) -> Op {
-        Op::SetPackConfig {
-            dtype: dtype,
-            mask: mask,
-            l1_acc: l1_acc,
-        }
+        Op::SetPackConfig { dtype: dtype, mask: mask, l1_acc: l1_acc }
     }
 
     pub(crate) const fn set_pack_offset(reg: DstId, at: u32) -> Op {
@@ -1695,140 +1193,59 @@ impl Op {
     }
 
     pub(crate) const fn setadcx(unit: u8, first: u32, count: u32) -> Op {
-        Op::Setadcx {
-            unit: unit,
-            first: first,
-            count: count,
-        }
+        Op::Setadcx { unit: unit, first: first, count: count }
     }
 
     pub(crate) const fn setadcx_word(unit: u8, first: u32, count: u32) -> Op {
-        Op::SetadcxWord {
-            unit: unit,
-            first: first,
-            count: count,
-        }
+        Op::SetadcxWord { unit: unit, first: first, count: count }
     }
 
-    pub(crate) const fn setadczw(
-        u0: bool,
-        u1: bool,
-        z0: Option<u32>,
-        z1: Option<u32>,
-        w0: Option<u32>,
-        w1: Option<u32>,
-    ) -> Op {
-        Op::Setadczw {
-            u0: u0,
-            u1: u1,
-            z0: z0,
-            z1: z1,
-            w0: w0,
-            w1: w1,
-        }
+    pub(crate) const fn setadczw(u0: bool, u1: bool, z0: Option<u32>, z1: Option<u32>, w0: Option<u32>, w1: Option<u32>) -> Op {
+        Op::Setadczw { u0: u0, u1: u1, z0: z0, z1: z1, w0: w0, w1: w1 }
     }
 
-    pub(crate) const fn setrwc(
-        src_a: u32,
-        src_b: u32,
-        dst: u32,
-        flip_src_a: bool,
-        flip_src_b: bool,
-        dst_cr: bool,
-    ) -> Op {
-        Op::Setrwc {
-            src_a: src_a,
-            src_b: src_b,
-            dst: dst,
-            flip_src_a: flip_src_a,
-            flip_src_b: flip_src_b,
-            dst_cr: dst_cr,
-        }
+    pub(crate) const fn setrwc(src_a: u32, src_b: u32, dst: u32, flip_src_a: bool, flip_src_b: bool, dst_cr: bool) -> Op {
+        Op::Setrwc { src_a: src_a, src_b: src_b, dst: dst, flip_src_a: flip_src_a, flip_src_b: flip_src_b, dst_cr: dst_cr }
     }
 
     pub(crate) const fn sfp_abs(mod1: u32, a: LRegId, d: LRegId) -> Op {
-        Op::SfpAbs {
-            mod1: mod1,
-            a: a,
-            d: d,
-        }
+        Op::SfpAbs { mod1: mod1, a: a, d: d }
     }
 
     pub(crate) const fn sfp_arecip(mod1: u32, a: LRegId, d: LRegId) -> Op {
-        Op::SfpArecip {
-            mod1: mod1,
-            a: a,
-            d: d,
-        }
+        Op::SfpArecip { mod1: mod1, a: a, d: d }
     }
 
     pub(crate) const fn sfp_cast(mod1: u32, a: LRegId, d: LRegId) -> Op {
-        Op::SfpCast {
-            mod1: mod1,
-            a: a,
-            d: d,
-        }
+        Op::SfpCast { mod1: mod1, a: a, d: d }
     }
 
     pub(crate) const fn sfp_encc(first: u32, second: u32, mod1: u32) -> Op {
-        Op::SfpEncc {
-            first: first,
-            second: second,
-            mod1: mod1,
-        }
+        Op::SfpEncc { first: first, second: second, mod1: mod1 }
     }
 
     pub(crate) const fn sfp_exexp(mod1: u32, a: LRegId, d: LRegId) -> Op {
-        Op::SfpExexp {
-            mod1: mod1,
-            a: a,
-            d: d,
-        }
+        Op::SfpExexp { mod1: mod1, a: a, d: d }
     }
 
     pub(crate) const fn sfp_exman(mod1: u32, a: LRegId, d: LRegId) -> Op {
-        Op::SfpExman {
-            mod1: mod1,
-            a: a,
-            d: d,
-        }
+        Op::SfpExman { mod1: mod1, a: a, d: d }
     }
 
     pub(crate) const fn sfp_gt(mod1: u32, fp32: bool, vc: LRegId, vd: LRegId) -> Op {
-        Op::SfpGt {
-            mod1: mod1,
-            fp32: fp32,
-            vc: vc,
-            vd: vd,
-        }
+        Op::SfpGt { mod1: mod1, fp32: fp32, vc: vc, vd: vd }
     }
 
     pub(crate) const fn sfp_iadd(imm: u32, a: LRegId, d: LRegId, mod1: u32) -> Op {
-        Op::SfpIadd {
-            imm: imm,
-            a: a,
-            d: d,
-            mod1: mod1,
-        }
+        Op::SfpIadd { imm: imm, a: a, d: d, mod1: mod1 }
     }
 
     pub(crate) const fn sfp_le(mod1: u32, fp32: bool, vc: LRegId, vd: LRegId) -> Op {
-        Op::SfpLe {
-            mod1: mod1,
-            fp32: fp32,
-            vc: vc,
-            vd: vd,
-        }
+        Op::SfpLe { mod1: mod1, fp32: fp32, vc: vc, vd: vd }
     }
 
     pub(crate) const fn sfp_mad(mod1: u32, a: LRegId, b: LRegId, c: LRegId, d: LRegId) -> Op {
-        Op::SfpMad {
-            mod1: mod1,
-            a: a,
-            b: b,
-            c: c,
-            d: d,
-        }
+        Op::SfpMad { mod1: mod1, a: a, b: b, c: c, d: d }
     }
 
     pub(crate) const fn sfp_mov(a: LRegId, d: LRegId) -> Op {
@@ -1836,12 +1253,15 @@ impl Op {
     }
 
     pub(crate) const fn sfp_mul24(upper: bool, a: LRegId, b: LRegId, d: LRegId) -> Op {
-        Op::SfpMul24 {
-            upper: upper,
-            a: a,
-            b: b,
-            d: d,
-        }
+        Op::SfpMul24 { upper: upper, a: a, b: b, d: d }
+    }
+
+    pub(crate) const fn mop(template: u8, count: u8, mask_lo: u16) -> Op {
+        Op::Mop { template, count, mask_lo }
+    }
+
+    pub(crate) const fn mop_cfg(mask_hi: u16) -> Op {
+        Op::MopCfg { mask_hi }
     }
 
     pub(crate) const fn sfp_setcc(mod1: u32, a: LRegId) -> Op {
@@ -1849,159 +1269,69 @@ impl Op {
     }
 
     pub(crate) const fn sfp_shft(mod1: u32, amount: LRegId, a: LRegId, d: LRegId) -> Op {
-        Op::SfpShft {
-            mod1: mod1,
-            amount: amount,
-            a: a,
-            d: d,
-        }
+        Op::SfpShft { mod1: mod1, amount: amount, a: a, d: d }
     }
 
     pub(crate) const fn sfp_stoch_rnd(mod1: u32, a: LRegId, d: LRegId) -> Op {
-        Op::SfpStochRnd {
-            mod1: mod1,
-            a: a,
-            d: d,
-        }
+        Op::SfpStochRnd { mod1: mod1, a: a, d: d }
     }
 
     pub(crate) const fn sfpload(lreg: LRegId, reg: DstId, at: u32, dtype: DType) -> Op {
-        Op::Sfpload {
-            lreg: lreg,
-            reg: reg,
-            at: at,
-            dtype: dtype,
-        }
+        Op::Sfpload { lreg: lreg, reg: reg, at: at, dtype: dtype }
     }
 
     pub(crate) const fn sfpstore(lreg: LRegId, reg: DstId, at: u32, dtype: DType) -> Op {
-        Op::Sfpstore {
-            lreg: lreg,
-            reg: reg,
-            at: at,
-            dtype: dtype,
-        }
+        Op::Sfpstore { lreg: lreg, reg: reg, at: at, dtype: dtype }
     }
 
     pub(crate) const fn stallwait(block: u32, cond: u32) -> Op {
-        Op::Stallwait {
-            block: block,
-            cond: cond,
-        }
+        Op::Stallwait { block: block, cond: cond }
     }
 
-    pub(crate) const fn store(
-        src: OpId,
-        buffer: OpId,
-        offset: OpId,
-        shape: [Dim; 2],
-        add: bool,
-    ) -> Op {
-        Op::Store {
-            src: src,
-            buffer: buffer,
-            offset: offset,
-            shape: shape,
-            add: add,
-        }
+    pub(crate) const fn store(src: OpId, buffer: OpId, offset: OpId, shape: [Dim; 2], add: bool) -> Op {
+        Op::Store { src: src, buffer: buffer, offset: offset, shape: shape, add: add }
     }
 
     pub(crate) const fn sw(value: u8, base: u8, at: i32) -> Op {
-        Op::Sw {
-            value: value,
-            base: base,
-            at: at,
-        }
+        Op::Sw { value: value, base: base, at: at }
     }
 
     pub(crate) const fn thread_word(addr: u16, value: u16) -> Op {
-        Op::ThreadWord {
-            addr: addr,
-            value: value,
-        }
+        Op::ThreadWord { addr: addr, value: value }
     }
 
     pub(crate) const fn unary_sfp(op: UnarySfpOp, a: LRegId, d: LRegId) -> Op {
         Op::UnarySfp { op: op, a: a, d: d }
     }
 
-    pub(crate) const fn unpack_config(
-        unit: u8,
-        to_src: bool,
-        dtype: DType,
-        haloize: bool,
-        add_dest_cntr: bool,
-        ch1_z_stride: u32,
-    ) -> Op {
-        Op::UnpackConfig {
-            unit: unit,
-            to_src: to_src,
-            dtype: dtype,
-            haloize: haloize,
-            add_dest_cntr: add_dest_cntr,
-            ch1_z_stride: ch1_z_stride,
-        }
+    pub(crate) const fn unpack_config(unit: u8, to_src: bool, dtype: DType, haloize: bool, add_dest_cntr: bool, ch1_z_stride: u32) -> Op {
+        Op::UnpackConfig { unit: unit, to_src: to_src, dtype: dtype, haloize: haloize, add_dest_cntr: add_dest_cntr, ch1_z_stride: ch1_z_stride }
     }
 
     pub(crate) const fn unpacr(unit: u8, count: u32, flip: bool, addr_mode: u8) -> Op {
-        Op::Unpacr {
-            unit: unit,
-            count: count,
-            flip: flip,
-            addr_mode: addr_mode,
-        }
+        Op::Unpacr { unit: unit, count: count, flip: flip, addr_mode: addr_mode }
     }
 
     pub(crate) const fn unpacr_word(unit: u8, flip: bool, addr_mode: u8) -> Op {
-        Op::UnpacrWord {
-            unit: unit,
-            flip: flip,
-            addr_mode: addr_mode,
-        }
+        Op::UnpacrWord { unit: unit, flip: flip, addr_mode: addr_mode }
     }
 
     pub(crate) const fn wrcfg(input: u8, cfg: u16) -> Op {
-        Op::Wrcfg {
-            input: input,
-            cfg: cfg,
-        }
+        Op::Wrcfg { input: input, cfg: cfg }
     }
 
-    pub(crate) const fn zerosrc(
-        zero_val: bool,
-        write_mode: bool,
-        bank_mask: bool,
-        clear_src_b: bool,
-        clear_src_a: bool,
-    ) -> Op {
-        Op::Zerosrc {
-            zero_val: zero_val,
-            write_mode: write_mode,
-            bank_mask: bank_mask,
-            clear_src_b: clear_src_b,
-            clear_src_a: clear_src_a,
-        }
+    pub(crate) const fn zerosrc(zero_val: bool, write_mode: bool, bank_mask: bool, clear_src_b: bool, clear_src_a: bool) -> Op {
+        Op::Zerosrc { zero_val: zero_val, write_mode: write_mode, bank_mask: bank_mask, clear_src_b: clear_src_b, clear_src_a: clear_src_a }
     }
 }
 
 impl Op {
     pub(crate) fn acc(dtype: DType, shape: [Dim; 2]) -> Op {
-        Op::Acc {
-            dtype: dtype,
-            shape: shape,
-        }
-    }
-
-    pub(crate) fn increment(reg: u8) -> Op {
-        Op::Increment { reg: reg }
+        Op::Acc { dtype: dtype, shape: shape }
     }
 
     pub(crate) fn param(dtype: DType, shape: OpId, mutable: bool) -> Op {
-        Op::Param {
-            dtype: dtype,
-            shape: shape,
-            mutable: mutable,
-        }
+        Op::Param { dtype: dtype, shape: shape, mutable: mutable }
     }
 
     pub(crate) fn pop(cb: OpId, n: Dim) -> Op {
@@ -2009,43 +1339,23 @@ impl Op {
     }
 
     pub(crate) fn repeat(len: u16, count: u16) -> Op {
-        Op::Repeat {
-            len: len,
-            count: count,
-        }
+        Op::Repeat { len: len, count: count }
     }
 
     pub(crate) fn roll(src: OpId, span: Span, by: [OpId; 2]) -> Op {
-        Op::Roll {
-            src: src,
-            span: span,
-            by: by,
-        }
+        Op::Roll { src: src, span: span, by: by }
     }
 
     pub(crate) fn sem_wait(sem: u8, before: u8) -> Op {
-        Op::SemWait {
-            sem: sem,
-            before: before,
-        }
+        Op::SemWait { sem: sem, before: before }
     }
 
     pub(crate) fn semset(sem: u8, value: u8) -> Op {
-        Op::Semset {
-            sem: sem,
-            value: value,
-        }
-    }
-
-    pub(crate) fn unary(op: UOp, a: OpId) -> Op {
-        Op::Unary { op: op, a: a }
+        Op::Semset { sem: sem, value: value }
     }
 
     pub(crate) fn virt_loop(bound: OpId, unroll: bool) -> Op {
-        Op::VirtLoop {
-            bound: bound,
-            unroll: unroll,
-        }
+        Op::VirtLoop { bound: bound, unroll: unroll }
     }
 
     pub(crate) fn wait(cb: OpId, n: Dim) -> Op {

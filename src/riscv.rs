@@ -59,12 +59,7 @@ pub mod reg {
 }
 
 fn r_type(funct7: u32, rs2: u8, rs1: u8, funct3: u32, rd: u8, opcode: u32) -> u32 {
-    (funct7 << 25)
-        | (u32::from(rs2) << 20)
-        | (u32::from(rs1) << 15)
-        | (funct3 << 12)
-        | (u32::from(rd) << 7)
-        | opcode
+    (funct7 << 25) | (u32::from(rs2) << 20) | (u32::from(rs1) << 15) | (funct3 << 12) | (u32::from(rd) << 7) | opcode
 }
 
 fn i_type(imm: i32, rs1: u8, funct3: u32, rd: u8, opcode: u32) -> u32 {
@@ -74,12 +69,7 @@ fn i_type(imm: i32, rs1: u8, funct3: u32, rd: u8, opcode: u32) -> u32 {
 
 fn s_type(imm: i32, rs2: u8, rs1: u8, funct3: u32, opcode: u32) -> u32 {
     let imm = imm as u32;
-    ((imm >> 5) & 0x7f) << 25
-        | (u32::from(rs2) << 20)
-        | (u32::from(rs1) << 15)
-        | (funct3 << 12)
-        | ((imm & 0x1f) << 7)
-        | opcode
+    ((imm >> 5) & 0x7f) << 25 | (u32::from(rs2) << 20) | (u32::from(rs1) << 15) | (funct3 << 12) | ((imm & 0x1f) << 7) | opcode
 }
 
 fn b_type(imm: i32, rs2: u8, rs1: u8, funct3: u32, opcode: u32) -> u32 {
@@ -208,12 +198,7 @@ pub fn bltu(rs1: u8, rs2: u8, imm: i32) -> u32 {
 /// skips over a `jal` to the end.
 pub fn jal(rd: u8, imm: i32) -> u32 {
     let imm = imm as u32;
-    (((imm >> 20) & 1) << 31)
-        | (((imm >> 1) & 0x3ff) << 21)
-        | (((imm >> 11) & 1) << 20)
-        | (((imm >> 12) & 0xff) << 12)
-        | (u32::from(rd) << 7)
-        | 0x6f
+    (((imm >> 20) & 1) << 31) | (((imm >> 1) & 0x3ff) << 21) | (((imm >> 11) & 1) << 20) | (((imm >> 12) & 0xff) << 12) | (u32::from(rd) << 7) | 0x6f
 }
 
 pub fn bne(rs1: u8, rs2: u8, imm: i32) -> u32 {
@@ -376,9 +361,7 @@ pub mod cb {
 
     fn base_of(a: &mut Asm, base: u8, cb: u32, out: u8) -> Result<(), ttStatus> {
         if cb >= COUNT {
-            return Err(crate::status::internal_bug(
-                "a circular buffer id past the interface table",
-            ));
+            return Err(crate::status::internal_bug("a circular buffer id past the interface table"));
         }
         a.word(addi(out, base, (cb * STRIDE) as i32));
         Ok(())
@@ -400,13 +383,7 @@ pub mod cb {
     /// `acked` wrap together at 65,536. Widened to 32 bits, a consumer that has
     /// acked every page while the producer has already pushed the next one reads
     /// `pages - (0 - 65535)` = 65,536 free pages and writes into a full ring.
-    pub fn reserve_back(
-        a: &mut Asm,
-        base: u8,
-        cb: u32,
-        n: u32,
-        s: [u8; 3],
-    ) -> Result<(), ttStatus> {
+    pub fn reserve_back(a: &mut Asm, base: u8, cb: u32, n: u32, s: [u8; 3]) -> Result<(), ttStatus> {
         let [p, t, u] = s;
         base_of(a, base, cb, p)?;
         let top = a.fresh_label();
@@ -490,27 +467,11 @@ pub mod cb {
     }
 
     /// The interface words, ready to be written into L1.
-    pub fn interface(
-        fifo_addr: u32,
-        size: u32,
-        page_size: u32,
-        num_pages: u32,
-    ) -> Result<[u32; 8], ttStatus> {
+    pub fn interface(fifo_addr: u32, size: u32, page_size: u32, num_pages: u32) -> Result<[u32; 8], ttStatus> {
         if !(size > 0 && page_size > 0 && size % page_size == 0) {
-            return Err(crate::status::internal_bug(
-                "a circular buffer's interface is not a whole number of pages",
-            ));
+            return Err(crate::status::internal_bug("a circular buffer's interface is not a whole number of pages"));
         }
-        Ok([
-            size,
-            fifo_addr + size,
-            page_size,
-            num_pages,
-            fifo_addr,
-            fifo_addr,
-            0,
-            0,
-        ])
+        Ok([size, fifo_addr + size, page_size, num_pages, fifo_addr, fifo_addr, 0, 0])
     }
 }
 
@@ -556,28 +517,12 @@ impl Asm {
 
     pub fn bne_label(&mut self, rs1: u8, rs2: u8, label: impl Into<String>) {
         let at = self.word(0);
-        self.fixups.push((
-            at,
-            label.into(),
-            Fixup::Branch {
-                funct3: 1,
-                rs1,
-                rs2,
-            },
-        ));
+        self.fixups.push((at, label.into(), Fixup::Branch { funct3: 1, rs1, rs2 }));
     }
 
     pub fn bltu_label(&mut self, rs1: u8, rs2: u8, label: impl Into<String>) {
         let at = self.word(0);
-        self.fixups.push((
-            at,
-            label.into(),
-            Fixup::Branch {
-                funct3: 6,
-                rs1,
-                rs2,
-            },
-        ));
+        self.fixups.push((at, label.into(), Fixup::Branch { funct3: 6, rs1, rs2 }));
     }
 
     /// Patch every fixup and return the words. An unknown label is an error,
@@ -588,8 +533,7 @@ impl Asm {
                 return Err(format!("no label `{label}`"));
             };
             let delta = (target as i64 - at as i64) * 4;
-            let delta =
-                i32::try_from(delta).map_err(|_| format!("branch to `{label}` is out of range"))?;
+            let delta = i32::try_from(delta).map_err(|_| format!("branch to `{label}` is out of range"))?;
             self.words[at] = match kind {
                 Fixup::Branch { funct3, rs1, rs2 } => b_type(delta, rs2, rs1, funct3, 0x63),
             };
@@ -665,14 +609,10 @@ mod tests {
     #[test]
     fn the_four_cb_syncs_assemble() {
         let mut a = Asm::default();
-        cb::reserve_back(&mut a, reg::A6, 3, 1, [reg::T0, reg::T1, reg::T2])
-            .expect("reserve_back assembles");
-        cb::push_back(&mut a, reg::A6, 3, 1, [reg::T0, reg::T1, reg::T2, reg::T6])
-            .expect("push_back assembles");
-        cb::wait_front(&mut a, reg::A6, 3, 1, [reg::T0, reg::T1, reg::T2])
-            .expect("wait_front assembles");
-        cb::pop_front(&mut a, reg::A6, 3, 1, [reg::T0, reg::T1, reg::T2, reg::T6])
-            .expect("pop_front assembles");
+        cb::reserve_back(&mut a, reg::A6, 3, 1, [reg::T0, reg::T1, reg::T2]).expect("reserve_back assembles");
+        cb::push_back(&mut a, reg::A6, 3, 1, [reg::T0, reg::T1, reg::T2, reg::T6]).expect("push_back assembles");
+        cb::wait_front(&mut a, reg::A6, 3, 1, [reg::T0, reg::T1, reg::T2]).expect("wait_front assembles");
+        cb::pop_front(&mut a, reg::A6, 3, 1, [reg::T0, reg::T1, reg::T2, reg::T6]).expect("pop_front assembles");
         let words = a.finish().expect("the syncs assemble");
         assert!(words.len() > 16);
         // The first instruction addresses entry 3 of the table: 3 * 32 = 96.
@@ -681,13 +621,11 @@ mod tests {
         // `reserve_back` flushes the L0 data cache at the top of every poll;
         // `wait_front` does not, which is tt-metal's asymmetry.
         let mut r = Asm::default();
-        cb::reserve_back(&mut r, reg::A6, 3, 1, [reg::T0, reg::T1, reg::T2])
-            .expect("reserve_back assembles");
+        cb::reserve_back(&mut r, reg::A6, 3, 1, [reg::T0, reg::T1, reg::T2]).expect("reserve_back assembles");
         let r = r.finish().expect("reserve_back assembles");
         assert_eq!(r[1], 0x0ff0_000f);
         let mut w = Asm::default();
-        cb::wait_front(&mut w, reg::A6, 3, 1, [reg::T0, reg::T1, reg::T2])
-            .expect("wait_front assembles");
+        cb::wait_front(&mut w, reg::A6, 3, 1, [reg::T0, reg::T1, reg::T2]).expect("wait_front assembles");
         let w = w.finish().expect("wait_front assembles");
         assert_ne!(w[1], 0x0ff0_000f);
     }
@@ -702,8 +640,7 @@ mod tests {
     fn the_cb_poll_truncates_the_counter_difference() {
         let truncate = [slli(reg::T2, reg::T2, 16), srli(reg::T2, reg::T2, 16)];
         let mut r = Asm::default();
-        cb::reserve_back(&mut r, reg::A6, 3, 1, [reg::T0, reg::T1, reg::T2])
-            .expect("reserve_back assembles");
+        cb::reserve_back(&mut r, reg::A6, 3, 1, [reg::T0, reg::T1, reg::T2]).expect("reserve_back assembles");
         let r = r.finish().expect("reserve_back assembles");
         assert_eq!(r[4], sub(reg::T2, reg::T2, reg::T1));
         assert_eq!(r[5..7], truncate);
@@ -711,8 +648,7 @@ mod tests {
         assert_eq!(r[7], lw(reg::T1, reg::T0, cb::NUM_PAGES));
 
         let mut w = Asm::default();
-        cb::wait_front(&mut w, reg::A6, 3, 1, [reg::T0, reg::T1, reg::T2])
-            .expect("wait_front assembles");
+        cb::wait_front(&mut w, reg::A6, 3, 1, [reg::T0, reg::T1, reg::T2]).expect("wait_front assembles");
         let w = w.finish().expect("wait_front assembles");
         assert_eq!(w[3], sub(reg::T2, reg::T2, reg::T1));
         assert_eq!(w[4..6], truncate);

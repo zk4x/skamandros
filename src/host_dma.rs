@@ -154,18 +154,11 @@ impl Device {
     /// one staging chunk become one `HOST_READ` (the chunk as a whole) and one
     /// `op::WRITE` per page (each page on its own channel). That is the same
     /// destination arithmetic as `dram_write_interleaved`, batched.
-    pub(crate) fn mover_write_interleaved(
-        &mut self,
-        handle: u64,
-        bytes: &[u8],
-    ) -> Result<(), ttStatus> {
+    pub(crate) fn mover_write_interleaved(&mut self, handle: u64, bytes: &[u8]) -> Result<(), ttStatus> {
         let (page, base) = match self.interleaved_at(handle) {
             Some(layout) => (layout.page as usize, u64::from(layout.base)),
             None => {
-                refuse!(
-                    ttStatus::TT_ERROR_ARGUMENT,
-                    "mover_write_interleaved: handle {handle:#x} is not a live interleaved DRAM allocation (freed handles name nothing)"
-                );
+                refuse!(ttStatus::TT_ERROR_ARGUMENT, "mover_write_interleaved: handle {handle:#x} is not a live interleaved DRAM allocation (freed handles name nothing)");
             }
         };
         let channels = self.dram_channel_ids()?.len();
@@ -230,12 +223,7 @@ impl Device {
     /// Write `bytes` to one channel of DRAM through the movers.
     ///
     /// The caller has checked that the whole range lies in the channel.
-    pub(crate) fn mover_write_channel(
-        &mut self,
-        channel: u8,
-        offset: u64,
-        bytes: &[u8],
-    ) -> Result<(), ttStatus> {
+    pub(crate) fn mover_write_channel(&mut self, channel: u8, offset: u64, bytes: &[u8]) -> Result<(), ttStatus> {
         // A list's entries need 16-byte congruent sides; a transfer whose
         // length is not a multiple of 64 leaves a tail the window carries.
         let body = bytes.len() & !63;
@@ -279,18 +267,11 @@ impl Device {
     /// destination arithmetic is `dram_read_interleaved`'s, batched. A page
     /// larger than the staging area still reads, one page at a time, through
     /// the window (`dram_read_interleaved`).
-    pub(crate) fn mover_read_interleaved(
-        &mut self,
-        handle: u64,
-        out: &mut [u8],
-    ) -> Result<(), ttStatus> {
+    pub(crate) fn mover_read_interleaved(&mut self, handle: u64, out: &mut [u8]) -> Result<(), ttStatus> {
         let (page, base) = match self.interleaved_at(handle) {
             Some(layout) => (layout.page as usize, u64::from(layout.base)),
             None => {
-                refuse!(
-                    ttStatus::TT_ERROR_ARGUMENT,
-                    "mover_read_interleaved: handle {handle:#x} is not a live interleaved DRAM allocation (freed handles name nothing)"
-                );
+                refuse!(ttStatus::TT_ERROR_ARGUMENT, "mover_read_interleaved: handle {handle:#x} is not a live interleaved DRAM allocation (freed handles name nothing)");
             }
         };
         let channels = self.dram_channel_ids()?.len();
@@ -362,12 +343,7 @@ impl Device {
             } else {
                 self.start_movers()?;
             }
-            let host_at = self
-                .movers
-                .as_ref()
-                .expect("started above")
-                .host
-                .noc_address();
+            let host_at = self.movers.as_ref().expect("started above").host.noc_address();
             entries.clear();
             let pages = take.div_ceil(page);
             for k in 0..pages {
@@ -379,36 +355,13 @@ impl Device {
                 // Page `p`'s place in the host's byte order, not its place on
                 // its channel: one HOST_WRITE then sends the chunk as-is.
                 let l1 = staging_at + from as u64;
-                entries.push([
-                    dm::op::READ,
-                    bank as u32,
-                    0,
-                    at as u32,
-                    l1 as u32,
-                    len as u32,
-                    0,
-                    0,
-                ]);
+                entries.push([dm::op::READ, bank as u32, 0, at as u32, l1 as u32, len as u32, 0, 0]);
             }
             // The `READ`s are still in flight; `HOST_WRITE` reads their L1
             // destinations, so the list must drain them first.
             entries.push([dm::op::WAIT, 0, 0, 0, 0, 0, 0, 0]);
-            entries.push([
-                dm::op::HOST_WRITE,
-                (host_at + staged_offset as u64) as u32,
-                ((host_at + staged_offset as u64) >> 32) as u32,
-                0,
-                staging_at as u32,
-                take as u32,
-                0,
-                0,
-            ]);
-            self.run_download_list(
-                &entries,
-                staged_offset,
-                take,
-                &mut out[out_at..out_at + take],
-            )?;
+            entries.push([dm::op::HOST_WRITE, (host_at + staged_offset as u64) as u32, ((host_at + staged_offset as u64) >> 32) as u32, 0, staging_at as u32, take as u32, 0, 0]);
+            self.run_download_list(&entries, staged_offset, take, &mut out[out_at..out_at + take])?;
         }
         Ok(())
     }
@@ -420,13 +373,7 @@ impl Device {
     /// which is after the mover's final `noc::wait`. `staged_offset` is the same
     /// value the list's `HOST_WRITE` used, so the copy cannot read a different
     /// chunk than the one the card just wrote.
-    fn run_download_list(
-        &mut self,
-        entries: &[[u32; 8]],
-        staged_offset: usize,
-        take: usize,
-        out: &mut [u8],
-    ) -> Result<(), ttStatus> {
+    fn run_download_list(&mut self, entries: &[[u32; 8]], staged_offset: usize, take: usize, out: &mut [u8]) -> Result<(), ttStatus> {
         let tile = self.movers.as_ref().ok_or(ttStatus::TT_ERROR_DEVICE)?.tile;
         let previous = self.selected_tile();
         self.select(tile);
@@ -442,18 +389,9 @@ impl Device {
         };
         self.select(previous);
         result?;
-        let host = self
-            .movers
-            .as_ref()
-            .expect("a host buffer is allocated")
-            .host
-            .as_slice();
+        let host = self.movers.as_ref().expect("a host buffer is allocated").host.as_slice();
         let Some(staged) = host.get(staged_offset..staged_offset.saturating_add(take)) else {
-            refuse!(
-                ttStatus::TT_ERROR_DRAM_RANGE,
-                "run_download_list: a {take}-byte body at staged offset {staged_offset} does not fit the {}-byte host DMA buffer",
-                host.len()
-            );
+            refuse!(ttStatus::TT_ERROR_DRAM_RANGE, "run_download_list: a {take}-byte body at staged offset {staged_offset} does not fit the {}-byte host DMA buffer", host.len());
         };
         out.copy_from_slice(staged);
         Ok(())
@@ -466,12 +404,7 @@ impl Device {
     fn mover_transfer(&mut self, dests: &[(u8, u64, usize)], bytes: &[u8]) -> Result<(), ttStatus> {
         let staged: usize = dests.iter().map(|d| d.2).sum();
         if staged != bytes.len() || dests.is_empty() {
-            refuse!(
-                ttStatus::TT_ERROR_ARGUMENT,
-                "mover_transfer: {} destination lengths total {staged} bytes for a {}-byte source",
-                dests.len(),
-                bytes.len()
-            );
+            refuse!(ttStatus::TT_ERROR_ARGUMENT, "mover_transfer: {} destination lengths total {staged} bytes for a {}-byte source", dests.len(), bytes.len());
         }
         // A trailing piece shorter than a 64-byte line cannot be an entry
         // (both sides must be congruent mod 64); it goes through the window.
@@ -504,11 +437,7 @@ impl Device {
             let movers = self.movers.as_mut().expect("started above");
             let host = movers.host.as_mut_slice();
             let Some(dst) = host.get_mut(..body) else {
-                refuse!(
-                    ttStatus::TT_ERROR_DRAM_RANGE,
-                    "mover_transfer: a {body}-byte body does not fit the {}-byte host DMA buffer",
-                    host.len()
-                );
+                refuse!(ttStatus::TT_ERROR_DRAM_RANGE, "mover_transfer: a {body}-byte body does not fit the {}-byte host DMA buffer", host.len());
             };
             dst.copy_from_slice(&bytes[..body]);
             // A store fence: the card reads this memory as DMA, not through
@@ -525,21 +454,9 @@ impl Device {
             let len = (body - done).min(room as usize);
             let staging = staging_at + done as u64;
             if (host & 63) != (staging & 63) {
-                refuse!(
-                    ttStatus::TT_ERROR_DRAM_RANGE,
-                    "mover_transfer: host address {host:#x} and staging address {staging:#x} are not 64-byte congruent"
-                );
+                refuse!(ttStatus::TT_ERROR_DRAM_RANGE, "mover_transfer: host address {host:#x} and staging address {staging:#x} are not 64-byte congruent");
             }
-            reads.push([
-                dm::op::HOST_READ,
-                host as u32,
-                (host >> 32) as u32,
-                0,
-                staging as u32,
-                len as u32,
-                0,
-                0,
-            ]);
+            reads.push([dm::op::HOST_READ, host as u32, (host >> 32) as u32, 0, staging as u32, len as u32, 0, 0]);
             done += len;
         }
         // The write: one entry per destination, each from where the read put
@@ -554,23 +471,12 @@ impl Device {
                     "mover_transfer: destination {channel}:{offset:#x} of {len} bytes starts at L1 {staging:#x}, which is not 16-byte congruent"
                 );
             }
-            writes.push([
-                dm::op::WRITE,
-                u32::from(channel),
-                0,
-                offset as u32,
-                staging as u32,
-                len as u32,
-                0,
-                0,
-            ]);
+            writes.push([dm::op::WRITE, u32::from(channel), 0, offset as u32, staging as u32, len as u32, 0, 0]);
             at += len;
         }
         let previous = self.selected_tile();
         self.select(tile);
-        let result = self
-            .run_list(dm::Mover::B, &reads)
-            .and_then(|()| self.run_list(dm::Mover::NC, &writes));
+        let result = self.run_list(dm::Mover::B, &reads).and_then(|()| self.run_list(dm::Mover::NC, &writes));
         self.select(previous);
         result?;
         if let Some((channel, offset)) = tail_at {
@@ -593,12 +499,7 @@ impl Device {
         }
         let tile = self.tile_at(0, 0)?;
         let host = self.host_dma_buffer(HOST_BYTES)?;
-        self.movers = Some(Movers {
-            tile,
-            host,
-            seq: 0,
-            running: false,
-        });
+        self.movers = Some(Movers { tile, host, seq: 0, running: false });
         Ok(())
     }
 
@@ -608,11 +509,7 @@ impl Device {
         if self.movers.as_ref().is_some_and(|movers| movers.running) {
             return Ok(());
         }
-        let host = if self.movers.is_some() {
-            None
-        } else {
-            Some(self.host_dma_buffer(HOST_BYTES)?)
-        };
+        let host = if self.movers.is_some() { None } else { Some(self.host_dma_buffer(HOST_BYTES)?) };
         let tile = match self.movers.as_ref() {
             Some(movers) => movers.tile,
             None => self.tile_at(0, 0)?,
@@ -631,18 +528,10 @@ impl Device {
                 movers.running = true;
             }
             (None, Some(host)) => {
-                self.movers = Some(Movers {
-                    tile,
-                    host,
-                    seq: 0,
-                    running: true,
-                });
+                self.movers = Some(Movers { tile, host, seq: 0, running: true });
             }
             (None, None) => {
-                refuse!(
-                    ttStatus::TT_ERROR_DEVICE,
-                    "start_movers: there is neither a mover node nor a host DMA buffer to give one"
-                );
+                refuse!(ttStatus::TT_ERROR_DEVICE, "start_movers: there is neither a mover node nor a host DMA buffer to give one");
             }
         }
         Ok(())
@@ -713,12 +602,7 @@ impl Device {
             return Ok(());
         }
         if entries.len() > dm::LIST_MAX as usize {
-            refuse!(
-                ttStatus::TT_ERROR_ARGUMENT,
-                "run_list: {} entries exceed the mover's {}-entry list",
-                entries.len(),
-                dm::LIST_MAX
-            );
+            refuse!(ttStatus::TT_ERROR_ARGUMENT, "run_list: {} entries exceed the mover's {}-entry list", entries.len(), dm::LIST_MAX);
         }
         let seq = {
             let movers = self.movers.as_mut().ok_or(ttStatus::TT_ERROR_DEVICE)?;
@@ -738,12 +622,7 @@ impl Device {
         self.wait_for(mover.at(dm::DONE), |done| done == seq)?;
         let error = self.read32(mover.at(dm::ERROR))?;
         if error != dm::error::NONE {
-            refuse!(
-                ttStatus::TT_ERROR_DEVICE,
-                "the {:?} mover refused a {} -entry list with error {error}",
-                mover.core,
-                entries.len()
-            );
+            refuse!(ttStatus::TT_ERROR_DEVICE, "the {:?} mover refused a {} -entry list with error {error}", mover.core, entries.len());
         }
         Ok(())
     }
@@ -753,38 +632,16 @@ impl Device {
 /// [`admits`] is false, so this is unreachable.
 #[cfg(not(feature = "firmware"))]
 impl Device {
-    pub(crate) fn mover_write_interleaved(
-        &mut self,
-        _handle: u64,
-        _bytes: &[u8],
-    ) -> Result<(), ttStatus> {
-        refuse!(
-            ttStatus::TT_ERROR_UNSUPPORTED,
-            "mover_write_interleaved needs the device firmware, which this build does not have"
-        )
+    pub(crate) fn mover_write_interleaved(&mut self, _handle: u64, _bytes: &[u8]) -> Result<(), ttStatus> {
+        refuse!(ttStatus::TT_ERROR_UNSUPPORTED, "mover_write_interleaved needs the device firmware, which this build does not have")
     }
 
-    pub(crate) fn mover_write_channel(
-        &mut self,
-        _channel: u8,
-        _offset: u64,
-        _bytes: &[u8],
-    ) -> Result<(), ttStatus> {
-        refuse!(
-            ttStatus::TT_ERROR_UNSUPPORTED,
-            "mover_write_channel needs the device firmware, which this build does not have"
-        )
+    pub(crate) fn mover_write_channel(&mut self, _channel: u8, _offset: u64, _bytes: &[u8]) -> Result<(), ttStatus> {
+        refuse!(ttStatus::TT_ERROR_UNSUPPORTED, "mover_write_channel needs the device firmware, which this build does not have")
     }
 
-    pub(crate) fn mover_read_interleaved(
-        &mut self,
-        _handle: u64,
-        _out: &mut [u8],
-    ) -> Result<(), ttStatus> {
-        refuse!(
-            ttStatus::TT_ERROR_UNSUPPORTED,
-            "mover_read_interleaved needs the device firmware, which this build does not have"
-        )
+    pub(crate) fn mover_read_interleaved(&mut self, _handle: u64, _out: &mut [u8]) -> Result<(), ttStatus> {
+        refuse!(ttStatus::TT_ERROR_UNSUPPORTED, "mover_read_interleaved needs the device firmware, which this build does not have")
     }
 }
 
@@ -803,10 +660,7 @@ mod tests {
         let page = 4096usize;
         let total = 600 * page; // 2.34 MiB: 1 MiB + 1 MiB + the rest
         let chunk = HOST_BYTES;
-        assert!(
-            total > 2 * chunk,
-            "the gate needs at least three chunks, got {total} bytes in {chunk}-byte chunks"
-        );
+        assert!(total > 2 * chunk, "the gate needs at least three chunks, got {total} bytes in {chunk}-byte chunks");
         let plan = download_plan(total, chunk);
         assert_eq!(plan.len(), 3, "600 pages in 256-page chunks is three lists");
 
@@ -824,10 +678,7 @@ mod tests {
             buffer[staged..staged + take].copy_from_slice(&src[out_at..out_at + take]);
             out[out_at..out_at + take].copy_from_slice(&buffer[staged..staged + take]);
         }
-        assert_eq!(
-            out, src,
-            "a >1 MiB download must not repeat its first chunk"
-        );
+        assert_eq!(out, src, "a >1 MiB download must not repeat its first chunk");
         // And the aliased form the old code produced would differ.
         let mut aliased = src.clone();
         aliased[chunk..2 * chunk].copy_from_slice(&src[..chunk]);
@@ -844,21 +695,9 @@ mod tests {
     fn a_download_chunks_by_the_staging_room_the_module_leaves() {
         let page = 4096usize;
         let room = 2 * page as u64 + 1000; // two whole pages, then a tail
-        assert_eq!(
-            download_pages_per_chunk(page, room),
-            2,
-            "a chunk is whole pages, floored by the module's room"
-        );
-        assert_eq!(
-            download_pages_per_chunk(page, page as u64 - 1),
-            0,
-            "less than a page of room cannot form a chunk; the caller reads through the window"
-        );
-        assert_eq!(
-            download_pages_per_chunk(page, 8 << 20),
-            HOST_BYTES / page,
-            "a bigger room is still bounded by one list's pinned buffer"
-        );
+        assert_eq!(download_pages_per_chunk(page, room), 2, "a chunk is whole pages, floored by the module's room");
+        assert_eq!(download_pages_per_chunk(page, page as u64 - 1), 0, "less than a page of room cannot form a chunk; the caller reads through the window");
+        assert_eq!(download_pages_per_chunk(page, 8 << 20), HOST_BYTES / page, "a bigger room is still bounded by one list's pinned buffer");
 
         let chunk = page * download_pages_per_chunk(page, room);
         let total = 7 * page;
@@ -867,10 +706,7 @@ mod tests {
         let src: Vec<u8> = (0..total).map(|i| (i.wrapping_mul(191)) as u8).collect();
         let mut out = vec![0u8; total];
         for (out_at, staged, take) in plan {
-            assert!(
-                u64::try_from(take).unwrap() <= room,
-                "no chunk exceeds the room"
-            );
+            assert!(u64::try_from(take).unwrap() <= room, "no chunk exceeds the room");
             out[out_at..out_at + take].copy_from_slice(&src[out_at..out_at + take]);
             assert_eq!(staged, 0, "staging is chunk-local");
         }
@@ -887,21 +723,9 @@ mod tests {
     #[test]
     fn a_download_inside_the_installed_modules_bytes_is_reached_and_refused() {
         let band = Some((0x51400u64, 0x5b420u64));
-        assert!(
-            download_reaches_module(0x51400, band),
-            "the recorded card base 0x51400 is inside the band's own bytes"
-        );
-        assert!(
-            !download_reaches_module(0x5b420, band),
-            "the module's own plan end is the first byte a transfer may use"
-        );
-        assert!(
-            !download_reaches_module(0x5b440, band),
-            "the plan-based base (what the record holds after the fix) is clear"
-        );
-        assert!(
-            !download_reaches_module(0x51400, None),
-            "nothing is planned before the first install, so nothing is reached"
-        );
+        assert!(download_reaches_module(0x51400, band), "the recorded card base 0x51400 is inside the band's own bytes");
+        assert!(!download_reaches_module(0x5b420, band), "the module's own plan end is the first byte a transfer may use");
+        assert!(!download_reaches_module(0x5b440, band), "the plan-based base (what the record holds after the fix) is clear");
+        assert!(!download_reaches_module(0x51400, None), "nothing is planned before the first install, so nothing is reached");
     }
 }

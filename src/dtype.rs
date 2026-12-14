@@ -89,10 +89,7 @@ impl DType {
     }
 
     pub const fn is_float(self) -> bool {
-        matches!(
-            self,
-            DType::F32 | DType::Tf32 | DType::Bf16 | DType::Bf8 | DType::Bf4
-        )
+        matches!(self, DType::F32 | DType::Tf32 | DType::Bf16 | DType::Bf8 | DType::Bf4)
     }
 
     pub fn name(self) -> &'static str {
@@ -114,10 +111,7 @@ impl DType {
 /// `cast x to tf32` and `cast tf32 to f32` emit no instruction, and every
 /// consumer reads the source's register.
 pub(crate) fn tf32_cast_is_alias(from: DType, to: DType) -> bool {
-    matches!(
-        (from, to),
-        (DType::F32, DType::Tf32) | (DType::Tf32, DType::F32) | (DType::Tf32, DType::Tf32)
-    )
+    matches!((from, to), (DType::F32, DType::Tf32) | (DType::Tf32, DType::F32) | (DType::Tf32, DType::Tf32))
 }
 
 /// The value a type-level cast (or a bitcast) names: the alias is transparent
@@ -177,10 +171,7 @@ pub struct Span {
 
 impl Span {
     /// Every core on both axes: `[.., ..]`.
-    pub const WHOLE: Span = Span {
-        x: Extent::Whole,
-        y: Extent::Whole,
-    };
+    pub const WHOLE: Span = Span { x: Extent::Whole, y: Extent::Whole };
 
     /// Is this the whole grid, so naming it adds nothing?
     pub const fn is_whole(self) -> bool {
@@ -286,21 +277,14 @@ impl ReduceDim {
 /// A shift moves the two's-complement bit pattern, filling with zeros:
 /// `BitShiftRight` is a *logical* shift even on a negative value, unlike
 pub(crate) fn is_scalar_immediate(k: &Kernel, value: OpId) -> bool {
-    k.shape(value) == RegShape::Scalar
-        && matches!(
-            *k.at(k.cast_source(value)),
-            Op::Const { .. } | Op::Variable { .. }
-        )
+    k.shape(value) == RegShape::Scalar && matches!(*k.at(k.cast_source(value)), Op::Const { .. } | Op::Variable { .. })
 }
 
 /// Rewrite every operand of `op` through `map`, the id translation a pass
 /// builds as it copies a program (zyx's `renumber`).
 pub fn renumber(op: &mut Op, map: &BTreeMap<OpId, OpId>) -> Result<(), ttStatus> {
     for param in op.parameters_mut() {
-        let to = map
-            .get(param)
-            .copied()
-            .ok_or(ttStatus::TT_ERROR_VALUE_UNDEFINED)?;
+        let to = map.get(param).copied().ok_or(ttStatus::TT_ERROR_VALUE_UNDEFINED)?;
         *param = to;
     }
     // A collective's span coordinates are operands too, but they are not in
@@ -321,10 +305,7 @@ pub fn renumber(op: &mut Op, map: &BTreeMap<OpId, OpId>) -> Result<(), ttStatus>
 /// Rewrite a span's coordinate operands through `map`.
 fn renumber_span(span: &mut Span, map: &BTreeMap<OpId, OpId>) -> Result<(), ttStatus> {
     let one = |id: &mut OpId| -> Result<(), ttStatus> {
-        *id = map
-            .get(id)
-            .copied()
-            .ok_or(ttStatus::TT_ERROR_VALUE_UNDEFINED)?;
+        *id = map.get(id).copied().ok_or(ttStatus::TT_ERROR_VALUE_UNDEFINED)?;
         Ok(())
     };
     for extent in [&mut span.x, &mut span.y] {
@@ -365,10 +346,7 @@ pub fn unit_of(shape: [Dim; 2], dtype: DType) -> Result<(RegShape, u32, u32), tt
     } else if a == 32 && b == 32 {
         RegShape::Tile
     } else if a % 32 == 0 && b % 32 == 0 {
-        RegShape::Block {
-            m: a / 32,
-            n: b / 32,
-        }
+        RegShape::Block { m: a / 32, n: b / 32 }
     } else {
         eprintln!("libskamandros: buffer unit shape {a},{b} is no tile shape");
         return Err(ttStatus::TT_ERROR_BUFFER_SHAPE);
@@ -381,10 +359,7 @@ pub fn unit_of(shape: [Dim; 2], dtype: DType) -> Result<(RegShape, u32, u32), tt
     let bytes = match (dtype, reg) {
         (d, RegShape::Tile | RegShape::Block { .. }) if d.is_packed() => units * dtype.tile_bytes(),
         (d, _) if d.is_packed() => {
-            eprintln!(
-                "libskamandros: buffer unit shape {a},{b} of {} is not a tile page",
-                dtype.name()
-            );
+            eprintln!("libskamandros: buffer unit shape {a},{b} of {} is not a tile page", dtype.name());
             return Err(ttStatus::TT_ERROR_BUFFER_SHAPE);
         }
         _ => a * b * dtype.bytes(),
@@ -398,11 +373,7 @@ pub fn unit_of(shape: [Dim; 2], dtype: DType) -> Result<(RegShape, u32, u32), tt
 /// other shape, so the page's own exponent block is the only layout.
 pub fn page_bytes(dtype: DType, page: [Dim; 2]) -> u32 {
     if dtype.is_packed() {
-        debug_assert_eq!(
-            page,
-            [32, 32],
-            "a packed page is one 32x32 tile; the verifier refuses any other shape"
-        );
+        debug_assert_eq!(page, [32, 32], "a packed page is one 32x32 tile; the verifier refuses any other shape");
         dtype.tile_bytes()
     } else {
         page[0] * page[1] * dtype.bytes()
@@ -424,10 +395,7 @@ pub(crate) fn cb_pages(shape: [Dim; 2], dtype: DType) -> Result<([Dim; 2], Dim),
         // A buffer is a list of tile pages, however its block is shaped: a
         // shape of `m x n` tiles is `m * n` pages.
         RegShape::Block { m, n } => {
-            return Ok((
-                [32, 32],
-                m.checked_mul(n).ok_or(ttStatus::TT_ERROR_ZERO_DIMENSION)?,
-            ));
+            return Ok(([32, 32], m.checked_mul(n).ok_or(ttStatus::TT_ERROR_ZERO_DIMENSION)?));
         }
     };
     if units == 0 {
@@ -452,10 +420,7 @@ pub(crate) fn access_shape(shape: [Dim; 2]) -> Result<RegShape, ttStatus> {
         // `m` consecutive rows of a page, `2..32`. One row is `Row` and a
         // whole page is `Tile`; the run is the unit a copy moves, not a page.
         _ if b == 32 && a < 32 => RegShape::RowRun { m: a },
-        _ if a % 32 == 0 && b % 32 == 0 => RegShape::Block {
-            m: a / 32,
-            n: b / 32,
-        },
+        _ if a % 32 == 0 && b % 32 == 0 => RegShape::Block { m: a / 32, n: b / 32 },
         _ => {
             eprintln!("libskamandros: access shape {a},{b} is no tile shape");
             return Err(ttStatus::TT_ERROR_ACCESS_SHAPE);
@@ -493,11 +458,7 @@ pub(crate) fn acc_tiles(shape: [Dim; 2]) -> u32 {
 /// fit the file the accumulator lives in -- eight `Dst` slots in 32-bit mode,
 /// sixteen in 16-bit -- so a larger band is the program's spill across
 /// `interm`, not one accumulator.
-pub(crate) fn acc_reg_shape_checked(
-    shape: [Dim; 2],
-    at: usize,
-    dtype: DType,
-) -> Result<RegShape, ttStatus> {
+pub(crate) fn acc_reg_shape_checked(shape: [Dim; 2], at: usize, dtype: DType) -> Result<RegShape, ttStatus> {
     let reg = match shape {
         [1, 32] | [32, 1] | [1, 1] | [32, 32] => acc_reg_shape(shape),
         [m, n] if m % 32 == 0 && n % 32 == 0 && m > 0 && n > 0 => acc_reg_shape(shape),
@@ -512,10 +473,7 @@ pub(crate) fn acc_reg_shape_checked(
     }
     let slots = if dtype == DType::F32 { 8 } else { 16 };
     if acc_tiles(shape) > slots {
-        eprintln!(
-            "libskamandros: acc {at} {} tiles > {slots}",
-            acc_tiles(shape)
-        );
+        eprintln!("libskamandros: acc {at} {} tiles > {slots}", acc_tiles(shape));
         return Err(ttStatus::TT_ERROR_DST_SLOTS_EXHAUSTED);
     }
     Ok(reg)
@@ -528,10 +486,7 @@ pub(crate) fn acc_reg_shape(shape: [Dim; 2]) -> RegShape {
         [32, 1] => RegShape::Column,
         [1, 1] => RegShape::Scalar,
         [32, 32] => RegShape::Tile,
-        [m, n] => RegShape::Block {
-            m: m / 32,
-            n: n / 32,
-        },
+        [m, n] => RegShape::Block { m: m / 32, n: n / 32 },
     }
 }
 
@@ -596,10 +551,7 @@ impl BOp {
 
     /// A comparison: the result is a `bool`.
     pub const fn returns_bool(self) -> bool {
-        matches!(
-            self,
-            BOp::Cmplt | BOp::Cmpgt | BOp::Cmpge | BOp::NotEq | BOp::Eq
-        )
+        matches!(self, BOp::Cmplt | BOp::Cmpgt | BOp::Cmpge | BOp::NotEq | BOp::Eq)
     }
 
     /// The logical ops take and return a `bool`.
@@ -655,9 +607,7 @@ pub(crate) fn broadcast_pair(k: &Kernel, op: &Op) -> Option<(OpId, OpId)> {
         return None;
     }
     let (x, y) = (k.dtype(a), k.dtype(b));
-    if !matches!(x, DType::F32 | DType::Bf16 | DType::Tf32)
-        || !matches!(y, DType::F32 | DType::Bf16 | DType::Tf32)
-    {
+    if !matches!(x, DType::F32 | DType::Bf16 | DType::Tf32) || !matches!(y, DType::F32 | DType::Bf16 | DType::Tf32) {
         return None;
     }
     let (tile, narrow) = match (k.shape(a), k.shape(b)) {

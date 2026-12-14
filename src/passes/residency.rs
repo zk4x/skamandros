@@ -95,16 +95,10 @@ fn plan(k: &Kernel) -> Vec<Resident> {
     for (id, op) in k.ops() {
         match *op {
             Op::Store { buffer, .. } => {
-                buffers.entry(buffer).or_default().push(Access {
-                    id,
-                    store_src: Some(id),
-                });
+                buffers.entry(buffer).or_default().push(Access { id, store_src: Some(id) });
             }
             Op::Load { buffer, .. } => {
-                buffers.entry(buffer).or_default().push(Access {
-                    id,
-                    store_src: None,
-                });
+                buffers.entry(buffer).or_default().push(Access { id, store_src: None });
             }
             Op::Copy { dst, src, .. } => {
                 // A copy moves a page through the circular-buffer operations on its own; a
@@ -131,27 +125,14 @@ fn plan(k: &Kernel) -> Vec<Resident> {
             _ => continue,
         };
         let _ = (page, len);
-        let stores: Vec<OpId> = accesses
-            .iter()
-            .filter(|a| a.store_src.is_some())
-            .map(|a| a.id)
-            .collect();
-        let loads: Vec<OpId> = accesses
-            .iter()
-            .filter(|a| a.store_src.is_none())
-            .map(|a| a.id)
-            .collect();
+        let stores: Vec<OpId> = accesses.iter().filter(|a| a.store_src.is_some()).map(|a| a.id).collect();
+        let loads: Vec<OpId> = accesses.iter().filter(|a| a.store_src.is_none()).map(|a| a.id).collect();
         if stores.len() != 1 || loads.len() < 2 {
             continue;
         }
         let store = stores[0];
         let (src, store_buffer, offset) = match *k.at(store) {
-            Op::Store {
-                src,
-                buffer,
-                offset,
-                ..
-            } => (src, buffer, offset),
+            Op::Store { src, buffer, offset, .. } => (src, buffer, offset),
             _ => continue,
         };
         let _ = src;
@@ -172,22 +153,13 @@ fn plan(k: &Kernel) -> Vec<Resident> {
         let mut ok = true;
         for load in &loads {
             let (load_buffer, load_offset, load_shape) = match *k.at(*load) {
-                Op::Load {
-                    buffer,
-                    offset,
-                    shape,
-                    ..
-                } => (buffer, offset, shape),
+                Op::Load { buffer, offset, shape, .. } => (buffer, offset, shape),
                 _ => {
                     ok = false;
                     break;
                 }
             };
-            if load_buffer != *buffer
-                || k.const_i32(load_offset) != Some(slot)
-                || load_shape != store_shape
-                || generations[load] != *generation
-            {
+            if load_buffer != *buffer || k.const_i32(load_offset) != Some(slot) || load_shape != store_shape || generations[load] != *generation {
                 ok = false;
                 break;
             }
@@ -203,12 +175,7 @@ fn plan(k: &Kernel) -> Vec<Resident> {
         if loads.iter().any(|load| order[load] < order[&store]) {
             continue;
         }
-        out.push(Resident {
-            buffer: *buffer,
-            slot,
-            store,
-            loads,
-        });
+        out.push(Resident { buffer: *buffer, slot, store, loads });
     }
     out.sort_by_key(|r| {
         let mut order: BTreeMap<OpId, usize> = BTreeMap::new();
@@ -225,30 +192,18 @@ fn plan(k: &Kernel) -> Vec<Resident> {
 fn apply(k: &mut Kernel, plans: &[Resident]) -> Result<(), ttStatus> {
     for plan in plans {
         let (dtype, page, len) = match *k.at(plan.buffer) {
-            Op::Cb {
-                dtype, page, len, ..
-            } => (dtype, page, len),
+            Op::Cb { dtype, page, len, .. } => (dtype, page, len),
             _ => {
-                return Err(crate::status::internal_bug(
-                    "residency: the planned buffer is not a cb",
-                ));
+                return Err(crate::status::internal_bug("residency: the planned buffer is not a cb"));
             }
         };
         let (src, offset, shape) = match *k.at(plan.store) {
-            Op::Store {
-                src, offset, shape, ..
-            } => (src, offset, shape),
+            Op::Store { src, offset, shape, .. } => (src, offset, shape),
             _ => {
-                return Err(crate::status::internal_bug(
-                    "residency: the planned store is not a store",
-                ));
+                return Err(crate::status::internal_bug("residency: the planned store is not a store"));
             }
         };
-        let base = k
-            .names
-            .get(&plan.buffer)
-            .cloned()
-            .unwrap_or_else(|| format!("cb{}", plan.buffer.0));
+        let base = k.names.get(&plan.buffer).cloned().unwrap_or_else(|| format!("cb{}", plan.buffer.0));
         // The decls sit with the original, so every use still follows every
         // declaration.
         let mut decl_at = plan.buffer;
@@ -258,17 +213,11 @@ fn apply(k: &mut Kernel, plans: &[Resident]) -> Result<(), ttStatus> {
             let cb = k.insert_after(decl_at, OpKind::Virtual, Op::Cb { dtype, page, len });
             k.names.insert(cb, name);
             decl_at = cb;
-            store_at = k.insert_after(
-                store_at,
-                OpKind::Virtual,
-                Op::store(src, cb, offset, shape, false),
-            );
+            store_at = k.insert_after(store_at, OpKind::Virtual, Op::store(src, cb, offset, shape, false));
             match &mut k.ops[*load].op {
                 Op::Load { buffer, .. } => *buffer = cb,
                 _ => {
-                    return Err(crate::status::internal_bug(
-                        "residency: the planned load is not a load",
-                    ));
+                    return Err(crate::status::internal_bug("residency: the planned load is not a load"));
                 }
             }
         }

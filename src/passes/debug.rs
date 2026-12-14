@@ -41,10 +41,7 @@ pub(crate) fn listing() -> bool {
 impl Kernel {
     pub fn print_machine(&self) {
         if std::env::var_os("SKAM_IR").is_some() {
-            eprintln!(
-                "--- machine kernel ---\n{}",
-                crate::kernel::MachineListing(self)
-            );
+            eprintln!("--- machine kernel ---\n{}", crate::kernel::MachineListing(self));
         }
         if std::env::var_os("SKAM_ORDER").is_some() {
             eprintln!("--- synchronization order ---\n{}", self.scheduled());
@@ -110,16 +107,7 @@ fn cb_accesses(m: &Kernel) -> Vec<(u16, Access)> {
             Core::Pack => "pack",
             Core::Writer => "writer",
         };
-        accesses.push((
-            cb.0,
-            Access {
-                role,
-                kind,
-                index: n,
-                depth: depth[slot],
-                pages,
-            },
-        ));
+        accesses.push((cb.0, Access { role, kind, index: n, depth: depth[slot], pages }));
     }
     accesses
 }
@@ -157,21 +145,9 @@ impl Kernel {
         let accesses = cb_accesses(self);
         eprintln!("--- cb accesses ---");
         for (cb, info) in self.cbs.iter() {
-            eprintln!(
-                "cb{} = {} {},{} x{} @0x{:x} iface 0x{:x}",
-                cb.0,
-                info.dtype.name(),
-                info.page[0],
-                info.page[1],
-                info.len,
-                info.base,
-                info.iface_entry
-            );
+            eprintln!("cb{} = {} {},{} x{} @0x{:x} iface 0x{:x}", cb.0, info.dtype.name(), info.page[0], info.page[1], info.len, info.base, info.iface_entry);
             for (_, a) in accesses.iter().filter(|(id, _)| *id == cb.0) {
-                eprintln!(
-                    "  {:<6} {}#{} @depth {} pages {}",
-                    a.role, a.kind, a.index, a.depth, a.pages
-                );
+                eprintln!("  {:<6} {}#{} @depth {} pages {}", a.role, a.kind, a.index, a.depth, a.pages);
             }
             if let Some((push, wait, pop, reserve)) = cb_per_trip(&accesses, cb.0) {
                 eprintln!("  per trip: push {push}, wait {wait}, pop {pop}, reserve {reserve}");
@@ -236,15 +212,7 @@ impl Kernel {
                 Core::Pack => "pack",
                 Core::Writer => "writer",
             };
-            uses.push((
-                sem,
-                Use {
-                    role,
-                    kind,
-                    index: n,
-                    depth: depth[slot],
-                },
-            ));
+            uses.push((sem, Use { role, kind, index: n, depth: depth[slot] }));
         }
         eprintln!("--- semaphore credits ---");
         for (sem, _) in self.sems.iter() {
@@ -305,10 +273,7 @@ pub(crate) struct UnpackTrip {
 fn unpack_trips(m: &Kernel) -> Vec<UnpackTrip> {
     use crate::kernel::Op;
     use tt_isa::cfg::blackhole::{thcon, thread};
-    let bases = [
-        thcon::THCON_SEC0_REG3_Base_address.addr32(),
-        thcon::THCON_SEC1_REG3_Base_address.addr32(),
-    ];
+    let bases = [thcon::THCON_SEC0_REG3_Base_address.addr32(), thcon::THCON_SEC1_REG3_Base_address.addr32()];
     let cfg_base = <tt_isa::arch::blackhole::Blackhole as tt_isa::arch::Arch>::TENSIX_CFG_BASE;
     let context_word = thread::UNPACK_MISC_CFG_CfgContextOffset_0.addr32();
     // The unit and target context a base write's cfg word names.
@@ -414,13 +379,8 @@ impl Kernel {
                 trip.write_context,
                 trip.write_op,
                 trip.selected,
-                trip.sel_op
-                    .map_or_else(|| "-".to_owned(), |at| at.to_string()),
-                if trip.write_context != trip.selected {
-                    "  MISMATCH"
-                } else {
-                    ""
-                },
+                trip.sel_op.map_or_else(|| "-".to_owned(), |at| at.to_string()),
+                if trip.write_context != trip.selected { "  MISMATCH" } else { "" },
             );
         }
     }
@@ -442,9 +402,7 @@ pub(crate) fn verify(m: &Kernel) -> Result<(), ttStatus> {
     }
     let unscheduled = crate::kernel::order(m).unscheduled();
     if unscheduled > 0 {
-        return Err(crate::status::internal_bug(format!(
-            "the scheduled order is incomplete: {unscheduled} op(s) are in a synchronization cycle (SKAM_ORDER prints them)"
-        )));
+        return Err(crate::status::internal_bug(format!("the scheduled order is incomplete: {unscheduled} op(s) are in a synchronization cycle (SKAM_ORDER prints them)")));
     }
     unpack_contexts(m)?;
     let accesses = cb_accesses(m);
@@ -453,17 +411,11 @@ pub(crate) fn verify(m: &Kernel) -> Result<(), ttStatus> {
             continue;
         };
         if push != wait {
-            eprintln!(
-                "libskamandros: cb{} pushes {push} page(s) per trip but is waited on {wait}",
-                cb.0
-            );
+            eprintln!("libskamandros: cb{} pushes {push} page(s) per trip but is waited on {wait}", cb.0);
             return Err(ttStatus::TT_ERROR_CB_UNBALANCED);
         }
         if pop != reserve {
-            eprintln!(
-                "libskamandros: cb{} returns {pop} page(s) per trip but is reserved {reserve}",
-                cb.0
-            );
+            eprintln!("libskamandros: cb{} returns {pop} page(s) per trip but is reserved {reserve}", cb.0);
             return Err(ttStatus::TT_ERROR_CB_UNBALANCED);
         }
     }
@@ -486,15 +438,8 @@ pub(crate) fn verify(m: &Kernel) -> Result<(), ttStatus> {
 fn unpack_contexts(m: &Kernel) -> Result<(), ttStatus> {
     for trip in unpack_trips(m) {
         if trip.write_context != trip.selected {
-            let selected = trip.sel_op.map_or_else(
-                || "no thread word was seen (startup leaves context 0)".to_owned(),
-                |at| format!("the thread word at op {at}"),
-            );
-            let later = if trip.trip > 1 {
-                format!("this is loop trip {}, so ", trip.trip)
-            } else {
-                String::new()
-            };
+            let selected = trip.sel_op.map_or_else(|| "no thread word was seen (startup leaves context 0)".to_owned(), |at| format!("the thread word at op {at}"));
+            let later = if trip.trip > 1 { format!("this is loop trip {}, so ", trip.trip) } else { String::new() };
             return Err(crate::status::internal_bug(format!(
                 "op {} unpacks unit {} while {selected} selects config context {}, but unit {}'s last base write (op {}) targeted context {}: {later}the unpacker reads the other context's base, i.e. the other operand's page or a stale one (SKAM_ORDER prints the two writes)",
                 trip.op, trip.unit, trip.selected, trip.unit, trip.write_op, trip.write_context,
@@ -515,15 +460,8 @@ pub(crate) fn programs(w: &crate::passes::encode::Words) {
         // pushes is bounded by the tensix queue, one that is mostly RISC-V is
         // bounded by its own core.
         let elems = program.rendered();
-        let tensix = elems
-            .iter()
-            .filter(|e| matches!(e, Elem::Tensix(_)))
-            .count();
-        eprintln!(
-            "{name} ({} words: {tensix} tensix, {} riscv):\n{program}",
-            elems.len(),
-            elems.len() - tensix
-        );
+        let tensix = elems.iter().filter(|e| matches!(e, Elem::Tensix(_))).count();
+        eprintln!("{name} ({} words: {tensix} tensix, {} riscv):\n{program}", elems.len(), elems.len() - tensix);
     }
 }
 
@@ -567,9 +505,8 @@ impl fmt::Display for Stream {
 
 /// The RISC-V registers a role program may name, by number.
 const REGS: [&str; 32] = [
-    "zero", "ra", "sp", "gp", "tp", "t0", "t1", "t2", "s0", "s1", "a0", "a1", "a2", "a3", "a4",
-    "a5", "a6", "a7", "s2", "s3", "s4", "s5", "s6", "s7", "s8", "s9", "s10", "s11", "t3", "t4",
-    "t5", "t6",
+    "zero", "ra", "sp", "gp", "tp", "t0", "t1", "t2", "s0", "s1", "a0", "a1", "a2", "a3", "a4", "a5", "a6", "a7", "s2", "s3", "s4", "s5", "s6", "s7", "s8", "s9", "s10", "s11",
+    "t3", "t4", "t5", "t6",
 ];
 
 fn reg(n: u32) -> &'static str {
@@ -594,20 +531,8 @@ pub fn riscv(word: u32, at: usize) -> String {
     let funct7 = word >> 25;
     let i_imm = sext(word >> 20, 12);
     let s_imm = sext(((word >> 25) << 5) | ((word >> 7) & 31), 12);
-    let b_imm = sext(
-        (((word >> 31) & 1) << 12)
-            | (((word >> 7) & 1) << 11)
-            | (((word >> 25) & 0x3f) << 5)
-            | (((word >> 8) & 0xf) << 1),
-        13,
-    );
-    let j_imm = sext(
-        (((word >> 31) & 1) << 20)
-            | (((word >> 12) & 0xff) << 12)
-            | (((word >> 20) & 1) << 11)
-            | (((word >> 21) & 0x3ff) << 1),
-        21,
-    );
+    let b_imm = sext((((word >> 31) & 1) << 12) | (((word >> 7) & 1) << 11) | (((word >> 25) & 0x3f) << 5) | (((word >> 8) & 0xf) << 1), 13);
+    let j_imm = sext((((word >> 31) & 1) << 20) | (((word >> 12) & 0xff) << 12) | (((word >> 20) & 1) << 11) | (((word >> 21) & 0x3ff) << 1), 21);
     let target = |bytes: i32| (at as i64 + i64::from(bytes) / 4) as i64;
     match opcode {
         0x37 => format!("lui    {}, {:#x}", reg(rd), word & 0xffff_f000),
@@ -624,12 +549,7 @@ pub fn riscv(word: u32, at: usize) -> String {
                 7 => "bgeu",
                 _ => return format!(".word  {word:#010x}"),
             };
-            format!(
-                "{name:<6} {}, {}, {target}",
-                reg(rs1),
-                reg(rs2),
-                target = target(b_imm)
-            )
+            format!("{name:<6} {}, {}, {target}", reg(rs1), reg(rs2), target = target(b_imm))
         }
         0x03 => {
             let name = match funct3 {
@@ -663,23 +583,14 @@ pub fn riscv(word: u32, at: usize) -> String {
                 3 => "sltiu",
                 4 => "xori",
                 5 => {
-                    out = format!(
-                        "{} {}, {}, {rs2}",
-                        if funct7 == 0x20 { "srai" } else { "srli" },
-                        reg(rd),
-                        reg(rs1)
-                    );
+                    out = format!("{} {}, {}, {rs2}", if funct7 == 0x20 { "srai" } else { "srli" }, reg(rd), reg(rs1));
                     ""
                 }
                 6 => "ori",
                 7 => "andi",
                 _ => return format!(".word  {word:#010x}"),
             };
-            if out.is_empty() {
-                format!("{name:<6} {}, {}, {i_imm}", reg(rd), reg(rs1))
-            } else {
-                out
-            }
+            if out.is_empty() { format!("{name:<6} {}, {}, {i_imm}", reg(rd), reg(rs1)) } else { out }
         }
         0x33 => {
             let name = match (funct7, funct3) {
@@ -743,9 +654,6 @@ mod tests {
     fn an_assembled_store_round_trips() {
         let mut a = Asm::default();
         a.word(crate::riscv::sw(reg::T0, reg::T5, 64));
-        assert_eq!(
-            riscv(a.finish().expect("finish")[0], 0),
-            "sw     t0, 64(t5)"
-        );
+        assert_eq!(riscv(a.finish().expect("finish")[0], 0), "sw     t0, 64(t5)");
     }
 }

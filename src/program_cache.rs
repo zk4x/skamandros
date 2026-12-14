@@ -31,11 +31,9 @@ use crate::status::ttStatus;
 // The record format is the wire layout shared with the firmware
 // (`firmware/src/wire.rs`): one definition, so the two halves cannot disagree.
 pub use crate::wire::{
-    H_ARGS_WORDS, H_BODY_BYTES, H_COORDS, H_ENABLES, H_FLAGS, H_ID, H_IFACE_ADDR, H_IFACE_OFFSET,
-    H_IFACE_WORDS, H_MAGIC, H_MAP_OFFSET, H_MAP_WORDS, H_MCAST_BASE, H_MCAST_SITES, H_PROG_L1,
-    H_PROG_OFFSET, H_PROG_WORDS, H_PROGRAM_END, H_RECORD_BYTES, H_RING_WRITER, H_SETUP_L1,
-    H_SETUP_WORDS, H_VERSION, RECORD_BODY_START as BODY_START, RECORD_MAGIC as MAGIC,
-    RECORD_VERSION as VERSION,
+    H_ARGS_WORDS, H_BODY_BYTES, H_COORDS, H_ENABLES, H_FLAGS, H_ID, H_IFACE_ADDR, H_IFACE_OFFSET, H_IFACE_WORDS, H_MAGIC, H_MAP_OFFSET, H_MAP_WORDS, H_MCAST_BASE, H_MCAST_SITES,
+    H_PROG_L1, H_PROG_OFFSET, H_PROG_WORDS, H_PROGRAM_END, H_RECORD_BYTES, H_RING_WRITER, H_SETUP_L1, H_SETUP_WORDS, H_VERSION, RECORD_BODY_START as BODY_START,
+    RECORD_MAGIC as MAGIC, RECORD_VERSION as VERSION,
 };
 
 /// Bytes one module's record is reserved for. A module's six programs cannot
@@ -89,11 +87,7 @@ pub struct ProgramCache {
 
 impl Default for ProgramCache {
     fn default() -> Self {
-        Self {
-            chunks: Vec::new(),
-            modules: HashMap::new(),
-            next_id: 1,
-        }
+        Self { chunks: Vec::new(), modules: HashMap::new(), next_id: 1 }
     }
 }
 
@@ -104,24 +98,12 @@ impl ProgramCache {
     /// `cores` is the set this device runs (`Module::cores` on the simulator,
     /// `Module::silicon_cores` on the card), because the two sets are not the
     /// same words and the record must hold exactly what will be executed.
-    pub fn insert(
-        &mut self,
-        device: &mut crate::device::Device,
-        module: &Module,
-        cores: &[Vec<u32>; 3],
-    ) -> Result<Record, ttStatus> {
+    pub fn insert(&mut self, device: &mut crate::device::Device, module: &Module, cores: &[Vec<u32>; 3]) -> Result<Record, ttStatus> {
         if let Some(record) = self.modules.get(&module.hash) {
             return Ok(*record);
         }
         let l1_offsets = crate::runtime::program_l1_offsets(module, cores)?;
-        let programs: [&[u32]; 6] = [
-            &module.blackhole().reader,
-            &module.blackhole().writer,
-            &module.blackhole().setup,
-            &cores[0],
-            &cores[1],
-            &cores[2],
-        ];
+        let programs: [&[u32]; 6] = [&module.blackhole().reader, &module.blackhole().writer, &module.blackhole().setup, &cores[0], &cores[1], &cores[2]];
         // The packed layout: the record's program area *is* the L1 program
         // area, at `BODY_START + l1 offset`. The dispatcher then reads the whole
         // area once into the staging base and every slot lands where its launch
@@ -133,48 +115,24 @@ impl ProgramCache {
         let mut body_bytes = 0u64;
         for (i, (offset, program)) in offsets.iter_mut().zip(programs).enumerate() {
             let at = u64::from(BODY_START) + u64::from(l1_offsets[i]);
-            *offset = u32::try_from(at).map_err(|_| {
-                failv!(
-                    ttStatus::TT_ERROR_PROGRAM_AREA_SIZE,
-                    "module program layout passes 4 GiB"
-                )
-            })?;
+            *offset = u32::try_from(at).map_err(|_| failv!(ttStatus::TT_ERROR_PROGRAM_AREA_SIZE, "module program layout passes 4 GiB"))?;
             body_bytes = body_bytes.max(u64::from(l1_offsets[i]) + 4 * program.len() as u64);
         }
-        let body_bytes = u32::try_from(body_bytes).map_err(|_| {
-            failv!(
-                ttStatus::TT_ERROR_PROGRAM_AREA_SIZE,
-                "module program area passes 4 GiB"
-            )
-        })?;
+        let body_bytes = u32::try_from(body_bytes).map_err(|_| failv!(ttStatus::TT_ERROR_PROGRAM_AREA_SIZE, "module program area passes 4 GiB"))?;
         let mut cursor = u64::from(BODY_START) + u64::from(body_bytes);
-        let place =
-            |cursor: u64, l1: u32| -> u64 { cursor.next_multiple_of(64) + u64::from(l1 % 64) };
+        let place = |cursor: u64, l1: u32| -> u64 { cursor.next_multiple_of(64) + u64::from(l1 % 64) };
         let iface_offset = u32::try_from(place(cursor, crate::runtime::iface_pristine(module)))
-            .map_err(|_| {
-                failv!(
-                    ttStatus::TT_ERROR_PROGRAM_AREA_SIZE,
-                    "the CB interface offset passes 4 GiB"
-                )
-            })?;
+            .map_err(|_| failv!(ttStatus::TT_ERROR_PROGRAM_AREA_SIZE, "the CB interface offset passes 4 GiB"))?;
         let iface_bytes = 4 * module.iface_words.len() as u64;
         // The device map follows the interface, at this module's coordinate
         // table. Every module gets one: the dispatcher derives the worker set
         // from the launch's grid and this table.
         cursor = iface_offset as u64 + iface_bytes;
-        let map_offset = u32::try_from(place(cursor, module.coords)).map_err(|_| {
-            failv!(
-                ttStatus::TT_ERROR_PROGRAM_AREA_SIZE,
-                "the coordinate map offset passes 4 GiB"
-            )
-        })?;
+        let map_offset = u32::try_from(place(cursor, module.coords)).map_err(|_| failv!(ttStatus::TT_ERROR_PROGRAM_AREA_SIZE, "the coordinate map offset passes 4 GiB"))?;
         let map_bytes = (crate::kernel::COORDS_WORDS as u64) * 4;
         let record_bytes = u64::from(map_offset) + map_bytes;
         if record_bytes > RECORD_STRIDE {
-            fail!(
-                ttStatus::TT_ERROR_PROGRAM_AREA_SIZE,
-                "module's programs and interface need {record_bytes} bytes, more than the {RECORD_STRIDE}-byte record"
-            )
+            fail!(ttStatus::TT_ERROR_PROGRAM_AREA_SIZE, "module's programs and interface need {record_bytes} bytes, more than the {RECORD_STRIDE}-byte record")
         }
         let id = self.next_id;
         self.next_id = self.next_id.wrapping_add(1).max(1);
@@ -190,12 +148,7 @@ impl ProgramCache {
         let flags = u32::from(!module.blackhole().reader.is_empty())
             | (u32::from(!module.blackhole().writer.is_empty()) << 1)
             | (u32::from(!module.blackhole().setup.is_empty()) << 2)
-            | cores
-                .iter()
-                .enumerate()
-                .fold(0u32, |flags, (thread, words)| {
-                    flags | (u32::from(!words.is_empty()) << (3 + thread))
-                });
+            | cores.iter().enumerate().fold(0u32, |flags, (thread, words)| flags | (u32::from(!words.is_empty()) << (3 + thread)));
         let mut enables = 0u32;
         if !module.blackhole().reader.is_empty() {
             enables |= tt_isa::arch::blackhole::mailbox::launch::ENABLE_B;
@@ -205,11 +158,9 @@ impl ProgramCache {
         }
         for (thread, words) in cores.iter().enumerate() {
             if !words.is_empty() {
-                enables |= [
-                    tt_isa::arch::blackhole::mailbox::launch::ENABLE_T0,
-                    tt_isa::arch::blackhole::mailbox::launch::ENABLE_T1,
-                    tt_isa::arch::blackhole::mailbox::launch::ENABLE_T2,
-                ][thread];
+                enables |=
+                    [tt_isa::arch::blackhole::mailbox::launch::ENABLE_T0, tt_isa::arch::blackhole::mailbox::launch::ENABLE_T1, tt_isa::arch::blackhole::mailbox::launch::ENABLE_T2]
+                        [thread];
             }
         }
         word(&mut bytes, H_MAGIC, MAGIC);
@@ -221,24 +172,12 @@ impl ProgramCache {
         // The ring is device-wide; a record no longer names one. The writer's
         // array offset is per module (it depends on `args_words`), so it stays.
         word(&mut bytes, H_BODY_BYTES, body_bytes);
-        word(
-            &mut bytes,
-            H_RING_WRITER,
-            crate::device::slot_writer_offset(module.args_words),
-        );
+        word(&mut bytes, H_RING_WRITER, crate::device::slot_writer_offset(module.args_words));
         word(&mut bytes, H_ARGS_WORDS, module.args_words);
-        word(
-            &mut bytes,
-            H_IFACE_ADDR,
-            crate::runtime::iface_pristine(module),
-        );
+        word(&mut bytes, H_IFACE_ADDR, crate::runtime::iface_pristine(module));
         word(&mut bytes, H_IFACE_WORDS, module.iface_words.len() as u32);
         word(&mut bytes, H_SETUP_L1, l1_offsets[2]);
-        word(
-            &mut bytes,
-            H_SETUP_WORDS,
-            module.blackhole().setup.len() as u32,
-        );
+        word(&mut bytes, H_SETUP_WORDS, module.blackhole().setup.len() as u32);
         word(&mut bytes, H_MCAST_BASE, module.mcast_base);
         word(&mut bytes, H_MCAST_SITES, module.mcast_sites);
         word(&mut bytes, H_COORDS, module.coords);
@@ -267,23 +206,13 @@ impl ProgramCache {
         // per `(x, y)`; a harvested coordinate is zero and never named.
         for y in 0..device.rows() as u32 {
             for x in 0..device.columns() as u32 {
-                let at =
-                    map_offset as usize + 4 * ((y * crate::kernel::COORD_COLUMNS + x) as usize);
-                let value = device
-                    .tile_at(x, y)
-                    .map(|tile| u32::from(tile.packed()))
-                    .unwrap_or(0);
+                let at = map_offset as usize + 4 * ((y * crate::kernel::COORD_COLUMNS + x) as usize);
+                let value = device.tile_at(x, y).map(|tile| u32::from(tile.packed())).unwrap_or(0);
                 bytes[at..at + 4].copy_from_slice(&value.to_le_bytes());
             }
         }
         device.dram_write(address, &bytes)?;
-        let record = Record {
-            id,
-            address,
-            offset,
-            endpoint,
-            bytes: record_bytes,
-        };
+        let record = Record { id, address, offset, endpoint, bytes: record_bytes };
         self.modules.insert(module.hash, record);
         if crate::runtime::debug_enabled() {
             eprintln!(
@@ -300,10 +229,7 @@ impl ProgramCache {
     /// A record slot in a chunk with room, allocating a chunk the first time.
     /// Returns the chunk's flat address, its channel offset, its packed
     /// endpoint and the slot's index.
-    fn reserve(
-        &mut self,
-        device: &mut crate::device::Device,
-    ) -> Result<(u64, u64, u32, u32), ttStatus> {
+    fn reserve(&mut self, device: &mut crate::device::Device) -> Result<(u64, u64, u32, u32), ttStatus> {
         if let Some(chunk) = self.chunks.last_mut().filter(|c| c.used < ARENA_RECORDS) {
             let index = chunk.used;
             chunk.used += 1;
@@ -313,24 +239,11 @@ impl ProgramCache {
         let address = device.alloc_dram(bytes as usize)?;
         let (channel, offset) = device.dram_at(address)?;
         let endpoint = device.dram_endpoint(channel)?;
-        let endpoint = Endpoint {
-            x: endpoint.x(),
-            y: endpoint.y(),
-            addr: 0,
-        }
-        .hi();
+        let endpoint = Endpoint { x: endpoint.x(), y: endpoint.y(), addr: 0 }.hi();
         if crate::runtime::debug_enabled() {
-            eprintln!(
-                "program cache: arena of {} records ({bytes} bytes) at channel {channel} offset {offset:#x}",
-                ARENA_RECORDS
-            );
+            eprintln!("program cache: arena of {} records ({bytes} bytes) at channel {channel} offset {offset:#x}", ARENA_RECORDS);
         }
-        self.chunks.push(Chunk {
-            address,
-            endpoint,
-            offset,
-            used: 0,
-        });
+        self.chunks.push(Chunk { address, endpoint, offset, used: 0 });
         let chunk = self.chunks.last_mut().expect("the chunk was just pushed");
         let index = chunk.used;
         chunk.used += 1;

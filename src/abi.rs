@@ -100,43 +100,23 @@ pub extern "C" fn ttAbiVersion() -> u32 {
 ///
 /// `text` must be readable for `len` bytes; `out` and `err` must be writable.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn ttCompile(
-    text: *const c_char,
-    len: usize,
-    out: *mut *mut ttModule,
-    err: *mut *mut c_char,
-) -> ttStatus {
+pub unsafe extern "C" fn ttCompile(text: *const c_char, len: usize, out: *mut *mut ttModule, err: *mut *mut c_char) -> ttStatus {
     clear(err);
     if out.is_null() {
         return fail_reason(ttStatus::TT_ERROR_ARGUMENT, err, "ttCompile: out is null");
     }
     unsafe { *out = std::ptr::null_mut() };
     if text.is_null() || len == 0 {
-        return fail_reason(
-            ttStatus::TT_ERROR_ARGUMENT,
-            err,
-            &format!(
-                "ttCompile: the program text is null or empty (text null: {}, len {len})",
-                text.is_null()
-            ),
-        );
+        return fail_reason(ttStatus::TT_ERROR_ARGUMENT, err, &format!("ttCompile: the program text is null or empty (text null: {}, len {len})", text.is_null()));
     }
     let bytes = unsafe { std::slice::from_raw_parts(text as *const u8, len) };
     let Ok(source) = std::str::from_utf8(bytes) else {
-        return fail_reason(
-            ttStatus::TT_ERROR_PROGRAM,
-            err,
-            &format!("ttCompile: the {len}-byte program text is not UTF-8"),
-        );
+        return fail_reason(ttStatus::TT_ERROR_PROGRAM, err, &format!("ttCompile: the {len}-byte program text is not UTF-8"));
     };
     let kernel = match Kernel::parse(source) {
         Ok(k) => k,
         Err(e) => {
-            return fail_reason(
-                e,
-                err,
-                &format!("ttCompile: parsing {len} bytes of program text"),
-            );
+            return fail_reason(e, err, &format!("ttCompile: parsing {len} bytes of program text"));
         }
     };
     // Compilation is architecture-specific and needs an open device, as
@@ -146,21 +126,13 @@ pub unsafe extern "C" fn ttCompile(
         Ok(crate::device::Architecture::Blackhole) => crate::kernel::Target::Blackhole,
         Ok(crate::device::Architecture::Quasar) => crate::kernel::Target::Quasar,
         Err(e) => {
-            return fail_reason(
-                e,
-                err,
-                "ttCompile: compiling needs an open device (ttInit); the architecture is read from it",
-            );
+            return fail_reason(e, err, "ttCompile: compiling needs an open device (ttInit); the architecture is read from it");
         }
     };
     let module = match compile::compile(&kernel, target) {
         Ok(m) => m,
         Err(e) => {
-            return fail_reason(
-                e,
-                err,
-                &format!("ttCompile: compiling the program parsed from {len} bytes of text"),
-            );
+            return fail_reason(e, err, &format!("ttCompile: compiling the program parsed from {len} bytes of text"));
         }
     };
     // The programs go to their DRAM record here, not on the first launch: a
@@ -182,21 +154,11 @@ pub unsafe extern "C" fn ttCompile(
 pub unsafe extern "C" fn ttModuleUnload(module: *mut ttModule, err: *mut *mut c_char) -> ttStatus {
     clear(err);
     if module.is_null() {
-        return fail_reason(
-            ttStatus::TT_ERROR_ARGUMENT,
-            err,
-            "ttModuleUnload: module is null",
-        );
+        return fail_reason(ttStatus::TT_ERROR_ARGUMENT, err, "ttModuleUnload: module is null");
     }
     match modules().remove(&(module as usize)) {
         Some(_) => ttStatus::TT_OK,
-        None => fail_reason(
-            ttStatus::TT_ERROR_MODULE,
-            err,
-            &format!(
-                "ttModuleUnload: {module:p} is not a live module (already unloaded or not from this library)"
-            ),
-        ),
+        None => fail_reason(ttStatus::TT_ERROR_MODULE, err, &format!("ttModuleUnload: {module:p} is not a live module (already unloaded or not from this library)")),
     }
 }
 
@@ -242,11 +204,7 @@ pub unsafe extern "C" fn ttRelease(err: *mut *mut c_char) -> ttStatus {
 pub unsafe extern "C" fn ttHostL1Bytes(out: *mut u64, err: *mut *mut c_char) -> ttStatus {
     clear(err);
     if out.is_null() {
-        return fail_reason(
-            ttStatus::TT_ERROR_ARGUMENT,
-            err,
-            "ttHostL1Bytes: out is null",
-        );
+        return fail_reason(ttStatus::TT_ERROR_ARGUMENT, err, "ttHostL1Bytes: out is null");
     }
     match runtime::host_l1_bytes() {
         Ok(bytes) => {
@@ -266,11 +224,7 @@ pub unsafe extern "C" fn ttHostL1Bytes(out: *mut u64, err: *mut *mut c_char) -> 
 pub unsafe extern "C" fn ttHostDramBytes(out: *mut u64, err: *mut *mut c_char) -> ttStatus {
     clear(err);
     if out.is_null() {
-        return fail_reason(
-            ttStatus::TT_ERROR_ARGUMENT,
-            err,
-            "ttHostDramBytes: out is null",
-        );
+        return fail_reason(ttStatus::TT_ERROR_ARGUMENT, err, "ttHostDramBytes: out is null");
     }
     match runtime::host_dram_bytes() {
         Ok(bytes) => {
@@ -295,34 +249,21 @@ pub unsafe extern "C" fn ttHostDramBytes(out: *mut u64, err: *mut *mut c_char) -
 ///
 /// `addr` and `err` must be writable.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn ttMemAlloc(
-    bytes: usize,
-    page: usize,
-    addr: *mut u64,
-    err: *mut *mut c_char,
-) -> ttStatus {
+pub unsafe extern "C" fn ttMemAlloc(bytes: usize, page: usize, addr: *mut u64, err: *mut *mut c_char) -> ttStatus {
     clear(err);
     if addr.is_null() {
         return fail_reason(ttStatus::TT_ERROR_ARGUMENT, err, "ttMemAlloc: addr is null");
     }
     unsafe { *addr = 0 };
     if bytes == 0 || page == 0 {
-        return fail_reason(
-            ttStatus::TT_ERROR_ARGUMENT,
-            err,
-            &format!("ttMemAlloc: bytes {bytes} and page {page} must both be non-zero"),
-        );
+        return fail_reason(ttStatus::TT_ERROR_ARGUMENT, err, &format!("ttMemAlloc: bytes {bytes} and page {page} must both be non-zero"));
     }
     match runtime::alloc(bytes, page) {
         Ok(at) => {
             unsafe { *addr = at };
             ttStatus::TT_OK
         }
-        Err(e) => fail_reason(
-            e,
-            err,
-            &format!("ttMemAlloc: allocating {bytes} bytes in {page}-byte pages"),
-        ),
+        Err(e) => fail_reason(e, err, &format!("ttMemAlloc: allocating {bytes} bytes in {page}-byte pages")),
     }
 }
 
@@ -355,28 +296,15 @@ pub unsafe extern "C" fn ttMemFree(handle: u64, err: *mut *mut c_char) -> ttStat
 ///
 /// `src` must be readable for `len` bytes; `err` writable.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn ttMemcpyH2D(
-    dst: u64,
-    src: *const u8,
-    len: usize,
-    err: *mut *mut c_char,
-) -> ttStatus {
+pub unsafe extern "C" fn ttMemcpyH2D(dst: u64, src: *const u8, len: usize, err: *mut *mut c_char) -> ttStatus {
     clear(err);
     if src.is_null() || len == 0 {
-        return fail_reason(
-            ttStatus::TT_ERROR_ARGUMENT,
-            err,
-            &format!("ttMemcpyH2D: src is null or len is 0 (len {len})"),
-        );
+        return fail_reason(ttStatus::TT_ERROR_ARGUMENT, err, &format!("ttMemcpyH2D: src is null or len is 0 (len {len})"));
     }
     let bytes = unsafe { std::slice::from_raw_parts(src, len) };
     match runtime::h2d(dst, bytes) {
         Ok(()) => ttStatus::TT_OK,
-        Err(e) => fail_reason(
-            e,
-            err,
-            &format!("ttMemcpyH2D: copying {len} bytes into DRAM at {dst:#x}"),
-        ),
+        Err(e) => fail_reason(e, err, &format!("ttMemcpyH2D: copying {len} bytes into DRAM at {dst:#x}")),
     }
 }
 
@@ -386,28 +314,15 @@ pub unsafe extern "C" fn ttMemcpyH2D(
 ///
 /// `dst` must be writable for `len` bytes; `err` writable.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn ttMemcpyD2H(
-    dst: *mut u8,
-    src: u64,
-    len: usize,
-    err: *mut *mut c_char,
-) -> ttStatus {
+pub unsafe extern "C" fn ttMemcpyD2H(dst: *mut u8, src: u64, len: usize, err: *mut *mut c_char) -> ttStatus {
     clear(err);
     if dst.is_null() || len == 0 {
-        return fail_reason(
-            ttStatus::TT_ERROR_ARGUMENT,
-            err,
-            &format!("ttMemcpyD2H: dst is null or len is 0 (len {len})"),
-        );
+        return fail_reason(ttStatus::TT_ERROR_ARGUMENT, err, &format!("ttMemcpyD2H: dst is null or len is 0 (len {len})"));
     }
     let out = unsafe { std::slice::from_raw_parts_mut(dst, len) };
     match runtime::d2h(src, out) {
         Ok(()) => ttStatus::TT_OK,
-        Err(e) => fail_reason(
-            e,
-            err,
-            &format!("ttMemcpyD2H: copying {len} bytes out of DRAM at {src:#x}"),
-        ),
+        Err(e) => fail_reason(e, err, &format!("ttMemcpyD2H: copying {len} bytes out of DRAM at {src:#x}")),
     }
 }
 
@@ -423,75 +338,37 @@ pub unsafe extern "C" fn ttMemcpyD2H(
 /// `module` must be a live handle; `params` readable for `nparams` arguments;
 /// `err` writable.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn ttLaunch(
-    module: *mut ttModule,
-    params: *const u64,
-    nparams: usize,
-    err: *mut *mut c_char,
-) -> ttStatus {
+pub unsafe extern "C" fn ttLaunch(module: *mut ttModule, params: *const u64, nparams: usize, err: *mut *mut c_char) -> ttStatus {
     clear(err);
     if module.is_null() {
         return fail_reason(ttStatus::TT_ERROR_ARGUMENT, err, "ttLaunch: module is null");
     }
     if params.is_null() && nparams != 0 {
-        return fail_reason(
-            ttStatus::TT_ERROR_ARGUMENT,
-            err,
-            &format!("ttLaunch: params is null with nparams {nparams}"),
-        );
+        return fail_reason(ttStatus::TT_ERROR_ARGUMENT, err, &format!("ttLaunch: params is null with nparams {nparams}"));
     }
-    let addresses = if nparams == 0 {
-        &[][..]
-    } else {
-        unsafe { std::slice::from_raw_parts(params, nparams) }
-    };
+    let addresses = if nparams == 0 { &[][..] } else { unsafe { std::slice::from_raw_parts(params, nparams) } };
     let modules = modules();
     let Some(m) = lookup_module(&modules, module) else {
-        return fail_reason(
-            ttStatus::TT_ERROR_MODULE,
-            err,
-            &format!(
-                "ttLaunch: {module:p} is not a live module (already unloaded or not from this library)"
-            ),
-        );
+        return fail_reason(ttStatus::TT_ERROR_MODULE, err, &format!("ttLaunch: {module:p} is not a live module (already unloaded or not from this library)"));
     };
     // The count is the caller's contract, not the device's business: refuse it
     // before anything is touched.
     if m.params.len() != addresses.len() {
-        return fail_reason(
-            ttStatus::TT_ERROR_ARGUMENT,
-            err,
-            &format!(
-                "ttLaunch: the program declares {} parameters, the launch passed {}",
-                m.params.len(),
-                addresses.len()
-            ),
-        );
+        return fail_reason(ttStatus::TT_ERROR_ARGUMENT, err, &format!("ttLaunch: the program declares {} parameters, the launch passed {}", m.params.len(), addresses.len()));
     }
     // Each tensor argument must hold the parameter it binds: the declaration
     // and the allocation are known here and nowhere else (an address carries
     // no length), and a short one makes the body walk past the caller's buffer
     // — the wedge class, not a wrong value.
     if let Err(reason) = runtime::check_param_capacity(m, addresses) {
-        return fail_reason(
-            ttStatus::TT_ERROR_ARGUMENT,
-            err,
-            &format!("ttLaunch: {reason}"),
-        );
+        return fail_reason(ttStatus::TT_ERROR_ARGUMENT, err, &format!("ttLaunch: {reason}"));
     }
     match runtime::launch(m, addresses) {
         Ok(()) => ttStatus::TT_OK,
         // The failure is the status itself: a watchdog timeout reaches the
         // caller as `TT_ERROR_FIRMWARE_TIMEOUT`, not collapsed into a generic
         // device code.
-        Err(e) => fail_reason(
-            e,
-            err,
-            &format!(
-                "ttLaunch: launching a module with {} parameters",
-                m.params.len()
-            ),
-        ),
+        Err(e) => fail_reason(e, err, &format!("ttLaunch: launching a module with {} parameters", m.params.len())),
     }
 }
 
@@ -582,17 +459,10 @@ fn boxed_event(event: Event) -> *mut ttEvent {
 ///
 /// `out` must be a valid pointer to a null `*mut ttCommandQueue`.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn ttCreateCommandQueue(
-    out: *mut *mut ttCommandQueue,
-    err: *mut *mut c_char,
-) -> ttStatus {
+pub unsafe extern "C" fn ttCreateCommandQueue(out: *mut *mut ttCommandQueue, err: *mut *mut c_char) -> ttStatus {
     clear(err);
     if out.is_null() {
-        return fail_reason(
-            ttStatus::TT_ERROR_ARGUMENT,
-            err,
-            "ttCreateCommandQueue: out is null",
-        );
+        return fail_reason(ttStatus::TT_ERROR_ARGUMENT, err, "ttCreateCommandQueue: out is null");
     }
     match CommandQueue::new() {
         Ok(queue) => {
@@ -628,74 +498,38 @@ pub unsafe extern "C" fn ttEnqueueLaunch(
 ) -> ttStatus {
     clear(err);
     let Some(q) = queue_of(queue) else {
-        return fail_reason(
-            ttStatus::TT_ERROR_ARGUMENT,
-            err,
-            "ttEnqueueLaunch: queue is null or released",
-        );
+        return fail_reason(ttStatus::TT_ERROR_ARGUMENT, err, "ttEnqueueLaunch: queue is null or released");
     };
     if module.is_null() {
-        return fail_reason(
-            ttStatus::TT_ERROR_ARGUMENT,
-            err,
-            "ttEnqueueLaunch: module is null",
-        );
+        return fail_reason(ttStatus::TT_ERROR_ARGUMENT, err, "ttEnqueueLaunch: module is null");
     }
     if (params.is_null() && nparams != 0) || (wait.is_null() && nwait != 0) || event_out.is_null() {
-        return fail_reason(
-            ttStatus::TT_ERROR_ARGUMENT,
-            err,
-            "ttEnqueueLaunch: a null pointer with a non-zero count, or a null event_out",
-        );
+        return fail_reason(ttStatus::TT_ERROR_ARGUMENT, err, "ttEnqueueLaunch: a null pointer with a non-zero count, or a null event_out");
     }
-    let addresses = if nparams == 0 {
-        &[][..]
-    } else {
-        unsafe { std::slice::from_raw_parts(params, nparams) }
-    };
-    let handles = if nwait == 0 {
-        &[][..]
-    } else {
-        unsafe { std::slice::from_raw_parts(wait, nwait) }
-    };
+    let addresses = if nparams == 0 { &[][..] } else { unsafe { std::slice::from_raw_parts(params, nparams) } };
+    let handles = if nwait == 0 { &[][..] } else { unsafe { std::slice::from_raw_parts(wait, nwait) } };
     let mut events = Vec::with_capacity(handles.len());
     for handle in handles {
         let Some(event) = event_of(*handle) else {
-            return fail_reason(
-                ttStatus::TT_ERROR_ARGUMENT,
-                err,
-                "ttEnqueueLaunch: a wait-list event is null or released",
-            );
+            return fail_reason(ttStatus::TT_ERROR_ARGUMENT, err, "ttEnqueueLaunch: a wait-list event is null or released");
         };
         events.push(event.clone());
     }
     let modules = modules();
     let Some(m) = lookup_module(&modules, module) else {
-        return fail_reason(
-            ttStatus::TT_ERROR_MODULE,
-            err,
-            "ttEnqueueLaunch: module is not live",
-        );
+        return fail_reason(ttStatus::TT_ERROR_MODULE, err, "ttEnqueueLaunch: module is not live");
     };
     if m.params.len() != addresses.len() {
         return fail_reason(
             ttStatus::TT_ERROR_ARGUMENT,
             err,
-            &format!(
-                "ttEnqueueLaunch: the program declares {} parameters, the launch passed {}",
-                m.params.len(),
-                addresses.len()
-            ),
+            &format!("ttEnqueueLaunch: the program declares {} parameters, the launch passed {}", m.params.len(), addresses.len()),
         );
     }
     // The same capacity contract as `ttLaunch`: the enqueue path must not be a
     // way around the refusal, and the reason travels with the status.
     if let Err(reason) = runtime::check_param_capacity(m, addresses) {
-        return fail_reason(
-            ttStatus::TT_ERROR_ARGUMENT,
-            err,
-            &format!("ttEnqueueLaunch: {reason}"),
-        );
+        return fail_reason(ttStatus::TT_ERROR_ARGUMENT, err, &format!("ttEnqueueLaunch: {reason}"));
     }
     match q.enqueue_launch(m, addresses, &events) {
         Ok(event) => {
@@ -703,14 +537,7 @@ pub unsafe extern "C" fn ttEnqueueLaunch(
             unsafe { *event_out = boxed_event(event) };
             ttStatus::TT_OK
         }
-        Err(status) => fail_reason(
-            status,
-            err,
-            &format!(
-                "ttEnqueueLaunch: a module with {} parameters",
-                m.params.len()
-            ),
-        ),
+        Err(status) => fail_reason(status, err, &format!("ttEnqueueLaunch: a module with {} parameters", m.params.len())),
     }
 }
 
@@ -720,17 +547,10 @@ pub unsafe extern "C" fn ttEnqueueLaunch(
 ///
 /// `out` must be a valid pointer to a null `*mut ttEvent`.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn ttCreateUserEvent(
-    out: *mut *mut ttEvent,
-    err: *mut *mut c_char,
-) -> ttStatus {
+pub unsafe extern "C" fn ttCreateUserEvent(out: *mut *mut ttEvent, err: *mut *mut c_char) -> ttStatus {
     clear(err);
     if out.is_null() {
-        return fail_reason(
-            ttStatus::TT_ERROR_ARGUMENT,
-            err,
-            "ttCreateUserEvent: out is null",
-        );
+        return fail_reason(ttStatus::TT_ERROR_ARGUMENT, err, "ttCreateUserEvent: out is null");
     }
     unsafe { *out = boxed_event(Event::user()) };
     ttStatus::TT_OK
@@ -742,17 +562,10 @@ pub unsafe extern "C" fn ttCreateUserEvent(
 ///
 /// `event` must be a live event handle created by [`ttCreateUserEvent`].
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn ttSetUserEventStatus(
-    event: *mut ttEvent,
-    err: *mut *mut c_char,
-) -> ttStatus {
+pub unsafe extern "C" fn ttSetUserEventStatus(event: *mut ttEvent, err: *mut *mut c_char) -> ttStatus {
     clear(err);
     let Some(e) = event_of(event) else {
-        return fail_reason(
-            ttStatus::TT_ERROR_ARGUMENT,
-            err,
-            "ttSetUserEventStatus: event is null or released",
-        );
+        return fail_reason(ttStatus::TT_ERROR_ARGUMENT, err, "ttSetUserEventStatus: event is null or released");
     };
     e.set_complete();
     ttStatus::TT_OK
@@ -764,31 +577,15 @@ pub unsafe extern "C" fn ttSetUserEventStatus(
 ///
 /// `events` names `count` live event handles.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn ttWaitForEvents(
-    events: *const *mut ttEvent,
-    count: usize,
-    err: *mut *mut c_char,
-) -> ttStatus {
+pub unsafe extern "C" fn ttWaitForEvents(events: *const *mut ttEvent, count: usize, err: *mut *mut c_char) -> ttStatus {
     clear(err);
     if events.is_null() && count != 0 {
-        return fail_reason(
-            ttStatus::TT_ERROR_ARGUMENT,
-            err,
-            "ttWaitForEvents: events is null",
-        );
+        return fail_reason(ttStatus::TT_ERROR_ARGUMENT, err, "ttWaitForEvents: events is null");
     }
-    let handles = if count == 0 {
-        &[][..]
-    } else {
-        unsafe { std::slice::from_raw_parts(events, count) }
-    };
+    let handles = if count == 0 { &[][..] } else { unsafe { std::slice::from_raw_parts(events, count) } };
     for handle in handles {
         let Some(event) = event_of(*handle) else {
-            return fail_reason(
-                ttStatus::TT_ERROR_ARGUMENT,
-                err,
-                "ttWaitForEvents: an event is null or released",
-            );
+            return fail_reason(ttStatus::TT_ERROR_ARGUMENT, err, "ttWaitForEvents: an event is null or released");
         };
         if let Err(status) = event.wait() {
             return fail_reason(status, err, "ttWaitForEvents: a launch in the list failed");
@@ -804,25 +601,13 @@ pub unsafe extern "C" fn ttWaitForEvents(
 ///
 /// `event` is a live event handle and `complete` a valid out-pointer.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn ttEventComplete(
-    event: *mut ttEvent,
-    complete: *mut i32,
-    err: *mut *mut c_char,
-) -> ttStatus {
+pub unsafe extern "C" fn ttEventComplete(event: *mut ttEvent, complete: *mut i32, err: *mut *mut c_char) -> ttStatus {
     clear(err);
     let Some(e) = event_of(event) else {
-        return fail_reason(
-            ttStatus::TT_ERROR_ARGUMENT,
-            err,
-            "ttEventComplete: event is null or released",
-        );
+        return fail_reason(ttStatus::TT_ERROR_ARGUMENT, err, "ttEventComplete: event is null or released");
     };
     if complete.is_null() {
-        return fail_reason(
-            ttStatus::TT_ERROR_ARGUMENT,
-            err,
-            "ttEventComplete: complete is null",
-        );
+        return fail_reason(ttStatus::TT_ERROR_ARGUMENT, err, "ttEventComplete: complete is null");
     }
     match e.is_complete() {
         Ok(done) => {
@@ -842,11 +627,7 @@ pub unsafe extern "C" fn ttEventComplete(
 pub unsafe extern "C" fn ttFinish(queue: *mut ttCommandQueue, err: *mut *mut c_char) -> ttStatus {
     clear(err);
     let Some(q) = queue_of(queue) else {
-        return fail_reason(
-            ttStatus::TT_ERROR_ARGUMENT,
-            err,
-            "ttFinish: queue is null or released",
-        );
+        return fail_reason(ttStatus::TT_ERROR_ARGUMENT, err, "ttFinish: queue is null or released");
     };
     match q.finish() {
         Ok(()) => ttStatus::TT_OK,

@@ -47,11 +47,7 @@ fn main() -> ExitCode {
 
 fn status(state: &State) -> ExitCode {
     let mut any = false;
-    for (name, path) in [
-        ("wedge marker", state.wedged_path()),
-        ("session in progress", state.session_path()),
-        ("wrapper runner", state.runner_path()),
-    ] {
+    for (name, path) in [("wedge marker", state.wedged_path()), ("session in progress", state.session_path()), ("wrapper runner", state.runner_path())] {
         match std::fs::read_to_string(&path) {
             Ok(body) => {
                 any = true;
@@ -71,11 +67,7 @@ fn status(state: &State) -> ExitCode {
         .flatten()
         .filter_map(|entry| entry.ok())
         .map(|entry| entry.path())
-        .filter(|path| {
-            path.file_name()
-                .and_then(|name| name.to_str())
-                .is_some_and(|name| name.starts_with("card-") && name.ends_with(".log"))
-        })
+        .filter(|path| path.file_name().and_then(|name| name.to_str()).is_some_and(|name| name.starts_with("card-") && name.ends_with(".log")))
         .collect();
     logs.sort();
     logs.reverse();
@@ -89,26 +81,15 @@ fn status(state: &State) -> ExitCode {
     }
     if let Ok(results) = std::fs::read_to_string(state.results_path()) {
         println!("recent runs ({}):", state.results_path().display());
-        for line in results
-            .lines()
-            .rev()
-            .take(5)
-            .collect::<Vec<_>>()
-            .iter()
-            .rev()
-        {
+        for line in results.lines().rev().take(5).collect::<Vec<_>>().iter().rev() {
             println!("  {line}");
         }
     }
     if any {
-        println!(
-            "\nthe card will refuse to open until `skam card-clear` runs after the board is reset"
-        );
+        println!("\nthe card will refuse to open until `skam card-clear` runs after the board is reset");
         ExitCode::SUCCESS
     } else {
-        println!(
-            "\nthe card is clear to open (a marker-less start is not a reset; it is no evidence either way)"
-        );
+        println!("\nthe card is clear to open (a marker-less start is not a reset; it is no evidence either way)");
         ExitCode::SUCCESS
     }
 }
@@ -119,11 +100,7 @@ fn clear(state: &State) -> ExitCode {
         println!("nothing to clear in {}", state.dir().display());
         return ExitCode::SUCCESS;
     }
-    println!(
-        "\ncleared {} card state file(s) in {}; the card may be opened again",
-        cleared.len(),
-        state.dir().display()
-    );
+    println!("\ncleared {} card state file(s) in {}; the card may be opened again", cleared.len(), state.dir().display());
     println!("the element above is what the refused runs carried: keep it in the session record");
     ExitCode::SUCCESS
 }
@@ -138,15 +115,9 @@ fn reap(state: &State) -> ExitCode {
         }
         None => {
             if state.wedged_path().exists() {
-                println!(
-                    "not reaping: {} records a wedge (only `skam card-clear`, after the board is reset, removes it)",
-                    state.wedged_path().display()
-                );
+                println!("not reaping: {} records a wedge (only `skam card-clear`, after the board is reset, removes it)", state.wedged_path().display());
             } else if state.session_path().exists() {
-                println!(
-                    "not reaping: the session at {} names a process that is still alive",
-                    state.session_path().display()
-                );
+                println!("not reaping: the session at {} names a process that is still alive", state.session_path().display());
             } else {
                 println!("no session to reap in {}", state.dir().display());
             }

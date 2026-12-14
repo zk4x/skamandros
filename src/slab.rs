@@ -18,18 +18,7 @@ use nanoserde::{DeBin, SerBin};
 use crate::Set;
 
 /// Index type usable as a [`Slab`] key: a compact integer with a null sentinel.
-pub trait SlabId:
-    std::fmt::Debug
-    + Clone
-    + Copy
-    + PartialEq
-    + Eq
-    + PartialOrd
-    + Ord
-    + From<usize>
-    + Into<usize>
-    + Hash
-{
+pub trait SlabId: std::fmt::Debug + Clone + Copy + PartialEq + Eq + PartialOrd + Ord + From<usize> + Into<usize> + Hash {
     /// First valid index (0).
     const ZERO: Self;
     /// Advance to the next index.
@@ -61,11 +50,7 @@ struct IdIter<'a, Id> {
 
 impl<'a, Id: SlabId> IdIter<'a, Id> {
     const fn new(empty: &'a Set<Id>, max_exclusive: Id) -> Self {
-        Self {
-            id: Id::ZERO,
-            max_exclusive,
-            empty,
-        }
+        Self { id: Id::ZERO, max_exclusive, empty }
     }
 }
 
@@ -81,11 +66,7 @@ impl<Id: SlabId> Iterator for IdIter<'_, Id> {
                 break;
             }
         }
-        if id >= self.max_exclusive {
-            None
-        } else {
-            Some(id)
-        }
+        if id >= self.max_exclusive { None } else { Some(id) }
     }
 }
 
@@ -106,11 +87,7 @@ impl<Id: SlabId, T> Default for Slab<Id, T> {
 
 impl<Id: SlabId, T> Slab<Id, T> {
     pub(crate) const fn new() -> Self {
-        Self {
-            values: Vec::new(),
-            empty: Set::with_hasher(BuildHasherDefault::new()),
-            _index: PhantomData,
-        }
+        Self { values: Vec::new(), empty: Set::with_hasher(BuildHasherDefault::new()), _index: PhantomData }
     }
 
     /*pub(crate) fn with_capacity(capacity: usize) -> Self {
@@ -146,16 +123,11 @@ impl<Id: SlabId, T> Slab<Id, T> {
     }*/
 
     pub(crate) fn values(&self) -> impl Iterator<Item = &T> {
-        IdIter::new(&self.empty, Id::from(self.values.len()))
-            .map(|id| unsafe { self.values[id.into()].assume_init_ref() })
+        IdIter::new(&self.empty, Id::from(self.values.len())).map(|id| unsafe { self.values[id.into()].assume_init_ref() })
     }
 
     pub(crate) fn iter(&self) -> impl Iterator<Item = (Id, &T)> {
-        self.values
-            .iter()
-            .enumerate()
-            .filter(|(id, _)| !self.empty.contains(&(Id::from(*id))))
-            .map(|(id, x)| (Id::from(id), unsafe { x.assume_init_ref() }))
+        self.values.iter().enumerate().filter(|(id, _)| !self.empty.contains(&(Id::from(*id)))).map(|(id, x)| (Id::from(id), unsafe { x.assume_init_ref() }))
     }
 
     pub(crate) fn contains_id(&self, id: Id) -> bool {
@@ -218,32 +190,18 @@ impl<Id: SlabId, T> Slab<Id, T> {
 impl<Id: SlabId, T> Index<Id> for Slab<Id, T> {
     type Output = T;
     fn index(&self, index: Id) -> &Self::Output {
-        assert!(
-            index < Id::from(self.values.len()),
-            "Key {index:?} is past the end of the slab (len {}).",
-            self.values.len()
-        );
+        assert!(index < Id::from(self.values.len()), "Key {index:?} is past the end of the slab (len {}).", self.values.len());
         #[cfg(debug_assertions)]
-        assert!(
-            !self.empty.contains(&index),
-            "Key {index:?} has been deleted from the slab."
-        );
+        assert!(!self.empty.contains(&index), "Key {index:?} has been deleted from the slab.");
         unsafe { self.values[index.into()].assume_init_ref() }
     }
 }
 
 impl<Id: SlabId, T> IndexMut<Id> for Slab<Id, T> {
     fn index_mut(&mut self, index: Id) -> &mut Self::Output {
-        assert!(
-            index < Id::from(self.values.len()),
-            "Key {index:?} is past the end of the slab (len {}).",
-            self.values.len()
-        );
+        assert!(index < Id::from(self.values.len()), "Key {index:?} is past the end of the slab (len {}).", self.values.len());
         #[cfg(debug_assertions)]
-        assert!(
-            !self.empty.contains(&index),
-            "Key {index:?} has been deleted from the slab."
-        );
+        assert!(!self.empty.contains(&index), "Key {index:?} has been deleted from the slab.");
         unsafe { self.values[index.into()].assume_init_mut() }
     }
 }
@@ -262,11 +220,7 @@ impl<Id: SlabId, T> FromIterator<(Id, T)> for Slab<Id, T> {
             values.push(MaybeUninit::new(v));
             i.inc();
         }
-        Self {
-            values,
-            empty,
-            _index: PhantomData,
-        }
+        Self { values, empty, _index: PhantomData }
     }
 }
 
@@ -302,11 +256,7 @@ impl<Id: SlabId, T: PartialOrd> PartialOrd for Slab<Id, T> {
 impl<Id: SlabId, T: Ord> Ord for Slab<Id, T> {
     fn cmp(&self, other: &Self) -> std::cmp::Ordering {
         let mut iter = self.iter().zip(other.iter());
-        if let Some((x, y)) = iter.next() {
-            x.cmp(&y)
-        } else {
-            self.values.len().cmp(&other.values.len())
-        }
+        if let Some((x, y)) = iter.next() { x.cmp(&y) } else { self.values.len().cmp(&other.values.len()) }
     }
 }
 
@@ -317,13 +267,7 @@ impl<T: Clone, Id: SlabId> Clone for Slab<Id, T> {
                 .values
                 .iter()
                 .enumerate()
-                .map(|(id, x)| {
-                    if self.empty.contains(&(Id::from(id))) {
-                        MaybeUninit::uninit()
-                    } else {
-                        MaybeUninit::new(unsafe { x.assume_init_ref() }.clone())
-                    }
-                })
+                .map(|(id, x)| if self.empty.contains(&(Id::from(id))) { MaybeUninit::uninit() } else { MaybeUninit::new(unsafe { x.assume_init_ref() }.clone()) })
                 .collect(),
             empty: self.empty.clone(),
             _index: PhantomData,
@@ -334,11 +278,7 @@ impl<T: Clone, Id: SlabId> Clone for Slab<Id, T> {
 impl<T: SerBin, Id: SlabId + SerBin> SerBin for Slab<Id, T> {
     fn ser_bin(&self, output: &mut Vec<u8>) {
         // TODO really? Collecting to a vector?
-        self.empty
-            .iter()
-            .copied()
-            .collect::<Vec<Id>>()
-            .ser_bin(output);
+        self.empty.iter().copied().collect::<Vec<Id>>().ser_bin(output);
         self.values.len().ser_bin(output);
         for value in self.values() {
             value.ser_bin(output);
@@ -362,10 +302,6 @@ impl<T: DeBin, Id: SlabId + DeBin> DeBin for Slab<Id, T> {
                 values.push(MaybeUninit::new(value));
             }
         }
-        Ok(Self {
-            values,
-            empty,
-            _index: PhantomData,
-        })
+        Ok(Self { values, empty, _index: PhantomData })
     }
 }

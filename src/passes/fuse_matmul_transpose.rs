@@ -94,12 +94,7 @@ fn fuse_matmul_transpose_of(k: &Kernel) -> Result<Kernel, ttStatus> {
     let mut drop: BTreeSet<OpId> = BTreeSet::new();
     let mut retarget: BTreeMap<OpId, OpId> = BTreeMap::new();
     for (id, op) in k.ops() {
-        let Op::Matmul {
-            b,
-            b_transpose: false,
-            ..
-        } = *op
-        else {
+        let Op::Matmul { b, b_transpose: false, .. } = *op else {
             continue;
         };
         // `b = transpose %x`: the matmul names `%x` itself.
@@ -147,22 +142,13 @@ fn fuse_matmul_transpose_of(k: &Kernel) -> Result<Kernel, ttStatus> {
         let mut op = op.clone();
         if let Some(src) = retarget.get(&id) {
             let Op::Cast { src: at, .. } = &mut op else {
-                return Err(crate::status::internal_bug(
-                    "fuse_matmul_transpose: a retargeted value is not a cast",
-                ));
+                return Err(crate::status::internal_bug("fuse_matmul_transpose: a retargeted value is not a cast"));
             };
             *at = *src;
         }
         if let Some(b) = fused.get(&id) {
-            let Op::Matmul {
-                b: named,
-                b_transpose,
-                ..
-            } = &mut op
-            else {
-                return Err(crate::status::internal_bug(
-                    "fuse_matmul_transpose: a rewritten value is not a matmul",
-                ));
+            let Op::Matmul { b: named, b_transpose, .. } = &mut op else {
+                return Err(crate::status::internal_bug("fuse_matmul_transpose: a rewritten value is not a matmul"));
             };
             *named = *b;
             *b_transpose = true;
@@ -210,27 +196,12 @@ copy 32,32 %pout [0] = %bo [0]
         let k = Kernel::parse(FUSED).expect("the program parses");
         let out = fuse_matmul_transpose_of(&k).expect("the rewrite runs");
         assert_eq!(out.len(), k.len() - 1, "one op fewer");
-        assert!(
-            !out.ops().any(|(_, op)| matches!(op, Op::Transpose { .. })),
-            "the transpose is gone"
-        );
-        let (_, matmul) = out
-            .ops()
-            .find(|(_, op)| matches!(op, Op::Matmul { .. }))
-            .expect("the matmul stays");
-        let Op::Matmul {
-            b,
-            b_transpose: true,
-            ..
-        } = *matmul
-        else {
+        assert!(!out.ops().any(|(_, op)| matches!(op, Op::Transpose { .. })), "the transpose is gone");
+        let (_, matmul) = out.ops().find(|(_, op)| matches!(op, Op::Matmul { .. })).expect("the matmul stays");
+        let Op::Matmul { b, b_transpose: true, .. } = *matmul else {
             panic!("the matmul carries the flag: {matmul:?}");
         };
-        assert_eq!(
-            out.names.get(&b).map(String::as_str),
-            Some("k"),
-            "the matmul names the transpose's source"
-        );
+        assert_eq!(out.names.get(&b).map(String::as_str), Some("k"), "the matmul names the transpose's source");
         out.verify().expect("the rewritten program verifies");
     }
 
@@ -269,34 +240,19 @@ copy 32,32 %pout [0] = %bo [0]
         let mut fused = fused;
         fused.add_movers().expect("the fused program stages");
         fused.lower().expect("the fused program lowers");
-        assert_eq!(
-            fused.cbs.iter().count() + 1,
-            explicit.cbs.iter().count(),
-            "the transposed tile's staging page is gone"
-        );
+        assert_eq!(fused.cbs.iter().count() + 1, explicit.cbs.iter().count(), "the transposed tile's staging page is gone");
     }
 
     /// A second reader keeps the transpose: the rewrite must not fire.
     #[test]
     fn a_second_reader_keeps_the_transpose() {
         let text = FUSED
-            .replace(
-                "%bo = buffer bf16 32,32",
-                "%bo = buffer bf16 32,32\n%bt = buffer bf16 32,32",
-            )
-            .replace(
-                "matmul %acc %q %kt",
-                "store 32,32 %bt [0] = %kt\nmatmul %acc %q %kt",
-            );
+            .replace("%bo = buffer bf16 32,32", "%bo = buffer bf16 32,32\n%bt = buffer bf16 32,32")
+            .replace("matmul %acc %q %kt", "store 32,32 %bt [0] = %kt\nmatmul %acc %q %kt");
         let k = Kernel::parse(&text).expect("the program parses");
         let out = fuse_matmul_transpose_of(&k).expect("the rewrite runs");
         assert_eq!(out.len(), k.len(), "nothing is dropped");
-        assert_eq!(
-            out.ops()
-                .filter(|(_, op)| matches!(op, Op::Matmul { .. }))
-                .count(),
-            1
-        );
+        assert_eq!(out.ops().filter(|(_, op)| matches!(op, Op::Matmul { .. })).count(), 1);
         out.verify().expect("the program still verifies");
     }
 

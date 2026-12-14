@@ -10,9 +10,7 @@ use std::collections::BTreeMap;
 use std::fmt;
 
 use crate::dtype::{BOp, UOp};
-use crate::dtype::{
-    DType, Dim, Extent, INDEX, ReduceDim, RegShape, Span, cb_pages, page_bytes, unit_of,
-};
+use crate::dtype::{DType, Dim, Extent, INDEX, ReduceDim, RegShape, Span, cb_pages, page_bytes, unit_of};
 use crate::kernel::{Kernel, OpId, OpKind};
 use crate::op::Op;
 use crate::status::ttStatus;
@@ -54,22 +52,14 @@ impl Parser {
                         // An accumulator is a buffer from the program's side,
                         // so its page offset may be left out and defaults to
                         // page 0, as a `store`'s does.
-                        let dst_offset = if t.peek_char() == Some('[') {
-                            t.bracket(self)?
-                        } else {
-                            self.intern_i32(0)
-                        };
+                        let dst_offset = if t.peek_char() == Some('[') { t.bracket(self)? } else { self.intern_i32(0) };
                         // `cores <span>` qualifies the local side of the copy:
                         // the cb page exists only on those cores, and only
                         // they issue the request. Without it, every core does.
                         let mut span = self.cores(&mut t)?;
                         t.eq()?;
                         let src = self.value(&mut t)?;
-                        let src_offset = if t.peek_char() == Some('[') {
-                            t.bracket(self)?
-                        } else {
-                            dst_offset
-                        };
+                        let src_offset = if t.peek_char() == Some('[') { t.bracket(self)? } else { dst_offset };
                         // The local side may be either end: an outbound copy's
                         // cb is its source.
                         if let Some(named) = self.cores(&mut t)? {
@@ -93,30 +83,22 @@ impl Parser {
                         let src_acc = matches!(*self.k.at(src), Op::Acc { .. });
                         if dst_acc || src_acc {
                             if dst_acc && src_acc {
-                                eprintln!(
-                                    "libskamandros: copy {line:?} has an accumulator at both ends"
-                                );
+                                eprintln!("libskamandros: copy {line:?} has an accumulator at both ends");
                                 return Err(ttStatus::TT_ERROR_COPY_ENDS);
                             }
                             if span != Span::WHOLE {
-                                eprintln!(
-                                    "libskamandros: copy {line:?} of an accumulator names a core span"
-                                );
+                                eprintln!("libskamandros: copy {line:?} of an accumulator names a core span");
                                 return Err(ttStatus::TT_ERROR_PARSE);
                             }
                             if dst_acc {
                                 if !matches!(*self.k.at(src), Op::Cb { .. }) {
-                                    eprintln!(
-                                        "libskamandros: copy {line:?} of accumulator {dst} reads {src}, not a buffer"
-                                    );
+                                    eprintln!("libskamandros: copy {line:?} of accumulator {dst} reads {src}, not a buffer");
                                     return Err(ttStatus::TT_ERROR_COPY_ENDS);
                                 }
                                 self.push(Op::load(src, src_offset, shape, Some(dst)));
                             } else {
                                 if !matches!(*self.k.at(dst), Op::Cb { .. }) {
-                                    eprintln!(
-                                        "libskamandros: copy {line:?} of accumulator {src} writes {dst}, not a buffer"
-                                    );
+                                    eprintln!("libskamandros: copy {line:?} of accumulator {src} writes {dst}, not a buffer");
                                     return Err(ttStatus::TT_ERROR_COPY_ENDS);
                                 }
                                 self.push(Op::store(src, dst, dst_offset, shape, false));
@@ -181,11 +163,7 @@ impl Parser {
                         t.word();
                         let shape = t.shape2()?;
                         let buffer = self.value(&mut t)?;
-                        let offset = if t.peek_char() == Some('[') {
-                            t.bracket(self)?
-                        } else {
-                            self.intern_i32(0)
-                        };
+                        let offset = if t.peek_char() == Some('[') { t.bracket(self)? } else { self.intern_i32(0) };
                         let add = t.assign()?;
                         let src = self.value(&mut t)?;
                         t.end()?;
@@ -205,9 +183,7 @@ impl Parser {
                         // is how a k-block resumes the total the one before it
                         // packed to L1.
                         let into = match self.symbols.get(&name).copied() {
-                            Some(existing) if matches!(*self.k.at(existing), Op::Acc { .. }) => {
-                                Some(existing)
-                            }
+                            Some(existing) if matches!(*self.k.at(existing), Op::Acc { .. }) => Some(existing),
                             Some(_) => {
                                 eprintln!("libskamandros: load redefines {name:?}");
                                 return Err(ttStatus::TT_ERROR_NAME_DUPLICATE);
@@ -285,12 +261,7 @@ impl Parser {
         // program that names one has stepped into the machine representation.
         // Refuse it as the caller error it is, at the boundary the caller
         // crossed, rather than letting the pass report an internal bug later.
-        if k.ops().any(|(_, op)| {
-            matches!(
-                *op,
-                Op::Wait { .. } | Op::Reserve { .. } | Op::Push { .. } | Op::Pop { .. }
-            )
-        }) {
+        if k.ops().any(|(_, op)| matches!(*op, Op::Wait { .. } | Op::Reserve { .. } | Op::Push { .. } | Op::Pop { .. })) {
             eprintln!("libskamandros: text names a compiler circular-buffer operation");
             return Err(ttStatus::TT_ERROR_PROGRAM);
         }
@@ -300,11 +271,7 @@ impl Parser {
 
 impl fmt::Display for Kernel {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        let mut p = Printer {
-            k: self,
-            f: f as &mut dyn fmt::Write,
-            loop_depth: 0,
-        };
+        let mut p = Printer { k: self, f: f as &mut dyn fmt::Write, loop_depth: 0 };
         for (id, op) in self.ops() {
             p.op(id, op)?;
         }
@@ -330,11 +297,7 @@ impl Parser {
     fn value_dtype(&self, value: OpId) -> DType {
         use Op::*;
         match *self.k.at(value) {
-            Const { dtype, .. }
-            | Param { dtype, .. }
-            | Variable { dtype }
-            | Cb { dtype, .. }
-            | Acc { dtype, .. } => dtype,
+            Const { dtype, .. } | Param { dtype, .. } | Variable { dtype } | Cb { dtype, .. } | Acc { dtype, .. } => dtype,
             Load { buffer, .. } => self.value_dtype(buffer),
             Cast { dtype, .. } | Bitcast { dtype, .. } => dtype,
             Unary { a, .. } => self.value_dtype(a),
@@ -480,9 +443,7 @@ impl Parser {
                 if scalar {
                     if mutable {
                         let status = ttStatus::TT_ERROR_PARSE;
-                        eprintln!(
-                            "libskamandros: {status}: a param_mut names a DRAM tensor, and its shape is not `0`"
-                        );
+                        eprintln!("libskamandros: {status}: a param_mut names a DRAM tensor, and its shape is not `0`");
                         return Err(status);
                     }
                     t.number()?;
@@ -566,11 +527,7 @@ impl Parser {
                 t.end()?;
                 let id = self.k.len();
                 self.define(name, id)?;
-                self.push(if key == "cast" {
-                    Op::Cast { dtype, src }
-                } else {
-                    Op::Bitcast { dtype, src }
-                });
+                self.push(if key == "cast" { Op::Cast { dtype, src } } else { Op::Bitcast { dtype, src } });
             }
             "sel" => {
                 let cond = t.value(&self.symbols)?;
@@ -600,11 +557,7 @@ impl Parser {
                     // bound to an accumulator is the in-place op with no
                     // result (tt-metal's `binary_max_tile(reg, prev, reg)`),
                     // exactly like the reduce's `max %acc %x %s`.
-                    let dest_acc = self
-                        .symbols
-                        .get(&name)
-                        .copied()
-                        .filter(|v| matches!(self.k.op(*v), Some(Op::Acc { .. })));
+                    let dest_acc = self.symbols.get(&name).copied().filter(|v| matches!(self.k.op(*v), Some(Op::Acc { .. })));
                     let a = t.value(&self.symbols)?;
                     let b = t.value(&self.symbols)?;
                     t.end()?;
@@ -612,9 +565,7 @@ impl Parser {
                         && matches!(op, BOp::Max | BOp::Min)
                     {
                         if a != acc {
-                            eprintln!(
-                                "libskamandros: {name:?} = {other} {a} {b}: the destination accumulator must be the first operand"
-                            );
+                            eprintln!("libskamandros: {name:?} = {other} {a} {b}: the destination accumulator must be the first operand");
                             return Err(ttStatus::TT_ERROR_BINARY_OPERANDS);
                         }
                         self.push(Op::AccBinary { op, acc, x: b });
@@ -693,18 +644,8 @@ impl Printer<'_, '_> {
                     Err(_) => return Err(fmt::Error),
                 }
             ),
-            Op::Param {
-                dtype,
-                shape,
-                mutable,
-            } => {
-                write!(
-                    self.f,
-                    "{} = {} {} ",
-                    self.name(id),
-                    if mutable { "param_mut" } else { "param" },
-                    dtype.name()
-                )?;
+            Op::Param { dtype, shape, mutable } => {
+                write!(self.f, "{} = {} {} ", self.name(id), if mutable { "param_mut" } else { "param" }, dtype.name())?;
                 let terms: Vec<OpId> = match *k.at(shape) {
                     Op::Shape(sid) => k.shapes[sid].clone(),
                     _ => Vec::new(),
@@ -715,38 +656,16 @@ impl Printer<'_, '_> {
             Op::Variable { dtype } => {
                 writeln!(self.f, "{} = param {} 0", self.name(id), dtype.name())
             }
-            Op::Cb {
-                dtype, page, len, ..
-            } => {
+            Op::Cb { dtype, page, len, .. } => {
                 // The circular-buffer operation block is derived, not written: it is not part of
                 // the program.
-                writeln!(
-                    self.f,
-                    "{} = buffer {} {},{}",
-                    self.name(id),
-                    dtype.name(),
-                    page[0],
-                    page[1] * len
-                )
+                writeln!(self.f, "{} = buffer {} {},{}", self.name(id), dtype.name(), page[0], page[1] * len)
             }
-            Op::Acc { dtype, shape } => writeln!(
-                self.f,
-                "{} = acc {} {},{}",
-                self.name(id),
-                dtype.name(),
-                shape[0],
-                shape[1]
-            ),
+            Op::Acc { dtype, shape } => writeln!(self.f, "{} = acc {} {},{}", self.name(id), dtype.name(), shape[0], shape[1]),
             Op::Grid { x, y } => writeln!(self.f, "grid {},{}", self.name(x), self.name(y)),
             Op::VirtLoop { bound, unroll } => {
                 self.loop_depth += 1;
-                writeln!(
-                    self.f,
-                    "{} = loop {}{}",
-                    self.name(id),
-                    self.name(bound),
-                    if unroll { " unroll" } else { "" }
-                )
+                writeln!(self.f, "{} = loop {}{}", self.name(id), self.name(bound), if unroll { " unroll" } else { "" })
             }
             Op::VirtEndLoop => {
                 self.loop_depth = self.loop_depth.saturating_sub(1);
@@ -758,20 +677,8 @@ impl Printer<'_, '_> {
             Op::MathUnlock => writeln!(self.f, "mathunlock"),
             Op::PackLock => writeln!(self.f, "packlock"),
             Op::PackUnlock => writeln!(self.f, "packunlock"),
-            Op::GridCoord { axis } => writeln!(
-                self.f,
-                "{} = grid.{}",
-                self.name(id),
-                if axis == 0 { "x" } else { "y" }
-            ),
-            Op::Copy {
-                dst,
-                src,
-                dst_offset,
-                src_offset,
-                shape,
-                span,
-            } => writeln!(
+            Op::GridCoord { axis } => writeln!(self.f, "{} = grid.{}", self.name(id), if axis == 0 { "x" } else { "y" }),
+            Op::Copy { dst, src, dst_offset, src_offset, shape, span } => writeln!(
                 self.f,
                 "copy {},{} {} [{}]{} = {} [{}]",
                 shape[0],
@@ -780,58 +687,18 @@ impl Printer<'_, '_> {
                 self.name(dst_offset),
                 // `[.., ..]` is every core, so it is left implicit; any other
                 // span is printed because it changes which cores read.
-                if span.is_whole() {
-                    String::new()
-                } else {
-                    format!(" cores {}", self.span(span))
-                },
+                if span.is_whole() { String::new() } else { format!(" cores {}", self.span(span)) },
                 self.name(src),
                 self.name(src_offset),
             ),
-            Op::Expand {
-                src,
-                offset,
-                pages,
-                span,
-                from,
-            } => writeln!(
-                self.f,
-                "expand {} [{}] [{}] {} from {}",
-                self.name(src),
-                self.name(offset),
-                self.name(pages),
-                self.span(span),
-                self.span(from)
-            ),
-            Op::ExpandPull {
-                src,
-                offset,
-                pages,
-                span,
-                from,
-            } => writeln!(
-                self.f,
-                "expand_pull {} [{}] [{}] {} from {}",
-                self.name(src),
-                self.name(offset),
-                self.name(pages),
-                self.span(span),
-                self.span(from)
-            ),
-            Op::Roll { src, span, by } => writeln!(
-                self.f,
-                "roll {} {} by [{}, {}]",
-                self.name(src),
-                self.span(span),
-                self.name(by[0]),
-                self.name(by[1])
-            ),
-            Op::Load {
-                buffer,
-                offset,
-                shape,
-                into,
-            } => writeln!(
+            Op::Expand { src, offset, pages, span, from } => {
+                writeln!(self.f, "expand {} [{}] [{}] {} from {}", self.name(src), self.name(offset), self.name(pages), self.span(span), self.span(from))
+            }
+            Op::ExpandPull { src, offset, pages, span, from } => {
+                writeln!(self.f, "expand_pull {} [{}] [{}] {} from {}", self.name(src), self.name(offset), self.name(pages), self.span(span), self.span(from))
+            }
+            Op::Roll { src, span, by } => writeln!(self.f, "roll {} {} by [{}, {}]", self.name(src), self.span(span), self.name(by[0]), self.name(by[1])),
+            Op::Load { buffer, offset, shape, into } => writeln!(
                 self.f,
                 "load {},{} {} = {} [{}]",
                 shape[0],
@@ -842,84 +709,22 @@ impl Printer<'_, '_> {
                 self.name(buffer),
                 self.name(offset)
             ),
-            Op::Store {
-                src,
-                buffer,
-                offset,
-                shape,
-                add,
-            } => writeln!(
-                self.f,
-                "store {},{} {} [{}] {} {}",
-                shape[0],
-                shape[1],
-                self.name(buffer),
-                self.name(offset),
-                if add { "+=" } else { "=" },
-                self.name(src)
-            ),
+            Op::Store { src, buffer, offset, shape, add } => {
+                writeln!(self.f, "store {},{} {} [{}] {} {}", shape[0], shape[1], self.name(buffer), self.name(offset), if add { "+=" } else { "=" }, self.name(src))
+            }
             Op::FillCb { cb, value } => {
                 writeln!(self.f, "fill {} = {}", self.name(cb), self.name(value))
             }
-            Op::Cast { dtype, src } => writeln!(
-                self.f,
-                "{} = cast {} {}",
-                self.name(id),
-                dtype.name(),
-                self.name(src)
-            ),
-            Op::Bitcast { dtype, src } => writeln!(
-                self.f,
-                "{} = bitcast {} {}",
-                self.name(id),
-                dtype.name(),
-                self.name(src)
-            ),
-            Op::Unary { op, a } => writeln!(
-                self.f,
-                "{} = {} {}",
-                self.name(id),
-                unary_name(op),
-                self.name(a)
-            ),
+            Op::Cast { dtype, src } => writeln!(self.f, "{} = cast {} {}", self.name(id), dtype.name(), self.name(src)),
+            Op::Bitcast { dtype, src } => writeln!(self.f, "{} = bitcast {} {}", self.name(id), dtype.name(), self.name(src)),
+            Op::Unary { op, a } => writeln!(self.f, "{} = {} {}", self.name(id), unary_name(op), self.name(a)),
             Op::Transpose { src } => {
                 writeln!(self.f, "{} = transpose {}", self.name(id), self.name(src))
             }
-            Op::Binary { op, a, b } => writeln!(
-                self.f,
-                "{} = {} {} {}",
-                self.name(id),
-                binary_name(op),
-                self.name(a),
-                self.name(b)
-            ),
-            Op::AccBinary { op, acc, x } => writeln!(
-                self.f,
-                "{} = {} {} {}",
-                self.name(acc),
-                binary_name(op),
-                self.name(acc),
-                self.name(x)
-            ),
-            Op::Select {
-                cond,
-                if_true,
-                if_false,
-            } => writeln!(
-                self.f,
-                "{} = sel {} {} {}",
-                self.name(id),
-                self.name(cond),
-                self.name(if_true),
-                self.name(if_false)
-            ),
-            Op::Matmul {
-                acc,
-                a,
-                b,
-                b_transpose,
-                ..
-            } => writeln!(
+            Op::Binary { op, a, b } => writeln!(self.f, "{} = {} {} {}", self.name(id), binary_name(op), self.name(a), self.name(b)),
+            Op::AccBinary { op, acc, x } => writeln!(self.f, "{} = {} {} {}", self.name(acc), binary_name(op), self.name(acc), self.name(x)),
+            Op::Select { cond, if_true, if_false } => writeln!(self.f, "{} = sel {} {} {}", self.name(id), self.name(cond), self.name(if_true), self.name(if_false)),
+            Op::Matmul { acc, a, b, b_transpose, .. } => writeln!(
                 self.f,
                 "{} {} {} {}",
                 // The printer names the fused operand; the language does not.
@@ -930,20 +735,8 @@ impl Printer<'_, '_> {
                 self.name(a),
                 self.name(b)
             ),
-            Op::Sum { acc, x, s } => writeln!(
-                self.f,
-                "sum {} {} {}",
-                self.name(acc),
-                self.name(x),
-                self.name(s)
-            ),
-            Op::Max { acc, x, s } => writeln!(
-                self.f,
-                "max {} {} {}",
-                self.name(acc),
-                self.name(x),
-                self.name(s)
-            ),
+            Op::Sum { acc, x, s } => writeln!(self.f, "sum {} {} {}", self.name(acc), self.name(x), self.name(s)),
+            Op::Max { acc, x, s } => writeln!(self.f, "max {} {} {}", self.name(acc), self.name(x), self.name(s)),
             Op::Wait { cb, n } => writeln!(self.f, "wait {}{}", self.name(cb), pages(n)),
             Op::Reserve { cb, n } => writeln!(self.f, "reserve {}{}", self.name(cb), pages(n)),
             Op::Push { cb, n } => writeln!(self.f, "push {}{}", self.name(cb), pages(n)),
@@ -958,11 +751,7 @@ impl Printer<'_, '_> {
 /// A circular-buffer operation's page count as text: omitted when it is one page, the common
 /// case.
 fn pages(n: Dim) -> String {
-    if n == 1 {
-        String::new()
-    } else {
-        format!(" {n}")
-    }
+    if n == 1 { String::new() } else { format!(" {n}") }
 }
 
 fn literal(dtype: DType, bits: u32) -> Result<String, ttStatus> {
@@ -970,28 +759,16 @@ fn literal(dtype: DType, bits: u32) -> Result<String, ttStatus> {
         DType::I32 => Ok((bits as i32).to_string()),
         DType::F32 | DType::Tf32 => {
             let v = f32::from_bits(bits);
-            if v.fract() == 0.0 {
-                Ok(format!("{v:.1}"))
-            } else {
-                Ok(format!("{v}"))
-            }
+            if v.fract() == 0.0 { Ok(format!("{v:.1}")) } else { Ok(format!("{v}")) }
         }
         DType::Bf16 => {
             // The 16-bit element is the f32 it widens to; printing that image
             // truncates back to the same sixteen bits.
             let v = f32::from_bits((bits & 0xffff) << 16);
-            if v.fract() == 0.0 {
-                Ok(format!("{v:.1}"))
-            } else {
-                Ok(format!("{v}"))
-            }
+            if v.fract() == 0.0 { Ok(format!("{v:.1}")) } else { Ok(format!("{v}")) }
         }
-        DType::Bf8 | DType::Bf4 => Err(crate::status::internal_bug(
-            "a packed-page constant reached the printer",
-        )),
-        DType::Bool => Err(crate::status::internal_bug(
-            "a bool constant reached the printer",
-        )),
+        DType::Bf8 | DType::Bf4 => Err(crate::status::internal_bug("a packed-page constant reached the printer")),
+        DType::Bool => Err(crate::status::internal_bug("a bool constant reached the printer")),
     }
 }
 
@@ -1047,18 +824,7 @@ impl<'a> Tokens<'a> {
     fn peek_word(&mut self) -> Option<&'a str> {
         self.skip_space();
         let rest = self.rest();
-        let end = rest
-            .find(|c: char| {
-                c.is_whitespace()
-                    || c == ','
-                    || c == '['
-                    || c == ']'
-                    || c == '<'
-                    || c == '>'
-                    || c == '='
-                    || c == '.'
-            })
-            .unwrap_or(rest.len());
+        let end = rest.find(|c: char| c.is_whitespace() || c == ',' || c == '[' || c == ']' || c == '<' || c == '>' || c == '=' || c == '.').unwrap_or(rest.len());
         if end == 0 { None } else { Some(&rest[..end]) }
     }
 
@@ -1100,10 +866,7 @@ impl<'a> Tokens<'a> {
         // `TT_ERROR_VALUE_UNDEFINED` site in the parser, and it is a *program*
         // error (a name used before it is defined), never a device one.
         let Some(&id) = symbols.get(&name) else {
-            eprintln!(
-                "libskamandros: value {name:?} is used before it is defined ({} bytes into the program text)",
-                self.at
-            );
+            eprintln!("libskamandros: value {name:?} is used before it is defined ({} bytes into the program text)", self.at);
             return Err(ttStatus::TT_ERROR_VALUE_UNDEFINED);
         };
         Ok(id)
@@ -1112,9 +875,7 @@ impl<'a> Tokens<'a> {
     fn number(&mut self) -> Result<u32, ttStatus> {
         self.skip_space();
         let rest = self.rest();
-        let end = rest
-            .find(|c: char| !c.is_ascii_digit())
-            .unwrap_or(rest.len());
+        let end = rest.find(|c: char| !c.is_ascii_digit()).unwrap_or(rest.len());
         if end == 0 {
             eprintln!("libskamandros: no number at {:?}", self.rest());
             return Err(ttStatus::TT_ERROR_PARSE);
@@ -1124,34 +885,27 @@ impl<'a> Tokens<'a> {
         Ok(n)
     }
 
-    fn comma(&mut self) -> Result<(), ttStatus> {
-        self.skip_space();
-        if self.peek_char() != Some(',') {
-            eprintln!("libskamandros: no comma at {:?}", self.rest());
+    /// Expect a single punctuation character and consume it; `missing` is the
+    /// message that names it in the refusal.
+    fn expect(&mut self, c: char, missing: &str) -> Result<(), ttStatus> {
+        if self.peek_char() != Some(c) {
+            eprintln!("libskamandros: {missing} at {:?}", self.rest());
             return Err(ttStatus::TT_ERROR_PARSE);
         }
-        self.at += 1;
+        self.at += c.len_utf8();
         Ok(())
+    }
+
+    fn comma(&mut self) -> Result<(), ttStatus> {
+        self.expect(',', "no comma")
     }
 
     fn dot(&mut self) -> Result<(), ttStatus> {
-        self.skip_space();
-        if self.peek_char() != Some('.') {
-            eprintln!("libskamandros: a `.` is missing at {:?}", self.rest());
-            return Err(ttStatus::TT_ERROR_PARSE);
-        }
-        self.at += 1;
-        Ok(())
+        self.expect('.', "a `.` is missing")
     }
 
     fn eq(&mut self) -> Result<(), ttStatus> {
-        self.skip_space();
-        if self.peek_char() != Some('=') {
-            eprintln!("libskamandros: an `=` is missing at {:?}", self.rest());
-            return Err(ttStatus::TT_ERROR_PARSE);
-        }
-        self.at += 1;
-        Ok(())
+        self.expect('=', "an `=` is missing")
     }
 
     /// A `store`'s assignment: `=` overwrites the destination page, `+=` adds
@@ -1162,10 +916,7 @@ impl<'a> Tokens<'a> {
             self.at += 1;
             self.skip_space();
             if self.peek_char() != Some('=') {
-                eprintln!(
-                    "libskamandros: `+=` is missing its `=` at {:?}",
-                    self.rest()
-                );
+                eprintln!("libskamandros: `+=` is missing its `=` at {:?}", self.rest());
                 return Err(ttStatus::TT_ERROR_PARSE);
             }
             self.at += 1;
@@ -1176,29 +927,14 @@ impl<'a> Tokens<'a> {
     }
 
     fn bracket(&mut self, p: &mut Parser) -> Result<OpId, ttStatus> {
-        self.skip_space();
-        if self.peek_char() != Some('[') {
-            eprintln!("libskamandros: a `[` is missing at {:?}", self.rest());
-            return Err(ttStatus::TT_ERROR_PARSE);
-        }
-        self.at += 1;
+        self.expect('[', "a `[` is missing")?;
         let value = p.term(self)?;
-        self.skip_space();
-        if self.peek_char() != Some(']') {
-            eprintln!("libskamandros: a `]` is missing at {:?}", self.rest());
-            return Err(ttStatus::TT_ERROR_PARSE);
-        }
-        self.at += 1;
+        self.expect(']', "a `]` is missing")?;
         Ok(value)
     }
 
     fn char(&mut self, c: char) -> Result<(), ttStatus> {
-        if self.peek_char() != Some(c) {
-            eprintln!("libskamandros: no {c:?} at {:?}", self.rest());
-            return Err(ttStatus::TT_ERROR_PARSE);
-        }
-        self.at += c.len_utf8();
-        Ok(())
+        self.expect(c, &format!("no {c:?}"))
     }
 
     /// One axis of a core span: `..`, a coordinate, or `a..b`.
@@ -1248,9 +984,7 @@ impl<'a> Tokens<'a> {
             Some("i32") => Ok(DType::I32),
             Some("bool") => Ok(DType::Bool),
             other => {
-                eprintln!(
-                    "libskamandros: {other:?} is not a dtype (f32, bf16, bf8, tf32, i32, bool; bfp8 is the deprecated bf8 spelling)"
-                );
+                eprintln!("libskamandros: {other:?} is not a dtype (f32, bf16, bf8, tf32, i32, bool; bfp8 is the deprecated bf8 spelling)");
                 Err(ttStatus::TT_ERROR_PARSE)
             }
         }
@@ -1259,31 +993,16 @@ impl<'a> Tokens<'a> {
     fn literal(&mut self, dtype: DType) -> Result<u32, ttStatus> {
         let word = self.token().ok_or(ttStatus::TT_ERROR_PARSE)?;
         match dtype {
-            DType::I32 => word
-                .parse::<i32>()
-                .map(|v| v as u32)
-                .map_err(|_| ttStatus::TT_ERROR_PARSE),
-            DType::F32 => word
-                .parse::<f32>()
-                .map(|v| v.to_bits())
-                .map_err(|_| ttStatus::TT_ERROR_PARSE),
+            DType::I32 => word.parse::<i32>().map(|v| v as u32).map_err(|_| ttStatus::TT_ERROR_PARSE),
+            DType::F32 => word.parse::<f32>().map(|v| v.to_bits()).map_err(|_| ttStatus::TT_ERROR_PARSE),
             // A `tf32` page is `f32` bits in L1; only the `Src` register view
             // is truncated.
-            DType::Tf32 => word
-                .parse::<f32>()
-                .map(|v| v.to_bits())
-                .map_err(|_| ttStatus::TT_ERROR_PARSE),
+            DType::Tf32 => word.parse::<f32>().map(|v| v.to_bits()).map_err(|_| ttStatus::TT_ERROR_PARSE),
             // zyx's `bf16::from_f32`: the high half of the literal's f32 bits,
             // kept as the bf16 element itself (the op's own two bytes).
-            DType::Bf16 => word
-                .parse::<f32>()
-                .map(|v| (v.to_bits() >> 16) & 0xffff)
-                .map_err(|_| ttStatus::TT_ERROR_PARSE),
+            DType::Bf16 => word.parse::<f32>().map(|v| (v.to_bits() >> 16) & 0xffff).map_err(|_| ttStatus::TT_ERROR_PARSE),
             DType::Bf8 | DType::Bf4 => {
-                eprintln!(
-                    "libskamandros: a {} constant has no scalar form; its scale is shared by a page",
-                    dtype.name()
-                );
+                eprintln!("libskamandros: a {} constant has no scalar form; its scale is shared by a page", dtype.name());
                 Err(ttStatus::TT_ERROR_DATAPATH_DTYPE)
             }
             DType::Bool => {

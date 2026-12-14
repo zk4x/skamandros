@@ -72,9 +72,7 @@ impl Kernel {
     /// hold, and the cb operations can complete.
     pub fn verify(&self) -> Result<(), ttStatus> {
         if let Err(status) = self.check() {
-            return Err(internal_bug(format_args!(
-                "verify: a pass left a program its own parse would refuse: {status}"
-            )));
+            return Err(internal_bug(format_args!("verify: a pass left a program its own parse would refuse: {status}")));
         }
         self.check_cbs()
     }
@@ -91,9 +89,7 @@ impl Kernel {
             Err(what) => return Err(internal_bug(format_args!("verify: {what}"))),
         };
         let mut state = Fifo::default();
-        if let Err(what) =
-            walk(self, &ids, 0, ids.len(), &ends, &mut state).and_then(|()| state.section_end())
-        {
+        if let Err(what) = walk(self, &ids, 0, ids.len(), &ends, &mut state).and_then(|()| state.section_end()) {
             return Err(internal_bug(format_args!("verify: {what}")));
         }
         // The tt-lang rule, not exact balance: a cb may end holding pages —
@@ -108,9 +104,7 @@ impl Kernel {
             };
             let outstanding = pages.received - pages.acked;
             if outstanding < 0 || outstanding > depth {
-                return Err(internal_bug(format_args!(
-                    "verify: cb {cb} ends holding {outstanding} page(s), depth {depth}"
-                )));
+                return Err(internal_bug(format_args!("verify: cb {cb} ends holding {outstanding} page(s), depth {depth}")));
             }
         }
         Ok(())
@@ -147,20 +141,14 @@ impl Kernel {
                         // runtime count, which spins for 2^32-1 trips. Refuse
                         // it however small the negative is.
                         let trips = parent.saturating_mul(u64::from(n as u32));
-                        return Err(format!(
-                            "loop path {} has {trips} trips: bound {n} is negative",
-                            loop_path(&open, i, folded)
-                        ));
+                        return Err(format!("loop path {} has {trips} trips: bound {n} is negative", loop_path(&open, i, folded)));
                     }
                     let trips = match folded {
                         Some(n) => parent.saturating_mul(n as u32 as u64),
                         None => parent,
                     };
                     if trips > MAX_LOOP_TRIPS {
-                        return Err(format!(
-                            "loop path {} has {trips} trips, over the {MAX_LOOP_TRIPS} ceiling",
-                            loop_path(&open, i, folded)
-                        ));
+                        return Err(format!("loop path {} has {trips} trips, over the {MAX_LOOP_TRIPS} ceiling", loop_path(&open, i, folded)));
                     }
                     open.push((i, folded, trips));
                 }
@@ -175,20 +163,14 @@ impl Kernel {
                 // negative bound above. A divisor that folds to a non-zero
                 // constant is fine, and one that does not fold is the launch's
                 // own value: leave it alone.
-                Op::Binary {
-                    op: op @ (BOp::Div | BOp::Mod),
-                    b,
-                    ..
-                } => {
+                Op::Binary { op: op @ (BOp::Div | BOp::Mod), b, .. } => {
                     if self.const_i32(b) == Some(0) {
                         let name = match op {
                             BOp::Div => "div",
                             BOp::Mod => "mod",
                             _ => unreachable!(),
                         };
-                        return Err(format!(
-                            "{name} at op {id} has a divisor that folds to zero"
-                        ));
+                        return Err(format!("{name} at op {id} has a divisor that folds to zero"));
                     }
                 }
                 _ => {}
@@ -234,9 +216,7 @@ grid 1,1
 endloop
 ";
         let k = Kernel::parse(PROGRAM).expect("parses");
-        let what = k
-            .scan_loops(&ids(&k))
-            .expect_err("a -1 bound must be refused");
+        let what = k.scan_loops(&ids(&k)).expect_err("a -1 bound must be refused");
         assert!(what.contains("-1"), "{what}");
         assert!(what.contains("4294967295"), "{what}");
         assert!(what.contains("loop path"), "{what}");
@@ -296,8 +276,7 @@ endloop
 endloop
 ";
         let k = Kernel::parse(PROGRAM).expect("parses");
-        k.scan_loops(&ids(&k))
-            .expect("480 trips is inside the ceiling");
+        k.scan_loops(&ids(&k)).expect("480 trips is inside the ceiling");
         k.verify().expect("the nest verifies");
     }
 
@@ -309,8 +288,7 @@ endloop
         for (k_blocks, n_tiles) in [(160usize, 192usize), (160, 1024)] {
             let text = reference_program(k_blocks, n_tiles);
             let k = Kernel::parse(&text).expect("the dense reference parses");
-            crate::compile::compile(&k, crate::kernel::Target::Blackhole)
-                .expect("the dense reference compiles");
+            crate::compile::compile(&k, crate::kernel::Target::Blackhole).expect("the dense reference compiles");
         }
     }
 
@@ -325,9 +303,7 @@ grid 1,1
 %q = div %x %z
 ";
         let k = Kernel::parse(PROGRAM).expect("parses");
-        let what = k
-            .scan_loops(&ids(&k))
-            .expect_err("a zero divisor must be refused");
+        let what = k.scan_loops(&ids(&k)).expect_err("a zero divisor must be refused");
         assert!(what.contains("div"), "{what}");
         assert!(what.contains("zero"), "{what}");
     }
@@ -343,8 +319,7 @@ grid 1,1
 %q = div %x %d
 ";
         let k = Kernel::parse(PROGRAM).expect("parses");
-        k.scan_loops(&ids(&k))
-            .expect("an unknown divisor is left alone");
+        k.scan_loops(&ids(&k)).expect("an unknown divisor is left alone");
         k.verify().expect("the program verifies");
     }
 }
@@ -431,15 +406,7 @@ impl Fifo {
                 }
                 if self.at(cb).available() < asked {
                     let at = self.at(cb);
-                    eprintln!(
-                        "verify: cb {} at op {} waits {asked}, available {}, received {}, acked {}, waited {}",
-                        cb.0,
-                        cb.0,
-                        at.available(),
-                        at.received,
-                        at.acked,
-                        at.waited
-                    );
+                    eprintln!("verify: cb {} at op {} waits {asked}, available {}, received {}, acked {}, waited {}", cb.0, cb.0, at.available(), at.received, at.acked, at.waited);
                     return Err("a wait asks for a page that was never pushed");
                 }
                 self.at_mut(cb).waited += asked;
@@ -507,14 +474,7 @@ impl Fifo {
 /// `ends[i]` is the matching `endloop` of the loop at `i`. A literal trip count
 /// is exact at the two ends of the iteration range; any other count walks the
 /// body once and lets the program-wide check do the proving.
-fn walk(
-    k: &Kernel,
-    ids: &[OpId],
-    from: usize,
-    to: usize,
-    ends: &[usize],
-    state: &mut Fifo,
-) -> Result<(), &'static str> {
+fn walk(k: &Kernel, ids: &[OpId], from: usize, to: usize, ends: &[usize], state: &mut Fifo) -> Result<(), &'static str> {
     let mut i = from;
     while i < to {
         if let Op::VirtLoop { bound, .. } = *k.at(ids[i]) {

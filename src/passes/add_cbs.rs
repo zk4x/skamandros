@@ -54,11 +54,7 @@ impl Kernel {
         // The declarations go at the head of the program, not beside their uses: a
         // page read inside a loop can have its circular-buffer operation hoisted above that loop by
         // `sync_cbs`, and a value defined inside a loop is not visible outside it.
-        let zero = self.insert_before(
-            self.head,
-            OpKind::Virtual,
-            Op::const_op(crate::dtype::INDEX, 0),
-        );
+        let zero = self.insert_before(self.head, OpKind::Virtual, Op::const_op(crate::dtype::INDEX, 0));
         self.names.insert(zero, "zero".to_string());
         let mut n = 0usize;
         for (consumer, operand) in consumers {
@@ -74,17 +70,9 @@ impl Kernel {
             if self.is_const(value) && self.shape(value) == crate::dtype::RegShape::Scalar {
                 self.insert_before(consumer, OpKind::Virtual, Op::FillCb { cb, value });
             } else {
-                self.insert_before(
-                    consumer,
-                    OpKind::Virtual,
-                    Op::store(value, cb, zero, [32, 32], false),
-                );
+                self.insert_before(consumer, OpKind::Virtual, Op::store(value, cb, zero, [32, 32], false));
             }
-            let load = self.insert_before(
-                consumer,
-                OpKind::Virtual,
-                Op::load(cb, zero, [32, 32], None),
-            );
+            let load = self.insert_before(consumer, OpKind::Virtual, Op::load(cb, zero, [32, 32], None));
             self.names.insert(load, format!("page{n}"));
             n += 1;
             let mut replaced = false;

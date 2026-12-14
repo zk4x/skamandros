@@ -42,11 +42,7 @@ fn is_math(k: &Kernel, id: OpId, op: &Op) -> bool {
         Op::Matmul { .. } | Op::Sum { .. } | Op::Max { .. } => true,
         Op::Store { buffer, .. } => matches!(*k.at(buffer), Op::Acc { .. }),
         Op::FillCb { .. } => true,
-        Op::Cast { .. }
-        | Op::Unary { .. }
-        | Op::Binary { .. }
-        | Op::Select { .. }
-        | Op::Transpose { .. } => k.shape(id) == crate::dtype::RegShape::Tile,
+        Op::Cast { .. } | Op::Unary { .. } | Op::Binary { .. } | Op::Select { .. } | Op::Transpose { .. } => k.shape(id) == crate::dtype::RegShape::Tile,
         _ => false,
     }
 }
@@ -70,14 +66,7 @@ fn is_branch(k: &Kernel, bound: OpId) -> bool {
     if let Op::Cast { src, .. } = *k.at(bound) {
         return matches!(
             *k.at(src),
-            Op::Binary {
-                op: crate::dtype::BOp::Cmplt
-                    | crate::dtype::BOp::Cmpgt
-                    | crate::dtype::BOp::Cmpge
-                    | crate::dtype::BOp::Eq
-                    | crate::dtype::BOp::NotEq,
-                ..
-            }
+            Op::Binary { op: crate::dtype::BOp::Cmplt | crate::dtype::BOp::Cmpgt | crate::dtype::BOp::Cmpge | crate::dtype::BOp::Eq | crate::dtype::BOp::NotEq, .. }
         );
     }
     false
@@ -155,9 +144,7 @@ impl Kernel {
                         close(&mut state, id, &mut edits);
                     }
                     let Some(start) = loops.pop() else {
-                        return Err(crate::status::internal_bug(
-                            "lock_dst: an end-of-loop has no open loop",
-                        ));
+                        return Err(crate::status::internal_bug("lock_dst: an end-of-loop has no open loop"));
                     };
                     // A cone that started inside the body is acquired once per
                     // enclosing section, before the body, not once per iteration:

@@ -72,11 +72,7 @@ pub fn compile_uncached(k: &Kernel, target: crate::kernel::Target) -> Result<Mod
 
 /// [`compile_uncached`] with the round-trip elision on or off.
 
-fn compile_pruned(
-    k: &Kernel,
-    target: crate::kernel::Target,
-    elide: bool,
-) -> Result<Module, ttStatus> {
+fn compile_pruned(k: &Kernel, target: crate::kernel::Target, elide: bool) -> Result<Module, ttStatus> {
     // One value, edited in place by one pass after another. The order is the
     // one that is correct: the text program is pruned, written out, unfolded,
     // fused, given its movers and its residency; then, once nothing above
@@ -121,11 +117,9 @@ fn compile_pruned(
         eprintln!("--- virtual kernel ---\n{k}");
     }
     let base = tt_isa::arch::blackhole::l1::KERNEL_CONFIG.base;
-    let mut block = u32::try_from(tt_isa::arch::blackhole::l1::KERNEL_CONFIG_MIN)
-        .map_err(|_| ttStatus::TT_ERROR_L1_ARENA)?;
+    let mut block = u32::try_from(tt_isa::arch::blackhole::l1::KERNEL_CONFIG_MIN).map_err(|_| ttStatus::TT_ERROR_L1_ARENA)?;
     for _ in 0..16 {
-        let data_base =
-            u32::try_from(base + u64::from(block)).map_err(|_| ttStatus::TT_ERROR_L1_ARENA)?;
+        let data_base = u32::try_from(base + u64::from(block)).map_err(|_| ttStatus::TT_ERROR_L1_ARENA)?;
         let mut machine = k.clone();
         machine.lower_at_for(data_base, target)?;
         let dst_dump = std::env::var_os("SKAM_DST_TRACE").is_some();
@@ -140,13 +134,7 @@ fn compile_pruned(
         // the artifact a store/wait/reserve/push placement question is read
         // from, host-side, without a card.
         if std::env::var_os("SKAM_MIR").is_some() {
-            for core in [
-                crate::kernel::Core::Reader,
-                crate::kernel::Core::Unpack,
-                crate::kernel::Core::Math,
-                crate::kernel::Core::Pack,
-                crate::kernel::Core::Writer,
-            ] {
+            for core in [crate::kernel::Core::Reader, crate::kernel::Core::Unpack, crate::kernel::Core::Math, crate::kernel::Core::Pack, crate::kernel::Core::Writer] {
                 eprintln!("=== {core:?} ===");
                 for (i, op) in machine.stream(core).enumerate() {
                     eprintln!("{i:4}: {op:?}");
@@ -196,27 +184,13 @@ fn compile_pruned(
                 p.cores[1].len().max(p.silicon_cores[1].len()),
                 p.cores[2].len().max(p.silicon_cores[2].len()),
             ],
-            ModulePrograms::Quasar(q) => [
-                q.reader.len(),
-                q.writer.len(),
-                q.unpack.len(),
-                q.math.len(),
-                q.pack.len(),
-                0,
-            ],
+            ModulePrograms::Quasar(q) => [q.reader.len(), q.writer.len(), q.unpack.len(), q.math.len(), q.pack.len(), 0],
         };
-        let needed =
-            crate::device::program_block_bytes(&lengths, module.args_words)?.next_multiple_of(64);
+        let needed = crate::device::program_block_bytes(&lengths, module.args_words)?.next_multiple_of(64);
         if needed == block {
             if std::env::var_os("SKAM_WORDS").is_some() {
                 let end = tt_isa::arch::blackhole::l1::DATA.end;
-                eprintln!(
-                    "program block: {} bytes ({:#x}), data arena: {} bytes ({:#x})",
-                    block,
-                    u64::from(block),
-                    end - u64::from(data_base),
-                    end - u64::from(data_base)
-                );
+                eprintln!("program block: {} bytes ({:#x}), data arena: {} bytes ({:#x})", block, u64::from(block), end - u64::from(data_base), end - u64::from(data_base));
             }
             module.hash = module_hash(&module);
             return Ok(module);
@@ -343,11 +317,7 @@ impl Kernel {
                     writer: words[4].clone(),
                     cores: [words[1].clone(), words[2].clone(), words[3].clone()],
                     tensix_cores: [tensix[1].clone(), tensix[2].clone(), tensix[3].clone()],
-                    silicon_cores: [
-                        card_words[1].clone(),
-                        card_words[2].clone(),
-                        card_words[3].clone(),
-                    ],
+                    silicon_cores: [card_words[1].clone(), card_words[2].clone(), card_words[3].clone()],
                     setup,
                 })
             }
@@ -355,23 +325,12 @@ impl Kernel {
         };
         let mut cbs: Vec<CbInfo> = self.cbs.iter().map(|(_, info)| *info).collect();
         cbs.sort_by_key(|info| info.base);
-        let iface = self
-            .cbs
-            .iter()
-            .map(|(_, info)| info.iface_entry)
-            .min()
-            .unwrap_or(0);
+        let iface = self.cbs.iter().map(|(_, info)| info.iface_entry).min().unwrap_or(0);
         let mut iface_words = Vec::with_capacity(cbs.len() * 8);
         for cb in &cbs {
-            iface_words.extend_from_slice(&crate::riscv::cb::interface(
-                cb.base,
-                cb.page_bytes.checked_mul(cb.len).unwrap_or(0),
-                cb.page_bytes,
-                cb.len,
-            )?);
+            iface_words.extend_from_slice(&crate::riscv::cb::interface(cb.base, cb.page_bytes.checked_mul(cb.len).unwrap_or(0), cb.page_bytes, cb.len)?);
         }
-        let args_words =
-            crate::passes::mover::ARG_HEAD as u32 + module_params_words(&self.launch_params);
+        let args_words = crate::passes::mover::ARG_HEAD as u32 + module_params_words(&self.launch_params);
         let mcast_base = self.mcast.first().map_or(0, |site| site.base);
         // Where a bulk host transfer may stage on this module's tiles: after the
         // last region `plan_cbs` placed, never at a fixed arena floor. The floor
@@ -388,20 +347,13 @@ impl Kernel {
         // queued generation and its done word. The floor costs
         // nothing -- it only moves a region that was never allowed to be that low.
         let ring_at = crate::device::ring_base();
-        let ring_end = ring_at
-            + u64::from(crate::device::ring_bytes(
-                crate::device::RING_MAX_ARGS_WORDS,
-            ));
+        let ring_end = ring_at + u64::from(crate::device::ring_bytes(crate::device::RING_MAX_ARGS_WORDS));
         let staging_at = crate::passes::alloc::staging_base(planned_end).max(ring_end);
-        debug_assert!(
-            staging_at >= ring_end,
-            "the staging base {staging_at:#x} is inside the device-wide ring [{ring_at:#x}, {ring_end:#x})"
-        );
+        debug_assert!(staging_at >= ring_end, "the staging base {staging_at:#x} is inside the device-wide ring [{ring_at:#x}, {ring_end:#x})");
         // The staging base may not reach into the module's planned bytes: refused
         // by name rather than run, so a future fixed address or a plan that places
         // a region after the l1_semaphore fails here instead of on a tile.
-        let aligned_end = u64::from(planned_end).div_ceil(u64::from(crate::passes::alloc::ALIGN))
-            * u64::from(crate::passes::alloc::ALIGN);
+        let aligned_end = u64::from(planned_end).div_ceil(u64::from(crate::passes::alloc::ALIGN)) * u64::from(crate::passes::alloc::ALIGN);
         if staging_at < aligned_end {
             let status = ttStatus::TT_ERROR_L1_ARENA;
             eprintln!(
@@ -415,18 +367,13 @@ impl Kernel {
         let top = tt_isa::arch::blackhole::l1::DATA.end;
         if staging_at > top {
             let status = ttStatus::TT_ERROR_L1_ARENA;
-            eprintln!(
-                "libskamandros: {status}: this module's plan ends at {planned_end:#x}, so its host-DMA staging base {staging_at:#x} is above the top of L1 {top:#x}"
-            );
+            eprintln!("libskamandros: {status}: this module's plan ends at {planned_end:#x}, so its host-DMA staging base {staging_at:#x} is above the top of L1 {top:#x}");
             return Err(status);
         }
         let staging_bytes = top - staging_at;
         let Ok(staging_bytes) = u32::try_from(staging_bytes) else {
             let status = ttStatus::TT_ERROR_L1_ARENA;
-            eprintln!(
-                "libskamandros: {status}: the host-DMA staging region [{staging_at:#x}, {top:#x}) does not fit the {} bytes a staging field holds",
-                top - staging_at
-            );
+            eprintln!("libskamandros: {status}: the host-DMA staging region [{staging_at:#x}, {top:#x}) does not fit the {} bytes a staging field holds", top - staging_at);
             return Err(status);
         };
         let mut module = Module {
@@ -437,8 +384,7 @@ impl Kernel {
             mcast_base,
             mcast_sites: self.mcast.len() as u32,
             coords: self.coords,
-            program_area: u32::try_from(tt_isa::arch::blackhole::l1::KERNEL_CONFIG.base)
-                .map_err(|_| ttStatus::TT_ERROR_PROGRAM_AREA_SIZE)?,
+            program_area: u32::try_from(tt_isa::arch::blackhole::l1::KERNEL_CONFIG.base).map_err(|_| ttStatus::TT_ERROR_PROGRAM_AREA_SIZE)?,
             program_end,
             staging_at: staging_at as u32,
             staging_bytes,
@@ -451,16 +397,8 @@ impl Kernel {
         };
         module.hash = module_hash(&module);
         let empty = match &module.programs {
-            ModulePrograms::Blackhole(p) => {
-                p.reader.is_empty() && p.writer.is_empty() && p.cores.iter().all(Vec::is_empty)
-            }
-            ModulePrograms::Quasar(q) => {
-                q.reader.is_empty()
-                    && q.writer.is_empty()
-                    && q.unpack.is_empty()
-                    && q.math.is_empty()
-                    && q.pack.is_empty()
-            }
+            ModulePrograms::Blackhole(p) => p.reader.is_empty() && p.writer.is_empty() && p.cores.iter().all(Vec::is_empty),
+            ModulePrograms::Quasar(q) => q.reader.is_empty() && q.writer.is_empty() && q.unpack.is_empty() && q.math.is_empty() && q.pack.is_empty(),
         };
         if empty {
             eprintln!("libskamandros: render produced no program for this module");
@@ -478,9 +416,7 @@ fn module_params_words(params: &[ParamKind]) -> u32 {
     params
         .iter()
         .map(|kind| match kind {
-            ParamKind::Tensor { .. } | ParamKind::TensorMut { .. } => {
-                crate::passes::mover::INTERLEAVED_WORDS as u32
-            }
+            ParamKind::Tensor { .. } | ParamKind::TensorMut { .. } => crate::passes::mover::INTERLEAVED_WORDS as u32,
             ParamKind::Scalar => 2,
         })
         .sum()
@@ -510,16 +446,9 @@ fn log_program(module: &Module) {
     match (&module.grid[0], &module.grid[1]) {
         (GridTerm::Const(gx), GridTerm::Const(gy)) => {
             let fingerprint = module.hash.rotate_left(17) ^ (u64::from(*gy) << 32) ^ u64::from(*gx);
-            eprintln!(
-                "libskamandros: program {fingerprint:#x} hash {:#x} grid {},{}",
-                module.hash, gx, gy
-            );
+            eprintln!("libskamandros: program {fingerprint:#x} hash {:#x} grid {},{}", module.hash, gx, gy);
         }
-        _ => eprintln!(
-            "libskamandros: program hash {:#x} grid {} (resolved at launch)",
-            module.hash,
-            grid.join(",")
-        ),
+        _ => eprintln!("libskamandros: program hash {:#x} grid {} (resolved at launch)", module.hash, grid.join(",")),
     }
 }
 
@@ -540,16 +469,8 @@ fn module_hash(module: &Module) -> u64 {
             module.coords,
         );
     }
-    let mut words: Vec<u32> = vec![
-        module.program_end,
-        module.staging_at,
-        module.staging_bytes,
-        module.iface,
-        module.params.len() as u32,
-        module.mcast_base,
-        module.mcast_sites,
-        module.coords,
-    ];
+    let mut words: Vec<u32> =
+        vec![module.program_end, module.staging_at, module.staging_bytes, module.iface, module.params.len() as u32, module.mcast_base, module.mcast_sites, module.coords];
     match &module.programs {
         ModulePrograms::Blackhole(p) => {
             for program in [&p.reader, &p.writer, &p.setup] {
@@ -591,11 +512,7 @@ pub fn parameter_kinds(k: &Kernel) -> Vec<ParamKind> {
                 // the mantissas (1088, not 1024), and `tile_bytes` is the one
                 // place that knows it.
                 let page = dtype.tile_bytes();
-                kinds.push(if mutable {
-                    ParamKind::TensorMut { page }
-                } else {
-                    ParamKind::Tensor { page }
-                });
+                kinds.push(if mutable { ParamKind::TensorMut { page } } else { ParamKind::Tensor { page } });
             }
             crate::op::Op::Variable { .. } => kinds.push(ParamKind::Scalar),
             _ => {}
@@ -623,9 +540,7 @@ impl Kernel {
                 crate::op::Op::Param { dtype, .. } => {
                     let Some(pages) = crate::passes::lower::param_pages(self, id) else {
                         let status = ttStatus::TT_ERROR_ARGUMENT;
-                        eprintln!(
-                            "libskamandros: {status}: parameter {id} has a shape whose element count does not fold, so the bytes its launch argument must hold are unknown"
-                        );
+                        eprintln!("libskamandros: {status}: parameter {id} has a shape whose element count does not fold, so the bytes its launch argument must hold are unknown");
                         return Err(status);
                     };
                     bytes.push(u64::from(pages) * u64::from(dtype.tile_bytes()));
@@ -730,12 +645,10 @@ fn param_page(k: &Kernel, offset: OpId, shape: [crate::dtype::Dim; 2]) -> Option
                 match *k.at(value) {
                     // `p * 32` is row 0 of page `p`.
                     Op::Binary { op: BOp::Mul, .. } => rows_of_page(k, value),
-                    Op::Binary { op: BOp::Div, a, b } if k.const_i32(b) == Some(32) => {
-                        Some(match k.const_i32(a) {
-                            Some(n) => Page::Const(n),
-                            None => Page::Expr(a),
-                        })
-                    }
+                    Op::Binary { op: BOp::Div, a, b } if k.const_i32(b) == Some(32) => Some(match k.const_i32(a) {
+                        Some(n) => Page::Const(n),
+                        None => Page::Expr(a),
+                    }),
                     // `p * 32 + r` with `r` inside the page.
                     Op::Binary { op: BOp::Add, a, b } => {
                         if let Some(page) = rows_of_page(k, a) {
@@ -766,10 +679,7 @@ fn param_page(k: &Kernel, offset: OpId, shape: [crate::dtype::Dim; 2]) -> Option
 /// carry the result's dependencies.
 fn written_acc(op: &crate::op::Op) -> Option<OpId> {
     match *op {
-        crate::op::Op::Matmul { acc, .. }
-        | crate::op::Op::AccBinary { acc, .. }
-        | crate::op::Op::Sum { acc, .. }
-        | crate::op::Op::Max { acc, .. } => Some(acc),
+        crate::op::Op::Matmul { acc, .. } | crate::op::Op::AccBinary { acc, .. } | crate::op::Op::Sum { acc, .. } | crate::op::Op::Max { acc, .. } => Some(acc),
         _ => None,
     }
 }
@@ -787,27 +697,14 @@ fn same_page(k: &Kernel, a: Page, b: Page) -> bool {
             return x == y;
         }
         match (k.at(a), k.at(b)) {
-            (
-                Op::Binary {
-                    op: x,
-                    a: xa,
-                    b: xb,
-                },
-                Op::Binary {
-                    op: y,
-                    a: ya,
-                    b: yb,
-                },
-            ) if x == y => same_expr(k, *xa, *ya) && same_expr(k, *xb, *yb),
+            (Op::Binary { op: x, a: xa, b: xb }, Op::Binary { op: y, a: ya, b: yb }) if x == y => same_expr(k, *xa, *ya) && same_expr(k, *xb, *yb),
             (Op::VirtLoop { bound: x, .. }, Op::VirtLoop { bound: y, .. }) => same_expr(k, *x, *y),
             _ => false,
         }
     }
     match (a, b) {
         (Page::Const(x), Page::Const(y)) => x == y,
-        (Page::Const(x), Page::Expr(y)) | (Page::Expr(y), Page::Const(x)) => {
-            k.const_i32(y) == Some(x)
-        }
+        (Page::Const(x), Page::Expr(y)) | (Page::Expr(y), Page::Const(x)) => k.const_i32(y) == Some(x),
         (Page::Expr(x), Page::Expr(y)) => same_expr(k, x, y),
     }
 }
@@ -884,8 +781,7 @@ impl Kernel {
         let report = std::env::var_os("SKAM_LOG_WRITE_READ").is_some();
         let mut accesses: Vec<Access> = Vec::new();
         let mut vals: std::collections::BTreeMap<OpId, Deps> = std::collections::BTreeMap::new();
-        let mut locs: std::collections::BTreeMap<(OpId, Page), Deps> =
-            std::collections::BTreeMap::new();
+        let mut locs: std::collections::BTreeMap<(OpId, Page), Deps> = std::collections::BTreeMap::new();
         // A cb page written and read at *non-constant* page indices, each in its own
         // loop, cannot be matched page-by-page: the two loops have different
         // induction operands, so `(buffer, page)` never lines up even though both
@@ -894,18 +790,11 @@ impl Kernel {
         // Only run-time-page loads consult it, so a constant-page access keeps its
         // exact dependency; the extra edges can only *add* a dependency, which is
         // the direction the check needs to prove ordering.
-        let mut dyn_locs: std::collections::BTreeMap<OpId, Deps> =
-            std::collections::BTreeMap::new();
+        let mut dyn_locs: std::collections::BTreeMap<OpId, Deps> = std::collections::BTreeMap::new();
         let mut loop_stack: Vec<OpId> = Vec::new();
 
-        let deps_of = |vals: &std::collections::BTreeMap<OpId, Deps>, id: OpId| -> Deps {
-            vals.get(&id).cloned().unwrap_or_default()
-        };
-        let loc_of = |locs: &std::collections::BTreeMap<(OpId, Page), Deps>,
-                      dyn_locs: &std::collections::BTreeMap<OpId, Deps>,
-                      buffer: OpId,
-                      page: Page|
-         -> Deps {
+        let deps_of = |vals: &std::collections::BTreeMap<OpId, Deps>, id: OpId| -> Deps { vals.get(&id).cloned().unwrap_or_default() };
+        let loc_of = |locs: &std::collections::BTreeMap<(OpId, Page), Deps>, dyn_locs: &std::collections::BTreeMap<OpId, Deps>, buffer: OpId, page: Page| -> Deps {
             let mut d = locs.get(&(buffer, page)).cloned().unwrap_or_default();
             if matches!(page, Page::Expr(_)) {
                 if let Some(extra) = dyn_locs.get(&buffer) {
@@ -921,14 +810,7 @@ impl Kernel {
                 Op::VirtEndLoop => {
                     loop_stack.pop();
                 }
-                Op::Copy {
-                    dst,
-                    src,
-                    dst_offset,
-                    src_offset,
-                    shape,
-                    ..
-                } => {
+                Op::Copy { dst, src, dst_offset, src_offset, shape, .. } => {
                     let dst_page = param_page(self, dst_offset, shape);
                     let src_page = param_page(self, src_offset, shape);
                     let src_deps = if let (true, Some(page)) = (self.is_param(src), src_page) {
@@ -942,14 +824,7 @@ impl Kernel {
                                 dyn_locs.entry(dst).or_default().extend(d.iter().copied());
                             }
                         }
-                        accesses.push(Access {
-                            at,
-                            kind: Kind::Read,
-                            param: src,
-                            page,
-                            loops: loop_stack.clone(),
-                            deps: Deps::new(),
-                        });
+                        accesses.push(Access { at, kind: Kind::Read, param: src, page, loops: loop_stack.clone(), deps: Deps::new() });
                         d
                     } else if let (true, Some(page)) = (self.is_buffer(src), src_page) {
                         loc_of(&locs, &dyn_locs, src, page)
@@ -959,29 +834,13 @@ impl Kernel {
                     if let (true, Some(page)) = (self.is_buffer(dst), dst_page) {
                         locs.insert((dst, page), src_deps.clone());
                         if matches!(page, Page::Expr(_)) {
-                            dyn_locs
-                                .entry(dst)
-                                .or_default()
-                                .extend(src_deps.iter().copied());
+                            dyn_locs.entry(dst).or_default().extend(src_deps.iter().copied());
                         }
                     } else if let (true, Some(page)) = (self.is_param(dst), dst_page) {
-                        accesses.push(Access {
-                            at,
-                            kind: Kind::Write,
-                            param: dst,
-                            page,
-                            loops: loop_stack.clone(),
-                            deps: src_deps,
-                        });
+                        accesses.push(Access { at, kind: Kind::Write, param: dst, page, loops: loop_stack.clone(), deps: src_deps });
                     }
                 }
-                Op::Store {
-                    src,
-                    buffer,
-                    offset,
-                    shape,
-                    ..
-                } => {
+                Op::Store { src, buffer, offset, shape, .. } => {
                     let page = param_page(self, offset, shape);
                     if let (true, Some(page)) = (self.is_buffer(buffer), page) {
                         let d = deps_of(&vals, src);
@@ -990,35 +849,16 @@ impl Kernel {
                             dyn_locs.entry(buffer).or_default().extend(d);
                         }
                     } else if let (true, Some(page)) = (self.is_param(buffer), page) {
-                        accesses.push(Access {
-                            at,
-                            kind: Kind::Write,
-                            param: buffer,
-                            page,
-                            loops: loop_stack.clone(),
-                            deps: deps_of(&vals, src),
-                        });
+                        accesses.push(Access { at, kind: Kind::Write, param: buffer, page, loops: loop_stack.clone(), deps: deps_of(&vals, src) });
                     }
                 }
-                Op::Load {
-                    buffer,
-                    offset,
-                    shape,
-                    ..
-                } => {
+                Op::Load { buffer, offset, shape, .. } => {
                     let page = param_page(self, offset, shape);
                     if let (true, Some(page)) = (self.is_param(buffer), page) {
                         let mut d = Deps::new();
                         d.insert((buffer, page, at));
                         vals.insert(at, d);
-                        accesses.push(Access {
-                            at,
-                            kind: Kind::Read,
-                            param: buffer,
-                            page,
-                            loops: loop_stack.clone(),
-                            deps: Deps::new(),
-                        });
+                        accesses.push(Access { at, kind: Kind::Read, param: buffer, page, loops: loop_stack.clone(), deps: Deps::new() });
                     } else if let (true, Some(page)) = (self.is_buffer(buffer), page) {
                         let d = loc_of(&locs, &dyn_locs, buffer, page);
                         vals.insert(at, d);
@@ -1086,13 +926,7 @@ impl Kernel {
             None
         };
 
-        let name = |param: OpId| {
-            self.names
-                .get(&param)
-                .map(String::as_str)
-                .map(|name| format!("%{name}"))
-                .unwrap_or_else(|| format!("%{param}"))
-        };
+        let name = |param: OpId| self.names.get(&param).map(String::as_str).map(|name| format!("%{name}")).unwrap_or_else(|| format!("%{param}"));
         let ordinal = |param: OpId| -> u32 {
             let mut n = 0u32;
             for (id, op) in self.ops() {
@@ -1113,10 +947,7 @@ impl Kernel {
                 }
                 if let Some(loop_op) = read_after_write(w, r) {
                     if report {
-                        eprintln!(
-                            "libskamandros: write@{} read@{} param {} page {:?} loop {loop_op:?}",
-                            w.at, r.at, w.param, w.page
-                        );
+                        eprintln!("libskamandros: write@{} read@{} param {} page {:?} loop {loop_op:?}", w.at, r.at, w.param, w.page);
                     }
                     let status = ttStatus::TT_ERROR_PARAM_WRITE_READ;
                     eprintln!(
@@ -1126,9 +957,7 @@ impl Kernel {
                         w.param,
                         match loop_op {
                             None => String::new(),
-                            Some(id) => format!(
-                                " (both inside loop {id:?}, whose page does not move with the induction, so trip i's write precedes trip i+1's read)"
-                            ),
+                            Some(id) => format!(" (both inside loop {id:?}, whose page does not move with the induction, so trip i's write precedes trip i+1's read)"),
                         },
                         w = w.at,
                         r = r.at,
@@ -1138,14 +967,9 @@ impl Kernel {
                 // Read then write: legal only when the write's value comes from
                 // that read, i.e. the cb circular-buffer operation chain orders them.
                 if w.at > r.at {
-                    let sourced = w.deps.iter().any(|&(param, page, read_at)| {
-                        param == r.param && (same_page(self, page, r.page) || read_at >= r.at)
-                    });
+                    let sourced = w.deps.iter().any(|&(param, page, read_at)| param == r.param && (same_page(self, page, r.page) || read_at >= r.at));
                     if report {
-                        eprintln!(
-                            "libskamandros: read@{} write@{} param {} page {:?} sourced {sourced}",
-                            r.at, w.at, w.param, w.page
-                        );
+                        eprintln!("libskamandros: read@{} write@{} param {} page {:?} sourced {sourced}", r.at, w.at, w.param, w.page);
                     }
                     if !sourced {
                         let status = ttStatus::TT_ERROR_PARAM_WRITE_READ;
@@ -1213,19 +1037,12 @@ pub fn grid_terms(k: &Kernel) -> Result<[GridTerm; 2], ttStatus> {
 /// the launch's argument, and anything else is refused.
 fn term(k: &Kernel, value: crate::kernel::OpId) -> Result<GridTerm, ttStatus> {
     if let Some(n) = k.const_i32(value) {
-        return u32::try_from(n)
-            .map(GridTerm::Const)
-            .map_err(|_| ttStatus::TT_ERROR_GRID);
+        return u32::try_from(n).map(GridTerm::Const).map_err(|_| ttStatus::TT_ERROR_GRID);
     }
     if matches!(*k.at(value), crate::op::Op::Variable { .. }) {
         let ordinal = k
             .ops()
-            .filter(|(_, op)| {
-                matches!(
-                    **op,
-                    crate::op::Op::Param { .. } | crate::op::Op::Variable { .. }
-                )
-            })
+            .filter(|(_, op)| matches!(**op, crate::op::Op::Param { .. } | crate::op::Op::Variable { .. }))
             .position(|(id, _)| id == value)
             .ok_or(ttStatus::TT_ERROR_GRID)?;
         return Ok(GridTerm::Param(ordinal as u32));
@@ -1326,24 +1143,11 @@ copy 32,32 %out [0] = %bo [0]
     fn the_staging_region_begins_after_the_module_s_plan() {
         use tt_isa::arch::blackhole::l1;
         let module = compiled(COPY);
-        assert_eq!(
-            u64::from(module.staging_at) % 64,
-            0,
-            "the staging base is 64-byte aligned, as the movers' congruence check requires"
-        );
-        assert_eq!(
-            u64::from(module.staging_at) + u64::from(module.staging_bytes),
-            l1::DATA.end,
-            "the staging region runs to the top of L1"
-        );
+        assert_eq!(u64::from(module.staging_at) % 64, 0, "the staging base is 64-byte aligned, as the movers' congruence check requires");
+        assert_eq!(u64::from(module.staging_at) + u64::from(module.staging_bytes), l1::DATA.end, "the staging region runs to the top of L1");
         for cb in &module.cbs {
             let end = u64::from(cb.base) + u64::from(cb.page_bytes) * u64::from(cb.len);
-            assert!(
-                end <= u64::from(module.staging_at),
-                "cb at {:#x} ends at {end:#x}, inside the staging region at {:#x}",
-                cb.base,
-                module.staging_at
-            );
+            assert!(end <= u64::from(module.staging_at), "cb at {:#x} ends at {end:#x}, inside the staging region at {:#x}", cb.base, module.staging_at);
         }
         let table = crate::riscv::cb::COUNT * crate::riscv::cb::STRIDE;
         assert!(
@@ -1358,12 +1162,7 @@ copy 32,32 %out [0] = %bo [0]
             module.staging_at,
             module.program_end
         );
-        assert!(
-            u64::from(module.staging_at) < l1::DATA.end,
-            "the staging base {:#x} is below the top of L1 {:#x}",
-            module.staging_at,
-            l1::DATA.end
-        );
+        assert!(u64::from(module.staging_at) < l1::DATA.end, "the staging base {:#x} is below the top of L1 {:#x}", module.staging_at, l1::DATA.end);
     }
 
     /// A `Bf8` page is a `Src` operand the Matrix Unit reads, never a `Dst`
@@ -1387,24 +1186,16 @@ copy 32,32 %out [0] = %bo [0]
     /// this program's card path and no assertion here covers it.
     #[test]
     fn a_bfp8_gather_page_is_a_src_operand() {
-        for (name, text) in [
-            ("gather", include_str!("../programs/bfp8_gather.ir")),
-            ("gemm", include_str!("../programs/bfp8_gemm.ir")),
-        ] {
+        for (name, text) in [("gather", include_str!("../programs/bfp8_gather.ir")), ("gemm", include_str!("../programs/bfp8_gemm.ir"))] {
             let k = Kernel::parse(text).expect("the program parses");
-            compile_uncached(&k, crate::kernel::Target::Blackhole)
-                .expect("the program compiles for Blackhole");
+            compile_uncached(&k, crate::kernel::Target::Blackhole).expect("the program compiles for Blackhole");
             let m = lowered(text);
             let mut src_unpacks = 0;
             let mut dst_unpacks = 0;
             let mut mvmuls = 0;
             for (_, op) in m.iter() {
                 match op {
-                    crate::kernel::Op::UnpackConfig {
-                        to_src,
-                        dtype: crate::dtype::DType::Bf8,
-                        ..
-                    } => {
+                    crate::kernel::Op::UnpackConfig { to_src, dtype: crate::dtype::DType::Bf8, .. } => {
                         if *to_src {
                             src_unpacks += 1;
                         } else {
@@ -1415,14 +1206,8 @@ copy 32,32 %out [0] = %bo [0]
                     _ => {}
                 }
             }
-            assert!(
-                src_unpacks > 0,
-                "{name}: the bf8 page is never unpacked into `Src`"
-            );
-            assert_eq!(
-                dst_unpacks, 0,
-                "{name}: the bf8 page is unpacked into `Dst`, which the encoder refuses"
-            );
+            assert!(src_unpacks > 0, "{name}: the bf8 page is never unpacked into `Src`");
+            assert_eq!(dst_unpacks, 0, "{name}: the bf8 page is unpacked into `Dst`, which the encoder refuses");
             assert!(mvmuls > 0, "{name}: no `MVMUL` reads the bf8 `Src` operand");
         }
     }
@@ -1437,17 +1222,12 @@ copy 32,32 %out [0] = %bo [0]
     fn a_bf4_gemm_page_is_a_src_operand_and_never_a_dst_unpack() {
         const TEXT: &str = include_str!("../programs/bf4_gemm.ir");
         let k = Kernel::parse(TEXT).expect("the program parses");
-        compile_uncached(&k, crate::kernel::Target::Blackhole)
-            .expect("the program compiles for Blackhole");
+        compile_uncached(&k, crate::kernel::Target::Blackhole).expect("the program compiles for Blackhole");
         let m = lowered(TEXT);
         let (mut src_unpacks, mut dst_unpacks, mut mvmuls) = (0, 0, 0);
         for (_, op) in m.iter() {
             match op {
-                crate::kernel::Op::UnpackConfig {
-                    to_src,
-                    dtype: crate::dtype::DType::Bf4,
-                    ..
-                } => {
+                crate::kernel::Op::UnpackConfig { to_src, dtype: crate::dtype::DType::Bf4, .. } => {
                     if *to_src {
                         src_unpacks += 1;
                     } else {
@@ -1459,16 +1239,10 @@ copy 32,32 %out [0] = %bo [0]
             }
         }
         assert!(src_unpacks > 0, "the bf4 page is never unpacked into `Src`");
-        assert_eq!(
-            dst_unpacks, 0,
-            "the bf4 page is unpacked into `Dst`, which the encoder refuses"
-        );
+        assert_eq!(dst_unpacks, 0, "the bf4 page is unpacked into `Dst`, which the encoder refuses");
         assert!(mvmuls > 0, "no `MVMUL` reads the bf4 `Src` operand");
         let page = crate::dtype::DType::Bf4.tile_bytes();
-        assert_eq!(
-            page, 512,
-            "a bf4 page is the 512-byte block, no exp section"
-        );
+        assert_eq!(page, 512, "a bf4 page is the 512-byte block, no exp section");
     }
 
     /// The machine program after the virtual passes and the lowering, without
@@ -1510,22 +1284,9 @@ copy 32,32 %out [0] = %bo [0]
         use crate::riscv::reg;
         use tt_isa::arch::blackhole::noc::niu;
         let module = compiled(COPY);
-        let seed = |words: &[u32], counter: u64| {
-            words
-                .iter()
-                .filter(|word| **word == crate::riscv::lw(reg::S5, reg::T5, counter as i32))
-                .count()
-        };
-        assert_eq!(
-            seed(&module.blackhole().writer, niu::WR_ACK_RECEIVED),
-            1,
-            "the writer's ack count is seeded once"
-        );
-        assert_eq!(
-            seed(&module.blackhole().reader, niu::RD_RESP_RECEIVED),
-            1,
-            "the reader's issued-read count is seeded once"
-        );
+        let seed = |words: &[u32], counter: u64| words.iter().filter(|word| **word == crate::riscv::lw(reg::S5, reg::T5, counter as i32)).count();
+        assert_eq!(seed(&module.blackhole().writer, niu::WR_ACK_RECEIVED), 1, "the writer's ack count is seeded once");
+        assert_eq!(seed(&module.blackhole().reader, niu::RD_RESP_RECEIVED), 1, "the reader's issued-read count is seeded once");
     }
 
     /// The writer drains before every cb pop, and every drain has a marked
@@ -1537,14 +1298,8 @@ copy 32,32 %out [0] = %bo [0]
         use tt_isa::arch::blackhole::noc::niu::{RESP_MARKED, initiator};
         let m = lowered(COPY);
         let ops: Vec<Op> = m.stream(Core::Writer).collect();
-        let pops = ops
-            .iter()
-            .filter(|op| matches!(op, Op::CbPop { .. }))
-            .count();
-        let barriers = ops
-            .iter()
-            .filter(|op| matches!(op, Op::NiuWritesFlushed { .. }))
-            .count();
+        let pops = ops.iter().filter(|op| matches!(op, Op::CbPop { .. })).count();
+        let barriers = ops.iter().filter(|op| matches!(op, Op::NiuWritesFlushed { .. })).count();
         assert_eq!(barriers, pops, "one write barrier per released page group");
 
         let mut issued = false;
@@ -1557,13 +1312,8 @@ copy 32,32 %out [0] = %bo [0]
                     last_li.insert(reg, value);
                 }
                 Op::Sw { value, at, .. } if at == initiator::CTRL as i32 => {
-                    let ctrl = *last_li
-                        .get(&value)
-                        .expect("the ctrl word comes from an `li`");
-                    assert!(
-                        ctrl & RESP_MARKED != 0,
-                        "the counted write is response-marked (ctrl {ctrl:#x})"
-                    );
+                    let ctrl = *last_li.get(&value).expect("the ctrl word comes from an `li`");
+                    assert!(ctrl & RESP_MARKED != 0, "the counted write is response-marked (ctrl {ctrl:#x})");
                 }
                 Op::Sw { value, at, .. } if at == initiator::CMD_CTRL as i32 => {
                     if last_li.get(&value) == Some(&1) {
@@ -1591,18 +1341,11 @@ copy 32,32 %out [0] = %bo [0]
         let blackhole = compiled(COPY);
         assert!(!quasar.reader.is_empty(), "the reader's program");
         assert!(!quasar.writer.is_empty(), "the writer's program");
-        assert_ne!(
-            blackhole.blackhole().reader,
-            quasar.reader,
-            "the request is not the same"
-        );
+        assert_ne!(blackhole.blackhole().reader, quasar.reader, "the request is not the same");
         // The Quasar request fires the read buffer through RoCC; the Blackhole
         // one stores a trigger into the initiator's block and never issues.
         let issue = tt_isa::arch::quasar::issue::cmdbuf_issue(1);
-        assert!(
-            quasar.reader.contains(&issue),
-            "the reader stages and fires its read command buffer"
-        );
+        assert!(quasar.reader.contains(&issue), "the reader stages and fires its read command buffer");
         assert!(!blackhole.blackhole().reader.contains(&issue));
     }
 
@@ -1618,14 +1361,8 @@ copy 32,32 %out [0] = %bo [0]
         assert!(!quasar.pack.is_empty(), "the pack hart's program");
         // The negation is `SFPMOV` with the sign bit inverted, pushed as the
         // rotation a Tensix word takes in a RISC-V stream.
-        let mov = tt_isa::isa::quasar::encode::sfpmov(0, 1, 1)
-            .expect("SFPMOV")
-            .ttinsn_word()
-            .expect("inline");
-        assert!(
-            quasar.math.contains(&mov),
-            "the math hart's program holds the negate"
-        );
+        let mov = tt_isa::isa::quasar::encode::sfpmov(0, 1, 1).expect("SFPMOV").ttinsn_word().expect("inline");
+        assert!(quasar.math.contains(&mov), "the math hart's program holds the negate");
     }
 
     /// A row reduce transposes through `TRNSPSRCB` on Blackhole; Quasar has no
@@ -1656,8 +1393,7 @@ load 32,32 %x = %bi [0]
 store 32,32 %bo [0] = %c
 copy 32,32 %out [0] = %bo [0]
 ";
-        let err = compile(&k_of(WIDENING_PACK), crate::kernel::Target::Quasar)
-            .expect_err("a pack with no Quasar arm is refused for a Quasar target");
+        let err = compile(&k_of(WIDENING_PACK), crate::kernel::Target::Quasar).expect_err("a pack with no Quasar arm is refused for a Quasar target");
         assert_eq!(err, crate::status::ttStatus::TT_ERROR_UNSUPPORTED);
     }
 
@@ -1676,22 +1412,16 @@ copy 32,32 %out [0] = %bo [0]
         }
         text.push_str("%out = param f32 1024\n%b = buffer f32 32,32\n%bo = buffer f32 32,32\n");
         for i in 0..N {
-            text.push_str(&format!(
-                "copy 32,32 %b [0] = %p{i} [0]\nload 32,32 %x{i} = %b [0]\n%y{i} = neg %x{i}\n"
-            ));
+            text.push_str(&format!("copy 32,32 %b [0] = %p{i} [0]\nload 32,32 %x{i} = %b [0]\n%y{i} = neg %x{i}\n"));
             if i == 0 {
                 text.push_str("%a0 = add %y0 %y0\n");
             } else {
                 text.push_str(&format!("%a{i} = add %a{} %y{i}\n", i - 1));
             }
         }
-        text.push_str(&format!(
-            "store 32,32 %bo [0] = %a{}\ncopy 32,32 %out [0] = %bo [0]\n",
-            N - 1
-        ));
+        text.push_str(&format!("store 32,32 %bo [0] = %a{}\ncopy 32,32 %out [0] = %bo [0]\n", N - 1));
         let k = Kernel::parse(&text).expect("the program parses");
-        let err = compile(&k, crate::kernel::Target::Blackhole)
-            .expect_err("1025 argument words in a 1024-word block must refuse");
+        let err = compile(&k, crate::kernel::Target::Blackhole).expect_err("1025 argument words in a 1024-word block must refuse");
         eprintln!("argument-block overrun refuses: {err}");
         assert_eq!(err, crate::status::ttStatus::TT_ERROR_TOO_MANY_PARAMETERS);
     }

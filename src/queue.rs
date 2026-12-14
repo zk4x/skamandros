@@ -59,23 +59,13 @@ pub struct Event {
 
 impl Event {
     fn running(pending: runtime::Pending) -> Self {
-        Self {
-            inner: Arc::new(Inner {
-                state: Mutex::new(State::Running(pending)),
-                signal: Condvar::new(),
-            }),
-        }
+        Self { inner: Arc::new(Inner { state: Mutex::new(State::Running(pending)), signal: Condvar::new() }) }
     }
 
     /// A `clCreateUserEvent`: unset until [`Event::set_status`].
     #[must_use]
     pub fn user() -> Self {
-        Self {
-            inner: Arc::new(Inner {
-                state: Mutex::new(State::User),
-                signal: Condvar::new(),
-            }),
-        }
+        Self { inner: Arc::new(Inner { state: Mutex::new(State::User), signal: Condvar::new() }) }
     }
 
     /// `clWaitForEvents` for one event. Idempotent and safe from several
@@ -107,11 +97,7 @@ impl Event {
             State::User => {
                 let mut state = self.state();
                 while matches!(&*state, State::User) {
-                    state = self
-                        .inner
-                        .signal
-                        .wait(state)
-                        .expect("the event has no panicking holder");
+                    state = self.inner.signal.wait(state).expect("the event has no panicking holder");
                 }
                 drop(state);
                 self.wait()
@@ -145,10 +131,7 @@ impl Event {
     }
 
     fn state(&self) -> std::sync::MutexGuard<'_, State> {
-        self.inner
-            .state
-            .lock()
-            .expect("the event has no panicking holder")
+        self.inner.state.lock().expect("the event has no panicking holder")
     }
 }
 
@@ -168,11 +151,7 @@ impl CommandQueue {
     /// other entry point does.
     pub fn new() -> Result<Self, ttStatus> {
         runtime::init()?;
-        Ok(Self {
-            state: Mutex::new(QueueState {
-                outstanding: Vec::new(),
-            }),
-        })
+        Ok(Self { state: Mutex::new(QueueState { outstanding: Vec::new() }) })
     }
 
     /// `clEnqueueNDRangeKernel`: stage and start `module` after `wait`, and
@@ -180,32 +159,20 @@ impl CommandQueue {
     /// one fills its own ring slot (`runtime::dispatch_launch`), and the card
     /// consumes them in order. An enqueue with every slot still outstanding is
     /// refused with [`ttStatus::TT_ERROR_QUEUE_FULL`].
-    pub fn enqueue_launch(
-        &self,
-        module: &crate::module::Module,
-        params: &[u64],
-        wait: &[Event],
-    ) -> Result<Event, ttStatus> {
+    pub fn enqueue_launch(&self, module: &crate::module::Module, params: &[u64], wait: &[Event]) -> Result<Event, ttStatus> {
         for event in wait {
             event.wait()?;
         }
         let pending = runtime::launch_begin(module, params)?;
         let event = Event::running(pending);
-        self.state
-            .lock()
-            .expect("the queue has no panicking holder")
-            .outstanding
-            .push(event.clone());
+        self.state.lock().expect("the queue has no panicking holder").outstanding.push(event.clone());
         Ok(event)
     }
 
     /// `clFinish`: wait for everything this queue has started, in order.
     pub fn finish(&self) -> Result<(), ttStatus> {
         let outstanding = {
-            let mut state = self
-                .state
-                .lock()
-                .expect("the queue has no panicking holder");
+            let mut state = self.state.lock().expect("the queue has no panicking holder");
             std::mem::take(&mut state.outstanding)
         };
         for event in outstanding {

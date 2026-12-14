@@ -69,11 +69,7 @@ struct LaunchTiming {
 impl LaunchTiming {
     fn new(tiles: u32) -> Self {
         let on = launch_timing_enabled();
-        Self {
-            last: on.then(std::time::Instant::now),
-            phases: Vec::new(),
-            tiles: tiles.max(1),
-        }
+        Self { last: on.then(std::time::Instant::now), phases: Vec::new(), tiles: tiles.max(1) }
     }
 
     /// Take a clock reading to hand to [`LaunchTiming::add`] later.
@@ -112,17 +108,10 @@ impl LaunchTiming {
         };
         self.add("(unaccounted)", Some(last));
         let total: std::time::Duration = self.phases.iter().map(|(_, phase)| *phase).sum();
-        let mut line = format!(
-            "launch timing {label}: {} tiles, {:.3} us total",
-            self.tiles,
-            total.as_secs_f64() * 1.0e6
-        );
+        let mut line = format!("launch timing {label}: {} tiles, {:.3} us total", self.tiles, total.as_secs_f64() * 1.0e6);
         for (name, phase) in &self.phases {
             let us = phase.as_secs_f64() * 1.0e6;
-            line.push_str(&format!(
-                ", {name} {us:.3} us ({:.3} us/tile)",
-                us / f64::from(self.tiles)
-            ));
+            line.push_str(&format!(", {name} {us:.3} us ({:.3} us/tile)", us / f64::from(self.tiles)));
         }
         eprintln!("{line}");
     }
@@ -193,11 +182,7 @@ fn quasar_stub(args: u32) -> Vec<u32> {
     let base = QUASAR_IMAGE_BASE >> 12;
     let mut words = Vec::with_capacity(6);
     words.push(crate::riscv::csrr(reg::T0, crate::riscv::MHARTID));
-    words.push(crate::riscv::slli(
-        reg::T0,
-        reg::T0,
-        QUASAR_IMAGE_STRIDE.trailing_zeros(),
-    ));
+    words.push(crate::riscv::slli(reg::T0, reg::T0, QUASAR_IMAGE_STRIDE.trailing_zeros()));
     words.push(crate::riscv::lui(reg::T1, base));
     words.push(crate::riscv::add(reg::T0, reg::T0, reg::T1));
     // `li a0, args`: the argument block, as the launch's `a0` on every other
@@ -237,11 +222,7 @@ fn quasar_finish(mut words: Vec<u32>, ack: bool) -> Vec<u32> {
 /// finishes last. `a0` and the caller-saved registers are free by then.
 fn quasar_ack() -> Vec<u32> {
     use crate::riscv::reg;
-    vec![
-        crate::riscv::lw(reg::T1, reg::ZERO, quasar_mailbox::GENERATION as i32),
-        crate::riscv::sw(reg::T1, reg::ZERO, quasar_mailbox::ACK as i32),
-        crate::riscv::jal(reg::ZERO, 0),
-    ]
+    vec![crate::riscv::lw(reg::T1, reg::ZERO, quasar_mailbox::GENERATION as i32), crate::riscv::sw(reg::T1, reg::ZERO, quasar_mailbox::ACK as i32), crate::riscv::jal(reg::ZERO, 0)]
 }
 
 /// Run a module on a Quasar: stage the two movers' images and the CB interface,
@@ -253,18 +234,10 @@ fn quasar_ack() -> Vec<u32> {
 /// waits for the generation. A module with datapath work has no Quasar program
 /// (its unpacker and packer configuration is still Blackhole's) and is refused
 /// rather than run with a program that configures the wrong registers.
-fn quasar_launch(
-    device: &mut Device,
-    module: &Module,
-    params: &[u64],
-    grid: [u32; 2],
-) -> Result<(), ttStatus> {
+fn quasar_launch(device: &mut Device, module: &Module, params: &[u64], grid: [u32; 2]) -> Result<(), ttStatus> {
     let program = module.quasar();
     if program.reader.is_empty() && program.writer.is_empty() {
-        refuse!(
-            ttStatus::TT_ERROR_EMPTY_MODULE,
-            "this Quasar program has no reader and no writer, so a launch has no movers to run"
-        );
+        refuse!(ttStatus::TT_ERROR_EMPTY_MODULE, "this Quasar program has no reader and no writer, so a launch has no movers to run");
     }
     // The logical grid the module asks for, as physical tiles, row-major. Each
     // tile runs the whole program against its own argument block: no dispatch
@@ -285,9 +258,7 @@ fn quasar_launch(
         // it, the same host-written `core_info` Blackhole's dispatch stages.
         device.forget_staged(u64::from(crate::kernel::QUASAR_CORE_INFO), 8);
         device.stage_words(u64::from(crate::kernel::QUASAR_CORE_INFO), &[*x, *y])?;
-        let args = args_for(device, module, params, grid, *tile, None)?[0]
-            .1
-            .clone();
+        let args = args_for(device, module, params, grid, *tile, None)?[0].1.clone();
         device.stage_words(u64::from(module.program_area), &args)?;
         // The last launch's harts advanced this table's counters and set the
         // ready flag, so the cached words for those ranges are not what is in L1
@@ -316,12 +287,7 @@ fn quasar_launch(
             let ack = harts.last().map(|(h, _)| *h) == Some(*hart);
             let image = quasar_finish(words.clone(), ack);
             if 4 * image.len() as u32 > QUASAR_IMAGE_STRIDE {
-                refuse!(
-                    ttStatus::TT_ERROR_PROGRAM_AREA_SIZE,
-                    "a mover's image is {} words; a Quasar image slot holds {} words",
-                    image.len(),
-                    QUASAR_IMAGE_STRIDE / 4
-                );
+                refuse!(ttStatus::TT_ERROR_PROGRAM_AREA_SIZE, "a mover's image is {} words; a Quasar image slot holds {} words", image.len(), QUASAR_IMAGE_STRIDE / 4);
             }
             device.stage_words(u64::from(*at), &image)?;
         }
@@ -329,11 +295,7 @@ fn quasar_launch(
         // until its image is staged (`MEM_TRISC0_FIRMWARE_BASE` and the 5 KiB
         // stride, `dev_mem_map.h:114-117`).
         let mut triscs: Vec<(Core, u32)> = Vec::new();
-        for (trisc, words) in [
-            (QUASAR_UNPACK_TRISC, &program.unpack),
-            (QUASAR_MATH_TRISC, &program.math),
-            (QUASAR_PACK_TRISC, &program.pack),
-        ] {
+        for (trisc, words) in [(QUASAR_UNPACK_TRISC, &program.unpack), (QUASAR_MATH_TRISC, &program.math), (QUASAR_PACK_TRISC, &program.pack)] {
             if words.is_empty() {
                 continue;
             }
@@ -424,8 +386,7 @@ fn ring_slot_at(ring: crate::device::Ring, slot: u32) -> u32 {
 /// polls for a filled slot. The record's width is the ring's (a different width
 /// installs a new ring), so the offset is fixed.
 fn ring_generation_at(ring: crate::device::Ring, slot: u32) -> u32 {
-    ring_header_at(ring, slot)
-        + crate::wire::ring_generation_offset(crate::device::slot_writer_offset(ring.args_words))
+    ring_header_at(ring, slot) + crate::wire::ring_generation_offset(crate::device::slot_writer_offset(ring.args_words))
 }
 
 /// A ring slot's done word, the last word of the slot.
@@ -455,8 +416,7 @@ const ROLE_SLOT: [u32; 3] = [3, 4, 5];
 // written by the card from the DRAM record it reads on a slot-tag change
 // (`load_module` and `slot_tag`).
 use crate::wire::{
-    DESC_DISPATCHER, DESC_FIELDS, DESC_PROGRAM_BASE, DESC_RESIDENT_HI, DESC_RESIDENT_LO,
-    DESC_RING_BASE, DESC_RING_DEPTH, DESC_RING_RPTR, DESC_RING_STRIDE, DESC_RING_WRITER_OFFSET,
+    DESC_DISPATCHER, DESC_FIELDS, DESC_PROGRAM_BASE, DESC_RESIDENT_HI, DESC_RESIDENT_LO, DESC_RING_BASE, DESC_RING_DEPTH, DESC_RING_RPTR, DESC_RING_STRIDE, DESC_RING_WRITER_OFFSET,
 };
 /// The live CB interface table's bytes ([`crate::riscv::cb`]).
 const IFACE_TABLE_BYTES: u32 = crate::riscv::cb::COUNT * crate::riscv::cb::STRIDE;
@@ -489,53 +449,28 @@ fn endpoint_of(tile: NocCoord) -> u32 {
 /// The DRAM record stores these same offsets (`crate::program_cache`): the
 /// dispatcher adds the staging base the descriptor names, so the record does
 /// not depend on where a launch stages the programs.
-pub(crate) fn program_l1_offsets(
-    module: &Module,
-    cores: &[Vec<u32>; 3],
-) -> Result<[u32; 6], ttStatus> {
-    let sizes = [
-        module.blackhole().reader.len(),
-        module.blackhole().writer.len(),
-        module.blackhole().setup.len(),
-        cores[0].len(),
-        cores[1].len(),
-        cores[2].len(),
-    ];
+pub(crate) fn program_l1_offsets(module: &Module, cores: &[Vec<u32>; 3]) -> Result<[u32; 6], ttStatus> {
+    let sizes = [module.blackhole().reader.len(), module.blackhole().writer.len(), module.blackhole().setup.len(), cores[0].len(), cores[1].len(), cores[2].len()];
     let mut at = [0u32; 6];
     let mut next = 0u32;
     for (slot, words) in at.iter_mut().zip(sizes) {
         *slot = next;
-        let bytes = u32::try_from(words)
-            .ok()
-            .and_then(|n| n.checked_mul(4))
-            .ok_or(ttStatus::TT_ERROR_PROGRAM_AREA_SIZE)?;
-        next = next
-            .checked_add(bytes)
-            .map(|end| end.div_ceil(16) * 16)
-            .ok_or(ttStatus::TT_ERROR_PROGRAM_AREA_SIZE)?;
+        let bytes = u32::try_from(words).ok().and_then(|n| n.checked_mul(4)).ok_or(ttStatus::TT_ERROR_PROGRAM_AREA_SIZE)?;
+        next = next.checked_add(bytes).map(|end| end.div_ceil(16) * 16).ok_or(ttStatus::TT_ERROR_PROGRAM_AREA_SIZE)?;
     }
     Ok(at)
 }
 
 /// The six programs' L1 slots at `base`, refusing a launch whose programs would
 /// run into the fan-out lists.
-pub(crate) fn program_slots_at(
-    module: &Module,
-    cores: &[Vec<u32>; 3],
-    base: u32,
-) -> Result<[u32; 6], ttStatus> {
+pub(crate) fn program_slots_at(module: &Module, cores: &[Vec<u32>; 3], base: u32) -> Result<[u32; 6], ttStatus> {
     let offsets = program_l1_offsets(module, cores)?;
     let end = module.program_end;
     let mut slots = [0u32; 6];
     for (slot, offset) in slots.iter_mut().zip(offsets) {
-        *slot = base
-            .checked_add(offset)
-            .ok_or(ttStatus::TT_ERROR_PROGRAM_AREA_SIZE)?;
+        *slot = base.checked_add(offset).ok_or(ttStatus::TT_ERROR_PROGRAM_AREA_SIZE)?;
         if *slot > end {
-            fail!(
-                ttStatus::TT_ERROR_PROGRAM_AREA_SIZE,
-                "a program slot at {slot:#x} passes the data arena at {end:#x}"
-            )
+            fail!(ttStatus::TT_ERROR_PROGRAM_AREA_SIZE, "a program slot at {slot:#x} passes the data arena at {end:#x}")
         }
     }
     Ok(slots)
@@ -637,22 +572,11 @@ pub fn host_dram_bytes() -> Result<u64, ttStatus> {
 /// and no string error.
 pub fn launch(module: &Module, params: &[u64]) -> Result<(), ttStatus> {
     if module.params.len() != params.len() {
-        refuse!(
-            ttStatus::TT_ERROR_ARGUMENT,
-            "the launch passed {} parameters; the module declares {}",
-            params.len(),
-            module.params.len()
-        );
+        refuse!(ttStatus::TT_ERROR_ARGUMENT, "the launch passed {} parameters; the module declares {}", params.len(), module.params.len());
     }
     let grid = resolve_grid(module, params)?;
-    if module.blackhole().reader.is_empty()
-        && module.blackhole().writer.is_empty()
-        && module.blackhole().cores.iter().all(Vec::is_empty)
-    {
-        refuse!(
-            ttStatus::TT_ERROR_UNSUPPORTED,
-            "the module has no reader, no writer and no compute program, so there is nothing to launch"
-        );
+    if module.blackhole().reader.is_empty() && module.blackhole().writer.is_empty() && module.blackhole().cores.iter().all(Vec::is_empty) {
+        refuse!(ttStatus::TT_ERROR_UNSUPPORTED, "the module has no reader, no writer and no compute program, so there is nothing to launch");
     }
     with_device(|device| {
         let started = launch_timing_enabled().then(std::time::Instant::now);
@@ -707,10 +631,7 @@ pub struct Pending {
 
 impl Pending {
     fn new(cells: Vec<Cell>) -> Self {
-        Self {
-            cells,
-            complete: Arc::new(AtomicBool::new(false)),
-        }
+        Self { cells, complete: Arc::new(AtomicBool::new(false)) }
     }
 
     /// A pending with nothing behind it: a user event.
@@ -724,13 +645,7 @@ impl Pending {
     /// A launch the dispatcher consumed from ring `slot`: its done word is where
     /// the host hears about it.
     fn slot(tile: NocCoord, at: u32, generation: u32, slot_after: u32, slot: u32) -> Self {
-        Self::new(vec![Cell::Done {
-            tile,
-            at,
-            generation,
-            slot,
-            slot_after,
-        }])
+        Self::new(vec![Cell::Done { tile, at, generation, slot, slot_after }])
     }
 
     /// Whether every started cell has reported, without waiting.
@@ -739,12 +654,7 @@ impl Pending {
             return Ok(true);
         }
         for cell in &self.cells {
-            let Cell::Done {
-                tile,
-                at,
-                generation,
-                ..
-            } = *cell;
+            let Cell::Done { tile, at, generation, .. } = *cell;
             device.select(tile);
             if device.read32_poll(u64::from(at))? != generation {
                 return Ok(false);
@@ -762,21 +672,11 @@ impl Pending {
             return Ok(());
         }
         for cell in &self.cells {
-            let Cell::Done {
-                tile,
-                at,
-                generation,
-                slot,
-                slot_after,
-            } = *cell;
+            let Cell::Done { tile, at, generation, slot, slot_after } = *cell;
             device.select(tile);
             let mb = mailbox::launch::Mailbox::b();
             if debug_enabled() {
-                eprintln!(
-                    "[launch] await: tile ({}, {}) done word {at:#x} == generation {generation}",
-                    tile.x(),
-                    tile.y(),
-                );
+                eprintln!("[launch] await: tile ({}, {}) done word {at:#x} == generation {generation}", tile.x(), tile.y(),);
                 debug_niu(device, "before");
             }
             device.await_done(mb, at, generation, Some(slot_after))?;
@@ -801,20 +701,11 @@ fn debug_niu(device: &mut Device, when: &str) {
     let reqs = niu::reqs_outstanding(crate::passes::mover::TXN);
     let outgoing = 0x0200 + (32 + crate::passes::mover::TXN.index() as u64) * 4;
     for (name, base) in [("Noc0", niu::NOC0_BASE), ("Noc1", niu::NOC1_BASE)] {
-        let acked = device
-            .read32(base + niu::WR_ACK_RECEIVED)
-            .unwrap_or(0xdead_beef);
-        let rd = device
-            .read32(base + niu::RD_RESP_RECEIVED)
-            .unwrap_or(0xdead_beef);
+        let acked = device.read32(base + niu::WR_ACK_RECEIVED).unwrap_or(0xdead_beef);
+        let rd = device.read32(base + niu::RD_RESP_RECEIVED).unwrap_or(0xdead_beef);
         let out = device.read32(base + reqs).unwrap_or(0xdead_beef);
         let going = device.read32(base + outgoing).unwrap_or(0xdead_beef);
-        eprintln!(
-            "[launch] niu {when}: {name} wr_ack {acked} rd_resp {rd} reqs_outstanding({}) {} outgoing {}",
-            crate::passes::mover::TXN.index(),
-            out & 0xFF,
-            going & 0xFF,
-        );
+        eprintln!("[launch] niu {when}: {name} wr_ack {acked} rd_resp {rd} reqs_outstanding({}) {} outgoing {}", crate::passes::mover::TXN.index(), out & 0xFF, going & 0xFF,);
     }
 }
 
@@ -839,12 +730,7 @@ pub fn pending_complete(pending: &Pending) -> Result<bool, ttStatus> {
 
 /// Start `module` without waiting for it: the staging and the generation are
 /// [`launch`]'s, and the returned [`Pending`] is its second half.
-pub fn begin(
-    device: &mut Device,
-    module: &Module,
-    params: &[u64],
-    grid: [u32; 2],
-) -> Result<Pending, ttStatus> {
+pub fn begin(device: &mut Device, module: &Module, params: &[u64], grid: [u32; 2]) -> Result<Pending, ttStatus> {
     // A device a timeout left stranded refuses before any card access; the
     // latch's only clear is a reopen (`runtime::init`).
     device.refuse_if_wedged()?;
@@ -882,13 +768,7 @@ pub fn begin(
         Ok(pending) => {
             if debug_enabled() {
                 let after = device.host_l1_bytes();
-                eprintln!(
-                    "launch: host L1 bytes {} -> {} (this launch staged {}), host DRAM bytes {}",
-                    before,
-                    after,
-                    after - before,
-                    device.host_dram_bytes(),
-                );
+                eprintln!("launch: host L1 bytes {} -> {} (this launch staged {}), host DRAM bytes {}", before, after, after - before, device.host_dram_bytes(),);
             }
             device.note_written_buffers(written, pending.clone(), module.hash);
             Ok(pending)
@@ -904,11 +784,7 @@ pub fn begin(
 /// first launch, and the launch path's `program_record` only looks it up.
 pub fn upload_module(module: &Module) -> Result<(), ttStatus> {
     with_device(|device| {
-        let cores = if device.is_simulated() {
-            &module.blackhole().cores
-        } else {
-            &module.blackhole().silicon_cores
-        };
+        let cores = if device.is_simulated() { &module.blackhole().cores } else { &module.blackhole().silicon_cores };
         device.program_record(module, cores).map(|_| ())
     })
 }
@@ -945,9 +821,7 @@ pub fn check_param_capacity(module: &Module, params: &[u64]) -> Result<(), Strin
 fn capacity_scan(device: &Device, module: &Module, params: &[u64]) -> Vec<String> {
     let mut refusals = Vec::new();
     for (index, kind) in module.params.iter().enumerate() {
-        let (crate::compile::ParamKind::Tensor { .. }
-        | crate::compile::ParamKind::TensorMut { .. }) = *kind
-        else {
+        let (crate::compile::ParamKind::Tensor { .. } | crate::compile::ParamKind::TensorMut { .. }) = *kind else {
             continue;
         };
         let Some(&declared) = module.param_bytes.get(index) else {
@@ -1006,40 +880,15 @@ mod tests {
     #[test]
     fn a_short_parameter_argument_refuses() {
         let declared = 768 * 4096; // the scan's `%po = param f32 786432`
-        assert!(
-            capacity_error(9, declared, declared, 4096).is_none(),
-            "an argument that holds the declaration launches"
-        );
-        assert!(
-            capacity_error(9, declared, declared + 4096, 4096).is_none(),
-            "a larger allocation that holds the parameter launches"
-        );
-        assert!(
-            capacity_error(9, 4096, 136, 4096).is_none(),
-            "a one-page declaration is held by a one-page allocation however small its logical shape"
-        );
-        assert!(
-            capacity_error(9, 2 * 4096, 4096 + 8, 4096).is_none(),
-            "two declared pages are held by two allocated pages"
-        );
-        let refusal = capacity_error(9, declared, 4096, 4096)
-            .expect("a one-page argument for a 768-page parameter refuses");
-        assert!(
-            refusal.contains("parameter 9"),
-            "the refusal names the parameter: {refusal}"
-        );
-        assert!(
-            refusal.contains(&format!("declares {declared} bytes")),
-            "the refusal names the declaration: {refusal}"
-        );
-        assert!(
-            refusal.contains("holds 4096 bytes"),
-            "the refusal names the argument: {refusal}"
-        );
-        assert!(
-            refusal.contains("768 of its 4096 byte pages"),
-            "the refusal names the pages: {refusal}"
-        );
+        assert!(capacity_error(9, declared, declared, 4096).is_none(), "an argument that holds the declaration launches");
+        assert!(capacity_error(9, declared, declared + 4096, 4096).is_none(), "a larger allocation that holds the parameter launches");
+        assert!(capacity_error(9, 4096, 136, 4096).is_none(), "a one-page declaration is held by a one-page allocation however small its logical shape");
+        assert!(capacity_error(9, 2 * 4096, 4096 + 8, 4096).is_none(), "two declared pages are held by two allocated pages");
+        let refusal = capacity_error(9, declared, 4096, 4096).expect("a one-page argument for a 768-page parameter refuses");
+        assert!(refusal.contains("parameter 9"), "the refusal names the parameter: {refusal}");
+        assert!(refusal.contains(&format!("declares {declared} bytes")), "the refusal names the declaration: {refusal}");
+        assert!(refusal.contains("holds 4096 bytes"), "the refusal names the argument: {refusal}");
+        assert!(refusal.contains("768 of its 4096 byte pages"), "the refusal names the pages: {refusal}");
     }
 }
 
@@ -1051,13 +900,8 @@ fn written_addresses(module: &Module, params: &[u64]) -> Vec<u64> {
     for &ordinal in &module.written {
         let index = ordinal as usize;
         match module.params.get(index) {
-            Some(crate::compile::ParamKind::Tensor { .. })
-            | Some(crate::compile::ParamKind::TensorMut { .. }) => {
-                addresses.push(
-                    *params
-                        .get(index)
-                        .expect("a written parameter has a launch argument"),
-                );
+            Some(crate::compile::ParamKind::Tensor { .. }) | Some(crate::compile::ParamKind::TensorMut { .. }) => {
+                addresses.push(*params.get(index).expect("a written parameter has a launch argument"));
             }
             Some(crate::compile::ParamKind::Scalar) => {
                 unreachable!("written_params only returns tensor parameters")
@@ -1074,19 +918,12 @@ fn resolve_grid(module: &Module, params: &[u64]) -> Result<[u32; 2], ttStatus> {
     let mut grid = [0u32; 2];
     for (axis, term) in module.grid.iter().enumerate() {
         let value = grid_eval(term, module, params)?;
-        grid[axis] = u32::try_from(value)
-            .ok()
-            .filter(|n| *n > 0)
-            .ok_or(ttStatus::TT_ERROR_GRID)?;
+        grid[axis] = u32::try_from(value).ok().filter(|n| *n > 0).ok_or(ttStatus::TT_ERROR_GRID)?;
     }
     Ok(grid)
 }
 
-fn grid_eval(
-    term: &crate::compile::GridTerm,
-    module: &Module,
-    params: &[u64],
-) -> Result<i64, ttStatus> {
+fn grid_eval(term: &crate::compile::GridTerm, module: &Module, params: &[u64]) -> Result<i64, ttStatus> {
     use crate::compile::GridTerm;
     use crate::dtype::BOp;
     let value = match term {
@@ -1094,11 +931,7 @@ fn grid_eval(
         GridTerm::Param(index) => {
             let index = *index as usize;
             if module.params.get(index) != Some(&crate::compile::ParamKind::Scalar) {
-                refuse!(
-                    ttStatus::TT_ERROR_GRID,
-                    "a grid term names parameter {index}, which is {:?}; only a scalar parameter can be a grid extent",
-                    module.params.get(index)
-                );
+                refuse!(ttStatus::TT_ERROR_GRID, "a grid term names parameter {index}, which is {:?}; only a scalar parameter can be a grid extent", module.params.get(index));
             }
             let word = *params.get(index).ok_or(ttStatus::TT_ERROR_ARGUMENT)?;
             // A scalar is an `i32`: its low word, read as one.
@@ -1113,25 +946,16 @@ fn grid_eval(
                 BOp::Mul => a.checked_mul(b).ok_or(ttStatus::TT_ERROR_GRID)?,
                 BOp::Div => a.checked_div(b).ok_or(ttStatus::TT_ERROR_GRID)?,
                 BOp::Mod => a.checked_rem(b).ok_or(ttStatus::TT_ERROR_GRID)?,
-                BOp::Pow => a
-                    .checked_pow(u32::try_from(b).map_err(|_| ttStatus::TT_ERROR_GRID)?)
-                    .ok_or(ttStatus::TT_ERROR_GRID)?,
+                BOp::Pow => a.checked_pow(u32::try_from(b).map_err(|_| ttStatus::TT_ERROR_GRID)?).ok_or(ttStatus::TT_ERROR_GRID)?,
                 BOp::Max => a.max(b),
                 BOp::Min => a.min(b),
                 BOp::BitAnd => a & b,
                 BOp::BitOr => a | b,
                 BOp::BitXor => a ^ b,
-                BOp::BitShiftLeft => a
-                    .checked_shl(u32::try_from(b).map_err(|_| ttStatus::TT_ERROR_GRID)?)
-                    .ok_or(ttStatus::TT_ERROR_GRID)?,
-                BOp::BitShiftRight => a
-                    .checked_shr(u32::try_from(b).map_err(|_| ttStatus::TT_ERROR_GRID)?)
-                    .ok_or(ttStatus::TT_ERROR_GRID)?,
+                BOp::BitShiftLeft => a.checked_shl(u32::try_from(b).map_err(|_| ttStatus::TT_ERROR_GRID)?).ok_or(ttStatus::TT_ERROR_GRID)?,
+                BOp::BitShiftRight => a.checked_shr(u32::try_from(b).map_err(|_| ttStatus::TT_ERROR_GRID)?).ok_or(ttStatus::TT_ERROR_GRID)?,
                 _ => {
-                    refuse!(
-                        ttStatus::TT_ERROR_GRID,
-                        "grid expression uses {op:?}, which has no grid evaluation"
-                    );
+                    refuse!(ttStatus::TT_ERROR_GRID, "grid expression uses {op:?}, which has no grid evaluation");
                 }
             }
         }
@@ -1145,15 +969,10 @@ fn grid_eval(
 /// tensor later (`device::Interleaved`'s tombstone), so this is the one
 /// refusal the cache could otherwise skip.
 fn tensors_live(device: &Device, module: &Module, params: &[u64]) -> bool {
-    module
-        .params
-        .iter()
-        .zip(params)
-        .all(|(kind, word)| match *kind {
-            crate::compile::ParamKind::Tensor { .. }
-            | crate::compile::ParamKind::TensorMut { .. } => device.interleaved_at(*word).is_some(),
-            crate::compile::ParamKind::Scalar => true,
-        })
+    module.params.iter().zip(params).all(|(kind, word)| match *kind {
+        crate::compile::ParamKind::Tensor { .. } | crate::compile::ParamKind::TensorMut { .. } => device.interleaved_at(*word).is_some(),
+        crate::compile::ParamKind::Scalar => true,
+    })
 }
 
 /// The two argument arrays for one tile: a DRAM endpoint is a NoC coordinate,
@@ -1177,10 +996,7 @@ fn args_for(
     let channels = device.dram_channel_ids()?;
     let tile_word = me_hi(tile);
     for (niu, args) in arrays.iter_mut() {
-        args.reserve(
-            crate::passes::mover::ARG_HEAD
-                + module.params.len() * crate::passes::mover::INTERLEAVED_WORDS,
-        );
+        args.reserve(crate::passes::mover::ARG_HEAD + module.params.len() * crate::passes::mover::INTERLEAVED_WORDS);
         // The collective tables: the sites every `expand` owns, and the
         // logical-to-physical coordinate map a rectangle or a neighbour is
         // named from. Neither depends on the tile, but both are per-tile
@@ -1200,27 +1016,15 @@ fn args_for(
         // The record tag rides in the block: the fan-out carries it to the
         // workers with the arguments, and `load_module` compares it. A Quasar
         // launch has no DRAM record and never reads these words.
-        let (record_hi, record_lo) =
-            record.map_or((0, 0), |record| (record.endpoint, record.offset as u32));
-        args.extend_from_slice(&[
-            grid[0],
-            grid[1],
-            module.iface,
-            tile_word,
-            module.mcast_base,
-            module.coords,
-            grid[0],
-            grid[1],
-        ]);
+        let (record_hi, record_lo) = record.map_or((0, 0), |record| (record.endpoint, record.offset as u32));
+        args.extend_from_slice(&[grid[0], grid[1], module.iface, tile_word, module.mcast_base, module.coords, grid[0], grid[1]]);
         debug_assert_eq!(args.len(), crate::passes::mover::ARG_RECORD_HI);
         args.push(record_hi);
         debug_assert_eq!(args.len(), crate::passes::mover::ARG_RECORD_LO);
         args.push(record_lo);
         for (index, kind) in module.params.iter().enumerate() {
             let word = params[index];
-            let (crate::compile::ParamKind::Tensor { .. }
-            | crate::compile::ParamKind::TensorMut { .. }) = *kind
-            else {
+            let (crate::compile::ParamKind::Tensor { .. } | crate::compile::ParamKind::TensorMut { .. }) = *kind else {
                 args.push(word as u32);
                 args.push(0);
                 continue;
@@ -1231,10 +1035,7 @@ fn args_for(
             // allocation; a tensor argument that is not one is refused, never
             // given a layout it does not have.
             let Some(layout) = device.interleaved_at(word) else {
-                refuse!(
-                    ttStatus::TT_ERROR_ARGUMENT,
-                    "parameter {index} is tensor address {word:#x}, which is not a live interleaved DRAM allocation (freed handles name nothing)"
-                );
+                refuse!(ttStatus::TT_ERROR_ARGUMENT, "parameter {index} is tensor address {word:#x}, which is not a live interleaved DRAM allocation (freed handles name nothing)");
             };
             // One base, the same in every channel, and the page size. The
             // bank, its endpoint and the in-bank offset are the mover's to
@@ -1246,20 +1047,11 @@ fn args_for(
     Ok(arrays)
 }
 
-fn run_begin(
-    device: &mut Device,
-    module: &Module,
-    params: &[u64],
-    grid: [u32; 2],
-) -> Result<Pending, ttStatus> {
+fn run_begin(device: &mut Device, module: &Module, params: &[u64], grid: [u32; 2]) -> Result<Pending, ttStatus> {
     // Which programs this target can run: the card writes the unpacker's
     // tile-descriptor program tail, which `ttsim` refuses, so the compiler
     // emitted both sets and the launch picks one (`Module::silicon_cores`).
-    let cores = if device.is_simulated() {
-        &module.blackhole().cores
-    } else {
-        &module.blackhole().silicon_cores
-    };
+    let cores = if device.is_simulated() { &module.blackhole().cores } else { &module.blackhole().silicon_cores };
     let compute = cores.iter().any(|words| !words.is_empty());
     let mut timing = LaunchTiming::new(grid[0] * grid[1]);
     // The programs live in DRAM, written once per module (`program_cache`).
@@ -1368,12 +1160,7 @@ fn run_begin(
             args_words,
             module.blackhole().reader.len(),
             module.blackhole().writer.len(),
-            module
-                .blackhole()
-                .cores
-                .iter()
-                .map(Vec::len)
-                .collect::<Vec<_>>(),
+            module.blackhole().cores.iter().map(Vec::len).collect::<Vec<_>>(),
             module.program_end,
         );
     }
@@ -1413,10 +1200,7 @@ fn run_begin(
     // reads the new record and points its own descriptor at the programs
     // (`firmware/src/dispatch.rs::load_module`). The slot's layout is the
     // installed ring's, so a module fits it when its argument width does.
-    let compatible = |ring: crate::device::Ring| {
-        (args_words as u32) == ring.args_words
-            && (module.mcast_sites == 0 || ring.module == fingerprint)
-    };
+    let compatible = |ring: crate::device::Ring| (args_words as u32) == ring.args_words && (module.mcast_sites == 0 || ring.module == fingerprint);
     let ring_reuse = device.ring().is_some_and(compatible);
     // Only one full installation's ring/descriptor may exist at a time. A
     // different width or grid replaces it once every queued slot has finished:
@@ -1424,9 +1208,7 @@ fn run_begin(
     // launch's go signal before it reuses a launch-message slot), so a module
     // that follows another installation is never refused.
     let ring = if ring_reuse {
-        let ring = device
-            .ring()
-            .expect("ring_reuse requires an installed ring");
+        let ring = device.ring().expect("ring_reuse requires an installed ring");
         if debug_enabled() {
             eprintln!(
                 "[launch] ring cached: dispatcher ({}, {}) base {:#x} depth {} stride {} args_words {} head {}",
@@ -1477,11 +1259,7 @@ fn run_begin(
                         "[launch] previous slot {slot}/{}: done_at {:#x} generation {generation} done {done}{}",
                         previous.depth,
                         ring_done_at(previous, slot),
-                        if generation != done {
-                            " -> awaiting the consumer"
-                        } else {
-                            ""
-                        },
+                        if generation != done { " -> awaiting the consumer" } else { "" },
                     );
                 }
                 if generation != done {
@@ -1503,9 +1281,7 @@ fn run_begin(
                     outstanding_count,
                 );
                 let started = std::time::Instant::now();
-                if let Err(status) =
-                    device.await_done(mb, ring_done_at(previous, slot), generation, None)
-                {
+                if let Err(status) = device.await_done(mb, ring_done_at(previous, slot), generation, None) {
                     eprintln!(
                         "libskamandros: {status}: module {:#x} cannot install on the ring of tile ({}, {}): slot {slot} generation {generation} was never acknowledged (done word {done}) after {:?}",
                         module.hash,
@@ -1555,23 +1331,10 @@ fn run_begin(
     // looked up in the encoded listing (`SKAM_IR=1`) as `(pc - base) / 4`, and
     // a pc window is read without grepping the instruction word.
     if std::env::var_os("SKAM_IR").is_some() {
-        let lengths = [
-            module.blackhole().reader.len(),
-            module.blackhole().writer.len(),
-            module.blackhole().setup.len(),
-            cores[0].len(),
-            cores[1].len(),
-            cores[2].len(),
-        ];
+        let lengths = [module.blackhole().reader.len(), module.blackhole().writer.len(), module.blackhole().setup.len(), cores[0].len(), cores[1].len(), cores[2].len()];
         eprintln!("--- placed programs ---");
-        for (name, (slot, len)) in ["reader", "writer", "setup", "unpack", "math", "pack"]
-            .into_iter()
-            .zip(slots.iter().zip(lengths))
-        {
-            eprintln!(
-                "{name} {slot:#x}..{:#x} ({len} words)",
-                slot + (len as u32) * 4
-            );
+        for (name, (slot, len)) in ["reader", "writer", "setup", "unpack", "math", "pack"].into_iter().zip(slots.iter().zip(lengths)) {
+            eprintln!("{name} {slot:#x}..{:#x} ({len} words)", slot + (len as u32) * 4);
         }
     }
     timing.add("slot plan", mark);
@@ -1692,8 +1455,7 @@ fn run_begin(
         device.start_executors()?;
         timing.add("tile start executors", mark);
         let mark = timing.started();
-        let [args, writer_args] =
-            args_for(device, module, params, grid, *tile, Some(&record))?.map(|(_, v)| v);
+        let [args, writer_args] = args_for(device, module, params, grid, *tile, Some(&record))?.map(|(_, v)| v);
         // The two arrays of this launch's slot: the device-wide ring.
         let slot_zero = ring_slot_at(ring, 0);
         let reader_at = slot_zero;
@@ -1716,19 +1478,7 @@ fn run_begin(
         // The whole slot header: module tag, a zero generation (written last,
         // after `RING_BASE`), and the grid the dispatcher derives its worker
         // set from.
-        device.write_words(
-            u64::from(ring_header_at(ring, 0)),
-            &[
-                record.endpoint,
-                record.offset as u32,
-                0,
-                grid[0],
-                grid[1],
-                0,
-                0,
-                0,
-            ],
-        )?;
+        device.write_words(u64::from(ring_header_at(ring, 0)), &[record.endpoint, record.offset as u32, 0, grid[0], grid[1], 0, 0, 0])?;
         // The descriptor below turns the ring on, and the tag is ordered before
         // it by the fence before `RING_BASE` below: no host poll is needed for B
         // to see the tag first.
@@ -1752,8 +1502,7 @@ fn run_begin(
         // awaited. The sim's zeroed L1 cannot show it.
         desc[DESC_RING_DEPTH as usize] = ring.depth;
         desc[DESC_RING_STRIDE as usize] = ring.stride;
-        desc[DESC_RING_WRITER_OFFSET as usize] =
-            crate::device::slot_writer_offset(args_words as u32);
+        desc[DESC_RING_WRITER_OFFSET as usize] = crate::device::slot_writer_offset(args_words as u32);
         // A fresh installation starts B's read pointer at zero: it is what
         // tells B the next slot is slot 0.
         desc[DESC_RING_RPTR as usize] = 0;
@@ -1770,10 +1519,7 @@ fn run_begin(
         // `DESC_RING_BASE`: the block is staged before the slot generations are
         // cleared and before the fence, so a ring turned on here would be read
         // against the previous process's slots.
-        debug_assert_eq!(
-            desc[DESC_RING_BASE as usize], 0,
-            "the descriptor block must not turn the ring on; the publish store does"
-        );
+        debug_assert_eq!(desc[DESC_RING_BASE as usize], 0, "the descriptor block must not turn the ring on; the publish store does");
         device.stage_words(crate::device::dump_word(0), &desc)?;
         for word in [DESC_RESIDENT_HI, DESC_RESIDENT_LO] {
             device.write32_uncached(crate::device::dump_word(word), 0)?;
@@ -1850,47 +1596,23 @@ fn run_begin(
         // writer on NC therefore run with the compute cores, not before or
         // after them.
         if !module.blackhole().reader.is_empty() {
-            device.prepare(
-                mailbox::launch::Mailbox::b(),
-                slots[SLOT_READER as usize],
-                module.blackhole().reader.len() as u32,
-                reader_at,
-            )?;
+            device.prepare(mailbox::launch::Mailbox::b(), slots[SLOT_READER as usize], module.blackhole().reader.len() as u32, reader_at)?;
         }
         if !module.blackhole().writer.is_empty() {
-            device.prepare(
-                mailbox::launch::Mailbox::nc(),
-                slots[SLOT_WRITER as usize],
-                module.blackhole().writer.len() as u32,
-                writer_at,
-            )?;
+            device.prepare(mailbox::launch::Mailbox::nc(), slots[SLOT_WRITER as usize], module.blackhole().writer.len() as u32, writer_at)?;
         }
         for (thread, words) in cores.iter().enumerate() {
             if words.is_empty() {
                 continue;
             }
-            stage_at(
-                device,
-                thread,
-                slots[ROLE_SLOT[thread] as usize],
-                words,
-                reader_at,
-                module.program_end,
-            )?;
+            stage_at(device, thread, slots[ROLE_SLOT[thread] as usize], words, reader_at, module.program_end)?;
         }
         // B's launch message, on every tile: the host names the reader here,
         // and the generation below is the only word a launch writes. The
         // dispatcher never rewrites it, so a tile started over the NoC runs the
         // same message the host staged.
         let mb = mailbox::launch::Mailbox::b();
-        let (text, words) = if module.blackhole().reader.is_empty() {
-            (0, 0)
-        } else {
-            (
-                slots[SLOT_READER as usize],
-                module.blackhole().reader.len() as u32,
-            )
-        };
+        let (text, words) = if module.blackhole().reader.is_empty() { (0, 0) } else { (slots[SLOT_READER as usize], module.blackhole().reader.len() as u32) };
         device.prepare(mb, text, words, reader_at)?;
         device.stage_words(mb.enables(), &[enables])?;
         timing.add("tile prepares+enables", mark);
@@ -1914,25 +1636,14 @@ fn run_begin(
         // one's arena (the band's 0x51400 against a plan ending at 0x58660),
         // overwriting the cbs and the pristine interface table the firmware
         // does not re-read on a same-module relaunch.
-        device.note_staging(
-            module.staging_at,
-            module.staging_bytes,
-            module.program_end,
-            module.hash,
-        );
+        device.note_staging(module.staging_at, module.staging_bytes, module.program_end, module.hash);
         return dispatch_launch(device, module, params, grid, dispatcher, record, ring);
     }
     // Every tile is staged: start the grid from the root and join it through
     // the slot's done word.
     device.select(dispatcher);
     if debug_enabled() {
-        eprintln!(
-            "libskamandros: staging launch from root ({}, {}): grid {}x{}",
-            dispatcher.x(),
-            dispatcher.y(),
-            grid[0],
-            grid[1],
-        );
+        eprintln!("libskamandros: staging launch from root ({}, {}): grid {}x{}", dispatcher.x(), dispatcher.y(), grid[0], grid[1],);
     }
     // Every program, argument word and descriptor of every tile is staged; the
     // generation is the store that lets B read this tile's, and each tile's own
@@ -1956,12 +1667,7 @@ fn run_begin(
         device.seed_generation(seen);
         let generation = device.next_generation();
         if debug_enabled() {
-            eprintln!(
-                "[launch] install slot 0/{}: generation_at {:#x} done_at {:#x} -> generation {generation}",
-                ring.depth,
-                ring_generation_at(ring, 0),
-                ring_done_at(ring, 0),
-            );
+            eprintln!("[launch] install slot 0/{}: generation_at {:#x} done_at {:#x} -> generation {generation}", ring.depth, ring_generation_at(ring, 0), ring_done_at(ring, 0),);
         }
         // The generation words were cleared before `RING_BASE` became
         // visible; the fence flushes the staged argument, tag and descriptor
@@ -1970,15 +1676,7 @@ fn run_begin(
         device.write32(u64::from(ring_generation_at(ring, 0)), generation)?;
         device.l1_fence()?;
         device.advance_ring(1);
-        crate::device::note_launch(crate::device::LaunchRecord {
-            seq: 0,
-            module: module.hash,
-            grid,
-            tile: (dispatcher.x(), dispatcher.y()),
-            slot: 0,
-            generation,
-            reuse: false,
-        });
+        crate::device::note_launch(crate::device::LaunchRecord { seq: 0, module: module.hash, grid, tile: (dispatcher.x(), dispatcher.y()), slot: 0, generation, reuse: false });
         device.note_slot_filled(0, generation);
         Pending::slot(dispatcher, ring_done_at(ring, 0), generation, 1, 0)
     };
@@ -1986,18 +1684,9 @@ fn run_begin(
     // its descriptor, its arguments and its interface template; the programs
     // come from the module's DRAM record on the first generation.
     device.note_ring(ring);
-    device.note_staging(
-        module.staging_at,
-        module.staging_bytes,
-        module.program_end,
-        module.hash,
-    );
+    device.note_staging(module.staging_at, module.staging_bytes, module.program_end, module.hash);
     if debug_enabled() {
-        eprintln!(
-            "[launch] install done: {} tiles, ring staged, head {}",
-            tiles.len(),
-            device.ring_head(),
-        );
+        eprintln!("[launch] install done: {} tiles, ring staged, head {}", tiles.len(), device.ring_head(),);
     }
     timing.finish("install submit");
     Ok(pending)
@@ -2026,12 +1715,7 @@ fn dispatch_launch(
 ) -> Result<Pending, ttStatus> {
     device.select(dispatcher);
     if debug_enabled() {
-        eprintln!(
-            "libskamandros: launch fanned out from tile ({}, {}) over {} tiles",
-            dispatcher.x(),
-            dispatcher.y(),
-            grid[0] * grid[1]
-        );
+        eprintln!("libskamandros: launch fanned out from tile ({}, {}) over {} tiles", dispatcher.x(), dispatcher.y(), grid[0] * grid[1]);
     }
     let mut timing = LaunchTiming::new(grid[0] * grid[1]);
     let writer = crate::device::slot_writer_offset(module.args_words);
@@ -2041,12 +1725,7 @@ fn dispatch_launch(
     let tag_at = ring_header_at(ring, slot);
     let done_at = ring_done_at(ring, slot);
     if debug_enabled() {
-        eprintln!(
-            "[launch] ring slot {slot}/{depth}: tag_at {tag_at:#x} done_at {done_at:#x} head {} base {:#x} stride {}",
-            device.ring_head(),
-            ring.base,
-            ring.stride,
-        );
+        eprintln!("[launch] ring slot {slot}/{depth}: tag_at {tag_at:#x} done_at {done_at:#x} head {} base {:#x} stride {}", device.ring_head(), ring.base, ring.stride,);
     }
     // The slot is reusable only once the card has finished the launch that
     // filled it. A full ring is made to drain, not refused: the host waits for
@@ -2099,46 +1778,22 @@ fn dispatch_launch(
     let generation = device.next_generation();
     // The generation is the record's last word: the same store publishes the
     // kernel address, the grid and the arguments.
-    let generation_at =
-        crate::wire::ring_record_bytes(crate::device::slot_writer_offset(module.args_words))
-            as usize
-            - 4;
-    let cached = if tensors_live(device, module, params) {
-        device.cached_slot_image(module.hash, params, grid, dispatcher)
-    } else {
-        None
-    };
+    let generation_at = crate::wire::ring_record_bytes(crate::device::slot_writer_offset(module.args_words)) as usize - 4;
+    let cached = if tensors_live(device, module, params) { device.cached_slot_image(module.hash, params, grid, dispatcher) } else { None };
     let mut bytes = match cached {
         Some(bytes) => bytes,
         None => {
-            let [args, writer_args] =
-                args_for(device, module, params, grid, dispatcher, Some(&record))?.map(|(_, v)| v);
+            let [args, writer_args] = args_for(device, module, params, grid, dispatcher, Some(&record))?.map(|(_, v)| v);
             // One launch record: the header (module tag, a zero generation
             // patched per launch, and the grid), then the two argument arrays
             // with the reader's padding to the writer's offset.
-            let mut words =
-                Vec::with_capacity((crate::device::RING_HEADER_BYTES + 2 * writer) as usize / 4);
-            words.extend_from_slice(&[
-                record.endpoint,
-                record.offset as u32,
-                0,
-                grid[0],
-                grid[1],
-                0,
-                0,
-                0,
-            ]);
+            let mut words = Vec::with_capacity((crate::device::RING_HEADER_BYTES + 2 * writer) as usize / 4);
+            words.extend_from_slice(&[record.endpoint, record.offset as u32, 0, grid[0], grid[1], 0, 0, 0]);
             words.extend_from_slice(&args);
             words.resize(8 + writer as usize / 4, 0);
             words.extend_from_slice(&writer_args);
             // Pad up to the generation's word, which is the record's last.
-            words.resize(
-                crate::wire::ring_record_bytes(crate::device::slot_writer_offset(module.args_words))
-                    as usize
-                    / 4
-                    - 1,
-                0,
-            );
+            words.resize(crate::wire::ring_record_bytes(crate::device::slot_writer_offset(module.args_words)) as usize / 4 - 1, 0);
             words.push(0);
             let bytes: Vec<u8> = words.iter().flat_map(|w| w.to_le_bytes()).collect();
             device.note_slot_image(module.hash, params, grid, dispatcher, bytes.clone());
@@ -2160,39 +1815,18 @@ fn dispatch_launch(
     timing.finish("cached submit");
     // The trail entry for this launch, so a report can name the kernel a
     // launch was running when it stopped answering.
-    crate::device::note_launch(crate::device::LaunchRecord {
-        seq: 0,
-        module: module.hash,
-        grid,
-        tile: (dispatcher.x(), dispatcher.y()),
-        slot,
-        generation,
-        reuse: true,
-    });
+    crate::device::note_launch(crate::device::LaunchRecord { seq: 0, module: module.hash, grid, tile: (dispatcher.x(), dispatcher.y()), slot, generation, reuse: true });
     device.note_slot_filled(slot, generation);
-    Ok(Pending::slot(
-        dispatcher, done_at, generation, written, slot,
-    ))
+    Ok(Pending::slot(dispatcher, done_at, generation, written, slot))
 }
 
 /// The enables bit of each role, in thread order.
-const ROLE_ENABLE: [u32; 3] = [
-    mailbox::launch::ENABLE_T0,
-    mailbox::launch::ENABLE_T1,
-    mailbox::launch::ENABLE_T2,
-];
+const ROLE_ENABLE: [u32; 3] = [mailbox::launch::ENABLE_T0, mailbox::launch::ENABLE_T1, mailbox::launch::ENABLE_T2];
 
 /// Place `words` in `thread`'s launch program slot and name it in that role's
 /// launch message, with no generation: RISCV B writes the one that starts it.
 /// [`stage_role`], at an explicit program-block address.
-fn stage_at(
-    device: &mut Device,
-    thread: usize,
-    text: u32,
-    words: &[u32],
-    args_at: u32,
-    program_end: u32,
-) -> Result<(), ttStatus> {
+fn stage_at(device: &mut Device, thread: usize, text: u32, words: &[u32], args_at: u32, program_end: u32) -> Result<(), ttStatus> {
     // The only limit is the module's kernel config block: a role's program may
     // use every byte between its address and the launch arguments.
     let room = u64::from(program_end - text);
@@ -2239,10 +1873,7 @@ fn lock() -> Result<std::sync::MutexGuard<'static, Option<Device>>, ttStatus> {
 /// and refuses without one, as a module load needs a context.
 pub(crate) fn architecture() -> Result<crate::device::Architecture, ttStatus> {
     let device = lock()?;
-    device
-        .as_ref()
-        .map(|device| device.arch())
-        .ok_or(ttStatus::TT_ERROR_NO_DEVICE)
+    device.as_ref().map(|device| device.arch()).ok_or(ttStatus::TT_ERROR_NO_DEVICE)
 }
 
 fn with_device<T>(f: impl FnOnce(&mut Device) -> Result<T, ttStatus>) -> Result<T, ttStatus> {

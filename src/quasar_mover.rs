@@ -108,17 +108,13 @@ const SCRATCH: u8 = reg::T0;
 #[cfg(test)]
 impl Mover {
     pub fn new(tile: (u8, u8)) -> Self {
-        Mover {
-            tile,
-            words: Vec::new(),
-        }
+        Mover { tile, words: Vec::new() }
     }
 
     /// Stage one command-buffer word: `li t0, value; cmdbuf_wr_reg buf, reg, t0`.
     fn stage(&mut self, buffer: u8, register: u8, value: u32) {
         self.load_immediate(value);
-        self.words
-            .push(issue::cmdbuf_wr_reg(buffer, register, SCRATCH));
+        self.words.push(issue::cmdbuf_wr_reg(buffer, register, SCRATCH));
     }
 
     /// `li rd, value`, in the two forms the ISA needs: a `lui`/`addi` pair for a
@@ -183,11 +179,7 @@ impl Mover {
 
     fn check_length(&self, bytes: u32) -> Result<(), ttStatus> {
         if bytes == 0 || bytes > MAX_BYTES || bytes % 4 != 0 {
-            fail!(
-                ttStatus::TT_ERROR_MOVER_PROGRAM,
-                "a {bytes}-byte transfer; the limit is {} bytes and the length must be a multiple of 4",
-                MAX_BYTES
-            )
+            fail!(ttStatus::TT_ERROR_MOVER_PROGRAM, "a {bytes}-byte transfer; the limit is {} bytes and the length must be a multiple of 4", MAX_BYTES)
         }
         Ok(())
     }
@@ -244,40 +236,20 @@ mod tests {
     #[test]
     fn a_read_stages_its_registers_then_issues() {
         let mut mover = Mover::new((2, 2));
-        let dram = Endpoint {
-            x: 2,
-            y: 7,
-            addr: 0x100,
-        };
+        let dram = Endpoint { x: 2, y: 7, addr: 0x100 };
         mover.read(Target::Remote(dram), 0x2000, 64).unwrap();
         let words = mover.words();
         // Every staged register leaves a `li` (one or two words) and a RoCC
         // write; the transaction ends with the issue.
-        assert_eq!(
-            *words.last().unwrap(),
-            issue::cmdbuf_issue(READ_BUFFER),
-            "the transfer ends with its issue"
-        );
-        assert!(
-            words
-                .windows(1)
-                .any(|w| w[0] == issue::cmdbuf_wr_reg(READ_BUFFER, register::SRC_COORD, SCRATCH))
-        );
-        assert!(
-            words
-                .windows(1)
-                .any(|w| w[0] == issue::cmdbuf_wr_reg(READ_BUFFER, register::DEST_COORD, SCRATCH))
-        );
+        assert_eq!(*words.last().unwrap(), issue::cmdbuf_issue(READ_BUFFER), "the transfer ends with its issue");
+        assert!(words.windows(1).any(|w| w[0] == issue::cmdbuf_wr_reg(READ_BUFFER, register::SRC_COORD, SCRATCH)));
+        assert!(words.windows(1).any(|w| w[0] == issue::cmdbuf_wr_reg(READ_BUFFER, register::DEST_COORD, SCRATCH)));
     }
 
     #[test]
     fn a_transfer_refuses_an_empty_or_oversized_length() {
         let mut mover = Mover::new((2, 2));
-        let endpoint = Endpoint {
-            x: 2,
-            y: 7,
-            addr: 0,
-        };
+        let endpoint = Endpoint { x: 2, y: 7, addr: 0 };
         let read = mover.read(Target::Remote(endpoint), 0x1000, 0);
         eprintln!("libskamandros: TT_ERROR_MOVER_PROGRAM: a read of 0 bytes");
         assert_eq!(read, Err(ttStatus::TT_ERROR_MOVER_PROGRAM));

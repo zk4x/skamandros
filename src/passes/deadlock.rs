@@ -85,7 +85,6 @@ struct LoopFrame {
     /// depth has a pair (`lower::COMPUTE_PAIRS`/`MOVER_PAIRS`, the table the
     /// encoder reads for the same loop).
     index: Option<u8>,
-    limit: Option<u8>,
     /// The trip this iteration is on, 0-based: the value `close_loop` leaves
     /// in the index register.
     trip: u32,
@@ -182,11 +181,7 @@ impl Role {
 
     /// A register's value; `x0` is always zero.
     fn reg(&self, reg: u8) -> Option<u32> {
-        if reg == 0 {
-            Some(0)
-        } else {
-            self.regs[usize::from(reg)]
-        }
+        if reg == 0 { Some(0) } else { self.regs[usize::from(reg)] }
     }
 
     /// Write a register; `x0` discards the write.
@@ -220,13 +215,7 @@ impl Role {
         if let Some(limit) = limit {
             self.set_reg(limit, Some(trips));
         }
-        self.loops.push(LoopFrame {
-            start: self.pc,
-            left: trips,
-            index,
-            limit,
-            trip: 0,
-        });
+        self.loops.push(LoopFrame { start: self.pc, left: trips, index, trip: 0 });
     }
 
     /// The value of `d = a op b` in RISC-V, or `None` when either operand is
@@ -522,13 +511,7 @@ impl Pace {
         // trip). Without this seed the model runs the first trip's wait against
         // an empty fifo and reports a cycle the hardware does not have.
         let mut carried: BTreeMap<u16, u32> = BTreeMap::new();
-        for core in [
-            Core::Reader,
-            Core::Unpack,
-            Core::Math,
-            Core::Pack,
-            Core::Writer,
-        ] {
+        for core in [Core::Reader, Core::Unpack, Core::Math, Core::Pack, Core::Writer] {
             let mut waiting: BTreeMap<u16, u32> = BTreeMap::new();
             let mut pushed: std::collections::BTreeSet<u16> = std::collections::BTreeSet::new();
             for op in m.stream(core) {
@@ -559,39 +542,14 @@ impl Pace {
         let mut cbs = BTreeMap::new();
         for (cb, info) in m.cbs.iter() {
             let pages = u32::try_from(info.len).unwrap_or(0);
-            cbs.insert(
-                cb.0,
-                CbCounters {
-                    pages,
-                    received: carried.get(&cb.0).copied().unwrap_or(0),
-                    acked: 0,
-                },
-            );
+            cbs.insert(cb.0, CbCounters { pages, received: carried.get(&cb.0).copied().unwrap_or(0), acked: 0 });
         }
         let mut sems = BTreeMap::new();
         for &(sem, value) in &m.sems {
-            let max = if u32::from(sem) == u32::from(crate::passes::lower::SEM_MATH_PACK) {
-                1
-            } else {
-                tt_isa::arch::blackhole::sync::MAX_VALUE as u32
-            };
+            let max = if u32::from(sem) == u32::from(crate::passes::lower::SEM_MATH_PACK) { 1 } else { tt_isa::arch::blackhole::sync::MAX_VALUE as u32 };
             sems.insert(sem, (u32::from(value), max));
         }
-        Self {
-            cbs,
-            sems,
-            l1: m
-                .l1_sem_init
-                .iter()
-                .enumerate()
-                .map(|(i, value)| {
-                    (
-                        m.l1_sem_base + 4 * u32::try_from(i).unwrap_or(0),
-                        (u32::from(*value), 1),
-                    )
-                })
-                .collect(),
-        }
+        Self { cbs, sems, l1: m.l1_sem_init.iter().enumerate().map(|(i, value)| (m.l1_sem_base + 4 * u32::try_from(i).unwrap_or(0), (u32::from(*value), 1))).collect() }
     }
 
     fn l1(&self, at: u32) -> (u32, u32) {
@@ -687,14 +645,7 @@ fn next_provider(role: &Role, from: usize, waits: Waits) -> Option<(usize, bool)
 /// role and op that would provide it.
 type WaitEdge = (usize, usize, usize, bool, Waits);
 
-fn walk_cycle(
-    current: usize,
-    start: usize,
-    edges: &[WaitEdge],
-    path: &mut Vec<WaitEdge>,
-    on_path: &mut Vec<usize>,
-    out: &mut Vec<Vec<WaitEdge>>,
-) {
+fn walk_cycle(current: usize, start: usize, edges: &[WaitEdge], path: &mut Vec<WaitEdge>, on_path: &mut Vec<usize>, out: &mut Vec<Vec<WaitEdge>>) {
     for &edge in edges.iter().filter(|edge| edge.0 == current) {
         let next = edge.1;
         if next == start {
@@ -744,10 +695,7 @@ fn report_waits(roles: &[Role]) {
             continue;
         };
         let Some(want) = waits(&op) else {
-            eprintln!(
-                "  {:?}[{}] {op:?} is not a circular-buffer operation wait",
-                role.core, role.pc
-            );
+            eprintln!("  {:?}[{}] {op:?} is not a circular-buffer operation wait", role.core, role.pc);
             continue;
         };
         let mut any = false;
@@ -766,12 +714,7 @@ fn report_waits(roles: &[Role]) {
             );
         }
         if !any {
-            eprintln!(
-                "  {:?}[{}] {op:?} needs {} but no other role provides it",
-                role.core,
-                role.pc,
-                want.name()
-            );
+            eprintln!("  {:?}[{}] {op:?} needs {} but no other role provides it", role.core, role.pc, want.name());
         }
     }
     let mut cycles: Vec<Vec<WaitEdge>> = Vec::new();
@@ -785,12 +728,7 @@ fn report_waits(roles: &[Role]) {
         let mut key: Vec<usize> = cycle.iter().map(|edge| edge.0).collect();
         // Rotate the smallest role to the front so the same loop found at
         // different starts prints once.
-        let min = key
-            .iter()
-            .enumerate()
-            .min_by_key(|(_, role)| **role)
-            .map(|(at, _)| at)
-            .unwrap_or(0);
+        let min = key.iter().enumerate().min_by_key(|(_, role)| **role).map(|(at, _)| at).unwrap_or(0);
         key.rotate_left(min);
         if seen.contains(&key) {
             continue;
@@ -843,13 +781,7 @@ fn stalled_of(m: &Kernel) -> Result<(), Vec<(Core, Option<Op>)>> {
 /// programs (the pc every role stopped at, which is what [`report_waits`] must
 /// read — a fresh [`Role::new`] sits at pc 0 and names the wrong ops).
 fn drive(m: &Kernel, reg_trips: u32) -> (bool, Vec<(Core, Option<Op>)>, Pace, Vec<Role>) {
-    let cores = [
-        Core::Reader,
-        Core::Unpack,
-        Core::Math,
-        Core::Pack,
-        Core::Writer,
-    ];
+    let cores = [Core::Reader, Core::Unpack, Core::Math, Core::Pack, Core::Writer];
     let mut roles: Vec<Role> = cores.iter().map(|&c| Role::new(m, c, reg_trips)).collect();
     let mut pace = Pace::new(m);
     let mut budget = 0u64;
@@ -892,29 +824,15 @@ fn drive(m: &Kernel, reg_trips: u32) -> (bool, Vec<(Core, Option<Op>)>, Pace, Ve
             return (true, Vec::new(), pace, roles);
         }
         if !progress {
-            let blocked: Vec<(Core, Option<Op>)> = roles
-                .iter()
-                .map(|r| (r.core, if r.done { None } else { r.current() }))
-                .collect();
+            let blocked: Vec<(Core, Option<Op>)> = roles.iter().map(|r| (r.core, if r.done { None } else { r.current() })).collect();
             if std::env::var_os("SKAM_DEBUG").is_some() {
                 eprintln!("pace: {pace:?}");
                 for role in &roles {
-                    eprintln!(
-                        "pace: {:?} at op {} of {}, loops {:?}",
-                        role.core,
-                        role.pc,
-                        role.ops.len(),
-                        role.loops
-                    );
+                    eprintln!("pace: {:?} at op {} of {}, loops {:?}", role.core, role.pc, role.ops.len(), role.loops);
                     let from = role.pc.saturating_sub(4);
                     let to = (role.pc + 6).min(role.ops.len());
                     for at in from..to {
-                        eprintln!(
-                            "pace:   {} {} {:?}",
-                            at,
-                            if at == role.pc { "->" } else { "  " },
-                            role.ops[at]
-                        );
+                        eprintln!("pace:   {} {} {:?}", at, if at == role.pc { "->" } else { "  " }, role.ops[at]);
                     }
                 }
             }
@@ -1008,17 +926,13 @@ fn check_niu_barriers(m: &Kernel) -> Result<(), ttStatus> {
                 }
                 Op::NiuReadsFlushed { issued: r, .. } => {
                     if core != Core::Reader || r != reg::S5 || pending {
-                        eprintln!(
-                            "skamandros: NIU barrier deadlock: {core:?}: {op:?} counts an issue the NIU was never asked for, so its target never moves"
-                        );
+                        eprintln!("skamandros: NIU barrier deadlock: {core:?}: {op:?} counts an issue the NIU was never asked for, so its target never moves");
                         return Err(ttStatus::TT_ERROR_CB_DEADLOCK);
                     }
                 }
                 Op::NiuWritesFlushed { issued: r, .. } => {
                     if core != Core::Writer || r != reg::S5 || pending {
-                        eprintln!(
-                            "skamandros: NIU barrier deadlock: {core:?}: {op:?} counts an issue the NIU was never asked for, so its target never moves"
-                        );
+                        eprintln!("skamandros: NIU barrier deadlock: {core:?}: {op:?} counts an issue the NIU was never asked for, so its target never moves");
                         return Err(ttStatus::TT_ERROR_CB_DEADLOCK);
                     }
                 }
@@ -1058,11 +972,9 @@ const HEAVY_FIXTURES: &[&str] = &[
 #[test]
 #[ignore]
 fn the_recorded_fused_body_paces() {
-    let text =
-        std::fs::read_to_string("programs/gdn_fused_full.ir").expect("programs/gdn_fused_full.ir");
+    let text = std::fs::read_to_string("programs/gdn_fused_full.ir").expect("programs/gdn_fused_full.ir");
     let k = crate::kernel::Kernel::parse(&text).expect("parse");
-    crate::compile::compile_uncached(&k, crate::kernel::Target::Blackhole)
-        .expect("the recorded fused body must compile and pace");
+    crate::compile::compile_uncached(&k, crate::kernel::Target::Blackhole).expect("the recorded fused body must compile and pace");
 }
 
 /// The 64-token last chunk's chunked scan: its sub-chunk `loop` runs **one**
@@ -1076,11 +988,9 @@ fn the_recorded_fused_body_paces() {
 /// `gdn_chunk::scan_all_tiles_program(2, 1, 48, 128)` verbatim.
 #[test]
 fn the_short_chunks_one_trip_loop_paces() {
-    let text = std::fs::read_to_string("programs/qwen_gdn_scan_tt2.ir")
-        .expect("programs/qwen_gdn_scan_tt2.ir");
+    let text = std::fs::read_to_string("programs/qwen_gdn_scan_tt2.ir").expect("programs/qwen_gdn_scan_tt2.ir");
     let k = crate::kernel::Kernel::parse(&text).expect("parse");
-    crate::compile::compile_uncached(&k, crate::kernel::Target::Blackhole)
-        .expect("a one-trip sub-chunk loop must pace");
+    crate::compile::compile_uncached(&k, crate::kernel::Target::Blackhole).expect("a one-trip sub-chunk loop must pace");
 }
 
 /// The full corpus, including the fixtures that take seconds each to lower
@@ -1096,12 +1006,8 @@ fn recorded_fixtures_pace_all() {
 fn pace_recorded(skip: &[&str]) {
     let mut refused = Vec::new();
     let mut checked = 0usize;
-    let mut entries: Vec<_> = std::fs::read_dir("programs")
-        .expect("programs/")
-        .filter_map(|e| e.ok())
-        .map(|e| e.path())
-        .filter(|p| p.extension().is_some_and(|x| x == "ir"))
-        .collect();
+    let mut entries: Vec<_> =
+        std::fs::read_dir("programs").expect("programs/").filter_map(|e| e.ok()).map(|e| e.path()).filter(|p| p.extension().is_some_and(|x| x == "ir")).collect();
     entries.sort();
     for path in entries {
         let name = path.file_name().and_then(|s| s.to_str()).unwrap_or("");
@@ -1126,10 +1032,7 @@ fn pace_recorded(skip: &[&str]) {
         }
     }
     assert!(checked > 0, "no fixture compiled");
-    assert!(
-        refused.is_empty(),
-        "the model refused working fixtures: {refused:#?}"
-    );
+    assert!(refused.is_empty(), "the model refused working fixtures: {refused:#?}");
     eprintln!("deadlock model: {checked} fixtures accepted");
 }
 
@@ -1142,14 +1045,7 @@ mod tests {
 
     /// One CB of `len` pages.
     fn new_cb(m: &mut Kernel, len: u16) -> crate::kernel::Cb {
-        m.cbs.push(CbInfo {
-            dtype: DType::F32,
-            page: [32, 32],
-            len: len.into(),
-            base: 0,
-            page_bytes: 4096,
-            iface_entry: 0,
-        })
+        m.cbs.push(CbInfo { dtype: DType::F32, page: [32, 32], len: len.into(), base: 0, page_bytes: 4096, iface_entry: 0 })
     }
 
     /// A consumer that waits for a page its producer cannot publish until the
@@ -1167,10 +1063,7 @@ mod tests {
         m.push(Core::Unpack, Op::CbWait { cb, n: 1 });
         m.push(Core::Unpack, Op::CbPop { cb, n: 1 });
         m.push(Core::Unpack, Op::SemPost { sem: 0 });
-        assert_eq!(
-            m.check_deadlock().expect_err("the cycle must be refused"),
-            ttStatus::TT_ERROR_CB_DEADLOCK
-        );
+        assert_eq!(m.check_deadlock().expect_err("the cycle must be refused"), ttStatus::TT_ERROR_CB_DEADLOCK);
     }
 
     /// The same circular-buffer operation with the producer's reserve *after* its post: the
@@ -1188,8 +1081,7 @@ mod tests {
         m.push(Core::Unpack, Op::SemWait { sem: 0, before: 0 });
         m.push(Core::Unpack, Op::CbPop { cb, n: 1 });
         m.push(Core::Math, Op::CbReserve { cb, n: 1 });
-        m.check_deadlock()
-            .expect("this circular-buffer operation completes");
+        m.check_deadlock().expect("this circular-buffer operation completes");
     }
 
     /// cumulative-wait probe (counting half): tt-metal requires repeated
@@ -1270,14 +1162,13 @@ copy 32,32 %po [0] = %bo [0]
     #[test]
     fn a_niu_barrier_behind_a_count_with_no_issue_is_refused() {
         let mut m = Kernel::default();
-        m.push(Core::Writer, Op::increment(crate::riscv::reg::S5));
+        m.push(Core::Writer, Op::Increment { reg: crate::riscv::reg::S5 });
         m.push(
             Core::Writer,
             Op::niu_writes_flushed(
                 tt_isa::arch::blackhole::noc::niu::WR_ACK_RECEIVED as i32,
                 crate::riscv::reg::S5,
-                tt_isa::arch::blackhole::noc::niu::reqs_outstanding(crate::passes::mover::TXN)
-                    as i32,
+                tt_isa::arch::blackhole::noc::niu::reqs_outstanding(crate::passes::mover::TXN) as i32,
             ),
         );
         assert_eq!(m.check_deadlock(), Err(ttStatus::TT_ERROR_CB_DEADLOCK));
@@ -1293,8 +1184,7 @@ copy 32,32 %po [0] = %bo [0]
             Op::niu_writes_flushed(
                 tt_isa::arch::blackhole::noc::niu::WR_ACK_RECEIVED as i32,
                 crate::riscv::reg::S5,
-                tt_isa::arch::blackhole::noc::niu::reqs_outstanding(crate::passes::mover::TXN)
-                    as i32,
+                tt_isa::arch::blackhole::noc::niu::reqs_outstanding(crate::passes::mover::TXN) as i32,
             ),
         );
         check_niu_barriers(&m).expect("a barrier with nothing outstanding");
@@ -1308,17 +1198,13 @@ copy 32,32 %po [0] = %bo [0]
         let mut m = Kernel::default();
         m.push(Core::Writer, Op::Increment { reg: reg::S5 });
         m.push(Core::Writer, Op::li(reg::T0, 1));
-        m.push(
-            Core::Writer,
-            Op::sw(reg::T0, reg::T5, initiator::CMD_CTRL as i32),
-        );
+        m.push(Core::Writer, Op::sw(reg::T0, reg::T5, initiator::CMD_CTRL as i32));
         m.push(
             Core::Writer,
             Op::niu_writes_flushed(
                 tt_isa::arch::blackhole::noc::niu::WR_ACK_RECEIVED as i32,
                 crate::riscv::reg::S5,
-                tt_isa::arch::blackhole::noc::niu::reqs_outstanding(crate::passes::mover::TXN)
-                    as i32,
+                tt_isa::arch::blackhole::noc::niu::reqs_outstanding(crate::passes::mover::TXN) as i32,
             ),
         );
         check_niu_barriers(&m).expect("one issue behind the barrier");
