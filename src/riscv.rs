@@ -472,7 +472,6 @@ pub mod cb {
         Ok(())
     }
 
-
     /// `*ptr += n * page_size`, wrapping at `fifo_limit` (tt-metal: the pointer
     /// never passes the limit; reaching it resets by `fifo_size`).
     fn advance(a: &mut Asm, p: u8, ptr: i32, n: u8, scratch: u8) {

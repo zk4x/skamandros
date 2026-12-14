@@ -247,7 +247,6 @@ pub mod abi {
         pub addr: u64,
         pub data: u64,
     }
-
 }
 
 /// `ioctl`'s request argument, as libc declares it: `c_ulong` in glibc,
@@ -610,7 +609,8 @@ impl Kmd {
             refuse!(
                 ttStatus::TT_ERROR_NOT_BLACKHOLE,
                 "{path:?} is {:#06x}:{:#06x}, not a Tenstorrent device",
-                dev.vendor_id, dev.device_id
+                dev.vendor_id,
+                dev.device_id
             );
         }
         // A Quasar is a real identity the device layer knows, but the mapping
@@ -627,7 +627,8 @@ impl Kmd {
             refuse!(
                 ttStatus::TT_ERROR_NOT_BLACKHOLE,
                 "{path:?} is {:#06x}:{:#06x}, not a chip this build drives",
-                dev.vendor_id, dev.device_id
+                dev.vendor_id,
+                dev.device_id
             );
         }
         // BAR0 in both of the driver's views. The configuration array, the NIU's
@@ -670,7 +671,10 @@ impl Kmd {
         let locked = lock(fd.as_fd(), SESSION_LOCK, abi::lock::ACQUIRE)
             .map_err(|e| failed("taking the session lock", e))?;
         if !locked {
-            refuse!(ttStatus::TT_ERROR_DEVICE, "{path:?} is claimed by another process (session lock {SESSION_LOCK})");
+            refuse!(
+                ttStatus::TT_ERROR_DEVICE,
+                "{path:?} is claimed by another process (session lock {SESSION_LOCK})"
+            );
         }
 
         // One 2 MiB window, from the driver rather than assumed. Asking is what
@@ -745,11 +749,17 @@ impl Kmd {
         const PAGE: usize = 4096;
         const HUGE: usize = 1 << 30;
         if size == 0 {
-            refuse!(ttStatus::TT_ERROR_ALLOC_ZERO, "allocate_host_dma was asked for 0 bytes; one buffer is one hugepage");
+            refuse!(
+                ttStatus::TT_ERROR_ALLOC_ZERO,
+                "allocate_host_dma was asked for 0 bytes; one buffer is one hugepage"
+            );
         }
         if size > HUGE {
             // One buffer is one hugepage: metalium-rs's `HostBuffer::pin`.
-            refuse!(ttStatus::TT_ERROR_ALLOC_ZERO, "allocate_host_dma was asked for {size} bytes; one buffer is one 1 GiB hugepage");
+            refuse!(
+                ttStatus::TT_ERROR_ALLOC_ZERO,
+                "allocate_host_dma was asked for {size} bytes; one buffer is one 1 GiB hugepage"
+            );
         }
         let huge = size > PAGE;
         let (len, extra, flags) = if huge {
@@ -774,7 +784,10 @@ impl Kmd {
         };
         if mapping == libc::MAP_FAILED {
             let error = std::io::Error::last_os_error();
-            refuse!(ttStatus::TT_ERROR_ALLOC_ZERO, "pinning {size} bytes of host memory needs a 1 GiB hugepage ({error}); reserve some (nr_hugepages)");
+            refuse!(
+                ttStatus::TT_ERROR_ALLOC_ZERO,
+                "pinning {size} bytes of host memory needs a 1 GiB hugepage ({error}); reserve some (nr_hugepages)"
+            );
         }
         let buffer = mapping.cast::<u8>();
         let mut arg = abi::PinPages {
@@ -792,7 +805,10 @@ impl Kmd {
         if arg.out_noc_address == 0 {
             // SAFETY: as above.
             unsafe { libc::munmap(mapping, len) };
-            refuse!(ttStatus::TT_ERROR_DEVICE, "pinning {size} bytes of host memory returned NoC address 0");
+            refuse!(
+                ttStatus::TT_ERROR_DEVICE,
+                "pinning {size} bytes of host memory returned NoC address 0"
+            );
         }
         // The unpin at drop must outlive this device: a descriptor of its own,
         // not a borrow of the one `Kmd` holds.
@@ -959,7 +975,10 @@ fn bar0_mapping(
     size: u64,
 ) -> Result<u64, ttStatus> {
     let Some(mapping) = mappings.iter().find(|m| m.mapping_id == id).copied() else {
-        refuse!(ttStatus::TT_ERROR_DEVICE, "{path:?} reports no {what} mapping");
+        refuse!(
+            ttStatus::TT_ERROR_DEVICE,
+            "{path:?} reports no {what} mapping"
+        );
     };
     if mapping.mapping_size != size {
         refuse!(

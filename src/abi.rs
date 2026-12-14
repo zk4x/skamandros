@@ -32,7 +32,7 @@ use std::ffi::{CString, c_char, c_void};
 use std::sync::{Mutex, MutexGuard};
 
 use crate::compile::{self, Module};
-use crate::ir::Kernel;
+use crate::kernel::Kernel;
 use crate::runtime;
 pub use crate::status::ttStatus;
 
@@ -143,8 +143,8 @@ pub unsafe extern "C" fn ttCompile(
     // `cudaLoadModule` needs a context: the target is whichever chip the device
     // was opened as.
     let target = match crate::runtime::architecture() {
-        Ok(crate::device::Architecture::Blackhole) => crate::mir::Target::Blackhole,
-        Ok(crate::device::Architecture::Quasar) => crate::mir::Target::Quasar,
+        Ok(crate::device::Architecture::Blackhole) => crate::kernel::Target::Blackhole,
+        Ok(crate::device::Architecture::Quasar) => crate::kernel::Target::Quasar,
         Err(e) => {
             return fail_reason(
                 e,
@@ -473,7 +473,11 @@ pub unsafe extern "C" fn ttLaunch(
     // no length), and a short one makes the body walk past the caller's buffer
     // — the wedge class, not a wrong value.
     if let Err(reason) = runtime::check_param_capacity(m, addresses) {
-        return fail_reason(ttStatus::TT_ERROR_ARGUMENT, err, &format!("ttLaunch: {reason}"));
+        return fail_reason(
+            ttStatus::TT_ERROR_ARGUMENT,
+            err,
+            &format!("ttLaunch: {reason}"),
+        );
     }
     match runtime::launch(m, addresses) {
         Ok(()) => ttStatus::TT_OK,

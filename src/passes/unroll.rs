@@ -17,20 +17,33 @@
 //!
 //! The pass runs on the unified IR before `unfold`.
 
+use crate::dtype;
 use std::collections::BTreeMap;
 
-use crate::ir::{self, Kernel, Op, OpId};
+use crate::kernel::{Kernel, OpId, OpKind};
+use crate::op::Op;
+use crate::parse::{self};
 use crate::status::ttStatus;
 
 /// Write every `loop ... unroll` body out, one copy per trip.
-pub fn unroll(k: &Kernel) -> Result<Kernel, ttStatus> {
+impl Kernel {
+    pub fn unroll(&mut self) -> Result<(), ttStatus> {
+        let out = unroll_of(self)?;
+        *self = out;
+        Ok(())
+    }
+}
+fn unroll_of(k: &Kernel) -> Result<Kernel, ttStatus> {
     let ops: Vec<(OpId, Op)> = k.ops().map(|(id, op)| (id, op.clone())).collect();
     let mut u = Unroll {
         old: k,
         out: Kernel::default(),
     };
+    u.out.shapes = k.shapes.clone();
     let mut map: BTreeMap<OpId, OpId> = BTreeMap::new();
     u.emit(&ops, 0, ops.len(), &mut map)?;
+    // Shape terms live in the slab; rewrite them through the same copy map.
+    u.out.renumber_shapes(&map)?;
     Ok(u.out)
 }
 
@@ -51,7 +64,7 @@ impl Unroll<'_> {
         while at < to {
             let (id, op) = &ops[at];
             match op {
-                Op::Loop {
+                Op::VirtLoop {
                     bound,
                     unroll: true,
                 } => {
@@ -72,10 +85,13 @@ impl Unroll<'_> {
                         return Err(ttStatus::TT_ERROR_LOOP_BOUND_SYMBOLIC);
                     }
                     for trip in 0..trips {
-                        let value = self.out.push(Op::Const {
-                            dtype: ir::INDEX,
-                            bits: trip as u32,
-                        });
+                        let value = self.out.push_id(
+                            OpKind::Virtual,
+                            Op::Const {
+                                dtype: dtype::INDEX,
+                                bits: trip as u32,
+                            },
+                        );
                         // One trip's values are dead once the trip is written:
                         // seed the body's map with the enclosing scope and drop
                         // it, so the next trip gets its own copies.
@@ -85,29 +101,32 @@ impl Unroll<'_> {
                     }
                     at = end + 1;
                 }
-                Op::Loop {
+                Op::VirtLoop {
                     bound,
                     unroll: false,
                 } => {
                     let end = matching_end(ops, at, to)?;
                     let bound = *map.get(bound).ok_or(ttStatus::TT_ERROR_VALUE_UNDEFINED)?;
-                    let new = self.out.push(Op::Loop {
-                        bound,
-                        unroll: false,
-                    });
+                    let new = self.out.push_id(
+                        OpKind::Virtual,
+                        Op::VirtLoop {
+                            bound,
+                            unroll: false,
+                        },
+                    );
                     map.insert(*id, new);
                     self.emit(ops, at + 1, end, map)?;
-                    self.out.push(Op::EndLoop);
+                    self.out.push(OpKind::Virtual, Op::VirtEndLoop);
                     at = end + 1;
                 }
-                Op::EndLoop => {
+                Op::VirtEndLoop => {
                     eprintln!("libskamandros: endloop {id} has no open loop");
                     return Err(ttStatus::TT_ERROR_LOOP_UNMATCHED);
                 }
                 other => {
                     let mut op = other.clone();
-                    ir::renumber(&mut op, map)?;
-                    let new = self.out.push(op);
+                    dtype::renumber(&mut op, map)?;
+                    let new = self.out.push_id(OpKind::Virtual, op);
                     if let Some(name) = self.old.names.get(id) {
                         self.out.names.insert(new, name.clone());
                     }
@@ -125,8 +144,8 @@ fn matching_end(ops: &[(OpId, Op)], at: usize, to: usize) -> Result<usize, ttSta
     let mut depth = 0usize;
     for (i, (_, op)) in ops.iter().enumerate().take(to).skip(at) {
         match op {
-            Op::Loop { .. } => depth += 1,
-            Op::EndLoop => {
+            Op::VirtLoop { .. } => depth += 1,
+            Op::VirtEndLoop => {
                 let Some(rest) = depth.checked_sub(1) else {
                     eprintln!("libskamandros: endloop {i} closes no loop at {at}");
                     return Err(ttStatus::TT_ERROR_LOOP_UNMATCHED);

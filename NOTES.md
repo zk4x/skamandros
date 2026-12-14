@@ -12100,3 +12100,35 @@ With the post added, SKAM_SEM shows 8 posts / 8 gets and no MISMATCH, but the
 same poll still blocks from the loop's second trip. Open: what ttsim's `SEMGET`
 does with an in-flight `UNPACR` (blocking get vs immediate decrement) and
 whether `SemPollBelow`'s bound counts the same tokens the hardware counts.
+
+### One Kernel: ir.rs/mir.rs deleted, passes moved to src/passes/ (2026-12-14)
+
+The compiler now has one program value, `kernel::Kernel` (`src/kernel.rs`):
+ops in a slab with one linked-list order plus `order`, the slabs `params`,
+`cbs`, `dsts`, `lregs`, `srcs`, `shapes`, `names`, and the machine fields.
+`op.rs` holds the single `Op` enum (105 machine variants and 37 virtual
+variants; `VirtLoop`/`VirtEndLoop` for the text loop). `dtype.rs` owns the
+value vocabulary (DType, Dim, RegShape, Extent, Span, BOp/UOp, `unit_of`,
+`page_bytes`, `access_shape`, `broadcast_pair`, `alias_source`). `parse.rs`
+owns the text parser and printer and builds a `Kernel` directly through
+`Kernel::push_id(OpKind::Virtual, op)`. `src/ir.rs`, `src/mir.rs` and
+`src/ir_tests.rs` are deleted.
+
+Every pass is a method on `Kernel` under `src/passes/` (`lower`, `alloc`,
+`licm`, `optimize`, `sync_cbs`, `lock_dst`, `deadlock`, `encode`, `debug`,
+`unroll`, `unfold`, `elide`, `add_cbs`, `fuse_matmul_transpose`, `mover`,
+`residency`, `verify`). Passes that used to return a new kernel now mutate
+`self` (`let out = ...; *self = out;`); the private helpers are file-local.
+The text verifier is `Kernel::verify`/`check`; the machine verifier is
+`Kernel::verify_machine`; the machine deadlock check is
+`Kernel::check_deadlock`.
+
+`Op::Shape(ShapeId)` names its term list in `Kernel::shapes`; the passes that
+rebuild the kernel (`unroll`, `unfold`, `mover`, `sync_cbs`,
+`fuse_matmul_transpose`) copy the shape slab and rewrite its terms through
+the copy map (`Kernel::renumber_shapes`).
+
+Recorded in AGENTS.md: the compiler's only state is `Kernel`; every pass is a
+mutating method in `src/passes/`; ordering is lowering -> allocation -> fusion
+-> synchronization (cb, Dst section, unpack/math/pack semaphores) -> other
+optimizations -> deadlock/encoders.

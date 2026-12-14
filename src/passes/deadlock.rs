@@ -22,7 +22,7 @@
 
 use std::collections::BTreeMap;
 
-use crate::mir::{Core, MachineKernel, MirOp};
+use crate::kernel::{Core, Kernel, Op};
 use crate::status::ttStatus;
 
 /// The counter of one circular buffer.
@@ -47,12 +47,12 @@ struct CbCounters {
 /// nested `Repeat` is expanded inside its body first, and loops inside a
 /// repeated body become one `Loop`/`EndLoop` pair per copy, which is what the
 /// encoder produces.
-fn expand_repeats(ops: Vec<MirOp>) -> Vec<MirOp> {
+fn expand_repeats(ops: Vec<Op>) -> Vec<Op> {
     let mut out = Vec::with_capacity(ops.len());
     let mut at = 0usize;
     while at < ops.len() {
         match ops[at] {
-            MirOp::Repeat { len, count } => {
+            Op::Repeat { len, count } => {
                 let end = at + 1 + usize::from(len);
                 let body = expand_repeats(ops[at + 1..end].to_vec());
                 for _ in 0..count {
@@ -95,7 +95,7 @@ struct LoopFrame {
 /// scalar ops have written.
 struct Role {
     core: Core,
-    ops: Vec<MirOp>,
+    ops: Vec<Op>,
     pc: usize,
     loops: Vec<LoopFrame>,
     /// Trips the model gives a runtime-bound loop, see [`symbolic_trips`].
@@ -125,8 +125,8 @@ struct Role {
 const ARG_SCALE: u32 = 4;
 
 impl Role {
-    fn new(m: &MachineKernel, core: Core, reg_trips: u32) -> Self {
-        let ops: Vec<MirOp> = expand_repeats(m.stream(core).collect());
+    fn new(m: &Kernel, core: Core, reg_trips: u32) -> Self {
+        let ops: Vec<Op> = expand_repeats(m.stream(core).collect());
         let mut exits = BTreeMap::new();
         let mut open: Vec<usize> = Vec::new();
         for (at, op) in ops.iter().enumerate() {
@@ -136,8 +136,8 @@ impl Role {
                 // and `EndLoop` is documented as the back edge of *either*
                 // marker (`mir.rs`). Without it here, the loop's `EndLoop` closes
                 // the enclosing literal loop instead.
-                MirOp::Loop { .. } | MirOp::LoopReg { .. } => open.push(at),
-                MirOp::EndLoop => {
+                Op::Loop { .. } | Op::LoopReg { .. } => open.push(at),
+                Op::EndLoop => {
                     if let Some(start) = open.pop() {
                         exits.insert(start, at);
                         exits.insert(at, start);
@@ -150,8 +150,8 @@ impl Role {
         let mut open_if: Vec<usize> = Vec::new();
         for (at, op) in ops.iter().enumerate() {
             match op {
-                MirOp::IfNonZero { .. } => open_if.push(at),
-                MirOp::EndIf => {
+                Op::IfNonZero { .. } => open_if.push(at),
+                Op::EndIf => {
                     if let Some(start) = open_if.pop() {
                         conds.insert(start, at);
                         conds.insert(at, start);
@@ -176,7 +176,7 @@ impl Role {
     }
 
     /// The op the role is about to run, if any.
-    fn current(&self) -> Option<MirOp> {
+    fn current(&self) -> Option<Op> {
         self.ops.get(self.pc).copied()
     }
 
@@ -201,8 +201,8 @@ impl Role {
     /// `lower::MOVER_PAIRS` for the movers).
     fn pair(&self, depth: usize) -> (Option<u8>, Option<u8>) {
         let pairs: &[(u8, u8)] = match self.core {
-            Core::Reader | Core::Writer => &crate::lower::MOVER_PAIRS,
-            Core::Unpack | Core::Math | Core::Pack => &crate::lower::COMPUTE_PAIRS,
+            Core::Reader | Core::Writer => &crate::passes::lower::MOVER_PAIRS,
+            Core::Unpack | Core::Math | Core::Pack => &crate::passes::lower::COMPUTE_PAIRS,
         };
         match pairs.get(depth) {
             Some(&(index, limit)) => (Some(index), Some(limit)),
@@ -233,8 +233,8 @@ impl Role {
     /// unknown. `Div`/`Rem`/`Max`/`Min`/`Slt` are signed, the shifts mask to
     /// 31 bits, and division by zero follows the ISA (`-1`, remainder `a`)
     /// rather than panicking.
-    fn iarith(&self, op: crate::mir::IOp, a: u8, b: u8) -> Option<u32> {
-        use crate::mir::IOp;
+    fn iarith(&self, op: crate::kernel::IOp, a: u8, b: u8) -> Option<u32> {
+        use crate::kernel::IOp;
         let a = self.reg(a)?;
         let b = self.reg(b)?;
         Some(match op {
@@ -280,7 +280,7 @@ impl Role {
             // against its own bound, not a free choice. A guard it could not
             // compute keeps the old law -- run the body on the first reach so
             // its pushes are visible, skip it afterwards.
-            MirOp::IfNonZero { cond } => {
+            Op::IfNonZero { cond } => {
                 let take = match self.reg(cond) {
                     Some(value) => value != 0,
                     None => self.taken.insert(self.pc),
@@ -295,11 +295,11 @@ impl Role {
                 }
                 return true;
             }
-            MirOp::EndIf => {
+            Op::EndIf => {
                 self.pc += 1;
                 return true;
             }
-            MirOp::Loop { count } => {
+            Op::Loop { count } => {
                 if count == 0 {
                     if let Some(&end) = self.exits.get(&self.pc) {
                         self.pc = end + 1;
@@ -312,7 +312,7 @@ impl Role {
                 }
                 true
             }
-            MirOp::EndLoop => {
+            Op::EndLoop => {
                 let mut index_update: Option<(u8, u32)> = None;
                 let next = match self.loops.last_mut() {
                     Some(frame) => {
@@ -344,7 +344,7 @@ impl Role {
                 }
                 true
             }
-            MirOp::CbReserve { cb, n } => {
+            Op::CbReserve { cb, n } => {
                 let cb_counters = pace.cb_counters(cb.0);
                 // The counters are L1 halfwords: a CB whose consumer has run
                 // ahead of its producer wraps, and `reserve_back`'s unsigned
@@ -361,13 +361,13 @@ impl Role {
                 self.pc += 1;
                 true
             }
-            MirOp::CbPush { cb, n } => {
+            Op::CbPush { cb, n } => {
                 let cb_counters = pace.cb_counters_mut(cb.0);
                 cb_counters.received = cb_counters.received.wrapping_add(n) & 0xFFFF;
                 self.pc += 1;
                 true
             }
-            MirOp::CbWait { cb, n } => {
+            Op::CbWait { cb, n } => {
                 let cb_counters = pace.cb_counters(cb.0);
                 if (cb_counters.received.wrapping_sub(cb_counters.acked) & 0xFFFF) < n {
                     return false;
@@ -375,13 +375,13 @@ impl Role {
                 self.pc += 1;
                 true
             }
-            MirOp::CbPop { cb, n } => {
+            Op::CbPop { cb, n } => {
                 let cb_counters = pace.cb_counters_mut(cb.0);
                 cb_counters.acked = cb_counters.acked.wrapping_add(n) & 0xFFFF;
                 self.pc += 1;
                 true
             }
-            MirOp::SemPost { sem } => {
+            Op::SemPost { sem } => {
                 let (value, max) = pace.sem(sem);
                 // `SEMPOST` **saturates** at the semaphore's maximum; it does
                 // not stall the thread (`riscv.rs`: "`SEMPOST`: increment
@@ -392,7 +392,7 @@ impl Role {
                 self.pc += 1;
                 true
             }
-            MirOp::SemWait { sem, before } => {
+            Op::SemWait { sem, before } => {
                 let (value, _) = pace.sem(sem);
                 if value == u32::from(before) {
                     return false;
@@ -401,7 +401,7 @@ impl Role {
                 self.pc += 1;
                 true
             }
-            MirOp::SemWaitNoGet { sem, before } => {
+            Op::SemWaitNoGet { sem, before } => {
                 let (value, _) = pace.sem(sem);
                 if value == u32::from(before) {
                     return false;
@@ -409,13 +409,13 @@ impl Role {
                 self.pc += 1;
                 true
             }
-            MirOp::SemGet { sem } => {
+            Op::SemGet { sem } => {
                 let (value, _) = pace.sem(sem);
                 pace.set_sem(sem, value.saturating_sub(1));
                 self.pc += 1;
                 true
             }
-            MirOp::SemWaitFree { sem } => {
+            Op::SemWaitFree { sem } => {
                 let (value, max) = pace.sem(sem);
                 if value >= max {
                     return false;
@@ -427,14 +427,14 @@ impl Role {
             // after its engine work, the consumer polls it and clears it. The
             // model runs it as a produced/taken pair with a capacity of one, the
             // same state `SemPost`/`SemWait` keep for the Sync Unit.
-            MirOp::L1Post { at } => {
+            Op::L1Post { at } => {
                 // A l1_semaphore word is a flag: the store sets it to one, full or
                 // not (`encode.rs`: a plain `sw` of `1`); it does not wait.
                 pace.set_l1(at, 1);
                 self.pc += 1;
                 true
             }
-            MirOp::L1WaitFree { at } => {
+            Op::L1WaitFree { at } => {
                 let (value, max) = pace.l1(at);
                 if value >= max {
                     return false;
@@ -442,7 +442,7 @@ impl Role {
                 self.pc += 1;
                 true
             }
-            MirOp::L1Wait { at } => {
+            Op::L1Wait { at } => {
                 let (value, _) = pace.l1(at);
                 if value == 0 {
                     return false;
@@ -451,7 +451,7 @@ impl Role {
                 self.pc += 1;
                 true
             }
-            MirOp::TensixSync => {
+            Op::TensixSync => {
                 self.pc += 1;
                 true
             }
@@ -460,7 +460,7 @@ impl Role {
             // evaluates, and the trips are that value clamped to
             // [`symbolic_trips`] (one more than a saturating counter): long
             // enough to expose a leak, never longer than the old fixed count.
-            MirOp::LoopReg { reg } => {
+            Op::LoopReg { reg } => {
                 let trips = match self.reg(reg) {
                     Some(value) => value.min(self.reg_trips),
                     None => self.reg_trips,
@@ -480,17 +480,17 @@ impl Role {
             // The scalar register file: the ops `lower` emits to compute a
             // loop bound or a branch guard (`Li`, a launch argument, and
             // `IArith` over them). Without these a guard has no value.
-            MirOp::Li { reg, value } => {
+            Op::Li { reg, value } => {
                 self.set_reg(reg, Some(value));
                 self.pc += 1;
                 true
             }
-            MirOp::LoadArg { reg, .. } => {
+            Op::LoadArg { reg, .. } => {
                 self.set_reg(reg, Some(self.arg_value));
                 self.pc += 1;
                 true
             }
-            MirOp::IArith { op, d, a, b } => {
+            Op::IArith { op, d, a, b } => {
                 let value = self.iarith(op, a, b);
                 self.set_reg(d, value);
                 self.pc += 1;
@@ -514,7 +514,7 @@ struct Pace {
 }
 
 impl Pace {
-    fn new(m: &MachineKernel) -> Self {
+    fn new(m: &Kernel) -> Self {
         // A cb a role waits on before it publishes it is loop-carried: the wait
         // of trip i consumes the push of trip i-1, so the body enters with one
         // page set in flight (tt-metal's `intermed0`, whose `copy_tile` is
@@ -533,13 +533,13 @@ impl Pace {
             let mut pushed: std::collections::BTreeSet<u16> = std::collections::BTreeSet::new();
             for op in m.stream(core) {
                 match op {
-                    MirOp::CbWait { cb, n } | MirOp::CbPop { cb, n } => {
+                    Op::CbWait { cb, n } | Op::CbPop { cb, n } => {
                         if !pushed.contains(&cb.0) {
                             let e = waiting.entry(cb.0).or_insert(0);
                             *e = (*e).max(n);
                         }
                     }
-                    MirOp::CbPush { cb, .. } => {
+                    Op::CbPush { cb, .. } => {
                         pushed.insert(cb.0);
                     }
                     _ => {}
@@ -570,7 +570,7 @@ impl Pace {
         }
         let mut sems = BTreeMap::new();
         for &(sem, value) in &m.sems {
-            let max = if u32::from(sem) == u32::from(crate::lower::SEM_MATH_PACK) {
+            let max = if u32::from(sem) == u32::from(crate::passes::lower::SEM_MATH_PACK) {
                 1
             } else {
                 tt_isa::arch::blackhole::sync::MAX_VALUE as u32
@@ -647,23 +647,23 @@ impl Waits {
 }
 
 /// What the op is waiting for, if it is a blocking circular-buffer operation.
-fn waits(op: &MirOp) -> Option<Waits> {
+fn waits(op: &Op) -> Option<Waits> {
     match *op {
-        MirOp::CbReserve { cb, .. } => Some(Waits::Pop(cb.0)),
-        MirOp::CbWait { cb, .. } => Some(Waits::Push(cb.0)),
-        MirOp::SemWait { sem, .. } | MirOp::SemWaitNoGet { sem, .. } => Some(Waits::Post(sem)),
-        MirOp::SemWaitFree { sem } | MirOp::SemPost { sem } => Some(Waits::Take(sem)),
+        Op::CbReserve { cb, .. } => Some(Waits::Pop(cb.0)),
+        Op::CbWait { cb, .. } => Some(Waits::Push(cb.0)),
+        Op::SemWait { sem, .. } | Op::SemWaitNoGet { sem, .. } => Some(Waits::Post(sem)),
+        Op::SemWaitFree { sem } | Op::SemPost { sem } => Some(Waits::Take(sem)),
         _ => None,
     }
 }
 
 /// Would `op` give the blocked role what `waits` names?
-fn provides(waits: Waits, op: &MirOp) -> bool {
+fn provides(waits: Waits, op: &Op) -> bool {
     match (waits, *op) {
-        (Waits::Push(cb), MirOp::CbPush { cb: at, .. }) => cb == at.0,
-        (Waits::Pop(cb), MirOp::CbPop { cb: at, .. }) => cb == at.0,
-        (Waits::Post(sem), MirOp::SemPost { sem: at }) => sem == at,
-        (Waits::Take(sem), MirOp::SemWait { sem: at, .. } | MirOp::SemGet { sem: at }) => sem == at,
+        (Waits::Push(cb), Op::CbPush { cb: at, .. }) => cb == at.0,
+        (Waits::Pop(cb), Op::CbPop { cb: at, .. }) => cb == at.0,
+        (Waits::Post(sem), Op::SemPost { sem: at }) => sem == at,
+        (Waits::Take(sem), Op::SemWait { sem: at, .. } | Op::SemGet { sem: at }) => sem == at,
         _ => false,
     }
 }
@@ -802,7 +802,7 @@ fn report_waits(roles: &[Role]) {
                 "  {wcore:?}[{wpc}] {wop:?} --needs {want}--> {pcore:?}[{at}] {prov:?}{wrapped}",
                 wcore = roles[waiter].core,
                 wpc = roles[waiter].pc,
-                wop = roles[waiter].current().unwrap_or(MirOp::EndLoop),
+                wop = roles[waiter].current().unwrap_or(Op::EndLoop),
                 want = want.name(),
                 pcore = roles[provider].core,
                 at = at,
@@ -821,7 +821,12 @@ fn report_waits(roles: &[Role]) {
 ///
 /// `Err` carries the op every role is blocked on, in `[Reader, Unpack, Math,
 /// Pack, Writer]` order; a role that finished reports `None`.
-pub(crate) fn stalled(m: &MachineKernel) -> Result<(), Vec<(Core, Option<MirOp>)>> {
+impl Kernel {
+    pub fn stalled(&self) -> Result<(), Vec<(Core, Option<Op>)>> {
+        stalled_of(self)
+    }
+}
+fn stalled_of(m: &Kernel) -> Result<(), Vec<(Core, Option<Op>)>> {
     let (done, blocked, _, roles) = drive(m, symbolic_trips(m));
     if done {
         return Ok(());
@@ -837,10 +842,7 @@ pub(crate) fn stalled(m: &MachineKernel) -> Result<(), Vec<(Core, Option<MirOp>)
 /// `state` is the pace at that instant, and `roles` are the stalled role
 /// programs (the pc every role stopped at, which is what [`report_waits`] must
 /// read — a fresh [`Role::new`] sits at pc 0 and names the wrong ops).
-fn drive(
-    m: &MachineKernel,
-    reg_trips: u32,
-) -> (bool, Vec<(Core, Option<MirOp>)>, Pace, Vec<Role>) {
+fn drive(m: &Kernel, reg_trips: u32) -> (bool, Vec<(Core, Option<Op>)>, Pace, Vec<Role>) {
     let cores = [
         Core::Reader,
         Core::Unpack,
@@ -848,10 +850,7 @@ fn drive(
         Core::Pack,
         Core::Writer,
     ];
-    let mut roles: Vec<Role> = cores
-        .iter()
-        .map(|&c| Role::new(m, c, reg_trips))
-        .collect();
+    let mut roles: Vec<Role> = cores.iter().map(|&c| Role::new(m, c, reg_trips)).collect();
     let mut pace = Pace::new(m);
     let mut budget = 0u64;
     for role in &roles {
@@ -859,13 +858,13 @@ fn drive(
         let mut open: Vec<u64> = Vec::new();
         for op in &role.ops {
             match op {
-                MirOp::Loop { count } => {
+                Op::Loop { count } => {
                     let count = u64::from(*count).max(1);
                     open.push(count);
                     trips = trips.saturating_mul(count);
                 }
-                MirOp::LoopReg { .. } => open.push(1),
-                MirOp::EndLoop => {
+                Op::LoopReg { .. } => open.push(1),
+                Op::EndLoop => {
                     if let Some(count) = open.pop() {
                         trips /= count;
                     }
@@ -893,7 +892,7 @@ fn drive(
             return (true, Vec::new(), pace, roles);
         }
         if !progress {
-            let blocked: Vec<(Core, Option<MirOp>)> = roles
+            let blocked: Vec<(Core, Option<Op>)> = roles
                 .iter()
                 .map(|r| (r.core, if r.done { None } else { r.current() }))
                 .collect();
@@ -926,7 +925,7 @@ fn drive(
         "skamandros: the deadlock model used its whole {budget}-pass budget without reaching every \
          role's end; this is the model's bound, not a program that stalls"
     );
-    let blocked: Vec<(Core, Option<MirOp>)> = roles.iter().map(|r| (r.core, r.current())).collect();
+    let blocked: Vec<(Core, Option<Op>)> = roles.iter().map(|r| (r.core, r.current())).collect();
     (false, blocked, pace, roles)
 }
 
@@ -942,27 +941,29 @@ fn drive(
 /// far is what makes a *runtime* bound's hand-off checked at all: one trip is
 /// the case the benchmarks at small K hid, and skipping was the hole that let a
 /// launch with an unsatisfiable hand-off reach the card and hang it.
-fn symbolic_trips(m: &MachineKernel) -> u32 {
+fn symbolic_trips(m: &Kernel) -> u32 {
     let pages = m.cbs.iter().map(|(_, info)| info.len).max().unwrap_or(1);
     let max_sem = u32::from(tt_isa::arch::blackhole::sync::MAX_VALUE);
     u32::try_from(pages).unwrap_or(u32::MAX).max(max_sem) + 1
 }
 
 /// Refuse a machine kernel whose launch cannot finish.
-pub(crate) fn check(m: &MachineKernel) -> Result<(), ttStatus> {
-    check_niu_barriers(m)?;
-    match stalled(m) {
-        Ok(()) => Ok(()),
-        Err(blocked) => {
-            eprintln!("skamandros: deadlock deadlock, every core is blocked:");
-            for (core, op) in blocked {
-                match op {
-                    Some(op) => eprintln!("  {core:?}: {op:?}"),
-                    None => eprintln!("  {core:?}: finished"),
+impl Kernel {
+    pub fn check_deadlock(&self) -> Result<(), ttStatus> {
+        check_niu_barriers(self)?;
+        match self.stalled() {
+            Ok(()) => Ok(()),
+            Err(blocked) => {
+                eprintln!("skamandros: deadlock deadlock, every core is blocked:");
+                for (core, op) in blocked {
+                    match op {
+                        Some(op) => eprintln!("  {core:?}: {op:?}"),
+                        None => eprintln!("  {core:?}: finished"),
+                    }
                 }
+                eprintln!("libskamandros: the roles' waits form a cycle");
+                Err(ttStatus::TT_ERROR_CB_DEADLOCK)
             }
-            eprintln!("libskamandros: the roles' waits form a cycle");
-            Err(ttStatus::TT_ERROR_CB_DEADLOCK)
         }
     }
 }
@@ -981,12 +982,12 @@ pub(crate) fn check(m: &MachineKernel) -> Result<(), ttStatus> {
 /// is legal: its target is the seed, which is already met. The seed itself is
 /// the encoder's prologue, once per program, and is asserted by the encoder
 /// tests.
-fn check_niu_barriers(m: &MachineKernel) -> Result<(), ttStatus> {
+fn check_niu_barriers(m: &Kernel) -> Result<(), ttStatus> {
     use crate::riscv::reg;
     use tt_isa::arch::blackhole::noc::niu::initiator;
     // The Quasar movers complete through the overlay's RoCC counter
     // (`RoccPoll`); the NIU barriers belong to Blackhole's movers.
-    if m.target != crate::mir::Target::Blackhole {
+    if m.target != crate::kernel::Target::Blackhole {
         return Ok(());
     }
     for core in [Core::Reader, Core::Writer] {
@@ -996,16 +997,16 @@ fn check_niu_barriers(m: &MachineKernel) -> Result<(), ttStatus> {
         let mut last_li: BTreeMap<u8, u32> = BTreeMap::new();
         for op in m.stream(core) {
             match op {
-                MirOp::Increment { reg: r } if r == reg::S5 => pending = true,
-                MirOp::Li { reg: r, value } => {
+                Op::Increment { reg: r } if r == reg::S5 => pending = true,
+                Op::Li { reg: r, value } => {
                     last_li.insert(r, value);
                 }
-                MirOp::Sw { value, at, .. } if at == initiator::CMD_CTRL as i32 => {
+                Op::Sw { value, at, .. } if at == initiator::CMD_CTRL as i32 => {
                     if last_li.get(&value) == Some(&1) {
                         pending = false;
                     }
                 }
-                MirOp::NiuReadsFlushed { issued: r, .. } => {
+                Op::NiuReadsFlushed { issued: r, .. } => {
                     if core != Core::Reader || r != reg::S5 || pending {
                         eprintln!(
                             "skamandros: NIU barrier deadlock: {core:?}: {op:?} counts an issue the NIU was never asked for, so its target never moves"
@@ -1013,7 +1014,7 @@ fn check_niu_barriers(m: &MachineKernel) -> Result<(), ttStatus> {
                         return Err(ttStatus::TT_ERROR_CB_DEADLOCK);
                     }
                 }
-                MirOp::NiuWritesFlushed { issued: r, .. } => {
+                Op::NiuWritesFlushed { issued: r, .. } => {
                     if core != Core::Writer || r != reg::S5 || pending {
                         eprintln!(
                             "skamandros: NIU barrier deadlock: {core:?}: {op:?} counts an issue the NIU was never asked for, so its target never moves"
@@ -1059,8 +1060,8 @@ const HEAVY_FIXTURES: &[&str] = &[
 fn the_recorded_fused_body_paces() {
     let text =
         std::fs::read_to_string("programs/gdn_fused_full.ir").expect("programs/gdn_fused_full.ir");
-    let k = crate::ir::Kernel::parse(&text).expect("parse");
-    crate::compile::compile_uncached(&k, crate::mir::Target::Blackhole)
+    let k = crate::kernel::Kernel::parse(&text).expect("parse");
+    crate::compile::compile_uncached(&k, crate::kernel::Target::Blackhole)
         .expect("the recorded fused body must compile and pace");
 }
 
@@ -1077,8 +1078,8 @@ fn the_recorded_fused_body_paces() {
 fn the_short_chunks_one_trip_loop_paces() {
     let text = std::fs::read_to_string("programs/qwen_gdn_scan_tt2.ir")
         .expect("programs/qwen_gdn_scan_tt2.ir");
-    let k = crate::ir::Kernel::parse(&text).expect("parse");
-    crate::compile::compile_uncached(&k, crate::mir::Target::Blackhole)
+    let k = crate::kernel::Kernel::parse(&text).expect("parse");
+    crate::compile::compile_uncached(&k, crate::kernel::Target::Blackhole)
         .expect("a one-trip sub-chunk loop must pace");
 }
 
@@ -1110,13 +1111,13 @@ fn pace_recorded(skip: &[&str]) {
         let Ok(text) = std::fs::read_to_string(&path) else {
             continue;
         };
-        let Ok(k) = crate::ir::Kernel::parse(&text) else {
+        let Ok(k) = crate::kernel::Kernel::parse(&text) else {
             continue;
         };
         if std::env::var("SKAM_EDGES").is_ok() {
             eprintln!("SKAM_EDGES fixture {}", path.display());
         }
-        match crate::compile::compile_uncached(&k, crate::mir::Target::Blackhole) {
+        match crate::compile::compile_uncached(&k, crate::kernel::Target::Blackhole) {
             Ok(_) => checked += 1,
             Err(crate::status::ttStatus::TT_ERROR_CB_DEADLOCK) => {
                 refused.push(path.display().to_string());
@@ -1135,12 +1136,12 @@ fn pace_recorded(skip: &[&str]) {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::ir::DType;
-    use crate::mir::{CbInfo, MirOp};
+    use crate::dtype::DType;
+    use crate::kernel::{CbInfo, Op};
     use crate::status::ttStatus;
 
     /// One CB of `len` pages.
-    fn new_cb(m: &mut MachineKernel, len: u16) -> crate::mir::Cb {
+    fn new_cb(m: &mut Kernel, len: u16) -> crate::kernel::Cb {
         m.cbs.push(CbInfo {
             dtype: DType::F32,
             page: [32, 32],
@@ -1155,19 +1156,19 @@ mod tests {
     /// consumer's own post: the two block each other whatever the order.
     #[test]
     fn a_cycle_through_a_cb_and_a_semaphore_is_refused() {
-        let mut m = MachineKernel::default();
+        let mut m = Kernel::default();
         let cb = new_cb(&mut m, 1);
         m.sems = vec![(0, 0)];
         // The producer needs the token first, so it never publishes.
-        m.push(Core::Math, MirOp::SemWait { sem: 0, before: 0 });
-        m.push(Core::Math, MirOp::CbReserve { cb, n: 1 });
-        m.push(Core::Math, MirOp::CbPush { cb, n: 1 });
+        m.push(Core::Math, Op::SemWait { sem: 0, before: 0 });
+        m.push(Core::Math, Op::CbReserve { cb, n: 1 });
+        m.push(Core::Math, Op::CbPush { cb, n: 1 });
         // The consumer publishes the token only after reading the page.
-        m.push(Core::Unpack, MirOp::CbWait { cb, n: 1 });
-        m.push(Core::Unpack, MirOp::CbPop { cb, n: 1 });
-        m.push(Core::Unpack, MirOp::SemPost { sem: 0 });
+        m.push(Core::Unpack, Op::CbWait { cb, n: 1 });
+        m.push(Core::Unpack, Op::CbPop { cb, n: 1 });
+        m.push(Core::Unpack, Op::SemPost { sem: 0 });
         assert_eq!(
-            check(&m).expect_err("the cycle must be refused"),
+            m.check_deadlock().expect_err("the cycle must be refused"),
             ttStatus::TT_ERROR_CB_DEADLOCK
         );
     }
@@ -1177,17 +1178,18 @@ mod tests {
     /// runs.
     #[test]
     fn a_cb_operation_that_orders_the_post_first_finishes() {
-        let mut m = MachineKernel::default();
+        let mut m = Kernel::default();
         let cb = new_cb(&mut m, 1);
         m.sems = vec![(0, 0)];
-        m.push(Core::Reader, MirOp::CbReserve { cb, n: 1 });
-        m.push(Core::Reader, MirOp::CbPush { cb, n: 1 });
-        m.push(Core::Math, MirOp::SemPost { sem: 0 });
-        m.push(Core::Unpack, MirOp::CbWait { cb, n: 1 });
-        m.push(Core::Unpack, MirOp::SemWait { sem: 0, before: 0 });
-        m.push(Core::Unpack, MirOp::CbPop { cb, n: 1 });
-        m.push(Core::Math, MirOp::CbReserve { cb, n: 1 });
-        check(&m).expect("this circular-buffer operation completes");
+        m.push(Core::Reader, Op::CbReserve { cb, n: 1 });
+        m.push(Core::Reader, Op::CbPush { cb, n: 1 });
+        m.push(Core::Math, Op::SemPost { sem: 0 });
+        m.push(Core::Unpack, Op::CbWait { cb, n: 1 });
+        m.push(Core::Unpack, Op::SemWait { sem: 0, before: 0 });
+        m.push(Core::Unpack, Op::CbPop { cb, n: 1 });
+        m.push(Core::Math, Op::CbReserve { cb, n: 1 });
+        m.check_deadlock()
+            .expect("this circular-buffer operation completes");
     }
 
     /// cumulative-wait probe (counting half): tt-metal requires repeated
@@ -1200,14 +1202,14 @@ mod tests {
     /// pins that our emission never stages the non-cumulative form.
     #[test]
     fn cumulative_waits_without_a_pop_finish() {
-        let mut m = MachineKernel::default();
+        let mut m = Kernel::default();
         let cb = new_cb(&mut m, 4);
-        m.push(Core::Reader, MirOp::CbReserve { cb, n: 2 });
-        m.push(Core::Reader, MirOp::CbPush { cb, n: 2 });
-        m.push(Core::Unpack, MirOp::CbWait { cb, n: 1 });
-        m.push(Core::Unpack, MirOp::CbWait { cb, n: 2 });
-        m.push(Core::Unpack, MirOp::CbPop { cb, n: 2 });
-        check(&m).expect("cumulative waits finish");
+        m.push(Core::Reader, Op::CbReserve { cb, n: 2 });
+        m.push(Core::Reader, Op::CbPush { cb, n: 2 });
+        m.push(Core::Unpack, Op::CbWait { cb, n: 1 });
+        m.push(Core::Unpack, Op::CbWait { cb, n: 2 });
+        m.push(Core::Unpack, Op::CbPop { cb, n: 2 });
+        m.check_deadlock().expect("cumulative waits finish");
     }
 
     /// A `sum` fold inside a loop, one page per tile: the shape a norm walks.
@@ -1242,15 +1244,24 @@ endloop
 store 32,32 %bo [0] = %acc
 copy 32,32 %po [0] = %bo [0]
 ";
-        let k = crate::ir::Kernel::parse(PROGRAM).expect("parses");
+        let k = crate::kernel::Kernel::parse(PROGRAM).expect("parses");
         k.verify().expect("verifies");
-        let k = crate::unfold::unfold(&k).expect("unfold");
-        let mut k = crate::mover::add_movers(&k).expect("movers");
+        let k = {
+            let mut __k = k.clone();
+            __k.unfold().expect("unfold");
+            __k
+        };
+        let mut k = {
+            let mut __k = k.clone();
+            __k.add_movers().expect("movers");
+            __k
+        };
         k.sync_cbs().expect("cbs");
-        let mut m = k.lower().expect("lower");
-        crate::optimize::reg_sync(&mut m).expect("semaphores");
-        m.sems.extend(crate::lower::LOCK_SEMS);
-        check(&m).expect("a fold in a loop completes");
+        k.lower().expect("lower");
+        let mut m = k;
+        m.reg_sync().expect("semaphores");
+        m.sems.extend(crate::passes::lower::LOCK_SEMS);
+        m.check_deadlock().expect("a fold in a loop completes");
     }
 
     /// A count advanced with no issue behind it is a target the NIU will never
@@ -1258,37 +1269,39 @@ copy 32,32 %po [0] = %bo [0]
     /// the card.
     #[test]
     fn a_niu_barrier_behind_a_count_with_no_issue_is_refused() {
-        let mut m = MachineKernel::default();
+        let mut m = Kernel::default();
         m.push(
             Core::Writer,
-            MirOp::Increment {
+            Op::Increment {
                 reg: crate::riscv::reg::S5,
             },
         );
         m.push(
             Core::Writer,
-            MirOp::NiuWritesFlushed {
+            Op::NiuWritesFlushed {
                 acked: tt_isa::arch::blackhole::noc::niu::WR_ACK_RECEIVED as i32,
                 issued: crate::riscv::reg::S5,
-                outstanding: tt_isa::arch::blackhole::noc::niu::reqs_outstanding(crate::mover::TXN)
-                    as i32,
+                outstanding: tt_isa::arch::blackhole::noc::niu::reqs_outstanding(
+                    crate::passes::mover::TXN,
+                ) as i32,
             },
         );
-        assert_eq!(check(&m), Err(ttStatus::TT_ERROR_CB_DEADLOCK));
+        assert_eq!(m.check_deadlock(), Err(ttStatus::TT_ERROR_CB_DEADLOCK));
     }
 
     /// A barrier with no new count is legal: its target is the seed's value,
     /// which is already met, so it cannot spin.
     #[test]
     fn a_niu_barrier_with_no_new_count_passes_the_proof() {
-        let mut m = MachineKernel::default();
+        let mut m = Kernel::default();
         m.push(
             Core::Writer,
-            MirOp::NiuWritesFlushed {
+            Op::NiuWritesFlushed {
                 acked: tt_isa::arch::blackhole::noc::niu::WR_ACK_RECEIVED as i32,
                 issued: crate::riscv::reg::S5,
-                outstanding: tt_isa::arch::blackhole::noc::niu::reqs_outstanding(crate::mover::TXN)
-                    as i32,
+                outstanding: tt_isa::arch::blackhole::noc::niu::reqs_outstanding(
+                    crate::passes::mover::TXN,
+                ) as i32,
             },
         );
         check_niu_barriers(&m).expect("a barrier with nothing outstanding");
@@ -1299,18 +1312,18 @@ copy 32,32 %po [0] = %bo [0]
     fn a_niu_barrier_behind_one_marked_issue_passes_the_proof() {
         use crate::riscv::reg;
         use tt_isa::arch::blackhole::noc::niu::initiator;
-        let mut m = MachineKernel::default();
-        m.push(Core::Writer, MirOp::Increment { reg: reg::S5 });
+        let mut m = Kernel::default();
+        m.push(Core::Writer, Op::Increment { reg: reg::S5 });
         m.push(
             Core::Writer,
-            MirOp::Li {
+            Op::Li {
                 reg: reg::T0,
                 value: 1,
             },
         );
         m.push(
             Core::Writer,
-            MirOp::Sw {
+            Op::Sw {
                 value: reg::T0,
                 base: reg::T5,
                 at: initiator::CMD_CTRL as i32,
@@ -1318,11 +1331,12 @@ copy 32,32 %po [0] = %bo [0]
         );
         m.push(
             Core::Writer,
-            MirOp::NiuWritesFlushed {
+            Op::NiuWritesFlushed {
                 acked: tt_isa::arch::blackhole::noc::niu::WR_ACK_RECEIVED as i32,
                 issued: crate::riscv::reg::S5,
-                outstanding: tt_isa::arch::blackhole::noc::niu::reqs_outstanding(crate::mover::TXN)
-                    as i32,
+                outstanding: tt_isa::arch::blackhole::noc::niu::reqs_outstanding(
+                    crate::passes::mover::TXN,
+                ) as i32,
             },
         );
         check_niu_barriers(&m).expect("one issue behind the barrier");

@@ -30,7 +30,7 @@
 //! this pass follows it: it drops the transpose, points the cast at the
 //! transpose's source, and sets `b_transpose` on the matmul. The cast stays the
 //! matmul's operand, so its declared `tf32` type is unchanged. That cast is a
-//! type-level alias (`ir::tf32_cast_is_alias`, `lower::owner` follows it): it
+//! type-level alias (`crate::dtype::tf32_cast_is_alias`, `lower::owner` follows it): it
 //! emits no instruction, and the value is the `f32` page whose bits the
 //! unpacker truncates to ten mantissa bits on the `Src` path. Dropping it would
 //! keep the same bits but type the matmul's operand `f32`, which the verifier
@@ -49,9 +49,12 @@
 //! the transpose both have exactly one reader: a second use of either is left
 //! alone (`matmul %acc %t %t` counts two).
 
+use crate::dtype;
 use std::collections::{BTreeMap, BTreeSet};
 
-use crate::ir::{self, Kernel, Op, OpId};
+use crate::kernel::{Kernel, OpId, OpKind};
+use crate::op::Op;
+use crate::parse::{self};
 use crate::status::ttStatus;
 
 /// Rewrite every `matmul` whose `b` is a single-use `transpose` — or the
@@ -66,7 +69,14 @@ use crate::status::ttStatus;
 /// The pass runs on the virtual kernel, before the movers and before the
 /// lowering stages a computed operand: a fused operand must not have a staging
 /// page minted for it.
-pub fn fuse_matmul_transpose(k: &Kernel) -> Result<Kernel, ttStatus> {
+impl Kernel {
+    pub fn fuse_matmul_transpose(&mut self) -> Result<(), ttStatus> {
+        let out = fuse_matmul_transpose_of(self)?;
+        *self = out;
+        Ok(())
+    }
+}
+fn fuse_matmul_transpose_of(k: &Kernel) -> Result<Kernel, ttStatus> {
     // Every parameter occurrence, so "the transpose has no other use" is one
     // count over the whole program and not a walk that can miss an operand.
     let mut uses: BTreeMap<OpId, u32> = BTreeMap::new();
@@ -109,7 +119,7 @@ pub fn fuse_matmul_transpose(k: &Kernel) -> Result<Kernel, ttStatus> {
         let Op::Cast { src: t, dtype } = *k.at(b) else {
             continue;
         };
-        if !ir::tf32_cast_is_alias(k.dtype(t), dtype) {
+        if !crate::dtype::tf32_cast_is_alias(k.dtype(t), dtype) {
             continue;
         }
         let Op::Transpose { src } = *k.at(t) else {
@@ -127,6 +137,7 @@ pub fn fuse_matmul_transpose(k: &Kernel) -> Result<Kernel, ttStatus> {
         return Ok(k.clone());
     }
     let mut out = Kernel::default();
+    out.shapes = k.shapes.clone();
     let mut map: BTreeMap<OpId, OpId> = BTreeMap::new();
     for (id, op) in k.ops() {
         if drop.contains(&id) {
@@ -157,13 +168,14 @@ pub fn fuse_matmul_transpose(k: &Kernel) -> Result<Kernel, ttStatus> {
             *named = *b;
             *b_transpose = true;
         }
-        ir::renumber(&mut op, &map)?;
-        let new = out.push(op);
+        dtype::renumber(&mut op, &map)?;
+        let new = out.push_id(OpKind::Virtual, op);
         if let Some(name) = k.names.get(&id) {
             out.names.insert(new, name.clone());
         }
         map.insert(id, new);
     }
+    out.renumber_shapes(&map)?;
     Ok(out)
 }
 
@@ -197,7 +209,7 @@ copy 32,32 %pout [0] = %bo [0]
     #[test]
     fn a_single_use_transpose_becomes_the_matmul_flag() {
         let k = Kernel::parse(FUSED).expect("the program parses");
-        let out = fuse_matmul_transpose(&k).expect("the rewrite runs");
+        let out = fuse_matmul_transpose_of(&k).expect("the rewrite runs");
         assert_eq!(out.len(), k.len() - 1, "one op fewer");
         assert!(
             !out.ops().any(|(_, op)| matches!(op, Op::Transpose { .. })),
@@ -251,15 +263,13 @@ store 32,32 %bo [0] = %acc
 copy 32,32 %pout [0] = %bo [0]
 ";
         let explicit = Kernel::parse(FUSED_BF16).expect("the program parses");
-        let fused = fuse_matmul_transpose(&explicit).expect("the rewrite runs");
-        let explicit = crate::mover::add_movers(&explicit)
-            .expect("the explicit program stages")
-            .lower()
-            .expect("the explicit program lowers");
-        let fused = crate::mover::add_movers(&fused)
-            .expect("the fused program stages")
-            .lower()
-            .expect("the fused program lowers");
+        let fused = fuse_matmul_transpose_of(&explicit).expect("the rewrite runs");
+        let mut explicit = explicit;
+        explicit.add_movers().expect("the explicit program stages");
+        explicit.lower().expect("the explicit program lowers");
+        let mut fused = fused;
+        fused.add_movers().expect("the fused program stages");
+        fused.lower().expect("the fused program lowers");
         assert_eq!(
             fused.cbs.iter().count() + 1,
             explicit.cbs.iter().count(),
@@ -280,7 +290,7 @@ copy 32,32 %pout [0] = %bo [0]
                 "store 32,32 %bt [0] = %kt\nmatmul %acc %q %kt",
             );
         let k = Kernel::parse(&text).expect("the program parses");
-        let out = fuse_matmul_transpose(&k).expect("the rewrite runs");
+        let out = fuse_matmul_transpose_of(&k).expect("the rewrite runs");
         assert_eq!(out.len(), k.len(), "nothing is dropped");
         assert_eq!(
             out.ops()
@@ -297,7 +307,7 @@ copy 32,32 %pout [0] = %bo [0]
     fn the_same_value_twice_is_a_second_use() {
         let text = FUSED.replace("matmul %acc %q %kt", "matmul %acc %kt %kt");
         let k = Kernel::parse(&text).expect("the program parses");
-        let out = fuse_matmul_transpose(&k).expect("the rewrite runs");
+        let out = fuse_matmul_transpose_of(&k).expect("the rewrite runs");
         assert_eq!(out.len(), k.len(), "nothing is dropped");
     }
 }

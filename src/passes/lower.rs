@@ -13,17 +13,18 @@
 //!
 //! Lowering runs the simplest possible allocation: one `Dst` per value, one
 //! lane-register pair per value, one cb per buffer, and no hardware limit.
-//! [`crate::alloc::alloc`] is the pass that brings those inside the limits.
+//! [`crate::passes::alloc::alloc`] is the pass that brings those inside the limits.
 
 use std::collections::{BTreeMap, BTreeSet};
 
-use crate::ir::{
-    BOp, DType, Dim, Extent, Kernel, Op, OpId, RegShape, Span, UOp, access_shape, unit_of,
-};
-use crate::mir::{
-    Bcast, BinarySfpOp, Cb, Core, Dst, ElwOp, IOp, LReg, MachineKernel, MirOp, PackMask, Target,
+use crate::dtype::{BOp, UOp};
+use crate::dtype::{DType, Dim, Extent, RegShape, Span, access_shape, unit_of};
+use crate::kernel::{
+    Bcast, BinarySfpOp, Cb, Core, Dst, DstId, ElwOp, IOp, LReg, LRegId, PackMask, Target,
     UnarySfpOp,
 };
+use crate::kernel::{Kernel, OpId, OpKind};
+use crate::op::Op;
 use crate::riscv::reg;
 use crate::status::ttStatus;
 use tt_isa::cfg::blackhole::thread;
@@ -34,14 +35,14 @@ pub const SEM_MATH_PACK: u8 = 6;
 /// tt-metal's `semaphore::UNPACK_SYNC` (`ckernel_structs.h:20`): the unpacker
 /// posts it when a config context is handed to the hardware and gets it once
 /// the `MOP` is issued, so the RISC spin named by
-/// [`crate::mir::MirOp::SemPollBelow`] bounds the contexts in flight.
+/// [`crate::kernel::Op::SemPollBelow`] bounds the contexts in flight.
 pub const SEM_UNPACK_SYNC: u8 = 5;
 pub const LOCK_SEMS: [(u8, u8); 2] = [(SEM_MATH_PACK, 0), (SEM_UNPACK_SYNC, 0)];
 
 /// The L1-word l1_semaphore: one 32-bit word per circular-buffer operation edge the Sync Unit cannot
 /// hold, placed in the kernel's data arena by
-/// [`crate::alloc::plan_cbs`] and driven by the producer's `SW` and the
-/// consumer's poll (`MirOp::L1Post`, `L1WaitFree`, `L1Wait`).
+/// [`crate::passes::alloc::plan_cbs`] and driven by the producer's `SW` and the
+/// consumer's poll (`Op::L1Post`, `L1WaitFree`, `L1Wait`).
 ///
 /// Eight, mirroring the Sync Unit's own `Semaphores[8]`: the l1_semaphore is the
 /// overflow of one mechanism, so it is sized to the same number of edges.
@@ -296,7 +297,7 @@ struct Plan {
     /// every read, so their circular-buffer operation counts match by construction.
     staged_publish_at: BTreeMap<OpId, Option<OpId>>,
     /// The byte offset of each parameter's launch-argument block, in program
-    /// order. See [`crate::mover::arg_blocks`].
+    /// order. See [`crate::passes::mover::arg_blocks`].
     arg_block: Vec<i32>,
     /// The site an `expand` owns, by its op id, in the order the sites were
     /// minted.
@@ -308,14 +309,14 @@ struct Plan {
 /// arguments, grid coordinates, integer and comparison arithmetic over them,
 /// bool/i32 casts and selects). Anything else keeps the old refusal, which
 /// names the missing lowering instead of staging half a value.
-fn scalar_stagable(k: &Kernel, value: crate::ir::OpId) -> bool {
+fn scalar_stagable(k: &Kernel, value: crate::kernel::OpId) -> bool {
     if k.shape(value) != RegShape::Scalar {
         return false;
     }
     match *k.at(value) {
         Op::Const { .. } | Op::Variable { .. } | Op::GridCoord { .. } => true,
         // The induction; the bound never evaluates.
-        Op::Loop { .. } => true,
+        Op::VirtLoop { .. } => true,
         Op::Binary { op, a, b } => {
             (op.returns_bool() || int_op(op).is_some())
                 && scalar_stagable(k, a)
@@ -359,9 +360,9 @@ fn scalar_stagable(k: &Kernel, value: crate::ir::OpId) -> bool {
 ///
 /// Nothing here is limited by the hardware: the point of lowering with no reuse
 /// is that a missing register is a `plan`-time error, not a silent overlay.
-fn prepare(k: &Kernel, data_base: u32) -> Result<(Plan, MachineKernel, Alloc), ttStatus> {
-    use crate::mir::{CbInfo, DstInfo};
-    let mut m = MachineKernel::default();
+fn prepare(k: &Kernel, data_base: u32) -> Result<(Plan, Kernel, Alloc), ttStatus> {
+    use crate::kernel::{CbInfo, DstInfo};
+    let mut m = Kernel::default();
     let mut place: BTreeMap<OpId, Dst> = BTreeMap::new();
     let mut block: BTreeMap<OpId, Vec<Dst>> = BTreeMap::new();
     let mut lreg: BTreeMap<OpId, (LReg, LReg)> = BTreeMap::new();
@@ -402,7 +403,7 @@ fn prepare(k: &Kernel, data_base: u32) -> Result<(Plan, MachineKernel, Alloc), t
         if k.shape(at) == RegShape::Scalar {
             continue;
         }
-        if crate::ir::broadcast_pair(k, &op).is_some() {
+        if crate::dtype::broadcast_pair(k, &op).is_some() {
             continue;
         }
         for v in [a, b] {
@@ -440,8 +441,8 @@ fn prepare(k: &Kernel, data_base: u32) -> Result<(Plan, MachineKernel, Alloc), t
     let mut use_stacks: BTreeMap<OpId, Vec<Vec<OpId>>> = BTreeMap::new();
     for (at, op) in k.ops() {
         match *op {
-            Op::Loop { .. } => loop_stack.push(at),
-            Op::EndLoop => {
+            Op::VirtLoop { .. } => loop_stack.push(at),
+            Op::VirtEndLoop => {
                 loop_stack.pop();
             }
             _ => {}
@@ -505,7 +506,7 @@ fn prepare(k: &Kernel, data_base: u32) -> Result<(Plan, MachineKernel, Alloc), t
         // A type-level `tf32` cast names the source's register: it has no
         // `Dst` region and no lane of its own.
         if let Op::Cast { src, dtype } = *op
-            && crate::ir::tf32_cast_is_alias(k.dtype(src), dtype)
+            && crate::dtype::tf32_cast_is_alias(k.dtype(src), dtype)
         {
             continue;
         }
@@ -542,10 +543,10 @@ fn prepare(k: &Kernel, data_base: u32) -> Result<(Plan, MachineKernel, Alloc), t
                 }
             };
             place.insert(id, reg);
-            while usize::from(m.lregs.len()) < usize::from(crate::alloc::LREGS) {
-                m.lregs.push(crate::kernel::LReg { dtype, index: 0 });
+            while usize::from(m.lregs.len()) < usize::from(crate::passes::alloc::LREGS) {
+                m.lregs.push(crate::kernel::LRegInfo { dtype, index: 0 });
             }
-            lreg.insert(id, (LReg(0), LReg(1)));
+            lreg.insert(id, (LRegId(0), LRegId(1)));
             continue;
         }
         // A block is `m * n` tile regions, each with its own liveness.
@@ -556,7 +557,7 @@ fn prepare(k: &Kernel, data_base: u32) -> Result<(Plan, MachineKernel, Alloc), t
             regs.push(m.dsts.push(DstInfo {
                 dtype,
                 shape: [32, 32],
-                        row: 0,
+                row: 0,
             }));
         }
         place.insert(id, regs[0]);
@@ -566,10 +567,10 @@ fn prepare(k: &Kernel, data_base: u32) -> Result<(Plan, MachineKernel, Alloc), t
         // A body's lanes are the hardware's own: lane 0 is the input and lane 1
         // the output of every row body, with 2..7 as the scratch the bodies
         // name (an `exp2` or a reciprocal needs all six).
-        while usize::from(m.lregs.len()) < usize::from(crate::alloc::LREGS) {
-            m.lregs.push(crate::kernel::LReg { dtype, index: 0 });
+        while usize::from(m.lregs.len()) < usize::from(crate::passes::alloc::LREGS) {
+            m.lregs.push(crate::kernel::LRegInfo { dtype, index: 0 });
         }
-        lreg.insert(id, (LReg(0), LReg(1)));
+        lreg.insert(id, (LRegId(0), LRegId(1)));
     }
     // The block values' `Dst` sections are assembled by `lower_with`, after
     // the operand walk has decided which of them enter `Dst` at all.
@@ -693,10 +694,10 @@ fn prepare(k: &Kernel, data_base: u32) -> Result<(Plan, MachineKernel, Alloc), t
             plan.expand.insert(at, plan.expand.len());
         }
     }
-    m.mcast = vec![crate::mir::McastSite::default(); plan.expand.len()];
+    m.mcast = vec![crate::kernel::McastSite::default(); plan.expand.len()];
     m.grid = crate::compile::grid_terms(k)?;
     m.launch_params = crate::compile::parameter_kinds(k);
-    plan.arg_block = crate::mover::arg_blocks(&m.launch_params);
+    plan.arg_block = crate::passes::mover::arg_blocks(&m.launch_params);
     // The cbs are placed *before* the walk: a mover that names a page's L1
     // address (a copy whose index is read out of a page) needs it here, and the
     // cb set is already final — the program's cbs, the ones page and the
@@ -709,7 +710,7 @@ fn prepare(k: &Kernel, data_base: u32) -> Result<(Plan, MachineKernel, Alloc), t
 /// by the unpacker: a `matmul`'s two operands, a reduce's operand and scaler,
 /// and the two operands of an FPU broadcast.
 fn page_operands(k: &Kernel, op: &Op) -> Vec<OpId> {
-    if let Some((tile, narrow)) = crate::ir::broadcast_pair(k, op) {
+    if let Some((tile, narrow)) = crate::dtype::broadcast_pair(k, op) {
         // A scalar *constant* narrow is the binary lane op's immediate
         // (`scalar_const`), not a page: the datapath reads it as a word, and
         // the tile beside it takes the lane path through `Dst`. Neither is a
@@ -739,7 +740,7 @@ fn owner(k: &Kernel, value: OpId) -> OpId {
             // `cast x to tf32` and `cast tf32 to f32` are type-level: the
             // value stays in the source's register, so its consumers own the
             // same `Dst` region.
-            Op::Cast { src, dtype } if crate::ir::tf32_cast_is_alias(k.dtype(src), dtype) => {
+            Op::Cast { src, dtype } if crate::dtype::tf32_cast_is_alias(k.dtype(src), dtype) => {
                 at = src;
             }
             // An elementwise `max`/`min` against an accumulator writes back
@@ -770,7 +771,7 @@ impl Kernel {
     /// The launch path lowers with [`Kernel::lower_at_for`] instead, because its
     /// program block may be larger; the tests use this form.
     #[cfg(test)]
-    pub fn lower(&self) -> Result<MachineKernel, ttStatus> {
+    pub fn lower(&mut self) -> Result<(), ttStatus> {
         self.lower_at_for(
             tt_isa::arch::blackhole::l1::DATA.base as u32,
             Target::Blackhole,
@@ -779,9 +780,15 @@ impl Kernel {
 
     /// Lower for `target` over an arena starting at `data_base` (the top of the
     /// module's kernel config block, which the caller sizes from its programs).
-    pub fn lower_at_for(&self, data_base: u32, target: Target) -> Result<MachineKernel, ttStatus> {
-        lower_with(self, data_base, target)
+    pub fn lower_at_for(&mut self, data_base: u32, target: Target) -> Result<(), ttStatus> {
+        let out = lower_at_for_impl(self, data_base, target)?;
+        *self = out;
+        Ok(())
     }
+}
+
+fn lower_at_for_impl(k: &Kernel, data_base: u32, target: Target) -> Result<Kernel, ttStatus> {
+    lower_with(k, data_base, target)
 }
 
 /// Whether a loop bound is a comparison cast to i32: a zero-or-one-trip body,
@@ -801,7 +808,7 @@ fn branch_bound(k: &Kernel, bound: OpId) -> bool {
 }
 
 /// Lower `k` to the five programs, for `target`, over `data_base`.
-fn lower_with(k: &Kernel, data_base: u32, target: Target) -> Result<MachineKernel, ttStatus> {
+fn lower_with(k: &Kernel, data_base: u32, target: Target) -> Result<Kernel, ttStatus> {
     // A reader block whose pages the program walks in tensor order is one
     // contiguous run per DRAM channel, so the block can be fetched as a
     // channel's whole run in one request (tt-metal's `num_contiguous_pages`,
@@ -835,8 +842,8 @@ fn lower_with(k: &Kernel, data_base: u32, target: Target) -> Result<MachineKerne
     // Where this core's logical grid coordinate is staged. The two chips'
     // launches put it in different words; `%x = grid.x` reads it in RISC-V.
     m.core_info = match target {
-        Target::Blackhole => crate::mir::CORE_INFO,
-        Target::Quasar => crate::mir::QUASAR_CORE_INFO,
+        Target::Blackhole => crate::kernel::CORE_INFO,
+        Target::Quasar => crate::kernel::QUASAR_CORE_INFO,
     };
     let alloc = &alloc;
 
@@ -845,22 +852,22 @@ fn lower_with(k: &Kernel, data_base: u32, target: Target) -> Result<MachineKerne
     // bf16 as the f32 it widens to, so the packer is the only thing that rounds
     // it, at the bf16 buffer it lands in.
     let wide = !m.dst_is_16_bit;
-    let storage = |dtype: crate::ir::DType| {
-        if dtype == crate::ir::DType::Tf32 {
+    let storage = |dtype: crate::dtype::DType| {
+        if dtype == crate::dtype::DType::Tf32 {
             // A `tf32` value is an `f32` element in `Dst`: only the `Src` unpack
             // truncates it.
-            crate::ir::DType::F32
+            crate::dtype::DType::F32
         } else if !wide {
-            crate::ir::DType::Bf16
-        } else if dtype == crate::ir::DType::Bf16 {
-            crate::ir::DType::F32
+            crate::dtype::DType::Bf16
+        } else if dtype == crate::dtype::DType::Bf16 {
+            crate::dtype::DType::F32
         } else {
             dtype
         }
     };
     // The launch argument index of every parameter, in program order: a scalar
     // parameter's value is loaded from its pair in the arguments array.
-    let mut param: BTreeMap<crate::ir::OpId, u32> = BTreeMap::new();
+    let mut param: BTreeMap<crate::kernel::OpId, u32> = BTreeMap::new();
     let mut next = 0u32;
     for (id, op) in k.ops() {
         match *op {
@@ -873,7 +880,7 @@ fn lower_with(k: &Kernel, data_base: u32, target: Target) -> Result<MachineKerne
     }
     // The induction value of every loop being lowered, innermost last: a bound
     // may name an outer loop's index, whose value is its counter register.
-    let mut loops: Vec<crate::ir::OpId> = Vec::new();
+    let mut loops: Vec<crate::kernel::OpId> = Vec::new();
     // Where each compute loop's `Unpack` head starts in the machine stream,
     // by depth. A consumer below the expand's nest inserts the arrival wait
     // here rather than in its own body: the arrival's rate is the expand's
@@ -889,7 +896,7 @@ fn lower_with(k: &Kernel, data_base: u32, target: Target) -> Result<MachineKerne
     // it has to sit in the expand's nest. Anything left here at the end
     // is a page published with no consumer in sight, which would hang the
     // next trip's done wait, so it is refused loudly.
-    let mut expand_arrival: Vec<(Cb, usize, Vec<crate::ir::OpId>)> = Vec::new();
+    let mut expand_arrival: Vec<(Cb, usize, Vec<crate::kernel::OpId>)> = Vec::new();
     // Expand arrivals a matmul already waited for, whose DONE count the
     // cb's Pop still owes. A Dst load counts DONE itself, right after the
     // unpack the wait guarded; a Matrix-unit operand is unpacked elsewhere,
@@ -901,11 +908,11 @@ fn lower_with(k: &Kernel, data_base: u32, target: Target) -> Result<MachineKerne
     // nest would count once per consumer trip for one arrival; a Pop in a
     // shallower nest covers several arrivals with one count — both hang a
     // later trip's done wait, so only the rate-matching Pop releases.
-    let mut expand_done_owed: Vec<(Cb, usize, Vec<crate::ir::OpId>)> = Vec::new();
+    let mut expand_done_owed: Vec<(Cb, usize, Vec<crate::kernel::OpId>)> = Vec::new();
     // The edge mask a pack of each value carries follows the value's shape: a
     // reduce's result keeps only its folded positions, and every value with the
     // same narrow shape keeps the same part — a `1,32` row 0, a `32,1` column 0.
-    let mut acc_mask: BTreeMap<crate::ir::OpId, PackMask> = k
+    let mut acc_mask: BTreeMap<crate::kernel::OpId, PackMask> = k
         .ops()
         .map(|(id, _)| {
             let mask = match k.shape(id) {
@@ -920,20 +927,20 @@ fn lower_with(k: &Kernel, data_base: u32, target: Target) -> Result<MachineKerne
     // operands' CB pages straight into `SrcA`/`SrcB` (a fold and a transpose
     // read their page the same way), so a page stays reserved until the last
     // of its readers, and only then is popped.
-    let mut last_use: BTreeMap<crate::ir::OpId, crate::ir::OpId> = BTreeMap::new();
-    let mut matmul_use: std::collections::BTreeSet<crate::ir::OpId> =
+    let mut last_use: BTreeMap<crate::kernel::OpId, crate::kernel::OpId> = BTreeMap::new();
+    let mut matmul_use: std::collections::BTreeSet<crate::kernel::OpId> =
         std::collections::BTreeSet::new();
-    let mut non_matmul_use: std::collections::BTreeSet<crate::ir::OpId> =
+    let mut non_matmul_use: std::collections::BTreeSet<crate::kernel::OpId> =
         std::collections::BTreeSet::new();
     // Whether anything but a copy's index reads a value: a copy's ends are its
     // operands, every other read is an index or a datapath operand.
-    let mut other_use: std::collections::BTreeSet<crate::ir::OpId> =
+    let mut other_use: std::collections::BTreeSet<crate::kernel::OpId> =
         std::collections::BTreeSet::new();
     for (at, op) in k.ops() {
         // A type-level `tf32` cast names no page and no register of its own:
         // its source is the value every consumer sees.
         let transparent = match *op {
-            Op::Cast { src, dtype } => crate::ir::tf32_cast_is_alias(k.dtype(src), dtype),
+            Op::Cast { src, dtype } => crate::dtype::tf32_cast_is_alias(k.dtype(src), dtype),
             _ => false,
         };
         for v in op.parameters() {
@@ -946,7 +953,7 @@ fn lower_with(k: &Kernel, data_base: u32, target: Target) -> Result<MachineKerne
                 continue;
             }
             other_use.insert(home);
-            if let Some((tile, narrow)) = crate::ir::broadcast_pair(k, op)
+            if let Some((tile, narrow)) = crate::dtype::broadcast_pair(k, op)
                 && (v == tile || v == narrow)
             {
                 // A narrow operand that is a scalar *constant* is the binary
@@ -1044,7 +1051,7 @@ fn lower_with(k: &Kernel, data_base: u32, target: Target) -> Result<MachineKerne
                     dst, dst_offset, ..
                 } => {
                     if let (Op::Cb { dtype, page, .. }, Some(cb)) = (k.at(dst), plan.cb.get(&dst)) {
-                        let (_, _, page_bytes) = crate::ir::unit_of(*page, *dtype)?;
+                        let (_, _, page_bytes) = crate::dtype::unit_of(*page, *dtype)?;
                         let offset = k.const_i32(dst_offset).unwrap_or(0);
                         let page = if offset > 0 {
                             u32::try_from(offset)
@@ -1121,7 +1128,7 @@ fn lower_with(k: &Kernel, data_base: u32, target: Target) -> Result<MachineKerne
         // needs that same `32,32`.
         let reduce_dim = match *op {
             Op::Sum { acc, .. } | Op::Max { acc, .. } => {
-                let Some(dim) = crate::ir::ReduceDim::of(k.shape(acc)) else {
+                let Some(dim) = crate::dtype::ReduceDim::of(k.shape(acc)) else {
                     return Err(crate::status::internal_bug(
                         "lower: a reduce accumulator has no fold",
                     ));
@@ -1169,7 +1176,7 @@ fn lower_with(k: &Kernel, data_base: u32, target: Target) -> Result<MachineKerne
                 }
             }
 
-            Op::Loop { bound, .. } => {
+            Op::VirtLoop { bound, .. } => {
                 let depth = loops.len();
                 if let Some(core) = mover {
                     // A mover segment's loop is that program's own: its own
@@ -1191,7 +1198,7 @@ fn lower_with(k: &Kernel, data_base: u32, target: Target) -> Result<MachineKerne
                             &plan,
                             &m.cbs,
                         )?;
-                        ops.push(MirOp::IfNonZero { cond: limit });
+                        ops.push(Op::IfNonZero { cond: limit });
                         for op in ops {
                             m.push(core, op);
                         }
@@ -1200,7 +1207,7 @@ fn lower_with(k: &Kernel, data_base: u32, target: Target) -> Result<MachineKerne
                         continue;
                     }
                     match bound_const(k, bound) {
-                        Some(count) => m.push(core, MirOp::Loop { count }),
+                        Some(count) => m.push(core, Op::Loop { count }),
                         None => {
                             let mut ops = Vec::new();
                             let mut scratch = Pool::new(&MOVER_POOL);
@@ -1216,7 +1223,7 @@ fn lower_with(k: &Kernel, data_base: u32, target: Target) -> Result<MachineKerne
                                 &plan,
                                 &m.cbs,
                             )?;
-                            ops.push(MirOp::LoopReg { reg: limit });
+                            ops.push(Op::LoopReg { reg: limit });
                             for op in ops {
                                 m.push(core, op);
                             }
@@ -1249,7 +1256,7 @@ fn lower_with(k: &Kernel, data_base: u32, target: Target) -> Result<MachineKerne
                             &plan,
                             &m.cbs,
                         )?;
-                        ops.push(MirOp::IfNonZero { cond: limit });
+                        ops.push(Op::IfNonZero { cond: limit });
                         for op in ops {
                             m.push(role, op);
                         }
@@ -1260,9 +1267,9 @@ fn lower_with(k: &Kernel, data_base: u32, target: Target) -> Result<MachineKerne
                 }
                 match bound_const(k, bound) {
                     Some(count) => {
-                        m.push(Core::Unpack, MirOp::Loop { count });
-                        m.push(Core::Math, MirOp::Loop { count });
-                        m.push(Core::Pack, MirOp::Loop { count });
+                        m.push(Core::Unpack, Op::Loop { count });
+                        m.push(Core::Math, Op::Loop { count });
+                        m.push(Core::Pack, Op::Loop { count });
                     }
                     None => {
                         // A symbolic bound is RISC-V arithmetic in the role,
@@ -1283,7 +1290,7 @@ fn lower_with(k: &Kernel, data_base: u32, target: Target) -> Result<MachineKerne
                                 &plan,
                                 &m.cbs,
                             )?;
-                            ops.push(MirOp::LoopReg { reg: limit });
+                            ops.push(Op::LoopReg { reg: limit });
                             for op in ops {
                                 m.push(role, op);
                             }
@@ -1309,26 +1316,26 @@ fn lower_with(k: &Kernel, data_base: u32, target: Target) -> Result<MachineKerne
                     stage_computed_scalar(&mut m, k, &plan, &param, &loops, &alloc, v, cb)?;
                 }
             }
-            Op::EndLoop => {
+            Op::VirtEndLoop => {
                 loops.pop();
                 compute_loop_at.pop();
                 if branches.pop().unwrap_or(false) {
                     if let Some(core) = mover {
-                        m.push(core, MirOp::EndIf);
+                        m.push(core, Op::EndIf);
                         continue;
                     }
                     for role in [Core::Unpack, Core::Math, Core::Pack] {
-                        m.push(role, MirOp::EndIf);
+                        m.push(role, Op::EndIf);
                     }
                     continue;
                 }
                 if let Some(core) = mover {
-                    m.push(core, MirOp::EndLoop);
+                    m.push(core, Op::EndLoop);
                     continue;
                 }
-                m.push(Core::Unpack, MirOp::EndLoop);
-                m.push(Core::Math, MirOp::EndLoop);
-                m.push(Core::Pack, MirOp::EndLoop);
+                m.push(Core::Unpack, Op::EndLoop);
+                m.push(Core::Math, Op::EndLoop);
+                m.push(Core::Pack, Op::EndLoop);
             }
             // The markers split the one list into the reader's segment, the
             // compute cb and the writer's.
@@ -1339,17 +1346,17 @@ fn lower_with(k: &Kernel, data_base: u32, target: Target) -> Result<MachineKerne
             // tt-metal's `tile_regs_acquire`: wait until `MATH_PACK` is below
             // its maximum, without taking it. The packer's release takes it.
             Op::MathLock => {
-                m.push(Core::Math, MirOp::SemWaitFree { sem: SEM_MATH_PACK });
+                m.push(Core::Math, Op::SemWaitFree { sem: SEM_MATH_PACK });
             }
             // `tile_regs_commit`: math has filled its `Dst` section.
             Op::MathUnlock => {
-                m.push(Core::Math, MirOp::SemPost { sem: SEM_MATH_PACK });
+                m.push(Core::Math, Op::SemPost { sem: SEM_MATH_PACK });
             }
             // `tile_regs_wait`: wait for math, but the get is the release.
             Op::PackLock => {
                 m.push(
                     Core::Pack,
-                    MirOp::SemWaitNoGet {
+                    Op::SemWaitNoGet {
                         sem: SEM_MATH_PACK,
                         before: 0,
                     },
@@ -1373,9 +1380,9 @@ fn lower_with(k: &Kernel, data_base: u32, target: Target) -> Result<MachineKerne
                 // has no `WaitPacker` encoding yet, so the
                 // Blackhole form carries it.
                 if target == Target::Blackhole {
-                    m.push(Core::Pack, MirOp::WaitPacker);
+                    m.push(Core::Pack, Op::WaitPacker);
                 }
-                m.push(Core::Pack, MirOp::SemGet { sem: SEM_MATH_PACK });
+                m.push(Core::Pack, Op::SemGet { sem: SEM_MATH_PACK });
             }
             Op::EndCompute => {
                 mover = Some(Core::Writer);
@@ -1394,15 +1401,15 @@ fn lower_with(k: &Kernel, data_base: u32, target: Target) -> Result<MachineKerne
                         .ok_or(ttStatus::TT_ERROR_BUFFER_NOT_PLACED)?,
                 );
                 let op = if matches!(*op, Op::Wait { .. }) {
-                    MirOp::CbWait { cb: cb, n }
+                    Op::CbWait { cb: cb, n }
                 } else {
-                    MirOp::CbPop { cb: cb, n }
+                    Op::CbPop { cb: cb, n }
                 };
                 let core = match mover {
                     Some(Core::Writer) => Core::Writer,
                     _ => Core::Unpack,
                 };
-                if matches!(op, MirOp::CbPop { .. }) && core == Core::Writer {
+                if matches!(op, Op::CbPop { .. }) && core == Core::Writer {
                     drain_niu(&mut m, core);
                 }
                 // A DONE count owed by an arrival a matmul waited for: the Pop
@@ -1411,7 +1418,7 @@ fn lower_with(k: &Kernel, data_base: u32, target: Target) -> Result<MachineKerne
                 // rate: the recorded nest is the arrival's, and a Pop in any
                 // other nest would count the wrong number of DONEs for these
                 // arrivals.
-                if matches!(op, MirOp::CbPop { .. })
+                if matches!(op, Op::CbPop { .. })
                     && let Some(pos) = {
                         let mut found = None;
                         for (i, (c, _, nest)) in expand_done_owed.iter().enumerate() {
@@ -1447,15 +1454,15 @@ fn lower_with(k: &Kernel, data_base: u32, target: Target) -> Result<MachineKerne
                         .ok_or(ttStatus::TT_ERROR_BUFFER_NOT_PLACED)?,
                 );
                 let op = if matches!(*op, Op::Reserve { .. }) {
-                    MirOp::CbReserve { cb: cb, n }
+                    Op::CbReserve { cb: cb, n }
                 } else {
-                    MirOp::CbPush { cb: cb, n }
+                    Op::CbPush { cb: cb, n }
                 };
                 let core = match mover {
                     Some(Core::Reader) => Core::Reader,
                     _ => Core::Pack,
                 };
-                if matches!(op, MirOp::CbPush { .. }) && core == Core::Reader {
+                if matches!(op, Op::CbPush { .. }) && core == Core::Reader {
                     drain_niu(&mut m, core);
                 }
                 m.push(core, op);
@@ -1471,7 +1478,7 @@ fn lower_with(k: &Kernel, data_base: u32, target: Target) -> Result<MachineKerne
                 // second level), and the compute scratch overlaps the movers'
                 // (`A2` is their first), so the wrong pool destroys the
                 // enclosing loop and wedges the tile.
-                if matches!(op, MirOp::CbPush { .. })
+                if matches!(op, Op::CbPush { .. })
                     && let Some(sites) = push_sites.get(&at)
                 {
                     let pool_regs = match core {
@@ -1528,7 +1535,7 @@ fn lower_with(k: &Kernel, data_base: u32, target: Target) -> Result<MachineKerne
                         if let (Op::Cb { dtype, page, .. }, Some(cb)) =
                             (k.at(dst), plan.cb.get(&dst))
                         {
-                            let (_, _, page_bytes) = crate::ir::unit_of(*page, *dtype)?;
+                            let (_, _, page_bytes) = crate::dtype::unit_of(*page, *dtype)?;
                             let offset = k.const_i32(dst_offset).unwrap_or(0);
                             let page = if offset > 0 {
                                 u32::try_from(offset)
@@ -1777,7 +1784,7 @@ fn lower_with(k: &Kernel, data_base: u32, target: Target) -> Result<MachineKerne
                 if !matches!(unit_shape, RegShape::Tile | RegShape::Block { .. })
                     && lands_in_dst
                     && wide
-                    && dtype == crate::ir::DType::Bf16
+                    && dtype == crate::dtype::DType::Bf16
                 {
                     // Widening is `MOVA2D`, and only its eight-row form is
                     // modeled (`MOVA2D` on `ttsim` takes eight rows), so a
@@ -1848,7 +1855,7 @@ fn lower_with(k: &Kernel, data_base: u32, target: Target) -> Result<MachineKerne
                     for t in 0..bm * bn {
                         let reg = regs[usize::from(t as u16)];
                         let (po, pe) = tile_page(page_offset, page_extra, t, page_bytes);
-                        if wide && dtype == crate::ir::DType::Bf16 {
+                        if wide && dtype == crate::dtype::DType::Bf16 {
                             widen_tile(&mut m, cb, dtype, per_tile, po, pe, reg)?;
                         } else {
                             unpack_tile(&mut m, cb, dtype, per_tile, po, pe, reg)?;
@@ -1959,9 +1966,9 @@ fn lower_with(k: &Kernel, data_base: u32, target: Target) -> Result<MachineKerne
                         .enumerate()
                         .all(|(i, reg)| u32::from(*reg) == u32::from(regs[0]) + i as u32);
                     let clear = if consecutive && regs.len() == slots as usize {
-                        Some(MirOp::ZeroaccAll)
+                        Some(Op::ZeroaccAll)
                     } else if consecutive && regs.len() == slots as usize / 2 {
-                        Some(MirOp::ZeroaccHalf { reg: regs[0] })
+                        Some(Op::ZeroaccHalf { reg: regs[0] })
                     } else {
                         None
                     };
@@ -1970,8 +1977,8 @@ fn lower_with(k: &Kernel, data_base: u32, target: Target) -> Result<MachineKerne
                         None => {
                             m.push(
                                 Core::Math,
-                                MirOp::LaneConst {
-                                    lreg: LReg(0),
+                                Op::LaneConst {
+                                    lreg: LRegId(0),
                                     bits,
                                 },
                             );
@@ -2003,8 +2010,8 @@ fn lower_with(k: &Kernel, data_base: u32, target: Target) -> Result<MachineKerne
                                 for row in (0..rows).step_by(2) {
                                     m.push(
                                         Core::Math,
-                                        MirOp::Sfpstore {
-                                            lreg: LReg(0),
+                                        Op::Sfpstore {
+                                            lreg: LRegId(0),
                                             reg,
                                             at: row,
                                             dtype: acc_dtype,
@@ -2116,7 +2123,7 @@ fn lower_with(k: &Kernel, data_base: u32, target: Target) -> Result<MachineKerne
                 )?;
                 m.push(
                     Core::Pack,
-                    MirOp::SetPackConfig {
+                    Op::SetPackConfig {
                         dtype,
                         // A pack of a reduced accumulator carries the reduce's
                         // edge mask; every other pack keeps the whole tile.
@@ -2135,7 +2142,7 @@ fn lower_with(k: &Kernel, data_base: u32, target: Target) -> Result<MachineKerne
                     let (po, pe) = tile_page(page_offset, page_extra, t, page_bytes);
                     m.push(
                         Core::Pack,
-                        MirOp::SetPackOffset {
+                        Op::SetPackOffset {
                             reg: regs[usize::from(t as u16)],
                             at: 0,
                         },
@@ -2150,14 +2157,14 @@ fn lower_with(k: &Kernel, data_base: u32, target: Target) -> Result<MachineKerne
                             // lives in its own GPR, one page in 16-byte units.
                             m.push(
                                 Core::Pack,
-                                MirOp::Li {
+                                Op::Li {
                                     reg: reg::T2,
                                     value: page_bytes / 16,
                                 },
                             );
                             m.push(
                                 Core::Pack,
-                                MirOp::SetDmaReg {
+                                Op::SetDmaReg {
                                     value: reg::T2,
                                     target: PACK_STRIDE_GPR,
                                     high: false,
@@ -2167,7 +2174,7 @@ fn lower_with(k: &Kernel, data_base: u32, target: Target) -> Result<MachineKerne
                     } else {
                         push_pack_base_next(&mut m)?;
                     }
-                    m.push(Core::Pack, MirOp::PackRows { rows, last: true });
+                    m.push(Core::Pack, Op::PackRows { rows, last: true });
                 }
             }
             Op::FillCb { cb, value } => {
@@ -2206,16 +2213,16 @@ fn lower_with(k: &Kernel, data_base: u32, target: Target) -> Result<MachineKerne
                 // this op, and the `Dst` semaphore by `lock_dst`.
                 m.push(
                     Core::Math,
-                    MirOp::LaneConst {
-                        lreg: LReg(0),
+                    Op::LaneConst {
+                        lreg: LRegId(0),
                         bits: lane_image(dtype, bits),
                     },
                 );
                 for row in (0..DST_ROWS).step_by(2) {
                     m.push(
                         Core::Math,
-                        MirOp::Sfpstore {
-                            lreg: LReg(0),
+                        Op::Sfpstore {
+                            lreg: LRegId(0),
                             reg,
                             at: row,
                             dtype: storage(dtype),
@@ -2224,17 +2231,17 @@ fn lower_with(k: &Kernel, data_base: u32, target: Target) -> Result<MachineKerne
                 }
                 m.push(
                     Core::Pack,
-                    MirOp::SetPackConfig {
+                    Op::SetPackConfig {
                         dtype,
                         mask: PackMask::None,
                         l1_acc: false,
                     },
                 );
-                m.push(Core::Pack, MirOp::SetPackOffset { reg, at: 0 });
+                m.push(Core::Pack, Op::SetPackOffset { reg, at: 0 });
                 push_pack_base(&mut m, fill, 0, None)?;
                 m.push(
                     Core::Pack,
-                    MirOp::PackRows {
+                    Op::PackRows {
                         rows: DST_ROWS,
                         last: true,
                     },
@@ -2244,7 +2251,7 @@ fn lower_with(k: &Kernel, data_base: u32, target: Target) -> Result<MachineKerne
             Op::Cast { src, dtype } => {
                 // `tf32` is a `Src` view of `f32` bits: neither direction
                 // changes the `Dst` element, so there is nothing to emit.
-                if crate::ir::tf32_cast_is_alias(k.dtype(src), dtype) {
+                if crate::dtype::tf32_cast_is_alias(k.dtype(src), dtype) {
                     continue;
                 }
                 let from = k.dtype(src);
@@ -2258,9 +2265,9 @@ fn lower_with(k: &Kernel, data_base: u32, target: Target) -> Result<MachineKerne
                 // and an `f32` one is already bf16 precision; 32-bit mode holds
                 // bf16 as the f32 it widens to. Either way the recipe is the
                 // 32-bit lane's, so `cast_lanes` never sees `Bf16`.
-                let lane = |dtype: crate::ir::DType| {
-                    if dtype == crate::ir::DType::Bf16 {
-                        crate::ir::DType::F32
+                let lane = |dtype: crate::dtype::DType| {
+                    if dtype == crate::dtype::DType::Bf16 {
+                        crate::dtype::DType::F32
                     } else {
                         dtype
                     }
@@ -2268,19 +2275,19 @@ fn lower_with(k: &Kernel, data_base: u32, target: Target) -> Result<MachineKerne
                 for row in rows {
                     m.push(
                         Core::Math,
-                        MirOp::Sfpload {
+                        Op::Sfpload {
                             lreg: la,
                             reg: s,
                             at: row,
                             dtype: storage(from),
                         },
                     );
-                    for op in cast_lanes(lane(from), lane(dtype), la, ld, LReg(2))? {
+                    for op in cast_lanes(lane(from), lane(dtype), la, ld, LRegId(2))? {
                         m.push(Core::Math, op);
                     }
                     m.push(
                         Core::Math,
-                        MirOp::Sfpstore {
+                        Op::Sfpstore {
                             lreg: ld,
                             reg: out,
                             at: row,
@@ -2336,7 +2343,7 @@ fn lower_with(k: &Kernel, data_base: u32, target: Target) -> Result<MachineKerne
                 if op == UOp::Reciprocal {
                     // One Newton step per element width: a bf16 value carries
                     // seven mantissa bits, so the quadratic estimate needs one.
-                    let steps = usize::from(k.dtype(a) != crate::ir::DType::Bf16) + 1;
+                    let steps = usize::from(k.dtype(a) != crate::dtype::DType::Bf16) + 1;
                     let mut body = Vec::new();
                     reciprocal_body(&mut body, src, out, &rows, la, steps, dtype);
                     for op in body {
@@ -2348,7 +2355,7 @@ fn lower_with(k: &Kernel, data_base: u32, target: Target) -> Result<MachineKerne
                 for row in rows {
                     m.push(
                         Core::Math,
-                        MirOp::Sfpload {
+                        Op::Sfpload {
                             lreg: la,
                             reg: src,
                             at: row,
@@ -2357,7 +2364,7 @@ fn lower_with(k: &Kernel, data_base: u32, target: Target) -> Result<MachineKerne
                     );
                     m.push(
                         Core::Math,
-                        MirOp::UnarySfp {
+                        Op::UnarySfp {
                             op: sfp,
                             a: la,
                             d: ld,
@@ -2365,7 +2372,7 @@ fn lower_with(k: &Kernel, data_base: u32, target: Target) -> Result<MachineKerne
                     );
                     m.push(
                         Core::Math,
-                        MirOp::Sfpstore {
+                        Op::Sfpstore {
                             lreg: ld,
                             reg: out,
                             at: row,
@@ -2401,12 +2408,12 @@ fn lower_with(k: &Kernel, data_base: u32, target: Target) -> Result<MachineKerne
                 let out = dst_reg(alloc, owner(k, acc))?;
                 let src = dst_reg(alloc, owner(k, x))?;
                 let (la, ld) = alloc.lreg[&owner(k, acc)];
-                let lb = LReg(2);
+                let lb = LRegId(2);
                 let dtype = storage(k.dtype(acc));
                 for row in rows {
                     m.push(
                         Core::Math,
-                        MirOp::Sfpload {
+                        Op::Sfpload {
                             lreg: la,
                             reg: out,
                             at: row,
@@ -2415,7 +2422,7 @@ fn lower_with(k: &Kernel, data_base: u32, target: Target) -> Result<MachineKerne
                     );
                     m.push(
                         Core::Math,
-                        MirOp::Sfpload {
+                        Op::Sfpload {
                             lreg: lb,
                             reg: src,
                             at: row,
@@ -2433,7 +2440,7 @@ fn lower_with(k: &Kernel, data_base: u32, target: Target) -> Result<MachineKerne
                     }
                     m.push(
                         Core::Math,
-                        MirOp::Sfpstore {
+                        Op::Sfpstore {
                             lreg: ld,
                             reg: out,
                             at: row,
@@ -2555,13 +2562,13 @@ fn lower_with(k: &Kernel, data_base: u32, target: Target) -> Result<MachineKerne
                     // SFPU widens on load and the store truncates, so each op
                     // lands at bf16 precision; in 32-bit mode the value is the
                     // f32 it widens to and the packer rounds at the buffer.
-                    crate::ir::DType::F32 | crate::ir::DType::Bf16 => storage(k.dtype(a)),
+                    crate::dtype::DType::F32 | crate::dtype::DType::Bf16 => storage(k.dtype(a)),
                     // The bit and shift ops are raw 32-bit words, and the
                     // comparisons order sign-magnitude, which an `i32` lane is
                     // only where its element is non-negative (the integer-
                     // comparison gap (`TODO.md` records). The unfold's
                     // `!= 0` tests a masked 0/1, so that is exact.
-                    crate::ir::DType::I32
+                    crate::dtype::DType::I32
                         if matches!(
                             op,
                             BOp::Add
@@ -2583,13 +2590,13 @@ fn lower_with(k: &Kernel, data_base: u32, target: Target) -> Result<MachineKerne
                                 | BOp::NotEq
                         ) =>
                     {
-                        crate::ir::DType::I32
+                        crate::dtype::DType::I32
                     }
                     // A bool lane is `-1`/`0`, so the bitwise and/or *is* the
                     // logical one (this is what zyx's `tt_sfp_integer` does for
                     // `BOp::And`/`Or` too).
-                    crate::ir::DType::Bool if matches!(op, BOp::And | BOp::Or) => {
-                        crate::ir::DType::Bool
+                    crate::dtype::DType::Bool if matches!(op, BOp::And | BOp::Or) => {
+                        crate::dtype::DType::Bool
                     }
                     other => {
                         let _ = (op, other);
@@ -2603,14 +2610,14 @@ fn lower_with(k: &Kernel, data_base: u32, target: Target) -> Result<MachineKerne
                 let rows = sfp_rows(shape, at)?;
                 let out = dst_reg(alloc, owner(k, value))?;
                 let (la, ld) = alloc.lreg[&owner(k, value)];
-                let lb = LReg(2);
+                let lb = LRegId(2);
                 // A comparison writes `-1`/`0` lanes, so its result is stored in
                 // the integer format; everything else keeps the operands'.
                 let out_dtype = if matches!(
                     op,
                     BOp::Cmplt | BOp::Cmpgt | BOp::Cmpge | BOp::Eq | BOp::NotEq
                 ) {
-                    storage(crate::ir::DType::Bool)
+                    storage(crate::dtype::DType::Bool)
                 } else {
                     dtype
                 };
@@ -2629,15 +2636,15 @@ fn lower_with(k: &Kernel, data_base: u32, target: Target) -> Result<MachineKerne
                         match ca {
                             Some(bits) => m.push(
                                 Core::Math,
-                                MirOp::LaneConst {
-                                    lreg: LReg(0),
+                                Op::LaneConst {
+                                    lreg: LRegId(0),
                                     bits,
                                 },
                             ),
                             None => m.push(
                                 Core::Math,
-                                MirOp::Sfpload {
-                                    lreg: LReg(0),
+                                Op::Sfpload {
+                                    lreg: LRegId(0),
                                     reg: dst_reg(alloc, owner(k, a))?,
                                     at: if staged_a { 0 } else { row },
                                     dtype,
@@ -2647,15 +2654,15 @@ fn lower_with(k: &Kernel, data_base: u32, target: Target) -> Result<MachineKerne
                         match cb {
                             Some(bits) => m.push(
                                 Core::Math,
-                                MirOp::LaneConst {
-                                    lreg: LReg(1),
+                                Op::LaneConst {
+                                    lreg: LRegId(1),
                                     bits,
                                 },
                             ),
                             None => m.push(
                                 Core::Math,
-                                MirOp::Sfpload {
-                                    lreg: LReg(1),
+                                Op::Sfpload {
+                                    lreg: LRegId(1),
                                     reg: dst_reg(alloc, owner(k, b))?,
                                     at: if staged_b { 0 } else { row },
                                     dtype,
@@ -2669,8 +2676,8 @@ fn lower_with(k: &Kernel, data_base: u32, target: Target) -> Result<MachineKerne
                         }
                         m.push(
                             Core::Math,
-                            MirOp::Sfpstore {
-                                lreg: LReg(3),
+                            Op::Sfpstore {
+                                lreg: LRegId(3),
                                 reg: out,
                                 at: row,
                                 dtype: out_dtype,
@@ -2684,20 +2691,20 @@ fn lower_with(k: &Kernel, data_base: u32, target: Target) -> Result<MachineKerne
                 // arm), whose comment gives the decomposition: the low and
                 // high 23-bit products plus the two cross terms with the
                 // operands' `>> 23`, assembled at bit 23.
-                if op == BOp::Mul && k.dtype(a) == crate::ir::DType::I32 {
+                if op == BOp::Mul && k.dtype(a) == crate::dtype::DType::I32 {
                     for &row in &rows {
                         match ca {
                             Some(bits) => m.push(
                                 Core::Math,
-                                MirOp::LaneConst {
-                                    lreg: LReg(0),
+                                Op::LaneConst {
+                                    lreg: LRegId(0),
                                     bits,
                                 },
                             ),
                             None => m.push(
                                 Core::Math,
-                                MirOp::Sfpload {
-                                    lreg: LReg(0),
+                                Op::Sfpload {
+                                    lreg: LRegId(0),
                                     reg: dst_reg(alloc, owner(k, a))?,
                                     at: if staged_a { 0 } else { row },
                                     dtype,
@@ -2707,15 +2714,15 @@ fn lower_with(k: &Kernel, data_base: u32, target: Target) -> Result<MachineKerne
                         match cb {
                             Some(bits) => m.push(
                                 Core::Math,
-                                MirOp::LaneConst {
-                                    lreg: LReg(2),
+                                Op::LaneConst {
+                                    lreg: LRegId(2),
                                     bits,
                                 },
                             ),
                             None => m.push(
                                 Core::Math,
-                                MirOp::Sfpload {
-                                    lreg: LReg(2),
+                                Op::Sfpload {
+                                    lreg: LRegId(2),
                                     reg: dst_reg(alloc, owner(k, b))?,
                                     at: if staged_b { 0 } else { row },
                                     dtype,
@@ -2729,8 +2736,8 @@ fn lower_with(k: &Kernel, data_base: u32, target: Target) -> Result<MachineKerne
                         }
                         m.push(
                             Core::Math,
-                            MirOp::Sfpstore {
-                                lreg: LReg(4),
+                            Op::Sfpstore {
+                                lreg: LRegId(4),
                                 reg: out,
                                 at: row,
                                 dtype: out_dtype,
@@ -2752,12 +2759,12 @@ fn lower_with(k: &Kernel, data_base: u32, target: Target) -> Result<MachineKerne
                 // hoisted lane on the first row.
                 let reload_amount = matches!(op, BOp::BitShiftRight);
                 if let Some(bits) = ca {
-                    m.push(Core::Math, MirOp::LaneConst { lreg: la, bits });
+                    m.push(Core::Math, Op::LaneConst { lreg: la, bits });
                 }
                 if staged_a {
                     m.push(
                         Core::Math,
-                        MirOp::Sfpload {
+                        Op::Sfpload {
                             lreg: la,
                             reg: dst_reg(alloc, owner(k, a))?,
                             at: 0,
@@ -2768,12 +2775,12 @@ fn lower_with(k: &Kernel, data_base: u32, target: Target) -> Result<MachineKerne
                 if let Some(bits) = cb
                     && !reload_amount
                 {
-                    m.push(Core::Math, MirOp::LaneConst { lreg: lb, bits });
+                    m.push(Core::Math, Op::LaneConst { lreg: lb, bits });
                 }
                 if staged_b && !reload_amount {
                     m.push(
                         Core::Math,
-                        MirOp::Sfpload {
+                        Op::Sfpload {
                             lreg: lb,
                             reg: dst_reg(alloc, owner(k, b))?,
                             at: 0,
@@ -2785,7 +2792,7 @@ fn lower_with(k: &Kernel, data_base: u32, target: Target) -> Result<MachineKerne
                     if ca.is_none() && !staged_a {
                         m.push(
                             Core::Math,
-                            MirOp::Sfpload {
+                            Op::Sfpload {
                                 lreg: la,
                                 reg: dst_reg(alloc, owner(k, a))?,
                                 at: row,
@@ -2796,7 +2803,7 @@ fn lower_with(k: &Kernel, data_base: u32, target: Target) -> Result<MachineKerne
                     if cb.is_none() && (!staged_b || reload_amount) {
                         m.push(
                             Core::Math,
-                            MirOp::Sfpload {
+                            Op::Sfpload {
                                 lreg: lb,
                                 reg: dst_reg(alloc, owner(k, b))?,
                                 at: if staged_b { 0 } else { row },
@@ -2806,7 +2813,7 @@ fn lower_with(k: &Kernel, data_base: u32, target: Target) -> Result<MachineKerne
                     } else if reload_amount {
                         m.push(
                             Core::Math,
-                            MirOp::LaneConst {
+                            Op::LaneConst {
                                 lreg: lb,
                                 bits: match cb {
                                     Some(bits) => bits,
@@ -2838,24 +2845,24 @@ fn lower_with(k: &Kernel, data_base: u32, target: Target) -> Result<MachineKerne
                         // specials, which the ordered tests do not carry either.
                         BOp::Eq | BOp::NotEq => {
                             let mut cmp = Vec::new();
-                            sfp_gt(&mut cmp, la, lb, LReg(3));
-                            sfp_lt(&mut cmp, la, lb, LReg(4));
+                            sfp_gt(&mut cmp, la, lb, LRegId(3));
+                            sfp_lt(&mut cmp, la, lb, LRegId(4));
                             for op in cmp {
                                 m.push(Core::Math, op);
                             }
                             m.push(
                                 Core::Math,
-                                MirOp::BinarySfp {
+                                Op::BinarySfp {
                                     op: BinarySfpOp::BitOr,
-                                    a: LReg(3),
-                                    b: LReg(4),
+                                    a: LRegId(3),
+                                    b: LRegId(4),
                                     d: ld,
                                 },
                             );
                             if matches!(op, BOp::Eq) {
                                 m.push(
                                     Core::Math,
-                                    MirOp::UnarySfp {
+                                    Op::UnarySfp {
                                         op: UnarySfpOp::BitNot,
                                         a: ld,
                                         d: ld,
@@ -2876,11 +2883,11 @@ fn lower_with(k: &Kernel, data_base: u32, target: Target) -> Result<MachineKerne
                         }
                         _ => m.push(
                             Core::Math,
-                            MirOp::BinarySfp {
+                            Op::BinarySfp {
                                 // An `i32` lane is a raw 32-bit word, so its add and
                                 // subtract are the integer instruction rather than
                                 // `SFPMAD`'s float ones.
-                                op: if k.dtype(a) == crate::ir::DType::I32 {
+                                op: if k.dtype(a) == crate::dtype::DType::I32 {
                                     match op {
                                         BOp::Add => BinarySfpOp::IAdd,
                                         BOp::Sub => BinarySfpOp::ISub,
@@ -2897,7 +2904,7 @@ fn lower_with(k: &Kernel, data_base: u32, target: Target) -> Result<MachineKerne
                     }
                     m.push(
                         Core::Math,
-                        MirOp::Sfpstore {
+                        Op::Sfpstore {
                             lreg: ld,
                             reg: out,
                             at: row,
@@ -2941,7 +2948,7 @@ fn lower_with(k: &Kernel, data_base: u32, target: Target) -> Result<MachineKerne
                 )?;
                 if staged {
                     stage(&mut m, k, alloc, &acc_mask, src, cb)?;
-                    m.push(Core::Unpack, MirOp::CbWait { cb, n: 1 });
+                    m.push(Core::Unpack, Op::CbWait { cb, n: 1 });
                 }
                 // tt-metal's `transpose_tile` has two paths. A 32-bit `Dst`
                 // unpacks the page face-transposed into `Dst` and runs
@@ -2950,7 +2957,7 @@ fn lower_with(k: &Kernel, data_base: u32, target: Target) -> Result<MachineKerne
                 // convert to a 32-bit `Dst`) does the whole transpose on the
                 // unpacker with `transpose_of_faces` and
                 // `within_face_16x16_transpose`, then datacopies the result.
-                if dtype == crate::ir::DType::F32 {
+                if dtype == crate::dtype::DType::F32 {
                     // tt-metal's 32-bit arm, `transpose_tile`
                     // (`hw/inc/api/compute/transpose.h:129-134`):
                     // `llk_unpack_A<..., UnpackToDestEn>(transpose_of_faces=true,
@@ -2969,11 +2976,11 @@ fn lower_with(k: &Kernel, data_base: u32, target: Target) -> Result<MachineKerne
                     // programs it to a face, which is why `UnpackConfig` here
                     // carries it to the `Dst` bank).
                     let face_bytes = dtype.bytes() * 256;
-                    m.push(Core::Unpack, MirOp::Setdst { reg: out });
+                    m.push(Core::Unpack, Op::Setdst { reg: out });
                     for (src_face, dst_face) in [(0u32, 0u32), (2, 1), (1, 2), (3, 3)] {
                         m.push(
                             Core::Unpack,
-                            MirOp::Setadczw {
+                            Op::Setadczw {
                                 w0: None,
                                 w1: None,
                                 u0: true,
@@ -2984,7 +2991,7 @@ fn lower_with(k: &Kernel, data_base: u32, target: Target) -> Result<MachineKerne
                         );
                         m.push(
                             Core::Unpack,
-                            MirOp::Setadcx {
+                            Op::Setadcx {
                                 unit: 0,
                                 first: 0,
                                 count: 256,
@@ -2992,7 +2999,7 @@ fn lower_with(k: &Kernel, data_base: u32, target: Target) -> Result<MachineKerne
                         );
                         m.push(
                             Core::Unpack,
-                            MirOp::UnpackConfig {
+                            Op::UnpackConfig {
                                 unit: 0,
                                 to_src: false,
                                 dtype,
@@ -3004,7 +3011,7 @@ fn lower_with(k: &Kernel, data_base: u32, target: Target) -> Result<MachineKerne
                         push_unpack_base(&mut m, cb, 0, page + src_face * face_bytes, page_extra)?;
                         m.push(
                             Core::Unpack,
-                            MirOp::Unpacr {
+                            Op::Unpacr {
                                 unit: 0,
                                 count: 256,
                                 flip: false,
@@ -3016,10 +3023,10 @@ fn lower_with(k: &Kernel, data_base: u32, target: Target) -> Result<MachineKerne
                     // (`llk_unpack_common.h:339`): both banks are published
                     // valid (zerosrc), because `transpose_dst` reads `SrcB`
                     // and `SrcA` and no unpack filled either.
-                    m.push(Core::Unpack, MirOp::UnpacrNopSetDvalid { unit: 1 });
-                    m.push(Core::Unpack, MirOp::UnpacrNopSetDvalid { unit: 0 });
+                    m.push(Core::Unpack, Op::UnpacrNopSetDvalid { unit: 1 });
+                    m.push(Core::Unpack, Op::UnpacrNopSetDvalid { unit: 0 });
                     transpose_dst(&mut m, out)?;
-                } else if dtype == crate::ir::DType::Bf16 {
+                } else if dtype == crate::dtype::DType::Bf16 {
                     // A bf16 page cannot enter a 32-bit `Dst` through the
                     // unpacker; the load arm's `SrcA` widening is the way in.
                     // `transpose_of_faces` + `within_face_16x16_transpose`:
@@ -3039,7 +3046,7 @@ fn lower_with(k: &Kernel, data_base: u32, target: Target) -> Result<MachineKerne
                     {
                         m.push(
                             Core::Unpack,
-                            MirOp::Setadczw {
+                            Op::Setadczw {
                                 w0: None,
                                 w1: None,
                                 u0: true,
@@ -3050,7 +3057,7 @@ fn lower_with(k: &Kernel, data_base: u32, target: Target) -> Result<MachineKerne
                         );
                         m.push(
                             Core::Unpack,
-                            MirOp::UnpackConfig {
+                            Op::UnpackConfig {
                                 unit: 0,
                                 to_src: true,
                                 dtype,
@@ -3062,7 +3069,7 @@ fn lower_with(k: &Kernel, data_base: u32, target: Target) -> Result<MachineKerne
                         push_unpack_base(&mut m, cb, 0, page + src_face * face_bytes, page_extra)?;
                         m.push(
                             Core::Unpack,
-                            MirOp::Unpacr {
+                            Op::Unpacr {
                                 unit: 0,
                                 count: 256,
                                 flip: i == 3,
@@ -3072,7 +3079,7 @@ fn lower_with(k: &Kernel, data_base: u32, target: Target) -> Result<MachineKerne
                     }
                     m.push(
                         Core::Math,
-                        MirOp::Setrwc {
+                        Op::Setrwc {
                             src_a: 0,
                             src_b: 0,
                             dst: 0,
@@ -3112,7 +3119,7 @@ fn lower_with(k: &Kernel, data_base: u32, target: Target) -> Result<MachineKerne
                     for _ in 0..(DST_ROWS / 8) {
                         m.push(
                             Core::Math,
-                            MirOp::Mova2d {
+                            Op::Mova2d {
                                 use_dst32b_lo: false,
                                 src_row: 0,
                                 addr_mod: 2,
@@ -3124,7 +3131,7 @@ fn lower_with(k: &Kernel, data_base: u32, target: Target) -> Result<MachineKerne
                     }
                     m.push(
                         Core::Math,
-                        MirOp::Setrwc {
+                        Op::Setrwc {
                             src_a: 0,
                             src_b: 0,
                             dst: 0,
@@ -3145,7 +3152,7 @@ fn lower_with(k: &Kernel, data_base: u32, target: Target) -> Result<MachineKerne
                     return Err(ttStatus::TT_TODO_TRANSPOSE);
                 }
                 if staged {
-                    m.push(Core::Unpack, MirOp::CbPop { cb, n: 1 });
+                    m.push(Core::Unpack, Op::CbPop { cb, n: 1 });
                 }
             }
             Op::Select {
@@ -3160,10 +3167,10 @@ fn lower_with(k: &Kernel, data_base: u32, target: Target) -> Result<MachineKerne
                 let sf = dst_reg(alloc, owner(k, if_false))?;
                 let out = dst_reg(alloc, owner(k, value))?;
                 let ld = alloc.lreg[&owner(k, value)].1;
-                let lc = LReg(3);
-                let lt = LReg(0);
-                let lf = LReg(2);
-                if k.dtype(cond) != crate::ir::DType::Bool {
+                let lc = LRegId(3);
+                let lt = LRegId(0);
+                let lf = LRegId(2);
+                if k.dtype(cond) != crate::dtype::DType::Bool {
                     let _ = at;
                     eprintln!(
                         "libskamandros: {}: select {value} has condition {cond} of {:?}, not bool",
@@ -3175,16 +3182,16 @@ fn lower_with(k: &Kernel, data_base: u32, target: Target) -> Result<MachineKerne
                 for row in rows {
                     m.push(
                         Core::Math,
-                        MirOp::Sfpload {
+                        Op::Sfpload {
                             lreg: lc,
                             reg: sc,
                             at: row,
-                            dtype: storage(crate::ir::DType::Bool),
+                            dtype: storage(crate::dtype::DType::Bool),
                         },
                     );
                     m.push(
                         Core::Math,
-                        MirOp::Sfpload {
+                        Op::Sfpload {
                             lreg: lt,
                             reg: st,
                             at: row,
@@ -3193,7 +3200,7 @@ fn lower_with(k: &Kernel, data_base: u32, target: Target) -> Result<MachineKerne
                     );
                     m.push(
                         Core::Math,
-                        MirOp::Sfpload {
+                        Op::Sfpload {
                             lreg: lf,
                             reg: sf,
                             at: row,
@@ -3207,7 +3214,7 @@ fn lower_with(k: &Kernel, data_base: u32, target: Target) -> Result<MachineKerne
                     }
                     m.push(
                         Core::Math,
-                        MirOp::Sfpstore {
+                        Op::Sfpstore {
                             lreg: ld,
                             reg: out,
                             at: row,
@@ -3222,7 +3229,7 @@ fn lower_with(k: &Kernel, data_base: u32, target: Target) -> Result<MachineKerne
             // this sequence.
             Op::Matmul { .. } | Op::Sum { .. }
                 if matches!(*op, Op::Matmul { .. })
-                    || reduce_dim == Some(crate::ir::ReduceDim::Row) =>
+                    || reduce_dim == Some(crate::dtype::ReduceDim::Row) =>
             {
                 let (acc, a, b, b_transpose) = match *op {
                     Op::Matmul {
@@ -3256,8 +3263,8 @@ fn lower_with(k: &Kernel, data_base: u32, target: Target) -> Result<MachineKerne
                 // 32-bit bank because only there does the unpacker produce it.
                 if !dt_a.is_float()
                     || !dt_b.is_float()
-                    || ((dt_a == crate::ir::DType::Tf32 || dt_b == crate::ir::DType::Tf32)
-                        && dtype == crate::ir::DType::Bf16)
+                    || ((dt_a == crate::dtype::DType::Tf32 || dt_b == crate::dtype::DType::Tf32)
+                        && dtype == crate::dtype::DType::Bf16)
                 {
                     let _ = (at, dt_a, dt_b, dtype);
                     eprintln!(
@@ -3268,7 +3275,7 @@ fn lower_with(k: &Kernel, data_base: u32, target: Target) -> Result<MachineKerne
                 }
                 // The accumulator is the `Dst` width; a `bf16` accumulator in a
                 // module whose bank is 32-bit would accumulate in FP32 instead.
-                if dtype == crate::ir::DType::Bf16 && wide {
+                if dtype == crate::dtype::DType::Bf16 && wide {
                     let _ = at;
                     eprintln!(
                         "libskamandros: {}: matmul accumulator {acc} is bf16 in a module whose Dst bank is 32-bit",
@@ -3378,9 +3385,9 @@ fn lower_with(k: &Kernel, data_base: u32, target: Target) -> Result<MachineKerne
                 // its unpacks and its products.
                 // The per-face path writes its own address modifiers inside
                 // the tile; the MOP's are tt-metal's init-time table.
-                let programmed = m.iter().any(|(c, op)| {
-                    c == Core::Unpack && matches!(op, MirOp::Replay { index: 0, .. })
-                });
+                let programmed = m
+                    .iter()
+                    .any(|(c, op)| c == Core::Unpack && matches!(op, Op::Replay { index: 0, .. }));
                 // The address modifiers are a per-block state, written here
                 // and not at the program's head: an eltwise or lane op between
                 // the head and this matmul programs the same `ADDR_MOD`
@@ -3443,9 +3450,7 @@ fn lower_with(k: &Kernel, data_base: u32, target: Target) -> Result<MachineKerne
                 // have to be consecutive `Dst` slots (they are, for a block:
                 // the MOP tile body addresses `base + relative row`).
                 let reuse_a = n_tiles >= m_tiles;
-                let contiguous_acc = acc_regs
-                    .windows(2)
-                    .all(|w| w[0].0 + 1 == w[1].0);
+                let contiguous_acc = acc_regs.windows(2).all(|w| w[0].0 + 1 == w[1].0);
                 let block_mop = reuse_a && !b_transpose && !stage_a && !stage_b && contiguous_acc;
                 if block_mop {
                     matmul_block_mop(
@@ -3501,14 +3506,14 @@ fn lower_with(k: &Kernel, data_base: u32, target: Target) -> Result<MachineKerne
                             (scratch.take()?, scratch.take()?, scratch.take()?);
                         m.push(
                             Core::Unpack,
-                            MirOp::Li {
+                            Op::Li {
                                 reg: reg_a,
                                 value: (pa / 16) as u32,
                             },
                         );
                         m.push(
                             Core::Unpack,
-                            MirOp::Li {
+                            Op::Li {
                                 reg: reg_b,
                                 value: (pb / 16) as u32,
                             },
@@ -3517,7 +3522,7 @@ fn lower_with(k: &Kernel, data_base: u32, target: Target) -> Result<MachineKerne
                             if let Some(base) = base {
                                 m.push(
                                     Core::Unpack,
-                                    MirOp::IArith {
+                                    Op::IArith {
                                         op: IOp::Add,
                                         d: reg,
                                         a: reg,
@@ -3527,7 +3532,7 @@ fn lower_with(k: &Kernel, data_base: u32, target: Target) -> Result<MachineKerne
                             }
                         }
                         for role in [Core::Unpack, Core::Math, Core::Pack] {
-                            m.push(role, MirOp::Loop { count: a_k });
+                            m.push(role, Op::Loop { count: a_k });
                         }
                         matmul_tile(
                             &mut m,
@@ -3548,14 +3553,14 @@ fn lower_with(k: &Kernel, data_base: u32, target: Target) -> Result<MachineKerne
                         )?;
                         m.push(
                             Core::Unpack,
-                            MirOp::Li {
+                            Op::Li {
                                 reg: reg_step,
                                 value: units_a,
                             },
                         );
                         m.push(
                             Core::Unpack,
-                            MirOp::IArith {
+                            Op::IArith {
                                 op: IOp::Add,
                                 d: reg_a,
                                 a: reg_a,
@@ -3564,14 +3569,14 @@ fn lower_with(k: &Kernel, data_base: u32, target: Target) -> Result<MachineKerne
                         );
                         m.push(
                             Core::Unpack,
-                            MirOp::Li {
+                            Op::Li {
                                 reg: reg_step,
                                 value: units_b,
                             },
                         );
                         m.push(
                             Core::Unpack,
-                            MirOp::IArith {
+                            Op::IArith {
                                 op: IOp::Add,
                                 d: reg_b,
                                 a: reg_b,
@@ -3579,7 +3584,7 @@ fn lower_with(k: &Kernel, data_base: u32, target: Target) -> Result<MachineKerne
                             },
                         );
                         for role in [Core::Unpack, Core::Math, Core::Pack] {
-                            m.push(role, MirOp::EndLoop);
+                            m.push(role, Op::EndLoop);
                         }
                         scratch.give(reg_step);
                         scratch.give(reg_b);
@@ -3607,7 +3612,7 @@ fn lower_with(k: &Kernel, data_base: u32, target: Target) -> Result<MachineKerne
                 let Some(dim) = reduce_dim else {
                     return Err(crate::status::internal_bug("lower: a reduce has no fold"));
                 };
-                if dim == crate::ir::ReduceDim::Scalar {
+                if dim == crate::dtype::ReduceDim::Scalar {
                     let _ = dim;
                     eprintln!(
                         "libskamandros: {}: reduce {acc} of {x} over {dim:?} has no pool instruction",
@@ -3620,7 +3625,7 @@ fn lower_with(k: &Kernel, data_base: u32, target: Target) -> Result<MachineKerne
                 // page (`plan.ones`) is the operand.
                 let dt_x = k.dtype(x);
                 let dtype = k.dtype(acc);
-                if dtype == crate::ir::DType::Bf16 && wide {
+                if dtype == crate::dtype::DType::Bf16 && wide {
                     let _ = at;
                     eprintln!(
                         "libskamandros: {}: reduce accumulator {acc} is bf16 in a module whose Dst bank is 32-bit",
@@ -3680,13 +3685,13 @@ fn lower_with(k: &Kernel, data_base: u32, target: Target) -> Result<MachineKerne
                 // the unpacker waits for that page before the first face.
                 if stage_x {
                     stage(&mut m, k, alloc, &acc_mask, x, cb_x)?;
-                    m.push(Core::Unpack, MirOp::CbWait { cb: cb_x, n: 1 });
+                    m.push(Core::Unpack, Op::CbWait { cb: cb_x, n: 1 });
                 }
                 if stage_b {
                     if let Some(scaler) = scaler {
                         stage(&mut m, k, alloc, &acc_mask, scaler, cb_b)?;
                     }
-                    m.push(Core::Unpack, MirOp::CbWait { cb: cb_b, n: 1 });
+                    m.push(Core::Unpack, Op::CbWait { cb: cb_b, n: 1 });
                 }
                 if !k.is_acc(acc) {
                     let _ = at;
@@ -3732,7 +3737,7 @@ fn lower_with(k: &Kernel, data_base: u32, target: Target) -> Result<MachineKerne
                 }
                 m.push(
                     Core::Math,
-                    MirOp::Setrwc {
+                    Op::Setrwc {
                         src_a: 0,
                         src_b: 0,
                         dst: 0,
@@ -3741,7 +3746,7 @@ fn lower_with(k: &Kernel, data_base: u32, target: Target) -> Result<MachineKerne
                         dst_cr: false,
                     },
                 );
-                if dim == crate::ir::ReduceDim::Row {
+                if dim == crate::dtype::ReduceDim::Row {
                     // tt-metal's `_llk_math_reduce_` for `REDUCE_ROW`: each
                     // face pair folds into one row of the accumulator (the
                     // haloized unpack presents the face transposed, so the fold
@@ -3751,7 +3756,7 @@ fn lower_with(k: &Kernel, data_base: u32, target: Target) -> Result<MachineKerne
                     // is the Matrix Unit's matmul above.
                     m.push(
                         Core::Unpack,
-                        MirOp::UnpackConfig {
+                        Op::UnpackConfig {
                             unit: 0,
                             to_src: true,
                             dtype: dt_x,
@@ -3762,7 +3767,7 @@ fn lower_with(k: &Kernel, data_base: u32, target: Target) -> Result<MachineKerne
                     );
                     m.push(
                         Core::Unpack,
-                        MirOp::UnpackConfig {
+                        Op::UnpackConfig {
                             unit: 1,
                             to_src: true,
                             dtype: dt_b,
@@ -3780,7 +3785,7 @@ fn lower_with(k: &Kernel, data_base: u32, target: Target) -> Result<MachineKerne
                             // unpack.
                             m.push(
                                 Core::Unpack,
-                                MirOp::Setadczw {
+                                Op::Setadczw {
                                     w0: None,
                                     w1: None,
                                     u0: true,
@@ -3795,7 +3800,7 @@ fn lower_with(k: &Kernel, data_base: u32, target: Target) -> Result<MachineKerne
                             push_unpack_base(&mut m, cb_x, 0, page_x, extra_x)?;
                             m.push(
                                 Core::Unpack,
-                                MirOp::Unpacr {
+                                Op::Unpacr {
                                     unit: 0,
                                     count: FACE_ELEMENTS,
                                     flip: true,
@@ -3804,7 +3809,7 @@ fn lower_with(k: &Kernel, data_base: u32, target: Target) -> Result<MachineKerne
                             );
                             m.push(
                                 Core::Unpack,
-                                MirOp::Setadczw {
+                                Op::Setadczw {
                                     w0: None,
                                     w1: None,
                                     u0: false,
@@ -3822,7 +3827,7 @@ fn lower_with(k: &Kernel, data_base: u32, target: Target) -> Result<MachineKerne
                             push_unpack_base(&mut m, cb_b, 1, page_b, extra_b)?;
                             m.push(
                                 Core::Unpack,
-                                MirOp::Unpacr {
+                                Op::Unpacr {
                                     unit: 1,
                                     count: 16,
                                     flip: true,
@@ -3835,7 +3840,7 @@ fn lower_with(k: &Kernel, data_base: u32, target: Target) -> Result<MachineKerne
                             // consumed (tt-metal's `CLR_AB` then `CLR_NONE`).
                             m.push(
                                 Core::Math,
-                                MirOp::Gmpool {
+                                Op::Gmpool {
                                     flip_src_b: half == 0,
                                     flip_src_a: half == 0,
                                     addr_mod: 0,
@@ -3877,7 +3882,7 @@ fn lower_with(k: &Kernel, data_base: u32, target: Target) -> Result<MachineKerne
                             // compared (`tests/e2e.rs`, `quasar_row_reduce_skip`).
                             m.push(
                                 Core::Math,
-                                MirOp::Movd2b {
+                                Op::Movd2b {
                                     use_dst32b_lo: false,
                                     src_row: 32,
                                     addr_mod: 0,
@@ -3890,7 +3895,7 @@ fn lower_with(k: &Kernel, data_base: u32, target: Target) -> Result<MachineKerne
                             for chunk in 0..2u32 {
                                 m.push(
                                     Core::Math,
-                                    MirOp::Movb2d {
+                                    Op::Movb2d {
                                         use_dst32b_lo: false,
                                         src_row: 32 + 8 * chunk,
                                         addr_mod: 0,
@@ -3904,7 +3909,7 @@ fn lower_with(k: &Kernel, data_base: u32, target: Target) -> Result<MachineKerne
                         } else if wide {
                             m.push(
                                 Core::Math,
-                                MirOp::AluAccCtrl {
+                                Op::AluAccCtrl {
                                     fp32: true,
                                     zero_flag_src: true,
                                 },
@@ -3919,7 +3924,7 @@ fn lower_with(k: &Kernel, data_base: u32, target: Target) -> Result<MachineKerne
                             // arrive rounded to their high 16 bits.
                             m.push(
                                 Core::Math,
-                                MirOp::Movd2b {
+                                Op::Movd2b {
                                     use_dst32b_lo: false,
                                     src_row: 16,
                                     addr_mod: 0,
@@ -3929,10 +3934,10 @@ fn lower_with(k: &Kernel, data_base: u32, target: Target) -> Result<MachineKerne
                                     at: dst_off,
                                 },
                             );
-                            m.push(Core::Math, MirOp::Trnspsrcb);
+                            m.push(Core::Math, Op::Trnspsrcb);
                             m.push(
                                 Core::Math,
-                                MirOp::Movd2b {
+                                Op::Movd2b {
                                     use_dst32b_lo: false,
                                     src_row: 16,
                                     addr_mod: 0,
@@ -3945,7 +3950,7 @@ fn lower_with(k: &Kernel, data_base: u32, target: Target) -> Result<MachineKerne
                             for chunk in 0..4u32 {
                                 m.push(
                                     Core::Math,
-                                    MirOp::Movb2d {
+                                    Op::Movb2d {
                                         use_dst32b_lo: false,
                                         src_row: 16 + 4 * chunk,
                                         addr_mod: 0,
@@ -3958,7 +3963,7 @@ fn lower_with(k: &Kernel, data_base: u32, target: Target) -> Result<MachineKerne
                             }
                             m.push(
                                 Core::Math,
-                                MirOp::AluAccCtrl {
+                                Op::AluAccCtrl {
                                     fp32: true,
                                     zero_flag_src: false,
                                 },
@@ -3973,7 +3978,7 @@ fn lower_with(k: &Kernel, data_base: u32, target: Target) -> Result<MachineKerne
                             // format switch.
                             m.push(
                                 Core::Math,
-                                MirOp::Movd2b {
+                                Op::Movd2b {
                                     use_dst32b_lo: false,
                                     src_row: 16,
                                     addr_mod: 0,
@@ -3983,7 +3988,7 @@ fn lower_with(k: &Kernel, data_base: u32, target: Target) -> Result<MachineKerne
                                     at: dst_off,
                                 },
                             );
-                            m.push(Core::Math, MirOp::Trnspsrcb);
+                            m.push(Core::Math, Op::Trnspsrcb);
                             // tt-metal moves the row again after the transpose
                             // (its multi-tile accumulation). Row 16's column 0
                             // is the same element before and after the move, and
@@ -3991,7 +3996,7 @@ fn lower_with(k: &Kernel, data_base: u32, target: Target) -> Result<MachineKerne
                             // survive.
                             m.push(
                                 Core::Math,
-                                MirOp::Movd2b {
+                                Op::Movd2b {
                                     use_dst32b_lo: false,
                                     src_row: 16,
                                     addr_mod: 0,
@@ -4008,7 +4013,7 @@ fn lower_with(k: &Kernel, data_base: u32, target: Target) -> Result<MachineKerne
                             for _ in 0..2 {
                                 m.push(
                                     Core::Math,
-                                    MirOp::Incrwc {
+                                    Op::Incrwc {
                                         src_a: 0,
                                         src_b: 8,
                                         dst: 0,
@@ -4017,7 +4022,7 @@ fn lower_with(k: &Kernel, data_base: u32, target: Target) -> Result<MachineKerne
                             }
                             m.push(
                                 Core::Math,
-                                MirOp::Zerosrc {
+                                Op::Zerosrc {
                                     zero_val: false,
                                     write_mode: true,
                                     bank_mask: false,
@@ -4031,7 +4036,7 @@ fn lower_with(k: &Kernel, data_base: u32, target: Target) -> Result<MachineKerne
                             for _ in 0..2 {
                                 m.push(
                                     Core::Math,
-                                    MirOp::Elw {
+                                    Op::Elw {
                                         op: ElwOp::Add,
                                         bcast: Bcast::None,
                                         addr_mod: 2,
@@ -4048,7 +4053,7 @@ fn lower_with(k: &Kernel, data_base: u32, target: Target) -> Result<MachineKerne
                         // back before the next pair unpacks.
                         m.push(
                             Core::Math,
-                            MirOp::Setrwc {
+                            Op::Setrwc {
                                 src_a: 0,
                                 src_b: 0,
                                 dst: 0,
@@ -4058,32 +4063,32 @@ fn lower_with(k: &Kernel, data_base: u32, target: Target) -> Result<MachineKerne
                             },
                         );
                     }
-                    m.push(Core::Math, MirOp::WaitMatrix);
+                    m.push(Core::Math, Op::WaitMatrix);
                     // The pack's edge mask keeps column 0 of every row, and the
                     // fold's column lands at rows 0..15 and 32..47; the rows
                     // between (16..31 and 48..63) would pack stale elements, so
                     // they are written as the zeros the result defines.
                     m.push(
                         Core::Math,
-                        MirOp::LaneConst {
-                            lreg: LReg(0),
+                        Op::LaneConst {
+                            lreg: LRegId(0),
                             bits: 0.0f32.to_bits(),
                         },
                     );
                     for row in (16..32).chain(48..DST_ROWS).step_by(2) {
                         m.push(
                             Core::Math,
-                            MirOp::Sfpstore {
-                                lreg: LReg(0),
+                            Op::Sfpstore {
+                                lreg: LRegId(0),
                                 reg: base,
                                 at: row,
-                                dtype: storage(crate::ir::DType::F32),
+                                dtype: storage(crate::dtype::DType::F32),
                             },
                         );
                     }
                     m.push(
                         Core::Math,
-                        MirOp::Setrwc {
+                        Op::Setrwc {
                             src_a: 0,
                             src_b: 0,
                             dst: 0,
@@ -4103,7 +4108,7 @@ fn lower_with(k: &Kernel, data_base: u32, target: Target) -> Result<MachineKerne
                         // `SrcB` (16 elements): tt-metal's AB-reduce unpack.
                         m.push(
                             Core::Unpack,
-                            MirOp::Setadczw {
+                            Op::Setadczw {
                                 w0: None,
                                 w1: None,
                                 u0: true,
@@ -4117,7 +4122,7 @@ fn lower_with(k: &Kernel, data_base: u32, target: Target) -> Result<MachineKerne
                         );
                         m.push(
                             Core::Unpack,
-                            MirOp::UnpackConfig {
+                            Op::UnpackConfig {
                                 unit: 0,
                                 to_src: true,
                                 dtype: dt_x,
@@ -4129,7 +4134,7 @@ fn lower_with(k: &Kernel, data_base: u32, target: Target) -> Result<MachineKerne
                         push_unpack_base(&mut m, cb_x, 0, page_x, extra_x)?;
                         m.push(
                             Core::Unpack,
-                            MirOp::Unpacr {
+                            Op::Unpacr {
                                 unit: 0,
                                 count: FACE_ELEMENTS,
                                 flip: true,
@@ -4138,7 +4143,7 @@ fn lower_with(k: &Kernel, data_base: u32, target: Target) -> Result<MachineKerne
                         );
                         m.push(
                             Core::Unpack,
-                            MirOp::Setadczw {
+                            Op::Setadczw {
                                 w0: None,
                                 w1: None,
                                 u0: false,
@@ -4152,7 +4157,7 @@ fn lower_with(k: &Kernel, data_base: u32, target: Target) -> Result<MachineKerne
                         );
                         m.push(
                             Core::Unpack,
-                            MirOp::UnpackConfig {
+                            Op::UnpackConfig {
                                 unit: 1,
                                 to_src: true,
                                 dtype: dt_b,
@@ -4164,7 +4169,7 @@ fn lower_with(k: &Kernel, data_base: u32, target: Target) -> Result<MachineKerne
                         push_unpack_base(&mut m, cb_b, 1, page_b, extra_b)?;
                         m.push(
                             Core::Unpack,
-                            MirOp::Unpacr {
+                            Op::Unpacr {
                                 unit: 1,
                                 count: 16,
                                 flip: true,
@@ -4197,7 +4202,7 @@ fn lower_with(k: &Kernel, data_base: u32, target: Target) -> Result<MachineKerne
                         // `math_fidelity_schedule` phases above.
                         let phases: &[u32] = if max {
                             &[0]
-                        } else if target == Target::Quasar && dt_x != crate::ir::DType::F32 {
+                        } else if target == Target::Quasar && dt_x != crate::dtype::DType::F32 {
                             &[0]
                         } else {
                             &[3, 3, 3, 0]
@@ -4206,7 +4211,7 @@ fn lower_with(k: &Kernel, data_base: u32, target: Target) -> Result<MachineKerne
                             m.push(
                                 Core::Math,
                                 if max {
-                                    MirOp::Gmpool {
+                                    Op::Gmpool {
                                         flip_src_b: false,
                                         flip_src_a: false,
                                         addr_mod,
@@ -4216,7 +4221,7 @@ fn lower_with(k: &Kernel, data_base: u32, target: Target) -> Result<MachineKerne
                                         src_banks: 3,
                                     }
                                 } else {
-                                    MirOp::Gapool {
+                                    Op::Gapool {
                                         flip_src_b: false,
                                         flip_src_a: false,
                                         addr_mod,
@@ -4231,7 +4236,7 @@ fn lower_with(k: &Kernel, data_base: u32, target: Target) -> Result<MachineKerne
                         // and leave the counters where the face started.
                         m.push(
                             Core::Math,
-                            MirOp::Setrwc {
+                            Op::Setrwc {
                                 src_a: 0,
                                 src_b: 0,
                                 dst: 0,
@@ -4241,32 +4246,32 @@ fn lower_with(k: &Kernel, data_base: u32, target: Target) -> Result<MachineKerne
                             },
                         );
                     }
-                    m.push(Core::Math, MirOp::WaitMatrix);
+                    m.push(Core::Math, Op::WaitMatrix);
                     // The pack's edge mask keeps the first row of *every* face,
                     // and the fold only writes faces 0 and 1; the packer cannot
                     // select faces, so faces 2 and 3 (the lower half of the tile)
                     // are written as the zeros the result defines.
                     m.push(
                         Core::Math,
-                        MirOp::LaneConst {
-                            lreg: LReg(0),
+                        Op::LaneConst {
+                            lreg: LRegId(0),
                             bits: 0.0f32.to_bits(),
                         },
                     );
                     for row in (32..DST_ROWS).step_by(2) {
                         m.push(
                             Core::Math,
-                            MirOp::Sfpstore {
-                                lreg: LReg(0),
+                            Op::Sfpstore {
+                                lreg: LRegId(0),
                                 reg: base,
                                 at: row,
-                                dtype: storage(crate::ir::DType::F32),
+                                dtype: storage(crate::dtype::DType::F32),
                             },
                         );
                     }
                     m.push(
                         Core::Math,
-                        MirOp::Setrwc {
+                        Op::Setrwc {
                             src_a: 0,
                             src_b: 0,
                             dst: 0,
@@ -4281,7 +4286,7 @@ fn lower_with(k: &Kernel, data_base: u32, target: Target) -> Result<MachineKerne
                 // the fold has drained it.
                 for (cb, staged) in [(cb_x, stage_x), (cb_b, stage_b)] {
                     if staged {
-                        m.push(Core::Unpack, MirOp::CbPop { cb, n: 1 });
+                        m.push(Core::Unpack, Op::CbPop { cb, n: 1 });
                     }
                 }
             }
@@ -4325,13 +4330,13 @@ fn lower_with(k: &Kernel, data_base: u32, target: Target) -> Result<MachineKerne
 /// it), and when one config is all the program uses it moves to just before the
 /// pack's first blocking op: the packer is then configured while math still
 /// owns `Dst`, instead of after the wait.
-fn hoist_pack_config(m: &mut MachineKernel) {
+fn hoist_pack_config(m: &mut Kernel) {
     let mut current: Option<(DType, PackMask, bool)> = None;
     let mut kept = 0usize;
     let mut ops = Vec::with_capacity(m.len());
     for (core, op) in m.take_ops() {
         if core == Core::Pack {
-            if let MirOp::SetPackConfig {
+            if let Op::SetPackConfig {
                 dtype,
                 mask,
                 l1_acc,
@@ -4350,18 +4355,18 @@ fn hoist_pack_config(m: &mut MachineKernel) {
     if kept == 1 {
         let src = ops
             .iter()
-            .position(|(core, op)| *core == Core::Pack && matches!(op, MirOp::SetPackConfig { .. }));
+            .position(|(core, op)| *core == Core::Pack && matches!(op, Op::SetPackConfig { .. }));
         if let Some(src) = src {
             let pos = ops[..src].iter().position(|(core, op)| {
                 *core == Core::Pack
                     && matches!(
                         op,
-                        MirOp::SemWait { .. }
-                            | MirOp::SemWaitNoGet { .. }
-                            | MirOp::SemWaitFree { .. }
-                            | MirOp::CbWait { .. }
-                            | MirOp::CbReserve { .. }
-                            | MirOp::WaitPacker
+                        Op::SemWait { .. }
+                            | Op::SemWaitNoGet { .. }
+                            | Op::SemWaitFree { .. }
+                            | Op::CbWait { .. }
+                            | Op::CbReserve { .. }
+                            | Op::WaitPacker
                     )
             });
             if let Some(pos) = pos {
@@ -4389,9 +4394,13 @@ const MATMUL_ORDER: [u32; 16] = [0, 1, 0, 2, 0, 1, 0, 4, 0, 1, 0, 2, 0, 1, 0, 5]
 /// next face pair, `5` both back to their base and the fidelity phase on.
 /// The destination's per-instruction row carries its position here, so the
 /// destination fields are left at zero.
-fn matmul_config(m: &mut MachineKernel, b_transpose: bool, lofi: bool) -> Result<(), ttStatus> {
+fn matmul_config(m: &mut Kernel, b_transpose: bool, lofi: bool) -> Result<(), ttStatus> {
     // tt-metal's transposed `SrcA` reads the face pair the other way round.
-    let (am1_srca, am4_srca) = if b_transpose { (32u16, 16u16) } else { (16, 32) };
+    let (am1_srca, am4_srca) = if b_transpose {
+        (32u16, 16u16)
+    } else {
+        (16, 32)
+    };
     // `matmul_configure_addrmod` (`llk_math_matmul.h:52-372`), mod for mod and
     // in tt-metal's own order: `ADDR_MOD_0`, `5`, `1`, `2`, `4`, the A/B word
     // and the DST word of each. The destination fields are the recorded
@@ -4505,7 +4514,7 @@ const UNPACK_GPR_FACE_DIM_1X16: u8 = 44;
 /// (`:260-281`): `SETADCZW(0b011, 0, 0, 0, 0, 0b1111)`, the whole-tile x run on
 /// both unpackers, and `TILE_SIZE_A` = one tile in 16-byte units.
 fn matmul_configure_unpack_mop(
-    m: &mut MachineKernel,
+    m: &mut Kernel,
     tile_units: u32,
     step: bool,
 ) -> Result<(), ttStatus> {
@@ -4516,7 +4525,7 @@ fn matmul_configure_unpack_mop(
     // 12 / 2 = 6 (`llk_unpack_AB_matmul.h:57-58`).
     m.push(
         Core::Unpack,
-        MirOp::Replay {
+        Op::Replay {
             index: 0,
             count: 12,
             exec: false,
@@ -4529,7 +4538,7 @@ fn matmul_configure_unpack_mop(
     ] {
         m.push(
             Core::Unpack,
-            MirOp::UnpacrWord {
+            Op::UnpacrWord {
                 unit: 0,
                 flip: true,
                 addr_mode: 0,
@@ -4538,14 +4547,14 @@ fn matmul_configure_unpack_mop(
         if step {
             m.push(
                 Core::Unpack,
-                MirOp::RdCfg {
+                Op::RdCfg {
                     gpr: UNPACK_GPR_TMP0,
                     cfg,
                 },
             );
             m.push(
                 Core::Unpack,
-                MirOp::AddDmaReg {
+                Op::AddDmaReg {
                     d: UNPACK_GPR_TMP0,
                     a: UNPACK_GPR_TMP0,
                     b: UNPACK_GPR_TILE_SIZE_A,
@@ -4553,14 +4562,14 @@ fn matmul_configure_unpack_mop(
             );
             m.push(
                 Core::Unpack,
-                MirOp::Stallwait {
+                Op::Stallwait {
                     block: block::CONFIG,
                     cond: cond::SCALAR_OUTSTANDING,
                 },
             );
             m.push(
                 Core::Unpack,
-                MirOp::Wrcfg {
+                Op::Wrcfg {
                     input: UNPACK_GPR_TMP0,
                     cfg,
                 },
@@ -4568,7 +4577,7 @@ fn matmul_configure_unpack_mop(
         }
         // A `WRCFG` takes two cycles; tt-metal closes each half with `TTI_NOP`
         // (`llk_unpack_AB_matmul.h:114,135`).
-        m.push(Core::Unpack, MirOp::Nop);
+        m.push(Core::Unpack, Op::Nop);
     }
 
     // The counters and banks are the first tile's (`matmul_tile_mop` writes
@@ -4576,14 +4585,14 @@ fn matmul_configure_unpack_mop(
     // GPR, one tile here (`kt_dim` = 1).
     m.push(
         Core::Unpack,
-        MirOp::Li {
+        Op::Li {
             reg: reg::T0,
             value: tile_units,
         },
     );
     m.push(
         Core::Unpack,
-        MirOp::SetDmaReg {
+        Op::SetDmaReg {
             value: reg::T0,
             target: UNPACK_GPR_TILE_SIZE_A,
             high: false,
@@ -4602,14 +4611,14 @@ fn matmul_configure_unpack_mop(
         for high in [false, true] {
             m.push(
                 Core::Unpack,
-                MirOp::Li {
+                Op::Li {
                     reg: reg::T0,
                     value: half,
                 },
             );
             m.push(
                 Core::Unpack,
-                MirOp::SetDmaReg {
+                Op::SetDmaReg {
                     value: reg::T0,
                     target: gpr,
                     high,
@@ -4623,18 +4632,18 @@ fn matmul_configure_unpack_mop(
     // by `program()`; word 0 is the one slot it leaves alone because the `MOP`
     // carries the count (`ckernel_template.h:389-403`).
     let run = 6;
-    let words = crate::encode::unpack_template_words(
-        crate::encode::replay_word(0, run, false, false)?,
-        crate::encode::replay_word(run, run, false, false)?,
+    let words = crate::passes::encode::unpack_template_words(
+        crate::passes::encode::replay_word(0, run, false, false)?,
+        crate::passes::encode::replay_word(run, run, false, false)?,
     );
     // `program()` opens with `mop_sync()` before it writes the nine words
     // (`ckernel_template.h:393`): this template is reprogrammed inside the
     // program (once per matmul op), and the write must not overtake an
     // expansion still in flight.
-    m.push(Core::Unpack, MirOp::MopSync);
+    m.push(Core::Unpack, Op::MopSync);
     m.push(
         Core::Unpack,
-        MirOp::Li {
+        Op::Li {
             reg: reg::T4,
             value: MOP_CFG_BASE,
         },
@@ -4642,26 +4651,26 @@ fn matmul_configure_unpack_mop(
     for (i, word) in words.iter().enumerate().skip(1) {
         m.push(
             Core::Unpack,
-            MirOp::Li {
+            Op::Li {
                 reg: reg::T5,
                 value: *word,
             },
         );
         m.push(
             Core::Unpack,
-            MirOp::Sw {
+            Op::Sw {
                 value: reg::T5,
                 base: reg::T4,
                 at: 4 * i as i32,
             },
         );
     }
-    m.push(Core::Unpack, MirOp::Fence);
+    m.push(Core::Unpack, Op::Fence);
     Ok(())
 }
 
 fn matmul_configure_mop(
-    m: &mut MachineKernel,
+    m: &mut Kernel,
     b_transpose: bool,
     lofi: bool,
     phases: u32,
@@ -4673,7 +4682,7 @@ fn matmul_configure_mop(
     // (`runtime/sfpi/include/lltt.h:26-33`).
     m.push(
         Core::Math,
-        MirOp::Replay {
+        Op::Replay {
             index: MATH_REPLAY_OFFSET,
             count: MATMUL_ORDER.len() as u16,
             exec: false,
@@ -4687,8 +4696,8 @@ fn matmul_configure_mop(
         // (`llk_math_matmul.h:475-491`).
         m.push(
             Core::Math,
-            MirOp::Mvmul {
-                reg: Dst(0),
+            Op::Mvmul {
+                reg: DstId(0),
                 at: 0,
                 addr_mod: *addr_mod,
                 flip_a: lofi && last,
@@ -4704,7 +4713,7 @@ fn matmul_configure_mop(
     // phase count under high fidelity, one otherwise, and the loop slot is the
     // replay word — start and length only, both low bits clear
     // (`lltt::replay_insn`, `runtime/sfpi/include/lltt.h:36-40`).
-    let replay = crate::encode::replay_word(
+    let replay = crate::passes::encode::replay_word(
         u32::from(MATH_REPLAY_OFFSET),
         MATMUL_ORDER.len() as u32,
         false,
@@ -4714,9 +4723,9 @@ fn matmul_configure_mop(
     // (`tmp.set_end_op(TT_OP_SETRWC(p_setrwc::CLR_A, ..., SET_ABD_F))`,
     // `llk_math_matmul.h:518-527`; `ct_dim >= rt_dim` selects `SrcA`).
     let end0 = if lofi {
-        crate::encode::NOP_WORD
+        crate::passes::encode::NOP_WORD
     } else {
-        crate::encode::setrwc_word(0, 0, 0, true, false)?
+        crate::passes::encode::setrwc_word(0, 0, 0, true, false)?
     };
     // `inner_loops = high_fidelity ? to_underlying(math_fidelity) : 1`
     // (`llk_math_matmul.h:510`), and each pass is one fidelity phase — the
@@ -4734,11 +4743,11 @@ fn matmul_configure_mop(
     // inside the program's out-block and k loops -- so the wait is required,
     // not optional: without it the mapping lands while the previous tile's
     // expansion is still in flight.
-    let words = crate::encode::mop_template_words(inner, end0, replay);
-    m.push(Core::Math, MirOp::MopSync);
+    let words = crate::passes::encode::mop_template_words(inner, end0, replay);
+    m.push(Core::Math, Op::MopSync);
     m.push(
         Core::Math,
-        MirOp::Li {
+        Op::Li {
             reg: reg::T4,
             value: MOP_CFG_BASE,
         },
@@ -4746,14 +4755,14 @@ fn matmul_configure_mop(
     for (i, word) in words.iter().enumerate() {
         m.push(
             Core::Math,
-            MirOp::Li {
+            Op::Li {
                 reg: reg::T5,
                 value: *word,
             },
         );
         m.push(
             Core::Math,
-            MirOp::Sw {
+            Op::Sw {
                 value: reg::T5,
                 base: reg::T4,
                 at: 4 * i as i32,
@@ -4763,13 +4772,13 @@ fn matmul_configure_mop(
     // The stores must be visible to the expander before the `MOP` that reads
     // them reaches it (`tt-firmware`'s `load_mop_config`: the nine stores and
     // then its `publish()`, a bare `fence`).
-    m.push(Core::Math, MirOp::Fence);
+    m.push(Core::Math, Op::Fence);
 
     // `math::reset_counters(p_setrwc::SET_ABD_F)` (`llk_math_matmul.h:866`):
     // the counters and the fidelity phase start at zero, once per program.
     m.push(
         Core::Math,
-        MirOp::Setrwc {
+        Op::Setrwc {
             src_a: 0,
             src_b: 0,
             dst: 0,
@@ -4826,19 +4835,19 @@ const MOP_CFG_BASE: u32 = 0xFFB8_0000;
 /// write combination TEN-4245 forbids on `MOVA2D`/`MOVB2D` — not this sequence,
 /// which tt-metal runs and tests on Blackhole
 /// (`tt_llk/tests/python_tests/test_transpose_dest.py:36,55-56`).
-fn transpose_dst(m: &mut MachineKernel, reg: Dst) -> Result<(), ttStatus> {
+fn transpose_dst(m: &mut Kernel, reg: Dst) -> Result<(), ttStatus> {
     // `ADDR_MOD_1`: nothing moves. Both `Config` words go out whole, because
     // `Config` outlives the program that wrote it.
     m.push(
         Core::Math,
-        MirOp::ThreadWord {
+        Op::ThreadWord {
             addr: thread::ADDR_MOD_AB_SEC0_SrcAIncr.addr32() + 1,
             value: 0,
         },
     );
     m.push(
         Core::Math,
-        MirOp::ThreadWord {
+        Op::ThreadWord {
             addr: thread::ADDR_MOD_DST_SEC0_DestIncr.addr32() + 1,
             value: 0,
         },
@@ -4847,7 +4856,7 @@ fn transpose_dst(m: &mut MachineKernel, reg: Dst) -> Result<(), ttStatus> {
     // take effect with the inferred format off.
     m.push(
         Core::Math,
-        MirOp::ThreadWord {
+        Op::ThreadWord {
             addr: thread::DISABLE_IMPLIED_SRCA_FMT_Base.addr32(),
             value: 1,
         },
@@ -4855,7 +4864,7 @@ fn transpose_dst(m: &mut MachineKernel, reg: Dst) -> Result<(), ttStatus> {
     // PRESERVE source denormals: the halves are raw 16-bit images, not numbers.
     m.push(
         Core::Math,
-        MirOp::AluAccCtrl {
+        Op::AluAccCtrl {
             fp32: true,
             zero_flag_src: true,
         },
@@ -4864,7 +4873,7 @@ fn transpose_dst(m: &mut MachineKernel, reg: Dst) -> Result<(), ttStatus> {
     // every row below is absolute.
     m.push(
         Core::Math,
-        MirOp::Setrwc {
+        Op::Setrwc {
             src_a: 0,
             src_b: 0,
             dst: 0,
@@ -4878,17 +4887,17 @@ fn transpose_dst(m: &mut MachineKernel, reg: Dst) -> Result<(), ttStatus> {
     // `MOVB2A` does not wait for `SrcA[MatrixUnit.SrcABank]` and `MOVD2B` does
     // not wait for `SrcB[MatrixUnit.SrcBBank]`, so the dummy publications from
     // `unpack_set_srcb_dummy_valid` must be fenced here.
-    m.push(Core::Math, MirOp::WaitSrcValid);
+    m.push(Core::Math, Op::WaitSrcValid);
     let hold = 1u32;
     // The low 16 bits of every face go to `SrcA`, transposed. tt-metal's
     // `ckernel_template::run` walks the four faces; the `srca` operand steps
     // by sixteen per face.
-    m.push(Core::Math, MirOp::SrcAFormat { format: 5 });
+    m.push(Core::Math, Op::SrcAFormat { format: 5 });
     for face in 0..4u32 {
         for (i, src) in [16u32, 20, 24, 28].into_iter().enumerate() {
             m.push(
                 Core::Math,
-                MirOp::Movd2b {
+                Op::Movd2b {
                     use_dst32b_lo: true,
                     src_row: src,
                     addr_mod: hold,
@@ -4899,11 +4908,11 @@ fn transpose_dst(m: &mut MachineKernel, reg: Dst) -> Result<(), ttStatus> {
                 },
             );
         }
-        m.push(Core::Math, MirOp::Trnspsrcb);
+        m.push(Core::Math, Op::Trnspsrcb);
         for (i, src) in [16u32, 20, 24, 28].into_iter().enumerate() {
             m.push(
                 Core::Math,
-                MirOp::Movb2a {
+                Op::Movb2a {
                     src_a_row: face * 16 + 4 * i as u32,
                     addr_mod: hold,
                     move4_rows: true,
@@ -4917,12 +4926,12 @@ fn transpose_dst(m: &mut MachineKernel, reg: Dst) -> Result<(), ttStatus> {
     // transposed within itself. The high halves are read under the `SrcA` Tf32
     // format set at `:54` and `MOVD2B`'s `DEST_NORM` (i.e. `use_dst32b_lo`
     // clear), transposed, and written back with `MOVB2D(DEST_NORM)`.
-    m.push(Core::Math, MirOp::SrcAFormat { format: 4 });
+    m.push(Core::Math, Op::SrcAFormat { format: 4 });
     for face in 0..4u32 {
         for (i, src) in [16u32, 20, 24, 28].into_iter().enumerate() {
             m.push(
                 Core::Math,
-                MirOp::Movd2b {
+                Op::Movd2b {
                     use_dst32b_lo: false,
                     src_row: src,
                     addr_mod: hold,
@@ -4933,11 +4942,11 @@ fn transpose_dst(m: &mut MachineKernel, reg: Dst) -> Result<(), ttStatus> {
                 },
             );
         }
-        m.push(Core::Math, MirOp::Trnspsrcb);
+        m.push(Core::Math, Op::Trnspsrcb);
         for (i, src) in [16u32, 20, 24].into_iter().enumerate() {
             m.push(
                 Core::Math,
-                MirOp::Movb2d {
+                Op::Movb2d {
                     use_dst32b_lo: false,
                     src_row: src,
                     addr_mod: hold,
@@ -4950,7 +4959,7 @@ fn transpose_dst(m: &mut MachineKernel, reg: Dst) -> Result<(), ttStatus> {
         }
         m.push(
             Core::Math,
-            MirOp::Movb2d {
+            Op::Movb2d {
                 use_dst32b_lo: false,
                 src_row: 28,
                 addr_mod: hold,
@@ -4964,16 +4973,16 @@ fn transpose_dst(m: &mut MachineKernel, reg: Dst) -> Result<(), ttStatus> {
     // All the high halves are back; write the low halves from `SrcA`.
     m.push(
         Core::Math,
-        MirOp::AluAccCtrl {
+        Op::AluAccCtrl {
             fp32: false,
             zero_flag_src: true,
         },
     );
-    m.push(Core::Math, MirOp::SrcAFormat { format: 0 });
+    m.push(Core::Math, Op::SrcAFormat { format: 0 });
     for band in 0..8u32 {
         m.push(
             Core::Math,
-            MirOp::Mova2d {
+            Op::Mova2d {
                 use_dst32b_lo: true,
                 src_row: 8 * band,
                 addr_mod: hold,
@@ -4986,14 +4995,14 @@ fn transpose_dst(m: &mut MachineKernel, reg: Dst) -> Result<(), ttStatus> {
     // Restore the state the rest of the program expects.
     m.push(
         Core::Math,
-        MirOp::ThreadWord {
+        Op::ThreadWord {
             addr: thread::DISABLE_IMPLIED_SRCA_FMT_Base.addr32(),
             value: 0,
         },
     );
     m.push(
         Core::Math,
-        MirOp::AluAccCtrl {
+        Op::AluAccCtrl {
             fp32: true,
             zero_flag_src: false,
         },
@@ -5001,7 +5010,7 @@ fn transpose_dst(m: &mut MachineKernel, reg: Dst) -> Result<(), ttStatus> {
     // `SETRWC(CLR_AB, SET_ABD)`: hand both source banks back.
     m.push(
         Core::Math,
-        MirOp::Setrwc {
+        Op::Setrwc {
             src_a: 0,
             src_b: 0,
             dst: 0,
@@ -5014,7 +5023,7 @@ fn transpose_dst(m: &mut MachineKernel, reg: Dst) -> Result<(), ttStatus> {
 }
 
 /// One whole `SETC16` `ThreadConfig` word composed from `fields`.
-fn thread_word(fields: &[(tt_isa::cfg::ThreadConfigField, u16)]) -> Result<MirOp, ttStatus> {
+fn thread_word(fields: &[(tt_isa::cfg::ThreadConfigField, u16)]) -> Result<Op, ttStatus> {
     let Some(first) = fields.first() else {
         return Err(crate::status::internal_bug(
             "lower: a thread config has no fields",
@@ -5031,7 +5040,7 @@ fn thread_word(fields: &[(tt_isa::cfg::ThreadConfigField, u16)]) -> Result<MirOp
             }
         };
     }
-    Ok(MirOp::ThreadWord {
+    Ok(Op::ThreadWord {
         addr: entry.addr32(),
         value: entry.value(),
     })
@@ -5043,12 +5052,12 @@ fn thread_word(fields: &[(tt_isa::cfg::ThreadConfigField, u16)]) -> Result<MirOp
 /// calling op reports when the value has neither.
 #[allow(clippy::too_many_arguments)]
 fn fpu_page(
-    m: &mut MachineKernel,
+    m: &mut Kernel,
     k: &Kernel,
     plan: &Plan,
     param: &BTreeMap<OpId, u32>,
     loops: &[OpId],
-    value: crate::ir::OpId,
+    value: crate::kernel::OpId,
     at: OpId,
     err: ttStatus,
     scratch: &mut Pool,
@@ -5130,7 +5139,7 @@ fn fpu_page(
 /// page as a buffer-descriptor tile index through its own ops.
 #[allow(clippy::too_many_arguments)]
 fn emit_cb_base(
-    m: &mut MachineKernel,
+    m: &mut Kernel,
     core: Core,
     cb: Cb,
     cfg: u16,
@@ -5147,8 +5156,8 @@ fn emit_cb_base(
     let cb_at = i32::from(cb.0) * crate::riscv::cb::STRIDE as i32;
     if wait {
         match unpack_unit {
-            Some(unit) => m.push(core, MirOp::WaitUnpacker { unit }),
-            None => m.push(core, MirOp::WaitPacker),
+            Some(unit) => m.push(core, Op::WaitUnpacker { unit }),
+            None => m.push(core, Op::WaitPacker),
         }
     }
     // A run-time page index names a register the caller may also have named as
@@ -5158,7 +5167,7 @@ fn emit_cb_base(
         if extra != reg::T1 {
             m.push(
                 core,
-                MirOp::IArith {
+                Op::IArith {
                     op: IOp::Or,
                     d: reg::T1,
                     a: extra,
@@ -5177,7 +5186,7 @@ fn emit_cb_base(
     // the buffer's page 0 (`load 32,32 %x = %cb[4]` is the fifth 32x32 tile).
     m.push(
         core,
-        MirOp::Lw {
+        Op::Lw {
             reg: reg::T0,
             base: reg::A6,
             at: cb_at + crate::riscv::cb::LIMIT,
@@ -5185,7 +5194,7 @@ fn emit_cb_base(
     );
     m.push(
         core,
-        MirOp::Lw {
+        Op::Lw {
             reg: reg::T2,
             base: reg::A6,
             at: cb_at + crate::riscv::cb::SIZE,
@@ -5193,7 +5202,7 @@ fn emit_cb_base(
     );
     m.push(
         core,
-        MirOp::IArith {
+        Op::IArith {
             op: IOp::Sub,
             d: reg::T0,
             a: reg::T0,
@@ -5202,14 +5211,14 @@ fn emit_cb_base(
     );
     m.push(
         core,
-        MirOp::Li {
+        Op::Li {
             reg: reg::T2,
             value: 4,
         },
     );
     m.push(
         core,
-        MirOp::IArith {
+        Op::IArith {
             op: IOp::Srl,
             d: reg::T0,
             a: reg::T0,
@@ -5224,14 +5233,14 @@ fn emit_cb_base(
     } else if units == 0 {
         m.push(
             core,
-            MirOp::Li {
+            Op::Li {
                 reg: reg::T2,
                 value: 1,
             },
         );
         m.push(
             core,
-            MirOp::IArith {
+            Op::IArith {
                 op: IOp::Sub,
                 d: reg::T0,
                 a: reg::T0,
@@ -5241,14 +5250,14 @@ fn emit_cb_base(
     } else {
         m.push(
             core,
-            MirOp::Li {
+            Op::Li {
                 reg: reg::T2,
                 value: units - 1,
             },
         );
         m.push(
             core,
-            MirOp::IArith {
+            Op::IArith {
                 op: IOp::Add,
                 d: reg::T0,
                 a: reg::T0,
@@ -5259,7 +5268,7 @@ fn emit_cb_base(
     if extra.is_some() {
         m.push(
             core,
-            MirOp::IArith {
+            Op::IArith {
                 op: IOp::Add,
                 d: reg::T0,
                 a: reg::T0,
@@ -5285,7 +5294,7 @@ fn emit_cb_base(
     if unpack_unit.is_some() && !wait {
         m.push(
             core,
-            MirOp::Li {
+            Op::Li {
                 reg: reg::T2,
                 value: (<tt_isa::arch::blackhole::Blackhole as tt_isa::arch::Arch>::TENSIX_CFG_BASE
                     + 4 * u64::from(cfg)) as u32,
@@ -5293,7 +5302,7 @@ fn emit_cb_base(
         );
         m.push(
             core,
-            MirOp::Sw {
+            Op::Sw {
                 value: reg::T0,
                 base: reg::T2,
                 at: 0,
@@ -5303,39 +5312,39 @@ fn emit_cb_base(
     }
     m.push(
         core,
-        MirOp::SetDmaReg {
+        Op::SetDmaReg {
             value: reg::T0,
-            target: crate::encode::BASE_GPR as u8,
+            target: crate::passes::encode::BASE_GPR as u8,
             high: false,
         },
     );
     m.push(
         core,
-        MirOp::SetDmaReg {
+        Op::SetDmaReg {
             value: reg::T0,
-            target: crate::encode::BASE_GPR as u8,
+            target: crate::passes::encode::BASE_GPR as u8,
             high: true,
         },
     );
     m.push(
         core,
-        MirOp::Stallwait {
+        Op::Stallwait {
             block: block::CONFIG,
             cond: cond::SCALAR_OUTSTANDING,
         },
     );
     m.push(
         core,
-        MirOp::Wrcfg {
-            input: crate::encode::BASE_GPR as u8,
+        Op::Wrcfg {
+            input: crate::passes::encode::BASE_GPR as u8,
             cfg,
         },
     );
-    m.push(core, MirOp::Nop);
+    m.push(core, Op::Nop);
     if unpack_unit.is_some() {
         m.push(
             core,
-            MirOp::Stallwait {
+            Op::Stallwait {
                 block: block::UNPACKER | block::CONFIG,
                 cond: cond::CONFIG_BUSY,
             },
@@ -5352,8 +5361,8 @@ fn emit_cb_base(
 /// `SETDMAREG`/`WRCFG`/stall instructions per group the hardware does not ask
 /// for. The config is constant across a matmul unless the operand's dtype or
 /// the `Dst` row changes.
-fn unpack_config_cached(m: &mut MachineKernel, cache: &mut [Option<MirOp>; 2], cfg: MirOp) {
-    let MirOp::UnpackConfig { unit, .. } = cfg else {
+fn unpack_config_cached(m: &mut Kernel, cache: &mut [Option<Op>; 2], cfg: Op) {
+    let Op::UnpackConfig { unit, .. } = cfg else {
         return;
     };
     if cache[usize::from(unit)] != Some(cfg) {
@@ -5365,7 +5374,7 @@ fn unpack_config_cached(m: &mut MachineKernel, cache: &mut [Option<MirOp>; 2], c
 /// Point the unpacker at a cb page: the Blackhole instruction sequence, or
 /// Quasar's buffer-descriptor form.
 pub(crate) fn push_unpack_base(
-    m: &mut MachineKernel,
+    m: &mut Kernel,
     cb: Cb,
     unit: u8,
     offset: u32,
@@ -5375,7 +5384,7 @@ pub(crate) fn push_unpack_base(
     if m.target == Target::Quasar {
         m.push(
             Core::Unpack,
-            MirOp::QuasarUnpackBase {
+            Op::QuasarUnpackBase {
                 cb,
                 unit,
                 offset,
@@ -5396,7 +5405,7 @@ pub(crate) fn push_unpack_base(
 /// tile writes both operands' bases after one drain, as tt-metal's
 /// `_llk_unpack_configure_addresses_` does).
 fn push_unpack_base_quiet(
-    m: &mut MachineKernel,
+    m: &mut Kernel,
     cb: Cb,
     unit: u8,
     offset: u32,
@@ -5417,7 +5426,7 @@ fn push_unpack_base_quiet(
 /// `SrcA`'s. The pair is written when *either* operand's page changes, so a
 /// tile never leaves one unit pointing at a stale context word.
 fn unpack_bases_together(
-    m: &mut MachineKernel,
+    m: &mut Kernel,
     cache: &mut [Option<(Cb, u32, Option<u8>)>; 2],
     a: (Cb, u32, Option<u8>),
     b: (Cb, u32, Option<u8>),
@@ -5455,14 +5464,14 @@ fn unpack_bases_together(
     // the reference trisc0 stream carries no `SEMPOST` word for it.
     m.push(
         Core::Unpack,
-        MirOp::Li {
+        Op::Li {
             reg: reg::T1,
             value: 0xffe8_0000 + 4 * (8 + u32::from(SEM_UNPACK_SYNC)),
         },
     );
     m.push(
         Core::Unpack,
-        MirOp::Sw {
+        Op::Sw {
             value: reg::ZERO,
             base: reg::T1,
             at: 0,
@@ -5470,7 +5479,7 @@ fn unpack_bases_together(
     );
     m.push(
         Core::Unpack,
-        MirOp::Stallwait {
+        Op::Stallwait {
             block: block::UNPACKER,
             cond: 1 << 10,
         },
@@ -5483,14 +5492,14 @@ fn unpack_bases_together(
 /// Point the packer at a cb page: the Blackhole instruction sequence, or
 /// Quasar's buffer-descriptor form.
 pub(crate) fn push_pack_base(
-    m: &mut MachineKernel,
+    m: &mut Kernel,
     cb: Cb,
     offset: u32,
     extra: Option<u8>,
 ) -> Result<(), ttStatus> {
     use tt_isa::cfg::blackhole::thcon;
     if m.target == Target::Quasar {
-        m.push(Core::Pack, MirOp::QuasarPackBase { cb, offset, extra });
+        m.push(Core::Pack, Op::QuasarPackBase { cb, offset, extra });
         return Ok(());
     }
     emit_cb_base(
@@ -5519,7 +5528,7 @@ const PACK_STRIDE_GPR: u8 = 25;
 /// (`cpack_common.h`'s staged form). The packer must be idle before its
 /// destination register is rewritten: `WaitPacker` is the same stall the
 /// staged write takes.
-fn push_pack_base_next(m: &mut MachineKernel) -> Result<(), ttStatus> {
+fn push_pack_base_next(m: &mut Kernel) -> Result<(), ttStatus> {
     use tt_isa::arch::blackhole::backend::{block, cond};
     use tt_isa::cfg::blackhole::thcon;
     // tt-metal's per-tile walk is `ADDDMAREG`, then the config-bus stall, then
@@ -5529,32 +5538,32 @@ fn push_pack_base_next(m: &mut MachineKernel) -> Result<(), ttStatus> {
     // wait the staged path takes is not repeated here.
     m.push(
         Core::Pack,
-        MirOp::AddDmaReg {
-            d: crate::encode::BASE_GPR as u8,
-            a: crate::encode::BASE_GPR as u8,
+        Op::AddDmaReg {
+            d: crate::passes::encode::BASE_GPR as u8,
+            a: crate::passes::encode::BASE_GPR as u8,
             b: PACK_STRIDE_GPR,
         },
     );
     m.push(
         Core::Pack,
-        MirOp::Stallwait {
+        Op::Stallwait {
             block: block::CONFIG,
             cond: cond::SCALAR_OUTSTANDING,
         },
     );
     m.push(
         Core::Pack,
-        MirOp::Wrcfg {
-            input: crate::encode::BASE_GPR as u8,
+        Op::Wrcfg {
+            input: crate::passes::encode::BASE_GPR as u8,
             cfg: thcon::THCON_SEC0_REG1_L1_Dest_addr.addr32(),
         },
     );
-    m.push(Core::Pack, MirOp::Nop);
+    m.push(Core::Pack, Op::Nop);
     Ok(())
 }
 
 fn page_offset(
-    m: &mut MachineKernel,
+    m: &mut Kernel,
     k: &Kernel,
     plan: &Plan,
     param: &BTreeMap<OpId, u32>,
@@ -5562,7 +5571,7 @@ fn page_offset(
     core: Core,
     buffer: OpId,
     offset: OpId,
-    access: [crate::ir::Dim; 2],
+    access: [crate::dtype::Dim; 2],
     scratch: &mut Pool,
 ) -> Result<(u32, Option<u8>), ttStatus> {
     let (dtype, page) = match *k.at(buffer) {
@@ -5576,18 +5585,18 @@ fn page_offset(
             return Err(ttStatus::TT_ERROR_NOT_A_BUFFER);
         }
     };
-    let (page_unit, page_elems, page_bytes) = crate::ir::unit_of(page, dtype)?;
+    let (page_unit, page_elems, page_bytes) = crate::dtype::unit_of(page, dtype)?;
     // A **row** unit's index is a row of the buffer, and a tile page holds
     // thirty-two of them: the page is `index / 32` and the byte inside it is
     // the tiled order's placement (`narrow_pair`'s `row_within`, the same
     // arithmetic on the copy side). Reading the index as a whole page scaled
     // every row past 7 out of the block (`load 1,32 %cb[32]` named page 32).
-    let unit = crate::ir::access_shape(access)?;
+    let unit = crate::dtype::access_shape(access)?;
     let narrow = matches!(
         unit,
-        crate::ir::RegShape::Row | crate::ir::RegShape::RowRun { .. }
+        crate::dtype::RegShape::Row | crate::dtype::RegShape::RowRun { .. }
     );
-    let rows_per_page: u32 = if page_unit == crate::ir::RegShape::Tile {
+    let rows_per_page: u32 = if page_unit == crate::dtype::RegShape::Tile {
         32
     } else {
         1
@@ -5635,10 +5644,10 @@ fn page_offset(
     // and the page is `index * unit_elements / page_elements`; the byte inside
     // a tile page is the tiled order's (`llk_unpack_A.h` reads the page's own
     // placement, and `cb_page` in `sync_cbs` counts pages the same way).
-    let scalar = unit == crate::ir::RegShape::Scalar;
-    let column = unit == crate::ir::RegShape::Column;
+    let scalar = unit == crate::dtype::RegShape::Scalar;
+    let column = unit == crate::dtype::RegShape::Column;
     let unit_byte = |n: u32| -> Result<u32, ttStatus> {
-        let bytes = if scalar && page_unit == crate::ir::RegShape::Tile {
+        let bytes = if scalar && page_unit == crate::dtype::RegShape::Tile {
             // Element `n` is row `n/32`, column `n%32`, of the tiled page.
             row_byte(n / 32)?.checked_add(
                 (n % 32)
@@ -5648,7 +5657,7 @@ fn page_offset(
         } else if scalar {
             // A row or column page is a linear run of elements.
             n.checked_mul(el)
-        } else if column && page_unit == crate::ir::RegShape::Tile {
+        } else if column && page_unit == crate::dtype::RegShape::Tile {
             // Column `n` starts in face `(n%32)/16`, element column `n%16`.
             (n / 32)
                 .checked_mul(page_bytes)
@@ -5707,28 +5716,28 @@ fn page_offset(
                 // The row's byte inside its page, then its page's bytes:
                 // `row_within` over the low five bits, as on the copy side.
                 let row = scratch.take()?;
-                ops.push(MirOp::Li {
+                ops.push(Op::Li {
                     reg: scale,
                     value: rows_per_page,
                 });
-                ops.push(MirOp::IArith {
+                ops.push(Op::IArith {
                     op: IOp::Rem,
                     d: row,
                     a: index,
                     b: scale,
                 });
                 let page_index = scratch.take()?;
-                ops.push(MirOp::IArith {
+                ops.push(Op::IArith {
                     op: IOp::Div,
                     d: page_index,
                     a: index,
                     b: scale,
                 });
-                ops.push(MirOp::Li {
+                ops.push(Op::Li {
                     reg: scale,
                     value: page_bytes,
                 });
-                ops.push(MirOp::IArith {
+                ops.push(Op::IArith {
                     op: IOp::Mul,
                     d: page_index,
                     a: page_index,
@@ -5736,55 +5745,55 @@ fn page_offset(
                 });
                 // `row_within`: ((row % 32) / 16) * (2 * face) + (row % 16) * row_bytes.
                 let sixteen = scratch.take()?;
-                ops.push(MirOp::Li {
+                ops.push(Op::Li {
                     reg: sixteen,
                     value: 16,
                 });
                 let pair = scratch.take()?;
-                ops.push(MirOp::IArith {
+                ops.push(Op::IArith {
                     op: IOp::Div,
                     d: pair,
                     a: row,
                     b: sixteen,
                 });
-                ops.push(MirOp::Li {
+                ops.push(Op::Li {
                     reg: sixteen,
                     value: 2 * face,
                 });
-                ops.push(MirOp::IArith {
+                ops.push(Op::IArith {
                     op: IOp::Mul,
                     d: pair,
                     a: pair,
                     b: sixteen,
                 });
-                ops.push(MirOp::Li {
+                ops.push(Op::Li {
                     reg: sixteen,
                     value: 16,
                 });
                 let low = scratch.take()?;
-                ops.push(MirOp::IArith {
+                ops.push(Op::IArith {
                     op: IOp::Rem,
                     d: low,
                     a: row,
                     b: sixteen,
                 });
-                ops.push(MirOp::Li {
+                ops.push(Op::Li {
                     reg: sixteen,
                     value: row_bytes,
                 });
-                ops.push(MirOp::IArith {
+                ops.push(Op::IArith {
                     op: IOp::Mul,
                     d: low,
                     a: low,
                     b: sixteen,
                 });
-                ops.push(MirOp::IArith {
+                ops.push(Op::IArith {
                     op: IOp::Add,
                     d: low,
                     a: low,
                     b: pair,
                 });
-                ops.push(MirOp::IArith {
+                ops.push(Op::IArith {
                     op: IOp::Add,
                     d: index,
                     a: low,
@@ -5795,17 +5804,17 @@ fn page_offset(
                 scratch.give(sixteen);
                 scratch.give(row);
                 scratch.give(page_index);
-                ops.push(MirOp::Li {
+                ops.push(Op::Li {
                     reg: scale,
                     value: 16,
                 });
-                ops.push(MirOp::IArith {
+                ops.push(Op::IArith {
                     op: IOp::Div,
                     d: index,
                     a: index,
                     b: scale,
                 });
-            } else if scalar && page_unit != crate::ir::RegShape::Tile {
+            } else if scalar && page_unit != crate::dtype::RegShape::Tile {
                 // A scalar index names elements, so the byte offset is
                 // `index * element_bytes`; the register counts 16-byte units,
                 // so it is expressible only when that offset is a multiple of
@@ -5820,27 +5829,27 @@ fn page_offset(
                     );
                     return Err(ttStatus::TT_ERROR_BUFFER_OFFSET_OVERFLOW);
                 }
-                ops.push(MirOp::Li {
+                ops.push(Op::Li {
                     reg: scale,
                     value: el,
                 });
-                ops.push(MirOp::IArith {
+                ops.push(Op::IArith {
                     op: IOp::Mul,
                     d: index,
                     a: index,
                     b: scale,
                 });
-                ops.push(MirOp::Li {
+                ops.push(Op::Li {
                     reg: scale,
                     value: 16,
                 });
-                ops.push(MirOp::IArith {
+                ops.push(Op::IArith {
                     op: IOp::Div,
                     d: index,
                     a: index,
                     b: scale,
                 });
-            } else if scalar || column && page_unit == crate::ir::RegShape::Tile {
+            } else if scalar || column && page_unit == crate::dtype::RegShape::Tile {
                 // An element or column inside a tile page sits at the tiled
                 // order's byte; nothing names one at a run-time index yet.
                 eprintln!(
@@ -5850,11 +5859,11 @@ fn page_offset(
                 );
                 return Err(ttStatus::TT_TODO_ACCESS_SHAPE);
             } else {
-                ops.push(MirOp::Li {
+                ops.push(Op::Li {
                     reg: scale,
                     value: page_bytes / 16,
                 });
-                ops.push(MirOp::IArith {
+                ops.push(Op::IArith {
                     op: IOp::Mul,
                     d: index,
                     a: index,
@@ -5881,17 +5890,17 @@ fn page_offset(
 /// reads from `Dst`).
 #[allow(clippy::too_many_arguments)]
 fn fpu_broadcast(
-    m: &mut MachineKernel,
+    m: &mut Kernel,
     k: &Kernel,
     plan: &Plan,
     alloc: &Alloc,
     acc_mask: &BTreeMap<OpId, PackMask>,
     param: &BTreeMap<OpId, u32>,
     loops: &[OpId],
-    value: crate::ir::OpId,
+    value: crate::kernel::OpId,
     op: BOp,
-    tile: crate::ir::OpId,
-    narrow: crate::ir::OpId,
+    tile: crate::kernel::OpId,
+    narrow: crate::kernel::OpId,
     bcast: Bcast,
     at: OpId,
     target: Target,
@@ -5931,7 +5940,7 @@ fn fpu_broadcast(
     // The `Src` banks are filled from the pages the unpacker owns.
     for (cb, staged) in [(cb_a, stage_a), (cb_b, stage_b)] {
         if staged {
-            m.push(Core::Unpack, MirOp::CbWait { cb, n: 1 });
+            m.push(Core::Unpack, Op::CbWait { cb, n: 1 });
         }
     }
     // One face is two instructions of eight rows. `ELWMUL` is the Matrix
@@ -5949,7 +5958,7 @@ fn fpu_broadcast(
     // this: `check_fidelity_phase: fidelity_phase=1 src_a_fmt=5 ... one phase
     // covers SrcA`). Blackhole's `Src` has no per-format phase count — every
     // pass slices the same registers — so it keeps the requested `HiFi4`.
-    let wide = |dt: crate::ir::DType| matches!(dt, crate::ir::DType::F32);
+    let wide = |dt: crate::dtype::DType| matches!(dt, crate::dtype::DType::F32);
     let phases: u32 = if !matches!(op, BOp::Mul) {
         1
     } else if target != Target::Quasar || (wide(dt_a) && wide(dt_b)) {
@@ -5963,7 +5972,7 @@ fn fpu_broadcast(
     // rows per instruction, and `SrcB` too unless the broadcast holds it still.
     m.push(
         Core::Math,
-        MirOp::Setrwc {
+        Op::Setrwc {
             src_a: 0,
             src_b: 0,
             dst: 0,
@@ -6087,22 +6096,22 @@ fn fpu_broadcast(
         if matches!(op, BOp::Mul) {
             m.push(
                 Core::Math,
-                MirOp::LaneConst {
-                    lreg: LReg(0),
+                Op::LaneConst {
+                    lreg: LRegId(0),
                     bits: 0.0f32.to_bits(),
                 },
             );
             for row in (0..DST_ROWS).step_by(2) {
                 m.push(
                     Core::Math,
-                    MirOp::Sfpstore {
-                        lreg: LReg(0),
+                    Op::Sfpstore {
+                        lreg: LRegId(0),
                         reg: out,
                         at: row,
                         dtype: if m.dst_is_16_bit {
-                            crate::ir::DType::Bf16
+                            crate::dtype::DType::Bf16
                         } else {
-                            crate::ir::DType::F32
+                            crate::dtype::DType::F32
                         },
                     },
                 );
@@ -6117,7 +6126,7 @@ fn fpu_broadcast(
         for face in 0..4u32 {
             m.push(
                 Core::Unpack,
-                MirOp::Setadczw {
+                Op::Setadczw {
                     w0: None,
                     w1: None,
                     u0: true,
@@ -6128,7 +6137,7 @@ fn fpu_broadcast(
             );
             m.push(
                 Core::Unpack,
-                MirOp::UnpackConfig {
+                Op::UnpackConfig {
                     unit: 0,
                     to_src: true,
                     dtype: dt_a,
@@ -6140,7 +6149,7 @@ fn fpu_broadcast(
             push_unpack_base(m, cb_a, 0, page_a, extra_a)?;
             m.push(
                 Core::Unpack,
-                MirOp::Unpacr {
+                Op::Unpacr {
                     unit: 0,
                     count: FACE_ELEMENTS,
                     // `flip_src` is `SrcB`'s face order: tt-metal's AB MOP passes
@@ -6185,7 +6194,7 @@ fn fpu_broadcast(
             if face < srcb_posts {
                 m.push(
                     Core::Unpack,
-                    MirOp::Setadczw {
+                    Op::Setadczw {
                         w0: None,
                         w1: None,
                         u0: false,
@@ -6202,7 +6211,7 @@ fn fpu_broadcast(
                 );
                 m.push(
                     Core::Unpack,
-                    MirOp::UnpackConfig {
+                    Op::UnpackConfig {
                         unit: 1,
                         to_src: true,
                         dtype: dt_b,
@@ -6214,7 +6223,7 @@ fn fpu_broadcast(
                 push_unpack_base(m, cb_b, 1, page_b, extra_b)?;
                 m.push(
                     Core::Unpack,
-                    MirOp::Unpacr {
+                    Op::Unpacr {
                         unit: 1,
                         // The page's faces hold the row's two halves, one per
                         // face (`srcb_face_index`, the LLK's row-broadcast case),
@@ -6263,7 +6272,7 @@ fn fpu_broadcast(
                     };
                     m.push(
                         Core::Math,
-                        MirOp::Elw {
+                        Op::Elw {
                             op: match op {
                                 BOp::Add => ElwOp::Add,
                                 BOp::Sub => ElwOp::Sub,
@@ -6372,22 +6381,22 @@ fn fpu_broadcast(
         if matches!(op, BOp::Mul) {
             m.push(
                 Core::Math,
-                MirOp::LaneConst {
-                    lreg: LReg(0),
+                Op::LaneConst {
+                    lreg: LRegId(0),
                     bits: 0.0f32.to_bits(),
                 },
             );
             for row in (0..DST_ROWS).step_by(2) {
                 m.push(
                     Core::Math,
-                    MirOp::Sfpstore {
-                        lreg: LReg(0),
+                    Op::Sfpstore {
+                        lreg: LRegId(0),
                         reg: out,
                         at: row,
                         dtype: if m.dst_is_16_bit {
-                            crate::ir::DType::Bf16
+                            crate::dtype::DType::Bf16
                         } else {
-                            crate::ir::DType::F32
+                            crate::dtype::DType::F32
                         },
                     },
                 );
@@ -6396,7 +6405,7 @@ fn fpu_broadcast(
         for face in 0..4u32 {
             m.push(
                 Core::Unpack,
-                MirOp::Setadczw {
+                Op::Setadczw {
                     w0: None,
                     w1: None,
                     u0: true,
@@ -6407,7 +6416,7 @@ fn fpu_broadcast(
             );
             m.push(
                 Core::Unpack,
-                MirOp::UnpackConfig {
+                Op::UnpackConfig {
                     unit: 0,
                     to_src: true,
                     dtype: dt_a,
@@ -6419,7 +6428,7 @@ fn fpu_broadcast(
             push_unpack_base(m, cb_a, 0, page_a, extra_a)?;
             m.push(
                 Core::Unpack,
-                MirOp::Unpacr {
+                Op::Unpacr {
                     unit: 0,
                     count: FACE_ELEMENTS,
                     flip: true,
@@ -6443,7 +6452,7 @@ fn fpu_broadcast(
             };
             m.push(
                 Core::Unpack,
-                MirOp::Setadczw {
+                Op::Setadczw {
                     w0: None,
                     w1: None,
                     u0: false,
@@ -6454,7 +6463,7 @@ fn fpu_broadcast(
             );
             m.push(
                 Core::Unpack,
-                MirOp::UnpackConfig {
+                Op::UnpackConfig {
                     unit: 1,
                     to_src: true,
                     dtype: dt_b,
@@ -6466,7 +6475,7 @@ fn fpu_broadcast(
             push_unpack_base(m, cb_b, 1, page_b, extra_b)?;
             m.push(
                 Core::Unpack,
-                MirOp::Unpacr {
+                Op::Unpacr {
                     unit: 1,
                     count: FACE_ELEMENTS,
                     flip: true,
@@ -6506,7 +6515,7 @@ fn fpu_broadcast(
                     };
                     m.push(
                         Core::Math,
-                        MirOp::Elw {
+                        Op::Elw {
                             op: match op {
                                 BOp::Add => ElwOp::Add,
                                 BOp::Sub => ElwOp::Sub,
@@ -6537,7 +6546,7 @@ fn fpu_broadcast(
             // at 0 and the `SFPU` afterwards addresses `Dst` relative to 0.
             m.push(
                 Core::Math,
-                MirOp::Setrwc {
+                Op::Setrwc {
                     src_a: 0,
                     src_b: 0,
                     dst: 0,
@@ -6552,7 +6561,7 @@ fn fpu_broadcast(
     // to them.
     m.push(
         Core::Math,
-        MirOp::Setrwc {
+        Op::Setrwc {
             src_a: 0,
             src_b: 0,
             dst: 0,
@@ -6563,7 +6572,7 @@ fn fpu_broadcast(
     );
     for (cb, staged) in [(cb_a, stage_a), (cb_b, stage_b)] {
         if staged {
-            m.push(Core::Unpack, MirOp::CbPop { cb, n: 1 });
+            m.push(Core::Unpack, Op::CbPop { cb, n: 1 });
         }
     }
     Ok(())
@@ -6574,19 +6583,19 @@ fn fpu_broadcast(
 /// caller buffer: the math core publishes the section, the packer drains it
 /// into the page and publishes the page, and the unpacker waits for that page.
 fn stage(
-    m: &mut MachineKernel,
+    m: &mut Kernel,
     k: &Kernel,
     alloc: &Alloc,
     acc_mask: &BTreeMap<OpId, PackMask>,
-    value: crate::ir::OpId,
+    value: crate::kernel::OpId,
     cb: Cb,
 ) -> Result<(), ttStatus> {
     let id = owner(k, value);
     let dtype = k.dtype(id);
-    m.push(Core::Pack, MirOp::CbReserve { cb, n: 1 });
+    m.push(Core::Pack, Op::CbReserve { cb, n: 1 });
     m.push(
         Core::Pack,
-        MirOp::SetPackConfig {
+        Op::SetPackConfig {
             dtype,
             mask: acc_mask[&id],
             l1_acc: false,
@@ -6594,7 +6603,7 @@ fn stage(
     );
     m.push(
         Core::Pack,
-        MirOp::SetPackOffset {
+        Op::SetPackOffset {
             reg: dst_reg(alloc, id)?,
             at: 0,
         },
@@ -6602,12 +6611,12 @@ fn stage(
     push_pack_base(m, cb, 0, None)?;
     m.push(
         Core::Pack,
-        MirOp::PackRows {
+        Op::PackRows {
             rows: DST_ROWS,
             last: true,
         },
     );
-    m.push(Core::Pack, MirOp::CbPush { cb, n: 1 });
+    m.push(Core::Pack, Op::CbPush { cb, n: 1 });
     Ok(())
 }
 
@@ -6627,7 +6636,7 @@ fn stage(
 /// during a launch, and a use inside a loop would otherwise need one page per
 /// trip.
 fn lower_scalar_page(
-    m: &mut MachineKernel,
+    m: &mut Kernel,
     plan: &Plan,
     param: &BTreeMap<OpId, u32>,
     alloc: &Alloc,
@@ -6661,35 +6670,35 @@ fn lower_scalar_page(
         .arg_block
         .get(index as usize)
         .ok_or(ttStatus::TT_TODO_SCALAR_PARAMETER)?;
-    m.push(Core::Reader, MirOp::CbReserve { cb, n: 1 });
+    m.push(Core::Reader, Op::CbReserve { cb, n: 1 });
     let mut pool = Pool::new(&MOVER_POOL);
     let word = pool.take()?;
     let ptr = pool.take()?;
     let step = pool.take()?;
-    m.push(Core::Reader, MirOp::LoadArg { reg: word, arg });
+    m.push(Core::Reader, Op::LoadArg { reg: word, arg });
     m.push(
         Core::Reader,
-        MirOp::Li {
+        Op::Li {
             reg: ptr,
             value: info.base,
         },
     );
     m.push(
         Core::Reader,
-        MirOp::Li {
+        Op::Li {
             reg: step,
             value: 4,
         },
     );
     m.push(
         Core::Reader,
-        MirOp::Loop {
+        Op::Loop {
             count: info.page_bytes / 4,
         },
     );
     m.push(
         Core::Reader,
-        MirOp::Sw {
+        Op::Sw {
             value: word,
             base: ptr,
             at: 0,
@@ -6697,19 +6706,19 @@ fn lower_scalar_page(
     );
     m.push(
         Core::Reader,
-        MirOp::IArith {
+        Op::IArith {
             op: IOp::Add,
             d: ptr,
             a: ptr,
             b: step,
         },
     );
-    m.push(Core::Reader, MirOp::EndLoop);
-    m.push(Core::Reader, MirOp::CbPush { cb, n: 1 });
+    m.push(Core::Reader, Op::EndLoop);
+    m.push(Core::Reader, Op::CbPush { cb, n: 1 });
     // One wait, at the start of the compute program: the page never changes,
     // so every later use reads it without another circular-buffer operation.
     let reg = dst_reg(alloc, value)?;
-    m.push(Core::Unpack, MirOp::CbWait { cb, n: 1 });
+    m.push(Core::Unpack, Op::CbWait { cb, n: 1 });
     unpack_tile(m, cb, info.dtype, TILE_ELEMENTS, 0, None, reg)?;
     Ok(())
 }
@@ -6738,16 +6747,16 @@ fn lower_scalar_page(
 /// not a loop, so `reg_sync`'s cross-role loop pairing is untouched.
 #[allow(clippy::too_many_arguments)]
 fn stage_computed_scalar(
-    m: &mut MachineKernel,
+    m: &mut Kernel,
     k: &Kernel,
     plan: &Plan,
     param: &BTreeMap<OpId, u32>,
-    loops: &[crate::ir::OpId],
+    loops: &[crate::kernel::OpId],
     alloc: &Alloc,
-    value: crate::ir::OpId,
+    value: crate::kernel::OpId,
     cb: Cb,
 ) -> Result<(), ttStatus> {
-    m.push(Core::Unpack, MirOp::CbReserve { cb, n: 1 });
+    m.push(Core::Unpack, Op::CbReserve { cb, n: 1 });
     // The value register is taken first out of `STAGE_POOL`, so it is `A2`:
     // the CB encodings scratch `T0`/`T1`/`T2`/`T6`, and the value must survive
     // every op below. The temporaries live only inside the evaluation.
@@ -6773,7 +6782,7 @@ fn stage_computed_scalar(
     let ptr = pool.take()?;
     m.push(
         Core::Unpack,
-        MirOp::Li {
+        Op::Li {
             reg: ptr,
             value: info.base,
         },
@@ -6781,18 +6790,18 @@ fn stage_computed_scalar(
     for row in 0..64u32 {
         m.push(
             Core::Unpack,
-            MirOp::Sw {
+            Op::Sw {
                 value: dest,
                 base: ptr,
                 at: row as i32 * 4,
             },
         );
     }
-    m.push(Core::Unpack, MirOp::CbPush { cb, n: 1 });
-    m.push(Core::Unpack, MirOp::CbWait { cb, n: 1 });
+    m.push(Core::Unpack, Op::CbPush { cb, n: 1 });
+    m.push(Core::Unpack, Op::CbWait { cb, n: 1 });
     let home = dst_reg(alloc, owner(k, value))?;
     unpack_tile(m, cb, info.dtype, TILE_ELEMENTS, 0, None, home)?;
-    m.push(Core::Unpack, MirOp::CbPop { cb, n: 1 });
+    m.push(Core::Unpack, Op::CbPop { cb, n: 1 });
     Ok(())
 }
 
@@ -6810,15 +6819,15 @@ fn bound_const(k: &Kernel, bound: OpId) -> Option<u32> {
 #[allow(clippy::too_many_arguments)]
 fn scalar_with(
     k: &Kernel,
-    role: &mut Vec<MirOp>,
+    role: &mut Vec<Op>,
     param: &BTreeMap<OpId, u32>,
-    loops: &[crate::ir::OpId],
+    loops: &[crate::kernel::OpId],
     dim: OpId,
     dest: u8,
     scratch: &mut Pool,
     counters: &[u8],
     plan: &Plan,
-    cbs: &crate::slab::Slab<Cb, crate::mir::CbInfo>,
+    cbs: &crate::slab::Slab<Cb, crate::kernel::CbInfo>,
 ) -> Result<(), ttStatus> {
     eval(
         k, role, param, loops, dim, dest, scratch, counters, plan, cbs,
@@ -6830,20 +6839,20 @@ fn scalar_with(
 #[allow(clippy::too_many_arguments)]
 fn eval(
     k: &Kernel,
-    role: &mut Vec<MirOp>,
+    role: &mut Vec<Op>,
     param: &BTreeMap<OpId, u32>,
-    loops: &[crate::ir::OpId],
-    value: crate::ir::OpId,
+    loops: &[crate::kernel::OpId],
+    value: crate::kernel::OpId,
     dest: u8,
     scratch: &mut Pool,
     counters: &[u8],
     plan: &Plan,
-    cbs: &crate::slab::Slab<Cb, crate::mir::CbInfo>,
+    cbs: &crate::slab::Slab<Cb, crate::kernel::CbInfo>,
 ) -> Result<(), ttStatus> {
     // An enclosing loop's induction value is in that loop's counter register.
     if let Some(depth) = loops.iter().rposition(|v| *v == value) {
         let a = *counters.get(depth).ok_or(ttStatus::TT_TODO_LOOP_DEPTH)?;
-        role.push(MirOp::IArith {
+        role.push(Op::IArith {
             op: IOp::Add,
             d: dest,
             a,
@@ -6854,11 +6863,11 @@ fn eval(
     let op = k.op(value).ok_or(ttStatus::TT_TODO_LOOP_ADDRESS)?;
     match *op {
         Op::Const {
-            dtype: crate::ir::DType::I32,
+            dtype: crate::dtype::DType::I32,
             bits,
             ..
         } => {
-            role.push(MirOp::Li {
+            role.push(Op::Li {
                 reg: dest,
                 value: bits,
             });
@@ -6870,11 +6879,11 @@ fn eval(
                 .arg_block
                 .get(index as usize)
                 .ok_or(ttStatus::TT_TODO_LOOP_ADDRESS)?;
-            role.push(MirOp::LoadArg { reg: dest, arg });
+            role.push(Op::LoadArg { reg: dest, arg });
             Ok(())
         }
         Op::GridCoord { axis, .. } => {
-            role.push(MirOp::LoadCoord { reg: dest, axis });
+            role.push(Op::LoadCoord { reg: dest, axis });
             Ok(())
         }
         // A comparison is index arithmetic too: it produces a `bool` scalar,
@@ -6887,13 +6896,13 @@ fn eval(
                 k, role, param, loops, b, right, scratch, counters, plan, cbs,
             )?;
             match op {
-                BOp::Cmplt => role.push(MirOp::IArith {
+                BOp::Cmplt => role.push(Op::IArith {
                     op: IOp::Slt,
                     d: dest,
                     a: dest,
                     b: right,
                 }),
-                BOp::Cmpgt => role.push(MirOp::IArith {
+                BOp::Cmpgt => role.push(Op::IArith {
                     op: IOp::Slt,
                     d: dest,
                     a: right,
@@ -6901,26 +6910,26 @@ fn eval(
                 }),
                 // `a >= b` is `!(a < b)`.
                 BOp::Cmpge => {
-                    role.push(MirOp::IArith {
+                    role.push(Op::IArith {
                         op: IOp::Slt,
                         d: dest,
                         a: dest,
                         b: right,
                     });
-                    role.push(MirOp::IArith {
+                    role.push(Op::IArith {
                         op: IOp::Eq,
                         d: dest,
                         a: dest,
                         b: reg::ZERO,
                     });
                 }
-                BOp::Eq => role.push(MirOp::IArith {
+                BOp::Eq => role.push(Op::IArith {
                     op: IOp::Eq,
                     d: dest,
                     a: dest,
                     b: right,
                 }),
-                BOp::NotEq => role.push(MirOp::IArith {
+                BOp::NotEq => role.push(Op::IArith {
                     op: IOp::Ne,
                     d: dest,
                     a: dest,
@@ -6945,7 +6954,7 @@ fn eval(
             eval(
                 k, role, param, loops, b, right, scratch, counters, plan, cbs,
             )?;
-            role.push(MirOp::IArith {
+            role.push(Op::IArith {
                 op,
                 d: dest,
                 a: dest,
@@ -6962,7 +6971,7 @@ fn eval(
                 // A bool scalar is already `1`/`0`.
                 (DType::Bool, DType::Bool) | (DType::Bool, DType::I32) => {}
                 // `(bool)x` is `x != 0`, exactly the datapath's cast.
-                (DType::I32, DType::Bool) => role.push(MirOp::IArith {
+                (DType::I32, DType::Bool) => role.push(Op::IArith {
                     op: IOp::Ne,
                     d: dest,
                     a: dest,
@@ -6994,7 +7003,7 @@ fn eval(
             eval(
                 k, role, param, loops, if_true, dest, scratch, counters, plan, cbs,
             )?;
-            role.push(MirOp::Cmov {
+            role.push(Op::Cmov {
                 cond: c,
                 a: dest,
                 b: f,
@@ -7041,7 +7050,7 @@ fn eval(
                         .ok()
                         .and_then(|n| n.checked_mul(el))
                         .ok_or(ttStatus::TT_ERROR_PARAM_OFFSET_OVERFLOW)?;
-                    role.push(MirOp::Li {
+                    role.push(Op::Li {
                         reg: dest,
                         value: cb
                             .base
@@ -7051,7 +7060,7 @@ fn eval(
                 }
                 _ => {
                     let off = scratch.take()?;
-                    role.push(MirOp::Li {
+                    role.push(Op::Li {
                         reg: dest,
                         value: cb.base,
                     });
@@ -7060,11 +7069,11 @@ fn eval(
                     )?;
                     if el != 1 {
                         let scale = scratch.take()?;
-                        role.push(MirOp::Li {
+                        role.push(Op::Li {
                             reg: scale,
                             value: el,
                         });
-                        role.push(MirOp::IArith {
+                        role.push(Op::IArith {
                             op: IOp::Mul,
                             d: off,
                             a: off,
@@ -7072,7 +7081,7 @@ fn eval(
                         });
                         scratch.give(scale);
                     }
-                    role.push(MirOp::IArith {
+                    role.push(Op::IArith {
                         op: IOp::Add,
                         d: dest,
                         a: dest,
@@ -7081,7 +7090,7 @@ fn eval(
                     scratch.give(off);
                 }
             }
-            role.push(MirOp::Lw {
+            role.push(Op::Lw {
                 reg: dest,
                 base: dest,
                 at: 0,
@@ -7110,12 +7119,12 @@ const SFPSET_VD: u32 = 8;
 const SFPSET_CC: u32 = 1;
 /// `SFPENCC` takes the mask from `VW`: `first` 3 enables it (bit 0), 2 resets
 /// every lane's flag (bit 1), and `mod1` 10 is the form the SFPU bodies use.
-const SFPENCC_ON: MirOp = MirOp::SfpEncc {
+const SFPENCC_ON: Op = Op::SfpEncc {
     first: 3,
     second: 0,
     mod1: 10,
 };
-const SFPENCC_OFF: MirOp = MirOp::SfpEncc {
+const SFPENCC_OFF: Op = Op::SfpEncc {
     first: 2,
     second: 0,
     mod1: 10,
@@ -7129,9 +7138,9 @@ const SFPENCC_OFF: MirOp = MirOp::SfpEncc {
 /// (`tensix_sfpgt: instr_mod1=8`), so the encoder expands it into the flag
 /// sequence (`encode::quasar_math_op`); the lowering stays the same for both
 /// chips.
-fn sfp_lt(role: &mut Vec<MirOp>, a: LReg, b: LReg, d: LReg) {
-    role.push(MirOp::SfpMov { a: b, d });
-    role.push(MirOp::SfpGt {
+fn sfp_lt(role: &mut Vec<Op>, a: LReg, b: LReg, d: LReg) {
+    role.push(Op::SfpMov { a: b, d });
+    role.push(Op::SfpGt {
         mod1: SFPSET_VD,
         fp32: true,
         vc: a,
@@ -7140,9 +7149,9 @@ fn sfp_lt(role: &mut Vec<MirOp>, a: LReg, b: LReg, d: LReg) {
 }
 
 /// `d = a > b`, in the same shape.
-fn sfp_gt(role: &mut Vec<MirOp>, a: LReg, b: LReg, d: LReg) {
-    role.push(MirOp::SfpMov { a, d });
-    role.push(MirOp::SfpGt {
+fn sfp_gt(role: &mut Vec<Op>, a: LReg, b: LReg, d: LReg) {
+    role.push(Op::SfpMov { a, d });
+    role.push(Op::SfpGt {
         mod1: SFPSET_VD,
         fp32: true,
         vc: b,
@@ -7151,9 +7160,9 @@ fn sfp_gt(role: &mut Vec<MirOp>, a: LReg, b: LReg, d: LReg) {
 }
 
 /// `d = a >= b`: the inverse of `<`, which `SFPLE` has as one instruction.
-fn sfp_ge(role: &mut Vec<MirOp>, a: LReg, b: LReg, d: LReg) {
-    role.push(MirOp::SfpMov { a: b, d });
-    role.push(MirOp::SfpLe {
+fn sfp_ge(role: &mut Vec<Op>, a: LReg, b: LReg, d: LReg) {
+    role.push(Op::SfpMov { a: b, d });
+    role.push(Op::SfpLe {
         mod1: SFPSET_VD,
         fp32: true,
         vc: a,
@@ -7164,47 +7173,47 @@ fn sfp_ge(role: &mut Vec<MirOp>, a: LReg, b: LReg, d: LReg) {
 /// `d = cond != 0 ? t: f`, lanewise. `d = f` first, then the lane flags from
 /// the condition (a lane bool is `-1`/`0`, and `SFPGT` against the zero lane
 /// turns `-1` into a set flag), then `d = t` only where the flag is set.
-fn sfp_select(role: &mut Vec<MirOp>, cond: LReg, t: LReg, f: LReg, d: LReg) {
-    role.push(MirOp::SfpMov { a: f, d });
+fn sfp_select(role: &mut Vec<Op>, cond: LReg, t: LReg, f: LReg, d: LReg) {
+    role.push(Op::SfpMov { a: f, d });
     role.push(SFPENCC_ON);
-    role.push(MirOp::SfpGt {
+    role.push(Op::SfpGt {
         mod1: SFPSET_CC,
         // A bool lane is `-1`/`0`, and this test is on its bits.
         fp32: false,
         vc: cond,
-        vd: LReg(tt_isa::arch::blackhole::sfpu::LREG_ZERO as u16),
+        vd: LRegId(tt_isa::arch::blackhole::sfpu::LREG_ZERO as u16),
     });
-    role.push(MirOp::SfpMov { a: t, d });
+    role.push(Op::SfpMov { a: t, d });
     role.push(SFPENCC_OFF);
 }
 
 /// `d = a > b ? a: b`. With the flags set to `a > b`, the destination takes
 /// `b` everywhere and `a` where the flag holds.
-fn sfp_max(role: &mut Vec<MirOp>, a: LReg, b: LReg, d: LReg) {
-    role.push(MirOp::SfpMov { a: b, d });
+fn sfp_max(role: &mut Vec<Op>, a: LReg, b: LReg, d: LReg) {
+    role.push(Op::SfpMov { a: b, d });
     role.push(SFPENCC_ON);
-    role.push(MirOp::SfpGt {
+    role.push(Op::SfpGt {
         mod1: SFPSET_CC,
         fp32: true,
         vc: b,
         vd: a,
     });
-    role.push(MirOp::SfpMov { a, d });
+    role.push(Op::SfpMov { a, d });
     role.push(SFPENCC_OFF);
 }
 
 /// `d = a < b ? a: b`, the mirror: the destination takes `b` everywhere and
 /// `a` where `b > a`, i.e. where `a` is the smaller.
-fn sfp_min(role: &mut Vec<MirOp>, a: LReg, b: LReg, d: LReg) {
-    role.push(MirOp::SfpMov { a: b, d });
+fn sfp_min(role: &mut Vec<Op>, a: LReg, b: LReg, d: LReg) {
+    role.push(Op::SfpMov { a: b, d });
     role.push(SFPENCC_ON);
-    role.push(MirOp::SfpGt {
+    role.push(Op::SfpGt {
         mod1: SFPSET_CC,
         fp32: true,
         vc: a,
         vd: b,
     });
-    role.push(MirOp::SfpMov { a, d });
+    role.push(Op::SfpMov { a, d });
     role.push(SFPENCC_OFF);
 }
 
@@ -7234,27 +7243,27 @@ fn int_op(op: BOp) -> Option<IOp> {
 /// The lane image of a constant's bits: a `bf16` constant is its sixteen-bit
 /// element (zyx's `Constant::BF16([u8; 2])`), and a lane holds the f32 it widens
 /// to, the high half of that word.
-fn lane_image(dtype: crate::ir::DType, bits: u32) -> u32 {
+fn lane_image(dtype: crate::dtype::DType, bits: u32) -> u32 {
     match dtype {
-        crate::ir::DType::Bf16 => (bits & 0xffff) << 16,
+        crate::dtype::DType::Bf16 => (bits & 0xffff) << 16,
         _ => bits,
     }
 }
 
 /// `bits` is `from`'s lane image; the same value as `to`'s, when a lane
 /// immediate can carry the conversion.
-fn convert_image(from: crate::ir::DType, to: crate::ir::DType, bits: u32) -> Option<u32> {
+fn convert_image(from: crate::dtype::DType, to: crate::dtype::DType, bits: u32) -> Option<u32> {
     match (from, to) {
         (a, b) if a == b => Some(bits),
         // A bf16 element is already the f32 image (it widened to reach the lane).
-        (crate::ir::DType::Bf16, crate::ir::DType::F32) => Some(bits),
+        (crate::dtype::DType::Bf16, crate::dtype::DType::F32) => Some(bits),
         // zyx's `bf16::from_f32`: `(x.to_bits >> 16) as u16`, widened back.
-        (crate::ir::DType::F32, crate::ir::DType::Bf16) => Some((bits >> 16) << 16),
+        (crate::dtype::DType::F32, crate::dtype::DType::Bf16) => Some((bits >> 16) << 16),
         _ => None,
     }
 }
 
-fn scalar_const(k: &Kernel, v: crate::ir::OpId) -> Option<u32> {
+fn scalar_const(k: &Kernel, v: crate::kernel::OpId) -> Option<u32> {
     match *k.op(v)? {
         Op::Const { dtype, bits } => Some(lane_image(dtype, bits)),
         // A `cast` of a constant is the conversion it names, so both spellings
@@ -7281,12 +7290,12 @@ fn scalar_const(k: &Kernel, v: crate::ir::OpId) -> Option<u32> {
 /// coefficient of the moment. Constants are re-loaded per row, which is what
 /// the allocator pass will fold.
 fn exp2_body(
-    role: &mut Vec<MirOp>,
+    role: &mut Vec<Op>,
     src: Dst,
     out: Dst,
     rows: &[u32],
     la: LReg,
-    dtype: crate::ir::DType,
+    dtype: crate::dtype::DType,
 ) {
     const C231: u32 = 0x4B40_0000; // 1.5 * 2^23, exact
     const NEG_C231: u32 = 0xB4C0_0000; // the same bits, two's complement negated
@@ -7299,79 +7308,79 @@ fn exp2_body(
     debug_assert!(la.0 < 2, "the body's scratch lanes start at 2");
     // `n = bits(x + c231) - bits(c231)`: the integer subtraction tt-metal's
     // `_sfpu_round_to_nearest_int32_` does, and the exponent it adds.
-    role.push(MirOp::LaneConst {
-        lreg: LReg(2),
+    role.push(Op::LaneConst {
+        lreg: LRegId(2),
         bits: C231,
     });
-    role.push(MirOp::LaneConst {
-        lreg: LReg(6),
+    role.push(Op::LaneConst {
+        lreg: LRegId(6),
         bits: NEG_C231,
     });
     for &row in rows {
-        role.push(MirOp::Sfpload {
+        role.push(Op::Sfpload {
             lreg: la,
             reg: src,
             at: row,
             dtype,
         });
         // tmp = x + c231, nf = tmp - c231, f = x - nf.
-        role.push(MirOp::BinarySfp {
+        role.push(Op::BinarySfp {
             op: BinarySfpOp::Add,
             a: la,
-            b: LReg(2),
-            d: LReg(3),
+            b: LRegId(2),
+            d: LRegId(3),
         });
-        role.push(MirOp::BinarySfp {
+        role.push(Op::BinarySfp {
             op: BinarySfpOp::Sub,
-            a: LReg(3),
-            b: LReg(2),
-            d: LReg(4),
+            a: LRegId(3),
+            b: LRegId(2),
+            d: LRegId(4),
         });
-        role.push(MirOp::BinarySfp {
+        role.push(Op::BinarySfp {
             op: BinarySfpOp::Sub,
             a: la,
-            b: LReg(4),
-            d: LReg(5),
+            b: LRegId(4),
+            d: LRegId(5),
         });
         // n = bits(tmp) - bits(c231), as a two's complement integer.
-        role.push(MirOp::BinarySfp {
+        role.push(Op::BinarySfp {
             op: BinarySfpOp::IAdd,
-            a: LReg(3),
-            b: LReg(6),
+            a: LRegId(3),
+            b: LRegId(6),
             d: la,
         });
         // The underflow predicate, carried in lane 6 (free once `n` is formed)
         // until the result is ready: `nf + 126 < 0`, i.e. the result's true
         // exponent is below the smallest normal. The exponent lane itself is an
         // integer, so the test is made on the integer part as a float.
-        role.push(MirOp::LaneConst {
-            lreg: LReg(6),
+        role.push(Op::LaneConst {
+            lreg: LRegId(6),
             bits: 0,
         });
-        role.push(MirOp::LaneConst {
-            lreg: LReg(7),
+        role.push(Op::LaneConst {
+            lreg: LRegId(7),
             bits: 126.0f32.to_bits(),
         });
-        role.push(MirOp::BinarySfp {
+        role.push(Op::BinarySfp {
             op: BinarySfpOp::Add,
-            a: LReg(4),
-            b: LReg(7),
-            d: LReg(7),
+            a: LRegId(4),
+            b: LRegId(7),
+            d: LRegId(7),
         });
-        role.push(MirOp::SfpEncc {
+        role.push(Op::SfpEncc {
             first: 3,
             second: 0,
             mod1: MASK_ON,
         });
-        role.push(MirOp::SfpSetcc {
+        role.push(Op::SfpSetcc {
             mod1: SETCC_LT0,
-            a: LReg(7),
+            a: LRegId(7),
         });
-        role.push(MirOp::LaneConst {
-            lreg: LReg(6),
+        role.push(Op::LaneConst {
+            lreg: LRegId(6),
             bits: NEG_ONE,
         });
-        role.push(MirOp::SfpEncc {
+        role.push(Op::SfpEncc {
             first: 2,
             second: 0,
             mod1: MASK_ON,
@@ -7383,47 +7392,47 @@ fn exp2_body(
         // `_sfpu_exp2_fp32_accurate_` leaves those lanes at its `r * inf`
         // seed; without the guard `Setexp` wraps the 8-bit exponent field, so
         // `2^246` comes back `2^-10` and `silu(-170)` returns `-170`, not `-0`.
-        role.push(MirOp::LaneConst {
-            lreg: LReg(7),
+        role.push(Op::LaneConst {
+            lreg: LRegId(7),
             bits: (-128.0f32).to_bits(),
         });
-        role.push(MirOp::BinarySfp {
+        role.push(Op::BinarySfp {
             op: BinarySfpOp::Add,
-            a: LReg(4),
-            b: LReg(7),
-            d: LReg(7),
+            a: LRegId(4),
+            b: LRegId(7),
+            d: LRegId(7),
         });
-        role.push(MirOp::SfpEncc {
+        role.push(Op::SfpEncc {
             first: 3,
             second: 0,
             mod1: MASK_ON,
         });
-        role.push(MirOp::SfpSetcc {
+        role.push(Op::SfpSetcc {
             mod1: SETCC_GTE0,
-            a: LReg(7),
+            a: LRegId(7),
         });
-        role.push(MirOp::LaneConst {
-            lreg: LReg(6),
+        role.push(Op::LaneConst {
+            lreg: LRegId(6),
             bits: 1.0f32.to_bits(),
         });
-        role.push(MirOp::SfpEncc {
+        role.push(Op::SfpEncc {
             first: 2,
             second: 0,
             mod1: MASK_ON,
         });
         // s = f ln 2, then the Horner chain into lane 4.
-        role.push(MirOp::LaneConst {
-            lreg: LReg(7),
+        role.push(Op::LaneConst {
+            lreg: LRegId(7),
             bits: std::f32::consts::LN_2.to_bits(),
         });
-        role.push(MirOp::BinarySfp {
+        role.push(Op::BinarySfp {
             op: BinarySfpOp::Mul,
-            a: LReg(5),
-            b: LReg(7),
-            d: LReg(3),
+            a: LRegId(5),
+            b: LRegId(7),
+            d: LRegId(3),
         });
-        role.push(MirOp::LaneConst {
-            lreg: LReg(4),
+        role.push(Op::LaneConst {
+            lreg: LRegId(4),
             bits: (1.0f32 / 5040.0).to_bits(),
         });
         for c in [
@@ -7435,59 +7444,59 @@ fn exp2_body(
             1.0,
             1.0,
         ] {
-            role.push(MirOp::LaneConst {
-                lreg: LReg(7),
+            role.push(Op::LaneConst {
+                lreg: LRegId(7),
                 bits: c.to_bits(),
             });
-            role.push(MirOp::BinarySfp {
+            role.push(Op::BinarySfp {
                 op: BinarySfpOp::Mul,
-                a: LReg(4),
-                b: LReg(3),
-                d: LReg(5),
+                a: LRegId(4),
+                b: LRegId(3),
+                d: LRegId(5),
             });
-            role.push(MirOp::BinarySfp {
+            role.push(Op::BinarySfp {
                 op: BinarySfpOp::Add,
-                a: LReg(5),
-                b: LReg(7),
-                d: LReg(4),
+                a: LRegId(5),
+                b: LRegId(7),
+                d: LRegId(4),
             });
         }
         // The result's exponent is the polynomial's plus n.
-        role.push(MirOp::SfpExexp {
+        role.push(Op::SfpExexp {
             mod1: 1,
-            a: LReg(4),
-            d: LReg(3),
+            a: LRegId(4),
+            d: LRegId(3),
         });
-        role.push(MirOp::BinarySfp {
+        role.push(Op::BinarySfp {
             op: BinarySfpOp::IAdd,
-            a: LReg(3),
+            a: LRegId(3),
             b: la,
-            d: LReg(5),
+            d: LRegId(5),
         });
-        role.push(MirOp::BinarySfp {
+        role.push(Op::BinarySfp {
             op: BinarySfpOp::Setexp,
-            a: LReg(4),
-            b: LReg(5),
-            d: LReg(5),
+            a: LRegId(4),
+            b: LRegId(5),
+            d: LRegId(5),
         });
         // Underflow: `2^k` with `k` below the smallest normal is zero. tt-metal's
         // exp tests its clamped exponent the same way ("if k == 0, exp(x) = 0
         // (fixes -inf case)"); without it `Setexp` wraps the exponent, and a
         // masked score of `-1000` comes back around `1e34` instead of zero.
-        role.push(MirOp::SfpEncc {
+        role.push(Op::SfpEncc {
             first: 3,
             second: 0,
             mod1: MASK_ON,
         });
-        role.push(MirOp::SfpSetcc {
+        role.push(Op::SfpSetcc {
             mod1: SETCC_NE0,
-            a: LReg(6),
+            a: LRegId(6),
         });
-        role.push(MirOp::LaneConst {
-            lreg: LReg(5),
+        role.push(Op::LaneConst {
+            lreg: LRegId(5),
             bits: 0,
         });
-        role.push(MirOp::SfpEncc {
+        role.push(Op::SfpEncc {
             first: 2,
             second: 0,
             mod1: MASK_ON,
@@ -7495,39 +7504,39 @@ fn exp2_body(
         // Clear the `-1` so the remaining nonzero marker is the overflow's
         // `+1`, then give those lanes `+inf`, the value tt-metal's `r * inf`
         // seed leaves where its `nearby(e < 255)` guard skips the `Setexp`.
-        role.push(MirOp::SfpEncc {
+        role.push(Op::SfpEncc {
             first: 3,
             second: 0,
             mod1: MASK_ON,
         });
-        role.push(MirOp::SfpSetcc {
+        role.push(Op::SfpSetcc {
             mod1: SETCC_LT0,
-            a: LReg(6),
+            a: LRegId(6),
         });
-        role.push(MirOp::LaneConst {
-            lreg: LReg(6),
+        role.push(Op::LaneConst {
+            lreg: LRegId(6),
             bits: 0,
         });
-        role.push(MirOp::SfpEncc {
+        role.push(Op::SfpEncc {
             first: 3,
             second: 0,
             mod1: MASK_ON,
         });
-        role.push(MirOp::SfpSetcc {
+        role.push(Op::SfpSetcc {
             mod1: SETCC_NE0,
-            a: LReg(6),
+            a: LRegId(6),
         });
-        role.push(MirOp::LaneConst {
-            lreg: LReg(5),
+        role.push(Op::LaneConst {
+            lreg: LRegId(5),
             bits: 0x7f80_0000,
         });
-        role.push(MirOp::SfpEncc {
+        role.push(Op::SfpEncc {
             first: 2,
             second: 0,
             mod1: MASK_ON,
         });
-        role.push(MirOp::Sfpstore {
-            lreg: LReg(5),
+        role.push(Op::Sfpstore {
+            lreg: LRegId(5),
             reg: out,
             at: row,
             dtype,
@@ -7555,12 +7564,12 @@ fn exp2_body(
 /// `la` is the input lane and lane 1 is the result; the other six are scratch,
 /// so the sequence fits the same per-row loop as every other SFPU body.
 fn rsqrt_body(
-    role: &mut Vec<MirOp>,
+    role: &mut Vec<Op>,
     src: Dst,
     out: Dst,
     rows: &[u32],
     la: LReg,
-    dtype: crate::ir::DType,
+    dtype: crate::dtype::DType,
 ) -> Result<(), ttStatus> {
     // `_init_sqrt_`'s accurate-mode constants.
     const MAGIC: u32 = 0x5f11_10a0;
@@ -7570,7 +7579,7 @@ fn rsqrt_body(
     const NAN_BITS: u32 = 0x7fc0_0000;
     debug_assert!(la.0 < 2, "the body's scratch lanes start at 2");
     for &row in rows {
-        role.push(MirOp::Sfpload {
+        role.push(Op::Sfpload {
             lreg: la,
             reg: src,
             at: row,
@@ -7578,131 +7587,134 @@ fn rsqrt_body(
         });
         // `x` lives in lane 2 for the rest of the row: the cast is a plain move
         // here, and lane 2 is the body's first scratch lane.
-        role.push(MirOp::SfpMov { a: la, d: LReg(2) });
+        role.push(Op::SfpMov {
+            a: la,
+            d: LRegId(2),
+        });
         // `i = bits(x) >> 1`, logically: the amount lane holds the integer 1 and
         // `SFPSHFT` negates it in its own lane.
-        role.push(MirOp::LaneConst {
-            lreg: LReg(7),
+        role.push(Op::LaneConst {
+            lreg: LRegId(7),
             bits: 1,
         });
-        role.push(MirOp::BinarySfp {
+        role.push(Op::BinarySfp {
             op: BinarySfpOp::Shr,
-            a: LReg(2),
-            b: LReg(7),
-            d: LReg(3),
+            a: LRegId(2),
+            b: LRegId(7),
+            d: LRegId(3),
         });
         // `y = reinterpret(MAGIC - i)`.
-        role.push(MirOp::LaneConst {
-            lreg: LReg(0),
+        role.push(Op::LaneConst {
+            lreg: LRegId(0),
             bits: MAGIC,
         });
-        role.push(MirOp::BinarySfp {
+        role.push(Op::BinarySfp {
             op: BinarySfpOp::ISub,
-            a: LReg(0),
-            b: LReg(3),
-            d: LReg(3),
+            a: LRegId(0),
+            b: LRegId(3),
+            d: LRegId(3),
         });
         // `xy = x y`, `c = (-y) xy`.
-        role.push(MirOp::BinarySfp {
+        role.push(Op::BinarySfp {
             op: BinarySfpOp::Mul,
-            a: LReg(2),
-            b: LReg(3),
-            d: LReg(4),
+            a: LRegId(2),
+            b: LRegId(3),
+            d: LRegId(4),
         });
-        role.push(MirOp::UnarySfp {
+        role.push(Op::UnarySfp {
             op: UnarySfpOp::Neg,
-            a: LReg(3),
-            d: LReg(5),
+            a: LRegId(3),
+            d: LRegId(5),
         });
-        role.push(MirOp::BinarySfp {
+        role.push(Op::BinarySfp {
             op: BinarySfpOp::Mul,
-            a: LReg(5),
-            b: LReg(4),
-            d: LReg(4),
+            a: LRegId(5),
+            b: LRegId(4),
+            d: LRegId(4),
         });
         // `y = y (P1 + c (P2 + c))`.
-        role.push(MirOp::LaneConst {
-            lreg: LReg(6),
+        role.push(Op::LaneConst {
+            lreg: LRegId(6),
             bits: P2.to_bits(),
         });
-        role.push(MirOp::BinarySfp {
+        role.push(Op::BinarySfp {
             op: BinarySfpOp::Add,
-            a: LReg(6),
-            b: LReg(4),
-            d: LReg(6),
+            a: LRegId(6),
+            b: LRegId(4),
+            d: LRegId(6),
         });
-        role.push(MirOp::BinarySfp {
+        role.push(Op::BinarySfp {
             op: BinarySfpOp::Mul,
-            a: LReg(6),
-            b: LReg(4),
-            d: LReg(6),
+            a: LRegId(6),
+            b: LRegId(4),
+            d: LRegId(6),
         });
-        role.push(MirOp::LaneConst {
-            lreg: LReg(7),
+        role.push(Op::LaneConst {
+            lreg: LRegId(7),
             bits: P1.to_bits(),
         });
-        role.push(MirOp::BinarySfp {
+        role.push(Op::BinarySfp {
             op: BinarySfpOp::Add,
-            a: LReg(6),
-            b: LReg(7),
-            d: LReg(6),
+            a: LRegId(6),
+            b: LRegId(7),
+            d: LRegId(6),
         });
-        role.push(MirOp::BinarySfp {
+        role.push(Op::BinarySfp {
             op: BinarySfpOp::Mul,
-            a: LReg(3),
-            b: LReg(6),
-            d: LReg(3),
+            a: LRegId(3),
+            b: LRegId(6),
+            d: LRegId(3),
         });
         // `xy = x y`, `one_minus_xyy = 1 + (-y) xy`.
-        role.push(MirOp::BinarySfp {
+        role.push(Op::BinarySfp {
             op: BinarySfpOp::Mul,
-            a: LReg(2),
-            b: LReg(3),
-            d: LReg(4),
+            a: LRegId(2),
+            b: LRegId(3),
+            d: LRegId(4),
         });
-        role.push(MirOp::UnarySfp {
+        role.push(Op::UnarySfp {
             op: UnarySfpOp::Neg,
-            a: LReg(3),
-            d: LReg(5),
+            a: LRegId(3),
+            d: LRegId(5),
         });
-        role.push(MirOp::LaneConst {
-            lreg: LReg(6),
+        role.push(Op::LaneConst {
+            lreg: LRegId(6),
             bits: 1.0f32.to_bits(),
         });
-        role.push(MirOp::BinarySfp {
+        role.push(Op::BinarySfp {
             op: BinarySfpOp::Mul,
-            a: LReg(5),
-            b: LReg(4),
-            d: LReg(5),
+            a: LRegId(5),
+            b: LRegId(4),
+            d: LRegId(5),
         });
-        role.push(MirOp::BinarySfp {
+        role.push(Op::BinarySfp {
             op: BinarySfpOp::Add,
-            a: LReg(5),
-            b: LReg(6),
-            d: LReg(5),
+            a: LRegId(5),
+            b: LRegId(6),
+            d: LRegId(5),
         });
         // `y = one_minus_xyy (y/2) + y`.
-        role.push(MirOp::LaneConst {
-            lreg: LReg(6),
+        role.push(Op::LaneConst {
+            lreg: LRegId(6),
             bits: 0.5f32.to_bits(),
         });
-        role.push(MirOp::BinarySfp {
+        role.push(Op::BinarySfp {
             op: BinarySfpOp::Mul,
-            a: LReg(3),
-            b: LReg(6),
-            d: LReg(6),
+            a: LRegId(3),
+            b: LRegId(6),
+            d: LRegId(6),
         });
-        role.push(MirOp::BinarySfp {
+        role.push(Op::BinarySfp {
             op: BinarySfpOp::Mul,
-            a: LReg(5),
-            b: LReg(6),
-            d: LReg(5),
+            a: LRegId(5),
+            b: LRegId(6),
+            d: LRegId(5),
         });
-        role.push(MirOp::BinarySfp {
+        role.push(Op::BinarySfp {
             op: BinarySfpOp::Add,
-            a: LReg(5),
-            b: LReg(3),
-            d: LReg(3),
+            a: LRegId(5),
+            b: LRegId(3),
+            d: LRegId(3),
         });
         // The guard: `bits(x) != 0 && bits(x) != +inf`. The integer difference
         // `inf_bits - bits(x)` is the other branch's value, reinterpreted. The
@@ -7711,67 +7723,67 @@ fn rsqrt_body(
         // (the conversion saturates at `±2^31`, which is still nonzero) and the
         // SFPU's own integer predicate, `SFPSETCC`'s `NE0`, has no IR op
         // expressing it.
-        role.push(MirOp::LaneConst {
-            lreg: LReg(4),
+        role.push(Op::LaneConst {
+            lreg: LRegId(4),
             bits: INF_BITS,
         });
-        role.push(MirOp::BinarySfp {
+        role.push(Op::BinarySfp {
             op: BinarySfpOp::ISub,
-            a: LReg(4),
-            b: LReg(2),
-            d: LReg(5),
+            a: LRegId(4),
+            b: LRegId(2),
+            d: LRegId(5),
         });
-        for op in cast_lanes(DType::I32, DType::F32, LReg(5), LReg(6), LReg(0))? {
+        for op in cast_lanes(DType::I32, DType::F32, LRegId(5), LRegId(6), LRegId(0))? {
             role.push(op);
         }
-        role.push(MirOp::LaneConst {
-            lreg: LReg(7),
+        role.push(Op::LaneConst {
+            lreg: LRegId(7),
             bits: 0.0f32.to_bits(),
         });
-        sfp_gt(role, LReg(6), LReg(7), LReg(6));
-        sfp_lt(role, LReg(6), LReg(7), LReg(7));
-        role.push(MirOp::BinarySfp {
+        sfp_gt(role, LRegId(6), LRegId(7), LRegId(6));
+        sfp_lt(role, LRegId(6), LRegId(7), LRegId(7));
+        role.push(Op::BinarySfp {
             op: BinarySfpOp::BitOr,
-            a: LReg(6),
-            b: LReg(7),
-            d: LReg(6),
+            a: LRegId(6),
+            b: LRegId(7),
+            d: LRegId(6),
         });
-        for op in cast_lanes(DType::I32, DType::F32, LReg(2), LReg(7), LReg(0))? {
+        for op in cast_lanes(DType::I32, DType::F32, LRegId(2), LRegId(7), LRegId(0))? {
             role.push(op);
         }
-        role.push(MirOp::LaneConst {
-            lreg: LReg(4),
+        role.push(Op::LaneConst {
+            lreg: LRegId(4),
             bits: 0.0f32.to_bits(),
         });
-        sfp_gt(role, LReg(7), LReg(4), LReg(7));
-        sfp_lt(role, LReg(7), LReg(4), LReg(4));
-        role.push(MirOp::BinarySfp {
+        sfp_gt(role, LRegId(7), LRegId(4), LRegId(7));
+        sfp_lt(role, LRegId(7), LRegId(4), LRegId(4));
+        role.push(Op::BinarySfp {
             op: BinarySfpOp::BitOr,
-            a: LReg(7),
-            b: LReg(4),
-            d: LReg(7),
+            a: LRegId(7),
+            b: LRegId(4),
+            d: LRegId(7),
         });
-        role.push(MirOp::BinarySfp {
+        role.push(Op::BinarySfp {
             op: BinarySfpOp::BitAnd,
-            a: LReg(6),
-            b: LReg(7),
-            d: LReg(6),
+            a: LRegId(6),
+            b: LRegId(7),
+            d: LRegId(6),
         });
-        sfp_select(role, LReg(6), LReg(3), LReg(5), LReg(1));
+        sfp_select(role, LRegId(6), LRegId(3), LRegId(5), LRegId(1));
         // A negative input (but not `-0`) is NaN: tt-metal's `!FAST_APPROX`
         // tail.
-        role.push(MirOp::LaneConst {
-            lreg: LReg(6),
+        role.push(Op::LaneConst {
+            lreg: LRegId(6),
             bits: 0.0f32.to_bits(),
         });
-        sfp_lt(role, LReg(2), LReg(6), LReg(7));
-        role.push(MirOp::LaneConst {
-            lreg: LReg(6),
+        sfp_lt(role, LRegId(2), LRegId(6), LRegId(7));
+        role.push(Op::LaneConst {
+            lreg: LRegId(6),
             bits: NAN_BITS,
         });
-        sfp_select(role, LReg(7), LReg(6), LReg(1), LReg(3));
-        role.push(MirOp::Sfpstore {
-            lreg: LReg(3),
+        sfp_select(role, LRegId(7), LRegId(6), LRegId(1), LRegId(3));
+        role.push(Op::Sfpstore {
+            lreg: LRegId(3),
             reg: out,
             at: row,
             dtype,
@@ -7787,13 +7799,13 @@ fn rsqrt_body(
 ///
 /// `la` is the input and lane 1 the result; the other six lanes are scratch.
 fn reciprocal_body(
-    role: &mut Vec<MirOp>,
+    role: &mut Vec<Op>,
     src: Dst,
     out: Dst,
     rows: &[u32],
     la: LReg,
     steps: usize,
-    dtype: crate::ir::DType,
+    dtype: crate::dtype::DType,
 ) {
     const MANT: u32 = 0x007f_ffff;
     const NEG_ONE: u32 = 0xbf80_0000;
@@ -7803,10 +7815,10 @@ fn reciprocal_body(
     const K2: f32 = 2.121_212_482_452_392_6;
     const ABS: u32 = 0x7fff_ffff;
     const SIGN: u32 = 0x8000_0000;
-    let (neg, tmp, est, scale, t) = (LReg(2), LReg(3), LReg(4), LReg(5), LReg(6));
+    let (neg, tmp, est, scale, t) = (LRegId(2), LRegId(3), LRegId(4), LRegId(5), LRegId(6));
     debug_assert!(la.0 < 2, "the body's scratch lanes start at 2");
     for &row in rows {
-        role.push(MirOp::Sfpload {
+        role.push(Op::Sfpload {
             lreg: la,
             reg: src,
             at: row,
@@ -7814,84 +7826,84 @@ fn reciprocal_body(
         });
         // `setman(-1.0, y)`: the sign and exponent of `-1.0` with the input's
         // mantissa, which is negative and scaled to `[1, 2)`.
-        role.push(MirOp::LaneConst {
+        role.push(Op::LaneConst {
             lreg: tmp,
             bits: MANT,
         });
-        role.push(MirOp::BinarySfp {
+        role.push(Op::BinarySfp {
             op: BinarySfpOp::BitAnd,
             a: la,
             b: tmp,
             d: neg,
         });
-        role.push(MirOp::LaneConst {
+        role.push(Op::LaneConst {
             lreg: tmp,
             bits: NEG_ONE,
         });
-        role.push(MirOp::BinarySfp {
+        role.push(Op::BinarySfp {
             op: BinarySfpOp::BitOr,
             a: neg,
             b: tmp,
             d: neg,
         });
         // `scale = ~bits(y)` with the mantissa cleared, halved.
-        role.push(MirOp::UnarySfp {
+        role.push(Op::UnarySfp {
             op: UnarySfpOp::BitNot,
             a: la,
             d: scale,
         });
-        role.push(MirOp::LaneConst {
+        role.push(Op::LaneConst {
             lreg: tmp,
             bits: EMASK,
         });
-        role.push(MirOp::BinarySfp {
+        role.push(Op::BinarySfp {
             op: BinarySfpOp::BitAnd,
             a: scale,
             b: tmp,
             d: scale,
         });
-        role.push(MirOp::LaneConst {
+        role.push(Op::LaneConst {
             lreg: tmp,
             bits: 0.5f32.to_bits(),
         });
-        role.push(MirOp::BinarySfp {
+        role.push(Op::BinarySfp {
             op: BinarySfpOp::Mul,
             a: scale,
             b: tmp,
             d: scale,
         });
         // The quadratic estimate, `k2 + (k1 + k0 neg) neg`.
-        role.push(MirOp::LaneConst {
+        role.push(Op::LaneConst {
             lreg: tmp,
             bits: K0.to_bits(),
         });
-        role.push(MirOp::BinarySfp {
+        role.push(Op::BinarySfp {
             op: BinarySfpOp::Mul,
             a: tmp,
             b: neg,
             d: t,
         });
-        role.push(MirOp::LaneConst {
+        role.push(Op::LaneConst {
             lreg: tmp,
             bits: K1.to_bits(),
         });
-        role.push(MirOp::BinarySfp {
+        role.push(Op::BinarySfp {
             op: BinarySfpOp::Add,
             a: tmp,
             b: t,
             d: est,
         });
-        role.push(MirOp::BinarySfp {
+        role.push(Op::BinarySfp {
             op: BinarySfpOp::Mul,
             a: est,
             b: neg,
             d: t,
         });
-        role.push(MirOp::LaneConst {
+        role.push(Op::LaneConst {
             lreg: tmp,
             bits: K2.to_bits(),
         });
-        role.push(MirOp::BinarySfp {
+        role.push(Op::BinarySfp {
             op: BinarySfpOp::Add,
             a: tmp,
             b: t,
@@ -7899,69 +7911,69 @@ fn reciprocal_body(
         });
         // `t = 1 + neg est; est += est t`, one step per element width.
         for _ in 0..steps.max(1) {
-            role.push(MirOp::BinarySfp {
+            role.push(Op::BinarySfp {
                 op: BinarySfpOp::Mul,
                 a: neg,
                 b: est,
                 d: t,
             });
-            role.push(MirOp::LaneConst {
+            role.push(Op::LaneConst {
                 lreg: tmp,
                 bits: 1.0f32.to_bits(),
             });
-            role.push(MirOp::BinarySfp {
+            role.push(Op::BinarySfp {
                 op: BinarySfpOp::Add,
                 a: tmp,
                 b: t,
                 d: t,
             });
-            role.push(MirOp::BinarySfp {
+            role.push(Op::BinarySfp {
                 op: BinarySfpOp::Mul,
                 a: est,
                 b: t,
                 d: t,
             });
-            role.push(MirOp::BinarySfp {
+            role.push(Op::BinarySfp {
                 op: BinarySfpOp::Add,
                 a: est,
                 b: t,
                 d: est,
             });
         }
-        role.push(MirOp::BinarySfp {
+        role.push(Op::BinarySfp {
             op: BinarySfpOp::Mul,
             a: est,
             b: scale,
             d: est,
         });
         // `copysgn(est, y)`.
-        role.push(MirOp::LaneConst {
+        role.push(Op::LaneConst {
             lreg: tmp,
             bits: ABS,
         });
-        role.push(MirOp::BinarySfp {
+        role.push(Op::BinarySfp {
             op: BinarySfpOp::BitAnd,
             a: est,
             b: tmp,
             d: est,
         });
-        role.push(MirOp::LaneConst {
+        role.push(Op::LaneConst {
             lreg: tmp,
             bits: SIGN,
         });
-        role.push(MirOp::BinarySfp {
+        role.push(Op::BinarySfp {
             op: BinarySfpOp::BitAnd,
             a: la,
             b: tmp,
             d: t,
         });
-        role.push(MirOp::BinarySfp {
+        role.push(Op::BinarySfp {
             op: BinarySfpOp::BitOr,
             a: est,
             b: t,
             d: est,
         });
-        role.push(MirOp::Sfpstore {
+        role.push(Op::Sfpstore {
             lreg: est,
             reg: out,
             at: row,
@@ -7974,12 +7986,12 @@ fn reciprocal_body(
 /// degree-9 `log1p` chain, one `log2 e` multiply). The exponent/mantissa split
 /// is the lane word's own fields, so no `bitcast` to `i32` has to name a width.
 fn log2_body(
-    role: &mut Vec<MirOp>,
+    role: &mut Vec<Op>,
     src: Dst,
     out: Dst,
     rows: &[u32],
     la: LReg,
-    dtype: crate::ir::DType,
+    dtype: crate::dtype::DType,
 ) {
     const C75: u32 = 0x3f40_0000;
     const EMASK: u32 = 0xff80_0000;
@@ -7994,10 +8006,17 @@ fn log2_body(
         0x3eaa_aab9,
         0xbf00_0000,
     ];
-    let (e, m, s, r, p, cc) = (LReg(2), LReg(3), LReg(4), LReg(5), LReg(6), LReg(7));
+    let (e, m, s, r, p, cc) = (
+        LRegId(2),
+        LRegId(3),
+        LRegId(4),
+        LRegId(5),
+        LRegId(6),
+        LRegId(7),
+    );
     debug_assert!(la.0 < 2, "the body's scratch lanes start at 2");
     for &row in rows {
-        role.push(MirOp::Sfpload {
+        role.push(Op::Sfpload {
             lreg: la,
             reg: src,
             at: row,
@@ -8005,112 +8024,112 @@ fn log2_body(
         });
         // `e = (bits(x) - bits(0.75)) & 0xff80_0000` is `k << 23`, and
         // `m = bits(x) - e` is the mantissa as a float in `[0.75, 1.5)`.
-        role.push(MirOp::LaneConst {
+        role.push(Op::LaneConst {
             lreg: cc,
             bits: C75,
         });
-        role.push(MirOp::BinarySfp {
+        role.push(Op::BinarySfp {
             op: BinarySfpOp::ISub,
             a: la,
             b: cc,
             d: e,
         });
-        role.push(MirOp::LaneConst {
+        role.push(Op::LaneConst {
             lreg: cc,
             bits: EMASK,
         });
-        role.push(MirOp::BinarySfp {
+        role.push(Op::BinarySfp {
             op: BinarySfpOp::BitAnd,
             a: e,
             b: cc,
             d: e,
         });
-        role.push(MirOp::BinarySfp {
+        role.push(Op::BinarySfp {
             op: BinarySfpOp::ISub,
             a: la,
             b: e,
             d: m,
         });
-        role.push(MirOp::LaneConst {
+        role.push(Op::LaneConst {
             lreg: cc,
             bits: 1.0f32.to_bits(),
         });
-        role.push(MirOp::BinarySfp {
+        role.push(Op::BinarySfp {
             op: BinarySfpOp::Sub,
             a: m,
             b: cc,
             d: m,
         });
-        role.push(MirOp::BinarySfp {
+        role.push(Op::BinarySfp {
             op: BinarySfpOp::Mul,
             a: m,
             b: m,
             d: s,
         });
-        role.push(MirOp::LaneConst {
+        role.push(Op::LaneConst {
             lreg: r,
             bits: 0xbd49_6000,
         });
         for c in COEFFS {
-            role.push(MirOp::BinarySfp {
+            role.push(Op::BinarySfp {
                 op: BinarySfpOp::Mul,
                 a: r,
                 b: m,
                 d: p,
             });
-            role.push(MirOp::LaneConst { lreg: cc, bits: c });
-            role.push(MirOp::BinarySfp {
+            role.push(Op::LaneConst { lreg: cc, bits: c });
+            role.push(Op::BinarySfp {
                 op: BinarySfpOp::Add,
                 a: p,
                 b: cc,
                 d: r,
             });
         }
-        role.push(MirOp::BinarySfp {
+        role.push(Op::BinarySfp {
             op: BinarySfpOp::Mul,
             a: r,
             b: s,
             d: r,
         });
-        role.push(MirOp::BinarySfp {
+        role.push(Op::BinarySfp {
             op: BinarySfpOp::Add,
             a: r,
             b: m,
             d: r,
         });
         // `e * 2^-23` is exactly `k`.
-        for op in
-            cast_lanes(crate::ir::DType::I32, crate::ir::DType::F32, e, cc, p).unwrap_or_default()
+        for op in cast_lanes(crate::dtype::DType::I32, crate::dtype::DType::F32, e, cc, p)
+            .unwrap_or_default()
         {
             role.push(op);
         }
-        role.push(MirOp::LaneConst {
+        role.push(Op::LaneConst {
             lreg: p,
             bits: TWO_M23,
         });
-        role.push(MirOp::BinarySfp {
+        role.push(Op::BinarySfp {
             op: BinarySfpOp::Mul,
             a: cc,
             b: p,
             d: cc,
         });
-        role.push(MirOp::LaneConst {
+        role.push(Op::LaneConst {
             lreg: p,
             bits: std::f32::consts::LOG2_E.to_bits(),
         });
-        role.push(MirOp::BinarySfp {
+        role.push(Op::BinarySfp {
             op: BinarySfpOp::Mul,
             a: r,
             b: p,
             d: r,
         });
-        role.push(MirOp::BinarySfp {
+        role.push(Op::BinarySfp {
             op: BinarySfpOp::Add,
             a: cc,
             b: r,
             d: cc,
         });
-        role.push(MirOp::Sfpstore {
+        role.push(Op::Sfpstore {
             lreg: cc,
             reg: out,
             at: row,
@@ -8125,13 +8144,13 @@ fn log2_body(
 ///
 /// `la` is the input and lane 1 the result; the other six lanes are scratch.
 fn sin_cos_body(
-    role: &mut Vec<MirOp>,
+    role: &mut Vec<Op>,
     src: Dst,
     out: Dst,
     rows: &[u32],
     la: LReg,
     cos: bool,
-    dtype: crate::ir::DType,
+    dtype: crate::dtype::DType,
 ) -> Result<(), ttStatus> {
     const MAGIC: f32 = 12_582_912.0;
     const SIN: [f32; 5] = [
@@ -8150,180 +8169,193 @@ fn sin_cos_body(
     ];
     let pio2_hi = f32::from_bits((std::f64::consts::FRAC_PI_2 as f32).to_bits() & !0xfff);
     let pio2_lo = (std::f64::consts::FRAC_PI_2 - f64::from(pio2_hi)) as f32;
-    let zero = LReg(tt_isa::arch::blackhole::sfpu::LREG_ZERO as u16);
-    let (n, nf, s, r, rest, tmp) = (LReg(2), LReg(3), LReg(4), LReg(5), LReg(6), LReg(7));
+    let zero = LRegId(tt_isa::arch::blackhole::sfpu::LREG_ZERO as u16);
+    let (n, nf, s, r, rest, tmp) = (
+        LRegId(2),
+        LRegId(3),
+        LRegId(4),
+        LRegId(5),
+        LRegId(6),
+        LRegId(7),
+    );
     debug_assert!(la.0 < 2, "the body's scratch lanes start at 2");
     for &row in rows {
-        role.push(MirOp::Sfpload {
+        role.push(Op::Sfpload {
             lreg: la,
             reg: src,
             at: row,
             dtype,
         });
         // `t = x 2/pi + magic`, `nf = t - magic`: `nf` is the rounded count.
-        role.push(MirOp::LaneConst {
+        role.push(Op::LaneConst {
             lreg: tmp,
             bits: std::f32::consts::FRAC_2_PI.to_bits(),
         });
-        role.push(MirOp::BinarySfp {
+        role.push(Op::BinarySfp {
             op: BinarySfpOp::Mul,
             a: la,
             b: tmp,
             d: nf,
         });
-        role.push(MirOp::LaneConst {
+        role.push(Op::LaneConst {
             lreg: tmp,
             bits: MAGIC.to_bits(),
         });
-        role.push(MirOp::BinarySfp {
+        role.push(Op::BinarySfp {
             op: BinarySfpOp::Add,
             a: nf,
             b: tmp,
             d: nf,
         });
-        role.push(MirOp::BinarySfp {
+        role.push(Op::BinarySfp {
             op: BinarySfpOp::Sub,
             a: nf,
             b: tmp,
             d: nf,
         });
         // `n = (i32)nf`, kept for the quadrant.
-        for op in cast_lanes(crate::ir::DType::F32, crate::ir::DType::I32, nf, n, rest)? {
+        for op in cast_lanes(
+            crate::dtype::DType::F32,
+            crate::dtype::DType::I32,
+            nf,
+            n,
+            rest,
+        )? {
             role.push(op);
         }
         // `r = x - nf hi - nf lo`, the two-limb `pi/2` so `|r| <= pi/4`.
-        role.push(MirOp::LaneConst {
+        role.push(Op::LaneConst {
             lreg: tmp,
             bits: pio2_hi.to_bits(),
         });
-        role.push(MirOp::BinarySfp {
+        role.push(Op::BinarySfp {
             op: BinarySfpOp::Mul,
             a: nf,
             b: tmp,
             d: rest,
         });
-        role.push(MirOp::BinarySfp {
+        role.push(Op::BinarySfp {
             op: BinarySfpOp::Sub,
             a: la,
             b: rest,
             d: r,
         });
-        role.push(MirOp::LaneConst {
+        role.push(Op::LaneConst {
             lreg: tmp,
             bits: pio2_lo.to_bits(),
         });
-        role.push(MirOp::BinarySfp {
+        role.push(Op::BinarySfp {
             op: BinarySfpOp::Mul,
             a: nf,
             b: tmp,
             d: rest,
         });
-        role.push(MirOp::BinarySfp {
+        role.push(Op::BinarySfp {
             op: BinarySfpOp::Sub,
             a: r,
             b: rest,
             d: r,
         });
-        role.push(MirOp::BinarySfp {
+        role.push(Op::BinarySfp {
             op: BinarySfpOp::Mul,
             a: r,
             b: r,
             d: s,
         });
         // `sin_core` (`rest`), then `sin_r = r sin_core` back into `rest`.
-        role.push(MirOp::LaneConst {
+        role.push(Op::LaneConst {
             lreg: rest,
             bits: SIN[4].to_bits(),
         });
         for coeff in SIN[..4].iter().rev() {
-            role.push(MirOp::BinarySfp {
+            role.push(Op::BinarySfp {
                 op: BinarySfpOp::Mul,
                 a: rest,
                 b: s,
                 d: tmp,
             });
-            role.push(MirOp::LaneConst {
+            role.push(Op::LaneConst {
                 lreg: nf,
                 bits: coeff.to_bits(),
             });
-            role.push(MirOp::BinarySfp {
+            role.push(Op::BinarySfp {
                 op: BinarySfpOp::Add,
                 a: tmp,
                 b: nf,
                 d: rest,
             });
         }
-        role.push(MirOp::BinarySfp {
+        role.push(Op::BinarySfp {
             op: BinarySfpOp::Mul,
             a: rest,
             b: s,
             d: tmp,
         });
-        role.push(MirOp::LaneConst {
+        role.push(Op::LaneConst {
             lreg: nf,
             bits: 1.0f32.to_bits(),
         });
-        role.push(MirOp::BinarySfp {
+        role.push(Op::BinarySfp {
             op: BinarySfpOp::Add,
             a: tmp,
             b: nf,
             d: rest,
         });
-        role.push(MirOp::BinarySfp {
+        role.push(Op::BinarySfp {
             op: BinarySfpOp::Mul,
             a: r,
             b: rest,
             d: rest,
         });
         // `cos_core` (`tmp`, with `la` as its scratch): `n` is still live here.
-        role.push(MirOp::LaneConst {
+        role.push(Op::LaneConst {
             lreg: tmp,
             bits: COS[4].to_bits(),
         });
         for coeff in COS[..4].iter().rev() {
-            role.push(MirOp::BinarySfp {
+            role.push(Op::BinarySfp {
                 op: BinarySfpOp::Mul,
                 a: tmp,
                 b: s,
                 d: la,
             });
-            role.push(MirOp::LaneConst {
+            role.push(Op::LaneConst {
                 lreg: nf,
                 bits: coeff.to_bits(),
             });
-            role.push(MirOp::BinarySfp {
+            role.push(Op::BinarySfp {
                 op: BinarySfpOp::Add,
                 a: la,
                 b: nf,
                 d: tmp,
             });
         }
-        role.push(MirOp::BinarySfp {
+        role.push(Op::BinarySfp {
             op: BinarySfpOp::Mul,
             a: tmp,
             b: s,
             d: la,
         });
-        role.push(MirOp::LaneConst {
+        role.push(Op::LaneConst {
             lreg: nf,
             bits: 1.0f32.to_bits(),
         });
-        role.push(MirOp::BinarySfp {
+        role.push(Op::BinarySfp {
             op: BinarySfpOp::Add,
             a: la,
             b: nf,
             d: tmp,
         });
         // The quadrant: `q = n & 3` in `r`, `low = q & 1` in `n`, `odd` in `nf`.
-        role.push(MirOp::LaneConst { lreg: nf, bits: 3 });
-        role.push(MirOp::BinarySfp {
+        role.push(Op::LaneConst { lreg: nf, bits: 3 });
+        role.push(Op::BinarySfp {
             op: BinarySfpOp::BitAnd,
             a: n,
             b: nf,
             d: r,
         });
-        role.push(MirOp::LaneConst { lreg: nf, bits: 1 });
-        role.push(MirOp::BinarySfp {
+        role.push(Op::LaneConst { lreg: nf, bits: 1 });
+        role.push(Op::BinarySfp {
             op: BinarySfpOp::BitAnd,
             a: r,
             b: nf,
@@ -8335,25 +8367,25 @@ fn sin_cos_body(
         // destination, so `q` is copied into `n` first rather than added in
         // place.
         if cos {
-            role.push(MirOp::LaneConst { lreg: la, bits: 1 });
-            role.push(MirOp::BinarySfp {
+            role.push(Op::LaneConst { lreg: la, bits: 1 });
+            role.push(Op::BinarySfp {
                 op: BinarySfpOp::IAdd,
                 a: r,
                 b: la,
                 d: n,
             });
         } else {
-            role.push(MirOp::SfpMov { a: r, d: n });
+            role.push(Op::SfpMov { a: r, d: n });
         }
-        role.push(MirOp::LaneConst { lreg: la, bits: 1 });
-        role.push(MirOp::BinarySfp {
+        role.push(Op::LaneConst { lreg: la, bits: 1 });
+        role.push(Op::BinarySfp {
             op: BinarySfpOp::Shr,
             a: n,
             b: la,
             d: n,
         });
-        role.push(MirOp::LaneConst { lreg: la, bits: 1 });
-        role.push(MirOp::BinarySfp {
+        role.push(Op::LaneConst { lreg: la, bits: 1 });
+        role.push(Op::BinarySfp {
             op: BinarySfpOp::BitAnd,
             a: n,
             b: la,
@@ -8363,18 +8395,18 @@ fn sin_cos_body(
         // `base = odd ? odd_core: even_core`, then `out = neg ? -base: base`.
         let (odd_core, even_core) = if cos { (rest, tmp) } else { (tmp, rest) };
         sfp_select(role, nf, odd_core, even_core, r);
-        role.push(MirOp::LaneConst {
+        role.push(Op::LaneConst {
             lreg: la,
             bits: (-1.0f32).to_bits(),
         });
-        role.push(MirOp::BinarySfp {
+        role.push(Op::BinarySfp {
             op: BinarySfpOp::Mul,
             a: r,
             b: la,
             d: s,
         });
         sfp_select(role, n, s, r, r);
-        role.push(MirOp::Sfpstore {
+        role.push(Op::Sfpstore {
             lreg: r,
             reg: out,
             at: row,
@@ -8402,52 +8434,52 @@ fn sin_cos_body(
 ///
 /// The shift amount is a lane here because this IR's `SFPSHFT` carries it in
 /// `VC`; tt-metal uses the same instruction's immediate-argument form.
-fn mul_int_body(role: &mut Vec<MirOp>) {
+fn mul_int_body(role: &mut Vec<Op>) {
     const SHFT_ARITHMETIC: u32 = 2;
     const IADD_CC_NONE: u32 = 4;
-    let a = LReg(0);
-    let amount = LReg(1);
-    let b = LReg(2);
-    let cross1 = LReg(3);
-    let lo = LReg(4);
-    let hi = LReg(5);
-    let b_shifted = LReg(6);
-    let cross0 = LReg(7);
-    role.push(MirOp::LaneConst {
+    let a = LRegId(0);
+    let amount = LRegId(1);
+    let b = LRegId(2);
+    let cross1 = LRegId(3);
+    let lo = LRegId(4);
+    let hi = LRegId(5);
+    let b_shifted = LRegId(6);
+    let cross0 = LRegId(7);
+    role.push(Op::LaneConst {
         lreg: amount,
         bits: (-23i32) as u32,
     });
-    role.push(MirOp::SfpShft {
+    role.push(Op::SfpShft {
         mod1: SHFT_ARITHMETIC,
         amount,
         a,
         d: cross1,
     });
-    role.push(MirOp::SfpShft {
+    role.push(Op::SfpShft {
         mod1: SHFT_ARITHMETIC,
         amount,
         a: b,
         d: b_shifted,
     });
-    role.push(MirOp::SfpMul24 {
+    role.push(Op::SfpMul24 {
         upper: false,
         a,
         b,
         d: lo,
     });
-    role.push(MirOp::SfpMul24 {
+    role.push(Op::SfpMul24 {
         upper: true,
         a,
         b,
         d: hi,
     });
-    role.push(MirOp::SfpMul24 {
+    role.push(Op::SfpMul24 {
         upper: false,
         a: cross1,
         b,
         d: cross0,
     });
-    role.push(MirOp::SfpMul24 {
+    role.push(Op::SfpMul24 {
         upper: false,
         a,
         b: b_shifted,
@@ -8457,29 +8489,29 @@ fn mul_int_body(role: &mut Vec<MirOp>) {
     // CC_NONE)`); the lane form is used rather than `BinarySfp`'s `IAdd`
     // because that one moves `b` into `d` first, which would destroy `a` when
     // `d` names it.
-    role.push(MirOp::SfpIadd {
+    role.push(Op::SfpIadd {
         imm: 0,
         a: cross0,
         d: hi,
         mod1: IADD_CC_NONE,
     });
-    role.push(MirOp::SfpIadd {
+    role.push(Op::SfpIadd {
         imm: 0,
         a: cross1,
         d: hi,
         mod1: IADD_CC_NONE,
     });
-    role.push(MirOp::LaneConst {
+    role.push(Op::LaneConst {
         lreg: b_shifted,
         bits: 23,
     });
-    role.push(MirOp::SfpShft {
+    role.push(Op::SfpShft {
         mod1: SHFT_ARITHMETIC,
         amount: b_shifted,
         a: hi,
         d: hi,
     });
-    role.push(MirOp::SfpIadd {
+    role.push(Op::SfpIadd {
         imm: 0,
         a: hi,
         d: lo,
@@ -8501,7 +8533,7 @@ fn mul_int_body(role: &mut Vec<MirOp>) {
 /// left in lane 3. Lanes 2..7 are scratch, and the hardware's own `1.0` is read
 /// where a constant is needed (`LREG_ONE`); zero, 2^31, 2^33 and the shift
 /// amounts are `SFPLOADI`s, since a `Compare` reads two work lanes.
-fn mod_body(role: &mut Vec<MirOp>) {
+fn mod_body(role: &mut Vec<Op>) {
     // Mode words from the vendored `sfpi_constants.h` (Blackhole).
     const IADD_ARG_IMM: u32 = 1;
     const IADD_CC_NONE: u32 = 4;
@@ -8510,22 +8542,22 @@ fn mod_body(role: &mut Vec<MirOp>) {
     /// `MantissaMode::FractionOnly` (`SFPEXMAN_MOD1_PAD9`).
     const EXMAN_FRACTION_ONLY: u32 = 1;
     const STOCHRND_FP32_TO_UINT16: u32 = 6;
-    let one = LReg(tt_isa::arch::blackhole::sfpu::LREG_ONE as u16);
+    let one = LRegId(tt_isa::arch::blackhole::sfpu::LREG_ONE as u16);
     // The lanes the body names. `a` stays untouched to the end: the sign of
     // the dividend is the sign of the result.
-    let a = LReg(0);
-    let b = LReg(1);
-    let p = LReg(2);
-    let x = LReg(3);
-    let y = LReg(4);
-    let s = LReg(5);
-    let t = LReg(6);
-    let u = LReg(7);
+    let a = LRegId(0);
+    let b = LRegId(1);
+    let p = LRegId(2);
+    let x = LRegId(3);
+    let y = LRegId(4);
+    let s = LRegId(5);
+    let t = LRegId(6);
+    let u = LRegId(7);
 
     // |a| and |b| in two's complement. `INT_MIN` keeps its `0x8000_0000`,
     // which the sign-magnitude cast below reads as `-0.0`.
-    role.push(MirOp::SfpAbs { mod1: 0, a, d: p });
-    role.push(MirOp::SfpAbs {
+    role.push(Op::SfpAbs { mod1: 0, a, d: p });
+    role.push(Op::SfpAbs {
         mod1: 0,
         a: b,
         d: b,
@@ -8533,21 +8565,21 @@ fn mod_body(role: &mut Vec<MirOp>) {
     // The magnitudes as FP32. The cast reads the bits as a sign-magnitude
     // integer, so a magnitude of 2^31 becomes `-0.0`; the compare is
     // sign-magnitude too (`-0.0 < +0.0`), so that lane is replaced by 2^31.
-    role.push(MirOp::SfpCast {
+    role.push(Op::SfpCast {
         mod1: CAST_SM32_TO_FP32_RNE,
         a: p,
         d: x,
     });
-    role.push(MirOp::SfpCast {
+    role.push(Op::SfpCast {
         mod1: CAST_SM32_TO_FP32_RNE,
         a: b,
         d: y,
     });
-    role.push(MirOp::LaneConst {
+    role.push(Op::LaneConst {
         lreg: s,
         bits: 2147483648.0f32.to_bits(),
     });
-    role.push(MirOp::LaneConst { lreg: u, bits: 0 });
+    role.push(Op::LaneConst { lreg: u, bits: 0 });
     sfp_lt(role, x, u, t);
     sfp_select(role, t, s, x, x);
     sfp_lt(role, y, u, t);
@@ -8556,24 +8588,24 @@ fn mod_body(role: &mut Vec<MirOp>) {
     // which is `e = 1 - b * inv` and `inv = e * inv + inv`. The negated product
     // is a complement-sign move into a lane of its own: `SFPMAD` has no mode
     // that negates the product.
-    role.push(MirOp::SfpArecip {
+    role.push(Op::SfpArecip {
         mod1: 0,
         a: y,
         d: s,
     });
-    role.push(MirOp::UnarySfp {
+    role.push(Op::UnarySfp {
         op: UnarySfpOp::Neg,
         a: s,
         d: t,
     });
-    role.push(MirOp::SfpMad {
+    role.push(Op::SfpMad {
         mod1: 0,
         a: t,
         b: y,
         c: one,
         d: t,
     });
-    role.push(MirOp::SfpMad {
+    role.push(Op::SfpMad {
         mod1: 0,
         a: t,
         b: s,
@@ -8582,38 +8614,38 @@ fn mod_body(role: &mut Vec<MirOp>) {
     });
     // `q = a * inv + 2^33`: the alignment factor puts the quotient in the
     // mantissa's top bits, which `SFPEXMAN` then extracts as an integer.
-    role.push(MirOp::LaneConst {
+    role.push(Op::LaneConst {
         lreg: t,
         bits: 8589934592.0f32.to_bits(),
     });
-    role.push(MirOp::SfpMad {
+    role.push(Op::SfpMad {
         mod1: 0,
         a: x,
         b: s,
         c: t,
         d: u,
     });
-    role.push(MirOp::SfpExman {
+    role.push(Op::SfpExman {
         mod1: EXMAN_FRACTION_ONLY,
         a: u,
         d: u,
     });
     // `qb = (q << 10) * b` in the low 23 bits of the product, then the
     // approximate remainder `r = a - qb`.
-    role.push(MirOp::SfpMul24 {
+    role.push(Op::SfpMul24 {
         upper: false,
         a: u,
         b,
         d: t,
     });
-    role.push(MirOp::LaneConst { lreg: x, bits: 10 });
-    role.push(MirOp::SfpShft {
+    role.push(Op::LaneConst { lreg: x, bits: 10 });
+    role.push(Op::SfpShft {
         mod1: SHFT_ARITHMETIC,
         amount: x,
         a: t,
         d: t,
     });
-    role.push(MirOp::BinarySfp {
+    role.push(Op::BinarySfp {
         op: BinarySfpOp::ISub,
         a: p,
         b: t,
@@ -8622,69 +8654,69 @@ fn mod_body(role: &mut Vec<MirOp>) {
     // The correction the reciprocal's error left: `|r| / b` rounded to a
     // 16-bit integer, multiplied back out as a 32-bit product assembled from
     // two 23-bit halves and `b >> 23`.
-    role.push(MirOp::SfpAbs {
+    role.push(Op::SfpAbs {
         mod1: 0,
         a: t,
         d: x,
     });
-    role.push(MirOp::SfpCast {
+    role.push(Op::SfpCast {
         mod1: CAST_SM32_TO_FP32_RNE,
         a: x,
         d: x,
     });
-    role.push(MirOp::BinarySfp {
+    role.push(Op::BinarySfp {
         op: BinarySfpOp::Mul,
         a: x,
         b: s,
         d: x,
     });
-    role.push(MirOp::SfpStochRnd {
+    role.push(Op::SfpStochRnd {
         mod1: STOCHRND_FP32_TO_UINT16,
         a: x,
         d: y,
     });
-    role.push(MirOp::SfpMul24 {
+    role.push(Op::SfpMul24 {
         upper: false,
         a: y,
         b,
         d: p,
     });
-    role.push(MirOp::SfpMul24 {
+    role.push(Op::SfpMul24 {
         upper: true,
         a: y,
         b,
         d: x,
     });
-    role.push(MirOp::LaneConst {
+    role.push(Op::LaneConst {
         lreg: s,
         bits: (-23i32) as u32,
     });
-    role.push(MirOp::SfpShft {
+    role.push(Op::SfpShft {
         mod1: SHFT_ARITHMETIC,
         amount: s,
         a: b,
         d: u,
     });
-    role.push(MirOp::SfpMul24 {
+    role.push(Op::SfpMul24 {
         upper: false,
         a: y,
         b: u,
         d: u,
     });
-    role.push(MirOp::BinarySfp {
+    role.push(Op::BinarySfp {
         op: BinarySfpOp::IAdd,
         a: x,
         b: u,
         d: u,
     });
-    role.push(MirOp::LaneConst { lreg: s, bits: 23 });
-    role.push(MirOp::SfpShft {
+    role.push(Op::LaneConst { lreg: s, bits: 23 });
+    role.push(Op::SfpShft {
         mod1: SHFT_ARITHMETIC,
         amount: s,
         a: u,
         d: u,
     });
-    role.push(MirOp::BinarySfp {
+    role.push(Op::BinarySfp {
         op: BinarySfpOp::IAdd,
         a: p,
         b: u,
@@ -8692,29 +8724,29 @@ fn mod_body(role: &mut Vec<MirOp>) {
     });
     // `signed_tmp = (tmp ^ r_sign) - r_sign`, with the arithmetic shift's
     // `0`/`-1` mask, then `r -= signed_tmp`.
-    role.push(MirOp::LaneConst {
+    role.push(Op::LaneConst {
         lreg: s,
         bits: (-31i32) as u32,
     });
-    role.push(MirOp::SfpShft {
+    role.push(Op::SfpShft {
         mod1: SHFT_ARITHMETIC,
         amount: s,
         a: t,
         d: x,
     });
-    role.push(MirOp::BinarySfp {
+    role.push(Op::BinarySfp {
         op: BinarySfpOp::BitXor,
         a: u,
         b: x,
         d: u,
     });
-    role.push(MirOp::BinarySfp {
+    role.push(Op::BinarySfp {
         op: BinarySfpOp::ISub,
         a: u,
         b: x,
         d: x,
     });
-    role.push(MirOp::BinarySfp {
+    role.push(Op::BinarySfp {
         op: BinarySfpOp::ISub,
         a: t,
         b: x,
@@ -8723,22 +8755,22 @@ fn mod_body(role: &mut Vec<MirOp>) {
     // Clamp into `[0, b)`: `if (r < 0 && (r - 1) < 0) r += b; else if (r >= b)
     // r -= b;`. The second test sees the `r` the first branch may have
     // updated, exactly as `v_elseif` does.
-    role.push(MirOp::LaneConst { lreg: u, bits: 0 });
+    role.push(Op::LaneConst { lreg: u, bits: 0 });
     sfp_lt(role, x, u, y);
-    role.push(MirOp::SfpIadd {
+    role.push(Op::SfpIadd {
         imm: (-1i32 & 0xfff) as u32,
         a: x,
         d: s,
         mod1: IADD_ARG_IMM | IADD_CC_NONE,
     });
     sfp_lt(role, s, u, u);
-    role.push(MirOp::BinarySfp {
+    role.push(Op::BinarySfp {
         op: BinarySfpOp::BitAnd,
         a: y,
         b: u,
         d: y,
     });
-    role.push(MirOp::BinarySfp {
+    role.push(Op::BinarySfp {
         op: BinarySfpOp::IAdd,
         a: x,
         b,
@@ -8746,7 +8778,7 @@ fn mod_body(role: &mut Vec<MirOp>) {
     });
     sfp_select(role, y, s, x, x);
     sfp_ge(role, x, b, y);
-    role.push(MirOp::BinarySfp {
+    role.push(Op::BinarySfp {
         op: BinarySfpOp::ISub,
         a: x,
         b,
@@ -8755,10 +8787,10 @@ fn mod_body(role: &mut Vec<MirOp>) {
     sfp_select(role, y, s, x, x);
     // `fmod`'s sign: the result has the dividend's sign (`checked_rem`'s,
     // RISC-V's `rem`).
-    role.push(MirOp::LaneConst { lreg: s, bits: 0 });
+    role.push(Op::LaneConst { lreg: s, bits: 0 });
     sfp_lt(role, a, s, y);
-    role.push(MirOp::LaneConst { lreg: t, bits: 0 });
-    role.push(MirOp::BinarySfp {
+    role.push(Op::LaneConst { lreg: t, bits: 0 });
+    role.push(Op::BinarySfp {
         op: BinarySfpOp::ISub,
         a: t,
         b: x,
@@ -9054,7 +9086,14 @@ fn param_elements(k: &Kernel, param: OpId) -> Option<u64> {
 /// expression over a loop induction whose trip count is known: the induction
 /// runs `0..trips`, so the bound is the trip count times its step. A bound that
 /// does not fold is left to the runtime and counted, never guessed.
-pub(crate) fn check_param_pages(k: &Kernel) -> Result<(), ttStatus> {
+impl Kernel {
+    /// Check every parameter page index.
+    pub fn check_param_pages(&self) -> Result<(), ttStatus> {
+        check_param_pages_of(self)
+    }
+}
+
+fn check_param_pages_of(k: &Kernel) -> Result<(), ttStatus> {
     /// An interval, and whether it is the expression's exact reachable set.
     ///
     /// A refusal needs `exact`. An over-approximation whose end crosses the
@@ -9373,7 +9412,7 @@ pub(crate) fn check_param_pages(k: &Kernel) -> Result<(), ttStatus> {
     fn guards_of(k: &Kernel, loops: &[OpId]) -> Vec<(BOp, OpId, OpId)> {
         let mut out = Vec::new();
         for loop_op in loops {
-            let Op::Loop { bound, .. } = *k.at(*loop_op) else {
+            let Op::VirtLoop { bound, .. } = *k.at(*loop_op) else {
                 continue;
             };
             let cond = match *k.at(bound) {
@@ -9410,7 +9449,7 @@ pub(crate) fn check_param_pages(k: &Kernel) -> Result<(), ttStatus> {
         };
         let mut induction: BTreeMap<OpId, Iv> = BTreeMap::new();
         for loop_op in loops {
-            let Op::Loop { bound, .. } = *k.at(*loop_op) else {
+            let Op::VirtLoop { bound, .. } = *k.at(*loop_op) else {
                 continue;
             };
             // A loop's trip index is in `0..trips-1`. A literal bound is the
@@ -9542,7 +9581,7 @@ pub(crate) fn check_param_pages(k: &Kernel) -> Result<(), ttStatus> {
                 } else {
                     continue;
                 };
-                let moved = match crate::ir::access_shape(shape)? {
+                let moved = match crate::dtype::access_shape(shape)? {
                     RegShape::Tile => 1,
                     RegShape::Block { m, n } => i64::from(m) * i64::from(n),
                     // A row or column index names a row inside a page, not a
@@ -9557,7 +9596,7 @@ pub(crate) fn check_param_pages(k: &Kernel) -> Result<(), ttStatus> {
                 shape,
                 ..
             } if k.is_param(buffer) => {
-                let moved = match crate::ir::access_shape(shape)? {
+                let moved = match crate::dtype::access_shape(shape)? {
                     RegShape::Tile => 1,
                     RegShape::Block { m, n } => i64::from(m) * i64::from(n),
                     _ => continue,
@@ -9670,6 +9709,7 @@ fn strip_blocks(k: &Kernel, banks: u32) -> Result<(Option<Kernel>, Strips), ttSt
     for (at, slot) in edits {
         let id = rewritten.insert_before(
             at,
+            OpKind::Virtual,
             Op::Const {
                 dtype: DType::I32,
                 bits: slot,
@@ -9743,7 +9783,7 @@ fn copy_to(
     plan: &Plan,
     param: &BTreeMap<OpId, u32>,
     loops: &[OpId],
-    m: &mut MachineKernel,
+    m: &mut Kernel,
     core: Core,
     _at: OpId,
     dst: OpId,
@@ -9782,7 +9822,7 @@ fn copy_to(
     // dtype's unit is `elements * bytes` even when the unit is a row run, which
     // has no `RegShape` of its own.
     let bytes = if dtype.is_packed() {
-        crate::ir::unit_of(access, dtype)?.2
+        crate::dtype::unit_of(access, dtype)?.2
     } else {
         (access[0] * access[1])
             .checked_mul(dtype.bytes())
@@ -9808,7 +9848,7 @@ fn copy_to(
     // A row unit is narrower than the parameter's page, so the copy gathers it
     // from (or scatters it to) the two face rows it occupies. See
     // [`narrow_pair`].
-    let unit = crate::ir::access_shape(access)?;
+    let unit = crate::dtype::access_shape(access)?;
     let page_shape = match *k.at(buffer) {
         Op::Cb { page, .. } => page,
         _ => {
@@ -9820,7 +9860,7 @@ fn copy_to(
             return Err(ttStatus::TT_ERROR_NOT_A_BUFFER);
         }
     };
-    let (page_unit, _, page_bytes) = crate::ir::unit_of(page_shape, dtype)?;
+    let (page_unit, _, page_bytes) = crate::dtype::unit_of(page_shape, dtype)?;
     let block = *plan
         .arg_block
         .get(index as usize)
@@ -9879,7 +9919,7 @@ fn copy_to(
     // gets. See [`span_cond`].
     let inside = span_cond(k, &plan, &param, &loops, &m.cbs, &mut ops, &mut pool, span)?;
     if let Some(cond) = inside {
-        ops.push(MirOp::IfNonZero { cond });
+        ops.push(Op::IfNonZero { cond });
         pool.give(cond);
     }
     let value = pool.take()?;
@@ -10004,11 +10044,11 @@ fn copy_to(
                     &m.cbs,
                 )?;
                 let scale = pool.take()?;
-                ops.push(MirOp::Li {
+                ops.push(Op::Li {
                     reg: scale,
                     value: page_bytes,
                 });
-                ops.push(MirOp::IArith {
+                ops.push(Op::IArith {
                     op: IOp::Mul,
                     d: off,
                     a: off,
@@ -10043,31 +10083,31 @@ fn copy_to(
         let (counter, _) = *MOVER_PAIRS
             .get(loops.len())
             .ok_or(ttStatus::TT_TODO_LOOP_DEPTH)?;
-        ops.push(MirOp::Loop { count: lanes });
+        ops.push(Op::Loop { count: lanes });
         // This lane's base: the index page's element, in units of the access.
         let base = pool.take()?;
         let scale = pool.take()?;
-        ops.push(MirOp::Li {
+        ops.push(Op::Li {
             reg: base,
             value: page,
         });
-        ops.push(MirOp::Li {
+        ops.push(Op::Li {
             reg: scale,
             value: el,
         });
-        ops.push(MirOp::IArith {
+        ops.push(Op::IArith {
             op: IOp::Mul,
             d: scale,
             a: counter,
             b: scale,
         });
-        ops.push(MirOp::IArith {
+        ops.push(Op::IArith {
             op: IOp::Add,
             d: base,
             a: base,
             b: scale,
         });
-        ops.push(MirOp::Lw {
+        ops.push(Op::Lw {
             reg: value,
             base,
             at: 0,
@@ -10105,11 +10145,11 @@ fn copy_to(
                 None, planned,
             )?;
         }
-        ops.push(MirOp::EndLoop);
+        ops.push(Op::EndLoop);
     }
     pool.give(value);
     if inside.is_some() {
-        ops.push(MirOp::EndIf);
+        ops.push(Op::EndIf);
     }
     for op in ops {
         m.push(core, op);
@@ -10144,7 +10184,7 @@ fn strip_to(
     plan: &Plan,
     param: &BTreeMap<OpId, u32>,
     loops: &[OpId],
-    m: &mut MachineKernel,
+    m: &mut Kernel,
     strip: &Strip,
     access: [Dim; 2],
 ) -> Result<(), ttStatus> {
@@ -10162,7 +10202,7 @@ fn strip_to(
         _ => return Err(ttStatus::TT_ERROR_NOT_A_BUFFER),
     };
     let (_, _, page_bytes) = unit_of(page, dtype)?;
-    let bytes = crate::ir::unit_of(access, dtype)?.2;
+    let bytes = crate::dtype::unit_of(access, dtype)?.2;
     if bytes != page_bytes {
         // A strip moves whole pages; a narrower access is not a long request.
         return Err(crate::status::internal_bug(
@@ -10202,11 +10242,11 @@ fn strip_to(
             // request of `pages` pages reads the run.
             let value = pool.take()?;
             let step = pool.take()?;
-            ops.push(MirOp::Li {
+            ops.push(Op::Li {
                 reg: step,
                 value: channel + at * strip.layout.banks,
             });
-            ops.push(MirOp::IArith {
+            ops.push(Op::IArith {
                 op: IOp::Add,
                 d: value,
                 a: first,
@@ -10246,8 +10286,8 @@ fn span_cond(
     plan: &Plan,
     param: &BTreeMap<OpId, u32>,
     loops: &[OpId],
-    cbs: &crate::slab::Slab<Cb, crate::mir::CbInfo>,
-    ops: &mut Vec<MirOp>,
+    cbs: &crate::slab::Slab<Cb, crate::kernel::CbInfo>,
+    ops: &mut Vec<Op>,
     pool: &mut Pool,
     span: Span,
 ) -> Result<Option<u8>, ttStatus> {
@@ -10257,7 +10297,7 @@ fn span_cond(
             continue;
         };
         let mine = pool.take()?;
-        ops.push(MirOp::LoadCoord { reg: mine, axis });
+        ops.push(Op::LoadCoord { reg: mine, axis });
         match extent {
             Extent::Whole => unreachable!("a whole extent is skipped"),
             Extent::At(v) => {
@@ -10274,7 +10314,7 @@ fn span_cond(
                     plan,
                     cbs,
                 )?;
-                ops.push(MirOp::IArith {
+                ops.push(Op::IArith {
                     op: IOp::Eq,
                     d: mine,
                     a: mine,
@@ -10298,14 +10338,14 @@ fn span_cond(
                     cbs,
                 )?;
                 let below = pool.take()?;
-                ops.push(MirOp::IArith {
+                ops.push(Op::IArith {
                     op: IOp::Slt,
                     d: below,
                     a: mine,
                     b: bound,
                 });
                 pool.give(bound);
-                ops.push(MirOp::IArith {
+                ops.push(Op::IArith {
                     op: IOp::Eq,
                     d: below,
                     a: below,
@@ -10326,21 +10366,21 @@ fn span_cond(
                     cbs,
                 )?;
                 let above = pool.take()?;
-                ops.push(MirOp::IArith {
+                ops.push(Op::IArith {
                     op: IOp::Slt,
                     d: above,
                     a: mine,
                     b: bound,
                 });
                 pool.give(bound);
-                ops.push(MirOp::IArith {
+                ops.push(Op::IArith {
                     op: IOp::And,
                     d: below,
                     a: below,
                     b: above,
                 });
                 pool.give(above);
-                ops.push(MirOp::IArith {
+                ops.push(Op::IArith {
                     op: IOp::Add,
                     d: mine,
                     a: below,
@@ -10350,7 +10390,7 @@ fn span_cond(
             }
         }
         if let Some(acc) = cond {
-            ops.push(MirOp::IArith {
+            ops.push(Op::IArith {
                 op: IOp::And,
                 d: acc,
                 a: acc,
@@ -10366,14 +10406,14 @@ fn span_cond(
 
 /// The byte offsets of an `expand` site's words.
 ///
-/// The first four are the protocol ([`crate::mir::McastSite`]); the rest is the
+/// The first four are the protocol ([`crate::kernel::McastSite`]); the rest is the
 /// geometry, spilled because a mover has six registers and a span has more
 /// terms than that. The fold is once per page — a 2 KiB multicast — so a dozen
 /// L1 words cost nothing against it.
-const SITE_ARRIVE: u32 = crate::mir::McastSite { base: 0 }.data();
-const SITE_CREDIT: u32 = crate::mir::McastSite { base: 0 }.credit();
-const SITE_RET: u32 = crate::mir::McastSite { base: 0 }.ret();
-const SITE_ONE: u32 = crate::mir::McastSite { base: 0 }.one();
+const SITE_ARRIVE: u32 = crate::kernel::McastSite { base: 0 }.data();
+const SITE_CREDIT: u32 = crate::kernel::McastSite { base: 0 }.credit();
+const SITE_RET: u32 = crate::kernel::McastSite { base: 0 }.ret();
+const SITE_ONE: u32 = crate::kernel::McastSite { base: 0 }.one();
 const SITE_MY_X: u32 = 32;
 const SITE_MY_Y: u32 = 36;
 const SITE_LO_X: u32 = 40;
@@ -10414,16 +10454,16 @@ const SITE_GOT: u32 = 24;
 const SITE_DONE: u32 = 28;
 const SITE_TRIP: u32 = 92;
 
-fn store_at(ops: &mut Vec<MirOp>, base: u8, at: u32, value: u8) {
-    ops.push(MirOp::Sw {
+fn store_at(ops: &mut Vec<Op>, base: u8, at: u32, value: u8) {
+    ops.push(Op::Sw {
         value,
         base,
         at: at as i32,
     });
 }
 
-fn load_at(ops: &mut Vec<MirOp>, dest: u8, base: u8, at: u32) {
-    ops.push(MirOp::Lw {
+fn load_at(ops: &mut Vec<Op>, dest: u8, base: u8, at: u32) {
+    ops.push(Op::Lw {
         reg: dest,
         base,
         at: at as i32,
@@ -10435,49 +10475,49 @@ fn load_at(ops: &mut Vec<MirOp>, dest: u8, base: u8, at: u32) {
 /// shift rather than by multiply because its stride is the sixteen columns a
 /// Blackhole can address.
 fn packed_corner(
-    ops: &mut Vec<MirOp>,
+    ops: &mut Vec<Op>,
     pool: &mut Pool,
     sbase: u8,
     x_at: u32,
     y_at: u32,
 ) -> Result<u8, ttStatus> {
     let coords = pool.take()?;
-    ops.push(MirOp::LoadArg {
+    ops.push(Op::LoadArg {
         reg: coords,
-        arg: crate::mover::ARG_COORDS,
+        arg: crate::passes::mover::ARG_COORDS,
     });
     let x = pool.take()?;
     let y = pool.take()?;
     let t = pool.take()?;
     load_at(ops, x, sbase, x_at);
     load_at(ops, y, sbase, y_at);
-    ops.push(MirOp::Li { reg: t, value: 4 });
-    ops.push(MirOp::IArith {
+    ops.push(Op::Li { reg: t, value: 4 });
+    ops.push(Op::IArith {
         op: IOp::Sll,
         d: y,
         a: y,
         b: t,
     });
-    ops.push(MirOp::IArith {
+    ops.push(Op::IArith {
         op: IOp::Or,
         d: x,
         a: x,
         b: y,
     });
-    ops.push(MirOp::Li { reg: t, value: 2 });
-    ops.push(MirOp::IArith {
+    ops.push(Op::Li { reg: t, value: 2 });
+    ops.push(Op::IArith {
         op: IOp::Sll,
         d: x,
         a: x,
         b: t,
     });
-    ops.push(MirOp::IArith {
+    ops.push(Op::IArith {
         op: IOp::Add,
         d: x,
         a: x,
         b: coords,
     });
-    ops.push(MirOp::Lw {
+    ops.push(Op::Lw {
         reg: t,
         base: x,
         at: 0,
@@ -10490,21 +10530,21 @@ fn packed_corner(
 
 /// `dest = sbase + at`, for a small constant.
 fn site_addr(
-    ops: &mut Vec<MirOp>,
+    ops: &mut Vec<Op>,
     pool: &mut Pool,
     dest: u8,
     sbase: u8,
     at: u32,
 ) -> Result<(), ttStatus> {
-    ops.push(MirOp::IArith {
+    ops.push(Op::IArith {
         op: IOp::Add,
         d: dest,
         a: sbase,
         b: reg::ZERO,
     });
     let c = pool.take()?;
-    ops.push(MirOp::Li { reg: c, value: at });
-    ops.push(MirOp::IArith {
+    ops.push(Op::Li { reg: c, value: at });
+    ops.push(Op::IArith {
         op: IOp::Add,
         d: dest,
         a: dest,
@@ -10564,18 +10604,18 @@ fn pair_expand_pushes(
 /// The site block's base address into a fresh register: the launch's site
 /// table plus this expand's offset. Every core's program is called with the
 /// same argument array, so this works on any role's stream.
-fn site_base(ops: &mut Vec<MirOp>, pool: &mut Pool, site: usize) -> Result<u8, ttStatus> {
+fn site_base(ops: &mut Vec<Op>, pool: &mut Pool, site: usize) -> Result<u8, ttStatus> {
     let base = pool.take()?;
-    ops.push(MirOp::LoadArg {
+    ops.push(Op::LoadArg {
         reg: base,
-        arg: crate::mover::ARG_MCAST_SITES,
+        arg: crate::passes::mover::ARG_MCAST_SITES,
     });
     let off = pool.take()?;
-    ops.push(MirOp::Li {
+    ops.push(Op::Li {
         reg: off,
-        value: site as u32 * crate::mir::McastSite::BYTES,
+        value: site as u32 * crate::kernel::McastSite::BYTES,
     });
-    ops.push(MirOp::IArith {
+    ops.push(Op::IArith {
         op: IOp::Add,
         d: base,
         a: base,
@@ -10594,12 +10634,12 @@ fn site_base(ops: &mut Vec<MirOp>, pool: &mut Pool, site: usize) -> Result<u8, t
 /// at the head of the first loop the consumer adds (`loop_at[nest]`), so it
 /// runs once per expand trip; at the same nest it is emitted in place.
 fn arrival_wait(
-    m: &mut MachineKernel,
+    m: &mut Kernel,
     site: usize,
     nest: usize,
     loop_at: &mut [usize],
 ) -> Result<(), ttStatus> {
-    let mut ops: Vec<MirOp> = Vec::new();
+    let mut ops: Vec<Op> = Vec::new();
     let mut scratch = Pool::new(&PAGE_POOL);
     // B writes the word on every path (leader, receiver, outside), so the
     // unpack role's wait is unconditional and pairs with exactly one write
@@ -10617,14 +10657,14 @@ fn arrival_wait(
     site_addr(&mut ops, &mut scratch, done, sbase, SITE_DONE)?;
     let bound = scratch.take()?;
     let word = scratch.take()?;
-    ops.push(MirOp::Lw {
+    ops.push(Op::Lw {
         reg: bound,
         base: done,
         at: 0,
     });
     let one = scratch.take()?;
-    ops.push(MirOp::Li { reg: one, value: 1 });
-    ops.push(MirOp::IArith {
+    ops.push(Op::Li { reg: one, value: 1 });
+    ops.push(Op::IArith {
         op: IOp::Add,
         d: bound,
         a: bound,
@@ -10632,7 +10672,7 @@ fn arrival_wait(
     });
     scratch.give(one);
     scratch.give(done);
-    ops.push(MirOp::L1PollBelow {
+    ops.push(Op::L1PollBelow {
         base: got,
         reg: word,
         bound,
@@ -10672,7 +10712,7 @@ fn arrival_wait(
 /// `noc_nonblocking_api.h:754`). It is a source-reuse barrier: the payload's
 /// landing is ordered by the linked sequence and paced by the receivers'
 /// credits, which is why no acknowledgement is counted here.
-fn mcast_drain(ops: &mut Vec<MirOp>, pool: &mut Pool) -> Result<(), ttStatus> {
+fn mcast_drain(ops: &mut Vec<Op>, pool: &mut Pool) -> Result<(), ttStatus> {
     let untagged =
         tt_isa::arch::blackhole::noc::niu::TxnId::new(0).expect("transaction id 0 exists");
     niu_wait_zero(
@@ -10686,12 +10726,12 @@ fn mcast_drain(ops: &mut Vec<MirOp>, pool: &mut Pool) -> Result<(), ttStatus> {
 
 /// Write a step number into the site's spare stage word, so a timed-out launch
 /// can say which step of the expand each core reached. `SKAM_STAGES` only.
-fn stage_mark(ops: &mut Vec<MirOp>, pool: &mut Pool, sbase: u8, step: u32) -> Result<(), ttStatus> {
+fn stage_mark(ops: &mut Vec<Op>, pool: &mut Pool, sbase: u8, step: u32) -> Result<(), ttStatus> {
     if std::env::var_os("SKAM_STAGES").is_none() {
         return Ok(());
     }
     let word = pool.take()?;
-    ops.push(MirOp::Li {
+    ops.push(Op::Li {
         reg: word,
         value: step,
     });
@@ -10703,22 +10743,22 @@ fn stage_mark(ops: &mut Vec<MirOp>, pool: &mut Pool, sbase: u8, step: u32) -> Re
 /// `*addr += 1`, where `addr` is a site-block word address in a register: the
 /// trip-counted signal one core raises and another waits for with
 /// `L1PollBelow`. One writer per word, so the read-modify-write is exact.
-fn incr_word(ops: &mut Vec<MirOp>, pool: &mut Pool, addr: u8) -> Result<(), ttStatus> {
+fn incr_word(ops: &mut Vec<Op>, pool: &mut Pool, addr: u8) -> Result<(), ttStatus> {
     let v = pool.take()?;
-    ops.push(MirOp::Lw {
+    ops.push(Op::Lw {
         reg: v,
         base: addr,
         at: 0,
     });
     let one = pool.take()?;
-    ops.push(MirOp::Li { reg: one, value: 1 });
-    ops.push(MirOp::IArith {
+    ops.push(Op::Li { reg: one, value: 1 });
+    ops.push(Op::IArith {
         op: IOp::Add,
         d: v,
         a: v,
         b: one,
     });
-    ops.push(MirOp::Sw {
+    ops.push(Op::Sw {
         value: v,
         base: addr,
         at: 0,
@@ -10736,7 +10776,7 @@ fn incr_word(ops: &mut Vec<MirOp>, pool: &mut Pool, addr: u8) -> Result<(), ttSt
 /// lets a core below `lo` count as inside: it then waits as a receiver for a
 /// page whose rectangle never names it, and the launch never finishes.
 fn within(
-    ops: &mut Vec<MirOp>,
+    ops: &mut Vec<Op>,
     pool: &mut Pool,
     sbase: u8,
     v_at: u32,
@@ -10752,21 +10792,21 @@ fn within(
     // `Eq` against the zero register inverts without needing a constant in a
     // register of its own.
     let below = pool.take()?;
-    ops.push(MirOp::IArith {
+    ops.push(Op::IArith {
         op: IOp::Slt,
         d: below,
         a: value,
         b: out,
     });
     let lower = pool.take()?;
-    ops.push(MirOp::IArith {
+    ops.push(Op::IArith {
         op: IOp::Eq,
         d: lower,
         a: below,
         b: reg::ZERO,
     });
     pool.give(below);
-    ops.push(MirOp::IArith {
+    ops.push(Op::IArith {
         op: IOp::Sub,
         d: value,
         a: value,
@@ -10774,13 +10814,13 @@ fn within(
     });
     load_at(ops, span, sbase, hi_at);
     load_at(ops, out, sbase, lo_at);
-    ops.push(MirOp::IArith {
+    ops.push(Op::IArith {
         op: IOp::Sub,
         d: span,
         a: span,
         b: out,
     });
-    ops.push(MirOp::IArith {
+    ops.push(Op::IArith {
         op: IOp::Slt,
         d: out,
         a: span,
@@ -10789,14 +10829,14 @@ fn within(
     let inside = pool.take()?;
     // `!(span < value)`: `Eq` against the zero register inverts without needing
     // a constant in a register of its own.
-    ops.push(MirOp::IArith {
+    ops.push(Op::IArith {
         op: IOp::Eq,
         d: inside,
         a: out,
         b: reg::ZERO,
     });
     // Both bounds: a core below `lo` or above `hi` is outside.
-    ops.push(MirOp::IArith {
+    ops.push(Op::IArith {
         op: IOp::And,
         d: inside,
         a: inside,
@@ -10818,8 +10858,8 @@ fn extent_bounds(
     plan: &Plan,
     param: &BTreeMap<OpId, u32>,
     loops: &[OpId],
-    cbs: &crate::slab::Slab<Cb, crate::mir::CbInfo>,
-    ops: &mut Vec<MirOp>,
+    cbs: &crate::slab::Slab<Cb, crate::kernel::CbInfo>,
+    ops: &mut Vec<Op>,
     pool: &mut Pool,
     base: u8,
     extent: Extent,
@@ -10830,13 +10870,13 @@ fn extent_bounds(
     match extent {
         Extent::Whole => {
             let n = pool.take()?;
-            ops.push(MirOp::LoadArg {
+            ops.push(Op::LoadArg {
                 reg: n,
                 arg: whole_arg,
             });
             let one = pool.take()?;
-            ops.push(MirOp::Li { reg: one, value: 1 });
-            ops.push(MirOp::IArith {
+            ops.push(Op::Li { reg: one, value: 1 });
+            ops.push(Op::IArith {
                 op: IOp::Sub,
                 d: n,
                 a: n,
@@ -10860,8 +10900,8 @@ fn extent_bounds(
             store_at(ops, base, lo_at, r);
             scalar_with(k, ops, param, loops, b, r, pool, &MOVER_INDEX, plan, cbs)?;
             let one = pool.take()?;
-            ops.push(MirOp::Li { reg: one, value: 1 });
-            ops.push(MirOp::IArith {
+            ops.push(Op::Li { reg: one, value: 1 });
+            ops.push(Op::IArith {
                 op: IOp::Sub,
                 d: r,
                 a: r,
@@ -10913,18 +10953,18 @@ fn expand_to(
     plan: &Plan,
     param: &BTreeMap<OpId, u32>,
     loops: &[OpId],
-    m: &mut MachineKernel,
+    m: &mut Kernel,
     site: usize,
     src: OpId,
     offset: OpId,
     pages: OpId,
     span: Span,
     from: Span,
-    pending: &mut Vec<(Cb, usize, Vec<crate::ir::OpId>)>,
+    pending: &mut Vec<(Cb, usize, Vec<crate::kernel::OpId>)>,
     pull: bool,
     packer_fill: bool,
 ) -> Result<(), ttStatus> {
-    use crate::mover::{ARG_COORDS, ARG_GRID_X, ARG_GRID_Y, ARG_MCAST_SITES};
+    use crate::passes::mover::{ARG_COORDS, ARG_GRID_X, ARG_GRID_Y, ARG_MCAST_SITES};
     let cb = *plan
         .cb
         .get(&src)
@@ -10940,7 +10980,7 @@ fn expand_to(
             return Err(ttStatus::TT_ERROR_NOT_A_BUFFER);
         }
     };
-    let page_bytes = crate::ir::page_bytes(dtype, page);
+    let page_bytes = crate::dtype::page_bytes(dtype, page);
     let len = page_bytes;
     if len == 0 || len > tt_isa::arch::blackhole::noc::niu::MAX_REQUEST_BYTES {
         let _ = (len, page);
@@ -10952,24 +10992,24 @@ fn expand_to(
         return Err(ttStatus::TT_ERROR_NOC_REQUEST_BYTES);
     }
 
-    let mut ops: Vec<MirOp> = Vec::new();
+    let mut ops: Vec<Op> = Vec::new();
     let mut pool = Pool::new(&MOVER_POOL);
 
     // The site block. `sbase` stays live for the whole op; everything else is
     // reloaded from scratch when it is needed, because six registers is the
     // whole pool.
     let sbase = pool.take()?;
-    ops.push(MirOp::LoadArg {
+    ops.push(Op::LoadArg {
         reg: sbase,
         arg: ARG_MCAST_SITES,
     });
     {
         let off = pool.take()?;
-        ops.push(MirOp::Li {
+        ops.push(Op::Li {
             reg: off,
-            value: site as u32 * crate::mir::McastSite::BYTES,
+            value: site as u32 * crate::kernel::McastSite::BYTES,
         });
-        ops.push(MirOp::IArith {
+        ops.push(Op::IArith {
             op: IOp::Add,
             d: sbase,
             a: sbase,
@@ -10981,11 +11021,11 @@ fn expand_to(
     // This core's coordinate, and the span's bounds.
     {
         let x = pool.take()?;
-        ops.push(MirOp::LoadCoord { reg: x, axis: 0 });
+        ops.push(Op::LoadCoord { reg: x, axis: 0 });
         store_at(&mut ops, sbase, SITE_MY_X, x);
         pool.give(x);
         let y = pool.take()?;
-        ops.push(MirOp::LoadCoord { reg: y, axis: 1 });
+        ops.push(Op::LoadCoord { reg: y, axis: 1 });
         store_at(&mut ops, sbase, SITE_MY_Y, y);
         pool.give(y);
     }
@@ -11002,7 +11042,7 @@ fn expand_to(
     let inside = within(&mut ops, &mut pool, sbase, SITE_MY_X, SITE_LO_X, SITE_HI_X)?;
     {
         let other = within(&mut ops, &mut pool, sbase, SITE_MY_Y, SITE_LO_Y, SITE_HI_Y)?;
-        ops.push(MirOp::IArith {
+        ops.push(Op::IArith {
             op: IOp::And,
             d: inside,
             a: inside,
@@ -11015,7 +11055,7 @@ fn expand_to(
     // pins. The pick's coordinate on a pinned axis is also the leader a
     // receiver credits, so it is kept.
     let leader = pool.take()?;
-    ops.push(MirOp::IArith {
+    ops.push(Op::IArith {
         op: IOp::Add,
         d: leader,
         a: inside,
@@ -11050,13 +11090,13 @@ fn expand_to(
                 let mine = pool.take()?;
                 load_at(&mut ops, mine, sbase, my_at);
                 let same = pool.take()?;
-                ops.push(MirOp::IArith {
+                ops.push(Op::IArith {
                     op: IOp::Eq,
                     d: same,
                     a: mine,
                     b: picked,
                 });
-                ops.push(MirOp::IArith {
+                ops.push(Op::IArith {
                     op: IOp::And,
                     d: leader,
                     a: leader,
@@ -11077,13 +11117,13 @@ fn expand_to(
     // receiver := inside && !leader
     {
         let receiver = pool.take()?;
-        ops.push(MirOp::IArith {
+        ops.push(Op::IArith {
             op: IOp::Eq,
             d: receiver,
             a: leader,
             b: reg::ZERO,
         });
-        ops.push(MirOp::IArith {
+        ops.push(Op::IArith {
             op: IOp::And,
             d: receiver,
             a: receiver,
@@ -11098,7 +11138,7 @@ fn expand_to(
     // --- the leader's body
     let cond = pool.take()?;
     load_at(&mut ops, cond, sbase, SITE_IS_LEADER);
-    ops.push(MirOp::IfNonZero { cond });
+    ops.push(Op::IfNonZero { cond });
     pool.give(cond);
     // The pages this block fans out are the leader's own reads, and they have
     // to be in L1 before the NIU reads them out: tt-metal waits here
@@ -11133,21 +11173,21 @@ fn expand_to(
         let other = pool.take()?;
         load_at(&mut ops, cells, sbase, SITE_HI_X);
         load_at(&mut ops, other, sbase, SITE_LO_X);
-        ops.push(MirOp::IArith {
+        ops.push(Op::IArith {
             op: IOp::Sub,
             d: cells,
             a: cells,
             b: other,
         });
-        ops.push(MirOp::IArith {
+        ops.push(Op::IArith {
             op: IOp::Add,
             d: cells,
             a: cells,
             b: reg::ZERO,
         });
         let one = pool.take()?;
-        ops.push(MirOp::Li { reg: one, value: 1 });
-        ops.push(MirOp::IArith {
+        ops.push(Op::Li { reg: one, value: 1 });
+        ops.push(Op::IArith {
             op: IOp::Add,
             d: cells,
             a: cells,
@@ -11156,25 +11196,25 @@ fn expand_to(
         load_at(&mut ops, other, sbase, SITE_HI_Y);
         let height = pool.take()?;
         load_at(&mut ops, height, sbase, SITE_LO_Y);
-        ops.push(MirOp::IArith {
+        ops.push(Op::IArith {
             op: IOp::Sub,
             d: other,
             a: other,
             b: height,
         });
-        ops.push(MirOp::IArith {
+        ops.push(Op::IArith {
             op: IOp::Add,
             d: other,
             a: other,
             b: one,
         });
-        ops.push(MirOp::IArith {
+        ops.push(Op::IArith {
             op: IOp::Mul,
             d: cells,
             a: cells,
             b: other,
         });
-        ops.push(MirOp::IArith {
+        ops.push(Op::IArith {
             op: IOp::Sub,
             d: cells,
             a: cells,
@@ -11190,7 +11230,7 @@ fn expand_to(
     {
         let remote = pool.take()?;
         load_at(&mut ops, remote, sbase, SITE_REMOTE);
-        ops.push(MirOp::IfNonZero { cond: remote });
+        ops.push(Op::IfNonZero { cond: remote });
         pool.give(remote);
     }
 
@@ -11202,19 +11242,19 @@ fn expand_to(
         let remote = pool.take()?;
         load_at(&mut ops, remote, sbase, SITE_REMOTE);
         let value = pool.take()?;
-        ops.push(MirOp::L1PollBelow {
+        ops.push(Op::L1PollBelow {
             base: credit,
             reg: value,
             bound: remote,
         });
-        ops.push(MirOp::IArith {
+        ops.push(Op::IArith {
             op: IOp::Sub,
             d: value,
             a: value,
             b: remote,
         });
         pool.give(remote);
-        ops.push(MirOp::Sw {
+        ops.push(Op::Sw {
             value,
             base: credit,
             at: 0,
@@ -11240,8 +11280,8 @@ fn expand_to(
         load_at(&mut ops, trip, sbase, SITE_TRIP);
         let bound = pool.take()?;
         let one = pool.take()?;
-        ops.push(MirOp::Li { reg: one, value: 1 });
-        ops.push(MirOp::IArith {
+        ops.push(Op::Li { reg: one, value: 1 });
+        ops.push(Op::IArith {
             op: IOp::Add,
             d: bound,
             a: trip,
@@ -11252,7 +11292,7 @@ fn expand_to(
         let packed = pool.take()?;
         site_addr(&mut ops, &mut pool, packed, sbase, SITE_PACKED)?;
         let cur = pool.take()?;
-        ops.push(MirOp::L1PollBelow {
+        ops.push(Op::L1PollBelow {
             base: packed,
             reg: cur,
             bound,
@@ -11279,27 +11319,27 @@ fn expand_to(
         let far = pool.take()?;
         let mask = pool.take()?;
         load_at(&mut ops, far, sbase, SITE_FAR);
-        ops.push(MirOp::Li {
+        ops.push(Op::Li {
             reg: mask,
             value: 0x3F,
         });
-        ops.push(MirOp::IArith {
+        ops.push(Op::IArith {
             op: IOp::And,
             d: rect,
             a: far,
             b: mask,
         });
-        ops.push(MirOp::Li {
+        ops.push(Op::Li {
             reg: mask,
             value: 0xFC0,
         });
-        ops.push(MirOp::IArith {
+        ops.push(Op::IArith {
             op: IOp::And,
             d: far,
             a: far,
             b: mask,
         });
-        ops.push(MirOp::IArith {
+        ops.push(Op::IArith {
             op: IOp::Or,
             d: rect,
             a: rect,
@@ -11308,48 +11348,48 @@ fn expand_to(
         pool.give(far);
         let near = pool.take()?;
         load_at(&mut ops, near, sbase, SITE_NEAR);
-        ops.push(MirOp::Li {
+        ops.push(Op::Li {
             reg: mask,
             value: 0x3F,
         });
-        ops.push(MirOp::IArith {
+        ops.push(Op::IArith {
             op: IOp::And,
             d: near,
             a: near,
             b: mask,
         });
-        ops.push(MirOp::Li {
+        ops.push(Op::Li {
             reg: mask,
             value: 12,
         });
-        ops.push(MirOp::IArith {
+        ops.push(Op::IArith {
             op: IOp::Sll,
             d: near,
             a: near,
             b: mask,
         });
-        ops.push(MirOp::IArith {
+        ops.push(Op::IArith {
             op: IOp::Or,
             d: rect,
             a: rect,
             b: near,
         });
         load_at(&mut ops, near, sbase, SITE_NEAR);
-        ops.push(MirOp::Li {
+        ops.push(Op::Li {
             reg: mask,
             value: 6,
         });
-        ops.push(MirOp::IArith {
+        ops.push(Op::IArith {
             op: IOp::Srl,
             d: near,
             a: near,
             b: mask,
         });
-        ops.push(MirOp::Li {
+        ops.push(Op::Li {
             reg: mask,
             value: 0x3F,
         });
-        ops.push(MirOp::IArith {
+        ops.push(Op::IArith {
             op: IOp::And,
             d: near,
             a: near,
@@ -11358,17 +11398,17 @@ fn expand_to(
         // `y_start` sits 24 bits above `x_start`: six node-id bits each, and the
         // coordinate word is `x_end | y_end << 6 | x_start << 12 | y_start << 18`
         // (tt-metal's `NOC_MULTICAST_COORD`).
-        ops.push(MirOp::Li {
+        ops.push(Op::Li {
             reg: mask,
             value: 18,
         });
-        ops.push(MirOp::IArith {
+        ops.push(Op::IArith {
             op: IOp::Sll,
             d: near,
             a: near,
             b: mask,
         });
-        ops.push(MirOp::IArith {
+        ops.push(Op::IArith {
             op: IOp::Or,
             d: rect,
             a: rect,
@@ -11414,11 +11454,11 @@ fn expand_to(
                 // `Li` into a scratch and add: the mover pool is six registers, and
                 // the address is the only long-lived one here.
                 let at_reg = pool.take()?;
-                ops.push(MirOp::Li {
+                ops.push(Op::Li {
                     reg: at_reg,
                     value: step,
                 });
-                ops.push(MirOp::IArith {
+                ops.push(Op::IArith {
                     op: IOp::Add,
                     d: page_addr,
                     a: page_addr,
@@ -11464,7 +11504,7 @@ fn expand_to(
     // nothing waits on this transaction id's counter, and nothing reads it —
     // which is also why it is a second id, so its drift cannot disturb the
     // copies' wait for their own.
-    ops.push(MirOp::EndIf);
+    ops.push(Op::EndIf);
     // The unpacker's wake-up is one boolean word per site, so this path must
     // not raise it for a second trip before T0 has consumed the first: the
     // second `store 1` would be the same word as the first, and T0's `store 0`
@@ -11487,13 +11527,13 @@ fn expand_to(
         incr_word(&mut ops, &mut pool, trip_at)?;
         pool.give(trip_at);
     }
-    ops.push(MirOp::EndIf);
+    ops.push(Op::EndIf);
 
     // --- the receiver's body: give the leader its credit, then wait — with the
     // L0 cache invalidated — for the flag the leader's second multicast writes.
     let cond = pool.take()?;
     load_at(&mut ops, cond, sbase, SITE_IS_RECEIVER);
-    ops.push(MirOp::IfNonZero { cond });
+    ops.push(Op::IfNonZero { cond });
     pool.give(cond);
     // The unpacker's consume signal: T0 counts every unpacked arrival into
     // DONE, and this trip's deposit waits for the previous trip's count, so
@@ -11515,11 +11555,14 @@ fn expand_to(
         // trip i lands in slot i&1 while T0 still unpacks trip i-1.
         let trip = pool.take()?;
         load_at(&mut ops, trip, sbase, SITE_TRIP);
-        ops.push(MirOp::IfNonZero { cond: trip });
+        ops.push(Op::IfNonZero { cond: trip });
         let bound = pool.take()?;
         let one = pool.take()?;
-        ops.push(MirOp::Li { reg: one, value: lag });
-        ops.push(MirOp::IArith {
+        ops.push(Op::Li {
+            reg: one,
+            value: lag,
+        });
+        ops.push(Op::IArith {
             op: IOp::Sub,
             d: bound,
             a: trip,
@@ -11527,21 +11570,24 @@ fn expand_to(
         });
         // `trip - lag` underflows for the first `lag` trips; clamp to 0.
         let lt = pool.take()?;
-        ops.push(MirOp::IArith {
+        ops.push(Op::IArith {
             op: IOp::Slt,
             d: lt,
             a: trip,
             b: one,
         });
-        ops.push(MirOp::IfNonZero { cond: lt });
-        ops.push(MirOp::Li { reg: bound, value: 0 });
-        ops.push(MirOp::EndIf);
+        ops.push(Op::IfNonZero { cond: lt });
+        ops.push(Op::Li {
+            reg: bound,
+            value: 0,
+        });
+        ops.push(Op::EndIf);
         pool.give(lt);
         pool.give(one);
         let done = pool.take()?;
         site_addr(&mut ops, &mut pool, done, sbase, SITE_DONE)?;
         let cur = pool.take()?;
-        ops.push(MirOp::L1PollBelow {
+        ops.push(Op::L1PollBelow {
             base: done,
             reg: cur,
             bound,
@@ -11549,7 +11595,7 @@ fn expand_to(
         pool.give(cur);
         pool.give(done);
         pool.give(bound);
-        ops.push(MirOp::EndIf);
+        ops.push(Op::EndIf);
         pool.give(trip);
     }
     // The leader's endpoint, held live past the credit deposit: a pull
@@ -11558,7 +11604,7 @@ fn expand_to(
     {
         // The leader's packed coordinate, from the coordinate table.
         let coords = pool.take()?;
-        ops.push(MirOp::LoadArg {
+        ops.push(Op::LoadArg {
             reg: coords,
             arg: ARG_COORDS,
         });
@@ -11567,33 +11613,33 @@ fn expand_to(
         let c = pool.take()?;
         load_at(&mut ops, a, sbase, SITE_LEAD_X);
         load_at(&mut ops, b, sbase, SITE_LEAD_Y);
-        ops.push(MirOp::Li { reg: c, value: 4 });
-        ops.push(MirOp::IArith {
+        ops.push(Op::Li { reg: c, value: 4 });
+        ops.push(Op::IArith {
             op: IOp::Sll,
             d: b,
             a: b,
             b: c,
         });
-        ops.push(MirOp::IArith {
+        ops.push(Op::IArith {
             op: IOp::Or,
             d: a,
             a: a,
             b,
         });
-        ops.push(MirOp::Li { reg: c, value: 2 });
-        ops.push(MirOp::IArith {
+        ops.push(Op::Li { reg: c, value: 2 });
+        ops.push(Op::IArith {
             op: IOp::Sll,
             d: a,
             a: a,
             b: c,
         });
-        ops.push(MirOp::IArith {
+        ops.push(Op::IArith {
             op: IOp::Add,
             d: a,
             a: a,
             b: coords,
         });
-        ops.push(MirOp::Lw {
+        ops.push(Op::Lw {
             reg: b,
             base: a,
             at: 0,
@@ -11605,7 +11651,7 @@ fn expand_to(
         site_addr(&mut ops, &mut pool, credit, sbase, SITE_CREDIT)?;
         let ret = pool.take()?;
         site_addr(&mut ops, &mut pool, ret, sbase, SITE_RET)?;
-        ops.push(MirOp::IArith {
+        ops.push(Op::IArith {
             op: IOp::Add,
             d: lead,
             a: b,
@@ -11629,11 +11675,11 @@ fn expand_to(
         let arrive = pool.take()?;
         site_addr(&mut ops, &mut pool, arrive, sbase, SITE_ARRIVE)?;
         let word = pool.take()?;
-        ops.push(MirOp::L1PollNonZero {
+        ops.push(Op::L1PollNonZero {
             base: arrive,
             reg: word,
         });
-        ops.push(MirOp::Sw {
+        ops.push(Op::Sw {
             value: reg::ZERO,
             base: arrive,
             at: 0,
@@ -11657,11 +11703,11 @@ fn expand_to(
                     .checked_mul(page_bytes)
                     .ok_or(ttStatus::TT_ERROR_NOC_REQUEST_BYTES)?;
                 let at_reg = pool.take()?;
-                ops.push(MirOp::Li {
+                ops.push(Op::Li {
                     reg: at_reg,
                     value: step,
                 });
-                ops.push(MirOp::IArith {
+                ops.push(Op::IArith {
                     op: IOp::Add,
                     d: page_addr,
                     a: page_addr,
@@ -11692,7 +11738,7 @@ fn expand_to(
         incr_word(&mut ops, &mut pool, trip_at)?;
         pool.give(trip_at);
     }
-    ops.push(MirOp::EndIf);
+    ops.push(Op::EndIf);
 
     // Neither leader nor receiver: outside this expand's span. The unpack
     // role waits unconditionally, so this path still wakes it and still
@@ -11705,7 +11751,7 @@ fn expand_to(
         let receiver = pool.take()?;
         load_at(&mut ops, receiver, sbase, SITE_IS_RECEIVER);
         let either = pool.take()?;
-        ops.push(MirOp::IArith {
+        ops.push(Op::IArith {
             op: IOp::Or,
             d: either,
             a: leader,
@@ -11714,14 +11760,14 @@ fn expand_to(
         pool.give(leader);
         pool.give(receiver);
         let outside = pool.take()?;
-        ops.push(MirOp::IArith {
+        ops.push(Op::IArith {
             op: IOp::Eq,
             d: outside,
             a: either,
             b: reg::ZERO,
         });
         pool.give(either);
-        ops.push(MirOp::IfNonZero { cond: outside });
+        ops.push(Op::IfNonZero { cond: outside });
         pool.give(outside);
         let got = pool.take()?;
         site_addr(&mut ops, &mut pool, got, sbase, SITE_GOT)?;
@@ -11731,7 +11777,7 @@ fn expand_to(
         site_addr(&mut ops, &mut pool, trip_at, sbase, SITE_TRIP)?;
         incr_word(&mut ops, &mut pool, trip_at)?;
         pool.give(trip_at);
-        ops.push(MirOp::EndIf);
+        ops.push(Op::EndIf);
     }
 
     // The arrival's trip rate is the expand's own loop nest: the consumer
@@ -11768,12 +11814,12 @@ fn cmd_buf_bias(buffer: u32) -> i32 {
 /// a command buffer costs no register: the alternative, an `li` of the offset
 /// and an `add`, would hold one across the whole request and a narrow copy has
 /// none to give.
-fn add_imm(ops: &mut Vec<MirOp>, reg: u8, delta: i32) {
+fn add_imm(ops: &mut Vec<Op>, reg: u8, delta: i32) {
     let step = if delta < 0 { -1024 } else { 1024 };
     let mut left = delta;
     while left != 0 {
         let now = if left.abs() > 1024 { step } else { left };
-        ops.push(MirOp::Addi {
+        ops.push(Op::Addi {
             d: reg,
             s: reg,
             imm: now,
@@ -11788,21 +11834,21 @@ fn add_imm(ops: &mut Vec<MirOp>, reg: u8, delta: i32) {
 /// The `lw` of `CMD_CTRL` first is the ordering `Counters.md:42-43` asks for
 /// between an issue and the counters it feeds; `SKAM_NO_FENCE` is the
 /// test-only control that omits it.
-fn niu_wait_zero(ops: &mut Vec<MirOp>, pool: &mut Pool, base: u8, at: i32) -> Result<(), ttStatus> {
+fn niu_wait_zero(ops: &mut Vec<Op>, pool: &mut Pool, base: u8, at: i32) -> Result<(), ttStatus> {
     let word = pool.take()?;
     if std::env::var_os("SKAM_NO_FENCE").is_none() {
-        ops.push(MirOp::Lw {
+        ops.push(Op::Lw {
             reg: word,
             base,
             at: tt_isa::arch::blackhole::noc::niu::initiator::CMD_CTRL as i32,
         });
     }
-    ops.push(MirOp::Lw {
+    ops.push(Op::Lw {
         reg: word,
         base,
         at,
     });
-    ops.push(MirOp::Bne {
+    ops.push(Op::Bne {
         a: word,
         b: reg::ZERO,
         imm: -4,
@@ -11832,7 +11878,7 @@ fn niu_wait_zero(ops: &mut Vec<MirOp>, pool: &mut Pool, base: u8, at: i32) -> Re
 /// zero rows in the block's page on the card, one 32-element row per page in a
 /// few receivers, whenever the page's trip was the first one inside a loop.
 fn emit_mcast_request(
-    ops: &mut Vec<MirOp>,
+    ops: &mut Vec<Op>,
     pool: &mut Pool,
     sbase: u8,
     src: u8,
@@ -11867,7 +11913,7 @@ fn emit_mcast_request(
         (initiator::RET_ADDR_MID, reg::ZERO),
         (initiator::RET_ADDR_HI, rect),
     ] {
-        ops.push(MirOp::Sw {
+        ops.push(Op::Sw {
             value,
             base: reg::T5,
             at: at as i32,
@@ -11879,11 +11925,11 @@ fn emit_mcast_request(
     // field is written explicitly so a copy's tag on this initiator cannot be
     // inherited.
     let word = pool.take()?;
-    ops.push(MirOp::Li {
+    ops.push(Op::Li {
         reg: word,
         value: 0,
     });
-    ops.push(MirOp::Sw {
+    ops.push(Op::Sw {
         value: word,
         base: reg::T5,
         at: initiator::PACKET_TAG as i32,
@@ -11894,8 +11940,8 @@ fn emit_mcast_request(
         (0, initiator::AT_DATA),
         (1, initiator::CMD_CTRL),
     ] {
-        ops.push(MirOp::Li { reg: word, value });
-        ops.push(MirOp::Sw {
+        ops.push(Op::Li { reg: word, value });
+        ops.push(Op::Sw {
             value: word,
             base: reg::T5,
             at: at as i32,
@@ -11917,7 +11963,7 @@ fn emit_mcast_request(
 /// [`niu_drain`] after the chunk loop covers the pull exactly as a copy's
 /// circular-buffer operation covers a block.
 fn emit_pull_request(
-    ops: &mut Vec<MirOp>,
+    ops: &mut Vec<Op>,
     pool: &mut Pool,
     targ: u8,
     targ_hi: u8,
@@ -11943,40 +11989,40 @@ fn emit_pull_request(
         (initiator::RET_ADDR_MID, reg::ZERO),
         (initiator::RET_ADDR_HI, reg::T3),
     ] {
-        ops.push(MirOp::Sw {
+        ops.push(Op::Sw {
             value,
             base: reg::T5,
             at: at as i32,
         });
     }
-    ops.push(MirOp::Increment { reg: reg::S5 });
+    ops.push(Op::Increment { reg: reg::S5 });
     let word = pool.take()?;
     for (value, at) in [
         (
-            (crate::mover::TXN.index() as u32) << 10,
+            (crate::passes::mover::TXN.index() as u32) << 10,
             initiator::PACKET_TAG,
         ),
         (CMD_RD | RESP_MARKED | STATIC_VC_1, initiator::CTRL),
         (len, initiator::AT_LEN_BE),
     ] {
-        ops.push(MirOp::Li { reg: word, value });
-        ops.push(MirOp::Sw {
+        ops.push(Op::Li { reg: word, value });
+        ops.push(Op::Sw {
             value: word,
             base: reg::T5,
             at: at as i32,
         });
     }
-    ops.push(MirOp::Sw {
+    ops.push(Op::Sw {
         value: reg::ZERO,
         base: reg::T5,
         at: initiator::AT_DATA as i32,
     });
     niu_wait_zero(ops, pool, reg::T5, initiator::CMD_CTRL as i32)?;
-    ops.push(MirOp::Li {
+    ops.push(Op::Li {
         reg: word,
         value: 1,
     });
-    ops.push(MirOp::Sw {
+    ops.push(Op::Sw {
         value: word,
         base: reg::T5,
         at: initiator::CMD_CTRL as i32,
@@ -11999,7 +12045,7 @@ fn emit_pull_request(
 /// here was also wrong on its own terms: that counter is write completion, not
 /// an atomic's response, and it never returns to zero once it is stale.
 fn emit_atomic_increment(
-    ops: &mut Vec<MirOp>,
+    ops: &mut Vec<Op>,
     pool: &mut Pool,
     target: u8,
     target_hi: u8,
@@ -12020,7 +12066,7 @@ fn emit_atomic_increment(
         (initiator::RET_ADDR_MID, reg::ZERO),
         (initiator::RET_ADDR_HI, reg::T3),
     ] {
-        ops.push(MirOp::Sw {
+        ops.push(Op::Sw {
             value,
             base: reg::T5,
             at: at as i32,
@@ -12029,7 +12075,7 @@ fn emit_atomic_increment(
     let len_be = AT_INCREMENT | (31 << 2) | ofs;
     for (value, at) in [
         (
-            (crate::mover::TXN.index() as u32) << 10,
+            (crate::passes::mover::TXN.index() as u32) << 10,
             initiator::PACKET_TAG,
         ),
         (CMD_AT | RESP_MARKED | STATIC_VC_1, initiator::CTRL),
@@ -12037,15 +12083,15 @@ fn emit_atomic_increment(
         (1, initiator::AT_DATA),
         (1, initiator::CMD_CTRL),
     ] {
-        ops.push(MirOp::Li { reg: word, value });
-        ops.push(MirOp::Sw {
+        ops.push(Op::Li { reg: word, value });
+        ops.push(Op::Sw {
             value: word,
             base: reg::T5,
             at: at as i32,
         });
     }
     niu_wait_zero(ops, pool, reg::T5, initiator::CMD_CTRL as i32)?;
-    ops.push(MirOp::Lw {
+    ops.push(Op::Lw {
         reg: word,
         base: reg::T5,
         at: initiator::CMD_CTRL as i32,
@@ -12075,21 +12121,21 @@ struct RequestPlan {
 impl RequestPlan {
     /// Resolve the plan for requests of `unit_bytes` against `block`: one
     /// `Lw` of the page size and one division, before any request.
-    fn setup(ops: &mut Vec<MirOp>, block: i32, unit_bytes: u32) -> RequestPlan {
+    fn setup(ops: &mut Vec<Op>, block: i32, unit_bytes: u32) -> RequestPlan {
         let plan = RequestPlan {
             page: reg::S10,
             units: reg::S11,
         };
-        ops.push(MirOp::Lw {
+        ops.push(Op::Lw {
             reg: plan.page,
             base: reg::A0,
-            at: block + crate::mover::interleaved_page(),
+            at: block + crate::passes::mover::interleaved_page(),
         });
-        ops.push(MirOp::Li {
+        ops.push(Op::Li {
             reg: plan.units,
             value: unit_bytes,
         });
-        ops.push(MirOp::IArith {
+        ops.push(Op::IArith {
             op: IOp::Div,
             d: plan.units,
             a: plan.page,
@@ -12113,15 +12159,15 @@ impl RequestPlan {
 /// side is not.
 #[allow(clippy::too_many_arguments)]
 fn narrow_pair(
-    ops: &mut Vec<MirOp>,
+    ops: &mut Vec<Op>,
     pool: &mut Pool,
     inbound: bool,
     cb: Cb,
     block: i32,
-    dtype: crate::ir::DType,
+    dtype: crate::dtype::DType,
     page_unit: RegShape,
     page_bytes: u32,
-    run: crate::ir::Dim,
+    run: crate::dtype::Dim,
     value: u8,
     lane: Option<u8>,
     cb_row: Option<u32>,
@@ -12157,7 +12203,7 @@ fn narrow_pair(
     /// page itself is `in / 32`, kept separate so the page index stays small
     /// (see [`interleaved_address`]).
     fn row_within(
-        ops: &mut Vec<MirOp>,
+        ops: &mut Vec<Op>,
         pool: &mut Pool,
         input: u8,
         out: u8,
@@ -12165,60 +12211,60 @@ fn narrow_pair(
         c: u32,
     ) -> Result<(), ttStatus> {
         let thirty_two = pool.take()?;
-        ops.push(MirOp::Li {
+        ops.push(Op::Li {
             reg: thirty_two,
             value: 32,
         });
         let row = pool.take()?;
-        ops.push(MirOp::IArith {
+        ops.push(Op::IArith {
             op: IOp::Rem,
             d: row,
             a: input,
             b: thirty_two,
         });
         let pair = pool.take()?;
-        ops.push(MirOp::Li {
+        ops.push(Op::Li {
             reg: thirty_two,
             value: 16,
         });
-        ops.push(MirOp::IArith {
+        ops.push(Op::IArith {
             op: IOp::Div,
             d: pair,
             a: row,
             b: thirty_two,
         });
-        ops.push(MirOp::Li {
+        ops.push(Op::Li {
             reg: thirty_two,
             value: b,
         });
-        ops.push(MirOp::IArith {
+        ops.push(Op::IArith {
             op: IOp::Mul,
             d: out,
             a: pair,
             b: thirty_two,
         });
         pool.give(pair);
-        ops.push(MirOp::Li {
+        ops.push(Op::Li {
             reg: thirty_two,
             value: 16,
         });
-        ops.push(MirOp::IArith {
+        ops.push(Op::IArith {
             op: IOp::Rem,
             d: row,
             a: row,
             b: thirty_two,
         });
-        ops.push(MirOp::Li {
+        ops.push(Op::Li {
             reg: thirty_two,
             value: c,
         });
-        ops.push(MirOp::IArith {
+        ops.push(Op::IArith {
             op: IOp::Mul,
             d: row,
             a: row,
             b: thirty_two,
         });
-        ops.push(MirOp::IArith {
+        ops.push(Op::IArith {
             op: IOp::Add,
             d: out,
             a: out,
@@ -12235,11 +12281,11 @@ fn narrow_pair(
     // multiply (see [`interleaved_address`]).
     let page_index = pool.take()?;
     let thirty_two = pool.take()?;
-    ops.push(MirOp::Li {
+    ops.push(Op::Li {
         reg: thirty_two,
         value: 32,
     });
-    ops.push(MirOp::IArith {
+    ops.push(Op::IArith {
         op: IOp::Div,
         d: page_index,
         a: value,
@@ -12249,11 +12295,11 @@ fn narrow_pair(
     let within = pool.take()?;
     row_within(ops, pool, value, within, 2 * face, row_bytes)?;
     let second = pool.take()?;
-    ops.push(MirOp::Li {
+    ops.push(Op::Li {
         reg: second,
         value: face,
     });
-    ops.push(MirOp::IArith {
+    ops.push(Op::IArith {
         op: IOp::Add,
         d: second,
         a: within,
@@ -12269,11 +12315,11 @@ fn narrow_pair(
         Some(counter) => {
             if rows_per_page == 1 {
                 let s = pool.take()?;
-                ops.push(MirOp::Li {
+                ops.push(Op::Li {
                     reg: s,
                     value: page_bytes,
                 });
-                ops.push(MirOp::IArith {
+                ops.push(Op::IArith {
                     op: IOp::Mul,
                     d: cb_reg,
                     a: counter,
@@ -12284,27 +12330,27 @@ fn narrow_pair(
                 row_within(ops, pool, counter, cb_reg, 2 * face, row_bytes)?;
                 let d = pool.take()?;
                 let s = pool.take()?;
-                ops.push(MirOp::Li {
+                ops.push(Op::Li {
                     reg: s,
                     value: rows_per_page,
                 });
-                ops.push(MirOp::IArith {
+                ops.push(Op::IArith {
                     op: IOp::Div,
                     d: d,
                     a: counter,
                     b: s,
                 });
-                ops.push(MirOp::Li {
+                ops.push(Op::Li {
                     reg: s,
                     value: page_bytes,
                 });
-                ops.push(MirOp::IArith {
+                ops.push(Op::IArith {
                     op: IOp::Mul,
                     d: d,
                     a: d,
                     b: s,
                 });
-                ops.push(MirOp::IArith {
+                ops.push(Op::IArith {
                     op: IOp::Add,
                     d: cb_reg,
                     a: cb_reg,
@@ -12325,7 +12371,7 @@ fn narrow_pair(
                     .saturating_mul(page_bytes)
                     .saturating_add(within)
             };
-            ops.push(MirOp::Li {
+            ops.push(Op::Li {
                 reg: cb_reg,
                 value: byte,
             });
@@ -12349,7 +12395,7 @@ fn narrow_pair(
     // The second half: the next face on the parameter side, and the next face's
     // row (or the elements after the first sixteen) on the cb side.
     let step = pool.take()?;
-    ops.push(MirOp::Li {
+    ops.push(Op::Li {
         reg: step,
         value: if page_unit == RegShape::Tile {
             face
@@ -12357,7 +12403,7 @@ fn narrow_pair(
             half
         },
     });
-    ops.push(MirOp::IArith {
+    ops.push(Op::IArith {
         op: IOp::Add,
         d: cb_reg,
         a: cb_reg,
@@ -12413,7 +12459,7 @@ fn narrow_pair(
 /// tensor's bytes on one channel, which a 4080 MiB Blackhole channel holds in
 /// 32 bits. Never form the whole tensor's byte offset first.
 fn interleaved_address(
-    ops: &mut Vec<MirOp>,
+    ops: &mut Vec<Op>,
     pool: &mut Pool,
     block: i32,
     index: u8,
@@ -12430,10 +12476,10 @@ fn interleaved_address(
         Some(plan) => (plan.page, true),
         None => {
             let page_bytes = pool.take()?;
-            ops.push(MirOp::Lw {
+            ops.push(Op::Lw {
                 reg: page_bytes,
                 base: reg::A0,
-                at: block + crate::mover::interleaved_page(),
+                at: block + crate::passes::mover::interleaved_page(),
             });
             (page_bytes, false)
         }
@@ -12441,10 +12487,10 @@ fn interleaved_address(
     // The channel count is one word of the launch head, shared by every
     // parameter, not a per-tensor block word.
     let banks = pool.take()?;
-    ops.push(MirOp::Lw {
+    ops.push(Op::Lw {
         reg: banks,
         base: reg::A0,
-        at: crate::mover::ARG_BANKS,
+        at: crate::passes::mover::ARG_BANKS,
     });
     // The tensor page and the byte inside it.
     let (page_id, inside, owned) = match within {
@@ -12457,11 +12503,11 @@ fn interleaved_address(
                 Some(plan) => plan.units,
                 None => {
                     let units = pool.take()?;
-                    ops.push(MirOp::Li {
+                    ops.push(Op::Li {
                         reg: units,
                         value: unit_bytes,
                     });
-                    ops.push(MirOp::IArith {
+                    ops.push(Op::IArith {
                         op: IOp::Div,
                         d: units,
                         a: page_bytes,
@@ -12471,30 +12517,30 @@ fn interleaved_address(
                 }
             };
             let page_id = pool.take()?;
-            ops.push(MirOp::IArith {
+            ops.push(Op::IArith {
                 op: IOp::Div,
                 d: page_id,
                 a: index,
                 b: units,
             });
             let inside = pool.take()?;
-            ops.push(MirOp::IArith {
+            ops.push(Op::IArith {
                 op: IOp::Mul,
                 d: inside,
                 a: page_id,
                 b: units,
             });
-            ops.push(MirOp::IArith {
+            ops.push(Op::IArith {
                 op: IOp::Sub,
                 d: inside,
                 a: index,
                 b: inside,
             });
-            ops.push(MirOp::Li {
+            ops.push(Op::Li {
                 reg: units,
                 value: unit_bytes,
             });
-            ops.push(MirOp::IArith {
+            ops.push(Op::IArith {
                 op: IOp::Mul,
                 d: inside,
                 a: inside,
@@ -12511,13 +12557,13 @@ fn interleaved_address(
     // (page % banks), then the stripe's offset in the channel.
     let stripe = pool.take()?;
     let bank = pool.take()?;
-    ops.push(MirOp::IArith {
+    ops.push(Op::IArith {
         op: IOp::Rem,
         d: bank,
         a: page_id,
         b: banks,
     });
-    ops.push(MirOp::IArith {
+    ops.push(Op::IArith {
         op: IOp::Div,
         d: stripe,
         a: page_id,
@@ -12527,13 +12573,13 @@ fn interleaved_address(
     // then `+= inside`. Reusing it is what keeps this vector one register
     // short of the mover pool's limit, which a request's command-buffer base
     // needs.
-    ops.push(MirOp::IArith {
+    ops.push(Op::IArith {
         op: IOp::Mul,
         d: stripe,
         a: stripe,
         b: page_bytes,
     });
-    ops.push(MirOp::IArith {
+    ops.push(Op::IArith {
         op: IOp::Add,
         d: stripe,
         a: stripe,
@@ -12554,17 +12600,17 @@ fn interleaved_address(
     // `4 * bank` from A0; the low word is the tensor's one base plus the
     // in-bank offset.
     let four = pool.take()?;
-    ops.push(MirOp::Li {
+    ops.push(Op::Li {
         reg: four,
         value: 4,
     });
-    ops.push(MirOp::IArith {
+    ops.push(Op::IArith {
         op: IOp::Mul,
         d: bank,
         a: bank,
         b: four,
     });
-    ops.push(MirOp::IArith {
+    ops.push(Op::IArith {
         op: IOp::Add,
         d: bank,
         a: reg::A0,
@@ -12572,18 +12618,18 @@ fn interleaved_address(
     });
     pool.give(four);
     let hi = pool.take()?;
-    ops.push(MirOp::Lw {
+    ops.push(Op::Lw {
         reg: hi,
         base: bank,
         at: 0,
     });
     let lo = pool.take()?;
-    ops.push(MirOp::Lw {
+    ops.push(Op::Lw {
         reg: lo,
         base: reg::A0,
         at: block,
     });
-    ops.push(MirOp::IArith {
+    ops.push(Op::IArith {
         op: IOp::Add,
         d: lo,
         a: lo,
@@ -12599,22 +12645,22 @@ fn interleaved_address(
 /// `LOAD`/`STORE` build the same base in `emit_cb_base`, and `expand`/`copy`
 /// use this one, so every emitter names a page the one way the IR means it:
 /// `base + index * unit_bytes`.
-fn push_cb_base(ops: &mut Vec<MirOp>, pool: &mut Pool, cb: Cb) -> Result<u8, ttStatus> {
+fn push_cb_base(ops: &mut Vec<Op>, pool: &mut Pool, cb: Cb) -> Result<u8, ttStatus> {
     use crate::riscv::cb::{LIMIT, SIZE, STRIDE};
     let base = pool.take()?;
     let size = pool.take()?;
     let at = (u32::from(cb.0) * STRIDE) as i32;
-    ops.push(MirOp::Lw {
+    ops.push(Op::Lw {
         reg: base,
         base: reg::A6,
         at: at + LIMIT,
     });
-    ops.push(MirOp::Lw {
+    ops.push(Op::Lw {
         reg: size,
         base: reg::A6,
         at: at + SIZE,
     });
-    ops.push(MirOp::IArith {
+    ops.push(Op::IArith {
         op: IOp::Sub,
         d: base,
         a: base,
@@ -12634,12 +12680,12 @@ fn expand_block_addr(
     plan: &Plan,
     param: &BTreeMap<OpId, u32>,
     loops: &[OpId],
-    ops: &mut Vec<MirOp>,
+    ops: &mut Vec<Op>,
     pool: &mut Pool,
     cb: Cb,
     offset: OpId,
     page_bytes: u32,
-    cbs: &crate::slab::Slab<Cb, crate::mir::CbInfo>,
+    cbs: &crate::slab::Slab<Cb, crate::kernel::CbInfo>,
 ) -> Result<u8, ttStatus> {
     let addr = push_cb_base(ops, pool, cb)?;
     match k.const_i32(offset) {
@@ -12650,11 +12696,11 @@ fn expand_block_addr(
                 .ok_or(ttStatus::TT_ERROR_PARAM_OFFSET_OVERFLOW)?;
             if bytes != 0 {
                 let at = pool.take()?;
-                ops.push(MirOp::Li {
+                ops.push(Op::Li {
                     reg: at,
                     value: bytes,
                 });
-                ops.push(MirOp::IArith {
+                ops.push(Op::IArith {
                     op: IOp::Add,
                     d: addr,
                     a: addr,
@@ -12678,17 +12724,17 @@ fn expand_block_addr(
                 cbs,
             )?;
             let scale = pool.take()?;
-            ops.push(MirOp::Li {
+            ops.push(Op::Li {
                 reg: scale,
                 value: page_bytes,
             });
-            ops.push(MirOp::IArith {
+            ops.push(Op::IArith {
                 op: IOp::Mul,
                 d: index,
                 a: index,
                 b: scale,
             });
-            ops.push(MirOp::IArith {
+            ops.push(Op::IArith {
                 op: IOp::Add,
                 d: addr,
                 a: addr,
@@ -12713,7 +12759,7 @@ fn expand_block_addr(
 /// the contiguous page) for a narrow one.
 #[allow(clippy::too_many_arguments)]
 fn emit_request(
-    ops: &mut Vec<MirOp>,
+    ops: &mut Vec<Op>,
     pool: &mut Pool,
     inbound: bool,
     cb: Cb,
@@ -12764,7 +12810,7 @@ fn emit_request(
     // page of that buffer.
     let page = push_cb_base(ops, pool, cb)?;
     if let Some(offset) = cb_offset {
-        ops.push(MirOp::IArith {
+        ops.push(Op::IArith {
             op: IOp::Add,
             d: page,
             a: page,
@@ -12777,11 +12823,11 @@ fn emit_request(
     // are being resolved, which is where the mover's pool is tightest.
     if let Some(bytes) = cb_page {
         let step = pool.take()?;
-        ops.push(MirOp::Li {
+        ops.push(Op::Li {
             reg: step,
             value: bytes,
         });
-        ops.push(MirOp::IArith {
+        ops.push(Op::IArith {
             op: IOp::Add,
             d: page,
             a: page,
@@ -12795,7 +12841,7 @@ fn emit_request(
     // exactly this way (`cb_reserve_back(in0_block_num_tiles)` then one
     // `noc_async_read_page` per tile, `reader_bmm_tile_layout.cpp`).
     if let Some(offset) = cb_page_reg {
-        ops.push(MirOp::IArith {
+        ops.push(Op::IArith {
             op: IOp::Add,
             d: page,
             a: page,
@@ -12825,7 +12871,7 @@ fn emit_request(
         ]
     };
     for (at, value) in stores {
-        ops.push(MirOp::Sw {
+        ops.push(Op::Sw {
             value,
             base: reg::T5,
             at: at as i32,
@@ -12837,37 +12883,37 @@ fn emit_request(
     // `noc_nonposted_writes_acked[noc] += 1` for a write: the software count is
     // advanced at issue, so the barrier's target is ahead of the NIU counter
     // until the response or acknowledgement arrives.
-    ops.push(MirOp::Increment { reg: reg::S5 });
+    ops.push(Op::Increment { reg: reg::S5 });
     let ctrl = if inbound { CMD_RD } else { CMD_WR } | RESP_MARKED | STATIC_VC_1;
     let words = [
         (
-            (crate::mover::TXN.index() as u32) << 10,
+            (crate::passes::mover::TXN.index() as u32) << 10,
             initiator::PACKET_TAG,
         ),
         (ctrl, initiator::CTRL),
         (bytes, initiator::AT_LEN_BE),
     ];
     for (word, at) in words {
-        ops.push(MirOp::Li {
+        ops.push(Op::Li {
             reg: page,
             value: word,
         });
-        ops.push(MirOp::Sw {
+        ops.push(Op::Sw {
             value: page,
             base: reg::T5,
             at: at as i32,
         });
     }
-    ops.push(MirOp::Sw {
+    ops.push(Op::Sw {
         value: reg::ZERO,
         base: reg::T5,
         at: initiator::AT_DATA as i32,
     });
-    ops.push(MirOp::Li {
+    ops.push(Op::Li {
         reg: page,
         value: 1,
     });
-    ops.push(MirOp::Sw {
+    ops.push(Op::Sw {
         value: page,
         base: reg::T5,
         at: initiator::CMD_CTRL as i32,
@@ -12897,7 +12943,7 @@ fn emit_request(
 /// are not yet acknowledged, `scmdbuf_wr_sent` counts writes not yet read out of
 /// L1, and zero is the flush.
 fn emit_request_quasar(
-    ops: &mut Vec<MirOp>,
+    ops: &mut Vec<Op>,
     pool: &mut Pool,
     inbound: bool,
     cb: Cb,
@@ -12923,15 +12969,15 @@ fn emit_request_quasar(
     // straight back: a command-buffer register is written from a GPR, so a
     // constant costs two instructions.
     fn staged(
-        ops: &mut Vec<MirOp>,
+        ops: &mut Vec<Op>,
         pool: &mut Pool,
         buffer: u8,
         register: u8,
         value: u32,
     ) -> Result<(), ttStatus> {
         let tmp = pool.take()?;
-        ops.push(MirOp::Li { reg: tmp, value });
-        ops.push(MirOp::CmdbufWrReg {
+        ops.push(Op::Li { reg: tmp, value });
+        ops.push(Op::CmdbufWrReg {
             buffer,
             register,
             value: tmp,
@@ -12962,7 +13008,7 @@ fn emit_request_quasar(
     let (lo, hi) = interleaved_address(ops, pool, block, page, bytes, within, None)?;
     let page = push_cb_base(ops, pool, cb)?;
     if let Some(offset) = cb_offset {
-        ops.push(MirOp::IArith {
+        ops.push(Op::IArith {
             op: IOp::Add,
             d: page,
             a: page,
@@ -12975,7 +13021,7 @@ fn emit_request_quasar(
     // and here on demand, because the staging below already holds every register
     // the pool has.
     let me = reg::T3;
-    ops.push(MirOp::LoadArg { reg: me, arg: 12 });
+    ops.push(Op::LoadArg { reg: me, arg: 12 });
     // The remote end carries the coordinate that names its tile; the local end
     // carries this one.
     let (src_addr, src_coord, dst_addr, dst_coord) = if inbound {
@@ -12989,7 +13035,7 @@ fn emit_request_quasar(
         (register::DEST_ADDR, dst_addr),
         (register::DEST_COORD, dst_coord),
     ] {
-        ops.push(MirOp::CmdbufWrReg {
+        ops.push(Op::CmdbufWrReg {
             buffer,
             register,
             value,
@@ -12998,9 +13044,9 @@ fn emit_request_quasar(
     pool.give(lo);
     pool.give(hi);
     staged(ops, pool, buffer, register::LEN_BYTES, bytes)?;
-    ops.push(MirOp::CmdbufIssue { buffer });
+    ops.push(Op::CmdbufIssue { buffer });
     // The hardware has taken the request: wait for the transfer to land.
-    ops.push(MirOp::RoccPoll {
+    ops.push(Op::RoccPoll {
         write: !inbound,
         reg: page,
     });
@@ -13020,7 +13066,7 @@ fn emit_request_quasar(
 /// difference between a round trip per page and a block in flight; the two
 /// places the order is observable are the cb circular-buffer operation and a fan-out that
 /// sends the pages it just read.
-fn drain_niu(m: &mut MachineKernel, core: Core) {
+fn drain_niu(m: &mut Kernel, core: Core) {
     let op = match core {
         // The unpacker's cb is filled by the reader's DRAM reads, so the page
         // may only be published once those reads have answered: tt-metal's
@@ -13034,11 +13080,12 @@ fn drain_niu(m: &mut MachineKernel, core: Core) {
         // `drain` waits on. The barrier completes on either; the level is
         // trusted only after being seen non-zero, because zero is also its
         // pre-issue value.
-        Core::Writer => MirOp::NiuWritesFlushed {
+        Core::Writer => Op::NiuWritesFlushed {
             acked: tt_isa::arch::blackhole::noc::niu::WR_ACK_RECEIVED as i32,
             issued: reg::S5,
-            outstanding: tt_isa::arch::blackhole::noc::niu::reqs_outstanding(crate::mover::TXN)
-                as i32,
+            outstanding: tt_isa::arch::blackhole::noc::niu::reqs_outstanding(
+                crate::passes::mover::TXN,
+            ) as i32,
         },
         Core::Unpack | Core::Math | Core::Pack => {
             unreachable!("the cb operations belong to the two movers")
@@ -13061,7 +13108,8 @@ fn same_nest(k: &Kernel, a: &[OpId], b: &[OpId]) -> Result<bool, ttStatus> {
         if x == y {
             continue;
         }
-        let (Op::Loop { bound: ba, .. }, Op::Loop { bound: bb, .. }) = (k.at(*x), k.at(*y)) else {
+        let (Op::VirtLoop { bound: ba, .. }, Op::VirtLoop { bound: bb, .. }) = (k.at(*x), k.at(*y))
+        else {
             return Err(crate::status::internal_bug(
                 "lower: a recorded expand nest is not a loop",
             ));
@@ -13081,14 +13129,14 @@ fn same_nest(k: &Kernel, a: &[OpId], b: &[OpId]) -> Result<bool, ttStatus> {
 /// [`drain_niu`] as a machine op, for the sites that emit into an `ops` list
 /// rather than a machine kernel: a multicast's source is the leader's own reads,
 /// so the barrier belongs between the copies and the send.
-fn niu_drain() -> MirOp {
+fn niu_drain() -> Op {
     // A read barrier is tt-metal's `noc_async_read_barrier`: every read this
     // NIU issued has answered (`ncrisc_noc_reads_flushed`). The per-ID
     // `REQS_OUTSTANDING` counter is write completion -- a broadcast leaves it
     // at `1 - recipients` -- so it is not this barrier's counter, and a launch
     // that found it non-zero would spin on a value nothing will clear.
     use tt_isa::arch::blackhole::noc::niu;
-    MirOp::NiuReadsFlushed {
+    Op::NiuReadsFlushed {
         received: niu::RD_RESP_RECEIVED as i32,
         // The reader's issued count, seeded from this same counter when the
         // program starts and stepped by every `emit_request` (`s5` is outside
@@ -13104,7 +13152,7 @@ fn niu_drain() -> MirOp {
 fn index_page(
     k: &Kernel,
     plan: &Plan,
-    cbs: &crate::slab::Slab<Cb, crate::mir::CbInfo>,
+    cbs: &crate::slab::Slab<Cb, crate::kernel::CbInfo>,
     value: OpId,
 ) -> Result<(u32, u32), ttStatus> {
     let (buffer, offset) = match *k.at(value) {
@@ -13202,7 +13250,7 @@ fn binary(op: BOp, at: OpId) -> Result<BinarySfpOp, ttStatus> {
 /// is the one scratch lane the sequence needs. Every lane the sequence names
 /// is an operand of some op, which is what lets the allocation passes see and
 /// reuse them.
-fn cast_lanes(from: DType, to: DType, a: LReg, d: LReg, t: LReg) -> Result<Vec<MirOp>, ttStatus> {
+fn cast_lanes(from: DType, to: DType, a: LReg, d: LReg, t: LReg) -> Result<Vec<Op>, ttStatus> {
     // Mode words from the vendored `sfpi_constants.h` (Blackhole).
     const CAST_INT32_TO_SM32: u32 = 3;
     const CAST_INT32_TO_FP32_RNE: u32 = 0;
@@ -13213,22 +13261,22 @@ fn cast_lanes(from: DType, to: DType, a: LReg, d: LReg, t: LReg) -> Result<Vec<M
     const SETCC_NE0: u32 = 2;
     const ENCC_ALL: u32 = 0;
     const MASK_ON: u32 = 10;
-    let zero = LReg(tt_isa::arch::blackhole::sfpu::LREG_ZERO as u16);
-    let mut out: Vec<MirOp> = Vec::new();
+    let zero = LRegId(tt_isa::arch::blackhole::sfpu::LREG_ZERO as u16);
+    let mut out: Vec<Op> = Vec::new();
     match (from, to) {
         (DType::F32, DType::F32) | (DType::I32, DType::I32) | (DType::Bool, DType::Bool) => {
-            out.push(MirOp::SfpMov { a, d });
+            out.push(Op::SfpMov { a, d });
         }
         (DType::I32, DType::F32) => {
             // Two's complement to sign-magnitude, then sign-magnitude to FP32
             // (round to nearest even) -- the pair tt-metal's
             // `_calculate_typecast_int32_to_fp32_` splits into abs/cast/setsgn.
-            out.push(MirOp::SfpCast {
+            out.push(Op::SfpCast {
                 mod1: CAST_INT32_TO_SM32,
                 a,
                 d: t,
             });
-            out.push(MirOp::SfpCast {
+            out.push(Op::SfpCast {
                 mod1: CAST_INT32_TO_FP32_RNE,
                 a: t,
                 d,
@@ -13237,54 +13285,54 @@ fn cast_lanes(from: DType, to: DType, a: LReg, d: LReg, t: LReg) -> Result<Vec<M
         (DType::F32, DType::I32) => {
             // The exponent's lane flags decide which lanes saturate, so the
             // condition mask is on for the whole sequence.
-            out.push(MirOp::SfpEncc {
+            out.push(Op::SfpEncc {
                 first: 3,
                 second: 0,
                 mod1: MASK_ON,
             });
-            out.push(MirOp::LaneConst { lreg: d, bits: 0 });
-            out.push(MirOp::SfpExexp {
+            out.push(Op::LaneConst { lreg: d, bits: 0 });
+            out.push(Op::SfpExexp {
                 mod1: EXEXP_CC_SGN_COMP,
                 a,
                 d: t,
             });
             // Saturated lanes keep `INT_MIN` (`0x8000_0000`).
-            out.push(MirOp::LaneConst {
+            out.push(Op::LaneConst {
                 lreg: d,
                 bits: 0x8000_0000,
             });
-            out.push(MirOp::SfpIadd {
+            out.push(Op::SfpIadd {
                 imm: (-31i32 & 0xfff) as u32,
                 a: t,
                 d: t,
                 mod1: IADD_ARG_IMM,
             });
-            out.push(MirOp::SfpIadd {
+            out.push(Op::SfpIadd {
                 imm: 8,
                 a: t,
                 d: t,
                 mod1: IADD_ARG_IMM | IADD_CC_NONE,
             });
-            out.push(MirOp::SfpExman { mod1: 0, a, d });
-            out.push(MirOp::SfpShft {
+            out.push(Op::SfpExman { mod1: 0, a, d });
+            out.push(Op::SfpShft {
                 mod1: 0,
                 amount: t,
                 a: d,
                 d,
             });
-            out.push(MirOp::SfpEncc {
+            out.push(Op::SfpEncc {
                 first: 0,
                 second: 0,
                 mod1: ENCC_ALL,
             });
-            out.push(MirOp::SfpSetcc { mod1: 0, a });
-            out.push(MirOp::SfpIadd {
+            out.push(Op::SfpSetcc { mod1: 0, a });
+            out.push(Op::SfpIadd {
                 imm: 0,
                 a: zero,
                 d,
                 mod1: IADD_2SCOMP_LREG_DST | IADD_CC_NONE,
             });
-            out.push(MirOp::SfpEncc {
+            out.push(Op::SfpEncc {
                 first: 2,
                 second: 0,
                 mod1: MASK_ON,
@@ -13294,18 +13342,18 @@ fn cast_lanes(from: DType, to: DType, a: LReg, d: LReg, t: LReg) -> Result<Vec<M
             // A comparison's true has the sign bit set and its false is zero,
             // so a logical shift by 31 is the C value: one or zero. A negative
             // amount in the lane is a right shift.
-            out.push(MirOp::LaneConst {
+            out.push(Op::LaneConst {
                 lreg: t,
                 bits: (-31i32) as u32,
             });
-            out.push(MirOp::SfpShft {
+            out.push(Op::SfpShft {
                 mod1: 0,
                 amount: t,
                 a,
                 d,
             });
             if to == DType::F32 {
-                out.push(MirOp::SfpCast {
+                out.push(Op::SfpCast {
                     mod1: CAST_INT32_TO_FP32_RNE,
                     a: d,
                     d,
@@ -13314,14 +13362,14 @@ fn cast_lanes(from: DType, to: DType, a: LReg, d: LReg, t: LReg) -> Result<Vec<M
         }
         (_, DType::Bool) => {
             // `x != 0`, with `-1.0f` as the true a comparison writes.
-            out.push(MirOp::SfpEncc {
+            out.push(Op::SfpEncc {
                 first: 3,
                 second: 0,
                 mod1: MASK_ON,
             });
             let cond = if from == DType::F32 {
                 // `|x|` first: `-0.0` is zero and a NaN is not.
-                out.push(MirOp::UnarySfp {
+                out.push(Op::UnarySfp {
                     op: UnarySfpOp::Abs,
                     a,
                     d: t,
@@ -13330,16 +13378,16 @@ fn cast_lanes(from: DType, to: DType, a: LReg, d: LReg, t: LReg) -> Result<Vec<M
             } else {
                 a
             };
-            out.push(MirOp::SfpMov { a: zero, d });
-            out.push(MirOp::SfpSetcc {
+            out.push(Op::SfpMov { a: zero, d });
+            out.push(Op::SfpSetcc {
                 mod1: SETCC_NE0,
                 a: cond,
             });
-            out.push(MirOp::LaneConst {
+            out.push(Op::LaneConst {
                 lreg: d,
                 bits: 0xbf80_0000,
             });
-            out.push(MirOp::SfpEncc {
+            out.push(Op::SfpEncc {
                 first: 2,
                 second: 0,
                 mod1: MASK_ON,
@@ -13434,12 +13482,28 @@ grid %nx,%ny
 ";
         let k = Kernel::parse(PROGRAM).expect("it parses");
         k.verify().expect("it verifies");
-        let k = crate::unroll::unroll(&k).expect("unroll");
-        let k = crate::unfold::unfold(&k).expect("unfold");
-        let k = crate::fuse_matmul_transpose::fuse_matmul_transpose(&k).expect("transpose");
-        let mut k = crate::mover::add_movers(&k).expect("the movers are added");
+        let k = {
+            let mut __k = k.clone();
+            __k.unroll().expect("unroll");
+            __k
+        };
+        let k = {
+            let mut __k = k.clone();
+            __k.unfold().expect("unfold");
+            __k
+        };
+        let k = {
+            let mut __k = k.clone();
+            __k.fuse_matmul_transpose().expect("transpose");
+            __k
+        };
+        let mut k = {
+            let mut __k = k.clone();
+            __k.add_movers().expect("the movers are added");
+            __k
+        };
         k.sync_cbs().expect("cbs");
-        crate::lock_dst::lock_dst(&mut k).expect("dst locks");
+        k.lock_dst().expect("dst locks");
         assert_eq!(
             k.lower().map(|_| ()),
             Err(ttStatus::TT_TODO_COLLECTIVE),
@@ -13468,7 +13532,11 @@ copy 32,32 %po [0] = %bo [0]
 ";
         let k = Kernel::parse(PROGRAM).expect("it parses");
         k.verify().expect("it verifies");
-        let k = crate::mover::add_movers(&k).expect("the movers are added");
+        let mut k = {
+            let mut __k = k.clone();
+            __k.add_movers().expect("the movers are added");
+            __k
+        };
         assert_eq!(
             k.lower().expect_err("an integer broadcast has no path"),
             ttStatus::TT_TODO_BROADCAST_SFPU
@@ -13502,9 +13570,16 @@ endloop
 ";
         let k = Kernel::parse(PROGRAM).expect("it parses");
         k.verify().expect("it verifies");
-        let k = crate::mover::add_movers(&k).expect("the movers are added");
-        k.lower().expect("a nested computed shift amount stages");
-        crate::compile::compile(&k, crate::mir::Target::Blackhole)
+        let k = {
+            let mut __k = k.clone();
+            __k.add_movers().expect("the movers are added");
+            __k
+        };
+        let mut lowered = k.clone();
+        lowered
+            .lower()
+            .expect("a nested computed shift amount stages");
+        crate::compile::compile(&k, crate::kernel::Target::Blackhole)
             .expect("the staged program compiles");
     }
 
@@ -13517,11 +13592,15 @@ endloop
     /// `%sv = mul %vv %sc` its lane use).
     #[test]
     fn a_packed_scale_page_read_takes_the_lane_path() {
-        let text = include_str!("../programs/fp8_gather_f0.ir");
+        let text = include_str!("../../programs/fp8_gather_f0.ir");
         let k = Kernel::parse(text).expect("it parses");
         k.verify().expect("it verifies");
-        let k = crate::mover::add_movers(&k).expect("the movers are added");
-        crate::compile::compile(&k, crate::mir::Target::Blackhole)
+        let k = {
+            let mut __k = k.clone();
+            __k.add_movers().expect("the movers are added");
+            __k
+        };
+        crate::compile::compile(&k, crate::kernel::Target::Blackhole)
             .expect("the packed-scale gather compiles");
     }
 
@@ -13553,16 +13632,16 @@ endloop
             let mut regs = [0u32; 32];
             for op in &ops {
                 match *op {
-                    MirOp::Li { reg, value } => regs[reg as usize] = value,
-                    MirOp::Lw { reg, base, at } => {
+                    Op::Li { reg, value } => regs[reg as usize] = value,
+                    Op::Lw { reg, base, at } => {
                         let addr = regs[base as usize].wrapping_add(at as u32);
                         regs[reg as usize] = mem.get(&addr).copied().unwrap_or(0xdead_beef);
                     }
-                    MirOp::Sw { value, base, at } => {
+                    Op::Sw { value, base, at } => {
                         let addr = regs[base as usize].wrapping_add(at as u32);
                         mem.insert(addr, regs[value as usize]);
                     }
-                    MirOp::IArith { op, d, a, b } => {
+                    Op::IArith { op, d, a, b } => {
                         let (x, y) = (regs[a as usize], regs[b as usize]);
                         regs[d as usize] = match op {
                             IOp::Sub => x.wrapping_sub(y),
@@ -13594,7 +13673,7 @@ endloop
     /// walks `[0, 2]`, two halves of the same four-row group.
     #[test]
     fn a_row_lane_body_walks_both_column_halves() {
-        let at = crate::ir::OpId(0);
+        let at = crate::kernel::OpId(0);
         assert_eq!(
             sfp_rows(RegShape::Row, at).unwrap(),
             vec![0, 2],
@@ -13608,7 +13687,7 @@ const MATMUL_AM_HALF: u32 = 2;
 const MATMUL_AM_GROUP: u32 = 3;
 const MATMUL_AM_FI: u32 = 4;
 
-fn mvmul_group(role: &mut Vec<MirOp>, reg: Dst, at: u32, b_transpose: bool, lofi: bool) {
+fn mvmul_group(role: &mut Vec<Op>, reg: Dst, at: u32, b_transpose: bool, lofi: bool) {
     // A packed operand runs LoFi, as tt-metal's BFLOAT8_B rows do
     // (`GEMM_FLOPS.md:281`, `MathFidelity.LoFi`): one MVMUL per face product
     // instead of the `fidelity` phases, which the phase's address-modifier
@@ -13617,7 +13696,7 @@ fn mvmul_group(role: &mut Vec<MirOp>, reg: Dst, at: u32, b_transpose: bool, lofi
     // (they are the same word -- `MVMUL` with `ADDR_MOD_1`), so the product is
     // their terminal's word alone, which clears the counter again.
     if lofi {
-        role.push(MirOp::Mvmul {
+        role.push(Op::Mvmul {
             reg,
             at,
             addr_mod: MATMUL_AM_HALF,
@@ -13636,7 +13715,7 @@ fn mvmul_group(role: &mut Vec<MirOp>, reg: Dst, at: u32, b_transpose: bool, lofi
             } else {
                 MATMUL_AM_PHASE
             };
-            role.push(MirOp::Mvmul {
+            role.push(Op::Mvmul {
                 reg,
                 at: at + 8 * half,
                 addr_mod,
@@ -13650,7 +13729,7 @@ fn mvmul_group(role: &mut Vec<MirOp>, reg: Dst, at: u32, b_transpose: bool, lofi
 }
 
 fn matmul_tile_mop(
-    m: &mut MachineKernel,
+    m: &mut Kernel,
     cb_a: Cb,
     stage_a: bool,
     page_a: u32,
@@ -13669,7 +13748,7 @@ fn matmul_tile_mop(
     // The page each unpacker is already pointed at (unit 1 = A, unit 0 = B).
     let mut base_cache: [Option<(Cb, u32, Option<u8>)>; 2] = [None, None];
     // The unpack config each unit is carrying.
-    let mut cfg_cache: [Option<MirOp>; 2] = [None, None];
+    let mut cfg_cache: [Option<Op>; 2] = [None, None];
     // Both operands packed (`Bfp8_b`/`Bfp4_b`) is tt-metal's BFLOAT8_B row:
     // LoFi, one fidelity phase, not four (`GEMM_FLOPS.md:281`). A mixed
     // product (a `bf16` activation by an `bf8` weight) is not that row: the
@@ -13688,15 +13767,12 @@ fn matmul_tile_mop(
     // (`cmath_common.h:267-284`, `llk_math_matmul.h:996`): the tile's register
     // is a config offset, `tile_index << 6`, added to the counter. The counters
     // themselves are where the init left them.
-    m.push(
-        Core::Math,
-        MirOp::SetDstTarget { reg: acc_reg },
-    );
+    m.push(Core::Math, Op::SetDstTarget { reg: acc_reg });
     // A staged operand's page is published by the packer (T2) before the
     // unpacker reads it, and released after the last face.
     for (cb, staged) in [(cb_a, stage_a), (cb_b, stage_b)] {
         if staged {
-            m.push(Core::Unpack, MirOp::CbWait { cb, n: 1 });
+            m.push(Core::Unpack, Op::CbWait { cb, n: 1 });
         }
     }
     // tt-metal's execute side for the tile, `reuse_a` arm
@@ -13718,7 +13794,7 @@ fn matmul_tile_mop(
     if first {
         m.push(
             Core::Unpack,
-            MirOp::Setadczw {
+            Op::Setadczw {
                 w0: Some(0),
                 w1: Some(0),
                 u0: true,
@@ -13730,7 +13806,7 @@ fn matmul_tile_mop(
         for unit in [0u8, 1u8] {
             m.push(
                 Core::Unpack,
-                MirOp::SetadcxWord {
+                Op::SetadcxWord {
                     unit,
                     first: 0,
                     count: TILE_ELEMENTS,
@@ -13744,7 +13820,7 @@ fn matmul_tile_mop(
             unpack_config_cached(
                 m,
                 &mut cfg_cache,
-                MirOp::UnpackConfig {
+                Op::UnpackConfig {
                     unit,
                     to_src: true,
                     dtype,
@@ -13757,7 +13833,7 @@ fn matmul_tile_mop(
     }
     m.push(
         Core::Unpack,
-        MirOp::UnpacrWord {
+        Op::UnpacrWord {
             unit: 1,
             flip: true,
             addr_mode: 0,
@@ -13765,7 +13841,7 @@ fn matmul_tile_mop(
     );
     m.push(
         Core::Unpack,
-        MirOp::Mop {
+        Op::Mop {
             template: 0,
             count: 0,
             mask_lo: 0,
@@ -13783,7 +13859,7 @@ fn matmul_tile_mop(
     // double-loop template run.
     m.push(
         Core::Math,
-        MirOp::Mop {
+        Op::Mop {
             template: 1,
             count: 0,
             mask_lo: 0,
@@ -13797,7 +13873,7 @@ fn matmul_tile_mop(
     // `SrcA`).
     m.push(
         Core::Math,
-        MirOp::Setrwc {
+        Op::Setrwc {
             src_a: 0,
             src_b: 0,
             dst: 0,
@@ -13813,7 +13889,7 @@ fn matmul_tile_mop(
     // lane store or fill would land one tile further on.
     m.push(
         Core::Math,
-        MirOp::ThreadWord {
+        Op::ThreadWord {
             addr: DEST_TARGET_REG_CFG_MATH_OFFSET,
             value: 0,
         },
@@ -13823,7 +13899,6 @@ fn matmul_tile_mop(
     }
     Ok(())
 }
-
 
 /// tt-metal's `matmul_block` body for the MOP path: one unpack per reuse row
 /// per k step, the replay's own base step walking the `ct_dim` streamed tiles,
@@ -13841,7 +13916,7 @@ fn matmul_tile_mop(
 /// first (`llk_math_matmul.h:940-1032`).
 #[allow(clippy::too_many_arguments)]
 fn matmul_block_mop(
-    m: &mut MachineKernel,
+    m: &mut Kernel,
     cb_a: Cb,
     page_a: u32,
     extra_a: Option<u8>,
@@ -13867,7 +13942,7 @@ fn matmul_block_mop(
     // init", `llk_unpack_AB_matmul.h:317-322`). Emitting them inside the step
     // loop both repeats the work per product and lands config writes between a
     // streaming `MOP` and the next step's base pair.
-    let mut cfg_cache: [Option<MirOp>; 2] = [None, None];
+    let mut cfg_cache: [Option<Op>; 2] = [None, None];
     for (unit, dtype, haloize) in [(1u8, dt_a, false), (0u8, dt_b, b_transpose)] {
         // `configure_unpack_AB` (`cunpack_common.h:799-812`): the ch1
         // destination counter is enabled for unpacker 0 only, and the face
@@ -13880,7 +13955,7 @@ fn matmul_block_mop(
         unpack_config_cached(
             m,
             &mut cfg_cache,
-            MirOp::UnpackConfig {
+            Op::UnpackConfig {
                 unit,
                 to_src: true,
                 dtype,
@@ -13906,7 +13981,7 @@ fn matmul_block_mop(
             let i = u32::try_from(i).map_err(|_| ttStatus::TT_INTERNAL_BUG)?;
             m.push(
                 Core::Unpack,
-                MirOp::Li {
+                Op::Li {
                     reg: *reg,
                     value: (page_a + i * a_k * page_bytes_a) / 16,
                 },
@@ -13914,7 +13989,7 @@ fn matmul_block_mop(
             if let Some(base) = extra_a {
                 m.push(
                     Core::Unpack,
-                    MirOp::IArith {
+                    Op::IArith {
                         op: IOp::Add,
                         d: *reg,
                         a: *reg,
@@ -13925,7 +14000,7 @@ fn matmul_block_mop(
         }
         m.push(
             Core::Unpack,
-            MirOp::Li {
+            Op::Li {
                 reg: reg_b,
                 value: page_b / 16,
             },
@@ -13933,7 +14008,7 @@ fn matmul_block_mop(
         if let Some(base) = extra_b {
             m.push(
                 Core::Unpack,
-                MirOp::IArith {
+                Op::IArith {
                     op: IOp::Add,
                     d: reg_b,
                     a: reg_b,
@@ -13951,7 +14026,7 @@ fn matmul_block_mop(
         // the first half of the block.
         m.push(
             Core::Unpack,
-            MirOp::Setadczw {
+            Op::Setadczw {
                 w0: Some(0),
                 w1: Some(0),
                 u0: true,
@@ -13963,7 +14038,7 @@ fn matmul_block_mop(
         for unit in [0u8, 1u8] {
             m.push(
                 Core::Unpack,
-                MirOp::SetadcxWord {
+                Op::SetadcxWord {
                     unit,
                     first: 0,
                     count: TILE_ELEMENTS,
@@ -13980,7 +14055,7 @@ fn matmul_block_mop(
         // have already set.
         m.push(
             Core::Math,
-            MirOp::Setrwc {
+            Op::Setrwc {
                 src_a: 0,
                 src_b: 0,
                 dst: 0,
@@ -13990,14 +14065,14 @@ fn matmul_block_mop(
             },
         );
         for role in [Core::Unpack, Core::Math, Core::Pack] {
-            m.push(role, MirOp::Loop { count: a_k });
+            m.push(role, Op::Loop { count: a_k });
         }
         for (row, reg_a) in row_regs.iter().enumerate() {
             let row = u32::try_from(row).map_err(|_| ttStatus::TT_INTERNAL_BUG)?;
             let mut base_cache: [Option<(Cb, u32, Option<u8>)>; 2] = [None, None];
             m.push(
                 Core::Unpack,
-                MirOp::SemPollBelow {
+                Op::SemPollBelow {
                     sem: SEM_UNPACK_SYNC,
                     bound: 2,
                 },
@@ -14015,13 +14090,13 @@ fn matmul_block_mop(
             // `wait_for_next_context(2)` waits forever.
             m.push(
                 Core::Unpack,
-                MirOp::SemPost {
+                Op::SemPost {
                     sem: SEM_UNPACK_SYNC,
                 },
             );
             m.push(
                 Core::Unpack,
-                MirOp::UnpacrWord {
+                Op::UnpacrWord {
                     unit: 1,
                     flip: true,
                     addr_mode: 0,
@@ -14029,7 +14104,7 @@ fn matmul_block_mop(
             );
             m.push(
                 Core::Unpack,
-                MirOp::Mop {
+                Op::Mop {
                     template: 0,
                     count: (n_tiles - 1) as u8,
                     mask_lo: 0,
@@ -14037,20 +14112,20 @@ fn matmul_block_mop(
             );
             m.push(
                 Core::Unpack,
-                MirOp::SemGet {
+                Op::SemGet {
                     sem: SEM_UNPACK_SYNC,
                 },
             );
             for j in 0..n_tiles {
                 m.push(
                     Core::Math,
-                    MirOp::SetDstTarget {
+                    Op::SetDstTarget {
                         reg: acc_regs[usize::from((row * n_tiles + j) as u16)],
                     },
                 );
                 m.push(
                     Core::Math,
-                    MirOp::Mop {
+                    Op::Mop {
                         template: 1,
                         count: 0,
                         mask_lo: 0,
@@ -14059,7 +14134,7 @@ fn matmul_block_mop(
             }
             m.push(
                 Core::Math,
-                MirOp::Setrwc {
+                Op::Setrwc {
                     src_a: 0,
                     src_b: 0,
                     dst: 0,
@@ -14071,7 +14146,7 @@ fn matmul_block_mop(
         }
         m.push(
             Core::Unpack,
-            MirOp::Li {
+            Op::Li {
                 reg: reg_step,
                 value: page_bytes_a / 16,
             },
@@ -14079,7 +14154,7 @@ fn matmul_block_mop(
         for reg in &row_regs {
             m.push(
                 Core::Unpack,
-                MirOp::IArith {
+                Op::IArith {
                     op: IOp::Add,
                     d: *reg,
                     a: *reg,
@@ -14089,14 +14164,14 @@ fn matmul_block_mop(
         }
         m.push(
             Core::Unpack,
-            MirOp::Li {
+            Op::Li {
                 reg: reg_step,
                 value: (n_tiles * page_bytes_b) / 16,
             },
         );
         m.push(
             Core::Unpack,
-            MirOp::IArith {
+            Op::IArith {
                 op: IOp::Add,
                 d: reg_b,
                 a: reg_b,
@@ -14104,7 +14179,7 @@ fn matmul_block_mop(
             },
         );
         for role in [Core::Unpack, Core::Math, Core::Pack] {
-            m.push(role, MirOp::EndLoop);
+            m.push(role, Op::EndLoop);
         }
     } else {
         // More rows than unpack scratch registers: the laid-out form.
@@ -14127,7 +14202,7 @@ fn matmul_block_mop(
                 // `UNPACR`s are still in flight.
                 m.push(
                     Core::Unpack,
-                    MirOp::SemPollBelow {
+                    Op::SemPollBelow {
                         sem: SEM_UNPACK_SYNC,
                         bound: 2,
                     },
@@ -14138,7 +14213,7 @@ fn matmul_block_mop(
                 let mut base_cache: [Option<(Cb, u32, Option<u8>)>; 2] = [None, None];
                 m.push(
                     Core::Unpack,
-                    MirOp::Li {
+                    Op::Li {
                         reg: reg::A3,
                         value: pa / 16,
                     },
@@ -14146,7 +14221,7 @@ fn matmul_block_mop(
                 if let Some(base) = extra_a {
                     m.push(
                         Core::Unpack,
-                        MirOp::IArith {
+                        Op::IArith {
                             op: IOp::Add,
                             d: reg::A3,
                             a: reg::A3,
@@ -14156,7 +14231,7 @@ fn matmul_block_mop(
                 }
                 m.push(
                     Core::Unpack,
-                    MirOp::Li {
+                    Op::Li {
                         reg: reg::A4,
                         value: pb / 16,
                     },
@@ -14164,7 +14239,7 @@ fn matmul_block_mop(
                 if let Some(base) = extra_b {
                     m.push(
                         Core::Unpack,
-                        MirOp::IArith {
+                        Op::IArith {
                             op: IOp::Add,
                             d: reg::A4,
                             a: reg::A4,
@@ -14187,44 +14262,44 @@ fn matmul_block_mop(
                 // waits for a value that never comes down.
                 m.push(
                     Core::Unpack,
-                    MirOp::SemPost {
+                    Op::SemPost {
                         sem: SEM_UNPACK_SYNC,
                     },
                 );
                 m.push(
                     Core::Unpack,
-                    MirOp::UnpacrWord {
+                    Op::UnpacrWord {
                         unit: 1,
                         flip: true,
                         addr_mode: 0,
                     },
                 );
                 if k == 0 && i == 0 {
-        m.push(
-            Core::Unpack,
-            MirOp::Setadczw {
-                w0: Some(0),
-                w1: Some(0),
-                u0: true,
-                u1: true,
-                z0: Some(0),
-                z1: Some(0),
-            },
-        );
-        for unit in [0u8, 1u8] {
-            m.push(
-                Core::Unpack,
-                MirOp::SetadcxWord {
-                    unit,
-                    first: 0,
-                    count: TILE_ELEMENTS,
-                },
-            );
-        }
+                    m.push(
+                        Core::Unpack,
+                        Op::Setadczw {
+                            w0: Some(0),
+                            w1: Some(0),
+                            u0: true,
+                            u1: true,
+                            z0: Some(0),
+                            z1: Some(0),
+                        },
+                    );
+                    for unit in [0u8, 1u8] {
+                        m.push(
+                            Core::Unpack,
+                            Op::SetadcxWord {
+                                unit,
+                                first: 0,
+                                count: TILE_ELEMENTS,
+                            },
+                        );
+                    }
                 }
                 m.push(
                     Core::Unpack,
-                    MirOp::Mop {
+                    Op::Mop {
                         template: 0,
                         count: (n_tiles - 1) as u8,
                         mask_lo: 0,
@@ -14232,7 +14307,7 @@ fn matmul_block_mop(
                 );
                 m.push(
                     Core::Unpack,
-                    MirOp::SemGet {
+                    Op::SemGet {
                         sem: SEM_UNPACK_SYNC,
                     },
                 );
@@ -14244,13 +14319,13 @@ fn matmul_block_mop(
                 for j in 0..n_tiles {
                     m.push(
                         Core::Math,
-                        MirOp::SetDstTarget {
+                        Op::SetDstTarget {
                             reg: acc_regs[usize::from((i * n_tiles + j) as u16)],
                         },
                     );
                     m.push(
                         Core::Math,
-                        MirOp::Mop {
+                        Op::Mop {
                             template: 1,
                             count: 0,
                             mask_lo: 0,
@@ -14259,7 +14334,7 @@ fn matmul_block_mop(
                 }
                 m.push(
                     Core::Math,
-                    MirOp::Setrwc {
+                    Op::Setrwc {
                         src_a: 0,
                         src_b: 0,
                         dst: 0,
@@ -14276,7 +14351,7 @@ fn matmul_block_mop(
     // `cmath_common.h:313-323`).
     m.push(
         Core::Math,
-        MirOp::ThreadWord {
+        Op::ThreadWord {
             addr: DEST_TARGET_REG_CFG_MATH_OFFSET,
             value: 0,
         },
@@ -14288,7 +14363,7 @@ fn matmul_block_mop(
 /// math `MOP` (`matmul_tile_mop`).
 #[allow(clippy::too_many_arguments)]
 fn matmul_tile(
-    m: &mut MachineKernel,
+    m: &mut Kernel,
     cb_a: Cb,
     stage_a: bool,
     page_a: u32,
@@ -14305,8 +14380,21 @@ fn matmul_tile(
     first: bool,
 ) -> Result<(), ttStatus> {
     matmul_tile_mop(
-        m, cb_a, stage_a, page_a, extra_a, cb_b, stage_b, page_b, extra_b, acc_reg, dt_a, dt_b,
-        b_transpose, finish, first,
+        m,
+        cb_a,
+        stage_a,
+        page_a,
+        extra_a,
+        cb_b,
+        stage_b,
+        page_b,
+        extra_b,
+        acc_reg,
+        dt_a,
+        dt_b,
+        b_transpose,
+        finish,
+        first,
     )
 }
 
@@ -14315,16 +14403,16 @@ fn matmul_tile(
 /// address is relative to it, so the counter goes back to 0. Its writes are
 /// still in flight, so the accumulator is not readable (the pack follows on
 /// T2) until the unit drains.
-fn matmul_finish(m: &mut MachineKernel, cb_a: Cb, stage_a: bool, cb_b: Cb, stage_b: bool) {
-    m.push(Core::Math, MirOp::WaitMatrix);
+fn matmul_finish(m: &mut Kernel, cb_a: Cb, stage_a: bool, cb_b: Cb, stage_b: bool) {
+    m.push(Core::Math, Op::WaitMatrix);
     for (cb, staged) in [(cb_a, stage_a), (cb_b, stage_b)] {
         if staged {
-            m.push(Core::Unpack, MirOp::CbPop { cb, n: 1 });
+            m.push(Core::Unpack, Op::CbPop { cb, n: 1 });
         }
     }
     m.push(
         Core::Math,
-        MirOp::Setrwc {
+        Op::Setrwc {
             src_a: 0,
             src_b: 0,
             dst: 0,
@@ -14336,7 +14424,7 @@ fn matmul_finish(m: &mut MachineKernel, cb_a: Cb, stage_a: bool, cb_b: Cb, stage
 }
 
 /// The bytes of one page of a cb, for a block's per-tile page step.
-fn cb_page_bytes(m: &MachineKernel, cb: Cb) -> Result<u32, ttStatus> {
+fn cb_page_bytes(m: &Kernel, cb: Cb) -> Result<u32, ttStatus> {
     m.cbs
         .get(cb)
         .map(|info| info.page_bytes)
@@ -14360,7 +14448,7 @@ fn tile_page(base: u32, extra: Option<u8>, tile: u32, page_bytes: u32) -> (u32, 
 /// plane, its element run and the page, then the request. The seed and the
 /// block reload share it; tt-metal's `unpack_tile<...>` is the same sequence.
 fn unpack_tile(
-    m: &mut MachineKernel,
+    m: &mut Kernel,
     cb: Cb,
     dtype: DType,
     elements: u32,
@@ -14368,10 +14456,10 @@ fn unpack_tile(
     page_extra: Option<u8>,
     reg: Dst,
 ) -> Result<(), ttStatus> {
-    m.push(Core::Unpack, MirOp::Setdst { reg });
+    m.push(Core::Unpack, Op::Setdst { reg });
     m.push(
         Core::Unpack,
-        MirOp::Setadczw {
+        Op::Setadczw {
             w0: None,
             w1: None,
             u0: true,
@@ -14382,7 +14470,7 @@ fn unpack_tile(
     );
     m.push(
         Core::Unpack,
-        MirOp::Setadcx {
+        Op::Setadcx {
             unit: 0,
             first: 0,
             count: elements,
@@ -14390,7 +14478,7 @@ fn unpack_tile(
     );
     m.push(
         Core::Unpack,
-        MirOp::UnpackConfig {
+        Op::UnpackConfig {
             unit: 0,
             to_src: false,
             dtype,
@@ -14402,7 +14490,7 @@ fn unpack_tile(
     push_unpack_base(m, cb, 0, page_offset, page_extra)?;
     m.push(
         Core::Unpack,
-        MirOp::Unpacr {
+        Op::Unpacr {
             unit: 0,
             count: elements,
             flip: false,
@@ -14416,7 +14504,7 @@ fn unpack_tile(
 /// `MOVA2D` widens it. tt-lang's `copy_tile` casts the same way
 /// (`llk_math_eltwise_unary_sfpu_typecast` has no SFPU kernel for that pair).
 fn widen_tile(
-    m: &mut MachineKernel,
+    m: &mut Kernel,
     cb: Cb,
     dtype: DType,
     elements: u32,
@@ -14428,7 +14516,7 @@ fn widen_tile(
     // descriptor's four faces, 64 `SrcA` rows.
     m.push(
         Core::Unpack,
-        MirOp::Setadczw {
+        Op::Setadczw {
             w0: None,
             w1: None,
             u0: true,
@@ -14439,7 +14527,7 @@ fn widen_tile(
     );
     m.push(
         Core::Unpack,
-        MirOp::UnpackConfig {
+        Op::UnpackConfig {
             unit: 0,
             to_src: true,
             dtype,
@@ -14451,7 +14539,7 @@ fn widen_tile(
     push_unpack_base(m, cb, 0, page_offset, page_extra)?;
     m.push(
         Core::Unpack,
-        MirOp::Unpacr {
+        Op::Unpacr {
             unit: 0,
             count: elements,
             // `UNPACR`'s bit 6: `Set_Data_Valid` on
@@ -14467,7 +14555,7 @@ fn widen_tile(
     // own destination does.
     m.push(
         Core::Math,
-        MirOp::Setrwc {
+        Op::Setrwc {
             src_a: 0,
             src_b: 0,
             dst: 0,
@@ -14511,7 +14599,7 @@ fn widen_tile(
     for band in 0..(DST_ROWS / 8) {
         m.push(
             Core::Math,
-            MirOp::Mova2d {
+            Op::Mova2d {
                 use_dst32b_lo: false,
                 src_row: 8 * band,
                 addr_mod: 0,
@@ -14525,7 +14613,7 @@ fn widen_tile(
     // unpacker now that the Matrix Unit has read it.
     m.push(
         Core::Math,
-        MirOp::Setrwc {
+        Op::Setrwc {
             src_a: 0,
             src_b: 0,
             dst: 0,

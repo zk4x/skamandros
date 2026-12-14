@@ -259,10 +259,7 @@ fn text_params(text: &str) -> Vec<TextParam> {
     out
 }
 
-fn write_fixture(
-    out: &Path, 
-    name: &str, 
-    params: &[Param]) -> Result<(), Error> {
+fn write_fixture(out: &Path, name: &str, params: &[Param]) -> Result<(), Error> {
     let text = fs::read_to_string(out.join(format!("qwen_{name}.ir")))?;
     let declared = text_params(&text);
     assert_eq!(
@@ -312,7 +309,11 @@ fn write_fixture(
         }
     }
     fs::write(out.join(format!("qwen_{name}.fx")), blob)?;
-    eprintln!("{name}: {} params, {} bytes of .ir", params.len(), text.len());
+    eprintln!(
+        "{name}: {} params, {} bytes of .ir",
+        params.len(),
+        text.len()
+    );
     Ok(())
 }
 
@@ -630,10 +631,7 @@ fn q4_case(out: &Path, residual: bool, a_bf16_in: bool, field_base: usize) -> Re
         params.push(Param::f32(&vec![0f32; TILES * 1024]));
         params[ans_at] = params[ans_at].clone().checked_idx(idx, leg_want, 1e-2);
         params.push(Param::zero(Dt::F32, 1024));
-        write_fixture(
-            out, 
-            &format!("q4_gemm4_fused_residual{suffix}"), 
-            &params)?;
+        write_fixture(out, &format!("q4_gemm4_fused_residual{suffix}"), &params)?;
         return Ok(());
     }
     let answer = params.len();
@@ -641,16 +639,10 @@ fn q4_case(out: &Path, residual: bool, a_bf16_in: bool, field_base: usize) -> Re
     params[answer] = params[answer].clone().checked_idx(idx, leg_want, 1e-2);
     if a_bf16_in {
         params.push(Param::zero(Dt::Bf16, 1024));
-        write_fixture(
-            out, 
-            &format!("q4_gemm4_fused_bf16{suffix}"), 
-            &params)?;
+        write_fixture(out, &format!("q4_gemm4_fused_bf16{suffix}"), &params)?;
     } else {
         params.push(Param::zero(Dt::F32, 1024));
-        write_fixture(
-            out, 
-            &format!("q4_gemm4_fused{suffix}"), 
-            &params)?;
+        write_fixture(out, &format!("q4_gemm4_fused{suffix}"), &params)?;
     }
     Ok(())
 }
@@ -717,10 +709,7 @@ fn q4_prefill_case(out: &Path, field_base: usize) -> Result<(), Error> {
     // `m*tiles + field_base` per token.
     let (idx, leg_want) = leg_check(&want_pages, TILES, TOKENS, field_base, 1);
     params[ans] = params[ans].clone().checked_idx(idx, leg_want, 1e-2);
-    write_fixture(
-        out, 
-        &format!("q4_gemm4_prefill{suffix}"), 
-        &params)?;
+    write_fixture(out, &format!("q4_gemm4_prefill{suffix}"), &params)?;
 
     let fields = 8usize;
     let mut params = Vec::new();
@@ -742,10 +731,7 @@ fn q4_prefill_case(out: &Path, field_base: usize) -> Result<(), Error> {
     let ans = params.len();
     params.push(Param::f32(&vec![0f32; TOKENS * TILES * 1024]));
     params[ans] = params[ans].clone().checked(want, 0.0);
-    write_fixture(
-        out, 
-        "q4_gemm4_prefill_merge", 
-        &params)?;
+    write_fixture(out, "q4_gemm4_prefill_merge", &params)?;
     Ok(())
 }
 
@@ -922,13 +908,14 @@ fn bfp8_case(out: &Path, residual: bool) -> Result<(), Error> {
         .clone()
         .checked(answer_pages(&want, TILES), 1e-2);
     write_fixture(
-        out, 
+        out,
         if residual {
             "bfp8_gemm_fused_residual"
         } else {
             "bfp8_gemm_fused"
-        }, 
-        &params)
+        },
+        &params,
+    )
 }
 
 fn bfp8_prefill_case(out: &Path) -> Result<(), Error> {
@@ -968,10 +955,7 @@ fn bfp8_prefill_case(out: &Path) -> Result<(), Error> {
         Param::bf8_page_words(&words),
         Param::bf16(&vec![0f32; TOKENS * TILES * 1024]).checked(want, 1e-2),
     ];
-    write_fixture(
-        out, 
-        "bfp8_prefill_mcast", 
-        &params)
+    write_fixture(out, "bfp8_prefill_mcast", &params)
 }
 
 // ---------------------------------------------------------------------------
@@ -1015,10 +999,7 @@ fn dense_case(out: &Path, fields: usize, residual: bool) -> Result<(), Error> {
         params.push(
             Param::f32(&vec![0f32; TILES * 1024]).checked(answer_pages(&wants[0], TILES), 1e-2),
         );
-        return write_fixture(
-            out, 
-            "dense_band_residual", 
-            &params);
+        return write_fixture(out, "dense_band_residual", &params);
     }
     for want in &wants {
         params.push(Param::f32(&vec![0f32; TILES * 1024]).checked(answer_pages(want, TILES), 1e-2));
@@ -1028,7 +1009,7 @@ fn dense_case(out: &Path, fields: usize, residual: bool) -> Result<(), Error> {
     } else {
         "dense_matmul_band_fields"
     };
-    write_fixture(out,  name,  &params)
+    write_fixture(out, name, &params)
 }
 
 fn dense_prefill_case(out: &Path) -> Result<(), Error> {
@@ -1068,10 +1049,7 @@ fn dense_prefill_case(out: &Path) -> Result<(), Error> {
         Param::bf16_bits(&b_pages),
         Param::f32(&vec![0f32; TOKENS * TILES * 1024]).checked(want, 1e-2),
     ];
-    write_fixture(
-        out, 
-        "dense_prefill", 
-        &params)
+    write_fixture(out, "dense_prefill", &params)
 }
 
 // ---------------------------------------------------------------------------
@@ -1131,10 +1109,7 @@ fn norm_case(out: &Path) -> Result<(), Error> {
             1e-3,
         ),
     ];
-    write_fixture(
-        out, 
-        "norm_rms_norm_factors", 
-        &f_params)?;
+    write_fixture(out, "norm_rms_norm_factors", &f_params)?;
     let wp = norm::weight_pages(&w);
     let s_params = vec![
         Param::f32(&x),
@@ -1143,10 +1118,7 @@ fn norm_case(out: &Path) -> Result<(), Error> {
         Param::f32(&vec![0f32; TILES * 1024])
             .checked(f64s(&norm_reference(&x, &w, TILES, EPS)), 1e-2),
     ];
-    write_fixture(
-        out, 
-        "norm_rms_norm_scale", 
-        &s_params)?;
+    write_fixture(out, "norm_rms_norm_scale", &s_params)?;
 
     const TOKENS: usize = 2;
     let xr = activation(TOKENS * TILES * 1024, 0xa2, 9.4);
@@ -1167,10 +1139,7 @@ fn norm_case(out: &Path) -> Result<(), Error> {
         Param::f32(&xr),
         Param::f32(&vec![0f32; TOKENS * 1024]).checked_idx(f_idx, f_want, 1e-3),
     ];
-    write_fixture(
-        out, 
-        "norm_rms_norm_factors_rows", 
-        &fr_params)?;
+    write_fixture(out, "norm_rms_norm_factors_rows", &fr_params)?;
     let mut want = Vec::new();
     for m in 0..TOKENS {
         want.extend(norm_reference(
@@ -1186,10 +1155,7 @@ fn norm_case(out: &Path) -> Result<(), Error> {
         Param::f32(&wp),
         Param::f32(&vec![0f32; TOKENS * TILES * 1024]).checked(f64s(&want), 1e-2),
     ];
-    write_fixture(
-        out, 
-        "norm_rms_norm_scale_rows", 
-        &sr_params)
+    write_fixture(out, "norm_rms_norm_scale_rows", &sr_params)
 }
 
 // ---------------------------------------------------------------------------
@@ -1230,7 +1196,7 @@ fn ops_case(out: &Path) -> Result<(), Error> {
         Param::f32(&up),
         Param::f32(&vec![0f32; PAGES * 1024]).checked(expand_row0(&want), 1e-3),
     ];
-    write_fixture(out,  "ops_silu_gate",  &params)?;
+    write_fixture(out, "ops_silu_gate", &params)?;
 
     let mut params = vec![
         Param::f32(&gate),
@@ -1243,10 +1209,7 @@ fn ops_case(out: &Path) -> Result<(), Error> {
         .map(|&v| f64::from(f32::from(Bf16::from_f32(v as f32))))
         .collect();
     params[3] = params[3].clone().checked(bf_want, 0.0);
-    write_fixture(
-        out, 
-        "ops_silu_gate_bf16", 
-        &params)?;
+    write_fixture(out, "ops_silu_gate_bf16", &params)?;
 
     let a = activation(PAGES * 1024, 0xb2, 9.4);
     let b = activation(PAGES * 1024, 0xb3, 9.4);
@@ -1256,7 +1219,7 @@ fn ops_case(out: &Path) -> Result<(), Error> {
         Param::f32(&b),
         Param::f32(&vec![0f32; PAGES * 1024]).checked(want, 1e-6),
     ];
-    write_fixture(out,  "ops_residual",  &params)?;
+    write_fixture(out, "ops_residual", &params)?;
 
     let mut x = activation(PAGES * 1024, 0xb4, 9.4);
     // The bf16-max lane and the subnormal tinies are already covered by
@@ -1282,7 +1245,7 @@ fn ops_case(out: &Path) -> Result<(), Error> {
         Param::f32(&x),
         Param::bf16(&vec![0f32; PAGES * 1024]).checked(want, 0.0),
     ];
-    write_fixture(out,  "cast_to_bf16",  &params)
+    write_fixture(out, "cast_to_bf16", &params)
 }
 
 // ---------------------------------------------------------------------------
@@ -1314,7 +1277,7 @@ fn conv_case(out: &Path) -> Result<(), Error> {
     params.push(Param::f32(&vec![0f32; PAGES * 1024]));
     let ans = params.len() - 1;
     params[ans] = params[ans].clone().checked(expand_row0(&want), 2e-3);
-    write_fixture(out,  "conv_conv_silu",  &params)?;
+    write_fixture(out, "conv_conv_silu", &params)?;
 
     const TOKENS: usize = 32;
     let history = conv::TAPS - 1;
@@ -1373,10 +1336,7 @@ fn conv_case(out: &Path) -> Result<(), Error> {
         }
     }
     params[ans] = params[ans].clone().checked(want_pages, 5e-3);
-    write_fixture(
-        out, 
-        "conv_conv_silu_rows", 
-        &params)
+    write_fixture(out, "conv_conv_silu_rows", &params)
 }
 
 fn l2_case(out: &Path) -> Result<(), Error> {
@@ -1409,10 +1369,7 @@ fn l2_case(out: &Path) -> Result<(), Error> {
         Param::f32(&grid),
         Param::f32(&vec![0f32; PAGES * 1024]).checked(f64s(&want), 1e-2),
     ];
-    write_fixture(
-        out, 
-        "blocks_l2_norm", 
-        &params)
+    write_fixture(out, "blocks_l2_norm", &params)
 }
 
 // ---------------------------------------------------------------------------
@@ -1461,16 +1418,10 @@ fn ssm_case(out: &Path, emit_bf16: bool) -> Result<(), Error> {
         // suite's own 1e-2-of-peak bar is the bound, exactly as the f32 output
         // above and `ssm_norm_silu` (f32) use.
         params.push(Param::bf16(&vec![0f32; PAGES * 1024]).checked(bf_want, 1e-2));
-        write_fixture(
-            out, 
-            "ssm_norm_silu_bf16", 
-            &params)
+        write_fixture(out, "ssm_norm_silu_bf16", &params)
     } else {
         params.push(Param::f32(&vec![0f32; PAGES * 1024]).checked(f64s(&want), 1e-2));
-        write_fixture(
-            out, 
-            "ssm_norm_silu", 
-            &params)
+        write_fixture(out, "ssm_norm_silu", &params)
     }
 }
 
@@ -1483,11 +1434,7 @@ fn sigmoid(x: f32) -> f32 {
 }
 
 fn softplus(x: f32) -> f32 {
-    if x > 20.0 {
-        x
-    } else {
-        (1.0 + x.exp()).ln()
-    }
+    if x > 20.0 { x } else { (1.0 + x.exp()).ln() }
 }
 
 fn delta_case(out: &Path) -> Result<(), Error> {
@@ -1581,7 +1528,7 @@ fn delta_case(out: &Path) -> Result<(), Error> {
     let n = params.len();
     params[n - 2] = params[n - 2].clone().checked_idx(y_idx, y_want, 1e-2);
     params[n - 1] = params[n - 1].clone().checked(m_pages, 1e-2);
-    write_fixture(out,  "delta_one_head",  &params)
+    write_fixture(out, "delta_one_head", &params)
 }
 
 // ---------------------------------------------------------------------------
@@ -1608,7 +1555,8 @@ fn fused_state_pages(m: &[f32], state: usize) -> Vec<f32> {
         for c in 0..tiles {
             for i in 0..32 {
                 for j in 0..32 {
-                    pages[(r * tiles + c) * 1024 + i * 32 + j] = m[(r * 32 + i) * state + c * 32 + j];
+                    pages[(r * tiles + c) * 1024 + i * 32 + j] =
+                        m[(r * 32 + i) * state + c * 32 + j];
                 }
             }
         }
@@ -1753,10 +1701,11 @@ fn gdn_fused_case(out: &Path, probe: Option<usize>) -> Result<(), Error> {
             7 => "gdn_fused_y3d_h16",
             other => panic!("gdn_fused probe {other}"),
         };
-        params.push(
-            Param::f32(&vec![0f32; V_HEADS * TILES * 1024])
-                .checked_idx(idx.clone(), want_pre.clone(), 1e-2),
-        );
+        params.push(Param::f32(&vec![0f32; V_HEADS * TILES * 1024]).checked_idx(
+            idx.clone(),
+            want_pre.clone(),
+            1e-2,
+        ));
         if upto == 7 {
             // `7` also publishes `Y_SCALE` to `%pyb`.
             params.push(
@@ -1765,15 +1714,15 @@ fn gdn_fused_case(out: &Path, probe: Option<usize>) -> Result<(), Error> {
         } else {
             params.push(Param::bf16(&vec![0f32; V_HEADS * TILES * 1024]));
         }
-        return write_fixture(out,  name,  &params);
+        return write_fixture(out, name, &params);
     }
-    params.push(
-        Param::f32(&vec![0f32; V_HEADS * TILES * 1024]).checked_idx(idx.clone(), want.clone(), 1e-2),
-    );
-    params.push(
-        Param::bf16(&vec![0f32; V_HEADS * TILES * 1024]).checked_idx(idx, want, 1e-2),
-    );
-    write_fixture(out,  "gdn_fused_h16",  &params)
+    params.push(Param::f32(&vec![0f32; V_HEADS * TILES * 1024]).checked_idx(
+        idx.clone(),
+        want.clone(),
+        1e-2,
+    ));
+    params.push(Param::bf16(&vec![0f32; V_HEADS * TILES * 1024]).checked_idx(idx, want, 1e-2));
+    write_fixture(out, "gdn_fused_h16", &params)
 }
 
 // ---------------------------------------------------------------------------
@@ -1853,10 +1802,7 @@ fn attn_case(out: &Path) -> Result<(), Error> {
             params[9]
                 .clone()
                 .checked_idx(out_idx, out_want, if n == 1 { 1e-2 } else { 5e-1 });
-        write_fixture(
-            out, 
-            &format!("attn_gate_qg_band_masked_n{n}"), 
-            &params)?;
+        write_fixture(out, &format!("attn_gate_qg_band_masked_n{n}"), &params)?;
     }
 
     // rope_q_cache_append
@@ -1901,10 +1847,7 @@ fn attn_case(out: &Path) -> Result<(), Error> {
         vc_want[at + j] = f64::from(v[j]);
     }
     params[8] = params[8].clone().checked(vc_want, 0.0);
-    write_fixture(
-        out, 
-        "attn_rope_q_cache_append", 
-        &params)?;
+    write_fixture(out, "attn_rope_q_cache_append", &params)?;
 
     // rope_cache_norm_append
     let pos = 5usize;
@@ -1935,10 +1878,7 @@ fn attn_case(out: &Path) -> Result<(), Error> {
         Param::f32(&vc).checked(vc_want, 0.0),
         Param::f32(&vec![0f32; 1024]),
     ];
-    write_fixture(
-        out, 
-        "attn_rope_cache_norm_append", 
-        &params)?;
+    write_fixture(out, "attn_rope_cache_norm_append", &params)?;
 
     // head_norm_qg_band
     const HH: usize = 2;
@@ -1973,10 +1913,7 @@ fn attn_case(out: &Path) -> Result<(), Error> {
         Param::f32(&attn::weight_pages(&w)),
         Param::f32(&vec![0f32; HH * HD * 32]).checked_idx(h_idx, h_want, 1e-2),
     ];
-    write_fixture(
-        out, 
-        "attn_head_norm_qg_band", 
-        &params)?;
+    write_fixture(out, "attn_head_norm_qg_band", &params)?;
 
     // mask_page_writer and pos_page_device
     let max_len = 64usize;
@@ -1992,10 +1929,7 @@ fn attn_case(out: &Path) -> Result<(), Error> {
             Param::f32(&[pos as f32]),
             Param::f32(&vec![0f32; 1024]).checked_f32(want_pos, 0.0),
         ];
-        write_fixture(
-            out, 
-            &format!("attn_pos_page_device_pos{pos}"), 
-            &pos_params)?;
+        write_fixture(out, &format!("attn_pos_page_device_pos{pos}"), &pos_params)?;
         let want_mask = attn::mask_pages(len, blocks);
         let mut m_idx = Vec::new();
         let mut m_want = Vec::new();
@@ -2010,9 +1944,10 @@ fn attn_case(out: &Path) -> Result<(), Error> {
             Param::f32(&vec![0f32; (max_blocks + 1) * 1024]).checked_idx(m_idx, m_want, 0.0),
         ];
         write_fixture(
-            out, 
-            &format!("attn_mask_page_writer_len{len}"), 
-            &mask_params)?;
+            out,
+            &format!("attn_mask_page_writer_len{len}"),
+            &mask_params,
+        )?;
     }
     Ok(())
 }
@@ -2049,10 +1984,7 @@ fn embed_case(out: &Path) -> Result<(), Error> {
         }
     }
     params[4] = params[4].clone().checked_idx(e_idx, e_want, 1e-6);
-    write_fixture(
-        out, 
-        "embed_gather_bfp8", 
-        &params)?;
+    write_fixture(out, "embed_gather_bfp8", &params)?;
 
     const M: usize = 3;
     let ids = [0i32, 17, 63];
@@ -2088,10 +2020,7 @@ fn embed_case(out: &Path) -> Result<(), Error> {
         }
     }
     params[4] = params[4].clone().checked(want_pages, 0.0);
-    write_fixture(
-        out, 
-        "embed_gather_rows_bfp8", 
-        &params)
+    write_fixture(out, "embed_gather_rows_bfp8", &params)
 }
 
 // ---------------------------------------------------------------------------
@@ -2408,10 +2337,7 @@ fn gdn_case(out: &Path) -> Result<(), Error> {
         );
         let _ = c;
     }
-    write_fixture(
-        out, 
-        "gdn_prep_head", 
-        &params)?;
+    write_fixture(out, "gdn_prep_head", &params)?;
 
     // scan on the prepared values
     let mut sp = vec![0f32; HEADS * kt * vt * 1024];
@@ -2452,10 +2378,7 @@ fn gdn_case(out: &Path) -> Result<(), Error> {
     // The device prep writes row-major page grids; the scan expects the same
     // page frames, so the checked arrays above are already in that order.
     let _ = &mut scan_params;
-    write_fixture(
-        out, 
-        "gdn_scan_head", 
-        &scan_params)
+    write_fixture(out, "gdn_scan_head", &scan_params)
 }
 
 // ---------------------------------------------------------------------------
@@ -2491,14 +2414,7 @@ fn prefill_case(out: &Path) -> Result<(), Error> {
         Param::f32(&sel),
         Param::f32(&vec![0f32; HEADS * 1024]),
     ];
-    let (want_g, _) = prefill::gate_reference(
-        &alpha,
-        &beta_chunk,
-        &a_log,
-        &dt_bias,
-        TOKENS,
-        HEADS,
-    );
+    let (want_g, _) = prefill::gate_reference(&alpha, &beta_chunk, &a_log, &dt_bias, TOKENS, HEADS);
     // Page `h` is head `h`'s gate for every token: lane `(row, c)` is token
     // `c`'s gate (the same value on all 32 rows).
     let mut g = vec![0f64; HEADS * 1024];
@@ -2511,7 +2427,7 @@ fn prefill_case(out: &Path) -> Result<(), Error> {
     }
     let mut params = params;
     params[4] = params[4].clone().checked(g, 1e-3);
-    write_fixture(out,  "prefill_gdn_gate",  &params)?;
+    write_fixture(out, "prefill_gdn_gate", &params)?;
 
     let params = vec![
         Param::f32(&page_grid(&beta_raw)),
@@ -2532,32 +2448,33 @@ fn prefill_case(out: &Path) -> Result<(), Error> {
     }
     let mut params = params;
     params[2] = params[2].clone().checked(b, 1e-3);
-    write_fixture(out,  "prefill_gdn_beta",  &params)?;
-    Ok(())}
+    write_fixture(out, "prefill_gdn_beta", &params)?;
+    Ok(())
+}
 
 // ---------------------------------------------------------------------------
 // Step glue and assemble
 // ---------------------------------------------------------------------------
 
 fn pack_rows_case(out: &Path) -> Result<(), Error> {
-const PP: usize = 32;
-let x = activation(PP * 1024, 0x312, 9.4);
-let mut want_page = vec![0f64; 1024];
-for p in 0..PP {
-    for j in 0..32 {
-        want_page[p * 32 + j] = f64::from(x[p * 1024 + j]);
+    const PP: usize = 32;
+    let x = activation(PP * 1024, 0x312, 9.4);
+    let mut want_page = vec![0f64; 1024];
+    for p in 0..PP {
+        for j in 0..32 {
+            want_page[p * 32 + j] = f64::from(x[p * 1024 + j]);
+        }
     }
-}
-let params = vec![
-    Param::f32(&x),
-    Param::f32(&step::pack_selectors()),
-    Param::f32(&vec![0f32; 1024]).checked_idx(
-        (0..PP as u32 * 32).collect(),
-        want_page[..PP * 32].to_vec(),
-        0.0,
-    ),
-];
-write_fixture(out,  "step_pack_rows",  &params)?;
+    let params = vec![
+        Param::f32(&x),
+        Param::f32(&step::pack_selectors()),
+        Param::f32(&vec![0f32; 1024]).checked_idx(
+            (0..PP as u32 * 32).collect(),
+            want_page[..PP * 32].to_vec(),
+            0.0,
+        ),
+    ];
+    write_fixture(out, "step_pack_rows", &params)?;
     Ok(())
 }
 
@@ -2588,10 +2505,7 @@ fn step_case(out: &Path) -> Result<(), Error> {
         params.push(Param::f32(&vec![0f32; HEADS * 1024]).checked(want, 1e-6));
         let _ = f;
     }
-    write_fixture(
-        out, 
-        "step_bcast_fields", 
-        &params)?;
+    write_fixture(out, "step_bcast_fields", &params)?;
 
     pack_rows_case(out)?;
 
@@ -2614,10 +2528,7 @@ fn step_case(out: &Path) -> Result<(), Error> {
         Param::i32(&[off as i32]),
         Param::f32(&vec![0f32; RP * 1024]).checked(expand_row0_f64(&want), 1e-2),
     ];
-    write_fixture(
-        out, 
-        "step_row_pick_range", 
-        &params)?;
+    write_fixture(out, "step_row_pick_range", &params)?;
 
     const TILES: usize = 2;
     const PPT: usize = 2;
@@ -2634,19 +2545,13 @@ fn step_case(out: &Path) -> Result<(), Error> {
             ),
         );
     }
-    write_fixture(
-        out, 
-        "step_split_tiles", 
-        &params)?;
+    write_fixture(out, "step_split_tiles", &params)?;
     let mut params = Vec::new();
     for t in 0..TILES {
         params.push(Param::f32(&x[t * PPT * 1024..(t + 1) * PPT * 1024]));
     }
     params.push(Param::f32(&vec![0f32; TILES * PPT * 1024]).checked(f64s(&x), 0.0));
-    write_fixture(
-        out, 
-        "step_join_tiles", 
-        &params)?;
+    write_fixture(out, "step_join_tiles", &params)?;
 
     const DST: usize = 6;
     let row = 4usize;
@@ -2666,7 +2571,7 @@ fn step_case(out: &Path) -> Result<(), Error> {
         Param::f32(&dst).checked(f64s(&want), 0.0),
         Param::zero(Dt::F32, 1024),
     ];
-    write_fixture(out,  "step_place_row",  &params)?;
+    write_fixture(out, "step_place_row", &params)?;
 
     // The builder's `%px` declares `src_pages` pages, so the offset must stay
     // in range: `off = 0`, four source pages (the known offset form is a
@@ -2688,10 +2593,7 @@ fn step_case(out: &Path) -> Result<(), Error> {
         Param::i32(&[hoff as i32]),
         Param::f32(&vec![0f32; SRC * 1024]).checked(want, 0.0),
     ];
-    write_fixture(
-        out, 
-        "step_history_rows", 
-        &params)?;
+    write_fixture(out, "step_history_rows", &params)?;
 
     let ring_pages = 2usize;
     let hsrc = activation(SRC * 1024, 0x318, 9.4);
@@ -2707,10 +2609,7 @@ fn step_case(out: &Path) -> Result<(), Error> {
         Param::i32(&[off as i32]),
         Param::f32(&vec![0f32; ring_pages * 1024]).checked(expand_row0_f64(&want), 0.0),
     ];
-    write_fixture(
-        out, 
-        "step_ring_row", 
-        &params)?;
+    write_fixture(out, "step_ring_row", &params)?;
 
     const T2: usize = 2;
     const CT: usize = 1;
@@ -2729,10 +2628,7 @@ fn step_case(out: &Path) -> Result<(), Error> {
         Param::f32(&x),
         Param::f32(&vec![0f32; (CT * p) * 1024]).checked(want, 0.0),
     ];
-    write_fixture(
-        out, 
-        "step_mixed_qkv", 
-        &params)?;
+    write_fixture(out, "step_mixed_qkv", &params)?;
     const GROUPS: usize = 1;
     let fields = 8usize;
     let a = activation(GROUPS * fields * 1024, 0x31b, 9.4);
@@ -2752,8 +2648,5 @@ fn step_case(out: &Path) -> Result<(), Error> {
         Param::f32(&b),
         Param::f32(&vec![0f32; GROUPS * fields * 1024]).checked(want, 0.0),
     ];
-    write_fixture(
-        out, 
-        "assemble_n", 
-        &params)
+    write_fixture(out, "assemble_n", &params)
 }

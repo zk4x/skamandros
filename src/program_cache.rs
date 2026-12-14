@@ -32,8 +32,8 @@ use crate::status::ttStatus;
 // (`firmware/src/wire.rs`): one definition, so the two halves cannot disagree.
 pub use crate::wire::{
     H_ARGS_WORDS, H_BODY_BYTES, H_COORDS, H_ENABLES, H_FLAGS, H_ID, H_IFACE_ADDR, H_IFACE_OFFSET,
-    H_IFACE_WORDS, H_MAGIC, H_MAP_OFFSET, H_MAP_WORDS, H_MCAST_BASE, H_MCAST_SITES, H_PROGRAM_END,
-    H_PROG_L1, H_PROG_OFFSET, H_PROG_WORDS, H_RECORD_BYTES, H_RING_WRITER, H_SETUP_L1,
+    H_IFACE_WORDS, H_MAGIC, H_MAP_OFFSET, H_MAP_WORDS, H_MCAST_BASE, H_MCAST_SITES, H_PROG_L1,
+    H_PROG_OFFSET, H_PROG_WORDS, H_PROGRAM_END, H_RECORD_BYTES, H_RING_WRITER, H_SETUP_L1,
     H_SETUP_WORDS, H_VERSION, RECORD_BODY_START as BODY_START, RECORD_MAGIC as MAGIC,
     RECORD_VERSION as VERSION,
 };
@@ -134,19 +134,28 @@ impl ProgramCache {
         for (i, (offset, program)) in offsets.iter_mut().zip(programs).enumerate() {
             let at = u64::from(BODY_START) + u64::from(l1_offsets[i]);
             *offset = u32::try_from(at).map_err(|_| {
-                failv!(ttStatus::TT_ERROR_PROGRAM_AREA_SIZE, "module program layout passes 4 GiB")
+                failv!(
+                    ttStatus::TT_ERROR_PROGRAM_AREA_SIZE,
+                    "module program layout passes 4 GiB"
+                )
             })?;
             body_bytes = body_bytes.max(u64::from(l1_offsets[i]) + 4 * program.len() as u64);
         }
         let body_bytes = u32::try_from(body_bytes).map_err(|_| {
-            failv!(ttStatus::TT_ERROR_PROGRAM_AREA_SIZE, "module program area passes 4 GiB")
+            failv!(
+                ttStatus::TT_ERROR_PROGRAM_AREA_SIZE,
+                "module program area passes 4 GiB"
+            )
         })?;
         let mut cursor = u64::from(BODY_START) + u64::from(body_bytes);
         let place =
             |cursor: u64, l1: u32| -> u64 { cursor.next_multiple_of(64) + u64::from(l1 % 64) };
         let iface_offset = u32::try_from(place(cursor, crate::runtime::iface_pristine(module)))
             .map_err(|_| {
-                failv!(ttStatus::TT_ERROR_PROGRAM_AREA_SIZE, "the CB interface offset passes 4 GiB")
+                failv!(
+                    ttStatus::TT_ERROR_PROGRAM_AREA_SIZE,
+                    "the CB interface offset passes 4 GiB"
+                )
             })?;
         let iface_bytes = 4 * module.iface_words.len() as u64;
         // The device map follows the interface, at this module's coordinate
@@ -154,12 +163,18 @@ impl ProgramCache {
         // from the launch's grid and this table.
         cursor = iface_offset as u64 + iface_bytes;
         let map_offset = u32::try_from(place(cursor, module.coords)).map_err(|_| {
-            failv!(ttStatus::TT_ERROR_PROGRAM_AREA_SIZE, "the coordinate map offset passes 4 GiB")
+            failv!(
+                ttStatus::TT_ERROR_PROGRAM_AREA_SIZE,
+                "the coordinate map offset passes 4 GiB"
+            )
         })?;
-        let map_bytes = (crate::mir::COORDS_WORDS as u64) * 4;
+        let map_bytes = (crate::kernel::COORDS_WORDS as u64) * 4;
         let record_bytes = u64::from(map_offset) + map_bytes;
         if record_bytes > RECORD_STRIDE {
-            fail!(ttStatus::TT_ERROR_PROGRAM_AREA_SIZE, "module's programs and interface need {record_bytes} bytes, more than the {RECORD_STRIDE}-byte record")
+            fail!(
+                ttStatus::TT_ERROR_PROGRAM_AREA_SIZE,
+                "module's programs and interface need {record_bytes} bytes, more than the {RECORD_STRIDE}-byte record"
+            )
         }
         let id = self.next_id;
         self.next_id = self.next_id.wrapping_add(1).max(1);
@@ -229,7 +244,7 @@ impl ProgramCache {
         word(&mut bytes, H_COORDS, module.coords);
         word(&mut bytes, H_IFACE_OFFSET, iface_offset);
         word(&mut bytes, H_MAP_OFFSET, map_offset);
-        word(&mut bytes, H_MAP_WORDS, crate::mir::COORDS_WORDS as u32);
+        word(&mut bytes, H_MAP_WORDS, crate::kernel::COORDS_WORDS as u32);
         word(&mut bytes, H_RECORD_BYTES, record_bytes as u32);
         for (i, (offset, program)) in offsets.iter().zip(programs).enumerate() {
             word(&mut bytes, H_PROG_OFFSET + i as u32, *offset);
@@ -252,8 +267,8 @@ impl ProgramCache {
         // per `(x, y)`; a harvested coordinate is zero and never named.
         for y in 0..device.rows() as u32 {
             for x in 0..device.columns() as u32 {
-                let at = map_offset as usize
-                    + 4 * ((y * crate::mir::COORD_COLUMNS + x) as usize);
+                let at =
+                    map_offset as usize + 4 * ((y * crate::kernel::COORD_COLUMNS + x) as usize);
                 let value = device
                     .tile_at(x, y)
                     .map(|tile| u32::from(tile.packed()))

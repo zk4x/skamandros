@@ -22,8 +22,10 @@
 
 use std::collections::BTreeMap;
 
-use crate::ir::{Kernel, Op, OpId, RegShape};
+use crate::dtype::RegShape;
+use crate::kernel::{Kernel, OpId, OpKind};
 use crate::module::ParamKind;
+use crate::op::Op;
 use crate::status::ttStatus;
 use tt_isa::arch::blackhole::noc::niu::TxnId;
 
@@ -126,17 +128,23 @@ struct Copy {
 /// lane, so both read the tile's own layout and neither needs an unpack. A
 /// column is not staged from a parameter at all: its thirty-two elements are one
 /// lane column of a tile, not a run the NoC can gather.
-fn page_of(shape: [crate::ir::Dim; 2], src_only: bool) -> Result<[crate::ir::Dim; 2], ttStatus> {
-    match crate::ir::access_shape(shape)? {
-        crate::ir::RegShape::Tile => Ok([32, 32]),
-        crate::ir::RegShape::Row => Ok(if src_only { [32, 32] } else { shape }),
+fn page_of(
+    shape: [crate::dtype::Dim; 2],
+    src_only: bool,
+) -> Result<[crate::dtype::Dim; 2], ttStatus> {
+    match crate::dtype::access_shape(shape)? {
+        crate::dtype::RegShape::Tile => Ok([32, 32]),
+        crate::dtype::RegShape::Row => Ok(if src_only { [32, 32] } else { shape }),
         // A run is a copy unit: a `load`/`store` of one has no page or lane
         // layout, so it is refused rather than staged as a row.
-        crate::ir::RegShape::RowRun { .. }
-        | crate::ir::RegShape::Column
-        | crate::ir::RegShape::Scalar
-        | crate::ir::RegShape::Block { .. } => {
-            fail!(ttStatus::TT_TODO_ACCESS_SHAPE, "a parameter access of shape {shape:?}, which is not a tile or a row")
+        crate::dtype::RegShape::RowRun { .. }
+        | crate::dtype::RegShape::Column
+        | crate::dtype::RegShape::Scalar
+        | crate::dtype::RegShape::Block { .. } => {
+            fail!(
+                ttStatus::TT_TODO_ACCESS_SHAPE,
+                "a parameter access of shape {shape:?}, which is not a tile or a row"
+            )
         }
     }
 }
@@ -156,7 +164,7 @@ fn src_only(k: &Kernel, value: OpId) -> bool {
             }
             if let Op::Cast { src, dtype } = *op
                 && v == src
-                && crate::ir::tf32_cast_is_alias(k.dtype(src), dtype)
+                && crate::dtype::tf32_cast_is_alias(k.dtype(src), dtype)
             {
                 roots.insert(id);
                 continue;
@@ -166,7 +174,7 @@ fn src_only(k: &Kernel, value: OpId) -> bool {
             if matches!(*op, Op::Copy { dst, src, .. } if v != dst && v != src) {
                 continue;
             }
-            if let Some((tile, narrow)) = crate::ir::broadcast_pair(k, op)
+            if let Some((tile, narrow)) = crate::dtype::broadcast_pair(k, op)
                 && (v == tile || v == narrow)
             {
                 read = true;
@@ -185,7 +193,14 @@ fn src_only(k: &Kernel, value: OpId) -> bool {
 
 /// Stage every parameter access, split the list into the three segments, and
 /// insert the cb operations.
-pub fn add_movers(k: &Kernel) -> Result<Kernel, ttStatus> {
+impl Kernel {
+    pub fn add_movers(&mut self) -> Result<(), ttStatus> {
+        let out = add_movers_of(self)?;
+        *self = out;
+        Ok(())
+    }
+}
+fn add_movers_of(k: &Kernel) -> Result<Kernel, ttStatus> {
     let mut m = Mover {
         old: k,
         prologue: Vec::new(),
@@ -223,7 +238,7 @@ struct Mover<'a> {
     /// Old parameter, with the page layout its access names, to the cb it was
     /// staged through. A parameter read both as a tile and as a row keeps one
     /// cb per layout.
-    staged_of: BTreeMap<(OpId, [crate::ir::Dim; 2]), OpId>,
+    staged_of: BTreeMap<(OpId, [crate::dtype::Dim; 2]), OpId>,
     /// Old induction to the new loop op being built, inside one segment.
     map: BTreeMap<OpId, OpId>,
     /// The loop nesting being walked, outermost first.
@@ -246,11 +261,11 @@ impl Mover<'_> {
                 Op::Const { .. } | Op::Shape(_) => {
                     self.prologue.push((id, op.clone()));
                 }
-                Op::Loop { .. } => {
+                Op::VirtLoop { .. } => {
                     self.compute.push((id, op.clone()));
                     self.loops.push((id, id));
                 }
-                Op::EndLoop => {
+                Op::VirtEndLoop => {
                     self.compute.push((id, op.clone()));
                     self.loops.pop();
                 }
@@ -266,7 +281,10 @@ impl Mover<'_> {
                     let writer = self.old.is_param(dst);
                     if reader == writer {
                         let _ = (dst, src);
-                        fail!(ttStatus::TT_ERROR_COPY_ENDS, "copy from {src:?} to {dst:?} has reader = {reader} and writer = {writer}")
+                        fail!(
+                            ttStatus::TT_ERROR_COPY_ENDS,
+                            "copy from {src:?} to {dst:?} has reader = {reader} and writer = {writer}"
+                        )
                     }
                     self.copies.push(Copy {
                         path: self.loops.clone(),
@@ -355,7 +373,7 @@ impl Mover<'_> {
                             dst_offset: zero,
                             src_offset: offset,
                             shape,
-                            span: crate::ir::Span::WHOLE,
+                            span: crate::dtype::Span::WHOLE,
                         },
                         reader: true,
                     });
@@ -390,7 +408,7 @@ impl Mover<'_> {
                             dst_offset: offset,
                             src_offset: zero,
                             shape,
-                            span: crate::ir::Span::WHOLE,
+                            span: crate::dtype::Span::WHOLE,
                         },
                         reader: false,
                     });
@@ -413,11 +431,11 @@ impl Mover<'_> {
 
     /// Define the staging cb of a parameter access, one page of the
     /// parameter's element in the layout the access names.
-    fn stage(&mut self, param: OpId, page: [crate::ir::Dim; 2]) -> Result<OpId, ttStatus> {
+    fn stage(&mut self, param: OpId, page: [crate::dtype::Dim; 2]) -> Result<OpId, ttStatus> {
         if let Some(cb) = self.staged_of.get(&(param, page)).copied() {
             return Ok(cb);
         }
-        if self.old.shape(param) != crate::ir::RegShape::Tile {
+        if self.old.shape(param) != crate::dtype::RegShape::Tile {
             let _ = param;
             fail!(
                 ttStatus::TT_TODO_SCALAR_PARAMETER,
@@ -464,7 +482,7 @@ impl Mover<'_> {
         self.prologue.push((
             id,
             Op::Const {
-                dtype: crate::ir::INDEX,
+                dtype: crate::dtype::INDEX,
                 bits: 0,
             },
         ));
@@ -474,11 +492,12 @@ impl Mover<'_> {
     /// Assemble the three segments around the prologue.
     fn assemble(&mut self) -> Result<Kernel, ttStatus> {
         let mut out = Kernel::default();
+        out.shapes = self.old.shapes.clone();
         let mut map: BTreeMap<OpId, OpId> = BTreeMap::new();
         let prologue = std::mem::take(&mut self.prologue);
         for (old, mut op) in prologue {
-            crate::ir::renumber(&mut op, &map)?;
-            let id = out.push(op);
+            crate::dtype::renumber(&mut op, &map)?;
+            let id = out.push_id(OpKind::Virtual, op);
             map.insert(old, id);
             if matches!(self.old.op(old), Some(Op::Cb { .. })) || self.is_staged(old) {
                 self.cb_of.insert(old, id);
@@ -490,23 +509,24 @@ impl Mover<'_> {
         // The segments name the prologue's values, so they are given the map.
         self.prologue_of = map.clone();
         self.segment(&mut out, true)?;
-        out.push(Op::EndReader);
+        out.push(OpKind::Virtual, Op::EndReader);
         // The compute segment's operands are the old ids; the prologue and the
         // ops already copied into this kernel have new ones, so the map is
         // carried through the stream.
         let compute = std::mem::take(&mut self.compute);
         for (old, op) in compute {
             let mut op = op;
-            crate::ir::renumber(&mut op, &map)?;
-            let id = out.push(op);
+            crate::dtype::renumber(&mut op, &map)?;
+            let id = out.push_id(OpKind::Virtual, op);
             if !old.is_null() {
                 map.insert(old, id);
             }
         }
-        out.push(Op::EndCompute);
+        out.push(OpKind::Virtual, Op::EndCompute);
         // The writer's copies name the prologue and their own clones only: a
         // value the compute segment defines lives inside its loops.
         self.segment(&mut out, false)?;
+        out.renumber_shapes(&map)?;
         Ok(out)
     }
 
@@ -548,11 +568,11 @@ impl Mover<'_> {
                         "mover: the loop stack underflowed while closing it",
                     ));
                 };
-                into.push(Op::EndLoop);
+                into.push(OpKind::Virtual, Op::VirtEndLoop);
                 self.map.remove(&old_ind);
             }
             for (old_loop, old_ind) in copy.path[common..].iter().copied() {
-                let Op::Loop { bound, .. } = *self.old.at(old_loop) else {
+                let Op::VirtLoop { bound, .. } = *self.old.at(old_loop) else {
                     fail!(
                         ttStatus::TT_ERROR_ENDLOOP_WITHOUT_LOOP,
                         "the loop path names {old_loop:?}, which is {:?}, not a Loop",
@@ -560,17 +580,20 @@ impl Mover<'_> {
                     )
                 };
                 let bound = self.clone_value(into, bound)?;
-                let new = into.push(Op::Loop {
-                    bound,
-                    unroll: false,
-                });
+                let new = into.push_id(
+                    OpKind::Virtual,
+                    Op::VirtLoop {
+                        bound,
+                        unroll: false,
+                    },
+                );
                 self.map.insert(old_ind, new);
                 open.push((old_loop, old_ind));
             }
             self.bodies(into, std::slice::from_ref(copy))?;
         }
         while let Some((_, old_ind)) = open.pop() {
-            into.push(Op::EndLoop);
+            into.push(OpKind::Virtual, Op::VirtEndLoop);
             self.map.remove(&old_ind);
         }
         Ok(())
@@ -601,20 +624,26 @@ impl Mover<'_> {
                     let span = self.clone_span(into, span)?;
                     let from = self.clone_span(into, from)?;
                     match &copy.op {
-                        Op::Expand { .. } => into.push(Op::Expand {
-                            src,
-                            offset,
-                            pages,
-                            span,
-                            from,
-                        }),
-                        _ => into.push(Op::ExpandPull {
-                            src,
-                            offset,
-                            pages,
-                            span,
-                            from,
-                        }),
+                        Op::Expand { .. } => into.push(
+                            OpKind::Virtual,
+                            Op::Expand {
+                                src,
+                                offset,
+                                pages,
+                                span,
+                                from,
+                            },
+                        ),
+                        _ => into.push(
+                            OpKind::Virtual,
+                            Op::ExpandPull {
+                                src,
+                                offset,
+                                pages,
+                                span,
+                                from,
+                            },
+                        ),
                     };
                     continue;
                 }
@@ -624,11 +653,14 @@ impl Mover<'_> {
                     let span = self.clone_span(into, span)?;
                     let dx = self.clone_value(into, by[0])?;
                     let dy = self.clone_value(into, by[1])?;
-                    into.push(Op::Roll {
-                        src,
-                        span,
-                        by: [dx, dy],
-                    });
+                    into.push(
+                        OpKind::Virtual,
+                        Op::Roll {
+                            src,
+                            span,
+                            by: [dx, dy],
+                        },
+                    );
                     continue;
                 }
                 _ => {}
@@ -657,14 +689,17 @@ impl Mover<'_> {
             // waits for a published page and releases it (tt-metal's
             // `writer_unary_1.cpp` is `cb_wait_front`/`cb_pop_front`). Those
             // circular-buffer operations are `sync_cbs`'s: this pass only places the copy.
-            into.push(Op::Copy {
-                dst,
-                src,
-                dst_offset,
-                src_offset,
-                shape,
-                span,
-            });
+            into.push(
+                OpKind::Virtual,
+                Op::Copy {
+                    dst,
+                    src,
+                    dst_offset,
+                    src_offset,
+                    shape,
+                    span,
+                },
+            );
         }
         Ok(())
     }
@@ -673,9 +708,9 @@ impl Mover<'_> {
     fn clone_span(
         &mut self,
         into: &mut Kernel,
-        span: crate::ir::Span,
-    ) -> Result<crate::ir::Span, ttStatus> {
-        Ok(crate::ir::Span {
+        span: crate::dtype::Span,
+    ) -> Result<crate::dtype::Span, ttStatus> {
+        Ok(crate::dtype::Span {
             x: self.clone_extent(into, span.x)?,
             y: self.clone_extent(into, span.y)?,
         })
@@ -684,13 +719,13 @@ impl Mover<'_> {
     fn clone_extent(
         &mut self,
         into: &mut Kernel,
-        extent: crate::ir::Extent,
-    ) -> Result<crate::ir::Extent, ttStatus> {
+        extent: crate::dtype::Extent,
+    ) -> Result<crate::dtype::Extent, ttStatus> {
         Ok(match extent {
-            crate::ir::Extent::Whole => crate::ir::Extent::Whole,
-            crate::ir::Extent::At(a) => crate::ir::Extent::At(self.clone_value(into, a)?),
-            crate::ir::Extent::Range(a, b) => {
-                crate::ir::Extent::Range(self.clone_value(into, a)?, self.clone_value(into, b)?)
+            crate::dtype::Extent::Whole => crate::dtype::Extent::Whole,
+            crate::dtype::Extent::At(a) => crate::dtype::Extent::At(self.clone_value(into, a)?),
+            crate::dtype::Extent::Range(a, b) => {
+                crate::dtype::Extent::Range(self.clone_value(into, a)?, self.clone_value(into, b)?)
             }
         })
     }
@@ -723,24 +758,26 @@ impl Mover<'_> {
             return Ok(new);
         }
         match self.old.at(old).clone() {
-            Op::Const { dtype, bits } => Ok(into.push(Op::Const { dtype, bits })),
-            Op::GridCoord { axis } => Ok(into.push(Op::GridCoord { axis })),
+            Op::Const { dtype, bits } => {
+                Ok(into.push_id(OpKind::Virtual, Op::Const { dtype, bits }))
+            }
+            Op::GridCoord { axis } => Ok(into.push_id(OpKind::Virtual, Op::GridCoord { axis })),
             Op::Unary { op, a } => {
                 let a = self.clone_value(into, a)?;
-                Ok(into.push(Op::Unary { op, a }))
+                Ok(into.push_id(OpKind::Virtual, Op::Unary { op, a }))
             }
             Op::Binary { op, a, b } => {
                 let a = self.clone_value(into, a)?;
                 let b = self.clone_value(into, b)?;
-                Ok(into.push(Op::Binary { op, a, b }))
+                Ok(into.push_id(OpKind::Virtual, Op::Binary { op, a, b }))
             }
             Op::Cast { dtype, src } => {
                 let src = self.clone_value(into, src)?;
-                Ok(into.push(Op::Cast { dtype, src }))
+                Ok(into.push_id(OpKind::Virtual, Op::Cast { dtype, src }))
             }
             Op::Bitcast { dtype, src } => {
                 let src = self.clone_value(into, src)?;
-                Ok(into.push(Op::Bitcast { dtype, src }))
+                Ok(into.push_id(OpKind::Virtual, Op::Bitcast { dtype, src }))
             }
             Op::Select {
                 cond,
@@ -750,11 +787,14 @@ impl Mover<'_> {
                 let cond = self.clone_value(into, cond)?;
                 let if_true = self.clone_value(into, if_true)?;
                 let if_false = self.clone_value(into, if_false)?;
-                Ok(into.push(Op::Select {
-                    cond,
-                    if_true,
-                    if_false,
-                }))
+                Ok(into.push_id(
+                    OpKind::Virtual,
+                    Op::Select {
+                        cond,
+                        if_true,
+                        if_false,
+                    },
+                ))
             }
             // A vector index's bases live in the page the program copied, so
             // the load that names it has to be in the moved program too: the
@@ -769,16 +809,22 @@ impl Mover<'_> {
             } => {
                 let buffer = self.clone_value(into, buffer)?;
                 let offset = self.clone_value(into, offset)?;
-                Ok(into.push(Op::Load {
-                    buffer,
-                    offset,
-                    shape,
-                    into: None,
-                }))
+                Ok(into.push_id(
+                    OpKind::Virtual,
+                    Op::Load {
+                        buffer,
+                        offset,
+                        shape,
+                        into: None,
+                    },
+                ))
             }
             other => {
                 let _ = other;
-                fail!(ttStatus::TT_ERROR_VALUE_UNDEFINED, "the mover cannot clone {other:?}")
+                fail!(
+                    ttStatus::TT_ERROR_VALUE_UNDEFINED,
+                    "the mover cannot clone {other:?}"
+                )
             }
         }
     }

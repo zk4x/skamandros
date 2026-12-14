@@ -139,7 +139,7 @@ impl LaunchTiming {
 /// (`tt_isa::arch::quasar::l1::DM_FIRMWARE`), which is where a released mover
 /// fetches and is already reserved for mover code. The images are placed at the
 /// top of the 4 MiB L1, above every region the launch uses: the CBs are
-/// laid out in the data arena ([`crate::alloc::plan_cbs`], `0x2_0000` up to
+/// laid out in the data arena ([`crate::passes::alloc::plan_cbs`], `0x2_0000` up to
 /// Blackhole's `mailbox::MAILBOX_BASE`) and the program cache and argument
 /// blocks follow it, all below `0x1_8000_0`. One [`QUASAR_IMAGE_STRIDE`] per
 /// mover leaves room for the largest program the launch accepts.
@@ -261,7 +261,10 @@ fn quasar_launch(
 ) -> Result<(), ttStatus> {
     let program = module.quasar();
     if program.reader.is_empty() && program.writer.is_empty() {
-        refuse!(ttStatus::TT_ERROR_EMPTY_MODULE, "this Quasar program has no reader and no writer, so a launch has no movers to run");
+        refuse!(
+            ttStatus::TT_ERROR_EMPTY_MODULE,
+            "this Quasar program has no reader and no writer, so a launch has no movers to run"
+        );
     }
     // The logical grid the module asks for, as physical tiles, row-major. Each
     // tile runs the whole program against its own argument block: no dispatch
@@ -280,9 +283,11 @@ fn quasar_launch(
         device.select(*tile);
         // This core's logical coordinate: `%x = grid.x` and `%y = grid.y` read
         // it, the same host-written `core_info` Blackhole's dispatch stages.
-        device.forget_staged(u64::from(crate::mir::QUASAR_CORE_INFO), 8);
-        device.stage_words(u64::from(crate::mir::QUASAR_CORE_INFO), &[*x, *y])?;
-        let args = args_for(device, module, params, grid, *tile, None)?[0].1.clone();
+        device.forget_staged(u64::from(crate::kernel::QUASAR_CORE_INFO), 8);
+        device.stage_words(u64::from(crate::kernel::QUASAR_CORE_INFO), &[*x, *y])?;
+        let args = args_for(device, module, params, grid, *tile, None)?[0]
+            .1
+            .clone();
         device.stage_words(u64::from(module.program_area), &args)?;
         // The last launch's harts advanced this table's counters and set the
         // ready flag, so the cached words for those ranges are not what is in L1
@@ -419,7 +424,8 @@ fn ring_slot_at(ring: crate::device::Ring, slot: u32) -> u32 {
 /// polls for a filled slot. The record's width is the ring's (a different width
 /// installs a new ring), so the offset is fixed.
 fn ring_generation_at(ring: crate::device::Ring, slot: u32) -> u32 {
-    ring_header_at(ring, slot) + crate::wire::ring_generation_offset(crate::device::slot_writer_offset(ring.args_words))
+    ring_header_at(ring, slot)
+        + crate::wire::ring_generation_offset(crate::device::slot_writer_offset(ring.args_words))
 }
 
 /// A ring slot's done word, the last word of the slot.
@@ -526,7 +532,10 @@ pub(crate) fn program_slots_at(
             .checked_add(offset)
             .ok_or(ttStatus::TT_ERROR_PROGRAM_AREA_SIZE)?;
         if *slot > end {
-            fail!(ttStatus::TT_ERROR_PROGRAM_AREA_SIZE, "a program slot at {slot:#x} passes the data arena at {end:#x}")
+            fail!(
+                ttStatus::TT_ERROR_PROGRAM_AREA_SIZE,
+                "a program slot at {slot:#x} passes the data arena at {end:#x}"
+            )
         }
     }
     Ok(slots)
@@ -640,7 +649,10 @@ pub fn launch(module: &Module, params: &[u64]) -> Result<(), ttStatus> {
         && module.blackhole().writer.is_empty()
         && module.blackhole().cores.iter().all(Vec::is_empty)
     {
-        refuse!(ttStatus::TT_ERROR_UNSUPPORTED, "the module has no reader, no writer and no compute program, so there is nothing to launch");
+        refuse!(
+            ttStatus::TT_ERROR_UNSUPPORTED,
+            "the module has no reader, no writer and no compute program, so there is nothing to launch"
+        );
     }
     with_device(|device| {
         let started = launch_timing_enabled().then(std::time::Instant::now);
@@ -786,8 +798,8 @@ impl Pending {
 /// this write class; a stuck one is dumped by the timeout instead.
 fn debug_niu(device: &mut Device, when: &str) {
     use tt_isa::arch::blackhole::noc::niu;
-    let reqs = niu::reqs_outstanding(crate::mover::TXN);
-    let outgoing = 0x0200 + (32 + crate::mover::TXN.index() as u64) * 4;
+    let reqs = niu::reqs_outstanding(crate::passes::mover::TXN);
+    let outgoing = 0x0200 + (32 + crate::passes::mover::TXN.index() as u64) * 4;
     for (name, base) in [("Noc0", niu::NOC0_BASE), ("Noc1", niu::NOC1_BASE)] {
         let acked = device
             .read32(base + niu::WR_ACK_RECEIVED)
@@ -799,7 +811,7 @@ fn debug_niu(device: &mut Device, when: &str) {
         let going = device.read32(base + outgoing).unwrap_or(0xdead_beef);
         eprintln!(
             "[launch] niu {when}: {name} wr_ack {acked} rd_resp {rd} reqs_outstanding({}) {} outgoing {}",
-            crate::mover::TXN.index(),
+            crate::passes::mover::TXN.index(),
             out & 0xFF,
             going & 0xFF,
         );
@@ -1076,7 +1088,7 @@ fn grid_eval(
     params: &[u64],
 ) -> Result<i64, ttStatus> {
     use crate::compile::GridTerm;
-    use crate::ir::BOp;
+    use crate::dtype::BOp;
     let value = match term {
         GridTerm::Const(n) => i64::from(*n),
         GridTerm::Param(index) => {
@@ -1116,7 +1128,10 @@ fn grid_eval(
                     .checked_shr(u32::try_from(b).map_err(|_| ttStatus::TT_ERROR_GRID)?)
                     .ok_or(ttStatus::TT_ERROR_GRID)?,
                 _ => {
-                    refuse!(ttStatus::TT_ERROR_GRID, "grid expression uses {op:?}, which has no grid evaluation");
+                    refuse!(
+                        ttStatus::TT_ERROR_GRID,
+                        "grid expression uses {op:?}, which has no grid evaluation"
+                    );
                 }
             }
         }
@@ -1163,7 +1178,8 @@ fn args_for(
     let tile_word = me_hi(tile);
     for (niu, args) in arrays.iter_mut() {
         args.reserve(
-            crate::mover::ARG_HEAD + module.params.len() * crate::mover::INTERLEAVED_WORDS,
+            crate::passes::mover::ARG_HEAD
+                + module.params.len() * crate::passes::mover::INTERLEAVED_WORDS,
         );
         // The collective tables: the sites every `expand` owns, and the
         // logical-to-physical coordinate map a rectangle or a neighbour is
@@ -1175,7 +1191,7 @@ fn args_for(
         // the endpoint is the only per-bank word a launch needs, and it is one
         // table for the launch rather than one table per tensor. It sits at
         // the head's first word so the mover indexes it with `4 * bank`.
-        let mut endpoints = [0u32; crate::mover::MAX_BANKS];
+        let mut endpoints = [0u32; crate::passes::mover::MAX_BANKS];
         for (position, channel) in channels.iter().enumerate() {
             endpoints[position] = device.dram_hi(u64::from(*channel) * channel_bytes, *niu)?;
         }
@@ -1196,9 +1212,9 @@ fn args_for(
             grid[0],
             grid[1],
         ]);
-        debug_assert_eq!(args.len(), crate::mover::ARG_RECORD_HI);
+        debug_assert_eq!(args.len(), crate::passes::mover::ARG_RECORD_HI);
         args.push(record_hi);
-        debug_assert_eq!(args.len(), crate::mover::ARG_RECORD_LO);
+        debug_assert_eq!(args.len(), crate::passes::mover::ARG_RECORD_LO);
         args.push(record_lo);
         for (index, kind) in module.params.iter().enumerate() {
             let word = params[index];
@@ -1640,7 +1656,7 @@ fn run_begin(
         }
         // This core's logical coordinate, host-written like tt-metal's
         // `core_info`: `%x = grid.x` and `%y = grid.y` read it.
-        device.stage_words(u64::from(crate::mir::CORE_INFO), &[*x, *y])?;
+        device.stage_words(u64::from(crate::kernel::CORE_INFO), &[*x, *y])?;
         // The mover's `USABLE` mailbox: the chip's `ENABLED_GDDR` word, in the
         // compacted logical channel numbering its decoder uses
         // (`tt_isa::arch::blackhole::dm::Descriptor::decode`). The mover reads it once when it
@@ -1736,7 +1752,8 @@ fn run_begin(
         // awaited. The sim's zeroed L1 cannot show it.
         desc[DESC_RING_DEPTH as usize] = ring.depth;
         desc[DESC_RING_STRIDE as usize] = ring.stride;
-        desc[DESC_RING_WRITER_OFFSET as usize] = crate::device::slot_writer_offset(args_words as u32);
+        desc[DESC_RING_WRITER_OFFSET as usize] =
+            crate::device::slot_writer_offset(args_words as u32);
         // A fresh installation starts B's read pointer at zero: it is what
         // tells B the next slot is slot 0.
         desc[DESC_RING_RPTR as usize] = 0;
@@ -1811,11 +1828,11 @@ fn run_begin(
         if module.mcast_sites != 0 {
             // `arrive`, `credit`, `ret` start at zero and `one` at one; the
             // rest of the block is the geometry's scratch.
-            let site_words = (crate::mir::McastSite::BYTES / 4) as usize;
+            let site_words = (crate::kernel::McastSite::BYTES / 4) as usize;
             let mut words = Vec::with_capacity(module.mcast_sites as usize * site_words);
             for _ in 0..module.mcast_sites {
                 let mut site = vec![0u32; site_words];
-                site[(crate::mir::McastSite { base: 0 }.one() / 4) as usize] = 1;
+                site[(crate::kernel::McastSite { base: 0 }.one() / 4) as usize] = 1;
                 words.extend_from_slice(&site);
             }
             device.stage_words(u64::from(module.mcast_base), &words)?;
@@ -2082,7 +2099,10 @@ fn dispatch_launch(
     let generation = device.next_generation();
     // The generation is the record's last word: the same store publishes the
     // kernel address, the grid and the arguments.
-    let generation_at = crate::wire::ring_record_bytes(crate::device::slot_writer_offset(module.args_words)) as usize - 4;
+    let generation_at =
+        crate::wire::ring_record_bytes(crate::device::slot_writer_offset(module.args_words))
+            as usize
+            - 4;
     let cached = if tensors_live(device, module, params) {
         device.cached_slot_image(module.hash, params, grid, dispatcher)
     } else {
@@ -2112,7 +2132,13 @@ fn dispatch_launch(
             words.resize(8 + writer as usize / 4, 0);
             words.extend_from_slice(&writer_args);
             // Pad up to the generation's word, which is the record's last.
-            words.resize(crate::wire::ring_record_bytes(crate::device::slot_writer_offset(module.args_words)) as usize / 4 - 1, 0);
+            words.resize(
+                crate::wire::ring_record_bytes(crate::device::slot_writer_offset(module.args_words))
+                    as usize
+                    / 4
+                    - 1,
+                0,
+            );
             words.push(0);
             let bytes: Vec<u8> = words.iter().flat_map(|w| w.to_le_bytes()).collect();
             device.note_slot_image(module.hash, params, grid, dispatcher, bytes.clone());

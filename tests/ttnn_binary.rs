@@ -19,8 +19,8 @@
 //! instruction stream of this kind to hold equal.
 
 use skamandros::compile;
-use skamandros::ir::Kernel;
-use skamandros::mir::Target;
+use skamandros::kernel::Kernel;
+use skamandros::kernel::Target;
 
 /// tt-metal's `trisc0` (unpack).
 const UNPACK: &str = include_str!("fixtures/ttnn/unpack.ttwords");
@@ -188,20 +188,24 @@ fn our_row_tensix_stream_matches_ttnns() {
         }
     }
     if std::env::var_os("SKAM_WORDS").is_some() {
-    for (role, r, theirs) in [("unpack", 0usize, UNPACK), ("math", 1, MATH), ("pack", 2, PACK)] {
-        let o = &ours[r];
-        let t = fixture(theirs);
-        eprintln!("{role}: ours {} words, ttnn {} words", o.len(), t.len());
-        for i in 0..o.len().min(t.len()).min(60) {
-            if o[i] != t[i] {
-                eprintln!("{role}: first divergence at word {i}");
-                for j in i.saturating_sub(4)..(i + 12).min(o.len()).min(t.len()) {
-                    eprintln!("  {j:3}: ours {:08x}   ttnn {:08x}", o[j], t[j]);
+        for (role, r, theirs) in [
+            ("unpack", 0usize, UNPACK),
+            ("math", 1, MATH),
+            ("pack", 2, PACK),
+        ] {
+            let o = &ours[r];
+            let t = fixture(theirs);
+            eprintln!("{role}: ours {} words, ttnn {} words", o.len(), t.len());
+            for i in 0..o.len().min(t.len()).min(60) {
+                if o[i] != t[i] {
+                    eprintln!("{role}: first divergence at word {i}");
+                    for j in i.saturating_sub(4)..(i + 12).min(o.len()).min(t.len()) {
+                        eprintln!("  {j:3}: ours {:08x}   ttnn {:08x}", o[j], t[j]);
+                    }
+                    break;
                 }
-                break;
             }
         }
-    }
     }
     assert_same_stream("unpack (trisc0)", &ours[0], &fixture(UNPACK));
     assert_same_stream("math (trisc1)", &ours[1], &fixture(MATH));

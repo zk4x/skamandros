@@ -28,7 +28,9 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
-use crate::ir::{BOp, Kernel, Op, OpId};
+use crate::dtype::BOp;
+use crate::kernel::{Kernel, OpId, OpKind};
+use crate::op::Op;
 use crate::status::ttStatus;
 
 /// One read of a page, as the scan sees it.
@@ -199,15 +201,15 @@ impl Kernel {
             let mut reads: Vec<OpId> = Vec::new();
             match *op {
                 Op::Matmul { a, b, .. } => {
-                    reads.push(crate::ir::alias_source(self, a));
-                    reads.push(crate::ir::alias_source(self, b));
+                    reads.push(crate::dtype::alias_source(self, a));
+                    reads.push(crate::dtype::alias_source(self, b));
                 }
                 Op::Sum { x, s, .. } => {
-                    reads.push(crate::ir::alias_source(self, x));
-                    reads.push(crate::ir::alias_source(self, s));
+                    reads.push(crate::dtype::alias_source(self, x));
+                    reads.push(crate::dtype::alias_source(self, s));
                 }
-                Op::Max { x, .. } => reads.push(crate::ir::alias_source(self, x)),
-                Op::Transpose { src } => reads.push(crate::ir::alias_source(self, src)),
+                Op::Max { x, .. } => reads.push(crate::dtype::alias_source(self, x)),
+                Op::Transpose { src } => reads.push(crate::dtype::alias_source(self, src)),
                 _ => {}
             }
             // A `load ... into %acc` seeds an accumulator instead of defining a
@@ -232,10 +234,10 @@ impl Kernel {
             // the unpack, and the producer may refill the page under the
             // unpacker. A narrow operand that is a scalar immediate is a lane
             // constant, not a page (the same rule `lower::scalar_const` folds).
-            if let Some((tile, narrow)) = crate::ir::broadcast_pair(self, op) {
+            if let Some((tile, narrow)) = crate::dtype::broadcast_pair(self, op) {
                 if !is_scalar_immediate(self, narrow) {
-                    reads.push(crate::ir::alias_source(self, tile));
-                    reads.push(crate::ir::alias_source(self, narrow));
+                    reads.push(crate::dtype::alias_source(self, tile));
+                    reads.push(crate::dtype::alias_source(self, narrow));
                 }
             }
             for load in reads {
@@ -251,8 +253,8 @@ impl Kernel {
                 Op::EndCompute => {
                     section = 2;
                 }
-                Op::Loop { .. } => loops.push(at),
-                Op::EndLoop => {
+                Op::VirtLoop { .. } => loops.push(at),
+                Op::VirtEndLoop => {
                     let opened = loops.pop().ok_or(ttStatus::TT_ERROR_ENDLOOP_WITHOUT_LOOP)?;
                     p.end_of.insert(opened, at);
                 }
@@ -368,7 +370,7 @@ impl Kernel {
             }
             if matches!(
                 *op,
-                Op::Loop { .. } | Op::EndLoop | Op::EndReader | Op::EndCompute
+                Op::VirtLoop { .. } | Op::VirtEndLoop | Op::EndReader | Op::EndCompute
             ) {
                 region += 1;
             }
@@ -676,7 +678,7 @@ impl Kernel {
                 .next()
                 .ok_or(ttStatus::TT_INTERNAL_BUG)?;
             let entry_loop = *steady_stack.last().ok_or(ttStatus::TT_INTERNAL_BUG)?;
-            if !matches!(*self.at(entry_loop), Op::Loop { .. }) {
+            if !matches!(*self.at(entry_loop), Op::VirtLoop { .. }) {
                 continue;
             }
             // Bound keys compare structurally across the mover's per-segment
@@ -687,7 +689,7 @@ impl Kernel {
                 steady_keys.push(bounds.key(
                     self,
                     match *self.at(*loop_op) {
-                        Op::Loop { bound, .. } => bound,
+                        Op::VirtLoop { bound, .. } => bound,
                         _ => return Err(ttStatus::TT_INTERNAL_BUG),
                     },
                 )?);
@@ -731,7 +733,7 @@ impl Kernel {
                 let entry = bounds.key(
                     self,
                     match *self.at(slot.ind) {
-                        Op::Loop { bound, .. } => bound,
+                        Op::VirtLoop { bound, .. } => bound,
                         _ => return Err(ttStatus::TT_INTERNAL_BUG),
                     },
                 )?;
@@ -798,7 +800,7 @@ impl Kernel {
                     let read_key = bounds.key(
                         self,
                         match *self.at(read.stack[i]) {
-                            Op::Loop { bound, .. } => bound,
+                            Op::VirtLoop { bound, .. } => bound,
                             _ => return Err(ttStatus::TT_INTERNAL_BUG),
                         },
                     )?;
@@ -827,7 +829,7 @@ impl Kernel {
                         return Err(ttStatus::TT_ERROR_CB_BLOCK);
                     }
                     let Some(bound) = self.const_i32(match *self.at(*loop_op) {
-                        Op::Loop { bound, .. } => bound,
+                        Op::VirtLoop { bound, .. } => bound,
                         _ => return Err(ttStatus::TT_INTERNAL_BUG),
                     }) else {
                         eprintln!(
@@ -880,7 +882,7 @@ impl Kernel {
                 let entry = bounds.key(
                     self,
                     match *self.at(slot.ind) {
-                        Op::Loop { bound, .. } => bound,
+                        Op::VirtLoop { bound, .. } => bound,
                         _ => return Err(ttStatus::TT_INTERNAL_BUG),
                     },
                 )?;
@@ -1100,10 +1102,10 @@ impl Kernel {
                     } else if let Some(c) = self.const_i32(b) {
                         folded += i64::from(c);
                         value = a;
-                    } else if matches!(*self.at(a), Op::Loop { .. }) {
+                    } else if matches!(*self.at(a), Op::VirtLoop { .. }) {
                         lanes.push(a);
                         value = b;
-                    } else if matches!(*self.at(b), Op::Loop { .. }) {
+                    } else if matches!(*self.at(b), Op::VirtLoop { .. }) {
                         lanes.push(b);
                         value = a;
                     } else {
@@ -1151,14 +1153,14 @@ impl Kernel {
         if !inner.is_empty() {
             return None;
         }
-        if !matches!(*self.at(ind), Op::Loop { .. }) {
+        if !matches!(*self.at(ind), Op::VirtLoop { .. }) {
             return None;
         }
         let Ok(shift) = i32::try_from(shift) else {
             return None;
         };
         let bound = self.const_i32(match *self.at(ind) {
-            Op::Loop { bound, .. } => bound,
+            Op::VirtLoop { bound, .. } => bound,
             _ => return None,
         });
         Some(RingSlot {
@@ -1383,9 +1385,9 @@ impl Kernel {
                         Op::Cb { len, .. } => len,
                         _ => 0,
                     };
-                    pages = pages.checked_add(
-                        branch_pages.values().copied().max().unwrap_or(0),
-                    ).ok_or(ttStatus::TT_ERROR_PARAM_OFFSET_OVERFLOW)?;
+                    pages = pages
+                        .checked_add(branch_pages.values().copied().max().unwrap_or(0))
+                        .ok_or(ttStatus::TT_ERROR_PARAM_OFFSET_OVERFLOW)?;
                     if pages == 0 || pages > len {
                         eprintln!(
                             "libskamandros: cb {} ({:?}) is filled with {pages} pages into a cb of len {len}; a fill is written once and must fit",
@@ -1399,9 +1401,7 @@ impl Kernel {
                     let (first, last) = match branch_fill {
                         Some(branch) => {
                             let end = *end_of.get(&branch).ok_or_else(|| {
-                                crate::status::internal_bug(
-                                    "sync_cbs: a branch fill has no end",
-                                )
+                                crate::status::internal_bug("sync_cbs: a branch fill has no end")
                             })?;
                             (branch, end)
                         }
@@ -2031,8 +2031,7 @@ impl Kernel {
                     let Some(&end) = p.end_of.get(&start) else {
                         continue;
                     };
-                    let (Some(&s), Some(&e)) =
-                        (p.position.get(&start), p.position.get(&end))
+                    let (Some(&s), Some(&e)) = (p.position.get(&start), p.position.get(&end))
                     else {
                         continue;
                     };
@@ -2281,7 +2280,7 @@ impl Kernel {
                 if here > *owner {
                     let owner_loop = owner_stack.last().copied().unwrap_or(cb);
                     let bound = match *self.at(owner_loop) {
-                        Op::Loop { bound, .. } => self.const_i32(bound),
+                        Op::VirtLoop { bound, .. } => self.const_i32(bound),
                         _ => None,
                     };
                     eprintln!(
@@ -2389,7 +2388,7 @@ impl Kernel {
             let mut stack: Vec<Option<u32>> = Vec::new();
             for (id, op) in self.ops() {
                 match *op {
-                    Op::Loop { bound, .. } => {
+                    Op::VirtLoop { bound, .. } => {
                         // The loop op itself runs outside the loop it opens.
                         enclosing.insert(id, stack.iter().rev().find_map(|k| *k));
                         let key = if matches!(self.const_i32(bound), Some(n) if n > 0) {
@@ -2399,7 +2398,7 @@ impl Kernel {
                         };
                         stack.push(key);
                     }
-                    Op::EndLoop => {
+                    Op::VirtEndLoop => {
                         // Insertions after the end land outside the loop too.
                         stack.pop();
                         enclosing.insert(id, stack.iter().rev().find_map(|k| *k));
@@ -2611,11 +2610,11 @@ impl Kernel {
         // One shared circular-buffer operation for the body, plus a circular-buffer operation per access for each
         // partial read the span check kept out of it.
         let emit_group = |edits: &mut Vec<(OpId, Op, bool)>,
-                              cb: OpId,
-                              n: u32,
-                              preceding: usize,
-                              wa: OpId,
-                              pa: OpId|
+                          cb: OpId,
+                          n: u32,
+                          preceding: usize,
+                          wa: OpId,
+                          pa: OpId|
          -> Result<(), ttStatus> {
             let total = n
                 .checked_mul(preceding.max(1) as u32)
@@ -2734,9 +2733,9 @@ impl Kernel {
         // valid. A write is one page, so `n` is one throughout.
         for (at, op, before) in p.edits {
             if before {
-                self.insert_before(at, op);
+                self.insert_before(at, OpKind::Virtual, op);
             } else {
-                self.insert_after(at, op);
+                self.insert_after(at, OpKind::Virtual, op);
             }
         }
         dedup_pushes(self)?;
@@ -2785,10 +2784,10 @@ impl Kernel {
                     | Op::Pop { cb, .. } => {
                         eprintln!("sync_cbs: {id} {op:?} ({:?})", self.names.get(&cb));
                     }
-                    Op::Loop { bound, .. } => {
+                    Op::VirtLoop { bound, .. } => {
                         eprintln!("sync_cbs: {id} LOOP bound {:?}", self.const_i32(bound))
                     }
-                    Op::EndLoop => eprintln!("sync_cbs: {id} ENDLOOP"),
+                    Op::VirtEndLoop => eprintln!("sync_cbs: {id} ENDLOOP"),
                     Op::Load { buffer, .. } | Op::Store { buffer, .. } => {
                         eprintln!("sync_cbs: {id} {op:?} ({:?})", self.names.get(&buffer));
                     }
@@ -2853,6 +2852,7 @@ fn dedup_pushes(k: &mut Kernel) -> Result<(), ttStatus> {
     // list with the merged `push`es left out and the surviving one carrying the
     // sum. `renumber` rewrites every operands' reference through the map.
     let mut out = Kernel::default();
+    out.shapes = k.shapes.clone();
     let mut map: BTreeMap<OpId, OpId> = BTreeMap::new();
     for (old, op) in k.ops() {
         if removed.contains(&old) {
@@ -2864,13 +2864,14 @@ fn dedup_pushes(k: &mut Kernel) -> Result<(), ttStatus> {
                 *n = *sum;
             }
         }
-        crate::ir::renumber(&mut op, &map)?;
-        let id = out.push(op);
+        crate::dtype::renumber(&mut op, &map)?;
+        let id = out.push_id(OpKind::Virtual, op);
         if let Some(name) = k.names.get(&old) {
             out.names.insert(id, name.clone());
         }
         map.insert(old, id);
     }
+    out.renumber_shapes(&map)?;
     *k = out;
     Ok(())
 }
@@ -3035,13 +3036,13 @@ fn range_mod(a: Range, b: Range) -> Option<Range> {
 fn range_of(k: &Kernel, loops: &[(OpId, OpId)], value: OpId) -> Option<Range> {
     match *k.at(value) {
         Op::Const {
-            dtype: crate::ir::DType::I32,
+            dtype: crate::dtype::DType::I32,
             bits,
         } => Some(Range::exact(i64::from(bits as i32))),
         // The induction variable is the `loop` op itself; its range is its
         // bound's, from zero. The bound never evaluates, so it is looked up on
         // the stack rather than through the graph.
-        Op::Loop { .. } => {
+        Op::VirtLoop { .. } => {
             let bound = loops.iter().find(|(var, _)| *var == value)?.1;
             let bound = range_of(k, loops, bound)?;
             Some(Range {
@@ -3108,15 +3109,15 @@ fn check_page_bounds(k: &Kernel) -> Result<(), ttStatus> {
     };
     // `(cb, index, pages moved, the access's unit)`, one entry per cb side of
     // the op.
-    let mut accesses: Vec<(OpId, OpId, i64, [crate::ir::Dim; 2])> = Vec::new();
+    let mut accesses: Vec<(OpId, OpId, i64, [crate::dtype::Dim; 2])> = Vec::new();
     let mut loops: Vec<(OpId, OpId)> = Vec::new();
     for (id, op) in k.ops() {
         match *op {
-            Op::Loop { bound, .. } => {
+            Op::VirtLoop { bound, .. } => {
                 loops.push((id, bound));
                 continue;
             }
-            Op::EndLoop => {
+            Op::VirtEndLoop => {
                 loops.pop();
                 continue;
             }
@@ -3195,7 +3196,7 @@ fn check_page_bounds(k: &Kernel) -> Result<(), ttStatus> {
             // pages; a unit that covers a page or more names the page itself
             // (`load 32,32 %cb[4]` is the fifth tile, `load 64,64 %cb[4]` the
             // fifth block of pages).
-            let unit_elems = i64::from(crate::ir::access_shape(shape)?.elements());
+            let unit_elems = i64::from(crate::dtype::access_shape(shape)?.elements());
             let page_elems = i64::from(page[0]).saturating_mul(i64::from(page[1]));
             let page = if unit_elems < page_elems {
                 hi.saturating_mul(unit_elems) / page_elems.max(1)
@@ -3270,7 +3271,7 @@ fn check_cbs_balanced(k: &Kernel) -> Result<(), ttStatus> {
             Op::Cb { len, .. } => {
                 depth.insert(id, i64::from(len));
             }
-            Op::Loop { bound, .. } => {
+            Op::VirtLoop { bound, .. } => {
                 // A zero-or-one-trip body is the program's branch, not a trip
                 // count: it must not multiply a circular-buffer operation, or a
                 // push in one branch and a pop in its sibling get different
@@ -3289,7 +3290,7 @@ fn check_cbs_balanced(k: &Kernel) -> Result<(), ttStatus> {
                 }
                 skipped.push(branch);
             }
-            Op::EndLoop => {
+            Op::VirtEndLoop => {
                 branch_at.pop();
                 if !skipped.pop().unwrap_or(false) {
                     if labels.pop().is_none() {
@@ -3341,9 +3342,9 @@ fn check_cbs_balanced(k: &Kernel) -> Result<(), ttStatus> {
                     let mut labels2: Vec<(u32, Option<i32>)> = Vec::new();
                     for (id, op) in k.ops() {
                         match *op {
-                            Op::Loop { bound, .. } => labels2
+                            Op::VirtLoop { bound, .. } => labels2
                                 .push((bounds.key(k, bound).unwrap_or(9999), k.const_i32(bound))),
-                            Op::EndLoop => {
+                            Op::VirtEndLoop => {
                                 labels2.pop();
                             }
                             Op::Wait { cb: c, .. }
@@ -3471,15 +3472,15 @@ impl Bounds {
                 // A loop's induction value is the loop op itself; a copy in
                 // another segment is a different op. Its identity is the loop
                 // it counts: its depth and its bound, both structural.
-                Op::Loop { bound, .. } => {
+                Op::VirtLoop { bound, .. } => {
                     let mut depth = 0i32;
                     for (id, op) in k.ops() {
                         if id == value {
                             break;
                         }
                         match *op {
-                            Op::Loop { .. } => depth += 1,
-                            Op::EndLoop => depth -= 1,
+                            Op::VirtLoop { .. } => depth += 1,
+                            Op::VirtEndLoop => depth -= 1,
                             _ => {}
                         }
                     }
@@ -3546,7 +3547,8 @@ fn same_scope(k: &Kernel, a: OpId, b: OpId) -> Result<bool, ttStatus> {
     if a == b {
         return Ok(true);
     }
-    let (Op::Loop { bound: ba, .. }, Op::Loop { bound: bb, .. }) = (k.at(a), k.at(b)) else {
+    let (Op::VirtLoop { bound: ba, .. }, Op::VirtLoop { bound: bb, .. }) = (k.at(a), k.at(b))
+    else {
         eprintln!("libskamandros: sync_cbs: {a} or {b} is not a loop");
         return Err(ttStatus::TT_INTERNAL_BUG);
     };
@@ -3594,7 +3596,9 @@ fn guard_loop(k: &Kernel, bound: OpId) -> Option<OpId> {
     let Op::Binary { a, b, .. } = *k.at(src) else {
         return None;
     };
-    [a, b].into_iter().find(|id| matches!(*k.at(*id), Op::Loop { .. }))
+    [a, b]
+        .into_iter()
+        .find(|id| matches!(*k.at(*id), Op::VirtLoop { .. }))
 }
 
 /// The branch loops of a kernel and the `endloop`s that close them, so a scope
@@ -3605,14 +3609,14 @@ fn branch_loops(k: &Kernel) -> (BTreeSet<OpId>, BTreeSet<OpId>) {
     let mut open: Vec<bool> = Vec::new();
     for (id, op) in k.ops() {
         match *op {
-            Op::Loop { bound, .. } => {
+            Op::VirtLoop { bound, .. } => {
                 let branch = is_branch(k, bound);
                 if branch {
                     starts.insert(id);
                 }
                 open.push(branch);
             }
-            Op::EndLoop => {
+            Op::VirtEndLoop => {
                 if matches!(open.pop(), Some(true)) {
                     ends.insert(id);
                 }
@@ -3624,7 +3628,7 @@ fn branch_loops(k: &Kernel) -> (BTreeSet<OpId>, BTreeSet<OpId>) {
 }
 
 fn scope_key(k: &Kernel, loop_op: OpId) -> Result<Option<i32>, ttStatus> {
-    let Op::Loop { bound, .. } = *k.at(loop_op) else {
+    let Op::VirtLoop { bound, .. } = *k.at(loop_op) else {
         eprintln!("libskamandros: sync_cbs: {loop_op} is not a loop");
         return Err(ttStatus::TT_INTERNAL_BUG);
     };
@@ -3666,19 +3670,19 @@ fn scope_key(k: &Kernel, loop_op: OpId) -> Result<Option<i32>, ttStatus> {
 /// 0..96 (`cb 17: write block 4 != read 97`). The analysis and the lowering
 /// must agree or the circular-buffer operations are placed for a different page
 /// than the copy fills.
-fn cb_page(k: &Kernel, cb: OpId, shape: [crate::ir::Dim; 2], offset: OpId) -> Option<u32> {
+fn cb_page(k: &Kernel, cb: OpId, shape: [crate::dtype::Dim; 2], offset: OpId) -> Option<u32> {
     let n = u32::try_from(k.const_i32(offset)?).ok()?;
-    let unit = crate::ir::access_shape(shape).ok()?;
+    let unit = crate::dtype::access_shape(shape).ok()?;
     let (dtype, page) = match *k.at(cb) {
         Op::Cb { dtype, page, .. } => (dtype, page),
         _ => return None,
     };
-    let page_unit = crate::ir::unit_of(page, dtype).ok()?.0;
+    let page_unit = crate::dtype::unit_of(page, dtype).ok()?.0;
     Some(match unit {
-        crate::ir::RegShape::Row
-        | crate::ir::RegShape::RowRun { .. }
-        | crate::ir::RegShape::Column
-            if page_unit == crate::ir::RegShape::Tile =>
+        crate::dtype::RegShape::Row
+        | crate::dtype::RegShape::RowRun { .. }
+        | crate::dtype::RegShape::Column
+            if page_unit == crate::dtype::RegShape::Tile =>
         {
             n / 32
         }
@@ -3689,7 +3693,7 @@ fn cb_page(k: &Kernel, cb: OpId, shape: [crate::ir::Dim; 2], offset: OpId) -> Op
 fn access_pages(k: &Kernel, at: OpId) -> Result<u32, ttStatus> {
     Ok(match *k.at(at) {
         Op::Copy { shape, .. } | Op::Load { shape, .. } | Op::Store { shape, .. } => {
-            let (m, n) = crate::ir::access_shape(shape)?.tiles();
+            let (m, n) = crate::dtype::access_shape(shape)?.tiles();
             m * n
         }
         _ => 1,
@@ -3711,7 +3715,7 @@ fn write_cb(op: &Op, cbs: &BTreeSet<OpId>) -> Option<OpId> {
 /// `cast`/`bitcast` chain ending at one (the lowering folds the cast into the
 /// immediate).
 fn is_scalar_immediate(k: &Kernel, value: OpId) -> bool {
-    if k.shape(value) != crate::ir::RegShape::Scalar {
+    if k.shape(value) != crate::dtype::RegShape::Scalar {
         return false;
     }
     let mut at = value;
@@ -3733,7 +3737,11 @@ mod tests {
     /// balance, not the placement.
     fn balance(text: &str) -> Result<(), ttStatus> {
         let k = Kernel::parse(text).expect("the program parses");
-        let mut k = crate::mover::add_movers(&k).expect("the movers are added");
+        let mut k = {
+            let mut __k = k.clone();
+            __k.add_movers().expect("the movers are added");
+            __k
+        };
         k.sync_cbs()
     }
 
@@ -3855,11 +3863,15 @@ copy 32,32 %out [%o] = %bo [0]
 endloop
 ";
         let k = Kernel::parse(text).expect("the program parses");
-        let mut k = crate::mover::add_movers(&k).expect("the movers are added");
+        let mut k = {
+            let mut __k = k.clone();
+            __k.add_movers().expect("the movers are added");
+            __k
+        };
         let bounds: Vec<OpId> = k
             .ops()
             .filter_map(|(_, op)| match *op {
-                Op::Loop { bound, .. } => Some(bound),
+                Op::VirtLoop { bound, .. } => Some(bound),
                 _ => None,
             })
             .collect();
@@ -3996,7 +4008,11 @@ copy 32,32 %out [0] = %bo [0]
     fn waits_without_a_pop_are_cumulative() {
         fn placed(text: &str) -> Kernel {
             let k = Kernel::parse(text).expect("the program parses");
-            let mut k = crate::mover::add_movers(&k).expect("the movers are added");
+            let mut k = {
+                let mut __k = k.clone();
+                __k.add_movers().expect("the movers are added");
+                __k
+            };
             k.sync_cbs().expect("the circular-buffer operations place");
             k
         }
@@ -4671,7 +4687,7 @@ endloop
     #[test]
     fn a_spill_loop_over_named_slots_paces() {
         let k = Kernel::parse(SPILL_LOOP).expect("the spill body parses");
-        crate::compile::compile(&k, crate::mir::Target::Blackhole)
+        crate::compile::compile(&k, crate::kernel::Target::Blackhole)
             .expect("the spill loop compiles");
     }
 }

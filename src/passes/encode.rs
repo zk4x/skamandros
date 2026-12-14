@@ -3,9 +3,9 @@
 
 //! Machine IR to Tensix instructions.
 //!
-//! One [`MirOp`] is one or two instructions: a lane-register load is one
+//! One [`Op`] is one or two instructions: a lane-register load is one
 //! `SFPLOAD`, a circular-buffer operation is `SEMWAIT`+`SEMGET` or a drain wait + `SEMPOST`, and a
-//! [`MirOp::Repeat`] is a RISC-V loop around its body with one `INCRWC`
+//! [`Op::Repeat`] is a RISC-V loop around its body with one `INCRWC`
 //! stepping `Dst` two rows per trip (tt-metal's runtime counter step,
 //! `llk_math_eltwise_binary.h:297`).
 //!
@@ -14,10 +14,10 @@
 //! `UNPACR`/`PACR` itself. Nothing above this module names a descriptor, a
 //! stride or a `Dst` address.
 
-use crate::ir::DType;
-use crate::mir::{
-    Bcast, BinarySfpOp, Cb, Core, Dst, ElwOp, IOp, MachineKernel, MirOp, PackMask, Target,
-    UnarySfpOp,
+use crate::dtype::DType;
+use crate::kernel::{
+    Bcast, BinarySfpOp, Cb, CbId, Core, Dst, DstId, ElwOp, IOp, Kernel, LRegId, Op, PackMask,
+    Target, UnarySfpOp,
 };
 use crate::riscv::{self as rv, Asm, reg};
 use crate::status::ttStatus;
@@ -131,8 +131,8 @@ impl Stream {
 
     /// Remember what the op at `index` is, for the listing. Only read when
     /// `SKAM_IR` asks, so a production launch pays a branch.
-    fn note(&mut self, index: usize, op: &MirOp) {
-        if !crate::debug::listing() {
+    fn note(&mut self, index: usize, op: &Op) {
+        if !crate::passes::debug::listing() {
             return;
         }
         if self.op_text.len() <= index {
@@ -239,7 +239,7 @@ impl Stream {
     }
 }
 
-/// One open [`MirOp::Loop`]: the register that counts up from zero, the register
+/// One open [`Op::Loop`]: the register that counts up from zero, the register
 /// holding the limit, the word the zero-trip skip is patched into, and the word
 /// the body starts at.
 struct OpenLoop {
@@ -253,7 +253,7 @@ struct OpenLoop {
 /// the two can never disagree: the compute roles count in `t4`/`t5`, then
 /// `a7`/`a1`, then `s0`/`s1`; the movers in `a1`/`a2`, `a3`/`a4`, `s0`/`s1`
 /// (their `t5` is the NIU base).
-use crate::lower::{COMPUTE_PAIRS, MOVER_PAIRS};
+use crate::passes::lower::{COMPUTE_PAIRS, MOVER_PAIRS};
 
 /// Open a loop: `reg = count; if reg == 0 goto end; top:`.
 ///
@@ -344,7 +344,7 @@ fn open_loop_reg(
 /// Encode one integer-scratch op. Returns `false` when `op` is not one, so a
 /// role encoder can fall through to its own instruction set.
 ///
-/// These are the ops `lower` emits before a [`MirOp::LoopReg`] to compute a
+/// These are the ops `lower` emits before a [`Op::LoopReg`] to compute a
 /// bound that is not a literal: a launch argument (a scalar parameter's value),
 /// this core's coordinate, or arithmetic over them. They are ordinary RISC-V,
 /// the way a C kernel computes its loop bound.
@@ -354,31 +354,31 @@ fn open_loop_reg(
 /// base) and a compute role's never lands in `a1`/`a2` unless it is the second
 /// level.
 fn encode_int(
-    op: &MirOp,
+    op: &Op,
     out: &mut Stream,
     loops: &mut Vec<OpenLoop>,
     pairs: &[(u8, u8)],
     core_info: u32,
 ) -> Result<bool, ttStatus> {
     match *op {
-        MirOp::Li { reg, value } => out.li(reg, value),
-        MirOp::LoadArg { reg, arg } => out.rv(rv::lw(reg, reg::A0, arg)),
-        MirOp::Lw { reg, base, at } => out.rv(rv::lw(reg, base, at)),
+        Op::Li { reg, value } => out.li(reg, value),
+        Op::LoadArg { reg, arg } => out.rv(rv::lw(reg, reg::A0, arg)),
+        Op::Lw { reg, base, at } => out.rv(rv::lw(reg, base, at)),
         // A register arithmetic step over a loaded word. tt-metal's blocking
         // store consumes its reload this way (`ckernel.h:213`):
         // `and x0, x0, raw` — any op that reads the load holds the pipeline.
-        MirOp::Addi { d, s, imm } => out.rv(rv::addi(d, s, imm)),
+        Op::Addi { d, s, imm } => out.rv(rv::addi(d, s, imm)),
         // A full fence: the `MOP_CFG` words must be visible to the expander
         // before the `MOP` that reads them reaches it (`tt-firmware`'s
         // `load_mop_config` is the nine stores and then its `publish()`).
-        MirOp::Fence => out.rv(FENCE),
+        Op::Fence => out.rv(FENCE),
         // A word store. Plain RISC-V, so every role encodes it the same way;
         // the unpacker and packer programs used to refuse it only because no
         // program had asked them to store.
-        MirOp::Sw { value, base, at } => out.rv(rv::sw(value, base, at)),
+        Op::Sw { value, base, at } => out.rv(rv::sw(value, base, at)),
         // `SETC16`: one whole `ThreadConfig` word. Plain for every role, like
         // the store above; the unpacker's `CfgContextOffset` switch is one.
-        MirOp::ThreadWord { addr, value } => out.push(
+        Op::ThreadWord { addr, value } => out.push(
             backend::set_thread_entry(addr, value).map_err(|_| ttStatus::TT_ERROR_STALLWAIT)?,
         ),
         // A kernel semaphore written by the NoC: tt-metal's
@@ -387,7 +387,7 @@ fn encode_int(
         // Plain RISC-V like the store above, so shared for the same reason:
         // an expand's arrival flag is polled by whatever core consumes the
         // page, which is not always the reader.
-        MirOp::L1PollNonZero { base, reg } => {
+        Op::L1PollNonZero { base, reg } => {
             let top = out.len();
             out.rv(0x0ff0_000f);
             out.rv(rv::lw(reg, base, 0));
@@ -396,14 +396,14 @@ fn encode_int(
             let here = out.len();
             out.rv(rv::bne(reg, reg::ZERO, ((top as i32) - (here as i32)) * 4));
         }
-        MirOp::L1PollBelow { base, reg, bound } => {
+        Op::L1PollBelow { base, reg, bound } => {
             let top = out.len();
             out.rv(0x0ff0_000f);
             out.rv(rv::lw(reg, base, 0));
             let here = out.len();
             out.rv(rv::bltu(reg, bound, ((top as i32) - (here as i32)) * 4));
         }
-        MirOp::L1Post { at } => {
+        Op::L1Post { at } => {
             // The address is a compile-time L1 word (`plan_cbs`), so no
             // register has to carry it across the program: load it here, set
             // the flag. The `TensixSync` immediately before this op is what
@@ -412,7 +412,7 @@ fn encode_int(
             out.li(reg::T1, 1);
             out.rv(rv::sw(reg::T1, reg::T0, 0));
         }
-        MirOp::L1WaitFree { at } => {
+        Op::L1WaitFree { at } => {
             // Wait until the consumer has taken the flag. Every poll flushes
             // the L0 data cache (`invalidate_l1_cache` is `fence` on
             // Blackhole): the word is written by another thread.
@@ -427,7 +427,7 @@ fn encode_int(
                 ((top as i32) - (here as i32)) * 4,
             ));
         }
-        MirOp::L1Wait { at } => {
+        Op::L1Wait { at } => {
             // Wait for the producer's post, then take it (clear the flag),
             // exactly where `SEMWAIT`+`SEMGET` sat: before the consumer's next
             // access.
@@ -445,11 +445,11 @@ fn encode_int(
             out.li(reg::T1, 0);
             out.rv(rv::sw(reg::T1, reg::T0, 0));
         }
-        MirOp::LoadCoord { reg, axis } => {
+        Op::LoadCoord { reg, axis } => {
             out.li(reg, core_info + u32::from(axis) * 4);
             out.rv(rv::lw(reg, reg, 0));
         }
-        MirOp::IArith { op, d, a, b } => match op {
+        Op::IArith { op, d, a, b } => match op {
             IOp::Add => out.rv(rv::add(d, a, b)),
             IOp::Sub => out.rv(rv::sub(d, a, b)),
             IOp::Mul => out.rv(rv::mul(d, a, b)),
@@ -474,7 +474,7 @@ fn encode_int(
                 out.rv(rv::sltu(d, reg::ZERO, d));
             }
         },
-        MirOp::Cmov { cond, a, b, d } => {
+        Op::Cmov { cond, a, b, d } => {
             // `d` may alias either arm (`eval` passes `d == a`), so neither arm
             // may be written before it is read: branch over both.
             out.rv(rv::bne(cond, reg::ZERO, 12));
@@ -482,7 +482,7 @@ fn encode_int(
             out.rv(rv::jal(reg::ZERO, 8));
             out.rv(rv::addi(d, a, 0));
         }
-        MirOp::LoopReg { reg } => open_loop_reg(out, loops, reg, pairs)?,
+        Op::LoopReg { reg } => open_loop_reg(out, loops, reg, pairs)?,
         _ => return Ok(false),
     }
     Ok(true)
@@ -505,7 +505,7 @@ pub struct Words {
 }
 
 impl Words {
-    /// The five encoded programs, in [`crate::mir::Core`] order, for a debug
+    /// The five encoded programs, in [`crate::kernel::Core`] order, for a debug
     /// listing: each keeps the tag that says whether a word is a Tensix
     /// instruction or RISC-V, which the raw words lose.
     pub(crate) fn programs(&self) -> [(&'static str, &Stream); 5] {
@@ -518,7 +518,7 @@ impl Words {
         ]
     }
 
-    /// The five encoded programs, in [`crate::mir::Core`] order.
+    /// The five encoded programs, in [`crate::kernel::Core`] order.
     pub fn words(&self) -> Result<[Vec<u32>; 5], ttStatus> {
         Ok([
             self.reader.words()?,
@@ -529,7 +529,7 @@ impl Words {
         ])
     }
 
-    /// The Tensix instructions of the five roles, in [`crate::mir::Core`]
+    /// The Tensix instructions of the five roles, in [`crate::kernel::Core`]
     /// order, with the surrounding RISC-V dropped.
     ///
     /// This is the stream another compiler's binary is compared against: the
@@ -552,7 +552,12 @@ impl Words {
 /// written. They are zero for a tile this compiler stages (no blobs, no
 /// explicit `W` dimension), and `ttsim` refuses a write of the all-zero tail,
 /// so the card's variant is emitted separately ([`crate::module::Module::silicon_cores`]).
-pub fn encode(m: &MachineKernel, tail: bool) -> Result<Words, ttStatus> {
+impl Kernel {
+    pub fn encode(&self, tail: bool) -> Result<Words, ttStatus> {
+        encode_of(self, tail)
+    }
+}
+fn encode_of(m: &Kernel, tail: bool) -> Result<Words, ttStatus> {
     let mut out = Words::default();
     encode_mover(m, Core::Reader, false, &mut out.reader)?;
     encode_mover(m, Core::Writer, true, &mut out.writer)?;
@@ -584,13 +589,8 @@ pub fn encode(m: &MachineKernel, tail: bool) -> Result<Words, ttStatus> {
 /// high word, `a6` = the CB interface table. The reader runs on RISCV B and the
 /// writer on RISCV NC, and the two data movers use opposite NoCs
 /// (`brisc_noc_id = 1 - ncrisc's`).
-fn encode_mover(
-    m: &MachineKernel,
-    core: Core,
-    outbound: bool,
-    out: &mut Stream,
-) -> Result<(), ttStatus> {
-    let ops: Vec<MirOp> = m.stream(core).collect();
+fn encode_mover(m: &Kernel, core: Core, outbound: bool, out: &mut Stream) -> Result<(), ttStatus> {
+    let ops: Vec<Op> = m.stream(core).collect();
     if ops.is_empty() {
         return Ok(());
     }
@@ -613,7 +613,11 @@ fn encode_mover(
             // `t5` is the initiator's register block, `t3` this tile's own NoC
             // word; a Quasar mover has neither, so it only reads its cb table.
             a.li(reg::T5, niu.base() as u32);
-            a.word(rv::lw(reg::T3, reg::A0, crate::mover::ARG_TILE as i32 * 4));
+            a.word(rv::lw(
+                reg::T3,
+                reg::A0,
+                crate::passes::mover::ARG_TILE as i32 * 4,
+            ));
             // `s5` starts where this NIU's own completion counter stands: for
             // the reader `RD_RESP_RECEIVED` (tt-metal's
             // `noc_reads_num_issued`), for the writer `WR_ACK_RECEIVED`
@@ -626,7 +630,11 @@ fn encode_mover(
             };
             a.word(rv::lw(reg::S5, reg::T5, seeded as i32));
         }
-        a.word(rv::lw(reg::A6, reg::A0, crate::mover::ARG_IFACE as i32 * 4));
+        a.word(rv::lw(
+            reg::A6,
+            reg::A0,
+            crate::passes::mover::ARG_IFACE as i32 * 4,
+        ));
         Ok(())
     })?;
     // The fence-free control for the `NOC_CMD_CTRL` readback: `SKAM_NO_FENCE`
@@ -644,16 +652,16 @@ fn encode_mover(
             continue;
         }
         match *op {
-            MirOp::Loop { count } => open_loop_with(out, &mut loops, count, &MOVER_PAIRS)?,
-            MirOp::EndLoop => close_loop(out, &mut loops)?,
+            Op::Loop { count } => open_loop_with(out, &mut loops, count, &MOVER_PAIRS)?,
+            Op::EndLoop => close_loop(out, &mut loops)?,
             // A conditional body, opened the way a loop is: `bne` skips the
             // `jal` that jumps over the body, so the body may be long.
-            MirOp::IfNonZero { cond } => {
+            Op::IfNonZero { cond } => {
                 out.rv(rv::bne(cond, reg::ZERO, 8));
                 ifs.push(out.len());
                 out.rv(rv::jal(reg::ZERO, 0));
             }
-            MirOp::EndIf => {
+            Op::EndIf => {
                 let at = ifs
                     .pop()
                     .ok_or_else(|| crate::status::internal_bug("encode: an endif has no if"))?;
@@ -663,12 +671,12 @@ fn encode_mover(
             // `bne a, b, imm`: the back edge of a spin (a `Lw` then this).
             // One instruction, so it is the hardware's, not a macro op; the
             // L1 polls' `fence`/`lw`/`bne` triples live in `encode_int`.
-            MirOp::Bne { a, b, imm } => out.rv(rv::bne(a, b, imm)),
+            Op::Bne { a, b, imm } => out.rv(rv::bne(a, b, imm)),
             // tt-metal's `ncrisc_noc_reads_flushed`: every read issued has
             // answered. The counter is cumulative from reset and `issued` was
             // seeded from it when the program started, so the comparison holds
             // whatever a previous launch left behind.
-            MirOp::NiuReadsFlushed { received, issued } => {
+            Op::NiuReadsFlushed { received, issued } => {
                 // `Counters.md:42-43`: after writing `NOC_CMD_CTRL`, read it
                 // back before the first counter read, or the counter read may
                 // be ordered before the issue and see a stale value.
@@ -692,7 +700,7 @@ fn encode_mover(
             // ack, so it is only trusted after it has been seen non-zero. Either
             // closing releases the page; `SKAM_NO_FENCE` omits the `CMD_CTRL`
             // read-back.
-            MirOp::NiuWritesFlushed {
+            Op::NiuWritesFlushed {
                 acked,
                 issued,
                 outstanding,
@@ -732,17 +740,17 @@ fn encode_mover(
                     rv::jal(reg::ZERO, ((done as i32) - (skip as i32)) * 4),
                 );
             }
-            MirOp::Increment { reg } => out.rv(rv::addi(reg, reg, 1)),
-            MirOp::Addi { d, s, imm } => out.rv(rv::addi(d, s, imm)),
+            Op::Increment { reg } => out.rv(rv::addi(reg, reg, 1)),
+            Op::Addi { d, s, imm } => out.rv(rv::addi(d, s, imm)),
             // A Quasar mover's NoC: the command buffer is written through RoCC
             // instructions, and the completion test is the overlay's own counter.
-            MirOp::CmdbufWrReg {
+            Op::CmdbufWrReg {
                 buffer,
                 register,
                 value,
             } => out.rv(issue::cmdbuf_wr_reg(buffer, register, value)),
-            MirOp::CmdbufIssue { buffer } => out.rv(issue::cmdbuf_issue(buffer)),
-            MirOp::RoccPoll { write, reg } => {
+            Op::CmdbufIssue { buffer } => out.rv(issue::cmdbuf_issue(buffer)),
+            Op::RoccPoll { write, reg } => {
                 let top = out.len();
                 out.rv(if write {
                     issue::scmdbuf_wr_sent(reg)
@@ -755,11 +763,11 @@ fn encode_mover(
             // The cb operations are ordinary ops of the machine kernel: the
             // lowering puts each one on the core that performs it. (The L1
             // polls live in `encode_int` for the same reason.)
-            MirOp::CbReserve { cb, n } => out.asm(|a| {
+            Op::CbReserve { cb, n } => out.asm(|a| {
                 rv::cb::reserve_back(a, reg::A6, u32::from(cb.0), n, [reg::T0, reg::T1, reg::T2])?;
                 Ok(())
             })?,
-            MirOp::CbPush { cb, n } => out.asm(|a| {
+            Op::CbPush { cb, n } => out.asm(|a| {
                 rv::cb::push_back(
                     a,
                     reg::A6,
@@ -769,11 +777,11 @@ fn encode_mover(
                 )?;
                 Ok(())
             })?,
-            MirOp::CbWait { cb, n } => out.asm(|a| {
+            Op::CbWait { cb, n } => out.asm(|a| {
                 rv::cb::wait_front(a, reg::A6, u32::from(cb.0), n, [reg::T0, reg::T1, reg::T2])?;
                 Ok(())
             })?,
-            MirOp::CbPop { cb, n } => out.asm(|a| {
+            Op::CbPop { cb, n } => out.asm(|a| {
                 rv::cb::pop_front(
                     a,
                     reg::A6,
@@ -912,7 +920,7 @@ fn semaphore_init(sems: &[(u8, u8)]) -> Result<Vec<Instruction>, ttStatus> {
         // The `Dst` lock is a one-token semaphore: `MathLock` waits until it is
         // below its maximum, and the packer's release is the get that takes it
         // back to zero. Every other semaphore is only a counter.
-        let max = if index == crate::lower::SEM_MATH_PACK {
+        let max = if index == crate::passes::lower::SEM_MATH_PACK {
             1
         } else {
             sync::MAX_VALUE
@@ -963,7 +971,7 @@ fn semaphore_access(index: u8) -> u64 {
 // ---------------------------------------------------------------------------
 
 /// What one unpacker's `Config` bank currently holds, so a repeated
-/// [`MirOp::UnpackConfig`] costs nothing. A `Src` config depends only on the
+/// [`Op::UnpackConfig`] costs nothing. A `Src` config depends only on the
 /// format and the haloize transpose; a `Dst` config also carries the run, the
 /// row it lands in, and the `ch1` face step, because the unpacker bakes all
 /// three into that bank.
@@ -986,7 +994,7 @@ enum UnpackCfg {
 }
 
 /// What the next `UNPACR` is going to read and where it lands. The `SET*`
-/// machine ops before it set these; [`MirOp::UnpackConfig`] writes the bank and
+/// machine ops before it set these; [`Op::UnpackConfig`] writes the bank and
 /// the descriptor, and the transfer reads them.
 #[derive(Default)]
 struct UnpackState {
@@ -1007,7 +1015,7 @@ struct UnpackState {
 }
 
 fn encode_unpack(
-    ops: &[MirOp],
+    ops: &[Op],
     out: &mut Stream,
     dst_is_16_bit: bool,
     core_info: u32,
@@ -1051,7 +1059,11 @@ fn encode_unpack(
     // accumulator setting is the math thread's.
     // Every role is called with `a0` = the launch arguments; word 2 is the CB
     // interface table (`tt-metal`'s `ARG_IFACE`).
-    out.rv(rv::lw(reg::A6, reg::A0, crate::mover::ARG_IFACE as i32 * 4));
+    out.rv(rv::lw(
+        reg::A6,
+        reg::A0,
+        crate::passes::mover::ARG_IFACE as i32 * 4,
+    ));
     // A program whose every unpack config is a `Src` config never needs the
     // `SRCA_SET` toggle rewritten: the startup above sets it (`SETC16 5,4`,
     // the reference's word 5) and nothing clears it. tt-metal's
@@ -1059,7 +1071,7 @@ fn encode_unpack(
     // the reference stream has no later `SETC16` for it.
     let any_dst = ops
         .iter()
-        .any(|op| matches!(*op, MirOp::UnpackConfig { to_src: false, .. }));
+        .any(|op| matches!(*op, Op::UnpackConfig { to_src: false, .. }));
     // The `Src` toggle a `Loop`'s body leaves when it exits, by op position:
     // the `to_src` of the last `UnpackConfig` anywhere in the body, `None` if
     // it holds none. At the head the toggle is whatever it was before the loop
@@ -1072,13 +1084,13 @@ fn encode_unpack(
         let mut open: Vec<(usize, Option<bool>)> = Vec::new();
         for (i, op) in ops.iter().enumerate() {
             match *op {
-                MirOp::Loop { .. } | MirOp::LoopReg { .. } => open.push((i, None)),
-                MirOp::EndLoop => {
+                Op::Loop { .. } | Op::LoopReg { .. } => open.push((i, None)),
+                Op::EndLoop => {
                     if let Some((at, last)) = open.pop() {
                         loop_exit_toggle[at] = last;
                     }
                 }
-                MirOp::UnpackConfig { to_src, .. } => {
+                Op::UnpackConfig { to_src, .. } => {
                     for entry in open.iter_mut() {
                         entry.1 = Some(to_src);
                     }
@@ -1113,29 +1125,29 @@ fn encode_unpack(
         // run-time-bounded loop kept the stale bank and toggle, so a fold
         // whose body starts with a `Dst` unpack drifted from its second trip
         // on while the same body under a literal bound was exact.
-        if matches!(*op, MirOp::Loop { .. } | MirOp::LoopReg { .. }) {
+        if matches!(*op, Op::Loop { .. } | Op::LoopReg { .. }) {
             state.cfg = [None, None];
         }
         if encode_int(op, out, &mut loops, &COMPUTE_PAIRS, core_info)? {
             continue;
         }
         match *op {
-            MirOp::Loop { count } => open_loop(out, &mut loops, count)?,
-            MirOp::IfNonZero { cond } => {
+            Op::Loop { count } => open_loop(out, &mut loops, count)?,
+            Op::IfNonZero { cond } => {
                 // A conditional body is a RISC-V `bne` over a `jal` that jumps
                 // the body, exactly as the mover's encoder writes it.
                 out.rv(rv::bne(cond, reg::ZERO, 8));
                 ifs.push(out.len());
                 out.rv(rv::jal(reg::ZERO, 0));
             }
-            MirOp::EndIf => {
+            Op::EndIf => {
                 let at = ifs
                     .pop()
                     .ok_or_else(|| crate::status::internal_bug("encode: an endif has no if"))?;
                 let forward = ((out.len() as i32) - (at as i32)) * 4;
                 out.patch(at, rv::jal(reg::ZERO, forward));
             }
-            MirOp::EndLoop => {
+            Op::EndLoop => {
                 // The loop may run zero times, so nothing its body configured
                 // is in effect after it: the bank, the `Src` override and the
                 // base address are all forgotten. A zero-trip loop whose body
@@ -1149,8 +1161,8 @@ fn encode_unpack(
                 }
                 close_loop(out, &mut loops)?;
             }
-            MirOp::Setdst { reg } => state.dst_row = u32::from(reg) * Dst::ROWS,
-            MirOp::Setadcx { unit, first, count } => {
+            Op::Setdst { reg } => state.dst_row = u32::from(reg) * Dst::ROWS,
+            Op::Setadcx { unit, first, count } => {
                 if count == 0 {
                     let status = ttStatus::TT_ERROR_UNPACK_ZERO_RANGE;
                     eprintln!("libskamandros: {status}: Setadcx on unit {unit} has count 0");
@@ -1160,7 +1172,7 @@ fn encode_unpack(
                 state.x0[u] = first;
                 state.x1[u] = first + count - 1;
             }
-            MirOp::SetadcxWord { unit, first, count } => {
+            Op::SetadcxWord { unit, first, count } => {
                 let u = usize::from(unit);
                 if count == 0 {
                     let status = ttStatus::TT_ERROR_UNPACK_ZERO_RANGE;
@@ -1171,7 +1183,7 @@ fn encode_unpack(
                 state.x1[u] = first + count - 1;
                 out.push(set_adc_x_unpack(unit, first, first + count - 1)?);
             }
-            MirOp::Setadczw {
+            Op::Setadczw {
                 u0,
                 u1,
                 z0,
@@ -1206,7 +1218,7 @@ fn encode_unpack(
                 }
                 out.push(entry.encode().map_err(|_| ttStatus::TT_ERROR_SETADCZW)?);
             }
-            MirOp::UnpackConfig {
+            Op::UnpackConfig {
                 unit,
                 to_src,
                 dtype,
@@ -1321,8 +1333,9 @@ fn encode_unpack(
                 // (`llk_unpack_common.h`, `cfg[THCON_...]=...`). The reference
                 // trisc0 stream carries no `SETDMAREG`/`WRCFG` words for it.
                 for &(addr32, value) in words.words() {
-                    let addr = <tt_isa::arch::blackhole::Blackhole as tt_isa::arch::Arch>::TENSIX_CFG_BASE
-                        + 4 * u64::from(addr32);
+                    let addr =
+                        <tt_isa::arch::blackhole::Blackhole as tt_isa::arch::Arch>::TENSIX_CFG_BASE
+                            + 4 * u64::from(addr32);
                     out.li(reg::T1, addr as u32);
                     out.li(reg::T2, value);
                     out.rv(rv::sw(reg::T2, reg::T1, 0));
@@ -1335,7 +1348,7 @@ fn encode_unpack(
                 state.cfg[u] = Some(cfg);
                 continue;
             }
-            MirOp::SetDmaReg {
+            Op::SetDmaReg {
                 value,
                 target,
                 high,
@@ -1361,18 +1374,18 @@ fn encode_unpack(
                     Ok(())
                 })?;
             }
-            MirOp::Wrcfg { input, cfg } => {
+            Op::Wrcfg { input, cfg } => {
                 out.push(
                     backend::write_word(u32::from(input), cfg)
                         .map_err(|_| ttStatus::TT_ERROR_STALLWAIT)?,
                 );
             }
-            MirOp::Stallwait { block, cond } => {
+            Op::Stallwait { block, cond } => {
                 out.push(
                     backend::stallwait(block, cond).map_err(|_| ttStatus::TT_ERROR_STALLWAIT)?,
                 );
             }
-            MirOp::Mop {
+            Op::Mop {
                 template,
                 count,
                 mask_lo,
@@ -1380,18 +1393,18 @@ fn encode_unpack(
                 backend::mop(u32::from(template), u32::from(count), u32::from(mask_lo))
                     .map_err(|_| ttStatus::TT_ERROR_STALLWAIT)?,
             ),
-            MirOp::MopCfg { mask_hi } => out.push(
+            Op::MopCfg { mask_hi } => out.push(
                 backend::mop_cfg(u32::from(mask_hi)).map_err(|_| ttStatus::TT_ERROR_STALLWAIT)?,
             ),
-            MirOp::RdCfg { gpr, cfg } => out.push(
+            Op::RdCfg { gpr, cfg } => out.push(
                 encode::rdcfg(u32::from(gpr), u32::from(cfg))
                     .map_err(|_| ttStatus::TT_ERROR_STALLWAIT)?,
             ),
-            MirOp::AddDmaReg { d, a, b } => out.push(
+            Op::AddDmaReg { d, a, b } => out.push(
                 encode::adddmareg(u32::from(d), u32::from(a), u32::from(b))
                     .map_err(|_| ttStatus::TT_ERROR_STALLWAIT)?,
             ),
-            MirOp::Replay {
+            Op::Replay {
                 index,
                 count,
                 exec,
@@ -1405,7 +1418,7 @@ fn encode_unpack(
                 )
                 .map_err(|_| ttStatus::TT_ERROR_STALLWAIT)?,
             ),
-            MirOp::WaitUnpacker { unit } => {
+            Op::WaitUnpacker { unit } => {
                 out.push(
                     wait_for_unpacker0(Before::EVERYTHING)
                         .map_err(|_| ttStatus::TT_ERROR_STALLWAIT)?,
@@ -1417,14 +1430,14 @@ fn encode_unpack(
                     );
                 }
             }
-            MirOp::WaitPacker => {
+            Op::WaitPacker => {
                 out.push(
                     wait_for_packer(Before::EVERYTHING)
                         .map_err(|_| ttStatus::TT_ERROR_STALLWAIT)?,
                 );
             }
-            MirOp::Nop => out.push(backend::nop()),
-            MirOp::Unpacr {
+            Op::Nop => out.push(backend::nop()),
+            Op::Unpacr {
                 unit,
                 count,
                 flip,
@@ -1444,12 +1457,12 @@ fn encode_unpack(
                 out.push(set_adc_z_unpack(unit, state.face[u])?);
                 out.push(unpack_instruction(unit, flip, addr_mode)?);
             }
-            MirOp::UnpacrWord {
+            Op::UnpacrWord {
                 unit,
                 flip,
                 addr_mode,
             } => out.push(unpack_instruction(unit, flip, addr_mode)?),
-            MirOp::UnpacrNopSetDvalid { unit } => {
+            Op::UnpacrNopSetDvalid { unit } => {
                 if unit > 1 {
                     let status = ttStatus::TT_ERROR_UNPACR;
                     eprintln!(
@@ -1469,14 +1482,14 @@ fn encode_unpack(
                     .map_err(|_| ttStatus::TT_ERROR_UNPACR)?;
                 out.push(Instruction::new(nop.word() | (1 << 8), nop.def()));
             }
-            MirOp::CbWait { cb, n } => {
+            Op::CbWait { cb, n } => {
                 // A circular-buffer operation can move a cb's pointer; the base words no longer
                 // name the pages they were computed from.
                 out.asm(|a| {
                     rv::cb::wait_front(a, reg::A6, u32::from(cb), n, [reg::T0, reg::T1, reg::T2])
                 })?;
             }
-            MirOp::CbPop { cb, n } => {
+            Op::CbPop { cb, n } => {
                 // The page is only free once both unpackers have read it.
                 out.push(
                     wait_for_unpacker0(Before::EVERYTHING)
@@ -1504,7 +1517,7 @@ fn encode_unpack(
                     )
                 })?;
             }
-            MirOp::CbReserve { cb, n } => {
+            Op::CbReserve { cb, n } => {
                 // A circular-buffer operation can move a cb's pointer; the base words no longer
                 // name the pages they were computed from. The unpacker is the
                 // producer here: it evaluates a computed scalar itself and
@@ -1513,7 +1526,7 @@ fn encode_unpack(
                     rv::cb::reserve_back(a, reg::A6, u32::from(cb), n, [reg::T0, reg::T1, reg::T2])
                 })?;
             }
-            MirOp::CbPush { cb, n } => {
+            Op::CbPush { cb, n } => {
                 // The count this push publishes says the page is *readable*.
                 // `PACR` only enqueues it: the packer retires it later, so the
                 // push has to wait for the pipeline to drain first, exactly as
@@ -1536,7 +1549,7 @@ fn encode_unpack(
                     )
                 })?;
             }
-            MirOp::SemPost { sem } => {
+            Op::SemPost { sem } => {
                 // The data a post announces must have *finished*, not merely
                 // been issued: `SEMPOST` can run as soon as the Sync Unit sees
                 // it, so the pipelines that write this role's operands drain
@@ -1548,7 +1561,7 @@ fn encode_unpack(
                     semaphore(sem)?,
                 )?);
             }
-            MirOp::SemPostBare { sem } => {
+            Op::SemPostBare { sem } => {
                 // tt-metal's `semaphore_post` is a RISC store, not `SEMPOST`:
                 // `pc_buf_base[PC_BUF_SEMAPHORE_BASE + sem] = 0`, "LSB clear →
                 // SEMPOST: increment (cap at 15)" (`ckernel.h:268-277`). The
@@ -1557,7 +1570,7 @@ fn encode_unpack(
                 out.li(reg::T0, semaphore_access(sem) as u32);
                 out.rv(rv::sw(reg::ZERO, reg::T0, 0));
             }
-            MirOp::SemPollBelow { sem, bound } => {
+            Op::SemPollBelow { sem, bound } => {
                 // tt-metal's `wait_for_next_context`: a RISC spin
                 // `while (semaphore_read(sem) >= bound) {}`
                 // (`cunpack_common.h:163-168`). `semaphore_read` is a plain
@@ -1569,20 +1582,24 @@ fn encode_unpack(
                 let top = out.len();
                 out.rv(rv::lw(reg::T1, reg::T0, 0));
                 let here = out.len();
-                out.rv(rv::bgeu(reg::T1, reg::T2, ((top as i32) - (here as i32)) * 4));
+                out.rv(rv::bgeu(
+                    reg::T1,
+                    reg::T2,
+                    ((top as i32) - (here as i32)) * 4,
+                ));
             }
-            MirOp::SemWait { sem, .. } => {
+            Op::SemWait { sem, .. } => {
                 out.extend(sync::take(semaphore(sem)?, Before::EVERYTHING));
             }
-            MirOp::SemWaitNoGet { sem, .. } => {
+            Op::SemWaitNoGet { sem, .. } => {
                 out.push(sync::wait_nonzero(semaphore(sem)?, Before::EVERYTHING));
             }
-            MirOp::SemGet { sem } => out.push(sync::get(semaphore(sem)?)),
-            MirOp::SemWaitFree { sem } => {
+            Op::SemGet { sem } => out.push(sync::get(semaphore(sem)?)),
+            Op::SemWaitFree { sem } => {
                 out.push(sync::wait_below_max(semaphore(sem)?, Before::EVERYTHING));
             }
-            MirOp::TensixSync => encode_tensix_sync(out)?,
-            MirOp::MopSync => encode_mop_sync(out)?,
+            Op::TensixSync => encode_tensix_sync(out)?,
+            Op::MopSync => encode_mop_sync(out)?,
             other => {
                 let _ = other;
                 let status = ttStatus::TT_ERROR_UNPACK_OP;
@@ -1977,16 +1994,8 @@ fn src_unpack_config(
             // The canonical word packs the face size into both halves
             // (`cunpack_common.h:916-919`: `face_dim | (face_dim << 16)`), the
             // per-context fields of the `Config` word here being those halves.
-            config_set(
-                words,
-                thcon::THCON_SEC0_REG5_Tile_x_dim_cntx0,
-                face_dim,
-            )?;
-            config_set(
-                words,
-                thcon::THCON_SEC0_REG5_Tile_x_dim_cntx1,
-                face_dim,
-            )?;
+            config_set(words, thcon::THCON_SEC0_REG5_Tile_x_dim_cntx0, face_dim)?;
+            config_set(words, thcon::THCON_SEC0_REG5_Tile_x_dim_cntx1, face_dim)?;
             config_set(words, thcon::THCON_SEC0_REG2_Out_data_format, out)?;
             // `config.f.throttle_mode = 2` (`cunpack_common.h:889`): the
             // unpacker's own throttle, always 2 in the reference.
@@ -2069,7 +2078,6 @@ fn src_unpack_config(
     Ok(())
 }
 
-
 /// `SETRWC`'s word, for a MOP end op.
 pub(crate) fn setrwc_word(
     src_a: u32,
@@ -2107,7 +2115,9 @@ pub(crate) const fn mop_template_words(inner: u32, end0: u32, replay: u32) -> [u
     // the inner count `inner` — a non-`NOP` `loop_op1` is the *alternating*
     // form, where the expander doubles the count. Both last-op slots hold the
     // loop op, so a one-iteration outer loop ends on the same replay.
-    [1, inner, NOP_WORD, end0, NOP_WORD, replay, NOP_WORD, replay, replay]
+    [
+        1, inner, NOP_WORD, end0, NOP_WORD, replay, NOP_WORD, replay, replay,
+    ]
 }
 
 /// Template 0's nine `MOP_CFG` words, as `ckernel_unpack_template::program()`
@@ -2201,7 +2211,7 @@ fn unpack_instruction(unit: u8, flip: bool, addr_mode: u8) -> Result<Instruction
 }
 
 // ---------------------------------------------------------------------------
-/// A [`MirOp::Repeat`] body the loop replay can walk: an `Sfpload`/`Sfpstore`
+/// A [`Op::Repeat`] body the loop replay can walk: an `Sfpload`/`Sfpstore`
 /// whose two-row step the trip `INCRWC` provides, or a lane op with no row.
 /// This is exactly the set the two producers mint (`alloc::parse_sweeps`
 /// rows run `Sfpload` to `Sfpstore`, `optimize::triple` is load/op/store):
@@ -2210,28 +2220,28 @@ fn unpack_instruction(unit: u8, flip: bool, addr_mode: u8) -> Result<Instruction
 /// replayed wrong. tt-metal steps those rows through `addr_mod`
 /// auto-increment instead (`llk_math_eltwise_unary_sfpu.h`); this compiler's
 /// sequences use slot 0 with no increment, so the counter is the only step.
-fn repeat_body_op(op: &MirOp) -> Result<(), ttStatus> {
+fn repeat_body_op(op: &Op) -> Result<(), ttStatus> {
     match *op {
-        MirOp::Sfpload { .. }
-        | MirOp::Sfpstore { .. }
-        | MirOp::LaneConst { .. }
-        | MirOp::UnarySfp { .. }
-        | MirOp::BinarySfp { .. }
-        | MirOp::SfpMov { .. }
-        | MirOp::SfpAbs { .. }
-        | MirOp::SfpCast { .. }
-        | MirOp::SfpExexp { .. }
-        | MirOp::SfpExman { .. }
-        | MirOp::SfpIadd { .. }
-        | MirOp::SfpShft { .. }
-        | MirOp::SfpSetcc { .. }
-        | MirOp::SfpEncc { .. }
-        | MirOp::SfpArecip { .. }
-        | MirOp::SfpMul24 { .. }
-        | MirOp::SfpMad { .. }
-        | MirOp::SfpStochRnd { .. }
-        | MirOp::SfpGt { .. }
-        | MirOp::SfpLe { .. } => Ok(()),
+        Op::Sfpload { .. }
+        | Op::Sfpstore { .. }
+        | Op::LaneConst { .. }
+        | Op::UnarySfp { .. }
+        | Op::BinarySfp { .. }
+        | Op::SfpMov { .. }
+        | Op::SfpAbs { .. }
+        | Op::SfpCast { .. }
+        | Op::SfpExexp { .. }
+        | Op::SfpExman { .. }
+        | Op::SfpIadd { .. }
+        | Op::SfpShft { .. }
+        | Op::SfpSetcc { .. }
+        | Op::SfpEncc { .. }
+        | Op::SfpArecip { .. }
+        | Op::SfpMul24 { .. }
+        | Op::SfpMad { .. }
+        | Op::SfpStochRnd { .. }
+        | Op::SfpGt { .. }
+        | Op::SfpLe { .. } => Ok(()),
         op => {
             eprintln!("libskamandros: {op:?}: a repeat body holds no rows but this op");
             Err(ttStatus::TT_ERROR_MATH_REPEAT_BODY)
@@ -2240,7 +2250,7 @@ fn repeat_body_op(op: &MirOp) -> Result<(), ttStatus> {
 }
 
 fn encode_math(
-    ops: &[MirOp],
+    ops: &[Op],
     out: &mut Stream,
     dst_is_16_bit: bool,
     core_info: u32,
@@ -2260,7 +2270,7 @@ fn encode_math(
             continue;
         }
         match ops[at] {
-            MirOp::Repeat { len, count } => {
+            Op::Repeat { len, count } => {
                 let body = ops.get(at + 1..at + 1 + len as usize).ok_or_else(|| {
                     let _ = at;
                     ttStatus::TT_ERROR_MATH_REPEAT_BODY
@@ -2279,7 +2289,7 @@ fn encode_math(
                 // repeat (the fused linear-attention frame is 92% unrolled
                 // repeat bodies).
                 encode_math_op(
-                    &MirOp::Setrwc {
+                    &Op::Setrwc {
                         src_a: 0,
                         src_b: 0,
                         dst: 0,
@@ -2297,7 +2307,7 @@ fn encode_math(
                     encode_math_op(op, 0, dst_is_16_bit, out)?;
                 }
                 encode_math_op(
-                    &MirOp::Incrwc {
+                    &Op::Incrwc {
                         src_a: 0,
                         src_b: 0,
                         dst: 2,
@@ -2308,7 +2318,7 @@ fn encode_math(
                 )?;
                 close_loop(out, &mut loops)?;
                 encode_math_op(
-                    &MirOp::Setrwc {
+                    &Op::Setrwc {
                         src_a: 0,
                         src_b: 0,
                         dst: 0,
@@ -2323,26 +2333,26 @@ fn encode_math(
                 at += 1 + len as usize;
                 continue;
             }
-            MirOp::Loop { count } => {
+            Op::Loop { count } => {
                 open_loop(out, &mut loops, count)?;
                 at += 1;
                 continue;
             }
-            MirOp::IfNonZero { cond } => {
+            Op::IfNonZero { cond } => {
                 // A conditional body is a RISC-V `bne` over a `jal` that jumps
                 // the body, exactly as the mover's encoder writes it.
                 out.rv(rv::bne(cond, reg::ZERO, 8));
                 ifs.push(out.len());
                 out.rv(rv::jal(reg::ZERO, 0));
             }
-            MirOp::EndIf => {
+            Op::EndIf => {
                 let at = ifs
                     .pop()
                     .ok_or_else(|| crate::status::internal_bug("encode: an endif has no if"))?;
                 let forward = ((out.len() as i32) - (at as i32)) * 4;
                 out.patch(at, rv::jal(reg::ZERO, forward));
             }
-            MirOp::EndLoop => {
+            Op::EndLoop => {
                 close_loop(out, &mut loops)?;
                 at += 1;
                 continue;
@@ -2366,18 +2376,18 @@ fn encode_math(
 /// `INCRWC` step instead of unrolling, so nothing steps rows at encode time
 /// anymore).
 fn encode_math_op(
-    op: &MirOp,
+    op: &Op,
     row_delta: u32,
     dst_is_16_bit: bool,
     out: &mut Stream,
 ) -> Result<(), ttStatus> {
-    fn bad(e: impl std::fmt::Display, op: &MirOp) -> ttStatus {
+    fn bad(e: impl std::fmt::Display, op: &Op) -> ttStatus {
         let _ = (e, op);
         ttStatus::TT_ERROR_ENCODE
     }
     let bad_isa = |e: tt_isa::isa::EncodeError| bad(e, op);
     match *op {
-        MirOp::Sfpload {
+        Op::Sfpload {
             lreg,
             reg,
             at,
@@ -2392,7 +2402,7 @@ fn encode_math_op(
             .map_err(bad_isa)?;
             out.push(i);
         }
-        MirOp::Sfpstore {
+        Op::Sfpstore {
             lreg,
             reg,
             at,
@@ -2407,28 +2417,28 @@ fn encode_math_op(
             .map_err(bad_isa)?;
             out.push(i);
         }
-        MirOp::LaneConst { lreg, bits } => {
+        Op::LaneConst { lreg, bits } => {
             let halves = tt_isa::arch::blackhole::sfpu::load_f32(u32::from(lreg), bits)
                 .map_err(|e| bad(e, op))?;
             for i in halves {
                 out.push(i);
             }
         }
-        MirOp::UnarySfp {
+        Op::UnarySfp {
             op: UnarySfpOp::Neg,
             a,
             d,
         } => {
             out.push(encode::sfpmov(u32::from(a), u32::from(d), 1).map_err(bad_isa)?);
         }
-        MirOp::UnarySfp {
+        Op::UnarySfp {
             op: UnarySfpOp::Abs,
             a,
             d,
         } => {
             out.push(encode::sfpabs(u32::from(a), u32::from(d), 1).map_err(bad_isa)?);
         }
-        MirOp::BinarySfp {
+        Op::BinarySfp {
             op: BinarySfpOp::Add,
             a,
             b,
@@ -2439,7 +2449,7 @@ fn encode_math_op(
                     .map_err(|e| bad(e, op))?,
             );
         }
-        MirOp::BinarySfp {
+        Op::BinarySfp {
             op: BinarySfpOp::Sub,
             a,
             b,
@@ -2450,7 +2460,7 @@ fn encode_math_op(
                     .map_err(|e| bad(e, op))?,
             );
         }
-        MirOp::BinarySfp {
+        Op::BinarySfp {
             op: BinarySfpOp::Mul,
             a,
             b,
@@ -2461,7 +2471,7 @@ fn encode_math_op(
                     .map_err(|e| bad(e, op))?,
             );
         }
-        MirOp::BinarySfp {
+        Op::BinarySfp {
             op: BinarySfpOp::BitAnd,
             a,
             b,
@@ -2469,7 +2479,7 @@ fn encode_math_op(
         } => {
             out.push(encode::sfpand(u32::from(b), u32::from(a), u32::from(d), 1).map_err(bad_isa)?);
         }
-        MirOp::BinarySfp {
+        Op::BinarySfp {
             op: BinarySfpOp::BitOr,
             a,
             b,
@@ -2477,7 +2487,7 @@ fn encode_math_op(
         } => {
             out.push(encode::sfpor(u32::from(b), u32::from(a), u32::from(d), 1).map_err(bad_isa)?);
         }
-        MirOp::BinarySfp {
+        Op::BinarySfp {
             op: BinarySfpOp::BitXor,
             a,
             b,
@@ -2486,14 +2496,14 @@ fn encode_math_op(
             out.push(encode::sfpmov(u32::from(a), u32::from(d), 0).map_err(bad_isa)?);
             out.push(encode::sfpxor(u32::from(b), u32::from(d)).map_err(bad_isa)?);
         }
-        MirOp::UnarySfp {
+        Op::UnarySfp {
             op: UnarySfpOp::BitNot,
             a,
             d,
         } => {
             out.push(encode::sfpnot(u32::from(a), u32::from(d)).map_err(bad_isa)?);
         }
-        MirOp::BinarySfp {
+        Op::BinarySfp {
             op: BinarySfpOp::Shl,
             a,
             b,
@@ -2504,7 +2514,7 @@ fn encode_math_op(
             out.push(encode::sfpmov(u32::from(a), u32::from(d), 0).map_err(bad_isa)?);
             out.push(encode::sfpshft(0, u32::from(b), u32::from(d), 0).map_err(bad_isa)?);
         }
-        MirOp::BinarySfp {
+        Op::BinarySfp {
             op: BinarySfpOp::Shr,
             a,
             b,
@@ -2521,7 +2531,7 @@ fn encode_math_op(
             );
             out.push(encode::sfpshft(0, u32::from(b), u32::from(d), 0).map_err(bad_isa)?);
         }
-        MirOp::BinarySfp {
+        Op::BinarySfp {
             op: BinarySfpOp::IAdd,
             a,
             b,
@@ -2533,7 +2543,7 @@ fn encode_math_op(
             out.push(encode::sfpmov(u32::from(b), u32::from(d), 0).map_err(bad_isa)?);
             out.push(encode::sfpiadd(0, u32::from(a), u32::from(d), 4).map_err(bad_isa)?);
         }
-        MirOp::BinarySfp {
+        Op::BinarySfp {
             op: BinarySfpOp::ISub,
             a,
             b,
@@ -2544,7 +2554,7 @@ fn encode_math_op(
             out.push(encode::sfpmov(u32::from(b), u32::from(d), 0).map_err(bad_isa)?);
             out.push(encode::sfpiadd(0, u32::from(a), u32::from(d), 6).map_err(bad_isa)?);
         }
-        MirOp::BinarySfp {
+        Op::BinarySfp {
             op: BinarySfpOp::Setexp,
             a,
             b,
@@ -2555,55 +2565,55 @@ fn encode_math_op(
             out.push(encode::sfpmov(u32::from(b), u32::from(d), 0).map_err(bad_isa)?);
             out.push(encode::sfpsetexp(0, u32::from(a), u32::from(d), 0).map_err(bad_isa)?);
         }
-        MirOp::SfpGt { mod1, vc, vd, .. } => {
+        Op::SfpGt { mod1, vc, vd, .. } => {
             out.push(encode::sfpgt(u32::from(vc), u32::from(vd), mod1).map_err(bad_isa)?);
         }
-        MirOp::SfpLe { mod1, vc, vd, .. } => {
+        Op::SfpLe { mod1, vc, vd, .. } => {
             out.push(encode::sfple(u32::from(vc), u32::from(vd), mod1).map_err(bad_isa)?);
         }
-        MirOp::SfpMov { a, d } => {
+        Op::SfpMov { a, d } => {
             out.push(encode::sfpmov(u32::from(a), u32::from(d), 0).map_err(bad_isa)?);
         }
-        MirOp::SfpAbs { mod1, a, d } => {
+        Op::SfpAbs { mod1, a, d } => {
             out.push(encode::sfpabs(u32::from(a), u32::from(d), mod1).map_err(bad_isa)?);
         }
-        MirOp::SfpCast { mod1, a, d } => {
+        Op::SfpCast { mod1, a, d } => {
             out.push(encode::sfpcast(u32::from(a), u32::from(d), mod1).map_err(bad_isa)?);
         }
-        MirOp::SfpExexp { mod1, a, d } => {
+        Op::SfpExexp { mod1, a, d } => {
             out.push(encode::sfpexexp(u32::from(a), u32::from(d), mod1).map_err(bad_isa)?);
         }
-        MirOp::SfpExman { mod1, a, d } => {
+        Op::SfpExman { mod1, a, d } => {
             out.push(encode::sfpexman(u32::from(a), u32::from(d), mod1).map_err(bad_isa)?);
         }
-        MirOp::SfpIadd { imm, a, d, mod1 } => {
+        Op::SfpIadd { imm, a, d, mod1 } => {
             out.push(encode::sfpiadd(imm, u32::from(a), u32::from(d), mod1).map_err(bad_isa)?);
         }
-        MirOp::SfpShft { mod1, amount, a, d } => {
+        Op::SfpShft { mod1, amount, a, d } => {
             // `SFPSHFT` shifts its destination in place, so the value moves in
             // first and the amount's lane is `VC`.
             out.push(encode::sfpmov(u32::from(a), u32::from(d), 0).map_err(bad_isa)?);
             out.push(encode::sfpshft(0, u32::from(amount), u32::from(d), mod1).map_err(bad_isa)?);
         }
-        MirOp::SfpSetcc { mod1, a } => {
+        Op::SfpSetcc { mod1, a } => {
             // `VD` is only the backdoor-load gate, not a destination.
             out.push(encode::sfpsetcc(0, u32::from(a), 0, mod1).map_err(bad_isa)?);
         }
-        MirOp::SfpEncc {
+        Op::SfpEncc {
             first,
             second,
             mod1,
         } => {
             out.push(encode::sfpencc(first, second, mod1).map_err(bad_isa)?);
         }
-        MirOp::SfpArecip { mod1, a, d } => {
+        Op::SfpArecip { mod1, a, d } => {
             // `VC` is the value; `VB` is only read by the conditional mode, so
             // it is left zero. The simulator refuses a non-zero `VB` in the
             // unconditional mode (`tensix_sfparecip: imm12_math=4`), which is
             // what made the first `mod` attempt abort.
             out.push(encode::sfparecip(0, u32::from(a), u32::from(d), mod1).map_err(bad_isa)?);
         }
-        MirOp::SfpMul24 { upper, a, b, d } => {
+        Op::SfpMul24 { upper, a, b, d } => {
             // `VC` must be the constant zero for the multiply to be a plain
             // 24x24 product (`SFPMUL24.md`: the other modes are noncontractual).
             out.push(
@@ -2617,7 +2627,7 @@ fn encode_math_op(
                     .map_err(bad_isa)?,
             );
         }
-        MirOp::SfpMad { mod1, a, b, c, d } => {
+        Op::SfpMad { mod1, a, b, c, d } => {
             out.push(
                 tt_isa::arch::blackhole::sfpu::mad(
                     u32::from(a),
@@ -2629,7 +2639,7 @@ fn encode_math_op(
                 .map_err(|e| bad(e, op))?,
             );
         }
-        MirOp::SfpStochRnd { mod1, a, d } => {
+        Op::SfpStochRnd { mod1, a, d } => {
             // `VC` is the value. `VB` is the stalling work-around the page
             // describes (repeat `VC`), but the simulator refuses anything but
             // zero there, and it is not read for the result.
@@ -2644,7 +2654,7 @@ fn encode_math_op(
                     .map_err(bad_isa)?,
             );
         }
-        MirOp::Mvmul {
+        Op::Mvmul {
             reg,
             at,
             addr_mod,
@@ -2666,7 +2676,7 @@ fn encode_math_op(
                 .map_err(bad_isa)?;
             out.push(i);
         }
-        MirOp::Elw {
+        Op::Elw {
             op,
             bcast,
             addr_mod,
@@ -2710,7 +2720,7 @@ fn encode_math_op(
             };
             out.push(encoded.map_err(bad_isa)?);
         }
-        MirOp::Gapool {
+        Op::Gapool {
             flip_src_b,
             flip_src_a,
             addr_mod,
@@ -2728,7 +2738,7 @@ fn encode_math_op(
                 .map_err(bad_isa)?,
             );
         }
-        MirOp::Gmpool {
+        Op::Gmpool {
             flip_src_b,
             flip_src_a,
             addr_mod,
@@ -2748,7 +2758,7 @@ fn encode_math_op(
                     .map_err(bad_isa)?,
             );
         }
-        MirOp::Movd2b {
+        Op::Movd2b {
             use_dst32b_lo,
             src_row,
             addr_mod,
@@ -2769,7 +2779,7 @@ fn encode_math_op(
                     .map_err(bad_isa)?,
             );
         }
-        MirOp::Movb2d {
+        Op::Movb2d {
             use_dst32b_lo,
             src_row,
             addr_mod,
@@ -2790,7 +2800,7 @@ fn encode_math_op(
                     .map_err(bad_isa)?,
             );
         }
-        MirOp::Movb2a {
+        Op::Movb2a {
             src_a_row,
             addr_mod,
             move4_rows,
@@ -2801,7 +2811,7 @@ fn encode_math_op(
                     .map_err(bad_isa)?,
             );
         }
-        MirOp::Mova2d {
+        Op::Mova2d {
             use_dst32b_lo,
             src_row,
             addr_mod,
@@ -2820,10 +2830,10 @@ fn encode_math_op(
                     .map_err(bad_isa)?,
             );
         }
-        MirOp::Trnspsrcb => {
+        Op::Trnspsrcb => {
             out.push(encode::trnspsrcb().map_err(bad_isa)?);
         }
-        MirOp::Zerosrc {
+        Op::Zerosrc {
             zero_val,
             write_mode,
             bank_mask,
@@ -2841,7 +2851,7 @@ fn encode_math_op(
                     .map_err(bad_isa)?,
             );
         }
-        MirOp::AluAccCtrl {
+        Op::AluAccCtrl {
             fp32,
             zero_flag_src,
         } => {
@@ -2865,7 +2875,7 @@ fn encode_math_op(
             // uses is the full one.
             out.push(stallwait(Before::EVERYTHING.mask(), cond::CONFIG_BUSY)?);
         }
-        MirOp::SrcAFormat { format } => {
+        Op::SrcAFormat { format } => {
             // The moves take `SrcA`'s format while
             // `DISABLE_IMPLIED_SRCA_FMT` is set; the override pair is the
             // field the format switch writes.
@@ -2875,7 +2885,7 @@ fn encode_math_op(
             out.extend(config_program(&words)?);
             out.push(stallwait(Before::EVERYTHING.mask(), cond::CONFIG_BUSY)?);
         }
-        MirOp::Setrwc {
+        Op::Setrwc {
             src_a,
             src_b,
             dst,
@@ -2898,7 +2908,7 @@ fn encode_math_op(
                 .map_err(bad_isa)?;
             out.push(i);
         }
-        MirOp::Incrwc { src_a, src_b, dst } => {
+        Op::Incrwc { src_a, src_b, dst } => {
             out.push(
                 encode::Incrwc::ZERO
                     .dst_cr(0)
@@ -2911,7 +2921,7 @@ fn encode_math_op(
                     .map_err(bad_isa)?,
             );
         }
-        MirOp::ZeroaccAll | MirOp::ZeroaccHalf { .. } => {
+        Op::ZeroaccAll | Op::ZeroaccHalf { .. } => {
             // `TTI_ZEROACC(p_zeroacc::CLR_ALL | CLR_HALF,
             // is_fp32_dest_acc_en, 0, ADDR_MOD_1, where)`
             // (`_llk_math_clear_dest_section_`, `llk_math_common.h:129-136`;
@@ -2924,21 +2934,24 @@ fn encode_math_op(
             let slots = if dst_is_16_bit { 16 } else { 8 };
             let (mode, where_) = match *op {
                 // `dest_offset_id % 2`: the half the region's base sits in.
-                MirOp::ZeroaccHalf { reg } => (2u32, u32::from(reg) / (slots / 2)),
+                Op::ZeroaccHalf { reg } => (2u32, u32::from(reg) / (slots / 2)),
                 _ => (3u32, 0u32),
             };
             out.push(
                 encode::zeroacc(mode, u32::from(!dst_is_16_bit), 1, where_)
                     .map_err(|e| bad(e, op))?,
             );
-            out.push(backend::stallwait(block::SFPU | block::SYNC, cond::MATRIX_BUSY).map_err(|e| bad(e, op))?);
+            out.push(
+                backend::stallwait(block::SFPU | block::SYNC, cond::MATRIX_BUSY)
+                    .map_err(|e| bad(e, op))?,
+            );
         }
-        MirOp::ThreadWord { addr, value } => {
+        Op::ThreadWord { addr, value } => {
             // A whole `ThreadConfig` word: `SETC16` carries the composed value
             // and `0` leaves every other field of the entry clear.
             out.push(backend::set_thread_entry(addr, value).map_err(|e| bad(e, op))?);
         }
-        MirOp::SetDstTarget { reg } => {
+        Op::SetDstTarget { reg } => {
             // `set_dst_write_addr<DstTileShape::Tile32x32,
             // UnpackDestination::SrcRegs>` (`cmath_common.h:263-284`): the
             // tile's register shifted by the tile size, written with
@@ -2952,10 +2965,10 @@ fn encode_math_op(
                 .map_err(|e| bad(e, op))?,
             );
         }
-        MirOp::WaitMatrix => {
+        Op::WaitMatrix => {
             out.push(backend::wait_for_matrix(Before::EVERYTHING).map_err(|e| bad(e, op))?);
         }
-        MirOp::WaitSrcValid => {
+        Op::WaitSrcValid => {
             // `TTI_STALLWAIT(p_stall::STALL_MATH, p_stall::WAIT_SFPU |
             // p_stall::MATH | p_stall::SRCA_VLD | p_stall::SRCB_VLD)`
             // (`llk_math_transpose_dest.h:179`; the constants are
@@ -2967,12 +2980,12 @@ fn encode_math_op(
                 cond::MATRIX_BUSY | cond::SFPU_BUSY | 0x80 | 0x100,
             )?);
         }
-        MirOp::SemWaitFree { sem } => {
+        Op::SemWaitFree { sem } => {
             out.push(sync::wait_below_max(semaphore(sem)?, Before::EVERYTHING));
         }
-        MirOp::TensixSync => encode_tensix_sync(out)?,
-        MirOp::MopSync => encode_mop_sync(out)?,
-        MirOp::SemPost { sem } => {
+        Op::TensixSync => encode_tensix_sync(out)?,
+        Op::MopSync => encode_mop_sync(out)?,
+        Op::SemPost { sem } => {
             // Both the SFPU and the Matrix Unit (the FPU's `ELW`s and the
             // matmul/pool ops) write `Dst`, so both pipelines drain before the
             // section is announced; a post waiting on the SFPU alone lets an
@@ -2982,15 +2995,15 @@ fn encode_math_op(
                 semaphore(sem)?,
             )?);
         }
-        MirOp::SemWait { sem, .. } => {
+        Op::SemWait { sem, .. } => {
             let s = semaphore(sem)?;
             out.extend(sync::take(s, Before::EVERYTHING));
         }
-        MirOp::SemWaitNoGet { sem, .. } => {
+        Op::SemWaitNoGet { sem, .. } => {
             out.push(sync::wait_nonzero(semaphore(sem)?, Before::EVERYTHING));
         }
-        MirOp::SemGet { sem } => out.push(sync::get(semaphore(sem)?)),
-        MirOp::Mop {
+        Op::SemGet { sem } => out.push(sync::get(semaphore(sem)?)),
+        Op::Mop {
             template,
             count,
             mask_lo,
@@ -2998,7 +3011,7 @@ fn encode_math_op(
             backend::mop(u32::from(template), u32::from(count), u32::from(mask_lo))
                 .map_err(|_| ttStatus::TT_ERROR_STALLWAIT)?,
         ),
-        MirOp::Replay {
+        Op::Replay {
             index,
             count,
             exec,
@@ -3027,7 +3040,7 @@ fn encode_math_op(
 // ---------------------------------------------------------------------------
 
 fn encode_pack(
-    ops: &[MirOp],
+    ops: &[Op],
     out: &mut Stream,
     dst_is_16_bit: bool,
     core_info: u32,
@@ -3040,7 +3053,11 @@ fn encode_pack(
     // no config store may race with them.
     thread_config(out)?;
     // `a0` = the launch arguments; word 2 is the CB interface table.
-    out.rv(rv::lw(reg::A6, reg::A0, crate::mover::ARG_IFACE as i32 * 4));
+    out.rv(rv::lw(
+        reg::A6,
+        reg::A0,
+        crate::passes::mover::ARG_IFACE as i32 * 4,
+    ));
     // `_llk_pack_hw_configure_` + `_llk_pack_init_` run once before the compute
     // kernel's loop: the address mods, the counters and the 4x4 `PACR` MOP
     // template are programmed at the start, and the per-tile body is then the
@@ -3078,7 +3095,7 @@ fn encode_pack(
             continue;
         }
         match *op {
-            MirOp::Loop { count } => {
+            Op::Loop { count } => {
                 // The bank's format fields are what the first pack of the body
                 // writes anyway; only the accumulate bit may differ from the
                 // tail the loop came from, and that is the one-word reconfig.
@@ -3086,42 +3103,42 @@ fn encode_pack(
                 last_offset = None;
                 open_loop(out, &mut loops, count)?;
             }
-            MirOp::IfNonZero { cond } => {
+            Op::IfNonZero { cond } => {
                 // A conditional body is a RISC-V `bne` over a `jal` that jumps
                 // the body, exactly as the mover's encoder writes it.
                 out.rv(rv::bne(cond, reg::ZERO, 8));
                 ifs.push(out.len());
                 out.rv(rv::jal(reg::ZERO, 0));
             }
-            MirOp::EndIf => {
+            Op::EndIf => {
                 let at = ifs
                     .pop()
                     .ok_or_else(|| crate::status::internal_bug("encode: an endif has no if"))?;
                 let forward = ((out.len() as i32) - (at as i32)) * 4;
                 out.patch(at, rv::jal(reg::ZERO, forward));
             }
-            MirOp::EndLoop => close_loop(out, &mut loops)?,
-            MirOp::SemWait { sem, .. } => {
+            Op::EndLoop => close_loop(out, &mut loops)?,
+            Op::SemWait { sem, .. } => {
                 out.extend(sync::take(semaphore(sem)?, Before::EVERYTHING));
             }
-            MirOp::SemWaitNoGet { sem, .. } => {
+            Op::SemWaitNoGet { sem, .. } => {
                 out.push(sync::wait_nonzero(semaphore(sem)?, Before::EVERYTHING));
             }
-            MirOp::SemGet { sem } => out.push(sync::get(semaphore(sem)?)),
-            MirOp::SemPost { sem } => {
+            Op::SemGet { sem } => out.push(sync::get(semaphore(sem)?)),
+            Op::SemPost { sem } => {
                 out.extend(sync::post_after(sync::Unit::Packer, semaphore(sem)?));
             }
-            MirOp::SemWaitFree { sem } => {
+            Op::SemWaitFree { sem } => {
                 out.push(sync::wait_below_max(semaphore(sem)?, Before::EVERYTHING));
             }
-            MirOp::TensixSync => encode_tensix_sync(out)?,
-            MirOp::MopSync => encode_mop_sync(out)?,
-            MirOp::CbReserve { cb, n } => {
+            Op::TensixSync => encode_tensix_sync(out)?,
+            Op::MopSync => encode_mop_sync(out)?,
+            Op::CbReserve { cb, n } => {
                 out.asm(|a| {
                     rv::cb::reserve_back(a, reg::A6, u32::from(cb), n, [reg::T0, reg::T1, reg::T2])
                 })?;
             }
-            MirOp::CbPush { cb, n } => {
+            Op::CbPush { cb, n } => {
                 // The page is only visible to the writer once the pack has
                 // written it: the `STALLWAIT` holds back later pushed work, and
                 // the coprocessor check holds this core's store back until the
@@ -3143,7 +3160,7 @@ fn encode_pack(
                     )
                 })?;
             }
-            MirOp::SetDmaReg {
+            Op::SetDmaReg {
                 value,
                 target,
                 high,
@@ -3169,18 +3186,18 @@ fn encode_pack(
                     Ok(())
                 })?;
             }
-            MirOp::Wrcfg { input, cfg } => {
+            Op::Wrcfg { input, cfg } => {
                 out.push(
                     backend::write_word(u32::from(input), cfg)
                         .map_err(|_| ttStatus::TT_ERROR_STALLWAIT)?,
                 );
             }
-            MirOp::Stallwait { block, cond } => {
+            Op::Stallwait { block, cond } => {
                 out.push(
                     backend::stallwait(block, cond).map_err(|_| ttStatus::TT_ERROR_STALLWAIT)?,
                 );
             }
-            MirOp::Mop {
+            Op::Mop {
                 template,
                 count,
                 mask_lo,
@@ -3188,18 +3205,18 @@ fn encode_pack(
                 backend::mop(u32::from(template), u32::from(count), u32::from(mask_lo))
                     .map_err(|_| ttStatus::TT_ERROR_STALLWAIT)?,
             ),
-            MirOp::MopCfg { mask_hi } => out.push(
+            Op::MopCfg { mask_hi } => out.push(
                 backend::mop_cfg(u32::from(mask_hi)).map_err(|_| ttStatus::TT_ERROR_STALLWAIT)?,
             ),
-            MirOp::RdCfg { gpr, cfg } => out.push(
+            Op::RdCfg { gpr, cfg } => out.push(
                 encode::rdcfg(u32::from(gpr), u32::from(cfg))
                     .map_err(|_| ttStatus::TT_ERROR_STALLWAIT)?,
             ),
-            MirOp::AddDmaReg { d, a, b } => out.push(
+            Op::AddDmaReg { d, a, b } => out.push(
                 encode::adddmareg(u32::from(d), u32::from(a), u32::from(b))
                     .map_err(|_| ttStatus::TT_ERROR_STALLWAIT)?,
             ),
-            MirOp::Replay {
+            Op::Replay {
                 index,
                 count,
                 exec,
@@ -3213,7 +3230,7 @@ fn encode_pack(
                 )
                 .map_err(|_| ttStatus::TT_ERROR_STALLWAIT)?,
             ),
-            MirOp::WaitUnpacker { unit } => {
+            Op::WaitUnpacker { unit } => {
                 out.push(
                     wait_for_unpacker0(Before::EVERYTHING)
                         .map_err(|_| ttStatus::TT_ERROR_STALLWAIT)?,
@@ -3225,14 +3242,14 @@ fn encode_pack(
                     );
                 }
             }
-            MirOp::WaitPacker => {
+            Op::WaitPacker => {
                 out.push(
                     wait_for_packer(Before::EVERYTHING)
                         .map_err(|_| ttStatus::TT_ERROR_STALLWAIT)?,
                 );
             }
-            MirOp::Nop => out.push(backend::nop()),
-            MirOp::SetPackConfig {
+            Op::Nop => out.push(backend::nop()),
+            Op::SetPackConfig {
                 dtype,
                 mask,
                 l1_acc,
@@ -3271,7 +3288,7 @@ fn encode_pack(
                 last_config = Some((dtype, mask));
                 last_acc = Some(l1_acc);
             }
-            MirOp::SetPackOffset { reg, at } => {
+            Op::SetPackOffset { reg, at } => {
                 // Two different halves of tt-metal's tile select. The bank
                 // base -- 0 in `SyncFull`, `DEST_REGISTER_HALF_SIZE` in
                 // `SyncHalf` -- is `DEST_TARGET_REG_CFG_PACK_SEC0_Offset`,
@@ -3286,11 +3303,7 @@ fn encode_pack(
                 // of it is a `Config` write, a change of `reg` is one `SETADC`.
                 if Some(at) != last_base {
                     let mut words = ConfigWords::new();
-                    config_set(
-                        &mut words,
-                        global::DEST_TARGET_REG_CFG_PACK_SEC0_Offset,
-                        at,
-                    )?;
+                    config_set(&mut words, global::DEST_TARGET_REG_CFG_PACK_SEC0_Offset, at)?;
                     out.extend(config_program(&words)?);
                     out.push(stallwait(block::PACKER | block::CONFIG, cond::CONFIG_BUSY)?);
                     last_base = Some(at);
@@ -3309,7 +3322,7 @@ fn encode_pack(
                 );
                 last_offset = Some(reg);
             }
-            MirOp::PackRows { rows, last } => {
+            Op::PackRows { rows, last } => {
                 if rows == 0 {
                     let status = ttStatus::TT_ERROR_PACK_ZERO_ROWS;
                     eprintln!("libskamandros: {status}: PackRows names 0 rows (last = {last})");
@@ -3349,7 +3362,7 @@ fn encode_pack(
 /// the same `- 1`.
 ///
 /// The `Dst` row is *not* written here: `DEST_TARGET_REG_CFG_PACK_SEC0_Offset`
-/// is [`MirOp::SetPackOffset`], so a pack changes one word of the bank rather
+/// is [`Op::SetPackOffset`], so a pack changes one word of the bank rather
 /// than all of it, and the fields below (formats, strides, the edge mask) are
 /// only rewritten when a pack's dtype or mask differs from the last one.
 /// (`Dst` addresses are 16-word rows, and tt-metal's own values for that field —
@@ -3525,7 +3538,7 @@ fn pack_config(
     Ok(())
 }
 
-/// Pack `rows` rows of `Dst` from the offset [`MirOp::SetPackOffset`] set, to
+/// Pack `rows` rows of `Dst` from the offset [`Op::SetPackOffset`] set, to
 /// the page the base write named.
 ///
 /// The address generators' setup and the MOP template are `pack_init` in
@@ -3537,7 +3550,7 @@ fn pack_rows(out: &mut Stream, rows: u32, last: bool) -> Result<(), ttStatus> {
     // `MOP(1, 0, 0)` and the PAC z-counter reset, and nothing else
     // (`llk_pack.h:591-610`). The address mods, the counters and the template
     // are `pack_init` at the stream's head.
-    if rows == crate::mir::Dst::ROWS {
+    if rows == crate::kernel::Dst::ROWS {
         out.push(backend::mop(1, 0, 0).map_err(|_| ttStatus::TT_ERROR_PACK_OP)?);
         out.push(
             encode::Setadczw::ZERO
@@ -3939,7 +3952,7 @@ fn quasar_idle(core: Core) -> &'static [u32] {
 
 /// Refuse a Quasar lowering, naming the op under `SKAM_DEBUG`: the next slice
 /// starts from the first thing a kernel needs that this backend does not have.
-fn quasar_unsupported(op: &MirOp) -> ttStatus {
+fn quasar_unsupported(op: &Op) -> ttStatus {
     if std::env::var_os("SKAM_DEBUG").is_some() {
         eprintln!("libskamandros: no Quasar lowering for {op:?}");
     }
@@ -4006,7 +4019,7 @@ fn quasar_page(
     out: &mut Stream,
     opcode_base: u32,
     cb: Cb,
-    info: &crate::mir::CbInfo,
+    info: &crate::kernel::CbInfo,
     field: i32,
 ) -> Result<(), ttStatus> {
     if !info.page_bytes.is_power_of_two() {
@@ -4053,12 +4066,12 @@ const fn set_dst_tile_word(engine: u32) -> u32 {
 /// already posted. The other two spin on [`crate::runtime::QUASAR_READY_AT`]
 /// rather than on a semaphore: a semaphore nobody has seeded has a maximum of
 /// zero, so a post could never raise it.
-fn quasar_seed(out: &mut Stream, m: &MachineKernel) -> Result<(), ttStatus> {
+fn quasar_seed(out: &mut Stream, m: &Kernel) -> Result<(), ttStatus> {
     let idle = quasar_idle(Core::Unpack);
     for &(index, value) in &m.sems {
         let sem = quasar_semaphore(index)?;
         // The `Dst` lock is a one-token semaphore (`semaphore_init`).
-        let max = if index == crate::lower::SEM_MATH_PACK {
+        let max = if index == crate::passes::lower::SEM_MATH_PACK {
             1
         } else {
             qbackend::MAX_VALUE
@@ -4128,16 +4141,16 @@ struct QuasarUnpackState {
 /// The `Dst` path is ordered by the semaphore sections; the `Src` path hands the
 /// bank over with the instruction's `SetDatValid`, which is what the Matrix
 /// Unit's reads wait for.
-fn encode_unpack_quasar(
-    m: &MachineKernel,
-    ops: &[MirOp],
-    out: &mut Stream,
-) -> Result<(), ttStatus> {
+fn encode_unpack_quasar(m: &Kernel, ops: &[Op], out: &mut Stream) -> Result<(), ttStatus> {
     if ops.is_empty() {
         return Ok(());
     }
     // `a0` = the launch arguments; word 2 is the CB interface table.
-    out.rv(rv::lw(reg::A6, reg::A0, crate::mover::ARG_IFACE as i32 * 4));
+    out.rv(rv::lw(
+        reg::A6,
+        reg::A0,
+        crate::passes::mover::ARG_IFACE as i32 * 4,
+    ));
     quasar_seed(out, m)?;
     let idle = quasar_idle(Core::Unpack);
     let block = quasar_block(Core::Unpack);
@@ -4150,12 +4163,12 @@ fn encode_unpack_quasar(
             continue;
         }
         match *op {
-            MirOp::Loop { count } => {
+            Op::Loop { count } => {
                 state = QuasarUnpackState::default();
                 open_loop(out, &mut loops, count)?;
             }
-            MirOp::EndLoop => close_loop(out, &mut loops)?,
-            MirOp::Setdst { reg } => {
+            Op::EndLoop => close_loop(out, &mut loops)?,
+            Op::Setdst { reg } => {
                 // The `Dst` tile an unpack-to-`Dst` lands in.
                 out.push(
                     qencode::set_dst_tile_face_row_idx(
@@ -4166,7 +4179,7 @@ fn encode_unpack_quasar(
                     .map_err(quasar_unusable)?,
                 );
             }
-            MirOp::Setadcx { unit, first, count } => {
+            Op::Setadcx { unit, first, count } => {
                 // A descriptor-decoded unpack covers its own x/y/z: one whole
                 // tile from element 0. A narrower run would need a descriptor per
                 // shape, which nothing lowers yet.
@@ -4174,7 +4187,7 @@ fn encode_unpack_quasar(
                     return Err(quasar_shape("an element run narrower than a tile"));
                 }
             }
-            MirOp::Setadczw { u0, u1, z0, z1, .. } => {
+            Op::Setadczw { u0, u1, z0, z1, .. } => {
                 // The face the next unpack reads, and the face it is written
                 // to. On `Src` these are the `UNPACR{0,1}_FACE` operands, so
                 // they are remembered rather than written to a counter; a
@@ -4189,7 +4202,7 @@ fn encode_unpack_quasar(
                     state.faces[unit] = (src, dst);
                 }
             }
-            MirOp::UnpackConfig {
+            Op::UnpackConfig {
                 unit,
                 to_src,
                 dtype,
@@ -4244,7 +4257,7 @@ fn encode_unpack_quasar(
                     state.reg0[u] = Some(word);
                 }
             }
-            MirOp::QuasarUnpackBase { cb, unit, .. } => {
+            Op::QuasarUnpackBase { cb, unit, .. } => {
                 if unit > 1 {
                     return Err(quasar_shape("an unpacker other than 0 or 1"));
                 }
@@ -4277,7 +4290,7 @@ fn encode_unpack_quasar(
                     );
                 }
             }
-            MirOp::Unpacr {
+            Op::Unpacr {
                 unit,
                 count,
                 flip,
@@ -4312,18 +4325,18 @@ fn encode_unpack_quasar(
                     );
                 }
             }
-            MirOp::UnpacrNopSetDvalid { unit } => {
+            Op::UnpacrNopSetDvalid { unit } => {
                 let _ = unit;
                 return Err(quasar_shape(
                     "an unpacker dummy-valid publication (`UNPACR_NOP` SET_DVALID)",
                 ));
             }
-            MirOp::CbWait { cb, n } => {
+            Op::CbWait { cb, n } => {
                 out.asm(|a| {
                     rv::cb::wait_front(a, reg::A6, u32::from(cb), n, [reg::T0, reg::T1, reg::T2])
                 })?;
             }
-            MirOp::CbPop { cb, n } => {
+            Op::CbPop { cb, n } => {
                 out.push(
                     qbackend::stallwait(qbackend::block::SYNC, idle).map_err(quasar_unusable)?,
                 );
@@ -4341,10 +4354,10 @@ fn encode_unpack_quasar(
                     )
                 })?;
             }
-            MirOp::SemPost { sem } => {
+            Op::SemPost { sem } => {
                 out.extend(qbackend::post_after(quasar_semaphore(sem)?, idle));
             }
-            MirOp::SemWait { sem, .. } => {
+            Op::SemWait { sem, .. } => {
                 out.extend(qbackend::take_after(
                     quasar_semaphore(sem)?,
                     qbackend::cond::STALL_ON_ZERO,
@@ -4352,7 +4365,7 @@ fn encode_unpack_quasar(
                     idle,
                 ));
             }
-            MirOp::SemWaitNoGet { sem, .. } => {
+            Op::SemWaitNoGet { sem, .. } => {
                 out.extend(qbackend::wait_after(
                     quasar_semaphore(sem)?,
                     qbackend::cond::STALL_ON_ZERO,
@@ -4360,10 +4373,10 @@ fn encode_unpack_quasar(
                     idle,
                 ));
             }
-            MirOp::SemGet { sem } => {
+            Op::SemGet { sem } => {
                 out.extend(qbackend::get_after(quasar_semaphore(sem)?, idle));
             }
-            MirOp::SemWaitFree { sem } => {
+            Op::SemWaitFree { sem } => {
                 out.extend(qbackend::wait_after(
                     quasar_semaphore(sem)?,
                     qbackend::cond::STALL_ON_MAX,
@@ -4393,7 +4406,7 @@ fn encode_unpack_quasar(
 /// `64 = tile_index << get_dest_tile_size_log2(Tile32x32)`). Within a section the
 /// SFPU's own counter steps by two per row pair, which is exactly the `at` the
 /// lowering names, so the address the loop below emits is Blackhole's.
-fn encode_math_quasar(m: &MachineKernel, ops: &[MirOp], out: &mut Stream) -> Result<(), ttStatus> {
+fn encode_math_quasar(m: &Kernel, ops: &[Op], out: &mut Stream) -> Result<(), ttStatus> {
     if ops.is_empty() {
         return Ok(());
     }
@@ -4444,7 +4457,7 @@ fn encode_math_quasar(m: &MachineKernel, ops: &[MirOp], out: &mut Stream) -> Res
             continue;
         }
         match ops[at] {
-            MirOp::Repeat { len, count } => {
+            Op::Repeat { len, count } => {
                 let body = ops.get(at + 1..at + 1 + len as usize).ok_or({
                     let _ = at;
                     ttStatus::TT_ERROR_MATH_REPEAT_BODY
@@ -4454,7 +4467,7 @@ fn encode_math_quasar(m: &MachineKernel, ops: &[MirOp], out: &mut Stream) -> Res
                 // one `INCRWC` stepping `Dst` two rows per trip, `Setrwc`
                 // zeroes containing the counter on both sides.
                 quasar_math_op(
-                    &MirOp::Setrwc {
+                    &Op::Setrwc {
                         src_a: 0,
                         src_b: 0,
                         dst: 0,
@@ -4472,7 +4485,7 @@ fn encode_math_quasar(m: &MachineKernel, ops: &[MirOp], out: &mut Stream) -> Res
                     quasar_math_op(op, 0, &mut section, out)?;
                 }
                 quasar_math_op(
-                    &MirOp::Incrwc {
+                    &Op::Incrwc {
                         src_a: 0,
                         src_b: 0,
                         dst: 2,
@@ -4483,7 +4496,7 @@ fn encode_math_quasar(m: &MachineKernel, ops: &[MirOp], out: &mut Stream) -> Res
                 )?;
                 close_loop(out, &mut loops)?;
                 quasar_math_op(
-                    &MirOp::Setrwc {
+                    &Op::Setrwc {
                         src_a: 0,
                         src_b: 0,
                         dst: 0,
@@ -4498,15 +4511,15 @@ fn encode_math_quasar(m: &MachineKernel, ops: &[MirOp], out: &mut Stream) -> Res
                 at += 1 + len as usize;
                 continue;
             }
-            MirOp::Loop { count } => {
+            Op::Loop { count } => {
                 section = None;
                 open_loop(out, &mut loops, count)?;
             }
-            MirOp::EndLoop => close_loop(out, &mut loops)?,
-            MirOp::SemPost { sem } => {
+            Op::EndLoop => close_loop(out, &mut loops)?,
+            Op::SemPost { sem } => {
                 out.extend(qbackend::post_after(quasar_semaphore(sem)?, idle));
             }
-            MirOp::SemWait { sem, .. } => {
+            Op::SemWait { sem, .. } => {
                 out.extend(qbackend::take_after(
                     quasar_semaphore(sem)?,
                     qbackend::cond::STALL_ON_ZERO,
@@ -4514,7 +4527,7 @@ fn encode_math_quasar(m: &MachineKernel, ops: &[MirOp], out: &mut Stream) -> Res
                     idle,
                 ));
             }
-            MirOp::SemWaitNoGet { sem, .. } => {
+            Op::SemWaitNoGet { sem, .. } => {
                 out.extend(qbackend::wait_after(
                     quasar_semaphore(sem)?,
                     qbackend::cond::STALL_ON_ZERO,
@@ -4522,10 +4535,10 @@ fn encode_math_quasar(m: &MachineKernel, ops: &[MirOp], out: &mut Stream) -> Res
                     idle,
                 ));
             }
-            MirOp::SemGet { sem } => {
+            Op::SemGet { sem } => {
                 out.extend(qbackend::get_after(quasar_semaphore(sem)?, idle));
             }
-            MirOp::SemWaitFree { sem } => {
+            Op::SemWaitFree { sem } => {
                 out.extend(qbackend::wait_after(
                     quasar_semaphore(sem)?,
                     qbackend::cond::STALL_ON_MAX,
@@ -4595,8 +4608,8 @@ fn quasar_compare_value(
     greater: bool,
     fp32: bool,
     mod1: u32,
-    vc: crate::mir::LReg,
-    vd: crate::mir::LReg,
+    vc: crate::kernel::LReg,
+    vd: crate::kernel::LReg,
 ) -> Result<(), ttStatus> {
     // The flag-setting form: `SET_CC` (bit 0) and nothing else, which is what
     // the lowering's other comparisons use (`SFPSET_CC`).
@@ -4622,13 +4635,13 @@ fn quasar_compare_value(
 }
 
 fn quasar_math_op(
-    op: &MirOp,
+    op: &Op,
     row_delta: u32,
     section: &mut Option<Dst>,
     out: &mut Stream,
 ) -> Result<(), ttStatus> {
     match *op {
-        MirOp::Sfpload {
+        Op::Sfpload {
             lreg,
             reg,
             at,
@@ -4646,7 +4659,7 @@ fn quasar_math_op(
                     .map_err(quasar_unusable)?,
             );
         }
-        MirOp::Sfpstore {
+        Op::Sfpstore {
             lreg,
             reg,
             at,
@@ -4664,22 +4677,22 @@ fn quasar_math_op(
                     .map_err(quasar_unusable)?,
             );
         }
-        MirOp::UnarySfp {
+        Op::UnarySfp {
             op: UnarySfpOp::Neg,
             a,
             d,
         } => out.push(qencode::sfpmov(u32::from(a), u32::from(d), 1).map_err(quasar_unusable)?),
-        MirOp::UnarySfp {
+        Op::UnarySfp {
             op: UnarySfpOp::Abs,
             a,
             d,
         } => out.push(qencode::sfpabs(u32::from(a), u32::from(d), 1).map_err(quasar_unusable)?),
-        MirOp::UnarySfp {
+        Op::UnarySfp {
             op: UnarySfpOp::BitNot,
             a,
             d,
         } => out.push(qencode::sfpnot(u32::from(a), u32::from(d)).map_err(quasar_unusable)?),
-        MirOp::LaneConst { lreg, bits } => {
+        Op::LaneConst { lreg, bits } => {
             for i in tt_isa::arch::quasar::sfpu::load_f32(u32::from(lreg), bits)
                 .map_err(quasar_unusable)?
             {
@@ -4690,7 +4703,7 @@ fn quasar_math_op(
         // these, and `SFPMAD` covers add, subtract and multiply too (with `VC`
         // the constant one, or zero for the product), so these sequences follow
         // Blackhole's encoder instruction for instruction.
-        MirOp::BinarySfp {
+        Op::BinarySfp {
             op: BinarySfpOp::Add,
             a,
             b,
@@ -4698,7 +4711,7 @@ fn quasar_math_op(
         } => {
             out.push(qsfpu::add(u32::from(a), u32::from(b), u32::from(d)).map_err(quasar_unusable)?)
         }
-        MirOp::BinarySfp {
+        Op::BinarySfp {
             op: BinarySfpOp::Sub,
             a,
             b,
@@ -4706,7 +4719,7 @@ fn quasar_math_op(
         } => {
             out.push(qsfpu::sub(u32::from(a), u32::from(b), u32::from(d)).map_err(quasar_unusable)?)
         }
-        MirOp::BinarySfp {
+        Op::BinarySfp {
             op: BinarySfpOp::Mul,
             a,
             b,
@@ -4714,7 +4727,7 @@ fn quasar_math_op(
         } => {
             out.push(qsfpu::mul(u32::from(a), u32::from(b), u32::from(d)).map_err(quasar_unusable)?)
         }
-        MirOp::BinarySfp {
+        Op::BinarySfp {
             op: BinarySfpOp::BitAnd,
             a,
             b,
@@ -4725,7 +4738,7 @@ fn quasar_math_op(
             out.push(qencode::sfpmov(u32::from(a), u32::from(d), 0).map_err(quasar_unusable)?);
             out.push(qencode::sfpand(u32::from(b), u32::from(d)).map_err(quasar_unusable)?);
         }
-        MirOp::BinarySfp {
+        Op::BinarySfp {
             op: BinarySfpOp::BitOr,
             a,
             b,
@@ -4734,7 +4747,7 @@ fn quasar_math_op(
             out.push(qencode::sfpmov(u32::from(a), u32::from(d), 0).map_err(quasar_unusable)?);
             out.push(qencode::sfpor(u32::from(b), u32::from(d)).map_err(quasar_unusable)?);
         }
-        MirOp::BinarySfp {
+        Op::BinarySfp {
             op: BinarySfpOp::BitXor,
             a,
             b,
@@ -4743,7 +4756,7 @@ fn quasar_math_op(
             out.push(qencode::sfpmov(u32::from(a), u32::from(d), 0).map_err(quasar_unusable)?);
             out.push(qencode::sfpxor(u32::from(b), u32::from(d)).map_err(quasar_unusable)?);
         }
-        MirOp::BinarySfp {
+        Op::BinarySfp {
             op: BinarySfpOp::Shl,
             a,
             b,
@@ -4752,7 +4765,7 @@ fn quasar_math_op(
             out.push(qencode::sfpmov(u32::from(a), u32::from(d), 0).map_err(quasar_unusable)?);
             out.push(qencode::sfpshft(0, u32::from(b), u32::from(d), 0).map_err(quasar_unusable)?);
         }
-        MirOp::BinarySfp {
+        Op::BinarySfp {
             op: BinarySfpOp::Shr,
             a,
             b,
@@ -4766,7 +4779,7 @@ fn quasar_math_op(
             );
             out.push(qencode::sfpshft(0, u32::from(b), u32::from(d), 0).map_err(quasar_unusable)?);
         }
-        MirOp::BinarySfp {
+        Op::BinarySfp {
             op: BinarySfpOp::IAdd,
             a,
             b,
@@ -4775,7 +4788,7 @@ fn quasar_math_op(
             out.push(qencode::sfpmov(u32::from(b), u32::from(d), 0).map_err(quasar_unusable)?);
             out.push(qencode::sfpiadd(0, u32::from(a), u32::from(d), 4).map_err(quasar_unusable)?);
         }
-        MirOp::BinarySfp {
+        Op::BinarySfp {
             op: BinarySfpOp::ISub,
             a,
             b,
@@ -4787,7 +4800,7 @@ fn quasar_math_op(
             out.push(qencode::sfpmov(u32::from(b), u32::from(d), 0).map_err(quasar_unusable)?);
             out.push(qencode::sfpiadd(0, u32::from(a), u32::from(d), 6).map_err(quasar_unusable)?);
         }
-        MirOp::BinarySfp {
+        Op::BinarySfp {
             op: BinarySfpOp::Setexp,
             a,
             b,
@@ -4798,13 +4811,13 @@ fn quasar_math_op(
                 qencode::sfpsetexp(0, u32::from(a), u32::from(d), 0).map_err(quasar_unusable)?,
             );
         }
-        MirOp::SfpMov { a, d } => {
+        Op::SfpMov { a, d } => {
             out.push(qencode::sfpmov(u32::from(a), u32::from(d), 0).map_err(quasar_unusable)?);
         }
-        MirOp::SfpAbs { mod1, a, d } => {
+        Op::SfpAbs { mod1, a, d } => {
             out.push(qencode::sfpabs(u32::from(a), u32::from(d), mod1).map_err(quasar_unusable)?);
         }
-        MirOp::SfpCast { mod1, a, d } => {
+        Op::SfpCast { mod1, a, d } => {
             out.push(
                 qencode::sfpcast(u32::from(a), u32::from(d), quasar_cast_mode(mod1))
                     .map_err(quasar_unusable)?,
@@ -4819,7 +4832,7 @@ fn quasar_math_op(
         // and both writes follow the comparison, so no operand scratch is
         // needed — which matters, because the lowering's `SFPGT` destination is
         // one of the comparison's operands.
-        MirOp::SfpGt {
+        Op::SfpGt {
             mod1: mod1 @ 8..=15,
             fp32,
             vc,
@@ -4827,7 +4840,7 @@ fn quasar_math_op(
         } => {
             quasar_compare_value(out, true, fp32, mod1, vc, vd)?;
         }
-        MirOp::SfpLe {
+        Op::SfpLe {
             mod1: mod1 @ 8..=15,
             fp32,
             vc,
@@ -4835,7 +4848,7 @@ fn quasar_math_op(
         } => {
             quasar_compare_value(out, false, fp32, mod1, vc, vd)?;
         }
-        MirOp::SfpGt { mod1, fp32, vc, vd } => {
+        Op::SfpGt { mod1, fp32, vc, vd } => {
             // Quasar's `SFPGT` names the `imm12_math` operand Blackhole's does
             // not, and its low bit selects the comparison mode: fp32 or
             // two's-complement `int32` (`assembly.yaml#SFPGT`).
@@ -4844,34 +4857,34 @@ fn quasar_math_op(
                     .map_err(quasar_unusable)?,
             );
         }
-        MirOp::SfpLe { mod1, fp32, vc, vd } => {
+        Op::SfpLe { mod1, fp32, vc, vd } => {
             out.push(
                 qencode::sfple(u32::from(fp32), u32::from(vc), u32::from(vd), mod1)
                     .map_err(quasar_unusable)?,
             );
         }
-        MirOp::SfpExexp { mod1, a, d } => {
+        Op::SfpExexp { mod1, a, d } => {
             out.push(qencode::sfpexexp(u32::from(a), u32::from(d), mod1).map_err(quasar_unusable)?);
         }
-        MirOp::SfpExman { mod1, a, d } => {
+        Op::SfpExman { mod1, a, d } => {
             out.push(qencode::sfpexman(u32::from(a), u32::from(d), mod1).map_err(quasar_unusable)?);
         }
-        MirOp::SfpIadd { imm, a, d, mod1 } => {
+        Op::SfpIadd { imm, a, d, mod1 } => {
             out.push(
                 qencode::sfpiadd(imm, u32::from(a), u32::from(d), mod1).map_err(quasar_unusable)?,
             );
         }
-        MirOp::SfpShft { mod1, amount, a, d } => {
+        Op::SfpShft { mod1, amount, a, d } => {
             out.push(qencode::sfpmov(u32::from(a), u32::from(d), 0).map_err(quasar_unusable)?);
             out.push(
                 qencode::sfpshft(0, u32::from(amount), u32::from(d), mod1)
                     .map_err(quasar_unusable)?,
             );
         }
-        MirOp::SfpSetcc { mod1, a } => {
+        Op::SfpSetcc { mod1, a } => {
             out.push(qencode::sfpsetcc(0, u32::from(a), mod1).map_err(quasar_unusable)?);
         }
-        MirOp::SfpEncc {
+        Op::SfpEncc {
             first,
             second,
             mod1,
@@ -4886,7 +4899,7 @@ fn quasar_math_op(
         }
         // `SFPARECIP` has no Quasar encoding in the LLK's table at all, so a
         // reciprocal stays refused rather than guessed: `other` below reports it.
-        MirOp::SfpMad { mod1, a, b, c, d } => {
+        Op::SfpMad { mod1, a, b, c, d } => {
             out.push(
                 qencode::Sfpmad::ZERO
                     .lreg_a(u32::from(a))
@@ -4906,7 +4919,7 @@ fn quasar_math_op(
         // one `MVMUL` writes eight `Dst` rows and does not step `Dst` by
         // itself, so the tile's rows are laid out by address modifiers 0..5
         // rather than by the `at` the MIR carries.
-        MirOp::Mvmul {
+        Op::Mvmul {
             reg,
             at,
             addr_mod,
@@ -4919,7 +4932,7 @@ fn quasar_math_op(
             let row = quasar_dst_row(out, section, reg, at, row_delta)?;
             out.push(qencode::mvmul(clear, 0, addr_mod, row).map_err(quasar_unusable)?);
         }
-        MirOp::Elw {
+        Op::Elw {
             op,
             bcast,
             addr_mod,
@@ -4964,7 +4977,7 @@ fn quasar_math_op(
             };
             out.push(encoded.map_err(quasar_unusable)?);
         }
-        MirOp::Gapool {
+        Op::Gapool {
             flip_src_b,
             flip_src_a,
             addr_mod,
@@ -4988,7 +5001,7 @@ fn quasar_math_op(
                     .map_err(quasar_unusable)?,
             );
         }
-        MirOp::Gmpool {
+        Op::Gmpool {
             flip_src_b,
             flip_src_a,
             addr_mod,
@@ -5015,7 +5028,7 @@ fn quasar_math_op(
                     .map_err(quasar_unusable)?,
             );
         }
-        MirOp::Mova2d {
+        Op::Mova2d {
             use_dst32b_lo,
             src_row,
             addr_mod,
@@ -5034,7 +5047,7 @@ fn quasar_math_op(
                     .map_err(quasar_unusable)?,
             );
         }
-        MirOp::Movd2b {
+        Op::Movd2b {
             use_dst32b_lo,
             src_row,
             addr_mod,
@@ -5055,7 +5068,7 @@ fn quasar_math_op(
                     .map_err(quasar_unusable)?,
             );
         }
-        MirOp::Movb2d {
+        Op::Movb2d {
             use_dst32b_lo,
             src_row,
             addr_mod,
@@ -5080,7 +5093,7 @@ fn quasar_math_op(
                     .map_err(quasar_unusable)?,
             );
         }
-        MirOp::Movb2a {
+        Op::Movb2a {
             src_a_row,
             addr_mod,
             move4_rows,
@@ -5096,7 +5109,7 @@ fn quasar_math_op(
                 .map_err(quasar_unusable)?,
             );
         }
-        MirOp::Zerosrc {
+        Op::Zerosrc {
             zero_val,
             write_mode,
             bank_mask,
@@ -5120,7 +5133,7 @@ fn quasar_math_op(
                     .map_err(quasar_unusable)?,
             );
         }
-        MirOp::Setrwc {
+        Op::Setrwc {
             src_a,
             src_b,
             dst,
@@ -5151,10 +5164,10 @@ fn quasar_math_op(
                 .map_err(quasar_unusable)?,
             );
         }
-        MirOp::Incrwc { src_a, src_b, dst } => {
+        Op::Incrwc { src_a, src_b, dst } => {
             out.push(qencode::incrwc(0, src_a, src_b, dst).map_err(quasar_unusable)?);
         }
-        MirOp::AluAccCtrl {
+        Op::AluAccCtrl {
             fp32,
             zero_flag_src,
         } => {
@@ -5171,7 +5184,7 @@ fn quasar_math_op(
                 &[(qalu::ALU_ACC_CTRL_Fp32_enabled.addr32(), u32::from(fp32))],
             )?;
         }
-        MirOp::SrcAFormat { format } => {
+        Op::SrcAFormat { format } => {
             // `ALU_FORMAT_SPEC_REG_SrcA_override`/`_val`: the override is what
             // makes the manual switch take effect (word 0 on both chips).
             quasar_config(
@@ -5182,11 +5195,11 @@ fn quasar_math_op(
                 ],
             )?;
         }
-        MirOp::ThreadWord { addr, value } => {
+        Op::ThreadWord { addr, value } => {
             let at = quasar_thread_word(addr)?;
             quasar_config(out, &[(at, u32::from(value))])?;
         }
-        MirOp::WaitMatrix => {
+        Op::WaitMatrix => {
             // `STALLWAIT(STALL_SFPU, 0, 0, MATH)`, exactly what
             // `_llk_math_sfpu_start_` issues before the SFPU touches rows the
             // Matrix Unit has just written (`ckernel_sfpu.h:49-56`). The class
@@ -5270,11 +5283,15 @@ fn quasar_thread_word(addr: u16) -> Result<u16, ttStatus> {
 
 /// The pack hart's program: one `PACR0_TILE_INC` per tile out of `Dst`
 /// (`_llk_pack_mop_config_`, `llk_pack.h:27-40`).
-fn encode_pack_quasar(m: &MachineKernel, ops: &[MirOp], out: &mut Stream) -> Result<(), ttStatus> {
+fn encode_pack_quasar(m: &Kernel, ops: &[Op], out: &mut Stream) -> Result<(), ttStatus> {
     if ops.is_empty() {
         return Ok(());
     }
-    out.rv(rv::lw(reg::A6, reg::A0, crate::mover::ARG_IFACE as i32 * 4));
+    out.rv(rv::lw(
+        reg::A6,
+        reg::A0,
+        crate::passes::mover::ARG_IFACE as i32 * 4,
+    ));
     quasar_await_ready(out)?;
     let idle = quasar_idle(Core::Pack);
     let mut in_format: Option<u32> = None;
@@ -5292,18 +5309,18 @@ fn encode_pack_quasar(m: &MachineKernel, ops: &[MirOp], out: &mut Stream) -> Res
             continue;
         }
         match *op {
-            MirOp::Loop { count } => {
+            Op::Loop { count } => {
                 in_format = None;
                 bd = None;
                 open_loop(out, &mut loops, count)?;
             }
-            MirOp::EndLoop => close_loop(out, &mut loops)?,
-            MirOp::CbReserve { cb, n } => {
+            Op::EndLoop => close_loop(out, &mut loops)?,
+            Op::CbReserve { cb, n } => {
                 out.asm(|a| {
                     rv::cb::reserve_back(a, reg::A6, u32::from(cb), n, [reg::T0, reg::T1, reg::T2])
                 })?;
             }
-            MirOp::QuasarPackBase { cb, .. } => {
+            Op::QuasarPackBase { cb, .. } => {
                 let info = &m.cbs[cb];
                 let format = quasar_l1_format(info.dtype);
                 if bd != Some((cb, format)) {
@@ -5318,7 +5335,7 @@ fn encode_pack_quasar(m: &MachineKernel, ops: &[MirOp], out: &mut Stream) -> Res
                     rv::cb::WR_PTR,
                 )?;
             }
-            MirOp::SetPackConfig {
+            Op::SetPackConfig {
                 dtype,
                 mask,
                 l1_acc,
@@ -5384,7 +5401,7 @@ fn encode_pack_quasar(m: &MachineKernel, ops: &[MirOp], out: &mut Stream) -> Res
                     pack_mask = Some(mask);
                 }
             }
-            MirOp::SetPackOffset { reg, at } => {
+            Op::SetPackOffset { reg, at } => {
                 // The `Dst` tile the packer reads; a partial tile is not lowered.
                 if at != 0 {
                     return Err(quasar_shape("a pack that starts inside a tile"));
@@ -5398,7 +5415,7 @@ fn encode_pack_quasar(m: &MachineKernel, ops: &[MirOp], out: &mut Stream) -> Res
                     .map_err(quasar_unusable)?,
                 );
             }
-            MirOp::PackRows { rows, .. } => {
+            Op::PackRows { rows, .. } => {
                 if rows != Dst::ROWS {
                     return Err(quasar_shape("a pack shorter than a tile"));
                 }
@@ -5406,7 +5423,7 @@ fn encode_pack_quasar(m: &MachineKernel, ops: &[MirOp], out: &mut Stream) -> Res
                     qencode::pacr0_tile_inc(1, 0, QUASAR_PACK_BD, 0).map_err(quasar_unusable)?,
                 );
             }
-            MirOp::CbPush { cb, n } => {
+            Op::CbPush { cb, n } => {
                 out.push(
                     qbackend::stallwait(qbackend::block::SYNC, idle).map_err(quasar_unusable)?,
                 );
@@ -5421,10 +5438,10 @@ fn encode_pack_quasar(m: &MachineKernel, ops: &[MirOp], out: &mut Stream) -> Res
                     )
                 })?;
             }
-            MirOp::SemPost { sem } => {
+            Op::SemPost { sem } => {
                 out.extend(qbackend::post_after(quasar_semaphore(sem)?, idle));
             }
-            MirOp::SemWait { sem, .. } => {
+            Op::SemWait { sem, .. } => {
                 out.extend(qbackend::take_after(
                     quasar_semaphore(sem)?,
                     qbackend::cond::STALL_ON_ZERO,
@@ -5432,7 +5449,7 @@ fn encode_pack_quasar(m: &MachineKernel, ops: &[MirOp], out: &mut Stream) -> Res
                     idle,
                 ));
             }
-            MirOp::SemWaitNoGet { sem, .. } => {
+            Op::SemWaitNoGet { sem, .. } => {
                 out.extend(qbackend::wait_after(
                     quasar_semaphore(sem)?,
                     qbackend::cond::STALL_ON_ZERO,
@@ -5440,10 +5457,10 @@ fn encode_pack_quasar(m: &MachineKernel, ops: &[MirOp], out: &mut Stream) -> Res
                     idle,
                 ));
             }
-            MirOp::SemGet { sem } => {
+            Op::SemGet { sem } => {
                 out.extend(qbackend::get_after(quasar_semaphore(sem)?, idle));
             }
-            MirOp::SemWaitFree { sem } => {
+            Op::SemWaitFree { sem } => {
                 out.extend(qbackend::wait_after(
                     quasar_semaphore(sem)?,
                     qbackend::cond::STALL_ON_MAX,
@@ -5467,13 +5484,13 @@ fn encode_pack_quasar(m: &MachineKernel, ops: &[MirOp], out: &mut Stream) -> Res
 
 /// Every program a Quasar launch stages: the two movers and the three compute
 /// harts.
-pub fn quasar_programs(m: &MachineKernel) -> Result<crate::module::QuasarProgram, ttStatus> {
+pub fn quasar_programs(m: &Kernel) -> Result<crate::module::QuasarProgram, ttStatus> {
     let mut out = Words::default();
     encode_mover(m, Core::Reader, false, &mut out.reader)?;
     encode_mover(m, Core::Writer, true, &mut out.writer)?;
-    let unpack: Vec<MirOp> = m.stream(Core::Unpack).collect();
-    let math: Vec<MirOp> = m.stream(Core::Math).collect();
-    let pack: Vec<MirOp> = m.stream(Core::Pack).collect();
+    let unpack: Vec<Op> = m.stream(Core::Unpack).collect();
+    let math: Vec<Op> = m.stream(Core::Math).collect();
+    let pack: Vec<Op> = m.stream(Core::Pack).collect();
     encode_unpack_quasar(m, &unpack, &mut out.t0)?;
     encode_math_quasar(m, &math, &mut out.t1)?;
     encode_pack_quasar(m, &pack, &mut out.t2)?;
@@ -5490,7 +5507,7 @@ pub fn quasar_programs(m: &MachineKernel) -> Result<crate::module::QuasarProgram
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::mir::LReg;
+    use crate::kernel::LReg;
 
     /// A `bf4` `Src` unpack carries its whole scale in the config: the forced
     /// shared exponent 129 with `REG2_Force_shared_exp` set, and descriptor
@@ -5533,46 +5550,46 @@ mod tests {
 
     /// A math stream with one `Repeat` row body (load, lane move, store) run
     /// 32 times, and its unrolled equivalent with baked trip rows.
-    fn repeat_pair() -> (Vec<MirOp>, Vec<MirOp>) {
-        let lane = LReg(0);
+    fn repeat_pair() -> (Vec<Op>, Vec<Op>) {
+        let lane = LRegId(0);
         let body = vec![
-            MirOp::Sfpload {
+            Op::Sfpload {
                 lreg: lane,
-                reg: Dst(0),
+                reg: DstId(0),
                 at: 0,
                 dtype: DType::F32,
             },
-            MirOp::SfpMov {
+            Op::SfpMov {
                 a: lane,
-                d: LReg(1),
+                d: LRegId(1),
             },
-            MirOp::Sfpstore {
-                lreg: LReg(1),
-                reg: Dst(1),
+            Op::Sfpstore {
+                lreg: LRegId(1),
+                reg: DstId(1),
                 at: 0,
                 dtype: DType::F32,
             },
         ];
-        let mut repeated = vec![MirOp::Repeat {
+        let mut repeated = vec![Op::Repeat {
             len: body.len() as u16,
             count: 32,
         }];
         repeated.extend(body);
         let mut unrolled = Vec::new();
         for k in 0..32u32 {
-            unrolled.push(MirOp::Sfpload {
+            unrolled.push(Op::Sfpload {
                 lreg: lane,
-                reg: Dst(0),
+                reg: DstId(0),
                 at: 2 * k,
                 dtype: DType::F32,
             });
-            unrolled.push(MirOp::SfpMov {
+            unrolled.push(Op::SfpMov {
                 a: lane,
-                d: LReg(1),
+                d: LRegId(1),
             });
-            unrolled.push(MirOp::Sfpstore {
-                lreg: LReg(1),
-                reg: Dst(1),
+            unrolled.push(Op::Sfpstore {
+                lreg: LRegId(1),
+                reg: DstId(1),
                 at: 2 * k,
                 dtype: DType::F32,
             });
@@ -5580,7 +5597,7 @@ mod tests {
         (repeated, unrolled)
     }
 
-    fn math_tensix_riscv(ops: &[MirOp]) -> (usize, usize) {
+    fn math_tensix_riscv(ops: &[Op]) -> (usize, usize) {
         let mut out = Stream::default();
         encode_math(ops, &mut out, false, 0).expect("the math program encodes");
         let mut tensix = 0;
@@ -5603,7 +5620,7 @@ mod tests {
     /// SRCA_SET_SetOvrdWithAddr=1`) and the card reads a stale address.
     #[test]
     fn a_cached_unpack_config_still_commits_the_override_toggle() {
-        let cfg = |unit: u8, to_src: bool| MirOp::UnpackConfig {
+        let cfg = |unit: u8, to_src: bool| Op::UnpackConfig {
             unit,
             to_src,
             // A `Src` unpack has no `f32` register format; `Dst` takes the page.
@@ -5612,7 +5629,7 @@ mod tests {
             add_dest_cntr: false,
             ch1_z_stride: 0,
         };
-        let config_busy = |ops: &[MirOp]| -> usize {
+        let config_busy = |ops: &[Op]| -> usize {
             let mut out = Stream::default();
             encode_unpack(ops, &mut out, false, 0, false).expect("the unpack program encodes");
             out.rendered()
@@ -5649,7 +5666,7 @@ mod tests {
     /// A run-time-bounded loop (`LoopReg`) is the same loop head as a literal
     /// one and must forget the unpacker's runtime config state there too. It
     /// arrives through `encode_int`, so a forget placed only in the
-    /// `MirOp::Loop` arm left the cache describing the listing before the loop
+    /// `Op::Loop` arm left the cache describing the listing before the loop
     /// while the card entered it from the body's tail: the first `Dst` unpack of
     /// trip 2 was emitted without the `SRCA_SET_SetOvrdWithAddr` clear, ran
     /// through the `Src` override the body left set, and read the Src address
@@ -5657,7 +5674,7 @@ mod tests {
     /// fold's per-trip drift, exact under a literal bound).
     #[test]
     fn a_runtime_bounded_loop_head_forgets_the_unpack_toggle() {
-        let dst = MirOp::UnpackConfig {
+        let dst = Op::UnpackConfig {
             unit: 0,
             to_src: false,
             dtype: DType::F32,
@@ -5667,7 +5684,7 @@ mod tests {
         };
         // The `SRCA_SET_SetOvrdWithAddr` writes: `CfgIndex` 5, whatever the
         // value, including the one `thread_config` makes before anything runs.
-        let toggles = |ops: &[MirOp]| -> usize {
+        let toggles = |ops: &[Op]| -> usize {
             let mut out = Stream::default();
             encode_unpack(ops, &mut out, false, 0, false).expect("the unpack program encodes");
             out.rendered()
@@ -5685,9 +5702,9 @@ mod tests {
                 })
                 .count()
         };
-        let program = |head: MirOp| -> Vec<MirOp> { vec![dst, head, dst, MirOp::EndLoop] };
-        let konst = toggles(&program(MirOp::Loop { count: 2 }));
-        let runtime = toggles(&program(MirOp::LoopReg { reg: 3 }));
+        let program = |head: Op| -> Vec<Op> { vec![dst, head, dst, Op::EndLoop] };
+        let konst = toggles(&program(Op::Loop { count: 2 }));
+        let runtime = toggles(&program(Op::LoopReg { reg: 3 }));
         assert_eq!(
             runtime, konst,
             "a run-time-bounded loop head forgets less than a literal one \
@@ -5722,18 +5739,18 @@ mod tests {
         let (mut r, _) = repeat_pair();
         r.insert(
             2,
-            MirOp::Elw {
+            Op::Elw {
                 op: ElwOp::Add,
                 bcast: Bcast::None,
                 addr_mod: 0,
                 clear: 0,
                 accum: false,
-                reg: Dst(1),
+                reg: DstId(1),
                 at: 0,
                 src_banks: 3,
             },
         );
-        r[0] = MirOp::Repeat { len: 4, count: 32 };
+        r[0] = Op::Repeat { len: 4, count: 32 };
         let mut out = Stream::default();
         let err = encode_math(&r, &mut out, false, 0).expect_err("an Elw body refuses");
         assert_eq!(err, ttStatus::TT_ERROR_MATH_REPEAT_BODY);
@@ -5741,35 +5758,37 @@ mod tests {
 
     /// A packer program with `packs` identical packs, each of the same 32x32
     /// `f32` tile shape with a different `Dst` row.
-    fn packs(count: u8) -> MachineKernel {
-        let mut m = MachineKernel::default();
+    fn packs(count: u8) -> Kernel {
+        let mut m = Kernel::default();
         for pack in 0..count {
             let at = u32::from(pack) * 2;
-            m.push(Core::Pack, MirOp::CbReserve { cb: Cb(0), n: 1 });
-            crate::lower::push_pack_base(&mut m, Cb(0), 0, None).expect("the packer base encodes");
+            m.push(Core::Pack, Op::CbReserve { cb: CbId(0), n: 1 });
+            crate::passes::lower::push_pack_base(&mut m, CbId(0), 0, None)
+                .expect("the packer base encodes");
             m.push(
                 Core::Pack,
-                MirOp::SetPackConfig {
+                Op::SetPackConfig {
                     dtype: DType::F32,
                     mask: PackMask::None,
                     l1_acc: false,
                 },
             );
-            m.push(Core::Pack, MirOp::SetPackOffset { reg: Dst(0), at });
+            m.push(Core::Pack, Op::SetPackOffset { reg: DstId(0), at });
             m.push(
                 Core::Pack,
-                MirOp::PackRows {
+                Op::PackRows {
                     rows: Dst::ROWS,
                     last: true,
                 },
             );
-            m.push(Core::Pack, MirOp::CbPush { cb: Cb(0), n: 1 });
+            m.push(Core::Pack, Op::CbPush { cb: CbId(0), n: 1 });
         }
         m
     }
 
     fn pack_words(count: u8) -> usize {
-        let words = encode(&packs(count), false)
+        let words = packs(count)
+            .encode(false)
             .expect("the packer program encodes")
             .words()
             .expect("the words are inline");

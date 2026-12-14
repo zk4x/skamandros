@@ -19,8 +19,8 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
-use crate::ir::DType;
-use crate::mir::{Cb, CbInfo, Core, Dst, DstInfo, LReg, MachineKernel, MirOp};
+use crate::dtype::DType;
+use crate::kernel::{Cb, CbInfo, Core, Dst, DstId, DstInfo, Kernel, LReg, LRegId, Op};
 use crate::status::ttStatus;
 
 /// Writable lane registers (`SFPLOAD`/`SFPSTORE` address `L0..L7`).
@@ -31,10 +31,12 @@ pub(crate) const ALIGN: u32 = 64;
 
 /// Bring the machine kernel's `Dst` registers and lane registers inside the
 /// hardware's limits, in place.
-pub fn alloc(m: &mut MachineKernel) -> Result<(), ttStatus> {
-    alloc_dsts(m)?;
-    alloc_lregs(m)?;
-    Ok(())
+impl Kernel {
+    pub fn alloc(&mut self) -> Result<(), ttStatus> {
+        alloc_dsts(self)?;
+        alloc_lregs(self)?;
+        Ok(())
+    }
 }
 
 /// Lane registers `8..16` are the hardware's read-only constants: a body reads
@@ -53,7 +55,7 @@ const VIRTUAL: u16 = 16;
 /// tile and immediately reads it back, one `Dst` slot per intermediate. This
 /// pass turns a run of sweeps into one body: the interior stores and loads
 /// disappear, their values cross in a lane register through an `SFPMOV`, and
-/// the merged body is run 32 times by a [`MirOp::Repeat`]. One load and one
+/// the merged body is run 32 times by a [`Op::Repeat`]. One load and one
 /// store per tile remain — the traffic of a hand-written activation.
 ///
 /// It is exact: a value is interior only when exactly one sweep writes it, no
@@ -64,129 +66,131 @@ const VIRTUAL: u16 = 16;
 /// cannot be placed is not built yet; that is `TT_ERROR_LANE_REGISTER`, never a
 /// silently unfused cone.
 ///
-/// It runs before [`crate::optimize::reg_sync`]: removing an interior `Dst`
+/// It runs before [`crate::passes::optimize::reg_sync`]: removing an interior `Dst`
 /// removes the circular-buffer operation it would have needed, and the semaphores are derived from
 /// the fused stream.
-pub fn fuse_bodies(m: &mut MachineKernel) -> Result<(), ttStatus> {
-    let entries = m.snapshot();
-    // Who writes, who reads and who merely names each `Dst`, over the whole
-    // program. A value whose `Dst` any other op names — a pack, a `MOVD2B`, the
-    // Matrix Unit — is never interior, whatever the run says.
-    let mut stores: BTreeMap<Dst, usize> = BTreeMap::new();
-    let mut loads: BTreeMap<Dst, usize> = BTreeMap::new();
-    let mut other: BTreeSet<Dst> = BTreeSet::new();
-    for (_, op) in &entries {
-        match *op {
-            MirOp::Sfpstore { reg, .. } => *stores.entry(reg).or_default() += 1,
-            MirOp::Sfpload { reg, .. } => *loads.entry(reg).or_default() += 1,
-            _ => {
-                if let Some(reg) = named_dst(op) {
-                    other.insert(reg);
+impl Kernel {
+    pub fn fuse_bodies(&mut self) -> Result<(), ttStatus> {
+        let entries = self.snapshot();
+        // Who writes, who reads and who merely names each `Dst`, over the whole
+        // program. A value whose `Dst` any other op names — a pack, a `MOVD2B`, the
+        // Matrix Unit — is never interior, whatever the run says.
+        let mut stores: BTreeMap<Dst, usize> = BTreeMap::new();
+        let mut loads: BTreeMap<Dst, usize> = BTreeMap::new();
+        let mut other: BTreeSet<Dst> = BTreeSet::new();
+        for (_, op) in &entries {
+            match *op {
+                Op::Sfpstore { reg, .. } => *stores.entry(reg).or_default() += 1,
+                Op::Sfpload { reg, .. } => *loads.entry(reg).or_default() += 1,
+                _ => {
+                    if let Some(reg) = named_dst(op) {
+                        other.insert(reg);
+                    }
                 }
             }
         }
-    }
 
-    let mut out: Vec<(Core, MirOp)> = Vec::with_capacity(entries.len());
-    let mut at = 0usize;
-    while at < entries.len() {
-        // A section is a maximal run of row-body ops on the math core; every
-        // circular-buffer operation, `Loop`, FPU op and mover op ends it.
-        let start = at;
-        while at < entries.len() && entries[at].0 == Core::Math && is_row_op(&entries[at].1) {
-            at += 1;
-        }
-        if at == start {
-            out.push(entries[at]);
-            at += 1;
-            continue;
-        }
-        let section: Vec<MirOp> = entries[start..at].iter().map(|(_, op)| *op).collect();
-        match parse_sweeps(&section) {
-            Some(sweeps) => {
-                for op in fuse_section(m, &sweeps, &stores, &loads, &other)? {
-                    out.push((Core::Math, op));
-                }
+        let mut out: Vec<(Core, Op)> = Vec::with_capacity(entries.len());
+        let mut at = 0usize;
+        while at < entries.len() {
+            // A section is a maximal run of row-body ops on the math core; every
+            // circular-buffer operation, `Loop`, FPU op and mover op ends it.
+            let start = at;
+            while at < entries.len() && entries[at].0 == Core::Math && is_row_op(&entries[at].1) {
+                at += 1;
             }
-            // A shape the pass cannot read (a partial sweep, a body it did not
-            // mint): leave it exactly as it is.
-            None => out.extend(entries[start..at].iter().copied()),
+            if at == start {
+                out.push(entries[at]);
+                at += 1;
+                continue;
+            }
+            let section: Vec<Op> = entries[start..at].iter().map(|(_, op)| *op).collect();
+            match parse_sweeps(&section) {
+                Some(sweeps) => {
+                    for op in fuse_section(self, &sweeps, &stores, &loads, &other)? {
+                        out.push((Core::Math, op));
+                    }
+                }
+                // A shape the pass cannot read (a partial sweep, a body it did not
+                // mint): leave it exactly as it is.
+                None => out.extend(entries[start..at].iter().copied()),
+            }
         }
+        self.set_ops(out);
+        Ok(())
     }
-    m.set_ops(out);
-    Ok(())
 }
 
 /// Every op that is part of a row body: the SFPU sequence, its load and store,
 /// and the lane constant a body carries.
-fn is_row_op(op: &MirOp) -> bool {
+fn is_row_op(op: &Op) -> bool {
     matches!(
         op,
-        MirOp::Sfpload { .. }
-            | MirOp::Sfpstore { .. }
-            | MirOp::LaneConst { .. }
-            | MirOp::UnarySfp { .. }
-            | MirOp::BinarySfp { .. }
-            | MirOp::SfpMov { .. }
-            | MirOp::SfpAbs { .. }
-            | MirOp::SfpCast { .. }
-            | MirOp::SfpExexp { .. }
-            | MirOp::SfpExman { .. }
-            | MirOp::SfpIadd { .. }
-            | MirOp::SfpShft { .. }
-            | MirOp::SfpSetcc { .. }
-            | MirOp::SfpEncc { .. }
-            | MirOp::SfpArecip { .. }
-            | MirOp::SfpMul24 { .. }
-            | MirOp::SfpMad { .. }
-            | MirOp::SfpStochRnd { .. }
-            | MirOp::SfpGt { .. }
-            | MirOp::SfpLe { .. }
+        Op::Sfpload { .. }
+            | Op::Sfpstore { .. }
+            | Op::LaneConst { .. }
+            | Op::UnarySfp { .. }
+            | Op::BinarySfp { .. }
+            | Op::SfpMov { .. }
+            | Op::SfpAbs { .. }
+            | Op::SfpCast { .. }
+            | Op::SfpExexp { .. }
+            | Op::SfpExman { .. }
+            | Op::SfpIadd { .. }
+            | Op::SfpShft { .. }
+            | Op::SfpSetcc { .. }
+            | Op::SfpEncc { .. }
+            | Op::SfpArecip { .. }
+            | Op::SfpMul24 { .. }
+            | Op::SfpMad { .. }
+            | Op::SfpStochRnd { .. }
+            | Op::SfpGt { .. }
+            | Op::SfpLe { .. }
     )
 }
 
 /// The `Dst` an op other than a lane load or store names, if it names one.
-fn named_dst(op: &MirOp) -> Option<Dst> {
+fn named_dst(op: &Op) -> Option<Dst> {
     match *op {
-        MirOp::Setdst { reg }
-        | MirOp::ZeroaccHalf { reg }
-        | MirOp::SetDstTarget { reg }
-        | MirOp::Mvmul { reg, .. }
-        | MirOp::Elw { reg, .. }
-        | MirOp::Gapool { reg, .. }
-        | MirOp::Gmpool { reg, .. }
-        | MirOp::Mova2d { reg, .. }
-        | MirOp::Movb2d { reg, .. }
-        | MirOp::Movd2b { reg, .. }
-        | MirOp::SetPackOffset { reg, .. } => Some(reg),
+        Op::Setdst { reg }
+        | Op::ZeroaccHalf { reg }
+        | Op::SetDstTarget { reg }
+        | Op::Mvmul { reg, .. }
+        | Op::Elw { reg, .. }
+        | Op::Gapool { reg, .. }
+        | Op::Gmpool { reg, .. }
+        | Op::Mova2d { reg, .. }
+        | Op::Movb2d { reg, .. }
+        | Op::Movd2b { reg, .. }
+        | Op::SetPackOffset { reg, .. } => Some(reg),
         _ => None,
     }
 }
 
 /// One op sweep: the lane constants hoisted before it and its 32 row bodies.
 struct Sweep {
-    gap: Vec<MirOp>,
-    rows: Vec<Vec<MirOp>>,
+    gap: Vec<Op>,
+    rows: Vec<Vec<Op>>,
 }
 
 /// Read a section as a sequence of 32-row sweeps. Anything that does not line
 /// up exactly is `None`, and the caller leaves the section alone.
-fn parse_sweeps(section: &[MirOp]) -> Option<Vec<Sweep>> {
+fn parse_sweeps(section: &[Op]) -> Option<Vec<Sweep>> {
     let mut sweeps: Vec<Sweep> = Vec::new();
     let mut at = 0usize;
     while at < section.len() {
-        let mut gap: Vec<MirOp> = Vec::new();
-        while at < section.len() && matches!(section[at], MirOp::LaneConst { .. }) {
+        let mut gap: Vec<Op> = Vec::new();
+        while at < section.len() && matches!(section[at], Op::LaneConst { .. }) {
             gap.push(section[at]);
             at += 1;
         }
-        let mut rows: Vec<Vec<MirOp>> = Vec::with_capacity(32);
+        let mut rows: Vec<Vec<Op>> = Vec::with_capacity(32);
         for _ in 0..32 {
-            if !matches!(section.get(at), Some(MirOp::Sfpload { .. })) {
+            if !matches!(section.get(at), Some(Op::Sfpload { .. })) {
                 return None;
             }
             let start = at;
-            while at < section.len() && !matches!(section[at], MirOp::Sfpstore { .. }) {
+            while at < section.len() && !matches!(section[at], Op::Sfpstore { .. }) {
                 at += 1;
             }
             if at >= section.len() {
@@ -214,27 +218,27 @@ fn parse_sweeps(section: &[MirOp]) -> Option<Vec<Sweep>> {
 }
 
 /// The `Dst` row a row body starts at.
-fn row_at(row: &[MirOp]) -> Option<u32> {
+fn row_at(row: &[Op]) -> Option<u32> {
     match row.first()? {
-        MirOp::Sfpload { at, .. } => Some(*at),
+        Op::Sfpload { at, .. } => Some(*at),
         _ => None,
     }
 }
 
 /// Is `b` the row body `a` with its `Dst` rows `delta` further on?
-fn rows_match(a: &[MirOp], b: &[MirOp], delta: u32) -> bool {
+fn rows_match(a: &[Op], b: &[Op], delta: u32) -> bool {
     if a.len() != b.len() {
         return false;
     }
     a.iter().zip(b).all(|(a, b)| match (a, b) {
         (
-            MirOp::Sfpload {
+            Op::Sfpload {
                 lreg: la,
                 reg: ra,
                 at: aa,
                 dtype: da,
             },
-            MirOp::Sfpload {
+            Op::Sfpload {
                 lreg: lb,
                 reg: rb,
                 at: ab,
@@ -242,13 +246,13 @@ fn rows_match(a: &[MirOp], b: &[MirOp], delta: u32) -> bool {
             },
         )
         | (
-            MirOp::Sfpstore {
+            Op::Sfpstore {
                 lreg: la,
                 reg: ra,
                 at: aa,
                 dtype: da,
             },
-            MirOp::Sfpstore {
+            Op::Sfpstore {
                 lreg: lb,
                 reg: rb,
                 at: ab,
@@ -261,20 +265,20 @@ fn rows_match(a: &[MirOp], b: &[MirOp], delta: u32) -> bool {
 
 /// Fuse the sweeps of one section, in order.
 fn fuse_section(
-    m: &mut MachineKernel,
+    m: &mut Kernel,
     sweeps: &[Sweep],
     stores: &BTreeMap<Dst, usize>,
     loads: &BTreeMap<Dst, usize>,
     other: &BTreeSet<Dst>,
-) -> Result<Vec<MirOp>, ttStatus> {
-    let mut out: Vec<MirOp> = Vec::new();
+) -> Result<Vec<Op>, ttStatus> {
+    let mut out: Vec<Op> = Vec::new();
     // Who reads each value, over the whole section: the cone is the
     // reader-closure of its first sweep, so a value defined early and used at
     // the end pulls the sweeps in between with it.
     let mut readers: BTreeMap<Dst, Vec<usize>> = BTreeMap::new();
     for (u, sweep) in sweeps.iter().enumerate() {
         for op in &sweep.rows[0] {
-            if let MirOp::Sfpload { reg, .. } = *op {
+            if let Op::Sfpload { reg, .. } = *op {
                 readers.entry(reg).or_default().push(u);
             }
         }
@@ -286,7 +290,7 @@ fn fuse_section(
             let mut next = end;
             for sweep in &sweeps[at..end] {
                 for op in &sweep.rows[0] {
-                    if let MirOp::Sfpstore { reg, .. } = *op {
+                    if let Op::Sfpstore { reg, .. } = *op {
                         if let Some(uses) = readers.get(&reg) {
                             for &u in uses {
                                 next = next.max(u + 1);
@@ -301,7 +305,7 @@ fn fuse_section(
             end = next.min(sweeps.len());
         }
         let body = build_group(m, &sweeps[at..end], stores, loads, other)?;
-        out.push(MirOp::Repeat {
+        out.push(Op::Repeat {
             len: body.len() as u16,
             count: 32,
         });
@@ -314,20 +318,20 @@ fn fuse_section(
 /// Merge a group of sweeps into one row body in virtual lane space, then
 /// allocate it.
 fn build_group(
-    m: &mut MachineKernel,
+    m: &mut Kernel,
     group: &[Sweep],
     global_stores: &BTreeMap<Dst, usize>,
     global_loads: &BTreeMap<Dst, usize>,
     other: &BTreeSet<Dst>,
-) -> Result<Vec<MirOp>, ttStatus> {
+) -> Result<Vec<Op>, ttStatus> {
     // Which sweep writes and reads each value.
     let mut producers: BTreeMap<Dst, Vec<usize>> = BTreeMap::new();
     let mut readers: BTreeMap<Dst, Vec<usize>> = BTreeMap::new();
     for (u, sweep) in group.iter().enumerate() {
         for op in &sweep.rows[0] {
             match *op {
-                MirOp::Sfpstore { reg, .. } => producers.entry(reg).or_default().push(u),
-                MirOp::Sfpload { reg, .. } => readers.entry(reg).or_default().push(u),
+                Op::Sfpstore { reg, .. } => producers.entry(reg).or_default().push(u),
+                Op::Sfpload { reg, .. } => readers.entry(reg).or_default().push(u),
                 _ => {}
             }
         }
@@ -340,7 +344,7 @@ fn build_group(
     for (&reg, uses) in &readers {
         let produced_here = producers.contains_key(&reg);
         if produced_here || uses.len() > 1 {
-            cross.insert(reg, LReg(next));
+            cross.insert(reg, LRegId::from(next));
             next += 1;
         }
     }
@@ -367,12 +371,12 @@ fn build_group(
         .iter()
         .flat_map(|sweep| sweep.rows[0].iter())
         .find_map(|op| match *op {
-            MirOp::Sfpload { dtype, .. } | MirOp::Sfpstore { dtype, .. } => Some(dtype),
+            Op::Sfpload { dtype, .. } | Op::Sfpstore { dtype, .. } => Some(dtype),
             _ => None,
         })
         .unwrap_or(DType::F32);
 
-    let mut body: Vec<MirOp> = Vec::new();
+    let mut body: Vec<Op> = Vec::new();
     // Which cross values have had their defining load or store yet, in body
     // order. A value read twice in one sweep is loaded once and moved the
     // second time; the sweep index alone cannot tell the two apart.
@@ -390,7 +394,7 @@ fn build_group(
                     continue;
                 }
                 map.entry(lreg).or_insert_with(|| {
-                    let name = LReg(fresh);
+                    let name = LRegId::from(fresh);
                     fresh += 1;
                     name
                 });
@@ -403,25 +407,25 @@ fn build_group(
         }
         for op in &sweep.rows[0] {
             match *op {
-                MirOp::Sfpload {
+                Op::Sfpload {
                     lreg, reg, dtype, ..
                 } => {
                     let lane = map[&lreg];
                     match cross.get(&reg) {
                         Some(&value) if !defined.contains(&reg) => {
                             defined.insert(reg);
-                            body.push(MirOp::Sfpload {
+                            body.push(Op::Sfpload {
                                 lreg: lane,
                                 reg,
                                 at: 0,
                                 dtype,
                             });
-                            body.push(MirOp::SfpMov { a: lane, d: value });
+                            body.push(Op::SfpMov { a: lane, d: value });
                         }
                         Some(&value) => {
-                            body.push(MirOp::SfpMov { a: value, d: lane });
+                            body.push(Op::SfpMov { a: value, d: lane });
                         }
-                        None => body.push(MirOp::Sfpload {
+                        None => body.push(Op::Sfpload {
                             lreg: lane,
                             reg,
                             at: 0,
@@ -429,7 +433,7 @@ fn build_group(
                         }),
                     }
                 }
-                MirOp::Sfpstore {
+                Op::Sfpstore {
                     lreg, reg, dtype, ..
                 } => {
                     let lane = map[&lreg];
@@ -437,18 +441,18 @@ fn build_group(
                         Some(&value) => {
                             defined.insert(reg);
                             if interior(reg) {
-                                body.push(MirOp::SfpMov { a: lane, d: value });
+                                body.push(Op::SfpMov { a: lane, d: value });
                             } else {
-                                body.push(MirOp::Sfpstore {
+                                body.push(Op::Sfpstore {
                                     lreg: lane,
                                     reg,
                                     at: 0,
                                     dtype,
                                 });
-                                body.push(MirOp::SfpMov { a: lane, d: value });
+                                body.push(Op::SfpMov { a: lane, d: value });
                             }
                         }
-                        None => body.push(MirOp::Sfpstore {
+                        None => body.push(Op::Sfpstore {
                             lreg: lane,
                             reg,
                             at: 0,
@@ -472,11 +476,7 @@ fn build_group(
 /// than eight at once, the longest-lived value that is not touched in the
 /// over-budget window goes to a `Dst` (one store, one reload) and the scan runs
 /// again, as many times as it takes.
-fn allocate_body(
-    m: &mut MachineKernel,
-    body: &mut Vec<MirOp>,
-    dtype: DType,
-) -> Result<(), ttStatus> {
+fn allocate_body(m: &mut Kernel, body: &mut Vec<Op>, dtype: DType) -> Result<(), ttStatus> {
     loop {
         let regs: Vec<Vec<(u16, bool, bool)>> = body
             .iter()
@@ -490,12 +490,12 @@ fn allocate_body(
         if let Some(assign) = linear_scan(&regs, usize::from(LREGS)) {
             let mut rename: BTreeMap<LReg, LReg> = BTreeMap::new();
             for (name, slot) in assign {
-                rename.insert(LReg(name), LReg(u16::from(slot)));
+                rename.insert(LRegId::from(name), LRegId(u16::from(slot)));
             }
             for op in body.iter_mut() {
                 rewrite_lregs(op, &rename);
             }
-            body.retain(|op| !matches!(op, MirOp::SfpMov { a, d } if a == d));
+            body.retain(|op| !matches!(op, Op::SfpMov { a, d } if a == d));
             return Ok(());
         }
         let (before, after) = mask_states(body);
@@ -523,8 +523,8 @@ fn allocate_body(
         // them bit-exact for both `f32` and `i32` bodies.
         body.insert(
             a,
-            MirOp::Sfpstore {
-                lreg: LReg(name),
+            Op::Sfpstore {
+                lreg: LRegId::from(name),
                 reg: tile,
                 at: 0,
                 dtype: DType::I32,
@@ -533,15 +533,15 @@ fn allocate_body(
         let after = b + 1;
         body.insert(
             after + 1,
-            MirOp::Sfpload {
-                lreg: LReg(fresh),
+            Op::Sfpload {
+                lreg: LRegId::from(fresh),
                 reg: tile,
                 at: 0,
                 dtype: DType::I32,
             },
         );
         let mut rename: BTreeMap<LReg, LReg> = BTreeMap::new();
-        rename.insert(LReg(name), LReg(fresh));
+        rename.insert(LRegId::from(name), LRegId::from(fresh));
         for op in body.iter_mut().skip(after + 2) {
             rewrite_lregs(op, &rename);
         }
@@ -552,15 +552,15 @@ fn allocate_body(
 /// moments a spill's store and reload are bit-exact, because a lane-masked
 /// `SFPSTORE` copies the enabled lanes only. `SFPENCC` resets the mask, a
 /// condition set narrows it; every other instruction leaves it alone.
-fn mask_states(body: &[MirOp]) -> (Vec<bool>, Vec<bool>) {
+fn mask_states(body: &[Op]) -> (Vec<bool>, Vec<bool>) {
     let mut full = true;
     let mut before = Vec::with_capacity(body.len());
     let mut after = Vec::with_capacity(body.len());
     for op in body {
         before.push(full);
         match *op {
-            MirOp::SfpEncc { .. } => full = true,
-            MirOp::SfpSetcc { .. } => full = false,
+            Op::SfpEncc { .. } => full = true,
+            Op::SfpSetcc { .. } => full = false,
             _ => {}
         }
         after.push(full);
@@ -711,8 +711,8 @@ fn split_at_pressure(
 /// One register's live range over the machine order: the first op that writes
 /// it and the last op that touches it.
 fn ranges<Id: Copy + Ord + std::hash::Hash>(
-    m: &MachineKernel,
-    mut touched: impl FnMut(&MirOp) -> Vec<(Id, bool)>,
+    m: &Kernel,
+    mut touched: impl FnMut(&Op) -> Vec<(Id, bool)>,
 ) -> BTreeMap<Id, (usize, usize)> {
     let mut live: BTreeMap<Id, (usize, usize)> = BTreeMap::new();
     for (at, (_, op)) in m.iter().enumerate() {
@@ -726,27 +726,27 @@ fn ranges<Id: Copy + Ord + std::hash::Hash>(
 }
 
 /// The `Dst` registers an op touches: the register and whether it writes.
-fn dst_touches(op: &MirOp) -> Vec<(Dst, bool)> {
+fn dst_touches(op: &Op) -> Vec<(Dst, bool)> {
     match *op {
-        MirOp::Sfpload { reg, .. } => vec![(reg, false)],
-        MirOp::Sfpstore { reg, .. } => vec![(reg, true)],
-        MirOp::Setdst { reg } => vec![(reg, true)],
+        Op::Sfpload { reg, .. } => vec![(reg, false)],
+        Op::Sfpstore { reg, .. } => vec![(reg, true)],
+        Op::Setdst { reg } => vec![(reg, true)],
         // The Matrix Unit's base for the `MOP` that follows: it writes the
         // tile, so it counts as a write of the register it names. Without this
         // the MOP's accumulator had no name on the math side at all and its
         // live range ended at the fill.
-        MirOp::SetDstTarget { reg } => vec![(reg, true)],
+        Op::SetDstTarget { reg } => vec![(reg, true)],
         // A half-bank clear names the region's first slot so the rename moves
         // with the block; the clear itself is a write of the whole half.
-        MirOp::ZeroaccHalf { reg } => vec![(reg, true)],
-        MirOp::Mvmul { reg, .. } => vec![(reg, true)],
-        MirOp::Elw { reg, .. }
-        | MirOp::Gapool { reg, .. }
-        | MirOp::Gmpool { reg, .. }
-        | MirOp::Mova2d { reg, .. }
-        | MirOp::Movb2d { reg, .. } => vec![(reg, true)],
-        MirOp::Movd2b { reg, .. } => vec![(reg, false)],
-        MirOp::SetPackOffset { reg, .. } => vec![(reg, false)],
+        Op::ZeroaccHalf { reg } => vec![(reg, true)],
+        Op::Mvmul { reg, .. } => vec![(reg, true)],
+        Op::Elw { reg, .. }
+        | Op::Gapool { reg, .. }
+        | Op::Gmpool { reg, .. }
+        | Op::Mova2d { reg, .. }
+        | Op::Movb2d { reg, .. } => vec![(reg, true)],
+        Op::Movd2b { reg, .. } => vec![(reg, false)],
+        Op::SetPackOffset { reg, .. } => vec![(reg, false)],
         _ => Vec::new(),
     }
 }
@@ -754,7 +754,7 @@ fn dst_touches(op: &MirOp) -> Vec<(Dst, bool)> {
 /// The loop bodies of the machine order, one span per IR loop: the n-th loop a
 /// role opens is the n-th loop every other role opens, the same pairing
 /// `optimize::reg_sync` uses for its semaphores.
-fn loop_spans(m: &MachineKernel) -> Result<Vec<(usize, usize)>, ttStatus> {
+fn loop_spans(m: &Kernel) -> Result<Vec<(usize, usize)>, ttStatus> {
     let slot = |role: Core| match role {
         Core::Unpack => Some(0),
         Core::Math => Some(1),
@@ -769,7 +769,7 @@ fn loop_spans(m: &MachineKernel) -> Result<Vec<(usize, usize)>, ttStatus> {
             continue;
         };
         match op {
-            MirOp::Loop { .. } | MirOp::LoopReg { .. } => {
+            Op::Loop { .. } | Op::LoopReg { .. } => {
                 let ordinal = opened[r];
                 opened[r] += 1;
                 stacks[r].push(ordinal);
@@ -779,7 +779,7 @@ fn loop_spans(m: &MachineKernel) -> Result<Vec<(usize, usize)>, ttStatus> {
                     spans[ordinal].0 = spans[ordinal].0.min(at);
                 }
             }
-            MirOp::EndLoop => {
+            Op::EndLoop => {
                 let Some(ordinal) = stacks[r].pop() else {
                     return Err(crate::status::internal_bug(
                         "alloc: an end-of-loop has no open loop",
@@ -806,7 +806,7 @@ fn loop_spans(m: &MachineKernel) -> Result<Vec<(usize, usize)>, ttStatus> {
 ///
 /// The slab is rebuilt so that its ids *are* the physical registers; `alloc` is
 /// the only step that makes a `Dst` id mean a hardware register.
-fn alloc_dsts(m: &mut MachineKernel) -> Result<(), ttStatus> {
+fn alloc_dsts(m: &mut Kernel) -> Result<(), ttStatus> {
     // The packer-drained extension below can push a tight body past the eight
     // `Dst` slots. It only *adds* safety for the cross-role unpack replay (C9);
     // a body it does not fit keeps the previous plan, so try it first and fall
@@ -823,7 +823,7 @@ fn alloc_dsts(m: &mut MachineKernel) -> Result<(), ttStatus> {
     }
 }
 
-fn alloc_dsts_inner(m: &mut MachineKernel, extend_packer_drained: bool) -> Result<(), ttStatus> {
+fn alloc_dsts_inner(m: &mut Kernel, extend_packer_drained: bool) -> Result<(), ttStatus> {
     let (mut segments, refs) = dst_segments(m);
     // A value that stays live across a loop's back edge is live on every trip,
     // not just the one body the linear order can see: the back edge re-executes
@@ -862,7 +862,7 @@ fn alloc_dsts_inner(m: &mut MachineKernel, extend_packer_drained: bool) -> Resul
             if !(*start <= *first && *first <= *end)
                 || !matches!(
                     m.entry_at(*last),
-                    Some((Core::Pack, MirOp::SetPackOffset { .. }))
+                    Some((Core::Pack, Op::SetPackOffset { .. }))
                 )
             {
                 continue;
@@ -881,10 +881,8 @@ fn alloc_dsts_inner(m: &mut MachineKernel, extend_packer_drained: bool) -> Resul
                 .find(|&at| {
                     let (role, op) = m.at_index(at);
                     match op {
-                        MirOp::Setdst { .. } => role == Core::Unpack,
-                        MirOp::Sfpstore { reg: r, .. } | MirOp::Mvmul { reg: r, .. } => {
-                            *r == reg
-                        }
+                        Op::Setdst { .. } => role == Core::Unpack,
+                        Op::Sfpstore { reg: r, .. } | Op::Mvmul { reg: r, .. } => *r == reg,
                         _ => false,
                     }
                 });
@@ -908,7 +906,7 @@ fn alloc_dsts_inner(m: &mut MachineKernel, extend_packer_drained: bool) -> Resul
         let unpacks: Vec<usize> = (*start..=*end)
             .filter(|&at| {
                 let (role, op) = m.at_index(at);
-                role == Core::Unpack && matches!(op, MirOp::Setdst { .. })
+                role == Core::Unpack && matches!(op, Op::Setdst { .. })
             })
             .collect();
         let mut next_unpack: BTreeMap<usize, usize> = BTreeMap::new();
@@ -919,10 +917,7 @@ fn alloc_dsts_inner(m: &mut MachineKernel, extend_packer_drained: bool) -> Resul
             if !(*start <= *first && *first <= *end) {
                 continue;
             }
-            if !matches!(
-                m.entry_at(*first),
-                Some((Core::Unpack, MirOp::Setdst { .. }))
-            ) {
+            if !matches!(m.entry_at(*first), Some((Core::Unpack, Op::Setdst { .. }))) {
                 continue;
             }
             if let Some(next) = next_unpack.get(first) {
@@ -1026,7 +1021,7 @@ fn alloc_dsts_inner(m: &mut MachineKernel, extend_packer_drained: bool) -> Resul
         };
         ends[slot] = Some(last);
         slot_shape[slot] = this_shape;
-        slot_of.insert(segment, Dst(slot as u16));
+        slot_of.insert(segment, DstId::from(slot as u16));
     }
 
     // Rewriting needs the segment a *read* sees, which is the segment its most
@@ -1121,9 +1116,7 @@ fn alloc_dsts_inner(m: &mut MachineKernel, extend_packer_drained: bool) -> Resul
 ///
 /// Returns the segment ranges, and for every op the segment each `Dst` it names
 /// belongs to, in the order the ops name them.
-fn dst_segments(
-    m: &MachineKernel,
-) -> (BTreeMap<usize, (Dst, usize, usize)>, Vec<Vec<(Dst, usize)>>) {
+fn dst_segments(m: &Kernel) -> (BTreeMap<usize, (Dst, usize, usize)>, Vec<Vec<(Dst, usize)>>) {
     let mut segments: BTreeMap<usize, (Dst, usize, usize)> = BTreeMap::new();
     let mut current: BTreeMap<Dst, usize> = BTreeMap::new();
     let mut read_since_write: BTreeSet<Dst> = BTreeSet::new();
@@ -1165,11 +1158,11 @@ fn dst_segments(
         // back as another stage's value (`NOTES.md` (29o-44)).
         let in_place = matches!(
             op,
-            MirOp::Mvmul { .. }
-                | MirOp::Gapool { .. }
-                | MirOp::Gmpool { .. }
-                | MirOp::Movb2d { .. }
-                | MirOp::Mova2d { .. }
+            Op::Mvmul { .. }
+                | Op::Gapool { .. }
+                | Op::Gmpool { .. }
+                | Op::Movb2d { .. }
+                | Op::Mova2d { .. }
         );
         let mut at_refs = Vec::new();
         for (reg, write) in dst_touches(op) {
@@ -1211,14 +1204,14 @@ fn dst_segments(
 }
 
 /// Assign the physical lane registers, rewriting every op that names one.
-fn alloc_lregs(m: &mut MachineKernel) -> Result<(), ttStatus> {
+fn alloc_lregs(m: &mut Kernel) -> Result<(), ttStatus> {
     let live = ranges(m, |op| {
         op.lreg_params()
             .into_iter()
             .map(|(lreg, use_)| (lreg, use_.writes()))
             .collect()
     });
-    let slots = usize::from(crate::alloc::LREGS);
+    let slots = usize::from(crate::passes::alloc::LREGS);
     // Lane registers 8 upwards are the hardware's own constants (`LREG_ZERO`
     // is 9, `LREG_ONE` 10), not allocation slots: an op that names one keeps
     // it, so a sequence can read a constant without spending a work lane.
@@ -1240,7 +1233,7 @@ fn alloc_lregs(m: &mut MachineKernel) -> Result<(), ttStatus> {
             return Err(ttStatus::TT_ERROR_LANE_REGISTER);
         };
         ends[slot] = Some(last);
-        rename.insert(id, LReg(slot as u16));
+        rename.insert(id, LRegId::from(slot as u16));
     }
 
     for at in 0..m.len() {
@@ -1257,9 +1250,9 @@ fn alloc_lregs(m: &mut MachineKernel) -> Result<(), ttStatus> {
             dtys[slot] = Some(reg.dtype);
         }
     }
-    let mut fresh = crate::slab::Slab::<LReg, crate::kernel::LReg>::new();
+    let mut fresh = crate::slab::Slab::<LRegId, crate::kernel::LRegInfo>::new();
     for (index, dtype) in dtys.into_iter().flatten().enumerate() {
-        fresh.push(crate::kernel::LReg {
+        fresh.push(crate::kernel::LRegInfo {
             dtype,
             index: index as u8,
         });
@@ -1269,32 +1262,32 @@ fn alloc_lregs(m: &mut MachineKernel) -> Result<(), ttStatus> {
 }
 
 /// Rewrite every `Dst` an op names.
-fn rewrite_dsts(op: &mut MirOp, rename: &BTreeMap<Dst, Dst>) {
+fn rewrite_dsts(op: &mut Op, rename: &BTreeMap<Dst, Dst>) {
     let map = |reg: &mut Dst| {
         if let Some(to) = rename.get(reg) {
             *reg = *to;
         }
     };
     match op {
-        MirOp::Sfpload { reg, .. }
-        | MirOp::Sfpstore { reg, .. }
-        | MirOp::Setdst { reg }
-        | MirOp::ZeroaccHalf { reg }
-        | MirOp::SetDstTarget { reg }
-        | MirOp::Mvmul { reg, .. }
-        | MirOp::Elw { reg, .. }
-        | MirOp::Gapool { reg, .. }
-        | MirOp::Gmpool { reg, .. }
-        | MirOp::Mova2d { reg, .. }
-        | MirOp::Movb2d { reg, .. }
-        | MirOp::Movd2b { reg, .. }
-        | MirOp::SetPackOffset { reg, .. } => map(reg),
+        Op::Sfpload { reg, .. }
+        | Op::Sfpstore { reg, .. }
+        | Op::Setdst { reg }
+        | Op::ZeroaccHalf { reg }
+        | Op::SetDstTarget { reg }
+        | Op::Mvmul { reg, .. }
+        | Op::Elw { reg, .. }
+        | Op::Gapool { reg, .. }
+        | Op::Gmpool { reg, .. }
+        | Op::Mova2d { reg, .. }
+        | Op::Movb2d { reg, .. }
+        | Op::Movd2b { reg, .. }
+        | Op::SetPackOffset { reg, .. } => map(reg),
         _ => {}
     }
 }
 
 /// Rewrite every lane register an op names.
-fn rewrite_lregs(op: &mut MirOp, rename: &BTreeMap<LReg, LReg>) {
+fn rewrite_lregs(op: &mut Op, rename: &BTreeMap<LReg, LReg>) {
     op.map_lregs(|reg| {
         if let Some(to) = rename.get(reg) {
             *reg = *to;
@@ -1309,7 +1302,12 @@ fn rewrite_lregs(op: &mut MirOp, rename: &BTreeMap<LReg, LReg>) {
 /// `data_base` is the first byte of this module's arena: the top of its kernel
 /// config block, which is [`tt_isa::arch::blackhole::l1::DATA`]`.base` unless
 /// the programs needed more than the reserved block.
-pub fn plan_cbs(m: &mut MachineKernel, data_base: u32) -> Result<(), ttStatus> {
+impl Kernel {
+    pub fn plan_cbs(&mut self, data_base: u32) -> Result<(), ttStatus> {
+        plan_cbs_of(self, data_base)
+    }
+}
+fn plan_cbs_of(m: &mut Kernel, data_base: u32) -> Result<(), ttStatus> {
     let mut at = data_base;
     let mut infos: Vec<(Cb, CbInfo)> = m.cbs.iter().map(|(id, info)| (id, *info)).collect();
     infos.sort_by_key(|(id, _)| *id);
@@ -1354,7 +1352,7 @@ pub fn plan_cbs(m: &mut MachineKernel, data_base: u32) -> Result<(), ttStatus> {
     let mcast = end.div_ceil(ALIGN) * ALIGN;
     let sites = u32::try_from(m.mcast.len()).map_err(|_| ttStatus::TT_ERROR_L1_OVERFLOW)?;
     let mcast_end = sites
-        .checked_mul(crate::mir::McastSite::BYTES)
+        .checked_mul(crate::kernel::McastSite::BYTES)
         .and_then(|bytes| mcast.checked_add(bytes))
         .ok_or(ttStatus::TT_ERROR_L1_OVERFLOW)?;
     if u64::from(mcast_end) > tt_isa::arch::blackhole::l1::DATA.end {
@@ -1363,7 +1361,7 @@ pub fn plan_cbs(m: &mut MachineKernel, data_base: u32) -> Result<(), ttStatus> {
         return Err(ttStatus::TT_ERROR_L1_ARENA);
     }
     for (i, site) in m.mcast.iter_mut().enumerate() {
-        site.base = mcast + (i as u32) * crate::mir::McastSite::BYTES;
+        site.base = mcast + (i as u32) * crate::kernel::McastSite::BYTES;
     }
     // The coordinate table follows the sites: one packed NoC coordinate per
     // logical `(x, y)`, indexed `y * COORD_COLUMNS + x`. A harvested chip's
@@ -1374,7 +1372,7 @@ pub fn plan_cbs(m: &mut MachineKernel, data_base: u32) -> Result<(), ttStatus> {
     // grid in the launch message and this table, so the host never sends a
     // worker list.
     let at = mcast_end.div_ceil(ALIGN) * ALIGN;
-    let bytes = crate::mir::COORDS_WORDS as u32 * 4;
+    let bytes = crate::kernel::COORDS_WORDS as u32 * 4;
     let arena_end = at
         .checked_add(bytes)
         .ok_or(ttStatus::TT_ERROR_L1_OVERFLOW)?;
@@ -1390,7 +1388,7 @@ pub fn plan_cbs(m: &mut MachineKernel, data_base: u32) -> Result<(), ttStatus> {
     // arena reserves the whole l1_semaphore here because the edges are not known
     // until after this plan.
     let l1_sems = arena_end.div_ceil(ALIGN) * ALIGN;
-    let l1_bytes = u32::from(crate::lower::L1_SEMS) * 4;
+    let l1_bytes = u32::from(crate::passes::lower::L1_SEMS) * 4;
     let l1_end = l1_sems
         .checked_add(l1_bytes)
         .ok_or(ttStatus::TT_ERROR_L1_OVERFLOW)?;
@@ -1433,8 +1431,8 @@ pub fn plan_cbs(m: &mut MachineKernel, data_base: u32) -> Result<(), ttStatus> {
 /// nothing is placed after the l1_semaphore, so its end is the boundary between the
 /// module's own bytes and the tile's free L1. L1 above it belongs to no module
 /// and is where a host-DMA transfer stages ([`staging_base`]).
-pub fn plan_end(m: &MachineKernel) -> u32 {
-    m.l1_sem_base + u32::from(crate::lower::L1_SEMS) * 4
+pub fn plan_end(m: &Kernel) -> u32 {
+    m.l1_sem_base + u32::from(crate::passes::lower::L1_SEMS) * 4
 }
 
 /// The first byte a module's host-DMA staging may occupy: the plan's end,
@@ -1452,7 +1450,7 @@ pub fn staging_base(planned_end: u32) -> u64 {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::mir::Core;
+    use crate::kernel::Core;
 
     /// The program header every activation test shares; `OP` is the chain.
     fn activation(op: &str) -> String {
@@ -1544,31 +1542,40 @@ copy 32,32 %out [0] = %bo [0]
 %r = sub %pos %t";
 
     /// One program through the same machine passes `compile` runs.
-    fn lowered(text: &str) -> MachineKernel {
-        let k = crate::ir::Kernel::parse(text).expect("the program parses");
+    fn lowered(text: &str) -> Kernel {
+        let k = crate::kernel::Kernel::parse(text).expect("the program parses");
         k.verify().expect("the program verifies");
-        let k = crate::unfold::unfold(&k).expect("the unfold");
-        let mut k = crate::mover::add_movers(&k).expect("the movers");
+        let k = {
+            let mut __k = k.clone();
+            __k.unfold().expect("the unfold");
+            __k
+        };
+        let mut k = {
+            let mut __k = k.clone();
+            __k.add_movers().expect("the movers");
+            __k
+        };
         k.sync_cbs().expect("the cbs");
         k.verify().expect("the moved program verifies");
-        let mut m = k.lower().expect("the lowering");
-        fuse_bodies(&mut m).expect("the fusion");
-        crate::optimize::reg_sync(&mut m).expect("the semaphores");
-        crate::optimize::fuse(&mut m);
+        k.lower().expect("the lowering");
+        let mut m = k;
+        m.fuse_bodies().expect("the fusion");
+        m.reg_sync().expect("the semaphores");
+        m.fuse();
         m.alloc().expect("the registers fit");
         m
     }
 
     /// The row-body traffic of one core: repeats, lane loads, lane stores.
-    fn traffic(m: &MachineKernel, core: Core) -> (usize, usize, usize) {
+    fn traffic(m: &Kernel, core: Core) -> (usize, usize, usize) {
         let mut repeats = 0;
         let mut loads = 0;
         let mut stores = 0;
         for op in m.stream(core) {
             match op {
-                MirOp::Repeat { .. } => repeats += 1,
-                MirOp::Sfpload { .. } => loads += 1,
-                MirOp::Sfpstore { .. } => stores += 1,
+                Op::Repeat { .. } => repeats += 1,
+                Op::Sfpload { .. } => loads += 1,
+                Op::Sfpstore { .. } => stores += 1,
                 _ => {}
             }
         }
@@ -1591,8 +1598,8 @@ copy 32,32 %out [0] = %bo [0]
                 "%b{i} = buffer f32 32,256\n%o{i} = buffer f32 32,256\ncopy 32,32 %b{i} [0] = %in [{i}]\nload 32,32 %x{i} = %b{i} [0]\n%y{i} = neg %x{i}\nstore 32,32 %o{i} [0] = %y{i}\ncopy 32,32 %out [{i}] = %o{i} [0]\n"
             ));
         }
-        let k = crate::ir::Kernel::parse(&text).expect("parses");
-        let err = crate::compile::compile(&k, crate::mir::Target::Blackhole)
+        let k = crate::kernel::Kernel::parse(&text).expect("parses");
+        let err = crate::compile::compile(&k, crate::kernel::Target::Blackhole)
             .expect_err("an arena overfill must refuse");
         eprintln!("arena overfill refuses: {err}");
         assert_eq!(err, crate::status::ttStatus::TT_ERROR_L1_ARENA);
@@ -1616,8 +1623,8 @@ copy 32,32 %out [0] = %bo [0]
                 "%b{i} = buffer f32 1,32\n%o{i} = buffer f32 1,32\ncopy 1,32 %b{i} [0] = %in [{i}]\nload 1,32 %x{i} = %b{i} [0]\n%y{i} = neg %x{i}\nstore 1,32 %o{i} [0] = %y{i}\ncopy 1,32 %out [{i}] = %o{i} [0]\n"
             ));
         }
-        let k = crate::ir::Kernel::parse(&text).expect("parses");
-        let err = crate::compile::compile(&k, crate::mir::Target::Blackhole)
+        let k = crate::kernel::Kernel::parse(&text).expect("parses");
+        let err = crate::compile::compile(&k, crate::kernel::Target::Blackhole)
             .expect_err("overrunning the interface table must refuse");
         eprintln!("interface-table overrun refuses: {err}");
     }
@@ -1641,8 +1648,8 @@ copy 32,32 %out [0] = %bo [0]
         text.push_str(
             "%bo = buffer f32 32,32\nstore 32,32 %bo [0] = %s9\ncopy 32,32 %out [0] = %bo [0]\n",
         );
-        let k = crate::ir::Kernel::parse(&text).expect("parses");
-        let err = crate::compile::compile(&k, crate::mir::Target::Blackhole)
+        let k = crate::kernel::Kernel::parse(&text).expect("parses");
+        let err = crate::compile::compile(&k, crate::kernel::Target::Blackhole)
             .expect_err("ten live tiles in eight slots must refuse");
         eprintln!("dst-live overrun refuses: {err}");
         assert_eq!(err, crate::status::ttStatus::TT_ERROR_DST_SLOTS_EXHAUSTED);
@@ -1671,47 +1678,47 @@ copy 32,32 %out [0] = %bo [0]
     /// is merely live through the peak, not used there, and the body fits.
     #[test]
     fn a_body_over_eight_lanes_spills_through_a_dst() {
-        let mut m = MachineKernel::default();
+        let mut m = Kernel::default();
         m.dst_is_16_bit = false;
-        let mut body: Vec<MirOp> = Vec::new();
+        let mut body: Vec<Op> = Vec::new();
         for i in 0..9u16 {
-            body.push(MirOp::LaneConst {
-                lreg: LReg(VIRTUAL + i),
+            body.push(Op::LaneConst {
+                lreg: LRegId(VIRTUAL + i),
                 bits: u32::from(i),
             });
         }
-        body.push(MirOp::SfpMad {
+        body.push(Op::SfpMad {
             mod1: 0,
-            a: LReg(VIRTUAL),
-            b: LReg(VIRTUAL + 1),
-            c: LReg(VIRTUAL + 2),
-            d: LReg(VIRTUAL + 3),
+            a: LRegId(VIRTUAL),
+            b: LRegId(VIRTUAL + 1),
+            c: LRegId(VIRTUAL + 2),
+            d: LRegId(VIRTUAL + 3),
         });
-        body.push(MirOp::SfpMad {
+        body.push(Op::SfpMad {
             mod1: 0,
-            a: LReg(VIRTUAL + 4),
-            b: LReg(VIRTUAL + 5),
-            c: LReg(VIRTUAL + 6),
-            d: LReg(VIRTUAL + 7),
+            a: LRegId(VIRTUAL + 4),
+            b: LRegId(VIRTUAL + 5),
+            c: LRegId(VIRTUAL + 6),
+            d: LRegId(VIRTUAL + 7),
         });
-        body.push(MirOp::BinarySfp {
-            op: crate::mir::BinarySfpOp::Add,
-            a: LReg(VIRTUAL + 8),
-            b: LReg(VIRTUAL),
-            d: LReg(VIRTUAL + 9),
+        body.push(Op::BinarySfp {
+            op: crate::kernel::BinarySfpOp::Add,
+            a: LRegId(VIRTUAL + 8),
+            b: LRegId(VIRTUAL),
+            d: LRegId(VIRTUAL + 9),
         });
         allocate_body(&mut m, &mut body, DType::F32).expect("the spill makes it fit");
         assert_eq!(usize::from(m.dsts.len()), 1, "one spill tile");
         assert_eq!(
             body.iter()
-                .filter(|op| matches!(op, MirOp::Sfpstore { .. }))
+                .filter(|op| matches!(op, Op::Sfpstore { .. }))
                 .count(),
             1,
             "one store per spilled value: {body:?}"
         );
         assert_eq!(
             body.iter()
-                .filter(|op| matches!(op, MirOp::Sfpload { .. }))
+                .filter(|op| matches!(op, Op::Sfpload { .. }))
                 .count(),
             1,
             "one reload per spilled value: {body:?}"
@@ -1731,7 +1738,7 @@ copy 32,32 %out [0] = %bo [0]
     /// Two values that do not overlap share one physical register.
     #[test]
     fn two_disjoint_ranges_share_a_register() {
-        let mut m = MachineKernel::default();
+        let mut m = Kernel::default();
         let a = m.dsts.push(DstInfo {
             dtype: DType::F32,
             shape: [32, 32],
@@ -1745,8 +1752,8 @@ copy 32,32 %out [0] = %bo [0]
         assert_ne!(a, b);
         m.push(
             Core::Math,
-            MirOp::Sfpstore {
-                lreg: LReg(0),
+            Op::Sfpstore {
+                lreg: LRegId(0),
                 reg: a,
                 at: 0,
                 dtype: DType::F32,
@@ -1754,8 +1761,8 @@ copy 32,32 %out [0] = %bo [0]
         );
         m.push(
             Core::Math,
-            MirOp::Sfpload {
-                lreg: LReg(0),
+            Op::Sfpload {
+                lreg: LRegId(0),
                 reg: a,
                 at: 0,
                 dtype: DType::F32,
@@ -1763,14 +1770,14 @@ copy 32,32 %out [0] = %bo [0]
         );
         m.push(
             Core::Math,
-            MirOp::Sfpstore {
-                lreg: LReg(0),
+            Op::Sfpstore {
+                lreg: LRegId(0),
                 reg: b,
                 at: 0,
                 dtype: DType::F32,
             },
         );
-        alloc(&mut m).expect("they fit");
+        m.alloc().expect("they fit");
         assert_eq!(usize::from(m.dsts.len()), 1);
         assert_eq!(
             m.dsts.iter().next().expect("one register").1.shape,
@@ -1788,14 +1795,14 @@ copy 32,32 %out [0] = %bo [0]
     /// (`NOTES.md` (29o-44)) is the loop-body shape where that happened.
     #[test]
     fn an_in_place_transpose_is_one_dst_lifetime_and_one_slot() {
-        let mut m = MachineKernel::default();
+        let mut m = Kernel::default();
         let tile = m.dsts.push(DstInfo {
             dtype: DType::F32,
             shape: [32, 32],
             row: 0,
         });
-        m.push(Core::Math, MirOp::Loop { count: 1 });
-        m.push(Core::Unpack, MirOp::Setdst { reg: tile });
+        m.push(Core::Math, Op::Loop { count: 1 });
+        m.push(Core::Unpack, Op::Setdst { reg: tile });
         // A second unpack write in the body, so a slot freed inside the body
         // is not simply the answer.
         let other = m.dsts.push(DstInfo {
@@ -1803,12 +1810,12 @@ copy 32,32 %out [0] = %bo [0]
             shape: [32, 32],
             row: 0,
         });
-        m.push(Core::Unpack, MirOp::Setdst { reg: other });
+        m.push(Core::Unpack, Op::Setdst { reg: other });
         for face in 0..4u32 {
             for i in 0..4u32 {
                 m.push(
                     Core::Math,
-                    MirOp::Movd2b {
+                    Op::Movd2b {
                         use_dst32b_lo: true,
                         src_row: 16 + 4 * i,
                         addr_mod: 1,
@@ -1819,11 +1826,11 @@ copy 32,32 %out [0] = %bo [0]
                     },
                 );
             }
-            m.push(Core::Math, MirOp::Trnspsrcb);
+            m.push(Core::Math, Op::Trnspsrcb);
             for i in 0..4u32 {
                 m.push(
                     Core::Math,
-                    MirOp::Movd2b {
+                    Op::Movd2b {
                         use_dst32b_lo: false,
                         src_row: 16 + 4 * i,
                         addr_mod: 1,
@@ -1837,7 +1844,7 @@ copy 32,32 %out [0] = %bo [0]
             for i in 0..4u32 {
                 m.push(
                     Core::Math,
-                    MirOp::Movb2d {
+                    Op::Movb2d {
                         use_dst32b_lo: false,
                         src_row: 16 + 4 * i,
                         addr_mod: 1,
@@ -1852,7 +1859,7 @@ copy 32,32 %out [0] = %bo [0]
         for band in 0..8u32 {
             m.push(
                 Core::Math,
-                MirOp::Mova2d {
+                Op::Mova2d {
                     use_dst32b_lo: true,
                     src_row: 8 * band,
                     addr_mod: 1,
@@ -1862,7 +1869,7 @@ copy 32,32 %out [0] = %bo [0]
                 },
             );
         }
-        m.push(Core::Math, MirOp::EndLoop);
+        m.push(Core::Math, Op::EndLoop);
         let (segments, refs) = dst_segments(&m);
         let in_place: Vec<usize> = refs
             .iter()
@@ -1870,9 +1877,9 @@ copy 32,32 %out [0] = %bo [0]
             .filter(|(_, (_, op))| {
                 matches!(
                     op,
-                    MirOp::Movd2b { reg, .. }
-                        | MirOp::Movb2d { reg, .. }
-                        | MirOp::Mova2d { reg, .. }
+                    Op::Movd2b { reg, .. }
+                        | Op::Movb2d { reg, .. }
+                        | Op::Mova2d { reg, .. }
                         if *reg == tile
                 )
             })
@@ -1885,14 +1892,13 @@ copy 32,32 %out [0] = %bo [0]
             "the in-place transpose is {} lifetimes: {segments:?}",
             distinct.len()
         );
-        alloc(&mut m).expect("two tiles fit");
+        m.alloc().expect("two tiles fit");
         let transpose_slots: BTreeSet<u16> = m
-            
             .iter()
             .filter_map(|(_, op)| match op {
-                MirOp::Movd2b { reg, .. }
-                | MirOp::Movb2d { reg, .. }
-                | MirOp::Mova2d { reg, .. } => Some(reg.0),
+                Op::Movd2b { reg, .. } | Op::Movb2d { reg, .. } | Op::Mova2d { reg, .. } => {
+                    Some(reg.0)
+                }
                 _ => None,
             })
             .collect();

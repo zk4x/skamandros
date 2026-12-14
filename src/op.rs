@@ -9,7 +9,8 @@
 //! phase an op is in: a virtual one is a program the lowering has not
 //! reached, a machine one is what a role runs.
 
-use crate::ir::{BOp, DType, Dim, Span, UOp};
+use crate::dtype::{BOp, UOp};
+use crate::dtype::{DType, Dim, Span, span_operands};
 use crate::kernel::{CbId, DstId, LRegId, OpId, ShapeId};
 
 /// Which part of `SrcB` the FPU broadcasts to every row of `SrcA`'s face.
@@ -116,7 +117,11 @@ pub enum Op {
     /// `SFPLOADI` twice: the two halves of `bits` into every lane of `lreg`.
     LaneConst { lreg: LRegId, bits: u32 },
     /// One unary SFPU instruction; the operand is a lane register.
-    UnarySfp { op: UnarySfpOp, a: LRegId, d: LRegId },
+    UnarySfp {
+        op: UnarySfpOp,
+        a: LRegId,
+        d: LRegId,
+    },
     /// One binary SFPU instruction; both operands are lane registers.
     BinarySfp {
         op: BinarySfpOp,
@@ -241,11 +246,7 @@ pub enum Op {
     /// from tt-metal (`llk_unpack_AB_matmul.h:99`, the MOP's recorded
     /// `TTI_UNPACR`). The counters and the configured bank are the ones the
     /// last `Setadcx`/`Setadczw`/`UnpackConfig` left.
-    UnpacrWord {
-        unit: u8,
-        flip: bool,
-        addr_mode: u8,
-    },
+    UnpacrWord { unit: u8, flip: bool, addr_mode: u8 },
     /// `UNPACR_NOP` with `SET_DVALID` and `UNP_ZEROSRC`: tt-metal's
     /// `_llk_unpack_set_srcb_dummy_valid_` (`llk_unpack_common.h:339`), which
     /// publishes `unit`'s source bank as valid without reading L1, so the math
@@ -725,7 +726,7 @@ pub enum Op {
     /// carries (the shape `0` in the text form). Its shape is the empty one.
     Variable { dtype: DType },
     /// A CB cb in L1: a page shape and the number of pages. Its CB id is its
-    /// own `OpId`; the machine side names the cb by [`crate::mir::Cb`].
+    /// own `OpId`; the machine side names the cb by [`crate::kernel::Cb`].
     Cb {
         dtype: DType,
         /// One page's shape: a tile, a row or a column.
@@ -996,4 +997,249 @@ pub enum Op {
     PackLock,
     /// The packer hands `Dst` back to the math thread.
     PackUnlock,
+}
+
+// ---- operand accessors ----
+
+impl Op {
+    /// The `idx`-th operand, in the order [`Op::parameters`] walks them.
+    pub fn param_at(&self, idx: usize) -> Option<OpId> {
+        match *self {
+            Op::Const { .. }
+            | Op::Variable { .. }
+            | Op::Cb { .. }
+            | Op::Acc { .. }
+            | Op::EndLoop
+            | Op::EndReader
+            | Op::EndCompute
+            | Op::MathLock
+            | Op::MathUnlock
+            | Op::PackLock
+            | Op::PackUnlock
+            | Op::GridCoord { .. } => None,
+            Op::Shape(_) => None,
+            Op::Param { shape, .. } => [shape].get(idx).copied(),
+            Op::Grid { x, y } => [x, y].get(idx).copied(),
+            Op::VirtLoop { bound, .. } => [bound].get(idx).copied(),
+            Op::Copy {
+                dst,
+                src,
+                dst_offset,
+                src_offset,
+                span,
+                ..
+            } => {
+                let p = span_operands(span);
+                [
+                    Some(dst),
+                    Some(src),
+                    Some(dst_offset),
+                    Some(src_offset),
+                    p[0],
+                    p[1],
+                    p[2],
+                    p[3],
+                ]
+                .get(idx)
+                .copied()
+                .flatten()
+            }
+            // The coordinates a span names are values like any other, so they
+            // are walked in field order after the buffer.
+            Op::Expand {
+                src,
+                offset,
+                pages,
+                span,
+                from,
+            }
+            | Op::ExpandPull {
+                src,
+                offset,
+                pages,
+                span,
+                from,
+            } => {
+                let s = span_operands(span);
+                let f = span_operands(from);
+                [
+                    Some(src),
+                    Some(offset),
+                    Some(pages),
+                    s[0],
+                    s[1],
+                    s[2],
+                    s[3],
+                    f[0],
+                    f[1],
+                    f[2],
+                    f[3],
+                ]
+                .get(idx)
+                .copied()
+                .flatten()
+            }
+            Op::Roll { src, span, by } => {
+                let s = span_operands(span);
+                [Some(src), Some(by[0]), Some(by[1]), s[0], s[1], s[2], s[3]]
+                    .get(idx)
+                    .copied()
+                    .flatten()
+            }
+            Op::Load {
+                buffer,
+                offset,
+                into,
+                ..
+            } => [buffer, offset].get(idx).copied().or_else(|| {
+                // The seeded accumulator is an operand too: the load writes it,
+                // so a pass that asks what a value's users are must see this
+                // one.
+                if idx == 2 { into } else { None }
+            }),
+            Op::Store {
+                src,
+                buffer,
+                offset,
+                ..
+            } => [src, buffer, offset].get(idx).copied(),
+            Op::FillCb { cb, value } => [cb, value].get(idx).copied(),
+            Op::Cast { src, .. } | Op::Bitcast { src, .. } | Op::Unary { a: src, .. } => {
+                [src].get(idx).copied()
+            }
+            Op::Transpose { src } => [src].get(idx).copied(),
+            Op::Binary { a, b, .. } => [a, b].get(idx).copied(),
+            Op::AccBinary { acc, x, .. } => [acc, x].get(idx).copied(),
+            Op::Select {
+                cond,
+                if_true,
+                if_false,
+            } => [cond, if_true, if_false].get(idx).copied(),
+            Op::Matmul { acc, a, b, .. } => [acc, a, b].get(idx).copied(),
+            Op::Sum { acc, x, s } => [acc, x, s].get(idx).copied(),
+            Op::Max { acc, x, s } => [acc, x, s].get(idx).copied(),
+            Op::Wait { cb, .. }
+            | Op::Reserve { cb, .. }
+            | Op::Push { cb, .. }
+            | Op::Pop { cb, .. } => [cb].get(idx).copied(),
+            _ => None,
+        }
+    }
+
+    /// The operands this op reads, in program order.
+    pub fn parameters(&self) -> Params<'_> {
+        Params { op: self, idx: 0 }
+    }
+
+    /// The mutable counterpart of [`Op::parameters`], for a pass that rewrites
+    /// operands (the allocator's reuse step).
+    pub fn parameters_mut(&mut self) -> ParamsMut<'_> {
+        match self {
+            Op::Const { .. }
+            | Op::Variable { .. }
+            | Op::Cb { .. }
+            | Op::Acc { .. }
+            | Op::EndLoop
+            | Op::EndReader
+            | Op::EndCompute
+            | Op::MathLock
+            | Op::MathUnlock
+            | Op::PackLock
+            | Op::PackUnlock
+            | Op::GridCoord { .. } => ParamsMut::Empty,
+            Op::Shape(_) => ParamsMut::Empty,
+            Op::Param { shape, .. } => ParamsMut::One(Some(shape)),
+            Op::Grid { x, y } => ParamsMut::Two(Some(x), Some(y)),
+            Op::VirtLoop { bound, .. } => ParamsMut::One(Some(bound)),
+            Op::Copy {
+                dst,
+                src,
+                dst_offset,
+                src_offset,
+                ..
+            } => ParamsMut::Four([dst, src, dst_offset, src_offset].into_iter()),
+            // A collective's span coordinates are names, not operands: the reuse
+            // pass renames buffers, and nothing here may be rebound.
+            Op::Expand { .. } | Op::ExpandPull { .. } | Op::Roll { .. } => ParamsMut::Empty,
+            Op::Load {
+                buffer,
+                offset,
+                into,
+                ..
+            } => ParamsMut::Three(Some(buffer), Some(offset), into.as_mut()),
+            Op::Store {
+                src,
+                buffer,
+                offset,
+                ..
+            } => ParamsMut::Three(Some(src), Some(buffer), Some(offset)),
+            Op::FillCb { cb, value } => ParamsMut::Two(Some(cb), Some(value)),
+            Op::Cast { src, .. } | Op::Bitcast { src, .. } | Op::Unary { a: src, .. } => {
+                ParamsMut::One(Some(src))
+            }
+            Op::Transpose { src } => ParamsMut::One(Some(src)),
+            Op::Binary { a, b, .. } => ParamsMut::Two(Some(a), Some(b)),
+            Op::AccBinary { acc, x, .. } => ParamsMut::Two(Some(acc), Some(x)),
+            Op::Select {
+                cond,
+                if_true,
+                if_false,
+            } => ParamsMut::Three(Some(cond), Some(if_true), Some(if_false)),
+            Op::Matmul { acc, a, b, .. } => ParamsMut::Three(Some(acc), Some(a), Some(b)),
+            Op::Sum { acc, x, s } => ParamsMut::Three(Some(acc), Some(x), Some(s)),
+            Op::Max { acc, x, s } => ParamsMut::Three(Some(acc), Some(x), Some(s)),
+            Op::Wait { cb, .. }
+            | Op::Reserve { cb, .. }
+            | Op::Push { cb, .. }
+            | Op::Pop { cb, .. } => ParamsMut::One(Some(cb)),
+            _ => ParamsMut::Empty,
+        }
+    }
+}
+
+// ---- the operand walk ----
+
+pub struct Params<'a> {
+    op: &'a Op,
+    idx: usize,
+}
+
+impl Iterator for Params<'_> {
+    type Item = OpId;
+
+    fn next(&mut self) -> Option<OpId> {
+        let param = self.op.param_at(self.idx)?;
+        self.idx += 1;
+        Some(param)
+    }
+}
+
+/// [`Op::parameters_mut`]: the mutable operand lists. Each arm splits the
+/// `&mut Op` once into disjoint fields, so no operand is borrowable twice.
+pub enum ParamsMut<'a> {
+    Empty,
+    One(Option<&'a mut OpId>),
+    Two(Option<&'a mut OpId>, Option<&'a mut OpId>),
+    Three(
+        Option<&'a mut OpId>,
+        Option<&'a mut OpId>,
+        Option<&'a mut OpId>,
+    ),
+    Four(std::array::IntoIter<&'a mut OpId, 4>),
+    Slice(std::slice::IterMut<'a, OpId>),
+}
+
+impl<'a> Iterator for ParamsMut<'a> {
+    type Item = &'a mut OpId;
+
+    fn next(&mut self) -> Option<&'a mut OpId> {
+        match self {
+            ParamsMut::Empty => None,
+            ParamsMut::One(a) => a.take(),
+            ParamsMut::Two(a, b) => a.take().or_else(|| b.take()),
+            ParamsMut::Three(a, b, c) => a.take().or_else(|| b.take()).or_else(|| c.take()),
+            ParamsMut::Four(it) => it.next(),
+            ParamsMut::Slice(it) => it.next(),
+        }
+    }
 }

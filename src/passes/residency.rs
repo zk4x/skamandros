@@ -29,25 +29,28 @@
 
 use std::collections::BTreeMap;
 
-use crate::ir::{Kernel, Op, OpId};
+use crate::kernel::{Kernel, OpId, OpKind};
+use crate::op::Op;
 use crate::status::ttStatus;
 
 /// Plan and apply the resident copies. Runs on the `add_movers` program,
 /// before `sync_cbs` places circular-buffer operations.
-pub fn reside(k: &mut Kernel) -> Result<(), ttStatus> {
-    let plans = plan(k);
-    if std::env::var_os("SKAM_RESIDENCY").is_some() {
-        for plan in &plans {
-            eprintln!(
-                "residency: buffer {} slot {} serves {} chunk reads in one generation: {} private copies",
-                plan.buffer.0,
-                plan.slot,
-                plan.loads.len(),
-                plan.loads.len() - 1,
-            );
+impl Kernel {
+    pub fn reside(&mut self) -> Result<(), ttStatus> {
+        let plans = plan(self);
+        if std::env::var_os("SKAM_RESIDENCY").is_some() {
+            for plan in &plans {
+                eprintln!(
+                    "residency: buffer {} slot {} serves {} chunk reads in one generation: {} private copies",
+                    plan.buffer.0,
+                    plan.slot,
+                    plan.loads.len(),
+                    plan.loads.len() - 1,
+                );
+            }
         }
+        apply(self, &plans)
     }
-    apply(k, &plans)
 }
 
 /// One resident page: the buffer, the slot every access names, the trip's
@@ -69,11 +72,11 @@ fn plan(k: &Kernel) -> Vec<Resident> {
     let mut stack: Vec<OpId> = Vec::new();
     for (id, op) in k.ops() {
         match *op {
-            Op::Loop { bound, .. } => {
+            Op::VirtLoop { bound, .. } => {
                 generations.insert(id, stack.clone());
                 stack.push(bound);
             }
-            Op::EndLoop => {
+            Op::VirtEndLoop => {
                 generations.insert(id, stack.clone());
                 stack.pop();
             }
@@ -252,18 +255,12 @@ fn apply(k: &mut Kernel, plans: &[Resident]) -> Result<(), ttStatus> {
         let mut store_at = plan.store;
         for (i, load) in plan.loads.iter().skip(1).enumerate() {
             let name = format!("{base}.rc{i}");
-            let cb = k.insert_after(
-                decl_at,
-                Op::Cb {
-                    dtype,
-                    page,
-                    len,
-                },
-            );
+            let cb = k.insert_after(decl_at, OpKind::Virtual, Op::Cb { dtype, page, len });
             k.names.insert(cb, name);
             decl_at = cb;
             store_at = k.insert_after(
                 store_at,
+                OpKind::Virtual,
                 Op::Store {
                     src,
                     buffer: cb,
@@ -336,7 +333,7 @@ endloop
     fn a_page_read_thrice_in_one_trip_gets_private_copies() {
         let mut k = Kernel::parse(SHARED).expect("parses");
         let before = k.ops().count();
-        reside(&mut k).expect("resides");
+        k.reside().expect("resides");
         // Two private buffers and two private stores; the loads are retargeted.
         assert_eq!(k.ops().count(), before + 4, "two decls and two stores");
         let mut cbs = 0;
@@ -356,7 +353,7 @@ endloop
     fn different_slots_are_not_the_resident_shape() {
         let mut k = Kernel::parse(SPLIT).expect("parses");
         let before = k.ops().count();
-        reside(&mut k).expect("resides");
+        k.reside().expect("resides");
         assert_eq!(k.ops().count(), before, "untouched");
     }
 }

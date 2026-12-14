@@ -55,7 +55,6 @@ pub const RUNNER_FILE: &str = "card.runner";
 /// One line per card run, appended by the wrapper.
 pub const RESULTS_FILE: &str = "card.results";
 
-
 /// Where the state lives unless [`DIR_ENV`] says otherwise.
 ///
 /// `/tmp/opencode`: the same directory as `card.lock`, which every card run

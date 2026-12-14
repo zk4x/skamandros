@@ -3,7 +3,7 @@
 
 //! The compiled program: what a launch runs.
 
-use crate::ir::BOp;
+use crate::dtype::BOp;
 
 /// What a launch argument for one parameter is: a value or an address.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -111,7 +111,7 @@ pub struct Module {
     pub program_end: u32,
     /// First byte of this module's host-DMA staging region on a tile: the
     /// 64-byte-aligned end of every region `plan_cbs` placed
-    /// ([`crate::alloc::staging_base`]).
+    /// ([`crate::passes::alloc::staging_base`]).
     pub staging_at: u32,
     /// Bytes from [`Module::staging_at`] to the top of L1: the room a staging
     /// chunk may occupy.
@@ -119,7 +119,7 @@ pub struct Module {
     /// The CB interface table the host writes before the launch.
     pub iface: u32,
     /// Byte address of the first multicast site's control block, zero when the
-    /// module has none. Each site is four words ([`crate::mir::McastSite`]).
+    /// module has none. Each site is four words ([`crate::kernel::McastSite`]).
     pub mcast_base: u32,
     /// How many multicast sites follow [`Module::mcast_base`].
     pub mcast_sites: u32,
@@ -128,7 +128,7 @@ pub struct Module {
     /// the program has no collective.
     pub coords: u32,
     /// The cbs the table describes, in base-address order.
-    pub cbs: Vec<crate::mir::CbInfo>,
+    pub cbs: Vec<crate::kernel::CbInfo>,
     /// The CB interface words every tile installs from its own L1
     /// (`riscv::cb::interface` of `cbs`), computed once because they are the
     /// same for every tile of every launch of this module.
@@ -200,7 +200,9 @@ impl Module {
     pub fn quasar(&self) -> &QuasarProgram {
         match &self.programs {
             ModulePrograms::Quasar(p) => p,
-            ModulePrograms::Blackhole(_) => panic!("a Quasar launch got a module compiled for Quasar")
+            ModulePrograms::Blackhole(_) => {
+                panic!("a Quasar launch got a module compiled for Quasar")
+            }
         }
     }
 }

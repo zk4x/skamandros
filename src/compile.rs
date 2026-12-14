@@ -3,9 +3,12 @@
 
 //! Rendering a machine kernel into the module a launch runs.
 
+use crate::dtype::BOp;
+use crate::dtype::RegShape;
 use crate::encode;
-use crate::ir::{BOp, Kernel, Op, OpId, RegShape};
-use crate::mir::{CbInfo, MachineKernel};
+use crate::kernel::CbInfo;
+use crate::kernel::{Kernel, OpId};
+use crate::op::Op;
 use crate::status::ttStatus;
 
 use crate::module::BlackholePrograms;
@@ -17,24 +20,24 @@ pub use crate::module::{GridTerm, Module, ModulePrograms, ParamKind};
 /// Debug: the `Dst` each SFPU body reads and writes, per core, at a pass
 /// boundary (`SKAM_DST_TRACE`). A pack that reads a register no producer wrote
 /// shows here as two registers for one value.
-fn print_sfp_dsts(where_at: &str, m: &MachineKernel) {
-    use crate::mir::{Core, MirOp};
+fn print_sfp_dsts(where_at: &str, m: &Kernel) {
+    use crate::kernel::{Core, Op};
     eprintln!("--- dst dump {where_at} ---");
     for core in [Core::Unpack, Core::Math, Core::Pack] {
         for op in m.stream(core) {
             match op {
-                MirOp::Sfpload { reg, at, .. } => eprintln!("{core:?} sfpload {reg:?} at {at}"),
-                MirOp::Sfpstore { reg, at, .. } => eprintln!("{core:?} sfpstore {reg:?} at {at}"),
-                MirOp::UnarySfp { a, d, .. } => eprintln!("{core:?} unary {a:?} -> {d:?}"),
-                MirOp::SetPackOffset { reg, at } => eprintln!("{core:?} packoffset {reg:?} at {at}"),
-                MirOp::Setdst { reg } => eprintln!("{core:?} setdst {reg:?}"),
+                Op::Sfpload { reg, at, .. } => eprintln!("{core:?} sfpload {reg:?} at {at}"),
+                Op::Sfpstore { reg, at, .. } => eprintln!("{core:?} sfpstore {reg:?} at {at}"),
+                Op::UnarySfp { a, d, .. } => eprintln!("{core:?} unary {a:?} -> {d:?}"),
+                Op::SetPackOffset { reg, at } => eprintln!("{core:?} packoffset {reg:?} at {at}"),
+                Op::Setdst { reg } => eprintln!("{core:?} setdst {reg:?}"),
                 _ => {}
             }
         }
     }
 }
 
-pub fn compile(k: &Kernel, target: crate::mir::Target) -> Result<Module, ttStatus> {
+pub fn compile(k: &Kernel, target: crate::kernel::Target) -> Result<Module, ttStatus> {
     let module = compile_uncached(k, target)?;
     log_program(&module);
     Ok(module)
@@ -53,7 +56,7 @@ pub fn compile(k: &Kernel, target: crate::mir::Target) -> Result<Module, ttStatu
 /// fit (`bh_hal_tensix.cpp:44,57,71`).
 ///
 /// Every refusal is an error, never a partial module.
-pub fn compile_uncached(k: &Kernel, target: crate::mir::Target) -> Result<Module, ttStatus> {
+pub fn compile_uncached(k: &Kernel, target: crate::kernel::Target) -> Result<Module, ttStatus> {
     // The round-trip elision is a repair for a program that cannot schedule as
     // written (the one-launch `gdn_fused` body); it is not applied
     // to a program that already compiles. Removing a store/load pair also
@@ -69,65 +72,51 @@ pub fn compile_uncached(k: &Kernel, target: crate::mir::Target) -> Result<Module
 
 /// [`compile_uncached`] with the round-trip elision on or off.
 
-fn compile_pruned(k: &Kernel, target: crate::mir::Target, elide: bool) -> Result<Module, ttStatus> {
-    // A store immediately followed by a load of the same page is a dead
-    // round-trip through L1 (`smem[t] = v; t = smem[t]`); alias the load to the
-    // stored register and drop both, *before* `unfold` interleaves the access's
-    // index arithmetic and before the movers turn the pair into a
-    // packer/unpacker semaphore (`src/elide.rs`).
-    let mut pruned = k.clone();
+fn compile_pruned(
+    k: &Kernel,
+    target: crate::kernel::Target,
+    elide: bool,
+) -> Result<Module, ttStatus> {
+    // One value, edited in place by one pass after another. The order is the
+    // one that is correct: the text program is pruned, written out, unfolded,
+    // fused, given its movers and its residency; then, once nothing above
+    // lowering can change it, it is lowered, allocated and fused into row
+    // bodies, synchronized, checked, and encoded.
+    let mut k = k.clone();
     let _ = elide;
-    crate::elide::round_trips(&mut pruned)?;
-    let k = &pruned;
+    // A store immediately followed by a load of the same page is a dead
+    // round-trip through L1; alias the load to the stored register and drop
+    // both, before `unfold` interleaves the index arithmetic.
+    k.round_trips()?;
     // A `loop ... unroll` body is written out first: everything after it sees
-    // one straight-line copy per trip, with the induction folded, exactly as if
-    // the program had spelled the trips itself.
-    let k = crate::unroll::unroll(k)?;
-    // A copy loop over consecutive pages is one NoC request of the whole run:
-    // the movers resolve both offsets as page indices, so the run is the same
-    // bytes at the same address.
-    let mut k = k;
-    crate::optimize::coalesce_copy_loops(&mut k)?;
-    let k = crate::unfold::unfold(&k)?;
+    // one straight-line copy per trip, with the induction folded.
+    k.unroll()?;
+    // A copy loop over consecutive pages is one NoC request of the whole run.
+    k.coalesce_copy_loops()?;
+    k.unfold()?;
     // A `transpose` feeding a matmul becomes the Matrix Unit's transposed
-    // second operand here, before `add_movers` and before `lower` mints a
-    // staging page for the transposed tile: the fused operand is the page the
-    // matmul already reads.
-    let k = crate::fuse_matmul_transpose::fuse_matmul_transpose(&k)?;
-    let k = &k;
-    // Every parameter page index is checked against the parameter's own page
-    // count before the movers rewrite the accesses and before the strip pass
-    // rewrites any index: an index past the last page would read whatever
-    // follows the tensor in DRAM.
-    crate::lower::check_param_pages(k)?;
-    // Before the movers split the body into reader/compute/writer segments: a
-    // parameter write and a read of the same page in one launch have no
-    // device-visible boundary between them (see `check_param_write_read`).
-    check_param_write_read(k)?;
-    let mut k = crate::mover::add_movers(k)?;
-    // Cross-chunk residency before the circular-buffer operations are placed: a page one trip
-    // publishes and several chunk consumers read is dealt a private resident
-    // copy per consumer, so every buffer is published and consumed once per
-    // generation and the counters stay exact.
-    crate::residency::reside(&mut k)?;
+    // second operand here, before the movers and before `lower` mints a
+    // staging page for it.
+    k.fuse_matmul_transpose()?;
+    // Every parameter page index is checked before the movers rewrite the
+    // accesses: an index past the last page reads whatever follows the tensor.
+    k.check_param_pages()?;
+    // A parameter write and a read of the same page in one launch have no
+    // device-visible boundary between them.
+    k.check_param_write_read()?;
+    // Stage every parameter access and split the list into the three segments.
+    k.add_movers()?;
+    // Cross-chunk residency before the pages are placed: a page one trip
+    // publishes and several consumers read is dealt a resident copy.
+    k.reside()?;
     k.sync_cbs()?;
-    crate::lock_dst::lock_dst(&mut k)?;
-    let k = &k;
-    // The one check of the virtual program: everything above is required to
-    // leave a program this accepts, so a pass cannot hand a broken kernel to
-    // the lowering.
+    k.lock_dst()?;
+    // The one check of the text program: everything above leaves a program this
+    // accepts, so no pass can hand a broken kernel to the lowering.
     k.verify()?;
-    // The write set is derived from the staged body, not declared: a `param`
-    // the body writes is accepted and recorded, which keeps every existing
-    // program compiling; a `param_mut` the body never writes is refused by
-    // name, because the declaration promised a write.
-    let written = written_params(k);
-    check_param_mut(k, &written)?;
-    // The bytes each launch argument must hold: the declaration, in the page
-    // unit the host allocates it in. The launch side compares it with the
-    // allocation the argument names (`runtime::check_param_capacity`), which
-    // is the only place the two facts meet — an address carries no length.
-    let param_bytes = param_bytes(k)?;
+    let written = k.written_params();
+    k.check_param_mut(&written)?;
+    let param_bytes = k.param_bytes()?;
     if std::env::var_os("SKAM_IR").is_some() {
         eprintln!("--- virtual kernel ---\n{k}");
     }
@@ -137,11 +126,13 @@ fn compile_pruned(k: &Kernel, target: crate::mir::Target, elide: bool) -> Result
     for _ in 0..16 {
         let data_base =
             u32::try_from(base + u64::from(block)).map_err(|_| ttStatus::TT_ERROR_L1_ARENA)?;
-        let mut machine = k.lower_at_for(data_base, target)?;
+        let mut machine = k.clone();
+        machine.lower_at_for(data_base, target)?;
         let dst_dump = std::env::var_os("SKAM_DST_TRACE").is_some();
         if dst_dump {
             print_sfp_dsts("after lower", &machine);
-        }        passes(&mut machine)?;
+        }
+        machine.passes()?;
         if dst_dump {
             print_sfp_dsts("after passes", &machine);
         }
@@ -150,11 +141,11 @@ fn compile_pruned(k: &Kernel, target: crate::mir::Target, elide: bool) -> Result
         // from, host-side, without a card.
         if std::env::var_os("SKAM_MIR").is_some() {
             for core in [
-                crate::mir::Core::Reader,
-                crate::mir::Core::Unpack,
-                crate::mir::Core::Math,
-                crate::mir::Core::Pack,
-                crate::mir::Core::Writer,
+                crate::kernel::Core::Reader,
+                crate::kernel::Core::Unpack,
+                crate::kernel::Core::Math,
+                crate::kernel::Core::Pack,
+                crate::kernel::Core::Writer,
             ] {
                 eprintln!("=== {core:?} ===");
                 for (i, op) in machine.stream(core).enumerate() {
@@ -215,8 +206,7 @@ fn compile_pruned(k: &Kernel, target: crate::mir::Target, elide: bool) -> Result
             ],
         };
         let needed =
-            crate::device::program_block_bytes(&lengths, module.args_words)?
-        .next_multiple_of(64);
+            crate::device::program_block_bytes(&lengths, module.args_words)?.next_multiple_of(64);
         if needed == block {
             if std::env::var_os("SKAM_WORDS").is_some() {
                 let end = tt_isa::arch::blackhole::l1::DATA.end;
@@ -246,60 +236,64 @@ fn compile_pruned(k: &Kernel, target: crate::mir::Target, elide: bool) -> Result
 /// allocate on the lowering's order, derive the circular-buffer operations from the physical
 /// slots, add the `Dst` locks, check the deadlock, fuse the cross-core order, and
 /// check the result.
-pub(crate) fn passes(machine: &mut MachineKernel) -> Result<(), ttStatus> {
-    let dst_dump = std::env::var_os("SKAM_DST_TRACE").is_some();
-    // The row bodies are fused before the circular-buffer operations are derived: a value that
-    // stays in a lane register has no `Dst` for a semaphore to carry.
-    crate::alloc::fuse_bodies(machine)?;
-    if dst_dump {
-        print_sfp_dsts("after fuse_bodies", machine);
+impl Kernel {
+    /// The machine stage: fuse the row bodies, allocate, derive the page crossings
+    /// and the `Dst` section handshake, check the deadlock, fuse the role streams.
+    pub(crate) fn passes(&mut self) -> Result<(), ttStatus> {
+        let machine = self;
+        let dst_dump = std::env::var_os("SKAM_DST_TRACE").is_some();
+        // The row bodies are fused before the circular-buffer operations are derived: a value that
+        // stays in a lane register has no `Dst` for a semaphore to carry.
+        machine.fuse_bodies()?;
+        if dst_dump {
+            print_sfp_dsts("after fuse_bodies", machine);
+        }
+        // Invariant configuration writes move out of the loops before `alloc`
+        // reads the loop positions for `Dst` liveness and before `deadlock` walks
+        // the same loops. Nothing this pass touches names a `Dst` or a lane.
+        machine.licm()?;
+        // Each unpack tile gets its own config context, tt-metal's double buffer.
+        machine.unpack_context();
+        // Every `index / shape` and `index % shape` by a power of two becomes a
+        // shift or a mask, as tt-metal's compiler folds it.
+        machine.strength_reduce();
+        // Allocation runs on the lowering's own order, where a section's read
+        // follows its write, so a `Dst` slot is reused across sections. `reg_sync`
+        // then derives the circular-buffer operations from the physical slots, so every reuse the
+        // ranges allowed is one the roles pace.
+        machine.alloc()?;
+        if dst_dump {
+            print_sfp_dsts("after alloc", machine);
+        }
+        // The circular-buffer operations are derived from the accesses, before fusion replaces the
+        // cross-core order with the per-core streams.
+        machine.reg_sync()?;
+        if dst_dump {
+            print_sfp_dsts("after reg_sync", machine);
+        }
+        // The IR locks carry tt-metal's `Dst` section circular-buffer operation (a whole section at
+        // a time, which the per-slot semaphores cannot express across a loop). The
+        // semaphores above still order the unpacker's pages and pace `Src`/`Dst` reuse.
+        machine.sems.extend(crate::passes::lower::LOCK_SEMS);
+        // Row-body fusion is part of the program the launch runs: it merges the
+        // streams' row bodies and can change the order of the ops the roles wait
+        // on. The deadlock model must therefore walk the *fused* machine — checking
+        // before `fuse` accepted the `gdn_fused` body whose fused streams deadlock
+        // (the card wedged at `CbReserve cb2`).
+        machine.fuse();
+        if dst_dump {
+            print_sfp_dsts("after fuse", machine);
+        }
+        // A launch whose five roles can block each other forever never returns: the
+        // tile spins in its wait loops until the watchdog gives up, which strands
+        // it. The model is checked here, on the streams and the cbs the launch
+        // actually runs (`SKAM_DEBUG=4` prints the state a stall reached).
+        // First give a loop-carried cb the pages its schedule needs (the plan sizes
+        // it from the body, and a body that publishes inside a loop carries a page
+        // per trip); then refuse a launch that still cannot finish.
+        machine.check_deadlock()?;
+        machine.verify_machine()
     }
-    // Invariant configuration writes move out of the loops before `alloc`
-    // reads the loop positions for `Dst` liveness and before `deadlock` walks
-    // the same loops. Nothing this pass touches names a `Dst` or a lane.
-    machine.licm()?;
-    // Each unpack tile gets its own config context, tt-metal's double buffer.
-    crate::optimize::unpack_context(machine);
-    // Every `index / shape` and `index % shape` by a power of two becomes a
-    // shift or a mask, as tt-metal's compiler folds it.
-    crate::optimize::strength_reduce(machine);
-    // Allocation runs on the lowering's own order, where a section's read
-    // follows its write, so a `Dst` slot is reused across sections. `reg_sync`
-    // then derives the circular-buffer operations from the physical slots, so every reuse the
-    // ranges allowed is one the roles pace.
-    machine.alloc()?;
-    if dst_dump {
-        print_sfp_dsts("after alloc", machine);
-    }
-    // The circular-buffer operations are derived from the accesses, before fusion replaces the
-    // cross-core order with the per-core streams.
-    crate::optimize::reg_sync(machine)?;
-    if dst_dump {
-        print_sfp_dsts("after reg_sync", machine);
-    }
-    // The IR locks carry tt-metal's `Dst` section circular-buffer operation (a whole section at
-    // a time, which the per-slot semaphores cannot express across a loop). The
-    // semaphores above still order the unpacker's pages and pace `Src`/`Dst` reuse.
-    machine.sems.extend(crate::lower::LOCK_SEMS);
-    // Row-body fusion is part of the program the launch runs: it merges the
-    // streams' row bodies and can change the order of the ops the roles wait
-    // on. The deadlock model must therefore walk the *fused* machine — checking
-    // before `fuse` accepted the `gdn_fused` body whose fused streams deadlock
-    // (the card wedged at `CbReserve cb2`).
-    crate::optimize::fuse(machine);
-    if dst_dump {
-        print_sfp_dsts("after fuse", machine);
-    }
-    // A launch whose five roles can block each other forever never returns: the
-    // tile spins in its wait loops until the watchdog gives up, which strands
-    // it. The model is checked here, on the streams and the cbs the launch
-    // actually runs (`SKAM_DEBUG=4` prints the state a stall reached).
-    // First give a loop-carried cb the pages its schedule needs (the plan sizes
-    // it from the body, and a body that publishes inside a loop carries a page
-    // per trip); then refuse a launch that still cannot finish.
-    crate::deadlock::check(machine)?;
-    let r = machine.verify();
-    r
 }
 
 /// Render one machine kernel: the five programs as words, the setup program
@@ -311,166 +305,169 @@ pub(crate) fn passes(machine: &mut MachineKernel) -> Result<(), ttStatus> {
 ///
 /// `render` is read-only: everything that had to be decided (the cbs' places,
 /// the registers, the grid and the parameters) was decided before it.
-pub fn render(m: &MachineKernel, program_end: u32) -> Result<Module, ttStatus> {
-    crate::debug::machine(m);
-    crate::debug::verify(m)?;
-    // The programs the target architecture runs. The layout below (the cbs, the
-    // interface table, the staging base) is the same computation for both.
-    let programs = match m.target {
-        crate::mir::Target::Blackhole => {
-            let sim = encode::encode(m, false)?;
-            // The card's variant: the unpacker's tile-descriptor tail written.
-            // Only the unpack program (T0) can differ; the other two are
-            // encoded anyway and discarded so the two sets are produced by one
-            // function.
-            let card = encode::encode(m, true)?;
-            let words = sim.words()?;
-            crate::debug::programs(&sim);
-            // The raw words, for comparing this core's encoding with another's;
-            // the listing above is what to read.
-            let card_words = card.words()?;
-            if std::env::var_os("SKAM_WORDS").is_some() {
-                let silicon = &card_words;
-                for (i, w) in words.iter().enumerate() {
-                    eprintln!("role {i}: {} words", w.len());
+impl Kernel {
+    pub fn render(&self, program_end: u32) -> Result<Module, ttStatus> {
+        self.print_machine();
+        crate::passes::debug::verify(self)?;
+        // The programs the target architecture runs. The layout below (the cbs, the
+        // interface table, the staging base) is the same computation for both.
+        let programs = match self.target {
+            crate::kernel::Target::Blackhole => {
+                let sim = self.encode(false)?;
+                // The card's variant: the unpacker's tile-descriptor tail written.
+                // Only the unpack program (T0) can differ; the other two are
+                // encoded anyway and discarded so the two sets are produced by one
+                // function.
+                let card = self.encode(true)?;
+                let words = sim.words()?;
+                crate::passes::debug::programs(&sim);
+                // The raw words, for comparing this core's encoding with another's;
+                // the listing above is what to read.
+                let card_words = card.words()?;
+                if std::env::var_os("SKAM_WORDS").is_some() {
+                    let silicon = &card_words;
+                    for (i, w) in words.iter().enumerate() {
+                        eprintln!("role {i}: {} words", w.len());
+                    }
+                    for core in 0..3 {
+                        eprintln!("core {core} sim:  {:08x?}", words[core + 1]);
+                        eprintln!("core {core} card: {:08x?}", silicon[core + 1]);
+                    }
+                    eprintln!("reader sim:  {:08x?}", words[0]);
+                    eprintln!("writer sim:  {:08x?}", words[4]);
                 }
-                for core in 0..3 {
-                    eprintln!("core {core} sim:  {:08x?}", words[core + 1]);
-                    eprintln!("core {core} card: {:08x?}", silicon[core + 1]);
-                }
-                eprintln!("reader sim:  {:08x?}", words[0]);
-                eprintln!("writer sim:  {:08x?}", words[4]);
+                let setup = encode::setup(&self.sems, self.l1_sem_base, &self.l1_sem_init)?;
+                let tensix = card.tensix();
+                ModulePrograms::Blackhole(BlackholePrograms {
+                    reader: words[0].clone(),
+                    writer: words[4].clone(),
+                    cores: [words[1].clone(), words[2].clone(), words[3].clone()],
+                    tensix_cores: [tensix[1].clone(), tensix[2].clone(), tensix[3].clone()],
+                    silicon_cores: [
+                        card_words[1].clone(),
+                        card_words[2].clone(),
+                        card_words[3].clone(),
+                    ],
+                    setup,
+                })
             }
-            let setup = encode::setup(&m.sems, m.l1_sem_base, &m.l1_sem_init)?;
-            let tensix = card.tensix();
-            ModulePrograms::Blackhole(BlackholePrograms {
-                reader: words[0].clone(),
-                writer: words[4].clone(),
-                cores: [words[1].clone(), words[2].clone(), words[3].clone()],
-                tensix_cores: [tensix[1].clone(), tensix[2].clone(), tensix[3].clone()],
-                silicon_cores: [
-                    card_words[1].clone(),
-                    card_words[2].clone(),
-                    card_words[3].clone(),
-                ],
-                setup,
-            })
+            crate::kernel::Target::Quasar => ModulePrograms::Quasar(encode::quasar_programs(self)?),
+        };
+        let mut cbs: Vec<CbInfo> = self.cbs.iter().map(|(_, info)| *info).collect();
+        cbs.sort_by_key(|info| info.base);
+        let iface = self
+            .cbs
+            .iter()
+            .map(|(_, info)| info.iface_entry)
+            .min()
+            .unwrap_or(0);
+        let mut iface_words = Vec::with_capacity(cbs.len() * 8);
+        for cb in &cbs {
+            iface_words.extend_from_slice(&crate::riscv::cb::interface(
+                cb.base,
+                cb.page_bytes.checked_mul(cb.len).unwrap_or(0),
+                cb.page_bytes,
+                cb.len,
+            )?);
         }
-        crate::mir::Target::Quasar => ModulePrograms::Quasar(encode::quasar_programs(m)?),
-    };
-    let mut cbs: Vec<CbInfo> = m.cbs.iter().map(|(_, info)| *info).collect();
-    cbs.sort_by_key(|info| info.base);
-    let iface = m
-        .cbs
-        .iter()
-        .map(|(_, info)| info.iface_entry)
-        .min()
-        .unwrap_or(0);
-    let mut iface_words = Vec::with_capacity(cbs.len() * 8);
-    for cb in &cbs {
-        iface_words.extend_from_slice(&crate::riscv::cb::interface(
-            cb.base,
-            cb.page_bytes.checked_mul(cb.len).unwrap_or(0),
-            cb.page_bytes,
-            cb.len,
-        )?);
-    }
-    let args_words = crate::mover::ARG_HEAD as u32 + module_params_words(&m.launch_params);
-    let mcast_base = m.mcast.first().map_or(0, |site| site.base);
-    // Where a bulk host transfer may stage on this module's tiles: after the
-    // last region `plan_cbs` placed, never at a fixed arena floor. The floor
-    // (`l1::DATA.base`) is below the module's own cbs, so a transfer staged
-    // there overwrote the CB interface and the band's buffers — the reader then
-    // stalled on its third launch.
-    let planned_end = crate::alloc::plan_end(m);
-    // The device-wide command ring is at [`crate::device::PROGRAM_AREA`] on
-    // every tile, at the widest stride, whether or not this module is the one
-    // that installed it: `dispatch_launch` writes slots there and an installed
-    // B reads generation and done words there. A module whose own plan ends
-    // below the ring therefore derives a staging base *inside* the ring's
-    // slots, and a download staged there would overwrite another module's
-    // queued generation and its done word. The floor costs
-    // nothing -- it only moves a region that was never allowed to be that low.
-    let ring_at = crate::device::ring_base();
-    let ring_end = ring_at
-        + u64::from(crate::device::ring_bytes(
-            crate::device::RING_MAX_ARGS_WORDS,
-        ));
-    let staging_at = crate::alloc::staging_base(planned_end).max(ring_end);
-    debug_assert!(
-        staging_at >= ring_end,
-        "the staging base {staging_at:#x} is inside the device-wide ring [{ring_at:#x}, {ring_end:#x})"
-    );
-    // The staging base may not reach into the module's planned bytes: refused
-    // by name rather than run, so a future fixed address or a plan that places
-    // a region after the l1_semaphore fails here instead of on a tile.
-    let aligned_end = u64::from(planned_end).div_ceil(u64::from(crate::alloc::ALIGN))
-        * u64::from(crate::alloc::ALIGN);
-    if staging_at < aligned_end {
-        let status = ttStatus::TT_ERROR_L1_ARENA;
-        eprintln!(
-            "libskamandros: {status}: the host-DMA staging base {staging_at:#x} reaches into this module's planned bytes [{program_end:#x}, {planned_end:#x}) (aligned end {aligned_end:#x}); a transfer staged there would overwrite the cbs, the interface tables or the plan's tables"
+        let args_words =
+            crate::passes::mover::ARG_HEAD as u32 + module_params_words(&self.launch_params);
+        let mcast_base = self.mcast.first().map_or(0, |site| site.base);
+        // Where a bulk host transfer may stage on this module's tiles: after the
+        // last region `plan_cbs` placed, never at a fixed arena floor. The floor
+        // (`l1::DATA.base`) is below the module's own cbs, so a transfer staged
+        // there overwrote the CB interface and the band's buffers — the reader then
+        // stalled on its third launch.
+        let planned_end = crate::passes::alloc::plan_end(self);
+        // The device-wide command ring is at [`crate::device::PROGRAM_AREA`] on
+        // every tile, at the widest stride, whether or not this module is the one
+        // that installed it: `dispatch_launch` writes slots there and an installed
+        // B reads generation and done words there. A module whose own plan ends
+        // below the ring therefore derives a staging base *inside* the ring's
+        // slots, and a download staged there would overwrite another module's
+        // queued generation and its done word. The floor costs
+        // nothing -- it only moves a region that was never allowed to be that low.
+        let ring_at = crate::device::ring_base();
+        let ring_end = ring_at
+            + u64::from(crate::device::ring_bytes(
+                crate::device::RING_MAX_ARGS_WORDS,
+            ));
+        let staging_at = crate::passes::alloc::staging_base(planned_end).max(ring_end);
+        debug_assert!(
+            staging_at >= ring_end,
+            "the staging base {staging_at:#x} is inside the device-wide ring [{ring_at:#x}, {ring_end:#x})"
         );
-        return Err(status);
-    }
-    // The plan must leave a staging base under the top of L1; a plan that
-    // reaches it has no room for a transfer at all, and the mover would stage
-    // past the arena. Refused by name here, before any launch.
-    let top = tt_isa::arch::blackhole::l1::DATA.end;
-    if staging_at > top {
-        let status = ttStatus::TT_ERROR_L1_ARENA;
-        eprintln!(
-            "libskamandros: {status}: this module's plan ends at {planned_end:#x}, so its host-DMA staging base {staging_at:#x} is above the top of L1 {top:#x}"
-        );
-        return Err(status);
-    }
-    let staging_bytes = top - staging_at;
-    let Ok(staging_bytes) = u32::try_from(staging_bytes) else {
-        let status = ttStatus::TT_ERROR_L1_ARENA;
-        eprintln!(
-            "libskamandros: {status}: the host-DMA staging region [{staging_at:#x}, {top:#x}) does not fit the {} bytes a staging field holds",
-            top - staging_at
-        );
-        return Err(status);
-    };
-    let mut module = Module {
-        grid: m.grid.clone(),
-        params: m.launch_params.clone(),
-        param_bytes: Vec::new(),
-        written: Vec::new(),
-        mcast_base,
-        mcast_sites: m.mcast.len() as u32,
-        coords: m.coords,
-        program_area: u32::try_from(tt_isa::arch::blackhole::l1::KERNEL_CONFIG.base)
-            .map_err(|_| ttStatus::TT_ERROR_PROGRAM_AREA_SIZE)?,
-        program_end,
-        staging_at: staging_at as u32,
-        staging_bytes,
-        iface,
-        cbs,
-        iface_words,
-        args_words,
-        hash: 0,
-        programs,
-    };
-    module.hash = module_hash(&module);
-    let empty = match &module.programs {
-        ModulePrograms::Blackhole(p) => {
-            p.reader.is_empty() && p.writer.is_empty() && p.cores.iter().all(Vec::is_empty)
+        // The staging base may not reach into the module's planned bytes: refused
+        // by name rather than run, so a future fixed address or a plan that places
+        // a region after the l1_semaphore fails here instead of on a tile.
+        let aligned_end = u64::from(planned_end).div_ceil(u64::from(crate::passes::alloc::ALIGN))
+            * u64::from(crate::passes::alloc::ALIGN);
+        if staging_at < aligned_end {
+            let status = ttStatus::TT_ERROR_L1_ARENA;
+            eprintln!(
+                "libskamandros: {status}: the host-DMA staging base {staging_at:#x} reaches into this module's planned bytes [{program_end:#x}, {planned_end:#x}) (aligned end {aligned_end:#x}); a transfer staged there would overwrite the cbs, the interface tables or the plan's tables"
+            );
+            return Err(status);
         }
-        ModulePrograms::Quasar(q) => {
-            q.reader.is_empty()
-                && q.writer.is_empty()
-                && q.unpack.is_empty()
-                && q.math.is_empty()
-                && q.pack.is_empty()
+        // The plan must leave a staging base under the top of L1; a plan that
+        // reaches it has no room for a transfer at all, and the mover would stage
+        // past the arena. Refused by name here, before any launch.
+        let top = tt_isa::arch::blackhole::l1::DATA.end;
+        if staging_at > top {
+            let status = ttStatus::TT_ERROR_L1_ARENA;
+            eprintln!(
+                "libskamandros: {status}: this module's plan ends at {planned_end:#x}, so its host-DMA staging base {staging_at:#x} is above the top of L1 {top:#x}"
+            );
+            return Err(status);
         }
-    };
-    if empty {
-        eprintln!("libskamandros: render produced no program for this module");
-        return Err(ttStatus::TT_ERROR_EMPTY_MODULE);
+        let staging_bytes = top - staging_at;
+        let Ok(staging_bytes) = u32::try_from(staging_bytes) else {
+            let status = ttStatus::TT_ERROR_L1_ARENA;
+            eprintln!(
+                "libskamandros: {status}: the host-DMA staging region [{staging_at:#x}, {top:#x}) does not fit the {} bytes a staging field holds",
+                top - staging_at
+            );
+            return Err(status);
+        };
+        let mut module = Module {
+            grid: self.grid.clone(),
+            params: self.launch_params.clone(),
+            param_bytes: Vec::new(),
+            written: Vec::new(),
+            mcast_base,
+            mcast_sites: self.mcast.len() as u32,
+            coords: self.coords,
+            program_area: u32::try_from(tt_isa::arch::blackhole::l1::KERNEL_CONFIG.base)
+                .map_err(|_| ttStatus::TT_ERROR_PROGRAM_AREA_SIZE)?,
+            program_end,
+            staging_at: staging_at as u32,
+            staging_bytes,
+            iface,
+            cbs,
+            iface_words,
+            args_words,
+            hash: 0,
+            programs,
+        };
+        module.hash = module_hash(&module);
+        let empty = match &module.programs {
+            ModulePrograms::Blackhole(p) => {
+                p.reader.is_empty() && p.writer.is_empty() && p.cores.iter().all(Vec::is_empty)
+            }
+            ModulePrograms::Quasar(q) => {
+                q.reader.is_empty()
+                    && q.writer.is_empty()
+                    && q.unpack.is_empty()
+                    && q.math.is_empty()
+                    && q.pack.is_empty()
+            }
+        };
+        if empty {
+            eprintln!("libskamandros: render produced no program for this module");
+            return Err(ttStatus::TT_ERROR_EMPTY_MODULE);
+        }
+        Ok(module)
     }
-    Ok(module)
 }
 
 /// Words one argument block holds for `params` (`Module::args_words`).
@@ -482,7 +479,7 @@ fn module_params_words(params: &[ParamKind]) -> u32 {
         .iter()
         .map(|kind| match kind {
             ParamKind::Tensor { .. } | ParamKind::TensorMut { .. } => {
-                crate::mover::INTERLEAVED_WORDS as u32
+                crate::passes::mover::INTERLEAVED_WORDS as u32
             }
             ParamKind::Scalar => 2,
         })
@@ -588,7 +585,7 @@ pub fn parameter_kinds(k: &Kernel) -> Vec<ParamKind> {
             // A tensor's page is one 32x32 tile of its dtype: the unit every
             // mover access names, and the size a contiguous buffer is
             // described with.
-            crate::ir::Op::Param { dtype, mutable, .. } => {
+            crate::op::Op::Param { dtype, mutable, .. } => {
                 // The page is the dtype's own tile size, not `TILE_ELEMENTS *
                 // bytes()`: a bf8 page carries its 64 exponent bytes after
                 // the mantissas (1088, not 1024), and `tile_bytes` is the one
@@ -600,7 +597,7 @@ pub fn parameter_kinds(k: &Kernel) -> Vec<ParamKind> {
                     ParamKind::Tensor { page }
                 });
             }
-            crate::ir::Op::Variable { .. } => kinds.push(ParamKind::Scalar),
+            crate::op::Op::Variable { .. } => kinds.push(ParamKind::Scalar),
             _ => {}
         }
     }
@@ -610,7 +607,7 @@ pub fn parameter_kinds(k: &Kernel) -> Vec<ParamKind> {
 /// The bytes each parameter's launch argument must hold, in program order.
 ///
 /// The declaration is the element count the program wrote; the host allocates
-/// it in tile pages ([`crate::lower::param_pages`], tt-metal's `ttMemAlloc`
+/// it in tile pages ([`crate::passes::lower::param_pages`], tt-metal's `ttMemAlloc`
 /// page, one page of the parameter's dtype), so the capacity is
 /// `pages * dtype.tile_bytes()`. A scalar (`variable`) parameter's argument is
 /// its value, not an address, and holds no buffer: `0`.
@@ -618,56 +615,60 @@ pub fn parameter_kinds(k: &Kernel) -> Vec<ParamKind> {
 /// This is the declaration half of the launch-time check
 /// [`crate::runtime::check_param_capacity`]; the allocation half is the
 /// device's striped-tensor table, and the two meet only at a launch.
-pub fn param_bytes(k: &Kernel) -> Result<Vec<u64>, ttStatus> {
-    let mut bytes = Vec::new();
-    for (id, op) in k.ops() {
-        match *op {
-            crate::ir::Op::Param { dtype, .. } => {
-                let Some(pages) = crate::lower::param_pages(k, id) else {
-                    let status = ttStatus::TT_ERROR_ARGUMENT;
-                    eprintln!(
-                        "libskamandros: {status}: parameter {id} has a shape whose element count does not fold, so the bytes its launch argument must hold are unknown"
-                    );
-                    return Err(status);
-                };
-                bytes.push(u64::from(pages) * u64::from(dtype.tile_bytes()));
+impl Kernel {
+    pub fn param_bytes(&self) -> Result<Vec<u64>, ttStatus> {
+        let mut bytes = Vec::new();
+        for (id, op) in self.ops() {
+            match *op {
+                crate::op::Op::Param { dtype, .. } => {
+                    let Some(pages) = crate::passes::lower::param_pages(self, id) else {
+                        let status = ttStatus::TT_ERROR_ARGUMENT;
+                        eprintln!(
+                            "libskamandros: {status}: parameter {id} has a shape whose element count does not fold, so the bytes its launch argument must hold are unknown"
+                        );
+                        return Err(status);
+                    };
+                    bytes.push(u64::from(pages) * u64::from(dtype.tile_bytes()));
+                }
+                crate::op::Op::Variable { .. } => bytes.push(0),
+                _ => {}
             }
-            crate::ir::Op::Variable { .. } => bytes.push(0),
-            _ => {}
         }
+        Ok(bytes)
     }
-    Ok(bytes)
 }
 
 /// The ordinals (into [`parameter_kinds`]) of the parameters this program
 /// writes, derived from the body after `add_movers`: every write of a DRAM
-/// parameter is a [`crate::ir::Op::Copy`] whose destination is the parameter,
-/// and a [`crate::ir::Op::Store`] into one is the same write before the movers
+/// parameter is a [`crate::op::Op::Copy`] whose destination is the parameter,
+/// and a [`crate::op::Op::Store`] into one is the same write before the movers
 /// stage it. The declaration (`param`/`param_mut`) is not consulted, so an
 /// existing `param` that is written stays in the set and an unwritten
 /// `param_mut` is caught by [`check_param_mut`] instead of silently accepted.
-pub fn written_params(k: &Kernel) -> Vec<u32> {
-    use crate::ir::Op;
-    let mut ordinals = std::collections::BTreeMap::new();
-    let mut ordinal = 0u32;
-    for (id, op) in k.ops() {
-        if matches!(op, Op::Param { .. } | Op::Variable { .. }) {
-            ordinals.insert(id, ordinal);
-            ordinal += 1;
+impl Kernel {
+    pub fn written_params(&self) -> Vec<u32> {
+        use crate::op::Op;
+        let mut ordinals = std::collections::BTreeMap::new();
+        let mut ordinal = 0u32;
+        for (id, op) in self.ops() {
+            if matches!(op, Op::Param { .. } | Op::Variable { .. }) {
+                ordinals.insert(id, ordinal);
+                ordinal += 1;
+            }
         }
-    }
-    let mut written = std::collections::BTreeSet::new();
-    for (_, op) in k.ops() {
-        let destination = match *op {
-            Op::Copy { dst, .. } => Some(dst),
-            Op::Store { buffer, .. } => Some(buffer),
-            _ => None,
-        };
-        if let Some(ordinal) = destination.and_then(|id| ordinals.get(&id)) {
-            written.insert(*ordinal);
+        let mut written = std::collections::BTreeSet::new();
+        for (_, op) in self.ops() {
+            let destination = match *op {
+                Op::Copy { dst, .. } => Some(dst),
+                Op::Store { buffer, .. } => Some(buffer),
+                _ => None,
+            };
+            if let Some(ordinal) = destination.and_then(|id| ordinals.get(&id)) {
+                written.insert(*ordinal);
+            }
         }
+        written.into_iter().collect()
     }
-    written.into_iter().collect()
 }
 
 /// A page one access names, in the parameter's own tile-page grid.
@@ -686,7 +687,7 @@ enum Page {
 /// unit and its parameter-side offset. `None` when the index cannot be placed
 /// on one page: an unprovable index is left alone, since a refusal drawn from
 /// structure instead of the count is the recorded way to reject legal work.
-fn param_page(k: &Kernel, offset: OpId, shape: [crate::ir::Dim; 2]) -> Option<Page> {
+fn param_page(k: &Kernel, offset: OpId, shape: [crate::dtype::Dim; 2]) -> Option<Page> {
     fn plain(k: &Kernel, value: OpId) -> Page {
         match k.const_i32(value) {
             Some(n) => Page::Const(n),
@@ -713,12 +714,12 @@ fn param_page(k: &Kernel, offset: OpId, shape: [crate::ir::Dim; 2]) -> Option<Pa
         }
         // A loop induction is bounded by its trip count.
         match *k.at(value) {
-            Op::Loop { bound, .. } => k.const_i32(bound).is_some_and(|trips| trips <= 32),
+            Op::VirtLoop { bound, .. } => k.const_i32(bound).is_some_and(|trips| trips <= 32),
             _ => false,
         }
     }
 
-    let unit = crate::ir::access_shape(shape).ok()?;
+    let unit = crate::dtype::access_shape(shape).ok()?;
     match unit {
         RegShape::Tile => Some(plain(k, offset)),
         RegShape::Row => {
@@ -763,12 +764,12 @@ fn param_page(k: &Kernel, offset: OpId, shape: [crate::ir::Dim; 2]) -> Option<Pa
 /// The accumulator an op writes, if it writes one: `matmul %acc a b` and its
 /// siblings compute into `%acc`, so after the op both it and the op itself
 /// carry the result's dependencies.
-fn written_acc(op: &crate::ir::Op) -> Option<OpId> {
+fn written_acc(op: &crate::op::Op) -> Option<OpId> {
     match *op {
-        crate::ir::Op::Matmul { acc, .. }
-        | crate::ir::Op::AccBinary { acc, .. }
-        | crate::ir::Op::Sum { acc, .. }
-        | crate::ir::Op::Max { acc, .. } => Some(acc),
+        crate::op::Op::Matmul { acc, .. }
+        | crate::op::Op::AccBinary { acc, .. }
+        | crate::op::Op::Sum { acc, .. }
+        | crate::op::Op::Max { acc, .. } => Some(acc),
         _ => None,
     }
 }
@@ -798,7 +799,7 @@ fn same_page(k: &Kernel, a: Page, b: Page) -> bool {
                     b: yb,
                 },
             ) if x == y => same_expr(k, *xa, *ya) && same_expr(k, *xb, *yb),
-            (Op::Loop { bound: x, .. }, Op::Loop { bound: y, .. }) => same_expr(k, *x, *y),
+            (Op::VirtLoop { bound: x, .. }, Op::VirtLoop { bound: y, .. }) => same_expr(k, *x, *y),
             _ => false,
         }
     }
@@ -852,347 +853,352 @@ fn mentions(k: &Kernel, value: OpId, loop_op: OpId) -> bool {
 /// Cross-launch reuse is untouched: the KV cache reads pages one launch wrote
 /// another, and the launch handshake (the first-write stall) is what orders
 /// those, not this rule.
-fn check_param_write_read(k: &Kernel) -> Result<(), ttStatus> {
-    /// `(parameter, page, the read's op)` a value or a cb page came from.
-    ///
-    /// The third field is what makes the ordering argument work across a loop
-    /// that fills a carry buffer and a later loop that reads it with a
-    /// different index expression: a dependency on a read that is **later in
-    /// program order** than the access being ordered proves the store that
-    /// carries it happens after that access too.
-    type Deps = std::collections::BTreeSet<(OpId, Page, OpId)>;
+impl Kernel {
+    pub fn check_param_write_read(&self) -> Result<(), ttStatus> {
+        /// `(parameter, page, the read's op)` a value or a cb page came from.
+        ///
+        /// The third field is what makes the ordering argument work across a loop
+        /// that fills a carry buffer and a later loop that reads it with a
+        /// different index expression: a dependency on a read that is **later in
+        /// program order** than the access being ordered proves the store that
+        /// carries it happens after that access too.
+        type Deps = std::collections::BTreeSet<(OpId, Page, OpId)>;
 
-    #[derive(Clone, Copy, PartialEq, Eq)]
-    enum Kind {
-        Read,
-        Write,
-    }
-
-    struct Access {
-        at: OpId,
-        kind: Kind,
-        param: OpId,
-        page: Page,
-        /// The enclosing loops, outermost first.
-        loops: Vec<OpId>,
-        /// For a write: the parameter pages its value comes from.
-        deps: Deps,
-    }
-
-    let report = std::env::var_os("SKAM_LOG_WRITE_READ").is_some();
-    let mut accesses: Vec<Access> = Vec::new();
-    let mut vals: std::collections::BTreeMap<OpId, Deps> = std::collections::BTreeMap::new();
-    let mut locs: std::collections::BTreeMap<(OpId, Page), Deps> =
-        std::collections::BTreeMap::new();
-    // A cb page written and read at *non-constant* page indices, each in its own
-    // loop, cannot be matched page-by-page: the two loops have different
-    // induction operands, so `(buffer, page)` never lines up even though both
-    // walk the same pages in the same order. The bucket unions everything a
-    // buffer holds at a run-time page, and a load at a run-time page reads it.
-    // Only run-time-page loads consult it, so a constant-page access keeps its
-    // exact dependency; the extra edges can only *add* a dependency, which is
-    // the direction the check needs to prove ordering.
-    let mut dyn_locs: std::collections::BTreeMap<OpId, Deps> = std::collections::BTreeMap::new();
-    let mut loop_stack: Vec<OpId> = Vec::new();
-
-    let deps_of = |vals: &std::collections::BTreeMap<OpId, Deps>, id: OpId| -> Deps {
-        vals.get(&id).cloned().unwrap_or_default()
-    };
-    let loc_of = |locs: &std::collections::BTreeMap<(OpId, Page), Deps>,
-                  dyn_locs: &std::collections::BTreeMap<OpId, Deps>,
-                  buffer: OpId,
-                  page: Page|
-     -> Deps {
-        let mut d = locs.get(&(buffer, page)).cloned().unwrap_or_default();
-        if matches!(page, Page::Expr(_)) {
-            if let Some(extra) = dyn_locs.get(&buffer) {
-                d.extend(extra.iter().copied());
-            }
+        #[derive(Clone, Copy, PartialEq, Eq)]
+        enum Kind {
+            Read,
+            Write,
         }
-        d
-    };
 
-    for (at, op) in k.ops() {
-        match *op {
-            Op::Loop { .. } => loop_stack.push(at),
-            Op::EndLoop => {
-                loop_stack.pop();
+        struct Access {
+            at: OpId,
+            kind: Kind,
+            param: OpId,
+            page: Page,
+            /// The enclosing loops, outermost first.
+            loops: Vec<OpId>,
+            /// For a write: the parameter pages its value comes from.
+            deps: Deps,
+        }
+
+        let report = std::env::var_os("SKAM_LOG_WRITE_READ").is_some();
+        let mut accesses: Vec<Access> = Vec::new();
+        let mut vals: std::collections::BTreeMap<OpId, Deps> = std::collections::BTreeMap::new();
+        let mut locs: std::collections::BTreeMap<(OpId, Page), Deps> =
+            std::collections::BTreeMap::new();
+        // A cb page written and read at *non-constant* page indices, each in its own
+        // loop, cannot be matched page-by-page: the two loops have different
+        // induction operands, so `(buffer, page)` never lines up even though both
+        // walk the same pages in the same order. The bucket unions everything a
+        // buffer holds at a run-time page, and a load at a run-time page reads it.
+        // Only run-time-page loads consult it, so a constant-page access keeps its
+        // exact dependency; the extra edges can only *add* a dependency, which is
+        // the direction the check needs to prove ordering.
+        let mut dyn_locs: std::collections::BTreeMap<OpId, Deps> =
+            std::collections::BTreeMap::new();
+        let mut loop_stack: Vec<OpId> = Vec::new();
+
+        let deps_of = |vals: &std::collections::BTreeMap<OpId, Deps>, id: OpId| -> Deps {
+            vals.get(&id).cloned().unwrap_or_default()
+        };
+        let loc_of = |locs: &std::collections::BTreeMap<(OpId, Page), Deps>,
+                      dyn_locs: &std::collections::BTreeMap<OpId, Deps>,
+                      buffer: OpId,
+                      page: Page|
+         -> Deps {
+            let mut d = locs.get(&(buffer, page)).cloned().unwrap_or_default();
+            if matches!(page, Page::Expr(_)) {
+                if let Some(extra) = dyn_locs.get(&buffer) {
+                    d.extend(extra.iter().copied());
+                }
             }
-            Op::Copy {
-                dst,
-                src,
-                dst_offset,
-                src_offset,
-                shape,
-                ..
-            } => {
-                let dst_page = param_page(k, dst_offset, shape);
-                let src_page = param_page(k, src_offset, shape);
-                let src_deps = if let (true, Some(page)) = (k.is_param(src), src_page) {
-                    // A reader copy: the cb page now holds that parameter
-                    // page.
+            d
+        };
+
+        for (at, op) in self.ops() {
+            match *op {
+                Op::VirtLoop { .. } => loop_stack.push(at),
+                Op::VirtEndLoop => {
+                    loop_stack.pop();
+                }
+                Op::Copy {
+                    dst,
+                    src,
+                    dst_offset,
+                    src_offset,
+                    shape,
+                    ..
+                } => {
+                    let dst_page = param_page(self, dst_offset, shape);
+                    let src_page = param_page(self, src_offset, shape);
+                    let src_deps = if let (true, Some(page)) = (self.is_param(src), src_page) {
+                        // A reader copy: the cb page now holds that parameter
+                        // page.
+                        let mut d = Deps::new();
+                        d.insert((src, page, at));
+                        if let (true, Some(dp)) = (self.is_buffer(dst), dst_page) {
+                            locs.insert((dst, dp), d.clone());
+                            if matches!(dp, Page::Expr(_)) {
+                                dyn_locs.entry(dst).or_default().extend(d.iter().copied());
+                            }
+                        }
+                        accesses.push(Access {
+                            at,
+                            kind: Kind::Read,
+                            param: src,
+                            page,
+                            loops: loop_stack.clone(),
+                            deps: Deps::new(),
+                        });
+                        d
+                    } else if let (true, Some(page)) = (self.is_buffer(src), src_page) {
+                        loc_of(&locs, &dyn_locs, src, page)
+                    } else {
+                        Deps::new()
+                    };
+                    if let (true, Some(page)) = (self.is_buffer(dst), dst_page) {
+                        locs.insert((dst, page), src_deps.clone());
+                        if matches!(page, Page::Expr(_)) {
+                            dyn_locs
+                                .entry(dst)
+                                .or_default()
+                                .extend(src_deps.iter().copied());
+                        }
+                    } else if let (true, Some(page)) = (self.is_param(dst), dst_page) {
+                        accesses.push(Access {
+                            at,
+                            kind: Kind::Write,
+                            param: dst,
+                            page,
+                            loops: loop_stack.clone(),
+                            deps: src_deps,
+                        });
+                    }
+                }
+                Op::Store {
+                    src,
+                    buffer,
+                    offset,
+                    shape,
+                    ..
+                } => {
+                    let page = param_page(self, offset, shape);
+                    if let (true, Some(page)) = (self.is_buffer(buffer), page) {
+                        let d = deps_of(&vals, src);
+                        locs.insert((buffer, page), d.clone());
+                        if matches!(page, Page::Expr(_)) {
+                            dyn_locs.entry(buffer).or_default().extend(d);
+                        }
+                    } else if let (true, Some(page)) = (self.is_param(buffer), page) {
+                        accesses.push(Access {
+                            at,
+                            kind: Kind::Write,
+                            param: buffer,
+                            page,
+                            loops: loop_stack.clone(),
+                            deps: deps_of(&vals, src),
+                        });
+                    }
+                }
+                Op::Load {
+                    buffer,
+                    offset,
+                    shape,
+                    ..
+                } => {
+                    let page = param_page(self, offset, shape);
+                    if let (true, Some(page)) = (self.is_param(buffer), page) {
+                        let mut d = Deps::new();
+                        d.insert((buffer, page, at));
+                        vals.insert(at, d);
+                        accesses.push(Access {
+                            at,
+                            kind: Kind::Read,
+                            param: buffer,
+                            page,
+                            loops: loop_stack.clone(),
+                            deps: Deps::new(),
+                        });
+                    } else if let (true, Some(page)) = (self.is_buffer(buffer), page) {
+                        let d = loc_of(&locs, &dyn_locs, buffer, page);
+                        vals.insert(at, d);
+                    }
+                }
+                _ => {
                     let mut d = Deps::new();
-                    d.insert((src, page, at));
-                    if let (true, Some(dp)) = (k.is_buffer(dst), dst_page) {
-                        locs.insert((dst, dp), d.clone());
-                        if matches!(dp, Page::Expr(_)) {
-                            dyn_locs.entry(dst).or_default().extend(d.iter().copied());
+                    for operand in self.at(at).parameters() {
+                        if let Some(from) = vals.get(&operand) {
+                            d.extend(from.iter().copied());
                         }
                     }
-                    accesses.push(Access {
-                        at,
-                        kind: Kind::Read,
-                        param: src,
-                        page,
-                        loops: loop_stack.clone(),
-                        deps: Deps::new(),
-                    });
-                    d
-                } else if let (true, Some(page)) = (k.is_buffer(src), src_page) {
-                    loc_of(&locs, &dyn_locs, src, page)
-                } else {
-                    Deps::new()
-                };
-                if let (true, Some(page)) = (k.is_buffer(dst), dst_page) {
-                    locs.insert((dst, page), src_deps.clone());
-                    if matches!(page, Page::Expr(_)) {
-                        dyn_locs
-                            .entry(dst)
-                            .or_default()
-                            .extend(src_deps.iter().copied());
-                    }
-                } else if let (true, Some(page)) = (k.is_param(dst), dst_page) {
-                    accesses.push(Access {
-                        at,
-                        kind: Kind::Write,
-                        param: dst,
-                        page,
-                        loops: loop_stack.clone(),
-                        deps: src_deps,
-                    });
-                }
-            }
-            Op::Store {
-                src,
-                buffer,
-                offset,
-                shape,
-                ..
-            } => {
-                let page = param_page(k, offset, shape);
-                if let (true, Some(page)) = (k.is_buffer(buffer), page) {
-                    let d = deps_of(&vals, src);
-                    locs.insert((buffer, page), d.clone());
-                    if matches!(page, Page::Expr(_)) {
-                        dyn_locs.entry(buffer).or_default().extend(d);
-                    }
-                } else if let (true, Some(page)) = (k.is_param(buffer), page) {
-                    accesses.push(Access {
-                        at,
-                        kind: Kind::Write,
-                        param: buffer,
-                        page,
-                        loops: loop_stack.clone(),
-                        deps: deps_of(&vals, src),
-                    });
-                }
-            }
-            Op::Load {
-                buffer,
-                offset,
-                shape,
-                ..
-            } => {
-                let page = param_page(k, offset, shape);
-                if let (true, Some(page)) = (k.is_param(buffer), page) {
-                    let mut d = Deps::new();
-                    d.insert((buffer, page, at));
-                    vals.insert(at, d);
-                    accesses.push(Access {
-                        at,
-                        kind: Kind::Read,
-                        param: buffer,
-                        page,
-                        loops: loop_stack.clone(),
-                        deps: Deps::new(),
-                    });
-                } else if let (true, Some(page)) = (k.is_buffer(buffer), page) {
-                    let d = loc_of(&locs, &dyn_locs, buffer, page);
-                    vals.insert(at, d);
-                }
-            }
-            _ => {
-                let mut d = Deps::new();
-                for operand in k.at(at).parameters() {
-                    if let Some(from) = vals.get(&operand) {
-                        d.extend(from.iter().copied());
-                    }
-                }
-                if !d.is_empty() {
-                    vals.insert(at, d.clone());
-                }
-                // An accumulator is written by the op that names it, so it
-                // holds that op's result: it carries the same dependencies.
-                // Without this a `store ... = %acc` loses the chain the read
-                // established (the chunked scan's read-then-write of `%ps` —
-                // `nkd @ S`, `dl @ S`, `k_dec_t @ v_new` — is refused as
-                // unsourced even though every term derives from the read).
-                if let Some(acc) = written_acc(k.at(at)) {
                     if !d.is_empty() {
-                        vals.insert(acc, d);
+                        vals.insert(at, d.clone());
+                    }
+                    // An accumulator is written by the op that names it, so it
+                    // holds that op's result: it carries the same dependencies.
+                    // Without this a `store ... = %acc` loses the chain the read
+                    // established (the chunked scan's read-then-write of `%ps` —
+                    // `nkd @ S`, `dl @ S`, `k_dec_t @ v_new` — is refused as
+                    // unsourced even though every term derives from the read).
+                    if let Some(acc) = written_acc(self.at(at)) {
+                        if !d.is_empty() {
+                            vals.insert(acc, d);
+                        }
                     }
                 }
             }
         }
-    }
 
-    // The trip count of a loop, when it is a constant; a non-constant bound is
-    // a loop that may run more than once.
-    let trips = |loop_op: OpId| -> i64 {
-        match *k.at(loop_op) {
-            Op::Loop { bound, .. } => k.const_i32(bound).map(i64::from).unwrap_or(2),
-            _ => 2,
-        }
-    };
-    let page_expr = |page: Page| -> Option<OpId> {
-        match page {
-            Page::Const(_) => None,
-            Page::Expr(id) => Some(id),
-        }
-    };
-    // Whether a read is ordered after a write by the program alone: either the
-    // write is earlier in the straight line, or the two sit inside a loop that
-    // repeats with the page standing still (trip i's write precedes trip i+1's
-    // read).
-    let read_after_write = |w: &Access, r: &Access| -> Option<Option<OpId>> {
-        if w.at < r.at {
-            return Some(None);
-        }
-        for &w_loop in &w.loops {
-            if !r.loops.contains(&w_loop) || trips(w_loop) <= 1 {
-                continue;
+        // The trip count of a loop, when it is a constant; a non-constant bound is
+        // a loop that may run more than once.
+        let trips = |loop_op: OpId| -> i64 {
+            match *self.at(loop_op) {
+                Op::VirtLoop { bound, .. } => self.const_i32(bound).map(i64::from).unwrap_or(2),
+                _ => 2,
             }
-            let moves = match page_expr(w.page) {
-                Some(expr) => mentions(k, expr, w_loop),
-                None => false,
-            };
-            if !moves {
-                return Some(Some(w_loop));
+        };
+        let page_expr = |page: Page| -> Option<OpId> {
+            match page {
+                Page::Const(_) => None,
+                Page::Expr(id) => Some(id),
             }
-        }
-        None
-    };
+        };
+        // Whether a read is ordered after a write by the program alone: either the
+        // write is earlier in the straight line, or the two sit inside a loop that
+        // repeats with the page standing still (trip i's write precedes trip i+1's
+        // read).
+        let read_after_write = |w: &Access, r: &Access| -> Option<Option<OpId>> {
+            if w.at < r.at {
+                return Some(None);
+            }
+            for &w_loop in &w.loops {
+                if !r.loops.contains(&w_loop) || trips(w_loop) <= 1 {
+                    continue;
+                }
+                let moves = match page_expr(w.page) {
+                    Some(expr) => mentions(self, expr, w_loop),
+                    None => false,
+                };
+                if !moves {
+                    return Some(Some(w_loop));
+                }
+            }
+            None
+        };
 
-    let name = |param: OpId| {
-        k.names
-            .get(&param)
-            .map(String::as_str)
-            .map(|name| format!("%{name}"))
-            .unwrap_or_else(|| format!("%{param}"))
-    };
-    let ordinal = |param: OpId| -> u32 {
-        let mut n = 0u32;
-        for (id, op) in k.ops() {
-            if matches!(op, Op::Param { .. } | Op::Variable { .. }) {
-                if id == param {
-                    return n;
+        let name = |param: OpId| {
+            self.names
+                .get(&param)
+                .map(String::as_str)
+                .map(|name| format!("%{name}"))
+                .unwrap_or_else(|| format!("%{param}"))
+        };
+        let ordinal = |param: OpId| -> u32 {
+            let mut n = 0u32;
+            for (id, op) in self.ops() {
+                if matches!(op, Op::Param { .. } | Op::Variable { .. }) {
+                    if id == param {
+                        return n;
+                    }
+                    n += 1;
                 }
-                n += 1;
             }
-        }
-        u32::MAX
-    };
+            u32::MAX
+        };
 
-    for w in accesses.iter().filter(|a| a.kind == Kind::Write) {
-        for r in accesses.iter().filter(|a| a.kind == Kind::Read) {
-            if w.param != r.param || !same_page(k, w.page, r.page) {
-                continue;
-            }
-            if let Some(loop_op) = read_after_write(w, r) {
-                if report {
-                    eprintln!(
-                        "libskamandros: write@{} read@{} param {} page {:?} loop {loop_op:?}",
-                        w.at, r.at, w.param, w.page
-                    );
+        for w in accesses.iter().filter(|a| a.kind == Kind::Write) {
+            for r in accesses.iter().filter(|a| a.kind == Kind::Read) {
+                if w.param != r.param || !same_page(self, w.page, r.page) {
+                    continue;
                 }
-                let status = ttStatus::TT_ERROR_PARAM_WRITE_READ;
-                eprintln!(
-                    "libskamandros: {status}: parameter {} ({}, {:?}) is written at op {w:?} and read back at op {r:?} in the same launch on the same page{}; no fence or circular-buffer operation separates the writer mover's write from the reader mover's read. Split the write and the read into two launches.",
-                    ordinal(w.param),
-                    name(w.param),
-                    w.param,
-                    match loop_op {
-                        None => String::new(),
-                        Some(id) => format!(
-                            " (both inside loop {id:?}, whose page does not move with the induction, so trip i's write precedes trip i+1's read)"
-                        ),
-                    },
-                    w = w.at,
-                    r = r.at,
-                );
-                return Err(status);
-            }
-            // Read then write: legal only when the write's value comes from
-            // that read, i.e. the cb circular-buffer operation chain orders them.
-            if w.at > r.at {
-                let sourced = w.deps.iter().any(|&(param, page, read_at)| {
-                    param == r.param && (same_page(k, page, r.page) || read_at >= r.at)
-                });
-                if report {
-                    eprintln!(
-                        "libskamandros: read@{} write@{} param {} page {:?} sourced {sourced}",
-                        r.at, w.at, w.param, w.page
-                    );
-                }
-                if !sourced {
+                if let Some(loop_op) = read_after_write(w, r) {
+                    if report {
+                        eprintln!(
+                            "libskamandros: write@{} read@{} param {} page {:?} loop {loop_op:?}",
+                            w.at, r.at, w.param, w.page
+                        );
+                    }
                     let status = ttStatus::TT_ERROR_PARAM_WRITE_READ;
                     eprintln!(
-                        "libskamandros: {status}: parameter {} ({}, {:?}) is read at op {r:?} and written later at op {w:?} on the same page, but the value written does not come from that read; with no cb circular-buffer operation between the reader mover's load and the writer mover's store, nothing orders them, so the read may see the written page. Either write a value computed from the read, or use a different page.",
+                        "libskamandros: {status}: parameter {} ({}, {:?}) is written at op {w:?} and read back at op {r:?} in the same launch on the same page{}; no fence or circular-buffer operation separates the writer mover's write from the reader mover's read. Split the write and the read into two launches.",
                         ordinal(w.param),
                         name(w.param),
                         w.param,
-                        r = r.at,
+                        match loop_op {
+                            None => String::new(),
+                            Some(id) => format!(
+                                " (both inside loop {id:?}, whose page does not move with the induction, so trip i's write precedes trip i+1's read)"
+                            ),
+                        },
                         w = w.at,
+                        r = r.at,
                     );
                     return Err(status);
                 }
+                // Read then write: legal only when the write's value comes from
+                // that read, i.e. the cb circular-buffer operation chain orders them.
+                if w.at > r.at {
+                    let sourced = w.deps.iter().any(|&(param, page, read_at)| {
+                        param == r.param && (same_page(self, page, r.page) || read_at >= r.at)
+                    });
+                    if report {
+                        eprintln!(
+                            "libskamandros: read@{} write@{} param {} page {:?} sourced {sourced}",
+                            r.at, w.at, w.param, w.page
+                        );
+                    }
+                    if !sourced {
+                        let status = ttStatus::TT_ERROR_PARAM_WRITE_READ;
+                        eprintln!(
+                            "libskamandros: {status}: parameter {} ({}, {:?}) is read at op {r:?} and written later at op {w:?} on the same page, but the value written does not come from that read; with no cb circular-buffer operation between the reader mover's load and the writer mover's store, nothing orders them, so the read may see the written page. Either write a value computed from the read, or use a different page.",
+                            ordinal(w.param),
+                            name(w.param),
+                            w.param,
+                            r = r.at,
+                            w = w.at,
+                        );
+                        return Err(status);
+                    }
+                }
             }
         }
+        Ok(())
     }
-    Ok(())
 }
 
 /// Refuse a `param_mut` whose body never writes it. The other direction is
 /// accepted on purpose: a `param` the body writes is recorded in the launch's
 /// write set, because the write set is derived ([`written_params`]) and every
 /// program written before `param_mut` existed declares its output as `param`.
-fn check_param_mut(k: &Kernel, written: &[u32]) -> Result<(), ttStatus> {
-    let mut ordinal = 0u32;
-    for (id, op) in k.ops() {
-        match *op {
-            crate::ir::Op::Param { mutable: true, .. } => {
-                if !written.contains(&ordinal) {
-                    let status = ttStatus::TT_ERROR_PARAM_MUT_UNWRITTEN;
-                    let name = k.names.get(&id).map(String::as_str).unwrap_or("?");
-                    eprintln!(
-                        "libskamandros: {status}: parameter {ordinal} ({name}, {id:?}) is declared param_mut but the program never writes it; declare it param if it is read-only"
-                    );
-                    return Err(status);
+impl Kernel {
+    pub fn check_param_mut(&self, written: &[u32]) -> Result<(), ttStatus> {
+        let mut ordinal = 0u32;
+        for (id, op) in self.ops() {
+            match *op {
+                crate::op::Op::Param { mutable: true, .. } => {
+                    if !written.contains(&ordinal) {
+                        let status = ttStatus::TT_ERROR_PARAM_MUT_UNWRITTEN;
+                        let name = self.names.get(&id).map(String::as_str).unwrap_or("?");
+                        eprintln!(
+                            "libskamandros: {status}: parameter {ordinal} ({name}, {id:?}) is declared param_mut but the program never writes it; declare it param if it is read-only"
+                        );
+                        return Err(status);
+                    }
+                    ordinal += 1;
                 }
-                ordinal += 1;
+                crate::op::Op::Param { .. } | crate::op::Op::Variable { .. } => ordinal += 1,
+                _ => {}
             }
-            crate::ir::Op::Param { .. } | crate::ir::Op::Variable { .. } => ordinal += 1,
-            _ => {}
         }
+        Ok(())
     }
-    Ok(())
 }
 
 /// The launch's grid: the two terms of the program's `grid` op.
 pub fn grid_terms(k: &Kernel) -> Result<[GridTerm; 2], ttStatus> {
     let mut grid = None;
     for (_, op) in k.ops() {
-        if let crate::ir::Op::Grid { x, y } = *op {
+        if let crate::op::Op::Grid { x, y } = *op {
             grid = Some((x, y));
         }
     }
@@ -1205,19 +1211,19 @@ pub fn grid_terms(k: &Kernel) -> Result<[GridTerm; 2], ttStatus> {
 
 /// One grid term: a foldable expression is a constant, a scalar parameter is
 /// the launch's argument, and anything else is refused.
-fn term(k: &Kernel, value: crate::ir::OpId) -> Result<GridTerm, ttStatus> {
+fn term(k: &Kernel, value: crate::kernel::OpId) -> Result<GridTerm, ttStatus> {
     if let Some(n) = k.const_i32(value) {
         return u32::try_from(n)
             .map(GridTerm::Const)
             .map_err(|_| ttStatus::TT_ERROR_GRID);
     }
-    if matches!(*k.at(value), crate::ir::Op::Variable { .. }) {
+    if matches!(*k.at(value), crate::op::Op::Variable { .. }) {
         let ordinal = k
             .ops()
             .filter(|(_, op)| {
                 matches!(
                     **op,
-                    crate::ir::Op::Param { .. } | crate::ir::Op::Variable { .. }
+                    crate::op::Op::Param { .. } | crate::op::Op::Variable { .. }
                 )
             })
             .position(|(id, _)| id == value)
@@ -1296,10 +1302,10 @@ copy 32,32 %out [0] = %bo [0]
 ";
 
     fn compiled(text: &str) -> Module {
-        compile(&k_of(text), crate::mir::Target::Blackhole).expect("the program compiles")
+        compile(&k_of(text), crate::kernel::Target::Blackhole).expect("the program compiles")
     }
 
-    fn compiled_for(text: &str, target: crate::mir::Target) -> Module {
+    fn compiled_for(text: &str, target: crate::kernel::Target) -> Module {
         compile(&k_of(text), target).expect("the program compiles")
     }
 
@@ -1386,7 +1392,7 @@ copy 32,32 %out [0] = %bo [0]
             ("gemm", include_str!("../programs/bfp8_gemm.ir")),
         ] {
             let k = Kernel::parse(text).expect("the program parses");
-            compile_uncached(&k, crate::mir::Target::Blackhole)
+            compile_uncached(&k, crate::kernel::Target::Blackhole)
                 .expect("the program compiles for Blackhole");
             let m = lowered(text);
             let mut src_unpacks = 0;
@@ -1394,9 +1400,9 @@ copy 32,32 %out [0] = %bo [0]
             let mut mvmuls = 0;
             for (_, op) in m.iter() {
                 match op {
-                    crate::mir::MirOp::UnpackConfig {
+                    crate::kernel::Op::UnpackConfig {
                         to_src,
-                        dtype: crate::ir::DType::Bf8,
+                        dtype: crate::dtype::DType::Bf8,
                         ..
                     } => {
                         if *to_src {
@@ -1405,7 +1411,7 @@ copy 32,32 %out [0] = %bo [0]
                             dst_unpacks += 1;
                         }
                     }
-                    crate::mir::MirOp::Mvmul { .. } => mvmuls += 1,
+                    crate::kernel::Op::Mvmul { .. } => mvmuls += 1,
                     _ => {}
                 }
             }
@@ -1431,15 +1437,15 @@ copy 32,32 %out [0] = %bo [0]
     fn a_bf4_gemm_page_is_a_src_operand_and_never_a_dst_unpack() {
         const TEXT: &str = include_str!("../programs/bf4_gemm.ir");
         let k = Kernel::parse(TEXT).expect("the program parses");
-        compile_uncached(&k, crate::mir::Target::Blackhole)
+        compile_uncached(&k, crate::kernel::Target::Blackhole)
             .expect("the program compiles for Blackhole");
         let m = lowered(TEXT);
         let (mut src_unpacks, mut dst_unpacks, mut mvmuls) = (0, 0, 0);
         for (_, op) in m.iter() {
             match op {
-                crate::mir::MirOp::UnpackConfig {
+                crate::kernel::Op::UnpackConfig {
                     to_src,
-                    dtype: crate::ir::DType::Bf4,
+                    dtype: crate::dtype::DType::Bf4,
                     ..
                 } => {
                     if *to_src {
@@ -1448,7 +1454,7 @@ copy 32,32 %out [0] = %bo [0]
                         dst_unpacks += 1;
                     }
                 }
-                crate::mir::MirOp::Mvmul { .. } => mvmuls += 1,
+                crate::kernel::Op::Mvmul { .. } => mvmuls += 1,
                 _ => {}
             }
         }
@@ -1458,7 +1464,7 @@ copy 32,32 %out [0] = %bo [0]
             "the bf4 page is unpacked into `Dst`, which the encoder refuses"
         );
         assert!(mvmuls > 0, "no `MVMUL` reads the bf4 `Src` operand");
-        let page = crate::ir::DType::Bf4.tile_bytes();
+        let page = crate::dtype::DType::Bf4.tile_bytes();
         assert_eq!(
             page, 512,
             "a bf4 page is the 512-byte block, no exp section"
@@ -1467,16 +1473,34 @@ copy 32,32 %out [0] = %bo [0]
 
     /// The machine program after the virtual passes and the lowering, without
     /// the machine passes (the barrier structure is already final).
-    fn lowered(text: &str) -> crate::mir::MachineKernel {
+    fn lowered(text: &str) -> crate::kernel::Kernel {
         let k = Kernel::parse(text).expect("the program parses");
-        let k = crate::unroll::unroll(&k).expect("unroll");
-        let k = crate::unfold::unfold(&k).expect("unfold");
-        let k = crate::fuse_matmul_transpose::fuse_matmul_transpose(&k).expect("transpose");
-        let mut k = crate::mover::add_movers(&k).expect("movers");
+        let k = {
+            let mut __k = k.clone();
+            __k.unroll().expect("unroll");
+            __k
+        };
+        let k = {
+            let mut __k = k.clone();
+            __k.unfold().expect("unfold");
+            __k
+        };
+        let k = {
+            let mut __k = k.clone();
+            __k.fuse_matmul_transpose().expect("transpose");
+            __k
+        };
+        let mut k = {
+            let mut __k = k.clone();
+            __k.add_movers().expect("movers");
+            __k
+        };
         k.sync_cbs().expect("cbs");
-        crate::lock_dst::lock_dst(&mut k).expect("dst locks");
+        k.lock_dst().expect("dst locks");
         k.verify().expect("the virtual program verifies");
-        k.lower().expect("lower")
+        let mut k = k;
+        k.lower().expect("lower");
+        k
     }
 
     /// Exactly one seed per mover: a second seed would move the target ahead of
@@ -1509,17 +1533,17 @@ copy 32,32 %out [0] = %bo [0]
     /// counts it under the transaction ID and the drain has a level to wait on.
     #[test]
     fn the_writer_drains_once_per_pop_behind_a_marked_write() {
-        use crate::mir::{Core, MirOp};
+        use crate::kernel::{Core, Op};
         use tt_isa::arch::blackhole::noc::niu::{RESP_MARKED, initiator};
         let m = lowered(COPY);
-        let ops: Vec<MirOp> = m.stream(Core::Writer).collect();
+        let ops: Vec<Op> = m.stream(Core::Writer).collect();
         let pops = ops
             .iter()
-            .filter(|op| matches!(op, MirOp::CbPop { .. }))
+            .filter(|op| matches!(op, Op::CbPop { .. }))
             .count();
         let barriers = ops
             .iter()
-            .filter(|op| matches!(op, MirOp::NiuWritesFlushed { .. }))
+            .filter(|op| matches!(op, Op::NiuWritesFlushed { .. }))
             .count();
         assert_eq!(barriers, pops, "one write barrier per released page group");
 
@@ -1528,11 +1552,11 @@ copy 32,32 %out [0] = %bo [0]
         let mut last_li = std::collections::BTreeMap::new();
         for op in &ops {
             match *op {
-                MirOp::Increment { reg } if reg == crate::riscv::reg::S5 => counted = true,
-                MirOp::Li { reg, value } => {
+                Op::Increment { reg } if reg == crate::riscv::reg::S5 => counted = true,
+                Op::Li { reg, value } => {
                     last_li.insert(reg, value);
                 }
-                MirOp::Sw { value, at, .. } if at == initiator::CTRL as i32 => {
+                Op::Sw { value, at, .. } if at == initiator::CTRL as i32 => {
                     let ctrl = *last_li
                         .get(&value)
                         .expect("the ctrl word comes from an `li`");
@@ -1541,12 +1565,12 @@ copy 32,32 %out [0] = %bo [0]
                         "the counted write is response-marked (ctrl {ctrl:#x})"
                     );
                 }
-                MirOp::Sw { value, at, .. } if at == initiator::CMD_CTRL as i32 => {
+                Op::Sw { value, at, .. } if at == initiator::CMD_CTRL as i32 => {
                     if last_li.get(&value) == Some(&1) {
                         issued = true;
                     }
                 }
-                MirOp::NiuWritesFlushed { .. } => {
+                Op::NiuWritesFlushed { .. } => {
                     assert!(issued, "the barrier has a marked issue behind it");
                     assert!(counted, "the barrier has a counted issue behind it");
                     issued = false;
@@ -1562,7 +1586,7 @@ copy 32,32 %out [0] = %bo [0]
     /// carries their programs; its Blackhole programs are untouched beside them.
     #[test]
     fn a_copy_kernel_carries_a_quasar_program() {
-        let module = compiled_for(COPY, crate::mir::Target::Quasar);
+        let module = compiled_for(COPY, crate::kernel::Target::Quasar);
         let quasar = module.quasar();
         let blackhole = compiled(COPY);
         assert!(!quasar.reader.is_empty(), "the reader's program");
@@ -1587,7 +1611,7 @@ copy 32,32 %out [0] = %bo [0]
     /// unpack, math and pack harts.
     #[test]
     fn a_compute_kernel_carries_quasar_compute_programs() {
-        let module = compiled_for(NEG, crate::mir::Target::Quasar);
+        let module = compiled_for(NEG, crate::kernel::Target::Quasar);
         let quasar = module.quasar();
         assert!(!quasar.unpack.is_empty(), "the unpack hart's program");
         assert!(!quasar.math.is_empty(), "the math hart's program");
@@ -1609,7 +1633,7 @@ copy 32,32 %out [0] = %bo [0]
     /// carries a Quasar program where it used to be refused.
     #[test]
     fn a_row_reduce_carries_a_quasar_program() {
-        let module = compiled_for(REDUCE_ROW, crate::mir::Target::Quasar);
+        let module = compiled_for(REDUCE_ROW, crate::kernel::Target::Quasar);
         let quasar = module.quasar();
         assert!(!quasar.math.is_empty(), "the math hart's program");
     }
@@ -1632,7 +1656,7 @@ load 32,32 %x = %bi [0]
 store 32,32 %bo [0] = %c
 copy 32,32 %out [0] = %bo [0]
 ";
-        let err = compile(&k_of(WIDENING_PACK), crate::mir::Target::Quasar)
+        let err = compile(&k_of(WIDENING_PACK), crate::kernel::Target::Quasar)
             .expect_err("a pack with no Quasar arm is refused for a Quasar target");
         assert_eq!(err, crate::status::ttStatus::TT_ERROR_UNSUPPORTED);
     }
@@ -1666,7 +1690,7 @@ copy 32,32 %out [0] = %bo [0]
             N - 1
         ));
         let k = Kernel::parse(&text).expect("the program parses");
-        let err = compile(&k, crate::mir::Target::Blackhole)
+        let err = compile(&k, crate::kernel::Target::Blackhole)
             .expect_err("1025 argument words in a 1024-word block must refuse");
         eprintln!("argument-block overrun refuses: {err}");
         assert_eq!(err, crate::status::ttStatus::TT_ERROR_TOO_MANY_PARAMETERS);
@@ -1698,7 +1722,7 @@ copy 32,32 %f [0] = %ba [0]
 copy 32,32 %bo [0] = %b [0]
 copy 32,32 %out [0] = %bo [0]
 ";
-        let bytes = param_bytes(&k_of(text)).expect("every shape folds");
+        let bytes = k_of(text).param_bytes().expect("every shape folds");
         assert_eq!(
             bytes,
             vec![
@@ -1718,5 +1742,4 @@ copy 32,32 %out [0] = %bo [0]
         assert_eq!(module.param_bytes, bytes);
         assert_eq!(module.param_bytes.len(), module.params.len());
     }
-
 }

@@ -32,7 +32,9 @@
 
 use std::collections::BTreeMap;
 
-use crate::ir::{BOp, Kernel, Op, OpId};
+use crate::dtype::BOp;
+use crate::kernel::{Kernel, OpId};
+use crate::op::Op;
 use crate::status::{internal_bug, ttStatus};
 
 /// The largest product of nested loop bounds a program may compile.
@@ -136,7 +138,7 @@ impl Kernel {
         let mut open: Vec<(usize, Option<i64>, u64)> = Vec::new();
         for (i, id) in ids.iter().enumerate() {
             match *self.at(*id) {
-                Op::Loop { bound, .. } => {
+                Op::VirtLoop { bound, .. } => {
                     let folded = self.const_i32(bound).map(i64::from);
                     let parent = open.last().map(|(_, _, trips)| *trips).unwrap_or(1);
                     if let Some(n) = folded.filter(|n| *n < 0) {
@@ -162,7 +164,7 @@ impl Kernel {
                     }
                     open.push((i, folded, trips));
                 }
-                Op::EndLoop => {
+                Op::VirtEndLoop => {
                     let Some((start, _, _)) = open.pop() else {
                         return Err("an end-of-loop has no open loop".to_string());
                     };
@@ -307,7 +309,7 @@ endloop
         for (k_blocks, n_tiles) in [(160usize, 192usize), (160, 1024)] {
             let text = reference_program(k_blocks, n_tiles);
             let k = Kernel::parse(&text).expect("the dense reference parses");
-            crate::compile::compile(&k, crate::mir::Target::Blackhole)
+            crate::compile::compile(&k, crate::kernel::Target::Blackhole)
                 .expect("the dense reference compiles");
         }
     }
@@ -431,7 +433,12 @@ impl Fifo {
                     let at = self.at(cb);
                     eprintln!(
                         "verify: cb {} at op {} waits {asked}, available {}, received {}, acked {}, waited {}",
-                        cb.0, cb.0, at.available(), at.received, at.acked, at.waited
+                        cb.0,
+                        cb.0,
+                        at.available(),
+                        at.received,
+                        at.acked,
+                        at.waited
                     );
                     return Err("a wait asks for a page that was never pushed");
                 }
@@ -510,7 +517,7 @@ fn walk(
 ) -> Result<(), &'static str> {
     let mut i = from;
     while i < to {
-        if let Op::Loop { bound, .. } = *k.at(ids[i]) {
+        if let Op::VirtLoop { bound, .. } = *k.at(ids[i]) {
             let body_end = ends[i];
             if body_end == usize::MAX || body_end >= to {
                 return Err("a loop's end is not inside the walked range");
@@ -518,14 +525,12 @@ fn walk(
             // A zero-or-one-trip body (a comparison cast to i32) has no
             // compile-time trip count: walk it once, as any symbolic bound.
             let branch = match *k.at(bound) {
-                Op::Cast { src, .. } => matches!(*k.at(src), Op::Binary { op, .. } if op.returns_bool()),
+                Op::Cast { src, .. } => {
+                    matches!(*k.at(src), Op::Binary { op, .. } if op.returns_bool())
+                }
                 _ => false,
             };
-            let folded = if branch {
-                None
-            } else {
-                k.const_i32(bound)
-            };
+            let folded = if branch { None } else { k.const_i32(bound) };
             match folded {
                 // Nothing runs: no traffic.
                 Some(0) => {}

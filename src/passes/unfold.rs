@@ -25,17 +25,28 @@
 
 use std::collections::BTreeMap;
 
-use crate::ir::{BOp, DType, Kernel, Op, OpId, UOp};
+use crate::dtype::DType;
+use crate::dtype::{BOp, UOp};
+use crate::kernel::{Kernel, OpId, OpKind};
+use crate::op::Op;
 use crate::status::ttStatus;
 
 /// Rewrite every transcendental `k` has into its primitive form.
-pub fn unfold(k: &Kernel) -> Result<Kernel, ttStatus> {
+impl Kernel {
+    pub fn unfold(&mut self) -> Result<(), ttStatus> {
+        let out = unfold_of(self)?;
+        *self = out;
+        Ok(())
+    }
+}
+fn unfold_of(k: &Kernel) -> Result<Kernel, ttStatus> {
     let mut b = Build {
         out: Kernel::default(),
         old: k,
         map: BTreeMap::new(),
         seq: 0,
     };
+    b.out.shapes = k.shapes.clone();
     for (id, op) in k.ops() {
         match *op {
             Op::Unary {
@@ -96,6 +107,7 @@ pub fn unfold(k: &Kernel) -> Result<Kernel, ttStatus> {
             _ => b.copy(id, op.clone())?,
         }
     }
+    b.out.renumber_shapes(&b.map)?;
     Ok(b.out)
 }
 
@@ -132,34 +144,40 @@ impl Build<'_> {
 
     fn kf(&mut self, x: f32, tag: &str) -> OpId {
         self.value(tag);
-        self.out.push(Op::Const {
-            dtype: DType::F32,
-            bits: x.to_bits(),
-        })
+        self.out.push_id(
+            OpKind::Virtual,
+            Op::Const {
+                dtype: DType::F32,
+                bits: x.to_bits(),
+            },
+        )
     }
 
     fn bin(&mut self, op: BOp, a: OpId, b: OpId, tag: &str) -> OpId {
         self.value(tag);
-        self.out.push(Op::Binary { op, a, b })
+        self.out.push_id(OpKind::Virtual, Op::Binary { op, a, b })
     }
 
     fn un(&mut self, op: UOp, a: OpId, tag: &str) -> OpId {
         self.value(tag);
-        self.out.push(Op::Unary { op, a })
+        self.out.push_id(OpKind::Virtual, Op::Unary { op, a })
     }
 
     fn cast(&mut self, src: OpId, dtype: DType, tag: &str) -> OpId {
         self.value(tag);
-        self.out.push(Op::Cast { dtype, src })
+        self.out.push_id(OpKind::Virtual, Op::Cast { dtype, src })
     }
 
     fn select(&mut self, cond: OpId, t: OpId, f: OpId, tag: &str) -> OpId {
         self.value(tag);
-        self.out.push(Op::Select {
-            cond,
-            if_true: t,
-            if_false: f,
-        })
+        self.out.push_id(
+            OpKind::Virtual,
+            Op::Select {
+                cond,
+                if_true: t,
+                if_false: f,
+            },
+        )
     }
 
     /// `trunc x`: toward zero. The IR's cast to `i32` truncates (the SFPU's
@@ -211,8 +229,8 @@ impl Build<'_> {
     /// defining op, so a copied value takes the id of the copy.
     fn copy(&mut self, old: OpId, op: Op) -> Result<(), ttStatus> {
         let mut op = op;
-        crate::ir::renumber(&mut op, &self.map)?;
-        let id = self.out.push(op);
+        crate::dtype::renumber(&mut op, &self.map)?;
+        let id = self.out.push_id(OpKind::Virtual, op);
         self.map.insert(old, id);
         if let Some(name) = self.old.names.get(&old) {
             self.out.names.insert(id, name.clone());
@@ -243,7 +261,7 @@ copy 32,32 %out [0] = %bo [0]
         // `log2`, `sin`, `cos` and `reciprocal` are lane bodies in `lower`
         // now; `pow`/`div`/`sqrt` are the compositions the pass still writes.
         let k = Kernel::parse(LOG2).expect("the program parses");
-        let out = unfold(&k).expect("the unfold runs");
+        let out = unfold_of(&k).expect("the unfold runs");
         out.verify().expect("the unfolded program verifies");
         assert!(
             out.ops()
@@ -252,7 +270,7 @@ copy 32,32 %out [0] = %bo [0]
         );
         let sqrt = LOG2.replace("%r = log2 %x", "%r = sqrt %x");
         let k = Kernel::parse(&sqrt).expect("the sqrt program parses");
-        let out = unfold(&k).expect("the unfold runs");
+        let out = unfold_of(&k).expect("the unfold runs");
         out.verify().expect("the unfolded sqrt verifies");
         assert!(
             !out.ops()

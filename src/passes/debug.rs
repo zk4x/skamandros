@@ -4,7 +4,7 @@
 //! Debug rendering: the machine kernel's MIR, and the words each role encodes
 //! to.
 //!
-//! The MIR is the compiler's own form ([`crate::mir::MachineKernel`]'s
+//! The MIR is the compiler's own form ([`crate::kernel::Kernel`]'s
 //! `Display`), one line per op. Below it, an encoded role is RISC-V with Tensix
 //! words inline, so the listing decodes both: a Tensix entry prints its
 //! mnemonic and encoded fields, a RISC-V word prints its mnemonic and operands
@@ -20,8 +20,8 @@
 
 use core::fmt;
 
-use crate::encode::{Elem, Stream};
-use crate::mir::MachineKernel;
+use crate::kernel::Kernel;
+use crate::passes::encode::{Elem, Stream};
 use crate::status::ttStatus;
 
 /// Whether the debug listing is asked for. Read once: the encoder checks it per
@@ -38,21 +38,23 @@ pub(crate) fn listing() -> bool {
 /// op per line, each take after the post or push it consumes. The cb credits
 /// are the second half of the same question: which role fills a buffer, which
 /// drains it, and how many pages of it move per loop trip.
-pub(crate) fn machine(m: &MachineKernel) {
-    if std::env::var_os("SKAM_IR").is_some() {
-        eprintln!("--- machine kernel ---\n{m}");
-    }
-    if std::env::var_os("SKAM_ORDER").is_some() {
-        eprintln!("--- synchronization order ---\n{}", m.scheduled());
-    }
-    if std::env::var_os("SKAM_CB").is_some() {
-        cbs(m);
-    }
-    if std::env::var_os("SKAM_SEM").is_some() {
-        sems(m);
-    }
-    if std::env::var_os("SKAM_CTX").is_some() {
-        contexts(m);
+impl Kernel {
+    pub fn print_machine(&self) {
+        if std::env::var_os("SKAM_IR").is_some() {
+            eprintln!("--- machine kernel ---\n{self}");
+        }
+        if std::env::var_os("SKAM_ORDER").is_some() {
+            eprintln!("--- synchronization order ---\n{}", self.scheduled());
+        }
+        if std::env::var_os("SKAM_CB").is_some() {
+            self.print_cbs();
+        }
+        if std::env::var_os("SKAM_SEM").is_some() {
+            self.print_sems();
+        }
+        if std::env::var_os("SKAM_CTX").is_some() {
+            self.print_contexts();
+        }
     }
 }
 
@@ -71,8 +73,8 @@ struct Access {
 ///
 /// `index` is the op's index in its role's stream, the tag the encoded listing
 /// prints beside each word; `depth` is the number of enclosing `Loop` ops.
-fn cb_accesses(m: &MachineKernel) -> Vec<(u16, Access)> {
-    use crate::mir::{Core, MirOp};
+fn cb_accesses(m: &Kernel) -> Vec<(u16, Access)> {
+    use crate::kernel::{Core, Op};
     let mut depth = [0usize; 5];
     let mut nth = [0usize; 5];
     let mut accesses = Vec::new();
@@ -81,21 +83,21 @@ fn cb_accesses(m: &MachineKernel) -> Vec<(u16, Access)> {
         let n = nth[slot];
         nth[slot] += 1;
         match *op {
-            MirOp::Loop { .. } => {
+            Op::Loop { .. } => {
                 depth[slot] += 1;
                 continue;
             }
-            MirOp::EndLoop => {
+            Op::EndLoop => {
                 depth[slot] = depth[slot].saturating_sub(1);
                 continue;
             }
             _ => {}
         }
         let (kind, cb, pages) = match *op {
-            MirOp::CbWait { cb, n } => ("wait", cb, n),
-            MirOp::CbPop { cb, n } => ("pop", cb, n),
-            MirOp::CbReserve { cb, n } => ("reserve", cb, n),
-            MirOp::CbPush { cb, n } => ("push", cb, n),
+            Op::CbWait { cb, n } => ("wait", cb, n),
+            Op::CbPop { cb, n } => ("pop", cb, n),
+            Op::CbReserve { cb, n } => ("reserve", cb, n),
+            Op::CbPush { cb, n } => ("push", cb, n),
             _ => continue,
         };
         let role = match core {
@@ -147,35 +149,35 @@ fn cb_per_trip(accesses: &[(u16, Access)], id: u16) -> Option<(u32, u32, u32, u3
 /// against a consumer that waits twice, or a push outside the loop against a
 /// wait inside it, is named instead of read out of five streams. That is the
 /// cb-side twin of `reg_sync`'s per-section dump.
-pub(crate) fn cbs(m: &MachineKernel) {
-    let accesses = cb_accesses(m);
-    eprintln!("--- cb accesses ---");
-    for (cb, info) in m.cbs.iter() {
-        eprintln!(
-            "cb{} = {} {},{} x{} @0x{:x} iface 0x{:x}",
-            cb.0,
-            info.dtype.name(),
-            info.page[0],
-            info.page[1],
-            info.len,
-            info.base,
-            info.iface_entry
-        );
-        for (_, a) in accesses.iter().filter(|(id, _)| *id == cb.0) {
+impl Kernel {
+    pub fn print_cbs(&self) {
+        let accesses = cb_accesses(self);
+        eprintln!("--- cb accesses ---");
+        for (cb, info) in self.cbs.iter() {
             eprintln!(
-                "  {:<6} {}#{} @depth {} pages {}",
-                a.role, a.kind, a.index, a.depth, a.pages
+                "cb{} = {} {},{} x{} @0x{:x} iface 0x{:x}",
+                cb.0,
+                info.dtype.name(),
+                info.page[0],
+                info.page[1],
+                info.len,
+                info.base,
+                info.iface_entry
             );
-        }
-        if let Some((push, wait, pop, reserve)) = cb_per_trip(&accesses, cb.0) {
-            eprintln!(
-                "  per trip: push {push}, wait {wait}, pop {pop}, reserve {reserve}"
-            );
-            if push != wait {
-                eprintln!("  MISMATCH: push {push} against wait {wait}");
+            for (_, a) in accesses.iter().filter(|(id, _)| *id == cb.0) {
+                eprintln!(
+                    "  {:<6} {}#{} @depth {} pages {}",
+                    a.role, a.kind, a.index, a.depth, a.pages
+                );
             }
-            if pop != reserve {
-                eprintln!("  MISMATCH: pop {pop} against reserve {reserve}");
+            if let Some((push, wait, pop, reserve)) = cb_per_trip(&accesses, cb.0) {
+                eprintln!("  per trip: push {push}, wait {wait}, pop {pop}, reserve {reserve}");
+                if push != wait {
+                    eprintln!("  MISMATCH: push {push} against wait {wait}");
+                }
+                if pop != reserve {
+                    eprintln!("  MISMATCH: pop {pop} against reserve {reserve}");
+                }
             }
         }
     }
@@ -188,85 +190,84 @@ pub(crate) fn cbs(m: &MachineKernel) {
 /// `SemWaitNoGet` only peeks (`semwaitn`). A semaphore that is taken but never
 /// posted is the rung missing between two roles — the seam the unary loop had
 /// when the unpack's post had no matching math wait.
-pub(crate) fn sems(m: &MachineKernel) {
-    use crate::mir::{Core, MirOp};
-    let mut depth = [0usize; 5];
-    let mut nth = [0usize; 5];
-    // (sem, role, kind, index, depth, per-trip?)
-    struct Use {
-        role: &'static str,
-        kind: &'static str,
-        index: usize,
-        depth: usize,
-    }
-    let mut uses: Vec<(u8, Use)> = Vec::new();
-    for (core, op) in m.iter() {
-        let slot = core.slot();
-        let n = nth[slot];
-        nth[slot] += 1;
-        match *op {
-            MirOp::Loop { .. } => {
-                depth[slot] += 1;
-                continue;
-            }
-            MirOp::EndLoop => {
-                depth[slot] = depth[slot].saturating_sub(1);
-                continue;
-            }
-            _ => {}
+impl Kernel {
+    pub fn print_sems(&self) {
+        use crate::kernel::{Core, Op};
+        let mut depth = [0usize; 5];
+        let mut nth = [0usize; 5];
+        // (sem, role, kind, index, depth, per-trip?)
+        struct Use {
+            role: &'static str,
+            kind: &'static str,
+            index: usize,
+            depth: usize,
         }
-        let (kind, sem) = match *op {
-            MirOp::SemWait { sem, .. } => ("take", sem),
-            MirOp::SemGet { sem } => ("get", sem),
-            MirOp::SemWaitNoGet { sem, .. } => ("peek", sem),
-            MirOp::SemWaitFree { sem } => ("free", sem),
-            MirOp::SemPost { sem } | MirOp::SemPostBare { sem } => ("post", sem),
-            _ => continue,
-        };
-        let role = match core {
-            Core::Reader => "reader",
-            Core::Unpack => "unpack",
-            Core::Math => "math",
-            Core::Pack => "pack",
-            Core::Writer => "writer",
-        };
-        uses.push((
-            sem,
-            Use {
-                role,
-                kind,
-                index: n,
-                depth: depth[slot],
-            },
-        ));
-    }
-    eprintln!("--- semaphore credits ---");
-    for (sem, _) in m.sems.iter() {
-        let mut line = format!("sem{sem}:");
-        let mut posts = 0u32;
-        let mut takes = 0u32;
-        let mut all_inside = true;
-        for (id, u) in uses.iter().filter(|(id, _)| id == sem) {
-            line.push_str(&format!(
-                " {} {}#{}@{}",
-                u.role, u.kind, u.index, u.depth
-            ));
-            if u.depth == 0 {
-                all_inside = false;
-                continue;
-            }
-            match u.kind {
-                "post" => posts += 1,
-                "take" | "get" => takes += 1,
+        let mut uses: Vec<(u8, Use)> = Vec::new();
+        for (core, op) in self.iter() {
+            let slot = core.slot();
+            let n = nth[slot];
+            nth[slot] += 1;
+            match *op {
+                Op::Loop { .. } => {
+                    depth[slot] += 1;
+                    continue;
+                }
+                Op::EndLoop => {
+                    depth[slot] = depth[slot].saturating_sub(1);
+                    continue;
+                }
                 _ => {}
             }
-            let _ = id;
+            let (kind, sem) = match *op {
+                Op::SemWait { sem, .. } => ("take", sem),
+                Op::SemGet { sem } => ("get", sem),
+                Op::SemWaitNoGet { sem, .. } => ("peek", sem),
+                Op::SemWaitFree { sem } => ("free", sem),
+                Op::SemPost { sem } | Op::SemPostBare { sem } => ("post", sem),
+                _ => continue,
+            };
+            let role = match core {
+                Core::Reader => "reader",
+                Core::Unpack => "unpack",
+                Core::Math => "math",
+                Core::Pack => "pack",
+                Core::Writer => "writer",
+            };
+            uses.push((
+                sem,
+                Use {
+                    role,
+                    kind,
+                    index: n,
+                    depth: depth[slot],
+                },
+            ));
         }
-        eprintln!("{line}");
-        if all_inside {
-            eprintln!("  per trip: post {posts}, take {takes}");
-            if posts != takes {
-                eprintln!("  MISMATCH: post {posts} against take {takes}");
+        eprintln!("--- semaphore credits ---");
+        for (sem, _) in self.sems.iter() {
+            let mut line = format!("sem{sem}:");
+            let mut posts = 0u32;
+            let mut takes = 0u32;
+            let mut all_inside = true;
+            for (id, u) in uses.iter().filter(|(id, _)| id == sem) {
+                line.push_str(&format!(" {} {}#{}@{}", u.role, u.kind, u.index, u.depth));
+                if u.depth == 0 {
+                    all_inside = false;
+                    continue;
+                }
+                match u.kind {
+                    "post" => posts += 1,
+                    "take" | "get" => takes += 1,
+                    _ => {}
+                }
+                let _ = id;
+            }
+            eprintln!("{line}");
+            if all_inside {
+                eprintln!("  per trip: post {posts}, take {takes}");
+                if posts != takes {
+                    eprintln!("  MISMATCH: post {posts} against take {takes}");
+                }
             }
         }
     }
@@ -298,8 +299,8 @@ pub(crate) struct UnpackTrip {
 /// base write, in walk order. Each loop's body is walked three trips (a loop
 /// that states its count only that many), so a row's `trip` is the number the
 /// refusal's message names.
-fn unpack_trips(m: &MachineKernel) -> Vec<UnpackTrip> {
-    use crate::mir::MirOp;
+fn unpack_trips(m: &Kernel) -> Vec<UnpackTrip> {
+    use crate::kernel::Op;
     use tt_isa::cfg::blackhole::{thcon, thread};
     let bases = [
         thcon::THCON_SEC0_REG3_Base_address.addr32(),
@@ -332,17 +333,17 @@ fn unpack_trips(m: &MachineKernel) -> Vec<UnpackTrip> {
     let mut loops: Vec<(usize, u32, u32)> = Vec::new();
     while i < m.len() {
         match m.op_at(i) {
-            MirOp::Loop { count } => {
+            Op::Loop { count } => {
                 loops.push((i + 1, 0, count.clamp(1, 3)));
                 i += 1;
                 continue;
             }
-            MirOp::LoopReg { .. } => {
+            Op::LoopReg { .. } => {
                 loops.push((i + 1, 0, 3));
                 i += 1;
                 continue;
             }
-            MirOp::EndLoop => {
+            Op::EndLoop => {
                 if let Some((start, done, walk)) = loops.last_mut() {
                     *done += 1;
                     if *done < *walk {
@@ -354,16 +355,16 @@ fn unpack_trips(m: &MachineKernel) -> Vec<UnpackTrip> {
                 i += 1;
                 continue;
             }
-            MirOp::ThreadWord { addr, value } if addr == context_word => {
+            Op::ThreadWord { addr, value } if addr == context_word => {
                 sel = value & 1;
                 sel_at = Some(i);
             }
-            MirOp::Wrcfg { cfg, .. } => {
+            Op::Wrcfg { cfg, .. } => {
                 if let Some((unit, ctx)) = target(cfg) {
                     last[unit] = Some((ctx, i));
                 }
             }
-            MirOp::Li { value, .. } => {
+            Op::Li { value, .. } => {
                 if let Some(at) = u64::from(value).checked_sub(cfg_base) {
                     if at % 4 == 0 {
                         if let Ok(cfg) = u16::try_from(at / 4) {
@@ -374,7 +375,7 @@ fn unpack_trips(m: &MachineKernel) -> Vec<UnpackTrip> {
                     }
                 }
             }
-            MirOp::Unpacr { unit, .. } => {
+            Op::Unpacr { unit, .. } => {
                 if let Some((ctx, wpos)) = last[unit as usize] {
                     trips.push(UnpackTrip {
                         trip: loops.last().map_or(0, |&(_, done, _)| done + 1),
@@ -396,27 +397,29 @@ fn unpack_trips(m: &MachineKernel) -> Vec<UnpackTrip> {
 
 /// Which loop trip changes an unpacker's base context: one line per `Unpacr`
 /// the walk sees, the rows [`unpack_contexts`] refuses on.
-pub(crate) fn contexts(m: &MachineKernel) {
-    if std::env::var_os("SKAM_CTX").is_none() {
-        return;
-    }
-    for trip in unpack_trips(m) {
-        eprintln!(
-            "trip {:<2} op {:>4} unpack {}  write ctx {} (op {:>4})  selected ctx {} (thread word op {}){}",
-            trip.trip,
-            trip.op,
-            trip.unit,
-            trip.write_context,
-            trip.write_op,
-            trip.selected,
-            trip.sel_op
-                .map_or_else(|| "-".to_owned(), |at| at.to_string()),
-            if trip.write_context != trip.selected {
-                "  MISMATCH"
-            } else {
-                ""
-            },
-        );
+impl Kernel {
+    pub fn print_contexts(&self) {
+        if std::env::var_os("SKAM_CTX").is_none() {
+            return;
+        }
+        for trip in unpack_trips(self) {
+            eprintln!(
+                "trip {:<2} op {:>4} unpack {}  write ctx {} (op {:>4})  selected ctx {} (thread word op {}){}",
+                trip.trip,
+                trip.op,
+                trip.unit,
+                trip.write_context,
+                trip.write_op,
+                trip.selected,
+                trip.sel_op
+                    .map_or_else(|| "-".to_owned(), |at| at.to_string()),
+                if trip.write_context != trip.selected {
+                    "  MISMATCH"
+                } else {
+                    ""
+                },
+            );
+        }
     }
 }
 
@@ -430,11 +433,11 @@ pub(crate) fn contexts(m: &MachineKernel) {
 /// launch and is skipped, so a cb that is filled once and drained in a loop is
 /// not refused. It also refuses a program in which an `UNPACR` reads a config
 /// context its unit's last base write did not target ([`unpack_contexts`]).
-pub(crate) fn verify(m: &MachineKernel) -> Result<(), ttStatus> {
+pub(crate) fn verify(m: &Kernel) -> Result<(), ttStatus> {
     if std::env::var_os("SKAM_VERIFY").is_none() {
         return Ok(());
     }
-    let unscheduled = crate::mir::order(m).unscheduled();
+    let unscheduled = crate::kernel::order(m).unscheduled();
     if unscheduled > 0 {
         return Err(crate::status::internal_bug(format!(
             "the scheduled order is incomplete: {unscheduled} op(s) are in a synchronization cycle (SKAM_ORDER prints them)"
@@ -477,7 +480,7 @@ pub(crate) fn verify(m: &MachineKernel) -> Result<(), ttStatus> {
 /// other operand's page while the machine listing looks identical per trip.
 /// Each loop's body is therefore walked three trips: the selected context is
 /// one bit, so trip 2 carries every seam a loop can.
-fn unpack_contexts(m: &MachineKernel) -> Result<(), ttStatus> {
+fn unpack_contexts(m: &Kernel) -> Result<(), ttStatus> {
     for trip in unpack_trips(m) {
         if trip.write_context != trip.selected {
             let selected = trip.sel_op.map_or_else(
@@ -499,7 +502,7 @@ fn unpack_contexts(m: &MachineKernel) -> Result<(), ttStatus> {
 }
 
 /// Print every role's encoded program when `SKAM_IR` is set.
-pub(crate) fn programs(w: &crate::encode::Words) {
+pub(crate) fn programs(w: &crate::passes::encode::Words) {
     if std::env::var_os("SKAM_IR").is_none() {
         return;
     }

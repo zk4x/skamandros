@@ -525,7 +525,10 @@ impl Device {
             let len = (body - done).min(room as usize);
             let staging = staging_at + done as u64;
             if (host & 63) != (staging & 63) {
-                refuse!(ttStatus::TT_ERROR_DRAM_RANGE, "mover_transfer: host address {host:#x} and staging address {staging:#x} are not 64-byte congruent");
+                refuse!(
+                    ttStatus::TT_ERROR_DRAM_RANGE,
+                    "mover_transfer: host address {host:#x} and staging address {staging:#x} are not 64-byte congruent"
+                );
             }
             reads.push([
                 dm::op::HOST_READ,
@@ -636,7 +639,10 @@ impl Device {
                 });
             }
             (None, None) => {
-                refuse!(ttStatus::TT_ERROR_DEVICE, "start_movers: there is neither a mover node nor a host DMA buffer to give one");
+                refuse!(
+                    ttStatus::TT_ERROR_DEVICE,
+                    "start_movers: there is neither a mover node nor a host DMA buffer to give one"
+                );
             }
         }
         Ok(())
@@ -752,7 +758,10 @@ impl Device {
         _handle: u64,
         _bytes: &[u8],
     ) -> Result<(), ttStatus> {
-        refuse!(ttStatus::TT_ERROR_UNSUPPORTED, "mover_write_interleaved needs the device firmware, which this build does not have")
+        refuse!(
+            ttStatus::TT_ERROR_UNSUPPORTED,
+            "mover_write_interleaved needs the device firmware, which this build does not have"
+        )
     }
 
     pub(crate) fn mover_write_channel(
@@ -761,7 +770,10 @@ impl Device {
         _offset: u64,
         _bytes: &[u8],
     ) -> Result<(), ttStatus> {
-        refuse!(ttStatus::TT_ERROR_UNSUPPORTED, "mover_write_channel needs the device firmware, which this build does not have")
+        refuse!(
+            ttStatus::TT_ERROR_UNSUPPORTED,
+            "mover_write_channel needs the device firmware, which this build does not have"
+        )
     }
 
     pub(crate) fn mover_read_interleaved(
@@ -769,7 +781,10 @@ impl Device {
         _handle: u64,
         _out: &mut [u8],
     ) -> Result<(), ttStatus> {
-        refuse!(ttStatus::TT_ERROR_UNSUPPORTED, "mover_read_interleaved needs the device firmware, which this build does not have")
+        refuse!(
+            ttStatus::TT_ERROR_UNSUPPORTED,
+            "mover_read_interleaved needs the device firmware, which this build does not have"
+        )
     }
 }
 

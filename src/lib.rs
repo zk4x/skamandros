@@ -16,38 +16,24 @@ mod fail;
 pub mod abi;
 pub mod card_state;
 
-mod alloc;
 pub mod compile;
-mod debug;
+pub(crate) mod passes;
+pub(crate) use passes::{alloc, debug, encode, lower, optimize};
 pub mod device;
-mod elide;
-pub mod encode;
-mod fuse_matmul_transpose;
+pub mod dtype;
 mod host_dma;
-pub mod ir;
 pub mod kernel;
 mod kmd;
-mod licm;
-mod lock_dst;
-pub mod lower;
-pub mod mir;
 mod module;
-mod mover;
 pub mod op;
-mod optimize;
-mod deadlock;
+pub mod parse;
 mod program_cache;
 mod quasar_mover;
 mod queue;
-mod residency;
 pub mod riscv;
 pub mod runtime;
 mod slab;
 pub mod status;
-mod sync_cbs;
-mod unfold;
-mod unroll;
-mod verify;
 
 /// The host/device wire layout, shared verbatim with the firmware (the same
 /// file, `firmware/src/wire.rs`).
@@ -61,6 +47,3 @@ type Set<T> = std::collections::HashSet<
     T,
     std::hash::BuildHasherDefault<std::collections::hash_map::DefaultHasher>,
 >;
-
-#[cfg(test)]
-mod ir_tests;

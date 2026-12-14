@@ -819,7 +819,10 @@ impl Device {
         match &self.link {
             Link::Driver(kmd) => kmd.allocate_host_dma(bytes),
             Link::Sim(_) => {
-                fail!(ttStatus::TT_ERROR_UNSUPPORTED, "the simulator serves no host DMA, so {bytes} bytes cannot be pinned")
+                fail!(
+                    ttStatus::TT_ERROR_UNSUPPORTED,
+                    "the simulator serves no host DMA, so {bytes} bytes cannot be pinned"
+                )
             }
         }
     }
@@ -1604,12 +1607,18 @@ impl Device {
         // card's identity check is `GET_DEVICE_INFO` at open (`Kmd::open`).
         let id = lib.config_rd32(0, 0);
         if id == u32::MAX {
-            fail!(ttStatus::TT_ERROR_NO_DEVICE, "chip 0's configuration-space dword at offset 0 reads all-ones")
+            fail!(
+                ttStatus::TT_ERROR_NO_DEVICE,
+                "chip 0's configuration-space dword at offset 0 reads all-ones"
+            )
         }
         let vendor = (id & 0xFFFF) as u16;
         let device = (id >> 16) as u16;
         if vendor != VENDOR_ID_TENSTORRENT {
-            fail!(ttStatus::TT_ERROR_NOT_BLACKHOLE, "chip 0 is {vendor:#06x}:{device:#06x}, not vendor {VENDOR_ID_TENSTORRENT:#06x}")
+            fail!(
+                ttStatus::TT_ERROR_NOT_BLACKHOLE,
+                "chip 0 is {vendor:#06x}:{device:#06x}, not vendor {VENDOR_ID_TENSTORRENT:#06x}"
+            )
         }
         // The device id is the whole architecture decision: it chooses both
         // the grid probe and every address the driver uses below the device.
@@ -1721,7 +1730,10 @@ impl Device {
         let state = crate::card_state::State::resolve();
         state.refuse()?;
         if std::env::var_os("TT_HARDWARE").as_deref() != Some(OsStr::new("1")) {
-            fail!(ttStatus::TT_ERROR_DEVICE, "refusing to open the card: TT_HARDWARE=1 is required (and TT_METAL_SIMULATOR is unset)")
+            fail!(
+                ttStatus::TT_ERROR_DEVICE,
+                "refusing to open the card: TT_HARDWARE=1 is required (and TT_METAL_SIMULATOR is unset)"
+            )
         }
         if std::env::var_os(crate::card_state::WRAPPER_ENV).as_deref() != Some(OsStr::new("1")) {
             fail!(
@@ -1926,7 +1938,10 @@ impl Device {
         // set: reading that as "translation is on" would be a sentinel mistaken
         // for an answer, and every tile named afterwards would be a guess.
         if cfg == u32::MAX {
-            fail!(ttStatus::TT_ERROR_DEVICE, "the PCIe NIU's configuration register at 0x{NIU_CFG_0:08X} did not answer; refusing to name any tile")
+            fail!(
+                ttStatus::TT_ERROR_DEVICE,
+                "the PCIe NIU's configuration register at 0x{NIU_CFG_0:08X} did not answer; refusing to name any tile"
+            )
         }
         Ok((cfg >> 14) & 1 != 0)
     }
@@ -1991,10 +2006,16 @@ impl Device {
         // (`blackhole_tt_device.cpp:146-149`) is its own bookkeeping, not this
         // one's.
         let mask = enabled.ok_or_else(|| {
-            failv!(ttStatus::TT_ERROR_TELEMETRY, "none of the ARC's {entries} telemetry entries carries tag ENABLED_GDDR")
+            failv!(
+                ttStatus::TT_ERROR_TELEMETRY,
+                "none of the ARC's {entries} telemetry entries carries tag ENABLED_GDDR"
+            )
         })?;
         BlackholeDram::from_enabled_mask(mask as u8).ok_or_else(|| {
-            failv!(ttStatus::TT_ERROR_TELEMETRY, "the ENABLED_GDDR mask {mask:#010x} names no channel Blackhole's DRAM table has")
+            failv!(
+                ttStatus::TT_ERROR_TELEMETRY,
+                "the ENABLED_GDDR mask {mask:#010x} names no channel Blackhole's DRAM table has"
+            )
         })
     }
 
@@ -2064,7 +2085,10 @@ impl Device {
         // the count), which is also where bits above the fourteen columns are
         // masked off.
         let mask = enabled.ok_or_else(|| {
-            failv!(ttStatus::TT_ERROR_TELEMETRY, "none of the ARC's {entries} telemetry entries carries tag ENABLED_TENSIX_COL")
+            failv!(
+                ttStatus::TT_ERROR_TELEMETRY,
+                "none of the ARC's {entries} telemetry entries carries tag ENABLED_TENSIX_COL"
+            )
         })?;
         tt_isa::arch::blackhole::noc::grid::Tensix::from_enabled_column_mask(mask).ok_or_else(
             || {
@@ -2408,7 +2432,10 @@ impl Device {
     /// (`Dram::FULL`) is not the open chip's when a bank is fused.
     pub(crate) fn dram_endpoint(&self, channel: u8) -> Result<NocCoord, ttStatus> {
         self.dram()?.endpoint(channel).ok_or_else(|| {
-            failv!(ttStatus::TT_ERROR_DRAM_RANGE, "this chip's DRAM model has no channel {channel}")
+            failv!(
+                ttStatus::TT_ERROR_DRAM_RANGE,
+                "this chip's DRAM model has no channel {channel}"
+            )
         })
     }
 
@@ -2433,7 +2460,10 @@ impl Device {
     pub(crate) fn dram_at(&self, address: u64) -> Result<(u8, u64), ttStatus> {
         if address & INTERLEAVED_TAG != 0 {
             // A striped tensor has no single channel; its pages do.
-            fail!(ttStatus::TT_ERROR_DRAM_RANGE, "{address:#x} is a striped-tensor handle (bit 63 set), not a flat DRAM address")
+            fail!(
+                ttStatus::TT_ERROR_DRAM_RANGE,
+                "{address:#x} is a striped-tensor handle (bit 63 set), not a flat DRAM address"
+            )
         }
         let dram = self.dram()?;
         let channel_bytes = dram.channel_bytes();
@@ -2457,7 +2487,10 @@ impl Device {
     /// ever freed here, so "most free" is "least used".
     pub fn alloc_dram(&mut self, bytes: usize) -> Result<u64, ttStatus> {
         if bytes == 0 {
-            fail!(ttStatus::TT_ERROR_ALLOC_ZERO, "a DRAM allocation of 0 bytes was requested")
+            fail!(
+                ttStatus::TT_ERROR_ALLOC_ZERO,
+                "a DRAM allocation of 0 bytes was requested"
+            )
         }
         let bytes = bytes as u64;
         let dram = self.dram()?;
@@ -2512,12 +2545,18 @@ impl Device {
     /// read the layout back from it.
     pub fn alloc_interleaved(&mut self, bytes: usize, page: usize) -> Result<u64, ttStatus> {
         if bytes == 0 || page == 0 {
-            fail!(ttStatus::TT_ERROR_ALLOC_ZERO, "a striped allocation was asked for {bytes} bytes in {page} byte pages")
+            fail!(
+                ttStatus::TT_ERROR_ALLOC_ZERO,
+                "a striped allocation was asked for {bytes} bytes in {page} byte pages"
+            )
         }
         let dram = self.dram()?;
         let channel_bytes = dram.channel_bytes();
         if page as u64 > channel_bytes {
-            fail!(ttStatus::TT_ERROR_DRAM_RANGE, "a {page} byte page is larger than the {channel_bytes} bytes a channel holds")
+            fail!(
+                ttStatus::TT_ERROR_DRAM_RANGE,
+                "a {page} byte page is larger than the {channel_bytes} bytes a channel holds"
+            )
         }
         let pages = bytes.div_ceil(page);
         let channels = dram.channels();
@@ -2597,14 +2636,24 @@ impl Device {
     /// bookkeeping: no card access, so a wedged device still frees.
     pub fn free_tensor(&mut self, handle: u64) -> Result<(), ttStatus> {
         if handle & INTERLEAVED_TAG == 0 {
-            fail!(ttStatus::TT_ERROR_DRAM_RANGE, "{handle:#x} is a DRAM address, not a striped-tensor handle from ttMemAlloc; only handles free")
+            fail!(
+                ttStatus::TT_ERROR_DRAM_RANGE,
+                "{handle:#x} is a DRAM address, not a striped-tensor handle from ttMemAlloc; only handles free"
+            )
         }
         let index = (handle & !INTERLEAVED_TAG) as usize;
         let slot = self.interleaved.get(index).ok_or_else(|| {
-            failv!(ttStatus::TT_ERROR_DRAM_RANGE, "{handle:#x} names no striped tensor this device allocated ({} allocated)", self.interleaved.len())
+            failv!(
+                ttStatus::TT_ERROR_DRAM_RANGE,
+                "{handle:#x} names no striped tensor this device allocated ({} allocated)",
+                self.interleaved.len()
+            )
         })?;
         if !slot.live {
-            fail!(ttStatus::TT_ERROR_DRAM_RANGE, "{handle:#x} was already freed; a handle frees exactly once")
+            fail!(
+                ttStatus::TT_ERROR_DRAM_RANGE,
+                "{handle:#x} was already freed; a handle frees exactly once"
+            )
         }
         let (bytes, page, base) = (slot.bytes, slot.page as usize, slot.base);
         self.interleaved[index].live = false;
@@ -2718,7 +2767,10 @@ impl Device {
         match self.dram()? {
             DramModel::Blackhole(dram) => {
                 let channel = dram.channel(index).ok_or_else(|| {
-                    failv!(ttStatus::TT_ERROR_DRAM_RANGE, "Blackhole's DRAM table has no channel {index} (address {address:#x})")
+                    failv!(
+                        ttStatus::TT_ERROR_DRAM_RANGE,
+                        "Blackhole's DRAM table has no channel {index} (address {address:#x})"
+                    )
                 })?;
                 let ep = channel.preferred(niu);
                 Ok(Endpoint {
@@ -2732,7 +2784,10 @@ impl Device {
             // transaction's own register (`tt_isa::arch::quasar::noc`).
             DramModel::Quasar(dram) => {
                 let channel = dram.channel(index).ok_or_else(|| {
-                    failv!(ttStatus::TT_ERROR_DRAM_RANGE, "Quasar's DRAM table has no channel {index} (address {address:#x})")
+                    failv!(
+                        ttStatus::TT_ERROR_DRAM_RANGE,
+                        "Quasar's DRAM table has no channel {index} (address {address:#x})"
+                    )
                 })?;
                 let ep = channel.preferred();
                 Ok(Endpoint {
@@ -2773,7 +2828,10 @@ impl Device {
             return self.mover_write_channel(index, offset, bytes);
         }
         let ep = dram.endpoint(index).ok_or_else(|| {
-            failv!(ttStatus::TT_ERROR_DRAM_RANGE, "this chip's DRAM model has no endpoint for channel {index} (write at {address:#x})")
+            failv!(
+                ttStatus::TT_ERROR_DRAM_RANGE,
+                "this chip's DRAM model has no endpoint for channel {index} (write at {address:#x})"
+            )
         })?;
         self.window_write(ep, offset, bytes)?;
         // A write is visible through the endpoint it went out of: read the last
@@ -2819,7 +2877,10 @@ impl Device {
             )
         }
         let ep = dram.endpoint(index).ok_or_else(|| {
-            failv!(ttStatus::TT_ERROR_DRAM_RANGE, "this chip's DRAM model has no endpoint for channel {index} (read at {address:#x})")
+            failv!(
+                ttStatus::TT_ERROR_DRAM_RANGE,
+                "this chip's DRAM model has no endpoint for channel {index} (read at {address:#x})"
+            )
         })?;
         self.window_read(ep, offset, out)
     }
@@ -3006,12 +3067,12 @@ impl Device {
     /// region, so a transfer may only begin above that. Before any module is
     /// staged nothing has planned L1 and the whole arena is free, so the
     /// default is the arena's floor, aligned the way the mover requires
-    /// ([`crate::alloc::staging_base`] of the floor).
+    /// ([`crate::passes::alloc::staging_base`] of the floor).
     pub(crate) fn staging_region(&self) -> (u64, u64) {
         self.module_plan
             .map(|plan| (plan.staging_at, plan.staging_bytes))
             .unwrap_or_else(|| {
-                let at = crate::alloc::staging_base(l1::DATA.base as u32);
+                let at = crate::passes::alloc::staging_base(l1::DATA.base as u32);
                 (at, l1::DATA.end - at)
             })
     }
@@ -3350,7 +3411,10 @@ impl Device {
         // A stale status word would satisfy the wait before the image runs.
         self.write32(mailbox::STATUS, 0)?;
         let reset_pc = Blackhole::reset_pc_register(core).map_err(|e| {
-            failv!(ttStatus::TT_ERROR_RESET_PC, "Blackhole has no reset-PC register for {core:?}: {e}")
+            failv!(
+                ttStatus::TT_ERROR_RESET_PC,
+                "Blackhole has no reset-PC register for {core:?}: {e}"
+            )
         })?;
         match reset_pc {
             Some(pc) => {
@@ -3467,7 +3531,13 @@ impl Device {
                 eprintln!(
                     "libskamandros: {status}: no answer at {address:#x} on tile ({x}, {y}) after {limit:?}: the word is static at {value:#010x}"
                 );
-                self.note_stall("wait_for".into(), Some(address), Some(value), self.launch_seq, None);
+                self.note_stall(
+                    "wait_for".into(),
+                    Some(address),
+                    Some(value),
+                    self.launch_seq,
+                    None,
+                );
                 return Err(status);
             }
             self.clock(CYCLES_PER_POLL);
@@ -3737,7 +3807,12 @@ impl Device {
     #[cfg(feature = "firmware")]
     fn stage_image_plan(&mut self) -> Result<(), ttStatus> {
         let copy = self.images.clone().ok_or_else(|| {
-            failv!(ttStatus::TT_ERROR_DEVICE, "tile ({}, {}) is the executor-image source but no plan was noted", self.tile.x(), self.tile.y())
+            failv!(
+                ttStatus::TT_ERROR_DEVICE,
+                "tile ({}, {}) is the executor-image source but no plan was noted",
+                self.tile.x(),
+                self.tile.y()
+            )
         })?;
         let images = executor_images();
         let rects = worker_rectangles(&copy.workers);
@@ -3890,7 +3965,10 @@ impl Device {
     pub fn place(&mut self, at: u32, words: &[u32]) -> Result<(), ttStatus> {
         self.refuse_if_wedged()?;
         if words.is_empty() {
-            fail!(ttStatus::TT_ERROR_EMPTY_PROGRAM, "a program of no words was given to place at {at:#x}")
+            fail!(
+                ttStatus::TT_ERROR_EMPTY_PROGRAM,
+                "a program of no words was given to place at {at:#x}"
+            )
         }
         if words.len() as u64 > u64::from(mailbox::MAX_WORDS) {
             fail!(
@@ -4238,7 +4316,10 @@ impl Device {
     ) -> Result<u32, ttStatus> {
         self.refuse_if_wedged()?;
         if words.is_empty() {
-            fail!(ttStatus::TT_ERROR_EMPTY_PROGRAM, "no program words were given to run at {program_at:#x}")
+            fail!(
+                ttStatus::TT_ERROR_EMPTY_PROGRAM,
+                "no program words were given to run at {program_at:#x}"
+            )
         }
         if (program_at as u64) + 4 * words.len() as u64 > args_at as u64 {
             fail!(
@@ -4314,7 +4395,10 @@ impl Device {
             )
         }
         let (register, bit) = Quasar::reset(core).map_err(|e| {
-            failv!(ttStatus::TT_ERROR_RESET_PC, "Quasar has no reset bit for {core:?}: {e}")
+            failv!(
+                ttStatus::TT_ERROR_RESET_PC,
+                "Quasar has no reset bit for {core:?}: {e}"
+            )
         })?;
         match core {
             Core::Dm(_) => {
@@ -4337,7 +4421,10 @@ impl Device {
                 self.write32(register, value)
             }
             Core::B | Core::T0 | Core::T1 | Core::T2 | Core::NC => {
-                fail!(ttStatus::TT_ERROR_RESET_PC, "Quasar's reset path covers its movers and TRISCs, and {core:?} is neither")
+                fail!(
+                    ttStatus::TT_ERROR_RESET_PC,
+                    "Quasar's reset path covers its movers and TRISCs, and {core:?} is neither"
+                )
             }
         }
     }
@@ -4413,7 +4500,10 @@ impl Device {
                 self.write32(register, current | bit)
             }
             Core::B | Core::T0 | Core::T1 | Core::T2 | Core::NC => {
-                fail!(ttStatus::TT_ERROR_RESET_PC, "Quasar's boot vectors belong to its movers and TRISCs, and {core:?} is neither")
+                fail!(
+                    ttStatus::TT_ERROR_RESET_PC,
+                    "Quasar's boot vectors belong to its movers and TRISCs, and {core:?} is neither"
+                )
             }
         }
     }
@@ -4733,7 +4823,10 @@ impl Device {
 
     fn check_l1(&self, address: u64, len: usize) -> Result<(), ttStatus> {
         let end = address.checked_add(len as u64).ok_or_else(|| {
-            failv!(ttStatus::TT_ERROR_L1_ADDRESS_OVERFLOW, "an L1 access of {len} bytes at {address:#x} overflows the address space")
+            failv!(
+                ttStatus::TT_ERROR_L1_ADDRESS_OVERFLOW,
+                "an L1 access of {len} bytes at {address:#x} overflows the address space"
+            )
         })?;
         if end > self.arch.l1_size() {
             fail!(
@@ -4771,10 +4864,16 @@ impl Device {
 /// the configuration array.
 fn check_bar0(offset: u64, len: usize) -> Result<(), ttStatus> {
     if len == 0 {
-        fail!(ttStatus::TT_ERROR_BAR0_ZERO_LENGTH, "a zero-length BAR0 access at offset {offset:#x}")
+        fail!(
+            ttStatus::TT_ERROR_BAR0_ZERO_LENGTH,
+            "a zero-length BAR0 access at offset {offset:#x}"
+        )
     }
     let end = offset.checked_add(len as u64).ok_or_else(|| {
-        failv!(ttStatus::TT_ERROR_BAR0_OVERFLOW, "a BAR0 access of {len} bytes at offset {offset:#x} overflows the address space")
+        failv!(
+            ttStatus::TT_ERROR_BAR0_OVERFLOW,
+            "a BAR0 access of {len} bytes at offset {offset:#x} overflows the address space"
+        )
     })?;
     let in_aperture = end <= 202 * WINDOW_SIZE;
     let in_config = offset >= TLB_CONFIG_BASE && end <= TLB_CONFIG_BASE + 210 * 12;
@@ -4983,7 +5082,10 @@ pub fn packed_programs(sizes: &[usize]) -> Result<u32, ttStatus> {
             .ok()
             .and_then(|n| n.checked_mul(4))
             .ok_or_else(|| {
-                failv!(ttStatus::TT_ERROR_PROGRAM_AREA_SIZE, "a program of {words} words does not fit a byte count in a word")
+                failv!(
+                    ttStatus::TT_ERROR_PROGRAM_AREA_SIZE,
+                    "a program of {words} words does not fit a byte count in a word"
+                )
             })?;
         at = at
             .checked_add(bytes)
@@ -5007,7 +5109,10 @@ pub fn program_block_bytes(sizes: &[usize], args_words: u32) -> Result<u32, ttSt
     let ring = u64::from(ring_extent(args_words));
     let staging = u64::from(STAGE_MIN.max(programs));
     u32::try_from(ring + staging).map_err(|_| {
-        failv!(ttStatus::TT_ERROR_PROGRAM_AREA_SIZE, "{ring} bytes of ring and {staging} bytes of dense program staging overflow a word")
+        failv!(
+            ttStatus::TT_ERROR_PROGRAM_AREA_SIZE,
+            "{ring} bytes of ring and {staging} bytes of dense program staging overflow a word"
+        )
     })
 }
 
