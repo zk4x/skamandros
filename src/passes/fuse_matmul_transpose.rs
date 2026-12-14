@@ -158,4 +158,3 @@ fn fuse_matmul_transpose_of(k: &Kernel) -> Result<Kernel, ttStatus> {
     }
     Ok(out)
 }
-

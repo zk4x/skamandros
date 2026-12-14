@@ -1172,9 +1172,7 @@ impl Kernel {
                     // `if (last_out) { reserve; pack; push }` puts the
                     // whole circular-buffer operation *inside* the branch,
                     // so it runs once per out block, not once per trip.
-                    if let Some(inner) =
-                        stack[common.min(stack.len())..].iter().rev().find(|l| branch_ids.contains(l)).copied()
-                    {
+                    if let Some(inner) = stack[common.min(stack.len())..].iter().rev().find(|l| branch_ids.contains(l)).copied() {
                         branch_fill = Some(inner);
                     }
                     if branched {
@@ -1295,8 +1293,7 @@ impl Kernel {
                 for WriteAt { at: write, pos: write_at, stack: body, page: _ } in writes {
                     // The body's reads of this cb before its first write in
                     // the body, per page named.
-                    let first_write =
-                        writes.iter().filter(|w| w.stack == **body).map(|w| w.pos).min().unwrap_or(*write_at);
+                    let first_write = writes.iter().filter(|w| w.stack == **body).map(|w| w.pos).min().unwrap_or(*write_at);
                     let mut before: BTreeMap<Option<u32>, Vec<OpId>> = BTreeMap::new();
                     for read in consumers.iter() {
                         if read.cb != *cb || read.stack != *body {
@@ -1673,23 +1670,22 @@ impl Kernel {
                 }
                 continue;
             }
-            if producer_depth < read_keys.len()
-                && p.writes.get(&consumer.cb) == Some(&1) {
-                    // The read is below the scope that publishes the page: its
-                    // circular-buffer operation is hoisted to that scope and shared by the whole loop.
-                    // The circular-buffer operation is the pages the read moves, not one: a partial
-                    // block read hoists its own pages the same way a whole one does.
-                    // A single write publishes once, so one shared circular-buffer operation covers
-                    // every trip.
-                    match p.hoisted.insert((consumer.cb, consumer.stack[producer_depth]), moved) {
-                        Some(previous) if previous != moved => {
-                            eprintln!("libskamandros: cb {} hoist {previous}->{moved}", consumer.cb);
-                            return Err(ttStatus::TT_ERROR_CB_BLOCK);
-                        }
-                        _ => {}
+            if producer_depth < read_keys.len() && p.writes.get(&consumer.cb) == Some(&1) {
+                // The read is below the scope that publishes the page: its
+                // circular-buffer operation is hoisted to that scope and shared by the whole loop.
+                // The circular-buffer operation is the pages the read moves, not one: a partial
+                // block read hoists its own pages the same way a whole one does.
+                // A single write publishes once, so one shared circular-buffer operation covers
+                // every trip.
+                match p.hoisted.insert((consumer.cb, consumer.stack[producer_depth]), moved) {
+                    Some(previous) if previous != moved => {
+                        eprintln!("libskamandros: cb {} hoist {previous}->{moved}", consumer.cb);
+                        return Err(ttStatus::TT_ERROR_CB_BLOCK);
                     }
-                    continue;
+                    _ => {}
                 }
+                continue;
+            }
             // A read below its publishing scope whose cb has more than one
             // write falls through to the per-read circular-buffer operation below: each trip
             // waits for and releases exactly the pages it moves (a spill-shape
@@ -2530,10 +2526,10 @@ fn check_cbs_balanced(k: &Kernel) -> Result<(), ttStatus> {
             };
             if !holds {
                 eprintln!("libskamandros: cb {cb} imbalance {left} pages monomial {monomial:?} depth {depth}");
-                // Deep diagnostic for the next rule: with SKAM_CB_DUMP=1 the
+                // Deep diagnostic for the next rule: with SKAM_DEBUG=4 the
                 // refusal lists every circular-buffer operation of the cb with the monomial it
                 // counts in, so a miscount names its op instead of just a sum.
-                if std::env::var_os("SKAM_CB_DUMP").is_some() {
+                if crate::passes::debug::debug_at(crate::passes::debug::DEBUG_SYNC) {
                     let mut labels2: Vec<(u32, Option<i32>)> = Vec::new();
                     for (id, op) in k.ops() {
                         match *op {
@@ -2931,4 +2927,3 @@ fn is_scalar_immediate(k: &Kernel, value: OpId) -> bool {
         }
     }
 }
-

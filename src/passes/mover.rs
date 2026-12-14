@@ -463,8 +463,7 @@ impl Mover<'_> {
     fn bodies(&mut self, into: &mut Kernel, group: &[Copy]) -> Result<(), ttStatus> {
         for copy in group {
             match copy.op.clone() {
-                Op::Expand { src, offset, pages, span, from }
-                | Op::ExpandPull { src, offset, pages, span, from } => {
+                Op::Expand { src, offset, pages, span, from } | Op::ExpandPull { src, offset, pages, span, from } => {
                     self.new_cb(src)?;
                     let src = self.clone_value(into, src)?;
                     let offset = self.clone_value(into, offset)?;
@@ -488,9 +487,7 @@ impl Mover<'_> {
                 }
                 _ => {}
             }
-            let Op::Copy { dst, src, dst_offset, src_offset, shape, span } =
-                copy.op
-            else {
+            let Op::Copy { dst, src, dst_offset, src_offset, shape, span } = copy.op else {
                 return Err(crate::status::internal_bug("mover: a copy group holds a non-copy op"));
             };
             // The copy's cb must be one this pass placed.

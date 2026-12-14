@@ -11,8 +11,7 @@
 //! back zero whatever the kernel does.
 //!
 //! ttsim: `TT_METAL_SIMULATOR=<fresh> cargo test --test neg_row_probe`
-//! card: `TT_HARDWARE=1 cargo test --test neg_row_probe` under
-//! `flock -w 600 /tmp/opencode/card.lock`, `timeout 70`.
+//! card: `TT_HARDWARE=1 cargo test --test neg_row_probe`.
 
 use std::ffi::{CStr, c_char, c_int, c_void};
 use std::path::PathBuf;
@@ -21,8 +20,7 @@ use std::sync::OnceLock;
 use libloading::{Library, Symbol};
 
 type Init = unsafe extern "C" fn(*mut *mut c_char) -> c_int;
-type Compile =
-    unsafe extern "C" fn(*const c_char, usize, *mut *mut c_void, *mut *mut c_char) -> c_int;
+type Compile = unsafe extern "C" fn(*const c_char, usize, *mut *mut c_void, *mut *mut c_char) -> c_int;
 type ModuleUnload = unsafe extern "C" fn(*mut c_void, *mut *mut c_char) -> c_int;
 type Free = unsafe extern "C" fn(*mut c_char);
 type MemAlloc = unsafe extern "C" fn(u64, u64, *mut u64, *mut *mut c_char) -> c_int;
@@ -77,24 +75,15 @@ fn library_path() -> PathBuf {
     let profile = dir
         .ancestors()
         .find(|d| d.join("deps").is_dir())
-        .unwrap_or_else(|| {
-            panic!(
-                "no profile directory (a `target/<profile>` with `deps`) above {}",
-                exe.display()
-            )
-        });
+        .unwrap_or_else(|| panic!("no profile directory (a `target/<profile>` with `deps`) above {}", exe.display()));
     profile.join(format!("{}skamandros.so", std::env::consts::DLL_PREFIX))
 }
 fn library() -> &'static Library {
     static LIB: OnceLock<Library> = OnceLock::new();
     LIB.get_or_init(|| {
         let path = library_path();
-        let profile = path
-            .parent()
-            .and_then(std::path::Path::file_name)
-            .expect("a profile directory")
-            .to_string_lossy()
-            .into_owned();
+        let profile =
+            path.parent().and_then(std::path::Path::file_name).expect("a profile directory").to_string_lossy().into_owned();
         let cargo = std::env::var("CARGO").unwrap_or_else(|_| "cargo".into());
         let status = std::process::Command::new(cargo)
             .arg("build")
@@ -112,9 +101,7 @@ fn take_error(free: Symbol<Free>, err: *mut c_char) -> String {
     if err.is_null() {
         return "(no error text)".to_string();
     }
-    let s = unsafe { CStr::from_ptr(err) }
-        .to_string_lossy()
-        .into_owned();
+    let s = unsafe { CStr::from_ptr(err) }.to_string_lossy().into_owned();
     unsafe { free(err) };
     s
 }
@@ -137,8 +124,7 @@ fn run_text(text: &str, host: &[f32]) -> Vec<f32> {
     let _guard = LAUNCH.lock().unwrap_or_else(|p| p.into_inner());
     let lib = library();
     let compile: Symbol<Compile> = unsafe { lib.get(b"ttCompile\0") }.expect("ttCompile");
-    let unload: Symbol<ModuleUnload> =
-        unsafe { lib.get(b"ttModuleUnload\0") }.expect("ttModuleUnload");
+    let unload: Symbol<ModuleUnload> = unsafe { lib.get(b"ttModuleUnload\0") }.expect("ttModuleUnload");
     let free: Symbol<Free> = unsafe { lib.get(b"ttFree\0") }.expect("ttFree");
     let init: Symbol<Init> = unsafe { lib.get(b"ttInit\0") }.expect("ttInit");
     let alloc: Symbol<MemAlloc> = unsafe { lib.get(b"ttMemAlloc\0") }.expect("ttMemAlloc");
@@ -148,27 +134,12 @@ fn run_text(text: &str, host: &[f32]) -> Vec<f32> {
     let release: Symbol<Release> = unsafe { lib.get(b"ttRelease\0") }.expect("ttRelease");
 
     let mut err: *mut c_char = std::ptr::null_mut();
-    assert_eq!(
-        unsafe { init(&mut err) },
-        TT_OK,
-        "ttInit: {}",
-        take_error(free, err)
-    );
+    assert_eq!(unsafe { init(&mut err) }, TT_OK, "ttInit: {}", take_error(free, err));
 
     let bytes = host.len() * 4;
     let (mut input, mut output) = (0u64, 0u64);
-    assert_eq!(
-        unsafe { alloc(bytes as u64, 4096, &mut input, &mut err) },
-        TT_OK,
-        "input: {}",
-        take_error(free, err)
-    );
-    assert_eq!(
-        unsafe { alloc(bytes as u64, 4096, &mut output, &mut err) },
-        TT_OK,
-        "output: {}",
-        take_error(free, err)
-    );
+    assert_eq!(unsafe { alloc(bytes as u64, 4096, &mut input, &mut err) }, TT_OK, "input: {}", take_error(free, err));
+    assert_eq!(unsafe { alloc(bytes as u64, 4096, &mut output, &mut err) }, TT_OK, "output: {}", take_error(free, err));
 
     let host_bytes: Vec<u8> = host.iter().flat_map(|v| v.to_le_bytes()).collect();
     assert_eq!(
@@ -187,30 +158,12 @@ fn run_text(text: &str, host: &[f32]) -> Vec<f32> {
     );
 
     let params = [input, output];
-    assert_eq!(
-        unsafe { launch(module, params.as_ptr(), params.len(), &mut err) },
-        TT_OK,
-        "ttLaunch: {}",
-        take_error(free, err)
-    );
+    assert_eq!(unsafe { launch(module, params.as_ptr(), params.len(), &mut err) }, TT_OK, "ttLaunch: {}", take_error(free, err));
 
     let mut back = vec![0u8; bytes];
-    assert_eq!(
-        unsafe { d2h(back.as_mut_ptr(), output, back.len(), &mut err) },
-        TT_OK,
-        "download: {}",
-        take_error(free, err)
-    );
-    let got: Vec<f32> = back
-        .chunks_exact(4)
-        .map(|c| f32::from_le_bytes(c.try_into().unwrap()))
-        .collect();
-    assert_eq!(
-        unsafe { unload(module, &mut err) },
-        TT_OK,
-        "unload: {}",
-        take_error(free, err)
-    );
+    assert_eq!(unsafe { d2h(back.as_mut_ptr(), output, back.len(), &mut err) }, TT_OK, "download: {}", take_error(free, err));
+    let got: Vec<f32> = back.chunks_exact(4).map(|c| f32::from_le_bytes(c.try_into().unwrap())).collect();
+    assert_eq!(unsafe { unload(module, &mut err) }, TT_OK, "unload: {}", take_error(free, err));
     let mut err2: *mut c_char = std::ptr::null_mut();
     unsafe { release(&mut err2) };
     got
@@ -226,10 +179,7 @@ fn row_lanes(tile: &[f32]) -> Vec<f32> {
 fn neg_row_probe() {
     let host = row_tile();
     let got = run_text(NEG_ROW, &host);
-    let (want, got) = (
-        row_lanes(&host).iter().map(|x| -x).collect::<Vec<_>>(),
-        row_lanes(&got),
-    );
+    let (want, got) = (row_lanes(&host).iter().map(|x| -x).collect::<Vec<_>>(), row_lanes(&got));
     let mut wrong = 0;
     for (i, (x, y)) in want.iter().zip(&got).enumerate() {
         if *y != *x {

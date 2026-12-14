@@ -11,8 +11,7 @@ use std::sync::{Mutex, MutexGuard, OnceLock};
 
 use libloading::{Library, Symbol};
 
-type Compile =
-    unsafe extern "C" fn(*const c_char, usize, *mut *mut c_void, *mut *mut c_char) -> c_int;
+type Compile = unsafe extern "C" fn(*const c_char, usize, *mut *mut c_void, *mut *mut c_char) -> c_int;
 type ModuleUnload = unsafe extern "C" fn(*mut c_void, *mut *mut c_char) -> c_int;
 type Free = unsafe extern "C" fn(*mut c_void);
 type Init = unsafe extern "C" fn(*mut *mut c_char) -> c_int;
@@ -25,10 +24,7 @@ const TT_OK: c_int = 0;
 
 fn device() -> MutexGuard<'static, ()> {
     static DEVICE: OnceLock<Mutex<()>> = OnceLock::new();
-    DEVICE
-        .get_or_init(|| Mutex::new(()))
-        .lock()
-        .unwrap_or_else(|p| p.into_inner())
+    DEVICE.get_or_init(|| Mutex::new(())).lock().unwrap_or_else(|p| p.into_inner())
 }
 
 fn library() -> &'static Library {
@@ -56,9 +52,7 @@ fn take_error(free: &Symbol<Free>, err: *mut c_char) -> String {
     if err.is_null() {
         return "<no message>".to_string();
     }
-    let message = unsafe { CStr::from_ptr(err) }
-        .to_string_lossy()
-        .into_owned();
+    let message = unsafe { CStr::from_ptr(err) }.to_string_lossy().into_owned();
     unsafe { free(err.cast()) };
     message
 }
@@ -67,17 +61,11 @@ fn run(program: &str, input: &[u8], out_bytes: usize) -> Vec<u8> {
     run_timed(program, input, out_bytes, 1).0
 }
 
-fn run_timed(
-    program: &str,
-    input: &[u8],
-    out_bytes: usize,
-    launches: usize,
-) -> (Vec<u8>, std::time::Duration) {
+fn run_timed(program: &str, input: &[u8], out_bytes: usize, launches: usize) -> (Vec<u8>, std::time::Duration) {
     let _device = device();
     let lib = library();
     let compile: Symbol<Compile> = unsafe { lib.get(b"ttCompile\0") }.expect("ttCompile");
-    let unload: Symbol<ModuleUnload> =
-        unsafe { lib.get(b"ttModuleUnload\0") }.expect("ttModuleUnload");
+    let unload: Symbol<ModuleUnload> = unsafe { lib.get(b"ttModuleUnload\0") }.expect("ttModuleUnload");
     let free: Symbol<Free> = unsafe { lib.get(b"ttFree\0") }.expect("ttFree");
     let init: Symbol<Init> = unsafe { lib.get(b"ttInit\0") }.expect("ttInit");
     let alloc: Symbol<MemAlloc> = unsafe { lib.get(b"ttMemAlloc\0") }.expect("ttMemAlloc");
@@ -85,52 +73,20 @@ fn run_timed(
     let d2h: Symbol<MemcpyD2H> = unsafe { lib.get(b"ttMemcpyD2H\0") }.expect("ttMemcpyD2H");
     let launch: Symbol<Launch> = unsafe { lib.get(b"ttLaunch\0") }.expect("ttLaunch");
     let mut err: *mut c_char = std::ptr::null_mut();
-    assert_eq!(
-        unsafe { init(&mut err) },
-        TT_OK,
-        "ttInit: {}",
-        take_error(&free, err)
-    );
+    assert_eq!(unsafe { init(&mut err) }, TT_OK, "ttInit: {}", take_error(&free, err));
     let (mut input_at, mut output_at) = (0u64, 0u64);
-    assert_eq!(
-        unsafe { alloc(input.len(), 4096, &mut input_at, &mut err) },
-        TT_OK,
-        "input: {}",
-        take_error(&free, err)
-    );
-    assert_eq!(
-        unsafe { alloc(out_bytes, 4096, &mut output_at, &mut err) },
-        TT_OK,
-        "output: {}",
-        take_error(&free, err)
-    );
-    assert_eq!(
-        unsafe { h2d(input_at, input.as_ptr(), input.len(), &mut err) },
-        TT_OK,
-        "upload: {}",
-        take_error(&free, err)
-    );
+    assert_eq!(unsafe { alloc(input.len(), 4096, &mut input_at, &mut err) }, TT_OK, "input: {}", take_error(&free, err));
+    assert_eq!(unsafe { alloc(out_bytes, 4096, &mut output_at, &mut err) }, TT_OK, "output: {}", take_error(&free, err));
+    assert_eq!(unsafe { h2d(input_at, input.as_ptr(), input.len(), &mut err) }, TT_OK, "upload: {}", take_error(&free, err));
     let mut module: *mut c_void = std::ptr::null_mut();
     assert_eq!(
-        unsafe {
-            compile(
-                program.as_ptr().cast(),
-                program.len(),
-                &mut module,
-                &mut err,
-            )
-        },
+        unsafe { compile(program.as_ptr().cast(), program.len(), &mut module, &mut err,) },
         TT_OK,
         "compile: {}",
         take_error(&free, err)
     );
     let params = [input_at, output_at];
-    assert_eq!(
-        unsafe { launch(module, params.as_ptr(), params.len(), &mut err) },
-        TT_OK,
-        "launch: {}",
-        take_error(&free, err)
-    );
+    assert_eq!(unsafe { launch(module, params.as_ptr(), params.len(), &mut err) }, TT_OK, "launch: {}", take_error(&free, err));
     let clock = std::time::Instant::now();
     for _ in 1..launches {
         assert_eq!(
@@ -142,34 +98,15 @@ fn run_timed(
     }
     let elapsed = clock.elapsed();
     let mut back = vec![0u8; out_bytes];
-    assert_eq!(
-        unsafe { d2h(back.as_mut_ptr(), output_at, back.len(), &mut err) },
-        TT_OK,
-        "download: {}",
-        take_error(&free, err)
-    );
-    assert_eq!(
-        unsafe { unload(module, &mut err) },
-        TT_OK,
-        "unload: {}",
-        take_error(&free, err)
-    );
+    assert_eq!(unsafe { d2h(back.as_mut_ptr(), output_at, back.len(), &mut err) }, TT_OK, "download: {}", take_error(&free, err));
+    assert_eq!(unsafe { unload(module, &mut err) }, TT_OK, "unload: {}", take_error(&free, err));
     (back, elapsed)
 }
 
 fn fan_out(op: &str) -> String {
-    let nx: usize = std::env::var("SKAM_WALL_NX")
-        .ok()
-        .and_then(|n| n.parse().ok())
-        .unwrap_or(2);
-    let ny: usize = std::env::var("SKAM_WALL_NY")
-        .ok()
-        .and_then(|n| n.parse().ok())
-        .unwrap_or(1);
-    let pages: usize = std::env::var("SKAM_WALL_PAGES")
-        .ok()
-        .and_then(|n| n.parse().ok())
-        .unwrap_or(1);
+    let nx: usize = std::env::var("SKAM_WALL_NX").ok().and_then(|n| n.parse().ok()).unwrap_or(2);
+    let ny: usize = std::env::var("SKAM_WALL_NY").ok().and_then(|n| n.parse().ok()).unwrap_or(1);
+    let pages: usize = std::env::var("SKAM_WALL_PAGES").ok().and_then(|n| n.parse().ok()).unwrap_or(1);
     let tiles = nx * ny;
     let mut text = format!(
         "\
@@ -222,59 +159,33 @@ fn pull_matches_push_bit_for_bit() {
     let push = run(&fan_out("expand"), &bytes, 8192);
     let pull = run(&fan_out("expand_pull"), &bytes, 8192);
     assert_eq!(pull, push, "pull and push differ");
-    let got: Vec<f32> = pull
-        .chunks_exact(4)
-        .map(|c| f32::from_le_bytes(c.try_into().unwrap()))
-        .collect();
+    let got: Vec<f32> = pull.chunks_exact(4).map(|c| f32::from_le_bytes(c.try_into().unwrap())).collect();
     for t in 0..2 {
         for i in 0..1024 {
-            assert_eq!(
-                got[t * 1024 + i],
-                -input[i],
-                "tile {t} element {i} is not the negated leader page"
-            );
+            assert_eq!(got[t * 1024 + i], -input[i], "tile {t} element {i} is not the negated leader page");
         }
     }
 }
 
 /// Wall comparison: the same fan-out pushed and pulled, timed over
 /// repeated launches. Values are gated too, so a faster wrong answer
-/// cannot pass. Card: `flock -w 600 /tmp/opencode/card.lock timeout 70
+/// cannot pass. Card: `TT_HARDWARE=1 cargo test ...`
 /// TT_HARDWARE=1 cargo test --test pull_vs_push pull_wall --
 /// --exact --nocapture`. On the simulator the times are model time, not
 /// a rate — only the value gates matter there.
 #[test]
 fn pull_wall() {
-    let launches: usize = std::env::var("SKAM_WALL_LAUNCHES")
-        .ok()
-        .and_then(|n| n.parse().ok())
-        .filter(|n| *n > 0)
-        .unwrap_or(20);
-    let nx: usize = std::env::var("SKAM_WALL_NX")
-        .ok()
-        .and_then(|n| n.parse().ok())
-        .unwrap_or(2);
-    let ny: usize = std::env::var("SKAM_WALL_NY")
-        .ok()
-        .and_then(|n| n.parse().ok())
-        .unwrap_or(1);
+    let launches: usize = std::env::var("SKAM_WALL_LAUNCHES").ok().and_then(|n| n.parse().ok()).filter(|n| *n > 0).unwrap_or(20);
+    let nx: usize = std::env::var("SKAM_WALL_NX").ok().and_then(|n| n.parse().ok()).unwrap_or(2);
+    let ny: usize = std::env::var("SKAM_WALL_NY").ok().and_then(|n| n.parse().ok()).unwrap_or(1);
     let tiles = nx * ny;
-    let pages: usize = std::env::var("SKAM_WALL_PAGES")
-        .ok()
-        .and_then(|n| n.parse().ok())
-        .unwrap_or(1);
-    let input: Vec<f32> = (0..tiles * pages * 1024)
-        .map(|i| i as f32 * 0.5 - 256.0)
-        .collect();
+    let pages: usize = std::env::var("SKAM_WALL_PAGES").ok().and_then(|n| n.parse().ok()).unwrap_or(1);
+    let input: Vec<f32> = (0..tiles * pages * 1024).map(|i| i as f32 * 0.5 - 256.0).collect();
     let bytes: Vec<u8> = input.iter().flat_map(|v| v.to_le_bytes()).collect();
     let out_bytes = tiles * pages * 4096;
     let (push, push_dt) = run_timed(&fan_out("expand"), &bytes, out_bytes, launches);
     let (pull, pull_dt) = run_timed(&fan_out("expand_pull"), &bytes, out_bytes, launches);
     assert_eq!(pull, push, "pull and push differ on the wall body");
     let per = |dt: std::time::Duration| dt.as_secs_f64() * 1000.0 / launches as f64;
-    eprintln!(
-        "pull_wall: push {:.3} ms/launch, pull {:.3} ms/launch over {launches} launches",
-        per(push_dt),
-        per(pull_dt)
-    );
+    eprintln!("pull_wall: push {:.3} ms/launch, pull {:.3} ms/launch over {launches} launches", per(push_dt), per(pull_dt));
 }

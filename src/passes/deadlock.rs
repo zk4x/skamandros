@@ -845,7 +845,7 @@ fn drive(m: &Kernel, reg_trips: u32) -> Drive {
         if !progress {
             let blocked: Vec<(Core, Option<Op>)> =
                 roles.iter().map(|r| (r.core, if r.done { None } else { r.current() })).collect();
-            if std::env::var_os("SKAM_DEBUG").is_some() {
+            if crate::passes::debug::debug_at(crate::passes::debug::DEBUG_SYNC) {
                 eprintln!("pace: {pace:?}");
                 for role in &roles {
                     eprintln!("pace: {:?} at op {} of {}, loops {:?}", role.core, role.pc, role.ops.len(), role.loops);
@@ -952,17 +952,15 @@ fn check_niu_barriers(m: &Kernel) -> Result<(), ttStatus> {
                         return Err(ttStatus::TT_ERROR_CB_DEADLOCK);
                     }
                 }
-                Op::NiuWritesFlushed { issued: r, .. }
-                    if (core != Core::Writer || r != reg::S5 || pending) => {
-                        eprintln!(
-                            "skamandros: NIU barrier deadlock: {core:?}: {op:?} counts an issue the NIU was never asked for, so its target never moves"
-                        );
-                        return Err(ttStatus::TT_ERROR_CB_DEADLOCK);
-                    }
+                Op::NiuWritesFlushed { issued: r, .. } if (core != Core::Writer || r != reg::S5 || pending) => {
+                    eprintln!(
+                        "skamandros: NIU barrier deadlock: {core:?}: {op:?} counts an issue the NIU was never asked for, so its target never moves"
+                    );
+                    return Err(ttStatus::TT_ERROR_CB_DEADLOCK);
+                }
                 _ => {}
             }
         }
     }
     Ok(())
 }
-

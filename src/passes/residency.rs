@@ -225,4 +225,3 @@ fn apply(k: &mut Kernel, plans: &[Resident]) -> Result<(), ttStatus> {
     }
     Ok(())
 }
-

@@ -25,8 +25,7 @@ use std::time::Instant;
 use libloading::{Library, Symbol};
 
 type AbiVersion = unsafe extern "C" fn() -> u32;
-type Compile =
-    unsafe extern "C" fn(*const c_char, usize, *mut *mut c_void, *mut *mut c_char) -> c_int;
+type Compile = unsafe extern "C" fn(*const c_char, usize, *mut *mut c_void, *mut *mut c_char) -> c_int;
 type ModuleUnload = unsafe extern "C" fn(*mut c_void, *mut *mut c_char) -> c_int;
 type Free = unsafe extern "C" fn(*mut c_void);
 type Init = unsafe extern "C" fn(*mut *mut c_char) -> c_int;
@@ -54,12 +53,7 @@ fn library_path() -> PathBuf {
     let profile = dir
         .ancestors()
         .find(|d| d.join("deps").is_dir())
-        .unwrap_or_else(|| {
-            panic!(
-                "no profile directory (a `target/<profile>` with `deps`) above {}",
-                exe.display()
-            )
-        });
+        .unwrap_or_else(|| panic!("no profile directory (a `target/<profile>` with `deps`) above {}", exe.display()));
     profile.join(format!("{}skamandros.so", std::env::consts::DLL_PREFIX))
 }
 fn library() -> &'static Library {
@@ -74,18 +68,10 @@ fn library() -> &'static Library {
 /// `cargo build --lib` in the profile next to this test binary, so the
 /// library is never a stale one from an earlier edit.
 fn build_library(path: &Path) {
-    let profile = path
-        .parent()
-        .and_then(Path::file_name)
-        .expect("a profile directory")
-        .to_string_lossy()
-        .into_owned();
+    let profile = path.parent().and_then(Path::file_name).expect("a profile directory").to_string_lossy().into_owned();
     let cargo = std::env::var("CARGO").unwrap_or_else(|_| "cargo".into());
     let mut command = std::process::Command::new(cargo);
-    command
-        .arg("build")
-        .arg("--lib")
-        .current_dir(env!("CARGO_MANIFEST_DIR"));
+    command.arg("build").arg("--lib").current_dir(env!("CARGO_MANIFEST_DIR"));
     match profile.as_str() {
         "debug" => {}
         "release" => {
@@ -96,20 +82,14 @@ fn build_library(path: &Path) {
         }
     }
     let out = command.output().expect("cargo runs");
-    assert!(
-        out.status.success(),
-        "cargo build --lib failed for {profile}:\n{}",
-        String::from_utf8_lossy(&out.stderr)
-    );
+    assert!(out.status.success(), "cargo build --lib failed for {profile}:\n{}", String::from_utf8_lossy(&out.stderr));
 }
 
 fn take_error(free: &Symbol<Free>, err: *mut c_char) -> String {
     if err.is_null() {
         return String::from("<no message>");
     }
-    let msg = unsafe { CStr::from_ptr(err) }
-        .to_string_lossy()
-        .into_owned();
+    let msg = unsafe { CStr::from_ptr(err) }.to_string_lossy().into_owned();
     unsafe { free(err as *mut c_void) };
     msg
 }
@@ -142,12 +122,7 @@ impl Abi {
                 launch: lib.get(b"ttLaunch\0").expect("ttLaunch"),
             };
             let mut err: *mut c_char = std::ptr::null_mut();
-            assert_eq!(
-                (abi.init)(&mut err),
-                TT_OK,
-                "ttInit: {}",
-                take_error(&abi.free, err)
-            );
+            assert_eq!((abi.init)(&mut err), TT_OK, "ttInit: {}", take_error(&abi.free, err));
             abi
         }
     }
@@ -155,8 +130,7 @@ impl Abi {
     fn compile(&self, text: &str) -> *mut c_void {
         let mut module: *mut c_void = std::ptr::null_mut();
         let mut err: *mut c_char = std::ptr::null_mut();
-        let code =
-            unsafe { (self.compile)(text.as_ptr().cast(), text.len(), &mut module, &mut err) };
+        let code = unsafe { (self.compile)(text.as_ptr().cast(), text.len(), &mut module, &mut err) };
         assert_eq!(code, TT_OK, "ttCompile: {}", take_error(&self.free, err));
         module
     }
@@ -164,12 +138,7 @@ impl Abi {
     fn unload(&self, module: *mut c_void) {
         let mut err: *mut c_char = std::ptr::null_mut();
         let code = unsafe { (self.unload)(module, &mut err) };
-        assert_eq!(
-            code,
-            TT_OK,
-            "ttModuleUnload: {}",
-            take_error(&self.free, err)
-        );
+        assert_eq!(code, TT_OK, "ttModuleUnload: {}", take_error(&self.free, err));
     }
 
     fn alloc(&self, bytes: usize, page: usize) -> u64 {
@@ -252,15 +221,9 @@ fn the_card_reads_a_striped_tensor_back_at_dram_rate() {
     // page-multiple; 243 pages is 0.949 MiB, the logged answer's size band.
     let logits = ((0.947 * 1024.0 * 1024.0) as usize).div_ceil(page) * page;
 
-    for (label, bytes) in [
-        ("1 page", page),
-        ("192 pages", 192 * page),
-        ("0.947 MiB", logits),
-    ] {
+    for (label, bytes) in [("1 page", page), ("192 pages", 192 * page), ("0.947 MiB", logits)] {
         let tensor = abi.alloc(bytes, page);
-        let pattern: Vec<u8> = (0..bytes)
-            .map(|i| ((i.wrapping_mul(37)) ^ (i >> 5)) as u8)
-            .collect();
+        let pattern: Vec<u8> = (0..bytes).map(|i| ((i.wrapping_mul(37)) ^ (i >> 5)) as u8).collect();
         abi.h2d(tensor, &pattern);
 
         use_window(true);
@@ -308,19 +271,14 @@ fn the_card_reads_back_after_a_launch() {
     let mut reads: Vec<(usize, f64)> = Vec::new();
     for bytes in [64 * page, 192 * page, logits] {
         let tensor = abi.alloc(bytes, page);
-        let pattern: Vec<u8> = (0..bytes)
-            .map(|i| ((i.wrapping_mul(37)) ^ (i >> 5)) as u8)
-            .collect();
+        let pattern: Vec<u8> = (0..bytes).map(|i| ((i.wrapping_mul(37)) ^ (i >> 5)) as u8).collect();
         abi.h2d(tensor, &pattern);
         use_window(false);
         let mut out = vec![0u8; bytes];
         let first = Instant::now();
         abi.d2h(tensor, &mut out);
         let cold_us = first.elapsed().as_secs_f64() * 1.0e6;
-        assert_eq!(
-            out, pattern,
-            "the first post-launch read is not the bytes written"
-        );
+        assert_eq!(out, pattern, "the first post-launch read is not the bytes written");
         let hot = read_us(&abi, tensor, &pattern, 10);
         // The same tensor through the window, after the card's own copy: the
         // two paths must carry the same bytes.
@@ -328,10 +286,7 @@ fn the_card_reads_back_after_a_launch() {
         let mut window = vec![0u8; bytes];
         abi.d2h(tensor, &mut window);
         use_window(false);
-        assert_eq!(
-            window, out,
-            "the window path and the post-launch DMA differ"
-        );
+        assert_eq!(window, out, "the window path and the post-launch DMA differ");
         let window_us = read_us(&abi, tensor, &pattern, 5);
         println!(
             "post-launch {:>3} pages: first {cold_us:9.2} us ({:7.1} MiB/s)  hot {hot:9.2} us ({:7.1} MiB/s)  window {window_us:9.2} us ({:7.1} MiB/s)",
@@ -344,11 +299,7 @@ fn the_card_reads_back_after_a_launch() {
     }
     // The answer-sized reads are the DMA's, not the window's.
     for &(bytes, hot) in &reads[1..] {
-        assert!(
-            hot < 10_000.0,
-            "a {}-byte post-launch read took {hot:.2} us; it is not the DMA path",
-            bytes
-        );
+        assert!(hot < 10_000.0, "a {}-byte post-launch read took {hot:.2} us; it is not the DMA path", bytes);
     }
 }
 
@@ -357,7 +308,7 @@ fn the_card_reads_back_after_a_launch() {
 /// path, not a download between generations.
 ///
 /// Card only: `#[ignore]`d because the simulator serves no host DMA.
-/// `TT_HARDWARE=1 LD_LIBRARY_PATH=target/release timeout 70 <bin> --exact
+/// `TT_HARDWARE=1 LD_LIBRARY_PATH=target/release <bin> --exact
 /// the_card_downloads_only_after_the_last_launch --nocapture`
 #[test]
 #[ignore]
@@ -375,18 +326,13 @@ fn the_card_downloads_only_after_the_last_launch() {
     for launch in 1..=3 {
         let start = Instant::now();
         abi.launch(module, &[input, output]);
-        println!(
-            "launch {launch}: acked in {:.3} ms",
-            start.elapsed().as_secs_f64() * 1.0e3
-        );
+        println!("launch {launch}: acked in {:.3} ms", start.elapsed().as_secs_f64() * 1.0e3);
     }
     abi.unload(module);
 
     let bytes = 192 * page;
     let tensor = abi.alloc(bytes, page);
-    let pattern: Vec<u8> = (0..bytes)
-        .map(|i| ((i.wrapping_mul(37)) ^ (i >> 5)) as u8)
-        .collect();
+    let pattern: Vec<u8> = (0..bytes).map(|i| ((i.wrapping_mul(37)) ^ (i >> 5)) as u8).collect();
     abi.h2d(tensor, &pattern);
     use_window(false);
     let hot = read_us(&abi, tensor, &pattern, 10);
@@ -407,7 +353,7 @@ fn the_card_downloads_only_after_the_last_launch() {
 /// that the repair flips the failure, not merely that the control stays green.
 ///
 /// Card only: `#[ignore]`d because the simulator serves no host DMA.
-/// `TT_HARDWARE=1 LD_LIBRARY_PATH=target/release timeout 70 <bin> --exact
+/// `TT_HARDWARE=1 LD_LIBRARY_PATH=target/release <bin> --exact
 /// --ignored the_card_downloads_between_generations --nocapture`
 #[test]
 #[ignore]
@@ -424,9 +370,7 @@ fn the_card_downloads_between_generations() {
     abi.h2d(input, &vec![0u8; page]);
     let bytes = 192 * page;
     let tensor = abi.alloc(bytes, page);
-    let pattern: Vec<u8> = (0..bytes)
-        .map(|i| ((i.wrapping_mul(37)) ^ (i >> 5)) as u8)
-        .collect();
+    let pattern: Vec<u8> = (0..bytes).map(|i| ((i.wrapping_mul(37)) ^ (i >> 5)) as u8).collect();
     abi.h2d(tensor, &pattern);
     use_window(false);
     for launch in 1..=3 {
@@ -434,10 +378,7 @@ fn the_card_downloads_between_generations() {
         abi.launch(module, &[input, output]);
         let ack = start.elapsed().as_secs_f64() * 1.0e3;
         let hot = read_us(&abi, tensor, &pattern, 10);
-        println!(
-            "launch {launch}: acked in {ack:.3} ms; download {hot:9.2} us ({:7.1} MiB/s)",
-            rate(bytes, hot),
-        );
+        println!("launch {launch}: acked in {ack:.3} ms; download {hot:9.2} us ({:7.1} MiB/s)", rate(bytes, hot),);
     }
     abi.unload(module);
 }
@@ -448,7 +389,7 @@ fn the_card_downloads_between_generations() {
 /// path; it failed with a 1 MiB period before the chunk-copy fix.
 ///
 /// Card only: `#[ignore]`d because the simulator serves no host DMA.
-/// `scripts/card_run.sh --timeout 70 -- <bin> --exact --ignored --nocapture
+/// `TT_HARDWARE=1 <bin> --exact --ignored --nocapture
 ///  the_card_downloads_more_than_one_megabyte_across_chunks`
 #[test]
 #[ignore]
@@ -461,9 +402,7 @@ fn the_card_downloads_more_than_one_megabyte_across_chunks() {
     let page = 4096usize;
     let bytes = 600 * page; // 2.34 MiB = three 1 MiB chunks
     let tensor = abi.alloc(bytes, page);
-    let pattern: Vec<u8> = (0..bytes / 4)
-        .flat_map(|word| (word as u32).to_le_bytes())
-        .collect();
+    let pattern: Vec<u8> = (0..bytes / 4).flat_map(|word| (word as u32).to_le_bytes()).collect();
     abi.h2d(tensor, &pattern);
     use_window(false);
     let hot = read_us(&abi, tensor, &pattern, 10);

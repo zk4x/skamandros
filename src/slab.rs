@@ -191,7 +191,6 @@ impl<Id: SlabId, T> Slab<Id, T> {
     pub(crate) fn len(&self) -> Id {
         Id::from(self.values.len() - self.empty.len())
     }
-
 }
 
 impl<Id: SlabId, T> Index<Id> for Slab<Id, T> {

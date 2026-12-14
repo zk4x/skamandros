@@ -6,7 +6,7 @@
 #
 #   scripts/pc_op.sh <listing.txt> <pc>...
 #
-# `<listing.txt>` is a run's output with `SKAM_IR=1`: it holds the placed-program
+# `<listing.txt>` is a run's output with `SKAM_DEBUG=5`: it holds the placed-program
 # table (`reader 0x4c900..0x4d5b4 (813 words)`) and the encoded listing per role
 # (`   867: 0x... lw t1, 0(t0)  ; #238 SemPollBelow { sem: 5, bound: 2 }`).
 # A traced `pc` is looked up as `(pc - role base) / 4`, which is the word index
@@ -17,7 +17,7 @@
 # `TTSIM_TRACE=2` line away from the op that blocks it, with no trace diff.
 set -u
 
-listing=${1:?usage: pc_op.sh <run-output-with-SKAM_IR> <pc>...}
+listing=${1:?usage: pc_op.sh <run-output-with-SKAM_DEBUG=5> <pc>...}
 shift
 
 [ -f "$listing" ] || { echo "pc_op: no such listing: $listing" >&2; exit 2; }
@@ -35,7 +35,7 @@ while read -r role page rest; do
 done < <(grep -E '^(reader|writer|setup|unpack|math|pack|nc) 0x[0-9a-f]+\.\.0x[0-9a-f]+ \([0-9]+ words\)' "$listing")
 
 if [ ${#base[@]} -eq 0 ]; then
-    echo "pc_op: no placed-program table in $listing (run with SKAM_IR=1)" >&2
+    echo "pc_op: no placed-program table in $listing (run with SKAM_DEBUG=5)" >&2
     exit 2
 fi
 

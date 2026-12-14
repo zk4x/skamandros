@@ -22,62 +22,26 @@ use std::process::Command;
 /// not spell fails the build instead of quietly missing from the header.
 const DECLARATIONS: &[(&str, &str, &str)] = &[
     ("ttAbiVersion", "uint32_t", "void"),
-    (
-        "ttCompile",
-        "ttStatus",
-        "const char *text, size_t len, ttModule **out, char **err",
-    ),
+    ("ttCompile", "ttStatus", "const char *text, size_t len, ttModule **out, char **err"),
     ("ttModuleUnload", "ttStatus", "ttModule *module, char **err"),
     ("ttInit", "ttStatus", "char **err"),
     ("ttRelease", "ttStatus", "char **err"),
-    (
-        "ttMemAlloc",
-        "ttStatus",
-        "size_t bytes, size_t page, uint64_t *addr, char **err",
-    ),
+    ("ttMemAlloc", "ttStatus", "size_t bytes, size_t page, uint64_t *addr, char **err"),
     ("ttMemFree", "ttStatus", "uint64_t handle, char **err"),
-    (
-        "ttMemcpyH2D",
-        "ttStatus",
-        "uint64_t dst, const uint8_t *src, size_t len, char **err",
-    ),
-    (
-        "ttMemcpyD2H",
-        "ttStatus",
-        "uint8_t *dst, uint64_t src, size_t len, char **err",
-    ),
-    (
-        "ttLaunch",
-        "ttStatus",
-        "ttModule *module, const uint64_t *params, size_t nparams, char **err",
-    ),
+    ("ttMemcpyH2D", "ttStatus", "uint64_t dst, const uint8_t *src, size_t len, char **err"),
+    ("ttMemcpyD2H", "ttStatus", "uint8_t *dst, uint64_t src, size_t len, char **err"),
+    ("ttLaunch", "ttStatus", "ttModule *module, const uint64_t *params, size_t nparams, char **err"),
     ("ttFree", "void", "void *ptr"),
-    (
-        "ttCreateCommandQueue",
-        "ttStatus",
-        "ttCommandQueue **out, char **err",
-    ),
+    ("ttCreateCommandQueue", "ttStatus", "ttCommandQueue **out, char **err"),
     (
         "ttEnqueueLaunch",
         "ttStatus",
         "ttCommandQueue *queue, ttModule *module, const uint64_t *params, size_t nparams, ttEvent *const *wait, size_t nwait, ttEvent **event, char **err",
     ),
     ("ttCreateUserEvent", "ttStatus", "ttEvent **out, char **err"),
-    (
-        "ttSetUserEventStatus",
-        "ttStatus",
-        "ttEvent *event, char **err",
-    ),
-    (
-        "ttWaitForEvents",
-        "ttStatus",
-        "ttEvent *const *events, size_t count, char **err",
-    ),
-    (
-        "ttEventComplete",
-        "ttStatus",
-        "ttEvent *event, int32_t *complete, char **err",
-    ),
+    ("ttSetUserEventStatus", "ttStatus", "ttEvent *event, char **err"),
+    ("ttWaitForEvents", "ttStatus", "ttEvent *const *events, size_t count, char **err"),
+    ("ttEventComplete", "ttStatus", "ttEvent *event, int32_t *complete, char **err"),
     ("ttFinish", "ttStatus", "ttCommandQueue *queue, char **err"),
     ("ttReleaseEvent", "void", "ttEvent *event"),
     ("ttReleaseCommandQueue", "void", "ttCommandQueue *queue"),
@@ -178,9 +142,7 @@ fn main() {
         };
         let dependency = if let Some(version) = sibling_version() {
             if version >= TT_ISA_FLOOR {
-                let path = sibling
-                    .canonicalize()
-                    .expect("could not resolve the sibling tt-isa");
+                let path = sibling.canonicalize().expect("could not resolve the sibling tt-isa");
                 format!("{{ path = {path:?} }}")
             } else {
                 println!(
@@ -192,26 +154,17 @@ fn main() {
         } else {
             floor
         };
-        let manifest_in = std::fs::read_to_string(firmware_dir.join("Cargo.toml.in"))
-            .expect("could not read the firmware manifest");
-        std::fs::write(
-            build_dir.join("Cargo.toml"),
-            manifest_in.replace("__TT_ISA_DEP__", &dependency),
-        )
-        .expect("could not write the firmware manifest");
-        println!(
-            "cargo:rerun-if-changed={}",
-            firmware_dir.join("Cargo.toml.in").display()
-        );
+        let manifest_in =
+            std::fs::read_to_string(firmware_dir.join("Cargo.toml.in")).expect("could not read the firmware manifest");
+        std::fs::write(build_dir.join("Cargo.toml"), manifest_in.replace("__TT_ISA_DEP__", &dependency))
+            .expect("could not write the firmware manifest");
+        println!("cargo:rerun-if-changed={}", firmware_dir.join("Cargo.toml.in").display());
 
         let target_dir = out_dir.join("firmware-target");
         let cargo = std::env::var("CARGO").unwrap_or_else(|_| "cargo".into());
 
         let mut cmd = Command::new(&cargo);
-        cmd.current_dir(&build_dir)
-            .args(["build", "--release", "--target", TARGET])
-            .arg("--target-dir")
-            .arg(&target_dir);
+        cmd.current_dir(&build_dir).args(["build", "--release", "--target", TARGET]).arg("--target-dir").arg(&target_dir);
         let mut features = Vec::new();
         // The mover's read mode is chosen here, at build time (`tt-firmware`'s features).
         if std::env::var_os("CARGO_FEATURE_FAST_READS").is_some() {
@@ -231,17 +184,11 @@ fn main() {
         // mover change that fit a build overflowed clippy. Firmware is linted on
         // its own.
         for (key, _) in std::env::vars() {
-            if key.starts_with("CARGO_")
-                || key == "RUSTFLAGS"
-                || key == "RUSTC_WRAPPER"
-                || key == "RUSTC_WORKSPACE_WRAPPER"
-            {
+            if key.starts_with("CARGO_") || key == "RUSTFLAGS" || key == "RUSTC_WRAPPER" || key == "RUSTC_WORKSPACE_WRAPPER" {
                 cmd.env_remove(key);
             }
         }
-        let status = cmd
-            .status()
-            .expect("could not run cargo for the firmware build");
+        let status = cmd.status().expect("could not run cargo for the firmware build");
         assert!(status.success(), "firmware build failed");
 
         let objcopy = tool("llvm-objcopy");
@@ -250,36 +197,20 @@ fn main() {
         let binaries = BINARIES.iter().copied();
         for name in binaries {
             let elf = target_dir.join(TARGET).join("release").join(name);
-            assert!(
-                elf.exists(),
-                "firmware binary {name} was not produced at {}",
-                elf.display()
-            );
+            assert!(elf.exists(), "firmware binary {name} was not produced at {}", elf.display());
 
             let bin = out_dir.join(format!("{name}.bin"));
-            let status = Command::new(&objcopy)
-                .args(["-O", "binary"])
-                .arg(&elf)
-                .arg(&bin)
-                .status()
-                .expect("could not run llvm-objcopy");
+            let status =
+                Command::new(&objcopy).args(["-O", "binary"]).arg(&elf).arg(&bin).status().expect("could not run llvm-objcopy");
             assert!(status.success(), "objcopy failed for {name}");
 
             check_instruction_set(&objdump, &elf, name);
 
             // The entry point, so the crate can check each image against the core
             // it is loaded for instead of trusting a literal next to it.
-            println!(
-                "cargo:rustc-env=FIRMWARE_{}_ENTRY={}",
-                name.to_uppercase(),
-                elf_entry(&elf)
-            );
+            println!("cargo:rustc-env=FIRMWARE_{}_ENTRY={}", name.to_uppercase(), elf_entry(&elf));
 
-            println!(
-                "cargo:rustc-env=FIRMWARE_{}={}",
-                name.to_uppercase(),
-                bin.display()
-            );
+            println!("cargo:rustc-env=FIRMWARE_{}={}", name.to_uppercase(), bin.display());
         }
     }
 }
@@ -309,10 +240,7 @@ fn track_sources(dir: &Path) {
 #[cfg(feature = "firmware")]
 fn copy_tree(src: &Path, dst: &Path) {
     std::fs::create_dir_all(dst).expect("could not create the firmware build directory");
-    for entry in std::fs::read_dir(src)
-        .expect("could not read the firmware sources")
-        .flatten()
-    {
+    for entry in std::fs::read_dir(src).expect("could not read the firmware sources").flatten() {
         let name = entry.file_name();
         if name == "target" || name == ".git" {
             continue;
@@ -337,16 +265,8 @@ fn tool(name: &str) -> PathBuf {
         .expect("could not ask rustc for its sysroot");
     let sysroot = String::from_utf8(sysroot.stdout).unwrap();
     let host = std::env::var("HOST").unwrap_or_else(|_| "x86_64-unknown-linux-gnu".into());
-    let path = Path::new(sysroot.trim())
-        .join("lib/rustlib")
-        .join(host)
-        .join("bin")
-        .join(name);
-    assert!(
-        path.exists(),
-        "{name} not found at {}. Install it with `rustup component add llvm-tools`.",
-        path.display()
-    );
+    let path = Path::new(sysroot.trim()).join("lib/rustlib").join(host).join("bin").join(name);
+    assert!(path.exists(), "{name} not found at {}. Install it with `rustup component add llvm-tools`.", path.display());
     path
 }
 
@@ -384,8 +304,7 @@ fn disassemble(objdump: &Path, elf: &Path, name: &str, range: Option<(u64, u64)>
     // meet them as `<unknown>`.
     cmd.args(["-d", "--no-show-raw-insn", "--mattr=+f"]);
     if let Some((lo, hi)) = range {
-        cmd.arg(format!("--start-address={lo:#x}"))
-            .arg(format!("--stop-address={hi:#x}"));
+        cmd.arg(format!("--start-address={lo:#x}")).arg(format!("--stop-address={hi:#x}"));
     }
     let out = cmd.arg(elf).output().expect("could not run llvm-objdump");
     assert!(out.status.success(), "objdump failed for {name}");
@@ -413,12 +332,7 @@ fn judge(text: &str, name: &str) -> usize {
         // disassembler prints it as such instead of failing to decode it -- which
         // means an instruction the gate refuses (a compressed one, a `.ttinsn`
         // word) would pass as a harmless literal. No image has any.
-        if rest.split_whitespace().any(|t| {
-            matches!(
-                t,
-                ".word" | ".byte" | ".half" | ".short" | ".2byte" | ".4byte"
-            )
-        }) {
+        if rest.split_whitespace().any(|t| matches!(t, ".word" | ".byte" | ".half" | ".short" | ".2byte" | ".4byte")) {
             panic!(
                 "firmware `{name}` has data in a code section, which the gate cannot \
                  judge: the disassembler prints undecodable words as `.word`\n  in:{line}"
@@ -460,9 +374,7 @@ fn fence_reason(mnemonic: &str, operands: &str) -> Option<&'static str> {
              `core::hint::spin_loop()` emits it -- use an empty asm block instead",
         );
     }
-    Some(
-        "an unrecognised fence ordering; only the forms the specification's recipes use are allowed",
-    )
+    Some("an unrecognised fence ordering; only the forms the specification's recipes use are allowed")
 }
 
 /// Why this mnemonic must not appear in a firmware image, if it must not.
@@ -491,9 +403,7 @@ fn forbidden_reason(mnemonic: &str) -> Option<&'static str> {
         );
     }
     if mnemonic.starts_with("c.") {
-        return Some(
-            "the C extension is not implemented, and its encoding space is reused by `.ttinsn`",
-        );
+        return Some("the C extension is not implemented, and its encoding space is reused by `.ttinsn`");
     }
     if base.starts_with("lr.") || base.starts_with("sc.") {
         return Some("Zalrsc is not implemented; there is no load-reserved/store-conditional");
@@ -540,24 +450,18 @@ fn write_c_header() {
     println!("cargo:rerun-if-changed=src/status.rs");
     println!("cargo:rerun-if-changed=src/abi.rs");
     let manifest = std::env::var("CARGO_MANIFEST_DIR").expect("CARGO_MANIFEST_DIR");
-    let status = std::fs::read_to_string(format!("{manifest}/src/status.rs"))
-        .expect("src/status.rs is readable");
-    let abi =
-        std::fs::read_to_string(format!("{manifest}/src/abi.rs")).expect("src/abi.rs is readable");
+    let status = std::fs::read_to_string(format!("{manifest}/src/status.rs")).expect("src/status.rs is readable");
+    let abi = std::fs::read_to_string(format!("{manifest}/src/abi.rs")).expect("src/abi.rs is readable");
     let header = render_header(&status, &abi);
     // `target/<profile>/build/<pkg>-<hash>/out`: the directory the library lands
     // in is three levels up.
     let out_dir = std::env::var("OUT_DIR").expect("OUT_DIR");
     let mut profile = PathBuf::from(&out_dir);
     for _ in 0..3 {
-        profile = profile
-            .parent()
-            .unwrap_or_else(|| panic!("OUT_DIR {out_dir} is not a cargo build directory"))
-            .to_path_buf();
+        profile = profile.parent().unwrap_or_else(|| panic!("OUT_DIR {out_dir} is not a cargo build directory")).to_path_buf();
     }
     let path = profile.join("skamandros.h");
-    std::fs::write(&path, header)
-        .unwrap_or_else(|e| panic!("could not write {}: {e}", path.display()));
+    std::fs::write(&path, header).unwrap_or_else(|e| panic!("could not write {}: {e}", path.display()));
 }
 
 /// The header's text: the ABI version, the opaque module handle, the status
@@ -570,17 +474,12 @@ fn render_header(status: &str, abi: &str) -> String {
         .expect("src/abi.rs declares ABI_VERSION");
     let entries = abi_entry_points(abi);
     for (name, _, _) in DECLARATIONS {
-        assert!(
-            entries.iter().any(|entry| entry == name),
-            "build.rs declares `{name}` and src/abi.rs has no such entry point"
-        );
+        assert!(entries.iter().any(|entry| entry == name), "build.rs declares `{name}` and src/abi.rs has no such entry point");
     }
     let mut out = String::new();
     out.push_str("/* skamandros.h - generated by build.rs from src/status.rs and src/abi.rs.\n");
     out.push_str(" * Do not edit it: change the sources and rebuild. The library is\n");
-    out.push_str(
-        " * libskamandros.so, next to this header in the build's target directory. */\n\n",
-    );
+    out.push_str(" * libskamandros.so, next to this header in the build's target directory. */\n\n");
     out.push_str("#ifndef SKAMANDROS_H\n#define SKAMANDROS_H\n\n");
     out.push_str("#include <stddef.h>\n#include <stdint.h>\n\n");
     out.push_str(&format!("#define TT_ABI_VERSION {version}\n\n"));
@@ -602,9 +501,7 @@ fn render_header(status: &str, abi: &str) -> String {
         let (_, returns, params) = DECLARATIONS
             .iter()
             .find(|(declared, _, _)| declared == name)
-            .unwrap_or_else(|| {
-                panic!("src/abi.rs declares `{name}` and build.rs has no C declaration for it")
-            });
+            .unwrap_or_else(|| panic!("src/abi.rs declares `{name}` and build.rs has no C declaration for it"));
         out.push_str(&format!("{returns} {name}({params});\n"));
     }
     out.push_str("\n#ifdef __cplusplus\n}\n#endif\n\n#endif\n");
@@ -637,9 +534,7 @@ fn status_variants(source: &str) -> Vec<String> {
         if text.is_empty() || text.starts_with("#[") {
             continue;
         }
-        let (name, value) = text
-            .split_once('=')
-            .unwrap_or_else(|| panic!("unexpected line in ttStatus: {text}"));
+        let (name, value) = text.split_once('=').unwrap_or_else(|| panic!("unexpected line in ttStatus: {text}"));
         let name = name.trim();
         let value = value.trim().trim_end_matches(',').trim();
         if doc.is_empty() {
@@ -673,12 +568,7 @@ fn abi_entry_points(source: &str) -> Vec<String> {
             continue;
         }
         let at = text.find("fn tt").expect("the function marker");
-        let name = text[at + 3..]
-            .split('(')
-            .next()
-            .expect("a function name")
-            .trim()
-            .to_string();
+        let name = text[at + 3..].split('(').next().expect("a function name").trim().to_string();
         names.push(name);
     }
     assert!(!names.is_empty(), "src/abi.rs declares no entry point");

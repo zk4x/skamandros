@@ -546,4 +546,3 @@ impl Asm {
         Ok(self.words)
     }
 }
-

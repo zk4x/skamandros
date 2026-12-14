@@ -303,10 +303,6 @@ pub struct Dst {
     pub dtype: DType,
     /// The element shape: `32,32` for a tile register.
     pub shape: [Dim; 2],
-    /// The physical row the register was assigned, in `DstId` row units. Set by
-    /// the allocation pass; a virtual `DstId` that has not been allocated keeps
-    /// zero and is refused by the phase scan, not by a sentinel.
-    pub row: u16,
     /// The block section this register belongs to, zero when it is a section
     /// of its own. A block value's tiles are handed over as one unit by the
     /// math and pack threads, so `reg_sync` syncs all registers carrying the
@@ -698,6 +694,35 @@ impl Kernel {
         })
     }
 
+    /// Mark the ops a `REPLAY` load captures into a replay buffer. They sit
+    /// in the physical stream but execute only when a `MOP` plays the buffer;
+    /// passes that reason about program order must not read them as live work.
+    pub(crate) fn replay_mask(&self) -> Result<Vec<bool>, ttStatus> {
+        let mut mask = vec![false; self.len()];
+        let mut left = 0usize;
+        for (at, (_, op)) in self.iter().enumerate() {
+            if left > 0 {
+                mask[at] = true;
+                left -= 1;
+                continue;
+            }
+            if let Op::Replay { load: true, count, .. } = *op {
+                let n = usize::from(count);
+                if at + n >= self.len() {
+                    return Err(crate::status::internal_bug(format_args!(
+                        "replay: a load at {at} promises {n} recorded instructions but the program ends at {}",
+                        self.len()
+                    )));
+                }
+                left = n;
+            }
+        }
+        if left > 0 {
+            return Err(crate::status::internal_bug("replay: a recorded body runs past the end of the program"));
+        }
+        Ok(mask)
+    }
+
     /// A copy of the program as `(core, op)` pairs, for a pass that reads it
     /// positionally while it edits something else.
     pub fn snapshot(&self) -> Vec<(Core, Op)> {
@@ -935,7 +960,7 @@ impl Op {
     /// Every lane register this op touches, in operand order.
     ///
     /// The one place the lane operands are listed: the allocator's liveness and
-    /// renaming, and `optimize::verify`'s lane bounds, all read this. An op
+    /// renaming, and `verify::verify`'s lane bounds, all read this. An op
     /// that gains a lane operand and is not added here is caught by
     /// [`Op::map_lregs`]'s test, which walks the same table.
     pub fn lreg_params(&self) -> Vec<(LRegId, LaneUse)> {
@@ -1060,6 +1085,52 @@ fn rx(reg: u8) -> String {
 
 /// One instruction, in the assembly form: the mnemonic and its operands, the
 /// way the encoder's comments name them.
+/// Decode one `ThreadConfig` word into the named fields it sets, so a
+/// `threadword 0x29 = 257` line says which knob moved (`Unpack context 0 = 1`,
+/// `context 1 = 1`) instead of leaving two hex numbers to look up.
+fn thread_word_fields(addr: u16, value: u16) -> String {
+    use tt_isa::cfg::blackhole::ALL_THREAD_CONFIG_FIELDS;
+    let mut parts = Vec::new();
+    for (name, field) in ALL_THREAD_CONFIG_FIELDS.iter() {
+        if field.addr32() != addr {
+            continue;
+        }
+        let v = field.extract(value);
+        if v != 0 {
+            // Drop the common generated prefix for readability; keep the field
+            // name itself when the prefix is the whole name.
+            let short = name.strip_prefix("UNPACK_MISC_CFG_").unwrap_or(name);
+            parts.push(format!("{short}={v}"));
+        }
+    }
+    if parts.is_empty() {
+        if value == 0 {
+            String::from("all zero")
+        } else {
+            format!("raw={value:#06x}")
+        }
+    } else {
+        parts.join(", ")
+    }
+}
+
+/// Name the `Config` word a `wrcfg` targets, with the first named field(s) in
+/// that word (e.g. `cfg76 THCON_SEC0_REG3_Base_address`).
+fn config_word_name(cfg: u16) -> String {
+    use tt_isa::cfg::blackhole::{ALL_CONFIG_FIELDS, ALL_CONFIG_SPANS};
+    for (name, span) in ALL_CONFIG_SPANS.iter() {
+        if span.addr32() == cfg {
+            return (*name).to_owned();
+        }
+    }
+    for (name, field) in ALL_CONFIG_FIELDS.iter() {
+        if field.addr32() == cfg {
+            return (*name).to_owned();
+        }
+    }
+    format!("cfg{cfg}")
+}
+
 fn write_op(f: &mut dyn fmt::Write, op: &Op) -> fmt::Result {
     match op.clone() {
         Op::Sfpload { lreg, reg, at, dtype } => write!(f, "sfpload {} <- {}, {}", lane(lreg), dst_addr(reg, at), dtype.name()),
@@ -1237,7 +1308,9 @@ fn write_op(f: &mut dyn fmt::Write, op: &Op) -> fmt::Result {
             if flip_src_b { " flip_b" } else { "" },
             if dst_cr { " dst_cr" } else { "" }
         ),
-        Op::ThreadWord { addr, value } => write!(f, "threadword 0x{addr:04x} = {value}"),
+        Op::ThreadWord { addr, value } => {
+            write!(f, "threadword 0x{addr:04x} = {value:#06x} ({})", thread_word_fields(addr, value))
+        }
         Op::Incrwc { src_a, src_b, dst } => {
             write!(f, "incrwc a+{src_a} b+{src_b} d+{dst}")
         }
@@ -1269,7 +1342,14 @@ fn write_op(f: &mut dyn fmt::Write, op: &Op) -> fmt::Result {
             }
         }
         Op::SetDmaReg { value, target, high } => write!(f, "setdmareg r{value} -> r{target} {}", if high { "hi" } else { "lo" }),
-        Op::Wrcfg { input, cfg } => write!(f, "wrcfg r{input} cfg{cfg}"),
+        Op::Wrcfg { input, cfg } => {
+            write!(f, "wrcfg r{input} cfg{cfg}")?;
+            let name = config_word_name(cfg);
+            if !name.starts_with("cfg") {
+                write!(f, " [{name}]")?;
+            }
+            Ok(())
+        }
         Op::Stallwait { block, cond } => write!(f, "stallwait {block} {cond}"),
         Op::Mop { template, count, mask_lo } => write!(f, "mop t{template} n{count} mask {mask_lo:#06x}"),
         Op::MopCfg { mask_hi } => write!(f, "mopcfg {mask_hi:#06x}"),
@@ -1420,7 +1500,7 @@ fn iop_name(op: IOp) -> &'static str {
 ///
 /// One line per op: each role's ops keep program order, and every wait comes
 /// after the post (semaphore) or push (circular buffer) it can consume, so the
-/// role interleaving is read off instead of inferred. `SKAM_ORDER=1` prints it
+/// role interleaving is read off instead of inferred. `SKAM_DEBUG=4` prints it
 /// beside the machine kernel.
 ///
 /// The order is one linear extension; a pair the synchronization leaves free
@@ -1443,7 +1523,7 @@ impl Kernel {
 /// stream, the op, and its position in the lowering order.
 type Node = (Core, usize, Op, usize);
 
-/// The order `SKAM_ORDER` prints, as data: a verifier reads this instead of the
+/// The order `SKAM_DEBUG=4` prints, as data: a verifier reads this instead of the
 /// rendering, and a cycle is a count, not a paragraph.
 pub(crate) struct Order {
     nodes: Vec<Node>,
@@ -2070,7 +2150,7 @@ impl Kernel {
                     // a row of it is not a slice of the page, so only whole
                     // tiles move. A `1 x n` block is `n` consecutive pages on
                     // both sides: the index is a page index, so the run is one
-                    // NoC request of `n` pages (`optimize::coalesce_copy_loops`
+                    // NoC request of `n` pages (`coalesce_copy_loops::coalesce_copy_loops`
                     // makes one from a copy loop).
                     let whole_tiles = matches!(unit, RegShape::Tile | RegShape::Block { m: 1, .. });
                     if self.dtype(buffer).is_packed() && !whole_tiles {
@@ -2703,7 +2783,7 @@ impl Kernel {
 impl Kernel {
     /// Check every machine-IR invariant.
     pub fn verify_machine(&self) -> Result<(), ttStatus> {
-        crate::passes::optimize::verify(self)
+        crate::passes::verify::verify(self)
     }
 }
 
@@ -2711,14 +2791,37 @@ impl Kernel {
 pub struct MachineListing<'a>(pub &'a Kernel);
 
 impl fmt::Display for MachineListing<'_> {
-    /// The machine kernel as assembly: the allocations first, then every op in
-    /// the one order, tagged with the core it runs on.
+    /// The machine kernel as assembly: allocations first, then every op in the
+    /// **scheduled execution order** (interleaved across the five roles), each
+    /// tagged with `role #local` matching the encoded listing's source tags.
+    /// A wait/push pair names the producer it consumes, so a wrong value or a
+    /// stalled ring is read in one pass instead of five separate role dumps.
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        writeln!(f, "target = {:?}", self.0.target)?;
+        for (id, param) in self.0.params.iter() {
+            writeln!(f, "param{} = {} {}", id.0, param.name, param.dtype.name())?;
+        }
         for (id, info) in self.0.cbs.iter() {
-            writeln!(f, "cb{} = cb {} {},{} x{}", id.0, info.dtype.name(), info.page[0], info.page[1], info.len)?;
+            writeln!(
+                f,
+                "cb{} = cb {} {},{} x{} page_bytes {} @{:#x}..{:#x} iface {:#x}",
+                id.0,
+                info.dtype.name(),
+                info.page[0],
+                info.page[1],
+                info.len,
+                info.page_bytes,
+                info.base,
+                info.base + info.len as u32 * info.page_bytes,
+                info.iface_entry
+            )?;
         }
         for (id, info) in self.0.dsts.iter() {
-            writeln!(f, "dst{} = {} {},{}", id.0, info.dtype.name(), info.shape[0], info.shape[1])?;
+            write!(f, "dst{} = {} {},{}", id.0, info.dtype.name(), info.shape[0], info.shape[1])?;
+            if info.section != 0 {
+                write!(f, " section {}", info.section)?;
+            }
+            writeln!(f)?;
         }
         for (id, reg) in self.0.lregs.iter() {
             writeln!(f, "lreg{} = lane {} {}", id.0, reg.index, reg.dtype.name())?;
@@ -2727,22 +2830,62 @@ impl fmt::Display for MachineListing<'_> {
         for (sem, value) in &self.0.sems {
             writeln!(f, "sem{sem} = {value}")?;
         }
-        // The number is the op's index within its core's stream, which is the
-        // tag the encoded listing prints beside each word: a word that runs
-        // wrong in a trace leads back to exactly this line.
-        let mut nth = [0usize; 5];
+        writeln!(f, "l1_sems = {} at {:#x}, init {:?}", self.0.l1_sem_count, self.0.l1_sem_base, self.0.l1_sem_init)?;
+        let recorded = match self.0.replay_mask() {
+            Ok(mask) => mask,
+            Err(status) => {
+                writeln!(f, "warning: replay mask: {status}")?;
+                vec![false; self.0.len()]
+            }
+        };
+        // `Semset` is a table entry, not a scheduled node, but it occupies the
+        // first role-stream indices (the encoded tags count it).
+        let mut setup = [0usize; 5];
         for (core, op) in self.0.iter() {
-            let index = match core {
-                Core::Reader => &mut nth[0],
-                Core::Unpack => &mut nth[1],
-                Core::Math => &mut nth[2],
-                Core::Pack => &mut nth[3],
-                Core::Writer => &mut nth[4],
-            };
-            write!(f, "{} #{}: ", core.name(), *index)?;
-            *index += 1;
-            write_op(f, op)?;
+            if let Op::Semset { .. } = *op {
+                let slot = core.slot();
+                write!(f, "setup  {:<6} #{:<4} ", core.name(), setup[slot])?;
+                write_op(f, op)?;
+                writeln!(f)?;
+                setup[slot] += 1;
+            }
+        }
+        let o = order(self.0);
+        let mut depths = [0usize; 5];
+        for (step, &id) in o.order.iter().enumerate() {
+            let (core, local, op, position) = o.nodes[id].clone();
+            let slot = core.slot();
+            let mut depth = depths[slot];
+            if let Op::EndLoop = op {
+                depth = depth.saturating_sub(1);
+                depths[slot] = depth;
+            }
+            let indent = " ".repeat(depth * 2);
+            write!(f, "{step:5} {indent}{:<6} #{:<4} ", core.name(), local)?;
+            if recorded[position] {
+                write!(f, "[recorded] ")?;
+            }
+            write_op(f, &op)?;
+            if let Op::Replay { load: true, count, .. } = op {
+                write!(f, "  ; loads the next {count} instructions into the replay buffer")?;
+            }
+            if let Some(from) = o.paired.get(&id) {
+                let (p_core, p_local, _, _) = o.nodes[*from];
+                write!(f, "   <- {}#{}", p_core.name(), p_local)?;
+            }
             writeln!(f)?;
+            if let Op::Loop { .. } = op {
+                depths[slot] += 1;
+            }
+        }
+        if !o.cycles.is_empty() {
+            writeln!(f, "--- {} ops are not reachable: their synchronization is a cycle ---", o.cycles.len())?;
+            for &id in &o.cycles {
+                let (core, local, op, _) = o.nodes[id].clone();
+                write!(f, "cycle  {:<6} #{:<4} ", core.name(), local)?;
+                write_op(f, &op)?;
+                writeln!(f)?;
+            }
         }
         Ok(())
     }

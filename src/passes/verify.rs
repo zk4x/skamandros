@@ -33,7 +33,7 @@
 use std::collections::BTreeMap;
 
 use crate::dtype::BOp;
-use crate::kernel::{Kernel, OpId};
+use crate::kernel::{Core, DstId, Kernel, OpId};
 use crate::op::Op;
 use crate::status::{internal_bug, ttStatus};
 
@@ -169,15 +169,14 @@ impl Kernel {
                 // negative bound above. A divisor that folds to a non-zero
                 // constant is fine, and one that does not fold is the launch's
                 // own value: leave it alone.
-                Op::Binary { op: op @ (BOp::Div | BOp::Mod), b, .. }
-                    if self.const_i32(b) == Some(0) => {
-                        let name = match op {
-                            BOp::Div => "div",
-                            BOp::Mod => "mod",
-                            _ => unreachable!(),
-                        };
-                        return Err(format!("{name} at op {id} has a divisor that folds to zero"));
-                    }
+                Op::Binary { op: op @ (BOp::Div | BOp::Mod), b, .. } if self.const_i32(b) == Some(0) => {
+                    let name = match op {
+                        BOp::Div => "div",
+                        BOp::Mod => "mod",
+                        _ => unreachable!(),
+                    };
+                    return Err(format!("{name} at op {id} has a divisor that folds to zero"));
+                }
                 _ => {}
             }
         }
@@ -459,4 +458,324 @@ fn cb_depth(k: &Kernel, cb: OpId) -> Result<i64, &'static str> {
         Op::CbId { len, .. } => Ok(i64::from(len)),
         _ => Err("a circular-buffer operation names a value that is not a cb"),
     }
+}
+
+/// Check every machine-IR invariant. A kernel that fails this must not be
+/// encoded.
+pub fn verify(m: &Kernel) -> Result<(), ttStatus> {
+    // The semaphore table: every index a stream names must be initialised, and
+    // every init names a semaphore the Sync Unit has.
+    let sems = m.sems.clone();
+    if m.l1_sem_init.len() != usize::from(m.l1_sem_count) || m.l1_sem_init.iter().any(|value| *value > 1) {
+        eprintln!("libskamandros: {} L1-semaphore seed value(s) for {} word(s)", m.l1_sem_init.len(), m.l1_sem_count);
+        return Err(ttStatus::TT_ERROR_SEMAPHORE);
+    }
+    for (i, (sem, value)) in sems.iter().enumerate() {
+        if tt_isa::arch::blackhole::sync::Semaphore::new(*sem).is_none() || *value > tt_isa::arch::blackhole::sync::MAX_VALUE {
+            eprintln!("libskamandros: semaphore {} value {value} is not a valid table entry", sem);
+            return Err(ttStatus::TT_ERROR_SEMAPHORE);
+        }
+        if sems[..i].iter().any(|(s, _)| s == sem) {
+            eprintln!("libskamandros: semaphore {sem} is initialised twice");
+            return Err(ttStatus::TT_ERROR_SEMAPHORE);
+        }
+    }
+    let check_dst = |name: &str, at: usize, reg: DstId| -> Result<(), ttStatus> {
+        if reg.0 >= m.dst_slots() {
+            eprintln!("libskamandros: {name} {at}: DstId {reg:?} >= {}", m.dst_slots());
+            return Err(ttStatus::TT_ERROR_DST_ROW);
+        }
+        Ok(())
+    };
+    let check_dst_row = |name: &str, at: usize, reg: DstId, row: u32| -> Result<(), ttStatus> {
+        if reg.0 >= m.dst_slots() || row >= DstId::ROWS {
+            eprintln!("libskamandros: {name} {at}: DstId row {row} of {reg:?}");
+            return Err(ttStatus::TT_ERROR_DST_ROW);
+        }
+        Ok(())
+    };
+    let check_addr_mod = |name: &str, at: usize, addr_mod: u32| -> Result<(), ttStatus> {
+        if addr_mod > 7 {
+            eprintln!("libskamandros: {name} {at}: addr_mod {addr_mod} > 7");
+            return Err(ttStatus::TT_ERROR_ADDR_MOD);
+        }
+        Ok(())
+    };
+    for (name, ops) in [
+        ("unpack", m.stream(Core::Unpack).collect::<Vec<_>>()),
+        ("math", m.stream(Core::Math).collect::<Vec<_>>()),
+        ("pack", m.stream(Core::Pack).collect::<Vec<_>>()),
+    ] {
+        let mut at = 0usize;
+        let mut depth = 0usize;
+        // The `DstId` row the last `SetPackOffset` named, so `PackRows` can check
+        // that the run it moves stays inside one register.
+        let mut pack_at: Option<u32> = None;
+        while at < ops.len() {
+            // Every lane operand, from the one table on `Op`: a read may be
+            // one of the hardware's constant lanes (8 upwards), a write must be
+            // a work lane.
+            for (lreg, use_) in ops[at].lreg_params() {
+                let limit = if use_.writes() {
+                    usize::from(crate::passes::alloc::LREGS)
+                } else {
+                    16
+                };
+                if usize::from(lreg.0) >= limit {
+                    eprintln!("libskamandros: {name} {at}: lane {lreg:?} >= {limit}");
+                    return Err(ttStatus::TT_ERROR_LANE_REGISTER);
+                }
+            }
+            match ops[at] {
+                Op::Sfpload { reg, .. } => check_dst(name, at, reg)?,
+                Op::Sfpstore { reg, at: row, .. } => {
+                    check_dst_row(name, at, reg, row)?;
+                    // `SFPSTORE`'s `dest_reg_addr` names a row *pair*: the
+                    // hardware refuses an odd row (`tensix.cpp`:
+                    // `TTSIM_VERIFY(!(dest_reg_addr & 1))`) and writes two.
+                    if row & 1 != 0 {
+                        eprintln!("libskamandros: {name} {at}: SFPSTORE row {row} is odd");
+                        return Err(ttStatus::TT_ERROR_DST_ROW_ODD);
+                    }
+                }
+                Op::SfpEncc { .. } => {}
+                Op::SetDmaReg { .. }
+                | Op::Wrcfg { .. }
+                | Op::Stallwait { .. }
+                | Op::Mop { .. }
+                | Op::MopCfg { .. }
+                | Op::Replay { .. }
+                | Op::WaitUnpacker { .. }
+                | Op::WaitPacker
+                | Op::Nop => {}
+                Op::Zerosrc { .. } => {}
+                Op::Fence => {}
+                Op::RdCfg { .. } | Op::AddDmaReg { .. } | Op::UnpacrWord { .. } | Op::SetadcxWord { .. } => {}
+                Op::Increment { .. } | Op::Addi { .. } | Op::NiuReadsFlushed { .. } | Op::NiuWritesFlushed { .. } => {}
+                Op::Incrwc { .. } => {}
+                Op::Setdst { reg } => check_dst(name, at, reg)?,
+                Op::ZeroaccAll | Op::ZeroaccHalf { .. } => {}
+                Op::SetDstTarget { reg } => check_dst(name, at, reg)?,
+                Op::SemPost { sem }
+                | Op::SemPostBare { sem }
+                | Op::SemPollBelow { sem, .. }
+                | Op::SemWait { sem, .. }
+                | Op::SemWaitNoGet { sem, .. }
+                | Op::SemGet { sem }
+                | Op::SemWaitFree { sem } => {
+                    if tt_isa::arch::blackhole::sync::Semaphore::new(sem).is_none() || !sems.iter().any(|(s, _)| *s == sem) {
+                        eprintln!("libskamandros: {name} {at}: semaphore {sem} is not in the table");
+                        return Err(ttStatus::TT_ERROR_SEMAPHORE);
+                    }
+                }
+                Op::Semset { .. } => {
+                    return Err(crate::status::internal_bug(
+                        "verify: a semaphore init is not an instruction and has no role stream",
+                    ));
+                }
+                Op::L1Post { at } | Op::L1WaitFree { at } | Op::L1Wait { at } => {
+                    let slot = at
+                        .checked_sub(m.l1_sem_base)
+                        .filter(|off| m.l1_sem_base != 0 && off % 4 == 0 && off / 4 < u32::from(m.l1_sem_count));
+                    if slot.is_none() {
+                        eprintln!(
+                            "libskamandros: {name} {at}: L1 semaphore {at:#x} is outside the {} word(s) at {:#x}",
+                            m.l1_sem_count, m.l1_sem_base
+                        );
+                        return Err(ttStatus::TT_ERROR_SEMAPHORE);
+                    }
+                }
+                Op::TensixSync => {}
+                Op::MopSync => {}
+                Op::Repeat { len, count } => {
+                    if len == 0 || count == 0 {
+                        eprintln!("libskamandros: {name} {at}: repeat len {len}, count {count}");
+                        return Err(ttStatus::TT_ERROR_REPEAT_EMPTY);
+                    }
+                    if at + 1 + len as usize > ops.len() {
+                        eprintln!("libskamandros: {name} {at}: repeat body {len} > ops");
+                        return Err(ttStatus::TT_ERROR_REPEAT_BODY);
+                    }
+                }
+                Op::QuasarUnpackBase { cb, .. }
+                | Op::QuasarPackBase { cb, .. }
+                | Op::CbWait { cb, .. }
+                | Op::CbPop { cb, .. }
+                | Op::CbReserve { cb, .. }
+                | Op::CbPush { cb, .. } => {
+                    let _ = cb;
+                }
+                Op::Unpacr { unit, count, .. } => {
+                    if count == 0 {
+                        eprintln!("libskamandros: {name} {at}: UNPACR unit {unit} has count 0");
+                        return Err(ttStatus::TT_ERROR_UNPACK_ZERO_ELEMENTS);
+                    }
+                }
+
+                Op::SetPackConfig { .. } => {}
+                Op::SetPackOffset { reg, at: row } => {
+                    check_dst_row(name, at, reg, row)?;
+                    pack_at = Some(row);
+                }
+                Op::PackRows { rows, .. } => {
+                    if rows == 0 {
+                        eprintln!("libskamandros: {name} {at}: PACK of 0 rows");
+                        return Err(ttStatus::TT_ERROR_PACK_ZERO_ROWS);
+                    }
+                    let Some(row) = pack_at else {
+                        return Err(crate::status::internal_bug("verify: a pack has no row"));
+                    };
+                    if row + rows > DstId::ROWS {
+                        eprintln!("libskamandros: {name} {at}: pack {row}+{rows} > rows");
+                        return Err(ttStatus::TT_ERROR_DST_ROW);
+                    }
+                }
+                Op::Setadczw { .. } | Op::Setadcx { .. } | Op::UnpacrNopSetDvalid { .. } => {}
+                Op::Mvmul { reg, addr_mod, .. } => {
+                    check_dst(name, at, reg)?;
+                    check_addr_mod(name, at, addr_mod)?;
+                }
+                Op::Gapool { reg, addr_mod, .. } | Op::Gmpool { reg, addr_mod, .. } | Op::Elw { reg, addr_mod, .. } => {
+                    check_dst(name, at, reg)?;
+                    check_addr_mod(name, at, addr_mod)?;
+                }
+                Op::Movd2b { src_row, reg, addr_mod, .. } | Op::Movb2d { src_row, reg, addr_mod, .. } => {
+                    // `SrcB` is 64 rows of 16 elements.
+                    if src_row >= 64 {
+                        eprintln!("libskamandros: {name} {at}: src_row {src_row} >= 64");
+                        return Err(ttStatus::TT_ERROR_SRC_ROW);
+                    }
+                    check_dst(name, at, reg)?;
+                    check_addr_mod(name, at, addr_mod)?;
+                }
+                Op::Movb2a { src_a_row, addr_mod, src_b_row, .. } => {
+                    // `SrcA` and `SrcB` are 64 rows of 16 elements.
+                    if src_a_row >= 64 || src_b_row >= 64 {
+                        eprintln!("libskamandros: {name} {at}: Src rows {src_a_row}/{src_b_row}");
+                        return Err(ttStatus::TT_ERROR_SRC_ROW);
+                    }
+                    check_addr_mod(name, at, addr_mod)?;
+                }
+                Op::Mova2d { src_row, reg, addr_mod, .. } => {
+                    if src_row >= 64 {
+                        eprintln!("libskamandros: {name} {at}: src_row {src_row} >= 64");
+                        return Err(ttStatus::TT_ERROR_SRC_ROW);
+                    }
+                    check_dst(name, at, reg)?;
+                    check_addr_mod(name, at, addr_mod)?;
+                }
+                Op::Setrwc { src_a, src_b, dst, .. } => {
+                    // Each counter's field is four bits: sixteen rows.
+                    if src_a >= 16 || src_b >= 16 || dst >= 16 {
+                        eprintln!("libskamandros: {name} {at}: SETRWC {src_a}/{src_b}/{dst}");
+                        return Err(ttStatus::TT_ERROR_SETRWC);
+                    }
+                }
+                // Checked by the lane table above and by the `DstId` rows they
+                // name; there is nothing else to look at.
+                Op::ThreadWord { .. }
+                | Op::WaitMatrix
+                | Op::WaitSrcValid
+                | Op::LaneConst { .. }
+                | Op::UnarySfp { .. }
+                | Op::BinarySfp { .. }
+                | Op::SfpMov { .. }
+                | Op::SfpAbs { .. }
+                | Op::SfpCast { .. }
+                | Op::SfpExexp { .. }
+                | Op::SfpExman { .. }
+                | Op::SfpIadd { .. }
+                | Op::SfpShft { .. }
+                | Op::SfpSetcc { .. }
+                | Op::SfpArecip { .. }
+                | Op::SfpMul24 { .. }
+                | Op::SfpMad { .. }
+                | Op::SfpStochRnd { .. }
+                | Op::SfpGt { .. }
+                | Op::SfpLe { .. } => {}
+                Op::Trnspsrcb | Op::AluAccCtrl { .. } | Op::SrcAFormat { .. } | Op::UnpackConfig { .. } => {}
+                Op::Loop { count } => {
+                    let _ = count;
+                    depth += 1;
+                    if depth > crate::passes::lower::COMPUTE_PAIRS.len() {
+                        eprintln!("libskamandros: {name} {at}: depth {depth} > pairs");
+                        return Err(ttStatus::TT_TODO_LOOP_DEPTH);
+                    }
+                }
+                Op::LoopReg { reg } => {
+                    let _ = reg;
+                    depth += 1;
+                    if depth > crate::passes::lower::COMPUTE_PAIRS.len() {
+                        eprintln!("libskamandros: {name} {at}: depth {depth} > pairs");
+                        return Err(ttStatus::TT_TODO_LOOP_DEPTH);
+                    }
+                }
+                Op::Li { .. }
+                | Op::LoadArg { .. }
+                | Op::LoadCoord { .. }
+                | Op::Lw { .. }
+                | Op::Sw { .. }
+                | Op::Bne { .. }
+                | Op::CmdbufWrReg { .. }
+                | Op::CmdbufIssue { .. }
+                | Op::RoccPoll { .. }
+                | Op::L1PollNonZero { .. }
+                | Op::L1PollBelow { .. }
+                | Op::IArith { .. }
+                | Op::Cmov { .. } => {}
+                // A multicast copy's conditional bodies live on the movers,
+                // which this check does not walk; the encoder checks their
+                // nesting.
+                Op::IfNonZero { .. } | Op::EndIf => {}
+                Op::EndLoop => {
+                    depth = depth.checked_sub(1).ok_or_else(|| {
+                        let _ = (name, at);
+                        ttStatus::TT_ERROR_ENDLOOP_MACHINE
+                    })?;
+                }
+                // Only the machine register bounds are checked here; a text op
+                // cannot reach this pass (the lowering removes every one) and
+                // carries no `DstId` row for these checks to name.
+                Op::Const { .. }
+                | Op::Shape(_)
+                | Op::Param { .. }
+                | Op::Variable { .. }
+                | Op::CbId { .. }
+                | Op::Acc { .. }
+                | Op::Grid { .. }
+                | Op::VirtLoop { .. }
+                | Op::VirtEndLoop
+                | Op::EndReader
+                | Op::EndCompute
+                | Op::GridCoord { .. }
+                | Op::Copy { .. }
+                | Op::Expand { .. }
+                | Op::ExpandPull { .. }
+                | Op::Roll { .. }
+                | Op::Load { .. }
+                | Op::Store { .. }
+                | Op::FillCb { .. }
+                | Op::Cast { .. }
+                | Op::Bitcast { .. }
+                | Op::Transpose { .. }
+                | Op::Unary { .. }
+                | Op::Binary { .. }
+                | Op::AccBinary { .. }
+                | Op::Select { .. }
+                | Op::Matmul { .. }
+                | Op::Sum { .. }
+                | Op::Max { .. }
+                | Op::Wait { .. }
+                | Op::Reserve { .. }
+                | Op::Push { .. }
+                | Op::Pop { .. } => {}
+            }
+            at += 1;
+        }
+        if depth != 0 {
+            eprintln!("libskamandros: {name} ends with {depth} loop(s) open");
+            return Err(ttStatus::TT_ERROR_ENDLOOP_MACHINE);
+        }
+    }
+    Ok(())
 }

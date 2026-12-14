@@ -59,18 +59,8 @@ fn restart_device() {
     let init: Symbol<Init> = unsafe { lib.get(b"ttInit\0") }.expect("ttInit");
     let free: Symbol<Free> = unsafe { lib.get(b"ttFree\0") }.expect("ttFree");
     let mut err: *mut c_char = std::ptr::null_mut();
-    assert_eq!(
-        unsafe { release(&mut err) },
-        TT_OK,
-        "ttRelease: {}",
-        take_error(&free, err)
-    );
-    assert_eq!(
-        unsafe { init(&mut err) },
-        TT_OK,
-        "ttInit after ttRelease: {}",
-        take_error(&free, err)
-    );
+    assert_eq!(unsafe { release(&mut err) }, TT_OK, "ttRelease: {}", take_error(&free, err));
+    assert_eq!(unsafe { init(&mut err) }, TT_OK, "ttInit after ttRelease: {}", take_error(&free, err));
 }
 
 fn close_at_exit() {
@@ -85,8 +75,7 @@ fn close_at_exit() {
     });
 }
 
-type Compile =
-    unsafe extern "C" fn(*const c_char, usize, *mut *mut c_void, *mut *mut c_char) -> c_int;
+type Compile = unsafe extern "C" fn(*const c_char, usize, *mut *mut c_void, *mut *mut c_char) -> c_int;
 type ModuleUnload = unsafe extern "C" fn(*mut c_void, *mut *mut c_char) -> c_int;
 type Free = unsafe extern "C" fn(*mut c_void);
 type Init = unsafe extern "C" fn(*mut *mut c_char) -> c_int;
@@ -117,12 +106,7 @@ fn library_path() -> PathBuf {
     let profile = dir
         .ancestors()
         .find(|d| d.join("deps").is_dir())
-        .unwrap_or_else(|| {
-            panic!(
-                "no profile directory (a `target/<profile>` with `deps`) above {}",
-                exe.display()
-            )
-        });
+        .unwrap_or_else(|| panic!("no profile directory (a `target/<profile>` with `deps`) above {}", exe.display()));
     profile.join(format!("{}skamandros.so", std::env::consts::DLL_PREFIX))
 }
 fn library() -> &'static Library {
@@ -135,18 +119,10 @@ fn library() -> &'static Library {
 }
 
 fn build_library(path: &Path) {
-    let profile = path
-        .parent()
-        .and_then(Path::file_name)
-        .expect("a profile directory")
-        .to_string_lossy()
-        .into_owned();
+    let profile = path.parent().and_then(Path::file_name).expect("a profile directory").to_string_lossy().into_owned();
     let cargo = std::env::var("CARGO").unwrap_or_else(|_| "cargo".into());
     let mut command = std::process::Command::new(cargo);
-    command
-        .arg("build")
-        .arg("--lib")
-        .current_dir(env!("CARGO_MANIFEST_DIR"));
+    command.arg("build").arg("--lib").current_dir(env!("CARGO_MANIFEST_DIR"));
     match profile.as_str() {
         "debug" => {}
         "release" => {
@@ -157,20 +133,14 @@ fn build_library(path: &Path) {
         }
     }
     let out = command.output().expect("cargo runs");
-    assert!(
-        out.status.success(),
-        "cargo build --lib failed for {profile}:\n{}",
-        String::from_utf8_lossy(&out.stderr)
-    );
+    assert!(out.status.success(), "cargo build --lib failed for {profile}:\n{}", String::from_utf8_lossy(&out.stderr));
 }
 
 fn take_error(free: &Symbol<Free>, err: *mut c_char) -> String {
     if err.is_null() {
         return String::from("<no message>");
     }
-    let msg = unsafe { CStr::from_ptr(err) }
-        .to_string_lossy()
-        .into_owned();
+    let msg = unsafe { CStr::from_ptr(err) }.to_string_lossy().into_owned();
     unsafe { free(err as *mut c_void) };
     msg
 }
@@ -241,8 +211,7 @@ fn q4_nibble_dequant_matches_the_host_at_small_shape() {
     let _device = device();
     let lib = library();
     let compile: Symbol<Compile> = unsafe { lib.get(b"ttCompile\0") }.expect("ttCompile");
-    let unload: Symbol<ModuleUnload> =
-        unsafe { lib.get(b"ttModuleUnload\0") }.expect("ttModuleUnload");
+    let unload: Symbol<ModuleUnload> = unsafe { lib.get(b"ttModuleUnload\0") }.expect("ttModuleUnload");
     let free: Symbol<Free> = unsafe { lib.get(b"ttFree\0") }.expect("ttFree");
     let init: Symbol<Init> = unsafe { lib.get(b"ttInit\0") }.expect("ttInit");
     let alloc: Symbol<MemAlloc> = unsafe { lib.get(b"ttMemAlloc\0") }.expect("ttMemAlloc");
@@ -262,68 +231,32 @@ fn q4_nibble_dequant_matches_the_host_at_small_shape() {
         })
         .collect();
     let scales: Vec<f32> = (0..1024).map(|i| SCALES[i % SCALES.len()]).collect();
-    let want: Vec<f32> = words
-        .iter()
-        .zip(&scales)
-        .map(|(w, s)| ((w & 15) as f32 - 8.0) * s)
-        .collect();
+    let want: Vec<f32> = words.iter().zip(&scales).map(|(w, s)| ((w & 15) as f32 - 8.0) * s).collect();
 
     let words_bytes: Vec<u8> = words.iter().flat_map(|v| v.to_le_bytes()).collect();
     let scales_bytes: Vec<u8> = scales.iter().flat_map(|v| v.to_le_bytes()).collect();
 
     let mut err: *mut c_char = std::ptr::null_mut();
-    assert_eq!(
-        unsafe { init(&mut err) },
-        TT_OK,
-        "ttInit: {}",
-        take_error(&free, err)
-    );
+    assert_eq!(unsafe { init(&mut err) }, TT_OK, "ttInit: {}", take_error(&free, err));
     let mut nib_at = 0u64;
-    assert_eq!(
-        unsafe { alloc(words_bytes.len(), 4096, &mut nib_at, &mut err) },
-        TT_OK
-    );
-    assert_eq!(
-        unsafe { h2d(nib_at, words_bytes.as_ptr(), words_bytes.len(), &mut err) },
-        TT_OK
-    );
+    assert_eq!(unsafe { alloc(words_bytes.len(), 4096, &mut nib_at, &mut err) }, TT_OK);
+    assert_eq!(unsafe { h2d(nib_at, words_bytes.as_ptr(), words_bytes.len(), &mut err) }, TT_OK);
     let mut sc_at = 0u64;
-    assert_eq!(
-        unsafe { alloc(scales_bytes.len(), 4096, &mut sc_at, &mut err) },
-        TT_OK
-    );
-    assert_eq!(
-        unsafe { h2d(sc_at, scales_bytes.as_ptr(), scales_bytes.len(), &mut err) },
-        TT_OK
-    );
+    assert_eq!(unsafe { alloc(scales_bytes.len(), 4096, &mut sc_at, &mut err) }, TT_OK);
+    assert_eq!(unsafe { h2d(sc_at, scales_bytes.as_ptr(), scales_bytes.len(), &mut err) }, TT_OK);
     let mut out_at = 0u64;
     assert_eq!(unsafe { alloc(4096, 4096, &mut out_at, &mut err) }, TT_OK);
     let mut module: *mut c_void = std::ptr::null_mut();
     assert_eq!(
-        unsafe {
-            compile(
-                NIBBLE_DEQUANT.as_ptr().cast(),
-                NIBBLE_DEQUANT.len(),
-                &mut module,
-                &mut err,
-            )
-        },
+        unsafe { compile(NIBBLE_DEQUANT.as_ptr().cast(), NIBBLE_DEQUANT.len(), &mut module, &mut err,) },
         TT_OK,
         "compile: {}",
         take_error(&free, err)
     );
     let params = [nib_at, sc_at, out_at];
-    assert_eq!(
-        unsafe { launch(module, params.as_ptr(), params.len(), &mut err) },
-        TT_OK,
-        "ttLaunch: {}",
-        take_error(&free, err)
-    );
+    assert_eq!(unsafe { launch(module, params.as_ptr(), params.len(), &mut err) }, TT_OK, "ttLaunch: {}", take_error(&free, err));
     let mut back = vec![0u8; 4096];
-    assert_eq!(
-        unsafe { d2h(back.as_mut_ptr(), out_at, back.len(), &mut err) },
-        TT_OK
-    );
+    assert_eq!(unsafe { d2h(back.as_mut_ptr(), out_at, back.len(), &mut err) }, TT_OK);
     assert_eq!(unsafe { unload(module, &mut err) }, TT_OK);
     for (i, w) in want.iter().enumerate() {
         let got = f32::from_le_bytes(back[4 * i..4 * i + 4].try_into().unwrap());

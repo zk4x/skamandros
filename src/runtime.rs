@@ -37,11 +37,9 @@ use tt_isa::tensix::Core;
 /// The one open device, if [`init`] has been called.
 static DEVICE: Mutex<Option<Device>> = Mutex::new(None);
 
-/// Is the debug output enabled (`SKAM_DEBUG`)? Read once: the launch path must
-/// not scan the environment per launch.
+/// Is the event-level debug output enabled (`SKAM_DEBUG>=1`)?
 pub fn debug_enabled() -> bool {
-    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os("SKAM_DEBUG").is_some())
+    crate::passes::debug::debug_at(crate::passes::debug::DEBUG_EVENTS)
 }
 
 /// Is per-phase launch timing on (`SKAM_LAUNCH_TIMING`)? Read once: the launch
@@ -1381,9 +1379,9 @@ fn run_begin(device: &mut Device, module: &Module, params: &[u64], grid: [u32; 2
     let program_base = ring.base + crate::device::ring_bytes(ring.args_words);
     let slots = program_slots_at(module, cores, program_base)?;
     // The absolute address and length of each role program, so a traced pc is
-    // looked up in the encoded listing (`SKAM_IR=1`) as `(pc - base) / 4`, and
+    // looked up in the encoded listing (`SKAM_DEBUG=5`) as `(pc - base) / 4`, and
     // a pc window is read without grepping the instruction word.
-    if std::env::var_os("SKAM_IR").is_some() {
+    if crate::passes::debug::debug_at(crate::passes::debug::DEBUG_RAW) {
         let lengths = [
             module.blackhole().reader.len(),
             module.blackhole().writer.len(),

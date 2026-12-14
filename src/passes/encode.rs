@@ -119,7 +119,7 @@ impl Stream {
     }
 
     /// Remember what the op at `index` is, for the listing. Only read when
-    /// `SKAM_IR` asks, so a production launch pays a branch.
+    /// `SKAM_DEBUG=5` asks, so a production launch pays a branch.
     fn note(&mut self, index: usize, op: &Op) {
         if !crate::passes::debug::listing() {
             return;
@@ -1031,33 +1031,6 @@ fn encode_unpack(ops: &[Op], out: &mut Stream, dst_is_16_bit: bool, core_info: u
     // `_llk_unpack_hw_configure_` writes it once for exactly this reason, and
     // the reference stream has no later `SETC16` for it.
     let any_dst = ops.iter().any(|op| matches!(*op, Op::UnpackConfig { to_src: false, .. }));
-    // The `Src` toggle a `Loop`'s body leaves when it exits, by op position:
-    // the `to_src` of the last `UnpackConfig` anywhere in the body, `None` if
-    // it holds none. At the head the toggle is whatever it was before the loop
-    // (the first iteration), so it is never forgotten; after `EndLoop` it is
-    // the body's last write. A body that starts with `DstId` under a set toggle
-    // still writes it -- the comparison is against the real value, not a
-    // wildcard, so no needed write is elided.
-    let mut loop_exit_toggle: Vec<Option<bool>> = vec![None; ops.len()];
-    {
-        let mut open: Vec<(usize, Option<bool>)> = Vec::new();
-        for (i, op) in ops.iter().enumerate() {
-            match op.clone() {
-                Op::Loop { .. } | Op::LoopReg { .. } => open.push((i, None)),
-                Op::EndLoop => {
-                    if let Some((at, last)) = open.pop() {
-                        loop_exit_toggle[at] = last;
-                    }
-                }
-                Op::UnpackConfig { to_src, .. } => {
-                    for entry in open.iter_mut() {
-                        entry.1 = Some(to_src);
-                    }
-                }
-                _ => {}
-            }
-        }
-    }
     let mut state = UnpackState { override_set: Some(true), ..UnpackState::default() };
     let mut loops = Vec::new();
     let mut ifs: Vec<usize> = Vec::new();
@@ -1082,6 +1055,7 @@ fn encode_unpack(ops: &[Op], out: &mut Stream, dst_is_16_bit: bool, core_info: u
         // on while the same body under a literal bound was exact.
         if matches!(*op, Op::Loop { .. } | Op::LoopReg { .. }) {
             state.cfg = [None, None];
+            state.override_set = None;
         }
         if encode_int(op, out, &mut loops, &COMPUTE_PAIRS, core_info)? {
             continue;
@@ -1104,9 +1078,7 @@ fn encode_unpack(ops: &[Op], out: &mut Stream, dst_is_16_bit: bool, core_info: u
                 // was elided and ttsim refused the `UNPACR` with
                 // `is_uncompressed=0`.
                 state.cfg = [None, None];
-                if let Some(last) = loop_exit_toggle[i] {
-                    state.override_set = Some(last);
-                }
+                state.override_set = None;
                 close_loop(out, &mut loops)?;
             }
             Op::Setdst { reg } => state.dst_row = u32::from(reg) * DstId::ROWS,
@@ -1218,23 +1190,16 @@ fn encode_unpack(ops: &[Op], out: &mut Stream, dst_is_16_bit: bool, core_info: u
                         unpack_config(&mut words, elements, row, dtype, dst_is_16_bit, add_dest_cntr, ch1_z_stride, tail)?
                     }
                 }
-                // The bank is written the way tt-metal's
-                // `_llk_unpack_hw_configure_` writes it: a scalar store into
-                // the `Config` window through the cfg pointer
-                // (`llk_unpack_common.h`, `cfg[THCON_...]=...`). The reference
-                // trisc0 stream carries no `SETDMAREG`/`WRCFG` words for it.
-                for &(addr32, value) in words.words() {
-                    let addr =
-                        <tt_isa::arch::blackhole::Blackhole as tt_isa::arch::Arch>::TENSIX_CFG_BASE + 4 * u64::from(addr32);
-                    out.li(reg::T1, addr as u32);
-                    out.li(reg::T2, value);
-                    out.rv(rv::sw(reg::T2, reg::T1, 0));
-                }
-                // The store lands before the next `UNPACR` through the
-                // `STALLWAIT(STALL_UNPACK, TRISC_CFG)` the caller emits just
-                // before it (`unpack_bases_together`), which is the whole wait
-                // tt-metal takes for a cfg-pointer write; the reference stream
-                // has no config-busy stall of its own here.
+                // Write the bank through `SETDMAREG`/`WRCFG`, the same
+                // encoded configuration program the math and pack roles use.
+                // A RISC-V store straight into the `Config` window is not
+                // ordered against an `UNPACR` already queued in the Tensix
+                // fifo: changing from a `Src` to a `DstId` config while the
+                // previous `UNPACR` is still in flight overwrites its word
+                // before it reads it (`unpack_to_dst` sees the next config).
+                // The pushed `WRCFG` words sit in the same fifo as the
+                // `UNPACR`s, so they land in program order.
+                out.extend(config_program(&words)?);
                 state.cfg[u] = Some(cfg);
                 continue;
             }
@@ -1875,7 +1840,7 @@ fn unpack_instruction(unit: u8, flip: bool, addr_mode: u8) -> Result<Instruction
 /// A [`Op::Repeat`] body the loop replay can walk: an `Sfpload`/`Sfpstore`
 /// whose two-row step the trip `INCRWC` provides, or a lane op with no row.
 /// This is exactly the set the two producers mint (`alloc::parse_sweeps`
-/// rows run `Sfpload` to `Sfpstore`, `optimize::triple` is load/op/store):
+/// rows run `Sfpload` to `Sfpstore`, `fuse::triple` is load/op/store):
 /// an FPU op names its `DstId` row absolutely, and a semaphore or a nested loop
 /// would break the counter bracket, so anything else is refused rather than
 /// replayed wrong. tt-metal steps those rows through `addr_mod`
@@ -2383,6 +2348,9 @@ fn encode_math_op(op: &Op, row_delta: u32, dst_is_16_bit: bool, out: &mut Stream
                 backend::set_thread_entry(DEST_TARGET_REG_CFG_MATH_OFFSET, (u32::from(reg) * DstId::ROWS) as u16)
                     .map_err(|e| bad(e, op))?,
             );
+        }
+        Op::Stallwait { block, cond } => {
+            out.push(backend::stallwait(block, cond).map_err(|e| bad(e, op))?);
         }
         Op::WaitMatrix => {
             out.push(backend::wait_for_matrix(Before::EVERYTHING).map_err(|e| bad(e, op))?);
@@ -3206,7 +3174,7 @@ fn quasar_idle(core: Core) -> &'static [u32] {
 /// Refuse a Quasar lowering, naming the op under `SKAM_DEBUG`: the next slice
 /// starts from the first thing a kernel needs that this backend does not have.
 fn quasar_unsupported(op: &Op) -> ttStatus {
-    if std::env::var_os("SKAM_DEBUG").is_some() {
+    if crate::passes::debug::debug_at(crate::passes::debug::DEBUG_EVENTS) {
         eprintln!("libskamandros: no Quasar lowering for {op:?}");
     }
     ttStatus::TT_ERROR_UNSUPPORTED
@@ -3214,7 +3182,7 @@ fn quasar_unsupported(op: &Op) -> ttStatus {
 
 /// Refuse a shape this backend cannot express yet, naming it under `SKAM_DEBUG`.
 fn quasar_shape(what: &str) -> ttStatus {
-    if std::env::var_os("SKAM_DEBUG").is_some() {
+    if crate::passes::debug::debug_at(crate::passes::debug::DEBUG_EVENTS) {
         eprintln!("libskamandros: no Quasar lowering for {what}");
     }
     ttStatus::TT_ERROR_UNSUPPORTED
@@ -4353,4 +4321,3 @@ pub fn quasar_programs(m: &Kernel) -> Result<crate::module::QuasarProgram, ttSta
     let [reader, t0, t1, t2, writer] = out.words()?;
     Ok(crate::module::QuasarProgram { reader, writer, unpack: t0, math: t1, pack: t2 })
 }
-

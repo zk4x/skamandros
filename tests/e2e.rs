@@ -55,9 +55,7 @@ fn device() -> MutexGuard<'static, ()> {
 /// them, so a test that pins one has to pin the chip too: Quasar's SFPU keeps
 /// the sign of a negated zero where Blackhole's flushes it.
 fn on_quasar() -> bool {
-    std::env::var_os("TT_METAL_SIMULATOR")
-        .map(|p| p.to_string_lossy().contains("qsr"))
-        .unwrap_or(false)
+    std::env::var_os("TT_METAL_SIMULATOR").map(|p| p.to_string_lossy().contains("qsr")).unwrap_or(false)
 }
 
 /// The `ttRelease` and `ttFree` the exit handler calls, and the handler itself.
@@ -90,9 +88,7 @@ extern "C" fn release_at_exit() {
     let message = if err.is_null() {
         "<no message>".to_string()
     } else {
-        let message = unsafe { CStr::from_ptr(err) }
-            .to_string_lossy()
-            .into_owned();
+        let message = unsafe { CStr::from_ptr(err) }.to_string_lossy().into_owned();
         unsafe { free(err.cast()) };
         message
     };
@@ -128,12 +124,7 @@ fn open_device() {
         let init: Symbol<Init> = unsafe { lib.get(b"ttInit\0") }.expect("ttInit");
         let free: Symbol<Free> = unsafe { lib.get(b"ttFree\0") }.expect("ttFree");
         let mut err: *mut c_char = std::ptr::null_mut();
-        assert_eq!(
-            unsafe { init(&mut err) },
-            TT_OK,
-            "ttInit: {}",
-            take_error(&free, err)
-        );
+        assert_eq!(unsafe { init(&mut err) }, TT_OK, "ttInit: {}", take_error(&free, err));
     });
 }
 
@@ -166,23 +157,12 @@ fn restart_device() {
     let init: Symbol<Init> = unsafe { lib.get(b"ttInit\0") }.expect("ttInit");
     let free: Symbol<Free> = unsafe { lib.get(b"ttFree\0") }.expect("ttFree");
     let mut err: *mut c_char = std::ptr::null_mut();
-    assert_eq!(
-        unsafe { release(&mut err) },
-        TT_OK,
-        "ttRelease: {}",
-        take_error(&free, err)
-    );
-    assert_eq!(
-        unsafe { init(&mut err) },
-        TT_OK,
-        "ttInit after ttRelease: {}",
-        take_error(&free, err)
-    );
+    assert_eq!(unsafe { release(&mut err) }, TT_OK, "ttRelease: {}", take_error(&free, err));
+    assert_eq!(unsafe { init(&mut err) }, TT_OK, "ttInit after ttRelease: {}", take_error(&free, err));
 }
 
 type AbiVersion = unsafe extern "C" fn() -> u32;
-type Compile =
-    unsafe extern "C" fn(*const c_char, usize, *mut *mut c_void, *mut *mut c_char) -> c_int;
+type Compile = unsafe extern "C" fn(*const c_char, usize, *mut *mut c_void, *mut *mut c_char) -> c_int;
 type ModuleUnload = unsafe extern "C" fn(*mut c_void, *mut *mut c_char) -> c_int;
 type Free = unsafe extern "C" fn(*mut c_void);
 type Init = unsafe extern "C" fn(*mut *mut c_char) -> c_int;
@@ -217,12 +197,7 @@ fn library_path() -> PathBuf {
     let profile = dir
         .ancestors()
         .find(|d| d.join("deps").is_dir())
-        .unwrap_or_else(|| {
-            panic!(
-                "no profile directory (a `target/<profile>` with `deps`) above {}",
-                exe.display()
-            )
-        });
+        .unwrap_or_else(|| panic!("no profile directory (a `target/<profile>` with `deps`) above {}", exe.display()));
     profile.join(format!("{}skamandros.so", std::env::consts::DLL_PREFIX))
 }
 
@@ -251,18 +226,10 @@ fn library() -> &'static Library {
 /// `release` have their own flags, any other profile is named. A build failure
 /// is the test's failure, with cargo's own message.
 fn build_library(path: &Path) {
-    let profile = path
-        .parent()
-        .and_then(Path::file_name)
-        .expect("a profile directory")
-        .to_string_lossy()
-        .into_owned();
+    let profile = path.parent().and_then(Path::file_name).expect("a profile directory").to_string_lossy().into_owned();
     let cargo = std::env::var("CARGO").unwrap_or_else(|_| "cargo".into());
     let mut command = std::process::Command::new(cargo);
-    command
-        .arg("build")
-        .arg("--lib")
-        .current_dir(env!("CARGO_MANIFEST_DIR"));
+    command.arg("build").arg("--lib").current_dir(env!("CARGO_MANIFEST_DIR"));
     match profile.as_str() {
         "debug" => {}
         "release" => {
@@ -273,11 +240,7 @@ fn build_library(path: &Path) {
         }
     }
     let out = command.output().expect("cargo runs");
-    assert!(
-        out.status.success(),
-        "cargo build --lib failed for {profile}:\n{}",
-        String::from_utf8_lossy(&out.stderr)
-    );
+    assert!(out.status.success(), "cargo build --lib failed for {profile}:\n{}", String::from_utf8_lossy(&out.stderr));
 }
 
 const COPY: &str = "\
@@ -294,9 +257,7 @@ fn take_error(free: &Symbol<Free>, err: *mut c_char) -> String {
     if err.is_null() {
         return String::from("<no message>");
     }
-    let msg = unsafe { CStr::from_ptr(err) }
-        .to_string_lossy()
-        .into_owned();
+    let msg = unsafe { CStr::from_ptr(err) }.to_string_lossy().into_owned();
     unsafe { free(err as *mut c_void) };
     msg
 }
@@ -307,8 +268,7 @@ fn the_so_compiles_a_program_through_the_c_abi() {
     let lib = library();
     let version: Symbol<AbiVersion> = unsafe { lib.get(b"ttAbiVersion\0") }.expect("ttAbiVersion");
     let compile: Symbol<Compile> = unsafe { lib.get(b"ttCompile\0") }.expect("ttCompile");
-    let unload: Symbol<ModuleUnload> =
-        unsafe { lib.get(b"ttModuleUnload\0") }.expect("ttModuleUnload");
+    let unload: Symbol<ModuleUnload> = unsafe { lib.get(b"ttModuleUnload\0") }.expect("ttModuleUnload");
     let free: Symbol<Free> = unsafe { lib.get(b"ttFree\0") }.expect("ttFree");
     assert_eq!(unsafe { version() }, 1, "the ABI version");
 
@@ -318,12 +278,7 @@ fn the_so_compiles_a_program_through_the_c_abi() {
     assert_eq!(code, TT_OK, "ttCompile: {}", take_error(&free, err));
     assert!(!module.is_null(), "a module handle came back");
     assert!(err.is_null(), "no error on success");
-    assert_eq!(
-        unsafe { unload(module, &mut err) },
-        TT_OK,
-        "unload: {}",
-        take_error(&free, err)
-    );
+    assert_eq!(unsafe { unload(module, &mut err) }, TT_OK, "unload: {}", take_error(&free, err));
 }
 
 #[test]
@@ -337,10 +292,7 @@ fn a_refused_program_comes_back_as_an_error_not_a_crash() {
     let mut module: *mut c_void = std::ptr::null_mut();
     let mut err: *mut c_char = std::ptr::null_mut();
     let code = unsafe { compile(bad.as_ptr().cast(), bad.len(), &mut module, &mut err) };
-    assert_eq!(
-        code, TT_ERROR_VALUE_UNDEFINED,
-        "a use before its definition is refused"
-    );
+    assert_eq!(code, TT_ERROR_VALUE_UNDEFINED, "a use before its definition is refused");
     assert!(module.is_null() && !err.is_null());
     assert_eq!(take_error(&free, err), "TT_ERROR_VALUE_UNDEFINED");
 }
@@ -350,8 +302,7 @@ fn the_error_codes_are_the_documented_ones() {
     let _device = device();
     let lib = library();
     let compile: Symbol<Compile> = unsafe { lib.get(b"ttCompile\0") }.expect("ttCompile");
-    let unload: Symbol<ModuleUnload> =
-        unsafe { lib.get(b"ttModuleUnload\0") }.expect("ttModuleUnload");
+    let unload: Symbol<ModuleUnload> = unsafe { lib.get(b"ttModuleUnload\0") }.expect("ttModuleUnload");
     let alloc: Symbol<MemAlloc> = unsafe { lib.get(b"ttMemAlloc\0") }.expect("ttMemAlloc");
     let h2d: Symbol<MemcpyH2D> = unsafe { lib.get(b"ttMemcpyH2D\0") }.expect("ttMemcpyH2D");
     let launch: Symbol<Launch> = unsafe { lib.get(b"ttLaunch\0") }.expect("ttLaunch");
@@ -359,18 +310,12 @@ fn the_error_codes_are_the_documented_ones() {
 
     let mut module: *mut c_void = std::ptr::null_mut();
     let mut err: *mut c_char = std::ptr::null_mut();
-    assert_eq!(
-        unsafe { compile(COPY.as_ptr().cast(), COPY.len(), &mut module, &mut err) },
-        TT_OK
-    );
+    assert_eq!(unsafe { compile(COPY.as_ptr().cast(), COPY.len(), &mut module, &mut err) }, TT_OK);
 
     // A handle that is not one of ours, and a live one unloaded twice.
     let bogus = 0x1000usize as *mut c_void;
     let params = [0u64, 0u64];
-    assert_eq!(
-        unsafe { launch(bogus, params.as_ptr(), 2, &mut err) },
-        TT_ERROR_MODULE
-    );
+    assert_eq!(unsafe { launch(bogus, params.as_ptr(), 2, &mut err) }, TT_ERROR_MODULE);
     let _ = take_error(&free, err);
     assert_eq!(unsafe { unload(bogus, &mut err) }, TT_ERROR_MODULE);
     let _ = take_error(&free, err);
@@ -380,35 +325,20 @@ fn the_error_codes_are_the_documented_ones() {
 
     // A live handle with the wrong parameter count.
     let mut again: *mut c_void = std::ptr::null_mut();
-    assert_eq!(
-        unsafe { compile(COPY.as_ptr().cast(), COPY.len(), &mut again, &mut err) },
-        TT_OK
-    );
-    assert_eq!(
-        unsafe { launch(again, params.as_ptr(), 1, &mut err) },
-        TT_ERROR_ARGUMENT
-    );
+    assert_eq!(unsafe { compile(COPY.as_ptr().cast(), COPY.len(), &mut again, &mut err) }, TT_OK);
+    assert_eq!(unsafe { launch(again, params.as_ptr(), 1, &mut err) }, TT_ERROR_ARGUMENT);
     let _ = take_error(&free, err);
     assert_eq!(unsafe { unload(again, &mut err) }, TT_OK);
 
     // Argument checks that need no device.
     let mut addr = 0u64;
-    assert_eq!(
-        unsafe { alloc(0, 4096, &mut addr, &mut err) },
-        TT_ERROR_ARGUMENT
-    );
+    assert_eq!(unsafe { alloc(0, 4096, &mut addr, &mut err) }, TT_ERROR_ARGUMENT);
     assert_eq!(addr, 0);
     let _ = take_error(&free, err);
     let host = [0u8; 4];
-    assert_eq!(
-        unsafe { h2d(0, std::ptr::null(), 4, &mut err) },
-        TT_ERROR_ARGUMENT
-    );
+    assert_eq!(unsafe { h2d(0, std::ptr::null(), 4, &mut err) }, TT_ERROR_ARGUMENT);
     let _ = take_error(&free, err);
-    assert_eq!(
-        unsafe { h2d(0, host.as_ptr(), 0, &mut err) },
-        TT_ERROR_ARGUMENT
-    );
+    assert_eq!(unsafe { h2d(0, host.as_ptr(), 0, &mut err) }, TT_ERROR_ARGUMENT);
     let _ = take_error(&free, err);
     unsafe { free(std::ptr::null_mut()) };
 }
@@ -427,7 +357,7 @@ copy 32,32 %out [1] = %b0 [1]
 ";
 
 /// One 32x32 tile through the datapath: DRAM into L1, unpack, negate, pack,
-/// L1 into DRAM. The program names no core, no `Dst` slot and no unpacker.
+/// L1 into DRAM. The program names no core, no `DstId` slot and no unpacker.
 const NEG_TILE: &str = "\
 grid 1,1
 %in = param f32 1024
@@ -489,7 +419,7 @@ endloop
 endloop
 ";
 
-/// Two values live in `Dst` at once, so each is packed from its own row: the
+/// Two values live in `DstId` at once, so each is packed from its own row: the
 /// second store's page must be the second value, not the first. The packer's
 /// start row is its `W` counter, set per pack (`SETADC`, tt-metal's
 /// `set_dst_write_addr`); a packer stuck on row 0 repeats the first value.
@@ -528,8 +458,7 @@ fn a_copy_kernel_runs_on_the_simulator() {
     let _device = device();
     let lib = library();
     let compile: Symbol<Compile> = unsafe { lib.get(b"ttCompile\0") }.expect("ttCompile");
-    let unload: Symbol<ModuleUnload> =
-        unsafe { lib.get(b"ttModuleUnload\0") }.expect("ttModuleUnload");
+    let unload: Symbol<ModuleUnload> = unsafe { lib.get(b"ttModuleUnload\0") }.expect("ttModuleUnload");
     let free: Symbol<Free> = unsafe { lib.get(b"ttFree\0") }.expect("ttFree");
     let alloc: Symbol<MemAlloc> = unsafe { lib.get(b"ttMemAlloc\0") }.expect("ttMemAlloc");
     let h2d: Symbol<MemcpyH2D> = unsafe { lib.get(b"ttMemcpyH2D\0") }.expect("ttMemcpyH2D");
@@ -540,39 +469,15 @@ fn a_copy_kernel_runs_on_the_simulator() {
     open_device();
 
     let (mut input, mut output) = (0u64, 0u64);
-    assert_eq!(
-        unsafe { alloc(8192, 4096, &mut input, &mut err) },
-        TT_OK,
-        "input: {}",
-        take_error(&free, err)
-    );
-    assert_eq!(
-        unsafe { alloc(8192, 4096, &mut output, &mut err) },
-        TT_OK,
-        "output: {}",
-        take_error(&free, err)
-    );
+    assert_eq!(unsafe { alloc(8192, 4096, &mut input, &mut err) }, TT_OK, "input: {}", take_error(&free, err));
+    assert_eq!(unsafe { alloc(8192, 4096, &mut output, &mut err) }, TT_OK, "output: {}", take_error(&free, err));
     assert_ne!(input, output, "two distinct DRAM allocations");
 
-    let host: Vec<u8> = (0..8192u32)
-        .map(|i| (i.wrapping_mul(37) ^ (i >> 3)) as u8)
-        .collect();
-    assert_eq!(
-        unsafe { h2d(input, host.as_ptr(), host.len(), &mut err) },
-        TT_OK,
-        "upload: {}",
-        take_error(&free, err)
-    );
+    let host: Vec<u8> = (0..8192u32).map(|i| (i.wrapping_mul(37) ^ (i >> 3)) as u8).collect();
+    assert_eq!(unsafe { h2d(input, host.as_ptr(), host.len(), &mut err) }, TT_OK, "upload: {}", take_error(&free, err));
 
     let mut module: *mut c_void = std::ptr::null_mut();
-    let code = unsafe {
-        compile(
-            COPY_8K.as_ptr().cast(),
-            COPY_8K.len(),
-            &mut module,
-            &mut err,
-        )
-    };
+    let code = unsafe { compile(COPY_8K.as_ptr().cast(), COPY_8K.len(), &mut module, &mut err) };
     assert_eq!(code, TT_OK, "compile: {}", take_error(&free, err));
     assert!(!module.is_null());
 
@@ -581,23 +486,10 @@ fn a_copy_kernel_runs_on_the_simulator() {
     assert_eq!(code, TT_OK, "ttLaunch: {}", take_error(&free, err));
 
     let mut back = vec![0u8; 8192];
-    assert_eq!(
-        unsafe { d2h(back.as_mut_ptr(), output, back.len(), &mut err) },
-        TT_OK,
-        "download: {}",
-        take_error(&free, err)
-    );
-    assert_eq!(
-        back, host,
-        "the kernel moved every byte from DRAM through L1 and back"
-    );
+    assert_eq!(unsafe { d2h(back.as_mut_ptr(), output, back.len(), &mut err) }, TT_OK, "download: {}", take_error(&free, err));
+    assert_eq!(back, host, "the kernel moved every byte from DRAM through L1 and back");
 
-    assert_eq!(
-        unsafe { unload(module, &mut err) },
-        TT_OK,
-        "unload: {}",
-        take_error(&free, err)
-    );
+    assert_eq!(unsafe { unload(module, &mut err) }, TT_OK, "unload: {}", take_error(&free, err));
 }
 
 /// `#` starts a comment wherever it appears and runs to the end of the line:
@@ -627,8 +519,7 @@ fn an_elementwise_kernel_runs_on_the_simulator() {
     let _device = device();
     let lib = library();
     let compile: Symbol<Compile> = unsafe { lib.get(b"ttCompile\0") }.expect("ttCompile");
-    let unload: Symbol<ModuleUnload> =
-        unsafe { lib.get(b"ttModuleUnload\0") }.expect("ttModuleUnload");
+    let unload: Symbol<ModuleUnload> = unsafe { lib.get(b"ttModuleUnload\0") }.expect("ttModuleUnload");
     let free: Symbol<Free> = unsafe { lib.get(b"ttFree\0") }.expect("ttFree");
     let alloc: Symbol<MemAlloc> = unsafe { lib.get(b"ttMemAlloc\0") }.expect("ttMemAlloc");
     let h2d: Symbol<MemcpyH2D> = unsafe { lib.get(b"ttMemcpyH2D\0") }.expect("ttMemcpyH2D");
@@ -640,18 +531,8 @@ fn an_elementwise_kernel_runs_on_the_simulator() {
 
     let bytes = 1024 * 4;
     let (mut input, mut output) = (0u64, 0u64);
-    assert_eq!(
-        unsafe { alloc(bytes, 4096, &mut input, &mut err) },
-        TT_OK,
-        "input: {}",
-        take_error(&free, err)
-    );
-    assert_eq!(
-        unsafe { alloc(bytes, 4096, &mut output, &mut err) },
-        TT_OK,
-        "output: {}",
-        take_error(&free, err)
-    );
+    assert_eq!(unsafe { alloc(bytes, 4096, &mut input, &mut err) }, TT_OK, "input: {}", take_error(&free, err));
+    assert_eq!(unsafe { alloc(bytes, 4096, &mut output, &mut err) }, TT_OK, "output: {}", take_error(&free, err));
 
     let host: Vec<f32> = (0..1024)
         .map(|i| {
@@ -668,14 +549,7 @@ fn an_elementwise_kernel_runs_on_the_simulator() {
     );
 
     let mut module: *mut c_void = std::ptr::null_mut();
-    let code = unsafe {
-        compile(
-            NEG_TILE.as_ptr().cast(),
-            NEG_TILE.len(),
-            &mut module,
-            &mut err,
-        )
-    };
+    let code = unsafe { compile(NEG_TILE.as_ptr().cast(), NEG_TILE.len(), &mut module, &mut err) };
     assert_eq!(code, TT_OK, "compile: {}", take_error(&free, err));
     assert!(!module.is_null());
 
@@ -684,37 +558,23 @@ fn an_elementwise_kernel_runs_on_the_simulator() {
     assert_eq!(code, TT_OK, "ttLaunch: {}", take_error(&free, err));
 
     let mut back = vec![0u8; bytes];
-    assert_eq!(
-        unsafe { d2h(back.as_mut_ptr(), output, back.len(), &mut err) },
-        TT_OK,
-        "download: {}",
-        take_error(&free, err)
-    );
-    let got: Vec<f32> = back
-        .chunks_exact(4)
-        .map(|c| f32::from_le_bytes(c.try_into().unwrap()))
-        .collect();
+    assert_eq!(unsafe { d2h(back.as_mut_ptr(), output, back.len(), &mut err) }, TT_OK, "download: {}", take_error(&free, err));
+    let got: Vec<f32> = back.chunks_exact(4).map(|c| f32::from_le_bytes(c.try_into().unwrap())).collect();
     for (i, (x, y)) in host.iter().zip(&got).enumerate() {
         assert_eq!(*y, -*x, "element {i}: {x} negated is {}", -*x);
     }
 
-    assert_eq!(
-        unsafe { unload(module, &mut err) },
-        TT_OK,
-        "unload: {}",
-        take_error(&free, err)
-    );
+    assert_eq!(unsafe { unload(module, &mut err) }, TT_OK, "unload: {}", take_error(&free, err));
 }
 
-/// Each store packs the value in its own `Dst` rows: the second page is not the
+/// Each store packs the value in its own `DstId` rows: the second page is not the
 /// first page repeated.
 #[test]
 fn two_live_values_pack_from_their_own_dst_rows() {
     let _device = device();
     let lib = library();
     let compile: Symbol<Compile> = unsafe { lib.get(b"ttCompile\0") }.expect("ttCompile");
-    let unload: Symbol<ModuleUnload> =
-        unsafe { lib.get(b"ttModuleUnload\0") }.expect("ttModuleUnload");
+    let unload: Symbol<ModuleUnload> = unsafe { lib.get(b"ttModuleUnload\0") }.expect("ttModuleUnload");
     let free: Symbol<Free> = unsafe { lib.get(b"ttFree\0") }.expect("ttFree");
     let alloc: Symbol<MemAlloc> = unsafe { lib.get(b"ttMemAlloc\0") }.expect("ttMemAlloc");
     let h2d: Symbol<MemcpyH2D> = unsafe { lib.get(b"ttMemcpyH2D\0") }.expect("ttMemcpyH2D");
@@ -726,18 +586,8 @@ fn two_live_values_pack_from_their_own_dst_rows() {
 
     let bytes = 2048 * 4;
     let (mut input, mut output) = (0u64, 0u64);
-    assert_eq!(
-        unsafe { alloc(bytes, 4096, &mut input, &mut err) },
-        TT_OK,
-        "input: {}",
-        take_error(&free, err)
-    );
-    assert_eq!(
-        unsafe { alloc(bytes, 4096, &mut output, &mut err) },
-        TT_OK,
-        "output: {}",
-        take_error(&free, err)
-    );
+    assert_eq!(unsafe { alloc(bytes, 4096, &mut input, &mut err) }, TT_OK, "input: {}", take_error(&free, err));
+    assert_eq!(unsafe { alloc(bytes, 4096, &mut output, &mut err) }, TT_OK, "output: {}", take_error(&free, err));
 
     let host: Vec<f32> = (0..2048).map(|i| (i as f32 - 1024.0) * 0.25).collect();
     let host_bytes: Vec<u8> = host.iter().flat_map(|v| v.to_le_bytes()).collect();
@@ -749,14 +599,7 @@ fn two_live_values_pack_from_their_own_dst_rows() {
     );
 
     let mut module: *mut c_void = std::ptr::null_mut();
-    let code = unsafe {
-        compile(
-            NEG_TWO_LIVE.as_ptr().cast(),
-            NEG_TWO_LIVE.len(),
-            &mut module,
-            &mut err,
-        )
-    };
+    let code = unsafe { compile(NEG_TWO_LIVE.as_ptr().cast(), NEG_TWO_LIVE.len(), &mut module, &mut err) };
     assert_eq!(code, TT_OK, "compile: {}", take_error(&free, err));
     assert!(!module.is_null());
 
@@ -765,26 +608,13 @@ fn two_live_values_pack_from_their_own_dst_rows() {
     assert_eq!(code, TT_OK, "ttLaunch: {}", take_error(&free, err));
 
     let mut back = vec![0u8; bytes];
-    assert_eq!(
-        unsafe { d2h(back.as_mut_ptr(), output, back.len(), &mut err) },
-        TT_OK,
-        "download: {}",
-        take_error(&free, err)
-    );
-    let got: Vec<f32> = back
-        .chunks_exact(4)
-        .map(|c| f32::from_le_bytes(c.try_into().unwrap()))
-        .collect();
+    assert_eq!(unsafe { d2h(back.as_mut_ptr(), output, back.len(), &mut err) }, TT_OK, "download: {}", take_error(&free, err));
+    let got: Vec<f32> = back.chunks_exact(4).map(|c| f32::from_le_bytes(c.try_into().unwrap())).collect();
     for (i, (x, y)) in host.iter().zip(&got).enumerate() {
         assert_eq!(*y, -*x, "element {i}: {x} negated is {}", -*x);
     }
 
-    assert_eq!(
-        unsafe { unload(module, &mut err) },
-        TT_OK,
-        "unload: {}",
-        take_error(&free, err)
-    );
+    assert_eq!(unsafe { unload(module, &mut err) }, TT_OK, "unload: {}", take_error(&free, err));
 }
 
 /// The direct form: no buffer and no `copy_to` in the program, and the tile
@@ -794,8 +624,7 @@ fn a_direct_parameter_kernel_runs_on_the_simulator() {
     let _device = device();
     let lib = library();
     let compile: Symbol<Compile> = unsafe { lib.get(b"ttCompile\0") }.expect("ttCompile");
-    let unload: Symbol<ModuleUnload> =
-        unsafe { lib.get(b"ttModuleUnload\0") }.expect("ttModuleUnload");
+    let unload: Symbol<ModuleUnload> = unsafe { lib.get(b"ttModuleUnload\0") }.expect("ttModuleUnload");
     let free: Symbol<Free> = unsafe { lib.get(b"ttFree\0") }.expect("ttFree");
     let alloc: Symbol<MemAlloc> = unsafe { lib.get(b"ttMemAlloc\0") }.expect("ttMemAlloc");
     let h2d: Symbol<MemcpyH2D> = unsafe { lib.get(b"ttMemcpyH2D\0") }.expect("ttMemcpyH2D");
@@ -808,12 +637,7 @@ fn a_direct_parameter_kernel_runs_on_the_simulator() {
     let bytes = 1024 * 4;
     let (mut input, mut output) = (0u64, 0u64);
     for (name, at) in [("input", &mut input), ("output", &mut output)] {
-        assert_eq!(
-            unsafe { alloc(bytes, 4096, at, &mut err) },
-            TT_OK,
-            "{name}: {}",
-            take_error(&free, err)
-        );
+        assert_eq!(unsafe { alloc(bytes, 4096, at, &mut err) }, TT_OK, "{name}: {}", take_error(&free, err));
     }
 
     let host: Vec<f32> = (0..1024).map(|i| (i as f32 - 300.0) * 0.5).collect();
@@ -826,40 +650,20 @@ fn a_direct_parameter_kernel_runs_on_the_simulator() {
     );
 
     let mut module: *mut c_void = std::ptr::null_mut();
-    let code = unsafe {
-        compile(
-            NEG_TILE_DIRECT.as_ptr().cast(),
-            NEG_TILE_DIRECT.len(),
-            &mut module,
-            &mut err,
-        )
-    };
+    let code = unsafe { compile(NEG_TILE_DIRECT.as_ptr().cast(), NEG_TILE_DIRECT.len(), &mut module, &mut err) };
     assert_eq!(code, TT_OK, "compile: {}", take_error(&free, err));
     let params = [input, output];
     let code = unsafe { launch(module, params.as_ptr(), params.len(), &mut err) };
     assert_eq!(code, TT_OK, "ttLaunch: {}", take_error(&free, err));
 
     let mut back = vec![0u8; bytes];
-    assert_eq!(
-        unsafe { d2h(back.as_mut_ptr(), output, back.len(), &mut err) },
-        TT_OK,
-        "download: {}",
-        take_error(&free, err)
-    );
-    let got: Vec<f32> = back
-        .chunks_exact(4)
-        .map(|c| f32::from_le_bytes(c.try_into().unwrap()))
-        .collect();
+    assert_eq!(unsafe { d2h(back.as_mut_ptr(), output, back.len(), &mut err) }, TT_OK, "download: {}", take_error(&free, err));
+    let got: Vec<f32> = back.chunks_exact(4).map(|c| f32::from_le_bytes(c.try_into().unwrap())).collect();
     for (i, (x, y)) in host.iter().zip(&got).enumerate() {
         assert_eq!(*y, -*x, "element {i}: {x} negated is {}", -*x);
     }
 
-    assert_eq!(
-        unsafe { unload(module, &mut err) },
-        TT_OK,
-        "unload: {}",
-        take_error(&free, err)
-    );
+    assert_eq!(unsafe { unload(module, &mut err) }, TT_OK, "unload: {}", take_error(&free, err));
 }
 
 /// The loop form of the elementwise kernel runs too: the constant loop is a
@@ -869,8 +673,7 @@ fn a_constant_loop_runs_on_the_simulator() {
     let _device = device();
     let lib = library();
     let compile: Symbol<Compile> = unsafe { lib.get(b"ttCompile\0") }.expect("ttCompile");
-    let unload: Symbol<ModuleUnload> =
-        unsafe { lib.get(b"ttModuleUnload\0") }.expect("ttModuleUnload");
+    let unload: Symbol<ModuleUnload> = unsafe { lib.get(b"ttModuleUnload\0") }.expect("ttModuleUnload");
     let free: Symbol<Free> = unsafe { lib.get(b"ttFree\0") }.expect("ttFree");
     let alloc: Symbol<MemAlloc> = unsafe { lib.get(b"ttMemAlloc\0") }.expect("ttMemAlloc");
     let h2d: Symbol<MemcpyH2D> = unsafe { lib.get(b"ttMemcpyH2D\0") }.expect("ttMemcpyH2D");
@@ -883,18 +686,8 @@ fn a_constant_loop_runs_on_the_simulator() {
     let count = 2048;
     let bytes = count * 4;
     let (mut input, mut output) = (0u64, 0u64);
-    assert_eq!(
-        unsafe { alloc(bytes, 4096, &mut input, &mut err) },
-        TT_OK,
-        "input: {}",
-        take_error(&free, err)
-    );
-    assert_eq!(
-        unsafe { alloc(bytes, 4096, &mut output, &mut err) },
-        TT_OK,
-        "output: {}",
-        take_error(&free, err)
-    );
+    assert_eq!(unsafe { alloc(bytes, 4096, &mut input, &mut err) }, TT_OK, "input: {}", take_error(&free, err));
+    assert_eq!(unsafe { alloc(bytes, 4096, &mut output, &mut err) }, TT_OK, "output: {}", take_error(&free, err));
 
     let host: Vec<f32> = (0..count)
         .map(|i| {
@@ -911,14 +704,7 @@ fn a_constant_loop_runs_on_the_simulator() {
     );
 
     let mut module: *mut c_void = std::ptr::null_mut();
-    let code = unsafe {
-        compile(
-            NEG_TWO_TILES.as_ptr().cast(),
-            NEG_TWO_TILES.len(),
-            &mut module,
-            &mut err,
-        )
-    };
+    let code = unsafe { compile(NEG_TWO_TILES.as_ptr().cast(), NEG_TWO_TILES.len(), &mut module, &mut err) };
     assert_eq!(code, TT_OK, "compile: {}", take_error(&free, err));
     assert!(!module.is_null());
 
@@ -927,26 +713,13 @@ fn a_constant_loop_runs_on_the_simulator() {
     assert_eq!(code, TT_OK, "ttLaunch: {}", take_error(&free, err));
 
     let mut back = vec![0u8; bytes];
-    assert_eq!(
-        unsafe { d2h(back.as_mut_ptr(), output, back.len(), &mut err) },
-        TT_OK,
-        "download: {}",
-        take_error(&free, err)
-    );
-    let got: Vec<f32> = back
-        .chunks_exact(4)
-        .map(|c| f32::from_le_bytes(c.try_into().unwrap()))
-        .collect();
+    assert_eq!(unsafe { d2h(back.as_mut_ptr(), output, back.len(), &mut err) }, TT_OK, "download: {}", take_error(&free, err));
+    let got: Vec<f32> = back.chunks_exact(4).map(|c| f32::from_le_bytes(c.try_into().unwrap())).collect();
     for (i, (x, y)) in host.iter().zip(&got).enumerate() {
         assert_eq!(*y, -*x, "element {i}: {x} negated is {}", -*x);
     }
 
-    assert_eq!(
-        unsafe { unload(module, &mut err) },
-        TT_OK,
-        "unload: {}",
-        take_error(&free, err)
-    );
+    assert_eq!(unsafe { unload(module, &mut err) }, TT_OK, "unload: {}", take_error(&free, err));
 }
 
 /// A four-page scratch cb read back page by page: the ring the fused
@@ -1040,17 +813,9 @@ fn ring_wrong_pages(program: &str, label: &str) {
     let host: Vec<f32> = (0..4096).map(|i| (i / 1024) as f32 + 0.5).collect();
     let bytes: Vec<u8> = host.iter().flat_map(|v| v.to_le_bytes()).collect();
     let (back, _) = run_kernel_launches(program, &[], &[&bytes], &[], 4096 * 4, 1);
-    let got: Vec<f32> = back
-        .chunks_exact(4)
-        .map(|c| f32::from_le_bytes(c.try_into().unwrap()))
-        .collect();
-    let wrong: Vec<(usize, f32, f32)> = got
-        .iter()
-        .zip(&host)
-        .enumerate()
-        .filter(|(_, (g, w))| g != w)
-        .map(|(i, (g, w))| (i, *g, *w))
-        .collect();
+    let got: Vec<f32> = back.chunks_exact(4).map(|c| f32::from_le_bytes(c.try_into().unwrap())).collect();
+    let wrong: Vec<(usize, f32, f32)> =
+        got.iter().zip(&host).enumerate().filter(|(_, (g, w))| g != w).map(|(i, (g, w))| (i, *g, *w)).collect();
     if !wrong.is_empty() {
         for page in 0..4 {
             eprintln!(
@@ -1155,10 +920,7 @@ fn a_pack_written_rmw_ring_returns_each_page() {
     let host: Vec<f32> = (0..4096).map(|i| (i / 1024) as f32 + 0.5).collect();
     let bytes: Vec<u8> = host.iter().flat_map(|v| v.to_le_bytes()).collect();
     let (back, _) = run_kernel_launches(RING_FOUR_PAGES_RMW, &[], &[&bytes], &[], 4096 * 4, 1);
-    let got: Vec<f32> = back
-        .chunks_exact(4)
-        .map(|c| f32::from_le_bytes(c.try_into().unwrap()))
-        .collect();
+    let got: Vec<f32> = back.chunks_exact(4).map(|c| f32::from_le_bytes(c.try_into().unwrap())).collect();
     let mut bad = Vec::new();
     for page in 0..4 {
         let want = page as f32 + 0.5 + 4.0;
@@ -1174,7 +936,7 @@ fn a_pack_written_rmw_ring_returns_each_page() {
 /// The `gdn_fused` `c`-loop shape: the pack-written, runtime-indexed four-page
 /// cb of [`RING_FOUR_PAGES_RMW`], but each trip read-modify-writes one page with
 /// a value that comes out of a `matmul` accumulator the page's own `load`
-/// shares a `Dst` slot with (`xq = new * qf`, then `yn = y + xq`). Page `r`
+/// shares a `DstId` slot with (`xq = new * qf`, then `yn = y + xq`). Page `r`
 /// holds the constant `(r+1)`, `q` is the identity, so with **one** trip the
 /// answer for page `r` is `2 * (r+1)^2`; a page that returns another's is a
 /// wrong page. One trip isolates the r=3-returns-r=0 defect (C9) without the
@@ -1296,18 +1058,8 @@ fn a_pack_written_rmw_ring_with_a_matmul_addend_returns_each_page() {
         q[tile_index(i, i)] = 1.0;
     }
     let q_bytes: Vec<u8> = q.iter().flat_map(|v| v.to_le_bytes()).collect();
-    let (back, _) = run_kernel_launches(
-        RING_FOUR_RMW_MATMUL,
-        &[],
-        &[&pn_bytes, &q_bytes],
-        &[],
-        4096 * 4,
-        1,
-    );
-    let got: Vec<f32> = back
-        .chunks_exact(4)
-        .map(|c| f32::from_le_bytes(c.try_into().unwrap()))
-        .collect();
+    let (back, _) = run_kernel_launches(RING_FOUR_RMW_MATMUL, &[], &[&pn_bytes, &q_bytes], &[], 4096 * 4, 1);
+    let got: Vec<f32> = back.chunks_exact(4).map(|c| f32::from_le_bytes(c.try_into().unwrap())).collect();
     let mut bad = Vec::new();
     for page in 0..4 {
         let want = 2.0 * ((page + 1) as f32) * ((page + 1) as f32);
@@ -1379,30 +1131,16 @@ copy 32,32 %po [3] = %bo [0]
 
 #[test]
 fn four_per_r_sums_keep_their_own_column() {
-    let host: Vec<f32> = (0..4096)
-        .map(|i| (i / 1024) as f32 + 1.0 + (i % 7) as f32 * 0.01)
-        .collect();
+    let host: Vec<f32> = (0..4096).map(|i| (i / 1024) as f32 + 1.0 + (i % 7) as f32 * 0.01).collect();
     let bytes: Vec<u8> = host.iter().flat_map(|v| v.to_le_bytes()).collect();
     let (back, _) = run_kernel_launches(PER_R_SUM_FOUR, &[], &[&bytes], &[], 4096 * 4, 1);
-    let got: Vec<f32> = back
-        .chunks_exact(4)
-        .map(|c| f32::from_le_bytes(c.try_into().unwrap()))
-        .collect();
+    let got: Vec<f32> = back.chunks_exact(4).map(|c| f32::from_le_bytes(c.try_into().unwrap())).collect();
     let p = |r: usize| -> Vec<f32> { (0..1024).map(|i| got[r * 1024 + i]).collect() };
     for a in [[0usize, 3], [1, 3], [0, 1]] {
-        let same = p(a[0])
-            .iter()
-            .zip(p(a[1]).iter())
-            .all(|(x, y)| x.to_bits() == y.to_bits());
+        let same = p(a[0]).iter().zip(p(a[1]).iter()).all(|(x, y)| x.to_bits() == y.to_bits());
         eprintln!("per_r_sum page{}==page{} bits {same}", a[0], a[1]);
     }
-    assert!(
-        !p(0)
-            .iter()
-            .zip(p(3).iter())
-            .all(|(x, y)| x.to_bits() == y.to_bits()),
-        "page3 == page0"
-    );
+    assert!(!p(0).iter().zip(p(3).iter()).all(|(x, y)| x.to_bits() == y.to_bits()), "page3 == page0");
 }
 
 const RING_FOUR_RMW_FOLD: &str = "\
@@ -1543,33 +1281,14 @@ fn a_pack_written_rmw_ring_folded_keeps_each_column() {
         q[tile_index(i, i)] = 1.0;
     }
     let q_bytes: Vec<u8> = q.iter().flat_map(|v| v.to_le_bytes()).collect();
-    let (back, _) = run_kernel_launches(
-        RING_FOUR_RMW_FOLD,
-        &[],
-        &[&pn_bytes, &q_bytes],
-        &[],
-        4096 * 4,
-        1,
-    );
-    let got: Vec<f32> = back
-        .chunks_exact(4)
-        .map(|c| f32::from_le_bytes(c.try_into().unwrap()))
-        .collect();
+    let (back, _) = run_kernel_launches(RING_FOUR_RMW_FOLD, &[], &[&pn_bytes, &q_bytes], &[], 4096 * 4, 1);
+    let got: Vec<f32> = back.chunks_exact(4).map(|c| f32::from_le_bytes(c.try_into().unwrap())).collect();
     let pg = |r: usize| -> Vec<f32> { (0..1024).map(|i| got[r * 1024 + i]).collect() };
     for a in [[0usize, 3], [1, 3], [2, 3]] {
-        let same = pg(a[0])
-            .iter()
-            .zip(pg(a[1]).iter())
-            .all(|(x, y)| x.to_bits() == y.to_bits());
+        let same = pg(a[0]).iter().zip(pg(a[1]).iter()).all(|(x, y)| x.to_bits() == y.to_bits());
         eprintln!("rmw_fold page{}==page{} bits {same}", a[0], a[1]);
     }
-    assert!(
-        !pg(0)
-            .iter()
-            .zip(pg(3).iter())
-            .all(|(x, y)| x.to_bits() == y.to_bits()),
-        "page3 == page0 after fold"
-    );
+    assert!(!pg(0).iter().zip(pg(3).iter()).all(|(x, y)| x.to_bits() == y.to_bits()), "page3 == page0 after fold");
 }
 
 /// [`NEG_THREE_DEEP`] without a compute body: a copy in and a copy out under
@@ -1627,15 +1346,12 @@ fn a_five_deep_copy_runs_on_the_simulator() {
     let host: Vec<f32> = (0..2048).map(|i| i as f32 * 0.5).collect();
     let bytes: Vec<u8> = host.iter().flat_map(|v| v.to_le_bytes()).collect();
     let out = run_kernel_launches(COPY_FIVE_DEEP, &[], &[&bytes], &[], 2048 * 4, 1).0;
-    let got: Vec<f32> = out
-        .chunks_exact(4)
-        .map(|c| f32::from_le_bytes(c.try_into().unwrap()))
-        .collect();
+    let got: Vec<f32> = out.chunks_exact(4).map(|c| f32::from_le_bytes(c.try_into().unwrap())).collect();
     assert_eq!(got, host, "the copies moved both tiles");
 }
 
 /// [`NEG_THREE_DEEP`] under five loops: the compute roles' fourth and fifth
-/// counter pairs, with the `Dst` semaphore inside them.
+/// counter pairs, with the `DstId` semaphore inside them.
 const NEG_FIVE_DEEP: &str = "\
 grid 1,1
 %in = param f32 2048
@@ -1673,26 +1389,20 @@ fn a_five_deep_loop_runs_on_the_simulator() {
         .collect();
     let bytes: Vec<u8> = host.iter().flat_map(|v| v.to_le_bytes()).collect();
     let out = run_kernel_launches(NEG_FIVE_DEEP, &[], &[&bytes], &[], 2048 * 4, 1).0;
-    let got: Vec<f32> = out
-        .chunks_exact(4)
-        .map(|c| f32::from_le_bytes(c.try_into().unwrap()))
-        .collect();
+    let got: Vec<f32> = out.chunks_exact(4).map(|c| f32::from_le_bytes(c.try_into().unwrap())).collect();
     for (i, (x, y)) in host.iter().zip(&got).enumerate() {
         assert_eq!(*y, -*x, "element {i}: {x} negated is {}", -*x);
     }
 }
 
 /// The movers under three loops: if this runs, the third counter pair is sound
-/// and a failure of [`NEG_THREE_DEEP`] is the `Dst` semaphore's placement.
+/// and a failure of [`NEG_THREE_DEEP`] is the `DstId` semaphore's placement.
 #[test]
 fn a_three_deep_copy_runs_on_the_simulator() {
     let host: Vec<f32> = (0..2048).map(|i| i as f32 * 0.5).collect();
     let bytes: Vec<u8> = host.iter().flat_map(|v| v.to_le_bytes()).collect();
     let out = run_kernel_launches(COPY_THREE_DEEP, &[], &[&bytes], &[], 2048 * 4, 1).0;
-    let got: Vec<f32> = out
-        .chunks_exact(4)
-        .map(|c| f32::from_le_bytes(c.try_into().unwrap()))
-        .collect();
+    let got: Vec<f32> = out.chunks_exact(4).map(|c| f32::from_le_bytes(c.try_into().unwrap())).collect();
     assert_eq!(got, host, "the copies moved both tiles");
 }
 
@@ -1708,10 +1418,7 @@ fn a_three_deep_loop_runs_on_the_simulator() {
         .collect();
     let bytes: Vec<u8> = host.iter().flat_map(|v| v.to_le_bytes()).collect();
     let out = run_kernel_launches(NEG_THREE_DEEP, &[], &[&bytes], &[], 2048 * 4, 1).0;
-    let got: Vec<f32> = out
-        .chunks_exact(4)
-        .map(|c| f32::from_le_bytes(c.try_into().unwrap()))
-        .collect();
+    let got: Vec<f32> = out.chunks_exact(4).map(|c| f32::from_le_bytes(c.try_into().unwrap())).collect();
     for (i, (x, y)) in host.iter().zip(&got).enumerate() {
         assert_eq!(*y, -*x, "element {i}: {x} negated is {}", -*x);
     }
@@ -1751,8 +1458,7 @@ copy 32,32 %out [0] = %bo [0]
     let _device = device();
     let lib = library();
     let compile: Symbol<Compile> = unsafe { lib.get(b"ttCompile\0") }.expect("ttCompile");
-    let unload: Symbol<ModuleUnload> =
-        unsafe { lib.get(b"ttModuleUnload\0") }.expect("ttModuleUnload");
+    let unload: Symbol<ModuleUnload> = unsafe { lib.get(b"ttModuleUnload\0") }.expect("ttModuleUnload");
     let free: Symbol<Free> = unsafe { lib.get(b"ttFree\0") }.expect("ttFree");
     let alloc: Symbol<MemAlloc> = unsafe { lib.get(b"ttMemAlloc\0") }.expect("ttMemAlloc");
     let h2d: Symbol<MemcpyH2D> = unsafe { lib.get(b"ttMemcpyH2D\0") }.expect("ttMemcpyH2D");
@@ -1763,18 +1469,8 @@ copy 32,32 %out [0] = %bo [0]
     open_device();
 
     let (mut input, mut output) = (0u64, 0u64);
-    assert_eq!(
-        unsafe { alloc(8192, 4096, &mut input, &mut err) },
-        TT_OK,
-        "input: {}",
-        take_error(&free, err)
-    );
-    assert_eq!(
-        unsafe { alloc(8192, 4096, &mut output, &mut err) },
-        TT_OK,
-        "output: {}",
-        take_error(&free, err)
-    );
+    assert_eq!(unsafe { alloc(8192, 4096, &mut input, &mut err) }, TT_OK, "input: {}", take_error(&free, err));
+    assert_eq!(unsafe { alloc(8192, 4096, &mut output, &mut err) }, TT_OK, "output: {}", take_error(&free, err));
 
     let host: Vec<f32> = (0..2048)
         .map(|i| {
@@ -1792,14 +1488,7 @@ copy 32,32 %out [0] = %bo [0]
 
     let mut run = |program: &str, expected: &dyn Fn(&[f32]) -> Vec<f32>, out_bytes: usize| {
         let mut module: *mut c_void = std::ptr::null_mut();
-        let code = unsafe {
-            compile(
-                program.as_ptr().cast(),
-                program.len(),
-                &mut module,
-                &mut err,
-            )
-        };
+        let code = unsafe { compile(program.as_ptr().cast(), program.len(), &mut module, &mut err) };
         assert_eq!(code, TT_OK, "compile: {}", take_error(&free, err));
         let params = [input, output];
         let code = unsafe { launch(module, params.as_ptr(), params.len(), &mut err) };
@@ -1811,53 +1500,20 @@ copy 32,32 %out [0] = %bo [0]
             "download: {}",
             take_error(&free, err)
         );
-        let got: Vec<f32> = back
-            .chunks_exact(4)
-            .map(|c| f32::from_le_bytes(c.try_into().unwrap()))
-            .collect();
+        let got: Vec<f32> = back.chunks_exact(4).map(|c| f32::from_le_bytes(c.try_into().unwrap())).collect();
         let want = expected(&host);
         assert_eq!(got.len(), want.len());
         for (i, (x, y)) in want.iter().zip(&got).enumerate() {
             assert_eq!(*y, *x, "{program}: element {i}: got {y}, want {x}");
         }
-        assert_eq!(
-            unsafe { unload(module, &mut err) },
-            TT_OK,
-            "unload: {}",
-            take_error(&free, err)
-        );
+        assert_eq!(unsafe { unload(module, &mut err) }, TT_OK, "unload: {}", take_error(&free, err));
     };
 
-    run(
-        &ONE_LOAD.replace("OP", ""),
-        &|h| h[..1024].iter().map(|v| v.abs()).collect(),
-        4096,
-    );
+    run(&ONE_LOAD.replace("OP", ""), &|h| h[..1024].iter().map(|v| v.abs()).collect(), 4096);
     for (op, f) in [
-        (
-            "add",
-            (&|h: &[f32]| {
-                h[..1024]
-                    .iter()
-                    .zip(&h[1024..])
-                    .map(|(a, b)| a + b)
-                    .collect()
-            }) as &dyn Fn(&[f32]) -> Vec<f32>,
-        ),
-        ("sub", &|h: &[f32]| {
-            h[..1024]
-                .iter()
-                .zip(&h[1024..])
-                .map(|(a, b)| a - b)
-                .collect()
-        }),
-        ("mul", &|h: &[f32]| {
-            h[..1024]
-                .iter()
-                .zip(&h[1024..])
-                .map(|(a, b)| a * b)
-                .collect()
-        }),
+        ("add", (&|h: &[f32]| h[..1024].iter().zip(&h[1024..]).map(|(a, b)| a + b).collect()) as &dyn Fn(&[f32]) -> Vec<f32>),
+        ("sub", &|h: &[f32]| h[..1024].iter().zip(&h[1024..]).map(|(a, b)| a - b).collect()),
+        ("mul", &|h: &[f32]| h[..1024].iter().zip(&h[1024..]).map(|(a, b)| a * b).collect()),
     ] {
         let program = TWO_LOAD.replace("OP", op);
         run(&program, f, 4096);
@@ -1889,8 +1545,7 @@ copy 32,32 %out [0] = %bo [0]
     let _device = device();
     let lib = library();
     let compile: Symbol<Compile> = unsafe { lib.get(b"ttCompile\0") }.expect("ttCompile");
-    let unload: Symbol<ModuleUnload> =
-        unsafe { lib.get(b"ttModuleUnload\0") }.expect("ttModuleUnload");
+    let unload: Symbol<ModuleUnload> = unsafe { lib.get(b"ttModuleUnload\0") }.expect("ttModuleUnload");
     let free: Symbol<Free> = unsafe { lib.get(b"ttFree\0") }.expect("ttFree");
     let alloc: Symbol<MemAlloc> = unsafe { lib.get(b"ttMemAlloc\0") }.expect("ttMemAlloc");
     let h2d: Symbol<MemcpyH2D> = unsafe { lib.get(b"ttMemcpyH2D\0") }.expect("ttMemcpyH2D");
@@ -1902,25 +1557,10 @@ copy 32,32 %out [0] = %bo [0]
 
     let mut input = 0u64;
     let mut output = 0u64;
-    assert_eq!(
-        unsafe { alloc(4096, 4096, &mut input, &mut err) },
-        TT_OK,
-        "input: {}",
-        take_error(&free, err)
-    );
-    assert_eq!(
-        unsafe { alloc(4096, 4096, &mut output, &mut err) },
-        TT_OK,
-        "output: {}",
-        take_error(&free, err)
-    );
+    assert_eq!(unsafe { alloc(4096, 4096, &mut input, &mut err) }, TT_OK, "input: {}", take_error(&free, err));
+    assert_eq!(unsafe { alloc(4096, 4096, &mut output, &mut err) }, TT_OK, "output: {}", take_error(&free, err));
     let ones: Vec<u8> = (0..1024).flat_map(|_| 1f32.to_le_bytes()).collect();
-    assert_eq!(
-        unsafe { h2d(input, ones.as_ptr(), ones.len(), &mut err) },
-        TT_OK,
-        "upload: {}",
-        take_error(&free, err)
-    );
+    assert_eq!(unsafe { h2d(input, ones.as_ptr(), ones.len(), &mut err) }, TT_OK, "upload: {}", take_error(&free, err));
 
     let mut module: *mut c_void = std::ptr::null_mut();
     let code = unsafe { compile(SCALED.as_ptr().cast(), SCALED.len(), &mut module, &mut err) };
@@ -1931,12 +1571,7 @@ copy 32,32 %out [0] = %bo [0]
     for pos in [3i32, 5i32] {
         let params = [(pos as f32).to_bits() as u64, input, output];
         let code = unsafe { launch(module, params.as_ptr(), params.len(), &mut err) };
-        assert_eq!(
-            code,
-            TT_OK,
-            "ttLaunch(pos={pos}): {}",
-            take_error(&free, err)
-        );
+        assert_eq!(code, TT_OK, "ttLaunch(pos={pos}): {}", take_error(&free, err));
         let mut back = vec![0u8; 4096];
         assert_eq!(
             unsafe { d2h(back.as_mut_ptr(), output, back.len(), &mut err) },
@@ -1944,27 +1579,19 @@ copy 32,32 %out [0] = %bo [0]
             "download: {}",
             take_error(&free, err)
         );
-        let got: Vec<f32> = back
-            .chunks_exact(4)
-            .map(|c| f32::from_le_bytes(c.try_into().unwrap()))
-            .collect();
+        let got: Vec<f32> = back.chunks_exact(4).map(|c| f32::from_le_bytes(c.try_into().unwrap())).collect();
         assert_eq!(got.len(), 1024);
         for (lane, value) in got.iter().enumerate() {
             assert_eq!(*value, pos as f32, "pos={pos}: lane {lane} is {value}");
         }
     }
 
-    assert_eq!(
-        unsafe { unload(module, &mut err) },
-        TT_OK,
-        "unload: {}",
-        take_error(&free, err)
-    );
+    assert_eq!(unsafe { unload(module, &mut err) }, TT_OK, "unload: {}", take_error(&free, err));
 }
 
 /// A scalar launch argument staged once outside a loop is still the argument
 /// on every trip: the rope kernel reads `pos` inside its head loop, then a
-/// later unpack in the same body asks for `Dst`.
+/// later unpack in the same body asks for `DstId`.
 #[test]
 fn a_runtime_scalar_survives_a_loop() {
     const SCALED: &str = "\
@@ -2000,10 +1627,7 @@ endloop
     }
     let pos = 3.0f32;
     let back = run_kernel_scalars(SCALED, &[u64::from(pos.to_bits())], &[&input], 16384);
-    let got: Vec<f32> = back
-        .chunks_exact(4)
-        .map(|c| f32::from_le_bytes(c.try_into().unwrap()))
-        .collect();
+    let got: Vec<f32> = back.chunks_exact(4).map(|c| f32::from_le_bytes(c.try_into().unwrap())).collect();
     assert_eq!(got.len(), 4096);
     for (lane, value) in got[..1024].iter().enumerate() {
         assert_eq!(*value, 5.0 * pos, "trip 1: lane {lane} is {value}");
@@ -2019,7 +1643,7 @@ endloop
     }
 }
 
-/// Comparisons produce a `bool` in `Dst`, `sel` consumes one, and `max` goes
+/// Comparisons produce a `bool` in `DstId`, `sel` consumes one, and `max` goes
 /// through the same lane flags. All four run through the C ABI.
 #[test]
 fn comparisons_select_and_max_run_on_the_simulator() {
@@ -2041,8 +1665,7 @@ copy 32,32 %out [0] = %bo [0]
     let _device = device();
     let lib = library();
     let compile: Symbol<Compile> = unsafe { lib.get(b"ttCompile\0") }.expect("ttCompile");
-    let unload: Symbol<ModuleUnload> =
-        unsafe { lib.get(b"ttModuleUnload\0") }.expect("ttModuleUnload");
+    let unload: Symbol<ModuleUnload> = unsafe { lib.get(b"ttModuleUnload\0") }.expect("ttModuleUnload");
     let free: Symbol<Free> = unsafe { lib.get(b"ttFree\0") }.expect("ttFree");
     let alloc: Symbol<MemAlloc> = unsafe { lib.get(b"ttMemAlloc\0") }.expect("ttMemAlloc");
     let h2d: Symbol<MemcpyH2D> = unsafe { lib.get(b"ttMemcpyH2D\0") }.expect("ttMemcpyH2D");
@@ -2053,16 +1676,8 @@ copy 32,32 %out [0] = %bo [0]
     open_device();
 
     let (mut input, mut output) = (0u64, 0u64);
-    for (bytes, addr, name) in [
-        (8192usize, &mut input, "input"),
-        (8192, &mut output, "output"),
-    ] {
-        assert_eq!(
-            unsafe { alloc(bytes, 4096, addr, &mut err) },
-            TT_OK,
-            "{name}: {}",
-            take_error(&free, err)
-        );
+    for (bytes, addr, name) in [(8192usize, &mut input, "input"), (8192, &mut output, "output")] {
+        assert_eq!(unsafe { alloc(bytes, 4096, addr, &mut err) }, TT_OK, "{name}: {}", take_error(&free, err));
     }
 
     let host: Vec<f32> = (0..2048)
@@ -2082,14 +1697,7 @@ copy 32,32 %out [0] = %bo [0]
     let mut run = |body: &str, expected: &dyn Fn(f32, f32) -> f32| {
         let program = TEMPLATE.replace("BODY", body);
         let mut module: *mut c_void = std::ptr::null_mut();
-        let code = unsafe {
-            compile(
-                program.as_ptr().cast(),
-                program.len(),
-                &mut module,
-                &mut err,
-            )
-        };
+        let code = unsafe { compile(program.as_ptr().cast(), program.len(), &mut module, &mut err) };
         assert_eq!(code, TT_OK, "compile: {}", take_error(&free, err));
         let params = [input, output];
         let code = unsafe { launch(module, params.as_ptr(), params.len(), &mut err) };
@@ -2101,20 +1709,12 @@ copy 32,32 %out [0] = %bo [0]
             "download: {}",
             take_error(&free, err)
         );
-        let got: Vec<f32> = back
-            .chunks_exact(4)
-            .map(|c| f32::from_le_bytes(c.try_into().unwrap()))
-            .collect();
+        let got: Vec<f32> = back.chunks_exact(4).map(|c| f32::from_le_bytes(c.try_into().unwrap())).collect();
         for (i, y) in got.iter().enumerate() {
             let want = expected(host[i], host[1024 + i]);
             assert_eq!(*y, want, "element {i}: got {y}, want {want}");
         }
-        assert_eq!(
-            unsafe { unload(module, &mut err) },
-            TT_OK,
-            "unload: {}",
-            take_error(&free, err)
-        );
+        assert_eq!(unsafe { unload(module, &mut err) }, TT_OK, "unload: {}", take_error(&free, err));
     };
 
     run("%c = cmplt %x %y\n%r = sel %c %x %y", &|a, b| a.min(b));
@@ -2123,14 +1723,8 @@ copy 32,32 %out [0] = %bo [0]
     run("%r = max %x %y", &|a, b| a.max(b));
     // A bool lane is -1/0, so `or`/`and` use the bitwise SFPU ops. `lt | ge`
     // is true and `lt & ge` is false for every pair.
-    run(
-        "%lt = cmplt %x %y\n%ge = cmpge %x %y\n%c = or %lt %ge\n%r = sel %c %x %y",
-        &|a, _| a,
-    );
-    run(
-        "%lt = cmplt %x %y\n%ge = cmpge %x %y\n%c = and %lt %ge\n%r = sel %c %x %y",
-        &|_, b| b,
-    );
+    run("%lt = cmplt %x %y\n%ge = cmpge %x %y\n%c = or %lt %ge\n%r = sel %c %x %y", &|a, _| a);
+    run("%lt = cmplt %x %y\n%ge = cmpge %x %y\n%c = and %lt %ge\n%r = sel %c %x %y", &|_, b| b);
 }
 
 /// The bitwise ops that are one SFPU instruction, on `i32` tiles: `bitand`,
@@ -2167,8 +1761,7 @@ copy 32,32 %out [0] = %bo [0]
     let _device = device();
     let lib = library();
     let compile: Symbol<Compile> = unsafe { lib.get(b"ttCompile\0") }.expect("ttCompile");
-    let unload: Symbol<ModuleUnload> =
-        unsafe { lib.get(b"ttModuleUnload\0") }.expect("ttModuleUnload");
+    let unload: Symbol<ModuleUnload> = unsafe { lib.get(b"ttModuleUnload\0") }.expect("ttModuleUnload");
     let free: Symbol<Free> = unsafe { lib.get(b"ttFree\0") }.expect("ttFree");
     let alloc: Symbol<MemAlloc> = unsafe { lib.get(b"ttMemAlloc\0") }.expect("ttMemAlloc");
     let h2d: Symbol<MemcpyH2D> = unsafe { lib.get(b"ttMemcpyH2D\0") }.expect("ttMemcpyH2D");
@@ -2179,21 +1772,11 @@ copy 32,32 %out [0] = %bo [0]
     open_device();
 
     let (mut input, mut output) = (0u64, 0u64);
-    for (bytes, addr, name) in [
-        (8192usize, &mut input, "input"),
-        (8192, &mut output, "output"),
-    ] {
-        assert_eq!(
-            unsafe { alloc(bytes, 4096, addr, &mut err) },
-            TT_OK,
-            "{name}: {}",
-            take_error(&free, err)
-        );
+    for (bytes, addr, name) in [(8192usize, &mut input, "input"), (8192, &mut output, "output")] {
+        assert_eq!(unsafe { alloc(bytes, 4096, addr, &mut err) }, TT_OK, "{name}: {}", take_error(&free, err));
     }
 
-    let host: Vec<i32> = (0..2048)
-        .map(|i| (i as i32).wrapping_mul(0x9E37_79B1u32 as i32) ^ (i as i32 >> 3))
-        .collect();
+    let host: Vec<i32> = (0..2048).map(|i| (i as i32).wrapping_mul(0x9E37_79B1u32 as i32) ^ (i as i32 >> 3)).collect();
     let host_bytes: Vec<u8> = host.iter().flat_map(|v| v.to_le_bytes()).collect();
     assert_eq!(
         unsafe { h2d(input, host_bytes.as_ptr(), host_bytes.len(), &mut err) },
@@ -2204,14 +1787,7 @@ copy 32,32 %out [0] = %bo [0]
 
     let mut run = |program: &str, expected: &dyn Fn(i32, i32) -> i32, two_loads: bool| {
         let mut module: *mut c_void = std::ptr::null_mut();
-        let code = unsafe {
-            compile(
-                program.as_ptr().cast(),
-                program.len(),
-                &mut module,
-                &mut err,
-            )
-        };
+        let code = unsafe { compile(program.as_ptr().cast(), program.len(), &mut module, &mut err) };
         assert_eq!(code, TT_OK, "compile: {}", take_error(&free, err));
         let params = [input, output];
         let code = unsafe { launch(module, params.as_ptr(), params.len(), &mut err) };
@@ -2223,10 +1799,7 @@ copy 32,32 %out [0] = %bo [0]
             "download: {}",
             take_error(&free, err)
         );
-        let got: Vec<i32> = back
-            .chunks_exact(4)
-            .map(|c| i32::from_le_bytes(c.try_into().unwrap()))
-            .collect();
+        let got: Vec<i32> = back.chunks_exact(4).map(|c| i32::from_le_bytes(c.try_into().unwrap())).collect();
         for (i, y) in got.iter().enumerate() {
             let want = if two_loads {
                 expected(host[i], host[1024 + i])
@@ -2235,19 +1808,11 @@ copy 32,32 %out [0] = %bo [0]
             };
             assert_eq!(*y, want, "element {i}: got {y}, want {want}");
         }
-        assert_eq!(
-            unsafe { unload(module, &mut err) },
-            TT_OK,
-            "unload: {}",
-            take_error(&free, err)
-        );
+        assert_eq!(unsafe { unload(module, &mut err) }, TT_OK, "unload: {}", take_error(&free, err));
     };
 
     for (op, f) in [
-        (
-            "bitand",
-            (&|a: i32, b: i32| a & b) as &dyn Fn(i32, i32) -> i32,
-        ),
+        ("bitand", (&|a: i32, b: i32| a & b) as &dyn Fn(i32, i32) -> i32),
         ("bitor", &|a: i32, b: i32| a | b),
         ("bitxor", &|a: i32, b: i32| a ^ b),
     ] {
@@ -2282,8 +1847,7 @@ fn a_symbolic_loop_bound_runs_on_the_simulator() {
     let _device = device();
     let lib = library();
     let compile: Symbol<Compile> = unsafe { lib.get(b"ttCompile\0") }.expect("ttCompile");
-    let unload: Symbol<ModuleUnload> =
-        unsafe { lib.get(b"ttModuleUnload\0") }.expect("ttModuleUnload");
+    let unload: Symbol<ModuleUnload> = unsafe { lib.get(b"ttModuleUnload\0") }.expect("ttModuleUnload");
     let free: Symbol<Free> = unsafe { lib.get(b"ttFree\0") }.expect("ttFree");
     let alloc: Symbol<MemAlloc> = unsafe { lib.get(b"ttMemAlloc\0") }.expect("ttMemAlloc");
     let h2d: Symbol<MemcpyH2D> = unsafe { lib.get(b"ttMemcpyH2D\0") }.expect("ttMemcpyH2D");
@@ -2296,18 +1860,8 @@ fn a_symbolic_loop_bound_runs_on_the_simulator() {
     let count = 2048;
     let bytes = count * 4;
     let (mut input, mut output) = (0u64, 0u64);
-    assert_eq!(
-        unsafe { alloc(bytes, 4096, &mut input, &mut err) },
-        TT_OK,
-        "input: {}",
-        take_error(&free, err)
-    );
-    assert_eq!(
-        unsafe { alloc(bytes, 4096, &mut output, &mut err) },
-        TT_OK,
-        "output: {}",
-        take_error(&free, err)
-    );
+    assert_eq!(unsafe { alloc(bytes, 4096, &mut input, &mut err) }, TT_OK, "input: {}", take_error(&free, err));
+    assert_eq!(unsafe { alloc(bytes, 4096, &mut output, &mut err) }, TT_OK, "output: {}", take_error(&free, err));
     let host: Vec<f32> = (0..count).map(|i| (i as f32 - 1024.0) * 0.125).collect();
     let host_bytes: Vec<u8> = host.iter().flat_map(|v| v.to_le_bytes()).collect();
     assert_eq!(
@@ -2318,14 +1872,7 @@ fn a_symbolic_loop_bound_runs_on_the_simulator() {
     );
 
     let mut module: *mut c_void = std::ptr::null_mut();
-    let code = unsafe {
-        compile(
-            NEG_SYMBOLIC_LOOP.as_ptr().cast(),
-            NEG_SYMBOLIC_LOOP.len(),
-            &mut module,
-            &mut err,
-        )
-    };
+    let code = unsafe { compile(NEG_SYMBOLIC_LOOP.as_ptr().cast(), NEG_SYMBOLIC_LOOP.len(), &mut module, &mut err) };
     assert_eq!(code, TT_OK, "compile: {}", take_error(&free, err));
 
     // The trip count is a scalar argument: its value, not an address.
@@ -2334,26 +1881,13 @@ fn a_symbolic_loop_bound_runs_on_the_simulator() {
     assert_eq!(code, TT_OK, "ttLaunch: {}", take_error(&free, err));
 
     let mut back = vec![0u8; bytes];
-    assert_eq!(
-        unsafe { d2h(back.as_mut_ptr(), output, back.len(), &mut err) },
-        TT_OK,
-        "download: {}",
-        take_error(&free, err)
-    );
-    let got: Vec<f32> = back
-        .chunks_exact(4)
-        .map(|c| f32::from_le_bytes(c.try_into().unwrap()))
-        .collect();
+    assert_eq!(unsafe { d2h(back.as_mut_ptr(), output, back.len(), &mut err) }, TT_OK, "download: {}", take_error(&free, err));
+    let got: Vec<f32> = back.chunks_exact(4).map(|c| f32::from_le_bytes(c.try_into().unwrap())).collect();
     for (i, (x, y)) in host.iter().zip(&got).enumerate() {
         assert_eq!(*y, -*x, "element {i}: {x} negated is {}", -*x);
     }
 
-    assert_eq!(
-        unsafe { unload(module, &mut err) },
-        TT_OK,
-        "unload: {}",
-        take_error(&free, err)
-    );
+    assert_eq!(unsafe { unload(module, &mut err) }, TT_OK, "unload: {}", take_error(&free, err));
 }
 
 /// A symbolic `2,2` grid: each of the four tiles negates its own slice, selected
@@ -2384,8 +1918,7 @@ fn a_symbolic_grid_runs_each_tiles_own_slice() {
     let _device = device();
     let lib = library();
     let compile: Symbol<Compile> = unsafe { lib.get(b"ttCompile\0") }.expect("ttCompile");
-    let unload: Symbol<ModuleUnload> =
-        unsafe { lib.get(b"ttModuleUnload\0") }.expect("ttModuleUnload");
+    let unload: Symbol<ModuleUnload> = unsafe { lib.get(b"ttModuleUnload\0") }.expect("ttModuleUnload");
     let free: Symbol<Free> = unsafe { lib.get(b"ttFree\0") }.expect("ttFree");
     let alloc: Symbol<MemAlloc> = unsafe { lib.get(b"ttMemAlloc\0") }.expect("ttMemAlloc");
     let h2d: Symbol<MemcpyH2D> = unsafe { lib.get(b"ttMemcpyH2D\0") }.expect("ttMemcpyH2D");
@@ -2398,18 +1931,8 @@ fn a_symbolic_grid_runs_each_tiles_own_slice() {
     let count = 4096;
     let bytes = count * 4;
     let (mut input, mut output) = (0u64, 0u64);
-    assert_eq!(
-        unsafe { alloc(bytes, 4096, &mut input, &mut err) },
-        TT_OK,
-        "input: {}",
-        take_error(&free, err)
-    );
-    assert_eq!(
-        unsafe { alloc(bytes, 4096, &mut output, &mut err) },
-        TT_OK,
-        "output: {}",
-        take_error(&free, err)
-    );
+    assert_eq!(unsafe { alloc(bytes, 4096, &mut input, &mut err) }, TT_OK, "input: {}", take_error(&free, err));
+    assert_eq!(unsafe { alloc(bytes, 4096, &mut output, &mut err) }, TT_OK, "output: {}", take_error(&free, err));
     let host: Vec<f32> = (0..count).map(|i| (i as f32 - 2048.0) * 0.0625).collect();
     let host_bytes: Vec<u8> = host.iter().flat_map(|v| v.to_le_bytes()).collect();
     assert_eq!(
@@ -2420,14 +1943,7 @@ fn a_symbolic_grid_runs_each_tiles_own_slice() {
     );
 
     let mut module: *mut c_void = std::ptr::null_mut();
-    let code = unsafe {
-        compile(
-            NEG_GRID.as_ptr().cast(),
-            NEG_GRID.len(),
-            &mut module,
-            &mut err,
-        )
-    };
+    let code = unsafe { compile(NEG_GRID.as_ptr().cast(), NEG_GRID.len(), &mut module, &mut err) };
     assert_eq!(code, TT_OK, "compile: {}", take_error(&free, err));
 
     // `grid %nx,%ny` with both extents launch-bound.
@@ -2436,26 +1952,13 @@ fn a_symbolic_grid_runs_each_tiles_own_slice() {
     assert_eq!(code, TT_OK, "ttLaunch: {}", take_error(&free, err));
 
     let mut back = vec![0u8; bytes];
-    assert_eq!(
-        unsafe { d2h(back.as_mut_ptr(), output, back.len(), &mut err) },
-        TT_OK,
-        "download: {}",
-        take_error(&free, err)
-    );
-    let got: Vec<f32> = back
-        .chunks_exact(4)
-        .map(|c| f32::from_le_bytes(c.try_into().unwrap()))
-        .collect();
+    assert_eq!(unsafe { d2h(back.as_mut_ptr(), output, back.len(), &mut err) }, TT_OK, "download: {}", take_error(&free, err));
+    let got: Vec<f32> = back.chunks_exact(4).map(|c| f32::from_le_bytes(c.try_into().unwrap())).collect();
     for (i, (x, y)) in host.iter().zip(&got).enumerate() {
         assert_eq!(*y, -*x, "element {i}: {x} negated is {}", -*x);
     }
 
-    assert_eq!(
-        unsafe { unload(module, &mut err) },
-        TT_OK,
-        "unload: {}",
-        take_error(&free, err)
-    );
+    assert_eq!(unsafe { unload(module, &mut err) }, TT_OK, "unload: {}", take_error(&free, err));
 }
 
 /// The same module on three grids in one process: one tile, four tiles, then
@@ -2469,8 +1972,7 @@ fn a_grid_switch_reuses_the_installed_ring() {
     let _device = device();
     let lib = library();
     let compile: Symbol<Compile> = unsafe { lib.get(b"ttCompile\0") }.expect("ttCompile");
-    let unload: Symbol<ModuleUnload> =
-        unsafe { lib.get(b"ttModuleUnload\0") }.expect("ttModuleUnload");
+    let unload: Symbol<ModuleUnload> = unsafe { lib.get(b"ttModuleUnload\0") }.expect("ttModuleUnload");
     let free: Symbol<Free> = unsafe { lib.get(b"ttFree\0") }.expect("ttFree");
     let alloc: Symbol<MemAlloc> = unsafe { lib.get(b"ttMemAlloc\0") }.expect("ttMemAlloc");
     let h2d: Symbol<MemcpyH2D> = unsafe { lib.get(b"ttMemcpyH2D\0") }.expect("ttMemcpyH2D");
@@ -2484,18 +1986,8 @@ fn a_grid_switch_reuses_the_installed_ring() {
     let count = 4096;
     let bytes = count * 4;
     let (mut input, mut output) = (0u64, 0u64);
-    assert_eq!(
-        unsafe { alloc(bytes, 4096, &mut input, &mut err) },
-        TT_OK,
-        "input: {}",
-        take_error(&free, err)
-    );
-    assert_eq!(
-        unsafe { alloc(bytes, 4096, &mut output, &mut err) },
-        TT_OK,
-        "output: {}",
-        take_error(&free, err)
-    );
+    assert_eq!(unsafe { alloc(bytes, 4096, &mut input, &mut err) }, TT_OK, "input: {}", take_error(&free, err));
+    assert_eq!(unsafe { alloc(bytes, 4096, &mut output, &mut err) }, TT_OK, "output: {}", take_error(&free, err));
     let host: Vec<f32> = (0..count).map(|i| (i as f32 - 2048.0) * 0.0625).collect();
     let host_bytes: Vec<u8> = host.iter().flat_map(|v| v.to_le_bytes()).collect();
     assert_eq!(
@@ -2507,14 +1999,7 @@ fn a_grid_switch_reuses_the_installed_ring() {
 
     let mut module: *mut c_void = std::ptr::null_mut();
     assert_eq!(
-        unsafe {
-            compile(
-                NEG_GRID.as_ptr().cast(),
-                NEG_GRID.len(),
-                &mut module,
-                &mut err,
-            )
-        },
+        unsafe { compile(NEG_GRID.as_ptr().cast(), NEG_GRID.len(), &mut module, &mut err,) },
         TT_OK,
         "compile: {}",
         take_error(&free, err)
@@ -2523,12 +2008,7 @@ fn a_grid_switch_reuses_the_installed_ring() {
     let mut l1 = 0u64;
     let mut staged = Vec::new();
     for (nx, ny) in [(1u64, 1u64), (2, 2), (1, 1)] {
-        assert_eq!(
-            unsafe { host_l1(&mut l1, &mut err) },
-            TT_OK,
-            "host L1 bytes: {}",
-            take_error(&free, err)
-        );
+        assert_eq!(unsafe { host_l1(&mut l1, &mut err) }, TT_OK, "host L1 bytes: {}", take_error(&free, err));
         let before = l1;
         let params = [nx, ny, input, output];
         assert_eq!(
@@ -2537,12 +2017,7 @@ fn a_grid_switch_reuses_the_installed_ring() {
             "grid {nx}x{ny}: {}",
             take_error(&free, err)
         );
-        assert_eq!(
-            unsafe { host_l1(&mut l1, &mut err) },
-            TT_OK,
-            "host L1 bytes: {}",
-            take_error(&free, err)
-        );
+        assert_eq!(unsafe { host_l1(&mut l1, &mut err) }, TT_OK, "host L1 bytes: {}", take_error(&free, err));
         staged.push(l1 - before);
 
         let mut back = vec![0u8; bytes];
@@ -2552,21 +2027,9 @@ fn a_grid_switch_reuses_the_installed_ring() {
             "download {nx}x{ny}: {}",
             take_error(&free, err)
         );
-        let got: Vec<f32> = back
-            .chunks_exact(4)
-            .map(|c| f32::from_le_bytes(c.try_into().unwrap()))
-            .collect();
-        for (i, (x, y)) in host
-            .iter()
-            .take((nx * ny) as usize * 1024)
-            .zip(&got)
-            .enumerate()
-        {
-            assert_eq!(
-                *y, -*x,
-                "grid {nx}x{ny} element {i}: {x} negated is {}",
-                -*x
-            );
+        let got: Vec<f32> = back.chunks_exact(4).map(|c| f32::from_le_bytes(c.try_into().unwrap())).collect();
+        for (i, (x, y)) in host.iter().take((nx * ny) as usize * 1024).zip(&got).enumerate() {
+            assert_eq!(*y, -*x, "grid {nx}x{ny} element {i}: {x} negated is {}", -*x);
         }
     }
     // The final one-site launch is a ring launch: arguments, tag, generation,
@@ -2593,8 +2056,7 @@ fn a_repeat_launch_is_fanned_out_on_the_card() {
     let _device = device();
     let lib = library();
     let compile: Symbol<Compile> = unsafe { lib.get(b"ttCompile\0") }.expect("ttCompile");
-    let unload: Symbol<ModuleUnload> =
-        unsafe { lib.get(b"ttModuleUnload\0") }.expect("ttModuleUnload");
+    let unload: Symbol<ModuleUnload> = unsafe { lib.get(b"ttModuleUnload\0") }.expect("ttModuleUnload");
     let free: Symbol<Free> = unsafe { lib.get(b"ttFree\0") }.expect("ttFree");
     let alloc: Symbol<MemAlloc> = unsafe { lib.get(b"ttMemAlloc\0") }.expect("ttMemAlloc");
     let h2d: Symbol<MemcpyH2D> = unsafe { lib.get(b"ttMemcpyH2D\0") }.expect("ttMemcpyH2D");
@@ -2629,35 +2091,16 @@ grid %nx,%ny
     let count = 2048;
     let bytes = count * 4;
     let mut module: *mut c_void = std::ptr::null_mut();
-    let code = unsafe {
-        compile(
-            NEG_REPEAT.as_ptr().cast(),
-            NEG_REPEAT.len(),
-            &mut module,
-            &mut err,
-        )
-    };
+    let code = unsafe { compile(NEG_REPEAT.as_ptr().cast(), NEG_REPEAT.len(), &mut module, &mut err) };
     assert_eq!(code, TT_OK, "compile: {}", take_error(&free, err));
 
     // Two launches, each with its own tensors: the second one's arguments are
     // not the ones the first staged on the workers.
     for round in 0..2u32 {
         let (mut input, mut output) = (0u64, 0u64);
-        assert_eq!(
-            unsafe { alloc(bytes, 4096, &mut input, &mut err) },
-            TT_OK,
-            "input: {}",
-            take_error(&free, err)
-        );
-        assert_eq!(
-            unsafe { alloc(bytes, 4096, &mut output, &mut err) },
-            TT_OK,
-            "output: {}",
-            take_error(&free, err)
-        );
-        let host: Vec<f32> = (0..count)
-            .map(|i| (i as f32 - 2048.0) * 0.0625 + round as f32)
-            .collect();
+        assert_eq!(unsafe { alloc(bytes, 4096, &mut input, &mut err) }, TT_OK, "input: {}", take_error(&free, err));
+        assert_eq!(unsafe { alloc(bytes, 4096, &mut output, &mut err) }, TT_OK, "output: {}", take_error(&free, err));
+        let host: Vec<f32> = (0..count).map(|i| (i as f32 - 2048.0) * 0.0625 + round as f32).collect();
         let host_bytes: Vec<u8> = host.iter().flat_map(|v| v.to_le_bytes()).collect();
         assert_eq!(
             unsafe { h2d(input, host_bytes.as_ptr(), host_bytes.len(), &mut err) },
@@ -2667,12 +2110,7 @@ grid %nx,%ny
         );
         let params = [2u64, 1, input, output];
         let code = unsafe { launch(module, params.as_ptr(), params.len(), &mut err) };
-        assert_eq!(
-            code,
-            TT_OK,
-            "round {round}: ttLaunch: {}",
-            take_error(&free, err)
-        );
+        assert_eq!(code, TT_OK, "round {round}: ttLaunch: {}", take_error(&free, err));
         let mut back = vec![0u8; bytes];
         assert_eq!(
             unsafe { d2h(back.as_mut_ptr(), output, back.len(), &mut err) },
@@ -2680,25 +2118,13 @@ grid %nx,%ny
             "download: {}",
             take_error(&free, err)
         );
-        let got: Vec<f32> = back
-            .chunks_exact(4)
-            .map(|c| f32::from_le_bytes(c.try_into().unwrap()))
-            .collect();
+        let got: Vec<f32> = back.chunks_exact(4).map(|c| f32::from_le_bytes(c.try_into().unwrap())).collect();
         for (i, (x, y)) in host.iter().zip(&got).enumerate() {
-            assert_eq!(
-                *y, -*x,
-                "round {round}, element {i}: {x} negated is {}",
-                -*x
-            );
+            assert_eq!(*y, -*x, "round {round}, element {i}: {x} negated is {}", -*x);
         }
     }
 
-    assert_eq!(
-        unsafe { unload(module, &mut err) },
-        TT_OK,
-        "unload: {}",
-        take_error(&free, err)
-    );
+    assert_eq!(unsafe { unload(module, &mut err) }, TT_OK, "unload: {}", take_error(&free, err));
 }
 
 /// [`NEG_GRID`] over the whole part: twelve columns, ten rows, one page a tile.
@@ -2736,8 +2162,7 @@ fn a_full_grid_repeat_launch_is_fanned_out_on_the_card() {
     let _device = device();
     let lib = library();
     let compile: Symbol<Compile> = unsafe { lib.get(b"ttCompile\0") }.expect("ttCompile");
-    let unload: Symbol<ModuleUnload> =
-        unsafe { lib.get(b"ttModuleUnload\0") }.expect("ttModuleUnload");
+    let unload: Symbol<ModuleUnload> = unsafe { lib.get(b"ttModuleUnload\0") }.expect("ttModuleUnload");
     let free: Symbol<Free> = unsafe { lib.get(b"ttFree\0") }.expect("ttFree");
     let alloc: Symbol<MemAlloc> = unsafe { lib.get(b"ttMemAlloc\0") }.expect("ttMemAlloc");
     let h2d: Symbol<MemcpyH2D> = unsafe { lib.get(b"ttMemcpyH2D\0") }.expect("ttMemcpyH2D");
@@ -2756,33 +2181,14 @@ fn a_full_grid_repeat_launch_is_fanned_out_on_the_card() {
     let count = pages * 1024;
     let bytes = count * 4;
     let mut module: *mut c_void = std::ptr::null_mut();
-    let code = unsafe {
-        compile(
-            NEG_FULL_GRID.as_ptr().cast(),
-            NEG_FULL_GRID.len(),
-            &mut module,
-            &mut err,
-        )
-    };
+    let code = unsafe { compile(NEG_FULL_GRID.as_ptr().cast(), NEG_FULL_GRID.len(), &mut module, &mut err) };
     assert_eq!(code, TT_OK, "compile: {}", take_error(&free, err));
 
     for round in 0..2u32 {
         let (mut input, mut output) = (0u64, 0u64);
-        assert_eq!(
-            unsafe { alloc(bytes, 4096, &mut input, &mut err) },
-            TT_OK,
-            "input: {}",
-            take_error(&free, err)
-        );
-        assert_eq!(
-            unsafe { alloc(bytes, 4096, &mut output, &mut err) },
-            TT_OK,
-            "output: {}",
-            take_error(&free, err)
-        );
-        let host: Vec<f32> = (0..count)
-            .map(|i| (i as f32 - 4096.0) * 0.03125 + round as f32)
-            .collect();
+        assert_eq!(unsafe { alloc(bytes, 4096, &mut input, &mut err) }, TT_OK, "input: {}", take_error(&free, err));
+        assert_eq!(unsafe { alloc(bytes, 4096, &mut output, &mut err) }, TT_OK, "output: {}", take_error(&free, err));
+        let host: Vec<f32> = (0..count).map(|i| (i as f32 - 4096.0) * 0.03125 + round as f32).collect();
         let host_bytes: Vec<u8> = host.iter().flat_map(|v| v.to_le_bytes()).collect();
         assert_eq!(
             unsafe { h2d(input, host_bytes.as_ptr(), host_bytes.len(), &mut err) },
@@ -2792,12 +2198,7 @@ fn a_full_grid_repeat_launch_is_fanned_out_on_the_card() {
         );
         let params = [NX, NY, input, output];
         let code = unsafe { launch(module, params.as_ptr(), params.len(), &mut err) };
-        assert_eq!(
-            code,
-            TT_OK,
-            "round {round}: ttLaunch: {}",
-            take_error(&free, err)
-        );
+        assert_eq!(code, TT_OK, "round {round}: ttLaunch: {}", take_error(&free, err));
         let mut back = vec![0u8; bytes];
         assert_eq!(
             unsafe { d2h(back.as_mut_ptr(), output, back.len(), &mut err) },
@@ -2805,27 +2206,13 @@ fn a_full_grid_repeat_launch_is_fanned_out_on_the_card() {
             "download: {}",
             take_error(&free, err)
         );
-        let got: Vec<f32> = back
-            .chunks_exact(4)
-            .map(|c| f32::from_le_bytes(c.try_into().unwrap()))
-            .collect();
+        let got: Vec<f32> = back.chunks_exact(4).map(|c| f32::from_le_bytes(c.try_into().unwrap())).collect();
         for (i, (x, y)) in host.iter().zip(&got).enumerate() {
-            assert_eq!(
-                *y,
-                -*x,
-                "round {round}, element {i} (page {}): {x} negated is {}",
-                i / 1024,
-                -*x
-            );
+            assert_eq!(*y, -*x, "round {round}, element {i} (page {}): {x} negated is {}", i / 1024, -*x);
         }
     }
 
-    assert_eq!(
-        unsafe { unload(module, &mut err) },
-        TT_OK,
-        "unload: {}",
-        take_error(&free, err)
-    );
+    assert_eq!(unsafe { unload(module, &mut err) }, TT_OK, "unload: {}", take_error(&free, err));
 }
 
 /// The tail of a grid's work: `ntiles` need not divide the number of sites.
@@ -2868,31 +2255,13 @@ fn a_grid_tail_is_each_sites_own_loop_length() {
     const NY: u64 = 1;
     const TILES: u64 = 3;
     const ELEMENTS: usize = 1024;
-    let input: Vec<f32> = (0..TILES as usize * ELEMENTS)
-        .map(|i| i as f32 * 0.5 - 3.0)
-        .collect();
+    let input: Vec<f32> = (0..TILES as usize * ELEMENTS).map(|i| i as f32 * 0.5 - 3.0).collect();
     let bytes: Vec<u8> = input.iter().flat_map(|v| v.to_le_bytes()).collect();
     let out = run_kernel_scalars(TAIL_TILES, &[NX, NY, TILES], &[&bytes], bytes.len());
-    let got: Vec<f32> = out
-        .chunks_exact(4)
-        .map(|c| f32::from_le_bytes(c.try_into().unwrap()))
-        .collect();
+    let got: Vec<f32> = out.chunks_exact(4).map(|c| f32::from_le_bytes(c.try_into().unwrap())).collect();
     assert_eq!(got.len(), input.len());
-    let bad: Vec<usize> = input
-        .iter()
-        .zip(&got)
-        .enumerate()
-        .filter(|(_, (x, y))| x != y)
-        .map(|(i, _)| i)
-        .collect();
-    assert!(
-        bad.is_empty(),
-        "{} of {} elements differ, first {:?}, last {:?}",
-        bad.len(),
-        input.len(),
-        bad.first(),
-        bad.last()
-    );
+    let bad: Vec<usize> = input.iter().zip(&got).enumerate().filter(|(_, (x, y))| x != y).map(|(i, _)| i).collect();
+    assert!(bad.is_empty(), "{} of {} elements differ, first {:?}, last {:?}", bad.len(), input.len(), bad.first(), bad.last());
 }
 
 /// A `1,32` row copy whose **row offset is a loop variable**, both ways: a
@@ -2919,39 +2288,22 @@ fn a_dynamic_row_copy_reads_every_row() {
     // so the outbound scatter is the form the cache append needs and the one
     // this test pins.
     // Row `r`, lane `l` = `r*100 + l`.
-    let source: Vec<f32> = (0..1024)
-        .map(|i| ((i / 32) * 100) as f32 + (i % 32) as f32)
-        .collect();
+    let source: Vec<f32> = (0..1024).map(|i| ((i / 32) * 100) as f32 + (i % 32) as f32).collect();
     let bytes: Vec<u8> = source.iter().flat_map(|v| v.to_le_bytes()).collect();
     let mut failures = Vec::new();
     for (label, program) in [("outbound", outbound)] {
         let out = run_kernel(program, &bytes, 1024 * 4);
-        let got: Vec<f32> = out
-            .chunks_exact(4)
-            .map(|c| f32::from_le_bytes(c.try_into().unwrap()))
-            .collect();
-        let bad: Vec<usize> = (0..32)
-            .filter(|&r| got[r * 32..(r + 1) * 32] != source[r * 32..(r + 1) * 32])
-            .collect();
-        eprintln!(
-            "{label}: {} of 32 rows wrong, first bad rows {bad:?}",
-            bad.len()
-        );
+        let got: Vec<f32> = out.chunks_exact(4).map(|c| f32::from_le_bytes(c.try_into().unwrap())).collect();
+        let bad: Vec<usize> = (0..32).filter(|&r| got[r * 32..(r + 1) * 32] != source[r * 32..(r + 1) * 32]).collect();
+        eprintln!("{label}: {} of 32 rows wrong, first bad rows {bad:?}", bad.len());
         for r in bad.iter().take(3) {
-            eprintln!(
-                "  row {r}: got {:?} want {:?}",
-                &got[r * 32..r * 32 + 4],
-                &source[r * 32..r * 32 + 4]
-            );
+            eprintln!("  row {r}: got {:?} want {:?}", &got[r * 32..r * 32 + 4], &source[r * 32..r * 32 + 4]);
         }
         if !bad.is_empty() {
             failures.push(format!("{label}: rows {bad:?}"));
         }
     }
-    assert!(
-        failures.is_empty(),
-        "a dynamic-row 1,32 copy did not read its own source row: {failures:?}"
-    );
+    assert!(failures.is_empty(), "a dynamic-row 1,32 copy did not read its own source row: {failures:?}");
 }
 
 /// The same allocation discipline as [`run_kernel_launches`], for a body run
@@ -2969,8 +2321,7 @@ fn run_field_programs(
     let _device = device();
     let lib = library();
     let compile: Symbol<Compile> = unsafe { lib.get(b"ttCompile\0") }.expect("ttCompile");
-    let unload: Symbol<ModuleUnload> =
-        unsafe { lib.get(b"ttModuleUnload\0") }.expect("ttModuleUnload");
+    let unload: Symbol<ModuleUnload> = unsafe { lib.get(b"ttModuleUnload\0") }.expect("ttModuleUnload");
     let free: Symbol<Free> = unsafe { lib.get(b"ttFree\0") }.expect("ttFree");
     let alloc: Symbol<MemAlloc> = unsafe { lib.get(b"ttMemAlloc\0") }.expect("ttMemAlloc");
     let h2d: Symbol<MemcpyH2D> = unsafe { lib.get(b"ttMemcpyH2D\0") }.expect("ttMemcpyH2D");
@@ -2982,39 +2333,17 @@ fn run_field_programs(
     for (i, input) in inputs.iter().enumerate() {
         let page = pages[i];
         let mut at = 0u64;
-        assert_eq!(
-            unsafe { alloc(input.len(), page, &mut at, &mut err) },
-            TT_OK,
-            "input {i}: {}",
-            take_error(&free, err)
-        );
-        assert_eq!(
-            unsafe { h2d(at, input.as_ptr(), input.len(), &mut err) },
-            TT_OK,
-            "upload {i}: {}",
-            take_error(&free, err)
-        );
+        assert_eq!(unsafe { alloc(input.len(), page, &mut at, &mut err) }, TT_OK, "input {i}: {}", take_error(&free, err));
+        assert_eq!(unsafe { h2d(at, input.as_ptr(), input.len(), &mut err) }, TT_OK, "upload {i}: {}", take_error(&free, err));
         tensors.push(at);
     }
     let mut output_at = 0u64;
-    assert_eq!(
-        unsafe { alloc(out_bytes, out_page, &mut output_at, &mut err) },
-        TT_OK,
-        "output: {}",
-        take_error(&free, err)
-    );
+    assert_eq!(unsafe { alloc(out_bytes, out_page, &mut output_at, &mut err) }, TT_OK, "output: {}", take_error(&free, err));
     let mut wall = std::time::Duration::ZERO;
     for (i, program) in programs.iter().enumerate() {
         let mut module: *mut c_void = std::ptr::null_mut();
         assert_eq!(
-            unsafe {
-                compile(
-                    program.as_ptr().cast(),
-                    program.len(),
-                    &mut module,
-                    &mut err,
-                )
-            },
+            unsafe { compile(program.as_ptr().cast(), program.len(), &mut module, &mut err,) },
             TT_OK,
             "compile field {i}: {}",
             take_error(&free, err)
@@ -3025,20 +2354,10 @@ fn run_field_programs(
         let code = unsafe { launch(module, params.as_ptr(), params.len(), &mut err) };
         wall += started.elapsed();
         assert_eq!(code, TT_OK, "launch field {i}: {}", take_error(&free, err));
-        assert_eq!(
-            unsafe { unload(module, &mut err) },
-            TT_OK,
-            "unload field {i}: {}",
-            take_error(&free, err)
-        );
+        assert_eq!(unsafe { unload(module, &mut err) }, TT_OK, "unload field {i}: {}", take_error(&free, err));
     }
     let mut back = vec![0u8; out_bytes];
-    assert_eq!(
-        unsafe { d2h(back.as_mut_ptr(), output_at, out_bytes, &mut err) },
-        TT_OK,
-        "download: {}",
-        take_error(&free, err)
-    );
+    assert_eq!(unsafe { d2h(back.as_mut_ptr(), output_at, out_bytes, &mut err) }, TT_OK, "download: {}", take_error(&free, err));
     (back, wall)
 }
 
@@ -3056,12 +2375,7 @@ fn run_kernel_tensors(program: &str, inputs: &[&[u8]], out_bytes: usize) -> Vec<
 
 /// A launch with leading scalar arguments (`%n = param i32 0`, in program
 /// order), then `inputs.len` tensor parameters, then the output parameter.
-fn run_kernel_scalars(
-    program: &str,
-    scalars: &[u64],
-    inputs: &[&[u8]],
-    out_bytes: usize,
-) -> Vec<u8> {
+fn run_kernel_scalars(program: &str, scalars: &[u64], inputs: &[&[u8]], out_bytes: usize) -> Vec<u8> {
     run_kernel_scalars_paged(program, scalars, inputs, &[], out_bytes)
 }
 
@@ -3092,13 +2406,7 @@ fn tensor_pages(program: &str) -> Vec<usize> {
 
 /// The same launch, with `pages[i]` overriding input `i`'s page size (`0` takes
 /// the program's own, which is the tensor parameter's tile).
-fn run_kernel_scalars_paged(
-    program: &str,
-    scalars: &[u64],
-    inputs: &[&[u8]],
-    pages: &[usize],
-    out_bytes: usize,
-) -> Vec<u8> {
+fn run_kernel_scalars_paged(program: &str, scalars: &[u64], inputs: &[&[u8]], pages: &[usize], out_bytes: usize) -> Vec<u8> {
     run_kernel_launches(program, scalars, inputs, pages, out_bytes, 1).0
 }
 
@@ -3132,8 +2440,7 @@ fn run_kernel_launches_warm(
     let _device = device();
     let lib = library();
     let compile: Symbol<Compile> = unsafe { lib.get(b"ttCompile\0") }.expect("ttCompile");
-    let unload: Symbol<ModuleUnload> =
-        unsafe { lib.get(b"ttModuleUnload\0") }.expect("ttModuleUnload");
+    let unload: Symbol<ModuleUnload> = unsafe { lib.get(b"ttModuleUnload\0") }.expect("ttModuleUnload");
     let free: Symbol<Free> = unsafe { lib.get(b"ttFree\0") }.expect("ttFree");
     let alloc: Symbol<MemAlloc> = unsafe { lib.get(b"ttMemAlloc\0") }.expect("ttMemAlloc");
     let h2d: Symbol<MemcpyH2D> = unsafe { lib.get(b"ttMemcpyH2D\0") }.expect("ttMemcpyH2D");
@@ -3153,42 +2460,16 @@ fn run_kernel_launches_warm(
             .get(i)
             .copied()
             .filter(|page| *page != 0)
-            .unwrap_or_else(|| {
-                *named
-                    .get(i)
-                    .unwrap_or_else(|| panic!("input {i} has no tensor parameter in the program"))
-            });
-        assert_eq!(
-            unsafe { alloc(input.len(), page, &mut at, &mut err) },
-            TT_OK,
-            "input {i}: {}",
-            take_error(&free, err)
-        );
-        assert_eq!(
-            unsafe { h2d(at, input.as_ptr(), input.len(), &mut err) },
-            TT_OK,
-            "upload {i}: {}",
-            take_error(&free, err)
-        );
+            .unwrap_or_else(|| *named.get(i).unwrap_or_else(|| panic!("input {i} has no tensor parameter in the program")));
+        assert_eq!(unsafe { alloc(input.len(), page, &mut at, &mut err) }, TT_OK, "input {i}: {}", take_error(&free, err));
+        assert_eq!(unsafe { h2d(at, input.as_ptr(), input.len(), &mut err) }, TT_OK, "upload {i}: {}", take_error(&free, err));
         tensors.push(at);
     }
     let out_page = *named.last().expect("the output's tensor parameter");
     let mut output_at = 0u64;
-    assert_eq!(
-        unsafe { alloc(out_bytes, out_page, &mut output_at, &mut err) },
-        TT_OK,
-        "output: {}",
-        take_error(&free, err)
-    );
+    assert_eq!(unsafe { alloc(out_bytes, out_page, &mut output_at, &mut err) }, TT_OK, "output: {}", take_error(&free, err));
     let mut module: *mut c_void = std::ptr::null_mut();
-    let code = unsafe {
-        compile(
-            program.as_ptr().cast(),
-            program.len(),
-            &mut module,
-            &mut err,
-        )
-    };
+    let code = unsafe { compile(program.as_ptr().cast(), program.len(), &mut module, &mut err) };
     assert_eq!(code, TT_OK, "compile: {}", take_error(&free, err));
 
     let mut params: Vec<u64> = scalars.to_vec();
@@ -3198,12 +2479,7 @@ fn run_kernel_launches_warm(
     // first launch, and the first ring reuse is not steady state either.
     for _ in 0..warmups {
         let code = unsafe { launch(module, params.as_ptr(), params.len(), &mut err) };
-        assert_eq!(
-            code,
-            TT_OK,
-            "ttLaunch (warm-up): {}",
-            take_error(&free, err)
-        );
+        assert_eq!(code, TT_OK, "ttLaunch (warm-up): {}", take_error(&free, err));
     }
     let clock = std::time::Instant::now();
     for _ in 0..launches {
@@ -3213,18 +2489,8 @@ fn run_kernel_launches_warm(
     let elapsed = clock.elapsed();
 
     let mut back = vec![0u8; out_bytes];
-    assert_eq!(
-        unsafe { d2h(back.as_mut_ptr(), output_at, out_bytes, &mut err) },
-        TT_OK,
-        "download: {}",
-        take_error(&free, err)
-    );
-    assert_eq!(
-        unsafe { unload(module, &mut err) },
-        TT_OK,
-        "unload: {}",
-        take_error(&free, err)
-    );
+    assert_eq!(unsafe { d2h(back.as_mut_ptr(), output_at, out_bytes, &mut err) }, TT_OK, "download: {}", take_error(&free, err));
+    assert_eq!(unsafe { unload(module, &mut err) }, TT_OK, "unload: {}", take_error(&free, err));
     (back, elapsed)
 }
 
@@ -3267,16 +2533,13 @@ fn bring_up_one_page(program: &str) -> Vec<u8> {
     eprintln!("[bringup] step 0/11: library");
     let lib = library();
     let compile: Symbol<Compile> = unsafe { lib.get(b"ttCompile\0") }.expect("ttCompile");
-    let unload: Symbol<ModuleUnload> =
-        unsafe { lib.get(b"ttModuleUnload\0") }.expect("ttModuleUnload");
+    let unload: Symbol<ModuleUnload> = unsafe { lib.get(b"ttModuleUnload\0") }.expect("ttModuleUnload");
     let free: Symbol<Free> = unsafe { lib.get(b"ttFree\0") }.expect("ttFree");
     let alloc: Symbol<MemAlloc> = unsafe { lib.get(b"ttMemAlloc\0") }.expect("ttMemAlloc");
     let h2d: Symbol<MemcpyH2D> = unsafe { lib.get(b"ttMemcpyH2D\0") }.expect("ttMemcpyH2D");
     let d2h: Symbol<MemcpyD2H> = unsafe { lib.get(b"ttMemcpyD2H\0") }.expect("ttMemcpyD2H");
-    let create_queue: Symbol<CreateQueue> =
-        unsafe { lib.get(b"ttCreateCommandQueue\0") }.expect("ttCreateCommandQueue");
-    let enqueue: Symbol<EnqueueLaunch> =
-        unsafe { lib.get(b"ttEnqueueLaunch\0") }.expect("ttEnqueueLaunch");
+    let create_queue: Symbol<CreateQueue> = unsafe { lib.get(b"ttCreateCommandQueue\0") }.expect("ttCreateCommandQueue");
+    let enqueue: Symbol<EnqueueLaunch> = unsafe { lib.get(b"ttEnqueueLaunch\0") }.expect("ttEnqueueLaunch");
     let finish: Symbol<Finish> = unsafe { lib.get(b"ttFinish\0") }.expect("ttFinish");
     let release_queue: Symbol<unsafe extern "C" fn(*mut c_void)> =
         unsafe { lib.get(b"ttReleaseCommandQueue\0") }.expect("ttReleaseCommandQueue");
@@ -3292,20 +2555,11 @@ fn bring_up_one_page(program: &str) -> Vec<u8> {
     // The first `ttEnqueueLaunch` stages it on the card.
     eprintln!("[bringup] step 2/11: compile module (ttCompile)");
     let mut module: *mut c_void = std::ptr::null_mut();
-    let code = unsafe {
-        compile(
-            program.as_ptr().cast(),
-            program.len(),
-            &mut module,
-            &mut err,
-        )
-    };
+    let code = unsafe { compile(program.as_ptr().cast(), program.len(), &mut module, &mut err) };
     bring_up_status("step 2/11: compile module (ttCompile)", code, &free, err);
     eprintln!("[bringup] step 3/11: module install (inside the first enqueue)");
 
-    let host: Vec<u8> = (0..1024u32)
-        .flat_map(|n| (n as f32).to_le_bytes())
-        .collect();
+    let host: Vec<u8> = (0..1024u32).flat_map(|n| (n as f32).to_le_bytes()).collect();
     let mut input_at = 0u64;
     eprintln!("[bringup] step 4/11: alloc input (ttMemAlloc 4096 bytes, page 4096)");
     let code = unsafe { alloc(host.len(), 4096, &mut input_at, &mut err) };
@@ -3325,34 +2579,13 @@ fn bring_up_one_page(program: &str) -> Vec<u8> {
     eprintln!("[bringup] step 7/11: create queue (ttCreateCommandQueue)");
     let mut queue: *mut c_void = std::ptr::null_mut();
     let code = unsafe { create_queue(&mut queue, &mut err) };
-    bring_up_status(
-        "step 7/11: create queue (ttCreateCommandQueue)",
-        code,
-        &free,
-        err,
-    );
+    bring_up_status("step 7/11: create queue (ttCreateCommandQueue)", code, &free, err);
 
     let params = [input_at, output_at];
     eprintln!("[bringup] step 8/11: launch enqueue (ttEnqueueLaunch: install + stage + start)");
     let mut event: *mut c_void = std::ptr::null_mut();
-    let code = unsafe {
-        enqueue(
-            queue,
-            module,
-            params.as_ptr(),
-            params.len(),
-            std::ptr::null(),
-            0,
-            &mut event,
-            &mut err,
-        )
-    };
-    bring_up_status(
-        "step 8/11: launch enqueue (ttEnqueueLaunch)",
-        code,
-        &free,
-        err,
-    );
+    let code = unsafe { enqueue(queue, module, params.as_ptr(), params.len(), std::ptr::null(), 0, &mut event, &mut err) };
+    bring_up_status("step 8/11: launch enqueue (ttEnqueueLaunch)", code, &free, err);
     eprintln!("[bringup] step 8/11: launch enqueue -> event {event:p}; the launch is on the card");
 
     eprintln!("[bringup] step 9/11: completion wait (ttFinish)");
@@ -3382,10 +2615,7 @@ fn bring_up_one_page(program: &str) -> Vec<u8> {
 #[test]
 fn the_bring_up_marks_every_step_of_a_one_page_launch() {
     let back = bring_up_one_page(BRINGUP_ONE_PAGE);
-    let got: Vec<f32> = back
-        .chunks_exact(4)
-        .map(|c| f32::from_le_bytes(c.try_into().unwrap()))
-        .collect();
+    let got: Vec<f32> = back.chunks_exact(4).map(|c| f32::from_le_bytes(c.try_into().unwrap())).collect();
     for (lane, value) in got.iter().enumerate() {
         assert_eq!(*value, lane as f32, "lane {lane}");
     }
@@ -3406,10 +2636,7 @@ fn the_bring_up_without_the_fence_marks_every_step() {
         "run this control with SKAM_NO_FENCE=1, or it measures the fenced encoding"
     );
     let back = bring_up_one_page(BRINGUP_ONE_PAGE);
-    let got: Vec<f32> = back
-        .chunks_exact(4)
-        .map(|c| f32::from_le_bytes(c.try_into().unwrap()))
-        .collect();
+    let got: Vec<f32> = back.chunks_exact(4).map(|c| f32::from_le_bytes(c.try_into().unwrap())).collect();
     for (lane, value) in got.iter().enumerate() {
         assert_eq!(*value, lane as f32, "lane {lane}");
     }
@@ -3512,7 +2739,7 @@ fn casts_and_bitcasts_run_on_the_simulator() {
 }
 
 /// bf16 through the same datapath: the unpacker reads a 16-bit page into a
-/// 16-bit `Dst` (`Bf16` in and out), the lane widens to FP32 for the op, and
+/// 16-bit `DstId` (`Bf16` in and out), the lane widens to FP32 for the op, and
 /// the packer writes 16-bit elements back. A negation only flips the sign bit, so
 /// every pattern -- zeros, subnormals, infinities, NaN payloads -- is exact.
 const NEG_BF16: &str = "\
@@ -3579,12 +2806,12 @@ fn bf16_runs_on_the_simulator() {
 
 /// The bf16 element a lane value truncates to: the SFPU's `BF16` store keeps the
 /// high half (`0x43058000` becomes `0x4305`), so bf16 arithmetic lands at bf16
-/// precision after every op, which is what a 16-bit `Dst` kernel is for.
+/// precision after every op, which is what a 16-bit `DstId` kernel is for.
 fn truncate_to_bf16(value: f32) -> u16 {
     (value.to_bits() >> 16) as u16
 }
 
-/// Quasar cannot transpose a `Dst` row on this simulator, so the reduce is
+/// Quasar cannot transpose a `DstId` row on this simulator, so the reduce is
 /// skipped there and run on every other target.
 ///
 /// tt-metal's `_llk_math_reduce_row_max_mop_config_`
@@ -3594,8 +2821,8 @@ fn truncate_to_bf16(value: f32) -> u16 {
 /// decodes the bit and drops it — `TENSIX_EXECUTE_MOVD2B` in `ttsim/src/
 /// tensix.cpp` (v1.11.2) moves `n_rows` rows and never swaps a row for a
 /// column — so the column comes back as the untransposed row. Nothing else on
-/// the chip transposes a computed `Dst` row (the unpacker's `TRANSPOSE` works
-/// on a page being unpacked, not on `Dst`), which makes this the simulator's
+/// the chip transposes a computed `DstId` row (the unpacker's `TRANSPOSE` works
+/// on a page being unpacked, not on `DstId`), which makes this the simulator's
 /// gap rather than the lowering's. Reported in 's TODO.md; the lowering is
 /// tt-metal's sequence and runs on silicon.
 fn quasar_row_reduce_skip(what: &str) -> bool {
@@ -3629,13 +2856,13 @@ fn simulator_gap(what: &str, why: &str) -> bool {
     true
 }
 
-/// The unpacker's `Dst` path with a 16-bit source, which libttsim leaves
+/// The unpacker's `DstId` path with a 16-bit source, which libttsim leaves
 /// unimplemented (`tensix_unpacr: unpack_to_dst=1 in_data_format=5`,
 /// `ttsim/src/tensix.cpp:3082`: it models bf16 into `Src` only).
 fn bf16_to_dst_skip(what: &str) -> bool {
     simulator_gap(
         what,
-        "it unpacks a bf16 page straight into `Dst`, and libttsim models bf16 into \
+        "it unpacks a bf16 page straight into `DstId`, and libttsim models bf16 into \
          `Src` only (tensix_unpacr: unpack_to_dst=1 in_data_format=5, \
          ttsim/src/tensix.cpp:3082)",
     )
@@ -3665,7 +2892,7 @@ fn widen_bf16(bits: u16) -> f32 {
     }
 }
 
-/// bf16 arithmetic in the 16-bit `Dst`: two tiles in, one out, every element the
+/// bf16 arithmetic in the 16-bit `DstId`: two tiles in, one out, every element the
 /// SFPU's widening and truncating round trip.
 const BF16_TWO_LOAD: &str = "\
 grid 1,1
@@ -3691,8 +2918,7 @@ fn bf16_arithmetic_runs_on_the_simulator() {
     let _device = device();
     let lib = library();
     let compile: Symbol<Compile> = unsafe { lib.get(b"ttCompile\0") }.expect("ttCompile");
-    let unload: Symbol<ModuleUnload> =
-        unsafe { lib.get(b"ttModuleUnload\0") }.expect("ttModuleUnload");
+    let unload: Symbol<ModuleUnload> = unsafe { lib.get(b"ttModuleUnload\0") }.expect("ttModuleUnload");
     let free: Symbol<Free> = unsafe { lib.get(b"ttFree\0") }.expect("ttFree");
     let alloc: Symbol<MemAlloc> = unsafe { lib.get(b"ttMemAlloc\0") }.expect("ttMemAlloc");
     let h2d: Symbol<MemcpyH2D> = unsafe { lib.get(b"ttMemcpyH2D\0") }.expect("ttMemcpyH2D");
@@ -3702,18 +2928,8 @@ fn bf16_arithmetic_runs_on_the_simulator() {
     let mut err: *mut c_char = std::ptr::null_mut();
     open_device();
     let (mut input, mut output) = (0u64, 0u64);
-    assert_eq!(
-        unsafe { alloc(4096, 4096, &mut input, &mut err) },
-        TT_OK,
-        "input: {}",
-        take_error(&free, err)
-    );
-    assert_eq!(
-        unsafe { alloc(2048, 4096, &mut output, &mut err) },
-        TT_OK,
-        "output: {}",
-        take_error(&free, err)
-    );
+    assert_eq!(unsafe { alloc(4096, 4096, &mut input, &mut err) }, TT_OK, "input: {}", take_error(&free, err));
+    assert_eq!(unsafe { alloc(2048, 4096, &mut output, &mut err) }, TT_OK, "output: {}", take_error(&free, err));
 
     // Normals in a range where no result of the operators below under- or
     // overflows bf16, so the expectation is the truncation alone.
@@ -3735,14 +2951,7 @@ fn bf16_arithmetic_runs_on_the_simulator() {
 
     let mut run = |program: &str, expected: &dyn Fn(&[f32]) -> Vec<u16>| {
         let mut module: *mut c_void = std::ptr::null_mut();
-        let code = unsafe {
-            compile(
-                program.as_ptr().cast(),
-                program.len(),
-                &mut module,
-                &mut err,
-            )
-        };
+        let code = unsafe { compile(program.as_ptr().cast(), program.len(), &mut module, &mut err) };
         assert_eq!(code, TT_OK, "compile: {}", take_error(&free, err));
         let params = [input, output];
         let code = unsafe { launch(module, params.as_ptr(), params.len(), &mut err) };
@@ -3754,53 +2963,24 @@ fn bf16_arithmetic_runs_on_the_simulator() {
             "download: {}",
             take_error(&free, err)
         );
-        let got: Vec<u16> = back
-            .chunks_exact(2)
-            .map(|c| u16::from_le_bytes(c.try_into().unwrap()))
-            .collect();
+        let got: Vec<u16> = back.chunks_exact(2).map(|c| u16::from_le_bytes(c.try_into().unwrap())).collect();
         let want = expected(&seen);
         for (i, x) in want.iter().enumerate() {
             assert_eq!(got[i], *x, "{program}: element {i}");
         }
-        assert_eq!(
-            unsafe { unload(module, &mut err) },
-            TT_OK,
-            "unload: {}",
-            take_error(&free, err)
-        );
+        assert_eq!(unsafe { unload(module, &mut err) }, TT_OK, "unload: {}", take_error(&free, err));
     };
 
     for (op, f) in [
         (
             "add",
-            (&|h: &[f32]| {
-                h[..1024]
-                    .iter()
-                    .zip(&h[1024..])
-                    .map(|(a, b)| truncate_to_bf16(a + b))
-                    .collect()
-            }) as &dyn Fn(&[f32]) -> Vec<u16>,
+            (&|h: &[f32]| h[..1024].iter().zip(&h[1024..]).map(|(a, b)| truncate_to_bf16(a + b)).collect())
+                as &dyn Fn(&[f32]) -> Vec<u16>,
         ),
-        ("sub", &|h: &[f32]| {
-            h[..1024]
-                .iter()
-                .zip(&h[1024..])
-                .map(|(a, b)| truncate_to_bf16(a - b))
-                .collect()
-        }),
-        ("mul", &|h: &[f32]| {
-            h[..1024]
-                .iter()
-                .zip(&h[1024..])
-                .map(|(a, b)| truncate_to_bf16(a * b))
-                .collect()
-        }),
+        ("sub", &|h: &[f32]| h[..1024].iter().zip(&h[1024..]).map(|(a, b)| truncate_to_bf16(a - b)).collect()),
+        ("mul", &|h: &[f32]| h[..1024].iter().zip(&h[1024..]).map(|(a, b)| truncate_to_bf16(a * b)).collect()),
         ("max", &|h: &[f32]| {
-            h[..1024]
-                .iter()
-                .zip(&h[1024..])
-                .map(|(a, b)| truncate_to_bf16(if a >= b { *a } else { *b }))
-                .collect()
+            h[..1024].iter().zip(&h[1024..]).map(|(a, b)| truncate_to_bf16(if a >= b { *a } else { *b })).collect()
         }),
     ] {
         let program = BF16_TWO_LOAD.replace("OP", op);
@@ -3808,7 +2988,7 @@ fn bf16_arithmetic_runs_on_the_simulator() {
     }
 }
 
-/// The 32-bit `Dst` kernel's bf16 output: the packer narrows as it writes.
+/// The 32-bit `DstId` kernel's bf16 output: the packer narrows as it writes.
 const CAST_F32_TO_BF16: &str = "\
 grid 1,1
 %in = param f32 1024
@@ -3852,7 +3032,7 @@ store 32,32 %bo [0] = %y
 copy 32,32 %out [0] = %bo [0]
 ";
 
-/// bf16 to bf16, the 16-bit `Dst`'s identity: the store truncates what the load
+/// bf16 to bf16, the 16-bit `DstId`'s identity: the store truncates what the load
 /// widened, so every normal comes back unchanged.
 const CAST_BF16_TO_BF16: &str = "\
 grid 1,1
@@ -3867,8 +3047,8 @@ store 32,32 %bo [0] = %y
 copy 32,32 %out [0] = %bo [0]
 ";
 
-/// bf16 into `f32` has no `Dst` path: the unpacker cannot widen a bf16 page into
-/// a 32-bit `Dst`, and a 16-bit `Dst` cannot pack `f32`.
+/// bf16 into `f32` has no `DstId` path: the unpacker cannot widen a bf16 page into
+/// a 32-bit `DstId`, and a 16-bit `DstId` cannot pack `f32`.
 const CAST_BF16_TO_F32: &str = "\
 grid 1,1
 %in = param bf16 1024
@@ -3882,7 +3062,7 @@ store 32,32 %bo [0] = %y
 copy 32,32 %out [0] = %bo [0]
 ";
 
-/// `sel` on bf16: against `y`, so the `bool` lives in the 16-bit `Dst` as the
+/// `sel` on bf16: against `y`, so the `bool` lives in the 16-bit `DstId` as the
 /// `-1.0`/`0.0` lane the comparison writes, and the result is the smaller value.
 const BF16_MIN: &str = "\
 grid 1,1
@@ -3907,7 +3087,7 @@ fn bf16_casts_run_on_the_simulator() {
     }
     let count = 1024usize;
 
-    // bf16 to itself: the 16-bit `Dst` round trip, exact for a normal.
+    // bf16 to itself: the 16-bit `DstId` round trip, exact for a normal.
     let patterns: Vec<u16> = (0..count)
         .map(|i| {
             let v = (i as f32 - 512.0) * 0.375;
@@ -3921,11 +3101,9 @@ fn bf16_casts_run_on_the_simulator() {
         assert_eq!(got, *h, "bf16 to bf16, element {i}: {h:#06x}");
     }
 
-    // A comparison's `bool` and a `sel` over bf16, in the same 16-bit `Dst`:
+    // A comparison's `bool` and a `sel` over bf16, in the same 16-bit `DstId`:
     // the smaller operand, exactly (no rounding on this path).
-    let pairs: Vec<u16> = (0..2048)
-        .map(|i| truncate_to_bf16((i as f32 - 1024.0) * 0.125))
-        .collect();
+    let pairs: Vec<u16> = (0..2048).map(|i| truncate_to_bf16((i as f32 - 1024.0) * 0.125)).collect();
     let pair_bytes: Vec<u8> = pairs.iter().flat_map(|h| h.to_le_bytes()).collect();
     let out = run_kernel(BF16_MIN, &pair_bytes, count * 2);
     for i in 0..count {
@@ -3936,7 +3114,7 @@ fn bf16_casts_run_on_the_simulator() {
     }
 }
 
-/// A bf16 page written out of a 32-bit `Dst` is the packer's own early
+/// A bf16 page written out of a 32-bit `DstId` is the packer's own early
 /// conversion (`pack_fmt_conv_mode=0x105`): tt-metal's
 /// `is_packer_to_L1_early_conversion_supported` lists `Float32 ->
 /// Float16_b`, and `pack_config` writes the two formats and
@@ -3949,21 +3127,13 @@ fn an_f32_dst_packs_into_a_bf16_page() {
     let _device = device();
     let lib = library();
     let compile: Symbol<Compile> = unsafe { lib.get(b"ttCompile\0") }.expect("ttCompile");
-    let unload: Symbol<ModuleUnload> =
-        unsafe { lib.get(b"ttModuleUnload\0") }.expect("ttModuleUnload");
+    let unload: Symbol<ModuleUnload> = unsafe { lib.get(b"ttModuleUnload\0") }.expect("ttModuleUnload");
     let free: Symbol<Free> = unsafe { lib.get(b"ttFree\0") }.expect("ttFree");
 
     for program in [CAST_F32_TO_BF16, CAST_I32_TO_BF16, CAST_BOOL_TO_BF16] {
         let mut module: *mut c_void = std::ptr::null_mut();
         let mut err: *mut c_char = std::ptr::null_mut();
-        let code = unsafe {
-            compile(
-                program.as_ptr().cast(),
-                program.len(),
-                &mut module,
-                &mut err,
-            )
-        };
+        let code = unsafe { compile(program.as_ptr().cast(), program.len(), &mut module, &mut err) };
         assert_eq!(code, TT_OK, "compile: {}", take_error(&free, err));
         assert!(!module.is_null());
         let mut err: *mut c_char = std::ptr::null_mut();
@@ -3971,16 +3141,14 @@ fn an_f32_dst_packs_into_a_bf16_page() {
     }
 }
 
-/// bf16 into a 32-bit `Dst`: the widening is the `SrcA` -> `MOVA2D` move
+/// bf16 into a 32-bit `DstId`: the widening is the `SrcA` -> `MOVA2D` move
 /// tt-lang's `copy_tile` makes, not an unpacker conversion. Every element must
 /// come out the exact f32 its bf16 widens to, including the two zeros, the
 /// subnormals (the Matrix Unit flushes them) and the infinities.
 #[test]
 fn bf16_widens_through_srca_into_a_32_bit_dst() {
     let count = 1024usize;
-    let mut patterns: Vec<u16> = (0..count)
-        .map(|i| truncate_to_bf16((i as f32 - 512.0) * 0.375))
-        .collect();
+    let mut patterns: Vec<u16> = (0..count).map(|i| truncate_to_bf16((i as f32 - 512.0) * 0.375)).collect();
     for (at, bits) in [
         0x0000u16, // +0
         0x8000,    // -0
@@ -3999,11 +3167,7 @@ fn bf16_widens_through_srca_into_a_32_bit_dst() {
     for (i, h) in patterns.iter().enumerate() {
         let got = f32::from_le_bytes(out[4 * i..4 * i + 4].try_into().unwrap());
         let want = widen_bf16(*h);
-        assert_eq!(
-            got.to_bits(),
-            want.to_bits(),
-            "bf16 to f32, element {i}: {h:#06x}"
-        );
+        assert_eq!(got.to_bits(), want.to_bits(), "bf16 to f32, element {i}: {h:#06x}");
     }
 }
 
@@ -4019,19 +3183,14 @@ fn a_bf16_constant_multiplies_in_both_spellings() {
         return;
     }
     let count = 1024usize;
-    let x: Vec<u16> = (0..count)
-        .map(|i| truncate_to_bf16((i as f32 - 512.0) * 0.375))
-        .collect();
+    let x: Vec<u16> = (0..count).map(|i| truncate_to_bf16((i as f32 - 512.0) * 0.375)).collect();
     let x_bytes: Vec<u8> = x.iter().flat_map(|h| h.to_le_bytes()).collect();
     for literal in ["0.3", "-1.5", "0.5"] {
         let value = literal.parse::<f32>().expect("a literal");
         let c = widen_bf16(truncate_to_bf16(value));
         for (spelling, consts) in [
             ("const bf16", format!("%c = const bf16 {literal}\n")),
-            (
-                "f32 and cast",
-                format!("%k = const f32 {literal}\n%c = cast %k to bf16\n"),
-            ),
+            ("f32 and cast", format!("%k = const f32 {literal}\n%c = cast %k to bf16\n")),
         ] {
             let program = format!(
                 "grid 1,1
@@ -4096,7 +3255,7 @@ copy 32,32 %out [0] = %bo [0]
 
 /// `m = a x b` over two `f32` tiles: the operands ride the Matrix Unit's `SrcA`
 /// / `SrcB` path (unpacked straight from their CB pages), the accumulator is the
-/// 32-bit `Dst`, and the packer drains it.
+/// 32-bit `DstId`, and the packer drains it.
 const MATMUL_F32: &str = "\
 grid 1,1
 %pa = param tf32 1024
@@ -4118,7 +3277,7 @@ copy 32,32 %out [0] = %bo [0]
 ";
 
 /// The same product, with `%a` also feeding a datapath op: the load keeps its
-/// `Dst` unpack and the matmul unpacks the same page again into `Src`.
+/// `DstId` unpack and the matmul unpacks the same page again into `Src`.
 const MATMUL_F32_MIXED: &str = "\
 grid 1,1
 %pa = param f32 1024
@@ -4143,7 +3302,7 @@ copy 32,32 %out [0] = %bo [0]
 
 /// A bf16 kernel with no widening: `log2`, `sin`, `cos`, `reciprocal`, `sqrt`
 /// and `div` are lane bodies in `lower`, and a lane is 32 bits whatever the
-/// `Dst` holds. The element widens on `SFPLOAD` and narrows on `SFPSTORE`, so the
+/// `DstId` holds. The element widens on `SFPLOAD` and narrows on `SFPSTORE`, so the
 /// result is the f32 answer truncated to bf16 — every element.
 #[test]
 fn bf16_transcendentals_run_in_the_lane() {
@@ -4152,10 +3311,7 @@ fn bf16_transcendentals_run_in_the_lane() {
     }
     let count = 1024usize;
     let unary = |name: &str, host: &[f32], want: &dyn Fn(f32) -> f32, ulps: u16| {
-        let bytes: Vec<u8> = host
-            .iter()
-            .flat_map(|v| truncate_to_bf16(*v).to_le_bytes())
-            .collect();
+        let bytes: Vec<u8> = host.iter().flat_map(|v| truncate_to_bf16(*v).to_le_bytes()).collect();
         let program = format!(
             "grid 1,1\n%in = param bf16 1024\n%out = param bf16 1024\n\
              %b0 = buffer bf16 32,32\n%bo = buffer bf16 32,32\n\
@@ -4170,10 +3326,7 @@ fn bf16_transcendentals_run_in_the_lane() {
             // The approximate bodies carry the one-ulp slack the coverage
             // matrix gives them; the polynomial ones are exact.
             let delta = got.wrapping_sub(want).min(want.wrapping_sub(got));
-            assert!(
-                delta <= ulps,
-                "{name}: element {i} of {x}: {got:#06x} vs {want:#06x}"
-            );
+            assert!(delta <= ulps, "{name}: element {i} of {x}: {got:#06x} vs {want:#06x}");
         }
     };
     let positive: Vec<f32> = (0..count).map(|i| 0.01 * (1.0 + i as f32 * 1.1)).collect();
@@ -4215,8 +3368,7 @@ copy 32,32 %out [0] = %bo [0]
         // slack on the quotient.
         let slack = 2u16;
         assert!(
-            got.wrapping_sub(want).min(want.wrapping_sub(got)) <= slack
-                || (got & 0x7fff) == (want & 0x7fff),
+            got.wrapping_sub(want).min(want.wrapping_sub(got)) <= slack || (got & 0x7fff) == (want & 0x7fff),
             "div: element {i}: {a} / {b} = {got:#06x}, wanted {want:#06x}"
         );
     }
@@ -4257,9 +3409,7 @@ fn matmul_runs_on_the_simulator() {
         let a_bytes: Vec<u8> = a.iter().flat_map(|v| v.to_le_bytes()).collect();
         let b_bytes: Vec<u8> = b.iter().flat_map(|v| v.to_le_bytes()).collect();
         let out = run_kernel_tensors(MATMUL_F32, &[&a_bytes, &b_bytes], 4096);
-        out.chunks_exact(4)
-            .map(|c| f32::from_le_bytes(c.try_into().unwrap()))
-            .collect()
+        out.chunks_exact(4).map(|c| f32::from_le_bytes(c.try_into().unwrap())).collect()
     };
 
     // The identity on the left leaves B untouched, in whatever order the Matrix
@@ -4282,28 +3432,21 @@ fn matmul_runs_on_the_simulator() {
     let want = tile_matmul(&a, &b);
     for i in 0..1024 {
         let (row, column) = tile_rc(i);
-        assert_eq!(
-            got[i], want[i],
-            "a x b, element {i} at ({row}, {column}): got {}, want {}",
-            got[i], want[i]
-        );
+        assert_eq!(got[i], want[i], "a x b, element {i} at ({row}, {column}): got {}, want {}", got[i], want[i]);
     }
 
     // The same product when `%a` also feeds a datapath op: one page, unpacked
-    // once into `Dst` and once into `Src`.
+    // once into `DstId` and once into `Src`.
     let a_bytes: Vec<u8> = a.iter().flat_map(|v| v.to_le_bytes()).collect();
     let b_bytes: Vec<u8> = b.iter().flat_map(|v| v.to_le_bytes()).collect();
     let out = run_kernel_tensors(MATMUL_F32_MIXED, &[&a_bytes, &b_bytes], 4096);
-    let got: Vec<f32> = out
-        .chunks_exact(4)
-        .map(|c| f32::from_le_bytes(c.try_into().unwrap()))
-        .collect();
+    let got: Vec<f32> = out.chunks_exact(4).map(|c| f32::from_le_bytes(c.try_into().unwrap())).collect();
     for i in 0..1024 {
         assert_eq!(got[i], want[i], "a x b with a shared page, element {i}");
     }
 }
 
-/// The same product with a computed operand: `%n = neg %a` lives in `Dst`, and
+/// The same product with a computed operand: `%n = neg %a` lives in `DstId`, and
 /// the Matrix Unit reads only `Src`, so the compiler packs `%n` into a page it
 /// owns and the product is `(-a) x b`.
 const MATMUL_F32_STAGED: &str = "\
@@ -4361,38 +3504,21 @@ fn a_computed_matmul_operand_is_staged_into_a_page() {
     let a_bytes: Vec<u8> = a.iter().flat_map(|v| v.to_le_bytes()).collect();
     let b_bytes: Vec<u8> = b.iter().flat_map(|v| v.to_le_bytes()).collect();
     for (program, left, right, what) in [
-        (
-            MATMUL_F32_STAGED,
-            a.iter().map(|v| -v).collect::<Vec<f32>>(),
-            b.clone(),
-            "(-a) x b",
-        ),
-        (
-            MATMUL_F32_STAGED_B,
-            a.clone(),
-            b.iter().map(|v| -v).collect::<Vec<f32>>(),
-            "a x (-b)",
-        ),
+        (MATMUL_F32_STAGED, a.iter().map(|v| -v).collect::<Vec<f32>>(), b.clone(), "(-a) x b"),
+        (MATMUL_F32_STAGED_B, a.clone(), b.iter().map(|v| -v).collect::<Vec<f32>>(), "a x (-b)"),
     ] {
         let want = tile_matmul(&left, &right);
         let out = run_kernel_tensors(program, &[&a_bytes, &b_bytes], 4096);
-        let got: Vec<f32> = out
-            .chunks_exact(4)
-            .map(|c| f32::from_le_bytes(c.try_into().unwrap()))
-            .collect();
+        let got: Vec<f32> = out.chunks_exact(4).map(|c| f32::from_le_bytes(c.try_into().unwrap())).collect();
         for i in 0..1024 {
             let (row, column) = tile_rc(i);
-            assert_eq!(
-                got[i], want[i],
-                "{what}, element {i} at ({row}, {column}): got {}, want {}",
-                got[i], want[i]
-            );
+            assert_eq!(got[i], want[i], "{what}, element {i} at ({row}, {column}): got {}, want {}", got[i], want[i]);
         }
     }
 }
 
 /// bf16 operands over an `f32` accumulator: `SrcA`/`SrcB` take the bf16 pages as
-/// they are, the Matrix Unit accumulates in the 32-bit `Dst`, and the packer
+/// they are, the Matrix Unit accumulates in the 32-bit `DstId`, and the packer
 /// writes the f32 result.
 const MATMUL_BF16_F32: &str = "\
 grid 1,1
@@ -4414,7 +3540,7 @@ store 32,32 %bo [0] = %m
 copy 32,32 %out [0] = %bo [0]
 ";
 
-/// bf16 operands over a `bf16` accumulator: the 16-bit `Dst`, the native path.
+/// bf16 operands over a `bf16` accumulator: the 16-bit `DstId`, the native path.
 const MATMUL_BF16: &str = "\
 grid 1,1
 %pa = param bf16 1024
@@ -4451,28 +3577,15 @@ fn bf16_matmul_runs_on_the_simulator() {
     let b_bytes: Vec<u8> = b_bf16.iter().flat_map(|h| h.to_le_bytes()).collect();
 
     let out = run_kernel_tensors(MATMUL_BF16_F32, &[&a_bytes, &b_bytes], 4096);
-    let got: Vec<f32> = out
-        .chunks_exact(4)
-        .map(|c| f32::from_le_bytes(c.try_into().unwrap()))
-        .collect();
+    let got: Vec<f32> = out.chunks_exact(4).map(|c| f32::from_le_bytes(c.try_into().unwrap())).collect();
     for i in 0..1024 {
-        assert_eq!(
-            got[i], want[i],
-            "bf16 operands, f32 accumulator, element {i}"
-        );
+        assert_eq!(got[i], want[i], "bf16 operands, f32 accumulator, element {i}");
     }
 
     let out = run_kernel_tensors(MATMUL_BF16, &[&a_bytes, &b_bytes], 2048);
-    let got: Vec<u16> = out
-        .chunks_exact(2)
-        .map(|c| u16::from_le_bytes(c.try_into().unwrap()))
-        .collect();
+    let got: Vec<u16> = out.chunks_exact(2).map(|c| u16::from_le_bytes(c.try_into().unwrap())).collect();
     for (i, v) in want.iter().enumerate() {
-        assert_eq!(
-            got[i],
-            truncate_to_bf16(*v),
-            "bf16 operands, bf16 accumulator, element {i}"
-        );
+        assert_eq!(got[i], truncate_to_bf16(*v), "bf16 operands, bf16 accumulator, element {i}");
     }
 }
 
@@ -4632,26 +3745,16 @@ fn rope_interleaved_runs_on_the_simulator() {
         ],
         TOKENS * DIM * 4,
     );
-    let got: Vec<f32> = out
-        .chunks_exact(4)
-        .map(|c| f32::from_le_bytes(c.try_into().unwrap()))
-        .collect();
+    let got: Vec<f32> = out.chunks_exact(4).map(|c| f32::from_le_bytes(c.try_into().unwrap())).collect();
     let mut shown = 0;
     for t in 0..TOKENS {
         for d in 0..DIM {
             let (a, b) = (x[t * DIM + d], x[t * DIM + (d ^ 1)]);
             let (c, s) = (cos[t * DIM + d], sin[t * DIM + d]);
-            let want = if d % 2 == 0 {
-                a * c - b * s
-            } else {
-                a * c + b * s
-            };
+            let want = if d % 2 == 0 { a * c - b * s } else { a * c + b * s };
             let at = (d / 32) * 1024 + tile_index(t, d % 32);
             if shown < 8 {
-                eprintln!(
-                    "t{t} d{d}: got {} want {} x {} c {} s {}",
-                    got[at], want, a, c, s
-                );
+                eprintln!("t{t} d{d}: got {} want {} x {} c {} s {}", got[at], want, a, c, s);
                 shown += 1;
             }
             assert_eq!(got[at], want, "token {t}, dim {d}");
@@ -4689,10 +3792,7 @@ fn rope_split_half_runs_on_the_simulator() {
         ],
         TOKENS * DIM * 4,
     );
-    let got: Vec<f32> = out
-        .chunks_exact(4)
-        .map(|c| f32::from_le_bytes(c.try_into().unwrap()))
-        .collect();
+    let got: Vec<f32> = out.chunks_exact(4).map(|c| f32::from_le_bytes(c.try_into().unwrap())).collect();
     for t in 0..TOKENS {
         for d in 0..DIM {
             let a = x[t * DIM + d];
@@ -4745,10 +3845,7 @@ fn rope_split_half_within_a_page_runs_on_the_simulator() {
         ],
         TOKENS * DIM * 4,
     );
-    let got: Vec<f32> = out
-        .chunks_exact(4)
-        .map(|c| f32::from_le_bytes(c.try_into().unwrap()))
-        .collect();
+    let got: Vec<f32> = out.chunks_exact(4).map(|c| f32::from_le_bytes(c.try_into().unwrap())).collect();
     for t in 0..TOKENS {
         for d in 0..DIM {
             let a = x[t * DIM + d];
@@ -4809,31 +3906,17 @@ fn sum_row_runs_on_the_simulator() {
         // of every row, zero elsewhere.
         for row in 0..32 {
             let sum: f32 = (0..32).map(|column| x[tile_index(row, column)]).sum();
-            assert_eq!(
-                want[tile_index(row, 0)],
-                factor * sum,
-                "the host product's column 0, row {row}"
-            );
+            assert_eq!(want[tile_index(row, 0)], factor * sum, "the host product's column 0, row {row}");
             for column in 1..32 {
-                assert_eq!(
-                    want[tile_index(row, column)],
-                    0.0,
-                    "row {row} column {column}"
-                );
+                assert_eq!(want[tile_index(row, column)], 0.0, "row {row} column {column}");
             }
         }
         let s_bytes: Vec<u8> = scaler.iter().flat_map(|v| v.to_le_bytes()).collect();
         let out = run_kernel_tensors(REDUCE_SUM_ROW, &[&x_bytes, &s_bytes], 4096);
-        let got: Vec<f32> = out
-            .chunks_exact(4)
-            .map(|c| f32::from_le_bytes(c.try_into().unwrap()))
-            .collect();
+        let got: Vec<f32> = out.chunks_exact(4).map(|c| f32::from_le_bytes(c.try_into().unwrap())).collect();
         for i in 0..1024 {
             let (row, column) = tile_rc(i);
-            assert_eq!(
-                got[i], want[i],
-                "sum row, scaler {factor}, element {i} at ({row}, {column})"
-            );
+            assert_eq!(got[i], want[i], "sum row, scaler {factor}, element {i} at ({row}, {column})");
         }
     }
 }
@@ -4984,10 +4067,7 @@ fn sum_row_of_a_160_page_loop_runs_on_the_simulator() {
         .collect();
     let x_bytes: Vec<u8> = x.iter().flat_map(|v| v.to_le_bytes()).collect();
     let out = run_kernel_tensors(REDUCE_SUM_ROW_160, &[&x_bytes], 4096);
-    let got: Vec<f32> = out
-        .chunks_exact(4)
-        .map(|c| f32::from_le_bytes(c.try_into().unwrap()))
-        .collect();
+    let got: Vec<f32> = out.chunks_exact(4).map(|c| f32::from_le_bytes(c.try_into().unwrap())).collect();
     let mut want = [0f32; 32];
     for page in 0..TILES {
         for (row, w) in want.iter_mut().enumerate() {
@@ -5024,10 +4104,7 @@ fn sum_row_of_a_160_page_loop_runs_on_the_simulator() {
                     want[row]
                 );
             } else {
-                assert_eq!(
-                    value, 0.0,
-                    "160-tile row fold, row {row} column {column} is not zero"
-                );
+                assert_eq!(value, 0.0, "160-tile row fold, row {row} column {column} is not zero");
             }
         }
     }
@@ -5037,7 +4114,7 @@ fn sum_row_of_a_160_page_loop_runs_on_the_simulator() {
 /// loop whose every trip **rebuilds** the all-ones page from a page it zeroed
 /// through the accumulator (`store page = acc`, `load`, `+1`), then folds four
 /// pages into a fresh accumulator with `sum %acc %sq %ones` where both operands
-/// are `Dst`-born (`cast` of a computation) and therefore staged. The first
+/// are `DstId`-born (`cast` of a computation) and therefore staged. The first
 /// trip of the outer loop is the reference; every later trip must equal it.
 const L2_BAND_PER_TRIP: &str = "\
 grid 2,1
@@ -5181,10 +4258,8 @@ fn l2_band_matches_every_trip() {
         // A literal trip count: the control, exact per trip.
         (
             "literal 2",
-            base.replace("%j = loop %per", "%j = loop %n").replace(
-                "%nitems = const i32 2",
-                "%nitems = const i32 2\n%n = const i32 2",
-            ),
+            base.replace("%j = loop %per", "%j = loop %n")
+                .replace("%nitems = const i32 2", "%nitems = const i32 2\n%n = const i32 2"),
         ),
         // The band's own bound: `per = base + (site < rem)`.
         ("band bound", base.clone()),
@@ -5194,10 +4269,7 @@ fn l2_band_matches_every_trip() {
         (
             "param bound, no inner loop",
             base.replace("%j = loop %per", "%j = loop %pn")
-                .replace(
-                    "%px = param f32 16384",
-                    "%pn = param i32 0\n%px = param f32 16384",
-                )
+                .replace("%px = param f32 16384", "%pn = param i32 0\n%px = param f32 16384")
                 .replace("%ih = loop %ishead\n", "")
                 .replace("\n  endloop\n  %istailb", "\n  %istailb"),
         ),
@@ -5218,10 +4290,7 @@ fn l2_band_matches_every_trip() {
         } else {
             run_kernel_tensors(&program, &[&bytes], 16384 * 4)
         };
-        let got: Vec<f32> = out
-            .chunks_exact(4)
-            .map(|c| f32::from_le_bytes(c.try_into().unwrap()))
-            .collect();
+        let got: Vec<f32> = out.chunks_exact(4).map(|c| f32::from_le_bytes(c.try_into().unwrap())).collect();
         let mut worst = 0f32;
         let mut at = (0usize, 0usize);
         for q in 0..4 {
@@ -5244,16 +4313,8 @@ fn l2_band_matches_every_trip() {
         } else {
             (f64::from(v) / f64::from(o)).powi(2)
         };
-        eprintln!(
-            "l2 trip variant {label}: item1 vs item0 {worst:.6} at page {} lane {}, item1 den {implied:.4}",
-            at.0, at.1
-        );
-        assert!(
-            worst <= 2e-3,
-            "{label}: item 1 differs from item 0 by {worst} at page {} lane {}",
-            at.0,
-            at.1
-        );
+        eprintln!("l2 trip variant {label}: item1 vs item0 {worst:.6} at page {} lane {}, item1 den {implied:.4}", at.0, at.1);
+        assert!(worst <= 2e-3, "{label}: item 1 differs from item 0 by {worst} at page {} lane {}", at.0, at.1);
     }
 }
 
@@ -5320,30 +4381,16 @@ fn sum_row_of_a_nested_fold_packs_every_key() {
     let k = xorshift_f32(4096, 7);
     let ones = vec![1f32; 1024];
     let bytes = |v: &[f32]| -> Vec<u8> { v.iter().flat_map(|v| v.to_le_bytes()).collect() };
-    let out = run_kernel_tensors(
-        REDUCE_SUM_ROW_NESTED,
-        &[&bytes(&k), &bytes(&ones)],
-        3 * 4096,
-    );
-    let got: Vec<f32> = out
-        .chunks_exact(4)
-        .map(|c| f32::from_le_bytes(c.try_into().unwrap()))
-        .collect();
+    let out = run_kernel_tensors(REDUCE_SUM_ROW_NESTED, &[&bytes(&k), &bytes(&ones)], 3 * 4096);
+    let got: Vec<f32> = out.chunks_exact(4).map(|c| f32::from_le_bytes(c.try_into().unwrap())).collect();
     // The row fold: page `b` column 0 holds the sums of its two K pages.
     let mut total = 0f32;
     for block in 0..2 {
         let page = &got[block * 1024..(block + 1) * 1024];
-        eprintln!(
-            "nested block {block} col0: {:?}",
-            (0..32).map(|r| page[tile_index(r, 0)]).collect::<Vec<_>>()
-        );
+        eprintln!("nested block {block} col0: {:?}", (0..32).map(|r| page[tile_index(r, 0)]).collect::<Vec<_>>());
         for row in 0..32 {
             let want: f32 = (0..2)
-                .map(|chunk| {
-                    (0..32)
-                        .map(|column| k[(block * 2 + chunk) * 1024 + tile_index(row, column)])
-                        .sum::<f32>()
-                })
+                .map(|chunk| (0..32).map(|column| k[(block * 2 + chunk) * 1024 + tile_index(row, column)]).sum::<f32>())
                 .sum();
             total += want;
             assert!(
@@ -5356,11 +4403,7 @@ fn sum_row_of_a_nested_fold_packs_every_key() {
     // The second fold reads the packed page's column 0 down its rows.
     let second = &got[2 * 1024..];
     eprintln!("nested second fold: {}", second[0]);
-    assert!(
-        (second[0] - total).abs() <= 5e-3 * total.abs().max(1.0),
-        "second column fold: got {} want {total}",
-        second[0]
-    );
+    assert!((second[0] - total).abs() <= 5e-3 * total.abs().max(1.0), "second column fold: got {} want {total}", second[0]);
 }
 
 /// The `row` result: column 0 holds one fold per row, every other element zero.
@@ -5383,18 +4426,14 @@ fn col_reduce_oracle(input: &[f32], max: bool, scaler: Option<f32>) -> Vec<f32> 
         let mut folded = if max { f32::NEG_INFINITY } else { 0.0 };
         for row in 0..32 {
             let value = input[tile_index(row, column)];
-            folded = if max {
-                folded.max(value)
-            } else {
-                folded + value
-            };
+            folded = if max { folded.max(value) } else { folded + value };
         }
         out[tile_index(0, column)] = folded * scaler.unwrap_or(1.0);
     }
     out
 }
 
-/// The four reduce forms in a 16-bit `Dst`: `sum row` (the Matrix Unit's
+/// The four reduce forms in a 16-bit `DstId`: `sum row` (the Matrix Unit's
 /// `x @ scaler`), `sum col` and `max col` (`GAPOOL`/`GMPOOL`), and `max row`.
 /// Every element is an integer, so bf16 carries each fold exactly.
 const REDUCE_SUM_ROW_BF16: &str = "\
@@ -5474,10 +4513,7 @@ copy 32,32 %out [0] = %bo [0]
 
 /// Every element of a bf16 page, as the `u16` it is.
 fn bf16_pages(bytes: &[u8]) -> Vec<u16> {
-    bytes
-        .chunks_exact(2)
-        .map(|c| u16::from_le_bytes(c.try_into().unwrap()))
-        .collect()
+    bytes.chunks_exact(2).map(|c| u16::from_le_bytes(c.try_into().unwrap())).collect()
 }
 
 #[test]
@@ -5489,9 +4525,7 @@ fn bf16_reduces_run_on_the_simulator() {
         return;
     }
     let count = 1024usize;
-    let x: Vec<u16> = (0..count)
-        .map(|i| truncate_to_bf16((i % 23) as f32 - 11.0))
-        .collect();
+    let x: Vec<u16> = (0..count).map(|i| truncate_to_bf16((i % 23) as f32 - 11.0)).collect();
     let x_bytes: Vec<u8> = x.iter().flat_map(|h| h.to_le_bytes()).collect();
     let widened: Vec<f32> = x.iter().map(|h| widen_bf16(*h)).collect();
 
@@ -5501,28 +4535,13 @@ fn bf16_reduces_run_on_the_simulator() {
         for row in 0..32 {
             scaler[tile_index(row, 0)] = factor;
         }
-        let s_bytes: Vec<u8> = scaler
-            .iter()
-            .flat_map(|v| truncate_to_bf16(*v).to_le_bytes())
-            .collect();
-        let got = bf16_pages(&run_kernel_tensors(
-            REDUCE_SUM_ROW_BF16,
-            &[&x_bytes, &s_bytes],
-            count * 2,
-        ));
+        let s_bytes: Vec<u8> = scaler.iter().flat_map(|v| truncate_to_bf16(*v).to_le_bytes()).collect();
+        let got = bf16_pages(&run_kernel_tensors(REDUCE_SUM_ROW_BF16, &[&x_bytes, &s_bytes], count * 2));
         for row in 0..32 {
             let sum: f32 = (0..32).map(|column| widened[tile_index(row, column)]).sum();
-            assert_eq!(
-                got[tile_index(row, 0)],
-                truncate_to_bf16(factor * sum),
-                "bf16 sum row, factor {factor}: row {row}"
-            );
+            assert_eq!(got[tile_index(row, 0)], truncate_to_bf16(factor * sum), "bf16 sum row, factor {factor}: row {row}");
             for column in 1..32 {
-                assert_eq!(
-                    got[tile_index(row, column)],
-                    0,
-                    "bf16 sum row, factor {factor}: ({row}, {column}) is not zero"
-                );
+                assert_eq!(got[tile_index(row, column)], 0, "bf16 sum row, factor {factor}: ({row}, {column}) is not zero");
             }
         }
     }
@@ -5534,22 +4553,11 @@ fn bf16_reduces_run_on_the_simulator() {
             scaler[tile_index(0, column)] = factor;
             scaler[tile_index(16, column)] = factor;
         }
-        let s_bytes: Vec<u8> = scaler
-            .iter()
-            .flat_map(|v| truncate_to_bf16(*v).to_le_bytes())
-            .collect();
-        let got = bf16_pages(&run_kernel_tensors(
-            REDUCE_SUM_COL_BF16,
-            &[&x_bytes, &s_bytes],
-            count * 2,
-        ));
+        let s_bytes: Vec<u8> = scaler.iter().flat_map(|v| truncate_to_bf16(*v).to_le_bytes()).collect();
+        let got = bf16_pages(&run_kernel_tensors(REDUCE_SUM_COL_BF16, &[&x_bytes, &s_bytes], count * 2));
         let want = col_reduce_oracle(&widened, false, Some(factor));
         for i in 0..count {
-            assert_eq!(
-                got[i],
-                truncate_to_bf16(want[i]),
-                "bf16 sum col, factor {factor}: element {i}"
-            );
+            assert_eq!(got[i], truncate_to_bf16(want[i]), "bf16 sum col, factor {factor}: element {i}");
         }
     }
 
@@ -5557,11 +4565,7 @@ fn bf16_reduces_run_on_the_simulator() {
     let got = bf16_pages(&run_kernel(REDUCE_MAX_COL_BF16, &x_bytes, count * 2));
     let want = col_reduce_oracle(&widened, true, None);
     for i in 0..count {
-        assert_eq!(
-            got[i],
-            truncate_to_bf16(want[i]),
-            "bf16 max col: element {i}"
-        );
+        assert_eq!(got[i], truncate_to_bf16(want[i]), "bf16 max col: element {i}");
     }
 
     // `max row`, seeded below every element: column 0 of every row holds the
@@ -5569,17 +4573,9 @@ fn bf16_reduces_run_on_the_simulator() {
     let got = bf16_pages(&run_kernel(REDUCE_MAX_ROW_BF16, &x_bytes, count * 2));
     let want = row_reduce_oracle(&widened);
     for row in 0..32 {
-        assert_eq!(
-            got[tile_index(row, 0)],
-            truncate_to_bf16(want[tile_index(row, 0)]),
-            "bf16 max row: row {row}"
-        );
+        assert_eq!(got[tile_index(row, 0)], truncate_to_bf16(want[tile_index(row, 0)]), "bf16 max row: row {row}");
         for column in 1..32 {
-            assert_eq!(
-                got[tile_index(row, column)],
-                0,
-                "bf16 max row: ({row}, {column}) is not zero"
-            );
+            assert_eq!(got[tile_index(row, column)], 0, "bf16 max row: ({row}, {column}) is not zero");
         }
     }
 }
@@ -5602,16 +4598,10 @@ fn sum_col_runs_on_the_simulator() {
         assert_ne!(want, vec![0.0; 1024], "negative control");
         let s_bytes: Vec<u8> = scaler.iter().flat_map(|v| v.to_le_bytes()).collect();
         let out = run_kernel_tensors(REDUCE_SUM_COL, &[&x_bytes, &s_bytes], 4096);
-        let got: Vec<f32> = out
-            .chunks_exact(4)
-            .map(|c| f32::from_le_bytes(c.try_into().unwrap()))
-            .collect();
+        let got: Vec<f32> = out.chunks_exact(4).map(|c| f32::from_le_bytes(c.try_into().unwrap())).collect();
         for i in 0..1024 {
             let (row, column) = tile_rc(i);
-            assert_eq!(
-                got[i], want[i],
-                "sum col, scaler {factor}, element {i} at ({row}, {column})"
-            );
+            assert_eq!(got[i], want[i], "sum col, scaler {factor}, element {i} at ({row}, {column})");
         }
     }
 }
@@ -5706,35 +4696,17 @@ fn sum_col_of_a_nonuniform_page_runs_on_the_simulator() {
     let x_bytes: Vec<u8> = x.iter().flat_map(|v| v.to_le_bytes()).collect();
     let ones = vec![1f32; count];
     let ones_bytes: Vec<u8> = ones.iter().flat_map(|v| v.to_le_bytes()).collect();
-    let read = |out: Vec<u8>| -> Vec<f32> {
-        out.chunks_exact(4)
-            .map(|c| f32::from_le_bytes(c.try_into().unwrap()))
-            .collect()
-    };
+    let read = |out: Vec<u8>| -> Vec<f32> { out.chunks_exact(4).map(|c| f32::from_le_bytes(c.try_into().unwrap())).collect() };
 
     // A computed operand (`%sq = mul %x %x`).
-    let out = read(run_kernel_tensors(
-        REDUCE_SUM_COL_COMPUTED,
-        &[&x_bytes, &ones_bytes],
-        4096,
-    ));
+    let out = read(run_kernel_tensors(REDUCE_SUM_COL_COMPUTED, &[&x_bytes, &ones_bytes], 4096));
     for column in 0..32 {
-        let want: f32 = (0..32)
-            .map(|row| x[tile_index(row, column)] * x[tile_index(row, column)])
-            .sum();
-        assert_eq!(
-            out[tile_index(0, column)],
-            want,
-            "computed sum col, column {column}"
-        );
+        let want: f32 = (0..32).map(|row| x[tile_index(row, column)] * x[tile_index(row, column)]).sum();
+        assert_eq!(out[tile_index(0, column)], want, "computed sum col, column {column}");
     }
     for row in 1..32 {
         for column in 0..32 {
-            assert_eq!(
-                out[tile_index(row, column)],
-                0.0,
-                "computed sum col: ({row}, {column}) is not zero"
-            );
+            assert_eq!(out[tile_index(row, column)], 0.0, "computed sum col: ({row}, {column}) is not zero");
         }
     }
 
@@ -5744,18 +4716,10 @@ fn sum_col_of_a_nonuniform_page_runs_on_the_simulator() {
         seed[tile_index(0, column)] = column as f32 - 16.0;
     }
     let seed_bytes: Vec<u8> = seed.iter().flat_map(|v| v.to_le_bytes()).collect();
-    let out = read(run_kernel_tensors(
-        REDUCE_SUM_COL_SEEDED,
-        &[&x_bytes, &ones_bytes, &seed_bytes],
-        4096,
-    ));
+    let out = read(run_kernel_tensors(REDUCE_SUM_COL_SEEDED, &[&x_bytes, &ones_bytes, &seed_bytes], 4096));
     for column in 0..32 {
         let folded: f32 = (0..32).map(|row| x[tile_index(row, column)]).sum();
-        assert_eq!(
-            out[tile_index(0, column)],
-            fold_seed(&seed, column) + folded,
-            "seeded sum col, column {column}"
-        );
+        assert_eq!(out[tile_index(0, column)], fold_seed(&seed, column) + folded, "seeded sum col, column {column}");
     }
 
     // The narrow probability column, broadcast per row before the fold.
@@ -5764,20 +4728,10 @@ fn sum_col_of_a_nonuniform_page_runs_on_the_simulator() {
         p[tile_index(row, 0)] = (row as f32) * 0.25 - 3.0;
     }
     let p_bytes: Vec<u8> = p.iter().flat_map(|v| v.to_le_bytes()).collect();
-    let out = read(run_kernel_tensors(
-        REDUCE_SUM_COL_NARROW,
-        &[&x_bytes, &ones_bytes, &p_bytes],
-        4096,
-    ));
+    let out = read(run_kernel_tensors(REDUCE_SUM_COL_NARROW, &[&x_bytes, &ones_bytes, &p_bytes], 4096));
     for column in 0..32 {
-        let want: f32 = (0..32)
-            .map(|row| x[tile_index(row, column)] * p[tile_index(row, 0)])
-            .sum();
-        assert_eq!(
-            out[tile_index(0, column)],
-            want,
-            "narrow-broadcast sum col, column {column}"
-        );
+        let want: f32 = (0..32).map(|row| x[tile_index(row, column)] * p[tile_index(row, 0)]).sum();
+        assert_eq!(out[tile_index(0, column)], want, "narrow-broadcast sum col, column {column}");
     }
 }
 
@@ -5795,10 +4749,7 @@ fn max_col_runs_on_the_simulator() {
     let want = col_reduce_oracle(&x, true, None);
     assert_ne!(want, vec![0.0; 1024], "negative control");
     let out = run_kernel_tensors(REDUCE_MAX_COL, &[&x_bytes], 4096);
-    let got: Vec<f32> = out
-        .chunks_exact(4)
-        .map(|c| f32::from_le_bytes(c.try_into().unwrap()))
-        .collect();
+    let got: Vec<f32> = out.chunks_exact(4).map(|c| f32::from_le_bytes(c.try_into().unwrap())).collect();
     for i in 0..1024 {
         let (row, column) = tile_rc(i);
         assert_eq!(got[i], want[i], "max col, element {i} at ({row}, {column})");
@@ -5807,17 +4758,11 @@ fn max_col_runs_on_the_simulator() {
     // The accumulator is the fold's seed: a seed above every element survives in
     // every column, while faces 2 and 3 are still zero.
     let out = run_kernel_tensors(REDUCE_MAX_COL_SEEDED, &[&x_bytes], 4096);
-    let got: Vec<f32> = out
-        .chunks_exact(4)
-        .map(|c| f32::from_le_bytes(c.try_into().unwrap()))
-        .collect();
+    let got: Vec<f32> = out.chunks_exact(4).map(|c| f32::from_le_bytes(c.try_into().unwrap())).collect();
     for i in 0..1024 {
         let (row, column) = tile_rc(i);
         let want = if row == 0 { 1000.0 } else { 0.0 };
-        assert_eq!(
-            got[i], want,
-            "seeded max col, element {i} at ({row}, {column})"
-        );
+        assert_eq!(got[i], want, "seeded max col, element {i} at ({row}, {column})");
     }
 }
 
@@ -5840,10 +4785,7 @@ fn max_row_runs_on_the_simulator() {
     let want = row_reduce_oracle(&x);
     assert_ne!(want, vec![0.0; 1024], "negative control");
     let out = run_kernel_tensors(REDUCE_MAX_ROW, &[&x_bytes], 4096);
-    let got: Vec<f32> = out
-        .chunks_exact(4)
-        .map(|c| f32::from_le_bytes(c.try_into().unwrap()))
-        .collect();
+    let got: Vec<f32> = out.chunks_exact(4).map(|c| f32::from_le_bytes(c.try_into().unwrap())).collect();
     for i in 0..1024 {
         let (row, column) = tile_rc(i);
         assert_eq!(got[i], want[i], "max row, element {i} at ({row}, {column})");
@@ -5852,17 +4794,11 @@ fn max_row_runs_on_the_simulator() {
     // The accumulator is the fold's seed: a seed above every element survives in
     // every row, and the masked elements are still zero.
     let out = run_kernel_tensors(REDUCE_MAX_ROW_SEEDED, &[&x_bytes], 4096);
-    let got: Vec<f32> = out
-        .chunks_exact(4)
-        .map(|c| f32::from_le_bytes(c.try_into().unwrap()))
-        .collect();
+    let got: Vec<f32> = out.chunks_exact(4).map(|c| f32::from_le_bytes(c.try_into().unwrap())).collect();
     for i in 0..1024 {
         let (row, column) = tile_rc(i);
         let want = if column == 0 { 1000.0 } else { 0.0 };
-        assert_eq!(
-            got[i], want,
-            "seeded max row, element {i} at ({row}, {column})"
-        );
+        assert_eq!(got[i], want, "seeded max row, element {i} at ({row}, {column})");
     }
 }
 
@@ -5893,17 +4829,10 @@ fn a_buffer_a_store_wrote_a_load_reads() {
     let x: Vec<f32> = (0..1024).map(|i| (i % 9) as f32 - 4.0).collect();
     let x_bytes: Vec<u8> = x.iter().flat_map(|v| v.to_le_bytes()).collect();
     let out = run_kernel_tensors(ROUND_TRIP, &[&x_bytes], 4096);
-    let got: Vec<f32> = out
-        .chunks_exact(4)
-        .map(|c| f32::from_le_bytes(c.try_into().unwrap()))
-        .collect();
+    let got: Vec<f32> = out.chunks_exact(4).map(|c| f32::from_le_bytes(c.try_into().unwrap())).collect();
     for i in 0..1024 {
         let (row, column) = tile_rc(i);
-        assert_eq!(
-            got[i], x[i],
-            "round trip, element {i} at ({row}, {column}): got {}, want {}",
-            got[i], x[i]
-        );
+        assert_eq!(got[i], x[i], "round trip, element {i} at ({row}, {column}): got {}, want {}", got[i], x[i]);
     }
 }
 
@@ -6047,7 +4976,7 @@ copy 32,32 %out [0] = %bo [0]
 
 /// A row and a column broadcast: `ELWADD`/`ELWMUL` with `SrcB`'s row 0, and
 /// `ELWSUB` with its column 0. Every element is an integer, exact in TF32 and in
-/// the FPU's 32-bit `Dst`, so each result compares equal to the host's.
+/// the FPU's 32-bit `DstId`, so each result compares equal to the host's.
 #[test]
 fn a_broadcast_reads_its_narrow_page() {
     let x: Vec<f32> = (0..1024)
@@ -6062,68 +4991,27 @@ fn a_broadcast_reads_its_narrow_page() {
     let row_tile: Vec<f32> = (0..1024)
         .map(|i| {
             let (row, column) = tile_rc(i);
-            if row == 0 {
-                (column % 5) as f32 - 2.0
-            } else {
-                0.0
-            }
+            if row == 0 { (column % 5) as f32 - 2.0 } else { 0.0 }
         })
         .collect();
     let col_tile: Vec<f32> = (0..1024)
         .map(|i| {
             let (row, column) = tile_rc(i);
-            if column == 0 {
-                (row % 5) as f32 - 2.0
-            } else {
-                0.0
-            }
+            if column == 0 { (row % 5) as f32 - 2.0 } else { 0.0 }
         })
         .collect();
     let row_bytes: Vec<u8> = row_tile.iter().flat_map(|v| v.to_le_bytes()).collect();
     let col_bytes: Vec<u8> = col_tile.iter().flat_map(|v| v.to_le_bytes()).collect();
 
     for (program, narrow, narrow_bytes, what, staged) in [
-        (
-            BROADCAST_ROW_ADD,
-            row_tile.clone(),
-            row_bytes.as_slice(),
-            "row add",
-            false,
-        ),
-        (
-            BROADCAST_ROW_MUL,
-            row_tile.clone(),
-            row_bytes.as_slice(),
-            "row mul",
-            false,
-        ),
-        (
-            BROADCAST_COL_SUB,
-            col_tile.clone(),
-            col_bytes.as_slice(),
-            "column sub",
-            false,
-        ),
-        (
-            BROADCAST_COL_MUL,
-            col_tile.clone(),
-            col_bytes.as_slice(),
-            "column mul",
-            false,
-        ),
-        (
-            BROADCAST_STAGED_A,
-            row_tile.clone(),
-            row_bytes.as_slice(),
-            "row mul",
-            true,
-        ),
+        (BROADCAST_ROW_ADD, row_tile.clone(), row_bytes.as_slice(), "row add", false),
+        (BROADCAST_ROW_MUL, row_tile.clone(), row_bytes.as_slice(), "row mul", false),
+        (BROADCAST_COL_SUB, col_tile.clone(), col_bytes.as_slice(), "column sub", false),
+        (BROADCAST_COL_MUL, col_tile.clone(), col_bytes.as_slice(), "column mul", false),
+        (BROADCAST_STAGED_A, row_tile.clone(), row_bytes.as_slice(), "row mul", true),
     ] {
         let out = run_kernel_tensors(program, &[&x_bytes, narrow_bytes], 4096);
-        let got: Vec<f32> = out
-            .chunks_exact(4)
-            .map(|c| f32::from_le_bytes(c.try_into().unwrap()))
-            .collect();
+        let got: Vec<f32> = out.chunks_exact(4).map(|c| f32::from_le_bytes(c.try_into().unwrap())).collect();
         for i in 0..1024 {
             let (row, column) = tile_rc(i);
             let v = if what.starts_with("column") {
@@ -6138,11 +5026,7 @@ fn a_broadcast_reads_its_narrow_page() {
                 _ => a - v,
             };
             let label = if staged { "staged A" } else { what };
-            assert_eq!(
-                got[i], want,
-                "{what} ({label}), element {i} at ({row}, {column}): got {}, want {want}",
-                got[i]
-            );
+            assert_eq!(got[i], want, "{what} ({label}), element {i} at ({row}, {column}): got {}, want {want}", got[i]);
         }
     }
 }
@@ -6203,21 +5087,14 @@ fn a_scale_straight_line_keeps_every_element() {
     let t: Vec<f32> = (0..1024)
         .map(|i| {
             let (row, column) = tile_rc(i);
-            if column == 0 {
-                (row % 5) as f32 - 2.0
-            } else {
-                0.0
-            }
+            if column == 0 { (row % 5) as f32 - 2.0 } else { 0.0 }
         })
         .collect();
     let xb: Vec<u8> = x.iter().flat_map(|v| v.to_le_bytes()).collect();
     let sb: Vec<u8> = s.iter().flat_map(|v| v.to_le_bytes()).collect();
     let tb: Vec<u8> = t.iter().flat_map(|v| v.to_le_bytes()).collect();
     let out = run_kernel_tensors(SCALE_STRAIGHT, &[&xb, &sb, &tb], 2048 * 4);
-    let got: Vec<f32> = out
-        .chunks_exact(4)
-        .map(|c| f32::from_le_bytes(c.try_into().unwrap()))
-        .collect();
+    let got: Vec<f32> = out.chunks_exact(4).map(|c| f32::from_le_bytes(c.try_into().unwrap())).collect();
     for j in 0..2 {
         for i in 0..1024 {
             let (row, column) = tile_rc(i);
@@ -6251,21 +5128,14 @@ fn a_scale_loop_keeps_every_element() {
     let t: Vec<f32> = (0..1024)
         .map(|i| {
             let (row, column) = tile_rc(i);
-            if column == 0 {
-                (row % 5) as f32 - 2.0
-            } else {
-                0.0
-            }
+            if column == 0 { (row % 5) as f32 - 2.0 } else { 0.0 }
         })
         .collect();
     let xb: Vec<u8> = x.iter().flat_map(|v| v.to_le_bytes()).collect();
     let sb: Vec<u8> = s.iter().flat_map(|v| v.to_le_bytes()).collect();
     let tb: Vec<u8> = t.iter().flat_map(|v| v.to_le_bytes()).collect();
     let out = run_kernel_tensors(SCALE_LOOP, &[&xb, &sb, &tb], 2048 * 4);
-    let got: Vec<f32> = out
-        .chunks_exact(4)
-        .map(|c| f32::from_le_bytes(c.try_into().unwrap()))
-        .collect();
+    let got: Vec<f32> = out.chunks_exact(4).map(|c| f32::from_le_bytes(c.try_into().unwrap())).collect();
     for j in 0..2 {
         for i in 0..1024 {
             let (row, column) = tile_rc(i);
@@ -6337,28 +5207,17 @@ fn a_broadcast_reads_a_packed_narrow_page() {
     let t: Vec<f32> = (0..1024)
         .map(|i| {
             let (row, column) = tile_rc(i);
-            if column == 0 {
-                (row % 5) as f32 - 2.0
-            } else {
-                0.0
-            }
+            if column == 0 { (row % 5) as f32 - 2.0 } else { 0.0 }
         })
         .collect();
     let x_bytes: Vec<u8> = x.iter().flat_map(|v| v.to_le_bytes()).collect();
     let t_bytes: Vec<u8> = t.iter().flat_map(|v| v.to_le_bytes()).collect();
     let out = run_kernel_tensors(BROADCAST_COL_FROM_PACK, &[&x_bytes, &t_bytes], 4096);
-    let got: Vec<f32> = out
-        .chunks_exact(4)
-        .map(|c| f32::from_le_bytes(c.try_into().unwrap()))
-        .collect();
+    let got: Vec<f32> = out.chunks_exact(4).map(|c| f32::from_le_bytes(c.try_into().unwrap())).collect();
     for i in 0..1024 {
         let (row, column) = tile_rc(i);
         let want = x[i] * -t[tile_index(row, 0)];
-        assert_eq!(
-            got[i], want,
-            "column mul from a packed page, element {i} at ({row}, {column}): got {}, want {want}",
-            got[i]
-        );
+        assert_eq!(got[i], want, "column mul from a packed page, element {i} at ({row}, {column}): got {}, want {want}", got[i]);
     }
 }
 
@@ -6436,12 +5295,8 @@ fn softmax_runs_on_the_simulator() {
     // The host reference, column by column.
     let mut want = vec![0.0f32; 1024];
     for column in 0..32 {
-        let hi = (0..32)
-            .map(|row| x[tile_index(row, column)])
-            .fold(f32::NEG_INFINITY, f32::max);
-        let exps: Vec<f32> = (0..32)
-            .map(|row| (x[tile_index(row, column)] - hi).exp())
-            .collect();
+        let hi = (0..32).map(|row| x[tile_index(row, column)]).fold(f32::NEG_INFINITY, f32::max);
+        let exps: Vec<f32> = (0..32).map(|row| (x[tile_index(row, column)] - hi).exp()).collect();
         let sum: f32 = exps.iter().sum();
         for row in 0..32 {
             want[tile_index(row, column)] = exps[row] / sum;
@@ -6449,25 +5304,14 @@ fn softmax_runs_on_the_simulator() {
     }
 
     let out = run_kernel_tensors(SOFTMAX_COL, &[&x_bytes, &s_bytes], 4096);
-    let got: Vec<f32> = out
-        .chunks_exact(4)
-        .map(|c| f32::from_le_bytes(c.try_into().unwrap()))
-        .collect();
+    let got: Vec<f32> = out.chunks_exact(4).map(|c| f32::from_le_bytes(c.try_into().unwrap())).collect();
     for i in 0..1024 {
         let (row, column) = tile_rc(i);
-        assert!(
-            (got[i] - want[i]).abs() <= 2e-3,
-            "softmax, element {i} at ({row}, {column}): got {}, want {}",
-            got[i],
-            want[i]
-        );
+        assert!((got[i] - want[i]).abs() <= 2e-3, "softmax, element {i} at ({row}, {column}): got {}, want {}", got[i], want[i]);
     }
     for column in 0..32 {
         let sum: f32 = (0..32).map(|row| got[tile_index(row, column)]).sum();
-        assert!(
-            (sum - 1.0).abs() <= 1e-2,
-            "column {column} sums to {sum}, not one"
-        );
+        assert!((sum - 1.0).abs() <= 1e-2, "column {column} sums to {sum}, not one");
     }
 }
 
@@ -6582,15 +5426,8 @@ fn rms_norm_runs_on_the_simulator() {
     let scale_bytes: Vec<u8> = scale.iter().flat_map(|v| v.to_le_bytes()).collect();
     let ones_bytes: Vec<u8> = ones.iter().flat_map(|v| v.to_le_bytes()).collect();
 
-    let out = run_kernel_tensors(
-        RMS_NORM,
-        &[&x_bytes, &scale_bytes, &ones_bytes],
-        COLS * 1024 * 4,
-    );
-    let got: Vec<f32> = out
-        .chunks_exact(4)
-        .map(|c| f32::from_le_bytes(c.try_into().unwrap()))
-        .collect();
+    let out = run_kernel_tensors(RMS_NORM, &[&x_bytes, &scale_bytes, &ones_bytes], COLS * 1024 * 4);
+    let got: Vec<f32> = out.chunks_exact(4).map(|c| f32::from_le_bytes(c.try_into().unwrap())).collect();
 
     // The arithmetic is the hardware's — TF32 into the FPU, the SFPU's
     // reciprocal, the Matrix Unit's fold — so this is a tolerance: the
@@ -6614,11 +5451,7 @@ fn rms_norm_runs_on_the_simulator() {
                 worst = error;
                 worst_at = (row, column);
             }
-            assert!(
-                error <= 5e-3,
-                "rms_norm token {row} column {column}: got {}, want {want} (error {error})",
-                got[at]
-            );
+            assert!(error <= 5e-3, "rms_norm token {row} column {column}: got {}, want {want} (error {error})", got[at]);
         }
     }
     eprintln!("rms_norm: worst error {worst} at {worst_at:?}");
@@ -6658,16 +5491,9 @@ store 32,32 %bo [0] = %y
 copy 32,32 %out [0] = %bo [0]
 ";
     let out = run_kernel_tensors(program, &[&ramp_bytes, &narrow_bytes], 4096);
-    let got: Vec<f32> = out
-        .chunks_exact(4)
-        .map(|c| f32::from_le_bytes(c.try_into().unwrap()))
-        .collect();
+    let got: Vec<f32> = out.chunks_exact(4).map(|c| f32::from_le_bytes(c.try_into().unwrap())).collect();
     for i in 0..1024 {
-        assert_eq!(
-            got[i], ramp[i],
-            "narrow multiply, element {i}: got {}, want {}",
-            got[i], ramp[i]
-        );
+        assert_eq!(got[i], ramp[i], "narrow multiply, element {i}: got {}, want {}", got[i], ramp[i]);
     }
 
     // The same tile through `add` against a zero page: `ELWADD`/`ELWSUB` are
@@ -6694,20 +5520,13 @@ copy 32,32 %out [0] = %bo [0]
     let zeros = vec![0.0f32; 1024];
     let zero_bytes: Vec<u8> = zeros.iter().flat_map(|v| v.to_le_bytes()).collect();
     let out = run_kernel_tensors(program_add, &[&ramp_bytes, &zero_bytes], 4096);
-    let got: Vec<f32> = out
-        .chunks_exact(4)
-        .map(|c| f32::from_le_bytes(c.try_into().unwrap()))
-        .collect();
+    let got: Vec<f32> = out.chunks_exact(4).map(|c| f32::from_le_bytes(c.try_into().unwrap())).collect();
     for i in 0..1024 {
-        assert_eq!(
-            got[i], ramp[i],
-            "narrow add, element {i}: got {}, want {}",
-            got[i], ramp[i]
-        );
+        assert_eq!(got[i], ramp[i], "narrow add, element {i}: got {}, want {}", got[i], ramp[i]);
     }
 
-    // `mul` with a zero A: `ELWMUL` accumulates into `Dst` (bit 21) and the
-    // lowering zeroes the section first, so anything non-zero here is `Dst`
+    // `mul` with a zero A: `ELWMUL` accumulates into `DstId` (bit 21) and the
+    // lowering zeroes the section first, so anything non-zero here is `DstId`
     // content the zeroing did not reach.
     let program_mul0 = "\
 grid 1,1
@@ -6731,10 +5550,7 @@ copy 32,32 %out [0] = %bo [0]
     let ones: Vec<f32> = (0..1024).map(|_| 1.0f32).collect();
     let one_bytes: Vec<u8> = ones.iter().flat_map(|v| v.to_le_bytes()).collect();
     let out = run_kernel_tensors(program_mul0, &[&zero_bytes, &one_bytes], 4096);
-    let got: Vec<f32> = out
-        .chunks_exact(4)
-        .map(|c| f32::from_le_bytes(c.try_into().unwrap()))
-        .collect();
+    let got: Vec<f32> = out.chunks_exact(4).map(|c| f32::from_le_bytes(c.try_into().unwrap())).collect();
     // The section a multiply accumulates into starts at zero, so a zero
     // operand leaves a zero tile: nothing of an earlier value survives the
     // phases.
@@ -6781,17 +5597,10 @@ fn matmul_accumulates_into_one_dst() {
 
     let bytes = |v: &[f32]| -> Vec<u8> { v.iter().flat_map(|x| x.to_le_bytes()).collect() };
     let out = run_kernel_tensors(MATMUL_ACC, &[&bytes(&a), &bytes(&b), &bytes(&c)], 4096);
-    let got: Vec<f32> = out
-        .chunks_exact(4)
-        .map(|c| f32::from_le_bytes(c.try_into().unwrap()))
-        .collect();
+    let got: Vec<f32> = out.chunks_exact(4).map(|c| f32::from_le_bytes(c.try_into().unwrap())).collect();
     for i in 0..1024 {
         let (row, column) = tile_rc(i);
-        assert_eq!(
-            got[i],
-            want_ab[i] + want_bc[i],
-            "a x b + b x c, element {i} at ({row}, {column})"
-        );
+        assert_eq!(got[i], want_ab[i] + want_bc[i], "a x b + b x c, element {i} at ({row}, {column})");
     }
 }
 
@@ -6838,17 +5647,10 @@ fn a_matmul_accumulates_over_a_k_loop() {
     b.extend_from_slice(&b1);
     let bytes = |v: &[f32]| -> Vec<u8> { v.iter().flat_map(|x| x.to_le_bytes()).collect() };
     let out = run_kernel_tensors(MATMUL_ACC_LOOP, &[&bytes(&a), &bytes(&b)], 4096);
-    let got: Vec<f32> = out
-        .chunks_exact(4)
-        .map(|c| f32::from_le_bytes(c.try_into().unwrap()))
-        .collect();
+    let got: Vec<f32> = out.chunks_exact(4).map(|c| f32::from_le_bytes(c.try_into().unwrap())).collect();
     for i in 0..1024 {
         let (row, column) = tile_rc(i);
-        assert_eq!(
-            got[i],
-            want_k0[i] + want_k1[i],
-            "k loop, element {i} at ({row}, {column})"
-        );
+        assert_eq!(got[i], want_k0[i] + want_k1[i], "k loop, element {i} at ({row}, {column})");
     }
 }
 
@@ -6888,20 +5690,8 @@ copy 32,32 %out [0] = %bo [0]
         );
         load
     };
-    let a: Vec<Vec<f32>> = (0..3)
-        .map(|k| {
-            (0..1024)
-                .map(|i| ((i + 97 * k) % (7 + 2 * k)) as f32 - 3.0)
-                .collect()
-        })
-        .collect();
-    let b: Vec<Vec<f32>> = (0..3)
-        .map(|k| {
-            (0..1024)
-                .map(|i| ((i + 31 * k) % (5 + 2 * k)) as f32 - 2.0)
-                .collect()
-        })
-        .collect();
+    let a: Vec<Vec<f32>> = (0..3).map(|k| (0..1024).map(|i| ((i + 97 * k) % (7 + 2 * k)) as f32 - 3.0).collect()).collect();
+    let b: Vec<Vec<f32>> = (0..3).map(|k| (0..1024).map(|i| ((i + 31 * k) % (5 + 2 * k)) as f32 - 2.0).collect()).collect();
     let bytes = |v: &[f32]| -> Vec<u8> { v.iter().flat_map(|x| x.to_le_bytes()).collect() };
     let mut cases: Vec<(&str, usize, &str, Vec<Vec<f32>>, Vec<Vec<f32>>)> = Vec::new();
     // The stale-delivery probe: the identity pair runs FIRST in the process,
@@ -6913,20 +5703,8 @@ copy 32,32 %out [0] = %bo [0]
         ident_a[tile_index(i, i)] = 1.0;
     }
     let ident_b: Vec<f32> = (0..1024).map(|i| (i % 23) as f32 - 11.0).collect();
-    cases.push((
-        "tf32 identity",
-        1,
-        "tf32",
-        vec![ident_a.clone()],
-        vec![ident_b.clone()],
-    ));
-    cases.push((
-        "tf32 identity x identity",
-        1,
-        "tf32",
-        vec![ident_a.clone()],
-        vec![ident_a.clone()],
-    ));
+    cases.push(("tf32 identity", 1, "tf32", vec![ident_a.clone()], vec![ident_b.clone()]));
+    cases.push(("tf32 identity x identity", 1, "tf32", vec![ident_a.clone()], vec![ident_a.clone()]));
     // The map probe: A = I, B[r][c] = 1000 r + c, so a correct product IS B and
     // every output cell names the B element it was built from.
     let map_b: Vec<f32> = (0..1024)
@@ -6935,28 +5713,10 @@ copy 32,32 %out [0] = %bo [0]
             (1000 * r + c) as f32
         })
         .collect();
-    cases.push((
-        "tf32 map",
-        1,
-        "tf32",
-        vec![ident_a.clone()],
-        vec![map_b.clone()],
-    ));
+    cases.push(("tf32 map", 1, "tf32", vec![ident_a.clone()], vec![map_b.clone()]));
     cases.push(("tf32 k=1", 1, "tf32", vec![a[0].clone()], vec![b[0].clone()]));
-    cases.push((
-        "tf32 k=2",
-        2,
-        "tf32",
-        vec![a[0].clone(), a[1].clone()],
-        vec![b[0].clone(), b[1].clone()],
-    ));
-    cases.push((
-        "tf32 k=2 same",
-        2,
-        "tf32",
-        vec![a[0].clone(), a[0].clone()],
-        vec![b[0].clone(), b[0].clone()],
-    ));
+    cases.push(("tf32 k=2", 2, "tf32", vec![a[0].clone(), a[1].clone()], vec![b[0].clone(), b[1].clone()]));
+    cases.push(("tf32 k=2 same", 2, "tf32", vec![a[0].clone(), a[0].clone()], vec![b[0].clone(), b[0].clone()]));
     cases.push((
         "tf32 k=3",
         3,
@@ -6964,26 +5724,12 @@ copy 32,32 %out [0] = %bo [0]
         vec![a[0].clone(), a[1].clone(), a[2].clone()],
         vec![b[0].clone(), b[1].clone(), b[2].clone()],
     ));
-    cases.push((
-        "bf16 k=2",
-        2,
-        "bf16",
-        vec![a[0].clone(), a[1].clone()],
-        vec![b[0].clone(), b[1].clone()],
-    ));
-    cases.push((
-        "bf16 k=2 same",
-        2,
-        "bf16",
-        vec![a[0].clone(), a[0].clone()],
-        vec![b[0].clone(), b[0].clone()],
-    ));
+    cases.push(("bf16 k=2", 2, "bf16", vec![a[0].clone(), a[1].clone()], vec![b[0].clone(), b[1].clone()]));
+    cases.push(("bf16 k=2 same", 2, "bf16", vec![a[0].clone(), a[0].clone()], vec![b[0].clone(), b[0].clone()]));
     for (name, trips, dtype, a, b) in cases {
         let text = program(trips, dtype);
         eprintln!("--- {name} program ---\n{text}--- end ---");
-        let want: Vec<f32> = (0..1024)
-            .map(|i| (0..trips).map(|t| tile_matmul(&a[t], &b[t])[i]).sum())
-            .collect();
+        let want: Vec<f32> = (0..1024).map(|i| (0..trips).map(|t| tile_matmul(&a[t], &b[t])[i]).sum()).collect();
         let mut pa = Vec::new();
         let mut pb = Vec::new();
         for t in 0..trips {
@@ -6991,45 +5737,30 @@ copy 32,32 %out [0] = %bo [0]
             pb.extend_from_slice(&b[t]);
         }
         let out = run_kernel_tensors(&program(trips, dtype), &[&bytes(&pa), &bytes(&pb)], 4096);
-        let got: Vec<f32> = out
-            .chunks_exact(4)
-            .map(|c| f32::from_le_bytes(c.try_into().unwrap()))
-            .collect();
+        let got: Vec<f32> = out.chunks_exact(4).map(|c| f32::from_le_bytes(c.try_into().unwrap())).collect();
         let wrong = (0..1024).filter(|i| got[*i] != want[*i]).count();
         let drift: f32 = (0..1024).map(|i| got[i] - want[i]).sum();
-        eprintln!(
-            "{name}: wrong {wrong}/1024, got[0] {} want[0] {}, drift-sum {drift}",
-            got[0],
-            want[0]
-        );
+        eprintln!("{name}: wrong {wrong}/1024, got[0] {} want[0] {}, drift-sum {drift}", got[0], want[0]);
         if name == "tf32 k=1" {
             let diffs: Vec<f32> = (0..64).map(|i| got[i] - want[i]).collect();
             eprintln!("tf32 k=1 first 64 diffs: {diffs:?}");
-            let uniq: std::collections::BTreeSet<i64> =
-                (0..1024).map(|i| ((got[i] - want[i]) * 4.0) as i64).collect();
+            let uniq: std::collections::BTreeSet<i64> = (0..1024).map(|i| ((got[i] - want[i]) * 4.0) as i64).collect();
             eprintln!("tf32 k=1 diff*4 histogram (unique): {uniq:?}");
         }
         if name == "tf32 k=1" {
             let rt: Vec<f32> = (0..1024).map(|i| (i % 9) as f32 - 4.0).collect();
             let rt_bytes: Vec<u8> = rt.iter().flat_map(|v| v.to_le_bytes()).collect();
             let out = run_kernel_tensors(TF32_ROUND_TRIP, &[&rt_bytes], 4096);
-            let back: Vec<f32> = out
-                .chunks_exact(4)
-                .map(|c| f32::from_le_bytes(c.try_into().unwrap()))
-                .collect();
+            let back: Vec<f32> = out.chunks_exact(4).map(|c| f32::from_le_bytes(c.try_into().unwrap())).collect();
             let bad = (0..1024).filter(|i| back[*i] != rt[*i]).count();
-            eprintln!("tf32 round-trip (copy->Dst load->pack): {bad}/1024 wrong");
+            eprintln!("tf32 round-trip (copy->DstId load->pack): {bad}/1024 wrong");
         }
         if name == "tf32 map" {
             eprintln!("tf32 map got rows 0..3 (a correct cell = 1000*r + c):");
             for row in 0..4 {
-                let line: Vec<String> = (0..32)
-                    .map(|c| format!("{:7.0}", got[tile_index(row, c)]))
-                    .collect();
+                let line: Vec<String> = (0..32).map(|c| format!("{:7.0}", got[tile_index(row, c)])).collect();
                 eprintln!("  got r{row}: {}", line.join(" "));
-                let line: Vec<String> = (0..32)
-                    .map(|c| format!("{:7.0}", want[tile_index(row, c)]))
-                    .collect();
+                let line: Vec<String> = (0..32).map(|c| format!("{:7.0}", want[tile_index(row, c)])).collect();
                 eprintln!("  want r{row}: {}", line.join(" "));
             }
         }
@@ -7048,17 +5779,15 @@ copy 32,32 %out [0] = %bo [0]
                 vec![0usize]
             };
             for row in show {
-                let line: Vec<String> = (0..32)
-                    .map(|c| format!("{:6.1}", got[tile_index(row, c)]))
-                    .collect();
+                let line: Vec<String> = (0..32).map(|c| format!("{:6.1}", got[tile_index(row, c)])).collect();
                 eprintln!("  {row}: {}", line.join(" "));
             }
         }
     }
 }
 
-/// The tf32 page through the Dst path alone: copy the param page into an L1
-/// buffer, load it into `Dst` and pack it back. No `Src` unpack, no Matrix
+/// The tf32 page through the DstId path alone: copy the param page into an L1
+/// buffer, load it into `DstId` and pack it back. No `Src` unpack, no Matrix
 /// Unit. If this round-trips, the page, the copy and the packer are sound and
 /// the matmul seam is the `Src` delivery.
 const TF32_ROUND_TRIP: &str = "\
@@ -7074,7 +5803,7 @@ copy 32,32 %out [0] = %bo [0]
 ";
 
 /// The accumulator is packed, refilled and written again: the second `matmul`
-/// and the fill after a pack write the same `Dst` rows the packer has just
+/// and the fill after a pack write the same `DstId` rows the packer has just
 /// read, so the math thread must wait for that section to drain first. The
 /// values are what the wait protects on a board; on the simulator they are what
 /// the program produces either way.
@@ -7115,15 +5844,8 @@ fn an_acc_is_reused_after_it_has_been_packed() {
     let want_ac = tile_matmul(&a, &c);
 
     let bytes = |v: &[f32]| -> Vec<u8> { v.iter().flat_map(|x| x.to_le_bytes()).collect() };
-    let out = run_kernel_tensors(
-        MATMUL_ACC_REUSED,
-        &[&bytes(&a), &bytes(&b), &bytes(&c)],
-        8192,
-    );
-    let got: Vec<f32> = out
-        .chunks_exact(4)
-        .map(|c| f32::from_le_bytes(c.try_into().unwrap()))
-        .collect();
+    let out = run_kernel_tensors(MATMUL_ACC_REUSED, &[&bytes(&a), &bytes(&b), &bytes(&c)], 8192);
+    let got: Vec<f32> = out.chunks_exact(4).map(|c| f32::from_le_bytes(c.try_into().unwrap())).collect();
     for i in 0..1024 {
         assert_eq!(got[i], want_ab[i], "first product, element {i}");
         assert_eq!(got[1024 + i], want_ac[i], "second product, element {i}");
@@ -7131,7 +5853,7 @@ fn an_acc_is_reused_after_it_has_been_packed() {
 }
 
 /// `gate_proj` the way a real grid runs it: a tiled bf16 `[M, K]` activation
-/// times a tiled bf16 `[N, K]` weight, accumulated in an f32 `Dst` over a K
+/// times a tiled bf16 `[N, K]` weight, accumulated in an f32 `DstId` over a K
 /// loop, one output tile per loop iteration, spread over the whole grid.
 ///
 /// The shape is the prefill projection cut down to what the simulator runs in a
@@ -7249,26 +5971,13 @@ fn gate_proj_runs_over_a_full_grid() {
 
     let bytes = |v: &[u16]| -> Vec<u8> { v.iter().flat_map(|h| h.to_le_bytes()).collect() };
     let scalars = [NX, NY, ntiles as u64, kt as u64, nt as u64];
-    let out = run_kernel_scalars(
-        GATE_PROJ,
-        &scalars,
-        &[&bytes(&a_bf16), &bytes(&w_bf16)],
-        ntiles * 1024 * 4,
-    );
-    let got: Vec<f32> = out
-        .chunks_exact(4)
-        .map(|c| f32::from_le_bytes(c.try_into().unwrap()))
-        .collect();
+    let out = run_kernel_scalars(GATE_PROJ, &scalars, &[&bytes(&a_bf16), &bytes(&w_bf16)], ntiles * 1024 * 4);
+    let got: Vec<f32> = out.chunks_exact(4).map(|c| f32::from_le_bytes(c.try_into().unwrap())).collect();
     for m in 0..mt {
         for n in 0..nt {
             for i in 0..1024 {
                 let at = (m * nt + n) * 1024 + i;
-                assert_eq!(
-                    got[at],
-                    want[at],
-                    "gate_proj tile ({m}, {n}), element {i} at {:?}",
-                    tile_rc(i)
-                );
+                assert_eq!(got[at], want[at], "gate_proj tile ({m}, {n}), element {i} at {:?}", tile_rc(i));
             }
         }
     }
@@ -7298,38 +6007,17 @@ fn gate_proj_throughput() {
     const K: usize = 64;
     let (mt, nt, kt) = (M / 32, N / 32, K / 32);
     let ntiles = mt * nt;
-    let launches: usize = std::env::var("SKAM_PERF_LAUNCHES")
-        .ok()
-        .and_then(|n| n.parse().ok())
-        .filter(|n| *n > 0)
-        .unwrap_or(20);
+    let launches: usize = std::env::var("SKAM_PERF_LAUNCHES").ok().and_then(|n| n.parse().ok()).filter(|n| *n > 0).unwrap_or(20);
 
     let a_vals: Vec<f32> = (0..M * K).map(|i| (i % 7) as f32 - 3.0).collect();
     let w_vals: Vec<f32> = (0..N * K).map(|i| (i % 5) as f32 - 2.0).collect();
-    let a: Vec<u16> = tiled(M, K, &a_vals)
-        .iter()
-        .map(|v| truncate_to_bf16(*v))
-        .collect();
-    let w: Vec<u16> = tiled(N, K, &w_vals)
-        .iter()
-        .map(|v| truncate_to_bf16(*v))
-        .collect();
+    let a: Vec<u16> = tiled(M, K, &a_vals).iter().map(|v| truncate_to_bf16(*v)).collect();
+    let w: Vec<u16> = tiled(N, K, &w_vals).iter().map(|v| truncate_to_bf16(*v)).collect();
     let bytes = |v: &[u16]| -> Vec<u8> { v.iter().flat_map(|h| h.to_le_bytes()).collect() };
     let scalars = [NX, NY, ntiles as u64, kt as u64, nt as u64];
-    let (out, elapsed) = run_kernel_launches(
-        GATE_PROJ,
-        &scalars,
-        &[&bytes(&a), &bytes(&w)],
-        &[],
-        ntiles * 1024 * 4,
-        launches,
-    );
+    let (out, elapsed) = run_kernel_launches(GATE_PROJ, &scalars, &[&bytes(&a), &bytes(&w)], &[], ntiles * 1024 * 4, launches);
     // A launch that wrote nothing is a failed run, not a slow one.
-    assert!(
-        out.chunks_exact(4)
-            .any(|c| f32::from_le_bytes(c.try_into().unwrap()) != 0.0),
-        "the matmul wrote nothing"
-    );
+    assert!(out.chunks_exact(4).any(|c| f32::from_le_bytes(c.try_into().unwrap()) != 0.0), "the matmul wrote nothing");
 
     let per = elapsed / u32::try_from(launches).unwrap_or(1);
     let macs = 2.0 * (M * N * K) as f64;
@@ -7481,11 +6169,7 @@ fn a_big_matmul_runs_on_the_card() {
     const K: usize = 2048;
     let (mt, nt, kt) = (M / 32, N / 32, K / 32);
     let ntiles = mt * nt;
-    let launches: usize = std::env::var("SKAM_PERF_LAUNCHES")
-        .ok()
-        .and_then(|n| n.parse().ok())
-        .filter(|n| *n > 0)
-        .unwrap_or(3);
+    let launches: usize = std::env::var("SKAM_PERF_LAUNCHES").ok().and_then(|n| n.parse().ok()).filter(|n| *n > 0).unwrap_or(3);
 
     // One page of `1.0` in bf16: the tile layout stops mattering.
     const ONE_BF16: [u8; 2] = 0x3F80u16.to_le_bytes();
@@ -7493,27 +6177,11 @@ fn a_big_matmul_runs_on_the_card() {
     let b: Vec<u8> = ONE_BF16.iter().cycle().take(N * K * 2).copied().collect();
 
     let program = GATE_PROJ
-        .replace(
-            "%pa = param bf16 16384",
-            &format!("%pa = param bf16 {}", M * K),
-        )
-        .replace(
-            "%pw = param bf16 245760",
-            &format!("%pw = param bf16 {}", N * K),
-        )
-        .replace(
-            "%pc = param f32 245760",
-            &format!("%pc = param f32 {}", M * N),
-        );
+        .replace("%pa = param bf16 16384", &format!("%pa = param bf16 {}", M * K))
+        .replace("%pw = param bf16 245760", &format!("%pw = param bf16 {}", N * K))
+        .replace("%pc = param f32 245760", &format!("%pc = param f32 {}", M * N));
     let scalars = [NX, NY, ntiles as u64, kt as u64, nt as u64];
-    let (out, elapsed) = run_kernel_launches(
-        &program,
-        &scalars,
-        &[&a, &b],
-        &[],
-        ntiles * 1024 * 4,
-        launches,
-    );
+    let (out, elapsed) = run_kernel_launches(&program, &scalars, &[&a, &b], &[], ntiles * 1024 * 4, launches);
     let first = f32::from_le_bytes(out[0..4].try_into().unwrap());
     assert_eq!(first, K as f32, "the accumulator holds the whole K sum");
     let per = elapsed / u32::try_from(launches).unwrap_or(1);
@@ -7548,45 +6216,21 @@ fn a_blocked_matmul_issues_a_block() {
     const K: usize = 2048;
     let (mt, nt, kt) = (M / 32, N / 32, K / 32);
     let ntiles = mt * nt;
-    let launches: usize = std::env::var("SKAM_PERF_LAUNCHES")
-        .ok()
-        .and_then(|n| n.parse().ok())
-        .filter(|n| *n > 0)
-        .unwrap_or(3);
+    let launches: usize = std::env::var("SKAM_PERF_LAUNCHES").ok().and_then(|n| n.parse().ok()).filter(|n| *n > 0).unwrap_or(3);
 
     const ONE_BF16: [u8; 2] = 0x3F80u16.to_le_bytes();
     let a: Vec<u8> = ONE_BF16.iter().cycle().take(M * K * 2).copied().collect();
     let b: Vec<u8> = ONE_BF16.iter().cycle().take(N * K * 2).copied().collect();
 
     let program = gate_proj_blocked()
-        .replace(
-            "%pa = param bf16 16384",
-            &format!("%pa = param bf16 {}", M * K),
-        )
-        .replace(
-            "%pw = param bf16 245760",
-            &format!("%pw = param bf16 {}", N * K),
-        )
-        .replace(
-            "%pc = param f32 245760",
-            &format!("%pc = param f32 {}", M * N),
-        );
+        .replace("%pa = param bf16 16384", &format!("%pa = param bf16 {}", M * K))
+        .replace("%pw = param bf16 245760", &format!("%pw = param bf16 {}", N * K))
+        .replace("%pc = param f32 245760", &format!("%pc = param f32 {}", M * N));
     let scalars = [NX, NY, ntiles as u64, kt as u64, nt as u64];
     // tt-metal's tensors live in DRAM across the channels, one tile
     // a page; a contiguous buffer sends a core's whole stream at one bank.
-    let (out, elapsed) = run_kernel_launches(
-        &program,
-        &scalars,
-        &[&a, &b],
-        &[2048, 2048],
-        ntiles * 1024 * 4,
-        launches,
-    );
-    assert_eq!(
-        f32::from_le_bytes(out[0..4].try_into().unwrap()),
-        K as f32,
-        "the accumulator holds the whole K sum"
-    );
+    let (out, elapsed) = run_kernel_launches(&program, &scalars, &[&a, &b], &[2048, 2048], ntiles * 1024 * 4, launches);
+    assert_eq!(f32::from_le_bytes(out[0..4].try_into().unwrap()), K as f32, "the accumulator holds the whole K sum");
     let per = elapsed / u32::try_from(launches).unwrap_or(1);
     let macs = (M * N * K) as f64 * launches as f64;
     println!(
@@ -7681,11 +6325,7 @@ fn gate_proj_block_kb(h: u32, w: u32, kb: u32) -> String {
         if r == 0 {
             // `%tm` itself.
         } else {
-            let prev = if r == 1 {
-                "%tm".to_string()
-            } else {
-                format!("%m{}", r - 1)
-            };
+            let prev = if r == 1 { "%tm".to_string() } else { format!("%m{}", r - 1) };
             s.push_str(&format!("%m{r} = add {prev} %tile\n"));
         }
     }
@@ -7693,28 +6333,16 @@ fn gate_proj_block_kb(h: u32, w: u32, kb: u32) -> String {
         if c == 0 {
             // `%tn` itself.
         } else {
-            let prev = if c == 1 {
-                "%tn".to_string()
-            } else {
-                format!("%n{}", c - 1)
-            };
+            let prev = if c == 1 { "%tn".to_string() } else { format!("%n{}", c - 1) };
             s.push_str(&format!("%n{c} = add {prev} %tile\n"));
         }
     }
     for r in 0..h {
-        let m = if r == 0 {
-            "%tm".to_string()
-        } else {
-            format!("%m{r}")
-        };
+        let m = if r == 0 { "%tm".to_string() } else { format!("%m{r}") };
         s.push_str(&format!("%arow{r} = mul {m} %ktiles\n"));
     }
     for c in 0..w {
-        let n = if c == 0 {
-            "%tn".to_string()
-        } else {
-            format!("%n{c}")
-        };
+        let n = if c == 0 { "%tn".to_string() } else { format!("%n{c}") };
         s.push_str(&format!("%brow{c} = mul {n} %ktiles\n"));
     }
     for r in 0..h {
@@ -7742,33 +6370,17 @@ fn gate_proj_block_kb(h: u32, w: u32, kb: u32) -> String {
     for j in 0..kb {
         for r in 0..h {
             if j > 0 {
-                s.push_str(&format!(
-                    "{} = add {} %tile\n",
-                    step_name("ka", r, j),
-                    step_name("ka", r, j - 1)
-                ));
+                s.push_str(&format!("{} = add {} %tile\n", step_name("ka", r, j), step_name("ka", r, j - 1)));
             }
-            s.push_str(&format!(
-                "copy 32,32 %ba [{}] = %pa [{}]\n",
-                j * h + r,
-                step_name("ka", r, j)
-            ));
+            s.push_str(&format!("copy 32,32 %ba [{}] = %pa [{}]\n", j * h + r, step_name("ka", r, j)));
         }
     }
     for j in 0..kb {
         for c in 0..w {
             if j > 0 {
-                s.push_str(&format!(
-                    "{} = add {} %tile\n",
-                    step_name("kbv", c, j),
-                    step_name("kbv", c, j - 1)
-                ));
+                s.push_str(&format!("{} = add {} %tile\n", step_name("kbv", c, j), step_name("kbv", c, j - 1)));
             }
-            s.push_str(&format!(
-                "copy 32,32 %bb [{}] = %pw [{}]\n",
-                j * w + c,
-                step_name("kbv", c, j)
-            ));
+            s.push_str(&format!("copy 32,32 %bb [{}] = %pw [{}]\n", j * w + c, step_name("kbv", c, j)));
         }
     }
     // Consume the pages in the order they were written: the k-step's rows, then
@@ -7793,16 +6405,8 @@ fn gate_proj_block_kb(h: u32, w: u32, kb: u32) -> String {
     s.push_str("endloop\n");
     for r in 0..h {
         for c in 0..w {
-            let m = if r == 0 {
-                "%tm".to_string()
-            } else {
-                format!("%m{r}")
-            };
-            let n = if c == 0 {
-                "%tn".to_string()
-            } else {
-                format!("%n{c}")
-            };
+            let m = if r == 0 { "%tm".to_string() } else { format!("%m{r}") };
+            let n = if c == 0 { "%tn".to_string() } else { format!("%n{c}") };
             s.push_str(&format!("store 32,32 %bc [0] = %acc{r}{c}\n"));
             s.push_str(&format!("%t{r}{c} = mul {m} %ncols\n"));
             s.push_str(&format!("%t{r}{c}b = add %t{r}{c} {n}\n"));
@@ -7810,9 +6414,7 @@ fn gate_proj_block_kb(h: u32, w: u32, kb: u32) -> String {
         }
     }
     s.push_str("endloop\ngrid %nx,%ny\n");
-    s.replace("%W", &w.to_string())
-        .replace("%H", &h.to_string())
-        .replace("KB", &kb.to_string())
+    s.replace("%W", &w.to_string()).replace("%H", &h.to_string()).replace("KB", &kb.to_string())
 }
 
 /// tt-metal's `Bfp8_b` page for one row-major 32x32 tile.
@@ -7838,8 +6440,7 @@ fn pack_bfp8_tile(values: &[f32]) -> Vec<u8> {
                 }
                 page[(tr * 2 + tc) * 16 + i] = shared as u8;
                 for j in 0..16 {
-                    page[64 + (tr * 2 + tc) * 256 + i * 16 + j] =
-                        bfp8_mantissa(values[base + j], shared);
+                    page[64 + (tr * 2 + tc) * 256 + i * 16 + j] = bfp8_mantissa(values[base + j], shared);
                 }
             }
         }
@@ -7918,8 +6519,7 @@ fn tilize_tile(values: &[f32]) -> Vec<f32> {
         for tc in 0..2 {
             for i in 0..16 {
                 for j in 0..16 {
-                    out[(tr * 2 + tc) * 256 + i * 16 + j] =
-                        values[(tr * 16 + i) * 32 + tc * 16 + j];
+                    out[(tr * 2 + tc) * 256 + i * 16 + j] = values[(tr * 16 + i) * 32 + tc * 16 + j];
                 }
             }
         }
@@ -7930,10 +6530,7 @@ fn tilize_tile(values: &[f32]) -> Vec<f32> {
 /// The bf16 element the compiler's `bf16::from_f32` writes: the high half of the
 /// literal's f32 bits.
 fn pack_bf16(values: &[f32]) -> Vec<u8> {
-    values
-        .iter()
-        .flat_map(|v| ((v.to_bits() >> 16) as u16).to_le_bytes())
-        .collect()
+    values.iter().flat_map(|v| ((v.to_bits() >> 16) as u16).to_le_bytes()).collect()
 }
 
 fn bf16_at(bytes: &[u8], at: usize) -> f32 {
@@ -8088,7 +6685,7 @@ fn prefill_band(groups: usize) -> (usize, usize, Vec<String>) {
 /// Everything else is the card-proven body: the same band grid, the same
 /// `legs` fields per launch, the same `group` token tiles per dequant (there is
 /// no dequant now, but the token grouping and accumulator set are unchanged),
-/// the same f32 `Dst`, the same token-major answer page
+/// the same f32 `DstId`, the same token-major answer page
 /// `token_tile * n_tiles + n_tile`, and the same epilogue. The weight page is
 /// `n_tile * k_blocks + k`, one whole 32x32 tile page per (output tile, K
 /// block), which is the layout the bfp8 parameter already has.
@@ -8106,15 +6703,8 @@ fn prefill_no_dequant_program(
 ) -> String {
     assert!(k_blocks > 0 && tokens > 0 && group > 0);
     assert_eq!(n_tiles % 8, 0, "{n_tiles} tiles are not whole page groups");
-    assert_eq!(
-        tokens % group,
-        0,
-        "{group} token tiles do not divide {tokens}"
-    );
-    assert!(
-        field_base + legs <= 8,
-        "field_base {field_base} + {legs} exceeds a page"
-    );
+    assert_eq!(tokens % group, 0, "{group} token tiles do not divide {tokens}");
+    assert!(field_base + legs <= 8, "field_base {field_base} + {legs} exceeds a page");
     let groups = n_tiles / 8;
     let (nx, ny, prologue) = prefill_band(groups);
     let mut text = String::new();
@@ -8124,10 +6714,7 @@ fn prefill_no_dequant_program(
     };
     w(format!("grid {nx},{ny}"));
     w(format!("%pa = param bf16 {}", tokens * k_blocks * 1024));
-    w(format!(
-        "%pw = param {weight_dtype} {}",
-        n_tiles * k_blocks * 1024
-    ));
+    w(format!("%pw = param {weight_dtype} {}", n_tiles * k_blocks * 1024));
     w(format!("%pc = param f32 {}", tokens * n_tiles * 1024));
     w(format!("%ba = buffer bf16 32,{}", 32 * group));
     w(format!("%bw = buffer {weight_dtype} 32,{}", 32 * legs));
@@ -8264,15 +6851,9 @@ fn the_bfp8_prefill_body_has_no_dequant_ops() {
             "%bs = ",
             "%scl",
         ] {
-            assert!(
-                !text.contains(gone),
-                "{wd} body still names {gone:?}:\n{text}"
-            );
+            assert!(!text.contains(gone), "{wd} body still names {gone:?}:\n{text}");
         }
-        let buffers = text
-            .lines()
-            .filter(|line| line.contains("= buffer"))
-            .count();
+        let buffers = text.lines().filter(|line| line.contains("= buffer")).count();
         assert_eq!(buffers, 3, "{wd} body should hold A, W and the output only");
         assert!(
             text.contains(&format!("load 32,32 %vb0 = %bw [0]")),
@@ -8289,19 +6870,13 @@ fn a_bfp8_prefill_field_compiles_without_a_device() {
     let text = prefill_no_dequant_program(160, 544, 0, 32, 1, 4, "bfp8");
     let lib = library();
     let compile: Symbol<Compile> = unsafe { lib.get(b"ttCompile\0") }.expect("ttCompile");
-    let unload: Symbol<ModuleUnload> =
-        unsafe { lib.get(b"ttModuleUnload\0") }.expect("ttModuleUnload");
+    let unload: Symbol<ModuleUnload> = unsafe { lib.get(b"ttModuleUnload\0") }.expect("ttModuleUnload");
     let free: Symbol<Free> = unsafe { lib.get(b"ttFree\0") }.expect("ttFree");
     let mut module: *mut c_void = std::ptr::null_mut();
     let mut err: *mut c_char = std::ptr::null_mut();
     let code = unsafe { compile(text.as_ptr().cast(), text.len(), &mut module, &mut err) };
     assert_eq!(code, TT_OK, "compile: {}", take_error(&free, err));
-    assert_eq!(
-        unsafe { unload(module, &mut err) },
-        TT_OK,
-        "unload: {}",
-        take_error(&free, err)
-    );
+    assert_eq!(unsafe { unload(module, &mut err) }, TT_OK, "unload: {}", take_error(&free, err));
 }
 
 /// The resident-A prefill body: the group-4 matmul block held across K with
@@ -8320,41 +6895,17 @@ fn a_bfp8_prefill_field_compiles_without_a_device() {
 /// The row's A block is read by column 0 and expanded along the row; the
 /// column's weight block is read by row 0 and expanded down the column.  A K
 /// block's A is 4 pages and its weight 2 pages; both cbs hold two blocks.
-fn prefill_mcast_program(
-    k_blocks: usize,
-    n_tiles: usize,
-    tokens: usize,
-    weight_dtype: &str,
-) -> String {
-    assert_eq!(
-        tokens % 8,
-        0,
-        "{tokens} token tiles do not split over 8 rows"
-    );
-    assert_eq!(
-        n_tiles % 8,
-        0,
-        "{n_tiles} output tiles do not split over 8 columns"
-    );
+fn prefill_mcast_program(k_blocks: usize, n_tiles: usize, tokens: usize, weight_dtype: &str) -> String {
+    assert_eq!(tokens % 8, 0, "{tokens} token tiles do not split over 8 rows");
+    assert_eq!(n_tiles % 8, 0, "{n_tiles} output tiles do not split over 8 columns");
     let per_row = tokens / 8;
     let per_col = n_tiles / 8;
-    assert_eq!(
-        per_row, 4,
-        "the 8-accumulator block is 4 token x 2 output tiles"
-    );
-    assert_eq!(
-        per_col % 2,
-        0,
-        "{per_col} column tiles are not two-tile blocks"
-    );
+    assert_eq!(per_row, 4, "the 8-accumulator block is 4 token x 2 output tiles");
+    assert_eq!(per_col % 2, 0, "{per_col} column tiles are not two-tile blocks");
     let nblocks = per_col / 2;
     // The resident A block is one K chunk: 4 token tiles x k_chunk pages.
     let chunks = 2;
-    assert_eq!(
-        k_blocks % chunks,
-        0,
-        "{k_blocks} K blocks do not split into {chunks} chunks"
-    );
+    assert_eq!(k_blocks % chunks, 0, "{k_blocks} K blocks do not split into {chunks} chunks");
     let chunk_k = k_blocks / chunks;
     let a_pages = per_row * chunk_k;
     let mut text = String::new();
@@ -8377,10 +6928,7 @@ fn prefill_mcast_program(
     };
     w("grid 8,8".into());
     w(format!("%pa = param bf16 {}", tokens * k_blocks * 1024));
-    w(format!(
-        "%pw = param {weight_dtype} {}",
-        n_tiles * k_blocks * 1024
-    ));
+    w(format!("%pw = param {weight_dtype} {}", n_tiles * k_blocks * 1024));
     // The model's activation answer: bf16, packed from the f32 accumulator.
     w(format!("%pc = param bf16 {}", tokens * n_tiles * 1024));
     // One K chunk of this row's A is resident (4 token tiles x chunk_k pages).
@@ -8434,10 +6982,7 @@ fn prefill_mcast_program(
             let global = c * chunk_k + k;
             for p in 0..per_row {
                 w(format!("%asrc{p}_{c}_{k} = add %abp{p} %ko{global}"));
-                w(format!(
-                    "copy 32,32 %ba [{}] = %pa [%asrc{p}_{c}_{k}] cores <0, ..>",
-                    k * per_row + p
-                ));
+                w(format!("copy 32,32 %ba [{}] = %pa [%asrc{p}_{c}_{k}] cores <0, ..>", k * per_row + p));
             }
         }
         w("expand %ba [0] [%apages] <.., ..> from <0, ..>".into());
@@ -8455,49 +7000,29 @@ fn prefill_mcast_program(
             w(format!("    %wpi{j}_{c} = mul %wp{j}_{c} %nkb"));
             w(format!("    %wpk{j}_{c} = add %wpi{j}_{c} %k{c}"));
             w(format!("    %wpkg{j}_{c} = add %wpk{j}_{c} %choff{c}"));
-            w(format!(
-                "    copy 32,32 %bb [{j}] = %pw [%wpkg{j}_{c}] cores <.., 0>"
-            ));
+            w(format!("    copy 32,32 %bb [{j}] = %pw [%wpkg{j}_{c}] cores <.., 0>"));
         }
         w("    expand %bb [0] [%bp2] <.., ..> from <.., 0>".into());
         w(format!("    %arow{c} = mul %k{c} %perrow"));
-        w(format!(
-            "    load {},{} %a{c} = %ba [%arow{c}]",
-            per_row * 32,
-            32
-        ));
+        w(format!("    load {},{} %a{c} = %ba [%arow{c}]", per_row * 32, 32));
         w(format!("    load 32,{} %v{c} = %bb [0]", 2 * 32));
         w(format!("    matmul %acc %a{c} %v{c}"));
         w("  endloop".into());
         if c + 1 < chunks {
             // One published section: the 8 partial pages are the whole block.
-            w(format!(
-                "  store {},{} %bp [0] = %acc",
-                per_row * 32,
-                2 * 32
-            ));
+            w(format!("  store {},{} %bp [0] = %acc", per_row * 32, 2 * 32));
         } else {
             // Final chunk: one pack of the whole block, then the answer pages.
-            w(format!(
-                "  store {},{} %bo [0] = %acc",
-                per_row * 32,
-                2 * 32
-            ));
+            w(format!("  store {},{} %bo [0] = %acc", per_row * 32, 2 * 32));
             w(format!("  %mbase{c} = mul %m0 %ntiles"));
             for p in 0..per_row {
-                w(format!(
-                    "  %pbase{p}_{c} = add %mbase{c} {}",
-                    off(p * n_tiles)
-                ));
+                w(format!("  %pbase{p}_{c} = add %mbase{c} {}", off(p * n_tiles)));
             }
             for p in 0..per_row {
                 for j in 0..2 {
                     w(format!("  %pgn{p}_{j} = add %pbase{p}_{c} %nbase{c}"));
                     w(format!("  %pgj{p}_{j} = add %pgn{p}_{j} {}", off(j)));
-                    w(format!(
-                        "  copy 32,32 %pc [%pgj{p}_{j}] = %bo [{}]",
-                        p * 2 + j
-                    ));
+                    w(format!("  copy 32,32 %pc [%pgj{p}_{j}] = %bo [{}]", p * 2 + j));
                 }
             }
         }
@@ -8513,39 +7038,18 @@ fn the_bfp8_residency_body_uses_the_model_dtypes() {
     let text = prefill_mcast_program(160, 544, 32, "bfp8");
     assert!(text.contains("%pa = param bf16 "), "A is bf16");
     assert!(text.contains("%pw = param bfp8 "), "W is bfp8");
-    assert!(
-        text.contains("%pc = param bf16 "),
-        "the answer page is bf16"
-    );
+    assert!(text.contains("%pc = param bf16 "), "the answer page is bf16");
     assert!(text.contains("%ba = buffer bf16 "), "resident A is bf16");
-    assert!(
-        text.contains("%bp = buffer bf16 "),
-        "the chunk partials are bf16"
-    );
+    assert!(text.contains("%bp = buffer bf16 "), "the chunk partials are bf16");
     assert!(text.contains("%bo = buffer bf16 "), "the pack page is bf16");
-    assert!(
-        text.contains("%bb = buffer bfp8 32,128"),
-        "W is two K blocks deep"
-    );
-    assert!(
-        text.contains("%acc = acc f32 128,64"),
-        "one 8-tile f32 output block (4 token x 2 output tiles)"
-    );
-    assert!(
-        !text.contains("acc f32 32,32"),
-        "the 8 tiles are one section"
-    );
+    assert!(text.contains("%bb = buffer bfp8 32,128"), "W is two K blocks deep");
+    assert!(text.contains("%acc = acc f32 128,64"), "one 8-tile f32 output block (4 token x 2 output tiles)");
+    assert!(!text.contains("acc f32 32,32"), "the 8 tiles are one section");
     for forbidden in ["acc bf16", "param f32", "buffer f32", "buffer tf32"] {
         assert!(!text.contains(forbidden), "no {forbidden:?} element");
     }
-    assert!(
-        text.contains("expand %ba [0] [%apages] <.., ..> from <0, ..>"),
-        "A is row-multicast"
-    );
-    assert!(
-        text.contains("expand %bb [0] [%bp2] <.., ..> from <.., 0>"),
-        "W is column-multicast"
-    );
+    assert!(text.contains("expand %ba [0] [%apages] <.., ..> from <0, ..>"), "A is row-multicast");
+    assert!(text.contains("expand %bb [0] [%bp2] <.., ..> from <.., 0>"), "W is column-multicast");
 }
 
 #[test]
@@ -8555,19 +7059,13 @@ fn the_bfp8_prefill_mcast_body_compiles() {
     let text = prefill_mcast_program(160, 544, 32, "bfp8");
     let lib = library();
     let compile: Symbol<Compile> = unsafe { lib.get(b"ttCompile\0") }.expect("ttCompile");
-    let unload: Symbol<ModuleUnload> =
-        unsafe { lib.get(b"ttModuleUnload\0") }.expect("ttModuleUnload");
+    let unload: Symbol<ModuleUnload> = unsafe { lib.get(b"ttModuleUnload\0") }.expect("ttModuleUnload");
     let free: Symbol<Free> = unsafe { lib.get(b"ttFree\0") }.expect("ttFree");
     let mut module: *mut c_void = std::ptr::null_mut();
     let mut err: *mut c_char = std::ptr::null_mut();
     let code = unsafe { compile(text.as_ptr().cast(), text.len(), &mut module, &mut err) };
     assert_eq!(code, TT_OK, "compile: {}", take_error(&free, err));
-    assert_eq!(
-        unsafe { unload(module, &mut err) },
-        TT_OK,
-        "unload: {}",
-        take_error(&free, err)
-    );
+    assert_eq!(unsafe { unload(module, &mut err) }, TT_OK, "unload: {}", take_error(&free, err));
 }
 
 #[test]
@@ -8595,30 +7093,12 @@ fn the_bfp8_residency_prefill_runs_on_the_card() {
     let launches = 3;
 
     let program = prefill_mcast_program(KT, NT, TOK, "bfp8");
-    let (out_bfp8, t_bfp8) = run_kernel_launches(
-        &program,
-        &[],
-        &[&a_pages, &w_bfp8],
-        &[],
-        out_bytes,
-        launches,
-    );
+    let (out_bfp8, t_bfp8) = run_kernel_launches(&program, &[], &[&a_pages, &w_bfp8], &[], out_bytes, launches);
     let per = t_bfp8.as_secs_f64() / launches as f64;
-    eprintln!(
-        "residency prefill bfp8 ({M} x {N} x {K}, 8x8, chunked A): {:.3} ms, {:.3} TFLOP/s",
-        per * 1e3,
-        flops / per / 1e12
-    );
+    eprintln!("residency prefill bfp8 ({M} x {N} x {K}, 8x8, chunked A): {:.3} ms, {:.3} TFLOP/s", per * 1e3, flops / per / 1e12);
 
     let program16 = prefill_mcast_program(KT, NT, TOK, "bf16");
-    let (out_bf16, t_bf16) = run_kernel_launches(
-        &program16,
-        &[],
-        &[&a_pages, &w_bf16],
-        &[],
-        out_bytes,
-        launches,
-    );
+    let (out_bf16, t_bf16) = run_kernel_launches(&program16, &[], &[&a_pages, &w_bf16], &[], out_bytes, launches);
     let per16 = t_bf16.as_secs_f64() / launches as f64;
     let count = TOK * NT * 1024;
     let mut peak = 0f32;
@@ -8636,11 +7116,7 @@ fn the_bfp8_residency_prefill_runs_on_the_card() {
         per16 * 1e3,
         flops / per16 / 1e12,
         worst / peak,
-        if worst / peak <= 1e-2 {
-            "inside"
-        } else {
-            "OUTSIDE"
-        }
+        if worst / peak <= 1e-2 { "inside" } else { "OUTSIDE" }
     );
 }
 
@@ -8671,30 +7147,16 @@ fn the_residency_first_launch() {
     let host = std::time::Instant::now();
     let w_bfp8 = bfp8_w_pages_n_major(N, KT, weight);
     let w_bf16 = bf16_w_pages_n_major(N, KT, weight);
-    eprintln!(
-        "host weight pages: {:.3} s ({} + {} bytes)",
-        host.elapsed().as_secs_f64(),
-        w_bfp8.len(),
-        w_bf16.len()
-    );
+    eprintln!("host weight pages: {:.3} s ({} + {} bytes)", host.elapsed().as_secs_f64(), w_bfp8.len(), w_bf16.len());
     let host = std::time::Instant::now();
     let a: Vec<f32> = (0..M * K).map(|i| wave(i / K, i % K)).collect();
     let a_pages = pack_bf16_rows(&a, M, KT);
-    eprintln!(
-        "host activation pages: {:.3} s ({} bytes)",
-        host.elapsed().as_secs_f64(),
-        a_pages.len()
-    );
+    eprintln!("host activation pages: {:.3} s ({} bytes)", host.elapsed().as_secs_f64(), a_pages.len());
 
     let host = std::time::Instant::now();
     let program = prefill_mcast_program(KT, NT, TOK, "bfp8");
     let program16 = prefill_mcast_program(KT, NT, TOK, "bf16");
-    eprintln!(
-        "host program text: {:.3} s ({} + {} bytes)",
-        host.elapsed().as_secs_f64(),
-        program.len(),
-        program16.len()
-    );
+    eprintln!("host program text: {:.3} s ({} + {} bytes)", host.elapsed().as_secs_f64(), program.len(), program16.len());
 
     let lib = library();
     let compile: Symbol<Compile> = unsafe { lib.get(b"ttCompile\0") }.expect("ttCompile");
@@ -8707,28 +7169,14 @@ fn the_residency_first_launch() {
     let host = std::time::Instant::now();
     let mut module: *mut c_void = std::ptr::null_mut();
     assert_eq!(
-        unsafe {
-            compile(
-                program.as_ptr().cast(),
-                program.len(),
-                &mut module,
-                &mut err,
-            )
-        },
+        unsafe { compile(program.as_ptr().cast(), program.len(), &mut module, &mut err,) },
         TT_OK,
         "compile bfp8: {}",
         take_error(&free, err)
     );
     let mut module16: *mut c_void = std::ptr::null_mut();
     assert_eq!(
-        unsafe {
-            compile(
-                program16.as_ptr().cast(),
-                program16.len(),
-                &mut module16,
-                &mut err,
-            )
-        },
+        unsafe { compile(program16.as_ptr().cast(), program16.len(), &mut module16, &mut err,) },
         TT_OK,
         "compile bf16: {}",
         take_error(&free, err)
@@ -8740,42 +7188,14 @@ fn the_residency_first_launch() {
     open_device();
     let out_bytes = TOK * NT * 1024 * 2;
     let mut a_at = 0u64;
-    assert_eq!(
-        unsafe { alloc(a_pages.len(), 2048, &mut a_at, &mut err) },
-        TT_OK,
-        "alloc A: {}",
-        take_error(&free, err)
-    );
-    assert_eq!(
-        unsafe { h2d(a_at, a_pages.as_ptr(), a_pages.len(), &mut err) },
-        TT_OK,
-        "upload A: {}",
-        take_error(&free, err)
-    );
+    assert_eq!(unsafe { alloc(a_pages.len(), 2048, &mut a_at, &mut err) }, TT_OK, "alloc A: {}", take_error(&free, err));
+    assert_eq!(unsafe { h2d(a_at, a_pages.as_ptr(), a_pages.len(), &mut err) }, TT_OK, "upload A: {}", take_error(&free, err));
     let mut w_at = 0u64;
-    assert_eq!(
-        unsafe { alloc(w_bfp8.len(), 1088, &mut w_at, &mut err) },
-        TT_OK,
-        "alloc W: {}",
-        take_error(&free, err)
-    );
-    assert_eq!(
-        unsafe { h2d(w_at, w_bfp8.as_ptr(), w_bfp8.len(), &mut err) },
-        TT_OK,
-        "upload W: {}",
-        take_error(&free, err)
-    );
+    assert_eq!(unsafe { alloc(w_bfp8.len(), 1088, &mut w_at, &mut err) }, TT_OK, "alloc W: {}", take_error(&free, err));
+    assert_eq!(unsafe { h2d(w_at, w_bfp8.as_ptr(), w_bfp8.len(), &mut err) }, TT_OK, "upload W: {}", take_error(&free, err));
     let mut out_at = 0u64;
-    assert_eq!(
-        unsafe { alloc(out_bytes, 2048, &mut out_at, &mut err) },
-        TT_OK,
-        "alloc out: {}",
-        take_error(&free, err)
-    );
-    eprintln!(
-        "device open + uploads: {:.3} s",
-        host.elapsed().as_secs_f64()
-    );
+    assert_eq!(unsafe { alloc(out_bytes, 2048, &mut out_at, &mut err) }, TT_OK, "alloc out: {}", take_error(&free, err));
+    eprintln!("device open + uploads: {:.3} s", host.elapsed().as_secs_f64());
     let params = [a_at, w_at, out_at];
 
     let host = std::time::Instant::now();
@@ -8794,27 +7214,13 @@ fn the_residency_first_launch() {
         assert_eq!(code, TT_OK, "launch: {}", take_error(&free, err));
     }
     let per = timed.as_secs_f64() / launches as f64;
-    eprintln!(
-        "residency bfp8: {:.3} ms, {:.3} TFLOP/s",
-        per * 1e3,
-        flops / per / 1e12
-    );
+    eprintln!("residency bfp8: {:.3} ms, {:.3} TFLOP/s", per * 1e3, flops / per / 1e12);
 
     let mut back = vec![0u8; out_bytes];
-    assert_eq!(
-        unsafe { d2h(back.as_mut_ptr(), out_at, out_bytes, &mut err) },
-        TT_OK,
-        "download: {}",
-        take_error(&free, err)
-    );
+    assert_eq!(unsafe { d2h(back.as_mut_ptr(), out_at, out_bytes, &mut err) }, TT_OK, "download: {}", take_error(&free, err));
     // The bf16-weight control on the same body and shape.
     let mut w16_at = 0u64;
-    assert_eq!(
-        unsafe { alloc(w_bf16.len(), 2048, &mut w16_at, &mut err) },
-        TT_OK,
-        "alloc W bf16: {}",
-        take_error(&free, err)
-    );
+    assert_eq!(unsafe { alloc(w_bf16.len(), 2048, &mut w16_at, &mut err) }, TT_OK, "alloc W bf16: {}", take_error(&free, err));
     assert_eq!(
         unsafe { h2d(w16_at, w_bf16.as_ptr(), w_bf16.len(), &mut err) },
         TT_OK,
@@ -8851,19 +7257,13 @@ fn the_residency_first_launch() {
         per16 * 1e3,
         flops / per16 / 1e12,
         worst / peak,
-        if worst / peak <= 1e-2 {
-            "inside"
-        } else {
-            "OUTSIDE"
-        }
+        if worst / peak <= 1e-2 { "inside" } else { "OUTSIDE" }
     );
 }
 
 #[test]
 fn a_bfp8_tile_round_trips_through_its_page() {
-    let w: Vec<f32> = (0..1024)
-        .map(|i| (((i * 104729) % 4001) as f32 * 0.001 - 2.0) * 0.03)
-        .collect();
+    let w: Vec<f32> = (0..1024).map(|i| (((i * 104729) % 4001) as f32 * 0.001 - 2.0) * 0.03).collect();
     let page = pack_bfp8_tile(&w);
     assert_eq!(page.len(), 1088);
     let read = unpack_bfp8_tile(&page);
@@ -8936,18 +7336,9 @@ fn a_bfp8_ffn_gate_projection_is_inside_the_tensor_budget() {
     }
 
     let program = mcast_bmm_tiled(1, 1, 8, 1, 1, 1, 1)
-        .replace(
-            "%pa = param bf16 16384",
-            &format!("%pa = param bf16 {}", M * COLS),
-        )
-        .replace(
-            "%pw = param bf16 245760",
-            &format!("%pw = param bf16 {}", ROWS * COLS),
-        )
-        .replace(
-            "%pc = param bf16 245760",
-            &format!("%pc = param f32 {}", M * ROWS),
-        )
+        .replace("%pa = param bf16 16384", &format!("%pa = param bf16 {}", M * COLS))
+        .replace("%pw = param bf16 245760", &format!("%pw = param bf16 {}", ROWS * COLS))
+        .replace("%pc = param bf16 245760", &format!("%pc = param f32 {}", M * ROWS))
         // A 32-bit accumulator: the product's error is then the page's, not
         // the 16-bit accumulator's rounding over 160 k blocks.
         .replace("%acc = acc bf16", "%acc = acc f32")
@@ -8955,32 +7346,14 @@ fn a_bfp8_ffn_gate_projection_is_inside_the_tensor_budget() {
         .replace("%interm = buffer bf16", "%interm = buffer f32")
         .replace("%bc = buffer bf16", "%bc = buffer f32");
     let bfp8_program = program
-        .replace(
-            &format!("%pw = param bf16 {}", ROWS * COLS),
-            &format!("%pw = param bfp8 {}", ROWS * COLS),
-        )
+        .replace(&format!("%pw = param bf16 {}", ROWS * COLS), &format!("%pw = param bfp8 {}", ROWS * COLS))
         .replace("%bb = buffer bf16", "%bb = buffer bfp8");
     let scalars = [12u64, 10, KT as u64, NCOLS];
     let out_bytes = M * ROWS * 4;
-    let bf16_out =
-        run_kernel_launches(&program, &scalars, &[&a_pages, &w_bf16], &[], out_bytes, 1).0;
-    let bfp8_out = run_kernel_launches(
-        &bfp8_program,
-        &scalars,
-        &[&a_pages, &w_bfp8],
-        &[],
-        out_bytes,
-        1,
-    )
-    .0;
-    let got_bf16: Vec<f32> = bf16_out
-        .chunks_exact(4)
-        .map(|c| f32::from_le_bytes(c.try_into().unwrap()))
-        .collect();
-    let got_bfp8: Vec<f32> = bfp8_out
-        .chunks_exact(4)
-        .map(|c| f32::from_le_bytes(c.try_into().unwrap()))
-        .collect();
+    let bf16_out = run_kernel_launches(&program, &scalars, &[&a_pages, &w_bf16], &[], out_bytes, 1).0;
+    let bfp8_out = run_kernel_launches(&bfp8_program, &scalars, &[&a_pages, &w_bfp8], &[], out_bytes, 1).0;
+    let got_bf16: Vec<f32> = bf16_out.chunks_exact(4).map(|c| f32::from_le_bytes(c.try_into().unwrap())).collect();
+    let got_bfp8: Vec<f32> = bfp8_out.chunks_exact(4).map(|c| f32::from_le_bytes(c.try_into().unwrap())).collect();
     // The output is one page per tile, `m_tile * ncols + n_tile`; each page is
     // in L1 face order, so `tile_rc` names the logical element.
     let mut exact = vec![0f64; M * ROWS];
@@ -9015,9 +7388,7 @@ fn a_bfp8_ffn_gate_projection_is_inside_the_tensor_budget() {
     let (ri, ni) = tile_rc(at % 1024);
     let (r, n) = ((page / 12) * 32 + ri, (page % 12) * 32 + ni);
     let rel = worst_bfp8 / peak;
-    let worst_bf16 = (0..M * ROWS)
-        .map(|i| (f64::from(got_bf16[i]) - exact[i]).abs())
-        .fold(0f64, f64::max);
+    let worst_bf16 = (0..M * ROWS).map(|i| (f64::from(got_bf16[i]) - exact[i]).abs()).fold(0f64, f64::max);
     eprintln!(
         "bfp8 ffn_gate ({M} x {ROWS} x {COLS}): worst |err| {worst_bfp8:.3e} of peak {peak:.3e} \
          (worst/peak {rel:.3e}) at ({r}, {n}); bfp8-vs-bf16 worst |diff| {worst_diff:.3e} \
@@ -9026,10 +7397,7 @@ fn a_bfp8_ffn_gate_projection_is_inside_the_tensor_budget() {
         worst_bf16 / peak,
         if rel <= 1e-2 { "inside" } else { "OUTSIDE" }
     );
-    assert!(
-        rel <= 1e-2,
-        "bfp8 ffn_gate row {r} column {n}: worst |err| {worst_bfp8:.3e} of peak {peak:.3e} is {rel:.3e} > 1e-2"
-    );
+    assert!(rel <= 1e-2, "bfp8 ffn_gate row {r} column {n}: worst |err| {worst_bfp8:.3e} of peak {peak:.3e} is {rel:.3e} > 1e-2");
 }
 
 /// The prefill projection `1024 x 17408 x 5120` on the card, the same kernel
@@ -9053,23 +7421,11 @@ fn a_bfp8_prefill_projection_runs_beside_bf16() {
     let w_bfp8 = bfp8_weight_pages_streaming(N, KT, weight);
 
     let program = mcast_bmm_tiled(4, 4, 8, 2, 2, 1, 17)
-        .replace(
-            "%pa = param bf16 16384",
-            &format!("%pa = param bf16 {}", M * K),
-        )
-        .replace(
-            "%pw = param bf16 245760",
-            &format!("%pw = param bf16 {}", N * K),
-        )
-        .replace(
-            "%pc = param bf16 245760",
-            &format!("%pc = param bf16 {}", M * N),
-        );
+        .replace("%pa = param bf16 16384", &format!("%pa = param bf16 {}", M * K))
+        .replace("%pw = param bf16 245760", &format!("%pw = param bf16 {}", N * K))
+        .replace("%pc = param bf16 245760", &format!("%pc = param bf16 {}", M * N));
     let bfp8_program = program
-        .replace(
-            &format!("%pw = param bf16 {}", N * K),
-            &format!("%pw = param bfp8 {}", N * K),
-        )
+        .replace(&format!("%pw = param bf16 {}", N * K), &format!("%pw = param bfp8 {}", N * K))
         .replace("%bb = buffer bf16", "%bb = buffer bfp8");
     let scalars = [8u64, 8, KT as u64, (N / 32) as u64];
     let out_bytes = M * N * 2;
@@ -9079,28 +7435,11 @@ fn a_bfp8_prefill_projection_runs_beside_bf16() {
     let mut bf16 = Vec::new();
     let mut bfp8 = Vec::new();
     for round in 0..2 {
-        let (_, t) = run_kernel_launches(
-            &program,
-            &scalars,
-            &[&a_pages, &w_bf16],
-            &[],
-            out_bytes,
-            launches,
-        );
+        let (_, t) = run_kernel_launches(&program, &scalars, &[&a_pages, &w_bf16], &[], out_bytes, launches);
         bf16.push(t);
-        let (_, t) = run_kernel_launches(
-            &bfp8_program,
-            &scalars,
-            &[&a_pages, &w_bfp8],
-            &[],
-            out_bytes,
-            launches,
-        );
+        let (_, t) = run_kernel_launches(&bfp8_program, &scalars, &[&a_pages, &w_bfp8], &[], out_bytes, launches);
         bfp8.push(t);
-        eprintln!(
-            "round {round}: bf16 {:?} / bfp8 {:?}",
-            bf16[round], bfp8[round]
-        );
+        eprintln!("round {round}: bf16 {:?} / bfp8 {:?}", bf16[round], bfp8[round]);
     }
     let t_bf16 = *bf16.iter().min().expect("a bf16 launch");
     let t_bfp8 = *bfp8.iter().min().expect("a bfp8 launch");
@@ -9128,7 +7467,7 @@ fn a_bfp8_prefill_projection_runs_beside_bf16() {
 /// The card-proven group-4 prefill body with its Q4_0 -> SFPU dequant chain
 /// swapped for a bfp8 weight page the unpacker expands. Same band grid
 /// (`band::extent(68) = 12x6`), same group-4 token accumulators, same f32
-/// `Dst`, same epilogue and token-major answer pages; only the weight operand
+/// `DstId`, same epilogue and token-major answer pages; only the weight operand
 /// changed. The bf16-weight run is the no-dequant control at the same shape.
 #[test]
 #[ignore]
@@ -9156,47 +7495,19 @@ fn a_bfp8_prefill_body_drops_the_dequant_chain() {
     let flops = 2.0 * (M * N * K) as f64;
     let group = 4;
 
-    let bfp8_programs: Vec<String> = (0..8)
-        .map(|f| prefill_no_dequant_program(KT, NT, f, TOK, 1, group, "bfp8"))
-        .collect();
+    let bfp8_programs: Vec<String> = (0..8).map(|f| prefill_no_dequant_program(KT, NT, f, TOK, 1, group, "bfp8")).collect();
     // Warm the clocks and the DRAM path with one launch of the same body
     // before the timed field programs; the 35.842 ms baseline was timed after
     // its per-token reference had already warmed the card.
     let warm = prefill_no_dequant_program(KT, NT, 0, TOK, 1, 1, "bfp8");
-    let _ = run_field_programs(
-        &[warm],
-        &[&a_pages, &w_bfp8],
-        &[2048, 1088],
-        out_bytes,
-        4096,
-    );
-    let (out_bfp8_a, wall_a) = run_field_programs(
-        &bfp8_programs,
-        &[&a_pages, &w_bfp8],
-        &[2048, 1088],
-        out_bytes,
-        4096,
-    );
+    let _ = run_field_programs(&[warm], &[&a_pages, &w_bfp8], &[2048, 1088], out_bytes, 4096);
+    let (out_bfp8_a, wall_a) = run_field_programs(&bfp8_programs, &[&a_pages, &w_bfp8], &[2048, 1088], out_bytes, 4096);
 
-    let bf16_programs: Vec<String> = (0..8)
-        .map(|f| prefill_no_dequant_program(KT, NT, f, TOK, 1, group, "bf16"))
-        .collect();
-    let (out_bf16, wall_bf16) = run_field_programs(
-        &bf16_programs,
-        &[&a_pages, &w_bf16],
-        &[2048, 2048],
-        out_bytes,
-        4096,
-    );
+    let bf16_programs: Vec<String> = (0..8).map(|f| prefill_no_dequant_program(KT, NT, f, TOK, 1, group, "bf16")).collect();
+    let (out_bf16, wall_bf16) = run_field_programs(&bf16_programs, &[&a_pages, &w_bf16], &[2048, 2048], out_bytes, 4096);
     // A second bfp8 round after the bf16 control: report the warmer of the
     // two, so a first-round clock/install cost cannot be read as the format's.
-    let (out_bfp8_b, wall_b) = run_field_programs(
-        &bfp8_programs,
-        &[&a_pages, &w_bfp8],
-        &[2048, 1088],
-        out_bytes,
-        4096,
-    );
+    let (out_bfp8_b, wall_b) = run_field_programs(&bfp8_programs, &[&a_pages, &w_bfp8], &[2048, 1088], out_bytes, 4096);
     let (out_bfp8, wall) = if wall_b < wall_a {
         (out_bfp8_b, wall_b)
     } else {
@@ -9211,14 +7522,8 @@ fn a_bfp8_prefill_body_drops_the_dequant_chain() {
         flops / wall.as_secs_f64() / 1e12,
         35.842 / (wall.as_secs_f64() * 1e3)
     );
-    let bf16: Vec<f32> = out_bf16
-        .chunks_exact(4)
-        .map(|c| f32::from_le_bytes(c.try_into().unwrap()))
-        .collect();
-    let bfp8: Vec<f32> = out_bfp8
-        .chunks_exact(4)
-        .map(|c| f32::from_le_bytes(c.try_into().unwrap()))
-        .collect();
+    let bf16: Vec<f32> = out_bf16.chunks_exact(4).map(|c| f32::from_le_bytes(c.try_into().unwrap())).collect();
+    let bfp8: Vec<f32> = out_bfp8.chunks_exact(4).map(|c| f32::from_le_bytes(c.try_into().unwrap())).collect();
     let peak = bf16.iter().fold(0f32, |m, v| m.max(v.abs()));
     let (mut worst, mut at) = (0f32, 0usize);
     for (i, (x, y)) in bfp8.iter().zip(&bf16).enumerate() {
@@ -9237,11 +7542,7 @@ fn a_bfp8_prefill_body_drops_the_dequant_chain() {
         worst / peak,
         page / NT,
         page % NT,
-        if worst / peak <= 1e-2 {
-            "inside"
-        } else {
-            "OUTSIDE"
-        },
+        if worst / peak <= 1e-2 { "inside" } else { "OUTSIDE" },
         wall_bf16.as_secs_f64() * 1e3,
         flops / wall_bf16.as_secs_f64() / 1e12,
     );
@@ -9249,13 +7550,7 @@ fn a_bfp8_prefill_body_drops_the_dequant_chain() {
     // The same body with one token tile per group: the field-0 pages must be
     // bit for bit the group-4 body's.
     let per_token = prefill_no_dequant_program(KT, NT, 0, TOK, 1, 1, "bfp8");
-    let (out_g1, _) = run_field_programs(
-        &[per_token],
-        &[&a_pages, &w_bfp8],
-        &[2048, 1088],
-        out_bytes,
-        4096,
-    );
+    let (out_g1, _) = run_field_programs(&[per_token], &[&a_pages, &w_bfp8], &[2048, 1088], out_bytes, 4096);
     let mut differ = 0usize;
     for m in 0..TOK {
         for n in (0..NT).step_by(8) {
@@ -9267,10 +7562,7 @@ fn a_bfp8_prefill_body_drops_the_dequant_chain() {
             }
         }
     }
-    eprintln!(
-        "group-4 vs one token per group, field 0: {differ} of {} pages differ",
-        TOK * NT / 8
-    );
+    eprintln!("group-4 vs one token per group, field 0: {differ} of {} pages differ", TOK * NT / 8);
     assert_eq!(differ, 0, "the group-4 body changed a field-0 page");
 }
 /// A `bfp8` weight page and a `bf16` activation tile through the Matrix Unit,
@@ -9308,9 +7600,7 @@ copy 32,32 %pc [0] = %bc [0]
         .map(|i| (((i * 7919) % 2001) as f32 * 0.001 - 1.0) * 0.25)
         .map(|v| f32::from_bits((v.to_bits() >> 16) << 16))
         .collect();
-    let w: Vec<f32> = (0..1024)
-        .map(|i| (((i * 104729) % 4001) as f32 * 0.001 - 2.0) * 0.03)
-        .collect();
+    let w: Vec<f32> = (0..1024).map(|i| (((i * 104729) % 4001) as f32 * 0.001 - 2.0) * 0.03).collect();
     let w_page = pack_bfp8_tile(&w);
     let w_read = unpack_bfp8_tile(&w_page);
     // `a` and `w` are row-major matrices; the page is the Matrix Unit's face
@@ -9324,30 +7614,21 @@ copy 32,32 %pc [0] = %bc [0]
         .collect();
     let want = tile_matmul(&a_l1, &w_l1);
     let out = run_kernel_tensors(PROGRAM, &[&pack_bf16(&tilize_tile(&a)), &w_page], 1024 * 4);
-    let got: Vec<f32> = out
-        .chunks_exact(4)
-        .map(|c| f32::from_le_bytes(c.try_into().unwrap()))
-        .collect();
+    let got: Vec<f32> = out.chunks_exact(4).map(|c| f32::from_le_bytes(c.try_into().unwrap())).collect();
     let peak = want.iter().fold(0f32, |m, v| m.max(v.abs()));
     let mut worst = 0f32;
     for (i, (x, y)) in got.iter().zip(&want).enumerate() {
         let err = (x - y).abs();
         worst = worst.max(err);
         let (row, column) = tile_rc(i);
-        assert!(
-            err <= 1e-3 * peak.max(1.0),
-            "({row}, {column}): {x} for {y}, error {err} of peak {peak}"
-        );
+        assert!(err <= 1e-3 * peak.max(1.0), "({row}, {column}): {x} for {y}, error {err} of peak {peak}");
     }
-    eprintln!(
-        "bfp8 x bf16 tile: worst |err| {worst:.3e}, peak {peak:.3e}, worst/peak {:.3e}",
-        worst / peak
-    );
+    eprintln!("bfp8 x bf16 tile: worst |err| {worst:.3e}, peak {peak:.3e}, worst/peak {:.3e}", worst / peak);
 }
 
-/// `copy` reads an accumulator's spill page back into `Dst`.
+/// `copy` reads an accumulator's spill page back into `DstId`.
 ///
-/// tt-metal keeps an output block larger than the `Dst` sub-block by spilling
+/// tt-metal keeps an output block larger than the `DstId` sub-block by spilling
 /// the sub-block's partial sums to an L1 page and reloading them before the
 /// next k block's matmuls (`bmm_large_block_zm.cpp:60-120`: `pack_tile(i,
 /// c_24)`, then `copy_tile(c_24, i, i)`). The IR spells both with `copy`, the
@@ -9400,18 +7681,11 @@ copy 32,32 %pc [0] = %bo [0]
     let a = pack_bf16(&tilize_tile(&a_values));
     let b = pack_bf16(&tilize_tile(&b_values));
     let out = run_kernel_launches(PROGRAM, &[], &[&a, &b], &[2048, 2048], 32 * 32 * 4, 1).0;
-    let got: Vec<f32> = out
-        .chunks_exact(4)
-        .map(|c| f32::from_le_bytes(c.try_into().unwrap()))
-        .collect();
+    let got: Vec<f32> = out.chunks_exact(4).map(|c| f32::from_le_bytes(c.try_into().unwrap())).collect();
     for i in 0..32 {
         for j in 0..32 {
             let want = (TRIPS * 32 * (i + 1) * (j + 1)) as f32;
-            assert_eq!(
-                got[tile_index(i, j)],
-                want,
-                "lane ({i}, {j}) after {TRIPS} spills and reloads"
-            );
+            assert_eq!(got[tile_index(i, j)], want, "lane ({i}, {j}) after {TRIPS} spills and reloads");
         }
     }
 }
@@ -9432,19 +7706,9 @@ fn a_tt_metal_kernel_matmuls_one_band() {
     const OBH: u32 = 4;
     const OBW: u32 = 4;
     const KB: u32 = 2;
-    let kblocks: u32 = std::env::var("SKAM_KBLOCKS")
-        .ok()
-        .and_then(|v| v.parse().ok())
-        .unwrap_or(4);
-    assert!(
-        kblocks >= 2,
-        "a peeled-first/epilogue program has no meaning for fewer than two k blocks (SKAM_KBLOCKS={kblocks})"
-    );
-    let (m, n, k) = (
-        32 * OBH as usize,
-        32 * OBW as usize,
-        32 * KB as usize * kblocks as usize,
-    );
+    let kblocks: u32 = std::env::var("SKAM_KBLOCKS").ok().and_then(|v| v.parse().ok()).unwrap_or(4);
+    assert!(kblocks >= 2, "a peeled-first/epilogue program has no meaning for fewer than two k blocks (SKAM_KBLOCKS={kblocks})");
+    let (m, n, k) = (32 * OBH as usize, 32 * OBW as usize, 32 * KB as usize * kblocks as usize);
     let kt = k / 32;
 
     const ONE_BF16: [u8; 2] = 0x3F80u16.to_le_bytes();
@@ -9463,24 +7727,12 @@ fn a_tt_metal_kernel_matmuls_one_band() {
     let expected = 32.0 * (1..=kt).map(|j| j as f32).sum::<f32>();
 
     let program = include_str!("../programs/tt_metal_bmm.ir")
-        .replace(
-            "%pa = param bf16 16384",
-            &format!("%pa = param bf16 {}", m * k),
-        )
-        .replace(
-            "%pw = param bf16 245760",
-            &format!("%pw = param bf16 {}", n * k),
-        )
-        .replace(
-            "%pc = param f32 245760",
-            &format!("%pc = param f32 {}", m * n),
-        );
+        .replace("%pa = param bf16 16384", &format!("%pa = param bf16 {}", m * k))
+        .replace("%pw = param bf16 245760", &format!("%pw = param bf16 {}", n * k))
+        .replace("%pc = param f32 245760", &format!("%pc = param f32 {}", m * n));
     let scalars = [1u64, 1u64, kt as u64, (n / 32) as u64];
     let out = run_kernel_launches(&program, &scalars, &[&a, &b], &[2048, 2048], m * n * 4, 1).0;
-    let got: Vec<f32> = out
-        .chunks_exact(4)
-        .map(|c| f32::from_le_bytes(c.try_into().unwrap()))
-        .collect();
+    let got: Vec<f32> = out.chunks_exact(4).map(|c| f32::from_le_bytes(c.try_into().unwrap())).collect();
     for (row, column) in (0..m).flat_map(|r| (0..n).map(move |c| (r, c))) {
         assert_eq!(got[row * n + column], expected, "({row}, {column})");
     }
@@ -9501,29 +7753,15 @@ fn a_tt_metal_kernel_matmuls_one_band() {
 /// and `out` are one out block each
 /// (`matmul_multicore_reuse_mcast_2d_program_factory.cpp:417-434`).
 #[allow(clippy::too_many_arguments)]
-fn mcast_bmm_tiled(
-    obh: u32,
-    obw: u32,
-    kb: u32,
-    sbh: u32,
-    sbw: u32,
-    nobh: u32,
-    nobw: u32,
-) -> String {
+fn mcast_bmm_tiled(obh: u32, obw: u32, kb: u32, sbh: u32, sbw: u32, nobh: u32, nobw: u32) -> String {
     let (nisub, njsub) = (obh / sbh, obw / sbw);
     let (pm, pn) = (obh * nobh, obw * nobw);
     // `SKAM_DEPTH` deepens the operand cbs, to tell a depth/credit deadlock
     // from a protocol one; tt-metal's two is the default.
-    let depth: u32 = std::env::var("SKAM_DEPTH")
-        .ok()
-        .and_then(|v| v.parse().ok())
-        .unwrap_or(2);
+    let depth: u32 = std::env::var("SKAM_DEPTH").ok().and_then(|v| v.parse().ok()).unwrap_or(2);
     let (a_cb, b_cb) = (depth * obh * kb, depth * obw * kb);
     // `SKAM_ODEPTH` deepens the output cbs the same way.
-    let od: u32 = std::env::var("SKAM_ODEPTH")
-        .ok()
-        .and_then(|v| v.parse().ok())
-        .unwrap_or(1);
+    let od: u32 = std::env::var("SKAM_ODEPTH").ok().and_then(|v| v.parse().ok()).unwrap_or(1);
     // tt-metal's `intermed0` is one out block. The middle k blocks add their
     // partial into it with the packer's L1 accumulate (`store ... += %acc`), so
     // there is one generation of pages, not a ping-pong.
@@ -9537,60 +7775,24 @@ fn mcast_bmm_tiled(
         .replace("%obh = const i32 2", &format!("%obh = const i32 {obh}"))
         .replace("%obw = const i32 4", &format!("%obw = const i32 {obw}"))
         .replace("%kb = const i32 4", &format!("%kb = const i32 {kb}"))
-        .replace(
-            "%depth = const i32 2",
-            &format!("%depth = const i32 {depth}"),
-        )
+        .replace("%depth = const i32 2", &format!("%depth = const i32 {depth}"))
         .replace("%sbh = const i32 2", &format!("%sbh = const i32 {sbh}"))
         .replace("%sbw = const i32 4", &format!("%sbw = const i32 {sbw}"))
-        .replace(
-            "%nisub = const i32 1",
-            &format!("%nisub = const i32 {nisub}"),
-        )
-        .replace(
-            "%njsub = const i32 1",
-            &format!("%njsub = const i32 {njsub}"),
-        )
+        .replace("%nisub = const i32 1", &format!("%nisub = const i32 {nisub}"))
+        .replace("%njsub = const i32 1", &format!("%njsub = const i32 {njsub}"))
         .replace("%nobh = const i32 1", &format!("%nobh = const i32 {nobh}"))
         .replace("%nobw = const i32 1", &format!("%nobw = const i32 {nobw}"))
-        .replace(
-            "%apages = const i32 8",
-            &format!("%apages = const i32 {}", obh * kb),
-        )
-        .replace(
-            "%bpages = const i32 16",
-            &format!("%bpages = const i32 {}", obw * kb),
-        )
-        .replace(
-            "%ba = buffer bf16 32,512",
-            &format!("%ba = buffer bf16 32,{}", 32 * a_cb),
-        )
-        .replace(
-            "%bb = buffer bf16 32,1024",
-            &format!("%bb = buffer bf16 32,{}", 32 * b_cb),
-        )
-        .replace(
-            "%interm = buffer bf16 32,256",
-            &format!("%interm = buffer bf16 32,{}", 32 * in_pages),
-        )
-        .replace(
-            "%bc = buffer bf16 32,256",
-            &format!("%bc = buffer bf16 32,{}", 32 * out_block * od),
-        )
-        .replace(
-            "%acc = acc bf16 64,128",
-            &format!("%acc = acc bf16 {ah},{aw}"),
-        )
-        .replace(
-            "store 64,128 %acc = %zero",
-            &format!("store {ah},{aw} %acc = %zero"),
-        )
+        .replace("%apages = const i32 8", &format!("%apages = const i32 {}", obh * kb))
+        .replace("%bpages = const i32 16", &format!("%bpages = const i32 {}", obw * kb))
+        .replace("%ba = buffer bf16 32,512", &format!("%ba = buffer bf16 32,{}", 32 * a_cb))
+        .replace("%bb = buffer bf16 32,1024", &format!("%bb = buffer bf16 32,{}", 32 * b_cb))
+        .replace("%interm = buffer bf16 32,256", &format!("%interm = buffer bf16 32,{}", 32 * in_pages))
+        .replace("%bc = buffer bf16 32,256", &format!("%bc = buffer bf16 32,{}", 32 * out_block * od))
+        .replace("%acc = acc bf16 64,128", &format!("%acc = acc bf16 {ah},{aw}"))
+        .replace("store 64,128 %acc = %zero", &format!("store {ah},{aw} %acc = %zero"))
         .replace("store 64,128 %interm", &format!("store {ah},{aw} %interm"))
         .replace("store 64,128 %bc", &format!("store {ah},{aw} %bc"))
-        .replace(
-            "load 64,128 %acc = %interm",
-            &format!("load {ah},{aw} %acc = %interm"),
-        )
+        .replace("load 64,128 %acc = %interm", &format!("load {ah},{aw} %acc = %interm"))
         .replace("load 64,256 %sa", &format!("load {ah},{bk} %sa"))
         .replace("load 64,256 %am", &format!("load {ah},{bk} %am"))
         .replace("load 64,256 %al", &format!("load {ah},{bk} %al"))
@@ -9608,7 +7810,7 @@ fn mcast_bmm_tiled(
 /// `%kt` launch scalar, so the same text runs any number of k blocks. A's k
 /// tile is 1, except the last k block's, which is 32; B is all ones. The middle
 /// blocks accumulate in L1 (`store ... += %acc`, tt-metal's `packer_l1_acc`),
-/// one bf16 add per k block, while the last block is added in the 16-bit `Dst`
+/// one bf16 add per k block, while the last block is added in the 16-bit `DstId`
 /// after the reload (tt-metal's `enable_reload`) -- so its per-`MVMUL`
 /// increment, `16 * tile`, must stay above the ulp of the accumulated total,
 /// which is why that block is 32 and not 1: with all-ones data the last
@@ -9637,7 +7839,7 @@ fn a_tt_metal_mcast_kernel_matmuls_a_band() {
         return;
     }
     // The recorded pack skip was stale: this body's accumulator is bf16, so
-    // the module packs from a 16-bit `Dst` and the pack's `In_data_format` is
+    // the module packs from a 16-bit `DstId` and the pack's `In_data_format` is
     // its output format -- the configuration the simulator accepts. The body
     // runs, and the failing seam is past the pack (an unpack address).
     const NX: u64 = 12;
@@ -9645,12 +7847,7 @@ fn a_tt_metal_mcast_kernel_matmuls_a_band() {
     // The tiling. The defaults are the band's own; the benchmark's is
     // `SKAM_OBH=8 SKAM_OBW=8 SKAM_SBH=2 SKAM_SBW=4`, the 64x128 subblock
     // accumulator its K sweep runs.
-    let env_u32 = |name: &str, default: u32| {
-        std::env::var(name)
-            .ok()
-            .and_then(|v| v.parse().ok())
-            .unwrap_or(default)
-    };
+    let env_u32 = |name: &str, default: u32| std::env::var(name).ok().and_then(|v| v.parse().ok()).unwrap_or(default);
     let obh = env_u32("SKAM_OBH", 4);
     let obw = env_u32("SKAM_OBW", 4);
     let sbh = env_u32("SKAM_SBH", 2);
@@ -9658,28 +7855,13 @@ fn a_tt_metal_mcast_kernel_matmuls_a_band() {
     // The block's k tiles, so the same fingerprint can be asked for a block
     // bigger than one NOC request (`SKAM_KB` > 8 splits it into more than one
     // 16384-byte multicast, the case the benchmark program's 64-page block is).
-    let kb: u32 = std::env::var("SKAM_KB")
-        .ok()
-        .and_then(|v| v.parse().ok())
-        .unwrap_or(2);
-    let kblocks: u32 = std::env::var("SKAM_KBLOCKS")
-        .ok()
-        .and_then(|v| v.parse().ok())
-        .unwrap_or(4);
-    assert!(
-        kblocks >= 2,
-        "a peeled-first/epilogue program has no meaning for fewer than two k blocks (SKAM_KBLOCKS={kblocks})"
-    );
+    let kb: u32 = std::env::var("SKAM_KB").ok().and_then(|v| v.parse().ok()).unwrap_or(2);
+    let kblocks: u32 = std::env::var("SKAM_KBLOCKS").ok().and_then(|v| v.parse().ok()).unwrap_or(4);
+    assert!(kblocks >= 2, "a peeled-first/epilogue program has no meaning for fewer than two k blocks (SKAM_KBLOCKS={kblocks})");
     // The out-block walk's size, so the case can be asked for more than one out
     // block per core without inventing a second program.
-    let nobh: u32 = std::env::var("SKAM_NOBH")
-        .ok()
-        .and_then(|v| v.parse().ok())
-        .unwrap_or(1);
-    let nobw: u32 = std::env::var("SKAM_NOBW")
-        .ok()
-        .and_then(|v| v.parse().ok())
-        .unwrap_or(1);
+    let nobh: u32 = std::env::var("SKAM_NOBH").ok().and_then(|v| v.parse().ok()).unwrap_or(1);
+    let nobw: u32 = std::env::var("SKAM_NOBW").ok().and_then(|v| v.parse().ok()).unwrap_or(1);
     let (m, n, k) = (
         32 * obh as usize * nobh as usize * NY as usize,
         32 * obw as usize * nobw as usize * NX as usize,
@@ -9691,11 +7873,7 @@ fn a_tt_metal_mcast_kernel_matmuls_a_band() {
     const LAST: [u8; 2] = 0x4200u16.to_le_bytes(); // 32.0
     let mut a: Vec<u8> = Vec::with_capacity(m * k * 2);
     for page in 0..m * k / 1024 {
-        let tile = if page % kt >= kt - kb as usize {
-            &LAST
-        } else {
-            &ONE_BF16
-        };
+        let tile = if page % kt >= kt - kb as usize { &LAST } else { &ONE_BF16 };
         for _ in 0..1024 {
             a.extend_from_slice(tile);
         }
@@ -9704,24 +7882,13 @@ fn a_tt_metal_mcast_kernel_matmuls_a_band() {
     let expected = 32.0 * ((kt - kb as usize) as f32 + 32.0 * kb as f32);
 
     let program = mcast_bmm_tiled(obh, obw, kb, sbh, sbw, nobh, nobw)
-        .replace(
-            "%pa = param bf16 16384",
-            &format!("%pa = param bf16 {}", m * k),
-        )
-        .replace(
-            "%pw = param bf16 245760",
-            &format!("%pw = param bf16 {}", n * k),
-        )
-        .replace(
-            "%pc = param bf16 245760",
-            &format!("%pc = param bf16 {}", m * n),
-        );
+        .replace("%pa = param bf16 16384", &format!("%pa = param bf16 {}", m * k))
+        .replace("%pw = param bf16 245760", &format!("%pw = param bf16 {}", n * k))
+        .replace("%pc = param bf16 245760", &format!("%pc = param bf16 {}", m * n));
     let scalars = [NX, NY, kt as u64, (n / 32) as u64];
     let out = run_kernel_launches(&program, &scalars, &[&a, &b], &[2048, 2048], m * n * 2, 1).0;
-    let got: Vec<f32> = out
-        .chunks_exact(2)
-        .map(|c| f32::from_bits((u16::from_le_bytes(c.try_into().unwrap()) as u32) << 16))
-        .collect();
+    let got: Vec<f32> =
+        out.chunks_exact(2).map(|c| f32::from_bits((u16::from_le_bytes(c.try_into().unwrap()) as u32) << 16)).collect();
     // The writer stores `%pc` page by page: page = tile row * ncols + tile
     // column, and a page is its 32x32 tile row-major
     // (`writer_bmm_tile_layout.cpp`). Every element is the whole K sum because
@@ -9731,13 +7898,7 @@ fn a_tt_metal_mcast_kernel_matmuls_a_band() {
         for tc in 0..ncols {
             for i in 0..1024 {
                 let at = (tr * ncols + tc) * 1024 + i;
-                assert_eq!(
-                    got[at],
-                    expected,
-                    "({}, {})",
-                    tr * 32 + i / 32,
-                    tc * 32 + i % 32
-                );
+                assert_eq!(got[at], expected, "({}, {})", tr * 32 + i / 32, tc * 32 + i % 32);
             }
         }
     }
@@ -9764,40 +7925,18 @@ fn the_benchmark_program_compiles_and_fits() {
     const N: usize = 24576;
     const K: usize = 24576;
     let program = mcast_bmm_tiled(8, 8, 8, 2, 4, 8, 8)
-        .replace(
-            "%pa = param bf16 16384",
-            &format!("%pa = param bf16 {}", M * K),
-        )
-        .replace(
-            "%pw = param bf16 245760",
-            &format!("%pw = param bf16 {}", N * K),
-        )
-        .replace(
-            "%pc = param bf16 245760",
-            &format!("%pc = param bf16 {}", M * N),
-        );
+        .replace("%pa = param bf16 16384", &format!("%pa = param bf16 {}", M * K))
+        .replace("%pw = param bf16 245760", &format!("%pw = param bf16 {}", N * K))
+        .replace("%pc = param bf16 245760", &format!("%pc = param bf16 {}", M * N));
     let lib = library();
     let compile: Symbol<Compile> = unsafe { lib.get(b"ttCompile\0") }.expect("ttCompile");
-    let unload: Symbol<ModuleUnload> =
-        unsafe { lib.get(b"ttModuleUnload\0") }.expect("ttModuleUnload");
+    let unload: Symbol<ModuleUnload> = unsafe { lib.get(b"ttModuleUnload\0") }.expect("ttModuleUnload");
     let free: Symbol<Free> = unsafe { lib.get(b"ttFree\0") }.expect("ttFree");
     let mut module: *mut c_void = std::ptr::null_mut();
     let mut err: *mut c_char = std::ptr::null_mut();
-    let code = unsafe {
-        compile(
-            program.as_ptr().cast(),
-            program.len(),
-            &mut module,
-            &mut err,
-        )
-    };
+    let code = unsafe { compile(program.as_ptr().cast(), program.len(), &mut module, &mut err) };
     assert_eq!(code, TT_OK, "ttCompile: {}", take_error(&free, err));
-    assert_eq!(
-        unsafe { unload(module, &mut err) },
-        TT_OK,
-        "unload: {}",
-        take_error(&free, err)
-    );
+    assert_eq!(unsafe { unload(module, &mut err) }, TT_OK, "unload: {}", take_error(&free, err));
 }
 
 /// The benchmark shape end to end: tt-metal's `20480 x 24576 x 24576` on the
@@ -9810,7 +7949,7 @@ fn the_benchmark_program_compiles_and_fits() {
 /// B read as `[N, K]` pairs the k tiles with the wrong columns and misses both
 /// values by orders of magnitude.
 ///
-/// The accumulator is tt-metal's 16-bit `Dst` with `packer_l1_acc`, so the sum
+/// The accumulator is tt-metal's 16-bit `DstId` with `packer_l1_acc`, so the sum
 /// over 768 k tiles rounds at every step and the comparison is relative, 1e-3.
 /// Card only: the benchmark shape *is* the subject (20480 x 24576 x 24576 over
 /// the 12x10 grid); shrinking it would stop it being the benchmark.
@@ -9824,32 +7963,14 @@ fn the_benchmark_shape_runs_on_the_card() {
     // band: a launch waits at most a second on silicon, so a shape this large
     // is measured in K as well as in wall time.  `SKAM_NOBH`/`SKAM_NOBW` shrink
     // the out-block walk, so a single out block can be measured on its own.
-    let kt: usize = std::env::var("SKAM_KT")
-        .ok()
-        .and_then(|v| v.parse().ok())
-        .unwrap_or(768);
-    let nobh: usize = std::env::var("SKAM_NOBH")
-        .ok()
-        .and_then(|v| v.parse().ok())
-        .unwrap_or(8);
-    let nobw: usize = std::env::var("SKAM_NOBW")
-        .ok()
-        .and_then(|v| v.parse().ok())
-        .unwrap_or(8);
+    let kt: usize = std::env::var("SKAM_KT").ok().and_then(|v| v.parse().ok()).unwrap_or(768);
+    let nobh: usize = std::env::var("SKAM_NOBH").ok().and_then(|v| v.parse().ok()).unwrap_or(8);
+    let nobw: usize = std::env::var("SKAM_NOBW").ok().and_then(|v| v.parse().ok()).unwrap_or(8);
     // The tiling itself, so the hang can be bisected one quantity at a time.
     let (ob, kb, sb) = (
-        std::env::var("SKAM_OB")
-            .ok()
-            .and_then(|v| v.parse().ok())
-            .unwrap_or(8u32),
-        std::env::var("SKAM_KB")
-            .ok()
-            .and_then(|v| v.parse().ok())
-            .unwrap_or(8u32),
-        std::env::var("SKAM_SB")
-            .ok()
-            .and_then(|v| v.parse().ok())
-            .unwrap_or(4u32),
+        std::env::var("SKAM_OB").ok().and_then(|v| v.parse().ok()).unwrap_or(8u32),
+        std::env::var("SKAM_KB").ok().and_then(|v| v.parse().ok()).unwrap_or(8u32),
+        std::env::var("SKAM_SB").ok().and_then(|v| v.parse().ok()).unwrap_or(4u32),
     );
     let (sbh, sbw) = (2u32, sb);
     let m = 10 * nobh * ob as usize * 32;
@@ -9860,18 +7981,14 @@ fn the_benchmark_shape_runs_on_the_card() {
     const TWO: [u8; 2] = 0x4000u16.to_le_bytes();
 
     // The middle k blocks accumulate in L1 (one bf16 add per block); the last
-    // block is added in the 16-bit `Dst` after the reload (tt-metal's
+    // block is added in the 16-bit `DstId` after the reload (tt-metal's
     // `enable_reload`), so its per-`MVMUL` increment must stay above the ulp of
     // the accumulated total. All-ones data loses the last block at this K; the
     // last block's tile is 32 so the value is exact (see the band test).
     const LAST: [u8; 2] = 0x4200u16.to_le_bytes(); // 32.0
     let mut a: Vec<u8> = Vec::with_capacity(m * k * 2);
     for page in 0..m * k / 1024 {
-        let tile = if page % kt >= kt - kb as usize {
-            &LAST
-        } else {
-            &ONE
-        };
+        let tile = if page % kt >= kt - kb as usize { &LAST } else { &ONE };
         for _ in 0..1024 {
             a.extend_from_slice(tile);
         }
@@ -9892,21 +8009,11 @@ fn the_benchmark_shape_runs_on_the_card() {
     }
 
     let program = mcast_bmm_tiled(ob, ob, kb, sbh, sbw, nobh as u32, nobw as u32)
-        .replace(
-            "%pa = param bf16 16384",
-            &format!("%pa = param bf16 {}", m * k),
-        )
-        .replace(
-            "%pw = param bf16 245760",
-            &format!("%pw = param bf16 {}", n * k),
-        )
-        .replace(
-            "%pc = param bf16 245760",
-            &format!("%pc = param bf16 {}", m * n),
-        );
+        .replace("%pa = param bf16 16384", &format!("%pa = param bf16 {}", m * k))
+        .replace("%pw = param bf16 245760", &format!("%pw = param bf16 {}", n * k))
+        .replace("%pc = param bf16 245760", &format!("%pc = param bf16 {}", m * n));
     let scalars = [12u64, 10u64, kt as u64, (n / 32) as u64];
-    let (out, elapsed) =
-        run_kernel_launches(&program, &scalars, &[&a, &b], &[2048, 2048], m * n * 2, 1);
+    let (out, elapsed) = run_kernel_launches(&program, &scalars, &[&a, &b], &[2048, 2048], m * n * 2, 1);
 
     // The output is tt-metal's tiled tensor: page = tile row times the row's
     // tile count plus the tile column, and a page is its 32x32 tile row-major
@@ -9940,9 +8047,7 @@ fn the_benchmark_shape_runs_on_the_card() {
             if page != want_page.as_slice() {
                 for i in 0..1024 {
                     let at = i * 2;
-                    let got =
-                        f32::from_bits((u16::from_le_bytes([page[at], page[at + 1]]) as u32) << 16)
-                            as f64;
+                    let got = f32::from_bits((u16::from_le_bytes([page[at], page[at + 1]]) as u32) << 16) as f64;
                     let error = (got - want).abs() / want;
                     if error > worst {
                         worst = error;
@@ -10005,43 +8110,26 @@ fn the_benchmark_row_runs_at_its_own_tiling() {
     // can separate the multicast legs from the read: a 1x1 grid has no
     // recipients, 12x1 multicasts A only, and 1x10 multicasts B only. Every
     // core's out block is the same, so the value is exact at any grid.
-    let env_u64 = |name: &str, default: u64| {
-        std::env::var(name)
-            .ok()
-            .and_then(|v| v.parse().ok())
-            .unwrap_or(default)
-    };
+    let env_u64 = |name: &str, default: u64| std::env::var(name).ok().and_then(|v| v.parse().ok()).unwrap_or(default);
     let NX: u64 = env_u64("SKAM_NX", 12);
     let NY: u64 = env_u64("SKAM_NY", 10);
     // The row's tiling. `SKAM_KB` widens the k block (the same K, fewer, larger
     // blocks), which separates a per-block protocol cost from a per-byte one.
-    let kb: u32 = std::env::var("SKAM_KB")
-        .ok()
-        .and_then(|v| v.parse().ok())
-        .unwrap_or(4);
+    let kb: u32 = std::env::var("SKAM_KB").ok().and_then(|v| v.parse().ok()).unwrap_or(4);
     let (obh, obw, sbh, sbw) = (2u32, 4u32, 2u32, 4u32);
     let nobh = 1usize;
     let nobw = 1usize;
     // 1664 / 32 / 4 rounds to 12 at 12 columns; `SKAM_KT` (K tiles) shrinks it
     // to a smaller number of whole k blocks, so the slope of the time over the
     // block count separates the kernel's per-block cost from the fixed launch.
-    let kblocks = match std::env::var("SKAM_KT")
-        .ok()
-        .and_then(|v| v.parse::<u32>().ok())
-    {
+    let kblocks = match std::env::var("SKAM_KT").ok().and_then(|v| v.parse::<u32>().ok()) {
         Some(ktiles) => {
-            assert!(
-                ktiles / kb >= 2,
-                "the peeled first/last blocks need at least two whole k blocks (SKAM_KT={ktiles})"
-            );
+            assert!(ktiles / kb >= 2, "the peeled first/last blocks need at least two whole k blocks (SKAM_KT={ktiles})");
             ktiles / kb
         }
         None => 12u32,
     };
-    let (m, n) = (
-        32 * obh as usize * nobh * NY as usize,
-        32 * obw as usize * nobw * NX as usize,
-    );
+    let (m, n) = (32 * obh as usize * nobh * NY as usize, 32 * obw as usize * nobw * NX as usize);
     let kt = kb as usize * kblocks as usize;
     let k = 32 * kt;
 
@@ -10058,11 +8146,7 @@ fn the_benchmark_row_runs_at_its_own_tiling() {
     let mut a: Vec<u8> = Vec::with_capacity(a_pages * 1088);
     for p in 0..a_pages {
         // A page is `row tile * kt + k tile`, so `p % kt` is the k tile.
-        a.extend_from_slice(&page(if p % kt >= kt - kb as usize {
-            0x84
-        } else {
-            0x7f
-        }));
+        a.extend_from_slice(&page(if p % kt >= kt - kb as usize { 0x84 } else { 0x7f }));
     }
     let b_pages = n * k / 1024;
     let mut b: Vec<u8> = Vec::with_capacity(b_pages * 1088);
@@ -10072,8 +8156,8 @@ fn the_benchmark_row_runs_at_its_own_tiling() {
     let expected = 32.0 * ((kt - kb as usize) as f32 + 32.0 * kb as f32);
 
     // The row's operands and output are `Bfp8_b`; the accumulator is `bf16`
-    // (the row's `fp32_dest_acc_en=False` 16-bit `Dst`), and the L1
-    // intermediate stays `bf16` (a `bf8` block load back into `Dst` is not
+    // (the row's `fp32_dest_acc_en=False` 16-bit `DstId`), and the L1
+    // intermediate stays `bf16` (a `bf8` block load back into `DstId` is not
     // expressible yet); the observable output is `bf8`.
     let program = mcast_bmm_tiled(obh, obw, kb, sbh, sbw, nobh as u32, nobw as u32)
         // The declaration is a capacity, and the default (the full shape's) is
@@ -10092,15 +8176,7 @@ fn the_benchmark_row_runs_at_its_own_tiling() {
     let scalars = [NX, NY, kt as u64, (n / 32) as u64];
     let launches = 5;
     let out_pages = (m / 32) * (n / 32);
-    let (out, elapsed) = run_kernel_launches_warm(
-        &program,
-        &scalars,
-        &[&a, &b],
-        &[0, 0],
-        out_pages * 1088,
-        3,
-        launches,
-    );
+    let (out, elapsed) = run_kernel_launches_warm(&program, &scalars, &[&a, &b], &[0, 0], out_pages * 1088, 3, launches);
     let each = elapsed / launches as u32;
 
     // Every output element is the whole K sum; a page is uniform because A is
@@ -10143,13 +8219,8 @@ fn the_benchmark_row_runs_at_its_own_tiling() {
         flops / each.as_secs_f64() / 1e12
     );
 
-    assert!(
-        bad_count == 0,
-        "{bad_count} page(s) are not {expected}:\n{}",
-        bad.join("\n")
-    );
+    assert!(bad_count == 0, "{bad_count} page(s) are not {expected}:\n{}", bad.join("\n"));
     assert!(pages.next().is_none(), "the output has no extra page");
-
 }
 
 /// The figure is the harness's, so it is the *launch* rate: `ttLaunch` is on
@@ -10163,44 +8234,20 @@ fn the_benchmark_row_runs_at_its_own_tiling() {
 ///
 /// Card only: the program compiles now, and ttsim then exits the process with
 /// `UnimplementedFunctionality: tensix_unpacr: unpack_to_dst=1 in_data_format=5`
-/// — it models no BF16 unpack to `Dst` (ttsim-divergence row 31), and that
+/// — it models no BF16 unpack to `DstId` (ttsim-divergence row 31), and that
 /// refusal is fatal, so it cannot sit in a simulator sweep.
 #[ignore]
 #[test]
 fn metalium_rs_h1_product_runs_on_the_card() {
     const TOLERANCE: f64 = 0.001;
-    let kt: usize = std::env::var("SKAM_KT")
-        .ok()
-        .and_then(|v| v.parse().ok())
-        .unwrap_or(64);
-    let nx: usize = std::env::var("SKAM_NX")
-        .ok()
-        .and_then(|v| v.parse().ok())
-        .unwrap_or(8);
-    let ny: usize = std::env::var("SKAM_NY")
-        .ok()
-        .and_then(|v| v.parse().ok())
-        .unwrap_or(8);
-    let nobw: usize = std::env::var("SKAM_NW")
-        .ok()
-        .and_then(|v| v.parse().ok())
-        .unwrap_or(8);
-    let launches: usize = std::env::var("SKAM_PERF_LAUNCHES")
-        .ok()
-        .and_then(|v| v.parse().ok())
-        .filter(|n| *n > 0)
-        .unwrap_or(20);
-    let knob = |name: &str, default: u32| {
-        std::env::var(name)
-            .ok()
-            .and_then(|v| v.parse().ok())
-            .unwrap_or(default)
-    };
+    let kt: usize = std::env::var("SKAM_KT").ok().and_then(|v| v.parse().ok()).unwrap_or(64);
+    let nx: usize = std::env::var("SKAM_NX").ok().and_then(|v| v.parse().ok()).unwrap_or(8);
+    let ny: usize = std::env::var("SKAM_NY").ok().and_then(|v| v.parse().ok()).unwrap_or(8);
+    let nobw: usize = std::env::var("SKAM_NW").ok().and_then(|v| v.parse().ok()).unwrap_or(8);
+    let launches: usize = std::env::var("SKAM_PERF_LAUNCHES").ok().and_then(|v| v.parse().ok()).filter(|n| *n > 0).unwrap_or(20);
+    let knob = |name: &str, default: u32| std::env::var(name).ok().and_then(|v| v.parse().ok()).unwrap_or(default);
     let (ob, kb, sb) = (knob("SKAM_OB", 8), knob("SKAM_KB", 4), knob("SKAM_SB", 4));
-    let nobh: usize = std::env::var("SKAM_NOBH")
-        .ok()
-        .and_then(|v| v.parse().ok())
-        .unwrap_or(1);
+    let nobh: usize = std::env::var("SKAM_NOBH").ok().and_then(|v| v.parse().ok()).unwrap_or(1);
     let (sbh, sbw) = (2u32, sb);
     let (obh, obw) = (ob, ob);
     let m = ny * nobh * obh as usize * 32;
@@ -10221,41 +8268,20 @@ fn metalium_rs_h1_product_runs_on_the_card() {
     }
 
     let program = mcast_bmm_tiled(obh, obw, kb, sbh, sbw, nobh as u32, nobw as u32)
-        .replace(
-            "%pa = param bf16 16384",
-            &format!("%pa = param bf16 {}", m * k),
-        )
-        .replace(
-            "%pw = param bf16 245760",
-            &format!("%pw = param bf16 {}", n * k),
-        )
-        .replace(
-            "%pc = param bf16 245760",
-            &format!("%pc = param bf16 {}", m * n),
-        );
+        .replace("%pa = param bf16 16384", &format!("%pa = param bf16 {}", m * k))
+        .replace("%pw = param bf16 245760", &format!("%pw = param bf16 {}", n * k))
+        .replace("%pc = param bf16 245760", &format!("%pc = param bf16 {}", m * n));
     let scalars = [nx as u64, ny as u64, kt as u64, (n / 32) as u64];
-    let (out, elapsed) = run_kernel_launches(
-        &program,
-        &scalars,
-        &[&a, &b],
-        &[2048, 2048],
-        m * n * 2,
-        launches,
-    );
+    let (out, elapsed) = run_kernel_launches(&program, &scalars, &[&a, &b], &[2048, 2048], m * n * 2, launches);
 
     let ncols = n / 32;
     let mut worst = 0.0f64;
     for tr in 0..m / 32 {
         for tc in 0..ncols {
-            let want = if tc % 2 == 0 {
-                32.0 * kt as f64
-            } else {
-                64.0 * kt as f64
-            };
+            let want = if tc % 2 == 0 { 32.0 * kt as f64 } else { 64.0 * kt as f64 };
             for i in 0..1024 {
                 let at = ((tr * ncols + tc) * 1024 + i) * 2;
-                let got = f32::from_bits((u16::from_le_bytes([out[at], out[at + 1]]) as u32) << 16)
-                    as f64;
+                let got = f32::from_bits((u16::from_le_bytes([out[at], out[at + 1]]) as u32) << 16) as f64;
                 let error = (got - want).abs() / want;
                 if error > worst {
                     worst = error;
@@ -10304,32 +8330,12 @@ fn a_blocked_matmul_is_the_same_product() {
     let b: Vec<u8> = ONE_BF16.iter().cycle().take(N * K * 2).copied().collect();
 
     let program = gate_proj_blocked()
-        .replace(
-            "%pa = param bf16 16384",
-            &format!("%pa = param bf16 {}", M * K),
-        )
-        .replace(
-            "%pw = param bf16 245760",
-            &format!("%pw = param bf16 {}", N * K),
-        )
-        .replace(
-            "%pc = param f32 245760",
-            &format!("%pc = param f32 {}", M * N),
-        );
+        .replace("%pa = param bf16 16384", &format!("%pa = param bf16 {}", M * K))
+        .replace("%pw = param bf16 245760", &format!("%pw = param bf16 {}", N * K))
+        .replace("%pc = param f32 245760", &format!("%pc = param f32 {}", M * N));
     let scalars = [NX, NY, ntiles as u64, kt as u64, nt as u64];
-    let out = run_kernel_launches(
-        &program,
-        &scalars,
-        &[&a, &b],
-        &[2048, 2048],
-        ntiles * 1024 * 4,
-        1,
-    )
-    .0;
-    let got: Vec<f32> = out
-        .chunks_exact(4)
-        .map(|c| f32::from_le_bytes(c.try_into().unwrap()))
-        .collect();
+    let out = run_kernel_launches(&program, &scalars, &[&a, &b], &[2048, 2048], ntiles * 1024 * 4, 1).0;
+    let got: Vec<f32> = out.chunks_exact(4).map(|c| f32::from_le_bytes(c.try_into().unwrap())).collect();
     for (m, n) in (0..mt).flat_map(|m| (0..nt).map(move |n| (m, n))) {
         for i in 0..1024 {
             let at = (m * nt + n) * 1024 + i;
@@ -10364,32 +8370,12 @@ fn a_block_matmul_is_the_same_product() {
     let b: Vec<u8> = ONE_BF16.iter().cycle().take(N * K * 2).copied().collect();
 
     let program = gate_proj_block(2, 2)
-        .replace(
-            "%pa = param bf16 16384",
-            &format!("%pa = param bf16 {}", M * K),
-        )
-        .replace(
-            "%pw = param bf16 245760",
-            &format!("%pw = param bf16 {}", N * K),
-        )
-        .replace(
-            "%pc = param f32 245760",
-            &format!("%pc = param f32 {}", M * N),
-        );
+        .replace("%pa = param bf16 16384", &format!("%pa = param bf16 {}", M * K))
+        .replace("%pw = param bf16 245760", &format!("%pw = param bf16 {}", N * K))
+        .replace("%pc = param f32 245760", &format!("%pc = param f32 {}", M * N));
     let scalars = [NX, NY, ntiles as u64, kt as u64, nt as u64];
-    let out = run_kernel_launches(
-        &program,
-        &scalars,
-        &[&a, &b],
-        &[2048, 2048],
-        ntiles * 1024 * 4,
-        1,
-    )
-    .0;
-    let got: Vec<f32> = out
-        .chunks_exact(4)
-        .map(|c| f32::from_le_bytes(c.try_into().unwrap()))
-        .collect();
+    let out = run_kernel_launches(&program, &scalars, &[&a, &b], &[2048, 2048], ntiles * 1024 * 4, 1).0;
+    let got: Vec<f32> = out.chunks_exact(4).map(|c| f32::from_le_bytes(c.try_into().unwrap())).collect();
     for (m, n) in (0..mt).flat_map(|m| (0..nt).map(move |n| (m, n))) {
         for i in 0..1024 {
             let at = (m * nt + n) * 1024 + i;
@@ -10455,17 +8441,14 @@ grid 1,1
         println!("{program}");
     }
     let out = run_kernel_scalars_paged(program, &[], &[&a, &b], &[2048, 2048], M * N * 4);
-    let got: Vec<f32> = out
-        .chunks_exact(4)
-        .map(|c| f32::from_le_bytes(c.try_into().unwrap()))
-        .collect();
+    let got: Vec<f32> = out.chunks_exact(4).map(|c| f32::from_le_bytes(c.try_into().unwrap())).collect();
     for (row, column) in (0..M).flat_map(|r| (0..N).map(move |c| (r, c))) {
         assert_eq!(got[row * N + column], K as f32, "({row}, {column})");
     }
 }
 
 /// The block `matmul` body's own seam at the model's production dtype: a 2x4
-/// output block of `Bfp8_b` operands (one k step, `a_k = 4`), 16-bit `Dst`,
+/// output block of `Bfp8_b` operands (one k step, `a_k = 4`), 16-bit `DstId`,
 /// exactly the shape `matmul_block_mop` walks. Every page must be the whole
 /// product; a page that stays zero is a column tile the block body never
 /// accumulated.
@@ -10508,15 +8491,7 @@ fn a_block_matmuls_bf8_two_by_four() {
         .replace("%bc = buffer bf16", "%bc = buffer bf8");
     let scalars = [1u64, 1u64, kt as u64, (n / 32) as u64];
     let out_pages = (m / 32) * (n / 32);
-    let (out, _) = run_kernel_launches_warm(
-        &program,
-        &scalars,
-        &[&a, &b],
-        &[0, 0],
-        out_pages * 1088,
-        3,
-        5,
-    );
+    let (out, _) = run_kernel_launches_warm(&program, &scalars, &[&a, &b], &[0, 0], out_pages * 1088, 3, 5);
 
     // A is 32.0 and B is 1.0, so the K sum is `1024 * kt` = 8192 = 2^13:
     // shared exponent 0x8c, mantissa 0x40 (1.0).
@@ -10535,12 +8510,7 @@ fn a_block_matmuls_bf8_two_by_four() {
             ));
         }
     }
-    assert!(
-        bad.is_empty(),
-        "{} of {out_pages} page(s) are not 8192:\n{}",
-        bad.len(),
-        bad.join("\n")
-    );
+    assert!(bad.is_empty(), "{} of {out_pages} page(s) are not 8192:\n{}", bad.len(), bad.join("\n"));
 }
 
 /// The 1x1 blocked program on one tile, the control for
@@ -10556,24 +8526,12 @@ fn a_blocked_matmul_runs_on_one_tile() {
     let a: Vec<u8> = ONE_BF16.iter().cycle().take(M * K * 2).copied().collect();
     let b: Vec<u8> = ONE_BF16.iter().cycle().take(N * K * 2).copied().collect();
     let program = gate_proj_blocked()
-        .replace(
-            "%pa = param bf16 16384",
-            &format!("%pa = param bf16 {}", M * K),
-        )
-        .replace(
-            "%pw = param bf16 245760",
-            &format!("%pw = param bf16 {}", N * K),
-        )
-        .replace(
-            "%pc = param f32 245760",
-            &format!("%pc = param f32 {}", M * N),
-        );
+        .replace("%pa = param bf16 16384", &format!("%pa = param bf16 {}", M * K))
+        .replace("%pw = param bf16 245760", &format!("%pw = param bf16 {}", N * K))
+        .replace("%pc = param f32 245760", &format!("%pc = param f32 {}", M * N));
     let scalars = [1u64, 1u64, (mt * nt) as u64, kt as u64, nt as u64];
     let out = run_kernel_launches(&program, &scalars, &[&a, &b], &[2048, 2048], M * N * 4, 1).0;
-    let got: Vec<f32> = out
-        .chunks_exact(4)
-        .map(|c| f32::from_le_bytes(c.try_into().unwrap()))
-        .collect();
+    let got: Vec<f32> = out.chunks_exact(4).map(|c| f32::from_le_bytes(c.try_into().unwrap())).collect();
     for (row, column) in (0..M).flat_map(|r| (0..N).map(move |c| (r, c))) {
         assert_eq!(got[row * N + column], K as f32, "({row}, {column})");
     }
@@ -10583,7 +8541,7 @@ fn a_blocked_matmul_runs_on_one_tile() {
 ///
 /// A tile runs the reader, the compute and the writer on its own RISC-V cores,
 /// so one tile exercises the whole cb protocol: two cbs two blocks deep, a
-/// block `wait`/`pop` of four pages, four `Dst` accumulators and four packs to
+/// block `wait`/`pop` of four pages, four `DstId` accumulators and four packs to
 /// the output cb. The grid is 1x1 and the work is one block, so a deadlock
 /// costs one tile, not the 12x10 dispatcher, and every element of the 64x64
 /// product is checked. This is the shape to debug a protocol on; the big test
@@ -10606,30 +8564,14 @@ fn a_block_matmul_runs_on_one_tile() {
     let b: Vec<u8> = ONE_BF16.iter().cycle().take(N * K * 2).copied().collect();
 
     let program = gate_proj_block(2, 2)
-        .replace(
-            "%pa = param bf16 16384",
-            &format!("%pa = param bf16 {}", M * K),
-        )
-        .replace(
-            "%pw = param bf16 245760",
-            &format!("%pw = param bf16 {}", N * K),
-        )
-        .replace(
-            "%pc = param f32 245760",
-            &format!("%pc = param f32 {}", M * N),
-        );
+        .replace("%pa = param bf16 16384", &format!("%pa = param bf16 {}", M * K))
+        .replace("%pw = param bf16 245760", &format!("%pw = param bf16 {}", N * K))
+        .replace("%pc = param f32 245760", &format!("%pc = param f32 {}", M * N));
     let scalars = [1u64, 1u64, (mt * nt) as u64, kt as u64, nt as u64];
     let out = run_kernel_launches(&program, &scalars, &[&a, &b], &[2048, 2048], M * N * 4, 1).0;
-    let got: Vec<f32> = out
-        .chunks_exact(4)
-        .map(|c| f32::from_le_bytes(c.try_into().unwrap()))
-        .collect();
+    let got: Vec<f32> = out.chunks_exact(4).map(|c| f32::from_le_bytes(c.try_into().unwrap())).collect();
     for (row, column) in (0..M).flat_map(|r| (0..N).map(move |c| (r, c))) {
-        assert_eq!(
-            got[row * N + column],
-            K as f32,
-            "({row}, {column}) holds the whole K sum"
-        );
+        assert_eq!(got[row * N + column], K as f32, "({row}, {column}) holds the whole K sum");
     }
 }
 
@@ -10645,17 +8587,8 @@ fn a_block_matmul_runs_on_one_tile() {
 #[test]
 #[allow(non_snake_case)] // the shape names are the maths' (M, N, K)
 fn a_block_protocol_bisect() {
-    let env_of = |name: &str, default: u32| -> u32 {
-        std::env::var(name)
-            .ok()
-            .and_then(|n| n.parse().ok())
-            .unwrap_or(default)
-    };
-    let (bh, bw, bkb) = (
-        env_of("SKAM_BH", 2),
-        env_of("SKAM_BW", 2),
-        env_of("SKAM_BKB", 2),
-    );
+    let env_of = |name: &str, default: u32| -> u32 { std::env::var(name).ok().and_then(|n| n.parse().ok()).unwrap_or(default) };
+    let (bh, bw, bkb) = (env_of("SKAM_BH", 2), env_of("SKAM_BW", 2), env_of("SKAM_BKB", 2));
     let (mt, nt) = (bh as usize, bw as usize);
     let (M, N, K) = (32 * mt, 32 * nt, 32 * bkb as usize * 8);
 
@@ -10664,26 +8597,14 @@ fn a_block_protocol_bisect() {
     let b: Vec<u8> = ONE_BF16.iter().cycle().take(N * K * 2).copied().collect();
 
     let program = gate_proj_block_kb(bh, bw, bkb)
-        .replace(
-            "%pa = param bf16 16384",
-            &format!("%pa = param bf16 {}", M * K),
-        )
-        .replace(
-            "%pw = param bf16 245760",
-            &format!("%pw = param bf16 {}", N * K),
-        )
-        .replace(
-            "%pc = param f32 245760",
-            &format!("%pc = param f32 {}", M * N),
-        );
+        .replace("%pa = param bf16 16384", &format!("%pa = param bf16 {}", M * K))
+        .replace("%pw = param bf16 245760", &format!("%pw = param bf16 {}", N * K))
+        .replace("%pc = param f32 245760", &format!("%pc = param f32 {}", M * N));
     let kt = K / 32;
     println!("bisect: h={bh} w={bw} kb={bkb} M={M} N={N} K={K}");
     let scalars = [1u64, 1u64, (mt * nt) as u64, kt as u64, nt as u64];
     let out = run_kernel_launches(&program, &scalars, &[&a, &b], &[2048, 2048], M * N * 4, 1).0;
-    let got: Vec<f32> = out
-        .chunks_exact(4)
-        .map(|c| f32::from_le_bytes(c.try_into().unwrap()))
-        .collect();
+    let got: Vec<f32> = out.chunks_exact(4).map(|c| f32::from_le_bytes(c.try_into().unwrap())).collect();
     for (m, n) in (0..mt).flat_map(|m| (0..nt).map(move |n| (m, n))) {
         for i in 0..1024 {
             let at = (m * nt + n) * 1024 + i;
@@ -10704,43 +8625,19 @@ fn a_block_matmul_runs_on_the_card() {
     const K: usize = 2048;
     let (mt, nt, kt) = (M / 32, N / 32, K / 32);
     let ntiles = mt * nt;
-    let launches: usize = std::env::var("SKAM_PERF_LAUNCHES")
-        .ok()
-        .and_then(|n| n.parse().ok())
-        .filter(|n| *n > 0)
-        .unwrap_or(3);
+    let launches: usize = std::env::var("SKAM_PERF_LAUNCHES").ok().and_then(|n| n.parse().ok()).filter(|n| *n > 0).unwrap_or(3);
 
     const ONE_BF16: [u8; 2] = 0x3F80u16.to_le_bytes();
     let a: Vec<u8> = ONE_BF16.iter().cycle().take(M * K * 2).copied().collect();
     let b: Vec<u8> = ONE_BF16.iter().cycle().take(N * K * 2).copied().collect();
 
     let program = gate_proj_block(2, 2)
-        .replace(
-            "%pa = param bf16 16384",
-            &format!("%pa = param bf16 {}", M * K),
-        )
-        .replace(
-            "%pw = param bf16 245760",
-            &format!("%pw = param bf16 {}", N * K),
-        )
-        .replace(
-            "%pc = param f32 245760",
-            &format!("%pc = param f32 {}", M * N),
-        );
+        .replace("%pa = param bf16 16384", &format!("%pa = param bf16 {}", M * K))
+        .replace("%pw = param bf16 245760", &format!("%pw = param bf16 {}", N * K))
+        .replace("%pc = param f32 245760", &format!("%pc = param f32 {}", M * N));
     let scalars = [NX, NY, ntiles as u64, kt as u64, nt as u64];
-    let (out, elapsed) = run_kernel_launches(
-        &program,
-        &scalars,
-        &[&a, &b],
-        &[2048, 2048],
-        ntiles * 1024 * 4,
-        launches,
-    );
-    assert_eq!(
-        f32::from_le_bytes(out[0..4].try_into().unwrap()),
-        K as f32,
-        "the accumulator holds the whole K sum"
-    );
+    let (out, elapsed) = run_kernel_launches(&program, &scalars, &[&a, &b], &[2048, 2048], ntiles * 1024 * 4, launches);
+    assert_eq!(f32::from_le_bytes(out[0..4].try_into().unwrap()), K as f32, "the accumulator holds the whole K sum");
     let per = elapsed / u32::try_from(launches).unwrap_or(1);
     let macs = (M * N * K) as f64 * launches as f64;
     println!(
@@ -10782,11 +8679,7 @@ fn matmul_breakdown() {
     const K: usize = 64;
     let (mt, nt, kt) = (M / 32, N / 32, K / 32);
     let ntiles = mt * nt;
-    let launches: usize = std::env::var("SKAM_PERF_LAUNCHES")
-        .ok()
-        .and_then(|n| n.parse().ok())
-        .filter(|n| *n > 0)
-        .unwrap_or(20);
+    let launches: usize = std::env::var("SKAM_PERF_LAUNCHES").ok().and_then(|n| n.parse().ok()).filter(|n| *n > 0).unwrap_or(20);
 
     const FLOOR: &str = "\
 %nx = param i32 0
@@ -10807,14 +8700,8 @@ grid %nx,%ny
 
     let a_vals: Vec<f32> = (0..M * K).map(|i| (i % 7) as f32 - 3.0).collect();
     let w_vals: Vec<f32> = (0..N * K).map(|i| (i % 5) as f32 - 2.0).collect();
-    let a: Vec<u16> = tiled(M, K, &a_vals)
-        .iter()
-        .map(|v| truncate_to_bf16(*v))
-        .collect();
-    let w: Vec<u16> = tiled(N, K, &w_vals)
-        .iter()
-        .map(|v| truncate_to_bf16(*v))
-        .collect();
+    let a: Vec<u16> = tiled(M, K, &a_vals).iter().map(|v| truncate_to_bf16(*v)).collect();
+    let w: Vec<u16> = tiled(N, K, &w_vals).iter().map(|v| truncate_to_bf16(*v)).collect();
     let bytes = |v: &[u16]| -> Vec<u8> { v.iter().flat_map(|h| h.to_le_bytes()).collect() };
     let scalars = [NX, NY, ntiles as u64, kt as u64, nt as u64];
     let out_bytes = ntiles * 1024 * 4;
@@ -10822,19 +8709,9 @@ grid %nx,%ny
     let mut times = Vec::new();
     for (label, program) in [
         ("full", GATE_PROJ.to_owned()),
-        (
-            "movement",
-            GATE_PROJ.replace("matmul %acc %a %b", "%noop = add %zero %zero"),
-        ),
+        ("movement", GATE_PROJ.replace("matmul %acc %a %b", "%noop = add %zero %zero")),
     ] {
-        let (_out, elapsed) = run_kernel_launches(
-            &program,
-            &scalars,
-            &[&bytes(&a), &bytes(&w)],
-            &[],
-            out_bytes,
-            launches,
-        );
+        let (_out, elapsed) = run_kernel_launches(&program, &scalars, &[&bytes(&a), &bytes(&w)], &[], out_bytes, launches);
         let per = elapsed / u32::try_from(launches).unwrap_or(1);
         println!("matmul breakdown, {label}: {per:?} each");
         times.push(per);
@@ -10844,12 +8721,7 @@ grid %nx,%ny
     let (_out, elapsed) = run_kernel_launches(FLOOR, &[NX, NY], &[], &[], out_bytes, launches);
     let floor = elapsed / u32::try_from(launches).unwrap_or(1);
     println!("matmul breakdown, floor: {floor:?} each");
-    println!(
-        "matmul breakdown: movement {:?}, FPU {:?} after a {:?} floor",
-        times[1] - floor,
-        times[0] - times[1],
-        floor
-    );
+    println!("matmul breakdown: movement {:?}, FPU {:?} after a {:?} floor", times[1] - floor, times[0] - times[1], floor);
 }
 
 /// The fan-out: one leader per row publishes its page into every core of its
@@ -10889,20 +8761,13 @@ grid %nx,%ny
     }
     let bytes: Vec<u8> = input.iter().flat_map(|v| v.to_le_bytes()).collect();
     let out = run_kernel_scalars(EXPAND, &[], &[&bytes], ntiles * 1024 * 4);
-    let got: Vec<f32> = out
-        .chunks_exact(4)
-        .map(|c| f32::from_le_bytes(c.try_into().unwrap()))
-        .collect();
+    let got: Vec<f32> = out.chunks_exact(4).map(|c| f32::from_le_bytes(c.try_into().unwrap())).collect();
     for y in 0..NY {
         for x in 0..NX {
             let leader = (y * NX) as usize;
             let at = ((y * NX + x) as usize) * 1024;
             for i in 0..1024 {
-                assert_eq!(
-                    got[at + i],
-                    input[leader * 1024 + i],
-                    "core ({x},{y}) element {i} is not its row leader's page"
-                );
+                assert_eq!(got[at + i], input[leader * 1024 + i], "core ({x},{y}) element {i} is not its row leader's page");
             }
         }
     }
@@ -10926,11 +8791,7 @@ fn fan_out_perf() {
     const NY: u64 = 10;
     const PAGES: u64 = 16;
     let ntiles = NX * NY;
-    let launches: usize = std::env::var("SKAM_PERF_LAUNCHES")
-        .ok()
-        .and_then(|n| n.parse().ok())
-        .filter(|n| *n > 0)
-        .unwrap_or(20);
+    let launches: usize = std::env::var("SKAM_PERF_LAUNCHES").ok().and_then(|n| n.parse().ok()).filter(|n| *n > 0).unwrap_or(20);
     let program = |only_leaders: bool| {
         format!(
             "\
@@ -10960,17 +8821,9 @@ grid %nx,%ny
     let bytes_len = (ntiles * PAGES * 1024) as usize * 4;
     let input = vec![1u8; bytes_len];
     for (label, only_leaders) in [("every core reads", false), ("leaders only", true)] {
-        let (out, elapsed) = run_kernel_launches(
-            &program(only_leaders),
-            &[],
-            &[&input],
-            &[],
-            bytes_len,
-            launches,
-        );
+        let (out, elapsed) = run_kernel_launches(&program(only_leaders), &[], &[&input], &[], bytes_len, launches);
         assert!(
-            out.chunks_exact(4)
-                .any(|c| f32::from_le_bytes(c.try_into().unwrap()) != 0.0),
+            out.chunks_exact(4).any(|c| f32::from_le_bytes(c.try_into().unwrap()) != 0.0),
             "{label}: the fan-out wrote nothing"
         );
         let per = elapsed / u32::try_from(launches).unwrap_or(1);
@@ -11015,20 +8868,13 @@ grid %nx,%ny
     }
     let bytes: Vec<u8> = input.iter().flat_map(|v| v.to_le_bytes()).collect();
     let out = run_kernel_scalars(LEADERS_READ, &[], &[&bytes], ntiles * 1024 * 4);
-    let got: Vec<f32> = out
-        .chunks_exact(4)
-        .map(|c| f32::from_le_bytes(c.try_into().unwrap()))
-        .collect();
+    let got: Vec<f32> = out.chunks_exact(4).map(|c| f32::from_le_bytes(c.try_into().unwrap())).collect();
     for y in 0..NY {
         for x in 0..NX {
             let leader = (y * NX) as usize;
             let at = ((y * NX + x) as usize) * 1024;
             for i in 0..1024 {
-                assert_eq!(
-                    got[at + i],
-                    input[leader * 1024 + i],
-                    "core ({x},{y}) element {i} is not its row leader's page"
-                );
+                assert_eq!(got[at + i], input[leader * 1024 + i], "core ({x},{y}) element {i} is not its row leader's page");
             }
         }
     }
@@ -11065,20 +8911,13 @@ grid %nx,%ny
     }
     let bytes: Vec<u8> = input.iter().flat_map(|v| v.to_le_bytes()).collect();
     let out = run_kernel_scalars(EXPAND, &[], &[&bytes], ntiles * 1024 * 4);
-    let got: Vec<f32> = out
-        .chunks_exact(4)
-        .map(|c| f32::from_le_bytes(c.try_into().unwrap()))
-        .collect();
+    let got: Vec<f32> = out.chunks_exact(4).map(|c| f32::from_le_bytes(c.try_into().unwrap())).collect();
     for y in 0..NY {
         for x in 0..NX {
             let leader = x as usize;
             let at = ((y * NX + x) as usize) * 1024;
             for i in 0..1024 {
-                assert_eq!(
-                    got[at + i],
-                    input[leader * 1024 + i],
-                    "core ({x},{y}) element {i} is not its column leader's page"
-                );
+                assert_eq!(got[at + i], input[leader * 1024 + i], "core ({x},{y}) element {i} is not its column leader's page");
             }
         }
     }
@@ -11114,19 +8953,12 @@ grid %nx,%ny
     }
     let bytes: Vec<u8> = input.iter().flat_map(|v| v.to_le_bytes()).collect();
     let out = run_kernel_scalars(EXPAND, &[], &[&bytes], ntiles * 1024 * 4);
-    let got: Vec<f32> = out
-        .chunks_exact(4)
-        .map(|c| f32::from_le_bytes(c.try_into().unwrap()))
-        .collect();
+    let got: Vec<f32> = out.chunks_exact(4).map(|c| f32::from_le_bytes(c.try_into().unwrap())).collect();
     // The leader is `(1, 0)`, the second tile in row-major order.
     let leader = 0 * NX as usize + 1;
     for t in 0..ntiles {
         for i in 0..1024 {
-            assert_eq!(
-                got[t * 1024 + i],
-                input[leader * 1024 + i],
-                "tile {t} element {i} is not the grid leader's page"
-            );
+            assert_eq!(got[t * 1024 + i], input[leader * 1024 + i], "tile {t} element {i} is not the grid leader's page");
         }
     }
 }
@@ -11182,27 +9014,13 @@ endloop
     let w_w: Vec<f32> = w.iter().map(|h| widen_bf16(*h)).collect();
     let bytes = |v: &[u16]| -> Vec<u8> { v.iter().flat_map(|h| h.to_le_bytes()).collect() };
     // The weight's page is one 32x32 bf16 tile: 2048 bytes.
-    let out = run_kernel_scalars_paged(
-        INTERLEAVED,
-        &[],
-        &[&bytes(&a), &bytes(&w)],
-        &[0, 2048],
-        4 * 4096,
-    );
-    let got: Vec<f32> = out
-        .chunks_exact(4)
-        .map(|c| f32::from_le_bytes(c.try_into().unwrap()))
-        .collect();
+    let out = run_kernel_scalars_paged(INTERLEAVED, &[], &[&bytes(&a), &bytes(&w)], &[0, 2048], 4 * 4096);
+    let got: Vec<f32> = out.chunks_exact(4).map(|c| f32::from_le_bytes(c.try_into().unwrap())).collect();
     for page in 0..4 {
         let want = tile_matmul(&a_w, &w_w[page * 1024..][..1024]);
         for i in 0..1024 {
             let at = page * 1024 + i;
-            assert_eq!(
-                got[at],
-                want[i],
-                "page {page}, element {i} at {:?}",
-                tile_rc(i)
-            );
+            assert_eq!(got[at], want[i], "page {page}, element {i} at {:?}", tile_rc(i));
         }
     }
 }
@@ -11228,17 +9046,11 @@ copy 32,32 %out [0] = %bo [0]
     let host: Vec<f32> = (0..1024).map(|i| (i as f32 - 512.0) / 32.0).collect();
     let input: Vec<u8> = host.iter().flat_map(|v| v.to_le_bytes()).collect();
     let out = run_kernel(PROGRAM, &input, 1024 * 4);
-    let got: Vec<f32> = out
-        .chunks_exact(4)
-        .map(|c| f32::from_le_bytes(c.try_into().unwrap()))
-        .collect();
+    let got: Vec<f32> = out.chunks_exact(4).map(|c| f32::from_le_bytes(c.try_into().unwrap())).collect();
     for (i, (x, y)) in host.iter().zip(&got).enumerate() {
         let want = x.exp2();
         let err = (y - want).abs() / want.abs().max(1.0);
-        assert!(
-            err < 1e-5,
-            "element {i}: 2^{x} = {y}, wanted {want} (rel {err})"
-        );
+        assert!(err < 1e-5, "element {i}: 2^{x} = {y}, wanted {want} (rel {err})");
     }
 }
 
@@ -11247,17 +9059,11 @@ copy 32,32 %out [0] = %bo [0]
 fn check_unary(program: &str, host: &[f32], want: impl Fn(f32) -> f32, tol: f32, what: &str) {
     let input: Vec<u8> = host.iter().flat_map(|v| v.to_le_bytes()).collect();
     let out = run_kernel(program, &input, host.len() * 4);
-    let got: Vec<f32> = out
-        .chunks_exact(4)
-        .map(|c| f32::from_le_bytes(c.try_into().unwrap()))
-        .collect();
+    let got: Vec<f32> = out.chunks_exact(4).map(|c| f32::from_le_bytes(c.try_into().unwrap())).collect();
     for (i, (x, y)) in host.iter().zip(&got).enumerate() {
         let want = want(*x);
         let err = (y - want).abs() / want.abs().max(1.0);
-        assert!(
-            err <= tol,
-            "{what}: element {i}: f({x}) = {y}, wanted {want} (rel {err} > {tol})"
-        );
+        assert!(err <= tol, "{what}: element {i}: f({x}) = {y}, wanted {want} (rel {err} > {tol})");
     }
 }
 
@@ -11280,13 +9086,7 @@ copy 32,32 %out [0] = %bo [0]
 #[test]
 fn log2_is_unfolded_into_primitives() {
     let host: Vec<f32> = (0..1024).map(|i| 0.01 * (1.0 + i as f32 * 1.1)).collect();
-    check_unary(
-        &ONE_LOAD.replace("OP", "log2"),
-        &host,
-        f32::log2,
-        1e-5,
-        "log2",
-    );
+    check_unary(&ONE_LOAD.replace("OP", "log2"), &host, f32::log2, 1e-5, "log2");
 }
 
 /// `sin`/`cos`: the two-limb `pi/2` reduction and the five-term Taylor cores,
@@ -11345,16 +9145,10 @@ copy 32,32 %out [0] = %bo [0]
     let mut input: Vec<u8> = x.iter().flat_map(|v| v.to_le_bytes()).collect();
     input.extend(y.iter().flat_map(|v| v.to_le_bytes()));
     let out = run_kernel(DIV, &input, 1024 * 4);
-    let got: Vec<f32> = out
-        .chunks_exact(4)
-        .map(|c| f32::from_le_bytes(c.try_into().unwrap()))
-        .collect();
+    let got: Vec<f32> = out.chunks_exact(4).map(|c| f32::from_le_bytes(c.try_into().unwrap())).collect();
     for (i, (want, y)) in host.iter().zip(&got).enumerate() {
         let err = (y - want).abs() / want.abs().max(1.0);
-        assert!(
-            err <= 1e-6,
-            "div: element {i} = {y}, wanted {want} (rel {err})"
-        );
+        assert!(err <= 1e-6, "div: element {i} = {y}, wanted {want} (rel {err})");
     }
 }
 
@@ -11392,13 +9186,7 @@ const SIGMOID_CHAIN: &str = "\
 
 #[test]
 fn sigmoid_runs_on_the_simulator() {
-    check_unary(
-        &activation_program(SIGMOID_CHAIN),
-        &activation_input(),
-        |x| 1.0 / (1.0 + (-x).exp()),
-        2e-3,
-        "sigmoid",
-    );
+    check_unary(&activation_program(SIGMOID_CHAIN), &activation_input(), |x| 1.0 / (1.0 + (-x).exp()), 2e-3, "sigmoid");
 }
 
 /// `silu = x·sigmoid(x)`: `x` is read by the chain and by the final multiply,
@@ -11415,13 +9203,7 @@ const SILU_CHAIN: &str = "\
 
 #[test]
 fn silu_runs_on_the_simulator() {
-    check_unary(
-        &activation_program(SILU_CHAIN),
-        &activation_input(),
-        |x| x / (1.0 + (-x).exp()),
-        2e-3,
-        "silu",
-    );
+    check_unary(&activation_program(SILU_CHAIN), &activation_input(), |x| x / (1.0 + (-x).exp()), 2e-3, "silu");
 }
 
 /// `tanh = 2·sigmoid(2x) - 1`, the composition zyx's gate uses.
@@ -11440,13 +9222,7 @@ const TANH_CHAIN: &str = "\
 
 #[test]
 fn tanh_runs_on_the_simulator() {
-    check_unary(
-        &activation_program(TANH_CHAIN),
-        &activation_input(),
-        f32::tanh,
-        2e-3,
-        "tanh",
-    );
+    check_unary(&activation_program(TANH_CHAIN), &activation_input(), f32::tanh, 2e-3, "tanh");
 }
 
 /// `gelu = 0.5·x·(1 + tanh(√(2/π)(x + 0.044715 x³)))`. It is the longest
@@ -11490,7 +9266,7 @@ fn gelu_runs_on_the_simulator() {
 }
 
 /// The same chains in a bf16 kernel: the constants at the tile's dtype, a
-/// 16-bit `Dst`, and every stage stored as bf16 — so the oracle is the f32 rule
+/// 16-bit `DstId`, and every stage stored as bf16 — so the oracle is the f32 rule
 /// on the widened input and the comparison is a tolerance (one bf16 element per
 /// stage is 2^-7 relative).
 fn bf16_activation_program(chain: &str) -> String {
@@ -11515,24 +9291,16 @@ copy 32,32 %out [0] = %bo [0]
 fn check_bf16_activation(name: &str, chain: &str, want: impl Fn(f32) -> f32, tol: f32) {
     let chain = chain.replace("const f32", "const bf16");
     let host = activation_input();
-    let input: Vec<u8> = host
-        .iter()
-        .flat_map(|v| truncate_to_bf16(*v).to_le_bytes())
-        .collect();
+    let input: Vec<u8> = host.iter().flat_map(|v| truncate_to_bf16(*v).to_le_bytes()).collect();
     let out = run_kernel(&bf16_activation_program(&chain), &input, host.len() * 2);
     let mut worst = 0.0f32;
     for (i, h) in host.iter().enumerate() {
         let x = widen_bf16(truncate_to_bf16(*h));
-        let got = widen_bf16(u16::from_le_bytes(
-            out[2 * i..2 * i + 2].try_into().unwrap(),
-        ));
+        let got = widen_bf16(u16::from_le_bytes(out[2 * i..2 * i + 2].try_into().unwrap()));
         let expect = want(x);
         let err = (got - expect).abs() / expect.abs().max(1.0);
         worst = worst.max(err);
-        assert!(
-            err <= tol,
-            "{name}: element {i} of {x}: got {got}, want {expect} (rel {err} > {tol})"
-        );
+        assert!(err <= tol, "{name}: element {i} of {x}: got {got}, want {expect} (rel {err} > {tol})");
     }
     eprintln!("bf16 {name}: worst relative error {worst}");
 }
@@ -11545,12 +9313,7 @@ fn bf16_activations_run_on_the_simulator() {
     if bf16_to_dst_skip("bf16 activations") {
         return;
     }
-    check_bf16_activation(
-        "sigmoid",
-        SIGMOID_CHAIN,
-        |x| 1.0 / (1.0 + (-x).exp()),
-        1.5e-2,
-    );
+    check_bf16_activation("sigmoid", SIGMOID_CHAIN, |x| 1.0 / (1.0 + (-x).exp()), 1.5e-2);
     check_bf16_activation("silu", SILU_CHAIN, |x| x / (1.0 + (-x).exp()), 1.5e-2);
     check_bf16_activation("tanh", TANH_CHAIN, f32::tanh, 1.5e-2);
     check_bf16_activation(
@@ -11565,9 +9328,9 @@ fn bf16_activations_run_on_the_simulator() {
 }
 
 /// `rms_norm` at layer 0's shape in a bf16 kernel: every storage dtype is
-/// bf16, but the 96-tile fold accumulates in an f32 `Dst` (the Matrix Unit's
+/// bf16, but the 96-tile fold accumulates in an f32 `DstId` (the Matrix Unit's
 /// `fp32_acc` path), exactly as the f32 kernel does. Accumulating the same
-/// fold in a bf16 `Dst` over-accumulates by 13 % — see `SUM_ROW_MANY_BF16`.
+/// fold in a bf16 `DstId` over-accumulates by 13 % — see `SUM_ROW_MANY_BF16`.
 /// The tail stays in f32 lanes (through `tf32`, as the f32 kernel does) and
 /// only the final store rounds to bf16, so the reference is the f32 rule on
 /// the widened inputs with a bf16 rounding per stage. The f32-to-bf16 packs
@@ -11628,9 +9391,9 @@ endloop
 ";
 
 /// `sum row` over 96 tiles in a bf16 kernel: the fold accumulates in an f32
-/// `Dst` (the Matrix Unit's `fp32_acc` path), so the 96 tile-partials add at
+/// `DstId` (the Matrix Unit's `fp32_acc` path), so the 96 tile-partials add at
 /// full precision and only the final pack rounds to bf16. Accumulating the
-/// same fold in a bf16 `Dst` over-accumulates by 13 % over 96 tiles: every
+/// same fold in a bf16 `DstId` over-accumulates by 13 % over 96 tiles: every
 /// `MVMUL` rounds its sop and the running total to 11 bits with round-half-up
 /// (`tensix.cpp::fpu_accum_normalize_encode`, the `!fp32_acc` arm), which
 /// biases small partials added to a large total upward once the total passes
@@ -11671,7 +9434,7 @@ copy 32,32 %out [0] = %bo [0]
 
 #[test]
 fn bf16_sum_row_over_many_tiles() {
-    if bf16_late_pack_skip("the bf16 sum row (f32 acc packs to bf16 out of a 32-bit Dst)") {
+    if bf16_late_pack_skip("the bf16 sum row (f32 acc packs to bf16 out of a 32-bit DstId)") {
         return;
     }
     const HIDDEN: usize = 3072;
@@ -11687,25 +9450,16 @@ fn bf16_sum_row_over_many_tiles() {
             }
         })
         .collect();
-    let xw: Vec<f32> = x_f
-        .iter()
-        .map(|v| widen_bf16(truncate_to_bf16(*v)))
-        .collect();
+    let xw: Vec<f32> = x_f.iter().map(|v| widen_bf16(truncate_to_bf16(*v))).collect();
     let tiled_x = tiled(32, HIDDEN, &xw);
-    let x_bytes: Vec<u8> = tiled_x
-        .iter()
-        .flat_map(|v| truncate_to_bf16(*v).to_le_bytes())
-        .collect();
+    let x_bytes: Vec<u8> = tiled_x.iter().flat_map(|v| truncate_to_bf16(*v).to_le_bytes()).collect();
     let mut ones = vec![0u16; 1024];
     for row in 0..32 {
         ones[tile_index(row, 0)] = truncate_to_bf16(1.0);
     }
     let ones_bytes: Vec<u8> = ones.iter().flat_map(|h| h.to_le_bytes()).collect();
     let out = run_kernel_tensors(SUM_ROW_MANY_BF16, &[&x_bytes, &ones_bytes], 1024 * 2);
-    let got: Vec<f32> = out
-        .chunks_exact(2)
-        .map(|c| widen_bf16(u16::from_le_bytes(c.try_into().unwrap())))
-        .collect();
+    let got: Vec<f32> = out.chunks_exact(2).map(|c| widen_bf16(u16::from_le_bytes(c.try_into().unwrap()))).collect();
     // The oracle mirrors the datapath: each lane's square is a bf16 element
     // (the SFPU's truncating store), the 96-tile fold accumulates in f32
     // (the Matrix Unit's `fp32_acc` path, exact here), and only the final
@@ -11845,15 +9599,9 @@ fn probe_bf16_row_fold() {
             }
         })
         .collect();
-    let xw: Vec<f32> = x_f
-        .iter()
-        .map(|v| widen_bf16(truncate_to_bf16(*v)))
-        .collect();
+    let xw: Vec<f32> = x_f.iter().map(|v| widen_bf16(truncate_to_bf16(*v))).collect();
     let tiled_x = tiled(32, HIDDEN, &xw);
-    let x_bytes: Vec<u8> = tiled_x
-        .iter()
-        .flat_map(|v| truncate_to_bf16(*v).to_le_bytes())
-        .collect();
+    let x_bytes: Vec<u8> = tiled_x.iter().flat_map(|v| truncate_to_bf16(*v).to_le_bytes()).collect();
     let mut ones = vec![0u16; 1024];
     for row in 0..32 {
         ones[tile_index(row, 0)] = truncate_to_bf16(1.0);
@@ -11872,11 +9620,7 @@ fn probe_bf16_row_fold() {
     let mut prev_got = 0.0f32;
     let mut prev_want = 0.0f32;
     for n in 1u32..=96 {
-        let out = run_kernel_tensors(
-            &sum_row_probe_program(n, "bf16", "bf16", "bf16"),
-            &[&x_bytes, &ones_bytes],
-            1024 * 2,
-        );
+        let out = run_kernel_tensors(&sum_row_probe_program(n, "bf16", "bf16", "bf16"), &[&x_bytes, &ones_bytes], 1024 * 2);
         let got = widen_bf16(u16::from_le_bytes(out[0..2].try_into().unwrap()));
         let want: f32 = tile_sums[..n as usize].iter().sum();
         eprintln!(
@@ -11890,7 +9634,7 @@ fn probe_bf16_row_fold() {
     }
     let _ = prev_want;
     // The host model of the 16-bit accumulator: each tile adds its two
-    // 16-column halves into a `Dst` that rounds to bf16 after every add. The
+    // 16-column halves into a `DstId` that rounds to bf16 after every add. The
     // squares themselves are the SFPU's bf16 products.
     let round_bf16 = |v: f32| {
         let bits = v.to_bits();
@@ -11913,28 +9657,16 @@ fn probe_bf16_row_fold() {
     for unit in [1.0f32, 2.0, 0.5, 3.0, 4.0, 8.0] {
         let u: Vec<f32> = (0..32 * HIDDEN).map(|_| unit).collect();
         let tiled_u = tiled(32, HIDDEN, &u);
-        let u_bytes: Vec<u8> = tiled_u
-            .iter()
-            .flat_map(|v| truncate_to_bf16(*v).to_le_bytes())
-            .collect();
-        let out = run_kernel_tensors(
-            &sum_row_probe_program(96, "bf16", "bf16", "bf16"),
-            &[&u_bytes, &ones_bytes],
-            1024 * 2,
-        );
+        let u_bytes: Vec<u8> = tiled_u.iter().flat_map(|v| truncate_to_bf16(*v).to_le_bytes()).collect();
+        let out = run_kernel_tensors(&sum_row_probe_program(96, "bf16", "bf16", "bf16"), &[&u_bytes, &ones_bytes], 1024 * 2);
         let row0 = widen_bf16(u16::from_le_bytes(out[0..2].try_into().unwrap()));
         let row1 = widen_bf16(u16::from_le_bytes(out[2..4].try_into().unwrap()));
-        eprintln!(
-            "uniform {unit}, 96 tiles: row0 {row0}, row1 {row1}, want {}",
-            96.0 * 32.0 * unit * unit
-        );
+        eprintln!("uniform {unit}, 96 tiles: row0 {row0}, row1 {row1}, want {}", 96.0 * 32.0 * unit * unit);
     }
     // The same tile repeated 96 times, and 96 rotations of it: every tile's
     // true sum is identical, so only the fold's accumulation or the per-tile
     // staging can move the result.
-    let pattern: Vec<f32> = (0..1024)
-        .map(|i| (((i % 32) * 31 + (i / 32) * 17) % 9) as f32 * 0.5 + 0.25)
-        .collect();
+    let pattern: Vec<f32> = (0..1024).map(|i| (((i % 32) * 31 + (i / 32) * 17) % 9) as f32 * 0.5 + 0.25).collect();
     let pattern_row0: f32 = (0..32)
         .map(|c| {
             let v = pattern[c];
@@ -11949,15 +9681,8 @@ fn probe_bf16_row_fold() {
             }
         }
     }
-    let repeated_bytes: Vec<u8> = tiled(32, HIDDEN, &repeated)
-        .iter()
-        .flat_map(|v| truncate_to_bf16(*v).to_le_bytes())
-        .collect();
-    let out = run_kernel_tensors(
-        &sum_row_probe_program(96, "bf16", "bf16", "bf16"),
-        &[&repeated_bytes, &ones_bytes],
-        1024 * 2,
-    );
+    let repeated_bytes: Vec<u8> = tiled(32, HIDDEN, &repeated).iter().flat_map(|v| truncate_to_bf16(*v).to_le_bytes()).collect();
+    let out = run_kernel_tensors(&sum_row_probe_program(96, "bf16", "bf16", "bf16"), &[&repeated_bytes, &ones_bytes], 1024 * 2);
     let got = widen_bf16(u16::from_le_bytes(out[0..2].try_into().unwrap()));
     eprintln!(
         "pattern repeated 96 tiles: got {got}, want {}, rel {}",
@@ -11972,15 +9697,8 @@ fn probe_bf16_row_fold() {
             }
         }
     }
-    let rotated_bytes: Vec<u8> = tiled(32, HIDDEN, &rotated)
-        .iter()
-        .flat_map(|v| truncate_to_bf16(*v).to_le_bytes())
-        .collect();
-    let out = run_kernel_tensors(
-        &sum_row_probe_program(96, "bf16", "bf16", "bf16"),
-        &[&rotated_bytes, &ones_bytes],
-        1024 * 2,
-    );
+    let rotated_bytes: Vec<u8> = tiled(32, HIDDEN, &rotated).iter().flat_map(|v| truncate_to_bf16(*v).to_le_bytes()).collect();
+    let out = run_kernel_tensors(&sum_row_probe_program(96, "bf16", "bf16", "bf16"), &[&rotated_bytes, &ones_bytes], 1024 * 2);
     let got = widen_bf16(u16::from_le_bytes(out[0..2].try_into().unwrap()));
     eprintln!(
         "pattern rotated 96 tiles: got {got}, want {}, rel {}",
@@ -11988,15 +9706,8 @@ fn probe_bf16_row_fold() {
         (got - pattern_row0 * 96.0) / (pattern_row0 * 96.0)
     );
     {
-        let out = run_kernel_tensors(
-            &sum_row_probe_program(96, "bf16", "bf16", "bf16"),
-            &[&x_bytes, &ones_bytes],
-            1024 * 2,
-        );
-        let got: Vec<f32> = out
-            .chunks_exact(2)
-            .map(|c| widen_bf16(u16::from_le_bytes(c.try_into().unwrap())))
-            .collect();
+        let out = run_kernel_tensors(&sum_row_probe_program(96, "bf16", "bf16", "bf16"), &[&x_bytes, &ones_bytes], 1024 * 2);
+        let got: Vec<f32> = out.chunks_exact(2).map(|c| widen_bf16(u16::from_le_bytes(c.try_into().unwrap()))).collect();
         for row in 0..4 {
             let want: f32 = (0..HIDDEN)
                 .map(|c| {
@@ -12004,66 +9715,35 @@ fn probe_bf16_row_fold() {
                     x * x
                 })
                 .sum();
-            eprintln!(
-                "row {row}: got {} want {want} rel {}",
-                got[tile_index(row, 0)],
-                (got[tile_index(row, 0)] - want) / want
-            );
+            eprintln!("row {row}: got {} want {want} rel {}", got[tile_index(row, 0)], (got[tile_index(row, 0)] - want) / want);
         }
     }
     // The f32 input must be in the page layout, exactly as the bf16 one is: the
     // kernel's `copy` reads page 0 of the parameter.
-    let x_f32: Vec<u8> = tiled(32, HIDDEN, &xw)
-        .iter()
-        .flat_map(|v| v.to_le_bytes())
-        .collect();
-    let ones_f32: Vec<u8> = ones
-        .iter()
-        .flat_map(|h| widen_bf16(*h).to_le_bytes())
-        .collect();
+    let x_f32: Vec<u8> = tiled(32, HIDDEN, &xw).iter().flat_map(|v| v.to_le_bytes()).collect();
+    let ones_f32: Vec<u8> = ones.iter().flat_map(|h| widen_bf16(*h).to_le_bytes()).collect();
     // A bf16 tile folded into an f32 acc is accepted by the verifier now, but a
     // wide module packs the staged bf16 operand through `pack_fmt_conv_mode`
     // `0x105`, which ttsim does not model (PACR aborts); that form needs
     // silicon, so it is not run here.
     for n in [1u32, 2, 4, 8, 16, 32, 48, 96] {
-        let out = run_kernel_tensors(
-            &sum_row_probe_program(n, "f32", "f32", "f32"),
-            &[&x_f32, &ones_f32],
-            1024 * 4,
-        );
+        let out = run_kernel_tensors(&sum_row_probe_program(n, "f32", "f32", "f32"), &[&x_f32, &ones_f32], 1024 * 4);
         let got = f32::from_le_bytes(out[0..4].try_into().unwrap());
         let want: f32 = tile_sums[..n as usize].iter().sum();
-        eprintln!(
-            "f32 acc, {n} tiles: got {got}, want {want}, rel {}",
-            (got - want) / want
-        );
+        eprintln!("f32 acc, {n} tiles: got {got}, want {want}, rel {}", (got - want) / want);
         assert_eq!(got, want, "f32 acc over {n} tiles");
     }
     for unit in [1.0f32, 1.25, 1.5, 2.5, 3.0, 4.0] {
         let u: Vec<f32> = (0..32 * HIDDEN).map(|_| unit).collect();
         let tiled_u = tiled(32, HIDDEN, &u);
         let u_bytes: Vec<u8> = tiled_u.iter().flat_map(|v| v.to_le_bytes()).collect();
-        let out = run_kernel_tensors(
-            &sum_row_probe_program(96, "f32", "f32", "f32"),
-            &[&u_bytes, &ones_f32],
-            1024 * 4,
-        );
+        let out = run_kernel_tensors(&sum_row_probe_program(96, "f32", "f32", "f32"), &[&u_bytes, &ones_f32], 1024 * 4);
         let row0 = f32::from_le_bytes(out[0..4].try_into().unwrap());
-        eprintln!(
-            "f32 uniform {unit}, 96 tiles: row0 {row0}, want {}",
-            96.0 * 32.0 * unit * unit
-        );
+        eprintln!("f32 uniform {unit}, 96 tiles: row0 {row0}, want {}", 96.0 * 32.0 * unit * unit);
         assert_eq!(row0, 96.0 * 32.0 * unit * unit, "f32 uniform {unit}");
     }
-    let out = run_kernel_tensors(
-        &sum_row_probe_program(1, "f32", "f32", "f32"),
-        &[&x_f32, &ones_f32],
-        1024 * 4,
-    );
-    let one: Vec<f32> = out
-        .chunks_exact(4)
-        .map(|c| f32::from_le_bytes(c.try_into().unwrap()))
-        .collect();
+    let out = run_kernel_tensors(&sum_row_probe_program(1, "f32", "f32", "f32"), &[&x_f32, &ones_f32], 1024 * 4);
+    let one: Vec<f32> = out.chunks_exact(4).map(|c| f32::from_le_bytes(c.try_into().unwrap())).collect();
     for row in 0..32 {
         let v = one[tile_index(row, 0)];
         let want: f32 = (0..32)
@@ -12076,10 +9756,7 @@ fn probe_bf16_row_fold() {
     }
     eprintln!(
         "f32 first elements: {:?}",
-        out[0..32]
-            .chunks_exact(4)
-            .map(|c| f32::from_le_bytes(c.try_into().unwrap()))
-            .collect::<Vec<_>>()
+        out[0..32].chunks_exact(4).map(|c| f32::from_le_bytes(c.try_into().unwrap())).collect::<Vec<_>>()
     );
     // The A/B: the squares are in the page, so nothing is staged.
     let sq_f32: Vec<f32> = (0..32 * HIDDEN)
@@ -12088,19 +9765,9 @@ fn probe_bf16_row_fold() {
             x * x
         })
         .collect();
-    let sq_bytes: Vec<u8> = tiled(32, HIDDEN, &sq_f32)
-        .iter()
-        .flat_map(|v| v.to_le_bytes())
-        .collect();
-    let out = run_kernel_tensors(
-        &sum_loaded_probe_program(1, "f32", "f32", "f32"),
-        &[&sq_bytes, &ones_f32],
-        1024 * 4,
-    );
-    let one: Vec<f32> = out
-        .chunks_exact(4)
-        .map(|c| f32::from_le_bytes(c.try_into().unwrap()))
-        .collect();
+    let sq_bytes: Vec<u8> = tiled(32, HIDDEN, &sq_f32).iter().flat_map(|v| v.to_le_bytes()).collect();
+    let out = run_kernel_tensors(&sum_loaded_probe_program(1, "f32", "f32", "f32"), &[&sq_bytes, &ones_f32], 1024 * 4);
+    let one: Vec<f32> = out.chunks_exact(4).map(|c| f32::from_le_bytes(c.try_into().unwrap())).collect();
     for row in 0..32 {
         let v = one[tile_index(row, 0)];
         let want: f32 = (0..32)
@@ -12113,15 +9780,8 @@ fn probe_bf16_row_fold() {
     }
     // The pack path on its own: store the computed tile to a declared buffer.
     let tiled_sq = tiled(32, HIDDEN, &sq_f32);
-    let out = run_kernel_tensors(
-        &mul_store_probe_program(1, "f32"),
-        &[&x_f32],
-        HIDDEN * 32 * 4,
-    );
-    let stored: Vec<f32> = out
-        .chunks_exact(4)
-        .map(|c| f32::from_le_bytes(c.try_into().unwrap()))
-        .collect();
+    let out = run_kernel_tensors(&mul_store_probe_program(1, "f32"), &[&x_f32], HIDDEN * 32 * 4);
+    let stored: Vec<f32> = out.chunks_exact(4).map(|c| f32::from_le_bytes(c.try_into().unwrap())).collect();
     for i in 0..1024 {
         assert_eq!(stored[i], tiled_sq[i], "the packed square at element {i}");
     }
@@ -12134,8 +9794,7 @@ fn probe_bf16_row_fold() {
 /// model: silicon only.
 #[test]
 fn bf16_rms_norm_runs_on_the_simulator() {
-    if bf16_late_pack_skip("the bf16 rms_norm (f32 acc and tail pack to bf16 out of a 32-bit Dst)")
-    {
+    if bf16_late_pack_skip("the bf16 rms_norm (f32 acc and tail pack to bf16 out of a 32-bit DstId)") {
         return;
     }
     const HIDDEN: usize = 3072;
@@ -12163,45 +9822,26 @@ fn bf16_rms_norm_runs_on_the_simulator() {
         })
         .collect();
     // The kernel's input is the bf16 truncation; the oracle widens it back.
-    let xw: Vec<f32> = x_f
-        .iter()
-        .map(|v| widen_bf16(truncate_to_bf16(*v)))
-        .collect();
-    let sw: Vec<f32> = scale_f
-        .iter()
-        .map(|v| widen_bf16(truncate_to_bf16(*v)))
-        .collect();
+    let xw: Vec<f32> = x_f.iter().map(|v| widen_bf16(truncate_to_bf16(*v))).collect();
+    let sw: Vec<f32> = scale_f.iter().map(|v| widen_bf16(truncate_to_bf16(*v))).collect();
     let tiled_x = tiled(32, HIDDEN, &xw);
     let tiled_s = tiled(32, HIDDEN, &sw);
-    let x_bytes: Vec<u8> = tiled_x
-        .iter()
-        .flat_map(|v| truncate_to_bf16(*v).to_le_bytes())
-        .collect();
-    let s_bytes: Vec<u8> = tiled_s
-        .iter()
-        .flat_map(|v| truncate_to_bf16(*v).to_le_bytes())
-        .collect();
+    let x_bytes: Vec<u8> = tiled_x.iter().flat_map(|v| truncate_to_bf16(*v).to_le_bytes()).collect();
+    let s_bytes: Vec<u8> = tiled_s.iter().flat_map(|v| truncate_to_bf16(*v).to_le_bytes()).collect();
     let mut ones = vec![0u16; 1024];
     for row in 0..32 {
         ones[tile_index(row, 0)] = truncate_to_bf16(1.0);
     }
     let ones_bytes: Vec<u8> = ones.iter().flat_map(|h| h.to_le_bytes()).collect();
-    let out = run_kernel_tensors(
-        RMS_NORM_BF16,
-        &[&x_bytes, &s_bytes, &ones_bytes],
-        COLS * 1024 * 2,
-    );
-    let got: Vec<f32> = out
-        .chunks_exact(2)
-        .map(|c| widen_bf16(u16::from_le_bytes(c.try_into().unwrap())))
-        .collect();
+    let out = run_kernel_tensors(RMS_NORM_BF16, &[&x_bytes, &s_bytes, &ones_bytes], COLS * 1024 * 2);
+    let got: Vec<f32> = out.chunks_exact(2).map(|c| widen_bf16(u16::from_le_bytes(c.try_into().unwrap()))).collect();
     let mut worst = 0.0f32;
     let mut worst_at = (0usize, 0usize);
     // The oracle mirrors the datapath: the 96-tile fold accumulates in f32
     // (the Matrix Unit's `fp32_acc` path), so the tile-partials add exactly
     // and only the squares round (once, at the staging pack); the tail runs
     // in f32 lanes, and the answer rounds at the final pack. The `bf` calls
-    // are the conservative bound, not the truncation the old bf16-`Dst` form
+    // are the conservative bound, not the truncation the old bf16-`DstId` form
     // needed at every add.
     let bf = |v: f32| widen_bf16(truncate_to_bf16(v));
     let inv = 1.0 / HIDDEN as f32;
@@ -12239,7 +9879,7 @@ fn bf16_rms_norm_runs_on_the_simulator() {
     eprintln!("bf16 rms_norm: worst error {worst} at {worst_at:?}");
 }
 
-/// `softmax` down a tile's columns in a bf16 kernel: a 16-bit `Dst`, a bf16
+/// `softmax` down a tile's columns in a bf16 kernel: a 16-bit `DstId`, a bf16
 /// accumulator, and constants at the tile's dtype.
 const SOFTMAX_COL_BF16: &str = "\
 grid 1,1
@@ -12301,22 +9941,15 @@ fn bf16_softmax_runs_on_the_simulator() {
     let s_bytes: Vec<u8> = scaler.iter().flat_map(|h| h.to_le_bytes()).collect();
     let mut want = vec![0.0f32; 1024];
     for column in 0..32 {
-        let hi = (0..32)
-            .map(|row| xw[tile_index(row, column)])
-            .fold(f32::NEG_INFINITY, f32::max);
-        let exps: Vec<f32> = (0..32)
-            .map(|row| (xw[tile_index(row, column)] - hi).exp())
-            .collect();
+        let hi = (0..32).map(|row| xw[tile_index(row, column)]).fold(f32::NEG_INFINITY, f32::max);
+        let exps: Vec<f32> = (0..32).map(|row| (xw[tile_index(row, column)] - hi).exp()).collect();
         let sum: f32 = exps.iter().sum();
         for row in 0..32 {
             want[tile_index(row, column)] = exps[row] / sum;
         }
     }
     let out = run_kernel_tensors(SOFTMAX_COL_BF16, &[&x_bytes, &s_bytes], 1024 * 2);
-    let got: Vec<f32> = out
-        .chunks_exact(2)
-        .map(|c| widen_bf16(u16::from_le_bytes(c.try_into().unwrap())))
-        .collect();
+    let got: Vec<f32> = out.chunks_exact(2).map(|c| widen_bf16(u16::from_le_bytes(c.try_into().unwrap()))).collect();
     let mut worst = 0.0f32;
     for i in 0..1024 {
         let (row, column) = tile_rc(i);
@@ -12324,19 +9957,11 @@ fn bf16_softmax_runs_on_the_simulator() {
         worst = worst.max(error);
         // Two bf16 ulps of the result: the exponentials and the reciprocal are
         // bf16 data between instructions. Measured worst is 7.6e-4.
-        assert!(
-            error <= 2e-3,
-            "bf16 softmax, element {i} at ({row}, {column}): got {}, want {}",
-            got[i],
-            want[i]
-        );
+        assert!(error <= 2e-3, "bf16 softmax, element {i} at ({row}, {column}): got {}, want {}", got[i], want[i]);
     }
     for column in 0..32 {
         let sum: f32 = (0..32).map(|row| got[tile_index(row, column)]).sum();
-        assert!(
-            (sum - 1.0).abs() <= 5e-2,
-            "bf16 softmax: column {column} sums to {sum}, not one"
-        );
+        assert!((sum - 1.0).abs() <= 5e-2, "bf16 softmax: column {column} sums to {sum}, not one");
     }
     eprintln!("bf16 softmax: worst error {worst}");
 }
@@ -12378,10 +10003,7 @@ fn a_gather_is_pure_data_movement() {
     let w: Vec<f32> = (0..32768).map(|i| i as f32).collect();
     let weight: Vec<u8> = w.iter().flat_map(|v| v.to_le_bytes()).collect();
     let out = run_kernel_tensors(GATHER, &[&ids, &weight], 1024 * 4);
-    let got: Vec<f32> = out
-        .chunks_exact(4)
-        .map(|c| f32::from_le_bytes(c.try_into().unwrap()))
-        .collect();
+    let got: Vec<f32> = out.chunks_exact(4).map(|c| f32::from_le_bytes(c.try_into().unwrap())).collect();
     // Lane `lane` lands in tile row `lane`, and each lane's row is row 0 of the
     // tile its index names.
     for (lane, &token) in tokens.iter().enumerate() {
@@ -12426,22 +10048,11 @@ fn a_row_scatter_writes_a_parameter_in_the_tile_layout() {
     let source_bytes: Vec<u8> = source.iter().flat_map(|v| v.to_le_bytes()).collect();
     let zeros = vec![0u8; 1024 * 4];
     let out = run_kernel_tensors(SCATTER, &[&source_bytes, &zeros], 1024 * 4);
-    let got: Vec<f32> = out
-        .chunks_exact(4)
-        .map(|c| f32::from_le_bytes(c.try_into().unwrap()))
-        .collect();
+    let got: Vec<f32> = out.chunks_exact(4).map(|c| f32::from_le_bytes(c.try_into().unwrap())).collect();
     for row in 0..32 {
         for column in 0..32 {
-            let want = if row == 7 {
-                source[tile_index(5, column)]
-            } else {
-                0.0
-            };
-            assert_eq!(
-                got[tile_index(row, column)],
-                want,
-                "row {row} column {column}"
-            );
+            let want = if row == 7 { source[tile_index(5, column)] } else { 0.0 };
+            assert_eq!(got[tile_index(row, column)], want, "row {row} column {column}");
         }
     }
 }
@@ -12450,7 +10061,7 @@ fn a_row_scatter_writes_a_parameter_in_the_tile_layout() {
 /// `(column, row)` of the source, and the four 16x16 faces move with the
 /// elements (face `(fr, fc)` becomes face `(fc, fr)`). This is tt-metal's
 /// `transpose_tile` for a 16-bit source: the unpacker does the whole transpose
-/// while it fills `SrcA`, and the datacopy into `Dst` widens the bf16 element
+/// while it fills `SrcA`, and the datacopy into `DstId` widens the bf16 element
 /// exactly. The transpose is a bit move, so every element must match exactly.
 #[test]
 fn transpose_runs_on_the_simulator() {
@@ -12478,24 +10089,17 @@ copy 32,32 %pout [0] = %bout [0]
         .collect();
     let bytes: Vec<u8> = x.iter().flat_map(|h| h.to_le_bytes()).collect();
     let out = run_kernel_tensors(TRANSPOSE, &[&bytes], 1024 * 2);
-    let got: Vec<u16> = out
-        .chunks_exact(2)
-        .map(|c| u16::from_le_bytes(c.try_into().unwrap()))
-        .collect();
+    let got: Vec<u16> = out.chunks_exact(2).map(|c| u16::from_le_bytes(c.try_into().unwrap())).collect();
     for row in 0..32 {
         for column in 0..32 {
-            assert_eq!(
-                got[tile_index(row, column)],
-                x[tile_index(column, row)],
-                "element ({row}, {column})"
-            );
+            assert_eq!(got[tile_index(row, column)], x[tile_index(column, row)], "element ({row}, {column})");
         }
     }
 }
 
 /// The standalone 32-bit transpose, two pages: tt-metal's `transpose_tile`
 /// 32-bit arm (`hw/inc/api/compute/transpose.h:129-134`) — unpack each face to
-/// `Dst` with `transpose_of_faces`, publish the dummy `SrcB`/`SrcA` valid, then
+/// `DstId` with `transpose_of_faces`, publish the dummy `SrcB`/`SrcA` valid, then
 /// `transpose_dest_32b<false>` in place. `f32` is a raw 32-bit element, so the
 /// integer page must come back exactly; the full-mantissa page measures whether
 /// the half-pass leaves the value bit-exact or tf32-rounded.
@@ -12518,17 +10122,14 @@ endloop
     let run = |x: &[f32]| -> Vec<f32> {
         let bytes: Vec<u8> = x.iter().flat_map(|v| v.to_le_bytes()).collect();
         let out = run_kernel_tensors(TRANSPOSE_F32, &[&bytes], 2048 * 4);
-        out.chunks_exact(4)
-            .map(|c| f32::from_le_bytes(c.try_into().unwrap()))
-            .collect()
+        out.chunks_exact(4).map(|c| f32::from_le_bytes(c.try_into().unwrap())).collect()
     };
     let transposed = |x: &[f32]| -> Vec<f32> {
         let mut y = vec![0.0f32; x.len()];
         for page in 0..x.len() / 1024 {
             for row in 0..32 {
                 for column in 0..32 {
-                    y[page * 1024 + tile_index(row, column)] =
-                        x[page * 1024 + tile_index(column, row)];
+                    y[page * 1024 + tile_index(row, column)] = x[page * 1024 + tile_index(column, row)];
                 }
             }
         }
@@ -12540,11 +10141,7 @@ endloop
     let want = transposed(&x);
     let got = run(&x);
     for i in 0..x.len() {
-        assert_eq!(
-            got[i], want[i],
-            "integer element {i}: got {}, want {}",
-            got[i], want[i]
-        );
+        assert_eq!(got[i], want[i], "integer element {i}: got {}, want {}", got[i], want[i]);
     }
 
     // Full mantissa: the value is not tf32-representable, so any rounding in
@@ -12594,7 +10191,7 @@ endloop
 
 /// The transpose composed with the Matrix Unit: `scores = q @ kᵀ`, the first
 /// GEMM of attention. `q`, `k` and the accumulator are bf16, so the kernel is
-/// one 16-bit `Dst` and the transpose takes the unpacker path.
+/// one 16-bit `DstId` and the transpose takes the unpacker path.
 #[test]
 fn q_times_k_transposed_runs_on_the_simulator() {
     if bf16_to_dst_skip("q @ k transposed") {
@@ -12650,25 +10247,18 @@ copy 32,32 %pout [0] = %bo [0]
     let q_bytes: Vec<u8> = q.iter().flat_map(|h| h.to_le_bytes()).collect();
     let k_bytes: Vec<u8> = k.iter().flat_map(|h| h.to_le_bytes()).collect();
     let out = run_kernel_tensors(QK_TRANSPOSED, &[&q_bytes, &k_bytes], 1024 * 2);
-    let got: Vec<u16> = out
-        .chunks_exact(2)
-        .map(|c| u16::from_le_bytes(c.try_into().unwrap()))
-        .collect();
+    let got: Vec<u16> = out.chunks_exact(2).map(|c| u16::from_le_bytes(c.try_into().unwrap())).collect();
     for row in 0..32 {
         for column in 0..32 {
-            assert_eq!(
-                got[tile_index(row, column)],
-                truncate_to_bf16(want[tile_index(row, column)]),
-                "score ({row}, {column})"
-            );
+            assert_eq!(got[tile_index(row, column)], truncate_to_bf16(want[tile_index(row, column)]), "score ({row}, {column})");
         }
     }
 }
 
-/// The same product with a 32-bit `Dst`: `q`, `k` and the transpose are bf16,
+/// The same product with a 32-bit `DstId`: `q`, `k` and the transpose are bf16,
 /// the accumulator is `f32`. The transpose takes the same unpacker path, but it
-/// writes fp32 `Dst` rows, and everything after it runs in the wide bank — the
-/// case that catches a `Dst` address modifier left parked in a slot a later
+/// writes fp32 `DstId` rows, and everything after it runs in the wide bank — the
+/// case that catches a `DstId` address modifier left parked in a slot a later
 /// `SFPSTORE` reads (the accumulator fill) or in the slot the `matmul`'s MVMUL
 /// steps with.
 #[test]
@@ -12729,17 +10319,10 @@ copy 32,32 %pout [0] = %bo [0]
     let q_bytes: Vec<u8> = q.iter().flat_map(|h| h.to_le_bytes()).collect();
     let k_bytes: Vec<u8> = k.iter().flat_map(|h| h.to_le_bytes()).collect();
     let out = run_kernel_tensors(QK_TRANSPOSED_F32, &[&q_bytes, &k_bytes], 1024 * 4);
-    let got: Vec<f32> = out
-        .chunks_exact(4)
-        .map(|c| f32::from_le_bytes(c.try_into().unwrap()))
-        .collect();
+    let got: Vec<f32> = out.chunks_exact(4).map(|c| f32::from_le_bytes(c.try_into().unwrap())).collect();
     for row in 0..32 {
         for column in 0..32 {
-            assert_eq!(
-                got[tile_index(row, column)],
-                want[tile_index(row, column)],
-                "score ({row}, {column})"
-            );
+            assert_eq!(got[tile_index(row, column)], want[tile_index(row, column)], "score ({row}, {column})");
         }
     }
 }
@@ -12781,9 +10364,7 @@ copy 32,32 %pout [0] = %bo [0]
         let q_bytes: Vec<u8> = q.iter().flat_map(|v| v.to_le_bytes()).collect();
         let k_bytes: Vec<u8> = k.iter().flat_map(|v| v.to_le_bytes()).collect();
         let out = run_kernel_tensors(QK_FUSED, &[&q_bytes, &k_bytes], 1024 * 4);
-        out.chunks_exact(4)
-            .map(|c| f32::from_le_bytes(c.try_into().unwrap()))
-            .collect()
+        out.chunks_exact(4).map(|c| f32::from_le_bytes(c.try_into().unwrap())).collect()
     };
     let transpose = |v: &[f32]| -> Vec<f32> {
         let mut t = vec![0.0f32; 1024];
@@ -12812,20 +10393,14 @@ copy 32,32 %pout [0] = %bo [0]
     let got = run(&q, &k);
     for i in 0..1024 {
         let (row, column) = tile_rc(i);
-        assert_eq!(
-            got[i], want[i],
-            "integer q @ kᵀ, element {i} at ({row}, {column}): got {}, want {}",
-            got[i], want[i]
-        );
+        assert_eq!(got[i], want[i], "integer q @ kᵀ, element {i} at ({row}, {column}): got {}, want {}", got[i], want[i]);
     }
 
     // A full-mantissa `k` with an all-ones `q`: every term is positive, so the
     // sum does not cancel and the error is the tf32 operand truncation alone
     // (at most 2^-10 relative), not an amplified near-zero result.
     let q_ones: Vec<f32> = vec![1.0; 1024];
-    let k: Vec<f32> = (0..1024)
-        .map(|i| 1.0 + ((i * 7) % 400) as f32 / 1000.0)
-        .collect();
+    let k: Vec<f32> = (0..1024).map(|i| 1.0 + ((i * 7) % 400) as f32 / 1000.0).collect();
     let want = tile_matmul(&q_ones, &transpose(&k));
     let got = run(&q_ones, &k);
     let mut worst = 0.0f32;
@@ -12844,12 +10419,7 @@ copy 32,32 %pout [0] = %bo [0]
          ({}, {}): got {}, want {}",
         worst_at.0, worst_at.1, worst_at.2, worst_at.3
     );
-    assert!(
-        worst <= 1e-3,
-        "tf32 operands are read at 1e-3 relative: worst {worst:.3e} at ({}, {})",
-        worst_at.0,
-        worst_at.1
-    );
+    assert!(worst <= 1e-3, "tf32 operands are read at 1e-3 relative: worst {worst:.3e} at ({}, {})", worst_at.0, worst_at.1);
 }
 
 /// The same fused product with `bf16` operands. The simulator was attempted;
@@ -12912,17 +10482,10 @@ copy 32,32 %pout [0] = %bo [0]
     let q_bytes: Vec<u8> = q_b.iter().flat_map(|h| h.to_le_bytes()).collect();
     let k_bytes: Vec<u8> = k_b.iter().flat_map(|h| h.to_le_bytes()).collect();
     let out = run_kernel_tensors(QK_FUSED_BF16, &[&q_bytes, &k_bytes], 1024 * 2);
-    let got: Vec<u16> = out
-        .chunks_exact(2)
-        .map(|c| u16::from_le_bytes(c.try_into().unwrap()))
-        .collect();
+    let got: Vec<u16> = out.chunks_exact(2).map(|c| u16::from_le_bytes(c.try_into().unwrap())).collect();
     for row in 0..32 {
         for column in 0..32 {
-            assert_eq!(
-                got[tile_index(row, column)],
-                truncate_to_bf16(want[tile_index(row, column)]),
-                "score ({row}, {column})"
-            );
+            assert_eq!(got[tile_index(row, column)], truncate_to_bf16(want[tile_index(row, column)]), "score ({row}, {column})");
         }
     }
 }
@@ -13011,14 +10574,9 @@ fn a_causal_mask_hides_the_future_keys() {
     let m_bytes: Vec<u8> = mask.iter().flat_map(|v| v.to_le_bytes()).collect();
     let s_bytes: Vec<u8> = scaler.iter().flat_map(|v| v.to_le_bytes()).collect();
     let out = run_kernel_tensors(MASKED_SOFTMAX, &[&x_bytes, &m_bytes, &s_bytes], 4096);
-    let got: Vec<f32> = out
-        .chunks_exact(4)
-        .map(|c| f32::from_le_bytes(c.try_into().unwrap()))
-        .collect();
+    let got: Vec<f32> = out.chunks_exact(4).map(|c| f32::from_le_bytes(c.try_into().unwrap())).collect();
     for column in 0..32 {
-        let scores: Vec<f32> = (0..32)
-            .map(|row| x[tile_index(row, column)] + mask[tile_index(row, column)])
-            .collect();
+        let scores: Vec<f32> = (0..32).map(|row| x[tile_index(row, column)] + mask[tile_index(row, column)]).collect();
         let high = scores.iter().copied().fold(f32::NEG_INFINITY, f32::max);
         let exps: Vec<f32> = scores.iter().map(|s| (s - high).exp()).collect();
         let sum: f32 = exps.iter().sum();
@@ -13034,10 +10592,7 @@ fn a_causal_mask_hides_the_future_keys() {
             }
         }
         let total: f32 = (0..32).map(|row| got[tile_index(row, column)]).sum();
-        assert!(
-            (total - 1.0).abs() <= 2e-3,
-            "query {column} sums to {total}, not one"
-        );
+        assert!((total - 1.0).abs() <= 2e-3, "query {column} sums to {total}, not one");
     }
 }
 
@@ -13076,10 +10631,7 @@ fn repeat_kv_copies_a_head_into_every_query_head() {
         .collect();
     let head_bytes: Vec<u8> = head.iter().flat_map(|v| v.to_le_bytes()).collect();
     let out = run_kernel_tensors(REPEAT_KV, &[&head_bytes], 4 * 4096);
-    let got: Vec<f32> = out
-        .chunks_exact(4)
-        .map(|c| f32::from_le_bytes(c.try_into().unwrap()))
-        .collect();
+    let got: Vec<f32> = out.chunks_exact(4).map(|c| f32::from_le_bytes(c.try_into().unwrap())).collect();
     for head_index in 0..4 {
         let page = &got[head_index * 1024..(head_index + 1) * 1024];
         assert_eq!(page, head.as_slice(), "query head {head_index}");
@@ -13160,19 +10712,12 @@ fn softmax_then_attention_times_v_runs_on_the_simulator() {
     let v_bytes: Vec<u8> = v.iter().flat_map(|v| v.to_le_bytes()).collect();
     let s_bytes: Vec<u8> = scaler.iter().flat_map(|v| v.to_le_bytes()).collect();
     let out = run_kernel_tensors(SOFTMAX_TIMES_V, &[&x_bytes, &v_bytes, &s_bytes], 4096);
-    let got: Vec<f32> = out
-        .chunks_exact(4)
-        .map(|c| f32::from_le_bytes(c.try_into().unwrap()))
-        .collect();
+    let got: Vec<f32> = out.chunks_exact(4).map(|c| f32::from_le_bytes(c.try_into().unwrap())).collect();
 
     let mut probs = vec![0.0f32; 1024];
     for column in 0..32 {
-        let high = (0..32)
-            .map(|row| x[tile_index(row, column)])
-            .fold(f32::NEG_INFINITY, f32::max);
-        let exps: Vec<f32> = (0..32)
-            .map(|row| (x[tile_index(row, column)] - high).exp())
-            .collect();
+        let high = (0..32).map(|row| x[tile_index(row, column)]).fold(f32::NEG_INFINITY, f32::max);
+        let exps: Vec<f32> = (0..32).map(|row| (x[tile_index(row, column)] - high).exp()).collect();
         let sum: f32 = exps.iter().sum();
         for row in 0..32 {
             probs[tile_index(row, column)] = exps[row] / sum;
@@ -13261,15 +10806,8 @@ fn swiglu_runs_on_the_simulator() {
     };
     let (gw, uw, dw) = (weight(1), weight(2), weight(3));
     let bytes = |v: &[f32]| -> Vec<u8> { v.iter().flat_map(|x| x.to_le_bytes()).collect() };
-    let out = run_kernel_tensors(
-        SWIGLU,
-        &[&bytes(&x), &bytes(&gw), &bytes(&uw), &bytes(&dw)],
-        4096,
-    );
-    let got: Vec<f32> = out
-        .chunks_exact(4)
-        .map(|c| f32::from_le_bytes(c.try_into().unwrap()))
-        .collect();
+    let out = run_kernel_tensors(SWIGLU, &[&bytes(&x), &bytes(&gw), &bytes(&uw), &bytes(&dw)], 4096);
+    let got: Vec<f32> = out.chunks_exact(4).map(|c| f32::from_le_bytes(c.try_into().unwrap())).collect();
 
     let g = tile_matmul(&x, &gw);
     let u = tile_matmul(&x, &uw);
@@ -13322,20 +10860,8 @@ fn a_bf16_row_gather_is_refused_by_the_alignment_rule() {
     let free: Symbol<Free> = unsafe { lib.get(b"ttFree\0") }.expect("ttFree");
     let mut module: *mut c_void = std::ptr::null_mut();
     let mut err: *mut c_char = std::ptr::null_mut();
-    let code = unsafe {
-        compile(
-            EMBEDDING_CAST.as_ptr().cast(),
-            EMBEDDING_CAST.len(),
-            &mut module,
-            &mut err,
-        )
-    };
-    assert_eq!(
-        code,
-        TT_TODO_ACCESS_SHAPE,
-        "a bf16 half-row read has no congruent request: {}",
-        take_error(&free, err)
-    );
+    let code = unsafe { compile(EMBEDDING_CAST.as_ptr().cast(), EMBEDDING_CAST.len(), &mut module, &mut err) };
+    assert_eq!(code, TT_TODO_ACCESS_SHAPE, "a bf16 half-row read has no congruent request: {}", take_error(&free, err));
     assert!(module.is_null());
 }
 
@@ -13377,10 +10903,7 @@ fn lm_head_has_one_live_row() {
     let a_bytes: Vec<u8> = hidden.iter().flat_map(|v| v.to_le_bytes()).collect();
     let w_bytes: Vec<u8> = w.iter().flat_map(|v| v.to_le_bytes()).collect();
     let out = run_kernel_tensors(LM_HEAD, &[&a_bytes, &w_bytes], 4096);
-    let got: Vec<f32> = out
-        .chunks_exact(4)
-        .map(|c| f32::from_le_bytes(c.try_into().unwrap()))
-        .collect();
+    let got: Vec<f32> = out.chunks_exact(4).map(|c| f32::from_le_bytes(c.try_into().unwrap())).collect();
     let want = tile_matmul(&hidden, &w);
     for column in 0..32 {
         assert!(
@@ -13392,11 +10915,7 @@ fn lm_head_has_one_live_row() {
     }
     for row in 1..32 {
         for column in 0..32 {
-            assert_eq!(
-                got[tile_index(row, column)],
-                0.0,
-                "row {row} of the product is not live"
-            );
+            assert_eq!(got[tile_index(row, column)], 0.0, "row {row} of the product is not live");
         }
     }
 }
@@ -13482,7 +11001,7 @@ fn gate_proj_mcast(h: u32, w: u32, kb: u32) -> String {
         s.push_str(&format!("%brow{c} = mul %nr{c} %ktiles\n"));
     }
     // The accumulator is cleared before the k loop, as tt-metal's `tile_regs_acquire`
-    // first product is a `matmul_tiles` into a fresh `Dst` section.
+    // first product is a `matmul_tiles` into a fresh `DstId` section.
     for r in 0..h {
         for c in 0..w {
             s.push_str(&format!("store 32,32 %acc{r}{c} = %zero\n"));
@@ -13507,20 +11026,12 @@ fn gate_proj_mcast(h: u32, w: u32, kb: u32) -> String {
     for j in 0..kb {
         for r in 0..h {
             if j > 0 {
-                s.push_str(&format!(
-                    "{} = add {} %tile\n",
-                    step_name("ka", r, j),
-                    step_name("ka", r, j - 1)
-                ));
+                s.push_str(&format!("{} = add {} %tile\n", step_name("ka", r, j), step_name("ka", r, j - 1)));
             }
         }
         for c in 0..w {
             if j > 0 {
-                s.push_str(&format!(
-                    "{} = add {} %tile\n",
-                    step_name("kbv", c, j),
-                    step_name("kbv", c, j - 1)
-                ));
+                s.push_str(&format!("{} = add {} %tile\n", step_name("kbv", c, j), step_name("kbv", c, j - 1)));
             }
         }
     }
@@ -13531,18 +11042,10 @@ fn gate_proj_mcast(h: u32, w: u32, kb: u32) -> String {
     let page_b = |c: u32, j: u32| c * kb + j;
     for j in 0..kb {
         for r in 0..h {
-            s.push_str(&format!(
-                "copy 32,32 %ba [{}] cores <0, ..> = %pa [{}]\n",
-                page_a(r, j),
-                step_name("ka", r, j)
-            ));
+            s.push_str(&format!("copy 32,32 %ba [{}] cores <0, ..> = %pa [{}]\n", page_a(r, j), step_name("ka", r, j)));
         }
         for c in 0..w {
-            s.push_str(&format!(
-                "copy 32,32 %bb [{}] cores <.., 0> = %pw [{}]\n",
-                page_b(c, j),
-                step_name("kbv", c, j)
-            ));
+            s.push_str(&format!("copy 32,32 %bb [{}] cores <.., 0> = %pw [{}]\n", page_b(c, j), step_name("kbv", c, j)));
         }
     }
     // One fan-out per operand block: the reservation's pages are contiguous
@@ -13604,24 +11107,12 @@ fn a_multicast_matmul_is_the_same_product() {
     let b: Vec<u8> = ONE_BF16.iter().cycle().take(N * K * 2).copied().collect();
 
     let program = gate_proj_mcast(2, 2, 1)
-        .replace(
-            "%pa = param bf16 16384",
-            &format!("%pa = param bf16 {}", M * K),
-        )
-        .replace(
-            "%pw = param bf16 245760",
-            &format!("%pw = param bf16 {}", N * K),
-        )
-        .replace(
-            "%pc = param f32 245760",
-            &format!("%pc = param f32 {}", M * N),
-        );
+        .replace("%pa = param bf16 16384", &format!("%pa = param bf16 {}", M * K))
+        .replace("%pw = param bf16 245760", &format!("%pw = param bf16 {}", N * K))
+        .replace("%pc = param f32 245760", &format!("%pc = param f32 {}", M * N));
     let scalars = [NX, NY, kt as u64, nt as u64];
     let out = run_kernel_launches(&program, &scalars, &[&a, &b], &[2048, 2048], M * N * 4, 1).0;
-    let got: Vec<f32> = out
-        .chunks_exact(4)
-        .map(|c| f32::from_le_bytes(c.try_into().unwrap()))
-        .collect();
+    let got: Vec<f32> = out.chunks_exact(4).map(|c| f32::from_le_bytes(c.try_into().unwrap())).collect();
     for (m, n) in (0..mt).flat_map(|m| (0..nt).map(move |n| (m, n))) {
         for i in 0..1024 {
             let at = (m * nt + n) * 1024 + i;
@@ -13646,15 +11137,8 @@ fn a_multicast_matmul_runs_on_the_card() {
     const NY: u64 = 10;
     const M: usize = 640;
     const N: usize = 768;
-    let k: usize = std::env::var("SKAM_K")
-        .ok()
-        .and_then(|n| n.parse().ok())
-        .unwrap_or(2048);
-    let launches: usize = std::env::var("SKAM_PERF_LAUNCHES")
-        .ok()
-        .and_then(|n| n.parse().ok())
-        .filter(|n| *n > 0)
-        .unwrap_or(1);
+    let k: usize = std::env::var("SKAM_K").ok().and_then(|n| n.parse().ok()).unwrap_or(2048);
+    let launches: usize = std::env::var("SKAM_PERF_LAUNCHES").ok().and_then(|n| n.parse().ok()).filter(|n| *n > 0).unwrap_or(1);
     let (mt, nt, kt) = (M / 32, N / 32, k / 32);
 
     const ONE_BF16: [u8; 2] = 0x3F80u16.to_le_bytes();
@@ -13662,31 +11146,12 @@ fn a_multicast_matmul_runs_on_the_card() {
     let b: Vec<u8> = ONE_BF16.iter().cycle().take(N * k * 2).copied().collect();
 
     let program = gate_proj_mcast(2, 2, 2)
-        .replace(
-            "%pa = param bf16 16384",
-            &format!("%pa = param bf16 {}", M * k),
-        )
-        .replace(
-            "%pw = param bf16 245760",
-            &format!("%pw = param bf16 {}", N * k),
-        )
-        .replace(
-            "%pc = param f32 245760",
-            &format!("%pc = param f32 {}", M * N),
-        );
+        .replace("%pa = param bf16 16384", &format!("%pa = param bf16 {}", M * k))
+        .replace("%pw = param bf16 245760", &format!("%pw = param bf16 {}", N * k))
+        .replace("%pc = param f32 245760", &format!("%pc = param f32 {}", M * N));
     let scalars = [NX, NY, kt as u64, nt as u64];
-    let (out, elapsed) = run_kernel_launches(
-        &program,
-        &scalars,
-        &[&a, &b],
-        &[2048, 2048],
-        M * N * 4,
-        launches,
-    );
-    let got: Vec<f32> = out
-        .chunks_exact(4)
-        .map(|c| f32::from_le_bytes(c.try_into().unwrap()))
-        .collect();
+    let (out, elapsed) = run_kernel_launches(&program, &scalars, &[&a, &b], &[2048, 2048], M * N * 4, launches);
+    let got: Vec<f32> = out.chunks_exact(4).map(|c| f32::from_le_bytes(c.try_into().unwrap())).collect();
     for (m, n) in (0..mt).flat_map(|m| (0..nt).map(move |n| (m, n))) {
         for i in 0..1024 {
             let at = (m * nt + n) * 1024 + i;
@@ -13705,11 +11170,11 @@ fn a_multicast_matmul_runs_on_the_card() {
 
 /// A k-block accumulator that spills to L1 and resumes: tt-metal's
 /// `enable_reload` path (`bmm_large_block_zm.cpp:56-68`), where the partial
-/// product of the previous block is `copy_tile`d back into `Dst` and the next
+/// product of the previous block is `copy_tile`d back into `DstId` and the next
 /// block's `matmul_tiles` accumulate onto it.
 ///
 /// The program seeds the accumulator from the `interm` page at the top of every
-/// k-block and packs it back at the bottom, so no accumulator lives in `Dst`
+/// k-block and packs it back at the bottom, so no accumulator lives in `DstId`
 /// across the loop; the answer must still be the whole K sum.
 const SPILL_K_LOOP: &str = "\
 grid 1,1
@@ -13788,17 +11253,10 @@ fn a_block_accumulator_crosses_a_k_loop() {
     const ONE_BF16: [u8; 2] = 0x3F80u16.to_le_bytes();
     let bytes: Vec<u8> = ONE_BF16.iter().cycle().take(16384 * 2).copied().collect();
     let out = run_kernel_scalars(BLOCK_SPILL_K_LOOP, &[], &[&bytes, &bytes], 4096 * 4);
-    let got: Vec<f32> = out
-        .chunks_exact(4)
-        .map(|c| f32::from_le_bytes(c.try_into().unwrap()))
-        .collect();
+    let got: Vec<f32> = out.chunks_exact(4).map(|c| f32::from_le_bytes(c.try_into().unwrap())).collect();
     let nz = got.iter().filter(|v| **v != 0.0).count();
     let distinct: std::collections::BTreeSet<u32> = got.iter().map(|v| v.to_bits()).collect();
-    eprintln!(
-        "block spill: {nz}/{} nonzero, distinct {:?}",
-        got.len(),
-        distinct
-    );
+    eprintln!("block spill: {nz}/{} nonzero, distinct {:?}", got.len(), distinct);
     eprintln!("first 8: {:?}", &got[..8]);
     for (i, element) in got.iter().enumerate() {
         assert_eq!(*element, 256.0, "element {i} is the whole K sum");
@@ -13812,25 +11270,22 @@ fn a_spilled_accumulator_keeps_the_whole_k_sum() {
     const ONE_BF16: [u8; 2] = 0x3F80u16.to_le_bytes();
     let bytes: Vec<u8> = ONE_BF16.iter().cycle().take(2048 * 2).copied().collect();
     let out = run_kernel_scalars(SPILL_K_LOOP, &[], &[&bytes, &bytes], 1024 * 4);
-    let got: Vec<f32> = out
-        .chunks_exact(4)
-        .map(|c| f32::from_le_bytes(c.try_into().unwrap()))
-        .collect();
+    let got: Vec<f32> = out.chunks_exact(4).map(|c| f32::from_le_bytes(c.try_into().unwrap())).collect();
     for (i, element) in got.iter().enumerate() {
         assert_eq!(*element, 64.0, "element {i} is the whole K sum");
     }
 }
 
-/// The reuse multicast matmul with a per-core band larger than `Dst`: tt-metal's
+/// The reuse multicast matmul with a per-core band larger than `DstId`: tt-metal's
 /// block loop with the `interm0` spill (`bmm_large_block_zm.cpp`).
 ///
 /// Each core owns an `h`x`w` band of output tiles. A k-block's A pages are
 /// fanned out along the core's row and its B pages down the column, one request
 /// per operand block. The band is walked in 2x2 subblocks; each subblock's four
 /// accumulators are seeded from the L1 partial (`copy_tile`), accumulated, and
-/// packed back, so no accumulator lives in `Dst` across the k loop while the
+/// packed back, so no accumulator lives in `DstId` across the k loop while the
 /// whole band's partial sums stay in L1. That is what lets the band be bigger
-/// than the eight `Dst` slots, and a bigger band is what makes each page read
+/// than the eight `DstId` slots, and a bigger band is what makes each page read
 /// pay for more MVMULs.
 fn gate_proj_mcast_band(h: u32, w: u32, kb: u32) -> String {
     assert!(h % 2 == 0 && w % 2 == 0, "subblocks are 2x2");
@@ -13926,37 +11381,21 @@ fn gate_proj_mcast_band(h: u32, w: u32, kb: u32) -> String {
         for j in 0..kb {
             for r in 0..h {
                 if j > 0 {
-                    s.push_str(&format!(
-                        "{} = add {} %tile\n",
-                        step_name("ka", r, j),
-                        step_name("ka", r, j - 1)
-                    ));
+                    s.push_str(&format!("{} = add {} %tile\n", step_name("ka", r, j), step_name("ka", r, j - 1)));
                 }
             }
             for c in 0..w {
                 if j > 0 {
-                    s.push_str(&format!(
-                        "{} = add {} %tile\n",
-                        step_name("kbv", c, j),
-                        step_name("kbv", c, j - 1)
-                    ));
+                    s.push_str(&format!("{} = add {} %tile\n", step_name("kbv", c, j), step_name("kbv", c, j - 1)));
                 }
             }
         }
         for j in 0..kb {
             for r in 0..h {
-                s.push_str(&format!(
-                    "copy 32,32 %ba [{}] cores <0, ..> = %pa [{}]\n",
-                    r * kb + j,
-                    step_name("ka", r, j)
-                ));
+                s.push_str(&format!("copy 32,32 %ba [{}] cores <0, ..> = %pa [{}]\n", r * kb + j, step_name("ka", r, j)));
             }
             for c in 0..w {
-                s.push_str(&format!(
-                    "copy 32,32 %bb [{}] cores <.., 0> = %pw [{}]\n",
-                    c * kb + j,
-                    step_name("kbv", c, j)
-                ));
+                s.push_str(&format!("copy 32,32 %bb [{}] cores <.., 0> = %pw [{}]\n", c * kb + j, step_name("kbv", c, j)));
             }
         }
         s.push_str("expand %ba [0] [%apages] <.., ..> from <0, ..>\n");
@@ -13967,48 +11406,25 @@ fn gate_proj_mcast_band(h: u32, w: u32, kb: u32) -> String {
                 sub += 1;
                 // Seed the four accumulators from the block before, exactly
                 // tt-metal's `copy_tile(interm0, i, i)`.
-                for (d, (r, c)) in [
-                    (0, (i, jj)),
-                    (1, (i, jj + 1)),
-                    (2, (i + 1, jj)),
-                    (3, (i + 1, jj + 1)),
-                ] {
+                for (d, (r, c)) in [(0, (i, jj)), (1, (i, jj + 1)), (2, (i + 1, jj)), (3, (i + 1, jj + 1))] {
                     s.push_str(&format!("load 32,32 %acc{d} = %interm [{}]\n", page(r, c)));
                 }
                 for j in 0..kb {
                     // The operands this subblock reads. They are named here
                     // rather than once per block because a value lives in a
-                    // `Dst` slot: eight slots hold four accumulators and four
+                    // `DstId` slot: eight slots hold four accumulators and four
                     // operands, and nothing more.
                     for r in [i, i + 1] {
-                        s.push_str(&format!(
-                            "load 32,32 %a{tag}{sub}_{r}_{j} = %ba [{}]\n",
-                            r * kb + j
-                        ));
+                        s.push_str(&format!("load 32,32 %a{tag}{sub}_{r}_{j} = %ba [{}]\n", r * kb + j));
                     }
                     for c in [jj, jj + 1] {
-                        s.push_str(&format!(
-                            "load 32,32 %b{tag}{sub}_{c}_{j} = %bb [{}]\n",
-                            c * kb + j
-                        ));
+                        s.push_str(&format!("load 32,32 %b{tag}{sub}_{c}_{j} = %bb [{}]\n", c * kb + j));
                     }
-                    for (d, (r, c)) in [
-                        (0, (i, jj)),
-                        (1, (i, jj + 1)),
-                        (2, (i + 1, jj)),
-                        (3, (i + 1, jj + 1)),
-                    ] {
-                        s.push_str(&format!(
-                            "matmul %acc{d} %a{tag}{sub}_{r}_{j} %b{tag}{sub}_{c}_{j}\n"
-                        ));
+                    for (d, (r, c)) in [(0, (i, jj)), (1, (i, jj + 1)), (2, (i + 1, jj)), (3, (i + 1, jj + 1))] {
+                        s.push_str(&format!("matmul %acc{d} %a{tag}{sub}_{r}_{j} %b{tag}{sub}_{c}_{j}\n"));
                     }
                 }
-                for (d, (r, c)) in [
-                    (0, (i, jj)),
-                    (1, (i, jj + 1)),
-                    (2, (i + 1, jj)),
-                    (3, (i + 1, jj + 1)),
-                ] {
+                for (d, (r, c)) in [(0, (i, jj)), (1, (i, jj + 1)), (2, (i + 1, jj)), (3, (i + 1, jj + 1))] {
                     if last {
                         // The last k-block's product is the answer: pack it
                         // straight to the output cb, as tt-metal's `last_out`
@@ -14037,7 +11453,7 @@ fn gate_proj_mcast_band(h: u32, w: u32, kb: u32) -> String {
 }
 /// The 4x4 band with the spill, on the simulator: each core reads its four 2x2
 /// subblocks' partials back from L1 and every output element is still the whole K
-/// sum. A 4x4 band already asks for 16 accumulators, twice the eight `Dst`
+/// sum. A 4x4 band already asks for 16 accumulators, twice the eight `DstId`
 /// slots, so the band can only cross the k loop in L1.
 #[test]
 #[allow(non_snake_case)]
@@ -14045,14 +11461,8 @@ fn gate_proj_mcast_band(h: u32, w: u32, kb: u32) -> String {
 fn a_small_band_scratch() {
     const NX: u64 = 1;
     const NY: u64 = 1;
-    let bh: u32 = std::env::var("SKAM_BH")
-        .ok()
-        .and_then(|v| v.parse().ok())
-        .unwrap_or(2);
-    let bw: u32 = std::env::var("SKAM_BW")
-        .ok()
-        .and_then(|v| v.parse().ok())
-        .unwrap_or(4);
+    let bh: u32 = std::env::var("SKAM_BH").ok().and_then(|v| v.parse().ok()).unwrap_or(2);
+    let bw: u32 = std::env::var("SKAM_BW").ok().and_then(|v| v.parse().ok()).unwrap_or(4);
     let (BH, BW) = (bh, bw);
     let M: usize = 32 * BH as usize;
     let N: usize = 32 * BW as usize;
@@ -14064,24 +11474,12 @@ fn a_small_band_scratch() {
     let b: Vec<u8> = ONE_BF16.iter().cycle().take(N * K * 2).copied().collect();
 
     let program = gate_proj_mcast_band(BH, BW, 2)
-        .replace(
-            "%pa = param bf16 16384",
-            &format!("%pa = param bf16 {}", M * K),
-        )
-        .replace(
-            "%pw = param bf16 245760",
-            &format!("%pw = param bf16 {}", N * K),
-        )
-        .replace(
-            "%pc = param f32 245760",
-            &format!("%pc = param f32 {}", M * N),
-        );
+        .replace("%pa = param bf16 16384", &format!("%pa = param bf16 {}", M * K))
+        .replace("%pw = param bf16 245760", &format!("%pw = param bf16 {}", N * K))
+        .replace("%pc = param f32 245760", &format!("%pc = param f32 {}", M * N));
     let scalars = [NX, NY, kt as u64, nt as u64];
     let out = run_kernel_launches(&program, &scalars, &[&a, &b], &[2048, 2048], M * N * 4, 1).0;
-    let got: Vec<f32> = out
-        .chunks_exact(4)
-        .map(|c| f32::from_le_bytes(c.try_into().unwrap()))
-        .collect();
+    let got: Vec<f32> = out.chunks_exact(4).map(|c| f32::from_le_bytes(c.try_into().unwrap())).collect();
     for (m, n) in (0..mt).flat_map(|m| (0..nt).map(move |n| (m, n))) {
         let at = (m * nt + n) * 1024;
         eprintln!("tile ({m},{n}) = {:?}", &got[at..at + 4]);
@@ -14105,15 +11503,8 @@ fn a_banded_multicast_matmul_is_the_same_product() {
     // column's down the column. Every output element is still compared.
     const M: usize = 32 * 2 * 2;
     const N: usize = 32 * 2 * 2;
-    let k: usize = std::env::var("SKAM_K")
-        .ok()
-        .and_then(|n| n.parse().ok())
-        .unwrap_or(64);
-    let launches: usize = std::env::var("SKAM_PERF_LAUNCHES")
-        .ok()
-        .and_then(|n| n.parse().ok())
-        .filter(|n| *n > 0)
-        .unwrap_or(1);
+    let k: usize = std::env::var("SKAM_K").ok().and_then(|n| n.parse().ok()).unwrap_or(64);
+    let launches: usize = std::env::var("SKAM_PERF_LAUNCHES").ok().and_then(|n| n.parse().ok()).filter(|n| *n > 0).unwrap_or(1);
     let K: usize = k;
     let (mt, nt, kt) = (M / 32, N / 32, K / 32);
     assert_eq!((mt, nt), (2 * 2, 2 * 2));
@@ -14123,27 +11514,11 @@ fn a_banded_multicast_matmul_is_the_same_product() {
     let b: Vec<u8> = ONE_BF16.iter().cycle().take(N * K * 2).copied().collect();
 
     let program = gate_proj_mcast_band(2, 2, 2)
-        .replace(
-            "%pa = param bf16 16384",
-            &format!("%pa = param bf16 {}", M * K),
-        )
-        .replace(
-            "%pw = param bf16 245760",
-            &format!("%pw = param bf16 {}", N * K),
-        )
-        .replace(
-            "%pc = param f32 245760",
-            &format!("%pc = param f32 {}", M * N),
-        );
+        .replace("%pa = param bf16 16384", &format!("%pa = param bf16 {}", M * K))
+        .replace("%pw = param bf16 245760", &format!("%pw = param bf16 {}", N * K))
+        .replace("%pc = param f32 245760", &format!("%pc = param f32 {}", M * N));
     let scalars = [NX, NY, kt as u64, nt as u64];
-    let (out, elapsed) = run_kernel_launches(
-        &program,
-        &scalars,
-        &[&a, &b],
-        &[2048, 2048],
-        M * N * 4,
-        launches,
-    );
+    let (out, elapsed) = run_kernel_launches(&program, &scalars, &[&a, &b], &[2048, 2048], M * N * 4, launches);
     if launches > 1 {
         let per = elapsed / u32::try_from(launches).unwrap_or(1);
         let mac = M as f64 * N as f64 * K as f64;
@@ -14153,10 +11528,7 @@ fn a_banded_multicast_matmul_is_the_same_product() {
             2.0 * mac / per.as_secs_f64() / 1e9
         );
     }
-    let got: Vec<f32> = out
-        .chunks_exact(4)
-        .map(|c| f32::from_le_bytes(c.try_into().unwrap()))
-        .collect();
+    let got: Vec<f32> = out.chunks_exact(4).map(|c| f32::from_le_bytes(c.try_into().unwrap())).collect();
     for (m, n) in (0..mt).flat_map(|m| (0..nt).map(move |n| (m, n))) {
         for i in 0..1024 {
             let at = (m * nt + n) * 1024 + i;
@@ -14229,8 +11601,7 @@ copy 32,32 %out [0] = %bo [0]
     let _device = device();
     let lib = library();
     let compile: Symbol<Compile> = unsafe { lib.get(b"ttCompile\0") }.expect("ttCompile");
-    let unload: Symbol<ModuleUnload> =
-        unsafe { lib.get(b"ttModuleUnload\0") }.expect("ttModuleUnload");
+    let unload: Symbol<ModuleUnload> = unsafe { lib.get(b"ttModuleUnload\0") }.expect("ttModuleUnload");
     let free: Symbol<Free> = unsafe { lib.get(b"ttFree\0") }.expect("ttFree");
     let alloc: Symbol<MemAlloc> = unsafe { lib.get(b"ttMemAlloc\0") }.expect("ttMemAlloc");
     let h2d: Symbol<MemcpyH2D> = unsafe { lib.get(b"ttMemcpyH2D\0") }.expect("ttMemcpyH2D");
@@ -14243,40 +11614,15 @@ copy 32,32 %out [0] = %bo [0]
     // The weight first, then the tensor whose base is one page past its end on
     // every channel: `next`'s page 0 is weight page `P`.
     let mut weight = 0u64;
-    assert_eq!(
-        unsafe { alloc(P * PAGE, PAGE, &mut weight, &mut err) },
-        TT_OK,
-        "weight: {}",
-        take_error(&free, err)
-    );
+    assert_eq!(unsafe { alloc(P * PAGE, PAGE, &mut weight, &mut err) }, TT_OK, "weight: {}", take_error(&free, err));
     let mut next = 0u64;
-    assert_eq!(
-        unsafe { alloc(3 * PAGE, PAGE, &mut next, &mut err) },
-        TT_OK,
-        "next: {}",
-        take_error(&free, err)
-    );
+    assert_eq!(unsafe { alloc(3 * PAGE, PAGE, &mut next, &mut err) }, TT_OK, "next: {}", take_error(&free, err));
     let mut activation = 0u64;
-    assert_eq!(
-        unsafe { alloc(1024 * 2, PAGE, &mut activation, &mut err) },
-        TT_OK,
-        "activation: {}",
-        take_error(&free, err)
-    );
+    assert_eq!(unsafe { alloc(1024 * 2, PAGE, &mut activation, &mut err) }, TT_OK, "activation: {}", take_error(&free, err));
     let mut output = 0u64;
-    assert_eq!(
-        unsafe { alloc(1024 * 4, PAGE, &mut output, &mut err) },
-        TT_OK,
-        "output: {}",
-        take_error(&free, err)
-    );
+    assert_eq!(unsafe { alloc(1024 * 4, PAGE, &mut output, &mut err) }, TT_OK, "output: {}", take_error(&free, err));
     let mut warm = 0u64;
-    assert_eq!(
-        unsafe { alloc(1024 * 2, PAGE, &mut warm, &mut err) },
-        TT_OK,
-        "warm: {}",
-        take_error(&free, err)
-    );
+    assert_eq!(unsafe { alloc(1024 * 2, PAGE, &mut warm, &mut err) }, TT_OK, "warm: {}", take_error(&free, err));
 
     // The next tensor's page 0 (the named page), page 1 (one page high) and
     // page 2: each page's second bf16 tile carries its constant, because the
@@ -14309,13 +11655,7 @@ copy 32,32 %out [0] = %bo [0]
     );
     // The one-tile source of the pre-launch, which writes the weight's last
     // page: a read one page low has to answer 1111, not the next tensor's page.
-    let warm_bytes: Vec<u8> = low_bits
-        .to_le_bytes()
-        .iter()
-        .cycle()
-        .take(1024 * 2)
-        .copied()
-        .collect();
+    let warm_bytes: Vec<u8> = low_bits.to_le_bytes().iter().cycle().take(1024 * 2).copied().collect();
     assert_eq!(
         unsafe { h2d(warm, warm_bytes.as_ptr(), warm_bytes.len(), &mut err) },
         TT_OK,
@@ -14326,41 +11666,15 @@ copy 32,32 %out [0] = %bo [0]
     // Write weight tile `T_LAST` (page `P - 1`, second half) before the read,
     // so the page below the named one is a known constant.
     let mut write_module: *mut c_void = std::ptr::null_mut();
-    let code = unsafe {
-        compile(
-            WRITE.as_ptr().cast(),
-            WRITE.len(),
-            &mut write_module,
-            &mut err,
-        )
-    };
+    let code = unsafe { compile(WRITE.as_ptr().cast(), WRITE.len(), &mut write_module, &mut err) };
     assert_eq!(code, TT_OK, "compile write: {}", take_error(&free, err));
     let write_params = [warm, weight];
-    let code = unsafe {
-        launch(
-            write_module,
-            write_params.as_ptr(),
-            write_params.len(),
-            &mut err,
-        )
-    };
+    let code = unsafe { launch(write_module, write_params.as_ptr(), write_params.len(), &mut err) };
     assert_eq!(code, TT_OK, "ttLaunch write: {}", take_error(&free, err));
-    assert_eq!(
-        unsafe { unload(write_module, &mut err) },
-        TT_OK,
-        "unload write: {}",
-        take_error(&free, err)
-    );
+    assert_eq!(unsafe { unload(write_module, &mut err) }, TT_OK, "unload write: {}", take_error(&free, err));
 
     let mut module: *mut c_void = std::ptr::null_mut();
-    let code = unsafe {
-        compile(
-            PROGRAM.as_ptr().cast(),
-            PROGRAM.len(),
-            &mut module,
-            &mut err,
-        )
-    };
+    let code = unsafe { compile(PROGRAM.as_ptr().cast(), PROGRAM.len(), &mut module, &mut err) };
     assert_eq!(code, TT_OK, "compile: {}", take_error(&free, err));
     // `%i` is the bf16 tile index: page `P`, second half, at byte offset
     // `T * 2048 = 2^31 + 2_918_400`.
@@ -14369,16 +11683,8 @@ copy 32,32 %out [0] = %bo [0]
     assert_eq!(code, TT_OK, "ttLaunch: {}", take_error(&free, err));
 
     let mut back = vec![0u8; 1024 * 4];
-    assert_eq!(
-        unsafe { d2h(back.as_mut_ptr(), output, back.len(), &mut err) },
-        TT_OK,
-        "download: {}",
-        take_error(&free, err)
-    );
-    let got: Vec<f32> = back
-        .chunks_exact(4)
-        .map(|c| f32::from_le_bytes(c.try_into().unwrap()))
-        .collect();
+    assert_eq!(unsafe { d2h(back.as_mut_ptr(), output, back.len(), &mut err) }, TT_OK, "download: {}", take_error(&free, err));
+    let got: Vec<f32> = back.chunks_exact(4).map(|c| f32::from_le_bytes(c.try_into().unwrap())).collect();
     for (i, value) in got.iter().enumerate() {
         assert_eq!(
             *value,
@@ -14389,12 +11695,7 @@ copy 32,32 %out [0] = %bo [0]
         );
     }
 
-    assert_eq!(
-        unsafe { unload(module, &mut err) },
-        TT_OK,
-        "unload: {}",
-        take_error(&free, err)
-    );
+    assert_eq!(unsafe { unload(module, &mut err) }, TT_OK, "unload: {}", take_error(&free, err));
 }
 
 /// A striped page whose byte offset is just below, at, and just above 2 GiB
@@ -14436,8 +11737,7 @@ copy 32,32 %out [0] = %bo [0]
     let _device = device();
     let lib = library();
     let compile: Symbol<Compile> = unsafe { lib.get(b"ttCompile\0") }.expect("ttCompile");
-    let unload: Symbol<ModuleUnload> =
-        unsafe { lib.get(b"ttModuleUnload\0") }.expect("ttModuleUnload");
+    let unload: Symbol<ModuleUnload> = unsafe { lib.get(b"ttModuleUnload\0") }.expect("ttModuleUnload");
     let free: Symbol<Free> = unsafe { lib.get(b"ttFree\0") }.expect("ttFree");
     let alloc: Symbol<MemAlloc> = unsafe { lib.get(b"ttMemAlloc\0") }.expect("ttMemAlloc");
     let h2d: Symbol<MemcpyH2D> = unsafe { lib.get(b"ttMemcpyH2D\0") }.expect("ttMemcpyH2D");
@@ -14448,33 +11748,13 @@ copy 32,32 %out [0] = %bo [0]
     open_device();
 
     let mut weight = 0u64;
-    assert_eq!(
-        unsafe { alloc(L * PAGE, PAGE, &mut weight, &mut err) },
-        TT_OK,
-        "weight: {}",
-        take_error(&free, err)
-    );
+    assert_eq!(unsafe { alloc(L * PAGE, PAGE, &mut weight, &mut err) }, TT_OK, "weight: {}", take_error(&free, err));
     let mut next = 0u64;
-    assert_eq!(
-        unsafe { alloc(NEXT_PAGES * PAGE, PAGE, &mut next, &mut err) },
-        TT_OK,
-        "next: {}",
-        take_error(&free, err)
-    );
+    assert_eq!(unsafe { alloc(NEXT_PAGES * PAGE, PAGE, &mut next, &mut err) }, TT_OK, "next: {}", take_error(&free, err));
     let mut activation = 0u64;
-    assert_eq!(
-        unsafe { alloc(1024 * 2, PAGE, &mut activation, &mut err) },
-        TT_OK,
-        "activation: {}",
-        take_error(&free, err)
-    );
+    assert_eq!(unsafe { alloc(1024 * 2, PAGE, &mut activation, &mut err) }, TT_OK, "activation: {}", take_error(&free, err));
     let mut output = 0u64;
-    assert_eq!(
-        unsafe { alloc(1024 * 4, PAGE, &mut output, &mut err) },
-        TT_OK,
-        "output: {}",
-        take_error(&free, err)
-    );
+    assert_eq!(unsafe { alloc(1024 * 4, PAGE, &mut output, &mut err) }, TT_OK, "output: {}", take_error(&free, err));
 
     // Page `k` of `next` carries `k + 1` in its second bf16 tile, the tile the
     // reads name.
@@ -14501,14 +11781,7 @@ copy 32,32 %out [0] = %bo [0]
     );
 
     let mut module: *mut c_void = std::ptr::null_mut();
-    let code = unsafe {
-        compile(
-            PROGRAM.as_ptr().cast(),
-            PROGRAM.len(),
-            &mut module,
-            &mut err,
-        )
-    };
+    let code = unsafe { compile(PROGRAM.as_ptr().cast(), PROGRAM.len(), &mut module, &mut err) };
     assert_eq!(code, TT_OK, "compile: {}", take_error(&free, err));
 
     // 2^31 / 4096 = 524_288: the last page below, the page at 2 GiB, and the
@@ -14526,26 +11799,12 @@ copy 32,32 %out [0] = %bo [0]
             take_error(&free, err)
         );
         let want = 32.0 * (page - L + 1) as f32;
-        for (i, value) in back
-            .chunks_exact(4)
-            .map(|c| f32::from_le_bytes(c.try_into().unwrap()))
-            .enumerate()
-        {
-            assert_eq!(
-                value,
-                want,
-                "page {page} (byte offset {}) element {i} read {value}, not {want}",
-                page * PAGE
-            );
+        for (i, value) in back.chunks_exact(4).map(|c| f32::from_le_bytes(c.try_into().unwrap())).enumerate() {
+            assert_eq!(value, want, "page {page} (byte offset {}) element {i} read {value}, not {want}", page * PAGE);
         }
     }
 
-    assert_eq!(
-        unsafe { unload(module, &mut err) },
-        TT_OK,
-        "unload: {}",
-        take_error(&free, err)
-    );
+    assert_eq!(unsafe { unload(module, &mut err) }, TT_OK, "unload: {}", take_error(&free, err));
 }
 
 /// One site's weight stream. `block` is how many tiles one circular-buffer operation moves: one
@@ -14623,14 +11882,8 @@ endloop
 /// its own `per`-tile slice of the one weight tensor.
 fn weight_stream_sites(block: u32, nx: u64, ny: u64, per: u64) -> (String, Vec<u64>, usize) {
     let program = weight_stream(block)
-        .replace(
-            "%w = param bf16 1024",
-            &format!("%w = param bf16 {}", nx * ny * per * 1024),
-        )
-        .replace(
-            "%out = param f32 1024",
-            &format!("%out = param f32 {}", nx * ny * 1024),
-        );
+        .replace("%w = param bf16 1024", &format!("%w = param bf16 {}", nx * ny * per * 1024))
+        .replace("%out = param f32 1024", &format!("%out = param f32 {}", nx * ny * 1024));
     let scalars = vec![nx, ny, per];
     let out = usize::try_from(nx * ny * 4096).unwrap();
     (program, scalars, out)
@@ -14655,8 +11908,7 @@ fn weight_stream_rate(block: u32, nx: u64, ny: u64, per: u64, launches: usize) {
             .cycle()
             .take(usize::try_from(sites * per * 2048).unwrap())
             .collect::<Vec<u8>>();
-        let (out, elapsed) =
-            run_kernel_launches(&program, &scalars, &[&bytes], &[], out_bytes, launches);
+        let (out, elapsed) = run_kernel_launches(&program, &scalars, &[&bytes], &[], out_bytes, launches);
         // Each tile is one 32x32x32 product of a 1.0 page against itself: a site
         // that read its own slices holds 32 * `per`, one that read nothing the
         // seeded zero.
@@ -14699,10 +11951,7 @@ fn rate_rungs_for(grid: &str, per: u64) -> (Vec<(u64, u64)>, u64) {
             (x.trim().parse().unwrap(), y.trim().parse().unwrap())
         })
         .collect();
-    let per = std::env::var("SKAM_RATE_PER")
-        .ok()
-        .and_then(|p| p.parse().ok())
-        .unwrap_or(per);
+    let per = std::env::var("SKAM_RATE_PER").ok().and_then(|p| p.parse().ok()).unwrap_or(per);
     (rungs, per)
 }
 
@@ -14835,26 +12084,14 @@ copy 32,32 %out [13] = %cb [13]
 copy 32,32 %out [14] = %cb [14]
 copy 32,32 %out [15] = %cb [15]
 ";
-    let values: Vec<f32> = (0..16)
-        .flat_map(|page| std::iter::repeat_n(page as f32 + 1.0, 1024))
-        .collect();
-    let input: Vec<u8> = values
-        .iter()
-        .flat_map(|v| truncate_to_bf16(*v).to_le_bytes())
-        .collect();
+    let values: Vec<f32> = (0..16).flat_map(|page| std::iter::repeat_n(page as f32 + 1.0, 1024)).collect();
+    let input: Vec<u8> = values.iter().flat_map(|v| truncate_to_bf16(*v).to_le_bytes()).collect();
     let out = run_kernel(PROGRAM, &input, 16 * 1024 * 2);
-    let got: Vec<u16> = out
-        .chunks_exact(2)
-        .map(|c| u16::from_le_bytes(c.try_into().unwrap()))
-        .collect();
+    let got: Vec<u16> = out.chunks_exact(2).map(|c| u16::from_le_bytes(c.try_into().unwrap())).collect();
     for page in 0..16 {
         let want = truncate_to_bf16(page as f32 + 1.0);
         for i in 0..1024 {
-            assert_eq!(
-                got[page * 1024 + i],
-                want,
-                "page {page}, element {i} is not the page the reader named"
-            );
+            assert_eq!(got[page * 1024 + i], want, "page {page}, element {i} is not the page the reader named");
         }
     }
 }
@@ -14893,18 +12130,10 @@ grid 1,1
     }
     // Twenty pages of one distinct value each, so page 3 is distinct from page
     // 0 and an off-by-one block start is visible.
-    let values: Vec<f32> = (0..20)
-        .flat_map(|page| std::iter::repeat_n(page as f32 + 1.0, 1024))
-        .collect();
-    let input: Vec<u8> = values
-        .iter()
-        .flat_map(|v| truncate_to_bf16(*v).to_le_bytes())
-        .collect();
+    let values: Vec<f32> = (0..20).flat_map(|page| std::iter::repeat_n(page as f32 + 1.0, 1024)).collect();
+    let input: Vec<u8> = values.iter().flat_map(|v| truncate_to_bf16(*v).to_le_bytes()).collect();
     let out = run_kernel(&program, &input, 20 * 1024 * 2);
-    let got: Vec<u16> = out
-        .chunks_exact(2)
-        .map(|c| u16::from_le_bytes(c.try_into().unwrap()))
-        .collect();
+    let got: Vec<u16> = out.chunks_exact(2).map(|c| u16::from_le_bytes(c.try_into().unwrap())).collect();
     for page in 0..12 {
         let want = truncate_to_bf16((3 + page) as f32 + 1.0);
         for i in 0..1024 {
@@ -14928,13 +12157,8 @@ grid 1,1
 #[test]
 fn a_sixteen_page_block_reads_the_same_values_as_one_page() {
     const PAGES: usize = 20;
-    let values: Vec<f32> = (0..PAGES)
-        .flat_map(|page| std::iter::repeat_n(page as f32 + 1.0, 1024))
-        .collect();
-    let input: Vec<u8> = values
-        .iter()
-        .flat_map(|v| truncate_to_bf16(*v).to_le_bytes())
-        .collect();
+    let values: Vec<f32> = (0..PAGES).flat_map(|page| std::iter::repeat_n(page as f32 + 1.0, 1024)).collect();
+    let input: Vec<u8> = values.iter().flat_map(|v| truncate_to_bf16(*v).to_le_bytes()).collect();
     for block in [1usize, 2, 4, 8, 16] {
         let mut program = format!(
             "\
@@ -14961,10 +12185,7 @@ grid 1,1
             program.push_str(&format!("copy 32,32 %out [{page}] = %cb [{page}]\n"));
         }
         let out = run_kernel(&program, &input, PAGES * 1024 * 2);
-        let got: Vec<u16> = out
-            .chunks_exact(2)
-            .map(|c| u16::from_le_bytes(c.try_into().unwrap()))
-            .collect();
+        let got: Vec<u16> = out.chunks_exact(2).map(|c| u16::from_le_bytes(c.try_into().unwrap())).collect();
         for page in 0..block {
             let want = truncate_to_bf16(page as f32 + 1.0);
             for i in 0..1024 {
@@ -15012,20 +12233,8 @@ grid 1,1
     }
     let mut module: *mut c_void = std::ptr::null_mut();
     let mut err: *mut c_char = std::ptr::null_mut();
-    let code = unsafe {
-        compile(
-            program.as_ptr().cast(),
-            program.len(),
-            &mut module,
-            &mut err,
-        )
-    };
-    assert_eq!(
-        code,
-        TT_ERROR_PARAM_OFFSET_OVERFLOW,
-        "a block past the tensor is refused: {}",
-        take_error(&free, err)
-    );
+    let code = unsafe { compile(program.as_ptr().cast(), program.len(), &mut module, &mut err) };
+    assert_eq!(code, TT_ERROR_PARAM_OFFSET_OVERFLOW, "a block past the tensor is refused: {}", take_error(&free, err));
     assert!(module.is_null());
 }
 
@@ -15058,22 +12267,16 @@ fn the_queue_enqueues_in_order_and_its_events_gate_launches() {
     let lib = library();
     let free: Symbol<Free> = unsafe { lib.get(b"ttFree\0") }.expect("ttFree");
     let compile: Symbol<Compile> = unsafe { lib.get(b"ttCompile\0") }.expect("ttCompile");
-    let unload: Symbol<ModuleUnload> =
-        unsafe { lib.get(b"ttModuleUnload\0") }.expect("ttModuleUnload");
+    let unload: Symbol<ModuleUnload> = unsafe { lib.get(b"ttModuleUnload\0") }.expect("ttModuleUnload");
     let alloc: Symbol<MemAlloc> = unsafe { lib.get(b"ttMemAlloc\0") }.expect("ttMemAlloc");
     let h2d: Symbol<MemcpyH2D> = unsafe { lib.get(b"ttMemcpyH2D\0") }.expect("ttMemcpyH2D");
     let d2h: Symbol<MemcpyD2H> = unsafe { lib.get(b"ttMemcpyD2H\0") }.expect("ttMemcpyD2H");
-    let create_queue: Symbol<CreateQueue> =
-        unsafe { lib.get(b"ttCreateCommandQueue\0") }.expect("ttCreateCommandQueue");
-    let enqueue: Symbol<EnqueueLaunch> =
-        unsafe { lib.get(b"ttEnqueueLaunch\0") }.expect("ttEnqueueLaunch");
-    let wait_events: Symbol<WaitForEvents> =
-        unsafe { lib.get(b"ttWaitForEvents\0") }.expect("ttWaitForEvents");
+    let create_queue: Symbol<CreateQueue> = unsafe { lib.get(b"ttCreateCommandQueue\0") }.expect("ttCreateCommandQueue");
+    let enqueue: Symbol<EnqueueLaunch> = unsafe { lib.get(b"ttEnqueueLaunch\0") }.expect("ttEnqueueLaunch");
+    let wait_events: Symbol<WaitForEvents> = unsafe { lib.get(b"ttWaitForEvents\0") }.expect("ttWaitForEvents");
     let finish: Symbol<Finish> = unsafe { lib.get(b"ttFinish\0") }.expect("ttFinish");
-    let user_event: Symbol<CreateUserEvent> =
-        unsafe { lib.get(b"ttCreateUserEvent\0") }.expect("ttCreateUserEvent");
-    let set_event: Symbol<SetUserEventStatus> =
-        unsafe { lib.get(b"ttSetUserEventStatus\0") }.expect("ttSetUserEventStatus");
+    let user_event: Symbol<CreateUserEvent> = unsafe { lib.get(b"ttCreateUserEvent\0") }.expect("ttCreateUserEvent");
+    let set_event: Symbol<SetUserEventStatus> = unsafe { lib.get(b"ttSetUserEventStatus\0") }.expect("ttSetUserEventStatus");
     let release_event: Symbol<unsafe extern "C" fn(*mut c_void)> =
         unsafe { lib.get(b"ttReleaseEvent\0") }.expect("ttReleaseEvent");
     let release_queue: Symbol<unsafe extern "C" fn(*mut c_void)> =
@@ -15082,34 +12285,17 @@ fn the_queue_enqueues_in_order_and_its_events_gate_launches() {
     let mut err: *mut c_char = std::ptr::null_mut();
     open_device();
     let mut queue: *mut c_void = std::ptr::null_mut();
-    assert_eq!(
-        unsafe { create_queue(&mut queue, &mut err) },
-        TT_OK,
-        "ttCreateCommandQueue: {}",
-        take_error(&free, err)
-    );
+    assert_eq!(unsafe { create_queue(&mut queue, &mut err) }, TT_OK, "ttCreateCommandQueue: {}", take_error(&free, err));
     assert!(!queue.is_null());
 
     let (mut input, mut output) = (0u64, 0u64);
     assert_eq!(unsafe { alloc(8192, 4096, &mut input, &mut err) }, TT_OK);
     assert_eq!(unsafe { alloc(8192, 4096, &mut output, &mut err) }, TT_OK);
-    let first: Vec<u8> = (0..8192u32)
-        .map(|i| (i.wrapping_mul(37) ^ (i >> 3)) as u8)
-        .collect();
-    assert_eq!(
-        unsafe { h2d(input, first.as_ptr(), first.len(), &mut err) },
-        TT_OK
-    );
+    let first: Vec<u8> = (0..8192u32).map(|i| (i.wrapping_mul(37) ^ (i >> 3)) as u8).collect();
+    assert_eq!(unsafe { h2d(input, first.as_ptr(), first.len(), &mut err) }, TT_OK);
     let mut module: *mut c_void = std::ptr::null_mut();
     assert_eq!(
-        unsafe {
-            compile(
-                COPY_8K.as_ptr().cast(),
-                COPY_8K.len(),
-                &mut module,
-                &mut err,
-            )
-        },
+        unsafe { compile(COPY_8K.as_ptr().cast(), COPY_8K.len(), &mut module, &mut err,) },
         TT_OK,
         "compile: {}",
         take_error(&free, err)
@@ -15119,125 +12305,53 @@ fn the_queue_enqueues_in_order_and_its_events_gate_launches() {
     let params = [input, output];
     let mut e1: *mut c_void = std::ptr::null_mut();
     assert_eq!(
-        unsafe {
-            enqueue(
-                queue,
-                module,
-                params.as_ptr(),
-                2,
-                std::ptr::null(),
-                0,
-                &mut e1,
-                &mut err,
-            )
-        },
+        unsafe { enqueue(queue, module, params.as_ptr(), 2, std::ptr::null(), 0, &mut e1, &mut err,) },
         TT_OK,
         "enqueue 1: {}",
         take_error(&free, err)
     );
     assert!(!e1.is_null());
     let events = [e1];
-    assert_eq!(
-        unsafe { wait_events(events.as_ptr(), 1, &mut err) },
-        TT_OK,
-        "wait 1: {}",
-        take_error(&free, err)
-    );
+    assert_eq!(unsafe { wait_events(events.as_ptr(), 1, &mut err) }, TT_OK, "wait 1: {}", take_error(&free, err));
     let mut back = vec![0u8; 8192];
-    assert_eq!(
-        unsafe { d2h(back.as_mut_ptr(), output, back.len(), &mut err) },
-        TT_OK
-    );
-    assert_eq!(
-        back, first,
-        "the queue's first launch moved the first input"
-    );
+    assert_eq!(unsafe { d2h(back.as_mut_ptr(), output, back.len(), &mut err) }, TT_OK);
+    assert_eq!(back, first, "the queue's first launch moved the first input");
 
     // Launch 2 on a new input, gated by a wait list naming launch 1's event.
     let second: Vec<u8> = first.iter().map(|v| v ^ 0x5a).collect();
-    assert_eq!(
-        unsafe { h2d(input, second.as_ptr(), second.len(), &mut err) },
-        TT_OK
-    );
+    assert_eq!(unsafe { h2d(input, second.as_ptr(), second.len(), &mut err) }, TT_OK);
     let mut e2: *mut c_void = std::ptr::null_mut();
     assert_eq!(
-        unsafe {
-            enqueue(
-                queue,
-                module,
-                params.as_ptr(),
-                2,
-                events.as_ptr(),
-                1,
-                &mut e2,
-                &mut err,
-            )
-        },
+        unsafe { enqueue(queue, module, params.as_ptr(), 2, events.as_ptr(), 1, &mut e2, &mut err,) },
         TT_OK,
         "enqueue 2: {}",
         take_error(&free, err)
     );
     let second_events = [e2];
-    assert_eq!(
-        unsafe { wait_events(second_events.as_ptr(), 1, &mut err) },
-        TT_OK
-    );
-    assert_eq!(
-        unsafe { d2h(back.as_mut_ptr(), output, back.len(), &mut err) },
-        TT_OK
-    );
+    assert_eq!(unsafe { wait_events(second_events.as_ptr(), 1, &mut err) }, TT_OK);
+    assert_eq!(unsafe { d2h(back.as_mut_ptr(), output, back.len(), &mut err) }, TT_OK);
     assert_eq!(back, second, "the second launch moved the second input");
 
     // A user event holds a launch until the host completes it: the launch is
     // enqueued behind it and `ttFinish` cannot return while it is unset...
     let mut user: *mut c_void = std::ptr::null_mut();
-    assert_eq!(
-        unsafe { user_event(&mut user, &mut err) },
-        TT_OK,
-        "ttCreateUserEvent: {}",
-        take_error(&free, err)
-    );
-    assert_eq!(
-        unsafe { h2d(input, first.as_ptr(), first.len(), &mut err) },
-        TT_OK
-    );
+    assert_eq!(unsafe { user_event(&mut user, &mut err) }, TT_OK, "ttCreateUserEvent: {}", take_error(&free, err));
+    assert_eq!(unsafe { h2d(input, first.as_ptr(), first.len(), &mut err) }, TT_OK);
     // The user event is signalled, then named as a dependency: the launch runs
     // as if the dependency had long been met (the unset case blocks, OpenCL's
     // own semantics).
-    assert_eq!(
-        unsafe { set_event(user, &mut err) },
-        TT_OK,
-        "ttSetUserEventStatus: {}",
-        take_error(&free, err)
-    );
+    assert_eq!(unsafe { set_event(user, &mut err) }, TT_OK, "ttSetUserEventStatus: {}", take_error(&free, err));
     let user_events = [user];
     let mut e3: *mut c_void = std::ptr::null_mut();
     assert_eq!(
-        unsafe {
-            enqueue(
-                queue,
-                module,
-                params.as_ptr(),
-                2,
-                user_events.as_ptr(),
-                1,
-                &mut e3,
-                &mut err,
-            )
-        },
+        unsafe { enqueue(queue, module, params.as_ptr(), 2, user_events.as_ptr(), 1, &mut e3, &mut err,) },
         TT_OK,
         "enqueue 3: {}",
         take_error(&free, err)
     );
     let third_events = [e3];
-    assert_eq!(
-        unsafe { wait_events(third_events.as_ptr(), 1, &mut err) },
-        TT_OK
-    );
-    assert_eq!(
-        unsafe { d2h(back.as_mut_ptr(), output, back.len(), &mut err) },
-        TT_OK
-    );
+    assert_eq!(unsafe { wait_events(third_events.as_ptr(), 1, &mut err) }, TT_OK);
+    assert_eq!(unsafe { d2h(back.as_mut_ptr(), output, back.len(), &mut err) }, TT_OK);
     assert_eq!(back, first, "the third launch moved the first input again");
 
     assert_eq!(unsafe { finish(queue, &mut err) }, TT_OK, "ttFinish");
@@ -15246,12 +12360,7 @@ fn the_queue_enqueues_in_order_and_its_events_gate_launches() {
         unsafe { release_event(event) };
     }
     unsafe { release_queue(queue) };
-    assert_eq!(
-        unsafe { unload(module, &mut err) },
-        TT_OK,
-        "unload: {}",
-        take_error(&free, err)
-    );
+    assert_eq!(unsafe { unload(module, &mut err) }, TT_OK, "unload: {}", take_error(&free, err));
 }
 
 /// The deep queue: eight launches of one installed module, each with its own
@@ -15266,18 +12375,14 @@ fn a_deep_queue_runs_every_launch_with_its_own_arguments() {
     let lib = library();
     let free: Symbol<Free> = unsafe { lib.get(b"ttFree\0") }.expect("ttFree");
     let compile: Symbol<Compile> = unsafe { lib.get(b"ttCompile\0") }.expect("ttCompile");
-    let unload: Symbol<ModuleUnload> =
-        unsafe { lib.get(b"ttModuleUnload\0") }.expect("ttModuleUnload");
+    let unload: Symbol<ModuleUnload> = unsafe { lib.get(b"ttModuleUnload\0") }.expect("ttModuleUnload");
     let alloc: Symbol<MemAlloc> = unsafe { lib.get(b"ttMemAlloc\0") }.expect("ttMemAlloc");
     let h2d: Symbol<MemcpyH2D> = unsafe { lib.get(b"ttMemcpyH2D\0") }.expect("ttMemcpyH2D");
     let d2h: Symbol<MemcpyD2H> = unsafe { lib.get(b"ttMemcpyD2H\0") }.expect("ttMemcpyD2H");
     let launch: Symbol<Launch> = unsafe { lib.get(b"ttLaunch\0") }.expect("ttLaunch");
-    let create_queue: Symbol<CreateQueue> =
-        unsafe { lib.get(b"ttCreateCommandQueue\0") }.expect("ttCreateCommandQueue");
-    let enqueue: Symbol<EnqueueLaunch> =
-        unsafe { lib.get(b"ttEnqueueLaunch\0") }.expect("ttEnqueueLaunch");
-    let wait_events: Symbol<WaitForEvents> =
-        unsafe { lib.get(b"ttWaitForEvents\0") }.expect("ttWaitForEvents");
+    let create_queue: Symbol<CreateQueue> = unsafe { lib.get(b"ttCreateCommandQueue\0") }.expect("ttCreateCommandQueue");
+    let enqueue: Symbol<EnqueueLaunch> = unsafe { lib.get(b"ttEnqueueLaunch\0") }.expect("ttEnqueueLaunch");
+    let wait_events: Symbol<WaitForEvents> = unsafe { lib.get(b"ttWaitForEvents\0") }.expect("ttWaitForEvents");
     let finish: Symbol<Finish> = unsafe { lib.get(b"ttFinish\0") }.expect("ttFinish");
     let release_event: Symbol<unsafe extern "C" fn(*mut c_void)> =
         unsafe { lib.get(b"ttReleaseEvent\0") }.expect("ttReleaseEvent");
@@ -15287,22 +12392,10 @@ fn a_deep_queue_runs_every_launch_with_its_own_arguments() {
     let mut err: *mut c_char = std::ptr::null_mut();
     open_device();
     let mut queue: *mut c_void = std::ptr::null_mut();
-    assert_eq!(
-        unsafe { create_queue(&mut queue, &mut err) },
-        TT_OK,
-        "ttCreateCommandQueue: {}",
-        take_error(&free, err)
-    );
+    assert_eq!(unsafe { create_queue(&mut queue, &mut err) }, TT_OK, "ttCreateCommandQueue: {}", take_error(&free, err));
     let mut module: *mut c_void = std::ptr::null_mut();
     assert_eq!(
-        unsafe {
-            compile(
-                COPY_8K.as_ptr().cast(),
-                COPY_8K.len(),
-                &mut module,
-                &mut err,
-            )
-        },
+        unsafe { compile(COPY_8K.as_ptr().cast(), COPY_8K.len(), &mut module, &mut err,) },
         TT_OK,
         "compile: {}",
         take_error(&free, err)
@@ -15316,15 +12409,8 @@ fn a_deep_queue_runs_every_launch_with_its_own_arguments() {
         assert_eq!(unsafe { alloc(8192, 4096, &mut input, &mut err) }, TT_OK);
         assert_eq!(unsafe { alloc(8192, 4096, &mut output, &mut err) }, TT_OK);
         // Each launch's input is its own: a byte pattern that names the launch.
-        let bytes: Vec<u8> = (0..8192u32)
-            .map(|j| (j.wrapping_mul(37) ^ (j >> 3) ^ (i as u32 * 11)) as u8)
-            .collect();
-        assert_eq!(
-            unsafe { h2d(input, bytes.as_ptr(), bytes.len(), &mut err) },
-            TT_OK,
-            "h2d {i}: {}",
-            take_error(&free, err)
-        );
+        let bytes: Vec<u8> = (0..8192u32).map(|j| (j.wrapping_mul(37) ^ (j >> 3) ^ (i as u32 * 11)) as u8).collect();
+        assert_eq!(unsafe { h2d(input, bytes.as_ptr(), bytes.len(), &mut err) }, TT_OK, "h2d {i}: {}", take_error(&free, err));
         inputs.push(bytes);
         params.push([input, output]);
     }
@@ -15334,18 +12420,7 @@ fn a_deep_queue_runs_every_launch_with_its_own_arguments() {
     for (i, pair) in params.iter().enumerate() {
         let mut event: *mut c_void = std::ptr::null_mut();
         assert_eq!(
-            unsafe {
-                enqueue(
-                    queue,
-                    module,
-                    pair.as_ptr(),
-                    2,
-                    std::ptr::null(),
-                    0,
-                    &mut event,
-                    &mut err,
-                )
-            },
+            unsafe { enqueue(queue, module, pair.as_ptr(), 2, std::ptr::null(), 0, &mut event, &mut err,) },
             TT_OK,
             "enqueue {i}: {}",
             take_error(&free, err)
@@ -15356,12 +12431,7 @@ fn a_deep_queue_runs_every_launch_with_its_own_arguments() {
     // Only the last event is waited for: launches are in order, so its
     // completion is every earlier one's.
     let last = [events[N - 1]];
-    assert_eq!(
-        unsafe { wait_events(last.as_ptr(), 1, &mut err) },
-        TT_OK,
-        "wait last: {}",
-        take_error(&free, err)
-    );
+    assert_eq!(unsafe { wait_events(last.as_ptr(), 1, &mut err) }, TT_OK, "wait last: {}", take_error(&free, err));
     let mut distinct = 0usize;
     for (i, pair) in params.iter().enumerate() {
         let mut back = vec![0u8; 8192];
@@ -15371,10 +12441,7 @@ fn a_deep_queue_runs_every_launch_with_its_own_arguments() {
             "d2h {i}: {}",
             take_error(&free, err)
         );
-        assert_eq!(
-            back, inputs[i],
-            "launch {i} of {N} downloaded the output of another launch"
-        );
+        assert_eq!(back, inputs[i], "launch {i} of {N} downloaded the output of another launch");
         distinct += 1;
     }
     let enqueue_per = enqueued / N as u32;
@@ -15403,12 +12470,7 @@ fn a_deep_queue_runs_every_launch_with_its_own_arguments() {
     }
     assert_eq!(unsafe { finish(queue, &mut err) }, TT_OK, "ttFinish");
     unsafe { release_queue(queue) };
-    assert_eq!(
-        unsafe { unload(module, &mut err) },
-        TT_OK,
-        "unload: {}",
-        take_error(&free, err)
-    );
+    assert_eq!(unsafe { unload(module, &mut err) }, TT_OK, "unload: {}", take_error(&free, err));
 }
 
 /// A full ring drains instead of refusing. The host fills all 24 slots without
@@ -15423,15 +12485,12 @@ fn the_ring_drains_a_full_lap_and_runs_one_more() {
     let lib = library();
     let free: Symbol<Free> = unsafe { lib.get(b"ttFree\0") }.expect("ttFree");
     let compile: Symbol<Compile> = unsafe { lib.get(b"ttCompile\0") }.expect("ttCompile");
-    let unload: Symbol<ModuleUnload> =
-        unsafe { lib.get(b"ttModuleUnload\0") }.expect("ttModuleUnload");
+    let unload: Symbol<ModuleUnload> = unsafe { lib.get(b"ttModuleUnload\0") }.expect("ttModuleUnload");
     let alloc: Symbol<MemAlloc> = unsafe { lib.get(b"ttMemAlloc\0") }.expect("ttMemAlloc");
     let h2d: Symbol<MemcpyH2D> = unsafe { lib.get(b"ttMemcpyH2D\0") }.expect("ttMemcpyH2D");
     let launch: Symbol<Launch> = unsafe { lib.get(b"ttLaunch\0") }.expect("ttLaunch");
-    let create_queue: Symbol<CreateQueue> =
-        unsafe { lib.get(b"ttCreateCommandQueue\0") }.expect("ttCreateCommandQueue");
-    let enqueue: Symbol<EnqueueLaunch> =
-        unsafe { lib.get(b"ttEnqueueLaunch\0") }.expect("ttEnqueueLaunch");
+    let create_queue: Symbol<CreateQueue> = unsafe { lib.get(b"ttCreateCommandQueue\0") }.expect("ttCreateCommandQueue");
+    let enqueue: Symbol<EnqueueLaunch> = unsafe { lib.get(b"ttEnqueueLaunch\0") }.expect("ttEnqueueLaunch");
     let finish: Symbol<Finish> = unsafe { lib.get(b"ttFinish\0") }.expect("ttFinish");
     let release_event: Symbol<unsafe extern "C" fn(*mut c_void)> =
         unsafe { lib.get(b"ttReleaseEvent\0") }.expect("ttReleaseEvent");
@@ -15441,12 +12500,7 @@ fn the_ring_drains_a_full_lap_and_runs_one_more() {
     let mut err: *mut c_char = std::ptr::null_mut();
     open_device();
     let mut queue: *mut c_void = std::ptr::null_mut();
-    assert_eq!(
-        unsafe { create_queue(&mut queue, &mut err) },
-        TT_OK,
-        "ttCreateCommandQueue: {}",
-        take_error(&free, err)
-    );
+    assert_eq!(unsafe { create_queue(&mut queue, &mut err) }, TT_OK, "ttCreateCommandQueue: {}", take_error(&free, err));
     // Pages one launch moves: two where a launch already outlasts the enqueues
     // by two orders of magnitude, 1024 (4 MiB in, 4 MiB out) on the card, where
     // the enqueue is a microsecond and the launch must be tens of microseconds.
@@ -15469,14 +12523,7 @@ fn the_ring_drains_a_full_lap_and_runs_one_more() {
     );
     let mut module: *mut c_void = std::ptr::null_mut();
     assert_eq!(
-        unsafe {
-            compile(
-                program.as_ptr().cast(),
-                program.len(),
-                &mut module,
-                &mut err,
-            )
-        },
+        unsafe { compile(program.as_ptr().cast(), program.len(), &mut module, &mut err,) },
         TT_OK,
         "compile: {}",
         take_error(&free, err)
@@ -15486,10 +12533,7 @@ fn the_ring_drains_a_full_lap_and_runs_one_more() {
     assert_eq!(unsafe { alloc(bytes, 4096, &mut input, &mut err) }, TT_OK);
     assert_eq!(unsafe { alloc(bytes, 4096, &mut output, &mut err) }, TT_OK);
     let host = vec![0x5au8; bytes];
-    assert_eq!(
-        unsafe { h2d(input, host.as_ptr(), host.len(), &mut err) },
-        TT_OK
-    );
+    assert_eq!(unsafe { h2d(input, host.as_ptr(), host.len(), &mut err) }, TT_OK);
     let params = [input, output];
 
     // A full ring drains instead of refusing: fill every slot without waiting,
@@ -15501,24 +12545,8 @@ fn the_ring_drains_a_full_lap_and_runs_one_more() {
     let mut events: Vec<*mut c_void> = Vec::new();
     for attempt in 0..launches {
         let mut event: *mut c_void = std::ptr::null_mut();
-        let status = unsafe {
-            enqueue(
-                queue,
-                module,
-                params.as_ptr(),
-                2,
-                std::ptr::null(),
-                0,
-                &mut event,
-                &mut err,
-            )
-        };
-        assert_eq!(
-            status,
-            TT_OK,
-            "enqueue {attempt} of {launches} after a full lap: {}",
-            take_error(&free, err)
-        );
+        let status = unsafe { enqueue(queue, module, params.as_ptr(), 2, std::ptr::null(), 0, &mut event, &mut err) };
+        assert_eq!(status, TT_OK, "enqueue {attempt} of {launches} after a full lap: {}", take_error(&free, err));
         events.push(event);
     }
     assert_eq!(unsafe { finish(queue, &mut err) }, TT_OK, "ttFinish");
@@ -15533,12 +12561,7 @@ fn the_ring_drains_a_full_lap_and_runs_one_more() {
         unsafe { release_event(event) };
     }
     unsafe { release_queue(queue) };
-    assert_eq!(
-        unsafe { unload(module, &mut err) },
-        TT_OK,
-        "unload: {}",
-        take_error(&free, err)
-    );
+    assert_eq!(unsafe { unload(module, &mut err) }, TT_OK, "unload: {}", take_error(&free, err));
 }
 
 /// A repeat launch of a multi-tile module: every worker's B must point its own
@@ -15552,8 +12575,7 @@ fn a_repeat_launch_gives_every_worker_its_own_arguments() {
     let lib = library();
     let free: Symbol<Free> = unsafe { lib.get(b"ttFree\0") }.expect("ttFree");
     let compile: Symbol<Compile> = unsafe { lib.get(b"ttCompile\0") }.expect("ttCompile");
-    let unload: Symbol<ModuleUnload> =
-        unsafe { lib.get(b"ttModuleUnload\0") }.expect("ttModuleUnload");
+    let unload: Symbol<ModuleUnload> = unsafe { lib.get(b"ttModuleUnload\0") }.expect("ttModuleUnload");
     let alloc: Symbol<MemAlloc> = unsafe { lib.get(b"ttMemAlloc\0") }.expect("ttMemAlloc");
     let h2d: Symbol<MemcpyH2D> = unsafe { lib.get(b"ttMemcpyH2D\0") }.expect("ttMemcpyH2D");
     let d2h: Symbol<MemcpyD2H> = unsafe { lib.get(b"ttMemcpyD2H\0") }.expect("ttMemcpyD2H");
@@ -15570,21 +12592,9 @@ fn a_repeat_launch_gives_every_worker_its_own_arguments() {
     let mut host_inputs = Vec::new();
     for launch_index in 0..2u32 {
         let (mut input, mut output) = (0u64, 0u64);
-        assert_eq!(
-            unsafe { alloc(bytes, 4096, &mut input, &mut err) },
-            TT_OK,
-            "input: {}",
-            take_error(&free, err)
-        );
-        assert_eq!(
-            unsafe { alloc(bytes, 4096, &mut output, &mut err) },
-            TT_OK,
-            "output: {}",
-            take_error(&free, err)
-        );
-        let host: Vec<f32> = (0..count)
-            .map(|i| (i as f32 - 2048.0) * 0.0625 + launch_index as f32 * 1.5)
-            .collect();
+        assert_eq!(unsafe { alloc(bytes, 4096, &mut input, &mut err) }, TT_OK, "input: {}", take_error(&free, err));
+        assert_eq!(unsafe { alloc(bytes, 4096, &mut output, &mut err) }, TT_OK, "output: {}", take_error(&free, err));
+        let host: Vec<f32> = (0..count).map(|i| (i as f32 - 2048.0) * 0.0625 + launch_index as f32 * 1.5).collect();
         let host_bytes: Vec<u8> = host.iter().flat_map(|v| v.to_le_bytes()).collect();
         assert_eq!(
             unsafe { h2d(input, host_bytes.as_ptr(), host_bytes.len(), &mut err) },
@@ -15598,14 +12608,7 @@ fn a_repeat_launch_gives_every_worker_its_own_arguments() {
 
     let mut module: *mut c_void = std::ptr::null_mut();
     assert_eq!(
-        unsafe {
-            compile(
-                NEG_GRID.as_ptr().cast(),
-                NEG_GRID.len(),
-                &mut module,
-                &mut err,
-            )
-        },
+        unsafe { compile(NEG_GRID.as_ptr().cast(), NEG_GRID.len(), &mut module, &mut err,) },
         TT_OK,
         "compile: {}",
         take_error(&free, err)
@@ -15628,25 +12631,13 @@ fn a_repeat_launch_gives_every_worker_its_own_arguments() {
             "download {launch_index}: {}",
             take_error(&free, err)
         );
-        let got: Vec<f32> = back
-            .chunks_exact(4)
-            .map(|c| f32::from_le_bytes(c.try_into().unwrap()))
-            .collect();
+        let got: Vec<f32> = back.chunks_exact(4).map(|c| f32::from_le_bytes(c.try_into().unwrap())).collect();
         for (i, (x, y)) in host.iter().zip(&got).enumerate() {
-            assert_eq!(
-                *y, -*x,
-                "launch {launch_index} element {i}: {x} negated is {}",
-                -*x
-            );
+            assert_eq!(*y, -*x, "launch {launch_index} element {i}: {x} negated is {}", -*x);
         }
     }
 
-    assert_eq!(
-        unsafe { unload(module, &mut err) },
-        TT_OK,
-        "unload: {}",
-        take_error(&free, err)
-    );
+    assert_eq!(unsafe { unload(module, &mut err) }, TT_OK, "unload: {}", take_error(&free, err));
 }
 
 /// The text of one single-tile kernel: read one tile, apply `ops` to it, write
@@ -15677,8 +12668,7 @@ fn the_dram_program_cache_switches_modules_round_robin() {
     let _device = device();
     let lib = library();
     let compile: Symbol<Compile> = unsafe { lib.get(b"ttCompile\0") }.expect("ttCompile");
-    let unload: Symbol<ModuleUnload> =
-        unsafe { lib.get(b"ttModuleUnload\0") }.expect("ttModuleUnload");
+    let unload: Symbol<ModuleUnload> = unsafe { lib.get(b"ttModuleUnload\0") }.expect("ttModuleUnload");
     let free: Symbol<Free> = unsafe { lib.get(b"ttFree\0") }.expect("ttFree");
     let alloc: Symbol<MemAlloc> = unsafe { lib.get(b"ttMemAlloc\0") }.expect("ttMemAlloc");
     let h2d: Symbol<MemcpyH2D> = unsafe { lib.get(b"ttMemcpyH2D\0") }.expect("ttMemcpyH2D");
@@ -15691,12 +12681,7 @@ fn the_dram_program_cache_switches_modules_round_robin() {
     let count = 1024;
     let bytes = count * 4;
     let mut input = 0u64;
-    assert_eq!(
-        unsafe { alloc(bytes, 4096, &mut input, &mut err) },
-        TT_OK,
-        "input: {}",
-        take_error(&free, err)
-    );
+    assert_eq!(unsafe { alloc(bytes, 4096, &mut input, &mut err) }, TT_OK, "input: {}", take_error(&free, err));
     let host: Vec<f32> = (0..count).map(|i| (i as f32 - 512.0) * 0.03125).collect();
     let host_bytes: Vec<u8> = host.iter().flat_map(|v| v.to_le_bytes()).collect();
     assert_eq!(
@@ -15721,12 +12706,7 @@ fn the_dram_program_cache_switches_modules_round_robin() {
         assert_eq!(code, TT_OK, "compile {i}: {}", take_error(&free, err));
         modules.push(module);
         let mut output = 0u64;
-        assert_eq!(
-            unsafe { alloc(bytes, 4096, &mut output, &mut err) },
-            TT_OK,
-            "output {i}: {}",
-            take_error(&free, err)
-        );
+        assert_eq!(unsafe { alloc(bytes, 4096, &mut output, &mut err) }, TT_OK, "output {i}: {}", take_error(&free, err));
         outputs.push(output);
         // The single-module answer: this launch also puts module `i` in the
         // DRAM arena, so the round-robin below is made of module switches.
@@ -15747,12 +12727,7 @@ fn the_dram_program_cache_switches_modules_round_robin() {
         for (i, module) in modules.iter().enumerate() {
             let params = [input, outputs[i]];
             let code = unsafe { launch(*module, params.as_ptr(), params.len(), &mut err) };
-            assert_eq!(
-                code,
-                TT_OK,
-                "round {round}, module {i}: {}",
-                take_error(&free, err)
-            );
+            assert_eq!(code, TT_OK, "round {round}, module {i}: {}", take_error(&free, err));
             let mut back = vec![0u8; bytes];
             assert_eq!(
                 unsafe { d2h(back.as_mut_ptr(), outputs[i], back.len(), &mut err) },
@@ -15760,24 +12735,13 @@ fn the_dram_program_cache_switches_modules_round_robin() {
                 "round {round}, module {i} download: {}",
                 take_error(&free, err)
             );
-            assert_eq!(
-                back, baselines[i],
-                "round {round}, module {i}: a module switch changed the answer"
-            );
+            assert_eq!(back, baselines[i], "round {round}, module {i}: a module switch changed the answer");
         }
-        eprintln!(
-            "program cache round {round}: {} modules, answers identical",
-            modules.len()
-        );
+        eprintln!("program cache round {round}: {} modules, answers identical", modules.len());
     }
 
     for module in modules {
-        assert_eq!(
-            unsafe { unload(module, &mut err) },
-            TT_OK,
-            "unload: {}",
-            take_error(&free, err)
-        );
+        assert_eq!(unsafe { unload(module, &mut err) }, TT_OK, "unload: {}", take_error(&free, err));
     }
 }
 
@@ -15791,16 +12755,14 @@ fn the_program_cache_cuts_host_bytes_to_arguments_and_generation() {
     let _device = device();
     let lib = library();
     let compile: Symbol<Compile> = unsafe { lib.get(b"ttCompile\0") }.expect("ttCompile");
-    let unload: Symbol<ModuleUnload> =
-        unsafe { lib.get(b"ttModuleUnload\0") }.expect("ttModuleUnload");
+    let unload: Symbol<ModuleUnload> = unsafe { lib.get(b"ttModuleUnload\0") }.expect("ttModuleUnload");
     let free: Symbol<Free> = unsafe { lib.get(b"ttFree\0") }.expect("ttFree");
     let alloc: Symbol<MemAlloc> = unsafe { lib.get(b"ttMemAlloc\0") }.expect("ttMemAlloc");
     let h2d: Symbol<MemcpyH2D> = unsafe { lib.get(b"ttMemcpyH2D\0") }.expect("ttMemcpyH2D");
     let d2h: Symbol<MemcpyD2H> = unsafe { lib.get(b"ttMemcpyD2H\0") }.expect("ttMemcpyD2H");
     let launch: Symbol<Launch> = unsafe { lib.get(b"ttLaunch\0") }.expect("ttLaunch");
     let host_l1: Symbol<HostBytes> = unsafe { lib.get(b"ttHostL1Bytes\0") }.expect("ttHostL1Bytes");
-    let host_dram: Symbol<HostBytes> =
-        unsafe { lib.get(b"ttHostDramBytes\0") }.expect("ttHostDramBytes");
+    let host_dram: Symbol<HostBytes> = unsafe { lib.get(b"ttHostDramBytes\0") }.expect("ttHostDramBytes");
 
     let mut err: *mut c_char = std::ptr::null_mut();
     open_device();
@@ -15810,12 +12772,7 @@ fn the_program_cache_cuts_host_bytes_to_arguments_and_generation() {
     let mut input = 0u64;
     let mut output = 0u64;
     for (what, at) in [("input", &mut input), ("output", &mut output)] {
-        assert_eq!(
-            unsafe { alloc(bytes, 4096, at, &mut err) },
-            TT_OK,
-            "{what}: {}",
-            take_error(&free, err)
-        );
+        assert_eq!(unsafe { alloc(bytes, 4096, at, &mut err) }, TT_OK, "{what}: {}", take_error(&free, err));
     }
     let host: Vec<f32> = (0..1024).map(|i| i as f32).collect();
     let host_bytes: Vec<u8> = host.iter().flat_map(|v| v.to_le_bytes()).collect();
@@ -15831,12 +12788,7 @@ fn the_program_cache_cuts_host_bytes_to_arguments_and_generation() {
 
     fn read(which: &Symbol<HostBytes>, err: *mut *mut c_char, free: &Symbol<Free>) -> u64 {
         let mut value = 0u64;
-        assert_eq!(
-            unsafe { which(&mut value, err) },
-            TT_OK,
-            "host bytes: {}",
-            take_error(free, unsafe { *err })
-        );
+        assert_eq!(unsafe { which(&mut value, err) }, TT_OK, "host bytes: {}", take_error(free, unsafe { *err }));
         value
     }
     let params = [input, output];
@@ -15852,12 +12804,7 @@ fn the_program_cache_cuts_host_bytes_to_arguments_and_generation() {
         "warm-up install: {}",
         take_error(&free, err)
     );
-    assert_eq!(
-        unsafe { unload(module, &mut err) },
-        TT_OK,
-        "warm-up unload: {}",
-        take_error(&free, err)
-    );
+    assert_eq!(unsafe { unload(module, &mut err) }, TT_OK, "warm-up unload: {}", take_error(&free, err));
     let mut module: *mut c_void = std::ptr::null_mut();
     let code = unsafe { compile(source.as_ptr().cast(), source.len(), &mut module, &mut err) };
     assert_eq!(code, TT_OK, "recompile: {}", take_error(&free, err));
@@ -15911,10 +12858,7 @@ fn the_program_cache_cuts_host_bytes_to_arguments_and_generation() {
         after_dram - before_dram,
         record,
     );
-    assert!(
-        cached <= bound as u64,
-        "a cached launch wrote {cached} bytes, more than the {bound} one launch record needs"
-    );
+    assert!(cached <= bound as u64, "a cached launch wrote {cached} bytes, more than the {bound} one launch record needs");
     // The programs are in the module's DRAM record, written by `ttCompile`, so
     // neither launch writes a program word to L1: the launch message is the same
     // one record whether the ring is installed or reused.
@@ -15924,12 +12868,7 @@ fn the_program_cache_cuts_host_bytes_to_arguments_and_generation() {
     );
 
     let mut back = vec![0u8; bytes];
-    assert_eq!(
-        unsafe { d2h(back.as_mut_ptr(), output, back.len(), &mut err) },
-        TT_OK,
-        "download: {}",
-        take_error(&free, err)
-    );
+    assert_eq!(unsafe { d2h(back.as_mut_ptr(), output, back.len(), &mut err) }, TT_OK, "download: {}", take_error(&free, err));
     assert_eq!(unsafe { unload(module, &mut err) }, TT_OK, "unload");
 }
 
@@ -15943,16 +12882,13 @@ fn the_ring_switches_modules_with_outstanding_slots() {
     let _device = device();
     let lib = library();
     let compile: Symbol<Compile> = unsafe { lib.get(b"ttCompile\0") }.expect("ttCompile");
-    let unload: Symbol<ModuleUnload> =
-        unsafe { lib.get(b"ttModuleUnload\0") }.expect("ttModuleUnload");
+    let unload: Symbol<ModuleUnload> = unsafe { lib.get(b"ttModuleUnload\0") }.expect("ttModuleUnload");
     let free: Symbol<Free> = unsafe { lib.get(b"ttFree\0") }.expect("ttFree");
     let alloc: Symbol<MemAlloc> = unsafe { lib.get(b"ttMemAlloc\0") }.expect("ttMemAlloc");
     let h2d: Symbol<MemcpyH2D> = unsafe { lib.get(b"ttMemcpyH2D\0") }.expect("ttMemcpyH2D");
     let d2h: Symbol<MemcpyD2H> = unsafe { lib.get(b"ttMemcpyD2H\0") }.expect("ttMemcpyD2H");
-    let create_queue: Symbol<CreateQueue> =
-        unsafe { lib.get(b"ttCreateCommandQueue\0") }.expect("ttCreateCommandQueue");
-    let enqueue: Symbol<EnqueueLaunch> =
-        unsafe { lib.get(b"ttEnqueueLaunch\0") }.expect("ttEnqueueLaunch");
+    let create_queue: Symbol<CreateQueue> = unsafe { lib.get(b"ttCreateCommandQueue\0") }.expect("ttCreateCommandQueue");
+    let enqueue: Symbol<EnqueueLaunch> = unsafe { lib.get(b"ttEnqueueLaunch\0") }.expect("ttEnqueueLaunch");
     let release_event: Symbol<unsafe extern "C" fn(*mut c_void)> =
         unsafe { lib.get(b"ttReleaseEvent\0") }.expect("ttReleaseEvent");
     let release_queue: Symbol<unsafe extern "C" fn(*mut c_void)> =
@@ -15963,22 +12899,12 @@ fn the_ring_switches_modules_with_outstanding_slots() {
     let mut err: *mut c_char = std::ptr::null_mut();
     open_device();
     let mut queue: *mut c_void = std::ptr::null_mut();
-    assert_eq!(
-        unsafe { create_queue(&mut queue, &mut err) },
-        TT_OK,
-        "ttCreateCommandQueue: {}",
-        take_error(&free, err)
-    );
+    assert_eq!(unsafe { create_queue(&mut queue, &mut err) }, TT_OK, "ttCreateCommandQueue: {}", take_error(&free, err));
 
     let count = 1024;
     let bytes = count * 4;
     let mut input = 0u64;
-    assert_eq!(
-        unsafe { alloc(bytes, 4096, &mut input, &mut err) },
-        TT_OK,
-        "input: {}",
-        take_error(&free, err)
-    );
+    assert_eq!(unsafe { alloc(bytes, 4096, &mut input, &mut err) }, TT_OK, "input: {}", take_error(&free, err));
     let host: Vec<f32> = (0..count).map(|i| (i as f32 - 512.0) * 0.03125).collect();
     let host_bytes: Vec<u8> = host.iter().flat_map(|v| v.to_le_bytes()).collect();
     assert_eq!(
@@ -16002,12 +12928,7 @@ fn the_ring_switches_modules_with_outstanding_slots() {
     let mut outputs: Vec<u64> = Vec::new();
     for i in 0..4 {
         let mut output = 0u64;
-        assert_eq!(
-            unsafe { alloc(bytes, 4096, &mut output, &mut err) },
-            TT_OK,
-            "output {i}: {}",
-            take_error(&free, err)
-        );
+        assert_eq!(unsafe { alloc(bytes, 4096, &mut output, &mut err) }, TT_OK, "output {i}: {}", take_error(&free, err));
         outputs.push(output);
     }
     // A, A, B, B: the two A slots are still queued when B is enqueued.
@@ -16016,24 +12937,9 @@ fn the_ring_switches_modules_with_outstanding_slots() {
     for (which, slot) in plan {
         let params = [input, outputs[slot]];
         let mut event: *mut c_void = std::ptr::null_mut();
-        let code = unsafe {
-            enqueue(
-                queue,
-                modules[which],
-                params.as_ptr(),
-                params.len(),
-                std::ptr::null(),
-                0,
-                &mut event,
-                &mut err,
-            )
-        };
-        assert_eq!(
-            code,
-            TT_OK,
-            "enqueue {which}/{slot}: {}",
-            take_error(&free, err)
-        );
+        let code =
+            unsafe { enqueue(queue, modules[which], params.as_ptr(), params.len(), std::ptr::null(), 0, &mut event, &mut err) };
+        assert_eq!(code, TT_OK, "enqueue {which}/{slot}: {}", take_error(&free, err));
         events.push(event);
     }
     assert_eq!(unsafe { finish(queue, &mut err) }, TT_OK, "ttFinish");
@@ -16046,10 +12952,7 @@ fn the_ring_switches_modules_with_outstanding_slots() {
             "download {which}/{slot}: {}",
             take_error(&free, err)
         );
-        let got: Vec<f32> = back
-            .chunks_exact(4)
-            .map(|c| f32::from_le_bytes(c.try_into().unwrap()))
-            .collect();
+        let got: Vec<f32> = back.chunks_exact(4).map(|c| f32::from_le_bytes(c.try_into().unwrap())).collect();
         for (i, (x, y)) in host.iter().zip(&got).enumerate() {
             let want = if which == 0 { -*x } else { *x + 1.5 };
             assert_eq!(*y, want, "module {which}, slot {slot}, element {i}");
@@ -16084,16 +12987,13 @@ fn a_cached_module_switch_runs_the_second_module_on_every_tile() {
     let _device = device();
     let lib = library();
     let compile: Symbol<Compile> = unsafe { lib.get(b"ttCompile\0") }.expect("ttCompile");
-    let unload: Symbol<ModuleUnload> =
-        unsafe { lib.get(b"ttModuleUnload\0") }.expect("ttModuleUnload");
+    let unload: Symbol<ModuleUnload> = unsafe { lib.get(b"ttModuleUnload\0") }.expect("ttModuleUnload");
     let free: Symbol<Free> = unsafe { lib.get(b"ttFree\0") }.expect("ttFree");
     let alloc: Symbol<MemAlloc> = unsafe { lib.get(b"ttMemAlloc\0") }.expect("ttMemAlloc");
     let h2d: Symbol<MemcpyH2D> = unsafe { lib.get(b"ttMemcpyH2D\0") }.expect("ttMemcpyH2D");
     let d2h: Symbol<MemcpyD2H> = unsafe { lib.get(b"ttMemcpyD2H\0") }.expect("ttMemcpyD2H");
-    let create_queue: Symbol<CreateQueue> =
-        unsafe { lib.get(b"ttCreateCommandQueue\0") }.expect("ttCreateCommandQueue");
-    let enqueue: Symbol<EnqueueLaunch> =
-        unsafe { lib.get(b"ttEnqueueLaunch\0") }.expect("ttEnqueueLaunch");
+    let create_queue: Symbol<CreateQueue> = unsafe { lib.get(b"ttCreateCommandQueue\0") }.expect("ttCreateCommandQueue");
+    let enqueue: Symbol<EnqueueLaunch> = unsafe { lib.get(b"ttEnqueueLaunch\0") }.expect("ttEnqueueLaunch");
     let release_event: Symbol<unsafe extern "C" fn(*mut c_void)> =
         unsafe { lib.get(b"ttReleaseEvent\0") }.expect("ttReleaseEvent");
     let release_queue: Symbol<unsafe extern "C" fn(*mut c_void)> =
@@ -16104,12 +13004,7 @@ fn a_cached_module_switch_runs_the_second_module_on_every_tile() {
     let mut err: *mut c_char = std::ptr::null_mut();
     open_device();
     let mut queue: *mut c_void = std::ptr::null_mut();
-    assert_eq!(
-        unsafe { create_queue(&mut queue, &mut err) },
-        TT_OK,
-        "ttCreateCommandQueue: {}",
-        take_error(&free, err)
-    );
+    assert_eq!(unsafe { create_queue(&mut queue, &mut err) }, TT_OK, "ttCreateCommandQueue: {}", take_error(&free, err));
 
     // One page per site, a tile at a time, and the page's content is the
     // module's own constant: the input copy is overwritten before the store so
@@ -16153,31 +13048,14 @@ grid %nx,%ny
     // what a page the launch never wrote reads back as.
     let widest = 3 * 4096;
     let mut input = 0u64;
-    assert_eq!(
-        unsafe { alloc(widest, 4096, &mut input, &mut err) },
-        TT_OK,
-        "input: {}",
-        take_error(&free, err)
-    );
-    let host: Vec<u8> = (0..3 * 1024)
-        .flat_map(|i| (i as f32 * 0.25).to_le_bytes())
-        .collect();
-    assert_eq!(
-        unsafe { h2d(input, host.as_ptr(), host.len(), &mut err) },
-        TT_OK,
-        "upload: {}",
-        take_error(&free, err)
-    );
+    assert_eq!(unsafe { alloc(widest, 4096, &mut input, &mut err) }, TT_OK, "input: {}", take_error(&free, err));
+    let host: Vec<u8> = (0..3 * 1024).flat_map(|i| (i as f32 * 0.25).to_le_bytes()).collect();
+    assert_eq!(unsafe { h2d(input, host.as_ptr(), host.len(), &mut err) }, TT_OK, "upload: {}", take_error(&free, err));
     let poison = vec![0xffu8; widest];
     let mut outputs: Vec<u64> = Vec::new();
     for i in 0..4 {
         let mut output = 0u64;
-        assert_eq!(
-            unsafe { alloc(widest, 4096, &mut output, &mut err) },
-            TT_OK,
-            "output {i}: {}",
-            take_error(&free, err)
-        );
+        assert_eq!(unsafe { alloc(widest, 4096, &mut output, &mut err) }, TT_OK, "output {i}: {}", take_error(&free, err));
         assert_eq!(
             unsafe { h2d(output, poison.as_ptr(), poison.len(), &mut err) },
             TT_OK,
@@ -16195,32 +13073,12 @@ grid %nx,%ny
     for (which, nx, ny, output) in plan {
         let params = [nx, ny, input, output];
         let mut event: *mut c_void = std::ptr::null_mut();
-        let code = unsafe {
-            enqueue(
-                queue,
-                modules[which],
-                params.as_ptr(),
-                params.len(),
-                std::ptr::null(),
-                0,
-                &mut event,
-                &mut err,
-            )
-        };
-        assert_eq!(
-            code,
-            TT_OK,
-            "enqueue {which} on {nx}x{ny} ahead of the first: {}",
-            take_error(&free, err)
-        );
+        let code =
+            unsafe { enqueue(queue, modules[which], params.as_ptr(), params.len(), std::ptr::null(), 0, &mut event, &mut err) };
+        assert_eq!(code, TT_OK, "enqueue {which} on {nx}x{ny} ahead of the first: {}", take_error(&free, err));
         events.push(event);
     }
-    assert_eq!(
-        unsafe { finish(queue, &mut err) },
-        TT_OK,
-        "cached switch ttFinish: {}",
-        take_error(&free, err)
-    );
+    assert_eq!(unsafe { finish(queue, &mut err) }, TT_OK, "cached switch ttFinish: {}", take_error(&free, err));
     for (which, nx, ny, output) in plan {
         let bytes = (nx * ny * 4096) as usize;
         let mut back = vec![0u8; bytes];
@@ -16248,24 +13106,9 @@ grid %nx,%ny
     for (which, nx, ny, output) in control {
         let params = [nx, ny, input, output];
         let mut event: *mut c_void = std::ptr::null_mut();
-        let code = unsafe {
-            enqueue(
-                queue,
-                modules[which],
-                params.as_ptr(),
-                params.len(),
-                std::ptr::null(),
-                0,
-                &mut event,
-                &mut err,
-            )
-        };
-        assert_eq!(
-            code,
-            TT_OK,
-            "control enqueue {which} on {nx}x{ny}: {}",
-            take_error(&free, err)
-        );
+        let code =
+            unsafe { enqueue(queue, modules[which], params.as_ptr(), params.len(), std::ptr::null(), 0, &mut event, &mut err) };
+        assert_eq!(code, TT_OK, "control enqueue {which} on {nx}x{ny}: {}", take_error(&free, err));
         assert_eq!(
             unsafe { finish(queue, &mut err) },
             TT_OK,
@@ -16438,35 +13281,18 @@ fn a_copy_index_page_stays_in_its_trip() {
     const ITEMS: usize = 272;
     const SRC_PAGES: usize = 272;
     const REGIONS: usize = 11;
-    let pin: Vec<f32> = (0..SRC_PAGES * 1024)
-        .map(|n| (n / 1024 * 1024 + n % 1024) as f32)
-        .collect();
+    let pin: Vec<f32> = (0..SRC_PAGES * 1024).map(|n| (n / 1024 * 1024 + n % 1024) as f32).collect();
     let pin_bytes: Vec<u8> = pin.iter().flat_map(|v| v.to_le_bytes()).collect();
     let out_bytes = REGIONS * ITEMS * 1024 * 4;
-    let out = run_kernel_launches(
-        &glue_probe_program(),
-        &[],
-        &[&pin_bytes],
-        &[4096],
-        out_bytes,
-        1,
-    )
-    .0;
-    let got: Vec<f32> = out
-        .chunks_exact(4)
-        .map(|c| f32::from_le_bytes(c.try_into().unwrap()))
-        .collect();
+    let out = run_kernel_launches(&glue_probe_program(), &[], &[&pin_bytes], &[4096], out_bytes, 1).0;
+    let got: Vec<f32> = out.chunks_exact(4).map(|c| f32::from_le_bytes(c.try_into().unwrap())).collect();
     assert_eq!(got.len(), REGIONS * ITEMS * 1024);
     for k in 0..REGIONS {
         for t in 0..ITEMS {
             let at = k * ITEMS + t;
             let want = glue_probe_source(k, t);
             for lane in 0..1024 {
-                assert_eq!(
-                    got[at * 1024 + lane],
-                    (want * 1024 + lane) as f32,
-                    "region {k} t {t} lane {lane}"
-                );
+                assert_eq!(got[at * 1024 + lane], (want * 1024 + lane) as f32, "region {k} t {t} lane {lane}");
             }
         }
     }
@@ -16488,21 +13314,12 @@ copy 32,32 %b [0] = %pin [%i]
 copy 32,32 %po [%i] = %b [0]
 endloop
 ";
-    let pin: Vec<u8> = (0..TRIPS * 1024)
-        .flat_map(|n| (n as f32).to_le_bytes())
-        .collect();
+    let pin: Vec<u8> = (0..TRIPS * 1024).flat_map(|n| (n as f32).to_le_bytes()).collect();
     let out = run_kernel_scalars_paged(program, &[], &[&pin], &[4096], TRIPS * 1024 * 4);
-    let got: Vec<f32> = out
-        .chunks_exact(4)
-        .map(|c| f32::from_le_bytes(c.try_into().unwrap()))
-        .collect();
+    let got: Vec<f32> = out.chunks_exact(4).map(|c| f32::from_le_bytes(c.try_into().unwrap())).collect();
     for i in 0..TRIPS {
         for lane in 0..1024 {
-            assert_eq!(
-                got[i * 1024 + lane],
-                (i * 1024 + lane) as f32,
-                "trip {i} lane {lane}"
-            );
+            assert_eq!(got[i * 1024 + lane], (i * 1024 + lane) as f32, "trip {i} lane {lane}");
         }
     }
 }
@@ -16522,10 +13339,7 @@ fn a_repeat_launch_carries_a_wide_argument_block_on_two_tiles() {
     // exist for the block's width, which is what this gate measures.
     let inputs: [&[u8]; 6] = [&bytes; 6];
     let out = run_kernel_launches(WIDE_ARGUMENTS, &[2, 1], &inputs, &[], count * 4, 2).0;
-    let got: Vec<f32> = out
-        .chunks_exact(4)
-        .map(|c| f32::from_le_bytes(c.try_into().unwrap()))
-        .collect();
+    let got: Vec<f32> = out.chunks_exact(4).map(|c| f32::from_le_bytes(c.try_into().unwrap())).collect();
     assert_eq!(got, host, "both launches copied both tiles");
 }
 
@@ -16565,8 +13379,7 @@ grid 1,1
     let lib = library();
     let free: Symbol<Free> = unsafe { lib.get(b"ttFree\0") }.expect("ttFree");
     let compile: Symbol<Compile> = unsafe { lib.get(b"ttCompile\0") }.expect("ttCompile");
-    let unload: Symbol<ModuleUnload> =
-        unsafe { lib.get(b"ttModuleUnload\0") }.expect("ttModuleUnload");
+    let unload: Symbol<ModuleUnload> = unsafe { lib.get(b"ttModuleUnload\0") }.expect("ttModuleUnload");
     let alloc: Symbol<MemAlloc> = unsafe { lib.get(b"ttMemAlloc\0") }.expect("ttMemAlloc");
     let h2d: Symbol<MemcpyH2D> = unsafe { lib.get(b"ttMemcpyH2D\0") }.expect("ttMemcpyH2D");
     let d2h: Symbol<MemcpyD2H> = unsafe { lib.get(b"ttMemcpyD2H\0") }.expect("ttMemcpyD2H");
@@ -16574,20 +13387,12 @@ grid 1,1
 
     let mut err: *mut c_char = std::ptr::null_mut();
     open_device();
-    let bytes: Vec<u8> = (0..1024u32)
-        .flat_map(|i| (i.wrapping_mul(37) ^ (i >> 3)).to_le_bytes())
-        .collect();
+    let bytes: Vec<u8> = (0..1024u32).flat_map(|i| (i.wrapping_mul(37) ^ (i >> 3)).to_le_bytes()).collect();
     let mut buffers = Vec::new();
     for _ in 0..4 {
         let mut at = 0u64;
-        assert_eq!(
-            unsafe { alloc(bytes.len(), 4096, &mut at, &mut err) },
-            TT_OK
-        );
-        assert_eq!(
-            unsafe { h2d(at, bytes.as_ptr(), bytes.len(), &mut err) },
-            TT_OK
-        );
+        assert_eq!(unsafe { alloc(bytes.len(), 4096, &mut at, &mut err) }, TT_OK);
+        assert_eq!(unsafe { h2d(at, bytes.as_ptr(), bytes.len(), &mut err) }, TT_OK);
         buffers.push(at);
     }
     // The wide module (five tensors, 98 argument words) installs the ring; the
@@ -16615,27 +13420,14 @@ grid 1,1
     );
     let narrow_params = [buffers[2], buffers[3]];
     assert_eq!(
-        unsafe {
-            launch(
-                narrow,
-                narrow_params.as_ptr(),
-                narrow_params.len(),
-                &mut err,
-            )
-        },
+        unsafe { launch(narrow, narrow_params.as_ptr(), narrow_params.len(), &mut err,) },
         TT_OK,
         "narrow launch after the wide install: {}",
         take_error(&free, err)
     );
     let mut back = vec![0u8; bytes.len()];
-    assert_eq!(
-        unsafe { d2h(back.as_mut_ptr(), buffers[3], back.len(), &mut err) },
-        TT_OK
-    );
-    assert_eq!(
-        back, bytes,
-        "the narrow module's copy did not run after the wide install"
-    );
+    assert_eq!(unsafe { d2h(back.as_mut_ptr(), buffers[3], back.len(), &mut err) }, TT_OK);
+    assert_eq!(back, bytes, "the narrow module's copy did not run after the wide install");
     assert_eq!(unsafe { unload(narrow, &mut err) }, TT_OK);
     assert_eq!(unsafe { unload(wide, &mut err) }, TT_OK);
 }
@@ -16746,19 +13538,8 @@ fn i32_divide_and_remainder_are_exact_at_band_values() {
     }
     let bytes: Vec<u8> = input.iter().flat_map(|v| v.to_le_bytes()).collect();
     let out_bytes = OUT_ROWS / 32 * PAGE * 4;
-    let out = run_kernel_launches(
-        BAND_DIVIDE,
-        &[SITES as u64, 1],
-        &[&bytes],
-        &[],
-        out_bytes,
-        0,
-    )
-    .0;
-    let got: Vec<i32> = out
-        .chunks_exact(4)
-        .map(|c| i32::from_le_bytes(c.try_into().unwrap()))
-        .collect();
+    let out = run_kernel_launches(BAND_DIVIDE, &[SITES as u64, 1], &[&bytes], &[], out_bytes, 0).0;
+    let got: Vec<i32> = out.chunks_exact(4).map(|c| i32::from_le_bytes(c.try_into().unwrap())).collect();
     assert_eq!(got.len(), OUT_ROWS / 32 * PAGE);
 
     let mut want = vec![0i32; got.len()];
@@ -16777,20 +13558,8 @@ fn i32_divide_and_remainder_are_exact_at_band_values() {
             }
         }
     }
-    let bad: Vec<usize> = got
-        .iter()
-        .zip(&want)
-        .enumerate()
-        .filter(|(_, (got, want))| got != want)
-        .map(|(i, _)| i)
-        .collect();
-    assert!(
-        bad.is_empty(),
-        "{} of {} elements differ from the host's div/mod, first {:?}",
-        bad.len(),
-        got.len(),
-        bad.first()
-    );
+    let bad: Vec<usize> = got.iter().zip(&want).enumerate().filter(|(_, (got, want))| got != want).map(|(i, _)| i).collect();
+    assert!(bad.is_empty(), "{} of {} elements differ from the host's div/mod, first {:?}", bad.len(), got.len(), bad.first());
 }
 
 /// The band prologue, as the compiler sees it: `base = items/sites`,
@@ -16869,8 +13638,7 @@ copy 32,32 %out [0] = %b [0]
 ";
     let lib = library();
     let compile: Symbol<Compile> = unsafe { lib.get(b"ttCompile\0") }.expect("ttCompile");
-    let unload: Symbol<ModuleUnload> =
-        unsafe { lib.get(b"ttModuleUnload\0") }.expect("ttModuleUnload");
+    let unload: Symbol<ModuleUnload> = unsafe { lib.get(b"ttModuleUnload\0") }.expect("ttModuleUnload");
     let free: Symbol<Free> = unsafe { lib.get(b"ttFree\0") }.expect("ttFree");
     let alloc: Symbol<MemAlloc> = unsafe { lib.get(b"ttMemAlloc\0") }.expect("ttMemAlloc");
     let launch: Symbol<Launch> = unsafe { lib.get(b"ttLaunch\0") }.expect("ttLaunch");
@@ -16888,19 +13656,9 @@ copy 32,32 %out [0] = %b [0]
 
     // One page for each: `%in` declares two (8192 bytes) and gets 4096.
     let mut input_at = 0u64;
-    assert_eq!(
-        unsafe { alloc(4096, 4096, &mut input_at, &mut err) },
-        TT_OK,
-        "input: {}",
-        take_error(&free, err)
-    );
+    assert_eq!(unsafe { alloc(4096, 4096, &mut input_at, &mut err) }, TT_OK, "input: {}", take_error(&free, err));
     let mut out_at = 0u64;
-    assert_eq!(
-        unsafe { alloc(4096, 4096, &mut out_at, &mut err) },
-        TT_OK,
-        "out: {}",
-        take_error(&free, err)
-    );
+    assert_eq!(unsafe { alloc(4096, 4096, &mut out_at, &mut err) }, TT_OK, "out: {}", take_error(&free, err));
 
     let params = [input_at, out_at];
     let code = unsafe { launch(module, params.as_ptr(), params.len(), &mut err) };
@@ -16909,16 +13667,8 @@ copy 32,32 %out [0] = %b [0]
     // "parameter 0 declares 8192 bytes (2 of its 4096 byte pages), but the
     // launch's striped allocation holds 4096 bytes" — is printed to stderr,
     // exactly as every other refusal in this library is (`abi::fail_reason`).
-    assert_eq!(
-        code, TT_ERROR_ARGUMENT,
-        "a 4096-byte argument for a 8192-byte parameter must refuse, got {code}: {status_name}"
-    );
-    assert_eq!(
-        unsafe { unload(module, &mut err) },
-        TT_OK,
-        "unload: {}",
-        take_error(&free, err)
-    );
+    assert_eq!(code, TT_ERROR_ARGUMENT, "a 4096-byte argument for a 8192-byte parameter must refuse, got {code}: {status_name}");
+    assert_eq!(unsafe { unload(module, &mut err) }, TT_OK, "unload: {}", take_error(&free, err));
 }
 
 #[test]
@@ -16938,19 +13688,10 @@ fn the_band_prologue_covers_every_item_once() {
     for (items, nx, ny) in [(5usize, 2usize, 1usize), (7, 3, 1), (MAX_ITEMS, 2, 2)] {
         let sites = nx * ny;
         let out_bytes = items * PAGE * 4;
-        let out = run_kernel_launches(
-            &band_cover_program(items),
-            &[nx as u64, ny as u64, items as u64],
-            &[&bytes],
-            &[],
-            out_bytes,
-            0,
-        )
-        .0;
-        let got: Vec<f32> = out
-            .chunks_exact(4)
-            .map(|c| f32::from_le_bytes(c.try_into().unwrap()))
-            .collect();
+        let out =
+            run_kernel_launches(&band_cover_program(items), &[nx as u64, ny as u64, items as u64], &[&bytes], &[], out_bytes, 0)
+                .0;
+        let got: Vec<f32> = out.chunks_exact(4).map(|c| f32::from_le_bytes(c.try_into().unwrap())).collect();
         assert_eq!(got.len(), items * PAGE);
 
         let base = items / sites;
@@ -16960,27 +13701,16 @@ fn the_band_prologue_covers_every_item_once() {
             let per = base + usize::from(site < rem);
             let start = base * site + site.min(rem);
             for t in start..start + per {
-                assert_eq!(
-                    owner[t],
-                    usize::MAX,
-                    "{items}/{sites}: item {t} is in two bands"
-                );
+                assert_eq!(owner[t], usize::MAX, "{items}/{sites}: item {t} is in two bands");
                 owner[t] = site;
             }
         }
         for t in 0..items {
-            assert_ne!(
-                owner[t],
-                usize::MAX,
-                "{items}/{sites}: item {t} is in no band"
-            );
+            assert_ne!(owner[t], usize::MAX, "{items}/{sites}: item {t} is in no band");
             let want = (owner[t] + 1) as f32;
             for element in 0..PAGE {
                 let got = got[t * PAGE + element];
-                assert_eq!(
-                    got, want,
-                    "{items}/{sites}: item {t} element {element} holds {got}, want site {want}"
-                );
+                assert_eq!(got, want, "{items}/{sites}: item {t} element {element} holds {got}, want site {want}");
             }
         }
     }
@@ -17033,15 +13763,7 @@ fn cross_trip_pattern(pages: usize) -> Vec<u8> {
 fn a_cross_trip_page_cb_operation_is_exact() {
     const TRIPS: usize = 2000;
     let want = cross_trip_pattern(TRIPS);
-    let out = run_kernel_launches(
-        CROSS_TRIP_COPY,
-        &[TRIPS as u64],
-        &[&want],
-        &[],
-        want.len(),
-        0,
-    )
-    .0;
+    let out = run_kernel_launches(CROSS_TRIP_COPY, &[TRIPS as u64], &[&want], &[], want.len(), 0).0;
     assert_eq!(out.len(), want.len());
     let bad: Vec<usize> = out
         .chunks_exact(4096)
@@ -17050,13 +13772,7 @@ fn a_cross_trip_page_cb_operation_is_exact() {
         .filter(|(_, (got, want))| got != want)
         .map(|(page, _)| page)
         .collect();
-    assert!(
-        bad.is_empty(),
-        "{} of {TRIPS} pages differ, first {:?}, last {:?}",
-        bad.len(),
-        bad.first(),
-        bad.last()
-    );
+    assert!(bad.is_empty(), "{} of {TRIPS} pages differ, first {:?}, last {:?}", bad.len(), bad.first(), bad.last());
 }
 
 /// A `4,32`/`8,32`/`16,32` copy moves `m` rows of a parameter as two face
@@ -17077,15 +13793,7 @@ fn a_row_run_moves_the_same_bytes_as_its_rows() {
     }
     let bytes: Vec<u8> = input.iter().flat_map(|v| v.to_le_bytes()).collect();
 
-    for (m, base) in [
-        (4usize, 0usize),
-        (4, 4),
-        (4, 12),
-        (8, 0),
-        (8, 8),
-        (16, 0),
-        (16, 16),
-    ] {
+    for (m, base) in [(4usize, 0usize), (4, 4), (4, 12), (8, 0), (8, 8), (16, 0), (16, 16)] {
         let run = format!(
             "\
 grid 1,1
@@ -17111,14 +13819,8 @@ copy 32,32 %o [0] = %b [0]
             reference.push_str(&format!("copy 32,32 %o [{j}] = %b{j} [0]\n"));
         }
         let want_bytes = run_kernel_tensors(&reference, &[&bytes], m * PAGE * 4);
-        let got: Vec<f32> = got
-            .chunks_exact(4)
-            .map(|c| f32::from_le_bytes(c.try_into().unwrap()))
-            .collect();
-        let want: Vec<f32> = want_bytes
-            .chunks_exact(4)
-            .map(|c| f32::from_le_bytes(c.try_into().unwrap()))
-            .collect();
+        let got: Vec<f32> = got.chunks_exact(4).map(|c| f32::from_le_bytes(c.try_into().unwrap())).collect();
+        let want: Vec<f32> = want_bytes.chunks_exact(4).map(|c| f32::from_le_bytes(c.try_into().unwrap())).collect();
 
         for j in 0..m {
             for column in 0..32 {
@@ -17157,14 +13859,7 @@ fn the_eight_page_nibble_block_compiles() {
     let free: Symbol<Free> = unsafe { lib.get(b"ttFree\0") }.expect("ttFree");
     let mut module: *mut c_void = std::ptr::null_mut();
     let mut err: *mut c_char = std::ptr::null_mut();
-    let code = unsafe {
-        compile(
-            program.as_ptr().cast(),
-            program.len(),
-            &mut module,
-            &mut err,
-        )
-    };
+    let code = unsafe { compile(program.as_ptr().cast(), program.len(), &mut module, &mut err) };
     assert_eq!(code, TT_OK, "ttCompile: {}", take_error(&free, err));
 }
 
@@ -17194,8 +13889,7 @@ grid 1,1
     let lib = library();
     let free: Symbol<Free> = unsafe { lib.get(b"ttFree\0") }.expect("ttFree");
     let compile: Symbol<Compile> = unsafe { lib.get(b"ttCompile\0") }.expect("ttCompile");
-    let unload: Symbol<ModuleUnload> =
-        unsafe { lib.get(b"ttModuleUnload\0") }.expect("ttModuleUnload");
+    let unload: Symbol<ModuleUnload> = unsafe { lib.get(b"ttModuleUnload\0") }.expect("ttModuleUnload");
     let alloc: Symbol<MemAlloc> = unsafe { lib.get(b"ttMemAlloc\0") }.expect("ttMemAlloc");
     let h2d: Symbol<MemcpyH2D> = unsafe { lib.get(b"ttMemcpyH2D\0") }.expect("ttMemcpyH2D");
     let d2h: Symbol<MemcpyD2H> = unsafe { lib.get(b"ttMemcpyD2H\0") }.expect("ttMemcpyD2H");
@@ -17205,34 +13899,16 @@ grid 1,1
     open_device();
     let mut module: *mut c_void = std::ptr::null_mut();
     assert_eq!(
-        unsafe {
-            compile(
-                PROGRAM.as_ptr().cast(),
-                PROGRAM.len(),
-                &mut module,
-                &mut err,
-            )
-        },
+        unsafe { compile(PROGRAM.as_ptr().cast(), PROGRAM.len(), &mut module, &mut err,) },
         TT_OK,
         "compile: {}",
         take_error(&free, err)
     );
-    let bytes: Vec<u8> = (0..4096u32)
-        .map(|i| (i.wrapping_mul(101) ^ (i >> 5)) as u8)
-        .collect();
+    let bytes: Vec<u8> = (0..4096u32).map(|i| (i.wrapping_mul(101) ^ (i >> 5)) as u8).collect();
     let (mut input, mut output) = (0u64, 0u64);
-    assert_eq!(
-        unsafe { alloc(bytes.len(), 4096, &mut input, &mut err) },
-        TT_OK
-    );
-    assert_eq!(
-        unsafe { alloc(bytes.len(), 4096, &mut output, &mut err) },
-        TT_OK
-    );
-    assert_eq!(
-        unsafe { h2d(input, bytes.as_ptr(), bytes.len(), &mut err) },
-        TT_OK
-    );
+    assert_eq!(unsafe { alloc(bytes.len(), 4096, &mut input, &mut err) }, TT_OK);
+    assert_eq!(unsafe { alloc(bytes.len(), 4096, &mut output, &mut err) }, TT_OK);
+    assert_eq!(unsafe { h2d(input, bytes.as_ptr(), bytes.len(), &mut err) }, TT_OK);
     let params = [input, output];
     // Two full laps of the ring plus four, so the slot index wraps twice.
     let launches = 2 * 24 + 4;
@@ -17244,10 +13920,7 @@ grid 1,1
             take_error(&free, err)
         );
         let mut back = vec![0u8; bytes.len()];
-        assert_eq!(
-            unsafe { d2h(back.as_mut_ptr(), output, back.len(), &mut err) },
-            TT_OK
-        );
+        assert_eq!(unsafe { d2h(back.as_mut_ptr(), output, back.len(), &mut err) }, TT_OK);
         assert_eq!(back, bytes, "launch {i} did not write its own arguments");
     }
     assert_eq!(unsafe { unload(module, &mut err) }, TT_OK);
@@ -17289,8 +13962,7 @@ endloop
     let lib = library();
     let free: Symbol<Free> = unsafe { lib.get(b"ttFree\0") }.expect("ttFree");
     let compile: Symbol<Compile> = unsafe { lib.get(b"ttCompile\0") }.expect("ttCompile");
-    let unload: Symbol<ModuleUnload> =
-        unsafe { lib.get(b"ttModuleUnload\0") }.expect("ttModuleUnload");
+    let unload: Symbol<ModuleUnload> = unsafe { lib.get(b"ttModuleUnload\0") }.expect("ttModuleUnload");
     let alloc: Symbol<MemAlloc> = unsafe { lib.get(b"ttMemAlloc\0") }.expect("ttMemAlloc");
     let h2d: Symbol<MemcpyH2D> = unsafe { lib.get(b"ttMemcpyH2D\0") }.expect("ttMemcpyH2D");
     let d2h: Symbol<MemcpyD2H> = unsafe { lib.get(b"ttMemcpyD2H\0") }.expect("ttMemcpyD2H");
@@ -17300,46 +13972,22 @@ endloop
     open_device();
     let mut module: *mut c_void = std::ptr::null_mut();
     assert_eq!(
-        unsafe {
-            compile(
-                PROGRAM.as_ptr().cast(),
-                PROGRAM.len(),
-                &mut module,
-                &mut err,
-            )
-        },
+        unsafe { compile(PROGRAM.as_ptr().cast(), PROGRAM.len(), &mut module, &mut err,) },
         TT_OK,
         "compile: {}",
         take_error(&free, err)
     );
     let (mut input, mut output) = (0u64, 0u64);
-    assert_eq!(
-        unsafe { alloc(BYTES, 4096, &mut input, &mut err) },
-        TT_OK,
-        "{}",
-        take_error(&free, err)
-    );
-    assert_eq!(
-        unsafe { alloc(BYTES, 4096, &mut output, &mut err) },
-        TT_OK,
-        "{}",
-        take_error(&free, err)
-    );
+    assert_eq!(unsafe { alloc(BYTES, 4096, &mut input, &mut err) }, TT_OK, "{}", take_error(&free, err));
+    assert_eq!(unsafe { alloc(BYTES, 4096, &mut output, &mut err) }, TT_OK, "{}", take_error(&free, err));
     let params = [input, output];
     // Alternating inputs, so a page a launch does not write still holds the
     // previous launch's answer and the comparison names it.
     for launch_index in 0..20u32 {
         let sign = if launch_index % 2 == 0 { 1.0 } else { -1.0 };
-        let want: Vec<f32> = (0..PAGES * 1024)
-            .map(|i| sign * ((i % PAGE_ELEMENTS) as f32 * 0.25 + 1.0))
-            .collect();
+        let want: Vec<f32> = (0..PAGES * 1024).map(|i| sign * ((i % PAGE_ELEMENTS) as f32 * 0.25 + 1.0)).collect();
         let bytes: Vec<u8> = want.iter().flat_map(|v| v.to_le_bytes()).collect();
-        assert_eq!(
-            unsafe { h2d(input, bytes.as_ptr(), BYTES, &mut err) },
-            TT_OK,
-            "{}",
-            take_error(&free, err)
-        );
+        assert_eq!(unsafe { h2d(input, bytes.as_ptr(), BYTES, &mut err) }, TT_OK, "{}", take_error(&free, err));
         assert_eq!(
             unsafe { launch(module, params.as_ptr(), params.len(), &mut err) },
             TT_OK,
@@ -17347,12 +13995,7 @@ endloop
             take_error(&free, err)
         );
         let mut back = vec![0u8; BYTES];
-        assert_eq!(
-            unsafe { d2h(back.as_mut_ptr(), output, BYTES, &mut err) },
-            TT_OK,
-            "{}",
-            take_error(&free, err)
-        );
+        assert_eq!(unsafe { d2h(back.as_mut_ptr(), output, BYTES, &mut err) }, TT_OK, "{}", take_error(&free, err));
         for page in 0..PAGES {
             let got = &back[page * 4096..(page + 1) * 4096];
             for element in 0..PAGE_ELEMENTS {
@@ -17396,9 +14039,7 @@ copy 32,32 %po [0] = %bx [0]
 endloop
 endloop
 ";
-    let input: Vec<u8> = (0..1024)
-        .flat_map(|i| ((i as f32) * 0.5).to_le_bytes())
-        .collect();
+    let input: Vec<u8> = (0..1024).flat_map(|i| ((i as f32) * 0.5).to_le_bytes()).collect();
     let sentinel: Vec<u8> = (0..1024).flat_map(|_| 7.0f32.to_le_bytes()).collect();
     let run = |nh: i32| {
         let program = PROGRAM.replace("%nh = const i32 32", &format!("%nh = const i32 {nh}"));
@@ -17473,10 +14114,8 @@ grid 2,1
     let alloc: Symbol<MemAlloc> = unsafe { lib.get(b"ttMemAlloc\0") }.expect("ttMemAlloc");
     let h2d: Symbol<MemcpyH2D> = unsafe { lib.get(b"ttMemcpyH2D\0") }.expect("ttMemcpyH2D");
     let launch: Symbol<Launch> = unsafe { lib.get(b"ttLaunch\0") }.expect("ttLaunch");
-    let create_queue: Symbol<CreateQueue> =
-        unsafe { lib.get(b"ttCreateCommandQueue\0") }.expect("ttCreateCommandQueue");
-    let enqueue: Symbol<EnqueueLaunch> =
-        unsafe { lib.get(b"ttEnqueueLaunch\0") }.expect("ttEnqueueLaunch");
+    let create_queue: Symbol<CreateQueue> = unsafe { lib.get(b"ttCreateCommandQueue\0") }.expect("ttCreateCommandQueue");
+    let enqueue: Symbol<EnqueueLaunch> = unsafe { lib.get(b"ttEnqueueLaunch\0") }.expect("ttEnqueueLaunch");
 
     let mut err: *mut c_char = std::ptr::null_mut();
     open_device();
@@ -17536,18 +14175,7 @@ grid 2,1
     );
     let mut event: *mut c_void = std::ptr::null_mut();
     assert_eq!(
-        unsafe {
-            enqueue(
-                queue,
-                long,
-                other_params.as_ptr(),
-                2,
-                std::ptr::null(),
-                0,
-                &mut event,
-                &mut err,
-            )
-        },
+        unsafe { enqueue(queue, long, other_params.as_ptr(), 2, std::ptr::null(), 0, &mut event, &mut err,) },
         TT_OK,
         "long enqueue: {}",
         take_error(&free, err)
@@ -17579,17 +14207,13 @@ grid 1,1
     let lib = library();
     let free: Symbol<Free> = unsafe { lib.get(b"ttFree\0") }.expect("ttFree");
     let compile: Symbol<Compile> = unsafe { lib.get(b"ttCompile\0") }.expect("ttCompile");
-    let unload: Symbol<ModuleUnload> =
-        unsafe { lib.get(b"ttModuleUnload\0") }.expect("ttModuleUnload");
+    let unload: Symbol<ModuleUnload> = unsafe { lib.get(b"ttModuleUnload\0") }.expect("ttModuleUnload");
     let alloc: Symbol<MemAlloc> = unsafe { lib.get(b"ttMemAlloc\0") }.expect("ttMemAlloc");
     let h2d: Symbol<MemcpyH2D> = unsafe { lib.get(b"ttMemcpyH2D\0") }.expect("ttMemcpyH2D");
     let launch: Symbol<Launch> = unsafe { lib.get(b"ttLaunch\0") }.expect("ttLaunch");
-    let create_queue: Symbol<CreateQueue> =
-        unsafe { lib.get(b"ttCreateCommandQueue\0") }.expect("ttCreateCommandQueue");
-    let enqueue: Symbol<EnqueueLaunch> =
-        unsafe { lib.get(b"ttEnqueueLaunch\0") }.expect("ttEnqueueLaunch");
-    let wait_events: Symbol<WaitForEvents> =
-        unsafe { lib.get(b"ttWaitForEvents\0") }.expect("ttWaitForEvents");
+    let create_queue: Symbol<CreateQueue> = unsafe { lib.get(b"ttCreateCommandQueue\0") }.expect("ttCreateCommandQueue");
+    let enqueue: Symbol<EnqueueLaunch> = unsafe { lib.get(b"ttEnqueueLaunch\0") }.expect("ttEnqueueLaunch");
+    let wait_events: Symbol<WaitForEvents> = unsafe { lib.get(b"ttWaitForEvents\0") }.expect("ttWaitForEvents");
     let finish: Symbol<Finish> = unsafe { lib.get(b"ttFinish\0") }.expect("ttFinish");
     let release_event: Symbol<unsafe extern "C" fn(*mut c_void)> =
         unsafe { lib.get(b"ttReleaseEvent\0") }.expect("ttReleaseEvent");
@@ -17602,14 +14226,7 @@ grid 1,1
     assert_eq!(unsafe { create_queue(&mut queue, &mut err) }, TT_OK);
     let mut module: *mut c_void = std::ptr::null_mut();
     assert_eq!(
-        unsafe {
-            compile(
-                PROGRAM.as_ptr().cast(),
-                PROGRAM.len(),
-                &mut module,
-                &mut err,
-            )
-        },
+        unsafe { compile(PROGRAM.as_ptr().cast(), PROGRAM.len(), &mut module, &mut err,) },
         TT_OK,
         "compile: {}",
         take_error(&free, err)
@@ -17618,28 +14235,14 @@ grid 1,1
     assert_eq!(unsafe { alloc(4096, 4096, &mut input, &mut err) }, TT_OK);
     assert_eq!(unsafe { alloc(4096, 4096, &mut output, &mut err) }, TT_OK);
     let host = vec![0x5au8; 4096];
-    assert_eq!(
-        unsafe { h2d(input, host.as_ptr(), host.len(), &mut err) },
-        TT_OK
-    );
+    assert_eq!(unsafe { h2d(input, host.as_ptr(), host.len(), &mut err) }, TT_OK);
     let params = [input, output];
 
     // First launch outstanding: the simulator advances only inside a wait, so
     // the enqueue returns with the launch started and not yet complete.
     let mut first: *mut c_void = std::ptr::null_mut();
     assert_eq!(
-        unsafe {
-            enqueue(
-                queue,
-                module,
-                params.as_ptr(),
-                2,
-                std::ptr::null(),
-                0,
-                &mut first,
-                &mut err,
-            )
-        },
+        unsafe { enqueue(queue, module, params.as_ptr(), 2, std::ptr::null(), 0, &mut first, &mut err,) },
         TT_OK,
         "enqueue first: {}",
         take_error(&free, err)
@@ -17647,12 +14250,7 @@ grid 1,1
     // The second launch writes the same output buffer while the first is
     // outstanding. It must wait for the first; the library prints the conflict.
     let started = std::time::Instant::now();
-    assert_eq!(
-        unsafe { launch(module, params.as_ptr(), 2, &mut err) },
-        TT_OK,
-        "second launch: {}",
-        take_error(&free, err)
-    );
+    assert_eq!(unsafe { launch(module, params.as_ptr(), 2, &mut err) }, TT_OK, "second launch: {}", take_error(&free, err));
     let waited = started.elapsed();
     // The first is done by the time the second returns, which is what the wait
     // guarantees; a per-launch check could not see the two writes at all.
@@ -17670,12 +14268,7 @@ grid 1,1
     unsafe { release_event(first) };
     assert_eq!(unsafe { finish(queue, &mut err) }, TT_OK);
     unsafe { release_queue(queue) };
-    assert_eq!(
-        unsafe { unload(module, &mut err) },
-        TT_OK,
-        "unload: {}",
-        take_error(&free, err)
-    );
+    assert_eq!(unsafe { unload(module, &mut err) }, TT_OK, "unload: {}", take_error(&free, err));
 }
 
 /// Check 7: a launch that times out latches the device as wedged. Every later
@@ -17712,8 +14305,7 @@ grid 1,1
     let release: Symbol<Release> = unsafe { lib.get(b"ttRelease\0") }.expect("ttRelease");
     let free: Symbol<Free> = unsafe { lib.get(b"ttFree\0") }.expect("ttFree");
     let compile: Symbol<Compile> = unsafe { lib.get(b"ttCompile\0") }.expect("ttCompile");
-    let unload: Symbol<ModuleUnload> =
-        unsafe { lib.get(b"ttModuleUnload\0") }.expect("ttModuleUnload");
+    let unload: Symbol<ModuleUnload> = unsafe { lib.get(b"ttModuleUnload\0") }.expect("ttModuleUnload");
     let alloc: Symbol<MemAlloc> = unsafe { lib.get(b"ttMemAlloc\0") }.expect("ttMemAlloc");
     let h2d: Symbol<MemcpyH2D> = unsafe { lib.get(b"ttMemcpyH2D\0") }.expect("ttMemcpyH2D");
     let launch: Symbol<Launch> = unsafe { lib.get(b"ttLaunch\0") }.expect("ttLaunch");
@@ -17731,10 +14323,7 @@ grid 1,1
     assert_eq!(unsafe { alloc(8192, 4096, &mut input, &mut err) }, TT_OK);
     assert_eq!(unsafe { alloc(8192, 4096, &mut output, &mut err) }, TT_OK);
     let host = vec![0x5au8; 8192];
-    assert_eq!(
-        unsafe { h2d(input, host.as_ptr(), host.len(), &mut err) },
-        TT_OK
-    );
+    assert_eq!(unsafe { h2d(input, host.as_ptr(), host.len(), &mut err) }, TT_OK);
     let long_params = [input, output];
 
     // A launch that cannot finish inside the simulator's cycle budget: the
@@ -17750,28 +14339,13 @@ grid 1,1
     // Every launch, install and copy is now refused by name, before any card
     // access. The copy is the direct proof: its destination is never written.
     let copy = unsafe { h2d(output, host.as_ptr(), host.len(), &mut err) };
-    assert_eq!(
-        copy,
-        TT_ERROR_DEVICE_WEDGED,
-        "a copy after the timeout: {}",
-        take_error(&free, err)
-    );
+    assert_eq!(copy, TT_ERROR_DEVICE_WEDGED, "a copy after the timeout: {}", take_error(&free, err));
     let again = unsafe { launch(long, long_params.as_ptr(), 2, &mut err) };
-    assert_eq!(
-        again,
-        TT_ERROR_DEVICE_WEDGED,
-        "a launch after the timeout: {}",
-        take_error(&free, err)
-    );
+    assert_eq!(again, TT_ERROR_DEVICE_WEDGED, "a launch after the timeout: {}", take_error(&free, err));
 
     // The latch is not cleared by release: release drops the wedged device
     // without touching the card, and the reopen is the reset.
-    assert_eq!(
-        unsafe { release(&mut err) },
-        TT_OK,
-        "release: {}",
-        take_error(&free, err)
-    );
+    assert_eq!(unsafe { release(&mut err) }, TT_OK, "release: {}", take_error(&free, err));
     open_device();
 
     let mut short: *mut c_void = std::ptr::null_mut();
@@ -17783,15 +14357,9 @@ grid 1,1
     );
     let (mut short_in, mut short_out) = (0u64, 0u64);
     assert_eq!(unsafe { alloc(4096, 4096, &mut short_in, &mut err) }, TT_OK);
-    assert_eq!(
-        unsafe { alloc(4096, 4096, &mut short_out, &mut err) },
-        TT_OK
-    );
+    assert_eq!(unsafe { alloc(4096, 4096, &mut short_out, &mut err) }, TT_OK);
     let short_host = vec![0xa5u8; 4096];
-    assert_eq!(
-        unsafe { h2d(short_in, short_host.as_ptr(), short_host.len(), &mut err) },
-        TT_OK
-    );
+    assert_eq!(unsafe { h2d(short_in, short_host.as_ptr(), short_host.len(), &mut err) }, TT_OK);
     assert_eq!(
         unsafe { launch(short, [short_in, short_out].as_ptr(), 2, &mut err) },
         TT_OK,
@@ -17890,11 +14458,7 @@ fn dense_staged_small_text() -> String {
     w("      %pbk = add %kt %t".into());
     w("      copy 32,32 %bb [0] = %pb [%pbk]".into());
     for p in 0..group {
-        let slot = if p == 0 {
-            "%sk".to_string()
-        } else {
-            format!("%sk{p}")
-        };
+        let slot = if p == 0 { "%sk".to_string() } else { format!("%sk{p}") };
         w(format!("      load 32,32 %a{p} = %baAll [{slot}]"));
     }
     w("      load 32,32 %b = %bb [0]".into());
@@ -17940,19 +14504,10 @@ fn dense_staged_a_fill_is_bit_exact_on_the_simulator() {
     let a_bytes: Vec<u8> = a_pages.iter().flat_map(|h| h.to_le_bytes()).collect();
     let b_bytes: Vec<u8> = b_pages.iter().flat_map(|h| h.to_le_bytes()).collect();
     let out = run_kernel_tensors(&program, &[&a_bytes, &b_bytes], tok * nt * 1024 * 4);
-    let got: Vec<f32> = out
-        .chunks_exact(4)
-        .map(|c| f32::from_le_bytes(c.try_into().unwrap()))
-        .collect();
+    let got: Vec<f32> = out.chunks_exact(4).map(|c| f32::from_le_bytes(c.try_into().unwrap())).collect();
     assert_eq!(got.len(), tok * nt * 1024);
-    let af: Vec<f32> = a_pages
-        .iter()
-        .map(|h| f32::from_bits((*h as u32) << 16))
-        .collect();
-    let bf: Vec<f32> = b_pages
-        .iter()
-        .map(|h| f32::from_bits((*h as u32) << 16))
-        .collect();
+    let af: Vec<f32> = a_pages.iter().map(|h| f32::from_bits((*h as u32) << 16)).collect();
+    let bf: Vec<f32> = b_pages.iter().map(|h| f32::from_bits((*h as u32) << 16)).collect();
     // Grid 8,1 over 8 tiles: site s owns tile s, one group trip (ntg = 1).
     for s in 0..nt {
         for p in 0..group {
@@ -17968,11 +14523,7 @@ fn dense_staged_a_fill_is_bit_exact_on_the_simulator() {
             }
             for i in 0..1024 {
                 let at = (p * nt + s) * 1024 + i;
-                assert_eq!(
-                    got[at], want[i],
-                    "token {p} tile {s} element {i}: got {}, want {}",
-                    got[at], want[i]
-                );
+                assert_eq!(got[at], want[i], "token {p} tile {s} element {i}: got {}, want {}", got[at], want[i]);
             }
         }
     }
@@ -18028,13 +14579,9 @@ matmul %acc %a1 %b
 store 32,32 %bo [0] = %acc
 copy 32,32 %pc [%gx] = %bo [0]
 ";
-    let a: Vec<f32> = (0..2048)
-        .map(|i| (((i % 32) + (i / 32)) % 7) as f32)
-        .collect();
+    let a: Vec<f32> = (0..2048).map(|i| (((i % 32) + (i / 32)) % 7) as f32).collect();
     let a_pages = pack_bf16_rows(&a, 32, 2);
-    let b: Vec<f32> = (0..1024)
-        .map(|i| (((i % 32) * 2 + (i / 32)) % 5) as f32)
-        .collect();
+    let b: Vec<f32> = (0..1024).map(|i| (((i % 32) * 2 + (i / 32)) % 5) as f32).collect();
     let b_pages = pack_bf16_rows(&b, 32, 1);
     let (out, _) = run_kernel_launches(&text, &[], &[&a_pages, &b_pages], &[], 8192, 1);
     assert_eq!(out.len(), 8192);
@@ -18042,7 +14589,7 @@ copy 32,32 %pc [%gx] = %bo [0]
     // out), and both write it: page x of %pc is core x's result. Every input
     // is an exact bf16 integer and the accumulator is f32, so the two matmuls
     // are bit-exact: acc[r][c] = sum_k (A[r][k] + A[r][32+k]) * B[k][c]. A
-    // tile leaves `Dst` in the Matrix Unit's face order, so the element sits at
+    // tile leaves `DstId` in the Matrix Unit's face order, so the element sits at
     // `tile_index(r, c)` of the page.
     let mut worst = 0f32;
     for page in 0..2 {
@@ -18102,13 +14649,9 @@ store 32,32 %bo [0] = %acc
 copy 32,32 %pc [%pg] = %bo [0]
 endloop
 ";
-    let a: Vec<f32> = (0..4096)
-        .map(|i| (((i % 32) + (i / 32)) % 7) as f32)
-        .collect();
+    let a: Vec<f32> = (0..4096).map(|i| (((i % 32) + (i / 32)) % 7) as f32).collect();
     let a_pages = pack_bf16_rows(&a, 32, 4);
-    let b: Vec<f32> = (0..1024)
-        .map(|i| (((i % 32) * 2 + (i / 32)) % 5) as f32)
-        .collect();
+    let b: Vec<f32> = (0..1024).map(|i| (((i % 32) * 2 + (i / 32)) % 5) as f32).collect();
     let b_pages = pack_bf16_rows(&b, 32, 1);
     let (out, _) = run_kernel_launches(&text, &[], &[&a_pages, &b_pages], &[], 8192, 1);
     eprintln!("loop expand-2-pages ran OK, {} bytes", out.len());
@@ -18150,10 +14693,7 @@ fn page_row_bytes(row: usize) -> [(usize, usize); 2] {
     let (face, at) = if row < 16 { (0, row) } else { (2, row - 16) };
     [
         (face * 1024 + at * 64, face * 1024 + at * 64 + 64),
-        (
-            (face + 1) * 1024 + at * 64,
-            (face + 1) * 1024 + at * 64 + 64,
-        ),
+        ((face + 1) * 1024 + at * 64, (face + 1) * 1024 + at * 64 + 64),
     ]
 }
 
@@ -18166,9 +14706,7 @@ fn page_row_bytes(row: usize) -> [(usize, usize); 2] {
 /// DRAM is process-wide and recycled across tests).
 fn tap_publish_run(pages: usize, rows: usize, tap: usize) -> Vec<u8> {
     let total = pages * 4096;
-    let host: Vec<u8> = (0..total)
-        .map(|i| (i.wrapping_mul(37) ^ (i >> 5)) as u8)
-        .collect();
+    let host: Vec<u8> = (0..total).map(|i| (i.wrapping_mul(37) ^ (i >> 5)) as u8).collect();
     let out = run_kernel(&tap_publish_shape(pages, rows, tap), &host, total);
     for p in 0..pages {
         let src = p * 32 + tap;
@@ -18181,8 +14719,7 @@ fn tap_publish_run(pages: usize, rows: usize, tap: usize) -> Vec<u8> {
             }
             let dst_halves = page_row_bytes(dr);
             let src_halves = page_row_bytes(sr);
-            for (half, ((df, dt), (sf, _))) in dst_halves.iter().zip(src_halves.iter()).enumerate()
-            {
+            for (half, ((df, dt), (sf, _))) in dst_halves.iter().zip(src_halves.iter()).enumerate() {
                 for off in 0..(dt - df) {
                     assert_eq!(
                         out[dp * 4096 + df + off],
@@ -18269,7 +14806,7 @@ grid %nx,%ny
 ///
 /// `TT_METAL_SIMULATOR=$PWD/vendor/libttsim_bh.so cargo test --test
 /// e2e the_launch_floor_at_each_site_count -- --exact --ignored --nocapture`
-/// `SKAM_CARD_WRAPPER=1 scripts/card_run.sh --timeout 70 -- cargo test
+/// `TT_HARDWARE=1 cargo test
 /// --test e2e the_launch_floor_at_each_site_count -- --exact --ignored --nocapture`
 #[test]
 #[ignore]
@@ -18290,18 +14827,8 @@ fn the_launch_floor_at_each_site_count() {
     let out_bytes = MAX_SITES * PAGE * 4;
     for (nx, ny) in [(1usize, 1usize), (3, 4), (4, 6), (6, 8), (12, 10)] {
         let sites = nx * ny;
-        let (back, elapsed) = run_kernel_launches(
-            ONE_PAGE_A_SITE,
-            &[nx as u64, ny as u64],
-            &[&bytes],
-            &[],
-            out_bytes,
-            LAUNCHES,
-        );
-        let got: Vec<f32> = back
-            .chunks_exact(4)
-            .map(|c| f32::from_le_bytes(c.try_into().unwrap()))
-            .collect();
+        let (back, elapsed) = run_kernel_launches(ONE_PAGE_A_SITE, &[nx as u64, ny as u64], &[&bytes], &[], out_bytes, LAUNCHES);
+        let got: Vec<f32> = back.chunks_exact(4).map(|c| f32::from_le_bytes(c.try_into().unwrap())).collect();
         for t in 0..sites {
             for i in 0..PAGE {
                 assert_eq!(
@@ -18385,43 +14912,18 @@ fn a_loop_body_whose_last_op_is_a_store_lands_it() {
     let bytes: Vec<u8> = host.iter().flat_map(|v| v.to_le_bytes()).collect();
     let flat = run_kernel_launches(NEG_FLAT_TAIL_STORE, &[], &[&bytes], &[], 2048 * 4, 1).0;
     let in_loop = run_kernel_launches(NEG_LOOP_TAIL_STORE, &[], &[&bytes], &[], 2048 * 4, 1).0;
-    let f: Vec<f32> = flat
-        .chunks_exact(4)
-        .map(|c| f32::from_le_bytes(c.try_into().unwrap()))
-        .collect();
-    let l: Vec<f32> = in_loop
-        .chunks_exact(4)
-        .map(|c| f32::from_le_bytes(c.try_into().unwrap()))
-        .collect();
+    let f: Vec<f32> = flat.chunks_exact(4).map(|c| f32::from_le_bytes(c.try_into().unwrap())).collect();
+    let l: Vec<f32> = in_loop.chunks_exact(4).map(|c| f32::from_le_bytes(c.try_into().unwrap())).collect();
     // The oracle is the loop-free spelling of the same two pages, not a host
     // transpose: a page's layout is the ISA's, so a row-major transpose of the
     // input is not what `transpose` produces. Page for page, the loop must not
     // change an answer.
     let want: Vec<f32> = f.clone();
-    let bad_flat = f
-        .iter()
-        .zip(&want)
-        .filter(|(a, b)| a.to_bits() != b.to_bits())
-        .count();
-    let bad_loop = l
-        .iter()
-        .zip(&want)
-        .filter(|(a, b)| a.to_bits() != b.to_bits())
-        .count();
-    let page0_loop = l[..1024]
-        .iter()
-        .zip(&want[..1024])
-        .filter(|(a, b)| a.to_bits() != b.to_bits())
-        .count();
-    let page1_loop = l[1024..]
-        .iter()
-        .zip(&want[1024..])
-        .filter(|(a, b)| a.to_bits() != b.to_bits())
-        .count();
-    assert_eq!(
-        bad_flat, 0,
-        "the loop-free control is wrong: {bad_flat} of 2048"
-    );
+    let bad_flat = f.iter().zip(&want).filter(|(a, b)| a.to_bits() != b.to_bits()).count();
+    let bad_loop = l.iter().zip(&want).filter(|(a, b)| a.to_bits() != b.to_bits()).count();
+    let page0_loop = l[..1024].iter().zip(&want[..1024]).filter(|(a, b)| a.to_bits() != b.to_bits()).count();
+    let page1_loop = l[1024..].iter().zip(&want[1024..]).filter(|(a, b)| a.to_bits() != b.to_bits()).count();
+    assert_eq!(bad_flat, 0, "the loop-free control is wrong: {bad_flat} of 2048");
     assert_eq!(
         bad_loop, 0,
         "the loop body's tail store did not land: {bad_loop} of 2048 (page 0: {page0_loop}, page 1: {page1_loop})"
@@ -18503,19 +15005,13 @@ fn distinct_pages(f32_pages: usize) -> Vec<u8> {
 fn run_pages(program: &str, pages: usize) -> Vec<f32> {
     let bytes = distinct_pages(pages);
     let (got, _) = run_kernel_launches(program, &[], &[&bytes], &[], bytes.len(), 1);
-    got.chunks_exact(4)
-        .map(|c| f32::from_le_bytes(c.try_into().unwrap()))
-        .collect()
+    got.chunks_exact(4).map(|c| f32::from_le_bytes(c.try_into().unwrap())).collect()
 }
 
 fn bad_pages(got: &[f32], want: &[f32], pages: usize, label: &str) -> Vec<usize> {
     let mut bad = Vec::new();
     for p in 0..pages {
-        if got[p * 1024..(p + 1) * 1024]
-            .iter()
-            .zip(&want[p * 1024..(p + 1) * 1024])
-            .any(|(a, b)| a.to_bits() != b.to_bits())
-        {
+        if got[p * 1024..(p + 1) * 1024].iter().zip(&want[p * 1024..(p + 1) * 1024]).any(|(a, b)| a.to_bits() != b.to_bits()) {
             bad.push(p);
         }
     }
@@ -18524,10 +15020,7 @@ fn bad_pages(got: &[f32], want: &[f32], pages: usize, label: &str) -> Vec<usize>
 }
 
 fn identity_mismatch(program: &str, pages: usize, label: &str) -> Vec<usize> {
-    let want: Vec<f32> = distinct_pages(pages)
-        .chunks_exact(4)
-        .map(|c| f32::from_le_bytes(c.try_into().unwrap()))
-        .collect();
+    let want: Vec<f32> = distinct_pages(pages).chunks_exact(4).map(|c| f32::from_le_bytes(c.try_into().unwrap())).collect();
     let got = run_pages(program, pages);
     bad_pages(&got, &want, pages, label)
 }
@@ -18538,16 +15031,8 @@ fn the_loop_tail_store_bisect() {
     let one = identity_mismatch(TAIL_RUNTIME_ONE_LEVEL, 8, "runtime base, one level");
     let two = identity_mismatch(TAIL_RUNTIME_TWO_LEVEL, 16, "runtime base, two levels");
     assert_eq!(folded.len(), 0, "the folded control is wrong: {folded:?}");
-    assert_eq!(
-        one.len(),
-        0,
-        "one level at a runtime base is wrong: {one:?}"
-    );
-    assert_eq!(
-        two.len(),
-        0,
-        "two levels at a runtime base is wrong: {two:?}"
-    );
+    assert_eq!(one.len(), 0, "one level at a runtime base is wrong: {one:?}");
+    assert_eq!(two.len(), 0, "two levels at a runtime base is wrong: {two:?}");
 }
 
 // ---------------------------------------------------------------------------
@@ -18569,9 +15054,7 @@ fn carry_pages(program: &str) -> (Vec<u8>, Vec<u8>) {
 }
 
 fn carry_program(region_pages: usize) -> String {
-    let mut s = String::from(
-        "grid 1,1\n%ps = param f32 4096\n%po = param_mut f32 4096\n%bi = buffer f32 32,32\n",
-    );
+    let mut s = String::from("grid 1,1\n%ps = param f32 4096\n%po = param_mut f32 4096\n%bi = buffer f32 32,32\n");
     s.push_str(&format!("%bs = buffer f32 32,{}\n", 32 * region_pages));
     s.push_str("%bo = buffer f32 32,32\n");
     s.push_str("%c1 = const f32 1\n%c4 = const i32 4\n%c2 = const i32 2\n");
@@ -18580,7 +15063,9 @@ fn carry_program(region_pages: usize) -> String {
         s.push_str(&format!("load 32,32 %v{page} = %bi [0]\n"));
         s.push_str(&format!("store 32,32 %bs [{page}] = %v{page}\n"));
     }
-    s.push_str("%k = loop %c2\n  %p = mul %k %c2\n  load 32,32 %x = %bs [%p]\n  %y = add %x %c1\n  store 32,32 %bs [%p] = %y\nendloop\n");
+    s.push_str(
+        "%k = loop %c2\n  %p = mul %k %c2\n  load 32,32 %x = %bs [%p]\n  %y = add %x %c1\n  store 32,32 %bs [%p] = %y\nendloop\n",
+    );
     for page in 0..4 {
         s.push_str(&format!("load 32,32 %w{page} = %bs [{page}]\n"));
         s.push_str(&format!("store 32,32 %bo [0] = %w{page}\n"));
@@ -18592,30 +15077,15 @@ fn carry_program(region_pages: usize) -> String {
 #[test]
 fn a_loop_carried_region_publishes_the_carried_pages() {
     let (input, got) = carry_pages(&carry_program(4));
-    let want: Vec<f32> = input
-        .chunks_exact(4)
-        .map(|c| f32::from_le_bytes(c.try_into().unwrap()))
-        .collect();
-    let got: Vec<f32> = got
-        .chunks_exact(4)
-        .map(|c| f32::from_le_bytes(c.try_into().unwrap()))
-        .collect();
-    assert_eq!(
-        got.len(),
-        want.len(),
-        "the publish wrote {} values",
-        got.len()
-    );
+    let want: Vec<f32> = input.chunks_exact(4).map(|c| f32::from_le_bytes(c.try_into().unwrap())).collect();
+    let got: Vec<f32> = got.chunks_exact(4).map(|c| f32::from_le_bytes(c.try_into().unwrap())).collect();
+    assert_eq!(got.len(), want.len(), "the publish wrote {} values", got.len());
     for page in 0..4 {
         let bumped = page % 2 == 0;
         for i in 0..1024 {
             let at = page * 1024 + i;
             let expect = if bumped { want[at] + 1.0 } else { want[at] };
-            assert_eq!(
-                got[at], expect,
-                "page {page} element {i}: got {} want {expect}",
-                got[at]
-            );
+            assert_eq!(got[at], expect, "page {page} element {i}: got {} want {expect}", got[at]);
         }
     }
 }
@@ -18674,14 +15144,9 @@ fn a_loop_carried_panel_with_no_headroom_is_refused() {
     let mut module: *mut c_void = std::ptr::null_mut();
     let mut err: *mut c_char = std::ptr::null_mut();
     let code = unsafe { compile(text.as_ptr().cast(), text.len(), &mut module, &mut err) };
-    assert_ne!(
-        code, TT_OK,
-        "the carried panel with no headroom must not compile"
-    );
+    assert_ne!(code, TT_OK, "the carried panel with no headroom must not compile");
     assert!(
-        unsafe { std::ffi::CStr::from_ptr(err) }
-            .to_string_lossy()
-            .contains("TT_ERROR_CB_DEADLOCK"),
+        unsafe { std::ffi::CStr::from_ptr(err) }.to_string_lossy().contains("TT_ERROR_CB_DEADLOCK"),
         "the refusal names the cycle: {}",
         take_error(&free, err)
     );
@@ -18713,15 +15178,9 @@ copy 32,32 %out [0] = %c [0]
     let bytes: Vec<u8> = host.iter().flat_map(|v| v.to_le_bytes()).collect();
     const LAUNCHES: usize = 5000;
     let (out, elapsed) = run_kernel_launches(P, &[], &[&bytes], &[], 1024 * 4, LAUNCHES);
-    let got: Vec<f32> = out
-        .chunks_exact(4)
-        .map(|c| f32::from_le_bytes(c.try_into().unwrap()))
-        .collect();
+    let got: Vec<f32> = out.chunks_exact(4).map(|c| f32::from_le_bytes(c.try_into().unwrap())).collect();
     assert_eq!(got, host, "the page the store wrote is what the load reads");
-    eprintln!(
-        "a_store_then_load_pair_roundtrips: {elapsed:?} / {LAUNCHES} launches = {:?}/launch",
-        elapsed / LAUNCHES as u32
-    );
+    eprintln!("a_store_then_load_pair_roundtrips: {elapsed:?} / {LAUNCHES} launches = {:?}/launch", elapsed / LAUNCHES as u32);
 }
 
 // ---------------------------------------------------------------------------
@@ -18756,10 +15215,7 @@ copy 32,32 %po [0] = %bo [0]
     let host: Vec<f32> = (0..2048).map(|i| i as f32 * 0.25).collect();
     let bytes: Vec<u8> = host.iter().flat_map(|v| v.to_le_bytes()).collect();
     let out = run_kernel_launches(P, &[], &[&bytes], &[], 1024 * 4, 1).0;
-    let got: Vec<f32> = out
-        .chunks_exact(4)
-        .map(|c| f32::from_le_bytes(c.try_into().unwrap()))
-        .collect();
+    let got: Vec<f32> = out.chunks_exact(4).map(|c| f32::from_le_bytes(c.try_into().unwrap())).collect();
     for i in 0..1024 {
         assert_eq!(got[i], host[i] + 2.0, "datum {i}");
     }
@@ -18796,10 +15252,7 @@ endloop
     let host: Vec<f32> = (0..2048).map(|i| i as f32 * 0.5 - 256.0).collect();
     let bytes: Vec<u8> = host.iter().flat_map(|v| v.to_le_bytes()).collect();
     let out = run_kernel_launches(P, &[], &[&bytes], &[], 2048 * 4, 1).0;
-    let got: Vec<f32> = out
-        .chunks_exact(4)
-        .map(|c| f32::from_le_bytes(c.try_into().unwrap()))
-        .collect();
+    let got: Vec<f32> = out.chunks_exact(4).map(|c| f32::from_le_bytes(c.try_into().unwrap())).collect();
     for i in 0..2048 {
         assert_eq!(got[i], host[i % 1024], "datum {i}: page 0 of %bo");
     }
@@ -18818,12 +15271,7 @@ fn the_recorded_fused_body_is_accepted_e2e() {
     let mut module: *mut c_void = std::ptr::null_mut();
     let mut err: *mut c_char = std::ptr::null_mut();
     let code = unsafe { compile(text.as_ptr().cast(), text.len(), &mut module, &mut err) };
-    assert_eq!(
-        code,
-        TT_OK,
-        "the fused body compiles: {}",
-        take_error(&free, err)
-    );
+    assert_eq!(code, TT_OK, "the fused body compiles: {}", take_error(&free, err));
 }
 
 /// PROBE (temporary, `#[ignore]`): the gate body with a **runtime** page index
@@ -18896,11 +15344,7 @@ endloop
     let dt = vec![2.79f32; 1024];
     let al = vec![-0.048f32; 1024];
     let bytes = |v: &[f32]| -> Vec<u8> { v.iter().flat_map(|x| x.to_le_bytes()).collect() };
-    let _ = run_kernel_tensors(
-        GATE,
-        &[&bytes(&x), &bytes(&sel), &bytes(&dt), &bytes(&al)],
-        4096 * 4,
-    );
+    let _ = run_kernel_tensors(GATE, &[&bytes(&x), &bytes(&sel), &bytes(&dt), &bytes(&al)], 4096 * 4);
 }
 
 /// PROBE (temporary, `#[ignore]`): the same gate body with **constant**
@@ -18978,23 +15422,67 @@ copy 32,32 %po [%ci3] = %bo [0]
     let dt = vec![2.79f32; 1024];
     let al = vec![-0.048f32; 1024];
     let bytes = |v: &[f32]| -> Vec<u8> { v.iter().flat_map(|x| x.to_le_bytes()).collect() };
-    let out = run_kernel_tensors(
-        GATE,
-        &[&bytes(&x), &bytes(&sel), &bytes(&dt), &bytes(&al)],
-        4096 * 4,
-    );
-    let got: Vec<f32> = out
-        .chunks_exact(4)
-        .map(|c| f32::from_le_bytes(c.try_into().unwrap()))
-        .collect();
+    let out = run_kernel_tensors(GATE, &[&bytes(&x), &bytes(&sel), &bytes(&dt), &bytes(&al)], 4096 * 4);
+    let got: Vec<f32> = out.chunks_exact(4).map(|c| f32::from_le_bytes(c.try_into().unwrap())).collect();
     let names = ["r", "r+dt", "softplus", "g"];
     for page in 0..4 {
         for row in (0..32).step_by(8) {
-            let line: Vec<String> = (0..32)
-                .map(|column| format!("{:10.5}", got[page * 1024 + tile_index(row, column)]))
-                .collect();
+            let line: Vec<String> =
+                (0..32).map(|column| format!("{:10.5}", got[page * 1024 + tile_index(row, column)])).collect();
             eprintln!("{:<9} row {row:2}: {}", names[page], line.join(" "));
         }
     }
 }
 
+/// The mover seam split (uncommitted probe): a pure copy round-trip at tf32,
+/// no matmul, no unpack. If the output is strided, the operand pages were
+/// wrong before the Matrix Unit ever ran, and the whole MOP hunt was pointed
+/// at the wrong core.
+#[test]
+fn a_tf32_copy_round_trip_is_exact() {
+    let b: Vec<f32> = (0..1024).map(|i| (i % 23) as f32 - 11.0).collect();
+    let b_bytes: Vec<u8> = b.iter().flat_map(|v| v.to_le_bytes()).collect();
+    let program = "\
+grid 1,1
+%pin = param tf32 1024
+%pout = param_mut tf32 1024
+%bb = buffer tf32 32,32
+copy 32,32 %bb [0] = %pin [0]
+copy 32,32 %pout [0] = %bb [0]
+";
+    let out = run_kernel_tensors(program, &[&b_bytes], 4096);
+    let got: Vec<f32> = out.chunks_exact(4).map(|c| f32::from_le_bytes(c.try_into().unwrap())).collect();
+    let mut bad = 0;
+    for i in 0..1024 {
+        if got[i].to_bits() != b[i].to_bits() {
+            if bad < 8 {
+                eprintln!("  element {i}: got {}, want {}", got[i], b[i]);
+            }
+            bad += 1;
+        }
+    }
+    assert_eq!(bad, 0, "{bad} of 1024 elements differ");
+}
+
+/// Uncommitted probe: identity x (index ramp). B[i] = i is exact in TF32 for
+/// i < 2048, so the output is B's element permutation -- it names exactly
+/// which L1 element the unpacker delivered to each DstId slot.
+#[test]
+fn probe_tf32_identity_permutation() {
+    let mut a = vec![0.0f32; 1024];
+    for i in 0..32 {
+        a[tile_index(i, i)] = 1.0;
+    }
+    let b: Vec<f32> = (0..1024).map(|i| i as f32).collect();
+    let a_bytes: Vec<u8> = a.iter().flat_map(|v| v.to_le_bytes()).collect();
+    let b_bytes: Vec<u8> = b.iter().flat_map(|v| v.to_le_bytes()).collect();
+    let out = run_kernel_tensors(MATMUL_F32, &[&a_bytes, &b_bytes], 4096);
+    let got: Vec<f32> = out.chunks_exact(4).map(|c| f32::from_le_bytes(c.try_into().unwrap())).collect();
+    for row in 0..32 {
+        let mut line = format!("row {row}:");
+        for column in 0..32 {
+            line.push_str(&format!(" {:>5}", got[tile_index(row, column)]));
+        }
+        eprintln!("{line}");
+    }
+}

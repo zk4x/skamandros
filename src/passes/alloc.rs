@@ -76,13 +76,12 @@ const VIRTUAL: u16 = 16;
 /// cannot be placed is not built yet; that is `TT_ERROR_LANE_REGISTER`, never a
 /// silently unfused cone.
 ///
-/// It runs before [`crate::passes::optimize::reg_sync`]: removing an interior `DstId`
+/// It runs before [`crate::passes::reg_sync::reg_sync`]: removing an interior `DstId`
 /// removes the circular-buffer operation it would have needed, and the semaphores are derived from
 /// the fused stream.
 impl Kernel {
     pub fn fuse_bodies(&mut self) -> Result<(), ttStatus> {
-        let entries: Vec<(OpId, OpKind, Op)> =
-            self.ops_with_kind().map(|(id, kind, op)| (id, kind, op.clone())).collect();
+        let entries: Vec<(OpId, OpKind, Op)> = self.ops_with_kind().map(|(id, kind, op)| (id, kind, op.clone())).collect();
         let mut stores: BTreeMap<DstId, usize> = BTreeMap::new();
         let mut loads: BTreeMap<DstId, usize> = BTreeMap::new();
         let mut other: BTreeSet<DstId> = BTreeSet::new();
@@ -465,7 +464,7 @@ fn allocate_body(m: &mut Kernel, body: &mut Vec<Op>, dtype: DType) -> Result<(),
             return Err(ttStatus::TT_ERROR_LANE_REGISTER);
         };
         let fresh = regs.iter().flatten().map(|(id, _, _)| *id).filter(|id| *id >= VIRTUAL).max().map_or(VIRTUAL, |id| id + 1);
-        let tile = m.dsts.push(Dst { dtype, shape: [32, 32], row: 0, section: 0 });
+        let tile = m.dsts.push(Dst { dtype, shape: [32, 32], section: 0 });
         // One store before the over-budget run, one reload after it, and every
         // later use reads the reload. The value inside the window keeps its
         // register; that is what makes it a window and not a reload per use.
@@ -663,7 +662,7 @@ fn dst_touches(op: &Op) -> Vec<(DstId, bool)> {
 
 /// The loop bodies of the machine order, one span per IR loop: the n-th loop a
 /// role opens is the n-th loop every other role opens, the same pairing
-/// `optimize::reg_sync` uses for its semaphores.
+/// `reg_sync::reg_sync` uses for its semaphores.
 fn loop_spans(m: &Kernel) -> Result<Vec<(usize, usize)>, ttStatus> {
     let slot = |role: Core| match role {
         Core::Unpack => Some(0),
@@ -722,7 +721,7 @@ fn alloc_dsts(m: &mut Kernel) -> Result<(), ttStatus> {
     // `gdn_fused` one) take the extension.
     match alloc_dsts_inner(m, true) {
         Err(ttStatus::TT_ERROR_DST_SLOTS_EXHAUSTED) => {
-            if std::env::var_os("SKAM_DEBUG").is_some() {
+            if crate::passes::debug::debug_at(crate::passes::debug::DEBUG_EVENTS) {
                 eprintln!("alloc: packer-drained extension exhausted `DstId`; falling back");
             }
             alloc_dsts_inner(m, false)
@@ -732,7 +731,8 @@ fn alloc_dsts(m: &mut Kernel) -> Result<(), ttStatus> {
 }
 
 fn alloc_dsts_inner(m: &mut Kernel, extend_packer_drained: bool) -> Result<(), ttStatus> {
-    let (mut segments, refs) = dst_segments(m);
+    let recorded = m.replay_mask()?;
+    let (mut segments, refs) = dst_segments(m, &recorded);
     // A value that stays live across a loop's back edge is live on every trip,
     // not just the one body the linear order can see: the back edge re-executes
     // the read after the body's later writes have taken any register whose range
@@ -784,7 +784,8 @@ fn alloc_dsts_inner(m: &mut Kernel, extend_packer_drained: bool) -> Result<(), t
                 let (role, op) = m.at_index(at);
                 match op {
                     Op::Setdst { .. } => role == Core::Unpack,
-                    Op::Sfpstore { reg: r, .. } | Op::Mvmul { reg: r, .. } => *r == reg,
+                    Op::Sfpstore { reg: r, .. } | Op::SetDstTarget { reg: r } if !recorded[at] => *r == reg,
+                    Op::Mvmul { reg: r, .. } if !recorded[at] => *r == reg,
                     _ => false,
                 }
             });
@@ -854,6 +855,29 @@ fn alloc_dsts_inner(m: &mut Kernel, extend_packer_drained: bool) -> Result<(), t
             }
         }
     }
+    // A block value's tiles are one `DstId` section: they are handed over
+    // together, so every tile is live across the whole section and two tiles
+    // of one section must never share a physical slot. Without this the
+    // allocator reused one slot for the tiles of a block whose fill named only
+    // its first register (`ZeroaccHalf`), and the packer then read the first
+    // tile twice instead of the block.
+    let mut section_span: BTreeMap<u32, (usize, usize)> = BTreeMap::new();
+    for seg in segments.values() {
+        let section = m.dsts.get(seg.reg).map(|info| info.section).unwrap_or(0);
+        if section == 0 {
+            continue;
+        }
+        let span = section_span.entry(section).or_insert((seg.first, seg.last));
+        span.0 = span.0.min(seg.first);
+        span.1 = span.1.max(seg.last);
+    }
+    for seg in segments.values_mut() {
+        let section = m.dsts.get(seg.reg).map(|info| info.section).unwrap_or(0);
+        if let Some(&(first, last)) = section_span.get(&section) {
+            seg.first = seg.first.min(first);
+            seg.last = seg.last.max(last);
+        }
+    }
     // The carry chain follows the segments' first use, which is strictly
     // increasing, so resolving it to the outermost version terminates.
     let outermost = |mut segment: usize| {
@@ -915,7 +939,7 @@ fn alloc_dsts_inner(m: &mut Kernel, extend_packer_drained: bool) -> Result<(), t
             })
             .map(|(slot, _)| slot);
         let Some(slot) = free else {
-            if std::env::var_os("SKAM_DEBUG").is_some() {
+            if crate::passes::debug::debug_at(crate::passes::debug::DEBUG_EVENTS) {
                 eprintln!("alloc: dst {id:?} {first}..{last} has no slot; live = {all:?}");
             }
             eprintln!("libskamandros: dst {id:?} {first}..{last} has no free slot");
@@ -1044,7 +1068,7 @@ struct DstRef {
 ///
 /// Returns the segment ranges, and for every op the segment each `DstId` it names
 /// belongs to, in the order the ops name them.
-fn dst_segments(m: &Kernel) -> (BTreeMap<usize, Segment>, Vec<Vec<DstRef>>) {
+fn dst_segments(m: &Kernel, recorded: &[bool]) -> (BTreeMap<usize, Segment>, Vec<Vec<DstRef>>) {
     let mut segments: BTreeMap<usize, Segment> = BTreeMap::new();
     let mut current: BTreeMap<DstId, usize> = BTreeMap::new();
     let mut read_since_write: BTreeSet<DstId> = BTreeSet::new();
@@ -1063,6 +1087,12 @@ fn dst_segments(m: &Kernel) -> (BTreeMap<usize, Segment>, Vec<Vec<DstRef>>) {
         segment
     };
     for (at, (_, op)) in m.iter().enumerate() {
+        if recorded[at] {
+            // A recorded replay body executes only when a `MOP` plays it; its
+            // physical stream position is not a live `DstId` touch.
+            refs.push(Vec::new());
+            continue;
+        }
         // A reduction's pool reads the `DstId` it writes: `GAPOOL`/`GMPOOL` fold
         // the `Src` operands into the accumulator already there (`mvmul` with
         // the destination as its addend, `ttsim/src/tensix.cpp`'s
@@ -1086,10 +1116,30 @@ fn dst_segments(m: &Kernel) -> (BTreeMap<usize, Segment>, Vec<Vec<DstRef>>) {
         // back as another stage's value (`NOTES.md` (29o-44)).
         let in_place =
             matches!(op, Op::Mvmul { .. } | Op::Gapool { .. } | Op::Gmpool { .. } | Op::Movb2d { .. } | Op::Mova2d { .. });
+        let touches: Vec<(DstId, bool)> = match *op {
+            Op::ZeroaccHalf { reg } => {
+                // The clear owns the whole section of its named slot, not only
+                // the first register the op names.
+                let section = m.dsts.get(reg).map(|info| info.section).unwrap_or(0);
+                if section != 0 {
+                    m.dsts.iter().filter(|(_, info)| info.section == section).map(|(reg, _)| (reg, true)).collect()
+                } else {
+                    vec![(reg, true)]
+                }
+            }
+            Op::ZeroaccAll => {
+                // `CLR_ALL` writes every bank slot; every sectioned virtual
+                // register has a producer here even when the clear names none.
+                let all: Vec<(DstId, bool)> =
+                    m.dsts.iter().filter(|(_, info)| info.section != 0).map(|(reg, _)| (reg, true)).collect();
+                if all.is_empty() { dst_touches(op) } else { all }
+            }
+            _ => dst_touches(op),
+        };
         let mut at_refs = Vec::new();
-        for (reg, write) in dst_touches(op) {
+        for (reg, write) in touches {
             let had_segment = current.contains_key(&reg);
-            if !write && !had_segment && std::env::var_os("SKAM_DST_TRACE").is_some() {
+            if !write && !had_segment && crate::passes::debug::debug_at(crate::passes::debug::DEBUG_SYNC) {
                 eprintln!(
                     "alloc: read of {reg:?} at {at} has no producer before it; the write that follows continues its segment (a configuration op hoisted out of its loop)"
                 );
@@ -1334,4 +1384,3 @@ pub fn plan_end(m: &Kernel) -> u32 {
 pub fn staging_base(planned_end: u32) -> u64 {
     u64::from(planned_end).div_ceil(u64::from(ALIGN)) * u64::from(ALIGN)
 }
-

@@ -54,9 +54,7 @@ extern "C" fn release_at_exit() {
     let message = if err.is_null() {
         "<no message>".to_string()
     } else {
-        let message = unsafe { CStr::from_ptr(err) }
-            .to_string_lossy()
-            .into_owned();
+        let message = unsafe { CStr::from_ptr(err) }.to_string_lossy().into_owned();
         unsafe { free(err.cast()) };
         message
     };
@@ -78,8 +76,7 @@ fn close_at_exit() {
     });
 }
 
-type Compile =
-    unsafe extern "C" fn(*const c_char, usize, *mut *mut c_void, *mut *mut c_char) -> c_int;
+type Compile = unsafe extern "C" fn(*const c_char, usize, *mut *mut c_void, *mut *mut c_char) -> c_int;
 type ModuleUnload = unsafe extern "C" fn(*mut c_void, *mut *mut c_char) -> c_int;
 type Free = unsafe extern "C" fn(*mut c_void);
 type Init = unsafe extern "C" fn(*mut *mut c_char) -> c_int;
@@ -97,12 +94,7 @@ fn library_path() -> PathBuf {
     let profile = dir
         .ancestors()
         .find(|d| d.join("deps").is_dir())
-        .unwrap_or_else(|| {
-            panic!(
-                "no profile directory (a `target/<profile>` with `deps`) above {}",
-                exe.display()
-            )
-        });
+        .unwrap_or_else(|| panic!("no profile directory (a `target/<profile>` with `deps`) above {}", exe.display()));
     profile.join(format!("{}skamandros.so", std::env::consts::DLL_PREFIX))
 }
 fn library() -> &'static Library {
@@ -117,18 +109,10 @@ fn library() -> &'static Library {
 /// `cargo build --lib` in the profile this test binary was built in: the
 /// `cdylib` next to it is only as fresh as the last build.
 fn build_library(path: &Path) {
-    let profile = path
-        .parent()
-        .and_then(Path::file_name)
-        .expect("a profile directory")
-        .to_string_lossy()
-        .into_owned();
+    let profile = path.parent().and_then(Path::file_name).expect("a profile directory").to_string_lossy().into_owned();
     let cargo = std::env::var("CARGO").unwrap_or_else(|_| "cargo".into());
     let mut command = std::process::Command::new(cargo);
-    command
-        .arg("build")
-        .arg("--lib")
-        .current_dir(env!("CARGO_MANIFEST_DIR"));
+    command.arg("build").arg("--lib").current_dir(env!("CARGO_MANIFEST_DIR"));
     match profile.as_str() {
         "debug" => {}
         "release" => {
@@ -139,20 +123,14 @@ fn build_library(path: &Path) {
         }
     }
     let out = command.output().expect("cargo runs");
-    assert!(
-        out.status.success(),
-        "cargo build --lib failed for {profile}:\n{}",
-        String::from_utf8_lossy(&out.stderr)
-    );
+    assert!(out.status.success(), "cargo build --lib failed for {profile}:\n{}", String::from_utf8_lossy(&out.stderr));
 }
 
 fn take_error(free: &Symbol<Free>, err: *mut c_char) -> String {
     if err.is_null() {
         return String::from("<no message>");
     }
-    let msg = unsafe { CStr::from_ptr(err) }
-        .to_string_lossy()
-        .into_owned();
+    let msg = unsafe { CStr::from_ptr(err) }.to_string_lossy().into_owned();
     unsafe { free(err as *mut c_void) };
     msg
 }
@@ -182,17 +160,11 @@ fn tensor_pages(program: &str) -> Vec<usize> {
 
 /// Compile `program`, upload `inputs`, launch with `scalars` first and the
 /// output parameter last, and return the output bytes.
-fn run_kernel_scalars(
-    program: &str,
-    scalars: &[u64],
-    inputs: &[&[u8]],
-    out_bytes: usize,
-) -> Vec<u8> {
+fn run_kernel_scalars(program: &str, scalars: &[u64], inputs: &[&[u8]], out_bytes: usize) -> Vec<u8> {
     let _device = device();
     let lib = library();
     let compile: Symbol<Compile> = unsafe { lib.get(b"ttCompile\0") }.expect("ttCompile");
-    let unload: Symbol<ModuleUnload> =
-        unsafe { lib.get(b"ttModuleUnload\0") }.expect("ttModuleUnload");
+    let unload: Symbol<ModuleUnload> = unsafe { lib.get(b"ttModuleUnload\0") }.expect("ttModuleUnload");
     let free: Symbol<Free> = unsafe { lib.get(b"ttFree\0") }.expect("ttFree");
     let init: Symbol<Init> = unsafe { lib.get(b"ttInit\0") }.expect("ttInit");
     let alloc: Symbol<MemAlloc> = unsafe { lib.get(b"ttMemAlloc\0") }.expect("ttMemAlloc");
@@ -213,52 +185,23 @@ fn run_kernel_scalars(
     );
 
     let mut err: *mut c_char = std::ptr::null_mut();
-    assert_eq!(
-        unsafe { init(&mut err) },
-        TT_OK,
-        "ttInit: {}",
-        take_error(&free, err)
-    );
+    assert_eq!(unsafe { init(&mut err) }, TT_OK, "ttInit: {}", take_error(&free, err));
     let mut tensors: Vec<u64> = Vec::new();
     for (i, input) in inputs.iter().enumerate() {
         let mut at = 0u64;
-        assert_eq!(
-            unsafe { alloc(input.len(), pages[i], &mut at, &mut err) },
-            TT_OK,
-            "input {i}: {}",
-            take_error(&free, err)
-        );
-        assert_eq!(
-            unsafe { h2d(at, input.as_ptr(), input.len(), &mut err) },
-            TT_OK,
-            "upload {i}: {}",
-            take_error(&free, err)
-        );
+        assert_eq!(unsafe { alloc(input.len(), pages[i], &mut at, &mut err) }, TT_OK, "input {i}: {}", take_error(&free, err));
+        assert_eq!(unsafe { h2d(at, input.as_ptr(), input.len(), &mut err) }, TT_OK, "upload {i}: {}", take_error(&free, err));
         tensors.push(at);
     }
     let mut output_at = 0u64;
     assert_eq!(
-        unsafe {
-            alloc(
-                out_bytes,
-                *pages.last().expect("the output's page"),
-                &mut output_at,
-                &mut err,
-            )
-        },
+        unsafe { alloc(out_bytes, *pages.last().expect("the output's page"), &mut output_at, &mut err,) },
         TT_OK,
         "output: {}",
         take_error(&free, err)
     );
     let mut module: *mut c_void = std::ptr::null_mut();
-    let code = unsafe {
-        compile(
-            program.as_ptr().cast(),
-            program.len(),
-            &mut module,
-            &mut err,
-        )
-    };
+    let code = unsafe { compile(program.as_ptr().cast(), program.len(), &mut module, &mut err) };
     assert_eq!(code, TT_OK, "compile: {}", take_error(&free, err));
 
     let mut params: Vec<u64> = scalars.to_vec();
@@ -268,18 +211,8 @@ fn run_kernel_scalars(
     assert_eq!(code, TT_OK, "ttLaunch: {}", take_error(&free, err));
 
     let mut back = vec![0u8; out_bytes];
-    assert_eq!(
-        unsafe { d2h(back.as_mut_ptr(), output_at, back.len(), &mut err) },
-        TT_OK,
-        "download: {}",
-        take_error(&free, err)
-    );
-    assert_eq!(
-        unsafe { unload(module, &mut err) },
-        TT_OK,
-        "unload: {}",
-        take_error(&free, err)
-    );
+    assert_eq!(unsafe { d2h(back.as_mut_ptr(), output_at, back.len(), &mut err) }, TT_OK, "download: {}", take_error(&free, err));
+    assert_eq!(unsafe { unload(module, &mut err) }, TT_OK, "unload: {}", take_error(&free, err));
     back
 }
 
@@ -291,9 +224,7 @@ fn run_kernel_scalars(
 /// safe for `log2`, `sqrt`, `rsqrt`, `reciprocal` and `div`, and visible to
 /// `floor`/`trunc`. `seed` picks a different pattern for a second operand.
 fn f32_values(count: usize, seed: usize) -> Vec<f32> {
-    (0..count)
-        .map(|i| 0.25 + (((i * 7 + seed * 5 + 3) % 19) as f32) * 0.3125)
-        .collect()
+    (0..count).map(|i| 0.25 + (((i * 7 + seed * 5 + 3) % 19) as f32) * 0.3125).collect()
 }
 
 fn i32_values(count: usize, seed: usize) -> Vec<i32> {
@@ -322,26 +253,16 @@ fn where_element(i: usize) -> String {
 }
 
 fn check_f32_pages(got: &[u8], want: &[f32], tol: f32, what: &str) {
-    let got: Vec<f32> = got
-        .chunks_exact(4)
-        .map(|c| f32::from_le_bytes(c.try_into().unwrap()))
-        .collect();
+    let got: Vec<f32> = got.chunks_exact(4).map(|c| f32::from_le_bytes(c.try_into().unwrap())).collect();
     assert_eq!(got.len(), want.len(), "{what}: output size");
     for (i, (g, w)) in got.iter().zip(want).enumerate() {
         let err = (g - w).abs() / w.abs().max(1.0);
-        assert!(
-            err <= tol,
-            "{what}: {}: got {g}, want {w} (rel {err} > {tol})",
-            where_element(i)
-        );
+        assert!(err <= tol, "{what}: {}: got {g}, want {w} (rel {err} > {tol})", where_element(i));
     }
 }
 
 fn check_i32_pages(got: &[u8], want: &[i32], what: &str) {
-    let got: Vec<i32> = got
-        .chunks_exact(4)
-        .map(|c| i32::from_le_bytes(c.try_into().unwrap()))
-        .collect();
+    let got: Vec<i32> = got.chunks_exact(4).map(|c| i32::from_le_bytes(c.try_into().unwrap())).collect();
     assert_eq!(got.len(), want.len(), "{what}: output size");
     for (i, (g, w)) in got.iter().zip(want).enumerate() {
         assert_eq!(g, w, "{what}: {}", where_element(i));
@@ -368,10 +289,7 @@ fn widen_bf16(bits: u16) -> f32 {
 /// The same positive, bounded values the f32 matrix uses, carried as the bf16
 /// elements a caller would hand in.
 fn bf16_values(count: usize, seed: usize) -> Vec<u16> {
-    f32_values(count, seed)
-        .iter()
-        .map(|v| truncate_to_bf16(*v))
-        .collect()
+    f32_values(count, seed).iter().map(|v| truncate_to_bf16(*v)).collect()
 }
 
 fn bf16_bytes(values: &[u16]) -> Vec<u8> {
@@ -388,20 +306,12 @@ fn check_bf16_pages(got: &[u8], want: &[f32], tol: f32, what: &str) {
         let g = u16::from_le_bytes(got[2 * i..2 * i + 2].try_into().unwrap());
         let expect = truncate_to_bf16(*w);
         if tol == 0.0 {
-            assert_eq!(
-                g, expect,
-                "{what}: {}: got {g:#06x}, want {expect:#06x} ({w})",
-                where_element(i)
-            );
+            assert_eq!(g, expect, "{what}: {}: got {g:#06x}, want {expect:#06x} ({w})", where_element(i));
         } else {
             let (gv, wv) = (widen_bf16(g), *w);
             let err = (gv - wv).abs() / wv.abs().max(1e-6);
             let allowed = 0.008f32.max(tol);
-            assert!(
-                err <= allowed,
-                "{what}: {}: got {gv}, want {wv} (rel {err} > {allowed})",
-                where_element(i)
-            );
+            assert!(err <= allowed, "{what}: {}: got {gv}, want {wv} (rel {err} > {allowed})", where_element(i));
         }
     }
 }
@@ -599,16 +509,8 @@ const BINARY_CASES: &[BinaryCase] = &[
     ("%t = cmplt %x %c\n%y = sel %t %x %c", |a, b| a.min(b), 0.0),
     ("%t = cmpgt %x %c\n%y = sel %t %x %c", |a, b| a.max(b), 0.0),
     ("%t = cmpge %x %c\n%y = sel %t %x %c", |a, b| a.max(b), 0.0),
-    (
-        "%t = noteq %x %c\n%y = sel %t %x %c",
-        |a, b| if a != b { a } else { b },
-        0.0,
-    ),
-    (
-        "%t = eq %x %c\n%y = sel %t %x %c",
-        |a, b| if a == b { a } else { b },
-        0.0,
-    ),
+    ("%t = noteq %x %c\n%y = sel %t %x %c", |a, b| if a != b { a } else { b }, 0.0),
+    ("%t = eq %x %c\n%y = sel %t %x %c", |a, b| if a == b { a } else { b }, 0.0),
 ];
 
 type I32UnaryCase = (&'static str, fn(i32) -> i32);
@@ -860,26 +762,14 @@ const BF16_BINARY_CASES: &[BinaryCase] = &[
     ("%t = cmplt %x %c\n%y = sel %t %x %c", |a, b| a.min(b), 0.0),
     ("%t = cmpgt %x %c\n%y = sel %t %x %c", |a, b| a.max(b), 0.0),
     ("%t = cmpge %x %c\n%y = sel %t %x %c", |a, b| a.max(b), 0.0),
-    (
-        "%t = noteq %x %c\n%y = sel %t %x %c",
-        |a, b| if a != b { a } else { b },
-        0.0,
-    ),
-    (
-        "%t = eq %x %c\n%y = sel %t %x %c",
-        |a, b| if a == b { a } else { b },
-        0.0,
-    ),
+    ("%t = noteq %x %c\n%y = sel %t %x %c", |a, b| if a != b { a } else { b }, 0.0),
+    ("%t = eq %x %c\n%y = sel %t %x %c", |a, b| if a == b { a } else { b }, 0.0),
     // `div` is a composition (`x * (1/y)`) and each stage of a 16-bit kernel
     // stores bf16, so the oracle applies the same truncation the `Dst` does.
     // `pow` is absent: `exp2(y log2 x)` stores the *exponent* as bf16, and one
     // ulp there is `2^ulp` — up to 9 % of the result at these exponents — so a
     // flat tolerance would gate nothing. Its f32 row still runs the composition.
-    (
-        "%y = div %x %c",
-        |a, b| widen_bf16(truncate_to_bf16(a * widen_bf16(truncate_to_bf16(1.0 / b)))),
-        2e-2,
-    ),
+    ("%y = div %x %c", |a, b| widen_bf16(truncate_to_bf16(a * widen_bf16(truncate_to_bf16(1.0 / b)))), 2e-2),
 ];
 
 #[test]

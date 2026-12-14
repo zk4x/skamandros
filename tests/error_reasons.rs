@@ -25,10 +25,7 @@ fn offenders(_path: &Path, src: &str) -> Vec<(usize, String)> {
     let mut out = Vec::new();
     let lines: Vec<&str> = src.lines().collect();
     // Everything from the first `#[cfg(test)]` on is test code.
-    let end = lines
-        .iter()
-        .position(|l| l.trim_start().starts_with("#[cfg(test)]"))
-        .unwrap_or(lines.len());
+    let end = lines.iter().position(|l| l.trim_start().starts_with("#[cfg(test)]")).unwrap_or(lines.len());
     for (i, line) in lines[..end].iter().enumerate() {
         let Some(at) = line.find("Err(") else {
             continue;
@@ -36,10 +33,8 @@ fn offenders(_path: &Path, src: &str) -> Vec<(usize, String)> {
         let rest = &line[at..];
         // A propagation constructs nothing: the error was printed where it was
         // made.
-        let propagated = ["Err(e)", "Err(error)", "Err(err)", "Err(e)]"]
-            .iter()
-            .any(|p| rest.starts_with(p))
-            || line.contains(".and(Err(");
+        let propagated =
+            ["Err(e)", "Err(error)", "Err(err)", "Err(e)]"].iter().any(|p| rest.starts_with(p)) || line.contains(".and(Err(");
         if propagated {
             continue;
         }
@@ -89,10 +84,5 @@ fn every_error_says_what_failed() {
         }
     }
     assert!(checked > 10, "only {checked} source files were read");
-    assert!(
-        bad.is_empty(),
-        "{} error construction(s) return without a reason on stderr:\n{}",
-        bad.len(),
-        bad.join("\n")
-    );
+    assert!(bad.is_empty(), "{} error construction(s) return without a reason on stderr:\n{}", bad.len(), bad.join("\n"));
 }

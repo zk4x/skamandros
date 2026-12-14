@@ -27,8 +27,7 @@ use std::time::Instant;
 use libloading::{Library, Symbol};
 
 type AbiVersion = unsafe extern "C" fn() -> u32;
-type Compile =
-    unsafe extern "C" fn(*const c_char, usize, *mut *mut c_void, *mut *mut c_char) -> c_int;
+type Compile = unsafe extern "C" fn(*const c_char, usize, *mut *mut c_void, *mut *mut c_char) -> c_int;
 type Free = unsafe extern "C" fn(*mut c_void);
 type Init = unsafe extern "C" fn(*mut *mut c_char) -> c_int;
 type MemAlloc = unsafe extern "C" fn(usize, usize, *mut u64, *mut *mut c_char) -> c_int;
@@ -69,9 +68,7 @@ fn take_error(free: &Symbol<Free>, err: *mut c_char) -> String {
     if err.is_null() {
         return String::from("<no message>");
     }
-    let msg = unsafe { CStr::from_ptr(err) }
-        .to_string_lossy()
-        .into_owned();
+    let msg = unsafe { CStr::from_ptr(err) }.to_string_lossy().into_owned();
     unsafe { free(err as *mut c_void) };
     msg
 }
@@ -102,12 +99,7 @@ impl Abi {
                 launch: lib.get(b"ttLaunch\0").expect("ttLaunch"),
             };
             let mut err: *mut c_char = std::ptr::null_mut();
-            assert_eq!(
-                (abi.init)(&mut err),
-                TT_OK,
-                "ttInit: {}",
-                take_error(&abi.free, err)
-            );
+            assert_eq!((abi.init)(&mut err), TT_OK, "ttInit: {}", take_error(&abi.free, err));
             abi
         }
     }
@@ -115,8 +107,7 @@ impl Abi {
     fn compile(&self, text: &str) -> Result<*mut c_void, String> {
         let mut module: *mut c_void = std::ptr::null_mut();
         let mut err: *mut c_char = std::ptr::null_mut();
-        let code =
-            unsafe { (self.compile)(text.as_ptr().cast(), text.len(), &mut module, &mut err) };
+        let code = unsafe { (self.compile)(text.as_ptr().cast(), text.len(), &mut module, &mut err) };
         if code == TT_OK {
             Ok(module)
         } else {
@@ -171,13 +162,13 @@ fn pages(count: usize) -> Vec<u8> {
 #[test]
 fn one_bf8_matmul_at_the_tt_metal_block_shape() {
     if std::env::var_os("TT_HARDWARE").is_none() && std::env::var_os("TT_METAL_SIMULATOR").is_none() {
-        eprintln!("skip: one_bf8_matmul_at_the_tt_metal_block_shape needs the device (TT_HARDWARE) or the simulator (TT_METAL_SIMULATOR)");
+        eprintln!(
+            "skip: one_bf8_matmul_at_the_tt_metal_block_shape needs the device (TT_HARDWARE) or the simulator (TT_METAL_SIMULATOR)"
+        );
         return;
     }
     let abi = Abi::load();
-    let module = abi
-        .compile(BODY)
-        .unwrap_or_else(|e| panic!("bf8_matmul_reuse: ttCompile: {e}"));
+    let module = abi.compile(BODY).unwrap_or_else(|e| panic!("bf8_matmul_reuse: ttCompile: {e}"));
 
     let a = pages(M_TILES * K_TILES);
     let b = pages(K_TILES * N_TILES);
@@ -195,12 +186,7 @@ fn one_bf8_matmul_at_the_tt_metal_block_shape() {
     let mut out = vec![0u8; c_len];
     abi.d2h(params[2], &mut out);
     let first = out.clone();
-    assert!(
-        first == out,
-        "two launches of one matmul agree (first lanes {:?} vs {:?})",
-        &first[..16],
-        &out[..16]
-    );
+    assert!(first == out, "two launches of one matmul agree (first lanes {:?} vs {:?})", &first[..16], &out[..16]);
 
     // Hot: three launches, the smallest is the number (the first carries the
     // launch's own warm-up).
@@ -227,20 +213,10 @@ fn one_bf8_matmul_at_the_tt_metal_block_shape() {
         K_TILES
     );
 
-    let values: Vec<f32> = out
-        .chunks_exact(4)
-        .map(|w| f32::from_le_bytes(w.try_into().unwrap()))
-        .collect();
+    let values: Vec<f32> = out.chunks_exact(4).map(|w| f32::from_le_bytes(w.try_into().unwrap())).collect();
     let want = (K_TILES * 32) as f32;
     let first_lane = values[0];
-    let worst = values
-        .iter()
-        .fold(0f32, |acc, v| acc.max((v - want).abs()));
-    eprintln!(
-        "bf8 matmul {M_TILES}x{N_TILES} tiles, K {K_TILES} pages: lane0 {first_lane}, want {want}, worst |diff| {worst}"
-    );
-    assert!(
-        worst < 1.0,
-        "every lane is K * 1.0 * 1.0; worst |diff| {worst}"
-    );
+    let worst = values.iter().fold(0f32, |acc, v| acc.max((v - want).abs()));
+    eprintln!("bf8 matmul {M_TILES}x{N_TILES} tiles, K {K_TILES} pages: lane0 {first_lane}, want {want}, worst |diff| {worst}");
+    assert!(worst < 1.0, "every lane is K * 1.0 * 1.0; worst |diff| {worst}");
 }

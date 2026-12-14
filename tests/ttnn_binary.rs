@@ -32,10 +32,7 @@ const PACK: &str = include_str!("fixtures/ttnn/pack.ttwords");
 fn fixture(text: &str) -> Vec<u32> {
     text.lines()
         .filter(|line| !line.trim().is_empty())
-        .map(|line| {
-            u32::from_str_radix(line.trim(), 16)
-                .unwrap_or_else(|e| panic!("fixture word {line:?}: {e}"))
-        })
+        .map(|line| u32::from_str_radix(line.trim(), 16).unwrap_or_else(|e| panic!("fixture word {line:?}: {e}")))
         .collect()
 }
 
@@ -63,78 +60,33 @@ fn row_program() -> String {
         .replace("%obh = const i32 2", &format!("%obh = const i32 {obh}"))
         .replace("%obw = const i32 4", &format!("%obw = const i32 {obw}"))
         .replace("%kb = const i32 4", &format!("%kb = const i32 {kb}"))
-        .replace(
-            "%depth = const i32 2",
-            &format!("%depth = const i32 {depth}"),
-        )
+        .replace("%depth = const i32 2", &format!("%depth = const i32 {depth}"))
         .replace("%sbh = const i32 2", &format!("%sbh = const i32 {sbh}"))
         .replace("%sbw = const i32 4", &format!("%sbw = const i32 {sbw}"))
-        .replace(
-            "%nisub = const i32 1",
-            &format!("%nisub = const i32 {nisub}"),
-        )
-        .replace(
-            "%njsub = const i32 1",
-            &format!("%njsub = const i32 {njsub}"),
-        )
+        .replace("%nisub = const i32 1", &format!("%nisub = const i32 {nisub}"))
+        .replace("%njsub = const i32 1", &format!("%njsub = const i32 {njsub}"))
         .replace("%nobh = const i32 1", &format!("%nobh = const i32 {nobh}"))
         .replace("%nobw = const i32 1", &format!("%nobw = const i32 {nobw}"))
-        .replace(
-            "%apages = const i32 8",
-            &format!("%apages = const i32 {}", obh * kb),
-        )
-        .replace(
-            "%bpages = const i32 16",
-            &format!("%bpages = const i32 {}", obw * kb),
-        )
-        .replace(
-            "%ba = buffer bf16 32,512",
-            &format!("%ba = buffer bf16 32,{}", 32 * a_cb),
-        )
-        .replace(
-            "%bb = buffer bf16 32,1024",
-            &format!("%bb = buffer bf16 32,{}", 32 * b_cb),
-        )
-        .replace(
-            "%interm = buffer bf16 32,256",
-            &format!("%interm = buffer bf16 32,{}", 32 * in_pages),
-        )
-        .replace(
-            "%bc = buffer bf16 32,256",
-            &format!("%bc = buffer bf16 32,{}", 32 * out_block * od),
-        )
-        .replace(
-            "%acc = acc bf16 64,128",
-            &format!("%acc = acc bf16 {ah},{aw}"),
-        )
-        .replace(
-            "store 64,128 %acc = %zero",
-            &format!("store {ah},{aw} %acc = %zero"),
-        )
+        .replace("%apages = const i32 8", &format!("%apages = const i32 {}", obh * kb))
+        .replace("%bpages = const i32 16", &format!("%bpages = const i32 {}", obw * kb))
+        .replace("%ba = buffer bf16 32,512", &format!("%ba = buffer bf16 32,{}", 32 * a_cb))
+        .replace("%bb = buffer bf16 32,1024", &format!("%bb = buffer bf16 32,{}", 32 * b_cb))
+        .replace("%interm = buffer bf16 32,256", &format!("%interm = buffer bf16 32,{}", 32 * in_pages))
+        .replace("%bc = buffer bf16 32,256", &format!("%bc = buffer bf16 32,{}", 32 * out_block * od))
+        .replace("%acc = acc bf16 64,128", &format!("%acc = acc bf16 {ah},{aw}"))
+        .replace("store 64,128 %acc = %zero", &format!("store {ah},{aw} %acc = %zero"))
         .replace("store 64,128 %interm", &format!("store {ah},{aw} %interm"))
         .replace("store 64,128 %bc", &format!("store {ah},{aw} %bc"))
-        .replace(
-            "load 64,128 %acc = %interm",
-            &format!("load {ah},{aw} %acc = %interm"),
-        )
+        .replace("load 64,128 %acc = %interm", &format!("load {ah},{aw} %acc = %interm"))
         .replace("load 64,256 %sa", &format!("load {ah},{bk} %sa"))
         .replace("load 64,256 %am", &format!("load {ah},{bk} %am"))
         .replace("load 64,256 %al", &format!("load {ah},{bk} %al"))
         .replace("load 256,128 %sb", &format!("load {bk},{aw} %sb"))
         .replace("load 256,128 %bm", &format!("load {bk},{aw} %bm"))
         .replace("load 256,128 %bl", &format!("load {bk},{aw} %bl"))
-        .replace(
-            "%pa = param bf16 983040",
-            &format!("%pa = param bf8 {}", m * k),
-        )
-        .replace(
-            "%pw = param bf16 2359296",
-            &format!("%pw = param bf8 {}", n * k),
-        )
-        .replace(
-            "%pc = param bf16 983040",
-            &format!("%pc = param bf8 {}", m * n),
-        )
+        .replace("%pa = param bf16 983040", &format!("%pa = param bf8 {}", m * k))
+        .replace("%pw = param bf16 2359296", &format!("%pw = param bf8 {}", n * k))
+        .replace("%pc = param bf16 983040", &format!("%pc = param bf8 {}", m * n))
         .replace("%pa = param bf16", "%pa = param bf8")
         .replace("%pw = param bf16", "%pw = param bf8")
         .replace("%pc = param bf16", "%pc = param bf8")
@@ -147,11 +99,7 @@ fn row_program() -> String {
 /// equality; a difference is reported as the first differing word with four
 /// words of context on each side, because the streams run to hundreds of words.
 fn assert_same_stream(role: &str, ours: &[u32], theirs: &[u32]) {
-    let at = ours
-        .iter()
-        .zip(theirs)
-        .position(|(a, b)| a != b)
-        .unwrap_or_else(|| ours.len().min(theirs.len()));
+    let at = ours.iter().zip(theirs).position(|(a, b)| a != b).unwrap_or_else(|| ours.len().min(theirs.len()));
     if at == ours.len() && ours.len() == theirs.len() {
         return;
     }
@@ -188,11 +136,7 @@ fn our_row_tensix_stream_matches_ttnns() {
         }
     }
     if std::env::var_os("SKAM_WORDS").is_some() {
-        for (role, r, theirs) in [
-            ("unpack", 0usize, UNPACK),
-            ("math", 1, MATH),
-            ("pack", 2, PACK),
-        ] {
+        for (role, r, theirs) in [("unpack", 0usize, UNPACK), ("math", 1, MATH), ("pack", 2, PACK)] {
             let o = &ours[r];
             let t = fixture(theirs);
             eprintln!("{role}: ours {} words, ttnn {} words", o.len(), t.len());

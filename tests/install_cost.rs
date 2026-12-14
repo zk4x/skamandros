@@ -25,8 +25,7 @@ use std::time::Instant;
 
 use libloading::{Library, Symbol};
 
-type Compile =
-    unsafe extern "C" fn(*const c_char, usize, *mut *mut c_void, *mut *mut c_char) -> c_int;
+type Compile = unsafe extern "C" fn(*const c_char, usize, *mut *mut c_void, *mut *mut c_char) -> c_int;
 type ModuleUnload = unsafe extern "C" fn(*mut c_void, *mut *mut c_char) -> c_int;
 type Free = unsafe extern "C" fn(*mut c_void);
 type Init = unsafe extern "C" fn(*mut *mut c_char) -> c_int;
@@ -43,12 +42,7 @@ fn library_path() -> PathBuf {
     let profile = dir
         .ancestors()
         .find(|d| d.join("deps").is_dir())
-        .unwrap_or_else(|| {
-            panic!(
-                "no profile directory (a `target/<profile>` with `deps`) above {}",
-                exe.display()
-            )
-        });
+        .unwrap_or_else(|| panic!("no profile directory (a `target/<profile>` with `deps`) above {}", exe.display()));
     profile.join(format!("{}skamandros.so", std::env::consts::DLL_PREFIX))
 }
 fn library() -> &'static Library {
@@ -61,18 +55,10 @@ fn library() -> &'static Library {
 }
 
 fn build_library(path: &Path) {
-    let profile = path
-        .parent()
-        .and_then(Path::file_name)
-        .expect("a profile directory")
-        .to_string_lossy()
-        .into_owned();
+    let profile = path.parent().and_then(Path::file_name).expect("a profile directory").to_string_lossy().into_owned();
     let cargo = std::env::var("CARGO").unwrap_or_else(|_| "cargo".into());
     let mut command = std::process::Command::new(cargo);
-    command
-        .arg("build")
-        .arg("--lib")
-        .current_dir(env!("CARGO_MANIFEST_DIR"));
+    command.arg("build").arg("--lib").current_dir(env!("CARGO_MANIFEST_DIR"));
     match profile.as_str() {
         "debug" => {}
         "release" => {
@@ -83,20 +69,14 @@ fn build_library(path: &Path) {
         }
     }
     let out = command.output().expect("cargo runs");
-    assert!(
-        out.status.success(),
-        "cargo build --lib failed for {profile}:\n{}",
-        String::from_utf8_lossy(&out.stderr)
-    );
+    assert!(out.status.success(), "cargo build --lib failed for {profile}:\n{}", String::from_utf8_lossy(&out.stderr));
 }
 
 fn take_error(free: &Symbol<Free>, err: *mut c_char) -> String {
     if err.is_null() {
         return String::from("<no message>");
     }
-    let msg = unsafe { CStr::from_ptr(err) }
-        .to_string_lossy()
-        .into_owned();
+    let msg = unsafe { CStr::from_ptr(err) }.to_string_lossy().into_owned();
     unsafe { free(err as *mut c_void) };
     msg
 }
@@ -131,8 +111,7 @@ impl Abi {
     fn compile(&self, text: &str) -> *mut c_void {
         let mut module: *mut c_void = std::ptr::null_mut();
         let mut err: *mut c_char = std::ptr::null_mut();
-        let code =
-            unsafe { (self.compile)(text.as_ptr().cast(), text.len(), &mut module, &mut err) };
+        let code = unsafe { (self.compile)(text.as_ptr().cast(), text.len(), &mut module, &mut err) };
         assert_eq!(code, TT_OK, "ttCompile: {}", take_error(&self.free, err));
         module
     }
@@ -160,12 +139,7 @@ impl Abi {
     fn unload(&self, module: *mut c_void) {
         let mut err: *mut c_char = std::ptr::null_mut();
         let code = unsafe { (self.unload)(module, &mut err) };
-        assert_eq!(
-            code,
-            TT_OK,
-            "ttModuleUnload: {}",
-            take_error(&self.free, err)
-        );
+        assert_eq!(code, TT_OK, "ttModuleUnload: {}", take_error(&self.free, err));
     }
 
     fn counters(&self) -> (u64, u64) {
@@ -173,19 +147,9 @@ impl Abi {
         let mut dram = 0u64;
         let mut err: *mut c_char = std::ptr::null_mut();
         let code = unsafe { (self.host_l1)(&mut l1, &mut err) };
-        assert_eq!(
-            code,
-            TT_OK,
-            "ttHostL1Bytes: {}",
-            take_error(&self.free, err)
-        );
+        assert_eq!(code, TT_OK, "ttHostL1Bytes: {}", take_error(&self.free, err));
         let code = unsafe { (self.host_dram)(&mut dram, &mut err) };
-        assert_eq!(
-            code,
-            TT_OK,
-            "ttHostDramBytes: {}",
-            take_error(&self.free, err)
-        );
+        assert_eq!(code, TT_OK, "ttHostDramBytes: {}", take_error(&self.free, err));
         (l1, dram)
     }
 }
@@ -227,14 +191,11 @@ copy 1,32 %in [0] = %bb [0]
 
 fn parse_grid() -> ([u32; 2], &'static str) {
     let raw = std::env::var("INSTALL_GRID").unwrap_or_else(|_| "1x1".into());
-    let (n, m) = raw.split_once('x').unwrap_or_else(|| {
-        panic!("INSTALL_GRID must be WIDTHxHEIGHT, for example 12x10, not {raw:?}")
-    });
+    let (n, m) =
+        raw.split_once('x').unwrap_or_else(|| panic!("INSTALL_GRID must be WIDTHxHEIGHT, for example 12x10, not {raw:?}"));
     let grid = [
-        n.parse()
-            .unwrap_or_else(|_| panic!("bad width in INSTALL_GRID={raw:?}")),
-        m.parse()
-            .unwrap_or_else(|_| panic!("bad height in INSTALL_GRID={raw:?}")),
+        n.parse().unwrap_or_else(|_| panic!("bad width in INSTALL_GRID={raw:?}")),
+        m.parse().unwrap_or_else(|_| panic!("bad height in INSTALL_GRID={raw:?}")),
     ];
     (grid, Box::leak(raw.into_boxed_str()))
 }
@@ -274,19 +235,12 @@ fn install_cost() {
     let abi = Abi::load(lib);
     let init: Symbol<Init> = unsafe { lib.get(b"ttInit\0") }.expect("ttInit");
     let mut err: *mut c_char = std::ptr::null_mut();
-    assert_eq!(
-        unsafe { init(&mut err) },
-        TT_OK,
-        "ttInit: {}",
-        take_error(&abi.free, err)
-    );
+    assert_eq!(unsafe { init(&mut err) }, TT_OK, "ttInit: {}", take_error(&abi.free, err));
 
     let (grid, label) = parse_grid();
     let tiles = u64::from(grid[0]) * u64::from(grid[1]);
 
-    let input: Vec<u8> = (0..1024u32)
-        .flat_map(|i| (i.wrapping_mul(37) ^ (i >> 3)).to_le_bytes())
-        .collect();
+    let input: Vec<u8> = (0..1024u32).flat_map(|i| (i.wrapping_mul(37) ^ (i >> 3)).to_le_bytes()).collect();
     let tensor = abi.alloc(input.len(), 4096);
     abi.h2d(tensor, &input);
     let params = [tensor];
@@ -351,10 +305,7 @@ fn install_cost() {
 
     println!();
     println!("install cost, one process, grid {label} ({tiles} tiles)");
-    println!(
-        "  {:>18} {:>12} {:>10} {:>12} {:>14} {:>12}",
-        "phase", "us", "us/tile", "L1 B", "L1 B/tile", "DRAM B"
-    );
+    println!("  {:>18} {:>12} {:>10} {:>12} {:>14} {:>12}", "phase", "us", "us/tile", "L1 B", "L1 B/tile", "DRAM B");
     println!(
         "  {:>18} {:>12.3} {:>10.3} {:>12} {:>14} {:>12}",
         "first launch",
@@ -382,11 +333,7 @@ fn install_cost() {
         record_l1 / tiles,
         record_dram
     );
-    println!(
-        "  record write (fresh - second): {:.3} us, {} DRAM B",
-        (record_us - cached_us).max(0.0),
-        record_dram
-    );
+    println!("  record write (fresh - second): {:.3} us, {} DRAM B", (record_us - cached_us).max(0.0), record_dram);
     println!(
         "  install staging (first - second): {:.3} us  (one-off ring + images + descriptor + record)",
         (install_us - cached_us).max(0.0)
@@ -396,14 +343,8 @@ fn install_cost() {
     // The split. The bytes are measured; the line items inside the install are
     // the writes the code makes and the ABI cannot time separately.
     println!("  split (measured bytes; line items from the code)");
-    println!(
-        "    program record (DRAM)      {:>10} B   (src/program_cache.rs, measured)",
-        install_dram
-    );
-    println!(
-        "    ring staging               {:>10} B   (48 slot-clear dwords + 2 tag dwords per tile)",
-        50 * 4
-    );
+    println!("    program record (DRAM)      {:>10} B   (src/program_cache.rs, measured)", install_dram);
+    println!("    ring staging               {:>10} B   (48 slot-clear dwords + 2 tag dwords per tile)", 50 * 4);
     println!(
         "    descriptor staging         {:>10} B   (255 dwords: B's whole dump block, zeroed scratch included, + RING_BASE + barrier per tile)",
         257 * 4
@@ -412,18 +353,9 @@ fn install_cost() {
         "    per-core config            {:>10} B   (core info, USABLE, backend release, both 26-word arrays, prepares, enables)",
         63 * 4
     );
-    println!(
-        "    boot clears/barriers       {:>10} B   (three clears/barriers before the descriptor per tile)",
-        3 * 4
-    );
-    println!(
-        "    launch-message clears      {:>10} B   (five mailboxes x nine dwords per tile)",
-        45 * 4
-    );
-    println!(
-        "    fan-out lists              {:>10} B   (one word per non-root tile, spread over the grid)",
-        3 * 4
-    );
+    println!("    boot clears/barriers       {:>10} B   (three clears/barriers before the descriptor per tile)", 3 * 4);
+    println!("    launch-message clears      {:>10} B   (five mailboxes x nine dwords per tile)", 45 * 4);
+    println!("    fan-out lists              {:>10} B   (one word per non-root tile, spread over the grid)", 3 * 4);
     println!(
         "    executor images            {:>10} B   (one install; before this change: 14132 B x {tiles} tiles = {})",
         image_bytes_once,

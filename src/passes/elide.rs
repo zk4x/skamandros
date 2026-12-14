@@ -161,8 +161,8 @@ impl Kernel {
             }
             moved += 1;
         }
-        if std::env::var("SKAM_EDGES").is_ok() {
-            eprintln!("SKAM_EDGES roundtrip: {moved} store/load pair(s) moved to their own circular buffer");
+        if crate::passes::debug::debug_at(crate::passes::debug::DEBUG_SUMMARY) {
+            eprintln!("elide roundtrip: {moved} store/load pair(s) moved to their own circular buffer");
         }
         Ok(())
     }

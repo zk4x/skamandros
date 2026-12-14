@@ -1170,15 +1170,7 @@ impl Op {
         at: u32,
         src_banks: u8,
     ) -> Op {
-        Op::Gmpool {
-            flip_src_b,
-            flip_src_a,
-            addr_mod,
-            arg_max,
-            reg,
-            at,
-            src_banks,
-        }
+        Op::Gmpool { flip_src_b, flip_src_a, addr_mod, arg_max, reg, at, src_banks }
     }
 
     pub(crate) const fn i_arith(op: IOp, d: u8, a: u8, b: u8) -> Op {
@@ -1226,14 +1218,7 @@ impl Op {
     }
 
     pub(crate) const fn mova2d(use_dst32b_lo: bool, src_row: u32, addr_mod: u32, move8_rows: bool, reg: DstId, at: u32) -> Op {
-        Op::Mova2d {
-            use_dst32b_lo,
-            src_row,
-            addr_mod,
-            move8_rows,
-            reg,
-            at,
-        }
+        Op::Mova2d { use_dst32b_lo, src_row, addr_mod, move8_rows, reg, at }
     }
 
     pub(crate) const fn movb2d(
@@ -1245,15 +1230,7 @@ impl Op {
         reg: DstId,
         at: u32,
     ) -> Op {
-        Op::Movb2d {
-            use_dst32b_lo,
-            src_row,
-            addr_mod,
-            move8_rows,
-            move4_rows,
-            reg,
-            at,
-        }
+        Op::Movb2d { use_dst32b_lo, src_row, addr_mod, move8_rows, move4_rows, reg, at }
     }
 
     pub(crate) const fn movd2b(
@@ -1265,15 +1242,7 @@ impl Op {
         reg: DstId,
         at: u32,
     ) -> Op {
-        Op::Movd2b {
-            use_dst32b_lo,
-            src_row,
-            addr_mod,
-            move4_rows,
-            transpose,
-            reg,
-            at,
-        }
+        Op::Movd2b { use_dst32b_lo, src_row, addr_mod, move4_rows, transpose, reg, at }
     }
 
     pub(crate) const fn mvmul(
@@ -1285,15 +1254,7 @@ impl Op {
         b_transpose: bool,
         src_banks: u8,
     ) -> Op {
-        Op::Mvmul {
-            reg,
-            at,
-            addr_mod,
-            flip_a,
-            flip_b,
-            b_transpose,
-            src_banks,
-        }
+        Op::Mvmul { reg, at, addr_mod, flip_a, flip_b, b_transpose, src_banks }
     }
 
     pub(crate) const fn niu_writes_flushed(acked: i32, issued: u8, outstanding: i32) -> Op {
@@ -1464,14 +1425,7 @@ impl Op {
         add_dest_cntr: bool,
         ch1_z_stride: u32,
     ) -> Op {
-        Op::UnpackConfig {
-            unit,
-            to_src,
-            dtype,
-            haloize,
-            add_dest_cntr,
-            ch1_z_stride,
-        }
+        Op::UnpackConfig { unit, to_src, dtype, haloize, add_dest_cntr, ch1_z_stride }
     }
 
     pub(crate) const fn unpacr(unit: u8, count: u32, flip: bool, addr_mode: u8) -> Op {
@@ -1487,13 +1441,7 @@ impl Op {
     }
 
     pub(crate) const fn zerosrc(zero_val: bool, write_mode: bool, bank_mask: bool, clear_src_b: bool, clear_src_a: bool) -> Op {
-        Op::Zerosrc {
-            zero_val,
-            write_mode,
-            bank_mask,
-            clear_src_b,
-            clear_src_a,
-        }
+        Op::Zerosrc { zero_val, write_mode, bank_mask, clear_src_b, clear_src_a }
     }
 }
 

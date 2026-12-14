@@ -60,4 +60,3 @@ pub const RESP_VC_WRITE: u32 = 13;
 /// The largest transfer one issue moves:
 /// `NOC_OVERLAY_MAX_BYTES_IN_PACKET` (`noc_cmd_buf_common.h:74`).
 pub const MAX_BYTES: u32 = tt_isa::arch::quasar::noc::MAX_REQUEST_BYTES;
-

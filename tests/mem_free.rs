@@ -34,12 +34,7 @@ fn library_path() -> PathBuf {
     let profile = dir
         .ancestors()
         .find(|d| d.join("deps").is_dir())
-        .unwrap_or_else(|| {
-            panic!(
-                "no profile directory (a `target/<profile>` with `deps`) above {}",
-                exe.display()
-            )
-        });
+        .unwrap_or_else(|| panic!("no profile directory (a `target/<profile>` with `deps`) above {}", exe.display()));
     profile.join(format!("{}skamandros.so", std::env::consts::DLL_PREFIX))
 }
 fn library() -> &'static Library {
@@ -52,18 +47,10 @@ fn library() -> &'static Library {
 }
 
 fn build_library(path: &Path) {
-    let profile = path
-        .parent()
-        .and_then(Path::file_name)
-        .expect("a profile directory")
-        .to_string_lossy()
-        .into_owned();
+    let profile = path.parent().and_then(Path::file_name).expect("a profile directory").to_string_lossy().into_owned();
     let cargo = std::env::var("CARGO").unwrap_or_else(|_| "cargo".into());
     let mut command = std::process::Command::new(cargo);
-    command
-        .arg("build")
-        .arg("--lib")
-        .current_dir(env!("CARGO_MANIFEST_DIR"));
+    command.arg("build").arg("--lib").current_dir(env!("CARGO_MANIFEST_DIR"));
     match profile.as_str() {
         "debug" => {}
         "release" => {
@@ -74,20 +61,14 @@ fn build_library(path: &Path) {
         }
     }
     let out = command.output().expect("cargo runs");
-    assert!(
-        out.status.success(),
-        "cargo build --lib failed for {profile}:\n{}",
-        String::from_utf8_lossy(&out.stderr)
-    );
+    assert!(out.status.success(), "cargo build --lib failed for {profile}:\n{}", String::from_utf8_lossy(&out.stderr));
 }
 
 fn take_error(free: &Symbol<Free>, err: *mut c_char) -> String {
     if err.is_null() {
         return "<no message>".to_string();
     }
-    let message = unsafe { CStr::from_ptr(err) }
-        .to_string_lossy()
-        .into_owned();
+    let message = unsafe { CStr::from_ptr(err) }.to_string_lossy().into_owned();
     unsafe { free(err.cast()) };
     message
 }
@@ -104,57 +85,23 @@ fn freed_bytes_come_back_and_misuse_is_refused() {
     let d2h: Symbol<MemcpyD2H> = unsafe { lib.get(b"ttMemcpyD2H\0") }.expect("ttMemcpyD2H");
 
     let mut err: *mut c_char = std::ptr::null_mut();
-    assert_eq!(
-        unsafe { init(&mut err) },
-        TT_OK,
-        "ttInit: {}",
-        take_error(&free, err)
-    );
+    assert_eq!(unsafe { init(&mut err) }, TT_OK, "ttInit: {}", take_error(&free, err));
 
     const BYTES: usize = 1 << 20;
     const PAGE: usize = 4096;
-    let pattern: Vec<u8> = (0..BYTES as u32)
-        .map(|i| (i.wrapping_mul(29) ^ (i >> 2)) as u8)
-        .collect();
+    let pattern: Vec<u8> = (0..BYTES as u32).map(|i| (i.wrapping_mul(29) ^ (i >> 2)) as u8).collect();
 
     // Alloc, write the pattern, free.
     let mut first: u64 = 0;
-    assert_eq!(
-        unsafe { alloc(BYTES, PAGE, &mut first, &mut err) },
-        TT_OK,
-        "ttMemAlloc: {}",
-        take_error(&free, err)
-    );
-    assert_ne!(
-        first & INTERLEAVED_TAG,
-        0,
-        "ttMemAlloc returns a tagged handle"
-    );
-    assert_eq!(
-        unsafe { h2d(first, pattern.as_ptr(), BYTES, &mut err) },
-        TT_OK,
-        "ttMemcpyH2D: {}",
-        take_error(&free, err)
-    );
-    assert_eq!(
-        unsafe { mem_free(first, &mut err) },
-        TT_OK,
-        "ttMemFree: {}",
-        take_error(&free, err)
-    );
+    assert_eq!(unsafe { alloc(BYTES, PAGE, &mut first, &mut err) }, TT_OK, "ttMemAlloc: {}", take_error(&free, err));
+    assert_ne!(first & INTERLEAVED_TAG, 0, "ttMemAlloc returns a tagged handle");
+    assert_eq!(unsafe { h2d(first, pattern.as_ptr(), BYTES, &mut err) }, TT_OK, "ttMemcpyH2D: {}", take_error(&free, err));
+    assert_eq!(unsafe { mem_free(first, &mut err) }, TT_OK, "ttMemFree: {}", take_error(&free, err));
 
     // Misuse, while the handle is dead: a second free, an untagged address,
     // and a tagged index past the end are all TT_ERROR_DRAM_RANGE.
-    assert_eq!(
-        unsafe { mem_free(first, &mut err) },
-        TT_ERROR_DRAM_RANGE,
-        "second ttMemFree of {first:#x} must be refused"
-    );
-    assert_eq!(
-        unsafe { mem_free(0x1234, &mut err) },
-        TT_ERROR_DRAM_RANGE,
-        "ttMemFree of a DRAM address must be refused"
-    );
+    assert_eq!(unsafe { mem_free(first, &mut err) }, TT_ERROR_DRAM_RANGE, "second ttMemFree of {first:#x} must be refused");
+    assert_eq!(unsafe { mem_free(0x1234, &mut err) }, TT_ERROR_DRAM_RANGE, "ttMemFree of a DRAM address must be refused");
     assert_eq!(
         unsafe { mem_free(INTERLEAVED_TAG | 0xffff_ffff, &mut err) },
         TT_ERROR_DRAM_RANGE,
@@ -172,32 +119,12 @@ fn freed_bytes_come_back_and_misuse_is_refused() {
     // allocation's bytes are still there. The handle value itself is fresh —
     // a slot never names a second tensor.
     let mut second: u64 = 0;
-    assert_eq!(
-        unsafe { alloc(BYTES, PAGE, &mut second, &mut err) },
-        TT_OK,
-        "ttMemAlloc after free: {}",
-        take_error(&free, err)
-    );
+    assert_eq!(unsafe { alloc(BYTES, PAGE, &mut second, &mut err) }, TT_OK, "ttMemAlloc after free: {}", take_error(&free, err));
     assert_ne!(second, first, "a freed handle value is never reused");
     let mut back = vec![0u8; BYTES];
-    assert_eq!(
-        unsafe { d2h(back.as_mut_ptr(), second, BYTES, &mut err) },
-        TT_OK,
-        "ttMemcpyD2H: {}",
-        take_error(&free, err)
-    );
+    assert_eq!(unsafe { d2h(back.as_mut_ptr(), second, BYTES, &mut err) }, TT_OK, "ttMemcpyD2H: {}", take_error(&free, err));
     assert_eq!(back, pattern, "the realloc returned the freed bytes");
-    assert_eq!(
-        unsafe { mem_free(second, &mut err) },
-        TT_OK,
-        "ttMemFree: {}",
-        take_error(&free, err)
-    );
+    assert_eq!(unsafe { mem_free(second, &mut err) }, TT_OK, "ttMemFree: {}", take_error(&free, err));
 
-    assert_eq!(
-        unsafe { release(&mut err) },
-        TT_OK,
-        "ttRelease: {}",
-        take_error(&free, err)
-    );
+    assert_eq!(unsafe { release(&mut err) }, TT_OK, "ttRelease: {}", take_error(&free, err));
 }

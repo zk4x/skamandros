@@ -23,7 +23,7 @@
 //! Card (one process, the wrapper, release `.so` only):
 //! `cargo test --test gemm_loop_scale --no-run`; then
 //! `BIN=$(ls -t target/release/deps/gemm_loop_scale-* | grep -v '\.d$' | head -1)`
-//! `scripts/card_run.sh --timeout 70 -- $BIN --exact --ignored --nocapture
+//! `TT_HARDWARE=1 $BIN --exact --ignored --nocapture
 //!  the_between_generation_download_scale_ladder`
 //!
 //! # Prediction, recorded before the element
@@ -60,8 +60,7 @@ use std::time::Instant;
 use libloading::{Library, Symbol};
 
 type AbiVersion = unsafe extern "C" fn() -> u32;
-type Compile =
-    unsafe extern "C" fn(*const c_char, usize, *mut *mut c_void, *mut *mut c_char) -> c_int;
+type Compile = unsafe extern "C" fn(*const c_char, usize, *mut *mut c_void, *mut *mut c_char) -> c_int;
 type ModuleUnload = unsafe extern "C" fn(*mut c_void, *mut *mut c_char) -> c_int;
 type Free = unsafe extern "C" fn(*mut c_void);
 type Init = unsafe extern "C" fn(*mut *mut c_char) -> c_int;
@@ -140,12 +139,7 @@ fn library_path() -> PathBuf {
     let profile = dir
         .ancestors()
         .find(|d| d.join("deps").is_dir())
-        .unwrap_or_else(|| {
-            panic!(
-                "no profile directory (a `target/<profile>` with `deps`) above {}",
-                exe.display()
-            )
-        });
+        .unwrap_or_else(|| panic!("no profile directory (a `target/<profile>` with `deps`) above {}", exe.display()));
     profile.join(format!("{}skamandros.so", std::env::consts::DLL_PREFIX))
 }
 fn library() -> &'static Library {
@@ -158,18 +152,10 @@ fn library() -> &'static Library {
 }
 
 fn build_library(path: &Path) {
-    let profile = path
-        .parent()
-        .and_then(Path::file_name)
-        .expect("a profile directory")
-        .to_string_lossy()
-        .into_owned();
+    let profile = path.parent().and_then(Path::file_name).expect("a profile directory").to_string_lossy().into_owned();
     let cargo = std::env::var("CARGO").unwrap_or_else(|_| "cargo".into());
     let mut command = std::process::Command::new(cargo);
-    command
-        .arg("build")
-        .arg("--lib")
-        .current_dir(env!("CARGO_MANIFEST_DIR"));
+    command.arg("build").arg("--lib").current_dir(env!("CARGO_MANIFEST_DIR"));
     match profile.as_str() {
         "debug" => {}
         "release" => {
@@ -180,20 +166,14 @@ fn build_library(path: &Path) {
         }
     }
     let out = command.output().expect("cargo runs");
-    assert!(
-        out.status.success(),
-        "cargo build --lib failed for {profile}:\n{}",
-        String::from_utf8_lossy(&out.stderr)
-    );
+    assert!(out.status.success(), "cargo build --lib failed for {profile}:\n{}", String::from_utf8_lossy(&out.stderr));
 }
 
 fn take_error(free: &Symbol<Free>, err: *mut c_char) -> String {
     if err.is_null() {
         return String::from("<no message>");
     }
-    let msg = unsafe { CStr::from_ptr(err) }
-        .to_string_lossy()
-        .into_owned();
+    let msg = unsafe { CStr::from_ptr(err) }.to_string_lossy().into_owned();
     unsafe { free(err as *mut c_void) };
     msg
 }
@@ -226,12 +206,7 @@ impl Abi {
                 launch: lib.get(b"ttLaunch\0").expect("ttLaunch"),
             };
             let mut err: *mut c_char = std::ptr::null_mut();
-            assert_eq!(
-                (abi.init)(&mut err),
-                TT_OK,
-                "ttInit: {}",
-                take_error(&abi.free, err)
-            );
+            assert_eq!((abi.init)(&mut err), TT_OK, "ttInit: {}", take_error(&abi.free, err));
             abi
         }
     }
@@ -239,8 +214,7 @@ impl Abi {
     fn compile(&self, text: &str) -> Result<*mut c_void, String> {
         let mut module: *mut c_void = std::ptr::null_mut();
         let mut err: *mut c_char = std::ptr::null_mut();
-        let code =
-            unsafe { (self.compile)(text.as_ptr().cast(), text.len(), &mut module, &mut err) };
+        let code = unsafe { (self.compile)(text.as_ptr().cast(), text.len(), &mut module, &mut err) };
         if code == TT_OK {
             Ok(module)
         } else {
@@ -251,12 +225,7 @@ impl Abi {
     fn unload(&self, module: *mut c_void) {
         let mut err: *mut c_char = std::ptr::null_mut();
         let code = unsafe { (self.unload)(module, &mut err) };
-        assert_eq!(
-            code,
-            TT_OK,
-            "ttModuleUnload: {}",
-            take_error(&self.free, err)
-        );
+        assert_eq!(code, TT_OK, "ttModuleUnload: {}", take_error(&self.free, err));
     }
 
     fn alloc(&self, bytes: usize) -> u64 {
@@ -331,20 +300,12 @@ fn the_loop_gemm_compiles_and_runs_at_scale() {
     };
     for &(x, y, k) in ladder {
         let text = gemm_text(x, y, k);
-        let module = abi
-            .compile(&text)
-            .unwrap_or_else(|e| panic!("{x}x{y} K={k}: ttCompile: {e}"));
+        let module = abi.compile(&text).unwrap_or_else(|e| panic!("{x}x{y} K={k}: ttCompile: {e}"));
         let params = upload(&abi, x, y, k);
         let start = Instant::now();
-        abi.launch(module, &params)
-            .unwrap_or_else(|e| panic!("{x}x{y} K={k}: ttLaunch: {e}"));
+        abi.launch(module, &params).unwrap_or_else(|e| panic!("{x}x{y} K={k}: ttLaunch: {e}"));
         let run_ms = start.elapsed().as_secs_f64() * 1.0e3;
-        println!(
-            "grid {}x{} K={k}: compiled, launched in {run_ms:.3} ms ({} program words)",
-            x,
-            y,
-            text.lines().count()
-        );
+        println!("grid {}x{} K={k}: compiled, launched in {run_ms:.3} ms ({} program words)", x, y, text.lines().count());
         abi.unload(module);
     }
 }
@@ -411,10 +372,7 @@ fn the_between_generation_download_scale_ladder() {
         for launch in 1..=3 {
             let start = Instant::now();
             if let Err(e) = abi.launch(module, &params) {
-                println!(
-                    "grid {x}x{y} K={k}: WEDGE at launch {launch} ({} tiles x {k} trips): {e}",
-                    x * y
-                );
+                println!("grid {x}x{y} K={k}: WEDGE at launch {launch} ({} tiles x {k} trips): {e}", x * y);
                 return;
             }
             let ack_us = start.elapsed().as_secs_f64() * 1.0e6;
@@ -449,7 +407,7 @@ fn the_between_generation_download_scale_ladder() {
 /// still wedges, there are two mechanisms.
 ///
 /// Card only (no host DMA on the simulator), through the wrapper:
-/// `scripts/card_run.sh --timeout 70 -- <bin> --exact --ignored --nocapture
+/// `TT_HARDWARE=1 <bin> --exact --ignored --nocapture
 ///  the_k_bisect_ladder`
 #[test]
 #[ignore]
@@ -488,10 +446,7 @@ fn the_k_bisect_ladder() {
         for launch in 1..=3 {
             let start = Instant::now();
             if let Err(e) = abi.launch(module, &params) {
-                println!(
-                    "grid {x}x{y} K={k} ({} tiles x {k} trips): WEDGE at launch {launch}: {e}",
-                    x * y
-                );
+                println!("grid {x}x{y} K={k} ({} tiles x {k} trips): WEDGE at launch {launch}: {e}", x * y);
                 return;
             }
             let ack_ms = start.elapsed().as_secs_f64() * 1.0e3;

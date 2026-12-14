@@ -12,11 +12,16 @@
 //! a program whose *encoding* is wrong readable — a bad `lw` is a line, not a
 //! word to decode by hand.
 //!
-//! `SKAM_IR=1` prints both for every launch.
+//! `SKAM_DEBUG` is one numeric verbosity level, 0 (quiet) through 5 (everything):
 //!
-//! `SKAM_DEBUG` is a bitmask: `4` prints the deadlock model's state when a
-//! program is refused for stalling, `1` the allocator's and the encoder's
-//! diagnostics.
+//! 1. runtime launch/ring milestones, allocator/encoder warnings and refusals;
+//! 2. pass summaries (edge selection, elision) and the compact kernel overview
+//!    (target, slots, sections, cbs, semaphores, op counts);
+//! 3. the full machine kernel listing (`MachineListing`) and reg_sync edge maps;
+//! 4. synchronization detail: scheduled order, cb accesses, semaphore credits,
+//!    unpack config contexts, per-pass `DstId` traces and verifier details;
+//! 5. everything: virtual kernel, per-role MIR, encoded programs, placed program
+//!    addresses and per-instruction source tags.
 
 use core::fmt;
 
@@ -24,37 +29,98 @@ use crate::kernel::Kernel;
 use crate::passes::encode::{Elem, Stream};
 use crate::status::ttStatus;
 
-/// Whether the debug listing is asked for. Read once: the encoder checks it per
-/// op, and the environment cannot change mid-launch.
-pub(crate) fn listing() -> bool {
-    static LISTING: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *LISTING.get_or_init(|| std::env::var_os("SKAM_IR").is_some())
+/// Debug verbosity levels: each number turns on its own output and every lower
+/// level's output.
+pub(crate) const DEBUG_EVENTS: u8 = 1;
+pub(crate) const DEBUG_SUMMARY: u8 = 2;
+pub(crate) const DEBUG_KERNEL: u8 = 3;
+pub(crate) const DEBUG_SYNC: u8 = 4;
+pub(crate) const DEBUG_RAW: u8 = 5;
+
+/// The numeric `SKAM_DEBUG` level, clamped to 0..=5. Read on demand so a test
+/// can set it per case in one process.
+pub(crate) fn debug_level() -> u8 {
+    match std::env::var("SKAM_DEBUG") {
+        Ok(value) => value.trim().parse::<u8>().map_or(1, |level| level.min(5)),
+        Err(_) => 0,
+    }
 }
 
-/// Print the machine kernel when `SKAM_IR` is set, its synchronization order
-/// when `SKAM_ORDER` is, and its circular-buffer credits when `SKAM_CB` is.
-///
-/// The order is the five roles interleaved by the semaphores and the cbs, one
-/// op per line, each take after the post or push it consumes. The cb credits
-/// are the second half of the same question: which role fills a buffer, which
-/// drains it, and how many pages of it move per loop trip.
+pub(crate) fn debug_at(level: u8) -> bool {
+    debug_level() >= level
+}
+
+/// The encoder's per-instruction source tags are the raw (level 5) listing.
+pub(crate) fn listing() -> bool {
+    debug_at(DEBUG_RAW)
+}
+
+/// Print the machine state according to `SKAM_DEBUG`: the compact kernel
+/// summary at 2, the scheduled machine listing at 3, and cb accesses,
+/// semaphore credits and config contexts at 4.
 impl Kernel {
     pub fn print_machine(&self) {
-        if std::env::var_os("SKAM_IR").is_some() {
+        let level = debug_level();
+        if level == 0 {
+            return;
+        }
+        eprintln!("--- debug level {level} (machine kernel) ---");
+        if level >= DEBUG_SUMMARY {
+            self.print_kernel_summary();
+        }
+        if level >= DEBUG_KERNEL {
             eprintln!("--- machine kernel ---\n{}", crate::kernel::MachineListing(self));
         }
-        if std::env::var_os("SKAM_ORDER").is_some() {
-            eprintln!("--- synchronization order ---\n{}", self.scheduled());
-        }
-        if std::env::var_os("SKAM_CB").is_some() {
+        if level >= DEBUG_SYNC {
             self.print_cbs();
-        }
-        if std::env::var_os("SKAM_SEM").is_some() {
             self.print_sems();
-        }
-        if std::env::var_os("SKAM_CTX").is_some() {
             self.print_contexts();
         }
+    }
+
+    /// The compact overview at level 2: every allocation and counter that a
+    /// failure usually depends on, without the op listing.
+    fn print_kernel_summary(&self) {
+        eprintln!("target = {:?}, dst mode = {}", self.target, if self.dst_is_16_bit { "16-bit" } else { "32-bit" });
+        let mut counts = [0usize; 5];
+        let mut recorded = 0usize;
+        if let Ok(mask) = self.replay_mask() {
+            for (at, (core, _)) in self.iter().enumerate() {
+                counts[core.slot()] += 1;
+                if mask[at] {
+                    recorded += 1;
+                }
+            }
+        }
+        eprintln!(
+            "ops = {} (reader {}, unpack {}, math {}, pack {}, writer {}), recorded = {recorded}, dst slots = {}",
+            self.len(),
+            counts[0],
+            counts[1],
+            counts[2],
+            counts[3],
+            counts[4],
+            self.dst_slots()
+        );
+        for (id, info) in self.dsts.iter() {
+            eprintln!("dst{} = {} {},{} section {}", id.0, info.dtype.name(), info.shape[0], info.shape[1], info.section);
+        }
+        for (id, info) in self.cbs.iter() {
+            eprintln!(
+                "cb{} = {} {},{} x{} (page {} B) @{:#x}..{:#x} iface {:#x}",
+                id.0,
+                info.dtype.name(),
+                info.page[0],
+                info.page[1],
+                info.len,
+                info.page_bytes,
+                info.base,
+                info.base + info.len as u32 * info.page_bytes,
+                info.iface_entry
+            );
+        }
+        eprintln!("sems = {:?}", self.sems);
+        eprintln!("l1 sem count = {} base = {:#x} init = {:?}", self.l1_sem_count, self.l1_sem_base, self.l1_sem_init);
     }
 }
 
@@ -132,7 +198,7 @@ fn cb_per_trip(accesses: &[(u16, Access)], id: u16) -> Option<(u32, u32, u32, u3
     Some(sums)
 }
 
-/// Print every circular buffer's accesses when `SKAM_CB` is set.
+/// Print every circular buffer's accesses (level 4).
 ///
 /// One line per cb with its page shape and the pages it holds, then every
 /// access in program order as `role kind#index @depth pages`. Below them, the
@@ -171,7 +237,7 @@ impl Kernel {
     }
 }
 
-/// Print each semaphore's credits per loop trip when `SKAM_SEM` is set.
+/// Print each semaphore's credits per loop trip (level 4).
 ///
 /// The cb dump's twin for the semaphore side: every `SemPost`/`SemPostBare` is
 /// a page's worth of credit published, every `SemWait`/`SemGet` takes one, and
@@ -379,7 +445,7 @@ fn unpack_trips(m: &Kernel) -> Vec<UnpackTrip> {
 /// the walk sees, the rows [`unpack_contexts`] refuses on.
 impl Kernel {
     pub fn print_contexts(&self) {
-        if std::env::var_os("SKAM_CTX").is_none() {
+        if !debug_at(DEBUG_SYNC) {
             return;
         }
         for trip in unpack_trips(self) {
@@ -402,7 +468,7 @@ impl Kernel {
     }
 }
 
-/// Check what the debugger prints, when `SKAM_VERIFY` is set: a launch whose
+/// Check what the debugger prints: a launch whose
 /// circular buffers move a different number of pages in than out per trip is
 /// refused by name instead of being read off a dump.
 ///
@@ -413,13 +479,13 @@ impl Kernel {
 /// not refused. It also refuses a program in which an `UNPACR` reads a config
 /// context its unit's last base write did not target ([`unpack_contexts`]).
 pub(crate) fn verify(m: &Kernel) -> Result<(), ttStatus> {
-    if std::env::var_os("SKAM_VERIFY").is_none() {
+    if !cfg!(debug_assertions) {
         return Ok(());
     }
     let unscheduled = crate::kernel::order(m).unscheduled();
     if unscheduled > 0 {
         return Err(crate::status::internal_bug(format!(
-            "the scheduled order is incomplete: {unscheduled} op(s) are in a synchronization cycle (SKAM_ORDER prints them)"
+            "the scheduled order is incomplete: {unscheduled} op(s) are in a synchronization cycle (SKAM_DEBUG=4 prints them)"
         )));
     }
     unpack_contexts(m)?;
@@ -441,7 +507,7 @@ pub(crate) fn verify(m: &Kernel) -> Result<(), ttStatus> {
 }
 
 /// Refuse a program in which an `UNPACR` reads a config context its unit's
-/// last base write did not target (`SKAM_VERIFY`).
+/// last base write did not target.
 ///
 /// `UNPACR` reads the unpacker's base address from the context the thread's
 /// `UNPACK_MISC_CFG_CfgContextOffset` selects, while a base write (`Wrcfg`, or
@@ -466,7 +532,7 @@ fn unpack_contexts(m: &Kernel) -> Result<(), ttStatus> {
                 String::new()
             };
             return Err(crate::status::internal_bug(format!(
-                "op {} unpacks unit {} while {selected} selects config context {}, but unit {}'s last base write (op {}) targeted context {}: {later}the unpacker reads the other context's base, i.e. the other operand's page or a stale one (SKAM_ORDER prints the two writes)",
+                "op {} unpacks unit {} while {selected} selects config context {}, but unit {}'s last base write (op {}) targeted context {}: {later}the unpacker reads the other context's base, i.e. the other operand's page or a stale one (SKAM_DEBUG=4 prints the order and contexts)",
                 trip.op, trip.unit, trip.selected, trip.unit, trip.write_op, trip.write_context,
             )));
         }
@@ -474,9 +540,9 @@ fn unpack_contexts(m: &Kernel) -> Result<(), ttStatus> {
     Ok(())
 }
 
-/// Print every role's encoded program when `SKAM_IR` is set.
+/// Print every role's encoded program at level 5.
 pub(crate) fn programs(w: &crate::passes::encode::Words) {
-    if std::env::var_os("SKAM_IR").is_none() {
+    if !debug_at(DEBUG_RAW) {
         return;
     }
     eprintln!("--- encoded programs ---");
@@ -661,4 +727,3 @@ pub fn riscv(word: u32, at: usize) -> String {
         _ => format!(".word  {word:#010x}"),
     }
 }
-

@@ -18,7 +18,7 @@ pub use crate::module::{GridTerm, Module, ModulePrograms, ParamKind};
 ///
 /// Every refusal is an error, never a partial module.
 /// Debug: the `DstId` each SFPU body reads and writes, per core, at a pass
-/// boundary (`SKAM_DST_TRACE`). A pack that reads a register no producer wrote
+/// boundary (`SKAM_DEBUG=4`). A pack that reads a register no producer wrote
 /// shows here as two registers for one value.
 fn print_sfp_dsts(where_at: &str, m: &Kernel) {
     use crate::kernel::{Core, Op};
@@ -61,7 +61,7 @@ pub fn compile(k: &Kernel, target: crate::kernel::Target) -> Result<Module, ttSt
     let param_bytes = k.param_bytes()?;
     let grid = crate::compile::grid_terms(&k)?;
     let launch_params = crate::compile::parameter_kinds(&k);
-    if std::env::var_os("SKAM_IR").is_some() {
+    if crate::passes::debug::debug_at(crate::passes::debug::DEBUG_SYNC) {
         eprintln!("--- virtual kernel ---\n{k}");
     }
     // The kernel config block is the reserved minimum unless this module's
@@ -72,7 +72,7 @@ pub fn compile(k: &Kernel, target: crate::kernel::Target) -> Result<Module, ttSt
     for _ in 0..16 {
         let data_base = u32::try_from(base + u64::from(block)).map_err(|_| ttStatus::TT_ERROR_L1_ARENA)?;
         let mut machine = k.clone();
-        let dst_dump = std::env::var_os("SKAM_DST_TRACE").is_some();
+        let dst_dump = crate::passes::debug::debug_at(crate::passes::debug::DEBUG_SYNC);
         machine.lower_at_for(data_base, target)?;
         if dst_dump {
             print_sfp_dsts("after lower", &machine);
@@ -102,7 +102,7 @@ pub fn compile(k: &Kernel, target: crate::kernel::Target) -> Result<Module, ttSt
         if dst_dump {
             print_sfp_dsts("after passes", &machine);
         }
-        if std::env::var_os("SKAM_MIR").is_some() {
+        if crate::passes::debug::debug_at(crate::passes::debug::DEBUG_RAW) {
             for core in [
                 crate::kernel::Core::Reader,
                 crate::kernel::Core::Unpack,

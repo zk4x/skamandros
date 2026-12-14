@@ -491,7 +491,7 @@ fn prepare(k: &Kernel, data_base: u32) -> Result<(Plan, Kernel, Alloc), ttStatus
             let reg = match fill_reg {
                 Some(reg) => reg,
                 None => {
-                    let reg = m.dsts.push(Dst { dtype, shape: [32, 32], row: 0, section: 0 });
+                    let reg = m.dsts.push(Dst { dtype, shape: [32, 32], section: 0 });
                     fill_reg = Some(reg);
                     reg
                 }
@@ -508,7 +508,7 @@ fn prepare(k: &Kernel, data_base: u32) -> Result<(Plan, Kernel, Alloc), ttStatus
         let count = (tm * tn) as usize;
         let mut regs: Vec<DstId> = Vec::with_capacity(count);
         for _ in 0..count {
-            regs.push(m.dsts.push(Dst { dtype, shape: [32, 32], row: 0, section: 0 }));
+            regs.push(m.dsts.push(Dst { dtype, shape: [32, 32], section: 0 }));
         }
         place.insert(id, regs[0]);
         if count > 1 {
@@ -2746,16 +2746,8 @@ fn lower_with(k: &Kernel, data_base: u32, target: Target) -> Result<Kernel, ttSt
                     let lofi = dt_a.is_packed() && dt_b.is_packed();
                     let phases = matmul_fidelity_phases(dt_a, dt_b);
                     matmul_configure_mop(&mut m, b_transpose, lofi, phases)?;
-                    // The replay's base step is tt-metal's way to walk the
-                    // `ct_dim` streamed tiles from one written base
-                    // (`llk_unpack_AB_matmul.h:298-330`); it is right only when
-                    // one base serves several tiles. A per-tile program writes
-                    // each operand's base itself (the load), and the step then
-                    // adds a second page on top of it -- the bf8 block read page
-                    // 8, one past its stage.
-                    let step = b_n > 1;
                     let tile_units = cb_page_bytes(&m, cb_b)? / 16;
-                    matmul_configure_unpack_mop(&mut m, tile_units, step)?;
+                    matmul_configure_unpack_mop(&mut m, tile_units)?;
                     let cfg = m.drain_from(start);
                     let rest = m.take_ops();
                     m.splice_at(0, cfg);
@@ -3232,8 +3224,11 @@ fn lower_with(k: &Kernel, data_base: u32, target: Target) -> Result<Kernel, ttSt
                         // (`_llk_math_reduce_init_`: "MAX always runs LoFi"),
                         // so its fold is one pool per face; a `sum` folds the
                         // `math_fidelity_schedule` phases above.
-                        let phases: &[u32] =
-                            if max || (target == Target::Quasar && dt_x != crate::dtype::DType::F32) { &[0] } else { &[3, 3, 3, 0] };
+                        let phases: &[u32] = if max || (target == Target::Quasar && dt_x != crate::dtype::DType::F32) {
+                            &[0]
+                        } else {
+                            &[3, 3, 3, 0]
+                        };
                         for &addr_mod in phases {
                             m.push(
                                 Core::Math,
@@ -3475,24 +3470,25 @@ const UNPACK_GPR_FACE_DIM_1X16: u8 = 44;
 /// The counters, both banks and the column step are `_llk_unpack_AB_matmul_init_`'s
 /// (`:260-281`): `SETADCZW(0b011, 0, 0, 0, 0, 0b1111)`, the whole-tile x run on
 /// both unpackers, and `TILE_SIZE_A` = one tile in 16-byte units.
-fn matmul_configure_unpack_mop(m: &mut Kernel, tile_units: u32, step: bool) -> Result<(), ttStatus> {
+fn matmul_configure_unpack_mop(m: &mut Kernel, tile_units: u32) -> Result<(), ttStatus> {
     use tt_isa::arch::blackhole::backend::{block, cond};
     use tt_isa::cfg::blackhole::thcon;
     // `load_replay_buf(0, 12, ...)` under `lltt::record<NoExec>` (`exec = 0,
     // load = 1`; `runtime/sfpi/include/lltt.h:20-40`), `replay_buf_run_len` =
-    // 12 / 2 = 6 (`llk_unpack_AB_matmul.h:57-58`).
+    // 12 / 2 = 6 (`llk_unpack_AB_matmul.h:57-58`). Both halves are always six
+    // words: `_llk_unpack_AB_matmul_mop_config_` records the address bump even
+    // when one tile runs, and the hardware captures exactly the next 12 Tensix
+    // words after the load (`llk_unpack_AB_matmul.h:77-134`).
     m.push(Core::Unpack, Op::replay(0, 12, false, true));
     for cfg in [
         thcon::THCON_SEC0_REG3_Base_address.addr32(),
         thcon::THCON_SEC0_REG3_Base_cntx1_address.addr32(),
     ] {
         m.push(Core::Unpack, Op::unpacr_word(0, true, 0));
-        if step {
-            m.push(Core::Unpack, Op::rd_cfg(UNPACK_GPR_TMP0, cfg));
-            m.push(Core::Unpack, Op::add_dma_reg(UNPACK_GPR_TMP0, UNPACK_GPR_TMP0, UNPACK_GPR_TILE_SIZE_A));
-            m.push(Core::Unpack, Op::stallwait(block::CONFIG, cond::SCALAR_OUTSTANDING));
-            m.push(Core::Unpack, Op::wrcfg(UNPACK_GPR_TMP0, cfg));
-        }
+        m.push(Core::Unpack, Op::rd_cfg(UNPACK_GPR_TMP0, cfg));
+        m.push(Core::Unpack, Op::add_dma_reg(UNPACK_GPR_TMP0, UNPACK_GPR_TMP0, UNPACK_GPR_TILE_SIZE_A));
+        m.push(Core::Unpack, Op::stallwait(block::CONFIG, cond::SCALAR_OUTSTANDING));
+        m.push(Core::Unpack, Op::wrcfg(UNPACK_GPR_TMP0, cfg));
         // A `WRCFG` takes two cycles; tt-metal closes each half with `TTI_NOP`
         // (`llk_unpack_AB_matmul.h:114,135`).
         m.push(Core::Unpack, Op::Nop);
@@ -9548,4 +9544,3 @@ fn widen_tile(
     m.push(Core::Math, Op::setrwc(0, 0, 0, true, false, false));
     Ok(())
 }
-

@@ -30,6 +30,13 @@
 #   scripts/ttsim_trace.sh trace <test> [bits]
 #       Raw instruction lines (bits, default 1) plus the ledger.
 #
+#   scripts/ttsim_trace.sh join <test>
+#       The traced Tensix instructions annotated with the skamandros machine
+#       op that emitted each word (`; tags: #N Op`), joined from the encoded
+#       listing (`SKAM_DEBUG=5`) by concrete instruction word. The join is
+#       word-level: a word emitted by several ops lists every candidate on
+#       that trace line, prefixed with its role-local source tag.
+#
 #   scripts/ttsim_trace.sh bench <test>
 #       The test's own hot-run lines (ms, TFLOP/s, tok/s), no tracing.
 #
@@ -40,7 +47,7 @@
 #
 #   scripts/ttsim_trace.sh verify <test>
 #       The compiler's own checks and the simulator's audit on one run: the test
-#       with SKAM_VERIFY=1 (a cb that pushes a different number of pages per trip
+#       with the compile-time verifier, which runs automatically in debug builds (a cb that pushes a different number of pages per trip
 #       than it is waited on is refused by name) and TTSIM_AUDIT=1 (the simulator's
 #       Dst and semaphore anomalies), printing every refusal and anomaly line and
 #       then the test's own result. Exits non-zero when the test fails.
@@ -48,9 +55,16 @@
 #   scripts/ttsim_trace.sh build
 #       Rebuild the traced ttsim from source.
 #
-# The encoded listing (`SKAM_IR=1`) prints every word with the machine-kernel op
-# that emitted it (`; #N Li { .. }`), so the instruction word a trace line shows
-# is looked up in the listing by that word, and the op is on the line.
+# The skamandros debug listing is one numeric level: SKAM_DEBUG=1 (events) through
+# SKAM_DEBUG=5 (everything: virtual kernel, machine listing, order, cbs, sems,
+# contexts, Dst traces, per-role MIR and encoded programs). The encoded listing at
+# level 5 prints every word with the machine-kernel op that emitted it
+# (`; #N Li { .. }`), so the instruction word a trace line shows is looked up in
+# the listing by that word, and the op is on the line.
+#
+# `debug` prints the first occurrence of each distinct audit anomaly in full,
+# then a count and clock range for every anomaly at the end of the trace; a
+# repeated anomaly is never printed thousands of times.
 #
 #   TTSIM_SRC          the ttsim checkout (default ~/Dev/cpp/ttsim)
 #   TTSIM_TEST         the test file a mode runs (default e2e)
@@ -153,6 +167,14 @@ case "${1:-}" in
         trace=$(run "$test" "${3:-1}" "" "" "trace-$test")
         cat "$trace"
         ;;
+    join)
+        test=${2:?usage: ttsim_trace.sh join <test>}
+        export EXTRA_ENV="SKAM_DEBUG=5"
+        build
+        trace=$(run "$test" 1 "" "" "join-$test")
+        out=${trace%.txt}.out
+        python3 "$ROOT/scripts/join_trace.py" "$out" "$trace"
+        ;;
     bench)
         test=${2:?usage: ttsim_trace.sh bench <test>}
         build
@@ -162,7 +184,7 @@ case "${1:-}" in
     verify)
         test=${2:?usage: ttsim_trace.sh verify <test>}
         export TTSIM_AUDIT=1
-        EXTRA_ENV=SKAM_VERIFY=1
+        EXTRA_ENV=
         trace=$(run "$test" 0 "" "" "verify-$test")
         out=${trace%.txt}.out
         grep '^A t0 ' "$trace" || true

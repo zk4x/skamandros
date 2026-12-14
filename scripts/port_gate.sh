@@ -14,14 +14,14 @@
 # The three layers, from the switches the compiler already has (all print to
 # stderr, in this fixed order per compile):
 #
-#   1. the virtual kernel listing        SKAM_IR=1     (src/compile.rs, the
+#   1. the virtual kernel listing        SKAM_DEBUG=5     (src/compile.rs, the
 #                                                      "--- virtual kernel ---")
-#   2. the machine listing + order       SKAM_MIR=1   (src/compile.rs, the
+#   2. the machine listing + order       SKAM_DEBUG=5   (src/compile.rs, the
 #         ("--- machine kernel ---" and      "--- machine kernel ---")
-#          "--- synchronization order ---") SKAM_ORDER=1 (src/debug.rs machine())
-#      and the per-role MIR streams     SKAM_MIR=1   (src/compile.rs, the
+#          "--- synchronization order ---") SKAM_DEBUG=5 (src/debug.rs machine())
+#      and the per-role MIR streams     SKAM_DEBUG=5   (src/compile.rs, the
 #                                                      "=== Reader ===" ... streams)
-#   3. the encoded words per role       SKAM_IR=1     (src/debug.rs programs(),
+#   3. the encoded words per role       SKAM_DEBUG=5     (src/debug.rs programs(),
 #                                                      the "--- encoded programs ---")
 #
 # A case file is the run's raw stderr: the compiler's own output in the order
@@ -128,7 +128,7 @@ run_case() { # <test-name> <binary> <out-file> <log-dir>
     local name=$1 bin=$2 out=$3 logs=$4
     local rc
     env AGENT=1 "TT_METAL_SIMULATOR=$SIM" "ZYX_DEV=$ZYX_DEV" \
-        SKAM_IR=1 SKAM_MIR=1 SKAM_ORDER=1 \
+        SKAM_DEBUG=5 \
         timeout "$TIMEOUT" "$bin" "$name" --exact --test-threads=1 --nocapture \
         >"$logs/$name.out" 2>"$logs/$name.err"
     rc=$?
