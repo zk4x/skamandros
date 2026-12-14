@@ -11994,3 +11994,38 @@ refusal, and the matmul e2e tests compile with no refusal either.
 With this and the `TTSIM_AUDIT` base-word item, the fault is named by a
 compiler line and by one simulator line; the manual path (b17 trace, grep the
 two `src_l1` addresses, watch the cfg words) is no longer needed.
+
+### The representation becomes one kernel: `src/kernel.rs` + `src/op.rs`
+
+The two structures (`ir::Kernel` above lowering, `mir::MachineKernel` below)
+are replaced by one: `kernel::Kernel` holds the ops in a slab and a doubly
+linked list (`head`/`tail`, `OpLinked { prev, next, kind, op }`), and the
+things ops name in slabs of their own — `params`, `cbs`, `dsts`, `lregs` — plus
+the two `Src` banks. Ops name `DstId`/`LRegId`/`CbId`/`ParamId`, not a row or a
+lane; the pass that settles a row or a lane writes the slab entry
+(`Dst::row`, `LReg::index`), so allocating never rewrites the ops that mention
+the register. That removes the virtual-vs-physical `Dst` reinterpretation
+hazard by construction, which is the class the config-context bug belonged to.
+
+`OpLinked::kind` is `OpKind::{Virtual, Reader, Unpack, Math, Pack, Writer}`:
+the phase is data, not a type. The verify rule is one scan — no `Virtual` op
+after the allocation and fusion pass — and a pass's placement is a decision
+rather than a fact about which struct it takes.
+
+Two facts the port must not get wrong, recorded here because they are silent:
+
+- **Ids are names, never positions.** `Slab::push` reuses a freed id, and the
+  free set is a hash set, so an inserted op's id is not reproducible across
+  runs. Anything that prints, sorts or encodes must order by the list.
+- **`Repeat { len }` cannot be a count in one interleaved list.** The fused body
+  must be a range of `OpId`s (or the list per role with an interleaved view),
+  or a sync op inserted into a body lands inside the repeated region and runs
+  once per trip (`reg_sync`'s `take_at`/`post_at` exist for exactly this).
+
+Order of the port, each step behind a gate: `lower` into the new structure with
+the virtual side still producing what it produces today; then the virtual passes
+one at a time; then the three sync passes together, with the section handshake
+settled as an ordinary edge of the semaphore model first (the `math_pack`
+carve-out and the reserved `SEM_MATH_PACK` id are what that removes). The gate
+is byte-identical output over `programs/` + the coverage corpus at three layers:
+`SKAM_IR`, `SKAM_MIR`/`SKAM_ORDER`, and the encoded words per role.
