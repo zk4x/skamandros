@@ -662,33 +662,3 @@ pub fn riscv(word: u32, at: usize) -> String {
     }
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use crate::riscv::{Asm, reg};
-
-    #[test]
-    fn a_load_names_its_base_and_offset() {
-        // The CB counters are halfwords, the page counters full words.
-        assert_eq!(riscv(0x01a2_d383, 0), "lhu    t2, 26(t0)");
-        assert_eq!(riscv(0x00c2_a303, 0), "lw     t1, 12(t0)");
-    }
-
-    #[test]
-    fn a_branch_names_the_word_it_lands_on() {
-        // `bne a2, zero, +8` at word 8 lands on word 10.
-        assert_eq!(riscv(0x0006_1463, 8), "bne    a2, zero, 10");
-    }
-
-    #[test]
-    fn the_multiply_of_a_page_index_is_an_m_instruction() {
-        assert_eq!(riscv(0x0277_87b3, 0), "mul    a5, a5, t2");
-    }
-
-    #[test]
-    fn an_assembled_store_round_trips() {
-        let mut a = Asm::default();
-        a.word(crate::riscv::sw(reg::T0, reg::T5, 64));
-        assert_eq!(riscv(a.finish().expect("finish")[0], 0), "sw     t0, 64(t5)");
-    }
-}

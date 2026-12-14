@@ -12214,3 +12214,11 @@ Gate: `cargo test --test coverage` 20/20 on the simulator and the three baseline
 e2e cases (`a_constant_loop`, `a_copy_kernel`, `an_elementwise_kernel`) pass.
 Mid-refactor total is +253 code lines; compression is the next step, after this
 pass-order unit is committed.
+
+### Lib unit tests deleted: integration/e2e is the gate (2026-12-14, owner)
+
+The owner: "lib tests pointless, you might as well delete them all... integration
+e2e is what matters". Every `#[cfg(test)] mod tests` in `src/`, every top-level
+`#[cfg(test)]` item, and the test-only helpers in `deadlock`, `device`,
+`quasar_mover` and `slab` are deleted. Code lines in `src/` fell from 34,014 to
+30,394 (scc). `tests/` integration targets are untouched and are the gate.

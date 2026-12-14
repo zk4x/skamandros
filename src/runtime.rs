@@ -915,39 +915,6 @@ fn capacity_error(index: usize, declared: u64, allocated: u64, page: u32) -> Opt
     })
 }
 
-#[cfg(test)]
-mod tests {
-    use super::capacity_error;
-
-    /// A launch argument shorter than the parameter it binds is the wedge the
-    /// card took: the body walked pages past the caller's allocation and the
-    /// NoC write was never acknowledged. It must be a refusal that names the
-    /// parameter and both sizes, and an argument that holds the declaration
-    /// (or more than it) must still launch.
-    ///
-    /// The allocation counts in whole pages: a logical shape is padded to its
-    /// tile layout, so 136 bytes asked of a 4096-byte page holds that page.
-    #[test]
-    fn a_short_parameter_argument_refuses() {
-        let declared = 768 * 4096; // the scan's `%po = param f32 786432`
-        assert!(capacity_error(9, declared, declared, 4096).is_none(), "an argument that holds the declaration launches");
-        assert!(
-            capacity_error(9, declared, declared + 4096, 4096).is_none(),
-            "a larger allocation that holds the parameter launches"
-        );
-        assert!(
-            capacity_error(9, 4096, 136, 4096).is_none(),
-            "a one-page declaration is held by a one-page allocation however small its logical shape"
-        );
-        assert!(capacity_error(9, 2 * 4096, 4096 + 8, 4096).is_none(), "two declared pages are held by two allocated pages");
-        let refusal = capacity_error(9, declared, 4096, 4096).expect("a one-page argument for a 768-page parameter refuses");
-        assert!(refusal.contains("parameter 9"), "the refusal names the parameter: {refusal}");
-        assert!(refusal.contains(&format!("declares {declared} bytes")), "the refusal names the declaration: {refusal}");
-        assert!(refusal.contains("holds 4096 bytes"), "the refusal names the argument: {refusal}");
-        assert!(refusal.contains("768 of its 4096 byte pages"), "the refusal names the pages: {refusal}");
-    }
-}
-
 /// The DRAM addresses of the parameters the compiler says this launch writes,
 /// in parameter order. Scalars are never in [`Module::written`]; the ordinals
 /// come from [`crate::compile::written_params`] over the same parameter list.

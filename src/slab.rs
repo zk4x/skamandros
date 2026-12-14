@@ -192,11 +192,6 @@ impl<Id: SlabId, T> Slab<Id, T> {
         Id::from(self.values.len() - self.empty.len())
     }
 
-    /// Whether every slot is free.
-    #[cfg(test)]
-    pub(crate) fn is_empty(&self) -> bool {
-        self.values.len() - self.empty.len() == 0
-    }
 }
 
 impl<Id: SlabId, T> Index<Id> for Slab<Id, T> {

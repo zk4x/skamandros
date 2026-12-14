@@ -203,38 +203,3 @@ impl Build<'_> {
     }
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    const LOG2: &str = "\
-grid 1,1
-%in = param f32 1024
-%out = param f32 1024
-%b0 = buffer f32 32,32
-%bo = buffer f32 32,32
-copy 32,32 %b0 [0] = %in [0]
-load 32,32 %x = %b0 [0]
-%r = log2 %x
-store 32,32 %bo [0] = %r
-copy 32,32 %out [0] = %bo [0]
-";
-
-    #[test]
-    fn the_transcendentals_stay_ops_for_the_lane_bodies() {
-        // `log2`, `sin`, `cos` and `reciprocal` are lane bodies in `lower`
-        // now; `pow`/`div`/`sqrt` are the compositions the pass still writes.
-        let k = Kernel::parse(LOG2).expect("the program parses");
-        let out = unfold_of(&k).expect("the unfold runs");
-        out.verify().expect("the unfolded program verifies");
-        assert!(
-            out.ops().any(|(_, op)| matches!(op, Op::Unary { op: UOp::Log2, .. })),
-            "log2 must survive the unfold as the lane body's op"
-        );
-        let sqrt = LOG2.replace("%r = log2 %x", "%r = sqrt %x");
-        let k = Kernel::parse(&sqrt).expect("the sqrt program parses");
-        let out = unfold_of(&k).expect("the unfold runs");
-        out.verify().expect("the unfolded sqrt verifies");
-        assert!(!out.ops().any(|(_, op)| matches!(op, Op::Unary { op: UOp::Sqrt, .. })), "sqrt is `rsqrt` then `reciprocal`");
-    }
-}
