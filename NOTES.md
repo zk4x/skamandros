@@ -12029,3 +12029,41 @@ settled as an ordinary edge of the semaphore model first (the `math_pack`
 carve-out and the reserved `SEM_MATH_PACK` id are what that removes). The gate
 is byte-identical output over `programs/` + the coverage corpus at three layers:
 `SKAM_IR`, `SKAM_MIR`/`SKAM_ORDER`, and the encoded words per role.
+
+### The port's positional-access inventory (83 sites) and its five contracts
+
+Every access that assumes `MachineKernel.ops` is a position, counted by file:
+
+| file | sites |
+| --- | --- |
+| src/optimize.rs | 24 |
+| src/alloc.rs | 15 |
+| src/encode.rs | 11 |
+| src/deadlock.rs | 10 |
+| src/mir.rs | 5 |
+| src/compile.rs | 5 |
+| src/lower.rs | 5 |
+| src/licm.rs | 5 |
+| src/debug.rs | 3 |
+
+The contracts they rely on, each of which the linked list must either keep or
+replace by name:
+
+1. The flat vector's order is program order for all five cores interleaved.
+2. A core's `stream()` order is its execution order, and its index *is* the
+   encoded listing's tag (`encode.rs` `cur_tag`/`note`) — so a tag is a
+   position in the role's stream, not an op id.
+3. `Repeat { len }` bodies and the semaphore guard/post placements are fixed
+   offsets (`ops[at+1..at+1+len]`, `at+1`); `encode.rs:2262` and
+   `deadlock.rs:51` both refuse a short body by name.
+4. `Semset` entries live in the vector but only at its head, as table data with
+   no stream of their own.
+5. `lower.rs`'s `compute_loop_at` and `arrival_wait` cache `usize` positions and
+   hand-shift them on every mid-vector insert (`m.ops.splice` then `+= added`);
+   a linked list deletes that bookkeeping, and any surviving cached position is
+   a bug.
+
+Two of the 83 are rewrites of the whole vector (`licm.rs:440`, `optimize.rs:1609`,
+`alloc.rs:116`): the pass builds `out` and replaces the vector. In the new
+representation those must splice into the list instead, and the fused-body
+ranges must be `OpId` ranges (contract 3).
