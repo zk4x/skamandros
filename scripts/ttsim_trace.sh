@@ -38,6 +38,13 @@
 #       instruction stream: the first divergence is the answer to "does this
 #       change the program".
 #
+#   scripts/ttsim_trace.sh verify <test>
+#       The compiler's own checks and the simulator's audit on one run: the test
+#       with SKAM_VERIFY=1 (a cb that pushes a different number of pages per trip
+#       than it is waited on is refused by name) and TTSIM_AUDIT=1 (the simulator's
+#       Dst and semaphore anomalies), printing every refusal and anomaly line and
+#       then the test's own result. Exits non-zero when the test fails.
+#
 #   scripts/ttsim_trace.sh build
 #       Rebuild the traced ttsim from source.
 #
@@ -152,5 +159,16 @@ case "${1:-}" in
         trace=$(run "$test" 0 "" "" "bench-$test")
         grep -iE "tflop|ms,|median|tok/s|passed|failed" "${trace%.txt}.out" || true
         ;;
-    *) sed -n '5,45p' "$0" | sed 's/^# \{0,1\}//'; exit 2 ;;
+    verify)
+        test=${2:?usage: ttsim_trace.sh verify <test>}
+        export TTSIM_AUDIT=1
+        EXTRA_ENV=SKAM_VERIFY=1
+        trace=$(run "$test" 0 "" "" "verify-$test")
+        out=${trace%.txt}.out
+        grep '^A t0 ' "$trace" || true
+        grep 'libskamandros:' "$out" || true
+        tac "$out" | grep -m1 '^test result:' || true
+        if grep -q 'test result: FAILED' "$out"; then exit 1; fi
+        ;;
+    *) sed -n '5,52p' "$0" | sed 's/^# \{0,1\}//'; exit 2 ;;
 esac
