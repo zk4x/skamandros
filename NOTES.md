@@ -13974,3 +13974,75 @@ serial `--test-threads=1`, `SKAM_DEBUG=1` for the refusal texts):
 - BH spot-check `a_block_matmul_is_the_same_product`: pass on bh sim
   (`sims/blackhole/libttsim_bh.so`, 0.05 s) — the change is Quasar-arm only.
 - `cargo fmt --check` + `cargo check` clean. No card run.
+
+### Quasar `WaitSrcValid` arm: the transpose's source-valid stall lands (2026-12-15)
+
+Closes the "no Quasar lowering for WaitSrcValid" refusal (§13800's
+TensixSync arm and §13880's thread-word arm moved the three transpose tests
+onto it).
+
+**Receiving core.** `Op::WaitSrcValid` is minted in exactly one place —
+`transpose_dst`'s `m.push(Core::Math, Op::WaitSrcValid)` (lower.rs:3506) —
+so only the math hart receives it. On Quasar that is `quasar_math_op`
+(encode.rs:3929), reached through `encode_math_quasar`'s catch-all
+(`op => quasar_math_op(..)`); the unpack and pack encoders never see it.
+
+**Blackhole arm.** `encode_math_op`'s `WaitSrcValid` (encode.rs:2336-2344):
+`STALLWAIT(STALL_MATH, WAIT_SFPU | MATH | SRCA_VLD | SRCB_VLD)`
+(BH `llk_math_transpose_dest.h:179`), the four conditions OR'd into one
+mask — both `SRCA_VLD` and `SRCB_VLD` included.
+
+**tt-llk quasar.** The direct reference, Quasar's own transpose
+(`tt_llk_quasar/llk_lib/llk_math_transpose_dest.h:237`), waits
+`TTI_STALLWAIT(p_stall::STALL_MATH, p_stall::MATH, p_stall::WAIT_SFPU,
+p_stall::SRCB_VLD)` — `SRCB_VLD` alone, not `SRCA_VLD`. The comment
+(:234-236) is the reason: `MOVD2B` does not auto-wait on
+`SrcB[MatrixUnit.SrcBBank]`, and `MATH` drains the preceding math
+instructions so their source-bank release has landed before `SRCB_VLD`
+tests it. The macro is `TT_OP_STALLWAIT(stall_res, idx_2, idx_1, idx_0)`
+(`tt_llk_quasar/common/inc/ckernel_ops.h:872-873`):
+`TT_OP(0xa2, (stall_res<<15) + (idx_2<<10) + (idx_1<<5) + idx_0)`. The
+constants (`tt_llk_quasar/common/inc/ckernel_instr_params.h`): `MATH`=12
+(:225), `SRCA_VLD`=17 (:230), `SRCB_VLD`=18 (:231), `SFPU1`=22 (:240),
+`WAIT_SFPU`=`SFPU1` (:253), `STALL_MATH`=0x40 (:275). So the word is
+`(0x40<<15) + (12<<10) + (22<<5) + 18`.
+
+**Implemented.** One arm in `quasar_math_op` (encode.rs:4367-4389), after
+`WaitMatrix`:
+`qbackend::stallwait(qbackend::block::MATH, &[qbackend::res::SRCB_VLD,
+qbackend::res::SFPU, qbackend::res::MATH])`. tt-isa's
+`stallwait(stall_res, waits)` (`arch/quasar/backend.rs:70-73`) maps
+`waits[0]→idx_0`, `waits[1]→idx_1`, `waits[2]→idx_2` into
+`encode::stallwait(stall_res, idx_2, idx_1, idx_0)` (`isa/quasar.rs:3052-3063`),
+so the slice is in `idx_0..idx_2` order: `SRCB_VLD`(18), `SFPU`(22, the
+`WAIT_SFPU`), `MATH`(12) — the same word tt-llk encodes. `block::MATH`=0x40
+(`backend.rs:33`), `res::MATH`=12/`SRCB_VLD`=18/`SFPU`=22 (`backend.rs:59-65`,
+the `SFPU` doc: "the LLK's `WAIT_SFPU` is this one"). The dispatch is the
+file's structural one — compile.rs:203/240 match `Target` exhaustively; the
+BH mask and the Quasar resource list live in the two targets' separate math
+op handlers (`encode_math_op` vs `quasar_math_op`), so the spelling
+divergence is structural, no bool intermediate.
+
+**Divergence recorded.** BH waits on `SRCA_VLD | SRCB_VLD`; Quasar on
+`SRCB_VLD` alone — each chip's transpose as tt-llk ships it. The lowering
+publishes both banks' dummy valid (§13673), so the missing `SRCA_VLD` wait
+is Quasar's own design choice, transcribed verbatim, not a gap here.
+
+**Datums** (qsr sim, `TT_METAL_SIMULATOR=$PWD/sims/quasar/libttsim_qsr.so`,
+serial `--test-threads=1`, `SKAM_DEBUG=1`; `timeout 150` on the executing
+tests — none hung, all refuse at compile):
+- Before: all three refused `TT_ERROR_UNSUPPORTED`, "no Quasar lowering for
+  WaitSrcValid".
+- After: all three **past** the WaitSrcValid seam, refused at the next op
+  of `transpose_dst` — "no Quasar lowering for Trnspsrcb" (`Op::Trnspsrcb`,
+  lower.rs:3516): `an_f32_transpose_runs_on_the_simulator` (panicked
+  e2e.rs:2346), `a_loop_body_whose_last_op_is_a_store_lands_it` (e2e.rs:2346),
+  `the_recorded_fused_body_is_accepted_e2e` (e2e.rs:14619). Success per the
+  slice rule; the next seam was not chased.
+- Full e2e qsr serial: **117 passed / 28 failed / 49 ignored** (4.78 s) —
+  identical counts and an identical 28-name fail set to the 117/28 baseline
+  (§13880's census); the three transpose tests stay in the fail bucket on
+  their new seam. No regression, no unreported delta, no test moved to pass.
+- BH spot-check `a_block_matmul_is_the_same_product`: pass on bh sim
+  (`sims/blackhole/libttsim_bh.so`, 0.05 s) — the change is Quasar-arm only.
+- `cargo fmt --check` + `cargo check` clean. No card run.

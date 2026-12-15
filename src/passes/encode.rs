@@ -4364,6 +4364,28 @@ fn quasar_math_op(op: &Op, row_delta: u32, dst_is_16_bit: bool, section: &mut Op
             // after this one adds its own `STALLWAIT(STALL_SYNC, MATH)`.
             out.push(qbackend::stallwait(qbackend::block::SFPU, &[qbackend::res::MATH]).map_err(quasar_unusable)?);
         }
+        Op::WaitSrcValid => {
+            // Quasar's transpose wait, `TTI_STALLWAIT(p_stall::STALL_MATH,
+            // p_stall::MATH, p_stall::WAIT_SFPU, p_stall::SRCB_VLD)`
+            // (`tt_llk_quasar/llk_lib/llk_math_transpose_dest.h:237`) — the
+            // direct counterpart of the Blackhole arm's four-condition mask
+            // (`encode_math_op`'s `WaitSrcValid`). The macro is
+            // `TT_OP_STALLWAIT(stall_res, idx_2, idx_1, idx_0)`
+            // (`tt_llk_quasar/common/inc/ckernel_ops.h:872-873`:
+            // `(stall_res<<15) + (idx_2<<10) + (idx_1<<5) + idx_0`, op 0xa2),
+            // so `MATH` (12) rides `idx_2`, `WAIT_SFPU` (= `SFPU1`, 22)
+            // `idx_1` and `SRCB_VLD` (18) `idx_0`; tt-isa's
+            // `stallwait(block, &[w0, w1, w2])` takes them in `idx_0..idx_2`
+            // order (`arch/quasar/backend.rs:70-73`). Quasar waits on
+            // `SRCB_VLD` alone — not `SRCA_VLD` as Blackhole does: `MOVD2B`
+            // does not auto-wait on `SrcB[MatrixUnit.SrcBBank]`, and `MATH`
+            // drains the preceding math instructions so their source-bank
+            // release has landed before `SRCB_VLD` tests it
+            // (`llk_math_transpose_dest.h:234-236`).
+            out.push(
+                qbackend::stallwait(qbackend::block::MATH, &[qbackend::res::SRCB_VLD, qbackend::res::SFPU, qbackend::res::MATH]).map_err(quasar_unusable)?,
+            );
+        }
         other => return Err(quasar_unsupported(&other)),
     }
     Ok(())
