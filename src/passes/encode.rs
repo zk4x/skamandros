@@ -1307,8 +1307,6 @@ fn encode_unpack(ops: &[Op], out: &mut Stream, dst_is_16_bit: bool, core_info: u
                 let here = out.len();
                 out.rv(rv::bgeu(reg::T1, reg::T2, ((top as i32) - (here as i32)) * 4));
             }
-            Op::TensixSync => encode_tensix_sync(out)?,
-            Op::MopSync => encode_mop_sync(out)?,
             other => {
                 return Err(refuse(
                     ttStatus::TT_ERROR_UNPACK_OP,
