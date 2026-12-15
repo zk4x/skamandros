@@ -1553,6 +1553,13 @@ fn unpack_config(
     // choice and lives in the ops.
     let fmt = l1_format(dtype);
     let dst = dst_format(dst_is_16_bit);
+    // tt-metal writes the unpacker config as a zeroed image
+    // (`_llk_unpack_hw_configure_`, `cunpack_common.h:882-897`): seed the REG2
+    // word so every field this path does not set (tileize, upsample, shift
+    // contexts, force-shared-exp) reads zero on silicon too, where `Config`
+    // survived the previous kernel. ttsim starts from zero and hid this.
+    config_seed(words, thcon::THCON_SEC0_REG2_Out_data_format.addr32(), 0)?;
+    config_set(words, thcon::THCON_SEC0_REG1_Unp_LF8_4b_exp, 0)?;
     config_set(words, thcon::THCON_SEC0_REG7_Offset_address, 0)?;
     config_set(words, thcon::THCON_SEC0_REG7_Offset_cntx1_address, 0)?;
     config_set(words, thcon::THCON_SEC0_REG5_Tile_x_dim_cntx0, elements)?;
@@ -1648,6 +1655,9 @@ fn src_unpack_config(
     }
     let span = match unit {
         0 => {
+            // Zeroed REG2 image first, as in `unpack_config` above.
+            config_seed(words, thcon::THCON_SEC0_REG2_Out_data_format.addr32(), 0)?;
+            config_set(words, thcon::THCON_SEC0_REG1_Unp_LF8_4b_exp, 0)?;
             config_set(words, thcon::THCON_SEC0_REG7_Offset_address, 0)?;
             config_set(words, thcon::THCON_SEC0_REG7_Offset_cntx1_address, 0)?;
             // The canonical word packs the face size into both halves
@@ -1693,6 +1703,11 @@ fn src_unpack_config(
             // Unpacker 1 takes far fewer fields: no `Dest_cntx` term, no
             // `Tile_x_dim_cntx` (the descriptor carries the width), and its
             // `Offset_address` cannot be written (reset zero).
+            // Zeroed REG2 image first, as above: fields this arm does not set
+            // (Unpack_if_sel per context, tileize, upsample, shift, force-
+            // shared-exp) must read zero, not the previous kernel's values.
+            config_seed(words, thcon::THCON_SEC1_REG2_Out_data_format.addr32(), 0)?;
+            config_set(words, thcon::THCON_SEC1_REG1_Unp_LF8_4b_exp, 0)?;
             config_set(words, thcon::THCON_SEC1_REG2_Out_data_format, out)?;
             config_set(words, thcon::THCON_SEC1_REG2_Throttle_mode, 2)?;
             for field in [

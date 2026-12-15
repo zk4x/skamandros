@@ -12687,3 +12687,10 @@ other interlocks; silicon reads garbage without stalling, sim stalls on
 valid-bit protocol in several places. Card experiment queued: am6 CLR_AB
 (both flips per tile) under ROW_MOP — flips SrcB twice per tile if silicon's
 CLR_A flips both banks.
+
+Unpack-config zeroed-image alignment (2026-12-15): src_unpack_config now seeds
+REG2 words to zero before setting fields (tt-metal writes the full zeroed
+REG2+REG3 image, cunpack_common.h:882-897) and writes Unp_LF8_4b_exp=0.
+REG1-word seed tried and reverted (sim refuses the write; card unchanged —
+stale REG2/REG1 fields are not the bf8 mechanism). bf8 card datum unchanged:
+odd pages inf.
