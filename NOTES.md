@@ -14046,3 +14046,24 @@ tests — none hung, all refuse at compile):
 - BH spot-check `a_block_matmul_is_the_same_product`: pass on bh sim
   (`sims/blackhole/libttsim_bh.so`, 0.05 s) — the change is Quasar-arm only.
 - `cargo fmt --check` + `cargo check` clean. No card run.
+
+### bf8 reuse matmul in tt-metal block shape: 19.5 TFLOP/s (2026-12-15)
+
+Program restructured to tt-metal's block shape (one 64x128 acc, block
+loads [64,64]/[64,128], one matmul statement per K block of 2, depth-2
+CBs, one expand per operand per block). Card: correct (worst diff 0),
+19.5 TFLOP/s sync and async alike — host launch overhead is not the gap.
+Measured along the way: tile shape 19.0, pre-multicast direct copies
+18.6, depth-4 rings 15.0 (multicast handshake costs ~20% at this shape
+because DRAM was not the bound), drain removal neutral.
+
+Remaining gap to tt-metal's ~130 TFLOP/s is per-K-block latency:
+~6.4us/block against ~0.5us of math throughput. Sim trace agrees in
+shape if not magnitude: math pipe ~60% blocked on MVMUL Src-valid,
+unpacker starved — the expand handshake chain (DRAM read -> multicast
+delivery -> flag -> GOT wake) is exposed per block. Next suspects, in
+order: reader lookahead depth in tt-metal's reader (their CB depth is
+also 2 blocks, so the hiding must come from read issue order), and
+block-MOP math template efficiency (ours still runs 16 math MOPs per
+block, tt-metal's `_llk_math_matmul_` per tile too — the machinery is
+the same, the latency hiding is not understood yet).

@@ -7,14 +7,7 @@ grid 12,10
 %bb = buffer bf8 32,512
 %bo = buffer f32 32,256
 %bd = buffer bf8 32,32
-%acc0 = acc f32 32,32
-%acc1 = acc f32 32,32
-%acc2 = acc f32 32,32
-%acc3 = acc f32 32,32
-%acc4 = acc f32 32,32
-%acc5 = acc f32 32,32
-%acc6 = acc f32 32,32
-%acc7 = acc f32 32,32
+%acc = acc f32 64,128
 %zero = const f32 0
 %c0 = const i32 0
 %c1 = const i32 1
@@ -34,14 +27,7 @@ grid 12,10
 %ncol = mul %gx %c4
 %arow = mul %mt %c32
 %kt = const i32 32
-store 32,32 %acc0 = %zero
-store 32,32 %acc1 = %zero
-store 32,32 %acc2 = %zero
-store 32,32 %acc3 = %zero
-store 32,32 %acc4 = %zero
-store 32,32 %acc5 = %zero
-store 32,32 %acc6 = %zero
-store 32,32 %acc7 = %zero
+store 64,128 %acc = %zero
 # One expand per operand per block, of the whole block (tt-metal's reader
 # pair): in0_block_w = 2 K tiles per block, CBs double-buffered (depth 2,
 # `in0_CB_tiles = in0_block_tiles * 2`). The compute subloop recomputes its
@@ -50,7 +36,6 @@ store 32,32 %acc7 = %zero
 # with compile-time indices for the same reason).
 %b = loop %c16
   %kk2 = mul %b %c2
-  %kk2h = add %kk2 %c1
   %slot = mod %b %c2
   %sba = mul %slot %c4
   %sbb = mul %slot %c8
@@ -85,79 +70,29 @@ store 32,32 %acc7 = %zero
     %slot2 = mod %b %c2
     %sba2 = mul %slot2 %c4
     %sbb2 = mul %slot2 %c8
-    load 32,32 %a0 = %ba [%sba2]
-    %ar1 = add %sba2 %c1
-    load 32,32 %a1 = %ba [%ar1]
-    %ar2 = add %sba2 %c2
-    load 32,32 %a2 = %ba [%ar2]
-    %ar3 = add %sba2 %c3
-    load 32,32 %a3 = %ba [%ar3]
-    load 32,32 %b0 = %bb [%sbb2]
-    %br1 = add %sbb2 %c1
-    load 32,32 %b1 = %bb [%br1]
-    %br2 = add %sbb2 %c2
-    load 32,32 %b2 = %bb [%br2]
-    %br3 = add %sbb2 %c3
-    load 32,32 %b3 = %bb [%br3]
-    %br4 = add %sbb2 %c4
-    load 32,32 %b4 = %bb [%br4]
-    %br5 = add %br4 %c1
-    load 32,32 %b5 = %bb [%br5]
-    %br6 = add %br4 %c2
-    load 32,32 %b6 = %bb [%br6]
-    %br7 = add %br4 %c3
-    load 32,32 %b7 = %bb [%br7]
-    matmul %acc0 %a0 %b0
-    matmul %acc0 %a2 %b4
-    matmul %acc1 %a0 %b1
-    matmul %acc1 %a2 %b5
-    matmul %acc2 %a0 %b2
-    matmul %acc2 %a2 %b6
-    matmul %acc3 %a0 %b3
-    matmul %acc3 %a2 %b7
-    matmul %acc4 %a1 %b0
-    matmul %acc4 %a3 %b4
-    matmul %acc5 %a1 %b1
-    matmul %acc5 %a3 %b5
-    matmul %acc6 %a1 %b2
-    matmul %acc6 %a3 %b6
-    matmul %acc7 %a1 %b3
-    matmul %acc7 %a3 %b7
+    load 64,64 %a = %ba [%sba2]
+    load 64,128 %bb2 = %bb [%sbb2]
+    matmul %acc %a %bb2
   endloop
 endloop
 %crow = mul %mt %c48
-%o0 = add %acc0 %zero
-store 32,32 %bo [0] = %o0
+store 64,128 %bo [0] = %acc
 %r0 = add %crow %ncol
 %ci0 = add %r0 %c0
 copy 32,32 %pc [%ci0] = %bo [0]
-%o1 = add %acc1 %zero
-store 32,32 %bo [1] = %o1
 %ci1 = add %ci0 %c1
 copy 32,32 %pc [%ci1] = %bo [1]
-%o2 = add %acc2 %zero
-store 32,32 %bo [2] = %o2
 %ci2 = add %ci1 %c1
 copy 32,32 %pc [%ci2] = %bo [2]
-%o3 = add %acc3 %zero
-store 32,32 %bo [3] = %o3
 %ci3 = add %ci2 %c1
 copy 32,32 %pc [%ci3] = %bo [3]
-%o4 = add %acc4 %zero
-store 32,32 %bo [4] = %o4
 %r1 = add %crow %c48
 %ci4 = add %r1 %ncol
 copy 32,32 %pc [%ci4] = %bo [4]
-%o5 = add %acc5 %zero
-store 32,32 %bo [5] = %o5
 %ci5 = add %ci4 %c1
 copy 32,32 %pc [%ci5] = %bo [5]
-%o6 = add %acc6 %zero
-store 32,32 %bo [6] = %o6
 %ci6 = add %ci5 %c1
 copy 32,32 %pc [%ci6] = %bo [6]
-%o7 = add %acc7 %zero
-store 32,32 %bo [7] = %o7
 %ci7 = add %ci6 %c1
 copy 32,32 %pc [%ci7] = %bo [7]
 copy 32,32 %bd [0] = %pa [0]
