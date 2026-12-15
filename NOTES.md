@@ -12976,3 +12976,21 @@ Datums (qsr sim `sims/quasar/libttsim_qsr.so`, bh sim
   than a tile" (`Setadcx` count < 1024); `a_page_copies_back_into_the_accumulator`
   ("lane (0,1) after 4 spills and reloads: got 0.0 want 256.0") and
   `sum_row_of_a_nested_fold_packs_every_key` now compile and fail on values.
+
+Mcast band root cause, corrected (2026-12-15): the acc-fill SFPSTORE sweep.
+Our sweep zeroed accumulators with lane-const SFPSTOREs at absolute Imm10
+rows (reg*64+row). ttsim models SFPSTORE Imm10 as an absolute Dst row, so
+sim passed; silicon addresses SFPU stores relative to the DEST_TARGET
+section base, so registers above the first were not cleared (odd tiles'
+accumulator slots stayed stale — observed as zero interm/bc pages on odd
+tiles in CB dumps, deterministic per core set). tt-metal never sweeps:
+its clear is ZEROACC (CLR_HALF/ALL, or CLR_16ROWS per register —
+// llk_math_eltwise_binary.h:363-381,570-575. The sweep is now per-row
+ZEROACC mode-1 clears (16 rows each, imm10 = reg*4 + row/16) under
+ADDR_MOD_1 with dest.incr=0, DEST_TARGET per register via SetDstTarget +
+SETRWC counter reset. 16-bit banks only (tt-metal's face_by_row gate);
+32-bit fills keep the SFPSTORE sweep (exact there). Full card suite green
+after this (145/145). The earlier "persistent board state" theory was
+wrong in kind: the poison was our own previous launches' parked
+addr-mods (SEC0 incr=8 from matmul) walking the sweep's absolute rows —
+the hw_configure SEC6/SEC7 invariants plus this clear fix it properly.
