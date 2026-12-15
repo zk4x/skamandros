@@ -4269,7 +4269,9 @@ fn encode_pack_quasar(m: &Kernel, ops: &[Op], out: &mut Stream) -> Result<(), tt
     out.rv(rv::lw(reg::A6, reg::A0, crate::passes::mover::ARG_IFACE as i32 * 4));
     quasar_await_ready(out)?;
     let idle = quasar_idle(Core::Pack);
-    let mut in_format: Option<u32> = None;
+    // `(IN_DATA_FORMAT, L1_ACC)` of `THCON_PACKER0_REG0` as last written; both
+    // live in the one word, so both are cached together.
+    let mut in_format: Option<(u32, bool)> = None;
     // `None` means "not written yet", not "the pass-through mask": the packer's
     // `Config` outlives the program that wrote it, so a launch that inherits an
     // edge mask from the one before it must write the pass-through values
@@ -4316,9 +4318,6 @@ fn encode_pack_quasar(m: &Kernel, ops: &[Op], out: &mut Stream) -> Result<(), tt
                 quasar_page(out, set_dst_tile_word(QUASAR_ENGINE_PACK0), cb, info, rv::cb::WR_PTR)?;
             }
             Op::SetPackConfig { dtype, mask, l1_acc } => {
-                if l1_acc {
-                    return Err(quasar_shape("an L1-accumulating pack"));
-                }
                 // The packer's input is the math `DstId`; its L1 output format is
                 // the descriptor's (`llk_pack_common.h:105-124`). The input is
                 // the bank's own format for the value's dtype — `Int32` for an
@@ -4329,9 +4328,21 @@ fn encode_pack_quasar(m: &Kernel, ops: &[Op], out: &mut Stream) -> Result<(), tt
                     return Err(quasar_shape("a converting pack"));
                 }
                 let format = quasar_dst_format(dtype, m.dst_is_16_bit);
-                if in_format != Some(format) {
-                    quasar_config(out, &[(qthcon::THCON_PACKER0_REG0_IN_DATA_FORMAT.addr32(), format)])?;
-                    in_format = Some(format);
+                if in_format != Some((format, l1_acc)) {
+                    // `THCON_PACKER0_REG0` holds the input format in bits 0..7 and
+                    // `L1_ACC` at bit 12 (`cfg_defines.h:838-857`). tt-metal's
+                    // accumulate is that one bit, RMW'd by
+                    // `_llk_pack_set_l1_acc_` (`llk_pack_common.h:71-81`), which
+                    // `_llk_pack_hw_configure_` clears and each accumulating
+                    // caller sets per block — `packer_l1_acc(block != 0)`
+                    // (`pack_l1_acc_quasar_test.cpp:302`, the matmul band's own
+                    // pattern). This encoder writes whole words, so the one store
+                    // places both fields: with `l1_acc` false it is the format
+                    // write it always was.
+                    let word = qthcon::THCON_PACKER0_REG0_IN_DATA_FORMAT.insert(0, format);
+                    let word = qthcon::THCON_PACKER0_REG0_L1_ACC.insert(word, u32::from(l1_acc));
+                    quasar_config(out, &[(qthcon::THCON_PACKER0_REG0_IN_DATA_FORMAT.addr32(), word)])?;
+                    in_format = Some((format, l1_acc));
                 }
                 // `_llk_pack_reduce_mask_config_`/`_llk_pack_reduce_mask_clear_`
                 // (`llk_pack_common.h:176-239`): a reduce packs a partial tile by

@@ -13422,3 +13422,67 @@ Remaining census refusals by name: element run narrower than a tile x3,
 whole-tile transposing unpack x3, converting pack x2, TensixSync x1, plus
 `a_block_matmuls_bf8_two_by_four` at its Bf8 register-format seam and the
 mcast band now at the L1-accumulating pack.
+
+### Quasar pack `L1_ACC` arm: the mcast band's L1-accumulating pack (2026-12-15)
+
+Closes the seam the `ZeroaccSpecific` entry left (above): the mcast band's
+middle k blocks pack `+=` into `interm0` — tt-metal's `packer_l1_acc` — and
+the Quasar pack encoder refused `Op::SetPackConfig { l1_acc: true }` by name.
+
+**Verification against tt-llk quasar (the task's step 2).** The accumulate
+mode exists and is one config bit: `_llk_pack_set_l1_acc_<PACK_SEL>(en)` is
+`cfg_rmw(THCON_PACKER0_REG0_L1_ACC_RMW, en)`
+(`tt_llk_quasar/llk_lib/llk_pack_common.h:71-81`); the field is bit 12 of
+`THCON_PACKER0_REG0` word 48 (`tt_llk_quasar/common/inc/cfg_defines.h:854-857`,
+`ADDR32 48 / SHAMT 12 / MASK 0x1000`), the same word that carries
+`IN_DATA_FORMAT` in bits 0..7 (`cfg_defines.h:838-841`). The lifecycle is
+`_llk_pack_hw_configure_`'s clear (`llk_pack_common.h:113`) plus a per-block
+set around the packs — the production pattern is `block != 0`
+(`tt_llk_quasar/tests/sources/quasar/pack_l1_acc_quasar_test.cpp:302,317`,
+the same `packer_l1_acc(block == 0 ? 0 : 1)` shape the BH band uses; the API
+wrapper is `llk_pack_reconfig_l1_acc`,
+`tt_metal/hw/ckernels/quasar/metal/llk_api/llk_pack_common_api.h:178`). No
+drain or fence accompanies it: `fast_tile_end_drain` does not exist anywhere
+in `tt_llk_quasar` (grep empty — the BH note at encode.rs's `pack_config`
+is Blackhole-only), and `_llk_pack_` carries no accumulate handling
+(`llk_pack.h` grep empty). So no decomposition question: the bit is the whole
+mechanism.
+
+**Implementation** (encode.rs:4320-4346). The Quasar encoder has no RMW —
+`quasar_config` is whole-word stores — so the one store places both fields
+with `ConfigField::insert` (`tt-isa`'s `cfg::ConfigField::insert`,
+`THCON_PACKER0_REG0_IN_DATA_FORMAT.insert(0, format)` then
+`THCON_PACKER0_REG0_L1_ACC.insert(word, l1_acc)`): the register ends with
+exactly the value tt-metal's two RMWs would leave. The encoder's format cache
+became `(IN_DATA_FORMAT, L1_ACC)` so an accumulate toggle alone rewrites the
+word (tt-metal's per-block set); with `l1_acc` false the word is the format
+write it always was. The cache still resets at `Op::Loop`. Nothing else
+writes word 48 (grep: the one `quasar_config` call above).
+
+**Datum** (qsr sim `$PWD/sims/quasar/libttsim_qsr.so`, serial):
+
+| Test | Before | After |
+|---|---|---|
+| `a_tt_metal_mcast_kernel_matmuls_a_band` | `no Quasar lowering for an L1-accumulating pack`, TT_ERROR_UNSUPPORTED at compile (e2e.rs:2335) | compile GREEN (module renders, 1833 ops, encodes clean); warm-up launch refuses `TT_ERROR_GRID: logical (8, 0) is outside the grid, which is 8 columns by 4 rows` (e2e.rs:2344) |
+
+**The grid refusal is a new conflict, not this arm's failure.** The test's
+grid is 12x10 — `const NX = 12 / NY = 10` (e2e.rs:7587-7588), Blackhole's
+worker grid — and quasar is 8 columns x 4 rows, 32 workers
+(`tt_isa::arch::quasar::noc::grid::WORKERS`, `soc_descriptors/quasar_32_arch.yaml`;
+the device takes the fixed table, device.rs's `fixed_worker_grid`).
+`quasar_launch` walks the module's whole grid before staging anything
+(runtime.rs:266-271), so the refusal is clean — no tile started, no wedge
+risk. It was latent under the compile refusal, which fired first; it is not
+caused by this change, and the test cannot launch on quasar as written at
+any tiling (the grid is launch scalars, not a tiling constant). The arm's
+qsr value behaviour is therefore unverified: the only program carrying `+=`
+is `programs/tt_metal_mcast_bmm.ir` (grep over `programs/`), and this test
+is its only carrier. Decision needed: a smaller-grid variant of the band
+test (an edit to `tests/e2e.rs`, outside this slice's files) or another
+verification vehicle; not chased per the slice rule.
+
+BH spot-check: `a_block_matmul_is_the_same_product` on the bh sim passes
+(1/1, 0.05 s) — the arm is in the Quasar-only path. `cargo check` +
+`cargo fmt --check` clean for `src/passes/encode.rs` (the two warnings in
+the tree are `src/device.rs:3708` and `src/runtime.rs:1883`, the parent
+session's files). No card run.
