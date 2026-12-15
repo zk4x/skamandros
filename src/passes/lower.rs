@@ -4512,9 +4512,8 @@ fn fpu_broadcast(
                         w1: None,
                         u0: false,
                         u1: true,
-                        // Unit 1's face is `z1`: the encoder records
-                        // `state.face[1]` from it, and the `Unpacr` below emits
-                        // that as the unpacker's z. Writing it into `z0` (unit 0's
+                        // Unit 1's face is `z1`: the encoder records it in the
+                        // unpacker's face state. Writing it into `z0` (unit 0's
                         // slot, disabled here) left `SrcB` reading face 0 for
                         // every face, and the math waited for the face it never
                         // came (`Setadczw`'s `u0`/`u1` are write enables).
@@ -4524,16 +4523,23 @@ fn fpu_broadcast(
                 );
                 m.push(Core::Unpack, Op::unpack_config(1, true, dt_b, false, false, 0));
                 push_unpack_base(m, cb_b, 1, page_b, extra_b)?;
+                // tt-metal's `_llk_unpack_binary_broadcast_operands_`
+                // (`llk_unpack_binary_broadcast_operands.h:120`): one
+                // `TT_UNPACR1_FACE(0 /*Dst_Face_Idx*/, srcb_face_index(face),
+                // 0, 0, buf_desc_id, 1 /*Set_Dvalid*/)` per face. The
+                // destination is always the bank's face 0 — the one face the
+                // math re-reads — the source is this turn's broadcast face (a
+                // row's page keeps its two halves in faces 0 and 1, a
+                // column's in 0 and 2, `srcb_face_index`), and `Set_Dvalid`
+                // publishes the bank on every post: the ELW's per-face
+                // `CLR_SRCB_VLD` is what spends it.
                 m.push(
                     Core::Unpack,
-                    Op::Unpacr {
+                    Op::UnpacrFace {
                         unit: 1,
-                        // The page's faces hold the row's two halves, one per
-                        // face (`srcb_face_index`, the LLK's row-broadcast case),
-                        // so a face's unpack is a whole face's elements.
-                        count: FACE_ELEMENTS,
-                        flip: true,
-                        addr_mode: 0,
+                        dst_face: 0,
+                        src_face: b_face(face) as u8,
+                        dvalid: true,
                     },
                 );
             }

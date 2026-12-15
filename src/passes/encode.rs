@@ -1238,6 +1238,15 @@ fn encode_unpack(ops: &[Op], out: &mut Stream, dst_is_16_bit: bool, core_info: u
                 let nop = encode::unpacr_nop_zerosrc(u32::from(unit), 1, 0, 0).map_err(|_| ttStatus::TT_ERROR_UNPACR)?;
                 out.push(Instruction::new(nop.word() | (1 << 8), nop.def()));
             }
+            Op::UnpacrFace { .. } => {
+                // `UNPACR_FACE` is a Quasar instruction: Blackhole's `UNPACR`
+                // has no face operands, so there is no word to emit here. The
+                // lowering only emits it on the Quasar target; reaching this
+                // arm is an internal bug, named.
+                return Err(crate::status::internal_bug(
+                    "encode: UnpacrFace reached the Blackhole unpacker program; `UNPACR_FACE` is Quasar-only",
+                ));
+            }
             Op::CbWait { cb, n } => {
                 // A circular-buffer operation can move a cb's pointer; the base words no longer
                 // name the pages they were computed from.
@@ -3469,6 +3478,30 @@ fn encode_unpack_quasar(m: &Kernel, ops: &[Op], out: &mut Stream) -> Result<(), 
                     out.push(qencode::unpacr_dest_tile_inc(1, 1, QUASAR_UNPACK_BD, 0).map_err(quasar_unusable)?);
                 }
             }
+            Op::UnpacrFace { unit, dst_face, src_face, dvalid } => {
+                // tt-metal's binary-broadcast MOP
+                // (`llk_unpack_binary_broadcast_operands.h:120`): one
+                // `TT_UNPACR1_FACE(0 /*Dst Face Idx*/, srcb_face_index(face),
+                // 0, 0, buf_desc_id, 1 /*Set Dvalid*/)` per face. The faces
+                // are the instruction's own operands — this op carries them,
+                // so neither the `SETADCZW` face walk nor the run's end
+                // decides them here — and `SetDatValid` publishes the bank on
+                // every post, the handover the ELW's per-face `CLR_SRCB_VLD`
+                // spends (`set_last_inner_loop_instr`,
+                // `llk_math_eltwise_binary_broadcast.h:91-97`).
+                if unit > 1 {
+                    return Err(quasar_shape("an unpacker other than 0 or 1"));
+                }
+                quasar_unpack_src(
+                    out,
+                    unit,
+                    QUASAR_FACE_ELEMENTS,
+                    dvalid,
+                    (u32::from(src_face), u32::from(dst_face)),
+                    false,
+                    state.bd[usize::from(unit)].is_some(),
+                )?;
+            }
             Op::UnpacrNopSetDvalid { unit } => {
                 let _ = unit;
                 return Err(quasar_shape("an unpacker dummy-valid publication (`UNPACR_NOP` SET_DVALID)"));
@@ -3635,21 +3668,26 @@ fn encode_math_quasar(m: &Kernel, ops: &[Op], out: &mut Stream) -> Result<(), tt
             Op::SemWaitFree { sem } => {
                 out.extend(qbackend::wait_after(quasar_semaphore(sem)?, qbackend::cond::STALL_ON_MAX, block, idle));
             }
-            Op::Elw { .. } => {
-                // Quasar's ELW body carries `CLR_NONE`; the valids clear once
-                // at the chunk's end (tt-metal's SETRWC end op,
-                // `llk_math_eltwise_binary.h`). The lowering's per-face
-                // clears are Blackhole MOP phasing: emitting them here
-                // clears the Src valids mid-chunk and the next ELW waits on
-                // them forever (measured: broadcast/scale timeout). Keep the
-                // clear only on the chunk's last ELW — the next Setrwc or
+            Op::Elw { bcast, .. } => {
+                // tt-metal's quasar broadcast MOP
+                // (`llk_math_eltwise_binary_broadcast.h:91-97`): a ROW/COL
+                // broadcast's last inner-loop ELW clears `SrcB`'s dvalid
+                // (`set_last_inner_loop_instr`, `CLR_SRCB_VLD`) and the last
+                // face's ELW clears both banks (`set_last_outer_loop_instr`,
+                // `CLR_SRCAB_VLD`). The lowering's per-face `clear` values
+                // are exactly those, so a broadcast op emits them as written.
+                // A `Bcast::None` chunk is not that MOP: clearing mid-chunk
+                // leaves the next ELW waiting on a valid that never comes
+                // again (measured: broadcast/scale timeout), so only the
+                // chunk's last ELW keeps its clear — the next Setrwc or
                 // semaphore op ends the chunk.
                 let mut op = ops[at].clone();
-                let last = !ops[at + 1..]
-                    .iter()
-                    .take_while(|o| !matches!(o, Op::Setrwc { .. } | Op::SemPost { .. } | Op::SemWaitFree { .. } | Op::SemWait { .. }))
-                    .any(|o| matches!(o, Op::Elw { .. }));
-                if !last {
+                let clear = bcast != Bcast::None
+                    || !ops[at + 1..]
+                        .iter()
+                        .take_while(|o| !matches!(o, Op::Setrwc { .. } | Op::SemPost { .. } | Op::SemWaitFree { .. } | Op::SemWait { .. }))
+                        .any(|o| matches!(o, Op::Elw { .. }));
+                if !clear {
                     if let Op::Elw { clear, .. } = &mut op {
                         *clear = 0;
                     }

@@ -612,6 +612,21 @@ pub fn verify(m: &Kernel) -> Result<(), ttStatus> {
                         return Err(ttStatus::TT_ERROR_UNPACK_ZERO_ELEMENTS);
                     }
                 }
+                Op::UnpacrFace { unit, dst_face, src_face, .. } => {
+                    if unit > 1 {
+                        eprintln!("libskamandros: {name} {at}: UNPACR_FACE names unpacker {unit}, which is not 0 or 1");
+                        return Err(ttStatus::TT_ERROR_UNPACR);
+                    }
+                    // The instruction's face fields are two bits wide
+                    // (`UNPACR1_FACE`'s `Dst_Face_Idx`/`Src_Face_Idx`): a face
+                    // above 3 would be silently truncated into the word.
+                    if dst_face > 3 || src_face > 3 {
+                        eprintln!(
+                            "libskamandros: {name} {at}: UNPACR_FACE faces {dst_face}/{src_face} do not fit the two-bit fields"
+                        );
+                        return Err(ttStatus::TT_ERROR_UNPACR);
+                    }
+                }
 
                 Op::SetPackConfig { .. } => {}
                 Op::SetPackOffset { reg, at: row } => {

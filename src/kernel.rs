@@ -1047,6 +1047,13 @@ fn write_op(f: &mut dyn fmt::Write, op: &Op) -> fmt::Result {
         Op::UnpacrNopSetDvalid { unit } => {
             write!(f, "unpacr_nop u{unit} set-dvalid zerosrc")
         }
+        Op::UnpacrFace { unit, dst_face, src_face, dvalid } => {
+            write!(
+                f,
+                "unpacr_face u{unit} dst {dst_face} src {src_face}{}",
+                if dvalid { " set-dvalid" } else { "" }
+            )
+        }
         Op::Setadczw { u0, u1, z0, z1, .. } => write!(
             f,
             "setadczw{} z0 {:?} z1 {:?}",

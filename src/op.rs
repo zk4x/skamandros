@@ -229,6 +229,20 @@ pub enum Op {
     /// thread's `MOVD2B`/`MOVB2A`/`MOVA2D` can wait on a bank no unpack filled.
     /// `unit` is the unpacker: 0 `SrcA`, 1 `SrcB`.
     UnpacrNopSetDvalid { unit: u8 },
+    /// `UNPACR0_FACE`/`UNPACR1_FACE`: unpack the page face `src_face` into
+    /// `unit`'s destination face `dst_face`, publishing the bank when `dvalid`
+    /// says so. The faces are the instruction's own operands, not `SETADCZW`
+    /// state: tt-metal's binary-broadcast MOP
+    /// (`llk_unpack_binary_broadcast_operands.h:120`) posts one per face,
+    /// `TT_UNPACR1_FACE(0 /*Dst_Face_Idx*/, srcb_face_index(face), 0, 0,
+    /// buf_desc_id, 1 /*Set_Dvalid*/)`. Quasar-only: Blackhole's `UNPACR` has
+    /// no face operands, and its encoder refuses this op by name.
+    UnpacrFace {
+        unit: u8,
+        dst_face: u8,
+        src_face: u8,
+        dvalid: bool,
+    },
     /// `SETADCZW`: which face the unpacker reads next.
     Setadczw {
         u0: bool,

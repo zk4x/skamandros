@@ -254,6 +254,13 @@ fn reads_state(op: &Op, state: State) -> bool {
         Op::Unpacr { unit, .. } => {
             matches!(state, State::Adczw | State::UnpackDst) || state == State::Adcx(unit) || state == State::UnpackCfg(unit)
         }
+        // `UNPACR_FACE`: the same unpack walk. The faces ride in the op's own
+        // operands, but the unit's format bank is still the config the unpack
+        // reads, and the conservative reading stops a hoist that could reorder
+        // one across it.
+        Op::UnpacrFace { unit, .. } => {
+            matches!(state, State::Adczw | State::UnpackDst) || state == State::Adcx(unit) || state == State::UnpackCfg(unit)
+        }
         // The packer reads its own format, its tile select and the address
         // modifiers.
         Op::PackRows { .. } => {

@@ -399,7 +399,7 @@ fn collect_dsts(kernel: &Kernel, ops: &[(Core, Op)], recorded: &[bool]) -> Resul
         match *op {
             Op::Setdst { reg } => unpack_target = Some(reg),
             Op::UnpackConfig { unit, to_src: src, .. } => to_src[unit as usize] = src,
-            Op::Unpacr { unit, .. } | Op::UnpacrWord { unit, .. } => {
+            Op::Unpacr { unit, .. } | Op::UnpacrWord { unit, .. } | Op::UnpacrFace { unit, .. } => {
                 if !to_src[unit as usize] {
                     let Some(reg) = unpack_target else {
                         return Err(crate::status::internal_bug("reg_sync: an unpack has no destination register"));
