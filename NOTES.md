@@ -13894,3 +13894,83 @@ per-tile MOPs (8 per K iteration + semaphore credit per tile) vs
 tt-metal's block MOP (one unpack + one math MOP per subblock per K
 step). The block-MOP path produces garbage on card (exact on sim) —
 that is the next investigation.
+
+### Quasar `DISABLE_IMPLIED_SRCA_FMT` thread-word arm: the transpose's implied-format toggle lands (2026-12-15)
+
+Closes the "no Quasar lowering for a `ThreadConfig` word with no Quasar
+counterpart" refusal (§13673 named it for the two transpose tests; §13800's
+TensixSync arm moved `the_recorded_fused_body_is_accepted_e2e` onto it).
+
+**The refused word list.** `quasar_thread_word` (encode.rs:4416) mapped
+`DEST_TARGET_REG_CFG_MATH` (BH word 1), `FIDELITY_BASE_Phase` (11), the
+`ADDR_MOD_AB_SEC*` bank (12..=19) and `ADDR_MOD_DST_SEC*` (28..=35); every
+other word hit the catch-all. The lowering's complete `Op::ThreadWord`
+vocabulary (every `thread_word(&[..])` and `Op::thread_word(..)` site in
+lower.rs) is exactly {1, 2, 11, 12..=19, 28..=35}: `DEST_TARGET` (word 1,
+lower.rs:1684/8818/9234), `FIDELITY_BASE_Phase` (11, lower.rs:2834/3273/8960),
+`ADDR_MOD_AB_SEC0..7` (12..=19) and `ADDR_MOD_DST_SEC0..7` (28..=35), the
+`transpose_dst` `+1` spellings (13, 29 — lower.rs:3491-3492, inside the
+mapped ranges), and `DISABLE_IMPLIED_SRCA_FMT` (word 2, lower.rs:3495/3544)
+— the one unmapped word. The `ADDR_MOD_SEC6/SEC7` hw-config invariants
+(lower.rs:744-787) are `matches!(target, Target::Blackhole)`-guarded and
+never reach a Quasar encoder.
+
+**tt-llk quasar.** The Quasar equivalent of BH `DISABLE_IMPLIED_SRCA_FMT`
+(`cfg::blackhole::thread`, word 2, bit 0, mask 0x1 — tt-isa
+`cfg/blackhole.rs:1149`) is the math hart's SEC1 slot of the same field:
+`DISABLE_IMPLIED_SRCA_FMT_SEC1_Base`, word **245**, bit 0, mask 0x1
+(`tt_llk_quasar/common/inc/cfg_defines.h:3572-3576`; SEC0=244 :3566,
+SEC2=246 :3578; tt-isa `cfg/quasar.rs:1190`). tt-llk spells it
+`cfg[DISABLE_IMPLIED_SRCA_FMT_SEC0_Base_ADDR32 + TRISC_ID] = 1`
+(`tt_llk_quasar/llk_lib/llk_math_common.h:211`, in
+`_llk_math_srcAB_hw_configure_` :200-215); `TRISC_ID = COMPILE_FOR_TRISC % 4`
+(`common/inc/ckernel_trisc_id.h:29`), the math hart is TRISC1, so 244+1=245 —
+the word this encoder's preamble already writes (encode.rs:3723, beside
+`DISABLE_IMPLIED_SRCB_FMT_SEC1`=249 at :3724). BH's transpose toggles the
+word: `TTI_SETC16(DISABLE_IMPLIED_SRCA_FMT_Base_ADDR32, 1)`
+(`tt_llk_blackhole/llk_lib/llk_math_transpose_dest.h:41`) and `..., 0)` (:140);
+the lowering transcribes both (lower.rs:3495 value 1, :3544 value 0).
+
+**Divergence recorded (the task's item 3).** Quasar's own transpose never
+re-enables the implied format — `tt_llk_quasar/llk_lib/llk_math_transpose_dest.h`
+carries no `DISABLE_IMPLIED` write at all (the only tt_llk_quasar references
+are the `cfg_defines.h` defines), and `_llk_math_srcAB_hw_configure_`'s note
+is "Implied SrcA/SrcB formats are always disabled: the ALU reads
+ALU_FORMAT_SPEC_REG0/1" (`llk_math_common.h:197-198`). So the lowering's
+value-0 restore (lower.rs:3544, BH's :140) maps to 245=0 — a state tt-llk
+Quasar never programs. The translation maps the word and carries the value;
+suppressing the restore on Quasar is the lowering's to make (guard the write
+by target, or make the translation value-aware), not this table's. For the
+three named tests the value 0 is inert: the two transpose tests' loops are
+copy/load/transpose/store(/copy) with no FPU read after the transpose (the
+pack reads `DstId`, the mover copies), and `the_recorded_fused_body_is_accepted_e2e`
+is compile-only. A kernel that reads with the FPU after a transpose would hit
+qsr's implied-format-mismatch refusal (`math_srca_format`, measured
+2026-12-15, recorded at encode.rs:3699-3706) — named here, not chased.
+
+**Implemented.** One arm in `quasar_thread_word` (encode.rs:4443):
+`BH_IMPLIED_SRCA (2) => Ok(qglobal::DISABLE_IMPLIED_SRCA_FMT_SEC1_Base.addr32())`
+(245), `qglobal` added to the quasar cfg import (encode.rs:30). The dispatch
+is the file's structural one — compile.rs:203/240 match `Target`
+exhaustively, `Target::Quasar` reaches `quasar_programs` and the `*_quasar`
+encoders, which alone call `quasar_thread_word`; the match inside is on the
+BH word address, as every other arm's is. No bool intermediate.
+
+**Datums** (qsr sim, `TT_METAL_SIMULATOR=$PWD/sims/quasar/libttsim_qsr.so`,
+serial `--test-threads=1`, `SKAM_DEBUG=1` for the refusal texts):
+- Before: all three refused `TT_ERROR_UNSUPPORTED`, "no Quasar lowering for
+  a `ThreadConfig` word with no Quasar counterpart" (catch-all,
+  encode.rs:4436 pre-edit).
+- After: all three **past** the ThreadConfig seam, refused at the next op of
+  `transpose_dst` — "no Quasar lowering for WaitSrcValid"
+  (`Op::WaitSrcValid`, lower.rs:3506): `an_f32_transpose_runs_on_the_simulator`
+  (panicked e2e.rs:2346), `a_loop_body_whose_last_op_is_a_store_lands_it`
+  (e2e.rs:2346), `the_recorded_fused_body_is_accepted_e2e` (e2e.rs:14607).
+  Success per the slice rule; the next seam was not chased.
+- Full e2e qsr serial: **117 passed / 28 failed / 49 ignored** (4.77 s) —
+  identical counts and an identical 28-name fail set to the 117/28 baseline
+  (§13800's census); the three transpose tests stay in the fail bucket on
+  their new seam. No regression, no test moved to pass.
+- BH spot-check `a_block_matmul_is_the_same_product`: pass on bh sim
+  (`sims/blackhole/libttsim_bh.so`, 0.05 s) — the change is Quasar-arm only.
+- `cargo fmt --check` + `cargo check` clean. No card run.

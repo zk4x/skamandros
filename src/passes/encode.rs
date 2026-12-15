@@ -27,7 +27,7 @@ use tt_isa::arch::quasar::issue;
 use tt_isa::arch::quasar::mailbox as quasar_mailbox;
 use tt_isa::arch::quasar::{Quasar, backend as qbackend, sfpu as qsfpu};
 use tt_isa::cfg::blackhole::{alu, global, pack0, thcon, thread, unpack0, unpack1};
-use tt_isa::cfg::quasar::{alu as qalu, thcon as qthcon};
+use tt_isa::cfg::quasar::{alu as qalu, global as qglobal, thcon as qthcon};
 use tt_isa::isa::Instruction;
 use tt_isa::isa::blackhole::{defs, encode};
 use tt_isa::isa::quasar::encode as qencode;
@@ -4425,12 +4425,32 @@ fn quasar_thread_word(addr: u16) -> Result<u16, ttStatus> {
     /// `FIDELITY_BASE_SEC*`.
     const BH_FIDELITY: u16 = 11;
     const QS_FIDELITY: u16 = 260;
+    /// `DISABLE_IMPLIED_SRCA_FMT` (`cfg::blackhole::thread`, word 2), the word
+    /// the lowering's `transpose_dst` toggles around its manual `SrcA` format
+    /// switches.
+    const BH_IMPLIED_SRCA: u16 = 2;
     match addr {
         // `DEST_TARGET_REG_CFG_MATH` (word 1): the dest section base the
         // matmul epilogue resets to zero; Quasar's Sec1 word is the same
         // register (`DEST_TARGET_REG_CFG_MATH_SEC1_Offset`).
         1 => Ok(qalu::DEST_TARGET_REG_CFG_MATH_SEC1_Offset.addr32()),
         BH_FIDELITY => Ok(QS_FIDELITY + MATH),
+        // `DISABLE_IMPLIED_SRCA_FMT`: the math hart's implied SrcA-format
+        // disable. Quasar's equivalent is the SEC1 slot of the same field —
+        // `DISABLE_IMPLIED_SRCA_FMT_SEC1_Base`, word 245, bit 0
+        // (`tt_llk_quasar/common/inc/cfg_defines.h:3572-3576`; tt-isa
+        // `cfg/quasar.rs:1190`) — which tt-llk spells
+        // `cfg[DISABLE_IMPLIED_SRCA_FMT_SEC0_Base_ADDR32 + TRISC_ID] = 1`
+        // (`llk_math_common.h:211`, TRISC1 for the math hart; this encoder's
+        // preamble already writes the word). The lowering writes 1 to disable
+        // the implied format and 0 to restore it (BH's
+        // `llk_math_transpose_dest.h:41,140`); Quasar's own transpose never
+        // re-enables it — "Implied SrcA/SrcB formats are always disabled"
+        // (`llk_math_common.h:197-198`) — so the value 0 restores a state
+        // tt-llk Quasar does not program. The translation maps the word and
+        // carries the value; suppressing the restore is the lowering's to
+        // make (lower.rs), not this table's.
+        BH_IMPLIED_SRCA => Ok(qglobal::DISABLE_IMPLIED_SRCA_FMT_SEC1_Base.addr32()),
         12..=19 => Ok(AB0 + SLOTS * MATH + (addr - 12)),
         28..=35 => Ok(DST0 + SLOTS * MATH + (addr - 28)),
         _ => Err(quasar_shape("a `ThreadConfig` word with no Quasar counterpart")),
