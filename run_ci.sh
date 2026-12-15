@@ -1,6 +1,7 @@
 #!/usr/bin/env bash
 # Download the Tenstorrent ttsim simulators and run the full test suite on the
-# Blackhole simulator and on the Quasar simulator.
+# Blackhole simulator and on the Quasar simulator, plus the C examples in
+# examples/ (built against the release library) on each sim.
 #
 #   ./run_ci.sh                 # download (if missing), then both suites
 #   ONLY=blackhole ./run_ci.sh  # one sim only (blackhole|quasar)
@@ -63,6 +64,45 @@ fetch() { # <dest> <url>
 fetch "$SIM_DIR/blackhole/libttsim_bh.so"  "$BASE/libttsim_bh.so"  || exit 1
 fetch "$SIM_DIR/quasar/libttsim_qsr.so"    "$BASE/libttsim_qsr.so" || exit 1
 
+# The C examples in examples/ are consumers, not cargo tests: build the
+# release library once, compile each against its generated header, and run
+# every binary on each sim below (they dlopen the library and exit nonzero
+# on any mismatch).
+if ! cargo build --release --lib; then
+    echo "run_ci: cargo build --release --lib FAILED" >&2
+    exit 1
+fi
+HEADER_DIR=$(dirname "$(find target/release -name skamandros.h -print -quit)")
+mkdir -p target/examples-ci
+for src in examples/*.c; do
+    name=$(basename "$src" .c)
+    if ! gcc -O1 -I"$HEADER_DIR" "$src" -o "target/examples-ci/$name" -ldl; then
+        echo "run_ci: compiling example $name FAILED" >&2
+        exit 1
+    fi
+done
+echo "examples: built $(ls target/examples-ci | tr '\n' ' ')"
+
+run_examples() { # <name> <sim-lib>
+    local name="$1" lib="$2"
+    echo "=== ${name} examples: TT_METAL_SIMULATOR=$lib ==="
+    local status=0
+    for bin in target/examples-ci/*; do
+        env -u TT_HARDWARE TT_METAL_SIMULATOR="$lib" LD_LIBRARY_PATH="$PWD/target/release" timeout 300 "$bin"
+        rc=$?
+        if [[ $rc -ne 0 ]]; then
+            echo "examples: $(basename "$bin") FAILED (exit $rc)"
+            status=1
+        fi
+    done
+    if [[ $status -eq 0 ]]; then
+        echo "=== ${name} examples: PASS ==="
+    else
+        echo "=== ${name} examples: FAIL ==="
+    fi
+    return $status
+}
+
 run_suite() { # <name> <sim-lib>
     local name="$1" lib="$2"
     echo "=== ${name} sim: TT_METAL_SIMULATOR=$lib ==="
@@ -83,9 +123,11 @@ run_suite() { # <name> <sim-lib>
 failures=0
 if [[ -z "$ONLY" || "$ONLY" == "blackhole" ]]; then
     run_suite blackhole "$SIM_DIR/blackhole/libttsim_bh.so" || failures=$((failures + 1))
+    run_examples blackhole "$SIM_DIR/blackhole/libttsim_bh.so" || failures=$((failures + 1))
 fi
 if [[ -z "$ONLY" || "$ONLY" == "quasar" ]]; then
     run_suite quasar "$SIM_DIR/quasar/libttsim_qsr.so" || failures=$((failures + 1))
+    run_examples quasar "$SIM_DIR/quasar/libttsim_qsr.so" || failures=$((failures + 1))
 fi
 
 if [[ $failures -ne 0 ]]; then

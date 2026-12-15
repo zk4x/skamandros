@@ -22,7 +22,6 @@
 
 /* One tile in, one tile out, negated. */
 static const char PROGRAM[] =
-    "version 9\n"
     "grid 1,1\n"
     "%in = param f32 1024\n"
     "%out = param f32 1024\n"
@@ -35,7 +34,7 @@ typedef ttStatus (*init_fn)(char **err);
 typedef ttStatus (*release_fn)(char **err);
 typedef ttStatus (*compile_fn)(const char *text, size_t len, ttModule **out, char **err);
 typedef ttStatus (*unload_fn)(ttModule *module, char **err);
-typedef ttStatus (*alloc_fn)(size_t bytes, uint64_t *addr, char **err);
+typedef ttStatus (*alloc_fn)(size_t bytes, size_t page, uint64_t *addr, char **err);
 typedef ttStatus (*h2d_fn)(uint64_t dst, const uint8_t *src, size_t len, char **err);
 typedef ttStatus (*launch_fn)(ttModule *module, const uint64_t *params, size_t nparams, char **err);
 typedef void (*free_fn)(void *ptr);
@@ -93,8 +92,8 @@ int main(void) {
 
     uint64_t input = 0;
     uint64_t output = 0;
-    check(alloc(sizeof(float) * 1024, &input, &err), err, "ttMemAlloc(input)", tt_free);
-    check(alloc(sizeof(float) * 1024, &output, &err), err, "ttMemAlloc(output)", tt_free);
+    check(alloc(sizeof(float) * 1024, 4096, &input, &err), err, "ttMemAlloc(input)", tt_free);
+    check(alloc(sizeof(float) * 1024, 4096, &output, &err), err, "ttMemAlloc(output)", tt_free);
 
     float data[1024];
     for (int i = 0; i < 1024; i++) {

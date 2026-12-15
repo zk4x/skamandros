@@ -22,13 +22,12 @@
 
 /* `%a` and `%b` are the two 32x32 operands, `%out` the product. */
 static const char PROGRAM[] =
-    "version 9\n"
     "grid 1,1\n"
-    "%pa = param f32 1024\n"
-    "%pb = param f32 1024\n"
+    "%pa = param tf32 1024\n"
+    "%pb = param tf32 1024\n"
     "%out = param f32 1024\n"
-    "%ba = buffer f32 32,32\n"
-    "%bb = buffer f32 32,32\n"
+    "%ba = buffer tf32 32,32\n"
+    "%bb = buffer tf32 32,32\n"
     "%bo = buffer f32 32,32\n"
     "copy 32,32 %ba [0] = %pa [0]\n"
     "copy 32,32 %bb [0] = %pb [0]\n"
@@ -46,7 +45,7 @@ typedef ttStatus (*init_fn)(char **err);
 typedef ttStatus (*release_fn)(char **err);
 typedef ttStatus (*compile_fn)(const char *text, size_t len, ttModule **out, char **err);
 typedef ttStatus (*unload_fn)(ttModule *module, char **err);
-typedef ttStatus (*alloc_fn)(size_t bytes, uint64_t *addr, char **err);
+typedef ttStatus (*alloc_fn)(size_t bytes, size_t page, uint64_t *addr, char **err);
 typedef ttStatus (*h2d_fn)(uint64_t dst, const uint8_t *src, size_t len, char **err);
 typedef ttStatus (*launch_fn)(ttModule *module, const uint64_t *params, size_t nparams, char **err);
 typedef void (*free_fn)(void *ptr);
@@ -105,9 +104,9 @@ int main(void) {
     uint64_t a = 0;
     uint64_t b = 0;
     uint64_t out = 0;
-    check(alloc(sizeof(float) * 1024, &a, &err), err, "ttMemAlloc(a)", tt_free);
-    check(alloc(sizeof(float) * 1024, &b, &err), err, "ttMemAlloc(b)", tt_free);
-    check(alloc(sizeof(float) * 1024, &out, &err), err, "ttMemAlloc(out)", tt_free);
+    check(alloc(sizeof(float) * 1024, 4096, &a, &err), err, "ttMemAlloc(a)", tt_free);
+    check(alloc(sizeof(float) * 1024, 4096, &b, &err), err, "ttMemAlloc(b)", tt_free);
+    check(alloc(sizeof(float) * 1024, 4096, &out, &err), err, "ttMemAlloc(out)", tt_free);
 
     /* Small integers: TF32 reads them exactly. */
     float a_data[1024];
