@@ -2686,7 +2686,11 @@ fn lower_with(k: &Kernel, data_base: u32, target: Target) -> Result<Kernel, ttSt
                 // `_llk_math_matmul_init_`, once per block, immediately before
                 // it (`llk_math_matmul.h:866`).
                 matmul_config(&mut m, b_transpose, dt_a.is_packed() && dt_b.is_packed())?;
-                if !programmed {
+                // Quasar has no MOP template programming on this path: its tile
+                // bodies emit the recorded sequences directly (see
+                // `matmul_tile_mop`), so the Blackhole configurators — pure
+                // `Replay` recording against BH template words — never run.
+                if !programmed && m.target == Target::Blackhole {
                     // The two templates are programmed once, at the head of
                     // the program, and never inside a loop again: `MopCfg` is
                     // write-only state the expander samples during an

@@ -3619,6 +3619,11 @@ fn quasar_compare_value(
 
 fn quasar_math_op(op: &Op, row_delta: u32, section: &mut Option<DstId>, out: &mut Stream) -> Result<(), ttStatus> {
     match op.clone() {
+        Op::SetDstTarget { reg } => {
+            // The section mechanism: writes the Sec1 dest-target word, the
+            // same register every row-naming op here routes through.
+            quasar_section(out, section, reg)?;
+        }
         Op::Sfpload { lreg, reg, at, dtype } => {
             quasar_section(out, section, reg)?;
             out.push(
