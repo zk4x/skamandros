@@ -12545,3 +12545,13 @@ lines in `lower.rs`): the lane sequences themselves are distinct ops and
 stay. Datum: coverage suite 20/20 on the simulator. The device.rs poll-loop
 unification was considered and dropped by the owner (the four waits differ
 enough that the saving did not justify it).
+
+Quasar sim launch works mechanically (2026-12-15): a_block_of_pages_is_read_in_channel_runs
+now launches and completes on libttsim_qsr.so (values still wrong, see below).
+Fixes: arch-neutral Module::reader/writer/setup/is_empty (blackhole() panicked on
+Quasar modules at launch/upload); upload_module no-ops for Quasar (no DRAM record);
+quasar stub + TRISC images seed sp (Quasar sim starts harts with sp=0; reader's first
+spill store hit addr -4); emit_request_quasar tile coordinate LoadArg used byte offset
+12 instead of ARG_TILE*4=48, so dest_coord read endpoints[3] (=0) and the sim refused
+the issue. Remaining: page 0 reads page 7's data on Quasar (channel mapping), and
+matmul programs still refuse TT_ERROR_UNSUPPORTED (no Quasar MOP lowering yet).

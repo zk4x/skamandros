@@ -196,6 +196,44 @@ impl Module {
         }
     }
 
+    /// The inbound mover's program, whichever architecture compiled it.
+    pub fn reader(&self) -> &[u32] {
+        match &self.programs {
+            ModulePrograms::Blackhole(p) => &p.reader,
+            ModulePrograms::Quasar(p) => &p.reader,
+        }
+    }
+
+    /// The outbound mover's program, whichever architecture compiled it.
+    pub fn writer(&self) -> &[u32] {
+        match &self.programs {
+            ModulePrograms::Blackhole(p) => &p.writer,
+            ModulePrograms::Quasar(p) => &p.writer,
+        }
+    }
+
+    /// The setup program: Blackhole's semaphore-seeding program, empty on
+    /// Quasar (its harts are staged per launch by `quasar_launch`).
+    pub fn setup(&self) -> &[u32] {
+        static EMPTY: &[u32] = &[];
+        match &self.programs {
+            ModulePrograms::Blackhole(p) => &p.setup,
+            ModulePrograms::Quasar(_) => EMPTY,
+        }
+    }
+
+    /// Whether no program of this module would run anything.
+    pub fn is_empty(&self) -> bool {
+        match &self.programs {
+            ModulePrograms::Blackhole(p) => {
+                p.reader.is_empty() && p.writer.is_empty() && p.cores.iter().all(Vec::is_empty)
+            }
+            ModulePrograms::Quasar(p) => {
+                p.reader.is_empty() && p.writer.is_empty() && p.unpack.is_empty() && p.math.is_empty() && p.pack.is_empty()
+            }
+        }
+    }
+
     /// The Quasar programs
     pub fn quasar(&self) -> &QuasarProgram {
         match &self.programs {

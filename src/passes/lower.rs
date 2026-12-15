@@ -8755,7 +8755,9 @@ fn emit_request_quasar(
     // and here on demand, because the staging below already holds every register
     // the pool has.
     let me = reg::T3;
-    ops.push(Op::LoadArg { reg: me, arg: 12 });
+    // `LoadArg`'s offset is in bytes; `ARG_TILE` is the word index of this
+    // tile's coordinate in the argument block (12 words in).
+    ops.push(Op::LoadArg { reg: me, arg: (crate::passes::mover::ARG_TILE * 4) as i32 });
     // The remote end carries the coordinate that names its tile; the local end
     // carries this one.
     let (src_addr, src_coord, dst_addr, dst_coord) = if inbound { (lo, hi, page, me) } else { (page, me, lo, hi) };

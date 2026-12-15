@@ -175,14 +175,32 @@ fn quasar_image(hart: u8) -> u32 {
 /// and `quasar_start_at` points that word here. `mhartid` (CSR 0xF14) is the
 /// only thing that tells the eight movers apart, and the simulator was measured
 /// to return 0..=7 there.
+/// Where the movers' stacks sit: one 4 KiB slot per hart above the images
+/// (`QUASAR_IMAGE_BASE + 8 * QUASAR_IMAGE_STRIDE = 0x3E_0000`).
+///
+/// A mover hart starts with `sp` zero on the Quasar simulator (measured
+/// 2026-12-15: the reader's first spill store lands at addr −4), and no
+/// firmware runs to seed it as Blackhole's does, so the stub points `sp` at
+/// the top of the hart's slot before jumping to the image. The TRISC slots
+/// follow the movers', one per trisc of engine 0.
+const QUASAR_STACK_BASE: u32 = 0x3E_0000;
+const QUASAR_TRISC_STACK_BASE: u32 = QUASAR_STACK_BASE + 8 * 0x1000;
+
 fn quasar_stub(args: u32) -> Vec<u32> {
     use crate::riscv::reg;
     let base = QUASAR_IMAGE_BASE >> 12;
-    let mut words = Vec::with_capacity(6);
+    let mut words = Vec::with_capacity(11);
     words.push(crate::riscv::csrr(reg::T0, crate::riscv::MHARTID));
+    // Keep the hart id in t2 for the stack slot, then scale t0 to the image.
+    words.push(crate::riscv::addi(reg::T2, reg::T0, 0));
     words.push(crate::riscv::slli(reg::T0, reg::T0, QUASAR_IMAGE_STRIDE.trailing_zeros()));
     words.push(crate::riscv::lui(reg::T1, base));
     words.push(crate::riscv::add(reg::T0, reg::T0, reg::T1));
+    // `sp = QUASAR_STACK_BASE + hart * 0x1000 + 0xf00` (top of the slot).
+    words.push(crate::riscv::slli(reg::T2, reg::T2, 12));
+    words.push(crate::riscv::lui(reg::T1, QUASAR_STACK_BASE >> 12));
+    words.push(crate::riscv::add(reg::SP, reg::T1, reg::T2));
+    words.push(crate::riscv::addi(reg::SP, reg::SP, 0xF00));
     // `li a0, args`: the argument block, as the launch's `a0` on every other
     // chip would carry it.
     let high = args.wrapping_add(0x800) >> 12;
@@ -315,7 +333,7 @@ fn quasar_launch(device: &mut Device, module: &Module, params: &[u64], grid: [u3
             }
             let core = Core::Math { engine: 0, trisc };
             let at = QUASAR_COMPUTE_BASE + QUASAR_TRISC_IMAGE_STRIDE * u32::from(trisc);
-            let image = quasar_compute_image(words, module.program_area);
+            let image = quasar_compute_image(words, module.program_area, QUASAR_TRISC_STACK_BASE + 0x1000 * u32::from(trisc) + 0xF00);
             if 4 * image.len() as u32 > QUASAR_TRISC_IMAGE_STRIDE {
                 refuse!(
                     ttStatus::TT_ERROR_PROGRAM_AREA_SIZE,
@@ -370,13 +388,18 @@ fn quasar_launch(device: &mut Device, module: &Module, params: &[u64], grid: [u3
 /// TRISC has no supplier for, so the image starts with `li a0, args`. Its
 /// trailing `ret` becomes a park for the same reason it does for a mover: no
 /// executor calls this hart.
-fn quasar_compute_image(words: &[u32], args: u32) -> Vec<u32> {
+fn quasar_compute_image(words: &[u32], args: u32, stack: u32) -> Vec<u32> {
     use crate::riscv::reg;
     let high = args.wrapping_add(0x800) >> 12;
     let low = args as i32 - ((high as i32) << 12);
-    let mut image = Vec::with_capacity(words.len() + 4);
+    let mut image = Vec::with_capacity(words.len() + 6);
     image.push(crate::riscv::lui(reg::A0, high));
     image.push(crate::riscv::addi(reg::A0, reg::A0, low));
+    // A TRISC hart also starts with `sp` zero here (see `QUASAR_STACK_BASE`).
+    let high = stack.wrapping_add(0x800) >> 12;
+    let low = stack as i32 - ((high as i32) << 12);
+    image.push(crate::riscv::lui(reg::SP, high));
+    image.push(crate::riscv::addi(reg::SP, reg::SP, low));
     image.extend_from_slice(words);
     if image.last() == Some(&crate::riscv::ret()) {
         image.pop();
@@ -466,9 +489,9 @@ fn endpoint_of(tile: NocCoord) -> u32 {
 /// not depend on where a launch stages the programs.
 pub(crate) fn program_l1_offsets(module: &Module, cores: &[Vec<u32>; 3]) -> Result<[u32; 6], ttStatus> {
     let sizes = [
-        module.blackhole().reader.len(),
-        module.blackhole().writer.len(),
-        module.blackhole().setup.len(),
+        module.reader().len(),
+        module.writer().len(),
+        module.setup().len(),
         cores[0].len(),
         cores[1].len(),
         cores[2].len(),
@@ -602,10 +625,7 @@ pub fn launch(module: &Module, params: &[u64]) -> Result<(), ttStatus> {
         );
     }
     let grid = resolve_grid(module, params)?;
-    if module.blackhole().reader.is_empty()
-        && module.blackhole().writer.is_empty()
-        && module.blackhole().cores.iter().all(Vec::is_empty)
-    {
+    if module.is_empty() {
         refuse!(
             ttStatus::TT_ERROR_UNSUPPORTED,
             "the module has no reader, no writer and no compute program, so there is nothing to launch"
@@ -827,6 +847,11 @@ pub fn begin(device: &mut Device, module: &Module, params: &[u64], grid: [u32; 2
 /// does not write DRAM. The record and its address therefore exist before the
 /// first launch, and the launch path's `program_record` only looks it up.
 pub fn upload_module(module: &Module) -> Result<(), ttStatus> {
+    // Quasar has no dispatcher or DRAM program record: `quasar_launch` stages
+    // the images host-side per launch, so there is nothing to upload here.
+    if matches!(module.programs, crate::module::ModulePrograms::Quasar(_)) {
+        return Ok(());
+    }
     with_device(|device| {
         let cores = if device.is_simulated() {
             &module.blackhole().cores
@@ -1173,10 +1198,10 @@ fn run_begin(device: &mut Device, module: &Module, params: &[u64], grid: [u32; 2
     // Which processors the launch starts. Only RISCV B reads it: it starts the
     // reader's and the writer's cores and the three Tensors threads itself.
     let mut enables = 0u32;
-    if !module.blackhole().reader.is_empty() {
+    if !module.reader().is_empty() {
         enables |= mailbox::launch::ENABLE_B;
     }
-    if !module.blackhole().writer.is_empty() {
+    if !module.writer().is_empty() {
         enables |= mailbox::launch::ENABLE_NC;
     }
     for (thread, words) in cores.iter().enumerate() {
@@ -1207,8 +1232,8 @@ fn run_begin(device: &mut Device, module: &Module, params: &[u64], grid: [u32; 2
             module.iface,
             iface_pristine(module),
             args_words,
-            module.blackhole().reader.len(),
-            module.blackhole().writer.len(),
+            module.reader().len(),
+            module.writer().len(),
             module.blackhole().cores.iter().map(Vec::len).collect::<Vec<_>>(),
             module.program_end,
         );
@@ -1383,9 +1408,9 @@ fn run_begin(device: &mut Device, module: &Module, params: &[u64], grid: [u32; 2
     // a pc window is read without grepping the instruction word.
     if crate::passes::debug::debug_at(crate::passes::debug::DEBUG_RAW) {
         let lengths = [
-            module.blackhole().reader.len(),
-            module.blackhole().writer.len(),
-            module.blackhole().setup.len(),
+            module.reader().len(),
+            module.writer().len(),
+            module.setup().len(),
             cores[0].len(),
             cores[1].len(),
             cores[2].len(),
@@ -1400,9 +1425,9 @@ fn run_begin(device: &mut Device, module: &Module, params: &[u64], grid: [u32; 2
     timing.add("slot plan", mark);
     // The dense staging area must end before the data arena.
     let packed = crate::device::packed_programs(&[
-        module.blackhole().reader.len(),
-        module.blackhole().writer.len(),
-        module.blackhole().setup.len(),
+        module.reader().len(),
+        module.writer().len(),
+        module.setup().len(),
         cores[0].len(),
         cores[1].len(),
         cores[2].len(),
@@ -1661,19 +1686,19 @@ fn run_begin(device: &mut Device, module: &Module, params: &[u64], grid: [u32; 2
         // once and starts the enabled cores itself; the reader on B and the
         // writer on NC therefore run with the compute cores, not before or
         // after them.
-        if !module.blackhole().reader.is_empty() {
+        if !module.reader().is_empty() {
             device.prepare(
                 mailbox::launch::Mailbox::b(),
                 slots[SLOT_READER as usize],
-                module.blackhole().reader.len() as u32,
+                module.reader().len() as u32,
                 reader_at,
             )?;
         }
-        if !module.blackhole().writer.is_empty() {
+        if !module.writer().is_empty() {
             device.prepare(
                 mailbox::launch::Mailbox::nc(),
                 slots[SLOT_WRITER as usize],
-                module.blackhole().writer.len() as u32,
+                module.writer().len() as u32,
                 writer_at,
             )?;
         }
@@ -1688,10 +1713,10 @@ fn run_begin(device: &mut Device, module: &Module, params: &[u64], grid: [u32; 2
         // dispatcher never rewrites it, so a tile started over the NoC runs the
         // same message the host staged.
         let mb = mailbox::launch::Mailbox::b();
-        let (text, words) = if module.blackhole().reader.is_empty() {
+        let (text, words) = if module.reader().is_empty() {
             (0, 0)
         } else {
-            (slots[SLOT_READER as usize], module.blackhole().reader.len() as u32)
+            (slots[SLOT_READER as usize], module.reader().len() as u32)
         };
         device.prepare(mb, text, words, reader_at)?;
         device.stage_words(mb.enables(), &[enables])?;
