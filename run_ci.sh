@@ -31,13 +31,11 @@ fetch() { # <dest> <url>
     mv "$dest.tmp" "$dest"
 }
 
-# The simulator reads soc_descriptor.yaml from beside the library; the release
-# ships only the .so, so the vendored descriptors ride along (the BH grid and
-# the Quasar 8x4 grid this repo measured, vendor/quasar/soc_descriptor.yaml).
+# The release libraries are self-contained (measured 2026-12-15: both suites'
+# smoke tests pass with only the .so in the sim dir, no soc_descriptor.yaml
+# beside it), so the sim dir holds exactly the two downloaded libraries.
 fetch "$SIM_DIR/blackhole/libttsim_bh.so"  "$BASE/libttsim_bh.so"  || exit 1
 fetch "$SIM_DIR/quasar/libttsim_qsr.so"    "$BASE/libttsim_qsr.so" || exit 1
-cp -n vendor/soc_descriptor.yaml       "$SIM_DIR/blackhole/soc_descriptor.yaml" 2>/dev/null || true
-cp -n vendor/quasar/soc_descriptor.yaml "$SIM_DIR/quasar/soc_descriptor.yaml"  2>/dev/null || true
 
 run_suite() { # <name> <sim-lib>
     local name="$1" lib="$2"
