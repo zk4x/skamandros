@@ -13564,3 +13564,17 @@ Correction to the playbook above: on hardware the panic path reads
 nothing beyond the panic code word itself (no dump-block/result reads
 after a wedge — the code's packed kind/site/residues are the whole
 diagnosis). Dump-record reads remain simulator-only.
+
+### Mover-path freed-handle refusal code (2026-12-15)
+
+`freed_bytes_come_back_and_misuse_is_refused` failed on card only:
+`ttMemcpyH2D` to a freed handle returned `TT_ERROR_ARGUMENT` (1), expected
+`TT_ERROR_DRAM_RANGE` (120). Root cause: two paths to the same refusal —
+the window path (`dram_write_interleaved`) returns DRAM_RANGE, the mover
+DMA path (`mover_write_interleaved`, taken on card for ≥`MOVER_MIN`
+transfers before any launch) returned ARGUMENT. Sim never takes the mover
+path (`admits()` is false when simulated), so sim was blind. Both mover
+refusals (read and write) now return DRAM_RANGE, matching the window
+paths. The class lesson: any validation reachable by two paths must
+return one code from one place — the paths share `interleaved_at`, so
+the refusal belongs with the lookup, not each caller.

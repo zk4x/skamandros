@@ -159,7 +159,7 @@ impl Device {
             Some(layout) => (layout.page as usize, u64::from(layout.base)),
             None => {
                 refuse!(
-                    ttStatus::TT_ERROR_ARGUMENT,
+                    ttStatus::TT_ERROR_DRAM_RANGE,
                     "mover_write_interleaved: handle {handle:#x} is not a live interleaved DRAM allocation (freed handles name nothing)"
                 );
             }
@@ -275,7 +275,7 @@ impl Device {
             Some(layout) => (layout.page as usize, u64::from(layout.base)),
             None => {
                 refuse!(
-                    ttStatus::TT_ERROR_ARGUMENT,
+                    ttStatus::TT_ERROR_DRAM_RANGE,
                     "mover_read_interleaved: handle {handle:#x} is not a live interleaved DRAM allocation (freed handles name nothing)"
                 );
             }
