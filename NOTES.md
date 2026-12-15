@@ -12756,3 +12756,12 @@ acc2x2 single-kblock datum (2026-12-15): K=32 variant (a_k=1, no reload)
 still garbles (16,0) on card (1.8e33), sim exact. Corruption is in first-math
 reads of bank1 (row1) for bf16; bf8 corrupts odd-j reads of bank0. Stale
 mantissas vary with card history; bf8 exponent tracks Aexp+124 exactly.
+
+bf8 raw-storage hypotheses (2026-12-15): ttsim HYP20 (per-bank exp regs),
+21 (shared per file), 22 (cross-file bank select) all pass bf8+gate+acc in
+sim — raw storage with exp-at-read is equivalent for this stream because
+unpack writes always precede reads in sim order. Silicon datum corruption
+(stale mantissa x 2^(Aexp+124) on odd tiles) is not reproduced by any
+storage/adj/bank/phase variant tried (HYP1-22). Remaining: silicon datum
+readout (MOVB2D dump stalls on cleared valid by design) or tt-metal
+reference execution (UMD board skew).
