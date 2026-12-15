@@ -12592,3 +12592,9 @@ Quasar debugging improvements + loop fixes (2026-12-15):
   SFP_STOCH_RND with lreg_b=LREG_ZERO (sim refuses 0, BH sim refuses nonzero).
   Remaining: i32 mod off by one at element 2 (div/rem lane sequence accuracy
   vs SFPNONLINEAR seed or stoch-rnd rounding mode), Src UNPACR stall (open).
+
+i32 mod on Quasar (2026-12-15): compiles and runs after SFPNONLINEAR/SFPMUL24/
+SFP_STOCH_RND emission, values off: `%y = mod %x %c` element 2 got -1 want -2
+(-17 % 3); a second Newton step moved the failure to element 1 (sign), reverted.
+BH passes both ways. Suspect seed accuracy of SFPNONLINEAR vs SFPARECIP feeding
+the exman quotient extraction; needs lane-level trace vs BH sim.
