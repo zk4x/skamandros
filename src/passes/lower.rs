@@ -7754,6 +7754,10 @@ fn emit_mcast_request(ops: &mut Vec<Op>, pool: &mut Pool, sbase: u8, src: u8, de
     let word = pool.take()?;
     ops.push(Op::li(word, 0));
     ops.push(Op::sw(word, reg::T5, initiator::PACKET_TAG as i32));
+    // `NOC_BRCST_EXCLUDE` = 0 before every multicast (`noc.c:238-241`): the
+    // register persists across launches, and a nonzero mask prunes receivers
+    // from the tree. We never write it elsewhere, so zero it here, every time.
+    ops.push(Op::sw(reg::ZERO, reg::T5, initiator::BRCST_EXCLUDE as i32));
     for (value, at) in [
         (ctrl, initiator::CTRL),
         (len, initiator::AT_LEN_BE),
