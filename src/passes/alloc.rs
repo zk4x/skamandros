@@ -1036,12 +1036,18 @@ fn dst_segments(m: &Kernel, recorded: &[bool]) -> (BTreeMap<usize, Segment>, Vec
                     vec![(reg, true)]
                 }
             }
-            Op::ZeroaccAll => {
-                // `CLR_ALL` writes every bank slot; every sectioned virtual
-                // register has a producer here even when the clear names none.
-                let all: Vec<(DstId, bool)> =
-                    m.dsts.iter().filter(|(_, info)| info.section != 0).map(|(reg, _)| (reg, true)).collect();
-                if all.is_empty() { dst_touches(op) } else { all }
+            Op::ZeroaccAll { reg } => {
+                // `CLR_ALL` writes every bank slot; for liveness only the
+                // filled region's section matters — touching every sectioned
+                // register would stretch unrelated values' live ranges back
+                // to the clear and exhaust the bank (measured on the spill
+                // program: a second accumulator's slots occupied from op 0).
+                let section = m.dsts.get(reg).map(|info| info.section).unwrap_or(0);
+                if section != 0 {
+                    m.dsts.iter().filter(|(_, info)| info.section == section).map(|(reg, _)| (reg, true)).collect()
+                } else {
+                    vec![(reg, true)]
+                }
             }
             _ => dst_touches(op),
         };
