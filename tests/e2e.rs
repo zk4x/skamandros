@@ -5733,7 +5733,11 @@ copy 32,32 %out [0] = %bo [0]
     for (name, trips, dtype, a, b) in cases {
         let text = program(trips, dtype);
         eprintln!("--- {name} program ---\n{text}--- end ---");
-        let want: Vec<f32> = (0..1024).map(|i| (0..trips).map(|t| tile_matmul(&a[t], &b[t])[i]).sum()).collect();
+        // One full product per trip, summed elementwise: computing the
+        // 32x32x32 matmul per output element (1024 redundant full products
+        // per trip) dominated this test's wall time.
+        let products: Vec<Vec<f32>> = (0..trips).map(|t| tile_matmul(&a[t], &b[t])).collect();
+        let want: Vec<f32> = (0..1024).map(|i| products.iter().map(|p| p[i]).sum()).collect();
         let mut pa = Vec::new();
         let mut pb = Vec::new();
         for t in 0..trips {
