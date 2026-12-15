@@ -14067,3 +14067,90 @@ also 2 blocks, so the hiding must come from read issue order), and
 block-MOP math template efficiency (ours still runs 16 math MOPs per
 block, tt-metal's `_llk_math_matmul_` per tile too — the machinery is
 the same, the latency hiding is not understood yet).
+
+### Quasar `Trnspsrcb`: STOPPED — Quasar has no equivalent transpose-move instruction (2026-12-15)
+
+The `Trnspsrcb` slice was ordered as "implement the Quasar arm following
+tt-llk verbatim; if Quasar has no equivalent transpose-move instruction,
+STOP and report the conflict". The stop condition fired: **no Quasar arm
+exists to write**, and the fix is a lowering change in a forbidden file.
+No code was edited this turn.
+
+**Refusal site.** `Op::Trnspsrcb` is minted on `Core::Math` in exactly two
+functions: `transpose_dst` (lower.rs:3521, :3536 — the f32 `transpose`
+lowering, lower.rs:2351) and the row-reduce BH arm (lower.rs:2944, :2959).
+On Quasar the op reaches `quasar_math_op`'s catch-all (encode.rs:4389 →
+`quasar_unsupported`, encode.rs:3012-3017): "no Quasar lowering for
+Trnspsrcb". The BH arm is `encode_math_op`'s bare `encode::trnspsrcb()`
+(encode.rs:2233-2235; tt-isa `isa/blackhole.rs:3796`, def `:732-741` —
+itself marked UNVERIFIED, a Wormhole hypothesis page). The instruction is
+`TRNSPSRCB`, op_binary 0x16, "XY transpose SRCB main registers
+rows[16:32]" (`tt_llk_blackhole/instructions/assembly.yaml:655-662`).
+
+**tt-llk quasar has no TRNSPSRCB.** The entry is commented out in
+`tt_llk_quasar/instructions/assembly.yaml:986-987`: "This instruction was
+deprecated and replaced by the MOVD2B + transpose instruction". tt-isa's
+`isa/quasar.rs` has no `TRNSPSRCB` def and no `trnspsrcb()` encoder —
+there is no word for an arm to encode. The tree already records the fact
+at the row-reduce split (lower.rs:2914-2915, `Target::Quasar` arm):
+"Quasar has no `TRNSPSRCB`, the transpose is `MOVD2B`'s own bit".
+
+**The Quasar equivalent is a field, not an instruction.** Quasar's
+`MOVD2B` carries a 1-bit `transpose` field at bit 11 ("Indicates the data
+should be transposed when writing into srcB. SrcB address must be aligned
+to face", `tt_llk_quasar/instructions/assembly.yaml` MOVD2B); Blackhole's
+`MOVD2B` has no such field (its fields are dst/instr_mod/addr_mode/src,
+`tt_llk_blackhole/instructions/assembly.yaml`). A standalone
+`Op::Trnspsrcb` (no fields) cannot be translated into it at the encoder
+level: the encoder is per-op, and the transpose-on-write is a different
+instruction's operand. A no-op arm would silently produce untransposed
+values — forbidden.
+
+**The sequence conflict.** `transpose_dst` (lower.rs:3493-3554) is a
+verbatim transcription of Blackhole's `transpose_dest_32b<false>` (its
+comment cites `llk_math_transpose_dest.h:35-142` — the BH file):
+`DISABLE_IMPLIED_SRCA_FMT` toggle (:41/:140), manual `SrcA` format
+switches (:48/:54), `TRNSPSRCB` inside the replay buffer (BH
+`llk_math_transpose_dest.h:293/:304/:337`), `MOVB2A`/`MOVB2D`/`MOVA2D`
+moves. Quasar's f32 transpose is a structurally different algorithm:
+`_llk_math_transpose_dest_<false, true>`
+(`tt_llk_quasar/llk_lib/llk_math_transpose_dest.h:209-263`) =
+`MOVD2B(TRANSPOSE_ON)` face reads (:49, :63) + `MOVB2D(BCAST_OFF)` face
+writes (:78, :92), with its own addr-mods (:17-39) and replay buffer
+(:124-200); no format switching, no `MOVB2A`, no `DISABLE_IMPLIED`
+toggle (implied formats are always disabled,
+`tt_llk_quasar/llk_lib/llk_math_common.h:197-198`).
+
+**Where the fix belongs, and why it is not this slice's.** The established
+pattern for exactly this divergence is a per-target `match` in the
+lowering, which the row-reduce path already has (lower.rs:2910:
+`Target::Quasar` arm at :2927 emits `movd2b(..., transpose=true, ...)`,
+the `Target::Blackhole` arm at :2943-2944/:2958-2959 emits
+`transpose=false` + `Op::Trnspsrcb`). The encoder's Quasar `Movd2b` arm
+already honors `.transpose()` (encode.rs:4204). Making the three named
+tests pass requires splitting `transpose_dst` by target and emitting
+Quasar's own sequence — a `src/passes/lower.rs` change, which is the main
+agent's active area this week and outside this slice's edit scope.
+
+**Second obstruction, measured and recorded.** Even a correct Quasar
+lowering would not validate on qsr: lower.rs:2922-2926 records "MEASURED
+on qsr: the simulator drops the transpose bit (`ttsim/src/tensix.cpp`,
+`TENSIX_EXECUTE_MOVD2B`), so a row reduce is skipped there rather than
+compared (`tests/e2e.rs`, `quasar_row_reduce_skip`)". The named tests
+compare transposed values on qsr; a MOVD2B-transpose lowering would
+compile and then fail on values there.
+
+**Datums** (qsr sim serial, `SKAM_DEBUG=1`, fresh this turn; no code
+changed, so no census/spot-check was run — the tree is at the committed
+WaitSrcValid slice plus the main agent's `4ffb225c2`/`eecfcc317`):
+- `an_f32_transpose_runs_on_the_simulator`: fail, "no Quasar lowering for
+  Trnspsrcb" (compile-time refusal, 0.02 s).
+- `a_loop_body_whose_last_op_is_a_store_lands_it`: fail, same refusal
+  (0.02 s).
+- `the_recorded_fused_body_is_accepted_e2e`: fail at a DIFFERENT seam —
+  "no Quasar lowering for SetadcxWord { unit: 0, first: 0, count: 1024 }"
+  (e2e.rs:14607, 0.69 s). The main agent's block-MOP commits moved it off
+  the transpose seam onto the unpacker's `SetadcxWord` (emitted by
+  `setadcx_word(unit, 0, TILE_ELEMENTS)`, lower.rs:8770/9145/9219,
+  `llk_unpack_AB_matmul_init_`'s `TT_SETADCXX`); that seam is not this
+  slice's and was not chased.
