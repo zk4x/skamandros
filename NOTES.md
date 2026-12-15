@@ -12908,3 +12908,22 @@ Datums (qsr sim `sims/quasar/libttsim_qsr.so`, bh sim
   is not Quasar-only; the Quasar hunks are `quasar_named_page` + its call
   site in `encode.rs`, and the `matmul_tile_quasar`/`quasar_matmul_config`
   path in `lower.rs`.
+
+Mcast band on card — persistent-state failure (2026-12-15, unresolved):
+Passes on sim always and on card from a clean board (4 consecutive runs);
+fails standalone on card after extended running, across every variant tried
+(SEC6/7 prologue on/off, SFPU AddrMod 0/7, record process-tag on/off,
+open_if callee declaration on/off, SKAM_LAG 0/2, SKAM_DEPTH 1/3,
+linked/fence off, NB/width changes). Failure signature: zero tiles at odd
+output-tile columns on a deterministic per-core set (~50% of cores, all
+rows), identical across runs in a given board state; bf8/acc2x2/acc_k pass
+in the same state. Warm board resets do not clear it (state survives in
+tensix thread/config/L1); a cold/fresh board passes. Suspected class:
+thread-config entries read by mcast streams that the previous programs
+parked and mcast never rewrites — beyond addr-mods (audited clean in
+SKAM_DEBUG) — next step is the full tt-metal hw_configure invariant set
+for math/unpack/pack prologues (DEST_ACCESS_CFG, ALU_FORMAT_SPEC override
+clearance, pack/unpack invariants), verified by a firmware-side dump of
+thread state at generation start (host aperture reads hang — do not retry).
+The computed->constant poisoning (addr-mod persistence) IS fixed by the
+SEC6/7 + AddrMod7 invariants and passes on card.
