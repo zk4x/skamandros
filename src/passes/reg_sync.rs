@@ -451,9 +451,12 @@ fn collect_dsts(kernel: &Kernel, ops: &[(Core, Op)], recorded: &[bool]) -> Resul
             // sections' producers and consumers are derived from these
             // accesses, so a clear that named one slot would leave the rest of
             // its section without a writer.
-            Op::ZeroaccAll => {
-                for (reg, _) in kernel.dsts.iter() {
-                    touched.push((reg, true, at, Some(MathUnit::Matrix)));
+            Op::ZeroaccAll { reg } => {
+                let section = kernel.dsts.get(reg).map(|info| info.section).unwrap_or(0);
+                for (other, info) in kernel.dsts.iter() {
+                    if section == 0 || info.section == section {
+                        touched.push((other, true, at, Some(MathUnit::Matrix)));
+                    }
                 }
             }
             Op::ZeroaccHalf { reg } => {

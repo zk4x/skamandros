@@ -2333,7 +2333,7 @@ fn encode_math_op(op: &Op, row_delta: u32, dst_is_16_bit: bool, out: &mut Stream
                     .map_err(bad_isa)?,
             );
         }
-        Op::ZeroaccAll | Op::ZeroaccHalf { .. } => {
+        Op::ZeroaccAll { .. } | Op::ZeroaccHalf { .. } => {
             // `TTI_ZEROACC(p_zeroacc::CLR_ALL | CLR_HALF,
             // is_fp32_dest_acc_en, 0, ADDR_MOD_1, where)`
             // (`_llk_math_clear_dest_section_`, `llk_math_common.h:129-136`;

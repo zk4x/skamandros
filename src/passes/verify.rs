@@ -555,7 +555,7 @@ pub fn verify(m: &Kernel) -> Result<(), ttStatus> {
                 Op::Increment { .. } | Op::Addi { .. } | Op::NiuReadsFlushed { .. } | Op::NiuWritesFlushed { .. } => {}
                 Op::Incrwc { .. } => {}
                 Op::Setdst { reg } => check_dst(name, at, reg)?,
-                Op::ZeroaccAll | Op::ZeroaccHalf { .. } => {}
+                Op::ZeroaccAll { .. } | Op::ZeroaccHalf { .. } => {}
                 Op::SetDstTarget { reg } => check_dst(name, at, reg)?,
                 Op::SemPost { sem }
                 | Op::SemPostBare { sem }

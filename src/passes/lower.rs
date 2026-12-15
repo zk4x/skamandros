@@ -1718,7 +1718,7 @@ fn lower_with(k: &Kernel, data_base: u32, target: Target) -> Result<Kernel, ttSt
                     // lowering does not count, so it can zero the wrong half
                     // (measured: accumulation across launches on card).
                     let clear = if consecutive && regs.len() * 2 >= slots as usize {
-                        Some(Op::ZeroaccAll)
+                        Some(Op::ZeroaccAll { reg: regs[0] })
                     } else {
                         None
                     };

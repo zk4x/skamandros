@@ -437,8 +437,10 @@ pub enum Op {
     /// `_llk_pack_dest_section_done_`, `llk_pack_common.h:61-80`). One
     /// instruction on the Matrix Unit clears the whole bank, where the
     /// row-by-row `SFPSTORE` sweep of an accumulator fill costs 32 words a
-    /// tile. Only used when the fill's region is the whole bank.
-    ZeroaccAll,
+    /// tile. Only used when the fill's region is the whole bank; `reg` is
+    /// the region's first slot (the clear names no slot in hardware, but
+    /// alloc/reg_sync need the region it fills).
+    ZeroaccAll { reg: DstId },
     /// `ZEROACC` with `CLR_HALF`: the same clear on the active half of a
     /// 16-bit `DstId` (`dest_offset_id % 2` is the `where` operand). Only used
     /// when the fill's region is exactly one half; `reg` is the region's first
