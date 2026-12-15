@@ -678,6 +678,23 @@ fn derive_handshakes(
     let levels = &nest.levels;
     let markers = &nest.markers;
     let exec = &nest.exec;
+    // A wait placed inside an `IfNonZero` branch would run only on the trips
+    // that branch is taken, leaving the matching post undecremented on the
+    // other trips until the semaphore saturates. Move it ahead of every guard
+    // on its role: the guard itself still runs every trip, so the wait runs
+    // once per trip on every path, which is what the post (also hoisted out of
+    // the producer's guards) executes.
+    let hoist_conds = |role: Core, mut at: usize| -> usize {
+        while let Some((start, _, _)) = nest
+            .conditional_ends
+            .iter()
+            .filter(|(start, end, r)| *r == role && *start < at && at <= *end)
+            .max_by_key(|(start, _, _)| *start)
+        {
+            at = *start;
+        }
+        at
+    };
     let mut data: Vec<DataEntry> = Vec::new();
     // A [`SemaphoreEntry`]: a post after the slot's last reader and the take
     // before the same slot's next writer.
@@ -710,7 +727,7 @@ fn derive_handshakes(
                     // stream and needs no semaphore.
                     continue;
                 }
-                let take = hoist_begin(*write_at, first);
+                let take = hoist_conds(reader, hoist_begin(*write_at, first));
                 if let Some(post) = place_post(*write_at, first, take, *writer, reader) {
                     data.push(DataEntry {
                         edge: Edge { producer: *writer, consumer: reader, kind: EdgeKind::Semaphore },
@@ -769,93 +786,111 @@ fn derive_handshakes(
         // and the write that overwrites it is the body's first write.
         for (start, end) in levels {
             let in_body = |a: &Access| *start < a.at && a.at < *end;
-            let first_write = events.iter().find(|a| in_body(a) && a.write);
             let last_read = events.iter().rev().find(|a| in_body(a) && !a.write);
-            let (Some(w), Some(r)) = (first_write, last_read) else {
+            let Some(r) = last_read else {
                 continue;
             };
-            if w.role == r.role {
-                continue;
-            }
-            let edge = Edge { producer: r.role, consumer: w.role, kind: EdgeKind::Wrap };
-            // Count, do not infer. A take and its post must run the same
-            // number of times, and nesting depth is not that number: the
-            // attention band's take sits at depth 1 and its post at depth 2,
-            // and the emitted program balances because the inner loop runs
-            // once per take (card-green, bit-exact at 24 heads). So the check
-            // is the execution count -- the product of the trip counts of the
-            // loops each op sits in, the accounting `sync_cbs`'s balance uses,
-            // with a runtime bound one trip as the deadlock model runs it --
-            // and it is the count, not the shape, that decides.
-            //
-            // The repair is justified by the same count. A take that runs more
-            // often than its post is hoisted out of the innermost body that
-            // holds the take but not the post: the epilogue's extra operand
-            // page kept its take once per K trip against one post per token,
-            // and moving it to the phase boundary made the counts 1 and 1.
-            // Hoisting can only move a take out of a body, never into one, so
-            // a take that still runs fewer times than its post has no outward
-            // repair. It has an inward one: the deepest body holding the post
-            // but not the take is the post's own loop, and the consumer's own
-            // `Loop` marker for that body plus one is the first position in
-            // the consumer's stream that runs once per trip. Re-emitting the
-            // take there pairs the counts trip by trip: with the one semaphore
-            // credit the edge starts with, the k-th take consumes the (k-1)-th
-            // post, so each trip's first write waits for the previous trip's
-            // last drain -- the packed-section semaphore, one trip at a time.
-            // The take sits before the trip's first write, never after it: a
-            // take is a wait before the consumer's next access, and at the
-            // tail it would trail the writes it paces. A take with no such
-            // body, or with no marker of its own (no `DstId` access lands
-            // there), keeps the refusal below, with both counts and nests.
-            let post = post_at(r.at + 1);
-            let mut take = take_at(w.at);
-            // The take must pair with the post *trip by trip*, so it belongs in
-            // the same loop nest. Keying this on the execution counts alone is
-            // wrong for a body that runs once: a take left in an outer body and
-            // a post inside a one-trip inner body count the same, yet the
-            // outer take pairs with a different iteration than the post does
-            // (measured: the 64-token chunk's sub-chunk loop, one trip, was
-            // refused as a Math<->Pack cycle over `sem2`/`sem6`; two trips
-            // happened to be repaired by the count comparison and compiled).
-            // So key on the nest, not the counts: hoist the take out of every
-            // body the post is not in, then move it into the innermost body
-            // that holds the post.
-            while let Some((start, _)) = levels
-                .iter()
-                .filter(|(start, end)| *start < take && take <= *end)
-                .filter(|(start, end)| !(*start < post && post <= *end))
-                .max_by_key(|(start, _)| *start)
-            {
-                take = *start;
-            }
-            let target = levels
-                .iter()
-                .enumerate()
-                .filter(|(_, (start, end))| *start < post && post <= *end)
-                .filter(|(_, (start, end))| !(*start < take && take <= *end))
-                .max_by_key(|(_, (start, _))| *start);
-            if let Some((o, _)) = target {
-                if let Some(marker) = compute_slot(w.role).and_then(|s| markers[o][s]) {
-                    take = take_at(marker + 1);
+            // Every role that writes the section in the body needs its own
+            // wrap wait: a write in one role's conditional branch must still
+            // wait for the previous trip's reader on that path, and the same
+            // section can be written by different roles on different trips
+            // (Math's zero fill on early k blocks and Unpack's reload on the
+            // last one). One semaphore per writer role pairs one post from the
+            // body's last reader with one take on that role per trip.
+            let mut writer_roles: Vec<Core> = Vec::new();
+            for w in events.iter().filter(|a| in_body(a) && a.write) {
+                if w.role != r.role && !writer_roles.contains(&w.role) {
+                    writer_roles.push(w.role);
                 }
             }
-            let take_count = exec[&w.role][take];
-            let post_count = exec[&r.role][post];
+            for role in writer_roles {
+                let w = events.iter().find(|a| in_body(a) && a.write && a.role == role).expect("writer role has a write");
+                let edge = Edge { producer: r.role, consumer: role, kind: EdgeKind::Wrap };
+                // Count, do not infer. A take and its post must run the same
+                // number of times, and nesting depth is not that number: the
+                // attention band's take sits at depth 1 and its post at depth 2,
+                // and the emitted program balances because the inner loop runs
+                // once per take (card-green, bit-exact at 24 heads). So the check
+                // is the execution count -- the product of the trip counts of the
+                // loops each op sits in, the accounting `sync_cbs`'s balance uses,
+                // with a runtime bound one trip as the deadlock model runs it --
+                // and it is the count, not the shape, that decides.
+                //
+                // The repair is justified by the same count. A take that runs more
+                // often than its post is hoisted out of the innermost body that
+                // holds the take but not the post: the epilogue's extra operand
+                // page kept its take once per K trip against one post per token,
+                // and moving it to the phase boundary made the counts 1 and 1.
+                // Hoisting can only move a take out of a body, never into one, so
+                // a take that still runs fewer times than its post has no outward
+                // repair. It has an inward one: the deepest body holding the post
+                // but not the take is the post's own loop, and the consumer's own
+                // `Loop` marker for that body plus one is the first position in
+                // the consumer's stream that runs once per trip. Re-emitting the
+                // take there pairs the counts trip by trip: with the one semaphore
+                // credit the edge starts with, the k-th take consumes the (k-1)-th
+                // post, so each trip's first write waits for the previous trip's
+                // last drain -- the packed-section semaphore, one trip at a time.
+                // The take sits before the trip's first write, never after it: a
+                // take is a wait before the consumer's next access, and at the
+                // tail it would trail the writes it paces. A take with no such
+                // body, or with no marker of its own (no `DstId` access lands
+                // there), keeps the refusal below, with both counts and nests.
+                let post = post_at(r.at + 1);
+                let mut take = take_at(w.at);
+                // The take must pair with the post *trip by trip*, so it belongs in
+                // the same loop nest. Keying this on the execution counts alone is
+                // wrong for a body that runs once: a take left in an outer body and
+                // a post inside a one-trip inner body count the same, yet the
+                // outer take pairs with a different iteration than the post does
+                // (measured: the 64-token chunk's sub-chunk loop, one trip, was
+                // refused as a Math<->Pack cycle over `sem2`/`sem6`; two trips
+                // happened to be repaired by the count comparison and compiled).
+                // So key on the nest, not the counts: hoist the take out of every
+                // body the post is not in, then move it into the innermost body
+                // that holds the post.
+                while let Some((start, _)) = levels
+                    .iter()
+                    .filter(|(start, end)| *start < take && take <= *end)
+                    .filter(|(start, end)| !(*start < post && post <= *end))
+                    .max_by_key(|(start, _)| *start)
+                {
+                    take = *start;
+                }
+                let target = levels
+                    .iter()
+                    .enumerate()
+                    .filter(|(_, (start, end))| *start < post && post <= *end)
+                    .filter(|(_, (start, end))| !(*start < take && take <= *end))
+                    .max_by_key(|(_, (start, _))| *start);
+                if let Some((o, _)) = target {
+                    if let Some(marker) = compute_slot(w.role).and_then(|s| markers[o][s]) {
+                        take = take_at(marker + 1);
+                    }
+                }
+                // A write inside an `IfNonZero` guard runs only on the trips
+                // its branch is taken. The wrap wait must still run on every
+                // trip of the loop, or the undecremented posts from skipped
+                // trips saturate the semaphore and stall the producer; hoist
+                // the take ahead of the outermost guard on its role.
+                take = hoist_conds(role, take);
+                let take_count = exec[&w.role][take];
+                let post_count = exec[&r.role][post];
 
-            if take_count != post_count {
-                let nests = |at: usize| -> Vec<(usize, usize)> {
-                    levels.iter().filter(|(start, end)| *start < at && at <= *end).copied().collect()
-                };
-                return Err(crate::status::internal_bug(format_args!(
-                    "reg_sync: a Wrap take runs {take_count} time(s) at {take} and its post runs {post_count} time(s) at {post}, so their counts differ and the semaphore cannot balance; the take's loops are {:?} and the post's are {:?} ({edge:?}, read at {}, write at {})",
-                    nests(take),
-                    nests(post),
-                    r.at,
-                    w.at
-                )));
+                if take_count != post_count {
+                    let nests = |at: usize| -> Vec<(usize, usize)> {
+                        levels.iter().filter(|(start, end)| *start < at && at <= *end).copied().collect()
+                    };
+                    return Err(crate::status::internal_bug(format_args!(
+                        "reg_sync: a Wrap take runs {take_count} time(s) at {take} and its post runs {post_count} time(s) at {post}, so their counts differ and the semaphore cannot balance; the take's loops are {:?} and the post's are {:?} ({edge:?}, read at {}, write at {})",
+                        nests(take),
+                        nests(post),
+                        r.at,
+                        w.at
+                    )));
+                }
+                semaphores.push(SemaphoreEntry { edge, post: r.at + 1, take });
             }
-            semaphores.push(SemaphoreEntry { edge, post: r.at + 1, take });
         }
     }
     // One semaphore, however many bodies name it. Nested loops report the same
@@ -898,6 +933,51 @@ fn derive_handshakes(
     // the previous section has read it, and the semaphore between those two sections
     // is what paces the reuse. A body with more live sections than `DstId`
     // slots is refused in allocation instead.
+    // The handshake table at `SKAM_DEBUG=3`: one line per entry with its post
+    // and take positions, how often each runs, the loop bodies each sits in,
+    // and any `IfNonZero` guard on the consumer's role still enclosing the
+    // take. A deadlock cycle naming a semaphore can be checked against this
+    // table alone — unequal counts or a guarded take are visible here, without
+    // a pace dump.
+    if crate::passes::debug::debug_at(crate::passes::debug::DEBUG_KERNEL) {
+        let count = |role: Core, at: usize| exec.get(&role).and_then(|v| v.get(at)).copied().unwrap_or(0);
+        let loops_of = |at: usize| -> Vec<(usize, usize)> {
+            levels.iter().filter(|(start, end)| *start < at && at <= *end).copied().collect()
+        };
+        let guarded = |role: Core, at: usize| -> Vec<usize> {
+            nest.conditional_ends
+                .iter()
+                .filter(|(start, end, r)| *r == role && *start < at && at <= *end)
+                .map(|(start, _, _)| *start)
+                .collect()
+        };
+        for entry in &data {
+            eprintln!(
+                "reg_sync handshake data {:?} post@{} x{} take@{} x{} take_guards={:?} post_loops={:?} take_loops={:?}",
+                entry.edge,
+                entry.post,
+                count(entry.edge.producer, entry.post),
+                entry.take,
+                count(entry.edge.consumer, entry.take),
+                guarded(entry.edge.consumer, entry.take),
+                loops_of(entry.post),
+                loops_of(entry.take),
+            );
+        }
+        for entry in &semaphores {
+            eprintln!(
+                "reg_sync handshake {:?} post@{} x{} take@{} x{} take_guards={:?} post_loops={:?} take_loops={:?}",
+                entry.edge,
+                entry.post,
+                count(entry.edge.producer, post_at(entry.post)),
+                entry.take,
+                count(entry.edge.consumer, entry.take),
+                guarded(entry.edge.consumer, entry.take),
+                loops_of(entry.post),
+                loops_of(entry.take),
+            );
+        }
+    }
     Ok((data, semaphores))
 }
 impl Kernel {
