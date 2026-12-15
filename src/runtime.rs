@@ -1054,8 +1054,14 @@ fn args_for(
         args.push(channels.len() as u32);
         // The record tag rides in the block: the fan-out carries it to the
         // workers with the arguments, and `load_module` compares it. A Quasar
-        // launch has no DRAM record and never reads these words.
-        let (record_hi, record_lo) = record.map_or((0, 0), |record| (record.endpoint, record.offset as u32));
+        // launch has no DRAM record and never reads these words. The hi word
+        // also carries a per-process tag in its free bits (above the packed
+        // endpoint's x/y): L1 survives a board reset and a process death, so
+        // a bare (endpoint, slot offset) tag collides across processes for
+        // slot 0's record — measured as a stale program running a later
+        // process's launch. The endpoint decode masks x/y, so the tag bits
+        // are invisible to the DRAM read.
+        let (record_hi, record_lo) = record.map_or((0, 0), |record| (record.endpoint | (process_tag() << 12), record.offset as u32));
         args.extend_from_slice(&[grid[0], grid[1], module.iface, tile_word, module.mcast_base, module.coords, grid[0], grid[1]]);
         debug_assert_eq!(args.len(), crate::passes::mover::ARG_RECORD_HI);
         args.push(record_hi);
@@ -1948,6 +1954,18 @@ fn stage_at(device: &mut Device, thread: usize, text: u32, words: &[u32], args_a
 }
 
 /// This tile's NOC address-high word: the coordinate packed as `x | y << 6`.
+/// A per-process random tag for record hi words (bits 12..32; the endpoint's
+/// x/y fields occupy the low 12). Distinct across processes on the same
+/// board, so a resident record from a dead process never compares equal.
+fn process_tag() -> u32 {
+    static TAG: std::sync::OnceLock<u32> = std::sync::OnceLock::new();
+    *TAG.get_or_init(|| {
+        let nanos = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_nanos() as u64);
+        let mixed = nanos ^ (u64::from(std::process::id()) << 32) ^ (&TAG as *const _ as u64);
+        ((mixed ^ (mixed >> 32)) & 0xFFFFF) as u32
+    })
+}
+
 fn me_hi(tile: NocCoord) -> u32 {
     (tile.x() as u32 & 0x3F) | ((tile.y() as u32 & 0x3F) << 6)
 }

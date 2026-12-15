@@ -8,6 +8,7 @@
 //! path here: a compiler emits the branches and addresses itself.
 
 use crate::{l1_write32, publish};
+use tt_isa::arch::Arch;
 use tt_isa::cfg::{ConfigBank, blackhole::global::RISCV_IC_INVALIDATE_InvalidateAll};
 
 const ZERO: u32 = 0;

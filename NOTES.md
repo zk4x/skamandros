@@ -12847,3 +12847,64 @@ Debugger/CI pass (2026-12-15):
   icache lines on silicon (zeros on odd tiles, deterministic per board
   state); ttsim faulted on the same store. The earlier identical-pattern
   runs were that stale execution, not multicast delivery.
+
+Quasar unpack page addressing: name the page, do not fold in the fifo
+pointer (qsr + bh sim; 2026-12-15)
+
+`Op::QuasarUnpackBase` set the unpacker engine's source tile index from the
+cb's `RD_PTR` (`(rd_ptr - base) >> log2(page_bytes)`), ignoring the
+`offset`/`extra` that `lower::page_offset` computes for the `load`. Adding
+`offset`/`extra` *on top of* that pointer term (the first cut of this fix)
+double-counts: `RD_PTR` advances on every `CbPop` that `add_movers` places
+beside a load, and the named index advances independently, so a load of page
+`i` of a 4-page cb read page `2*(i mod 4)`. Measured on the rmw ring:
+`page 1: got 4.5 want 5.5, page 2: got 3.5 want 6.5, page 3: got ~0 want
+7.5` (pages 0/2 read instead of 1/3); the same double-count took four loop
+tests with it (`element 1024: 0 negated is -0`).
+
+Fix (`encode.rs`, new `quasar_named_page`; the `RD_PTR`-reading `quasar_page`
+stays for the packer): the tile index is the *named* page only —
+`(offset >> log2(page_bytes)) + (extra >> (log2(page_bytes) - 4))`, where
+`extra` holds the index scaled to the interface's 16-byte units per
+`page_offset`'s contract. No pointer term. This is the one address form
+`lower::page_offset` already documents for both targets — "the fifo pointer
+paces the circular-buffer operations; it does not address" — and it is
+tt-metal's `get_tile_l1_byte_address` (`cb_api.h:143-151`) read correctly:
+the `tile_index` there is the caller's run-time argument, not the fifo's.
+The packer path (`Op::QuasarPackBase` via `quasar_page`, `WR_PTR`) is left
+as it was — a `store` still names its page by the write pointer the pushes
+advance; a symmetric named-index fix for the packer is separate work and is
+not done here.
+
+Register order: the run-time index is read into `T0` *before* anything writes
+`T0`, because `PAGE_POOL` hands `extra` `T0`/`T1`/`T2` as readily as
+`A2..A5` — a later `li`/`add` into those would otherwise clobber it
+mid-build. A page under one 16-byte unit has no index to scale and is
+refused the way the pointer form refused it.
+
+Datums (qsr sim `sims/quasar/libttsim_qsr.so`, bh sim
+`sims/blackhole/libttsim_bh.so`):
+- Gate `a_block_matmul_is_the_same_product` passes on qsr and on bh.
+- The six regressions the pointer+named version caused are repaired: the four
+  loop tests (`a_constant_loop`, `a_five_deep_loop`, `a_symbolic_loop_bound`,
+  `a_three_deep_loop`) and the two rings (`a_pack_written_rmw_ring_returns_each_page`,
+  `a_runtime_indexed_ring_returns_each_page`) all pass.
+- Full qsr e2e: **110 passed / 35 failed** (clean baseline 7c97bc019: 94/51;
+  net +16). The four failures new against that baseline —
+  `a_transposed_matmul_operand_accumulates_in_fp32`,
+  `a_fused_matmul_transpose_bf16_is_attempted`,
+  `a_tt_metal_mcast_kernel_matmuls_a_band`,
+  `zz_expand_two_pages_runs_on_the_simulator` — each fail identically at
+  clean HEAD `1b799e36d` (verified in a fresh worktree, no Quasar hunks):
+  the two transpose tests and the mcast band had their `simulator_gap`
+  skips removed between baseline and HEAD (the mcast skip by the icache
+  fix above; the transpose band is unsupported on Quasar and on this tree
+  names the pre-existing `encode.rs` refusal "a whole-tile transposing
+  unpack (the faces must be permuted one at a time)"), and `zz_expand` is a
+  work-in-progress expand test that wedges the simulator at warm-up. None is
+  caused by this fix; the fix touched only `encode.rs`'s unpack page index.
+- The worktree also carries an uncommitted repo-wide rustfmt (width 160)
+  reformatting (~55 files, the Debugger/CI pass above), so the review diff
+  is not Quasar-only; the Quasar hunks are `quasar_named_page` + its call
+  site in `encode.rs`, and the `matmul_tile_quasar`/`quasar_matmul_config`
+  path in `lower.rs`.

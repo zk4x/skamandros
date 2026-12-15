@@ -1172,8 +1172,7 @@ impl fmt::Display for Stream {
         if self.elems.is_empty() {
             return Ok(());
         }
-        let mut shadow = Shadow::default();
-        shadow.saved_regs = self.saved.clone();
+        let mut shadow = Shadow { saved_regs: self.saved.clone(), ..Default::default() };
         for (at, elem) in self.rendered().iter().enumerate() {
             write!(f, "{at:4}: ")?;
             if let Elem::Riscv(word) = elem {
