@@ -865,7 +865,7 @@ impl Shadow {
                     _ => "?".into(),
                 };
                 let bank = self.unp_bank[unit.min(1)];
-                let dst = if f("FlipSrc") != 0 || unit == 1 { "SrcB" } else { "SrcA" };
+                let dst = if unit == 1 { "SrcB" } else { "SrcA" };
                 let note = format!(
                     "unp{unit}->{dst} bank{bank} ctx{ctx} base={byte} (cfg{base_idx}={}) dvalid++",
                     self.cfg_word(base_idx)
