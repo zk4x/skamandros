@@ -34,6 +34,7 @@ type MemAlloc = unsafe extern "C" fn(usize, usize, *mut u64, *mut *mut c_char) -
 type MemcpyH2D = unsafe extern "C" fn(u64, *const u8, usize, *mut *mut c_char) -> c_int;
 type MemcpyD2H = unsafe extern "C" fn(*mut u8, u64, usize, *mut *mut c_char) -> c_int;
 type Launch = unsafe extern "C" fn(*mut c_void, *const u64, usize, *mut *mut c_char) -> c_int;
+type Release = unsafe extern "C" fn(*mut *mut c_char) -> c_int;
 
 const TT_OK: c_int = 0;
 
@@ -96,6 +97,58 @@ fn take_error(free: &Symbol<Free>, err: *mut c_char) -> String {
     let msg = unsafe { CStr::from_ptr(err) }.to_string_lossy().into_owned();
     unsafe { free(err as *mut c_void) };
     msg
+}
+
+/// The `ttRelease` and `ttFree` the exit handler calls, and the handler itself.
+///
+/// A C `atexit` callback takes no arguments, so the two functions are kept
+/// here: they are set once, before the handler is registered, from a library
+/// that is never `dlclose`d.
+static RELEASE: OnceLock<Release> = OnceLock::new();
+static FREE: OnceLock<Free> = OnceLock::new();
+
+/// The final `ttRelease` of the process, on the way out.
+///
+/// `runtime::release` is what puts the chip back to its idle operating point, so
+/// leaving it out would leave the card at the busy clock the first launch set.
+/// It cannot be a `Drop` on a static (Rust never drops one) and it cannot be the
+/// end of the last test (no test knows it is last), so it is `atexit`: the
+/// handler runs after the tests and while the `dlopen`ed library is still
+/// mapped. A failure is printed, never panicked on: a panic here would abort the
+/// process after the tests have already reported.
+extern "C" fn release_at_exit() {
+    let (Some(release), Some(free)) = (RELEASE.get(), FREE.get()) else {
+        return;
+    };
+    let mut err: *mut c_char = std::ptr::null_mut();
+    // SAFETY: the tests are over and no launch is in flight; the library stays
+    // loaded until after `atexit` runs.
+    if unsafe { release(&mut err) } == TT_OK {
+        return;
+    }
+    let message = if err.is_null() {
+        "<no message>".to_string()
+    } else {
+        let message = unsafe { CStr::from_ptr(err) }.to_string_lossy().into_owned();
+        unsafe { free(err.cast()) };
+        message
+    };
+    eprintln!("ttRelease at exit: {message}");
+}
+
+/// Register [`release_at_exit`], once per process.
+fn close_at_exit() {
+    static ONCE: OnceLock<()> = OnceLock::new();
+    ONCE.get_or_init(|| {
+        let lib = library();
+        let release: Symbol<Release> = unsafe { lib.get(b"ttRelease\0") }.expect("ttRelease");
+        let free: Symbol<Free> = unsafe { lib.get(b"ttFree\0") }.expect("ttFree");
+        let _ = RELEASE.set(*release);
+        let _ = FREE.set(*free);
+        // SAFETY: the handler reads the two statics set just above and calls
+        // functions of a library that outlives `atexit`.
+        unsafe { libc::atexit(release_at_exit) };
+    });
 }
 
 struct Abi {
@@ -190,6 +243,7 @@ fn one_bf8_matmul_at_the_tt_metal_block_shape() {
         eprintln!("skip: one_bf8_matmul_at_the_tt_metal_block_shape is card only (TT_HARDWARE=1)");
         return;
     }
+    close_at_exit();
     let abi = Abi::load();
     let module = abi.compile(BODY).unwrap_or_else(|e| panic!("bf8_matmul_reuse: ttCompile: {e}"));
 
