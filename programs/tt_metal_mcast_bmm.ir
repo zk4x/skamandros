@@ -155,8 +155,13 @@ endloop
 # in1: `for (inner = 0; inner < in1_block_h; inner++) for (w = 0; w < in1_block_w;
 # w++)` with `tile_id += in1_tensor_stride_w` and, per row,
 # `row_start_tile_id += in1_tensor_stride_h`
-# (`reader_bmm_tile_layout_in1_sender_writer_padding_metal2.cpp:87-92`); the
-# page is tt-metal's `in1_index = inner*in1_block_w + w`.
+# (`reader_bmm_tile_layout_in1_sender_writer_padding_metal2.cpp:87-92`).
+# The cb page is subblock-contiguous, `sj*sbw*kb + inner*sbw + w_local` — the
+# layout the compute load `[bk, aw]` gathers (tt-metal strides by
+# `in1_per_core_w` instead; our load walk is contiguous, so the reader must
+# pack each subblock's pages together). Tagged-data datum 2026-12-15: with
+# the old `inner*obw + w` page, sim output columns permuted [1,2,1,2] per
+# core while all-ones data stayed exact.
 %bcm = loop %obw
 %bjsm = div %bcm %sbw
 %bjm = mul %bjsm %sbw
@@ -164,8 +169,10 @@ endloop
 %b0m2 = add %bjm %bwmm
 %bnm = add %onc %bcm
 %bkm = loop %kb
-%bp = mul %bkm %obw
-%bpm = add %bp %b0m2
+%bp0 = mul %bjm %kb
+%bp1 = mul %bkm %sbw
+%bp = add %bp0 %bp1
+%bpm = add %bp %bwmm
 %bnim = mul %bkm %ncols
 %bnimk = add %bnim %k0n
 %bixm = add %bnimk %bnm
