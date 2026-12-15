@@ -546,6 +546,23 @@ impl Kernel {
     pub fn encode(&self, tail: bool) -> Result<Words, ttStatus> {
         encode_of(self, tail)
     }
+
+    /// Both variants in one pass: the card variant differs from the
+    /// simulator's only in the unpacker's tile-descriptor tail, so the
+    /// movers, math and pack streams are encoded once and cloned, and only
+    /// the unpacker is encoded again with the tail.
+    pub fn encode_both(&self) -> Result<(Words, Words), ttStatus> {
+        let mut sim = Words::default();
+        encode_mover(self, Core::Reader, false, &mut sim.reader)?;
+        encode_mover(self, Core::Writer, true, &mut sim.writer)?;
+        let unpack_ops: Vec<Op> = self.stream(Core::Unpack).collect();
+        encode_unpack(&unpack_ops, &mut sim.t0, self.dst_is_16_bit, self.core_info(), false)?;
+        encode_math(&self.stream(Core::Math).collect::<Vec<_>>(), &mut sim.t1, self.dst_is_16_bit, self.core_info())?;
+        encode_pack(&self.stream(Core::Pack).collect::<Vec<_>>(), &mut sim.t2, self.dst_is_16_bit, self.core_info())?;
+        let mut card = Words { reader: sim.reader.clone(), writer: sim.writer.clone(), t0: Stream::default(), t1: sim.t1.clone(), t2: sim.t2.clone() };
+        encode_unpack(&unpack_ops, &mut card.t0, self.dst_is_16_bit, self.core_info(), true)?;
+        Ok((sim, card))
+    }
 }
 fn encode_of(m: &Kernel, tail: bool) -> Result<Words, ttStatus> {
     let mut out = Words::default();
@@ -3213,6 +3230,17 @@ struct QuasarUnpackState {
     /// so a loop's trips land in the same slot (tt-metal's per-call
     /// `SET_DST_TILE_FACE_ROW_IDX` reset in `_llk_unpack_binary_operands_`).
     dst_tile: u32,
+    /// Per unit: whether the last `Setadcx` named a single-face run — the
+    /// transpose's walk — which `UNPACR_DEST_FACE` carries in the
+    /// instruction's face operands instead of an address counter. Consumed
+    /// by the next `Unpacr`; forgotten at a loop head with `reg0`/`bd`.
+    face_run: [bool; 2],
+    /// Per unit: the face within the page the last `QuasarUnpackBase`'s
+    /// offset names. The transpose lowering encodes the source face in the
+    /// base's byte term (`page + src_face * face_bytes`, the walk's own
+    /// comment at its head); Quasar moves that face in the instruction's
+    /// `Src_Face_Idx` operand, so the base arm recovers it here.
+    page_face: [u32; 2],
 }
 
 /// The unpack hart's program.
@@ -3268,6 +3296,10 @@ fn encode_unpack_quasar(m: &Kernel, ops: &[Op], out: &mut Stream) -> Result<(), 
                 // survive — wiping it sent Src unpacks down the DstId arm.
                 state.reg0 = [None, None];
                 state.bd = [None, None];
+                // A face run named ahead of the loop is not the body's: the
+                // body's own `Setadcx` records it, and a zero-trip loop must
+                // not leave the old one armed for a later whole-tile unpack.
+                state.face_run = [false, false];
                 open_loop(out, &mut loops, count)?;
             }
             // A conditional body: the branch the Quasar TRISC itself takes
@@ -3296,11 +3328,23 @@ fn encode_unpack_quasar(m: &Kernel, ops: &[Op], out: &mut Stream) -> Result<(), 
             }
             Op::Setadcx { unit, first, count } => {
                 // A descriptor-decoded unpack covers its own x/y/z: one whole
-                // tile from element 0. A narrower run would need a descriptor per
-                // shape, which nothing lowers yet.
-                if unit != 0 || first != 0 || count != QUASAR_TILE_ELEMENTS {
+                // tile from element 0. The one narrower run Quasar can express
+                // is a single face — the transpose's walk — and it programs no
+                // counter either: `UNPACR_DEST_FACE` names the face in the
+                // instruction's own `Dst_Face_Idx`/`Src_Face_Idx` operands
+                // (`TT_OP_UNPACR_DEST_FACE`,
+                // `tt_llk_quasar/common/inc/ckernel_ops.h:1245-1253`; the
+                // COL-broadcast MOP issues one per face,
+                // `llk_lib/llk_unpack_unary_broadcast_operands_to_dest.h:78-79`,
+                // and the transposing unpack's MOP is the same face pair with
+                // the permutation `0,2,1,3`,
+                // `llk_lib/llk_unpack_unary_operand.h:165-193`). Record the run
+                // for the next `UnpackConfig`/`Unpacr`; any other narrow run
+                // would need a descriptor per shape, which nothing lowers yet.
+                if unit != 0 || first != 0 || (count != QUASAR_TILE_ELEMENTS && count != QUASAR_FACE_ELEMENTS) {
                     return Err(quasar_shape("an element run narrower than a tile"));
                 }
+                state.face_run[usize::from(unit)] = count == QUASAR_FACE_ELEMENTS;
             }
             Op::Setadczw { u0, u1, z0, z1, .. } => {
                 // The face the next unpack reads, and the face it is written
@@ -3344,9 +3388,18 @@ fn encode_unpack_quasar(m: &Kernel, ops: &[Op], out: &mut Stream) -> Result<(), 
                 // bank describe the face a tile's destination starts at. On
                 // Quasar that face is the `UNPACR_FACE` operand, so the two
                 // fields are carried by `SETADCZW` and nothing is written here;
-                // a `DstId` unpack has no face counter to steer at all.
+                // a `DstId` unpack has no face counter to steer at all —
+                // except under a recorded face run, where the transpose walk's
+                // `add_dest_cntr`/`ch1_z_stride` name the destination face the
+                // `UNPACR_DEST_FACE` instruction carries (`Dst_Face_Idx` —
+                // the `Setadczw`'s `z1`, already recorded in `faces`), not a
+                // counter the unpacker walks. Anything else with a face counter
+                // is still a shape this backend cannot express.
                 if !to_src && (haloize || add_dest_cntr || ch1_z_stride != 0) {
-                    return Err(quasar_shape("an unpack into `DstId` with a face counter or a transpose"));
+                    let face_routing = state.face_run[u] && !haloize && add_dest_cntr && ch1_z_stride != 0;
+                    if !face_routing {
+                        return Err(quasar_shape("an unpack into `DstId` with a face counter or a transpose"));
+                    }
                 }
                 // `_llk_unpack_hw_configure_` (`llk_unpack_common.h:34-54`):
                 // `UNP_A` and `UNP_DEST` share unpacker 0's `REG0`, `UNP_B` has
@@ -3396,6 +3449,18 @@ fn encode_unpack_quasar(m: &Kernel, ops: &[Op], out: &mut Stream) -> Result<(), 
                 // circular-buffer ops; folding it in double-counts the pages
                 // it has moved past — `quasar_named_page`).
                 quasar_named_page(out, set_src_tile_word(quasar_engine(unit)?), cb, info, offset, extra)?;
+                // The face the offset names inside the page: the transpose
+                // walk encodes the source face in the base's byte term
+                // (`page + src_face * face_bytes`), and `quasar_named_page`
+                // shifts by the page width, so the face term drops out of the
+                // tile index. Quasar carries that face in `UNPACR_DEST_FACE`'s
+                // `Src_Face_Idx` operand, so recover it here. A page that does
+                // not hold exactly four faces has no face term to recover; the
+                // face run's own guard refuses it at the unpack.
+                let face_bytes = info.dtype.bytes() * 256;
+                if info.page_bytes == 4 * face_bytes {
+                    state.page_face[u] = (offset % info.page_bytes) / face_bytes;
+                }
                 if state.to_src[u] {
                     out.push(qencode::set_dst_tile_face_row_idx(QUASAR_TILE_SEL, quasar_engine(unit)?, 0).map_err(quasar_unusable)?);
                 }
@@ -3440,6 +3505,37 @@ fn encode_unpack_quasar(m: &Kernel, ops: &[Op], out: &mut Stream) -> Result<(), 
                         last
                     };
                     quasar_unpack_src(out, unit, count, dvalid, state.faces[u], state.src_transpose[u], state.bd[u].is_some())?;
+                } else if count == QUASAR_FACE_ELEMENTS && state.face_run[u] && !flip {
+                    // One face into `DstId` — the transpose's walk. The
+                    // COL-broadcast MOP issues one
+                    // `TT_OP_UNPACR_DEST_FACE(Dst_Face_Idx, Src_Face_Idx, 0, 0,
+                    // buf_desc_id, 0 /*SetDatValid*/)` per face
+                    // (`llk_lib/llk_unpack_unary_broadcast_operands_to_dest.h:78-79`),
+                    // and the transposing unpack's MOP is the same instruction
+                    // with the `0,2,1,3` face permutation
+                    // (`llk_lib/llk_unpack_unary_operand.h:165-193`); the
+                    // faces are the instruction's own operands. The
+                    // destination is the `Setadczw`'s `z1` (`faces`), the
+                    // source the face the base offset names (`page_face`),
+                    // and the tile-offset increments stay 0 — the faces are
+                    // inside one tile. The `DstId` tile counter goes back to
+                    // the `Setdst` tile as the whole-tile arm does, so a
+                    // loop's trips land in the same slot. `SetDatValid` is
+                    // the broadcast MOP's 0: `DstId` is not a bank the Matrix
+                    // Unit waits on.
+                    out.push(qencode::set_dst_tile_face_row_idx(QUASAR_TILE_SEL, QUASAR_ENGINE_UNP_A, state.dst_tile).map_err(quasar_unusable)?);
+                    out.push(
+                        qencode::UnpacrDestFace::ZERO
+                            .dst_face_idx(state.faces[u].1)
+                            .src_face_idx(state.page_face[u])
+                            .dst_tile_offset_idx_inc(0)
+                            .src_tile_offset_idx_inc(0)
+                            .buffer_descriptor_table_sel(quasar_unpack_bd(unit))
+                            .set_dat_valid(0)
+                            .encode()
+                            .map_err(quasar_unusable)?,
+                    );
+                    state.face_run[u] = false;
                 } else {
                     if unit != 0 || flip || count != QUASAR_TILE_ELEMENTS {
                         return Err(quasar_shape("an unpack that is not one tile into `DstId`"));

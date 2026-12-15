@@ -201,12 +201,10 @@ impl Kernel {
         // interface table, the staging base) is the same computation for both.
         let programs = match self.target {
             crate::kernel::Target::Blackhole => {
-                let sim = timed!("encode(sim)", render_ops, self.encode(false)?);
-                // The card's variant: the unpacker's tile-descriptor tail written.
-                // Only the unpack program (T0) can differ; the other two are
-                // encoded anyway and discarded so the two sets are produced by one
-                // function.
-                let card = timed!("encode(card)", render_ops, self.encode(true)?);
+                // Both variants in one pass: only the unpack program (T0)
+                // differs (the card's tile-descriptor tail), so the movers,
+                // math and pack streams are encoded once and shared.
+                let (sim, card) = timed!("encode", render_ops, self.encode_both()?);
                 let words = timed!("words(sim)", render_ops, sim.words()?);
                 crate::passes::debug::programs(&sim);
                 // The raw words, for comparing this core's encoding with another's;

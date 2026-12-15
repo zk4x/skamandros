@@ -13578,3 +13578,76 @@ refusals (read and write) now return DRAM_RANGE, matching the window
 paths. The class lesson: any validation reachable by two paths must
 return one code from one place — the paths share `interleaved_at`, so
 the refusal belongs with the lookup, not each caller.
+
+### Quasar narrow-run unpack arm: the face walk's seam (2026-12-15)
+
+Census group "element run narrower than a tile (encode.rs:3282) x3"
+(§13237: `a_loop_body_whose_last_op_is_a_store_lands_it`,
+`an_f32_transpose_runs_on_the_simulator`, `the_recorded_fused_body_is_accepted_e2e`)
+— all three are the f32 `Op::Transpose` lowering (lower.rs:2318-2351),
+which walks the four faces one at a time into `DstId`: per face
+`setadczw(z0=0, z1=dst_face)` + `setadcx(0, 0, 256)` +
+`unpack_config(add_dest_cntr, ch1_z_stride=face_bytes)` + base at
+`page + src_face * face_bytes` + `unpacr(0, 256)`. The Quasar unpack
+encoder refused the run (`Op::Setadcx` arm, encode.rs:3302 pre-edit:
+"an element run narrower than a tile") because a descriptor-decoded
+unpack covers its own x/y/z — one whole tile from element 0.
+
+The mechanism exists on Quasar and tt-llk quasar uses it: per-face
+unpack to the dest register is `UNPACR_DEST_FACE` — "Unpack to Dest Regs
+single face using Unpacker[0]" (`tt_llk_quasar/instructions/assembly.yaml:3875-3942`,
+op_binary 0xAE; `TT_OP_UNPACR_DEST_FACE(Dst_Face_Idx, Src_Face_Idx,
+Dst_Tile_Offset_Idx_Inc, Src_Tile_Offset_Idx_Inc,
+Buffer_Descriptor_Table_Sel, SetDatValid)`,
+`tt_llk_quasar/common/inc/ckernel_ops.h:1245-1253`); the COL-broadcast
+MOP issues one per face
+(`llk_lib/llk_unpack_unary_broadcast_operands_to_dest.h:78-79`,
+`SetDatValid=0`), and the transposing unpack's MOP is the same face
+pair with the `0,2,1,3` permutation
+(`llk_lib/llk_unpack_unary_operand.h:165-193`, dst 0←src 0, 1←2, 2←1,
+3←3 — the lowering's walk verbatim). The UNP_DEST transpose note
+(`llk_lib/llk_unpack_unary_operand_to_dest.h:113`, "TRANSPOSE_EN forced
+false for UNP_DEST") rules out the unpacker's own transpose bit, not
+this path: the face permutation rides in the instruction's operands and
+the within-face 16x16 transpose is the math thread's
+(`transpose_dest_32b`), exactly as the Blackhole arm composes it.
+
+Implemented in `encode_unpack_quasar` (encode.rs), following that MOP:
+- `Setadcx` arm (:3345-3347): `unit=0, first=0, count=256` accepted as
+  a face run, recorded in `state.face_run`; every other narrow run still
+  refuses with the same text (a descriptor per shape, nothing lowers).
+- `UnpackConfig` arm: under a recorded face run, the DstId path's
+  `add_dest_cntr`/`ch1_z_stride` are accepted — they name the
+  destination face the `UNPACR_DEST_FACE` carries (the `Setadczw`'s
+  `z1`, already in `state.faces`), not a ch1 counter; anything else
+  still refuses ("an unpack into `DstId` with a face counter or a
+  transpose").
+- `QuasarUnpackBase` arm (:3462): recovers the source face from the
+  base offset's byte term (`(offset % page_bytes) / face_bytes`, the
+  lowering's `page + src_face * face_bytes` encoding; the tile index
+  shifts by the page width, so the face term drops out of it) into
+  `state.page_face`, guarded on a four-face page.
+- `Unpacr` arm (:3528): `count=256` under a face run emits
+  `set_dst_tile_face_row_idx(dst_tile)` + `UnpacrDestFace(dst_face,
+  src_face, 0, 0, bd, 0)` (tt-isa 0.3.0 `qencode::UnpacrDestFace`);
+  `SetDatValid=0` per the broadcast MOP — `DstId` is not a bank the
+  Matrix Unit waits on. Whole-tile and Src paths untouched.
+- `face_run` forgotten at the loop head with `reg0`/`bd` (a zero-trip
+  loop cannot arm it for a later whole-tile unpack).
+
+Datums (qsr sim, `TT_METAL_SIMULATOR=$PWD/sims/quasar/libttsim_qsr.so`,
+serial; `SKAM_DEBUG=1` for the refusal text):
+- Before: all three `compile: TT_ERROR_UNSUPPORTED left: 4 right: 0`
+  (e2e.rs:2335 / :14594), refusal "an element run narrower than a tile".
+- After: all three still `TT_ERROR_UNSUPPORTED`, refusal now "an
+  unpacker dummy-valid publication (`UNPACR_NOP` SET_DVALID)"
+  (encode.rs:3578, the `UnpacrNopSetDvalid` arm — the lowering's
+  `_llk_unpack_set_srcb_dummy_valid_` pair at lower.rs:2349-2350, kept
+  refused by name). The face walk itself encodes: the stream now runs
+  past all four `UNPACR_DEST_FACE`s to the dummy publication.
+- Full e2e on qsr: 116 passed / 29 failed / 49 ignored (4.80 s) —
+  identical to the census baseline (§13218), same 29 names; no
+  regression, no test moved to pass (the next seam is the dummy
+  publication, then the math stream's `transpose_dst`).
+- BH spot-check `a_block_matmul_is_the_same_product`: pass on bh sim
+  (the change is Quasar-arm-only).
