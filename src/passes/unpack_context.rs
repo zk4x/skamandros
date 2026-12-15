@@ -199,6 +199,12 @@ impl Kernel {
                             if this_context == 0 { 0x0000 } else { 0x0101 },
                         ),
                     ));
+                    // Fence the switch's landing before the address build it
+                    // precedes, as at the loop head: silicon lands SETC16
+                    // config writes over cycles ttsim does not model, and the
+                    // next tile's unpacks read the stale context (bf8 odd
+                    // pages, card datum 2026-12-15).
+                    out.push((core, Op::stallwait(block::UNPACKER, 1 << 10)));
                 }
                 let (op_core, op) = (entries[cursor].0, entries[cursor].1.clone());
                 let is_unpack_loop = op_core == Core::Unpack && matches!(op, Op::Loop { .. } | Op::LoopReg { .. });
@@ -235,6 +241,14 @@ impl Kernel {
                                 if start_ctx == 0 { 0x0000 } else { 0x0101 },
                             ),
                         ));
+                        // The switch lands in the unpackers' config over
+                        // cycles the simulator does not model (it executes
+                        // the SETC16 in FIFO order): fence it with the same
+                        // STALLWAIT(STALL_UNPACK, TRISC_CFG) tt-metal puts
+                        // after its base stores, or the trip's first unpacks
+                        // can read the previous context on silicon (loop
+                        // trip 2 wrong, sim exact — card datum 2026-12-15).
+                        out.push((Core::Unpack, Op::stallwait(block::UNPACKER, 1 << 10)));
                     }
                 }
             }
