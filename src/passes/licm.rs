@@ -152,7 +152,7 @@ fn count_writes(nodes: &[Node<'_>], counts: &mut HashMap<State, usize>) {
     for node in nodes {
         match node {
             Node::Op(item) => {
-                if let Some(state) = write_state(&item.op) {
+                if let Some(state) = write_state(item.op) {
                     *counts.entry(state).or_default() += 1;
                 }
             }
@@ -189,7 +189,7 @@ fn take_prefix<'a>(body: &mut Vec<Node<'a>>) -> Vec<Item<'a>> {
     let mut tt_before = 0usize;
     for (at, node) in body.iter().enumerate() {
         if let Node::Op(item) = node {
-            if let Some(state) = write_state(&item.op) {
+            if let Some(state) = write_state(item.op) {
                 let passable = !matches!(state, State::ThreadCfg(_)) || tt_before == 0;
                 if counts.get(&state).copied().unwrap_or(0) == 1 && !read_before.contains(&state) && passable {
                     hoist.push(at);
@@ -214,7 +214,7 @@ fn take_prefix<'a>(body: &mut Vec<Node<'a>>) -> Vec<Item<'a>> {
 fn scan_reads(node: &Node<'_>, states: &mut HashSet<State>, tt: &mut usize) {
     match node {
         Node::Op(item) => {
-            if write_state(&item.op).is_none() && !transparent(&item.op) {
+            if write_state(item.op).is_none() && !transparent(item.op) {
                 *tt += 1;
             }
             for state in [
@@ -225,13 +225,13 @@ fn scan_reads(node: &Node<'_>, states: &mut HashSet<State>, tt: &mut usize) {
                 State::AluAccCtrl,
                 State::SrcAFormat,
             ] {
-                if reads_state(&item.op, state) {
+                if reads_state(item.op, state) {
                     states.insert(state);
                 }
             }
             for unit in 0..2u8 {
                 for state in [State::Adcx(unit), State::UnpackCfg(unit)] {
-                    if reads_state(&item.op, state) {
+                    if reads_state(item.op, state) {
                         states.insert(state);
                     }
                 }
