@@ -12511,6 +12511,15 @@ against the next iteration's `UNPACR` (TEN-2868 back-to-back UNPACR
 territory), which ttsim's atomic execution cannot expose. No code change
 and no card run from this dump.
 
+Card datum for the store-order change (one run, same command): **unchanged**
+— pages 1/3/5/7, exponent `0xff`. Three card-negative datums now stand
+(loop reset, drain+parity, store order), each leaving the sim exact. The
+recorded MOP body is bit-identical to tt-metal's (word-by-word comparison
+2026-12-15: all 12 words, record word and template slots match; the only
+stream deltas were store order and our loop-head reset, both now
+eliminated or exonerated). Next: diff the full encoded streams (math and
+pack included) against tt-metal's JIT-cache binary for this shape.
+
 ### Shrink step 1: certainly-dead code deleted (2026-12-15)
 
 Owner direction: shrink `src` from 29,857 code lines (`loc`) to below
