@@ -598,6 +598,23 @@ struct Shadow {
     sem_delta: std::collections::BTreeMap<u32, i64>,
     unp_bank: [u8; 2],
     mat_bank: [u8; 2],
+    /// Every cfg word written at least once in this program (value known or
+    /// not), and the listing index of its last write.
+    cfg_at: std::collections::BTreeMap<u32, usize>,
+    /// Dst slots a ZEROACC has cleared in this program, and where.
+    dst_zeroed: [bool; 16],
+    dst_zeroed_at: [Option<usize>; 16],
+    /// Remaining words of a REPLAY record region: recorded, not executed
+    /// here, so they must not advance state or trip audits.
+    record: u32,
+    /// Replay index currently being recorded, and per replay buffer the
+    /// DEST_TARGET each recorded MVMUL carried at record time (often set
+    /// only at the exec site; exec falls back to the then-current value).
+    rec_idx: u32,
+    rec_mvmuls: std::collections::BTreeMap<u32, Vec<Option<u16>>>,
+    /// Audit findings, deduplicated by their slot/reg key.
+    findings: Vec<String>,
+    finding_keys: std::collections::BTreeSet<String>,
 }
 
 impl Default for Shadow {
@@ -611,6 +628,14 @@ impl Default for Shadow {
             sem_delta: Default::default(),
             unp_bank: [0; 2],
             mat_bank: [0; 2],
+            cfg_at: Default::default(),
+            dst_zeroed: [false; 16],
+            dst_zeroed_at: [None; 16],
+            record: 0,
+            rec_idx: 0,
+            rec_mvmuls: Default::default(),
+            findings: Vec::new(),
+            finding_keys: Default::default(),
         }
     }
 }
@@ -686,9 +711,61 @@ impl Shadow {
         }
     }
 
+    /// Mark the Dst slots one ZEROACC clears (mode 3 = all, 2 = half).
+    fn apply_zeroacc(&mut self, mode: u32, use32b: u32, imm10: u32, at: usize) {
+        let total = if use32b != 0 { 8 } else { 16 };
+        let half = total / 2;
+        let base = (imm10 as usize) * half;
+        let range = match mode {
+            3 => 0..total,
+            2 => base..(base + half).min(total),
+            _ => 0..0,
+        };
+        for slot in range {
+            self.dst_zeroed[slot] = true;
+            self.dst_zeroed_at[slot] = Some(at);
+        }
+    }
+
+    /// The never-zeroed check for one MVMUL's DEST_TARGET slot.
+    fn audit_mvmul_dst(&mut self, at: usize) -> String {
+        self.audit_dst_slot(at, self.thr.get(&1).copied())
+    }
+
+    fn audit_dst_slot(&mut self, at: usize, target_word: Option<u16>) -> String {
+        match target_word {
+            Some(target) => { let target = u32::from(target);
+                let slot = (target / 64) as usize;
+                if slot < 16 && self.dst_zeroed[slot] {
+                    format!("dstslot{slot} zeroed@#{:?}", self.dst_zeroed_at[slot].unwrap_or(0))
+                } else if slot < 16 {
+                    self.finding(
+                        format!("dstslot{slot}"),
+                        format!(
+                            "AUDIT #{at}: MVMUL accumulates into Dst slot {slot} never zeroed in this program — stale silicon contents on card (sim zero-inits)"
+                        ),
+                    );
+                    format!("dstslot{slot} AUDIT-never-zeroed")
+                } else {
+                    format!("dstslot{slot}?")
+                }
+            }
+            None => "dstslot? (DEST_TARGET never written)".into(),
+        }
+    }
+
+    /// Record an audit finding once per key; the summary at the end of the
+    /// listing repeats them so a wrong value's first suspect is greppable
+    /// (`grep AUDIT`) instead of read out of a thousand-line stream.
+    fn finding(&mut self, key: String, msg: String) {
+        if self.finding_keys.insert(key) {
+            self.findings.push(msg);
+        }
+    }
+
     /// Advance the shadow by one RISC-V word; returns an annotation when the
     /// word writes Config, a semaphore access word, or the MOP template window.
-    fn riscv_word(&mut self, word: u32, _at: usize) -> String {
+    fn riscv_word(&mut self, word: u32, at: usize) -> String {
         let opcode = word & 0x7f;
         let rd = ((word >> 7) & 31) as usize;
         let funct3 = (word >> 12) & 7;
@@ -761,6 +838,7 @@ impl Shadow {
                 }
                 if (CFG_BASE..CFG_BASE + 0x40000).contains(&addr) && funct3 == 2 {
                     let idx = ((addr - CFG_BASE) / 4) as u32;
+                    self.cfg_at.insert(idx, at);
                     self.cfg.insert(idx, val as u32);
                     return match val_opt {
                         Some(_) => format!("{}={:#x}", cfg_name(idx), val as u32),
@@ -784,9 +862,40 @@ impl Shadow {
     }
 
     /// Annotate one Tensix instruction from the shadow state, then advance it.
-    fn tensix(&mut self, instruction: &tt_isa::isa::Instruction) -> String {
+    fn tensix(&mut self, instruction: &tt_isa::isa::Instruction, at: usize) -> String {
         let word = instruction.word();
         let name = instruction.def().mnemonic();
+        if self.record > 0 && name != "REPLAY" {
+            self.record -= 1;
+            // Recorded words execute later in record order: apply the
+            // DEST_TARGET/ZEROACC writes they carry so a recorded MVMUL's
+            // audit sees its record-time slot state, but do not advance
+            // bank/cfg state or trip cfg audits for them.
+            match name {
+                "SETC16" => {
+                    self.thr.insert(
+                        tensix_field(instruction, "CfgIndex"),
+                        tensix_field(instruction, "NewValue") as u16,
+                    );
+                }
+                "ZEROACC" => {
+                    self.apply_zeroacc(
+                        tensix_field(instruction, "Mode"),
+                        tensix_field(instruction, "UseDst32b"),
+                        tensix_field(instruction, "Imm10"),
+                        at,
+                    );
+                }
+                "MVMUL" => {
+                    let carried = self.thr.get(&1).copied();
+                    self.rec_mvmuls.entry(self.rec_idx).or_default().push(carried);
+                    let note = self.audit_mvmul_dst(at);
+                    return format!("(recorded) {note}");
+                }
+                _ => {}
+            }
+            return "(recorded)".into();
+        }
         let f = |n: &str| tensix_field(instruction, n);
         match name {
             "SETDMAREG" => {
@@ -804,6 +913,7 @@ impl Shadow {
                     (Some(lo), None) => Some(u32::from(lo)),
                     _ => None,
                 };
+                self.cfg_at.insert(idx, at);
                 if let Some(v) = value {
                     self.cfg.insert(idx, v);
                 }
@@ -866,8 +976,25 @@ impl Shadow {
                 };
                 let bank = self.unp_bank[unit.min(1)];
                 let dst = if unit == 1 { "SrcB" } else { "SrcA" };
+                // Audit: a base/off word never written in this program is
+                // whatever a previous launch (or reset) left in silicon —
+                // the persistent-config class that took hours per sighting.
+                let wrote = match self.cfg_at.get(&base_idx) {
+                    Some(&w) => format!(" base@#{w} age{}", at - w),
+                    None => {
+                        self.finding(
+                            format!("cfg{base_idx}"),
+                            format!(
+                                "AUDIT #{at}: UNPACR{} reads cfg{base_idx} ({}) never written in this program — stale silicon state",
+                                unit,
+                                cfg_name(base_idx)
+                            ),
+                        );
+                        " base NEVER-WRITTEN".into()
+                    }
+                };
                 let note = format!(
-                    "unp{unit}->{dst} bank{bank} ctx{ctx} base={byte} (cfg{base_idx}={}) dvalid++",
+                    "unp{unit}->{dst} bank{bank} ctx{ctx} base={byte} (cfg{base_idx}={}){wrote} dvalid++",
                     self.cfg_word(base_idx)
                 );
                 if unit < 2 {
@@ -916,7 +1043,12 @@ impl Shadow {
                 if fb != 0 {
                     self.mat_bank[1] ^= 1;
                 }
-                note
+                // Audit: accumulating into a Dst slot no ZEROACC in this
+                // program has cleared adds silicon's stale contents — the
+                // wrong-half-clear class (sim zero-inits Dst, so only the
+                // card showed it).
+                let slot_note = self.audit_mvmul_dst(at);
+                format!("{note} {slot_note}")
             }
             "SETRWC" => {
                 let fa = f("FlipSrcA");
@@ -939,7 +1071,18 @@ impl Shadow {
             "REPLAY" => {
                 let (idx, count, exec, load) = (f("Index"), f("Count"), f("Exec"), f("Load"));
                 if load != 0 {
+                    self.record = count;
+                    self.rec_idx = idx;
                     format!("record {count} words at replay[{idx}] (exec={exec})")
+                } else if let Some(slots) = self.rec_mvmuls.get(&idx).cloned() {
+                    // Recorded MVMULs execute now, under the DEST_TARGET in
+                    // force at this exec site (or the one they carried).
+                    let mut notes = Vec::new();
+                    for carried in slots {
+                        let eff = carried.or_else(|| self.thr.get(&1).copied());
+                        notes.push(self.audit_dst_slot(at, eff));
+                    }
+                    format!("run replay[{idx}..{}] x1; recorded-MVMUL audit: {}", idx + count, notes.join(" "))
                 } else {
                     format!("run replay[{idx}..{}] x1", idx + count)
                 }
@@ -988,7 +1131,15 @@ impl Shadow {
                 format!("gpr{d} = gpr{a} + gpr{b}{}", sum.map_or(" ?".into(), |v| format!(" = {v:#x}")))
             }
             "SETADCXX" | "SETADCZW" | "SETADCXY" | "SETADC" => "adc counters".into(),
-            "ZEROACC" => "zero Dst section".into(),
+            "ZEROACC" => {
+                self.apply_zeroacc(f("Mode"), f("UseDst32b"), f("Imm10"), at);
+                format!(
+                    "zero Dst slots cleared (mode {} use32b={} imm10={})",
+                    f("Mode"),
+                    f("UseDst32b"),
+                    f("Imm10")
+                )
+            }
             "ZEROSRC" => "zero Src banks".into(),
             _ => String::new(),
         }
@@ -1010,7 +1161,7 @@ impl fmt::Display for Stream {
             }
             let source = self.source(at);
             let annotation = match elem {
-                Elem::Tensix(instruction) => shadow.tensix(instruction),
+                Elem::Tensix(instruction) => shadow.tensix(instruction, at),
                 Elem::Riscv(word) => shadow.riscv_word(*word, at),
             };
             match elem {
@@ -1036,6 +1187,21 @@ impl fmt::Display for Stream {
                 write!(f, "  | {annotation}")?;
             }
             writeln!(f)?;
+        }
+        // Recorded MVMULs whose DEST_TARGET was never visible in this
+        // stream (replay/MOP exec sites are not listed): if no ZEROACC in
+        // the whole program cleared anything, they accumulate stale state.
+        if !shadow.dst_zeroed.iter().any(|&z| z) && shadow.rec_mvmuls.values().any(|v| !v.is_empty()) {
+            shadow.finding(
+                "rec-mvmul-nozeroacc".into(),
+                "AUDIT: recorded MVMULs present but no ZEROACC in this program clears any Dst slot — stale accumulation on silicon".into(),
+            );
+        }
+        if !shadow.findings.is_empty() {
+            writeln!(f, "  AUDIT summary ({} finding{}):", shadow.findings.len(), if shadow.findings.len() == 1 { "" } else { "s" })?;
+            for finding in &shadow.findings {
+                writeln!(f, "  {finding}")?;
+            }
         }
         Ok(())
     }

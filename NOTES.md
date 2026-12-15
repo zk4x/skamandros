@@ -12792,3 +12792,19 @@ Card fixes landed (2026-12-15), suite back to 141/145 then 143/145:
   Result on card: a_block_matmuls_bf8_two_by_four, acc_two_by_two and
   acc_crosses_a_k_loop PASS. Remaining: mcast band (zeros at odd-j tiles on
   cores 2,4,6,9,10,11 via tile routing; garbage via block path).
+
+Debugger audits (2026-12-15): the three card-only failure classes now name
+themselves in minutes instead of hours of card experiments.
+- SKAM_DEBUG listing (src/passes/debug.rs Shadow): cfg words a UNPACR reads
+  but this program never wrote (base@#age provenance on every UNPACR);
+  MVMULs accumulating into a Dst slot no ZEROACC cleared (recorded MVMULs
+  audited at record/exec sites; summary catch for replay-hidden MVMULs with
+  no ZEROACC anywhere). Recorded REPLAY regions no longer advance state.
+  Verified: bf8 listing silent (0 findings); MATMUL_F32 minus its zeroing
+  store trips both audits.
+- ttsim trace (src/trace.cpp): persistent-config audit now covers all 51
+  modeled BH cfg regs (was cfg 0-3 only; SEC bases were invisible);
+  never-zeroed MVMUL accumulation audit (slot-tracked per launch, deduped);
+  handover audit deduped by clock-free key (was one line per occurrence).
+  Probe (zeroing store removed): MVMUL-never-zeroed anomaly + host AUDIT
+  summary; bf8 clean.
