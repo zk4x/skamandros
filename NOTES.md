@@ -12639,3 +12639,14 @@ audit, ctxoff in provenance. bf8 trace shows first ctx1 base write landing
 same clock as its UNPACR (thin-ice 0-4 clocks, fence present) — silicon
 config landing past STALLWAIT(TRISC_CFG) or MOP replay WRCFG bump landing
 vs next replay UNPACR remains open.
+
+Quasar scale hang localization (2026-12-15, probes reverted): all three
+compute harts' RISC-V reach their final ops (unpack#99 semwaitfree, math#124
+sempost, pack#18 cbpush) but ACK never lands; pack's cb4 received=0. Per-ELW
+coprocessor_done drains inserted temporarily: math RISC-V still reaches #124,
+so every ELW retires — the stall is pack-side at/after its first cb4 push
+(PACR#11 tensix_sync), not the ELW group. Removing coprocessor_done_quasar
+from the quasar CbPush arm changed nothing (still timeout). qwen4 sfpload
+analysis (ses_d871): no Dst-valid gate exists on Quasar; the pre-fix hang was
+mid-chunk ELW clear_dvalid (fixed 4e3794aa2); remaining stall is past that.
+Quasar sim is binary-only (no trace build), so localization stops here.
