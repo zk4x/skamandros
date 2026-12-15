@@ -110,6 +110,58 @@ fn take_error(free: Symbol<Free>, err: *mut c_char) -> String {
     s
 }
 
+/// The `ttRelease` and `ttFree` the exit handler calls, and the handler itself.
+///
+/// A C `atexit` callback takes no arguments, so the two functions are kept
+/// here: they are set once, before the handler is registered, from a library
+/// that is never `dlclose`d.
+static RELEASE: OnceLock<Release> = OnceLock::new();
+static FREE: OnceLock<Free> = OnceLock::new();
+
+/// The final `ttRelease` of the process, on the way out.
+///
+/// `runtime::release` is what puts the chip back to its idle operating point, so
+/// leaving it out would leave the card at the busy clock the first launch set.
+/// It cannot be a `Drop` on a static (Rust never drops one) and it cannot be the
+/// end of the last test (no test knows it is last), so it is `atexit`: the
+/// handler runs after the tests and while the `dlopen`ed library is still
+/// mapped. A failure is printed, never panicked on: a panic here would abort the
+/// process after the tests have already reported.
+extern "C" fn release_at_exit() {
+    let (Some(release), Some(free)) = (RELEASE.get(), FREE.get()) else {
+        return;
+    };
+    let mut err: *mut c_char = std::ptr::null_mut();
+    // SAFETY: the tests are over and no launch is in flight; the library stays
+    // loaded until after `atexit` runs.
+    if unsafe { release(&mut err) } == TT_OK {
+        return;
+    }
+    let message = if err.is_null() {
+        "<no message>".to_string()
+    } else {
+        let message = unsafe { CStr::from_ptr(err) }.to_string_lossy().into_owned();
+        unsafe { free(err) };
+        message
+    };
+    eprintln!("ttRelease at exit: {message}");
+}
+
+/// Register [`release_at_exit`], once per process.
+fn close_at_exit() {
+    static ONCE: OnceLock<()> = OnceLock::new();
+    ONCE.get_or_init(|| {
+        let lib = library();
+        let release: Symbol<Release> = unsafe { lib.get(b"ttRelease\0") }.expect("ttRelease");
+        let free: Symbol<Free> = unsafe { lib.get(b"ttFree\0") }.expect("ttFree");
+        let _ = RELEASE.set(*release);
+        let _ = FREE.set(*free);
+        // SAFETY: the handler reads the two statics set just above and calls
+        // functions of a library that outlives `atexit`.
+        unsafe { libc::atexit(release_at_exit) };
+    });
+}
+
 /// One tiled page holding the row `x[i] = 1000 + i` in its first two face
 /// rows, zeros elsewhere.
 fn row_tile() -> Vec<f32> {
@@ -137,8 +189,23 @@ fn run_text(text: &str, host: &[f32]) -> Vec<f32> {
     let launch: Symbol<Launch> = unsafe { lib.get(b"ttLaunch\0") }.expect("ttLaunch");
     let release: Symbol<Release> = unsafe { lib.get(b"ttRelease\0") }.expect("ttRelease");
 
+    // The card cycles the VRM on every `ttInit`/`ttRelease` pair, so there the
+    // device is initialized once per process (the `LAUNCH` mutex above
+    // serializes the tests, so the guard needs no lock of its own) and released
+    // by the `atexit` handler registered before the first init. The simulator
+    // keeps its fresh init per launch.
+    static DEVICE: OnceLock<bool> = OnceLock::new();
+    let simulator = std::env::var_os("TT_METAL_SIMULATOR").is_some();
     let mut err: *mut c_char = std::ptr::null_mut();
-    assert_eq!(unsafe { init(&mut err) }, TT_OK, "ttInit: {}", take_error(free, err));
+    if simulator {
+        assert_eq!(unsafe { init(&mut err) }, TT_OK, "ttInit: {}", take_error(free, err));
+    } else {
+        close_at_exit();
+        if DEVICE.get().is_none() {
+            assert_eq!(unsafe { init(&mut err) }, TT_OK, "ttInit: {}", take_error(free, err));
+            let _ = DEVICE.set(true);
+        }
+    }
 
     let bytes = host.len() * 4;
     let (mut input, mut output) = (0u64, 0u64);
@@ -168,8 +235,10 @@ fn run_text(text: &str, host: &[f32]) -> Vec<f32> {
     assert_eq!(unsafe { d2h(back.as_mut_ptr(), output, back.len(), &mut err) }, TT_OK, "download: {}", take_error(free, err));
     let got: Vec<f32> = back.chunks_exact(4).map(|c| f32::from_le_bytes(c.try_into().unwrap())).collect();
     assert_eq!(unsafe { unload(module, &mut err) }, TT_OK, "unload: {}", take_error(free, err));
-    let mut err2: *mut c_char = std::ptr::null_mut();
-    unsafe { release(&mut err2) };
+    if simulator {
+        let mut err2: *mut c_char = std::ptr::null_mut();
+        unsafe { release(&mut err2) };
+    }
     got
 }
 
