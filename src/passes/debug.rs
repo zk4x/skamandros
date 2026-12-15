@@ -470,6 +470,10 @@ fn unpack_trips(m: &Kernel) -> Vec<UnpackTrip> {
     trips
 }
 
+/// Per-site pairing counts and first-seen loop depths (arrive poll, GOT
+/// wait, DONE increment), from [`Kernel::mcast_walk`].
+pub(crate) type McastPairing = (Vec<[usize; 8]>, Vec<Option<usize>>, Vec<Option<usize>>, Vec<Option<usize>>);
+
 /// Per-mcast-site signal pairing: the expand protocol's words (arrive flag,
 /// GOT/DONE counters) counted from the machine stream, so a sync hole — a
 /// wait with no increment, a poll with no clear — names its site in one
@@ -478,10 +482,10 @@ fn unpack_trips(m: &Kernel) -> Vec<UnpackTrip> {
 /// Receiver credits arrive by NoC atomic and are invisible here by
 /// construction.
 impl Kernel {
-    pub fn print_mcast_sites(&self) {
+    pub(crate) fn mcast_walk(&self) -> McastPairing {
         use crate::kernel::{IOp, Op};
         if self.mcast.is_empty() {
-            return;
+            return (Vec::new(), Vec::new(), Vec::new(), Vec::new());
         }
         // (arrive polls, arrive writes, GOT increments, GOT waits, DONE
         // increments, DONE reads, credit polls, unused)
@@ -589,6 +593,14 @@ impl Kernel {
                 _ => {}
             }
         }
+        (counts, got_wait_depth, done_depth, arrive_depth)
+    }
+
+    pub fn print_mcast_sites(&self) {
+        if self.mcast.is_empty() {
+            return;
+        }
+        let (counts, got_wait_depth, done_depth, arrive_depth) = self.mcast_walk();
         eprintln!("--- mcast sites (SKAM_DEBUG mcast pairing) ---");
         for (i, c) in counts.iter().enumerate() {
             eprintln!(

@@ -455,8 +455,12 @@ fn cb_depth(k: &Kernel, cb: OpId) -> Result<i64, &'static str> {
 }
 
 /// Check every machine-IR invariant. A kernel that fails this must not be
-/// encoded.
+/// encoded. Debug builds only (owner, 2026-12-15): release compiles skip
+/// the whole pass — verify is a debugging aid, not release-compile cost.
 pub fn verify(m: &Kernel) -> Result<(), ttStatus> {
+    if cfg!(not(debug_assertions)) {
+        return Ok(());
+    }
     // The semaphore table: every index a stream names must be initialised, and
     // every init names a semaphore the Sync Unit has.
     let sems = m.sems.clone();
@@ -472,6 +476,28 @@ pub fn verify(m: &Kernel) -> Result<(), ttStatus> {
         if sems[..i].iter().any(|(s, _)| s == sem) {
             eprintln!("libskamandros: semaphore {sem} is initialised twice");
             return Err(ttStatus::TT_ERROR_SEMAPHORE);
+        }
+    }
+    // Mcast signal pairing: the expand protocol's arrive/GOT/DONE counters
+    // must be paired in-stream: a wait with no increment, a flag polled
+    // never cleared, or GOT raised with DONE never counting consumption are
+    // lowering bugs the SKAM_DEBUG=4 audit prints; here they refuse the
+    // compile. (This whole pass is debug-only; see the early return above.)
+    {
+        let (counts, ..) = m.mcast_walk();
+        for (i, c) in counts.iter().enumerate() {
+            if c[0] > 0 && c[1] == 0 {
+                return Err(internal_bug(format_args!("verify: mcast site {i}: arrive flag polled but never written or cleared in-stream")));
+            }
+            if c[3] > 0 && c[2] < 3 {
+                return Err(internal_bug(format_args!(
+                    "verify: mcast site {i}: GOT waited on but only {} increment(s) (leader, receiver and outside paths must each increment once per trip)",
+                    c[2]
+                )));
+            }
+            if c[2] > 0 && c[4] == 0 {
+                return Err(internal_bug(format_args!("verify: mcast site {i}: GOT incremented but DONE never counts consumption")));
+            }
         }
     }
     let check_dst = |name: &str, at: usize, reg: DstId| -> Result<(), ttStatus> {
