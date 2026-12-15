@@ -198,6 +198,8 @@ pub mod code {
     pub const MAP_PASS: u32 = 0x25;
     /// The map's name for a tile the launch's grid names is zero.
     pub const MAP_TILE: u32 = 0x26;
+    // 0x27 was slot_tag's garbage-tag fail-fast; it now reports invalid to
+    // its caller instead of panicking (phantom slots before first install).
 }
 
 // --- the regions of the same block ------------------------------------------
@@ -457,11 +459,13 @@ fn slot_header_at(mb: Mailbox, slot: u32) -> u32 {
 }
 
 /// Bytes of one slot's launch record: the header, the two argument arrays,
-/// then the generation word as the last word (`runtime::ring_record_bytes`; the
-/// two files must change together). The width is the ring's, so the generation
-/// is at a fixed offset the card can find before it trusts any slot word.
-fn slot_record_bytes(mb: Mailbox) -> u32 {
-    crate::wire::ring_record_bytes(get(mb, RING_WRITER_OFFSET))
+/// padding, then the generation word as the last word. The width is the
+/// ring's widest (`wire::ring_record_bytes_max`), identical for every module
+/// (tt-metal's `launch_msg_t` is a compile-time struct), so the generation
+/// word sits at a fixed offset B can find before it trusts any slot word —
+/// no descriptor word is consulted for the size.
+fn slot_record_bytes(_mb: Mailbox) -> u32 {
+    crate::wire::ring_record_bytes_max()
 }
 
 /// The generation word of `slot`: the record's last word. The host writes it
@@ -485,19 +489,56 @@ fn slot_generation(mb: Mailbox, slot: u32) -> u32 {
 
 /// Read `slot`'s module tag (the two free words before its generation word) and
 /// make it this tile's request: the dispatcher compares it with the record it
-/// last loaded and moves the programs only when they differ.
-pub fn slot_tag(mb: Mailbox, slot: u32) {
+/// last loaded and moves the programs only when they differ. Returns false
+/// (and puts nothing) when the tag never validates — a phantom slot from
+/// stale L1 before the first install publishes the ring.
+pub fn slot_tag(mb: Mailbox, slot: u32) -> bool {
     if slot == RING_NONE {
-        return;
+        return false;
     }
     let at = slot_header_at(mb, slot);
-    // SAFETY: the record's two tag words, inside this tile's kernel config block.
-    let hi = unsafe { l1_read32(u64::from(at)) };
-    let lo = unsafe { l1_read32(u64::from(at) + 4) };
+    // Seqlock on the generation word: the host publishes it last, but a
+    // torn tag read (the slot being rewritten for a later lap while this
+    // generation's header is still landing) must not be trusted — re-read
+    // until the generation is stable across the tag read. Measured:
+    // parallel-launch dispatcher alignment refusals from a torn tag
+    // (src%64=35, 2026-12-15).
+    let mut hi = 0;
+    let mut lo = 0;
+    let mut gen = 0;
+    for _ in 0..65536 {
+        let before = slot_generation(mb, slot);
+        // SAFETY: the record's two tag words, inside this tile's kernel config block.
+        hi = unsafe { l1_read32(u64::from(at)) };
+        lo = unsafe { l1_read32(u64::from(at) + 4) };
+        // A torn tag read (bulk record still landing) shows as a generation
+        // change across the read or an unaligned offset — neither is a real
+        // tag (record offsets are 64-aligned by construction).
+        gen = slot_generation(mb, slot);
+        if gen == before && before != 0 && lo % 16 == 0 {
+            break;
+        }
+    }
+    if lo % 16 != 0 || gen == 0 {
+        // Stable garbage at this address: not a tear (that settles), a wrong
+        // slot/base read — before the first install publishes the ring, B's
+        // idle scan can consume a phantom slot from stale L1 image words.
+        // Report invalid instead of feeding it to `dram_read`: the caller
+        // stays in its idle loop (the read pointer already advanced past
+        // this slot), and the real slot is picked up when the host fills it.
+        put(mb, READ_AT, lo);
+        put(mb, READ_TO, hi);
+        put(mb, READ_LEN, slot);
+        put(mb, READ_DONE, get(mb, RING_RPTR));
+        unsafe { l1_write32(mb.result(), at) };
+        publish();
+        return false;
+    }
     put(mb, MODULE_ID, 1);
     put(mb, RECORD_HI, hi);
     put(mb, RECORD_LO, lo);
     publish();
+    true
 }
 
 /// The next queued slot, if any: the slot at B's own read pointer, once its
@@ -510,6 +551,15 @@ pub fn slot_tag(mb: Mailbox, slot: u32) {
 /// tt-metal's consumer advances `launch_msg_rd_ptr` the same way
 /// (`tt_metal/hw/firmware/src/tt-1xx/brisc.cc:536-545,572-573`).
 pub fn ring_next(mb: Mailbox, generation: u32) -> Option<(u32, u32)> {
+    // A ring install stages a zero RING_BASE (ring off), rewrites the
+    // descriptor and slots, then publishes the base last. B's idle scan must
+    // not consume across that window: re-read the base after the candidate
+    // and abandon the scan if it moved (including to zero) — the next idle
+    // pass retries against the fully landed ring.
+    let base_before = get(mb, RING_BASE);
+    if base_before == 0 {
+        return None;
+    }
     let depth = get(mb, RING_DEPTH);
     if depth == 0 {
         return None;
@@ -521,7 +571,7 @@ pub fn ring_next(mb: Mailbox, generation: u32) -> Option<(u32, u32)> {
     let rptr = get(mb, RING_RPTR);
     let slot = rptr % depth;
     let candidate = slot_generation(mb, slot);
-    if candidate == 0 || candidate <= generation {
+    if candidate == 0 || candidate <= generation || get(mb, RING_BASE) != base_before {
         return None;
     }
     put(mb, RING_RPTR, rptr.wrapping_add(1));
@@ -590,31 +640,41 @@ fn record_endpoint(hi: u32) -> (u8, u8) {
 /// `Dram::FULL`'s. tt-metal's prefetch core reads a relayed program the same
 /// way: the program's bank endpoint plus its offset, not a host table lookup
 /// (`cq_prefetch.cpp`, `process_relay_program_cmd`).
-fn dram_read(mb: Mailbox, hi: u32, at: u32, to_local: u32, len: u32) {
+fn dram_read(mb: Mailbox, hi: u32, at: u32, to_local: u32, len: u32, site: u32) {
     let (x, y) = record_endpoint(hi);
     let mut done = 0u32;
     while done < len {
         let n = (len - done).min(MAX_DRAM_REQUEST_BYTES);
         let from = Endpoint { x, y, addr: at.wrapping_add(done) };
-        let to = to_local.wrapping_add(done);
-        // Leave the four numbers (and a zero kind) for the host's panic dump
-        // BEFORE the issue: a refusal dump that reads all-zero names nothing
-        // (measured 2026-12-15: two card wedges dumped `at 0x0 len 0`).
-        put(mb, READ_AT, from.addr);
-        put(mb, READ_TO, to);
-        put(mb, READ_LEN, n);
-        put(mb, READ_DONE, done);
-        put(mb, READ_KIND, 0);
-        publish();
-        if let Err(kind) = noc::issue(Niu::Noc0, &Command::Read { from, to_local: to, len: n }, crate::noc::me(Niu::Noc0), TXN) {
+        if let Err(kind) = noc::issue(Niu::Noc0, &Command::Read { from, to_local: to_local.wrapping_add(done), len: n }, crate::noc::me(Niu::Noc0), TXN) {
+            // `check_copy` refused it (congruence, length or an address past
+            // MMIO). Leave the four numbers and the refusal kind for the
+            // host's panic dump before stopping: the values are the whole
+            // diagnosis, and the firmware cannot print. (Recording them
+            // before every issue instead wedged the dispatcher itself —
+            // measured 2026-12-15; the refusal path only.)
             use tt_isa::arch::blackhole::noc::niu::RequestError;
-            put(mb, READ_KIND, match kind {
+            put(mb, READ_AT, from.addr);
+            put(mb, READ_TO, to_local.wrapping_add(done));
+            put(mb, READ_LEN, n);
+            put(mb, READ_DONE, done);
+            let kind_code = match kind {
                 RequestError::Alignment => 1,
                 RequestError::Length => 2,
                 RequestError::InlineToL1 => 3,
-            });
+            };
+            put(mb, READ_KIND, kind_code);
+            // The refused read's own numbers ride in the panic code and the
+            // result word — the two mailbox words the host verifiably reads:
+            // the dump-block record above has never been observed to land
+            // (every card wedge dumped zeros there).
+            // code: base | kind<<8 | (src%16)<<12 | (dst%16)<<16 | (len%16)<<20
+            //     | (src%64)<<24 | site<<30   (site: 0 header, 1 body, 2 iface, 3 map)
+            // result: src (channel offset) — dst/len/done are in the code's
+            // residues plus the dump record when it lands.
+            unsafe { l1_write32(mb.result(), from.addr) };
             publish();
-            fail_in(mb, code::READ);
+            fail_in(mb, code::READ | (kind_code << 8) | ((from.addr & 0xf) << 12) | (((to_local.wrapping_add(done)) & 0xf) << 16) | ((n & 0xf) << 20) | (((from.addr & 0x3f)) << 24) | ((site & 0x3) << 30));
         }
         done += n;
     }
@@ -657,7 +717,7 @@ pub fn load_module(mb: Mailbox) {
     // The record's header is read over the program staging base, not the
     // device-wide ring at `KERNEL_CONFIG.base`: the ring belongs to the queue.
     let program_base = get(mb, PROGRAM_BASE);
-    dram_read(mb, hi, lo, program_base, RECORD_HEADER_WORDS * 4);
+    dram_read(mb, hi, lo, program_base, RECORD_HEADER_WORDS * 4, 0);
     let header = |k: u32| unsafe { l1_read32(u64::from(program_base) + 4 * u64::from(k)) };
     if header(H_MAGIC) != RECORD_MAGIC {
         fail_in(mb, code::HEADER_MAGIC);
@@ -718,10 +778,10 @@ pub fn load_module(mb: Mailbox) {
     if body_bytes == 0 || body_bytes > 0x40_0000 || !tt_isa::arch::blackhole::l1::program_fits(u64::from(program_base), u64::from(body_bytes)) {
         fail_in(mb, code::PROGRAM_FITS);
     }
-    dram_read(mb, hi, lo.wrapping_add(RECORD_BODY_START), program_base, body_bytes);
+    dram_read(mb, hi, lo.wrapping_add(RECORD_BODY_START), program_base, body_bytes, 1);
     // The pristine CB interface table, which every launch installs from.
     if iface_words != 0 {
-        dram_read(mb, hi, lo.wrapping_add(iface_offset), iface_addr, 4 * iface_words);
+        dram_read(mb, hi, lo.wrapping_add(iface_offset), iface_addr, 4 * iface_words, 2);
     }
     // The device's logical-to-physical map, from which the dispatcher derives
     // the worker set of every launch.
@@ -729,7 +789,7 @@ pub fn load_module(mb: Mailbox) {
         fail_in(mb, code::MAP_FITS);
     }
     if map_words != 0 {
-        dram_read(mb, hi, lo.wrapping_add(map_offset), coords, 4 * map_words);
+        dram_read(mb, hi, lo.wrapping_add(map_offset), coords, 4 * map_words, 3);
     }
     // The descriptor's per-module constants. The ring's base/depth/stride are
     // the device-wide install's and are not touched; only the writer offset

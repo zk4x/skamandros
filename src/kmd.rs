@@ -760,7 +760,7 @@ impl Kmd {
     /// retarget, a configuration register `bar0_write` puts in a different
     /// mapping, the generation that starts a core — because a write-combining
     /// buffer is not obligated to drain on its own.
-    pub fn window_write(&self, offset: u64, bytes: &[u8]) -> Result<(), ttStatus> {
+    pub fn window_write(&self, offset: u64, bytes: &[u8], strict: bool) -> Result<(), ttStatus> {
         let end = offset.checked_add(bytes.len() as u64).ok_or(ttStatus::TT_ERROR_BAR0_OVERFLOW)?;
         if end > BAR0_BYTES {
             refuse!(
@@ -769,7 +769,13 @@ impl Kmd {
                 bytes.len()
             );
         }
-        if std::env::var_os("SKAM_UC_WINDOW").is_some() {
+        // Strict-ordered writes (a publish whose later stores must not
+        // overtake it) go uncached: WC buffers drain out of order across
+        // buffers, so a WC bulk's last word can land before its first
+        // (measured: torn slot tags under parallel launches, 2026-12-15).
+        // tt-metal's CQ writes ride DMA with completion; UC stores are the
+        // in-order equivalent on this path.
+        if strict || std::env::var_os("SKAM_UC_WINDOW").is_some() {
             self.bar0.write_window(offset as usize, bytes);
         } else {
             self.bar0_wc.write_window(offset as usize, bytes);

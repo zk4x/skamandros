@@ -420,7 +420,7 @@ fn ring_slot_at(ring: crate::device::Ring, slot: u32) -> u32 {
 /// polls for a filled slot. The record's width is the ring's (a different width
 /// installs a new ring), so the offset is fixed.
 fn ring_generation_at(ring: crate::device::Ring, slot: u32) -> u32 {
-    ring_header_at(ring, slot) + crate::wire::ring_generation_offset(crate::device::slot_writer_offset(ring.args_words))
+    ring_header_at(ring, slot) + crate::wire::ring_record_bytes_max() - 4
 }
 
 /// A ring slot's done word, the last word of the slot.
@@ -450,8 +450,8 @@ const ROLE_SLOT: [u32; 3] = [3, 4, 5];
 // written by the card from the DRAM record it reads on a slot-tag change
 // (`load_module` and `slot_tag`).
 use crate::wire::{
-    DESC_DISPATCHER, DESC_FIELDS, DESC_PROGRAM_BASE, DESC_RESIDENT_HI, DESC_RESIDENT_LO, DESC_RING_BASE, DESC_RING_DEPTH, DESC_RING_RPTR, DESC_RING_STRIDE,
-    DESC_RING_WRITER_OFFSET,
+    DESC_DISPATCHER, DESC_FIELDS, DESC_MODULE_ID, DESC_PROGRAM_BASE, DESC_RECORD_HI, DESC_RECORD_LO, DESC_RESIDENT_HI, DESC_RESIDENT_LO, DESC_RING_BASE,
+    DESC_RING_DEPTH, DESC_RING_RPTR, DESC_RING_STRIDE, DESC_RING_WRITER_OFFSET,
 };
 /// The live CB interface table's bytes ([`crate::riscv::cb`]).
 const IFACE_TABLE_BYTES: u32 = crate::riscv::cb::COUNT * crate::riscv::cb::STRIDE;
@@ -1580,7 +1580,22 @@ fn run_begin(device: &mut Device, module: &Module, params: &[u64], grid: [u32; 2
         // against the previous process's slots.
         debug_assert_eq!(desc[DESC_RING_BASE as usize], 0, "the descriptor block must not turn the ring on; the publish store does");
         device.stage_words(crate::device::dump_word(0), &desc)?;
-        for word in [DESC_RESIDENT_HI, DESC_RESIDENT_LO] {
+        // Every word B itself writes in the descriptor must be zeroed
+        // uncached, not just staged: the staged cache believes the device
+        // holds the staged zero, but B's own puts (resident tag, ring read
+        // pointer, slot tag) moved those words, so a staged zero that
+        // matches the cache is never rewritten — a stale read pointer or
+        // tag then desyncs B's slot scan from the host's fill order
+        // (measured: parallel-launch dispatcher alignment refusals from a
+        // torn/stale slot tag).
+        for word in [
+            DESC_RESIDENT_HI,
+            DESC_RESIDENT_LO,
+            DESC_RING_RPTR,
+            DESC_MODULE_ID,
+            DESC_RECORD_HI,
+            DESC_RECORD_LO,
+        ] {
             device.write32_uncached(crate::device::dump_word(word), 0)?;
         }
         timing.add("tile descriptor", mark);
@@ -1859,13 +1874,13 @@ fn dispatch_launch(
     let generation = device.next_generation();
     // The generation is the record's last word: the same store publishes the
     // kernel address, the grid and the arguments.
-    let generation_at = crate::wire::ring_record_bytes(crate::device::slot_writer_offset(module.args_words)) as usize - 4;
+    let generation_at = crate::wire::ring_record_bytes_max() as usize - 4;
     let cached = if tensors_live(device, module, params) {
         device.cached_slot_image(module.hash, params, grid, dispatcher)
     } else {
         None
     };
-    let mut bytes = match cached {
+    let bytes = match cached {
         Some(bytes) => bytes,
         None => {
             let [args, writer_args] = args_for(device, module, params, grid, dispatcher, Some(&record))?.map(|(_, v)| v);
@@ -1877,25 +1892,27 @@ fn dispatch_launch(
             words.extend_from_slice(&args);
             words.resize(8 + writer as usize / 4, 0);
             words.extend_from_slice(&writer_args);
-            // Pad up to the generation's word, which is the record's last.
-            words.resize(crate::wire::ring_record_bytes(crate::device::slot_writer_offset(module.args_words)) as usize / 4 - 1, 0);
-            words.push(0);
             let bytes: Vec<u8> = words.iter().flat_map(|w| w.to_le_bytes()).collect();
             device.note_slot_image(module.hash, params, grid, dispatcher, bytes.clone());
             bytes
         }
     };
-    bytes[generation_at..generation_at + 4].copy_from_slice(&generation.to_le_bytes());
+    // The generation word publishes the record. It sits at the constant
+    // ring-max offset (`ring_record_bytes_max`, tt-metal's `launch_msg_t`
+    // is a compile-time struct — B finds it before trusting any slot word),
+    // past this module's own arrays; the padding between is never written
+    // or read. The prefix lands first (strict UC writes, in order), then
+    // the generation store: B seeing the generation implies the header
+    // landed. (WC posted writes drain out of order across WC buffers —
+    // measured: parallel-suite dispatcher alignment refusals from a torn
+    // slot tag, src%64=35.)
     timing.add("dispatcher args", mark);
-    debug_assert_eq!(
-        bytes.len() as u32,
-        crate::wire::ring_record_bytes(crate::device::slot_writer_offset(module.args_words)),
-        "the record is the slot header, its two argument arrays and the generation"
-    );
     let written = device.ring_head() + 1;
     timing.lap("record prepare");
     device.write_record(u64::from(record_at), &bytes)?;
     timing.lap("record window");
+    device.l1_fence()?;
+    device.write32(u64::from(record_at) + generation_at as u64, generation)?;
     device.advance_ring(1);
     timing.finish("cached submit");
     // The trail entry for this launch, so a report can name the kernel a

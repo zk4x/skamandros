@@ -140,6 +140,22 @@ impl ProgramCache {
         let (arena_address, arena_offset, endpoint, index) = self.reserve(device)?;
         let address = arena_address + u64::from(index) * RECORD_STRIDE;
         let offset = arena_offset + u64::from(index) * RECORD_STRIDE;
+        // The dispatcher's record reads must satisfy the NoC congruence rule
+        // (`src % 16 == dst % 16`) for every read it issues: header and body
+        // land at 64-aligned L1 addresses, iface/map at their plan addresses
+        // (place() above mirrors each plan address's low 6 bits). A violation
+        // here is a host-side launch wedge later (measured: parallel-suite
+        // dispatcher PANIC_READ alignment refusals, 2026-12-15) — name it at
+        // the insert instead.
+        assert!(
+            offset % 16 == 0
+                && (offset + u64::from(iface_offset)) % 16 == u64::from(crate::runtime::iface_pristine(module)) % 16
+                && (offset + u64::from(map_offset)) % 16 == u64::from(module.coords) % 16,
+            "program_cache: record {id} (module {:#x}) read congruence broken: offset {offset:#x}, iface_offset {iface_offset:#x} vs iface {:#x}, map_offset {map_offset:#x} vs coords {:#x}",
+            module.hash,
+            crate::runtime::iface_pristine(module),
+            module.coords,
+        );
 
         let mut bytes = vec![0u8; record_bytes as usize];
         let word = |bytes: &mut [u8], index: u32, value: u32| {

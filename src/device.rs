@@ -591,12 +591,12 @@ impl Link {
 
     /// Window bytes: L1 and DRAM through the tile-addressed TLB aperture.
     /// Write-combined on the card, and fenced by the link once a write is out.
-    fn bulk_write(&self, paddr: u64, bytes: &[u8]) {
+    fn bulk_write(&self, paddr: u64, bytes: &[u8], strict: bool) {
         match self {
             Link::Sim(lib) => lib.mem_write(paddr, bytes),
             Link::Driver(kmd) => {
                 let offset = bar0_offset(paddr).expect("a BAR0 address this driver wrote");
-                kmd.window_write(offset, bytes).expect("a BAR0 address this driver wrote");
+                kmd.window_write(offset, bytes, strict).expect("a BAR0 address this driver wrote");
             }
         }
     }
@@ -3692,7 +3692,7 @@ impl Device {
                 // block's tail; they are the whole diagnosis of the refusal,
                 // and they are read here, beside the code, not by walking a
                 // board that has stopped answering.
-                let read = if code == crate::wire::PANIC_READ {
+                let read = if code & 0xff == crate::wire::PANIC_READ || code & 0xff == 0x27 {
                     Some([
                         self.read32(crate::device::dump_word(crate::wire::READ_AT))?,
                         self.read32(crate::device::dump_word(crate::wire::READ_TO))?,
@@ -3705,16 +3705,28 @@ impl Device {
                 };
                 let refused = ttStatus::TT_ERROR_PROGRAM_REFUSED;
                 match read {
-                    Some([at, to, len, done, kind]) => eprintln!(
-                        "libskamandros: {refused}: tile ({}, {}) wrote PANICKED while the launch waited for generation {generation}, with panic code {code}: refused read at {at:#x} to {to:#x} len {len} offset {done} kind {}",
+                    Some([at, to, len, done, _]) if code & 0xff == 0x27 => eprintln!(
+                        "libskamandros: {refused}: tile ({}, {}) wrote PANICKED while the launch waited for generation {generation}, with panic code {code:#x}: slot_tag garbage tag lo={at:#x} hi={to:#x} slot={len} rptr={done} result(at)={:#x}",
                         self.tile.x(),
                         self.tile.y(),
-                        match kind {
+                        self.read32(mb.result()).unwrap_or(0),
+                    ),
+                    Some([at, to, len, done, kind]) => eprintln!(
+                        "libskamandros: {refused}: tile ({}, {}) wrote PANICKED while the launch waited for generation {generation}, with panic code {code:#x}: refused read at {at:#x} to {to:#x} len {len} offset {done} kind {} src%16={} dst%16={} len%16={} src%64={} site={} result={:#x}",
+                        self.tile.x(),
+                        self.tile.y(),
+                        match kind.max((code >> 8) & 0xf) {
                             1 => "alignment",
                             2 => "length",
                             3 => "inline-to-L1",
                             _ => "unrecorded",
-                        }
+                        },
+                        (code >> 12) & 0xf,
+                        (code >> 16) & 0xf,
+                        (code >> 20) & 0xf,
+                        (code >> 24) & 0x3f,
+                        ["header", "body", "iface", "map"][(code >> 30) as usize & 0x3],
+                        self.read32(mb.result()).unwrap_or(0),
                     ),
                     None => eprintln!(
                         "libskamandros: {refused}: tile ({}, {}) wrote PANICKED while the launch waited for generation {generation}, with panic code {code}",
@@ -3722,6 +3734,12 @@ impl Device {
                         self.tile.y()
                     ),
                 }
+                let read = read.map(|mut r| {
+                    if r[4] == 0 {
+                        r[4] = (code >> 8) & 0xf;
+                    }
+                    r
+                });
                 self.note_stall("await_word (panic)".into(), Some(mb.status()), Some(status::PANICKED), generation, read);
                 return Err(refused);
             }
@@ -4128,7 +4146,7 @@ impl Device {
             self.retarget_in(self.link.window(), tile, base, true, ordering)?;
             let bar = self.window_bar_offset() + offset;
             check_bar0(bar, here)?;
-            self.link.bulk_write(BAR0_BASE + bar, &bytes[done..done + here]);
+            self.link.bulk_write(BAR0_BASE + bar, &bytes[done..done + here], ordering == STRICT_AXI);
             done += here;
         }
         Ok(())
@@ -4322,7 +4340,7 @@ pub const fn ring_base() -> u64 {
 /// 17-word head, so the widest module the model builds (25 parameters, `stitch`)
 /// is 67 words. 256 leaves room to add parameters without moving any layout,
 /// and the ring it sizes is `RING_DEPTH * slot_bytes(256)`.
-pub const RING_MAX_ARGS_WORDS: u32 = 256;
+pub use crate::wire::RING_MAX_ARGS_WORDS;
 
 /// Slots in the device-wide command ring. It is one region at
 /// [`PROGRAM_AREA`] shared by every module. The ring's depth is the queue's

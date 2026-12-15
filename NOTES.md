@@ -13486,3 +13486,40 @@ BH spot-check: `a_block_matmul_is_the_same_product` on the bh sim passes
 `cargo fmt --check` clean for `src/passes/encode.rs` (the two warnings in
 the tree are `src/device.rs:3708` and `src/runtime.rs:1883`, the parent
 session's files). No card run.
+
+### Parallel-suite dispatcher wedges: phantom slots + torn slot publishes (2026-12-15)
+
+Repeated parallel card runs wedged in the dispatcher's record read
+(`PANIC_READ` alignment, `src%64` = 35/19/55 across captures; one
+`HEADER_MAGIC`). Three stacked mechanisms, all in the launch publish path:
+
+1. **Phantom slot consumption before first install.** B's idle loop scans
+   the ring from stale L1 (firmware-image words) before any install
+   publishes it: a stale generation word looks newer than `last_ran`, so
+   `ring_next` consumes a phantom slot and `slot_tag` reads image garbage
+   as a record offset (deterministic `lo=0x52223` at slot 2). Fix:
+   `slot_tag` reports validity (seqlock on generation + 16-alignment);
+   the idle loop skips invalid tags instead of consuming them (the read
+   pointer already advanced). tt-metal's CQ head doorbell has no phantom
+   state — the head register resets with the device.
+2. **Per-module record size.** The generation word's offset depended on a
+   descriptor word rewritten at every install, read by B mid-staging.
+   Fixed to tt-metal's constant `launch_msg_t` shape: record padded to
+   `ring_record_bytes_max()`, generation at a fixed offset, firmware
+   computes it from a constant (no descriptor read).
+3. **WC posted-write reordering.** Slot-record bulk writes via write-
+   combined BAR writes drain out of order across WC buffers, so the
+   generation word could land before the header. Strict-ordered writes
+   now go through the uncached window path (`kmd::window_write(strict)`),
+   publish order: args prefix (UC) → fence → generation store (UC).
+   B-owned descriptor words (`RING_RPTR`, tag words) are zeroed uncached
+   at install (the staged cache cannot know B wrote them).
+
+Diagnostics landed with it: refusal kind + read-site + congruence
+residues packed into the panic code and result word (dump-block record
+words never observed to land — the guard dump overwrites them);
+`SKAM_DEBUG=4` mcast-site pairing audit; insert-time congruence asserts;
+env grid override (`SKAM_NX/SKAM_NY`) in the mcast band test for Quasar.
+
+Verification: BH sim 145/145; card 145/145 serial and 6x parallel runs
+green after a board reset (previously wedged within 1-2 parallel runs).

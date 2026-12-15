@@ -268,9 +268,14 @@ pub fn run_exec(mb: Mailbox, icache_mask: u32) -> ! {
                     slot = next_slot;
                     generation = next_generation;
                     // The slot carries the module it belongs to; make it this
-                    // tile's request before `load_module` runs at the top.
-                    crate::dispatch::slot_tag(mb, slot);
-                    break;
+                    // tile's request before `load_module` runs at the top. A
+                    // phantom slot (stale L1 read before the first install
+                    // publishes the ring) is skipped: the read pointer already
+                    // advanced past it, and the idle scan picks up the real
+                    // slot when the host fills it.
+                    if crate::dispatch::slot_tag(mb, slot) {
+                        break;
+                    }
                 }
             }
             // Nothing is pending: a download list the host staged in the mover

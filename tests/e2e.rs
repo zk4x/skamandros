@@ -7584,8 +7584,11 @@ fn a_tt_metal_mcast_kernel_matmuls_a_band() {
     // the module packs from a 16-bit `DstId` and the pack's `In_data_format` is
     // its output format -- the configuration the simulator accepts. The body
     // runs, and the failing seam is past the pack (an unpack address).
-    const NX: u64 = 12;
-    const NY: u64 = 10;
+    // The grid: Blackhole's worker grid by default; SKAM_NX/SKAM_NY name a
+    // smaller one (Quasar's is 8x4) so the same band verifies there.
+    let env_grid = |name: &str, default: u64| std::env::var(name).ok().and_then(|v| v.parse().ok()).unwrap_or(default);
+    let nx = env_grid("SKAM_NX", 12);
+    let ny = env_grid("SKAM_NY", 10);
     // The tiling. The defaults are the band's own; the benchmark's is
     // `SKAM_OBH=8 SKAM_OBW=8 SKAM_SBH=2 SKAM_SBW=4`, the 64x128 subblock
     // accumulator its K sweep runs.
@@ -7604,7 +7607,7 @@ fn a_tt_metal_mcast_kernel_matmuls_a_band() {
     // block per core without inventing a second program.
     let nobh: u32 = std::env::var("SKAM_NOBH").ok().and_then(|v| v.parse().ok()).unwrap_or(1);
     let nobw: u32 = std::env::var("SKAM_NOBW").ok().and_then(|v| v.parse().ok()).unwrap_or(1);
-    let (m, n, k) = (32 * obh as usize * nobh as usize * NY as usize, 32 * obw as usize * nobw as usize * NX as usize, 32 * kb as usize * kblocks as usize);
+    let (m, n, k) = (32 * obh as usize * nobh as usize * ny as usize, 32 * obw as usize * nobw as usize * nx as usize, 32 * kb as usize * kblocks as usize);
     let kt = k / 32;
 
     const ONE_BF16: [u8; 2] = 0x3F80u16.to_le_bytes();
@@ -7623,7 +7626,7 @@ fn a_tt_metal_mcast_kernel_matmuls_a_band() {
         .replace("%pa = param bf16 983040", &format!("%pa = param bf16 {}", m * k))
         .replace("%pw = param bf16 2359296", &format!("%pw = param bf16 {}", n * k))
         .replace("%pc = param bf16 983040", &format!("%pc = param bf16 {}", m * n));
-    let scalars = [NX, NY, kt as u64, (n / 32) as u64];
+    let scalars = [nx, ny, kt as u64, (n / 32) as u64];
     let out = run_kernel_launches(&program, &scalars, &[&a, &b], &[2048, 2048], m * n * 2, 1).0;
     let got: Vec<f32> = out.chunks_exact(2).map(|c| f32::from_bits((u16::from_le_bytes(c.try_into().unwrap()) as u32) << 16)).collect();
     // The writer stores `%pc` page by page: page = tile row * ncols + tile

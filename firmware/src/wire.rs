@@ -38,6 +38,21 @@ pub const fn ring_generation_offset(writer_offset: u32) -> u32 {
     ring_record_bytes(writer_offset) - 4
 }
 
+/// The widest argument block the dispatcher path carries, in words. The slot
+/// record is this wide for every module (tt-metal's `launch_msg_t` is a
+/// compile-time struct, `dev_msgs.h:478`): the generation word then sits at a
+/// fixed offset every install agrees on, so B can find it before it trusts
+/// any slot word — a per-module record width made B compute the generation
+/// offset from a descriptor word a concurrent install was rewriting
+/// (measured: torn slot tags, dispatcher alignment refusals, 2026-12-15).
+pub const RING_MAX_ARGS_WORDS: u32 = 256;
+
+/// Bytes of one slot's launch record at the widest argument block: the
+/// constant record size every module's slot is padded to.
+pub const fn ring_record_bytes_max() -> u32 {
+    ring_record_bytes((RING_MAX_ARGS_WORDS * 4).next_multiple_of(16))
+}
+
 /// The done word's offset inside a slot: the last word of the slot's stride, a
 /// whole 32-byte block after the record so a launch's single store cannot
 /// overwrite the completion with padding.
