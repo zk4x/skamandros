@@ -13523,3 +13523,44 @@ env grid override (`SKAM_NX/SKAM_NY`) in the mcast band test for Quasar.
 
 Verification: BH sim 145/145; card 145/145 serial and 6x parallel runs
 green after a board reset (previously wedged within 1-2 parallel runs).
+
+### Fast-debug playbook: mcast sync + dispatcher publish (2026-12-15)
+
+One-command captures, in the order to run them:
+
+1. **Pairing audit (sim, seconds):**
+   `SKAM_DEBUG=4 TT_METAL_SIMULATOR=$PWD/sims/blackhole/libttsim_bh.so cargo test --test e2e a_tt_metal_mcast_kernel_matmuls_a_band -- --exact --nocapture`
+   Prints per-site arrive/GOT/DONE/credit counts with loop depths.
+   `MCAST AUDIT` lines name unpaired signals (missing GOT path, DONE never
+   counting, flag polled never cleared). Clean mcast/zz_expand/bf8
+   programs: arrive 1/1, GOT incr 3, waits 1, DONE incr 1, reads 2.
+   Proven firing: deleting one GOT increment trips the audit on sim.
+2. **Stage marks on timeout:** `SKAM_STAGES=1` — the leader writes its
+   expand step (1..7) per site; a timed-out launch's dumps name the step.
+3. **Card wedge marker** (`/tmp/tenstorrent_card.wedged`): panic code now
+   packs refusal kind + read site (header/body/iface/map) + congruence
+   residues; the `read` line decodes to `refused site ... kind alignment
+   src%16=.. dst%16=.. len%16=.. src%64=..`. Signature table:
+   - `site=header`, src%64 odd → slot-tag/desc read torn or phantom slot
+     (publish path: slot header, generation word, or B-owned desc words).
+   - `site=body`, src%16!=dst%16 → record offset vs program_base
+     congruence (insert layout; `program_cache` asserts now fire there).
+   - `site=iface/map`, residue mismatch → header field vs plan address
+     congruence (`place()` mirroring broken by a stale header field).
+   - `len%16!=0` → length split bug in `dram_read` chunking.
+   - code `0x27` family (now SLOT_TAG-invalid, no panic) → phantom slot
+     before first install; check rptr/install desync.
+4. **Record inserts:** `SKAM_DEBUG=1` prints every record's endpoint +
+   offset at compile; a ≡35 (mod 64) offset in that log names the bad
+   record directly. Insert-time asserts fire there first now.
+5. **Sim/fast reproductions:** tagged B data (column value = tc+1)
+   exposes page-layout permutations sim-side; `TTSIM_HYP=1,2,4,5` bends
+   ttsim's bank/DEST_TARGET semantics toward silicon for card-only
+   value bugs; `SKAM_NO_CTXALT=1`, `SKAM_NO_MCAST_FENCE=1`,
+   `SKAM_NO_LINKED=1`, `SKAM_BLOCK_MOP` (removed) are the recorded
+   discriminator knobs — each maps to one protocol element in the
+   tt-metal diff table above.
+Correction to the playbook above: on hardware the panic path reads
+nothing beyond the panic code word itself (no dump-block/result reads
+after a wedge — the code's packed kind/site/residues are the whole
+diagnosis). Dump-record reads remain simulator-only.

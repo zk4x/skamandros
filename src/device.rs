@@ -3688,30 +3688,30 @@ impl Device {
             }
             if self.read32_poll(mb.status())? == status::PANICKED {
                 let code = self.read32(mb.panic_code())?;
-                // A refused record read leaves its four arguments in the dump
-                // block's tail; they are the whole diagnosis of the refusal,
-                // and they are read here, beside the code, not by walking a
-                // board that has stopped answering.
-                let read = if code & 0xff == crate::wire::PANIC_READ || code & 0xff == 0x27 {
-                    Some([
-                        self.read32(crate::device::dump_word(crate::wire::READ_AT))?,
-                        self.read32(crate::device::dump_word(crate::wire::READ_TO))?,
-                        self.read32(crate::device::dump_word(crate::wire::READ_LEN))?,
-                        self.read32(crate::device::dump_word(crate::wire::READ_DONE))?,
-                        self.read32(crate::device::dump_word(crate::wire::READ_KIND))?,
-                    ])
+                // No card reads beyond the panic code itself after a wedge:
+                // the refusal's kind/site/residues ride in the code word
+                // (packed by `dram_read`), so the diagnosis needs no dump
+                // reads. On the simulator the dump record is still read —
+                // it is local memory there, and it exercises the same path.
+                let simulated = self.link.is_simulated();
+                let read = if code & 0xff == crate::wire::PANIC_READ {
+                    if simulated {
+                        Some([
+                            self.read32(crate::device::dump_word(crate::wire::READ_AT))?,
+                            self.read32(crate::device::dump_word(crate::wire::READ_TO))?,
+                            self.read32(crate::device::dump_word(crate::wire::READ_LEN))?,
+                            self.read32(crate::device::dump_word(crate::wire::READ_DONE))?,
+                            self.read32(crate::device::dump_word(crate::wire::READ_KIND))?,
+                        ])
+                    } else {
+                        Some([0, 0, 0, 0, code >> 8])
+                    }
                 } else {
                     None
                 };
                 let refused = ttStatus::TT_ERROR_PROGRAM_REFUSED;
                 match read {
-                    Some([at, to, len, done, _]) if code & 0xff == 0x27 => eprintln!(
-                        "libskamandros: {refused}: tile ({}, {}) wrote PANICKED while the launch waited for generation {generation}, with panic code {code:#x}: slot_tag garbage tag lo={at:#x} hi={to:#x} slot={len} rptr={done} result(at)={:#x}",
-                        self.tile.x(),
-                        self.tile.y(),
-                        self.read32(mb.result()).unwrap_or(0),
-                    ),
-                    Some([at, to, len, done, kind]) => eprintln!(
+                    Some([at, to, len, done, kind]) if simulated => eprintln!(
                         "libskamandros: {refused}: tile ({}, {}) wrote PANICKED while the launch waited for generation {generation}, with panic code {code:#x}: refused read at {at:#x} to {to:#x} len {len} offset {done} kind {} src%16={} dst%16={} len%16={} src%64={} site={} result={:#x}",
                         self.tile.x(),
                         self.tile.y(),
@@ -3728,6 +3728,22 @@ impl Device {
                         ["header", "body", "iface", "map"][(code >> 30) as usize & 0x3],
                         self.read32(mb.result()).unwrap_or(0),
                     ),
+                    Some(_) => eprintln!(
+                        "libskamandros: {refused}: tile ({}, {}) wrote PANICKED while the launch waited for generation {generation}, with panic code {code:#x}: refused read kind {} site {} src%16={} dst%16={} len%16={} src%64={}",
+                        self.tile.x(),
+                        self.tile.y(),
+                        match (code >> 8) & 0xf {
+                            1 => "alignment",
+                            2 => "length",
+                            3 => "inline-to-L1",
+                            _ => "unrecorded",
+                        },
+                        ["header", "body", "iface", "map"][(code >> 30) as usize & 0x3],
+                        (code >> 12) & 0xf,
+                        (code >> 16) & 0xf,
+                        (code >> 20) & 0xf,
+                        (code >> 24) & 0x3f,
+                    ),
                     None => eprintln!(
                         "libskamandros: {refused}: tile ({}, {}) wrote PANICKED while the launch waited for generation {generation}, with panic code {code}",
                         self.tile.x(),
@@ -3736,7 +3752,10 @@ impl Device {
                 }
                 let read = read.map(|mut r| {
                     if r[4] == 0 {
-                        r[4] = (code >> 8) & 0xf;
+                        // Pack the whole code tail (kind | residues | site)
+                        // so the marker decodes the read site without the
+                        // dump record having to land.
+                        r[4] = code >> 8;
                     }
                     r
                 });

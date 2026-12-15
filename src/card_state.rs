@@ -127,6 +127,25 @@ impl WedgeStatus {
         }
         if let Some([at, to, len, done, kind]) = self.read {
             out.push_str(&format!("read {at:#x} {to:#x} {len:#x} {done:#x} kind {kind}\n"));
+            // kind > 3 is the packed panic-code tail (kind | src%16<<4 |
+            // dst%16<<8 | len%16<<12 | src%64<<16 | site<<22): decode it so
+            // the marker alone names the refused read.
+            if kind > 3 {
+                let site = ["header", "body", "iface", "map"][((kind >> 22) & 0x3) as usize];
+                out.push_str(&format!(
+                    "refused site {site} kind {} src%16={} dst%16={} len%16={} src%64={}\n",
+                    match kind & 0xf {
+                        1 => "alignment",
+                        2 => "length",
+                        3 => "inline-to-L1",
+                        _ => "unrecorded",
+                    },
+                    (kind >> 4) & 0xf,
+                    (kind >> 8) & 0xf,
+                    (kind >> 12) & 0xf,
+                    (kind >> 16) & 0x3f,
+                ));
+            }
         }
         out
     }

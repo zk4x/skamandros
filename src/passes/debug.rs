@@ -512,9 +512,19 @@ impl Kernel {
             }
         };
         let word_of = |sym: Option<Sym>, at: i32| -> Option<(usize, i32)> { if let Some(Sym::Site(i, k)) = sym { Some((i, k + at)) } else { None } };
+        // Loop depth of each signal's first site: the wait must sit at the
+        // expand trip's own loop head, the DONE increment at consumption —
+        // a depth mismatch is the classic arrival placed at the wrong nest.
+        let mut depth = [0usize; 5];
+        let mut got_wait_depth: Vec<Option<usize>> = vec![None; self.mcast.len()];
+        let mut done_depth: Vec<Option<usize>> = vec![None; self.mcast.len()];
+        let mut arrive_depth: Vec<Option<usize>> = vec![None; self.mcast.len()];
         for (core, op) in self.iter() {
-            let regs = &mut regval[core.slot()];
+            let slot = core.slot();
+            let regs = &mut regval[slot];
             match *op {
+                Op::Loop { .. } | Op::LoopReg { .. } => depth[slot] += 1,
+                Op::EndLoop => depth[slot] = depth[slot].saturating_sub(1),
                 Op::Li { reg, value } => regs[reg as usize] = Some(Sym::Abs(value)),
                 Op::LoadArg { reg, arg } => {
                     regs[reg as usize] = (arg == crate::passes::mover::ARG_MCAST_SITES).then_some(Sym::Sites);
@@ -530,8 +540,18 @@ impl Kernel {
                     if let Some((site, off)) = word_of(regs.get(base as usize).copied().flatten(), 0) {
                         if site < counts.len() {
                             match off {
-                                ARRIVE => counts[site][0] += 1,
-                                GOT => counts[site][3] += 1,
+                                ARRIVE => {
+                                    if arrive_depth[site].is_none() {
+                                        arrive_depth[site] = Some(depth[slot]);
+                                    }
+                                    counts[site][0] += 1
+                                }
+                                GOT => {
+                                    if got_wait_depth[site].is_none() {
+                                        got_wait_depth[site] = Some(depth[slot]);
+                                    }
+                                    counts[site][3] += 1
+                                }
                                 CREDIT => counts[site][6] += 1,
                                 _ => {}
                             }
@@ -544,7 +564,12 @@ impl Kernel {
                             match off {
                                 ARRIVE => counts[site][1] += 1,
                                 GOT => counts[site][2] += 1,
-                                DONE => counts[site][4] += 1,
+                                DONE => {
+                                    if done_depth[site].is_none() {
+                                        done_depth[site] = Some(depth[slot]);
+                                    }
+                                    counts[site][4] += 1
+                                }
                                 _ => {}
                             }
                         }
@@ -567,8 +592,8 @@ impl Kernel {
         eprintln!("--- mcast sites (SKAM_DEBUG mcast pairing) ---");
         for (i, c) in counts.iter().enumerate() {
             eprintln!(
-                "site {i} base {:#x}: arrive polls {} writes {}; GOT incr {} waits {}; DONE incr {} reads {}; credit polls {}",
-                self.mcast[i].base, c[0], c[1], c[2], c[3], c[4], c[5], c[6]
+                "site {i} base {:#x}: arrive polls {} writes {} (depth {:?}); GOT incr {} waits {} (wait depth {:?}); DONE incr {} reads {} (depth {:?}); credit polls {}",
+                self.mcast[i].base, c[0], c[1], arrive_depth[i], c[2], c[3], got_wait_depth[i], c[4], c[5], done_depth[i], c[6]
             );
             if c[0] > 0 && c[1] == 0 {
                 eprintln!("MCAST AUDIT site {i}: arrive flag polled but never written or cleared in-stream — flag protocol unpaired");
