@@ -29,6 +29,11 @@ use crate::kernel::{Core, Kernel, Op, Target};
 /// format a tile's `UNPACR` reads is present whichever context it lands in.
 impl Kernel {
     pub fn unpack_context(&mut self) {
+        // Test-only control (2026-12-15): SKAM_NO_CTXALT=1 runs every tile in
+        // context 0 — the discriminator for the mcast odd-tile zeros.
+        if std::env::var_os("SKAM_NO_CTXALT").is_some() {
+            return;
+        }
         use tt_isa::arch::blackhole::backend::{block, cond};
         use tt_isa::cfg::blackhole::thcon;
         match self.target {

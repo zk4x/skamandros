@@ -13055,3 +13055,36 @@ Datums (qsr sim `sims/quasar/libttsim_qsr.so`, bh sim
   counter addresses the block's contiguous pages from the write-pointer base
   is a question only a run can answer.
 
+
+### mcast band card failure: discriminator results (2026-12-15)
+
+State: tile path (`block_mop=false`), ctxalt pass on, sim 145-green baseline
+unaffected. Card datum, all variants below: mcast band fails, first bad
+tile (0,288)=core2 local (0,1), value 0.0; bf8/acc2x2/acc_k/computed/
+constant pass in the same runs. No wedge in any run below.
+
+Rejected by datum (each sim-green, card-identical failure):
+- Tile-end `WaitUnpacker{u1}` drain added in `matmul_tile_mop` (the earlier
+  `Op::MopSync` drains were no-ops: `encode_mop_sync` only touches the done
+  word and discards the load). Bases-vs-replay race is not it.
+- `SKAM_NO_CTXALT=1` (single context): identical first bad tile. The
+  ctxalt pass is not it either (with it on, one epoch showed all odd cols
+  bad, 424 tiles; pattern drifts with board state).
+- `expand_pull` program variant (receivers read leader L1 after the flag):
+  identical. Arrival/flag ordering is not it.
+- Per-tile `DEST_TARGET` reset + `ADDR_MOD_DST` restore removed from the
+  tile epilogue (cfg-overtake theory: tile0 offset is 0 anyway, tiles 1-3
+  would land on row 0): identical. Reverted (restores are tt-metal's
+  per-op-init pattern and other ops rely on the walk).
+- `SKAM_DEPTH=4`, `SKAM_KBLOCKS=2`, `SKAM_SBW=4`: identical first bad.
+  `SKAM_OBW=1`: first bad (32,64) value 1.0. `SKAM_OBH=2 SKAM_OBW=2`:
+  first bad (0,160) value 1.0.
+- Block-MOP path (`SKAM_BLOCK_MOP`, since reverted to `false`): sim exact,
+  card garbage 1.08e38 at (0,32) — the known block-path seam, unchanged.
+
+Surviving shape: second tile of a statement contributes nothing on the
+card (all k blocks), exact in sim; 16-bit dst (mcast acc bf16) vs the
+passing f32-acc two-by-two. Next suspects: 16-bit-dst-specific DEST_TARGET
+/ DestIncr semantics silicon-vs-sim, and the packer's read of dst1 rows
+vs math's late writes. The tile-end drain and the `SKAM_NO_CTXALT` knob
+stay in tree as controls.

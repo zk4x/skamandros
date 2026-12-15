@@ -8772,6 +8772,12 @@ fn matmul_tile_mop(
             unpack_config_cached(m, &mut cfg_cache, Op::unpack_config(unit, true, dtype, haloize, unit == 0, dtype.bytes() * FACE_ELEMENTS));
         }
     }
+    // Drain this thread's expander before rewriting the base words the
+    // previous tile's replay unpacks still read. We run one config context,
+    // so the sequencer's base stores for tile N+1 race the expander's replay
+    // reads for tile N on silicon (sim's in-order expander hides it; measured
+    // as odd tiles computing from a wrong page on the card). tt-metal avoids
+    // the drain by alternating contexts instead (`switch_config_context`).
     m.push(Core::Unpack, Op::sem_poll_below(SEM_UNPACK_SYNC, 2));
     unpack_bases_together(m, &mut base_cache, (cb_a, page_a, extra_a), (cb_b, page_b, extra_b))?;
     // `_llk_unpack_AB_matmul_init_`'s counters and banks are written once per
@@ -8781,6 +8787,17 @@ fn matmul_tile_mop(
     m.push(Core::Unpack, Op::unpacr_word(1, true, 0));
     m.push(Core::Unpack, Op::mop(0, 0, 0));
     m.push(Core::Unpack, Op::sem_get(SEM_UNPACK_SYNC));
+    // Drain both unpackers before the next tile's base stores rewrite the
+    // words this tile's replay unpacks read. One config context only, so the
+    // sequencer's stores for tile N+1 race the expander's replay reads for
+    // tile N on silicon (sim's in-order expander hides it). At tile end the
+    // drain also covers the next block's first tile, which a start-of-tile
+    // drain would skip (`first`); tt-metal avoids the drain by alternating
+    // contexts instead (`switch_config_context`). The credit post lives in
+    // `unpack_bases_together` (tt-metal's order), already paired above.
+    // (`Op::MopSync` is no drain: its encoding only touches the done word
+    // and discards the load — a hazard fence, not a wait.)
+    m.push(Core::Unpack, Op::WaitUnpacker { unit: 1 });
     // The tile's products in tt-metal's order (`matmul_configure_mop`,
     // `llk_math_matmul.h:415-458`): the four destination faces of a `SrcB`
     // face, accumulated over the two K faces. A packed product replays the
