@@ -1,7 +1,8 @@
 #!/usr/bin/env bash
 # Download the Tenstorrent ttsim simulators and run the full test suite on the
 # Blackhole simulator and on the Quasar simulator, plus the C examples in
-# examples/ (built against the release library) on each sim.
+# examples/ (built against the release library) on each sim. When a card is
+# present (/dev/tenstorrent), the same suite and examples also run on it.
 #
 #   ./run_ci.sh                 # download (if missing), then both suites
 #   ONLY=blackhole ./run_ci.sh  # one sim only (blackhole|quasar)
@@ -128,6 +129,41 @@ fi
 if [[ -z "$ONLY" || "$ONLY" == "quasar" ]]; then
     run_suite quasar "$SIM_DIR/quasar/libttsim_qsr.so" || failures=$((failures + 1))
     run_examples quasar "$SIM_DIR/quasar/libttsim_qsr.so" || failures=$((failures + 1))
+fi
+
+# The card, when one is present (`/dev/tenstorrent`, the tt-kmd device dir):
+# the same suite and examples against silicon, last so a card failure never
+# masks the sim results. A stale wedge marker fails it fast by design.
+if [[ -z "$ONLY" || "$ONLY" == "blackhole" ]] && [[ -d /dev/tenstorrent ]]; then
+    echo "=== card: TT_HARDWARE=1 ==="
+    card_status=0
+    if [[ -n "$FILTER" ]]; then
+        TT_HARDWARE=1 cargo test "$FILTER" -- --test-threads=1 || card_status=$?
+    else
+        TT_HARDWARE=1 cargo test -- --test-threads=1 || card_status=$?
+    fi
+    if [[ $card_status -eq 0 ]]; then
+        echo "=== card: PASS ==="
+    else
+        echo "=== card: FAIL (cargo exit ${card_status}) ==="
+        failures=$((failures + 1))
+    fi
+    echo "=== card examples: TT_HARDWARE=1 ==="
+    examples_status=0
+    for bin in target/examples-ci/*; do
+        env TT_HARDWARE=1 LD_LIBRARY_PATH="$PWD/target/release" timeout 300 "$bin"
+        rc=$?
+        if [[ $rc -ne 0 ]]; then
+            echo "examples: $(basename "$bin") FAILED (exit $rc)"
+            examples_status=1
+        fi
+    done
+    if [[ $examples_status -eq 0 ]]; then
+        echo "=== card examples: PASS ==="
+    else
+        echo "=== card examples: FAIL ==="
+        failures=$((failures + 1))
+    fi
 fi
 
 if [[ $failures -ne 0 ]]; then
