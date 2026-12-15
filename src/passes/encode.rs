@@ -1086,10 +1086,7 @@ fn encode_unpack(ops: &[Op], out: &mut Stream, dst_is_16_bit: bool, core_info: u
                 let word = matches!(*op, Op::SetadcxWord { .. });
                 let kind = if word { "SetadcxWord" } else { "Setadcx" };
                 if count == 0 {
-                    return Err(refuse(
-                        ttStatus::TT_ERROR_UNPACK_ZERO_RANGE,
-                        format_args!("{kind} on unit {unit} has count 0"),
-                    ));
+                    return Err(refuse(ttStatus::TT_ERROR_UNPACK_ZERO_RANGE, format_args!("{kind} on unit {unit} has count 0")));
                 }
                 let u = usize::from(unit);
                 state.x0[u] = first;
@@ -2442,191 +2439,122 @@ fn encode_pack(ops: &[Op], out: &mut Stream, dst_is_16_bit: bool, core_info: u32
             }
             continue;
         }
-        match op.clone() {
-            Op::Loop { count } => {
-                // The bank's format fields are what the first pack of the body
-                // writes anyway; only the accumulate bit may differ from the
-                // tail the loop came from, and that is the one-word reconfig.
-                last_acc = None;
-                last_offset = None;
-                open_loop(out, &mut loops, count)?;
-            }
-            Op::IfNonZero { cond } => {
-                // A conditional body is a RISC-V `bne` over a `jal` that jumps
-                // the body, exactly as the mover's encoder writes it.
-                out.rv(rv::bne(cond, reg::ZERO, 8));
-                ifs.push(out.len());
-                out.rv(rv::jal(reg::ZERO, 0));
-            }
-            Op::EndIf => {
-                let at = ifs.pop().ok_or_else(|| crate::status::internal_bug("encode: an endif has no if"))?;
-                let forward = ((out.len() as i32) - (at as i32)) * 4;
-                out.patch(at, rv::jal(reg::ZERO, forward));
-            }
-            Op::EndLoop => close_loop(out, &mut loops)?,
-            Op::SemWait { sem, .. } => {
-                out.extend(sync::take(semaphore(sem)?, Before::EVERYTHING));
-            }
-            Op::SemWaitNoGet { sem, .. } => {
-                out.push(sync::wait_nonzero(semaphore(sem)?, Before::EVERYTHING));
-            }
-            Op::SemGet { sem } => out.push(sync::get(semaphore(sem)?)),
-            Op::SemPost { sem } => {
-                out.extend(sync::post_after(sync::Unit::Packer, semaphore(sem)?));
-            }
-            Op::SemWaitFree { sem } => {
-                out.push(sync::wait_below_max(semaphore(sem)?, Before::EVERYTHING));
-            }
-            Op::TensixSync => encode_tensix_sync(out)?,
-            Op::MopSync => encode_mop_sync(out)?,
-            Op::CbReserve { cb, n } => {
-                out.asm(|a| rv::cb::reserve_back(a, reg::A6, u32::from(cb), n, [reg::T0, reg::T1, reg::T2]))?;
-            }
-            Op::CbPush { cb, n } => {
-                // The page is only visible to the writer once the pack has
-                // written it: the `STALLWAIT` holds back later pushed work, and
-                // the coprocessor check holds this core's store back until the
-                // packer has retired and its L1 writes have landed.
-                out.push(
-                    wait_for_packer(Before::EVERYTHING)
-                        .map_err(|e| crate::status::internal_bug(format_args!("encode: packer wait: {e}")))?,
-                );
-                out.asm(|a| {
-                    rv::coprocessor_done(a);
-                    Ok(())
-                })?;
-                out.asm(|a| rv::cb::push_back(a, reg::A6, u32::from(cb), n, [reg::T0, reg::T1, reg::T2, reg::T6]))?;
-            }
-            Op::SetDmaReg { value, target, high } => {
-                out.asm(|a| {
-                    if high {
-                        a.word(rv::srli(reg::T1, value, 16));
-                        a.word(rv::slli(reg::T1, reg::T1, 8));
-                    } else {
-                        a.word(rv::slli(reg::T1, value, 16));
-                        a.word(rv::srli(reg::T1, reg::T1, 16));
-                        a.word(rv::slli(reg::T1, reg::T1, 8));
-                    }
-                    a.li(reg::T2, SETDMAREG);
-                    a.word(rv::or(reg::T1, reg::T1, reg::T2));
-                    a.word(rv::ori(reg::T1, reg::T1, (u32::from(target) * 2) as i32 + i32::from(high as u8)));
-                    a.li(reg::T2, INSTRN_BUF);
-                    a.word(rv::sw(reg::T1, reg::T2, 0));
-                    Ok(())
-                })?;
-            }
-            Op::Wrcfg { input, cfg } => {
-                out.push(backend::write_word(u32::from(input), cfg).map_err(|_| ttStatus::TT_ERROR_STALLWAIT)?);
-            }
-            Op::Stallwait { block, cond } => {
-                out.push(backend::stallwait(block, cond).map_err(|_| ttStatus::TT_ERROR_STALLWAIT)?);
-            }
-            Op::Mop { template, count, mask_lo } => out.push(
-                backend::mop(u32::from(template), u32::from(count), u32::from(mask_lo))
-                    .map_err(|_| ttStatus::TT_ERROR_STALLWAIT)?,
-            ),
-            Op::MopCfg { mask_hi } => out.push(backend::mop_cfg(u32::from(mask_hi)).map_err(|_| ttStatus::TT_ERROR_STALLWAIT)?),
-            Op::RdCfg { gpr, cfg } => {
-                out.push(encode::rdcfg(u32::from(gpr), u32::from(cfg)).map_err(|_| ttStatus::TT_ERROR_STALLWAIT)?)
-            }
-            Op::AddDmaReg { d, a, b } => {
-                out.push(encode::adddmareg(u32::from(d), u32::from(a), u32::from(b)).map_err(|_| ttStatus::TT_ERROR_STALLWAIT)?)
-            }
-            Op::Replay { index, count, exec, load } => out.push(
-                encode::replay(u32::from(index), u32::from(count), u32::from(exec), u32::from(load))
-                    .map_err(|_| ttStatus::TT_ERROR_STALLWAIT)?,
-            ),
-            Op::WaitUnpacker { unit } => {
-                out.push(wait_for_unpacker0(Before::EVERYTHING).map_err(|_| ttStatus::TT_ERROR_STALLWAIT)?);
-                if unit == 1 {
+        if encode_sem(op, out)? || encode_ctrl(op, out)? {
+            // encoded by the shared semaphore/control helpers
+        } else {
+            match op.clone() {
+                Op::Loop { count } => {
+                    // The bank's format fields are what the first pack of the body
+                    // writes anyway; only the accumulate bit may differ from the
+                    // tail the loop came from, and that is the one-word reconfig.
+                    last_acc = None;
+                    last_offset = None;
+                    open_loop(out, &mut loops, count)?;
+                }
+                Op::IfNonZero { cond } => open_if(out, &mut ifs, cond)?,
+                Op::EndIf => close_if(out, &mut ifs)?,
+                Op::EndLoop => close_loop(out, &mut loops)?,
+                Op::SemPost { sem } => {
+                    out.extend(sync::post_after(sync::Unit::Packer, semaphore(sem)?));
+                }
+                Op::CbReserve { cb, n } => {
+                    out.asm(|a| rv::cb::reserve_back(a, reg::A6, u32::from(cb), n, [reg::T0, reg::T1, reg::T2]))?;
+                }
+                Op::CbPush { cb, n } => {
+                    // The page is only visible to the writer once the pack has
+                    // written it: the `STALLWAIT` holds back later pushed work, and
+                    // the coprocessor check holds this core's store back until the
+                    // packer has retired and its L1 writes have landed.
                     out.push(
-                        tt_isa::arch::blackhole::backend::wait_for_unpacker1(Before::EVERYTHING)
-                            .map_err(|_| ttStatus::TT_ERROR_STALLWAIT)?,
+                        wait_for_packer(Before::EVERYTHING)
+                            .map_err(|e| crate::status::internal_bug(format_args!("encode: packer wait: {e}")))?,
                     );
+                    out.asm(|a| {
+                        rv::coprocessor_done(a);
+                        Ok(())
+                    })?;
+                    out.asm(|a| rv::cb::push_back(a, reg::A6, u32::from(cb), n, [reg::T0, reg::T1, reg::T2, reg::T6]))?;
                 }
-            }
-            Op::WaitPacker => {
-                out.push(wait_for_packer(Before::EVERYTHING).map_err(|_| ttStatus::TT_ERROR_STALLWAIT)?);
-            }
-            Op::Nop => out.push(backend::nop()),
-            Op::SetPackConfig { dtype, mask, l1_acc } => {
-                // A bf16 page out of a 32-bit `DstId` is the packer's own early
-                // conversion (`pack_fmt_conv_mode = 0x105`, tt-metal's
-                // `is_packer_to_L1_early_conversion_supported`: `Float32` ->
-                // `Float16_b`). `pack_config` already writes the two formats and
-                // `Read_32b_data`, so the mode is the one the hardware takes;
-                // `ttsim` refuses to model it (`TENSIX_EXECUTE_PACR`'s accepted
-                // list has no `0x105`), so a launch would abort there. The
-                // compiler still emits it: the silicon path exists and only the
-                // simulator cannot run it.
-                if last_config == Some((dtype, mask)) {
-                    // Only the accumulate bit differs: that is one config word,
-                    // tt-metal's `_llk_pack_reconfig_l1_acc_`
-                    // (`packer_l1_acc(block == 0 ? 0 : 1)`), not the whole
-                    // 22-field packer bank (`pack_reconfig_data_format`).
-                    if last_acc != Some(l1_acc) {
-                        let mut words = ConfigWords::new();
-                        config_set(&mut words, thcon::THCON_SEC0_REG1_Pack_L1_Acc, u32::from(l1_acc))?;
-                        out.extend(config_program(&words)?);
-                        out.push(stallwait(block::PACKER | block::CONFIG, cond::CONFIG_BUSY)?);
-                        last_acc = Some(l1_acc);
+                Op::SetDmaReg { value, target, high } => set_dma_reg(out, value, target, high)?,
+                Op::SetPackConfig { dtype, mask, l1_acc } => {
+                    // A bf16 page out of a 32-bit `DstId` is the packer's own early
+                    // conversion (`pack_fmt_conv_mode = 0x105`, tt-metal's
+                    // `is_packer_to_L1_early_conversion_supported`: `Float32` ->
+                    // `Float16_b`). `pack_config` already writes the two formats and
+                    // `Read_32b_data`, so the mode is the one the hardware takes;
+                    // `ttsim` refuses to model it (`TENSIX_EXECUTE_PACR`'s accepted
+                    // list has no `0x105`), so a launch would abort there. The
+                    // compiler still emits it: the silicon path exists and only the
+                    // simulator cannot run it.
+                    if last_config == Some((dtype, mask)) {
+                        // Only the accumulate bit differs: that is one config word,
+                        // tt-metal's `_llk_pack_reconfig_l1_acc_`
+                        // (`packer_l1_acc(block == 0 ? 0 : 1)`), not the whole
+                        // 22-field packer bank (`pack_reconfig_data_format`).
+                        if last_acc != Some(l1_acc) {
+                            let mut words = ConfigWords::new();
+                            config_set(&mut words, thcon::THCON_SEC0_REG1_Pack_L1_Acc, u32::from(l1_acc))?;
+                            out.extend(config_program(&words)?);
+                            out.push(stallwait(block::PACKER | block::CONFIG, cond::CONFIG_BUSY)?);
+                            last_acc = Some(l1_acc);
+                        }
+                        continue;
                     }
-                    continue;
-                }
-                let mut words = ConfigWords::new();
-                pack_config(&mut words, dtype, dst_is_16_bit, mask, l1_acc)?;
-                out.extend(config_program(&words)?);
-                out.push(stallwait(block::PACKER | block::CONFIG, cond::CONFIG_BUSY)?);
-                last_config = Some((dtype, mask));
-                last_acc = Some(l1_acc);
-            }
-            Op::SetPackOffset { reg, at } => {
-                // Two different halves of tt-metal's tile select. The bank
-                // base -- 0 in `SyncFull`, `DEST_REGISTER_HALF_SIZE` in
-                // `SyncHalf` -- is `DEST_TARGET_REG_CFG_PACK_SEC0_Offset`,
-                // written once by `_llk_init_packer_dest_offset_registers_`
-                // (`llk_pack_common.h:107-117`). The tile within the bank is
-                // the packer's CH0 `W` counter:
-                // `TT_SETADC(PAC, CH_0, SET_W, tile_index)`, one word per tile
-                // (`_llk_pack_` -> `set_dst_write_addr`,
-                // `llk_pack_common.h:153-158`, `llk_pack.h:600`).
-                //
-                // `at` is the base in rows (always 0 for the packer); a change
-                // of it is a `Config` write, a change of `reg` is one `SETADC`.
-                if Some(at) != last_base {
                     let mut words = ConfigWords::new();
-                    config_set(&mut words, global::DEST_TARGET_REG_CFG_PACK_SEC0_Offset, at)?;
+                    pack_config(&mut words, dtype, dst_is_16_bit, mask, l1_acc)?;
                     out.extend(config_program(&words)?);
                     out.push(stallwait(block::PACKER | block::CONFIG, cond::CONFIG_BUSY)?);
-                    last_base = Some(at);
+                    last_config = Some((dtype, mask));
+                    last_acc = Some(l1_acc);
                 }
-                if last_offset == Some(reg) {
-                    continue;
+                Op::SetPackOffset { reg, at } => {
+                    // Two different halves of tt-metal's tile select. The bank
+                    // base -- 0 in `SyncFull`, `DEST_REGISTER_HALF_SIZE` in
+                    // `SyncHalf` -- is `DEST_TARGET_REG_CFG_PACK_SEC0_Offset`,
+                    // written once by `_llk_init_packer_dest_offset_registers_`
+                    // (`llk_pack_common.h:107-117`). The tile within the bank is
+                    // the packer's CH0 `W` counter:
+                    // `TT_SETADC(PAC, CH_0, SET_W, tile_index)`, one word per tile
+                    // (`_llk_pack_` -> `set_dst_write_addr`,
+                    // `llk_pack_common.h:153-158`, `llk_pack.h:600`).
+                    //
+                    // `at` is the base in rows (always 0 for the packer); a change
+                    // of it is a `Config` write, a change of `reg` is one `SETADC`.
+                    if Some(at) != last_base {
+                        let mut words = ConfigWords::new();
+                        config_set(&mut words, global::DEST_TARGET_REG_CFG_PACK_SEC0_Offset, at)?;
+                        out.extend(config_program(&words)?);
+                        out.push(stallwait(block::PACKER | block::CONFIG, cond::CONFIG_BUSY)?);
+                        last_base = Some(at);
+                    }
+                    if last_offset == Some(reg) {
+                        continue;
+                    }
+                    out.push(
+                        encode::Setadc::ZERO
+                            .pk(1)
+                            .channel(0)
+                            .xyzw(3)
+                            .new_value(u32::from(reg))
+                            .encode()
+                            .map_err(|_| ttStatus::TT_ERROR_PACK_OP)?,
+                    );
+                    last_offset = Some(reg);
                 }
-                out.push(
-                    encode::Setadc::ZERO
-                        .pk(1)
-                        .channel(0)
-                        .xyzw(3)
-                        .new_value(u32::from(reg))
-                        .encode()
-                        .map_err(|_| ttStatus::TT_ERROR_PACK_OP)?,
-                );
-                last_offset = Some(reg);
-            }
-            Op::PackRows { rows, last } => {
-                if rows == 0 {
-                    let status = ttStatus::TT_ERROR_PACK_ZERO_ROWS;
-                    eprintln!("libskamandros: {status}: PackRows names 0 rows (last = {last})");
+                Op::PackRows { rows, last } => {
+                    if rows == 0 {
+                        let status = ttStatus::TT_ERROR_PACK_ZERO_ROWS;
+                        eprintln!("libskamandros: {status}: PackRows names 0 rows (last = {last})");
+                        return Err(status);
+                    }
+                    pack_rows(out, rows, last)?;
+                }
+                other => {
+                    let _ = other;
+                    let status = ttStatus::TT_ERROR_PACK_OP;
+                    eprintln!("libskamandros: {status}: the packer program has no encoding for {other:?}");
                     return Err(status);
                 }
-                pack_rows(out, rows, last)?;
-            }
-            other => {
-                let _ = other;
-                let status = ttStatus::TT_ERROR_PACK_OP;
-                eprintln!("libskamandros: {status}: the packer program has no encoding for {other:?}");
-                return Err(status);
             }
         }
         if let Some(before) = before {
