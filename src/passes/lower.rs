@@ -2685,15 +2685,7 @@ fn lower_with(k: &Kernel, data_base: u32, target: Target) -> Result<Kernel, ttSt
                 // the broadcast's `SrcA` step). tt-metal writes the table in
                 // `_llk_math_matmul_init_`, once per block, immediately before
                 // it (`llk_math_matmul.h:866`).
-                let reuse_a = n_tiles >= m_tiles;
-                let contiguous_acc = acc_regs.windows(2).all(|w| w[0].0 + 1 == w[1].0);
-                let block_mop = reuse_a && !b_transpose && !stage_a && !stage_b && contiguous_acc;
-                // The block path runs tt-metal's ROW_MOP math form: one math MOP
-                // per reuse row, `ADDR_MOD_6` stepping DEST tile to tile and
-                // `ADDR_MOD_3` resetting at the row's end
-                // (`llk_math_matmul.h:505-527`, `:98-126`).
-                let row_dest_stride = (block_mop && matches!(m.target, Target::Blackhole)).then_some(64u16);
-                matmul_config(&mut m, b_transpose, dt_a.is_packed() && dt_b.is_packed(), row_dest_stride)?;
+                matmul_config(&mut m, b_transpose, dt_a.is_packed() && dt_b.is_packed())?;
                 // Quasar has no MOP template programming on this path: its tile
                 // bodies emit the recorded sequences directly (see
                 // `matmul_tile_mop`), so the Blackhole configurators — pure
@@ -2712,7 +2704,7 @@ fn lower_with(k: &Kernel, data_base: u32, target: Target) -> Result<Kernel, ttSt
                     let start = m.len();
                     let lofi = dt_a.is_packed() && dt_b.is_packed();
                     let phases = matmul_fidelity_phases(dt_a, dt_b);
-                    matmul_configure_mop(&mut m, b_transpose, lofi, phases, row_dest_stride.is_some().then_some(n_tiles))?;
+                    matmul_configure_mop(&mut m, b_transpose, lofi, phases)?;
                     let tile_units = cb_page_bytes(&m, cb_b)? / 16;
                     matmul_configure_unpack_mop(&mut m, tile_units)?;
                     let cfg = m.drain_from(start);
@@ -2747,6 +2739,9 @@ fn lower_with(k: &Kernel, data_base: u32, target: Target) -> Result<Kernel, ttSt
                 // are relative to the tile's base, so the accumulator's tiles
                 // have to be consecutive `DstId` slots (they are, for a block:
                 // the MOP tile body addresses `base + relative row`).
+                let reuse_a = n_tiles >= m_tiles;
+                let contiguous_acc = acc_regs.windows(2).all(|w| w[0].0 + 1 == w[1].0);
+                let block_mop = reuse_a && !b_transpose && !stage_a && !stage_b && contiguous_acc;
                 if block_mop {
                     matmul_block_mop(
                         &mut m,
@@ -3341,7 +3336,7 @@ const MATMUL_ORDER: [u32; 16] = [0, 1, 0, 2, 0, 1, 0, 4, 0, 1, 0, 2, 0, 1, 0, 5]
 /// next face pair, `5` both back to their base and the fidelity phase on.
 /// The destination's per-instruction row carries its position here, so the
 /// destination fields are left at zero.
-fn matmul_config(m: &mut Kernel, b_transpose: bool, lofi: bool, row_dest_stride: Option<u16>) -> Result<(), ttStatus> {
+fn matmul_config(m: &mut Kernel, b_transpose: bool, lofi: bool) -> Result<(), ttStatus> {
     // tt-metal's transposed `SrcA` reads the face pair the other way round.
     let (am1_srca, am4_srca) = if b_transpose { (32u16, 16u16) } else { (16, 32) };
     // `matmul_configure_addrmod` (`llk_math_matmul.h:52-372`), mod for mod and
@@ -3375,10 +3370,7 @@ fn matmul_config(m: &mut Kernel, b_transpose: bool, lofi: bool, row_dest_stride:
                 (thread::ADDR_MOD_AB_SEC5_SrcBCR, 1),
             ],
             vec![
-                // ROW_MOP's `ADDR_MOD_5` returns `dest` to the tile base (CR)
-                // without clearing it, so the row MOP's `ADDR_MOD_6` step lands
-                // on the next tile (`llk_math_matmul.h:98-107`).
-                (thread::ADDR_MOD_DST_SEC5_DestClear, u16::from(row_dest_stride.is_none())),
+                (thread::ADDR_MOD_DST_SEC5_DestClear, 1),
                 (thread::ADDR_MOD_DST_SEC5_DestCR, 1),
                 (thread::ADDR_MOD_DST_SEC5_FidelityIncr, u16::from(!lofi)),
             ],
@@ -3420,46 +3412,6 @@ fn matmul_config(m: &mut Kernel, b_transpose: bool, lofi: bool, row_dest_stride:
         if !dst.is_empty() {
             m.push(Core::Math, thread_word(&dst)?);
         }
-    }
-    // ROW_MOP only (`llk_math_matmul.h:110-126`): `ADDR_MOD_6` resets both
-    // sources and fidelity and steps the destination CR (and counter) to the
-    // next tile of the reuse row by the stride written here; `ADDR_MOD_3`
-    // resets everything to the block base on the row's last tile.
-    if let Some(stride) = row_dest_stride {
-        m.push(
-            Core::Math,
-            thread_word(&[
-                (thread::ADDR_MOD_AB_SEC6_SrcAClear, 1),
-                (thread::ADDR_MOD_AB_SEC6_SrcACR, 1),
-                (thread::ADDR_MOD_AB_SEC6_SrcBClear, 1),
-                (thread::ADDR_MOD_AB_SEC6_SrcBCR, 1),
-            ])?,
-        );
-        m.push(
-            Core::Math,
-            thread_word(&[
-                (thread::ADDR_MOD_DST_SEC6_DestIncr, stride),
-                (thread::ADDR_MOD_DST_SEC6_DestCR, 1),
-                (thread::ADDR_MOD_DST_SEC6_FidelityClear, 1),
-            ])?,
-        );
-        m.push(
-            Core::Math,
-            thread_word(&[
-                (thread::ADDR_MOD_AB_SEC3_SrcAClear, 1),
-                (thread::ADDR_MOD_AB_SEC3_SrcACR, 1),
-                (thread::ADDR_MOD_AB_SEC3_SrcBClear, 1),
-                (thread::ADDR_MOD_AB_SEC3_SrcBCR, 1),
-            ])?,
-        );
-        m.push(
-            Core::Math,
-            thread_word(&[
-                (thread::ADDR_MOD_DST_SEC3_DestClear, 1),
-                (thread::ADDR_MOD_DST_SEC3_DestCR, 1),
-                (thread::ADDR_MOD_DST_SEC3_FidelityClear, 1),
-            ])?,
-        );
     }
 
     Ok(())
@@ -3564,22 +3516,19 @@ fn matmul_configure_unpack_mop(m: &mut Kernel, tile_units: u32) -> Result<(), tt
     Ok(())
 }
 
-fn matmul_configure_mop(m: &mut Kernel, b_transpose: bool, lofi: bool, phases: u32, row_outer: Option<u32>) -> Result<(), ttStatus> {
+fn matmul_configure_mop(m: &mut Kernel, b_transpose: bool, lofi: bool, phases: u32) -> Result<(), ttStatus> {
     // `load_replay_buf(ckernel::math::replay_buf_offset, replay_buf_len, ...)`
     // (`llk_math_matmul.h:395-408`): `replay_buf_len` is 16 for the full tile,
     // and the recorded `MVMUL`s carry `dst_row = 0` (the counter positions
     // them). `lltt::record<NoExec>` is `exec = 0, load = 1`
     // (`runtime/sfpi/include/lltt.h:26-33`).
-    // ROW_MOP records one fewer: the tile's last `MVMUL` is the template's
-    // `loop_op1`/last-loop instruction, not replayed (`llk_math_matmul.h:404`).
-    let recorded = if row_outer.is_some() { MATMUL_ORDER.len() - 1 } else { MATMUL_ORDER.len() };
-    m.push(Core::Math, Op::replay(MATH_REPLAY_OFFSET, recorded as u16, false, true));
-    for (i, addr_mod) in MATMUL_ORDER.iter().take(recorded).enumerate() {
+    m.push(Core::Math, Op::replay(MATH_REPLAY_OFFSET, MATMUL_ORDER.len() as u16, false, true));
+    for (i, addr_mod) in MATMUL_ORDER.iter().enumerate() {
         let last = i + 1 == MATMUL_ORDER.len();
         // The sixteenth product is `ADDR_MOD_5` with `CLR_NONE` under high
         // fidelity; a packed product clears the reused bank on it instead
         // (`llk_math_matmul.h:475-491`).
-        m.push(Core::Math, Op::mvmul(DstId(0), 0, *addr_mod, lofi && last && row_outer.is_none(), false, b_transpose, 3));
+        m.push(Core::Math, Op::mvmul(DstId(0), 0, *addr_mod, lofi && last, false, b_transpose, 3));
     }
 
     // `ckernel_template tmp(1 /* outer */, inner_loops, lltt::replay_insn(offset, len))`
@@ -3587,7 +3536,7 @@ fn matmul_configure_mop(m: &mut Kernel, b_transpose: bool, lofi: bool, phases: u
     // phase count under high fidelity, one otherwise, and the loop slot is the
     // replay word — start and length only, both low bits clear
     // (`lltt::replay_insn`, `runtime/sfpi/include/lltt.h:36-40`).
-    let replay = crate::passes::encode::replay_word(u32::from(MATH_REPLAY_OFFSET), recorded as u32, false, false)?;
+    let replay = crate::passes::encode::replay_word(u32::from(MATH_REPLAY_OFFSET), MATMUL_ORDER.len() as u32, false, false)?;
     // High fidelity's end op hands `SrcA` back once the phases are done
     // (`tmp.set_end_op(TT_OP_SETRWC(p_setrwc::CLR_A, ..., SET_ABD_F))`,
     // `llk_math_matmul.h:518-527`; `ct_dim >= rt_dim` selects `SrcA`).
@@ -3612,20 +3561,7 @@ fn matmul_configure_mop(m: &mut Kernel, b_transpose: bool, lofi: bool, phases: u
     // inside the program's out-block and k loops -- so the wait is required,
     // not optional: without it the mapping lands while the previous tile's
     // expansion is still in flight.
-    let words = match row_outer {
-        // `ckernel_template(row_tiles, inner_loops, replay_insn, TT_OP_MVMUL(CLR_NONE, 0, ADDR_MOD_5, 0))`
-        // with the last-inner `ADDR_MOD_6` (`CLR_A` under `reuse_a`) and
-        // last-outer `ADDR_MOD_3` (`CLR_AB`) ops (`llk_math_matmul.h:505-527`).
-        Some(outer) => crate::passes::encode::mop_row_template_words(
-            outer,
-            inner,
-            replay,
-            crate::passes::encode::mvmul_word(false, false, 5)?,
-            crate::passes::encode::mvmul_word(true, false, 6)?,
-            crate::passes::encode::mvmul_word(true, true, 3)?,
-        ),
-        None => crate::passes::encode::mop_template_words(inner, end0, replay),
-    };
+    let words = crate::passes::encode::mop_template_words(inner, end0, replay);
     m.push(Core::Math, Op::MopSync);
     m.push(Core::Math, Op::li(reg::T4, MOP_CFG_BASE));
     for (i, word) in words.iter().enumerate() {
@@ -9228,11 +9164,6 @@ fn matmul_tile_mop(
     // 0xff : 0)` (`:453`), whose `A0` slot unpacks the other operand's tile
     // from the replay. One output tile is `ct_dim = rt_dim = 1`, so the count
     // field is 0 and the context `0` mask runs the first replay half.
-    // tt-metal's per-call pacing (`wait_for_next_context(2)` before the base
-    // pair, `t6_semaphore_get` after the MOP, `llk_unpack_AB_matmul.h:389-460`):
-    // without the credit the per-tile posts overflow the semaphore (measured:
-    // sem5 overflow on a 2x2 block routed through this path).
-    m.push(Core::Unpack, Op::sem_poll_below(SEM_UNPACK_SYNC, 2));
     unpack_bases_together(m, &mut base_cache, (cb_a, page_a, extra_a), (cb_b, page_b, extra_b))?;
     // `_llk_unpack_AB_matmul_init_`'s counters and banks are written once per
     // block (`first`), ahead of the tile walk: every unpack here is a `Src`
@@ -9256,7 +9187,6 @@ fn matmul_tile_mop(
     }
     m.push(Core::Unpack, Op::unpacr_word(1, true, 0));
     m.push(Core::Unpack, Op::mop(0, 0, 0));
-    m.push(Core::Unpack, Op::sem_get(SEM_UNPACK_SYNC));
     // The tile's products in tt-metal's order (`matmul_configure_mop`,
     // `llk_math_matmul.h:415-458`): the four destination faces of a `SrcB`
     // face, accumulated over the two K faces. A packed product replays the
@@ -9410,14 +9340,11 @@ fn matmul_block_mop(
             m.push(Core::Unpack, Op::unpacr_word(1, true, 0));
             m.push(Core::Unpack, Op::mop(0, (n_tiles - 1) as u8, 0));
             m.push(Core::Unpack, Op::sem_get(SEM_UNPACK_SYNC));
-            // One math MOP for the whole reuse row: `DEST_TARGET` at the row's
-            // base tile, the template's outer loop walking the tiles by
-            // `ADDR_MOD_6`, its last outer instruction (`ADDR_MOD_3`, `CLR_AB`)
-            // resetting every counter to the block base — the per-tile form's
-            // row-end `SETRWC` is inside the expansion
-            // (`llk_math_matmul.h:505-527`).
-            m.push(Core::Math, Op::set_dst_target(acc_regs[usize::from((row * n_tiles) as u16)]));
-            m.push(Core::Math, Op::mop(1, 0, 0));
+            for j in 0..n_tiles {
+                m.push(Core::Math, Op::set_dst_target(acc_regs[usize::from((row * n_tiles + j) as u16)]));
+                m.push(Core::Math, Op::mop(1, 0, 0));
+            }
+            m.push(Core::Math, Op::setrwc(0, 0, 0, false, true, false));
         }
         m.push(Core::Unpack, Op::li(reg_step, page_bytes_a / 16));
         for reg in &row_regs {
@@ -9475,8 +9402,11 @@ fn matmul_block_mop(
                 // one (`TTI_SETRWC(p_setrwc::CLR_B, ..., SET_ABD_F)`,
                 // `llk_math_matmul.h:1004-1032`); the hand-back is what frees the
                 // `Src` bank for the next row's unpack.
-                m.push(Core::Math, Op::set_dst_target(acc_regs[usize::from((i * n_tiles) as u16)]));
-                m.push(Core::Math, Op::mop(1, 0, 0));
+                for j in 0..n_tiles {
+                    m.push(Core::Math, Op::set_dst_target(acc_regs[usize::from((i * n_tiles + j) as u16)]));
+                    m.push(Core::Math, Op::mop(1, 0, 0));
+                }
+                m.push(Core::Math, Op::setrwc(0, 0, 0, false, true, false));
             }
         }
     }
