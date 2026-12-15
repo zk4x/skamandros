@@ -485,6 +485,11 @@ pub enum Op {
     Wrcfg { input: u8, cfg: u16 },
     /// `STALLWAIT`: hold `block` until `cond` clears.
     Stallwait { block: u32, cond: u32 },
+    /// Quasar's `STALLWAIT`: hold `block` until every resource in `waits`
+    /// drains (Quasar names resources, not a condition mask). Emitted by the
+    /// passes themselves when the target is Quasar — never translated from
+    /// the Blackhole form, whose block/condition encodings are its own.
+    QuasarStallwait { block: u32, waits: [u32; 3] },
     /// `MOP`: run the thread's MOP expander. `template` selects the expander
     /// form, `count` is one less than the iteration count, and `mask_lo` is the
     /// low 16 bits of the mask; the high 16 come from [`Op::MopCfg`]. The
@@ -1399,6 +1404,10 @@ impl Op {
 
     pub(crate) const fn stallwait(block: u32, cond: u32) -> Op {
         Op::Stallwait { block, cond }
+    }
+
+    pub(crate) const fn quasar_stallwait(block: u32, waits: [u32; 3]) -> Op {
+        Op::QuasarStallwait { block, waits }
     }
 
     pub(crate) const fn store(src: OpId, buffer: OpId, offset: OpId, shape: [Dim; 2], add: bool) -> Op {

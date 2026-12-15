@@ -1196,6 +1196,7 @@ fn write_op(f: &mut dyn fmt::Write, op: &Op) -> fmt::Result {
             Ok(())
         }
         Op::Stallwait { block, cond } => write!(f, "stallwait {block} {cond}"),
+        Op::QuasarStallwait { block, waits } => write!(f, "quasarstallwait {block} {waits:?}"),
         Op::Mop { template, count, mask_lo } => write!(f, "mop t{template} n{count} mask {mask_lo:#06x}"),
         Op::MopCfg { mask_hi } => write!(f, "mopcfg {mask_hi:#06x}"),
         Op::Replay { index, count, exec, load } => write!(f, "replay {index} {count} exec={exec} load={load}"),

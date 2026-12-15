@@ -542,6 +542,7 @@ pub fn verify(m: &Kernel) -> Result<(), ttStatus> {
                 Op::SetDmaReg { .. }
                 | Op::Wrcfg { .. }
                 | Op::Stallwait { .. }
+                | Op::QuasarStallwait { .. }
                 | Op::Mop { .. }
                 | Op::MopCfg { .. }
                 | Op::Replay { .. }

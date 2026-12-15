@@ -488,14 +488,33 @@ fn collect_dsts(kernel: &Kernel, ops: &[(Core, Op)], recorded: &[bool]) -> Resul
                 && let Some((prev_at, prev_unit)) = last_math_unit[section]
             {
                 if prev_unit != unit {
-                    use tt_isa::arch::blackhole::backend::{block, cond};
-                    let (stall_block, stall_cond) = match (prev_unit, unit) {
-                        (MathUnit::Sfpu, MathUnit::Matrix) => (block::MATRIX, cond::SFPU_BUSY),
-                        (MathUnit::Matrix, MathUnit::Sfpu) => (block::SFPU, cond::MATRIX_BUSY),
-                        _ => unreachable!(),
-                    };
                     let _ = prev_at;
-                    stalls.push((at, Op::stallwait(stall_block, stall_cond)));
+                    // The drain between the two math units, emitted natively
+                    // for the target: Blackhole's `(block, condition)` pair,
+                    // Quasar's `(block, resources)` — the same stall tt-metal
+                    // spells on each chip (`llk_math_common.h`'s
+                    // `_llk_math_sfpu_start_` is `STALLWAIT(STALL_SFPU, MATH)`
+                    // on Quasar), never one form translated into the other.
+                    let stall = match kernel.target {
+                        crate::kernel::Target::Quasar => {
+                            use tt_isa::arch::quasar::backend::{block, res};
+                            match (prev_unit, unit) {
+                                (MathUnit::Sfpu, MathUnit::Matrix) => Op::quasar_stallwait(block::MATH, [res::SFPU, 0, 0]),
+                                (MathUnit::Matrix, MathUnit::Sfpu) => Op::quasar_stallwait(block::SFPU, [res::MATH, 0, 0]),
+                                _ => unreachable!(),
+                            }
+                        }
+                        crate::kernel::Target::Blackhole => {
+                            use tt_isa::arch::blackhole::backend::{block, cond};
+                            let (stall_block, stall_cond) = match (prev_unit, unit) {
+                                (MathUnit::Sfpu, MathUnit::Matrix) => (block::MATRIX, cond::SFPU_BUSY),
+                                (MathUnit::Matrix, MathUnit::Sfpu) => (block::SFPU, cond::MATRIX_BUSY),
+                                _ => unreachable!(),
+                            };
+                            Op::stallwait(stall_block, stall_cond)
+                        }
+                    };
+                    stalls.push((at, stall));
                 }
                 last_math_unit[section] = Some((at, unit));
             } else if let Some(unit) = unit

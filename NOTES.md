@@ -12555,3 +12555,15 @@ spill store hit addr -4); emit_request_quasar tile coordinate LoadArg used byte 
 12 instead of ARG_TILE*4=48, so dest_coord read endpoints[3] (=0) and the sim refused
 the issue. Remaining: page 0 reads page 7's data on Quasar (channel mapping), and
 matmul programs still refuse TT_ERROR_UNSUPPORTED (no Quasar MOP lowering yet).
+
+Quasar first-class emission (owner, 2026-12-15): no BH->Quasar translation blocks.
+The Stallwait translation helper added this session was deleted the same day; instead
+reg_sync branches on kernel.target and emits a native Op::QuasarStallwait
+{block, waits} for Quasar (BH keeps Op::Stallwait). A BH Stallwait reaching a Quasar
+encoder refuses by name. Also uncommitted-until-now: emit_request_quasar now takes
+cb_page/cb_page_reg (it dropped them; every Quasar copy landed in CB page 0 — all
+output pages read back page 15's data), and Quasar encoders intercept ThreadWord
+before encode_int (BH SETC16 aborted the sim: tensix_cfg_rd32 reg=28).
+Remaining Quasar compute hang: scale/broadcast programs time out (a hart spins;
+CB counters show unpack popped cb2 and posted sem0, then stalls in the Src face
+unpacks). Copy-only and buffer round-trip programs pass on the Quasar sim.

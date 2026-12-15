@@ -8586,7 +8586,7 @@ fn emit_request(
     plan: Option<&RequestPlan>,
 ) -> Result<(), ttStatus> {
     if target == Target::Quasar {
-        return emit_request_quasar(ops, pool, inbound, cb, block, bytes, page, within, cb_offset);
+        return emit_request_quasar(ops, pool, inbound, cb, block, bytes, page, within, cb_offset, cb_page, cb_page_reg);
     }
     use tt_isa::arch::blackhole::noc::niu::{CMD_RD, CMD_WR, RESP_MARKED, STATIC_VC_1, initiator};
     if bytes == 0 || bytes > tt_isa::arch::blackhole::noc::niu::MAX_REQUEST_BYTES {
@@ -8715,6 +8715,8 @@ fn emit_request_quasar(
     page: u8,
     within: Option<u8>,
     cb_offset: Option<u8>,
+    cb_page: Option<u32>,
+    cb_page_reg: Option<u8>,
 ) -> Result<(), ttStatus> {
     use crate::quasar_mover::{MISC_WRITE, READ_BUFFER, REQ_VC, RESP_VC_READ, RESP_VC_WRITE, WRITE_BUFFER, register};
     if bytes == 0 || bytes > crate::quasar_mover::MAX_BYTES {
@@ -8747,6 +8749,18 @@ fn emit_request_quasar(
     let (lo, hi) = interleaved_address(ops, pool, block, page, bytes, within, None)?;
     let page = push_cb_base(ops, pool, cb)?;
     if let Some(offset) = cb_offset {
+        ops.push(Op::i_arith(IOp::Add, page, page, offset));
+    }
+    // The cb page the copy names, as on Blackhole (`emit_request`): a constant
+    // byte offset, or a loop value's register. Without it every copy on this
+    // path lands in page 0 of the buffer.
+    if let Some(bytes) = cb_page {
+        let step = pool.take()?;
+        ops.push(Op::li(step, bytes));
+        ops.push(Op::i_arith(IOp::Add, page, page, step));
+        pool.give(step);
+    }
+    if let Some(offset) = cb_page_reg {
         ops.push(Op::i_arith(IOp::Add, page, page, offset));
     }
     // This tile's packed coordinate, which a transaction names as its local

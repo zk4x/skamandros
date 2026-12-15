@@ -3238,6 +3238,20 @@ struct QuasarUnpackState {
 /// The `DstId` path is ordered by the semaphore sections; the `Src` path hands the
 /// bank over with the instruction's `SetDatValid`, which is what the Matrix
 /// Unit's reads wait for.
+/// A `ThreadWord` on a Quasar stream, translated before `encode_int` sees it:
+/// `encode_int` would emit Blackhole's `SETC16` bank encoding, which the
+/// Quasar simulator refuses (`tensix_cfg_rd32: reg=28`). The translation is
+/// the math hart's (`quasar_thread_word`); lowering emits ThreadWords only
+/// on the math stream, so the unpack/pack arms refuse by name instead.
+fn quasar_thread_word_op(op: &Op, out: &mut Stream) -> Result<bool, ttStatus> {
+    if let Op::ThreadWord { addr, value } = op {
+        let at = quasar_thread_word(*addr)?;
+        quasar_config(out, &[(at, u32::from(*value))])?;
+        return Ok(true);
+    }
+    Ok(false)
+}
+
 fn encode_unpack_quasar(m: &Kernel, ops: &[Op], out: &mut Stream) -> Result<(), ttStatus> {
     if ops.is_empty() {
         return Ok(());
@@ -3252,6 +3266,9 @@ fn encode_unpack_quasar(m: &Kernel, ops: &[Op], out: &mut Stream) -> Result<(), 
     for (index, op) in ops.iter().enumerate() {
         out.cur_tag = index as u32;
         out.note(index, op);
+        if quasar_thread_word_op(op, out)? {
+            continue;
+        }
         if encode_int(op, out, &mut loops, &COMPUTE_PAIRS, m.core_info())? {
             continue;
         }
@@ -3466,6 +3483,10 @@ fn encode_math_quasar(m: &Kernel, ops: &[Op], out: &mut Stream) -> Result<(), tt
     while at < ops.len() {
         out.cur_tag = at as u32;
         out.note(at, &ops[at]);
+        if quasar_thread_word_op(&ops[at], out)? {
+            at += 1;
+            continue;
+        }
         if encode_int(&ops[at], out, &mut loops, &COMPUTE_PAIRS, m.core_info())? {
             at += 1;
             continue;
@@ -3955,6 +3976,9 @@ fn quasar_math_op(op: &Op, row_delta: u32, section: &mut Option<DstId>, out: &mu
             let at = quasar_thread_word(addr)?;
             quasar_config(out, &[(at, u32::from(value))])?;
         }
+        Op::QuasarStallwait { block, waits } => {
+            out.push(qbackend::stallwait(block, &waits).map_err(quasar_unusable)?);
+        }
         Op::WaitMatrix => {
             // `STALLWAIT(STALL_SFPU, 0, 0, MATH)`, exactly what
             // `_llk_math_sfpu_start_` issues before the SFPU touches rows the
@@ -4025,6 +4049,10 @@ fn quasar_thread_word(addr: u16) -> Result<u16, ttStatus> {
     const BH_FIDELITY: u16 = 11;
     const QS_FIDELITY: u16 = 260;
     match addr {
+        // `DEST_TARGET_REG_CFG_MATH` (word 1): the dest section base the
+        // matmul epilogue resets to zero; Quasar's Sec1 word is the same
+        // register (`DEST_TARGET_REG_CFG_MATH_SEC1_Offset`).
+        1 => Ok(qalu::DEST_TARGET_REG_CFG_MATH_SEC1_Offset.addr32()),
         BH_FIDELITY => Ok(QS_FIDELITY + MATH),
         12..=19 => Ok(AB0 + SLOTS * MATH + (addr - 12)),
         28..=35 => Ok(DST0 + SLOTS * MATH + (addr - 28)),
@@ -4052,6 +4080,9 @@ fn encode_pack_quasar(m: &Kernel, ops: &[Op], out: &mut Stream) -> Result<(), tt
     for (index, op) in ops.iter().enumerate() {
         out.cur_tag = index as u32;
         out.note(index, op);
+        if quasar_thread_word_op(op, out)? {
+            continue;
+        }
         if encode_int(op, out, &mut loops, &COMPUTE_PAIRS, m.core_info())? {
             continue;
         }
