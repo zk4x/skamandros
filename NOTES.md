@@ -12710,3 +12710,8 @@ mantissa/64 -> still inf). Consistent with read-time exponent ~255 applied
 to stored bf8 datums on odd tiles, or exp-section misread returning 0xFF.
 REG2 zero-seed (tt-metal image protocol) committed 4ad9c5885: no card change.
 ttsim HYP framework committed (f3768b2, 4b8cc11).
+
+bf8 exponent-scale datum (2026-12-15): A exp=0x60: even exp 0x68 (2^-23),
+odd exp 0xe3/0xe4. A exp=0x40: even 0x48, odd 0xc3/0xc4. Delta exactly 124
+both runs; odd mantissas garbage (not clean 0x40). A mantissa/64 does not
+dent odd exp 0xff at exp=0x84. Disable-implied-format experiment: no effect.
