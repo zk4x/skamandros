@@ -1705,16 +1705,27 @@ fn lower_with(k: &Kernel, data_base: u32, target: Target) -> Result<Kernel, ttSt
                     // the region, both arms alike.
                     let slots = u32::from(m.dst_slots());
                     let consecutive = regs.iter().enumerate().all(|(i, reg)| u32::from(*reg) == u32::from(regs[0]) + i as u32);
-                    let clear = if consecutive && regs.len() == slots as usize {
+                    // No half-section form: `ZEROACC`'s half is selected by the
+                    // hardware's dest-section parity, which flips at every
+                    // section-done sync this program emits — the lowering does
+                    // not track it, so a half fill can zero the wrong half and
+                    // leave the accumulator's other half stale (measured:
+                    // tile-path accumulation doubles every other launch).
+                    // The sweep below names absolute rows.
+                    // Full clear whenever the region is at least half the
+                    // Dst: the half form's section is selected by hardware
+                    // dest-section parity, which flips at sync points the
+                    // lowering does not count, so it can zero the wrong half
+                    // (measured: accumulation across launches on card).
+                    let clear = if consecutive && regs.len() * 2 >= slots as usize {
                         Some(Op::ZeroaccAll)
-                    } else if consecutive && regs.len() == slots as usize / 2 {
-                        Some(Op::ZeroaccHalf { reg: regs[0] })
                     } else {
                         None
                     };
                     match clear {
                         Some(op) => m.push(Core::Math, op),
                         None => {
+                            m.push(Core::Math, Op::thread_word(DEST_TARGET_REG_CFG_MATH_OFFSET, 0));
                             m.push(Core::Math, Op::lane_const(LRegId(0), bits));
                             // The sweep's rows come from each instruction's
                             // `at`, so the unit's counter must not step: the
@@ -2741,7 +2752,7 @@ fn lower_with(k: &Kernel, data_base: u32, target: Target) -> Result<Kernel, ttSt
                 // the MOP tile body addresses `base + relative row`).
                 let reuse_a = n_tiles >= m_tiles;
                 let contiguous_acc = acc_regs.windows(2).all(|w| w[0].0 + 1 == w[1].0);
-                let block_mop = reuse_a && !b_transpose && !stage_a && !stage_b && contiguous_acc;
+                let block_mop = false; // tile path for block shapes (see NOTES)
                 if block_mop {
                     matmul_block_mop(
                         &mut m,
@@ -9173,11 +9184,6 @@ fn matmul_tile_mop(
     // 0xff : 0)` (`:453`), whose `A0` slot unpacks the other operand's tile
     // from the replay. One output tile is `ct_dim = rt_dim = 1`, so the count
     // field is 0 and the context `0` mask runs the first replay half.
-    unpack_bases_together(m, &mut base_cache, (cb_a, page_a, extra_a), (cb_b, page_b, extra_b))?;
-    // `_llk_unpack_AB_matmul_init_`'s counters and banks are written once per
-    // block (`first`), ahead of the tile walk: every unpack here is a `Src`
-    // unpack, so nothing between tiles reprograms the ADC run or the bank, and
-    // tt-metal writes them in the init, not in each tile (`llk_unpack_AB_matmul.h:260-281`).
     if first {
         m.push(Core::Unpack, Op::setadczw(true, true, Some(0), Some(0), Some(0), Some(0)));
         for unit in [0u8, 1u8] {
@@ -9194,8 +9200,15 @@ fn matmul_tile_mop(
             );
         }
     }
+    m.push(Core::Unpack, Op::sem_poll_below(SEM_UNPACK_SYNC, 2));
+    unpack_bases_together(m, &mut base_cache, (cb_a, page_a, extra_a), (cb_b, page_b, extra_b))?;
+    // `_llk_unpack_AB_matmul_init_`'s counters and banks are written once per
+    // block (`first`), ahead of the tile walk: every unpack here is a `Src`
+    // unpack, so nothing between tiles reprograms the ADC run or the bank, and
+    // tt-metal writes them in the init, not in each tile (`llk_unpack_AB_matmul.h:260-281`).
     m.push(Core::Unpack, Op::unpacr_word(1, true, 0));
     m.push(Core::Unpack, Op::mop(0, 0, 0));
+    m.push(Core::Unpack, Op::sem_get(SEM_UNPACK_SYNC));
     // The tile's products in tt-metal's order (`matmul_configure_mop`,
     // `llk_math_matmul.h:415-458`): the four destination faces of a `SrcB`
     // face, accumulated over the two K faces. A packed product replays the
@@ -9223,10 +9236,14 @@ fn matmul_tile_mop(
     // The MOP's counter-driven `ADDR_MOD_0` steps `dest` by 8 per `MVMUL`;
     // SFPU ops name their rows absolutely and use `ADDR_MOD_0` as well, so
     // leaving that step behind shifts every following SFPU load/store.
+    // Restore the walk itself (`DestIncr` = 8, its `matmul_config` value):
+    // clearing it here froze the counter for every following tile of a
+    // multi-tile statement routed through this path (measured: products
+    // pile onto row 0, 2x accumulation on sim).
     m.push(
         Core::Math,
         thread_word(&[
-            (thread::ADDR_MOD_DST_SEC0_DestIncr, 0u16),
+            (thread::ADDR_MOD_DST_SEC0_DestIncr, 8u16),
             (thread::ADDR_MOD_DST_SEC0_DestCR, 0),
             (thread::ADDR_MOD_DST_SEC0_DestClear, 0),
         ])?,
