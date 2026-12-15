@@ -12823,3 +12823,27 @@ which the arg move destroyed — jumped to the args block: sim executed args
 data, card hung on tile (1,2)). The mcast band's simulator skip was this
 defect, not a sim gap: removed, band runs and asserts on ttsim (full and
 harvested descriptors, downloaded and built sims).
+
+Debugger/CI pass (2026-12-15):
+- Encode-time audit (`Stream::words`): a stream writing a callee-saved
+  register it never declared (so the bracket does not save it) prints an
+  AUDIT line with the emitting op tag — the s9 icache-constant class.
+  Root-caused and fixed at the source: branch-bound loops (IfNonZero form)
+  wrote their limit register without declaring the save; `open_if` now
+  declares callee-saved conds.
+- SKAM_DEBUG shadow: listing-side callee audit with the same rule, named at
+  the summary; SFPSTORE zero-sweep recognised (SFPLOADI zero lane -> SFPSTORE
+  clears its slot), killing the false never-zeroed finding on sweep-filled
+  accumulators. Probe (zero store removed) still trips both audits.
+- `run_ci.sh`: `cargo fmt --check` and `cargo clippy --all-targets --
+  -D warnings` gates added (fail fast, before the loc gate). All clippy
+  warnings fixed in lib and tests (9 lib, ~25 test incl. one deny-by-default
+  erasing_op error).
+- LOC: 30,646 -> 28,819 code lines via rustfmt width 160 (rustfmt.toml),
+  no features dropped; fmt+clippy verified clean after.
+- mcast band on card: passes after the firmware icache/call_with fix
+  (4 consecutive card runs incl. the 4-test set). Mechanism: generation-2
+  icache invalidation stored through address 1, so role programs ran stale
+  icache lines on silicon (zeros on odd tiles, deterministic per board
+  state); ttsim faulted on the same store. The earlier identical-pattern
+  runs were that stale execution, not multicast delivery.

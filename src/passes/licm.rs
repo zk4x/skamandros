@@ -251,16 +251,12 @@ fn reads_state(op: &Op, state: State) -> bool {
     match op.clone() {
         // `_llk_unpack_configure_addresses_`/`UNPACR`: the walker's offsets,
         // the unit's format and this unit's destination select.
-        Op::Unpacr { unit, .. } => {
-            matches!(state, State::Adczw | State::UnpackDst) || state == State::Adcx(unit) || state == State::UnpackCfg(unit)
-        }
+        Op::Unpacr { unit, .. } => matches!(state, State::Adczw | State::UnpackDst) || state == State::Adcx(unit) || state == State::UnpackCfg(unit),
         // `UNPACR_FACE`: the same unpack walk. The faces ride in the op's own
         // operands, but the unit's format bank is still the config the unpack
         // reads, and the conservative reading stops a hoist that could reorder
         // one across it.
-        Op::UnpacrFace { unit, .. } => {
-            matches!(state, State::Adczw | State::UnpackDst) || state == State::Adcx(unit) || state == State::UnpackCfg(unit)
-        }
+        Op::UnpacrFace { unit, .. } => matches!(state, State::Adczw | State::UnpackDst) || state == State::Adcx(unit) || state == State::UnpackCfg(unit),
         // The packer reads its own format, its tile select and the address
         // modifiers.
         Op::PackRows { .. } => {
@@ -380,12 +376,8 @@ impl Kernel {
             // `Semset` is a table entry, not an instruction and not part of a
             // role's stream (`Kernel::stream` filters it), so it keeps its
             // place.
-            let positions: Vec<usize> = original
-                .iter()
-                .enumerate()
-                .filter(|(_, (c, op))| *c == core && !matches!(op, Op::Semset { .. }))
-                .map(|(at, _)| at)
-                .collect();
+            let positions: Vec<usize> =
+                original.iter().enumerate().filter(|(_, (c, op))| *c == core && !matches!(op, Op::Semset { .. })).map(|(at, _)| at).collect();
             if positions.is_empty() {
                 continue;
             }

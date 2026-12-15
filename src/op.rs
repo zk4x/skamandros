@@ -101,30 +101,15 @@ pub enum ElwOp {
 pub enum Op {
     // ---- machine half: what the roles execute ----
     /// `SFPLOAD`: `DstId` row into a lane register.
-    Sfpload {
-        lreg: LRegId,
-        reg: DstId,
-        at: u32,
-        dtype: DType,
-    },
+    Sfpload { lreg: LRegId, reg: DstId, at: u32, dtype: DType },
     /// `SFPSTORE`: lane register into a `DstId` row.
-    Sfpstore {
-        lreg: LRegId,
-        reg: DstId,
-        at: u32,
-        dtype: DType,
-    },
+    Sfpstore { lreg: LRegId, reg: DstId, at: u32, dtype: DType },
     /// `SFPLOADI` twice: the two halves of `bits` into every lane of `lreg`.
     LaneConst { lreg: LRegId, bits: u32 },
     /// One unary SFPU instruction; the operand is a lane register.
     UnarySfp { op: UnarySfpOp, a: LRegId, d: LRegId },
     /// One binary SFPU instruction; both operands are lane registers.
-    BinarySfp {
-        op: BinarySfpOp,
-        a: LRegId,
-        b: LRegId,
-        d: LRegId,
-    },
+    BinarySfp { op: BinarySfpOp, a: LRegId, b: LRegId, d: LRegId },
     /// `SFPMOV`: one lane into another, unchanged.
     SfpMov { a: LRegId, d: LRegId },
     /// `SFPABS`: the magnitude of `a`. `mod1` 0 negates a two's complement
@@ -147,12 +132,7 @@ pub enum Op {
     /// `SFPSHFT`: `d = a` shifted by the amount in `amount`'s lane. `mod1` 2
     /// is the arithmetic (sign-extending) right shift; without it the shift is
     /// logical.
-    SfpShft {
-        mod1: u32,
-        amount: LRegId,
-        a: LRegId,
-        d: LRegId,
-    },
+    SfpShft { mod1: u32, amount: LRegId, a: LRegId, d: LRegId },
     /// `SFPSETCC`: set the lane condition mask from `a`. It writes no lane, so
     /// the op has no destination: `VD` is only the backdoor-load gate, and the
     /// encoder passes 0 there.
@@ -169,13 +149,7 @@ pub enum Op {
     /// "negate the addend" (`a * b - c`), the form the hardware uses for a
     /// bare multiply; a negated *product* is a `SfpMov` in the complement-sign
     /// form, since the instruction has no mode for it.
-    SfpMad {
-        mod1: u32,
-        a: LRegId,
-        b: LRegId,
-        c: LRegId,
-        d: LRegId,
-    },
+    SfpMad { mod1: u32, a: LRegId, b: LRegId, c: LRegId, d: LRegId },
     /// `SFPSTOCHRND`: `a` to a small integer, keeping `mod1`'s range, with
     /// `round`'s rounding.
     SfpStochRnd { mod1: u32, a: LRegId, d: LRegId },
@@ -237,12 +211,7 @@ pub enum Op {
     /// `TT_UNPACR1_FACE(0 /*Dst_Face_Idx*/, srcb_face_index(face), 0, 0,
     /// buf_desc_id, 1 /*Set_Dvalid*/)`. Quasar-only: Blackhole's `UNPACR` has
     /// no face operands, and its encoder refuses this op by name.
-    UnpacrFace {
-        unit: u8,
-        dst_face: u8,
-        src_face: u8,
-        dvalid: bool,
-    },
+    UnpacrFace { unit: u8, dst_face: u8, src_face: u8, dvalid: bool },
     /// `SETADCZW`: which face the unpacker reads next.
     Setadczw {
         u0: bool,
@@ -479,12 +448,7 @@ pub enum Op {
     /// unpack reads -- tt-metal's `get_tile_l1_byte_address`, `fifo_rd_ptr +
     /// fifo_page_size * tile_index` (`cb_api.h:143-151`), where `tile_index` is
     /// `matmul_tiles`' run-time argument, not a constant.
-    QuasarUnpackBase {
-        cb: CbId,
-        unit: u8,
-        offset: u32,
-        extra: Option<u8>,
-    },
+    QuasarUnpackBase { cb: CbId, unit: u8, offset: u32, extra: Option<u8> },
     /// `SETDMAREG`: stage a 32-bit GPR value into the `Config` bank's
     /// `NewValue` half-register pair (`ResultHalfReg`), `high` selecting the
     /// upper 16 bits. The instruction word is built from `value` and pushed
@@ -956,55 +920,23 @@ impl Op {
             return terms.get(idx).copied();
         }
         match *self {
-            Op::Const { .. }
-            | Op::Variable { .. }
-            | Op::CbId { .. }
-            | Op::Acc { .. }
-            | Op::EndLoop
-            | Op::EndReader
-            | Op::EndCompute
-            | Op::GridCoord { .. } => None,
+            Op::Const { .. } | Op::Variable { .. } | Op::CbId { .. } | Op::Acc { .. } | Op::EndLoop | Op::EndReader | Op::EndCompute | Op::GridCoord { .. } => {
+                None
+            }
             Op::Shape(_) => None,
             Op::Param { shape, .. } => [shape].get(idx).copied(),
             Op::Grid { x, y } => [x, y].get(idx).copied(),
             Op::VirtLoop { bound, .. } => [bound].get(idx).copied(),
             Op::Copy { dst, src, dst_offset, src_offset, span, .. } => {
                 let p = span_operands(span);
-                [
-                    Some(dst),
-                    Some(src),
-                    Some(dst_offset),
-                    Some(src_offset),
-                    p[0],
-                    p[1],
-                    p[2],
-                    p[3],
-                ]
-                .get(idx)
-                .copied()
-                .flatten()
+                [Some(dst), Some(src), Some(dst_offset), Some(src_offset), p[0], p[1], p[2], p[3]].get(idx).copied().flatten()
             }
             // The coordinates a span names are values like any other, so they
             // are walked in field order after the buffer.
             Op::Expand { src, offset, pages, span, from } | Op::ExpandPull { src, offset, pages, span, from } => {
                 let s = span_operands(span);
                 let f = span_operands(from);
-                [
-                    Some(src),
-                    Some(offset),
-                    Some(pages),
-                    s[0],
-                    s[1],
-                    s[2],
-                    s[3],
-                    f[0],
-                    f[1],
-                    f[2],
-                    f[3],
-                ]
-                .get(idx)
-                .copied()
-                .flatten()
+                [Some(src), Some(offset), Some(pages), s[0], s[1], s[2], s[3], f[0], f[1], f[2], f[3]].get(idx).copied().flatten()
             }
             Op::Roll { src, span, by } => {
                 let s = span_operands(span);
@@ -1040,14 +972,9 @@ impl Op {
     /// operands (the allocator's reuse step).
     pub fn parameters_mut(&mut self) -> ParamsMut<'_> {
         match self {
-            Op::Const { .. }
-            | Op::Variable { .. }
-            | Op::CbId { .. }
-            | Op::Acc { .. }
-            | Op::EndLoop
-            | Op::EndReader
-            | Op::EndCompute
-            | Op::GridCoord { .. } => ParamsMut::Empty,
+            Op::Const { .. } | Op::Variable { .. } | Op::CbId { .. } | Op::Acc { .. } | Op::EndLoop | Op::EndReader | Op::EndCompute | Op::GridCoord { .. } => {
+                ParamsMut::Empty
+            }
             Op::Shape(terms) => ParamsMut::Slice(terms.iter_mut()),
             Op::Param { shape, .. } => ParamsMut::One(Some(shape)),
             Op::Grid { x, y } => ParamsMut::Two(Some(x), Some(y)),
@@ -1157,16 +1084,7 @@ impl Op {
         Op::Copy { dst, src, dst_offset, src_offset, shape, span }
     }
 
-    pub(crate) const fn elw(
-        op: ElwOp,
-        bcast: Bcast,
-        addr_mod: u32,
-        clear: u32,
-        src_banks: u8,
-        accum: bool,
-        reg: DstId,
-        at: u32,
-    ) -> Op {
+    pub(crate) const fn elw(op: ElwOp, bcast: Bcast, addr_mod: u32, clear: u32, src_banks: u8, accum: bool, reg: DstId, at: u32) -> Op {
         Op::Elw { op, bcast, addr_mod, clear, src_banks, accum, reg, at }
     }
 
@@ -1182,15 +1100,7 @@ impl Op {
         Op::Gapool { flip_src_b, flip_src_a, addr_mod, reg, at, src_banks }
     }
 
-    pub(crate) const fn gmpool(
-        flip_src_b: bool,
-        flip_src_a: bool,
-        addr_mod: u32,
-        arg_max: u32,
-        reg: DstId,
-        at: u32,
-        src_banks: u8,
-    ) -> Op {
+    pub(crate) const fn gmpool(flip_src_b: bool, flip_src_a: bool, addr_mod: u32, arg_max: u32, reg: DstId, at: u32, src_banks: u8) -> Op {
         Op::Gmpool { flip_src_b, flip_src_a, addr_mod, arg_max, reg, at, src_banks }
     }
 
@@ -1242,39 +1152,15 @@ impl Op {
         Op::Mova2d { use_dst32b_lo, src_row, addr_mod, move8_rows, reg, at }
     }
 
-    pub(crate) const fn movb2d(
-        use_dst32b_lo: bool,
-        src_row: u32,
-        addr_mod: u32,
-        move8_rows: bool,
-        move4_rows: bool,
-        reg: DstId,
-        at: u32,
-    ) -> Op {
+    pub(crate) const fn movb2d(use_dst32b_lo: bool, src_row: u32, addr_mod: u32, move8_rows: bool, move4_rows: bool, reg: DstId, at: u32) -> Op {
         Op::Movb2d { use_dst32b_lo, src_row, addr_mod, move8_rows, move4_rows, reg, at }
     }
 
-    pub(crate) const fn movd2b(
-        use_dst32b_lo: bool,
-        src_row: u32,
-        addr_mod: u32,
-        move4_rows: bool,
-        transpose: bool,
-        reg: DstId,
-        at: u32,
-    ) -> Op {
+    pub(crate) const fn movd2b(use_dst32b_lo: bool, src_row: u32, addr_mod: u32, move4_rows: bool, transpose: bool, reg: DstId, at: u32) -> Op {
         Op::Movd2b { use_dst32b_lo, src_row, addr_mod, move4_rows, transpose, reg, at }
     }
 
-    pub(crate) const fn mvmul(
-        reg: DstId,
-        at: u32,
-        addr_mod: u32,
-        flip_a: bool,
-        flip_b: bool,
-        b_transpose: bool,
-        src_banks: u8,
-    ) -> Op {
+    pub(crate) const fn mvmul(reg: DstId, at: u32, addr_mod: u32, flip_a: bool, flip_b: bool, b_transpose: bool, src_banks: u8) -> Op {
         Op::Mvmul { reg, at, addr_mod, flip_a, flip_b, b_transpose, src_banks }
     }
 
@@ -1442,14 +1328,7 @@ impl Op {
         Op::UnarySfp { op, a, d }
     }
 
-    pub(crate) const fn unpack_config(
-        unit: u8,
-        to_src: bool,
-        dtype: DType,
-        haloize: bool,
-        add_dest_cntr: bool,
-        ch1_z_stride: u32,
-    ) -> Op {
+    pub(crate) const fn unpack_config(unit: u8, to_src: bool, dtype: DType, haloize: bool, add_dest_cntr: bool, ch1_z_stride: u32) -> Op {
         Op::UnpackConfig { unit, to_src, dtype, haloize, add_dest_cntr, ch1_z_stride }
     }
 

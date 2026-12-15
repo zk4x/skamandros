@@ -4,7 +4,7 @@
 // Protocol and layout are `tt_isa::arch::blackhole::dm`, which the host shares.
 
 use tt_firmware::{l1_read32, l1_write32, mailbox_word, noc, publish};
-use tt_isa::arch::blackhole::dm::{self, op, Descriptor, Entry};
+use tt_isa::arch::blackhole::dm::{self, Descriptor, Entry, op};
 use tt_isa::arch::blackhole::mailbox::offset;
 use tt_isa::arch::blackhole::noc::niu::{DramMove, Niu, TxnId};
 
@@ -36,11 +36,7 @@ const IS_NC: bool = matches!(M.core, tt_isa::tensix::Core::NC);
 /// writes, waits and CB operations only, B everything but GDDR writes. Const, so
 /// each image drops the other's arms.
 const fn reader_only() -> Result<(), u32> {
-    if IS_NC {
-        Err(dm::error::DIRECTION)
-    } else {
-        Ok(())
-    }
+    if IS_NC { Err(dm::error::DIRECTION) } else { Ok(()) }
 }
 
 /// Where writes go out, and this tile's coordinate as NoC #1 names it: set
@@ -55,11 +51,7 @@ struct Writes {
 }
 
 #[link_section = ".local"]
-static mut WRITES: Writes = Writes {
-    niu: Niu::Noc0,
-    alternate: false,
-    me1: (0, 0),
-};
+static mut WRITES: Writes = Writes { niu: Niu::Noc0, alternate: false, me1: (0, 0) };
 
 fn writes() -> &'static mut Writes {
     // SAFETY: one core, no interrupts, and no reference outlives its use.
@@ -93,11 +85,7 @@ fn issue(me: (u8, u8), d: Descriptor) -> Result<(), u32> {
 fn issue_write(me: (u8, u8), d: Descriptor) -> Result<(), u32> {
     let w = *writes();
     if w.alternate {
-        writes().niu = if w.niu == Niu::Noc0 {
-            Niu::Noc1
-        } else {
-            Niu::Noc0
-        };
+        writes().niu = if w.niu == Niu::Noc0 { Niu::Noc1 } else { Niu::Noc0 };
     }
     if w.niu == Niu::Noc1 {
         issue_via::<true>(w.me1, d)
@@ -111,8 +99,7 @@ fn issue_write(me: (u8, u8), d: Descriptor) -> Result<(), u32> {
 fn issue_via<const NOC1: bool>(me: (u8, u8), d: Descriptor) -> Result<(), u32> {
     let niu = if NOC1 { Niu::Noc1 } else { Niu::Noc0 };
     // The whole descriptor checked once; each request then only encoded.
-    let mv = DramMove::new(d.range, d.l1, d.op != op::READ, me, TXN, niu)
-        .map_err(|_| dm::error::ALIGNMENT)?;
+    let mv = DramMove::new(d.range, d.l1, d.op != op::READ, me, TXN, niu).map_err(|_| dm::error::ALIGNMENT)?;
     // B's reads on NoC #0 only, and only when the host chose the fast path
     // (`dm::READ_FAST`): each request then writes just the initiator words
     // that changed (`noc::issue_read`). One loop either way, so the image
@@ -121,13 +108,9 @@ fn issue_via<const NOC1: bool>(me: (u8, u8), d: Descriptor) -> Result<(), u32> {
     for r in mv.words() {
         if fast {
             noc::room_for_read(TXN);
-            noc::issue_read(
-                r.targ, r.targ_hi, r.ret, r.ret_hi, r.tag, r.ctrl, r.len, TXN,
-            );
+            noc::issue_read(r.targ, r.targ_hi, r.ret, r.ret_hi, r.tag, r.ctrl, r.len, TXN);
         } else {
-            noc::issue_dram_on::<NOC1>(
-                r.targ, r.targ_hi, r.ret, r.ret_hi, r.tag, r.ctrl, r.len, TXN,
-            );
+            noc::issue_dram_on::<NOC1>(r.targ, r.targ_hi, r.ret, r.ret_hi, r.tag, r.ctrl, r.len, TXN);
         }
     }
     Ok(())
@@ -143,11 +126,7 @@ fn list_settings() {
     }
     let mode = rd(M.at(dm::WRITE_NOC));
     let w = writes();
-    w.niu = if mode == dm::write_noc::NOC1 {
-        Niu::Noc1
-    } else {
-        Niu::Noc0
-    };
+    w.niu = if mode == dm::write_noc::NOC1 { Niu::Noc1 } else { Niu::Noc0 };
     w.alternate = mode == dm::write_noc::ALTERNATE;
 }
 
@@ -176,14 +155,8 @@ fn publish_stalls(seen: &mut noc::Stalls, traced: bool) {
 fn stalled(seen: noc::Stalls, now: noc::Stalls, traced: bool) {
     use tt_isa::arch::blackhole::mailbox::trace as ev;
     let cycles = now.cycles.wrapping_sub(seen.cycles);
-    wr(
-        M.at(dm::THROTTLE_STALLS),
-        rd(M.at(dm::THROTTLE_STALLS)).wrapping_add(now.count.wrapping_sub(seen.count)),
-    );
-    wr(
-        M.at(dm::THROTTLE_CYCLES),
-        rd(M.at(dm::THROTTLE_CYCLES)).wrapping_add(cycles),
-    );
+    wr(M.at(dm::THROTTLE_STALLS), rd(M.at(dm::THROTTLE_STALLS)).wrapping_add(now.count.wrapping_sub(seen.count)));
+    wr(M.at(dm::THROTTLE_CYCLES), rd(M.at(dm::THROTTLE_CYCLES)).wrapping_add(cycles));
     trace(traced, ev::THROTTLE, cycles.min(ev::DETAIL_MAX));
 }
 
@@ -191,13 +164,10 @@ fn stalled(seen: noc::Stalls, now: noc::Stalls, traced: bool) {
 /// (`M.at(dm::TRACE)`). One 128-bit event per store, so the mover's events and the
 /// role runners' share one stream without interleaving.
 fn trace(on: bool, event: u32, detail: u32) {
-    use tt_isa::arch::blackhole::mailbox::trace as ev;
     use tt_firmware::hw as ts;
+    use tt_isa::arch::blackhole::mailbox::trace as ev;
     if on {
-        wr(
-            ts::TIMESTAMP,
-            ts::event_128(ev::token_with(ev::MOVER, event, detail)),
-        );
+        wr(ts::TIMESTAMP, ts::event_128(ev::token_with(ev::MOVER, event, detail)));
     }
 }
 
@@ -225,13 +195,7 @@ fn exec(me: (u8, u8), usable: u32, w: [u32; 8]) -> Result<(), u32> {
             publish();
             Ok(())
         }
-        Entry::Host {
-            write,
-            host_lo,
-            host_hi,
-            l1,
-            len,
-        } => {
+        Entry::Host { write, host_lo, host_hi, l1, len } => {
             reader_only()?;
             host_move(me, write, host_lo, host_hi, l1, len);
             Ok(())
@@ -245,15 +209,7 @@ fn exec(me: (u8, u8), usable: u32, w: [u32; 8]) -> Result<(), u32> {
 #[cold]
 #[inline(never)]
 fn host_move(me: (u8, u8), write: bool, host_lo: u32, host_hi: u32, l1: u32, len: u32) {
-    let mv = tt_isa::arch::blackhole::noc::niu::HostMove {
-        host_lo,
-        host_hi,
-        l1,
-        len,
-        write,
-        me,
-        txn: TXN,
-    };
+    let mv = tt_isa::arch::blackhole::noc::niu::HostMove { host_lo, host_hi, l1, len, write, me, txn: TXN };
     for r in mv.words() {
         noc::issue_host(r, TXN);
     }
@@ -276,7 +232,6 @@ fn entry_at(at: u64) -> [u32; 8] {
 /// With `M.at(dm::TRACE)` set, the list, and each entry or record in it, is
 /// bracketed by timestamper events (`tt_isa::arch::blackhole::mailbox::trace`); a record's
 /// expanded moves are not, so the events per list stay bounded by its length.
-
 
 /// Run the `count` entries from buffer entry `first`.
 fn run_list_at(me: (u8, u8), usable: u32, first: u32, count: u32) -> Result<(), u32> {
@@ -336,11 +291,7 @@ pub extern "Rust" fn firmware_main() -> ! {
     wr(M.at(dm::CAPS), CAPS);
     let me = (rd(M.at(dm::MY_X)) as u8, rd(M.at(dm::MY_Y)) as u8);
     if IS_NC {
-        *writes() = Writes {
-            niu: Niu::Noc0,
-            alternate: false,
-            me1: noc::me(Niu::Noc1),
-        };
+        *writes() = Writes { niu: Niu::Noc0, alternate: false, me1: noc::me(Niu::Noc1) };
     }
     let usable = rd(M.at(dm::USABLE));
     let mut beat: u32 = 0;

@@ -32,15 +32,8 @@ fn library() -> &'static Library {
     static LIB: OnceLock<Library> = OnceLock::new();
     LIB.get_or_init(|| {
         let exe = std::env::current_exe().expect("test binary path");
-        let target = exe
-            .ancestors()
-            .find(|d| d.file_name().is_some_and(|name| name == "target"))
-            .expect("no `target` directory above the test binary");
-        let profile = exe
-            .strip_prefix(target)
-            .ok()
-            .and_then(|rel| rel.components().next())
-            .expect("no profile component in the test binary's path");
+        let target = exe.ancestors().find(|d| d.file_name().is_some_and(|name| name == "target")).expect("no `target` directory above the test binary");
+        let profile = exe.strip_prefix(target).ok().and_then(|rel| rel.components().next()).expect("no profile component in the test binary's path");
         let path: PathBuf = target.join(profile).join(format!("{}skamandros.so", std::env::consts::DLL_PREFIX));
         let profile_dir = path.parent().and_then(|p| p.file_name()).expect("a profile directory").to_string_lossy().into_owned();
         let cargo = std::env::var("CARGO").unwrap_or_else(|_| "cargo".into());
@@ -145,22 +138,12 @@ fn run_timed(program: &str, input: &[u8], out_bytes: usize, launches: usize) -> 
     assert_eq!(unsafe { alloc(out_bytes, 4096, &mut output_at, &mut err) }, TT_OK, "output: {}", take_error(&free, err));
     assert_eq!(unsafe { h2d(input_at, input.as_ptr(), input.len(), &mut err) }, TT_OK, "upload: {}", take_error(&free, err));
     let mut module: *mut c_void = std::ptr::null_mut();
-    assert_eq!(
-        unsafe { compile(program.as_ptr().cast(), program.len(), &mut module, &mut err,) },
-        TT_OK,
-        "compile: {}",
-        take_error(&free, err)
-    );
+    assert_eq!(unsafe { compile(program.as_ptr().cast(), program.len(), &mut module, &mut err,) }, TT_OK, "compile: {}", take_error(&free, err));
     let params = [input_at, output_at];
     assert_eq!(unsafe { launch(module, params.as_ptr(), params.len(), &mut err) }, TT_OK, "launch: {}", take_error(&free, err));
     let clock = std::time::Instant::now();
     for _ in 1..launches {
-        assert_eq!(
-            unsafe { launch(module, params.as_ptr(), params.len(), &mut err) },
-            TT_OK,
-            "launch: {}",
-            take_error(&free, err)
-        );
+        assert_eq!(unsafe { launch(module, params.as_ptr(), params.len(), &mut err) }, TT_OK, "launch: {}", take_error(&free, err));
     }
     let elapsed = clock.elapsed();
     let mut back = vec![0u8; out_bytes];

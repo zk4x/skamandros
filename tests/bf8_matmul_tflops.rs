@@ -55,11 +55,7 @@ fn library_path() -> PathBuf {
         .ancestors()
         .find(|d| d.file_name().is_some_and(|name| name == "target"))
         .unwrap_or_else(|| panic!("no `target` directory above {}", exe.display()));
-    let profile = exe
-        .strip_prefix(target)
-        .ok()
-        .and_then(|rel| rel.components().next())
-        .unwrap_or_else(|| panic!("no profile component in {}", exe.display()));
+    let profile = exe.strip_prefix(target).ok().and_then(|rel| rel.components().next()).unwrap_or_else(|| panic!("no profile component in {}", exe.display()));
     target.join(profile).join(format!("{}skamandros.so", std::env::consts::DLL_PREFIX))
 }
 
@@ -186,11 +182,7 @@ impl Abi {
         let mut module: *mut c_void = std::ptr::null_mut();
         let mut err: *mut c_char = std::ptr::null_mut();
         let code = unsafe { (self.compile)(text.as_ptr().cast(), text.len(), &mut module, &mut err) };
-        if code == TT_OK {
-            Ok(module)
-        } else {
-            Err(take_error(&self.free, err))
-        }
+        if code == TT_OK { Ok(module) } else { Err(take_error(&self.free, err)) }
     }
 
     /// Allocate `bytes` striped in `page`-byte DRAM pages. The interleave page

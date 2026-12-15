@@ -31,10 +31,9 @@ use crate::status::ttStatus;
 // The record format is the wire layout shared with the firmware
 // (`firmware/src/wire.rs`): one definition, so the two halves cannot disagree.
 pub use crate::wire::{
-    H_ARGS_WORDS, H_BODY_BYTES, H_COORDS, H_ENABLES, H_FLAGS, H_ID, H_IFACE_ADDR, H_IFACE_OFFSET, H_IFACE_WORDS, H_MAGIC,
-    H_MAP_OFFSET, H_MAP_WORDS, H_MCAST_BASE, H_MCAST_SITES, H_PROG_L1, H_PROG_OFFSET, H_PROG_WORDS, H_PROGRAM_END,
-    H_RECORD_BYTES, H_RING_WRITER, H_SETUP_L1, H_SETUP_WORDS, H_VERSION, RECORD_BODY_START as BODY_START, RECORD_MAGIC as MAGIC,
-    RECORD_VERSION as VERSION,
+    H_ARGS_WORDS, H_BODY_BYTES, H_COORDS, H_ENABLES, H_FLAGS, H_ID, H_IFACE_ADDR, H_IFACE_OFFSET, H_IFACE_WORDS, H_MAGIC, H_MAP_OFFSET, H_MAP_WORDS,
+    H_MCAST_BASE, H_MCAST_SITES, H_PROG_L1, H_PROG_OFFSET, H_PROG_WORDS, H_PROGRAM_END, H_RECORD_BYTES, H_RING_WRITER, H_SETUP_L1, H_SETUP_WORDS, H_VERSION,
+    RECORD_BODY_START as BODY_START, RECORD_MAGIC as MAGIC, RECORD_VERSION as VERSION,
 };
 
 /// Bytes one module's record is reserved for. A module's six programs cannot
@@ -99,24 +98,12 @@ impl ProgramCache {
     /// `cores` is the set this device runs (`Module::cores` on the simulator,
     /// `Module::silicon_cores` on the card), because the two sets are not the
     /// same words and the record must hold exactly what will be executed.
-    pub fn insert(
-        &mut self,
-        device: &mut crate::device::Device,
-        module: &Module,
-        cores: &[Vec<u32>; 3],
-    ) -> Result<Record, ttStatus> {
+    pub fn insert(&mut self, device: &mut crate::device::Device, module: &Module, cores: &[Vec<u32>; 3]) -> Result<Record, ttStatus> {
         if let Some(record) = self.modules.get(&module.hash) {
             return Ok(*record);
         }
         let l1_offsets = crate::runtime::program_l1_offsets(module, cores)?;
-        let programs: [&[u32]; 6] = [
-            &module.reader(),
-            &module.writer(),
-            &module.setup(),
-            &cores[0],
-            &cores[1],
-            &cores[2],
-        ];
+        let programs: [&[u32]; 6] = [module.reader(), module.writer(), module.setup(), &cores[0], &cores[1], &cores[2]];
         // The packed layout: the record's program area *is* the L1 program
         // area, at `BODY_START + l1 offset`. The dispatcher then reads the whole
         // area once into the staging base and every slot lands where its launch
@@ -128,12 +115,10 @@ impl ProgramCache {
         let mut body_bytes = 0u64;
         for (i, (offset, program)) in offsets.iter_mut().zip(programs).enumerate() {
             let at = u64::from(BODY_START) + u64::from(l1_offsets[i]);
-            *offset = u32::try_from(at)
-                .map_err(|_| failv!(ttStatus::TT_ERROR_PROGRAM_AREA_SIZE, "module program layout passes 4 GiB"))?;
+            *offset = u32::try_from(at).map_err(|_| failv!(ttStatus::TT_ERROR_PROGRAM_AREA_SIZE, "module program layout passes 4 GiB"))?;
             body_bytes = body_bytes.max(u64::from(l1_offsets[i]) + 4 * program.len() as u64);
         }
-        let body_bytes = u32::try_from(body_bytes)
-            .map_err(|_| failv!(ttStatus::TT_ERROR_PROGRAM_AREA_SIZE, "module program area passes 4 GiB"))?;
+        let body_bytes = u32::try_from(body_bytes).map_err(|_| failv!(ttStatus::TT_ERROR_PROGRAM_AREA_SIZE, "module program area passes 4 GiB"))?;
         let mut cursor = u64::from(BODY_START) + u64::from(body_bytes);
         let place = |cursor: u64, l1: u32| -> u64 { cursor.next_multiple_of(64) + u64::from(l1 % 64) };
         let iface_offset = u32::try_from(place(cursor, crate::runtime::iface_pristine(module)))
@@ -143,15 +128,12 @@ impl ProgramCache {
         // table. Every module gets one: the dispatcher derives the worker set
         // from the launch's grid and this table.
         cursor = iface_offset as u64 + iface_bytes;
-        let map_offset = u32::try_from(place(cursor, module.coords))
-            .map_err(|_| failv!(ttStatus::TT_ERROR_PROGRAM_AREA_SIZE, "the coordinate map offset passes 4 GiB"))?;
+        let map_offset =
+            u32::try_from(place(cursor, module.coords)).map_err(|_| failv!(ttStatus::TT_ERROR_PROGRAM_AREA_SIZE, "the coordinate map offset passes 4 GiB"))?;
         let map_bytes = (crate::kernel::COORDS_WORDS as u64) * 4;
         let record_bytes = u64::from(map_offset) + map_bytes;
         if record_bytes > RECORD_STRIDE {
-            fail!(
-                ttStatus::TT_ERROR_PROGRAM_AREA_SIZE,
-                "module's programs and interface need {record_bytes} bytes, more than the {RECORD_STRIDE}-byte record"
-            )
+            fail!(ttStatus::TT_ERROR_PROGRAM_AREA_SIZE, "module's programs and interface need {record_bytes} bytes, more than the {RECORD_STRIDE}-byte record")
         }
         let id = self.next_id;
         self.next_id = self.next_id.wrapping_add(1).max(1);
@@ -167,10 +149,7 @@ impl ProgramCache {
         let flags = u32::from(!module.reader().is_empty())
             | (u32::from(!module.writer().is_empty()) << 1)
             | (u32::from(!module.setup().is_empty()) << 2)
-            | cores
-                .iter()
-                .enumerate()
-                .fold(0u32, |flags, (thread, words)| flags | (u32::from(!words.is_empty()) << (3 + thread)));
+            | cores.iter().enumerate().fold(0u32, |flags, (thread, words)| flags | (u32::from(!words.is_empty()) << (3 + thread)));
         let mut enables = 0u32;
         if !module.reader().is_empty() {
             enables |= tt_isa::arch::blackhole::mailbox::launch::ENABLE_B;
@@ -265,10 +244,7 @@ impl ProgramCache {
         let endpoint = device.dram_endpoint(channel)?;
         let endpoint = Endpoint { x: endpoint.x(), y: endpoint.y(), addr: 0 }.hi();
         if crate::runtime::debug_enabled() {
-            eprintln!(
-                "program cache: arena of {} records ({bytes} bytes) at channel {channel} offset {offset:#x}",
-                ARENA_RECORDS
-            );
+            eprintln!("program cache: arena of {} records ({bytes} bytes) at channel {channel} offset {offset:#x}", ARENA_RECORDS);
         }
         self.chunks.push(Chunk { address, endpoint, offset, used: 0 });
         let chunk = self.chunks.last_mut().expect("the chunk was just pushed");

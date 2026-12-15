@@ -41,16 +41,7 @@ type MemAlloc = unsafe extern "C" fn(usize, usize, *mut u64, *mut *mut c_char) -
 type MemcpyH2D = unsafe extern "C" fn(u64, *const u8, usize, *mut *mut c_char) -> c_int;
 type Launch = unsafe extern "C" fn(*mut c_void, *const u64, usize, *mut *mut c_char) -> c_int;
 type CreateQueue = unsafe extern "C" fn(*mut *mut c_void, *mut *mut c_char) -> c_int;
-type EnqueueLaunch = unsafe extern "C" fn(
-    *mut c_void,
-    *mut c_void,
-    *const u64,
-    usize,
-    *const *mut c_void,
-    usize,
-    *mut *mut c_void,
-    *mut *mut c_char,
-) -> c_int;
+type EnqueueLaunch = unsafe extern "C" fn(*mut c_void, *mut c_void, *const u64, usize, *const *mut c_void, usize, *mut *mut c_void, *mut *mut c_char) -> c_int;
 type WaitForEvents = unsafe extern "C" fn(*const *mut c_void, usize, *mut *mut c_char) -> c_int;
 type ReleaseEvent = unsafe extern "C" fn(*mut c_void);
 type ReleaseQueue = unsafe extern "C" fn(*mut c_void);
@@ -179,11 +170,7 @@ fn library_path() -> PathBuf {
         .ancestors()
         .find(|d| d.file_name().is_some_and(|name| name == "target"))
         .unwrap_or_else(|| panic!("no `target` directory above {}", exe.display()));
-    let profile = exe
-        .strip_prefix(target)
-        .ok()
-        .and_then(|rel| rel.components().next())
-        .unwrap_or_else(|| panic!("no profile component in {}", exe.display()));
+    let profile = exe.strip_prefix(target).ok().and_then(|rel| rel.components().next()).unwrap_or_else(|| panic!("no profile component in {}", exe.display()));
     target.join(profile).join(format!("{}skamandros.so", std::env::consts::DLL_PREFIX))
 }
 
@@ -251,9 +238,7 @@ fn a_module_change_launch_costs() {
     // (16,0)`, the same gap `launch_hot` hits): the install it would measure is
     // the host's, but the launch cannot start on ttsim.
     if std::env::var_os("TT_METAL_SIMULATOR").is_some() {
-        eprintln!(
-            "skipping the module-change measurement: the simulator cannot run the enqueue path (coord_to_tile: coord (16,0))"
-        );
+        eprintln!("skipping the module-change measurement: the simulator cannot run the enqueue path (coord_to_tile: coord (16,0))");
         return;
     }
     let lib = library();

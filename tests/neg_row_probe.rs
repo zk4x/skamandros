@@ -75,27 +75,16 @@ fn library_path() -> PathBuf {
         .ancestors()
         .find(|d| d.file_name().is_some_and(|name| name == "target"))
         .unwrap_or_else(|| panic!("no `target` directory above {}", exe.display()));
-    let profile = exe
-        .strip_prefix(target)
-        .ok()
-        .and_then(|rel| rel.components().next())
-        .unwrap_or_else(|| panic!("no profile component in {}", exe.display()));
+    let profile = exe.strip_prefix(target).ok().and_then(|rel| rel.components().next()).unwrap_or_else(|| panic!("no profile component in {}", exe.display()));
     target.join(profile).join(format!("{}skamandros.so", std::env::consts::DLL_PREFIX))
 }
 fn library() -> &'static Library {
     static LIB: OnceLock<Library> = OnceLock::new();
     LIB.get_or_init(|| {
         let path = library_path();
-        let profile =
-            path.parent().and_then(std::path::Path::file_name).expect("a profile directory").to_string_lossy().into_owned();
+        let profile = path.parent().and_then(std::path::Path::file_name).expect("a profile directory").to_string_lossy().into_owned();
         let cargo = std::env::var("CARGO").unwrap_or_else(|_| "cargo".into());
-        let status = std::process::Command::new(cargo)
-            .arg("build")
-            .arg("--lib")
-            .arg("--profile")
-            .arg(&profile)
-            .status()
-            .expect("cargo build");
+        let status = std::process::Command::new(cargo).arg("build").arg("--lib").arg("--profile").arg(&profile).status().expect("cargo build");
         assert!(status.success(), "cargo build --lib failed");
         unsafe { Library::new(&path) }.unwrap_or_else(|e| panic!("dlopen {}: {e}", path.display()))
     })
@@ -213,20 +202,10 @@ fn run_text(text: &str, host: &[f32]) -> Vec<f32> {
     assert_eq!(unsafe { alloc(bytes as u64, 4096, &mut output, &mut err) }, TT_OK, "output: {}", take_error(free, err));
 
     let host_bytes: Vec<u8> = host.iter().flat_map(|v| v.to_le_bytes()).collect();
-    assert_eq!(
-        unsafe { h2d(input, host_bytes.as_ptr(), host_bytes.len(), &mut err) },
-        TT_OK,
-        "upload: {}",
-        take_error(free, err)
-    );
+    assert_eq!(unsafe { h2d(input, host_bytes.as_ptr(), host_bytes.len(), &mut err) }, TT_OK, "upload: {}", take_error(free, err));
 
     let mut module: *mut c_void = std::ptr::null_mut();
-    assert_eq!(
-        unsafe { compile(text.as_ptr().cast(), text.len(), &mut module, &mut err) },
-        TT_OK,
-        "compile: {}",
-        take_error(free, err)
-    );
+    assert_eq!(unsafe { compile(text.as_ptr().cast(), text.len(), &mut module, &mut err) }, TT_OK, "compile: {}", take_error(free, err));
 
     let params = [input, output];
     assert_eq!(unsafe { launch(module, params.as_ptr(), params.len(), &mut err) }, TT_OK, "ttLaunch: {}", take_error(free, err));

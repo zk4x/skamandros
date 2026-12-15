@@ -159,11 +159,7 @@ fn plan(k: &Kernel) -> Vec<Resident> {
                     break;
                 }
             };
-            if load_buffer != *buffer
-                || k.const_i32(load_offset) != Some(slot)
-                || load_shape != store_shape
-                || generations[load] != *generation
-            {
+            if load_buffer != *buffer || k.const_i32(load_offset) != Some(slot) || load_shape != store_shape || generations[load] != *generation {
                 ok = false;
                 break;
             }

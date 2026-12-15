@@ -94,11 +94,7 @@ fn library_path() -> PathBuf {
         .ancestors()
         .find(|d| d.file_name().is_some_and(|name| name == "target"))
         .unwrap_or_else(|| panic!("no `target` directory above {}", exe.display()));
-    let profile = exe
-        .strip_prefix(target)
-        .ok()
-        .and_then(|rel| rel.components().next())
-        .unwrap_or_else(|| panic!("no profile component in {}", exe.display()));
+    let profile = exe.strip_prefix(target).ok().and_then(|rel| rel.components().next()).unwrap_or_else(|| panic!("no profile component in {}", exe.display()));
     target.join(profile).join(format!("{}skamandros.so", std::env::consts::DLL_PREFIX))
 }
 fn library() -> &'static Library {
@@ -180,13 +176,7 @@ fn run_kernel_scalars(program: &str, scalars: &[u64], inputs: &[&[u8]], out_byte
     // parameters are the launch's tensor arguments, in program order, with the
     // output last, so the page of input `i` is the page of tensor `i`.
     let pages = tensor_pages(program);
-    assert_eq!(
-        pages.len(),
-        inputs.len() + 1,
-        "the program names {} tensors for {} inputs and an output",
-        pages.len(),
-        inputs.len()
-    );
+    assert_eq!(pages.len(), inputs.len() + 1, "the program names {} tensors for {} inputs and an output", pages.len(), inputs.len());
 
     let mut err: *mut c_char = std::ptr::null_mut();
     assert_eq!(unsafe { init(&mut err) }, TT_OK, "ttInit: {}", take_error(&free, err));
@@ -198,12 +188,7 @@ fn run_kernel_scalars(program: &str, scalars: &[u64], inputs: &[&[u8]], out_byte
         tensors.push(at);
     }
     let mut output_at = 0u64;
-    assert_eq!(
-        unsafe { alloc(out_bytes, *pages.last().expect("the output's page"), &mut output_at, &mut err,) },
-        TT_OK,
-        "output: {}",
-        take_error(&free, err)
-    );
+    assert_eq!(unsafe { alloc(out_bytes, *pages.last().expect("the output's page"), &mut output_at, &mut err,) }, TT_OK, "output: {}", take_error(&free, err));
     let mut module: *mut c_void = std::ptr::null_mut();
     let code = unsafe { compile(program.as_ptr().cast(), program.len(), &mut module, &mut err) };
     assert_eq!(code, TT_OK, "compile: {}", take_error(&free, err));
@@ -232,12 +217,7 @@ fn f32_values(count: usize, seed: usize) -> Vec<f32> {
 }
 
 fn i32_values(count: usize, seed: usize) -> Vec<i32> {
-    (0..count)
-        .map(|i| {
-            let v = ((i * 37 + seed * 11) % 61) as i32 - 30;
-            v
-        })
-        .collect()
+    (0..count).map(|i| ((i * 37 + seed * 11) % 61) as i32 - 30).collect()
 }
 
 fn f32_bytes(values: &[f32]) -> Vec<u8> {
@@ -283,11 +263,7 @@ fn truncate_to_bf16(value: f32) -> u16 {
 /// A bf16 element widened into the 32-bit lane. The SFPU flushes an element whose
 /// exponent is zero (a subnormal, or a zero of either sign).
 fn widen_bf16(bits: u16) -> f32 {
-    if bits & 0x7f80 == 0 {
-        0.0
-    } else {
-        f32::from_bits(u32::from(bits) << 16)
-    }
+    if bits & 0x7f80 == 0 { 0.0 } else { f32::from_bits(u32::from(bits) << 16) }
 }
 
 /// The same positive, bounded values the f32 matrix uses, carried as the bf16
@@ -701,7 +677,7 @@ fn every_i32_op_runs_in_a_loop() {
         return;
     }
     let x = i32_values(3072, 0);
-    let c: Vec<i32> = (0..3072).map(|i| (i % 7) as i32 + 1).collect();
+    let c: Vec<i32> = (0..3072).map(|i| (i % 7) + 1).collect();
     let (bx, bc) = (i32_bytes(&x), i32_bytes(&c));
     for &(op, want) in I32_UNARY_CASES {
         let program = unary_loop("i32", op, 3, "3", "");
@@ -726,7 +702,7 @@ fn every_i32_op_runs_in_a_symbolic_loop() {
         return;
     }
     let x = i32_values(3072, 0);
-    let c: Vec<i32> = (0..3072).map(|i| (i % 7) as i32 + 1).collect();
+    let c: Vec<i32> = (0..3072).map(|i| (i % 7) + 1).collect();
     let (bx, bc) = (i32_bytes(&x), i32_bytes(&c));
     for &(op, want) in I32_UNARY_CASES {
         let program = unary_loop("i32", op, 3, "%n", "%n = param i32 0\n");
@@ -751,7 +727,7 @@ fn every_i32_op_runs_on_a_symbolic_grid() {
         return;
     }
     let x = i32_values(4096, 0);
-    let c: Vec<i32> = (0..4096).map(|i| (i % 7) as i32 + 1).collect();
+    let c: Vec<i32> = (0..4096).map(|i| (i % 7) + 1).collect();
     let (bx, bc) = (i32_bytes(&x), i32_bytes(&c));
     for &(op, want) in I32_UNARY_CASES {
         let program = unary_grid("i32", op);
@@ -776,7 +752,7 @@ fn every_i32_op_runs_in_a_loop_on_a_symbolic_grid() {
         return;
     }
     let x = i32_values(8192, 0);
-    let c: Vec<i32> = (0..8192).map(|i| (i % 7) as i32 + 1).collect();
+    let c: Vec<i32> = (0..8192).map(|i| (i % 7) + 1).collect();
     let (bx, bc) = (i32_bytes(&x), i32_bytes(&c));
     for &(op, want) in I32_UNARY_CASES {
         let program = unary_grid_loop("i32", op);

@@ -49,11 +49,7 @@ fn library_path() -> PathBuf {
         .ancestors()
         .find(|d| d.file_name().is_some_and(|name| name == "target"))
         .unwrap_or_else(|| panic!("no `target` directory above {}", exe.display()));
-    let profile = exe
-        .strip_prefix(target)
-        .ok()
-        .and_then(|rel| rel.components().next())
-        .unwrap_or_else(|| panic!("no profile component in {}", exe.display()));
+    let profile = exe.strip_prefix(target).ok().and_then(|rel| rel.components().next()).unwrap_or_else(|| panic!("no profile component in {}", exe.display()));
     target.join(profile).join(format!("{}skamandros.so", std::env::consts::DLL_PREFIX))
 }
 fn library() -> &'static Library {
@@ -68,7 +64,7 @@ fn library() -> &'static Library {
 /// `cargo build --lib` in the profile `path`'s directory names: `debug` and
 /// `release` have their own flags, any other profile is named. A build failure
 /// is the test's failure, with cargo's own message.
-fn build_library(path: &PathBuf) {
+fn build_library(path: &std::path::Path) {
     let profile = path.parent().and_then(|p| p.file_name()).expect("a profile directory").to_string_lossy().into_owned();
     let cargo = std::env::var("CARGO").unwrap_or_else(|_| "cargo".into());
     let mut command = std::process::Command::new(cargo);
@@ -247,7 +243,7 @@ fn generate(seed: u64) -> Case {
             body("%idx", "%idx", &mut t);
             t.push_str("endloop\n");
         }
-        1 | _ => {
+        _ => {
             t.push_str("%i = loop %n\n");
             body("%i", "%i", &mut t);
             if form == 2 {
@@ -326,9 +322,7 @@ fn no_generated_program_stalls_or_miscomputes() {
         let host_bytes: Vec<u8> = host.iter().flat_map(|v| v.to_le_bytes()).collect();
         let mut err: *mut c_char = std::ptr::null_mut();
         let (mut input, mut output) = (0u64, 0u64);
-        if unsafe { alloc(bytes, 4096, &mut input, &mut err) } != TT_OK
-            || unsafe { alloc(out_bytes, 4096, &mut output, &mut err) } != TT_OK
-        {
+        if unsafe { alloc(bytes, 4096, &mut input, &mut err) } != TT_OK || unsafe { alloc(out_bytes, 4096, &mut output, &mut err) } != TT_OK {
             findings.push(format!("case {seed}: alloc failed: {}", take_error(&free, err)));
             continue;
         }
@@ -369,10 +363,5 @@ fn no_generated_program_stalls_or_miscomputes() {
         }
     }
     eprintln!("fuzz: {cases} cases, {ran} ran, {refused} refused at compile time, {} findings", findings.len());
-    assert!(
-        findings.is_empty(),
-        "{} of {cases} generated programs are not safe to accept:\n\n{}",
-        findings.len(),
-        findings.join("\n---\n")
-    );
+    assert!(findings.is_empty(), "{} of {cases} generated programs are not safe to accept:\n\n{}", findings.len(), findings.join("\n---\n"));
 }

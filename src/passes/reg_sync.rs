@@ -269,10 +269,8 @@ fn select_l1_semaphore(
         }
     }
     if l1_semaphore_edges.len() < excess {
-        let words_on = |edge: &Edge| -> usize {
-            semaphores.iter().filter(|entry| entry.edge == *edge).count()
-                + data.iter().filter(|entry| entry.edge == *edge).count()
-        };
+        let words_on =
+            |edge: &Edge| -> usize { semaphores.iter().filter(|entry| entry.edge == *edge).count() + data.iter().filter(|entry| entry.edge == *edge).count() };
         let mut rest: Vec<(usize, Edge)> =
             edges.iter().copied().filter(|edge| !l1_semaphore_edges.contains(edge)).map(|edge| (words_on(&edge), edge)).collect();
         rest.sort_unstable();
@@ -415,11 +413,7 @@ fn collect_dsts(kernel: &Kernel, ops: &[(Core, Op)], recorded: &[bool]) -> Resul
                     return Err(crate::status::internal_bug("reg_sync: a math MOP has no SetDstTarget register"));
                 };
                 touched.push((reg, false, at, Some(MathUnit::Matrix)));
-                let drain = ops[at..]
-                    .iter()
-                    .position(|(r, o)| *r == Core::Math && matches!(o, Op::WaitMatrix))
-                    .map(|k| at + k)
-                    .unwrap_or(at);
+                let drain = ops[at..].iter().position(|(r, o)| *r == Core::Math && matches!(o, Op::WaitMatrix)).map(|k| at + k).unwrap_or(at);
                 touched.push((reg, true, drain, Some(MathUnit::Matrix)));
             }
             // The Matrix Unit's accumulator: `MVMUL` carries the register it
@@ -431,18 +425,12 @@ fn collect_dsts(kernel: &Kernel, ops: &[(Core, Op)], recorded: &[bool]) -> Resul
             // the unit's own.
             Op::Mvmul { reg, .. } => {
                 touched.push((reg, false, at, Some(MathUnit::Matrix)));
-                let drain = ops[at..]
-                    .iter()
-                    .position(|(r, o)| *r == Core::Math && matches!(o, Op::WaitMatrix))
-                    .map(|k| at + k)
-                    .unwrap_or(at);
+                let drain = ops[at..].iter().position(|(r, o)| *r == Core::Math && matches!(o, Op::WaitMatrix)).map(|k| at + k).unwrap_or(at);
                 touched.push((reg, true, drain, Some(MathUnit::Matrix)));
             }
-            Op::Elw { reg, .. }
-            | Op::Gapool { reg, .. }
-            | Op::Gmpool { reg, .. }
-            | Op::Mova2d { reg, .. }
-            | Op::Movb2d { reg, .. } => touched.push((reg, true, at, Some(MathUnit::Matrix))),
+            Op::Elw { reg, .. } | Op::Gapool { reg, .. } | Op::Gmpool { reg, .. } | Op::Mova2d { reg, .. } | Op::Movb2d { reg, .. } => {
+                touched.push((reg, true, at, Some(MathUnit::Matrix)))
+            }
             // `MOVD2B` reads `DstId` into `SrcB`.
             Op::Movd2b { reg, .. } => touched.push((reg, false, at, Some(MathUnit::Matrix))),
             // A section clear is one write of the whole region it names: every
@@ -481,9 +469,7 @@ fn collect_dsts(kernel: &Kernel, ops: &[(Core, Op)], recorded: &[bool]) -> Resul
             _ => {}
         }
         for (reg, write, at, unit) in touched {
-            let section = *section_of
-                .get(&reg)
-                .ok_or_else(|| crate::status::internal_bug(format_args!("reg_sync: `DstId` {reg:?} is in no section")))?;
+            let section = *section_of.get(&reg).ok_or_else(|| crate::status::internal_bug(format_args!("reg_sync: `DstId` {reg:?} is in no section")))?;
             touched_log.push((section, reg, write, at, unit));
             touches[section].push(Access { at, role: *role, write, unit });
             if let Some(unit) = unit
@@ -547,13 +533,7 @@ fn collect_dsts(kernel: &Kernel, ops: &[(Core, Op)], recorded: &[bool]) -> Resul
                     Some(MathUnit::Matrix) => "matrix",
                     None => "",
                 };
-                eprint!(
-                    " {:?}[{}]{}{}",
-                    a.role,
-                    a.at,
-                    if a.write { "w" } else { "r" },
-                    if unit.is_empty() { String::new() } else { format!("/{unit}") }
-                );
+                eprint!(" {:?}[{}]{}{}", a.role, a.at, if a.write { "w" } else { "r" }, if unit.is_empty() { String::new() } else { format!("/{unit}") });
             }
             eprintln!();
         }
@@ -623,16 +603,13 @@ impl LoopNest {
             }
         }
         let exec = exec_profile(ops);
-        let runtime_level = markers
-            .iter()
-            .map(|markers| markers.iter().any(|marker| marker.is_some_and(|at| matches!(ops[at].1, Op::LoopReg { .. }))))
-            .collect();
+        let runtime_level =
+            markers.iter().map(|markers| markers.iter().any(|marker| marker.is_some_and(|at| matches!(ops[at].1, Op::LoopReg { .. })))).collect();
         Ok(Self { levels, markers, runtime_level, exec, conditional_ends })
     }
 
     fn hoist_end(&self, writer: usize, reader: usize) -> usize {
-        let mut bodies: Vec<(usize, usize)> =
-            self.levels.iter().filter(|(start, end)| *start < writer && writer < *end).copied().collect();
+        let mut bodies: Vec<(usize, usize)> = self.levels.iter().filter(|(start, end)| *start < writer && writer < *end).copied().collect();
         bodies.sort_by_key(|b| std::cmp::Reverse(b.0));
         match bodies.into_iter().find(|(start, end)| !(*start < reader && reader < *end)) {
             Some((_, end)) => end + 1,
@@ -641,8 +618,7 @@ impl LoopNest {
     }
 
     fn hoist_begin(&self, writer: usize, reader: usize) -> usize {
-        let mut bodies: Vec<(usize, usize)> =
-            self.levels.iter().filter(|(start, end)| *start < reader && reader < *end).copied().collect();
+        let mut bodies: Vec<(usize, usize)> = self.levels.iter().filter(|(start, end)| *start < reader && reader < *end).copied().collect();
         bodies.sort_by_key(|a| a.0);
         match bodies.into_iter().find(|(start, end)| !(*start < writer && writer < *end)) {
             Some((start, _)) => start,
@@ -651,24 +627,17 @@ impl LoopNest {
     }
 
     fn runtime_depth(&self, at: usize) -> usize {
-        self.levels
-            .iter()
-            .enumerate()
-            .filter(|(ordinal, (start, end))| self.runtime_level[*ordinal] && *start < at && at <= *end)
-            .count()
+        self.levels.iter().enumerate().filter(|(ordinal, (start, end))| self.runtime_level[*ordinal] && *start < at && at <= *end).count()
     }
 
     fn place_post(&self, writer: usize, reader: usize, take: usize, producer: Core, consumer: Core) -> Option<usize> {
         let innermost = self.hoist_end(writer, reader);
-        if self.runtime_depth(innermost) == self.runtime_depth(take)
-            && self.exec[&producer][innermost] == self.exec[&consumer][take]
-        {
+        if self.runtime_depth(innermost) == self.runtime_depth(take) && self.exec[&producer][innermost] == self.exec[&consumer][take] {
             return Some(innermost);
         }
         let want_depth = self.runtime_depth(take);
         let want_count = self.exec[&consumer][take];
-        let mut bodies: Vec<(usize, usize)> =
-            self.levels.iter().filter(|(start, end)| *start < writer && writer < *end).copied().collect();
+        let mut bodies: Vec<(usize, usize)> = self.levels.iter().filter(|(start, end)| *start < writer && writer < *end).copied().collect();
         bodies.sort_by_key(|b| std::cmp::Reverse(b.0));
         bodies
             .into_iter()
@@ -694,9 +663,7 @@ fn derive_handshakes(
 ) -> Result<(Vec<DataEntry>, Vec<SemaphoreEntry>), ttStatus> {
     let scope = |at: usize| nest.scope(at);
     let hoist_begin = |writer: usize, reader: usize| nest.hoist_begin(writer, reader);
-    let place_post = |writer: usize, reader: usize, take: usize, producer: Core, consumer: Core| {
-        nest.place_post(writer, reader, take, producer, consumer)
-    };
+    let place_post = |writer: usize, reader: usize, take: usize, producer: Core, consumer: Core| nest.place_post(writer, reader, take, producer, consumer);
     let levels = &nest.levels;
     let markers = &nest.markers;
     let exec = &nest.exec;
@@ -707,11 +674,8 @@ fn derive_handshakes(
     // once per trip on every path, which is what the post (also hoisted out of
     // the producer's guards) executes.
     let hoist_conds = |role: Core, mut at: usize| -> usize {
-        while let Some((start, _, _)) = nest
-            .conditional_ends
-            .iter()
-            .filter(|(start, end, r)| *r == role && *start < at && at <= *end)
-            .max_by_key(|(start, _, _)| *start)
+        while let Some((start, _, _)) =
+            nest.conditional_ends.iter().filter(|(start, end, r)| *r == role && *start < at && at <= *end).max_by_key(|(start, _, _)| *start)
         {
             at = *start;
         }
@@ -751,12 +715,7 @@ fn derive_handshakes(
                 }
                 let take = hoist_conds(reader, hoist_begin(*write_at, first));
                 if let Some(post) = place_post(*write_at, first, take, *writer, reader) {
-                    data.push(DataEntry {
-                        edge: Edge { producer: *writer, consumer: reader, kind: EdgeKind::Semaphore },
-                        post,
-                        take,
-                        epoch: *write_at,
-                    });
+                    data.push(DataEntry { edge: Edge { producer: *writer, consumer: reader, kind: EdgeKind::Semaphore }, post, take, epoch: *write_at });
                 }
             }
             // The reuse edge: a slot written again in the next epoch must not be
@@ -900,9 +859,7 @@ fn derive_handshakes(
                 let post_count = exec[&r.role][post];
 
                 if take_count != post_count {
-                    let nests = |at: usize| -> Vec<(usize, usize)> {
-                        levels.iter().filter(|(start, end)| *start < at && at <= *end).copied().collect()
-                    };
+                    let nests = |at: usize| -> Vec<(usize, usize)> { levels.iter().filter(|(start, end)| *start < at && at <= *end).copied().collect() };
                     return Err(crate::status::internal_bug(format_args!(
                         "reg_sync: a Wrap take runs {take_count} time(s) at {take} and its post runs {post_count} time(s) at {post}, so their counts differ and the semaphore cannot balance; the take's loops are {:?} and the post's are {:?} ({edge:?}, read at {}, write at {})",
                         nests(take),
@@ -963,15 +920,9 @@ fn derive_handshakes(
     // a pace dump.
     if crate::passes::debug::debug_at(crate::passes::debug::DEBUG_KERNEL) {
         let count = |role: Core, at: usize| exec.get(&role).and_then(|v| v.get(at)).copied().unwrap_or(0);
-        let loops_of = |at: usize| -> Vec<(usize, usize)> {
-            levels.iter().filter(|(start, end)| *start < at && at <= *end).copied().collect()
-        };
+        let loops_of = |at: usize| -> Vec<(usize, usize)> { levels.iter().filter(|(start, end)| *start < at && at <= *end).copied().collect() };
         let guarded = |role: Core, at: usize| -> Vec<usize> {
-            nest.conditional_ends
-                .iter()
-                .filter(|(start, end, r)| *r == role && *start < at && at <= *end)
-                .map(|(start, _, _)| *start)
-                .collect()
+            nest.conditional_ends.iter().filter(|(start, end, r)| *r == role && *start < at && at <= *end).map(|(start, _, _)| *start).collect()
         };
         for entry in &data {
             eprintln!(
@@ -1016,12 +967,8 @@ impl Kernel {
                 repeats.push((at, at + 1 + usize::from(len)));
             }
         }
-        let take_at = |p: usize| -> usize {
-            repeats.iter().filter(|(start, end)| *start < p && p < *end).map(|(start, _)| *start).min().unwrap_or(p)
-        };
-        let post_at = |p: usize| -> usize {
-            repeats.iter().filter(|(start, end)| *start < p && p <= *end).map(|(_, end)| *end).max().unwrap_or(p)
-        };
+        let take_at = |p: usize| -> usize { repeats.iter().filter(|(start, end)| *start < p && p < *end).map(|(start, _)| *start).min().unwrap_or(p) };
+        let post_at = |p: usize| -> usize { repeats.iter().filter(|(start, end)| *start < p && p <= *end).map(|(_, end)| *end).max().unwrap_or(p) };
         let recorded = self.replay_mask()?;
         let model = collect_dsts(self, &ops, &recorded)?;
         let nest = LoopNest::new(&ops)?;
@@ -1071,12 +1018,9 @@ impl Kernel {
         // batched waits. The selection prefers the edges with the fewest semaphores
         // so the cheapest edge is the one moved.
         let excess = edges.len().saturating_sub(free.len());
-        let L1Selection { edges: l1_semaphore_edges, carries } =
-            select_l1_semaphore(&edges, &semaphores, &data, free.len(), &post_at, &take_at)?;
+        let L1Selection { edges: l1_semaphore_edges, carries } = select_l1_semaphore(&edges, &semaphores, &data, free.len(), &post_at, &take_at)?;
         if excess > 0 && self.l1_sem_base == 0 {
-            return Err(crate::status::internal_bug(
-                "reg_sync: an edge needs the L1 l1_semaphore, but the arena never placed its words",
-            ));
+            return Err(crate::status::internal_bug("reg_sync: an edge needs the L1 l1_semaphore, but the arena never placed its words"));
         }
         let sync_edges: Vec<Edge> = edges.iter().copied().filter(|edge| !l1_semaphore_edges.contains(edge)).collect();
         let l1_at = |index: u8| self.l1_sem_base + u32::from(index) * 4;
@@ -1126,9 +1070,7 @@ impl Kernel {
         // The machine-IR ops one Sync Unit post of `edge` runs, in program order.
         // The guard comes first so the post cannot fill a counter the consumer
         // has not taken.
-        let sync_post_ops = |edge: Edge| -> Result<Vec<Op>, ttStatus> {
-            Ok(vec![Op::SemWaitFree { sem: sem(edge)? }, Op::SemPost { sem: sem(edge)? }])
-        };
+        let sync_post_ops = |edge: Edge| -> Result<Vec<Op>, ttStatus> { Ok(vec![Op::SemWaitFree { sem: sem(edge)? }, Op::SemPost { sem: sem(edge)? }]) };
         // One Sync Unit take. `SemWait` is a wait and a `SEMGET`, and it sits where
         // `SemWait` sat, before the consumer's next access.
         let sync_take_op = |edge: Edge| -> Result<Op, ttStatus> { Ok(Op::sem_wait(sem(edge)?, 0)) };
@@ -1400,8 +1342,7 @@ impl Kernel {
                 _ => None,
             })
             .collect();
-        self.l1_sem_count = u8::try_from(carries.len())
-            .map_err(|_| crate::status::internal_bug("reg_sync: more L1-semaphore words than a u8 can name"))?;
+        self.l1_sem_count = u8::try_from(carries.len()).map_err(|_| crate::status::internal_bug("reg_sync: more L1-semaphore words than a u8 can name"))?;
         // A carried semaphore whose take sits before its post releases the epoch
         // before the body's first write, so that word must start with one token;
         // otherwise the first take would wait for a post that is itself gated on

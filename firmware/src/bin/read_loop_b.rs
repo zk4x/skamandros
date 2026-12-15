@@ -64,8 +64,7 @@ fn poison(start: u32, end: u32) {
 /// One repetition: `count` requests, then wait for every one to land.
 #[inline(never)]
 fn repetition(m: u32, count: u32, txn: TxnId) {
-    let [mut targ, targ_hi, mut ret, ret_hi, tag, ctrl, len] =
-        core::array::from_fn(|i| rd(rl::REQUEST + 4 * i as u64));
+    let [mut targ, targ_hi, mut ret, ret_hi, tag, ctrl, len] = core::array::from_fn(|i| rd(rl::REQUEST + 4 * i as u64));
     let (ret0, ret_end) = (ret, rd(rl::RET_END));
     match m {
         mode::FAST => {
@@ -94,25 +93,14 @@ fn repetition(m: u32, count: u32, txn: TxnId) {
                     spin()
                 };
                 for r in mv.words() {
-                    noc::issue_dram_on::<false>(
-                        r.targ, r.targ_hi, r.ret, r.ret_hi, r.tag, r.ctrl, r.len, txn,
-                    );
+                    noc::issue_dram_on::<false>(r.targ, r.targ_hi, r.ret, r.ret_hi, r.tag, r.ctrl, r.len, txn);
                 }
             }
         }
         mode::TABLE => {
             for i in 0..count as u64 {
                 let at = rl::TABLE + i * rl::TABLE_STRIDE;
-                noc::issue_dram_on::<false>(
-                    rd(at),
-                    rd(at + 4),
-                    rd(at + 8),
-                    rd(at + 12),
-                    rd(at + 16),
-                    rd(at + 20),
-                    rd(at + 24),
-                    txn,
-                );
+                noc::issue_dram_on::<false>(rd(at), rd(at + 4), rd(at + 8), rd(at + 12), rd(at + 16), rd(at + 20), rd(at + 24), txn);
             }
         }
         _ => {

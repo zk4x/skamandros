@@ -141,20 +141,14 @@ impl Kernel {
                         // runtime count, which spins for 2^32-1 trips. Refuse
                         // it however small the negative is.
                         let trips = parent.saturating_mul(u64::from(n as u32));
-                        return Err(format!(
-                            "loop path {} has {trips} trips: bound {n} is negative",
-                            loop_path(&open, i, folded)
-                        ));
+                        return Err(format!("loop path {} has {trips} trips: bound {n} is negative", loop_path(&open, i, folded)));
                     }
                     let trips = match folded {
                         Some(n) => parent.saturating_mul(n as u32 as u64),
                         None => parent,
                     };
                     if trips > MAX_LOOP_TRIPS {
-                        return Err(format!(
-                            "loop path {} has {trips} trips, over the {MAX_LOOP_TRIPS} ceiling",
-                            loop_path(&open, i, folded)
-                        ));
+                        return Err(format!("loop path {} has {trips} trips, over the {MAX_LOOP_TRIPS} ceiling", loop_path(&open, i, folded)));
                     }
                     open.push((i, folded, trips));
                 }
@@ -516,11 +510,7 @@ pub fn verify(m: &Kernel) -> Result<(), ttStatus> {
             // one of the hardware's constant lanes (8 upwards), a write must be
             // a work lane.
             for (lreg, use_) in ops[at].lreg_params() {
-                let limit = if use_.writes() {
-                    usize::from(crate::passes::alloc::LREGS)
-                } else {
-                    16
-                };
+                let limit = if use_.writes() { usize::from(crate::passes::alloc::LREGS) } else { 16 };
                 if usize::from(lreg.0) >= limit {
                     eprintln!("libskamandros: {name} {at}: lane {lreg:?} >= {limit}");
                     return Err(ttStatus::TT_ERROR_LANE_REGISTER);
@@ -570,19 +560,12 @@ pub fn verify(m: &Kernel) -> Result<(), ttStatus> {
                     }
                 }
                 Op::Semset { .. } => {
-                    return Err(crate::status::internal_bug(
-                        "verify: a semaphore init is not an instruction and has no role stream",
-                    ));
+                    return Err(crate::status::internal_bug("verify: a semaphore init is not an instruction and has no role stream"));
                 }
                 Op::L1Post { at } | Op::L1WaitFree { at } | Op::L1Wait { at } => {
-                    let slot = at
-                        .checked_sub(m.l1_sem_base)
-                        .filter(|off| m.l1_sem_base != 0 && off % 4 == 0 && off / 4 < u32::from(m.l1_sem_count));
+                    let slot = at.checked_sub(m.l1_sem_base).filter(|off| m.l1_sem_base != 0 && off % 4 == 0 && off / 4 < u32::from(m.l1_sem_count));
                     if slot.is_none() {
-                        eprintln!(
-                            "libskamandros: {name} {at}: L1 semaphore {at:#x} is outside the {} word(s) at {:#x}",
-                            m.l1_sem_count, m.l1_sem_base
-                        );
+                        eprintln!("libskamandros: {name} {at}: L1 semaphore {at:#x} is outside the {} word(s) at {:#x}", m.l1_sem_count, m.l1_sem_base);
                         return Err(ttStatus::TT_ERROR_SEMAPHORE);
                     }
                 }
@@ -621,9 +604,7 @@ pub fn verify(m: &Kernel) -> Result<(), ttStatus> {
                     // (`UNPACR1_FACE`'s `Dst_Face_Idx`/`Src_Face_Idx`): a face
                     // above 3 would be silently truncated into the word.
                     if dst_face > 3 || src_face > 3 {
-                        eprintln!(
-                            "libskamandros: {name} {at}: UNPACR_FACE faces {dst_face}/{src_face} do not fit the two-bit fields"
-                        );
+                        eprintln!("libskamandros: {name} {at}: UNPACR_FACE faces {dst_face}/{src_face} do not fit the two-bit fields");
                         return Err(ttStatus::TT_ERROR_UNPACR);
                     }
                 }

@@ -43,11 +43,7 @@ fn library_path() -> PathBuf {
         .ancestors()
         .find(|d| d.file_name().is_some_and(|name| name == "target"))
         .unwrap_or_else(|| panic!("no `target` directory above {}", exe.display()));
-    let profile = exe
-        .strip_prefix(target)
-        .ok()
-        .and_then(|rel| rel.components().next())
-        .unwrap_or_else(|| panic!("no profile component in {}", exe.display()));
+    let profile = exe.strip_prefix(target).ok().and_then(|rel| rel.components().next()).unwrap_or_else(|| panic!("no profile component in {}", exe.display()));
     target.join(profile).join(format!("{}skamandros.so", std::env::consts::DLL_PREFIX))
 }
 fn library() -> &'static Library {
@@ -248,8 +244,7 @@ copy 1,32 %in [0] = %bb [0]
 
 fn parse_grid() -> ([u32; 2], &'static str) {
     let raw = std::env::var("INSTALL_GRID").unwrap_or_else(|_| "1x1".into());
-    let (n, m) =
-        raw.split_once('x').unwrap_or_else(|| panic!("INSTALL_GRID must be WIDTHxHEIGHT, for example 12x10, not {raw:?}"));
+    let (n, m) = raw.split_once('x').unwrap_or_else(|| panic!("INSTALL_GRID must be WIDTHxHEIGHT, for example 12x10, not {raw:?}"));
     let grid = [
         n.parse().unwrap_or_else(|_| panic!("bad width in INSTALL_GRID={raw:?}")),
         m.parse().unwrap_or_else(|_| panic!("bad height in INSTALL_GRID={raw:?}")),
@@ -362,23 +357,12 @@ fn install_cost() {
             "the {tiles}-tile install staged {install_l1} bytes, more than {tiles} x {per_tile_bound}: the executor images are in the per-tile path again"
         );
     }
-    assert!(
-        cached_l1 <= 4096,
-        "a cached launch staged {cached_l1} bytes; it must write only its argument blocks, tag and generation"
-    );
+    assert!(cached_l1 <= 4096, "a cached launch staged {cached_l1} bytes; it must write only its argument blocks, tag and generation");
 
     println!();
     println!("install cost, one process, grid {label} ({tiles} tiles)");
     println!("  {:>18} {:>12} {:>10} {:>12} {:>14} {:>12}", "phase", "us", "us/tile", "L1 B", "L1 B/tile", "DRAM B");
-    println!(
-        "  {:>18} {:>12.3} {:>10.3} {:>12} {:>14} {:>12}",
-        "first launch",
-        install_us,
-        install_us / tiles as f64,
-        install_l1,
-        l1_per_tile,
-        install_dram
-    );
+    println!("  {:>18} {:>12.3} {:>10.3} {:>12} {:>14} {:>12}", "first launch", install_us, install_us / tiles as f64, install_l1, l1_per_tile, install_dram);
     println!(
         "  {:>18} {:>12.3} {:>10.3} {:>12} {:>14} {:>12}",
         "second launch",
@@ -388,20 +372,9 @@ fn install_cost() {
         cached_l1 / tiles,
         cached_dram
     );
-    println!(
-        "  {:>18} {:>12.3} {:>10.3} {:>12} {:>14} {:>12}",
-        "fresh module",
-        record_us,
-        record_us / tiles as f64,
-        record_l1,
-        record_l1 / tiles,
-        record_dram
-    );
+    println!("  {:>18} {:>12.3} {:>10.3} {:>12} {:>14} {:>12}", "fresh module", record_us, record_us / tiles as f64, record_l1, record_l1 / tiles, record_dram);
     println!("  record write (fresh - second): {:.3} us, {} DRAM B", (record_us - cached_us).max(0.0), record_dram);
-    println!(
-        "  install staging (first - second): {:.3} us  (one-off ring + images + descriptor + record)",
-        (install_us - cached_us).max(0.0)
-    );
+    println!("  install staging (first - second): {:.3} us  (one-off ring + images + descriptor + record)", (install_us - cached_us).max(0.0));
     println!();
 
     // The split. The bytes are measured; the line items inside the install are
@@ -409,30 +382,17 @@ fn install_cost() {
     println!("  split (measured bytes; line items from the code)");
     println!("    program record (DRAM)      {:>10} B   (src/program_cache.rs, measured)", install_dram);
     println!("    ring staging               {:>10} B   (48 slot-clear dwords + 2 tag dwords per tile)", 50 * 4);
-    println!(
-        "    descriptor staging         {:>10} B   (255 dwords: B's whole dump block, zeroed scratch included, + RING_BASE + barrier per tile)",
-        257 * 4
-    );
-    println!(
-        "    per-core config            {:>10} B   (core info, USABLE, backend release, both 26-word arrays, prepares, enables)",
-        63 * 4
-    );
+    println!("    descriptor staging         {:>10} B   (255 dwords: B's whole dump block, zeroed scratch included, + RING_BASE + barrier per tile)", 257 * 4);
+    println!("    per-core config            {:>10} B   (core info, USABLE, backend release, both 26-word arrays, prepares, enables)", 63 * 4);
     println!("    boot clears/barriers       {:>10} B   (three clears/barriers before the descriptor per tile)", 3 * 4);
     println!("    launch-message clears      {:>10} B   (five mailboxes x nine dwords per tile)", 45 * 4);
     println!("    fan-out lists              {:>10} B   (one word per non-root tile, spread over the grid)", 3 * 4);
-    println!(
-        "    executor images            {:>10} B   (one install; before this change: 14132 B x {tiles} tiles = {})",
-        image_bytes_once,
-        14132u64 * tiles
-    );
+    println!("    executor images            {:>10} B   (one install; before this change: 14132 B x {tiles} tiles = {})", image_bytes_once, 14132u64 * tiles);
     println!(
         "    config write count         {:>10}   (code-derived dwords/tile, ~{STORES_PER_TILE} stores, not observable via the ABI)",
         CONFIG_WORDS_PER_TILE
     );
-    println!(
-        "    image stores               {:>10}   (one bulk window write per image, on the dispatcher tile only)",
-        IMAGE_STORES
-    );
+    println!("    image stores               {:>10}   (one bulk window write per image, on the dispatcher tile only)", IMAGE_STORES);
     println!();
     println!("  a per-tile write counter is not exported by the ABI: the bytes per");
     println!("  tile are measured, the number of writes is counted from runtime.rs.");
@@ -443,15 +403,8 @@ fn install_cost() {
     let step_budget_us = 20_000.0f64;
     let per_launch = step_budget_us / step_launches;
     let install_amortized = install_us / step_launches;
-    println!(
-        "  ttsim {label}: install {:.3} ms, {:.3} us/launch if amortized over {step_launches:.0} launches",
-        install_us / 1000.0,
-        install_amortized
-    );
-    println!(
-        "  20 ms/step budget is {per_launch:.3} us/launch; this install alone spends {:.1}% of it",
-        (install_amortized / per_launch * 100.0).min(9999.0)
-    );
+    println!("  ttsim {label}: install {:.3} ms, {:.3} us/launch if amortized over {step_launches:.0} launches", install_us / 1000.0, install_amortized);
+    println!("  20 ms/step budget is {per_launch:.3} us/launch; this install alone spends {:.1}% of it", (install_amortized / per_launch * 100.0).min(9999.0));
     println!(
         "  a 120-tile body stages {} B of executor images (one install, copied over the NoC) and {} B of per-tile config ({} stores, {} dwords; plus {IMAGE_STORES} image stores once)",
         image_bytes_once,

@@ -53,9 +53,7 @@ extern "C" {
 
 /// Sizes probed, in bytes: multiples of 32; those past `BLOCK` are skipped
 /// (reported with zero cycles).
-const SIZES: [u32; 14] = [
-    256, 512, 768, 1024, 1536, 2048, 2560, 3072, 3584, 4096, 5120, 6144, 7168, 8192,
-];
+const SIZES: [u32; 14] = [256, 512, 768, 1024, 1536, 2048, 2560, 3072, 3584, 4096, 5120, 6144, 7168, 8192];
 const PASSES: u32 = 16;
 
 fn clock() -> u32 {
@@ -82,10 +80,7 @@ fn time(end: *const u8, size: u32) -> u32 {
 #[no_mangle]
 pub extern "Rust" fn firmware_main() -> ! {
     // Linker-defined labels inside this image's code.
-    let (line, jump) = (
-        core::ptr::addr_of!(probe_line_end),
-        core::ptr::addr_of!(probe_jump_end),
-    );
+    let (line, jump) = (core::ptr::addr_of!(probe_line_end), core::ptr::addr_of!(probe_jump_end));
     for (k, &size) in SIZES.iter().enumerate() {
         let at = RESULTS + k as u64 * 12;
         // SAFETY: `RESULTS` is free L1 this binary owns (see its definition).

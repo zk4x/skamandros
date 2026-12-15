@@ -34,253 +34,246 @@ impl Kernel {
         match self.target {
             Target::Quasar => {}
             Target::Blackhole => {
-        let bases = [
-            thcon::THCON_SEC0_REG3_Base_address.addr32(),
-            thcon::THCON_SEC1_REG3_Base_address.addr32(),
-        ];
-        let cfg_base = <tt_isa::arch::blackhole::Blackhole as tt_isa::arch::Arch>::TENSIX_CFG_BASE;
-        // (region start, identity op, region end, cfg word, stored?, core)
-        let mut writes: Vec<(usize, usize, usize, u16, bool, Core)> = Vec::new();
-        let mut region_start = 0usize;
-        // A base write is one of the lowering's two forms for the unpack role: the
-        // scalar store the two-operand matmul path uses (`Li` of the `Config`
-        // word's byte address, `Sw` into it — tt-metal's `cfg[...] = address`,
-        // `_llk_unpack_configure_addresses_`, `llk_unpack_common.h:366-376`), and
-        // the staged `SETDMAREG`/`WRCFG` form the single-base paths use. Both are
-        // collected, in stream order, so the context sequence covers either.
-        let word_of = |op: &Op| -> Option<u16> {
-            let Op::Li { value, .. } = *op else {
-                return None;
-            };
-            let at = u64::from(value).checked_sub(cfg_base)?;
-            if at % 4 != 0 {
-                return None;
-            }
-            let cfg = u16::try_from(at / 4).ok()?;
-            bases.contains(&cfg).then_some(cfg)
-        };
-        let entries = self.snapshot();
-        let op_at = |i: usize| -> &Op { &entries[i].1 };
-        let entry_at = |i: usize| -> Option<(Core, &Op)> { entries.get(i).map(|(c, o)| (*c, o)) };
-        // Unpack-role loops, as (loop op index, matching end-loop index).
-        let mut unpack_loops: Vec<(usize, usize)> = Vec::new();
-        let mut stack: Vec<usize> = Vec::new();
-        for (i, (core, op)) in entries.iter().enumerate() {
-            if *core != Core::Unpack {
-                continue;
-            }
-            match op {
-                Op::Loop { .. } | Op::LoopReg { .. } => stack.push(i),
-                Op::EndLoop => {
-                    if let Some(open) = stack.pop() {
-                        unpack_loops.push((open, i));
+                let bases = [thcon::THCON_SEC0_REG3_Base_address.addr32(), thcon::THCON_SEC1_REG3_Base_address.addr32()];
+                let cfg_base = <tt_isa::arch::blackhole::Blackhole as tt_isa::arch::Arch>::TENSIX_CFG_BASE;
+                // (region start, identity op, region end, cfg word, stored?, core)
+                let mut writes: Vec<(usize, usize, usize, u16, bool, Core)> = Vec::new();
+                let mut region_start = 0usize;
+                // A base write is one of the lowering's two forms for the unpack role: the
+                // scalar store the two-operand matmul path uses (`Li` of the `Config`
+                // word's byte address, `Sw` into it — tt-metal's `cfg[...] = address`,
+                // `_llk_unpack_configure_addresses_`, `llk_unpack_common.h:366-376`), and
+                // the staged `SETDMAREG`/`WRCFG` form the single-base paths use. Both are
+                // collected, in stream order, so the context sequence covers either.
+                let word_of = |op: &Op| -> Option<u16> {
+                    let Op::Li { value, .. } = *op else {
+                        return None;
+                    };
+                    let at = u64::from(value).checked_sub(cfg_base)?;
+                    if at % 4 != 0 {
+                        return None;
+                    }
+                    let cfg = u16::try_from(at / 4).ok()?;
+                    bases.contains(&cfg).then_some(cfg)
+                };
+                let entries = self.snapshot();
+                let op_at = |i: usize| -> &Op { &entries[i].1 };
+                let entry_at = |i: usize| -> Option<(Core, &Op)> { entries.get(i).map(|(c, o)| (*c, o)) };
+                // Unpack-role loops, as (loop op index, matching end-loop index).
+                let mut unpack_loops: Vec<(usize, usize)> = Vec::new();
+                let mut stack: Vec<usize> = Vec::new();
+                for (i, (core, op)) in entries.iter().enumerate() {
+                    if *core != Core::Unpack {
+                        continue;
+                    }
+                    match op {
+                        Op::Loop { .. } | Op::LoopReg { .. } => stack.push(i),
+                        Op::EndLoop => {
+                            if let Some(open) = stack.pop() {
+                                unpack_loops.push((open, i));
+                            }
+                        }
+                        _ => {}
                     }
                 }
-                _ => {}
-            }
-        }
-        for k in 3..entries.len() {
-            if let Op::Sw { base, at: 0, .. } = op_at(k) {
-                let Op::Li { reg, .. } = op_at(k - 1) else {
-                    continue;
-                };
-                if reg != base {
-                    continue;
-                }
-                let Some(cfg) = word_of(op_at(k - 1)) else {
-                    continue;
-                };
-                let end = match entry_at(k + 1).map(|e| e.1) {
-                    Some(Op::Stallwait { block: b, cond: c }) if *b == block::UNPACKER && *c == 1 << 10 => k + 2,
-                    _ => k + 1,
-                };
-                writes.push((region_start, k - 1, end, cfg, true, entries[k - 1].0));
-                region_start = end;
-                continue;
-            }
-            let Op::Wrcfg { input, cfg } = op_at(k) else {
-                continue;
-            };
-            if !matches!(entry_at(k + 1).map(|e| e.1), Some(Op::Nop)) {
-                continue;
-            }
-            let (input, cfg) = (*input, *cfg);
-            if input != crate::passes::encode::BASE_GPR as u8 || !bases.contains(&cfg) {
-                continue;
-            }
-            let staged = matches!(entry_at(k - 3).map(|e| e.1), Some(Op::SetDmaReg { high: false, .. }))
-                && matches!(entry_at(k - 2).map(|e| e.1), Some(Op::SetDmaReg { high: true, .. }))
-                && matches!(
-                    entry_at(k - 1).map(|e| e.1),
-                    Some(Op::Stallwait { block: b, cond: c })
-                        if *b == block::CONFIG && *c == cond::SCALAR_OUTSTANDING
-                );
-            if !staged {
-                continue;
-            }
-            let end = match entry_at(k + 2).map(|e| e.1) {
-                Some(Op::Stallwait { block: b, cond: c })
-                    if *b == (block::UNPACKER | block::CONFIG) && *c == cond::CONFIG_BUSY =>
-                {
-                    k + 3
-                }
-                _ => k + 2,
-            };
-            writes.push((region_start, k, end, cfg, false, entries[k].0));
-            region_start = end;
-        }
-        let Some(&(_, _, _, _, _, _)) = writes.first() else {
-            return;
-        };
-        // Assign each write a context in program order: a unit-1 write followed
-        // by a unit-0 write starts a new tile, which flips the ping-pong context
-        // (`TT_MOP(..., unp_cfg_context ? 0xff : 0)`, tt-metal
-        // `llk_unpack_AB_matmul.h:453`). The assignment is static; a loop body
-        // whose last write lands in a different context than its first write
-        // must reset to the first write's context on every trip, otherwise a
-        // switch inside a nested or inner loop leaks across the back edge and
-        // the next trip's first write targets a context the thread word does not
-        // select (the spilled-accumulator `k` loop's `unpack u0`).
-        let mut write_ctx: Vec<u16> = vec![0; writes.len()];
-        let mut next_context = 0u16;
-        let mut previous_cfg: Option<u16> = None;
-        for (i, &(_, _, _, cfg, _, _)) in writes.iter().enumerate() {
-            if previous_cfg.is_some_and(|previous| previous == bases[1] && cfg == bases[0]) {
-                next_context ^= 1;
-            }
-            write_ctx[i] = next_context;
-            previous_cfg = Some(cfg);
-        }
-        // The first write in each loop body fixes the context that body starts
-        // in on every trip. Mark it so the loop head emits the reset switch and
-        // the linear switch below does not duplicate it. (A parity skip based on
-        // first/last write contexts was tried 2026-12-15 and reverted the same
-        // day: nested-loop resets change the dynamically selected context
-        // without any write, so static first/last equality does not imply the
-        // back edge restores parity — `a_spilled_accumulator_keeps_the_whole_k_sum`
-        // and `sum_row_of_a_nested_fold_packs_every_key` both went red.)
-        let mut loop_start: BTreeMap<usize, u16> = BTreeMap::new();
-        let mut reset_write = vec![false; writes.len()];
-        for &(loop_at, end_at) in &unpack_loops {
-            if let Some((wi, _)) = writes.iter().enumerate().find(|(_, w)| loop_at < w.1 && w.1 < end_at) {
-                loop_start.insert(loop_at, write_ctx[wi]);
-                reset_write[wi] = true;
-            }
-        }
-        let mut out: Vec<(Core, Op)> = Vec::with_capacity(entries.len() + writes.len());
-        let mut cursor = 0usize;
-        let address_op = |op: &Op| matches!(op, Op::Lw { .. } | Op::Li { .. } | Op::IArith { .. });
-        let mut previous: Option<(u16, usize)> = None;
-        for (wi, &(_, identity, end, cfg, stored, core)) in writes.iter().enumerate() {
-            let previous_end = previous.map_or(0, |(_, end)| end);
-            let mut build_start = if stored { identity } else { identity - 3 };
-            while build_start > previous_end && address_op(op_at(build_start - 1)) {
-                build_start -= 1;
-            }
-            let this_context = write_ctx[wi];
-            let new_tile = wi > 0 && write_ctx[wi] != write_ctx[wi - 1];
-            // tt-metal's `switch_config_context` is the call's **last** statement,
-            // after `t6_semaphore_get` (`llk_unpack_AB_matmul.h:421-427`): the
-            // switch lands immediately after the previous call's `SEMGET`, never
-            // at the head of this one's address build. It is an op of the same
-            // core as the base write, because that call's `SEMGET` is in that
-            // core's stream.
-            let switch_at = if new_tile && !reset_write[wi] {
-                (previous_end..build_start).rev().find(|&i| matches!(op_at(i), Op::SemGet { .. })).map_or(build_start, |i| i + 1)
-            } else {
-                usize::MAX
-            };
-            while cursor < end {
-                if cursor == switch_at {
-                    out.push((
-                        core,
-                        Op::thread_word(
-                            tt_isa::cfg::blackhole::thread::UNPACK_MISC_CFG_CfgContextOffset_0.addr32(),
-                            if this_context == 0 { 0x0000 } else { 0x0101 },
-                        ),
-                    ));
-                    // Fence the switch's landing before the address build it
-                    // precedes, as at the loop head: silicon lands SETC16
-                    // config writes over cycles ttsim does not model, and the
-                    // next tile's unpacks read the stale context (bf8 odd
-                    // pages, card datum 2026-12-15).
-                    out.push((core, Op::stallwait(block::UNPACKER, 1 << 10)));
-                }
-                let (op_core, op) = (entries[cursor].0, entries[cursor].1.clone());
-                let is_unpack_loop = op_core == Core::Unpack && matches!(op, Op::Loop { .. } | Op::LoopReg { .. });
-                let op = if cursor == identity {
-                    if stored {
-                        match op {
-                            Op::Li { reg, value } => Op::li(reg, value + 4 * u32::from(this_context)),
-                            other => other,
+                for k in 3..entries.len() {
+                    if let Op::Sw { base, at: 0, .. } = op_at(k) {
+                        let Op::Li { reg, .. } = op_at(k - 1) else {
+                            continue;
+                        };
+                        if reg != base {
+                            continue;
                         }
+                        let Some(cfg) = word_of(op_at(k - 1)) else {
+                            continue;
+                        };
+                        let end = match entry_at(k + 1).map(|e| e.1) {
+                            Some(Op::Stallwait { block: b, cond: c }) if *b == block::UNPACKER && *c == 1 << 10 => k + 2,
+                            _ => k + 1,
+                        };
+                        writes.push((region_start, k - 1, end, cfg, true, entries[k - 1].0));
+                        region_start = end;
+                        continue;
+                    }
+                    let Op::Wrcfg { input, cfg } = op_at(k) else {
+                        continue;
+                    };
+                    if !matches!(entry_at(k + 1).map(|e| e.1), Some(Op::Nop)) {
+                        continue;
+                    }
+                    let (input, cfg) = (*input, *cfg);
+                    if input != crate::passes::encode::BASE_GPR as u8 || !bases.contains(&cfg) {
+                        continue;
+                    }
+                    let staged = matches!(entry_at(k - 3).map(|e| e.1), Some(Op::SetDmaReg { high: false, .. }))
+                        && matches!(entry_at(k - 2).map(|e| e.1), Some(Op::SetDmaReg { high: true, .. }))
+                        && matches!(
+                            entry_at(k - 1).map(|e| e.1),
+                            Some(Op::Stallwait { block: b, cond: c })
+                                if *b == block::CONFIG && *c == cond::SCALAR_OUTSTANDING
+                        );
+                    if !staged {
+                        continue;
+                    }
+                    let end = match entry_at(k + 2).map(|e| e.1) {
+                        Some(Op::Stallwait { block: b, cond: c }) if *b == (block::UNPACKER | block::CONFIG) && *c == cond::CONFIG_BUSY => k + 3,
+                        _ => k + 2,
+                    };
+                    writes.push((region_start, k, end, cfg, false, entries[k].0));
+                    region_start = end;
+                }
+                let Some(&(_, _, _, _, _, _)) = writes.first() else {
+                    return;
+                };
+                // Assign each write a context in program order: a unit-1 write followed
+                // by a unit-0 write starts a new tile, which flips the ping-pong context
+                // (`TT_MOP(..., unp_cfg_context ? 0xff : 0)`, tt-metal
+                // `llk_unpack_AB_matmul.h:453`). The assignment is static; a loop body
+                // whose last write lands in a different context than its first write
+                // must reset to the first write's context on every trip, otherwise a
+                // switch inside a nested or inner loop leaks across the back edge and
+                // the next trip's first write targets a context the thread word does not
+                // select (the spilled-accumulator `k` loop's `unpack u0`).
+                let mut write_ctx: Vec<u16> = vec![0; writes.len()];
+                let mut next_context = 0u16;
+                let mut previous_cfg: Option<u16> = None;
+                for (i, &(_, _, _, cfg, _, _)) in writes.iter().enumerate() {
+                    if previous_cfg.is_some_and(|previous| previous == bases[1] && cfg == bases[0]) {
+                        next_context ^= 1;
+                    }
+                    write_ctx[i] = next_context;
+                    previous_cfg = Some(cfg);
+                }
+                // The first write in each loop body fixes the context that body starts
+                // in on every trip. Mark it so the loop head emits the reset switch and
+                // the linear switch below does not duplicate it. (A parity skip based on
+                // first/last write contexts was tried 2026-12-15 and reverted the same
+                // day: nested-loop resets change the dynamically selected context
+                // without any write, so static first/last equality does not imply the
+                // back edge restores parity — `a_spilled_accumulator_keeps_the_whole_k_sum`
+                // and `sum_row_of_a_nested_fold_packs_every_key` both went red.)
+                let mut loop_start: BTreeMap<usize, u16> = BTreeMap::new();
+                let mut reset_write = vec![false; writes.len()];
+                for &(loop_at, end_at) in &unpack_loops {
+                    if let Some((wi, _)) = writes.iter().enumerate().find(|(_, w)| loop_at < w.1 && w.1 < end_at) {
+                        loop_start.insert(loop_at, write_ctx[wi]);
+                        reset_write[wi] = true;
+                    }
+                }
+                let mut out: Vec<(Core, Op)> = Vec::with_capacity(entries.len() + writes.len());
+                let mut cursor = 0usize;
+                let address_op = |op: &Op| matches!(op, Op::Lw { .. } | Op::Li { .. } | Op::IArith { .. });
+                let mut previous: Option<(u16, usize)> = None;
+                for (wi, &(_, identity, end, cfg, stored, core)) in writes.iter().enumerate() {
+                    let previous_end = previous.map_or(0, |(_, end)| end);
+                    let mut build_start = if stored { identity } else { identity - 3 };
+                    while build_start > previous_end && address_op(op_at(build_start - 1)) {
+                        build_start -= 1;
+                    }
+                    let this_context = write_ctx[wi];
+                    let new_tile = wi > 0 && write_ctx[wi] != write_ctx[wi - 1];
+                    // tt-metal's `switch_config_context` is the call's **last** statement,
+                    // after `t6_semaphore_get` (`llk_unpack_AB_matmul.h:421-427`): the
+                    // switch lands immediately after the previous call's `SEMGET`, never
+                    // at the head of this one's address build. It is an op of the same
+                    // core as the base write, because that call's `SEMGET` is in that
+                    // core's stream.
+                    let switch_at = if new_tile && !reset_write[wi] {
+                        (previous_end..build_start).rev().find(|&i| matches!(op_at(i), Op::SemGet { .. })).map_or(build_start, |i| i + 1)
                     } else {
-                        Op::wrcfg(crate::passes::encode::BASE_GPR as u8, cfg + this_context)
-                    }
-                } else {
-                    op
-                };
-                out.push((op_core, op));
-                cursor += 1;
-                if is_unpack_loop {
-                    if let Some(&start_ctx) = loop_start.get(&(cursor - 1)) {
-                        // The reset switches the context both unpackers read. tt-metal
-                        // switches only after `t6_semaphore_get`, which bounds the
-                        // contexts still in flight; a loop-head reset has no SemGet
-                        // before it, so drain both unpackers first — otherwise the
-                        // switch can overtake the previous trip's last MOP on silicon
-                        // (ttsim executes each UNPACR atomically and cannot model the
-                        // overtake). The bf8 two-by-four card failure (2026-12-15).
-                        for unit in [0u8, 1u8] {
-                            out.push((Core::Unpack, Op::WaitUnpacker { unit }));
+                        usize::MAX
+                    };
+                    while cursor < end {
+                        if cursor == switch_at {
+                            out.push((
+                                core,
+                                Op::thread_word(
+                                    tt_isa::cfg::blackhole::thread::UNPACK_MISC_CFG_CfgContextOffset_0.addr32(),
+                                    if this_context == 0 { 0x0000 } else { 0x0101 },
+                                ),
+                            ));
+                            // Fence the switch's landing before the address build it
+                            // precedes, as at the loop head: silicon lands SETC16
+                            // config writes over cycles ttsim does not model, and the
+                            // next tile's unpacks read the stale context (bf8 odd
+                            // pages, card datum 2026-12-15).
+                            out.push((core, Op::stallwait(block::UNPACKER, 1 << 10)));
                         }
-                        out.push((
-                            Core::Unpack,
-                            Op::thread_word(
-                                tt_isa::cfg::blackhole::thread::UNPACK_MISC_CFG_CfgContextOffset_0.addr32(),
-                                if start_ctx == 0 { 0x0000 } else { 0x0101 },
-                            ),
-                        ));
-                        // The switch lands in the unpackers' config over
-                        // cycles the simulator does not model (it executes
-                        // the SETC16 in FIFO order): fence it with the same
-                        // STALLWAIT(STALL_UNPACK, TRISC_CFG) tt-metal puts
-                        // after its base stores, or the trip's first unpacks
-                        // can read the previous context on silicon (loop
-                        // trip 2 wrong, sim exact — card datum 2026-12-15).
-                        out.push((Core::Unpack, Op::stallwait(block::UNPACKER, 1 << 10)));
-                    }
-                }
-            }
-            previous = Some((cfg, end));
-        }
-        out.extend(entries[cursor..].iter().cloned());
-        let mut writing = 0u16;
-        for (_, op) in out.iter_mut() {
-            match *op {
-                Op::Li { value, .. } => {
-                    if let Some(at) = u64::from(value).checked_sub(cfg_base) {
-                        if at % 4 == 0 {
-                            if let Ok(cfg) = u16::try_from(at / 4) {
-                                if cfg == bases[0] || cfg == bases[0] + 1 {
-                                    writing = cfg - bases[0];
+                        let (op_core, op) = (entries[cursor].0, entries[cursor].1.clone());
+                        let is_unpack_loop = op_core == Core::Unpack && matches!(op, Op::Loop { .. } | Op::LoopReg { .. });
+                        let op = if cursor == identity {
+                            if stored {
+                                match op {
+                                    Op::Li { reg, value } => Op::li(reg, value + 4 * u32::from(this_context)),
+                                    other => other,
                                 }
+                            } else {
+                                Op::wrcfg(crate::passes::encode::BASE_GPR as u8, cfg + this_context)
+                            }
+                        } else {
+                            op
+                        };
+                        out.push((op_core, op));
+                        cursor += 1;
+                        if is_unpack_loop {
+                            if let Some(&start_ctx) = loop_start.get(&(cursor - 1)) {
+                                // The reset switches the context both unpackers read. tt-metal
+                                // switches only after `t6_semaphore_get`, which bounds the
+                                // contexts still in flight; a loop-head reset has no SemGet
+                                // before it, so drain both unpackers first — otherwise the
+                                // switch can overtake the previous trip's last MOP on silicon
+                                // (ttsim executes each UNPACR atomically and cannot model the
+                                // overtake). The bf8 two-by-four card failure (2026-12-15).
+                                for unit in [0u8, 1u8] {
+                                    out.push((Core::Unpack, Op::WaitUnpacker { unit }));
+                                }
+                                out.push((
+                                    Core::Unpack,
+                                    Op::thread_word(
+                                        tt_isa::cfg::blackhole::thread::UNPACK_MISC_CFG_CfgContextOffset_0.addr32(),
+                                        if start_ctx == 0 { 0x0000 } else { 0x0101 },
+                                    ),
+                                ));
+                                // The switch lands in the unpackers' config over
+                                // cycles the simulator does not model (it executes
+                                // the SETC16 in FIFO order): fence it with the same
+                                // STALLWAIT(STALL_UNPACK, TRISC_CFG) tt-metal puts
+                                // after its base stores, or the trip's first unpacks
+                                // can read the previous context on silicon (loop
+                                // trip 2 wrong, sim exact — card datum 2026-12-15).
+                                out.push((Core::Unpack, Op::stallwait(block::UNPACKER, 1 << 10)));
                             }
                         }
                     }
+                    previous = Some((cfg, end));
                 }
-                Op::Wrcfg { cfg, .. } => {
-                    if cfg == bases[0] || cfg == bases[0] + 1 {
-                        writing = cfg - bases[0];
+                out.extend(entries[cursor..].iter().cloned());
+                let mut writing = 0u16;
+                for (_, op) in out.iter_mut() {
+                    match *op {
+                        Op::Li { value, .. } => {
+                            if let Some(at) = u64::from(value).checked_sub(cfg_base) {
+                                if at % 4 == 0 {
+                                    if let Ok(cfg) = u16::try_from(at / 4) {
+                                        if cfg == bases[0] || cfg == bases[0] + 1 {
+                                            writing = cfg - bases[0];
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                        Op::Wrcfg { cfg, .. } => {
+                            if cfg == bases[0] || cfg == bases[0] + 1 {
+                                writing = cfg - bases[0];
+                            }
+                        }
+                        Op::Mop { template: 0, ref mut mask_lo, .. } => {
+                            *mask_lo = if writing == 0 { 0 } else { 0xff };
+                        }
+                        _ => {}
                     }
                 }
-                Op::Mop { template: 0, ref mut mask_lo, .. } => {
-                    *mask_lo = if writing == 0 { 0 } else { 0xff };
-                }
-                _ => {}
-            }
-        }
-        self.set_ops(out);
+                self.set_ops(out);
             }
         }
     }

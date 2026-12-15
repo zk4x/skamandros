@@ -135,11 +135,7 @@ impl<Id: SlabId, T> Slab<Id, T> {
     }
 
     pub(crate) fn iter(&self) -> impl Iterator<Item = (Id, &T)> {
-        self.values
-            .iter()
-            .enumerate()
-            .filter(|(id, _)| !self.empty.contains(&(Id::from(*id))))
-            .map(|(id, x)| (Id::from(id), unsafe { x.assume_init_ref() }))
+        self.values.iter().enumerate().filter(|(id, _)| !self.empty.contains(&(Id::from(*id)))).map(|(id, x)| (Id::from(id), unsafe { x.assume_init_ref() }))
     }
 
     pub(crate) fn contains_id(&self, id: Id) -> bool {

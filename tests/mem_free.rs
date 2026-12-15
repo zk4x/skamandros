@@ -34,11 +34,7 @@ fn library_path() -> PathBuf {
         .ancestors()
         .find(|d| d.file_name().is_some_and(|name| name == "target"))
         .unwrap_or_else(|| panic!("no `target` directory above {}", exe.display()));
-    let profile = exe
-        .strip_prefix(target)
-        .ok()
-        .and_then(|rel| rel.components().next())
-        .unwrap_or_else(|| panic!("no profile component in {}", exe.display()));
+    let profile = exe.strip_prefix(target).ok().and_then(|rel| rel.components().next()).unwrap_or_else(|| panic!("no profile component in {}", exe.display()));
     target.join(profile).join(format!("{}skamandros.so", std::env::consts::DLL_PREFIX))
 }
 fn library() -> &'static Library {
@@ -112,18 +108,10 @@ fn freed_bytes_come_back_and_misuse_is_refused() {
     // and a tagged index past the end are all TT_ERROR_DRAM_RANGE.
     assert_eq!(unsafe { mem_free(first, &mut err) }, TT_ERROR_DRAM_RANGE, "second ttMemFree of {first:#x} must be refused");
     assert_eq!(unsafe { mem_free(0x1234, &mut err) }, TT_ERROR_DRAM_RANGE, "ttMemFree of a DRAM address must be refused");
-    assert_eq!(
-        unsafe { mem_free(INTERLEAVED_TAG | 0xffff_ffff, &mut err) },
-        TT_ERROR_DRAM_RANGE,
-        "ttMemFree of an unknown tagged index must be refused"
-    );
+    assert_eq!(unsafe { mem_free(INTERLEAVED_TAG | 0xffff_ffff, &mut err) }, TT_ERROR_DRAM_RANGE, "ttMemFree of an unknown tagged index must be refused");
     // A transfer naming the freed handle is refused too: the tombstone hides
     // the bytes a later allocation reuses.
-    assert_eq!(
-        unsafe { h2d(first, pattern.as_ptr(), BYTES, &mut err) },
-        TT_ERROR_DRAM_RANGE,
-        "ttMemcpyH2D to a freed handle must be refused"
-    );
+    assert_eq!(unsafe { h2d(first, pattern.as_ptr(), BYTES, &mut err) }, TT_ERROR_DRAM_RANGE, "ttMemcpyH2D to a freed handle must be refused");
 
     // Realloc the same shape: the freed extents come back, so the first
     // allocation's bytes are still there. The handle value itself is fresh —

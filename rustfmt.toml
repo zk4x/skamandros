@@ -1,6 +1,6 @@
 edition = "2024"
-max_width = 130
-struct_lit_width = 120
-fn_call_width = 120
-attr_fn_like_width = 120
-chain_width = 120
+max_width = 160
+struct_lit_width = 150
+fn_call_width = 150
+attr_fn_like_width = 150
+chain_width = 150

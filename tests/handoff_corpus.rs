@@ -50,11 +50,7 @@ fn library_path() -> PathBuf {
         .ancestors()
         .find(|d| d.file_name().is_some_and(|name| name == "target"))
         .unwrap_or_else(|| panic!("no `target` directory above {}", exe.display()));
-    let profile = exe
-        .strip_prefix(target)
-        .ok()
-        .and_then(|rel| rel.components().next())
-        .unwrap_or_else(|| panic!("no profile component in {}", exe.display()));
+    let profile = exe.strip_prefix(target).ok().and_then(|rel| rel.components().next()).unwrap_or_else(|| panic!("no profile component in {}", exe.display()));
     target.join(profile).join(format!("{}skamandros.so", std::env::consts::DLL_PREFIX))
 }
 
@@ -321,9 +317,7 @@ endloop
 #[test]
 fn the_handoff_corpus_is_refused_or_correct() {
     if std::env::var_os("TT_HARDWARE").is_some() {
-        eprintln!(
-            "skipping handoff contract test on hardware: it is simulator-only (a stalling launch strands a tile); unset TT_HARDWARE"
-        );
+        eprintln!("skipping handoff contract test on hardware: it is simulator-only (a stalling launch strands a tile); unset TT_HARDWARE");
         return;
     }
     if std::env::var_os("TT_METAL_SIMULATOR").is_none() {
@@ -376,9 +370,7 @@ fn the_handoff_corpus_is_refused_or_correct() {
         let out_bytes = case.output_pages * 1024 * 4;
         let host_bytes: Vec<u8> = host.iter().flat_map(|v| v.to_le_bytes()).collect();
         let (mut input, mut output) = (0u64, 0u64);
-        if unsafe { alloc(in_bytes, 4096, &mut input, &mut err) } != TT_OK
-            || unsafe { alloc(out_bytes, 4096, &mut output, &mut err) } != TT_OK
-        {
+        if unsafe { alloc(in_bytes, 4096, &mut input, &mut err) } != TT_OK || unsafe { alloc(out_bytes, 4096, &mut output, &mut err) } != TT_OK {
             findings.push(format!("{}: alloc failed: {}", case.name, take_error(&free, err)));
             continue;
         }
@@ -427,10 +419,5 @@ fn the_handoff_corpus_is_refused_or_correct() {
     }
 
     eprintln!("handoff corpus: {} cases, {ran} ran, {refused} refused at compile time, {} findings", cases.len(), findings.len());
-    assert!(
-        findings.is_empty(),
-        "{} program(s) are neither refused nor correct:\n\n{}",
-        findings.len(),
-        findings.join("\n---\n")
-    );
+    assert!(findings.is_empty(), "{} program(s) are neither refused nor correct:\n\n{}", findings.len(), findings.join("\n---\n"));
 }

@@ -561,12 +561,7 @@ impl Pace {
         Self {
             cbs,
             sems,
-            l1: m
-                .l1_sem_init
-                .iter()
-                .enumerate()
-                .map(|(i, value)| (m.l1_sem_base + 4 * u32::try_from(i).unwrap_or(0), (u32::from(*value), 1)))
-                .collect(),
+            l1: m.l1_sem_init.iter().enumerate().map(|(i, value)| (m.l1_sem_base + 4 * u32::try_from(i).unwrap_or(0), (u32::from(*value), 1))).collect(),
         }
     }
 
@@ -663,14 +658,7 @@ fn next_provider(role: &Role, from: usize, waits: Waits) -> Option<(usize, bool)
 /// role and op that would provide it.
 type WaitEdge = (usize, usize, usize, bool, Waits);
 
-fn walk_cycle(
-    current: usize,
-    start: usize,
-    edges: &[WaitEdge],
-    path: &mut Vec<WaitEdge>,
-    on_path: &mut Vec<usize>,
-    out: &mut Vec<Vec<WaitEdge>>,
-) {
+fn walk_cycle(current: usize, start: usize, edges: &[WaitEdge], path: &mut Vec<WaitEdge>, on_path: &mut Vec<usize>, out: &mut Vec<Vec<WaitEdge>>) {
     for &edge in edges.iter().filter(|edge| edge.0 == current) {
         let next = edge.1;
         if next == start {
@@ -852,8 +840,7 @@ fn drive(m: &Kernel, reg_trips: u32) -> Drive {
             return Drive { finished: true, blocked: Vec::new(), roles };
         }
         if !progress {
-            let blocked: Vec<(Core, Option<Op>)> =
-                roles.iter().map(|r| (r.core, if r.done { None } else { r.current() })).collect();
+            let blocked: Vec<(Core, Option<Op>)> = roles.iter().map(|r| (r.core, if r.done { None } else { r.current() })).collect();
             if crate::passes::debug::debug_at(crate::passes::debug::DEBUG_SYNC) {
                 eprintln!("pace: {pace:?}");
                 for role in &roles {
@@ -937,41 +924,41 @@ fn check_niu_barriers(m: &Kernel) -> Result<(), ttStatus> {
     match m.target {
         crate::kernel::Target::Quasar => Ok(()),
         crate::kernel::Target::Blackhole => {
-    for core in [Core::Reader, Core::Writer] {
-        // A count advanced by `Increment s5` and not matched by an issue is a
-        // target the NIU will never acknowledge: the spin cannot finish.
-        let mut pending = false;
-        let mut last_li: BTreeMap<u8, u32> = BTreeMap::new();
-        for op in m.stream(core) {
-            match op {
-                Op::Increment { reg: r } if r == reg::S5 => pending = true,
-                Op::Li { reg: r, value } => {
-                    last_li.insert(r, value);
-                }
-                Op::Sw { value, at, .. } if at == initiator::CMD_CTRL as i32 => {
-                    if last_li.get(&value) == Some(&1) {
-                        pending = false;
+            for core in [Core::Reader, Core::Writer] {
+                // A count advanced by `Increment s5` and not matched by an issue is a
+                // target the NIU will never acknowledge: the spin cannot finish.
+                let mut pending = false;
+                let mut last_li: BTreeMap<u8, u32> = BTreeMap::new();
+                for op in m.stream(core) {
+                    match op {
+                        Op::Increment { reg: r } if r == reg::S5 => pending = true,
+                        Op::Li { reg: r, value } => {
+                            last_li.insert(r, value);
+                        }
+                        Op::Sw { value, at, .. } if at == initiator::CMD_CTRL as i32 => {
+                            if last_li.get(&value) == Some(&1) {
+                                pending = false;
+                            }
+                        }
+                        Op::NiuReadsFlushed { issued: r, .. } => {
+                            if core != Core::Reader || r != reg::S5 || pending {
+                                eprintln!(
+                                    "skamandros: NIU barrier deadlock: {core:?}: {op:?} counts an issue the NIU was never asked for, so its target never moves"
+                                );
+                                return Err(ttStatus::TT_ERROR_CB_DEADLOCK);
+                            }
+                        }
+                        Op::NiuWritesFlushed { issued: r, .. } if (core != Core::Writer || r != reg::S5 || pending) => {
+                            eprintln!(
+                                "skamandros: NIU barrier deadlock: {core:?}: {op:?} counts an issue the NIU was never asked for, so its target never moves"
+                            );
+                            return Err(ttStatus::TT_ERROR_CB_DEADLOCK);
+                        }
+                        _ => {}
                     }
                 }
-                Op::NiuReadsFlushed { issued: r, .. } => {
-                    if core != Core::Reader || r != reg::S5 || pending {
-                        eprintln!(
-                            "skamandros: NIU barrier deadlock: {core:?}: {op:?} counts an issue the NIU was never asked for, so its target never moves"
-                        );
-                        return Err(ttStatus::TT_ERROR_CB_DEADLOCK);
-                    }
-                }
-                Op::NiuWritesFlushed { issued: r, .. } if (core != Core::Writer || r != reg::S5 || pending) => {
-                    eprintln!(
-                        "skamandros: NIU barrier deadlock: {core:?}: {op:?} counts an issue the NIU was never asked for, so its target never moves"
-                    );
-                    return Err(ttStatus::TT_ERROR_CB_DEADLOCK);
-                }
-                _ => {}
             }
-        }
-    }
-    Ok(())
+            Ok(())
         }
     }
 }

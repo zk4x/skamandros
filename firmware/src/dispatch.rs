@@ -114,13 +114,10 @@ use crate::wire::SETUP_GENERATION;
 // The descriptor's fields are the wire layout (`crate::wire`), shared with the
 // host that stages the block.
 pub use crate::wire::{
-    DESC_ARGS_WORDS as ARGS_WORDS, DESC_BLOCKS as BLOCKS, DESC_COORDS as COORDS,
-    DESC_DISPATCHER as DISPATCHER, DESC_IFACE_ADDR as IFACE_ADDR, DESC_IFACE_WORDS as IFACE_WORDS,
-    DESC_MODULE_ID as MODULE_ID, DESC_PROGRAM_BASE as PROGRAM_BASE, DESC_RECORD_HI as RECORD_HI,
-    DESC_RECORD_LO as RECORD_LO, DESC_RESIDENT_HI as RESIDENT_HI, DESC_RESIDENT_LO as RESIDENT_LO,
-    DESC_RING_BASE as RING_BASE, DESC_RING_DEPTH as RING_DEPTH, DESC_RING_RPTR as RING_RPTR,
-    DESC_RING_STRIDE as RING_STRIDE, DESC_RING_WRITER_OFFSET as RING_WRITER_OFFSET,
-    DESC_SETUP_ADDR as SETUP_ADDR, DESC_SETUP_WORDS as SETUP_WORDS,
+    DESC_ARGS_WORDS as ARGS_WORDS, DESC_BLOCKS as BLOCKS, DESC_COORDS as COORDS, DESC_DISPATCHER as DISPATCHER, DESC_IFACE_ADDR as IFACE_ADDR,
+    DESC_IFACE_WORDS as IFACE_WORDS, DESC_MODULE_ID as MODULE_ID, DESC_PROGRAM_BASE as PROGRAM_BASE, DESC_RECORD_HI as RECORD_HI, DESC_RECORD_LO as RECORD_LO,
+    DESC_RESIDENT_HI as RESIDENT_HI, DESC_RESIDENT_LO as RESIDENT_LO, DESC_RING_BASE as RING_BASE, DESC_RING_DEPTH as RING_DEPTH, DESC_RING_RPTR as RING_RPTR,
+    DESC_RING_STRIDE as RING_STRIDE, DESC_RING_WRITER_OFFSET as RING_WRITER_OFFSET, DESC_SETUP_ADDR as SETUP_ADDR, DESC_SETUP_WORDS as SETUP_WORDS,
     DESC_WRITER_OFFSET as WRITER_OFFSET,
 };
 
@@ -129,13 +126,11 @@ pub use crate::wire::{
 // that writes the record. The programs and the interface table follow the
 // header, each at a 16-byte boundary, and the header names every one's offset
 // and L1 address.
-pub use crate::wire::{RECORD_BODY_START, RECORD_HEADER_WORDS, RECORD_MAGIC, RECORD_VERSION};
 use crate::wire::{
-    FLAG_READER, FLAG_WRITER, H_ARGS_WORDS, H_BODY_BYTES, H_COORDS, H_ENABLES, H_FLAGS, H_ID,
-    H_IFACE_ADDR, H_IFACE_OFFSET, H_IFACE_WORDS, H_MAGIC, H_MAP_OFFSET, H_MAP_WORDS,
-    H_PROG_L1, H_PROG_OFFSET, H_PROG_WORDS, H_RECORD_BYTES, H_RING_WRITER, H_SETUP_L1,
-    H_SETUP_WORDS, H_VERSION,
+    FLAG_READER, FLAG_WRITER, H_ARGS_WORDS, H_BODY_BYTES, H_COORDS, H_ENABLES, H_FLAGS, H_ID, H_IFACE_ADDR, H_IFACE_OFFSET, H_IFACE_WORDS, H_MAGIC,
+    H_MAP_OFFSET, H_MAP_WORDS, H_PROG_L1, H_PROG_OFFSET, H_PROG_WORDS, H_RECORD_BYTES, H_RING_WRITER, H_SETUP_L1, H_SETUP_WORDS, H_VERSION,
 };
+pub use crate::wire::{RECORD_BODY_START, RECORD_HEADER_WORDS, RECORD_MAGIC, RECORD_VERSION};
 
 /// No slot: the generation the host wrote to B's mailbox itself, or a module
 /// whose launches do not use the ring.
@@ -375,10 +370,7 @@ pub fn replicate_images(mb: Mailbox) {
     }
     let rects = get(mb, SCRATCH_AT + 1);
     let images = get(mb, SCRATCH_AT + 2);
-    if images == 0
-        || images > PLAN_MAX_IMAGES
-        || PLAN_HEADER_WORDS + 2 * images + rects > SCRATCH_CAPACITY
-    {
+    if images == 0 || images > PLAN_MAX_IMAGES || PLAN_HEADER_WORDS + 2 * images + rects > SCRATCH_CAPACITY {
         fail_in(mb, code::REPLICATE_PLAN);
     }
     // This tile's coordinate from its own NIU, not the descriptor's `SELF`:
@@ -405,23 +397,8 @@ pub fn replicate_images(mb: Mailbox) {
                 // A rectangle of one tile is a unicast: tt-metal sends a
                 // single-core kernel group's binary the same way
                 // (`ProgramBinaryCommandGenerator`, `program/dispatch.cpp:1735-1785`).
-                let to = Endpoint {
-                    x: ((rect >> 12) & 0x3F) as u8,
-                    y: ((rect >> 18) & 0x3F) as u8,
-                    addr: at,
-                };
-                if noc::issue(
-                    Niu::Noc0,
-                    &Command::Write {
-                        from_local: at,
-                        to,
-                        len,
-                    },
-                    me,
-                    TXN_IMAGES,
-                )
-                .is_err()
-                {
+                let to = Endpoint { x: ((rect >> 12) & 0x3F) as u8, y: ((rect >> 18) & 0x3F) as u8, addr: at };
+                if noc::issue(Niu::Noc0, &Command::Write { from_local: at, to, len }, me, TXN_IMAGES).is_err() {
                     fail_in(mb, code::REPLICATE_ISSUE);
                 }
                 target = target.wrapping_add(1);
@@ -579,12 +556,7 @@ pub fn point_roles(mb: Mailbox, slot: u32) {
 pub fn phase(n: u32) {
     // SAFETY: the mover mailbox's phase word, inside this tile's L1. B owns it;
     // no image reads it.
-    unsafe {
-        l1_write32(
-            tt_isa::arch::blackhole::dm::Mover::B.at(tt_isa::arch::blackhole::dm::PHASE),
-            n,
-        )
-    };
+    unsafe { l1_write32(tt_isa::arch::blackhole::dm::Mover::B.at(tt_isa::arch::blackhole::dm::PHASE), n) };
 }
 
 /// Record that `slot`'s generation has finished: the host polls this word
@@ -621,19 +593,8 @@ fn dram_read(mb: Mailbox, hi: u32, at: u32, to_local: u32, len: u32) {
     let mut done = 0u32;
     while done < len {
         let n = (len - done).min(MAX_DRAM_REQUEST_BYTES);
-        let from = Endpoint {
-            x,
-            y,
-            addr: at.wrapping_add(done),
-        };
-        if !issue(
-            &Command::Read {
-                from,
-                to_local: to_local.wrapping_add(done),
-                len: n,
-            },
-            crate::noc::me(Niu::Noc0),
-        ) {
+        let from = Endpoint { x, y, addr: at.wrapping_add(done) };
+        if !issue(&Command::Read { from, to_local: to_local.wrapping_add(done), len: n }, crate::noc::me(Niu::Noc0)) {
             // `check_copy` refused it (congruence, length or an address past
             // MMIO). Leave the four numbers for the host's panic dump before
             // stopping: the values are the whole diagnosis, and the firmware
@@ -712,17 +673,12 @@ pub fn load_module(mb: Mailbox) {
         if offset[i as usize] != RECORD_BODY_START.wrapping_add(relative) {
             fail_in(mb, code::PROGRAM_OFFSET);
         }
-        slot[i as usize] = program_base
-            .checked_add(relative)
-            .unwrap_or_else(|| fail_in(mb, code::PROGRAM_OVERFLOW));
+        slot[i as usize] = program_base.checked_add(relative).unwrap_or_else(|| fail_in(mb, code::PROGRAM_OVERFLOW));
         if words[i as usize] != 0 {
             if words[i as usize] > mailbox::MAX_WORDS {
                 fail_in(mb, code::PROGRAM_WORDS);
             }
-            if !tt_isa::arch::blackhole::l1::program_fits(
-                u64::from(slot[i as usize]),
-                4 * u64::from(words[i as usize]),
-            ) {
+            if !tt_isa::arch::blackhole::l1::program_fits(u64::from(slot[i as usize]), 4 * u64::from(words[i as usize])) {
                 fail_in(mb, code::PROGRAM_FITS);
             }
         }
@@ -731,9 +687,7 @@ pub fn load_module(mb: Mailbox) {
     let args_words = header(H_ARGS_WORDS);
     let iface_addr = header(H_IFACE_ADDR);
     let iface_words = header(H_IFACE_WORDS);
-    let setup_l1 = program_base
-        .checked_add(header(H_SETUP_L1))
-        .unwrap_or_else(|| fail_in(mb, code::SETUP_OVERFLOW));
+    let setup_l1 = program_base.checked_add(header(H_SETUP_L1)).unwrap_or_else(|| fail_in(mb, code::SETUP_OVERFLOW));
     let setup_words = header(H_SETUP_WORDS);
     let iface_offset = header(H_IFACE_OFFSET);
     // Parsed before the programs overwrite the header in L1.
@@ -743,12 +697,7 @@ pub fn load_module(mb: Mailbox) {
     if iface_words > IFACE_CAPACITY {
         fail_in(mb, code::IFACE_WORDS);
     }
-    if iface_words != 0
-        && !tt_isa::arch::blackhole::l1::program_fits(
-            u64::from(iface_addr),
-            4 * u64::from(iface_words),
-        )
-    {
+    if iface_words != 0 && !tt_isa::arch::blackhole::l1::program_fits(u64::from(iface_addr), 4 * u64::from(iface_words)) {
         fail_in(mb, code::IFACE_FITS);
     }
     // The programs: the record's program area is the L1 program area, so one
@@ -756,19 +705,10 @@ pub fn load_module(mb: Mailbox) {
     // names it (`src/program_cache.rs`, `BODY_START`). The header was parsed
     // before this overwrites it in L1.
     let body_bytes = header(H_BODY_BYTES);
-    if body_bytes == 0
-        || body_bytes > 0x40_0000
-        || !tt_isa::arch::blackhole::l1::program_fits(u64::from(program_base), u64::from(body_bytes))
-    {
+    if body_bytes == 0 || body_bytes > 0x40_0000 || !tt_isa::arch::blackhole::l1::program_fits(u64::from(program_base), u64::from(body_bytes)) {
         fail_in(mb, code::PROGRAM_FITS);
     }
-    dram_read(
-        mb,
-        hi,
-        lo.wrapping_add(RECORD_BODY_START),
-        program_base,
-        body_bytes,
-    );
+    dram_read(mb, hi, lo.wrapping_add(RECORD_BODY_START), program_base, body_bytes);
     // The pristine CB interface table, which every launch installs from.
     if iface_words != 0 {
         dram_read(mb, hi, lo.wrapping_add(iface_offset), iface_addr, 4 * iface_words);
@@ -822,7 +762,6 @@ pub fn load_module(mb: Mailbox) {
     publish();
 }
 
-
 /// Install this tile's live CB interface from the pristine copy the host staged
 /// at the address the descriptor names, so a launch does not carry the table.
 /// tt-metal's BRISC does the same from the launch message before it releases the
@@ -869,13 +808,7 @@ pub fn run_setup(mb: Mailbox, generation: u32) {
     let t0 = Mailbox::of(0);
     // SAFETY: T0's launch message, in the same L1, written by the host before
     // this run's generation.
-    let (role_program, role_words, args) = unsafe {
-        (
-            l1_read32(t0.program_addr()),
-            l1_read32(t0.program_len()),
-            l1_read32(mb.args()),
-        )
-    };
+    let (role_program, role_words, args) = unsafe { (l1_read32(t0.program_addr()), l1_read32(t0.program_len()), l1_read32(mb.args())) };
     let run = generation | SETUP_GENERATION;
     // SAFETY: as above; the role program is put back before the generation that
     // would run it is written.
@@ -948,10 +881,7 @@ impl Runs {
 /// which makes the split independent of how the chip was mapped. The root
 /// (logical `(0,0)`, this tile) is skipped.
 fn grid_runs(mb: Mailbox, grid_x: u32, grid_y: u32) -> Runs {
-    let mut runs = Runs {
-        rect: [0; MAX_TILES],
-        count: 0,
-    };
+    let mut runs = Runs { rect: [0; MAX_TILES], count: 0 };
     let map = get(mb, COORDS);
     if map == 0 || grid_x == 0 || grid_y == 0 {
         fail_in(mb, code::MAP_PASS);
@@ -990,10 +920,7 @@ fn grid_runs(mb: Mailbox, grid_x: u32, grid_y: u32) -> Runs {
     while i < n {
         let (x0, y0) = (tiles[i] & 0x3F, (tiles[i] >> 6) & 0x3F);
         let mut j = i + 1;
-        while j < n
-            && (tiles[j] >> 6) & 0x3F == y0
-            && tiles[j] & 0x3F == (tiles[j - 1] & 0x3F) + 1
-        {
+        while j < n && (tiles[j] >> 6) & 0x3F == y0 && tiles[j] & 0x3F == (tiles[j - 1] & 0x3F) + 1 {
             j += 1;
         }
         let x1 = tiles[j - 1] & 0x3F;
@@ -1021,18 +948,7 @@ fn fan_pass(mb: Mailbox, src: u32, dst: u32, len: u32, runs: &Runs, fail: u32) {
         if tiles == 1 {
             let x = ((rect >> 12) & 0x3F) as u8;
             let y = ((rect >> 18) & 0x3F) as u8;
-            if noc::issue(
-                Niu::Noc0,
-                &Command::Write {
-                    from_local: src,
-                    to: Endpoint { x, y, addr: dst },
-                    len,
-                },
-                me,
-                TXN_IMAGES,
-            )
-            .is_err()
-            {
+            if noc::issue(Niu::Noc0, &Command::Write { from_local: src, to: Endpoint { x, y, addr: dst }, len }, me, TXN_IMAGES).is_err() {
                 fail_in(mb, fail);
             }
         } else {
@@ -1070,8 +986,7 @@ pub fn patch_args_tile(mb: Mailbox) {
     unsafe { l1_write32(tile_at, word) };
     if blocks > 1 {
         let writer_offset = get(mb, WRITER_OFFSET);
-        let writer_at = u64::from(args_at.wrapping_add(writer_offset))
-            + 4 * u64::from(ARG_TILE as u32);
+        let writer_at = u64::from(args_at.wrapping_add(writer_offset)) + 4 * u64::from(ARG_TILE as u32);
         // SAFETY: as above, the writer's block.
         unsafe { l1_write32(writer_at, word) };
     }
@@ -1086,12 +1001,8 @@ pub fn adopt_record_tag(mb: Mailbox) {
     // the shared block by `point_roles`/the install.
     let base = unsafe { l1_read32(mb.args()) };
     // SAFETY: the two tag words of the block at `base`, inside this L1.
-    let (hi, lo) = unsafe {
-        (
-            l1_read32(u64::from(base) + 4 * u64::from(ARG_RECORD_HI as u32)),
-            l1_read32(u64::from(base) + 4 * u64::from(ARG_RECORD_LO as u32)),
-        )
-    };
+    let (hi, lo) =
+        unsafe { (l1_read32(u64::from(base) + 4 * u64::from(ARG_RECORD_HI as u32)), l1_read32(u64::from(base) + 4 * u64::from(ARG_RECORD_LO as u32))) };
     put(mb, MODULE_ID, 1);
     put(mb, RECORD_HI, hi);
     put(mb, RECORD_LO, lo);
@@ -1116,9 +1027,7 @@ pub fn fan_out(mb: Mailbox, slot: u32) -> u32 {
     let record = slot_header_at(mb, slot);
     // SAFETY: the launch record's grid words, inside this tile's kernel
     // config block and published by the slot's generation.
-    let (grid_x, grid_y) = unsafe {
-        (l1_read32(u64::from(record) + 12), l1_read32(u64::from(record) + 16))
-    };
+    let (grid_x, grid_y) = unsafe { (l1_read32(u64::from(record) + 12), l1_read32(u64::from(record) + 16)) };
     if grid_x == 0 || grid_y == 0 {
         fail_in(mb, code::MAP_PASS);
     }
@@ -1150,32 +1059,14 @@ pub fn fan_out(mb: Mailbox, slot: u32) -> u32 {
     publish();
     if args_words != 0 {
         for block_index in 0..get(mb, BLOCKS) {
-            let offset = if block_index == 0 {
-                0
-            } else {
-                writer_offset
-            };
-            fan_pass(
-                mb,
-                args_at.wrapping_add(offset),
-                worker_at.wrapping_add(offset),
-                4 * args_words,
-                &runs,
-                code::FANOUT_BLOCK,
-            );
+            let offset = if block_index == 0 { 0 } else { writer_offset };
+            fan_pass(mb, args_at.wrapping_add(offset), worker_at.wrapping_add(offset), 4 * args_words, &runs, code::FANOUT_BLOCK);
         }
     }
     // The generation each worker is to see is the one this launch put in this
     // tile's own mailbox; an L1 copy's two addresses must be congruent mod 16.
     let generation = Mailbox::b().generation() as u32;
-    fan_pass(
-        mb,
-        generation,
-        generation,
-        4,
-        &runs,
-        code::FANOUT_GENERATION,
-    );
+    fan_pass(mb, generation, generation, 4, &runs, code::FANOUT_GENERATION);
     grid_x.wrapping_mul(grid_y).wrapping_sub(1)
 }
 
@@ -1210,19 +1101,6 @@ pub fn report(mb: Mailbox) {
     let me = crate::noc::me(Niu::Noc0);
     // One atomic increment of the dispatcher's counter: the counter is in the
     // dispatcher's L1, at the same offset in every tile's dump block.
-    let _ = noc::issue(
-        Niu::Noc0,
-        &Command::AtomicIncrement {
-            to: Endpoint {
-                x,
-                y,
-                addr: at(mb, DONE_AT),
-            },
-            value: 1,
-            ret_local: at(mb, RET_AT),
-        },
-        me,
-        TXN,
-    );
+    let _ = noc::issue(Niu::Noc0, &Command::AtomicIncrement { to: Endpoint { x, y, addr: at(mb, DONE_AT) }, value: 1, ret_local: at(mb, RET_AT) }, me, TXN);
     noc::wait(TXN);
 }

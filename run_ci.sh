@@ -19,6 +19,19 @@ BASE="https://github.com/tenstorrent/ttsim/releases/download/${TAG}"
 ONLY="${ONLY:-}"
 FILTER="${FILTER:-}"
 
+# Format and lint gates first: the tree must be `cargo fmt` clean (under
+# rustfmt.toml) and clippy-clean with warnings denied, before anything runs.
+if ! cargo fmt --check; then
+    echo "run_ci: cargo fmt --check FAILED (run cargo fmt)" >&2
+    exit 1
+fi
+echo "fmt: clean"
+if ! cargo clippy --all-targets -- -D warnings; then
+    echo "run_ci: cargo clippy FAILED (warnings denied)" >&2
+    exit 1
+fi
+echo "clippy: clean"
+
 # Source-size gate: src must stay below 30,000 code lines (`loc`, the Code
 # column). Fails fast, before any download or suite run.
 if command -v loc >/dev/null 2>&1; then

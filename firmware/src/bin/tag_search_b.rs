@@ -29,7 +29,7 @@
 
 use tt_firmware::{fail, finish, l1_read32, l1_write32, publish, spin};
 use tt_isa::arch::blackhole::mailbox::panic_code;
-use tt_isa::arch::blackhole::tag_search::{self as ts, probe, DISARM};
+use tt_isa::arch::blackhole::tag_search::{self as ts, DISARM, probe};
 
 /// Masked read-modify-write of one `Config` word with plain `lw`/`sw`: RISC-V can
 /// write `Config` only with whole-word stores.
@@ -63,13 +63,7 @@ fn disarm(blind: bool, shadow: &mut [u32; ts::WORD_COUNT]) {
     for s in DISARM {
         // SAFETY: words 212, 218 and 219 of the generated table; the host
         // released the backend before starting this image.
-        unsafe {
-            if blind {
-                apply_blind(shadow, s)
-            } else {
-                apply(s)
-            }
-        };
+        unsafe { if blind { apply_blind(shadow, s) } else { apply(s) } };
     }
     publish();
 }
@@ -94,13 +88,7 @@ fn bail(blind: bool, shadow: &mut [u32; ts::WORD_COUNT], keep: bool, step: u32) 
 #[no_mangle]
 pub extern "Rust" fn firmware_main() -> ! {
     // SAFETY: aligned words of the staged header.
-    let (steps, blind, keep) = unsafe {
-        (
-            l1_read32(probe::SCRIPT),
-            l1_read32(probe::SCRIPT + 4) != 0,
-            l1_read32(probe::SCRIPT + 8) != 0,
-        )
-    };
+    let (steps, blind, keep) = unsafe { (l1_read32(probe::SCRIPT), l1_read32(probe::SCRIPT + 4) != 0, l1_read32(probe::SCRIPT + 8) != 0) };
     let mut shadow = [0u32; ts::WORD_COUNT];
     stage(0, probe::phase::PROLOGUE);
     // Disarm first: `Config` outlives a process, and nothing here has run.
@@ -122,9 +110,7 @@ pub extern "Rust" fn firmware_main() -> ! {
         for i in 0..u64::from(writes) {
             // SAFETY: bounded by `writes`, inside the step's 256 bytes.
             let word = unsafe { l1_read32(step + 8 + i * 12) };
-            if !(u32::from(ts::FIRST_WORD)..u32::from(ts::FIRST_WORD) + ts::WORD_COUNT as u32)
-                .contains(&word)
-            {
+            if !(u32::from(ts::FIRST_WORD)..u32::from(ts::FIRST_WORD) + ts::WORD_COUNT as u32).contains(&word) {
                 bail(blind, &mut shadow, keep, k);
             }
         }
@@ -138,21 +124,10 @@ pub extern "Rust" fn firmware_main() -> ! {
         for i in 0..u64::from(writes) {
             let at = step + 8 + i * 12;
             // SAFETY: bounded by `writes`, inside the step's 256 bytes.
-            let (word, mask, value) =
-                unsafe { (l1_read32(at), l1_read32(at + 4), l1_read32(at + 8)) };
-            let write = ts::WriteStep {
-                word: word as u16,
-                mask,
-                value,
-            };
+            let (word, mask, value) = unsafe { (l1_read32(at), l1_read32(at + 4), l1_read32(at + 8)) };
+            let write = ts::WriteStep { word: word as u16, mask, value };
             // SAFETY: as in `disarm`, and `word` was range-checked above.
-            unsafe {
-                if blind {
-                    apply_blind(&mut shadow, write)
-                } else {
-                    apply(write)
-                }
-            };
+            unsafe { if blind { apply_blind(&mut shadow, write) } else { apply(write) } };
         }
         // The stores must retire before the load that depends on them.
         publish();
@@ -163,9 +138,7 @@ pub extern "Rust" fn firmware_main() -> ! {
             }
             // SAFETY: Config words 212..=219; result words in the data arena.
             unsafe {
-                let v = core::ptr::read_volatile(
-                    ts::config_address(ts::FIRST_WORD + w as u16) as *const u32
-                );
+                let v = core::ptr::read_volatile(ts::config_address(ts::FIRST_WORD + w as u16) as *const u32);
                 l1_write32(result + 4 + w * 4, v);
             }
         }

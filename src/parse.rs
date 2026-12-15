@@ -52,22 +52,14 @@ impl Parser {
                         // An accumulator is a buffer from the program's side,
                         // so its page offset may be left out and defaults to
                         // page 0, as a `store`'s does.
-                        let dst_offset = if t.peek_char() == Some('[') {
-                            t.bracket(self)?
-                        } else {
-                            self.intern_i32(0)
-                        };
+                        let dst_offset = if t.peek_char() == Some('[') { t.bracket(self)? } else { self.intern_i32(0) };
                         // `cores <span>` qualifies the local side of the copy:
                         // the cb page exists only on those cores, and only
                         // they issue the request. Without it, every core does.
                         let mut span = self.cores(&mut t)?;
                         t.eq()?;
                         let src = self.value(&mut t)?;
-                        let src_offset = if t.peek_char() == Some('[') {
-                            t.bracket(self)?
-                        } else {
-                            dst_offset
-                        };
+                        let src_offset = if t.peek_char() == Some('[') { t.bracket(self)? } else { dst_offset };
                         // The local side may be either end: an outbound copy's
                         // cb is its source.
                         if let Some(named) = self.cores(&mut t)? {
@@ -171,11 +163,7 @@ impl Parser {
                         t.word();
                         let shape = t.shape2()?;
                         let buffer = self.value(&mut t)?;
-                        let offset = if t.peek_char() == Some('[') {
-                            t.bracket(self)?
-                        } else {
-                            self.intern_i32(0)
-                        };
+                        let offset = if t.peek_char() == Some('[') { t.bracket(self)? } else { self.intern_i32(0) };
                         let add = t.assign()?;
                         let src = self.value(&mut t)?;
                         t.end()?;
@@ -216,7 +204,15 @@ impl Parser {
                         let acc = self.value(&mut t)?;
                         t.end()?;
                         let _ = acc;
-                        self.push(Op::Movb2d { use_dst32b_lo: false, src_row: 0, addr_mod: 0, move8_rows: false, move4_rows: true, reg: crate::kernel::DstId(0), at: 0 });
+                        self.push(Op::Movb2d {
+                            use_dst32b_lo: false,
+                            src_row: 0,
+                            addr_mod: 0,
+                            move8_rows: false,
+                            move4_rows: true,
+                            reg: crate::kernel::DstId(0),
+                            at: 0,
+                        });
                         continue;
                     }
                     "matmul" => {
@@ -541,11 +537,7 @@ impl Parser {
                 t.end()?;
                 let id = self.k.len();
                 self.define(name, id)?;
-                self.push(if key == "cast" {
-                    Op::Cast { dtype, src }
-                } else {
-                    Op::Bitcast { dtype, src }
-                });
+                self.push(if key == "cast" { Op::Cast { dtype, src } } else { Op::Bitcast { dtype, src } });
             }
             "sel" => {
                 let cond = t.value(&self.symbols)?;
@@ -583,9 +575,7 @@ impl Parser {
                         && matches!(op, BOp::Max | BOp::Min)
                     {
                         if a != acc {
-                            eprintln!(
-                                "libskamandros: {name:?} = {other} {a} {b}: the destination accumulator must be the first operand"
-                            );
+                            eprintln!("libskamandros: {name:?} = {other} {a} {b}: the destination accumulator must be the first operand");
                             return Err(ttStatus::TT_ERROR_BINARY_OPERANDS);
                         }
                         self.push(Op::AccBinary { op, acc, x: b });
@@ -699,26 +689,10 @@ impl Printer<'_, '_> {
                 self.name(src_offset),
             ),
             Op::Expand { src, offset, pages, span, from } => {
-                writeln!(
-                    self.f,
-                    "expand {} [{}] [{}] {} from {}",
-                    self.name(src),
-                    self.name(offset),
-                    self.name(pages),
-                    self.span(span),
-                    self.span(from)
-                )
+                writeln!(self.f, "expand {} [{}] [{}] {} from {}", self.name(src), self.name(offset), self.name(pages), self.span(span), self.span(from))
             }
             Op::ExpandPull { src, offset, pages, span, from } => {
-                writeln!(
-                    self.f,
-                    "expand_pull {} [{}] [{}] {} from {}",
-                    self.name(src),
-                    self.name(offset),
-                    self.name(pages),
-                    self.span(span),
-                    self.span(from)
-                )
+                writeln!(self.f, "expand_pull {} [{}] [{}] {} from {}", self.name(src), self.name(offset), self.name(pages), self.span(span), self.span(from))
             }
             Op::Roll { src, span, by } => {
                 writeln!(self.f, "roll {} {} by [{}, {}]", self.name(src), self.span(span), self.name(by[0]), self.name(by[1]))
@@ -798,21 +772,13 @@ fn literal(dtype: DType, bits: u32) -> Result<String, ttStatus> {
         DType::I32 => Ok((bits as i32).to_string()),
         DType::F32 | DType::Tf32 => {
             let v = f32::from_bits(bits);
-            if v.fract() == 0.0 {
-                Ok(format!("{v:.1}"))
-            } else {
-                Ok(format!("{v}"))
-            }
+            if v.fract() == 0.0 { Ok(format!("{v:.1}")) } else { Ok(format!("{v}")) }
         }
         DType::Bf16 => {
             // The 16-bit element is the f32 it widens to; printing that image
             // truncates back to the same sixteen bits.
             let v = f32::from_bits((bits & 0xffff) << 16);
-            if v.fract() == 0.0 {
-                Ok(format!("{v:.1}"))
-            } else {
-                Ok(format!("{v}"))
-            }
+            if v.fract() == 0.0 { Ok(format!("{v:.1}")) } else { Ok(format!("{v}")) }
         }
         DType::Bf8 | DType::Bf4 => Err(crate::status::internal_bug("a packed-page constant reached the printer")),
         DType::Bool => Err(crate::status::internal_bug("a bool constant reached the printer")),
@@ -871,9 +837,8 @@ impl<'a> Tokens<'a> {
     fn peek_word(&mut self) -> Option<&'a str> {
         self.skip_space();
         let rest = self.rest();
-        let end = rest
-            .find(|c: char| c.is_whitespace() || c == ',' || c == '[' || c == ']' || c == '<' || c == '>' || c == '=' || c == '.')
-            .unwrap_or(rest.len());
+        let end =
+            rest.find(|c: char| c.is_whitespace() || c == ',' || c == '[' || c == ']' || c == '<' || c == '>' || c == '=' || c == '.').unwrap_or(rest.len());
         if end == 0 { None } else { Some(&rest[..end]) }
     }
 
@@ -1033,9 +998,7 @@ impl<'a> Tokens<'a> {
             Some("i32") => Ok(DType::I32),
             Some("bool") => Ok(DType::Bool),
             other => {
-                eprintln!(
-                    "libskamandros: {other:?} is not a dtype (f32, bf16, bf8, tf32, i32, bool; bfp8 is the deprecated bf8 spelling)"
-                );
+                eprintln!("libskamandros: {other:?} is not a dtype (f32, bf16, bf8, tf32, i32, bool; bfp8 is the deprecated bf8 spelling)");
                 Err(ttStatus::TT_ERROR_PARSE)
             }
         }

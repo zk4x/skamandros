@@ -22,11 +22,7 @@ impl Kernel {
             fused.extend(entries.iter().filter(|(core, _)| *core == role).cloned());
         }
         for role in [Core::Unpack, Core::Math, Core::Pack] {
-            let ops: Vec<Op> = entries
-                .iter()
-                .filter(|(core, op)| *core == role && !matches!(op, Op::Semset { .. }))
-                .map(|(_, op)| op.clone())
-                .collect();
+            let ops: Vec<Op> = entries.iter().filter(|(core, op)| *core == role && !matches!(op, Op::Semset { .. })).map(|(_, op)| op.clone()).collect();
             let mut out: Vec<Op> = Vec::with_capacity(ops.len());
             let mut i = 0usize;
             while i < ops.len() {
@@ -94,17 +90,7 @@ fn same_shifted(body: &[Op; 3], following: &[Op; 3]) -> bool {
                 op_b,
                 Op::Sfpstore { lreg: sb, reg: srb, at: sab, dtype: isb },
             ],
-        ) => {
-            la == lb
-                && ra == rb
-                && ia == ib
-                && *ab == *aa + 2
-                && op_a == op_b
-                && sa == sb
-                && sra == srb
-                && isa == isb
-                && *sab == *saa + 2
-        }
+        ) => la == lb && ra == rb && ia == ib && *ab == *aa + 2 && op_a == op_b && sa == sb && sra == srb && isa == isb && *sab == *saa + 2,
         _ => false,
     }
 }

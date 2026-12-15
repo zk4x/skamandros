@@ -23,9 +23,7 @@ pub fn check() -> Result<(), u32> {
         }
     }
     for base in [dm::MAILBOX_BASE, dm::nc::MAILBOX_BASE] {
-        if read(base + dm::QUEUE_ERROR - dm::MAILBOX_BASE) != 0
-            || read(base + mailbox::offset::STATUS) == mailbox::status::PANICKED
-        {
+        if read(base + dm::QUEUE_ERROR - dm::MAILBOX_BASE) != 0 || read(base + mailbox::offset::STATUS) == mailbox::status::PANICKED {
             abort_with(dm::error::PEER);
             return Err(dm::error::PEER);
         }
@@ -83,13 +81,7 @@ pub fn initialize() {
 }
 
 #[inline(never)]
-pub fn buffer(
-    stream: Stream,
-    action: Action,
-    capacity: u16,
-    endpoint: Endpoint,
-    actor: u32,
-) -> Result<(), u32> {
+pub fn buffer(stream: Stream, action: Action, capacity: u16, endpoint: Endpoint, actor: u32) -> Result<(), u32> {
     let channel = Channel::of(stream, capacity).ok_or(dm::error::OP)?;
     if !channel.permits(endpoint, action) {
         return Err(dm::error::OP);

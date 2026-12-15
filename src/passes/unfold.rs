@@ -184,11 +184,7 @@ impl Build {
     /// names, and the lane reads the result's image (a bf16 constant is the
     /// truncation of the literal, zyx's `bf16::from_f32`).
     fn at(&mut self, constant: OpId, dtype: DType, tag: &str) -> OpId {
-        if dtype == DType::F32 {
-            constant
-        } else {
-            self.cast(constant, dtype, tag)
-        }
+        if dtype == DType::F32 { constant } else { self.cast(constant, dtype, tag) }
     }
 
     /// Copy an op unchanged, with its operands remapped. A value *is* its

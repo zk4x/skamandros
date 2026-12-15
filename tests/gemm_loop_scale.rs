@@ -140,11 +140,7 @@ fn library_path() -> PathBuf {
         .ancestors()
         .find(|d| d.file_name().is_some_and(|name| name == "target"))
         .unwrap_or_else(|| panic!("no `target` directory above {}", exe.display()));
-    let profile = exe
-        .strip_prefix(target)
-        .ok()
-        .and_then(|rel| rel.components().next())
-        .unwrap_or_else(|| panic!("no profile component in {}", exe.display()));
+    let profile = exe.strip_prefix(target).ok().and_then(|rel| rel.components().next()).unwrap_or_else(|| panic!("no profile component in {}", exe.display()));
     target.join(profile).join(format!("{}skamandros.so", std::env::consts::DLL_PREFIX))
 }
 fn library() -> &'static Library {
@@ -272,11 +268,7 @@ impl Abi {
         let mut module: *mut c_void = std::ptr::null_mut();
         let mut err: *mut c_char = std::ptr::null_mut();
         let code = unsafe { (self.compile)(text.as_ptr().cast(), text.len(), &mut module, &mut err) };
-        if code == TT_OK {
-            Ok(module)
-        } else {
-            Err(take_error(&self.free, err))
-        }
+        if code == TT_OK { Ok(module) } else { Err(take_error(&self.free, err)) }
     }
 
     fn unload(&self, module: *mut c_void) {
@@ -296,31 +288,19 @@ impl Abi {
     fn h2d(&self, at: u64, bytes: &[u8]) -> Result<(), String> {
         let mut err: *mut c_char = std::ptr::null_mut();
         let code = unsafe { (self.h2d)(at, bytes.as_ptr(), bytes.len(), &mut err) };
-        if code == TT_OK {
-            Ok(())
-        } else {
-            Err(take_error(&self.free, err))
-        }
+        if code == TT_OK { Ok(()) } else { Err(take_error(&self.free, err)) }
     }
 
     fn d2h(&self, at: u64, out: &mut [u8]) -> Result<(), String> {
         let mut err: *mut c_char = std::ptr::null_mut();
         let code = unsafe { (self.d2h)(out.as_mut_ptr(), at, out.len(), &mut err) };
-        if code == TT_OK {
-            Ok(())
-        } else {
-            Err(take_error(&self.free, err))
-        }
+        if code == TT_OK { Ok(()) } else { Err(take_error(&self.free, err)) }
     }
 
     fn launch(&self, module: *mut c_void, params: &[u64]) -> Result<(), String> {
         let mut err: *mut c_char = std::ptr::null_mut();
         let code = unsafe { (self.launch)(module, params.as_ptr(), params.len(), &mut err) };
-        if code == TT_OK {
-            Ok(())
-        } else {
-            Err(take_error(&self.free, err))
-        }
+        if code == TT_OK { Ok(()) } else { Err(take_error(&self.free, err)) }
     }
 }
 
@@ -328,7 +308,7 @@ impl Abi {
 fn upload(abi: &Abi, x: u32, y: u32, k: u32) -> Vec<u64> {
     let sites = (x * y) as usize;
     let k = k as usize;
-    let pa: Vec<u8> = vec![0x00, 0x3c].repeat(1024 * k); // bf16 1.0
+    let pa: Vec<u8> = [0x00, 0x3c].repeat(1024 * k); // bf16 1.0
     let pw: Vec<u8> = vec![0x3c; sites * k * 1088]; // any bf8 page bytes
     let pc: Vec<u8> = vec![0; sites * 1024 * 4];
     let pdum: Vec<u8> = vec![0; 1024 * 2];

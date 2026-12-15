@@ -73,7 +73,7 @@ pub struct Stream {
     /// a program as a function and keeps its own frame in that bank, so a
     /// program that uses any of them saves and restores them around its body,
     /// exactly as a compiled callee would.
-    saved: Vec<u8>,
+    pub(crate) saved: Vec<u8>,
 }
 
 impl Default for Stream {
@@ -195,9 +195,37 @@ impl Stream {
             .collect()
     }
 
+    /// Audit: a callee-saved register this program writes but never declared
+    /// (so `rendered` does not save it) is clobbered for the firmware executor
+    /// that called it as a function — the s9/s10 icache-constant loss that
+    /// took a sim fault plus a card wedge to name. Report once per register
+    /// at encode time; the listing's `#op` tag on the first write is the
+    /// emitter to fix.
+    fn audit_callee_saved(&self) {
+        let mut reported: Vec<u8> = Vec::new();
+        for (at, elem) in self.elems.iter().enumerate() {
+            let Elem::Riscv(word) = elem else { continue };
+            let opcode = word & 0x7f;
+            if !matches!(opcode, 0x37 | 0x17 | 0x13 | 0x03 | 0x33 | 0x6f | 0x67) {
+                continue;
+            }
+            let rd = ((word >> 7) & 31) as u8;
+            let callee_saved = matches!(rd, 8 | 9 | 18..=27);
+            if callee_saved && !self.saved.contains(&rd) && !reported.contains(&rd) {
+                reported.push(rd);
+                let tag = self.tags.get(at).copied().filter(|t| *t != u32::MAX);
+                eprintln!(
+                    "AUDIT encode: stream writes callee-saved x{rd} at word {at} (op {:?}) without saving it — the executor's frame loses that register across the call",
+                    tag
+                );
+            }
+        }
+    }
+
     /// The encoded words, ending in `ret`. An empty program stays empty: it is
     /// not started, and a lone `ret` would make it look non-empty.
     fn words(&self) -> Result<Vec<u32>, ttStatus> {
+        self.audit_callee_saved();
         if self.elems.is_empty() {
             return Ok(Vec::new());
         }
@@ -300,6 +328,12 @@ fn loop_head(out: &mut Stream, loops: &mut Vec<OpenLoop>, index: u8, limit: u8) 
 /// Open a conditional body: `bne` skips the `jal` that jumps over the body,
 /// so the body may be long. The skip's target is patched at [`close_if`].
 fn open_if(out: &mut Stream, ifs: &mut Vec<usize>, cond: u8) -> Result<(), ttStatus> {
+    // A branch-bound loop's limit register is callee-saved from depth 2 up,
+    // and the IfNonZero form never passes through the Loop/LoopReg openers
+    // that declare the save — declare it here, where the cond is consumed.
+    if matches!(cond, 8 | 9 | 18..=27) {
+        out.keep_callee(&[cond]);
+    }
     out.rv(rv::bne(cond, reg::ZERO, 8));
     ifs.push(out.len());
     out.rv(rv::jal(reg::ZERO, 0));

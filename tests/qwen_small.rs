@@ -115,11 +115,7 @@ fn library_path() -> PathBuf {
         .ancestors()
         .find(|d| d.file_name().is_some_and(|name| name == "target"))
         .unwrap_or_else(|| panic!("no `target` directory above {}", exe.display()));
-    let profile = exe
-        .strip_prefix(target)
-        .ok()
-        .and_then(|rel| rel.components().next())
-        .unwrap_or_else(|| panic!("no profile component in {}", exe.display()));
+    let profile = exe.strip_prefix(target).ok().and_then(|rel| rel.components().next()).unwrap_or_else(|| panic!("no profile component in {}", exe.display()));
     target.join(profile).join(format!("{}skamandros.so", std::env::consts::DLL_PREFIX))
 }
 fn library() -> &'static Library {
@@ -224,9 +220,7 @@ fn q4_nibble_dequant_matches_the_host_at_small_shape() {
     // Simulator only (file header): a `TT_HARDWARE` run would take the card,
     // and this suite does not own the card's VRM transitions.
     if std::env::var_os("TT_HARDWARE").is_some() {
-        eprintln!(
-            "skipping q4_nibble_dequant_matches_the_host_at_small_shape: TT_HARDWARE is set and this file is simulator-only"
-        );
+        eprintln!("skipping q4_nibble_dequant_matches_the_host_at_small_shape: TT_HARDWARE is set and this file is simulator-only");
         return;
     }
     let _device = device();
@@ -246,8 +240,8 @@ fn q4_nibble_dequant_matches_the_host_at_small_shape() {
     const SCALES: [f32; 8] = [0.5, -1.5, 0.125, -0.25, 2.0, -2.0, 0.0, 1.0];
     let words: Vec<i32> = (0..1024)
         .map(|i| {
-            let lo = (i % 16) as i32;
-            let hi = ((i * 7 + 3) % 16) as i32;
+            let lo = i % 16;
+            let hi = (i * 7 + 3) % 16;
             lo | (hi << 28)
         })
         .collect();
@@ -268,12 +262,7 @@ fn q4_nibble_dequant_matches_the_host_at_small_shape() {
     let mut out_at = 0u64;
     assert_eq!(unsafe { alloc(4096, 4096, &mut out_at, &mut err) }, TT_OK);
     let mut module: *mut c_void = std::ptr::null_mut();
-    assert_eq!(
-        unsafe { compile(NIBBLE_DEQUANT.as_ptr().cast(), NIBBLE_DEQUANT.len(), &mut module, &mut err,) },
-        TT_OK,
-        "compile: {}",
-        take_error(&free, err)
-    );
+    assert_eq!(unsafe { compile(NIBBLE_DEQUANT.as_ptr().cast(), NIBBLE_DEQUANT.len(), &mut module, &mut err,) }, TT_OK, "compile: {}", take_error(&free, err));
     let params = [nib_at, sc_at, out_at];
     assert_eq!(unsafe { launch(module, params.as_ptr(), params.len(), &mut err) }, TT_OK, "ttLaunch: {}", take_error(&free, err));
     let mut back = vec![0u8; 4096];
@@ -281,12 +270,6 @@ fn q4_nibble_dequant_matches_the_host_at_small_shape() {
     assert_eq!(unsafe { unload(module, &mut err) }, TT_OK);
     for (i, w) in want.iter().enumerate() {
         let got = f32::from_le_bytes(back[4 * i..4 * i + 4].try_into().unwrap());
-        assert_eq!(
-            got.to_bits(),
-            w.to_bits(),
-            "lane {i}: nibble {} scale {s}: got {got}, want {w}",
-            words[i] & 15,
-            s = scales[i],
-        );
+        assert_eq!(got.to_bits(), w.to_bits(), "lane {i}: nibble {} scale {s}: got {got}, want {w}", words[i] & 15, s = scales[i],);
     }
 }

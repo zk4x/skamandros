@@ -154,10 +154,8 @@ fn main() {
         } else {
             floor
         };
-        let manifest_in =
-            std::fs::read_to_string(firmware_dir.join("Cargo.toml.in")).expect("could not read the firmware manifest");
-        std::fs::write(build_dir.join("Cargo.toml"), manifest_in.replace("__TT_ISA_DEP__", &dependency))
-            .expect("could not write the firmware manifest");
+        let manifest_in = std::fs::read_to_string(firmware_dir.join("Cargo.toml.in")).expect("could not read the firmware manifest");
+        std::fs::write(build_dir.join("Cargo.toml"), manifest_in.replace("__TT_ISA_DEP__", &dependency)).expect("could not write the firmware manifest");
         println!("cargo:rerun-if-changed={}", firmware_dir.join("Cargo.toml.in").display());
 
         let target_dir = out_dir.join("firmware-target");
@@ -200,8 +198,7 @@ fn main() {
             assert!(elf.exists(), "firmware binary {name} was not produced at {}", elf.display());
 
             let bin = out_dir.join(format!("{name}.bin"));
-            let status =
-                Command::new(&objcopy).args(["-O", "binary"]).arg(&elf).arg(&bin).status().expect("could not run llvm-objcopy");
+            let status = Command::new(&objcopy).args(["-O", "binary"]).arg(&elf).arg(&bin).status().expect("could not run llvm-objcopy");
             assert!(status.success(), "objcopy failed for {name}");
 
             check_instruction_set(&objdump, &elf, name);
@@ -431,11 +428,7 @@ fn forbidden_reason(mnemonic: &str) -> Option<&'static str> {
 #[cfg(feature = "firmware")]
 fn elf_entry(elf: &Path) -> u32 {
     let bytes = std::fs::read(elf).expect("could not read the firmware ELF");
-    assert!(
-        bytes.len() >= 28 && &bytes[..4] == b"\x7fELF" && bytes[4] == 1 && bytes[5] == 1,
-        "{} is not a 32-bit little-endian ELF",
-        elf.display()
-    );
+    assert!(bytes.len() >= 28 && &bytes[..4] == b"\x7fELF" && bytes[4] == 1 && bytes[5] == 1, "{} is not a 32-bit little-endian ELF", elf.display());
     u32::from_le_bytes(bytes[24..28].try_into().unwrap())
 }
 
@@ -483,15 +476,9 @@ fn render_header(status: &str, abi: &str) -> String {
     out.push_str("#ifndef SKAMANDROS_H\n#define SKAMANDROS_H\n\n");
     out.push_str("#include <stddef.h>\n#include <stdint.h>\n\n");
     out.push_str(&format!("#define TT_ABI_VERSION {version}\n\n"));
-    out.push_str(
-        "/* A compiled module. Opaque: the pointer is the handle, and its\n * contents are the library's. */\ntypedef struct ttModule ttModule;\n\n",
-    );
-    out.push_str(
-        "/* An in-order command queue. Opaque, freed by ttReleaseCommandQueue. */\ntypedef struct ttCommandQueue ttCommandQueue;\n\n",
-    );
-    out.push_str(
-        "/* An event: one launch's completion, or a host-side signal. Opaque,\n * freed by ttReleaseEvent. */\ntypedef struct ttEvent ttEvent;\n\n",
-    );
+    out.push_str("/* A compiled module. Opaque: the pointer is the handle, and its\n * contents are the library's. */\ntypedef struct ttModule ttModule;\n\n");
+    out.push_str("/* An in-order command queue. Opaque, freed by ttReleaseCommandQueue. */\ntypedef struct ttCommandQueue ttCommandQueue;\n\n");
+    out.push_str("/* An event: one launch's completion, or a host-side signal. Opaque,\n * freed by ttReleaseEvent. */\ntypedef struct ttEvent ttEvent;\n\n");
     out.push_str("/* What every fallible call returns. */\ntypedef enum ttStatus {\n");
     for variant in status_variants(status) {
         out.push_str(&variant);

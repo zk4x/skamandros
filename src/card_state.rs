@@ -45,15 +45,8 @@ impl State {
         let wedged = self.wedged_path();
         if let Ok(body) = std::fs::read_to_string(&wedged) {
             let status = ttStatus::TT_ERROR_DEVICE_WEDGED;
-            eprintln!(
-                "libskamandros: {status}: refusing to open the card: {} records a wedge.\n{}",
-                wedged.display(),
-                quote(&body, 9)
-            );
-            eprintln!(
-                "libskamandros: the board is wedged until a person resets it; after the reset, remove {} manually",
-                wedged.display()
-            );
+            eprintln!("libskamandros: {status}: refusing to open the card: {} records a wedge.\n{}", wedged.display(), quote(&body, 9));
+            eprintln!("libskamandros: the board is wedged until a person resets it; after the reset, remove {} manually", wedged.display());
             return Err(status);
         }
         Ok(())
@@ -68,11 +61,7 @@ impl State {
         if let Err(error) = atomic_write(&path, &element.body()) {
             // The error already names the wedge; a marker that will not write is
             // reported beside it and the stall is still returned.
-            refuse!(
-                ttStatus::TT_ERROR_DEVICE,
-                "TT_ERROR_DEVICE: the wedge marker {} could not be written: {error}",
-                path.display()
-            );
+            refuse!(ttStatus::TT_ERROR_DEVICE, "TT_ERROR_DEVICE: the wedge marker {} could not be written: {error}", path.display());
         }
         Ok(path)
     }

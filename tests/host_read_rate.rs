@@ -54,11 +54,7 @@ fn library_path() -> PathBuf {
         .ancestors()
         .find(|d| d.file_name().is_some_and(|name| name == "target"))
         .unwrap_or_else(|| panic!("no `target` directory above {}", exe.display()));
-    let profile = exe
-        .strip_prefix(target)
-        .ok()
-        .and_then(|rel| rel.components().next())
-        .unwrap_or_else(|| panic!("no profile component in {}", exe.display()));
+    let profile = exe.strip_prefix(target).ok().and_then(|rel| rel.components().next()).unwrap_or_else(|| panic!("no profile component in {}", exe.display()));
     target.join(profile).join(format!("{}skamandros.so", std::env::consts::DLL_PREFIX))
 }
 fn library() -> &'static Library {
@@ -512,9 +508,5 @@ fn the_card_downloads_more_than_one_megabyte_across_chunks() {
     use_window(true);
     let window = read_us(&abi, tensor, &pattern, 5);
     use_window(false);
-    println!(
-        "600 pages (2.34 MiB, 3 chunks): card {hot:9.2} us ({:7.1} MiB/s)  window {window:9.2} us ({:7.1} MiB/s)",
-        rate(bytes, hot),
-        rate(bytes, window),
-    );
+    println!("600 pages (2.34 MiB, 3 chunks): card {hot:9.2} us ({:7.1} MiB/s)  window {window:9.2} us ({:7.1} MiB/s)", rate(bytes, hot), rate(bytes, window),);
 }

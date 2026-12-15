@@ -80,29 +80,19 @@ fn wr(addr: u64, v: u32) {
 
 fn run() -> Result<(), u32> {
     let usable = rd(at(dm::USABLE));
-    let ch = Dram::from_enabled_mask(usable as u8)
-        .and_then(|dram| dram.channel(rd(at(dm::CHANNEL)) as u8))
-        .ok_or(dm::error::RANGE)?;
+    let ch = Dram::from_enabled_mask(usable as u8).and_then(|dram| dram.channel(rd(at(dm::CHANNEL)) as u8)).ok_or(dm::error::RANGE)?;
     let len = rd(at(dm::LEN));
-    let range = ch
-        .range(rd(at(dm::DRAM_OFFSET)) as u64, len as u64)
-        .ok_or(dm::error::RANGE)?;
+    let range = ch.range(rd(at(dm::DRAM_OFFSET)) as u64, len as u64).ok_or(dm::error::RANGE)?;
     let l1 = rd(at(dm::L1_ADDR));
     let me0 = noc::me(Niu::Noc0);
     let me1 = noc::me(Niu::Noc1);
-    let write = Command::WriteDram {
-        from_local: l1,
-        to: range,
-    };
+    let write = Command::WriteDram { from_local: l1, to: range };
     noc::issue(Niu::Noc1, &write, me1, TXN).map_err(|_| dm::error::ALIGNMENT)?;
     let (mask, ctrl) = kept(Niu::Noc1, &write, me1);
     wr(REGS_KEPT_NOC1, mask);
     wr(CTRL_NOC1, ctrl);
     noc::wait(TXN);
-    let read = Command::ReadDram {
-        from: range,
-        to_local: l1 + len,
-    };
+    let read = Command::ReadDram { from: range, to_local: l1 + len };
     noc::issue(Niu::Noc0, &read, me0, TXN).map_err(|_| dm::error::ALIGNMENT)?;
     let (mask, ctrl) = kept(Niu::Noc0, &read, me0);
     wr(REGS_KEPT_NOC0, mask);

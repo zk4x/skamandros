@@ -154,7 +154,7 @@ impl Kernel {
                 info.len,
                 info.page_bytes,
                 info.base,
-                info.base + info.len as u32 * info.page_bytes,
+                info.base + info.len * info.page_bytes,
                 info.iface_entry
             );
         }
@@ -250,16 +250,7 @@ impl Kernel {
         let accesses = cb_accesses(self);
         eprintln!("--- cb accesses ---");
         for (cb, info) in self.cbs.iter() {
-            eprintln!(
-                "cb{} = {} {},{} x{} @0x{:x} iface 0x{:x}",
-                cb.0,
-                info.dtype.name(),
-                info.page[0],
-                info.page[1],
-                info.len,
-                info.base,
-                info.iface_entry
-            );
+            eprintln!("cb{} = {} {},{} x{} @0x{:x} iface 0x{:x}", cb.0, info.dtype.name(), info.page[0], info.page[1], info.len, info.base, info.iface_entry);
             for (_, a) in accesses.iter().filter(|(id, _)| *id == cb.0) {
                 eprintln!("  {:<6} {}#{} @depth {} pages {}", a.role, a.kind, a.index, a.depth, a.pages);
             }
@@ -387,10 +378,7 @@ pub(crate) struct UnpackTrip {
 fn unpack_trips(m: &Kernel) -> Vec<UnpackTrip> {
     use crate::kernel::Op;
     use tt_isa::cfg::blackhole::{thcon, thread};
-    let bases = [
-        thcon::THCON_SEC0_REG3_Base_address.addr32(),
-        thcon::THCON_SEC1_REG3_Base_address.addr32(),
-    ];
+    let bases = [thcon::THCON_SEC0_REG3_Base_address.addr32(), thcon::THCON_SEC1_REG3_Base_address.addr32()];
     let cfg_base = <tt_isa::arch::blackhole::Blackhole as tt_isa::arch::Arch>::TENSIX_CFG_BASE;
     let context_word = thread::UNPACK_MISC_CFG_CfgContextOffset_0.addr32();
     // The unit and target context a base write's cfg word names.
@@ -498,11 +486,7 @@ impl Kernel {
                 trip.write_op,
                 trip.selected,
                 trip.sel_op.map_or_else(|| "-".to_owned(), |at| at.to_string()),
-                if trip.write_context != trip.selected {
-                    "  MISMATCH"
-                } else {
-                    ""
-                },
+                if trip.write_context != trip.selected { "  MISMATCH" } else { "" },
             );
         }
     }
@@ -548,10 +532,8 @@ pub(crate) fn verify(m: &Kernel) -> Result<(), ttStatus> {
 fn unpack_contexts(m: &Kernel) -> Result<(), ttStatus> {
     for trip in unpack_trips(m) {
         if trip.write_context != trip.selected {
-            let selected = trip.sel_op.map_or_else(
-                || "no thread word was seen (startup leaves context 0)".to_owned(),
-                |at| format!("the thread word at op {at}"),
-            );
+            let selected =
+                trip.sel_op.map_or_else(|| "no thread word was seen (startup leaves context 0)".to_owned(), |at| format!("the thread word at op {at}"));
             let later = if trip.trip > 1 {
                 format!("this is loop trip {}, so ", trip.trip)
             } else {
@@ -581,7 +563,6 @@ pub(crate) fn programs(w: &crate::passes::encode::Words) {
         eprintln!("{name} ({} words: {tensix} tensix, {} riscv):\n{program}", elems.len(), elems.len() - tensix);
     }
 }
-
 
 /// Shadow state for the encoded listing: enough of the machine (GPR constants,
 /// Config/thread words, semaphore deltas, unpack/matrix banks, DEST_TARGET,
@@ -615,12 +596,51 @@ struct Shadow {
     /// Audit findings, deduplicated by their slot/reg key.
     findings: Vec<String>,
     finding_keys: std::collections::BTreeSet<String>,
+    /// Lane registers last loaded with a zero constant (the acc-fill sweep):
+    /// an SFPSTORE from one clears its Dst slot like a ZEROACC does.
+    lane_zero: [bool; 32],
+    /// Callee-saved registers this stream's bracket saves (from `Stream`):
+    /// a write to any other s-register is an executor-frame clobber.
+    saved_regs: Vec<u8>,
 }
 
 impl Default for Shadow {
     fn default() -> Self {
         Self {
-            gpr: [Some(0), None, None, None, None, None, None, None, None, None, None, None, None, None, None, None, None, None, None, None, None, None, None, None, None, None, None, None, None, None, None, None],
+            gpr: [
+                Some(0),
+                None,
+                None,
+                None,
+                None,
+                None,
+                None,
+                None,
+                None,
+                None,
+                None,
+                None,
+                None,
+                None,
+                None,
+                None,
+                None,
+                None,
+                None,
+                None,
+                None,
+                None,
+                None,
+                None,
+                None,
+                None,
+                None,
+                None,
+                None,
+                None,
+                None,
+                None,
+            ],
             dma_half: [None; 64],
             cfg: Default::default(),
             thr: Default::default(),
@@ -631,6 +651,8 @@ impl Default for Shadow {
             cfg_at: Default::default(),
             dst_zeroed: [false; 16],
             dst_zeroed_at: [None; 16],
+            lane_zero: [false; 32],
+            saved_regs: Vec::new(),
             record: 0,
             rec_idx: 0,
             rec_mvmuls: Default::default(),
@@ -645,12 +667,7 @@ const MOP_CFG_BASE: u64 = 0xFFB8_0000;
 const SEM_ACCESS_BASE: u64 = 0xFFE8_0020;
 
 fn tensix_field(instruction: &tt_isa::isa::Instruction, name: &str) -> u32 {
-    instruction
-        .def()
-        .fields()
-        .iter()
-        .find(|f| f.name() == name)
-        .map_or(0, |f| f.extract(instruction.word()))
+    instruction.def().fields().iter().find(|f| f.name() == name).map_or(0, |f| f.extract(instruction.word()))
 }
 
 fn cfg_name(idx: u32) -> String {
@@ -669,24 +686,21 @@ fn cfg_name(idx: u32) -> String {
     }
 }
 
-fn thr_name(addr: u32) -> String {
-    match addr {
-        1 => "DEST_TARGET".into(),
-        2 => "DISABLE_IMPLIED_A".into(),
-        3 => "DISABLE_IMPLIED_B".into(),
-        5 => "SRCA_SET".into(),
-        12..=19 => format!("ADDRMOD_AB_SEC{}", addr - 12),
-        20..=27 => format!("ADDRMOD_BIAS_SEC{}", addr - 20),
-        28..=35 => format!("ADDRMOD_DST_SEC{}", addr - 28),
-        41 => "CTX_OFFSET".into(),
-        _ => format!("thr{addr}"),
-    }
-}
-
 fn stallwait_names(block: u32, cond: u32) -> String {
     const BLOCKS: [&str; 9] = ["ANY", "SYNC", "PACK", "UNPACK", "MOVER", "SCALAR", "MATRIX", "CONFIG", "SFPU"];
     const CONDS: [&str; 13] = [
-        "SCALAR_OUT", "UNP0_BUSY", "UNP1_BUSY", "PACK_BUSY", "MATRIX_BUSY", "", "", "", "", "MOVER_OUT", "TRISC_CFG", "SFPU_BUSY",
+        "SCALAR_OUT",
+        "UNP0_BUSY",
+        "UNP1_BUSY",
+        "PACK_BUSY",
+        "MATRIX_BUSY",
+        "",
+        "",
+        "",
+        "",
+        "MOVER_OUT",
+        "TRISC_CFG",
+        "SFPU_BUSY",
         "CONFIG_BUSY",
     ];
     let b: Vec<&str> = (0..9).filter(|i| block & (1 << i) != 0).map(|i| BLOCKS[i]).collect();
@@ -734,7 +748,8 @@ impl Shadow {
 
     fn audit_dst_slot(&mut self, at: usize, target_word: Option<u16>) -> String {
         match target_word {
-            Some(target) => { let target = u32::from(target);
+            Some(target) => {
+                let target = u32::from(target);
                 let slot = (target / 64) as usize;
                 if slot < 16 && self.dst_zeroed[slot] {
                     format!("dstslot{slot} zeroed@#{:?}", self.dst_zeroed_at[slot].unwrap_or(0))
@@ -774,6 +789,13 @@ impl Shadow {
         let funct7 = word >> 25;
         let i_imm = sext(word >> 20, 12) as i64;
         let s_imm = sext(((word >> 25) << 5) | ((word >> 7) & 31), 12) as i64;
+        // Audit: a callee-saved register this stream writes without its
+        // bracket saving it clobbers the executor's frame across the call
+        // (the icache-constant loss). The bracket's own sw/lw are exempt by
+        // opcode (stores) and by membership (restores name saved regs).
+        if matches!(opcode, 0x37 | 0x17 | 0x13 | 0x03 | 0x33 | 0x6f | 0x67) && matches!(rd, 8 | 9 | 18..=27) && !self.saved_regs.contains(&(rd as u8)) {
+            self.finding(format!("callee{rd}"), format!("AUDIT #{at}: writes callee-saved x{rd} without saving it (executor frame clobber)"));
+        }
         let known = |regs: &[Option<i64>; 32], r: usize| regs[r];
         match opcode {
             0x37 => {
@@ -873,18 +895,10 @@ impl Shadow {
             // bank/cfg state or trip cfg audits for them.
             match name {
                 "SETC16" => {
-                    self.thr.insert(
-                        tensix_field(instruction, "CfgIndex"),
-                        tensix_field(instruction, "NewValue") as u16,
-                    );
+                    self.thr.insert(tensix_field(instruction, "CfgIndex"), tensix_field(instruction, "NewValue") as u16);
                 }
                 "ZEROACC" => {
-                    self.apply_zeroacc(
-                        tensix_field(instruction, "Mode"),
-                        tensix_field(instruction, "UseDst32b"),
-                        tensix_field(instruction, "Imm10"),
-                        at,
-                    );
+                    self.apply_zeroacc(tensix_field(instruction, "Mode"), tensix_field(instruction, "UseDst32b"), tensix_field(instruction, "Imm10"), at);
                 }
                 "MVMUL" => {
                     let carried = self.thr.get(&1).copied();
@@ -993,10 +1007,7 @@ impl Shadow {
                         " base NEVER-WRITTEN".into()
                     }
                 };
-                let note = format!(
-                    "unp{unit}->{dst} bank{bank} ctx{ctx} base={byte} (cfg{base_idx}={}){wrote} dvalid++",
-                    self.cfg_word(base_idx)
-                );
+                let note = format!("unp{unit}->{dst} bank{bank} ctx{ctx} base={byte} (cfg{base_idx}={}){wrote} dvalid++", self.cfg_word(base_idx));
                 if unit < 2 {
                     self.unp_bank[unit] ^= 1;
                 }
@@ -1053,13 +1064,7 @@ impl Shadow {
             "SETRWC" => {
                 let fa = f("FlipSrcA");
                 let fb = f("FlipSrcB");
-                let note = format!(
-                    "rwc reset A={} B={} D={} fid={} flipA={fa} flipB={fb}",
-                    f("SrcAVal"),
-                    f("SrcBVal"),
-                    f("DstVal"),
-                    f("Fidelity")
-                );
+                let note = format!("rwc reset A={} B={} D={} fid={} flipA={fa} flipB={fb}", f("SrcAVal"), f("SrcBVal"), f("DstVal"), f("Fidelity"));
                 if fa != 0 {
                     self.mat_bank[0] ^= 1;
                 }
@@ -1133,12 +1138,26 @@ impl Shadow {
             "SETADCXX" | "SETADCZW" | "SETADCXY" | "SETADC" => "adc counters".into(),
             "ZEROACC" => {
                 self.apply_zeroacc(f("Mode"), f("UseDst32b"), f("Imm10"), at);
-                format!(
-                    "zero Dst slots cleared (mode {} use32b={} imm10={})",
-                    f("Mode"),
-                    f("UseDst32b"),
-                    f("Imm10")
-                )
+                format!("zero Dst slots cleared (mode {} use32b={} imm10={})", f("Mode"), f("UseDst32b"), f("Imm10"))
+            }
+            "SFPLOADI" => {
+                let vd = (f("VD") as usize).min(31);
+                self.lane_zero[vd] = f("Imm16") == 0;
+                String::new()
+            }
+            "SFPSTORE" => {
+                let vd = (f("VD") as usize).min(31);
+                if self.lane_zero[vd] {
+                    // The acc-fill sweep: a zero lane constant stored over a
+                    // whole slot clears it, exactly as ZEROACC would.
+                    let slot = (f("Imm10") / 64) as usize;
+                    if slot < 16 {
+                        self.dst_zeroed[slot] = true;
+                        self.dst_zeroed_at[slot] = Some(at);
+                        return format!("zero-fill sweep clears slot {slot}");
+                    }
+                }
+                String::new()
             }
             "ZEROSRC" => "zero Src banks".into(),
             _ => String::new(),
@@ -1154,6 +1173,7 @@ impl fmt::Display for Stream {
             return Ok(());
         }
         let mut shadow = Shadow::default();
+        shadow.saved_regs = self.saved.clone();
         for (at, elem) in self.rendered().iter().enumerate() {
             write!(f, "{at:4}: ")?;
             if let Elem::Riscv(word) = elem {
@@ -1209,8 +1229,8 @@ impl fmt::Display for Stream {
 
 /// The RISC-V registers a role program may name, by number.
 const REGS: [&str; 32] = [
-    "zero", "ra", "sp", "gp", "tp", "t0", "t1", "t2", "s0", "s1", "a0", "a1", "a2", "a3", "a4", "a5", "a6", "a7", "s2", "s3",
-    "s4", "s5", "s6", "s7", "s8", "s9", "s10", "s11", "t3", "t4", "t5", "t6",
+    "zero", "ra", "sp", "gp", "tp", "t0", "t1", "t2", "s0", "s1", "a0", "a1", "a2", "a3", "a4", "a5", "a6", "a7", "s2", "s3", "s4", "s5", "s6", "s7", "s8",
+    "s9", "s10", "s11", "t3", "t4", "t5", "t6",
 ];
 
 fn reg(n: u32) -> &'static str {
@@ -1235,14 +1255,8 @@ pub fn riscv(word: u32, at: usize) -> String {
     let funct7 = word >> 25;
     let i_imm = sext(word >> 20, 12);
     let s_imm = sext(((word >> 25) << 5) | ((word >> 7) & 31), 12);
-    let b_imm = sext(
-        (((word >> 31) & 1) << 12) | (((word >> 7) & 1) << 11) | (((word >> 25) & 0x3f) << 5) | (((word >> 8) & 0xf) << 1),
-        13,
-    );
-    let j_imm = sext(
-        (((word >> 31) & 1) << 20) | (((word >> 12) & 0xff) << 12) | (((word >> 20) & 1) << 11) | (((word >> 21) & 0x3ff) << 1),
-        21,
-    );
+    let b_imm = sext((((word >> 31) & 1) << 12) | (((word >> 7) & 1) << 11) | (((word >> 25) & 0x3f) << 5) | (((word >> 8) & 0xf) << 1), 13);
+    let j_imm = sext((((word >> 31) & 1) << 20) | (((word >> 12) & 0xff) << 12) | (((word >> 20) & 1) << 11) | (((word >> 21) & 0x3ff) << 1), 21);
     let target = |bytes: i32| at as i64 + i64::from(bytes) / 4;
     match opcode {
         0x37 => format!("lui    {}, {:#x}", reg(rd), word & 0xffff_f000),

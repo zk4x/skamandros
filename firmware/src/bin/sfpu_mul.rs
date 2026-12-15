@@ -11,15 +11,15 @@
 #![no_main]
 
 use tt_firmware::cfg::write_config_field;
+use tt_firmware::tensix::RiscvT1;
 use tt_firmware::tensix::{push, read_dst32, wait_for_coprocessor};
 use tt_firmware::{fail, finish, l1_read32, publish, spin};
-use tt_isa::arch::blackhole::backend;
 use tt_isa::arch::Arch;
-use tt_isa::cfg::ConfigBank;
 use tt_isa::arch::blackhole::Blackhole;
+use tt_isa::arch::blackhole::backend;
 use tt_isa::arch::blackhole::mailbox::{self, panic_code};
 use tt_isa::arch::blackhole::sfpu::{self, dst32_address, store_format};
-use tt_firmware::tensix::RiscvT1;
+use tt_isa::cfg::ConfigBank;
 use tt_isa::tensix::{TensixThread, Thread1};
 
 /// Which core this image is loaded onto, and which Tensix thread it therefore
@@ -97,15 +97,9 @@ pub extern "Rust" fn firmware_main() -> ! {
 
     // Build the program first. Every encoding is checked, and a bad one fails
     // loudly here rather than being pushed and silently misexecuting.
-    let Ok(load_a) = sfpu::load_f32(0, a) else {
-        fail(panic_code::EXPLICIT)
-    };
-    let Ok(load_b) = sfpu::load_f32(1, b) else {
-        fail(panic_code::EXPLICIT)
-    };
-    let Ok(multiply) = sfpu::mul(0, 1, 2) else {
-        fail(panic_code::EXPLICIT)
-    };
+    let Ok(load_a) = sfpu::load_f32(0, a) else { fail(panic_code::EXPLICIT) };
+    let Ok(load_b) = sfpu::load_f32(1, b) else { fail(panic_code::EXPLICIT) };
+    let Ok(multiply) = sfpu::mul(0, 1, 2) else { fail(panic_code::EXPLICIT) };
     let Ok(store) = sfpu::store(2, store_format::FP32, 0, 0) else {
         fail(panic_code::EXPLICIT)
     };

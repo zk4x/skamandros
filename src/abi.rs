@@ -162,11 +162,9 @@ pub unsafe extern "C" fn ttModuleUnload(module: *mut ttModule, err: *mut *mut c_
     }
     match modules().remove(&(module as usize)) {
         Some(_) => ttStatus::TT_OK,
-        None => fail_reason(
-            ttStatus::TT_ERROR_MODULE,
-            err,
-            &format!("ttModuleUnload: {module:p} is not a live module (already unloaded or not from this library)"),
-        ),
+        None => {
+            fail_reason(ttStatus::TT_ERROR_MODULE, err, &format!("ttModuleUnload: {module:p} is not a live module (already unloaded or not from this library)"))
+        }
     }
 }
 
@@ -264,11 +262,7 @@ pub unsafe extern "C" fn ttMemAlloc(bytes: usize, page: usize, addr: *mut u64, e
     }
     unsafe { *addr = 0 };
     if bytes == 0 || page == 0 {
-        return fail_reason(
-            ttStatus::TT_ERROR_ARGUMENT,
-            err,
-            &format!("ttMemAlloc: bytes {bytes} and page {page} must both be non-zero"),
-        );
+        return fail_reason(ttStatus::TT_ERROR_ARGUMENT, err, &format!("ttMemAlloc: bytes {bytes} and page {page} must both be non-zero"));
     }
     match runtime::alloc(bytes, page) {
         Ok(at) => {
@@ -365,11 +359,7 @@ pub unsafe extern "C" fn ttLaunch(module: *mut ttModule, params: *const u64, npa
     };
     let modules = modules();
     let Some(m) = lookup_module(&modules, module) else {
-        return fail_reason(
-            ttStatus::TT_ERROR_MODULE,
-            err,
-            &format!("ttLaunch: {module:p} is not a live module (already unloaded or not from this library)"),
-        );
+        return fail_reason(ttStatus::TT_ERROR_MODULE, err, &format!("ttLaunch: {module:p} is not a live module (already unloaded or not from this library)"));
     };
     // The count is the caller's contract, not the device's business: refuse it
     // before anything is touched.
@@ -528,11 +518,7 @@ pub unsafe extern "C" fn ttEnqueueLaunch(
         return fail_reason(ttStatus::TT_ERROR_ARGUMENT, err, "ttEnqueueLaunch: module is null");
     }
     if (params.is_null() && nparams != 0) || (wait.is_null() && nwait != 0) || event_out.is_null() {
-        return fail_reason(
-            ttStatus::TT_ERROR_ARGUMENT,
-            err,
-            "ttEnqueueLaunch: a null pointer with a non-zero count, or a null event_out",
-        );
+        return fail_reason(ttStatus::TT_ERROR_ARGUMENT, err, "ttEnqueueLaunch: a null pointer with a non-zero count, or a null event_out");
     }
     let addresses = if nparams == 0 {
         &[][..]
@@ -559,11 +545,7 @@ pub unsafe extern "C" fn ttEnqueueLaunch(
         return fail_reason(
             ttStatus::TT_ERROR_ARGUMENT,
             err,
-            &format!(
-                "ttEnqueueLaunch: the program declares {} parameters, the launch passed {}",
-                m.params.len(),
-                addresses.len()
-            ),
+            &format!("ttEnqueueLaunch: the program declares {} parameters, the launch passed {}", m.params.len(), addresses.len()),
         );
     }
     // The same capacity contract as `ttLaunch`: the enqueue path must not be a

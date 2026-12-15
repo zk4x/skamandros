@@ -10,16 +10,16 @@
 //! parameters, so `PushesTo` still rules out the pairings that hang.
 
 use crate::cfg::write_config_field;
+use crate::tensix::PushesTo;
 use crate::tensix::{load_mop_config, push_word, read_dst32, wait_for_coprocessor};
 use crate::{fail, finish, l1_read32, l1_write32, publish, spin};
-use tt_isa::cfg::ConfigBank;
+use tt_isa::arch::Arch;
+use tt_isa::arch::blackhole::Blackhole;
 use tt_isa::arch::blackhole::mailbox::guard::{self, Guard};
 use tt_isa::arch::blackhole::mailbox::launch::{self, Mailbox};
 use tt_isa::arch::blackhole::mailbox::{self, panic_code, status};
 use tt_isa::arch::blackhole::sfpu::dst32_address;
-use crate::tensix::PushesTo;
-use tt_isa::arch::Arch;
-use tt_isa::arch::blackhole::Blackhole;
+use tt_isa::cfg::ConfigBank;
 use tt_isa::tensix::TensixThread;
 
 pub fn run<Riscv, Thread>() -> !
@@ -105,9 +105,7 @@ pub fn run_exec(mb: Mailbox, icache_mask: u32) -> ! {
             // error path and any ack that outlived it.
             if dispatch {
                 crate::dispatch::phase(1);
-                if let Some(txn) = tt_isa::arch::blackhole::noc::niu::TxnId::new(
-                    tt_isa::arch::blackhole::dm::TXN_DOWNLOAD,
-                ) {
+                if let Some(txn) = tt_isa::arch::blackhole::noc::niu::TxnId::new(tt_isa::arch::blackhole::dm::TXN_DOWNLOAD) {
                     crate::noc::wait(txn);
                 }
             }
@@ -162,12 +160,7 @@ pub fn run_exec(mb: Mailbox, icache_mask: u32) -> ! {
             let runs_own = !dispatch || enables & launch::ENABLE_B != 0;
             if runs_own {
                 let bytes = u64::from(words) * 4;
-                if program == 0
-                    || program % 16 != 0
-                    || words == 0
-                    || words > mailbox::MAX_WORDS
-                    || !tt_isa::arch::blackhole::l1::program_fits(program, bytes)
-                {
+                if program == 0 || program % 16 != 0 || words == 0 || words > mailbox::MAX_WORDS || !tt_isa::arch::blackhole::l1::program_fits(program, bytes) {
                     fail_in(mb, mailbox::panic_code::EXPLICIT);
                 }
             }
@@ -205,12 +198,7 @@ pub fn run_exec(mb: Mailbox, icache_mask: u32) -> ! {
             } else if icache_mask != 0 {
                 // SAFETY: the range was checked above, and the host published
                 // the words before writing this generation.
-                unsafe {
-                    crate::ttinsn::invalidate_icache(
-                        program + 4 * (u64::from(words) - 1),
-                        icache_mask,
-                    )
-                };
+                unsafe { crate::ttinsn::invalidate_icache(program + 4 * (u64::from(words) - 1), icache_mask) };
             }
             if runs_own {
                 if dispatch {
@@ -276,9 +264,7 @@ pub fn run_exec(mb: Mailbox, icache_mask: u32) -> ! {
             // left there, which it would read as a filled slot. A worker is
             // woken by the fan-out's generation, never by the ring.
             if dispatch && !crate::dispatch::is_worker(mb) && crate::dispatch::ring_active(mb) {
-                if let Some((next_slot, next_generation)) =
-                    crate::dispatch::ring_next(mb, generation)
-                {
+                if let Some((next_slot, next_generation)) = crate::dispatch::ring_next(mb, generation) {
                     slot = next_slot;
                     generation = next_generation;
                     // The slot carries the module it belongs to; make it this
@@ -351,40 +337,20 @@ fn service_downloads() {
                 *word = unsafe { l1_read32(at + 4 * k as u64) };
             }
             match Entry::decode(usable, words) {
-                Ok(Entry::Move {
-                    descriptor: descriptor @ Descriptor { op: op::READ, .. },
-                    transform: Transform::None,
-                }) => {
+                Ok(Entry::Move { descriptor: descriptor @ Descriptor { op: op::READ, .. }, transform: Transform::None }) => {
                     // SAFETY: `Entry::decode` checked the range is inside the
                     // channel and the destination inside L1.
-                    let Ok(mv) = DramMove::new(descriptor.range, descriptor.l1, false, me, txn, Niu::Noc0)
-                    else {
+                    let Ok(mv) = DramMove::new(descriptor.range, descriptor.l1, false, me, txn, Niu::Noc0) else {
                         code = dm::error::ALIGNMENT;
                         break 'entries;
                     };
                     for r in mv.words() {
-                        crate::noc::issue_dram_on::<false>(
-                            r.targ, r.targ_hi, r.ret, r.ret_hi, r.tag, r.ctrl, r.len, txn,
-                        );
+                        crate::noc::issue_dram_on::<false>(r.targ, r.targ_hi, r.ret, r.ret_hi, r.tag, r.ctrl, r.len, txn);
                         reads_issued += 1;
                     }
                 }
-                Ok(Entry::Host {
-                    write: true,
-                    host_lo,
-                    host_hi,
-                    l1,
-                    len,
-                }) => {
-                    let mv = HostMove {
-                        host_lo,
-                        host_hi,
-                        l1,
-                        len,
-                        write: true,
-                        me,
-                        txn,
-                    };
+                Ok(Entry::Host { write: true, host_lo, host_hi, l1, len }) => {
+                    let mv = HostMove { host_lo, host_hi, l1, len, write: true, me, txn };
                     for r in mv.words() {
                         crate::noc::issue_host(r, txn);
                     }
@@ -452,7 +418,6 @@ fn join(mb: Mailbox, generation: u32, enables: u32) {
     }
 }
 
-
 /// Stop, having said why in `mb` as well as in the single-core mailbox the
 /// panic path always uses.
 pub(crate) fn fail_in(mb: Mailbox, code: u32) -> ! {
@@ -475,12 +440,7 @@ fn trace(on: bool, thread: u32, event: u32) {
     if on {
         // SAFETY: a documented, aligned timestamper register; a store has no
         // effect beyond appending the event.
-        unsafe {
-            l1_write32(
-                crate::hw::TIMESTAMP,
-                crate::hw::event_128(mailbox::trace::token(thread, event)),
-            )
-        };
+        unsafe { l1_write32(crate::hw::TIMESTAMP, crate::hw::event_128(mailbox::trace::token(thread, event))) };
     }
 }
 
@@ -592,22 +552,11 @@ fn guard_armed(mb: Mailbox) -> bool {
 
 /// Read and check an armed run's parameters and clear what a previous run could
 /// have left that would read as this program's completion.
-fn guard_begin(
-    mb: Mailbox,
-    streamed: bool,
-    looped: bool,
-    dump_rows: u32,
-    program_len: u32,
-) -> GuardRun {
+fn guard_begin(mb: Mailbox, streamed: bool, looped: bool, dump_rows: u32, program_len: u32) -> GuardRun {
     let g = Guard::of(mb);
     // SAFETY: fixed aligned words of this role's guard block.
     let run = unsafe {
-        GuardRun {
-            deadline: l1_read32(g.deadline()),
-            grace: l1_read32(g.grace()),
-            complete: l1_read32(g.complete_semaphore()),
-            mode: l1_read32(g.mode()),
-        }
+        GuardRun { deadline: l1_read32(g.deadline()), grace: l1_read32(g.grace()), complete: l1_read32(g.complete_semaphore()), mode: l1_read32(g.mode()) }
     };
     if streamed
         || looped
@@ -675,8 +624,8 @@ fn show(g: Guard, snapshot: u32, shown: &mut u32) {
 /// (divergence row 71). The running total is written to [`Guard::polls`] every
 /// 16 polls, so a host that sees it frozen knows the loop is not turning.
 fn guard_wait(mb: Mailbox, run: &GuardRun) {
-    use guard::{stage, PollMode};
     use crate::hw::SEMAPHORE_ACCESS;
+    use guard::{PollMode, stage};
     let g = Guard::of(mb);
     crumb(g, stage::POLL_ENTERED);
     let complete = run.complete as u64;
@@ -886,19 +835,13 @@ where
     // at build time by `Riscv`/`Thread` above. A mismatch means the host started
     // this image somewhere it did not intend, which would otherwise show up as a
     // wrong result from a correctly-executed program.
-    if thread != Thread::INDEX
-        || program_len > mailbox::MAX_WORDS
-        || dump_rows > mailbox::DUMP_MAX_ROWS
-    {
+    if thread != Thread::INDEX || program_len > mailbox::MAX_WORDS || dump_rows > mailbox::DUMP_MAX_ROWS {
         fail_in(mb, panic_code::EXPLICIT);
     }
     // The program (`mailbox::PROGRAM_ADDR`) must lie above the system block,
     // so a stale or corrupt address cannot push firmware or a mailbox. There is
     // no slot fallback: the launch message names the text, it does not carry it.
-    if program_addr == 0
-        || program_addr % 16 != 0
-        || !tt_isa::arch::blackhole::l1::program_fits(program_addr, program_len as u64 * 4)
-    {
+    if program_addr == 0 || program_addr % 16 != 0 || !tt_isa::arch::blackhole::l1::program_fits(program_addr, program_len as u64 * 4) {
         fail_in(mb, panic_code::EXPLICIT);
     }
     let program = program_addr;
@@ -958,19 +901,11 @@ where
     // bad table would push whatever L1 holds.
     let (code, code_len, n) = if looped {
         // SAFETY: the program's first word, inside its checked extent.
-        let n = if program_len == 0 {
-            u32::MAX
-        } else {
-            unsafe { l1_read32(program) }
-        };
+        let n = if program_len == 0 { u32::MAX } else { unsafe { l1_read32(program) } };
         if n as usize > mailbox::loops::MAX || n + 1 > program_len {
             fail_in(mb, panic_code::EXPLICIT);
         }
-        (
-            program + 4 * (1 + n as u64),
-            program_len - 1 - n,
-            n as usize,
-        )
+        (program + 4 * (1 + n as u64), program_len - 1 - n, n as usize)
     } else {
         (program, program_len, 0)
     };
@@ -1004,12 +939,7 @@ where
 
     trace(tracing, Thread::INDEX, mailbox::trace::START);
     {
-        let mut push = Pusher::<Riscv, Thread> {
-            program: code,
-            push_window,
-            until_drain: push_window,
-            _p: core::marker::PhantomData,
-        };
+        let mut push = Pusher::<Riscv, Thread> { program: code, push_window, until_drain: push_window, _p: core::marker::PhantomData };
         push.span(push.start(code_len), code_len, &loops[..n]);
     }
 
@@ -1043,12 +973,7 @@ where
     program_len
 }
 
-fn push_body<Riscv, Thread>(
-    address: u32,
-    length: u32,
-    push_window: u32,
-    last_traced: bool,
-) -> Result<(), u32>
+fn push_body<Riscv, Thread>(address: u32, length: u32, push_window: u32, last_traced: bool) -> Result<(), u32>
 where
     Thread: TensixThread,
     Riscv: PushesTo<Thread>,
@@ -1063,19 +988,11 @@ where
     }
     let words = length & !mailbox::loops::LOOPED;
     let read = |offset| unsafe { l1_read32(address as u64 + offset * 4) };
-    let count = if length & mailbox::loops::LOOPED != 0 {
-        read(0)
-    } else {
-        0
-    };
+    let count = if length & mailbox::loops::LOOPED != 0 { read(0) } else { 0 };
     if count as usize > mailbox::loops::MAX || (count != 0 && count + 1 > words) {
         return Err(dm::error::PROGRAM);
     }
-    let prefix = if length & mailbox::loops::LOOPED != 0 {
-        count + 1
-    } else {
-        0
-    };
+    let prefix = if length & mailbox::loops::LOOPED != 0 { count + 1 } else { 0 };
     if prefix > words {
         return Err(dm::error::PROGRAM);
     }
@@ -1095,12 +1012,8 @@ where
             }
             let end = current.0 + current.1;
             let other_end = other.0 + other.1;
-            let inside = other.0 <= current.0
-                && end <= other_end
-                && (current.0, end) != (other.0, other_end);
-            let outside = current.0 <= other.0
-                && other_end <= end
-                && (current.0, end) != (other.0, other_end);
+            let inside = other.0 <= current.0 && end <= other_end && (current.0, end) != (other.0, other_end);
+            let outside = current.0 <= other.0 && other_end <= end && (current.0, end) != (other.0, other_end);
             if !(end <= other.0 || other_end <= current.0 || inside || outside) {
                 return Err(dm::error::PROGRAM);
             }
@@ -1112,24 +1025,15 @@ where
             return Err(dm::error::PROGRAM);
         }
     }
-    let mut push = Pusher::<Riscv, Thread> {
-        program: address as u64 + prefix as u64 * 4,
-        push_window,
-        until_drain: push_window,
-        _p: core::marker::PhantomData,
-    };
+    let mut push =
+        Pusher::<Riscv, Thread> { program: address as u64 + prefix as u64 * 4, push_window, until_drain: push_window, _p: core::marker::PhantomData };
     push.span(push.start(code_len), code_len, &loops[..count as usize]);
     trace(last_traced, Thread::INDEX, mailbox::trace::PUSHED);
     wait_for_coprocessor();
     Ok(())
 }
 
-fn run_stream<Riscv, Thread>(
-    program: u64,
-    words: u32,
-    push_window: u32,
-    tracing: bool,
-) -> Result<(), u32>
+fn run_stream<Riscv, Thread>(program: u64, words: u32, push_window: u32, tracing: bool) -> Result<(), u32>
 where
     Thread: TensixThread,
     Riscv: PushesTo<Thread>,
@@ -1142,21 +1046,13 @@ where
     }
     let count = read(1);
     let capacity = read(2);
-    if count == 0
-        || count > (words - 4) / dataflow::STEP_WORDS
-        || words != 4 + count * dataflow::STEP_WORDS
-        || capacity == 0
-        || capacity >= 0x8000
-    {
+    if count == 0 || count > (words - 4) / dataflow::STEP_WORDS || words != 4 + count * dataflow::STEP_WORDS || capacity == 0 || capacity >= 0x8000 {
         return Err(dm::error::PROGRAM);
     }
     for index in 0..count {
         let offset = 4 + index as u64 * dataflow::STEP_WORDS as u64;
         let (address, length) = (read(offset), read(offset + 1));
-        if !(address == 0 && length == 0 || dataflow::program(address, length))
-            || read(offset + 2) != 0
-            || read(offset + 3) != 0
-        {
+        if !(address == 0 && length == 0 || dataflow::program(address, length)) || read(offset + 2) != 0 || read(offset + 3) != 0 {
             return Err(dm::error::PROGRAM);
         }
     }
@@ -1170,12 +1066,7 @@ where
             crate::dataflow::buffer(Stream::Output, Action::Reserve, capacity, Endpoint::Pack, 3)?;
         }
         let offset = 4 + index as u64 * dataflow::STEP_WORDS as u64;
-        push_body::<Riscv, Thread>(
-            read(offset),
-            read(offset + 1),
-            push_window,
-            tracing && index + 1 == count,
-        )?;
+        push_body::<Riscv, Thread>(read(offset), read(offset + 1), push_window, tracing && index + 1 == count)?;
         if Thread::INDEX == 0 {
             crate::dataflow::buffer(Stream::Input, Action::Pop, capacity, Endpoint::Unpack, 1)?;
         }
@@ -1230,11 +1121,7 @@ where
         // seed field is written, and the fence follows before anything
         // dependent on it is pushed.
         unsafe {
-            core::ptr::write_volatile(
-                tt_isa::cfg::blackhole::global::PRNG_SEED_Seed_Val.riscv_address(ConfigBank::Bank0)
-                    as *mut u32,
-                seed,
-            );
+            core::ptr::write_volatile(tt_isa::cfg::blackhole::global::PRNG_SEED_Seed_Val.riscv_address(ConfigBank::Bank0) as *mut u32, seed);
         }
         publish();
         for _ in 0..SEED_SETTLE_NOPS {
@@ -1283,8 +1170,7 @@ where
                 let at = self.program + (i as u64) * 4;
                 // SAFETY: sixteen words inside the staged program, whose length
                 // was checked by the caller.
-                let w: [u32; 16] =
-                    core::array::from_fn(|k| unsafe { l1_read32(at + 4 * k as u64) });
+                let w: [u32; 16] = core::array::from_fn(|k| unsafe { l1_read32(at + 4 * k as u64) });
                 for word in w {
                     // SAFETY: as the loop below.
                     unsafe { push_word::<Riscv, Thread>(word) }

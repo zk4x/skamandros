@@ -443,10 +443,8 @@ fn build_group(
 /// again, as many times as it takes.
 fn allocate_body(m: &mut Kernel, body: &mut Vec<Op>, dtype: DType) -> Result<(), ttStatus> {
     loop {
-        let regs: Vec<Vec<(u16, bool, bool)>> = body
-            .iter()
-            .map(|op| op.lreg_params().into_iter().map(|(lreg, use_)| (lreg.0, use_.reads(), use_.writes())).collect())
-            .collect();
+        let regs: Vec<Vec<(u16, bool, bool)>> =
+            body.iter().map(|op| op.lreg_params().into_iter().map(|(lreg, use_)| (lreg.0, use_.reads(), use_.writes())).collect()).collect();
         if let Some(assign) = linear_scan(&regs, usize::from(LREGS)) {
             let mut rename: BTreeMap<LRegId, LRegId> = BTreeMap::new();
             for (name, slot) in assign {
@@ -506,8 +504,7 @@ fn mask_states(body: &[Op]) -> (Vec<bool>, Vec<bool>) {
 /// is exact because a row body is one block.
 fn linear_scan(body: &[Vec<(u16, bool, bool)>], budget: usize) -> Option<BTreeMap<u16, u8>> {
     let (def, last) = live_ranges(body);
-    let mut order: Vec<(u16, i64, i64)> =
-        last.iter().filter(|(name, _)| **name >= VIRTUAL).map(|(&name, &end)| (name, def[&name], end)).collect();
+    let mut order: Vec<(u16, i64, i64)> = last.iter().filter(|(name, _)| **name >= VIRTUAL).map(|(&name, &end)| (name, def[&name], end)).collect();
     order.sort_by_key(|&(name, start, _)| (start, name));
     let mut assign: BTreeMap<u16, u8> = BTreeMap::new();
     let mut active: Vec<(u16, u8, i64)> = Vec::new();
@@ -559,12 +556,7 @@ fn live_ranges(body: &[Vec<(u16, bool, bool)>]) -> (BTreeMap<u16, i64>, BTreeMap
 /// before the run and a reload point (also full) before its next use. The
 /// widest window wins, because one store and one reload then cover the whole
 /// run instead of one reload per use.
-fn split_at_pressure(
-    body: &[Vec<(u16, bool, bool)>],
-    before: &[bool],
-    after: &[bool],
-    budget: usize,
-) -> Option<(u16, usize, usize)> {
+fn split_at_pressure(body: &[Vec<(u16, bool, bool)>], before: &[bool], after: &[bool], budget: usize) -> Option<(u16, usize, usize)> {
     let (def, last) = live_ranges(body);
     let names: Vec<u16> = last.keys().copied().filter(|name| *name >= VIRTUAL).collect();
     let counts: Vec<usize> = (0..body.len())
@@ -621,10 +613,7 @@ fn split_at_pressure(
 
 /// One register's live range over the machine order: the first op that writes
 /// it and the last op that touches it.
-fn ranges<Id: Copy + Ord + std::hash::Hash>(
-    m: &Kernel,
-    mut touched: impl FnMut(&Op) -> Vec<(Id, bool)>,
-) -> BTreeMap<Id, (usize, usize)> {
+fn ranges<Id: Copy + Ord + std::hash::Hash>(m: &Kernel, mut touched: impl FnMut(&Op) -> Vec<(Id, bool)>) -> BTreeMap<Id, (usize, usize)> {
     let mut live: BTreeMap<Id, (usize, usize)> = BTreeMap::new();
     for (at, (_, op)) in m.iter().enumerate() {
         for (id, _write) in touched(op) {
@@ -649,11 +638,7 @@ fn dst_touches(op: &Op) -> Vec<(DstId, bool)> {
         // with the block; the clear itself is a write of the whole half.
         Op::ZeroaccHalf { reg } => vec![(reg, true)],
         Op::Mvmul { reg, .. } => vec![(reg, true)],
-        Op::Elw { reg, .. }
-        | Op::Gapool { reg, .. }
-        | Op::Gmpool { reg, .. }
-        | Op::Mova2d { reg, .. }
-        | Op::Movb2d { reg, .. } => vec![(reg, true)],
+        Op::Elw { reg, .. } | Op::Gapool { reg, .. } | Op::Gmpool { reg, .. } | Op::Mova2d { reg, .. } | Op::Movb2d { reg, .. } => vec![(reg, true)],
         Op::Movd2b { reg, .. } => vec![(reg, false)],
         Op::SetPackOffset { reg, .. } => vec![(reg, false)],
         _ => Vec::new(),
@@ -818,10 +803,7 @@ fn alloc_dsts_inner(m: &mut Kernel) -> Result<(), ttStatus> {
         // extended range already covers the loop.
         let l1_semaphore = outermost(segment);
         if l1_semaphore != segment {
-            let slot = slot_of
-                .get(&l1_semaphore)
-                .copied()
-                .ok_or_else(|| crate::status::internal_bug("alloc: a carried `DstId` has no slot"))?;
+            let slot = slot_of.get(&l1_semaphore).copied().ok_or_else(|| crate::status::internal_bug("alloc: a carried `DstId` has no slot"))?;
             slot_of.insert(segment, slot);
             continue;
         }
@@ -866,8 +848,7 @@ fn alloc_dsts_inner(m: &mut Kernel) -> Result<(), ttStatus> {
         let op = m.at_mut(ids[at]);
         let mut rename: BTreeMap<DstId, DstId> = BTreeMap::new();
         for r in slot_refs {
-            let to =
-                slot_of.get(&r.segment).copied().ok_or_else(|| crate::status::internal_bug("alloc: a `DstId` has no segment"))?;
+            let to = slot_of.get(&r.segment).copied().ok_or_else(|| crate::status::internal_bug("alloc: a `DstId` has no segment"))?;
             rename.insert(r.reg, to);
         }
         rewrite_dsts(op, &rename);
@@ -915,10 +896,7 @@ fn alloc_dsts_inner(m: &mut Kernel) -> Result<(), ttStatus> {
                     continue;
                 }
                 found[r] = true;
-                let slot = slot_of
-                    .get(segment)
-                    .copied()
-                    .ok_or_else(|| crate::status::internal_bug("alloc: a section names an unallocated `DstId`"))?;
+                let slot = slot_of.get(segment).copied().ok_or_else(|| crate::status::internal_bug("alloc: a section names an unallocated `DstId`"))?;
                 spans.push((seg.first, seg.last, slot));
             }
         }
@@ -983,12 +961,7 @@ fn dst_segments(m: &Kernel, recorded: &[bool]) -> (BTreeMap<usize, Segment>, Vec
     let mut read_since_write: BTreeSet<DstId> = BTreeSet::new();
     let mut next = 0usize;
     let mut refs: Vec<Vec<DstRef>> = Vec::with_capacity(m.len());
-    let open = |segments: &mut BTreeMap<usize, Segment>,
-                current: &mut BTreeMap<DstId, usize>,
-                next: &mut usize,
-                reg: DstId,
-                at: usize|
-     -> usize {
+    let open = |segments: &mut BTreeMap<usize, Segment>, current: &mut BTreeMap<DstId, usize>, next: &mut usize, reg: DstId, at: usize| -> usize {
         let segment = *next;
         *next += 1;
         segments.insert(segment, Segment { reg, first: at, last: at });
@@ -1023,8 +996,7 @@ fn dst_segments(m: &Kernel, recorded: &[bool]) -> (BTreeMap<usize, Segment>, Vec
         // exactly that split inside a loop body (transpose reads `dst0`, writes
         // `dst1`): the tile's left half stayed exact and its right faces came
         // back as another stage's value (`NOTES.md` (29o-44)).
-        let in_place =
-            matches!(op, Op::Mvmul { .. } | Op::Gapool { .. } | Op::Gmpool { .. } | Op::Movb2d { .. } | Op::Mova2d { .. });
+        let in_place = matches!(op, Op::Mvmul { .. } | Op::Gapool { .. } | Op::Gmpool { .. } | Op::Movb2d { .. } | Op::Mova2d { .. });
         let touches: Vec<(DstId, bool)> = match *op {
             Op::ZeroaccHalf { reg } => {
                 // The clear owns the whole section of its named slot, not only
@@ -1216,10 +1188,7 @@ fn plan_cbs_of(m: &mut Kernel, data_base: u32) -> Result<(), ttStatus> {
     // a receiver can name its sender's.
     let mcast = end.div_ceil(ALIGN) * ALIGN;
     let sites = u32::try_from(m.mcast.len()).map_err(|_| ttStatus::TT_ERROR_L1_OVERFLOW)?;
-    let mcast_end = sites
-        .checked_mul(crate::kernel::McastSite::BYTES)
-        .and_then(|bytes| mcast.checked_add(bytes))
-        .ok_or(ttStatus::TT_ERROR_L1_OVERFLOW)?;
+    let mcast_end = sites.checked_mul(crate::kernel::McastSite::BYTES).and_then(|bytes| mcast.checked_add(bytes)).ok_or(ttStatus::TT_ERROR_L1_OVERFLOW)?;
     if u64::from(mcast_end) > tt_isa::arch::blackhole::l1::DATA.end {
         let _ = (mcast, mcast_end);
         eprintln!("libskamandros: mcast sites end at {mcast_end}, past L1");
@@ -1264,10 +1233,7 @@ fn plan_cbs_of(m: &mut Kernel, data_base: u32) -> Result<(), ttStatus> {
     // `plan_end`, and the staging would land on it; this is the cross-check.
     debug_assert_eq!(plan_end(m), l1_end, "the L1-semaphore l1_semaphore is the last region `plan_cbs` places");
     for (k, (_, info)) in infos.iter_mut().enumerate() {
-        let stride = u32::try_from(k)
-            .ok()
-            .and_then(|k| crate::riscv::cb::STRIDE.checked_mul(k))
-            .ok_or(ttStatus::TT_ERROR_TOO_MANY_PARAMETERS)?;
+        let stride = u32::try_from(k).ok().and_then(|k| crate::riscv::cb::STRIDE.checked_mul(k)).ok_or(ttStatus::TT_ERROR_TOO_MANY_PARAMETERS)?;
         info.iface_entry = iface.checked_add(stride).ok_or(ttStatus::TT_ERROR_L1_OVERFLOW)?;
     }
     let _ = count;

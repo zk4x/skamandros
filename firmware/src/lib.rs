@@ -242,15 +242,15 @@ fn panic(info: &PanicInfo) -> ! {
 
 /// Pushing Tensix instructions from a baby RISC-V core.
 pub mod corpus;
-pub mod dispatch;
-pub mod wire;
 pub mod dataflow;
+pub mod dispatch;
 pub mod hw;
 /// Run-time translation of a staged program into looping `.ttinsn` code
 /// (`docs/plans/ttinsn-push-experiment.md`): the role runners call it when a
 /// program's block repeats make the exchange pay, so a loop becomes a branch
 /// instead of the body written out.
 pub mod ttinsn;
+pub mod wire;
 
 pub mod tensix {
     use tt_isa::arch::blackhole::sfpu::Instruction;
@@ -469,12 +469,7 @@ pub mod tensix {
         for (k, &w) in words.iter().enumerate() {
             // SAFETY: the write-only `MopCfg` window of this core's thread;
             // the expander is idle (above).
-            unsafe {
-                core::ptr::write_volatile(
-                    (crate::hw::MOP_CFG_BASE + 4 * k as u64) as *mut u32,
-                    w,
-                )
-            };
+            unsafe { core::ptr::write_volatile((crate::hw::MOP_CFG_BASE + 4 * k as u64) as *mut u32, w) };
         }
         crate::publish();
     }
@@ -552,8 +547,7 @@ pub mod cfg {
     pub unsafe fn read_thread_config(field: ThreadConfigField, thread: u32) -> u16 {
         // The entry is 32 bits wide with the value in the low half; read the word
         // and narrow, rather than issuing a 16-bit load against an MMIO region.
-        let word =
-            unsafe { core::ptr::read_volatile(field.riscv_read_address(thread) as *const u32) };
+        let word = unsafe { core::ptr::read_volatile(field.riscv_read_address(thread) as *const u32) };
         field.extract(word as u16)
     }
 
@@ -587,9 +581,7 @@ pub mod cfg {
 /// NIU: NoC #0's or NoC #1's, named per request.
 pub mod noc {
     use core::ptr::{read_volatile, write_volatile};
-    use tt_isa::arch::blackhole::noc::niu::{
-        self, initiator, Batch, Command, InFlight, Niu, RequestError, TxnId,
-    };
+    use tt_isa::arch::blackhole::noc::niu::{self, Batch, Command, InFlight, Niu, RequestError, TxnId, initiator};
 
     const _: () = assert!(niu::NOC1_BASE <= u32::MAX as u64 && niu::NOC0_BASE < niu::NOC1_BASE);
 
@@ -607,11 +599,7 @@ pub mod noc {
     #[link_section = ".local"]
     static mut IN_FLIGHT: [[InFlight; 16]; 2] = [[InFlight::new(); 16]; 2];
     #[link_section = ".local"]
-    static mut STALLS: Stalls = Stalls {
-        count: 0,
-        cycles: 0,
-        clock: None,
-    };
+    static mut STALLS: Stalls = Stalls { count: 0, cycles: 0, clock: None };
     /// Whether anything has been issued through NoC #1, so `wait` reads its
     /// counters too.
     #[link_section = ".local"]
@@ -660,11 +648,7 @@ pub mod noc {
             // SAFETY: a write-only NIU register; `1 << id` for all sixteen IDs.
             unsafe { write_volatile(reg(niu, niu::CLEAR_OUTSTANDING), 0xFFFF) };
         }
-        *stalls_mut() = Stalls {
-            count: 0,
-            cycles: 0,
-            clock: None,
-        };
+        *stalls_mut() = Stalls { count: 0, cycles: 0, clock: None };
         *noc1_used() = false;
     }
 
@@ -746,16 +730,7 @@ pub mod noc {
     /// `Command::registers` lays them out.
     #[inline(never)]
     #[allow(clippy::too_many_arguments)]
-    pub fn issue_dram_on<const NOC1: bool>(
-        targ: u32,
-        targ_hi: u32,
-        ret: u32,
-        ret_hi: u32,
-        tag: u32,
-        ctrl: u32,
-        len: u32,
-        txn: TxnId,
-    ) {
+    pub fn issue_dram_on<const NOC1: bool>(targ: u32, targ_hi: u32, ret: u32, ret_hi: u32, tag: u32, ctrl: u32, len: u32, txn: TxnId) {
         use initiator::*;
         let niu = if NOC1 { Niu::Noc1 } else { Niu::Noc0 };
         if NOC1 {
@@ -802,10 +777,7 @@ pub mod noc {
     const UNKNOWN: u32 = u32::MAX;
 
     #[link_section = ".local"]
-    static mut READ_PATH: ReadPath = ReadPath {
-        fast: false,
-        key: UNKNOWN,
-    };
+    static mut READ_PATH: ReadPath = ReadPath { fast: false, key: UNKNOWN };
 
     fn read_path() -> &'static mut ReadPath {
         // SAFETY: as `in_flight`.
@@ -838,10 +810,7 @@ pub mod noc {
     /// on: silicon keeps NIU state between programs.
     #[inline(always)]
     pub fn set_read_path(on: bool) {
-        *read_path() = ReadPath {
-            fast: on,
-            key: UNKNOWN,
-        };
+        *read_path() = ReadPath { fast: on, key: UNKNOWN };
     }
 
     /// Wait for room under `txn`'s in-flight cap on NoC #0, as
@@ -875,16 +844,7 @@ pub mod noc {
     /// issue is counted after, and `CMD_CTRL` read back.
     #[inline(never)]
     #[allow(clippy::too_many_arguments)]
-    pub fn issue_read(
-        targ: u32,
-        targ_hi: u32,
-        ret: u32,
-        ret_hi: u32,
-        tag: u32,
-        ctrl: u32,
-        len: u32,
-        txn: TxnId,
-    ) {
+    pub fn issue_read(targ: u32, targ_hi: u32, ret: u32, ret_hi: u32, tag: u32, ctrl: u32, len: u32, txn: TxnId) {
         use initiator::*;
         let niu = Niu::Noc0;
         let p = read_path();
@@ -934,9 +894,7 @@ pub mod noc {
     fn refill_batch(batch: &mut Batch, txn: TxnId) {
         let st = stalls_mut();
         let t0 = st.clock.map_or(0, |c| c());
-        let full = batch.refill(in_flight(Niu::Noc0, txn), fence_initiator_1, || {
-            outstanding(Niu::Noc0, txn)
-        });
+        let full = batch.refill(in_flight(Niu::Noc0, txn), fence_initiator_1, || outstanding(Niu::Noc0, txn));
         if full != 0 {
             st.count = st.count.wrapping_add(1);
             if let Some(c) = st.clock {
@@ -958,26 +916,13 @@ pub mod noc {
         /// Start a run of reads under `txn`'s cap on NoC #0. The read path must be on ([`read_fast`]).
         #[inline(always)]
         pub fn begin(txn: TxnId) -> Self {
-            ReadBatch {
-                batch: Batch::begin(in_flight(Niu::Noc0, txn)),
-                key: read_path().key,
-                txn,
-            }
+            ReadBatch { batch: Batch::begin(in_flight(Niu::Noc0, txn)), key: read_path().key, txn }
         }
 
         /// One request: [`issue_read`]'s, with `tag` and `ctrl` known to the caller.
         #[inline(always)]
         #[allow(clippy::too_many_arguments)]
-        pub fn issue(
-            &mut self,
-            targ: u32,
-            targ_hi: u32,
-            ret: u32,
-            ret_hi: u32,
-            tag: u32,
-            ctrl: u32,
-            len: u32,
-        ) {
+        pub fn issue(&mut self, targ: u32, targ_hi: u32, ret: u32, ret_hi: u32, tag: u32, ctrl: u32, len: u32) {
             use initiator::*;
             let niu = Niu::Noc0;
             if self.batch.full() {

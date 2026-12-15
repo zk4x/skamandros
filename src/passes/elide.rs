@@ -76,11 +76,7 @@ impl Kernel {
                     // value's register shape, and a row/column page's value is a
                     // different register shape from the store's source.
                     let same_dtype = self.dtype(src) == self.dtype(buffer) && self.shape(src) == crate::dtype::RegShape::Tile;
-                    if same_dtype
-                        && load_buffer == buffer
-                        && load_shape == shape
-                        && self.const_i32(load_offset) == Some(store_offset)
-                    {
+                    if same_dtype && load_buffer == buffer && load_shape == shape && self.const_i32(load_offset) == Some(store_offset) {
                         candidates.push((*id, *next, src, buffer));
                     }
                 }

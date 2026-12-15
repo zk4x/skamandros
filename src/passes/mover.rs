@@ -129,10 +129,7 @@ fn page_of(shape: [crate::dtype::Dim; 2], src_only: bool) -> Result<[crate::dtyp
         crate::dtype::RegShape::Row => Ok(if src_only { [32, 32] } else { shape }),
         // A run is a copy unit: a `load`/`store` of one has no page or lane
         // layout, so it is refused rather than staged as a row.
-        crate::dtype::RegShape::RowRun { .. }
-        | crate::dtype::RegShape::Column
-        | crate::dtype::RegShape::Scalar
-        | crate::dtype::RegShape::Block { .. } => {
+        crate::dtype::RegShape::RowRun { .. } | crate::dtype::RegShape::Column | crate::dtype::RegShape::Scalar | crate::dtype::RegShape::Block { .. } => {
             fail!(ttStatus::TT_TODO_ACCESS_SHAPE, "a parameter access of shape {shape:?}, which is not a tile or a row")
         }
     }
@@ -263,16 +260,9 @@ impl Mover<'_> {
                     let writer = self.old.is_param(dst);
                     if reader == writer {
                         let _ = (dst, src);
-                        fail!(
-                            ttStatus::TT_ERROR_COPY_ENDS,
-                            "copy from {src:?} to {dst:?} has reader = {reader} and writer = {writer}"
-                        )
+                        fail!(ttStatus::TT_ERROR_COPY_ENDS, "copy from {src:?} to {dst:?} has reader = {reader} and writer = {writer}")
                     }
-                    self.copies.push(Copy {
-                        path: self.loops.clone(),
-                        op: Op::copy(dst, src, dst_offset, src_offset, shape, span),
-                        reader,
-                    });
+                    self.copies.push(Copy { path: self.loops.clone(), op: Op::copy(dst, src, dst_offset, src_offset, shape, span), reader });
                 }
                 // A collective is a reader-segment move: it publishes a page
                 // the segment filled, or hands one on. It is copied into the
@@ -280,18 +270,10 @@ impl Mover<'_> {
                 // A pull moves its page by the receivers' reads, but its
                 // place in the segment is the same.
                 Op::Expand { src, offset, pages, span, from } => {
-                    self.copies.push(Copy {
-                        path: self.loops.clone(),
-                        op: Op::expand(src, offset, pages, span, from),
-                        reader: true,
-                    });
+                    self.copies.push(Copy { path: self.loops.clone(), op: Op::expand(src, offset, pages, span, from), reader: true });
                 }
                 Op::ExpandPull { src, offset, pages, span, from } => {
-                    self.copies.push(Copy {
-                        path: self.loops.clone(),
-                        op: Op::expand_pull(src, offset, pages, span, from),
-                        reader: true,
-                    });
+                    self.copies.push(Copy { path: self.loops.clone(), op: Op::expand_pull(src, offset, pages, span, from), reader: true });
                 }
                 Op::Roll { src, span, by } => {
                     self.copies.push(Copy { path: self.loops.clone(), op: Op::Roll { src, span, by }, reader: true });
@@ -306,11 +288,7 @@ impl Mover<'_> {
                     let zero = self.zero()?;
                     // The copy moves the access's unit, which the cb page
                     // holds in its own layout (`narrow_pair` places it).
-                    self.copies.push(Copy {
-                        path: self.loops.clone(),
-                        op: Op::copy(cb, buffer, zero, offset, shape, crate::dtype::Span::WHOLE),
-                        reader: true,
-                    });
+                    self.copies.push(Copy { path: self.loops.clone(), op: Op::copy(cb, buffer, zero, offset, shape, crate::dtype::Span::WHOLE), reader: true });
                     self.compute.push((id, Op::load(cb, zero, shape, None)));
                 }
                 Op::Store { src, buffer, offset, shape, .. } if self.old.is_param(buffer) => {
@@ -439,11 +417,7 @@ impl Mover<'_> {
             }
             for (old_loop, old_ind) in copy.path[common..].iter().copied() {
                 let Op::VirtLoop { bound, .. } = *self.old.at(old_loop) else {
-                    fail!(
-                        ttStatus::TT_ERROR_ENDLOOP_WITHOUT_LOOP,
-                        "the loop path names {old_loop:?}, which is {:?}, not a Loop",
-                        self.old.at(old_loop)
-                    )
+                    fail!(ttStatus::TT_ERROR_ENDLOOP_WITHOUT_LOOP, "the loop path names {old_loop:?}, which is {:?}, not a Loop", self.old.at(old_loop))
                 };
                 let bound = self.clone_value(into, bound)?;
                 let new = into.push_id(OpKind::Virtual, Op::virt_loop(bound, false));
@@ -515,9 +489,7 @@ impl Mover<'_> {
         Ok(match extent {
             crate::dtype::Extent::Whole => crate::dtype::Extent::Whole,
             crate::dtype::Extent::At(a) => crate::dtype::Extent::At(self.clone_value(into, a)?),
-            crate::dtype::Extent::Range(a, b) => {
-                crate::dtype::Extent::Range(self.clone_value(into, a)?, self.clone_value(into, b)?)
-            }
+            crate::dtype::Extent::Range(a, b) => crate::dtype::Extent::Range(self.clone_value(into, a)?, self.clone_value(into, b)?),
         })
     }
 

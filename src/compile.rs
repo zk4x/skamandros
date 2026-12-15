@@ -164,10 +164,7 @@ pub fn compile(k: &Kernel, target: crate::kernel::Target) -> Result<Module, ttSt
     let needed = crate::device::program_block_bytes(&lengths, module.args_words)?.next_multiple_of(64);
     if needed > block {
         let status = ttStatus::TT_ERROR_L1_ARENA;
-        eprintln!(
-            "libskamandros: {status}: the dense program block needs {needed} bytes, more than the {} byte kernel config reserve",
-            block
-        );
+        eprintln!("libskamandros: {status}: the dense program block needs {needed} bytes, more than the {} byte kernel config reserve", block);
         return Err(status);
     }
     if std::env::var_os("SKAM_WORDS").is_some() {
@@ -242,9 +239,7 @@ impl Kernel {
                     }
                 ))
             }
-            crate::kernel::Target::Quasar => {
-                ModulePrograms::Quasar(timed!("quasar_programs", render_ops, encode::quasar_programs(self)?))
-            }
+            crate::kernel::Target::Quasar => ModulePrograms::Quasar(timed!("quasar_programs", render_ops, encode::quasar_programs(self)?)),
         };
         let mut cbs: Vec<Cb> = self.cbs.iter().map(|(_, info)| *info).collect();
         cbs.sort_by_key(|info| info.base);
@@ -252,12 +247,7 @@ impl Kernel {
         let iface_words = timed!("iface_words", render_ops, {
             let mut iface_words = Vec::with_capacity(cbs.len() * 8);
             for cb in &cbs {
-                iface_words.extend_from_slice(&crate::riscv::cb::interface(
-                    cb.base,
-                    cb.page_bytes.checked_mul(cb.len).unwrap_or(0),
-                    cb.page_bytes,
-                    cb.len,
-                )?);
+                iface_words.extend_from_slice(&crate::riscv::cb::interface(cb.base, cb.page_bytes.checked_mul(cb.len).unwrap_or(0), cb.page_bytes, cb.len)?);
             }
             iface_words
         });
@@ -280,15 +270,11 @@ impl Kernel {
         let ring_at = crate::device::ring_base();
         let ring_end = ring_at + u64::from(crate::device::ring_bytes(crate::device::RING_MAX_ARGS_WORDS));
         let staging_at = crate::passes::alloc::staging_base(planned_end).max(ring_end);
-        debug_assert!(
-            staging_at >= ring_end,
-            "the staging base {staging_at:#x} is inside the device-wide ring [{ring_at:#x}, {ring_end:#x})"
-        );
+        debug_assert!(staging_at >= ring_end, "the staging base {staging_at:#x} is inside the device-wide ring [{ring_at:#x}, {ring_end:#x})");
         // The staging base may not reach into the module's planned bytes: refused
         // by name rather than run, so a future fixed address or a plan that places
         // a region after the l1_semaphore fails here instead of on a tile.
-        let aligned_end =
-            u64::from(planned_end).div_ceil(u64::from(crate::passes::alloc::ALIGN)) * u64::from(crate::passes::alloc::ALIGN);
+        let aligned_end = u64::from(planned_end).div_ceil(u64::from(crate::passes::alloc::ALIGN)) * u64::from(crate::passes::alloc::ALIGN);
         if staging_at < aligned_end {
             let status = ttStatus::TT_ERROR_L1_ARENA;
             eprintln!(
@@ -324,8 +310,7 @@ impl Kernel {
             mcast_base,
             mcast_sites: self.mcast.len() as u32,
             coords: self.l1_sem_base - crate::kernel::COORDS_WORDS as u32 * 4,
-            program_area: u32::try_from(tt_isa::arch::blackhole::l1::KERNEL_CONFIG.base)
-                .map_err(|_| ttStatus::TT_ERROR_PROGRAM_AREA_SIZE)?,
+            program_area: u32::try_from(tt_isa::arch::blackhole::l1::KERNEL_CONFIG.base).map_err(|_| ttStatus::TT_ERROR_PROGRAM_AREA_SIZE)?,
             program_end,
             staging_at: staging_at as u32,
             staging_bytes,
@@ -339,9 +324,7 @@ impl Kernel {
         module.hash = timed!("module_hash", render_ops, module_hash(&module));
         let empty = match &module.programs {
             ModulePrograms::Blackhole(p) => p.reader.is_empty() && p.writer.is_empty() && p.cores.iter().all(Vec::is_empty),
-            ModulePrograms::Quasar(q) => {
-                q.reader.is_empty() && q.writer.is_empty() && q.unpack.is_empty() && q.math.is_empty() && q.pack.is_empty()
-            }
+            ModulePrograms::Quasar(q) => q.reader.is_empty() && q.writer.is_empty() && q.unpack.is_empty() && q.math.is_empty() && q.pack.is_empty(),
         };
         if empty {
             eprintln!("libskamandros: render produced no program for this module");
@@ -463,11 +446,7 @@ pub fn parameter_kinds(k: &Kernel) -> Vec<ParamKind> {
                 // the mantissas (1088, not 1024), and `tile_bytes` is the one
                 // place that knows it.
                 let page = dtype.tile_bytes();
-                kinds.push(if mutable {
-                    ParamKind::TensorMut { page }
-                } else {
-                    ParamKind::Tensor { page }
-                });
+                kinds.push(if mutable { ParamKind::TensorMut { page } } else { ParamKind::Tensor { page } });
             }
             crate::op::Op::Variable { .. } => kinds.push(ParamKind::Scalar),
             _ => {}
@@ -636,10 +615,7 @@ fn param_page(k: &Kernel, offset: OpId, shape: [crate::dtype::Dim; 2]) -> Option
 /// carry the result's dependencies.
 fn written_acc(op: &crate::op::Op) -> Option<OpId> {
     match *op {
-        crate::op::Op::Matmul { acc, .. }
-        | crate::op::Op::AccBinary { acc, .. }
-        | crate::op::Op::Sum { acc, .. }
-        | crate::op::Op::Max { acc, .. } => Some(acc),
+        crate::op::Op::Matmul { acc, .. } | crate::op::Op::AccBinary { acc, .. } | crate::op::Op::Sum { acc, .. } | crate::op::Op::Max { acc, .. } => Some(acc),
         _ => None,
     }
 }
@@ -657,9 +633,7 @@ fn same_page(k: &Kernel, a: Page, b: Page) -> bool {
             return x == y;
         }
         match (k.at(a), k.at(b)) {
-            (Op::Binary { op: x, a: xa, b: xb }, Op::Binary { op: y, a: ya, b: yb }) if x == y => {
-                same_expr(k, *xa, *ya) && same_expr(k, *xb, *yb)
-            }
+            (Op::Binary { op: x, a: xa, b: xb }, Op::Binary { op: y, a: ya, b: yb }) if x == y => same_expr(k, *xa, *ya) && same_expr(k, *xb, *yb),
             (Op::VirtLoop { bound: x, .. }, Op::VirtLoop { bound: y, .. }) => same_expr(k, *x, *y),
             _ => false,
         }
@@ -755,21 +729,17 @@ impl Kernel {
         let mut dyn_locs: std::collections::BTreeMap<OpId, Deps> = std::collections::BTreeMap::new();
         let mut loop_stack: Vec<OpId> = Vec::new();
 
-        let deps_of =
-            |vals: &std::collections::BTreeMap<OpId, Deps>, id: OpId| -> Deps { vals.get(&id).cloned().unwrap_or_default() };
-        let loc_of = |locs: &std::collections::BTreeMap<(OpId, Page), Deps>,
-                      dyn_locs: &std::collections::BTreeMap<OpId, Deps>,
-                      buffer: OpId,
-                      page: Page|
-         -> Deps {
-            let mut d = locs.get(&(buffer, page)).cloned().unwrap_or_default();
-            if matches!(page, Page::Expr(_)) {
-                if let Some(extra) = dyn_locs.get(&buffer) {
-                    d.extend(extra.iter().copied());
+        let deps_of = |vals: &std::collections::BTreeMap<OpId, Deps>, id: OpId| -> Deps { vals.get(&id).cloned().unwrap_or_default() };
+        let loc_of =
+            |locs: &std::collections::BTreeMap<(OpId, Page), Deps>, dyn_locs: &std::collections::BTreeMap<OpId, Deps>, buffer: OpId, page: Page| -> Deps {
+                let mut d = locs.get(&(buffer, page)).cloned().unwrap_or_default();
+                if matches!(page, Page::Expr(_)) {
+                    if let Some(extra) = dyn_locs.get(&buffer) {
+                        d.extend(extra.iter().copied());
+                    }
                 }
-            }
-            d
-        };
+                d
+            };
 
         for (at, op) in self.ops() {
             match *op {
@@ -791,14 +761,7 @@ impl Kernel {
                                 dyn_locs.entry(dst).or_default().extend(d.iter().copied());
                             }
                         }
-                        accesses.push(Access {
-                            at,
-                            kind: Kind::Read,
-                            param: src,
-                            page,
-                            loops: loop_stack.clone(),
-                            deps: Deps::new(),
-                        });
+                        accesses.push(Access { at, kind: Kind::Read, param: src, page, loops: loop_stack.clone(), deps: Deps::new() });
                         d
                     } else if let (true, Some(page)) = (self.is_buffer(src), src_page) {
                         loc_of(&locs, &dyn_locs, src, page)
@@ -811,14 +774,7 @@ impl Kernel {
                             dyn_locs.entry(dst).or_default().extend(src_deps.iter().copied());
                         }
                     } else if let (true, Some(page)) = (self.is_param(dst), dst_page) {
-                        accesses.push(Access {
-                            at,
-                            kind: Kind::Write,
-                            param: dst,
-                            page,
-                            loops: loop_stack.clone(),
-                            deps: src_deps,
-                        });
+                        accesses.push(Access { at, kind: Kind::Write, param: dst, page, loops: loop_stack.clone(), deps: src_deps });
                     }
                 }
                 Op::Store { src, buffer, offset, shape, .. } => {
@@ -830,14 +786,7 @@ impl Kernel {
                             dyn_locs.entry(buffer).or_default().extend(d);
                         }
                     } else if let (true, Some(page)) = (self.is_param(buffer), page) {
-                        accesses.push(Access {
-                            at,
-                            kind: Kind::Write,
-                            param: buffer,
-                            page,
-                            loops: loop_stack.clone(),
-                            deps: deps_of(&vals, src),
-                        });
+                        accesses.push(Access { at, kind: Kind::Write, param: buffer, page, loops: loop_stack.clone(), deps: deps_of(&vals, src) });
                     }
                 }
                 Op::Load { buffer, offset, shape, .. } => {
@@ -846,14 +795,7 @@ impl Kernel {
                         let mut d = Deps::new();
                         d.insert((buffer, page, at));
                         vals.insert(at, d);
-                        accesses.push(Access {
-                            at,
-                            kind: Kind::Read,
-                            param: buffer,
-                            page,
-                            loops: loop_stack.clone(),
-                            deps: Deps::new(),
-                        });
+                        accesses.push(Access { at, kind: Kind::Read, param: buffer, page, loops: loop_stack.clone(), deps: Deps::new() });
                     } else if let (true, Some(page)) = (self.is_buffer(buffer), page) {
                         let d = loc_of(&locs, &dyn_locs, buffer, page);
                         vals.insert(at, d);
@@ -942,10 +884,7 @@ impl Kernel {
                 }
                 if let Some(loop_op) = read_after_write(w, r) {
                     if report {
-                        eprintln!(
-                            "libskamandros: write@{} read@{} param {} page {:?} loop {loop_op:?}",
-                            w.at, r.at, w.param, w.page
-                        );
+                        eprintln!("libskamandros: write@{} read@{} param {} page {:?} loop {loop_op:?}", w.at, r.at, w.param, w.page);
                     }
                     let status = ttStatus::TT_ERROR_PARAM_WRITE_READ;
                     eprintln!(
@@ -955,9 +894,8 @@ impl Kernel {
                         w.param,
                         match loop_op {
                             None => String::new(),
-                            Some(id) => format!(
-                                " (both inside loop {id:?}, whose page does not move with the induction, so trip i's write precedes trip i+1's read)"
-                            ),
+                            Some(id) =>
+                                format!(" (both inside loop {id:?}, whose page does not move with the induction, so trip i's write precedes trip i+1's read)"),
                         },
                         w = w.at,
                         r = r.at,
@@ -967,15 +905,9 @@ impl Kernel {
                 // Read then write: legal only when the write's value comes from
                 // that read, i.e. the cb circular-buffer operation chain orders them.
                 if w.at > r.at {
-                    let sourced = w
-                        .deps
-                        .iter()
-                        .any(|&(param, page, read_at)| param == r.param && (same_page(self, page, r.page) || read_at >= r.at));
+                    let sourced = w.deps.iter().any(|&(param, page, read_at)| param == r.param && (same_page(self, page, r.page) || read_at >= r.at));
                     if report {
-                        eprintln!(
-                            "libskamandros: read@{} write@{} param {} page {:?} sourced {sourced}",
-                            r.at, w.at, w.param, w.page
-                        );
+                        eprintln!("libskamandros: read@{} write@{} param {} page {:?} sourced {sourced}", r.at, w.at, w.param, w.page);
                     }
                     if !sourced {
                         let status = ttStatus::TT_ERROR_PARAM_WRITE_READ;

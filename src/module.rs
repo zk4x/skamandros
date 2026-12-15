@@ -225,12 +225,8 @@ impl Module {
     /// Whether no program of this module would run anything.
     pub fn is_empty(&self) -> bool {
         match &self.programs {
-            ModulePrograms::Blackhole(p) => {
-                p.reader.is_empty() && p.writer.is_empty() && p.cores.iter().all(Vec::is_empty)
-            }
-            ModulePrograms::Quasar(p) => {
-                p.reader.is_empty() && p.writer.is_empty() && p.unpack.is_empty() && p.math.is_empty() && p.pack.is_empty()
-            }
+            ModulePrograms::Blackhole(p) => p.reader.is_empty() && p.writer.is_empty() && p.cores.iter().all(Vec::is_empty),
+            ModulePrograms::Quasar(p) => p.reader.is_empty() && p.writer.is_empty() && p.unpack.is_empty() && p.math.is_empty() && p.pack.is_empty(),
         }
     }
 

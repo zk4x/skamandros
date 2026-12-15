@@ -101,12 +101,7 @@ fn assert_same_stream(role: &str, ours: &[u32], theirs: &[u32]) {
     }
     let lo = at.saturating_sub(4);
     let win = |words: &[u32]| -> String {
-        words[lo..words.len().min(at + 4)]
-            .iter()
-            .enumerate()
-            .map(|(i, w)| format!("{}:{w:08x}", lo + i))
-            .collect::<Vec<_>>()
-            .join(" ")
+        words[lo..words.len().min(at + 4)].iter().enumerate().map(|(i, w)| format!("{}:{w:08x}", lo + i)).collect::<Vec<_>>().join(" ")
     };
     panic!(
         "{role}: our Tensix stream differs from ttnn's at word {at} \

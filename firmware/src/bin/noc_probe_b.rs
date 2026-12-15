@@ -39,7 +39,7 @@
 use core::ptr::{read_volatile, write_volatile};
 
 use tt_firmware::{finish, l1_read32, l1_write32, publish, spin};
-use tt_isa::arch::blackhole::noc::niu::{self, initiator, Niu, TxnId};
+use tt_isa::arch::blackhole::noc::niu::{self, Niu, TxnId, initiator};
 use tt_isa::arch::blackhole::noc::probe::{self, flag, kind, phase, result, status, word};
 
 fn reg(niu: Niu, offset: u64) -> *mut u32 {
@@ -80,11 +80,7 @@ pub extern "Rust" fn firmware_main() -> ! {
     stage(0, phase::BEGIN);
     if requests == 0 || requests > probe::MAX_REQUESTS || budget == 0 {
         for k in 0..probe::MAX_REQUESTS {
-            put(
-                probe::RESULTS + u64::from(k) * probe::RESULT_STRIDE,
-                result::STATUS,
-                status::BAD_RECORD,
-            );
+            put(probe::RESULTS + u64::from(k) * probe::RESULT_STRIDE, result::STATUS, status::BAD_RECORD);
         }
         finish(0xBAD);
         spin()
@@ -111,18 +107,10 @@ pub extern "Rust" fn firmware_main() -> ! {
             put(res, result::STATUS, status::BAD_RECORD);
             continue;
         };
-        let niu = if flags & flag::NOC1 != 0 {
-            Niu::Noc1
-        } else {
-            Niu::Noc0
-        };
+        let niu = if flags & flag::NOC1 != 0 { Niu::Noc1 } else { Niu::Noc0 };
         // The request initiator: 0, or 1 (`NIU_BASE + 0x800`) for the mover
         // fast path's own (`flag::INITIATOR_1`).
-        let ini = if flags & flag::INITIATOR_1 != 0 {
-            initiator::STRIDE
-        } else {
-            0
-        };
+        let ini = if flags & flag::INITIATOR_1 != 0 { initiator::STRIDE } else { 0 };
         let multicast = k_kind == kind::MULTICAST;
         if k_kind > kind::MULTICAST {
             put(res, result::STATUS, status::BAD_RECORD);
@@ -216,10 +204,7 @@ pub extern "Rust" fn firmware_main() -> ! {
             // A broadcast leaves its ID's counter at `1 - recipients`.
             // SAFETY: write-only NIU register, one ID's bit.
             unsafe {
-                write_volatile(
-                    reg(niu, niu::CLEAR_OUTSTANDING),
-                    tt_isa::arch::blackhole::noc::clear_outstanding(txn),
-                );
+                write_volatile(reg(niu, niu::CLEAR_OUTSTANDING), tt_isa::arch::blackhole::noc::clear_outstanding(txn));
                 let _ = read_volatile(reg(niu, ini + initiator::CMD_CTRL));
             }
         }
