@@ -1464,10 +1464,9 @@ fn lower_with(k: &Kernel, data_base: u32, target: Target) -> Result<Kernel, ttSt
                         continue;
                     }
                 }
-                let dtype = match k.at(buffer) {
-                    Op::CbId { dtype, .. } => *dtype,
-                    _ => {
-                        let _ = buffer;
+                let (dtype, page) = match cb_page_of(k, buffer) {
+                    Some(pair) => pair,
+                    None => {
                         eprintln!(
                             "libskamandros: {}: load buffer {buffer} is {:?}, not a cb",
                             ttStatus::TT_ERROR_NOT_A_BUFFER,
@@ -1483,17 +1482,6 @@ fn lower_with(k: &Kernel, data_base: u32, target: Target) -> Result<Kernel, ttSt
                 // column 0) of each face straight out of a tile page, which is
                 // tt-metal's operand layout, so a value that only an `Src`
                 // reader consumes may name a part of a tile page.
-                let page = match *k.at(buffer) {
-                    Op::CbId { page, .. } => page,
-                    _ => {
-                        eprintln!(
-                            "libskamandros: {}: load of {value} names buffer {buffer}, whose definition is {:?}, not a cb page",
-                            ttStatus::TT_ERROR_NOT_A_BUFFER,
-                            k.at(buffer)
-                        );
-                        return Err(ttStatus::TT_ERROR_NOT_A_BUFFER);
-                    }
-                };
                 // A value only an `Src` reader consumes never enters `DstId`: the
                 // unpack goes straight into `SrcA`/`SrcB` at the op that reads
                 // it, and this load only reserves the page.
@@ -1777,10 +1765,9 @@ fn lower_with(k: &Kernel, data_base: u32, target: Target) -> Result<Kernel, ttSt
                     );
                     return Err(ttStatus::TT_TODO_ACC_STORE);
                 }
-                let dtype = match k.at(buffer) {
-                    Op::CbId { dtype, .. } => *dtype,
-                    _ => {
-                        let _ = buffer;
+                let (dtype, page) = match cb_page_of(k, buffer) {
+                    Some(pair) => pair,
+                    None => {
                         eprintln!(
                             "libskamandros: {}: store buffer {buffer} is {:?}, not a cb",
                             ttStatus::TT_ERROR_NOT_A_BUFFER,
@@ -1791,17 +1778,6 @@ fn lower_with(k: &Kernel, data_base: u32, target: Target) -> Result<Kernel, ttSt
                 };
                 let unit_shape = access_shape(access)?;
                 // The page's shape is its layout, as on the load side.
-                let page = match *k.at(buffer) {
-                    Op::CbId { page, .. } => page,
-                    _ => {
-                        eprintln!(
-                            "libskamandros: {}: store of {value} names buffer {buffer}, whose definition is {:?}, not a cb page",
-                            ttStatus::TT_ERROR_NOT_A_BUFFER,
-                            k.at(buffer)
-                        );
-                        return Err(ttStatus::TT_ERROR_NOT_A_BUFFER);
-                    }
-                };
                 // A block accumulator spills as its `m * n` pages: one pack
                 // per tile, the cb's circular-buffer operation stated by the buffer's `block`.
                 // tt-metal's `interm0`/`out_dfb` band is written the same way
@@ -1885,9 +1861,9 @@ fn lower_with(k: &Kernel, data_base: u32, target: Target) -> Result<Kernel, ttSt
                 }
             }
             Op::FillCb { cb, value } => {
-                let (dtype, page) = match *k.at(cb) {
-                    Op::CbId { dtype, page, .. } => (dtype, page),
-                    _ => {
+                let (dtype, page) = match cb_page_of(k, cb) {
+                    Some(pair) => pair,
+                    None => {
                         eprintln!("libskamandros: {}: fill cb {cb} is {:?}, not a cb", ttStatus::TT_ERROR_NOT_A_BUFFER, k.at(cb));
                         return Err(ttStatus::TT_ERROR_NOT_A_BUFFER);
                     }
@@ -5252,6 +5228,14 @@ fn const_bin(role: &mut Vec<Op>, op: BinarySfpOp, a: LRegId, bits: u32, tmp: LRe
 fn encc_setcc(role: &mut Vec<Op>, test: u32, lane: LRegId) {
     role.push(Op::sfp_encc(3, 0, 10));
     role.push(Op::sfp_setcc(test, lane));
+}
+
+/// The `(dtype, page)` a buffer id names, when it names a circular buffer.
+fn cb_page_of(k: &Kernel, buffer: OpId) -> Option<(DType, [crate::dtype::Dim; 2])> {
+    match *k.at(buffer) {
+        Op::CbId { dtype, page, .. } => Some((dtype, page)),
+        _ => None,
+    }
 }
 
 /// `2^x` for one tile of `DstId` rows, in lane registers.
