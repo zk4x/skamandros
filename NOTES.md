@@ -12510,3 +12510,18 @@ base advance (`RDCFG→ADDDMAREG TILE_SIZE→WRCFG`) timing on silicon
 against the next iteration's `UNPACR` (TEN-2868 back-to-back UNPACR
 territory), which ttsim's atomic execution cannot expose. No code change
 and no card run from this dump.
+
+### Shrink step 1: certainly-dead code deleted (2026-12-15)
+
+Owner direction: shrink `src` from 29,857 code lines (`loc`) to below
+25,000 by restructuring passes, no feature removal (Quasar stays
+first-class). Step 1 deletes the audit's certainly-dead items (~220
+lines): 13 unused `Kernel`/`OpKind` methods, the never-populated
+`Kernel::params` slab + `Param`/`ParamId`, the never-read `Kernel::srcs`
+field + `Src`/`SrcId`, `Device::run_program`, dead `Device::quasar_launch`/
+`quasar_prepare` methods (the live `quasar_launch` is the free fn in
+`runtime.rs`), cfg-test `all_images`/`ROLES`, and `pack_done`/
+`unpack_done`. Datum: `loc src` code 29,857 -> 29,680; `cargo check
+--tests` clean; sim spot test green. The remaining ~4,700 must come from
+pass restructuring (shared access-plan in lowering, backend-generic
+encoder skeletons, unified sync_cbs/reg_sync handshake derivation).

@@ -2921,21 +2921,6 @@ fn pack_init(out: &mut Stream) -> Result<(), ttStatus> {
     Ok(())
 }
 
-/// Wait for the packer to drain, then post. Used by a program that has to know
-/// its own output is complete.
-#[allow(dead_code)]
-fn pack_done(sem: Semaphore) -> Result<[Instruction; 2], ttStatus> {
-    Ok([
-        wait_for_packer(Before::EVERYTHING).map_err(|e| crate::status::internal_bug(format_args!("encode: packer wait: {e}")))?,
-        sync::post(sem),
-    ])
-}
-
-#[allow(dead_code)]
-fn unpack_done() -> Result<Instruction, ttStatus> {
-    wait_for_unpacker0(Before::EVERYTHING).map_err(|e| crate::status::internal_bug(format_args!("encode: unpacker wait: {e}")))
-}
-
 // ---------------------------------------------------------------------------
 // Quasar's datapath
 // ---------------------------------------------------------------------------

@@ -794,16 +794,6 @@ unsafe extern "C" fn dma_write_unexpected(paddr: u64, _src: *const c_void, size:
 #[cfg(feature = "firmware")]
 pub type Image = (Core, &'static [u8], u64);
 
-/// The three role images -- unpack on T0, math on T1, pack on T2 -- each linked
-/// at its own slot (`tt_isa::arch::blackhole::l1::roles`), so all three fit in one tile's L1 at
-/// once and each starts through its reset-PC override.
-#[cfg(all(test, feature = "firmware"))]
-pub const ROLES: [Image; 3] = [
-    (Core::T0, include_bytes!(env!("FIRMWARE_ROLE_T0")), tt_isa::arch::blackhole::l1::roles::BASE[0]),
-    (Core::T1, include_bytes!(env!("FIRMWARE_ROLE_T1")), tt_isa::arch::blackhole::l1::roles::BASE[1]),
-    (Core::T2, include_bytes!(env!("FIRMWARE_ROLE_T2")), tt_isa::arch::blackhole::l1::roles::BASE[2]),
-];
-
 /// The program executor: reads a staged program's address, length and arguments
 /// from the mailbox, invalidates the I-cache and calls it.
 #[cfg(feature = "firmware")]
@@ -846,26 +836,6 @@ pub const DM_NC: &[u8] = include_bytes!(env!("FIRMWARE_DM_NC"));
 /// and reached through the jump the loader writes at its hardwired reset PC.
 #[cfg(feature = "firmware")]
 pub const DM_B: &[u8] = include_bytes!(env!("FIRMWARE_DM_B"));
-
-/// Every image this build produced, by name, with its load address.
-///
-/// The list exists so a test can name every image the build gate judged, rather
-/// than trusting that the one it embeds was among them.
-#[cfg(all(test, feature = "firmware"))]
-pub fn all_images() -> Vec<(&'static str, &'static [u8])> {
-    vec![
-        ("exec_b", EXEC_B),
-        ("exec_t0", EXEC_ROLES[0].1),
-        ("exec_t1", EXEC_ROLES[1].1),
-        ("exec_t2", EXEC_ROLES[2].1),
-        ("exec_nc", EXEC_NC),
-        ("dm_nc", DM_NC),
-        ("dm_b", DM_B),
-        ("role_t0", ROLES[0].1),
-        ("role_t1", ROLES[1].1),
-        ("role_t2", ROLES[2].1),
-    ]
-}
 
 /// FNV-1a over words: enough to skip rewriting an unchanged program or setup,
 /// not a correctness check on the words.
@@ -3918,30 +3888,6 @@ impl Device {
         }
     }
 
-    /// Place a RISC-V program and its launch arguments, run it on RISCV B to
-    /// completion, and report a refusal.
-    #[allow(dead_code)]
-    pub fn run_program(&mut self, program_at: u32, args_at: u32, words: &[u32], args: &[u32]) -> Result<u32, ttStatus> {
-        self.refuse_if_wedged()?;
-        if words.is_empty() {
-            fail!(ttStatus::TT_ERROR_EMPTY_PROGRAM, "no program words were given to run at {program_at:#x}")
-        }
-        if (program_at as u64) + 4 * words.len() as u64 > args_at as u64 {
-            fail!(
-                ttStatus::TT_ERROR_PROGRAM_OVERLAPS_ARGS,
-                "a program of {} words at {program_at:#x} ends at {:#x}, past the arguments base {args_at:#x}",
-                words.len(),
-                (program_at as u64) + 4 * words.len() as u64
-            )
-        }
-        self.place(program_at, words)?;
-        let args_bytes: Vec<u8> = args.iter().flat_map(|w| w.to_le_bytes()).collect();
-        self.l1_write(u64::from(args_at), &args_bytes)?;
-        let mb = mailbox::launch::Mailbox::b();
-        let generation = self.launch(mb, program_at, words.len() as u32, args_at, mailbox::launch::ENABLE_B)?;
-        self.await_launch(mb, generation)?;
-        self.read32(mb.result())
-    }
 }
 
 /// The Quasar launch layer.
@@ -4092,18 +4038,6 @@ impl Device {
         }
     }
 
-    /// Stage a Quasar launch's program address, length and arguments base.
-    pub fn quasar_prepare(&mut self, text: u32, words: u32, args: u32) -> Result<(), ttStatus> {
-        self.refuse_if_wedged()?;
-        if self.arch != Architecture::Quasar {
-            fail!(ttStatus::TT_ERROR_UNSUPPORTED, "a Quasar launch is being staged on a {} device", self.arch.name())
-        }
-        self.stage_words(quasar_mailbox::PROGRAM_ADDR, &[text])?;
-        self.stage_words(quasar_mailbox::PROGRAM_LEN, &[words])?;
-        self.stage_words(quasar_mailbox::ARGS, &[args])?;
-        Ok(())
-    }
-
     /// Start the staged Quasar launch with a fresh generation, and return it.
     pub fn quasar_start(&mut self) -> Result<u32, ttStatus> {
         self.refuse_if_wedged()?;
@@ -4114,14 +4048,6 @@ impl Device {
         let generation = self.launch_seq;
         self.write32(quasar_mailbox::GENERATION, generation)?;
         Ok(generation)
-    }
-
-    /// Stage one Quasar launch and start it: program address, length, arguments
-    /// base, the enabled-hart mask, then a fresh generation.
-    pub fn quasar_launch(&mut self, text: u32, words: u32, args: u32, enables: u32) -> Result<u32, ttStatus> {
-        self.quasar_prepare(text, words, args)?;
-        self.stage_words(quasar_mailbox::ENABLES, &[enables])?;
-        self.quasar_start()
     }
 
     /// Wait for a Quasar hart to acknowledge `generation`.

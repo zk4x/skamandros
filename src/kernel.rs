@@ -4,8 +4,8 @@
 //! The kernel's one representation.
 //!
 //! One value, [`Kernel`]: one op list in one linked program order, and the
-//! things ops name — parameters, circular buffers, `DstId` registers, lane
-//! registers, the two `Src` banks — in slabs whose entries carry the physical
+//! things ops name — circular buffers, `DstId` registers, lane
+//! registers — in slabs whose entries carry the physical
 //! fact (a row, a lane, an L1 base) that the pass which settles it writes,
 //! instead of every op that mentions the register being rewritten. There is no
 //! separate virtual and machine kernel: the ops live in one slab and carry
@@ -88,11 +88,6 @@ impl fmt::Display for OpId {
     }
 }
 
-/// A tensor parameter in DRAM. An id into [`Kernel::params`].
-#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
-pub struct ParamId(pub(crate) u32);
-slab_id!(ParamId, u32);
-
 /// A `DstId` register: one region of the accumulator file. An id into
 /// [`Kernel::dsts`]; the lowering mints one per value that needs one, and the
 /// allocation and fusion pass writes its physical row into [`DstId::row`].
@@ -169,32 +164,6 @@ impl From<CbId> for u32 {
     }
 }
 
-/// Which of the two `Src` banks an op reads. The operand names the bank; what
-/// the bank is bound to is [`Kernel::srcs`].
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
-pub enum SrcId {
-    A,
-    B,
-}
-
-impl SrcId {
-    /// The bank's slot in [`Kernel::srcs`].
-    pub const fn slot(self) -> usize {
-        match self {
-            SrcId::A => 0,
-            SrcId::B => 1,
-        }
-    }
-}
-
-/// One `Src` bank: the element type the last unpack configured it with. The
-/// banks are the unpacker's two write ports and the Matrix Unit's two read
-/// ports, so a bank has no L1 address of its own to place.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct Src {
-    pub dtype: DType,
-}
-
 /// The core that runs an op. Every op belongs to exactly one, and the five
 /// streams are the five programs the launch runs.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -251,11 +220,6 @@ pub enum OpKind {
 }
 
 impl OpKind {
-    /// Whether this is a machine op, i.e. whether a core executes it.
-    pub const fn is_machine(self) -> bool {
-        !matches!(self, OpKind::Virtual)
-    }
-
     /// The phase and role of an op `core` runs.
     pub const fn of(core: Core) -> Self {
         match core {
@@ -336,19 +300,6 @@ pub struct Cb {
     pub iface_entry: u32,
 }
 
-/// A tensor parameter: the declaration a launch argument must match. Where the
-/// pages live is the launch's business, so this holds no address.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct Param {
-    pub name: String,
-    pub dtype: DType,
-    /// The element count, which may be symbolic: the shape is an op.
-    pub shape: OpId,
-    /// Whether the text form declared `param_mut`. The body's writes are what
-    /// the compiler derives, not this flag.
-    pub mutable: bool,
-}
-
 /// The kernel: every op in program order, and everything the ops name.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Kernel {
@@ -358,17 +309,12 @@ pub struct Kernel {
     pub head: OpId,
     /// Tail of the list.
     pub tail: OpId,
-    /// The tensor parameters the ops name.
-    pub params: Slab<ParamId, Param>,
     /// The circular buffers the ops name.
     pub cbs: Slab<CbId, Cb>,
     /// The `DstId` registers the ops name.
     pub dsts: Slab<DstId, Dst>,
     /// The lane registers the ops name.
     pub lregs: Slab<LRegId, LReg>,
-    /// The two `Src` banks, in [`SrcId::slot`] order.
-    pub srcs: (Src, Src),
-
     // ---- the machine side ----
     /// The chip this kernel is lowered for.
     pub target: Target,
@@ -396,18 +342,15 @@ impl Default for Kernel {
 }
 
 impl Kernel {
-    /// An empty kernel; the two `Src` banks start as `f32`, the type the
-    /// unpacker's configuration word defaults to.
+    /// An empty kernel.
     pub fn new() -> Self {
         Self {
             ops: Slab::new(),
             head: OpId::NULL,
             tail: OpId::NULL,
-            params: Slab::new(),
             cbs: Slab::new(),
             dsts: Slab::new(),
             lregs: Slab::new(),
-            srcs: (Src { dtype: DType::F32 }, Src { dtype: DType::F32 }),
             target: Target::default(),
             dst_is_16_bit: false,
             sems: Vec::new(),
@@ -438,11 +381,6 @@ impl Kernel {
     /// The phase and role of the op `id`.
     pub fn kind(&self, id: OpId) -> OpKind {
         self.ops[id].kind
-    }
-
-    /// Change the phase and role of the op `id`.
-    pub fn set_kind(&mut self, id: OpId, kind: OpKind) {
-        self.ops[id].kind = kind;
     }
 
     /// Every op, in program order. The order is the linked list, not the
@@ -480,16 +418,6 @@ impl Kernel {
             .filter(move |(_, k, _)| *k == kind)
             .filter(|(_, _, op)| !matches!(op, Op::Semset { .. }))
             .map(|(_, _, op)| op.clone())
-    }
-
-    /// The op after `id` in program order.
-    pub fn next_op(&self, id: OpId) -> OpId {
-        self.ops[id].next
-    }
-
-    /// The op before `id` in program order.
-    pub fn prev_op(&self, id: OpId) -> OpId {
-        self.ops[id].prev
     }
 
     /// The number of ops in the program order.
@@ -537,11 +465,6 @@ impl Kernel {
         id
     }
 
-    /// Append `op` to `core`'s program.
-    pub fn push_on(&mut self, core: Core, op: Op) -> OpId {
-        self.push_id(core, op)
-    }
-
     /// Insert `op` before `at`, in the same phase and role as `at` unless
     /// `kind` says otherwise.
     pub fn insert_before(&mut self, at: OpId, kind: impl Into<OpKind>, op: Op) -> OpId {
@@ -562,34 +485,9 @@ impl Kernel {
         self.positional()
     }
 
-    /// Overwrite the op at program position `i`, keeping its phase and role.
-    pub fn set_op_at(&mut self, i: usize, op: Op) {
-        let id = self.nth_id(i);
-        self.ops[id].op = op;
-    }
-
-    /// The ops from program position `i` to the end, copied.
-    pub fn tail_from(&self, i: usize) -> Vec<(Core, Op)> {
-        let mut id = self.head;
-        for _ in 0..i {
-            id = self.ops[id].next;
-        }
-        let mut out = Vec::new();
-        while !id.is_null() {
-            out.push((self.core_of(id), self.ops[id].op.clone()));
-            id = self.ops[id].next;
-        }
-        out
-    }
-
     /// The op at program position `i`, copied.
     pub fn op_at(&self, i: usize) -> Op {
         self.at_index(i).1.clone()
-    }
-
-    /// The core that runs the op at program position `i`.
-    pub fn core_at(&self, i: usize) -> Core {
-        self.at_index(i).0
     }
 
     /// The op at program position `i`, if there is one.
@@ -636,34 +534,10 @@ impl Kernel {
         }
     }
 
-    /// The position of `id` in the program order.
-    ///
-    /// This is a linear walk: positions are for the passes that still read the
-    /// program positionally, and no caller may cache one across an edit.
-    pub fn index_of(&self, id: OpId) -> usize {
-        let mut cur = self.head;
-        let mut i = 0;
-        while !cur.is_null() {
-            if cur == id {
-                return i;
-            }
-            cur = self.ops[cur].next;
-            i += 1;
-        }
-        panic!("op {id} is not in the program order")
-    }
-
     /// The op at program position `i`, with the core that runs it.
     pub fn at_index(&self, i: usize) -> (Core, &Op) {
         let id = self.nth_id(i);
         (self.core_of(id), &self.ops[id].op)
-    }
-
-    /// The op at program position `i`, mutably.
-    pub fn at_index_mut(&mut self, i: usize) -> (Core, &mut Op) {
-        let id = self.nth_id(i);
-        let core = self.core_of(id);
-        (core, &mut self.ops[id].op)
     }
 
     /// The op at program position `i`, if there is one.
@@ -740,23 +614,6 @@ impl Kernel {
         }
     }
 
-    /// Insert `op` at program position `i`.
-    pub fn insert_at(&mut self, i: usize, core: Core, op: Op) -> OpId {
-        if i == self.len() {
-            return self.push_id(core, op);
-        }
-        self.insert_before(self.nth_id(i), core, op)
-    }
-
-    /// Remove the op at program position `i` and return it.
-    pub fn remove_at(&mut self, i: usize) -> (Core, Op) {
-        let id = self.nth_id(i);
-        let core = self.core_of(id);
-        let op = self.ops[id].op.clone();
-        self.unlink(id);
-        (core, op)
-    }
-
     /// Cut the op `id` out of the list, keeping its slab entry: ids stay names.
     pub(crate) fn unlink(&mut self, id: OpId) {
         let (prev, next) = (self.ops[id].prev, self.ops[id].next);
@@ -816,18 +673,6 @@ impl Kernel {
             id = next;
         }
         out
-    }
-
-    /// Prove the linked list is consistent.
-    pub fn check_order(&self) {
-        let mut prev = OpId::NULL;
-        let mut id = self.head;
-        while !id.is_null() {
-            assert_eq!(self.ops[id].prev, prev, "the list's prev link disagrees");
-            prev = id;
-            id = self.ops[id].next;
-        }
-        assert_eq!(self.tail, prev, "the tail is not the last op of the list");
     }
 
     /// Insert `op` after `at`.
@@ -2798,9 +2643,6 @@ impl fmt::Display for MachineListing<'_> {
     /// stalled ring is read in one pass instead of five separate role dumps.
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         writeln!(f, "target = {:?}", self.0.target)?;
-        for (id, param) in self.0.params.iter() {
-            writeln!(f, "param{} = {} {}", id.0, param.name, param.dtype.name())?;
-        }
         for (id, info) in self.0.cbs.iter() {
             writeln!(
                 f,
