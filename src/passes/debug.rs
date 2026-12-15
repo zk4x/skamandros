@@ -114,6 +114,7 @@ impl Kernel {
             self.print_cbs();
             self.print_sems();
             self.print_contexts();
+            self.print_mcast_sites();
         }
     }
 
@@ -467,6 +468,122 @@ fn unpack_trips(m: &Kernel) -> Vec<UnpackTrip> {
         i += 1;
     }
     trips
+}
+
+/// Per-mcast-site signal pairing: the expand protocol's words (arrive flag,
+/// GOT/DONE counters) counted from the machine stream, so a sync hole — a
+/// wait with no increment, a poll with no clear — names its site in one
+/// listing instead of a board-state hunt. Site addresses are runtime-formed
+/// (`ARG_MCAST_SITES` + `site*96` + word), tracked symbolically per register.
+/// Receiver credits arrive by NoC atomic and are invisible here by
+/// construction.
+impl Kernel {
+    pub fn print_mcast_sites(&self) {
+        use crate::kernel::{IOp, Op};
+        if self.mcast.is_empty() {
+            return;
+        }
+        // (arrive polls, arrive writes, GOT increments, GOT waits, DONE
+        // increments, DONE reads, credit polls, unused)
+        let mut counts = vec![[0usize; 8]; self.mcast.len()];
+        // A register's symbolic value: an absolute address, the sites-arg base,
+        // or a site base plus a byte offset.
+        #[derive(Clone, Copy, PartialEq)]
+        enum Sym {
+            Abs(u32),
+            Sites,
+            Site(usize, i32),
+        }
+        let mut regval: [[Option<Sym>; 32]; 5] = [[None; 32]; 5];
+        const ARRIVE: i32 = 0;
+        const CREDIT: i32 = 4;
+        const GOT: i32 = 24;
+        const DONE: i32 = 28;
+        let stride = crate::kernel::McastSite::BYTES as i32;
+        let add_sym = |a: Option<Sym>, b: Option<Sym>| -> Option<Sym> {
+            match (a, b) {
+                (Some(Sym::Abs(x)), Some(Sym::Abs(y))) => Some(Sym::Abs(x.wrapping_add(y))),
+                (Some(Sym::Sites), Some(Sym::Abs(v))) | (Some(Sym::Abs(v)), Some(Sym::Sites)) => {
+                    let v = v as i32;
+                    (v % stride == 0).then(|| Sym::Site((v / stride) as usize, 0))
+                }
+                (Some(Sym::Site(i, k)), Some(Sym::Abs(v))) | (Some(Sym::Abs(v)), Some(Sym::Site(i, k))) => Some(Sym::Site(i, k + v as i32)),
+                _ => None,
+            }
+        };
+        let word_of = |sym: Option<Sym>, at: i32| -> Option<(usize, i32)> { if let Some(Sym::Site(i, k)) = sym { Some((i, k + at)) } else { None } };
+        for (core, op) in self.iter() {
+            let regs = &mut regval[core.slot()];
+            match *op {
+                Op::Li { reg, value } => regs[reg as usize] = Some(Sym::Abs(value)),
+                Op::LoadArg { reg, arg } => {
+                    regs[reg as usize] = (arg == crate::passes::mover::ARG_MCAST_SITES).then_some(Sym::Sites);
+                }
+                Op::IArith { op: IOp::Add, d, a, b } => {
+                    // `x0` is the constant zero: a copy through it keeps the value.
+                    let va = if a == 0 { Some(Sym::Abs(0)) } else { regs.get(a as usize).copied().flatten() };
+                    let vb = if b == 0 { Some(Sym::Abs(0)) } else { regs.get(b as usize).copied().flatten() };
+                    let v = add_sym(va, vb);
+                    regs[d as usize] = v;
+                }
+                Op::L1PollNonZero { base, .. } | Op::L1PollBelow { base, .. } => {
+                    if let Some((site, off)) = word_of(regs.get(base as usize).copied().flatten(), 0) {
+                        if site < counts.len() {
+                            match off {
+                                ARRIVE => counts[site][0] += 1,
+                                GOT => counts[site][3] += 1,
+                                CREDIT => counts[site][6] += 1,
+                                _ => {}
+                            }
+                        }
+                    }
+                }
+                Op::Sw { base, at, .. } => {
+                    if let Some((site, off)) = word_of(regs.get(base as usize).copied().flatten(), at) {
+                        if site < counts.len() {
+                            match off {
+                                ARRIVE => counts[site][1] += 1,
+                                GOT => counts[site][2] += 1,
+                                DONE => counts[site][4] += 1,
+                                _ => {}
+                            }
+                        }
+                    }
+                }
+                Op::Lw { reg, base, at } => {
+                    // The scheduled form of `site_base`: the sites-arg word
+                    // loaded off the args pointer.
+                    if base == crate::riscv::reg::A0 && at == crate::passes::mover::ARG_MCAST_SITES {
+                        regs[reg as usize] = Some(Sym::Sites);
+                    } else if let Some((site, off)) = word_of(regs.get(base as usize).copied().flatten(), at) {
+                        if site < counts.len() && off == DONE {
+                            counts[site][5] += 1;
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+        eprintln!("--- mcast sites (SKAM_DEBUG mcast pairing) ---");
+        for (i, c) in counts.iter().enumerate() {
+            eprintln!(
+                "site {i} base {:#x}: arrive polls {} writes {}; GOT incr {} waits {}; DONE incr {} reads {}; credit polls {}",
+                self.mcast[i].base, c[0], c[1], c[2], c[3], c[4], c[5], c[6]
+            );
+            if c[0] > 0 && c[1] == 0 {
+                eprintln!("MCAST AUDIT site {i}: arrive flag polled but never written or cleared in-stream — flag protocol unpaired");
+            }
+            if c[3] > 0 && c[2] < 3 {
+                eprintln!(
+                    "MCAST AUDIT site {i}: GOT waited on but only {} increment(s) — every producer path (leader, receiver, outside) must increment it once per trip",
+                    c[2]
+                );
+            }
+            if c[2] > 0 && c[4] == 0 {
+                eprintln!("MCAST AUDIT site {i}: GOT incremented but DONE never counts consumption — leader can overwrite a page T0 is still reading");
+            }
+        }
+    }
 }
 
 /// Which loop trip changes an unpacker's base context: one line per `Unpacr`

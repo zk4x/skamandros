@@ -257,10 +257,10 @@ const PLAN_HEADER_WORDS: u32 = 3;
 const PLAN_MAX_IMAGES: u32 = 8;
 // The scratch's size, the completion word and the refused read's record are the
 // block's layout, shared with the host that reads them (`crate::wire`).
-pub use crate::wire::{DONE_AT, READ_AT, READ_DONE, READ_LEN, READ_TO, SCRATCH_CAPACITY};
+pub use crate::wire::{DONE_AT, READ_AT, READ_DONE, READ_KIND, READ_LEN, READ_TO, SCRATCH_CAPACITY};
 // The scratch, the completion word and the refused read's record must stay
 // inside B's dump block.
-const _: () = assert!(READ_DONE < mailbox::DUMP_MAX_ROWS * mailbox::DUMP_ROW_WORDS);
+const _: () = assert!(READ_KIND < mailbox::DUMP_MAX_ROWS * mailbox::DUMP_ROW_WORDS);
 
 // The head's words are the wire layout; these are their indices in the block.
 use crate::wire::{ARG_IFACE, ARG_RECORD_HI, ARG_RECORD_LO, ARG_TILE};
@@ -596,15 +596,23 @@ fn dram_read(mb: Mailbox, hi: u32, at: u32, to_local: u32, len: u32) {
     while done < len {
         let n = (len - done).min(MAX_DRAM_REQUEST_BYTES);
         let from = Endpoint { x, y, addr: at.wrapping_add(done) };
-        if !issue(&Command::Read { from, to_local: to_local.wrapping_add(done), len: n }, crate::noc::me(Niu::Noc0)) {
-            // `check_copy` refused it (congruence, length or an address past
-            // MMIO). Leave the four numbers for the host's panic dump before
-            // stopping: the values are the whole diagnosis, and the firmware
-            // cannot print.
-            put(mb, READ_AT, from.addr);
-            put(mb, READ_TO, to_local.wrapping_add(done));
-            put(mb, READ_LEN, n);
-            put(mb, READ_DONE, done);
+        let to = to_local.wrapping_add(done);
+        // Leave the four numbers (and a zero kind) for the host's panic dump
+        // BEFORE the issue: a refusal dump that reads all-zero names nothing
+        // (measured 2026-12-15: two card wedges dumped `at 0x0 len 0`).
+        put(mb, READ_AT, from.addr);
+        put(mb, READ_TO, to);
+        put(mb, READ_LEN, n);
+        put(mb, READ_DONE, done);
+        put(mb, READ_KIND, 0);
+        publish();
+        if let Err(kind) = noc::issue(Niu::Noc0, &Command::Read { from, to_local: to, len: n }, crate::noc::me(Niu::Noc0), TXN) {
+            use tt_isa::arch::blackhole::noc::niu::RequestError;
+            put(mb, READ_KIND, match kind {
+                RequestError::Alignment => 1,
+                RequestError::Length => 2,
+                RequestError::InlineToL1 => 3,
+            });
             publish();
             fail_in(mb, code::READ);
         }

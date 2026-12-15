@@ -101,9 +101,9 @@ pub struct WedgeStatus {
     pub tile: (u8, u8),
     /// The installed module's hash, when one is known.
     pub program: Option<u64>,
-    /// A refused DRAM read's four words (`at`, `to`, `len`, `done`), when the
-    /// panic was the dispatcher's record read.
-    pub read: Option<[u32; 4]>,
+    /// A refused DRAM read's five words (`at`, `to`, `len`, `done`, `kind`),
+    /// when the panic was the dispatcher's record read.
+    pub read: Option<[u32; 5]>,
 }
 
 impl WedgeStatus {
@@ -125,8 +125,8 @@ impl WedgeStatus {
         if let Some(program) = self.program {
             out.push_str(&format!("program {program:#x}\n"));
         }
-        if let Some([at, to, len, done]) = self.read {
-            out.push_str(&format!("read {at:#x} {to:#x} {len:#x} {done:#x}\n"));
+        if let Some([at, to, len, done, kind]) = self.read {
+            out.push_str(&format!("read {at:#x} {to:#x} {len:#x} {done:#x} kind {kind}\n"));
         }
         out
     }

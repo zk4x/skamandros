@@ -227,5 +227,9 @@ pub const READ_AT: u32 = DONE_AT + 1;
 pub const READ_TO: u32 = DONE_AT + 2;
 pub const READ_LEN: u32 = DONE_AT + 3;
 pub const READ_DONE: u32 = DONE_AT + 4;
+/// The refused read's kind (`1` alignment, `2` length, `3` inline-to-L1 —
+/// tt-isa's `RequestError`), recorded before the issue so a refusal dump
+/// names its cause even when the panic itself is what stopped the writer.
+pub const READ_KIND: u32 = DONE_AT + 5;
 /// The dispatcher's panic code for that refusal (`dispatch::code::READ`).
 pub const PANIC_READ: u32 = 0x10;

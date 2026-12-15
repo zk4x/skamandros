@@ -7395,6 +7395,17 @@ fn expand_to(
         pool.give(page_addr);
         stage_mark(&mut ops, &mut pool, sbase, 5)?;
     }
+    // Blackhole flush between payload and flag (tt-metal's classic reader:
+    // `noc_async_writes_flushed()` after the data multicast, before
+    // `noc_semaphore_set_multicast` — "the commands go into separate cmd
+    // buffer FIFOs and may not be sent in order they are issued",
+    // `reader_bmm_tile_layout_in0_sender_in1_receiver.cpp`). The linked
+    // terminator below is the ttnn `mcast_pipe` ordering; both now hold.
+    // `SKAM_NO_MCAST_FENCE` is the test-only control that drops the flush.
+    if std::env::var_os("SKAM_NO_MCAST_FENCE").is_none() {
+        mcast_drain(&mut ops, &mut pool)?;
+    }
+    stage_mark(&mut ops, &mut pool, sbase, 6)?;
     // The arrival flag: four bytes from this site's `one` to the same word in
     // every receiver.
     {
@@ -7403,22 +7414,8 @@ fn expand_to(
         let arrive = pool.take()?;
         site_addr(&mut ops, &mut pool, arrive, sbase, SITE_ARRIVE)?;
         emit_mcast_request(&mut ops, &mut pool, sbase, one, arrive, 4, false)?;
-        stage_mark(&mut ops, &mut pool, sbase, 6)?;
         pool.give(arrive);
         pool.give(one);
-    }
-    // The barrier's placement is tt-metal's, not a choice of ours: payload and
-    // then flag are both dispatched, and only after them does the sender fence
-    // (`mcast_pipe.inl`: `send_rectangle_` calls `send_data_` then
-    // `signal_ready_`, lines 145-146; `send` calls `fence_`, line 99). Nothing
-    // sits between the payload and its flag — the flag is the unlinked
-    // terminator of the payload's linked sequence (`mcast_pipe.inl:240-248`),
-    // and that link is what orders the two. The drain is the source-read fence
-    // (`pipe_common.hpp::wait_write_sources_read`): every untagged write has
-    // left the NIU. `SKAM_NO_MCAST_FENCE` is the test-only control that drops
-    // it, so one binary can run the same program with and without it.
-    if std::env::var_os("SKAM_NO_MCAST_FENCE").is_none() {
-        mcast_drain(&mut ops, &mut pool)?;
     }
     stage_mark(&mut ops, &mut pool, sbase, 7)?;
     // The requests' completion is the receivers' credits, not an

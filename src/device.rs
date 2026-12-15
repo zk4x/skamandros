@@ -3613,7 +3613,7 @@ impl Device {
     ///
     /// Simulated devices do not mark: a simulator deadline is not a card wedge,
     /// and a marker would refuse the real card for a run that never touched it.
-    fn note_stall(&self, wait: String, word: Option<u64>, value: Option<u32>, generation: u32, read: Option<[u32; 4]>) {
+    fn note_stall(&self, wait: String, word: Option<u64>, value: Option<u32>, generation: u32, read: Option<[u32; 5]>) {
         if self.link.is_simulated() {
             return;
         }
@@ -3698,16 +3698,23 @@ impl Device {
                         self.read32(crate::device::dump_word(crate::wire::READ_TO))?,
                         self.read32(crate::device::dump_word(crate::wire::READ_LEN))?,
                         self.read32(crate::device::dump_word(crate::wire::READ_DONE))?,
+                        self.read32(crate::device::dump_word(crate::wire::READ_KIND))?,
                     ])
                 } else {
                     None
                 };
                 let refused = ttStatus::TT_ERROR_PROGRAM_REFUSED;
                 match read {
-                    Some([at, to, len, done]) => eprintln!(
-                        "libskamandros: {refused}: tile ({}, {}) wrote PANICKED while the launch waited for generation {generation}, with panic code {code}: refused read at {at:#x} to {to:#x} len {len} offset {done}",
+                    Some([at, to, len, done, kind]) => eprintln!(
+                        "libskamandros: {refused}: tile ({}, {}) wrote PANICKED while the launch waited for generation {generation}, with panic code {code}: refused read at {at:#x} to {to:#x} len {len} offset {done} kind {}",
                         self.tile.x(),
-                        self.tile.y()
+                        self.tile.y(),
+                        match kind {
+                            1 => "alignment",
+                            2 => "length",
+                            3 => "inline-to-L1",
+                            _ => "unrecorded",
+                        }
                     ),
                     None => eprintln!(
                         "libskamandros: {refused}: tile ({}, {}) wrote PANICKED while the launch waited for generation {generation}, with panic code {code}",
