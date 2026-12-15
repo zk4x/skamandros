@@ -296,6 +296,12 @@ fn rate(bytes: usize, us: f64) -> f64 {
 
 #[test]
 fn the_card_reads_a_striped_tensor_back_at_dram_rate() {
+    // No device requested: `ttInit` refuses with neither `TT_HARDWARE` nor
+    // `TT_METAL_SIMULATOR` set, so the test skips instead of failing.
+    if std::env::var_os("TT_HARDWARE").is_none() && std::env::var_os("TT_METAL_SIMULATOR").is_none() {
+        eprintln!("skipping the_card_reads_a_striped_tensor_back_at_dram_rate: no device requested");
+        return;
+    }
     let _device = device();
     let _host_dma = HostDma(std::env::var_os("TT_HOST_DMA"));
     if std::env::var_os("TT_METAL_SIMULATOR").is_some() {
@@ -342,6 +348,12 @@ fn the_card_reads_a_striped_tensor_back_at_dram_rate() {
 /// Run on its own, tiny first: 64 pages is the mover minimum, then 192.
 #[test]
 fn the_card_reads_back_after_a_launch() {
+    // No device requested: `ttInit` refuses with neither `TT_HARDWARE` nor
+    // `TT_METAL_SIMULATOR` set, so the test skips instead of failing.
+    if std::env::var_os("TT_HARDWARE").is_none() && std::env::var_os("TT_METAL_SIMULATOR").is_none() {
+        eprintln!("skipping the_card_reads_back_after_a_launch: no device requested");
+        return;
+    }
     let _device = device();
     let _host_dma = HostDma(std::env::var_os("TT_HOST_DMA"));
     if std::env::var_os("TT_METAL_SIMULATOR").is_some() {
