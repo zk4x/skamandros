@@ -31,10 +31,19 @@ fn device() -> MutexGuard<'static, ()> {
         })
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner());
-    if new_test_on_this_thread() {
+    // The card is opened once for the whole process: its open is a VRM
+    // transition, and cycling it per test has tripped the PSU. Only the
+    // simulator is dropped and reopened per test (the first acquisition on
+    // libtest's thread for that test), as in `tests/e2e.rs`.
+    if on_simulator() && new_test_on_this_thread() {
         restart_device();
     }
     guard
+}
+
+/// Whether the run is against the simulator: `TT_METAL_SIMULATOR` set.
+fn on_simulator() -> bool {
+    std::env::var_os("TT_METAL_SIMULATOR").is_some()
 }
 
 thread_local! {
@@ -212,6 +221,12 @@ copy 32,32 %out [0] = %bo [0]
 #[test]
 #[ignore]
 fn q4_nibble_dequant_matches_the_host_at_small_shape() {
+    // Simulator only (file header): a `TT_HARDWARE` run would take the card,
+    // and this suite does not own the card's VRM transitions.
+    if std::env::var_os("TT_HARDWARE").is_some() {
+        eprintln!("skipping q4_nibble_dequant_matches_the_host_at_small_shape: TT_HARDWARE is set and this file is simulator-only");
+        return;
+    }
     let _device = device();
     let lib = library();
     let compile: Symbol<Compile> = unsafe { lib.get(b"ttCompile\0") }.expect("ttCompile");
