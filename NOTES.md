@@ -12765,3 +12765,10 @@ unpack writes always precede reads in sim order. Silicon datum corruption
 storage/adj/bank/phase variant tried (HYP1-22). Remaining: silicon datum
 readout (MOVB2D dump stalls on cleared valid by design) or tt-metal
 reference execution (UMD board skew).
+
+Tile-routing status (2026-12-15): bf8_two_by_four and acc_two_by_two PASS
+on card via tile path (zeroacc sweep/full, pacing, epilogue DestIncr=8,
+init-before-bases). Remaining: acc_crosses_k_loop (sim+card
+DST_SLOTS_EXHAUSTED compile error in tile routing — allocator liveness:
+12 segments live incl. carried acc duplicates + regs16-19 temps) and
+mcast_band (card 0.0 at (0,32) via tile routing, sim passes).
