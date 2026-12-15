@@ -2637,7 +2637,7 @@ fn lower_with(k: &Kernel, data_base: u32, target: Target) -> Result<Kernel, ttSt
                 // are relative to the tile's base, so the accumulator's tiles
                 // have to be consecutive `DstId` slots (they are, for a block:
                 // the MOP tile body addresses `base + relative row`).
-                let block_mop = false; // tile path for block shapes (see NOTES)
+                let block_mop = true; // tt-metal's block shape; tile path retained for 1x1 statements
                 if block_mop {
                     matmul_block_mop(
                         &mut m,
@@ -3338,6 +3338,11 @@ fn matmul_configure_unpack_mop(m: &mut Kernel, tile_units: u32) -> Result<(), tt
     // GPR, one tile here (`kt_dim` = 1).
     m.push(Core::Unpack, Op::li(reg::T0, tile_units));
     m.push(Core::Unpack, Op::set_dma_reg(reg::T0, UNPACK_GPR_TILE_SIZE_A, false));
+    // Both halves: `ADDDMAREG` adds the whole 32-bit GPR pair, and the hi
+    // half is whatever a previous kernel left there on silicon (the
+    // simulator zeroes GPRs, which hid this — measured: block-MOP replay
+    // landed on garbage pages for odd tiles on card, exact in sim).
+    m.push(Core::Unpack, Op::set_dma_reg(reg::ZERO, UNPACK_GPR_TILE_SIZE_A, true));
     // `_llk_unpack_hw_configure_`'s `FACE_DIM` registers
     // (`cunpack_common.h:921-926`): the face sizes the unpacker's walk reads,
     // both halves of each. A 16x16 face gives 128/64/32/16 elements per
