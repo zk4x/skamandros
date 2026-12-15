@@ -3841,11 +3841,10 @@ pub(crate) fn push_pack_base(m: &mut Kernel, cb: CbId, offset: u32, extra: Optio
     }
 }
 
-/// (The GPR `ADDDMAREG` page walk that used to advance the packer's base
-/// between tiles is gone: every tile rewrites its destination absolutely,
-/// tt-metal's `program_packer_destination` per tile. The walk raced the
-/// packer's destination latch on silicon.)
-
+// (The GPR `ADDDMAREG` page walk that used to advance the packer's base
+// between tiles is gone: every tile rewrites its destination absolutely,
+// tt-metal's `program_packer_destination` per tile. The walk raced the
+// packer's destination latch on silicon.)
 fn page_offset(
     m: &mut Kernel,
     k: &Kernel,
