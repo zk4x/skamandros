@@ -3248,6 +3248,8 @@ fn encode_unpack_quasar(m: &Kernel, ops: &[Op], out: &mut Stream) -> Result<(), 
     let block = quasar_block(Core::Unpack);
     let mut state = QuasarUnpackState::default();
     let mut loops = Vec::new();
+    // Each open `IfNonZero`'s unconditional skip word (`jal` to the end).
+    let mut ifs: Vec<usize> = Vec::new();
     for (index, op) in ops.iter().enumerate() {
         out.cur_tag = index as u32;
         out.note(index, op);
@@ -3268,6 +3270,24 @@ fn encode_unpack_quasar(m: &Kernel, ops: &[Op], out: &mut Stream) -> Result<(), 
                 state.bd = [None, None];
                 open_loop(out, &mut loops, count)?;
             }
+            // A conditional body: the branch the Quasar TRISC itself takes
+            // for `if (x != 0)`. tt-llk quasar writes it in C and the
+            // RISC-V toolchain compiles it to `bne rd, x0` — `cfg_rmw`'s
+            // `if (mask_b0 != 0) { TT_RMWCIB0(...); }`
+            // (`tt_llk_quasar/common/inc/ckernel.h:188-194`), and the busy
+            // spin `do { bstatus.val = csr_read<...>(); } while
+            // (bstatus.replay != 0);` (`ckernel.h:584-591`) is the same
+            // branch. There is no conditional Tensix instruction —
+            // `tt_llk_quasar/instructions/assembly.yaml` carries no branch
+            // form — and all three Quasar compute TRISCs are the one RISC-V
+            // core, so this arm is the Blackhole unpacker's word for word:
+            // a `bne` over the `jal` that jumps the body ([`open_if`]), the
+            // skip patched to the end at [`close_if`]. The lowering emits
+            // the pair on all three roles at once, so the math and pack
+            // encoders carry the same arm and every hart's stream runs the
+            // same If/EndIf structure.
+            Op::IfNonZero { cond } => open_if(out, &mut ifs, cond)?,
+            Op::EndIf => close_if(out, &mut ifs)?,
             Op::EndLoop => close_loop(out, &mut loops)?,
             Op::Setdst { reg } => {
                 // The `DstId` tile an unpack-to-`DstId` lands in.
@@ -3497,6 +3517,9 @@ fn encode_unpack_quasar(m: &Kernel, ops: &[Op], out: &mut Stream) -> Result<(), 
         eprintln!("libskamandros: {status}: the Quasar unpack program ends with {} loop(s) still open", loops.len());
         return Err(status);
     }
+    if !ifs.is_empty() {
+        return Err(crate::status::internal_bug("encode: a Quasar unpack program ends inside an if"));
+    }
     Ok(())
 }
 
@@ -3570,6 +3593,8 @@ fn encode_math_quasar(m: &Kernel, ops: &[Op], out: &mut Stream) -> Result<(), tt
     let mut section: Option<DstId> = None;
     let mut at = 0usize;
     let mut loops = Vec::new();
+    // Each open `IfNonZero`'s unconditional skip word (`jal` to the end).
+    let mut ifs: Vec<usize> = Vec::new();
     while at < ops.len() {
         out.cur_tag = at as u32;
         out.note(at, &ops[at]);
@@ -3607,6 +3632,14 @@ fn encode_math_quasar(m: &Kernel, ops: &[Op], out: &mut Stream) -> Result<(), tt
                 section = None;
                 open_loop(out, &mut loops, count)?;
             }
+            // The same RISC-V branch arm the unpacker carries: a `bne` over
+            // the `jal` that jumps the body ([`open_if`]/[`close_if`]), the
+            // TRISC's own branch for `if (x != 0)` — tt-llk quasar's
+            // `cfg_rmw` `if (mask_b0 != 0)`
+            // (`tt_llk_quasar/common/inc/ckernel.h:188-194`); no conditional
+            // Tensix instruction exists (`instructions/assembly.yaml`).
+            Op::IfNonZero { cond } => open_if(out, &mut ifs, cond)?,
+            Op::EndIf => close_if(out, &mut ifs)?,
             Op::EndLoop => close_loop(out, &mut loops)?,
             Op::SemPost { sem } => {
                 out.extend(qbackend::post_after(quasar_semaphore(sem)?, idle));
@@ -3657,6 +3690,9 @@ fn encode_math_quasar(m: &Kernel, ops: &[Op], out: &mut Stream) -> Result<(), tt
         let status = ttStatus::TT_ERROR_ENDLOOP_MACHINE;
         eprintln!("libskamandros: {status}: the Quasar math program ends with {} loop(s) still open", loops.len());
         return Err(status);
+    }
+    if !ifs.is_empty() {
+        return Err(crate::status::internal_bug("encode: a Quasar math program ends inside an if"));
     }
     Ok(())
 }
@@ -4199,6 +4235,8 @@ fn encode_pack_quasar(m: &Kernel, ops: &[Op], out: &mut Stream) -> Result<(), tt
     let mut pack_mask: Option<PackMask> = None;
     let mut bd: Option<(CbId, u32)> = None;
     let mut loops = Vec::new();
+    // Each open `IfNonZero`'s unconditional skip word (`jal` to the end).
+    let mut ifs: Vec<usize> = Vec::new();
     for (index, op) in ops.iter().enumerate() {
         out.cur_tag = index as u32;
         out.note(index, op);
@@ -4214,6 +4252,14 @@ fn encode_pack_quasar(m: &Kernel, ops: &[Op], out: &mut Stream) -> Result<(), tt
                 bd = None;
                 open_loop(out, &mut loops, count)?;
             }
+            // The same RISC-V branch arm the unpacker carries: a `bne` over
+            // the `jal` that jumps the body ([`open_if`]/[`close_if`]), the
+            // TRISC's own branch for `if (x != 0)` — tt-llk quasar's
+            // `cfg_rmw` `if (mask_b0 != 0)`
+            // (`tt_llk_quasar/common/inc/ckernel.h:188-194`); no conditional
+            // Tensix instruction exists (`instructions/assembly.yaml`).
+            Op::IfNonZero { cond } => open_if(out, &mut ifs, cond)?,
+            Op::EndIf => close_if(out, &mut ifs)?,
             Op::EndLoop => close_loop(out, &mut loops)?,
             Op::CbReserve { cb, n } => {
                 out.asm(|a| rv::cb::reserve_back(a, reg::A6, u32::from(cb), n, [reg::T0, reg::T1, reg::T2]))?;
@@ -4328,6 +4374,9 @@ fn encode_pack_quasar(m: &Kernel, ops: &[Op], out: &mut Stream) -> Result<(), tt
         let status = ttStatus::TT_ERROR_ENDLOOP_MACHINE;
         eprintln!("libskamandros: {status}: the Quasar pack program ends with {} loop(s) still open", loops.len());
         return Err(status);
+    }
+    if !ifs.is_empty() {
+        return Err(crate::status::internal_bug("encode: a Quasar pack program ends inside an if"));
     }
     Ok(())
 }

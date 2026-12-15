@@ -13249,3 +13249,88 @@ single-seam group is the 11 TT_ERROR_UNSUPPORTED — all named compile-time
 refusals from the Quasar lowering seam (encode.rs:2995/3003), the next
 lowerings Quasar needs after ZeroaccAll. The 12 wrong values are 12 distinct
 seams, so no single group. Sim only; no card run.
+
+### tt-metal mcast protocol vs ours, element by element (2026-12-15)
+
+Reference: classic bmm readers
+(`reader_bmm_tile_layout_in0_sender_in1_receiver.cpp` et al.) and ttnn
+`mcast_pipe.inl` (Flag mode). Ours: `emit_mcast_request` sender +
+receiver GOT/DONE protocol in `lower.rs`.
+
+| Element | tt-metal classic | ttnn mcast_pipe | Ours | Verdict |
+|---|---|---|---|---|
+| Credit (receiver→sender) | receiver `noc_semaphore_inc` on sender sem after INVALID+reserve; sender waits `num_dests`, resets 0 | `consumer_ready_.up` pre-handshake; sender waits `ack_count` | NoC atomic inc on leader `SITE_CREDIT`; leader polls ≥remote, subtracts remote | Equivalent |
+| Source in dests | excluded (`num_dests` excludes source, no loopback) | excluded unless loopback | rect includes leader, `BRCST_SRC_INCLUDE=0` | Equivalent |
+| Payload→flag order | BH: `noc_async_writes_flushed()` between data mcast and flag mcast (separate cmd FIFOs) | linked payload + unlinked flag terminator | linked payload + unlinked flag **and** (since today) NIU drain between payload and flag | Both orderings now held |
+| Flag value | VALID (1) mcast; receiver resets INVALID before crediting | `data_ready_.set(VALID)`, receiver `set(INVALID)` after wait | sender writes word `one` (=1); receiver polls nonzero then stores 0 | Equivalent |
+| Completion | receivers' credits (post-consume) | `fence()` + credits | credits + DONE counter chain | Equivalent |
+| Consumer gate | compute `cb_wait_front` on local wr ptr (receiver reader `cb_push_back` after VALID) | wait_min(VALID) then caller reads | GOT counter wait at loop head + cbwait on wr ptr | Equivalent |
+
+Remaining known deltas, none proven load-bearing: (1) our flag clear is a
+plain store 0 by the receiver thread after poll (tt-metal receiver sets
+INVALID *before* crediting — ours credits before poll/clear, same thread
+order so pairing holds); (2) our sender waits credits as a batch
+subtract, tt-metal resets to zero — same arithmetic.
+
+Debugger additions this turn: refusal kind recorded on the refusal path
+only in `dram_read` (pre-issue recording wedged the dispatcher — bisect
+datum: serial suite green with refusal-path form, wedged at gen 31/198
+with pre-issue puts); `SKAM_DEBUG=4` mcast-site pairing audit
+(`print_mcast_sites`: arrive/GOT/DONE/credit counts per site from the
+machine stream, symbolic site tracking) — fires on a deleted-GOT-increment
+probe, silent on clean mcast/zz_expand/bf8 programs.
+
+### Quasar `IfNonZero` arm (2026-12-15)
+
+Closes the census's `IfNonZero { cond: 23 }` pair (2 of the 11
+TT_ERROR_UNSUPPORTED refusals).
+
+**Seam.** `lower` lowers a branch-bounded `VirtLoop` (a bound that is a
+comparison cast to i32 — the program's `%rlb = loop %rli` with
+`%rli = cast (%kk == %kmid)`, at depth 5, so the limit is
+`COMPUTE_PAIRS[5].1 = s7` = 23) to `Op::IfNonZero { cond: limit }`,
+pushed to **all three** compute roles at once (lower.rs:1123), with the
+matching `Op::EndIf` on all three at `VirtEndLoop` (lower.rs:1171-1173).
+The mover encoder already carried the arm (`encode_mover`); none of the
+three Quasar compute encoders did, so `quasar_unsupported` refused the
+first stream that encoded it — the unpacker (t0), after the movers.
+
+**Encoding.** Quasar's TRISC has no conditional Tensix instruction —
+`tt_llk_quasar/instructions/assembly.yaml` carries no branch form;
+branch-if-nonzero is the TRISC's own RISC-V branch. tt-llk quasar writes
+it in C and the toolchain compiles it to `bne rd, x0`: `cfg_rmw`'s
+`if (mask_b0 != 0) { TT_RMWCIB0(...); }`
+(`tt_llk_quasar/common/inc/ckernel.h:188-194`), and the busy spin
+`do { bstatus.val = csr_read<CSR::tensix_busy_status>(); } while
+(bstatus.replay != 0);` (`ckernel.h:584-591`) is the same branch. All
+three Quasar compute TRISCs are the one RISC-V core, so the arm is
+identical per core and is the Blackhole encoders' word for word:
+`open_if`/`close_if` — `bne cond, zero` skips the `jal` that jumps over
+the body, the skip patched to the end at `EndIf`. Added to
+`encode_unpack_quasar`, `encode_math_quasar`, `encode_pack_quasar`
+(encode.rs:3289/3638/4255), each with its own `ifs` stack, mirroring the
+mover's and the three BH encoders'. No cache invalidation at If/EndIf:
+the BH If arms are arm-only too (their EndLoop forget is the Loop's),
+and no datum asks for more.
+
+**Datum** (qsr sim `$PWD/sims/quasar/libttsim_qsr.so`, serial,
+`SKAM_DEBUG=1` for the refusal names):
+
+| Test | Before | After |
+|---|---|---|
+| `a_block_matmuls_bf8_two_by_four` | `no Quasar lowering for IfNonZero { cond: 23 }`, TT_ERROR_UNSUPPORTED left 4 (e2e.rs:2335) | past IfNonZero; next named seam `TT_ERROR_DATAPATH_DTYPE: a Src unpack of dtype Bf8, which has no register format`, left 78 (e2e.rs:2335) — the census's Bf8 register-format seam, the same text as `a_bfp8_prefill_field_compiles_without_a_device` |
+| `a_tt_metal_mcast_kernel_matmuls_a_band` | the same IfNonZero refusal, left 4 (e2e.rs:2335) | past IfNonZero; next named seam `no Quasar lowering for ZeroaccSpecific { reg: DstId(0), row: 0 }`, TT_ERROR_UNSUPPORTED left 4 (e2e.rs:2335) — the `ZeroaccAll` arm's sibling, a separate slice |
+
+Both stay red at their next named seams; this slice closes IfNonZero
+only and does not chase them (census rule). The branch words are the
+mover's existing Quasar IfNonZero encoding run on the compute harts; no
+qsr run in this slice executes them at runtime — both tests refuse at
+compile before launch.
+
+BH spot-check: `a_block_matmul_is_the_same_product` on the bh sim still
+passes (1 passed). `cargo check` + `cargo fmt --check` clean. No card
+run.
+
+Remaining census refusals by name, unchanged: element run narrower than
+a tile x3, whole-tile transposing unpack x3, converting pack x2,
+TensixSync x1 — plus the two above, now refused at their next seams.
