@@ -450,8 +450,17 @@ impl Role {
             // [`symbolic_trips`] (one more than a saturating counter): long
             // enough to expose a leak, never longer than the old fixed count.
             Op::LoopReg { reg } => {
+                // The clamp must not fall below a bound the same symbolic arg
+                // derives with a smaller shift than the loop's own (`arg >> 1`
+                // here, trips clamped at `arg_value >> 2`): the guard that
+                // compares the counter against that bound (`counter == bound-1`
+                // gating the last channel's push) then never fires in the
+                // model and the push is invisible — a false deadlock on the
+                // 7-channel part, whose bounds shift by one more than the
+                // 8-channel part's. `reg_trips * ARG_SCALE` is the arg word
+                // itself, so every shift of it stays reachable.
                 let trips = match self.reg(reg) {
-                    Some(value) => value.min(self.reg_trips),
+                    Some(value) => value.min(self.reg_trips * ARG_SCALE),
                     None => self.reg_trips,
                 };
                 if trips == 0 {

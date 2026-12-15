@@ -2046,5 +2046,12 @@ fn with_device<T>(f: impl FnOnce(&mut Device) -> Result<T, ttStatus>) -> Result<
 /// device layout has no count to use yet, and must not substitute an
 /// architecture maximum.
 pub fn dram_channels() -> Vec<u8> {
+    // Debug aid: force the channel count lowering realizes layouts with, to
+    // reproduce a fused part's compile host-side (`SKAM_FORCE_BANKS=7`).
+    if let Ok(n) = std::env::var("SKAM_FORCE_BANKS") {
+        if let Ok(n) = n.parse::<u8>() {
+            return (0..n).collect();
+        }
+    }
     with_device(|d| Ok(d.dram_channels())).unwrap_or_default()
 }

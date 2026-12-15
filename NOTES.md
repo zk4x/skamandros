@@ -12598,3 +12598,12 @@ SFP_STOCH_RND emission, values off: `%y = mod %x %c` element 2 got -1 want -2
 (-17 % 3); a second Newton step moved the failure to element 1 (sign), reverted.
 BH passes both ways. Suspect seed accuracy of SFPNONLINEAR vs SFPARECIP feeding
 the exman quotient extraction; needs lane-level trace vs BH sim.
+
+Card datum (2026-12-15): a_tt_metal_mcast_kernel_matmuls_a_band refused
+TT_ERROR_CB_DEADLOCK at compile only on the 7-channel card. Root: pace model
+clamped LoopReg trips to reg_trips while the pack guard bound computes
+arg>>1 = 2*reg_trips-1 from the same symbolic arg, so the Eq guard gating the
+last channel's cb3 push never fired in the model. Clamp raised to
+reg_trips*ARG_SCALE. Compile now passes on card; values wrong at (0,32)
+(inf vs 2240) — 7-bank strip layout seam, open. SKAM_FORCE_BANKS env in
+runtime::dram_channels reproduces 7-bank compile host-side.
