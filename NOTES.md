@@ -12454,3 +12454,16 @@ current sizes. The four dead `%am/%al/%bm/%bl` load replacements in
 `ttnn_binary.rs` (loads removed from the IR in `5a416ad11`) are deleted.
 Datum: e2e 145 passed / 0 failed on the simulator; the ignored ttnn
 comparison still diverges at unpack word 21 (505 vs 65), unchanged.
+
+### Card datum: bf8 two-by-four odd pages wrong on silicon (2026-12-15)
+
+One card run (`TT_HARDWARE=1`, flock, timeout 70,
+`a_block_matmuls_bf8_two_by_four --exact`): device opened clean
+(`/dev/tenstorrent/0`, 120 tiles, AICLK 1350 MHz), launch completed, power
+settled to idle — no wedge. Values red: 4 of 8 pages wrong, pages 1/3/5/7
+(row 0/32, col 32/96) read exponent `0xff` with mantissa `0xc0`/`0x40`
+where the K-sum page (exponent `0x8c`, mantissa `0x40`) is wanted. The
+same test is exact on the simulator. Odd-page-only wrongness is the
+recorded context-switch seam (§10542, §10572: pages 1/3/5/7 on the card);
+the loop-head context reset shipped today did not close it on silicon.
+No second card run was made.
