@@ -12751,3 +12751,8 @@ sim and by design) — storage-vs-read cannot be isolated that way. Remaining
 model: raw-bf8 storage + per-bank exponent registers in sim (HYP=16, not yet
 built). Card suite restored to 141/145 (seeds/pacing/ROW_MOP all reverted;
 suite wedges traced to dirty board history, not code).
+
+acc2x2 single-kblock datum (2026-12-15): K=32 variant (a_k=1, no reload)
+still garbles (16,0) on card (1.8e33), sim exact. Corruption is in first-math
+reads of bank1 (row1) for bf16; bf8 corrupts odd-j reads of bank0. Stale
+mantissas vary with card history; bf8 exponent tracks Aexp+124 exactly.
