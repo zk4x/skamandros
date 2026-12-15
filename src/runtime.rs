@@ -27,7 +27,6 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use crate::compile::Module;
 use crate::device::Device;
 use crate::status::ttStatus;
-use tt_isa::arch::Arch;
 use tt_isa::arch::blackhole::dram::CHANNEL_BYTES;
 use tt_isa::arch::blackhole::mailbox;
 use tt_isa::arch::blackhole::noc::NocCoord;
@@ -664,10 +663,6 @@ enum Cell {
 #[derive(Clone, Debug)]
 pub struct Pending {
     cells: Vec<Cell>,
-    /// The launch grid's physical tiles, for the thread-state dump.
-    tiles: Vec<NocCoord>,
-    /// (base, page_bytes, pages) per cb in declaration order, for the dump.
-    cbs: Vec<(u32, u32, u32)>,
     /// Shared by every clone: a launch can be waited for twice — the queue's
     /// event and the check-6 write-conflict wait clone the same value — and a
     /// ring slot's done word can be overwritten by a later lap before the
@@ -678,7 +673,7 @@ pub struct Pending {
 
 impl Pending {
     fn new(cells: Vec<Cell>) -> Self {
-        Self { cells, tiles: Vec::new(), cbs: Vec::new(), complete: Arc::new(AtomicBool::new(false)) }
+        Self { cells, complete: Arc::new(AtomicBool::new(false)) }
     }
 
     /// A pending with nothing behind it: a user event.
@@ -691,9 +686,8 @@ impl Pending {
 
     /// A launch the dispatcher consumed from ring `slot`: its done word is where
     /// the host hears about it.
-    fn slot(tile: NocCoord, at: u32, generation: u32, slot_after: u32, slot: u32, tiles: Vec<NocCoord>, cbs: Vec<(u32, u32, u32)>) -> Self {
-        let pending = Self::new(vec![Cell::Done { tile, at, generation, slot, slot_after }]);
-        Self { tiles, cbs, ..pending }
+    fn slot(tile: NocCoord, at: u32, generation: u32, slot_after: u32, slot: u32) -> Self {
+        Self::new(vec![Cell::Done { tile, at, generation, slot, slot_after }])
     }
 
     /// Whether every started cell has reported, without waiting.
@@ -737,22 +731,6 @@ impl Pending {
         self.complete.store(true, Ordering::Relaxed);
         Ok(())
     }
-}
-
-/// (base, page_bytes, pages) per cb, declaration order, for the dump.
-fn cb_layout(module: &Module) -> Vec<(u32, u32, u32)> {
-    module.cbs.iter().map(|cb| (cb.base, cb.page_bytes, cb.len)).collect()
-}
-
-/// The grid's physical tiles in logical row-major order, for diagnostics.
-fn grid_tiles(device: &Device, grid: [u32; 2]) -> Result<Vec<NocCoord>, ttStatus> {
-    let mut tiles = Vec::with_capacity(grid[0] as usize * grid[1] as usize);
-    for y in 0..grid[1] {
-        for x in 0..grid[0] {
-            tiles.push(device.tile_at(x, y)?);
-        }
-    }
-    Ok(tiles)
 }
 
 /// Print the mover NIU's completion counters under `SKAM_DEBUG`, before and
@@ -1776,7 +1754,7 @@ fn run_begin(device: &mut Device, module: &Module, params: &[u64], grid: [u32; 2
             reuse: false,
         });
         device.note_slot_filled(0, generation);
-        Pending::slot(dispatcher, ring_done_at(ring, 0), generation, 1, 0, grid_tiles(device, grid)?, cb_layout(module))
+        Pending::slot(dispatcher, ring_done_at(ring, 0), generation, 1, 0)
     };
     // A launch of this module can now be fanned out on the card: every tile has
     // its descriptor, its arguments and its interface template; the programs
@@ -1932,7 +1910,7 @@ fn dispatch_launch(
         reuse: true,
     });
     device.note_slot_filled(slot, generation);
-    Ok(Pending::slot(dispatcher, done_at, generation, written, slot, grid_tiles(device, grid)?, cb_layout(module)))
+    Ok(Pending::slot(dispatcher, done_at, generation, written, slot))
 }
 
 /// The enables bit of each role, in thread order.
