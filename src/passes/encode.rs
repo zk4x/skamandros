@@ -3516,6 +3516,36 @@ fn encode_math_quasar(m: &Kernel, ops: &[Op], out: &mut Stream) -> Result<(), tt
     let mut words = ConfigWords::new();
     config_set(&mut words, qalu::ALU_ACC_CTRL_Fp32_enabled, u32::from(!m.dst_is_16_bit))?;
     config_set(&mut words, qalu::ALU_ACC_CTRL_SFPU_Fp32_enabled, u32::from(!m.dst_is_16_bit))?;
+    // `_llk_math_srcAB_hw_configure_` (`llk_math_common.h:136-144`): implied
+    // SrcA/SrcB formats are disabled (this hart's SEC1 words) and the ALU
+    // format spec carries both sources' register formats with overrides —
+    // otherwise the simulator refuses an FPU read whose implied format
+    // (from the address modifier, Tf32 for an f32 operand) disagrees with
+    // the configured zero (`math_srca_format`, measured 2026-12-15). The
+    // register format follows the destination width, the same mapping the
+    // unpacker writes into `OUT_DATA_FORMAT` (`src_register_format`).
+    {
+        use tt_isa::cfg::quasar::global;
+        let src_fmt = if m.dst_is_16_bit { DATA_FORMAT_BF16 } else { DATA_FORMAT_TF32 };
+        config_set(&mut words, qalu::ALU_FORMAT_SPEC_REG_SrcA_val, src_fmt)?;
+        config_set(&mut words, qalu::ALU_FORMAT_SPEC_REG_SrcA_override, 1)?;
+        config_set(&mut words, qalu::ALU_FORMAT_SPEC_REG_SrcB_val, src_fmt)?;
+        config_set(&mut words, qalu::ALU_FORMAT_SPEC_REG_SrcB_override, 1)?;
+        config_set(&mut words, qalu::ALU_FORMAT_SPEC_REG0_SrcA, src_fmt)?;
+        config_set(&mut words, qalu::ALU_FORMAT_SPEC_REG1_SrcB, src_fmt)?;
+        // The implied-disable words (245/249, this hart's SEC1 slots) sit
+        // past `ConfigWords`' Blackhole-sized table; tt-metal writes them
+        // whole (`cfg[DISABLE_IMPLIED_SRCA_FMT_SEC0_Base + TRISC_ID] = 1`).
+        quasar_config_fields(out, &words)?;
+        quasar_config(
+            out,
+            &[
+                (global::DISABLE_IMPLIED_SRCA_FMT_SEC1_Base.addr32(), 1),
+                (global::DISABLE_IMPLIED_SRCB_FMT_SEC1_Base.addr32(), 1),
+            ],
+        )?;
+        words = ConfigWords::new();
+    }
     // `ALU_ACC_CTRL_Zero_Flag_disabled_src` (word 3) is *not* written: it resets
     // to zero, which is the value the comment above requires, and qsr refuses any
     // store to that word from a TRISC (`tensix_cfg_wr32: reg=3`,
