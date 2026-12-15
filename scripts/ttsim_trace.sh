@@ -87,7 +87,7 @@ DIR=${SKAM_TRACE_DIR:-/tmp/opencode}
 
 build() {
     ( cd "$SRC" && ./make.py src/_out/release_bh/libttsim.so )
-    cp "$ROOT/vendor/soc_descriptor.yaml" "$OUT/"
+    cp "$ROOT/sims/blackhole/soc_descriptor.yaml" "$OUT/"
 }
 
 # run <test> <bits> <watch> <tile> <tag>; echoes the trace path
