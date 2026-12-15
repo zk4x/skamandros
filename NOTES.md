@@ -12772,3 +12772,8 @@ init-before-bases). Remaining: acc_crosses_k_loop (sim+card
 DST_SLOTS_EXHAUSTED compile error in tile routing — allocator liveness:
 12 segments live incl. carried acc duplicates + regs16-19 temps) and
 mcast_band (card 0.0 at (0,32) via tile routing, sim passes).
+
+mcast band via tile routing (2026-12-15): card zeros at odd-j tiles on even
+cores (cols 9,11,17,19,25,27,37,39... = core tiles 1,3 of cores 2,4,6,9),
+sim passes. Block path gave garbage at (0,32) core0 instead. Multicast B
+delivery vs tile-path pacing/induction interaction unresolved.
