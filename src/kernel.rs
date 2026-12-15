@@ -1728,7 +1728,8 @@ impl Kernel {
                 | Op::Wait { .. }
                 | Op::Reserve { .. }
                 | Op::Push { .. }
-                | Op::Pop { .. } => break RegShape::Scalar,
+                | Op::Pop { .. }
+                | Op::Movb2d { .. } => break RegShape::Scalar,
                 _ => unreachable!("shape of a machine op is not a text value"),
             }
         };
@@ -2505,7 +2506,7 @@ impl Kernel {
                         return Err(ttStatus::TT_ERROR_NOT_A_BUFFER);
                     }
                 }
-                Op::EndReader | Op::EndCompute => {}
+                Op::EndReader | Op::EndCompute | Op::Movb2d { .. } => {}
 
                 _ => unreachable!("check runs on the text program"),
             }
@@ -2523,6 +2524,7 @@ impl Kernel {
                         | Op::EndCompute
                         | Op::Grid { .. }
                         | Op::Matmul { .. }
+                        | Op::Movb2d { .. }
                         | Op::Sum { .. }
                         | Op::Max { .. }
                         | Op::Wait { .. }

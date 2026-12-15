@@ -209,9 +209,19 @@ impl Parser {
                         self.push(Op::load(buffer, offset, shape, into));
                         continue;
                     }
-                    "matmul" => {
+                    "movb2d" => {
+                        // Diagnostic dump: copy the SrcB matrix bank into
+                        // DstId section 0's rows (see NOTES diagnostic entry).
                         t.word();
                         let acc = self.value(&mut t)?;
+                        t.end()?;
+                        let _ = acc;
+                        self.push(Op::Movb2d { use_dst32b_lo: false, src_row: 0, addr_mod: 0, move8_rows: false, move4_rows: true, reg: crate::kernel::DstId(0), at: 0 });
+                        continue;
+                    }
+                    "matmul" => {
+                        t.word();
+                        let acc = t.value(&self.symbols)?;
                         let a = self.value(&mut t)?;
                         let b = self.value(&mut t)?;
                         t.end()?;
@@ -224,7 +234,7 @@ impl Parser {
                     }
                     "sum" => {
                         t.word();
-                        let acc = self.value(&mut t)?;
+                        let acc = t.value(&self.symbols)?;
                         let x = self.value(&mut t)?;
                         let s = self.value(&mut t)?;
                         t.end()?;
@@ -233,7 +243,7 @@ impl Parser {
                     }
                     "max" => {
                         t.word();
-                        let acc = self.value(&mut t)?;
+                        let acc = t.value(&self.symbols)?;
                         let x = self.value(&mut t)?;
                         t.skip_space();
                         // A third operand is the program's scaler page; the

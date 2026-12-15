@@ -3241,6 +3241,11 @@ fn lower_with(k: &Kernel, data_base: u32, target: Target) -> Result<Kernel, ttSt
                     }
                 }
             }
+            // Diagnostic dump op (parser `movb2d`): already a machine op,
+            // emitted as-is into the math stream.
+            Op::Movb2d { .. } => {
+                m.push(Core::Math, op.clone());
+            }
             // The arms above cover every `Op`; the matmul/sum-row one is
             // guarded, so the compiler cannot see it does, and a new variant
             // lands here loudly rather than in a silent default.
@@ -4545,14 +4550,18 @@ fn fpu_broadcast(
                     } else {
                         3
                     };
-                    // tt-metal's blackhole `llk_math_eltwise_binary.h:142` chooses
-                    // one clear for the whole instruction: `CLR_AB` for a plain or
-                    // row-broadcast binary op, `CLR_A` for a column or scalar
-                    // broadcast, applied at the end of every face's MOP.
+                    // tt-metal's quasar `llk_math_eltwise_binary_broadcast.h:91-97`:
+                    // every face's last inner-loop ELW clears `SrcB`'s dvalid
+                    // (`CLR_SRCB_VLD` = 2, `set_last_inner_loop_instr`), and the
+                    // last face's last ELW clears both banks
+                    // (`CLR_SRCAB_VLD` = 3, `set_last_outer_loop_instr`,
+                    // `eltwise_binary_op_clr_srcAB_valid`). `Bcast::None` keeps the
+                    // full clear on every face.
                     let clear = if last_phase && last_half {
                         match bcast {
-                            Bcast::Row | Bcast::None => 3,
-                            Bcast::Col | Bcast::Scalar => 1,
+                            Bcast::None => 3,
+                            _ if face == 3 => 3,
+                            _ => 2,
                         }
                     } else {
                         0
