@@ -218,6 +218,12 @@ fn fan_out(op: &str) -> String {
 
 #[test]
 fn pull_matches_push_bit_for_bit() {
+    // No device requested: `ttInit` refuses with neither `TT_HARDWARE` nor
+    // `TT_METAL_SIMULATOR` set, so the test skips instead of failing.
+    if std::env::var_os("TT_HARDWARE").is_none() && std::env::var_os("TT_METAL_SIMULATOR").is_none() {
+        eprintln!("skipping pull_matches_push_bit_for_bit: no device requested");
+        return;
+    }
     // Tile t reads page t; the leader is tile 0. Every tile must output
     // the negation of tile 0's page, under both transports.
     let input: Vec<f32> = (0..2048).map(|i| i as f32 * 0.5 - 256.0).collect();
@@ -241,6 +247,12 @@ fn pull_matches_push_bit_for_bit() {
 /// a rate — only the value gates matter there.
 #[test]
 fn pull_wall() {
+    // No device requested: `ttInit` refuses with neither `TT_HARDWARE` nor
+    // `TT_METAL_SIMULATOR` set, so the test skips instead of failing.
+    if std::env::var_os("TT_HARDWARE").is_none() && std::env::var_os("TT_METAL_SIMULATOR").is_none() {
+        eprintln!("skipping pull_wall: no device requested");
+        return;
+    }
     let launches: usize = std::env::var("SKAM_WALL_LAUNCHES").ok().and_then(|n| n.parse().ok()).filter(|n| *n > 0).unwrap_or(20);
     let nx: usize = std::env::var("SKAM_WALL_NX").ok().and_then(|n| n.parse().ok()).unwrap_or(2);
     let ny: usize = std::env::var("SKAM_WALL_NY").ok().and_then(|n| n.parse().ok()).unwrap_or(1);

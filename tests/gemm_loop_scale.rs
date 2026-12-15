@@ -347,6 +347,12 @@ fn simulated() -> bool {
 
 #[test]
 fn the_loop_gemm_compiles_and_runs_at_scale() {
+    // No device requested: `ttInit` refuses with neither `TT_HARDWARE` nor
+    // `TT_METAL_SIMULATOR` set, so the test skips instead of failing.
+    if std::env::var_os("TT_HARDWARE").is_none() && std::env::var_os("TT_METAL_SIMULATOR").is_none() {
+        eprintln!("skipping the_loop_gemm_compiles_and_runs_at_scale: no device requested");
+        return;
+    }
     close_at_exit();
     let abi = Abi::load();
     // Small ladder on the simulator; the real 12x10 x 192 body is compiled and
@@ -377,6 +383,12 @@ fn the_loop_gemm_compiles_and_runs_at_scale() {
 #[test]
 #[ignore]
 fn the_between_generation_download_scale_ladder() {
+    // No device requested: `ttInit` refuses with neither `TT_HARDWARE` nor
+    // `TT_METAL_SIMULATOR` set, so the test skips instead of failing.
+    if std::env::var_os("TT_HARDWARE").is_none() && std::env::var_os("TT_METAL_SIMULATOR").is_none() {
+        eprintln!("skipping the_between_generation_download_scale_ladder: no device requested");
+        return;
+    }
     if simulated() {
         println!("simulator: no host DMA; the scale ladder is a card gate");
         return;
@@ -471,6 +483,12 @@ fn the_between_generation_download_scale_ladder() {
 #[test]
 #[ignore]
 fn the_k_bisect_ladder() {
+    // No device requested: `ttInit` refuses with neither `TT_HARDWARE` nor
+    // `TT_METAL_SIMULATOR` set, so the test skips instead of failing.
+    if std::env::var_os("TT_HARDWARE").is_none() && std::env::var_os("TT_METAL_SIMULATOR").is_none() {
+        eprintln!("skipping the_k_bisect_ladder: no device requested");
+        return;
+    }
     if simulated() {
         println!("simulator: no host DMA; the K bisect is a card gate");
         return;
