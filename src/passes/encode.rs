@@ -3591,15 +3591,15 @@ fn encode_math_quasar(m: &Kernel, ops: &[Op], out: &mut Stream) -> Result<(), tt
                 // the body once at its base rows, a RISC-V loop around it,
                 // one `INCRWC` stepping `DstId` two rows per trip, `Setrwc`
                 // zeroes containing the counter on both sides.
-                quasar_math_op(&Op::setrwc(0, 0, 0, false, false, false), 0, &mut section, out)?;
+                quasar_math_op(&Op::setrwc(0, 0, 0, false, false, false), 0, m.dst_is_16_bit, &mut section, out)?;
                 open_loop(out, &mut loops, u32::from(count))?;
                 for op in body {
                     repeat_body_op(op)?;
-                    quasar_math_op(op, 0, &mut section, out)?;
+                    quasar_math_op(op, 0, m.dst_is_16_bit, &mut section, out)?;
                 }
-                quasar_math_op(&Op::incrwc(0, 0, 2), 0, &mut section, out)?;
+                quasar_math_op(&Op::incrwc(0, 0, 2), 0, m.dst_is_16_bit, &mut section, out)?;
                 close_loop(out, &mut loops)?;
-                quasar_math_op(&Op::setrwc(0, 0, 0, false, false, false), 0, &mut section, out)?;
+                quasar_math_op(&Op::setrwc(0, 0, 0, false, false, false), 0, m.dst_is_16_bit, &mut section, out)?;
                 at += 1 + len as usize;
                 continue;
             }
@@ -3647,9 +3647,9 @@ fn encode_math_quasar(m: &Kernel, ops: &[Op], out: &mut Stream) -> Result<(), tt
                         *clear = 0;
                     }
                 }
-                quasar_math_op(&op, 0, &mut section, out)?;
+                quasar_math_op(&op, 0, m.dst_is_16_bit, &mut section, out)?;
             }
-            op => quasar_math_op(&op, 0, &mut section, out)?,
+            op => quasar_math_op(&op, 0, m.dst_is_16_bit, &mut section, out)?,
         }
         at += 1;
     }
@@ -3713,7 +3713,7 @@ fn quasar_compare_value(out: &mut Stream, greater: bool, fp32: bool, mod1: u32, 
     Ok(())
 }
 
-fn quasar_math_op(op: &Op, row_delta: u32, section: &mut Option<DstId>, out: &mut Stream) -> Result<(), ttStatus> {
+fn quasar_math_op(op: &Op, row_delta: u32, dst_is_16_bit: bool, section: &mut Option<DstId>, out: &mut Stream) -> Result<(), ttStatus> {
     match op.clone() {
         Op::SetDstTarget { reg } => {
             // The section mechanism: writes the Sec1 dest-target word, the
@@ -4049,6 +4049,28 @@ fn quasar_math_op(op: &Op, row_delta: u32, section: &mut Option<DstId>, out: &mu
         }
         Op::Incrwc { src_a, src_b, dst } => {
             out.push(qencode::incrwc(0, src_a, src_b, dst).map_err(quasar_unusable)?);
+        }
+        Op::ZeroaccAll { .. } => {
+            // Quasar's clear-all-dest, the Blackhole instruction's twin: op
+            // 0x10 with the same field layout and the same five operands in
+            // the same order (`TT_OP_ZEROACC`,
+            // `tt_llk_quasar/common/inc/ckernel_ops.h:1403-1404` against
+            // `tt_llk_blackhole/common/inc/ckernel_ops.h:1054-1055`). Mode 3
+            // is `p_zeroacc::CLR_ALL`
+            // (`tt_llk_quasar/common/inc/ckernel_instr_params.h:298`), the
+            // `assembly.yaml#ZEROACC` 011 "Clear all of dest"; `zeroacc()`
+            // (`tt_llk_quasar/common/inc/ckernel.h:916-921`) issues the same
+            // clear at kernel start. The width bit is the program's `DstId`
+            // width: the pack side passes `EN_32BIT_DEST`
+            // (`tt_llk_quasar/llk_lib/llk_pack_common.h:305`).
+            // `clear_zero_flags`, `addr_mode` and `where` are 0 at every call
+            // site: only clear mode 000 reads the counters, and CLR_ALL
+            // ignores the addr mode (`llk_pack_common.h:302`). No stall
+            // follows — unlike Blackhole's Matrix Unit form, Quasar's
+            // `ZEROACC` issues on the math core itself
+            // (`assembly.yaml#ZEROACC`'s `ex_resource: INSTISSUE`,
+            // `assembly.yaml:729`) and `zeroacc()` issues none.
+            out.push(Instruction::with_operands(&tt_isa::isa::quasar::defs::ZEROACC, &[3, u32::from(!dst_is_16_bit), 0, 0, 0]).map_err(quasar_unusable)?);
         }
         Op::AluAccCtrl { fp32, zero_flag_src } => {
             // `_configure_alu_formats_` (`llk_math_common.h:81-116`) writes the
