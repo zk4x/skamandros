@@ -23,6 +23,7 @@ grid 12,10
 %c4 = const i32 4
 %c32 = const i32 32
 %c48 = const i32 48
+%c8 = const i32 8
 %c5 = const i32 5
 %c6 = const i32 6
 %c7 = const i32 7
@@ -41,37 +42,56 @@ store 32,32 %acc4 = %zero
 store 32,32 %acc5 = %zero
 store 32,32 %acc6 = %zero
 store 32,32 %acc7 = %zero
-# One expand per operand per K trip (tt-metal's reader pair); the compute
-# subloop recomputes its slot offsets inside itself, after the arrival
-# waits at its head — no scalar lives across a wait (tt-metal's compute
-# kernel indexes subblocks with compile-time indices for the same reason).
-%b = loop %kt
-  %slot = mod %b %c4
-  %sba = mul %slot %c2
-  %sbb = mul %slot %c4
-  %f = loop %c2
-    %ap = add %sba %f
-    %fj = mul %f %c32
-    %as = add %arow %fj
-    %ai = add %as %b
-    copy 32,32 %ba [%ap] cores <0, ..> = %pa [%ai]
+# One expand per operand per block, of the whole block (tt-metal's reader
+# pair): in0_block_w = 2 K tiles per block, CBs double-buffered (depth 2,
+# `in0_CB_tiles = in0_block_tiles * 2`). The compute subloop recomputes its
+# slot offsets inside itself, after the arrival waits at its head — no
+# scalar lives across a wait (tt-metal's compute kernel indexes subblocks
+# with compile-time indices for the same reason).
+%b = loop %c16
+  %kk2 = mul %b %c2
+  %kk2h = add %kk2 %c1
+  %slot = mod %b %c2
+  %sba = mul %slot %c4
+  %sbb = mul %slot %c8
+  %k2 = loop %c2
+    %r = loop %c2
+      %k2x2 = mul %k2 %c2
+      %ap = add %sba %k2x2
+      %ap2 = add %ap %r
+      %fj = mul %r %c32
+      %as = add %arow %fj
+      %ai = add %as %kk2
+      %ai2 = add %ai %k2
+      copy 32,32 %ba [%ap2] cores <0, ..> = %pa [%ai2]
+    endloop
   endloop
-  expand %ba [%sba] [%c2] <.., ..> from <0, ..>
-  %g = loop %c4
-    %bp = add %sbb %g
-    %bk = mul %b %c48
-    %bc = add %bk %ncol
-    %bi = add %bc %g
-    copy 32,32 %bb [%bp] cores <.., 0> = %pb [%bi]
+  expand %ba [%sba] [%c4] <.., ..> from <0, ..>
+  %k2b = loop %c2
+    %bk = mul %k2b %c48
+    %g = loop %c4
+      %k2x4 = mul %k2b %c4
+      %bp = add %sbb %k2x4
+      %bp2 = add %bp %g
+      %bc0 = add %kk2 %k2b
+      %bc1 = mul %bc0 %c48
+      %bc = add %bc1 %ncol
+      %bi = add %bc %g
+      copy 32,32 %bb [%bp2] cores <.., 0> = %pb [%bi]
+    endloop
   endloop
-  expand %bb [%sbb] [%c4] <.., ..> from <.., 0>
+  expand %bb [%sbb] [%c8] <.., ..> from <.., 0>
   %ci = loop %c1
-    %slot2 = mod %b %c4
-    %sba2 = mul %slot2 %c2
-    %sbb2 = mul %slot2 %c4
+    %slot2 = mod %b %c2
+    %sba2 = mul %slot2 %c4
+    %sbb2 = mul %slot2 %c8
     load 32,32 %a0 = %ba [%sba2]
     %ar1 = add %sba2 %c1
     load 32,32 %a1 = %ba [%ar1]
+    %ar2 = add %sba2 %c2
+    load 32,32 %a2 = %ba [%ar2]
+    %ar3 = add %sba2 %c3
+    load 32,32 %a3 = %ba [%ar3]
     load 32,32 %b0 = %bb [%sbb2]
     %br1 = add %sbb2 %c1
     load 32,32 %b1 = %bb [%br1]
@@ -79,14 +99,30 @@ store 32,32 %acc7 = %zero
     load 32,32 %b2 = %bb [%br2]
     %br3 = add %sbb2 %c3
     load 32,32 %b3 = %bb [%br3]
+    %br4 = add %sbb2 %c4
+    load 32,32 %b4 = %bb [%br4]
+    %br5 = add %br4 %c1
+    load 32,32 %b5 = %bb [%br5]
+    %br6 = add %br4 %c2
+    load 32,32 %b6 = %bb [%br6]
+    %br7 = add %br4 %c3
+    load 32,32 %b7 = %bb [%br7]
     matmul %acc0 %a0 %b0
+    matmul %acc0 %a2 %b4
     matmul %acc1 %a0 %b1
+    matmul %acc1 %a2 %b5
     matmul %acc2 %a0 %b2
+    matmul %acc2 %a2 %b6
     matmul %acc3 %a0 %b3
+    matmul %acc3 %a2 %b7
     matmul %acc4 %a1 %b0
+    matmul %acc4 %a3 %b4
     matmul %acc5 %a1 %b1
+    matmul %acc5 %a3 %b5
     matmul %acc6 %a1 %b2
+    matmul %acc6 %a3 %b6
     matmul %acc7 %a1 %b3
+    matmul %acc7 %a3 %b7
   endloop
 endloop
 %crow = mul %mt %c48
