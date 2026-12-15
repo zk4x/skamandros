@@ -41,14 +41,21 @@ fn library() -> &'static Library {
             .and_then(|rel| rel.components().next())
             .expect("no profile component in the test binary's path");
         let path: PathBuf = target.join(profile).join(format!("{}skamandros.so", std::env::consts::DLL_PREFIX));
+        let profile_dir = path.parent().and_then(|p| p.file_name()).expect("a profile directory").to_string_lossy().into_owned();
         let cargo = std::env::var("CARGO").unwrap_or_else(|_| "cargo".into());
-        let out = std::process::Command::new(cargo)
-            .arg("build")
-            .arg("--lib")
-            .current_dir(env!("CARGO_MANIFEST_DIR"))
-            .output()
-            .expect("cargo runs");
-        assert!(out.status.success(), "cargo build --lib failed");
+        let mut command = std::process::Command::new(cargo);
+        command.arg("build").arg("--lib").current_dir(env!("CARGO_MANIFEST_DIR"));
+        match profile_dir.as_str() {
+            "debug" => {}
+            "release" => {
+                command.arg("--release");
+            }
+            other => {
+                command.args(["--profile", other]);
+            }
+        }
+        let out = command.output().expect("cargo runs");
+        assert!(out.status.success(), "cargo build --lib failed for {profile_dir}:\n{}", String::from_utf8_lossy(&out.stderr));
         unsafe { Library::new(&path) }.expect("dlopen libskamandros.so")
     })
 }

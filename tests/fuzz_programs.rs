@@ -60,8 +60,30 @@ fn library() -> &'static Library {
     static LIB: OnceLock<Library> = OnceLock::new();
     LIB.get_or_init(|| {
         let path = library_path();
+        build_library(&path);
         unsafe { Library::new(&path) }.unwrap_or_else(|e| panic!("dlopen {}: {e}", path.display()))
     })
+}
+
+/// `cargo build --lib` in the profile `path`'s directory names: `debug` and
+/// `release` have their own flags, any other profile is named. A build failure
+/// is the test's failure, with cargo's own message.
+fn build_library(path: &PathBuf) {
+    let profile = path.parent().and_then(|p| p.file_name()).expect("a profile directory").to_string_lossy().into_owned();
+    let cargo = std::env::var("CARGO").unwrap_or_else(|_| "cargo".into());
+    let mut command = std::process::Command::new(cargo);
+    command.arg("build").arg("--lib").current_dir(env!("CARGO_MANIFEST_DIR"));
+    match profile.as_str() {
+        "debug" => {}
+        "release" => {
+            command.arg("--release");
+        }
+        other => {
+            command.args(["--profile", other]);
+        }
+    }
+    let out = command.output().expect("cargo runs");
+    assert!(out.status.success(), "cargo build --lib failed for {profile}:\n{}", String::from_utf8_lossy(&out.stderr));
 }
 
 fn device() -> MutexGuard<'static, ()> {
