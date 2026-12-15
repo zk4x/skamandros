@@ -174,6 +174,7 @@ fn named_dst(op: &Op) -> Option<DstId> {
     match *op {
         Op::Setdst { reg }
         | Op::ZeroaccHalf { reg }
+        | Op::ZeroaccSpecific { reg, .. }
         | Op::SetDstTarget { reg }
         | Op::Mvmul { reg, .. }
         | Op::Elw { reg, .. }
@@ -636,7 +637,7 @@ fn dst_touches(op: &Op) -> Vec<(DstId, bool)> {
         Op::SetDstTarget { reg } => vec![(reg, true)],
         // A half-bank clear names the region's first slot so the rename moves
         // with the block; the clear itself is a write of the whole half.
-        Op::ZeroaccHalf { reg } => vec![(reg, true)],
+        Op::ZeroaccHalf { reg } | Op::ZeroaccSpecific { reg, .. } => vec![(reg, true)],
         Op::Mvmul { reg, .. } => vec![(reg, true)],
         Op::Elw { reg, .. } | Op::Gapool { reg, .. } | Op::Gmpool { reg, .. } | Op::Mova2d { reg, .. } | Op::Movb2d { reg, .. } => vec![(reg, true)],
         Op::Movd2b { reg, .. } => vec![(reg, false)],
@@ -998,6 +999,7 @@ fn dst_segments(m: &Kernel, recorded: &[bool]) -> (BTreeMap<usize, Segment>, Vec
         // back as another stage's value (`NOTES.md` (29o-44)).
         let in_place = matches!(op, Op::Mvmul { .. } | Op::Gapool { .. } | Op::Gmpool { .. } | Op::Movb2d { .. } | Op::Mova2d { .. });
         let touches: Vec<(DstId, bool)> = match *op {
+            Op::ZeroaccSpecific { reg, .. } => vec![(reg, true)],
             Op::ZeroaccHalf { reg } => {
                 // The clear owns the whole section of its named slot, not only
                 // the first register the op names.
@@ -1120,6 +1122,7 @@ fn rewrite_dsts(op: &mut Op, rename: &BTreeMap<DstId, DstId>) {
         | Op::Sfpstore { reg, .. }
         | Op::Setdst { reg }
         | Op::ZeroaccHalf { reg }
+        | Op::ZeroaccSpecific { reg, .. }
         | Op::SetDstTarget { reg }
         | Op::Mvmul { reg, .. }
         | Op::Elw { reg, .. }

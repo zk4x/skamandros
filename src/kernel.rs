@@ -1131,6 +1131,7 @@ fn write_op(f: &mut dyn fmt::Write, op: &Op) -> fmt::Result {
         Op::Setdst { reg } => write!(f, "setdst dst{}", reg.0),
         Op::ZeroaccAll { reg } => write!(f, "zeroacc all of dst{}", reg.0),
         Op::ZeroaccHalf { reg } => write!(f, "zeroacc half of dst{}", reg.0),
+        Op::ZeroaccSpecific { reg, row } => write!(f, "zeroacc row {row} of dst{}", reg.0),
         Op::SetDstTarget { reg } => write!(f, "setdsttarget dst{}", reg.0),
         Op::QuasarPackBase { cb, offset, extra } => {
             write!(f, "quasarpackbase {} +{offset}", cb_name(cb))?;

@@ -1166,6 +1166,23 @@ impl Shadow {
             "SETADCXX" | "SETADCZW" | "SETADCXY" | "SETADC" => "adc counters".into(),
             "ZEROACC" => {
                 self.audit_cfg(220, at, "ZEROACC");
+                if f("Mode") == 0 {
+                    // CLR_SPECIFIC: one row of the DEST_TARGET slot.
+                    if let Some(&target) = self.thr.get(&1) {
+                        let slot = (target / 64) as usize;
+                        if slot < 16 {
+                            self.dst_zeroed[slot] = true;
+                            self.dst_zeroed_at[slot] = Some(at);
+                        }
+                    }
+                } else if f("Mode") == 1 {
+                    // CLR_16ROWS: imm10 packs four registers per unit.
+                    let slot = (f("Imm10") / 4) as usize;
+                    if slot < 16 {
+                        self.dst_zeroed[slot] = true;
+                        self.dst_zeroed_at[slot] = Some(at);
+                    }
+                }
                 self.apply_zeroacc(f("Mode"), f("UseDst32b"), f("Imm10"), at);
                 format!("zero Dst slots cleared (mode {} use32b={} imm10={})", f("Mode"), f("UseDst32b"), f("Imm10"))
             }

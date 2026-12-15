@@ -2268,6 +2268,16 @@ fn encode_math_op(op: &Op, row_delta: u32, dst_is_16_bit: bool, out: &mut Stream
         Op::Incrwc { src_a, src_b, dst } => {
             out.push(encode::Incrwc::ZERO.dst_cr(0).src_b_cr(0).src_a_cr(0).dst_inc(dst).src_b_inc(src_b).src_a_inc(src_a).encode().map_err(bad_isa)?);
         }
+        Op::ZeroaccSpecific { reg, row } => {
+            // `TTI_ZEROACC(p_zeroacc::CLR_16ROWS, 0, 0, ADDR_MOD_1, where)`:
+            // sixteen consecutive rows at `where * 16` (the eltwise binary
+            // kernel's normal dest clear, `llk_math_eltwise_binary.h:570-575`
+            // — the per-row CLR_SPECIFIC fallback is 16-bit-bank-boundary
+            // only, and mode 4 (32b one-row) is not modelled by ttsim).
+            // `where` packs four registers per unit: imm10 = reg*4 + row/16.
+            out.push(encode::zeroacc(1, 0, 1, u32::from(reg) * 4 + row / 16).map_err(|e| bad(e, op))?);
+            out.push(backend::stallwait(block::SFPU | block::SYNC, cond::MATRIX_BUSY).map_err(|e| bad(e, op))?);
+        }
         Op::ZeroaccAll { .. } | Op::ZeroaccHalf { .. } => {
             // `TTI_ZEROACC(p_zeroacc::CLR_ALL | CLR_HALF,
             // is_fp32_dest_acc_en, 0, ADDR_MOD_1, where)`

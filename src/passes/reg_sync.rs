@@ -447,6 +447,9 @@ fn collect_dsts(kernel: &Kernel, ops: &[(Core, Op)], recorded: &[bool]) -> Resul
                     }
                 }
             }
+            Op::ZeroaccSpecific { reg, .. } => {
+                touched.push((reg, true, at, Some(MathUnit::Matrix)));
+            }
             Op::ZeroaccHalf { reg } => {
                 let half = u32::from(reg) / (u32::from(kernel.dst_slots()) / 2);
                 for (other, _) in kernel.dsts.iter() {

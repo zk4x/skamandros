@@ -415,6 +415,11 @@ pub enum Op {
     /// when the fill's region is exactly one half; `reg` is the region's first
     /// slot, the half being its slot index over half the bank.
     ZeroaccHalf { reg: DstId },
+    /// `ZEROACC` with `CLR_SPECIFIC`: clear one row of `reg` (`row` within the
+    /// tile, addressed absolutely from the DEST_TARGET base the lowering set
+    /// for `reg`). This is tt-metal's `zeroacc_face_by_row`
+    /// (`llk_math_eltwise_binary.h:363-381`): sixteen such clears, rows 0..16.
+    ZeroaccSpecific { reg: DstId, row: u32 },
     /// The Matrix Unit's destination base for a `MOP` run: tt-metal's
     /// `set_dst_write_addr<DstTileShape::Tile32x32, ...>` writes the tile's
     /// register, `tile << 6`, into `DEST_TARGET_REG_CFG_MATH_Offset`

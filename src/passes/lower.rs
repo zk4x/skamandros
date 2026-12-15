@@ -1652,35 +1652,49 @@ fn lower_with(k: &Kernel, data_base: u32, target: Target) -> Result<Kernel, ttSt
                     match clear {
                         Some(op) => m.push(Core::Math, op),
                         None => {
-                            m.push(Core::Math, Op::thread_word(DEST_TARGET_REG_CFG_MATH_OFFSET, 0));
-                            m.push(Core::Math, Op::lane_const(LRegId(0), bits));
-                            // The sweep's rows come from each instruction's
-                            // `at`, so the unit's counter must not step: the
-                            // address mode it runs is the same entry a matmul
-                            // configures with `dest += 8`, and that step would
-                            // move every store past the row it names — the
-                            // first launch inherits a clear entry and the
-                            // second inherits the previous launch's `+= 8`, so
-                            // it clears two rows of every four and leaves the
-                            // rest at the old values. A clear-by-row op
-                            // programs its own no-increment entry
-                            // (`zeroacc_face_by_row` runs `ADDR_MOD_1`, set to
-                            // `dest.incr = 0` by its init,
-                            // `llk_math_eltwise_binary.h:356-376`).
-                            m.push(
-                                Core::Math,
-                                thread_word(&[
-                                    (thread::ADDR_MOD_DST_SEC0_DestIncr, 0u16),
-                                    (thread::ADDR_MOD_DST_SEC0_DestCR, 0),
-                                    (thread::ADDR_MOD_DST_SEC0_DestClear, 0),
-                                ])?,
-                            );
-                            // An SFPU store covers a row pair (`SFPSTORE`
-                            // refuses an odd row and writes two), the same step
-                            // the datapath uses.
-                            for reg in regs {
-                                for row in (0..rows).step_by(2) {
-                                    m.push(Core::Math, Op::sfpstore(LRegId(0), reg, row, acc_dtype));
+                            if m.dst_is_16_bit {
+                                // tt-metal's `zeroacc_face_by_row`
+                                // (`llk_math_eltwise_binary.h:363-381`, 16-bit
+                                // banks only): one ZEROACC(CLR_SPECIFIC) per
+                                // row under ADDR_MOD_1 (dest.incr = 0,
+                                // programmed here), DEST_TARGET at each
+                                // register in turn. The SFPSTORE sweep this
+                                // replaces used absolute Imm10 rows, which the
+                                // simulator models absolutely but silicon does
+                                // not (measured: multi-register fills left odd
+                                // registers stale on the card, exact in sim).
+                                m.push(
+                                    Core::Math,
+                                    thread_word(&[
+                                        (thread::ADDR_MOD_DST_SEC1_DestIncr, 0u16),
+                                        (thread::ADDR_MOD_DST_SEC1_DestCR, 0),
+                                        (thread::ADDR_MOD_DST_SEC1_DestClear, 0),
+                                    ])?,
+                                );
+                                for reg in regs {
+                                    for row in (0..rows).step_by(16) {
+                                        m.push(Core::Math, Op::ZeroaccSpecific { reg, row });
+                                    }
+                                }
+                            } else {
+                                // 32-bit banks keep the SFPSTORE sweep: tt-metal's
+                                // per-row clear is restricted to 16-bit banks
+                                // (`bank_is_16bit` gate above), and the sweep is
+                                // exact there (measured: f32 fills pass on card).
+                                m.push(Core::Math, Op::thread_word(DEST_TARGET_REG_CFG_MATH_OFFSET, 0));
+                                m.push(Core::Math, Op::lane_const(LRegId(0), bits));
+                                m.push(
+                                    Core::Math,
+                                    thread_word(&[
+                                        (thread::ADDR_MOD_DST_SEC0_DestIncr, 0u16),
+                                        (thread::ADDR_MOD_DST_SEC0_DestCR, 0),
+                                        (thread::ADDR_MOD_DST_SEC0_DestClear, 0),
+                                    ])?,
+                                );
+                                for reg in regs {
+                                    for row in (0..rows).step_by(2) {
+                                        m.push(Core::Math, Op::sfpstore(LRegId(0), reg, row, acc_dtype));
+                                    }
                                 }
                             }
                         }
