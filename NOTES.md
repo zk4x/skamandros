@@ -12694,3 +12694,11 @@ REG2+REG3 image, cunpack_common.h:882-897) and writes Unp_LF8_4b_exp=0.
 REG1-word seed tried and reverted (sim refuses the write; card unchanged —
 stale REG2/REG1 fields are not the bf8 mechanism). bf8 card datum unchanged:
 odd pages inf.
+
+bf8 group datum (2026-12-15): A exponents nonzero only in group 0 (byte0=0x84,
+bytes1-63=0), mantissas all 0x40. Card: odd pages corrupt ONLY group 0
+(exp 0xff); groups1-7 clean zeros. Even pages correct everywhere. With all
+A exp=0: odd pages 0. So corruption scales only nonzero-exponent A datums
+by a huge factor at read (exp=0 datums flush to 0 at unpack and stay 0).
+Sim bank/format protocol verified clean via trace (SrcB bank constant per
+row, fmt 6 both banks, all 8192 MVMULs).
