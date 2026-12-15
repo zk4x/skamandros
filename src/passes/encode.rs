@@ -1881,6 +1881,10 @@ fn encode_math(ops: &[Op], out: &mut Stream, dst_is_16_bit: bool, core_info: u32
             at += 1;
             continue;
         }
+        if encode_sem(&ops[at], out)? || encode_ctrl(&ops[at], out)? {
+            at += 1;
+            continue;
+        }
         match ops[at].clone() {
             Op::Repeat { len, count } => {
                 let body = ops.get(at + 1..at + 1 + len as usize).ok_or_else(|| {
@@ -2355,11 +2359,6 @@ fn encode_math_op(op: &Op, row_delta: u32, dst_is_16_bit: bool, out: &mut Stream
             // conditions ttsim models as 0x80/0x100.
             out.push(stallwait(block::MATRIX, cond::MATRIX_BUSY | cond::SFPU_BUSY | 0x80 | 0x100)?);
         }
-        Op::SemWaitFree { sem } => {
-            out.push(sync::wait_below_max(semaphore(sem)?, Before::EVERYTHING));
-        }
-        Op::TensixSync => encode_tensix_sync(out)?,
-        Op::MopSync => encode_mop_sync(out)?,
         Op::SemPost { sem } => {
             // Both the SFPU and the Matrix Unit (the FPU's `ELW`s and the
             // matmul/pool ops) write `DstId`, so both pipelines drain before the
@@ -2367,21 +2366,6 @@ fn encode_math_op(op: &Op, row_delta: u32, dst_is_16_bit: bool, out: &mut Stream
             // `ELW`'s result be packed while it is still in flight.
             out.extend(post_after_drained(cond::SFPU_BUSY | cond::MATRIX_BUSY, semaphore(sem)?)?);
         }
-        Op::SemWait { sem, .. } => {
-            let s = semaphore(sem)?;
-            out.extend(sync::take(s, Before::EVERYTHING));
-        }
-        Op::SemWaitNoGet { sem, .. } => {
-            out.push(sync::wait_nonzero(semaphore(sem)?, Before::EVERYTHING));
-        }
-        Op::SemGet { sem } => out.push(sync::get(semaphore(sem)?)),
-        Op::Mop { template, count, mask_lo } => out.push(
-            backend::mop(u32::from(template), u32::from(count), u32::from(mask_lo)).map_err(|_| ttStatus::TT_ERROR_STALLWAIT)?,
-        ),
-        Op::Replay { index, count, exec, load } => out.push(
-            encode::replay(u32::from(index), u32::from(count), u32::from(exec), u32::from(load))
-                .map_err(|_| ttStatus::TT_ERROR_STALLWAIT)?,
-        ),
         other => return Err(refuse(ttStatus::TT_ERROR_NOT_MATH, format_args!("the math core has no encoding for {other:?}"))),
     }
     Ok(())
