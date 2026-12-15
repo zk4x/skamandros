@@ -132,44 +132,39 @@ impl Kernel {
         let Some(&(_, _, _, _, _, _)) = writes.first() else {
             return;
         };
-        // Assign each write a context in program order: a unit-0 write followed
-        // by a unit-1 write starts a new tile, which flips the ping-pong context
+        // Assign each write a context in program order: a unit-1 write followed
+        // by a unit-0 write starts a new tile, which flips the ping-pong context
         // (`TT_MOP(..., unp_cfg_context ? 0xff : 0)`, tt-metal
         // `llk_unpack_AB_matmul.h:453`). The assignment is static; a loop body
         // whose last write lands in a different context than its first write
         // must reset to the first write's context on every trip, otherwise a
         // switch inside a nested or inner loop leaks across the back edge and
         // the next trip's first write targets a context the thread word does not
-        // select (the spilled-accumulator `k` loop's `unpack u0`). A body whose
-        // first and last writes share a context needs no reset: parity already
-        // returns to its start value at the back edge, and tt-metal has no
-        // loop-head switch to overtake the previous trip's last MOP on silicon
-        // (the bf8 two-by-four card failure, 2026-12-15).
+        // select (the spilled-accumulator `k` loop's `unpack u0`).
         let mut write_ctx: Vec<u16> = vec![0; writes.len()];
         let mut next_context = 0u16;
         let mut previous_cfg: Option<u16> = None;
         for (i, &(_, _, _, cfg, _, _)) in writes.iter().enumerate() {
-            if previous_cfg.is_some_and(|previous| previous == bases[0] && cfg == bases[1]) {
+            if previous_cfg.is_some_and(|previous| previous == bases[1] && cfg == bases[0]) {
                 next_context ^= 1;
             }
             write_ctx[i] = next_context;
             previous_cfg = Some(cfg);
         }
         // The first write in each loop body fixes the context that body starts
-        // in on every trip — unless the body's last write already lands in that
-        // same context, in which case parity is restored at the back edge and
-        // no reset is emitted. Mark a reset write so the loop head emits the
-        // reset switch and the linear switch below does not duplicate it.
+        // in on every trip. Mark it so the loop head emits the reset switch and
+        // the linear switch below does not duplicate it. (A parity skip based on
+        // first/last write contexts was tried 2026-12-15 and reverted the same
+        // day: nested-loop resets change the dynamically selected context
+        // without any write, so static first/last equality does not imply the
+        // back edge restores parity — `a_spilled_accumulator_keeps_the_whole_k_sum`
+        // and `sum_row_of_a_nested_fold_packs_every_key` both went red.)
         let mut loop_start: BTreeMap<usize, u16> = BTreeMap::new();
         let mut reset_write = vec![false; writes.len()];
         for &(loop_at, end_at) in &unpack_loops {
-            let body: Vec<usize> =
-                writes.iter().enumerate().filter(|(_, w)| loop_at < w.1 && w.1 < end_at).map(|(wi, _)| wi).collect();
-            if let (Some(&first), Some(&last)) = (body.first(), body.last()) {
-                if write_ctx[first] != write_ctx[last] {
-                    loop_start.insert(loop_at, write_ctx[first]);
-                    reset_write[first] = true;
-                }
+            if let Some((wi, _)) = writes.iter().enumerate().find(|(_, w)| loop_at < w.1 && w.1 < end_at) {
+                loop_start.insert(loop_at, write_ctx[wi]);
+                reset_write[wi] = true;
             }
         }
         let mut out: Vec<(Core, Op)> = Vec::with_capacity(entries.len() + writes.len());

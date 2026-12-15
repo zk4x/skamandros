@@ -3929,8 +3929,13 @@ fn unpack_bases_together(
     // No per-tile drain: the pair goes into the context the previous tile is
     // not unpacking from, which is tt-metal's `wait_for_next_context(2)` with
     // two contexts in flight (`llk_unpack_AB_matmul.h:389-427`).
-    push_unpack_base_quiet(m, a.0, 1, a.1, a.2)?;
+    // tt-metal's `_llk_unpack_configure_addresses_(address_b, address_a, cfg)`
+    // writes SEC0 (its B) first, then SEC1 (its A) (`llk_unpack_common.h:366-375`,
+    // call site `llk_unpack_AB_matmul.h:379`); the silicon bf8 odd-page failure
+    // survived every other element of the per-call sequence matching, so the
+    // store order is aligned with the reference as the last stream delta.
     push_unpack_base_quiet(m, b.0, 0, b.1, b.2)?;
+    push_unpack_base_quiet(m, a.0, 1, a.1, a.2)?;
     use tt_isa::arch::blackhole::backend::block;
     // tt-metal's call order: both stores, then `semaphore_post`, then **one**
     // `TTI_STALLWAIT(p_stall::STALL_UNPACK, p_stall::TRISC_CFG)` (B3, C10)
