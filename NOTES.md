@@ -12777,3 +12777,18 @@ mcast band via tile routing (2026-12-15): card zeros at odd-j tiles on even
 cores (cols 9,11,17,19,25,27,37,39... = core tiles 1,3 of cores 2,4,6,9),
 sim passes. Block path gave garbage at (0,32) core0 instead. Multicast B
 delivery vs tile-path pacing/induction interaction unresolved.
+
+Card fixes landed (2026-12-15), suite back to 141/145 then 143/145:
+- Tile-path routing for block shapes (block_mop=false) + sim-visible fixes:
+  * ZeroaccAll for >=half regions (parity-independent); ZeroaccAll{reg}
+    carries its section so alloc does not stretch unrelated live ranges
+    (DST_SLOTS_EXHAUSTED on spill program fixed).
+  * Tile-path semaphore pacing (poll+get) mirroring tt-metal per-call credit.
+  * Tile epilogue restores ADDR_MOD_DST_SEC0 DestIncr=8 (clearing it froze
+    the dst counter walk for following tiles: 2x accumulation on sim).
+  * matmul_tile_mop first-init (counters+unpack config) emitted BEFORE base
+    stores (bf8 tile0 corrupted on card when config landed between bases
+    and UNPACR).
+  Result on card: a_block_matmuls_bf8_two_by_four, acc_two_by_two and
+  acc_crosses_a_k_loop PASS. Remaining: mcast band (zeros at odd-j tiles on
+  cores 2,4,6,9,10,11 via tile routing; garbage via block path).
