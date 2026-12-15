@@ -663,6 +663,10 @@ enum Cell {
 #[derive(Clone, Debug)]
 pub struct Pending {
     cells: Vec<Cell>,
+    /// The launch grid's physical tiles, for the thread-state dump.
+    tiles: Vec<NocCoord>,
+    /// (base, page_bytes, pages) per cb in declaration order, for the dump.
+    cbs: Vec<(u32, u32, u32)>,
     /// Shared by every clone: a launch can be waited for twice — the queue's
     /// event and the check-6 write-conflict wait clone the same value — and a
     /// ring slot's done word can be overwritten by a later lap before the
@@ -673,7 +677,7 @@ pub struct Pending {
 
 impl Pending {
     fn new(cells: Vec<Cell>) -> Self {
-        Self { cells, complete: Arc::new(AtomicBool::new(false)) }
+        Self { cells, tiles: Vec::new(), cbs: Vec::new(), complete: Arc::new(AtomicBool::new(false)) }
     }
 
     /// A pending with nothing behind it: a user event.
@@ -686,8 +690,9 @@ impl Pending {
 
     /// A launch the dispatcher consumed from ring `slot`: its done word is where
     /// the host hears about it.
-    fn slot(tile: NocCoord, at: u32, generation: u32, slot_after: u32, slot: u32) -> Self {
-        Self::new(vec![Cell::Done { tile, at, generation, slot, slot_after }])
+    fn slot(tile: NocCoord, at: u32, generation: u32, slot_after: u32, slot: u32, tiles: Vec<NocCoord>, cbs: Vec<(u32, u32, u32)>) -> Self {
+        let pending = Self::new(vec![Cell::Done { tile, at, generation, slot, slot_after }]);
+        Self { tiles, cbs, ..pending }
     }
 
     /// Whether every started cell has reported, without waiting.
@@ -729,8 +734,55 @@ impl Pending {
             }
         }
         self.complete.store(true, Ordering::Relaxed);
+        if std::env::var_os("SKAM_DUMP_THREAD").is_some() {
+            for tile in &self.tiles {
+                device.select(*tile);
+                for (name, mb) in [
+                    ("b", mailbox::launch::Mailbox::b()),
+                    ("t0", mailbox::launch::Mailbox::of(0)),
+                    ("t1", mailbox::launch::Mailbox::of(1)),
+                    ("t2", mailbox::launch::Mailbox::of(2)),
+                    ("nc", mailbox::launch::Mailbox::nc()),
+                ] {
+                    let mut thr = Vec::new();
+                    for i in 0..68u32 {
+                        let v = device.read32(mb.dump_offset(8 + i / 16, i % 16)).unwrap_or(0);
+                        if v != 0 {
+                            thr.push((i, v));
+                        }
+                    }
+                    let key_cfg: Vec<u32> = [0u32, 1, 220].iter().map(|w| device.read32(mb.dump_offset(13, *w)).unwrap_or(0)).collect();
+                    if !thr.is_empty() || key_cfg.iter().any(|v| *v != 0) {
+                        eprintln!("[dump-thread] tile ({}, {}) {} thr={thr:?} cfg[0,1,220]={key_cfg:?}", tile.x(), tile.y(), name);
+                    }
+                }
+                // CB slot heads (%bb is cb index 1 in the band program): the
+                // first element of every page names a delivery failure (zero/
+                // stale) vs a compute failure (correct ones) directly.
+                for (ci, &(base, page_bytes, pages)) in self.cbs.iter().enumerate() {
+                    let heads: Vec<u32> = (0..pages).map(|p| device.read32(u64::from(base + p * page_bytes)).unwrap_or(0xdead)).collect();
+                    eprintln!("[dump-cb] tile ({}, {}) cb{ci} heads={heads:04x?}", tile.x(), tile.y());
+                }
+            }
+        }
         Ok(())
     }
+}
+
+/// (base, page_bytes, pages) per cb, declaration order, for the dump.
+fn cb_layout(module: &Module) -> Vec<(u32, u32, u32)> {
+    module.cbs.iter().map(|cb| (cb.base, cb.page_bytes, cb.len)).collect()
+}
+
+/// The grid's physical tiles in logical row-major order, for diagnostics.
+fn grid_tiles(device: &Device, grid: [u32; 2]) -> Result<Vec<NocCoord>, ttStatus> {
+    let mut tiles = Vec::with_capacity(grid[0] as usize * grid[1] as usize);
+    for y in 0..grid[1] {
+        for x in 0..grid[0] {
+            tiles.push(device.tile_at(x, y)?);
+        }
+    }
+    Ok(tiles)
 }
 
 /// Print the mover NIU's completion counters under `SKAM_DEBUG`, before and
@@ -1464,6 +1516,19 @@ fn run_begin(device: &mut Device, module: &Module, params: &[u64], grid: [u32; 2
         // but the dispatcher and the movers write their own words: a fresh
         // installation forgets this tile's cache first.
         device.forget_staged(0, u64::MAX);
+        // Thread-dump trigger (see the firmware snapshot in corpus::run_exec):
+        // the TRACE word of each role mailbox, set only under SKAM_DUMP_THREAD.
+        if std::env::var_os("SKAM_DUMP_THREAD").is_some() {
+            for mb in [
+                mailbox::launch::Mailbox::b(),
+                mailbox::launch::Mailbox::of(0),
+                mailbox::launch::Mailbox::of(1),
+                mailbox::launch::Mailbox::of(2),
+                mailbox::launch::Mailbox::nc(),
+            ] {
+                let _ = device.write32(mb.trace(), 1);
+            }
+        }
         // A replacement rewrites the slot layout and the descriptor in place.
         // `RING_BASE` is a device constant, so the base store at the end of the
         // install does not turn the previous ring off on the way in: B keeps
@@ -1754,7 +1819,7 @@ fn run_begin(device: &mut Device, module: &Module, params: &[u64], grid: [u32; 2
             reuse: false,
         });
         device.note_slot_filled(0, generation);
-        Pending::slot(dispatcher, ring_done_at(ring, 0), generation, 1, 0)
+        Pending::slot(dispatcher, ring_done_at(ring, 0), generation, 1, 0, grid_tiles(device, grid)?, cb_layout(module))
     };
     // A launch of this module can now be fanned out on the card: every tile has
     // its descriptor, its arguments and its interface template; the programs
@@ -1910,7 +1975,7 @@ fn dispatch_launch(
         reuse: true,
     });
     device.note_slot_filled(slot, generation);
-    Ok(Pending::slot(dispatcher, done_at, generation, written, slot))
+    Ok(Pending::slot(dispatcher, done_at, generation, written, slot, grid_tiles(device, grid)?, cb_layout(module)))
 }
 
 /// The enables bit of each role, in thread order.

@@ -733,6 +733,14 @@ impl Shadow {
         }
     }
 
+    /// Audit: an op reading cfg word `idx` that this stream never wrote
+    /// inherits it from whatever ran before (hw_configure's job to clear).
+    fn audit_cfg(&mut self, idx: u32, at: usize, op: &str) {
+        if !self.cfg_at.contains_key(&idx) {
+            self.finding(format!("cfg{idx}"), format!("AUDIT #{at}: {op} reads cfg[{idx}] never written in this stream — stale from previous launch"));
+        }
+    }
+
     fn cfg_word(&self, idx: u32) -> String {
         match self.cfg.get(&idx) {
             Some(v) => format!("{v:#x}"),
@@ -1045,6 +1053,8 @@ impl Shadow {
             "MVMUL" => {
                 let am = f("AddrMod") as usize;
                 self.audit_addrmod(am as u32, at, "MVMUL");
+                self.audit_cfg(0, at, "MVMUL");
+                self.audit_cfg(1, at, "MVMUL");
                 let ab = self.thr.get(&(12 + am as u32)).copied().unwrap_or(0);
                 let dw = self.thr.get(&(28 + am as u32)).copied().unwrap_or(0);
                 let fa = f("FlipSrcA");
@@ -1155,6 +1165,7 @@ impl Shadow {
             }
             "SETADCXX" | "SETADCZW" | "SETADCXY" | "SETADC" => "adc counters".into(),
             "ZEROACC" => {
+                self.audit_cfg(220, at, "ZEROACC");
                 self.apply_zeroacc(f("Mode"), f("UseDst32b"), f("Imm10"), at);
                 format!("zero Dst slots cleared (mode {} use32b={} imm10={})", f("Mode"), f("UseDst32b"), f("Imm10"))
             }

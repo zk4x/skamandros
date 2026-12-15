@@ -12927,3 +12927,52 @@ clearance, pack/unpack invariants), verified by a firmware-side dump of
 thread state at generation start (host aperture reads hang — do not retry).
 The computed->constant poisoning (addr-mod persistence) IS fixed by the
 SEC6/7 + AddrMod7 invariants and passes on card.
+
+Quasar unpack loop-head state reset misrouted hoisted Src unpacks (2026-12-15):
+`encode_unpack_quasar` reset the *whole* `QuasarUnpackState` at every
+`Op::Loop` (`state = QuasarUnpackState::default()`). The state mixes two kinds
+of field: write-suppression caches (`reg0` = the last `UNPACKERn_REG0` word,
+`bd` = the cb whose descriptor sits in the unit's slot — compared with `!=` to
+skip a redundant write) and routing state (`to_src`, `src_transpose`, `faces`,
+`dst_tile` — *read* by the `Unpacr` emitter to choose a Src face unpack from a
+`DstId` tile unpack). Wiping the routing state at the loop head lost the
+`UnpackConfig`/`Setadczw`/`Setdst` that were hoisted ahead of the loop, so a
+Src `Unpacr` inside the body fell into the `DstId` arm and was refused "an
+unpack that is not one tile into `DstId`" (8 tests), or — where the misroute
+still compiled — emitted the wrong unpack and produced wrong values
+(`a_one_page_carry_is_allowed_e2e`).
+
+Fix (`encode.rs`, `encode_unpack_quasar`'s `Op::Loop` arm): clear only the
+write-suppression caches (`reg0`, `bd`) at the loop head, keep the routing
+state. This is BH's loop-head reset transcribed: BH clears `state.cfg` and
+`state.override_set` (`encode.rs`, the `Op::Loop`/`Op::LoopReg` forget) — both
+write caches — because the body's config is rewritten on entry and a cache
+carried past the boundary would elide a write the body needs on its second
+trip. BH's `Unpacr` does not branch on routing state, so clearing its caches is
+harmless; Quasar's `Unpacr` arm *is* chosen from `to_src`, so clearing the
+routing state is the bug. Keeping `reg0`/`bd` cleared preserves the re-emission
+of in-body config/BD writes (unchanged from before); keeping `to_src`/`faces`/
+`dst_tile` lets a hoisted config still route the body's unpacks. A config op
+inside the body overwrites the routing state as before, so no in-body-config
+program changes.
+
+Datums (qsr sim `sims/quasar/libttsim_qsr.so`, bh sim
+`sims/blackhole/libttsim_bh.so`, `--test-threads=1`):
+- Full qsr e2e: **114 passed / 31 failed** (was 110/35; net +4, no new
+  failures). Newly passing: `a_k_loop_probe_table`,
+  `a_matmul_accumulates_over_a_k_loop`,
+  `an_interleaved_tensor_is_read_page_by_page`,
+  `a_one_page_carry_is_allowed_e2e` (the last a wrong-value failure with the
+  same root cause — the misrouted unpack compiled but read the wrong page).
+- BH spot-check `a_block_matmul_is_the_same_product` passes on bh (the edit is
+  in `encode_unpack_quasar`, a Quasar-only path).
+- The fix resolves the "not one tile into `DstId`" mechanism; the other five
+  tests that carried that signature now fail on independent second bugs, each a
+  separate task: `a_block_accumulator_matmuls_two_by_two` and
+  `a_block_accumulator_crosses_a_k_loop` reach "no Quasar lowering for
+  `ZeroaccAll { reg: DstId(0) }`" (the Quasar math encoder has no zero-acc arm;
+  needs the Quasar `ZERO_ACC` encoding, a hardware decision);
+  `the_recorded_fused_body_is_accepted_e2e` reaches "an element run narrower
+  than a tile" (`Setadcx` count < 1024); `a_page_copies_back_into_the_accumulator`
+  ("lane (0,1) after 4 spills and reloads: got 0.0 want 256.0") and
+  `sum_row_of_a_nested_fold_packs_every_key` now compile and fail on values.

@@ -1338,6 +1338,21 @@ fn alu_acc_ctrl(out: &mut Stream, dst_is_16_bit: bool) -> Result<(), ttStatus> {
     set(&mut words, alu::ALU_ACC_CTRL_Fp32_enabled, u32::from(!dst_is_16_bit))?;
     // `MVMUL.md`: the "keep SrcB denormals" mode must not be used.
     set(&mut words, alu::ALU_ACC_CTRL_Zero_Flag_disabled_src, 0)?;
+    // `_llk_math_hw_configure_`'s remaining invariants (`llk_math_common.h:33-76`):
+    // no int8 math, SFPU width follows the destination, no Src format
+    // overrides (base/implied formats rule until an unpacker programs them),
+    // and DEST_ACCESS at its reset defaults (no absolute-tile ZEROACC, no
+    // remap/swizzle). Config persists across launches, so a previous
+    // program's parked bits must not survive into this one.
+    set(&mut words, alu::ALU_ACC_CTRL_INT8_math_enabled, 0)?;
+    set(&mut words, alu::ALU_ACC_CTRL_SFPU_Fp32_enabled, u32::from(!dst_is_16_bit))?;
+    set(&mut words, alu::ALU_FORMAT_SPEC_REG_SrcA_override, 0)?;
+    set(&mut words, alu::ALU_FORMAT_SPEC_REG_SrcA_val, 0)?;
+    set(&mut words, alu::ALU_FORMAT_SPEC_REG_SrcB_override, 0)?;
+    set(&mut words, alu::ALU_FORMAT_SPEC_REG_SrcB_val, 0)?;
+    set(&mut words, global::DEST_ACCESS_CFG_zeroacc_absolute_tile_mode, 0)?;
+    set(&mut words, global::DEST_ACCESS_CFG_remap_addrs, 0)?;
+    set(&mut words, global::DEST_ACCESS_CFG_swizzle_32b, 0)?;
     out.extend(config_program(&words)?);
     Ok(())
 }
