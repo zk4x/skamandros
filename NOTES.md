@@ -13771,3 +13771,16 @@ serial `--test-threads=1`; `SKAM_DEBUG=1` for the seam texts):
   `TT_ERROR_DEVICE` refusal at `ttInit`, e2e.rs:127 — not a wedge;
   rerun with the sim).
 - `cargo fmt` + `cargo check` clean. No card run.
+
+### Transport mapping split (tt-metal UMD shape) (2026-12-15)
+
+`window_write` (control/doorbell/class writes) now goes strict-uncached;
+bulk image loads stay write-combining. This mirrors tt-kmd's two mappings
+(`RESOURCE0_UC` for registers, `RESOURCE0_WC` for bulk memory, with the
+comment that WC "is free to merge and reorder stores, which for a
+write-only configuration register is silent corruption",
+`tt-kmd/src/lib.rs` in metalium-rs), enforced there by API separation
+(`tt-device` decides memory vs register). Here the split is by entry
+point: `write32`/`l1_write_uncached` strict, `l1_write` relaxed.
+Measured: parallel card suite wall 6.07/6.03/5.52 s vs 6.0-6.2 s before
+— no dispatch slowdown at control-write sizes.

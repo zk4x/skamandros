@@ -2571,7 +2571,14 @@ impl Device {
         // range and a later partial write of the same words overlap, so every
         // entry the write touches goes, not just one at the same address.
         self.forget_staged(address, bytes.len() as u64);
-        self.l1_write_uncached(address, bytes)
+        // Bulk image loads take the relaxed (write-combining) path: ordering
+        // within one image is irrelevant (cores are held in reset), and the
+        // kmd layer sfences after the copy. Control writes go strict
+        // (`l1_write_uncached`).
+        self.check_l1(address, bytes.len())?;
+        self.host_l1_bytes = self.host_l1_bytes.saturating_add(bytes.len() as u64);
+        let tile = self.tile;
+        self.window_write(tile, address, bytes)
     }
 
     /// Drop the staged-word cache over a range the harts write themselves.
@@ -2605,7 +2612,7 @@ impl Device {
         self.check_l1(address, bytes.len())?;
         self.host_l1_bytes = self.host_l1_bytes.saturating_add(bytes.len() as u64);
         let tile = self.tile;
-        self.window_write(tile, address, bytes)
+        self.window_write_strict(tile, address, bytes)
     }
 
     /// Write `words` at `at` unless they are already there, and then write only
@@ -2874,7 +2881,10 @@ impl Device {
     pub fn write32(&mut self, address: u64, value: u32) -> Result<(), ttStatus> {
         self.host_l1_bytes = self.host_l1_bytes.saturating_add(4);
         let tile = self.tile;
-        self.window_write(tile, address, &value.to_le_bytes())
+        // Single-word control writes (doorbells, generation publishes,
+        // descriptor words) are register-class: uncached strict, never WC
+        // (tt-kmd's mapping split). Bulk data uses `l1_write`.
+        self.window_write_strict(tile, address, &value.to_le_bytes())
     }
 
     /// Write `words` at `at` as one burst, and drop only the staged entry for
@@ -4144,6 +4154,19 @@ impl Device {
 
     fn window_write(&mut self, tile: NocCoord, address: u64, bytes: &[u8]) -> Result<(), ttStatus> {
         self.window_write_ordered(tile, address, bytes, RELAXED_AXI)
+    }
+
+    /// [`Device::window_write`] with strict ordering: the control/register
+    /// path. tt-metal's UMD keeps two mappings for exactly this reason —
+    /// uncached for registers and doorbells, write-combining only for bulk
+    /// memory (`tt-kmd/src/lib.rs`: "write-combining is free to merge and
+    /// reorder stores, which for a write-only configuration register is
+    /// silent corruption") — and `tt-device` decides which access is which.
+    /// Here the split is by entry point: single-word/control writes
+    /// (`write32`, staged descriptor words) go strict-uncached, bulk image
+    /// and tensor writes stay relaxed write-combining.
+    fn window_write_strict(&mut self, tile: NocCoord, address: u64, bytes: &[u8]) -> Result<(), ttStatus> {
+        self.window_write_ordered(tile, address, bytes, STRICT_AXI)
     }
 
     /// [`Device::window_write`] with the AXI ordering the card must apply to
