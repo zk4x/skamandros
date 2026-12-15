@@ -136,10 +136,15 @@ impl Kernel {
         // by a unit-1 write starts a new tile, which flips the ping-pong context
         // (`TT_MOP(..., unp_cfg_context ? 0xff : 0)`, tt-metal
         // `llk_unpack_AB_matmul.h:453`). The assignment is static; a loop body
-        // that starts at one context must reset to it on every trip, otherwise a
+        // whose last write lands in a different context than its first write
+        // must reset to the first write's context on every trip, otherwise a
         // switch inside a nested or inner loop leaks across the back edge and
         // the next trip's first write targets a context the thread word does not
-        // select (the spilled-accumulator `k` loop's `unpack u0`).
+        // select (the spilled-accumulator `k` loop's `unpack u0`). A body whose
+        // first and last writes share a context needs no reset: parity already
+        // returns to its start value at the back edge, and tt-metal has no
+        // loop-head switch to overtake the previous trip's last MOP on silicon
+        // (the bf8 two-by-four card failure, 2026-12-15).
         let mut write_ctx: Vec<u16> = vec![0; writes.len()];
         let mut next_context = 0u16;
         let mut previous_cfg: Option<u16> = None;
@@ -151,14 +156,24 @@ impl Kernel {
             previous_cfg = Some(cfg);
         }
         // The first write in each loop body fixes the context that body starts
-        // in on every trip. Mark it so the loop head emits the reset switch and
-        // the linear switch below does not duplicate it.
+        // in on every trip — unless the body's last write already lands in that
+        // same context, in which case parity is restored at the back edge and
+        // no reset is emitted. Mark a reset write so the loop head emits the
+        // reset switch and the linear switch below does not duplicate it.
         let mut loop_start: BTreeMap<usize, u16> = BTreeMap::new();
         let mut reset_write = vec![false; writes.len()];
         for &(loop_at, end_at) in &unpack_loops {
-            if let Some((wi, _)) = writes.iter().enumerate().find(|(_, w)| loop_at < w.1 && w.1 < end_at) {
-                loop_start.insert(loop_at, write_ctx[wi]);
-                reset_write[wi] = true;
+            let body: Vec<usize> = writes
+                .iter()
+                .enumerate()
+                .filter(|(_, w)| loop_at < w.1 && w.1 < end_at)
+                .map(|(wi, _)| wi)
+                .collect();
+            if let (Some(&first), Some(&last)) = (body.first(), body.last()) {
+                if write_ctx[first] != write_ctx[last] {
+                    loop_start.insert(loop_at, write_ctx[first]);
+                    reset_write[first] = true;
+                }
             }
         }
         let mut out: Vec<(Core, Op)> = Vec::with_capacity(entries.len() + writes.len());
@@ -212,6 +227,16 @@ impl Kernel {
                 cursor += 1;
                 if is_unpack_loop {
                     if let Some(&start_ctx) = loop_start.get(&(cursor - 1)) {
+                        // The reset switches the context both unpackers read. tt-metal
+                        // switches only after `t6_semaphore_get`, which bounds the
+                        // contexts still in flight; a loop-head reset has no SemGet
+                        // before it, so drain both unpackers first — otherwise the
+                        // switch can overtake the previous trip's last MOP on silicon
+                        // (ttsim executes each UNPACR atomically and cannot model the
+                        // overtake). The bf8 two-by-four card failure (2026-12-15).
+                        for unit in [0u8, 1u8] {
+                            out.push((Core::Unpack, Op::WaitUnpacker { unit }));
+                        }
                         out.push((
                             Core::Unpack,
                             Op::thread_word(

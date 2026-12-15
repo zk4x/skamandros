@@ -12467,3 +12467,16 @@ same test is exact on the simulator. Odd-page-only wrongness is the
 recorded context-switch seam (§10542, §10572: pages 1/3/5/7 on the card);
 the loop-head context reset shipped today did not close it on silicon.
 No second card run was made.
+
+### Parity-skip + drain before the loop-head context reset (2026-12-15)
+
+`unpack_context`'s loop-head reset is the only context switch not positioned
+after a `SemGet` (tt-metal switches at call end, after `t6_semaphore_get`,
+bounded by the `wait_for_next_context(2)` credit). Two changes: (1) a body
+whose first and last writes share a context gets no reset — parity already
+returns at the back edge; (2) a retained reset is preceded by `WaitUnpacker`
+on both units, draining the previous trip's in-flight unpacks before the
+switch. ttsim executes each `UNPACR` atomically and cannot model the
+overtake; on silicon the unpacker consumes context asynchronously. Datum:
+sim e2e 145 passed / 0 failed. Card verification pending the one run for
+this change.
