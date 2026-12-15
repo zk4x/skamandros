@@ -13211,3 +13211,41 @@ dispatcher PANIC_READ) and passed standalone and on rerun after reset —
 accumulated board state, not the pack change (sim full suite green
 before and after). Rejected on the way: ctxalt on/off, pull arrival,
 DEST_TARGET epilogue resets, tile-end drains, depth/kblock variants.
+
+### Quasar sim suite census after ZEROACC arm (2026-12-15)
+
+`TT_METAL_SIMULATOR=$PWD/sims/quasar/libttsim_qsr.so cargo test --test e2e -- --test-threads=1`:
+**116 passed / 29 failed / 49 ignored** (194 total, 5.64 s). The BH sim baseline
+is 145/0/49 (NOTES §12397); these 29 are Quasar's open edge. Refusal reasons are
+gated on `SKAM_DEBUG=1`, so the 11 compile-refusal tests were rerun under it
+(`SKAM_DEBUG=1 TT_METAL_SIMULATOR=$PWD/sims/quasar/libttsim_qsr.so cargo test
+--test e2e -- --test-threads=1 a_block_matmuls_bf8_two_by_four
+a_fused_matmul_transpose a_loop_body_whose_last_op_is_a_store_lands_it
+a_pack_written_rmw_ring_folded_keeps_each_column
+a_transposed_matmul_operand_accumulates_in_fp32
+a_tt_metal_mcast_kernel_matmuls_a_band an_f32_dst_packs_into_a_bf16_page
+an_f32_transpose the_eight_page_nibble_block_compiles
+the_recorded_fused_body_is_accepted_e2e`) to name each refusal. Datum = the
+first panic line (tests/e2e.rs) + the observed value/refusal.
+
+Failures by signature, 29 total:
+
+1. **TT_ERROR_UNSUPPORTED at compile — 11, the largest group, named refusals.**
+   One seam: `quasar_unsupported` src/passes/encode.rs:2995 and `quasar_shape`
+   :3003 ("no Quasar lowering for …"), wrapped by abi.rs:139. Five lowerings
+   still missing, by call site:
+   - element run narrower than a tile (encode.rs:3282) x3 — a_loop_body_whose_last_op_is_a_store_lands_it, an_f32_transpose_runs_on_the_simulator (e2e.rs:2335), the_recorded_fused_body_is_accepted_e2e (e2e.rs:14591)
+   - whole-tile transposing unpack (encode.rs:2956) x3 — a_fused_matmul_transpose_bf16_is_attempted, a_fused_matmul_transpose_runs_on_the_simulator, a_transposed_matmul_operand_accumulates_in_fp32 (all e2e.rs:2335)
+   - converting pack (encode.rs:4241) x2 — an_f32_dst_packs_into_a_bf16_page (e2e.rs:2979), the_eight_page_nibble_block_compiles (e2e.rs:13291)
+   - IfNonZero { cond: 23 } x2 — a_block_matmuls_bf8_two_by_four, a_tt_metal_mcast_kernel_matmuls_a_band (e2e.rs:2335)
+   - TensixSync x1 — a_pack_written_rmw_ring_folded_keeps_each_column (e2e.rs:2335)
+   All 11 assert `compile: TT_ERROR_UNSUPPORTED left: 4 right: 0`.
+2. **Wrong value — 12, heterogeneous (12 distinct seams):** a_causal_mask_hides_the_future_keys (e2e.rs:10254 got 0.5 want 1), a_loop_carried_region_publishes_the_carried_pages (14405 got 1 want -2), a_narrow_multiply_keeps_every_element (5301 got 0.25 want 0.25097656), a_page_copies_back_into_the_accumulator (7437 got 0.0 want 256.0), a_ring_returns_each_page_for_a_constant_index (803 all 4096 elements wrong), a_scale_loop_keeps_every_element (4957 got -0 want 6), a_spilled_accumulator_keeps_the_whole_k_sum (10928 got 32.0 want 64.0), max_col_runs_on_the_simulator (4574 got 10.0 want 11.0), softmax_runs_on_the_simulator (5119 got 0.07324219 want 0.07986172), softmax_then_attention_times_v_runs_on_the_simulator (10393 got 7.35485 want 0.010660415), sum_row_of_a_nested_fold_packs_every_key (4225 got -56.03125 want -2.8119996), two_live_values_pack_from_their_own_dst_rows (604 got -0.0 want 256.0).
+3. **Named refusals elsewhere — 5:** a_bfp8_prefill_field_compiles_without_a_device (DATAPATH_DTYPE, e2e.rs:6655 left 78; "a Src unpack of dtype Bf8, which has no register format"); a_copy_index_page_stays_in_its_trip (GRID, e2e.rs:2344 left 17; "logical (8, 0) is outside the grid, which is 8 columns by 4 rows"); a_row_run_moves_the_same_bytes_as_its_rows (PROGRAM_AREA_SIZE, e2e.rs:2344 left 136; "a mover's image is 2222 words; a Quasar image slot holds 2048 words"); a_striped_page_past_two_gibibytes_is_addressed_by_its_page_index (DRAM_FULL, e2e.rs:11270 left 119) and a_striped_page_straddling_two_gibibytes_reads_its_page (e2e.rs:11389 left 119); striped alloc "past the 1073741824 bytes a channel holds".
+4. **Timeout — 1:** zz_expand_two_pages_runs_on_the_simulator (e2e.rs:2344 left 201): FIRMWARE_TIMEOUT "tile (2, 2) did not acknowledge generation 1 at 0x4c within 1s: the word is static at 0x00000000", latching TT_ERROR_DEVICE_WEDGED.
+
+Class totals: 16 named refusals / 12 wrong values / 1 timeout. The largest
+single-seam group is the 11 TT_ERROR_UNSUPPORTED — all named compile-time
+refusals from the Quasar lowering seam (encode.rs:2995/3003), the next
+lowerings Quasar needs after ZeroaccAll. The 12 wrong values are 12 distinct
+seams, so no single group. Sim only; no card run.
