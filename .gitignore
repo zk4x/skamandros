@@ -7,3 +7,6 @@ NOTES.md
 
 # Generated fixture parameters (`cargo run --bin gen_qwen_fixtures`)
 programs/*.fx
+
+# Downloaded simulators (run_ci.sh)
+sims/

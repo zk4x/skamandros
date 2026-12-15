@@ -3305,12 +3305,30 @@ fn encode_unpack_quasar(m: &Kernel, ops: &[Op], out: &mut Stream) -> Result<(), 
                 // they are remembered rather than written to a counter; a
                 // Blackhole bank bakes them into `SETADCZW`, which Quasar's
                 // descriptor does not have.
+                //
+                // The op's fields are not a (src, dst) pair: `z0`/`z1` are
+                // the two unpackers' Z counters (the BH encoder records
+                // `z0` for whichever units are enabled, and the lowering
+                // writes unit 1's face into either field at its two sites).
+                // So the source face is `z0.or(z1)`. The destination slot:
+                // unit 1's `SrcB` is always written to face 0 (the one face
+                // the math re-reads, `llk_unpack_unary_broadcast_operands.h`);
+                // unit 0's walks with the source face, except the transpose
+                // arm, which pins `z0 = 0` (the source face rides in the base
+                // offset) and permutes through `z1`.
                 for unit in [0usize, 1] {
                     if (unit == 0 && !u0) || (unit == 1 && !u1) {
                         continue;
                     }
-                    let src = z0.unwrap_or(state.faces[unit].0);
-                    let dst = z1.unwrap_or(src);
+                    let src = z0.or(z1).unwrap_or(state.faces[unit].0);
+                    let dst = if unit == 1 {
+                        0
+                    } else {
+                        match z0 {
+                            Some(0) | None => z1.unwrap_or(src),
+                            _ => src,
+                        }
+                    };
                     state.faces[unit] = (src, dst);
                 }
             }
@@ -3392,7 +3410,33 @@ fn encode_unpack_quasar(m: &Kernel, ops: &[Op], out: &mut Stream) -> Result<(), 
                 }
                 let u = usize::from(unit);
                 if state.to_src[u] {
-                    quasar_unpack_src(out, unit, count, flip, state.faces[u], state.src_transpose[u], state.bd[u].is_some())?;
+                    // SetDatValid publishes the bank to the math consumer,
+                    // which clears it by reading. tt-metal's binary-operands
+                    // MOP sets it only on the run's last face (the end op);
+                    // setting it on every face stalls the third face on the
+                    // first bank the consumer has not drained, and setting it
+                    // on none starves the consumer forever (both measured on
+                    // the Quasar sim). A run is the face unpacks of this unit
+                    // separated only by their counter/config/base setup.
+                    let dvalid = if count != QUASAR_FACE_ELEMENTS {
+                        true
+                    } else {
+                        let mut to_src = state.to_src[u];
+                        let mut last = true;
+                        for next in &ops[index + 1..] {
+                            match next {
+                                Op::UnpackConfig { unit: u2, to_src: t, .. } if *u2 == unit => to_src = *t,
+                                Op::Setadczw { .. } | Op::QuasarUnpackBase { .. } | Op::Setadcx { .. } => {}
+                                Op::Unpacr { unit: u2, .. } if *u2 == unit && to_src => {
+                                    last = false;
+                                    break;
+                                }
+                                _ => break,
+                            }
+                        }
+                        last
+                    };
+                    quasar_unpack_src(out, unit, count, dvalid, state.faces[u], state.src_transpose[u], state.bd[u].is_some())?;
                 } else {
                     if unit != 0 || flip || count != QUASAR_TILE_ELEMENTS {
                         return Err(quasar_shape("an unpack that is not one tile into `DstId`"));
