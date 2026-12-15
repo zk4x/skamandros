@@ -13651,3 +13651,21 @@ serial; `SKAM_DEBUG=1` for the refusal text):
   publication, then the math stream's `transpose_dst`).
 - BH spot-check `a_block_matmul_is_the_same_product`: pass on bh sim
   (the change is Quasar-arm-only).
+
+### Compile speed (release, µs stage timings) (2026-12-15)
+
+`compile()` is one sequential pass pipeline (`src/compile.rs:54`, every
+pass under a `timed!` Stage; stage output now prints µs precision).
+Full BH sim suite, release, serial: 201 compiles, mean 2.155 ms,
+median 0.761 ms, p90 2.3 ms. Mcast-class medium kernel (170 virtual /
+2258 machine ops): 5.7 ms → 4.8 ms after this change set.
+
+Cuts: licm over references instead of ~5 clones per op (0.81→0.50 ms on
+mcast); deadlock-simulation Pace cb/sem maps replaced with indexed
+arrays (1.03→0.87 ms); both encode variants in one pass (only the
+unpacker re-encoded for the card tail; render 1.08→0.66 ms).
+
+Remaining outlier class (not medium): one ~40k-machine-op program
+compiles in ~120 ms (lower 46 ms, reg_sync 22 ms, render 17 ms,
+fuse_bodies 16 ms on 141k intermediate ops) — superlinear in
+lower/fuse_bodies; separate investigation if that class matters.
