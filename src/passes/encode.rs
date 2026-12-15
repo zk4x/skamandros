@@ -3638,6 +3638,30 @@ fn encode_unpack_quasar(m: &Kernel, ops: &[Op], out: &mut Stream) -> Result<(), 
             Op::SemWaitFree { sem } => {
                 out.extend(qbackend::wait_after(quasar_semaphore(sem)?, qbackend::cond::STALL_ON_MAX, block, idle));
             }
+            // `Op::TensixSync`: the producer's done-check, placed by reg_sync
+            // between `L1WaitFree` and `L1Post` on every L1-carried edge
+            // (reg_sync.rs:1082), so the engine work the flag announces is
+            // retired before the flag is set. A RISC store cannot be ordered
+            // after the engine by a pushed `STALLWAIT` (op.rs:534-541), which
+            // is why the check exists. Quasar's spelling is `tensix_sync()`:
+            // a store to `pc_buf_base[1]` and the read-back that "will block
+            // until we're idle" (`tt_llk_quasar/common/inc/ckernel.h:150-159`);
+            // `pc_buf_base` is `PC_BUF_BASE` (`ckernel.h:43`), `PCBUFFER_BASE`
+            // 0x0081_0000 on Quasar (`tt_metal/hw/inc/internal/tt-2xx/quasar/
+            // tensix.h:65`, `tt_t6_trisc_map.h:22`; tt-isa's `Quasar::PC_BUF_BASE`,
+            // `arch/quasar/mod.rs:116`), so the done word is 0x0081_0004. No
+            // cfg word is involved — a plain RISC-V store/load pair, the same
+            // four words as Blackhole's `done_check` (encode.rs:801, from
+            // `store_blocking(&pc_buf_base[1], 0)`,
+            // `tt_llk_blackhole/common/inc/ckernel.h:223-226`) against its own
+            // base. [`rv::coprocessor_done_quasar`] is this transcription,
+            // already carried by the `CbPop` arm above and `CbPush` below.
+            Op::TensixSync => {
+                out.asm(|a| {
+                    rv::coprocessor_done_quasar(a);
+                    Ok(())
+                })?;
+            }
             other => return Err(quasar_unsupported(&other)),
         }
     }
@@ -3784,6 +3808,30 @@ fn encode_math_quasar(m: &Kernel, ops: &[Op], out: &mut Stream) -> Result<(), tt
             }
             Op::SemWaitFree { sem } => {
                 out.extend(qbackend::wait_after(quasar_semaphore(sem)?, qbackend::cond::STALL_ON_MAX, block, idle));
+            }
+            // `Op::TensixSync`: the producer's done-check, placed by reg_sync
+            // between `L1WaitFree` and `L1Post` on every L1-carried edge
+            // (reg_sync.rs:1082), so the engine work the flag announces is
+            // retired before the flag is set. A RISC store cannot be ordered
+            // after the engine by a pushed `STALLWAIT` (op.rs:534-541), which
+            // is why the check exists. Quasar's spelling is `tensix_sync()`:
+            // a store to `pc_buf_base[1]` and the read-back that "will block
+            // until we're idle" (`tt_llk_quasar/common/inc/ckernel.h:150-159`);
+            // `pc_buf_base` is `PC_BUF_BASE` (`ckernel.h:43`), `PCBUFFER_BASE`
+            // 0x0081_0000 on Quasar (`tt_metal/hw/inc/internal/tt-2xx/quasar/
+            // tensix.h:65`, `tt_t6_trisc_map.h:22`; tt-isa's `Quasar::PC_BUF_BASE`,
+            // `arch/quasar/mod.rs:116`), so the done word is 0x0081_0004. No
+            // cfg word is involved — a plain RISC-V store/load pair, the same
+            // four words as Blackhole's `done_check` (encode.rs:801, from
+            // `store_blocking(&pc_buf_base[1], 0)`,
+            // `tt_llk_blackhole/common/inc/ckernel.h:223-226`) against its own
+            // base. [`rv::coprocessor_done_quasar`] is this transcription,
+            // the one the `CbPop`/`CbPush` arms carry.
+            Op::TensixSync => {
+                out.asm(|a| {
+                    rv::coprocessor_done_quasar(a);
+                    Ok(())
+                })?;
             }
             Op::Elw { bcast, .. } => {
                 // tt-metal's quasar broadcast MOP
@@ -4548,6 +4596,30 @@ fn encode_pack_quasar(m: &Kernel, ops: &[Op], out: &mut Stream) -> Result<(), tt
             }
             Op::SemWaitFree { sem } => {
                 out.extend(qbackend::wait_after(quasar_semaphore(sem)?, qbackend::cond::STALL_ON_MAX, quasar_block(Core::Pack), idle));
+            }
+            // `Op::TensixSync`: the producer's done-check, placed by reg_sync
+            // between `L1WaitFree` and `L1Post` on every L1-carried edge
+            // (reg_sync.rs:1082), so the engine work the flag announces is
+            // retired before the flag is set. A RISC store cannot be ordered
+            // after the engine by a pushed `STALLWAIT` (op.rs:534-541), which
+            // is why the check exists. Quasar's spelling is `tensix_sync()`:
+            // a store to `pc_buf_base[1]` and the read-back that "will block
+            // until we're idle" (`tt_llk_quasar/common/inc/ckernel.h:150-159`);
+            // `pc_buf_base` is `PC_BUF_BASE` (`ckernel.h:43`), `PCBUFFER_BASE`
+            // 0x0081_0000 on Quasar (`tt_metal/hw/inc/internal/tt-2xx/quasar/
+            // tensix.h:65`, `tt_t6_trisc_map.h:22`; tt-isa's `Quasar::PC_BUF_BASE`,
+            // `arch/quasar/mod.rs:116`), so the done word is 0x0081_0004. No
+            // cfg word is involved — a plain RISC-V store/load pair, the same
+            // four words as Blackhole's `done_check` (encode.rs:801, from
+            // `store_blocking(&pc_buf_base[1], 0)`,
+            // `tt_llk_blackhole/common/inc/ckernel.h:223-226`) against its own
+            // base. [`rv::coprocessor_done_quasar`] is this transcription,
+            // the one the `CbPop`/`CbPush` arms carry.
+            Op::TensixSync => {
+                out.asm(|a| {
+                    rv::coprocessor_done_quasar(a);
+                    Ok(())
+                })?;
             }
             other => return Err(quasar_unsupported(&other)),
         }

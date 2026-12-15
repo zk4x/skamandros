@@ -13784,3 +13784,81 @@ write-only configuration register is silent corruption",
 point: `write32`/`l1_write_uncached` strict, `l1_write` relaxed.
 Measured: parallel card suite wall 6.07/6.03/5.52 s vs 6.0-6.2 s before
 — no dispatch slowdown at control-write sizes.
+
+### Quasar `TensixSync` arm: the L1-handshake post's done-check lands on all three compute harts (2026-12-15)
+
+Closes the "no Quasar lowering for TensixSync" refusal (§13673 named it
+for `the_recorded_fused_body_is_accepted_e2e`; §13215 census group 1
+carried `a_pack_written_rmw_ring_folded_keeps_each_column` on it).
+
+**Receiving cores.** `reg_sync` mints the op in exactly one place: the
+`L1WaitFree + TensixSync + L1Post` trio (`l1_post_ops`, reg_sync.rs:1082),
+inserted at `edge.producer` on every L1-carried edge (reg_sync.rs:1237,
+1288). Producers are the roles that write a `DstId` section — the data
+edge's writer (:721), the reuse edge's last reader (:748) and the wrap
+edge's last reader (:792) — which is Unpack, Math or Pack, kernel by
+kernel; `collect_dsts` records no mover op (:397-473 matches only
+`Unpacr*`/`Sfp*`/`Mop`/`Mvmul`/`Elw`/`Zeroacc*`/`PackRows` and friends),
+so the movers never post and `encode_mover` (encode.rs:583, shared) never
+sees the op — it would refuse it by name at :729-731. `src/quasar_mover.rs`
+is the mover's NoC register-index module (62 lines), not an encoder.
+Measured from the `SKAM_DEBUG=3` machine listing: the RMW ring carries
+one `tensixsync`, in the pack stream; the fused body carries ten, eight
+math and two pack (Pack posts through the reuse edge although `PackRows`
+only reads, :466-471). All three Quasar compute encoders therefore carry
+the arm.
+
+**tt-llk quasar.** `tensix_sync()`
+(`tt_llk_quasar/common/inc/ckernel.h:150-159`): a store to
+`pc_buf_base[1]` (:155), then `*fooptr = pc_buf_base[1]` (:158) — "Now
+read -- this read will block until we're idle". `pc_buf_base` is
+`PC_BUF_BASE` (:43); `PC_BUF_BASE` is `PCBUFFER_BASE` = `0x0081_0000`
+(`tt_metal/hw/inc/internal/tt-2xx/quasar/tensix.h:65`,
+`tt_t6_trisc_map.h:22`; tt-isa 0.3.0 `Quasar::PC_BUF_BASE`,
+`arch/quasar/mod.rs:116`), so the done word is `0x0081_0004`. Blackhole's
+spelling is `store_blocking(&pc_buf_base[1], 0)`
+(`tt_llk_blackhole/common/inc/ckernel.h:223-226`; its inline asm is
+`sw`/`lw`/`and x0, x0, raw`, :215-217) against base `0xFFE8_0000`
+(tt-isa `arch/blackhole/mod.rs:132`, `coprocessor_done_check` :89) — the
+same four words, the different base. No cfg word is involved: the check
+is a plain RISC-V store/load pair, not a config write. The other
+quasar sync helpers are different mechanisms — `mop_sync`
+(`ckernel.h:166-175`, `pc_buf_base[2]`, the MOP expander; the lowering
+emits `MopSync` only for BH MOP templates) and `wait_sync_idle`
+(`ckernel.h:638-644`, a `tensix_busy_status` CSR spin), neither of which
+is `Op::TensixSync`'s `CoprocessorDoneCheck` (op.rs:534-542).
+
+**Implemented.** `rv::coprocessor_done_quasar` (src/riscv.rs:308-310,
+the transcription the `CbPop`/`CbPush` arms already carry) in three arms,
+one per compute encoder, each after its `SemWaitFree` arm:
+`encode_unpack_quasar` (encode.rs:3659), `encode_math_quasar` (:3830,
+main-loop match — reg_sync hoists posts out of `Repeat` bodies,
+reg_sync.rs:974, so the op never sits in a replayed body),
+`encode_pack_quasar` (:4618). Dispatch is structural, per the arch rule:
+compile.rs:203/240 match `Target` exhaustively, `Target::Quasar` reaches
+`quasar_programs` and the `*_quasar` encoders only; the BH arm
+(`encode_ctrl` → `encode_tensix_sync`, encode.rs:926/819) is untouched.
+No bool intermediate anywhere.
+
+**Datums** (qsr sim, `TT_METAL_SIMULATOR=$PWD/sims/quasar/libttsim_qsr.so`,
+serial `--test-threads=1`; `SKAM_DEBUG=1` for the refusal texts):
+- Before: both tests refused `TT_ERROR_UNSUPPORTED`, "no Quasar lowering
+  for TensixSync" (reproduced pre-edit: RMW ring panicked at
+  tests/e2e.rs:2346, fused body at :14607).
+- After: `a_pack_written_rmw_ring_folded_keeps_each_column` **passes**
+  (0.06 s; `--nocapture` datum: `rmw_fold page0==page3 bits false`,
+  `page1==page3 false`, `page2==page3 false` — each column keeps its
+  page, the fold does not collapse onto page 3's value).
+  `the_recorded_fused_body_is_accepted_e2e` is **past** the TensixSync
+  seam, now refused at the `quasar_thread_word` catch-all
+  (encode.rs:4436, "a `ThreadConfig` word with no Quasar counterpart") —
+  the same next seam §13673 named for the two transpose tests. Success
+  per the slice rule; the next seam was not chased.
+- Full e2e qsr serial: **117 passed / 28 failed / 49 ignored** (4.76 s)
+  vs the 116/29/49 baseline (§13673): +1 pass (the RMW ring), the 28
+  names are the baseline's minus that test, and the census log carries
+  zero "no Quasar lowering for TensixSync" lines. No regression.
+- BH spot-check `a_block_matmul_is_the_same_product`: pass on bh sim
+  (`sims/blackhole/libttsim_bh.so`, 0.05 s) — the change is Quasar-arm
+  only.
+- `cargo fmt --check` + `cargo check` clean. No card run.
