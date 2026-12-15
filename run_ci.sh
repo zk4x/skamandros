@@ -19,6 +19,19 @@ BASE="https://github.com/tenstorrent/ttsim/releases/download/${TAG}"
 ONLY="${ONLY:-}"
 FILTER="${FILTER:-}"
 
+# Source-size gate: src must stay below 30,000 code lines (`loc`, the Code
+# column). Fails fast, before any download or suite run.
+if command -v loc >/dev/null 2>&1; then
+    code_lines=$(loc src 2>/dev/null | awk '$1 == "Rust" {print $NF; exit}')
+    echo "loc: src Rust code lines = ${code_lines:-unknown} (gate < 30000)"
+    if [[ -n "${code_lines:-}" && $code_lines -ge 30000 ]]; then
+        echo "run_ci: loc gate FAILED: $code_lines >= 30000 code lines in src" >&2
+        exit 1
+    fi
+else
+    echo "run_ci: loc not found; skipping source-size gate" >&2
+fi
+
 fetch() { # <dest> <url>
     local dest="$1" url="$2"
     if [[ -s "$dest" && "${FORCE:-0}" != "1" ]]; then
