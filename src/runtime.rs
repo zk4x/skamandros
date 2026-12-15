@@ -27,6 +27,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use crate::compile::Module;
 use crate::device::Device;
 use crate::status::ttStatus;
+use tt_isa::arch::Arch;
 use tt_isa::arch::blackhole::dram::CHANNEL_BYTES;
 use tt_isa::arch::blackhole::mailbox;
 use tt_isa::arch::blackhole::noc::NocCoord;
@@ -734,37 +735,6 @@ impl Pending {
             }
         }
         self.complete.store(true, Ordering::Relaxed);
-        if std::env::var_os("SKAM_DUMP_THREAD").is_some() {
-            for tile in &self.tiles {
-                device.select(*tile);
-                for (name, mb) in [
-                    ("b", mailbox::launch::Mailbox::b()),
-                    ("t0", mailbox::launch::Mailbox::of(0)),
-                    ("t1", mailbox::launch::Mailbox::of(1)),
-                    ("t2", mailbox::launch::Mailbox::of(2)),
-                    ("nc", mailbox::launch::Mailbox::nc()),
-                ] {
-                    let mut thr = Vec::new();
-                    for i in 0..68u32 {
-                        let v = device.read32(mb.dump_offset(8 + i / 16, i % 16)).unwrap_or(0);
-                        if v != 0 {
-                            thr.push((i, v));
-                        }
-                    }
-                    let key_cfg: Vec<u32> = [0u32, 1, 220].iter().map(|w| device.read32(mb.dump_offset(13, *w)).unwrap_or(0)).collect();
-                    if !thr.is_empty() || key_cfg.iter().any(|v| *v != 0) {
-                        eprintln!("[dump-thread] tile ({}, {}) {} thr={thr:?} cfg[0,1,220]={key_cfg:?}", tile.x(), tile.y(), name);
-                    }
-                }
-                // CB slot heads (%bb is cb index 1 in the band program): the
-                // first element of every page names a delivery failure (zero/
-                // stale) vs a compute failure (correct ones) directly.
-                for (ci, &(base, page_bytes, pages)) in self.cbs.iter().enumerate() {
-                    let heads: Vec<u32> = (0..pages).map(|p| device.read32(u64::from(base + p * page_bytes)).unwrap_or(0xdead)).collect();
-                    eprintln!("[dump-cb] tile ({}, {}) cb{ci} heads={heads:04x?}", tile.x(), tile.y());
-                }
-            }
-        }
         Ok(())
     }
 }
@@ -1516,19 +1486,6 @@ fn run_begin(device: &mut Device, module: &Module, params: &[u64], grid: [u32; 2
         // but the dispatcher and the movers write their own words: a fresh
         // installation forgets this tile's cache first.
         device.forget_staged(0, u64::MAX);
-        // Thread-dump trigger (see the firmware snapshot in corpus::run_exec):
-        // the TRACE word of each role mailbox, set only under SKAM_DUMP_THREAD.
-        if std::env::var_os("SKAM_DUMP_THREAD").is_some() {
-            for mb in [
-                mailbox::launch::Mailbox::b(),
-                mailbox::launch::Mailbox::of(0),
-                mailbox::launch::Mailbox::of(1),
-                mailbox::launch::Mailbox::of(2),
-                mailbox::launch::Mailbox::nc(),
-            ] {
-                let _ = device.write32(mb.trace(), 1);
-            }
-        }
         // A replacement rewrites the slot layout and the descriptor in place.
         // `RING_BASE` is a device constant, so the base store at the end of the
         // install does not turn the previous ring off on the way in: B keeps

@@ -110,39 +110,6 @@ pub fn run_exec(mb: Mailbox, icache_mask: u32) -> ! {
                 }
             }
             crate::noc::reset();
-            // Diagnostic snapshot (host-triggered via the TRACE mailbox word):
-            // this hart's thread words into the mailbox dump rows 8..13, read
-            // back by the host under SKAM_DUMP_THREAD. Thread config persists
-            // across launches and processes on silicon; this is how a poisoned
-            // entry is named instead of guessed at. NC skips it: the cfg
-            // aperture is unmapped for NCRISC (the pack hart dumps thread 2).
-            if mb != Mailbox::nc() && unsafe { l1_read32(mb.trace()) } != 0 {
-                let thread = if mb == Mailbox::of(1) {
-                    1
-                } else if mb == Mailbox::of(2) || mb == Mailbox::nc() {
-                    2
-                } else {
-                    0
-                };
-                let cfg_base = tt_isa::arch::blackhole::Blackhole::TENSIX_CFG_BASE;
-                let words = tt_isa::cfg::CONFIG_WORDS_PER_BANK;
-                let thd_base = (tt_isa::cfg::CONFIG_BANKS + 1) * words + thread * tt_isa::cfg::THD_STATE_SIZE;
-                for i in 0..tt_isa::cfg::THD_STATE_SIZE {
-                    // SAFETY: the thread-config aperture is readable by this hart.
-                    let v = unsafe { l1_read32(cfg_base + u64::from(thd_base + i) * 4) };
-                    unsafe { l1_write32(mb.dump_offset(8 + i / 16, i % 16), v) };
-                }
-                // Targeted cfg-bank words (some aperture reads block in sim —
-                // the full-bank sweep hung generation 2 there): ALU_FORMAT_SPEC
-                // (0), ALU_ACC_CTRL (1), DEST_ACCESS_CFG (220) — the words
-                // hw_configure establishes and a stale launch can poison.
-                for (col, word) in [0u32, 1, 220].iter().enumerate() {
-                    // SAFETY: plain config words in the same aperture.
-                    let v = unsafe { l1_read32(cfg_base + u64::from(*word) * 4) };
-                    unsafe { l1_write32(mb.dump_offset(13, col as u32), v) };
-                }
-                publish();
-            }
             // The programs are a DRAM object: when this launch names a module
             // this tile has not loaded, read it out of its record and write it
             // where the launch messages point (`firmware/src/dispatch.rs`,
