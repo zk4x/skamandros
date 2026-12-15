@@ -12808,3 +12808,18 @@ themselves in minutes instead of hours of card experiments.
   handover audit deduped by clock-free key (was one line per occurrence).
   Probe (zeroing store removed): MVMUL-never-zeroed anomaly + host AUDIT
   summary; bf8 clean.
+
+Firmware icache/call_with defect (2026-12-15): `corpus::run_exec` hoists the
+icache-invalidate constants (register address, mask) into callee-saved
+s9/s10 above the role-program call. Generated role programs are bare
+streams, not ABI functions: they clobber callee-saved registers they do not
+declare (measured: left s9=1, s10=2), so generation 2 stored the mask 2
+through address 1 (`sw s10,0(s9)` in `invalidate_icache`; ttsim:
+`unaligned addr=0x1 tile=4 pc=0xac00`) instead of invalidating — stale
+icache on the card, fault in ttsim. Fix: `ttinsn::call_with`/`call` save and
+restore s0-s11+ra around the jump, with target/arg pinned (t0/a1) and
+`clobber_abi("C")` (an unpinned first attempt allocated the target to a0,
+which the arg move destroyed — jumped to the args block: sim executed args
+data, card hung on tile (1,2)). The mcast band's simulator skip was this
+defect, not a sim gap: removed, band runs and asserts on ttsim (full and
+harvested descriptors, downloaded and built sims).

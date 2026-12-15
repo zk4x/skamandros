@@ -64,9 +64,8 @@ pub unsafe fn invalidate_icache(last_written: u64, mask: u32) {
 /// `buffer` holds valid RV32IM code ending in a return, and its cache lines are
 /// current (`invalidate_icache`).
 pub unsafe fn call(buffer: u64) -> u32 {
-    // SAFETY: the caller's contract.
-    let f: extern "C" fn() -> u32 = unsafe { core::mem::transmute(buffer as usize) };
-    f()
+    // SAFETY: as `call_with`.
+    unsafe { call_with(buffer, 0) }
 }
 
 /// Call the code at `buffer` with `a0 = arg` (a function taking one pointer,
@@ -77,9 +76,63 @@ pub unsafe fn call(buffer: u64) -> u32 {
 /// `buffer` holds valid RV32IM code ending in a return, and its cache lines are
 /// current (`invalidate_icache`).
 pub unsafe fn call_with(buffer: u64, arg: u32) -> u32 {
-    // The C ABI puts the first argument in `a0`; `ret` returns `a0`.
-    let f: extern "C" fn(*const u32) -> u32 = unsafe { core::mem::transmute(buffer as usize) };
-    f(arg as *const u32)
+    // A generated role program is a bare stream, not a C function: it saves
+    // and restores only the callee-saved registers it declares, and the
+    // encoder's scratch may touch the rest. The corrupting case measured on
+    // the simulator: the compiler hoisted this image's icache-invalidate
+    // constants into s9/s10 above the call; the program left s9=1, s10=2
+    // behind, and generation 2 stored the mask 2 through address 1 instead
+    // of invalidating — stale icache on the card, a fault in ttsim. Save
+    // and restore the whole callee-saved bank (and ra) here, where the
+    // contract is actually made. Inputs are read after the saves and the
+    // result moved last, so operand allocation cannot reorder either.
+    let ret: u32;
+    // SAFETY: the caller's contract, plus the frame this sequence owns. The
+    // target and argument are pinned (`t0`, `a1`): with a free `reg`
+    // constraint the compiler allocated the target to a0 and the `mv a0, arg`
+    // below destroyed it before the jalr — measured as a jump to the
+    // argument block (sim executed args data as code; the card hung).
+    // `clobber_abi` because the target program clobbers every caller-saved
+    // register, as any C callee may.
+    unsafe {
+        core::arch::asm!(
+            "addi sp, sp, -52",
+            "sw ra, 48(sp)",
+            "sw s0, 0(sp)",
+            "sw s1, 4(sp)",
+            "sw s2, 8(sp)",
+            "sw s3, 12(sp)",
+            "sw s4, 16(sp)",
+            "sw s5, 20(sp)",
+            "sw s6, 24(sp)",
+            "sw s7, 28(sp)",
+            "sw s8, 32(sp)",
+            "sw s9, 36(sp)",
+            "sw s10, 40(sp)",
+            "sw s11, 44(sp)",
+            "mv a0, a1",
+            "jalr ra, t0",
+            "lw s0, 0(sp)",
+            "lw s1, 4(sp)",
+            "lw s2, 8(sp)",
+            "lw s3, 12(sp)",
+            "lw s4, 16(sp)",
+            "lw s5, 20(sp)",
+            "lw s6, 24(sp)",
+            "lw s7, 28(sp)",
+            "lw s8, 32(sp)",
+            "lw s9, 36(sp)",
+            "lw s10, 40(sp)",
+            "lw s11, 44(sp)",
+            "lw ra, 48(sp)",
+            "addi sp, sp, 52",
+            in("t0") buffer as u32,
+            in("a1") arg,
+            out("a0") ret,
+            clobber_abi("C"),
+        );
+    }
+    ret
 }
 
 /// `a0 = value; ret`: the smallest code with an observable result, for the

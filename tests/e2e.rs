@@ -7835,17 +7835,10 @@ fn mcast_bmm_tiled(obh: u32, obw: u32, kb: u32, sbh: u32, sbw: u32, nobh: u32, n
 /// the class the benchmark's `SKAM_KT` sweep shows at scale.
 #[test]
 fn a_tt_metal_mcast_kernel_matmuls_a_band() {
-    if simulator_gap(
-        "a_tt_metal_mcast_kernel_matmuls_a_band",
-        "an expand's receiver drains its credit atomics before the kernel returns \
-         (tt-metal's `noc.async_atomic_barrier`, `NIU_MST_ATOMIC_RESP_RECEIVED` \
-         against the issued count), and libttsim executes the atomic without \
-         advancing that counter: the stall dump reads `atom_resp 0x00000000` on \
-         a tile whose credit the leader already consumed, so the drain spins \
-         forever on the simulator",
-    ) {
-        return;
-    }
+    // No simulator skip: this ran on ttsim under the old drain-spin claim, and
+    // the spin was the firmware icache/call_with defect (generation 2 stored
+    // the invalidate mask through address 1), not a sim gap — with that fixed
+    // the band runs and asserts on the simulator too.
     // The recorded pack skip was stale: this body's accumulator is bf16, so
     // the module packs from a 16-bit `DstId` and the pack's `In_data_format` is
     // its output format -- the configuration the simulator accepts. The body
