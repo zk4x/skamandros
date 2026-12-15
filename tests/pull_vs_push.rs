@@ -31,11 +31,16 @@ fn library() -> &'static Library {
     static LIB: OnceLock<Library> = OnceLock::new();
     LIB.get_or_init(|| {
         let exe = std::env::current_exe().expect("test binary path");
-        let path: PathBuf = exe
-            .parent()
-            .and_then(|dir| dir.ancestors().find(|d| d.join("deps").is_dir()))
-            .expect("the profile directory")
-            .join(format!("{}skamandros.so", std::env::consts::DLL_PREFIX));
+        let target = exe
+            .ancestors()
+            .find(|d| d.file_name().is_some_and(|name| name == "target"))
+            .expect("no `target` directory above the test binary");
+        let profile = exe
+            .strip_prefix(target)
+            .ok()
+            .and_then(|rel| rel.components().next())
+            .expect("no profile component in the test binary's path");
+        let path: PathBuf = target.join(profile).join(format!("{}skamandros.so", std::env::consts::DLL_PREFIX));
         let cargo = std::env::var("CARGO").unwrap_or_else(|_| "cargo".into());
         let out = std::process::Command::new(cargo)
             .arg("build")

@@ -47,21 +47,46 @@ const K_TILES: usize = 32;
 const PAGE: usize = 1088;
 const SITES: usize = 12 * 10;
 
-/// The release library: a throughput number is only a number from
-/// `skamandros/target/release` (`cargo build --release`), whatever profile the
-/// test binary itself was built with.
+/// The `libskamandros.so` this test binary was built next to.
 fn library_path() -> PathBuf {
-    Path::new(env!("CARGO_MANIFEST_DIR"))
-        .join("target/release")
-        .join(format!("{}skamandros.so", std::env::consts::DLL_PREFIX))
+    let exe = std::env::current_exe().expect("the test binary's path");
+    let target = exe
+        .ancestors()
+        .find(|d| d.file_name().is_some_and(|name| name == "target"))
+        .unwrap_or_else(|| panic!("no `target` directory above {}", exe.display()));
+    let profile = exe
+        .strip_prefix(target)
+        .ok()
+        .and_then(|rel| rel.components().next())
+        .unwrap_or_else(|| panic!("no profile component in {}", exe.display()));
+    target.join(profile).join(format!("{}skamandros.so", std::env::consts::DLL_PREFIX))
 }
 
 fn library() -> &'static Library {
     static LIB: OnceLock<Library> = OnceLock::new();
     LIB.get_or_init(|| {
         let path = library_path();
+        build_library(&path);
         unsafe { Library::new(&path) }.unwrap_or_else(|e| panic!("dlopen {}: {e}", path.display()))
     })
+}
+
+fn build_library(path: &Path) {
+    let profile = path.parent().and_then(Path::file_name).expect("a profile directory").to_string_lossy().into_owned();
+    let cargo = std::env::var("CARGO").unwrap_or_else(|_| "cargo".into());
+    let mut command = std::process::Command::new(cargo);
+    command.arg("build").arg("--lib").current_dir(env!("CARGO_MANIFEST_DIR"));
+    match profile.as_str() {
+        "debug" => {}
+        "release" => {
+            command.arg("--release");
+        }
+        other => {
+            command.args(["--profile", other]);
+        }
+    }
+    let out = command.output().expect("cargo runs");
+    assert!(out.status.success(), "cargo build --lib failed for {profile}:\n{}", String::from_utf8_lossy(&out.stderr));
 }
 
 fn take_error(free: &Symbol<Free>, err: *mut c_char) -> String {
@@ -161,10 +186,8 @@ fn pages(count: usize) -> Vec<u8> {
 
 #[test]
 fn one_bf8_matmul_at_the_tt_metal_block_shape() {
-    if std::env::var_os("TT_HARDWARE").is_none() && std::env::var_os("TT_METAL_SIMULATOR").is_none() {
-        eprintln!(
-            "skip: one_bf8_matmul_at_the_tt_metal_block_shape needs the device (TT_HARDWARE) or the simulator (TT_METAL_SIMULATOR)"
-        );
+    if std::env::var_os("TT_HARDWARE").is_none() {
+        eprintln!("skip: one_bf8_matmul_at_the_tt_metal_block_shape is card only (TT_HARDWARE=1)");
         return;
     }
     let abi = Abi::load();

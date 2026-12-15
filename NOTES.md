@@ -12329,3 +12329,86 @@ advancing by 8 on each SFPU instruction and `matmul_tile_mop` resetting only
 
 Datum: the test passes `page 0..3: got 2, 8, 18, 32`; the four related
 accumulator/RMW tests stay green on the simulator.
+
+### No compile retries; fixed 512 KiB program block; O(n²) pass fixes (2026-12-15)
+
+`alloc`'s retry/fallback plans and the compile-time sizing fixpoint loop are
+deleted: each pass runs once, in order, and a program larger than the fixed
+`PROGRAM_BLOCK = 512 KiB` is refused by name instead of regrowing the arena.
+The snapshot-based passes (`alloc`, `strength_reduce`, `unpack_context`,
+`debug::unpack_trips`) no longer call the O(n²) linked-list accessors
+(`op_at`/`at_index`/`entry_at`) in loops; the e2e suite went from minutes to
+~12–18 s.
+
+### Loop-aware unpack contexts; per-writer wrap edges in reg_sync (2026-12-15)
+
+`unpack_context` now resets the selected config context at each unpack loop
+head to the context of that body's first base write. The old static
+assignment leaked a switch made inside a nested loop across the back edge,
+so trip 2 of the spilled-accumulator k loop read the other context's base
+(`a_spilled_accumulator_keeps_the_whole_k_sum`,
+`a_block_accumulator_matmuls_two_by_two`).
+
+`reg_sync` wrap derivation now creates one Wrap edge per writer *role* in
+each loop body (producer = the body's last reader, consumer = that writer
+role), and `hoist_conds` moves data and wrap takes out of the consumer's
+`IfNonZero` guards, matching how posts were already hoisted out of the
+producer's. A conditional Math zero-fill (`kk < kmid`) previously received
+no wait while the Unpack reload (`kk == kmid`) did, so the four-bit
+semaphores saturated on long symbolic k loops and the deadlock model refused
+`a_block_matmuls_bf8_two_by_four` with a false `TT_ERROR_CB_DEADLOCK` cycle
+(Unpack cb2 ← Pack sem1). The test now compiles and runs exact on the
+simulator. `kernel.rs` store validation treats `Tf32` as the `F32` storage
+alias it is in `DstId`, which unblocks `a_k_loop_probe_table`.
+
+### SKAM_DEBUG: compile timings and the reg_sync handshake table (2026-12-15)
+
+`compile.rs` wraps the previously untimed steps (kernel clones,
+`written_params`, `param_bytes`, `grid_terms`, `parameter_kinds`, `tensix`,
+`BlackholePrograms`, `iface_words`, `module_hash`) in `timed!` stages and
+deletes the duplicate final `module_hash` recompute (nothing between the two
+sites mutates a hashed field). At `SKAM_DEBUG=3`, `derive_handshakes` prints
+one `reg_sync handshake` line per entry: post/take positions, execution
+counts, enclosing loops, and any consumer guard still enclosing the take. A
+deadlock cycle can now be checked against that table alone, with no pace-dump
+patching. Debugging lesson recorded: read level 3 first; filtered pace dumps
+(level 4) second; never reason from a log captured before the last change.
+
+### Test harness fixes exposed by the now-green e2e (2026-12-15)
+
+- `a_block_matmuls_bf8_two_by_four` replaced stale param sizes
+  (`bf16 16384`/`245760`) no longer present in `tt_metal_mcast_bmm.ir`
+  (now `983040`/`2359296`/`983040`); the replacements are no-ops, so the
+  launch correctly refused the oversized declaration. The same stale
+  strings remain in other `mcast_bmm_tiled` tests (e.g. line 7889); they are
+  no-ops there too and are candidates for the same one-line fix when those
+  tests next run.
+- `launch_hot` passed `1024` (elements) as `ttMemAlloc`'s page argument,
+  which is in bytes; with 1024-byte pages the simulator aborted at
+  `coord_to_tile: coord (16,0)` on the first launch. The program page is
+  4096 bytes; the test now passes on the simulator.
+- `error_reasons` flagged `abi.rs` `fail_reason(...)` calls (the helper
+  prints `libskamandros: {status}: {reason}` at `abi.rs:448`) and one
+  `io::Error` construction near a `ttStatus::` mention. The scanner now
+  recognises `fail_reason(` and exempt `Err(std::io::Error::…` constructions,
+  which carry their own message. This failure was masked while e2e was red
+  (cargo stops at the first failing binary).
+
+### Full simulator suite state (2026-12-15)
+
+`TT_METAL_SIMULATOR=~/Dev/cpp/ttsim/src/_out/release_bh/libttsim.so cargo test
+--no-fail-fast`: every binary passes except `ttnn_binary`. e2e: 145 passed /
+0 failed / 49 ignored. `ttnn_binary::our_row_tensix_stream_matches_ttnns`
+remains the recorded-red word-exact comparison against ttnn's ELF
+(NOTES §10736): it now compiles (the false CB_DEADLOCK above is fixed) and
+diverges at unpack word 21 — ours `c8a40002` ×5 (505 unpack words) against
+ttnn's `88101002 0a000305 94000202 c8a40406 …` loop body (65 words); math
+66 vs 185, pack 288 vs 131. At HEAD (`b9f2728b2`) the same test failed
+earlier, at compile, with `TT_ERROR_CB_DEADLOCK`. Closing the word gap is
+the tt-metal loop-form work (SEMGET/MOP placement per `llk_unpack_AB_matmul`),
+not a harness fix; the test is left red and unskipped.
+
+`TT_HARDWARE=1 cargo test` is wired (profile-path `.so` loading in every
+test binary, card-only tests skip on the simulator, simulator-only tests
+skip on hardware, one device open per process), but no card run was made in
+this session, so the card path is unverified this session.

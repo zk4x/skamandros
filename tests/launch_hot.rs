@@ -79,17 +79,21 @@ fn launches() -> usize {
 /// A plain `cargo test` leaves the binary in `target/<profile>/deps/<test>`, but
 /// this cargo gives every unit an output directory of its own, so the test
 /// binary can land in `target/<profile>/build/<pkg>/<hash>/out/<test>`. The
-/// profile is therefore the nearest ancestor that holds the target directory's
-/// `deps` folder — the same `target/<profile>` that `cargo build --lib` uplifts
-/// the cdylib into.
+/// profile is therefore the first path component after the nearest ancestor
+/// named `target` — the same `target/<profile>` that `cargo build --lib`
+/// uplifts the cdylib into.
 fn library_path() -> PathBuf {
     let exe = std::env::current_exe().expect("the test binary's path");
-    let dir = exe.parent().expect("the test binary's directory");
-    let profile = dir
+    let target = exe
         .ancestors()
-        .find(|d| d.join("deps").is_dir())
-        .unwrap_or_else(|| panic!("no profile directory (a `target/<profile>` with `deps`) above {}", exe.display()));
-    profile.join(format!("{}skamandros.so", std::env::consts::DLL_PREFIX))
+        .find(|d| d.file_name().is_some_and(|name| name == "target"))
+        .unwrap_or_else(|| panic!("no `target` directory above {}", exe.display()));
+    let profile = exe
+        .strip_prefix(target)
+        .ok()
+        .and_then(|rel| rel.components().next())
+        .unwrap_or_else(|| panic!("no profile component in {}", exe.display()));
+    target.join(profile).join(format!("{}skamandros.so", std::env::consts::DLL_PREFIX))
 }
 
 /// The artifact, loaded once per test process.
@@ -163,12 +167,13 @@ fn a_hot_tiny_launch_costs() {
     let mut err: *mut c_char = std::ptr::null_mut();
     assert_eq!(unsafe { init(&mut err) }, TT_OK, "ttInit: {}", take_error(&free, err));
 
-    // One page in, one page out: 1024 f32 each, the program's own page size.
+    // One page in, one page out: 1024 f32 each. `ttMemAlloc`'s page is in
+    // bytes, so the program's page is 4096 here, not 1024 elements.
     let input = vec![0u8; 4096];
     let mut input_at = 0u64;
     let mut out_at = 0u64;
-    assert_eq!(unsafe { alloc(input.len(), 1024, &mut input_at, &mut err) }, TT_OK, "input alloc: {}", take_error(&free, err));
-    assert_eq!(unsafe { alloc(4096, 1024, &mut out_at, &mut err) }, TT_OK, "out alloc: {}", take_error(&free, err));
+    assert_eq!(unsafe { alloc(input.len(), 4096, &mut input_at, &mut err) }, TT_OK, "input alloc: {}", take_error(&free, err));
+    assert_eq!(unsafe { alloc(4096, 4096, &mut out_at, &mut err) }, TT_OK, "out alloc: {}", take_error(&free, err));
     assert_eq!(unsafe { h2d(input_at, input.as_ptr(), input.len(), &mut err) }, TT_OK, "upload: {}", take_error(&free, err));
     let mut module: *mut c_void = std::ptr::null_mut();
     let code = unsafe { compile(TINY.as_ptr().cast(), TINY.len(), &mut module, &mut err) };

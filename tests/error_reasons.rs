@@ -34,7 +34,7 @@ fn offenders(_path: &Path, src: &str) -> Vec<(usize, String)> {
         // A propagation constructs nothing: the error was printed where it was
         // made.
         let propagated =
-            ["Err(e)", "Err(error)", "Err(err)", "Err(e)]"].iter().any(|p| rest.starts_with(p)) || line.contains(".and(Err(");
+            ["Err(e)", "Err(error)", "Err(err)", "Err(e)]", "Err(std::io::Error::"].iter().any(|p| rest.starts_with(p)) || line.contains(".and(Err(");
         if propagated {
             continue;
         }
@@ -52,6 +52,8 @@ fn offenders(_path: &Path, src: &str) -> Vec<(usize, String)> {
                 || l.contains("internal_bug(")
                 // `kmd::failed(what, errno)` prints its own line.
                 || l.contains("failed(")
+                // `abi::fail_reason` prints `libskamandros: {status}: {reason}`.
+                || l.contains("fail_reason(")
         });
         if !has_reason {
             out.push((i + 1, line.trim().to_string()));

@@ -117,17 +117,21 @@ fn env_usize(name: &str, default: usize) -> usize {
 /// A plain `cargo test` leaves the binary in `target/<profile>/deps/<test>`, but
 /// this cargo gives every unit an output directory of its own, so the test
 /// binary can land in `target/<profile>/build/<pkg>/<hash>/out/<test>`. The
-/// profile is therefore the nearest ancestor that holds the target directory's
-/// `deps` folder — the same `target/<profile>` that `cargo build --lib` uplifts
-/// the cdylib into.
+/// profile is therefore the first path component after the nearest ancestor
+/// named `target` — the same `target/<profile>` that `cargo build --lib`
+/// uplifts the cdylib into.
 fn library_path() -> PathBuf {
     let exe = std::env::current_exe().expect("the test binary's path");
-    let dir = exe.parent().expect("the test binary's directory");
-    let profile = dir
+    let target = exe
         .ancestors()
-        .find(|d| d.join("deps").is_dir())
-        .unwrap_or_else(|| panic!("no profile directory (a `target/<profile>` with `deps`) above {}", exe.display()));
-    profile.join(format!("{}skamandros.so", std::env::consts::DLL_PREFIX))
+        .find(|d| d.file_name().is_some_and(|name| name == "target"))
+        .unwrap_or_else(|| panic!("no `target` directory above {}", exe.display()));
+    let profile = exe
+        .strip_prefix(target)
+        .ok()
+        .and_then(|rel| rel.components().next())
+        .unwrap_or_else(|| panic!("no profile component in {}", exe.display()));
+    target.join(profile).join(format!("{}skamandros.so", std::env::consts::DLL_PREFIX))
 }
 
 /// The artifact, loaded once per test process.
