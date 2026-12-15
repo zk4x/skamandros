@@ -1404,15 +1404,20 @@ fn lower_with(k: &Kernel, data_base: u32, target: Target) -> Result<Kernel, ttSt
             }
             // A collective is a read-side move: it publishes a page the reader
             // segment filled. Anywhere else the program has no page to move.
-            Op::Expand { src, offset, pages, span, from } => {
+            Op::Expand { src, offset, pages, span, from } | Op::ExpandPull { src, offset, pages, span, from } => {
+                let pull = matches!(*op, Op::ExpandPull { .. });
+                let kind = if pull { "expand_pull" } else { "expand" };
                 if mover != Some(Core::Reader) {
                     eprintln!(
-                        "libskamandros: {}: expand {src} with page count %{pages} needs the reader segment, but the mover is {mover:?}",
+                        "libskamandros: {}: {kind} {src} with page count %{pages} needs the reader segment, but the mover is {mover:?}",
                         ttStatus::TT_ERROR_COLLECTIVE_PLACEMENT
                     );
                     return Err(ttStatus::TT_ERROR_COLLECTIVE_PLACEMENT);
                 }
-                let site = *plan.expand.get(&at).ok_or_else(|| crate::status::internal_bug("lower: an expand has no site"))?;
+                let site = *plan
+                    .expand
+                    .get(&at)
+                    .ok_or_else(|| crate::status::internal_bug(format_args!("lower: an {kind} has no site")))?;
                 expand_to(
                     k,
                     &plan,
@@ -1426,35 +1431,7 @@ fn lower_with(k: &Kernel, data_base: u32, target: Target) -> Result<Kernel, ttSt
                     span,
                     from,
                     &mut expand_arrival,
-                    false,
-                    packer_fill.contains(&site),
-                )?;
-                continue;
-            }
-            Op::ExpandPull { src, offset, pages, span, from } => {
-                if mover != Some(Core::Reader) {
-                    eprintln!(
-                        "libskamandros: {}: expand_pull {src} with page count %{pages} needs the reader segment, but the mover is {mover:?}",
-                        ttStatus::TT_ERROR_COLLECTIVE_PLACEMENT
-                    );
-                    return Err(ttStatus::TT_ERROR_COLLECTIVE_PLACEMENT);
-                }
-                let site =
-                    *plan.expand.get(&at).ok_or_else(|| crate::status::internal_bug("lower: an expand_pull has no site"))?;
-                expand_to(
-                    k,
-                    &plan,
-                    &param,
-                    &loops,
-                    &mut m,
-                    site,
-                    src,
-                    offset,
-                    pages,
-                    span,
-                    from,
-                    &mut expand_arrival,
-                    true,
+                    pull,
                     packer_fill.contains(&site),
                 )?;
                 continue;

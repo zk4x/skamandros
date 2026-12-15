@@ -1082,25 +1082,21 @@ fn encode_unpack(ops: &[Op], out: &mut Stream, dst_is_16_bit: bool, core_info: u
                 close_loop(out, &mut loops)?;
             }
             Op::Setdst { reg } => state.dst_row = u32::from(reg) * DstId::ROWS,
-            Op::Setadcx { unit, first, count } => {
-                if count == 0 {
-                    return Err(refuse(ttStatus::TT_ERROR_UNPACK_ZERO_RANGE, format_args!("Setadcx on unit {unit} has count 0")));
-                }
-                let u = usize::from(unit);
-                state.x0[u] = first;
-                state.x1[u] = first + count - 1;
-            }
-            Op::SetadcxWord { unit, first, count } => {
-                let u = usize::from(unit);
+            Op::Setadcx { unit, first, count } | Op::SetadcxWord { unit, first, count } => {
+                let word = matches!(*op, Op::SetadcxWord { .. });
+                let kind = if word { "SetadcxWord" } else { "Setadcx" };
                 if count == 0 {
                     return Err(refuse(
                         ttStatus::TT_ERROR_UNPACK_ZERO_RANGE,
-                        format_args!("SetadcxWord on unit {unit} has count 0"),
+                        format_args!("{kind} on unit {unit} has count 0"),
                     ));
                 }
+                let u = usize::from(unit);
                 state.x0[u] = first;
                 state.x1[u] = first + count - 1;
-                out.push(set_adc_x_unpack(unit, first, first + count - 1)?);
+                if word {
+                    out.push(set_adc_x_unpack(unit, first, first + count - 1)?);
+                }
             }
             Op::Setadczw { u0, u1, z0, z1, w0, w1 } => {
                 let mut entry = encode::Setadczw::ZERO;
