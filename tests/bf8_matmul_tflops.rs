@@ -312,7 +312,8 @@ fn one_bf8_matmul_at_the_tt_metal_block_shape() {
         abi.launch(module, &params); // warm the queue path
         let at = Instant::now();
         let mut event: *mut c_void = std::ptr::null_mut();
-        for _ in 0..20 {
+        let hot: usize = std::env::var("SKAM_BF8_HOT").ok().and_then(|v| v.parse().ok()).unwrap_or(20);
+        for _ in 0..hot {
             let mut next: *mut c_void = std::ptr::null_mut();
             let waits: [*mut c_void; 1] = [event];
             let (wait_ptr, nwait) = if event.is_null() { (std::ptr::null(), 0) } else { (waits.as_ptr(), 1) };
