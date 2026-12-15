@@ -962,6 +962,31 @@ impl Shadow {
                 format!("wait {}", sems.join(","))
             }
             "STALLWAIT" => stallwait_names(f("BlockMask"), f("ConditionMask")),
+            "RDCFG" => {
+                let idx = f("CfgIndex");
+                let reg = f("ResultReg") as usize;
+                let value = self.cfg.get(&idx).copied();
+                if reg < 64 {
+                    self.dma_half[reg] = value.map(|v| v as u16);
+                    if reg + 1 < 64 {
+                        self.dma_half[reg + 1] = value.map(|v| (v >> 16) as u16);
+                    }
+                }
+                format!("gpr{reg} <- {}={}", cfg_name(idx), value.map_or("?".into(), |v| format!("{v:#x}")))
+            }
+            "ADDDMAREG" => {
+                let (d, a, b) = (f("ResultReg") as usize, f("LeftReg") as usize, f("RightReg") as usize);
+                let va = self.dma_half.get(a).copied().flatten().map(u32::from);
+                let vb = self.dma_half.get(b).copied().flatten().map(u32::from);
+                let sum = match (va, vb) {
+                    (Some(x), Some(y)) => Some(x.wrapping_add(y)),
+                    _ => None,
+                };
+                if d < 64 {
+                    self.dma_half[d] = sum.map(|v| v as u16);
+                }
+                format!("gpr{d} = gpr{a} + gpr{b}{}", sum.map_or(" ?".into(), |v| format!(" = {v:#x}")))
+            }
             "SETADCXX" | "SETADCZW" | "SETADCXY" | "SETADC" => "adc counters".into(),
             "ZEROACC" => "zero Dst section".into(),
             "ZEROSRC" => "zero Src banks".into(),
