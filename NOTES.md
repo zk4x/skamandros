@@ -12607,3 +12607,20 @@ last channel's cb3 push never fired in the model. Clamp raised to
 reg_trips*ARG_SCALE. Compile now passes on card; values wrong at (0,32)
 (inf vs 2240) — 7-bank strip layout seam, open. SKAM_FORCE_BANKS env in
 runtime::dram_channels reproduces 7-bank compile host-side.
+
+Card suite state (2026-12-15, serial --test-threads=1, one process):
+140 passed / 5 failed / 49 ignored. Parallel threads wedge the board
+(TT_ERROR_PROGRAM_REFUSED panic code 16, refused read 0x0) — serial only.
+Remaining failures, all silicon-only (BH sim exact):
+- a_block_matmuls_bf8_two_by_four: odd pages exp 0xff (the long-standing seam;
+  sim vs card streams differ only by descriptor-tail config writes in
+  UnpackConfig, +60 words on core0; math/pack streams bit-identical).
+- a_block_accumulator_crosses_a_k_loop / a_block_accumulator_matmuls_two_by_two:
+  garbage ~1e33 at page 1 / (16,0) — same block-MOP family.
+- a_loop_body_whose_last_op_is_a_store_lands_it: trip 2 store lost (page 1
+  entirely wrong); flat twin correct. Loop-head threadword 0x29=0 present.
+- a_tt_metal_mcast_kernel_matmuls_a_band: compile refusal fixed (pace clamp);
+  values inf at (0,32) on card — same family.
+Common shape: second tile/trip wrong on silicon after a context/bank handover
+(TEN-2868 territory). Sim streams verified bit-identical to card streams
+except the descriptor tail, so the defect is timing/state, not encoding.
