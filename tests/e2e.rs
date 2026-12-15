@@ -120,7 +120,7 @@ fn close_at_exit() {
 fn open_device() {
     static OPEN: OnceLock<()> = OnceLock::new();
     OPEN.get_or_init(|| {
-        let lib = library();
+        let lib = raw_library();
         let init: Symbol<Init> = unsafe { lib.get(b"ttInit\0") }.expect("ttInit");
         let free: Symbol<Free> = unsafe { lib.get(b"ttFree\0") }.expect("ttFree");
         let mut err: *mut c_char = std::ptr::null_mut();
@@ -213,13 +213,24 @@ fn library_path() -> PathBuf {
 /// `cargo build` left behind — stale after any edit, and a test that passes
 /// against a stale library is no test. The initializer builds it first, once,
 /// in the profile this binary was built in.
-fn library() -> &'static Library {
+fn raw_library() -> &'static Library {
     static LIB: OnceLock<Library> = OnceLock::new();
     LIB.get_or_init(|| {
         let path = library_path();
         build_library(&path);
         unsafe { Library::new(&path) }.unwrap_or_else(|e| panic!("dlopen {}: {e}", path.display()))
     })
+}
+
+/// The library, with the device opened once for the whole process before any
+/// test touches an FFI entry point: `ttCompile` reads the architecture (and
+/// uploads the record) from the open device, so a compile-only test that
+/// never calls [`device`] must still find it open — otherwise it races every
+/// other test's first open and fails with `TT_ERROR_NO_DEVICE` on hardware.
+fn library() -> &'static Library {
+    let lib = raw_library();
+    open_device();
+    lib
 }
 
 /// `cargo build --lib` in the profile `path`'s directory names: `debug` and
@@ -6639,9 +6650,11 @@ fn the_bfp8_prefill_body_has_no_dequant_ops() {
     }
 }
 
-/// Compile one field of the bfp8 prefill body without opening the card, so
-/// the emitted MIR can be dumped (`SKAM_IR=1`) while the board is unavailable.
-/// The compile is the whole gate: `ttCompile` lowers, verifies and encodes.
+/// Compile one field of the bfp8 prefill body without launching it, so the
+/// emitted MIR can be dumped (`SKAM_IR=1`). The compile is the whole gate:
+/// `ttCompile` lowers, verifies and encodes. (The suite opens the device
+/// once at the start — see [`library`] — because `ttCompile` reads the
+/// architecture from it; this test itself never launches.)
 #[test]
 fn a_bfp8_prefill_field_compiles_without_a_device() {
     let text = prefill_no_dequant_program(160, 544, 0, 32, 1, 4, "bfp8");
