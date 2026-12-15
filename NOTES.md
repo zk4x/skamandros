@@ -12493,3 +12493,20 @@ from tt-metal's per-call count (poll 2 + post + get per pair vs per call).
 Next step is host-side: dump the emitted cfg words and recorded MOP body
 for the two-by-four program and diff ctx0/ctx1 halves and against the
 ttnn fixture words, before any further card run.
+
+Host dump for that (2026-12-15, `SKAM_DEBUG=5` sim compile of the
+two-by-four program): per k-trip the stream is reset ctx1 -> row0 bases
+to cfg125/cfg77 (both ctx1) -> `UNPACR u1` -> `MOP{0,3,mask=255}` ->
+`SEMGET` -> switch ctx0 -> row1 bases to cfg124/cfg76 (both ctx0) ->
+`UNPACR u1` -> `MOP{0,3,mask=0}` -> `SEMGET`. Static pairing of base
+words, threadword and MOP mask is consistent on both rows. SEC0 ctx‑1
+setup writes are all present in the encoded setup (REG2
+`Unpack_if_sel_cntx1`/`Disable_zero_compress_cntx1`, REG5 Tile_x_dim
+cntx0+cntx1 in word 86, REG7 Offset_cntx1 word 93, Base_cntx1 word 77);
+hypothesis (3) is falsified at encode level for SEC0. The recorded MOP
+body matches tt-metal's halves (`UNPACR/RDCFG/ADDDMAREG/STALLWAIT/WRCFG/
+NOP` x2, cfg76/cfg77). Remaining suspect: the replay's per-iteration
+base advance (`RDCFG→ADDDMAREG TILE_SIZE→WRCFG`) timing on silicon
+against the next iteration's `UNPACR` (TEN-2868 back-to-back UNPACR
+territory), which ttsim's atomic execution cannot expose. No code change
+and no card run from this dump.
