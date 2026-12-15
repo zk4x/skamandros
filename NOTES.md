@@ -13862,3 +13862,35 @@ serial `--test-threads=1`; `SKAM_DEBUG=1` for the refusal texts):
   (`sims/blackhole/libttsim_bh.so`, 0.05 s) — the change is Quasar-arm
   only.
 - `cargo fmt --check` + `cargo check` clean. No card run.
+
+### bf8 reuse matmul: multicast structure correct, 15 TFLOP/s (2026-12-15)
+
+`bf8_matmul_reuse.ir` rewritten to tt-metal's reuse-mcast structure
+(leader DRAM reads + expands; previously per-site direct copies).
+Two bugs found on the way, both sim-visible once isolated:
+
+1. **Arrival-wait register clobber.** The GOT-wait insertion uses a fresh
+   `PAGE_POOL` that doesn't know which registers hold live scalar values
+   across the insertion point: slot offsets computed before the wait were
+   overwritten by the wait's own address arithmetic (UNPACR OOB on sim,
+   Inf on card). Fixed at the program level (tt-metal's shape): slot
+   offsets are recomputed inside the compute subloop, after the waits —
+   no scalar lives across an arrival wait. The lowering-level hazard
+   (fresh pool vs live scalars at splice points) is still latent for
+   other programs; the audit counts don't catch it because the wait is
+   correctly paired, just register-clobbering.
+2. **CB block pairing.** Expands and their loads in the same loop nest
+   level miscount write/read blocks (`write block 2 != read 4`); the
+   compute subloop nest (mcast_bmm shape) pairs correctly.
+
+Performance (card, release, 640x1536x1024): sync 15.0-15.2 TFLOP/s,
+async-queued identical (15.0) — host launch overhead is not the gap;
+device-side per-iteration latency is (134us/32 iters ≈ 4.2us/iter vs
+tt-metal's ~0.5us at 130 TFLOP/s). Multicast handshake costs ~20% vs
+direct reads at this shape (18.6 TFLOP/s pre-multicast, DRAM-bound at
+268 GB/s); unique-traffic accounting is 45-48 GB/s against a 450 GB/s
+ceiling, so bandwidth is not the limiter. Remaining structural gap:
+per-tile MOPs (8 per K iteration + semaphore credit per tile) vs
+tt-metal's block MOP (one unpack + one math MOP per subblock per K
+step). The block-MOP path produces garbage on card (exact on sim) —
+that is the next investigation.

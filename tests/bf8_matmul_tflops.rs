@@ -9,6 +9,8 @@
 //! `push n`, and the compute waits the block once and runs the
 //! `out_subblock_h x out_subblock_w` matmuls on it
 //! (`reader_bmm_tile_layout.cpp:76-113`, `bmm_large_block_zm.cpp:46-126`).
+//! A is read from DRAM by column 0 only and multicast along each row; B by
+//! row 0 only, multicast down each column (the reuse-mcast reader pair).
 //!
 //! `programs/bf8_matmul_reuse.ir` is the body: `M = 640`, `N = 1536`,
 //! `K = 1024`, a `12x10` grid of sites, `2x4` output tiles and
@@ -35,6 +37,9 @@ type MemcpyH2D = unsafe extern "C" fn(u64, *const u8, usize, *mut *mut c_char) -
 type MemcpyD2H = unsafe extern "C" fn(*mut u8, u64, usize, *mut *mut c_char) -> c_int;
 type Launch = unsafe extern "C" fn(*mut c_void, *const u64, usize, *mut *mut c_char) -> c_int;
 type Release = unsafe extern "C" fn(*mut *mut c_char) -> c_int;
+type CreateQueue = unsafe extern "C" fn(*mut *mut c_void, *mut *mut c_char) -> c_int;
+type EnqueueLaunch = unsafe extern "C" fn(*mut c_void, *mut c_void, *const u64, usize, *const *mut c_void, usize, *mut *mut c_void, *mut *mut c_char) -> c_int;
+type Finish = unsafe extern "C" fn(*mut c_void, *mut *mut c_char) -> c_int;
 
 const TT_OK: c_int = 0;
 
@@ -155,6 +160,9 @@ struct Abi {
     h2d: Symbol<'static, MemcpyH2D>,
     d2h: Symbol<'static, MemcpyD2H>,
     launch: Symbol<'static, Launch>,
+    create_queue: Symbol<'static, CreateQueue>,
+    enqueue: Symbol<'static, EnqueueLaunch>,
+    finish: Symbol<'static, Finish>,
 }
 
 impl Abi {
@@ -171,6 +179,9 @@ impl Abi {
                 h2d: lib.get(b"ttMemcpyH2D\0").expect("ttMemcpyH2D"),
                 d2h: lib.get(b"ttMemcpyD2H\0").expect("ttMemcpyD2H"),
                 launch: lib.get(b"ttLaunch\0").expect("ttLaunch"),
+                create_queue: lib.get(b"ttCreateCommandQueue\0").expect("ttCreateCommandQueue"),
+                enqueue: lib.get(b"ttEnqueueLaunch\0").expect("ttEnqueueLaunch"),
+                finish: lib.get(b"ttFinish\0").expect("ttFinish"),
             };
             let mut err: *mut c_char = std::ptr::null_mut();
             assert_eq!((abi.init)(&mut err), TT_OK, "ttInit: {}", take_error(&abi.free, err));
@@ -267,9 +278,10 @@ fn one_bf8_matmul_at_the_tt_metal_block_shape() {
     }
     let flops = 2.0 * (M_TILES * 32) as f64 * (N_TILES * 32) as f64 * (K_TILES * 32) as f64;
     let tflops = flops / best / 1e12;
-    // DRAM read per site: two A row blocks and four B column blocks of
-    // `K_TILES` pages each; the output is `M_TILES * N_TILES` f32 tiles.
-    let pages_read = SITES * (2 + 4) * K_TILES;
+    // DRAM read with multicast reuse: each A page is read once per row of
+    // sites and each B page once per column, so unique pages are
+    // `M*K + K*N`; the output is `M_TILES * N_TILES` f32 tiles.
+    let pages_read = M_TILES * K_TILES + K_TILES * N_TILES;
     let bytes = (pages_read * PAGE + M_TILES * N_TILES * 4096) as f64;
     eprintln!(
         "bf8 matmul {}x{}x{}: {:.3} ms, {tflops:.1} TFLOP/s, {:.0} GB/s ({} sites, 2x4 tiles a site, K {} pages)",
@@ -288,4 +300,32 @@ fn one_bf8_matmul_at_the_tt_metal_block_shape() {
     let worst = values.iter().fold(0f32, |acc, v| acc.max((v - want).abs()));
     eprintln!("bf8 matmul {M_TILES}x{N_TILES} tiles, K {K_TILES} pages: lane0 {first_lane}, want {want}, worst |diff| {worst}");
     assert!(worst < 1.0, "every lane is K * 1.0 * 1.0; worst |diff| {worst}");
+
+    // Async: queue twenty launches back-to-back and finish once, so host
+    // submit latency pipelines behind device work. The sync number above
+    // includes a full submit+await round trip per launch; the gap between
+    // the two is host launch overhead, the remainder is device-side.
+    unsafe {
+        let mut queue: *mut c_void = std::ptr::null_mut();
+        let mut err: *mut c_char = std::ptr::null_mut();
+        assert_eq!((abi.create_queue)(&mut queue, &mut err), TT_OK, "ttCreateCommandQueue: {}", take_error(&abi.free, err));
+        abi.launch(module, &params); // warm the queue path
+        let at = Instant::now();
+        let mut event: *mut c_void = std::ptr::null_mut();
+        for _ in 0..20 {
+            let mut next: *mut c_void = std::ptr::null_mut();
+            let waits: [*mut c_void; 1] = [event];
+            let (wait_ptr, nwait) = if event.is_null() { (std::ptr::null(), 0) } else { (waits.as_ptr(), 1) };
+            assert_eq!(
+                (abi.enqueue)(queue, module, params.as_ptr(), params.len(), wait_ptr, nwait, &mut next, &mut err),
+                TT_OK,
+                "ttEnqueueLaunch: {}",
+                take_error(&abi.free, err)
+            );
+            event = next;
+        }
+        assert_eq!((abi.finish)(queue, &mut err), TT_OK, "ttFinish: {}", take_error(&abi.free, err));
+        let queued = at.elapsed().as_secs_f64();
+        eprintln!("bf8 matmul async x20: {:.3} ms/launch, {:.1} TFLOP/s", queued * 1e3 / 20.0, flops / (queued / 20.0) / 1e12,);
+    }
 }

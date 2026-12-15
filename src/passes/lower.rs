@@ -5467,7 +5467,8 @@ fn mod_body(role: &mut Vec<Op>, target: crate::kernel::Target) {
     // `mod` clamp skipped, `-17 % 3` gave -1 on qsr, 2026-12-15), so the
     // Quasar spelling uses the integer compare form throughout. Selected
     // by exhaustive match on the target, never a bool intermediate.
-    let (lt, ge): (fn(&mut Vec<Op>, LRegId, LRegId, LRegId), fn(&mut Vec<Op>, LRegId, LRegId, LRegId)) = match target {
+    type SfpCompare = fn(&mut Vec<Op>, LRegId, LRegId, LRegId);
+    let (lt, ge): (SfpCompare, SfpCompare) = match target {
         crate::kernel::Target::Blackhole => (sfp_lt, sfp_ge),
         crate::kernel::Target::Quasar => (sfp_lt_int, sfp_ge_int),
     };
@@ -8785,17 +8786,13 @@ fn matmul_tile_mop(
     m.push(Core::Unpack, Op::unpacr_word(1, true, 0));
     m.push(Core::Unpack, Op::mop(0, 0, 0));
     m.push(Core::Unpack, Op::sem_get(SEM_UNPACK_SYNC));
-    // Drain both unpackers before the next tile's base stores rewrite the
-    // words this tile's replay unpacks read. One config context only, so the
-    // sequencer's stores for tile N+1 race the expander's replay reads for
-    // tile N on silicon (sim's in-order expander hides it). At tile end the
-    // drain also covers the next block's first tile, which a start-of-tile
-    // drain would skip (`first`); tt-metal avoids the drain by alternating
-    // contexts instead (`switch_config_context`). The credit post lives in
-    // `unpack_bases_together` (tt-metal's order), already paired above.
-    // (`Op::MopSync` is no drain: its encoding only touches the done word
-    // and discards the load — a hazard fence, not a wait.)
-    m.push(Core::Unpack, Op::WaitUnpacker { unit: 1 });
+    // No unpacker drain here: the config-context alternation
+    // (`unpack_context` pass, tt-metal's `switch_config_context`) already
+    // keeps this tile's replay reads apart from the next tile's base
+    // stores, and the credit post in `unpack_bases_together` bounds the
+    // contexts in flight. A per-tile `WaitUnpacker` drain (2026-12-15
+    // experiment, before ctxalt was understood) serialized the pipeline
+    // for no correctness gain — measured on bf8 reuse.
     // The tile's products in tt-metal's order (`matmul_configure_mop`,
     // `llk_math_matmul.h:415-458`): the four destination faces of a `SrcB`
     // face, accumulated over the two K faces. A packed product replays the
