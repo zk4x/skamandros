@@ -1752,6 +1752,32 @@ pub(crate) fn setrwc_word(src_a: u32, src_b: u32, dst: u32, flip_src_a: bool, fl
 /// end ops, the two loop ops, and the two last-inner/last-outer ops. The
 /// destination-independent template has a single outer iteration, the fidelity
 /// passes as its inner count, and the replay buffer as both loop ops.
+/// A bare `MVMUL` word for a MOP template slot (`dst_row = 0`: the counter and
+/// `DEST_TARGET` position it), tt-metal's `TT_OP_MVMUL(setrwc, 0, addr_mode, 0)`
+/// (`ckernel_ops.h:369-370`): the setrwc clear field is `flip_src_a`/`flip_src_b`.
+pub(crate) fn mvmul_word(flip_src_a: bool, flip_src_b: bool, addr_mod: u32) -> Result<u32, ttStatus> {
+    encode::Mvmul::ZERO
+        .dst_row(0)
+        .addr_mod(addr_mod)
+        .flip_src_a(u32::from(flip_src_a))
+        .flip_src_b(u32::from(flip_src_b))
+        .broadcast_src_b_row(0)
+        .encode()
+        .map(|i| i.word())
+        .map_err(|_| ttStatus::TT_ERROR_STALLWAIT)
+}
+
+/// Template 1's nine words for tt-metal's ROW_MOP form
+/// (`ckernel_template(row_tiles, inner_loops, replay_insn, TT_OP_MVMUL(CLR_NONE,
+/// 0, ADDR_MOD_5, 0))` with `set_last_inner_loop_instr`/`set_last_outer_loop_instr`,
+/// `llk_math_matmul.h:505-527`): the outer loop walks the reuse row's tiles, the
+/// inner loop the fidelity phases; the tile's last `MVMUL` is `loop_op1`
+/// (`ADDR_MOD_5`), replaced by `ADDR_MOD_6` on a tile's last phase and by
+/// `ADDR_MOD_3` on the row's last tile.
+pub(crate) const fn mop_row_template_words(outer: u32, inner: u32, replay: u32, am5: u32, am6: u32, am3: u32) -> [u32; 9] {
+    [outer, inner, NOP_WORD, NOP_WORD, NOP_WORD, replay, am5, am3, am6]
+}
+
 pub(crate) const fn mop_template_words(inner: u32, end0: u32, replay: u32) -> [u32; 9] {
     // `ckernel_template`'s single-loop constructor (`ckernel_template.h:277-288`):
     // `loop_op0` is the loop op and `loop_op1` is a `NOP`, which is what keeps

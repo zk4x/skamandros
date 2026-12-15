@@ -12669,3 +12669,9 @@ bf8/accumulator card diagnostics (2026-12-15, experiments reverted, test restore
   per MVMUL retire, DEST_TARGET thin-ice audit. In sim every MOP's MVMULs sample
   one consistent DEST_TARGET; audit fires at issue time (RISC-V runs ahead,
   SETC16 issued while up to 208 MVMULs in flight) but sim FIFO order is clean.
+
+ROW_MOP form tried on card for bf8 (2026-12-15): one math MOP per row
+(ADDR_MOD_6/3, llk_math_matmul.h:505-527) fails IDENTICALLY (odd pages inf,
+same mantissas). Tile-boundary events (per-tile SETC16+MOP re-ingest) ruled
+out; the SrcB corruption happens inside the expansion per tile. SrcBClear=0
+in ADDR_MOD_5/6 also no effect. ROW_MOP kept as tt-metal form (sim green).
