@@ -9228,6 +9228,11 @@ fn matmul_tile_mop(
     // 0xff : 0)` (`:453`), whose `A0` slot unpacks the other operand's tile
     // from the replay. One output tile is `ct_dim = rt_dim = 1`, so the count
     // field is 0 and the context `0` mask runs the first replay half.
+    // tt-metal's per-call pacing (`wait_for_next_context(2)` before the base
+    // pair, `t6_semaphore_get` after the MOP, `llk_unpack_AB_matmul.h:389-460`):
+    // without the credit the per-tile posts overflow the semaphore (measured:
+    // sem5 overflow on a 2x2 block routed through this path).
+    m.push(Core::Unpack, Op::sem_poll_below(SEM_UNPACK_SYNC, 2));
     unpack_bases_together(m, &mut base_cache, (cb_a, page_a, extra_a), (cb_b, page_b, extra_b))?;
     // `_llk_unpack_AB_matmul_init_`'s counters and banks are written once per
     // block (`first`), ahead of the tile walk: every unpack here is a `Src`
@@ -9251,6 +9256,7 @@ fn matmul_tile_mop(
     }
     m.push(Core::Unpack, Op::unpacr_word(1, true, 0));
     m.push(Core::Unpack, Op::mop(0, 0, 0));
+    m.push(Core::Unpack, Op::sem_get(SEM_UNPACK_SYNC));
     // The tile's products in tt-metal's order (`matmul_configure_mop`,
     // `llk_math_matmul.h:415-458`): the four destination faces of a `SrcB`
     // face, accumulated over the two K faces. A packed product replays the

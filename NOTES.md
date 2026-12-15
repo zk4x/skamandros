@@ -12715,3 +12715,9 @@ bf8 exponent-scale datum (2026-12-15): A exp=0x60: even exp 0x68 (2^-23),
 odd exp 0xe3/0xe4. A exp=0x40: even 0x48, odd 0xc3/0xc4. Delta exactly 124
 both runs; odd mantissas garbage (not clean 0x40). A mantissa/64 does not
 dent odd exp 0xff at exp=0x84. Disable-implied-format experiment: no effect.
+
+Tile-path pacing + routing datum (2026-12-15): matmul_tile_mop gained
+SemPollBelow+SemGet (tt-metal per-call credit); gate tests pass sim+card.
+Routing block shapes through tile path (block_mop=false) on SIM gives wrong
+values (pages1-7 exactly 2x, page0 1.75x) — fallback double-counts block
+accumulators; routing reverted, block path restored. Fallback bug recorded.
