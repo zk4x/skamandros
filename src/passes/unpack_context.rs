@@ -163,12 +163,8 @@ impl Kernel {
         let mut loop_start: BTreeMap<usize, u16> = BTreeMap::new();
         let mut reset_write = vec![false; writes.len()];
         for &(loop_at, end_at) in &unpack_loops {
-            let body: Vec<usize> = writes
-                .iter()
-                .enumerate()
-                .filter(|(_, w)| loop_at < w.1 && w.1 < end_at)
-                .map(|(wi, _)| wi)
-                .collect();
+            let body: Vec<usize> =
+                writes.iter().enumerate().filter(|(_, w)| loop_at < w.1 && w.1 < end_at).map(|(wi, _)| wi).collect();
             if let (Some(&first), Some(&last)) = (body.first(), body.last()) {
                 if write_ctx[first] != write_ctx[last] {
                     loop_start.insert(loop_at, write_ctx[first]);

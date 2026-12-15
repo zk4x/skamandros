@@ -224,7 +224,9 @@ fn q4_nibble_dequant_matches_the_host_at_small_shape() {
     // Simulator only (file header): a `TT_HARDWARE` run would take the card,
     // and this suite does not own the card's VRM transitions.
     if std::env::var_os("TT_HARDWARE").is_some() {
-        eprintln!("skipping q4_nibble_dequant_matches_the_host_at_small_shape: TT_HARDWARE is set and this file is simulator-only");
+        eprintln!(
+            "skipping q4_nibble_dequant_matches_the_host_at_small_shape: TT_HARDWARE is set and this file is simulator-only"
+        );
         return;
     }
     let _device = device();

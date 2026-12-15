@@ -3887,7 +3887,6 @@ impl Device {
             waited += u64::from(CYCLES_PER_POLL);
         }
     }
-
 }
 
 /// The Quasar launch layer.

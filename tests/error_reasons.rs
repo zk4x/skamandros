@@ -34,7 +34,8 @@ fn offenders(_path: &Path, src: &str) -> Vec<(usize, String)> {
         // A propagation constructs nothing: the error was printed where it was
         // made.
         let propagated =
-            ["Err(e)", "Err(error)", "Err(err)", "Err(e)]", "Err(std::io::Error::"].iter().any(|p| rest.starts_with(p)) || line.contains(".and(Err(");
+            ["Err(e)", "Err(error)", "Err(err)", "Err(e)]", "Err(std::io::Error::"].iter().any(|p| rest.starts_with(p))
+                || line.contains(".and(Err(");
         if propagated {
             continue;
         }
