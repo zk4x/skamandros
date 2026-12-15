@@ -12730,3 +12730,16 @@ Tile-path routing for block shapes double-counts on SIM (fallback bug,
 routing reverted). Mechanism narrowed to: per-tile read-time SrcB datum
 corruption, x2^124 exponent scale tracking A exp byte, garbage mantissas,
 valid bank, zero when A datum zero. Card suite state: see run below.
+
+bf8 manual stream audit (2026-12-15): annotated SKAM_DEBUG listing read
+instruction-by-instruction for unpack head, replay records, unpack loop,
+math head (alu_acc_ctrl, template program, addr-mod table) and math loop.
+Every word matches tt-metal source/fixture. Card-negative experiments now
+also include: per-tile unpacker drains (math side), per-tile SETRWC
+counter/phase resets, disable-implied formats, REG2 zero-seed, AM2
+SrcBCR=0, SrcBClear=0, ROW_MOP form, 2x2 shape. Datum: odd-tile SrcB datum
+= garbage ~2^(Aexp+124) (delta exactly 124 at Aexp 0x40 and 0x60), zero iff
+A datum zero, valid bank, no stall. ttsim: HYP framework + handover audit
+(MVMUL issued before bank writer landed — fires 356x in sim, sim-scheduler
+granularity) + persistent-config audit. tt-metal reference execution blocked
+by UMD board-detection skew on ttsim (harvested tiles), not kernel-related.
