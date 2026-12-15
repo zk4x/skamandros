@@ -12743,3 +12743,11 @@ A datum zero, valid bank, no stall. ttsim: HYP framework + handover audit
 (MVMUL issued before bank writer landed — fires 356x in sim, sim-scheduler
 granularity) + persistent-config audit. tt-metal reference execution blocked
 by UMD board-detection skew on ttsim (harvested tiles), not kernel-related.
+
+bf8 HYP14-19 (ttsim, 2026-12-15): bank-keyed adj, phase-walk adj — all break
+gate in sim while silicon gate passes; phase/counter/bank-flip theories dead.
+MOVB2D SrcB dump diagnostic: stalls post-math on cleared bank valid (both
+sim and by design) — storage-vs-read cannot be isolated that way. Remaining
+model: raw-bf8 storage + per-bank exponent registers in sim (HYP=16, not yet
+built). Card suite restored to 141/145 (seeds/pacing/ROW_MOP all reverted;
+suite wedges traced to dirty board history, not code).
