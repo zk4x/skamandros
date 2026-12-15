@@ -2142,7 +2142,7 @@ fn lower_with(k: &Kernel, data_base: u32, target: Target) -> Result<Kernel, ttSt
                             None => m.push(Core::Math, Op::sfpload(LRegId(1), dst_reg(alloc, owner(k, b))?, if staged_b { 0 } else { row }, dtype)),
                         }
                         let mut body = Vec::new();
-                        mod_body(&mut body);
+                        mod_body(&mut body, m.target);
                         for op in body {
                             m.push(Core::Math, op);
                         }
@@ -4927,6 +4927,21 @@ fn sfp_ge(role: &mut Vec<Op>, a: LRegId, b: LRegId, d: LRegId) {
     role.push(Op::sfp_le(SFPSET_VD, true, a, d));
 }
 
+/// `d = a < b` as an *integer* compare (two's-complement lanes). The float
+/// form above orders Blackhole's sign-magnitude lanes correctly, but on
+/// Quasar a negative i32 lane is a NaN float bit pattern, so the float
+/// compare never fires — `mod_body`'s clamp on Quasar needs this form.
+fn sfp_lt_int(role: &mut Vec<Op>, a: LRegId, b: LRegId, d: LRegId) {
+    role.push(Op::SfpMov { a: b, d });
+    role.push(Op::sfp_gt(SFPSET_VD, false, a, d));
+}
+
+/// `d = a >= b` as an integer compare, the `sfp_ge` counterpart.
+fn sfp_ge_int(role: &mut Vec<Op>, a: LRegId, b: LRegId, d: LRegId) {
+    role.push(Op::SfpMov { a: b, d });
+    role.push(Op::sfp_le(SFPSET_VD, false, a, d));
+}
+
 /// `d = cond != 0 ? t: f`, lanewise. `d = f` first, then the lane flags from
 /// the condition (a lane bool is `-1`/`0`, and `SFPGT` against the zero lane
 /// turns `-1` into a set flag), then `d = t` only where the flag is set.
@@ -5445,7 +5460,17 @@ fn mul_int_body(role: &mut Vec<Op>) {
 /// left in lane 3. Lanes 2..7 are scratch, and the hardware's own `1.0` is read
 /// where a constant is needed (`LREG_ONE`); zero, 2^31, 2^33 and the shift
 /// amounts are `SFPLOADI`s, since a `Compare` reads two work lanes.
-fn mod_body(role: &mut Vec<Op>) {
+fn mod_body(role: &mut Vec<Op>, target: crate::kernel::Target) {
+    // The body's compares are on integer lanes. Blackhole's float-form
+    // compare orders its sign-magnitude lanes correctly; Quasar's float
+    // compare reads a negative i32 lane as NaN and never fires (measured:
+    // `mod` clamp skipped, `-17 % 3` gave -1 on qsr, 2026-12-15), so the
+    // Quasar spelling uses the integer compare form throughout. Selected
+    // by exhaustive match on the target, never a bool intermediate.
+    let (lt, ge): (fn(&mut Vec<Op>, LRegId, LRegId, LRegId), fn(&mut Vec<Op>, LRegId, LRegId, LRegId)) = match target {
+        crate::kernel::Target::Blackhole => (sfp_lt, sfp_ge),
+        crate::kernel::Target::Quasar => (sfp_lt_int, sfp_ge_int),
+    };
     // Mode words from the vendored `sfpi_constants.h` (Blackhole).
     const IADD_ARG_IMM: u32 = 1;
     const IADD_CC_NONE: u32 = 4;
@@ -5477,9 +5502,9 @@ fn mod_body(role: &mut Vec<Op>) {
     role.push(Op::sfp_cast(CAST_SM32_TO_FP32_RNE, b, y));
     role.push(Op::lane_const(s, 2147483648.0f32.to_bits()));
     role.push(Op::LaneConst { lreg: u, bits: 0 });
-    sfp_lt(role, x, u, t);
+    lt(role, x, u, t);
     sfp_select(role, t, s, x, x);
-    sfp_lt(role, y, u, t);
+    lt(role, y, u, t);
     sfp_select(role, t, s, y, y);
     // `inv = approx_recip(b)`, then one Newton step `inv *= (2 - b * inv)`,
     // which is `e = 1 - b * inv` and `inv = e * inv + inv`. The negated product
@@ -5527,19 +5552,19 @@ fn mod_body(role: &mut Vec<Op>) {
     // r -= b;`. The second test sees the `r` the first branch may have
     // updated, exactly as `v_elseif` does.
     role.push(Op::LaneConst { lreg: u, bits: 0 });
-    sfp_lt(role, x, u, y);
+    lt(role, x, u, y);
     role.push(Op::sfp_iadd(0xfff, x, s, IADD_ARG_IMM | IADD_CC_NONE));
-    sfp_lt(role, s, u, u);
+    lt(role, s, u, u);
     role.push(Op::binary_sfp(BinarySfpOp::BitAnd, y, u, y));
     role.push(Op::binary_sfp(BinarySfpOp::IAdd, x, b, s));
     sfp_select(role, y, s, x, x);
-    sfp_ge(role, x, b, y);
+    ge(role, x, b, y);
     role.push(Op::binary_sfp(BinarySfpOp::ISub, x, b, s));
     sfp_select(role, y, s, x, x);
     // `fmod`'s sign: the result has the dividend's sign (`checked_rem`'s,
     // RISC-V's `rem`).
     role.push(Op::LaneConst { lreg: s, bits: 0 });
-    sfp_lt(role, a, s, y);
+    lt(role, a, s, y);
     role.push(Op::LaneConst { lreg: t, bits: 0 });
     role.push(Op::binary_sfp(BinarySfpOp::ISub, t, x, s));
     sfp_select(role, y, s, x, x);
