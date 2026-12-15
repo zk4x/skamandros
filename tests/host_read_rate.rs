@@ -17,9 +17,9 @@
 //!
 //! `TT_HARDWARE=1 cargo test --test host_read_rate -- --nocapture`
 
-use std::ffi::{CStr, c_char, c_int, c_void};
+use std::ffi::{CStr, OsString, c_char, c_int, c_void};
 use std::path::{Path, PathBuf};
-use std::sync::OnceLock;
+use std::sync::{Mutex, MutexGuard, OnceLock};
 use std::time::Instant;
 
 use libloading::{Library, Symbol};
@@ -172,12 +172,40 @@ impl Abi {
     }
 }
 
+/// One device, one process, serialized: `use_window` mutates `TT_HOST_DMA`
+/// and the library reads it per transfer, and the device's state survives a
+/// test, so no two tests in this binary may run at once. Same pattern as
+/// `tests/e2e.rs`'s `device()`; every test that calls [`use_window`] or
+/// touches the device holds this for its whole body.
+fn device() -> MutexGuard<'static, ()> {
+    static DEVICE: OnceLock<Mutex<()>> = OnceLock::new();
+    DEVICE.get_or_init(|| Mutex::new(())).lock().unwrap_or_else(|poisoned| poisoned.into_inner())
+}
+
+/// `TT_HOST_DMA` as this test found it, restored on scope exit (including a
+/// panic): [`use_window`] flips it per measurement and the library reads it
+/// per transfer, so a test that leaves it changed changes the next test's
+/// path. Declared after [`device`] in each test, so the restore runs while
+/// the device lock is still held.
+struct HostDma(Option<OsString>);
+
+impl Drop for HostDma {
+    fn drop(&mut self) {
+        unsafe {
+            match self.0.take() {
+                Some(value) => std::env::set_var("TT_HOST_DMA", value),
+                None => std::env::remove_var("TT_HOST_DMA"),
+            }
+        }
+    }
+}
+
 /// `TT_HOST_DMA=0` takes the window path; removed takes the card's DMA.
 ///
 /// # Safety
 ///
-/// The test is one process and one thread of its own; nothing else in it reads
-/// the environment while the variable changes.
+/// Callers hold [`device`] for their whole body, so no other test in this
+/// process reads or changes the environment while the variable changes.
 fn use_window(on: bool) {
     unsafe {
         if on {
@@ -215,6 +243,8 @@ fn rate(bytes: usize, us: f64) -> f64 {
 
 #[test]
 fn the_card_reads_a_striped_tensor_back_at_dram_rate() {
+    let _device = device();
+    let _host_dma = HostDma(std::env::var_os("TT_HOST_DMA"));
     if std::env::var_os("TT_METAL_SIMULATOR").is_some() {
         println!("simulator: no host DMA; the read rate is a card gate");
         return;
@@ -258,6 +288,8 @@ fn the_card_reads_a_striped_tensor_back_at_dram_rate() {
 /// Run on its own, tiny first: 64 pages is the mover minimum, then 192.
 #[test]
 fn the_card_reads_back_after_a_launch() {
+    let _device = device();
+    let _host_dma = HostDma(std::env::var_os("TT_HOST_DMA"));
     if std::env::var_os("TT_METAL_SIMULATOR").is_some() {
         println!("simulator: no host DMA; the post-launch read is a card gate");
         return;
