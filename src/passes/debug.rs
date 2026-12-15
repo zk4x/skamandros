@@ -592,7 +592,7 @@ struct Shadow {
     /// DEST_TARGET each recorded MVMUL carried at record time (often set
     /// only at the exec site; exec falls back to the then-current value).
     rec_idx: u32,
-    rec_mvmuls: std::collections::BTreeMap<u32, Vec<Option<u16>>>,
+    rec_mvmuls: std::collections::BTreeMap<u32, Vec<(Option<u16>, u32)>>,
     /// Audit findings, deduplicated by their slot/reg key.
     findings: Vec<String>,
     finding_keys: std::collections::BTreeSet<String>,
@@ -715,6 +715,21 @@ impl Shadow {
         match self.thr.get(&41) {
             Some(v) if v >> 8 & 0xf != 0 => 1,
             _ => 0,
+        }
+    }
+
+    /// Audit: an op reading addr-mod entry `am` (AB at thr 12+am, DST at
+    /// thr 28+am) that this stream never wrote inherits the previous
+    /// launch's parked increments — the cross-launch poisoning class.
+    fn audit_addrmod(&mut self, am: u32, at: usize, op: &str) {
+        for base in [12u32, 28u32] {
+            let word = base + am;
+            if !self.thr.contains_key(&word) {
+                self.finding(
+                    format!("thr{word}"),
+                    format!("AUDIT #{at}: {op} reads addr-mod thr[{word}] (sec{am}) never written in this stream — stale from previous launch"),
+                );
+            }
         }
     }
 
@@ -901,8 +916,9 @@ impl Shadow {
                     self.apply_zeroacc(tensix_field(instruction, "Mode"), tensix_field(instruction, "UseDst32b"), tensix_field(instruction, "Imm10"), at);
                 }
                 "MVMUL" => {
+                    let am = tensix_field(instruction, "AddrMod");
                     let carried = self.thr.get(&1).copied();
-                    self.rec_mvmuls.entry(self.rec_idx).or_default().push(carried);
+                    self.rec_mvmuls.entry(self.rec_idx).or_default().push((carried, am));
                     let note = self.audit_mvmul_dst(at);
                     return format!("(recorded) {note}");
                 }
@@ -1028,6 +1044,7 @@ impl Shadow {
             }
             "MVMUL" => {
                 let am = f("AddrMod") as usize;
+                self.audit_addrmod(am as u32, at, "MVMUL");
                 let ab = self.thr.get(&(12 + am as u32)).copied().unwrap_or(0);
                 let dw = self.thr.get(&(28 + am as u32)).copied().unwrap_or(0);
                 let fa = f("FlipSrcA");
@@ -1083,7 +1100,8 @@ impl Shadow {
                     // Recorded MVMULs execute now, under the DEST_TARGET in
                     // force at this exec site (or the one they carried).
                     let mut notes = Vec::new();
-                    for carried in slots {
+                    for (carried, am) in slots {
+                        self.audit_addrmod(am, at, "MVMUL(replay)");
                         let eff = carried.or_else(|| self.thr.get(&1).copied());
                         notes.push(self.audit_dst_slot(at, eff));
                     }
@@ -1146,6 +1164,7 @@ impl Shadow {
                 String::new()
             }
             "SFPSTORE" => {
+                self.audit_addrmod(f("AddrMod"), at, "SFPSTORE");
                 let vd = (f("VD") as usize).min(31);
                 if self.lane_zero[vd] {
                     // The acc-fill sweep: a zero lane constant stored over a
@@ -1157,6 +1176,14 @@ impl Shadow {
                         return format!("zero-fill sweep clears slot {slot}");
                     }
                 }
+                String::new()
+            }
+            "SFPLOAD" => {
+                self.audit_addrmod(f("AddrMod"), at, "SFPLOAD");
+                String::new()
+            }
+            _ if name.starts_with("ELW") && instruction.def().fields().iter().any(|fld| fld.name() == "AddrMod") => {
+                self.audit_addrmod(f("AddrMod"), at, name);
                 String::new()
             }
             "ZEROSRC" => "zero Src banks".into(),

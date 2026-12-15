@@ -326,6 +326,12 @@ fn loop_head(out: &mut Stream, loops: &mut Vec<OpenLoop>, index: u8, limit: u8) 
 /// Open a conditional body: `bne` skips the `jal` that jumps over the body,
 /// so the body may be long. The skip's target is patched at [`close_if`].
 fn open_if(out: &mut Stream, ifs: &mut Vec<usize>, cond: u8) -> Result<(), ttStatus> {
+    // A branch-bound loop's limit register is callee-saved from depth 2 up,
+    // and the IfNonZero form never passes through the Loop/LoopReg openers
+    // that declare the save — declare it here, where the cond is consumed.
+    if matches!(cond, 8 | 9 | 18..=27) {
+        out.keep_callee(&[cond]);
+    }
     out.rv(rv::bne(cond, reg::ZERO, 8));
     ifs.push(out.len());
     out.rv(rv::jal(reg::ZERO, 0));
